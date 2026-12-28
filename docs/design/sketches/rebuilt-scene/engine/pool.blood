@@ -1,0 +1,187 @@
+/// Entity storage and collision queries between pools.
+namespace sack
+
+/// Names one entity of kind `T`. It goes stale when the entity is removed, and never names a
+/// later one. An `Id<Shot>` does not fit where an `Id<Enemy>` is expected.
+@derive(Copy, Eq, std.Json)
+pub struct Id<T> {
+    priv slot: u32
+    priv gen: u32
+}
+
+@derive(Copy, std.Json)
+priv struct Slot {
+    priv gen: u32
+    priv at: u32
+    priv live: bool
+}
+
+/// Every entity of one kind, packed in one `Vec`. Loop over `items` to read or change them;
+/// add and remove only through the pool.
+@derive(std.Json)
+pub struct Pool<T> {
+    pub items: Vec<T>
+    priv owner: Vec<u32>
+    priv slots: Vec<Slot>
+    priv free: Vec<u32>
+}
+
+pub fn Pool.new<T>() -> Pool<T> { Pool { items: [], owner: [], slots: [], free: [] } }
+pub fn Pool.len<T>(p: Pool<T>) -> u64 { p.items.len() }
+pub fn Pool.is_empty<T>(p: Pool<T>) -> bool { p.items.is_empty() }
+
+/// Traps when something resized `items` directly, which would leave ids naming the wrong entity.
+priv fn check_pool<T>(p: Pool<T>) { assert p.items.len() == p.owner.len() }
+
+pub fn Pool.add<T>(mut p: Pool<T>, move x: T) { let _ = p.spawn(move x) }
+
+/// `add`, for when something has to refer to the new entity later.
+pub fn Pool.spawn<T>(mut p: Pool<T>, move x: T) -> Id<T> {
+    check_pool(p)
+    let at = p.items.len().to_u32()
+    let slot = p.free.pop() ?? p.slots.len().to_u32()
+    if slot.to_u64() == p.slots.len() { p.slots.push(Slot { gen: 0, at, live: false }) }
+    let gen = p.slots[slot.to_u64()].gen + 1
+    p.slots[slot.to_u64()] = Slot { gen, at, live: true }
+    p.items.push(move x)
+    p.owner.push(slot)
+    Id { slot, gen }
+}
+
+/// Where `id` is in `items` right now, or `.None` once it has been removed.
+pub fn Pool.index<T>(p: Pool<T>, id: Id<T>) -> Option<u64> {
+    if id.slot.to_u64() >= p.slots.len() { return .None }
+    let s = p.slots[id.slot.to_u64()]
+    if s.live && s.gen == id.gen { .Some(s.at.to_u64()) } else { .None }
+}
+
+pub fn Pool.has<T>(p: Pool<T>, id: Id<T>) -> bool { p.index(id).is_some() }
+
+pub fn Pool.get<T>(p: Pool<T>, id: Id<T>) -> Option<view T> {
+    let .Some(i) = p.index(id) else { return .None }
+    p.items.get_view(i)
+}
+
+/// Changes one entity in place. Does nothing when it is gone.
+pub fn Pool.edit<T>(mut p: Pool<T>, id: Id<T>, change: (mut T) -> ()) {
+    let .Some(i) = p.index(id) else { return }
+    change(mut p.items[i])
+}
+
+/// Removes an entity. Does nothing when it is gone, so removing twice is harmless.
+pub fn Pool.remove<T>(mut p: Pool<T>, id: Id<T>) { let _ = p.take(id) }
+
+/// Removes an entity and hands it over.
+pub fn Pool.take<T>(mut p: Pool<T>, id: Id<T>) -> Option<T> {
+    check_pool(p)
+    let .Some(i) = p.index(id) else { return .None }
+    take_at(mut p, i)
+}
+
+/// Keeps the entities `keep` answers true for.
+pub fn Pool.retain<T>(mut p: Pool<T>, keep: T -> bool) {
+    check_pool(p)
+    let i: u64 = 0
+    while i < p.items.len() {
+        if keep(p.items[i]) { i += 1 } else { let _ = take_at(mut p, i) }
+    }
+}
+
+pub fn Pool.clear<T>(mut p: Pool<T>) { p.retain { _ => false } }
+
+/// Moves the last entity into the gap: O(1), and the order stays the same on every run.
+priv fn take_at<T>(mut p: Pool<T>, i: u64) -> Option<T> {
+    let slot = p.owner[i]
+    p.slots[slot.to_u64()].live = false
+    p.free.push(slot)
+    let last = p.owner.len() - 1
+    let moved = p.owner[last]
+    p.owner[i] = moved
+    p.owner.truncate(last)
+    if i != last { p.slots[moved.to_u64()].at = i.to_u32() }
+    (try p.items.swap_remove(i)).ok()
+}
+
+priv fn id_at<T>(p: Pool<T>, i: u64) -> Id<T> {
+    let slot = p.owner[i]
+    Id { slot, gen: p.slots[slot.to_u64()].gen }
+}
+
+/// Two entities that touch.
+@derive(Copy)
+pub struct Overlap<A, B> {
+    pub a: Id<A>
+    pub b: Id<B>
+}
+
+/// Every touching pair, ordered by position in `a`, then in `b`. Near-linear in the pool sizes.
+pub fn Pool.overlaps<A: Collide2, B: Collide2>(a: Pool<A>, b: Pool<B>) -> Vec<Overlap<A, B>> {
+    let out: Vec<Overlap<A, B>> = []
+    if a.is_empty() || b.is_empty() { return out }
+    let shapes: Vec<Shape2> = []
+    for x in b.items { shapes.push(Collide2.shape(x)) }
+    let grid = grid_of(shapes)
+    let near: Vec<u32> = []
+    for i in 0..a.items.len() {
+        let s = Collide2.shape(a.items[i])
+        grid_near(grid, s, mut near)
+        for j in near {
+            if s.touches(shapes[j.to_u64()]) {
+                out.push(Overlap { a: id_at(a, i), b: id_at(b, j.to_u64()) })
+            }
+        }
+    }
+    out
+}
+
+/// Every entity that touches `x`, which is anything with a shape.
+pub fn Pool.touching<T: Collide2, X: Collide2>(p: Pool<T>, x: X) -> Vec<Id<T>> {
+    let s = Collide2.shape(x)
+    let out: Vec<Id<T>> = []
+    for i in 0..p.items.len() {
+        if s.touches(Collide2.shape(p.items[i])) { out.push(id_at(p, i)) }
+    }
+    out
+}
+
+pub fn Pool.first_touching<T: Collide2, X: Collide2>(p: Pool<T>, x: X) -> Option<Id<T>> {
+    let s = Collide2.shape(x)
+    for i in 0..p.items.len() {
+        if s.touches(Collide2.shape(p.items[i])) { return .Some(id_at(p, i)) }
+    }
+    .None
+}
+
+/// The entity whose centre is closest to `to`.
+pub fn Pool.nearest<T: Collide2>(p: Pool<T>, to: Vec2) -> Option<Id<T>> {
+    let best: Option<Id<T>> = .None
+    let least = std.f32.MAX
+    for i in 0..p.items.len() {
+        let d = Collide2.shape(p.items[i]).pos.distance(to)
+        if d < least {
+            least = d
+            best = .Some(id_at(p, i))
+        }
+    }
+    best
+}
+
+/// The first entity a ray reaches, and how far away it is.
+pub fn Pool.cast_ray<T: Collide2>(p: Pool<T>, from: Vec2, dir: Vec2, max: f32) -> Option<RayHit<T>> {
+    let best: Option<RayHit<T>> = .None
+    let least = max
+    let d = dir.normalize_or(Vec2.X)
+    for i in 0..p.items.len() {
+        if Collide2.shape(p.items[i]).ray(from, d) is .Some(t) && t <= least {
+            least = t
+            best = .Some(RayHit { id: id_at(p, i), distance: t })
+        }
+    }
+    best
+}
+
+@derive(Copy)
+pub struct RayHit<T> {
+    pub id: Id<T>
+    pub distance: f32
+}

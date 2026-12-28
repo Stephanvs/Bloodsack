@@ -1,0 +1,149 @@
+/// The game contract and the frame. `advance` is the whole engine as one pure function.
+namespace sack
+
+/// A game: one owned state type and the hooks that change it.
+///
+/// Trait hooks cannot declare `needs`, so gameplay that reads the clock, a file or the network
+/// does not compile. Every run is therefore a function of its seed, saves and input.
+pub trait Game {
+    /// Builds the world once.
+    fn start(mut cx: Ctx) -> Self
+
+    /// Gameplay. Runs 0 or more times a frame, always covering 1/60 s. Skipped while paused.
+    fn fixed_update(mut g: Self, mut cx: Ctx) {}
+
+    /// Lists the rigid bodies in the state, for games that use physics. Runs after `fixed_update`.
+    fn bodies(mut g: Self, mut all: Bodies) {}
+
+    /// Once a frame, also while paused: menus, pause, camera aim.
+    fn update(mut g: Self, mut cx: Ctx) {}
+
+    /// Once a frame, after the engine has moved the cameras.
+    fn late_update(mut g: Self, mut cx: Ctx) {}
+
+    /// Describes the picture. It gets the state read-only, so drawing cannot change the game.
+    fn draw(g: Self, cx: Ctx, mut scene: Scene)
+}
+
+/// Every engine subsystem. Plain data: it can be dumped, compared and restored with the game.
+@derive(std.Json)
+pub struct Ctx {
+    pub time: Time = Time {}
+    pub input: Input = Input {}
+    pub audio: Audio = Audio {}
+    pub assets: Assets = Assets {}
+    pub save: Save = Save {}
+    pub window: Window = Window {}
+    pub camera: Camera2 = Camera2 {}
+    pub camera3: Camera3 = Camera3 {}
+    pub physics2: Physics2 = Physics2 {}
+    pub physics3: Physics3 = Physics3 {}
+    pub particles: Particles = Particles {}
+    pub ui: Clicks = Clicks {}
+    pub rng: Rng = Rng {}
+}
+
+/// What the outside world did since the last frame.
+pub struct FrameIn {
+    pub elapsed_ns: u64 = TICK_NS
+    pub events: Vec<InputEvent> = []
+    pub view: Vec2 = Vec2 { x: 1280.0, y: 720.0 }
+    /// Preloaded files that have not arrived.
+    pub missing_assets: u64 = 0
+    pub closed: bool = false
+    /// Asks for `FrameOut.snapshot`, for a state dump or a restart that keeps state.
+    pub snapshot: bool = false
+    /// Shows the last fixed step as it is, instead of blending towards it. Headless runs set it.
+    pub exact: bool = false
+}
+
+/// What one frame asks of the outside world.
+pub struct FrameOut {
+    pub scene: Scene
+    pub cues: Vec<Cue>
+    pub saves: Vec<SaveEntry>
+    pub snapshot: Option<str>
+}
+
+/// The one owned state type a hot reload carries.
+@derive(std.Json)
+pub struct App<G> {
+    pub game: G
+    pub cx: Ctx
+}
+
+/// A frame never simulates more than this many steps. Time beyond that is dropped.
+const MAX_STEPS: u64 = 5
+
+priv fn new_ctx(seed: u64, saves: Vec<SaveEntry>) -> Ctx {
+    let cx = Ctx {}
+    cx.rng = Rng.seeded(seed)
+    cx.save.entries = saves.clone()
+    cx
+}
+
+/// Runs one frame: input, fixed steps and physics, update, cameras, particles, late update, draw, UI.
+pub fn advance<G: Game>(mut game: G, mut cx: Ctx, input: FrameIn) -> FrameOut {
+    cx.camera.view = input.view
+    cx.assets.missing = input.missing_assets
+    for e in input.events {
+        if e is .Down(b) && b == Button.MouseLeft && ui_take_click(mut cx.ui, cx.input.pointer) { continue }
+        input_apply(mut cx.input, e)
+    }
+
+    let elapsed = std.num.min(input.elapsed_ns, MAX_STEPS * TICK_NS)
+    let scaled = if cx.time.scale == 1.0 { elapsed } else { (elapsed.to_f64() * cx.time.scale.to_f64()).to_u64() }
+    if !cx.time.paused { cx.time.behind_ns += scaled }
+    cx.time.dt = TICK
+    while cx.time.behind_ns >= TICK_NS && !cx.time.paused {
+        cx.time.behind_ns -= TICK_NS
+        cx.time.tick += 1
+        set_now(mut cx.time, 0)
+        input_begin_tick(mut cx.input)
+        Game.fixed_update(mut game, mut cx)
+        step_physics(mut game, mut cx)
+    }
+    if cx.time.paused { input_drop_tick(mut cx.input) }
+
+    cx.time.frame += 1
+    cx.time.real_dt = (elapsed.to_f64() / 1000000000.0).to_f32()
+    cx.time.dt = if cx.time.paused { 0.0 } else { (scaled.to_f64() / 1000000000.0).to_f32() }
+    let past = cx.time.behind_ns
+    set_now(mut cx.time, past)
+    input_begin_frame(mut cx.input)
+    Game.update(mut game, mut cx)
+    step_cameras(mut cx)
+    step_particles(mut cx.particles, cx.time.now)
+    Game.late_update(mut game, mut cx)
+
+    // The picture trails the simulation by up to one step, so motion is even at any display rate.
+    let lag = if input.exact { 0.0 } else { (TICK_NS - past).to_f32() / 1000000000.0 }
+    let scene = Scene { camera: cx.camera, camera3: cx.camera3, lag }
+    Game.draw(game, cx, mut scene)
+    draw_particles(cx.particles, cx.time.now, mut scene)
+    scene.draws2.sort_by { a, b => a.place.layer.cmp(b.place.layer) }
+    layout_ui(mut scene.ui, input.view)
+    ui_remember(mut cx.ui, scene.ui)
+
+    FrameOut {
+        scene
+        cues: std.mem.replace(mut cx.audio.cues, [])
+        saves: save_take_changed(mut cx.save)
+        snapshot: .None
+    }
+}
+
+priv fn set_now(mut t: Time, past_ns: u64) {
+    t.now = (t.tick * TICK_NS + past_ns).to_f64() / 1000000000.0
+}
+
+/// The whole program state as JSON. `parse_app` reads it back.
+pub fn dump<G: std.Json>(game: G, cx: Ctx) -> str {
+    let g = std.json.encode(game)
+    let c = std.json.encode(cx)
+    "{\"game\":$g,\"cx\":$c}"
+}
+
+/// Reads a dump, also one from an older build: a field the text lacks takes its default, and a
+/// field the type lost is skipped. Fails when a field changed type or was added without a default.
+pub fn parse_app<G: std.Json>(text: str) -> App<G> fails { std.json.Bad } { std.json.decode<App<G>>(text)? }

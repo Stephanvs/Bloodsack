@@ -1,0 +1,170 @@
+/// Rigid bodies. A body is a value inside the author's own struct, so there is no handle to leak
+/// and no second copy of a position to keep in step.
+namespace sack
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BodyKind {
+    /// Moved by gravity, velocity and contacts.
+    Dynamic
+    /// Moved only by its velocity; pushes dynamic bodies.
+    Kinematic
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Body2 {
+    pub pos: Vec2 = Vec2.ZERO
+    pub vel: Vec2 = Vec2.ZERO
+    pub half: Vec2 = Vec2 { x: 0.5, y: 0.5 }
+    pub round: bool = false
+    pub kind: BodyKind = BodyKind.Dynamic
+    pub mass: f32 = 1.0
+    /// 0 stops dead, 1 bounces back at full speed.
+    pub bounce: f32 = 0.0
+    pub gravity_scale: f32 = 1.0
+    /// Written by the engine each step: it stands on something.
+    pub grounded: bool = false
+    /// Written by the engine each step: the hardest hit, as a change of speed.
+    pub impact: f32 = 0.0
+}
+
+pub fn Body2.circle(pos: Vec2, radius: f32) -> Body2 { Body2 { pos, half: Vec2.splat(radius), round: true } }
+pub fn Body2.rect(pos: Vec2, half: Vec2) -> Body2 { Body2 { pos, half } }
+pub fn Body2.shape(b: Body2) -> Shape2 { Shape2 { pos: b.pos, half: b.half, round: b.round } }
+
+impl Collide2 for Body2 {
+    fn shape(x: Body2) -> Shape2 { Body2.shape(x) }
+}
+
+/// SKETCH: moves under gravity and velocity. Contacts are not implemented for 3D yet.
+@derive(Copy, Eq, std.Json)
+pub struct Body3 {
+    pub pos: Vec3 = Vec3.ZERO
+    pub vel: Vec3 = Vec3.ZERO
+    pub rotation: Quat = Quat.IDENTITY
+    pub half: Vec3 = Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    pub kind: BodyKind = BodyKind.Dynamic
+    pub mass: f32 = 1.0
+    pub gravity_scale: f32 = 1.0
+}
+
+/// The world bodies move in: gravity and the level's fixed shapes.
+@derive(std.Json)
+pub struct Physics2 {
+    pub gravity: Vec2 = Vec2.ZERO
+    priv statics: Vec<Shape2> = []
+}
+
+/// Adds a piece of the level that never moves.
+pub fn Physics2.add_static(mut p: Physics2, s: Shape2) { p.statics.push(s) }
+
+/// Empties the level, for loading the next one.
+pub fn Physics2.clear_statics(mut p: Physics2) { p.statics.clear() }
+
+/// Distance to the level along a ray. For entities, use `Pool.cast_ray`.
+pub fn Physics2.cast_ray(p: Physics2, from: Vec2, dir: Vec2, max: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    let least = max
+    for s in p.statics {
+        if s.ray(from, dir.normalize_or(Vec2.X)) is .Some(t) && t <= least {
+            least = t
+            best = .Some(t)
+        }
+    }
+    best
+}
+
+@derive(Copy, std.Json)
+pub struct Physics3 {
+    pub gravity: Vec3 = Vec3.ZERO
+}
+
+/// Collects the game's bodies before a physics step and hands them back after it. `Game.bodies`
+/// runs once for each, so it must list the same bodies in the same order both times.
+pub struct Bodies {
+    priv returning: bool
+    priv flat: Vec<Body2>
+    priv solid: Vec<Body3>
+    priv at2: u64
+    priv at3: u64
+}
+
+priv fn new_bodies() -> Bodies { Bodies { returning: false, flat: [], solid: [], at2: 0, at3: 0 } }
+
+pub fn Bodies.add2(mut all: Bodies, mut b: Body2) {
+    if all.returning { b = all.flat[all.at2] } else { all.flat.push(b) }
+    all.at2 += 1
+}
+
+pub fn Bodies.add3(mut all: Bodies, mut b: Body3) {
+    if all.returning { b = all.solid[all.at3] } else { all.solid.push(b) }
+    all.at3 += 1
+}
+
+priv fn step_physics<G: Game>(mut game: G, mut cx: Ctx) {
+    let all = new_bodies()
+    Game.bodies(mut game, mut all)
+    if all.flat.is_empty() && all.solid.is_empty() { return }
+    solve2(mut all.flat, cx.physics2, cx.time.dt)
+    for b in mut all.solid {
+        if b.kind is .Dynamic { b.vel = b.vel.add_scaled(cx.physics3.gravity, b.gravity_scale * cx.time.dt) }
+        b.pos = b.pos.add_scaled(b.vel, cx.time.dt)
+    }
+    all.returning = true
+    all.at2 = 0
+    all.at3 = 0
+    Game.bodies(mut game, mut all)
+    // `bodies` listed fewer the second time: it must not add, remove or skip entities.
+    assert all.at2 == all.flat.len() && all.at3 == all.solid.len()
+}
+
+priv fn solve2(mut bodies: Vec<Body2>, world: Physics2, dt: f32) {
+    for b in mut bodies {
+        b.grounded = false
+        b.impact = 0.0
+        if b.kind is .Dynamic { b.vel = b.vel.add_scaled(world.gravity, b.gravity_scale * dt) }
+        b.pos = b.pos.add_scaled(b.vel, dt)
+    }
+    let near: Vec<u32> = []
+    for _ in 0..4 {
+        let shapes: Vec<Shape2> = []
+        for b in bodies { shapes.push(b.shape()) }
+        let grid = grid_of(shapes)
+        for i in 0..bodies.len() {
+            grid_near(grid, shapes[i], mut near)
+            for at in near {
+                let j = at.to_u64()
+                if j > i { push_apart(mut bodies, i, j) }
+            }
+        }
+        for b in mut bodies {
+            if b.kind is .Kinematic { continue }
+            for s in world.statics {
+                if b.shape().push_out(s) is .Some(out) { settle(mut b, out, Vec2.ZERO) }
+            }
+        }
+    }
+}
+
+priv fn push_apart(mut bodies: Vec<Body2>, i: u64, j: u64) {
+    let a = bodies[i]
+    let b = bodies[j]
+    let .Some(out) = a.shape().push_out(b.shape()) else { return }
+    let wa = if a.kind is .Dynamic { 1.0 / a.mass } else { 0.0 }
+    let wb = if b.kind is .Dynamic { 1.0 / b.mass } else { 0.0 }
+    if wa + wb <= 0.0 { return }
+    let shared = a.vel.scale(wb / (wa + wb)).add(b.vel.scale(wa / (wa + wb)))
+    if wa > 0.0 { settle(mut bodies[i], out.scale(wa / (wa + wb)), shared) }
+    if wb > 0.0 { settle(mut bodies[j], out.scale(0.0 - wb / (wa + wb)), shared) }
+}
+
+/// Moves a body out of a contact and removes its speed into it, relative to `other`.
+priv fn settle(mut b: Body2, out: Vec2, other: Vec2) {
+    b.pos = b.pos.add(out)
+    let normal = out.normalize_or(Vec2.Y)
+    let into = 0.0 - b.vel.sub(other).dot(normal)
+    if normal.y > 0.5 { b.grounded = true }
+    if into > 0.0 {
+        b.vel = b.vel.add_scaled(normal, into * (1.0 + b.bounce))
+        b.impact = std.f32.max(b.impact, into)
+    }
+}
