@@ -22,7 +22,7 @@ The answer is yes, with three derives. Plain Blood expresses the storage, the id
 
 ### What plain Blood could not express
 
-Each row but the last is a measured refusal. The first seven are fixtures under [`engine/refusals/`](../../../../engine/refusals/). That folder also holds three refusals that the derives raise themselves. `sh engine/refusals.sh` checks all ten.
+Each row but the last is a measured refusal. The first seven are fixtures under [`engine/refusals/`](../../../../engine/refusals/). That folder also holds three refusals that the derives raise themselves. `sh engine/refusals.sh` checks them, together with the cases added since.
 
 | What was tried | What the compiler said | What the sketch does instead |
 |---|---|---|

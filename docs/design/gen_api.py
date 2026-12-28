@@ -26,6 +26,7 @@ MODULES = {
         ("world", "The world struct and its derive"),
         ("entity", "Entities"),
         ("store", "Component storage and joins"),
+        ("spawns", "Kinds of entity and their queues"),
         ("system", "Systems"),
         ("components", "Components and systems the engine brings"),
         ("collide", "Shapes and collision queries"),

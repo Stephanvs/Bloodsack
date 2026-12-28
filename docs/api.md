@@ -4,13 +4,14 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 60 types and 123 functions. Platform backends are stubs.
+namespace `sack`. The package has 62 types and 132 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
 | `world` | The world struct and its derive |
 | `entity` | Entities |
 | `store` | Component storage and joins |
+| `spawns` | Kinds of entity and their queues |
 | `system` | Systems |
 | `components` | Components and systems the engine brings |
 | `collide` | Shapes and collision queries |
@@ -31,13 +32,15 @@ namespace `sack`. The package has 60 types and 123 functions. Platform backends 
 /// What the engine can do with a game's world without knowing its components.
 ///
 /// A game never implements this by hand. It writes `@derive(sack.World)` on a struct that has
-/// one `sack.Entities` field, one `sack.Store<C>` field per component type, and any other field
-/// as a resource, which is a single value every system can be handed.
-@deriver(sack.derive_world)
+/// one `sack.Entities` field, one `sack.Store<C>` field per component type, one `sack.Spawns<K>`
+/// field per kind of entity that systems spawn, and any other field as a resource, which is a
+/// single value every system can be handed.
+@deriver(sack.derive_world, uses: [sack.Entity])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
     fn kill(mut w: Self, e: Entity)
-    /// Drops the components of every killed entity from every store.
+    /// Creates the entities that wait in every `sack.Spawns` queue. Then drops the components of
+    /// every killed entity from every store. The engine calls it after each hook.
     fn flush(mut w: Self)
     /// Every living entity.
     fn live(w: Self) -> Vec<Entity>
@@ -47,7 +50,7 @@ pub trait World {
     fn dump_entity(w: Self, e: Entity, mut out: str)
     /// Writes the resources as JSON members.
     fn dump_resources(w: Self, mut out: str)
-    /// Lists the component types and the resources, with their docs and fields.
+    /// Lists the component types, the kinds and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
 }
 
@@ -63,15 +66,33 @@ pub struct ComponentInfo {
     pub fields: str
 }
 
+/// One kind of entity, as the world declares it.
+pub struct KindInfo {
+    /// The type's name: `EnemyKind`.
+    pub name: str
+    /// The world's queue for it: `new_enemies`.
+    pub field: str
+    /// The type's doc comment.
+    pub doc: str
+    /// The components an entity of this kind starts with, in the order the kind declares them.
+    pub components: Vec<str>
+    /// The ones among them that have no default, so every spawn gives them.
+    pub given: Vec<str>
+}
+
 /// What a world struct declares. Filled by derived code.
 pub struct Layout {
     pub world: str = ""
     pub components: Vec<ComponentInfo> = []
+    pub kinds: Vec<KindInfo> = []
     pub resources: Vec<ComponentInfo> = []
 }
 
 /// Called by derived code.
 pub fn Layout.component(mut l: Layout, name: str, field: str, doc: str, fields: str)
+
+/// Called by derived code. `components` and `given` are comma-separated type names.
+pub fn Layout.kind(mut l: Layout, name: str, field: str, doc: str, components: str, given: str)
 
 /// Called by derived code. The doc on the world's field wins over the doc on the type.
 pub fn Layout.resource(mut l: Layout, name: str, field: str, doc: str, type_doc: str, fields: str)
@@ -79,20 +100,22 @@ pub fn Layout.resource(mut l: Layout, name: str, field: str, doc: str, type_doc:
 /// Called by derived code.
 pub fn Layout.named(mut l: Layout, world: str)
 
-/// Removes an entity and all its components now. Needs the whole world, so a system that calls it
-/// takes the whole world by `mut` and shows up in the design table as writing everything. A system that
-/// lists its stores calls `Entities.kill` instead.
+/// Removes an entity and all its components now. It flushes the world, so queued entities arrive
+/// too. Needs the whole world, so a system that calls it takes the whole world by `mut` and shows up
+/// in the design table as writing everything. A system that lists its stores calls `Entities.kill`
+/// instead.
 pub fn despawn<W: World>(mut w: W, e: Entity)
 
-/// What a world declares: its component types and its resources.
+/// What a world declares: its component types, its kinds and its resources.
 pub fn layout<W: World>(w: W) -> Layout
 
 /// The components `e` has.
 pub fn components_of<W: World>(w: W, e: Entity) -> Vec<str>
 
 /// The entities and resources as JSON: `{"entities":[{"id":"0v1","Enemy":{}}],"resources":{}}`.
+/// An entity that still waits in a `sack.Spawns` queue is not in it.
 pub fn dump_world<W: World>(w: W) -> str
-pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan
+pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 ```
 
 ## `entity.blood`: Entities
@@ -214,6 +237,41 @@ pub fn read2<A: Storable, B: Storable>(a: Store<A>, b: Store<B>, f: (Entity, A, 
 pub fn read3<A: Storable, B: Storable, C: Storable>(a: Store<A>, b: Store<B>, c: Store<C>, f: (Entity, A, B, C) -> ())
 ```
 
+## `spawns.blood`: Kinds of entity and their queues
+
+```blood
+/// New entities of one kind, waiting for the running hook to return.
+///
+/// A kind is a struct the game declares with `@derive(sack.Dump)`. Each field is one component that
+/// an entity of the kind starts with, and a field may have a default. The world has one queue per
+/// kind. A system that spawns takes the queue by `mut` and names only what varies:
+///
+/// `new_enemies.add(EnemyKind { transform: sack.Transform2.at(pos) })`
+///
+/// `World.flush` creates the entities, in the order they were queued.
+pub struct Spawns<K> {
+    // private state
+}
+
+pub fn Spawns.new<K>() -> Spawns<K>
+
+/// How many are waiting.
+pub fn Spawns.len<K>(q: Spawns<K>) -> u64
+
+/// Queues one entity.
+pub fn Spawns.add<K>(mut q: Spawns<K>, move kind: K)
+
+/// `add`, handing over the new entity's id, for a component that links to it. The id is alive at
+/// once. Its components arrive with the flush, unless the entity is killed first.
+pub fn Spawns.spawn<K>(mut q: Spawns<K>, mut ids: Entities, move kind: K) -> Entity
+
+/// Called by derived code: empties the queue and gives every entity in it an id.
+pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Entity, K)>
+
+/// Called by derived code: the kind's doc comment.
+pub fn Spawns.about<K: Dump>(_q: Spawns<K>) -> str
+```
+
 ## `system.blood`: Systems
 
 ```blood
@@ -234,6 +292,8 @@ pub struct SystemInfo {
     pub reads: Vec<str>
     /// The component and resource types it takes by `mut`.
     pub writes: Vec<str>
+    /// The kinds of entity it can spawn: those whose `sack.Spawns` queue it takes by `mut`.
+    pub spawns: Vec<str>
 }
 
 /// Runs the systems a hook names, in the order the hook names them. The design tool switches it
@@ -245,8 +305,8 @@ pub struct Schedule {
 /// Called by derived code: true while the design tool is listing systems.
 pub fn Schedule.listing(s: Schedule) -> bool
 
-/// Called by derived code: records one system. `reads` and `writes` are comma-separated type names.
-pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str)
+/// Called by derived code: records one system. `reads`, `writes` and `spawns` are comma-separated type names.
+pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str)
 
 /// A function with `@derive(sack.System)` gains a twin, `System_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
@@ -254,8 +314,9 @@ pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: s
 /// `System_for_chase(mut cx.run, mut w.velocity, w.transform, w.enemy, w.player)`
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
-/// runs it, in which order, and what it reads and writes. A parameter taken by `mut` is a write
-/// and any other is a read, so the table states what the compiler enforces.
+/// runs it, in which order, and what it reads, writes and spawns. A `sack.Spawns` queue taken by
+/// `mut` is a spawn, any other parameter taken by `mut` is a write, and the rest are reads, so the
+/// table states what the compiler enforces.
 @deriver(sack.derive_system, uses: [sack.Schedule])
 pub trait System {
     fn system(probe: Option<Self>)
@@ -443,7 +504,8 @@ pub struct FrameOut {
 }
 
 /// Runs one frame: input, fixed steps, update, the camera, late update, draw. After each hook the
-/// components of killed entities are dropped.
+/// world is flushed: queued entities arrive and the components of killed ones are dropped. Whatever
+/// a test queued between two frames arrives before the first hook.
 pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut
 
 /// The live state dump: every entity with its component values, the resources, and the engine
@@ -454,18 +516,19 @@ pub fn dump<G: World>(world: G, cx: Ctx) -> str
 ## `design.blood`: The design tool
 
 ```blood
-/// A game's design: its components, its resources, and its systems in the order they run.
+/// A game's design: its components, its kinds, its resources, and its systems in the order they run.
 pub struct Design {
     /// The world type's name. A system that lists it reads or writes every component.
     pub world: str
     pub components: Vec<ComponentInfo>
+    pub kinds: Vec<KindInfo>
     pub resources: Vec<ComponentInfo>
     pub systems: Vec<SystemInfo>
 }
 
 /// Reads the design from the code: `sack.design<Swarm>()`.
 ///
-/// The components and resources come from the world's derive. The systems come from calling each
+/// The components, kinds and resources come from the world's derive. The systems come from calling each
 /// hook once on a fresh world with the schedule set to listing, so every `System_for_..` call
 /// records its system and runs nothing. Nothing in the result is written by hand, so it cannot
 /// drift from the code. A system a hook does not reach on a fresh world is not listed.
@@ -477,6 +540,9 @@ pub fn Design.reads(d: Design, system: str) -> Vec<str>
 /// What the named system takes by `mut`. Empty when no hook calls it.
 pub fn Design.writes(d: Design, system: str) -> Vec<str>
 
+/// The kinds of entity the named system can spawn. Empty when no hook calls it.
+pub fn Design.spawns(d: Design, system: str) -> Vec<str>
+
 /// The systems one hook runs, in order.
 pub fn Design.order(d: Design, stage: Stage) -> Vec<str>
 
@@ -486,8 +552,11 @@ pub fn Design.writers(d: Design, component: str) -> Vec<str>
 /// The systems that look at this component without changing it, in the order they run.
 pub fn Design.readers(d: Design, component: str) -> Vec<str>
 
-/// The design table as Markdown: every component, every resource, and every system with what it
-/// reads and writes, in the order the systems run.
+/// The systems that can spawn this kind, in the order they run.
+pub fn Design.spawners(d: Design, kind: str) -> Vec<str>
+
+/// The design table as Markdown: every component, every kind with what it starts with, every
+/// resource, and every system with what it reads, writes and spawns, in the order the systems run.
 pub fn Design.table(d: Design) -> str
 
 /// One entity: its components and the systems that touch them.
@@ -505,6 +574,7 @@ pub struct EntityView {
 ///
 /// A system touches an entity when its signature names one of the entity's component types, or
 /// the whole world. That is what the system may reach, which can be more than it does reach.
+/// A system that only spawns touches no entity that exists.
 pub fn inspect<W: World>(w: W, e: Entity, d: Design) -> EntityView
 
 /// The entity view as text: each component with its value and the systems that write and read it.
@@ -860,7 +930,7 @@ pub struct Sim<G> {
 }
 
 /// `let t = sack.headless<Swarm>()`.
-pub fn headless<G: Game>(how: Headless = Headless {}) -> Sim<G>
+pub fn headless<G: Game + World>(how: Headless = Headless {}) -> Sim<G>
 
 /// Runs `n` frames of exactly one fixed step each. The picture shows the last step exactly.
 pub fn Sim.step<G: Game + World>(mut t: Sim<G>, n: u64)
@@ -882,7 +952,7 @@ pub fn Sim.heard<G>(t: Sim<G>, sound: Sound) -> u64
 pub fn Sim.dump<G: World>(t: Sim<G>) -> str
 
 /// Quits and starts again with the same save data.
-pub fn Sim.relaunch<G: Game>(t: Sim<G>) -> Sim<G>
+pub fn Sim.relaunch<G: Game + World>(t: Sim<G>) -> Sim<G>
 
 /// The dump of a fresh headless run after `steps` fixed steps: the design tool's third output.
 pub fn dump_at<G: Game + World>(steps: u64, how: Headless = Headless {}) -> str

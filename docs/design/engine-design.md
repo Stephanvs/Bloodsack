@@ -336,7 +336,7 @@ Blood 0.0.25 can express it. The `ecs` sketch has the same game, 34 passing test
 
 The sketch has since become the engine. Its engine package is [`engine/sack`](../../engine/sack/), its game is [`examples/swarm`](../../examples/swarm/), and its API is listed in [`docs/api.md`](../api.md). The code below is quoted from there, so it shows the engine as it is now. The numbers in this section were measured on the sketch, at commit `72b74e1`.
 
-The game declares its world as one struct with a store per component type. A derive on that struct generates the component list, the state dump, and the removal of a dead entity from every store.
+The game declares its world as one struct with a store per component type. A derive on that struct generates the component list, the state dump, and the removal of a dead entity from every store. The three `sack.Spawns` fields are spawn queues, which the end of this section describes.
 
 <!-- include: examples/swarm/swarm.blood item="struct Swarm" -->
 ```blood
@@ -350,6 +350,9 @@ pub struct Swarm {
     pub enemy: sack.Store<Enemy> = sack.Store.new()
     pub shot: sack.Store<Shot> = sack.Store.new()
     pub safe: sack.Store<Safe> = sack.Store.new()
+    pub new_player: sack.Spawns<PlayerKind> = sack.Spawns.new()
+    pub new_enemies: sack.Spawns<EnemyKind> = sack.Spawns.new()
+    pub new_shots: sack.Spawns<ShotKind> = sack.Spawns.new()
     /// The wave, the points of this game and the best of all games.
     pub score: Score = Score {}
 }
@@ -379,12 +382,12 @@ The hook is the schedule. Systems run in the order of the calls.
 ```blood
 fn fixed_update(mut w: Swarm, mut cx: sack.Ctx) {
     if game_over(w.player) { return }
-    System_for_next_wave(mut cx.run, mut w, mut cx.rng)
+    System_for_next_wave(mut cx.run, mut w.new_enemies, mut w.score, mut cx.rng, w.enemy)
     System_for_steer(mut cx.run, mut w.velocity, mut w.player, w.transform, cx.input, cx.camera)
     System_for_chase(mut cx.run, mut w.velocity, w.transform, w.enemy, w.player)
     sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
     System_for_stay_in_arena(mut cx.run, mut w.transform, w.player)
-    System_for_fire(mut cx.run, mut w, cx.input, cx.time)
+    System_for_fire(mut cx.run, mut w.new_shots, mut w.player, w.transform, cx.input, cx.time)
     System_for_cull_shots(mut cx.run, mut w.ids, w.transform, w.shot)
     System_for_shots_hit_enemies(
         mut cx.run, mut w.ids, mut w.score, mut cx.audio, mut cx.save, w.transform, w.collider, w.shot, w.enemy,
@@ -404,7 +407,7 @@ Three things work as the owner asked.
 - **One system serves several kinds.** The engine's `motion` system moves the player, the enemies, and the shots, because all three have a transform and a velocity.
 - **The design can be queried.** `blood run design.main -- 30 0` prints the components, every system with what it reads and writes, the order, one entity's view, and the state as JSON. The tables come from the world struct and the system signatures, so they cannot drift from the code.
 
-The sketch also shows that two of the designers' objections do not hold. It needs no command buffer and no stored list of systems.
+The sketch also showed that two of the designers' objections do not hold. It needed no command buffer and no stored list of systems.
 
 It has costs.
 
@@ -416,11 +419,72 @@ It has costs.
 
 - **The set of component types is fixed at compile time.** Blood has no type-erased storage, so the game declares the world struct. An entity gains and loses components at run time. A game cannot invent a new component type while it runs.
 - **Signatures are long, and the hook repeats them.** A system names every store it touches, and so does its call in the hook. Blood refuses a plain type alias, so there is no shorthand today.
-- **A system that takes the whole world writes everything.** Three of Swarm's fifteen systems do, mostly to spawn. The design table lists them as writing every component, which tells an agent less.
-- **Spawning takes one line per component.** An enemy is five lines.
+- **A system that takes the whole world writes everything.** Three of the sketch's fifteen systems did, mostly to spawn. The design table listed them as writing every component, which tells an agent less. Kinds, described below, cut that to one.
+- **Spawning took one line per component.** An enemy was five lines in a helper function. A kind, described below, replaces the helper.
 - **The derives depend on `std.meta`.** That is about 220 lines against a part of Blood that may change before 1.0.
 
 The decision stands. The two scene sketches stay in the repository as baselines until the owner removes them.
+
+### What changed once the sketch became the engine
+
+Two of the costs above came from spawning. Creating an entity took one line per component and needed the whole world. The engine now has kinds.
+
+A kind is a struct the game declares. Each field is one component that an entity of the kind starts with, and a field may have a default.
+
+<!-- include: examples/swarm/swarm.blood item="struct EnemyKind" -->
+```blood
+pub struct EnemyKind {
+    pub transform: sack.Transform2
+    pub velocity: sack.Velocity2 = sack.Velocity2 {}
+    pub collider: sack.Collider2 = sack.Collider2.circle(14.0)
+    pub sprite: sack.Sprite = sack.Sprite { image: ENEMY }
+    pub enemy: Enemy = Enemy {}
+}
+```
+<!-- /include -->
+
+The world has one queue per kind. `new_enemies` in the world struct above is the queue for this one. A system takes the queue and names only what varies.
+
+<!-- include: examples/swarm/swarm.blood item="fn next_wave" -->
+```blood
+fn next_wave(mut new_enemies: sack.Spawns<EnemyKind>, mut score: Score, mut rng: sack.Rng, enemy: sack.Store<Enemy>) {
+    if !enemy.is_empty() { return }
+    score.wave += 1
+    for _ in 0..(4 + 2 * score.wave) {
+        let along = rng.range(-ARENA, ARENA)
+        let at = match rng.below(4) {
+            0 => math.Vec2.new(along, ARENA)
+            1 => math.Vec2.new(along, -ARENA)
+            2 => math.Vec2.new(ARENA, along)
+            _ => math.Vec2.new(-ARENA, along)
+        }
+        new_enemies.add(EnemyKind { transform: sack.Transform2.at(at) })
+    }
+}
+```
+<!-- /include -->
+
+The entity arrives when the running hook returns, which is also when a killed entity's components go. `Spawns.spawn` hands out the id at once, for a component that links to the new entity.
+
+| | The sketch | With kinds |
+|---|---|---|
+| Swarm systems that take the whole world | 3 | 1, `restart` |
+| Lines of Swarm | 306 | 321 |
+| Lines of the viewer | 87 | 108 |
+| Passing tests | 34 | 39 |
+| Must-fail cases | 10 | 14 |
+
+- **The design table says what spawns what.** It gained a Kinds section and a Spawns column. `fire` is listed as writing `Player` and spawning `ShotKind`, where it used to write every component.
+- **The queues are typed, one per kind.** A queue holds one struct type, which Blood can store. The general command buffer that the designers ruled out is still not expressible.
+- **Four other shapes were tried and rejected.** A derive on the kind that spawns at once compiles, but its system takes every store by `mut`. A trait the world implements once per kind is refused as `overlapping_impl`. A generic method on the world trait is refused as `not_built_yet`. A buffer of stored closures is refused because a stored closure cannot capture. These are the implementer's probes and were not rerun.
+
+It has costs of its own.
+
+- **A spawned entity arrives one hook late.** A new enemy starts to move one step later than in the sketch, and a shot can first hit one step later. Swarm's tests pass with their original values. An engine test pins when queued entities arrive.
+- **A kind costs a struct and a world field.** That is why Swarm and the viewer grew. Each of the viewer's four entities is spawned once, so a kind buys it only the row in the design table. A hook that holds the whole world may still call `ids.spawn()` and `Store.add`.
+- **The table does not show default values.** The derive sees that a field has a default and not what it is.
+- **The world's derive grew by about 80 lines**, counted from the diff.
+- **Frame time is not settled.** Three benchmark runs before the change gave 2.18, 2.09, and 1.87 ms, and three after gave 2.24, 1.98, and 2.21 ms. The ranges overlap. Single runs on this machine ranged from 1.3 to 4.4 ms.
 
 ## 3. How game code reaches the engine
 
@@ -683,7 +747,7 @@ The first draft of this document said game code should use Blood's `math.Vec2`. 
 
 This is a sequence, not a plan. Each step ends in something that runs.
 
-1. **Turn the `ecs` sketch into the engine's core.** Started. The sketch's code now lives in `engine/sack`, `examples/`, and `tools/`, inside the root workspace. Still to do: shorten spawning, write one larger game to see how signatures read with dozens of component types, and remove the two scene sketches when the owner says so.
+1. **Turn the `ecs` sketch into the engine's core.** Started. The sketch's code now lives in `engine/sack`, `examples/`, and `tools/`, inside the root workspace, and spawning goes through kinds. Still to do: write one larger game to see how signatures read with dozens of component types, and remove the two scene sketches when the owner says so.
 2. **The first platform program.** On Windows, with SDL3 and SDL's GPU API, open a window, draw a textured quad with depth using one Slang shader, read a gamepad, play a tone, and draw one line of text.
 3. **The first milestone.** A 2D game and a 3D viewer together. Swarm runs in a window with sprites, keyboard and gamepad input, sound, and a HUD. A glTF mesh is shown with a perspective camera, a light, and depth. Both pass their headless tests.
 4. **Three desktops.** Linux including a Steam Deck, and macOS. A CI job per OS runs `blood check`, `blood test`, and `blood lint`.
@@ -715,9 +779,9 @@ Everything below was run on the development machine (Windows 11) on 2026-12-28. 
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine, Swarm, and the viewer | `blood check` and `blood test` at the repository root | Check passes. 34 tests pass |
-| The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 1 resource, 17 systems with reads and writes, one entity's view, and the state as JSON |
-| What the engine's shape forbids | `sh engine/refusals.sh` | All 10 cases are refused as expected |
+| The engine, Swarm, and the viewer | `blood check` and `blood test` at the repository root | Check passes. 39 tests pass |
+| The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 14 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |

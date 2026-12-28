@@ -6,7 +6,7 @@ Each folder here holds one or more Blood workspaces, except `ecs/`, whose code b
 |---|---|---|
 | [`limits/`](limits/) | Compiler prototypes for the language limits that shape the API | 8 tests pass |
 | [`refusals/`](refusals/) | Seven small fixtures that the compiler must refuse, each with the expected message in `expect.txt` | All seven are refused as expected |
-| [`ecs/`](ecs/) | The design the owner chose. An entity component system with components added and removed at run time, and a tool that prints the design. Its code moved to `engine/sack`, `examples/`, `tools/design`, and `engine/refusals`. The designer's rationale stays here | 34 tests pass at the repository root, and the 10 refusal cases are refused as expected |
+| [`ecs/`](ecs/) | The design the owner chose. An entity component system with components added and removed at run time, and a tool that prints the design. Its code moved to `engine/sack`, `examples/`, `tools/design`, and `engine/refusals`. The designer's rationale stays here | Its tests and its refusal cases now run from the repository root |
 | [`rebuilt-scene/`](rebuilt-scene/) | A gameplay API where the game owns every position and describes the picture again each frame | 26 tests pass |
 | [`retained-scene/`](retained-scene/) | A gameplay API where the engine owns a scene that persists and the game holds typed handles | 15 tests pass |
 

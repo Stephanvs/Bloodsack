@@ -4,13 +4,15 @@ namespace sack
 /// What the engine can do with a game's world without knowing its components.
 ///
 /// A game never implements this by hand. It writes `@derive(sack.World)` on a struct that has
-/// one `sack.Entities` field, one `sack.Store<C>` field per component type, and any other field
-/// as a resource, which is a single value every system can be handed.
-@deriver(sack.derive_world)
+/// one `sack.Entities` field, one `sack.Store<C>` field per component type, one `sack.Spawns<K>`
+/// field per kind of entity that systems spawn, and any other field as a resource, which is a
+/// single value every system can be handed.
+@deriver(sack.derive_world, uses: [sack.Entity])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
     fn kill(mut w: Self, e: Entity)
-    /// Drops the components of every killed entity from every store.
+    /// Creates the entities that wait in every `sack.Spawns` queue. Then drops the components of
+    /// every killed entity from every store. The engine calls it after each hook.
     fn flush(mut w: Self)
     /// Every living entity.
     fn live(w: Self) -> Vec<Entity>
@@ -20,7 +22,7 @@ pub trait World {
     fn dump_entity(w: Self, e: Entity, mut out: str)
     /// Writes the resources as JSON members.
     fn dump_resources(w: Self, mut out: str)
-    /// Lists the component types and the resources, with their docs and fields.
+    /// Lists the component types, the kinds and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
 }
 
@@ -36,16 +38,36 @@ pub struct ComponentInfo {
     pub fields: str
 }
 
+/// One kind of entity, as the world declares it.
+pub struct KindInfo {
+    /// The type's name: `EnemyKind`.
+    pub name: str
+    /// The world's queue for it: `new_enemies`.
+    pub field: str
+    /// The type's doc comment.
+    pub doc: str
+    /// The components an entity of this kind starts with, in the order the kind declares them.
+    pub components: Vec<str>
+    /// The ones among them that have no default, so every spawn gives them.
+    pub given: Vec<str>
+}
+
 /// What a world struct declares. Filled by derived code.
 pub struct Layout {
     pub world: str = ""
     pub components: Vec<ComponentInfo> = []
+    pub kinds: Vec<KindInfo> = []
     pub resources: Vec<ComponentInfo> = []
 }
 
 /// Called by derived code.
 pub fn Layout.component(mut l: Layout, name: str, field: str, doc: str, fields: str) {
     l.components.push(ComponentInfo { name: name.clone(), field: field.clone(), doc: doc.clone(), fields: fields.clone() })
+}
+
+/// Called by derived code. `components` and `given` are comma-separated type names.
+pub fn Layout.kind(mut l: Layout, name: str, field: str, doc: str, components: str, given: str) {
+    l.kinds.push(KindInfo { name: name.clone(), field: field.clone(), doc: doc.clone(), components: split_names(components), given: split_names(given) })
 }
 
 /// Called by derived code. The doc on the world's field wins over the doc on the type.
@@ -57,15 +79,16 @@ pub fn Layout.resource(mut l: Layout, name: str, field: str, doc: str, type_doc:
 /// Called by derived code.
 pub fn Layout.named(mut l: Layout, world: str) { l.world = world.clone() }
 
-/// Removes an entity and all its components now. Needs the whole world, so a system that calls it
-/// takes the whole world by `mut` and shows up in the design table as writing everything. A system that
-/// lists its stores calls `Entities.kill` instead.
+/// Removes an entity and all its components now. It flushes the world, so queued entities arrive
+/// too. Needs the whole world, so a system that calls it takes the whole world by `mut` and shows up
+/// in the design table as writing everything. A system that lists its stores calls `Entities.kill`
+/// instead.
 pub fn despawn<W: World>(mut w: W, e: Entity) {
     World.kill(mut w, e)
     World.flush(mut w)
 }
 
-/// What a world declares: its component types and its resources.
+/// What a world declares: its component types, its kinds and its resources.
 pub fn layout<W: World>(w: W) -> Layout {
     let out = Layout {}
     World.layout(w, mut out)
@@ -80,6 +103,7 @@ pub fn components_of<W: World>(w: W, e: Entity) -> Vec<str> {
 }
 
 /// The entities and resources as JSON: `{"entities":[{"id":"0v1","Enemy":{}}],"resources":{}}`.
+/// An entity that still waits in a `sack.Spawns` queue is not in it.
 pub fn dump_world<W: World>(w: W) -> str {
     let out = "{\"entities\":["
     let all = World.live(w)
@@ -134,9 +158,14 @@ priv fn type_text(s: std.meta.Schema, t: std.meta.Ty) -> str {
 }
 
 /// The definition of `C` when `t` is `sack.Store<C>`.
-priv fn store_item(s: std.meta.Schema, t: std.meta.Ty) -> Option<std.meta.Def> {
+priv fn store_item(s: std.meta.Schema, t: std.meta.Ty) -> Option<std.meta.Def> { item_of(s, t, "sack.Store") }
+
+/// The definition of `K` when `t` is `sack.Spawns<K>`.
+priv fn spawns_item(s: std.meta.Schema, t: std.meta.Ty) -> Option<std.meta.Def> { item_of(s, t, "sack.Spawns") }
+
+priv fn item_of(s: std.meta.Schema, t: std.meta.Ty, owner: str) -> Option<std.meta.Def> {
     let .Named { def, args } = std.meta.ty_node(s, t) else { return .None }
-    if std.meta.def_info(s, def).path != "sack.Store" || args.len() != 1 { return .None }
+    if std.meta.def_info(s, def).path != owner || args.len() != 1 { return .None }
     let .Named { def: item, args: _ } = std.meta.ty_node(s, args[0]) else { return .None }
     .Some(item)
 }
@@ -162,13 +191,15 @@ priv fn derived(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
 }
 
 @budget(max_steps: 4000000)
-pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan {
+pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let target = std.meta.def_info(s, s.target)
     let .Struct { linear: _, fields } = target.shape else {
         return std.meta.DerivePlan.Refuse { field: "", reason: "`sack.World` derives for a struct" }
     }
     let ids = ""
+    let homes: Map<str, str> = Map.new()
     for f in fields {
+        if store_item(s, f.ty) is .Some(item) { homes.insert(std.meta.def_info(s, item).path.clone(), f.name.clone()) }
         if !is_entities(s, f.ty) { continue }
         if !ids.is_empty() {
             return std.meta.DerivePlan.Refuse { field: f.name.clone(), reason: "a world has one `sack.Entities` field, and `${ids}` is already it" }
@@ -185,6 +216,7 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan {
     let third = std.meta.param(mut b, 2)
     let world = target.name.clone()
     let flush: Vec<std.meta.Expr> = []
+    let purge: Vec<std.meta.Expr> = []
     let names: Vec<std.meta.Expr> = []
     let dump: Vec<std.meta.Expr> = []
     let resources: Vec<std.meta.Expr> = []
@@ -200,10 +232,19 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan {
             }
             seen.push(name.clone())
             let shape = fields_text(s, item)
-            flush.push(quote { sack.Store.purge(mut $w.$field, $w.$ids) })
+            purge.push(quote { sack.Store.purge(mut $w.$field, $w.$ids) })
             names.push(quote { sack.Store.name_if($w.$field, $second, $name, mut $third) })
             dump.push(quote { sack.Store.dump_if($w.$field, $second, $name, mut $third) })
             layout.push(quote { sack.Layout.component(mut $second, $name, $field, sack.Store.about($w.$field), $shape) })
+            continue
+        }
+        if spawns_item(s, f.ty) is .Some(kind) {
+            let plan = plan_kind(mut b, s, field, ids, kind, homes)?
+            let name = std.meta.def_info(s, kind).name.clone()
+            let components = std.text.join(plan.components, ",")
+            let given = std.text.join(plan.given, ",")
+            flush.push(plan.land)
+            layout.push(quote { sack.Layout.kind(mut $second, $name, $field, sack.Spawns.about($w.$field), $components, $given) })
             continue
         }
         let key = if resources.is_empty() { "\"${f.name}\":" } else { ",\"${f.name}\":" }
@@ -216,6 +257,8 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan {
         resources.push(quote { sack.dump_member(mut $second, $key, $w.$field) })
         layout.push(quote { sack.Layout.resource(mut $second, $name, $field, $doc, sack.about_of($w.$field), $shape) })
     }
+    // Queues land before the purge, so an entity killed while it waited loses what it just got.
+    flush.append_move(move purge)
     flush.push(quote { sack.Entities.retire(mut $w.$ids) })
     std.meta.emit(b, [
         derived("kill", quote { sack.Entities.kill(mut $w.$ids, $second) }),

@@ -20,7 +20,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
-| `tools/design/` | Prints Swarm's components, its systems with what each reads and writes, one entity's view, and the state as JSON |
+| `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
 | `website/` | The public site (after the first playable milestone) |
