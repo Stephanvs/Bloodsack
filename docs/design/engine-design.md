@@ -1,6 +1,6 @@
 # Bloodsack engine design
 
-This is a proposal, dated 2026-12-28. Nothing in it is implemented yet.
+This is a proposal, dated 2026-12-28. Nothing in it is implemented yet. The owner decided the open questions on the same day, and each numbered section ends with that decision.
 
 Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org), for games that a coding agent writes as code. This document picks the shape of the engine before any engine code exists. Each decision lists the options, what speaks for and against each one, and a recommendation.
 
@@ -18,23 +18,23 @@ Four findings moved the starting assumptions.
 
 ## Decisions at a glance
 
-| # | Decision | Recommendation | Status |
+| # | Decision | Recommended | Decided on 2026-12-28 |
 |---|---|---|---|
-| 1 | How close the API stays to ClayEngine | Same experience, own API | Owner decides |
-| 2 | How a game is structured | One owned state struct with static hooks. Start from the `rebuilt-scene` sketch and test a retained scene before 3D | Owner decides. The reviews disagree |
-| 3 | How game code reaches the engine | One explicit context parameter | Recommended. Both designs agree |
-| 4 | What "fully in Blood" means | Blood engine, C libraries behind a boundary, replaceable later | Owner decides |
-| 5 | Which libraries do the platform work | SDL3 for window, input, and audio. wgpu-native for the GPU | Needs a spike |
-| 6 | How rendering is organised | One GPU contract, WGSL shaders, 2D first | Recommended |
-| 7 | Where physics comes from | A solver in Blood for 2D. Decide 3D when 3D starts | Recommended |
-| 8 | How in-game UI is built | An engine UI kit drawn by the engine renderer | Recommended |
-| 9 | How audio reaches the speakers | Blood's `audio` package for mixing, the platform library for the device | Recommended |
-| 10 | How hot reload works | Snapshot and restart everywhere, native reload where it is proven | Needs a spike |
-| 11 | How games are tested | Headless fixed-step runs inside `blood test` | Recommended |
-| 12 | Which platforms, in which order | Desktop first, web and mobile second, consoles when Blood can target them | Owner decides |
-| 13 | How the monorepo is laid out | Role-named folders, one pinned toolchain | Done for the root |
-| 14 | What the website is built with | A static site generator now, Blood later | Owner decides |
-| 15 | What game code types on every call | The namespace `sack`, with the engine's own vector types | Owner decides |
+| 1 | How close the API stays to ClayEngine | Same experience, own API | As recommended |
+| 2 | How a game is structured | Start from the `rebuilt-scene` sketch and test a retained scene before 3D | An entity component system with run-time components, pending the `ecs` sketch |
+| 3 | How game code reaches the engine | One explicit context parameter | Stands |
+| 4 | What "fully in Blood" means | Blood engine, C libraries behind a boundary, replaceable later | As recommended |
+| 5 | Which libraries do the platform work | SDL3 with a WebGPU library | SDL3 with SDL's GPU API |
+| 6 | How rendering is organised | An engine-owned GPU contract, WGSL shaders, 2D first | An engine-owned GPU contract, Slang shaders with HLSL as the fallback, 2D and 3D in the first milestone |
+| 7 | Where physics comes from | A solver in Blood for 2D. Decide 3D when 3D starts | Solvers in Blood for 2D and for 3D |
+| 8 | How in-game UI is built | An engine UI kit drawn by the engine renderer | As recommended |
+| 9 | How audio reaches the speakers | Mix in Blood, push to the platform's audio stream | As recommended |
+| 10 | How hot reload works | Snapshot and restart everywhere, native reload where it is proven | Restart only for now |
+| 11 | How games are tested | Headless fixed-step runs inside `blood test` | As recommended, plus a tool that answers questions about the design |
+| 12 | Which platforms, in which order | Desktop first, web and mobile second, consoles when Blood can target them | As recommended |
+| 13 | How the monorepo is laid out | Role-named folders, one pinned toolchain | Not asked. The root is set up this way |
+| 14 | What the website is built with | A static site generator now, Blood later | No website yet |
+| 15 | What game code types on every call | The namespace `sack`, with the engine's own vector types | `sack`, with Blood's `math` types if the engine can dump them |
 
 ## Goals
 
@@ -107,9 +107,11 @@ ClayEngine's own documentation says its names are borrowed. Scene code uses Thre
 
 The repository `README.md` tagline is word for word ClayEngine's landing-page headline. The owner should choose a different one.
 
+**Decision, 2026-12-28.** Option B, an own API. The owner wants the ease of writing 2D and 3D games that ClayEngine offers, in Blood, and not a copy of ClayEngine. Resemblance to ClayEngine is therefore not an argument in any other decision.
+
 ## 2. How a game is structured
 
-Two designers each designed the gameplay API from the same brief, without seeing the other's work, and each wrote the same small game against it. The game is Swarm, a top-down arena shooter with waves, projectiles, a HUD, pause, and a saved high score. One designer ran on Claude Opus and one on `gpt-6.1-sol`. A third run judged the results, and two more reviewed this document. Both designs are in this repository as workspaces that type-check and pass their tests:
+Two designers each designed the gameplay API from the same brief, without seeing the other's work, and each wrote the same small game against it. The game is Swarm, a top-down arena shooter with waves, projectiles, a HUD, pause, and a saved high score. One designer ran on Claude Opus and one on `gpt-6.1-sol`. A third run judged the results, and two more reviewed this document. The owner has since chosen a third shape, an entity component system, which neither design is. The decision is at the end of this section. Both designs are in this repository as workspaces that type-check and pass their tests:
 
 - [`sketches/rebuilt-scene`](sketches/rebuilt-scene/) has 26 passing tests, and its Swarm is 177 lines. Its API is listed in [`api-rebuilt-scene.md`](api-rebuilt-scene.md).
 - [`sketches/retained-scene`](sketches/retained-scene/) has 15 passing tests, and its Swarm is 125 lines. Its API is listed in [`api-retained-scene.md`](api-retained-scene.md). Part of that brevity comes from an engine that knows this one game's actions, such as `fire_held` and `restart_pressed`.
@@ -310,6 +312,24 @@ The first milestone is 2D, where the two designs differ least. Every step from A
 - **Ids scoped to their owner.** An id from one pool or scene can silently address an object in another.
 - **State that changes shape.** A new field with a default loads. A renamed or retyped field has no migration path yet.
 
+### The owner chose an entity component system
+
+**Decision, 2026-12-28.** None of the options above. The engine is an entity component system. Entities are ids. Components are added and removed at run time. Systems query by component set.
+
+The owner gave two reasons. Larger games have behaviour that overlaps between kinds, and composition handles that where a loop per kind does not. And systems that declare what they read and write let an agent query the design and load one system, where one large state value would fill its context with things it does not need.
+
+An ECS also changes the ownership question above. The engine owns identity and storage. The game owns the component types and the systems. Hierarchy, animation, and physics bodies become components.
+
+Both designers rejected an ECS. The brief had framed gameplay as one loop over a few entity kinds, so that rejection is weak evidence.
+
+Whether Blood can express typed queries over several components with in-place mutation is not known. A third sketch, `ecs`, settles it with the same reference game and the same tests. If plain Blood cannot express it cleanly, the next attempt generates the queries with a derive. The two existing sketches stay as baselines until the comparison is done.
+
+The owner also asked for a tool that answers questions about the design. Its first version has three outputs:
+
+- a design table of every component and every system, with what each system reads and writes and the order systems run in,
+- an entity view that lists the components of one entity and every system that touches it,
+- a live state dump that writes the entities and their component values as JSON at a chosen step.
+
 ## 3. How game code reaches the engine
 
 Blood offers two mechanisms, and both designers picked the same one.
@@ -321,6 +341,8 @@ Blood offers two mechanisms, and both designers picked the same one.
 | C. A context for per-frame data and services for devices | Devices get swappable layers | Two mechanisms in game code |
 
 **Recommendation.** Option B. Services appear once, below the game, at the platform boundary (decision 5). Blood's effect system pays off here. The game cannot reach the clock, the disk, or the network, so every run is a function of its seed, its saves, and its input.
+
+**Decision, 2026-12-28.** Stands. Under an ECS a system receives the world and the engine's resources as explicit parameters. Services stay at the platform boundary.
 
 ## 4. What "fully in Blood" means
 
@@ -335,6 +357,8 @@ Blood's own `ui` package is not fully Blood. It links C, Objective-C, and JavaSc
 **Recommendation.** Option C. The boundary is a small set of Blood services in one package. The C libraries live behind it and nowhere else. Game code and the rest of the engine never see a C type.
 
 **What would change this.** If the owner reads "fully implemented in Blood" as option A, the platform work in decision 5 becomes the first several months of the project.
+
+**Decision, 2026-12-28.** Option C, staged.
 
 ## 5. Which libraries do the platform work
 
@@ -356,6 +380,8 @@ SDL3 covers three of the four on every desktop target. Its platform list include
 **The spike that settles it.** Before committing, build both A and B on Windows for one week. Each must open a window, draw a textured quad with a depth buffer, read a gamepad, and play a tone. Compare the size of the Blood bindings, the shader workflow, and the build friction. The spike should also choose between wgpu-native and Dawn. The claim that neither has a console backend rests on one web search that found none. Check it again during the spike.
 
 **A known limit.** Only a local package may hold `std.Unsafe`. Blood refuses it to every external dependency, even with `allow_ffi` (`std/ffi/ptr.blood`). Inside this repository the bindings are local. A game in its own repository that fetches the engine makes them external, and they would be refused. There are three ways out. The bindings can use typed `extern service` signatures that need no `std.Unsafe`. Each game can vendor the platform package as local source. Or games can live in a checkout of the engine. The spike should find out whether the first way works for SDL3 and for the GPU library.
+
+**Decision, 2026-12-28.** Option A, SDL3 with SDL's GPU API. The owner prefers one dependency and the console path over one shader language. Two consequences follow. Shaders are compiled per backend (decision 6). And a later web target needs a second backend behind the engine's GPU contract, because SDL's GPU API has no WebGPU backend. Platform work still starts with the smallest end-to-end program, which opens a window, draws a textured quad with depth, reads a gamepad, and plays a tone.
 
 ## 6. How rendering is organised
 
@@ -381,6 +407,8 @@ Four choices are worth making now. The rest can wait for the first working rende
 
 **The renderer belongs to the engine, not to the platform backend.** Both sketches hand the backend a finished description of the frame, which would make every port write its own renderer. The engine should own one renderer that turns the frame description into calls on the GPU contract. A port then supplies the contract and the window. It does not supply a renderer. Neither sketch proves that a port can be that small, so the spike in decision 5 should.
 
+**Decision, 2026-12-28.** The engine owns its GPU contract (option A in the contract table). Shaders are written in Slang, with HLSL as the fallback if Slang does not fit a target. Slang is a shading language hosted by Khronos. Its site lists Direct3D 12, Vulkan, Metal, and WebGPU as targets, names DXIL, SPIR-V, and MSL as outputs, and says it compiles most existing HLSL as is ([shader-slang.org](https://shader-slang.org)). Whether Slang's output feeds SDL's GPU API directly or through SDL_shadercross is for the first platform program to find out. The first milestone covers 2D and 3D together, so the contract needs a depth attachment from the start.
+
 ## 7. Where physics comes from
 
 Three other decisions constrain this one. A hook cannot declare `needs` (decision 3), so a hook cannot call a solver that sits behind a service. The frame is one function with no `needs`, which is what lets a test run with nothing to provide (decision 11). And all state must live in the one value that a snapshot carries (decision 10).
@@ -397,6 +425,8 @@ For 3D rigid bodies, choose between options A and C when 3D work starts. Candida
 
 The engine steps physics after each fixed update. Collision events are drained by the game, never delivered to callbacks.
 
+**Decision, 2026-12-28.** Option A for 2D and for 3D. Both solvers are written in Blood, so all physics state stays in the world and every run stays reproducible. The owner accepts that a 3D solver with stable stacking and joints is months of specialist work.
+
 ## 8. How in-game UI is built
 
 | Option | For | Against |
@@ -408,6 +438,8 @@ The engine steps physics after each fixed update. Collision events are drained b
 **Recommendation.** Option B. The builder API follows the style of `ui.View` (`v.col(..) { mut v => .. }` with messages as enum values), so authors who know Blood's `ui` feel at home and a later move to option A stays cheap.
 
 Text needs glyphs. The choices are a TrueType rasterizer written in Blood, a C rasterizer through FFI, or font atlases baked offline by a tool. The spike in decision 5 should include drawing one line of text so this choice gets a measured answer.
+
+**Decision, 2026-12-28.** Option B, an engine UI kit.
 
 ## 9. How audio reaches the speakers
 
@@ -422,6 +454,8 @@ Blood's `audio` package mixes and processes sound in pure Blood but cannot open 
 **Recommendation.** Option A. The engine mixes with `audio` on the game side and pushes finished blocks through a ring buffer, which keeps the FFI boundary one-directional. The first formats are WAV and FLAC, because Blood already decodes them. An OGG Vorbis decoder is the next addition.
 
 **What would change this.** If measured latency through the ring buffer is too high for rhythm games, option B becomes necessary.
+
+**Decision, 2026-12-28.** Option A, mix in Blood and push.
 
 ## 10. How hot reload works
 
@@ -441,6 +475,8 @@ Snapshot and restart already works in the `rebuilt-scene` sketch. Its test "a re
 
 Assets reload in place. Blood's `watch` package can report file changes, and the engine swaps textures and sounds by path.
 
+**Decision, 2026-12-28.** Option C, restart only for now. No reload machinery is built yet. The live state dump from decision 2 still writes the world as JSON, so restoring from a dump can be added later without changing game code.
+
 ## 11. How games are tested
 
 This is where Blood gives Bloodsack something other engines lack. A game is one state value plus hooks that cannot reach the outside world (decision 3), so a test is ordinary code with no window and no fakes to wire.
@@ -457,6 +493,8 @@ This is where Blood gives Bloodsack something other engines lack. A game is one 
 | B. A `sack` tool written in Blood that wraps those and adds `new`, `capture`, and `build` | One front door for agents, with stable exit codes | A tool to maintain before there is an engine |
 
 **Recommendation.** Option A now. Add option B when asset baking and packaging need a home.
+
+**Decision, 2026-12-28.** Headless runs under `blood test` stand. The design tool from decision 2 needs a home, so the working assumption is option B, a `sack` command-line tool whose first job is that tool. The owner was not asked about the command line directly.
 
 ## 12. Which platforms, in which order
 
@@ -479,6 +517,8 @@ This is where Blood gives Bloodsack something other engines lack. A game is one 
 **Consoles** need three things that do not exist yet. Blood's compiler has no console target, and its target list is closed in the compiler source. Blood takes no outside pull requests, so a console target depends on the Blood authors or on a private fork of the compiler. Each console also needs a licensed SDK under NDA, which means the port lives in a private repository.
 
 What the design does about consoles now is limited and deliberate. Platform code stays behind the boundary from decision 4. The engine core holds no OS assumptions and no global state. SDL3, the recommended first backend, has console forks for licensed developers. That keeps a port possible. It does not make one likely soon, and the roadmap should not promise it.
+
+**Decision, 2026-12-28.** Option A, desktop first. Consoles wait until Blood can target them.
 
 ## 13. How the monorepo is laid out
 
@@ -517,6 +557,8 @@ Three rules keep the workspace healthy:
 
 **Recommendation.** Option C. The documentation's first reader is an agent, so the docs are Markdown in the repository and ship inside every project. The site renders the same files.
 
+**Decision, 2026-12-28.** None of the options above. There is no website until the first playable milestone exists. The documents stay as Markdown in the repository.
+
 ## 15. What game code types on every call
 
 Blood has no imports, so the engine's namespace appears on every engine call in every game.
@@ -530,6 +572,8 @@ Blood has no imports, so the engine's namespace appears on every engine call in 
 
 **Recommendation.** `sack`. The `rebuilt-scene` designer counted it 66 times in the 177 lines of Swarm, which is the argument for four letters.
 
+**Decision, 2026-12-28.** `sack`.
+
 ### The vector types
 
 The first draft of this document said game code should use Blood's `math.Vec2`. The compiler says otherwise for any state that must be saved. `@derive(std.Json)` on a struct that holds a `math.Vec2` is refused, because `math` types have no `Json` impl. Writing that impl in the engine's package is refused too, as `orphan_impl` (both measured).
@@ -541,29 +585,28 @@ The first draft of this document said game code should use Blood's `math.Vec2`. 
 
 **Recommendation.** Option A now. Revisit option B when snapshots need versioning or a binary format.
 
+**Decision, 2026-12-28.** Option B, if it works. Game code uses Blood's `math` types, and the engine's component derive writes state dumps through an engine trait that the engine implements for them. The `ecs` sketch checks that. If it does not work, the engine uses its own vector types (option A).
+
 ## Suggested order of work
 
 This is a sequence, not a plan. Each step ends in something that runs.
 
-1. **Repair the base.** In `rebuilt-scene`, hide `Pool.items` and replace the `bodies` hook with bodies the engine owns.
-2. **Spikes.** Settle decision 5 on Windows. Prove native hot reload on Linux or macOS. Draw one line of text.
-3. **A 2D slice.** Swarm runs in a window on Windows with sprites, keyboard and gamepad input, sound, and a HUD, and passes the same headless tests it passes today.
+1. **The `ecs` sketch.** Build the third sketch from decision 2 with the same reference game and tests, compare the three, and keep one.
+2. **The first platform program.** On Windows, with SDL3 and SDL's GPU API, open a window, draw a textured quad with depth using one Slang shader, read a gamepad, play a tone, and draw one line of text.
+3. **The first milestone.** A 2D game and a 3D viewer together. Swarm runs in a window with sprites, keyboard and gamepad input, sound, and a HUD. A glTF mesh is shown with a perspective camera, a light, and depth. Both pass their headless tests.
 4. **Three desktops.** Linux including a Steam Deck, and macOS. A CI job per OS runs `blood check`, `blood test`, and `blood lint`.
-5. **Settle the scene for 3D.** Write the second reference game from decision 2 in both sketches, then keep one.
-6. **3D basics.** A glTF mesh, a perspective camera, a light, and depth.
-7. **The web.** The wasm32 target and a site with a playable demo.
+5. **Physics.** The 2D solver, then the 3D solver, both in Blood.
+6. **The web.** The wasm32 target, which needs a second GPU backend behind the engine's contract.
 
-## Questions only the owner can answer
+## What is still open
 
-Each question has the default this document assumed.
+The owner's decisions leave these questions to experiments.
 
-1. **ClayEngine.** Is the licence clause acceptable risk, and how close should names stay? The default is an own API with open-source vocabularies.
-2. **Who owns the world.** A picture rebuilt each frame, a retained scene with handles, or a split? The default is game-owned state from the `rebuilt-scene` sketch for the 2D milestone, with a second reference game before 3D.
-3. **Fully in Blood.** May C libraries sit behind a boundary? The default is yes, staged.
-4. **First milestone.** 2D or 3D first? The default is 2D.
-5. **Consoles.** Is "when Blood can target them" acceptable? The default is yes.
-6. **Website.** Static generator now, or Blood from the start? The default is a static generator now.
-7. **Namespace.** Is `sack` the name? The default is yes.
+1. **Can Blood express a dynamic ECS?** The `ecs` sketch answers it.
+2. **How does Slang feed SDL's GPU API?** The first platform program answers it.
+3. **How does a game outside this repository use the FFI bindings?** Blood refuses `std.Unsafe` to external dependencies (decision 5).
+4. **When does Blood link reload images on Windows?** Nothing depends on it now.
+5. **When does Blood gain a console target?** Nothing can be promised before it does.
 
 ## Evidence
 

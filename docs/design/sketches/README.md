@@ -9,7 +9,7 @@ Each folder here holds one or more Blood workspaces. None of it is engine code, 
 | [`rebuilt-scene/`](rebuilt-scene/) | A gameplay API where the game owns every position and describes the picture again each frame | 26 tests pass |
 | [`retained-scene/`](retained-scene/) | A gameplay API where the engine owns a scene that persists and the game holds typed handles | 15 tests pass |
 
-The two `*-scene` sketches are competing designs for the same API. Each contains the same reference game, Swarm, written against it. Decision 2 in [`engine-design.md`](../engine-design.md) compares them.
+The two `*-scene` sketches are competing designs for the same API. Each contains the same reference game, Swarm, written against it. Decision 2 in [`engine-design.md`](../engine-design.md) compares them. The owner has since chosen an entity component system, which neither of them is. A third sketch, `ecs`, will join them for a three-way comparison.
 
 ## Where the two designs came from
 
