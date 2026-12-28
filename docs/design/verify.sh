@@ -5,7 +5,8 @@
 # docs/design/sketches/*.md still matches the sketch sources, and that each api-NAME.md
 # matches its sketch. Then it runs `blood check` at the repository root, `blood check`
 # plus `blood test` in every sketch workspace, and `blood check` in every fixture under
-# sketches/refusals, where the compiler must refuse with the text in expect.txt.
+# sketches/refusals, where the compiler must refuse with the text in expect.txt. A sketch
+# may bring its own refusals.sh, which this script runs too.
 # It also checks that every sketch workspace pins the same compiler as the root.
 # With --write it rewrites the quoted code and the API listings from the sources.
 # Needs `blood` and `python3` on PATH.
@@ -116,8 +117,8 @@ for ws in docs/design/sketches/*/workspace.blood docs/design/sketches/refusals/*
 	fi
 done
 
-for ws in docs/design/sketches/*-scene/; do
-	name=$(basename "$ws")
+for engine in docs/design/sketches/*/engine/; do
+	name=$(basename "$(dirname "$engine")")
 	python3 docs/design/gen_api.py "docs/design/sketches/$name" "$tmp"
 	refresh "$tmp" "docs/design/api-$name.md"
 done
@@ -137,6 +138,13 @@ for ws in docs/design/sketches/*/; do
 	if [ -f "${ws}workspace.blood" ]; then
 		echo "verify: blood check and blood test in $ws"
 		(cd "$ws" && blood check && blood test)
+	fi
+done
+
+for script in docs/design/sketches/*/refusals.sh; do
+	if [ -f "$script" ]; then
+		echo "verify: sh $script"
+		sh "$script" || status=1
 	fi
 done
 

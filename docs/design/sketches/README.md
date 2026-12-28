@@ -6,14 +6,17 @@ Each folder here holds one or more Blood workspaces. None of it is engine code, 
 |---|---|---|
 | [`limits/`](limits/) | Compiler prototypes for the language limits that shape the API | 8 tests pass |
 | [`refusals/`](refusals/) | Seven small fixtures that the compiler must refuse, each with the expected message in `expect.txt` | All seven are refused as expected |
+| [`ecs/`](ecs/) | The design the owner chose. An entity component system with components added and removed at run time, and a tool that prints the design | 34 tests pass, and its own 10 refusal cases are refused as expected |
 | [`rebuilt-scene/`](rebuilt-scene/) | A gameplay API where the game owns every position and describes the picture again each frame | 26 tests pass |
 | [`retained-scene/`](retained-scene/) | A gameplay API where the engine owns a scene that persists and the game holds typed handles | 15 tests pass |
 
-The two `*-scene` sketches are competing designs for the same API. Each contains the same reference game, Swarm, written against it. Decision 2 in [`engine-design.md`](../engine-design.md) compares them. The owner has since chosen an entity component system, which neither of them is. A third sketch, `ecs`, will join them for a three-way comparison.
+The two `*-scene` sketches are competing designs for the same API. Each contains the same reference game, Swarm, written against it. Decision 2 in [`engine-design.md`](../engine-design.md) compares them. The owner has since chosen an entity component system, which neither of them is. The `ecs` sketch is that design, with the same game. The two `*-scene` sketches stay as baselines for comparison.
 
 ## Where the two designs came from
 
 Two designers worked from the same brief and did not see each other's work. The `rebuilt-scene` designer ran on Claude Opus 5.6. The `retained-scene` designer ran on `gpt-6.1-sol`. A third run on `gpt-6.1-sol` judged both. A planned third designer on Grok was not available.
+
+The `ecs` sketch was written later by one designer on Claude Fable 5.2, after the owner chose that shape.
 
 Each folder has the designer's own `RATIONALE.md`. It states the alternatives the designer rejected and the places where the designer thinks the API reads worst.
 
@@ -44,4 +47,6 @@ Run everything from the repository root:
 sh docs/design/verify.sh
 ```
 
-The `retained-scene` sketch and two of the refusal fixtures depend on Blood's `math` package, which `blood` fetches from the Blood repository the first time.
+The `ecs` sketch can also print its own design. Run `blood run design.main -- 30 0` from `ecs/` for the component table, the system table, one entity's view, and the state at step 30.
+
+The `ecs` and `retained-scene` sketches and two of the refusal fixtures depend on Blood's `math` package, which `blood` fetches from the Blood repository the first time.

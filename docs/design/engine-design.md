@@ -21,7 +21,7 @@ Four findings moved the starting assumptions.
 | # | Decision | Recommended | Decided on 2026-12-28 |
 |---|---|---|---|
 | 1 | How close the API stays to ClayEngine | Same experience, own API | As recommended |
-| 2 | How a game is structured | Start from the `rebuilt-scene` sketch and test a retained scene before 3D | An entity component system with run-time components, pending the `ecs` sketch |
+| 2 | How a game is structured | Start from the `rebuilt-scene` sketch and test a retained scene before 3D | An entity component system with run-time components. The `ecs` sketch shows that Blood can express it |
 | 3 | How game code reaches the engine | One explicit context parameter | Stands |
 | 4 | What "fully in Blood" means | Blood engine, C libraries behind a boundary, replaceable later | As recommended |
 | 5 | Which libraries do the platform work | SDL3 with a WebGPU library | SDL3 with SDL's GPU API |
@@ -322,13 +322,103 @@ An ECS also changes the ownership question above. The engine owns identity and s
 
 Both designers rejected an ECS. The brief had framed gameplay as one loop over a few entity kinds, so that rejection is weak evidence.
 
-Whether Blood can express typed queries over several components with in-place mutation is not known. A third sketch, `ecs`, settles it with the same reference game and the same tests. If plain Blood cannot express it cleanly, the next attempt generates the queries with a derive. The two existing sketches stay as baselines until the comparison is done.
+Whether Blood can express this was not known when the owner decided. A third sketch, `ecs`, was built to find out, with the same reference game and the same tests. Its result is below.
 
 The owner also asked for a tool that answers questions about the design. Its first version has three outputs:
 
 - a design table of every component and every system, with what each system reads and writes and the order systems run in,
 - an entity view that lists the components of one entity and every system that touches it,
 - a live state dump that writes the entities and their component values as JSON at a chosen step.
+
+### What the `ecs` sketch showed
+
+Blood 0.0.25 can express it. [`sketches/ecs`](sketches/ecs/) has the same game, 34 passing tests, and the design tool. Its API is listed in [`api-ecs.md`](api-ecs.md), and its designer's reasoning is in [`sketches/ecs/RATIONALE.md`](sketches/ecs/RATIONALE.md).
+
+The game declares its world as one struct with a store per component type. A derive on that struct generates the component list, the state dump, and the removal of a dead entity from every store.
+
+<!-- include: docs/design/sketches/ecs/games/swarm/swarm.blood item="struct Swarm" -->
+```blood
+pub struct Swarm {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub collider: sack.Store<sack.Collider2> = sack.Store.new()
+    pub sprite: sack.Store<sack.Sprite> = sack.Store.new()
+    pub player: sack.Store<Player> = sack.Store.new()
+    pub enemy: sack.Store<Enemy> = sack.Store.new()
+    pub shot: sack.Store<Shot> = sack.Store.new()
+    pub safe: sack.Store<Safe> = sack.Store.new()
+    /// The wave, the points of this game and the best of all games.
+    pub score: Score = Score {}
+}
+```
+<!-- /include -->
+
+A system is a plain function that carries `@derive(sack.System)`. Its parameters say what it reads and what it writes, and the compiler enforces that. A join such as `sack.each3` visits every entity that has all the listed components.
+
+<!-- include: docs/design/sketches/ecs/games/swarm/swarm.blood item="fn chase" -->
+```blood
+fn chase(
+    mut velocity: sack.Store<sack.Velocity2>,
+    transform: sack.Store<sack.Transform2>, enemy: sack.Store<Enemy>, player: sack.Store<Player>,
+) {
+    let target = math.Vec2.ZERO
+    sack.read2(player, transform) { _, _, t => target = t.pos }
+    sack.each3(mut velocity, transform, enemy) { _, mut v, t, _ =>
+        v.linear = target.sub(t.pos).normalize_or_zero().scale(ENEMY_SPEED)
+    }
+}
+```
+<!-- /include -->
+
+The hook is the schedule. Systems run in the order of the calls.
+
+<!-- include: docs/design/sketches/ecs/games/swarm/swarm.blood item="fn fixed_update" -->
+```blood
+fn fixed_update(mut w: Swarm, mut cx: sack.Ctx) {
+    if game_over(w.player) { return }
+    System_for_next_wave(mut cx.run, mut w, mut cx.rng)
+    System_for_steer(mut cx.run, mut w.velocity, mut w.player, w.transform, cx.input, cx.camera)
+    System_for_chase(mut cx.run, mut w.velocity, w.transform, w.enemy, w.player)
+    sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+    System_for_stay_in_arena(mut cx.run, mut w.transform, w.player)
+    System_for_fire(mut cx.run, mut w, cx.input, cx.time)
+    System_for_cull_shots(mut cx.run, mut w.ids, w.transform, w.shot)
+    System_for_shots_hit_enemies(
+        mut cx.run, mut w.ids, mut w.score, mut cx.audio, mut cx.save, w.transform, w.collider, w.shot, w.enemy,
+    )
+    System_for_wear_off(mut cx.run, mut w.safe, cx.time)
+    System_for_enemies_hit_player(
+        mut cx.run, mut w.ids, mut w.player, mut w.safe, w.transform, w.collider, w.enemy, cx.time,
+    )
+    System_for_follow(mut cx.run, mut cx.camera, w.transform, w.player)
+}
+```
+<!-- /include -->
+
+Three things work as the owner asked.
+
+- **Components come and go at run time.** `Safe` is added to the player on a hit and removed when its timer ends. A test shows a system treating the player differently while the component is there.
+- **One system serves several kinds.** The engine's `motion` system moves the player, the enemies, and the shots, because all three have a transform and a velocity.
+- **The design can be queried.** `blood run design.main -- 30 0` prints the components, every system with what it reads and writes, the order, one entity's view, and the state as JSON. The tables come from the world struct and the system signatures, so they cannot drift from the code.
+
+The sketch also shows that two of the designers' objections do not hold. It needs no command buffer and no stored list of systems.
+
+It has costs.
+
+| | `ecs` | `rebuilt-scene` | `retained-scene` |
+|---|---|---|---|
+| Lines of Swarm | 306 | 177 | 125 |
+| Passing tests | 34 | 26 | 15 |
+| One frame with 10,000 enemies | 2.09 ms | 1.64 ms | not measured |
+
+- **The set of component types is fixed at compile time.** Blood has no type-erased storage, so the game declares the world struct. An entity gains and loses components at run time. A game cannot invent a new component type while it runs.
+- **Signatures are long, and the hook repeats them.** A system names every store it touches, and so does its call in the hook. Blood refuses a plain type alias, so there is no shorthand today.
+- **A system that takes the whole world writes everything.** Three of Swarm's fifteen systems do, mostly to spawn. The design table lists them as writing every component, which tells an agent less.
+- **Spawning takes one line per component.** An enemy is five lines.
+- **The derives depend on `std.meta`.** That is about 220 lines against a part of Blood that may change before 1.0.
+
+The decision stands. The two scene sketches stay in the repository as baselines until the owner removes them.
 
 ## 3. How game code reaches the engine
 
@@ -342,7 +432,7 @@ Blood offers two mechanisms, and both designers picked the same one.
 
 **Recommendation.** Option B. Services appear once, below the game, at the platform boundary (decision 5). Blood's effect system pays off here. The game cannot reach the clock, the disk, or the network, so every run is a function of its seed, its saves, and its input.
 
-**Decision, 2026-12-28.** Stands. Under an ECS a system receives the world and the engine's resources as explicit parameters. Services stay at the platform boundary.
+**Decision, 2026-12-28.** Stands. In the `ecs` sketch a system receives the stores and the engine resources it uses as explicit parameters, and those parameters are what the design table reads. Services stay at the platform boundary.
 
 ## 4. What "fully in Blood" means
 
@@ -494,7 +584,7 @@ This is where Blood gives Bloodsack something other engines lack. A game is one 
 
 **Recommendation.** Option A now. Add option B when asset baking and packaging need a home.
 
-**Decision, 2026-12-28.** Headless runs under `blood test` stand. The design tool from decision 2 needs a home, so the working assumption is option B, a `sack` command-line tool whose first job is that tool. The owner was not asked about the command line directly.
+**Decision, 2026-12-28.** Headless runs under `blood test` stand. The design tool from decision 2 needs no separate program. The `ecs` sketch reads the design by running the game's own hooks in a listing mode, so the tool is an engine call plus a small `main` in the game's workspace. Option A, plain `blood` commands, therefore stands for now. The owner was not asked about the command line directly.
 
 ## 12. Which platforms, in which order
 
@@ -585,13 +675,13 @@ The first draft of this document said game code should use Blood's `math.Vec2`. 
 
 **Recommendation.** Option A now. Revisit option B when snapshots need versioning or a binary format.
 
-**Decision, 2026-12-28.** Option B, if it works. Game code uses Blood's `math` types, and the engine's component derive writes state dumps through an engine trait that the engine implements for them. The `ecs` sketch checks that. If it does not work, the engine uses its own vector types (option A).
+**Decision, 2026-12-28.** Option B, if it works. Game code uses Blood's `math` types, and the engine's component derive writes state dumps through an engine trait that the engine implements for them. The `ecs` sketch confirms it. Its `sack.Dump` trait is implemented for `math` vectors, and the state dump shows them.
 
 ## Suggested order of work
 
 This is a sequence, not a plan. Each step ends in something that runs.
 
-1. **The `ecs` sketch.** Build the third sketch from decision 2 with the same reference game and tests, compare the three, and keep one.
+1. **Turn the `ecs` sketch into the engine's core.** Keep one sketch and remove the other two. Shorten spawning, and write one larger game to see how signatures read with dozens of component types.
 2. **The first platform program.** On Windows, with SDL3 and SDL's GPU API, open a window, draw a textured quad with depth using one Slang shader, read a gamepad, play a tone, and draw one line of text.
 3. **The first milestone.** A 2D game and a 3D viewer together. Swarm runs in a window with sprites, keyboard and gamepad input, sound, and a HUD. A glTF mesh is shown with a perspective camera, a light, and depth. Both pass their headless tests.
 4. **Three desktops.** Linux including a Steam Deck, and macOS. A CI job per OS runs `blood check`, `blood test`, and `blood lint`.
@@ -602,7 +692,7 @@ This is a sequence, not a plan. Each step ends in something that runs.
 
 The owner's decisions leave these questions to experiments.
 
-1. **Can Blood express a dynamic ECS?** The `ecs` sketch answers it.
+1. **How does the ECS read at scale?** Swarm has 8 component types. Signatures and the hook grow with every store a system touches, and nobody has written a game with 40 component types in it yet. The derives also depend on `std.meta`, which may change before 1.0.
 2. **How does Slang feed SDL's GPU API?** The first platform program answers it.
 3. **How does a game outside this repository use the FFI bindings?** Blood refuses `std.Unsafe` to external dependencies (decision 5).
 4. **When does Blood link reload images on Windows?** Nothing depends on it now.
@@ -624,6 +714,9 @@ Everything below was run on the development machine (Windows 11) on 2026-12-28. 
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
 | The workspace root | `blood check` at the repository root | `ok: check`. The workspace has no members yet, so this shows only that the manifest loads |
+| The `ecs` sketch | `blood check` and `blood test` in [`sketches/ecs/`](sketches/ecs/) | Check passes. 34 tests pass |
+| The `ecs` design tool | `blood run design.main -- 30 0` in `sketches/ecs/` | Prints 8 components, 1 resource, 17 systems with reads and writes, one entity's view, and the state as JSON |
+| What the `ecs` shape forbids | `sh docs/design/sketches/ecs/refusals.sh` | All 10 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |
@@ -633,7 +726,7 @@ Everything below was run on the development machine (Windows 11) on 2026-12-28. 
 | `math.Vec2` in saved state | `@derive(std.Json)` on a struct with a `math.Vec2` field | Refused: "`Vec2` has no `Json` impl" |
 | A `Json` impl for `math.Vec2` | `impl std.Json for math.Vec2` in another package | Refused: `orphan_impl` |
 
-One number comes from a designer's log, measured with Blood 0.0.22, and was not rerun. A frame of Swarm with 10,000 enemies took 1.98 ms median in the `rebuilt-scene` sketch, in one optimized run on one thread with no GPU work (`blood bench -k ten_thousand`).
+One frame of Swarm with 10,000 enemies took 2.09 ms median in the `ecs` sketch and 1.64 ms in the `rebuilt-scene` sketch. Each number is one `blood bench -k ten_thousand` run, optimized, on one thread, with no GPU work.
 
 Run [`verify.sh`](verify.sh) to repeat every check that lives in this repository. Seven of the refusals above are fixtures under [`sketches/refusals/`](sketches/refusals/), and the script checks that the compiler still refuses each one. The two pool probes and the hot-reload builds were run in scratch copies and are not in the repository.
 
