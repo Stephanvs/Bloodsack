@@ -2,7 +2,7 @@
 
 Bloodsack is a game engine written in [Blood](https://blood-lang.org). The repository is a Blood workspace (`workspace.blood`) that also holds documentation and, later, a website.
 
-The project is in its design phase. No engine code exists yet. Read [`docs/design/engine-design.md`](docs/design/engine-design.md) before proposing or writing engine code.
+The engine's core is in `engine/sack`. It has no platform backend yet, so nothing opens a window. Read [`docs/design/engine-design.md`](docs/design/engine-design.md) before proposing or changing engine code. [`docs/api.md`](docs/api.md) lists every public signature of the engine.
 
 ## Blood
 
@@ -12,5 +12,6 @@ The project is in its design phase. No engine code exists yet. Read [`docs/desig
 
 ## Checks
 
-- Run `blood check` and `blood test` after every edit to Blood source, from inside the workspace you edited. Each sketch under `docs/design/sketches/` is its own workspace, and the root workspace has no members yet.
-- Run `sh docs/design/verify.sh` from the repository root after you change a design document or a sketch. It checks that code quoted through include markers still matches the sketch sources, it runs every sketch's tests, and it checks that the compiler still refuses every fixture under `docs/design/sketches/refusals/`.
+- Run `blood check` and `blood test` after every edit to Blood source, from inside the workspace you edited. The root workspace holds the engine, the examples, and the tools. Each sketch under `docs/design/sketches/` is its own workspace.
+- Run `sh docs/design/verify.sh` from the repository root after you change the engine's public API, a design document, or a sketch. It checks that `docs/api.md` matches the engine and that code quoted through include markers still matches its source. It runs every test in the root workspace and in each sketch. It checks that the compiler still refuses every case under `engine/refusals/` and every fixture under `docs/design/sketches/refusals/`. Run it with `--write` to regenerate `docs/api.md` and the quoted code.
+- Add a case under `engine/refusals/` when the engine relies on the compiler refusing something. Its first line is `// expect: TEXT`.

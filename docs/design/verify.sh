@@ -2,18 +2,18 @@
 # Usage: docs/design/verify.sh [--write]
 #
 # Checks that code quoted through include markers in docs/design/*.md and
-# docs/design/sketches/*.md still matches the sketch sources, and that each api-NAME.md
-# matches its sketch. Then it runs `blood check` at the repository root, `blood check`
-# plus `blood test` in every sketch workspace, and `blood check` in every fixture under
-# sketches/refusals, where the compiler must refuse with the text in expect.txt. A sketch
-# may bring its own refusals.sh, which this script runs too.
+# docs/design/sketches/*.md still matches its source, that docs/api.md matches
+# engine/sack, and that each api-NAME.md matches its sketch. Then it runs `blood check`
+# and `blood test` at the repository root and in every sketch workspace. It runs
+# engine/refusals.sh, and `blood check` in every fixture under sketches/refusals, where
+# the compiler must refuse with the text in expect.txt.
 # It also checks that every sketch workspace pins the same compiler as the root.
 # With --write it rewrites the quoted code and the API listings from the sources.
 # Needs `blood` and `python3` on PATH.
 #
 # A quoted block looks like this in a document:
 #
-#   <!-- include: docs/design/sketches/NAME/FILE.blood item="fn step" -->
+#   <!-- include: examples/swarm/swarm.blood item="fn chase" -->
 #   ...generated fenced block...
 #   <!-- /include -->
 #
@@ -117,9 +117,12 @@ for ws in docs/design/sketches/*/workspace.blood docs/design/sketches/refusals/*
 	fi
 done
 
-for engine in docs/design/sketches/*/engine/; do
+python3 docs/design/gen_api.py engine/sack "$tmp"
+refresh "$tmp" docs/api.md
+
+for engine in docs/design/sketches/*/engine; do
 	name=$(basename "$(dirname "$engine")")
-	python3 docs/design/gen_api.py "docs/design/sketches/$name" "$tmp"
+	python3 docs/design/gen_api.py "$engine" "$tmp"
 	refresh "$tmp" "docs/design/api-$name.md"
 done
 
@@ -131,8 +134,9 @@ for doc in docs/design/*.md docs/design/sketches/*.md; do
 done
 rm -f "$tmp"
 
-echo "verify: blood check at the workspace root"
+echo "verify: blood check and blood test at the workspace root"
 blood check
+blood test
 
 for ws in docs/design/sketches/*/; do
 	if [ -f "${ws}workspace.blood" ]; then
@@ -141,12 +145,8 @@ for ws in docs/design/sketches/*/; do
 	fi
 done
 
-for script in docs/design/sketches/*/refusals.sh; do
-	if [ -f "$script" ]; then
-		echo "verify: sh $script"
-		sh "$script" || status=1
-	fi
-done
+echo "verify: sh engine/refusals.sh"
+sh engine/refusals.sh || status=1
 
 for fixture in docs/design/sketches/refusals/*/; do
 	want=$(cat "${fixture}expect.txt")

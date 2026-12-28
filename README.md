@@ -5,7 +5,9 @@ Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org).
 
 ## Status
 
-The project is in its design phase. No engine code exists yet. The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
+The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, two example games, and a tool that prints a game's design. No platform backend exists yet, so nothing opens a window.
+
+The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
 
 ## Layout
 
@@ -14,17 +16,29 @@ This repository is one Blood workspace that also holds the documentation and, la
 | Path | Contents |
 |---|---|
 | `workspace.blood` | The workspace root and the pinned compiler version |
-| `docs/design/` | Design documents, type-checked API sketches, and research notes |
-| `engine/` | Engine packages (planned) |
-| `examples/` | Example games, one package each (planned) |
-| `tools/` | Command-line tools written in Blood (planned) |
+| `engine/sack/` | The engine package, in the namespace `sack` |
+| `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
+| `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
+| `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
+| `tools/design/` | Prints Swarm's components, its systems with what each reads and writes, one entity's view, and the state as JSON |
+| `docs/api.md` | Every public signature of the engine, generated from its source |
+| `docs/design/` | Design documents, the earlier API sketches, and research notes |
 | `website/` | The public site (after the first playable milestone) |
 
 ## Check the repository
 
-You need the `blood` compiler, version 0.0.25, on your `PATH`.
+You need the `blood` compiler, version 0.0.25, on your `PATH`. The full gate also needs `python3`.
 
 ```sh
 blood check
+blood test
 sh docs/design/verify.sh
 ```
+
+## Ask the engine about a game
+
+```sh
+blood run design.main -- 30 0
+```
+
+This prints Swarm's design, the view of entity 0, and the state at fixed step 30.

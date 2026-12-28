@@ -1,16 +1,16 @@
 # Sketches
 
-Each folder here holds one or more Blood workspaces. None of it is engine code, and nothing here opens a window. Every platform backend is a stub.
+Each folder here holds one or more Blood workspaces, except `ecs/`, whose code became the engine. None of it is engine code, and nothing here opens a window. Every platform backend is a stub.
 
 | Sketch | What it is | Result with Blood 0.0.25 |
 |---|---|---|
 | [`limits/`](limits/) | Compiler prototypes for the language limits that shape the API | 8 tests pass |
 | [`refusals/`](refusals/) | Seven small fixtures that the compiler must refuse, each with the expected message in `expect.txt` | All seven are refused as expected |
-| [`ecs/`](ecs/) | The design the owner chose. An entity component system with components added and removed at run time, and a tool that prints the design | 34 tests pass, and its own 10 refusal cases are refused as expected |
+| [`ecs/`](ecs/) | The design the owner chose. An entity component system with components added and removed at run time, and a tool that prints the design. Its code moved to `engine/sack`, `examples/`, `tools/design`, and `engine/refusals`. The designer's rationale stays here | 34 tests pass at the repository root, and the 10 refusal cases are refused as expected |
 | [`rebuilt-scene/`](rebuilt-scene/) | A gameplay API where the game owns every position and describes the picture again each frame | 26 tests pass |
 | [`retained-scene/`](retained-scene/) | A gameplay API where the engine owns a scene that persists and the game holds typed handles | 15 tests pass |
 
-The two `*-scene` sketches are competing designs for the same API. Each contains the same reference game, Swarm, written against it. Decision 2 in [`engine-design.md`](../engine-design.md) compares them. The owner has since chosen an entity component system, which neither of them is. The `ecs` sketch is that design, with the same game. The two `*-scene` sketches stay as baselines for comparison.
+The two `*-scene` sketches are competing designs for the same API. Each contains the same reference game, Swarm, written against it. Decision 2 in [`engine-design.md`](../engine-design.md) compares them. The owner has since chosen an entity component system, which neither of them is. The `ecs` sketch was that design, with the same game, and it is now the engine. The two `*-scene` sketches stay as baselines for comparison.
 
 ## Where the two designs came from
 
@@ -47,6 +47,6 @@ Run everything from the repository root:
 sh docs/design/verify.sh
 ```
 
-The `ecs` sketch can also print its own design. Run `blood run design.main -- 30 0` from `ecs/` for the component table, the system table, one entity's view, and the state at step 30.
+The engine can print a game's design. Run `blood run design.main -- 30 0` from the repository root for Swarm's component table, its system table, one entity's view, and the state at step 30.
 
-The `ecs` and `retained-scene` sketches and two of the refusal fixtures depend on Blood's `math` package, which `blood` fetches from the Blood repository the first time.
+The engine, the `retained-scene` sketch, and two of the refusal fixtures depend on Blood's `math` package, which `blood` fetches from the Blood repository the first time.

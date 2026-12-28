@@ -1,8 +1,8 @@
 # Bloodsack engine design
 
-This is a proposal, dated 2026-12-28. Nothing in it is implemented yet. The owner decided the open questions on the same day, and each numbered section ends with that decision.
+This is a proposal, dated 2026-12-28. The owner decided the open questions on the same day, and each numbered section ends with that decision. The engine's core now exists in [`engine/sack`](../../engine/sack/), grown from the `ecs` sketch. Nothing else in this document is implemented yet.
 
-Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org), for games that a coding agent writes as code. This document picks the shape of the engine before any engine code exists. Each decision lists the options, what speaks for and against each one, and a recommendation.
+Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org), for games that a coding agent writes as code. This document picks the shape of the engine. It was written before any engine code existed. Each decision lists the options, what speaks for and against each one, and a recommendation.
 
 ## What the research changed
 
@@ -332,11 +332,13 @@ The owner also asked for a tool that answers questions about the design. Its fir
 
 ### What the `ecs` sketch showed
 
-Blood 0.0.25 can express it. [`sketches/ecs`](sketches/ecs/) has the same game, 34 passing tests, and the design tool. Its API is listed in [`api-ecs.md`](api-ecs.md), and its designer's reasoning is in [`sketches/ecs/RATIONALE.md`](sketches/ecs/RATIONALE.md).
+Blood 0.0.25 can express it. The `ecs` sketch has the same game, 34 passing tests, and the design tool. Its designer's reasoning is in [`sketches/ecs/RATIONALE.md`](sketches/ecs/RATIONALE.md).
+
+The sketch has since become the engine. Its engine package is [`engine/sack`](../../engine/sack/), its game is [`examples/swarm`](../../examples/swarm/), and its API is listed in [`docs/api.md`](../api.md). The code below is quoted from there, so it shows the engine as it is now. The numbers in this section were measured on the sketch, at commit `72b74e1`.
 
 The game declares its world as one struct with a store per component type. A derive on that struct generates the component list, the state dump, and the removal of a dead entity from every store.
 
-<!-- include: docs/design/sketches/ecs/games/swarm/swarm.blood item="struct Swarm" -->
+<!-- include: examples/swarm/swarm.blood item="struct Swarm" -->
 ```blood
 pub struct Swarm {
     pub ids: sack.Entities = sack.Entities.new()
@@ -356,7 +358,7 @@ pub struct Swarm {
 
 A system is a plain function that carries `@derive(sack.System)`. Its parameters say what it reads and what it writes, and the compiler enforces that. A join such as `sack.each3` visits every entity that has all the listed components.
 
-<!-- include: docs/design/sketches/ecs/games/swarm/swarm.blood item="fn chase" -->
+<!-- include: examples/swarm/swarm.blood item="fn chase" -->
 ```blood
 fn chase(
     mut velocity: sack.Store<sack.Velocity2>,
@@ -373,7 +375,7 @@ fn chase(
 
 The hook is the schedule. Systems run in the order of the calls.
 
-<!-- include: docs/design/sketches/ecs/games/swarm/swarm.blood item="fn fixed_update" -->
+<!-- include: examples/swarm/swarm.blood item="fn fixed_update" -->
 ```blood
 fn fixed_update(mut w: Swarm, mut cx: sack.Ctx) {
     if game_over(w.player) { return }
@@ -628,7 +630,7 @@ docs/               design documents and research
 | A. Role-named folders, as above | Readable without knowing Blood's conventions | Differs from Blood's own repository |
 | B. Blood's own layout (`pkg/`, `apps/`, `examples/`, `site/`) | Familiar to Blood contributors | `pkg` and `apps` say less than `engine` and `tools` |
 
-**Recommendation.** Option A. The workspace root exists now, with `toolchain: "0.0.25"` and no members. Folders appear when their first package does.
+**Recommendation.** Option A. The workspace root pins `toolchain: "0.0.25"`. Its members are `engine/*`, `examples/*`, and `tools/*`. The first packages are `engine/sack`, `examples/swarm`, `examples/viewer`, and `tools/design`.
 
 Three rules keep the workspace healthy:
 
@@ -681,7 +683,7 @@ The first draft of this document said game code should use Blood's `math.Vec2`. 
 
 This is a sequence, not a plan. Each step ends in something that runs.
 
-1. **Turn the `ecs` sketch into the engine's core.** Keep one sketch and remove the other two. Shorten spawning, and write one larger game to see how signatures read with dozens of component types.
+1. **Turn the `ecs` sketch into the engine's core.** Started. The sketch's code now lives in `engine/sack`, `examples/`, and `tools/`, inside the root workspace. Still to do: shorten spawning, write one larger game to see how signatures read with dozens of component types, and remove the two scene sketches when the owner says so.
 2. **The first platform program.** On Windows, with SDL3 and SDL's GPU API, open a window, draw a textured quad with depth using one Slang shader, read a gamepad, play a tone, and draw one line of text.
 3. **The first milestone.** A 2D game and a 3D viewer together. Swarm runs in a window with sprites, keyboard and gamepad input, sound, and a HUD. A glTF mesh is shown with a perspective camera, a light, and depth. Both pass their headless tests.
 4. **Three desktops.** Linux including a Steam Deck, and macOS. A CI job per OS runs `blood check`, `blood test`, and `blood lint`.
@@ -713,10 +715,9 @@ Everything below was run on the development machine (Windows 11) on 2026-12-28. 
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The workspace root | `blood check` at the repository root | `ok: check`. The workspace has no members yet, so this shows only that the manifest loads |
-| The `ecs` sketch | `blood check` and `blood test` in [`sketches/ecs/`](sketches/ecs/) | Check passes. 34 tests pass |
-| The `ecs` design tool | `blood run design.main -- 30 0` in `sketches/ecs/` | Prints 8 components, 1 resource, 17 systems with reads and writes, one entity's view, and the state as JSON |
-| What the `ecs` shape forbids | `sh docs/design/sketches/ecs/refusals.sh` | All 10 cases are refused as expected |
+| The engine, Swarm, and the viewer | `blood check` and `blood test` at the repository root | Check passes. 34 tests pass |
+| The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 1 resource, 17 systems with reads and writes, one entity's view, and the state as JSON |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 10 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |

@@ -1,6 +1,8 @@
-"""Writes an API listing from the public declarations in a sketch's engine package.
+"""Writes an API listing from the public declarations in an engine package.
 
-Usage: gen_api.py SKETCH_DIR OUT
+Usage: gen_api.py PACKAGE_DIR OUT
+
+PACKAGE_DIR is `engine/sack` for the engine, or `SKETCH_DIR/engine` for a design sketch.
 """
 import pathlib
 import re
@@ -20,7 +22,7 @@ MODULES = {
         ("host", "The platform boundary"),
         ("math", "Vectors, rotations, and colour"),
     ],
-    "ecs": [
+    "sack": [
         ("world", "The world struct and its derive"),
         ("entity", "Entities"),
         ("store", "Component storage and joins"),
@@ -120,22 +122,24 @@ def declarations(text):
 
 
 def main():
-    sketch, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-    modules = MODULES[sketch.name]
-    listed = {name for name, _ in modules}
+    package, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    is_sketch = package.name == "engine"
+    name = package.parent.name if is_sketch else package.name
+    modules = MODULES[name]
+    listed = {module for module, _ in modules}
     present = {
         f.stem
-        for f in (sketch / "engine").glob("*.blood")
+        for f in package.glob("*.blood")
         if f.stem != "package" and not f.stem.endswith("_tests")
     }
     if present != listed:
-        sys.exit(f"gen_api: MODULES for {sketch.name} is out of date: {sorted(present ^ listed)}")
+        sys.exit(f"gen_api: MODULES for {name} is out of date: {sorted(present ^ listed)}")
     body, types, functions = [], 0, 0
-    for name, title in modules:
-        body.append(f"\n## `{name}.blood`: {title}\n")
+    for module, title in modules:
+        body.append(f"\n## `{module}.blood`: {title}\n")
         body.append("```blood")
         previous_was_one_line = False
-        source = (sketch / "engine" / f"{name}.blood").read_text(encoding="utf-8")
+        source = (package / f"{module}.blood").read_text(encoding="utf-8")
         for doc, derives, text in declarations(source):
             types += bool(TYPE_START.match(text))
             functions += text.startswith("pub fn")
@@ -146,21 +150,23 @@ def main():
             body += [f"/// {d}".rstrip() for d in doc] + derives + [text]
             previous_was_one_line = one_line
         body.append("```")
-    rows = "\n".join(f"| `{name}` | {title} |" for name, title in modules)
-    header = f"""# API of the `{sketch.name}` sketch
+    rows = "\n".join(f"| `{module}` | {title} |" for module, title in modules)
+    what = f"the `{name}` sketch" if is_sketch else f"the `{name}` engine package"
+    whose = "the sketch's engine package" if is_sketch else "the engine package"
+    noun = "sketch" if is_sketch else "package"
+    where = "Bodies exist in the\nsketch sources. " if is_sketch else ""
+    header = f"""# API of {what}
 
 This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` to rebuild it from
-`{sketch.as_posix()}/engine`.
+`{package.as_posix()}`.
 
-It lists every public type and signature of the sketch's engine package. Everything is in the
-namespace `sack`. The sketch has {types} types and {functions} functions. Bodies exist in the
-sketch sources. Platform backends are stubs.
+It lists every public type and signature of {whose}. Everything is in the
+namespace `sack`. The {noun} has {types} types and {functions} functions. {where}Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
 {rows}
 """
     out.write_text(header + "\n".join(body) + "\n", encoding="utf-8", newline="\n")
-
 
 main()

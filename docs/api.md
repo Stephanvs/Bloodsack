@@ -1,11 +1,10 @@
-# API of the `ecs` sketch
+# API of the `sack` engine package
 
 This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` to rebuild it from
-`docs/design/sketches/ecs/engine`.
+`engine/sack`.
 
-It lists every public type and signature of the sketch's engine package. Everything is in the
-namespace `sack`. The sketch has 60 types and 123 functions. Bodies exist in the
-sketch sources. Platform backends are stubs.
+It lists every public type and signature of the engine package. Everything is in the
+namespace `sack`. The package has 60 types and 123 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
