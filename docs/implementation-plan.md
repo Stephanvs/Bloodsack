@@ -1,0 +1,360 @@
+# Bloodsack implementation plan
+
+This plan lists every feature area of the engine, what exists in each, what gets built next, and what proves each step. It was written on 2026-12-30 and widened the same day, when the owner asked for an advanced engine with current graphics research, full animation, physics, audio and effects.
+
+[`design/engine-design.md`](design/engine-design.md) records why the engine has its shape. This plan records the order of the work. When the two disagree, the design document wins on what to build, and this plan wins on when.
+
+## How to read this
+
+- A milestone ends in something that runs. It is not done until its proof exists.
+- A proof is a test, a program you can start, a number from a benchmark, or a picture compared with a stored one.
+- "Decision 5" means decision 5 in the design document.
+- Status words are **done**, **in progress**, **next**, **later**, and **not planned**.
+
+## Where the engine stands
+
+Everything below runs headless today. Nothing opens a window yet.
+
+| # | Feature area | Exists today | Missing |
+|---|---|---|---|
+| 1 | Game structure | Entities, components in stores, systems as plain functions, entity types with spawn queues, one world struct per game | Modules, events, game states, parent and child links |
+| 2 | Frame loop | `advance`, one function with no outside access. Fixed steps, then update, then draw | A real clock behind it |
+| 3 | Platform host | The `sack.Host` service with a stub that fails | A window, a display loop, any real backend |
+| 4 | Input | Keyboard, pointer and gamepad as polled state, scriptable in tests | Events from a real device, action mapping, rumble |
+| 5 | GPU | Nothing | The engine's GPU contract, a backend, a simulator for tests |
+| 6 | Shaders | Nothing | A Slang build step, per-backend output |
+| 7 | 2D rendering | A per-frame picture of sprites, shapes and text entries | A renderer that draws it |
+| 8 | 3D rendering | Mesh, light and camera components, and 3D entries in the picture without materials | Materials, a renderer, a glTF loader |
+| 9 | Text | Text entries in the picture | Glyphs, layout |
+| 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
+| 11 | Assets | Typed handles that hold a path | Loading, decoding, baking, reload |
+| 12 | Audio | A list of sounds to start each frame | A mixer, a device, formats |
+| 13 | Physics | Circle and box overlap, a grid that finds touching pairs | Rigid bodies, a solver, queries, 3D |
+| 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
+| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script | Picture comparison, CI |
+| 16 | Tools | The design tool, which lists a game's components, entity types and systems | A command-line front door, asset tools |
+| 17 | Performance | One benchmark. A frame of Swarm with 10,000 enemies takes about 2.1 ms on one thread (measured) | Faster joins, systems on several threads |
+| 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |
+| 19 | Platforms and packaging | Windows as the development machine | Linux, macOS, the web, a shippable folder |
+| 20 | Docs and examples | The design document, the generated API listing, two example games | A guide for people and agents, more examples, the website |
+| 21 | Animation | Nothing | Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs |
+| 22 | Particles and effects | Nothing | Effect descriptions, a CPU reference, GPU simulation, ribbons, volumetric particles |
+| 23 | Virtual geometry | Nothing | A cluster hierarchy builder, GPU culling and selection, a visibility buffer, streaming |
+| 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |
+| 25 | Sky and air | Nothing | Atmospheric scattering, distance haze, volumetric fog, clouds |
+| 26 | Image quality | Nothing | Exposure, tone mapping, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |
+| 27 | Navigation and game AI | Nothing | Pathfinding, navigation meshes, steering, behaviour descriptions |
+| 28 | Worlds and levels | Nothing | A level format, terrain, tile maps, streaming of large worlds |
+| 29 | Developer tools in the running game | Nothing | A frame profiler, debug drawing, a live inspector |
+
+## How the wide work runs
+
+The milestones give the order for a playable engine. Areas that need no window are built beside them, each as its own package with no knowledge of the others.
+
+| Wave | Packages | Waits for |
+|---|---|---|
+| 1 | `platform`, `assets`, `anim`, `phys2`, `phys3`, `sound`, `clusters`, `fx`, and a renderer architecture study | Nothing |
+| 2 | The GPU contract and render graph, 2D and 3D rendering, the desktop host | `platform` and the architecture study |
+| 3 | GPU virtual geometry, lights and shadows, sky and air, GPU particles, image quality | The render graph |
+| 4 | Navigation, worlds and levels, UI kit, developer tools, the larger game | Milestone 0. The last two also want a window |
+
+Every area ships one benchmark and one quality measure. After an area works, it is hillclimbed. One change is made and measured at a time, and it stays only when the number improves and every test passes.
+
+## One decision to revisit
+
+Decision 5 chose SDL's GPU API. Its header says ray tracing and mesh shaders are not "near future" items for that API. It does have compute, storage buffers and indirect draws, so virtual geometry, volumetric fog and GPU particles are expected to work on it (inferred, tested in milestone 1). Hardware ray tracing is not possible on it. The engine's own GPU contract keeps a Vulkan backend open for later. The architecture study compares the two.
+
+## Three questions the early milestones answer
+
+The owner is not yet sure that Blood is the right language for this engine. Three experiments answer that before much else is built. Each has a result that would stop the project or change its direction.
+
+| Question | Answered by | A result that says stop and rethink |
+|---|---|---|
+| Can Blood drive a window, a GPU, a gamepad and a sound device through C libraries? | Milestone 1 | The bindings need compiler changes. Or a game in its own repository cannot use them, with no workaround among the three in decision 5 |
+| Does game code stay readable when the game is five to ten times the size of Swarm? | Milestone 3 | System signatures or world structs become unreadable, or the derives run into compiler limits |
+| Is a frame fast enough once it draws? | Milestones 2 and 3 | 10,000 moving sprites miss 60 frames a second on the development machine |
+
+Two risks sit outside any experiment. Blood promises no stable language before 1.0, and the derive API the engine depends on may change. Blood takes no outside pull requests, so a compiler gap can only be worked around.
+
+## Milestones in order
+
+### Milestone 0. One label per concept, and modules (in progress)
+
+**Goal.** A game says what each of its types is with one derive, and the compiler refuses a mix-up. A library package owns its own storage.
+
+**Builds.**
+
+- `@derive(sack.Component)`, `@derive(sack.Entity)`, `@derive(sack.Part)`, `@derive(sack.World)` and `@derive(System)`.
+- The id of a living entity is `sack.Id`.
+- A world can hold one field per module. A module lists its own stores in a part.
+- An example game, `rocks`, built from two modules that do not know each other.
+
+**Proof.** Every test passes. Seven must-fail cases are refused. Swarm's design output does not change.
+
+### Milestone 1. The first platform program (next)
+
+**Goal.** One small program on Windows that touches every device the engine needs. It answers the first question above.
+
+**Builds.**
+
+- A platform package that holds the C bindings to SDL3. The engine package stays free of capabilities.
+- A window with a frame loop.
+- One textured quad drawn with a depth buffer through SDL's GPU API, with one shader written in Slang.
+- A gamepad button read. A tone played. One line of text drawn.
+
+**Proof.** The program starts and shows the quad and the text. A picture read back from the GPU matches a stored one.
+
+**It also measures** the size of the bindings, whether they need `std.Unsafe`, how Slang output reaches SDL's GPU API, which font approach works, and whether a game outside this repository can use the package.
+
+**Depends on.** Nothing. It can start now.
+
+### Milestone 2. First playable (after milestone 1)
+
+**Goal.** Swarm runs in a window, and the viewer shows a 3D model. This is the first milestone from decision 6, with 2D and 3D together.
+
+**Builds.**
+
+- The engine's GPU contract, with a depth attachment and samplers, and a simulator of it for tests.
+- The SDL backend behind that contract, and the real `Host.Desktop`.
+- The renderer, which belongs to the engine and turns the per-frame picture into GPU calls. It batches sprites and shapes, draws text, and draws meshes with one lit material.
+- Image loading, glTF loading for one mesh with its material, and WAV and FLAC playback through a mixer in Blood.
+- Device events turned into `sack.Input`.
+
+**Proof.** Swarm is playable with keyboard and gamepad, with sound and a score display. The viewer shows a lit model. One stored picture per example matches. The headless tests still pass unchanged. A benchmark reports the frame time with 10,000 sprites on screen.
+
+**Depends on.** Milestone 1.
+
+### Milestone 3. A larger game (can run beside milestones 1 and 2)
+
+**Goal.** One game with about 40 component types, written with modules. It answers the second question, and it decides which missing parts of game structure are worth building.
+
+**Builds.**
+
+- The game itself, under `examples/`. It has a menu, play and pause, several enemy types, pickups and levels.
+- Only the engine features this game turns out to need. Candidates are events, game states with enter and exit steps, and parent and child links.
+- Fixes for the known defects in the table below.
+- A decision on running systems on several threads, with a measurement behind it.
+
+**Proof.** The game's headless tests pass. The design tool's output for it is readable. Its frame benchmark is recorded.
+
+**Depends on.** Milestone 0. It needs no window.
+
+### Milestone 4. Three desktops (after milestone 2)
+
+**Goal.** The same two examples run on Linux, on a Steam Deck and on macOS.
+
+**Builds.** Backend fixes per system, a CI job per system that runs `blood check`, `blood test` and `blood lint`, and a build step that produces a folder with the program and its assets.
+
+**Proof.** CI is green on three systems. Each example starts from its folder on each system.
+
+### Milestone 5. Physics (after milestone 3)
+
+**Goal.** Rigid bodies in 2D, then in 3D, both written in Blood (decision 7).
+
+**Builds.** Bodies, colliders, contacts and a solver. Ray casts and overlap queries. Triggers. Character movement.
+
+**Proof.** A stack of boxes stays standing. A recorded run replays to the same state. An example game uses it.
+
+### Milestone 6. UI, audio and assets grow up (after milestone 2)
+
+**Goal.** A game can ship a menu, music and a few hundred assets without workarounds.
+
+**Builds.**
+
+- The UI kit from decision 8, with layout, common widgets and focus that follows a gamepad.
+- Audio voices, volume groups, looping and an OGG decoder.
+- Asset baking, sprite atlases and asset reload while the game runs.
+
+**Proof.** The larger game from milestone 3 gets a real menu, music and baked assets.
+
+### Milestone 7. The web (after milestone 4)
+
+**Goal.** The examples run in a browser.
+
+**Builds.** A wasm32 build, a second GPU backend behind the engine's contract, and a JavaScript host.
+
+**Proof.** Both examples run from a static page.
+
+### Later
+
+- **Mobile.** iOS and Android, after the web.
+- **Restore after a rebuild.** The state dump already writes the world. Reading it back gives a reload that keeps the game's state.
+- **A command-line tool.** It arrives when asset baking and packaging need one front door (decision 11).
+- **The website.** After the first playable (decision 14).
+- **Consoles.** Not possible until Blood can target them (decision 12).
+
+### Not planned
+
+An editor, visual scripting, and multiplayer.
+
+## Feature areas in detail
+
+Each area lists its steps in order, with the milestone that holds the step.
+
+### 1. Game structure
+
+- **M0.** One derive per concept, modules as parts, `sack.Id`.
+- **M3.** Two components with the same short name in different packages. Today the world refuses them.
+- **M3.** Events, game states and parent links, each only if the larger game needs it.
+- **M3.** The engine's own 2D and 3D components grouped into parts, if that reads better in the larger game.
+
+### 2. Frame loop
+
+- **M2.** A real clock and display timing behind `advance`. The function itself does not change.
+
+### 3. Platform host
+
+- **M1.** The platform package with the SDL3 bindings.
+- **M2.** `Host.Desktop` for Windows.
+- **M4.** Linux and macOS.
+- **M7.** The browser host.
+
+### 4. Input
+
+- **M2.** Keyboard, pointer and gamepad events from SDL.
+- **M3.** Named actions, so a game asks for "fire" and not for a key.
+- **M6.** Rumble and pads that connect while the game runs.
+
+### 5. GPU
+
+- **M1.** Direct calls, to learn what the contract must cover.
+- **M2.** The engine's contract, the SDL backend and the test simulator.
+- **M7.** A second backend for the web.
+
+### 6. Shaders
+
+- **M1.** One Slang shader, compiled for Direct3D 12.
+- **M2.** A build step that compiles every shader for the backend in use.
+- **M4.** Vulkan and Metal output.
+
+### 7. 2D rendering
+
+- **M2.** Sprites, shapes, layers and the 2D camera.
+- **M6.** Atlases and sprite animation.
+
+### 8. 3D rendering
+
+- **M2.** Meshes, one lit material, one light, depth and the perspective camera.
+- **Later.** Shadows, more lights and more materials. Each waits for a game that needs it.
+
+### 9. Text
+
+- **M1.** One line, to choose between a rasterizer in Blood, a C rasterizer and a baked atlas.
+- **M2.** Text in the picture, drawn by the renderer.
+- **M6.** Wrapping and alignment for the UI kit.
+
+### 10. In-game UI
+
+- **M2.** Labels on screen.
+- **M6.** The UI kit.
+
+### 11. Assets
+
+- **M2.** Images, one glTF mesh, WAV and FLAC, loaded when the game starts.
+- **M6.** Baking, atlases and reload.
+
+### 12. Audio
+
+- **M1.** A tone.
+- **M2.** A mixer in Blood that pushes blocks to the device (decision 9).
+- **M6.** Voices, groups, looping and OGG.
+
+### 13. Physics
+
+- **M3.** Whatever overlap queries the larger game needs.
+- **M5.** The 2D solver, then the 3D solver.
+
+### 14. Save data and dumps
+
+- **M3.** Save slots used by a real game.
+- **Later.** Restore from a dump.
+
+### 15. Testing
+
+- **M2.** Picture comparison through the GPU simulator and through a real offscreen target.
+- **M4.** CI on three systems.
+
+### 16. Tools
+
+- **M3.** The design tool shows full paths, so two modules can each own a type named `Velocity`.
+- **M6.** Asset tools.
+- **Later.** The command-line tool.
+
+### 17. Performance
+
+- **M3.** Faster joins. A join over two stores costs about 2.3 ns per entity today, against 0.36 ns for packed rows (measured).
+- **M3.** Systems on several threads. A game hook cannot start a task today (measured), so the thread pool has to enter above the hooks.
+- **M2 and M3.** Frame benchmarks with drawing.
+
+### 18. Hot reload
+
+- **Later.** See "Restore after a rebuild".
+
+### 19. Platforms and packaging
+
+- **M2.** Windows.
+- **M4.** Linux, Steam Deck, macOS, and a shippable folder.
+- **M7.** The web.
+
+### 20. Docs and examples
+
+- **M0.** The `rocks` example.
+- **M2.** A short guide for people and agents on how to write a game, shipped in the repository.
+- **M3.** The larger game.
+- **Later.** The website.
+
+### 21. Animation
+
+- **Wave 1.** Clips, skeletons, blending, state machines, inverse kinematics, 2D rigs and sprite frames, on the CPU.
+- **Wave 3.** Skinning on the GPU, and skinned meshes in virtual geometry.
+
+### 22. Particles and effects
+
+- **Wave 1.** Effects as plain data, a CPU simulator, a library of effects.
+- **Wave 3.** The same data run in GPU compute, lit and volumetric particles.
+
+### 23. Virtual geometry
+
+- **Wave 1.** The builder and a CPU reference of the selection, with tests that prove there are no cracks.
+- **Wave 3.** Culling and selection in compute, a visibility buffer, streaming.
+
+### 24. Light and shadow
+
+- **Wave 3.** Many lights, shadow maps, then indirect light. The architecture study picks the methods.
+
+### 25. Sky and air
+
+- **Wave 3.** Atmospheric scattering, distance haze, volumetric fog, then clouds.
+
+### 26. Image quality
+
+- **Wave 3.** Exposure and tone mapping first, then temporal antialiasing, ambient occlusion and bloom. Pictures are compared with path-traced references.
+
+### 27. Navigation and game AI
+
+- **Wave 4.** Grid and mesh pathfinding, steering, behaviour descriptions as plain data.
+
+### 28. Worlds and levels
+
+- **Wave 4.** A level format, tile maps and terrain, then streaming.
+
+### 29. Developer tools in the running game
+
+- **Wave 4.** Debug drawing and a frame profiler, then a live inspector.
+
+## Known defects
+
+| Defect | Seen how | Fixed in |
+|---|---|---|
+| A struct of stores inside a world leaked the components of killed entities | A test that asserted the leak passed | M0 |
+| Two components with the same short name are refused | The compiler refused the world | M3 |
+| The design table shows type names without their package | Read from its output | M3 |
+| A join over two stores looks up each entity twice | Benchmark | M3 |
+| No system can run on a second thread | The compiler refused each attempt | M3 |
+| The 3D picture has no materials | Read from the code | M2 |
+
+## Open choices for the owner
+
+1. **What follows milestone 0.** The recommendation is milestone 1, with milestone 3 beside it when there is time. Milestone 1 answers the biggest unknown and blocks the first playable.
+2. **The names of Swarm's entity types.** They are still `EnemyKind`, `PlayerKind` and `ShotKind`, because `Enemy`, `Player` and `Shot` are components there.
+3. **The scope of 3D in milestone 2.** The plan assumes one mesh, one material and one light.
