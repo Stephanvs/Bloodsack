@@ -5,7 +5,7 @@ Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org).
 
 ## Status
 
-The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, two example games, and a tool that prints a game's design. No platform backend exists yet, so nothing opens a window.
+The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, three example games, two example modules, and a tool that prints a game's design. No platform backend exists yet, so nothing opens a window.
 
 The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
 
@@ -20,6 +20,9 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
+| `examples/moving/` | A module for things that move. A module is a library package that owns its component storage |
+| `examples/harm/` | A second module, for health and damage |
+| `examples/rocks/` | A small game composed of those two modules, with its tests |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |

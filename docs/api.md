@@ -4,10 +4,11 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 62 types and 135 functions. Platform backends are stubs.
+namespace `sack`. The package has 65 types and 142 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
+| `marks` | The derives that say what a type is |
 | `world` | The world struct and its derive |
 | `entity` | Entities |
 | `store` | Component storage and joins |
@@ -26,6 +27,51 @@ namespace `sack`. The package has 62 types and 135 functions. Platform backends 
 | `host` | The platform boundary |
 | `vec` | Colour and vector helpers |
 
+## `marks.blood`: The derives that say what a type is
+
+```blood
+/// Data that an entity carries: `@derive(sack.Component)` on a struct or on an enum without payloads.
+/// It writes `sack.Dump` for the type too. A world is refused when a `sack.Store` in it holds
+/// anything else.
+@deriver(sack.derive_component, outputs: ["default", "impl sack.Dump for {T}"], uses: [sack.Dump])
+pub trait Component {}
+
+/// A kind of entity: `@derive(sack.Entity)` on a struct whose fields are the components an entity of
+/// the kind starts with. It writes `sack.Dump` for the type too. A world is refused when a
+/// `sack.Spawns` in it holds anything else.
+@deriver(sack.derive_entity, outputs: ["default", "impl sack.Dump for {T}"], uses: [sack.Dump])
+pub trait Entity {
+    /// How many components an entity of this kind starts with.
+    fn component_count(e: Self) -> u64
+}
+
+/// A module's storage: `@derive(sack.Part)` on a struct of `sack.Store` fields, `sack.Spawns` fields
+/// and resources. A library declares one for what it stores, and a game puts it in its world:
+///
+/// `pub moving: moving.Part = moving.Part {}`
+///
+/// The world's derive and the game's systems reach what is inside as if the world held it. The
+/// fields are public for that reason. The world alone has the `sack.Entities`, and a part holds no
+/// other part.
+@deriver(sack.derive_part)
+pub trait Part {}
+
+/// Called by derived code, so the compiler refuses a kind with a field that is not a component.
+pub fn one_component<T: Component>(_x: T) -> u64
+
+/// Called by derived code, so the compiler refuses a store of something that is not a component.
+pub fn Store.holds_components<T: Component>(_s: Store<T>)
+
+/// Called by derived code, so the compiler refuses a queue of something that is not a kind of entity.
+pub fn Spawns.holds_entities<K: Entity>(_q: Spawns<K>)
+
+/// Called by derived code, so the compiler refuses a struct of stores that is not a part.
+pub fn holds_stores<P: Part>(_p: P)
+pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+pub fn derive_entity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+```
+
 ## `world.blood`: The world struct and its derive
 
 ```blood
@@ -33,21 +79,24 @@ namespace `sack`. The package has 62 types and 135 functions. Platform backends 
 ///
 /// A game never implements this by hand. It writes `@derive(sack.World)` on a struct that has
 /// one `sack.Entities` field, one `sack.Store<C>` field per component type, one `sack.Spawns<K>`
-/// field per kind of entity that systems spawn, and any other field as a resource, which is a
-/// single value every system can be handed.
-@deriver(sack.derive_world, uses: [sack.Entity])
+/// field per kind of entity that systems spawn, one `sack.Part` per module it uses, and any other
+/// field as a resource, which is a single value every system can be handed.
+///
+/// `C` derives `sack.Component`, `K` derives `sack.Entity`, and a resource derives `sack.Dump`. What
+/// a part holds counts as the world's own, so a world has one store per component type in all.
+@deriver(sack.derive_world, uses: [sack.Id])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
-    fn kill(mut w: Self, e: Entity)
+    fn kill(mut w: Self, e: Id)
     /// Creates the entities that wait in every `sack.Spawns` queue. Then drops the components of
     /// every killed entity from every store. The engine calls it after each hook.
     fn flush(mut w: Self)
     /// Every living entity.
-    fn live(w: Self) -> Vec<Entity>
+    fn live(w: Self) -> Vec<Id>
     /// The names of the components `e` has, in the order the world declares them.
-    fn names(w: Self, e: Entity, mut out: Vec<str>)
+    fn names(w: Self, e: Id, mut out: Vec<str>)
     /// Writes `e`'s components as JSON members, each with a leading comma.
-    fn dump_entity(w: Self, e: Entity, mut out: str)
+    fn dump_entity(w: Self, e: Id, mut out: str)
     /// Writes the resources as JSON members.
     fn dump_resources(w: Self, mut out: str)
     /// Lists the component types, the kinds and the resources, with their docs and fields.
@@ -58,7 +107,7 @@ pub trait World {
 pub struct ComponentInfo {
     /// The type's name: `Enemy`.
     pub name: str
-    /// The world's field that holds it: `enemy`.
+    /// The world's field that holds it, `enemy`, or its path when a part does, `harm.health`.
     pub field: str
     /// The type's doc comment.
     pub doc: str
@@ -70,7 +119,7 @@ pub struct ComponentInfo {
 pub struct KindInfo {
     /// The type's name: `EnemyKind`.
     pub name: str
-    /// The world's queue for it: `new_enemies`.
+    /// The world's queue for it, `new_enemies`, or its path when a part has it.
     pub field: str
     /// The type's doc comment.
     pub doc: str
@@ -104,13 +153,13 @@ pub fn Layout.named(mut l: Layout, world: str)
 /// too. Needs the whole world, so a system that calls it takes the whole world by `mut` and shows up
 /// in the design table as writing everything. A system that lists its stores calls `Entities.kill`
 /// instead.
-pub fn despawn<W: World>(mut w: W, e: Entity)
+pub fn despawn<W: World>(mut w: W, e: Id)
 
 /// What a world declares: its component types, its kinds and its resources.
 pub fn layout<W: World>(w: W) -> Layout
 
 /// The components `e` has.
-pub fn components_of<W: World>(w: W, e: Entity) -> Vec<str>
+pub fn components_of<W: World>(w: W, e: Id) -> Vec<str>
 
 /// The entities and resources as JSON: `{"entities":[{"id":"0v1","Enemy":{}}],"resources":{}}`.
 /// An entity that still waits in a `sack.Spawns` queue is not in it.
@@ -123,15 +172,15 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 ```blood
 /// Names one entity. It goes stale when the entity dies, and never names a later one.
 @derive(Copy, Eq, Show)
-pub struct Entity {
+pub struct Id {
     // private state
 }
 
 /// Its place in `Entities.at`, for tools that pick an entity by number.
-pub fn Entity.index(e: Entity) -> u64
+pub fn Id.index(e: Id) -> u64
 
 /// How a dump names it: index, `v`, generation.
-pub fn Entity.label(e: Entity) -> str
+pub fn Id.label(e: Id) -> str
 
 /// Hands out entity ids and knows which are alive. A world has exactly one.
 pub struct Entities {
@@ -141,21 +190,21 @@ pub struct Entities {
 pub fn Entities.new() -> Entities
 
 /// A new entity with no components. Give it some with `Store.add`.
-pub fn Entities.spawn(mut es: Entities) -> Entity
-pub fn Entities.alive(es: Entities, e: Entity) -> bool
+pub fn Entities.spawn(mut es: Entities) -> Id
+pub fn Entities.alive(es: Entities, e: Id) -> bool
 
 /// How many are alive.
 pub fn Entities.len(es: Entities) -> u64
 
 /// Kills `e`. `alive` says no at once, and collision queries skip it. Its components stay until
 /// the running hook returns, because a system may be in the middle of a join over them.
-pub fn Entities.kill(mut es: Entities, e: Entity)
+pub fn Entities.kill(mut es: Entities, e: Id)
 
 /// Every living entity, oldest slot first.
-pub fn Entities.all(es: Entities) -> Vec<Entity>
+pub fn Entities.all(es: Entities) -> Vec<Id>
 
 /// The living entity with this index, for tools that pick one by number.
-pub fn Entities.at(es: Entities, index: u64) -> Option<Entity>
+pub fn Entities.at(es: Entities, index: u64) -> Option<Id>
 
 /// Called by derived code once every store has dropped the dead: their ids can be used again.
 pub fn Entities.retire(mut es: Entities)
@@ -173,29 +222,29 @@ pub struct Store<T> {
 pub fn Store.new<T>() -> Store<T>
 pub fn Store.len<T>(s: Store<T>) -> u64
 pub fn Store.is_empty<T>(s: Store<T>) -> bool
-pub fn Store.has<T>(s: Store<T>, e: Entity) -> bool
+pub fn Store.has<T>(s: Store<T>, e: Id) -> bool
 
 /// Gives `e` this component, or replaces the one it has.
-pub fn Store.add<T>(mut s: Store<T>, e: Entity, move x: T)
+pub fn Store.add<T>(mut s: Store<T>, e: Id, move x: T)
 
 /// Takes this component away from `e`. Does nothing when it has none.
-pub fn Store.remove<T>(mut s: Store<T>, e: Entity)
+pub fn Store.remove<T>(mut s: Store<T>, e: Id)
 
 /// `remove`, handing the component over.
-pub fn Store.take<T>(mut s: Store<T>, e: Entity) -> Option<T>
-pub fn Store.get<T>(s: Store<T>, e: Entity) -> Option<view T>
+pub fn Store.take<T>(mut s: Store<T>, e: Id) -> Option<T>
+pub fn Store.get<T>(s: Store<T>, e: Id) -> Option<view T>
 
 /// Changes one entity's component in place. Does nothing when it has none.
-pub fn Store.edit<T>(mut s: Store<T>, e: Entity, change: (mut T) -> ())
+pub fn Store.edit<T>(mut s: Store<T>, e: Id, change: (mut T) -> ())
 
 /// Keeps the components `keep` answers true for, and takes the rest away from their entities.
 pub fn Store.retain<T>(mut s: Store<T>, keep: T -> bool)
 
 /// The entities that have this component, in storage order.
-pub fn Store.entities<T>(s: Store<T>) -> Vec<Entity>
+pub fn Store.entities<T>(s: Store<T>) -> Vec<Id>
 
 /// The first entity that has this component. For a component only one entity has.
-pub fn Store.first<T>(s: Store<T>) -> Option<Entity>
+pub fn Store.first<T>(s: Store<T>) -> Option<Id>
 
 /// The component of the first entity that has one. For a component that marks one thing.
 pub fn Store.one<T>(s: Store<T>) -> Option<view T>
@@ -207,37 +256,37 @@ pub fn Store.purge<T>(mut s: Store<T>, es: Entities)
 pub fn Store.about<T: Dump>(_s: Store<T>) -> str
 
 /// Called by derived code: adds `name` when `e` has this component.
-pub fn Store.name_if<T>(s: Store<T>, e: Entity, name: str, mut out: Vec<str>)
+pub fn Store.name_if<T>(s: Store<T>, e: Id, name: str, mut out: Vec<str>)
 
 /// Called by derived code: writes `,"name":value` when `e` has this component.
-pub fn Store.dump_if<T: Dump>(s: Store<T>, e: Entity, name: str, mut out: str)
+pub fn Store.dump_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str)
 
 /// Every entity that has an `A`, which the closure may change.
-pub fn each<A: Storable>(mut a: Store<A>, f: (Entity, mut A) -> ())
+pub fn each<A: Storable>(mut a: Store<A>, f: (Id, mut A) -> ())
 
 /// Every entity that has an `A` and a `B`. The closure may change the `A`.
-pub fn each2<A: Storable, B: Storable>(mut a: Store<A>, b: Store<B>, f: (Entity, mut A, B) -> ())
+pub fn each2<A: Storable, B: Storable>(mut a: Store<A>, b: Store<B>, f: (Id, mut A, B) -> ())
 
 /// Every entity that has an `A`, a `B` and a `C`. The closure may change the `A`.
-pub fn each3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, b: Store<B>, c: Store<C>, f: (Entity, mut A, B, C) -> ())
+pub fn each3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, b: Store<B>, c: Store<C>, f: (Id, mut A, B, C) -> ())
 
 /// Every entity that has all four. The closure may change the `A`.
-pub fn each4<A: Storable, B: Storable, C: Storable, D: Storable>(mut a: Store<A>, b: Store<B>, c: Store<C>, d: Store<D>, f: (Entity, mut A, B, C, D) -> ())
+pub fn each4<A: Storable, B: Storable, C: Storable, D: Storable>(mut a: Store<A>, b: Store<B>, c: Store<C>, d: Store<D>, f: (Id, mut A, B, C, D) -> ())
 
 /// Every entity that has an `A` and a `B`. The closure may change both.
-pub fn both<A: Storable, B: Storable>(mut a: Store<A>, mut b: Store<B>, f: (Entity, mut A, mut B) -> ())
+pub fn both<A: Storable, B: Storable>(mut a: Store<A>, mut b: Store<B>, f: (Id, mut A, mut B) -> ())
 
 /// Every entity that has an `A`, a `B` and a `C`. The closure may change the `A` and the `B`.
-pub fn both3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, mut b: Store<B>, c: Store<C>, f: (Entity, mut A, mut B, C) -> ())
+pub fn both3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, mut b: Store<B>, c: Store<C>, f: (Id, mut A, mut B, C) -> ())
 
 /// Every entity that has an `A`, to look at.
-pub fn read<A: Storable>(a: Store<A>, f: (Entity, A) -> ())
+pub fn read<A: Storable>(a: Store<A>, f: (Id, A) -> ())
 
 /// Every entity that has an `A` and a `B`, to look at.
-pub fn read2<A: Storable, B: Storable>(a: Store<A>, b: Store<B>, f: (Entity, A, B) -> ())
+pub fn read2<A: Storable, B: Storable>(a: Store<A>, b: Store<B>, f: (Id, A, B) -> ())
 
 /// Every entity that has an `A`, a `B` and a `C`, to look at.
-pub fn read3<A: Storable, B: Storable, C: Storable>(a: Store<A>, b: Store<B>, c: Store<C>, f: (Entity, A, B, C) -> ())
+pub fn read3<A: Storable, B: Storable, C: Storable>(a: Store<A>, b: Store<B>, c: Store<C>, f: (Id, A, B, C) -> ())
 ```
 
 ## `spawns.blood`: Kinds of entity and their queues
@@ -245,7 +294,7 @@ pub fn read3<A: Storable, B: Storable, C: Storable>(a: Store<A>, b: Store<B>, c:
 ```blood
 /// New entities of one kind, waiting for the running hook to return.
 ///
-/// A kind is a struct the game declares with `@derive(sack.Dump)`. Each field is one component that
+/// A kind is a struct the game declares with `@derive(sack.Entity)`. Each field is one component that
 /// an entity of the kind starts with, and a field may have a default. The world has one queue per
 /// kind. A system that spawns takes the queue by `mut` and names only what varies:
 ///
@@ -266,10 +315,10 @@ pub fn Spawns.add<K>(mut q: Spawns<K>, move kind: K)
 
 /// `add`, handing over the new entity's id, for a component that links to it. The id is alive at
 /// once. Its components arrive with the flush, unless the entity is killed first.
-pub fn Spawns.spawn<K>(mut q: Spawns<K>, mut ids: Entities, move kind: K) -> Entity
+pub fn Spawns.spawn<K>(mut q: Spawns<K>, mut ids: Entities, move kind: K) -> Id
 
 /// Called by derived code: empties the queue and gives every entity in it an id.
-pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Entity, K)>
+pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Id, K)>
 
 /// Called by derived code: the kind's doc comment.
 pub fn Spawns.about<K: Dump>(_q: Spawns<K>) -> str
@@ -315,41 +364,46 @@ pub fn Schedule.when(s: Schedule, cond: bool) -> bool
 /// Called by derived code: records one system. `reads`, `writes` and `spawns` are comma-separated type names.
 pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str)
 
-/// A function with `@derive(sack.System)` gains a twin, `System_for_<name>`, that takes a
+/// A function with `@derive(sack.Unbound)` gains a twin, `Unbound_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
 ///
-/// `sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
+/// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
 ///
-/// This is for a system in a library, which does not know the game's world. A game's own systems
-/// use the game's own trait, and then a hook does not repeat their parameters: see
+/// This is for a system that no world is named for: the engine's own, or one in a library that takes
+/// something only the game's world has, such as `sack.Entities`. A game's systems and most of a
+/// module's use a trait of their own, and then a hook does not repeat their parameters: see
 /// `sack.derive_wired`.
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
 /// runs it, in which order, and what it reads, writes and spawns. A `sack.Spawns` queue taken by
 /// `mut` is a spawn, any other parameter taken by `mut` is a write, and the rest are reads, so the
 /// table states what the compiler enforces.
-@deriver(sack.derive_system, uses: [sack.Schedule])
-pub trait System {
+@deriver(sack.derive_unbound, uses: [sack.Schedule])
+pub trait Unbound {
     fn system(probe: Option<Self>)
 }
 
-pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+pub fn derive_unbound(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 
 /// Derives a game's systems. The game declares one trait that names its world:
 ///
-/// `@deriver(sack.derive_wired) pub trait Sys { fn run(mut w: Swarm, mut cx: sack.Ctx) }`
+/// `@deriver(sack.derive_wired) pub trait System { fn run(mut w: Swarm, mut cx: sack.Ctx) }`
 ///
-/// A function with `@derive(Sys)` then gains a twin, `Sys_for_<name>`, that takes the world and the
-/// context and hands the system its parameters. A hook calls the twin: `Sys_for_chase(mut w, mut cx)`.
+/// A function with `@derive(System)` then gains a twin, `System_for_<name>`, that takes the world and
+/// the context and hands the system its parameters. A hook calls the twin:
+/// `System_for_chase(mut w, mut cx)`.
 ///
-/// Each parameter is the field of the world or of `sack.Ctx` that has its type. When neither has one,
-/// it is the field of `cx.scene` that does, such as `sack.Ui`. When several fields have the type, the
-/// parameter's name says which. A parameter of the world's own type is the whole world.
+/// Each parameter is the field of the world, of a part in it or of `sack.Ctx` that has its type. When
+/// none has it, it is the field of `cx.scene` that does, such as `sack.Ui`. When several fields have
+/// the type, the parameter's name says which. A parameter of the world's own type is the whole world.
 ///
 /// The twin takes the world by `mut` only when the system changes something in it. A system that only
 /// reads the world is called with a plain `w`, also from `draw`.
 ///
-/// A library does not know the game's world, so its systems use `sack.System`.
+/// A library does not know the game's world. A module's trait names its `sack.Part` in the world's
+/// place, `fn run(mut w: Part, mut cx: sack.Ctx)`, and the game's hook passes the part:
+/// `moving.System_for_drift(mut w.moving, mut cx)`. A system that needs more than the part and the
+/// context uses `sack.Unbound`.
 pub fn derive_wired(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 ```
 
@@ -357,7 +411,7 @@ pub fn derive_wired(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 
 ```blood
 /// Where a 2D thing is and which way it faces.
-@derive(Copy, Dump)
+@derive(Copy, Component)
 pub struct Transform2 {
     pub pos: math.Vec2 = math.Vec2.ZERO
     pub rotation: f32 = 0.0
@@ -366,13 +420,13 @@ pub struct Transform2 {
 pub fn Transform2.at(pos: math.Vec2) -> Transform2
 
 /// How fast a 2D thing moves, in units a second. `sack.motion` applies it.
-@derive(Copy, Dump)
+@derive(Copy, Component)
 pub struct Velocity2 {
     pub linear: math.Vec2 = math.Vec2.ZERO
 }
 
 /// What a 2D thing collides as, centred on its transform.
-@derive(Copy, Dump)
+@derive(Copy, Component)
 pub struct Collider2 {
     pub half: math.Vec2
     pub round: bool
@@ -382,7 +436,7 @@ pub fn Collider2.circle(radius: f32) -> Collider2
 pub fn Collider2.rect(half: math.Vec2) -> Collider2
 
 /// The image a 2D thing is drawn with.
-@derive(Dump)
+@derive(Component)
 pub struct Sprite {
     pub image: Image
     pub color: Color = Color.WHITE
@@ -391,7 +445,7 @@ pub struct Sprite {
 }
 
 /// Where a 3D thing is, how it is turned and how big it is.
-@derive(Copy, Dump)
+@derive(Copy, Component)
 pub struct Transform3 {
     pub pos: math.Vec3 = math.Vec3.ZERO
     pub rotation: math.Quat = math.Quat.IDENTITY
@@ -399,7 +453,7 @@ pub struct Transform3 {
 }
 
 /// The model a 3D thing is drawn with.
-@derive(Dump)
+@derive(Component)
 pub struct Mesh {
     pub model: Model
     pub color: Color = Color.WHITE
@@ -407,7 +461,7 @@ pub struct Mesh {
 
 /// A light. With `range` 0 it is a sun that shines along its transform's `-Z`. With a range it
 /// is a point light at its transform.
-@derive(Copy, Dump)
+@derive(Copy, Component)
 pub struct Light {
     pub color: Color = Color.WHITE
     pub intensity: f32 = 1.0
@@ -415,7 +469,7 @@ pub struct Light {
 }
 
 /// A perspective camera. The picture is seen from its entity's transform, looking at `target`.
-@derive(Copy, Dump)
+@derive(Copy, Component)
 pub struct Camera3 {
     pub target: math.Vec3 = math.Vec3.ZERO
     /// Vertical field of view in degrees.
@@ -458,8 +512,8 @@ pub fn Shape2.touches(a: Shape2, b: Shape2) -> bool
 /// system knows what each one is without asking.
 @derive(Copy, Eq, Show)
 pub struct Touch {
-    pub a: Entity
-    pub b: Entity
+    pub a: Id
+    pub b: Id
 }
 
 /// Every touching pair of an entity with an `A` and an entity with a `B`, ordered by `a`'s place
@@ -468,7 +522,7 @@ pub struct Touch {
 pub fn touching<A, B>(ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, a: Store<A>, b: Store<B>) -> Vec<Touch>
 
 /// The first living entity with a `B` that touches `e`.
-pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, e: Entity, b: Store<B>) -> Option<Entity>
+pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, e: Id, b: Store<B>) -> Option<Id>
 ```
 
 ## `game.blood`: The contract, the context, and the frame
@@ -477,10 +531,10 @@ pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: 
 /// A game: a world type and the hooks that run its systems.
 ///
 /// A hook is a list of systems, top to bottom in the order they run. The game's own are called as
-/// `Sys_for_chase(mut w, mut cx)`, which `sack.derive_wired` explains. The engine's are called with
-/// their arguments: `sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`. Trait
-/// hooks cannot declare `needs`, so a system that reads the clock, a file or the network does not
-/// compile. Every run is therefore a function of its seed, its saves and its input.
+/// `System_for_chase(mut w, mut cx)`, which `sack.derive_wired` explains. The engine's are called with
+/// their arguments: `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`.
+/// Trait hooks cannot declare `needs`, so a system that reads the clock, a file or the network does
+/// not compile. Every run is therefore a function of its seed, its saves and its input.
 pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
@@ -593,7 +647,7 @@ pub fn Design.table(d: Design) -> str
 
 /// One entity: its components and the systems that touch them.
 pub struct EntityView {
-    pub entity: Entity
+    pub entity: Id
     /// The components it has now, in the order the world declares them.
     pub components: Vec<str>
     /// Every system that reads or writes one of them, in the order the systems run.
@@ -607,7 +661,7 @@ pub struct EntityView {
 /// A system touches an entity when its signature names one of the entity's component types, or
 /// the whole world. That is what the system may reach, which can be more than it does reach.
 /// A system that only spawns touches no entity that exists.
-pub fn inspect<W: World>(w: W, e: Entity, d: Design) -> EntityView
+pub fn inspect<W: World>(w: W, e: Id, d: Design) -> EntityView
 
 /// The entity view as text: each component with its value and the systems that write and read it.
 pub fn EntityView.text<W: World>(v: EntityView, w: W, d: Design) -> str
@@ -616,7 +670,8 @@ pub fn EntityView.text<W: World>(v: EntityView, w: W, d: Design) -> str
 ## `dump.blood`: State as JSON
 
 ```blood
-/// Writes a value as JSON. Components and resources derive it: `@derive(sack.Dump)`.
+/// Writes a value as JSON. A resource derives it: `@derive(sack.Dump)`. `sack.Component` and
+/// `sack.Entity` write it for their types.
 ///
 /// The engine owns this trait, so it can implement it for Blood's `math` types. `std.Json`
 /// cannot be derived for a struct that holds a `math.Vec2`, and no other package may implement it.
@@ -641,7 +696,7 @@ pub fn dump_raw(mut out: str, text: str)
 pub fn dump_member<T: Dump>(mut out: str, key: str, x: T)
 
 /// A struct becomes an object of its fields. An enum without payloads becomes its variant's name.
-pub fn derive_dump(s: std.meta.Schema) -> std.meta.DerivePlan
+pub fn derive_dump(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 ```
 
 ## `time.blood`: Time, timers, and chance
