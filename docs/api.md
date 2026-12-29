@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 62 types and 132 functions. Platform backends are stubs.
+namespace `sack`. The package has 62 types and 135 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
@@ -197,6 +197,9 @@ pub fn Store.entities<T>(s: Store<T>) -> Vec<Entity>
 /// The first entity that has this component. For a component only one entity has.
 pub fn Store.first<T>(s: Store<T>) -> Option<Entity>
 
+/// The component of the first entity that has one. For a component that marks one thing.
+pub fn Store.one<T>(s: Store<T>) -> Option<view T>
+
 /// Called by derived code: drops the components of entities that were killed.
 pub fn Store.purge<T>(mut s: Store<T>, es: Entities)
 
@@ -297,7 +300,7 @@ pub struct SystemInfo {
 }
 
 /// Runs the systems a hook names, in the order the hook names them. The design tool switches it
-/// to listing, and then each `System_for_..` call records the system without running it.
+/// to listing, and then each call to a system's twin records the system without running it.
 pub struct Schedule {
     // private state
 }
@@ -305,13 +308,21 @@ pub struct Schedule {
 /// Called by derived code: true while the design tool is listing systems.
 pub fn Schedule.listing(s: Schedule) -> bool
 
+/// True when `cond` is. Always true while the design tool is listing, so the systems behind the
+/// gate stay in the design table.
+pub fn Schedule.when(s: Schedule, cond: bool) -> bool
+
 /// Called by derived code: records one system. `reads`, `writes` and `spawns` are comma-separated type names.
 pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str)
 
 /// A function with `@derive(sack.System)` gains a twin, `System_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
 ///
-/// `System_for_chase(mut cx.run, mut w.velocity, w.transform, w.enemy, w.player)`
+/// `sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
+///
+/// This is for a system in a library, which does not know the game's world. A game's own systems
+/// use the game's own trait, and then a hook does not repeat their parameters: see
+/// `sack.derive_wired`.
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
 /// runs it, in which order, and what it reads, writes and spawns. A `sack.Spawns` queue taken by
@@ -322,7 +333,24 @@ pub trait System {
     fn system(probe: Option<Self>)
 }
 
-pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan
+pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+
+/// Derives a game's systems. The game declares one trait that names its world:
+///
+/// `@deriver(sack.derive_wired) pub trait Sys { fn run(mut w: Swarm, mut cx: sack.Ctx) }`
+///
+/// A function with `@derive(Sys)` then gains a twin, `Sys_for_<name>`, that takes the world and the
+/// context and hands the system its parameters. A hook calls the twin: `Sys_for_chase(mut w, mut cx)`.
+///
+/// Each parameter is the field of the world or of `sack.Ctx` that has its type. When neither has one,
+/// it is the field of `cx.scene` that does, such as `sack.Ui`. When several fields have the type, the
+/// parameter's name says which. A parameter of the world's own type is the whole world.
+///
+/// The twin takes the world by `mut` only when the system changes something in it. A system that only
+/// reads the world is called with a plain `w`, also from `draw`.
+///
+/// A library does not know the game's world, so its systems use `sack.System`.
+pub fn derive_wired(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 ```
 
 ## `components.blood`: Components and systems the engine brings
@@ -448,7 +476,9 @@ pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: 
 ```blood
 /// A game: a world type and the hooks that run its systems.
 ///
-/// A hook is a list of `System_for_..` calls, top to bottom in the order the systems run. Trait
+/// A hook is a list of systems, top to bottom in the order they run. The game's own are called as
+/// `Sys_for_chase(mut w, mut cx)`, which `sack.derive_wired` explains. The engine's are called with
+/// their arguments: `sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`. Trait
 /// hooks cannot declare `needs`, so a system that reads the clock, a file or the network does not
 /// compile. Every run is therefore a function of its seed, its saves and its input.
 pub trait Game {
@@ -468,7 +498,7 @@ pub trait Game {
     fn draw(w: Self, mut cx: Ctx) {}
 }
 
-/// The engine's resources. A hook hands a system the ones it needs: `cx.time`, `mut cx.rng`.
+/// The engine's resources. A system takes the ones it needs: `time: sack.Time`, `mut rng: sack.Rng`.
 pub struct Ctx {
     pub time: Time = Time {}
     pub input: Input = Input {}
@@ -479,7 +509,8 @@ pub struct Ctx {
     pub rng: Rng = Rng {}
     /// The picture of this frame. Systems in `draw` fill it.
     pub scene: Scene = Scene {}
-    /// Runs the systems a hook names. Pass it first to every `System_for_..` call.
+    /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
+    /// behind a condition with `if cx.run.when(..)`.
     pub run: Schedule = Schedule {}
 }
 
@@ -529,9 +560,10 @@ pub struct Design {
 /// Reads the design from the code: `sack.design<Swarm>()`.
 ///
 /// The components, kinds and resources come from the world's derive. The systems come from calling each
-/// hook once on a fresh world with the schedule set to listing, so every `System_for_..` call
-/// records its system and runs nothing. Nothing in the result is written by hand, so it cannot
-/// drift from the code. A system a hook does not reach on a fresh world is not listed.
+/// hook once on a fresh world with the schedule set to listing, so every call to a system's
+/// twin records the system and runs nothing. Nothing in the result is written by hand, so it cannot
+/// drift from the code. A system a hook does not reach on a fresh world is not listed, so a hook
+/// puts systems behind a condition with `cx.run.when(..)` instead of a plain `if`.
 pub fn design<G: Game + World>() -> Design
 
 /// What the named system takes by read borrow. Empty when no hook calls it.

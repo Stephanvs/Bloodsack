@@ -30,7 +30,7 @@ pub struct SystemInfo {
 }
 
 /// Runs the systems a hook names, in the order the hook names them. The design tool switches it
-/// to listing, and then each `System_for_..` call records the system without running it.
+/// to listing, and then each call to a system's twin records the system without running it.
 pub struct Schedule {
     priv listing: bool = false
     priv stage: Stage = Stage.FixedUpdate
@@ -39,6 +39,10 @@ pub struct Schedule {
 
 /// Called by derived code: true while the design tool is listing systems.
 pub fn Schedule.listing(s: Schedule) -> bool { s.listing }
+
+/// True when `cond` is. Always true while the design tool is listing, so the systems behind the
+/// gate stay in the design table.
+pub fn Schedule.when(s: Schedule, cond: bool) -> bool { s.listing || cond }
 
 /// Called by derived code: records one system. `reads`, `writes` and `spawns` are comma-separated type names.
 pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str) {
@@ -57,7 +61,11 @@ priv fn split_names(list: str) -> Vec<str> { if list.is_empty() { [] } else { li
 /// A function with `@derive(sack.System)` gains a twin, `System_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
 ///
-/// `System_for_chase(mut cx.run, mut w.velocity, w.transform, w.enemy, w.player)`
+/// `sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
+///
+/// This is for a system in a library, which does not know the game's world. A game's own systems
+/// use the game's own trait, and then a hook does not repeat their parameters: see
+/// `sack.derive_wired`.
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
 /// runs it, in which order, and what it reads, writes and spawns. A `sack.Spawns` queue taken by
@@ -85,41 +93,207 @@ priv fn param_subject(s: std.meta.Schema, t: std.meta.Ty) -> str {
     }
 }
 
-@budget(max_steps: 4000000)
-pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan {
+/// The function a system derive runs on.
+priv struct SystemFn {
+    priv sig: std.meta.FnSig
+    priv doc: str
+}
+
+priv fn system_fn(s: std.meta.Schema) -> SystemFn fails { std.meta.Refused } {
     let .Fn { sig, doc } = std.meta.def_info(s, s.target).shape else {
-        return std.meta.DerivePlan.Refuse { field: "", reason: "`sack.System` derives for a function" }
+        fail std.meta.Refused { field: "", reason: "a system is a function" }
     }
     if !(std.meta.ty_node(s, sig.return_type) is .Unit) {
-        return std.meta.DerivePlan.Refuse { field: "", reason: "a system returns nothing: it changes what it is handed" }
+        fail std.meta.Refused { field: "", reason: "a system returns nothing: it changes what it is handed" }
     }
-    try {
-        let schedule = std.meta.declared_use(s, "sack.Schedule")?
-        let b = std.meta.builder(s)
-        let schedule_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: schedule, args: [] })
-        let params: Vec<std.meta.ParamSig> = [
-            std.meta.ParamSig { name: "run", ty: schedule_ty, convention: .Inout, attrs: [], refined: .None },
-        ]
-        let args: Vec<std.meta.CallArg> = []
-        let reads = ""
-        let writes = ""
-        let spawns = ""
-        for i in 0..sig.params.len() {
-            let p = sig.params[i]
-            params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: p.convention, attrs: [], refined: .None })
-            args.push(std.meta.CallArg { convention: p.convention, value: std.meta.param(mut b, (i + 1).to_u32()) })
-            let subject = param_subject(s, p.ty)
-            if p.convention is .Read { push_name(mut reads, subject) }
-                else if spawns_item(s, p.ty).is_some() { push_name(mut spawns, subject) }
-                else { push_name(mut writes, subject) }
-        }
-        let run = std.meta.param(mut b, 0)
-        let name = sig.name.clone()
-        let body = quote {
-            if sack.Schedule.listing($run) { sack.Schedule.note(mut $run, $name, $doc, $reads, $writes, $spawns) } else { $(s.target)(..$args) }
-        }
-        std.meta.define(b, params, std.meta.push_ty(mut b, std.meta.TyNode.Unit), body)
-    } catch {
-        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason }
+    SystemFn { sig: sig.clone(), doc: doc.clone() }
+}
+
+priv fn twin_param(name: str, ty: std.meta.Ty, convention: std.meta.Convention) -> std.meta.ParamSig {
+    std.meta.ParamSig { name: name.clone(), ty, convention, attrs: [], refined: .None }
+}
+
+/// The twin of `system`. It takes `params` and calls the system with `args`, or notes the system in
+/// the schedule `run` while the design tool is listing.
+priv fn twin(
+    mut b: std.meta.Builder, s: std.meta.Schema, system: SystemFn,
+    params: Vec<std.meta.ParamSig>, run: std.meta.Expr, args: Vec<std.meta.CallArg>,
+) -> std.meta.DerivePlan {
+    let reads = ""
+    let writes = ""
+    let spawns = ""
+    for p in system.sig.params {
+        let subject = param_subject(s, p.ty)
+        if p.convention is .Read { push_name(mut reads, subject) }
+            else if spawns_item(s, p.ty).is_some() { push_name(mut spawns, subject) }
+            else { push_name(mut writes, subject) }
     }
+    let name = system.sig.name.clone()
+    let doc = system.doc.clone()
+    let body = quote {
+        if sack.Schedule.listing($run) { sack.Schedule.note(mut $run, $name, $doc, $reads, $writes, $spawns) } else { $(s.target)(..$args) }
+    }
+    std.meta.define(b, params, std.meta.push_ty(mut b, std.meta.TyNode.Unit), body)
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_system(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let system = system_fn(s)?
+    let schedule = std.meta.declared_use(s, "sack.Schedule")?
+    let b = std.meta.builder(s)
+    let params: Vec<std.meta.ParamSig> = [twin_param("run", std.meta.push_ty(mut b, std.meta.TyNode.Named { def: schedule, args: [] }), .Inout)]
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..system.sig.params.len() {
+        let p = system.sig.params[i]
+        params.push(twin_param(p.name, p.ty, p.convention))
+        args.push(std.meta.CallArg { convention: p.convention, value: std.meta.param(mut b, (i + 1).to_u32()) })
+    }
+    let run = std.meta.param(mut b, 0)
+    twin(mut b, s, system, params, run, args)
+}
+
+/// Where a system parameter's value comes from: the world or the context, and the fields to walk.
+/// An empty path is the whole world. `["score"]` is `w.score`. `["scene", "ui"]` is `cx.scene.ui`.
+priv struct Place {
+    priv root: Root
+    priv path: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv enum Root { World, Ctx }
+
+/// The place as a hook would write it: `cx.scene.ui`.
+priv fn Place.text(p: Place) -> str {
+    let out = if p.root == Root.World { "w" } else { "cx" }
+    for step in p.path { out.push(".$step") }
+    out
+}
+
+/// Whether the two share a value, which is when one path is the start of the other.
+priv fn Place.overlaps(a: Place, b: Place) -> bool {
+    if a.root != b.root { return false }
+    for i in 0..std.num.min(a.path.len(), b.path.len()) { if a.path[i] != b.path[i] { return false } }
+    true
+}
+
+/// A type spelled out with full paths, so equal keys mean equal types. `None` for a type the
+/// derive cannot name, such as a tuple.
+priv fn type_key(s: std.meta.Schema, t: std.meta.Ty) -> Option<str> {
+    match std.meta.ty_node(s, t) {
+        .Named { def, args } => {
+            let out = std.meta.def_info(s, def).path.clone()
+            for i in 0..args.len() {
+                let .Some(arg) = type_key(s, args[i]) else { return .None }
+                out.push(if i == 0 { "<" } else { ", " })
+                out.push(arg)
+            }
+            if args.len() > 0 { out.push(">") }
+            .Some(out)
+        }
+        .Scalar { kind } => .Some(scalar_text(kind))
+        .Bool => .Some("bool")
+        .Str => .Some("str")
+        _ => .None
+    }
+}
+
+priv fn fields_of(s: std.meta.Schema, t: std.meta.Ty) -> Vec<std.meta.Field> {
+    let .Named { def, args: _ } = std.meta.ty_node(s, t) else { return [] }
+    let .Struct { linear: _, fields } = std.meta.def_info(s, def).shape else { return [] }
+    fields.clone()
+}
+
+/// Adds the fields of `from`, a value of type `owner`, that have the type `key`. A private field of
+/// the engine is left out, because the twin is the game's code and cannot reach it.
+priv fn push_places(mut out: Vec<Place>, s: std.meta.Schema, from: Place, owner: std.meta.Ty, key: str) {
+    for f in fields_of(s, owner) {
+        if f.private && from.root == Root.Ctx { continue }
+        if type_key(s, f.ty) is .Some(k) && k == key {
+            let path = from.path.clone()
+            path.push(f.name.clone())
+            out.push(Place { root: from.root, path })
+        }
+    }
+}
+
+/// The one place that parameter `p` means.
+priv fn place_of(s: std.meta.Schema, world: std.meta.Ty, ctx: std.meta.Ty, p: std.meta.ParamSig) -> Place fails { std.meta.Refused } {
+    let .Some(key) = type_key(s, p.ty) else {
+        fail std.meta.Refused { field: p.name.clone(), reason: "a system parameter has a named type, so the derive can find the field it means" }
+    }
+    let found: Vec<Place> = []
+    let whole = Place { root: .World, path: [] }
+    if type_key(s, world) is .Some(k) && k == key { found.push(whole.clone()) }
+    push_places(mut found, s, whole, world, key)
+    push_places(mut found, s, Place { root: .Ctx, path: [] }, ctx, key)
+    if found.is_empty() {
+        for f in fields_of(s, ctx) {
+            if f.name == "scene" { push_places(mut found, s, Place { root: .Ctx, path: ["scene"] }, f.ty, key) }
+        }
+    }
+    if found.is_empty() {
+        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world, of `sack.Ctx` or of `cx.scene` has the type `$key`" }
+    }
+    if found.len() == 1 { return found[0].clone() }
+    let named = found.filter { x => x.path.len() > 0 && x.path[x.path.len() - 1] == p.name }
+    if named.len() == 1 { return named[0].clone() }
+    let all = std.text.join(found.map { x => x.text() }, ", ")
+    fail std.meta.Refused { field: p.name.clone(), reason: "`$key` is the type of several fields ($all): the parameter's name must be the name of exactly one of them" }
+}
+
+/// The world's type and the context's, as the game's trait names them.
+priv fn wired_types(s: std.meta.Schema) -> (std.meta.Ty, std.meta.Ty) fails { std.meta.Refused } {
+    if std.meta.def_info(s, s.trait_def).shape is .Trait { fns } && fns.len() == 1 && fns[0].params.len() == 2 {
+        let world = fns[0].params[0]
+        let ctx = fns[0].params[1]
+        let shaped = world.convention is .Inout && ctx.convention is .Inout && std.meta.ty_node(s, fns[0].return_type) is .Unit
+        if shaped && !fields_of(s, world.ty).is_empty() && type_key(s, ctx.ty) is .Some(k) && k == "sack.Ctx" { return (world.ty, ctx.ty) }
+    }
+    fail std.meta.Refused { field: "", reason: "a game's system trait has one function, which names the world: `fn run(mut w: MyWorld, mut cx: sack.Ctx)`" }
+}
+
+/// Derives a game's systems. The game declares one trait that names its world:
+///
+/// `@deriver(sack.derive_wired) pub trait Sys { fn run(mut w: Swarm, mut cx: sack.Ctx) }`
+///
+/// A function with `@derive(Sys)` then gains a twin, `Sys_for_<name>`, that takes the world and the
+/// context and hands the system its parameters. A hook calls the twin: `Sys_for_chase(mut w, mut cx)`.
+///
+/// Each parameter is the field of the world or of `sack.Ctx` that has its type. When neither has one,
+/// it is the field of `cx.scene` that does, such as `sack.Ui`. When several fields have the type, the
+/// parameter's name says which. A parameter of the world's own type is the whole world.
+///
+/// The twin takes the world by `mut` only when the system changes something in it. A system that only
+/// reads the world is called with a plain `w`, also from `draw`.
+///
+/// A library does not know the game's world, so its systems use `sack.System`.
+@budget(max_steps: 8000000)
+pub fn derive_wired(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let system = system_fn(s)?
+    let (world, ctx) = wired_types(s)?
+    let b = std.meta.builder(s)
+    let w = std.meta.param(mut b, 0)
+    let cx = std.meta.param(mut b, 1)
+    let changes_world = false
+    let places: Vec<Place> = []
+    let args: Vec<std.meta.CallArg> = []
+    for p in system.sig.params {
+        let place = place_of(s, world, ctx, p)?
+        for i in 0..places.len() {
+            if place.overlaps(places[i]) {
+                fail std.meta.Refused { field: p.name.clone(), reason: "it means `${place.text()}`, and `${system.sig.params[i].name}` already means `${places[i].text()}`: a system takes each value once, so drop one of the two" }
+            }
+        }
+        if place.root == Root.World && !(p.convention is .Read) { changes_world = true }
+        let value = if place.root == Root.World { w } else { cx }
+        for step in place.path {
+            let field = step.clone()
+            value = quote { $value.$field }
+        }
+        args.push(std.meta.CallArg { convention: p.convention, value })
+        places.push(place)
+    }
+    let params: Vec<std.meta.ParamSig> = [twin_param("w", world, if changes_world { .Inout } else { .Read }), twin_param("cx", ctx, .Inout)]
+    let run = quote { $cx.run }
+    twin(mut b, s, system, params, run, args)
 }
