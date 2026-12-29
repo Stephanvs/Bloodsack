@@ -63,6 +63,8 @@ The compiler installed on the development machine is Blood 0.0.25, and every wor
 | No arithmetic operator overloading | Vector math is `pos.add(vel.scale(dt))`. Only built-in SIMD vectors accept `+` and `*`. | `vectors_tests.blood` |
 | Stored function pointers cannot use `needs` | A list of systems cannot call engine services. | `blood guide language` |
 | Views cannot outlive their lender | A game cannot keep a reference into engine storage. It keeps a handle. | `blood guide ownership` |
+| One type cannot implement a generic trait twice | The world cannot answer for any component type, so a system cannot be generic over the world. | The compiler refused it. The fixture is `generic_trait_twice` |
+| A derive takes no type argument | A game cannot name its world where it declares a system. It declares one trait that names the world. | The compiler refused it. The fixture is `derive_with_type_argument` |
 
 ### What the engine can reuse
 
@@ -359,7 +361,7 @@ pub struct Swarm {
 ```
 <!-- /include -->
 
-A system is a plain function that carries `@derive(sack.System)`. Its parameters say what it reads and what it writes, and the compiler enforces that. A join such as `sack.each3` visits every entity that has all the listed components.
+A system is a plain function that carries a derive. Its parameters say what it reads and what it writes, and the compiler enforces that. A join such as `sack.each3` visits every entity that has all the listed components.
 
 <!-- include: examples/swarm/swarm.blood item="fn chase" -->
 ```blood
@@ -381,25 +383,24 @@ The hook is the schedule. Systems run in the order of the calls.
 <!-- include: examples/swarm/swarm.blood item="fn fixed_update" -->
 ```blood
 fn fixed_update(mut w: Swarm, mut cx: sack.Ctx) {
-    if game_over(w.player) { return }
-    System_for_next_wave(mut cx.run, mut w.new_enemies, mut w.score, mut cx.rng, w.enemy)
-    System_for_steer(mut cx.run, mut w.velocity, mut w.player, w.transform, cx.input, cx.camera)
-    System_for_chase(mut cx.run, mut w.velocity, w.transform, w.enemy, w.player)
-    sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
-    System_for_stay_in_arena(mut cx.run, mut w.transform, w.player)
-    System_for_fire(mut cx.run, mut w.new_shots, mut w.player, w.transform, cx.input, cx.time)
-    System_for_cull_shots(mut cx.run, mut w.ids, w.transform, w.shot)
-    System_for_shots_hit_enemies(
-        mut cx.run, mut w.ids, mut w.score, mut cx.audio, mut cx.save, w.transform, w.collider, w.shot, w.enemy,
-    )
-    System_for_wear_off(mut cx.run, mut w.safe, cx.time)
-    System_for_enemies_hit_player(
-        mut cx.run, mut w.ids, mut w.player, mut w.safe, w.transform, w.collider, w.enemy, cx.time,
-    )
-    System_for_follow(mut cx.run, mut cx.camera, w.transform, w.player)
+    if cx.run.when(!game_over(w.player)) {
+        Sys_for_next_wave(mut w, mut cx)
+        Sys_for_steer(mut w, mut cx)
+        Sys_for_chase(mut w, mut cx)
+        sack.System_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+        Sys_for_stay_in_arena(mut w, mut cx)
+        Sys_for_fire(mut w, mut cx)
+        Sys_for_cull_shots(mut w, mut cx)
+        Sys_for_shots_hit_enemies(mut w, mut cx)
+        Sys_for_wear_off(mut w, mut cx)
+        Sys_for_enemies_hit_player(mut w, mut cx)
+        Sys_for_follow(w, mut cx)
+    }
 }
 ```
 <!-- /include -->
+
+In the sketch, every line of the hook also passed the system its arguments. The engine's hook names the system only, as [a later section](#what-the-engine-took-from-bevy) describes.
 
 Three things work as the owner asked.
 
@@ -418,7 +419,7 @@ It has costs.
 | One frame with 10,000 enemies | 2.09 ms | 1.64 ms | not measured |
 
 - **The set of component types is fixed at compile time.** Blood has no type-erased storage, so the game declares the world struct. An entity gains and loses components at run time. A game cannot invent a new component type while it runs.
-- **Signatures are long, and the hook repeats them.** A system names every store it touches, and so does its call in the hook. Blood refuses a plain type alias, so there is no shorthand today.
+- **Signatures are long, and the hook repeated them.** A system names every store it touches, and in the sketch so did its call in the hook. Blood refuses a plain type alias, so a signature has no shorthand today. The call no longer repeats it, as described below.
 - **A system that takes the whole world writes everything.** Three of the sketch's fifteen systems did, mostly to spawn. The design table listed them as writing every component, which tells an agent less. Kinds, described below, cut that to one.
 - **Spawning took one line per component.** An enemy was five lines in a helper function. A kind, described below, replaces the helper.
 - **The derives depend on `std.meta`.** That is about 220 lines against a part of Blood that may change before 1.0.
@@ -485,6 +486,95 @@ It has costs of its own.
 - **The table does not show default values.** The derive sees that a field has a default and not what it is.
 - **The world's derive grew by about 80 lines**, counted from the diff.
 - **Frame time is not settled.** Three benchmark runs before the change gave 2.18, 2.09, and 1.87 ms, and three after gave 2.24, 1.98, and 2.21 ms. The ranges overlap. Single runs on this machine ranged from 1.3 to 4.4 ms.
+
+### What the engine took from Bevy
+
+The owner asked whether the API of [Bevy](https://github.com/bevyengine/bevy) could be adapted. Bevy is an ECS game engine in Rust, under the MIT or the Apache-2.0 licence. The research read its source at release 0.20.1 and tried each idea against the Blood compiler. Paths in this section that start with `crates/`, `examples/showcase/`, or `examples/movement/` are in the Bevy repository at tag `v0.20.1`.
+
+A Bevy game is a set of plain functions. Each function names the data it wants as parameters, and the engine finds that data and calls the function (`examples/showcase/breakout.rs`, `fn apply_velocity`). The engine already had the first half. Its systems were plain functions with typed parameters. But every hook passed each system its arguments by hand, which was the second cost of the sketch.
+
+**A system is now handed what its parameters name.** The game declares one trait that names its world.
+
+<!-- include: examples/swarm/swarm.blood item="@deriver(sack.derive_wired)" -->
+```blood
+@deriver(sack.derive_wired)
+pub trait Sys {
+    fn run(mut w: Swarm, mut cx: sack.Ctx)
+}
+```
+<!-- /include -->
+
+A function that carries `@derive(Sys)` gains a twin, `Sys_for_<name>`, that takes the world and the context. The derive fills each parameter from the field of the world or of `sack.Ctx` that has the parameter's type. The hook quoted earlier in this section is the result. A line of it names a system and nothing else.
+
+The derive chooses a field by these rules.
+
+- When one field has the type, the derive takes it.
+- When several fields have the type, the parameter's name picks one. If the name is not the name of exactly one of them, the derive refuses and lists the fields.
+- A world field and a context field of one type are both candidates. Neither hides the other.
+- Two parameters that mean the same value are refused. So are a whole and one of its parts, such as the world and one of its stores.
+- A system that takes no world field by `mut` gets the world as a read borrow, so `draw` can call it. The compiler refuses a system that writes the world there.
+
+`@derive(sack.System)` stays. The engine's own systems carry it, and a game calls them with explicit arguments, as the `sack.System_for_motion` line in the hook shows. A library does not know the game's world, so its systems work the same way.
+
+**A hook can gate systems without hiding them from the design tool.** `sack.design` lists the systems by running each hook once on a fresh world. A system behind a plain `if` that is false on a fresh world was missing from the design table. `cx.run.when(cond)` is true whenever `cond` is, and always while the tool lists. An engine test shows both cases.
+
+**A store answers for the one entity that has its component.** `Store.one` returns the component of the first entity that has one. Swarm's `game_over` needed a join and a captured variable before.
+
+<!-- include: examples/swarm/swarm.blood item="fn game_over" -->
+```blood
+pub fn game_over(player: sack.Store<Player>) -> bool {
+    if player.one() is .Some(p) { p.health == 0 } else { false }
+}
+```
+<!-- /include -->
+
+| | With kinds | With wired systems |
+|---|---|---|
+| Text that schedules Swarm's systems | 1,694 characters | 1,212, of which 181 are the trait |
+| Text that schedules the viewer's systems | 599 characters | 708, of which 182 are the trait |
+| Longest line of a Swarm hook | 116 characters | 97 |
+| Lines of Swarm | 321 | 322 |
+| Lines of the viewer | 108 | 114 |
+| Passing tests | 39 | 42 |
+| Must-fail cases | 14 | 23 |
+
+The text that schedules a game's systems is its hooks and, afterwards, the trait. Swarm's three test files did not change. The design tool prints the same 7,494 bytes before and after. So the systems, their order, what each reads and writes, and the state after 30 steps are the same.
+
+Blood refused the forms that Bevy itself uses, and each refusal shaped the result.
+
+| Bevy's form | What Blood 0.0.25 does | Consequence |
+|---|---|---|
+| The world answers for any component type | One type cannot implement a generic trait twice: `overlapping_impl` | A system cannot be generic over the world. The derive must see one concrete world |
+| The world is named where the system is declared | `@derive(Sys<Swarm>)` is refused: "`@derive` arguments must be trait paths" | The game declares one trait that names its world |
+| The schedule is a stored list of systems (`add_systems`) | A `Vec` of plain functions works. But a read-only system does not fit a list of writing ones, and the list cannot be a constant | Not adopted. The hook stays the schedule |
+| A game adds a library's system without naming its parameters | A detached derive on an engine function produces nothing that a game can call | A game calls a library system with explicit arguments |
+
+The first two refusals are fixtures under [`sketches/refusals/`](sketches/refusals/). The other two were measured in scratch probes and are not in the repository.
+
+Three parts of Bevy's experience do not carry over.
+
+- **An open world.** In Bevy any type becomes a component on first use (`crates/bevy_ecs/src/component/register.rs`, `register_component`). Here the world is a struct that the game writes. That struct is also what makes the design table complete.
+- **`Query<D, F>` as one type.** It puts access, data, and filter in one parameter. In Blood that needs associated types or generic trait methods, and `blood guide traps` says Blood has neither. Systems keep one parameter per store. Nobody compiled an attempt.
+- **Plugins that register themselves, and closures attached to an entity.** A library exports components and systems, and the game lists them. A stored closure cannot capture.
+
+The comparison also went the other way. The engine's form was kept where it gives the author more.
+
+- **Spawning.** `mut new_shots: sack.Spawns<ShotKind>` says what a system spawns. A Bevy system that takes `Commands` can spawn anything.
+- **Order.** A hook is a total order. Bevy's check for ambiguous order is off unless the game turns it on (`crates/bevy_ecs/src/schedule/schedule.rs`, `ambiguity_detection: LogLevel::Ignore`).
+- **Input in the fixed step.** `Input.pressed` is right in `fixed_update`. Bevy's example for a fixed step collects input by hand in a component (`examples/movement/physics_in_fixed_timestep.rs`, `AccumulatedInput`).
+- **Setup.** `start` returns a whole world. Bevy runs the first state transition before its startup systems (`crates/bevy_state/src/app.rs`, `insert_startup_before(PreStartup, StateTransition)`).
+
+It has costs.
+
+- **One trait per game.** A game with few systems of its own pays more for the trait than it saves. The viewer has two, and its text grew.
+- **The call no longer shows what a system touches.** The signature and the design table still do.
+- **The call shows whether a system writes the world.** It is `Sys_for_follow(w, mut cx)` but `Sys_for_chase(mut w, mut cx)`. Giving a system its first `mut` parameter from the world changes its call.
+- **Engine and library systems still spell out their arguments.** The viewer's four draw calls are unchanged.
+- **Every wired system is derived again when the world struct changes.** On a generated game with 120 stores and 400 systems, `blood check` after adding one world field took 2.6 s with wired systems and 1.3 s with explicit calls. With 40 stores and 100 systems it took 1.4 s and 1.1 s. Each number is one run.
+- **`system.blood` grew from 125 to 299 lines.** The implementer counted 111 lines of new derive code, all against `std.meta`.
+- **Frame time did not change measurably.** Three alternating benchmark runs gave 2.28, 2.17, and 2.21 ms before and 2.12, 2.32, and 2.18 ms after.
+
+The research also named later candidates. None is built, and each is an inference from code that exists. The world derive could call the engine's draw systems itself. A `sack.State<S>` field could give screens enter and exit steps. A `sack.Events<T>` field could carry buffered events. One built-in `sack.ChildOf` component could link parts to a parent.
 
 ## 3. How game code reaches the engine
 
@@ -747,7 +837,7 @@ The first draft of this document said game code should use Blood's `math.Vec2`. 
 
 This is a sequence, not a plan. Each step ends in something that runs.
 
-1. **Turn the `ecs` sketch into the engine's core.** Started. The sketch's code now lives in `engine/sack`, `examples/`, and `tools/`, inside the root workspace, and spawning goes through kinds. Still to do: write one larger game to see how signatures read with dozens of component types, and remove the two scene sketches when the owner says so.
+1. **Turn the `ecs` sketch into the engine's core.** Started. The sketch's code now lives in `engine/sack`, `examples/`, and `tools/`, inside the root workspace. Spawning goes through kinds, and a hook names its systems without their arguments. Still to do: write one larger game to see how signatures read with dozens of component types, and remove the two scene sketches when the owner says so.
 2. **The first platform program.** On Windows, with SDL3 and SDL's GPU API, open a window, draw a textured quad with depth using one Slang shader, read a gamepad, play a tone, and draw one line of text.
 3. **The first milestone.** A 2D game and a 3D viewer together. Swarm runs in a window with sprites, keyboard and gamepad input, sound, and a HUD. A glTF mesh is shown with a perspective camera, a light, and depth. Both pass their headless tests.
 4. **Three desktops.** Linux including a Steam Deck, and macOS. A CI job per OS runs `blood check`, `blood test`, and `blood lint`.
@@ -758,7 +848,7 @@ This is a sequence, not a plan. Each step ends in something that runs.
 
 The owner's decisions leave these questions to experiments.
 
-1. **How does the ECS read at scale?** Swarm has 8 component types. Signatures and the hook grow with every store a system touches, and nobody has written a game with 40 component types in it yet. The derives also depend on `std.meta`, which may change before 1.0.
+1. **How does the ECS read at scale?** Swarm has 8 component types. A signature grows with every store a system touches, and nobody has written a game with 40 component types in it yet. A generated game of that size compiles, which says nothing about how it reads. The derives also depend on `std.meta`, which may change before 1.0.
 2. **How does Slang feed SDL's GPU API?** The first platform program answers it.
 3. **How does a game outside this repository use the FFI bindings?** Blood refuses `std.Unsafe` to external dependencies (decision 5).
 4. **When does Blood link reload images on Windows?** Nothing depends on it now.
@@ -766,7 +856,7 @@ The owner's decisions leave these questions to experiments.
 
 ## Evidence
 
-Everything below was run on the development machine (Windows 11) on 2026-12-28. Every row was run with Blood 0.0.25, except the two pool probes, which were run with Blood 0.0.22 and not repeated.
+Everything below was run on the development machine (Windows 11) on 2026-12-28 or 2026-12-29. Every row was run with Blood 0.0.25, except the two pool probes, which were run with Blood 0.0.22 and not repeated.
 
 | What | Command | Result |
 |---|---|---|
@@ -779,9 +869,9 @@ Everything below was run on the development machine (Windows 11) on 2026-12-28. 
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine, Swarm, and the viewer | `blood check` and `blood test` at the repository root | Check passes. 39 tests pass |
+| The engine, Swarm, and the viewer | `blood check` and `blood test` at the repository root | Check passes. 42 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
-| What the engine's shape forbids | `sh engine/refusals.sh` | All 14 cases are refused as expected |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 23 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |
@@ -790,9 +880,12 @@ Everything below was run on the development machine (Windows 11) on 2026-12-28. 
 | Pool ids after `items.clear()` | A probe test on `sack.Pool` in `rebuilt-scene`, with Blood 0.0.22 | `has(old_id)` is still true |
 | `math.Vec2` in saved state | `@derive(std.Json)` on a struct with a `math.Vec2` field | Refused: "`Vec2` has no `Json` impl" |
 | A `Json` impl for `math.Vec2` | `impl std.Json for math.Vec2` in another package | Refused: `orphan_impl` |
+| One generic trait, implemented twice by one type | `impl Has<Enemy> for World` and `impl Has<Shot> for World` | Refused: `overlapping_impl` |
+| A derive with a type argument | `@derive(System<World>)` on a function | Refused: "`@derive` arguments must be trait paths" |
+| Wired systems change nothing a player or a tool sees | `blood run design.main -- 30 0` at commit `f84011e` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 
 One frame of Swarm with 10,000 enemies took 2.09 ms median in the `ecs` sketch and 1.64 ms in the `rebuilt-scene` sketch. Each number is one `blood bench -k ten_thousand` run, optimized, on one thread, with no GPU work.
 
-Run [`verify.sh`](verify.sh) to repeat every check that lives in this repository. Seven of the refusals above are fixtures under [`sketches/refusals/`](sketches/refusals/), and the script checks that the compiler still refuses each one. The two pool probes and the hot-reload builds were run in scratch copies and are not in the repository.
+Run [`verify.sh`](verify.sh) to repeat every check that lives in this repository. Nine of the refusals above are fixtures under [`sketches/refusals/`](sketches/refusals/), and the script checks that the compiler still refuses each one. The two pool probes and the hot-reload builds were run in scratch copies and are not in the repository.
 
-Sources read for the platform options are the [SDL3 platform list](https://wiki.libsdl.org/SDL3/README-platforms) and the [`SDL_gpu.h` header](https://github.com/libsdl-org/SDL/blob/main/include/SDL3/SDL_gpu.h). Blood facts come from the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95` and from `blood guide` on the installed compiler.
+Sources read for the platform options are the [SDL3 platform list](https://wiki.libsdl.org/SDL3/README-platforms) and the [`SDL_gpu.h` header](https://github.com/libsdl-org/SDL/blob/main/include/SDL3/SDL_gpu.h). Blood facts come from the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95` and from `blood guide` on the installed compiler. Bevy facts come from the [Bevy repository](https://github.com/bevyengine/bevy) at tag `v0.20.1`.

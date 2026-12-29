@@ -3,6 +3,8 @@
 > The designer's own argument for this sketch, written on 2026-12-28 for the three-way comparison in decision 2 of [`engine-design.md`](../../engine-design.md). The designer ran on Claude Fable 5.2. Every number and every compiler message below was observed with Blood 0.0.25 on the development machine. The code samples are copied from the sketch. `verify.sh` does not check them.
 >
 > The sketch has since become the engine. Its code moved to `engine/sack`, `examples/swarm`, `examples/viewer`, `tools/design`, and `engine/refusals`. Other paths and numbers below describe the sketch as it was at commit `72b74e1`.
+>
+> Two statements below no longer hold for the engine. Spawning no longer takes one line per component, because the engine has kinds. And a deriver can see the world when the game declares the trait and names its world there, so a hook no longer repeats a system's parameters. [`engine-design.md`](../../engine-design.md) describes both under decision 2.
 
 ## Problem
 
