@@ -1,0 +1,150 @@
+/// Tests of the GPU layout: what goes in comes out, and it can be drawn from words alone.
+namespace clusters_check
+
+priv fn hierarchy(m: clusters.Mesh) -> clusters.Hierarchy fails { clusters.MeshError } {
+    clusters.build(clusters.prepare(m))?
+}
+
+/// Pulls every corner of every cluster and compares it with the mesh.
+priv fn check_round_trip(m: clusters.Mesh) fails { clusters.MeshError, clusters.PackError } {
+    let h = hierarchy(m)?
+    let p = clusters.pack(h)?
+    let size = h.mesh.bounds()
+    let longest = std.f32.max(size.max.x - size.min.x, std.f32.max(size.max.y - size.min.y, size.max.z - size.min.z))
+    assert p.position_step <= longest / 32768.0
+    let half = p.position_step * 0.5
+    for i in 0..h.clusters.len() {
+        let c = h.clusters[i]
+        let (triangles, vertices) = p.sizes(i)
+        assert triangles == c.triangle_count.to_u64() && vertices == c.vertex_count.to_u64()
+        let corners: Vec<u32> = []
+        h.corners(i.to_u32(), mut corners)
+        let least = math.Vec2.splat(std.f32.INFINITY)
+        let most = math.Vec2.splat(-std.f32.INFINITY)
+        for v in corners {
+            least = least.min(h.mesh.uvs[v.to_u64()])
+            most = most.max(h.mesh.uvs[v.to_u64()])
+        }
+        // Two 65534ths, because the step rounds up to a power of two. Half a step is the error.
+        let uv_bound = std.f32.max(std.f32.max(most.x - least.x, most.y - least.y) / 65534.0, 0.000002) * 1.01
+        for k in 0..corners.len() {
+            let v = corners[k].to_u64()
+            let got = p.pull(i, k)
+            let off = got.position.sub(h.mesh.positions[v]).abs()
+            assert off.x <= half && off.y <= half && off.z <= half
+            // 16 bits per coordinate leave less than a 250th of a degree.
+            assert got.normal.distance(h.mesh.normals[v]) < 0.00007
+            assert (got.uv.x - h.mesh.uvs[v].x).abs() <= uv_bound && (got.uv.y - h.mesh.uvs[v].y).abs() <= uv_bound
+            assert got.material == clusters.Triangle.of_word(h.triangles[c.first_triangle.to_u64() + k / 3]).material
+        }
+    }
+}
+
+test "a packed knot comes back within half a step" { check_round_trip(knot(200, 16))? }
+test "a packed crate comes back within half a step" { check_round_trip(crate_box(20))? }
+test "a packed terrain comes back within half a step" { check_round_trip(terrain(50, 2))? }
+
+test "the words of a packed triangle are where the layout says" {
+    // One triangle, by hand. The longest side is 1, so a step is 1 / 65536.
+    let m = clusters.Mesh {}
+    m.vertex(math.Vec3.new(0.0, 0.0, 0.0), math.Vec3.Z, math.Vec2.new(0.0, 0.0))
+    m.vertex(math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.Z, math.Vec2.new(1.0, 0.0))
+    m.vertex(math.Vec3.new(0.0, 0.5, 0.0), math.Vec3.Z, math.Vec2.new(0.0, 0.5))
+    m.triangle(0, 1, 2, 5)
+    let p = clusters.pack(clusters.build(move m, clusters.Options {})?, 0.0)?
+    assert p.position_step == 1.0 / 65536.0
+    assert p.records.len() == 16 && p.pages.len() == 32768 && p.page_count() == 1
+    assert p.records[12] == 0 && p.records[13] == 0x7F80_0000 && p.records[15] == 0
+    // Origin 0, three vertices, one triangle, 17 bits for x, 16 for y and none for z.
+    assert p.pages[0] == 0 && p.pages[1] == 0 && p.pages[2] == 0
+    assert p.pages[3] == 3 | (1 << 8) | (17 << 16) | (16 << 21)
+    assert p.pages[6] == 0 && p.pages[7] & 0xFFF == 5
+    assert p.pages[8] == 0 | (1 << 7) | (2 << 14) | (5 << 21)
+    // Positions start after 8 words, 1 triangle and 3 times 2 attribute words. The second vertex
+    // starts at bit 33 with x = 65536, which is bit 49. The third has y = 32768 at bit 66 + 17 + 15.
+    assert p.pages[15] == 0 && p.pages[16] == 1 << 17 && p.pages[17] == 0 && p.pages[18] == 1 << 2
+}
+
+test "a mesh drawn from words alone is closed" {
+    let h = hierarchy(knot(260, 18))?
+    let p = clusters.pack(h)?
+    let every = Vec.filled(p.page_count(), true)
+    let dice = Dice.new(21)
+    for _ in 0..25 {
+        let v = dice.view(h)
+        let positions: Vec<math.Vec3> = []
+        for i in 0..h.clusters.len() {
+            assert p.in_cut(v, i, every) == h.in_cut(v, h.clusters[i])
+            if !p.in_cut(v, i, every) { continue }
+            for k in 0..p.sizes(i).0 * 3 { positions.push(p.pull(i, k).position) }
+        }
+        // Equal bits make equal ids, so this fails if two clusters unpack a shared vertex differently.
+        let numbers = [k.to_u32() for k in 0..positions.len()]
+        assert Census.of(numbers, clusters.position_ids(positions)).is_closed()
+    }
+}
+
+test "with any pages missing the coarser clusters fill in" {
+    let h = hierarchy(sphere(60))?
+    let p = clusters.pack(h)?
+    assert p.page_count() >= 4
+    assert p.needs[0].len() == 0
+    let place = clusters.position_ids(h.mesh.positions)
+    let dice = Dice.new(22)
+    let fell_back: u64 = 0
+    for _ in 0..40 {
+        // Load pages in order, some of them, and only when what they need is there.
+        let loaded = Vec.filled(p.page_count(), false)
+        for page in 0..loaded.len() {
+            let may = true
+            for n in p.needs[page] { if !loaded[n.to_u64()] { may = false } }
+            loaded[page] = page == 0 || (may && dice.range(0.0, 1.0) < 0.7)
+        }
+        let v = dice.view(h)
+        let chosen: Vec<u32> = []
+        let same = true
+        for i in 0..h.clusters.len() {
+            let take = p.in_cut(v, i, loaded)
+            if take { chosen.push(i.to_u32()) }
+            if take != h.in_cut(v, h.clusters[i]) { same = false }
+        }
+        if !same { fell_back += 1 }
+        assert Census.of(triangles_of(h, chosen), place).is_closed()
+    }
+    assert fell_back >= 10
+}
+
+test "a packed direction is close and a packed cone holds the original" {
+    let dice = Dice.new(23)
+    for _ in 0..4000 {
+        let n = dice.direction()
+        assert clusters.unpack_direction(clusters.pack_direction(n, 16), 16).distance(n) < 0.00007
+        assert clusters.unpack_direction(clusters.pack_direction(n, 8), 8).distance(n) < 0.012
+        let cone = clusters.Cone { axis: n, cutoff: dice.range(0.0, 1.0) }
+        let back = clusters.unpack_cone(clusters.pack_cone(cone))
+        if back.cutoff >= 1.0 { continue }
+        // A direction on the rim of the cone is inside the packed one.
+        let side = n.cross(dice.direction()).normalize_or_zero()
+        let rim = n.scale((1.0 - cone.cutoff * cone.cutoff).sqrt()).add(side.scale(cone.cutoff))
+        assert rim.dot(back.axis) >= (1.0 - back.cutoff * back.cutoff).sqrt() - 0.00001
+    }
+}
+
+test "a walk over the packed tree reaches every cluster once" {
+    let h = hierarchy(knot(200, 16))?
+    let p = clusters.pack(h)?
+    assert p.nodes.len() == h.tree.len() * 12
+    let met = Vec.filled(h.clusters.len(), 0u32)
+    let stack: Vec<u32> = [0]
+    let walked: u64 = 0
+    while stack.try_pop() is .Some(i) {
+        let n = p.node(i.to_u64())
+        let same = h.tree[i.to_u64()]
+        assert n.sphere == same.sphere && n.bounds == same.bounds && n.error == same.error
+        walked += 1
+        assert n.count >= 1
+        for k in n.first..n.first + n.count { if n.leaf { met[k.to_u64()] += 1 } else { stack.push(k) } }
+    }
+    assert walked == h.tree.len()
+    for m in met { assert m == 1 }
+}

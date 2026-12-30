@@ -1,0 +1,177 @@
+/// What a camera sees, and whether something is in it. All of this is plain arithmetic on 32-bit
+/// floats, in the order a compute shader would do it.
+namespace clusters
+
+/// A perspective camera, and how much error it accepts.
+@derive(Copy)
+pub struct View {
+    pub eye: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub forward: math.Vec3
+    /// The tangent of half the horizontal and of half the vertical field of view.
+    pub slope_x: f32
+    pub slope_y: f32
+    /// Nothing nearer than this is drawn.
+    pub near: f32
+    /// How many pixels one unit covers at distance one, in the middle of the picture.
+    pub scale: f32
+    /// The most pixels that a drawn surface may be off.
+    pub threshold: f32 = 1.0
+}
+
+/// The picture a view is for.
+@derive(Copy)
+pub struct Lens {
+    /// The vertical field of view in degrees.
+    pub fov: f32 = 60.0
+    pub width: f32 = 1920.0
+    pub height: f32 = 1080.0
+    pub near: f32 = 0.1
+    /// The most pixels that a drawn surface may be off.
+    pub threshold: f32 = 1.0
+}
+
+/// A camera at `eye` that looks at `target`, with `Y` up. Straight up or down, `Z` takes its place.
+pub fn View.looking(eye: math.Vec3, target: math.Vec3, lens: Lens = Lens {}) -> View {
+    let forward = target.sub(eye).try_normalize() ?? math.Vec3.NEG_Z
+    let side = forward.cross(math.Vec3.Y)
+    let right = if side.length_sq() > 0.000001 { side.normalize_or_zero() } else { forward.cross(math.Vec3.Z).normalize_or_zero() }
+    let half = (lens.fov * 0.5 * std.f32.PI / 180.0).to_f64()
+    let slope_y = (half.sin() / half.cos()).to_f32()
+    View {
+        eye, right, forward, up: right.cross(forward)
+        slope_x: slope_y * lens.width / lens.height, slope_y
+        near: lens.near, scale: lens.height * 0.5 / slope_y, threshold: lens.threshold
+    }
+}
+
+/// Where a copy of a mesh stands. The scale is the same along every axis, because a stretched copy
+/// would need its error measured along each axis.
+@derive(Copy, sack.Dump)
+pub struct Placement {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub scale: f32 = 1.0
+}
+
+/// The same view in the space of a placed mesh. The mesh then needs no transform to be tested, and
+/// pixels stay pixels, because the error and the distance scale alike.
+pub fn View.from_inside(v: View, at: Placement) -> View {
+    let back = at.rotation.conjugate()
+    let k = 1.0 / at.scale
+    View {
+        eye: back.mul_vec3(v.eye.sub(at.pos)).scale(k)
+        right: back.mul_vec3(v.right), up: back.mul_vec3(v.up), forward: back.mul_vec3(v.forward)
+        near: v.near * k
+        ..v
+    }
+}
+
+/// How many pixels an error covers when it sits at the nearest point of a sphere.
+///
+/// The distance is from the eye and not along the view direction. So the detail does not change when
+/// the camera turns. Pixels are those in the middle of the picture. Toward a corner a pixel covers
+/// less angle, and at 60 degrees and 16:9 the same error covers up to 2.4 times as many.
+@inline
+pub fn View.pixels_of(v: View, s: Sphere, error: f32) -> f32 {
+    error * v.scale / std.f32.max(s.center.sub(v.eye).length() - s.radius, v.near)
+}
+
+/// Whether a group's coarser clusters are good enough for this view. Every cluster asks this of the
+/// group that made it and of the group that replaces it, with the same numbers, so all clusters of a
+/// group agree without talking to each other.
+@inline
+pub fn View.accepts(v: View, g: Group) -> bool { v.pixels_of(g.sphere, g.error) <= v.threshold }
+
+/// Whether any of a sphere can be inside the picture. It may say yes for a sphere just outside a corner.
+pub fn View.frames(v: View, s: Sphere) -> bool {
+    let d = s.center.sub(v.eye)
+    let z = d.dot(v.forward)
+    if z + s.radius < v.near { return false }
+    // The distance to a side plane, times the length of that plane's normal.
+    let x = d.dot(v.right).abs() - z * v.slope_x
+    let y = d.dot(v.up).abs() - z * v.slope_y
+    x <= s.radius * (1.0 + v.slope_x * v.slope_x).sqrt() && y <= s.radius * (1.0 + v.slope_y * v.slope_y).sqrt()
+}
+
+/// Whether every triangle of a cluster shows its back. `cone` holds the normals and `bounds` the
+/// vertices.
+pub fn View.behind(v: View, bounds: Sphere, cone: Cone) -> bool {
+    let d = bounds.center.sub(v.eye)
+    cone.cutoff < 1.0 && d.dot(cone.axis) >= cone.cutoff * d.length() + bounds.radius
+}
+
+/// The farthest depth in every square of the picture, at every size of square that is a power of
+/// two. Depth is reversed: 1 at the near plane, `near / z` beyond it, and 0 at infinity. So the
+/// farthest depth is the smallest number.
+pub struct DepthPyramid {
+    pub width: u32
+    pub height: u32
+    /// Where each level starts in `texels`, full size first. Each level is half the one before,
+    /// rounded up.
+    pub levels: Vec<u32>
+    pub texels: Vec<f32>
+}
+
+/// The size of a side at a level.
+@inline
+priv fn side_at(side: u32, level: u32) -> u32 { std.num.max((side + (1u32 << level) - 1) >> level, 1) }
+
+/// Builds the pyramid over a depth buffer, row by row from the top.
+pub fn DepthPyramid.new(depth: Vec<f32>, width: u32, height: u32) -> DepthPyramid requires depth.len() == width.to_u64() * height.to_u64() && width > 0 && height > 0 {
+    let p = DepthPyramid { width, height, levels: [0], texels: depth.clone() }
+    let level: u32 = 0
+    while side_at(width, level) > 1 || side_at(height, level) > 1 {
+        let from = p.levels[level.to_u64()].to_u64()
+        let w = side_at(width, level)
+        let h = side_at(height, level)
+        level += 1
+        p.levels.push(p.texels.len().to_u32())
+        for y in 0..side_at(height, level) {
+            for x in 0..side_at(width, level) {
+                let far: f32 = 1.0
+                for j in y * 2..std.num.min(y * 2 + 2, h) {
+                    for i in x * 2..std.num.min(x * 2 + 2, w) { far = std.f32.min(far, p.texels[from + (j * w + i).to_u64()]) }
+                }
+                p.texels.push(far)
+            }
+        }
+    }
+    p
+}
+
+/// Whether what the pyramid holds covers a sphere completely. The outline of the sphere is exact
+/// (Mara and McGuire, "2D polyhedral bounds of a clipped, perspective-projected 3D sphere", 2013).
+pub fn DepthPyramid.hides(p: DepthPyramid, v: View, s: Sphere) -> bool {
+    let d = s.center.sub(v.eye)
+    let z = d.dot(v.forward)
+    // A sphere that reaches the near plane has no outline.
+    if z - s.radius <= v.near { return false }
+    let across = outline(d.dot(v.right), z, s.radius)
+    let along = outline(-d.dot(v.up), z, s.radius)
+    let w = p.width.to_f32()
+    let h = p.height.to_f32()
+    let x0 = ((across.0 / v.slope_x * 0.5 + 0.5) * w).max(0.0)
+    let x1 = ((across.1 / v.slope_x * 0.5 + 0.5) * w).min(w - 1.0)
+    let y0 = ((along.0 / v.slope_y * 0.5 + 0.5) * h).max(0.0)
+    let y1 = ((along.1 / v.slope_y * 0.5 + 0.5) * h).min(h - 1.0)
+    // Outside the picture there is no depth to hide behind.
+    if x1 < x0 || y1 < y0 { return false }
+    // At this level the outline touches at most two squares each way.
+    let level: u32 = 0
+    while std.f32.max(x1 - x0, y1 - y0) > (1u32 << level).to_f32() && level.to_u64() + 1 < p.levels.len() { level += 1 }
+    let row = side_at(p.width, level)
+    let base = p.levels[level.to_u64()]
+    let far: f32 = 1.0
+    for y in y0.to_u32() >> level..(y1.to_u32() >> level) + 1 {
+        for x in x0.to_u32() >> level..(x1.to_u32() >> level) + 1 { far = std.f32.min(far, p.texels[(base + y * row + x).to_u64()]) }
+    }
+    v.near / (z - s.radius) < far
+}
+
+/// The slopes of the two lines through the eye that touch a circle, lower one first.
+priv fn outline(x: f32, z: f32, r: f32) -> (f32, f32) {
+    let t = (x * x + z * z - r * r).max(0.0).sqrt()
+    ((x * t - z * r) / (z * t + x * r), (x * t + z * r) / (z * t - x * r))
+}

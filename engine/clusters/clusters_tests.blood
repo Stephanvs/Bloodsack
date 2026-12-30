@@ -1,0 +1,269 @@
+/// Tests of the parts that the builder is made of. The tests of whole hierarchies are in
+/// `examples/clusters_check`, which has the meshes for them.
+namespace clusters
+
+/// A flat grid of `n` by `n` squares in the plane z = 0, one unit each.
+priv fn flat(n: u32) -> Mesh {
+    let m = Mesh {}
+    for j in 0..n + 1 {
+        for i in 0..n + 1 { m.vertex(math.Vec3.new(i.to_f32(), j.to_f32(), 0.0), math.Vec3.Z, math.Vec2.new(i.to_f32(), j.to_f32())) }
+    }
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * (n + 1) + i
+            m.triangle(a, a + 1, a + n + 2, 0)
+            m.triangle(a, a + n + 2, a + n + 1, 0)
+        }
+    }
+    m
+}
+
+test "weld joins equal vertices and drops triangles with two corners in one place" {
+    let m = Mesh {}
+    let up = math.Vec3.Z
+    let a = m.vertex(math.Vec3.new(0.0, 0.0, 0.0), up, math.Vec2.ZERO)
+    let b = m.vertex(math.Vec3.new(1.0, 0.0, 0.0), up, math.Vec2.ZERO)
+    let c = m.vertex(math.Vec3.new(0.0, 1.0, 0.0), up, math.Vec2.ZERO)
+    // The same as `a`, but with the other zero.
+    let d = m.vertex(math.Vec3.new(-0.0, 0.0, -0.0), up, math.Vec2.ZERO)
+    // The same place as `b` with another texture coordinate.
+    let e = m.vertex(math.Vec3.new(1.0, 0.0, 0.0), up, math.Vec2.ONE)
+    m.triangle(a, b, c, 0)
+    m.triangle(d, e, c, 1)
+    m.triangle(b, e, c, 2)
+    let w = weld(m)
+    assert w.positions.len() == 4
+    assert w.indices == [0, 1, 2, 0, 3, 2]
+    assert w.materials == [0, 1]
+    assert position_ids(w.positions) == [0, 1, 2, 1]
+}
+
+test "a mesh that cannot be read is refused" {
+    let good = flat(1)
+    good.check()?
+    let short = flat(1)
+    short.normals.try_pop()
+    assert (try short.check()) is .Err(e) && e == MeshError.Lengths
+    let wild = flat(1)
+    wild.indices[4] = 9
+    assert (try wild.check()) is .Err(e) && e == MeshError.Index { corner: 4 }
+    let broken = flat(1)
+    broken.positions[2] = math.Vec3.new(0.0, std.f32.NAN, 0.0)
+    assert (try broken.check()) is .Err(e) && e == MeshError.NotFinite { vertex: 2 }
+    let many = flat(1)
+    many.materials[1] = 2048
+    assert (try many.check()) is .Err(e) && e == MeshError.Material { triangle: 1 }
+}
+
+test "prepare makes the vertex cache useful and numbers vertices by first use" {
+    let m = flat(40)
+    // Spread the triangles, so that neighbours are far apart. 7 and 3200 share no factor.
+    let spread = Mesh { positions: m.positions.clone(), normals: m.normals.clone(), uvs: m.uvs.clone() }
+    for t in 0..3200 {
+        let u = t * 1007 % 3200
+        spread.triangle(m.indices[u * 3], m.indices[u * 3 + 1], m.indices[u * 3 + 2], 0)
+    }
+    assert cache_misses(spread.indices, 1681, 16) > 2.5
+    let p = prepare(spread)
+    assert p.triangle_count() == 3200 && p.positions.len() == 1681
+    assert cache_misses(p.indices, 1681, 16) < 0.8
+    let next: u32 = 0
+    for v in p.indices {
+        assert v <= next
+        if v == next { next += 1 }
+    }
+    // The same triangles, by the place of their lowest corner and its two sides.
+    let area: f32 = 0.0
+    let seen: Set<u64> = Set.new()
+    for t in 0..3200 {
+        let a = p.positions[p.indices[t * 3].to_u64()]
+        let b = p.positions[p.indices[t * 3 + 1].to_u64()]
+        let c = p.positions[p.indices[t * 3 + 2].to_u64()]
+        area += b.sub(a).cross(c.sub(a)).z * 0.5
+        let mid = a.add(b).add(c)
+        assert seen.insert(mid.x.to_u64() * 1000 + mid.y.to_u64())
+    }
+    assert area == 1600.0
+}
+
+test "partition cuts a square net into four squares" {
+    let g = Graph { first: [0], to: [], weight: [], at: [] }
+    for y in 0u32..16u32 {
+        for x in 0u32..16u32 {
+            if x > 0 { g.to.push(y * 16 + x - 1) }
+            if x < 15 { g.to.push(y * 16 + x + 1) }
+            if y > 0 { g.to.push(y * 16 + x - 16) }
+            if y < 15 { g.to.push(y * 16 + x + 16) }
+            while g.weight.len() < g.to.len() { g.weight.push(1) }
+            g.first.push(g.to.len().to_u32())
+            g.at.push(math.Vec3.new(x.to_f32(), y.to_f32(), 0.0))
+        }
+    }
+    let p = partition(g, 64, 0.0)
+    assert p.len() == 4
+    let part = Vec.filled(256, 9u64)
+    for i in 0..4 {
+        assert p.nodes(i).len() == 64
+        for v in p.nodes(i) { part[v.to_u64()] = i }
+    }
+    let cut: u64 = 0
+    for v in 0..256 { for e in g.first[v]..g.first[v + 1] { if part[g.to[e.to_u64()].to_u64()] != part[v] { cut += 1 } } }
+    // Two straight lines across cut 32 edges, and the loop above meets each from both sides.
+    assert cut == 64
+}
+
+test "partition keeps every node once and every part small" {
+    let g = Graph { first: Vec.filled(1001, 0u32), to: [], weight: [], at: [math.Vec3.new((i * 37 % 101).to_f32(), (i * 53 % 89).to_f32(), 0.0) for i in 0..1000] }
+    let p = partition(g, 30, 0.1)
+    let seen = Vec.filled(1000, 0u32)
+    for i in 0..p.len() {
+        assert p.nodes(i).len() >= 1 && p.nodes(i).len() <= 30
+        for v in p.nodes(i) { seen[v.to_u64()] += 1 }
+    }
+    for n in seen { assert n == 1 }
+}
+
+test "the distance to a triangle in each of its seven regions" {
+    let a = math.Vec3.ZERO
+    let b = math.Vec3.new(4.0, 0.0, 0.0)
+    let c = math.Vec3.new(0.0, 4.0, 0.0)
+    assert point_triangle_sq(math.Vec3.new(1.0, 1.0, 3.0), a, b, c) == 9.0
+    assert point_triangle_sq(math.Vec3.new(-3.0, -4.0, 0.0), a, b, c) == 25.0
+    assert point_triangle_sq(math.Vec3.new(6.0, -1.0, 0.0), a, b, c) == 5.0
+    assert point_triangle_sq(math.Vec3.new(-1.0, 7.0, 0.0), a, b, c) == 10.0
+    assert point_triangle_sq(math.Vec3.new(2.0, -2.0, 1.0), a, b, c) == 5.0
+    assert point_triangle_sq(math.Vec3.new(-2.0, 1.0, 0.0), a, b, c) == 4.0
+    assert (point_triangle_sq(math.Vec3.new(4.0, 4.0, 0.0), a, b, c) - 8.0).abs() < 0.00001
+}
+
+test "the nearest triangle is the one a full search finds" {
+    let m = flat(12)
+    for i in 0..m.positions.len() { m.positions[i].z = ((i * 7919) % 13).to_f32() * 0.2 }
+    let near = Nearest.new(m.indices, m.positions)
+    let hint = NONE
+    for i in 0..500 {
+        let p = math.Vec3.new((i * 31 % 140).to_f32() * 0.1 - 1.0, (i * 57 % 140).to_f32() * 0.1 - 1.0, (i * 11 % 40).to_f32() * 0.1 - 1.0)
+        let best: f32 = std.f32.INFINITY
+        for t in 0..m.triangle_count() {
+            let d = point_triangle_sq(p, m.positions[m.indices[t * 3].to_u64()], m.positions[m.indices[t * 3 + 1].to_u64()], m.positions[m.indices[t * 3 + 2].to_u64()])
+            best = std.f32.min(best, d)
+        }
+        let hit = near.find(p, hint)
+        hint = hit.slot
+        assert hit.distance_sq == best
+    }
+    assert Nearest.new([], []).find(math.Vec3.ZERO, NONE).triangle == NONE
+}
+
+/// Six triangles around a middle point that lies a little above the rim.
+priv fn fan() -> Mesh {
+    let m = Mesh {}
+    let rim = [(2.0f32, 0.0f32), (1.0, 2.0), (-1.0, 2.0), (-2.0, 0.0), (-1.0, -2.0), (1.0, -2.0)]
+    m.vertex(math.Vec3.new(0.0, 0.0, 0.1), math.Vec3.Z, math.Vec2.ZERO)
+    for r in rim { m.vertex(math.Vec3.new(r.0, r.1, 0.0), math.Vec3.Z, math.Vec2.ZERO) }
+    for i in 0u32..6u32 { m.triangle(0, 1 + i, 1 + (i + 1) % 6, 0) }
+    m
+}
+
+/// Simplifies a mesh as one patch. `shared` says which positions other patches use.
+priv fn simplified(m: Mesh, shared: Vec<bool>, goal: u64) -> Patch {
+    let owner: Vec<u32> = [if s { 1 } else { 0 } for s in shared]
+    let p = Patch.new(m.indices, m.materials, position_ids(m.positions), owner, 0)
+    simplify(mut p, m, goal, Care {})
+    p
+}
+
+test "a collapse never joins two border points by a new edge" {
+    // Moving the middle to the rim would draw edges across the fan between points of the rim. The
+    // patch on the other side of the rim could draw the same ones.
+    assert simplified(fan(), [false, true, true, true, true, true, true], 1).materials.len() == 6
+    // When only two neighbours on the rim are shared, there is no such edge to fear.
+    assert simplified(fan(), [false, true, true, false, false, false, false], 4).materials.len() == 4
+}
+
+test "shared points and corners of lines stay" {
+    let m = flat(6)
+    let shared = [p.x == 0.0 for p in m.positions]
+    let p = simplified(m, shared, 1)
+    assert p.materials.len() < 40
+    let kept: Set<u32> = Set.new()
+    for v in p.corners { kept.insert(p.vertices[v.to_u64()]) }
+    // The left side has seven points, one per row.
+    for row in 0u32..7u32 { assert kept.contains(row * 7) }
+    let area: f32 = 0.0
+    for t in 0..p.materials.len() {
+        let a = m.positions[p.vertices[p.corners[t * 3].to_u64()].to_u64()]
+        let b = m.positions[p.vertices[p.corners[t * 3 + 1].to_u64()].to_u64()]
+        let c = m.positions[p.vertices[p.corners[t * 3 + 2].to_u64()].to_u64()]
+        let z = b.sub(a).cross(c.sub(a)).z
+        assert z > 0.0
+        area += z * 0.5
+    }
+    assert area <= 36.0
+}
+
+test "two cones that meet in one point keep it" {
+    let m = fan()
+    // A second fan above, turned over, on the same middle point.
+    for i in 1..7 {
+        let p = m.positions[i]
+        m.vertex(math.Vec3.new(p.x, p.y, 1.0), math.Vec3.NEG_Z, math.Vec2.ZERO)
+    }
+    for i in 0u32..6u32 { m.triangle(0, 7 + (i + 1) % 6, 7 + i, 0) }
+    let p = simplified(m, Vec.filled(13, false), 1)
+    let held = false
+    for v in p.corners { if p.vertices[v.to_u64()] == 0 { held = true } }
+    assert held
+}
+
+test "flat ground has no error and ends in one cluster" {
+    let h = build(prepare(flat(40)), Options {})?
+    assert h.clusters[h.clusters.len() - 1].group == NONE
+    let roots: u64 = 0
+    for i in 0..h.clusters.len() {
+        // Only the margin for rounding, on a mesh 57 units across.
+        assert h.error_of(i.to_u32()) < 0.0003
+        if h.clusters[i].group == NONE { roots += 1 }
+    }
+    assert roots == 1
+}
+
+test "a mesh of nothing and a mesh of one triangle build" {
+    let none = build(Mesh {}, Options {})?
+    assert none.clusters.len() == 0 && none.cut(View.looking(math.Vec3.ZERO, math.Vec3.X)).len() == 0
+    let out: Vec<u32> = []
+    assert none.select(View.looking(math.Vec3.ZERO, math.Vec3.X), .None, mut out).nodes == 0
+    let m = Mesh {}
+    m.vertex(math.Vec3.ZERO, math.Vec3.Z, math.Vec2.ZERO)
+    m.vertex(math.Vec3.X, math.Vec3.Z, math.Vec2.ZERO)
+    m.vertex(math.Vec3.Y, math.Vec3.Z, math.Vec2.ZERO)
+    m.triangle(0, 1, 2, 7)
+    let one = build(move m, Options {})?
+    assert one.clusters.len() == 1 && one.groups.len() == 0 && one.tree.len() == 1
+    assert one.select(View.looking(math.Vec3.new(0.2, 0.2, 3.0), math.Vec3.ZERO), .None, mut out).clusters == 1
+    assert out == [0]
+    // From below it shows its back.
+    out.clear()
+    assert one.select(View.looking(math.Vec3.new(0.2, 0.2, -3.0), math.Vec3.ZERO), .None, mut out).turned == 1
+    assert out.len() == 0
+}
+
+test "a sphere holds what is inside it and a cone the normals" {
+    let s = Sphere.around([Sphere { center: math.Vec3.new(-1.0, 0.0, 0.0), radius: 1.0 }, Sphere { center: math.Vec3.new(3.0, 0.0, 0.0), radius: 2.0 }])
+    assert s.center.distance(math.Vec3.new(1.5, 0.0, 0.0)) < 0.2 && s.radius >= 3.5 && s.radius < 3.7
+    // Two triangles whose normals are 45 degrees to either side of Z.
+    let c = Cone.around([
+        math.Vec3.ZERO, math.Vec3.new(1.0, 0.0, 1.0), math.Vec3.Y,
+        math.Vec3.ZERO, math.Vec3.Y, math.Vec3.new(-1.0, 0.0, 1.0)
+    ])
+    assert c.axis.distance(math.Vec3.Z) < 0.0001 && (c.cutoff - 0.7072).abs() < 0.0002
+    // Opposite normals leave no cone.
+    let flat_ = Cone.around([math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.ZERO, math.Vec3.Y, math.Vec3.X])
+    assert flat_.cutoff == 1.0
+}
+
+test "a triangle fits one word" {
+    let t = Triangle { a: 127, b: 0, c: 85, material: 2047 }
+    assert t.word() == 0xFFF5_407F
+    assert Triangle.of_word(0xFFF5_407F) == t
+}

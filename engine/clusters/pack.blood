@@ -1,0 +1,429 @@
+/// The hierarchy as the GPU reads it: plain 32-bit words for storage buffers. A vertex shader can
+/// draw a cluster from these words alone, without an index buffer or a vertex layout.
+///
+/// All offsets are in bytes. Words are little endian. `f32` is a 32-bit float in a word.
+///
+/// **Record**, `RECORD_BYTES` (64) per cluster, in the order of `Hierarchy.clusters`. It is all that
+/// a cluster needs to decide whether it is drawn.
+///
+/// | Offset | Type | What |
+/// |---|---|---|
+/// | 0 | 3 f32, f32 | centre and radius of the sphere around the vertices |
+/// | 16 | 3 f32, f32 | sphere of the group that made the cluster. Zero at level 0 |
+/// | 32 | 3 f32, f32 | sphere of the group that replaces it. Zero when there is none |
+/// | 48 | f32 | error of the group that made it. 0 at level 0 |
+/// | 52 | f32 | error of the group that replaces it. Infinity when there is none |
+/// | 56 | u32 | cone. Bits 0 to 7 and 8 to 15: octahedral axis. Bits 16 to 23: cutoff times 255, and 255 means never cull. Bits 24 to 31: level |
+/// | 60 | u32 | place. Bits 0 to 12: offset in the page, in units of 16 bytes. Bits 13 to 31: page |
+///
+/// **Node**, `NODE_BYTES` (48) per node of `Hierarchy.tree`.
+///
+/// | Offset | Type | What |
+/// |---|---|---|
+/// | 0 | 3 f32, f32 | sphere for the error |
+/// | 16 | 3 f32, f32 | sphere around the vertices |
+/// | 32 | f32 | largest error below |
+/// | 36 | u32 | first child node, or first record in a leaf |
+/// | 40 | u32 | how many |
+/// | 44 | u32 | 1 in a leaf, else 0 |
+///
+/// **Page**, `PAGE_BYTES` (131072) each. A page is the unit of streaming. It holds clusters, each
+/// at a multiple of 16 bytes, and the clusters of one group are always in one page. A cluster with
+/// T triangles and V vertices is laid out like this.
+///
+/// | Offset | Type | What |
+/// |---|---|---|
+/// | 0 | 3 i32 | origin of the positions, in steps of `position_step` |
+/// | 12 | u32 | bits 0 to 7: V. Bits 8 to 15: T. Bits 16 to 20, 21 to 25 and 26 to 30: bits per x, y and z |
+/// | 16 | 2 i32 | origin of the texture coordinates, in steps of 2^e |
+/// | 24 | u32 | the cluster's record |
+/// | 28 | u32 | bits 0 to 10: material of the first triangle. Bit 11: 1 when there are others. Bits 16 to 23: e + 128 |
+/// | 32 | T u32 | triangles. Bits 0 to 6, 7 to 13 and 14 to 20: vertices. Bits 21 to 31: material |
+/// | 32 + 4 T | V times 2 u32 | octahedral normal, then texture coordinate. Each is two 16-bit halves, the first one low |
+/// | 32 + 4 T + 8 V | bits | positions. Vertex i starts at bit i * (x bits + y bits + z bits), and holds x, y and z from the lowest bit up |
+///
+/// One unused word follows the positions, so a reader may always load the word after the one that a
+/// field starts in. A field has 21 bits at most, so two words always hold it.
+///
+/// A position is `(origin + field) * position_step`. Every cluster uses the same step, so a vertex
+/// that two clusters share is the same number in both, and quantization opens no crack.
+namespace clusters
+
+pub const RECORD_BYTES: u64 = 64
+pub const NODE_BYTES: u64 = 48
+pub const PAGE_BYTES: u64 = 131072
+priv const RECORD_WORDS: u64 = 16
+priv const NODE_WORDS: u64 = 12
+priv const PAGE_WORDS: u64 = 32768
+priv const HEAD_WORDS: u64 = 8
+
+/// A hierarchy in storage buffers.
+pub struct Packed {
+    pub records: Vec<u32>
+    pub nodes: Vec<u32>
+    pub pages: Vec<u32>
+    /// The distance between two values of a position. It is a power of two. A position moves by half
+    /// of it at most along each axis.
+    pub position_step: f32
+    /// For each cluster, the page with the finer clusters it was made from, or `NONE` at level 0.
+    pub finer: Vec<u32>
+    /// For each page, the pages that must be loaded before it. The first page needs none.
+    pub needs: Vec<Vec<u32>>
+}
+
+/// What cannot be packed.
+@derive(Copy, Eq, Show)
+pub enum PackError {
+    /// The mesh is so large for its position step that a cluster needs more than 21 bits per axis.
+    TooFine { cluster: u64 }
+}
+
+/// How many pages there are.
+pub fn Packed.page_count(p: Packed) -> u64 { p.needs.len() }
+
+/// The power of two at or above `x`.
+priv fn power_above(x: f32) -> f32 {
+    let p: f32 = 1.0
+    while p < x { p *= 2.0 }
+    while p * 0.5 >= x && p > 1.0e-30 { p *= 0.5 }
+    p
+}
+
+/// Packs a hierarchy. `precision` is the largest step between two positions that is acceptable. With
+/// 0 the step is about a 65536th of the mesh's longest side. The errors in the records do not count
+/// the rounding of positions, which is at most 0.87 steps.
+pub fn pack(h: Hierarchy, precision: f32 = 0.0) -> Packed fails { PackError } {
+    let box = h.mesh.bounds()
+    let size = if box.is_empty() { math.Vec3.ONE } else { box.max.sub(box.min) }
+    let longest = std.f32.max(std.f32.max(size.x, size.y), std.f32.max(size.z, 1.0e-20))
+    let farthest = if box.is_empty() { 1.0 } else { largest(box.min.abs().max(box.max.abs())) }
+    let wanted = if precision > 0.0 { power_above(precision * 0.5000001) } else { power_above(longest / 65536.0) }
+    // Whole numbers of steps up to 2^24 are exact in 32 bits.
+    let step = std.f32.max(wanted, power_above(farthest / 8388608.0))
+    let p = Packed { records: Vec.filled(h.clusters.len() * RECORD_WORDS, 0u32), nodes: [], pages: [], position_step: step, finer: Vec.filled(h.clusters.len(), NONE), needs: [] }
+
+    // The coarsest clusters come first, so that the first page alone draws the whole mesh.
+    let at: u64 = 0
+    let page_of_group = Vec.filled(h.groups.len(), NONE)
+    let first_root = h.clusters.len()
+    while first_root > 0 && h.clusters[first_root - 1].group == NONE { first_root -= 1 }
+    let words: Vec<u32> = []
+    for i in first_root..h.clusters.len() {
+        words.clear()
+        pack_cluster(h, i, step, mut words)?
+        p.place(i, words, words.len(), mut at)
+    }
+    for back in 0..h.groups.len() {
+        let g = h.groups.len() - 1 - back
+        let group = h.groups[g]
+        let ready: Vec<Vec<u32>> = []
+        let total: u64 = 0
+        for i in group.first.to_u64()..(group.first + group.count).to_u64() {
+            let one: Vec<u32> = []
+            pack_cluster(h, i, step, mut one)?
+            total += one.len()
+            ready.push(one)
+        }
+        for k in 0..ready.len() {
+            p.place(group.first.to_u64() + k, ready[k], total, mut at)
+            total -= ready[k].len()
+        }
+        page_of_group[g] = (p.pages.len() / PAGE_WORDS - 1).to_u32()
+    }
+    for i in 0..h.clusters.len() {
+        let c = h.clusters[i]
+        if c.made_by == NONE { continue }
+        let finer = page_of_group[c.made_by.to_u64()]
+        p.finer[i] = finer
+        // A page of finer clusters is of use only when the coarser ones that they replace are there.
+        let mine = p.record_word(i, 15) >> 13
+        if finer != mine && !p.needs[finer.to_u64()].contains(mine) { p.needs[finer.to_u64()].push(mine) }
+    }
+    for i in 0..h.clusters.len() { p.write_record(h, i) }
+    for n in h.tree {
+        push_sphere(mut p.nodes, n.sphere)
+        push_sphere(mut p.nodes, n.bounds)
+        p.nodes.push(n.error.to_bits())
+        p.nodes.push(n.first)
+        p.nodes.push(n.count)
+        p.nodes.push(if n.leaf { 1 } else { 0 })
+    }
+    p
+}
+
+priv fn largest(v: math.Vec3) -> f32 { std.f32.max(v.x, std.f32.max(v.y, v.z)) }
+
+priv fn push_sphere(mut out: Vec<u32>, s: Sphere) {
+    out.push(s.center.x.to_bits())
+    out.push(s.center.y.to_bits())
+    out.push(s.center.z.to_bits())
+    out.push(s.radius.to_bits())
+}
+
+/// Puts a cluster's words in the current page, or in a new one when the `ahead` words that belong
+/// together do not fit.
+priv fn Packed.place(mut p: Packed, cluster: u64, words: Vec<u32>, ahead: u64, mut at: u64) {
+    if p.needs.len() == 0 || at + ahead > PAGE_WORDS {
+        p.pages.reserve(PAGE_WORDS)
+        for _ in 0..PAGE_WORDS { p.pages.push(0) }
+        p.needs.push([])
+        at = 0
+    }
+    let page = p.needs.len() - 1
+    std.slice.copy_from(mut p.pages.slice_mut(page * PAGE_WORDS + at, page * PAGE_WORDS + at + words.len()), words)
+    p.records[cluster * RECORD_WORDS + 15] = (at / 4).to_u32() | (page.to_u32() << 13)
+    at += words.len()
+}
+
+priv fn Packed.write_record(mut p: Packed, h: Hierarchy, i: u64) {
+    let c = h.clusters[i]
+    let words: Vec<u32> = []
+    // The packed vertices are up to 0.87 steps from where the sphere was measured.
+    push_sphere(mut words, Sphere { center: c.bounds.center, radius: c.bounds.radius + p.position_step })
+    push_sphere(mut words, if c.made_by == NONE { Sphere {} } else { h.groups[c.made_by.to_u64()].sphere })
+    push_sphere(mut words, if c.group == NONE { Sphere {} } else { h.groups[c.group.to_u64()].sphere })
+    words.push(h.error_of(i.to_u32()).to_bits())
+    words.push((if c.group == NONE { std.f32.INFINITY } else { h.groups[c.group.to_u64()].error }).to_bits())
+    words.push(pack_cone(c.cone) | (c.level << 24))
+    for k in 0..words.len() { p.records[i * RECORD_WORDS + k] = words[k] }
+}
+
+@inline
+priv fn Packed.record_word(p: Packed, cluster: u64, word: u64) -> u32 { p.records[cluster * RECORD_WORDS + word] }
+
+/// The two coordinates of a direction on an unfolded octahedron, from -1 to 1 (Cigolle and others,
+/// "A survey of efficient representations for independent unit vectors", 2014).
+priv fn fold(n: math.Vec3) -> math.Vec2 {
+    let sum = n.x.abs() + n.y.abs() + n.z.abs()
+    if !(sum > 0.0) { return math.Vec2.ZERO }
+    let x = n.x / sum
+    let y = n.y / sum
+    if n.z >= 0.0 { return math.Vec2.new(x, y) }
+    math.Vec2.new((1.0 - y.abs()) * (if x >= 0.0 { 1.0 } else { -1.0 }), (1.0 - x.abs()) * (if y >= 0.0 { 1.0 } else { -1.0 }))
+}
+
+priv fn unfold(p: math.Vec2) -> math.Vec3 {
+    let z = 1.0 - p.x.abs() - p.y.abs()
+    let t = (-z).max(0.0)
+    math.Vec3.new(p.x + (if p.x >= 0.0 { -t } else { t }), p.y + (if p.y >= 0.0 { -t } else { t }), z).normalize_or_zero()
+}
+
+/// Packs a direction in two numbers of `bits` bits each. Of the four nearest codes it takes the best.
+pub fn pack_direction(n: math.Vec3, bits: u32) -> u32 {
+    let most = ((1u32 << bits) - 1).to_f32()
+    let p = fold(n)
+    let x = ((p.x * 0.5 + 0.5) * most).floor()
+    let y = ((p.y * 0.5 + 0.5) * most).floor()
+    let best: u32 = 0
+    let closest: f32 = std.f32.INFINITY
+    for k in 0u32..4u32 {
+        let a = std.f32.min(x + (k & 1).to_f32(), most).to_u32()
+        let b = std.f32.min(y + (k >> 1).to_f32(), most).to_u32()
+        let code = a | (b << bits)
+        // Not the dot product, which is 1 in 32 bits for all four codes.
+        let off = unpack_direction(code, bits).distance_sq(n)
+        if off < closest {
+            closest = off
+            best = code
+        }
+    }
+    best
+}
+
+/// Reads a direction that `pack_direction` packed.
+pub fn unpack_direction(code: u32, bits: u32) -> math.Vec3 {
+    let mask = (1u32 << bits) - 1
+    let most = mask.to_f32()
+    unfold(math.Vec2.new((code & mask).to_f32() / most * 2.0 - 1.0, ((code >> bits) & mask).to_f32() / most * 2.0 - 1.0))
+}
+
+/// Packs a cone in 24 bits. The packed cone holds the original one.
+pub fn pack_cone(c: Cone) -> u32 {
+    let axis = pack_direction(c.axis, 8)
+    if c.cutoff >= 1.0 { return axis | (255 << 16) }
+    // The packed axis is off by some angle, and the cone opens by as much.
+    let near = std.f32.min(unpack_direction(axis, 8).dot(c.axis), 1.0)
+    let off = (1.0 - near * near).max(0.0).sqrt() + 0.0005
+    let least = (1.0 - c.cutoff * c.cutoff).max(0.0).sqrt()
+    // Past a right angle the sine would shrink again, and such a cone culls nothing anyway.
+    if least * near - c.cutoff * off <= 0.05 { return axis | (255 << 16) }
+    let cutoff = ((c.cutoff * near + least * off) * 255.0).ceil().to_u32()
+    axis | (std.num.min(cutoff, 255) << 16)
+}
+
+/// Reads a packed cone.
+pub fn unpack_cone(code: u32) -> Cone {
+    Cone { axis: unpack_direction(code & 0xFFFF, 8), cutoff: ((code >> 16) & 255).to_f32() / 255.0 }
+}
+
+@inline
+priv fn steps(x: f32, step: f32) -> i32 { (x.to_f64() / step.to_f64()).round().to_i32() }
+
+priv fn bits_for(range: u32) -> u32 {
+    let n: u32 = 0
+    while n < 32 && (range.to_u64() >> n) > 0 { n += 1 }
+    n
+}
+
+/// Writes one cluster the way the page table above says.
+priv fn pack_cluster(h: Hierarchy, cluster: u64, step: f32, mut out: Vec<u32>) fails { PackError } {
+    let c = h.clusters[cluster]
+    let vertices = h.vertices.view_of()[c.first_vertex.to_u64()..(c.first_vertex + c.vertex_count).to_u64()]
+    let lo: [i32; 3] = [std.i32.MAX; 3]
+    let hi: [i32; 3] = [std.i32.MIN; 3]
+    let uv_lo = math.Vec2.splat(std.f32.INFINITY)
+    let uv_hi = math.Vec2.splat(-std.f32.INFINITY)
+    for v in vertices {
+        let p = h.mesh.positions[v.to_u64()]
+        let q = [steps(p.x, step), steps(p.y, step), steps(p.z, step)]
+        for k in 0..3 {
+            lo[k] = std.num.min(lo[k], q[k])
+            hi[k] = std.num.max(hi[k], q[k])
+        }
+        uv_lo = uv_lo.min(h.mesh.uvs[v.to_u64()])
+        uv_hi = uv_hi.max(h.mesh.uvs[v.to_u64()])
+    }
+    let bits: [u32; 3] = [0; 3]
+    for k in 0..3 {
+        bits[k] = bits_for((hi[k].to_i64() - lo[k].to_i64()).to_u32())
+        if bits[k] > 21 { fail PackError.TooFine { cluster } }
+    }
+    // The texture step is a power of two that spans the cluster in 65534 steps, and that keeps the
+    // origin a 32-bit number.
+    let span = std.f32.max(uv_hi.x - uv_lo.x, uv_hi.y - uv_lo.y)
+    let far = std.f32.max(largest(uv_lo.abs().extend(0.0)), largest(uv_hi.abs().extend(0.0)))
+    let uv_step = power_above(std.f32.max(std.f32.max(span / 65534.0, far / 8388608.0), 1.0e-9))
+    let exponent: i32 = (uv_step.to_bits() >> 23).to_i32() - 127
+    let uv_x = steps(uv_lo.x, uv_step)
+    let uv_y = steps(uv_lo.y, uv_step)
+
+    let words = h.triangles.view_of()[c.first_triangle.to_u64()..(c.first_triangle + c.triangle_count).to_u64()]
+    let material = words[0] >> 21
+    let mixed = false
+    for w in words { if w >> 21 != material { mixed = true } }
+    for k in 0..3 { out.push(lo[k].to_u32()) }
+    out.push(c.vertex_count | (c.triangle_count << 8) | (bits[0] << 16) | (bits[1] << 21) | (bits[2] << 26))
+    out.push(uv_x.to_u32())
+    out.push(uv_y.to_u32())
+    out.push(cluster.to_u32())
+    out.push(material | (if mixed { 1u32 << 11 } else { 0 }) | ((exponent + 128).to_u32() << 16))
+    for w in words { out.push(w) }
+    for v in vertices {
+        let uv = h.mesh.uvs[v.to_u64()]
+        out.push(pack_direction(h.mesh.normals[v.to_u64()], 16))
+        let x = std.num.clamp(steps(uv.x, uv_step) - uv_x, 0, 65535).to_u32()
+        let y = std.num.clamp(steps(uv.y, uv_step) - uv_y, 0, 65535).to_u32()
+        out.push(x | (y << 16))
+    }
+    let held: u64 = 0
+    let count: u32 = 0
+    for v in vertices {
+        let p = h.mesh.positions[v.to_u64()]
+        let q = [steps(p.x, step), steps(p.y, step), steps(p.z, step)]
+        for k in 0..3 {
+            held = held | ((q[k] - lo[k]).to_u64() << count)
+            count += bits[k]
+            if count >= 32 {
+                out.push(held.to_u32())
+                held = held >> 32
+                count -= 32
+            }
+        }
+    }
+    if count > 0 { out.push(held.to_u32()) }
+    out.push(0)
+    while out.len() % 4 != 0 { out.push(0) }
+}
+
+/// A corner of a triangle as the vertex shader sees it.
+@derive(Copy)
+pub struct Corner {
+    pub position: math.Vec3
+    pub normal: math.Vec3
+    pub uv: math.Vec2
+    pub material: u32
+}
+
+/// Where the words of a cluster start in `pages`.
+pub fn Packed.start(p: Packed, cluster: u64) -> u64 {
+    let place = p.record_word(cluster, 15)
+    (place >> 13).to_u64() * PAGE_WORDS + (place & 0x1FFF).to_u64() * 4
+}
+
+/// The numbers of triangles and vertices in a cluster. A draw has three vertices per triangle.
+pub fn Packed.sizes(p: Packed, cluster: u64) -> (u64, u64) {
+    let counts = p.pages[p.start(cluster) + 3]
+    (((counts >> 8) & 255).to_u64(), (counts & 255).to_u64())
+}
+
+/// What a vertex shader does for vertex `index` of a draw of `cluster`. It reads words and does
+/// nothing that a shader cannot.
+pub fn Packed.pull(p: Packed, cluster: u64, index: u64) -> Corner {
+    let at = p.start(cluster)
+    let counts = p.pages[at + 3]
+    let triangles = ((counts >> 8) & 255).to_u64()
+    let word = p.pages[at + HEAD_WORDS + index / 3]
+    let vertex = ((word >> ((index % 3) * 7).to_u32()) & 127).to_u64()
+    let attributes = at + HEAD_WORDS + triangles + vertex * 2
+    let bits = [(counts >> 16) & 31, (counts >> 21) & 31, (counts >> 26) & 31]
+    let stream = at + HEAD_WORDS + triangles + (counts & 255).to_u64() * 2
+    let bit = vertex.to_u32() * (bits[0] + bits[1] + bits[2])
+    let place: [f32; 3] = [0.0; 3]
+    for k in 0..3 {
+        let first = stream + (bit >> 5).to_u64()
+        let shift = bit & 31
+        // The part from the second word. A shift by 32 is not defined, so it is done in two steps.
+        let high = (p.pages[first + 1] << (31 - shift)) << 1
+        let field = ((p.pages[first] >> shift) | high) & ((1u32 << bits[k]) - 1)
+        place[k] = (p.pages[at + k].to_i32() + field.to_i32()).to_f32() * p.position_step
+        bit += bits[k]
+    }
+    let uv_step = std.f32.from_bits((((p.pages[at + 7] >> 16) & 255) - 1) << 23)
+    let uv = p.pages[attributes + 1]
+    Corner {
+        position: math.Vec3.new(place[0], place[1], place[2])
+        normal: unpack_direction(p.pages[attributes], 16)
+        uv: math.Vec2.new(
+            (p.pages[at + 4].to_i32() + (uv & 0xFFFF).to_i32()).to_f32() * uv_step,
+            (p.pages[at + 5].to_i32() + (uv >> 16).to_i32()).to_f32() * uv_step
+        )
+        material: word >> 21
+    }
+}
+
+priv fn Packed.sphere(p: Packed, cluster: u64, word: u64) -> Sphere { sphere_at(p.records, cluster * RECORD_WORDS + word) }
+
+priv fn sphere_at(words: Vec<u32>, i: u64) -> Sphere {
+    let center = math.Vec3.new(std.f32.from_bits(words[i]), std.f32.from_bits(words[i + 1]), std.f32.from_bits(words[i + 2]))
+    Sphere { center, radius: std.f32.from_bits(words[i + 3]) }
+}
+
+/// Reads a node of the search tree.
+pub fn Packed.node(p: Packed, i: u64) -> Node {
+    let at = i * NODE_WORDS
+    Node {
+        sphere: sphere_at(p.nodes, at), bounds: sphere_at(p.nodes, at + 4), error: std.f32.from_bits(p.nodes[at + 8])
+        first: p.nodes[at + 9], count: p.nodes[at + 10], leaf: p.nodes[at + 11] == 1
+    }
+}
+
+/// Whether a cluster is in the cut, from its record alone. With every page loaded this agrees with
+/// `Hierarchy.in_cut` on every cluster.
+///
+/// `loaded` says which pages are in memory. Where the wanted clusters are not, the coarser ones that
+/// replace them are in the cut instead. For that to cover the surface, a page may only be loaded
+/// after the pages it `needs`, and the first page must always be.
+pub fn Packed.in_cut(p: Packed, v: View, cluster: u64, loaded: Vec<bool>) -> bool {
+    if !loaded[(p.record_word(cluster, 15) >> 13).to_u64()] { return false }
+    let error = std.f32.from_bits(p.record_word(cluster, 12))
+    let above = std.f32.from_bits(p.record_word(cluster, 13))
+    let finer = p.finer[cluster]
+    let fine_enough = finer == NONE || !loaded[finer.to_u64()] || v.pixels_of(p.sphere(cluster, 4), error) <= v.threshold
+    fine_enough && !(above < std.f32.INFINITY && v.pixels_of(p.sphere(cluster, 8), above) <= v.threshold)
+}
+
+/// Whether a cluster of the cut can be seen, from its record alone.
+pub fn Packed.is_visible(p: Packed, v: View, cluster: u64) -> bool {
+    let bounds = p.sphere(cluster, 0)
+    v.frames(bounds) && !v.behind(bounds, unpack_cone(p.record_word(cluster, 14)))
+}

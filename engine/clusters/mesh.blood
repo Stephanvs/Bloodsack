@@ -1,0 +1,268 @@
+/// The input: an indexed triangle mesh, and the preparation it needs before it can be clustered.
+namespace clusters
+
+/// An index that points at nothing.
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// A triangle mesh. Triangles are counterclockwise seen from outside.
+pub struct Mesh {
+    pub positions: Vec<math.Vec3> = []
+    /// One unit normal per position.
+    pub normals: Vec<math.Vec3> = []
+    /// One texture coordinate per position.
+    pub uvs: Vec<math.Vec2> = []
+    /// Three vertices per triangle.
+    pub indices: Vec<u32> = []
+    /// One material per triangle, below 2048.
+    pub materials: Vec<u32> = []
+}
+
+/// How many triangles the mesh has.
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { m.indices.len() / 3 }
+
+/// Adds a vertex and returns its index.
+pub fn Mesh.vertex(mut m: Mesh, position: math.Vec3, normal: math.Vec3, uv: math.Vec2) -> u32 {
+    m.positions.push(position)
+    m.normals.push(normal)
+    m.uvs.push(uv)
+    (m.positions.len() - 1).to_u32()
+}
+
+/// Adds a triangle.
+pub fn Mesh.triangle(mut m: Mesh, a: u32, b: u32, c: u32, material: u32) {
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+    m.materials.push(material)
+}
+
+/// The box around every vertex.
+pub fn Mesh.bounds(m: Mesh) -> math.Aabb {
+    let b = math.Aabb.EMPTY
+    for p in m.positions { b = b.expand(p) }
+    b
+}
+
+/// What makes a mesh unusable for `build`.
+@derive(Copy, Eq, Show)
+pub enum MeshError {
+    /// The vertex lists differ in length, or the triangle lists do not match.
+    Lengths
+    /// An index points past the last vertex.
+    Index { corner: u64 }
+    /// A position, a normal or a texture coordinate is not finite.
+    NotFinite { vertex: u64 }
+    /// A material does not fit the packed triangle word.
+    Material { triangle: u64 }
+}
+
+/// Refuses a mesh that the builder cannot read.
+pub fn Mesh.check(m: Mesh) fails { MeshError } {
+    let n = m.positions.len()
+    if m.normals.len() != n || m.uvs.len() != n { fail MeshError.Lengths }
+    if m.indices.len() % 3 != 0 || m.materials.len() * 3 != m.indices.len() { fail MeshError.Lengths }
+    for i in 0..n {
+        if !m.positions[i].is_finite() || !m.normals[i].is_finite() || !m.uvs[i].is_finite() {
+            fail MeshError.NotFinite { vertex: i }
+        }
+    }
+    for c in 0..m.indices.len() { if m.indices[c].to_u64() >= n { fail MeshError.Index { corner: c } } }
+    for t in 0..m.materials.len() { if m.materials[t] >= MAX_MATERIALS { fail MeshError.Material { triangle: t } } }
+}
+
+@overflow(wrap)
+priv fn mix(h: u32, x: u32) -> u32 {
+    let k = (h ^ x) * 0x9E37_79B1
+    k ^ (k >> 15)
+}
+
+/// The bits of `x`, with one zero instead of two.
+priv fn bits(x: f32) -> u32 { if x == 0.0 { 0 } else { x.to_bits() } }
+
+priv fn position_hash(p: math.Vec3) -> u32 { mix(mix(mix(17, bits(p.x)), bits(p.y)), bits(p.z)) }
+
+priv fn table_mask(n: u64) -> u64 {
+    let size: u64 = 16
+    while size < n * 2 { size *= 2 }
+    size - 1
+}
+
+/// For each vertex, the first vertex at the same position. Two vertices that differ only in normal
+/// or texture coordinate share a position id, so an edge along a seam is still one edge.
+pub fn position_ids(positions: Vec<math.Vec3>) -> Vec<u32> {
+    let mask = table_mask(positions.len())
+    let table = Vec.filled(mask + 1, NONE)
+    let ids: Vec<u32> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let slot = position_hash(p).to_u64() & mask
+        while table[slot] != NONE && positions[table[slot].to_u64()] != p { slot = (slot + 1) & mask }
+        if table[slot] == NONE { table[slot] = i.to_u32() }
+        ids.push(table[slot])
+    }
+    ids
+}
+
+/// Merges vertices that are equal in every attribute, and drops triangles without area in the
+/// index list, which are those with two corners at one position.
+pub fn weld(m: Mesh) -> Mesh {
+    let mask = table_mask(m.positions.len())
+    let table = Vec.filled(mask + 1, NONE)
+    let out = Mesh {}
+    let to: Vec<u32> = Vec.with_capacity(m.positions.len())
+    for i in 0..m.positions.len() {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        let uv = m.uvs[i]
+        let h = mix(mix(mix(position_hash(p), bits(n.x)), bits(n.y)), bits(n.z))
+        let slot = mix(mix(h, bits(uv.x)), bits(uv.y)).to_u64() & mask
+        while table[slot] != NONE {
+            let j = table[slot].to_u64()
+            if out.positions[j] == p && out.normals[j] == n && out.uvs[j] == uv { break }
+            slot = (slot + 1) & mask
+        }
+        if table[slot] == NONE { table[slot] = out.vertex(p, n, uv) }
+        to.push(table[slot])
+    }
+    for t in 0..m.triangle_count() {
+        let a = to[m.indices[t * 3].to_u64()]
+        let b = to[m.indices[t * 3 + 1].to_u64()]
+        let c = to[m.indices[t * 3 + 2].to_u64()]
+        let pa = out.positions[a.to_u64()]
+        let pb = out.positions[b.to_u64()]
+        let pc = out.positions[c.to_u64()]
+        if pa != pb && pb != pc && pc != pa { out.triangle(a, b, c, m.materials[t]) }
+    }
+    out
+}
+
+/// For each of `n` vertices, the corners that use it. `corners[first[v]..first[v + 1]]` are indices
+/// into the index list.
+pub struct Corners {
+    pub first: Vec<u32>
+    pub corners: Vec<u32>
+}
+
+/// Lists the corners around each vertex.
+pub fn Corners.of(indices: Vec<u32>, n: u64) -> Corners {
+    let first = Vec.filled(n + 1, 0u32)
+    for v in indices { first[v.to_u64() + 1] += 1 }
+    for v in 0..n { first[v + 1] += first[v] }
+    let at = first.clone()
+    let corners = Vec.filled(indices.len(), 0u32)
+    for c in 0..indices.len() {
+        let v = indices[c].to_u64()
+        corners[at[v].to_u64()] = c.to_u32()
+        at[v] += 1
+    }
+    Corners { first, corners }
+}
+
+/// For each edge of a triangle list, the triangle across it, or `NONE`. Edge `k` of a triangle runs
+/// from its corner `k` to the next. `points` has a position id below `n` per corner.
+priv fn triangles_beside(points: Vec<u32>, n: u64) -> Vec<u32> {
+    let around = Corners.of(points, n)
+    let out = Vec.filled(points.len(), NONE)
+    for c in 0..points.len() {
+        let a = points[c].to_u64()
+        let b = points[if c % 3 == 2 { c - 2 } else { c + 1 }]
+        // The triangle across runs from `b` to `a`, so `b` comes just before `a` in it.
+        for i in around.first[a]..around.first[a + 1] {
+            let d = around.corners[i.to_u64()]
+            if points[if d % 3 == 0 { d + 2 } else { d - 1 }.to_u64()] == b {
+                out[c] = d / 3
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Orders triangles so that a vertex cache of `size` entries is hit often, after Sander, Nehab and
+/// Barczak (2007). Returns the triangles in their new order.
+pub fn cache_order(indices: Vec<u32>, n: u64, size: u32) -> Vec<u32> {
+    let around = Corners.of(indices, n)
+    let live: Vec<u32> = []
+    for v in 0..n { live.push(around.first[v + 1] - around.first[v]) }
+    let stamp = Vec.filled(n, 0u32)
+    let done = Vec.filled(indices.len() / 3, false)
+    let order: Vec<u32> = Vec.with_capacity(done.len())
+    let dead_ends: Vec<u32> = []
+    let ring: Vec<u32> = []
+    let time = size + 1
+    let cursor: u64 = 0
+    let fan: u32 = if n > 0 { 0 } else { NONE }
+    while fan != NONE {
+        ring.clear()
+        for i in around.first[fan.to_u64()]..around.first[fan.to_u64() + 1] {
+            let t = around.corners[i.to_u64()] / 3
+            if done[t.to_u64()] { continue }
+            done[t.to_u64()] = true
+            order.push(t)
+            for k in 0..3 {
+                let v = indices[t.to_u64() * 3 + k]
+                ring.push(v)
+                dead_ends.push(v)
+                live[v.to_u64()] -= 1
+                if time - stamp[v.to_u64()] > size {
+                    stamp[v.to_u64()] = time
+                    time += 1
+                }
+            }
+        }
+        // The neighbour that has been in the cache longest and still fits wins.
+        let next: u32 = NONE
+        let oldest: u32 = 0
+        for v in ring {
+            if live[v.to_u64()] == 0 { continue }
+            let age = time - stamp[v.to_u64()]
+            let priority = if age + 2 * live[v.to_u64()] <= size { age + 1 } else { 1 }
+            if priority > oldest {
+                oldest = priority
+                next = v
+            }
+        }
+        while next == NONE && dead_ends.try_pop() is .Some(v) { if live[v.to_u64()] > 0 { next = v } }
+        while next == NONE && cursor < n {
+            if live[cursor] > 0 { next = cursor.to_u32() }
+            cursor += 1
+        }
+        fan = next
+    }
+    order
+}
+
+/// How many vertices a first-in first-out cache of `size` entries has to transform per triangle.
+/// 0.5 is the limit for a large mesh, and 3.0 means the cache never helps.
+pub fn cache_misses(indices: Vec<u32>, n: u64, size: u32) -> f32 {
+    if indices.len() == 0 { return 0.0 }
+    let entered = Vec.filled(n, 0u32)
+    let time = size + 1
+    let misses: u64 = 0
+    for v in indices {
+        if time - entered[v.to_u64()] > size {
+            entered[v.to_u64()] = time
+            time += 1
+            misses += 1
+        }
+    }
+    misses.to_f32() / (indices.len() / 3).to_f32()
+}
+
+/// Everything `build` wants done first: welds, orders triangles for the vertex cache, and numbers
+/// vertices in the order the triangles fetch them, which also drops unused ones.
+pub fn prepare(m: Mesh) -> Mesh {
+    let w = weld(m)
+    let order = cache_order(w.indices, w.positions.len(), 16)
+    let to = Vec.filled(w.positions.len(), NONE)
+    let out = Mesh {}
+    for t in order {
+        for k in 0..3 {
+            let v = w.indices[t.to_u64() * 3 + k].to_u64()
+            if to[v] == NONE { to[v] = out.vertex(w.positions[v], w.normals[v], w.uvs[v]) }
+            out.indices.push(to[v])
+        }
+        out.materials.push(w.materials[t.to_u64()])
+    }
+    out
+}

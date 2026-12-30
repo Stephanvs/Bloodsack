@@ -1,0 +1,191 @@
+/// Tests of the view and of culling: nothing that can be seen is left out.
+namespace clusters_check
+
+priv fn sample(h: clusters.Hierarchy, corners: Vec<u32>, t: u64, k: u64) -> math.Vec3 {
+    let a = h.mesh.positions[corners[t * 3].to_u64()]
+    let b = h.mesh.positions[corners[t * 3 + 1].to_u64()]
+    let c = h.mesh.positions[corners[t * 3 + 2].to_u64()]
+    if k == 0 { a } else if k == 1 { b } else if k == 2 { c } else { a.add(b).add(c).scale(1.0 / 3.0) }
+}
+
+/// Whether a point is inside the picture, by projection.
+priv fn in_picture(v: clusters.View, p: math.Vec3) -> bool {
+    let d = p.sub(v.eye)
+    let z = d.dot(v.forward)
+    z >= v.near && d.dot(v.right).abs() <= z * v.slope_x && d.dot(v.up).abs() <= z * v.slope_y
+}
+
+test "an error of one unit at distance one covers the lens scale in pixels" {
+    // 90 degrees: the picture is 2 units high at distance 1, so a unit is half of 1000 pixels.
+    let v = clusters.View.looking(math.Vec3.ZERO, math.Vec3.NEG_Z, fov: 90.0, width: 1000.0, height: 1000.0)
+    assert (v.scale - 500.0).abs() < 0.001
+    let at_ten = clusters.Sphere { center: math.Vec3.new(0.0, 0.0, -11.0), radius: 1.0 }
+    assert (v.pixels_of(at_ten, 0.1) - 5.0).abs() < 0.0001
+    // Inside the sphere the near plane is the nearest that the error can be.
+    assert (v.pixels_of(clusters.Sphere { center: math.Vec3.ZERO, radius: 1.0 }, 0.1) - 500.0).abs() < 0.01
+}
+
+test "a placed copy looks like the mesh seen from inside" {
+    let at = clusters.Placement { pos: math.Vec3.new(3.0, -2.0, 7.0), rotation: math.Quat.from_axis_angle(math.Vec3.new(0.6, 0.0, 0.8), 1.1), scale: 2.5 }
+    let v = clusters.View.looking(math.Vec3.new(10.0, 4.0, -6.0), math.Vec3.new(3.0, 0.0, 6.0))
+    let inside = v.from_inside(at)
+    let dice = Dice.new(31)
+    for _ in 0..200 {
+        let s = clusters.Sphere { center: dice.direction().scale(dice.range(0.0, 3.0)), radius: dice.range(0.0, 0.5) }
+        let placed = clusters.Sphere { center: at.rotation.mul_vec3(s.center).scale(at.scale).add(at.pos), radius: s.radius * at.scale }
+        let here = v.pixels_of(placed, 0.01 * at.scale)
+        assert (inside.pixels_of(s, 0.01) - here).abs() <= here * 0.0001
+        // Skip the ones that touch the edge of the picture, where rounding decides.
+        let wide = clusters.Sphere { center: placed.center, radius: placed.radius + 0.001 }
+        let tight = clusters.Sphere { center: placed.center, radius: std.f32.max(placed.radius - 0.001, 0.0) }
+        if v.frames(wide) == v.frames(tight) { assert inside.frames(s) == v.frames(placed) }
+    }
+}
+
+/// Compares the selection with the whole cut, and returns how many clusters it left out and how
+/// many of those because of their cone.
+priv fn check_selection(m: clusters.Mesh, seed: u64) -> (u64, u64) fails { clusters.MeshError, clusters.PackError } {
+    let h = clusters.build(clusters.prepare(m))?
+    let p = clusters.pack(h)?
+    let dice = Dice.new(seed)
+    let left_out: u64 = 0
+    let turned: u64 = 0
+    for _ in 0..80 {
+        let v = dice.view(h)
+        let drawn: Vec<u32> = []
+        let tally = h.select(v, .None, mut drawn)
+        turned += tally.turned
+        let picked: Set<u32> = Set.new()
+        for c in drawn { assert picked.insert(c) }
+        let cut = h.cut(v)
+        assert drawn.len() <= cut.len()
+        let found: u64 = 0
+        for c in cut {
+            if picked.contains(c) {
+                found += 1
+                continue
+            }
+            left_out += 1
+            assert !p.is_visible(v, c.to_u64()) || !v.frames(h.clusters[c.to_u64()].bounds) || v.behind(h.clusters[c.to_u64()].bounds, h.clusters[c.to_u64()].cone)
+            let corners: Vec<u32> = []
+            h.corners(c, mut corners)
+            for t in 0..corners.len() / 3 {
+                let a = sample(h, corners, t, 0)
+                let n = sample(h, corners, t, 1).sub(a).cross(sample(h, corners, t, 2).sub(a))
+                // Seen from behind, or outside the picture at every sample.
+                if n.dot(a.sub(v.eye)) >= 0.0 { continue }
+                for k in 0..4 { assert !in_picture(v, sample(h, corners, t, k)) }
+            }
+        }
+        // Everything drawn is part of the cut.
+        assert found == drawn.len()
+    }
+    (left_out, turned)
+}
+
+test "selection drops only clusters of the knot that cannot be seen" {
+    let (left_out, _) = check_selection(knot(300, 20), 32)?
+    assert left_out > 300
+}
+
+test "selection drops only clusters of the sphere that cannot be seen" {
+    let (left_out, turned) = check_selection(sphere(40), 35)?
+    assert left_out > 500 && turned > 100
+}
+
+test "what the packed records cull is out of sight too" {
+    let h = clusters.build(clusters.prepare(sphere(30)), clusters.Options {})?
+    let p = clusters.pack(h)?
+    let dice = Dice.new(33)
+    let culled: u64 = 0
+    for _ in 0..60 {
+        let v = dice.view(h)
+        for c in h.cut(v) {
+            if p.is_visible(v, c.to_u64()) { continue }
+            culled += 1
+            let (triangles, _) = p.sizes(c.to_u64())
+            for t in 0..triangles {
+                let a = p.pull(c.to_u64(), t * 3).position
+                let b = p.pull(c.to_u64(), t * 3 + 1).position
+                let d = p.pull(c.to_u64(), t * 3 + 2).position
+                let faces = b.sub(a).cross(d.sub(a)).dot(a.sub(v.eye)) < 0.0
+                if faces { assert !in_picture(v, a) && !in_picture(v, b) && !in_picture(v, d) }
+            }
+        }
+    }
+    assert culled > 300
+}
+
+/// The depth of a wall across the picture at distance `z`, but only in some rows and columns.
+priv fn wall(v: clusters.View, width: u32, height: u32, z: f32, holes: Vec<(u32, u32)>) -> Vec<f32> {
+    let depth = Vec.filled((width * height).to_u64(), v.near / z)
+    for h in holes { depth[(h.1 * width + h.0).to_u64()] = 0.0 }
+    depth
+}
+
+test "the depth pyramid keeps the farthest depth of odd sizes" {
+    let depth: Vec<f32> = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.95, 0.85, 0.75, 0.65, 0.55, 0.45, 0.3, 0.9, 0.9]
+    let p = clusters.DepthPyramid.new(depth, 5, 3)
+    // 5 by 3, then 3 by 2, then 2 by 1, then 1 by 1.
+    assert p.levels == [0, 15, 21, 23]
+    assert p.texels.view_of()[15..21].to_vec() == [0.4, 0.6, 0.5, 0.45, 0.3, 0.9]
+    assert p.texels.view_of()[21..23].to_vec() == [0.3, 0.5]
+    assert p.texels[23] == 0.3
+}
+
+test "a wall hides what is behind it and not what is in front or beside a hole" {
+    let v = clusters.View.looking(math.Vec3.ZERO, math.Vec3.NEG_Z, fov: 90.0, width: 640.0, height: 640.0)
+    let solid = clusters.DepthPyramid.new(wall(v, 64, 64, 10.0, []), 64, 64)
+    let far = clusters.Sphere { center: math.Vec3.new(2.0, 1.0, -14.0), radius: 1.0 }
+    assert solid.hides(v, far)
+    assert !solid.hides(v, clusters.Sphere { center: math.Vec3.new(2.0, 1.0, -8.0), radius: 1.0 })
+    // It reaches through the wall.
+    assert !solid.hides(v, clusters.Sphere { center: math.Vec3.new(2.0, 1.0, -10.5), radius: 1.0 })
+    // Around the eye.
+    assert !solid.hides(v, clusters.Sphere { center: math.Vec3.ZERO, radius: 1.0 })
+    // At depth 14 the point (2, 1) is at x = 32 + 32 * 2 / 14 = 36.6 and y = 32 - 32 / 14 = 29.7.
+    let holed = clusters.DepthPyramid.new(wall(v, 64, 64, 10.0, [(36, 29)]), 64, 64)
+    assert !holed.hides(v, far)
+    // A hole far away changes nothing.
+    assert clusters.DepthPyramid.new(wall(v, 64, 64, 10.0, [(5, 60)]), 64, 64).hides(v, far)
+}
+
+test "hidden means that every pixel of the sphere is behind the depth buffer" {
+    let dice = Dice.new(34)
+    let hidden: u64 = 0
+    for _ in 0..400 {
+        let v = clusters.View.looking(math.Vec3.ZERO, math.Vec3.new(0.3, 0.2, -1.0), fov: 70.0, width: 96.0, height: 54.0)
+        let holes: Vec<(u32, u32)> = []
+        for _ in 0..dice.roll() % 5 { holes.push(((dice.roll() % 96).to_u32(), (dice.roll() % 54).to_u32())) }
+        let depth = wall(v, 96, 54, 5.0, holes)
+        let s = clusters.Sphere {
+            center: v.forward.scale(dice.range(3.0, 20.0)).add(v.right.scale(dice.range(-6.0, 6.0))).add(v.up.scale(dice.range(-4.0, 4.0)))
+            radius: dice.range(0.05, 1.5)
+        }
+        if !clusters.DepthPyramid.new(depth, 96, 54).hides(v, s) { continue }
+        hidden += 1
+        for _ in 0..60 {
+            let p = s.center.add(dice.direction().scale(s.radius))
+            if !in_picture(v, p) { continue }
+            let z = p.dot(v.forward)
+            let x = std.num.min(((p.dot(v.right) / z / v.slope_x * 0.5 + 0.5) * 96.0).to_u32(), 95)
+            let y = std.num.min(((-p.dot(v.up) / z / v.slope_y * 0.5 + 0.5) * 54.0).to_u32(), 53)
+            assert v.near / z < depth[(y * 96 + x).to_u64()]
+        }
+    }
+    assert hidden > 60
+}
+
+test "selection leaves out what the depth pyramid hides" {
+    let h = clusters.build(clusters.prepare(sphere(24)), clusters.Options {})?
+    let v = clusters.View.looking(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, threshold: 0.5)
+    let open: Vec<u32> = []
+    let shut: Vec<u32> = []
+    h.select(v, .None, mut open)
+    // A wall halfway to the sphere covers the left half of the picture.
+    let depth: Vec<f32> = [if i % 64 < 32 { v.near / 2.0 } else { 0.0 } for i in 0..64 * 36]
+    let tally = h.select(v, .Some(clusters.DepthPyramid.new(depth, 64, 36)), mut shut)
+    assert shut.len() < open.len() && shut.len() > open.len() / 3
+    for c in shut { assert h.clusters[c.to_u64()].bounds.center.x + h.clusters[c.to_u64()].bounds.radius > 0.0 }
+    assert tally.outside + tally.turned + tally.hidden > 0
+}

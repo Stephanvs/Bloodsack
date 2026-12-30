@@ -1,0 +1,175 @@
+/// Measures how far a simplified triangle is from a reference surface, as an upper bound.
+///
+/// The distance to one flat triangle is a convex function, so over a flat piece it is largest at a
+/// corner of the piece. The measurement cuts a simplified triangle along the borders of the
+/// reference triangles below it, and takes the corners of every piece.
+namespace clusters
+
+/// A surface to measure against, with the error each of its own triangles already has.
+priv struct Reference {
+    near: Nearest
+    /// The most that a triangle of `near` is from the source.
+    error: Vec<f32>
+    /// The triangle on the other side of each edge, three per triangle, or `NONE`.
+    beside: Vec<u32>
+}
+
+/// A flat convex piece of a triangle.
+@derive(Copy)
+priv struct Piece {
+    n: u64
+    p: [math.Vec3; 10]
+    /// How often the piece was halved because cutting did not help.
+    halved: u32
+    /// The reference triangle to try first, or `NONE` to search for the nearest.
+    guess: u32
+}
+
+/// The most corners a piece may have before it is cut into triangles.
+priv const PIECE_CORNERS: u64 = 8
+
+priv struct Meter {
+    todo: Vec<Piece>
+    cut_off: Vec<Piece>
+    hint: u32
+}
+
+/// The part of a piece on the positive side of a plane, and the part on the other side.
+priv fn Piece.split(q: Piece, on: math.Vec3, normal: math.Vec3) -> (Piece, Piece) {
+    let inside = Piece { n: 0, ..q }
+    let outside = Piece { n: 0, ..q }
+    for i in 0..q.n {
+        let a = q.p[i]
+        let b = q.p[if i + 1 == q.n { 0 } else { i + 1 }]
+        let da = a.sub(on).dot(normal)
+        let db = b.sub(on).dot(normal)
+        if da >= 0.0 {
+            inside.p[inside.n] = a
+            inside.n += 1
+        }
+        if da <= 0.0 {
+            outside.p[outside.n] = a
+            outside.n += 1
+        }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            let m = a.add(b.sub(a).scale(da / (da - db)))
+            inside.p[inside.n] = m
+            inside.n += 1
+            outside.p[outside.n] = m
+            outside.n += 1
+        }
+    }
+    (inside, outside)
+}
+
+priv fn Piece.middle(q: Piece) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for i in 0..q.n { sum = sum.add(q.p[i]) }
+    sum.scale(1.0 / q.n.to_f32())
+}
+
+/// Puts a piece back on the list, as triangles when it has many corners.
+priv fn Meter.push(mut m: Meter, q: Piece) {
+    if q.n < 3 { return }
+    if q.n <= PIECE_CORNERS - 2 {
+        m.todo.push(q)
+        return
+    }
+    for i in 1..q.n - 1 {
+        let t = Piece { n: 3, ..q }
+        t.p[1] = q.p[i]
+        t.p[2] = q.p[i + 1]
+        m.todo.push(t)
+    }
+}
+
+/// Raises `worst` to a bound on the distance between any point of the triangle and the source.
+///
+/// Any reference triangle gives a bound, and the nearest gives a good one. So a piece that was cut
+/// off along an edge first tries the triangle across that edge. Only a piece that would raise
+/// `worst` that way is worth a search.
+priv fn raise_error(mut m: Meter, r: Reference, a: math.Vec3, b: math.Vec3, c: math.Vec3, mut worst: f32) {
+    m.todo.clear()
+    let whole = Piece { n: 3, p: [a; 10], halved: 0, guess: NONE }
+    whole.p[1] = b
+    whole.p[2] = c
+    m.todo.push(whole)
+    let budget: u64 = 4000
+    while m.todo.try_pop() is .Some(q) {
+        let middle = q.middle()
+        let searched = q.guess == NONE
+        let name = q.guess
+        let distance: f32 = 0.0
+        if searched {
+            let hit = r.near.find(middle, m.hint)
+            m.hint = hit.slot
+            name = hit.triangle
+            distance = hit.distance_sq.sqrt()
+        }
+        let (x, y, z) = r.near.triangle(name)
+        let base = r.error[name.to_u64()]
+        let whole_reach = q.reach(x, y, z) + base
+        if whole_reach <= worst { continue }
+        budget -= std.num.min(budget, 1)
+        if budget == 0 {
+            worst = whole_reach
+            continue
+        }
+        // Cut the piece along the three sides of the reference triangle, upright on it.
+        let n = y.sub(x).cross(z.sub(x))
+        let inside = q
+        m.cut_off.clear()
+        let sides = [(x, y), (y, z), (z, x)]
+        for i in 0..3 {
+            let (from, to) = sides[i]
+            let inward = n.cross(to.sub(from)).normalize_or_zero()
+            // A sliver this thin is not worth a cut. Without the slack, a piece that only touches the
+            // side would lose nothing to the cut and come back for ever.
+            let slack = to.distance(from) * 0.0001
+            let lowest: f32 = std.f32.INFINITY
+            let highest: f32 = -std.f32.INFINITY
+            for k in 0..inside.n {
+                let d = inside.p[k].sub(from).dot(inward)
+                lowest = std.f32.min(lowest, d)
+                highest = std.f32.max(highest, d)
+            }
+            if lowest >= -slack { continue }
+            if highest <= slack {
+                inside.n = 0
+                break
+            }
+            let (kept, rest) = inside.split(from, inward)
+            m.cut_off.push(Piece { guess: r.beside[name.to_u64() * 3 + i], ..rest })
+            inside = kept
+        }
+        if inside.n >= 3 {
+            let bound = inside.reach(x, y, z) + base
+            if bound <= worst || searched {
+                worst = std.f32.max(worst, bound)
+                while m.cut_off.try_pop() is .Some(rest) { m.push(rest) }
+                continue
+            }
+        }
+        if !searched {
+            m.todo.push(Piece { guess: NONE, ..q })
+            continue
+        }
+        // The nearest point is on a ridge, and the piece is beside the triangle. Halve it.
+        if q.halved >= 8 || whole_reach <= 1.15 * (distance + base) {
+            worst = whole_reach
+            continue
+        }
+        let far = q.p[0]
+        for i in 1..q.n { if q.p[i].distance_sq(middle) > far.distance_sq(middle) { far = q.p[i] } }
+        let (one, two) = q.split(middle, far.sub(middle))
+        m.push(Piece { halved: q.halved + 1, ..one })
+        m.push(Piece { halved: q.halved + 1, ..two })
+    }
+}
+
+/// The largest distance between a corner of the piece and a triangle.
+priv fn Piece.reach(q: Piece, x: math.Vec3, y: math.Vec3, z: math.Vec3) -> f32 {
+    let far: f32 = 0.0
+    for i in 0..q.n { far = std.f32.max(far, point_triangle_sq(q.p[i], x, y, z)) }
+    far.sqrt()
+}

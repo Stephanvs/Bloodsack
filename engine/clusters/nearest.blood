@@ -1,0 +1,185 @@
+/// The nearest triangle to a point. The builder uses it to measure how far a simplified surface is
+/// from the source, and a test can use it to check the result.
+namespace clusters
+
+/// A box in the search tree.
+@derive(Copy)
+priv struct Box3 { lo: math.Vec3, hi: math.Vec3 }
+
+/// Triangles sorted along a space-filling curve, under a tree of boxes with `FAN` children each.
+pub struct Nearest {
+    /// Three corners per triangle, in tree order.
+    priv corners: Vec<math.Vec3>
+    /// The caller's number of each triangle.
+    priv names: Vec<u32>
+    /// Where each of the caller's triangles is in tree order.
+    priv slots: Vec<u32>
+    /// The boxes of all levels, leaves first.
+    priv boxes: Vec<Box3>
+    /// Where each level starts in `boxes`, leaves first, and then the end.
+    priv levels: Vec<u32>
+}
+
+/// What a search found.
+@derive(Copy)
+pub struct Hit {
+    /// The number the caller gave the triangle, or `NONE` in an empty tree.
+    pub triangle: u32
+    /// The square of the distance to it.
+    pub distance_sq: f32
+    /// Where the triangle is in the tree. Passed back as a hint, it makes a search nearby faster.
+    pub slot: u32
+}
+
+priv const FAN: u64 = 4
+
+@overflow(wrap)
+priv fn spread(x: u32) -> u64 {
+    let v = x.to_u64() & 0x1F_FFFF
+    v = (v | (v << 32)) & 0x1F_0000_0000_FFFF
+    v = (v | (v << 16)) & 0x1F_0000_FF00_00FF
+    v = (v | (v << 8)) & 0x100F_00F0_0F00_F00F
+    v = (v | (v << 4)) & 0x10C3_0C30_C30C_30C3
+    (v | (v << 2)) & 0x1249_2492_4924_9249
+}
+
+/// Builds a tree over the triangles `corner[3 * i..3 * i + 3]`, which index `at`.
+pub fn Nearest.new(corner: Vec<u32>, at: Vec<math.Vec3>) -> Nearest {
+    let n = corner.len() / 3
+    let box = math.Aabb.EMPTY
+    for v in corner { box = box.expand(at[v.to_u64()]) }
+    let size = box.max.sub(box.min)
+    // 10 bits per axis and the triangle's number fit one 64-bit key.
+    let scale = 1023.0 / std.f32.max(std.f32.max(size.x, size.y), std.f32.max(size.z, 1.0e-30))
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = middle(corner, at, i).sub(box.min).scale(scale)
+        let code = spread(c.x.to_u32()) | (spread(c.y.to_u32()) << 1) | (spread(c.z.to_u32()) << 2)
+        keys.push((code << 32) | i)
+    }
+    std.slice.sort_u64(mut keys)
+    let t = Nearest { corners: Vec.with_capacity(n * 3), names: Vec.with_capacity(n), slots: Vec.filled(n, 0u32), boxes: [], levels: [0] }
+    for key in keys {
+        let i = key & 0xFFFF_FFFF
+        t.slots[i] = t.names.len().to_u32()
+        t.names.push(i.to_u32())
+        for k in 0..3 { t.corners.push(at[corner[i * 3 + k].to_u64()]) }
+    }
+    if n == 0 { return t }
+    let first: u64 = 0
+    while first < n {
+        let end = std.num.min(first + FAN, n)
+        let b = Box3 { lo: t.corners[first * 3], hi: t.corners[first * 3] }
+        for i in first * 3..end * 3 { b = Box3 { lo: b.lo.min(t.corners[i]), hi: b.hi.max(t.corners[i]) } }
+        t.boxes.push(b)
+        first = end
+    }
+    let from: u64 = 0
+    while t.boxes.len() - from > 1 {
+        let to = t.boxes.len()
+        t.levels.push(to.to_u32())
+        let i = from
+        while i < to {
+            let b = t.boxes[i]
+            for j in i + 1..std.num.min(i + FAN, to) { b = Box3 { lo: b.lo.min(t.boxes[j].lo), hi: b.hi.max(t.boxes[j].hi) } }
+            t.boxes.push(b)
+            i += FAN
+        }
+        from = to
+    }
+    t.levels.push(t.boxes.len().to_u32())
+    t
+}
+
+priv fn middle(corner: Vec<u32>, at: Vec<math.Vec3>, i: u64) -> math.Vec3 {
+    at[corner[i * 3].to_u64()].add(at[corner[i * 3 + 1].to_u64()]).add(at[corner[i * 3 + 2].to_u64()]).scale(1.0 / 3.0)
+}
+
+@inline
+priv fn Box3.distance_sq(b: Box3, p: math.Vec3) -> f32 {
+    let x = std.f32.max(std.f32.max(b.lo.x - p.x, p.x - b.hi.x), 0.0)
+    let y = std.f32.max(std.f32.max(b.lo.y - p.y, p.y - b.hi.y), 0.0)
+    let z = std.f32.max(std.f32.max(b.lo.z - p.z, p.z - b.hi.z), 0.0)
+    x * x + y * y + z * z
+}
+
+/// The square of the distance from `p` to the triangle `a`, `b`, `c`. The seven cases are the
+/// inside, the three edges and the three corners (Ericson, "Real-time collision detection", 2005).
+pub fn point_triangle_sq(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return ap.length_sq() }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return bp.length_sq() }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return ap.sub(ab.scale(d1 / (d1 - d3))).length_sq() }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return cp.length_sq() }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return ap.sub(ac.scale(d2 / (d2 - d6))).length_sq() }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        return bp.sub(c.sub(b).scale((d4 - d3) / ((d4 - d3) + (d5 - d6)))).length_sq()
+    }
+    let k = 1.0 / (va + vb + vc)
+    ap.sub(ab.scale(vb * k)).sub(ac.scale(vc * k)).length_sq()
+}
+
+/// The three corners of a triangle, by the caller's number.
+pub fn Nearest.triangle(t: Nearest, name: u32) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let i = t.slots[name.to_u64()].to_u64() * 3
+    (t.corners[i], t.corners[i + 1], t.corners[i + 2])
+}
+
+/// The triangle nearest to `p`. `hint` is the `slot` of an earlier hit near `p`, or `NONE`.
+pub fn Nearest.find(t: Nearest, p: math.Vec3, hint: u32) -> Hit {
+    let best = Hit { triangle: NONE, distance_sq: std.f32.INFINITY, slot: NONE }
+    if t.names.len() == 0 { return best }
+    let start = if hint == NONE { 0 } else { hint }
+    let s = start.to_u64()
+    best = Hit { triangle: t.names[s], distance_sq: point_triangle_sq(p, t.corners[s * 3], t.corners[s * 3 + 1], t.corners[s * 3 + 2]), slot: start }
+    let stack: [u64; 64] = [0; 64]
+    let near: [f32; 64] = [0.0; 64]
+    let top = t.levels.len() - 2
+    stack[0] = top << 32
+    near[0] = t.boxes[t.boxes.len() - 1].distance_sq(p)
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        if near[depth] >= best.distance_sq { continue }
+        let level = stack[depth] >> 32
+        let i = stack[depth] & 0xFFFF_FFFF
+        if level == 0 {
+            for j in i * FAN..std.num.min(i * FAN + FAN, t.names.len()) {
+                let d = point_triangle_sq(p, t.corners[j * 3], t.corners[j * 3 + 1], t.corners[j * 3 + 2])
+                if d < best.distance_sq { best = Hit { triangle: t.names[j], distance_sq: d, slot: j.to_u32() } }
+            }
+            continue
+        }
+        let base = t.levels[level - 1].to_u64()
+        let end = t.levels[level].to_u64() - base
+        let from = depth
+        for j in i * FAN..std.num.min(i * FAN + FAN, end) {
+            let d = t.boxes[base + j].distance_sq(p)
+            if d >= best.distance_sq { continue }
+            // The nearest child goes on top.
+            let k = depth
+            while k > from && near[k - 1] < d {
+                near[k] = near[k - 1]
+                stack[k] = stack[k - 1]
+                k -= 1
+            }
+            near[k] = d
+            stack[k] = ((level - 1) << 32) | j
+            depth += 1
+        }
+    }
+    best
+}

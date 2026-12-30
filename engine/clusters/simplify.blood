@@ -1,0 +1,644 @@
+/// Removes triangles from a patch of surface by collapsing edges, without touching its border.
+///
+/// A collapse moves one vertex onto a neighbour, so every vertex of the result is a vertex of the
+/// source. All levels of detail then share one vertex list.
+///
+/// Three rules keep any mix of patches watertight.
+/// 1. A vertex that also belongs to another patch never moves.
+/// 2. A collapse keeps the surface a manifold (the link condition).
+/// 3. A collapse never makes a new edge between two such border vertices. The patch on the other
+///    side could make the same edge, and then four triangles would share it.
+namespace clusters
+
+/// What the order of collapses weighs, beside the distance to the surface.
+@derive(Copy)
+pub struct Care {
+    /// How far a surface may move to avoid a change of one radian in its normal, as a share of the
+    /// patch's mean edge.
+    pub normal: f32 = 0.25
+    /// The price of a texture that slides over the surface by some distance, relative to a surface
+    /// that moves by that distance.
+    pub uv: f32 = 0.25
+    /// The price of a border, a seam or a material line that moves, relative to a surface that does.
+    pub line: f32 = 4.0
+}
+
+/// A piece of surface with its own vertex numbers.
+pub struct Patch {
+    /// The mesh vertex behind each of the patch's vertices.
+    pub vertices: Vec<u32> = []
+    /// For each vertex, the patch's number for its position.
+    pub point: Vec<u32> = []
+    /// The mesh's position id of each point.
+    pub places: Vec<u32> = []
+    /// Whether another patch uses the point too.
+    pub shared: Vec<bool> = []
+    /// Three vertices per triangle.
+    pub corners: Vec<u32> = []
+    pub materials: Vec<u32> = []
+    /// For each triangle, whether `simplify` moved one of its corners.
+    pub moved: Vec<bool> = []
+    /// The points that `simplify` removed.
+    pub removed: Vec<u32> = []
+}
+
+/// A small map from one `u32` to another, for renumbering.
+priv struct Renumber {
+    keys: Vec<u32>
+    values: Vec<u32>
+}
+
+priv fn renumber(n: u64) -> Renumber {
+    let size = table_mask(n) + 1
+    Renumber { keys: Vec.filled(size, NONE), values: Vec.filled(size, NONE) }
+}
+
+/// The value of `key`, which becomes `fresh` when there is none yet.
+priv fn number_of(mut r: Renumber, key: u32, fresh: u32) -> u32 {
+    let mask = r.keys.len() - 1
+    let slot = mix(7, key).to_u64() & mask
+    while r.keys[slot] != NONE && r.keys[slot] != key { slot = (slot + 1) & mask }
+    if r.keys[slot] == NONE {
+        r.keys[slot] = key
+        r.values[slot] = fresh
+    }
+    r.values[slot]
+}
+
+/// Collects triangles into a patch. `corners` are mesh vertices, `place` has the position id of
+/// each mesh vertex, and `owner[id]` is `me` when no other patch uses that position.
+pub fn Patch.new(corners: Vec<u32>, materials: Vec<u32>, place: Vec<u32>, owner: Vec<u32>, me: u32) -> Patch {
+    let p = Patch { materials: materials.clone(), moved: Vec.filled(materials.len(), false) }
+    let vertex = renumber(corners.len())
+    let point = renumber(corners.len())
+    for v in corners {
+        let i = number_of(mut vertex, v, p.vertices.len().to_u32())
+        if i.to_u64() == p.vertices.len() {
+            let id = place[v.to_u64()]
+            let at = number_of(mut point, id, p.places.len().to_u32())
+            if at.to_u64() == p.places.len() {
+                p.places.push(id)
+                p.shared.push(owner[id.to_u64()] != me)
+            }
+            p.vertices.push(v)
+            p.point.push(at)
+        }
+        p.corners.push(i)
+    }
+    p
+}
+
+/// What a point may do.
+@derive(Copy, Eq)
+priv enum Role {
+    /// Collapses onto any neighbour.
+    Free
+    /// Lies on a line: an open border, a texture seam or a material border. Collapses along it.
+    Line
+    /// Stays.
+    Fixed
+}
+
+/// An edge from the point whose star is loaded. `a` and `b` are the one or two triangles on it: the
+/// vertex at the star's centre, the vertex at the other end, and the material.
+@derive(Copy)
+priv struct Spoke {
+    point: u32
+    triangles: u32
+    near_a: u32, far_a: u32, material_a: u32
+    near_b: u32, far_b: u32, material_b: u32
+}
+
+/// Whether the two sides of the edge differ, or one is missing.
+@inline
+priv fn Spoke.is_line(s: Spoke) -> bool {
+    s.triangles != 2 || s.near_a != s.near_b || s.far_a != s.far_b || s.material_a != s.material_b
+}
+
+priv struct Simplifier {
+    /// Positions relative to the middle of the patch.
+    at: Vec<Point>
+    values: Vec<[f64; 5]>
+    normal: Vec<Point>
+    point: Vec<u32>
+    corners: Vec<u32>
+    materials: Vec<u32>
+    shared: Vec<bool>
+    dead: Vec<bool>
+    moved: Vec<bool>
+    gone: Vec<bool>
+    role: Vec<Role>
+    /// The corners at each point, as linked lists.
+    head: Vec<u32>
+    tail: Vec<u32>
+    next: Vec<u32>
+    surface: Vec<Quadric>
+    fit: Vec<Fit>
+    /// The best collapse of each point, and what it costs.
+    onto: Vec<u32>
+    cost: Vec<u32>
+    /// Marks points as seen, by a number that changes for each question.
+    mark: Vec<u32>
+    clock: u32
+    heap: std.BinaryHeap<u64>
+    /// The corners and the spokes of the point under consideration.
+    star: Vec<u32>
+    spokes: Vec<Spoke>
+    tried: Vec<bool>
+    other: Vec<u32>
+}
+
+/// Collapses edges of the patch, cheapest first, until at most `goal` triangles are left or no
+/// collapse is allowed. The patch keeps its vertex numbers and loses triangles.
+pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
+    let s = Simplifier.new(p, m, care)
+    let live = p.materials.len()
+    for u in 0..s.role.len() { s.consider(u.to_u32()) }
+    while live > goal && s.heap.pop() is .Some(entry) {
+        let u = (entry & 0xFFFF_FFFF).to_u32()
+        let i = u.to_u64()
+        // An entry is out of date when the point is gone or has been priced again since.
+        if s.gone[i] || (entry >> 32) != (std.u32.MAX - s.cost[i]).to_u64() { continue }
+        s.load(u)
+        let k = s.spoke_to(s.onto[i])
+        if k == NONE || !s.allows(u, s.spokes[k.to_u64()]) {
+            s.consider(u)
+            continue
+        }
+        live -= s.collapse(u, s.spokes[k.to_u64()])
+    }
+    let corners: Vec<u32> = []
+    let materials: Vec<u32> = []
+    p.moved.clear()
+    for t in 0..s.dead.len() {
+        if s.dead[t] { continue }
+        p.moved.push(s.moved[t])
+        for k in 0..3 { corners.push(s.corners[t * 3 + k]) }
+        materials.push(s.materials[t])
+    }
+    p.corners = corners
+    p.materials = materials
+    for u in 0..s.gone.len() { if s.gone[u] { p.removed.push(u.to_u32()) } }
+}
+
+priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
+    let points = p.places.len()
+    let box = math.Aabb.EMPTY
+    for v in p.vertices { box = box.expand(m.positions[v.to_u64()]) }
+    let middle = Point.of(box.center())
+    let s = Simplifier {
+        at: Vec.filled(points, Point { x: 0.0, y: 0.0, z: 0.0 })
+        values: Vec.with_capacity(p.vertices.len())
+        normal: [Point.of(m.normals[v.to_u64()]) for v in p.vertices]
+        point: p.point.clone()
+        corners: p.corners.clone()
+        materials: p.materials.clone()
+        shared: p.shared.clone()
+        dead: Vec.filled(p.materials.len(), false)
+        moved: Vec.filled(p.materials.len(), false)
+        gone: Vec.filled(points, false)
+        role: Vec.filled(points, Role.Free)
+        head: Vec.filled(points, NONE)
+        tail: Vec.filled(points, NONE)
+        next: Vec.filled(p.corners.len(), NONE)
+        surface: Vec.filled(points, Quadric {})
+        fit: Vec.filled(p.vertices.len(), Fit {})
+        onto: Vec.filled(points, NONE)
+        cost: Vec.filled(points, std.u32.MAX)
+        mark: Vec.filled(points, 0u32)
+        clock: 0
+        heap: std.BinaryHeap.with_capacity(points * 4)
+        star: []
+        spokes: []
+        tried: []
+        other: []
+    }
+    for i in 0..p.vertices.len() { s.at[p.point[i].to_u64()] = Point.of(m.positions[p.vertices[i].to_u64()]).sub(middle) }
+    for c in 0..p.corners.len() {
+        let u = p.point[p.corners[c].to_u64()].to_u64()
+        if s.head[u] == NONE { s.head[u] = c.to_u32() } else { s.next[s.tail[u].to_u64()] = c.to_u32() }
+        s.tail[u] = c.to_u32()
+    }
+    s.weigh(p, m, care)
+    s
+}
+
+/// Fills the values, the quadrics and the roles.
+priv fn Simplifier.weigh(mut s: Simplifier, p: Patch, m: Mesh, care: Care) {
+    // The mean edge and the density of the texture turn normals and texture coordinates into lengths.
+    let length: f64 = 0.0
+    let slide: f64 = 0.0
+    for c in 0..p.corners.len() {
+        let d = if c % 3 == 2 { c - 2 } else { c + 1 }
+        let a = p.corners[c].to_u64()
+        let b = p.corners[d].to_u64()
+        let e = s.at[p.point[b].to_u64()].sub(s.at[p.point[a].to_u64()])
+        length += e.dot(e).sqrt()
+        slide += m.uvs[p.vertices[a].to_u64()].distance(m.uvs[p.vertices[b].to_u64()]).to_f64()
+    }
+    let normal_scale = care.normal.to_f64() * length / std.num.max(p.corners.len(), 1).to_f64()
+    let uv_scale = if slide > 0.0 { care.uv.to_f64() * length / slide } else { 0.0 }
+    for v in p.vertices {
+        let n = m.normals[v.to_u64()]
+        let uv = m.uvs[v.to_u64()]
+        s.values.push([
+            n.x.to_f64() * normal_scale, n.y.to_f64() * normal_scale, n.z.to_f64() * normal_scale,
+            uv.x.to_f64() * uv_scale, uv.y.to_f64() * uv_scale
+        ])
+    }
+    for t in 0..p.materials.len() {
+        let v = [p.corners[t * 3].to_u64(), p.corners[t * 3 + 1].to_u64(), p.corners[t * 3 + 2].to_u64()]
+        let q = [s.point[v[0]].to_u64(), s.point[v[1]].to_u64(), s.point[v[2]].to_u64()]
+        let a = s.at[q[0]]
+        let e1 = s.at[q[1]].sub(a)
+        let e2 = s.at[q[2]].sub(a)
+        let n = e1.cross(e2)
+        let square = n.dot(n)
+        if !(square > 0.0) { continue }
+        let size = square.sqrt()
+        let area = size * 0.5
+        let unit = n.scale(1.0 / size)
+        let plane = Quadric { area }
+        plane.add_plane(unit, -unit.dot(a), area)
+        for k in 0..3 { s.surface[q[k]].add(plane) }
+        // The gradient of a value that is linear over the triangle.
+        let g1 = e2.cross(n).scale(1.0 / square)
+        let g2 = n.cross(e1).scale(1.0 / square)
+        let f = Fit { weight: area }
+        for k in 0..VALUES {
+            let s0 = s.values[v[0]][k]
+            let g = g1.scale(s.values[v[1]][k] - s0).add(g2.scale(s.values[v[2]][k] - s0))
+            f.add_gradient(k, g, s0 - g.dot(a), area)
+        }
+        for k in 0..3 { s.fit[v[k]].add(f) }
+    }
+    for u in 0..s.role.len() { s.role[u] = s.role_of(u.to_u32(), care) }
+}
+
+/// Finds out whether a point lies on a line or has to stay, and makes a line's sides stiff.
+priv fn Simplifier.role_of(mut s: Simplifier, u: u32, care: Care) -> Role {
+    s.load(u)
+    let lines: u32 = 0
+    let fixed = s.shared[u.to_u64()]
+    for k in s.spokes {
+        if k.triangles > 2 { fixed = true }
+        if !k.is_line() { continue }
+        lines += 1
+        // A plane through the edge, upright on each triangle beside it, resists a sideways move.
+        for c in s.star {
+            let t = (c - c % 3).to_u64()
+            let x = s.point[s.corners[(t + (c.to_u64() + 1) % 3)].to_u64()]
+            let y = s.point[s.corners[(t + (c.to_u64() + 2) % 3)].to_u64()]
+            if x != k.point && y != k.point { continue }
+            let a = s.at[u.to_u64()]
+            let edge = s.at[k.point.to_u64()].sub(a)
+            let n = s.at[x.to_u64()].sub(a).cross(s.at[y.to_u64()].sub(a))
+            let side = edge.cross(n)
+            let square = side.dot(side)
+            if !(square > 0.0) { continue }
+            let unit = side.scale(1.0 / square.sqrt())
+            s.surface[u.to_u64()].add_plane(unit, -unit.dot(a), edge.dot(edge) * care.line.to_f64())
+        }
+    }
+    if fixed || !(lines == 0 || lines == 2) || !s.is_fan() { return Role.Fixed }
+    if lines == 0 { Role.Free } else { Role.Line }
+}
+
+/// Whether the triangles of the loaded star hang together by their edges. Two cones that meet in
+/// one point do not.
+priv fn Simplifier.is_fan(mut s: Simplifier) -> bool {
+    let n = s.star.len()
+    if n == 0 { return true }
+    s.tried.clear()
+    for _ in 0..n { s.tried.push(false) }
+    s.clock += 1
+    s.tried[0] = true
+    let found: u64 = 1
+    let ends = s.ends(s.star[0])
+    s.mark[ends.0.to_u64()] = s.clock
+    s.mark[ends.1.to_u64()] = s.clock
+    let grew = true
+    while grew {
+        grew = false
+        for i in 1..n {
+            if s.tried[i] { continue }
+            let (x, y) = s.ends(s.star[i])
+            if s.mark[x.to_u64()] != s.clock && s.mark[y.to_u64()] != s.clock { continue }
+            s.mark[x.to_u64()] = s.clock
+            s.mark[y.to_u64()] = s.clock
+            s.tried[i] = true
+            found += 1
+            grew = true
+        }
+    }
+    found == n
+}
+
+/// The points at the other two corners of the triangle that corner `c` is in, in winding order.
+@inline
+priv fn Simplifier.ends(s: Simplifier, c: u32) -> (u32, u32) {
+    let k = c % 3
+    let t = (c - k).to_u64()
+    let x = s.corners[t + ((k + 1) % 3).to_u64()].to_u64()
+    let y = s.corners[t + ((k + 2) % 3).to_u64()].to_u64()
+    (s.point[x], s.point[y])
+}
+
+/// Loads the triangles around a point, and the edges between them.
+priv fn Simplifier.load(mut s: Simplifier, u: u32) {
+    s.star.clear()
+    s.spokes.clear()
+    let last = NONE
+    let c = s.head[u.to_u64()]
+    while c != NONE {
+        let i = c.to_u64()
+        let after = s.next[i]
+        if s.dead[i / 3] {
+            // A dead corner leaves the list the first time a walk meets it.
+            if last == NONE { s.head[u.to_u64()] = after } else { s.next[last.to_u64()] = after }
+            if after == NONE { s.tail[u.to_u64()] = last }
+        } else {
+            s.star.push(c)
+            last = c
+            let k = i % 3
+            let near = s.corners[i]
+            let material = s.materials[i / 3]
+            s.add_spoke(near, s.corners[i - k + (k + 1) % 3], material)
+            s.add_spoke(near, s.corners[i - k + (k + 2) % 3], material)
+        }
+        c = after
+    }
+}
+
+priv fn Simplifier.add_spoke(mut s: Simplifier, near: u32, far: u32, material: u32) {
+    let point = s.point[far.to_u64()]
+    let k = s.spoke_to(point)
+    if k == NONE {
+        s.spokes.push(Spoke { point, triangles: 1, near_a: near, far_a: far, material_a: material, near_b: near, far_b: far, material_b: material })
+        return
+    }
+    let e = s.spokes[k.to_u64()]
+    s.spokes[k.to_u64()] = Spoke { triangles: e.triangles + 1, near_b: near, far_b: far, material_b: material, ..e }
+}
+
+priv fn Simplifier.spoke_to(s: Simplifier, point: u32) -> u32 {
+    for i in 0..s.spokes.len() { if s.spokes[i].point == point { return i.to_u32() } }
+    NONE
+}
+
+/// Prices the collapses of `u`, and queues the cheapest one that is allowed.
+priv fn Simplifier.consider(mut s: Simplifier, u: u32) {
+    let i = u.to_u64()
+    s.cost[i] = std.u32.MAX
+    if s.role[i] == Role.Fixed { return }
+    s.load(u)
+    let prices: [f32; 32] = [std.f32.INFINITY; 32]
+    let n = std.num.min(s.spokes.len(), 32)
+    for k in 0..n {
+        let e = s.spokes[k]
+        if s.role[i] == Role.Line && !e.is_line() { continue }
+        prices[k] = s.price(u, e)
+    }
+    for _ in 0..n {
+        let best: u64 = 0
+        for k in 1..n { if prices[k] < prices[best] { best = k } }
+        let price = prices[best]
+        if !(price < std.f32.INFINITY) { return }
+        if s.allows(u, s.spokes[best]) {
+            // Positive floats sort like their bits. The heap gives its largest entry, so the bits count down.
+            s.cost[i] = price.to_bits()
+            s.onto[i] = s.spokes[best].point
+            s.heap.push(((std.u32.MAX - s.cost[i]).to_u64() << 32) | u.to_u64())
+            return
+        }
+        prices[best] = std.f32.INFINITY
+    }
+}
+
+/// What it costs to move `u` along the edge `e`: the mean square of the distance to the planes that
+/// met at both ends, of the attribute error as a length, and the sag of the new edges.
+priv fn Simplifier.price(s: Simplifier, u: u32, e: Spoke) -> f32 {
+    let p = s.at[e.point.to_u64()]
+    let a = s.surface[u.to_u64()]
+    let b = s.surface[e.point.to_u64()]
+    let fit = s.fit[e.near_a.to_u64()].at(p, s.values[e.far_a.to_u64()])
+    if e.near_b != e.near_a { fit += s.fit[e.near_b.to_u64()].at(p, s.values[e.far_b.to_u64()]) }
+    let cost = (a.at(p) + b.at(p) + fit) / (a.area + b.area) + s.sag(e)
+    std.f64.max(cost, 0.0).to_f32()
+}
+
+/// The square of how far the new edges would hang below a smooth surface with the vertices'
+/// normals. A quadric looks only at corners, so it does not see a long edge that cuts through a curve.
+priv fn Simplifier.sag(s: Simplifier, e: Spoke) -> f64 {
+    let p = s.at[e.point.to_u64()]
+    let worst: f64 = 0.0
+    for k in s.spokes {
+        if k.point == e.point { continue }
+        let d = s.at[k.point.to_u64()].sub(p)
+        let far = s.normal[k.far_a.to_u64()]
+        // At a seam the smoother of the two sides counts.
+        let one = far.sub(s.normal[e.far_a.to_u64()]).dot(d).abs()
+        let two = far.sub(s.normal[e.far_b.to_u64()]).dot(d).abs()
+        worst = std.f64.max(worst, std.f64.min(one, two))
+    }
+    worst * worst / 64.0
+}
+
+/// Whether the collapse of the loaded point `u` along `e` keeps the patch's promises.
+priv fn Simplifier.allows(mut s: Simplifier, u: u32, e: Spoke) -> bool {
+    let v = e.point
+    // Each vertex at `u` needs one vertex at `v` to become.
+    if e.near_a == e.near_b && e.far_a != e.far_b { return false }
+    for c in s.star {
+        let w = s.corners[c.to_u64()]
+        if w != e.near_a && w != e.near_b { return false }
+    }
+    // The points around `v` get a mark.
+    s.clock += 1
+    s.other.clear()
+    let c = s.head[v.to_u64()]
+    while c != NONE {
+        if !s.dead[c.to_u64() / 3] {
+            let (x, y) = s.ends(c)
+            s.mark[x.to_u64()] = s.clock
+            s.mark[y.to_u64()] = s.clock
+            s.other.push(c)
+        }
+        c = s.next[c.to_u64()]
+    }
+    let common: u32 = 0
+    for k in s.spokes {
+        if k.point == v { continue }
+        if s.mark[k.point.to_u64()] == s.clock { common += 1 } else if s.shared[k.point.to_u64()] && s.shared[v.to_u64()] { return false }
+    }
+    // Only the tips of the triangles on the edge may be neighbours of both ends.
+    if common != e.triangles { return false }
+    if s.star.len() == e.triangles.to_u64() {
+        // The triangle is an ear, and nothing takes its place. Cut it only from a surface that goes on.
+        let (x, y) = s.ends(s.star[0])
+        let tip = if x == v { y } else { x }
+        let goes_on = false
+        for d in s.other {
+            let (g, h) = s.ends(d)
+            if g != u && h != u && (g == tip || h == tip) { goes_on = true }
+        }
+        if !goes_on { return false }
+    }
+    let to = s.at[v.to_u64()]
+    let from = s.at[u.to_u64()]
+    for c in s.star {
+        let (x, y) = s.ends(c)
+        if x == v || y == v { continue }
+        let a = s.at[x.to_u64()]
+        let edge = s.at[y.to_u64()].sub(a)
+        let before = edge.cross(from.sub(a))
+        let after = edge.cross(to.sub(a))
+        let lengths = before.dot(before) * after.dot(after)
+        // More than about 75 degrees of turn is a fold.
+        let along = before.dot(after)
+        if !(after.dot(after) > 0.0) || (before.dot(before) > 0.0 && (along <= 0.0 || along * along < 0.0625 * lengths)) { return false }
+        if s.mark[x.to_u64()] == s.clock && s.mark[y.to_u64()] == s.clock {
+            // The star of `u` is three triangles. The one that stays must not cover one that exists.
+            for d in s.other {
+                let (g, h) = s.ends(d)
+                if (g == x && h == y) || (g == y && h == x) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Moves the loaded point `u` along `e`, and returns how many triangles that removed.
+priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
+    let v = e.point
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let removed: u64 = 0
+    for c in s.star {
+        let (x, y) = s.ends(c)
+        if x == v || y == v {
+            s.dead[c.to_u64() / 3] = true
+            removed += 1
+        } else {
+            s.moved[c.to_u64() / 3] = true
+            s.corners[c.to_u64()] = if s.corners[c.to_u64()] == e.near_a { e.far_a } else { e.far_b }
+        }
+    }
+    let moved = s.surface[i]
+    s.surface[j].add(moved)
+    let fit = s.fit[e.near_a.to_u64()]
+    s.fit[e.far_a.to_u64()].add(fit)
+    if e.near_b != e.near_a {
+        let second = s.fit[e.near_b.to_u64()]
+        s.fit[e.far_b.to_u64()].add(second)
+    }
+    s.next[s.tail[j].to_u64()] = s.head[i]
+    s.tail[j] = s.tail[i]
+    s.gone[i] = true
+    s.load(v)
+    let around: Vec<u32> = [k.point for k in s.spokes]
+    s.consider(v)
+    for w in around { s.consider(w) }
+    removed
+}
+
+/// A point or a direction in 64 bits. Sums of products of 32-bit positions need the room.
+@derive(Copy)
+priv struct Point { x: f64, y: f64, z: f64 }
+
+priv fn Point.of(p: math.Vec3) -> Point { Point { x: p.x.to_f64(), y: p.y.to_f64(), z: p.z.to_f64() } }
+@inline priv fn Point.sub(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline priv fn Point.dot(a: Point, b: Point) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline priv fn Point.scale(a: Point, s: f64) -> Point { Point { x: a.x * s, y: a.y * s, z: a.z * s } }
+@inline priv fn Point.add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline priv fn Point.cross(a: Point, b: Point) -> Point {
+    Point { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+/// The function `p -> p A p + 2 b p + c`, which is a weighted sum of squared plane distances
+/// (Garland and Heckbert, 1997).
+@derive(Copy)
+priv struct Quadric {
+    xx: f64 = 0.0, yy: f64 = 0.0, zz: f64 = 0.0
+    xy: f64 = 0.0, xz: f64 = 0.0, yz: f64 = 0.0
+    x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0
+    c: f64 = 0.0
+    /// The area of the triangles behind it.
+    area: f64 = 0.0
+}
+
+/// Adds `weight * (g . p + d)^2`.
+@inline
+priv fn Quadric.add_plane(mut q: Quadric, g: Point, d: f64, weight: f64) {
+    q.xx += weight * g.x * g.x
+    q.yy += weight * g.y * g.y
+    q.zz += weight * g.z * g.z
+    q.xy += weight * g.x * g.y
+    q.xz += weight * g.x * g.z
+    q.yz += weight * g.y * g.z
+    q.x += weight * g.x * d
+    q.y += weight * g.y * d
+    q.z += weight * g.z * d
+    q.c += weight * d * d
+}
+
+@inline
+priv fn Quadric.add(mut q: Quadric, o: Quadric) {
+    q.xx += o.xx
+    q.yy += o.yy
+    q.zz += o.zz
+    q.xy += o.xy
+    q.xz += o.xz
+    q.yz += o.yz
+    q.x += o.x
+    q.y += o.y
+    q.z += o.z
+    q.c += o.c
+    q.area += o.area
+}
+
+@inline
+priv fn Quadric.at(q: Quadric, p: Point) -> f64 {
+    let rx = q.xx * p.x + 2.0 * (q.xy * p.y + q.xz * p.z + q.x)
+    let ry = q.yy * p.y + 2.0 * (q.yz * p.z + q.y)
+    let rz = q.zz * p.z + 2.0 * q.z
+    rx * p.x + ry * p.y + rz * p.z + q.c
+}
+
+/// How many attribute values a vertex has: three for the normal and two for the texture coordinate.
+priv const VALUES: u64 = 5
+
+/// The error of attributes that vary linearly over triangles, as in Hoppe (1999). For each value it
+/// holds the weighted sum of the gradients and offsets of the triangles it came from.
+@derive(Copy)
+priv struct Fit {
+    q: Quadric = Quadric {}
+    g: [Point; 5] = [Point { x: 0.0, y: 0.0, z: 0.0 }; 5]
+    d: [f64; 5] = [0.0; 5]
+    weight: f64 = 0.0
+}
+
+/// Adds the triangle in which value `k` is `g . p + d`.
+@inline
+priv fn Fit.add_gradient(mut f: Fit, k: u64, g: Point, d: f64, weight: f64) {
+    f.q.add_plane(g, d, weight)
+    f.g[k] = f.g[k].add(g.scale(weight))
+    f.d[k] = f.d[k] + d * weight
+}
+
+priv fn Fit.add(mut f: Fit, o: Fit) {
+    f.q.add(o.q)
+    for k in 0..VALUES {
+        f.g[k] = f.g[k].add(o.g[k])
+        f.d[k] = f.d[k] + o.d[k]
+    }
+    f.weight += o.weight
+}
+
+/// The error when the vertex sits at `p` with the values `s`.
+@inline
+priv fn Fit.at(f: Fit, p: Point, s: [f64; 5]) -> f64 {
+    let e = f.q.at(p)
+    for k in 0..VALUES { e += s[k] * (s[k] * f.weight - 2.0 * (f.g[k].dot(p) + f.d[k])) }
+    e
+}

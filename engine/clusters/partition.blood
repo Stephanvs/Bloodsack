@@ -1,0 +1,356 @@
+/// Cuts a graph into parts of limited size with few and light edges between them. Triangles become
+/// clusters this way, and clusters become groups.
+///
+/// The cut is recursive. Each step halves a range of nodes at a plane, which is fast and compact,
+/// and then moves nodes across the cut while that lowers its weight, after Fiduccia and Mattheyses
+/// (1982). The plane gives the shape and the moves smooth the border.
+namespace clusters
+
+/// An undirected graph with weighted edges and a place in space for every node. Each edge is listed
+/// from both ends: `to[first[v]..first[v + 1]]` are the neighbours of `v`.
+pub struct Graph {
+    pub first: Vec<u32>
+    pub to: Vec<u32>
+    pub weight: Vec<i32>
+    pub at: Vec<math.Vec3>
+}
+
+/// The parts of a graph. Part `i` holds the nodes `order[starts[i]..starts[i + 1]]`.
+pub struct Parts {
+    pub order: Vec<u32>
+    pub starts: Vec<u32>
+}
+
+/// How many parts there are.
+pub fn Parts.len(p: Parts) -> u64 { p.starts.len() - 1 }
+
+/// The nodes of part `i`.
+pub fn Parts.nodes(p: Parts, i: u64) -> [u32] { p.order.view_of()[p.starts[i].to_u64()..p.starts[i + 1].to_u64()] }
+
+/// The nodes `lo..hi` of the order, which become `parts` parts.
+@derive(Copy)
+priv struct Range { lo: u64, hi: u64, parts: u64 }
+
+priv struct Splitter {
+    order: Vec<u32>
+    /// The coordinate the current plane cuts.
+    key: Vec<f32>
+    /// Twice the number of the range a node is in, plus its side.
+    label: Vec<u32>
+    gain: Vec<i32>
+    moved: Vec<bool>
+    trail: Vec<u32>
+    heaps: [std.BinaryHeap<u64>; 2]
+    next_label: u32
+}
+
+/// Cuts `g` into parts of at most `most` nodes. `spare` is the share of each part that may stay
+/// empty, which is the room the border has to become smooth.
+pub fn partition(g: Graph, most: u64, spare: f32) -> Parts {
+    let n = g.at.len()
+    if n == 0 { return Parts { order: [], starts: [0] } }
+    let aim = (most.to_f32() * (1.0 - spare)).max(1.0)
+    let parts = std.num.max((n.to_f32() / aim).ceil().to_u64(), 1)
+    let s = Splitter.new(n)
+    let starts = s.split(g, Range { lo: 0, hi: n, parts }, most)
+    starts.push(n.to_u32())
+    Parts { order: std.mem.take(mut s.order), starts }
+}
+
+priv fn Splitter.new(n: u64) -> Splitter {
+    Splitter {
+        order: [i.to_u32() for i in 0..n]
+        key: Vec.filled(n, 0.0)
+        label: Vec.filled(n, 0u32)
+        gain: Vec.filled(n, 0i32)
+        moved: Vec.filled(n, false)
+        trail: []
+        heaps: [std.BinaryHeap.new(), std.BinaryHeap.new()]
+        next_label: 2
+    }
+}
+
+/// Splits a range until every part is small enough. Returns where each part starts, in order.
+priv fn Splitter.split(mut s: Splitter, g: Graph, all: Range, most: u64) -> Vec<u32> {
+    let starts: Vec<u32> = []
+    let todo: Vec<Range> = [all]
+    while todo.try_pop() is .Some(r) {
+        if r.parts <= 1 {
+            starts.push(r.lo.to_u32())
+            continue
+        }
+        let mid = s.halve(g, r, most)
+        let left = r.parts / 2
+        // The left half is on top, so parts come out in the order of their nodes.
+        todo.push(Range { lo: mid, hi: r.hi, parts: r.parts - left })
+        todo.push(Range { lo: r.lo, hi: mid, parts: left })
+    }
+    starts
+}
+
+/// The sizes the left side may have.
+@derive(Copy)
+priv struct Room { least: u64, most: u64 }
+
+/// Cuts one range in two and returns the first node of the right half.
+priv fn Splitter.halve(mut s: Splitter, g: Graph, r: Range, most: u64) -> u64 {
+    let n = r.hi - r.lo
+    let left_parts = r.parts / 2
+    let ideal = n * left_parts / r.parts
+    let drift = ideal / 4 + 1
+    let right_most = (r.parts - left_parts) * most
+    let room = Room {
+        least: std.num.max(if n > right_most { n - right_most } else { 0 }, if ideal > drift { ideal - drift } else { 1 })
+        most: std.num.min(left_parts * most, std.num.min(ideal + drift, n - 1))
+    }
+    let count = std.num.clamp(ideal, room.least, room.most)
+    let box = math.Aabb.EMPTY
+    for i in r.lo..r.hi { box = box.expand(g.at[s.order[i].to_u64()]) }
+    let size = box.max.sub(box.min)
+    // A small range is worth a second try along another axis.
+    let first = if size.x >= size.y && size.x >= size.z { 0u8 } else if size.y >= size.z { 1u8 } else { 2u8 }
+    let best = s.cut(g, r, first, count, room)
+    if n <= SMALL_RANGE {
+        let kept: Vec<u32> = [s.label[s.order[i].to_u64()] & 1 for i in r.lo..r.hi]
+        let nodes: Vec<u32> = s.order.view_of()[r.lo..r.hi].to_vec()
+        for axis in 0u8..3u8 {
+            if axis == first { continue }
+            let weight = s.cut(g, r, axis, count, room)
+            if weight < best {
+                best = weight
+                for i in 0..n {
+                    nodes[i] = s.order[r.lo + i]
+                    kept[i] = s.label[nodes[i].to_u64()] & 1
+                }
+            }
+        }
+        for i in 0..n {
+            s.order[r.lo + i] = nodes[i]
+            s.label[nodes[i].to_u64()] = kept[i]
+        }
+    }
+    s.gather(r)
+}
+
+/// Ranges up to this size try all three axes.
+priv const SMALL_RANGE: u64 = 1200
+
+/// Moves the left nodes of a range to its front, and returns where the right ones start.
+priv fn Splitter.gather(mut s: Splitter, r: Range) -> u64 {
+    let i = r.lo
+    let j = r.hi
+    while i < j {
+        if s.label[s.order[i].to_u64()] & 1 == 0 { i += 1 } else {
+            j -= 1
+            s.order.swap(i, j)
+        }
+    }
+    i
+}
+
+priv fn along(p: math.Vec3, axis: u8) -> f32 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+/// Labels the `count` nodes that are lowest on `axis` left and the others right, smooths the border,
+/// and returns the weight of the edges that cross it.
+priv fn Splitter.cut(mut s: Splitter, g: Graph, r: Range, axis: u8, count: u64, room: Room) -> i64 {
+    for i in r.lo..r.hi {
+        let v = s.order[i].to_u64()
+        s.key[v] = along(g.at[v], axis)
+    }
+    s.select(r.lo, r.hi, r.lo + count)
+    let label = s.next_label
+    s.next_label += 2
+    for i in r.lo..r.hi { s.label[s.order[i].to_u64()] = if i < r.lo + count { label } else { label + 1 } }
+    let left = count
+    for _ in 0..6 { if !s.improve(g, r, mut left, room) { break } }
+    let weight: i64 = 0
+    for i in r.lo..r.hi {
+        let v = s.order[i].to_u64()
+        if s.label[v] & 1 != 0 { continue }
+        for e in g.first[v]..g.first[v + 1] {
+            if s.label[g.to[e.to_u64()].to_u64()] == s.label[v] + 1 { weight += g.weight[e.to_u64()].to_i64() }
+        }
+    }
+    weight
+}
+
+/// Reorders `lo..hi` so that the node at `at` is the one a sort by key would put there, with lower
+/// keys before it.
+priv fn Splitter.select(mut s: Splitter, lo: u64, hi: u64, at: u64) {
+    let a = lo
+    let b = hi
+    while b - a > 1 {
+        let pivot = s.key[s.order[a + (b - a) / 2].to_u64()]
+        // Three ways, so that many equal keys end the search.
+        let below = a
+        let i = a
+        let above = b
+        while i < above {
+            let k = s.key[s.order[i].to_u64()]
+            if k < pivot {
+                s.order.swap(i, below)
+                below += 1
+                i += 1
+            } else if k > pivot {
+                above -= 1
+                s.order.swap(i, above)
+            } else { i += 1 }
+        }
+        if at < below { b = below } else if at >= above { a = above } else { return }
+    }
+}
+
+priv const GAIN_BIAS: i64 = 0x4000_0000
+
+priv fn heap_entry(gain: i32, v: u64) -> u64 { ((gain.to_i64() + GAIN_BIAS).to_u64() << 32) | v }
+
+/// How much lighter the cut gets when `v` changes sides.
+priv fn Splitter.gain_of(s: Splitter, g: Graph, v: u64) -> i32 {
+    let mine = s.label[v]
+    let gain: i32 = 0
+    for e in g.first[v]..g.first[v + 1] {
+        let other = s.label[g.to[e.to_u64()].to_u64()]
+        if other == mine { gain -= g.weight[e.to_u64()] } else if other == (mine ^ 1) { gain += g.weight[e.to_u64()] }
+    }
+    gain
+}
+
+/// The best node that may leave `side`, without taking it.
+priv fn Splitter.peek(mut s: Splitter, side: u64) -> Option<u64> {
+    while s.heaps[side].peek_cloned() is .Some(entry) {
+        let v = entry & 0xFFFF_FFFF
+        if !s.moved[v] && (s.label[v] & 1).to_u64() == side && heap_entry(s.gain[v], v) == entry { return .Some(entry) }
+        s.heaps[side].pop()
+    }
+    .None
+}
+
+/// One pass of moves. Each node moves at most once, also when that makes the cut worse for a while.
+/// The pass then goes back to the best cut it saw. Returns whether that is better than before.
+priv fn Splitter.improve(mut s: Splitter, g: Graph, r: Range, mut left: u64, room: Room) -> bool {
+    s.heaps[0].clear()
+    s.heaps[1].clear()
+    s.trail.clear()
+    for i in r.lo..r.hi {
+        let v = s.order[i].to_u64()
+        let mine = s.label[v]
+        s.moved[v] = false
+        let border = false
+        for e in g.first[v]..g.first[v + 1] { if s.label[g.to[e.to_u64()].to_u64()] == (mine ^ 1) { border = true } }
+        s.gain[v] = s.gain_of(g, v)
+        if border { s.heaps[(mine & 1).to_u64()].push(heap_entry(s.gain[v], v)) }
+    }
+    let total: i64 = 0
+    let best: i64 = 0
+    let kept: u64 = 0
+    let kept_left = left
+    let patience = 40 + (r.hi - r.lo) / 64
+    // One node may be over the limit on the way, or two full halves could never trade.
+    while s.trail.len() < kept + patience {
+        let from_left: Option<u64> = if left + 1 > room.least && left > 1 { s.peek(0) } else { .None }
+        let from_right: Option<u64> = if left < room.most + 1 { s.peek(1) } else { .None }
+        let entry = match (from_left, from_right) {
+            (.Some(a), .Some(b)) => {
+                let ga = a >> 32
+                let gb = b >> 32
+                if ga > gb || (ga == gb && left * 2 > room.least + room.most) { a } else { b }
+            }
+            (.Some(a), .None) => a
+            (.None, .Some(b)) => b
+            (.None, .None) => break
+        }
+        let v = entry & 0xFFFF_FFFF
+        total += s.gain[v].to_i64()
+        if s.label[v] & 1 == 0 { left -= 1 } else { left += 1 }
+        s.label[v] = s.label[v] ^ 1
+        s.moved[v] = true
+        s.trail.push(v.to_u32())
+        for e in g.first[v]..g.first[v + 1] {
+            let u = g.to[e.to_u64()].to_u64()
+            if (s.label[u] >> 1) != (s.label[v] >> 1) || s.moved[u] { continue }
+            let change = 2 * g.weight[e.to_u64()]
+            s.gain[u] = if s.label[u] == s.label[v] { s.gain[u] - change } else { s.gain[u] + change }
+            s.heaps[(s.label[u] & 1).to_u64()].push(heap_entry(s.gain[u], u))
+        }
+        if total > best && left >= room.least && left <= room.most {
+            best = total
+            kept = s.trail.len()
+            kept_left = left
+        }
+    }
+    while s.trail.len() > kept {
+        if s.trail.try_pop() is .Some(v) { s.label[v.to_u64()] = s.label[v.to_u64()] ^ 1 }
+    }
+    left = kept_left
+    best > 0
+}
+
+/// The weight of a shared triangle edge that is smooth. Cutting along a texture seam or a material
+/// border is cheaper, because the vertices are already split there.
+priv const SMOOTH_EDGE: i32 = 4
+priv const SEAM_EDGE: i32 = 1
+
+/// The graph of a triangle list. Two triangles are neighbours when they share an edge. `corner`
+/// holds a mesh vertex per corner, `points` a position id below `n` per corner, and `at` the
+/// position of each mesh vertex.
+pub fn triangle_graph(corner: Vec<u32>, material: Vec<u32>, points: Vec<u32>, n: u64, at: Vec<math.Vec3>) -> Graph {
+    let around = Corners.of(points, n)
+    let g = Graph { first: [0], to: Vec.with_capacity(corner.len()), weight: Vec.with_capacity(corner.len()), at: [] }
+    for t in 0..material.len() {
+        let c = t * 3
+        for k in 0..3 {
+            let a = points[c + k].to_u64()
+            let b = points[c + (k + 1) % 3]
+            for i in around.first[a]..around.first[a + 1] {
+                let d = around.corners[i.to_u64()].to_u64()
+                let u = d / 3
+                if u == t { continue }
+                let next = u * 3 + (d + 1) % 3
+                let last = u * 3 + (d + 2) % 3
+                let across = if points[next] == b { next } else if points[last] == b { last } else { continue }
+                let smooth = material[u] == material[t] && corner[d] == corner[c + k] && corner[across] == corner[c + (k + 1) % 3]
+                g.to.push(u.to_u32())
+                g.weight.push(if smooth { SMOOTH_EDGE } else { SEAM_EDGE })
+            }
+        }
+        g.first.push(g.to.len().to_u32())
+        g.at.push(at[corner[c].to_u64()].add(at[corner[c + 1].to_u64()]).add(at[corner[c + 2].to_u64()]).scale(1.0 / 3.0))
+    }
+    g
+}
+
+/// Cuts a triangle list into parts that fit a cluster: at most `MAX_TRIANGLES` triangles and at
+/// most `MAX_VERTICES` vertices.
+pub fn cluster_parts(corner: Vec<u32>, g: Graph) -> Parts {
+    let n = g.at.len()
+    if n == 0 { return Parts { order: [], starts: [0] } }
+    let s = Splitter.new(n)
+    let count = (n.to_f32() / (MAX_TRIANGLES.to_f32() * (1.0 - CLUSTER_SPARE))).ceil().to_u64()
+    // Two clusters' worth or less must not be cut in three for the sake of a smooth border.
+    let parts = if n <= 2 * MAX_TRIANGLES { (n + MAX_TRIANGLES - 1) / MAX_TRIANGLES } else { count }
+    let coarse = s.split(g, Range { lo: 0, hi: n, parts }, MAX_TRIANGLES)
+    coarse.push(n.to_u32())
+    let starts: Vec<u32> = []
+    let seen: Vec<u32> = []
+    for i in 0..coarse.len() - 1 {
+        let todo: Vec<Range> = [Range { lo: coarse[i].to_u64(), hi: coarse[i + 1].to_u64(), parts: 1 }]
+        while todo.try_pop() is .Some(r) {
+            seen.clear()
+            for t in s.order.view_of()[r.lo..r.hi] { for k in 0..3 { seen.push(corner[t.to_u64() * 3 + k]) } }
+            seen.sort_unstable()
+            seen.dedup()
+            if seen.len() <= MAX_VERTICES {
+                starts.push(r.lo.to_u32())
+                continue
+            }
+            let mid = s.halve(g, Range { lo: r.lo, hi: r.hi, parts: 2 }, MAX_TRIANGLES)
+            todo.push(Range { lo: mid, hi: r.hi, parts: 1 })
+            todo.push(Range { lo: r.lo, hi: mid, parts: 1 })
+        }
+    }
+    starts.push(n.to_u32())
+    Parts { order: std.mem.take(mut s.order), starts }
+}
+
+/// The share of a cluster that may stay empty so that its border can be smooth.
+priv const CLUSTER_SPARE: f32 = 0.03
