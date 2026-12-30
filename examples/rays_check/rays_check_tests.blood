@@ -1,0 +1,350 @@
+/// Rays against a search through every triangle, and against what the renderer draws, on both backends.
+namespace rays_check
+
+/// Prints why a test could not run, because a failed test does not.
+priv fn passed(outcome: Result<(), gpu.Error>) -> bool {
+    if outcome is .Err(e) {
+        dbg("could not ${e.what}: ${e.why}")
+        return false
+    }
+    true
+}
+
+/// A renderer that draws small pictures of a scene.
+priv struct Studio { r: render.Renderer, picture: gpu.Texture }
+
+priv fn open(mut g: gpu.Gpu, width: u32 = 640, height: u32 = 360) -> Studio needs { gpu.Driver } fails { gpu.Error } {
+    let s = Studio { r: render.Renderer.open(mut g)?, picture: target(mut g, width, height)? }
+    furnish(mut g, mut s.r)?
+    s
+}
+
+/// The matrix of a drawn model.
+priv fn moved(d: sack.Draw3, p: math.Vec3) -> math.Vec3 { d.rotation.mul_vec3(p.scale(d.scale)).add(d.pos) }
+
+/// Every triangle of the scene in the world. Models that bend are bent here, as the renderer does it.
+priv fn all_triangles(s: sack.Scene) -> Vec<rays.Tri> {
+    let out: Vec<rays.Tri> = []
+    let known = models()
+    for d in s.draws3 {
+        let name = s.models[d.model.to_u64()].path
+        for m in known {
+            if m.0 != name { continue }
+            for p in m.1.parts {
+                let at: Vec<math.Vec3> = []
+                for i in 0..p.positions.len() {
+                    let q = p.positions[i]
+                    if d.joint_rows > 0 && !p.joints.is_empty() {
+                        let sum = math.Vec3.ZERO
+                        let w: [f32; 2] = [std.f32.round(p.weights[i].x * 255.0) / 255.0, std.f32.round(p.weights[i].y * 255.0) / 255.0]
+                        for k in 0..2u64 {
+                            let first = d.first_joint.to_u64() + p.joints[i][k].to_u64() * 3
+                            let v = q.extend(1.0)
+                            sum = sum.add(math.Vec3.new(s.joints[first].dot(v), s.joints[first + 1].dot(v), s.joints[first + 2].dot(v)).scale(w[k] / (w[0] + w[1])))
+                        }
+                        q = sum
+                    }
+                    at.push(moved(d, q))
+                }
+                for t in 0..p.indices.len() / 3 { out.push(rays.Tri.of(at[p.indices[t * 3].to_u64()], at[p.indices[t * 3 + 1].to_u64()], at[p.indices[t * 3 + 2].to_u64()])) }
+            }
+        }
+    }
+    out
+}
+
+/// Numbers that look random and are the same in every run.
+priv fn numbers(count: u64, seed: u32) -> Vec<f32> {
+    let s = seed
+    let out: Vec<f32> = []
+    for _ in 0..count {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+        out.push((s >> 8).to_f32() / 16777216.0)
+    }
+    out
+}
+
+/// Rays from around the yard to places in it.
+priv fn some_rays(count: u64, seed: u32) -> Vec<Ask> {
+    let r = numbers(count * 6, seed)
+    let out: Vec<Ask> = []
+    for i in 0..count {
+        let from_ = math.Vec3.new(r[i * 6] * 12.0 - 6.0, r[i * 6 + 1] * 5.0 + 0.2, r[i * 6 + 2] * 12.0 - 6.0)
+        let to = math.Vec3.new(r[i * 6 + 3] * 7.0 - 3.5, r[i * 6 + 4] * 4.5, r[i * 6 + 5] * 7.0 - 3.5)
+        out.push(Ask { from_, way: to.sub(from_).normalize_or_zero() })
+    }
+    out
+}
+
+priv fn check_hits(b: platform.Backend) needs { platform.Native, render.Passes, rays.Rays, Rig } fails { gpu.Error } {
+    let (p, g) = start(b, b == platform.Backend.Direct3d12)?
+    defer platform.stop(move p)
+    defer g.close()
+    let x = open(mut g, 160, 90)?
+    let done = try {
+        let asks = some_rays(900, 4711)
+        Rig.ask(asks)
+        for round in 0..3u32 {
+            // Things move, one bends, and in the last round half of the crates are gone.
+            let s = yard(round.to_f32() * 0.7, if round == 2 { 40 } else { 80 })
+            // Leaves have holes, which a search through triangles does not know.
+            s.draws3.retain { d => d.key != 6 && d.key != 8 }
+            draw(mut g, mut x.r, s, x.picture)?
+            let got = answers(g, asks.len())?
+            for line in p.complaints() { dbg("round $round: $line") }
+            let tris = all_triangles(s)
+            let (hits, bent): (u32, u32) = (0, 0)
+            for i in 0..asks.len() {
+                let best: f32 = 1e30
+                let a = got[i]
+                // Whether one of the triangles at that distance lies as the answer says. Two can be equally near.
+                let lies = false
+                for t in tris {
+                    let .Some(h) = t.meet(asks[i].from_, asks[i].way) else { continue }
+                    best = std.num.min(best, h.0)
+                    if a.met && (h.0 - a.far).abs() < 0.0005 * std.num.max(h.0, 1.0) && t.a.cross(t.b).normalize_or_zero().dot(a.flat_normal).abs() > 0.999 { lies = true }
+                }
+                if a.any != a.met { dbg("round $round ray $i: any ${a.any} met ${a.met} best $best") }
+                assert a.any == a.met
+                if best > 999.0 {
+                    assert !a.met
+                    continue
+                }
+                hits += 1
+                if !lies { dbg("round $round ray $i: best $best, met ${a.met} ${a.far} thing ${a.thing} tri ${a.tri} normal ${a.flat_normal.x} ${a.flat_normal.y} ${a.flat_normal.z}, from ${asks[i].from_.x} ${asks[i].from_.y} ${asks[i].from_.z}") }
+                assert a.met && (a.far - best).abs() < 0.0005 * std.num.max(best, 1.0)
+                // Both normals face the ray.
+                assert a.flat_normal.dot(asks[i].way) <= 0.0 && a.normal.dot(asks[i].way) <= 0.001
+                assert lies
+                assert a.at.distance(asks[i].from_.add(asks[i].way.scale(best))) < 0.002
+            }
+            assert hits > 500
+        }
+        assert rays.Rays.problems().is_empty()
+    }
+    x.r.close(g)
+    done?
+    let wrong = p.complaints()
+    if !wrong.is_empty() { dbg(wrong[0].clone()) }
+    assert wrong.is_empty()
+}
+
+test "on Direct3D 12 rays meet what a search through every triangle meets, while things move, bend and go" {
+    provide { platform.Native, rays.Tracing(rays.Options {}), Casting } { assert passed(try check_hits(.Direct3d12)) }
+}
+
+test "on Vulkan rays meet what a search through every triangle meets, while things move, bend and go" {
+    provide { platform.Native, rays.Tracing(rays.Options {}), Casting } { assert passed(try check_hits(.Vulkan)) }
+}
+
+/// One ray for each pixel against the renderer's own picture, with every kind of material.
+priv fn check_picture(b: platform.Backend) needs { platform.Native, render.Passes, rays.Rays, Rig } fails { gpu.Error } {
+    let (p, g) = start(b)?
+    defer platform.stop(move p)
+    defer g.close()
+    let x = open(mut g, 1280, 720)?
+    let done = try {
+        for leaves in [false, true] {
+            for i in 0..3u64 {
+                let s = yard(0.4 + i.to_f32() * 0.3, 60)
+                if !leaves { s.draws3.retain { d => d.key != 6 } }
+                draw(mut g, mut x.r, s, x.picture)?
+            }
+            let a = apart(g)?
+            let _ = dbg("leaves $leaves: $a")
+            assert a.pixels == 921600
+            // Only pixels whose middle lies on an edge may show something else. A ray asks one point of a leaf, and the renderer
+            // draws it as often as it covers a pixel, so at the rims of leaves the two differ by design.
+            assert a.elsewhere < (if leaves { 6.0 } else { 1.0 })
+            assert a.bent < 8.0 && a.normal < 0.0002
+            // Pictures are scaled to one size, and the renderer reads a slanted one at several points where a ray reads one. So
+            // the borders of squares differ a little.
+            assert a.color < 0.006 && a.painted < 1100.0 && a.rough < 300.0
+        }
+    }
+    x.r.close(g)
+    done?
+}
+
+test "on Direct3D 12 a ray for each pixel finds the surface that the renderer drew there" {
+    provide { platform.Native, rays.Tracing(rays.Options {}), Casting } { assert passed(try check_picture(.Direct3d12)) }
+}
+
+test "on Vulkan a ray for each pixel finds the surface that the renderer drew there" {
+    provide { platform.Native, rays.Tracing(rays.Options {}), Casting } { assert passed(try check_picture(.Vulkan)) }
+}
+
+/// A pane of glass before a wall whose picture has holes and squares.
+priv fn window() -> Vec<(str, render.Model)> {
+    let side: u64 = 64
+    let rgba: Vec<u8> = []
+    // Left half: solid black and white squares. Right half: nothing.
+    for y in 0..side { for x in 0..side {
+        let v: u8 = if (x / 4 + y / 4) % 2 == 0 { 255 } else { 0 }
+        for k in [v, v, v, if x < side / 2 { 255u8 } else { 0u8 }] { rgba.push(k) }
+    } }
+    let wall = render.Model.box(math.Vec3.new(2.0, 2.0, 0.1), render.Material { color_map: .Some(0), cover: .Cut { from_: 0.5 }, two_sided: true })
+    wall.pictures = [render.Picture { width: 64, height: 64, rgba }]
+    [("wall", wall), ("pane", render.Model.box(math.Vec3.new(2.0, 2.0, 0.1), render.Material { color: sack.Color { r: 0.2, g: 0.6, b: 0.9, a: 0.4 }, cover: .Glass, glow: sack.Color { r: 0.0, g: 2.0, b: 0.0, a: 1.0 } }))]
+}
+
+test "a ray passes through holes and glass unless it asks for glass, and a wide ray sees the mean of a picture" {
+    provide { platform.Native, rays.Tracing(rays.Options {}), Casting } {
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let (p, g) = start(b)?
+            defer platform.stop(move p)
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let done = try {
+                for m in window() { r.add_model(mut g, m.0, m.1)? }
+                let t = target(mut g, 64, 64)?
+                let s = sack.Scene.new()
+                s.look(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO)
+                s.model(sack.Model { path: "wall" }, sack.Transform3 {}, sack.ModelStyle { key: 1 })
+                s.model(sack.Model { path: "pane" }, sack.Transform3 { pos: math.Vec3.new(0.0, 0.0, 2.0), rotation: math.Quat.IDENTITY, scale: 1.0 }, sack.ModelStyle { key: 2 })
+                let to = math.Vec3.NEG_Z
+                let (left, right) = (math.Vec3.new(-0.53, 0.03, 4.0), math.Vec3.new(0.53, 0.03, 4.0))
+                Rig.ask([
+                    Ask { from_: left, way: to }, Ask { from_: right, way: to }, Ask { from_: left, way: to, meets: 3 }, Ask { from_: right, way: to, meets: 2 }
+                    Ask { from_: left, way: to, far: 1.0 }, Ask { from_: left, way: to, spread: 0.1 }
+                ])
+                draw(mut g, mut r, s, t)?
+                let a = answers(g, 6)?
+                // Glass is not in the way. The left half of the wall is solid, and the right half is a hole.
+                assert a[0].met && (a[0].far - 3.95).abs() < 0.0001 && a[0].kind == 1
+                assert a[0].base[0] == 0.0 || a[0].base[0] == 1.0
+                // Behind the hole is the far side of the wall, whose picture is mirrored. The ray meets its back.
+                assert a[1].met && a[1].any && a[1].back && !a[0].back && (a[1].far - 4.05).abs() < 0.0001
+                assert a[2].met && (a[2].far - 1.95).abs() < 0.0001 && a[2].kind == 2
+                assert (a[2].base[2] - 0.9).abs() < 0.001 && (a[2].base[3] - 0.4).abs() < 0.001 && a[2].glow == math.Vec3.new(0.0, 2.0, 0.0)
+                assert a[3].met && (a[3].far - 1.95).abs() < 0.0001
+                // It ends before the wall.
+                assert !a[4].met
+                // At four metres it is 0.4 metres wide, and a square is 0.125.
+                assert a[5].met && a[5].base[0] > 0.35 && a[5].base[0] < 0.65
+                // The mean without any picture: half white, half black, of the half that is solid.
+                assert a[0].there == 0.5
+            }
+            r.close(g)
+            assert passed(done)
+        }
+    }
+}
+
+/// Another layer that wants rays only sometimes, as a player who switches them on.
+priv fn crates(count: u64) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.look(math.Vec3.new(0.0, 0.0, 30.0), math.Vec3.ZERO)
+    for i in 0..count { s.model(sack.Model { path: "big" }, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 3.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: 2.0 }, sack.ModelStyle { key: i + 1 }) }
+    s
+}
+
+test "a large model that arrives during play is met some frames later, and never half of it" {
+    provide { platform.Native, rays.Tracing(rays.Options { budget: rays.Budget { build: 40000 } }), Casting } {
+        let (p, g) = start(.Direct3d12)?
+        defer platform.stop(move p)
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let done = try {
+            let t = target(mut g, 64, 64)?
+            Rig.ask([Ask { from_: math.Vec3.new(0.0, 0.0, 30.0), way: math.Vec3.NEG_Z }, Ask { from_: math.Vec3.new(0.0, 3.0, 30.0), way: math.Vec3.NEG_Z }])
+            for _ in 0..3 { draw(mut g, mut r, crates(0).clone(), t) catch { _ => {} } }
+            let empty = sack.Scene.new()
+            empty.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(50.0, 0.0, 0.0), rotation: math.Quat.IDENTITY, scale: 1.0 })
+            for _ in 0..3 { draw(mut g, mut r, empty, t)? }
+            assert !answers(g, 2)?[0].met
+            // 39,600 triangles.
+            r.bring_model("big", render.Model.ball_of(0.5, 100, render.Material {}).pack("big")?)
+            let frames: u64 = 0
+            while !answers(g, 2)?[0].met {
+                draw(mut g, mut r, crates(1), t)?
+                frames += 1
+                assert frames < 120
+            }
+            // About 20 looks at each triangle, and 40,000 in a frame.
+            assert frames > 8
+            let a = answers(g, 2)?
+            assert (a[0].far - 29.0).abs() < 0.001 && !a[1].met
+        }
+        r.close(g)
+        assert passed(done)
+    }
+}
+
+test "virtual geometry takes part with a coarse level, which is never farther away than it says and does not shade itself" {
+    let m = clusters.Mesh {}
+    let ball = render.Model.ball_of(1.0, 80, render.Material {})
+    for i in 0..ball.parts[0].positions.len() { let _ = m.vertex(ball.parts[0].positions[i], ball.parts[0].normals[i], ball.parts[0].uvs[i]) }
+    for t in 0..ball.parts[0].indices.len() / 3 { m.triangle(ball.parts[0].indices[t * 3], ball.parts[0].indices[t * 3 + 1], ball.parts[0].indices[t * 3 + 2], 0) }
+    let packed = clusters.pack(clusters.build(clusters.prepare(m))?)?
+    let error = error_for(packed, 2000)
+    let shape = coarse_shape(packed, error, [0])
+    let slack = shape.slack
+    assert shape.corners.len() / 3 <= 2000 && shape.corners.len() / 3 > 200 && slack < 0.05
+    // The ball has radius 1, so the distance to it is easy to say.
+    for t in 0..shape.corners.len() / 3 {
+        let middle = shape.corners[t * 3].add(shape.corners[t * 3 + 1]).add(shape.corners[t * 3 + 2]).scale(1.0 / 3.0)
+        // The fine ball itself is made of triangles, a little inside the round one.
+        assert 1.0 - middle.length() < slack + 0.001
+    }
+    provide { platform.Native, rays.Tracing(rays.Options {}), Casting } {
+        let (p, g) = start(.Vulkan)?
+        defer platform.stop(move p)
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let done = try {
+            let t = target(mut g, 64, 64)?
+            let red = rays.Rays.add_surface(rays.Surface { color: [0.9, 0.1, 0.1, 1.0], roughness: 0.3 })
+            for q in mut shape.parts { q.surface = red }
+            let id = rays.Rays.add_shape(move shape)
+            rays.Rays.place([rays.Placed { shape: id, key: 77, rows: [2.0, 0.0, 0.0, 5.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0] }])
+            let asks: Vec<Ask> = [Ask { from_: math.Vec3.new(5.0, 0.0, 9.0), way: math.Vec3.NEG_Z }]
+            // Rays that leave the drawn ball, at every angle. The first step off the surface is the slack, twice as large
+            // because the ball is, and what `leave` adds for two metres from the eye.
+            let n = numbers(400 * 4, 12)
+            for i in 0..400u64 {
+                let out = math.Vec3.new(n[i * 4] - 0.5, n[i * 4 + 1] - 0.5, n[i * 4 + 2] - 0.5).normalize_or_zero()
+                let side = out.cross(math.Vec3.new(0.3, 0.8, n[i * 4 + 3])).normalize_or_zero()
+                asks.push(Ask { from_: math.Vec3.new(5.0, 0.0, 0.0).add(out.scale(2.0 + slack * 2.0 + 0.003)), way: side.add(out.scale(n[i * 4 + 3])).normalize_or_zero() })
+            }
+            Rig.ask(asks)
+            draw(mut g, mut r, yard(0.0), t)?
+            let a = answers(g, asks.len())?
+            assert a[0].met && (a[0].far - 7.0).abs() <= slack * 2.0 + 0.001
+            assert (a[0].base[0] - 0.9).abs() < 0.001 && (a[0].roughness - 0.3).abs() < 0.001 && a[0].normal.z > 0.99
+            for i in 1..asks.len() { assert !a[i].met || a[i].far > 0.5 }
+        }
+        r.close(g)
+        assert passed(done)
+    }
+}
+
+/// A layer that forgets to say that it casts rays.
+priv layer Forgetful: render.Passes needs { render.Passes, rays.Rays, gpu.Driver } {
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        plan.pass("mirrors", at: .Ambient, by: .Compute)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "mirrors" { return render.Passes.run(mut g, mut c, mut f)? }
+        let _ = rays.Rays.room()?
+    }
+}
+
+test "a layer that casts rays without saying so first is told what to write" {
+    provide { gpu.Sim, render.Engine, rays.Tracing(rays.Options {}), Forgetful } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g, 64, 64)?
+        let s = sack.Scene.new()
+        s.model(sack.BOX, sack.Transform3 {})
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, s, t)
+        c.submit()?
+        r.close(g)
+        assert drawn is .Err(e) && e.why.contains("Call `rays.Rays.join(mut plan)` in `list`, before `render.Passes.list`")
+    }
+}

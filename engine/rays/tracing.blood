@@ -1,0 +1,288 @@
+/// The layer that keeps the scene for rays, and the service that hands it out.
+namespace rays
+
+/// What a layer that casts rays calls. `rays.Tracing` answers.
+pub service Rays {
+    /// Says that this picture casts rays. Call it in `list`, before `render.Passes.list`. Rays are ready from `.Surface` on.
+    fn join(mut plan: render.Plan);
+    /// What to bind for `rays.slangh`. Call it in `run`.
+    fn room() -> Room fails { gpu.Error };
+    /// Who answers rays in this picture. A pass need not ask: the hits are the same.
+    fn by() -> By;
+    /// Adds a shape that the renderer does not know, and gives its number. The renderer's own models come by themselves.
+    fn add_shape(move shape: Shape) -> u64;
+    fn add_surface(surface: Surface) -> u32;
+    /// Takes such a shape out. Things that still show it are left out.
+    fn remove_shape(shape: u64);
+    /// Says where such shapes stand, in the place of the last list.
+    fn place(list: [Placed]);
+    /// What was wrong with calls so far, oldest first.
+    fn problems() -> Vec<str>;
+    /// Forgets them, so that the next ones are told again.
+    fn clear_problems();
+}
+
+/// Who answers rays.
+@derive(Copy, Eq, Show)
+pub enum By {
+    /// The graphics card itself where it can, and trees everywhere else.
+    Best
+    /// Trees in compute shaders, on any card. For comparing the two.
+    Trees
+    /// The card itself. Where it cannot, trees answer and `problems` says so.
+    Card
+}
+
+@derive(Copy)
+pub struct Options {
+    pub by: By = By.Best
+    /// The most work of one frame.
+    pub budget: Budget = Budget {}
+    /// The most memory for pictures. With more of them, all get smaller.
+    pub picture_bytes: u64 = 268435456
+}
+
+/// Everything that the layer keeps between frames. A game saves none of it: it all comes from the scene and the models.
+priv struct State {
+    how: Options
+    kit: Option<Kit> = .None
+    /// The device and the renderer that `kit` and the lists below belong to.
+    device: u64 = 0
+    world: u64 = 0
+    scene: Scene
+    /// A layer asked for rays since the last plan, and in this frame.
+    joined: bool = false
+    here: bool = false
+    /// Models of the renderer that are in the scene or wait for it, and those that wait.
+    known: u64 = 0
+    waiting: Vec<u64> = []
+    /// For each model of the renderer the shape that stands for it, or none.
+    shape_of: Vec<u64> = []
+    /// For each row in the renderer's materials the surface that stands for it.
+    surface_of: Map<u32, u32> = Map.new()
+    /// The renderer's instances of the last frame.
+    last_words: Vec<u32> = []
+    others: Vec<Placed> = []
+    new_others: bool = false
+    /// Surfaces to copy from the renderer: the row there, and the surface.
+    copies: Vec<(u32, u32)> = []
+    /// `Room.lost` on its way back, and what it said last.
+    reading: gpu.Readback
+    lost: [u32; 3] = [0; 3]
+}
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn hold_state(how: Options) -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State { how, scene: Scene.new(how.budget), reading: gpu.Readback.new() }) }
+priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+
+const PASS: str = "rays scene"
+
+/// Answers rays. Name it after `platform.Native` and before the layers that cast rays. It does nothing until one of them asks.
+pub layer Tracing(how: Options): render.Passes, Rays needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state(how);
+    defer drop_state(move held);
+
+    fn join(mut _plan: render.Plan) { std.sync.Shared.with_mutex(held) { mut s => s.joined = true } }
+    fn room() -> Room fails { gpu.Error } { std.sync.Shared.with_mutex(held) { mut s => s.room()? } }
+    fn by() -> By { By.Trees }
+    fn add_shape(move shape: Shape) -> u64 {
+        let x: Option<Shape> = .Some(move shape)
+        std.sync.Shared.with_mutex(held) { mut s => s.scene.add(std.mem.take(mut x) ?? Shape { corners: [] }) }
+    }
+    fn add_surface(surface: Surface) -> u32 { std.sync.Shared.with_mutex(held) { mut s => s.scene.add_surface(surface) } }
+    fn remove_shape(shape: u64) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.scene.remove(shape)
+            // Nothing may show it in the next picture, because its triangles are given to others.
+            s.new_others = true
+        }
+    }
+    fn place(list: [Placed]) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.others = list.to_vec()
+            s.new_others = true
+        }
+    }
+    fn problems() -> Vec<str> { std.sync.Shared.with_mutex(held) { mut s => s.scene.problems() } }
+    fn clear_problems() { std.sync.Shared.with_mutex(held) { mut s => s.scene.clear_problems() } }
+
+    fn list(mut plan: render.Plan) {
+        let here = std.sync.Shared.with_mutex(held) { mut s =>
+            s.here = std.mem.replace(mut s.joined, false) && plan.space
+            s.here
+        }
+        if here { plan.pass(PASS, at: .Prepare, by: .Both) }
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != PASS { return render.Passes.run(mut g, mut c, mut f)? }
+        std.sync.Shared.with_mutex(held) { mut s => s.gather(mut g, mut c, mut f)? }
+    }
+}
+
+priv fn State.room(s: State) -> Room fails { gpu.Error } {
+    if s.here && s.kit is .Some(k) { return k.room }
+    fail gpu.Error { what: "cast rays", why: "no scene for rays was made in this frame. Call `rays.Rays.join(mut plan)` in `list`, before `render.Passes.list`, and `rays.Rays.room()` only in `run`" }
+}
+
+/// Brings the scene up to date for this frame.
+priv fn State.gather(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    s.follow(mut g, f.world.number)
+    // Nothing is in buffers that are new, so nothing of them is kept when they grow.
+    let had = if s.kit is .None { [0u64, 0, 0] } else { s.scene.bytes() }
+    if s.kit is .None { s.kit = .Some(Kit.open(mut g, mut c)?) }
+    let .Some(k) = std.mem.take(mut s.kit) else { return }
+    let done = try s.fill(mut k, mut g, mut c, mut f, had)
+    // What failed halfway is made anew: the buffers may lack what the scene thinks they have.
+    if done is .Ok(_) { s.kit = .Some(move k) } else {
+        k.close(mut g)
+        s.world = 0
+    }
+    done?
+    // These passes kept numbers of their own in slot 0. The frame's go back.
+    c.fragment_uniform(0, f.view.numbers())
+    c.compute_floats(0, f.view.numbers())
+}
+
+priv fn State.fill(mut s: State, mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, had: [u64; 3]) needs { gpu.Driver } fails { gpu.Error } {
+    if s.reading.take(g)? is .Some(words) { s.hear_lost([words[0], words[1], words[2]]) }
+    // In the frame that makes the buffer nothing has written it: the zeros are in this frame's list, and `ask` goes ahead of
+    // it.
+    if had[0] != 0 { s.reading.ask(g, k.room.lost, 0, 3)? }
+    if s.how.by == .Card { s.scene.say("rays: this backend cannot let the graphics card cast rays itself, so trees answer. Use `by: .Best`, which takes the card where it can") }
+    // The first picture, and the first after a cut, must not wait for a tree.
+    let at_once = !f.view.steady
+    s.learn_models(mut k, g, f.world, at_once)?
+    if at_once { s.scene.work_all() } else { s.scene.work() }
+    let risen = std.mem.take(mut s.scene.risen)
+    s.stand(f.world, f.view.eye, !risen.is_empty())
+    k.send(mut g, mut c, mut f.world, mut s.scene, had)?
+    s.copy_surfaces(k, mut g, mut c, mut f.world)?
+    k.draw_pictures(mut g, mut c, s.how.picture_bytes)?
+    for id in risen { if s.shape_of.contains(id) { k.dress_model(mut c, f.world, s.scene.shells[id]) } }
+    k.bend_things(mut g, mut c, mut f.world, s.scene)?
+}
+
+/// Starts again when the device or the renderer is another one. New buffers have nothing of what was sent, and a new
+/// renderer counts its models from the start.
+priv fn State.follow(mut s: State, mut g: gpu.Gpu, world: u64) needs { gpu.Driver } {
+    if s.device == g.id() && s.world == world { return }
+    if s.device == g.id() && std.mem.take(mut s.kit) is .Some(old) { old.close(mut g) }
+    s.kit = .None
+    if s.device != 0 {
+        s.scene.restart()
+        s.known = 0
+        s.waiting.clear()
+        s.shape_of.clear()
+        s.surface_of = Map.new()
+        s.last_words.clear()
+        s.copies.clear()
+        s.reading = gpu.Readback.new()
+        s.lost = [0; 3]
+    }
+    s.device = g.id()
+    s.world = world
+}
+
+/// Says that rays gave up, when more of them did since the last time.
+fn State.hear_lost(mut s: State, lost: [u32; 3]) {
+    if lost[0] != s.lost[0] { s.scene.say("rays: some rays gave up at the limit of steps, so shadows and reflections can have holes. A model with thousands of triangles through each other does that. Give rays a simpler shape for it with `add_shape`") }
+    if lost[1] != s.lost[1] { s.scene.say("rays: some rays gave up at a broken tree, so shadows and reflections can have holes. This is a mistake in `engine/rays`. Please report it with the scene") }
+    if lost[2] != s.lost[2] { s.scene.say("rays: some rays gave up after they had passed too many cut-outs and panes. Give rays a solid shape for thick leaves with `add_shape`, or set `Ray.asks` higher") }
+    s.lost = lost
+}
+
+/// Takes in models that have arrived, and reads back those that came while nobody cast rays: all of them `at_once`, or
+/// one in a frame, because it waits for the GPU.
+priv fn State.learn_models(mut s: State, mut k: Kit, g: gpu.Gpu, w: render.World, at_once: bool) needs { gpu.Driver } fails { gpu.Error } {
+    for m in s.known..w.models() { s.waiting.push(m) }
+    s.known = w.models()
+    // They stay where they are, because another layer may want them too.
+    for x in w.arrived {
+        if !s.waiting.contains(x.model) { continue }
+        s.waiting.retain { m => m != x.model }
+        s.learn(mut k, w, x.model, x.packed)
+    }
+    // While models are on their way into the buffers, their copy is not submitted yet.
+    while !w.filling && !s.waiting.is_empty() {
+        let model = s.waiting[0]
+        let empty = w.pieces_of(model).1 == 0
+        if !empty { s.learn(mut k, w, model, w.read_back(g, model)?) }
+        let _ = s.waiting.try_remove(0)
+        if !empty && !at_once { break }
+    }
+}
+
+/// Takes in a model of the renderer.
+priv fn State.learn(mut s: State, mut k: Kit, w: render.World, model: u64, x: render.Packed) {
+    let (first, _) = w.pieces_of(model)
+    let shape = Shape { corners: [] }
+    let sources: Vec<Source> = []
+    for i in 0..x.parts() {
+        let (piece, count) = (w.pieces[first + i], x.triangles(i))
+        shape.parts.push(ShapePart { first: shape.corners.len() / 3, count, surface: s.surface_for(mut k, piece), cover: match piece.mode { 0 => .Solid, 1 => .Cut, _ => .Glass } })
+        sources.push(Source { first_index: piece.first_index, base_vertex: piece.base_vertex, bends: piece.bends })
+        shape.corners.reserve(count * 3)
+        for c in 0..count * 3 { shape.corners.push(x.corner(i, c)) }
+    }
+    if shape.corners.is_empty() { return }
+    while s.shape_of.len() <= model { s.shape_of.push(NONE) }
+    s.shape_of[model] = s.scene.add_model(move shape, sources)
+}
+
+/// The surface that stands for a material. Most of it is copied from the renderer on the GPU. What the CPU knows goes over
+/// that: which layers its pictures have, and what it is on average.
+priv fn State.surface_for(mut s: State, mut k: Kit, x: render.Piece) -> u32 {
+    if s.surface_of.lookup(x.material) is .Some(old) { return old }
+    let id = s.scene.take_surface() ?? 0
+    let _ = s.surface_of.put(x.material, id)
+    if id == 0 { return id }
+    s.copies.push((x.material, id))
+    let layers = [k.colors.layer(x.maps[0]), k.colors.layer(x.maps[3]), k.numbers.layer(x.maps[1]), k.numbers.layer(x.maps[2])]
+    let words: Vec<u32> = [v for v in layers]
+    s.scene.late.push(Sending { to: .Facts, row: SURFACES_AT + id.to_u64() * SURFACE_ROWS + 3, words })
+    let m = x.mean
+    let ends: Vec<u32> = [v for v in means([m.color[0], m.color[1], m.color[2]], m.metallic, m.roughness, m.glow, m.color[3])]
+    s.scene.late.push(Sending { to: .Facts, row: SURFACES_AT + id.to_u64() * SURFACE_ROWS + 6, words: ends })
+    id
+}
+
+priv fn State.copy_surfaces(mut s: State, k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut w: render.World) needs { gpu.Driver } fails { gpu.Error } {
+    if s.copies.is_empty() { return }
+    // 96 bytes hold the first six rows, in the renderer's own order.
+    for x in s.copies { c.copy_buffer(w.materials, k.room.facts, 96, from_at: x.0 * 96, to_at: ((SURFACES_AT + x.1.to_u64() * SURFACE_ROWS) * 16).to_u32()) }
+    s.copies.clear()
+    w.make_room(mut g, s.scene.late.len() * 512 + 1024)?
+    for x in s.scene.late { w.staging.u32s(g, k.room.facts, (x.row * 16).to_u32(), x.words) }
+    w.staging.flush(g, mut c)
+    s.scene.late.clear()
+}
+
+/// Puts this frame's instances into the scene, when something about them is new.
+priv fn State.stand(mut s: State, w: render.World, eye: math.Vec3, risen: bool) {
+    let bends = false
+    for i in 0..w.balls.len() { if w.words[i * render.INSTANCE_WORDS + 32] != 0 { bends = true } }
+    if !risen && !s.new_others && !bends && s.last_words == w.words && !s.scene.is_building() { return }
+    s.new_others = false
+    s.last_words = w.words.clone()
+    let list: Vec<Standing> = Vec.with_capacity(w.balls.len() + s.others.len())
+    for i in 0..w.balls.len() {
+        let x: [u32] = w.words.view_of()[i * render.INSTANCE_WORDS..(i + 1) * render.INSTANCE_WORDS]
+        let model = x[28].to_u64()
+        let ball = w.balls[i]
+        if model >= s.shape_of.len() || s.shape_of[model] == NONE || !(ball.w > 0.0) { continue }
+        let p = Placed { shape: s.shape_of[model], rows: [0.0; 12], key: x[30].to_u64() | (x[31].to_u64() << 32) }
+        let last: [f32; 12] = [0.0; 12]
+        for k in 0..12u64 {
+            p.rows[k] = std.f32.from_bits(x[k])
+            last[k] = std.f32.from_bits(x[12 + k])
+        }
+        p.last = .Some(last)
+        for k in 0..4u64 { p.tint[k] = std.f32.from_bits(x[36 + k]) }
+        let r = math.Vec3.splat(ball.w)
+        list.push(Standing { p, joints: x[32], reach: Box3 { low: ball.truncate().sub(r), high: ball.truncate().add(r) } })
+    }
+    for p in s.others { list.push(Standing { p }) }
+    s.scene.place_all(list, eye)
+}

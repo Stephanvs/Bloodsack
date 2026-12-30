@@ -36,6 +36,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `engine/phys3/` | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
 | `engine/soft/` | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
 | `engine/gpu/` | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
+| `engine/rays/` | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
 | `engine/render/` | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
 | `engine/lens/` | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
 | `engine/platform/` | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
@@ -65,6 +66,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
+| `examples/rays_check/` | Compares rays with a search through every triangle and with what the renderer draws, and measures them |
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
 | `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
 | `examples/gallery/`, `examples/gallery_cli/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |

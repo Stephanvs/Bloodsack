@@ -1,0 +1,836 @@
+/// What stands where, for rays. Plain data: it needs no GPU and gives lists of what to send.
+///
+/// Things keep their place while they live. A tree over all of them is fitted again when they move, which is quick.
+/// When it fits badly, a better one is built beside it, some of it in each frame.
+namespace rays
+
+/// Things that rays can meet. A scene with more keeps the ones that look largest.
+pub const MOST_THINGS: u64 = 8192
+/// Surfaces of all models together.
+pub const MOST_SURFACES: u64 = 8192
+/// Rows in `facts`, which `rays.slangh` repeats: four for the scene, then the things, the surfaces, and the dress of the
+/// triangles.
+pub const HEAD_ROWS: u64 = 4
+pub const THING_ROWS: u64 = 12
+pub const SURFACE_ROWS: u64 = 8
+pub const THINGS_AT: u64 = 4
+pub const SURFACES_AT: u64 = 98308
+pub const DRESS_AT: u64 = 163844
+/// Nodes at the start of the buffer for the tree of things.
+pub const TOP_NODES: u64 = 16386
+/// Scenes up to this size get a new tree whenever something moves.
+const FEW: u64 = 256
+/// A better tree is begun when this one is that many times worse than when it was built.
+const WORN: f32 = 1.3
+
+/// One thing in the scene.
+@derive(Copy)
+pub struct Placed {
+    /// What `Scene.add` gave.
+    pub shape: u64
+    /// The top three rows of the matrix from the shape to the world. It may turn, move, scale and stretch.
+    pub rows: [f32; 12]
+    /// The same one frame ago. A thing that is new stands still.
+    pub last: Option<[f32; 12]> = .None
+    /// Multiplies the colour of its surfaces.
+    pub tint: [f32; 4] = [1.0; 4]
+    /// The same number each frame for the same thing, or 0.
+    pub key: u64 = 0
+}
+
+/// A thing, and for a model that bends its first joint row and a box that holds it in every pose.
+@derive(Copy)
+struct Standing { p: Placed, joints: u32 = 0, reach: Box3 = Box3 {} }
+
+/// A bent thing's own copy of its shell.
+@derive(Copy)
+struct Bent { node: u32, tri: u32, nodes: u32, tris: u32, joints: u32, waited: u32, body: Body }
+
+@derive(Copy)
+priv struct Thing {
+    alive: bool = false
+    /// Stands for the key and the shape, or for the place and the shape of a thing without a key. Those with the same ones are a
+    /// chain in the order in which they came, and `by_id` has the first of them.
+    id: u64 = 0
+    /// It is in such a chain. A thing without a key leaves it while it moves.
+    chained: bool = false
+    after: u32 = NOBODY
+    before: u32 = NOBODY
+    /// Of the first one alone: the last of the chain, and how far `find` has gone along it in this frame.
+    last_alike: u32 = NOBODY
+    looked: u32 = NOBODY
+    looked_in: u64 = 0
+    shape: u64 = 0
+    rows: [f32; 12] = [0.0; 12]
+    last: [f32; 12] = [0.0; 12]
+    tint: [f32; 4] = [1.0; 4]
+    key: u64 = 0
+    box: Box3 = Box3 {}
+    seen: u64 = 0
+    /// In the large tree, and not in the small one for newcomers.
+    settled: bool = false
+    /// The frame in which it came.
+    came: u64 = 0
+    /// Its rows must be sent.
+    fresh: bool = false
+    /// It moved in the last frame, so its `last` rows are old.
+    moving: bool = false
+    bent: Option<Bent> = .None
+}
+
+/// A pose that the GPU works out this frame.
+@derive(Copy)
+struct Pose { shape: u64, bent: Bent }
+
+@derive(Copy, Eq)
+priv enum Kind { WrongShape, Nowhere }
+
+/// How much work a frame may do.
+@derive(Copy)
+pub struct Budget {
+    /// Boxes to look at while trees are built. 60,000 take about 1.6 milliseconds on a Ryzen 9 5950X.
+    pub build: u64 = 60000
+    /// Triangles of bent things that get their new pose. The first one always does, however large it is. With 0 none does, and
+    /// rays meet them in their rest pose.
+    pub bend: u64 = 400000
+}
+
+pub struct Scene {
+    pub budget: Budget = Budget {}
+    /// Whether it builds trees, and whether it fills `jobs`.
+    priv ways: Ways = Ways {}
+    priv most: u64 = MOST_THINGS
+    priv few: u64 = FEW
+    priv shells: Vec<Shell> = []
+    priv rising: Vec<Rising> = []
+    /// For each shape that bends, where the levels of its nodes start.
+    priv levels: Vec<Vec<u32>> = []
+    priv nodes: Space = Space { used: 16386 }
+    priv tris: Space = Space {}
+    pub surfaces: u64 = 0
+    /// Numbers below `surfaces` that nobody has, after a change of device.
+    priv free_surfaces: Vec<u32> = []
+
+    priv things: Vec<Thing> = []
+    priv free: Vec<u32> = []
+    priv by_id: Map<u64, u32> = Map.new()
+    /// The place of each thing of the last list, in its order.
+    priv listed: Vec<u32> = []
+    priv frame: u64 = 0
+    priv alive: u64 = 0
+
+    /// The tree over the settled things. Its leaves name places.
+    priv large: Tree = Tree {}
+    priv large_cost: f32 = 0.0
+    priv large_loose: f32 = 0.0
+    /// How many things it was built over.
+    priv leaves: u64 = 0
+    /// A better one that is being built, and the place behind each of its numbers.
+    priv next: Option<Builder> = .None
+    priv next_places: Vec<u32> = []
+    /// The frame in which that one was begun. Whoever came later is not in it.
+    priv next_began: u64 = 0
+    /// The tree of things has to be sent.
+    priv moved: bool = true
+
+    /// What the GPU has to get, in order.
+    pub sending: Vec<Sending> = []
+    /// What the card has to build, in order, after it has `sending` and the corners of bent things.
+    pub jobs: Vec<Job> = []
+    /// Like `sending`, for what must come after the GPU has copied surfaces.
+    priv late: Vec<Sending> = []
+    priv poses: Vec<Pose> = []
+    /// Shells that became whole since they were last asked for.
+    priv risen: Vec<u64> = []
+    /// Things, nodes and triangles, as the shader was last told.
+    priv told: [u32; 3] = [0; 3]
+    priv said: Vec<str> = []
+    priv told_kinds: Vec<Kind> = []
+    /// Shapes and surfaces that did not come from the renderer, for `restart`.
+    priv own: Vec<(u64, Shape)> = []
+    priv own_surfaces: Vec<Sending> = []
+}
+
+/// A shape for a card that casts rays itself: triangles `first..first + solid` stop every ray, and the `asks` after them
+/// must be asked. `first` names it, because no two that live share a triangle.
+@derive(Copy, Eq, Show)
+pub struct Body { pub first: u32, pub solid: u32, pub asks: u32 }
+
+/// Work for such a card.
+@derive(Copy, Eq, Show)
+pub enum Job {
+    /// Builds a body whose corners are in the buffer now. It never moves, so it can be made small afterwards.
+    Build { body: Body }
+    /// The corners of a body moved in this frame. When it is `new` it has to be built, and later it can be updated.
+    Bend { body: Body, new: bool }
+    /// A body is gone. Its triangles may belong to another one from the next job on.
+    Drop { body: Body }
+}
+
+/// A thing in the scene of such a card. Its number for shaders is `place`.
+@derive(Copy)
+pub struct Instance {
+    pub place: u32
+    pub body: Body
+    /// The top three rows of the matrix to the world.
+    pub rows: [f32; 12]
+    /// `MEETS_SOLID` and `MEETS_GLASS`.
+    pub mask: u32
+}
+
+/// Everything that rays can meet now, for the card's own structure over all things.
+pub fn Scene.instances(s: Scene) -> Vec<Instance> {
+    let out: Vec<Instance> = Vec.with_capacity(s.alive)
+    for i in 0..s.things.len() {
+        let x = s.things[i]
+        if x.alive { out.push(Instance { place: i.to_u32(), body: s.body_of(x), rows: x.rows, mask: s.shells[x.shape].mask }) }
+    }
+    out
+}
+
+/// The triangles that a thing shows: its own copy when it has one, or its shape's.
+priv fn Scene.body_of(s: Scene, x: Thing) -> Body {
+    let shell = s.shells[x.shape]
+    Body { first: if x.bent is .Some(b) && b.node != NOBODY { b.tri } else { shell.first }, solid: shell.solid, asks: shell.asks }
+}
+
+priv fn Scene.job(mut s: Scene, x: Job) { if s.ways.jobs { s.jobs.push(x) } }
+
+/// Who will answer rays: trees in compute shaders, a card that needs `Scene.jobs`, or both to compare them.
+@derive(Copy)
+pub struct Ways { pub trees: bool = true, pub jobs: bool = false }
+
+/// A scene with nothing in it. Surface 0 is white chalk. For a card that casts rays itself, leave out the `trees`
+/// and ask for `jobs`: `Scene.new(budget, trees: false, jobs: true)`. To compare both ways, ask for both.
+pub fn Scene.new(budget: Budget = Budget {}, ways: Ways = Ways {}) -> Scene {
+    let s = Scene { budget, ways }
+    let _ = s.add_surface(Surface {})
+    s
+}
+
+/// What was wrong with calls so far, oldest first.
+pub fn Scene.problems(s: Scene) -> Vec<str> { s.said.clone() }
+pub fn Scene.clear_problems(mut s: Scene) {
+    s.said.clear()
+    s.told_kinds.clear()
+}
+/// Says something that can hold another number in each frame. Only the first of its kind is told, or it would fill the list.
+priv fn Scene.say_once(mut s: Scene, kind: Kind, line: str) {
+    if s.told_kinds.contains(kind) { return }
+    s.told_kinds.push(kind)
+    s.say(line)
+}
+fn Scene.say(mut s: Scene, line: str) { if s.said.len() < 32 && !s.said.contains(line) { s.said.push(line.clone()) } }
+
+/// Whether a better tree of all things is on its way.
+fn Scene.is_building(s: Scene) -> bool { s.next is .Some(_) || s.moved }
+
+/// How many things rays can meet.
+pub fn Scene.count(s: Scene) -> u64 { s.alive }
+/// Triangles that rays can meet, each shape counted once.
+pub fn Scene.triangles(s: Scene) -> u64 {
+    let n: u64 = 0
+    for x in s.shells { if x.ready { n += (x.solid + x.asks).to_u64() } }
+    n
+}
+/// Shapes that are not whole yet.
+pub fn Scene.waiting(s: Scene) -> u64 { s.rising.len() }
+/// Whether rays can meet a shape yet.
+pub fn Scene.is_ready(s: Scene, shape: u64) -> bool { shape < s.shells.len() && s.shells[shape].ready }
+
+/// Adds a surface and gives its number.
+pub fn Scene.add_surface(mut s: Scene, x: Surface) -> u32 {
+    let .Some(row) = s.take_surface() else { return 0 }
+    let words: Vec<u32> = []
+    for v in x.color { words.push(v.to_bits()) }
+    for v in [x.glow.x, x.glow.y, x.glow.z, 1.0f32, x.metallic, x.roughness, 0.0, 1.0] { words.push(v.to_bits()) }
+    for _ in 0..4 { words.push(NOBODY) }
+    for v in [1.0f32, 1.0, 0.0, 0.0] { words.push(v.to_bits()) }
+    words.push(0.5f32.to_bits())
+    words.push(match x.cover { .Solid => 0, .Cut => 1, .Glass => 2 })
+    words.push(0)
+    words.push(0)
+    for w in means([x.color[0], x.color[1], x.color[2]], x.metallic, x.roughness, x.glow, x.color[3]) { words.push(w) }
+    let sent = Sending { to: .Facts, row: SURFACES_AT + row.to_u64() * SURFACE_ROWS, words }
+    s.own_surfaces.push(sent.clone())
+    s.sending.push(sent)
+    row
+}
+
+/// Sends everything again, for buffers that are new. Shapes and surfaces that `add` and `add_surface` gave keep their
+/// numbers. Those of the renderer go, because a new renderer brings its models again.
+fn Scene.restart(mut s: Scene) {
+    let new = Scene { budget: s.budget, ways: s.ways, most: s.most, few: s.few, surfaces: s.surfaces, said: s.said.clone(), own: std.mem.take(mut s.own), own_surfaces: std.mem.take(mut s.own_surfaces) }
+    for _ in s.shells { new.shells.push(Shell {}) }
+    // The renderer's materials come again too, so their numbers are free.
+    let kept: Vec<bool> = Vec.filled(s.surfaces, false)
+    for x in new.own_surfaces { kept[(x.row - SURFACES_AT) / SURFACE_ROWS] = true }
+    for i in 0..kept.len() { if !kept[kept.len() - 1 - i] { new.free_surfaces.push((kept.len() - 1 - i).to_u32()) } }
+    for x in new.own_surfaces { new.sending.push(x.clone()) }
+    for x in new.own { new.rising.push(Rising.new(x.0, x.1.clone(), [], new.ways.trees)) }
+    s = new
+}
+
+/// The next free surface, or none. Whoever gets none takes surface 0, the white chalk, and writes nothing to it.
+fn Scene.take_surface(mut s: Scene) -> Option<u32> {
+    if s.free_surfaces.try_pop() is .Some(old) { return .Some(old) }
+    if s.surfaces >= MOST_SURFACES {
+        s.say("rays: there are more than $MOST_SURFACES surfaces, so the last ones look like white chalk to rays. Share materials between models")
+        return .None
+    }
+    s.surfaces += 1
+    .Some((s.surfaces - 1).to_u32())
+}
+
+/// The last two rows of a surface: what it is on average.
+fn means(color: [f32; 3], metallic: f32, roughness: f32, glow: math.Vec3, there: f32) -> [u32; 8] {
+    let coat = coat_of(roughness) * (1.0 - metallic)
+    [color[0].to_bits(), color[1].to_bits(), color[2].to_bits(), coat.to_bits(), glow.x.to_bits(), glow.y.to_bits(), glow.z.to_bits(), there.to_bits()]
+}
+
+/// The share of even light that the coat of a non-metal sends back, whatever its colour: the mean over all angles of the
+/// energy table in `tools/reference`, which gives 0.086, 0.045 and 0.021 at the roughnesses 0, 0.53 and 1. A wall that
+/// sends back one hundredth too much makes a white room four hundredths too bright.
+fn coat_of(roughness: f32) -> f32 {
+    let r = std.num.clamp(roughness, 0.0, 1.0)
+    0.086 - 0.086 * r + 0.021 * r * r
+}
+
+/// Adds a shape and gives its number. Rays meet it once `work` has built its tree.
+pub fn Scene.add(mut s: Scene, move x: Shape) -> u64 {
+    if x.problem() is .None { s.own.push((s.shells.len(), x.clone())) }
+    s.add_model(move x, [])
+}
+
+/// The same for a model whose vertices are in the renderer's buffers.
+fn Scene.add_model(mut s: Scene, move x: Shape, sources: [Source]) -> u64 {
+    if x.problem() is .Some(why) {
+        s.say("rays: shape ${s.shells.len()} is left out, because $why")
+        s.shells.push(Shell {})
+        return s.shells.len() - 1
+    }
+    s.shells.push(Shell {})
+    s.rising.push(Rising.new(s.shells.len() - 1, move x, sources, s.ways.trees))
+    s.shells.len() - 1
+}
+
+/// Takes a shape out. Things that show it are gone from the next `place` on.
+pub fn Scene.remove(mut s: Scene, shape: u64) {
+    if shape >= s.shells.len() { return }
+    let x = s.shells[shape]
+    if x.ready { s.job(.Drop { body: Body { first: x.first, solid: x.solid, asks: x.asks } }) }
+    // One that is still on its way may have its places already.
+    for r in s.rising { if r.id == shape && r.has_places() { x = r.shell } }
+    s.nodes.give(x.first_node.to_u64(), x.nodes.to_u64())
+    s.tris.give(x.first.to_u64(), (x.solid + x.asks).to_u64())
+    s.shells[shape] = Shell {}
+    s.rising.retain { r => r.id != shape }
+    s.own.retain { x => x.0 != shape }
+}
+
+/// Works on trees, as much as `budget.build` allows: first on the one of all things, then on shapes in the order they
+/// came.
+pub fn Scene.work(mut s: Scene) { s.work_up_to(s.budget.build) }
+
+/// Finishes everything now, for a first picture that must not wait.
+pub fn Scene.work_all(mut s: Scene) { s.work_up_to(std.u64.MAX) }
+
+priv fn Scene.work_up_to(mut s: Scene, budget: u64) {
+    let left = budget
+    if s.next is .Some(_) {
+        let .Some(b) = std.mem.take(mut s.next) else { return }
+        if b.step(mut left) { s.settle(b.finish()) } else { s.next = .Some(move b) }
+    }
+    let done: u64 = 0
+    while left > 0 && done < s.rising.len() {
+        if !s.rising[done].step(mut left, mut s.nodes, mut s.tris, mut s.sending) { break }
+        let (id, shell) = (s.rising[done].id, s.rising[done].shell)
+        s.shells[id] = shell
+        s.job(.Build { body: Body { first: shell.first, solid: shell.solid, asks: shell.asks } })
+        while s.levels.len() <= id { s.levels.push([]) }
+        s.levels[id] = std.mem.take(mut s.rising[done].levels)
+        s.risen.push(id)
+        done += 1
+    }
+    // All at once, because thousands of small shapes can arrive in one frame.
+    if done > 0 {
+        let ids: Vec<u64> = s.risen[s.risen.len() - done..s.risen.len()].to_vec()
+        let last = ids[done - 1]
+        let still = false
+        let kept: Vec<Rising> = []
+        for r in move std.mem.take(mut s.rising) { if still { kept.push(move r) } else if r.id == last { still = true } }
+        s.rising = move kept
+    }
+}
+
+/// Takes in a tree of things that is finished. Those that came since are not in it.
+priv fn Scene.settle(mut s: Scene, move t: Tree) {
+    for x in mut s.things { x.settled = false }
+    s.leaves = 0
+    // The leaves name places from now on, and those of things that are gone hold nothing.
+    for n in 0..t.nodes() {
+        for side in 0..2u64 {
+            let c = t.words[n * NODE_WORDS + 12 + side]
+            if c == NOBODY || c & LEAF == 0 { continue }
+            let place = s.next_places[t.order[(c & 0x0FFF_FFFF).to_u64()].to_u64()]
+            t.words[n * NODE_WORDS + 12 + side] = LEAF | place
+            // Someone else may have the place by now, or nobody.
+            s.things[place.to_u64()].settled = s.things[place.to_u64()].alive && s.things[place.to_u64()].came <= s.next_began
+            s.leaves += 1
+        }
+    }
+    t.order.clear()
+    // What it cost where things were when it was begun. They have moved on since, and that must count against it.
+    s.large_cost = t.cost()
+    s.large_loose = t.loose()
+    t.refit(s.boxes())
+    s.large = move t
+    s.moved = true
+}
+
+/// The box of each place for its leaf in the large tree. It is empty when nobody has the place, and also when a newcomer has
+/// it: that one can stand anywhere, and would stretch every box above the leaf.
+priv fn Scene.boxes(s: Scene) -> Vec<Box3> { [if x.alive && x.settled { x.box } else { Box3 {} } for x in s.things] }
+
+/// One number for two. The first is mixed before the second comes in, or small numbers would often give the same.
+priv fn stir(a: u64, b: u64) -> u64 { mixed(mixed(a) ^ b) }
+@overflow(wrap)
+priv fn mixed(a: u64) -> u64 {
+    let x = (a + 0x9E37_79B9_7F4A_7C15) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+
+/// Says what is in the scene now, in the place of what was. Things of shapes that are not whole yet are left out until
+/// they are. `eye` decides which ones count when there are too many.
+pub fn Scene.place(mut s: Scene, list: [Placed], eye: math.Vec3 = math.Vec3.ZERO) { s.place_all([Standing { p } for p in list], eye) }
+
+fn Scene.place_all(mut s: Scene, list: [Standing], eye: math.Vec3) {
+    s.frame += 1
+    s.poses.clear()
+    let some: Vec<u32> = []
+    for i in 0..list.len() {
+        let p = list[i].p
+        if p.shape >= s.shells.len() {
+            s.say_once(.WrongShape, "rays: a thing shows shape ${p.shape}, and there are ${s.shells.len()}. Use the number that `add_shape` gave")
+            continue
+        }
+        // Something at no place would be in the way of every ray, and a card refuses it.
+        if !p.rows.all({ x => x.abs() < 1e15 }) {
+            s.say_once(.Nowhere, "rays: a thing with shape ${p.shape} stands nowhere: its rows hold a number that is not finite, or beyond 1e15. It is left out")
+            continue
+        }
+        // One that is flat has no surface to hit, such as a thing that grows from size 0.
+        if s.shells[p.shape].ready && is_there(p.rows) { some.push(i.to_u32()) }
+    }
+    if some.len() > s.most {
+        s.say("rays: the scene has more than ${s.most} things, and rays meet those that look largest")
+        some = s.largest(list, some, eye)
+    }
+    // Those that were there keep their places. What is gone frees its own before a new one takes any, so there are never
+    // more places than things that count.
+    let found: Vec<u32> = [s.find(list[some[k].to_u64()].p, k) for k in 0..some.len()]
+    for i in 0..s.things.len() { if s.things[i].alive && s.things[i].seen != s.frame { s.take_away(i) } }
+    for k in 0..some.len() {
+        let who = list[some[k].to_u64()]
+        if found[k] == NOBODY { found[k] = s.new_place(who.p) }
+        s.put(who, found[k].to_u64())
+    }
+    s.listed = move found
+    s.choose_poses(eye)
+    s.fit_things()
+    s.send_things()
+}
+
+/// Whether rays can hit a thing with these rows: they can be turned round. This is the rule of `gpu.RayThing.is_there`, so that
+/// trees and cards that cast rays themselves leave out the same things.
+fn is_there(m: [f32; 12]) -> bool {
+    let side = [[m[0].to_f64(), m[4].to_f64(), m[8].to_f64()], [m[1].to_f64(), m[5].to_f64(), m[9].to_f64()], [m[2].to_f64(), m[6].to_f64(), m[10].to_f64()]]
+    let long: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 { long[i] = std.f64.sqrt(side[i][0] * side[i][0] + side[i][1] * side[i][1] + side[i][2] * side[i][2]) }
+    let (a, b, c) = (side[0], side[1], side[2])
+    let volume = a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1])
+    long[0] > 1e-12 && long[1] > 1e-12 && long[2] > 1e-12 && volume.abs() > 1e-6 * long[0] * long[1] * long[2]
+}
+
+priv fn Scene.largest(s: Scene, list: [Standing], some: Vec<u32>, eye: math.Vec3) -> Vec<u32> {
+    let sizes: Vec<(f32, u32)> = []
+    for i in some {
+        let p = list[i.to_u64()].p
+        sizes.push((looks(s.shells[p.shape].box.moved(p.rows), eye), i))
+    }
+    sizes.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    sizes.truncate(s.most)
+    [x.1 for x in sizes]
+}
+
+/// How large a box looks from a place.
+priv fn looks(b: Box3, eye: math.Vec3) -> f32 {
+    if b.is_empty() { return 0.0 }
+    b.high.sub(b.low).length() / std.num.max(b.low.add(b.high).scale(0.5).distance(eye), 0.1)
+}
+
+/// The place that a thing had in the last frame, or none. `nth` is where it stands in the list.
+priv fn Scene.find(mut s: Scene, p: Placed, nth: u64) -> u32 {
+    // It most likely stood at the same place in the last list.
+    let at = if nth < s.listed.len() { s.listed[nth] } else { NOBODY }
+    if at == NOBODY || !s.is_free_match(at, p) {
+        at = NOBODY
+        if s.first_alike(p).0 is .Some(first) {
+            // The next of its kind that nobody took. Each frame goes along the chain once, however many are alike.
+            let f = first.to_u64()
+            let k = if s.things[f].looked_in == s.frame { s.things[f].looked } else { first }
+            while k != NOBODY && s.things[k.to_u64()].seen == s.frame { k = s.things[k.to_u64()].after }
+            s.things[f].looked_in = s.frame
+            s.things[f].looked = k
+            at = k
+        }
+    }
+    if at != NOBODY { s.things[at.to_u64()].seen = s.frame }
+    at
+}
+
+/// The first thing with this key and shape, and the number of its chain. Two chains of different things almost never have the
+/// same number, and then the second takes the next one.
+priv fn Scene.first_alike(s: Scene, p: Placed) -> (Option<u32>, u64) {
+    let id = id_of(p)
+    while s.by_id.lookup(id) is .Some(k) {
+        let x = s.things[k.to_u64()]
+        if x.key == p.key && x.shape == p.shape && (p.key != 0 || x.rows == p.rows) { return (.Some(k), id) }
+        id = stir(id, 1)
+    }
+    (.None, id)
+}
+
+/// Whether the thing at a place is this one, and nobody of this frame took it yet. One without a key is the same when it is
+/// about where it was. If it were not, everything behind one that goes would move into the place of the one before, and drag
+/// the boxes of the tree across the world.
+priv fn Scene.is_free_match(s: Scene, at: u32, p: Placed) -> bool {
+    let x = s.things[at.to_u64()]
+    if !(x.alive && x.key == p.key && x.shape == p.shape && x.seen != s.frame) { return false }
+    if p.key != 0 || x.rows == p.rows { return true }
+    let size = x.box.high.sub(x.box.low).length()
+    math.Vec3.new(p.rows[3] - x.rows[3], p.rows[7] - x.rows[7], p.rows[11] - x.rows[11]).length() <= size
+}
+
+/// The number of the chain that a thing belongs to.
+priv fn id_of(p: Placed) -> u64 {
+    if p.key != 0 { return stir(p.key, p.shape) }
+    let h: u64 = 1
+    for x in p.rows { h = mixed(h ^ x.to_bits().to_u64()) }
+    stir(h, p.shape)
+}
+
+/// Puts a thing at the end of the chain of those that are like it.
+priv fn Scene.join_chain(mut s: Scene, at: u64, p: Placed) {
+    let (first, id) = s.first_alike(p)
+    s.things[at].id = id
+    s.things[at].chained = true
+    s.things[at].after = NOBODY
+    s.things[at].before = NOBODY
+    if first is .Some(f) {
+        let last = s.things[f.to_u64()].last_alike
+        s.things[last.to_u64()].after = at.to_u32()
+        s.things[at].before = last
+        s.things[f.to_u64()].last_alike = at.to_u32()
+    } else {
+        s.things[at].last_alike = at.to_u32()
+        let _ = s.by_id.put(id, at.to_u32())
+    }
+}
+
+/// Writes what is new about a thing at its place.
+priv fn Scene.put(mut s: Scene, who: Standing, at: u64) {
+    let p = who.p
+    let shell = s.shells[p.shape]
+    if p.key == 0 && s.things[at].chained != (s.things[at].rows == p.rows) {
+        // While it moves its place names nothing. Once it rests, a list in another order finds it again.
+        if s.things[at].chained {
+            s.leave_chain(s.things[at])
+            s.things[at].chained = false
+        } else { s.join_chain(at, p) }
+    }
+    let x = s.things[at]
+    let new = x.shape != p.shape || x.box.is_empty()
+    if who.joints == 0 && x.bent is .Some(_) {
+        // It is not bent any more, so it is its shape again.
+        s.drop_copy(x)
+        x.bent = .None
+        x.box = Box3 {}
+        x.fresh = true
+    }
+    let same = !new && x.rows == p.rows && x.tint == p.tint
+    x.seen = s.frame
+    let last = p.last ?? (if new { p.rows } else { x.rows })
+    let moving = last != p.rows
+    if !same || moving || x.moving {
+        x.fresh = true
+        x.last = last
+    }
+    x.moving = moving
+    x.shape = p.shape
+    x.key = p.key
+    x.tint = p.tint
+    if new || x.rows != p.rows || who.joints != 0 || x.box.is_empty() {
+        x.rows = p.rows
+        x.box = if who.joints != 0 && !who.reach.is_empty() { who.reach } else { shell.box.moved(p.rows) }
+        s.moved = true
+    }
+    if who.joints != 0 && shell.bends {
+        let b = x.bent ?? Bent { node: NOBODY, tri: NOBODY, nodes: shell.nodes, tris: shell.solid + shell.asks, joints: 0, waited: 1000, body: Body { first: 0, solid: shell.solid, asks: shell.asks } }
+        b.joints = who.joints
+        x.bent = .Some(b)
+    }
+    s.things[at] = x
+}
+
+priv fn Scene.new_place(mut s: Scene, p: Placed) -> u32 {
+    let at = match s.free.try_pop() {
+        .Some(k) => k.to_u64()
+        .None => {
+            s.things.push(Thing {})
+            s.things.len() - 1
+        }
+    }
+    s.things[at] = Thing { alive: true, key: p.key, shape: p.shape, rows: p.rows, came: s.frame }
+    s.join_chain(at, p)
+    s.alive += 1
+    at.to_u32()
+}
+
+/// Takes a thing out of the chain of those that are like it. `x` is what it is now.
+priv fn Scene.leave_chain(mut s: Scene, x: Thing) {
+    if !x.chained { return }
+    if x.after != NOBODY { s.things[x.after.to_u64()].before = x.before }
+    if x.before != NOBODY {
+        s.things[x.before.to_u64()].after = x.after
+        if x.after == NOBODY && s.by_id.lookup(x.id) is .Some(f) { s.things[f.to_u64()].last_alike = x.before }
+        return
+    }
+    if x.after == NOBODY {
+        let _ = s.by_id.remove(x.id)
+        return
+    }
+    // The second is the first now.
+    s.things[x.after.to_u64()].last_alike = x.last_alike
+    let _ = s.by_id.put(x.id, x.after)
+}
+
+/// Frees a bent thing's own copy of its shape.
+priv fn Scene.drop_copy(mut s: Scene, x: Thing) {
+    let .Some(b) = x.bent else { return }
+    if b.node == NOBODY { return }
+    s.job(.Drop { body: b.body })
+    s.nodes.give(b.node.to_u64(), b.nodes.to_u64())
+    s.tris.give(b.tri.to_u64(), b.tris.to_u64())
+}
+
+priv fn Scene.take_away(mut s: Scene, at: u64) {
+    let x = s.things[at]
+    s.drop_copy(x)
+    s.leave_chain(x)
+    // A leaf of the large tree may still name the place, and then it holds nothing.
+    s.things[at] = Thing { fresh: true }
+    s.free.push(at.to_u32())
+    s.alive -= 1
+    s.moved = true
+}
+
+/// Chooses which bent things get their new pose: the ones that look largest, and those that have waited longest.
+priv fn Scene.choose_poses(mut s: Scene, eye: math.Vec3) {
+    let who: Vec<(f32, u32)> = []
+    for i in 0..s.things.len() { if s.things[i].alive && s.things[i].bent is .Some(b) { who.push((looks(s.things[i].box, eye) * b.waited.to_f32(), i.to_u32())) } }
+    if who.is_empty() { return }
+    who.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+    if s.budget.bend == 0 { return }
+    let left = s.budget.bend
+    let any = false
+    for w in who {
+        let at = w.1.to_u64()
+        let .Some(b) = s.things[at].bent else { continue }
+        // The first one always gets its pose, or a very large model would never move.
+        if b.tris.to_u64() > left && any {
+            b.waited += 1
+            s.things[at].bent = .Some(b)
+            continue
+        }
+        any = true
+        left -= std.num.min(left, b.tris.to_u64())
+        let new = b.node == NOBODY
+        if new {
+            b.node = s.nodes.take(b.nodes.to_u64()).to_u32()
+            b.tri = s.tris.take(b.tris.to_u64()).to_u32()
+            b.body.first = b.tri
+            s.things[at].fresh = true
+        }
+        s.job(.Bend { body: b.body, new })
+        b.waited = 1
+        s.things[at].bent = .Some(b)
+        s.poses.push(Pose { shape: s.things[at].shape, bent: b })
+    }
+}
+
+/// Fits the tree of things to where they are now, or makes a new one.
+priv fn Scene.fit_things(mut s: Scene) {
+    if !s.moved { return }
+    if !s.ways.trees {
+        s.moved = false
+        return
+    }
+    let new: Vec<u32> = []
+    let settled_ones: u64 = 0
+    for i in 0..s.things.len() {
+        let x = s.things[i]
+        if x.alive && x.settled { settled_ones += 1 } else if x.alive { new.push(i.to_u32()) }
+    }
+    // Leaves of the large tree that hold nothing any more.
+    let empty = s.leaves - settled_ones
+    if s.alive <= s.few || new.len() * 2 > s.alive {
+        // A new tree of so few is quick, and it is the best one.
+        s.next = .None
+        s.next_places = [i.to_u32() for i in 0..s.things.len() if s.things[i].alive]
+        s.next_began = s.frame
+        s.settle(Tree.over([s.things[i.to_u64()].box for i in s.next_places], 1))
+        new.clear()
+    } else {
+        s.large.refit(s.boxes())
+        let worn = new.len() > 64 + s.alive / 8 || empty > 64 + s.alive / 2 || s.large.cost() > s.large_cost * WORN || s.large.loose() > s.large_loose * WORN
+        if s.next is .None && worn {
+            s.next_places = [i.to_u32() for i in 0..s.things.len() if s.things[i].alive]
+            s.next_began = s.frame
+            s.next = .Some(Builder.new([s.things[i.to_u64()].box for i in s.next_places], 1))
+        }
+    }
+    let small = Tree.over([s.things[i.to_u64()].box for i in new], 1)
+    // Node 0 joins the tree of the settled things and the one of the newcomers.
+    let words: Vec<u32> = Vec.with_capacity((1 + s.large.nodes() + small.nodes()) * NODE_WORDS)
+    for _ in 0..NODE_WORDS { words.push(0) }
+    let settled = box_of(s.large.words, 0, 0).join(box_of(s.large.words, 0, 1))
+    set_child(mut words, 0, 0, settled, if settled.is_empty() { NOBODY } else { 1 })
+    set_child(mut words, 0, 1, box_of(small.words, 0, 0).join(box_of(small.words, 0, 1)), if new.is_empty() { NOBODY } else { 1 + s.large.nodes().to_u32() })
+    for i in 0..s.large.words.len() {
+        let x = s.large.words[i]
+        if i % NODE_WORDS == 12 || i % NODE_WORDS == 13 {
+            // Where everything has left there is nothing to look for. `large` keeps the branch, for whoever takes those places.
+            if box_of(s.large.words, i / NODE_WORDS, i % NODE_WORDS - 12).is_empty() { x = NOBODY } else if x & LEAF == 0 { x += 1 }
+        }
+        words.push(x)
+    }
+    let first = 1 + s.large.nodes().to_u32()
+    for i in 0..small.words.len() {
+        let x = small.words[i]
+        if (i % NODE_WORDS == 12 || i % NODE_WORDS == 13) && x != NOBODY { x = if x & LEAF != 0 { LEAF | new[small.order[(x & 0x0FFF_FFFF).to_u64()].to_u64()] } else { x + first } }
+        words.push(x)
+    }
+    s.sending.push(Sending { to: .Nodes, row: 0, words })
+    s.moved = false
+}
+
+/// The inverse of three rows that turn, stretch and move.
+fn inverse(m: [f32; 12]) -> [f32; 12] {
+    // In 64 bits, because the product of three sides leaves the range of 32 long before a thing is too large.
+    let v: [f64; 12] = [0.0; 12]
+    for i in 0..12u64 { v[i] = m[i].to_f64() }
+    // Row `r` of the inverse is the cross product of the two other columns over the determinant.
+    let cross: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for r in 0..3u64 {
+        let (b, c) = ((r + 1) % 3, (r + 2) % 3)
+        cross[r] = [v[4 + b] * v[8 + c] - v[8 + b] * v[4 + c], v[8 + b] * v[c] - v[b] * v[8 + c], v[b] * v[4 + c] - v[4 + b] * v[c]]
+    }
+    let det = v[0] * cross[0][0] + v[4] * cross[0][1] + v[8] * cross[0][2]
+    let k = if det.abs() > 1e-60 { 1.0 / det } else { 0.0 }
+    let out: [f32; 12] = [0.0; 12]
+    for r in 0..3u64 {
+        let x = cross[r]
+        for c in 0..3u64 { out[r * 4 + c] = (x[c] * k).to_f32() }
+        out[r * 4 + 3] = (-(x[0] * v[3] + x[1] * v[7] + x[2] * v[11]) * k).to_f32()
+    }
+    out
+}
+
+/// How much longer a matrix makes the longest axis.
+priv fn stretch(m: [f32; 12]) -> f32 {
+    let most: f32 = 0.0
+    for c in 0..3u64 { most = std.num.max(most, m[c] * m[c] + m[c + 4] * m[c + 4] + m[c + 8] * m[c + 8]) }
+    std.f32.sqrt(most)
+}
+
+/// Sends the rows of things that changed, neighbours together.
+priv fn Scene.send_things(mut s: Scene) {
+    let slack: f32 = 0.0
+    let any = false
+    let words: Vec<u32> = []
+    let first: u64 = 0
+    for i in 0..s.things.len() {
+        let x = s.things[i]
+        if x.alive && s.shells[x.shape].slack > 0.0 { slack = std.num.max(slack, s.shells[x.shape].slack * stretch(x.rows)) }
+        if !x.fresh {
+            if !words.is_empty() { s.sending.push(Sending { to: .Facts, row: THINGS_AT + first * THING_ROWS, words: std.mem.take(mut words) }) }
+            continue
+        }
+        if words.is_empty() { first = i }
+        any = true
+        s.things[i].fresh = false
+        s.write_thing(x, mut words)
+    }
+    if !words.is_empty() { s.sending.push(Sending { to: .Facts, row: THINGS_AT + first * THING_ROWS, words }) }
+    // The shader reads nothing outside these: things, nodes and triangles.
+    let sizes = [s.things.len().to_u32(), s.nodes.used.to_u32(), s.tris.used.to_u32()]
+    if any || s.frame == 1 || sizes != s.told {
+        s.told = sizes
+        // The next row is about the pictures, and `room.blood` writes it.
+        let head: Vec<u32> = Vec.filled(4, 0)
+        head[0] = s.things.len().to_u32()
+        head[1] = slack.to_bits()
+        head[2] = sizes[1]
+        head[3] = sizes[2]
+        s.sending.push(Sending { to: .Facts, row: 0, words: head })
+    }
+}
+
+/// `Thing` in `rays.slangh`.
+priv fn Scene.write_thing(s: Scene, x: Thing, mut out: Vec<u32>) {
+    for v in inverse(x.rows) { out.push(v.to_bits()) }
+    for v in x.rows { out.push(v.to_bits()) }
+    for v in x.last { out.push(v.to_bits()) }
+    for v in x.tint { out.push(v.to_bits()) }
+    let shell = if x.alive { s.shells[x.shape] } else { Shell {} }
+    let (node, tri) = if x.bent is .Some(b) && b.node != NOBODY { (b.node, b.tri) } else { (shell.first_node, shell.first) }
+    for v in [node, tri, shell.solid, shell.mask, (x.key & 0xFFFF_FFFF).to_u32(), (x.key >> 32).to_u32(), x.shape.to_u32(), 0] { out.push(v) }
+}
+
+/// Nodes of one level in one piece of work.
+const PIECE: u32 = 64
+
+/// The work of `refit.slang` for this frame's poses: eight words a piece, and for each level the first piece and how many.
+/// No node of a level is the child of another, so a level can be done at once.
+fn Scene.pieces(s: Scene) -> (Vec<u32>, Vec<(u32, u32)>) {
+    // Level by level, the pieces of all things together.
+    let words: Vec<u32> = []
+    let runs: Vec<(u32, u32)> = []
+    let deepest: u64 = 0
+    for x in s.poses { deepest = std.num.max(deepest, s.levels[x.shape].len()) }
+    for back in 0..deepest {
+        // Trees of different depth end together, at their roots.
+        let level = deepest - 1 - back
+        let first = (words.len() / 8).to_u32()
+        for x in s.poses {
+            let l = s.levels[x.shape]
+            if level + 1 >= l.len() { continue }
+            let k = l.len() - 2 - level
+            let shell = s.shells[x.shape]
+            let at = l[k]
+            while at < l[k + 1] {
+                let count = std.num.min(l[k + 1] - at, PIECE)
+                for v in [shell.first_node, x.bent.node, at, count, minus(x.bent.tri, shell.first), 0, 0, 0] { words.push(v) }
+                at += count
+            }
+        }
+        let count = (words.len() / 8).to_u32() - first
+        if count > 0 { runs.push((first, count)) }
+    }
+    (words, runs)
+}
+
+@overflow(wrap)
+priv fn minus(a: u32, b: u32) -> u32 { a - b }

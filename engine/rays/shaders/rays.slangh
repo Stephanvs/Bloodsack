@@ -1,0 +1,462 @@
+// Rays through the scene, for compute shaders. `rays.Rays.room()` gives what it reads.
+//
+//     #define RAYS_TEXTURES 1      // the first of its two sampled slots
+//     #define RAYS_BUFFERS 3       // the first of its three buffer slots
+//     #include "../../rays/shaders/rays.slangh"
+//
+// Buffers that a shader only reads are counted behind its sampled textures. So `RAYS_BUFFERS` is the number of all sampled
+// textures of the pass, the two for rays among them, and of its own buffers that stand before these three.
+//
+//     Ray r = ray(leave(at, flat_normal, distance), way);
+//     Hit h = trace_closest(r);
+//     if (met(h)) color = surface_at(r, h).base;
+//
+// Who answers is not said here. Trees do on any card, and hardware does where `RAYS_HARDWARE` is defined. Both give the
+// same things and triangles the same numbers, so a pass never asks. `CONTRACT.md` has the layout of the buffers.
+#ifndef RAYS_SLANGH
+#define RAYS_SLANGH
+#include "surface.slangh"
+
+#ifndef RAYS_TEXTURES
+#error "rays.slangh: define RAYS_TEXTURES before the include. It is the first of two sampled slots, for room.colors and room.numbers"
+#endif
+#ifndef RAYS_BUFFERS
+#error "rays.slangh: define RAYS_BUFFERS before the include. It is the first of three buffer slots, for room.scene, room.corners and room.facts, and buffers are counted behind all sampled textures"
+#endif
+
+static const uint RAYS_NOBODY = 0xFFFFFFFF;
+// What a ray can meet. A cut-out is solid where its picture is.
+static const uint SOLID = 1, GLASS = 2;
+
+struct Ray
+{
+    float3 from_;
+    float3 way;
+    float far;       // where it ends, in lengths of `way`
+    uint meets;      // SOLID, GLASS or both
+    float wide;      // how wide it is where it starts, in metres, and how much wider it gets with each metre. This picks
+    float spread;    // the mip of pictures. 0 and 0 take the sharpest one
+    uint asks;       // how many cut-outs and panes it may ask before it gives up
+    uint steps;      // how far a walk through trees may go before it gives up, at most 4,096. `rays.tiles` says what is safe
+};
+
+struct Hit
+{
+    float far;       // how far along `way`
+    uint thing;      // its place in the list of things, or RAYS_NOBODY
+    uint tri;        // its triangle, among those of all shapes
+    float2 share;    // the weights of the second and the third corner
+    bool back;       // the ray met the back of the triangle
+    uint lost;       // 0, or why it gave up: 1 after `steps`, 2 because a tree is broken, 3 after `asks`. Then it may be wrong
+};
+
+// What is where a ray met something. Light is linear.
+struct Found
+{
+    float3 at;
+    float3 normal;       // smooth, and bent by the normal map. It faces the ray, like the next one
+    float3 flat_normal;  // of the triangle itself. Rays that leave start on its side
+    float2 uv;
+    float3 base;
+    float alpha;
+    float metallic;
+    float roughness;
+    float3 glow;         // as `Material.glow` says: 1 is as bright as white paper. For light, multiply by `glow_shown(frame) / frame.expose.x`
+    uint surface;        // its number
+    uint kind;           // 0 solid, 1 cut out, 2 glass
+    bool unlit;          // shows its colour whatever the light
+};
+
+// A surface without its pictures: their mean is in it.
+struct Plain
+{
+    float3 at;
+    float3 flat_normal;
+    float3 color;        // what it sends back of light that is spread evenly, with the coat of a non-metal
+    float3 glow;
+    float there;         // the share of a cut-out that is solid
+};
+
+#include "slots.slangh"
+// One more step, so that the numbers are put in before `register(t##n)` is.
+#define RAYS_SAMPLED(T, name, n) COMPUTE_SAMPLED(T, name, n)
+#define RAYS_READ(T, name, n) COMPUTE_READ(T, name, n)
+
+RAYS_SAMPLED(Sampler2DArray<float4>, rays_colors, RAYS_T0);
+RAYS_SAMPLED(Sampler2DArray<float4>, rays_numbers, RAYS_T1);
+#ifdef RAYS_HARDWARE
+RAYS_READ(RaytracingAccelerationStructure, rays_scene, RAYS_B0);
+#else
+struct RaysNode { float4 a; float4 b; float4 z; uint4 kids; };
+RAYS_READ(StructuredBuffer<RaysNode>, rays_scene, RAYS_B0);
+#endif
+// Three rows a triangle. The words are its surface and where the renderer keeps its vertices.
+RAYS_READ(StructuredBuffer<float4>, rays_corners, RAYS_B1);
+// The scene, things, surfaces and how triangles look, in rows of four words.
+RAYS_READ(StructuredBuffer<uint4>, rays_facts, RAYS_B2);
+
+// `scene.blood` has the same numbers.
+static const uint RAYS_THING_ROWS = 12, RAYS_THINGS_AT = 4, RAYS_SURFACE_ROWS = 8, RAYS_SURFACES_AT = 98308, RAYS_DRESS_ROWS = 4, RAYS_DRESS_AT = 163844, RAYS_MOST_SURFACES = 8192;
+
+float4 rays_row(uint row) { return asfloat(rays_facts[row]); }
+
+// How many places the list of things has. Some may be free.
+uint rays_things() { return rays_facts[0].x; }
+
+// The most that a drawn surface can be from the triangles that stand for it, over all things.
+float rays_slack() { return asfloat(rays_facts[0].y); }
+
+// Where a ray may start on a drawn surface without meeting it. `n` is the surface's own normal on the side the ray leaves
+// from, without bumps, and `distance` is metres from the eye.
+float3 leave(float3 at, float3 n, float distance) { return at + n * (0.002 + 0.0005 * distance + rays_slack()); }
+
+// A ray that meets what is solid within a kilometre.
+Ray ray(float3 from_, float3 way)
+{
+    Ray r;
+    r.from_ = from_;
+    r.way = way;
+    r.far = 1000;
+    r.meets = SOLID;
+    r.wide = 0;
+    r.spread = 0;
+    r.asks = 256;
+    r.steps = 1024;
+    return r;
+}
+
+// A ray that ends just before a place, to ask whether anything is in between.
+Ray ray_to(float3 from_, float3 to)
+{
+    Ray r = ray(from_, to - from_);
+    r.far = 0.999;
+    return r;
+}
+
+bool met(Hit h) { return h.thing != RAYS_NOBODY; }
+
+// The pixel of a thread in a piece of a picture, or false when the thread is outside. `tile` is `Tile.words()` of
+// `rays.tiles`, which cuts a picture so that no dispatch can hold the card for long.
+bool rays_pixel(uint4 tile, uint2 id, out uint2 pixel)
+{
+    pixel = tile.xy + id;
+    return id.x < (tile.z & 0xFFFF) && id.y < tile.z >> 16;
+}
+
+// How many steps each ray of a piece may do. Give it to `Ray.steps`.
+uint rays_steps(uint4 tile) { return tile.w; }
+
+float3 rays_place(uint row, float3 p) { float4 q = float4(p, 1); return float3(dot(rays_row(row), q), dot(rays_row(row + 1), q), dot(rays_row(row + 2), q)); }
+float3 rays_turn(uint row, float3 v) { return float3(dot(rays_row(row).xyz, v), dot(rays_row(row + 1).xyz, v), dot(rays_row(row + 2).xyz, v)); }
+// A normal turns with the inverse, the other way round.
+float3 rays_turn_normal(uint row, float3 n) { return rays_row(row).xyz * n.x + rays_row(row + 1).xyz * n.y + rays_row(row + 2).xyz * n.z; }
+
+uint rays_thing_row(uint thing) { return RAYS_THINGS_AT + thing * RAYS_THING_ROWS; }
+uint rays_surface_row(uint tri) { return RAYS_SURFACES_AT + min(asuint(rays_corners[tri * 3].w), RAYS_MOST_SURFACES - 1) * RAYS_SURFACE_ROWS; }
+
+float2 rays_uv(uint tri, float2 share)
+{
+    float4 a = rays_row(RAYS_DRESS_AT + tri * RAYS_DRESS_ROWS);
+    float2 c = rays_row(RAYS_DRESS_AT + tri * RAYS_DRESS_ROWS + 1).xy;
+    return a.xy * (1 - share.x - share.y) + a.zw * share.x + c * share.y;
+}
+
+// The mip in which a texel is as large as the ray where it meets the triangle. The ray is a cone: Akenine-Moller and
+// others, "Improved Shader and Texture Level of Detail Using Ray Cones", 2021.
+float rays_mip(Ray r, uint thing, uint tri, float far, float2 scale)
+{
+    float wide = r.wide + r.spread * far * length(r.way);
+    if (wide <= 0) return 0;
+    uint row = rays_thing_row(thing);
+    float3 a = rays_turn(row + 3, rays_corners[tri * 3 + 1].xyz - rays_corners[tri * 3].xyz);
+    float3 b = rays_turn(row + 3, rays_corners[tri * 3 + 2].xyz - rays_corners[tri * 3].xyz);
+    float4 u = rays_row(RAYS_DRESS_AT + tri * RAYS_DRESS_ROWS);
+    float2 p = (u.zw - u.xy) * scale, q = (rays_row(RAYS_DRESS_AT + tri * RAYS_DRESS_ROWS + 1).xy - u.xy) * scale;
+    float3 n = cross(a, b);
+    float size = length(n);
+    if (size <= 0) return 0;
+    // All pictures have one size: pixels along a side, and the smallest mip.
+    float2 pictures = rays_row(1).xy;
+    float texels = abs(p.x * q.y - p.y * q.x) * pictures.x * pictures.x;
+    float facing = max(abs(dot(n / size, normalize(r.way))), 0.05);
+    return clamp(0.5 * log2(max(texels / size, 1e-12)) + log2(wide / facing), 0, pictures.y);
+}
+
+// Whether a ray stops at a triangle that must be asked: a cut-out or glass. Hardware calls it for each candidate too.
+bool rays_counts(Ray r, uint thing, uint tri, float2 share, float far)
+{
+    uint row = rays_surface_row(tri);
+    float4 more = rays_row(row + 5);
+    uint kind = asuint(more.y);
+    if (kind == 2) return (r.meets & GLASS) != 0;
+    if ((r.meets & SOLID) == 0) return false;
+    if (kind != 1) return true;
+    float there = rays_row(row).a * rays_row(rays_thing_row(thing) + 9).a;
+    uint layer = rays_facts[row + 3].x;
+    if (layer != RAYS_NOBODY) {
+        float4 place = rays_row(row + 4);
+        there *= rays_colors.SampleLevel(float3(rays_uv(tri, share) * place.xy + place.zw, layer), rays_mip(r, thing, tri, far, place.xy)).a;
+    }
+    return there >= more.x;
+}
+
+// No ray may run for long, whoever answers: Windows resets the graphics card when a shader runs for two seconds, and that
+// takes every other program with it. These are the most that a pass can ask for in `Ray.steps` and `Ray.asks`. Steps are nodes,
+// triangles and things together. Tests hold 4,096 at eight times what a dense scene needs. `walk.blood` has the same numbers.
+static const uint RAYS_MOST_STEPS = 4096, RAYS_MOST_ASKS = 1024;
+
+// Whether a ray goes from a place in a direction. One from nowhere, or without a direction, would be inside every box. The
+// comparisons are false for what is no number.
+bool rays_sound(Ray r) { return dot(r.way, r.way) > 0 && dot(r.way, r.way) < 1e30 && dot(r.from_, r.from_) < 1e30 && r.far > 0; }
+
+Hit rays_nothing(Ray r)
+{
+    Hit h;
+    h.far = r.far;
+    h.thing = RAYS_NOBODY;
+    h.tri = RAYS_NOBODY;
+    h.share = 0;
+    h.back = false;
+    h.lost = 0;
+    return h;
+}
+
+#ifdef RAYS_HARDWARE
+Hit rays_walk(Ray r, bool any_)
+{
+    Hit h = rays_nothing(r);
+    if (!rays_sound(r)) return h;
+    RayDesc d;
+    d.Origin = r.from_;
+    d.Direction = r.way;
+    d.TMin = 0;
+    d.TMax = r.far;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(rays_scene, any_ ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, r.meets, d);
+    // Each turn is a cut-out or a pane that has to be asked. What is solid never comes here.
+    uint asked = 0, asks = min(r.asks, RAYS_MOST_ASKS);
+    [loop] while (q.Proceed()) {
+        if (asked++ == asks) { h.lost = 3; q.Abort(); break; }
+        if (q.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        uint thing = q.CandidateInstanceID();
+        uint4 ids = rays_facts[rays_thing_row(thing) + 10];
+        uint tri = ids.y + (q.CandidateGeometryIndex() == 1 ? ids.z : 0) + q.CandidatePrimitiveIndex();
+        if (rays_counts(r, thing, tri, q.CandidateTriangleBarycentrics(), q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+    }
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return h;
+    h.thing = q.CommittedInstanceID();
+    uint4 ids = rays_facts[rays_thing_row(h.thing) + 10];
+    h.tri = ids.y + (q.CommittedGeometryIndex() == 1 ? ids.z : 0) + q.CommittedPrimitiveIndex();
+    h.far = q.CommittedRayT();
+    h.share = q.CommittedTriangleBarycentrics();
+    h.back = !q.CommittedTriangleFrontFace();
+    return h;
+}
+#else
+static const uint RAYS_LEAF = 0x80000000, RAYS_OUT = 0xFFFFFFFE;
+
+float3 rays_over(float3 d) { return 1 / float3(abs(d.x) > 1e-12 ? d.x : 1e-12, abs(d.y) > 1e-12 ? d.y : 1e-12, abs(d.z) > 1e-12 ? d.z : 1e-12); }
+
+static const uint RAYS_STACK = 48;
+static const float RAYS_WIDER = 1.0000005, RAYS_EDGE = 0.000004;
+
+// A child always stands behind its parent. A node that says otherwise could lead a ray in a circle, so the ray gives up.
+bool rays_astray(uint kid, uint node) { return (kid & RAYS_LEAF) == 0 && kid <= node; }
+
+// Walks the tree of things and the tree of each shape with one stack. A ray turns into a shape's own space on the way in,
+// and `far` means the same there. The outer loop opens nodes, and the inner one works through what is no node. Both count the
+// same steps, so together they end at the limit, whatever a tree says.
+Hit rays_walk(Ray r, bool any_)
+{
+    uint stack[RAYS_STACK];
+    stack[0] = RAYS_NOBODY;
+    uint top = 0;
+    Hit h = rays_nothing(r);
+    if (!rays_sound(r)) return h;
+    // How many things, nodes and triangles there are. Nothing outside the buffers is ever read, whatever a tree says.
+    uint4 head = rays_facts[0];
+    float3 o = r.from_, d = r.way, over = rays_over(r.way);
+    uint inside = RAYS_NOBODY, asks_from = 0, next = 0, asked = 0, step = 0;
+    uint steps = min(r.steps, RAYS_MOST_STEPS), asks = min(r.asks, RAYS_MOST_ASKS);
+    [loop] while (step < steps) {
+        step++;
+        if (next >= head.z) { h.lost = 2; return h; }
+        RaysNode n = rays_scene[next];
+        float4 xy = (n.a - o.xxyy) * over.xxyy, uv = (n.b - o.xxyy) * over.xxyy;
+        float4 z = (n.z - o.z) * over.z;
+        float near0 = max(max(min(xy.x, xy.y), min(xy.z, xy.w)), max(min(z.x, z.y), 0));
+        float far0 = min(min(max(xy.x, xy.y), max(xy.z, xy.w)), min(max(z.x, z.y), h.far));
+        float near1 = max(max(min(uv.x, uv.y), min(uv.z, uv.w)), max(min(z.z, z.w), 0));
+        float far1 = min(min(max(uv.x, uv.y), max(uv.z, uv.w)), min(max(z.z, z.w), h.far));
+        // A flat box is as thick as one number, and both sides were rounded: Ize, "Robust BVH Ray Traversal", 2013. An empty box
+        // has its low side above its high one.
+        bool first = near0 <= far0 * RAYS_WIDER && n.a.x <= n.a.y && n.kids.x != RAYS_NOBODY;
+        bool second = near1 <= far1 * RAYS_WIDER && n.b.x <= n.b.y && n.kids.y != RAYS_NOBODY;
+        if ((first && rays_astray(n.kids.x, next)) || (second && rays_astray(n.kids.y, next))) { h.lost = 2; return h; }
+        next = RAYS_NOBODY;
+        if (first && second) {
+            if (top == RAYS_STACK) { h.lost = 2; return h; }
+            bool swapped = near1 < near0;
+            next = swapped ? n.kids.y : n.kids.x;
+            stack[top++] = swapped ? n.kids.x : n.kids.y;
+        } else if (first) next = n.kids.x;
+        else if (second) next = n.kids.y;
+        // Leaves, things, and the marks for nothing and for the way out all have the highest bit.
+        [loop] while ((next & RAYS_LEAF) != 0 && step < steps) {
+            step++;
+            if (next == RAYS_NOBODY) {
+                if (top == 0) return h;
+                next = stack[--top];
+                if (next == RAYS_OUT) {
+                    o = r.from_;
+                    d = r.way;
+                    over = rays_over(d);
+                    inside = RAYS_NOBODY;
+                    next = RAYS_NOBODY;
+                }
+                continue;
+            }
+            uint start = next & 0x0FFFFFFF, count = ((next >> 28) & 7) + 1;
+            next = RAYS_NOBODY;
+            if (inside == RAYS_NOBODY) {
+                if (start >= head.x) { h.lost = 2; return h; }
+                uint row = rays_thing_row(start);
+                uint4 ids = rays_facts[row + 10];
+                if ((ids.w & r.meets) == 0) continue;
+                if (top == RAYS_STACK) { h.lost = 2; return h; }
+                stack[top++] = RAYS_OUT;
+                inside = start;
+                asks_from = ids.y + ids.z;
+                o = rays_place(row, r.from_);
+                d = rays_turn(row, r.way);
+                over = rays_over(d);
+                next = ids.x;
+                continue;
+            }
+            if (start + count > head.w) { h.lost = 2; return h; }
+            if (step + count > steps) { h.lost = 1; return h; }
+            step += count;
+            [loop] for (uint i = start; i < start + count; i++) {
+                float3 at = rays_corners[i * 3].xyz;
+                float3 a = rays_corners[i * 3 + 1].xyz - at, b = rays_corners[i * 3 + 2].xyz - at;
+                float3 p = cross(d, b);
+                float det = dot(a, p);
+                float3 s = o - at;
+                float3 q = cross(s, a);
+                float3 w = float3(dot(s, p), dot(d, q), dot(b, q)) / det;
+                if (!(abs(det) > 1e-20 && w.x >= -RAYS_EDGE && w.y >= -RAYS_EDGE && w.x + w.y <= 1 + RAYS_EDGE && w.z > 0 && w.z < h.far)) continue;
+                bool stops = (r.meets & SOLID) != 0;
+                if (i >= asks_from) {
+                    if (asked++ == asks) { h.lost = 3; return h; }
+                    stops = rays_counts(r, inside, i, w.xy, w.z);
+                }
+                if (stops) {
+                    h.far = w.z;
+                    h.tri = i;
+                    h.thing = inside;
+                    h.share = w.xy;
+                    h.back = det < 0;
+                    if (any_) return h;
+                }
+            }
+        }
+    }
+    h.lost = 1;
+    return h;
+}
+#endif
+
+#ifdef RAYS_LOST
+// Counts the rays that gave up, so that `rays.Rays.problems()` can tell. A pass that wants to be watched defines `RAYS_LOST`
+// as a slot of its writable resources, and binds `room.lost` there.
+#define RAYS_WRITE(T, name, n) COMPUTE_WRITE(T, name, n)
+RAYS_WRITE(RWStructuredBuffer<uint>, rays_lost, RAYS_LOST);
+Hit rays_watched(Hit h) { if (h.lost != 0) InterlockedAdd(rays_lost[h.lost - 1], 1); return h; }
+#else
+Hit rays_watched(Hit h) { return h; }
+#endif
+
+// The nearest thing on a ray.
+Hit trace_closest(Ray r) { return rays_watched(rays_walk(r, false)); }
+
+// Whether anything is on a ray. Faster than the nearest one, for shadows.
+bool trace_any(Ray r) { return met(rays_watched(rays_walk(r, true))); }
+
+// The side of a triangle that the ray met, in the world.
+float3 rays_flat_normal(Ray r, Hit h)
+{
+    float3 at = rays_corners[h.tri * 3].xyz;
+    float3 n = cross(rays_corners[h.tri * 3 + 1].xyz - at, rays_corners[h.tri * 3 + 2].xyz - at);
+    n = normalize(rays_turn_normal(rays_thing_row(h.thing), n));
+    return dot(n, r.way) > 0 ? -n : n;
+}
+
+float3 rays_at(Hit h)
+{
+    float3 a = rays_corners[h.tri * 3].xyz;
+    float3 p = a + (rays_corners[h.tri * 3 + 1].xyz - a) * h.share.x + (rays_corners[h.tri * 3 + 2].xyz - a) * h.share.y;
+    return rays_place(rays_thing_row(h.thing) + 3, p);
+}
+
+float2 rays_half(uint w) { return max(float2(int2(w << 16, w) >> 16) / 32767.0, -1); }
+
+// Everything about the surface that a ray met. Call it only when `met(h)`.
+Found surface_at(Ray r, Hit h)
+{
+    uint thing = rays_thing_row(h.thing), row = rays_surface_row(h.tri), dress = RAYS_DRESS_AT + h.tri * RAYS_DRESS_ROWS;
+    float3 share = float3(1 - h.share.x - h.share.y, h.share);
+    float4 base = rays_row(row), glow = rays_row(row + 1), numbers = rays_row(row + 2), place = rays_row(row + 4);
+    uint4 layers = rays_facts[row + 3], more = rays_facts[row + 5];
+    uint4 b = rays_facts[dress + 1], c = rays_facts[dress + 2], d = rays_facts[dress + 3];
+    Found f;
+    f.at = rays_at(h);
+    f.flat_normal = rays_flat_normal(r, h);
+    f.uv = rays_uv(h.tri, h.share) * place.xy + place.zw;
+    float mip = rays_mip(r, h.thing, h.tri, h.far, place.xy);
+    base *= rays_row(thing + 9);
+    if (layers.x != RAYS_NOBODY) base *= rays_colors.SampleLevel(float3(f.uv, layers.x), mip);
+    if (layers.y != RAYS_NOBODY) glow.rgb *= rays_colors.SampleLevel(float3(f.uv, layers.y), mip).rgb;
+    if (layers.z != RAYS_NOBODY) numbers.xy *= rays_numbers.SampleLevel(float3(f.uv, layers.z), mip).bg;
+    f.base = saturate(base.rgb);
+    f.alpha = base.a;
+    f.glow = glow.rgb * glow.a;
+    f.metallic = saturate(numbers.x);
+    f.roughness = numbers.y;
+    f.surface = asuint(rays_corners[h.tri * 3].w);
+    f.kind = more.y;
+    f.unlit = (more.z & 1) != 0;
+    float3 n = unfold(rays_half(b.z)) * share.x + unfold(rays_half(b.w)) * share.y + unfold(rays_half(c.x)) * share.z;
+    n = normalize(rays_turn_normal(thing, n)) * (h.back ? -1 : 1);
+    if (layers.w != RAYS_NOBODY) {
+        float4 t0 = float4(rays_half(c.y), rays_half(c.z)), t1 = float4(rays_half(c.w), rays_half(d.x)), t2 = float4(rays_half(d.y), rays_half(d.z));
+        float3 t = rays_turn(thing + 3, t0.xyz * share.x + t1.xyz * share.y + t2.xyz * share.z);
+        t -= n * dot(n, t);
+        if (dot(t, t) > 1e-8) {
+            float3 bump = rays_numbers.SampleLevel(float3(f.uv, layers.w), mip).rgb * 2 - 1;
+            // The renderer does the same with bumps that are smaller than what a pixel sees.
+            f.roughness = widened(f.roughness, bump, numbers.z);
+            bump.xy *= numbers.z;
+            t = normalize(t);
+            n = normalize(t * bump.x + cross(n, t) * (t0.w < 0 ? -1 : 1) * (h.back ? -1 : 1) * bump.y + n * bump.z);
+        }
+    }
+    // A normal can turn away from the eye that sees it.
+    float3 view = -normalize(r.way);
+    f.normal = normalize(n + view * max(0, 0.001 - dot(n, view)));
+    return f;
+}
+
+// What a surface sends back of light that is spread wide. It reads no picture, so it is quick.
+Plain plain_at(Ray r, Hit h)
+{
+    uint row = rays_surface_row(h.tri);
+    float4 color = rays_row(row + 6), glow = rays_row(row + 7);
+    Plain p;
+    p.at = r.from_ + r.way * h.far;
+    p.flat_normal = rays_flat_normal(r, h);
+    p.color = saturate(color.rgb * rays_row(rays_thing_row(h.thing) + 9).rgb) * (1 - color.a) + color.a;
+    p.glow = glow.rgb;
+    p.there = glow.a;
+    return p;
+}
+#endif

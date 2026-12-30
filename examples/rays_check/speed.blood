@@ -1,0 +1,126 @@
+/// How fast rays are, and what the worst scene can cost.
+namespace rays_check
+
+/// A knot of `count` triangles that are nearly as large as the whole of it. No model is like that: a ray has to ask
+/// thousands of them.
+pub fn knot(count: u64) -> rays.Shape {
+    let s: u32 = 2463534242
+    let next: Vec<f32> = Vec.with_capacity(count * 9)
+    for _ in 0..count * 9 {
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+        next.push((s >> 8).to_f32() / 16777216.0 - 0.5)
+    }
+    rays.Shape { corners: [math.Vec3.new(next[i * 3], next[i * 3 + 1], next[i * 3 + 2]).scale(6.0) for i in 0..count * 3] }
+}
+
+/// The steps that rays of the first kind take on average, walked on the CPU over what the card has: a ray for every
+/// eighth pixel each way. Also how many of them give up, from 0 to 1.
+priv fn steps_of(g: gpu.Gpu, limit: u32) -> (f32, f32) needs { gpu.Driver, rays.Rays } fails { gpu.Error } {
+    let room = rays.Rays.room()?
+    let w = rays.Words { nodes: g.read_u32(room.scene, 0, room.scene.bytes / 4)?, corners: g.read_u32(room.corners, 0, room.corners.bytes / 4)?, facts: g.read_u32(room.facts, 0, room.facts.bytes / 4)? }
+    let eye = math.Vec3.new(3.6, 2.6, 6.2)
+    let ahead = math.Vec3.new(-0.2, 0.9, 0.0).sub(eye).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(ahead)
+    let (steps, lost, count): (u64, u64, u64) = (0, 0, 0)
+    for y in 0..90u32 { for x in 0..160u32 {
+        let way = ahead.add(right.scale((x.to_f32() / 80.0 - 1.0) * 1.03)).add(up.scale((1.0 - y.to_f32() / 45.0) * 0.58)).normalize_or_zero()
+        let h = w.walk(rays.Ray { from_: eye, way, steps: limit })
+        steps += h.steps.to_u64()
+        if h.lost != 0 { lost += 1 }
+        count += 1
+    } }
+    (steps.to_f32() / count.to_f32(), lost.to_f32() / count.to_f32())
+}
+
+/// Milliseconds of the pass that casts the rays: frames with 65 of it against frames with one. Other programs that use the
+/// card can only add time, so the fastest of twelve of each counts.
+priv fn look_ms(mut r: render.Renderer, mut g: gpu.Gpu, s: sack.Scene, t: gpu.Texture) -> f32 needs { gpu.Driver, render.Passes, Rig } fails { gpu.Error } {
+    let (one, many) = (std.u64.MAX, std.u64.MAX)
+    for _ in 0..12 {
+        one = std.num.min(one, frame_ns(mut r, mut g, s, t, 1)?)
+        many = std.num.min(many, frame_ns(mut r, mut g, s, t, 65)?)
+    }
+    Rig.times(1)
+    ((many - std.num.min(one, many)).to_f64() / 64e6).to_f32()
+}
+
+priv fn frame_ns(mut r: render.Renderer, mut g: gpu.Gpu, s: sack.Scene, t: gpu.Texture, times: u32) -> u64 needs { gpu.Driver, render.Passes, Rig } fails { gpu.Error } {
+    Rig.times(times)
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, s, t)
+    let start = g.now_ns()
+    let sent = try c.submit_and_wait(g)
+    let took = g.now_ns() - start
+    drawn?
+    sent?
+    took
+}
+
+/// Rays through the yard, with more and more crates over it.
+pub fn speed(args: Vec<str>) -> str needs { platform.Native, render.Passes, rays.Rays, Rig } fails { gpu.Error } {
+    let (p, g) = start(backend_of(word(args, 1)))?
+    defer platform.stop(move p)
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let done = try {
+        furnish(mut g, mut r)?
+        let (width, height) = (number(word(args, 2), 1280.0).to_u32(), number(word(args, 3), 720.0).to_u32())
+        let t = target(mut g, width, height)?
+        let out = "$width by $height. Millions of rays a second, and milliseconds\ncrates | steps | first | first and surface | shadow | bounce\n"
+        for crowd in [0u64, 80, 2000, 8000] {
+            let s = yard(0.4, crowd)
+            for _ in 0..3 { draw(mut g, mut r, s, t)? }
+            let (steps, _) = steps_of(g, 1024)?
+            // How many pixels show something, and so cast a shadow or bounce.
+            Rig.show(0)
+            draw(mut g, mut r, s, t)?
+            let drawn = apart(g)?.drawn
+            let row = "$crowd | $steps"
+            for mode in [4u32, 5, 6, 7] {
+                Rig.show(mode)
+                draw(mut g, mut r, s, t)?
+                let ms = look_ms(mut r, mut g, s, t)?
+                let rays = if mode < 6 { width * height } else { drawn }
+                row.push(" | ${std.f32.round(rays.to_f32() / 1000.0 / ms)} $ms ms")
+            }
+            out.push("$row\n")
+        }
+        for x in rays.Rays.problems() { out.push("$x\n") }
+        out
+    }
+    r.close(g)
+    done?
+}
+
+/// What a dispatch costs in which nearly every ray gives up: a knot before the camera, at the size that is asked for.
+/// Try a small one first.
+pub fn worst(args: Vec<str>) -> str needs { platform.Native, render.Passes, rays.Rays, Rig } fails { gpu.Error } {
+    let (p, g) = start(backend_of(word(args, 1)))?
+    defer platform.stop(move p)
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let done = try {
+        furnish(mut g, mut r)?
+        let (width, height) = (number(word(args, 2), 64.0).to_u32(), number(word(args, 3), 64.0).to_u32())
+        let t = target(mut g, width, height)?
+        let shape = rays.Rays.add_shape(knot(20000))
+        // Around the camera, so that every ray starts inside.
+        rays.Rays.place([rays.Placed { shape, rows: [1.0, 0.0, 0.0, 3.6, 0.0, 1.0, 0.0, 2.6, 0.0, 0.0, 1.0, 6.2] }])
+        let s = yard(0.4)
+        Rig.show(4)
+        for _ in 0..3 { draw(mut g, mut r, s, t)? }
+        let limit = rays.tiles(width, height, 2)[0].steps
+        let (steps, lost) = steps_of(g, limit)?
+        let ms = look_ms(mut r, mut g, s, t)?
+        let all = steps * width.to_f32() * height.to_f32()
+        let pieces = rays.tiles(width, height, 2).len()
+        let out = "$width by $height in $pieces pieces with $limit steps a ray: ${steps} steps on average, ${lost * 100.0} of 100 rays give up\n$ms ms for ${all / 1e6} million steps, so ${all / 1e6 / ms} million steps a millisecond\n"
+        for x in rays.Rays.problems() { out.push("$x\n") }
+        out
+    }
+    r.close(g)
+    done?
+}

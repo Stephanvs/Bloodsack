@@ -1,0 +1,247 @@
+/// The scene on the GPU: three buffers and two arrays of pictures.
+namespace rays
+
+/// What a shader with `rays.slangh` reads. Bind `colors` and `numbers` side by side, and `scene`, `corners` and `facts`.
+@derive(Copy)
+pub struct Room {
+    /// The trees, or what the hardware has in their place.
+    pub scene: gpu.Buffer
+    pub corners: gpu.Buffer
+    pub facts: gpu.Buffer
+    /// Colour and glow of every material, one layer each.
+    pub colors: gpu.Sampled
+    /// Roughness, metallic and normals.
+    pub numbers: gpu.Sampled
+    /// Counts rays that gave up. A pass that defines `RAYS_LOST` binds it among what it writes.
+    pub lost: gpu.Buffer
+}
+
+/// The largest side of a picture for rays, in pixels.
+const SIDE: u32 = 512
+const LEAST_SIDE: u32 = 64
+const TABLE: gpu.BufferUse = gpu.BufferUse { compute_read: true, compute_write: true }
+
+/// Pictures of one kind, each once.
+struct Album {
+    array: gpu.Texture
+    sources: Vec<gpu.Texture> = []
+    /// How many of them are in the array.
+    drawn: u64 = 0
+    srgb: bool
+}
+
+struct Kit {
+    room: Room
+    colors: Album
+    numbers: Album
+    /// Work for `refit.slang`.
+    pieces: gpu.Buffer
+    tiled: gpu.Sampler
+    dress: gpu.ComputePipeline
+    bend: gpu.ComputePipeline
+    refit: gpu.ComputePipeline
+    draw: [gpu.Pipeline; 2]
+    /// The size of pictures that the shaders know of.
+    side: u32 = 0
+}
+
+priv fn array_of(mut g: gpu.Gpu, side: u32, layers: u32, srgb: bool, name: str) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let t = g.texture(gpu.TextureSpec {
+        width: side, height: side, format: if srgb { .Rgba8Srgb } else { .Rgba8 }, uses: gpu.TextureUse { sampled: true, target: true }
+        shape: .Array, layers, mips: 32 - side.leading_zeros()
+    })?
+    g.name_texture(t, name)
+    t
+}
+
+fn Kit.open(mut g: gpu.Gpu, mut c: gpu.Commands) -> Kit needs { gpu.Driver } fails { gpu.Error } {
+    let tiled = g.sampler(repeat: true)?
+    let colors = array_of(mut g, LEAST_SIDE, 1, true, "rays colours")?
+    let numbers = array_of(mut g, LEAST_SIDE, 1, false, "rays numbers")?
+    let room = Room {
+        scene: g.buffer(((TOP_NODES + 1024) * NODE_WORDS * 4).to_u32(), TABLE)?, corners: g.buffer(1 << 16, TABLE)?, facts: g.buffer(((DRESS_AT + 8192) * 16).to_u32(), TABLE)?
+        colors: gpu.Sampled { texture: colors, sampler: tiled }, numbers: gpu.Sampled { texture: numbers, sampler: tiled }
+        lost: g.buffer(16, TABLE)?
+    }
+    g.name_buffer(room.lost, "rays lost")
+    g.name_buffer(room.scene, "rays scene")
+    g.name_buffer(room.corners, "rays corners")
+    g.name_buffer(room.facts, "rays facts")
+    // A shader reads both arrays also where no material has a picture.
+    for t in [colors, numbers] { for mip in 0..t.mips { c.render([gpu.ColorTarget { texture: t, clear: .Some([1.0, 1.0, 1.0, 1.0]), mip }]).end() } }
+    let staging = g.staging(512)?
+    staging.u32s(g, room.lost, 0, [0u32, 0, 0, 0])
+    staging.flush(g, mut c)
+    g.release_staging(move staging)
+    let pieces = g.buffer(1 << 14, TABLE)?
+    g.name_buffer(pieces, "rays pieces")
+    let draw: Vec<gpu.Pipeline> = []
+    for f in [gpu.Format.Rgba8Srgb, .Rgba8] { draw.push(g.pipeline(gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: picture_fs(), outputs: [gpu.Output { format: f }] })?) }
+    Kit {
+        room, colors: Album { array: colors, srgb: true }, numbers: Album { array: numbers, srgb: false }, pieces, tiled
+        dress: g.compute(dress_cs())?, bend: g.compute(bend_cs())?, refit: g.compute(refit_cs())?, draw: [draw[0], draw[1]]
+    }
+}
+
+/// Gives the buffers and pictures back, for a renderer that is gone while its device stays.
+fn Kit.close(move k: Kit, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for b in [k.room.scene, k.room.corners, k.room.facts, k.room.lost, k.pieces] { g.release_buffer(b) }
+    for t in [k.colors.array, k.numbers.array] { g.release_texture(t) }
+}
+
+/// A larger buffer with the old one's first `used` bytes in it, when `need` bytes do not fit.
+priv fn grown(mut g: gpu.Gpu, mut c: gpu.Commands, b: gpu.Buffer, used: u64, need: u64, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    if need <= b.bytes.to_u64() { return b }
+    if need > 0x7000_0000 { fail gpu.Error { what: "make room for $name", why: "$need bytes are more than one buffer holds. Use fewer or smaller models" } }
+    let larger = g.buffer((need + std.num.min(need / 2, 64 << 20)).to_u32() / 16 * 16 + 16, TABLE)?
+    g.name_buffer(larger, name)
+    if used > 0 { c.copy_buffer(b, larger, std.num.min(used, b.bytes.to_u64()).to_u32()) }
+    g.release_buffer(b)
+    larger
+}
+
+/// The bytes that a scene has in each buffer: nodes, corners and facts.
+fn Scene.bytes(s: Scene) -> [u64; 3] { [s.nodes.used * NODE_WORDS * 4, s.tris.used * CORNER_ROWS * 16, (DRESS_AT + s.tris.used * DRESS_ROWS) * 16] }
+
+/// Makes room for everything that the scene has taken, and sends what is new. `had` is how much of each buffer was written.
+fn Kit.send(mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut w: render.World, mut s: Scene, had: [u64; 3]) needs { gpu.Driver } fails { gpu.Error } {
+    k.room.scene = grown(mut g, mut c, k.room.scene, had[0], s.bytes()[0], "rays scene")?
+    k.room.corners = grown(mut g, mut c, k.room.corners, had[1], s.bytes()[1], "rays corners")?
+    k.room.facts = grown(mut g, mut c, k.room.facts, had[2], s.bytes()[2], "rays facts")?
+    if s.sending.is_empty() { return }
+    let bytes: u64 = 1024
+    for x in s.sending { bytes += x.words.len() * 4 + 512 }
+    if bytes > 0x3000_0000 { fail gpu.Error { what: "send the scene for rays", why: "$bytes bytes are too many for one picture. Bring models with `bring_model`, which spreads them over frames" } }
+    w.make_room(mut g, bytes)?
+    for x in s.sending {
+        let to = match x.to { .Nodes => k.room.scene, .Corners => k.room.corners, .Facts => k.room.facts }
+        w.staging.u32s(g, to, (x.row * 16).to_u32(), x.words)
+    }
+    w.staging.flush(g, mut c)
+    s.sending.clear()
+}
+
+/// The layer of a picture, which gets one when it is new. A picture of one pixel gets none: its colour is in the surface.
+fn Album.layer(mut a: Album, t: gpu.Texture) -> u32 {
+    if t.width == 1 && t.height == 1 { return NOBODY }
+    for i in 0..a.sources.len() { if a.sources[i] == t { return i.to_u32() } }
+    a.sources.push(t)
+    (a.sources.len() - 1).to_u32()
+}
+
+/// Bytes of an array with its mips.
+priv fn bytes_of(side: u32, layers: u64) -> u64 { side.to_u64() * side.to_u64() * 4 * layers * 4 / 3 }
+
+/// Draws the pictures that are new. When the arrays are too small, or would take more than `most` bytes, they are made again
+/// and every picture is drawn again, smaller if need be.
+fn Kit.draw_pictures(mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, most: u64) needs { gpu.Driver } fails { gpu.Error } {
+    let (n, m) = (k.colors.sources.len(), k.numbers.sources.len())
+    if n == k.colors.drawn && m == k.numbers.drawn { return k.tell_side(g, mut c)? }
+    let side = SIDE
+    while side > LEAST_SIDE && bytes_of(side, n + m) > most { side /= 2 }
+    draw_album(mut k.colors, mut g, mut c, side, k.draw[0], k.tiled, "rays colours")?
+    draw_album(mut k.numbers, mut g, mut c, side, k.draw[1], k.tiled, "rays numbers")?
+    k.room.colors.texture = k.colors.array
+    k.room.numbers.texture = k.numbers.array
+    k.side = 0
+    k.tell_side(g, mut c)?
+}
+
+/// Tells the shaders how large pictures are: the second row of `facts`.
+priv fn Kit.tell_side(mut k: Kit, g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if k.side != 0 { return }
+    // An array without pictures may still have its first size.
+    let t = if k.colors.sources.is_empty() { k.numbers.array } else { k.colors.array }
+    k.side = t.width
+    let staging = g.staging(512)?
+    staging.f32s(g, k.room.facts, 16, [t.width.to_f32(), t.mips.to_f32() - 1.0, 0.0, 0.0])
+    staging.flush(g, mut c)
+    g.release_staging(move staging)
+}
+
+priv fn draw_album(mut a: Album, mut g: gpu.Gpu, mut c: gpu.Commands, side: u32, draw: gpu.Pipeline, sampler: gpu.Sampler, name: str) needs { gpu.Driver } fails { gpu.Error } {
+    let count = a.sources.len()
+    if count == 0 { return }
+    if count > a.array.layers.to_u64() || side != a.array.width {
+        g.release_texture(a.array)
+        // Both arrays have one size, because a shader asks only one of them for it.
+        a.array = array_of(mut g, side, std.num.min(count + count / 2 + 4, 2048).to_u32(), a.srgb, name)?
+        a.drawn = 0
+        if count > 2048 { fail gpu.Error { what: "keep the pictures for rays", why: "there are $count of them, and an array holds 2048" } }
+    }
+    for i in a.drawn..count {
+        let t = a.sources[i]
+        let shrink = std.num.max(t.width, t.height).to_f32() / side.to_f32()
+        for mip in 0..a.array.mips {
+            // The mip of the picture that has about this many pixels.
+            c.fragment_uniform(0, [std.num.max(std.f32.log2(shrink) + mip.to_f32(), 0.0), 0.0, 0.0, 0.0])
+            let p = c.render([gpu.ColorTarget { texture: a.array, clear: .Some([0.0, 0.0, 0.0, 0.0]), mip, layer: i.to_u32() }])
+            p.bind(draw)
+            p.textures([gpu.Sampled { texture: t, sampler }])
+            p.draw(3)
+            p.end()
+        }
+    }
+    a.drawn = count
+}
+
+/// Fills in how the triangles of a model look.
+fn Kit.dress_model(k: Kit, mut c: gpu.Commands, w: render.World, x: Shell) needs { gpu.Driver } {
+    let count = x.solid + x.asks
+    if count == 0 { return }
+    let p = c.compute([], [k.room.facts])
+    p.bind(k.dress)
+    p.buffers([k.room.corners, w.vertices, w.indices])
+    let at: u32 = 0
+    while at < count {
+        let some = std.num.min(count - at, MOST_AT_ONCE)
+        c.compute_uniform(0, [x.first + at, some, 0, 0])
+        p.dispatch((some + 63) / 64)
+        at += some
+    }
+    p.end()
+}
+
+/// Triangles of one dispatch. A card takes 65,535 groups of 64 in a row, and this many are done in well under a millisecond.
+const MOST_AT_ONCE: u32 = 1 << 20
+
+/// Moves the triangles of bent things, and fits their trees from the leaves up.
+fn Kit.bend_things(mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut w: render.World, s: Scene) needs { gpu.Driver } fails { gpu.Error } {
+    if s.poses.is_empty() { return }
+    let p = c.compute([], [k.room.corners, k.room.facts])
+    p.bind(k.bend)
+    p.buffers([w.vertices, w.indices, w.bends, w.joints])
+    for x in s.poses {
+        let shell = s.shells[x.shape]
+        let at: u32 = 0
+        while at < x.bent.tris {
+            let some = std.num.min(x.bent.tris - at, MOST_AT_ONCE)
+            c.compute_uniform(0, [shell.first + at, x.bent.tri + at, some, x.bent.joints])
+            p.dispatch((some + 63) / 64)
+            at += some
+        }
+    }
+    p.end()
+    let (words, runs) = s.pieces()
+    if words.len() * 4 > k.pieces.bytes.to_u64() {
+        g.release_buffer(k.pieces)
+        k.pieces = g.buffer((words.len() * 6).to_u32() / 16 * 16 + 16, TABLE)?
+        g.name_buffer(k.pieces, "rays pieces")
+    }
+    w.make_room(mut g, words.len() * 4 + 512)?
+    w.staging.u32s(g, k.pieces, 0, words)
+    w.staging.flush(g, mut c)
+    for r in runs {
+        let p = c.compute([], [k.room.scene])
+        p.bind(k.refit)
+        p.buffers([k.room.corners, k.pieces])
+        let at: u32 = 0
+        while at < r.1 {
+            let some = std.num.min(r.1 - at, MOST_AT_ONCE / 64)
+            c.compute_uniform(0, [r.0 + at, 0, 0, 0])
+            p.dispatch(some)
+            at += some
+        }
+        p.end()
+    }
+}

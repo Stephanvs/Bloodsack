@@ -1,0 +1,158 @@
+/// One scene for all rays. Namespace `rays`.
+///
+/// A pass that casts rays, for shadows, mirrors, bounced light or a path tracer, asks `trace_closest(ray)` in its shader and
+/// gets the surface at the hit: place, normal, colour, roughness and glow, with textures. Models of the renderer are in the
+/// scene by themselves, also while they move, bend and stretch, and when they arrive during play.
+///
+/// # A game
+///
+/// A game names the layer before the ones that cast rays, and nothing else changes:
+///
+/// ```
+/// provide { platform.Native, rays.Tracing(rays.Options {}), Mirrors } { .. }
+/// ```
+///
+/// It costs nothing until a layer asks for rays, and that layer may start to ask at any time. **A game saves nothing of it:**
+/// everything comes from the models and the scene of the frame, so a snapshot needs no line about rays.
+///
+/// # A pass
+///
+/// This one makes a texture that holds what every surface would show if it were a mirror. It stands in
+/// `examples/rays_check/mirrors.blood` and `shaders/mirrors.slang`, and a test compares them with this text.
+///
+/// ```
+/// pub layer Mirrors: render.Passes needs { render.Passes, rays.Rays, gpu.Driver } {
+///     fn list(mut plan: render.Plan) {
+///         // A menu in 2D has no depth to start from.
+///         if plan.space {
+///             rays.Rays.join(mut plan)              // this picture casts rays
+///             plan.pass("mirrors", at: .Ambient, by: .Compute, reads: ["depth", "surface"], makes: [render.Make { name: "mirrors" }])
+///         }
+///         render.Passes.list(mut plan)
+///     }
+///     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+///         if f.name != "mirrors" { return render.Passes.run(mut g, mut c, mut f)? }
+///         let x = f.compute_pipeline(mut g, "mirrors") { => mirrors_cs() }?
+///         let room = rays.Rays.room()?
+///         let p = c.compute([gpu.TextureWrite { texture: f.texture("mirrors") }], [room.lost])
+///         p.bind(x)
+///         p.textures([f.whole("depth"), f.whole("surface"), room.colors, room.numbers])     // the last two side by side
+///         p.buffers([room.scene, room.corners, room.facts])                                 // these three side by side
+///         // A pixel casts two rays at most, so a piece of the picture is half as large as with one.
+///         for t in rays.tiles(f.view.width, f.view.height, 2) {
+///             c.compute_uniform(1, t.words())
+///             let (across, down) = t.groups(8)
+///             p.dispatch(across, down)
+///         }
+///         p.end()
+///     }
+/// }
+/// ```
+///
+/// ```
+/// // What every surface would show if it were a mirror, and in alpha whether the sun reaches it.
+/// #define RAYS_TEXTURES 2      // the first of its two sampled slots, behind depth and surface
+/// #define RAYS_BUFFERS 4       // the first of its three buffer slots: buffers are counted behind all sampled textures
+/// #define RAYS_LOST 1          // the slot of `room.lost` among what the pass writes. It may be left out
+/// #include "../../../engine/rays/shaders/rays.slangh"
+///
+/// COMPUTE_FRAME;
+/// COMPUTE_UNIFORM(uint4, tile, 1);
+/// COMPUTE_SAMPLED(Sampler2D, depth, 0);
+/// COMPUTE_SAMPLED(Sampler2D, surface, 1);
+/// COMPUTE_WRITE(RWTexture2D<float4>, mirrors, 0);
+///
+/// [shader("compute")]
+/// [numthreads(8, 8, 1)]
+/// void mirrors_cs(uint3 id : SV_DispatchThreadID)
+/// {
+///     uint2 pixel;
+///     if (!rays_pixel(tile, id.xy, pixel)) return;
+///     float2 uv = (pixel + 0.5) * frame.size.zw;
+///     float d = depth.SampleLevel(uv, 0).r;
+///     mirrors[pixel] = 0;
+///     if (d <= 0) return;
+///     float3 at = world_at(frame, uv, d), n = unfold(surface.SampleLevel(uv, 0).xy);
+///     float3 from_ = leave(at, n, view_distance(frame, d));
+///     // Every ray gets the limit of the piece.
+///     Ray r = ray(from_, reflect(normalize(at - frame.eye.xyz), n));
+///     r.steps = rays_steps(tile);
+///     Hit h = trace_closest(r);
+///     Ray s = ray(from_, -frame.sun_toward.xyz);
+///     s.steps = rays_steps(tile);
+///     mirrors[pixel] = float4(met(h) ? surface_at(r, h).base : 0, trace_any(s) ? 0 : 1);
+/// }
+/// ```
+///
+/// `plain_at` is the same surface with the mean of each picture, for light that is spread wide. Set `Ray.wide` and `Ray.spread`
+/// for pictures without noise. A pass that compares with what is drawn multiplies `spread` by `exp2(frame.counts.y)`,
+/// because the renderer draws its textures sharper by that much.
+///
+/// # No ray holds the card for long
+///
+/// Windows resets the graphics card when a shader runs for two seconds, and every program on the computer loses it. So:
+///
+/// - **`Ray.steps`** ends a walk through trees, after 1,024 steps unless a pass says otherwise, and after 4,096 at most. **`Ray.asks`** ends a ray that has asked too many
+///   cut-outs and panes, 256 by default. It means the same for trees and for a card that casts rays itself.
+/// - A ray that gives up keeps the nearest hit so far and says why in `Hit.lost`. `Rays.problems` tells it in words, for
+///   passes that bind `room.lost`.
+/// - **`tiles`** cuts a picture so that no dispatch can cost more than `DISPATCH_STEPS`, also when every ray gives up. That is
+///   about 2 milliseconds on an RTX 3090. The worst picture of 1280 by 720 pixels takes 7 milliseconds there.
+/// - A broken tree, a ray without a direction and a number that is none are found out at once.
+///
+/// # What costs what
+///
+/// Measured on an RTX 3090 with Direct3D 12 at 1280 by 720, in `examples/rays_check`, in thousands of millions of rays a second:
+///
+/// | Things | Nearest hit | Shadow | After a bounce |
+/// |---|---|---|---|
+/// | 88 | 5.7 | 5.1 | 1.8 |
+/// | 2,008 | 3.2 | 4.4 | 1.2 |
+/// | 4,008 | 2.7 | 4.3 | 1.0 |
+///
+/// - **Arriving.** A model of 20,000 triangles takes 12 to 17 milliseconds of one CPU core, spread over frames by
+///   `Budget.build`. Rays pass through it until then. The first picture and the first after a cut do not wait.
+/// - **Bending.** Each bent thing has its own copy, which the card fits to the pose. `Budget.bend` limits the triangles of a
+///   frame. The largest on the screen go first, and the others keep their last pose for a while.
+/// - **Memory.** 112 bytes a triangle, about 25 more for its tree, and `Options.picture_bytes` for pictures.
+///
+/// # Virtual geometry
+///
+/// A `vgeo` model takes part with one of its coarse levels, as a plain shape whose `slack` is the error of that level. `leave`
+/// steps off surfaces by the largest slack, so nothing shades itself. `examples/rays_check/coarse.blood` does it in 60 lines.
+///
+/// # Mistakes that are easily made
+///
+/// - **`Tracing` before the layer that casts rays.** After it, or without it, the game does not compile, or the picture fails
+///   with a line that says what to write.
+/// - **A ray that starts on a surface** meets that surface. Start it at `leave(..)`, with the normal without bumps.
+/// - **`flat_normal` for the side, `normal` for the light.** A bump can point into the wall.
+/// - **Slots.** Buffers that a shader only reads are counted behind its sampled textures. `RAYS_BUFFERS` is therefore the number
+///   of all sampled textures of the pass, with the two for rays, and of its own buffers that stand before the three.
+/// - **Every ray needs its limit.** `rays.tiles` counts how many rays a pixel casts, and each gets `rays_steps(tile)`.
+/// - **More than 8,192 things.** Rays then meet the ones that look largest, and `problems` says so.
+/// - **Things without a key.** They are found again by where they stand, which is slower while many of them move far. Give
+///   what `Rays.place` lists a `key` of its own.
+/// - **Uniform slot 0** holds the numbers of the frame. A pass that uses it for its own puts them back.
+///
+/// # What it does not do yet
+///
+/// - Let the card cast the rays itself. `Scene.new(budget, trees: false, jobs: true)` has all that such a card needs: `jobs`
+///   says which shapes to build, bend and drop, and `instances` what stands where.
+/// - Meet particles, grass or anything else that no model stands for. Give it a shape with `Rays.add_shape`.
+/// - Free the triangles of a model that the renderer has replaced by another one with the same name.
+///
+/// # Sources
+///
+/// The code is original. The methods are from papers:
+///
+/// - Trees: Wald, "On fast Construction of SAH-based Bounding Volume Hierarchies", 2007, and Aila and Laine, "Understanding the
+///   Efficiency of Ray Traversal on GPUs", 2009.
+/// - Triangles: Möller and Trumbore, "Fast, Minimum Storage Ray/Triangle Intersection", 1997.
+/// - Which mip a ray sees: Akenine-Möller and others, "Improved Shader and Texture Level of Detail Using Ray Cones", 2021.
+Package {
+    name: "rays"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "sack" }, Dep { name: "gpu" }, Dep { name: "render" }, Dep { name: "math", source: .Blood }]
+}

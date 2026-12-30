@@ -1,0 +1,389 @@
+/// Shapes that rays can meet, and how they become shells: triangles in the order of a tree, and the tree.
+///
+/// A large shape takes several frames. Each frame does a share, and the shape is met by no ray until it is whole.
+namespace rays
+
+/// A model as triangles. The renderer's models come by themselves. This is for everything else that draws.
+pub struct Shape {
+    /// Three for each triangle.
+    pub corners: Vec<math.Vec3>
+    /// One for each corner, or none. Without normals each triangle is flat.
+    pub normals: Vec<math.Vec3> = []
+    pub uvs: Vec<math.Vec2> = []
+    /// Runs of triangles with one surface. Without any, all have surface 0, which is white chalk.
+    pub parts: Vec<ShapePart> = []
+    /// How far the triangles may be from what is drawn, in the shape's own units. Rays leave surfaces by that much.
+    pub slack: f32 = 0.0
+}
+
+/// A run of triangles with one surface.
+@derive(Copy)
+pub struct ShapePart {
+    /// The first triangle, and how many.
+    pub first: u64
+    pub count: u64
+    /// What `Rays.add_surface` gave.
+    pub surface: u32 = 0
+    pub cover: Cover = Cover.Solid
+}
+
+/// What a ray does at a surface.
+@derive(Copy, Eq, Show)
+pub enum Cover {
+    /// It stops.
+    Solid
+    /// It stops where the picture is solid.
+    Cut
+    /// It stops only when it asks for glass.
+    Glass
+}
+
+/// The highest bit of a triangle's second word: no joint moves it.
+pub const RIGID: u32 = 0x8000_0000
+
+/// A part of a model in the renderer's buffers.
+@derive(Copy)
+struct Source { first_index: u32, base_vertex: i32, bends: bool }
+
+/// How a surface reflects light, as in `render.Material`, without pictures.
+@derive(Copy)
+pub struct Surface {
+    /// Linear, with alpha.
+    pub color: [f32; 4] = [1.0; 4]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    /// Light that it gives off, as `render.Material.glow`: 1 is as bright as white paper in the same picture.
+    pub glow: math.Vec3 = math.Vec3.ZERO
+    pub cover: Cover = Cover.Solid
+}
+
+/// Kinds of things that a ray can ask for: `Ray.meets` in `rays.slangh`.
+pub const MEETS_SOLID: u32 = 1
+pub const MEETS_GLASS: u32 = 2
+
+/// Says what is wrong with a shape before a ray meets it.
+pub fn Shape.problem(s: Shape) -> Option<str> {
+    let n = s.corners.len()
+    if n == 0 || n % 3 != 0 { return .Some("it has $n corners. Give three for each triangle") }
+    for x in [(s.normals.len(), "normals"), (s.uvs.len(), "uvs")] { if x.0 != 0 && x.0 != n { return .Some("it has $n corners and ${x.0} ${x.1}. Give one for each corner, or none") } }
+    for i in 0..s.parts.len() {
+        let p = s.parts[i]
+        if (p.first + p.count) * 3 > n { return .Some("part $i ends at triangle ${p.first + p.count}, and there are ${n / 3}") }
+    }
+    for i in 0..n { if !s.corners[i].is_finite() { return .Some("corner $i is not a place") } }
+    if !(s.slack >= 0.0 && s.slack < 1e9) { return .Some("its slack is ${s.slack}. It is a distance") }
+    .None
+}
+
+/// Free places in a buffer that grows.
+struct Space {
+    /// Places from the start up to the last one that was ever used.
+    used: u64 = 0
+    free: Vec<(u64, u64)> = []
+}
+
+/// Takes `count` places side by side.
+fn Space.take(mut s: Space, count: u64) -> u64 {
+    for i in 0..s.free.len() {
+        let (first, room) = s.free[i]
+        if room < count { continue }
+        if room == count { let _ = s.free.try_remove(i) } else { s.free[i] = (first + count, room - count) }
+        return first
+    }
+    let first = s.used
+    s.used += count
+    first
+}
+
+/// Gives places back, and joins them with free neighbours.
+fn Space.give(mut s: Space, first: u64, count: u64) {
+    if count == 0 { return }
+    let (from_, to) = (first, first + count)
+    let kept: Vec<(u64, u64)> = []
+    for x in s.free {
+        if x.0 + x.1 == from_ { from_ = x.0 } else if x.0 == to { to = x.0 + x.1 } else { kept.push(x) }
+    }
+    if to == s.used { s.used = from_ } else { kept.push((from_, to - from_)) }
+    s.free = kept
+}
+
+/// A shape whose triangles and tree are in the buffers.
+@derive(Copy)
+struct Shell {
+    /// Its tree, and the nodes it takes. The root is the first.
+    first_node: u32 = 0
+    nodes: u32 = 0
+    /// Its triangles: the solid ones, then those that have to be asked.
+    first: u32 = 0
+    solid: u32 = 0
+    asks: u32 = 0
+    box: Box3 = Box3 {}
+    slack: f32 = 0.0
+    /// `MEETS_SOLID` and `MEETS_GLASS`, for what it holds.
+    mask: u32 = 0
+    /// Rays can meet it.
+    ready: bool = false
+    /// Joints move it, so its things may get copies of their own.
+    bends: bool = false
+}
+
+/// Three rows a triangle in `corners`, and four in `facts`.
+pub const CORNER_ROWS: u64 = 3
+pub const DRESS_ROWS: u64 = 4
+
+/// A buffer of the scene. A row has 16 bytes.
+@derive(Copy, Eq, Show)
+pub enum Part { Nodes, Corners, Facts }
+
+/// Words for a buffer of the scene, from a row on.
+pub struct Sending { pub to: Part, pub row: u64, pub words: Vec<u32> }
+
+@derive(Copy, Eq)
+priv enum Phase { Gather, Solid, Asks, Nodes, Corners, Done }
+
+/// A shape on its way to become a shell.
+struct Rising {
+    id: u64
+    shape: Shape
+    /// For a model of the renderer, where each part is in its buffers.
+    sources: Vec<Source> = []
+    phase: Phase = Phase.Gather
+    /// How far the phase is.
+    at: u64 = 0
+    part: u64 = 0
+    /// The triangles that stop every ray, and those that must be asked, with their boxes.
+    solid: Vec<u32> = []
+    asks: Vec<u32> = []
+    solid_boxes: Vec<Box3> = []
+    asks_boxes: Vec<Box3> = []
+    builder: Option<Builder> = .None
+    trees: Vec<Tree> = []
+    /// The part of each triangle.
+    part_of: Vec<u32> = []
+    /// For a shape that bends: its nodes with the deepest first, and where each level starts in that list.
+    order: Vec<u32> = []
+    levels: Vec<u32> = []
+    shell: Shell = Shell {}
+    /// Whether it needs trees. Without them its triangles only get their order.
+    plants: bool = true
+}
+
+fn Rising.new(id: u64, move shape: Shape, sources: [Source], plants: bool) -> Rising {
+    let n = shape.corners.len() / 3
+    if shape.parts.is_empty() { shape.parts.push(ShapePart { first: 0, count: n }) }
+    Rising { id, shape: move shape, sources: sources.to_vec(), part_of: Vec.filled(n, 0u32), plants }
+}
+
+/// Whether it has taken its places in the buffers.
+fn Rising.has_places(r: Rising) -> bool { r.phase == .Nodes || r.phase == .Corners }
+
+/// Does up to `left` pieces of work, and says whether the shell is whole. A piece is a box to look at, or a node or a
+/// triangle to write.
+fn Rising.step(mut r: Rising, mut left: u64, mut nodes: Space, mut tris: Space, mut out: Vec<Sending>) -> bool {
+    while left > 0 && r.phase != .Done {
+        match r.phase {
+            .Gather => r.gather(mut left)
+            .Solid | .Asks => r.build(mut left, mut nodes, mut tris)
+            .Nodes => r.write_nodes(mut left, mut out)
+            .Corners => r.write_corners(mut left, mut out)
+            .Done => {}
+        }
+    }
+    r.phase == .Done
+}
+
+/// Sorts triangles into those that stop every ray and the others.
+priv fn Rising.gather(mut r: Rising, mut left: u64) {
+    let all: [ShapePart] = r.shape.parts
+    if r.part < all.len() {
+        let p = all[r.part]
+        let to = p.first + r.at + std.num.min(p.count - r.at, left)
+        for t in p.first + r.at..to {
+            r.part_of[t] = r.part.to_u32()
+            let box = Box3 {}.hold(r.shape.corners[t * 3]).hold(r.shape.corners[t * 3 + 1]).hold(r.shape.corners[t * 3 + 2])
+            r.shell.box = r.shell.box.join(box)
+            if p.cover == .Solid {
+                r.solid.push(t.to_u32())
+                r.solid_boxes.push(box)
+            } else {
+                r.asks.push(t.to_u32())
+                r.asks_boxes.push(box)
+            }
+        }
+        left -= std.num.min(left, to - p.first - r.at + 1)
+        r.at = to - p.first
+        if r.at < p.count { return }
+        r.shell.mask = r.shell.mask | (if p.count == 0 { 0 } else if p.cover == .Glass { MEETS_GLASS } else { MEETS_SOLID })
+        if r.part < r.sources.len() && r.sources[r.part].bends { r.shell.bends = true }
+        r.part += 1
+        r.at = 0
+        return
+    }
+    r.shell.solid = r.solid.len().to_u32()
+    r.shell.asks = r.asks.len().to_u32()
+    r.phase = .Solid
+}
+
+/// Builds one tree over each kind, one after the other.
+priv fn Rising.build(mut r: Rising, mut left: u64, mut nodes: Space, mut tris: Space) {
+    if r.builder is .None {
+        let boxes = if r.phase == .Solid { std.mem.take(mut r.solid_boxes) } else { std.mem.take(mut r.asks_boxes) }
+        if !r.plants {
+            // Any order will do for a card that sorts by itself.
+            r.trees.push(Tree { order: [i.to_u32() for i in 0..boxes.len()] })
+            if r.phase == .Solid {
+                r.phase = .Asks
+                return
+            }
+            r.take_places(mut nodes, mut tris)
+            return
+        }
+        if !boxes.is_empty() { r.builder = .Some(Builder.new(move boxes, 4)) }
+    }
+    if r.builder is .Some(_) {
+        let .Some(b) = std.mem.take(mut r.builder) else { return }
+        if !b.step(mut left) {
+            r.builder = .Some(move b)
+            return
+        }
+        r.trees.push(b.finish())
+    } else { r.trees.push(Tree {}) }
+    if r.phase == .Solid {
+        r.phase = .Asks
+        return
+    }
+    r.take_places(mut nodes, mut tris)
+}
+
+priv fn Rising.take_places(mut r: Rising, mut nodes: Space, mut tris: Space) {
+    let count = r.trees[0].nodes() + r.trees[1].nodes() + (if r.is_joined() { 1 } else { 0 })
+    r.shell.nodes = count.to_u32()
+    r.shell.first_node = nodes.take(count).to_u32()
+    r.shell.first = tris.take((r.shell.solid + r.shell.asks).to_u64()).to_u32()
+    r.shell.slack = r.shape.slack
+    if r.shell.bends { r.sort_levels() }
+    r.at = 0
+    r.phase = .Nodes
+}
+
+/// Lists the nodes by how deep they are, so that the GPU can fit them again from the leaves up.
+priv fn Rising.sort_levels(mut r: Rising) {
+    let depth: Vec<u32> = Vec.filled(r.shell.nodes.to_u64(), 0u32)
+    let offset: u64 = if r.is_joined() { 1 } else { 0 }
+    let deepest: u32 = 0
+    for k in 0..2u64 {
+        let start = offset + (if k == 1 { r.trees[0].nodes() } else { 0 })
+        for n in 0..r.trees[k].nodes() {
+            if n == 0 { depth[start] = offset.to_u32() }
+            deepest = std.num.max(deepest, depth[start + n])
+            for side in 0..2u64 {
+                let c = r.trees[k].words[n * NODE_WORDS + 12 + side]
+                if c != NOBODY && c & LEAF == 0 { depth[start + c.to_u64()] = depth[start + n] + 1 }
+            }
+        }
+    }
+    let level = deepest + 1
+    while level > 0 {
+        level -= 1
+        r.levels.push(r.order.len().to_u32())
+        for i in 0..depth.len() { if depth[i] == level { r.order.push(i.to_u32()) } }
+    }
+    r.levels.push(r.order.len().to_u32())
+}
+
+/// Whether it has both kinds of triangles. Then a node of its own joins the two trees.
+priv fn Rising.is_joined(r: Rising) -> bool { r.trees[0].nodes() > 0 && r.trees[1].nodes() > 0 }
+
+/// Writes nodes with places in the buffers instead of in the tree.
+priv fn Rising.write_nodes(mut r: Rising, mut left: u64, mut out: Vec<Sending>) {
+    let words: Vec<u32> = []
+    let first = r.at
+    let base = r.shell.first_node
+    if r.at == 0 && r.is_joined() {
+        words = Vec.filled(NODE_WORDS, 0)
+        let second = base + 1 + r.trees[0].nodes().to_u32()
+        set_child(mut words, 0, 0, box_of(r.trees[0].words, 0, 0).join(box_of(r.trees[0].words, 0, 1)), base + 1)
+        set_child(mut words, 0, 1, box_of(r.trees[1].words, 0, 0).join(box_of(r.trees[1].words, 0, 1)), second)
+        r.at = 1
+        if r.shell.bends { words[14] = r.order[0] }
+    }
+    let offset: u64 = if r.is_joined() { 1 } else { 0 }
+    let ends = [offset + r.trees[0].nodes(), r.shell.nodes.to_u64()]
+    while r.at < ends[1] && left > 0 {
+        let k: u64 = if r.at < ends[0] { 0 } else { 1 }
+        let start = if k == 0 { offset } else { ends[0] }
+        let tri = r.shell.first + (if k == 1 { r.shell.solid } else { 0 })
+        let at = (r.at - start) * NODE_WORDS
+        for i in 0..NODE_WORDS {
+            let x = r.trees[k].words[at + i]
+            if (i == 12 || i == 13) && x != NOBODY { x += if x & LEAF != 0 { tri } else { base + start.to_u32() } }
+            // The free word of node `i` holds the node that comes at place `i` when the deepest go first.
+            if i == 14 && r.shell.bends { x = r.order[r.at] }
+            words.push(x)
+        }
+        r.at += 1
+        left -= 1
+    }
+    if !words.is_empty() { out.push(Sending { to: .Nodes, row: (base.to_u64() + first) * NODE_WORDS / 4, words }) }
+    if r.at < ends[1] { return }
+    r.at = 0
+    r.phase = .Corners
+}
+
+/// Writes triangles in the order of the leaves. Those of the renderer's models get the rest from the GPU.
+priv fn Rising.write_corners(mut r: Rising, mut left: u64, mut out: Vec<Sending>) {
+    let solid = r.solid.len()
+    let all = solid + r.asks.len()
+    let to = r.at + std.num.min(all - r.at, left)
+    let words: Vec<u32> = Vec.with_capacity((to - r.at) * CORNER_ROWS * 4)
+    let dress: Vec<u32> = []
+    let bare = r.sources.is_empty()
+    for i in r.at..to {
+        let t = (if i < solid { r.solid[r.trees[0].order[i].to_u64()] } else { r.asks[r.trees[1].order[i - solid].to_u64()] }).to_u64()
+        let p = r.shape.parts[r.part_of[t].to_u64()]
+        let rest: [u32; 3] = [p.surface, 0, 0]
+        if !bare {
+            let x = r.sources[r.part_of[t].to_u64()]
+            rest[1] = x.first_index + ((t - p.first) * 3).to_u32()
+            // A part without joints stays where it is when the others bend. `bend.slang` and `dress.slang` read this bit.
+            if !x.bends { rest[1] = rest[1] | RIGID }
+            rest[2] = x.base_vertex.to_u32()
+        }
+        for k in 0..3u64 {
+            let c = r.shape.corners[t * 3 + k]
+            for w in [c.x.to_bits(), c.y.to_bits(), c.z.to_bits(), rest[k]] { words.push(w) }
+        }
+        if bare { r.shape.dress(t, p.surface, mut dress) }
+    }
+    let row = r.shell.first.to_u64() + r.at
+    out.push(Sending { to: .Corners, row: row * CORNER_ROWS, words })
+    if bare { out.push(Sending { to: .Facts, row: DRESS_AT + row * DRESS_ROWS, words: dress }) }
+    left -= std.num.min(left, to - r.at)
+    r.at = to
+    if to == all {
+        r.shell.ready = true
+        r.phase = .Done
+    }
+}
+
+/// The four rows of a triangle that say how it looks: `Dress` in `rays.slangh`.
+priv fn Shape.dress(s: Shape, t: u64, surface: u32, mut out: Vec<u32>) {
+    for k in 0..3u64 {
+        let uv = if s.uvs.is_empty() { math.Vec2.ZERO } else { s.uvs[t * 3 + k] }
+        out.push(uv.x.to_bits())
+        out.push(uv.y.to_bits())
+    }
+    let (a, b, c) = (s.corners[t * 3], s.corners[t * 3 + 1], s.corners[t * 3 + 2])
+    let flat = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    for k in 0..3u64 { out.push(folded(if s.normals.is_empty() { flat } else { s.normals[t * 3 + k] })) }
+    // No tangents, so no normal map.
+    for _ in 0..6 { out.push(0) }
+    out.push(surface)
+}
+
+/// A direction in one word, as the renderer packs normals.
+fn folded(n: math.Vec3) -> u32 {
+    let p = render.fold(n)
+    snorm(p.x) | (snorm(p.y) << 16)
+}
+priv fn snorm(x: f32) -> u32 { std.f32.round(std.num.clamp(x, -1.0, 1.0) * 32767.0).to_i32().to_u32() & 0xFFFF }
