@@ -948,7 +948,7 @@ fn heavy_update(mut w: Town, mut cx: sack.Ctx, heavy: (mut Town) -> ()) {
 
 `heavy_update` runs right after `fixed_update` in every step, and the two are one hook in two parts: the events and states are set out once before both, and what they queued takes effect once after both. At first `heavy_update` stood in the place of `fixed_update`. A game that had one and added the other would have lost the first without a word. When a step runs twice in one hook, in one call or in two halves, or one half runs without the other, `cx.problems` says so. `sack.Crew` does that for every module. It adds up the seconds that a module moved on in one hook, so parts of a step, a step of no time in a pause and a game that runs three times as fast on purpose are no mistakes.
 
-What a system writes into a transform or a body between the two halves counts, as if it had written it after `end_step`. The first half has read the components by then, so `end_step` compares each with what was read, and leaves alone what is no longer the same. At first it wrote over them. A push was then lost without a word for a body that was awake, and worked for one that slept.
+Between the two halves a game may use the space of the physics and nothing else, because `end_step` writes over the transforms and bodies. `cx.problems` names whoever writes there. For a short time such a write counted: `end_step` compared each value with what the first half had read, and left alone what was no longer the same. That cannot work. A system that adds to `velocity.x` leaves the old `y` beside it, so a box that is steered hangs in the air. One that writes the same place in every step writes what was read in every second one, so a pinned body jumps. Nothing in the values says who wrote them. Only an order without a gap would, in which `heavy` itself writes back, and for that the derive of the world would have to hand the transforms to the module.
 
 Nothing else changes in a game. Its `main` is the same, because `platform.Native` brings the threads. A test and a network session do the work on one thread. `sack.same_on_threads<Town>()` plays a game both ways and compares the states, and says so when nothing was shared out. At first `heavy` did nothing in a test, and `end_step` did the work. A ray between the two then saw another world in a test than in a window, and a recording ended differently from the run it was made of.
 
@@ -980,7 +980,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 35 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 36 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1334,7 +1334,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,928 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,027 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1359,7 +1359,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Every example game can be started | `python3 tools/core/starts.py` | 40 games in 22 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 11 programs pass with 19 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 35 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 36 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

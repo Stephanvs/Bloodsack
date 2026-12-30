@@ -1034,7 +1034,8 @@ pub trait Game {
     /// after the second. `phys3.step` goes out of `fixed_update` then, or everything moves twice.
     ///
     /// All the work is done when `heavy(mut w)` returns, so what comes after it can ask the space for a ray or
-    /// give a body a kick. What a system writes into a component there counts too, as if it came after `end_step`.
+    /// give a body a kick. Before `end_step` it may use that space and nothing else, because `end_step` writes over
+    /// the components. `cx.problems` names whoever writes there.
     /// In a window all threads do the work together. In a test and in a network session one thread does it. The
     /// hook cannot tell which, and both end in the same state: `sack.same_on_threads` tests that.
     ///
@@ -1563,7 +1564,8 @@ pub struct Missing {
 /// The default value of the field.
 pub fn Missing.new() -> Missing
 
-/// Begins to look. A package calls it once, before it asks `still`. A second time in one hook changes nothing.
+/// Begins to look. A package calls it once, before it asks `still`. A second time in one hook changes nothing. A test
+/// that calls the package by hand is in no hook, so there each time is a new one.
 pub fn Missing.look(mut m: Missing, cx: Ctx)
 
 /// Remembers that something is missing now, and says whether it already was the last time. `line` tells what it is,
