@@ -45,7 +45,7 @@ pub struct Lantern {
     /// Its strength. A bulb of 800 lumen has about 64, and a car's headlight about 20000.
     pub candela: f32 = 64.0
     pub range: f32 = 20.0
-    /// Half the angle of a cone along the entity's `-Z`, in degrees. 0 shines all around.
+    /// Half the angle of a cone that points the way the entity faces, in degrees. 0 shines all around.
     pub cone: f32 = 0.0
 }
 

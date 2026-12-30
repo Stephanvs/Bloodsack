@@ -632,7 +632,7 @@ pub struct Place {
     pub far: f32 = 60.0
     pub falloff: Falloff = Falloff.Natural
     /// Where the source points, for a cone.
-    pub facing: math.Vec3 = math.Vec3.NEG_Z
+    pub facing: math.Vec3 = math.Vec3.Z
     /// The full angle in radians that gets the full volume. The default is all around.
     pub cone_inner: f32 = 6.2831855
     /// The full angle beyond which the volume is `cone_volume`.

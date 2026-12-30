@@ -379,7 +379,8 @@ nearly every system needs:
   turns it to its left, in radians a second.
 - `let .Some(hero) = transform.get(who) else { return }` looks at another entity. After it, `hero.pos` is its place.
 
-`+Y` is up. Things face along `+Z`, and `t.forward()` says which way that is now. `t.right()` is their right hand, `-X`.
+`+Y` is up. Things face along `+Z`: characters, walkers, cars, lamps, ears and voices. `t.forward()` says which way that is
+now, and `t.right()` is their right hand, `-X`.
 
 `blood map --sig 'math.Vec3*'` lists the rest, and `blood map --sig 'math.Quat*'` all about turning."""
 

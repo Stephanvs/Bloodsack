@@ -1,0 +1,9 @@
+# What to look at after an update
+
+The engine promises no backward compatibility before 1.0. Most changes are refused by the compiler, which says what to write. This page has the others: the ones after which a game still compiles and does something else. The newest is at the top.
+
+## December 2026
+
+- **Things face along `+Z`.** Lamps, panels and suns with a transform, ears, sounds with a cone, the walkers of `nav`, the cars of `phys3` and whatever a `cine` camera follows had their front at `-Z`. Models from glTF files have it at `+Z`, so a walker walked backwards. Now all of them face along `+Z`, and `t.right()` is `-X`. **Look at each lamp that you have turned by hand:** it shines the other way. `place.look_at(goal)` aims it, and `rotation.mul(math.Quat.from_rotation_y(std.f32.PI))` turns it as it was. The front wheels of a car made with `Car.four` are at `+Z`. 2D games, `scene.sun(way)` and `scene.look` are as before.
+- **`cx.window.close()` ends the game with the next frame.** That one is the last, and `is_closing()` says so to every hook in it, as it does when the player closes the window. In a test, take one more step before you look.
+- **`held` and `released` are never true together.** A click that began and ended between two runs of a hook is `held` in the first and `released` in the next. In a test, take one more step after a `tap` before you look for what `released` does.

@@ -91,6 +91,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/first_light/`, `examples/first_light_cli/` | A small program that draws with the GPU, and Swarm in a window |
 | `tools/shaders/` | Compiles the Slang shaders of every package for Direct3D 12 and Vulkan, and writes them into the package. Building a game does not need it |
 | `examples/cine_check/` | Camera rides and a cutscene, drawn as picture strips and measured |
+| `examples/front_check/` | Holds the engine to one front: characters, walkers, cars, lamps, ears and voices that look at a place all face it |
 | `examples/worlds_check/` | Draws and measures terrain, tile maps, a dungeon and a streamed world made with `engine/worlds` |
 | `examples/vgeo_check/` | Flies through a canyon of 842 million triangles, a forest and a crowd, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png), [`sheets/forest.png`](examples/vgeo_check/sheets/forest.png) and [`sheets/crowd.png`](examples/vgeo_check/sheets/crowd.png) show them |
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
@@ -107,6 +108,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `tools/sack/` | The command line: makes, runs, checks and packs a game |
 | `tools/core/` | Checks for people who work on the engine's core: that `sack check` finds what it should, that every example starts, that the tests notice a broken engine, and how many cycles a step takes |
 | `docs/guide.md` | How to write a game, in short programs. Start here |
+| [`docs/changes.md`](docs/changes.md) | What to look at in a game of your own after an update of the engine |
 | [`docs/api.md`](docs/api.md) | All packages in one table, each with its list of public types and functions, and the list of `sack` itself. `python3 docs/api.py` writes the lists from the source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
 | `website/` | The public site and its Cloudflare Pages build settings |

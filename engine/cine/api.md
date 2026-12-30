@@ -950,7 +950,8 @@ pub fn View3.up(v: View3) -> math.Vec3
 /// Where the camera is.
 pub fn View3.pos(v: View3) -> math.Vec3
 
-/// How the camera is turned, as a rotation of a thing that faces `-Z`.
+/// How the camera is turned, as the rotation of a thing that faces where the camera looks. Ears that hear what the camera
+/// sees get it.
 pub fn View3.rotation(v: View3) -> math.Quat
 
 /// Between two views. `t` 0 is `a` and 1 is `b`.

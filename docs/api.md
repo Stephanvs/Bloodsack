@@ -52,7 +52,8 @@ nearly every system needs:
   turns it to its left, in radians a second.
 - `let .Some(hero) = transform.get(who) else { return }` looks at another entity. After it, `hero.pos` is its place.
 
-`+Y` is up. Things face along `+Z`, and `t.forward()` says which way that is now. `t.right()` is their right hand, `-X`.
+`+Y` is up. Things face along `+Z`: characters, walkers, cars, lamps, ears and voices. `t.forward()` says which way that is
+now, and `t.right()` is their right hand, `-X`.
 
 `blood map --sig 'math.Vec3*'` lists the rest, and `blood map --sig 'math.Quat*'` all about turning.
 
@@ -1007,15 +1008,15 @@ pub struct Mesh {
 pub enum LightForm {
     /// Shines all around from one place.
     Point
-    /// Shines along `-Z`, and opens `cone` degrees wide.
+    /// Shines the way its transform faces, `+Z`, and opens `cone` degrees wide.
     Spot { cone: f32 }
     /// A glowing ball, such as a round bulb.
     Ball { radius: f32 }
     /// A glowing tube along `X`.
     Tube { length: f32, radius: f32 }
-    /// A flat panel, `width` along `X` and `height` along `Y`. It shines along `-Z` and is dark behind.
+    /// A flat panel, `width` along `X` and `height` along `Y`. It shines along `+Z` and is dark behind.
     Panel { width: f32, height: f32 }
-    /// Shines along `-Z` from very far away, on everything alike. It has no place and no range.
+    /// Shines along `+Z` from very far away, on everything alike. It has no place and no range.
     Sun
 }
 
@@ -2119,7 +2120,7 @@ pub struct Puff {
 @derive(Copy)
 pub struct Lamp {
     pub pos: math.Vec3
-    /// The way it shines: the `-Z` of its transform.
+    /// The way it shines: the `forward` of its transform.
     pub toward: math.Vec3
     /// The `X` of its transform, along which a tube lies and a panel is `width` wide. `Scene.sun` leaves it 0.
     pub right: math.Vec3
@@ -2200,7 +2201,7 @@ pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyl
 /// Bends the model that was drawn last: three rows for each of its joints, as `anim` makes them.
 pub fn Scene.bend(mut s: Scene, rows: [math.Vec4])
 
-/// Adds a light at a place. A sun shines along the place's `-Z`.
+/// Adds a light at a place. A sun, a spot and a panel shine the way the place faces, so `place.look_at(goal)` aims them.
 pub fn Scene.light(mut s: Scene, light: Light, place: Transform3)
 
 /// Adds a sun that shines this way: `scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))`. The brightest one casts shadows.

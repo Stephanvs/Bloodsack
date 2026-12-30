@@ -375,7 +375,8 @@ pub struct Car {
 }
 
 /// A car with four wheels around `body`. `half` is from the middle to a wheel: to the side, down to the
-/// springs, and to the front. The front is `-Z`, and the front wheels steer.
+/// springs, and to the front. The front is `+Z`, as for a model, and the front wheels steer. They come first, the left one before
+/// the right one.
 pub fn Car.four(body: BodyId, half: math.Vec3, radius: f32 = 0.35) -> Car
 
 /// Lets the wheels carry, drive and steer the car in the next step. Call it once before each
