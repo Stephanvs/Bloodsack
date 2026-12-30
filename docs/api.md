@@ -4,7 +4,8 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 94 types and 213 functions. Platform backends are stubs.
+namespace `sack`. The package has 94 types and 213 functions. `engine/platform` runs a
+game in a window on Windows.
 
 | Module | What it holds |
 |---|---|

@@ -161,14 +161,14 @@ def main():
     what = f"the `{name}` sketch" if is_sketch else f"the `{name}` engine package"
     whose = "the sketch's engine package" if is_sketch else "the engine package"
     noun = "sketch" if is_sketch else "package"
-    where = "Bodies exist in the\nsketch sources. " if is_sketch else ""
+    where = "Bodies exist in the\nsketch sources. Platform backends are stubs." if is_sketch else "`engine/platform` runs a\ngame in a window on Windows."
     header = f"""# API of {what}
 
 This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` to rebuild it from
 `{package.as_posix()}`.
 
 It lists every public type and signature of {whose}. Everything is in the
-namespace `sack`. The {noun} has {types} types and {functions} functions. {where}Platform backends are stubs.
+namespace `sack`. The {noun} has {types} types and {functions} functions. {where}
 
 | Module | What it holds |
 |---|---|

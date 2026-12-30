@@ -7,6 +7,7 @@
 # and `blood test` at the repository root and in every sketch workspace. It runs
 # engine/refusals.sh, engine/net/refusals.sh and engine/render-refusals.sh, and `blood check` in every fixture
 # under sketches/refusals, where the compiler must refuse with the text in expect.txt.
+# It checks that the compiled shaders of every package were made from the shaders beside them.
 # It also checks that every sketch workspace pins the same compiler as the root.
 # With --write it rewrites the quoted code and the API listings from the sources.
 # Needs `blood` and `python3` on PATH.
@@ -153,6 +154,9 @@ sh engine/net/refusals.sh || status=1
 
 echo "verify: sh engine/render-refusals.sh"
 sh engine/render-refusals.sh || status=1
+
+echo "verify: blood run tools/shaders/shaders.blood -- check"
+blood run tools/shaders/shaders.blood -- check || status=1
 
 for fixture in docs/design/sketches/refusals/*/; do
 	want=$(cat "${fixture}expect.txt")
