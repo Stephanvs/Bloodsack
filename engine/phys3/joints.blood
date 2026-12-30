@@ -1,0 +1,461 @@
+/// Joints: what holds two bodies together and what may still move.
+namespace phys3
+
+/// Names a joint. It goes stale when the joint or one of its bodies is removed.
+@derive(Copy, Eq, Show)
+pub struct JointId { priv index: u32, priv gen: u32 }
+
+/// What a joint leaves free.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum JointKind {
+    /// Turns freely around one point.
+    Ball
+    /// Turns around an axis, like a door.
+    Hinge
+    /// Slides along an axis and does not turn.
+    Slider
+    /// Leaves nothing free.
+    Fixed
+    /// Swings inside a cone around the axis, and twists around it between limits. For ragdolls.
+    Cone
+}
+
+/// What a joint's motor does: it aims for a speed with a limited strength.
+@derive(Copy, Eq)
+pub struct Motor {
+    /// Radians a second around a hinge's axis, or metres a second along a slider's.
+    pub speed: f32
+    /// Newton metres for a hinge, newtons for a slider.
+    pub strength: f32
+}
+
+/// A joint to add. The two bodies are joined as they stand when it is added.
+@derive(Copy)
+pub struct JointDesc {
+    pub kind: JointKind = JointKind.Ball
+    /// Where the joint is, in the world.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    /// The axis of a hinge, a slider or a cone, in the world. Body `b` turns or slides along it as seen
+    /// from body `a`.
+    pub axis: math.Vec3 = math.Vec3.Y
+    /// How far it may turn or slide from where it starts: radians or metres, lowest and highest. For
+    /// a cone, the twist. `None` leaves it free.
+    pub limits: Option<(f32, f32)> = .None
+    /// The half angle of a cone, in radians.
+    pub swing: f32 = 0.5
+    pub motor: Option<Motor> = .None
+    /// How hard the joint rubs: newton metres against turning, newtons against sliding. A ragdoll needs
+    /// some, or its limbs swing for ever.
+    pub friction: f32 = 0.0
+    /// True lets the two bodies collide with each other.
+    pub collide: bool = false
+}
+
+@derive(Copy)
+priv struct Joint {
+    priv gen: u32
+    priv alive: bool
+    priv kind: JointKind
+    priv a: u32
+    priv b: u32
+    /// The joint on each body, from its centre of mass. The axis is the frame's `X`.
+    priv pa: math.Vec3
+    priv pb: math.Vec3
+    priv qa: math.Quat
+    priv qb: math.Quat
+    priv limited: bool
+    priv lo: f32
+    priv hi: f32
+    priv swing: f32
+    priv motor: Option<Motor>
+    priv friction: f32
+    priv collide: bool
+    /// The impulses of the last substep: on the point, on the turn, at the limits, by the motor.
+    priv line: math.Vec3
+    priv turn: math.Vec3
+    priv low: f32
+    priv high: f32
+    priv cone: f32
+    priv drive: f32
+    priv rub: math.Vec3
+}
+
+/// Joins two bodies. `None` when one of them is gone or both are the same.
+pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, desc: JointDesc) -> Option<JointId> {
+    let .Some(ia) = find_body(s, a) else { return .None }
+    let .Some(ib) = find_body(s, b) else { return .None }
+    if ia == ib { return .None }
+    wake_body(mut s, ia.to_u32())
+    wake_body(mut s, ib.to_u32())
+    let (ba, bb) = (s.bodies[ia], s.bodies[ib])
+    let frame = math.Quat.from_rotation_arc(math.Vec3.X, unit_or(desc.axis, math.Vec3.Y))
+    let index = s.free_joints.pop() ?? s.joints.len().to_u32()
+    let gen = if index.to_u64() < s.joints.len() { s.joints[index.to_u64()].gen + 1 } else { 1 }
+    let (lo, hi) = desc.limits ?? (0.0, 0.0)
+    let joint = Joint {
+        gen, alive: true, kind: desc.kind, a: ia.to_u32(), b: ib.to_u32()
+        pa: turn_back(ba.pose.rotation, desc.at.sub(ba.center)), pb: turn_back(bb.pose.rotation, desc.at.sub(bb.center))
+        qa: ba.pose.rotation.conjugate().mul(frame), qb: bb.pose.rotation.conjugate().mul(frame)
+        limited: desc.limits.is_some(), lo: lower(lo, hi), hi: upper(lo, hi), swing: desc.swing, motor: desc.motor, friction: upper(desc.friction, 0.0), collide: desc.collide
+        line: math.Vec3.ZERO, turn: math.Vec3.ZERO, low: 0.0, high: 0.0, cone: 0.0, drive: 0.0, rub: math.Vec3.ZERO
+    }
+    if index.to_u64() < s.joints.len() { s.joints[index.to_u64()] = joint } else { s.joints.push(joint) }
+    s.bodies[ia].jointed += 1
+    s.bodies[ib].jointed += 1
+    if !desc.collide { hush(mut s, ia.to_u32(), ib.to_u32()) }
+    .Some(JointId { index, gen })
+}
+
+/// Stops two bodies from colliding, also where they touch now.
+priv fn hush(mut s: Space, a: u32, b: u32) {
+    let key = pair_key(a, b)
+    s.quiet.insert(key, (s.quiet.lookup(key) ?? 0) + 1)
+    let i: u64 = 0
+    while i < s.pairs.len() {
+        let p = s.pairs[i]
+        if pair_key(s.colliders[p.a.to_u64()].body, s.colliders[p.b.to_u64()].body) == key && !p.sensor {
+            end_touch(mut s, p)
+            let _ = s.known.remove(pair_key(p.a, p.b))
+            let _ = (try s.pairs.swap_remove(i)).ok()
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn drop_joint(mut s: Space, j: u64) {
+    let joint = s.joints[j]
+    s.joints[j].alive = false
+    s.free_joints.push(j.to_u32())
+    s.bodies[joint.a.to_u64()].jointed -= 1
+    s.bodies[joint.b.to_u64()].jointed -= 1
+    if joint.collide { return }
+    let key = pair_key(joint.a, joint.b)
+    let left = s.quiet.lookup(key) ?? 1
+    if left > 1 { s.quiet.insert(key, left - 1) } else { let _ = s.quiet.remove(key) }
+    // They may collide again, so look for the pair.
+    for b in [joint.a, joint.b] {
+        let c = s.bodies[b.to_u64()].first
+        while c != NONE {
+            s.moved.push(c)
+            c = s.colliders[c.to_u64()].next
+        }
+    }
+}
+
+priv fn find_joint(s: Space, id: JointId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < s.joints.len() && s.joints[i].alive && s.joints[i].gen == id.gen { .Some(i) } else { .None }
+}
+
+/// Takes a joint away. Does nothing when it is gone.
+pub fn Space.unjoin(mut s: Space, id: JointId) {
+    let .Some(j) = find_joint(s, id) else { return }
+    wake_body(mut s, s.joints[j].a)
+    wake_body(mut s, s.joints[j].b)
+    drop_joint(mut s, j)
+}
+
+/// Changes a joint's motor. `None` lets it swing free.
+pub fn Space.set_motor(mut s: Space, id: JointId, motor: Option<Motor>) {
+    let .Some(j) = find_joint(s, id) else { return }
+    if s.joints[j].motor != motor {
+        wake_body(mut s, s.joints[j].a)
+        wake_body(mut s, s.joints[j].b)
+    }
+    s.joints[j].motor = motor
+}
+
+/// How a joint stands now.
+@derive(Copy)
+pub struct JointState {
+    /// How far a hinge or a cone has turned around its axis, or how far a slider has slid.
+    pub position: f32
+    /// How far a cone's axis leans.
+    pub lean: f32
+    /// The distance between the two points that should be one.
+    pub error: f32
+    /// How hard the joint had to hold in the last step, in newtons. For joints that break.
+    pub load: f32
+}
+
+/// Looks at a joint. `None` when it is gone.
+pub fn Space.joint(s: Space, id: JointId) -> Option<JointState> {
+    let .Some(i) = find_joint(s, id) else { return .None }
+    let j = s.joints[i]
+    let (a, b) = (s.bodies[j.a.to_u64()], s.bodies[j.b.to_u64()])
+    let fa = a.pose.rotation.mul(j.qa)
+    let fb = b.pose.rotation.mul(j.qb)
+    let d = b.center.add(turn(b.pose.rotation, j.pb)).sub(a.center.add(turn(a.pose.rotation, j.pa)))
+    let u = turn(fa, math.Vec3.X)
+    let v = turn(fb, math.Vec3.X)
+    let along = d.dot(u)
+    let sub_dt = s.last_dt / s.tuning.substeps.to_f32()
+    .Some(JointState {
+        position: if j.kind == .Slider { along } else { twist_of(fa, fb) }
+        lean: std.f32.atan2(size(u.cross(v)), u.dot(v))
+        error: if j.kind == .Slider { size(plus(d, u, -along)) } else { size(d) }
+        load: if sub_dt > 0.0 { size(j.line) / sub_dt } else { 0.0 }
+    })
+}
+
+/// How far frame `b` is turned around the `X` axis of frame `a`.
+priv fn twist_of(a: math.Quat, b: math.Quat) -> f32 {
+    let q = a.conjugate().mul(b)
+    let angle = 2.0 * std.f32.atan2(q.x, q.w)
+    if angle > std.f32.PI { angle - std.f32.TAU } else if angle < -std.f32.PI { angle + std.f32.TAU } else { angle }
+}
+
+/// An arm after the turn `da`, exact to the third order.
+@inline
+priv fn swung(da: math.Vec3, r: math.Vec3) -> math.Vec3 {
+    let c = da.cross(r)
+    r.add(c).add(da.cross(c).scale(0.5))
+}
+
+/// `sum * I - [ra] ia [ra] - [rb] ib [rb]`: how much the gap at a point answers to an impulse there.
+priv fn point_answer(sum: f32, ia: Sym3, ib: Sym3, ra: math.Vec3, rb: math.Vec3) -> Sym3 {
+    Sym3.diagonal(math.Vec3.splat(sum)).add(arm_answer(ia, ra)).add(arm_answer(ib, rb))
+}
+
+priv fn arm_answer(m: Sym3, r: math.Vec3) -> Sym3 {
+    // The columns of `m * [r]`, then `transpose([r])` times those.
+    let c0 = m.apply(math.Vec3 { x: 0.0, y: r.z, z: -r.y })
+    let c1 = m.apply(math.Vec3 { x: -r.z, y: 0.0, z: r.x })
+    let c2 = m.apply(math.Vec3 { x: r.y, y: -r.x, z: 0.0 })
+    Sym3 {
+        xx: r.z * c0.y - r.y * c0.z, yy: r.x * c1.z - r.z * c1.x, zz: r.y * c2.x - r.x * c2.y
+        xy: r.z * c1.y - r.y * c1.z, xz: r.z * c2.y - r.y * c2.z, yz: r.x * c2.z - r.z * c2.x
+    }
+}
+
+/// The two bodies of a joint while it is solved.
+@derive(Copy)
+priv struct Ends { priv a: Motion, priv b: Motion, priv ha: Heft, priv hb: Heft }
+
+/// An impulse on `b` at `rb`, and its opposite on `a` at `ra`.
+@inline
+priv fn Ends.shove(mut e: Ends, p: math.Vec3, ra: math.Vec3, rb: math.Vec3) {
+    e.a.v = plus(e.a.v, p, -e.ha.inv_mass)
+    e.b.v = plus(e.b.v, p, e.hb.inv_mass)
+    e.a.w = e.a.w.sub(e.ha.inv_inertia.apply(ra.cross(p)))
+    e.b.w = e.b.w.add(e.hb.inv_inertia.apply(rb.cross(p)))
+}
+
+/// A turning impulse on `b`, and its opposite on `a`.
+@inline
+priv fn Ends.wring(mut e: Ends, p: math.Vec3) {
+    e.a.w = e.a.w.sub(e.ha.inv_inertia.apply(p))
+    e.b.w = e.b.w.add(e.hb.inv_inertia.apply(p))
+}
+
+/// Solves one direction of turning that may only push. `room` is what is left before the limit, and
+/// `d` the axis along which turning makes more room.
+priv fn stop_turn(mut e: Ends, d: math.Vec3, room: f32, was: f32, soft: Soft, inv_h: f32, lean: bool) -> f32 {
+    let k = d.dot(e.ha.inv_inertia.add(e.hb.inv_inertia).apply(d))
+    if k <= 0.0 { return 0.0 }
+    let bias: f32 = 0.0
+    let (mass, keep): (f32, f32) = (1.0, 0.0)
+    if room > 0.0 {
+        bias = room * inv_h
+    } else if lean {
+        bias = soft.rate * room
+        mass = soft.mass
+        keep = soft.impulse
+    }
+    let speed = d.dot(e.b.w.sub(e.a.w))
+    let next = upper(was - mass * (speed + bias) / k - keep * was, 0.0)
+    e.wring(d.scale(next - was))
+    next
+}
+
+/// The same for a direction of sliding.
+priv fn stop_slide(mut e: Ends, d: math.Vec3, ra: math.Vec3, rb: math.Vec3, room: f32, was: f32, soft: Soft, inv_h: f32, lean: bool) -> f32 {
+    let k = slide_answer(e, d, ra, rb)
+    if k <= 0.0 { return 0.0 }
+    let bias: f32 = 0.0
+    let (mass, keep): (f32, f32) = (1.0, 0.0)
+    if room > 0.0 {
+        bias = room * inv_h
+    } else if lean {
+        bias = soft.rate * room
+        mass = soft.mass
+        keep = soft.impulse
+    }
+    let next = upper(was - mass * (slide_speed(e, d, ra, rb) + bias) / k - keep * was, 0.0)
+    e.shove(d.scale(next - was), ra, rb)
+    next
+}
+
+@inline
+priv fn slide_answer(e: Ends, d: math.Vec3, ra: math.Vec3, rb: math.Vec3) -> f32 {
+    let (na, nb) = (ra.cross(d), rb.cross(d))
+    e.ha.inv_mass + e.hb.inv_mass + na.dot(e.ha.inv_inertia.apply(na)) + nb.dot(e.hb.inv_inertia.apply(nb))
+}
+
+@inline
+priv fn slide_speed(e: Ends, d: math.Vec3, ra: math.Vec3, rb: math.Vec3) -> f32 {
+    d.dot(e.b.v.sub(e.a.v)) + rb.cross(d).dot(e.b.w) - ra.cross(d).dot(e.a.w)
+}
+
+/// Whether a joint has anything to do: it does not when neither side can move.
+priv fn joint_active(s: Space, work: Work, j: Joint) -> bool {
+    if !j.alive { return false }
+    let (a, b) = (s.bodies[j.a.to_u64()], s.bodies[j.b.to_u64()])
+    work.hefts[a.slot.to_u64()].inv_mass > 0.0 || work.hefts[b.slot.to_u64()].inv_mass > 0.0
+}
+
+/// Marks the bodies that joints hold, and fits the impulses to a new step length.
+priv fn ready_joints(mut s: Space, mut work: Work, keep: f32) {
+    for i in 0..s.joints.len() {
+        let j = s.joints[i]
+        if !joint_active(s, work, j) { continue }
+        work.hefts[s.bodies[j.a.to_u64()].slot.to_u64()].held = true
+        work.hefts[s.bodies[j.b.to_u64()].slot.to_u64()].held = true
+        s.joints[i].line = j.line.scale(keep)
+        s.joints[i].turn = j.turn.scale(keep)
+        s.joints[i].low = j.low * keep
+        s.joints[i].high = j.high * keep
+        s.joints[i].cone = j.cone * keep
+        s.joints[i].drive = j.drive * keep
+        s.joints[i].rub = j.rub.scale(keep)
+    }
+}
+
+/// One pass over all joints. `warm` applies the impulses of the last substep instead of solving.
+priv fn solve_joints(mut s: Space, mut work: Work, h: f32, warm: bool, lean: bool) {
+    let soft = if lean { soften(lower(s.tuning.joint_hertz, 0.25 / h), s.tuning.joint_damping, h) } else { RIGID }
+    for i in 0..s.joints.len() {
+        if !joint_active(s, work, s.joints[i]) { continue }
+        let (ba, bb) = (s.bodies[s.joints[i].a.to_u64()], s.bodies[s.joints[i].b.to_u64()])
+        let (sa, sb) = (ba.slot.to_u64(), bb.slot.to_u64())
+        let e = Ends { a: work.motions[sa], b: work.motions[sb], ha: work.hefts[sa], hb: work.hefts[sb] }
+        solve_joint(mut s.joints[i], mut e, ba, bb, h, soft, warm, lean)
+        work.motions[sa] = e.a
+        work.motions[sb] = e.b
+    }
+}
+
+priv fn solve_joint(mut j: Joint, mut e: Ends, ba: BodyData, bb: BodyData, h: f32, soft: Soft, warm: bool, lean: bool) {
+    let inv_h = 1.0 / h
+    // Where the joint is on each body now.
+    let ra = swung(e.a.da, turn(ba.pose.rotation, j.pa))
+    let rb = swung(e.b.da, turn(bb.pose.rotation, j.pb))
+    let d = bb.center.sub(ba.center).add(e.b.dx.sub(e.a.dx)).add(rb.sub(ra))
+    let (ia, ib) = (e.ha.inv_inertia, e.hb.inv_inertia)
+    let fa = spin_by(ba.pose.rotation, e.a.da).mul(j.qa)
+    let fb = spin_by(bb.pose.rotation, e.b.da).mul(j.qb)
+    let u = turn(fa, math.Vec3.X)
+    let v = turn(fb, math.Vec3.X)
+    // A slider pushes at the point of `b`, so the arm of `a` reaches there.
+    let far = ra.add(d)
+    let axis = if j.kind == .Cone { unit_or(u.add(v), u) } else { u }
+    if warm {
+        if j.kind == .Slider {
+            e.shove(j.line.add(u.scale(j.low - j.high + j.drive)), far, rb)
+            e.wring(j.turn)
+        } else {
+            e.shove(j.line, ra, rb)
+            e.wring(j.rub)
+            e.wring(j.turn.add(axis.scale(j.low - j.high + j.drive)).add(unit_or(u.cross(v), math.Vec3.ZERO).scale(-j.cone)))
+        }
+        return
+    }
+    // Friction on an axis is a motor that aims for rest.
+    let motor = j.motor
+    if motor.is_none() && j.friction > 0.0 { motor = .Some(Motor { speed: 0.0, strength: j.friction }) }
+    if motor is .Some(m) {
+        if j.kind == .Hinge {
+            let k = u.dot(ia.add(ib).apply(u))
+            if k > 0.0 {
+                let next = std.f32.clamp(j.drive - (u.dot(e.b.w.sub(e.a.w)) - m.speed) / k, -m.strength.abs() * h, m.strength.abs() * h)
+                e.wring(u.scale(next - j.drive))
+                j.drive = next
+            }
+        } else if j.kind == .Slider {
+            let k = slide_answer(e, u, far, rb)
+            let next = std.f32.clamp(j.drive - (slide_speed(e, u, far, rb) - m.speed) / k, -m.strength.abs() * h, m.strength.abs() * h)
+            e.shove(u.scale(next - j.drive), far, rb)
+            j.drive = next
+        }
+    } else {
+        j.drive = 0.0
+    }
+    if j.friction > 0.0 && (j.kind == .Ball || j.kind == .Cone) {
+        let was = j.rub
+        j.rub = capped(was.sub(ia.add(ib).inverse().apply(e.b.w.sub(e.a.w))), j.friction * h)
+        e.wring(j.rub.sub(was))
+    }
+    if j.limited {
+        if j.kind == .Hinge || j.kind == .Cone {
+            let angle = twist_of(fa, fb)
+            j.low = stop_turn(mut e, axis, angle - j.lo, j.low, soft, inv_h, lean)
+            j.high = stop_turn(mut e, axis.neg(), j.hi - angle, j.high, soft, inv_h, lean)
+        } else if j.kind == .Slider {
+            j.low = stop_slide(mut e, u, far, rb, u.dot(d) - j.lo, j.low, soft, inv_h, lean)
+            j.high = stop_slide(mut e, u.neg(), far, rb, j.hi - u.dot(d), j.high, soft, inv_h, lean)
+        }
+    }
+    if j.kind == .Cone {
+        let c = u.cross(v)
+        let n = size(c)
+        if n > 1.0e-5 {
+            // Turning against `c` brings the axes together.
+            j.cone = stop_turn(mut e, c.scale(-1.0 / n), j.swing - std.f32.atan2(n, u.dot(v)), j.cone, soft, inv_h, lean)
+        } else {
+            j.cone = 0.0
+        }
+    }
+    if j.kind == .Fixed || j.kind == .Slider {
+        let error = if lean { turn_vector(fb.mul(fa.conjugate())) } else { math.Vec3.ZERO }
+        let want = e.b.w.sub(e.a.w).add(error.scale(soft.rate)).scale(soft.mass)
+        let p = ia.add(ib).inverse().apply(want).neg().sub(j.turn.scale(soft.impulse))
+        j.turn = j.turn.add(p)
+        e.wring(p)
+    } else if j.kind == .Hinge {
+        // Two directions across the axis.
+        let t1 = across(u)
+        let t2 = u.cross(t1)
+        let both = ia.add(ib)
+        let (k1, k2) = (both.apply(t1), both.apply(t2))
+        let w = e.b.w.sub(e.a.w)
+        let error = if lean { u.cross(v).scale(soft.rate) } else { math.Vec3.ZERO }
+        let c1 = soft.mass * t1.dot(w.add(error))
+        let c2 = soft.mass * t2.dot(w.add(error))
+        let (k11, k12, k22) = (t1.dot(k1), t1.dot(k2), t2.dot(k2))
+        let det = k11 * k22 - k12 * k12
+        if det > 0.0 {
+            let x = -(k22 * c1 - k12 * c2) / det - soft.impulse * j.turn.dot(t1)
+            let y = -(k11 * c2 - k12 * c1) / det - soft.impulse * j.turn.dot(t2)
+            let p = plus(t1.scale(x), t2, y)
+            j.turn = j.turn.add(p)
+            e.wring(p)
+        }
+    }
+    if j.kind == .Slider {
+        let t1 = across(u)
+        let t2 = u.cross(t1)
+        let (a1, b1, a2, b2) = (far.cross(t1), rb.cross(t1), far.cross(t2), rb.cross(t2))
+        let sum = e.ha.inv_mass + e.hb.inv_mass
+        let k11 = sum + a1.dot(ia.apply(a1)) + b1.dot(ib.apply(b1))
+        let k12 = a1.dot(ia.apply(a2)) + b1.dot(ib.apply(b2))
+        let k22 = sum + a2.dot(ia.apply(a2)) + b2.dot(ib.apply(b2))
+        let rate = if lean { soft.rate } else { 0.0 }
+        let c1 = soft.mass * (slide_speed(e, t1, far, rb) + rate * t1.dot(d))
+        let c2 = soft.mass * (slide_speed(e, t2, far, rb) + rate * t2.dot(d))
+        let det = k11 * k22 - k12 * k12
+        let x = -(k22 * c1 - k12 * c2) / det - soft.impulse * j.line.dot(t1)
+        let y = -(k11 * c2 - k12 * c1) / det - soft.impulse * j.line.dot(t2)
+        let p = plus(t1.scale(x), t2, y)
+        j.line = j.line.add(p)
+        e.shove(p, far, rb)
+        return
+    }
+    // The point where the two bodies meet comes last, because a gap there is what people see.
+    let k = point_answer(e.ha.inv_mass + e.hb.inv_mass, ia, ib, ra, rb)
+    let speed = e.b.v.add(e.b.w.cross(rb)).sub(e.a.v).sub(e.a.w.cross(ra))
+    let want = if lean { speed.add(d.scale(soft.rate)).scale(soft.mass) } else { speed }
+    let p = k.inverse().apply(want).neg().sub(j.line.scale(soft.impulse))
+    j.line = j.line.add(p)
+    e.shove(p, ra, rb)
+}

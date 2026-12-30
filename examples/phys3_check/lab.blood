@@ -1,0 +1,196 @@
+/// The experiment behind the choice of solver: one stack of boxes, solved in different ways with the
+/// same collision code. `blood run --release phys3_check.lab.main` prints it. `engine/phys3/SOLVER.md`
+/// quotes the result.
+namespace phys3_check.lab
+
+/// A unit box in the position-based solver.
+@derive(Copy)
+priv struct Cube { priv x: math.Vec3, priv q: math.Quat, priv v: math.Vec3, priv w: math.Vec3, priv x0: math.Vec3, priv q0: math.Quat }
+
+@derive(Copy)
+priv struct Mark { priv a: u64, priv b: u64, priv n: math.Vec3, priv ra: math.Vec3, priv rb: math.Vec3, priv push: f32 }
+
+/// One over the mass and over the inertia of a unit box of 1000 kg. Box 0 is the floor.
+priv const INV_MASS: f32 = 0.001
+priv const INV_INERTIA: f32 = 0.006
+
+/// Moves both ends of a contact by the correction `p`, given at the arms `ra` and `rb`.
+priv fn correct(mut cubes: Vec<Cube>, a: u64, b: u64, p: math.Vec3, ra: math.Vec3, rb: math.Vec3) {
+    if a > 0 {
+        cubes[a].x = phys3.plus(cubes[a].x, p, -INV_MASS)
+        cubes[a].q = phys3.spin_by(cubes[a].q, ra.cross(p).scale(-INV_INERTIA))
+    }
+    cubes[b].x = phys3.plus(cubes[b].x, p, INV_MASS)
+    cubes[b].q = phys3.spin_by(cubes[b].q, rb.cross(p).scale(INV_INERTIA))
+}
+
+priv fn answer(a: u64, d: math.Vec3, ra: math.Vec3, rb: math.Vec3) -> f32 {
+    let (na, nb) = (ra.cross(d), rb.cross(d))
+    INV_MASS + INV_INERTIA * nb.dot(nb) + if a > 0 { INV_MASS + INV_INERTIA * na.dot(na) } else { 0.0 }
+}
+
+/// How fast box `b` moves against box `a` at a contact.
+priv fn slip_speed(cubes: Vec<Cube>, m: Mark, ra: math.Vec3, rb: math.Vec3) -> math.Vec3 {
+    let va = if m.a == 0 { math.Vec3.ZERO } else { cubes[m.a].v.add(cubes[m.a].w.cross(ra)) }
+    cubes[m.b].v.add(cubes[m.b].w.cross(rb)).sub(va)
+}
+
+/// Takes the speed `speed` along `d` away, with an impulse of at most `most`.
+priv fn kick(mut cubes: Vec<Cube>, m: Mark, d: math.Vec3, speed: f32, most: f32, ra: math.Vec3, rb: math.Vec3) {
+    let p = -std.f32.min(speed / answer(m.a, d, ra, rb), most)
+    if m.a > 0 {
+        cubes[m.a].v = phys3.plus(cubes[m.a].v, d, -p * INV_MASS)
+        cubes[m.a].w = cubes[m.a].w.sub(ra.cross(d).scale(p * INV_INERTIA))
+    }
+    cubes[m.b].v = phys3.plus(cubes[m.b].v, d, p * INV_MASS)
+    cubes[m.b].w = cubes[m.b].w.add(rb.cross(d).scale(p * INV_INERTIA))
+}
+
+/// Extended position based dynamics for rigid bodies, after Müller and others (2020): substeps with
+/// one pass each, stiff contacts, and friction on positions and on velocities. Returns the sag of
+/// the top box and the furthest any box moved after `SETTLED`, in millimetres.
+pub fn xpbd_stack(count: u64, substeps: u64, seconds: u64) -> (f32, f32, bool) {
+    let lib = phys3.Library.new()
+    let floor = lib.solid(phys3.Shape.box(200.0, 1.0, 200.0))
+    let cube = lib.solid(phys3.Shape.box(1.0, 1.0, 1.0))
+    let still = Cube { x: math.Vec3.new(0.0, -0.5, 0.0), q: math.Quat.IDENTITY, v: math.Vec3.ZERO, w: math.Vec3.ZERO, x0: math.Vec3.ZERO, q0: math.Quat.IDENTITY }
+    let cubes: Vec<Cube> = [still]
+    for i in 0..count { cubes.push(Cube { x: math.Vec3.new(0.0, 0.5 + i.to_f32(), 0.0), ..still }) }
+    let h = phys3_check.DT / substeps.to_f32()
+    let from: Vec<math.Vec3> = []
+    let spots: Vec<phys3.Spot> = []
+    for step in 0..(seconds * 60) {
+        if step == phys3_check.SETTLED * 60 { from = cubes.map { c => c.x } }
+        let marks: Vec<Mark> = []
+        for b in 1..=count {
+            let a = b - 1
+            let fa = phys3.Pose { pos: cubes[a].x, rotation: cubes[a].q }.frame()
+            let fb = phys3.Pose { pos: cubes[b].x, rotation: cubes[b].q }.frame()
+            spots.clear()
+            phys3.collide_convex(lib, if a == 0 { floor } else { cube }, cube, fb.of_in(fa), 0.02, mut spots)
+            for s in spots {
+                // The arms are kept on each body, so the gap can be measured again in every substep.
+                let half = s.normal.scale(0.5 * s.gap)
+                marks.push(Mark { a, b, n: phys3.into_world(fa.axes, s.normal), ra: s.at.sub(half), rb: fb.point_back(fa.point(s.at.add(half))), push: 0.0 })
+            }
+        }
+        for _ in 0..substeps {
+            for i in 1..=count {
+                let c = cubes[i]
+                let v = c.v.add(math.Vec3.new(0.0, -9.81 * h, 0.0))
+                cubes[i] = Cube { x: phys3.plus(c.x, v, h), q: phys3.spin_by(c.q, c.w.scale(h)), v, w: c.w, x0: c.x, q0: c.q }
+            }
+            for k in 0..marks.len() {
+                let m = marks[k]
+                let (ra, rb) = (phys3.turn(cubes[m.a].q, m.ra), phys3.turn(cubes[m.b].q, m.rb))
+                let gap = m.n.dot(cubes[m.b].x.add(rb).sub(cubes[m.a].x).sub(ra))
+                marks[k].push = 0.0
+                if gap >= 0.0 { continue }
+                let push = -gap / answer(m.a, m.n, ra, rb)
+                marks[k].push = push
+                correct(mut cubes, m.a, m.b, m.n.scale(push), ra, rb)
+                // Static friction takes back the sideways slip of this substep, within the cone.
+                let (sa, sb) = (phys3.turn(cubes[m.a].q, m.ra), phys3.turn(cubes[m.b].q, m.rb))
+                let da = if m.a == 0 { math.Vec3.ZERO } else { cubes[m.a].x.add(sa).sub(cubes[m.a].x0).sub(phys3.turn(cubes[m.a].q0, m.ra)) }
+                let db = cubes[m.b].x.add(sb).sub(cubes[m.b].x0).sub(phys3.turn(cubes[m.b].q0, m.rb))
+                let slip = db.sub(da)
+                slip = phys3.plus(slip, m.n, -slip.dot(m.n))
+                let far = phys3.size(slip)
+                if far < 1.0e-9 { continue }
+                let t = slip.scale(1.0 / far)
+                let hold = far / answer(m.a, t, sa, sb)
+                if hold < 0.6 * push { correct(mut cubes, m.a, m.b, t.scale(-hold), sa, sb) }
+            }
+            for i in 1..=count {
+                let c = cubes[i]
+                let turned = phys3.turn_vector(c.q.mul(c.q0.conjugate()))
+                cubes[i] = Cube { v: c.x.sub(c.x0).scale(1.0 / h), w: turned.scale(1.0 / h), ..c }
+            }
+            // Contacts take the speed that the correction added, and friction takes the slip.
+            for m in marks {
+                if m.push == 0.0 { continue }
+                let (ra, rb) = (phys3.turn(cubes[m.a].q, m.ra), phys3.turn(cubes[m.b].q, m.rb))
+                kick(mut cubes, m, m.n, slip_speed(cubes, m, ra, rb).dot(m.n), std.f32.INFINITY, ra, rb)
+                let v = slip_speed(cubes, m, ra, rb)
+                let side = phys3.plus(v, m.n, -v.dot(m.n))
+                let speed = phys3.size(side)
+                if speed > 1.0e-9 { kick(mut cubes, m, side.scale(1.0 / speed), speed, 0.6 * m.push / h, ra, rb) }
+            }
+        }
+    }
+    let drift: f32 = 0.0
+    for i in 1..=count { drift = std.f32.max(drift, cubes[i].x.distance(from[i])) }
+    let sag = count.to_f32() - 0.5 - cubes[count].x.y
+    (sag * 1000.0, drift * 1000.0, sag < 0.3)
+}
+
+priv fn line(mut out: str, name: str, sag: f32, drift: f32, standing: bool, ms: f32) {
+    let state = if standing { "stands" } else { "fell" }
+    out.push("| $name | ${phys3_check.show(sag)} | ${phys3_check.show(drift)} | $state | ${phys3_check.show(ms)} |\n")
+}
+
+priv fn soft_line(mut out: str, name: str, tuning: phys3.Tuning, count: u64) {
+    let from = std.perf.now_ns()
+    let r = phys3_check.check_stack(tuning, count, 10)
+    line(mut out, name, r.sag, r.drift, r.standing, (std.perf.now_ns() - from).to_f32() / 600.0e6)
+}
+
+/// One line about a pile of 300 boxes on hills and about a chain with a heavy end.
+priv fn hard_line(mut out: str, name: str, tuning: phys3.Tuning) {
+    let p = phys3_check.pile(tuning, 300)
+    let deepest: f32 = 0.0
+    let from = std.perf.now_ns()
+    for i in 0..300 {
+        p.step(phys3_check.DT)
+        if i >= 60 { deepest = std.f32.max(deepest, p.measure().overlap) }
+    }
+    let ms = (std.perf.now_ns() - from).to_f32() / 300.0e6
+    let c = phys3_check.chain(tuning, 12)
+    let gap: f32 = 0.0
+    for _ in 0..300 {
+        c.step(phys3_check.DT)
+        gap = std.f32.max(gap, c.measure().joint_error)
+    }
+    let m = p.measure()
+    out.push("| $name | ${phys3_check.show(deepest * 1000.0)} | ${phys3_check.show(m.mean_overlap * 1000.0)} | ${m.awake} | ${phys3_check.show(gap * 1000.0)} | ${phys3_check.show(ms)} |\n")
+}
+
+/// One line about joints: a heavy chain, and a pendulum that should keep its energy.
+priv fn joint_line(mut out: str, name: str, tuning: phys3.Tuning) {
+    let c = phys3_check.chain(tuning, 12)
+    let gap: f32 = 0.0
+    for _ in 0..600 {
+        c.step(phys3_check.DT)
+        gap = std.f32.max(gap, c.measure().joint_error)
+    }
+    let (drift, wide) = phys3_check.check_pendulum(tuning)
+    out.push("| $name | ${phys3_check.show(gap * 1000.0)} | ${phys3_check.show(wide)} | ${phys3_check.show(drift)} |\n")
+}
+
+/// Prints the comparison for a stack of 10. A number gives another height. `pile` compares
+/// settings on a pile instead, and `joints` compares how joints are damped.
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let settings: [(u32, f32); 4] = [(2, 24.0), (4, 30.0), (4, 48.0), (8, 96.0)]
+    if args.len() > 0 && args[0] == "pile" {
+        let out = "| Substeps, Hz | Pile: deepest overlap, mm | Mean overlap, mm | Awake after 5 s | Chain: widest gap, mm | Pile: ms a step |\n|---|---|---|---|---|---|\n"
+        for t in settings { hard_line(mut out, "${t.0}, ${t.1}", phys3.Tuning { substeps: t.0, contact_hertz: t.1 }) }
+        std.sys.Stdio.write_out(out)?
+        return
+    }
+    if args.len() > 0 && args[0] == "joints" {
+        let out = "| Substeps, damping | Heavy chain: widest gap, mm | Pendulum: widest gap, mm | Pendulum: energy drift in 10 s, % of a swing |\n|---|---|---|---|\n"
+        for n in [4u32, 8] { for d in [1.0f32, 2.0, 3.0, 5.0] { joint_line(mut out, "$n, $d", phys3.Tuning { substeps: n, joint_damping: d }) } }
+        std.sys.Stdio.write_out(out)?
+        return
+    }
+    let count = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 10 } else { 10 }
+    let out = "$count boxes for 10 s\n\n| Solver | Sag, mm | Drift after second 5, mm | At the end | ms a step |\n|---|---|---|---|---|\n"
+    for t in settings { soft_line(mut out, "soft step, ${t.0} substeps, ${t.1} Hz", phys3.Tuning { substeps: t.0, contact_hertz: t.1 }, count) }
+    for n in [4u64, 8, 20] {
+        let from = std.perf.now_ns()
+        let (sag, drift, standing) = xpbd_stack(count, n, 10)
+        line(mut out, "XPBD, $n substeps", sag, drift, standing, (std.perf.now_ns() - from).to_f32() / 600.0e6)
+    }
+    std.sys.Stdio.write_out(out)?
+}

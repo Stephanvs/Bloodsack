@@ -1,0 +1,643 @@
+/// Where two convex shapes touch.
+///
+/// Every function here works in the space of the first shape and adds contact points to a list. The
+/// normal points from the first shape to the second. A point lies halfway between the two surfaces.
+/// `margin` is how far apart two surfaces may be and still count.
+///
+/// Cores are points, segments and flat-faced hulls, and for those the separating axis test gives the
+/// exact depth. That is why no expanding polytope search (EPA) is here.
+namespace phys3
+
+/// One contact point.
+@derive(Copy)
+pub struct Spot {
+    pub normal: math.Vec3
+    pub at: math.Vec3
+    /// The distance between the surfaces. Below zero when they overlap.
+    pub gap: f32
+    /// Names the features that touch, so the point is recognised in the next step.
+    pub id: u32
+}
+
+/// An edge contact must be better than a face contact by this much, because a face gives up to four
+/// points and an edge gives one.
+priv const FACE_BONUS: f32 = 0.0025
+/// The second shape's face must be better than the first's by this much, so that the choice does not
+/// flip between steps.
+priv const FIRST_BONUS: f32 = 0.0005
+
+/// Mixes feature numbers into one id.
+@inline
+@overflow(wrap)
+priv fn blend(a: u32, b: u32, c: u32) -> u32 {
+    let h = (a + 0x9e37_79b9) * 0x85eb_ca6b
+    h = (h ^ (h >> 15) ^ b) * 0xc2b2_ae35
+    h = (h ^ (h >> 13) ^ c) * 0x27d4_eb2f
+    h ^ (h >> 16)
+}
+
+/// The closest points of two segments, as fractions along each.
+priv fn closest_on_segments(p0: math.Vec3, p1: math.Vec3, q0: math.Vec3, q1: math.Vec3) -> (f32, f32) {
+    let d1 = p1.sub(p0)
+    let d2 = q1.sub(q0)
+    let r = p0.sub(q0)
+    let a = d1.dot(d1)
+    let e = d2.dot(d2)
+    let f = d2.dot(r)
+    if a < 1.0e-12 && e < 1.0e-12 { return (0.0, 0.0) }
+    if a < 1.0e-12 { return (0.0, unit_range(f / e)) }
+    let c = d1.dot(r)
+    if e < 1.0e-12 { return (unit_range(-c / a), 0.0) }
+    let b = d1.dot(d2)
+    let denom = a * e - b * b
+    let s = if denom > 1.0e-6 * a * e { unit_range((b * f - c * e) / denom) } else { 0.5 }
+    let t = (b * s + f) / e
+    if t < 0.0 { return (unit_range(-c / a), 0.0) }
+    if t > 1.0 { return (unit_range((b - c) / a), 1.0) }
+    (s, t)
+}
+
+@inline
+priv fn unit_range(x: f32) -> f32 { lower(upper(x, 0.0), 1.0) }
+
+/// A ball at `c` against a ball or a capsule whose core is the segment `p0` to `p1`.
+priv fn rod_ball(p0: math.Vec3, p1: math.Vec3, ra: f32, c: math.Vec3, rb: f32, margin: f32, mut out: Vec<Spot>) {
+    let d = p1.sub(p0)
+    let n2 = d.dot(d)
+    let t = if n2 > 1.0e-12 { unit_range(c.sub(p0).dot(d) / n2) } else { 0.0 }
+    let on = plus(p0, d, t)
+    let v = c.sub(on)
+    let dist = size(v)
+    let gap = dist - ra - rb
+    if gap > margin { return }
+    let normal = unit_or(v, if n2 > 1.0e-12 { across(d.scale(1.0 / std.f32.sqrt(n2))) } else { math.Vec3.Y })
+    out.push(Spot { normal, at: plus(on, normal, ra + gap * 0.5), gap, id: 1 })
+}
+
+/// Two capsules. The first runs from `-a` to `a`, the second from `q0` to `q1`.
+priv fn rod_rod(a: math.Vec3, ra: f32, q0: math.Vec3, q1: math.Vec3, rb: f32, margin: f32, mut out: Vec<Spot>) {
+    let p0 = a.neg()
+    let (s, t) = closest_on_segments(p0, a, q0, q1)
+    let pa = plus(p0, a, 2.0 * s)
+    let pb = plus(q0, q1.sub(q0), t)
+    let v = pb.sub(pa)
+    let dist = size(v)
+    let gap = dist - ra - rb
+    if gap > margin { return }
+    let da = unit_or(a, math.Vec3.Y)
+    let db = unit_or(q1.sub(q0), math.Vec3.Y)
+    let normal = unit_or(v, unit_or(da.cross(db), across(da)))
+    if da.cross(db).dot(da.cross(db)) < 0.0025 {
+        // Side by side: one point at each end of the stretch they share.
+        let half = size(a)
+        let k0 = q0.dot(da)
+        let k1 = q1.dot(da)
+        let lo = upper(lower(k0, k1), -half)
+        let hi = lower(upper(k0, k1), half)
+        if hi - lo > 0.1 * lower(ra, rb) && (k1 - k0).abs() > 1.0e-6 {
+            for end in 0..2 {
+                let k = if end == 0 { lo } else { hi }
+                let on = da.scale(k)
+                let other = plus(q0, q1.sub(q0), (k - k0) / (k1 - k0))
+                let g = other.sub(on).dot(normal) - ra - rb
+                if g <= margin { out.push(Spot { normal, at: plus(on, normal, ra + g * 0.5), gap: g, id: 2 + end.to_u32() }) }
+            }
+            return
+        }
+    }
+    out.push(Spot { normal, at: plus(pa, normal, ra + gap * 0.5), gap, id: 1 })
+}
+
+/// A box against a ball at `c`.
+priv fn cuboid_ball(half: math.Vec3, c: math.Vec3, radius: f32, margin: f32, mut out: Vec<Spot>) {
+    let on = lower3(upper3(c, half.neg()), half)
+    let v = c.sub(on)
+    let n2 = v.dot(v)
+    if n2 > 1.0e-12 {
+        let dist = std.f32.sqrt(n2)
+        let gap = dist - radius
+        if gap > margin { return }
+        let normal = v.scale(1.0 / dist)
+        out.push(Spot { normal, at: plus(on, normal, gap * 0.5), gap, id: 1 })
+        return
+    }
+    // The centre is inside: out through the nearest face.
+    let room = half.sub(c.abs())
+    let normal = if room.x <= room.y && room.x <= room.z { math.Vec3 { x: if c.x < 0.0 { -1.0 } else { 1.0 }, y: 0.0, z: 0.0 } }
+        else if room.y <= room.z { math.Vec3 { x: 0.0, y: if c.y < 0.0 { -1.0 } else { 1.0 }, z: 0.0 } }
+        else { math.Vec3 { x: 0.0, y: 0.0, z: if c.z < 0.0 { -1.0 } else { 1.0 } } }
+    let depth = lower(room.x, lower(room.y, room.z))
+    let gap = -depth - radius
+    out.push(Spot { normal, at: plus(c, normal, depth + gap * 0.5), gap, id: 1 })
+}
+
+/// A hull against a ball at `c`.
+priv fn hull_ball(h: Hull, core: [math.Vec3], c: math.Vec3, radius: f32, margin: f32, mut out: Vec<Spot>) {
+    let near = closest(h.points, core, Pose.at(c).frame())
+    if near.distance > 0.0 {
+        let gap = near.distance - radius
+        if gap <= margin { out.push(Spot { normal: near.normal, at: plus(near.on_a, near.normal, gap * 0.5), gap, id: 1 }) }
+        return
+    }
+    let best = h.planes[0]
+    for s in h.planes { if s.distance(c) > best.distance(c) { best = s } }
+    let depth = best.distance(c)
+    let gap = depth - radius
+    out.push(Spot { normal: best.normal, at: plus(c, best.normal, gap * 0.5 - depth), gap, id: 1 })
+}
+
+/// The face whose normal is closest to `n`.
+priv fn face_towards(h: Hull, n: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let most: f32 = -2.0
+    for f in 0..h.planes.len() {
+        let d = h.planes[f].normal.dot(n)
+        if d > most {
+            most = d
+            best = f
+        }
+    }
+    best
+}
+
+/// The face that looks towards `n` most, among those that hold the corner furthest along `n`. On an
+/// uneven hull the face that looks that way most of all need not hold that corner.
+priv fn face_at_top(h: Hull, n: math.Vec3) -> u64 {
+    let top = furthest(h.points, n).to_u32()
+    let best: u64 = 0
+    let most: f32 = -2.0
+    for f in 0..h.planes.len() {
+        let d = h.planes[f].normal.dot(n)
+        if d <= most { continue }
+        for i in h.starts[f]..h.starts[f + 1] {
+            if h.corners[i.to_u64()] == top {
+                most = d
+                best = f
+                break
+            }
+        }
+    }
+    best
+}
+
+/// The part of the segment above face `f`, as two fractions. The first is larger when none is.
+priv fn above_face(h: Hull, f: u64, p0: math.Vec3, p1: math.Vec3) -> (f32, f32) {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let n = h.planes[f].normal
+    let from = h.starts[f].to_u64()
+    let to = h.starts[f + 1].to_u64()
+    for i in from..to {
+        let a = h.points[h.corners[i].to_u64()]
+        let b = h.points[h.corners[if i + 1 == to { from } else { i + 1 }].to_u64()]
+        trim(b.sub(a).cross(n), a, p0, p1, mut lo, mut hi)
+    }
+    (lo, hi)
+}
+
+/// Shortens a stretch of the segment to what lies behind the plane through `on` that faces `out`.
+@inline
+priv fn trim(out: math.Vec3, on: math.Vec3, p0: math.Vec3, p1: math.Vec3, mut lo: f32, mut hi: f32) {
+    let d0 = out.dot(p0.sub(on))
+    let d1 = out.dot(p1.sub(on))
+    if d0 > 0.0 && d1 > 0.0 {
+        lo = 1.0
+        hi = 0.0
+    } else if d0 > 0.0 {
+        lo = upper(lo, d0 / (d0 - d1))
+    } else if d1 > 0.0 {
+        hi = lower(hi, d0 / (d0 - d1))
+    }
+}
+
+/// A hull against a capsule whose core is the segment `p0` to `p1`.
+priv fn hull_rod(h: Hull, core: [math.Vec3], place: Frame, radius: f32, margin: f32, mut out: Vec<Spot>) {
+    let p0 = place.point(core[0])
+    let p1 = place.point(core[1])
+    let near = closest(h.points, core, place)
+    if near.distance > 0.0 {
+        let gap = near.distance - radius
+        if gap > margin { return }
+        let f = face_towards(h, near.normal)
+        if h.planes[f].normal.dot(near.normal) > 0.998 && rod_on_face(h, f, p0, p1, radius, margin, mut out) { return }
+        out.push(Spot { normal: near.normal, at: plus(near.on_a, near.normal, gap * 0.5), gap, id: 1 })
+        return
+    }
+    // The core is inside. Out along the axis that takes the shortest way.
+    let face: u64 = 0
+    let most = std.f32.NEG_INFINITY
+    for f in 0..h.planes.len() {
+        let d = lower(h.planes[f].distance(p0), h.planes[f].distance(p1))
+        if d > most {
+            most = d
+            face = f
+        }
+    }
+    let along = unit_or(p1.sub(p0), math.Vec3.Y)
+    let edge: Option<math.Vec3> = .None
+    for d in h.directions {
+        let c = d.cross(along)
+        if c.dot(c) < 0.001 { continue }
+        for flip in 0..2 {
+            let n = unit_or(if flip == 0 { c } else { c.neg() }, math.Vec3.Y)
+            let g = p0.dot(n) - h.points[furthest(h.points, n)].dot(n)
+            if g > most + FACE_BONUS {
+                most = g
+                edge = .Some(n)
+            }
+        }
+    }
+    if edge is .Some(n) {
+        let (on, other) = edges_along(h, n, p0, p1)
+        let gap = other.sub(on).dot(n) - radius
+        out.push(Spot { normal: n, at: plus(on, n, gap * 0.5), gap, id: 4 })
+        return
+    }
+    if !rod_on_face(h, face, p0, p1, radius, margin, mut out) {
+        let n = h.planes[face].normal
+        let deep = if h.planes[face].distance(p0) < h.planes[face].distance(p1) { p0 } else { p1 }
+        let gap = h.planes[face].distance(deep) - radius
+        out.push(Spot { normal: n, at: plus(deep, n, gap * 0.5 - h.planes[face].distance(deep)), gap, id: 1 })
+    }
+}
+
+/// Two points where a capsule lies on a face. False when it lies beside the face.
+priv fn rod_on_face(h: Hull, f: u64, p0: math.Vec3, p1: math.Vec3, radius: f32, margin: f32, mut out: Vec<Spot>) -> bool {
+    let (lo, hi) = above_face(h, f, p0, p1)
+    if hi < lo { return false }
+    let s = h.planes[f]
+    let any = false
+    for end in 0..2 {
+        let p = plus(p0, p1.sub(p0), if end == 0 { lo } else { hi })
+        let d = s.distance(p)
+        if d - radius <= margin {
+            out.push(Spot { normal: s.normal, at: plus(p, s.normal, (d - radius) * 0.5 - d), gap: d - radius, id: 2 + end.to_u32() })
+            any = true
+        }
+    }
+    any
+}
+
+/// The closest points of the segment and the hull's edge that is furthest along `n`.
+priv fn edges_along(h: Hull, n: math.Vec3, p0: math.Vec3, p1: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let top = h.points[furthest(h.points, n)].dot(n)
+    let least = std.f32.INFINITY
+    let found = (h.points[furthest(h.points, n)], p0)
+    for e in h.edges {
+        let a = h.points[e.0.to_u64()]
+        let b = h.points[e.1.to_u64()]
+        if a.dot(n) < top - 0.001 * h.reach || b.dot(n) < top - 0.001 * h.reach { continue }
+        let (s, t) = closest_on_segments(a, b, p0, p1)
+        let on = plus(a, b.sub(a), s)
+        let other = plus(p0, p1.sub(p0), t)
+        // Sideways distance only: along `n` the two may overlap.
+        let v = other.sub(on)
+        let side = plus(v, n, -v.dot(n))
+        if side.dot(side) < least {
+            least = side.dot(side)
+            found = (on, other)
+        }
+    }
+    found
+}
+
+/// A corner of a face while it is cut to size, in the space of the reference face: `z` is the height
+/// above it.
+@derive(Copy)
+priv struct Cut { priv p: math.Vec3, priv id: u32 }
+
+priv const NO_CUT: Cut = Cut { p: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, id: 0 }
+
+/// Keeps the part of the polygon where `side.dot(p) <= limit`.
+priv fn cut(from: [Cut], n: u64, mut to: [Cut], side: math.Vec3, limit: f32, tag: u32) -> u64 {
+    let kept: u64 = 0
+    if n == 0 { return 0 }
+    let prev = from[n - 1]
+    let dp = side.dot(prev.p) - limit
+    for i in 0..n {
+        let next = from[i]
+        let dn = side.dot(next.p) - limit
+        if (dp <= 0.0) != (dn <= 0.0) && kept < to.len() {
+            let t = dp / (dp - dn)
+            to[kept] = Cut { p: plus(prev.p, next.p.sub(prev.p), t), id: blend(lower_id(prev.id, next.id), upper_id(prev.id, next.id), tag) }
+            kept += 1
+        }
+        if dn <= 0.0 && kept < to.len() {
+            to[kept] = next
+            kept += 1
+        }
+        prev = next
+        dp = dn
+    }
+    kept
+}
+
+@inline
+priv fn lower_id(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+@inline
+priv fn upper_id(a: u32, b: u32) -> u32 { if a < b { b } else { a } }
+
+/// The parts of `v` in the order that makes axis `k` the last.
+@inline
+priv fn cycled(v: math.Vec3, k: u32) -> math.Vec3 {
+    if k == 0 { math.Vec3 { x: v.y, y: v.z, z: v.x } } else if k == 1 { math.Vec3 { x: v.z, y: v.x, z: v.y } } else { v }
+}
+
+@inline
+priv fn uncycled(v: math.Vec3, k: u32) -> math.Vec3 {
+    if k == 0 { math.Vec3 { x: v.z, y: v.x, z: v.y } } else if k == 1 { math.Vec3 { x: v.y, y: v.z, z: v.x } } else { v }
+}
+
+/// Which of the 15 axes that can separate two boxes does it best.
+@derive(Copy)
+priv struct BestAxis { priv gap: f32, priv code: u32 }
+
+@inline
+priv fn offer_axis(mut b: BestAxis, gap: f32, code: u32, bonus: f32) {
+    if gap > b.gap + bonus {
+        b.gap = gap
+        b.code = code
+    }
+}
+
+/// Two boxes. `place` is where the second one is.
+priv fn cuboid_cuboid(ha: math.Vec3, hb: math.Vec3, place: Frame, margin: f32, mut out: Vec<Spot>) {
+    let r = place.axes
+    let t = place.pos
+    let cx = r.x_axis.abs()
+    let cy = r.y_axis.abs()
+    let cz = r.z_axis.abs()
+    // The faces of the first box.
+    let ga = t.abs().sub(ha).sub(cx.scale(hb.x)).sub(cy.scale(hb.y)).sub(cz.scale(hb.z))
+    if ga.x > margin || ga.y > margin || ga.z > margin { return }
+    // The faces of the second.
+    let tb = into_local(r, t)
+    let gb = tb.abs().sub(hb).sub(math.Vec3 { x: cx.dot(ha), y: cy.dot(ha), z: cz.dot(ha) })
+    if gb.x > margin || gb.y > margin || gb.z > margin { return }
+    let best = BestAxis { gap: ga.x, code: 0 }
+    offer_axis(mut best, ga.y, 1, 0.0)
+    offer_axis(mut best, ga.z, 2, 0.0)
+    offer_axis(mut best, gb.x, 3, FIRST_BONUS)
+    offer_axis(mut best, gb.y, 4, if best.code < 3 { FIRST_BONUS } else { 0.0 })
+    offer_axis(mut best, gb.z, 5, if best.code < 3 { FIRST_BONUS } else { 0.0 })
+    let face = best
+    // The nine pairs of edges. Axis `i` of the first box crossed with axis `j` of the second.
+    for j in 0..3 {
+        let b = if j == 0 { r.x_axis } else if j == 1 { r.y_axis } else { r.z_axis }
+        let a = b.abs()
+        let (h1, h2) = if j == 0 { (hb.y, hb.z) } else if j == 1 { (hb.z, hb.x) } else { (hb.x, hb.y) }
+        let (c1, c2) = if j == 0 { (cy, cz) } else if j == 1 { (cz, cx) } else { (cx, cy) }
+        let lx = 1.0 - b.x * b.x
+        if lx > 1.0e-4 {
+            let g = ((t.z * b.y - t.y * b.z).abs() - ha.y * a.z - ha.z * a.y - h1 * c2.x - h2 * c1.x) / std.f32.sqrt(lx)
+            if g > margin { return }
+            offer_axis(mut best, g, 6 + j.to_u32(), FACE_BONUS)
+        }
+        let ly = 1.0 - b.y * b.y
+        if ly > 1.0e-4 {
+            let g = ((t.x * b.z - t.z * b.x).abs() - ha.x * a.z - ha.z * a.x - h1 * c2.y - h2 * c1.y) / std.f32.sqrt(ly)
+            if g > margin { return }
+            offer_axis(mut best, g, 9 + j.to_u32(), if best.code < 6 { FACE_BONUS } else { 0.0 })
+        }
+        let lz = 1.0 - b.z * b.z
+        if lz > 1.0e-4 {
+            let g = ((t.y * b.x - t.x * b.y).abs() - ha.x * a.y - ha.y * a.x - h1 * c2.z - h2 * c1.z) / std.f32.sqrt(lz)
+            if g > margin { return }
+            offer_axis(mut best, g, 12 + j.to_u32(), if best.code < 6 { FACE_BONUS } else { 0.0 })
+        }
+    }
+    if best.code >= 6 {
+        cuboid_edges(ha, hb, place, (best.code - 6) / 3, (best.code - 6) % 3, best.gap, mut out)
+    } else if face.code < 3 {
+        cuboid_face(ha, hb, place, face.code, margin, mut out)
+    } else {
+        // Seen from the second box, and then turned back.
+        let back = Frame { pos: tb.neg(), axes: math.Mat3 {
+            x_axis: math.Vec3 { x: r.x_axis.x, y: r.y_axis.x, z: r.z_axis.x }
+            y_axis: math.Vec3 { x: r.x_axis.y, y: r.y_axis.y, z: r.z_axis.y }
+            z_axis: math.Vec3 { x: r.x_axis.z, y: r.y_axis.z, z: r.z_axis.z }
+        } }
+        let start = out.len()
+        cuboid_face(hb, ha, back, face.code - 3, margin, mut out)
+        for i in start..out.len() {
+            let s = out[i]
+            out[i] = Spot { normal: into_world(r, s.normal).neg(), at: place.point(s.at), gap: s.gap, id: s.id ^ 0x8000_0000 }
+        }
+    }
+}
+
+/// The contact of the face of box `ha` across axis `k` with the face of the other box that looks at it.
+priv fn cuboid_face(ha: math.Vec3, hb: math.Vec3, place: Frame, k: u32, margin: f32, mut out: Vec<Spot>) {
+    // From here on the reference face lies across `z` and looks up.
+    let flip: f32 = if along_axis(place.pos, k) < 0.0 { -1.0 } else { 1.0 }
+    let h = cycled(ha, k)
+    let c = cycled(place.pos, k)
+    let bx = cycled(place.axes.x_axis, k)
+    let by = cycled(place.axes.y_axis, k)
+    let bz = cycled(place.axes.z_axis, k)
+    // The face of the other box that looks down the most.
+    let m: u32 = if bx.z.abs() >= by.z.abs() && bx.z.abs() >= bz.z.abs() { 0 } else if by.z.abs() >= bz.z.abs() { 1 } else { 2 }
+    let (n, u, v) = if m == 0 { (bx, by.scale(hb.y), bz.scale(hb.z)) } else if m == 1 { (by, bz.scale(hb.z), bx.scale(hb.x)) } else { (bz, bx.scale(hb.x), by.scale(hb.y)) }
+    let facing: f32 = if n.z * flip > 0.0 { -1.0 } else { 1.0 }
+    let mid = plus(c, n, facing * along_axis(hb, m))
+    let tag = 1 + k + 4 * m + if flip < 0.0 { 16 } else { 0 } + if facing < 0.0 { 32 } else { 0 }
+    let p: [Cut; 12] = [NO_CUT; 12]
+    let q: [Cut; 12] = [NO_CUT; 12]
+    let inside = true
+    let corners: [math.Vec3; 4] = [mid.sub(u).sub(v), mid.add(u).sub(v), mid.add(u).add(v), mid.sub(u).add(v)]
+    for i in 0..4 {
+        p[i] = Cut { p: corners[i], id: tag * 8 + i.to_u32() }
+        if corners[i].x.abs() > h.x || corners[i].y.abs() > h.y { inside = false }
+    }
+    let count: u64 = 4
+    if !inside {
+        count = cut(p, 4, mut q, math.Vec3.X, h.x, 1)
+        count = cut(q, count, mut p, math.Vec3.NEG_X, h.x, 2)
+        count = cut(p, count, mut q, math.Vec3.Y, h.y, 3)
+        count = cut(q, count, mut p, math.Vec3.NEG_Y, h.y, 4)
+    }
+    let normal = uncycled(math.Vec3 { x: 0.0, y: 0.0, z: flip }, k)
+    for i in 0..count {
+        let gap = p[i].p.z * flip - h.z
+        if gap <= margin {
+            let at = math.Vec3 { x: p[i].p.x, y: p[i].p.y, z: flip * (h.z + gap * 0.5) }
+            out.push(Spot { normal, at: uncycled(at, k), gap, id: p[i].id })
+        }
+    }
+}
+
+/// The contact of edge `i` of the first box with edge `j` of the second.
+priv fn cuboid_edges(ha: math.Vec3, hb: math.Vec3, place: Frame, i: u32, j: u32, gap: f32, mut out: Vec<Spot>) {
+    let da = if i == 0 { math.Vec3.X } else if i == 1 { math.Vec3.Y } else { math.Vec3.Z }
+    let db = if j == 0 { place.axes.x_axis } else if j == 1 { place.axes.y_axis } else { place.axes.z_axis }
+    let n = unit_or(da.cross(db), math.Vec3.Y)
+    if n.dot(place.pos) < 0.0 { n = n.neg() }
+    let nb = into_local(place.axes, n)
+    let sa = math.Vec3 { x: std.f32.copysign(ha.x, n.x), y: std.f32.copysign(ha.y, n.y), z: std.f32.copysign(ha.z, n.z) }
+    let sb = math.Vec3 { x: std.f32.copysign(hb.x, -nb.x), y: std.f32.copysign(hb.y, -nb.y), z: std.f32.copysign(hb.z, -nb.z) }
+    let pa = plus(sa, da, -along_axis(sa, i))
+    let pb = place.point(plus(sb, if j == 0 { math.Vec3.X } else if j == 1 { math.Vec3.Y } else { math.Vec3.Z }, -along_axis(sb, j)))
+    // The closest points of the two lines.
+    let w = pa.sub(pb)
+    let b = da.dot(db)
+    let d = da.dot(w)
+    let e = db.dot(w)
+    let denom = 1.0 - b * b
+    let s = std.f32.clamp((b * e - d) / denom, -along_axis(ha, i), along_axis(ha, i))
+    let on = plus(pa, da, s)
+    out.push(Spot { normal: n, at: plus(on, n, gap * 0.5), gap, id: 0x4000_0000 + i * 4 + j })
+}
+
+/// Two hulls. `place` is where the second one is.
+priv fn hull_hull(a: Hull, b: Hull, place: Frame, margin: f32, mut out: Vec<Spot>) {
+    let face_a: u64 = 0
+    let ga = std.f32.NEG_INFINITY
+    for f in 0..a.planes.len() {
+        let s = a.planes[f]
+        let g = s.distance(place.point(b.points[furthest(b.points, into_local(place.axes, s.normal.neg()))]))
+        if g > ga {
+            ga = g
+            face_a = f
+            if g > margin { return }
+        }
+    }
+    let face_b: u64 = 0
+    let gb = std.f32.NEG_INFINITY
+    for f in 0..b.planes.len() {
+        let s = b.planes[f]
+        let n = into_world(place.axes, s.normal)
+        let g = s.distance(place.point_back(a.points[furthest(a.points, n.neg())]))
+        if g > gb {
+            gb = g
+            face_b = f
+            if g > margin { return }
+        }
+    }
+    let most = if gb > ga + FIRST_BONUS { gb } else { ga }
+    let edge: Option<math.Vec3> = .None
+    for i in 0..b.edges.len() {
+        let e = b.edges[i]
+        let q = place.point(b.points[e.0.to_u64()])
+        let eb = into_world(place.axes, b.points[e.1.to_u64()].sub(b.points[e.0.to_u64()]))
+        // The normals beside this edge, turned round to face the first hull.
+        let c = into_world(place.axes, b.planes[b.beside[i].1.to_u64()].normal).neg()
+        let d = into_world(place.axes, b.planes[b.beside[i].0.to_u64()].normal).neg()
+        for j in 0..a.edges.len() {
+            // Two edges can only touch when the arcs between their normals cross on the unit sphere.
+            // That leaves out nearly every pair before anything is measured.
+            let nb = a.planes[a.beside[j].0.to_u64()].normal
+            let na = a.planes[a.beside[j].1.to_u64()].normal
+            let (u, v) = (na.dot(eb), nb.dot(eb))
+            if u * v >= 0.0 { continue }
+            let p = a.points[a.edges[j].0.to_u64()]
+            let ea = a.points[a.edges[j].1.to_u64()].sub(p)
+            let (x, y) = (c.dot(ea), d.dot(ea))
+            if x * y >= 0.0 || x * v <= 0.0 { continue }
+            let n = ea.cross(eb)
+            let n2 = n.dot(n)
+            if n2 < 1.0e-6 * ea.dot(ea) * eb.dot(eb) { continue }
+            n = n.scale(1.0 / std.f32.sqrt(n2))
+            // Out of the first hull is where its two normals point.
+            if n.dot(na.add(nb)) < 0.0 { n = n.neg() }
+            let g = n.dot(q.sub(p))
+            if g > margin { return }
+            if g > most + if edge.is_none() { FACE_BONUS } else { 0.0 } {
+                most = g
+                edge = .Some(n)
+            }
+        }
+    }
+    if edge is .Some(n) {
+        hull_edges(a, b, place, n, most, mut out)
+    } else if gb > ga + FIRST_BONUS {
+        let back = Frame { pos: math.Vec3.ZERO, axes: math.Mat3.IDENTITY }.of_in(place)
+        let start = out.len()
+        hull_face(b, a, back, face_b, margin, mut out)
+        for i in start..out.len() {
+            let s = out[i]
+            out[i] = Spot { normal: into_world(place.axes, s.normal).neg(), at: place.point(s.at), gap: s.gap, id: s.id ^ 0x8000_0000 }
+        }
+    } else {
+        hull_face(a, b, place, face_a, margin, mut out)
+    }
+}
+
+/// The contact of face `f` of `a` with the face of `b` that looks at it most.
+priv fn hull_face(a: Hull, b: Hull, place: Frame, f: u64, margin: f32, mut out: Vec<Spot>) {
+    let s = a.planes[f]
+    let g = face_at_top(b, into_local(place.axes, s.normal.neg()))
+    let p: [Cut; 64] = [NO_CUT; 64]
+    let q: [Cut; 64] = [NO_CUT; 64]
+    let count: u64 = 0
+    for i in b.starts[g]..b.starts[g + 1] {
+        if count < 48 {
+            let v = b.corners[i.to_u64()]
+            p[count] = Cut { p: place.point(b.points[v.to_u64()]), id: v }
+            count += 1
+        }
+    }
+    let from = a.starts[f].to_u64()
+    let to = a.starts[f + 1].to_u64()
+    for i in from..to {
+        let u = a.points[a.corners[i].to_u64()]
+        let v = a.points[a.corners[if i + 1 == to { from } else { i + 1 }].to_u64()]
+        let side = v.sub(u).cross(s.normal)
+        count = cut(p, count, mut q, side, side.dot(u), a.corners[i])
+        for j in 0..count { p[j] = q[j] }
+    }
+    for i in 0..count {
+        let gap = s.distance(p[i].p)
+        if gap <= margin {
+            out.push(Spot { normal: s.normal, at: plus(p[i].p, s.normal, -0.5 * gap), gap, id: blend(p[i].id, f.to_u32(), g.to_u32()) & 0x7fff_ffff })
+        }
+    }
+}
+
+/// The contact of two edges whose common normal is `n`.
+priv fn hull_edges(a: Hull, b: Hull, place: Frame, n: math.Vec3, gap: f32, mut out: Vec<Spot>) {
+    let nb = into_local(place.axes, n)
+    let low = b.points[furthest(b.points, nb.neg())].dot(nb)
+    let least = std.f32.INFINITY
+    let at = place.point(b.points[furthest(b.points, nb.neg())])
+    let id: u32 = 0
+    for i in 0..b.edges.len() {
+        let e = b.edges[i]
+        let p = b.points[e.0.to_u64()]
+        let q = b.points[e.1.to_u64()]
+        if p.dot(nb) > low + 0.001 * b.reach || q.dot(nb) > low + 0.001 * b.reach { continue }
+        let (p0, p1) = (place.point(p), place.point(q))
+        let (on, other) = edges_along(a, n, p0, p1)
+        let v = other.sub(on)
+        let side = plus(v, n, -v.dot(n))
+        if side.dot(side) < least {
+            least = side.dot(side)
+            at = plus(on, n, gap * 0.5)
+            id = i.to_u32()
+        }
+    }
+    out.push(Spot { normal: n, at, gap, id: 0x4000_0000 + id })
+}
+
+/// Finds where two convex shapes touch. The kind of `a` does not come before the kind of `b` in
+/// `Kind`. `place` is where `b` is, as seen from `a`.
+pub fn collide_convex(lib: Library, a: Solid, b: Solid, place: Frame, margin: f32, mut out: Vec<Spot>) {
+    match a.kind {
+        .Ball => rod_ball(math.Vec3.ZERO, math.Vec3.ZERO, a.radius, place.pos, b.radius, margin, mut out)
+        .Capsule => if b.kind == .Ball {
+            rod_ball(a.half.neg(), a.half, a.radius, place.pos, b.radius, margin, mut out)
+        } else {
+            rod_rod(a.half, a.radius, place.point(b.half.neg()), place.point(b.half), b.radius, margin, mut out)
+        }
+        .Cuboid => match b.kind {
+            .Ball => cuboid_ball(a.half, place.pos, b.radius, margin, mut out)
+            .Capsule => hull_rod(lib.hulls[a.at.to_u64()], lib.core(b), place, b.radius, margin, mut out)
+            _ => cuboid_cuboid(a.half, b.half, place, margin, mut out)
+        }
+        _ => match b.kind {
+            .Ball => hull_ball(lib.hulls[a.at.to_u64()], lib.core(b), place.pos, b.radius, margin, mut out)
+            .Capsule => hull_rod(lib.hulls[a.at.to_u64()], lib.core(b), place, b.radius, margin, mut out)
+            _ => hull_hull(lib.hulls[a.at.to_u64()], lib.hulls[b.at.to_u64()], place, margin, mut out)
+        }
+    }
+}

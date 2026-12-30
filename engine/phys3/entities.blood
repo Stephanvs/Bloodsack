@@ -1,0 +1,338 @@
+/// Physics for entities: the components a game gives them, the storage behind them, and the systems
+/// that move them.
+///
+/// A game puts `phys3.Part` in its world next to its `sack.Store<sack.Transform3>`, and calls
+/// `phys3.step` from `fixed_update`. An entity with a transform, a `RigidBody` and a `Collider` is
+/// simulated from then on, until it is killed or loses one of the three.
+namespace phys3
+
+/// What moves an entity. The simulation writes `velocity` and `spin` after each step, and a game that
+/// changes them changes the motion.
+@derive(Copy, Eq, sack.Component)
+pub struct RigidBody {
+    pub kind: BodyKind = BodyKind.Dynamic
+    /// Metres a second.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// The axis it turns around, as long as its speed in radians a second.
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    /// How strongly gravity pulls it. 0 floats.
+    pub gravity: f32 = 1.0
+    /// How fast it loses speed and spin on its own.
+    pub drag: f32 = 0.0
+    pub spin_drag: f32 = 0.0
+    /// Kilograms. `None` takes the mass from the shape and its density.
+    pub mass: Option<f32> = .None
+    /// False keeps it upright.
+    pub turns: bool = true
+    /// True keeps it from jumping over moving bodies too.
+    pub bullet: bool = false
+}
+
+/// A body that never moves, for the level.
+pub fn RigidBody.fixed() -> RigidBody { RigidBody { kind: .Fixed } }
+
+/// A body that goes where the game puts its transform, and carries what stands on it.
+pub fn RigidBody.kinematic() -> RigidBody { RigidBody { kind: .Kinematic } }
+
+/// A character that walks on the level. Its transform is where its feet are.
+///
+/// It is moved by `walk`, and it needs no `RigidBody`. A game sets `wish` and `jump`, and reads the rest.
+/// It is not in the space, so sensors do not see it. Ask `space.overlapping` where it stands.
+@derive(Copy, sack.Component)
+pub struct Walker {
+    /// From the ground to the top, in metres.
+    pub height: f32 = 1.8
+    pub radius: f32 = 0.3
+    /// It walks up steps this high.
+    pub step: f32 = 0.35
+    /// The steepest slope it stands on, in radians.
+    pub slope: f32 = 0.85
+    pub gravity: f32 = 1.0
+    /// The velocity it wants along the ground. Its `Y` does not count.
+    pub wish: math.Vec3 = math.Vec3.ZERO
+    /// Set a speed to jump with. It goes back to 0 once the walker has left the ground.
+    pub jump: f32 = 0.0
+    /// How fast it really went.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub grounded: bool = false
+    /// What it stands on. The simulation keeps these two.
+    pub ground: Option<ColliderId> = .None
+    pub ground_normal: math.Vec3 = math.Vec3.Y
+}
+
+/// Two entities that began or stopped to touch. `a` is the sensor when there is one.
+@derive(Copy, Eq, sack.Dump)
+pub struct EntityTouch { pub a: sack.Id, pub b: sack.Id }
+
+/// Two entities that came together fast.
+@derive(Copy, Eq, sack.Dump)
+pub struct EntityHit {
+    pub a: sack.Id
+    pub b: sack.Id
+    pub at: math.Vec3
+    /// From `a` to `b`.
+    pub normal: math.Vec3
+    /// Metres a second.
+    pub speed: f32
+}
+
+/// What touched what in the last step, by entity. A system reads it with `contacts: phys3.Contacts`.
+@derive(sack.Dump)
+pub struct Contacts {
+    pub began: Vec<EntityTouch> = []
+    pub ended: Vec<EntityTouch> = []
+    /// Something came into a sensor.
+    pub entered: Vec<EntityTouch> = []
+    pub left: Vec<EntityTouch> = []
+    pub hits: Vec<EntityHit> = []
+}
+
+/// One entity in the space, with the components as the simulation last left them. A difference is
+/// something the game changed.
+@derive(Copy)
+priv struct Link {
+    priv entity: sack.Id
+    priv body: BodyId
+    priv pos: math.Vec3
+    priv rotation: math.Quat
+    priv rigid: RigidBody
+    priv collider: Collider
+    /// True when the game moved the transform of a kinematic body before the last step.
+    priv driven: bool = false
+}
+
+/// Which body belongs to which entity.
+pub struct Links {
+    priv links: Vec<Link> = []
+    /// By entity index and by body index: the place in `links` plus one, or 0.
+    priv by_entity: Vec<u32> = []
+    priv by_body: Vec<u32> = []
+}
+
+/// The body of an entity, for calls on the space such as `kick` or `join`. `None` until the first step
+/// after the entity arrived.
+pub fn Links.body_of(l: Links, e: sack.Id) -> Option<BodyId> {
+    let .Some(i) = link_of(l, e) else { return .None }
+    .Some(l.links[i].body)
+}
+
+/// The entity of a body, for what a ray hit. `None` for bodies the game added to the space itself.
+pub fn Links.entity_of(l: Links, b: BodyId) -> Option<sack.Id> {
+    let at = b.index.to_u64()
+    if at >= l.by_body.len() || l.by_body[at] == 0 { return .None }
+    let k = l.links[l.by_body[at].to_u64() - 1]
+    if k.body == b { .Some(k.entity) } else { .None }
+}
+
+priv fn link_of(l: Links, e: sack.Id) -> Option<u64> {
+    let at = e.index()
+    if at >= l.by_entity.len() || l.by_entity[at] == 0 { return .None }
+    let i = l.by_entity[at].to_u64() - 1
+    if l.links[i].entity == e { .Some(i) } else { .None }
+}
+
+priv fn note(mut places: Vec<u32>, at: u64, value: u32) {
+    if places.len() <= at {
+        places.reserve(at + 1 - places.len())
+        while places.len() <= at { places.push(0) }
+    }
+    places[at] = value
+}
+
+priv fn add_link(mut l: Links, link: Link) {
+    l.links.push(link)
+    let place = l.links.len().to_u32()
+    note(mut l.by_entity, link.entity.index(), place)
+    note(mut l.by_body, link.body.index.to_u64(), place)
+}
+
+priv fn drop_link(mut l: Links, i: u64) {
+    let gone = l.links[i]
+    if link_of(l, gone.entity) is .Some(at) && at == i { l.by_entity[gone.entity.index()] = 0 }
+    l.by_body[gone.body.index.to_u64()] = 0
+    let last = l.links.len() - 1
+    if i != last {
+        let moved = l.links[last]
+        l.links[i] = moved
+        l.by_entity[moved.entity.index()] = (i + 1).to_u32()
+        l.by_body[moved.body.index.to_u64()] = (i + 1).to_u32()
+    }
+    l.links.truncate(last)
+}
+
+/// Everything this module stores. A game puts one in its world:
+/// `pub physics: phys3.Part = phys3.Part {}`.
+@derive(sack.Part)
+pub struct Part {
+    pub body: sack.Store<RigidBody> = sack.Store.new()
+    pub collider: sack.Store<Collider> = sack.Store.new()
+    pub walker: sack.Store<Walker> = sack.Store.new()
+    /// The simulation. Ask it for rays and casts, and add joints, hulls and meshes to it.
+    pub space: Space = Space.new()
+    pub links: Links = Links {}
+    pub contacts: Contacts = Contacts {}
+}
+
+impl sack.Dump for BodyId { fn dump(x: BodyId, mut out: str) { out.push("\"${x.index}v${x.gen}\"") } }
+impl sack.Dump for ColliderId { fn dump(x: ColliderId, mut out: str) { out.push("\"${x.index}v${x.gen}\"") } }
+
+impl sack.Dump for Shape {
+    fn dump(x: Shape, mut out: str) {
+        match x {
+            .Ball { radius } => out.push("{\"ball\":$radius}")
+            .Capsule { half, radius } => out.push("{\"capsule\":[$half,$radius]}")
+            .Cuboid { half } => out.push("{\"box\":[${half.x},${half.y},${half.z}]}")
+            .Hull { id } => out.push("{\"hull\":${id.index}}")
+            .Mesh { id } => out.push("{\"mesh\":${id.index}}")
+            .Field { id } => out.push("{\"field\":${id.index}}")
+        }
+    }
+}
+
+/// The dump holds the digest of the whole state, so two dumps are equal only when the runs are.
+impl sack.Dump for Space {
+    fn dump(x: Space, mut out: str) { out.push("{\"bodies\":${x.len()},\"awake\":${x.awake_count()},\"digest\":\"${x.digest()}\"}") }
+}
+
+impl sack.Dump for Links {
+    fn dump(x: Links, mut out: str) { out.push("${x.links.len()}") }
+}
+
+/// Runs this module's systems in order. Call it once from `fixed_update`:
+/// `phys3.step(mut w.physics, mut w.transform, w.ids, cx.time, mut cx.run)`.
+pub fn step(mut part: Part, mut transform: sack.Store<sack.Transform3>, ids: sack.Entities, time: sack.Time, mut run: sack.Schedule) {
+    Unbound_for_simulate(mut run, mut transform, mut part.body, part.collider, mut part.space, mut part.links, mut part.contacts, ids, time)
+    Unbound_for_walk(mut run, mut transform, mut part.walker, part.space, part.links, time)
+}
+
+/// Brings what the game changed into the space, moves it ahead by one step, and writes back where
+/// everything is. The scale of a transform does not count: a shape has the size its collider says.
+@derive(sack.Unbound)
+pub fn simulate(
+    mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<RigidBody>, collider: sack.Store<Collider>
+    mut space: Space, mut links: Links, mut contacts: Contacts, ids: sack.Entities, time: sack.Time
+) {
+    take_edits(transform, body, collider, mut space, mut links, ids, time.dt)
+    space.step(time.dt)
+    for i in 0..links.links.len() {
+        let k = links.links[i]
+        let .Some(now) = space.body(k.body) else { continue }
+        // Most things in a level lie still. They cost a comparison.
+        if now.pos == k.pos && now.rotation == k.rotation && now.velocity == k.rigid.velocity && now.spin == k.rigid.spin { continue }
+        links.links[i].pos = now.pos
+        links.links[i].rotation = now.rotation
+        links.links[i].rigid = RigidBody { velocity: now.velocity, spin: now.spin, ..k.rigid }
+        transform.edit(k.entity) { mut t =>
+            t.pos = now.pos
+            t.rotation = now.rotation
+        }
+        body.edit(k.entity) { mut b =>
+            b.velocity = now.velocity
+            b.spin = now.spin
+        }
+    }
+    name_contacts(space, links, mut contacts)
+}
+
+priv fn take_edits(
+    transform: sack.Store<sack.Transform3>, body: sack.Store<RigidBody>, collider: sack.Store<Collider>
+    mut space: Space, mut links: Links, ids: sack.Entities, dt: f32
+) {
+    let i: u64 = 0
+    while i < links.links.len() {
+        let k = links.links[i]
+        let kept = ids.alive(k.entity) && transform.has(k.entity)
+        // A new shape or a new kind of body is a new body.
+        let same = false
+        if body.get(k.entity) is .Some(b) {
+            if collider.get(k.entity) is .Some(c) {
+                same = b.kind == k.rigid.kind && b.mass == k.rigid.mass && b.turns == k.rigid.turns && b.bullet == k.rigid.bullet && c == k.collider
+            }
+        }
+        if !kept || !same {
+            space.remove(k.body)
+            drop_link(mut links, i)
+        } else {
+            i += 1
+        }
+    }
+    for i in 0..links.links.len() {
+        let k = links.links[i]
+        links.links[i].driven = false
+        if transform.get(k.entity) is .Some(t) {
+            let moved = t.pos != k.pos || t.rotation != k.rotation
+            if moved && k.rigid.kind == .Kinematic {
+                space.drive_to(k.body, t.pos, t.rotation, dt)
+                links.links[i].driven = true
+            } else if moved {
+                space.set_pose(k.body, t.pos, t.rotation)
+                links.links[i].pos = t.pos
+                links.links[i].rotation = t.rotation
+            } else if k.driven {
+                // The game put it somewhere and then left it there, so it stops.
+                space.set_velocity(k.body, math.Vec3.ZERO, math.Vec3.ZERO)
+            }
+        }
+        if body.get(k.entity) is .Some(b) {
+            if b.velocity != k.rigid.velocity || b.spin != k.rigid.spin { space.set_velocity(k.body, b.velocity, b.spin) }
+            if b.gravity != k.rigid.gravity || b.drag != k.rigid.drag || b.spin_drag != k.rigid.spin_drag { space.set_drag(k.body, b.gravity, b.drag, b.spin_drag) }
+            links.links[i].rigid = b.to_owned()
+        }
+    }
+    sack.read3(body, collider, transform) { e, b, c, t =>
+        if link_of(links, e).is_none() && ids.alive(e) {
+            let desc = BodyDesc {
+                kind: b.kind, pos: t.pos, rotation: t.rotation, velocity: b.velocity, spin: b.spin, gravity: b.gravity
+                drag: b.drag, spin_drag: b.spin_drag, mass: b.mass, turns: b.turns, bullet: b.bullet
+            }
+            let id = space.add(desc, c)
+            add_link(mut links, Link { entity: e, body: id, pos: t.pos, rotation: t.rotation, rigid: b, collider: c })
+        }
+    }
+}
+
+/// Translates the events of the space to entities.
+priv fn name_contacts(space: Space, links: Links, mut contacts: Contacts) {
+    name_touches(links, space.events.began, mut contacts.began)
+    name_touches(links, space.events.ended, mut contacts.ended)
+    name_touches(links, space.events.entered, mut contacts.entered)
+    name_touches(links, space.events.left, mut contacts.left)
+    contacts.hits.clear()
+    for h in space.events.hits {
+        let .Some(a) = links.entity_of(h.touch.body_a) else { continue }
+        let .Some(b) = links.entity_of(h.touch.body_b) else { continue }
+        contacts.hits.push(EntityHit { a, b, at: h.at, normal: h.normal, speed: h.speed })
+    }
+}
+
+priv fn name_touches(links: Links, from: Vec<Touch>, mut to: Vec<EntityTouch>) {
+    to.clear()
+    for t in from {
+        let .Some(a) = links.entity_of(t.body_a) else { continue }
+        let .Some(b) = links.entity_of(t.body_b) else { continue }
+        to.push(EntityTouch { a, b })
+    }
+}
+
+/// Moves every walker: over the ground as it wishes, and through the air as gravity says.
+@derive(sack.Unbound)
+pub fn walk(mut transform: sack.Store<sack.Transform3>, mut walker: sack.Store<Walker>, space: Space, links: Links, time: sack.Time) {
+    sack.both(mut transform, mut walker) { e, mut t, mut w =>
+        let m = Mover {
+            height: w.height, radius: w.radius, step: w.step, slope: w.slope, filter: Filter { skip: links.body_of(e) }
+            velocity: w.velocity, grounded: w.grounded, ground: w.ground, ground_normal: w.ground_normal
+        }
+        m.stand_at(t.pos)
+        let up = if w.grounded { 0.0 } else { w.velocity.y + space.gravity.y * w.gravity * time.dt }
+        if w.jump > 0.0 && w.grounded {
+            up = w.jump
+            w.jump = 0.0
+        }
+        space.move_character(mut m, math.Vec3.new(w.wish.x, up, w.wish.z), time.dt)
+        t.pos = m.feet()
+        w.velocity = m.velocity
+        w.grounded = m.grounded
+        w.ground = m.ground
+        w.ground_normal = m.ground_normal
+    }
+}

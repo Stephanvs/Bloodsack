@@ -1,0 +1,124 @@
+namespace phys3
+
+/// Holds the space's lists against each other. Any two that disagree are a bug.
+priv fn assert_consistent(s: Space) needs { std.test.Asserts } {
+    let keys: Set<u64> = Set.new()
+    let seen: u64 = 0
+    let lists: Vec<Vec<Pair>> = [s.pairs.clone()]
+    for g in s.groups { lists.push(g.pairs.clone()) }
+    for list in lists {
+        for p in list {
+            seen += 1
+            assert keys.insert(pair_key(p.a, p.b))
+            assert s.known.contains(pair_key(p.a, p.b))
+            assert s.colliders[p.a.to_u64()].alive && s.colliders[p.b.to_u64()].alive
+        }
+    }
+    assert s.known.len() == seen
+    let awake: Set<u32> = Set.new()
+    for i in s.awake { assert awake.insert(i) && s.bodies[i.to_u64()].alive && s.bodies[i.to_u64()].group == NONE }
+    for g in 0..s.groups.len() { for i in s.groups[g].bodies { assert s.bodies[i.to_u64()].alive && s.bodies[i.to_u64()].group.to_u64() == g } }
+    let colliders: u64 = 0
+    for i in 0..s.bodies.len() {
+        let b = s.bodies[i]
+        if !b.alive { continue }
+        assert b.pose.pos.is_finite() && b.pose.rotation.is_finite() && b.velocity.is_finite() && b.spin.is_finite()
+        assert near(b.pose.rotation.length(), 1.0, 0.001)
+        // Every body that can move is awake or in a group.
+        assert awake.contains(i.to_u32()) == (b.kind == .Kinematic || (b.kind == .Dynamic && b.group == NONE))
+        let c = b.first
+        while c != NONE {
+            assert s.colliders[c.to_u64()].alive && s.colliders[c.to_u64()].body.to_u64() == i
+            colliders += 1
+            c = s.colliders[c.to_u64()].next
+        }
+    }
+    assert s.level.len() + s.movers.len() == colliders
+    for j in s.joints { if j.alive { assert s.bodies[j.a.to_u64()].alive && s.bodies[j.b.to_u64()].alive } }
+}
+
+@tag("fuzz")
+test "no order of adding, removing, joining and moving things confuses a space" (seed: u64) {
+    let rng = sack.Rng.seeded(4000 + seed)
+    let s = Space.new()
+    let _ = add_floor(mut s, 0.6)
+    let bodies: Vec<BodyId> = []
+    let joints: Vec<JointId> = []
+    let extra: Vec<ColliderId> = []
+    for round in 0..400 {
+        let what = rng.below(16)
+        let at = math.Vec3.new(rng.range(-3.0, 3.0), rng.range(0.3, 4.0), rng.range(-3.0, 3.0))
+        if what < 5 && bodies.len() < 60 {
+            let shape = match rng.below(3) { 0 => Shape.ball(0.3), 1 => Shape.box(0.5, 0.6, 0.7), _ => Shape.capsule(0.9, 0.2) }
+            let kind = if rng.below(8) == 0 { BodyKind.Kinematic } else if rng.below(10) == 0 { BodyKind.Fixed } else { BodyKind.Dynamic }
+            bodies.push(s.add(BodyDesc { kind, pos: at, rotation: random_turn(mut rng) }, Collider { shape, sensor: rng.below(8) == 0, layers: 1 + rng.below(3).to_u32() }))
+        } else if !bodies.is_empty() {
+            let b = bodies[rng.below(bodies.len())]
+            let o = bodies[rng.below(bodies.len())]
+            match what {
+                5 | 6 => s.remove(b)
+                7 => {
+                    let kind = match rng.below(5) { 0 => JointKind.Ball, 1 => JointKind.Hinge, 2 => JointKind.Slider, 3 => JointKind.Fixed, _ => JointKind.Cone }
+                    if s.join(b, o, JointDesc { kind, at, axis: random_unit(mut rng), collide: rng.below(2) == 0, limits: if rng.below(2) == 0 { .Some((-0.3, 0.5)) } else { .None } }) is .Some(j) { joints.push(j) }
+                }
+                8 => if !joints.is_empty() { s.unjoin(joints[rng.below(joints.len())]) }
+                9 => s.set_pose(b, at, random_turn(mut rng))
+                10 => s.kick(b, random_unit(mut rng).scale(rng.range(0.0, 500.0)), at)
+                11 => s.set_velocity(b, random_unit(mut rng).scale(rng.range(0.0, 10.0)), random_unit(mut rng).scale(5.0))
+                12 => if s.add_collider(b, Collider { shape: Shape.ball(0.2), pos: random_unit(mut rng).scale(0.4) }) is .Some(c) { extra.push(c) }
+                13 => if !extra.is_empty() { s.remove_collider(extra[rng.below(extra.len())]) }
+                14 => s.drive_to(b, at, random_turn(mut rng), STEP)
+                _ => s.wake(b)
+            }
+        }
+        // Long enough now and then for things to fall asleep.
+        for _ in 0..(if round % 50 == 49 { 150 } else { rng.below(4) }) { s.step(STEP) }
+        assert_consistent(s)
+    }
+    for b in bodies { s.remove(b) }
+    s.step(STEP)
+    assert_consistent(s)
+    assert s.len() == 1 && s.pairs.is_empty() && s.movers.len() == 0
+}
+
+@tag("fuzz")
+test "a character that wanders never ends up in the ground or in a block" (seed: u64) {
+    let rng = sack.Rng.seeded(6000 + seed)
+    let s = Space.new()
+    let heights: Vec<f32> = []
+    for j in 0..25 { for i in 0..25 { heights.push(0.5 * std.f32.sin(i.to_f32() * 0.7) * std.f32.cos(j.to_f32() * 0.6)) } }
+    let .Some(field) = Field.from_heights(heights, 25, 1.0) else { assert false; return }
+    let id = s.add_field(move field)
+    let _ = s.add(BodyDesc { kind: .Fixed }, Collider { shape: .Field { id } })
+    for _ in 0..25 {
+        let at = math.Vec3.new(rng.range(-8.0, 8.0), rng.range(0.0, 0.8), rng.range(-8.0, 8.0))
+        if size(math.Vec3.new(at.x, 0.0, at.z)) < 2.0 { continue }
+        let _ = s.add(BodyDesc { kind: .Fixed, pos: at, rotation: random_turn(mut rng) }, Collider { shape: Shape.box(rng.range(0.5, 2.5), rng.range(0.3, 2.0), rng.range(0.5, 2.5)) })
+    }
+    let m = Mover {}
+    m.stand_at(math.Vec3.new(0.0, 0.5, 0.0))
+    let way = math.Vec3.ZERO
+    let traveled: f32 = 0.0
+    for step in 0..900 {
+        if step % 40 == 0 {
+            let angle = rng.range(0.0, 6.28)
+            way = math.Vec3.new(std.f32.cos(angle), 0.0, std.f32.sin(angle)).scale(rng.range(1.0, 5.0))
+        }
+        // It turns back at the rim, so it does not walk off the ground.
+        if m.pos.x.abs() > 9.0 && m.pos.x * way.x > 0.0 { way.x = -way.x }
+        if m.pos.z.abs() > 9.0 && m.pos.z * way.z > 0.0 { way.z = -way.z }
+        let up = if m.grounded { if rng.below(60) == 0 { 4.5 } else { 0.0 } } else { m.velocity.y - 9.81 * STEP }
+        let from = m.pos
+        s.move_character(mut m, math.Vec3.new(way.x, up, way.z), STEP)
+        traveled += size(m.pos.sub(from))
+        // The ground it walks along is never a wall.
+        assert !m.grounded || m.ground_normal.y >= std.f32.cos(m.slope) - 0.0001
+        // Slightly thinner than itself, it touches nothing.
+        let inside = s.overlapping(Shape.capsule(m.height - 0.01, m.radius - 0.005), m.pos, math.Quat.IDENTITY)
+        assert inside.is_empty()
+        assert m.pos.is_finite() && s.cast_ray(m.pos, math.Vec3.new(0.0, -30.0, 0.0)) is .Some(_)
+        // No step takes it further than it wished, apart from being put on the ground.
+        assert size(m.pos.sub(from)) < (size(way) + m.velocity.y.abs()) * STEP + m.step + 0.05
+    }
+    assert traveled > 5.0
+}

@@ -1,0 +1,276 @@
+/// Questions about a space: what a ray hits, what a moving shape hits, and what is inside a shape.
+/// They change nothing, and they see bodies where the last step left them.
+namespace phys3
+
+/// What a query looks at.
+@derive(Copy)
+pub struct Filter {
+    /// Only colliders on one of these layers.
+    pub layers: u32 = 0xffff_ffff
+    /// Not this body, for a character that looks around itself.
+    pub skip: Option<BodyId> = .None
+    pub sensors: bool = false
+}
+
+/// What a ray or a moving shape hit first.
+@derive(Copy)
+pub struct CastHit {
+    pub collider: ColliderId
+    pub body: BodyId
+    /// Where the two surfaces meet.
+    pub at: math.Vec3
+    /// Points away from what was hit.
+    pub normal: math.Vec3
+    /// How far it got, in metres.
+    pub distance: f32
+}
+
+priv fn sees(s: Space, c: ColliderData, f: Filter) -> bool {
+    if c.layers & f.layers == 0 || (c.sensor && !f.sensors) { return false }
+    if f.skip is .Some(b) && b.index == c.body { return false }
+    true
+}
+
+/// Follows a ray from `from` along all of `way`. A ray that starts inside a solid hits it there, with
+/// a distance of 0. Triangles are open from behind.
+pub fn Space.cast_ray(s: Space, from: math.Vec3, way: math.Vec3, filter: Filter = Filter {}) -> Option<CastHit> {
+    let length = size(way)
+    if length < 1.0e-9 { return .None }
+    let best: f32 = 1.0
+    let found = NONE
+    let normal = math.Vec3.ZERO
+    for side in 0..2 {
+        (if side == 0 { s.level } else { s.movers }).along(from, way, math.Vec3.ZERO) { i =>
+            let c = s.colliders[i.to_u64()]
+            if sees(s, c, filter) {
+                if ray_on(s.lib, c, from, way, best) is .Some(hit) {
+                    best = hit.0
+                    normal = hit.1
+                    found = i
+                }
+            }
+            best
+        }
+    }
+    if found == NONE { return .None }
+    .Some(CastHit { collider: collider_id(s, found), body: body_id(s, s.colliders[found.to_u64()].body), at: plus(from, way, best), normal, distance: best * length })
+}
+
+/// The share of `way` at which a ray enters a collider before `limit`, and the normal there.
+priv fn ray_on(lib: Library, c: ColliderData, from: math.Vec3, way: math.Vec3, limit: f32) -> Option<(f32, math.Vec3)> {
+    let o = c.frame.point_back(from)
+    let d = into_local(c.frame.axes, way)
+    let hit = match c.solid.kind {
+        .Ball => ray_ball(o, d, math.Vec3.ZERO, c.solid.radius)
+        .Capsule => ray_rod(o, d, c.solid.half.y, c.solid.radius)
+        .Cuboid | .Hull => ray_hull(o, d, lib.hulls[c.solid.at.to_u64()])
+        _ => ray_ground(lib, c.solid, o, d, limit)
+    }
+    let .Some((share, n)) = hit else { return .None }
+    if share >= limit { return .None }
+    .Some((share, into_world(c.frame.axes, n)))
+}
+
+priv fn ray_ball(o: math.Vec3, d: math.Vec3, center: math.Vec3, radius: f32) -> Option<(f32, math.Vec3)> {
+    let m = o.sub(center)
+    let c = m.dot(m) - radius * radius
+    if c <= 0.0 { return .Some((0.0, unit_or(d.neg(), math.Vec3.Y))) }
+    let a = d.dot(d)
+    let b = m.dot(d)
+    // The distance of the line from the centre, which loses less than `b * b - a * c`.
+    let beside = plus(m, d, -b / a)
+    let inside = radius * radius - beside.dot(beside)
+    if b >= 0.0 || inside < 0.0 { return .None }
+    let t = -b / a - std.f32.sqrt(inside / a)
+    .Some((upper(t, 0.0), unit_or(plus(m, d, t), math.Vec3.Y)))
+}
+
+priv fn ray_rod(o: math.Vec3, d: math.Vec3, half: f32, radius: f32) -> Option<(f32, math.Vec3)> {
+    let on = math.Vec3.new(0.0, std.f32.clamp(o.y, -half, half), 0.0)
+    if o.sub(on).dot(o.sub(on)) <= radius * radius { return .Some((0.0, unit_or(d.neg(), math.Vec3.Y))) }
+    // The side first, as a circle seen from above.
+    let flat = math.Vec3.new(d.x, 0.0, d.z)
+    if flat.dot(flat) > 1.0e-12 * d.dot(d) {
+        if ray_ball(math.Vec3.new(o.x, 0.0, o.z), flat, math.Vec3.ZERO, radius) is .Some((t, n)) {
+            let y = o.y + d.y * t
+            if t > 0.0 && y.abs() <= half { return .Some((t, n)) }
+        }
+    }
+    let top = ray_ball(o, d, math.Vec3.new(0.0, half, 0.0), radius)
+    let low = ray_ball(o, d, math.Vec3.new(0.0, -half, 0.0), radius)
+    match (top, low) {
+        (.Some(x), .Some(y)) => if x.0 <= y.0 { .Some(x) } else { .Some(y) }
+        (.Some(x), .None) => .Some(x)
+        (.None, .Some(y)) => .Some(y)
+        (.None, .None) => .None
+    }
+}
+
+priv fn ray_hull(o: math.Vec3, d: math.Vec3, h: Hull) -> Option<(f32, math.Vec3)> {
+    let near: f32 = 0.0
+    let far = std.f32.INFINITY
+    let normal = unit_or(d.neg(), math.Vec3.Y)
+    for s in h.planes {
+        let room = s.distance(o)
+        let speed = s.normal.dot(d)
+        if speed.abs() < 1.0e-12 {
+            if room > 0.0 { return .None }
+            continue
+        }
+        let t = -room / speed
+        if speed < 0.0 {
+            if t > near {
+                near = t
+                normal = s.normal
+            }
+        } else {
+            far = lower(far, t)
+        }
+        if near > far { return .None }
+    }
+    .Some((near, normal))
+}
+
+priv fn ray_ground(lib: Library, ground: Solid, o: math.Vec3, d: math.Vec3, limit: f32) -> Option<(f32, math.Vec3)> {
+    let best = limit
+    let normal: Option<math.Vec3> = .None
+    if ground.kind == .Mesh {
+        let m = lib.meshes[ground.at.to_u64()]
+        m.tree.along(o, d, math.Vec3.ZERO) { i =>
+            let t = m.tris[i.to_u64()]
+            if ray_tri(o, d, t) is .Some(share) && share < best {
+                best = share
+                normal = .Some(t.normal)
+            }
+            best
+        }
+    } else {
+        // Along the ray in pieces of one cell, so a long ray does not look at the whole field.
+        let f = lib.fields[ground.at.to_u64()]
+        let pieces = std.f32.clamp(std.f32.ceil(std.f32.hypot(d.x, d.z) / f.cell), 1.0, 4096.0)
+        let k: f32 = 0.0
+        while k < pieces && normal.is_none() {
+            let a = plus(o, d, k / pieces)
+            let b = plus(o, d, (k + 1.0) / pieces)
+            lib.near_triangles(ground, Bounds { min: lower3(a, b), max: upper3(a, b) }.grown(0.001)) { i =>
+                let t = f.tri(i)
+                if ray_tri(o, d, t) is .Some(share) && share < best {
+                    best = share
+                    normal = .Some(t.normal)
+                }
+            }
+            k += 1.0
+        }
+    }
+    if normal is .Some(n) { .Some((best, n)) } else { .None }
+}
+
+/// Where a ray goes through the front of a triangle.
+priv fn ray_tri(o: math.Vec3, d: math.Vec3, t: Tri) -> Option<f32> {
+    let ab = t.b.sub(t.a)
+    let ac = t.c.sub(t.a)
+    let p = d.cross(ac)
+    let det = ab.dot(p)
+    if det <= 1.0e-12 { return .None }
+    let s = o.sub(t.a)
+    let u = s.dot(p)
+    // A little room at the sides, so that no ray slips through between two triangles.
+    let slack = det * 1.0e-5
+    if u < -slack || u > det + slack { return .None }
+    let q = s.cross(ab)
+    let v = d.dot(q)
+    if v < -slack || u + v > det + slack { return .None }
+    let share = ac.dot(q) / det
+    if share < 0.0 { .None } else { .Some(share) }
+}
+
+/// A shape for a query: its core and its rounding.
+priv struct Probe { priv core: Vec<math.Vec3>, priv solid: Solid }
+
+/// `None` for a mesh or a field, which cannot be moved through a space.
+priv fn probe_of(lib: Library, shape: Shape) -> Option<Probe> {
+    match shape {
+        .Ball { radius } => .Some(Probe { core: [math.Vec3.ZERO], solid: Solid { kind: .Ball, radius } })
+        .Capsule { half, radius } => .Some(Probe {
+            core: [math.Vec3.new(0.0, -half, 0.0), math.Vec3.new(0.0, half, 0.0)], solid: Solid { kind: .Capsule, half: math.Vec3.new(0.0, half, 0.0), radius }
+        })
+        .Cuboid { half } => .Some(Probe { core: Hull.cuboid(half).points.clone(), solid: Solid { kind: .Cuboid, half } })
+        .Hull { id } => .Some(Probe { core: lib.hulls[id.index.to_u64()].points.clone(), solid: Solid { kind: .Hull, at: id.index } })
+        _ => .None
+    }
+}
+
+priv fn probe_bounds(p: Probe, f: Frame) -> Bounds {
+    let first = f.point(p.core[0])
+    let b = Bounds { min: first, max: first }
+    for v in p.core {
+        let w = f.point(v)
+        b = b.join(Bounds { min: w, max: w })
+    }
+    b.grown(p.solid.radius)
+}
+
+/// How close a moving shape comes to what it hits.
+priv const CAST_GAP: f32 = 0.001
+
+/// Moves a shape along all of `way`, without turning it, and returns what it hits first. A shape that
+/// touches something at the start hits it at a distance of 0, unless it moves away.
+pub fn Space.cast_shape(s: Space, shape: Shape, pos: math.Vec3, rotation: math.Quat, way: math.Vec3, filter: Filter = Filter {}) -> Option<CastHit> {
+    let .Some(p) = probe_of(s.lib, shape) else { return .None }
+    cast_probe(s, p, Pose { pos, rotation: rotation.normalize_or_identity() }, way, filter)
+}
+
+priv fn cast_probe(s: Space, p: Probe, from: Pose, way: math.Vec3, filter: Filter) -> Option<CastHit> {
+    let trip = Trip { from, way, turned: math.Vec3.ZERO, local: Pose.IDENTITY, radius: p.solid.radius, reach: 0.0 }
+    let start = probe_bounds(p, from.frame())
+    let swept = start.join(Bounds { min: start.min.add(way), max: start.max.add(way) }).grown(CAST_GAP)
+    let best: Option<Meeting> = .None
+    let limit: f32 = 1.0
+    let found = NONE
+    for side in 0..2 {
+        (if side == 0 { s.level } else { s.movers }).along(start.center(), way, start.half().add(math.Vec3.splat(CAST_GAP))) { i =>
+            let c = s.colliders[i.to_u64()]
+            if sees(s, c, filter) {
+                let hit = if c.solid.kind.is_ground() { meet_ground(s.lib, trip, p.core, c.solid, c.frame, swept, CAST_GAP, limit, .Count) }
+                    else { meet(trip, p.core, s.lib.core(c.solid), c.frame, c.solid.radius, CAST_GAP, limit, .Count) }
+                if hit is .Some(m) {
+                    best = .Some(m)
+                    limit = m.share
+                    found = i
+                }
+            }
+            limit
+        }
+    }
+    let .Some(m) = best else { return .None }
+    .Some(CastHit { collider: collider_id(s, found), body: body_id(s, s.colliders[found.to_u64()].body), at: m.at, normal: m.normal, distance: m.share * size(way) })
+}
+
+/// The colliders that a shape overlaps.
+pub fn Space.overlapping(s: Space, shape: Shape, pos: math.Vec3, rotation: math.Quat, filter: Filter = Filter {}) -> Vec<ColliderId> {
+    let out: Vec<ColliderId> = []
+    let .Some(p) = probe_of(s.lib, shape) else { return out }
+    let f = Pose { pos, rotation: rotation.normalize_or_identity() }.frame()
+    let bounds = probe_bounds(p, f)
+    for side in 0..2 {
+        (if side == 0 { s.level } else { s.movers }).overlapping(bounds) { i =>
+            let c = s.colliders[i.to_u64()]
+            if sees(s, c, filter) && reaches(s.lib, c, p, f, bounds) { out.push(collider_id(s, i)) }
+        }
+    }
+    out
+}
+
+priv fn reaches(lib: Library, c: ColliderData, p: Probe, f: Frame, bounds: Bounds) -> bool {
+    let place = f.of_in(c.frame)
+    if !c.solid.kind.is_ground() { return closest(lib.core(c.solid), p.core, place).distance <= c.solid.radius + p.solid.radius }
+    let any = false
+    lib.near_triangles(c.solid, probe_bounds(p, place)) { i =>
+        if !any {
+            let t = lib.tri(c.solid, i)
+            let corners: [math.Vec3; 3] = [t.a, t.b, t.c]
+            any = closest(corners, p.core, place).distance <= p.solid.radius
+        }
+    }
+    any
+}

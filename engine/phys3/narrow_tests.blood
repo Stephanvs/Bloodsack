@@ -1,0 +1,231 @@
+namespace phys3
+
+/// A random convex shape: a ball, a capsule, a box or a hull.
+priv fn random_solid(mut rng: sack.Rng, mut lib: Library, kind: u64) -> Solid {
+    match kind {
+        0 => lib.solid(Shape.ball(rng.range(0.2, 1.0)))
+        1 => lib.solid(Shape.Capsule { half: rng.range(0.1, 1.0), radius: rng.range(0.1, 0.6) })
+        2 => lib.solid(Shape.Cuboid { half: math.Vec3.new(rng.range(0.2, 1.0), rng.range(0.2, 1.0), rng.range(0.2, 1.0)) })
+        _ => {
+            let hull = Hull.around(random_cloud(mut rng, 14, 1.0)) ?? Hull.cuboid(math.Vec3.ONE)
+            lib.hulls.push(move hull)
+            Solid { kind: .Hull, at: (lib.hulls.len() - 1).to_u32() }
+        }
+    }
+}
+
+priv fn deepest(spots: Vec<Spot>) -> Spot {
+    let best = spots[0]
+    for s in spots { if s.gap < best.gap { best = s } }
+    best
+}
+
+@tag("narrow")
+test "moving a shape out by the reported depth just separates every pair of kinds" (seed: u64) {
+    let rng = sack.Rng.seeded(77 + seed)
+    let lib = Library.new()
+    for ka in 0..4 {
+        for kb in 0..=ka {
+            let hits: u64 = 0
+            for _ in 0..60 {
+                let a = random_solid(mut rng, mut lib, ka)
+                let b = random_solid(mut rng, mut lib, kb)
+                let place = Pose { pos: random_unit(mut rng).scale(rng.range(0.2, 1.6)), rotation: random_turn(mut rng) }.frame()
+                let spots: Vec<Spot> = []
+                collide_convex(lib, a, b, place, 0.0, mut spots)
+                let core_gap = closest(lib.core(a), lib.core(b), place).distance - a.radius - b.radius
+                if spots.is_empty() {
+                    assert core_gap > -0.0001
+                    continue
+                }
+                hits += 1
+                let s = deepest(spots)
+                assert near(size(s.normal), 1.0, 0.0001)
+                // Out by the depth and 4 mm more: apart, because the normal separates. The depth may
+                // be too large by the two bonuses that steady the choice of a face, and from the
+                // moment two shapes just touch, a move opens a gap no wider than the move.
+                let out = Frame { pos: plus(place.pos, s.normal, 0.004 - s.gap), axes: place.axes }
+                let left = closest(lib.core(a), lib.core(b), out).distance - a.radius - b.radius
+                assert left > -0.0002 && left < 0.004 + FACE_BONUS + FIRST_BONUS + 0.0002
+            }
+            assert hits > 5
+        }
+    }
+}
+
+@tag("narrow")
+test "a box on a box touches at its four corners, with ids that last" {
+    let lib = Library.new()
+    let slab = lib.solid(Shape.box(4.0, 1.0, 4.0))
+    let crate = lib.solid(Shape.box(1.0, 1.0, 1.0))
+    let first: Vec<Spot> = []
+    collide_convex(lib, slab, crate, Pose.at(math.Vec3.new(0.3, 0.99, 0.2)).frame(), 0.02, mut first)
+    assert first.len() == 4
+    for s in first {
+        assert near3(s.normal, math.Vec3.Y, 0.000001) && near(s.gap, -0.01, 0.00001) && near(s.at.y, 0.495, 0.00001)
+        assert near((s.at.x - 0.3).abs(), 0.5, 0.00001) && near((s.at.z - 0.2).abs(), 0.5, 0.00001)
+    }
+    let later: Vec<Spot> = []
+    let turned = Pose { pos: math.Vec3.new(0.35, 0.995, 0.2), rotation: math.Quat.from_rotation_y(0.05) }
+    collide_convex(lib, slab, crate, turned.frame(), 0.02, mut later)
+    assert later.len() == 4
+    for i in 0..4 { assert first[i].id == later[i].id }
+}
+
+@tag("narrow")
+test "a capsule that lies on a box touches at two points" {
+    let lib = Library.new()
+    let slab = lib.solid(Shape.box(4.0, 1.0, 4.0))
+    let rod = lib.solid(Shape.Capsule { half: 0.5, radius: 0.25 })
+    let spots: Vec<Spot> = []
+    let lying = Pose { pos: math.Vec3.new(0.0, 0.74, 0.0), rotation: math.Quat.from_rotation_z(std.f32.HALF_PI) }
+    collide_convex(lib, slab, rod, lying.frame(), 0.02, mut spots)
+    assert spots.len() == 2
+    for s in spots { assert near(s.gap, -0.01, 0.0001) && near(s.at.x.abs(), 0.5, 0.0001) && near3(s.normal, math.Vec3.Y, 0.0001) }
+}
+
+/// A flat square of `n` by `n` cells of size `cell`, two triangles each, centred on the origin.
+priv fn flat_mesh(n: u64, cell: f32) -> Option<Mesh> {
+    let points: Vec<math.Vec3> = []
+    let tris: Vec<(u32, u32, u32)> = []
+    let half = n.to_f32() * cell * 0.5
+    for j in 0..=n { for i in 0..=n { points.push(math.Vec3.new(i.to_f32() * cell - half, 0.0, j.to_f32() * cell - half)) } }
+    for j in 0..n { for i in 0..n {
+        let at = (j * (n + 1) + i).to_u32()
+        let row = (n + 1).to_u32()
+        tris.push((at, at + row, at + row + 1))
+        tris.push((at, at + row + 1, at + 1))
+    } }
+    Mesh.from_triangles(points, tris)
+}
+
+@tag("ground")
+test "every contact with flat triangles points straight up, wherever the shape is" (seed: u64) {
+    let rng = sack.Rng.seeded(300 + seed)
+    let lib = Library.new()
+    let .Some(mesh) = flat_mesh(8, 0.5) else { assert false; return }
+    lib.meshes.push(move mesh)
+    let heights: Vec<f32> = Vec.filled(81, 0.0)
+    let .Some(field) = Field.from_heights(heights, 9, 0.5) else { assert false; return }
+    lib.fields.push(move field)
+    for ground in [Solid { kind: .Mesh, at: 0 }, Solid { kind: .Field, at: 0 }] {
+        for kind in 0..4 {
+            for _ in 0..40 {
+                let s = random_solid(mut rng, mut lib, kind)
+                let turned = Pose { pos: math.Vec3.new(rng.range(-0.8, 0.8), 0.0, rng.range(-0.8, 0.8)), rotation: random_turn(mut rng) }.frame()
+                // Down until it sinks 5 mm into the ground.
+                let low = lib.bounds(s, turned).min.y
+                let place = Frame { pos: turned.pos.sub(math.Vec3.new(0.0, low + 0.005, 0.0)), axes: turned.axes }
+                let spots: Vec<Spot> = []
+                collide_ground(lib, ground, s, place, 0.0, mut spots)
+                assert !spots.is_empty()
+                for p in spots { assert near3(p.normal, math.Vec3.Y, 0.0005) }
+                assert near(deepest(spots).gap, -0.005, 0.0001)
+            }
+        }
+    }
+}
+
+@tag("ground")
+test "a ball touches the ridge of a roof and slides off neither side" {
+    // Two pairs of triangles that meet in a ridge along Z at height 1.
+    let p = [math.Vec3.new(-1.0, 0.0, -2.0), math.Vec3.new(-1.0, 0.0, 2.0), math.Vec3.new(0.0, 1.0, 2.0), math.Vec3.new(0.0, 1.0, -2.0), math.Vec3.new(1.0, 0.0, 2.0), math.Vec3.new(1.0, 0.0, -2.0)]
+    let lib = Library.new()
+    let .Some(mesh) = Mesh.from_triangles(p, [(0, 1, 2), (0, 2, 3), (3, 2, 4), (3, 4, 5)]) else { assert false; return }
+    lib.meshes.push(move mesh)
+    let roof = Solid { kind: .Mesh, at: 0 }
+    let ball = lib.solid(Shape.ball(0.5))
+    let spots: Vec<Spot> = []
+    collide_ground(lib, roof, ball, Pose.at(math.Vec3.new(0.0, 1.49, 0.3)).frame(), 0.0, mut spots)
+    assert !spots.is_empty()
+    for s in spots { assert near3(s.normal, math.Vec3.Y, 0.001) && near(s.gap, -0.01, 0.0001) && near(s.at.x, 0.0, 0.0001) }
+    // Over one side only that side's normal counts.
+    let side: Vec<Spot> = []
+    let n = math.Vec3.new(0.70710677, 0.70710677, 0.0)
+    collide_ground(lib, roof, ball, Pose.at(plus(math.Vec3.new(0.5, 0.5, 0.1), n, 0.49)).frame(), 0.0, mut side)
+    assert !side.is_empty()
+    for s in side { assert near3(s.normal, n, 0.0001) && near(s.gap, -0.01, 0.0001) }
+}
+
+@tag("ground")
+test "a box beside a cliff feels the wall and not the ground on top of it" {
+    // Ground at height 1 for x below 0, a wall down to 0 at x = 0, and ground at height 0 beyond.
+    let points: Vec<math.Vec3> = []
+    let tris: Vec<(u32, u32, u32)> = []
+    let corners: [(f32, f32); 5] = [(-2.0, 1.0), (-1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (2.0, 0.0)]
+    for j in 0..5 { for c in corners { points.push(math.Vec3.new(c.0, c.1, j.to_f32() - 2.0)) } }
+    for j in 0..4 { for i in 0..4 {
+        let at = (j * 5 + i).to_u32()
+        tris.push((at, at + 5, at + 6))
+        tris.push((at, at + 6, at + 1))
+    } }
+    let .Some(mesh) = Mesh.from_triangles(points, tris) else { assert false; return }
+    let lib = Library.new()
+    lib.meshes.push(move mesh)
+    let crate = lib.solid(Shape.box(1.0, 1.0, 1.0))
+    // Its lower corner is 8 mm inside the wall, and its side still 4 mm where the wall ends. Its
+    // middle is above the top of the cliff.
+    let lean = Pose { pos: math.Vec3.new(0.5, 1.1, 0.13), rotation: math.Quat.from_rotation_z(-0.01) }.frame()
+    let low = lib.bounds(crate, lean).min.x
+    let place = Frame { pos: lean.pos.sub(math.Vec3.new(low + 0.008, 0.0, 0.0)), axes: lean.axes }
+    let spots: Vec<Spot> = []
+    collide_ground(lib, Solid { kind: .Mesh, at: 0 }, crate, place, 0.0, mut spots)
+    assert !spots.is_empty()
+    for s in spots { assert s.normal.x > 0.99 && s.gap > -0.02 }
+}
+
+@tag("ground")
+test "a box corner near a corner of the mesh is held, however deep it is" (seed: u64) {
+    let rng = sack.Rng.seeded(900 + seed)
+    let lib = Library.new()
+    let heights: Vec<f32> = []
+    for j in 0..9 { for i in 0..9 { heights.push(0.25 * std.f32.sin(i.to_f32() * 0.7) * std.f32.cos(j.to_f32() * 0.6)) } }
+    let .Some(field) = Field.from_heights(heights, 9, 1.0) else { assert false; return }
+    lib.fields.push(move field)
+    let ground = Solid { kind: .Field, at: 0 }
+    let crate = lib.solid(Shape.box(0.8, 0.8, 0.8))
+    for _ in 0..100 {
+        // A corner of the box goes up to 5 cm under a corner of the grid.
+        let (i, j) = (rng.below(5) + 2, rng.below(5) + 2)
+        let deep = rng.range(0.01, 0.05)
+        let goal = math.Vec3.new(i.to_f32() - 4.0 + rng.range(-0.03, 0.03), heights[j * 9 + i] - deep, j.to_f32() - 4.0 + rng.range(-0.03, 0.03))
+        // Turned so that this corner is the lowest one.
+        let rotation = math.Quat.from_axis_angle(math.Vec3.new(rng.range(-1.0, 1.0), 0.0, rng.range(-1.0, 1.0)), rng.range(0.05, 0.6)).mul(math.Quat.from_rotation_y(rng.range(0.0, 3.0)))
+        let turned = Pose { pos: math.Vec3.ZERO, rotation }.frame()
+        let hull = Hull.cuboid(math.Vec3.splat(0.4))
+        let corner_at = turned.point(hull.points[furthest(hull.points, into_local(turned.axes, math.Vec3.NEG_Y))])
+        let place = Frame { pos: goal.sub(corner_at), axes: turned.axes }
+        let spots: Vec<Spot> = []
+        collide_ground(lib, ground, crate, place, 0.0, mut spots)
+        assert !spots.is_empty()
+        assert deepest(spots).gap < -0.7 * deep + 0.004
+    }
+}
+
+@tag("ground")
+test "the short way for boxes finds what the way for all hulls finds" (seed: u64) {
+    let rng = sack.Rng.seeded(700 + seed)
+    let agreed: u64 = 0
+    for _ in 0..2000 {
+        let half = math.Vec3.new(rng.range(0.2, 1.0), rng.range(0.2, 1.0), rng.range(0.2, 1.0))
+        let a = random_unit(mut rng).scale(rng.range(0.0, 1.5))
+        let b = a.add(random_unit(mut rng).scale(rng.range(0.3, 2.0)))
+        let c = a.add(random_unit(mut rng).scale(rng.range(0.3, 2.0)))
+        let normal = unit_or(b.sub(a).cross(c.sub(a)), math.Vec3.Y)
+        let rim = Side { fold: .Open, back: math.Vec3.ZERO }
+        let t = Tri { a, b, c, normal, ab: rim, bc: rim, ca: rim, ia: 0, ib: 1, ic: 2 }
+        let place = Pose { pos: random_unit(mut rng).scale(rng.range(0.0, 0.5)), rotation: random_turn(mut rng) }.frame()
+        let hull = Hull.cuboid(half)
+        let short = box_way_out(half, t, place, 0.05)
+        let long = hull_way_out(hull, t, Solid { kind: .Hull }, place, 0.05)
+        assert short.is_some() == long.is_some()
+        if short is .Some(x) {
+            if long is .Some(y) {
+                assert near(x.gap, y.gap, 0.00002)
+                // Two directions can be equally good. Then either may win.
+                if near3(x.d, y.d, 0.001) { agreed += 1 }
+            }
+        }
+    }
+    assert agreed > 500
+}

@@ -1,0 +1,335 @@
+/// Convex hulls: built from points, with the flat faces, edges and mass that contacts need.
+namespace phys3
+
+/// A hull has at most this many corners.
+pub const MAX_HULL_POINTS: u64 = 96
+
+/// A flat side of a hull. Points `p` on it have `normal.dot(p) == offset`, and `normal` points out.
+@derive(Copy, Eq)
+pub struct Plane {
+    pub normal: math.Vec3
+    pub offset: f32
+}
+
+@inline
+pub fn Plane.distance(s: Plane, p: math.Vec3) -> f32 { s.normal.dot(p) - s.offset }
+
+/// The volume of a solid, its centre and its resistance to turning about that centre, at density 1.
+@derive(Copy, Eq)
+pub struct Bulk {
+    pub volume: f32 = 0.0
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub inertia: Sym3 = Sym3.ZERO
+}
+
+/// A convex solid with flat faces.
+pub struct Hull {
+    pub points: Vec<math.Vec3>
+    pub planes: Vec<Plane>
+    /// Face `f` has the corners `corners[starts[f]..starts[f + 1]]`, anticlockwise from outside.
+    pub starts: Vec<u32>
+    pub corners: Vec<u32>
+    /// Each edge once, as two corners.
+    pub edges: Vec<(u32, u32)>
+    /// The two faces beside each edge. The first has the edge in its own direction.
+    pub beside: Vec<(u32, u32)>
+    /// The directions edges run in, each once. A box has three.
+    pub directions: Vec<math.Vec3>
+    pub bulk: Bulk
+    /// How far the furthest corner is from the hull's own origin.
+    pub reach: f32
+}
+
+pub fn Hull.face_count(h: Hull) -> u64 { h.planes.len() }
+
+/// The box with these half sizes, centred on the origin.
+pub fn Hull.cuboid(half: math.Vec3) -> Hull {
+    let points: Vec<math.Vec3> = []
+    for i in 0..8 {
+        points.push(math.Vec3 {
+            x: if i % 2 == 1 { half.x } else { -half.x }
+            y: if (i / 2) % 2 == 1 { half.y } else { -half.y }
+            z: if i / 4 == 1 { half.z } else { -half.z }
+        })
+    }
+    // Faces in the order +X, -X, +Y, -Y, +Z, -Z.
+    let corners: Vec<u32> = [1, 3, 7, 5, 0, 4, 6, 2, 2, 6, 7, 3, 0, 1, 5, 4, 4, 5, 7, 6, 0, 2, 3, 1]
+    let planes: Vec<Plane> = [
+        Plane { normal: math.Vec3.X, offset: half.x }, Plane { normal: math.Vec3.NEG_X, offset: half.x },
+        Plane { normal: math.Vec3.Y, offset: half.y }, Plane { normal: math.Vec3.NEG_Y, offset: half.y },
+        Plane { normal: math.Vec3.Z, offset: half.z }, Plane { normal: math.Vec3.NEG_Z, offset: half.z },
+    ]
+    finish(move points, move planes, [0, 4, 8, 12, 16, 20, 24], move corners)
+}
+
+/// One triangle of the hull while it grows.
+@derive(Copy)
+priv struct Facet { priv a: u32, priv b: u32, priv c: u32, priv n: D3, priv d: f64 }
+
+priv fn facet(points: Vec<D3>, a: u32, b: u32, c: u32) -> Facet {
+    let pa = points[a.to_u64()]
+    let n = points[b.to_u64()].sub(pa).cross(points[c.to_u64()].sub(pa))
+    let len = std.f64.sqrt(n.dot(n))
+    let u = if len > 0.0 { n.scale(1.0 / len) } else { n }
+    Facet { a, b, c, n: u, d: u.dot(pa) }
+}
+
+/// The convex hull of `cloud`. `None` when the points lie in one plane, when there are fewer than
+/// four, or when more than `MAX_HULL_POINTS` of them end up as corners.
+pub fn Hull.around(cloud: [math.Vec3]) -> Option<Hull> {
+    if cloud.len() < 4 { return .None }
+    let box = Bounds { min: cloud[0], max: cloud[0] }
+    for p in cloud {
+        if !p.is_finite() { return .None }
+        box = box.join(Bounds { min: p, max: p })
+    }
+    let extent = size(box.half()).to_f64()
+    // Points closer to the hull than this do not change it.
+    let slack = extent * 1.0e-4
+    let mid = wide(box.center())
+    let points: Vec<D3> = []
+    for p in cloud {
+        let d = wide(p)
+        let fresh = true
+        for q in points { if d.sub(q).dot(d.sub(q)) <= slack * slack { fresh = false } }
+        if fresh { points.push(d) }
+    }
+    if points.len() < 4 { return .None }
+    // Outer points first, so few facets are made only to be removed.
+    points.sort_by { a, b =>
+        let ka = a.sub(mid).dot(a.sub(mid))
+        let kb = b.sub(mid).dot(b.sub(mid))
+        if ka > kb { .Less } else if kb > ka { .Greater } else { .Equal }
+    }
+    let .Some(start) = first_facets(points, slack) else { return .None }
+    let facets = move start
+    for i in 0..points.len() { add_point(mut facets, points, i.to_u32(), slack) }
+    let hull = merge_facets(points, facets, slack * 4.0)
+    if hull.points.len() > MAX_HULL_POINTS || hull.points.len() < 4 { return .None }
+    .Some(move hull)
+}
+
+/// A tetrahedron of points that are far apart.
+priv fn first_facets(points: Vec<D3>, slack: f64) -> Option<Vec<Facet>> {
+    let a = points[0]
+    let ib: u64 = 0
+    let most = 0.0
+    for i in 0..points.len() {
+        let d = points[i].sub(a)
+        if d.dot(d) > most {
+            most = d.dot(d)
+            ib = i
+        }
+    }
+    let ab = points[ib].sub(a)
+    let ic: u64 = 0
+    most = 0.0
+    for i in 0..points.len() {
+        let n = ab.cross(points[i].sub(a))
+        if n.dot(n) > most {
+            most = n.dot(n)
+            ic = i
+        }
+    }
+    if std.f64.sqrt(most) <= slack * std.f64.sqrt(ab.dot(ab)) { return .None }
+    let base = facet(points, 0, ib.to_u32(), ic.to_u32())
+    let id: u64 = 0
+    most = 0.0
+    for i in 0..points.len() {
+        let d = (base.n.dot(points[i]) - base.d).abs()
+        if d > most {
+            most = d
+            id = i
+        }
+    }
+    if most <= slack { return .None }
+    let (b, c, d) = (ib.to_u32(), ic.to_u32(), id.to_u32())
+    if base.n.dot(points[id]) - base.d < 0.0 {
+        return .Some([base, facet(points, 0, d, b), facet(points, b, d, c), facet(points, c, d, 0)])
+    }
+    .Some([facet(points, 0, c, b), facet(points, 0, b, d), facet(points, b, c, d), facet(points, c, 0, d)])
+}
+
+/// Replaces the facets that see point `i` by a fan from it to the edge of what it sees.
+priv fn add_point(mut facets: Vec<Facet>, points: Vec<D3>, i: u32, slack: f64) {
+    let p = points[i.to_u64()]
+    let seen: Vec<(u32, u32)> = []
+    let keep: Vec<Facet> = []
+    for f in facets {
+        if f.a == i || f.b == i || f.c == i { return }
+        if f.n.dot(p) - f.d > slack {
+            seen.push((f.a, f.b))
+            seen.push((f.b, f.c))
+            seen.push((f.c, f.a))
+        } else {
+            keep.push(f)
+        }
+    }
+    if seen.is_empty() { return }
+    for e in seen {
+        if !seen.contains((e.1, e.0)) { keep.push(facet(points, e.0, e.1, i)) }
+    }
+    facets = move keep
+}
+
+/// Joins facets that lie in one plane into faces, and drops corners that no longer are any.
+priv fn merge_facets(points: Vec<D3>, facets: Vec<Facet>, slack: f64) -> Hull {
+    let face_of: Vec<u32> = Vec.filled(facets.len(), NONE)
+    let loops: Vec<Vec<u32>> = []
+    let order: Vec<u64> = []
+    for i in 0..facets.len() { order.push(i) }
+    // Large facets first: their planes are the most exact.
+    order.sort_by { x, y =>
+        let kx = facet_size(points, facets[x])
+        let ky = facet_size(points, facets[y])
+        if kx > ky { .Less } else if ky > kx { .Greater } else { x.cmp(y) }
+    }
+    for seed in order {
+        if face_of[seed] != NONE { continue }
+        let face = loops.len().to_u32()
+        let base = facets[seed]
+        face_of[seed] = face
+        let edges: Vec<(u32, u32)> = [(base.a, base.b), (base.b, base.c), (base.c, base.a)]
+        let grew = true
+        while grew {
+            grew = false
+            for j in 0..facets.len() {
+                let f = facets[j]
+                if face_of[j] != NONE || base.n.dot(f.n) < 0.98 { continue }
+                let flat = true
+                for v in [f.a, f.b, f.c] { if (base.n.dot(points[v.to_u64()]) - base.d).abs() > slack { flat = false } }
+                let mine: [(u32, u32); 3] = [(f.a, f.b), (f.b, f.c), (f.c, f.a)]
+                let beside = edges.contains((f.b, f.a)) || edges.contains((f.c, f.b)) || edges.contains((f.a, f.c))
+                if !flat || !beside { continue }
+                face_of[j] = face
+                grew = true
+                for e in mine {
+                    if edges.find_index({ x => x.0 == e.1 && x.1 == e.0 }) is .Some(at) {
+                        let _ = edges.swap_remove(at) ?? (0, 0)
+                    } else {
+                        edges.push(e)
+                    }
+                }
+            }
+        }
+        let ring: Vec<u32> = [edges[0].0]
+        let next = edges[0].1
+        while next != ring[0] && ring.len() <= edges.len() {
+            ring.push(next)
+            let from = next
+            if edges.find_index({ x => x.0 == from }) is .Some(at) { next = edges[at].1 } else { break }
+        }
+        loops.push(move ring)
+    }
+    // A corner belongs to three faces or more. One with two lies in the middle of an edge.
+    let uses: Vec<u32> = Vec.filled(points.len(), 0)
+    for ring in loops { for v in ring { uses[v.to_u64()] += 1 } }
+    let place: Vec<u32> = Vec.filled(points.len(), NONE)
+    let out: Vec<math.Vec3> = []
+    let planes: Vec<Plane> = []
+    let starts: Vec<u32> = [0]
+    let corners: Vec<u32> = []
+    for ring in loops {
+        let kept: Vec<u32> = [v for v in ring if uses[v.to_u64()] >= 3]
+        if kept.len() < 3 { continue }
+        // Newell's normal uses every corner, so no single bad triangle tilts the face.
+        let n = D3.ZERO
+        let c = D3.ZERO
+        for i in 0..kept.len() {
+            let p = points[kept[i].to_u64()]
+            n = n.add(p.cross(points[kept[(i + 1) % kept.len()].to_u64()]))
+            c = c.add(p)
+        }
+        let u = n.scale(1.0 / std.f64.sqrt(n.dot(n)))
+        planes.push(Plane { normal: u.narrow(), offset: (u.dot(c) / kept.len().to_f64()).to_f32() })
+        for v in kept {
+            if place[v.to_u64()] == NONE {
+                place[v.to_u64()] = out.len().to_u32()
+                out.push(points[v.to_u64()].narrow())
+            }
+            corners.push(place[v.to_u64()])
+        }
+        starts.push(corners.len().to_u32())
+    }
+    finish(move out, move planes, move starts, move corners)
+}
+
+priv fn facet_size(points: Vec<D3>, f: Facet) -> f64 {
+    let a = points[f.a.to_u64()]
+    let n = points[f.b.to_u64()].sub(a).cross(points[f.c.to_u64()].sub(a))
+    n.dot(n)
+}
+
+/// Fills in what follows from the faces: edges, their directions, the reach and the mass.
+priv fn finish(move points: Vec<math.Vec3>, move planes: Vec<Plane>, move starts: Vec<u32>, move corners: Vec<u32>) -> Hull {
+    let edges: Vec<(u32, u32)> = []
+    let beside: Vec<(u32, u32)> = []
+    let directions: Vec<math.Vec3> = []
+    let face_with: Map<(u32, u32), u32> = Map.new()
+    for f in 0..planes.len() {
+        let (from, to) = (starts[f].to_u64(), starts[f + 1].to_u64())
+        for i in from..to { face_with.insert((corners[i], corners[if i + 1 == to { from } else { i + 1 }]), f.to_u32()) }
+    }
+    for f in 0..planes.len() {
+        let from = starts[f].to_u64()
+        let to = starts[f + 1].to_u64()
+        for i in from..to {
+            let a = corners[i]
+            let b = corners[if i + 1 == to { from } else { i + 1 }]
+            if a > b { continue }
+            edges.push((a, b))
+            beside.push((f.to_u32(), face_with.lookup((b, a)) ?? f.to_u32()))
+            let d = unit_or(points[b.to_u64()].sub(points[a.to_u64()]), math.Vec3.X)
+            let fresh = true
+            for e in directions { if e.dot(d).abs() > 0.99999 { fresh = false } }
+            if fresh { directions.push(d) }
+        }
+    }
+    let reach: f32 = 0.0
+    for p in points { reach = upper(reach, size(p)) }
+    let bulk = bulk_of(points, starts, corners)
+    Hull { points: move points, planes: move planes, starts: move starts, corners: move corners, edges, beside, directions, bulk, reach }
+}
+
+/// Adds up the tetrahedra between the origin and each triangle of the surface.
+priv fn bulk_of(points: Vec<math.Vec3>, starts: Vec<u32>, corners: Vec<u32>) -> Bulk {
+    let six = 0.0
+    let c = D3.ZERO
+    // Integrals of x*x, y*y, z*z, x*y, x*z, y*z over the solid, times 120.
+    let m: [f64; 6] = [0.0; 6]
+    for f in 0..(starts.len() - 1) {
+        let from = starts[f].to_u64()
+        for i in (from + 1)..(starts[f + 1].to_u64() - 1) {
+            let p = wide(points[corners[from].to_u64()])
+            let q = wide(points[corners[i].to_u64()])
+            let r = wide(points[corners[i + 1].to_u64()])
+            let det = p.dot(q.cross(r))
+            let s = p.add(q).add(r)
+            six += det
+            c = c.add(s.scale(det))
+            m[0] += det * (s.x * s.x + p.x * p.x + q.x * q.x + r.x * r.x)
+            m[1] += det * (s.y * s.y + p.y * p.y + q.y * q.y + r.y * r.y)
+            m[2] += det * (s.z * s.z + p.z * p.z + q.z * q.z + r.z * r.z)
+            m[3] += det * (s.x * s.y + p.x * p.y + q.x * q.y + r.x * r.y)
+            m[4] += det * (s.x * s.z + p.x * p.z + q.x * q.z + r.x * r.z)
+            m[5] += det * (s.y * s.z + p.y * p.z + q.y * q.z + r.y * r.z)
+        }
+    }
+    let volume = six / 6.0
+    if volume <= 0.0 { return Bulk {} }
+    let g = c.scale(1.0 / (4.0 * six))
+    let xx = m[0] / 120.0 - volume * g.x * g.x
+    let yy = m[1] / 120.0 - volume * g.y * g.y
+    let zz = m[2] / 120.0 - volume * g.z * g.z
+    let xy = m[3] / 120.0 - volume * g.x * g.y
+    let xz = m[4] / 120.0 - volume * g.x * g.z
+    let yz = m[5] / 120.0 - volume * g.y * g.z
+    Bulk {
+        volume: volume.to_f32()
+        center: g.narrow()
+        inertia: Sym3 {
+            xx: (yy + zz).to_f32(), yy: (xx + zz).to_f32(), zz: (xx + yy).to_f32()
+            xy: (-xy).to_f32(), xz: (-xz).to_f32(), yz: (-yz).to_f32()
+        }
+    }
+}

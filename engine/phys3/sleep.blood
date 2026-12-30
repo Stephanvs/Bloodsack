@@ -1,0 +1,155 @@
+/// Bodies that rest fall asleep in groups, and cost nothing until something wakes them.
+namespace phys3
+
+/// Wakes a body with its whole group. The contacts come back with the impulses they had.
+priv fn wake_body(mut s: Space, b: u32) {
+    s.bodies[b.to_u64()].still = 0.0
+    let g = s.bodies[b.to_u64()].group
+    if g == NONE { return }
+    let group = std.mem.replace(mut s.groups[g.to_u64()], Group { bodies: [], pairs: [], manifolds: [] })
+    s.free_groups.push(g)
+    let base = s.manifolds.len().to_u32()
+    for m in group.manifolds { s.manifolds.push(m) }
+    for p in group.pairs { s.pairs.push(Pair { first: p.first + base, ..p }) }
+    for x in group.bodies {
+        s.bodies[x.to_u64()].group = NONE
+        s.bodies[x.to_u64()].still = 0.0
+        s.awake.push(x)
+        // Pairs that did not touch were dropped, so look for neighbours again.
+        let c = s.bodies[x.to_u64()].first
+        while c != NONE {
+            s.moved.push(c)
+            c = s.colliders[c.to_u64()].next
+        }
+    }
+}
+
+/// Wakes the groups that touch body `b`.
+priv fn wake_touching(mut s: Space, b: u32) {
+    for g in 0..s.groups.len() {
+        let hit = false
+        for p in s.groups[g].pairs {
+            if s.colliders[p.a.to_u64()].body == b || s.colliders[p.b.to_u64()].body == b { hit = true }
+        }
+        if hit { wake_body(mut s, s.groups[g].bodies[0]) }
+    }
+}
+
+/// Wakes the bodies whose colliders are near `bounds`.
+priv fn wake_near(mut s: Space, bounds: Bounds) {
+    let found: Vec<u32> = []
+    s.movers.overlapping(bounds) { c => found.push(c) }
+    for c in found { wake_body(mut s, s.colliders[c.to_u64()].body) }
+}
+
+priv fn drives(b: BodyData) -> bool { b.kind == .Kinematic && (b.velocity != math.Vec3.ZERO || b.spin != math.Vec3.ZERO) }
+
+/// Wakes what rests on a kinematic body that has started to move.
+priv fn wake_on_movers(mut s: Space) {
+    let any = false
+    for b in s.awake { if drives(s.bodies[b.to_u64()]) { any = true } }
+    if !any { return }
+    for g in 0..s.groups.len() {
+        let hit = false
+        for p in s.groups[g].pairs {
+            if drives(s.bodies[s.colliders[p.a.to_u64()].body.to_u64()]) || drives(s.bodies[s.colliders[p.b.to_u64()].body.to_u64()]) { hit = true }
+        }
+        if hit { wake_body(mut s, s.groups[g].bodies[0]) }
+    }
+}
+
+priv fn root_of(mut roots: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while roots[at.to_u64()] != at {
+        roots[at.to_u64()] = roots[roots[at.to_u64()].to_u64()]
+        at = roots[at.to_u64()]
+    }
+    at
+}
+
+priv fn unite(mut roots: Vec<u32>, a: u32, b: u32) {
+    let (x, y) = (root_of(mut roots, a), root_of(mut roots, b))
+    if x < y { roots[y.to_u64()] = x } else { roots[x.to_u64()] = y }
+}
+
+/// Counts how long each body has been still, and puts islands to sleep whose bodies all are. An
+/// island is what contacts and joints connect.
+priv fn fall_asleep(mut s: Space, dt: f32) {
+    let ready = false
+    for i in s.awake {
+        let b = s.bodies[i.to_u64()]
+        if b.kind != .Dynamic { continue }
+        let slow = size(b.velocity) < s.tuning.still_speed && size(b.spin) * b.reach < s.tuning.still_speed
+        let still = if slow && b.sleeps && s.tuning.sleeping { b.still + dt } else { 0.0 }
+        s.bodies[i.to_u64()].still = still
+        if still >= s.tuning.still_time { ready = true }
+    }
+    if !ready { return }
+    let roots = std.mem.replace(mut s.work.roots, [])
+    roots.clear()
+    for i in 0..s.bodies.len() { roots.push(i.to_u32()) }
+    for p in s.pairs {
+        if !p.touching || p.sensor { continue }
+        let (a, b) = (s.colliders[p.a.to_u64()].body, s.colliders[p.b.to_u64()].body)
+        let (ka, kb) = (s.bodies[a.to_u64()].kind, s.bodies[b.to_u64()].kind)
+        if ka == .Dynamic && kb == .Dynamic { unite(mut roots, a, b) }
+        if drives(s.bodies[a.to_u64()]) { s.bodies[b.to_u64()].still = 0.0 }
+        if drives(s.bodies[b.to_u64()]) { s.bodies[a.to_u64()].still = 0.0 }
+    }
+    for j in s.joints {
+        if !j.alive { continue }
+        let (ka, kb) = (s.bodies[j.a.to_u64()].kind, s.bodies[j.b.to_u64()].kind)
+        if ka == .Dynamic && kb == .Dynamic { unite(mut roots, j.a, j.b) }
+        if drives(s.bodies[j.a.to_u64()]) { s.bodies[j.b.to_u64()].still = 0.0 }
+        if drives(s.bodies[j.b.to_u64()]) { s.bodies[j.a.to_u64()].still = 0.0 }
+    }
+    // A root is restless when one body of its island is not still for long enough.
+    let restless: Vec<bool> = Vec.filled(s.bodies.len(), false)
+    for i in s.awake {
+        let r = root_of(mut roots, i)
+        if s.bodies[i.to_u64()].kind == .Dynamic && s.bodies[i.to_u64()].still < s.tuning.still_time { restless[r.to_u64()] = true }
+    }
+    let group_of: Vec<u32> = Vec.filled(s.bodies.len(), NONE)
+    let any = false
+    for k in 0..s.awake.len() {
+        let i = s.awake[k]
+        let r = root_of(mut roots, i).to_u64()
+        if s.bodies[i.to_u64()].kind != .Dynamic || restless[r] { continue }
+        if group_of[r] == NONE {
+            group_of[r] = s.free_groups.pop() ?? s.groups.len().to_u32()
+            if group_of[r].to_u64() == s.groups.len() { s.groups.push(Group { bodies: [], pairs: [], manifolds: [] }) }
+        }
+        s.groups[group_of[r].to_u64()].bodies.push(i)
+        s.bodies[i.to_u64()].group = group_of[r]
+        s.bodies[i.to_u64()].velocity = math.Vec3.ZERO
+        s.bodies[i.to_u64()].spin = math.Vec3.ZERO
+        s.bodies[i.to_u64()].moved = math.Vec3.ZERO
+        s.bodies[i.to_u64()].turned = math.Vec3.ZERO
+        s.bodies[i.to_u64()].slot = 0
+        any = true
+    }
+    s.work.roots = move roots
+    if any { store_pairs(mut s) }
+}
+
+/// Moves the pairs of sleeping bodies out of the way of the awake ones.
+priv fn store_pairs(mut s: Space) {
+    let awake = std.mem.replace(mut s.awake, [])
+    for i in awake { if s.bodies[i.to_u64()].group == NONE { s.awake.push(i) } }
+    let pairs = std.mem.replace(mut s.pairs, [])
+    for p in pairs {
+        let (a, b) = (s.bodies[s.colliders[p.a.to_u64()].body.to_u64()], s.bodies[s.colliders[p.b.to_u64()].body.to_u64()])
+        let g = if a.group != NONE { a.group } else { b.group }
+        let kept = g == NONE || (a.kind == .Dynamic && a.group == NONE) || (b.kind == .Dynamic && b.group == NONE)
+        let beside_mover = !p.touching && (a.kind == .Kinematic || b.kind == .Kinematic)
+        if kept || beside_mover {
+            s.pairs.push(p)
+        } else if p.touching {
+            let first = s.groups[g.to_u64()].manifolds.len().to_u32()
+            for k in p.first..p.first + p.count { s.groups[g.to_u64()].manifolds.push(s.manifolds[k.to_u64()]) }
+            s.groups[g.to_u64()].pairs.push(Pair { first, ..p })
+        } else {
+            let _ = s.known.remove(pair_key(p.a, p.b))
+        }
+    }
+}

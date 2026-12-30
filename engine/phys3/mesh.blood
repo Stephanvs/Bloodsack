@@ -1,0 +1,274 @@
+/// Triangle worlds: meshes of any shape and height fields on a grid.
+///
+/// Each triangle knows how the surface folds at its sides. A contact direction is only real when it
+/// lies between the normals of the two triangles that share the side, so a body that slides over
+/// flat ground does not catch on the sides inside it.
+namespace phys3
+
+/// How the surface goes on past one side of a triangle.
+@derive(Copy, Eq, Show)
+pub enum Fold {
+    /// Nothing is there: the side is the rim of the surface.
+    Open
+    /// The surface falls away, so the side sticks out and things can hit it.
+    Ridge
+    /// The surface goes on flat or rises, so nothing can hit the side alone.
+    Smooth
+}
+
+/// One side of a triangle.
+@derive(Copy)
+pub struct Side {
+    pub fold: Fold
+    /// Points from the neighbour out over the shared side, in the neighbour's plane.
+    pub back: math.Vec3
+}
+
+/// A triangle with everything contacts ask about it.
+@derive(Copy)
+pub struct Tri {
+    pub a: math.Vec3
+    pub b: math.Vec3
+    pub c: math.Vec3
+    pub normal: math.Vec3
+    /// The sides from `a` to `b`, from `b` to `c` and from `c` to `a`.
+    pub ab: Side
+    pub bc: Side
+    pub ca: Side
+    /// The numbers of the three corners in the surface.
+    pub ia: u32
+    pub ib: u32
+    pub ic: u32
+}
+
+/// The side from `u` to `v` of a triangle with the normal `n`. `far` is the neighbour's third corner.
+priv fn side_of(u: math.Vec3, v: math.Vec3, n: math.Vec3, far: Option<math.Vec3>) -> Side {
+    let .Some(o) = far else { return Side { fold: .Open, back: math.Vec3.ZERO } }
+    let e = u.sub(v)
+    let other = unit_or(e.cross(o.sub(v)), n)
+    let fold = if n.dot(o.sub(u)) < -0.001 * size(o.sub(u)) { Fold.Ridge } else { Fold.Smooth }
+    Side { fold, back: unit_or(e.cross(other), n) }
+}
+
+/// Triangles that share corners, for levels and other things that stay in place.
+pub struct Mesh {
+    priv points: Vec<math.Vec3>
+    priv tris: Vec<Tri>
+    /// The corners beside corner `i` are `beside[starts[i]..starts[i + 1]]`.
+    priv starts: Vec<u32>
+    priv beside: Vec<u32>
+    priv tree: Tree
+    pub bounds: Bounds
+}
+
+/// Builds a mesh. `triangles` holds three corners each, anticlockwise seen from the solid's outside.
+/// Corners at the same place are joined, and triangles without an area are left out. `None` when no
+/// triangle is left or a corner does not exist.
+pub fn Mesh.from_triangles(points: [math.Vec3], triangles: [(u32, u32, u32)]) -> Option<Mesh> {
+    let joined: Vec<math.Vec3> = []
+    let seen: Map<(u32, u32, u32), u32> = Map.new()
+    let place: Vec<u32> = []
+    for p in points {
+        if !p.is_finite() { return .None }
+        // Adding 0 turns -0 into 0, so the two count as one place.
+        let key = ((p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits())
+        if seen.lookup(key) is .Some(i) { place.push(i) } else {
+            seen.insert(key, joined.len().to_u32())
+            place.push(joined.len().to_u32())
+            joined.push(p)
+        }
+    }
+    let kept: Vec<(u32, u32, u32)> = []
+    let far: Map<(u32, u32), u32> = Map.new()
+    for t in triangles {
+        let most = std.num.max(t.0, std.num.max(t.1, t.2)).to_u64()
+        if most >= place.len() { return .None }
+        let (i, j, k) = (place[t.0.to_u64()], place[t.1.to_u64()], place[t.2.to_u64()])
+        let a = joined[i.to_u64()]
+        let n = joined[j.to_u64()].sub(a).cross(joined[k.to_u64()].sub(a))
+        if i == j || j == k || i == k || n.dot(n) < 1.0e-16 { continue }
+        kept.push((i, j, k))
+        far.insert((i, j), k)
+        far.insert((j, k), i)
+        far.insert((k, i), j)
+    }
+    if kept.is_empty() { return .None }
+    let tris: Vec<Tri> = []
+    let boxes: Vec<Bounds> = []
+    let beside_of: Vec<Vec<u32>> = []
+    for _ in joined { beside_of.push([]) }
+    for t in kept {
+        let (a, b, c) = (joined[t.0.to_u64()], joined[t.1.to_u64()], joined[t.2.to_u64()])
+        let normal = unit_or(b.sub(a).cross(c.sub(a)), math.Vec3.Y)
+        tris.push(Tri {
+            a, b, c, normal
+            ab: side_of(a, b, normal, corner_beyond(joined, far, t.0, t.1))
+            bc: side_of(b, c, normal, corner_beyond(joined, far, t.1, t.2))
+            ca: side_of(c, a, normal, corner_beyond(joined, far, t.2, t.0))
+            ia: t.0, ib: t.1, ic: t.2
+        })
+        boxes.push(Bounds { min: lower3(a, lower3(b, c)), max: upper3(a, upper3(b, c)) })
+        for e in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+            if !beside_of[e.0.to_u64()].contains(e.1) { beside_of[e.0.to_u64()].push(e.1) }
+            if !beside_of[e.1.to_u64()].contains(e.0) { beside_of[e.1.to_u64()].push(e.0) }
+        }
+    }
+    let starts: Vec<u32> = [0]
+    let beside: Vec<u32> = []
+    for list in beside_of {
+        for v in list { beside.push(v) }
+        starts.push(beside.len().to_u32())
+    }
+    let bounds = boxes[0]
+    for b in boxes { bounds = bounds.join(b) }
+    .Some(Mesh { points: move joined, tris: move tris, starts: move starts, beside: move beside, tree: Tree.of(boxes), bounds })
+}
+
+priv fn corner_beyond(points: Vec<math.Vec3>, far: Map<(u32, u32), u32>, u: u32, v: u32) -> Option<math.Vec3> {
+    if far.lookup((v, u)) is .Some(i) { .Some(points[i.to_u64()]) } else { .None }
+}
+
+pub fn Mesh.len(m: Mesh) -> u64 { m.tris.len() }
+
+/// Ground on a grid: one height per grid point, `+Y` up, centred on its own origin.
+pub struct Field {
+    priv heights: Vec<f32>
+    /// Grid points along `X` and along `Z`.
+    priv across: u64
+    priv deep: u64
+    priv cell: f32
+    pub bounds: Bounds
+}
+
+/// Builds a height field. `heights` holds `across` heights along `X` for each of the rows along `Z`.
+/// `cell` is the distance between grid points. `None` when the grid has fewer than two points a side
+/// or the heights do not fill it.
+pub fn Field.from_heights(heights: [f32], across: u64, cell: f32) -> Option<Field> {
+    if across < 2 || heights.len() % across != 0 || heights.len() / across < 2 || !(cell > 0.0) { return .None }
+    let deep = heights.len() / across
+    let lo = heights[0]
+    let hi = heights[0]
+    for h in heights {
+        if !h.is_finite() { return .None }
+        lo = lower(lo, h)
+        hi = upper(hi, h)
+    }
+    let half = math.Vec3.new((across - 1).to_f32() * cell * 0.5, 0.0, (deep - 1).to_f32() * cell * 0.5)
+    .Some(Field {
+        heights: heights.to_vec(), across, deep, cell
+        bounds: Bounds { min: math.Vec3.new(-half.x, lo, -half.z), max: math.Vec3.new(half.x, hi, half.z) }
+    })
+}
+
+/// The grid point in column `i` and row `j`. `None` outside the grid.
+priv fn Field.point(f: Field, i: i64, j: i64) -> Option<math.Vec3> {
+    if i < 0 || j < 0 || i.to_u64() >= f.across || j.to_u64() >= f.deep { return .None }
+    let h = f.heights[j.to_u64() * f.across + i.to_u64()]
+    .Some(math.Vec3.new(f.bounds.min.x + i.to_f32() * f.cell, h, f.bounds.min.z + j.to_f32() * f.cell))
+}
+
+/// Triangle `index`: two for each cell, the cells in rows.
+pub fn Field.tri(f: Field, index: u32) -> Tri {
+    let cell = index.to_u64() / 2
+    let i = (cell % (f.across - 1)).to_i64()
+    let j = (cell / (f.across - 1)).to_i64()
+    let o = math.Vec3.ZERO
+    let p00 = f.point(i, j) ?? o
+    let p11 = f.point(i + 1, j + 1) ?? o
+    let row = f.across.to_u32()
+    let at = j.to_u32() * row + i.to_u32()
+    if index % 2 == 0 {
+        let p01 = f.point(i, j + 1) ?? o
+        let normal = unit_or(p01.sub(p00).cross(p11.sub(p00)), math.Vec3.Y)
+        return Tri {
+            a: p00, b: p01, c: p11, normal
+            ab: side_of(p00, p01, normal, f.point(i - 1, j))
+            bc: side_of(p01, p11, normal, f.point(i + 1, j + 2))
+            ca: side_of(p11, p00, normal, f.point(i + 1, j))
+            ia: at, ib: at + row, ic: at + row + 1
+        }
+    }
+    let p10 = f.point(i + 1, j) ?? o
+    let normal = unit_or(p11.sub(p00).cross(p10.sub(p00)), math.Vec3.Y)
+    Tri {
+        a: p00, b: p11, c: p10, normal
+        ab: side_of(p00, p11, normal, f.point(i, j + 1))
+        bc: side_of(p11, p10, normal, f.point(i + 2, j + 1))
+        ca: side_of(p10, p00, normal, f.point(i, j - 1))
+        ia: at, ib: at + row + 1, ic: at + 1
+    }
+}
+
+/// The columns or rows of cells that `lo..hi` reaches into.
+priv fn cells(lo: f32, hi: f32, start: f32, cell: f32, count: u64) -> (u64, u64) {
+    let from = std.f32.floor((lo - start) / cell)
+    let to = std.f32.floor((hi - start) / cell) + 1.0
+    let most = count.to_f32()
+    (std.f32.clamp(from, 0.0, most).to_u64(), std.f32.clamp(to, 0.0, most).to_u64())
+}
+
+/// Hands the number of every triangle near `bounds` to `f`.
+pub fn Library.near_triangles(lib: Library, ground: Solid, bounds: Bounds, f: (u32) -> ()) {
+    if ground.kind == .Mesh {
+        lib.meshes[ground.at.to_u64()].tree.overlapping(bounds) { i => f(i) }
+        return
+    }
+    let g = lib.fields[ground.at.to_u64()]
+    if !g.bounds.overlaps(bounds) { return }
+    let (i0, i1) = cells(bounds.min.x, bounds.max.x, g.bounds.min.x, g.cell, g.across - 1)
+    let (j0, j1) = cells(bounds.min.z, bounds.max.z, g.bounds.min.z, g.cell, g.deep - 1)
+    for j in j0..j1 {
+        for i in i0..i1 {
+            let at = j * g.across + i
+            let (h0, h1, h2, h3) = (g.heights[at], g.heights[at + 1], g.heights[at + g.across], g.heights[at + g.across + 1])
+            if lower(lower(h0, h1), lower(h2, h3)) > bounds.max.y || upper(upper(h0, h1), upper(h2, h3)) < bounds.min.y { continue }
+            let first = ((j * (g.across - 1) + i) * 2).to_u32()
+            for half in 0..2 { f(first + half.to_u32()) }
+        }
+    }
+}
+
+/// Triangle `index` of a mesh or a field.
+@inline
+pub fn Library.tri(lib: Library, ground: Solid, index: u32) -> Tri {
+    if ground.kind == .Mesh { lib.meshes[ground.at.to_u64()].tris[index.to_u64()] } else { lib.fields[ground.at.to_u64()].tri(index) }
+}
+
+/// How far a direction may lean out of the range a side or a corner allows. At a flat corner every
+/// direction this allows is within `FACE_ON` of the normal, so it counts as the normal.
+priv const LEAN: f32 = 0.008
+
+/// Whether something can push away from the corner numbered `i` in the direction `d`: no side that
+/// starts there may lean towards `d`.
+priv fn corner_allows(lib: Library, ground: Solid, i: u32, at: math.Vec3, d: math.Vec3) -> bool {
+    if ground.kind == .Mesh {
+        let m = lib.meshes[ground.at.to_u64()]
+        for k in m.starts[i.to_u64()]..m.starts[i.to_u64() + 1] {
+            let e = m.points[m.beside[k.to_u64()].to_u64()].sub(at)
+            if d.dot(e) > LEAN * size(e) { return false }
+        }
+        return true
+    }
+    let g = lib.fields[ground.at.to_u64()]
+    let x = (i.to_u64() % g.across).to_i64()
+    let z = (i.to_u64() / g.across).to_i64()
+    let steps: [(i64, i64); 6] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)]
+    for step in steps {
+        if g.point(x + step.0, z + step.1) is .Some(p) {
+            let e = p.sub(at)
+            if d.dot(e) > LEAN * size(e) { return false }
+        }
+    }
+    true
+}
+
+/// Whether something can push away from a side in the direction `d`. `out` points out of this
+/// triangle over that side.
+@inline
+priv fn side_allows(s: Side, out: math.Vec3, d: math.Vec3) -> bool {
+    match s.fold {
+        .Smooth => false
+        .Open => d.dot(out) >= -LEAN
+        .Ridge => d.dot(out) >= -LEAN && d.dot(s.back) >= -LEAN
+    }
+}

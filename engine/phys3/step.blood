@@ -1,0 +1,204 @@
+/// One step of a space, from the forces to the events.
+namespace phys3
+
+/// No body moves faster than this, in metres a second.
+priv const MAX_SPEED: f32 = 500.0
+/// A body that is not a ball turns by no more than this in a step, in radians. A contact holds its arms
+/// still for a step, which means nothing for a shape that whirls round several times. At 60 steps a
+/// second this is 15 turns a second. A wheel that turns faster is a ball on a hinge.
+priv const MAX_TURN: f32 = 1.5707964
+
+/// Moves everything ahead by `dt` seconds. Call it with the same `dt` every time.
+pub fn Space.step(mut s: Space, dt: f32) {
+    s.events.began.clear()
+    s.events.ended.clear()
+    s.events.entered.clear()
+    s.events.left.clear()
+    s.events.hits.clear()
+    if !(dt > 0.0) { return }
+    wake_on_movers(mut s)
+    find_pairs(mut s)
+    collide_all(mut s, dt)
+    let work = std.mem.replace(mut s.work, Work {})
+    let h = dt / std.num.max(s.tuning.substeps, 1).to_f32()
+    load(mut s, mut work, dt)
+    make_rows(mut s, mut work, h)
+    ready_joints(mut s, mut work, if s.last_dt > 0.0 { dt / s.last_dt } else { 0.0 })
+    solve(mut s, mut work, h)
+    store_rows(mut s, work)
+    report(mut s, work)
+    move_bodies(mut s, work, dt)
+    work.motions.clear()
+    work.hefts.clear()
+    work.rows.clear()
+    s.work = move work
+    fall_asleep(mut s, dt)
+    for l in s.late { if l.1 { s.events.left.push(l.0) } else { s.events.ended.push(l.0) } }
+    s.late.clear()
+    s.last_dt = dt
+    s.steps += 1
+}
+
+/// Copies what the solver needs from the awake bodies. Place 0 stands for everything that cannot
+/// move.
+priv fn load(mut s: Space, mut work: Work, dt: f32) {
+    work.motions.push(Motion {})
+    work.hefts.push(Heft {})
+    for i in s.awake {
+        let b = s.bodies[i.to_u64()]
+        s.bodies[i.to_u64()].slot = work.motions.len().to_u32()
+        if b.kind == .Kinematic {
+            work.motions.push(Motion { v: b.velocity, w: b.spin })
+            work.hefts.push(Heft { body: i, rotation: b.pose.rotation })
+            continue
+        }
+        let inv = b.inv_inertia
+        let w = b.spin
+        if !b.round && b.turns {
+            // The tensor is held still for the step, as it will be halfway through. The angular
+            // momentum decides the spin, so the solver starts from what the body really has.
+            let now = turn_matrix(b.pose.rotation)
+            let half = turn_matrix(spin_by(b.pose.rotation, b.spin.scale(0.5 * dt)))
+            inv = b.inv_inertia.turned(half)
+            w = inv.apply(b.inertia.turned(now).apply(b.spin))
+        }
+        work.motions.push(Motion { v: b.velocity, w })
+        work.hefts.push(Heft {
+            inv_mass: b.inv_mass, inv_inertia: inv, accel: plus(s.gravity.scale(if b.inv_mass > 0.0 { b.gravity } else { 0.0 }), b.force, b.inv_mass)
+            turn_accel: inv.apply(b.torque), drag: b.drag, spin_drag: b.spin_drag, body: i, rotation: b.pose.rotation
+        })
+        s.bodies[i.to_u64()].force = math.Vec3.ZERO
+        s.bodies[i.to_u64()].torque = math.Vec3.ZERO
+    }
+}
+
+priv fn solve(mut s: Space, mut work: Work, h: f32) {
+    let inv_h = 1.0 / h
+    let jointed = s.joints.len() > s.free_joints.len()
+    for _ in 0..std.num.max(s.tuning.substeps, 1) {
+        for i in 1..work.motions.len() {
+            let k = work.hefts[i]
+            let m = work.motions[i]
+            work.motions[i].v = plus(m.v, k.accel, h).scale(1.0 / (1.0 + h * k.drag))
+            work.motions[i].w = plus(m.w, k.turn_accel, h).scale(1.0 / (1.0 + h * k.spin_drag))
+        }
+        if jointed { solve_joints(mut s, mut work, h, true, true) }
+        warm_rows(work.rows, work.hefts, mut work.motions)
+        if jointed { solve_joints(mut s, mut work, h, false, true) }
+        solve_rows(mut work.rows, work.hefts, mut work.motions, inv_h, s.tuning.push_out, true)
+        for i in 1..work.motions.len() {
+            let m = work.motions[i]
+            work.motions[i].dx = plus(m.dx, m.v, h)
+            work.motions[i].da = plus(m.da, m.w, h)
+        }
+        if jointed { solve_joints(mut s, mut work, h, false, false) }
+        solve_rows(mut work.rows, work.hefts, mut work.motions, inv_h, s.tuning.push_out, false)
+    }
+    bounce(mut work.rows, work.hefts, mut work.motions, s.tuning.bounce_from)
+}
+
+/// Notes which contacts began, ended or came in fast.
+priv fn report(mut s: Space, work: Work) {
+    // The rows are in the order of the pairs, so one walk over both is enough.
+    let k: u64 = 0
+    for i in 0..s.pairs.len() {
+        let p = s.pairs[i]
+        if p.sensor { continue }
+        let pushed = false
+        let fast: f32 = 0.0
+        let at = math.Vec3.ZERO
+        let normal = math.Vec3.ZERO
+        let least = std.f32.INFINITY
+        for m in p.first..p.first + p.count {
+            for q in 0..s.manifolds[m.to_u64()].count.to_u64() { least = lower(least, s.manifolds[m.to_u64()].points[q].gap) }
+        }
+        while k < work.rows.len() && work.rows[k].manifold < p.first + p.count {
+            for q in 0..work.rows[k].count.to_u64() {
+                if work.rows[k].points[q].most == 0.0 { continue }
+                pushed = true
+                if work.rows[k].points[q].speed < fast {
+                    fast = work.rows[k].points[q].speed
+                    normal = work.rows[k].n
+                    at = s.bodies[s.colliders[p.a.to_u64()].body.to_u64()].center.add(s.manifolds[work.rows[k].manifold.to_u64()].points[q].ra)
+                }
+            }
+            k += 1
+        }
+        let touching = pushed || least <= TOUCH_GAP
+        if touching && !p.touching { s.events.began.push(touch_of(s, p)) }
+        if !touching { end_touch(mut s, p) }
+        s.pairs[i].touching = touching
+        if fast < -s.tuning.bounce_from { s.events.hits.push(Hit { touch: touch_of(s, p), at, normal, speed: -fast }) }
+    }
+}
+
+/// Moves the bodies by what the solver found, stops fast ones at walls, and places their shapes.
+priv fn move_bodies(mut s: Space, work: Work, dt: f32) {
+    let rushed: Vec<(u32, Pose)> = []
+    for k in 1..work.motions.len() {
+        let m = work.motions[k]
+        let i = work.hefts[k].body.to_u64()
+        let b = s.bodies[i]
+        let from = Pose { pos: b.center, rotation: b.pose.rotation }
+        let v = capped(m.v, MAX_SPEED)
+        let w = m.w
+        let center = b.center.add(capped(m.dx, MAX_SPEED * dt))
+        let rotation = b.pose.rotation
+        if m.da != math.Vec3.ZERO { rotation = spin_by(rotation, m.da) }
+        if b.kind == .Dynamic && !b.round && b.turns && w != math.Vec3.ZERO {
+            // Angular momentum is what lasts. The spin follows from it at the new rotation.
+            let half = turn_matrix(spin_by(b.pose.rotation, b.spin.scale(0.5 * dt)))
+            let momentum = b.inertia.turned(half).apply(w)
+            if !work.hefts[k].held { rotation = tumble(b, momentum, dt) }
+            w = b.inv_inertia.turned(turn_matrix(rotation)).apply(momentum)
+        }
+        s.bodies[i].velocity = v
+        s.bodies[i].spin = if b.kind == .Dynamic && b.cornered { capped(w, MAX_TURN / dt) } else { w }
+        let far = size(center.sub(b.center)) + size(m.da) * b.reach
+        if !(center.is_finite() && rotation.is_finite() && v.is_finite() && w.is_finite()) {
+            // Someone pushed it with an infinite force. It stops where it was, and the others go on.
+            s.bodies[i].velocity = math.Vec3.ZERO
+            s.bodies[i].spin = math.Vec3.ZERO
+            s.bodies[i].moved = math.Vec3.ZERO
+            s.bodies[i].turned = math.Vec3.ZERO
+            continue
+        }
+        let share: f32 = 1.0
+        if s.tuning.continuous && b.kind == .Dynamic && b.first != NONE && far > 0.5 * b.thickness {
+            share = first_wall(s, i.to_u32(), from, Pose { pos: center, rotation }, true)
+            rushed.push((i.to_u32(), from))
+        }
+        settle(mut s, i, from, Pose { pos: center, rotation }, share, v.scale(dt))
+    }
+    // The others have moved by now, so a fast body can also stop at a door or, for a bullet, at a
+    // body in its way.
+    for r in rushed {
+        let b = s.bodies[r.0.to_u64()]
+        let to = Pose { pos: b.center, rotation: b.pose.rotation }
+        let share = first_wall(s, r.0, r.1, to, false)
+        if share < 1.0 { settle(mut s, r.0.to_u64(), r.1, to, share, b.velocity.scale(dt)) }
+    }
+}
+
+/// Puts the centre of mass of a body on the way between two poses.
+priv fn settle(mut s: Space, i: u64, from: Pose, to: Pose, share: f32, ahead: math.Vec3) {
+    let at = if share < 1.0 { on_the_way(from, to, share) } else { to }
+    s.bodies[i].moved = at.pos.sub(from.pos)
+    s.bodies[i].turned = if at.rotation == from.rotation { math.Vec3.ZERO } else { turn_vector(at.rotation.mul(from.rotation.conjugate())) }
+    s.bodies[i].center = at.pos
+    s.bodies[i].pose = Pose { pos: at.pos.sub(turn(at.rotation, s.bodies[i].local_center)), rotation: at.rotation }
+    place_colliders(mut s, i, ahead)
+}
+
+/// The rotation of a body that nothing touches after `dt`. Four midpoint steps keep the energy, and
+/// the momentum never changes.
+priv fn tumble(b: BodyData, momentum: math.Vec3, dt: f32) -> math.Quat {
+    let q = b.pose.rotation
+    let h = dt * 0.25
+    for _ in 0..4 {
+        let w = b.inv_inertia.turned(turn_matrix(q)).apply(momentum)
+        let mid = b.inv_inertia.turned(turn_matrix(spin_by(q, w.scale(0.5 * h)))).apply(momentum)
+        q = spin_by(q, mid.scale(h))
+    }
+    q
+}

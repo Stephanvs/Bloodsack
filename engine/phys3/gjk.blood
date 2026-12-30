@@ -1,0 +1,201 @@
+/// The distance between two convex shapes, by the algorithm of Gilbert, Johnson and Keerthi (1988).
+///
+/// A shape is given by its core: a few points whose hull is the shape without its rounding. A ball
+/// is one point, a capsule two. The work is done in `f64`, so nearly flat simplexes stay reliable.
+namespace phys3
+
+/// The closest points of two convex cores.
+@derive(Copy)
+pub struct Closest {
+    /// 0 when the cores overlap. Then `normal` is zero and the points mean nothing.
+    pub distance: f32
+    /// The closest point of the first core.
+    pub on_a: math.Vec3
+    /// The closest point of the second core.
+    pub on_b: math.Vec3
+    /// Points from the first core to the second.
+    pub normal: math.Vec3
+}
+
+/// One corner of the simplex: a point of the first core, a point of the second, and `b - a`.
+@derive(Copy)
+priv struct Corner { priv a: D3, priv b: D3, priv d: D3, priv ia: u32, priv ib: u32 }
+
+/// The index of the point furthest along `dir`.
+@inline
+pub fn furthest(points: [math.Vec3], dir: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let most = points[0].dot(dir)
+    let i: u64 = 1
+    while i < points.len() {
+        let d = points[i].dot(dir)
+        if d > most {
+            most = d
+            best = i
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn corner(a: [math.Vec3], b: [math.Vec3], place: Frame, dir: D3) -> Corner {
+    // `dir` points from the first core towards the second, so the closest corners are the first's
+    // furthest along it and the second's furthest against it.
+    let d = unit_or(dir.narrow(), math.Vec3.X)
+    let ia = furthest(a, d)
+    let ib = furthest(b, into_local(place.axes, d.neg()))
+    let pa = wide(a[ia])
+    let pb = wide(place.point(b[ib]))
+    Corner { a: pa, b: pb, d: pb.sub(pa), ia: ia.to_u32(), ib: ib.to_u32() }
+}
+
+/// The part of a simplex closest to the origin: how much each corner counts. A corner that counts
+/// for nothing is dropped.
+@derive(Copy)
+priv struct Weights { priv w0: f64, priv w1: f64, priv w2: f64, priv w3: f64 }
+
+priv fn on_segment(a: D3, b: D3) -> Weights {
+    let ab = b.sub(a)
+    let n = ab.dot(ab)
+    let t = if n > 0.0 { -a.dot(ab) / n } else { 0.0 }
+    if t <= 0.0 { return Weights { w0: 1.0, w1: 0.0, w2: 0.0, w3: 0.0 } }
+    if t >= 1.0 { return Weights { w0: 0.0, w1: 1.0, w2: 0.0, w3: 0.0 } }
+    Weights { w0: 1.0 - t, w1: t, w2: 0.0, w3: 0.0 }
+}
+
+/// The closest point of a triangle to the origin, by the region the origin lies in.
+priv fn on_triangle(a: D3, b: D3, c: D3) -> Weights {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let d1 = -ab.dot(a)
+    let d2 = -ac.dot(a)
+    if d1 <= 0.0 && d2 <= 0.0 { return Weights { w0: 1.0, w1: 0.0, w2: 0.0, w3: 0.0 } }
+    let d3 = -ab.dot(b)
+    let d4 = -ac.dot(b)
+    if d3 >= 0.0 && d4 <= d3 { return Weights { w0: 0.0, w1: 1.0, w2: 0.0, w3: 0.0 } }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = if d1 - d3 > 0.0 { d1 / (d1 - d3) } else { 0.0 }
+        return Weights { w0: 1.0 - t, w1: t, w2: 0.0, w3: 0.0 }
+    }
+    let d5 = -ab.dot(c)
+    let d6 = -ac.dot(c)
+    if d6 >= 0.0 && d5 <= d6 { return Weights { w0: 0.0, w1: 0.0, w2: 1.0, w3: 0.0 } }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = if d2 - d6 > 0.0 { d2 / (d2 - d6) } else { 0.0 }
+        return Weights { w0: 1.0 - t, w1: 0.0, w2: t, w3: 0.0 }
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let whole = (d4 - d3) + (d5 - d6)
+        let t = if whole > 0.0 { (d4 - d3) / whole } else { 0.0 }
+        return Weights { w0: 0.0, w1: 1.0 - t, w2: t, w3: 0.0 }
+    }
+    let k = 1.0 / (va + vb + vc)
+    Weights { w0: va * k, w1: vb * k, w2: vc * k, w3: 0.0 }
+}
+
+/// Whether the origin and `other` lie on different sides of the triangle's plane.
+priv fn outside(a: D3, b: D3, c: D3, other: D3) -> bool {
+    let n = b.sub(a).cross(c.sub(a))
+    let origin = -a.dot(n)
+    let side = other.sub(a).dot(n)
+    origin * side <= 0.0
+}
+
+/// `None` when the origin is inside.
+priv fn on_tetrahedron(a: D3, b: D3, c: D3, d: D3) -> Option<Weights> {
+    let best: Option<Weights> = .None
+    let least = std.f64.INFINITY
+    if outside(a, b, c, d) {
+        let w = on_triangle(a, b, c)
+        let p = a.scale(w.w0).add(b.scale(w.w1)).add(c.scale(w.w2))
+        least = p.dot(p)
+        best = .Some(w)
+    }
+    if outside(a, c, d, b) {
+        let w = on_triangle(a, c, d)
+        let p = a.scale(w.w0).add(c.scale(w.w1)).add(d.scale(w.w2))
+        if p.dot(p) < least {
+            least = p.dot(p)
+            best = .Some(Weights { w0: w.w0, w1: 0.0, w2: w.w1, w3: w.w2 })
+        }
+    }
+    if outside(a, d, b, c) {
+        let w = on_triangle(a, d, b)
+        let p = a.scale(w.w0).add(d.scale(w.w1)).add(b.scale(w.w2))
+        if p.dot(p) < least {
+            least = p.dot(p)
+            best = .Some(Weights { w0: w.w0, w1: w.w2, w2: 0.0, w3: w.w1 })
+        }
+    }
+    if outside(b, d, c, a) {
+        let w = on_triangle(b, d, c)
+        let p = b.scale(w.w0).add(d.scale(w.w1)).add(c.scale(w.w2))
+        if p.dot(p) < least { best = .Some(Weights { w0: 0.0, w1: w.w0, w2: w.w2, w3: w.w1 }) }
+    }
+    best
+}
+
+/// The closest points of the hulls of `a` and `b`. `place` is where the second core is, as seen from
+/// the first, and the answer is in the first core's space.
+pub fn closest(a: [math.Vec3], b: [math.Vec3], place: Frame) -> Closest {
+    let empty = Corner { a: D3.ZERO, b: D3.ZERO, d: D3.ZERO, ia: 0, ib: 0 }
+    let s: [Corner; 4] = [empty; 4]
+    s[0] = corner(a, b, place, wide(place.pos))
+    let n: u64 = 1
+    let weights: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    let v = s[0].d
+    let round: u64 = 0
+    while round < 32 {
+        round += 1
+        let vv = v.dot(v)
+        if vv < 1.0e-14 { return overlapping() }
+        // The closest point `v` of `b - a` says which way the two still can come closer.
+        let next = corner(a, b, place, v)
+        let known = false
+        for i in 0..n { if s[i].ia == next.ia && s[i].ib == next.ib { known = true } }
+        if known || vv - v.dot(next.d) <= 1.0e-9 * vv { break }
+        s[n] = next
+        n += 1
+        let w = Weights { w0: 1.0, w1: 0.0, w2: 0.0, w3: 0.0 }
+        if n == 2 {
+            w = on_segment(s[0].d, s[1].d)
+        } else if n == 3 {
+            w = on_triangle(s[0].d, s[1].d, s[2].d)
+        } else {
+            let .Some(found) = on_tetrahedron(s[0].d, s[1].d, s[2].d, s[3].d) else { return overlapping() }
+            w = found
+        }
+        let all: [f64; 4] = [w.w0, w.w1, w.w2, w.w3]
+        let kept: u64 = 0
+        let nv = D3.ZERO
+        for i in 0..n {
+            if all[i] > 0.0 {
+                s[kept] = s[i]
+                weights[kept] = all[i]
+                nv = nv.add(s[i].d.scale(all[i]))
+                kept += 1
+            }
+        }
+        // Rounding can stop the descent before the test above does.
+        let done = nv.dot(nv) >= vv
+        n = kept
+        v = nv
+        if done { break }
+    }
+    let on_a = D3.ZERO
+    let on_b = D3.ZERO
+    for i in 0..n {
+        on_a = on_a.add(s[i].a.scale(weights[i]))
+        on_b = on_b.add(s[i].b.scale(weights[i]))
+    }
+    let distance = std.f64.sqrt(v.dot(v))
+    if distance < 1.0e-7 { return overlapping() }
+    Closest { distance: distance.to_f32(), on_a: on_a.narrow(), on_b: on_b.narrow(), normal: v.scale(1.0 / distance).narrow() }
+}
+
+priv fn overlapping() -> Closest {
+    Closest { distance: 0.0, on_a: math.Vec3.ZERO, on_b: math.Vec3.ZERO, normal: math.Vec3.ZERO }
+}

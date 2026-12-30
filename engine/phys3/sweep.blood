@@ -1,0 +1,177 @@
+/// Shapes on the move: where a moving shape first meets another one.
+///
+/// The search is conservative advancement. GJK gives the distance and the direction, the motion says
+/// how fast that distance can shrink at most, and the shape moves ahead by what is surely free.
+namespace phys3
+
+/// A moving shape stops this far before a surface.
+priv const STOP_AT: f32 = 0.005
+
+/// The pose a share of the way from one to the other.
+priv fn on_the_way(from: Pose, to: Pose, share: f32) -> Pose {
+    let turned = turn_vector(to.rotation.mul(from.rotation.conjugate()))
+    Pose { pos: plus(from.pos, to.pos.sub(from.pos), share), rotation: spin_by(from.rotation, turned.scale(share)) }
+}
+
+/// A shape on its way between two poses of its body's centre of mass.
+@derive(Copy)
+priv struct Trip {
+    priv from: Pose
+    priv way: math.Vec3
+    /// The whole turn, as a rotation vector.
+    priv turned: math.Vec3
+    /// The shape as seen from the centre of mass.
+    priv local: Pose
+    /// The rounding of the shape.
+    priv radius: f32
+    /// How far the shape's core gets from the centre of mass.
+    priv reach: f32
+}
+
+priv fn Trip.at(t: Trip, share: f32) -> Pose {
+    Pose { pos: plus(t.from.pos, t.way, share), rotation: spin_by(t.from.rotation, t.turned.scale(share)) }.then(t.local)
+}
+
+/// Where a trip meets a still convex core.
+@derive(Copy)
+priv struct Meeting {
+    priv share: f32
+    /// From the still shape to the moving one.
+    priv normal: math.Vec3
+    priv at: math.Vec3
+}
+
+/// What to say when the two are `stop` apart or closer at the start.
+@derive(Copy, Eq)
+priv enum AtStart {
+    /// Nothing. The contact solver has them already.
+    Skip
+    /// They meet there, unless the shape moves away.
+    Count
+}
+
+/// The share of the trip after which the shape `core` is `stop` away from the core `still` with the
+/// rounding `radius`, which stands at `frame`. `None` when it never gets there.
+priv fn meet(t: Trip, core: [math.Vec3], still: [math.Vec3], frame: Frame, radius: f32, stop: f32, limit: f32, start: AtStart) -> Option<Meeting> {
+    let around = radius + t.radius
+    let share: f32 = 0.0
+    let sway = size(t.turned) * t.reach
+    let last = Meeting { share: 0.0, normal: math.Vec3.ZERO, at: math.Vec3.ZERO }
+    for round in 0..40 {
+        let place = t.at(share).frame().of_in(frame)
+        let near = closest(still, core, place)
+        if near.distance == 0.0 {
+            if start == .Skip || round > 0 { return .None }
+            // Overlapping at the start. Two millimetres further on they are apart when the shape leaves.
+            let on = lower(0.002 / upper(size(t.way), 1.0e-9), 1.0)
+            if closest(still, core, t.at(on).frame().of_in(frame)).distance > around { return .None }
+            return .Some(Meeting { share: 0.0, normal: unit_or(t.way.neg(), math.Vec3.Y), at: t.at(0.0).pos })
+        }
+        let room = near.distance - around
+        let normal = into_world(frame.axes, near.normal)
+        last = Meeting { share, normal, at: frame.point(plus(near.on_a, near.normal, radius)) }
+        if room <= stop * 1.2 { return if round > 0 || (start == .Count && t.way.dot(normal) < 0.0) { .Some(last) } else { .None } }
+        let closing = sway - t.way.dot(normal)
+        if closing <= 1.0e-9 { return .None }
+        share += (room - stop) / closing
+        if share >= limit { return .None }
+    }
+    // Forty rounds were not enough, for a long way close beside a surface. What was reached is free.
+    .Some(last)
+}
+
+/// Runs a trip against a triangle world. Triangles that face away from the motion are open from
+/// behind and are left out.
+priv fn meet_ground(lib: Library, t: Trip, core: [math.Vec3], ground: Solid, frame: Frame, swept: Bounds, stop: f32, limit: f32, at_start: AtStart) -> Option<Meeting> {
+    let best: Option<Meeting> = .None
+    let most = limit
+    let start = frame.point_back(t.at(0.0).pos)
+    let way = into_local(frame.axes, t.way)
+    let turns = size(t.turned) > 0.0
+    // A long way is looked at in pieces, each about as long as the shape is wide. The box around all of
+    // a slanted way would hold every triangle of the ground below it.
+    let half = swept.half()
+    let wide = upper(half.x - 0.5 * t.way.x.abs(), upper(half.y - 0.5 * t.way.y.abs(), half.z - 0.5 * t.way.z.abs()))
+    let own = math.Vec3 { x: half.x - 0.5 * t.way.x.abs(), y: half.y - 0.5 * t.way.y.abs(), z: half.z - 0.5 * t.way.z.abs() }
+    let pieces = std.f32.clamp(std.f32.ceil(size(t.way) / (2.0 * wide + 1.0)), 1.0, 1024.0)
+    let first = swept.center().sub(t.way.scale(0.5))
+    let k: f32 = 0.0
+    while k < pieces && k / pieces < most {
+        let mid = plus(first, t.way, (k + 0.5) / pieces)
+        let size_here = own.add(t.way.abs().scale(0.5 / pieces))
+        let local = Bounds.around(frame.point_back(mid), math.Vec3 {
+            x: frame.axes.x_axis.abs().dot(size_here), y: frame.axes.y_axis.abs().dot(size_here), z: frame.axes.z_axis.abs().dot(size_here)
+        })
+        lib.near_triangles(ground, local) { i =>
+            let tri = lib.tri(ground, i)
+            let behind = start.sub(tri.a).dot(tri.normal) < 0.0
+            if !behind && (turns || way.dot(tri.normal) < 0.0) {
+                let corners: [math.Vec3; 3] = [tri.a, tri.b, tri.c]
+                if meet(t, core, corners, frame, 0.0, stop, most, at_start) is .Some(m) {
+                    most = m.share
+                    best = .Some(m)
+                }
+            }
+        }
+        k += 1.0
+    }
+    best
+}
+
+/// How much of its way the centre of mass can go before it would pass through the level.
+///
+/// The sweep of the shapes leaves out what they touch at the start, because the solver holds that. A body
+/// that was stopped at the ground and still rushes on can beat the solver, so its middle is watched as
+/// well.
+priv fn center_way(s: Space, body: BodyData, from: math.Vec3, to: math.Vec3) -> f32 {
+    let solid = body.first
+    while solid != NONE && s.colliders[solid.to_u64()].sensor { solid = s.colliders[solid.to_u64()].next }
+    if solid == NONE { return 1.0 }
+    let own = s.colliders[solid.to_u64()]
+    let way = to.sub(from)
+    let share: f32 = 1.0
+    s.level.along(from, way, math.Vec3.ZERO) { i =>
+        let c = s.colliders[i.to_u64()]
+        if !c.sensor && c.layers & own.hits != 0 && own.layers & c.hits != 0 {
+            if ray_on(s.lib, c, from, way, share) is .Some(hit) {
+                // A start inside a solid is an overlap, and pushing that out is the solver's work.
+                if hit.0 > 0.0 { share = hit.0 }
+            }
+        }
+        share
+    }
+    if share >= 1.0 { return 1.0 }
+    // Not quite there, so that it stays on this side.
+    upper(share - lower(STOP_AT, 0.25 * body.thickness) / upper(size(way), 1.0e-9), 0.0)
+}
+
+/// How much of its way a fast body can go before it would pass into something: the level when
+/// `level` is true, else doors and lifts, and for a bullet every other body.
+priv fn first_wall(s: Space, b: u32, from: Pose, to: Pose, level: bool) -> f32 {
+    let body = s.bodies[b.to_u64()]
+    let share: f32 = 1.0
+    let turned = turn_vector(to.rotation.mul(from.rotation.conjugate()))
+    if level { share = center_way(s, body, from.pos, to.pos) }
+    let c = body.first
+    while c != NONE {
+        let col = s.colliders[c.to_u64()]
+        if !col.sensor && !col.solid.kind.is_ground() {
+            let trip = Trip { from, way: to.pos.sub(from.pos), turned, local: Pose { pos: col.local.pos.sub(body.local_center), rotation: col.local.rotation }, radius: col.solid.radius, reach: body.reach }
+            let swept = s.lib.bounds(col.solid, trip.at(0.0).frame()).join(s.lib.bounds(col.solid, trip.at(1.0).frame())).grown(size(turned) * body.reach * 0.5 + STOP_AT)
+            let found: Vec<u32> = []
+            if level { s.level.overlapping(swept) { o => found.push(o) } } else { s.movers.overlapping(swept) { o => found.push(o) } }
+            for o in found {
+                let other = s.colliders[o.to_u64()]
+                let kind = s.bodies[other.body.to_u64()].kind
+                if other.body == b || other.sensor || (kind == .Dynamic && !body.bullet) { continue }
+                if other.layers & col.hits == 0 || col.layers & other.hits == 0 { continue }
+                if !s.quiet.is_empty() && s.quiet.lookup(pair_key(b, other.body)) is .Some(n) && n > 0 { continue }
+                let hit = if other.solid.kind.is_ground() { meet_ground(s.lib, trip, s.lib.core(col.solid), other.solid, other.frame, swept, STOP_AT, share, .Skip) }
+                    else { meet(trip, s.lib.core(col.solid), s.lib.core(other.solid), other.frame, other.solid.radius, STOP_AT, share, .Skip) }
+                if hit is .Some(m) { share = lower(share, m.share) }
+            }
+        }
+        c = col.next
+    }
+    share
+}

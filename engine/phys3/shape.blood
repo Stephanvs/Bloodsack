@@ -1,0 +1,186 @@
+/// The shapes a body can have, and the store of hulls, meshes and height fields behind them.
+namespace phys3
+
+/// Names a hull in a `Space`.
+@derive(Copy, Eq, Show)
+pub struct HullId { priv index: u32 }
+
+/// Names a triangle mesh in a `Space`.
+@derive(Copy, Eq, Show)
+pub struct MeshId { priv index: u32 }
+
+/// Names a height field in a `Space`.
+@derive(Copy, Eq, Show)
+pub struct FieldId { priv index: u32 }
+
+/// What a collider looks like, around its own origin.
+@derive(Copy, Eq)
+pub enum Shape {
+    Ball { radius: f32 }
+    /// A rounded rod along `Y`. `half` is half the length between the centres of its two ends.
+    Capsule { half: f32, radius: f32 }
+    /// A box. `half` holds its half sizes.
+    Cuboid { half: math.Vec3 }
+    /// A convex solid made with `Space.add_hull`.
+    Hull { id: HullId }
+    /// A world of triangles made with `Space.add_mesh`. It has no mass, so its body does not move on
+    /// its own. Its triangles are solid from their anticlockwise side.
+    Mesh { id: MeshId }
+    /// Ground made with `Space.add_field`. Like a mesh, it has no mass.
+    Field { id: FieldId }
+}
+
+pub fn Shape.ball(radius: f32) -> Shape { Shape.Ball { radius } }
+
+/// A capsule along `Y` that is `height` tall from end to end.
+pub fn Shape.capsule(height: f32, radius: f32) -> Shape { Shape.Capsule { half: upper(height * 0.5 - radius, 0.0), radius } }
+
+/// A box with these full sizes.
+pub fn Shape.box(x: f32, y: f32, z: f32) -> Shape { Shape.Cuboid { half: math.Vec3.new(x * 0.5, y * 0.5, z * 0.5) } }
+
+/// The order decides which of two shapes comes first in a pair: the later kind.
+@derive(Copy, Eq, Show)
+pub enum Kind { Ball, Capsule, Cuboid, Hull, Mesh, Field }
+
+/// Its place in that order.
+pub fn Kind.rank(k: Kind) -> u32 {
+    match k {
+        .Ball => 0
+        .Capsule => 1
+        .Cuboid => 2
+        .Hull => 3
+        .Mesh => 4
+        .Field => 5
+    }
+}
+
+/// Whether it is a world of triangles, which has no mass and no inside.
+pub fn Kind.is_ground(k: Kind) -> bool { k == .Mesh || k == .Field }
+
+/// A shape made ready for collision: its kind, its numbers and where its corners are kept.
+@derive(Copy)
+pub struct Solid {
+    pub kind: Kind
+    pub half: math.Vec3 = math.Vec3.ZERO
+    /// The rounding around the core. 0 for shapes with sharp edges.
+    pub radius: f32 = 0.0
+    /// Where the core, the hull, the mesh or the field is in the `Library`.
+    pub at: u32 = 0
+}
+
+/// Everything shapes share: hulls, meshes, fields, and the cores of capsules.
+pub struct Library {
+    priv cores: Vec<Vec<math.Vec3>> = [[math.Vec3.ZERO]]
+    /// The core of each capsule length in use, by the bits of its half length.
+    priv rods: Map<u32, u32> = Map.new()
+    priv hulls: Vec<Hull> = []
+    /// The hull of each box size in use, by the bits of its half sizes.
+    priv cuboids: Map<(u32, u32, u32), u32> = Map.new()
+    priv meshes: Vec<Mesh> = []
+    priv fields: Vec<Field> = []
+}
+
+pub fn Library.new() -> Library { Library {} }
+
+/// Makes a shape ready. Boxes of one size share one hull, and capsules of one length one core.
+pub fn Library.solid(mut lib: Library, shape: Shape) -> Solid {
+    match shape {
+        .Ball { radius } => Solid { kind: .Ball, radius }
+        .Capsule { half, radius } => {
+            let known = lib.rods.lookup(half.to_bits())
+            let at = if known is .Some(i) { i } else {
+                lib.cores.push([math.Vec3.new(0.0, -half, 0.0), math.Vec3.new(0.0, half, 0.0)])
+                let i = (lib.cores.len() - 1).to_u32()
+                lib.rods.insert(half.to_bits(), i)
+                i
+            }
+            Solid { kind: .Capsule, half: math.Vec3.new(0.0, half, 0.0), radius, at }
+        }
+        .Cuboid { half } => {
+            let key = (half.x.to_bits(), half.y.to_bits(), half.z.to_bits())
+            let known = lib.cuboids.lookup(key)
+            let at = if known is .Some(i) { i } else {
+                lib.hulls.push(Hull.cuboid(half))
+                let i = (lib.hulls.len() - 1).to_u32()
+                lib.cuboids.insert(key, i)
+                i
+            }
+            Solid { kind: .Cuboid, half, at }
+        }
+        .Hull { id } => Solid { kind: .Hull, at: id.index }
+        .Mesh { id } => Solid { kind: .Mesh, at: id.index }
+        .Field { id } => Solid { kind: .Field, at: id.index }
+    }
+}
+
+/// The corners of a convex shape without its rounding.
+@inline
+pub fn Library.core(lib: Library, s: Solid) -> [math.Vec3] {
+    if s.kind == .Cuboid || s.kind == .Hull { lib.hulls[s.at.to_u64()].points } else { lib.cores[s.at.to_u64()] }
+}
+
+/// The box around a shape at `f`.
+pub fn Library.bounds(lib: Library, s: Solid, f: Frame) -> Bounds {
+    match s.kind {
+        .Ball => Bounds.around(f.pos, math.Vec3.splat(s.radius))
+        .Capsule => Bounds.around(f.pos, f.axes.y_axis.scale(s.half.y).abs().add(math.Vec3.splat(s.radius)))
+        .Cuboid => Bounds.around(f.pos, half_along(f.axes, s.half))
+        .Hull => {
+            let points: [math.Vec3] = lib.hulls[s.at.to_u64()].points
+            let b = Bounds { min: f.point(points[0]), max: f.point(points[0]) }
+            for p in points {
+                let w = f.point(p)
+                b = b.join(Bounds { min: w, max: w })
+            }
+            b
+        }
+        .Mesh => moved_bounds(lib.meshes[s.at.to_u64()].bounds, f)
+        .Field => moved_bounds(lib.fields[s.at.to_u64()].bounds, f)
+    }
+}
+
+/// Half the size of a turned box along each world axis.
+@inline
+priv fn half_along(r: math.Mat3, half: math.Vec3) -> math.Vec3 {
+    r.x_axis.abs().scale(half.x).add(r.y_axis.abs().scale(half.y)).add(r.z_axis.abs().scale(half.z))
+}
+
+priv fn moved_bounds(b: Bounds, f: Frame) -> Bounds { Bounds.around(f.point(b.center()), half_along(f.axes, b.half())) }
+
+/// The volume, centre and inertia of a shape at density 1. Zero for a mesh or a field.
+pub fn Library.bulk(lib: Library, s: Solid) -> Bulk {
+    let pi = std.f32.PI
+    match s.kind {
+        .Ball => {
+            let volume = 4.0 / 3.0 * pi * s.radius * s.radius * s.radius
+            Bulk { volume, inertia: Sym3.diagonal(math.Vec3.splat(0.4 * volume * s.radius * s.radius)) }
+        }
+        .Capsule => {
+            // A cylinder and the two halves of a ball, each half `half` away from the middle.
+            let (h, r) = (s.half.y * 2.0, s.radius)
+            let rod = pi * r * r * h
+            let ends = 4.0 / 3.0 * pi * r * r * r
+            let around = rod * r * r * 0.5 + ends * r * r * 0.4
+            let over = rod * (h * h / 12.0 + r * r * 0.25) + ends * (0.4 * r * r + 0.25 * h * h + 0.375 * h * r)
+            Bulk { volume: rod + ends, inertia: Sym3.diagonal(math.Vec3.new(over, around, over)) }
+        }
+        .Cuboid | .Hull => lib.hulls[s.at.to_u64()].bulk
+        .Mesh | .Field => Bulk {}
+    }
+}
+
+/// The radius of the largest ball around the shape's origin that surely stays inside it. A body
+/// that moves less than this in a step cannot jump over a wall.
+pub fn Library.thickness(lib: Library, s: Solid) -> f32 {
+    match s.kind {
+        .Ball | .Capsule => s.radius
+        .Cuboid => lower(s.half.x, lower(s.half.y, s.half.z))
+        .Hull => {
+            let h = lib.hulls[s.at.to_u64()]
+            let least = std.f32.INFINITY
+            for p in h.planes { least = lower(least, p.offset - p.normal.dot(h.bulk.center)) }
+            upper(least, 0.0)
+        }
+        .Mesh | .Field => 0.0
+    }
+}
