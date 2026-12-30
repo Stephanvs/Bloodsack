@@ -20,6 +20,8 @@ pub struct Links {
     /// The children that were attached since the last flush.
     priv recent: Vec<Id>
     priv refused: Vec<str>
+    /// By slot of the parent: how many hang on it. It may be too high until the next flush, and never too low.
+    priv held: Vec<u32>
 }
 
 @derive(Copy)
@@ -29,7 +31,7 @@ priv struct Link {
     priv place: u32
 }
 
-pub fn Links.new() -> Links { Links { link: Store.new(), order: [], recent: [], refused: [] } }
+pub fn Links.new() -> Links { Links { link: Store.new(), order: [], recent: [], refused: [], held: [] } }
 
 /// How many entities have a parent.
 pub fn Links.len(l: Links) -> u64 { l.link.len() }
@@ -71,7 +73,8 @@ pub fn Links.attach(mut l: Links, child: Id, parent: Id) -> bool {
         return false
     }
     let moved: Vec<Id> = []
-    if l.link.has(child) || l.has_children(child) {
+    let at = child.slot.to_u64()
+    if at < l.held.len() && l.held[at] > 0 {
         // What hangs on the child has to come after it in the order, so it moves to the end as well.
         for i in 0..l.order.len() { if l.at(i) is .Some(_) && l.is_under(l.order[i], child) { moved.push(l.order[i]) } }
     }
@@ -81,19 +84,32 @@ pub fn Links.attach(mut l: Links, child: Id, parent: Id) -> bool {
     true
 }
 
-priv fn Links.has_children(l: Links, e: Id) -> bool {
-    for i in 0..l.order.len() { if l.at(i) is .Some(x) && x.parent == e { return true } }
-    false
-}
-
 priv fn Links.place_last(mut l: Links, child: Id, parent: Id) {
     let place = l.order.len().to_u32()
+    l.count(child, parent)
     l.link.land(child, Link { parent, place })
     l.order.push(child)
 }
 
+/// Counts that `child` hangs on `parent` from now on, and not on the one that it had.
+priv fn Links.count(mut l: Links, child: Id, parent: Id) {
+    l.uncount(child)
+    let at = parent.slot.to_u64()
+    while l.held.len() <= at { l.held.push(0) }
+    l.held[at] += 1
+}
+
+priv fn Links.uncount(mut l: Links, child: Id) {
+    let .Some(old) = l.parent(child) else { return }
+    let at = old.slot.to_u64()
+    if l.held[at] > 0 { l.held[at] -= 1 }
+}
+
 /// Takes `child` off its parent. It stays where it is, and its own children stay on it.
-pub fn Links.detach(mut l: Links, child: Id) { l.link.remove(child) }
+pub fn Links.detach(mut l: Links, child: Id) {
+    l.uncount(child)
+    l.link.remove(child)
+}
 
 /// Called by derived code before the stores drop the dead: kills what hangs on them.
 pub fn Links.settle(mut l: Links, mut ids: Entities) {
@@ -103,7 +119,7 @@ pub fn Links.settle(mut l: Links, mut ids: Entities) {
     for i in 0..l.recent.len() {
         let e = l.recent[i]
         // Asked before the parent is looked up: a child of another world may have lost the place to an own one.
-        if !ids.alive(e) && !ids.doomed.contains(e) {
+        if !ids.alive(e) && !is_dying(ids, e) {
             let from = if l.parent(e) is .Some(p) { " on ${p.label()}" } else { "" }
             l.link.remove(e)
             note_problem(mut ids.problems, "${e.label()} was hung$from, but ${e.label()} is not alive in this world. The link was dropped. Ask `ids.alive(child)` first.")
@@ -111,7 +127,7 @@ pub fn Links.settle(mut l: Links, mut ids: Entities) {
         }
         let .Some(p) = l.parent(e) else { continue }
         // A parent that dies in this same flush is a fair one, and takes the child along.
-        if ids.alive(p) || ids.doomed.contains(p) { continue }
+        if ids.alive(p) || is_dying(ids, p) { continue }
         l.link.remove(e)
         note_problem(mut ids.problems, "${e.label()} was hung on ${p.label()}, which is not alive in this world. The link was dropped. Ask `ids.alive(parent)` first.")
     }
@@ -121,10 +137,14 @@ pub fn Links.settle(mut l: Links, mut ids: Entities) {
     // Parents come first, so one pass reaches children of children.
     for i in 0..l.order.len() { if l.at(i) is .Some(x) && !ids.alive(x.parent) { ids.kill(l.order[i]) } }
     l.link.purge(ids)
+    l.held.clear()
     let kept: u64 = 0
     for i in 0..l.order.len() {
-        if l.at(i) is .None { continue }
+        let .Some(x) = l.at(i) else { continue }
         let e = l.order[i]
+        let above = x.parent.slot.to_u64()
+        while l.held.len() <= above { l.held.push(0) }
+        l.held[above] += 1
         l.order[kept] = e
         l.link.edit(e) { mut x => x.place = kept.to_u32() }
         kept += 1
@@ -162,6 +182,7 @@ impl Dump for Links {
         for _ in 0..from.count()? {
             let child = from.id()?
             let parent = from.id()?
+            if child.slot.to_u64() >= from.slots || child.gen == 0 { fail BadSnapshot { at: child.label(), why: "the world has no such entity" } }
             if l.link.has(child) || child == parent || l.is_under(parent, child) {
                 fail BadSnapshot { at: child.label(), why: "it hangs on ${parent.label()} in a circle or twice" }
             }

@@ -886,9 +886,9 @@ A game calls `save.keep_run("slot 1")` and `save.resume_run("slot 1")`. What out
 | B. Bytes, with the shape of every type in front | Exact, small and fast. A changed field is found before anything is read, and the message shows both shapes | Not readable. A new field makes old snapshots useless |
 | C. Bytes, with a name before every value | A game could read older snapshots | Every entity pays for the names, and a default would have to stand in for what is missing without a word |
 
-Option B is built. The shape of a type with arguments names them, because `Bar<u32>` and `Bar<f32>` have different bytes. A type that writes `sack.Dump` by hand still compiles without `save`, `load` and `shape`, and refuses the snapshot with the path of its field. A missing `shape` alone is refused too. The next version of the game could not tell that the type has changed. The spaces of `engine/phys2` and `engine/phys3` do that today, so a game with them calls `sack.try_game<G>(snapshots: false)`. One machine of a match over a network has no snapshot, because the others would not go back with it. `net.Solo` has one.
+Option B is built. The shape of a type with arguments names them, because `Bar<u32>` and `Bar<f32>` have different bytes. A type that writes `sack.Dump` by hand still compiles without `save`, `load` and `shape`, and refuses the snapshot with the path of its field. A missing `shape` alone is refused too. The next version of the game could not tell that the type has changed. The two physics packages write the whole memory of their solver, so a stack of crates goes on without a jolt. `save.has_run` says no to a run of another version, because the number of its shape stands in front of it. One machine of a match over a network has no snapshot, because the others would not go back with it. `net.Solo` has one.
 
-**Links.** `sack.Links` holds who hangs on whom, with every child after its parent. One pass in that order moves children and their children, and one pass kills them. `attach` refuses a circle and says so. A child or a parent that is dead or of another world is found at the flush, and named. The world has one `sack.Links`, and the derive refuses a second. A component `ChildOf` was the other design. It would need a second store for the children, and nothing would refuse a circle.
+**Links.** `sack.Links` holds who hangs on whom, with every child after its parent. One pass in that order moves children and their children, and one pass kills them. `attach` refuses a circle and says so. A child or a parent that is dead or of another world is found at the flush, and named. The world has one `sack.Links`, and the derive refuses a second. A component `ChildOf` was the other design. It would need a second store for the children, and nothing would refuse a circle. A level of `engine/worlds` uses the same links: a placement inside another one hangs on it, and dies with it.
 
 **Speed.** The old benchmark lost enemies while it ran. [`examples/steady`](../../examples/steady/) has the same number of entities in every step, replaces 1 in 100, and joins two, three and four stores. `tools/core/cycles.py` counts the processor cycles of the program, which other work on the computer disturbs less than time.
 
@@ -924,7 +924,7 @@ The last two are built together. A join visits the same entities in the same ord
 
 It is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 24 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 26 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1278,9 +1278,9 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,709 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,819 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
-| What the engine's shape forbids | `sh engine/refusals.sh` | All 53 cases are refused as expected |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 57 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |
@@ -1301,7 +1301,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Every system is called | `python3 tools/core/systems.py` | Hooks reach all 169 systems of 21 packages |
 | A forgotten system is found | `python3 tools/core/systems.py --prove` | One of three systems is named, at its line |
 | The guide's programs work | `python3 docs/guide.py` | 10 programs pass with 17 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 24 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 26 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

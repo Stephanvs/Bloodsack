@@ -10,7 +10,7 @@ It asks the compiler who calls each system's twin, and follows the callers up to
 matter behind which condition the call is. For the modules that a game uses it prints how many of their
 systems the game reaches. That is a note and not an error, because a game may not need them all.
 
---prove checks the check, on a small game with one forgotten system.
+--prove checks the check, on a small game with three forgotten systems.
 """
 import os
 import re
@@ -21,8 +21,8 @@ sys.dont_write_bytecode = True
 from ask import callers, games_in, scratch, sources
 
 TRAIT = re.compile(r"@deriver\((?:sack\.)?derive_wired\)\s*(?:///[^\n]*\s*)*(?:pub |priv )?trait (\w+)")
-# A namespace, or a function with the lines of attributes above it.
-PIECE = re.compile(r"^namespace ([\w.]+)|^((?:@[^\n]*\n)+)(?:pub |priv )?fn (\w+)", re.M)
+# A namespace, or a function with its attributes, on the same line or above it, and with comments in between.
+PIECE = re.compile(r"^namespace ([\w.]+)|^((?:@\w[\w.]*(?:\([^\n]*?\))?[ \t]*\n?|//[^\n]*\n)+)(?:pub |priv )?fn (\w+)", re.M)
 DEP = re.compile(r'Dep \{ name: "(\w+)" \}')
 
 
@@ -37,7 +37,8 @@ def systems_of(cwd, folder, traits):
             if m.group(1):
                 namespace = m.group(1)
                 continue
-            for derive in re.findall(r"@derive\((.*?)\)", m.group(2)):
+            attributes = re.sub(r"^\s*//.*$", "", m.group(2), flags=re.M)
+            for derive in re.findall(r"@derive\((.*?)\)", attributes):
                 for name in (part.strip().split(".")[-1] for part in derive.split(",")):
                     if name in traits:
                         line = text.count("\n", 0, m.start(3)) + 1
@@ -57,6 +58,16 @@ def packages(cwd, folder, seen):
     return seen
 
 
+def unread(cwd, folder, traits, found):
+    """Derives of a system that `systems_of` did not read, because they are written in a way that it does not know."""
+    said = 0
+    for path, text in sources(os.path.join(cwd, folder)):
+        if not path.endswith("_tests.blood"):
+            for derive in re.findall(r"^\s*@derive\((.*?)\)", text, re.M):
+                said += len([p for p in derive.split(",") if p.strip().split(".")[-1] in traits])
+    return said - len(found)
+
+
 def check(db, cwd, folders):
     """Complaints and notes about the games in `folders`."""
     wrong, notes, count = [], [], 0
@@ -67,6 +78,9 @@ def check(db, cwd, folders):
         for _, text in sources(os.path.join(cwd, folder)):
             traits |= set(TRAIT.findall(text))
     systems = {folder: list(systems_of(cwd, folder, traits)) for folder in everything}
+    for folder in everything:
+        if unread(cwd, folder, traits, systems[folder]):
+            wrong.append(f"{folder}: this script does not see every system here. Write `@derive(..)` right above `fn`, or teach it the other way")
     # Who calls whom, from the twins up.
     above, wave = {}, {twin for found in systems.values() for twin, *_ in found}
     where = {}
@@ -123,6 +137,18 @@ fn sift(mut n: u64) { n += 2 }
 @derive(System)
 fn bag(mut n: u64) { n += 3 }
 
+@derive(System) fn haul(mut n: u64) { n += 4 }
+
+@derive(System)
+// A comment in between hides nothing.
+fn sell(mut n: u64) { n += 5 }
+
+/// No system. This is how one looks:
+///
+/// @derive(System)
+/// fn shout() {}
+fn plain() {}
+
 fn late(mut w: Mill, mut cx: sack.Ctx) { if w.n > 1000 { System_for_sift(mut w, mut cx) } }
 
 impl sack.Game for Mill {
@@ -149,10 +175,10 @@ def main():
             wrong, _, count = check(f"{tmp}/db", tmp, ["case"])
         for w in wrong:
             print(w)
-        line = PROOF.split("\n").index("fn bag(mut n: u64) { n += 3 }") + 1
-        if count != 3 or len(wrong) != 1 or not wrong[0].startswith(f"case/mill.blood:{line}: "):
-            sys.exit(f"systems: of three systems the one at line {line} is never called, and the check said the above")
-        print("systems: found the forgotten system, and nothing else")
+        lines = [i + 1 for i, text in enumerate(PROOF.split("\n")) if re.search(r"fn (bag|haul|sell)\(", text)]
+        if count != 5 or [int(w.split(":")[1]) for w in wrong] != lines:
+            sys.exit(f"systems: of five systems those at lines {lines} are never called, and the check said the above")
+        print("systems: found the three forgotten systems, and nothing else")
         return
     folders = [a.rstrip("/") for a in args] or games_in("examples")
     wrong, notes, count = check(db, ".", folders)

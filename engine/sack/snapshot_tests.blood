@@ -608,6 +608,10 @@ impl sack.Game for Range {
         }
         if cx.input.pressed(.Escape) { cx.time.paused = !cx.time.paused }
         if cx.input.pressed(.F5) { cx.save.keep_run("slot") }
+        if cx.input.pressed(.F6) {
+            cx.save.keep_run("auto")
+            cx.save.keep_run("slot 1")
+        }
         if cx.input.pressed(.F9) { cx.save.resume_run("slot") }
     }
 }
@@ -648,6 +652,23 @@ test "a button that was down at the save and is up now is let go" {
     press(mut down, .F9)
     down.step(3)
     assert down.world.hero.aiming
+}
+
+test "a run is kept in every slot that was asked for in the frame" {
+    let t = sack.headless<Range>()
+    press(mut t, .F6)
+    assert t.cx.save.has_run("auto") && t.cx.save.has_run("slot 1") && !t.cx.save.has_run("slot")
+}
+
+test "a menu offers no run that this version of the game cannot go on with" {
+    let t = sack.headless<Range>()
+    press(mut t, .F5)
+    let text = t.cx.save.read<str>("slot") ?? ""
+    let old = "run:12345:${text[(text[4..].find(":") ?? 0) + 5..]}"
+    t.cx.save.write("slot", old)
+    assert !t.cx.save.has_run("slot")
+    // The run itself is right, so whoever insists gets it.
+    press(mut t, .F9)
 }
 
 test "a run that was saved in a pause lets go of its buttons when the pause ends" {
@@ -700,6 +721,27 @@ test "what was let go while the game waited is heard once it goes on, and a tap 
     press(mut t, .Escape)
     t.step(3)
     assert t.world.hero.aiming
+}
+
+test "an action ends when an older run goes on, also when it has another button now" {
+    let t = sack.headless<Range>()
+    t.hold(.MouseRight)
+    t.step(2)
+    press(mut t, .F5)
+    t.release(.MouseRight)
+    press(mut t, .O)
+    let next = t.relaunch()
+    assert next.cx.input.buttons_for(AIM)[0] == sack.Button.K
+    press(mut next, .F9)
+    next.step(2)
+    assert !next.world.hero.aiming
+    // The old button means nothing after that.
+    next.tap(.K)
+    next.step(1)
+    next.world.hero.aiming = true
+    next.tap(.MouseRight)
+    next.step(2)
+    assert next.world.hero.aiming
 }
 
 test "Range holds together" { assert sack.try_game<Range>() == "" }
@@ -778,6 +820,24 @@ test "another type argument is another shape" {
 /// What needs to see the inside of a snapshot.
 namespace sack
 
+/// A type with two arguments, twice, and a field that changes.
+@derive(Copy, Dump)
+priv struct Pair<A: std.Clone, B: std.Clone> { a: A, b: B }
+
+@derive(World)
+priv struct Ledger { pub ids: Entities = Entities.new(), pub x: Pair<u32, f32>, pub y: Pair<u32, i64>, pub visits: u64 = 0 }
+
+@derive(World)
+priv struct LaterLedger { pub ids: Entities = Entities.new(), pub x: Pair<u32, f32>, pub y: Pair<u32, i64>, pub visits: u32 = 0 }
+
+test "a field that changed is named, and not a type with two arguments" {
+    let cx = Ctx {}
+    let saved = snapshot(Ledger { x: Pair { a: 1, b: 2.0 }, y: Pair { a: 1, b: 2 } }, cx)?
+    let later = LaterLedger { x: Pair { a: 1, b: 2.0 }, y: Pair { a: 1, b: 2 } }
+    let went = try restore(mut later, mut cx, saved)
+    assert went is .Err(e) && e.text() == "visits: the snapshot has `visits = resource u64`, and this build of the game has `visits = resource u32`"
+}
+
 test "a type argument inside another one counts too" {
     let s = Shapes {}
     Dump.shape<sack.bars.Maybe<sack.bars.Bar<u32>>>(.None, mut s)
@@ -811,4 +871,89 @@ test "a file is saved byte for byte" {
     let from = Loader { bytes: move out.bytes }
     let back: File = Saved.load(mut from)?
     assert back.path == f.path && back.bytes == f.bytes && back.why == f.why && back.baked == f.baked
+}
+
+@derive(World)
+priv struct Bare { pub ids: Entities = Entities.new(), pub rung: Events<u32> = Events.new(), pub links: Links = Links.new() }
+
+/// The snapshot of `w`, with the bytes of its world changed and a new checksum.
+priv fn forged(w: Bare, change: (mut Vec<u8>) -> ()) -> Vec<u8> fails { BadSnapshot } {
+    let good = snapshot(w, Ctx {})?
+    let from = Loader { bytes: good.clone(), at: MAGIC.len() }
+    let _ = from.u64()?
+    let _ = from.text()?
+    let head = from.at
+    let _ = from.fixed(8)?
+    let _ = from.u64()?
+    let body = good.view_of()[from.at..].to_vec()
+    change(mut body)
+    let out = Saver { bytes: good.view_of()[0..head].to_vec() }
+    out.fixed(checksum(body), 8)
+    out.bytes(body)
+    std.mem.take(mut out.bytes)
+}
+
+priv fn refusal(saved: Vec<u8>) -> str {
+    let w = Bare {}
+    let cx = Ctx {}
+    let went = try restore(mut w, mut cx, saved)
+    if went is .Err(e) { e.text() } else { "" }
+}
+
+test "a snapshot that somebody has edited is refused before it does harm" {
+    let w = Bare {}
+    for _ in 0..3 { let _ = w.ids.spawn() }
+    for e in w.ids.all() { w.ids.kill(e) }
+    World.flush(mut w)
+    // World 0, three slots with a generation and a no, then three free slots: 2, 1, 0 in some order.
+    let plain = forged(w, { mut b => b[0] = 0 })?
+    assert refusal(plain) == ""
+    assert refusal(forged(w, { mut b => b[10] = b[9] })?).contains("is not free, or is listed twice")
+    // Nothing was sent, and somebody says that 99 were shown. The queue of events is the first after the ids.
+    assert refusal(forged(w, { mut b => b[14] = 99 })?) == "rung: its events are not in order"
+
+    // A link of a child in slot 5,000,000 would ask for that many seats.
+    let l = Links.new()
+    l.link.world = 0
+    let _ = l.attach(Id { slot: 5_000_000, gen: 1 }, Id { slot: 0, gen: 1 })
+    let out = Saver {}
+    Dump.save(l, mut out)?
+    let from = Loader { bytes: move out.bytes, slots: 3 }
+    let read: Result<Links, BadSnapshot> = try Dump.load(mut from)
+    assert read is .Err(e) && e.text() == "5000000v1: the world has no such entity"
+}
+
+/// Small whole numbers, and a type with assets in the wrong place.
+namespace sack.shed
+
+@derive(Copy, sack.Component)
+pub struct Tile { pub height: i8 = -128, pub depth: i16 = -300 }
+
+@derive(sack.World)
+pub struct Shed {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub tile: sack.Store<Tile> = sack.Store.new()
+    pub boxes: Vec<sack.chest.Box> = []
+}
+
+test "small numbers below zero go through a dump and a snapshot" {
+    let w = Shed {}
+    let e = w.ids.spawn()
+    w.tile.add(e, Tile { height: -7 })
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    let later = Shed {}
+    sack.restore(mut later, mut cx, saved)?
+    assert later.tile.get(e) is .Some(t) && t.height == -7 && t.depth == -300
+    assert sack.dump_world(later).contains("{\"height\":-7,\"depth\":-300}")
+}
+
+namespace sack.chest
+
+test "a list of things with assets says where they belong" {
+    let w = sack.shed.Shed {}
+    w.boxes.push(Box {})
+    let cx = sack.Ctx {}
+    let went = try { sack.restore(mut w, mut cx, sack.snapshot(w, cx)?)? }
+    assert went is .Err(e) && e.at == "boxes[0]" && e.why.contains("give it a field of its own, and not a place in a `Vec` or an `Option`")
 }

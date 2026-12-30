@@ -241,12 +241,15 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 ## `entity.blood`: Entities
 
 ```blood
-/// Names one entity. It goes stale when the entity dies, and never names a later one.
+/// Names one entity. It goes stale when the entity dies, and no later entity of the same run gets it.
 ///
 /// An id belongs to the world that made it and to every copy of that world: a clone, a restored
-/// snapshot, or a second run with the same seed and input. Those agree on what each id names. A
-/// program that has two different worlds at once numbers them, with `Entities.numbered`, and then
-/// neither world accepts an id of the other.
+/// snapshot, or a second run with the same seed and input. Those agree on what each id names, up to where they
+/// part. So an id that was given out after a snapshot means nothing once that snapshot is restored: another
+/// entity may get it. Whoever keeps ids outside the world, such as a tool, drops them then.
+///
+/// A program that has two different worlds at once numbers them, with `Entities.numbered`, and then neither
+/// world accepts an id of the other.
 @derive(Copy, Eq, Show)
 pub struct Id {
     // private state
@@ -1155,12 +1158,12 @@ pub trait Dump {
     fn save(x: Self, mut out: Saver) fails { BadSnapshot } { fail unsaved() }
 
     /// Reads what `save` wrote.
-    fn load(mut from: Loader) -> Self fails { BadSnapshot } { fail unsaved() }
+    fn load(mut from: Loader) -> Self fails { BadSnapshot } { fail unread() }
 
     /// For a type that holds assets, such as a mixer with its clips. It keeps those of `x`, reads what `save`
     /// wrote about the rest over it, and says `true`. It fails when an asset of the snapshot is not there.
     /// For every other type it reads nothing and says `false`, and then `load` does it all. A derive asks
-    /// every field, so a mixer may be anywhere in a struct that is a resource.
+    /// every field, so a mixer may be anywhere in a struct that is a resource, but not in a `Vec` or an `Option`.
     fn load_over(mut x: Self, mut from: Loader) -> bool fails { BadSnapshot } { false }
 
     /// Describes the type, so that a snapshot of another build is refused with the name of what changed. The
@@ -1211,7 +1214,8 @@ pub fn no_variant<T>(number: u64, name: str) -> T fails { BadSnapshot }
 ```blood
 /// What a `@sack.Saved(..)` in front of a field may say.
 pub struct SavedAttrs {
-    /// Leaves the field out, and gives it its default value when it is read. The text says why.
+    /// Leaves the field out, and gives it its default value when it is read. The text says why. Only
+    /// `@derive(sack.Saved)` looks at it. `@derive(sack.Dump)` writes every field.
     pub skip: str = ""
 }
 
@@ -1303,7 +1307,8 @@ pub fn snapshot<G: World>(world: G, cx: Ctx) -> Vec<u8> fails { BadSnapshot }
 
 /// Puts the run back to where `saved` was taken. When it fails, `world` and `cx` stay as they are.
 ///
-/// A button that was down then and is up now is let go: the game sees `released` once.
+/// A button that was down then and is up now is let go: the game sees `released` once. An id that was given
+/// out after `saved` was taken means nothing any more.
 ///
 /// The snapshot must be of the same game in the same shape. When a component has gained, lost or changed
 /// a field since, the message says which. Assets that the game loaded, such as the clips of a mixer, are
@@ -2044,7 +2049,8 @@ pub fn Save.keep_run(mut s: Save, key: str)
 /// `run_trouble` says why.
 pub fn Save.resume_run(mut s: Save, key: str)
 
-/// Whether there is a run under `key`. A menu shows "continue" then.
+/// Whether there is a run under `key` that this version of the game can go on with. A menu shows "continue"
+/// then. A run from before a component was changed does not count, and `resume_run` would say what changed.
 pub fn Save.has_run(s: Save, key: str) -> bool
 
 /// Why the last `keep_run` or `resume_run` did not work. Empty when it did.
@@ -2306,8 +2312,8 @@ pub fn Tape.add(mut t: Tape, f: FrameIn)
 /// The text of a recording that shows the last `seconds` of the run, and up to one second more.
 pub fn Tape.last(mut t: Tape, seconds: f32) -> str
 
-/// A number for the shape of a world: the names and fields of its components, its kinds and its
-/// resources. A recording that names another one was made with another version of the game.
+/// A number for the shape of a world: the fields of every type in it, and in the types that those hold. A
+/// saved run or a recording that names another one was made with another version of the game.
 pub fn world_shape<W: World>(world: W) -> u64
 
 /// What to tell someone who runs a recording of another version of the game.

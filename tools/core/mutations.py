@@ -20,11 +20,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 
 # Name, file, what is there, what is there instead, the test file that must notice.
 BREAKS = [
-    ("alive ignores the generation", "entity.blood", " && es.gens[at] == e.gen", "", "ids"),
+    ("alive ignores the generation", "entity.blood", "es.live[at] && es.gens[at] == e.gen", "es.live[at]", "ids"),
     ("the numbers of worlds are dropped", "entity.blood", "Entities { world: world.to_u32() << GEN_BITS }", "Entities {}", "ids"),
     ("a dead entity keeps what it was given", "store.blood", "        if !es.alive(e) { s.remove(e) }\n", "", "ids"),
     ("a lookup ignores the generation", "store.blood", "s.sparse[at].gen == e.gen { .Some", "s.sparse[at].gen != 0 { .Some", "ids"),
-    ("an old id wins over a new one", "store.blood", "{ e.gen >= gen }", "{ true }", "ids"),
+    ("an old id wins over a new one", "store.blood", "{ return e.gen >= gen }", "{ return true }", "ids"),
     ("a removal forgets what it moved", "store.blood", "    s.sparse[moved.slot.to_u64()].place = i.to_u32()\n", "", "ids"),
     ("a join trusts the order of its stores", "store.blood", "    off == 0\n", "    off == 0 || at > 0\n", "ids"),
     ("the finder mixes up cells", "collide.blood", "f.keys[i] == key && ", "", "engine"),
@@ -36,12 +36,14 @@ BREAKS = [
     ("a key that was held at the save is stuck", "kept.blood", '| "Input.for_frame" => .Some(.Game)', '| "Input.for_frame" | "Input.down" => .Some(.Game)', "snapshot"),
     ("a file that was on its way is not asked for again", "kept.blood", "for s in f.slots if s.file.is_none() ]", "for s in f.slots if false ]", "snapshot"),
     ("a snapshot forgets who heard an event", "snapshot.blood", "q.shown[i] = from.u64()?", "let _ = from.u64()?", "snapshot"),
-    ("a button that came up in between is never let go", "input.blood", "        i.for_tick.released.push(b)\n        i.for_frame.released.push(b)\n        i.interrupt()\n", "", "snapshot"),
+    ("a button that came up in between is never let go", "input.blood", "if i.down.contains(b) { continue }", "if i.down.contains(b) || true { continue }", "snapshot"),
     ("the player's keys go back with the run", "kept.blood", '"Input.now" | "Input.for_tick"', '"Input.bindings" | "Input.now" | "Input.for_tick"', "snapshot"),
     ("a shape hides that nobody wrote it", "snapshot.blood", "    if shapeless(shape) is .Some(at) { fail unsaved().within(at) }\n", "", "snapshot"),
     ("a type is described without its arguments", "snapshot.blood", "    s.now = s.now[..from].clone()\n    s.enter(path)", "    s.now = s.now[..from].clone()\n    s.enter(path.split(\"<\")[0])", "snapshot"),
-    ("the dead hang on the living", "links.blood", "        if !ids.alive(e) && !ids.doomed.contains(e) {", "        if false {", "links"),
+    ("the dead hang on the living", "links.blood", "        if !ids.alive(e) && !is_dying(ids, e) {", "        if false {", "links"),
     ("the trial never comes back to the window", "trial.blood", "[.FocusGained]", "[]", "trial"),
+    ("a gate that is asked early hides a system", "design.blood", "FEW_GATES: u64 = 10", "FEW_GATES: u64 = 0", "design"),
+    ("a store takes the first id for one of its world", "store.blood", "{ gen >> GEN_BITS == 0 } else", "{ false } else", "ids"),
     ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
     ("a grandchild is carried before its parent", "links.blood", "{ moved.push(l.order[i]) }", "{}", "links"),
 ]
