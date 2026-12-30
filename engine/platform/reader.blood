@@ -1,0 +1,209 @@
+/// Reads the game's files, and writes its saves, on a thread of its own, so a slow disk never delays a
+/// frame.
+///
+/// It reads inside one folder only. A path that leaves the folder is refused by `sack.path_fault`, and
+/// a link that leaves it is refused here, once the system has said where the link leads.
+namespace platform
+
+/// Something to read, and what to make of it on the way.
+priv enum Errand {
+    /// Bytes for the game.
+    Bytes(sack.FileWant)
+    /// A sound for `cx.audio.play`, ready to mix.
+    Clip(str)
+    /// A picture for a sprite.
+    Picture(str)
+    /// Writes a file safely, anywhere. Only the host itself asks for this.
+    Store { path: str, bytes: Vec<u8> }
+    /// Adds to the end of a file, such as a recording.
+    Append { path: str, text: str }
+}
+
+/// What an errand brought back.
+priv enum Delivery {
+    Bytes(sack.File)
+    Clip { path: str, samples: Vec<f32>, why: str }
+    Picture { path: str, image: Option<image.Image>, why: str }
+    Stored { why: str }
+}
+
+/// The thread's ends of the two channels.
+priv linear struct Work { root: str, errands: std.sync.Channel<Errand>, done: std.sync.Sink<Delivery> }
+
+/// The thread, seen from the game's side. Give it back with `close`.
+priv linear struct Reader {
+    root: str
+    errands: std.sync.Sink<Errand>
+    done: std.sync.Channel<Delivery>
+    /// Without a thread every errand runs at once, and what it brought back waits in `ready`.
+    thread: Option<std.sys.Thread<()>>
+    ready: Vec<Delivery>
+}
+
+/// Starts a reader for the asset folder `root`. With `at_once` it has no thread, and every answer is
+/// ready when `send` returns. Runs that must repeat exactly use that.
+priv fn open_reader(root: str, at_once: bool) -> Reader needs { std.sys.Fs, std.sys.Threads } {
+    let errands: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+    let done: std.sync.Channel<Delivery> = std.sync.Channel.new(0)
+    let to = errands.sink()
+    let back = done.sink()
+    let work = Work { root: root.clone(), errands: move errands, done: move back }
+    if at_once {
+        drop_work(move work)
+        return Reader { root: root.clone(), errands: move to, done: move done, thread: .None, ready: [] }
+    }
+    let made = std.sys.Thread.spawn(move work, std.sys.Thread.Options { name: .Some("sack files") }) { move w => run_errands(move w) }
+    match move made {
+        .Ok(t) => Reader { root: root.clone(), errands: move to, done: move done, thread: .Some(move t), ready: [] }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            drop_work(move arg)
+            Reader { root: root.clone(), errands: move to, done: move done, thread: .None, ready: [] }
+        }
+    }
+}
+
+priv fn drop_work(move w: Work) {
+    let Work { errands, done, .. } = move w
+    std.sync.Channel.release(move errands)
+    std.sync.Sink.release(move done)
+}
+
+/// The thread's whole life: one errand after another until the game's side closes.
+priv fn run_errands(move w: Work) needs { std.sys.Fs } {
+    while true {
+        let .Some(e) = (try w.errands.recv()).ok() else { break }
+        match w.done.send(run_errand(w.root, e)) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    drop_work(move w)
+}
+
+/// Hands over an errand. Answers come in the order of the errands.
+priv fn send_errand(mut r: Reader, e: Errand) needs { std.sys.Fs } {
+    if r.thread is .None {
+        r.ready.push(run_errand(r.root, e))
+        return
+    }
+    match r.errands.send(e.clone()) { .Ok(_) => {}, .Err(_) => {} }
+}
+
+/// Everything that is done.
+priv fn collect_done(mut r: Reader) -> Vec<Delivery> {
+    let out = std.mem.take(mut r.ready)
+    while true {
+        match r.done.try_recv() {
+            .Ok(d) => out.push(d)
+            .Err(_) => break
+        }
+    }
+    out
+}
+
+/// Stops the thread after the errand it is on.
+priv fn close_reader(move r: Reader) {
+    let Reader { errands, done, thread, .. } = move r
+    std.sync.Sink.close(errands)
+    std.sync.Sink.release(move errands)
+    match move thread { .Some(t) => std.sys.Thread.join(move t), .None => {} }
+    std.sync.Channel.release(move done)
+}
+
+priv fn run_errand(root: str, e: Errand) -> Delivery needs { std.sys.Fs } {
+    match e {
+        .Bytes(want) => .Bytes(read_inside(root, want))
+        .Clip(path) => {
+            let file = read_inside(root, sack.FileWant { path: path.clone() })
+            if !file.ok() { return .Clip { path: path.clone(), samples: [], why: file.why } }
+            match try decode_sound(file.bytes) {
+                .Ok(samples) => .Clip { path: path.clone(), samples, why: "" }
+                .Err(bad) => .Clip { path: path.clone(), samples: [], why: "`$path` ${bad.why}" }
+            }
+        }
+        .Picture(path) => {
+            let file = read_inside(root, sack.FileWant { path: path.clone() })
+            if !file.ok() { return .Picture { path: path.clone(), image: .None, why: file.why } }
+            let made = try image.decode(file.bytes, image.Caps.default())
+            if made is .Err(bad) { return .Picture { path: path.clone(), image: .None, why: "`$path` is not a picture that can be read ($bad). Save it as PNG" } }
+            .Picture { path: path.clone(), image: made.ok(), why: "" }
+        }
+        .Append { path, text } => {
+            match try append(path, text) {
+                .Ok(_) => .Stored { why: "" }
+                .Err(bad) => .Stored { why: "the recording could not be written to `$path` (${bad.kind})" }
+            }
+        }
+        .Store { path, bytes } => {
+            // `Fs.write` writes a second file, waits until the disk has it, and renames it over the first.
+            match try std.sys.Fs.write(path, bytes) {
+                .Ok(_) => .Stored { why: "" }
+                .Err(bad) => .Stored { why: "the saves could not be written to `$path` (${bad.kind}). Check that the disk is not full and that you may write there" }
+            }
+        }
+    }
+}
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Reads a file of the folder `root`: the baked form when there is one, else the file itself.
+pub fn read_inside(root: str, want: sack.FileWant) -> sack.File needs { std.sys.Fs } {
+    if !want.baked.is_empty() && sack.path_fault(want.baked) is .None {
+        let got = read_one(root, want.baked)
+        if got.ok() { return sack.File { path: want.path.clone(), baked: want.baked.clone(), bytes: got.bytes } }
+    }
+    let got = read_one(root, want.path)
+    sack.File { path: want.path.clone(), baked: want.baked.clone(), bytes: got.bytes, why: got.why }
+}
+
+priv fn read_one(root: str, path: str) -> sack.File needs { std.sys.Fs } {
+    match try open_and_read(root, path) {
+        .Ok(bytes) => sack.File { path: path.clone(), bytes }
+        .Err(e) => sack.File { path: path.clone(), why: e.why }
+    }
+}
+
+priv fn open_and_read(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let what = "read $path"
+    if sack.path_fault(path) is .Some(why) { fail Error { what, why } }
+    let folder = std.sys.Fs.resolve(root) catch { _ => fail Error { what, why: no_folder(root, path) } }
+    if (try std.sys.Fs.stat(folder)) is .Err(_) { fail Error { what, why: no_folder(root, path) } }
+    let names = names_on_the_way(folder, path)
+    if !names.contains(path) { fail Error { what, why: sack.missing_file(path, names) } }
+    let real = std.sys.Fs.resolve("$folder/$path") catch { _ => fail Error { what, why: sack.missing_file(path, names) } }
+    if !is_inside(folder, real) {
+        fail Error { what, why: "`$path` is a link that leads out of the asset folder. Put the file itself into the folder" }
+    }
+    std.sys.Fs.read(real) catch {
+        std.sys.IoError { kind: .IsDir, .. } => fail Error { what, why: "`$path` is a folder. Name a file in it" }
+        std.sys.IoError { kind: .NotFound, .. } => fail Error { what, why: sack.missing_file(path, names) }
+        std.sys.IoError { kind, .. } => fail Error { what, why: "`$path` is there and cannot be read ($kind). Check that no other program holds it and that you may read it" }
+    }
+}
+
+priv fn no_folder(root: str, path: str) -> str { "there is no asset folder at `$root`, so `$path` cannot be read. Make the folder and put the file in it" }
+
+/// The paths that are there, one folder after another, down to the one that holds `path`. It holds
+/// `path` itself only when every part has the same capitals, because Linux tells them apart.
+priv fn names_on_the_way(folder: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let parts: Vec<str> = path.split("/")
+    let above = ""
+    for i in 0..parts.len() {
+        let entries = std.sys.Fs.list("$folder/$above") catch { _ => return out }
+        for e in entries { out.push("$above${e.name}") }
+        above.push("${parts[i]}/")
+        if i + 1 < parts.len() && !out.contains(above[0..above.len() - 1].clone()) { return out }
+    }
+    out
+}
+
+/// Whether `path` lies in `folder`. Both are resolved, so neither has a link or `..` left.
+priv fn is_inside(folder: str, path: str) -> bool {
+    if !path.starts_with(folder) || path.len() <= folder.len() + 1 { return false }
+    let next = path.byte(folder.len())
+    let last = folder.byte(folder.len() - 1)
+    next == '/' || next == '\\' || last == '/' || last == '\\'
+}

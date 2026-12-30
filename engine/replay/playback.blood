@@ -1,0 +1,128 @@
+/// Going back and forth in a recorded run.
+///
+/// ```blood
+/// let r = sack.Recording.parse(text)?                      // what `--record` or `--keep` wrote
+/// let p = replay.open<Harbour>(r, folder)?                 // or `replay.open<Swarm>(r)?` without files
+/// p.seek(5.0)                                              // p.world and p.cx are now what they were then
+/// while p.next() is .Some(out) { .. }                      // the picture and the sounds of each frame
+/// ```
+namespace replay
+
+/// The whole state of a run after a number of frames.
+priv struct Kept<G> {
+    /// Frames that ran before it.
+    priv frame: u64
+    priv world: G
+    priv cx: sack.Ctx
+}
+
+/// Plays a recorded run. Read `world` and `cx` directly.
+pub struct Playback<G> {
+    pub world: G
+    pub cx: sack.Ctx
+    /// Shows each fixed step as it is, instead of blending towards it. For a run made without a window.
+    pub exact: bool = false
+    priv frames: Vec<sack.FrameIn>
+    /// The next frame to run.
+    priv at: u64 = 0
+    /// The first frame that it shows.
+    priv from: u64
+    /// How many frames have their files. A recording written by hand has none, and gets them as it runs.
+    priv answered: u64
+    /// What the game asked for in the last frame that has its files.
+    priv wants: Vec<sack.FileWant> = []
+    priv folder: Map<str, Vec<u8>>
+    /// States on the way, so that going back is quick. The first is the start.
+    priv kept: Vec<Kept<G>>
+    /// Frames between two of them.
+    priv apart: u64 = 120
+}
+
+/// The most states that a playback stores. When there are more, every second one goes.
+const MOST_STATES: u64 = 24
+
+/// Builds the game anew from the recording's seed and saves, and goes to the first frame that it shows.
+/// `files` stands in for the asset folder, as in `sack.replay`.
+///
+/// It fails when a file of the run is gone or changed. It also fails when the recording names another
+/// version of the game, because the run may then end differently. Set the recording's `shape` to 0 to
+/// open it all the same, for example to see whether a bug is gone.
+pub fn open<G: sack.Game + sack.World + std.Clone + Storable>(r: sack.Recording, files: Map<str, Vec<u8>> = Map.new()) -> Playback<G> fails { sack.BadRecording } {
+    let frames = r.frames_with(files)?
+    let sim: sack.Sim<G> = sack.headless(seed: r.seed, saves: r.saves.clone())
+    if r.shape != 0 && r.shape != sack.world_shape(sim.world) {
+        fail sack.BadRecording { line: 0, why: "${sack.OTHER_VERSION}. Play it with the version that recorded it, or set the recording's `shape` to 0 to open it all the same" }
+    }
+    let start = Kept { frame: 0, world: sim.world.clone(), cx: sim.cx.clone() }
+    let from = std.num.min(r.skip, frames.len())
+    let answered = if r.own_files { frames.len() } else { 0 }
+    let p = Playback { world: move sim.world, cx: move sim.cx, frames: move frames, from, answered, folder: files.clone(), kept: [move start] }
+    p.seek_frame(from)
+    p
+}
+
+/// Runs the next frame, and gives its picture and its sounds. `None` at the end.
+pub fn Playback.next<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>) -> Option<sack.FrameOut> {
+    if p.at >= p.frames.len() { return .None }
+    let first_time = p.at == p.answered
+    if first_time {
+        // As in `sack.replay`, a file arrives one frame after the game asked.
+        p.frames[p.at].files = [sack.file_from(p.folder, w) for w in p.wants]
+        p.answered += 1
+    }
+    let input = p.frames[p.at].clone()
+    input.exact = p.exact
+    let out = sack.advance(mut p.world, mut p.cx, input)
+    if first_time { p.wants = out.wants.clone() }
+    p.at += 1
+    if p.at % p.apart == 0 && p.kept[p.kept.len() - 1].frame < p.at { p.keep() }
+    .Some(move out)
+}
+
+/// Stores the state of now, and thins the stored ones out when there are many. A long run then goes back
+/// in larger steps, and never takes more memory.
+priv fn Playback.keep<G: std.Clone + Storable>(mut p: Playback<G>) {
+    p.kept.push(Kept { frame: p.at, world: p.world.clone(), cx: p.cx.clone() })
+    if p.kept.len() <= MOST_STATES { return }
+    p.apart *= 2
+    let apart = p.apart
+    p.kept.retain { k => k.frame % apart == 0 }
+}
+
+/// Goes to the state after `frame` frames of the run, forwards or backwards.
+pub fn Playback.seek_frame<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, frame: u64) {
+    let want = std.num.min(frame, p.frames.len())
+    let best: u64 = 0
+    for i in 0..p.kept.len() { if p.kept[i].frame <= want { best = i } }
+    if want < p.at || p.kept[best].frame > p.at {
+        p.world = p.kept[best].world.clone()
+        p.cx = p.kept[best].cx.clone()
+        p.at = p.kept[best].frame
+    }
+    while p.at < want { let _ = p.next() }
+}
+
+/// Goes to `seconds` after the first frame that it shows.
+pub fn Playback.seek<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, seconds: f64) {
+    let left = seconds * 1000000000.0
+    let i = p.from
+    while i < p.frames.len() && left > 0.0 {
+        left -= p.frames[i].elapsed_ns.to_f64()
+        i += 1
+    }
+    p.seek_frame(i)
+}
+
+/// Frames that have run, counted from the start of the run.
+pub fn Playback.frame<G>(p: Playback<G>) -> u64 { p.at }
+
+/// How many frames it shows.
+pub fn Playback.len<G>(p: Playback<G>) -> u64 { p.frames.len() - p.from }
+
+pub fn Playback.ended<G>(p: Playback<G>) -> bool { p.at >= p.frames.len() }
+
+/// How many states it stores. For tests and for tools that watch memory.
+pub fn Playback.states<G>(p: Playback<G>) -> u64 { p.kept.len() }
+
+/// The state dump, to compare with the one of the run that was recorded.
+pub fn Playback.dump<G: sack.World>(p: Playback<G>) -> str { sack.dump(p.world, p.cx) }

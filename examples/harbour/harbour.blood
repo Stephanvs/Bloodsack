@@ -1,0 +1,380 @@
+/// Steer a tug through a harbour at night and pick up the lanterns that drift there, before the tide
+/// takes them. The arrow keys, WASD or the left stick steer. H or the south button sounds the horn.
+namespace harbour
+
+/// Plain names are all a sprite and a short sound need.
+pub const LANTERN: sack.Image = sack.Image { path: "art/lantern.png" }
+pub const MOON: sack.Image = sack.Image { path: "art/moon.png" }
+pub const PICKUP: sack.Sound = sack.Sound { path: "sfx/pickup.wav" }
+
+pub const HORN: sack.Action = sack.Action { name: "horn", buttons: [.H, .PadSouth, .MouseLeft] }
+pub const PAUSE: sack.Action = sack.Action { name: "pause", buttons: [.Escape, .PadStart] }
+pub const FULLSCREEN: sack.Action = sack.Action { name: "fullscreen", buttons: [.F11] }
+
+/// Half the size of the harbour in world units.
+pub const BASIN: math.Vec2 = math.Vec2 { x: 560.0, y: 300.0 }
+const LANTERNS: u64 = 7
+const NIGHT: sack.Color = sack.Color { r: 0.02, g: 0.045, b: 0.1, a: 1.0 }
+const HULL: sack.Color = sack.Color { r: 0.95, g: 0.62, b: 0.32, a: 1.0 }
+
+/// The tug the player steers.
+@derive(Copy, sack.Component)
+pub struct Tug {
+    pub heading: f32 = 0.0
+    pub speed: f32 = 0.0
+}
+
+/// Drifts with the tide until someone picks it up.
+@derive(Copy, sack.Component)
+pub struct Drifts { pub phase: f32 }
+
+@derive(sack.Entity)
+pub struct TugKind {
+    pub transform: sack.Transform2 = sack.Transform2 {}
+    pub velocity: sack.Velocity2 = sack.Velocity2 {}
+    pub tug: Tug = Tug {}
+    pub ears: sound.Ears = sound.Ears { depth: 120.0 }
+}
+
+@derive(sack.Entity)
+pub struct LanternKind {
+    pub transform: sack.Transform2
+    pub sprite: sack.Sprite = sack.Sprite { image: LANTERN, layer: 2 }
+    pub drifts: Drifts
+}
+
+/// A buoy whose bell can be heard from where it lies.
+@derive(sack.Entity)
+pub struct BuoyKind {
+    pub transform: sack.Transform2
+    pub source: sound.Source
+}
+
+/// Something that only has to be looked at.
+@derive(sack.Entity)
+pub struct SightKind {
+    pub transform: sack.Transform2
+    pub sprite: sack.Sprite
+}
+
+/// The score, and the best of all games, which is saved.
+@derive(sack.Dump)
+pub struct Score {
+    pub found: u64 = 0
+    pub best: u64 = 0
+}
+
+/// The files the game loads through `assets`, and how far they are.
+pub struct Hold {
+    pub store: assets.Assets = assets.Assets.new()
+    pub tug: Option<assets.Handle<assets.Model>> = .None
+    pub sounds: Vec<assets.Handle<assets.Sound>> = []
+    /// Requests that went to `cx.files` and have no answer yet.
+    pub waiting: Vec<assets.Want> = []
+    pub horn: Option<sound.EventId> = .None
+    pub open: bool = false
+}
+
+impl sack.Dump for Hold {
+    fn dump(h: Hold, mut out: str) {
+        out.push("{\"open\":${h.open},\"waiting\":${h.waiting.len()},\"store\":")
+        sack.Dump.dump(h.store, mut out)
+        out.push("}")
+    }
+}
+
+@derive(sack.World)
+pub struct Harbour {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub sprite: sack.Store<sack.Sprite> = sack.Store.new()
+    pub tug: sack.Store<Tug> = sack.Store.new()
+    pub drifts: sack.Store<Drifts> = sack.Store.new()
+    pub sound: sound.Part = sound.Part {}
+    pub new_tugs: sack.Spawns<TugKind> = sack.Spawns.new()
+    pub new_lanterns: sack.Spawns<LanternKind> = sack.Spawns.new()
+    pub new_buoys: sack.Spawns<BuoyKind> = sack.Spawns.new()
+    pub new_sights: sack.Spawns<SightKind> = sack.Spawns.new()
+    pub score: Score = Score {}
+    pub hold: Hold = Hold {}
+}
+
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Harbour, mut cx: sack.Ctx)
+}
+
+impl sack.Game for Harbour {
+    fn start(mut cx: sack.Ctx) -> Harbour {
+        cx.window.title = "Harbour"
+        cx.window.pause_unfocused = true
+        cx.camera.smoothing = 0.25
+        let w = Harbour { score: Score { best: cx.save.read<u64>("best") ?? 0 } }
+        w.hold.tug = .Some(w.hold.store.load<assets.Model>("models/tug.glb"))
+        for path in ["music/calm.flac", "sfx/bell.wav", "sfx/horn.wav"] { w.hold.sounds.push(w.hold.store.load<assets.Sound>(path)) }
+        w.new_tugs.add(TugKind {})
+        w.new_sights.add(SightKind { transform: sack.Transform2.at(math.Vec2.new(250.0, 330.0)), sprite: sack.Sprite { image: MOON, layer: -1 } })
+        w
+    }
+
+    fn fixed_update(mut w: Harbour, mut cx: sack.Ctx) {
+        System_for_load(mut w, mut cx)
+        System_for_open_harbour(mut w, mut cx)
+        System_for_steer(mut w, mut cx)
+        sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+        System_for_stay_in_basin(mut w, mut cx)
+        System_for_drift(mut w, mut cx)
+        System_for_gather(mut w, mut cx)
+        System_for_refill(mut w, mut cx)
+        System_for_blow(mut w, mut cx)
+        sound.step2(mut w.sound, w.transform, mut cx)
+        System_for_hear(w, mut cx)
+    }
+
+    fn update(mut w: Harbour, mut cx: sack.Ctx) {
+        System_for_menu(w, mut cx)
+        System_for_follow(w, mut cx)
+    }
+
+    fn draw(w: Harbour, mut cx: sack.Ctx) {
+        System_for_draw_water(w, mut cx)
+        sack.Unbound_for_draw_sprites(mut cx.run, w.transform, w.velocity, w.sprite, mut cx.scene)
+        System_for_draw_tug(w, mut cx)
+        System_for_hud(w, mut cx)
+    }
+}
+
+/// Carries files between the asset store and the host, and does a slice of the loading.
+@derive(System)
+fn load(mut hold: Hold, mut files: sack.Files) {
+    hold.waiting.append_move(hold.store.take_wants())
+    let still: Vec<assets.Want> = []
+    for want in move std.mem.take(mut hold.waiting) {
+        match files.take(want.path, baked: want.baked.clone()) {
+            .None => still.push(want)
+            .Some(file) => if file.ok() { hold.store.supply(want, file.bytes) } else { hold.store.refuse(want, file.why) }
+        }
+    }
+    hold.waiting = still
+    let _ = hold.store.work(2_000_000)
+}
+
+/// Once every sound is there: the music starts and the buoys are laid out. A sound that cannot be
+/// read leaves its place silent.
+@derive(System)
+fn open_harbour(mut hold: Hold, mut mixer: sound.Mixer, mut events: sound.Events, mut music: sound.Music, mut new_buoys: sack.Spawns<BuoyKind>) {
+    if hold.open || hold.store.waiting() > 0 { return }
+    hold.open = true
+    let endless: Option<sound.Loop> = .Some(sound.Loop {})
+    if clip_of(hold, 0) is .Some(clip) {
+        let calm = music.add(sound.Song { tempo: 60.0, stems: [sound.Stem { clip: mixer.add(clip), volume: 0.5 }] })
+        music.change(mut mixer, calm)
+    }
+    if clip_of(hold, 1) is .Some(clip) {
+        let bell = events.add(sound.Event { clips: [mixer.add(clip)], how: sound.Play { loop_at: endless, reverb: 0.3 } })
+        for at in [math.Vec2.new(-420.0, 180.0), math.Vec2.new(430.0, -190.0)] {
+            new_buoys.add(BuoyKind { transform: sack.Transform2.at(at), source: sound.Source { event: bell, near: 60.0, far: 700.0, doppler: 0.0 } })
+        }
+    }
+    if clip_of(hold, 2) is .Some(clip) {
+        hold.horn = .Some(events.add(sound.Event { clips: [mixer.add(clip)], how: sound.Play { reverb: 0.5, volume: 0.6 }, cooldown: 0.8 }))
+    }
+}
+
+/// A loaded sound as a clip of the mixer.
+priv fn clip_of(hold: Hold, i: u64) -> Option<sound.Clip> {
+    let .Some(x) = hold.store.get(hold.sounds[i]) else { return .None }
+    let left: Vec<f32> = []
+    let right: Vec<f32> = []
+    let n = x.channels.to_u64()
+    for k in 0..x.samples.len() / n {
+        left.push(x.samples[k * n])
+        if n > 1 { right.push(x.samples[k * n + 1]) }
+    }
+    .Some(if n > 1 { sound.Clip.stereo(x.rate, move left, move right) } else { sound.Clip.mono(x.rate, move left) })
+}
+
+/// Turns the tug and drives it. A tug turns only while it moves.
+@derive(System)
+fn steer(mut tug: sack.Store<Tug>, mut velocity: sack.Store<sack.Velocity2>, input: sack.Input, time: sack.Time) {
+    let want = input.move_dir()
+    sack.each(mut tug) { _, mut t =>
+        let push = if want.y >= 0.0 { want.y * 170.0 } else { want.y * 60.0 }
+        t.speed += (push - t.speed) * std.num.min(time.dt * 1.6, 1.0)
+        t.heading -= want.x * time.dt * (0.5 + t.speed.abs() / 90.0)
+    }
+    sack.each2(mut velocity, tug) { _, mut v, t => v.linear = sack.from_angle(t.heading).scale(t.speed) }
+}
+
+@derive(System)
+fn stay_in_basin(mut transform: sack.Store<sack.Transform2>, tug: sack.Store<Tug>) {
+    sack.each2(mut transform, tug) { _, mut t, _ => t.pos = t.pos.clamp(BASIN.scale(-1.0), BASIN) }
+}
+
+@derive(System)
+fn drift(mut transform: sack.Store<sack.Transform2>, drifts: sack.Store<Drifts>, time: sack.Time) {
+    let now = time.now.to_f32()
+    sack.each2(mut transform, drifts) { _, mut t, d =>
+        t.pos.x += (6.0 + 4.0 * std.f32.sin(now * 0.7 + d.phase)) * time.dt
+        t.pos.y += 5.0 * std.f32.cos(now * 0.9 + d.phase) * time.dt
+        t.rotation = 0.25 * std.f32.sin(now * 1.3 + d.phase)
+    }
+}
+
+/// Picks up what the tug touches. The sound comes from the side of the screen where it happened.
+@derive(System)
+fn gather(
+    mut kills: sack.Kills, mut score: Score, mut audio: sack.Audio, mut haptics: sack.Haptics, mut save: sack.Save,
+    transform: sack.Store<sack.Transform2>, tug: sack.Store<Tug>, drifts: sack.Store<Drifts>, camera: sack.Camera2,
+) {
+    let .Some(hero) = tug.first() else { return }
+    let .Some(at) = transform.get(hero) else { return }
+    sack.read2(drifts, transform) { e, _, t =>
+        if t.pos.distance(at.pos) < 34.0 {
+            kills.add(e)
+            score.found += 1
+            let side = (t.pos.x - camera.pos.x) / (camera.view.x * 0.5 / camera.zoom)
+            audio.play(PICKUP, volume: 0.5, pan: side)
+            haptics.rumble(low: 0.3, high: 0.6, seconds: 0.12)
+        } else if t.pos.x > BASIN.x + 40.0 {
+            kills.add(e)
+        }
+    }
+    if score.found > score.best {
+        score.best = score.found
+        save.write("best", score.best)
+    }
+}
+
+/// Keeps the harbour stocked.
+@derive(System)
+fn refill(mut new_lanterns: sack.Spawns<LanternKind>, drifts: sack.Store<Drifts>, mut rng: sack.Rng) {
+    if drifts.len() >= LANTERNS { return }
+    let pos = math.Vec2.new(rng.range(-BASIN.x, BASIN.x * 0.7), rng.range(-BASIN.y, BASIN.y))
+    new_lanterns.add(LanternKind { transform: sack.Transform2.at(pos), drifts: Drifts { phase: rng.range(0.0, 6.28) } })
+}
+
+/// The horn sounds from where the tug is.
+@derive(System)
+fn blow(hold: Hold, mut mixer: sound.Mixer, mut events: sound.Events, input: sack.Input, transform: sack.Store<sack.Transform2>, tug: sack.Store<Tug>) {
+    if !HORN.pressed(input) { return }
+    let .Some(horn) = hold.horn else { return }
+    let .Some(hero) = tug.first() else { return }
+    let .Some(at) = transform.get(hero) else { return }
+    let _ = events.play(mut mixer, horn, place: .Some(sound.Place { pos: at.pos.extend(0.0), near: 80.0, far: 900.0 }))
+}
+
+/// Hands the mixer's step to the engine.
+@derive(System)
+fn hear(block: sound.Block, mut audio: sack.Audio) { audio.push(block.samples) }
+
+@derive(System)
+fn menu(mut time: sack.Time, mut window: sack.Window, input: sack.Input) {
+    if PAUSE.pressed(input) { time.paused = !time.paused }
+    if FULLSCREEN.pressed(input) { window.fullscreen = !window.fullscreen }
+}
+
+/// The camera shows about the same part of the harbour in a window of any size.
+@derive(System)
+fn follow(mut camera: sack.Camera2, transform: sack.Store<sack.Transform2>, tug: sack.Store<Tug>) {
+    camera.zoom = std.num.max(camera.view.y / 520.0, 0.1)
+    sack.read2(tug, transform) { _, _, t => camera.target = t.pos.scale(0.6) }
+}
+
+/// Rows of short waves, brighter where the moon lights them.
+@derive(System)
+fn draw_water(mut scene: sack.Scene, time: sack.Time) {
+    scene.background = NIGHT
+    let now = time.now.to_f32()
+    for row in 0..22 {
+        let y = -380.0 + row.to_f32() * 36.0
+        for col in 0..18 {
+            let seed = (row * 7 + col * 13) % 11
+            let x = -760.0 + col.to_f32() * 88.0 + (row % 2).to_f32() * 44.0 + std.f32.sin(now * 0.6 + seed.to_f32()) * 9.0
+            let glow = 0.09 + 0.05 * std.f32.sin(now * 1.1 + seed.to_f32() * 1.7)
+            let lit = std.num.max(1.0 - (x - 250.0).abs() / 150.0, 0.0) * 0.35
+            scene.shape(sack.Shape2.rect(math.Vec2.new(x, y), math.Vec2.new(13.0 + seed.to_f32(), 1.1)), color: sack.Color.rgb(glow + lit, glow * 1.6 + lit, glow * 2.6 + lit), layer: -2)
+        }
+    }
+}
+
+/// Draws the model's edges, seen from above and a little from the front. An edge between two parts of
+/// one flat wall is left out.
+@derive(System)
+fn draw_tug(hold: Hold, transform: sack.Store<sack.Transform2>, tug: sack.Store<Tug>, mut scene: sack.Scene, time: sack.Time) {
+    let .Some(handle) = hold.tug else { return }
+    let .Some(model) = hold.store.get(handle) else { return }
+    let sway = std.f32.sin(time.now.to_f32() * 1.7) * 0.05
+    sack.read2(tug, transform) { _, t, at =>
+        for m in model.meshes {
+            for s in m.surfaces {
+                for e in edges_of(s) {
+                    line(mut scene, at.pos.add(seen(s.positions[e[0]], t.heading, sway)), at.pos.add(seen(s.positions[e[1]], t.heading, sway)))
+                }
+            }
+        }
+    }
+}
+
+/// The edges where a surface bends or ends, each as two places in `positions`. Edges are compared by
+/// where they are, because the loader gives each wall corners of its own.
+pub fn edges_of(s: assets.Surface) -> Vec<[u64; 2]> {
+    let out: Vec<[u64; 2]> = []
+    let count = s.indices.len() / 3
+    for i in 0..count {
+        for k in 0..3 {
+            let a = s.indices[i * 3 + k].to_u64()
+            let b = s.indices[i * 3 + (k + 1) % 3].to_u64()
+            // The triangle on the other side has the edge in the opposite direction.
+            let other: Option<u64> = .None
+            for j in 0..count {
+                for m in 0..3 {
+                    let from = s.indices[j * 3 + m].to_u64()
+                    let to = s.indices[j * 3 + (m + 1) % 3].to_u64()
+                    if s.positions[from] == s.positions[b] && s.positions[to] == s.positions[a] { other = .Some(j) }
+                }
+            }
+            let draw = if other is .Some(j) { i < j && facing(s, i).dot(facing(s, j)) < 0.999 } else { true }
+            if draw { out.push([a, b]) }
+        }
+    }
+    out
+}
+
+/// The direction triangle `i` faces.
+priv fn facing(s: assets.Surface, i: u64) -> math.Vec3 {
+    let a = s.positions[s.indices[i * 3].to_u64()]
+    let b = s.positions[s.indices[i * 3 + 1].to_u64()]
+    let c = s.positions[s.indices[i * 3 + 2].to_u64()]
+    b.sub(a).cross(c.sub(a)).normalize_or_zero()
+}
+
+/// Where a point of the model shows, relative to the tug. The bow is the model's `+X` and up is `+Y`.
+priv fn seen(p: math.Vec3, heading: f32, sway: f32) -> math.Vec2 {
+    let ahead = sack.from_angle(heading)
+    let side = math.Vec2.new(-ahead.y, ahead.x)
+    let flat = ahead.scale(p.x).add(side.scale(p.z + p.y * sway))
+    math.Vec2.new(flat.x, flat.y * 0.75 + p.y * 0.8).scale(1.5)
+}
+
+priv fn line(mut scene: sack.Scene, a: math.Vec2, b: math.Vec2) {
+    let along = b.sub(a)
+    let shape = sack.Shape2.rect(a.lerp(b, 0.5), math.Vec2.new(along.length() * 0.5, 0.9))
+    scene.draws2.push(sack.Draw2 { look: .Shape(shape), pos: shape.pos, rotation: sack.angle_of(along), color: HULL, layer: 3 })
+}
+
+@derive(System)
+fn hud(mut ui: sack.Ui, score: Score, hold: Hold, time: sack.Time, window: sack.Window, input: sack.Input) {
+    let size = 20.0 * window.scale
+    ui.text("Lanterns ${score.found}", at: .TopLeft, size: size)
+    ui.text("Best ${score.best}", at: .TopLeft, size: size)
+    if !hold.open { ui.text("Loading", at: .Center, size: size) }
+    for p in hold.store.problems() { ui.text("${p.path}: ${p.why}", at: .Bottom, size: 14.0 * window.scale) }
+    if time.paused { ui.text("Paused", at: .Center, size: size * 2.0) }
+    ui.text(if input.using_pad() { "Stick: steer   A: horn" } else { "Arrows: steer   H: horn   Esc: pause" }, at: .BottomRight, size: 14.0 * window.scale)
+}
+
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native } { platform.play<Harbour>("harbour", assets: "examples/harbour/assets") }
+}

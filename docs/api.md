@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 68 types and 164 functions. Platform backends are stubs.
+namespace `sack`. The package has 84 types and 203 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
@@ -23,9 +23,12 @@ namespace `sack`. The package has 68 types and 164 functions. Platform backends 
 | `dump` | State as JSON |
 | `time` | Time, timers, and chance |
 | `input` | Keyboard, pointer, and gamepad |
+| `actions` | Named actions that the player can rebind |
 | `scene` | The picture and the UI |
 | `devices` | Assets, sound, saves, window, and camera |
+| `files` | Files read while the game runs |
 | `sim` | Headless runs |
+| `record` | Recordings of a run, as text |
 | `host` | The platform boundary |
 | `vec` | Colour and vector helpers |
 
@@ -728,6 +731,9 @@ pub struct Ctx {
     pub audio: Audio = Audio {}
     pub save: Save = Save {}
     pub window: Window = Window {}
+    pub haptics: Haptics = Haptics {}
+    /// Files from the asset folder, read while the game runs.
+    pub files: Files = Files {}
     pub camera: Camera2 = Camera2 {}
     pub rng: Rng = Rng {}
     /// What dies when the running hook returns. A module kills through it, because the world alone
@@ -744,7 +750,14 @@ pub struct Ctx {
 pub struct FrameIn {
     pub elapsed_ns: u64 = TICK_NS
     pub events: Vec<InputEvent> = []
+    /// The size of the picture in pixels.
     pub view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
+    /// Pixels in one point.
+    pub scale: f32 = 1.0
+    /// The window's new size in points, when the player or the system changed it.
+    pub resized: Option<math.Vec2> = .None
+    /// Files that a system asked for in an earlier frame.
+    pub files: Vec<File> = []
     pub closed: bool = false
     /// Asks for `FrameOut.snapshot`, the live state dump.
     pub snapshot: bool = false
@@ -756,8 +769,17 @@ pub struct FrameIn {
 pub struct FrameOut {
     pub scene: Scene
     pub cues: Vec<Cue>
+    /// Finished sound: interleaved stereo at `SAMPLE_RATE`.
+    pub samples: Vec<f32>
+    pub rumbles: Vec<Rumble>
     pub saves: Vec<SaveEntry>
+    /// Files to read. Each answer goes into a later `FrameIn.files`.
+    pub wants: Vec<FileWant>
     pub snapshot: Option<str>
+    /// Whether fixed steps can run: the game is neither paused nor away.
+    pub running: bool = true
+    /// The run ends after this frame.
+    pub last: bool = false
 }
 
 /// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` runs,
@@ -953,7 +975,7 @@ pub fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32
 ```blood
 /// Every digital input on every device, so `held`, `pressed` and `released` cover them all.
 /// Keys are physical positions named by their US label. Pad buttons follow `PadSouth` = Xbox A.
-@derive(Copy, Eq, Ord, Show)
+@derive(Copy, Eq, Ord, Show, std.Json)
 pub enum Button {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
@@ -968,6 +990,10 @@ pub enum Button {
 @derive(Copy, Eq, Show)
 pub enum Side { Left, Right }
 
+/// What a finger on a touch screen just did.
+@derive(Copy, Eq, Show)
+pub enum TouchPhase { Began, Moved, Ended }
+
 /// What a platform backend or a test script reports. Game code reads `Input` instead.
 @derive(Copy, Eq)
 pub enum InputEvent {
@@ -975,15 +1001,43 @@ pub enum InputEvent {
     Up(Button)
     /// Pixels from the top left corner of the view.
     Pointer(math.Vec2)
+    /// Pixels the mouse travelled while the cursor is captured. The pointer stays where it is.
+    Travel(math.Vec2)
+    /// One character of typed text, or 8 for Backspace. Only while `Window.typing` is on.
+    Typed(u32)
+    /// `finger` tells fingers apart while they touch. `at` counts like `Pointer`.
+    Touch { finger: u32, phase: TouchPhase, at: math.Vec2 }
     Scroll(f32)
     Stick { side: Side, value: math.Vec2 }
     /// The window lost focus: everything held is let go.
     FocusLost
+    /// The window has the focus again.
+    FocusGained
+    /// A gamepad was plugged in, or was there at the start.
+    PadAdded
+    /// A gamepad was unplugged. What was held is let go.
+    PadRemoved
+}
+
+/// A finger on the screen.
+@derive(Copy, Eq)
+pub struct Finger {
+    pub id: u32
+    /// Where it is, in view pixels.
+    pub at: math.Vec2
+    /// Where it first touched.
+    pub from: math.Vec2
 }
 
 pub struct Input {
     /// The pointer in view pixels, `+Y` down. `camera.to_world(input.pointer)` places it.
     pub pointer: math.Vec2 = math.Vec2.ZERO
+    /// The fingers on the screen, in the order they touched. The first one also acts as the mouse.
+    pub fingers: Vec<Finger> = []
+    /// The buttons the player chose for actions. Save this list and assign it back to restore them.
+    pub bindings: Vec<Binding> = []
+    /// How many gamepads are connected.
+    pub pads: u64 = 0
     // private state
 }
 
@@ -996,6 +1050,14 @@ pub fn Input.released(i: Input, b: Button) -> bool
 /// Pointer travel since this hook last ran. Works while the cursor is locked.
 pub fn Input.pointer_delta(i: Input) -> math.Vec2
 pub fn Input.scroll(i: Input) -> f32
+
+/// The button that went down since this hook last ran, if one did. A menu that asks for a new key for
+/// an action waits for it.
+pub fn Input.any_pressed(i: Input) -> Option<Button>
+
+/// Adds what the player typed since this hook last ran to `text`, and takes characters away for
+/// Backspace. Turn `cx.window.typing` on while a text field has the focus.
+pub fn Input.type_into(i: Input, mut text: str)
 
 /// A stick with its dead zone removed: `+Y` is up, and the length is at most 1.
 pub fn Input.stick(i: Input, side: Side) -> math.Vec2
@@ -1011,6 +1073,48 @@ pub fn Input.axis(i: Input, minus: Button, plus: Button) -> f32
 
 /// True when the last thing touched was a gamepad. Use it for aiming and for button prompts.
 pub fn Input.using_pad(i: Input) -> bool
+```
+
+## `actions.blood`: Named actions that the player can rebind
+
+```blood
+/// Something the player can do. Declare it as a constant, so a misspelled one does not compile.
+@derive(Eq, Show)
+pub struct Action {
+    /// Tells it apart from other actions and names it in the player's saved bindings.
+    pub name: str
+    /// The buttons it starts with. Any of them does it.
+    pub buttons: Vec<Button>
+}
+
+/// The buttons a player chose for one action.
+@derive(Eq, Show, std.Json)
+pub struct Binding {
+    pub action: str
+    pub buttons: Vec<Button>
+}
+
+/// The buttons that do `a` now: the player's choice, or else the ones it starts with.
+pub fn Input.buttons_for(i: Input, a: Action) -> view Vec<Button> from
+
+/// Lets `buttons` do `a` from now on. An empty list turns the action off.
+pub fn Input.rebind(mut i: Input, a: Action, buttons: Vec<Button>)
+
+/// Goes back to the buttons that `a` starts with.
+pub fn Input.reset_binding(mut i: Input, a: Action)
+
+/// Whether a button for it is down.
+pub fn Action.held(a: Action, i: Input) -> bool
+
+/// Whether it began since this hook last ran. A second button for the same action does not start it
+/// again while the first is down.
+pub fn Action.pressed(a: Action, i: Input) -> bool
+
+/// Whether it ended since this hook last ran.
+pub fn Action.released(a: Action, i: Input) -> bool
+
+/// -1, 0 or 1 from two actions, such as left and right.
+pub fn Input.between(i: Input, minus: Action, plus: Action) -> f32
 ```
 
 ## `scene.blood`: The picture and the UI
@@ -1129,16 +1233,53 @@ pub struct Model { pub path: str }
 pub struct Cue {
     pub sound: Sound
     pub volume: f32
+    /// From -1, all left, to 1, all right.
+    pub pan: f32 = 0.0
 }
 
+/// How to play a sound.
+@derive(Copy)
+pub struct CueHow {
+    pub volume: f32 = 1.0
+    pub pan: f32 = 0.0
+}
+
+/// Frames per second of `Audio.push`. One fixed step is 800 of them.
+pub const SAMPLE_RATE: u32 = 48000
+
+/// What the player hears. `play` needs nothing else. A game with a mixer of its own hands over the
+/// samples of each fixed step with `push`, and both are heard together.
 pub struct Audio {
     /// Master volume, 0 to 1.
     pub volume: f32 = 1.0
     // private state
 }
 
-/// Plays a sound once.
-pub fn Audio.play(mut a: Audio, sound: Sound)
+/// Plays a WAV or FLAC file of the asset folder once: `cx.audio.play(HIT, volume: 0.5)`.
+pub fn Audio.play(mut a: Audio, sound: Sound, how: CueHow = CueHow {})
+
+/// Adds the finished sound of one fixed step: 800 frames of interleaved stereo, left first. Call it
+/// once from `fixed_update`. While the game is paused it is not called, and the sound fades out.
+pub fn Audio.push(mut a: Audio, samples: [f32])
+
+/// Shakes the gamepads.
+@derive(Copy, Eq, Show)
+pub struct Rumble {
+    /// The slow, strong motor, 0 to 1.
+    pub low: f32 = 0.0
+    /// The fast, light motor, 0 to 1.
+    pub high: f32 = 0.0
+    pub seconds: f32 = 0.2
+}
+
+/// What the game sends to the player's hands.
+pub struct Haptics {
+    // private state
+}
+
+/// `cx.haptics.rumble(low: 0.6, seconds: 0.1)`. A new rumble replaces the one that runs. Without a
+/// gamepad nothing happens.
+pub fn Haptics.rumble(mut h: Haptics, how: Rumble = Rumble {})
 
 @derive(Eq, Show, std.Json)
 pub struct SaveEntry {
@@ -1155,13 +1296,37 @@ pub struct Save {
 pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
 pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T)
 
+/// What the mouse cursor does.
+@derive(Copy, Eq, Show)
+pub enum Cursor {
+    Shown
+    Hidden
+    /// Hidden and held in place, for looking around. `input.pointer_delta()` says how the mouse moved.
+    Captured
+}
+
 /// The window the game wants. Assign a field and the host follows.
 pub struct Window {
     pub title: str = "Bloodsack"
+    /// In points, the unit of the system's own windows. When the player resizes the window, this is
+    /// the new size. `cx.camera.view` is the size in pixels.
     pub size: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
     pub fullscreen: bool = false
+    pub cursor: Cursor = Cursor.Shown
+    /// Turn it on while the player edits text. `input.type_into` then gets what they type.
+    pub typing: bool = false
+    /// Stops the fixed steps while the window does not have the focus.
+    pub pause_unfocused: bool = false
+    /// Whether the window has the focus. The engine keeps it.
+    pub focused: bool = true
+    /// Pixels in one point: 1 on a plain display, 2 on many laptops. The engine keeps it. Multiply
+    /// sizes on screen by it, so that text is as large everywhere.
+    pub scale: f32 = 1.0
     // private state
 }
+
+/// The window as it opens, before a game changes it.
+pub fn Window.new() -> Window
 
 /// Ends `run` after this frame.
 pub fn Window.close(mut w: Window)
@@ -1185,12 +1350,77 @@ pub fn Camera2.to_world(c: Camera2, pixel: math.Vec2) -> math.Vec2
 pub fn Camera2.to_view(c: Camera2, world: math.Vec2) -> math.Vec2
 ```
 
+## `files.blood`: Files read while the game runs
+
+```blood
+/// The answer to a request for a file.
+pub struct File {
+    /// The path the game asked for.
+    pub path: str
+    /// What the file holds. Empty when `why` is not.
+    pub bytes: Vec<u8> = []
+    /// Why it cannot be read, and what to do about it. Empty when all is well.
+    pub why: str = ""
+    /// The baked form the game would rather have. It is part of what names the request.
+    pub baked: str = ""
+}
+
+/// Whether the file could be read.
+pub fn File.ok(f: File) -> bool
+
+/// The contents as text. Empty when the file could not be read or is not UTF-8.
+pub fn File.text(f: File) -> str
+
+/// A file the host is to read: `baked` when there is such a file, else `path`.
+@derive(Eq, Show)
+pub struct FileWant {
+    pub path: str
+    pub baked: str = ""
+}
+
+/// How to ask for a file.
+pub struct FileHow {
+    /// A second path to try first, such as the baked form of an asset.
+    pub baked: str = ""
+}
+
+/// The files a game asked for. Paths use `/` and start at the game's asset folder.
+pub struct Files {
+    // private state
+}
+
+/// The file at `path`, or `.None` while it is on its way. The first call asks for it. It stays here
+/// until `forget`, so later calls read nothing again.
+pub fn Files.read(mut f: Files, path: str) -> Option<view File> from
+
+/// Like `read`, and hands the file over when it is there. A call after that reads it again.
+pub fn Files.take(mut f: Files, path: str, how: FileHow = FileHow {}) -> Option<File>
+
+/// Drops the file at `path`, so the next `read` asks for it again.
+pub fn Files.forget(mut f: Files, path: str)
+
+/// How many files are still on their way. A loading screen waits for 0.
+pub fn Files.waiting(f: Files) -> u64
+
+/// Why `path` cannot name a file in the asset folder, or `.None` when it can. A host asks this before
+/// it touches the disk. It must also refuse a link that leads out of the folder.
+pub fn path_fault(path: str) -> Option<str>
+
+/// What to tell someone who asked for a file that is not there. `names` are the paths that are.
+pub fn missing_file(path: str, names: Vec<str>) -> str
+
+/// Answers a request from a map of paths to bytes, which stands in for the disk in a headless run.
+pub fn file_from(files: Map<str, Vec<u8>>, want: FileWant) -> File
+```
+
 ## `sim.blood`: Headless runs
 
 ```blood
 pub struct Headless {
     pub seed: u64 = 1
     pub saves: Vec<SaveEntry> = []
+    /// The asset folder: what the game's file requests find, by path.
+    pub files: Map<str, Vec<u8>> = Map.new()
 }
 
 /// A running game with no window. Read `world`, `cx` and `scene` directly.
@@ -1201,6 +1431,12 @@ pub struct Sim<G> {
     pub scene: Scene
     /// Every sound so far.
     pub heard: Vec<Cue>
+    /// The samples the game pushed in the last frame.
+    pub samples: Vec<f32>
+    /// Every rumble so far.
+    pub rumbles: Vec<Rumble>
+    /// The asset folder. A test may change it between steps.
+    pub files: Map<str, Vec<u8>>
     // private state
 }
 
@@ -1212,6 +1448,12 @@ pub fn Sim.step<G: Game + World>(mut t: Sim<G>, n: u64)
 
 /// Runs one frame of any length as a display would, for testing what depends on its rate.
 pub fn Sim.frame<G: Game + World>(mut t: Sim<G>, elapsed_ns: u64)
+
+/// Runs a recording to its end. The answer can be stepped further. `files` stands in for the asset
+/// folder. A recording of a real run also says when each file arrived, and what was in it.
+///
+/// `sack.replay<Swarm>(sack.Recording.parse(text)?, files)?.dump()`
+pub fn replay<G: Game + World>(r: Recording, files: Map<str, Vec<u8>> = Map.new()) -> Sim<G> fails { BadRecording }
 
 /// Input arrives at the start of the next frame.
 pub fn Sim.send<G>(mut t: Sim<G>, e: InputEvent)
@@ -1233,6 +1475,101 @@ pub fn Sim.relaunch<G: Game + World>(t: Sim<G>) -> Sim<G>
 pub fn dump_at<G: Game + World>(steps: u64, how: Headless = Headless {}) -> str
 ```
 
+## `record.blood`: Recordings of a run, as text
+
+```blood
+/// What is wrong with a recording, and in which line.
+@derive(Eq, Show)
+pub struct BadRecording { pub line: u64, pub why: str }
+
+/// Everything a run needs to happen again: the seed, the saves, and what each frame brought.
+///
+/// A good moment of a run is a recording too. It holds everything from the start, because a run can
+/// only be built from its start, and `skip` says how much of it only leads up to the moment.
+pub struct Recording {
+    pub seed: u64 = 1
+    pub saves: Vec<SaveEntry> = []
+    pub frames: Vec<FrameIn> = []
+    /// Whether it says when each file arrived. One written by hand does not, and then every file
+    /// arrives one frame after the game asks.
+    pub own_files: bool = false
+    /// How many frames only lead up to what it shows.
+    pub skip: u64 = 0
+    /// What `world_shape` gave for the world it was made with, or 0 when it does not say.
+    pub shape: u64 = 0
+    // private state
+}
+
+/// A recording of these frames, whose files are in them.
+pub fn Recording.of(seed: u64, move frames: Vec<FrameIn>) -> Recording
+
+/// Seconds from its first frame to its last, with the ones that only lead up to what it shows.
+pub fn Recording.seconds(r: Recording) -> f64
+
+/// How many frames have run after so many seconds.
+pub fn Recording.frame_at(r: Recording, seconds: f64) -> u64
+
+/// The part between two moments, in seconds from the start of the run. What comes after it is left out.
+pub fn Recording.cut(r: Recording, from: f64, to: f64) -> Recording
+
+/// Its text, which `parse` reads again. Files are in it by size and checksum, not by content.
+pub fn Recording.text(r: Recording) -> str
+
+/// Turns frames into the text of a recording while a run goes on. The text can be stored after every
+/// frame, so a crash loses nothing that matters.
+pub struct RecordingWriter {
+    // private state
+}
+
+/// A writer that has seen no frame yet.
+pub fn RecordingWriter.new() -> RecordingWriter
+
+/// The start of a recording. `shape` is what `world_shape` gives for the game's world, or 0 to leave it out.
+pub fn RecordingWriter.begin(_w: RecordingWriter, boot: Boot, shape: u64 = 0) -> str
+
+/// Adds one frame to `out`. Quiet frames are held back until something happens or `flush` is called.
+pub fn RecordingWriter.add(mut w: RecordingWriter, f: FrameIn, mut out: str)
+
+/// Refuses a field that no recording would keep, so that none is lost in silence.
+pub fn derive_recorded(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+
+/// Writes the frames that `add` held back.
+pub fn RecordingWriter.flush(mut w: RecordingWriter, mut out: str)
+
+/// A whole run in memory, for a game that keeps its last seconds when something good or bad happened.
+/// An hour of play takes 5 to 16 MB.
+pub struct Tape {
+    // private state
+}
+
+/// A tape of a run that has not begun.
+pub fn Tape.new(boot: Boot, shape: u64 = 0) -> Tape
+
+/// Adds one frame.
+pub fn Tape.add(mut t: Tape, f: FrameIn)
+
+/// The text of a recording that shows the last `seconds` of the run, and up to one second more.
+pub fn Tape.last(mut t: Tape, seconds: f32) -> str
+
+/// A number for the shape of a world: the names and fields of its components, its kinds and its
+/// resources. A recording that names another one was made with another version of the game.
+pub fn world_shape<W: World>(world: W) -> u64
+
+/// What to tell someone who runs a recording of another version of the game.
+pub const OTHER_VERSION: str = "this was recorded with another version of the game, so it may end differently"
+
+/// Reads a recording. The bytes of its files are not in it: whoever runs it takes them from the asset
+/// folder.
+pub fn Recording.parse(text: str) -> Recording fails { BadRecording }
+
+/// The files that must be in the map given to `sack.replay` or `replay.open`, each once.
+pub fn Recording.files_needed(r: Recording) -> Vec<FileWant>
+
+/// Its frames, with the bytes of every file in place. A file that is gone or changed is refused,
+/// because the run would end differently.
+pub fn Recording.frames_with(r: Recording, files: Map<str, Vec<u8>>) -> Vec<FrameIn> fails { BadRecording }
+```
+
 ## `host.blood`: The platform boundary
 
 ```blood
@@ -1243,6 +1580,8 @@ pub struct HostError { pub why: str }
 pub struct Boot {
     pub seed: u64 = 1
     pub saves: Vec<SaveEntry> = []
+    /// Asks for `FrameOut.snapshot` in the last frame, whoever ends the run.
+    pub snapshot_last: bool = false
 }
 
 /// Everything a platform supplies. A port is one layer with these four functions.
@@ -1255,7 +1594,7 @@ pub service Host default Host.Desktop {
     fn log(line: str);
 }
 
-/// STUB: the desktop backend does not exist yet, so a real `run` fails with this message.
+/// The core has no window of its own, so a `run` without a platform fails with this message.
 pub layer Host.Desktop: Host
 
 /// Runs a game until the player closes it. This is a game's whole `main`.

@@ -1,7 +1,8 @@
-/// `sack.Host` on a desktop: a game that calls `sack.run` gets a window, input, pictures and sound.
+/// `sack.Host` on a desktop: a game that calls `sack.run` gets a window, input, files, pictures, sound
+/// and saves. `platform.play` in `play.blood` is the short way to use it.
 ///
 /// ```
-/// pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { platform.Error, sack.HostError } {
+/// pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { platform.Error, sack.HostError } {
 ///     provide { platform.Native, platform.Desktop(platform.DesktopOptions {}) } { sack.run<MyGame>()? }
 /// }
 /// ```
@@ -29,19 +30,53 @@ pub struct Scripted {
     pub event: sack.InputEvent
 }
 
+/// How a player keeps a good moment, or shows a bug: a button that stores the last seconds of the run
+/// as a recording. `--replay` plays the file, and `sack.Recording.parse` reads it.
+pub struct Keep {
+    pub button: sack.Button = .F9
+    pub seconds: f32 = 30.0
+    /// Where the files go: `moment-1.txt`, `moment-2.txt` and so on.
+    pub folder: str = "moments"
+}
+
 pub struct DesktopOptions {
+    /// Names the folder for the player's saves. Empty keeps no saves between runs.
+    pub name: str = ""
+    /// The asset folder, seen from the working folder. A folder of this name beside the program comes
+    /// first, which is where a packed game has it.
+    pub assets: str = "assets"
     /// Looked up before files.
     pub pictures: Vec<Picture> = []
     pub clips: Vec<Clip> = []
+    pub seed: u64 = 1
     /// Ends the run after this many frames. 0 runs until the player closes the window.
     pub frames: u64 = 0
-    /// Shows no window, opens no sound device and gives every frame one fixed step.
+    /// Shows no window, opens no sound device and gives every frame one fixed step. Files then arrive
+    /// one frame after the game asks, so the run always ends the same.
     pub hidden: bool = false
+    /// With `hidden`: runs by the real clock at 60 frames a second, with the sound device at volume 0.
+    /// For measuring. Add `silent` on a computer without a device.
+    pub real_time: bool = false
+    /// Plays without a sound device that anyone hears.
+    pub silent: bool = false
     pub script: Vec<Scripted> = []
+    /// Runs the recording in this file instead of listening to the player, then ends.
+    pub replay: str = ""
+    /// Writes everything that happens to this file, for `replay` and `sack.replay`.
+    pub record: str = ""
+    /// Lets the player keep the last seconds of the run. The whole run is then in memory, which takes 5
+    /// to 16 MB for an hour. `.None` keeps nothing and costs nothing.
+    pub keep: Option<Keep> = .None
+    /// The `sack.world_shape` of the game, for the recordings. `play` fills it in.
+    pub shape: u64 = 0
+    /// Writes the state at the end of the run here, as JSON.
+    pub dump: str = ""
     /// Saves the last frame as a PNG here.
     pub png: str = ""
-    /// The file that keeps save data. Without one, saves last as long as the program.
+    /// The file that keeps save data, in place of the one that `name` leads to.
     pub saves: str = ""
+    /// Prints how even the frames and the sound were when the run ends.
+    pub report: bool = false
     /// With `debug` on, the first thing the validation layer reports ends the run.
     pub gpu: GpuOptions = GpuOptions {}
 }
@@ -51,15 +86,19 @@ const FIRST_TITLE: str = "Bloodsack"
 
 /// Empty pixels between the HUD and the edge of the view.
 const MARGIN: f32 = 16.0
-/// Frames of sound to keep queued: 50 ms.
-const AHEAD: u64 = 2400
-const BLOCK: u64 = 480
 /// A frame never ends sooner than this after the last, so a window that nobody sees does not spin.
 const SHORTEST_NS: u64 = 1_000_000
+/// How long the first picture may wait for the images in it.
+const FIRST_WAIT_NS: u64 = 2_000_000_000
+/// A sound that took longer to load than this many frames is not played late.
+const STALE: u64 = 30
+const MOST_VOICES: u64 = 64
 
-/// A sound that is playing.
-@derive(Copy)
-priv struct Voice { clip: u64, at: u64, volume: f32 }
+/// An image by its path. `.None` while it is on its way.
+priv struct Slot { path: str, texture: Option<Texture> }
+
+/// A cue that waits for its sound to load.
+priv struct Waiting { cue: sack.Cue, frame: u64 }
 
 /// Everything open while the game runs.
 priv linear struct Session {
@@ -67,34 +106,69 @@ priv linear struct Session {
     window: Window
     gpu: Gpu
     speaker: Option<Speaker>
+    /// Stands in for the speaker in a measuring run on a computer without one.
+    pretend: Option<Pretend>
+    reader: Reader
     how: DesktopOptions
     format: Format
     canvas: Texture
     flat: Flat
     staging: Staging
     devices: Devices
-    names: Vec<str>
-    loaded: Vec<Texture>
+    slots: Vec<Slot>
+    /// What an image that is not there yet draws: nothing.
+    blank: Texture
+    clips: Vec<Clip>
+    /// Sounds that are on their way or cannot be read.
+    asked: Vec<str>
+    waiting: Vec<Waiting>
     voices: Vec<Voice>
+    feeder: Feeder
+    /// Files for the next frame.
+    files: Vec<sack.File>
+    pads: Vec<u32>
     saves: Vec<sack.SaveEntry>
-    title: str
-    size: math.Vec2
-    fullscreen: bool
+    saves_path: str
+    /// The frames of a recording that runs again.
+    script: Option<sack.Recording>
+    /// The frame that runs now only leads up to what a recording shows.
+    unseen: bool
+    writer: sack.RecordingWriter
+    /// What the writer wrote and the file does not have yet.
+    unsaved: str
+    /// The run so far, while `how.keep` is set. Empty otherwise.
+    kept: Vec<sack.Tape>
+    /// How many moments the folder has.
+    moments: u64
+    window_now: sack.Window
+    pacer: Pacer
+    picture_ns: u64
     last_ns: u64
+    /// When the game got its last frame, for measuring.
+    given_ns: u64
+    work_ns: u64
+    times: Vec<u64>
     frame: u64
+    shown: bool
+    /// What to tell the developer.
+    said: Vec<str>
 }
 
 /// The desktop host. Give it the pictures and sounds a game makes in code, or none.
-pub layer Desktop(how: DesktopOptions): sack.Host needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+pub layer Desktop(how: DesktopOptions): sack.Host needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Error } {
     let held: std.sync.Shared<std.sync.Mutex<Session>> = open_session(how)?;
     defer close_session(move held);
 
     fn boot() -> sack.Boot fails { sack.HostError } {
-        std.sync.Shared.with_mutex(held) { mut s => sack.Boot { seed: 1, saves: s.saves.clone() } }
+        std.sync.Shared.with_mutex(held) { mut s => boot_of(s) }
     }
 
     fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
-        std.sync.Shared.with_mutex(held) { mut s => next(mut s, window) }
+        let done = std.sync.Shared.with_mutex(held) { mut s => try next(mut s, window) }
+        match move done {
+            .Ok(f) => f
+            .Err(e) => fail sack.HostError { why: "could not ${e.what}: ${e.why}" }
+        }
     }
 
     fn present(out: sack.FrameOut, audio: sack.Audio) fails { sack.HostError } {
@@ -105,11 +179,25 @@ pub layer Desktop(how: DesktopOptions): sack.Host needs { Native, std.sys.Fs, st
     fn log(line: str) { std.sys.Stdio.eprintln(line) }
 }
 
-priv fn open_session(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Session>> needs { Native, std.sys.Fs } fails { Error } {
-    // Before anything opens, so a save file that cannot be read stops the game early.
-    let saves = read_saves(how.saves)?
-    let p = start(video: true, gamepad: true, audio: !how.hidden)?
+/// Whether the run must repeat exactly, so nothing may depend on how fast the computer is.
+priv fn is_exact(how: DesktopOptions) -> bool { how.hidden && !how.real_time || how.replay != "" }
+
+priv fn boot_of(s: Session) -> sack.Boot {
+    let last = s.how.dump != ""
+    if s.script is .Some(r) { return sack.Boot { seed: r.seed, saves: r.saves.clone(), snapshot_last: last } }
+    sack.Boot { seed: s.how.seed, saves: s.saves.clone(), snapshot_last: last }
+}
+
+priv fn open_session(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Session>> needs { Native, std.sys.Fs, std.sys.Threads } fails { Error } {
+    let sounds = !how.hidden || how.real_time
+    let p = start(video: true, gamepad: true, audio: sounds, silent: how.silent)?
     errdefer stop(move p)
+    let assets = asset_folder(p, how.assets)
+    // Everything that can stop the game early comes before the window opens.
+    let script: Option<sack.Recording> = if how.replay == "" { .None } else { .Some(read_recording(how.replay, assets)?) }
+    let saves_path = if how.saves != "" { how.saves.clone() } else if how.name == "" || how.hidden || how.replay != "" { "" }
+        else { "${p.saves_folder(how.name)?}saves.json" }
+    let saves = read_saves(saves_path)?
     let window = Window.open(p, FIRST_TITLE, 1280, 720, hidden: how.hidden)?
     errdefer window.close()
     let gpu = Gpu.open(p, how.gpu)?
@@ -119,20 +207,39 @@ priv fn open_session(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
     let canvas = make_canvas(mut gpu, width, height)?
     let flat = Flat.open(mut gpu, canvas.format)?
     let staging = gpu.staging(4 << 20)?
+    let blank = gpu.texture(TextureSpec { width: 1, height: 1 })?
+    staging.image(gpu, blank, [0, 0, 0, 0])
+    let writer = sack.RecordingWriter.new()
+    let boot = if script is .Some(r) { sack.Boot { seed: r.seed, saves: r.saves.clone() } } else { sack.Boot { seed: how.seed, saves: saves.clone() } }
+    if how.record != "" { write_file(how.record, std.bytes.of_str(writer.begin(boot, how.shape)))? }
+    let kept: Vec<sack.Tape> = if how.keep is .Some(_) { [sack.Tape.new(boot, how.shape)] } else { [] }
+    let moments: u64 = if how.keep is .Some(k) { moments_in(k.folder)? } else { 0 }
+    let said: Vec<str> = []
+    if script is .Some(r) {
+        if r.shape != 0 && how.shape != 0 && r.shape != how.shape { said.push("${how.replay}: ${sack.OTHER_VERSION}") }
+        if r.skip > 0 { said.push("${how.replay}: ${r.skip} frames that lead up to the moment run first, unseen") }
+    }
     // A computer without a sound device still plays the game.
-    let speaker: Option<Speaker> = if how.hidden { .None } else { (try Speaker.open(p)).ok() }
+    let speaker: Option<Speaker> = if sounds { (try Speaker.open(p, if how.hidden { 0.0 } else { 1.0 })).ok() } else { .None }
+    let feeder = Feeder.new(if speaker is .Some(open) { open.piece() } else { PIECE })
+    let picture_ns = if how.hidden { sack.TICK_NS } else { window.refresh_ns() }
     let last_ns = p.now_ns()
+    let reader = open_reader(assets, is_exact(how))
+    let pretend: Option<Pretend> = if speaker is .None && how.real_time { .Some(Pretend { began: last_ns }) } else { .None }
     std.sync.Shared.new_mutex(Session {
-        platform: move p, window: move window, gpu: move gpu, speaker: move speaker, how: how.clone()
+        platform: move p, window: move window, gpu: move gpu, speaker: move speaker, pretend, reader: move reader, how: how.clone()
         format, canvas, flat: move flat, staging: move staging, devices: Devices.new()
-        names: [], loaded: [], voices: [], saves
-        title: FIRST_TITLE, size: math.Vec2.new(1280.0, 720.0), fullscreen: false, last_ns, frame: 0
+        slots: [], blank, clips: how.clips.clone(), asked: [], waiting: [], voices: [], feeder, files: [], pads: [], saves, saves_path
+        script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
+        pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, work_ns: 0, times: [], frame: 0, shown: true, said
     })
 }
 
 priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs { Native } {
     std.sync.Shared.release_mutex_with(move held) { move s =>
-        let Session { platform, window, gpu, speaker, how, flat, staging, .. } = move s
+        let Session { platform, window, gpu, speaker, reader, how, flat, staging, .. } = move s
+        // The thread finishes what it has to write before it stops.
+        close_reader(move reader)
         gpu.release_staging(move staging)
         flat.close(gpu)
         match move speaker {
@@ -146,6 +253,33 @@ priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs
     }
 }
 
+/// The asset folder: beside the program when there is one, else as seen from the working folder.
+priv fn asset_folder(p: Platform, name: str) -> str needs { Sdl, std.sys.Fs } {
+    let beside = "${p.home()}$name"
+    if beside != name && (std.sys.Fs.exists(beside) ?? false) { beside } else { name.clone() }
+}
+
+priv fn cannot_write(path: str, e: std.sys.IoError) -> Error {
+    Error { what: "write $path", why: "${e.kind}. Check that the folder exists and that you may write in it" }
+}
+
+/// Reads a recording and the files it needs.
+priv fn read_recording(path: str, assets: str) -> sack.Recording needs { std.sys.Fs } fails { Error } {
+    let what = "replay $path"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind. Record a run with `--record $path` first" }
+        std.Malformed { .. } => fail Error { what, why: "it is not text. A recording starts with `sack recording 1`" }
+    }
+    let r = sack.Recording.parse(text) catch { e => fail Error { what, why: "line ${e.line}: ${e.why}" } }
+    let files: Map<str, Vec<u8>> = Map.new()
+    for want in r.files_needed() {
+        let got = read_inside(assets, want)
+        if got.ok() { files.insert(want.path.clone(), got.bytes) }
+    }
+    r.frames = r.frames_with(files) catch { e => fail Error { what, why: "line ${e.line}: ${e.why}" } }
+    r
+}
+
 priv fn make_canvas(mut g: Gpu, width: u32, height: u32) -> Texture needs { Native } fails { Error } {
     g.texture(TextureSpec {
         width: std.num.max(width, 1), height: std.num.max(height, 1), format: .Rgba8Srgb
@@ -153,60 +287,183 @@ priv fn make_canvas(mut g: Gpu, width: u32, height: u32) -> Texture needs { Nati
     })?
 }
 
-/// Makes the window match what the game wants, then reports what happened since the last frame.
-priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Native } {
-    if want.title != s.title {
-        s.window.set_title(want.title)
-        s.title = want.title.clone()
-    }
-    if want.size != s.size {
-        s.window.set_size(want.size.x.to_u32(), want.size.y.to_u32())
-        s.size = want.size
-    }
-    if want.fullscreen != s.fullscreen {
-        s.window.set_fullscreen(want.fullscreen)
-        s.fullscreen = want.fullscreen
-    }
+/// Makes the window what the game wants, waits for the next frame and reports what happened since the
+/// last one.
+priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Native, std.sys.Fs } fails { Error } {
+    s.unseen = s.script is .Some(r) && s.frame < r.skip
+    follow(mut s, want)
     let seen = s.platform.pump(mut s.devices)
+    for id in seen.pads_added { s.pads.push(id) }
+    for id in seen.pads_removed { s.pads.retain { x => x != id } }
     let (width, height) = s.window.pixels()
-    let (across, _) = s.window.points()
-    let events = in_pixels(seen.events, if across > 0 { width.to_f32() / across.to_f32() } else { 1.0 })
-    for x in s.how.script { if x.frame == s.frame { events.push(x.event) } }
-
-    let now = s.platform.now_ns()
-    if !s.how.hidden && now - s.last_ns < SHORTEST_NS {
-        s.platform.sleep_ns(SHORTEST_NS - (now - s.last_ns))
-        now = s.platform.now_ns()
+    let (across, down) = s.window.points()
+    let view = math.Vec2.new(width.to_f32(), height.to_f32())
+    let scale: f32 = if across > 0 { width.to_f32() / across.to_f32() } else { 1.0 }
+    let out = sack.FrameIn {
+        elapsed_ns: wait_for_frame(mut s), events: in_pixels(seen.events, scale, view), view, scale
+        closed: seen.closed, exact: s.how.hidden
     }
-    let elapsed_ns = if s.how.hidden { sack.TICK_NS } else { now - s.last_ns }
-    s.last_ns = now
+    if seen.resized {
+        let size = math.Vec2.new(across.to_f32(), down.to_f32())
+        if size != s.window_now.size && across > 0 {
+            s.window_now.size = size
+            out.resized = .Some(size)
+        }
+    }
+    for x in s.how.script { if x.frame == s.frame { out.events.push(x.event) } }
+    unpack(mut s)?
+    out.files = std.mem.take(mut s.files)
+    if s.script is .Some(r) {
+        // The recording decides everything but the player's wish to stop.
+        let quit = seen.closed || s.frame + 1 >= r.frames.len()
+        let answers = std.mem.take(mut out.files)
+        if s.frame < r.frames.len() { out = r.frames[s.frame].clone() }
+        if !r.own_files { out.files = answers }
+        out.exact = s.how.hidden
+        out.closed = quit
+    }
+    if s.how.frames > 0 && s.frame + 1 >= s.how.frames { out.closed = true }
+    // The last frame is always shown, because a picture or a report may be asked of it.
+    if out.closed { s.unseen = false }
     s.frame += 1
-    sack.FrameIn {
-        elapsed_ns, events, view: math.Vec2.new(width.to_f32(), height.to_f32())
-        closed: seen.closed || is_last(s), exact: s.how.hidden
+    if s.how.record != "" {
+        s.writer.add(out, mut s.unsaved)
+        // The file grows once a second, so a crash loses little.
+        if s.frame % 60 == 0 || out.closed {
+            s.writer.flush(mut s.unsaved)
+            send_errand(mut s.reader, .Append { path: s.how.record.clone(), text: std.mem.take(mut s.unsaved) })
+        }
     }
-}
-
-priv fn is_last(s: Session) -> bool { s.how.frames > 0 && s.frame >= s.how.frames }
-
-/// Pointer events count in points, and the view in pixels.
-priv fn in_pixels(events: Vec<sack.InputEvent>, scale: f32) -> Vec<sack.InputEvent> {
-    let out: Vec<sack.InputEvent> = []
-    for e in events { out.push(if e is .Pointer(at) { .Pointer(at.scale(scale)) } else { e }) }
+    if !s.kept.is_empty() { keep_frame(mut s, out) }
+    s.given_ns = s.platform.now_ns()
     out
 }
 
-/// Draws the picture, starts the sounds and keeps the saves.
-priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Native, std.sys.Fs } fails { Error } {
+/// Adds a frame to the tape, and stores the last seconds when the player asks for them.
+priv fn keep_frame(mut s: Session, f: sack.FrameIn) needs { std.sys.Fs } {
+    let .Some(how) = s.how.keep.clone() else { return }
+    for t in mut s.kept { t.add(f) }
+    if !f.events.contains(.Down(how.button)) { return }
+    s.moments += 1
+    let path = "${how.folder}/moment-${s.moments}.txt"
+    for t in mut s.kept { send_errand(mut s.reader, .Append { path: path.clone(), text: t.last(how.seconds) }) }
+    s.said.push("kept the last ${how.seconds} seconds in $path. `--replay $path` shows them again")
+}
+
+/// The number of the last moment in a folder, which is made when it is not there.
+priv fn moments_in(folder: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.make_dir_all(folder) catch { e => fail cannot_write(folder, e) }
+    let last: u64 = 0
+    for e in std.sys.Fs.list(folder) catch { e => fail cannot_write(folder, e) } {
+        if !e.name.starts_with("moment-") || !e.name.ends_with(".txt") { continue }
+        last = std.num.max(last, std.num.parse_u64(e.name["moment-".len()..e.name.len() - ".txt".len()]) ?? 0)
+    }
+    last
+}
+
+/// Makes the window match what the game asked for.
+priv fn follow(mut s: Session, want: sack.Window) needs { Native } {
+    let now = s.window_now
+    if want.title != now.title || s.frame == 0 { s.window.set_title(want.title) }
+    if want.size != now.size && want.size.x >= 1.0 && want.size.y >= 1.0 { s.window.set_size(want.size.x.to_u32(), want.size.y.to_u32()) }
+    if want.fullscreen != now.fullscreen { s.window.set_fullscreen(want.fullscreen) }
+    if want.cursor != now.cursor {
+        s.window.set_cursor(want.cursor)
+        s.devices.captured = want.cursor == sack.Cursor.Captured
+    }
+    if want.typing != now.typing {
+        s.window.set_typing(want.typing)
+        s.devices.typing = want.typing
+    }
+    s.window_now = want.clone()
+}
+
+/// Waits when nothing else sets the pace, and says how long the frame took in the game's eyes.
+priv fn wait_for_frame(mut s: Session) -> u64 needs { Sdl } {
+    if s.how.hidden && !s.how.real_time { return sack.TICK_NS }
+    if s.unseen {
+        s.last_ns = s.platform.now_ns()
+        return sack.TICK_NS
+    }
+    // A window that shows nothing has no display to wait for, so 60 frames a second are enough.
+    let least = if s.how.hidden || !s.shown { sack.TICK_NS } else { SHORTEST_NS }
+    let now = s.platform.now_ns()
+    if now < s.last_ns + least {
+        s.platform.sleep_ns(s.last_ns + least - now)
+        now = s.platform.now_ns()
+    }
+    let raw = now - s.last_ns
+    s.last_ns = now
+    if s.how.report { s.times.push(raw) }
+    s.pacer.even(raw)
+}
+
+/// Pointer events count in points, fingers from 0 to 1, and the view in pixels.
+priv fn in_pixels(events: Vec<sack.InputEvent>, scale: f32, view: math.Vec2) -> Vec<sack.InputEvent> {
+    let out: Vec<sack.InputEvent> = []
+    for e in events {
+        out.push(match e {
+            .Pointer(at) => .Pointer(at.scale(scale))
+            .Travel(by) => .Travel(by.scale(scale))
+            .Touch { finger, phase, at } => .Touch { finger, phase, at: math.Vec2.new(at.x * view.x, at.y * view.y) }
+            _ => e
+        })
+    }
+    out
+}
+
+/// Sorts what the reader brought back.
+priv fn unpack(mut s: Session) needs { Native } fails { Error } {
+    for d in move collect_done(mut s.reader) {
+        match move d {
+            .Bytes(file) => {
+                if !file.ok() { s.said.push(file.why.clone()) }
+                s.files.push(file)
+            }
+            .Clip { path, samples, why } => {
+                if why.is_empty() { s.clips.push(Clip { path, samples }) } else { s.said.push(why) }
+            }
+            .Picture { path, image: made, why } => {
+                if !why.is_empty() { s.said.push(why) }
+                // A bright square says that the image cannot be shown.
+                let picture = made ?? image.Image { w: 2, h: 2, pixels: [255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 255, 255] }
+                let texture = add_picture(mut s, picture)?
+                for x in mut s.slots { if x.path == path { x.texture = .Some(texture) } }
+            }
+            .Stored { why } => { if !why.is_empty() { s.said.push(why) } }
+        }
+    }
+}
+
+priv fn add_picture(mut s: Session, picture: image.Image) -> Texture needs { Native } fails { Error } {
+    let texture = s.gpu.texture(TextureSpec { width: picture.w, height: picture.h })?
+    s.staging.image(s.gpu, texture, picture.pixels)
+    texture
+}
+
+/// Draws the picture, plays the sound, shakes the pads and hands the reader its errands.
+priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if !(s.script is .Some(r) && r.own_files) { for want in out.wants { send_errand(mut s.reader, .Bytes(want.clone())) } }
+    if s.unseen && !out.last {
+        say_all(mut s)
+        return
+    }
     let (width, height) = s.window.pixels()
     if width > 0 && height > 0 && (width != s.canvas.width || height != s.canvas.height) {
         s.gpu.release_texture(s.canvas)
         s.canvas = make_canvas(mut s.gpu, width, height)?
     }
+    sound(mut s, out, audio)
+    for r in out.rumbles { for id in s.pads { let _ = s.platform.rumble(id, r.low, r.high, (std.num.clamp(r.seconds, 0.0, 10.0) * 1000.0).to_u32()) } }
+    if !out.saves.is_empty() { keep_saves(mut s, out.saves) }
+
     let c = s.gpu.commands()?
     let drawn = try draw_canvas(mut s, out.scene, mut c)
+    s.work_ns += s.platform.now_ns() - s.given_ns
     if !s.how.hidden {
-        if c.window_texture(s.window, s.format) is .Some(screen) { c.blit(s.canvas, screen) }
+        let screen = c.window_texture(s.window, s.format)
+        s.shown = screen is .Some(_)
+        if screen is .Some(to) { c.blit(s.canvas, to) }
     }
     c.submit()?
     if drawn is .Err(e) { fail e.clone() }
@@ -214,26 +471,97 @@ priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Nati
         let wrong = s.platform.complaints()
         if !wrong.is_empty() { fail Error { what: "draw without mistakes", why: wrong[0].clone() } }
     }
+    say_all(mut s)
+    if out.last { finish(mut s, out)? }
+}
 
-    for cue in out.cues {
-        for i in 0..s.how.clips.len() {
-            if s.how.clips[i].path == cue.sound.path { s.voices.push(Voice { clip: i, at: 0, volume: cue.volume * audio.volume }) }
-        }
-    }
-    if s.speaker is .Some(open) {
-        while open.queued() < AHEAD { open.push(mix(s.how.clips, mut s.voices))? }
-    }
-    if !out.saves.is_empty() { write_saves(mut s, out.saves)? }
-    if s.how.png != "" && is_last(s) {
+priv fn say_all(mut s: Session) needs { std.sys.Stdio } { for line in move std.mem.take(mut s.said) { std.sys.Stdio.eprintln("sack: $line") } }
+
+/// What a run leaves behind: the state, the last picture and the report.
+priv fn finish(mut s: Session, out: sack.FrameOut) needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if s.how.dump != "" { write_file(s.how.dump, std.bytes.of_str("${out.snapshot ?? "{}"}\n"))? }
+    if s.how.png != "" {
         let picture = image.Image { w: s.canvas.width, h: s.canvas.height, pixels: s.gpu.read_texture(s.canvas)? }
         let bytes = image.png_encode(picture) catch { _ => fail Error { what: "encode the picture", why: "it is damaged" } }
         write_file(s.how.png, bytes)?
     }
+    if s.how.report {
+        let line = report_line(pace_of(s.times, s.work_ns, s.picture_ns), s.feeder.report(), if s.speaker is .Some(open) { open.driver() } else if s.pretend is .Some(_) { "pretend" } else { "none" })
+        std.sys.Stdio.write_out(line) catch { _ => {} }
+    }
+}
+
+/// Two lines of `name=value` that a script can read.
+priv fn report_line(p: PaceReport, a: SoundReport, driver: str) -> str {
+    "frames=${p.frames} mean_ms=${short(p.mean_ms)} spread_ms=${short(p.spread_ms)} worst_ms=${short(p.worst_ms)} late=${p.late} work_ms=${short(p.work_ms)}\nsound=$driver seconds=${short(a.seconds)} gaps=${a.gaps} latency_ms=${short(a.latency_ms)} worst_latency_ms=${short(a.worst_ms)} store_ms=${short(a.store_ms)}\n"
+}
+
+/// A number with three digits after the point.
+priv fn short(x: f64) -> str { "${std.f64.floor(x * 1000.0 + 0.5) / 1000.0}" }
+
+/// Starts the sounds that systems asked for and sends one frame of sound to the device.
+priv fn sound(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Native, std.sys.Fs } {
+    if s.speaker is .None && s.pretend is .None { return }
+    for cue in out.cues { s.waiting.push(Waiting { cue: cue.clone(), frame: s.frame }) }
+    for w in move std.mem.take(mut s.waiting) {
+        let found: Option<u64> = .None
+        for i in 0..s.clips.len() { if s.clips[i].path == w.cue.sound.path { found = .Some(i) } }
+        if found is .Some(i) {
+            if s.voices.len() >= MOST_VOICES { let _ = try s.voices.remove(0) }
+            s.voices.push(voice_for(i, w.cue))
+        } else if s.frame <= w.frame + STALE {
+            if !s.asked.contains(w.cue.sound.path) {
+                s.asked.push(w.cue.sound.path.clone())
+                send_errand(mut s.reader, .Clip(w.cue.sound.path.clone()))
+            }
+            s.waiting.push(w)
+        }
+    }
+    let now = s.platform.now_ns()
+    let queued: u64 = 0
+    if s.speaker is .Some(open) { queued = open.queued() }
+    if s.pretend is .Some(device) {
+        let p = device
+        queued = pretend_queued(mut p, now)
+        s.pretend = .Some(p)
+    }
+    let block = s.feeder.feed(out.samples, queued, out.running)
+    mix_voices(s.clips, mut s.voices, audio.volume, mut block)
+    // A device that fails in the middle of a game is silent, and the game goes on.
+    if s.speaker is .Some(open) { let _ = try open.push(block) }
+    if s.pretend is .Some(p) { s.pretend = .Some(Pretend { pushed: p.pushed + block.len() / 2, ..p }) }
+}
+
+/// The texture for each image of the scene. One that is not there yet is asked for.
+priv fn find_images(mut s: Session, scene: sack.Scene) -> Vec<Texture> needs { Native, std.sys.Fs } fails { Error } {
+    let places: Vec<u64> = []
+    for wanted in scene.images { places.push(slot_of(mut s, wanted.path)?) }
+    unpack(mut s)?
+    let until = s.platform.now_ns() + FIRST_WAIT_NS
+    while s.frame <= 1 && s.platform.now_ns() < until {
+        let missing = false
+        for i in places { if s.slots[i].texture is .None { missing = true } }
+        if !missing { break }
+        s.platform.sleep_ns(200_000)
+        unpack(mut s)?
+    }
+    let out: Vec<Texture> = []
+    for i in places { out.push(s.slots[i].texture ?? s.blank) }
+    out
+}
+
+priv fn slot_of(mut s: Session, path: str) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    for i in 0..s.slots.len() { if s.slots[i].path == path { return i } }
+    let made: Option<image.Image> = .None
+    for x in s.how.pictures { if x.path == path { made = .Some(x.image.clone()) } }
+    let texture: Option<Texture> = if made is .Some(picture) { .Some(add_picture(mut s, picture)?) } else { .None }
+    if texture is .None { send_errand(mut s.reader, .Picture(path.clone())) }
+    s.slots.push(Slot { path: path.clone(), texture })
+    s.slots.len() - 1
 }
 
 priv fn draw_canvas(mut s: Session, scene: sack.Scene, mut c: Commands) needs { Native, std.sys.Fs } fails { Error } {
-    let textures: Vec<Texture> = []
-    for wanted in scene.images { textures.push(find_image(mut s, wanted.path)?) }
+    let textures = find_images(mut s, scene)?
     s.staging.flush(s.gpu, mut c)
     lay_out(mut s.flat, scene, textures, math.Vec2.new(s.canvas.width.to_f32(), s.canvas.height.to_f32()))
     s.flat.upload(mut s.gpu, mut c)?
@@ -291,47 +619,6 @@ pub fn lay_out(mut flat: Flat, scene: sack.Scene, textures: Vec<Texture>, view: 
     }
 }
 
-/// The texture for a path: a picture from the options, a file, or a bright square that says that the
-/// file is missing.
-priv fn find_image(mut s: Session, path: str) -> Texture needs { Native, std.sys.Fs } fails { Error } {
-    for i in 0..s.names.len() { if s.names[i] == path { return s.loaded[i] } }
-    let found: Option<image.Image> = .None
-    for x in s.how.pictures { if x.path == path { found = .Some(x.image.clone()) } }
-    if found is .None { found = read_image(path)? }
-    let picture = found ?? image.Image { w: 2, h: 2, pixels: [255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 255, 255] }
-    let texture = s.gpu.texture(TextureSpec { width: picture.w, height: picture.h })?
-    s.staging.image(s.gpu, texture, picture.pixels)
-    s.names.push(path.clone())
-    s.loaded.push(texture)
-    texture
-}
-
-/// `.None` when there is no such file. A file that is there and damaged is an error.
-priv fn read_image(path: str) -> Option<image.Image> needs { std.sys.Fs } fails { Error } {
-    let what = "load the image $path"
-    let bytes = std.sys.Fs.read(path) catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .None
-        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind" }
-    }
-    let picture = try image.decode(bytes, image.Caps.default())
-    if picture is .Err(why) { fail Error { what, why: "$why" } }
-    picture.ok()
-}
-
-/// The next block of every playing sound, added up. Finished ones are dropped.
-priv fn mix(clips: Vec<Clip>, mut voices: Vec<Voice>) -> Vec<f32> {
-    let out: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
-    for v in mut voices {
-        let samples: [f32] = clips[v.clip].samples
-        let count = std.num.min(BLOCK * 2, samples.len() - v.at)
-        for i in 0..count { out[i] += samples[v.at + i] * v.volume }
-        v.at += count
-    }
-    voices.retain { v => v.at < clips[v.clip].samples.len() }
-    for x in mut out { x = std.num.clamp(x, -1.0, 1.0) }
-    out
-}
-
 /// No file means no saves yet. A file that cannot be read stops the game, because the next save
 /// would replace it.
 priv fn read_saves(path: str) -> Vec<sack.SaveEntry> needs { std.sys.Fs } fails { Error } {
@@ -339,20 +626,24 @@ priv fn read_saves(path: str) -> Vec<sack.SaveEntry> needs { std.sys.Fs } fails 
     let what = "read the saves in $path"
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return []
-        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind" }
-        std.Malformed { .. } => fail Error { what, why: "it is not text" }
+        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind. Check that no other program holds the file and that you may read it" }
+        std.Malformed { .. } => fail Error { what, why: DAMAGED }
     }
-    std.json.decode<Vec<sack.SaveEntry>>(text) catch { _ => fail Error { what, why: "it is damaged" } }
+    std.json.decode<Vec<sack.SaveEntry>>(text) catch { _ => fail Error { what, why: DAMAGED } }
 }
 
-priv fn write_saves(mut s: Session, changed: Vec<sack.SaveEntry>) needs { std.sys.Fs } fails { Error } {
+const DAMAGED: str = "the file is damaged. Move it to another folder to start afresh, or put a good copy in its place"
+
+/// Remembers what changed and has the reader's thread write all of it. The write goes to a second
+/// file that then takes the place of the first, so a crash leaves the old saves or the new ones.
+priv fn keep_saves(mut s: Session, changed: Vec<sack.SaveEntry>) needs { std.sys.Fs } {
     for x in changed {
         s.saves.retain { old => old.key != x.key }
         s.saves.push(x.clone())
     }
-    if s.how.saves != "" { write_file(s.how.saves, std.bytes.of_str(std.json.encode(s.saves)))? }
+    if s.saves_path != "" { send_errand(mut s.reader, .Store { path: s.saves_path.clone(), bytes: std.bytes.of_str(std.json.encode(s.saves)) }) }
 }
 
 priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
-    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { kind, .. } => fail Error { what: "write $path", why: "$kind" } }
+    std.sys.Fs.write(path, bytes) catch { e => fail cannot_write(path, e) }
 }

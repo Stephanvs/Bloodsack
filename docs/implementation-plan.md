@@ -18,9 +18,9 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | # | Feature area | Exists today | Missing |
 |---|---|---|---|
 | 1 | Game structure | Entities, components in stores, systems as plain functions, entity types with spawn queues, one world struct per game, modules, events, game states | Parent and child links |
-| 2 | Frame loop | `advance`, one function with no outside access. Fixed steps, then update, then draw | A real clock behind it |
-| 3 | Platform host | `engine/platform` for Windows, with a window and a host that runs a 2D game | Files, sound from `engine/sound`, frame pacing, packaging, other systems |
-| 4 | Input | Keyboard, pointer and gamepad as polled state, scriptable in tests, with events from SDL | Action mapping, rumble, a test with a real gamepad |
+| 2 | Frame loop | `advance`, one function with no outside access, behind a real clock with even frame times and a pause without focus | A test in a visible window with vsync |
+| 3 | Platform host | `engine/platform` for Windows, with a window, files read on a thread, sound output, saves and recordings | Linux and macOS |
+| 4 | Input | Keyboard, pointer, touch, typed text and gamepad as polled state, named actions the player can rebind, rumble | More than one gamepad, a test with real devices |
 | 5 | GPU | Buffers, textures, pipelines, compute and indirect draws on Direct3D 12 and Vulkan, in `engine/platform` | The engine's own GPU contract, a simulator for tests |
 | 6 | Shaders | `tools/shaders` compiles Slang for Direct3D 12 and Vulkan | Metal |
 | 7 | 2D rendering | A simple renderer for sprites, shapes and text | Batching by atlas, blending modes, effects |
@@ -32,7 +32,7 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 13 | Physics | Circle and box overlap in the core. `engine/phys2` and `engine/phys3` with rigid bodies, joints, queries, sensors and a character mover | Characters that push bodies, soft bodies, cloth |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
 | 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures | Scoring the real renderer, CI |
-| 16 | Tools | The design tool, which lists a game's components, entity types and systems | A command-line front door, asset tools |
+| 16 | Tools | The design tool, and `sack`, which makes, runs, tests, bakes and packs a game | Packing for Linux and macOS |
 | 17 | Performance | One benchmark. A frame of Swarm with 10,000 enemies takes about 2.1 ms on one thread (measured) | Faster joins, systems on several threads |
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |
 | 19 | Platforms and packaging | Windows as the development machine | Linux, macOS, the web, a shippable folder |

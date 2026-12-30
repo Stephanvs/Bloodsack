@@ -1,0 +1,390 @@
+/// The way from the game's sound to the device, as plain functions over samples.
+///
+/// The game makes sound in fixed steps, at the pace of the display. The device plays it at the pace of
+/// its own clock. `Feeder` stands between them. It keeps a small store of sound in front of the
+/// device, and plays very slightly faster or slower to hold the store at one size.
+namespace platform
+
+/// Frames in 10 ms. Most devices take their sound in pieces of this size.
+const PIECE: u64 = 480
+/// Frames of one fixed step.
+const STEP_FRAMES: u64 = 800
+/// Frames of a fade when the game's sound stops or starts.
+const FADE: u64 = 240
+/// The largest change of speed, 0.5 %. It is a twelfth of a semitone.
+const MOST_BEND: f64 = 0.005
+/// More of the game's sound than this is never kept.
+const MOST_AHEAD: u64 = 24000
+
+/// Points of the interpolation filter on each side of a sample, and steps between two samples.
+const SIDE: u64 = 8
+const PHASES: u64 = 128
+
+/// A sound that is playing. It started as a `sack.Cue`.
+@derive(Copy)
+priv struct Voice { clip: u64, at: u64, left: f32, right: f32 }
+
+/// What a run's sound was like.
+@derive(Copy)
+pub struct SoundReport {
+    /// How often the device ran out of sound while the game was running.
+    pub gaps: u64 = 0
+    /// Milliseconds from `cx.audio.play` until the device gets the first sample, on average and at most.
+    pub latency_ms: f64 = 0.0
+    pub worst_ms: f64 = 0.0
+    /// Milliseconds the store is meant to hold when a frame begins.
+    pub store_ms: f64 = 0.0
+    /// Seconds of sound handed to the device.
+    pub seconds: f64 = 0.0
+}
+
+/// Decides how much sound goes to the device in each frame.
+pub struct Feeder {
+    /// Frames the device takes at once.
+    priv piece: f64
+    /// What the store should hold just before a frame adds to it.
+    priv goal: f64
+    /// What it held, smoothed.
+    priv level: f64
+    /// The least it held since `watched` began.
+    priv least: f64
+    priv watched: u64 = 0
+    /// Frames of game sound for one frame of output, near 1.
+    priv speed: f64 = 1.0
+    /// Game sound that is not played yet, with `2 * SIDE` frames before it that the filter looks back at.
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    /// Where the next output frame lies between two frames of the game's sound.
+    priv between: f64 = 0.0
+    priv filter: Vec<f32>
+    /// Whether the game's sound is running, and the last frame of it.
+    priv flowing: bool = false
+    priv last_left: f32 = 0.0
+    priv last_right: f32 = 0.0
+    /// Frames of the fade in that are still to come.
+    priv rising: u64 = 0
+    priv started: bool = false
+    priv gaps: u64 = 0
+    priv pushed: u64 = 0
+    priv waits: f64 = 0.0
+    priv worst: f64 = 0.0
+    priv turns: u64 = 0
+}
+
+/// A feeder for a device that takes `piece` frames at once.
+pub fn Feeder.new(piece: u64) -> Feeder {
+    let p = std.num.clamp(piece, 64, 4096).to_f64()
+    Feeder {
+        piece: p, goal: p + 960.0, level: p + 960.0, least: 1.0e9
+        left: Vec.filled(2 * SIDE, 0.0), right: Vec.filled(2 * SIDE, 0.0), filter: make_filter()
+    }
+}
+
+/// A windowed sinc, `2 * SIDE` weights for each of `PHASES + 1` places between two samples.
+priv fn make_filter() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in 0..PHASES + 1 {
+        let from = out.len()
+        let sum: f32 = 0.0
+        for k in 0..2 * SIDE {
+            let w = weight(k.to_f32() - (SIDE - 1).to_f32() - p.to_f32() / PHASES.to_f32(), 1.0, SIDE.to_f32())
+            sum += w
+            out.push(w)
+        }
+        for k in from..out.len() { out[k] = out[k] / sum }
+    }
+    out
+}
+
+/// The weight of a sample `x` samples away, for a filter that passes `cutoff` of the band.
+priv fn weight(x: f32, cutoff: f32, side: f32) -> f32 {
+    if x.abs() >= side { return 0.0 }
+    let a = x * cutoff * 3.1415927
+    let sinc = if a.abs() < 0.0001 { 1.0 } else { std.f32.sin(a) / a }
+    // Blackman's window.
+    let t = x / side * 3.1415927
+    sinc * cutoff * (0.42 + 0.5 * std.f32.cos(t) + 0.08 * std.f32.cos(2.0 * t))
+}
+
+/// One frame of the game. `game` is the sound it made, `queued` the frames that wait at the device,
+/// and `running` whether its fixed steps run. The answer goes to the device: interleaved stereo.
+pub fn Feeder.feed(mut f: Feeder, game: [f32], queued: u64, running: bool) -> Vec<f32> {
+    let held = queued.to_f64()
+    let dry = f.started && queued == 0
+    f.watch(held, dry && running)
+    f.take(game)
+
+    let out: Vec<f32> = []
+    if dry || !f.started {
+        // Nothing is left to play, so the store is built up again at once.
+        f.quiet(mut out, f.goal.to_u64())
+        f.level = f.goal
+        f.started = true
+    }
+    let ready = f.left.len() - 2 * SIDE
+    if ready > 0 {
+        if !f.flowing { f.rising = FADE }
+        f.flowing = true
+        let off = (f.level - f.goal) / SAMPLE_RATE.to_f64()
+        f.speed = 1.0 + std.num.clamp(off * 0.5, -MOST_BEND, MOST_BEND)
+        // Far too much waits. Dropping it is better than a second of delay.
+        if held > f.goal + 9600.0 {
+            f.between = 0.0
+            f.drop_front(ready)
+        }
+        f.play(mut out)
+    }
+    // Keeps the store filled while the game is paused, or when it has no sound of its own.
+    let now = held + (out.len() / 2).to_f64()
+    let floor = if f.flowing && running { f.piece * 0.5 } else { f.goal + STEP_FRAMES.to_f64() }
+    if now < floor {
+        if f.flowing && running { f.gaps += 1 }
+        f.quiet(mut out, (floor - now).to_u64() + 1)
+    }
+    f.pushed += out.len() / 2
+    // A sound asked for in this frame starts where this frame's output starts.
+    let wait = held + f.piece
+    f.waits += wait
+    f.worst = std.num.max(f.worst, wait)
+    f.turns += 1
+    out
+}
+
+/// Learns from what the store held how much it must hold.
+priv fn Feeder.watch(mut f: Feeder, held: f64, gap: bool) {
+    if !f.started { return }
+    f.level += (held - f.level) * 0.05
+    f.least = std.num.min(f.least, held)
+    f.watched += 1
+    if gap {
+        f.gaps += 1
+        f.goal += f.piece
+        f.least = 1.0e9
+        f.watched = 0
+    } else if f.least < f.piece * 0.75 && f.watched > 4 {
+        // It came close to running dry. Hold more before it does.
+        f.goal += f.piece * 0.5
+        f.least = 1.0e9
+        f.watched = 0
+    } else if f.watched >= 300 {
+        // Five quiet seconds. Give back a part of what was never needed.
+        let spare = f.least - f.piece * 1.25
+        if spare > 0.0 { f.goal -= std.num.min(spare * 0.5, f.piece * 0.5) }
+        f.least = 1.0e9
+        f.watched = 0
+    }
+    f.goal = std.num.clamp(f.goal, f.piece, 9600.0)
+}
+
+/// Stores the game's sound. A sample that is not a number would silence everything after it.
+priv fn Feeder.take(mut f: Feeder, game: [f32]) {
+    let n = game.len() / 2
+    for i in 0..n {
+        f.left.push(clean(game[i * 2]))
+        f.right.push(clean(game[i * 2 + 1]))
+    }
+    let ready = f.left.len() - 2 * SIDE
+    if ready > MOST_AHEAD { f.drop_front(ready - MOST_AHEAD) }
+}
+
+priv fn clean(x: f32) -> f32 { if x.is_finite() { x } else { 0.0 } }
+
+/// Forgets the oldest `n` frames.
+priv fn Feeder.drop_front(mut f: Feeder, n: u64) {
+    let keep = f.left.len() - n
+    for i in 0..keep {
+        f.left[i] = f.left[i + n]
+        f.right[i] = f.right[i + n]
+    }
+    f.left.truncate(keep)
+    f.right.truncate(keep)
+}
+
+/// Plays all the game sound there is at the present speed.
+priv fn Feeder.play(mut f: Feeder, mut out: Vec<f32>) {
+    let end = f.left.len() - 2 * SIDE
+    let at: u64 = 0
+    while at < end {
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        if f.between < 0.000001 {
+            l = f.left[at + SIDE - 1]
+            r = f.right[at + SIDE - 1]
+        } else {
+            let place = f.between * PHASES.to_f64()
+            let phase = std.num.min(place.to_u64(), PHASES - 1)
+            let part = (place - phase.to_f64()).to_f32()
+            let row = phase * 2 * SIDE
+            for k in 0..2 * SIDE {
+                let w = f.filter[row + k] + (f.filter[row + 2 * SIDE + k] - f.filter[row + k]) * part
+                l += f.left[at + k] * w
+                r += f.right[at + k] * w
+            }
+        }
+        if f.rising > 0 {
+            let g = 1.0 - f.rising.to_f32() / FADE.to_f32()
+            l = l * g
+            r = r * g
+            f.rising -= 1
+        }
+        out.push(l)
+        out.push(r)
+        f.last_left = l
+        f.last_right = r
+        f.between += f.speed
+        while f.between >= 1.0 {
+            f.between -= 1.0
+            at += 1
+        }
+    }
+    f.drop_front(std.num.min(at, f.left.len() - 2 * SIDE))
+}
+
+/// Adds `n` frames without game sound. What played last fades away, so that it does not click.
+priv fn Feeder.quiet(mut f: Feeder, mut out: Vec<f32>, n: u64) {
+    let l = f.last_left
+    let r = f.last_right
+    for i in 0..n {
+        let g = if i < FADE { 1.0 - (i + 1).to_f32() / FADE.to_f32() } else { 0.0 }
+        out.push(l * g)
+        out.push(r * g)
+    }
+    f.last_left = 0.0
+    f.last_right = 0.0
+    f.flowing = false
+}
+
+/// What the sound was like so far.
+pub fn Feeder.report(f: Feeder) -> SoundReport {
+    let ms = 1000.0 / SAMPLE_RATE.to_f64()
+    SoundReport {
+        gaps: f.gaps
+        latency_ms: if f.turns == 0 { 0.0 } else { f.waits / f.turns.to_f64() * ms }
+        worst_ms: f.worst * ms, store_ms: f.goal * ms
+        seconds: f.pushed.to_f64() / SAMPLE_RATE.to_f64()
+    }
+}
+
+/// Adds every playing sound to `out` and drops the finished ones. Nothing leaves louder than full
+/// volume.
+priv fn mix_voices(clips: Vec<Clip>, mut voices: Vec<Voice>, volume: f32, mut out: Vec<f32>) {
+    for v in mut voices {
+        let samples: [f32] = clips[v.clip].samples
+        let count = std.num.min(out.len(), samples.len() - v.at)
+        for i in 0..count / 2 {
+            out[i * 2] += samples[v.at + i * 2] * v.left
+            out[i * 2 + 1] += samples[v.at + i * 2 + 1] * v.right
+        }
+        v.at += count
+    }
+    voices.retain { v => v.at < clips[v.clip].samples.len() }
+    let loud = if volume.is_finite() { std.num.clamp(volume, 0.0, 4.0) } else { 0.0 }
+    for x in mut out { x = std.num.clamp(x * loud, -1.0, 1.0) }
+}
+
+/// A cue as a voice. Turning a sound to one side makes the other side quieter.
+priv fn voice_for(clip: u64, cue: sack.Cue) -> Voice {
+    let pan = std.num.clamp(clean(cue.pan), -1.0, 1.0)
+    let loud = std.num.max(clean(cue.volume), 0.0)
+    Voice { clip, at: 0, left: loud * std.num.min(1.0 - pan, 1.0), right: loud * std.num.min(1.0 + pan, 1.0) }
+}
+
+/// Decodes a WAV or FLAC file to interleaved stereo at `SAMPLE_RATE`.
+pub fn decode_sound(bytes: [u8]) -> Vec<f32> fails { Error } {
+    let what = "read a sound"
+    if std.bytes.starts_with(bytes, b"fLaC") {
+        let a = flac.decode(bytes, 1 << 28) catch { _ => fail Error { what, why: "is a damaged FLAC file. Save it again as WAV or FLAC" } }
+        let bits = a.format.bits_per_sample.to_u64()
+        return to_stereo(whole_samples(a.pcm_le, (bits + 7) / 8, false), a.format.channels.to_u64(), a.format.sample_rate, bits)
+    }
+    if !std.bytes.starts_with(bytes, b"RIFF") || bytes.len() < 12 || !std.bytes.eq(bytes[8..12], b"WAVE") {
+        fail Error { what, why: "is neither a WAV nor a FLAC file. Save it as one of the two" }
+    }
+    let kind: u16 = 0
+    let channels: u64 = 0
+    let rate: u32 = 0
+    let bits: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let from = at + 8
+        let left = bytes.len() - from
+        if std.bytes.eq(bytes[at..at + 4], b"fmt ") && size >= 16 && size <= left {
+            kind = std.bytes.load_u16_le(bytes, from)
+            channels = std.bytes.load_u16_le(bytes, from + 2).to_u64()
+            rate = std.bytes.load_u32_le(bytes, from + 4)
+            bits = std.bytes.load_u16_le(bytes, from + 14).to_u64()
+            // The extended kind stores the real one further on.
+            if kind == 0xFFFE && size >= 26 { kind = std.bytes.load_u16_le(bytes, from + 24) }
+        } else if std.bytes.eq(bytes[at..at + 4], b"data") {
+            let known = kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32) || kind == 3 && bits == 32
+            if !known || channels == 0 || channels > 8 || rate < 1000 || rate > 768_000 {
+                fail Error { what, why: "is a WAV file of an unusual kind. Save it as 16-bit PCM" }
+            }
+            if size > left && size != 0xFFFF_FFFF { fail Error { what, why: "was cut off. Copy or save the file again" } }
+            let stride = bits / 8 * channels
+            let end = from + std.num.min(size, left) / stride * stride
+            if kind == 3 {
+                let out: Vec<f32> = Vec.with_capacity((end - from) / 4)
+                for i in 0..(end - from) / 4 { out.push(clean(std.f32.from_bits(std.bytes.load_u32_le(bytes, from + i * 4)))) }
+                return to_stereo(out, channels, rate, 1)
+            }
+            return to_stereo(whole_samples(bytes[from..end], bits / 8, bits == 8), channels, rate, bits)
+        }
+        if size > left { break }
+        at = from + size + size % 2
+    }
+    fail Error { what, why: "is a WAV file without sound in it. Save it again" }
+}
+
+/// Little-endian whole numbers of `size` bytes as floats, not scaled yet. `biased` has silence at 128.
+priv fn whole_samples(d: [u8], size: u64, biased: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(d.len() / size)
+    for i in 0..d.len() / size {
+        let at = i * size
+        out.push(match size {
+            1 => if biased { d[at].to_f32() - 128.0 } else if d[at] > 127 { d[at].to_f32() - 256.0 } else { d[at].to_f32() }
+            2 => std.bytes.load_i16_le(d, at).to_f32()
+            3 => std.bytes.load_i24_le(d, at).to_f32()
+            _ => std.bytes.load_i32_le(d, at).to_f32()
+        })
+    }
+    out
+}
+
+/// Turns `channels` at `rate` into stereo at `SAMPLE_RATE`, with 1 as full volume. The first two
+/// channels count.
+priv fn to_stereo(x: [f32], channels: u64, rate: u32, bits: u64) -> Vec<f32> {
+    let gain = 1.0 / (1u64 << (bits - 1)).to_f32()
+    let frames = x.len() / channels
+    let right = if channels > 1 { 1u64 } else { 0u64 }
+    if rate == SAMPLE_RATE {
+        let out: Vec<f32> = Vec.with_capacity(frames * 2)
+        for i in 0..frames {
+            out.push(x[i * channels] * gain)
+            out.push(x[i * channels + right] * gain)
+        }
+        return out
+    }
+    let step = rate.to_f64() / SAMPLE_RATE.to_f64()
+    // Going down, the filter also removes what the lower rate cannot hold.
+    let cutoff = std.num.min(1.0 / step, 1.0).to_f32()
+    let side = 16.0 / cutoff
+    let count = (frames.to_f64() / step).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(count * 2)
+    for i in 0..count {
+        let place = i.to_f64() * step
+        let first = std.num.max(place - side.to_f64() + 1.0, 0.0).to_u64()
+        let end = std.num.min((place + side.to_f64()).to_u64() + 1, frames)
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        for k in first..end {
+            let w = weight((k.to_f64() - place).to_f32(), cutoff, side)
+            l += x[k * channels] * w
+            r += x[k * channels + right] * w
+        }
+        out.push(l * gain)
+        out.push(r * gain)
+    }
+    out
+}

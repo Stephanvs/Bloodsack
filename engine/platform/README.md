@@ -1,18 +1,55 @@
 # platform
 
-The desktop backend. It reaches a window, input, a GPU and a sound device through SDL3, and it is the only package of the engine that calls C. It needs no `std.Unsafe` and has no C code of its own.
+The desktop backend. It reaches a window, input, files, a GPU and a sound device through SDL3, and it is the only package of the engine that calls C. It needs no `std.Unsafe` and has no C code of its own.
 
 ## Run a game in a window
 
 ```blood
-pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { platform.Error, sack.HostError } {
-    provide { platform.Native, platform.Desktop(platform.DesktopOptions {}) } { sack.run<MyGame>()? }
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native } { platform.play<MyGame>("my_game") }
 }
 ```
 
-The package of `main` lists `Dep { name: "platform", allow_ffi: true }`. A game that fetches this package from outside also lists `allow_callbacks: ["bloodsack_on_log"]`. Ship `SDL3.dll` beside the program.
+The package of `main` lists `.Fs`, `.Stdio`, `.Env` and `.Scheduler` in its `caps`, and this dependency:
 
-`DesktopOptions` can hide the window, script the input, stop after a number of frames and save the last one as a PNG.
+```blood
+Dep { name: "platform", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }
+```
+
+A game that fetches this package from outside also lists `allow_callbacks: ["bloodsack_on_log"]`. `sack new` writes all of this, and `sack pack` puts `SDL3.dll` beside the program.
+
+`play` gives the program switches for tests and tools. `--help` lists them. The most useful ones:
+
+| Switches | What happens |
+|---|---|
+| `--offscreen --frames 120 --png shot.png` | Runs without a window and saves the last picture |
+| `--record run.txt` | Writes down everything that happens |
+| `--replay run.txt --dump state.json` | Runs it again and writes the state at the end. The state is always the same, with a window or without one |
+| `--keep moments` | The player presses F9, and the last 30 seconds are a recording in that folder. `--replay` shows them |
+| `--measure 600` | Runs by the clock, unseen and unheard, and prints how even the frames and the sound were |
+
+`DesktopOptions` has the same settings for a program that provides `platform.Desktop` itself. Its `keep` also chooses the button and the seconds. A game that ships with it writes `platform.play<MyGame>("my_game", keep: .Some(platform.Keep {}))`.
+
+A moment holds the input of the whole run, because a run can only be built from its start. Playing it first runs the frames that lead up to the moment, unseen and as fast as the computer can.
+
+## Files
+
+- A game asks with `cx.files.read("levels/one.txt")`. A thread of the host reads the file, and the answer is part of a later frame.
+- The asset folder is `assets` beside the program, or else `assets` in the working folder.
+- Nothing outside that folder can be read. A path with `..`, a drive or a leading `/` is refused, and so is a link that leads out.
+- A name must have the same capitals as the file. Windows would find it anyway, and Linux would not.
+- Every file that cannot be read is named once on the error stream, with what to do.
+
+## Sound
+
+- `cx.audio.play(HIT)` loads and plays a WAV or FLAC file.
+- A game with a mixer calls `cx.audio.push(samples)` once in each fixed step.
+- The host keeps a store of about 20 to 30 ms in front of the device. It holds more when frames are uneven and gives it back when they are not. It bends the speed by at most 0.5 % to follow the device's clock.
+- Without a device the game runs in silence.
+
+## Saves
+
+`cx.save.write` ends in one file in the player's own folder: `%APPDATA%\my_game` on Windows, `~/.local/share/my_game` on Linux, and `~/Library/Application Support/my_game` on macOS. The thread writes a second file, waits for the disk, and renames it over the first. Runs with `--offscreen` or `--replay` do not touch it.
 
 ## Draw with the GPU
 

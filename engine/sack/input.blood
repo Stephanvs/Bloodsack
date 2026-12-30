@@ -1,9 +1,9 @@
-/// Keyboard, pointer and gamepad, read by polling.
+/// Keyboard, pointer, touch, typed text and gamepad, read by polling.
 namespace sack
 
 /// Every digital input on every device, so `held`, `pressed` and `released` cover them all.
 /// Keys are physical positions named by their US label. Pad buttons follow `PadSouth` = Xbox A.
-@derive(Copy, Eq, Ord, Show)
+@derive(Copy, Eq, Ord, Show, std.Json)
 pub enum Button {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
@@ -18,6 +18,10 @@ pub enum Button {
 @derive(Copy, Eq, Show)
 pub enum Side { Left, Right }
 
+/// What a finger on a touch screen just did.
+@derive(Copy, Eq, Show)
+pub enum TouchPhase { Began, Moved, Ended }
+
 /// What a platform backend or a test script reports. Game code reads `Input` instead.
 @derive(Copy, Eq)
 pub enum InputEvent {
@@ -25,10 +29,32 @@ pub enum InputEvent {
     Up(Button)
     /// Pixels from the top left corner of the view.
     Pointer(math.Vec2)
+    /// Pixels the mouse travelled while the cursor is captured. The pointer stays where it is.
+    Travel(math.Vec2)
+    /// One character of typed text, or 8 for Backspace. Only while `Window.typing` is on.
+    Typed(u32)
+    /// `finger` tells fingers apart while they touch. `at` counts like `Pointer`.
+    Touch { finger: u32, phase: TouchPhase, at: math.Vec2 }
     Scroll(f32)
     Stick { side: Side, value: math.Vec2 }
     /// The window lost focus: everything held is let go.
     FocusLost
+    /// The window has the focus again.
+    FocusGained
+    /// A gamepad was plugged in, or was there at the start.
+    PadAdded
+    /// A gamepad was unplugged. What was held is let go.
+    PadRemoved
+}
+
+/// A finger on the screen.
+@derive(Copy, Eq)
+pub struct Finger {
+    pub id: u32
+    /// Where it is, in view pixels.
+    pub at: math.Vec2
+    /// Where it first touched.
+    pub from: math.Vec2
 }
 
 priv struct Edges {
@@ -36,11 +62,18 @@ priv struct Edges {
     priv released: Vec<Button> = []
     priv moved: math.Vec2 = math.Vec2.ZERO
     priv scroll: f32 = 0.0
+    priv typed: Vec<u32> = []
 }
 
 pub struct Input {
     /// The pointer in view pixels, `+Y` down. `camera.to_world(input.pointer)` places it.
     pub pointer: math.Vec2 = math.Vec2.ZERO
+    /// The fingers on the screen, in the order they touched. The first one also acts as the mouse.
+    pub fingers: Vec<Finger> = []
+    /// The buttons the player chose for actions. Save this list and assign it back to restore them.
+    pub bindings: Vec<Binding> = []
+    /// How many gamepads are connected.
+    pub pads: u64 = 0
     priv down: Vec<Button> = []
     priv left: math.Vec2 = math.Vec2.ZERO
     priv right: math.Vec2 = math.Vec2.ZERO
@@ -61,6 +94,22 @@ pub fn Input.released(i: Input, b: Button) -> bool { i.now.released.contains(b) 
 /// Pointer travel since this hook last ran. Works while the cursor is locked.
 pub fn Input.pointer_delta(i: Input) -> math.Vec2 { i.now.moved }
 pub fn Input.scroll(i: Input) -> f32 { i.now.scroll }
+
+/// The button that went down since this hook last ran, if one did. A menu that asks for a new key for
+/// an action waits for it.
+pub fn Input.any_pressed(i: Input) -> Option<Button> { if i.now.pressed.is_empty() { .None } else { .Some(i.now.pressed[0]) } }
+
+/// Adds what the player typed since this hook last ran to `text`, and takes characters away for
+/// Backspace. Turn `cx.window.typing` on while a text field has the focus.
+pub fn Input.type_into(i: Input, mut text: str) {
+    for c in i.now.typed {
+        if c != 8 {
+            text.push(std.text.from_scalar(c))
+            continue
+        }
+        if !text.is_empty() { text = text[0..text.floor_char_boundary(text.len() - 1)].clone() }
+    }
+}
 
 /// A stick with its dead zone removed: `+Y` is up, and the length is at most 1.
 pub fn Input.stick(i: Input, side: Side) -> math.Vec2 {
@@ -122,6 +171,23 @@ priv fn input_apply(mut i: Input, e: InputEvent) {
             i.for_frame.moved = i.for_frame.moved.add(step)
             i.pointer = at
         }
+        .Travel(by) => {
+            i.pad = false
+            i.for_tick.moved = i.for_tick.moved.add(by)
+            i.for_frame.moved = i.for_frame.moved.add(by)
+        }
+        .Typed(c) => {
+            i.for_tick.typed.push(c)
+            i.for_frame.typed.push(c)
+        }
+        .Touch { finger, phase, at } => match phase {
+            .Began => {
+                i.fingers.retain { f => f.id != finger }
+                i.fingers.push(Finger { id: finger, at, from: at })
+            }
+            .Moved => { for f in mut i.fingers { if f.id == finger { f.at = at } } }
+            .Ended => i.fingers.retain { f => f.id != finger }
+        }
         .Scroll(by) => {
             i.for_tick.scroll += by
             i.for_frame.scroll += by
@@ -133,13 +199,22 @@ priv fn input_apply(mut i: Input, e: InputEvent) {
                 .Right => { i.right = value }
             }
         }
-        .FocusLost => {
-            let held = i.down.clone()
-            for b in held { i.let_go(b) }
-            i.left = math.Vec2.ZERO
-            i.right = math.Vec2.ZERO
+        .FocusLost => input_let_go_all(mut i)
+        .FocusGained => {}
+        .PadAdded => { i.pads += 1 }
+        .PadRemoved => {
+            if i.pads > 0 { i.pads -= 1 }
+            input_let_go_all(mut i)
         }
     }
+}
+
+priv fn input_let_go_all(mut i: Input) {
+    let held = i.down.clone()
+    for b in held { i.let_go(b) }
+    i.left = math.Vec2.ZERO
+    i.right = math.Vec2.ZERO
+    i.fingers = []
 }
 
 priv fn input_begin_tick(mut i: Input) { i.now = std.mem.replace(mut i.for_tick, Edges {}) }

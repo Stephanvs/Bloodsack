@@ -1,0 +1,466 @@
+/// Recordings: what the outside world did in a run, as text. Running a recording again ends in the
+/// same state, with a window or without one. It is short enough to write by hand:
+///
+/// ```text
+/// sack recording 1
+/// seed 7
+/// down D
+/// step 60
+/// up D
+/// tap Space
+/// step 30
+/// ```
+///
+/// The lines before a `step` happen at its start. `step 60` is 60 frames of one fixed step each.
+///
+/// This file is all it takes to write a run down and to run it again. To go back and forth in a run,
+/// to compare two runs or to film one, open the same recording with the package `replay`.
+namespace sack
+
+/// What is wrong with a recording, and in which line.
+@derive(Eq, Show)
+pub struct BadRecording { pub line: u64, pub why: str }
+
+/// Everything a run needs to happen again: the seed, the saves, and what each frame brought.
+///
+/// A good moment of a run is a recording too. It holds everything from the start, because a run can
+/// only be built from its start, and `skip` says how much of it only leads up to the moment.
+pub struct Recording {
+    pub seed: u64 = 1
+    pub saves: Vec<SaveEntry> = []
+    pub frames: Vec<FrameIn> = []
+    /// Whether it says when each file arrived. One written by hand does not, and then every file
+    /// arrives one frame after the game asks.
+    pub own_files: bool = false
+    /// How many frames only lead up to what it shows.
+    pub skip: u64 = 0
+    /// What `world_shape` gave for the world it was made with, or 0 when it does not say.
+    pub shape: u64 = 0
+    priv stamps: Vec<Stamp> = []
+}
+
+/// A file as it was in the recorded run. `at` is its place in `frames[frame].files`.
+@derive(Eq)
+priv struct Stamp { line: u64, frame: u64, at: u64, path: str, len: u64, hash: u64 }
+
+/// A recording of these frames, whose files are in them.
+pub fn Recording.of(seed: u64, move frames: Vec<FrameIn>) -> Recording { Recording { seed, frames: move frames, own_files: true } }
+
+/// Seconds from its first frame to its last, with the ones that only lead up to what it shows.
+pub fn Recording.seconds(r: Recording) -> f64 {
+    let ns: f64 = 0.0
+    for f in r.frames { ns += f.elapsed_ns.to_f64() }
+    ns / 1000000000.0
+}
+
+/// How many frames have run after so many seconds.
+pub fn Recording.frame_at(r: Recording, seconds: f64) -> u64 {
+    let left = seconds * 1000000000.0
+    for i in 0..r.frames.len() {
+        if left <= 0.0 { return i }
+        left -= r.frames[i].elapsed_ns.to_f64()
+    }
+    r.frames.len()
+}
+
+/// The part between two moments, in seconds from the start of the run. What comes after it is left out.
+pub fn Recording.cut(r: Recording, from: f64, to: f64) -> Recording {
+    let skip = r.frame_at(from)
+    let end = std.num.max(r.frame_at(to), skip)
+    let stamps: Vec<Stamp> = []
+    for s in r.stamps { if s.frame < end { stamps.push(s.clone()) } }
+    Recording {
+        seed: r.seed, saves: r.saves.clone(), frames: r.frames.slice(0, end), own_files: r.own_files
+        skip, shape: r.shape, stamps
+    }
+}
+
+/// Its text, which `parse` reads again. Files are in it by size and checksum, not by content.
+pub fn Recording.text(r: Recording) -> str {
+    let out = head_of(Boot { seed: r.seed, saves: r.saves.clone() }, r.shape, r.own_files, r.skip)
+    let w = RecordingWriter.new()
+    let next: u64 = 0
+    for i in 0..r.frames.len() {
+        let stamps: Vec<Stamp> = []
+        while next < r.stamps.len() && r.stamps[next].frame <= i {
+            stamps.push(r.stamps[next].clone())
+            next += 1
+        }
+        w.put(r.frames[i], stamps, r.own_files, mut out)
+    }
+    w.flush(mut out)
+    out
+}
+
+const FIRST_LINE: str = "sack recording 1"
+
+/// The lines before the first frame.
+priv fn head_of(boot: Boot, shape: u64, own_files: bool, skip: u64) -> str {
+    let out = "$FIRST_LINE\nseed ${boot.seed}\n"
+    if shape != 0 { out.push("world $shape\n") }
+    if own_files { out.push("files recorded\n") }
+    if skip > 0 { out.push("skip $skip\n") }
+    for s in boot.saves { out.push("save ${std.json.encode(s.key)} ${std.json.encode(s.text)}\n") }
+    out
+}
+
+/// Turns frames into the text of a recording while a run goes on. The text can be stored after every
+/// frame, so a crash loses nothing that matters.
+pub struct RecordingWriter {
+    priv view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
+    priv scale: f32 = 1.0
+    /// Frames of one step without any event that are not written yet.
+    priv quiet: u64 = 0
+}
+
+/// A writer that has seen no frame yet.
+pub fn RecordingWriter.new() -> RecordingWriter { RecordingWriter {} }
+
+/// The start of a recording. `shape` is what `world_shape` gives for the game's world, or 0 to leave it out.
+pub fn RecordingWriter.begin(_w: RecordingWriter, boot: Boot, shape: u64 = 0) -> str { head_of(boot, shape, true, 0) }
+
+/// Adds one frame to `out`. Quiet frames are held back until something happens or `flush` is called.
+pub fn RecordingWriter.add(mut w: RecordingWriter, f: FrameIn, mut out: str) { w.put(f, [], true, mut out) }
+
+/// `stamps` are those of files whose bytes are not in the frame. Without `own_files` the files are left
+/// out, because the game's requests bring them again.
+priv fn RecordingWriter.put(mut w: RecordingWriter, f: FrameIn, stamps: Vec<Stamp>, own_files: bool, mut out: str) {
+    let FrameIn { elapsed_ns, events, view, scale, resized, files, closed, .. } = f
+    let same = view == w.view && scale == w.scale && resized.is_none()
+    let brought = own_files && !files.is_empty()
+    if same && events.is_empty() && !brought && elapsed_ns == TICK_NS && !closed {
+        w.quiet += 1
+        return
+    }
+    w.flush(mut out)
+    if view != w.view || scale != w.scale {
+        out.push("view ${view.x} ${view.y} $scale\n")
+        w.view = view
+        w.scale = scale
+    }
+    if resized is .Some(size) { out.push("resized ${size.x} ${size.y}\n") }
+    for e in events { out.push("${event_line(e)}\n") }
+    if brought {
+        for i in 0..files.len() {
+            let file = files[i]
+            let names = "${std.json.encode(file.path)} ${std.json.encode(file.baked)}"
+            if !file.ok() {
+                out.push("nofile $names ${std.json.encode(file.why)}\n")
+                continue
+            }
+            let (len, hash) = (file.bytes.len(), 0u64)
+            let known = false
+            if file.bytes.is_empty() { for s in stamps { if s.at == i { len = s.len; hash = s.hash; known = true } } }
+            if !known { hash = hash_of(file.bytes) }
+            out.push("file $names $len $hash\n")
+        }
+    }
+    if closed { out.push("close\n") }
+    out.push(if elapsed_ns == TICK_NS { "step 1\n" } else { "frame $elapsed_ns\n" })
+}
+
+/// Holds when a recording keeps every field of a type. The compiler refuses a field it does not know.
+@deriver(sack.derive_recorded)
+priv trait Recorded {}
+
+@derive impl Recorded for FrameIn;
+@derive impl Recorded for File;
+@derive impl Recorded for SaveEntry;
+
+/// Refuses a field that no recording would keep, so that none is lost in silence.
+pub fn derive_recorded(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let name = std.meta.def_info(s, s.target).name.clone()
+    let known: Vec<str> = match name {
+        // The last two say how to show a frame, and not what happened in it.
+        "FrameIn" => ["elapsed_ns", "events", "view", "scale", "resized", "files", "closed", "snapshot", "exact"]
+        "File" => ["path", "bytes", "why", "baked"]
+        _ => ["key", "text"]
+    }
+    for f in std.meta.Schema.fields(s) {
+        if !known.contains(f.name) {
+            fail std.meta.Refused { field: f.name.clone(), reason: "a recording would lose this field of `$name`. Write it in `RecordingWriter`, read it in `Recording.parse`, and add it to `derive_recorded`, all in record.blood" }
+        }
+    }
+    std.meta.emit(std.meta.builder(s), [])
+}
+
+/// Writes the frames that `add` held back.
+pub fn RecordingWriter.flush(mut w: RecordingWriter, mut out: str) {
+    if w.quiet > 0 { out.push("step ${w.quiet}\n") }
+    w.quiet = 0
+}
+
+/// A whole run in memory, for a game that keeps its last seconds when something good or bad happened.
+/// An hour of play takes 5 to 16 MB.
+pub struct Tape {
+    priv boot: Boot
+    priv shape: u64
+    priv writer: RecordingWriter
+    priv body: str = ""
+    priv frames: u64 = 0
+    priv ns: u64 = 0
+    /// How many frames had run after each whole second.
+    priv marks: Vec<u64> = []
+}
+
+/// A tape of a run that has not begun.
+pub fn Tape.new(boot: Boot, shape: u64 = 0) -> Tape {
+    Tape { boot: Boot { seed: boot.seed, saves: boot.saves.clone() }, shape, writer: RecordingWriter.new(), marks: [0] }
+}
+
+/// Adds one frame.
+pub fn Tape.add(mut t: Tape, f: FrameIn) {
+    t.writer.add(f, mut t.body)
+    t.frames += 1
+    t.ns += std.num.min(f.elapsed_ns, 1_000_000_000_000)
+    while t.ns / 1_000_000_000 >= t.marks.len() { t.marks.push(t.frames) }
+}
+
+/// The text of a recording that shows the last `seconds` of the run, and up to one second more.
+pub fn Tape.last(mut t: Tape, seconds: f32) -> str {
+    t.writer.flush(mut t.body)
+    let want = (std.num.clamp(seconds.to_f64(), 0.0, 1.0e9) * 1000000000.0).to_u64()
+    let from = if t.ns > want { t.marks[(t.ns - want) / 1_000_000_000] } else { 0 }
+    let out = head_of(t.boot, t.shape, true, from)
+    out.push(t.body)
+    out
+}
+
+/// A number for the shape of a world: the names and fields of its components, its kinds and its
+/// resources. A recording that names another one was made with another version of the game.
+pub fn world_shape<W: World>(world: W) -> u64 {
+    let l = layout(world)
+    let text = l.world.clone()
+    for c in l.components { text.push("|${c.field} ${c.name} ${c.fields}") }
+    for k in l.kinds { text.push("|${k.field} ${k.name} ${std.text.join(k.components, ",")}") }
+    for r in l.resources { text.push("|${r.field} ${r.name} ${r.fields}") }
+    // 0 means that a recording does not say.
+    std.num.max(hash_of(std.bytes.of_str(text)), 1)
+}
+
+/// What to tell someone who runs a recording of another version of the game.
+pub const OTHER_VERSION: str = "this was recorded with another version of the game, so it may end differently"
+
+priv fn button_name(b: Button) -> str { std.json.encode(b).replace("\"", "") }
+
+priv fn event_line(e: InputEvent) -> str {
+    match e {
+        .Down(b) => "down ${button_name(b)}"
+        .Up(b) => "up ${button_name(b)}"
+        .Pointer(at) => "pointer ${at.x} ${at.y}"
+        .Travel(by) => "travel ${by.x} ${by.y}"
+        .Typed(c) => "typed $c"
+        .Touch { finger, phase, at } => {
+            let what = match phase { .Began => "began", .Moved => "moved", .Ended => "ended" }
+            "touch $what $finger ${at.x} ${at.y}"
+        }
+        .Scroll(by) => "scroll $by"
+        .Stick { side, value } => "stick ${if side == Side.Left { "left" } else { "right" }} ${value.x} ${value.y}"
+        .FocusLost => "focus lost"
+        .FocusGained => "focus gained"
+        .PadAdded => "pad added"
+        .PadRemoved => "pad removed"
+    }
+}
+
+/// XXH64. It only has to notice that a file changed, and it must not hold up the frame in which a large
+/// file arrives.
+priv fn hash_of(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
+
+/// One line, cut into words. A quoted word is JSON text.
+priv struct Line { number: u64, words: Vec<str>, next: u64 }
+
+priv fn wrong(l: Line, why: str) -> BadRecording { BadRecording { line: l.number, why: why.clone() } }
+
+priv fn cut_words(number: u64, text: str) -> Line fails { BadRecording } {
+    let l = Line { number, words: [], next: 0 }
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\r' {
+            i += 1
+            continue
+        }
+        let from = i
+        if text.byte(i) == '"' {
+            i += 1
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= text.len() { fail BadRecording { line: number, why: "a quoted text has no closing `\"`" } }
+            i += 1
+            let quoted = text[from..i].clone()
+            l.words.push(std.json.decode<str>(quoted) catch { _ => fail BadRecording { line: number, why: "`$quoted` is not a quoted text" } })
+        } else {
+            while i < text.len() && text.byte(i) != ' ' && text.byte(i) != '\t' && text.byte(i) != '\r' { i += 1 }
+            l.words.push(text[from..i].clone())
+        }
+    }
+    l
+}
+
+priv fn word(mut l: Line, what: str) -> str fails { BadRecording } {
+    if l.next >= l.words.len() { fail wrong(l, "`${std.text.join(l.words, " ")}` needs $what after it") }
+    l.next += 1
+    l.words[l.next - 1].clone()
+}
+
+priv fn number(mut l: Line, what: str) -> f32 fails { BadRecording } {
+    let text = word(mut l, what)?
+    let x = std.num.parse_f32(text) ?? std.f32.NAN
+    if !x.is_finite() { fail wrong(l, "`$text` is not a number. Write $what") }
+    x
+}
+
+priv fn whole(mut l: Line, what: str) -> u64 fails { BadRecording } {
+    let text = word(mut l, what)?
+    std.num.parse_u64(text) ?? { fail wrong(l, "`$text` is not a whole number. Write $what") }
+}
+
+priv fn pair(mut l: Line) -> math.Vec2 fails { BadRecording } { math.Vec2.new(number(mut l, "X and Y")?, number(mut l, "X and Y")?) }
+
+priv fn button(mut l: Line) -> Button fails { BadRecording } {
+    let name = word(mut l, "a button such as `W`, `Space`, `MouseLeft` or `PadSouth`")?
+    std.json.decode<Button>(std.json.encode(name)) catch { _ => fail wrong(l, "there is no button `$name`. Names are those of `sack.Button`, such as `W`, `Space`, `MouseLeft` or `PadSouth`") }
+}
+
+/// Reads a recording. The bytes of its files are not in it: whoever runs it takes them from the asset
+/// folder.
+pub fn Recording.parse(text: str) -> Recording fails { BadRecording } {
+    let out = Recording {}
+    let f = FrameIn {}
+    let waits = false
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != FIRST_LINE {
+        fail BadRecording { line: 1, why: "the first line must be `$FIRST_LINE`" }
+    }
+    for i in 1..lines.len() {
+        let l = cut_words(i + 1, lines[i])?
+        if l.words.is_empty() || l.words[0].starts_with("#") { continue }
+        let verb = word(mut l, "a command")?
+        // Whether the line is part of the next frame.
+        let event = true
+        match verb {
+            "seed" => { out.seed = whole(mut l, "a seed")?; event = false }
+            "save" => { out.saves.push(SaveEntry { key: word(mut l, "a key and a value")?, text: word(mut l, "a value")? }); event = false }
+            "world" => { out.shape = whole(mut l, "the number that `sack.world_shape` gives")?; event = false }
+            "skip" => { out.skip = whole(mut l, "how many frames only lead up to what it shows")?; event = false }
+            "files" => {
+                if word(mut l, "`recorded`")? != "recorded" { fail wrong(l, "write `files recorded` or leave the line out") }
+                out.own_files = true
+                event = false
+            }
+            "view" => {
+                f.view = pair(mut l)?
+                f.scale = if l.next < l.words.len() { number(mut l, "a scale")? } else { f.scale }
+                event = false
+            }
+            "resized" => { f.resized = .Some(pair(mut l)?) }
+            "down" => f.events.push(.Down(button(mut l)?))
+            "up" => f.events.push(.Up(button(mut l)?))
+            "tap" => {
+                let b = button(mut l)?
+                f.events.push(.Down(b))
+                f.events.push(.Up(b))
+            }
+            "pointer" => f.events.push(.Pointer(pair(mut l)?))
+            "travel" => f.events.push(.Travel(pair(mut l)?))
+            "typed" => f.events.push(.Typed(whole(mut l, "the number of a character")?.to_u32()))
+            "type" => { for c in word(mut l, "a quoted text")?.chars() { f.events.push(.Typed(c)) } }
+            "scroll" => f.events.push(.Scroll(number(mut l, "a distance")?))
+            "touch" => {
+                let name = word(mut l, "`began`, `moved` or `ended`")?
+                let phase: TouchPhase = match name {
+                    "began" => .Began
+                    "moved" => .Moved
+                    "ended" => .Ended
+                    _ => fail wrong(l, "`$name` is not `began`, `moved` or `ended`")
+                }
+                let finger = whole(mut l, "the number of a finger")?.to_u32()
+                f.events.push(.Touch { finger, phase, at: pair(mut l)? })
+            }
+            "stick" => {
+                let name = word(mut l, "`left` or `right`")?
+                if name != "left" && name != "right" { fail wrong(l, "`$name` is not `left` or `right`") }
+                f.events.push(.Stick { side: if name == "left" { .Left } else { .Right }, value: pair(mut l)? })
+            }
+            "focus" => {
+                let name = word(mut l, "`lost` or `gained`")?
+                if name != "lost" && name != "gained" { fail wrong(l, "`$name` is not `lost` or `gained`") }
+                f.events.push(if name == "lost" { .FocusLost } else { .FocusGained })
+            }
+            "pad" => {
+                let name = word(mut l, "`added` or `removed`")?
+                if name != "added" && name != "removed" { fail wrong(l, "`$name` is not `added` or `removed`") }
+                f.events.push(if name == "added" { .PadAdded } else { .PadRemoved })
+            }
+            "file" => {
+                let path = word(mut l, "a path")?
+                let baked = word(mut l, "the path of the baked form, or `\"\"`")?
+                out.stamps.push(Stamp {
+                    line: i + 1, frame: out.frames.len(), at: f.files.len(), path: path.clone()
+                    len: whole(mut l, "a size")?, hash: whole(mut l, "a checksum")?
+                })
+                f.files.push(File { path, baked })
+            }
+            "nofile" => f.files.push(File { path: word(mut l, "a path")?, baked: word(mut l, "`\"\"`")?, why: word(mut l, "the reason")? })
+            "close" => { f.closed = true }
+            "step" => {
+                let n = if l.next < l.words.len() { whole(mut l, "how many")? } else { 1 }
+                if n > MOST_STEPS { fail wrong(l, "$n steps are more than $MOST_STEPS. Split the recording") }
+                if n == 0 { fail wrong(l, "`step 0` runs nothing. Write how many steps to run") }
+                f.elapsed_ns = TICK_NS
+                next_frame(mut out, mut f)
+                for _ in 1..n { next_frame(mut out, mut f) }
+                event = false
+            }
+            "frame" => {
+                f.elapsed_ns = whole(mut l, "how many nanoseconds the frame takes")?
+                next_frame(mut out, mut f)
+                event = false
+            }
+            _ => fail wrong(l, "`$verb` is not a command. The commands are step, frame, down, up, tap, pointer, travel, type, scroll, touch, stick, focus, pad, view, resized, close, seed, save and skip")
+        }
+        if l.next < l.words.len() { fail wrong(l, "`${l.words[l.next]}` is one word too many") }
+        waits = if verb == "step" || verb == "frame" { false } else { waits || event }
+    }
+    if out.skip > out.frames.len() {
+        fail BadRecording { line: lines.len(), why: "`skip ${out.skip}` leaves nothing to show, because there are only ${out.frames.len()} frames" }
+    }
+    if waits { fail BadRecording { line: lines.len(), why: "the last events have no `step` after them, so they would never happen" } }
+    out
+}
+
+/// More than four hours.
+const MOST_STEPS: u64 = 1_000_000
+
+/// Puts the frame in the recording and starts the next one, which keeps the view.
+priv fn next_frame(mut r: Recording, mut f: FrameIn) {
+    let view = f.view
+    let scale = f.scale
+    r.frames.push(std.mem.replace(mut f, FrameIn { view, scale }))
+}
+
+/// The files that must be in the map given to `sack.replay` or `replay.open`, each once.
+pub fn Recording.files_needed(r: Recording) -> Vec<FileWant> {
+    let out: Vec<FileWant> = []
+    for s in r.stamps {
+        let file = r.frames[s.frame].files[s.at]
+        let want = FileWant { path: file.path.clone(), baked: file.baked.clone() }
+        if !out.contains(want) { out.push(want) }
+    }
+    out
+}
+
+/// Its frames, with the bytes of every file in place. A file that is gone or changed is refused,
+/// because the run would end differently.
+pub fn Recording.frames_with(r: Recording, files: Map<str, Vec<u8>>) -> Vec<FrameIn> fails { BadRecording } {
+    let out = r.frames.clone()
+    for s in r.stamps {
+        let was = out[s.frame].files[s.at]
+        let got = file_from(files, FileWant { path: was.path.clone(), baked: was.baked.clone() })
+        if !got.ok() { fail BadRecording { line: s.line, why: got.why.clone() } }
+        if got.bytes.len() != s.len || hash_of(got.bytes) != s.hash {
+            fail BadRecording { line: s.line, why: "`${s.path}` changed since this was recorded. Record again, or bring the old file back" }
+        }
+        out[s.frame].files[s.at].bytes = got.bytes
+    }
+    out
+}

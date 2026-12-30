@@ -1,0 +1,129 @@
+/// The harbour loads a model, music and sounds while it runs, so it shows whether files are part of a
+/// recorded run.
+namespace harbour
+
+/// A trip with a horn and turns. `each` sees the state after every frame.
+priv fn trip(files: Map<str, Vec<u8>>, each: (u64, str) -> ()) -> replay.Run<Harbour> {
+    let r = replay.record<Harbour>(seed: 5, files: files.clone())
+    for i in 0..300u64 {
+        match i {
+            5 => r.hold(.ArrowUp)
+            90 => r.tap(.H)
+            120 => r.hold(.ArrowLeft)
+            170 => r.release(.ArrowLeft)
+            _ => {}
+        }
+        if i % 3 == 0 { r.frame(9_000_000 + i * 31_013) } else { r.step(1) }
+        if i % 50 == 49 { each(i, r.dump()) }
+    }
+    r
+}
+
+@timeout(ms: 60000)
+test "a trip that loads files plays back to the same state, from the start and from the middle" {
+    let files = folder()
+    let states: Vec<str> = []
+    let r = trip(files) { _, s => states.push(s.clone()) }
+    assert r.world.hold.open && r.world.hold.store.problems().is_empty()
+
+    // Through the text, which holds the files by size and checksum.
+    let text = r.recording.text()
+    assert text.contains("file \"models/tug.glb\" ") && text.contains("file \"music/calm.flac\" ") && text.len() < 9000
+    let p: replay.Playback<Harbour> = replay.open(sack.Recording.parse(text)?, files)?
+    for i in 0..300u64 {
+        assert p.next().is_some()
+        if i % 50 == 49 { assert p.dump() == states[i / 50] }
+    }
+    assert p.dump() == r.dump()
+    // Back to the middle, forwards again, and to a moment before the files had come.
+    for k in [2u64, 5, 0, 3] {
+        p.seek_frame(k * 50 + 50)
+        assert p.dump() == states[k]
+    }
+    p.seek_frame(1)
+    assert !p.world.hold.open
+    p.seek_frame(300)
+    assert p.dump() == r.dump() && p.world.hold.open
+
+    // A part of the trip is a recording of its own, and the core runs it too.
+    let part = sack.Recording.parse(r.recording.cut(1.0, 3.0).text())?
+    let q: replay.Playback<Harbour> = replay.open(part, files)?
+    let all = sack.replay<Harbour>(part, files)?
+    q.seek_frame(part.frames.len())
+    assert q.dump() == all.dump() && part.skip > 50
+}
+
+@timeout(ms: 60000)
+test "a planted difference in the harbour is found: a key, a file that is missing, and one with other contents" {
+    let files = folder()
+    let r = trip(files) { _, _ => {} }
+    let a = r.recording.clone()
+    let b = a.clone()
+    b.frames[200].events.push(.Down(.ArrowRight))
+    let .Some(d) = replay.compare<Harbour>(a, b)? else { assert false; return }
+    let .Some(tug) = r.world.tug.first() else { assert false; return }
+    // Turning moves the tug in the same step, and its transform is the first of its components.
+    assert d.entity == .Some(tug.label()) && d.what == "Transform2" && d.field == "pos"
+    let p: replay.Playback<Harbour> = replay.open(a)?
+    p.seek_frame(201)
+    assert d.step == p.cx.time.tick
+
+    // The file of the horn does not come. The very step that loads it has one sound event less.
+    let at: u64 = 0
+    for i in 0..a.frames.len() { for f in a.frames[i].files { if f.path == "sfx/horn.wav" { at = i } } }
+    let gone = a.clone()
+    for f in mut gone.frames[at].files { if f.path == "sfx/horn.wav" { f = sack.File { path: f.path.clone(), baked: f.baked.clone(), why: "it is gone" } } }
+    let x: replay.Playback<Harbour> = replay.open(a)?
+    let y: replay.Playback<Harbour> = replay.open(gone)?
+    let .Some(d) = replay.side_by_side(mut x, mut y) else { assert false; return }
+    assert d.text() == "step 2: sound.events.events is 2 on the left and 1 on the right" && x.frame() == at + 1
+
+    // The horn has the sound of the bell. A dump holds no samples, so it shows once the horn has blown,
+    // because the bell rings longer.
+    let swapped = a.clone()
+    for f in mut swapped.frames[at].files { if f.path == "sfx/horn.wav" { f.bytes = files.get("sfx/bell.wav")? } }
+    let x: replay.Playback<Harbour> = replay.open(a)?
+    let y: replay.Playback<Harbour> = replay.open(swapped)?
+    let .Some(d) = replay.side_by_side(mut x, mut y) else { assert false; return }
+    assert d.text() == "step 187: sound.mixer.voices is 3 on the left and 4 on the right" && x.frame() > 90
+}
+
+/// Two runs of a build without optimization take a while on a busy computer, hence the time limit.
+@timeout(ms: 120000)
+test "a player who presses F9 keeps the last second, and the file ends like the run, in a window and out of it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("moment")?
+        defer dir.close()?
+        for sub in ["models", "art", "sfx", "music", "kept"] { std.sys.Fs.make_dir_all("${dir.path()}/$sub")? }
+        let made = folder()
+        for path in made.keys_view() { std.sys.Fs.write("${dir.path()}/$path", made.get(path)?)? }
+        // Something is there already, and must stay.
+        std.sys.write_text("${dir.path()}/kept/moment-4.txt", "mine")?
+        // The button comes in the last frame, so the run and the moment end in the same state.
+        let script: Vec<platform.Scripted> = [
+            platform.Scripted { frame: 5, event: .Down(.ArrowUp) }
+            platform.Scripted { frame: 30, event: .Down(.H) }
+            platform.Scripted { frame: 99, event: .Down(.F9) }
+        ]
+        let first = platform.DesktopOptions {
+            assets: dir.path(), hidden: true, real_time: true, frames: 100, seed: 11, script
+            keep: .Some(platform.Keep { seconds: 0.5, folder: "${dir.path()}/kept" }), dump: "${dir.path()}/first.json"
+        }
+        provide { platform.Native, platform.Desktop(first) } { sack.run<Harbour>()? }
+        let state = std.sys.Fs.read_text("${dir.path()}/first.json")?
+
+        assert std.sys.Fs.read_text("${dir.path()}/kept/moment-4.txt")? == "mine"
+        let r = sack.Recording.parse(std.sys.Fs.read_text("${dir.path()}/kept/moment-5.txt")?)?
+        // All of the run is in it, because it starts from its seed. About the last second is shown.
+        assert r.frames.len() == 100 && r.skip > 0 && r.seed == 11
+        let p: replay.Playback<Harbour> = replay.open(r, made)?
+        assert p.frame() == r.skip && p.len() == 100 - r.skip
+        while p.next().is_some() {}
+        assert "${p.dump()}\n" == state
+
+        let again = platform.DesktopOptions { assets: dir.path(), hidden: true, replay: "${dir.path()}/kept/moment-5.txt", dump: "${dir.path()}/again.json", png: "${dir.path()}/last.png" }
+        provide { platform.Native, platform.Desktop(again) } { sack.run<Harbour>()? }
+        assert std.sys.Fs.read_text("${dir.path()}/again.json")? == state
+        assert std.sys.Fs.read("${dir.path()}/last.png")?.len() > 1000
+    }
+}

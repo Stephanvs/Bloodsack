@@ -12,6 +12,12 @@ pub struct Devices {
     priv l2: bool = false
     priv r2: bool = false
     priv shifts: u32 = 0
+    /// Text input is on, so Backspace also counts as typed, and repeats.
+    priv typing: bool = false
+    /// The cursor is captured, so only the mouse's movement counts.
+    priv captured: bool = false
+    /// SDL's ids of the fingers on the screen, plus 1. A finger's place here is its number.
+    priv fingers: [u64; 10] = [0; 10]
 }
 
 /// Nothing held and every stick at rest.
@@ -37,7 +43,10 @@ const TRIGGER_OFF: f32 = 0.4
 pub fn Platform.pump(_p: Platform, mut devices: Devices) -> Pumped needs { Sdl } {
     let out = Pumped {}
     let e = RawEvent {}
-    while Sdl.poll_event(mut e) { translate(mut devices, e, mut out) }
+    while Sdl.poll_event(mut e) {
+        if e.kind == 0x303 { read_text(Address { raw: e.words[2].to_u64() | (e.words[3].to_u64() << 32) }, mut out) }
+        translate(mut devices, e, mut out)
+    }
     for id in out.pads_added { let _ = Sdl.open_gamepad(id) }
     for id in out.pads_removed {
         if Sdl.gamepad_from_id(id) is .Some(pad) { Sdl.close_gamepad(pad) }
@@ -51,6 +60,17 @@ pub fn Platform.rumble(_p: Platform, pad: u32, low: f32, high: f32, ms: u32) -> 
     Sdl.rumble(raw, motor(low), motor(high), ms)
 }
 
+/// The typed text of an event. SDL owns it until the next poll.
+priv fn read_text(at: Address, mut out: Pumped) needs { Sdl } {
+    if at.raw == 0 { return }
+    let bytes: Vec<u8> = Vec.filled(std.num.min(Sdl.text_length(at).to_u64(), 4096), 0)
+    if bytes.is_empty() { return }
+    let count = bytes.len()
+    let _ = Sdl.get_bytes(mut bytes[0..count], at, std.ffi.CSize.from_u64(count))
+    let text = std.text.from_utf8(bytes) ?? ""
+    for c in text.chars() { if c >= 32 && c != 127 { out.events.push(.Typed(c)) } }
+}
+
 priv fn motor(share: f32) -> u16 { (std.num.clamp(share, 0.0, 1.0) * 65535.0).to_u32().to_u16() }
 
 /// Adds what one SDL event means to `out`.
@@ -59,13 +79,19 @@ priv fn translate(mut d: Devices, e: RawEvent, mut out: Pumped) {
     match e.kind {
         0x100 | 0x210 => { out.closed = true }
         0x206 | 0x207 => { out.resized = true }
+        0x20E => out.events.push(.FocusGained)
         0x20F => out.events.push(.FocusLost)
         0x300 | 0x301 => {
+            if d.typing && w[2] == 42 && e.kind == 0x300 { out.events.push(.Typed(8)) }
             // Byte 1 of word 5 says that the key only repeats.
             if (w[5] >> 8) & 0xFF != 0 { return }
             key_event(mut d, w[2], e.kind == 0x300, mut out)
         }
-        0x400 => out.events.push(.Pointer(math.Vec2.new(std.f32.from_bits(w[3]), std.f32.from_bits(w[4]))))
+        0x400 => {
+            let i = if d.captured { 5u64 } else { 3u64 }
+            let at = math.Vec2.new(std.f32.from_bits(w[i]), std.f32.from_bits(w[i + 1]))
+            out.events.push(if d.captured { .Travel(at) } else { .Pointer(at) })
+        }
         0x401 | 0x402 => {
             let button: sack.Button = match w[2] & 0xFF {
                 1 => .MouseLeft
@@ -82,14 +108,37 @@ priv fn translate(mut d: Devices, e: RawEvent, mut out: Pumped) {
                 out.events.push(if e.kind == 0x651 { .Down(button) } else { .Up(button) })
             }
         }
-        0x653 => out.pads_added.push(w[0])
+        0x653 => {
+            out.pads_added.push(w[0])
+            out.events.push(.PadAdded)
+        }
         0x654 => {
             out.pads_removed.push(w[0])
-            d = Devices { shifts: d.shifts }
-            out.events.push(.FocusLost)
+            d = Devices { left: math.Vec2.ZERO, right: math.Vec2.ZERO, l2: false, r2: false, ..d }
+            out.events.push(.PadRemoved)
         }
+        0x700 | 0x701 | 0x702 | 0x703 => finger_event(mut d, e, mut out)
         _ => {}
     }
+}
+
+/// A finger. Its place counts from 0 to 1 across the window until `in_pixels` scales it.
+priv fn finger_event(mut d: Devices, e: RawEvent, mut out: Pumped) {
+    let w = e.words
+    let id = (w[2].to_u64() | ((w[3].to_u64() & 0x7FFF_FFFF) << 32)) + 1
+    let place: Option<u64> = .None
+    for i in 0..10 { if d.fingers[i] == id { place = .Some(i) } }
+    if place is .None && e.kind == 0x700 {
+        for i in 0..10 { if place is .None && d.fingers[i] == 0 { place = .Some(i) } }
+    }
+    let .Some(i) = place else { return }
+    let phase: sack.TouchPhase = match e.kind {
+        0x700 => .Began
+        0x702 => .Moved
+        _ => .Ended
+    }
+    d.fingers[i] = if phase == sack.TouchPhase.Ended { 0 } else { id }
+    out.events.push(.Touch { finger: i.to_u32(), phase, at: math.Vec2.new(std.f32.from_bits(w[4]), std.f32.from_bits(w[5])) })
 }
 
 /// The left and the right key of a pair are one button, held while either is down.
