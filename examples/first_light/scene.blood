@@ -1,0 +1,232 @@
+/// The picture: a textured cube that turns above a floor, a ring of sparks and a line of text.
+namespace first_light
+
+/// Samples per pixel while drawing. They are averaged into the finished picture.
+const SAMPLES: u32 = 4
+const SPARKS: u32 = 6000
+const TEXTURE: u32 = 256
+/// What is behind everything, as linear light.
+const BACKGROUND: [f32; 4] = [0.006, 0.007, 0.013, 1.0]
+
+/// Everything the picture needs on the GPU.
+pub struct Scene {
+    /// The finished picture. Copy it to a window or read it back.
+    pub picture: platform.Texture
+    priv color: platform.Texture
+    priv depth: platform.Texture
+    priv solid: platform.Pipeline
+    priv glow: platform.Pipeline
+    priv place: platform.ComputePipeline
+    priv vertices: platform.Buffer
+    priv panel: platform.Texture
+    priv floor: platform.Texture
+    priv sampler: platform.Sampler
+    priv sparks: platform.Buffer
+    priv args: platform.Buffer
+    priv staging: platform.Staging
+    pub flat: platform.Flat
+}
+
+/// What the player changes.
+@derive(Copy)
+pub struct Pose {
+    /// Seconds since the start.
+    pub time: f32 = 0.0
+    /// Extra turns from the stick or the arrow keys, in radians.
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+}
+
+/// Builds everything for a picture of `width` by `height`. `anisotropy` sharpens the floor at flat
+/// angles. Drivers do that differently per backend, so pictures to compare use 1, which is off.
+pub fn Scene.open(mut gpu: platform.Gpu, width: u32, height: u32, anisotropy: f32 = 8.0) -> Scene needs { platform.Native } fails { platform.Error } {
+    let target = platform.TextureUse { target: true }
+    let format = platform.Format.Rgba8Srgb
+    let picture = gpu.texture(platform.TextureSpec { width, height, format, uses: platform.TextureUse { sampled: true, target: true } })?
+    let color = gpu.texture(platform.TextureSpec { width, height, format, uses: target, samples: SAMPLES })?
+    let depth = gpu.texture(platform.TextureSpec { width, height, format: .Depth32, uses: target, samples: SAMPLES })?
+
+    let solid = gpu.pipeline(platform.GraphicsSpec {
+        vertex: solid_vs(), fragment: solid_fs()
+        slots: [platform.VertexSlot { attributes: [.F32x3, .F32x3, .F32x2] }]
+        outputs: [platform.Output { format }]
+        depth: .Some(platform.DepthTest {})
+        cull: .Back
+        samples: SAMPLES
+    })?
+    let glow = gpu.pipeline(platform.GraphicsSpec {
+        vertex: sparks_vs(), fragment: sparks_fs()
+        slots: [platform.VertexSlot { attributes: [.F32x4, .F32x4], per_instance: true }]
+        outputs: [platform.Output { format, blend: .Add }]
+        depth: .Some(platform.DepthTest { write: false })
+        samples: SAMPLES
+    })?
+    let place = gpu.compute(sparks_cs())?
+
+    let numbers = mesh()
+    let vertices = gpu.buffer((numbers.len() * 4).to_u32(), vertex: true)?
+    let mipped = platform.TextureSpec { width: TEXTURE, height: TEXTURE, format, uses: platform.TextureUse { sampled: true, target: true }, mips: 9 }
+    let panel = gpu.texture(mipped)?
+    let floor = gpu.texture(mipped)?
+    let staging = gpu.staging(1 << 20)?
+    let c = gpu.commands()?
+    staging.f32s(gpu, vertices, 0, numbers)
+    staging.image(gpu, panel, paint { x, y => panel_color(x, y) })
+    staging.image(gpu, floor, paint { x, y => floor_color(x, y) })
+    staging.flush(gpu, mut c)
+    c.make_mips(panel)
+    c.make_mips(floor)
+    c.submit()?
+
+    Scene {
+        picture, color, depth, solid, glow, place, vertices, panel, floor
+        sampler: gpu.sampler(repeat: true, anisotropy: anisotropy)?
+        sparks: gpu.buffer(SPARKS * 32, vertex: true, compute_write: true)?
+        args: gpu.buffer(16, indirect: true, compute_write: true)?
+        staging
+        flat: platform.Flat.open(mut gpu, format)?
+    }
+}
+
+/// Releases what the GPU does not own.
+pub fn Scene.close(move s: Scene, gpu: platform.Gpu) needs { platform.Native } {
+    let Scene { staging, flat, .. } = move s
+    gpu.release_staging(move staging)
+    flat.close(gpu)
+}
+
+/// Records one whole frame into `picture`.
+pub fn Scene.draw(mut s: Scene, mut gpu: platform.Gpu, mut c: platform.Commands, pose: Pose, line: str) needs { platform.Native } fails { platform.Error } {
+    let width = s.picture.width.to_f32()
+    let height = s.picture.height.to_f32()
+    let eye = math.Vec3.new(0.0, 1.7, 4.4)
+    let center = math.Vec3.new(0.0, -0.1, 0.0)
+    let to_clip = math.Mat4.perspective_rh_zo(0.72, width / height, 0.1, 50.0).mul(math.Mat4.look_at_rh(eye, center, math.Vec3.Y))
+
+    c.group("sparks")
+    // The compute pass counts up from no instances of a six-vertex square.
+    s.staging.u32s(gpu, s.args, 0, [6, 0, 0, 0])
+    s.staging.flush(gpu, mut c)
+    c.compute_uniform(0, [SPARKS, pose.time.to_bits(), 0, 0])
+    let compute = c.compute([], [s.sparks, s.args])
+    compute.bind(s.place)
+    compute.dispatch((SPARKS + 63) / 64)
+    compute.end()
+    c.end_group()
+
+    let pass = c.render(
+        [platform.ColorTarget { texture: s.color, clear: .Some(BACKGROUND), resolve: .Some(s.picture), fresh: true }],
+        .Some(platform.DepthTarget { texture: s.depth, fresh: true }),
+    )
+    pass.bind(s.solid)
+    pass.vertices([s.vertices])
+    let sun = math.Vec3.new(-0.45, -0.8, -0.5).normalize_or_zero()
+    c.fragment_uniform(0, [sun.x, sun.y, sun.z, 0.0, 1.5, 1.35, 1.1, 0.0, BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], 0.0])
+
+    let turn = math.Mat4.from_rotation_y(pose.time * 0.7 + pose.yaw).mul(math.Mat4.from_rotation_x(pose.time * 0.45 + 0.4 + pose.pitch))
+    object(mut c, to_clip, turn)
+    pass.textures([platform.Sampled { texture: s.panel, sampler: s.sampler }])
+    pass.draw(36)
+
+    object(mut c, to_clip, math.Mat4.from_translation(math.Vec3.new(0.0, -1.0, 0.0)))
+    pass.textures([platform.Sampled { texture: s.floor, sampler: s.sampler }])
+    pass.draw(6, first_vertex: 36)
+
+    // The sparks face the eye. Their number is whatever the compute pass counted.
+    let forward = center.sub(eye).normalize_or_zero()
+    let right = forward.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(forward)
+    let numbers: Vec<f32> = []
+    for x in platform.matrix(to_clip) { numbers.push(x) }
+    for x in [right.x, right.y, right.z, 0.0, up.x, up.y, up.z, 0.0] { numbers.push(x) }
+    c.vertex_uniform(0, numbers)
+    pass.bind(s.glow)
+    pass.vertices([s.sparks])
+    pass.draw_indirect(s.args, 1)
+    pass.end()
+
+    let size = height * 0.075
+    let text_width = s.flat.font.measure(line, size)
+    let at = math.Vec2.new((width - text_width) * 0.5, height * 0.875)
+    s.flat.begin(width, height)
+    s.flat.block(math.Vec2.new(width * 0.5, at.y + size * 0.42), math.Vec2.new(text_width * 0.5 + size * 0.7, size * 0.68), 0.0, size * 0.68, sack.Color { r: 0.02, g: 0.03, b: 0.06, a: 0.72 })
+    s.flat.text(line, at, size, sack.Color.rgb(1.0, 0.86, 0.62))
+    s.flat.upload(mut gpu, mut c)?
+    let over = c.render([platform.ColorTarget { texture: s.picture }])
+    s.flat.draw(mut c, mut over)
+    over.end()
+}
+
+/// The sparks that the last frame kept.
+pub fn Scene.sparks_drawn(s: Scene, gpu: platform.Gpu) -> u32 needs { platform.Native } fails { platform.Error } { gpu.read_u32(s.args, 1, 1)?[0] }
+
+/// The finished picture as an image.
+pub fn Scene.snapshot(s: Scene, gpu: platform.Gpu) -> image.Image needs { platform.Native } fails { platform.Error } {
+    image.Image { w: s.picture.width, h: s.picture.height, pixels: gpu.read_texture(s.picture)? }
+}
+
+priv fn object(mut c: platform.Commands, to_clip: math.Mat4, to_world: math.Mat4) needs { platform.Native } {
+    let numbers: Vec<f32> = []
+    for x in platform.matrix(to_clip.mul(to_world)) { numbers.push(x) }
+    for x in platform.matrix(to_world) { numbers.push(x) }
+    c.vertex_uniform(0, numbers)
+}
+
+/// A cube with sides of 1.3, then the floor: position, normal and texture place for each corner.
+/// Triangles run anticlockwise when seen from outside.
+pub fn mesh() -> Vec<f32> {
+    let out: Vec<f32> = []
+    let normals = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
+    for n in normals {
+        let up = if n.y != 0.0 { math.Vec3.Z.scale(-n.y) } else { math.Vec3.Y }
+        square(mut out, n.scale(0.65), up.cross(n).scale(0.65), up.scale(0.65), n, 1.0)
+    }
+    square(mut out, math.Vec3.ZERO, math.Vec3.X.scale(7.0), math.Vec3.NEG_Z.scale(7.0), math.Vec3.Y, 7.0)
+    out
+}
+
+priv fn square(mut out: Vec<f32>, middle: math.Vec3, right: math.Vec3, up: math.Vec3, n: math.Vec3, repeat: f32) {
+    let corners: [(f32, f32); 6] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    for corner in corners {
+        let (x, y) = corner
+        let p = middle.add(right.scale(x)).add(up.scale(y))
+        for v in [p.x, p.y, p.z, n.x, n.y, n.z, (x * 0.5 + 0.5) * repeat, (0.5 - y * 0.5) * repeat] { out.push(v) }
+    }
+}
+
+/// Fills a texture by asking for a colour at every texel, with `x` and `y` from 0 to 1.
+priv fn paint(color: (f32, f32) -> sack.Color) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(TEXTURE.to_u64() * TEXTURE.to_u64() * 4)
+    for y in 0..TEXTURE {
+        for x in 0..TEXTURE {
+            let c = color((x.to_f32() + 0.5) / TEXTURE.to_f32(), (y.to_f32() + 0.5) / TEXTURE.to_f32())
+            for v in [c.r, c.g, c.b, 1.0] { out.push((std.num.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+        }
+    }
+    out
+}
+
+/// A dark panel with a bright frame and a letter in the middle.
+priv fn panel_color(x: f32, y: f32) -> sack.Color {
+    let edge = std.num.max((x - 0.5).abs(), (y - 0.5).abs())
+    let frame = smooth(0.012, (edge - 0.43).abs() - 0.018)
+    // The letter is 24 units high in a face 52 units high.
+    let letter = smooth(0.4, platform.stroke_distance('B', math.Vec2.new((x - 0.5) * 52.0 + 8.0, (0.5 - y) * 52.0 + 12.0)) - 2.4)
+    let base = 0.2 + 0.06 * (1.0 - edge * 2.0)
+    let on = std.num.max(frame, letter)
+    mix(sack.Color.rgb(base, base * 1.15, base * 1.6), sack.Color.rgb(1.0, 0.62, 0.22), on)
+}
+
+/// Grey tiles with thin lines between them.
+priv fn floor_color(x: f32, y: f32) -> sack.Color {
+    let edge = std.num.max((x - 0.5).abs(), (y - 0.5).abs())
+    let line = smooth(0.006, 0.488 - edge)
+    mix(sack.Color.rgb(0.3, 0.32, 0.38), sack.Color.rgb(0.52, 0.56, 0.68), line)
+}
+
+/// 1 inside, 0 outside, and a ramp of `width` between.
+priv fn smooth(width: f32, distance: f32) -> f32 { std.num.clamp(0.5 - distance / width, 0.0, 1.0) }
+
+priv fn mix(a: sack.Color, b: sack.Color, t: f32) -> sack.Color {
+    sack.Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: 1.0 }
+}

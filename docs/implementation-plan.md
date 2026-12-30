@@ -13,19 +13,19 @@ This plan lists every feature area of the engine, what exists in each, what gets
 
 ## Where the engine stands
 
-Everything below runs headless today. Nothing opens a window yet.
+Everything below runs headless today. 2D games also run in a window on Windows.
 
 | # | Feature area | Exists today | Missing |
 |---|---|---|---|
 | 1 | Game structure | Entities, components in stores, systems as plain functions, entity types with spawn queues, one world struct per game, modules, events, game states | Parent and child links |
 | 2 | Frame loop | `advance`, one function with no outside access. Fixed steps, then update, then draw | A real clock behind it |
-| 3 | Platform host | The `sack.Host` service with a stub that fails | A window, a display loop, any real backend |
-| 4 | Input | Keyboard, pointer and gamepad as polled state, scriptable in tests | Events from a real device, action mapping, rumble |
-| 5 | GPU | Nothing | The engine's GPU contract, a backend, a simulator for tests |
-| 6 | Shaders | Nothing | A Slang build step, per-backend output |
-| 7 | 2D rendering | A per-frame picture of sprites, shapes and text entries | A renderer that draws it |
+| 3 | Platform host | `engine/platform` for Windows, with a window and a host that runs a 2D game | Files, sound from `engine/sound`, frame pacing, packaging, other systems |
+| 4 | Input | Keyboard, pointer and gamepad as polled state, scriptable in tests, with events from SDL | Action mapping, rumble, a test with a real gamepad |
+| 5 | GPU | Buffers, textures, pipelines, compute and indirect draws on Direct3D 12 and Vulkan, in `engine/platform` | The engine's own GPU contract, a simulator for tests |
+| 6 | Shaders | `tools/shaders` compiles Slang for Direct3D 12 and Vulkan | Metal |
+| 7 | 2D rendering | A simple renderer for sprites, shapes and text | Batching by atlas, blending modes, effects |
 | 8 | 3D rendering | Mesh, light and camera components, and 3D entries in the picture without materials | Materials, a renderer, a glTF loader |
-| 9 | Text | Text entries in the picture | Glyphs, layout |
+| 9 | Text | One built-in stroke font that stays sharp at any size | Other fonts, layout |
 | 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
 | 11 | Assets | `engine/assets`. glTF 2.0, PNG, JPEG, WebP, WAV, FLAC and sprite sheets, typed handles, a loading budget, reload, a baked format | The engine passing file requests to the host, compressed textures, OGG |
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones, adaptive music, WAV and FLAC | A device to play it on, OGG, songs that stream |
@@ -93,7 +93,7 @@ Two risks sit outside any experiment. Blood promises no stable language before 1
 
 **Proof.** Every test passes. Seven must-fail cases are refused. Swarm's design output does not change.
 
-### Milestone 1. The first platform program (next)
+### Milestone 1. The first platform program (done, except for a test with real speakers and a real gamepad)
 
 **Goal.** One small program on Windows that touches every device the engine needs. It answers the first question above.
 

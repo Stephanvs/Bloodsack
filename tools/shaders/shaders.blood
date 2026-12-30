@@ -1,0 +1,353 @@
+/// The shader build step. For each package with a `shaders/` folder it compiles every entry point of
+/// every `.slang` file with slangc, once to DXIL and once to SPIR-V, and writes `shaders.blood`
+/// beside the package's source. Entry points of files named `*_tests.slang` go to
+/// `shaders_tests.blood`.
+///
+/// The compiled bytes live in Blood source because Blood cannot embed a file, and a package fetched
+/// from outside does not know where its files are.
+namespace shaders
+
+/// A step that went wrong, in words for the person who ran the tool.
+@derive(Show)
+pub struct Failed { pub why: str }
+
+/// An entry point found in a source file.
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str
+    /// `vertex`, `fragment` or `compute`.
+    pub stage: str
+}
+
+/// The resources of one entry point, as SDL counts them.
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    pub samplers: u32 = 0
+    pub textures: u32 = 0
+    pub buffers: u32 = 0
+    pub write_textures: u32 = 0
+    pub write_buffers: u32 = 0
+    pub uniforms: u32 = 0
+}
+
+const GROUPS: [str; 3] = ["engine", "examples", "tools"]
+const HERE: str = "tools/shaders"
+
+/// From the workspace root, `blood run tools/shaders/shaders.blood` compiles every package whose
+/// shaders changed. Name folders after `--` to compile only those.
+///
+/// Run it as a file and not as `shaders.main`. Blood loads the whole workspace to run a member, and
+/// code that calls a new shader does not load before this tool has written that shader.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    try {
+        let folders = std.os.args()
+        if folders.is_empty() { folders = packages_with_shaders()? }
+        let slangc = find_slangc()?
+        let dxc = find_dxc()?
+        for f in folders { std.sys.Stdio.write_out(build(f, slangc, dxc)?)? }
+        0
+    } catch {
+        Failed { why } => {
+            std.sys.Stdio.eprintln("shaders: $why")
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("shaders: $path: $kind")
+            1
+        }
+    }
+}
+
+priv fn packages_with_shaders() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for group in GROUPS {
+        for e in std.sys.Fs.list(group)? {
+            let folder = "$group/${e.name}"
+            if folder != HERE && std.sys.Fs.exists("$folder/shaders")? { out.push(folder) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// `SLANGC` names a compiler. Otherwise the copy beside this tool is used.
+priv fn find_slangc() -> str needs { std.sys.Fs, std.sys.Env } fails { Failed, std.sys.IoError } {
+    if std.sys.Env.var("SLANGC") is .Some(path) { return path }
+    let here = "$HERE/slang/slangc.exe"
+    if std.sys.Fs.exists(here)? { return here }
+    fail Failed { why: "slangc is missing. $HERE/README.md says how to get it" }
+}
+
+/// slangc makes DXIL with Microsoft's `dxcompiler.dll`, which the Windows SDK installs. `DXC_DIR`
+/// names another folder. The newest SDK wins.
+priv fn find_dxc() -> str needs { std.sys.Fs, std.sys.Env } fails { Failed, std.sys.IoError } {
+    if std.sys.Env.var("DXC_DIR") is .Some(path) { return path }
+    let root = "C:/Program Files (x86)/Windows Kits/10/bin"
+    let best = ""
+    if std.sys.Fs.exists(root)? {
+        for e in std.sys.Fs.list(root)? {
+            if e.name.starts_with("10.0.") && e.name > best && std.sys.Fs.exists("$root/${e.name}/x64/dxcompiler.dll")? { best = e.name.clone() }
+        }
+    }
+    if best.is_empty() { fail Failed { why: "dxcompiler.dll is missing. Install the Windows SDK, or name its folder in DXC_DIR" } }
+    "$root/$best/x64"
+}
+
+/// One entry point on its way through slangc.
+priv struct Job {
+    entry: Entry
+    file: str
+    /// Where slangc writes, without an ending.
+    out: str
+}
+
+/// slangc runs at once. More would slow the rest of the computer down.
+const WIDTH: u64 = 4
+
+/// Compiles one package and says what it wrote.
+priv fn build(folder: str, slangc: str, dxc: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failed, std.sys.IoError } {
+    let space = folder[(last_slash(folder) + 1)..folder.len()].clone()
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list("$folder/shaders")? { if e.name.ends_with(".slang") { files.push(e.name.clone()) } }
+    files.sort()
+
+    let jobs: Vec<Job> = []
+    let inputs = std.bytes.Bytes.new()
+    inputs.push_bytes(std.sys.Fs.read("$HERE/shaders.blood")?)
+    inputs.push_bytes(std.sys.Fs.read("$HERE/include/sdl.slangh")?)
+    for file in files {
+        let path = "$folder/shaders/$file"
+        let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Failed { why: "$path is not UTF-8" }, _ => ? }
+        inputs.push_str(file)
+        inputs.push_str(text)
+        for entry in entries(text) {
+            let out = "$HERE/slang/out/$space.${entry.name}"
+            jobs.push(Job { entry: entry.clone(), file: file.clone(), out })
+        }
+    }
+    let stamp = "// Made from ${hex(std.hash.blake3(inputs))}"
+    let tested = jobs.any({ j => j.file.ends_with("_tests.slang") })
+    let shipped = jobs.any({ j => !j.file.ends_with("_tests.slang") })
+    if (!shipped || has_stamp("$folder/shaders.blood", stamp)?) && (!tested || has_stamp("$folder/shaders_tests.blood", stamp)?) {
+        return "$folder: up to date\n"
+    }
+
+    std.sys.Fs.make_dir_all("$HERE/slang/out")?
+    let commands: Vec<std.sys.Command> = []
+    for j in jobs { commands.push(command("$folder/shaders/${j.file}", j, slangc, dxc)) }
+    let results = std.sys.run_batch(commands, WIDTH)?
+    let plain = ""
+    let tests = ""
+    for i in 0..jobs.len() {
+        if !(results[i].status is .Code { code: 0 }) {
+            fail Failed { why: "slangc refused ${jobs[i].entry.name} in $folder/shaders/${jobs[i].file}\n${results[i].stderr}${results[i].stdout}" }
+        }
+        let made = "\n/// `${jobs[i].entry.name}` of `shaders/${jobs[i].file}`.\n${source(jobs[i])?}"
+        if jobs[i].file.ends_with("_tests.slang") { tests.push(made) } else { plain.push(made) }
+    }
+    save("$folder/shaders.blood", space, stamp, plain)?
+    save("$folder/shaders_tests.blood", space, stamp, tests)?
+    "$folder: ${jobs.len()} entry points, ${plain.len() + tests.len()} bytes of source\n"
+}
+
+/// Whether a generated file exists and came from these inputs.
+priv fn has_stamp(path: str, stamp: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => "", _ => ? }
+    text.contains(stamp)
+}
+
+priv fn save(path: str, space: str, stamp: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if body.is_empty() { return }
+    std.sys.write_text(path, "$stamp\n/// Compiled shaders. `blood run tools/shaders/shaders.blood` writes this file, so edit `shaders/` instead.\nnamespace $space\n$body")?
+}
+
+priv fn last_slash(s: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '/' || s.byte(i) == '\\' { at = i } }
+    at
+}
+
+/// The functions marked `[shader("...")]`, in order.
+pub fn entries(source: str) -> Vec<Entry> {
+    let mark = "[shader(\""
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let open = source.find_from(mark, at) ?? source.len()
+        if open == source.len() { break }
+        let from_ = open + mark.len()
+        let quote = source.find_from("\"", from_) ?? source.len()
+        let paren = opening_paren(source, quote)
+        let end = paren
+        while end > 0 && !is_word(source.byte(end - 1)) { end -= 1 }
+        let start = end
+        while start > 0 && is_word(source.byte(start - 1)) { start -= 1 }
+        out.push(Entry { name: source[start..end].clone(), stage: source[from_..quote].clone() })
+        at = paren
+    }
+    out
+}
+
+/// The parenthesis that opens the parameter list: the first one after `from_` outside `[...]`.
+priv fn opening_paren(s: str, from_: u64) -> u64 {
+    // `from_` is inside the brackets of the shader attribute itself.
+    let depth: u64 = 1
+    for i in from_..s.len() {
+        let c = s.byte(i)
+        if c == '[' { depth += 1 }
+        if c == ']' && depth > 0 { depth -= 1 }
+        if c == '(' && depth == 0 { return i }
+    }
+    s.len()
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// One run of slangc that writes DXIL, SPIR-V and the reflection.
+priv fn command(path: str, j: Job, slangc: str, dxc: str) -> std.sys.Command {
+    let cmd = std.sys.command(slangc)
+    let words: Vec<str> = [
+        path.clone(), "-I", "$HERE/include", "-matrix-layout-column-major", "-O2", "-warnings-as-errors", "all"
+        "-target", "spirv", "-profile", "spirv_1_3", "-target", "dxil", "-profile", "sm_6_0", "-dxc-path", dxc.clone()
+        "-reflection-json", "${j.out}.json"
+        "-entry", j.entry.name.clone(), "-stage", j.entry.stage.clone(), "-o", "${j.out}.spv", "-o", "${j.out}.dxil"
+    ]
+    for w in words { std.sys.arg(mut cmd, w) }
+    cmd
+}
+
+/// The Blood function that holds what slangc wrote.
+priv fn source(j: Job) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let json = std.sys.Fs.read_text("${j.out}.json") catch { std.Malformed { .. } => "", _ => ? }
+    let facts = std.json.Value.parse(json) catch { _ => fail Failed { why: "slangc wrote no reflection for ${j.entry.name}" } }
+    let c = count(facts, j.entry)?
+    let t = threads(facts)
+    let spirv = std.sys.Fs.read("${j.out}.spv")?
+    if j.entry.stage == "fragment" && does_nothing(spirv) {
+        fail Failed { why: "${j.entry.name} is an empty fragment shader, and some Vulkan drivers crash on one. Use platform.depth_fs()" }
+    }
+    let stage = match j.entry.stage { "vertex" => "Vertex", "fragment" => "Fragment", _ => "Compute" }
+    let s = "pub fn ${j.entry.name}() -> platform.Shader {\n    platform.Shader {\n        name: \"${j.entry.name}\", stage: .$stage\n"
+    s.push("        samplers: ${c.samplers}, textures: ${c.textures}, buffers: ${c.buffers}\n")
+    s.push("        write_textures: ${c.write_textures}, write_buffers: ${c.write_buffers}, uniforms: ${c.uniforms}\n")
+    s.push("        threads: [${t[0]}, ${t[1]}, ${t[2]}]\n")
+    s.push("        dxil: ${literal(std.sys.Fs.read("${j.out}.dxil")?)}\n")
+    s.push("        spirv: ${literal(spirv)}\n    }\n}\n")
+    s
+}
+
+/// Whether a SPIR-V module has no instruction in any function except the ones that open and close it.
+pub fn does_nothing(spirv: [u8]) -> bool {
+    let r = std.bytes.Reader.new(spirv)
+    // Five words of header come first.
+    if r.skip(20) is .None { return false }
+    let inside = false
+    while r.u32_le() is .Some(head) {
+        let op = head & 0xFFFF
+        if op == 54 { inside = true }
+        // OpFunction, OpFunctionParameter, OpFunctionEnd, OpLabel and OpReturn.
+        if inside && !(op == 54 || op == 55 || op == 56 || op == 248 || op == 253) { return false }
+        let more = std.num.max(head >> 16, 1) - 1
+        if r.skip(more.to_u64() * 4) is .None { return false }
+    }
+    inside
+}
+
+/// Bytes as hex digits.
+priv fn hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in data {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out
+}
+
+/// Counts the resources in the register spaces of the entry's stage, and refuses an order SDL would
+/// read wrongly.
+pub fn count(facts: std.json.Value, entry: Entry) -> Counts fails { Failed } {
+    let (read_space, uniform_space): (u64, u64) = match entry.stage {
+        "vertex" => (0, 1)
+        "fragment" => (2, 3)
+        _ => (0, 2)
+    }
+    let compute = entry.stage == "compute"
+    let c = Counts {}
+    // Slot numbers by kind, to check that they count up without gaps.
+    let read: Vec<(u64, u64, str)> = []
+    let write: Vec<(u64, u64, str)> = []
+    let uniform: Vec<(u64, u64, str)> = []
+    let .Some(all) = facts.get_view("parameters") else { return c }
+    for i in 0..all.len() {
+        let .Some(p) = all.at_view(i) else { continue }
+        let name = text(p, "name")
+        let .Some(binding) = p.get_view("binding") else { continue }
+        let .Some(kind) = p.get_view("type") else { continue }
+        let space = number(binding, "space")
+        let slot = number(binding, "index")
+        let shape = text(kind, "baseShape")
+        let texture = shape.starts_with("texture")
+        let sampled = kind.get_view("combined") is .Some(_)
+        if text(kind, "kind") == "constantBuffer" {
+            if space == uniform_space {
+                c.uniforms += 1
+                uniform.push((slot, 0, name))
+            }
+        } else if compute && space == 1 {
+            if texture { c.write_textures += 1 } else { c.write_buffers += 1 }
+            write.push((slot, if texture { 0 } else { 1 }, name))
+        } else if space == read_space {
+            if sampled { c.samplers += 1 } else if texture { c.textures += 1 } else { c.buffers += 1 }
+            read.push((slot, if sampled { 0 } else if texture { 1 } else { 2 }, name))
+        }
+    }
+    check_order(entry.name, mut read)?
+    check_order(entry.name, mut write)?
+    check_order(entry.name, mut uniform)?
+    c
+}
+
+/// Slots must be 0, 1, 2 and so on, with kinds in rising order.
+priv fn check_order(entry: str, mut slots: Vec<(u64, u64, str)>) fails { Failed } {
+    slots.sort_by { a, b => a.0.cmp(b.0) }
+    let kind: u64 = 0
+    for i in 0..slots.len() {
+        if slots[i].0 != i { fail Failed { why: "$entry: `${slots[i].2}` is in slot ${slots[i].0}, and slot $i is empty" } }
+        if slots[i].1 < kind {
+            fail Failed { why: "$entry: `${slots[i].2}` comes too late. SDL wants sampled textures, then storage textures, then buffers" }
+        }
+        kind = slots[i].1
+    }
+}
+
+priv fn threads(facts: std.json.Value) -> [u64; 3] {
+    let out: [u64; 3] = [1, 1, 1]
+    if facts.get_view("entryPoints") is .Some(all) && all.at_view(0) is .Some(e) && e.get_view("threadGroupSize") is .Some(size) {
+        for i in 0..3 { if size.at_view(i) is .Some(n) { out[i] = n.as_u64() ?? 1 } }
+    }
+    out
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+priv fn number(v: std.json.Value, key: str) -> u64 {
+    if v.get_view(key) is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+}
+
+/// Bytes as a Blood byte literal.
+pub fn literal(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(data.len() * 4 + 3)
+    out.push_str("b\"")
+    for b in data {
+        out.push_str("\\x")
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}

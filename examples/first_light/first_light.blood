@@ -1,0 +1,262 @@
+/// First light: a window, a GPU, a gamepad and a sound device, all from Blood through SDL3.
+///
+/// ```
+/// blood run first_light.main -- --frames 300
+/// blood run first_light.main -- --offscreen --frames 41 --png first_light.png
+/// blood run first_light.main -- --offscreen --frames 41 --size 480x270 --anisotropy 1 --against examples/first_light/golden/frame_40.png
+/// ```
+///
+/// The left stick or the arrow keys turn the cube. Space or the south button of a pad plays a tone.
+/// Escape closes the window.
+namespace first_light
+
+/// What the command line asks for.
+pub struct Options {
+    pub frames: u64 = 300
+    pub width: u32 = 960
+    pub height: u32 = 540
+    /// Never shows a window. Time then runs at exactly 60 frames a second.
+    pub offscreen: bool = false
+    /// Where to save the last frame.
+    pub png: str = ""
+    /// A stored picture to compare the last frame with.
+    pub against: str = ""
+    pub backend: platform.Backend = platform.Backend.Any
+    /// Turns the validation layer on. The program fails when it has anything to say.
+    pub debug: bool = false
+    /// The sharpness of textures at flat angles, 1 to 16.
+    pub anisotropy: f32 = 8.0
+    /// Plays the tone once at the start.
+    pub tone: bool = false
+}
+
+/// A run that could not finish.
+@derive(Show)
+pub enum Failed {
+    Usage { why: str }
+    Platform { what: str, why: str }
+    File { why: str }
+    /// The validation layer found mistakes.
+    Complaints { count: u64, first: str }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { platform.Native } {
+        try {
+            let how = read_options(std.os.args())?
+            let line = run(how)?
+            std.sys.Stdio.write_out(line)?
+            0
+        } catch {
+            Failed.Usage { why } => complain("$why\nusage: --frames N --size WxH --offscreen --png PATH --against PATH --backend direct3d12|vulkan --anisotropy N --debug --tone")
+            Failed.Platform { what, why } => complain("could not $what: $why")
+            Failed.File { why } => complain(why)
+            Failed.Complaints { count, first } => complain("the GPU reported $count problems, first: $first")
+            std.sys.IoError { path, kind } => complain("could not write the result: $path $kind")
+        }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("first_light: $why")
+    1
+}
+
+/// Reads the arguments. Every program here ends by itself, so `frames` always has a value.
+pub fn read_options(args: Vec<str>) -> Options fails { Failed } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        match word {
+            "--offscreen" => { o.offscreen = true }
+            "--debug" => { o.debug = true }
+            "--tone" => { o.tone = true }
+            "--frames" => { o.frames = number(value(args, mut i, word)?)? }
+            "--anisotropy" => { o.anisotropy = number(value(args, mut i, word)?)?.to_f32() }
+            "--against" => { o.against = value(args, mut i, word)? }
+            "--png" => { o.png = value(args, mut i, word)? }
+            "--backend" => {
+                o.backend = match value(args, mut i, word)? {
+                    "direct3d12" => .Direct3d12
+                    "vulkan" => .Vulkan
+                    other => fail .Usage { why: "unknown backend $other" }
+                }
+            }
+            "--size" => {
+                let parts = value(args, mut i, word)?.split("x")
+                if parts.len() != 2 { fail .Usage { why: "--size wants WxH" } }
+                o.width = number(parts[0])?.to_u32()
+                o.height = number(parts[1])?.to_u32()
+            }
+            _ => fail .Usage { why: "unknown argument $word" }
+        }
+    }
+    if o.width == 0 || o.height == 0 || o.width > 8192 || o.height > 8192 { fail .Usage { why: "--size must be from 1 to 8192" } }
+    o
+}
+
+priv fn value(args: Vec<str>, mut i: u64, word: str) -> str fails { Failed } {
+    if i >= args.len() { fail .Usage { why: "$word wants a value" } }
+    i += 1
+    args[i - 1].clone()
+}
+
+priv fn number(text: str) -> u64 fails { Failed } {
+    std.num.parse_u64(text) catch { _ => fail .Usage { why: "$text is not a whole number" } }
+}
+
+/// The line of text in the picture.
+pub const LINE: str = "First light, drawn by Blood"
+
+/// Runs the program and returns one line about what happened.
+pub fn run(how: Options) -> str needs { platform.Native, std.sys.Fs } fails { Failed } {
+    try { run_on(how)? } catch {
+        platform.Error { what, why } => fail .Platform { what, why }
+        e => fail e
+    }
+}
+
+priv fn run_on(how: Options) -> str needs { platform.Native, std.sys.Fs } fails { Failed, platform.Error } {
+    let p = platform.start(video: true, gamepad: true, audio: true)?
+    defer platform.stop(move p)
+    let window = platform.Window.open(p, "First light", how.width, how.height, hidden: how.offscreen, resizable: false)?
+    defer window.close()
+    let gpu = platform.Gpu.open(p, backend: how.backend, debug: how.debug)?
+    defer gpu.close()
+    let format = platform.Format.Bgra8
+    if !how.offscreen { format = gpu.attach(window)? }
+    let scene = Scene.open(mut gpu, how.width, how.height, how.anisotropy)?
+
+    let devices = platform.Devices.new()
+    let steer = Steer {}
+    let started = p.now_ns()
+    let last = started
+    let frames: u64 = 0
+    let pads: u64 = 0
+    let shown: u64 = 0
+    let sound = ""
+    if how.tone { sound = play_tone(p) }
+    while frames < how.frames {
+        let seen = p.pump(mut devices)
+        pads += seen.pads_added.len()
+        let now = p.now_ns()
+        let dt = if how.offscreen { 1.0 / 60.0 } else { (now - last).to_f32() / 1000000000.0 }
+        last = now
+        if steer.follow(seen.events, dt) { sound = play_tone(p) }
+        let time = if how.offscreen { frames.to_f32() / 60.0 } else { ((now - started).to_f64() / 1000000000.0).to_f32() }
+
+        let c = gpu.commands()?
+        let drawn = try scene.draw(mut gpu, mut c, Pose { time, yaw: steer.yaw, pitch: steer.pitch }, LINE)
+        if !how.offscreen {
+            if c.window_texture(window, format) is .Some(screen) {
+                c.blit(scene.picture, screen)
+                shown += 1
+            }
+        }
+        c.submit()?
+        if drawn is .Err(e) { fail e.clone() }
+        frames += 1
+        if seen.closed || steer.quit { break }
+    }
+    let elapsed = p.now_ns() - started
+    let sparks = scene.sparks_drawn(gpu)?
+    if how.png != "" { save_png(scene.snapshot(gpu)?, how.png)? }
+    let compared = if how.against != "" { compare(scene.snapshot(gpu)?, how.against)? } else { "" }
+    let card = gpu.name()
+    let driver = gpu.driver()
+    scene.close(gpu)
+    if !how.offscreen { gpu.detach(window) }
+    let problems = p.complaints()
+    if !problems.is_empty() { fail .Complaints { count: problems.len(), first: problems[0].clone() } }
+    "$frames frames on $driver ($card), ${elapsed / 1_000_000} ms, $shown shown in the window, $sparks sparks in the last one, $pads pads seen$sound$compared\n"
+}
+
+/// Saves a picture as a PNG.
+pub fn save_png(picture: image.Image, path: str) needs { std.sys.Fs } fails { Failed } {
+    let bytes = image.png_encode(picture) catch { _ => fail .File { why: "could not encode $path" } }
+    std.sys.Fs.write(path, bytes) catch { _ => fail .File { why: "could not write $path" } }
+}
+
+/// A pixel of the stored picture matches when no channel is off by more than this, out of 255. The
+/// two backends differ by at most 5 on an RTX 3090.
+pub const NEAR: u8 = 6
+
+/// Says how far a picture is from a stored one: fewer pixels off is better, and 0 is a match.
+priv fn compare(got: image.Image, path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail .File { why: "could not read $path" } }
+    let want = image.decode(bytes, image.Caps.default()) catch { _ => fail .File { why: "$path is not a picture" } }
+    let r = image.diff(want, got, image.DiffOptions.within(NEAR)) catch { _ => fail .File { why: "$path has another size" } }
+    "\n${r.mismatched} of ${r.total_pixels()} pixels are off by more than $NEAR, and the largest difference is ${r.max_delta}"
+}
+
+/// How the player turns the cube.
+pub struct Steer {
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub quit: bool = false
+    priv stick: math.Vec2 = math.Vec2.ZERO
+    priv held: Vec<sack.Button> = []
+}
+
+/// Applies one frame of input. True when the tone should play.
+pub fn Steer.follow(mut s: Steer, events: Vec<sack.InputEvent>, dt: f32) -> bool {
+    let tone = false
+    for e in events {
+        match e {
+            .Down(b) => {
+                if b == .Escape { s.quit = true }
+                if b == .Space || b == .PadSouth { tone = true }
+                if !s.held.contains(b) { s.held.push(b) }
+            }
+            .Up(b) => s.held.retain { x => x != b }
+            .Stick { side: .Left, value } => { s.stick = value }
+            .FocusLost => {
+                s.held.clear()
+                s.stick = math.Vec2.ZERO
+            }
+            _ => {}
+        }
+    }
+    let x = s.stick.x + s.key(.ArrowRight) - s.key(.ArrowLeft)
+    let y = s.stick.y + s.key(.ArrowUp) - s.key(.ArrowDown)
+    if x.abs() > 0.15 { s.yaw += x * dt * 3.0 }
+    if y.abs() > 0.15 { s.pitch -= y * dt * 3.0 }
+    tone
+}
+
+priv fn Steer.key(s: Steer, b: sack.Button) -> f32 { if s.held.contains(b) { 1.0 } else { 0.0 } }
+
+/// Plays a quarter of a second of a soft A and says how it went. A computer without a sound device
+/// still runs the program.
+priv fn play_tone(p: platform.Platform) -> str needs { platform.Native } {
+    try { play(p)? } catch { platform.Error { what, why } => ", could not $what: $why" }
+}
+
+/// Pushes the tone as one block and waits for it to end.
+priv fn play(p: platform.Platform) -> str needs { platform.Native } fails { platform.Error } {
+    let speaker = platform.Speaker.open(p, 0.1)?
+    defer speaker.close()
+    speaker.push(tone(440.0, 0.25))?
+    // At most half a second, also when the device has stalled.
+    for _ in 0..50 {
+        if speaker.queued() == 0 { break }
+        p.sleep_ns(10_000_000)
+    }
+    ", tone played through ${speaker.driver()}"
+}
+
+/// A sine as interleaved stereo that swells and fades, so it starts and ends without a click.
+pub fn tone(hertz: f32, seconds: f32) -> Vec<f32> {
+    let count = (seconds * platform.SAMPLE_RATE.to_f32()).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(count * 2)
+    for i in 0..count {
+        let t = i.to_f32() / count.to_f32()
+        let swell = std.num.min(std.num.min(t, 1.0 - t) * 10.0, 1.0)
+        let v = std.f32.sin(i.to_f32() * hertz * 6.2831853 / platform.SAMPLE_RATE.to_f32()) * swell
+        out.push(v)
+        out.push(v)
+    }
+    out
+}

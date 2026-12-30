@@ -1,0 +1,330 @@
+/// Recording work for the GPU: uploads, compute passes and render passes.
+///
+/// `Commands` and each pass are linear, so the compiler refuses a program that forgets to end a pass
+/// or to submit. Recording never fails on the spot. The first thing that goes wrong is remembered,
+/// the calls after it do nothing, and `submit` reports it. Nothing runs before `submit`.
+namespace platform
+
+/// A list of work. Finish it with `submit`.
+pub linear struct Commands {
+    priv raw: RawCommands
+    priv failed: Option<Error> = .None
+}
+
+/// Drawing into one set of targets. Finish it with `end`.
+pub linear struct RenderPass { priv raw: Option<RawRenderPass> }
+
+/// Running compute shaders. Finish it with `end`.
+pub linear struct ComputePass { priv raw: Option<RawComputePass> }
+
+/// A colour texture to draw into.
+@derive(Copy)
+pub struct ColorTarget {
+    pub texture: Texture
+    /// Fills the target first. `.None` keeps what is there.
+    pub clear: Option<[f32; 4]> = .None
+    pub mip: u32 = 0
+    /// The slice of an array, cube or volume.
+    pub layer: u32 = 0
+    /// Where the samples of a multisampled `texture` are averaged into.
+    pub resolve: Option<Texture> = .None
+    /// The whole texture starts over, so this frame need not wait for the last one to be done with
+    /// it. Every other slice and mip becomes undefined.
+    pub fresh: bool = false
+}
+
+/// A depth texture to test against.
+@derive(Copy)
+pub struct DepthTarget {
+    pub texture: Texture
+    /// Fills it first. `.None` keeps what is there.
+    pub clear: Option<f32> = .Some(1.0)
+    /// Keeps the depth after the pass, for a later pass or a shadow map.
+    pub keep: bool = false
+    pub layer: u8 = 0
+    pub fresh: bool = false
+}
+
+/// A texture and how to read it.
+@derive(Copy)
+pub struct Sampled {
+    pub texture: Texture
+    pub sampler: Sampler
+}
+
+/// A texture a compute pass writes.
+@derive(Copy)
+pub struct TextureWrite {
+    pub texture: Texture
+    pub mip: u32 = 0
+    pub layer: u32 = 0
+}
+
+/// Starts a list of work.
+pub fn Gpu.commands(g: Gpu) -> Commands needs { Sdl, SdlGpu } fails { Error } { Commands { raw: acquire(g)? } }
+
+/// Hands the work to the GPU and returns at once. Fails with the first thing that went wrong since
+/// the commands were started.
+pub fn Commands.submit(move c: Commands) needs { Sdl, SdlGpu } fails { Error } {
+    let Commands { raw, failed } = move c
+    // SDL wants every command list back, also one that failed.
+    let sent = SdlGpu.submit(raw)
+    if failed is .Some(e) { fail e.clone() }
+    if !sent { fail refused("submit work") }
+}
+
+/// Remembers the first failure.
+priv fn spoil(mut c: Commands, e: Error) { if c.failed is .None { c.failed = .Some(e.clone()) } }
+
+/// Hands the work to the GPU and waits until it is done.
+pub fn Commands.submit_and_wait(move c: Commands, g: Gpu) needs { Sdl, SdlGpu } fails { Error } {
+    let Commands { raw, failed } = move c
+    let .Some(fence) = SdlGpu.submit_fenced(raw) else { fail refused("submit work") }
+    let fences: [RawFence; 1] = [fence]
+    let done = SdlGpu.wait_fences(g.raw, true, fences, 1)
+    SdlGpu.release_fence(g.raw, fence)
+    if failed is .Some(e) { fail e.clone() }
+    if !done { fail refused("wait for the GPU") }
+}
+
+/// The picture the window shows next, once the display is ready for one. `.None` while the window is
+/// minimised. It is gone after `submit`.
+pub fn Commands.window_texture(mut c: Commands, w: Window, format: Format) -> Option<Texture> needs { Sdl, SdlGpu } {
+    let raw: Option<RawTexture> = .None
+    let width: u32 = 0
+    let height: u32 = 0
+    if !SdlGpu.wait_swapchain(c.raw, w.raw, mut raw, mut width, mut height) {
+        spoil(mut c, refused("get the window's next picture"))
+        return .None
+    }
+    let .Some(raw) = raw else { return .None }
+    .Some(Texture { raw, width, height, format })
+}
+
+/// Four floats at a time for `uniform` slots 0 to 3 of the vertex shader. They stay until replaced,
+/// across passes.
+pub fn Commands.vertex_uniform(mut c: Commands, slot: u32, data: [f32]) needs { SdlGpu } {
+    SdlGpu.push_vertex(c.raw, slot, data, (data.len() * 4).to_u32())
+}
+
+pub fn Commands.fragment_uniform(mut c: Commands, slot: u32, data: [f32]) needs { SdlGpu } {
+    SdlGpu.push_fragment(c.raw, slot, data, (data.len() * 4).to_u32())
+}
+
+/// Compute uniforms are mostly counts, so they are `u32`. Pass a float as `x.to_bits()`.
+pub fn Commands.compute_uniform(mut c: Commands, slot: u32, data: [u32]) needs { SdlGpu } {
+    SdlGpu.push_compute(c.raw, slot, data, (data.len() * 4).to_u32())
+}
+
+/// Names the work that follows, for a frame debugger such as RenderDoc. Close it with `end_group`.
+pub fn Commands.group(mut c: Commands, name: str) needs { SdlGpu } {
+    provide { std.mem.Arena } { SdlGpu.push_group(c.raw, std.ffi.CStr.from_str(name) ?? c"group") }
+}
+pub fn Commands.end_group(mut c: Commands) needs { SdlGpu } { SdlGpu.pop_group(c.raw) }
+
+/// Fills the smaller mips of a texture from its largest. The texture needs `sampled` and `target`.
+pub fn Commands.make_mips(mut c: Commands, t: Texture) needs { SdlGpu } { SdlGpu.mipmaps(c.raw, t.raw) }
+
+/// Copies one texture over another and scales it to fit. It converts between formats, so a picture
+/// drawn offscreen can go to the window. `from_` needs `sampled`, and `to` needs `target`.
+pub fn Commands.blit(mut c: Commands, from_: Texture, to: Texture) needs { SdlGpu } {
+    SdlGpu.blit(c.raw, RawBlit {
+        from_: RawBlitRegion { texture: from_.raw, mip: 0, layer: 0, x: 0, y: 0, w: from_.width, h: from_.height }
+        to: RawBlitRegion { texture: to.raw, mip: 0, layer: 0, x: 0, y: 0, w: to.width, h: to.height }
+        load: 2, clear: [0.0, 0.0, 0.0, 0.0], flip: 0, filter: 1, cycle: false, padding: [0; 3]
+    })
+}
+
+/// Starts drawing. With no `depth` there is no depth test.
+pub fn Commands.render(mut c: Commands, colors: [ColorTarget], depth: Option<DepthTarget> = .None) -> RenderPass needs { Sdl, SdlGpu } {
+    let raw: Vec<RawColorTarget> = Vec.with_capacity(colors.len())
+    for t in colors {
+        raw.push(RawColorTarget {
+            texture: t.texture.raw, mip: t.mip, layer: t.layer
+            clear: t.clear ?? [0.0, 0.0, 0.0, 0.0]
+            load: if t.clear is .Some(_) { 1 } else { 0 }
+            store: if t.resolve is .Some(_) { 2 } else { 0 }
+            resolve: MaybeAddress { raw: if t.resolve is .Some(r) { r.raw.raw } else { 0 } }, resolve_mip: 0, resolve_layer: 0
+            cycle: t.fresh, cycle_resolve: t.fresh && t.resolve is .Some(_), padding: [0; 2]
+        })
+    }
+    let started = if depth is .Some(d) {
+        let store: u32 = if d.keep { 0 } else { 1 }
+        let one: [RawDepthTarget; 1] = [RawDepthTarget {
+            texture: d.texture.raw, clear: d.clear ?? 1.0
+            load: if d.clear is .Some(_) { 1 } else { 0 }, store, stencil_load: 2, stencil_store: 1
+            cycle: d.fresh, clear_stencil: 0, mip: 0, layer: d.layer
+        }]
+        SdlGpu.begin_render(c.raw, raw, raw.len().to_u32(), .Some(one))
+    } else {
+        SdlGpu.begin_render(c.raw, raw, raw.len().to_u32(), .None)
+    }
+    if started is .None { spoil(mut c, refused("start drawing")) }
+    RenderPass { raw: started }
+}
+
+pub fn RenderPass.end(move p: RenderPass) needs { SdlGpu } {
+    let RenderPass { raw } = move p
+    SdlGpu.end_render(raw)
+}
+
+/// Chooses the shaders and state of the draws that follow.
+pub fn RenderPass.bind(mut p: RenderPass, x: Pipeline) needs { SdlGpu } { SdlGpu.bind_graphics(p.raw, x.raw) }
+
+/// Draws into part of the target, in pixels from its top left corner.
+pub fn RenderPass.viewport(mut p: RenderPass, x: f32, y: f32, w: f32, h: f32) needs { SdlGpu } {
+    SdlGpu.set_viewport(p.raw, RawViewport { x, y, w, h, near: 0.0, far: 1.0 })
+}
+
+/// Drops every pixel outside a box, in pixels.
+pub fn RenderPass.scissor(mut p: RenderPass, x: i32, y: i32, w: i32, h: i32) needs { SdlGpu } {
+    SdlGpu.set_scissor(p.raw, RawRect { x, y, w, h })
+}
+
+/// The vertex buffers, one per `VertexSlot` of the pipeline.
+pub fn RenderPass.vertices(mut p: RenderPass, buffers: [Buffer]) needs { SdlGpu } {
+    let (plain, n) = raw_buffers(buffers)
+    let raw: [RawBufferPlace; 16] = [RawBufferPlace { buffer: RawBuffer { raw: 0 }, offset: 0 }; 16]
+    for i in 0..n { raw[i] = RawBufferPlace { buffer: plain[i], offset: 0 } }
+    SdlGpu.bind_vertices(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// The index buffer. `wide` indices are `u32`, others `u16`.
+pub fn RenderPass.indices(mut p: RenderPass, b: Buffer, wide: bool = false) needs { SdlGpu } {
+    SdlGpu.bind_indices(p.raw, RawBufferPlace { buffer: b.raw, offset: 0 }, if wide { 1 } else { 0 })
+}
+
+/// Textures with samplers for the vertex shader, from slot 0.
+pub fn RenderPass.vertex_textures(mut p: RenderPass, xs: [Sampled]) needs { SdlGpu } {
+    let (raw, n) = raw_sampled(xs)
+    SdlGpu.bind_vertex_samplers(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Storage buffers for the vertex shader, from slot 0.
+pub fn RenderPass.vertex_buffers(mut p: RenderPass, xs: [Buffer]) needs { SdlGpu } {
+    let (raw, n) = raw_buffers(xs)
+    SdlGpu.bind_vertex_buffers(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Textures with samplers for the fragment shader, from slot 0.
+pub fn RenderPass.textures(mut p: RenderPass, xs: [Sampled]) needs { SdlGpu } {
+    let (raw, n) = raw_sampled(xs)
+    SdlGpu.bind_fragment_samplers(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Storage textures for the fragment shader, from slot 0.
+pub fn RenderPass.storage_textures(mut p: RenderPass, xs: [Texture]) needs { SdlGpu } {
+    let (raw, n) = raw_textures(xs)
+    SdlGpu.bind_fragment_textures(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Storage buffers for the fragment shader, from slot 0.
+pub fn RenderPass.buffers(mut p: RenderPass, xs: [Buffer]) needs { SdlGpu } {
+    let (raw, n) = raw_buffers(xs)
+    SdlGpu.bind_fragment_buffers(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// What to draw without an index buffer.
+@derive(Copy)
+pub struct Draw {
+    pub instances: u32 = 1
+    pub first_vertex: u32 = 0
+    pub first_instance: u32 = 0
+}
+
+/// `pass.draw(6, instances: 100)`.
+pub fn RenderPass.draw(mut p: RenderPass, vertices: u32, how: Draw = Draw {}) needs { SdlGpu } {
+    SdlGpu.draw(p.raw, vertices, how.instances, how.first_vertex, how.first_instance)
+}
+
+/// What to draw through the index buffer.
+@derive(Copy)
+pub struct DrawIndexed {
+    pub instances: u32 = 1
+    pub first_index: u32 = 0
+    /// Added to every index.
+    pub base_vertex: i32 = 0
+    pub first_instance: u32 = 0
+}
+
+pub fn RenderPass.draw_indexed(mut p: RenderPass, indices: u32, how: DrawIndexed = DrawIndexed {}) needs { SdlGpu } {
+    SdlGpu.draw_indexed(p.raw, indices, how.instances, how.first_index, how.base_vertex, how.first_instance)
+}
+
+/// Runs `count` draws whose arguments the GPU reads from `args`: four `u32`s each, in the order
+/// vertices, instances, first vertex, first instance.
+pub fn RenderPass.draw_indirect(mut p: RenderPass, args: Buffer, count: u32, offset: u32 = 0) needs { SdlGpu } {
+    SdlGpu.draw_indirect(p.raw, args.raw, offset, count)
+}
+
+/// Like `draw_indirect` with five words each: indices, instances, first index, base vertex, first
+/// instance.
+pub fn RenderPass.draw_indexed_indirect(mut p: RenderPass, args: Buffer, count: u32, offset: u32 = 0) needs { SdlGpu } {
+    SdlGpu.draw_indexed_indirect(p.raw, args.raw, offset, count)
+}
+
+/// Starts a compute pass that may write these textures and buffers and no others. Writes of one
+/// dispatch are not visible to the next in the same pass, so start a new pass between them.
+pub fn Commands.compute(mut c: Commands, textures: [TextureWrite], buffers: [Buffer]) -> ComputePass needs { Sdl, SdlGpu } {
+    let raw_t: Vec<RawTextureWrite> = Vec.with_capacity(textures.len())
+    for t in textures { raw_t.push(RawTextureWrite { texture: t.texture.raw, mip: t.mip, layer: t.layer, cycle: false, padding: [0; 3] }) }
+    let raw_b: Vec<RawBufferWrite> = Vec.with_capacity(buffers.len())
+    for b in buffers { raw_b.push(RawBufferWrite { buffer: b.raw, cycle: false, padding: [0; 3] }) }
+    let started = SdlGpu.begin_compute(c.raw, raw_t, raw_t.len().to_u32(), raw_b, raw_b.len().to_u32())
+    if started is .None { spoil(mut c, refused("start a compute pass")) }
+    ComputePass { raw: started }
+}
+
+pub fn ComputePass.end(move p: ComputePass) needs { SdlGpu } {
+    let ComputePass { raw } = move p
+    SdlGpu.end_compute(raw)
+}
+
+pub fn ComputePass.bind(mut p: ComputePass, x: ComputePipeline) needs { SdlGpu } { SdlGpu.bind_compute(p.raw, x.raw) }
+
+/// Textures with samplers, from slot 0.
+pub fn ComputePass.textures(mut p: ComputePass, xs: [Sampled]) needs { SdlGpu } {
+    let (raw, n) = raw_sampled(xs)
+    SdlGpu.bind_compute_samplers(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Read-only storage textures, from slot 0.
+pub fn ComputePass.storage_textures(mut p: ComputePass, xs: [Texture]) needs { SdlGpu } {
+    let (raw, n) = raw_textures(xs)
+    SdlGpu.bind_compute_textures(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Read-only storage buffers, from slot 0.
+pub fn ComputePass.buffers(mut p: ComputePass, xs: [Buffer]) needs { SdlGpu } {
+    let (raw, n) = raw_buffers(xs)
+    SdlGpu.bind_compute_buffers(p.raw, 0, raw[0..n], n.to_u32())
+}
+
+/// Runs `x * y * z` workgroups.
+pub fn ComputePass.dispatch(mut p: ComputePass, x: u32, y: u32 = 1, z: u32 = 1) needs { SdlGpu } { SdlGpu.dispatch(p.raw, x, y, z) }
+
+/// Runs as many workgroups as the three `u32`s at `offset` in `args` say.
+pub fn ComputePass.dispatch_indirect(mut p: ComputePass, args: Buffer, offset: u32 = 0) needs { SdlGpu } { SdlGpu.dispatch_indirect(p.raw, args.raw, offset) }
+
+/// One call binds at most 16 resources. More is a mistake in the caller, so it traps.
+priv fn raw_buffers(xs: [Buffer]) -> ([RawBuffer; 16], u64) requires xs.len() <= 16 {
+    let raw: [RawBuffer; 16] = [RawBuffer { raw: 0 }; 16]
+    let n = xs.len()
+    for i in 0..n { raw[i] = xs[i].raw }
+    (raw, n)
+}
+
+priv fn raw_textures(xs: [Texture]) -> ([RawTexture; 16], u64) requires xs.len() <= 16 {
+    let raw: [RawTexture; 16] = [RawTexture { raw: 0 }; 16]
+    let n = xs.len()
+    for i in 0..n { raw[i] = xs[i].raw }
+    (raw, n)
+}
+
+priv fn raw_sampled(xs: [Sampled]) -> ([RawTextureSampler; 16], u64) requires xs.len() <= 16 {
+    let none = RawTextureSampler { texture: RawTexture { raw: 0 }, sampler: RawSampler { raw: 0 } }
+    let raw: [RawTextureSampler; 16] = [none; 16]
+    let n = xs.len()
+    for i in 0..n { raw[i] = RawTextureSampler { texture: xs[i].texture.raw, sampler: xs[i].sampler.raw } }
+    (raw, n)
+}

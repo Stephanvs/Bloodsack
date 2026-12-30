@@ -1,0 +1,358 @@
+/// `sack.Host` on a desktop: a game that calls `sack.run` gets a window, input, pictures and sound.
+///
+/// ```
+/// pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { platform.Error, sack.HostError } {
+///     provide { platform.Native, platform.Desktop(platform.DesktopOptions {}) } { sack.run<MyGame>()? }
+/// }
+/// ```
+///
+/// It draws the 2D half of a scene with `Flat`. 3D entries wait for the engine's own renderer.
+namespace platform
+
+/// An image a game names, made in code instead of loaded from a file.
+pub struct Picture {
+    /// The path the game uses.
+    pub path: str
+    pub image: image.Image
+}
+
+/// A sound a game names: interleaved stereo at `SAMPLE_RATE`.
+pub struct Clip {
+    pub path: str
+    pub samples: Vec<f32>
+}
+
+/// An input event that arrives at a set frame, for runs that nobody watches.
+@derive(Copy)
+pub struct Scripted {
+    pub frame: u64
+    pub event: sack.InputEvent
+}
+
+pub struct DesktopOptions {
+    /// Looked up before files.
+    pub pictures: Vec<Picture> = []
+    pub clips: Vec<Clip> = []
+    /// Ends the run after this many frames. 0 runs until the player closes the window.
+    pub frames: u64 = 0
+    /// Shows no window, opens no sound device and gives every frame one fixed step.
+    pub hidden: bool = false
+    pub script: Vec<Scripted> = []
+    /// Saves the last frame as a PNG here.
+    pub png: str = ""
+    /// The file that keeps save data. Without one, saves last as long as the program.
+    pub saves: str = ""
+    /// With `debug` on, the first thing the validation layer reports ends the run.
+    pub gpu: GpuOptions = GpuOptions {}
+}
+
+/// What `sack.Window` starts as. A game changes it in `start`.
+const FIRST_TITLE: str = "Bloodsack"
+
+/// Empty pixels between the HUD and the edge of the view.
+const MARGIN: f32 = 16.0
+/// Frames of sound to keep queued: 50 ms.
+const AHEAD: u64 = 2400
+const BLOCK: u64 = 480
+/// A frame never ends sooner than this after the last, so a window that nobody sees does not spin.
+const SHORTEST_NS: u64 = 1_000_000
+
+/// A sound that is playing.
+@derive(Copy)
+priv struct Voice { clip: u64, at: u64, volume: f32 }
+
+/// Everything open while the game runs.
+priv linear struct Session {
+    platform: Platform
+    window: Window
+    gpu: Gpu
+    speaker: Option<Speaker>
+    how: DesktopOptions
+    format: Format
+    canvas: Texture
+    flat: Flat
+    staging: Staging
+    devices: Devices
+    names: Vec<str>
+    loaded: Vec<Texture>
+    voices: Vec<Voice>
+    saves: Vec<sack.SaveEntry>
+    title: str
+    size: math.Vec2
+    fullscreen: bool
+    last_ns: u64
+    frame: u64
+}
+
+/// The desktop host. Give it the pictures and sounds a game makes in code, or none.
+pub layer Desktop(how: DesktopOptions): sack.Host needs { Native, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let held: std.sync.Shared<std.sync.Mutex<Session>> = open_session(how)?;
+    defer close_session(move held);
+
+    fn boot() -> sack.Boot fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut s => sack.Boot { seed: 1, saves: s.saves.clone() } }
+    }
+
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut s => next(mut s, window) }
+    }
+
+    fn present(out: sack.FrameOut, audio: sack.Audio) fails { sack.HostError } {
+        let done = std.sync.Shared.with_mutex(held) { mut s => try show(mut s, out, audio) }
+        if done is .Err(e) { fail sack.HostError { why: "could not ${e.what}: ${e.why}" } }
+    }
+
+    fn log(line: str) { std.sys.Stdio.eprintln(line) }
+}
+
+priv fn open_session(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Session>> needs { Native, std.sys.Fs } fails { Error } {
+    // Before anything opens, so a save file that cannot be read stops the game early.
+    let saves = read_saves(how.saves)?
+    let p = start(video: true, gamepad: true, audio: !how.hidden)?
+    errdefer stop(move p)
+    let window = Window.open(p, FIRST_TITLE, 1280, 720, hidden: how.hidden)?
+    errdefer window.close()
+    let gpu = Gpu.open(p, how.gpu)?
+    errdefer gpu.close()
+    let format = if how.hidden { Format.Bgra8Srgb } else { gpu.attach(window)? }
+    let (width, height) = window.pixels()
+    let canvas = make_canvas(mut gpu, width, height)?
+    let flat = Flat.open(mut gpu, canvas.format)?
+    let staging = gpu.staging(4 << 20)?
+    // A computer without a sound device still plays the game.
+    let speaker: Option<Speaker> = if how.hidden { .None } else { (try Speaker.open(p)).ok() }
+    let last_ns = p.now_ns()
+    std.sync.Shared.new_mutex(Session {
+        platform: move p, window: move window, gpu: move gpu, speaker: move speaker, how: how.clone()
+        format, canvas, flat: move flat, staging: move staging, devices: Devices.new()
+        names: [], loaded: [], voices: [], saves
+        title: FIRST_TITLE, size: math.Vec2.new(1280.0, 720.0), fullscreen: false, last_ns, frame: 0
+    })
+}
+
+priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs { Native } {
+    std.sync.Shared.release_mutex_with(move held) { move s =>
+        let Session { platform, window, gpu, speaker, how, flat, staging, .. } = move s
+        gpu.release_staging(move staging)
+        flat.close(gpu)
+        match move speaker {
+            .Some(open) => open.close()
+            .None => {}
+        }
+        if !how.hidden { gpu.detach(window) }
+        gpu.close()
+        window.close()
+        stop(move platform)
+    }
+}
+
+priv fn make_canvas(mut g: Gpu, width: u32, height: u32) -> Texture needs { Native } fails { Error } {
+    g.texture(TextureSpec {
+        width: std.num.max(width, 1), height: std.num.max(height, 1), format: .Rgba8Srgb
+        uses: TextureUse { sampled: true, target: true }
+    })?
+}
+
+/// Makes the window match what the game wants, then reports what happened since the last frame.
+priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Native } {
+    if want.title != s.title {
+        s.window.set_title(want.title)
+        s.title = want.title.clone()
+    }
+    if want.size != s.size {
+        s.window.set_size(want.size.x.to_u32(), want.size.y.to_u32())
+        s.size = want.size
+    }
+    if want.fullscreen != s.fullscreen {
+        s.window.set_fullscreen(want.fullscreen)
+        s.fullscreen = want.fullscreen
+    }
+    let seen = s.platform.pump(mut s.devices)
+    let (width, height) = s.window.pixels()
+    let (across, _) = s.window.points()
+    let events = in_pixels(seen.events, if across > 0 { width.to_f32() / across.to_f32() } else { 1.0 })
+    for x in s.how.script { if x.frame == s.frame { events.push(x.event) } }
+
+    let now = s.platform.now_ns()
+    if !s.how.hidden && now - s.last_ns < SHORTEST_NS {
+        s.platform.sleep_ns(SHORTEST_NS - (now - s.last_ns))
+        now = s.platform.now_ns()
+    }
+    let elapsed_ns = if s.how.hidden { sack.TICK_NS } else { now - s.last_ns }
+    s.last_ns = now
+    s.frame += 1
+    sack.FrameIn {
+        elapsed_ns, events, view: math.Vec2.new(width.to_f32(), height.to_f32())
+        closed: seen.closed || is_last(s), exact: s.how.hidden
+    }
+}
+
+priv fn is_last(s: Session) -> bool { s.how.frames > 0 && s.frame >= s.how.frames }
+
+/// Pointer events count in points, and the view in pixels.
+priv fn in_pixels(events: Vec<sack.InputEvent>, scale: f32) -> Vec<sack.InputEvent> {
+    let out: Vec<sack.InputEvent> = []
+    for e in events { out.push(if e is .Pointer(at) { .Pointer(at.scale(scale)) } else { e }) }
+    out
+}
+
+/// Draws the picture, starts the sounds and keeps the saves.
+priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Native, std.sys.Fs } fails { Error } {
+    let (width, height) = s.window.pixels()
+    if width > 0 && height > 0 && (width != s.canvas.width || height != s.canvas.height) {
+        s.gpu.release_texture(s.canvas)
+        s.canvas = make_canvas(mut s.gpu, width, height)?
+    }
+    let c = s.gpu.commands()?
+    let drawn = try draw_canvas(mut s, out.scene, mut c)
+    if !s.how.hidden {
+        if c.window_texture(s.window, s.format) is .Some(screen) { c.blit(s.canvas, screen) }
+    }
+    c.submit()?
+    if drawn is .Err(e) { fail e.clone() }
+    if s.how.gpu.debug {
+        let wrong = s.platform.complaints()
+        if !wrong.is_empty() { fail Error { what: "draw without mistakes", why: wrong[0].clone() } }
+    }
+
+    for cue in out.cues {
+        for i in 0..s.how.clips.len() {
+            if s.how.clips[i].path == cue.sound.path { s.voices.push(Voice { clip: i, at: 0, volume: cue.volume * audio.volume }) }
+        }
+    }
+    if s.speaker is .Some(open) {
+        while open.queued() < AHEAD { open.push(mix(s.how.clips, mut s.voices))? }
+    }
+    if !out.saves.is_empty() { write_saves(mut s, out.saves)? }
+    if s.how.png != "" && is_last(s) {
+        let picture = image.Image { w: s.canvas.width, h: s.canvas.height, pixels: s.gpu.read_texture(s.canvas)? }
+        let bytes = image.png_encode(picture) catch { _ => fail Error { what: "encode the picture", why: "it is damaged" } }
+        write_file(s.how.png, bytes)?
+    }
+}
+
+priv fn draw_canvas(mut s: Session, scene: sack.Scene, mut c: Commands) needs { Native, std.sys.Fs } fails { Error } {
+    let textures: Vec<Texture> = []
+    for wanted in scene.images { textures.push(find_image(mut s, wanted.path)?) }
+    s.staging.flush(s.gpu, mut c)
+    lay_out(mut s.flat, scene, textures, math.Vec2.new(s.canvas.width.to_f32(), s.canvas.height.to_f32()))
+    s.flat.upload(mut s.gpu, mut c)?
+    let b = scene.background
+    let pass = c.render([ColorTarget { texture: s.canvas, clear: .Some([linear(b.r), linear(b.g), linear(b.b), 1.0]), fresh: true }])
+    s.flat.draw(mut c, mut pass)
+    pass.end()
+}
+
+/// Turns the 2D half of a scene into quads: draws in their order, then the HUD over them.
+pub fn lay_out(mut flat: Flat, scene: sack.Scene, textures: Vec<Texture>, view: math.Vec2) {
+    flat.begin(view.x, view.y)
+    let camera = scene.camera
+    camera.view = view
+    for d in scene.draws2 {
+        let at = camera.to_view(d.pos)
+        match d.look {
+            .Image(i) => {
+                let t = textures[i.to_u64()]
+                // One texel is one world unit. The engine turns anticlockwise with `+Y` up.
+                let half = math.Vec2.new(t.width.to_f32(), t.height.to_f32()).scale(camera.zoom * 0.5)
+                flat.image(t, at, half, -d.rotation, d.color)
+            }
+            .Shape(shape) => {
+                let half = shape.half.scale(camera.zoom)
+                flat.block(at, half, -d.rotation, if shape.round { half.x } else { 0.0 }, d.color)
+            }
+            // A scene has no table of world text yet, so nothing can ask for it.
+            .Text(_) => {}
+        }
+    }
+    let labels = scene.ui.labels
+    for i in 0..labels.len() {
+        let how = labels[i].how
+        let above: f32 = 0.0
+        let total: f32 = 0.0
+        for k in 0..labels.len() {
+            if labels[k].how.at == how.at {
+                if k < i { above += labels[k].how.size * 1.25 }
+                total += labels[k].how.size * 1.25
+            }
+        }
+        let wide = flat.font.measure(labels[i].text, how.size)
+        let x = match how.at {
+            .TopLeft | .Left | .BottomLeft => MARGIN
+            .Top | .Center | .Bottom => (view.x - wide) * 0.5
+            .TopRight | .Right | .BottomRight => view.x - MARGIN - wide
+        }
+        let y = match how.at {
+            .TopLeft | .Top | .TopRight => MARGIN
+            .Left | .Center | .Right => (view.y - total) * 0.5
+            .BottomLeft | .Bottom | .BottomRight => view.y - MARGIN - total
+        }
+        flat.text(labels[i].text, math.Vec2.new(x, y + above), how.size, how.color)
+    }
+}
+
+/// The texture for a path: a picture from the options, a file, or a bright square that says that the
+/// file is missing.
+priv fn find_image(mut s: Session, path: str) -> Texture needs { Native, std.sys.Fs } fails { Error } {
+    for i in 0..s.names.len() { if s.names[i] == path { return s.loaded[i] } }
+    let found: Option<image.Image> = .None
+    for x in s.how.pictures { if x.path == path { found = .Some(x.image.clone()) } }
+    if found is .None { found = read_image(path)? }
+    let picture = found ?? image.Image { w: 2, h: 2, pixels: [255, 0, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 255, 255] }
+    let texture = s.gpu.texture(TextureSpec { width: picture.w, height: picture.h })?
+    s.staging.image(s.gpu, texture, picture.pixels)
+    s.names.push(path.clone())
+    s.loaded.push(texture)
+    texture
+}
+
+/// `.None` when there is no such file. A file that is there and damaged is an error.
+priv fn read_image(path: str) -> Option<image.Image> needs { std.sys.Fs } fails { Error } {
+    let what = "load the image $path"
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind" }
+    }
+    let picture = try image.decode(bytes, image.Caps.default())
+    if picture is .Err(why) { fail Error { what, why: "$why" } }
+    picture.ok()
+}
+
+/// The next block of every playing sound, added up. Finished ones are dropped.
+priv fn mix(clips: Vec<Clip>, mut voices: Vec<Voice>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+    for v in mut voices {
+        let samples: [f32] = clips[v.clip].samples
+        let count = std.num.min(BLOCK * 2, samples.len() - v.at)
+        for i in 0..count { out[i] += samples[v.at + i] * v.volume }
+        v.at += count
+    }
+    voices.retain { v => v.at < clips[v.clip].samples.len() }
+    for x in mut out { x = std.num.clamp(x, -1.0, 1.0) }
+    out
+}
+
+/// No file means no saves yet. A file that cannot be read stops the game, because the next save
+/// would replace it.
+priv fn read_saves(path: str) -> Vec<sack.SaveEntry> needs { std.sys.Fs } fails { Error } {
+    if path == "" { return [] }
+    let what = "read the saves in $path"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return []
+        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind" }
+        std.Malformed { .. } => fail Error { what, why: "it is not text" }
+    }
+    std.json.decode<Vec<sack.SaveEntry>>(text) catch { _ => fail Error { what, why: "it is damaged" } }
+}
+
+priv fn write_saves(mut s: Session, changed: Vec<sack.SaveEntry>) needs { std.sys.Fs } fails { Error } {
+    for x in changed {
+        s.saves.retain { old => old.key != x.key }
+        s.saves.push(x.clone())
+    }
+    if s.how.saves != "" { write_file(s.how.saves, std.bytes.of_str(std.json.encode(s.saves)))? }
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { kind, .. } => fail Error { what: "write $path", why: "$kind" } }
+}

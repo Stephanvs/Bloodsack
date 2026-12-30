@@ -1,0 +1,192 @@
+/// Turns SDL's events into the engine's input events.
+///
+/// `translate` is a plain function over plain data, so tests feed it events that no device sent.
+namespace platform
+
+/// What the pads and keys last reported. SDL sends one stick axis at a time and triggers as axes,
+/// while the engine wants whole sticks and buttons.
+@derive(Copy, Eq)
+pub struct Devices {
+    priv left: math.Vec2 = math.Vec2.ZERO
+    priv right: math.Vec2 = math.Vec2.ZERO
+    priv l2: bool = false
+    priv r2: bool = false
+    priv shifts: u32 = 0
+}
+
+/// Nothing held and every stick at rest.
+pub fn Devices.new() -> Devices { Devices {} }
+
+/// What one turn of the event pump saw.
+pub struct Pumped {
+    pub events: Vec<sack.InputEvent> = []
+    /// The player asked to close the window.
+    pub closed: bool = false
+    /// The window has a new size. Ask it for `pixels`.
+    pub resized: bool = false
+    /// Pads that arrived and left since the last turn, by SDL's id.
+    pub pads_added: Vec<u32> = []
+    pub pads_removed: Vec<u32> = []
+}
+
+/// A trigger counts as pressed above this share of its travel, and as released below the other.
+const TRIGGER_ON: f32 = 0.5
+const TRIGGER_OFF: f32 = 0.4
+
+/// Reads every waiting event. New pads are opened, so they start to report.
+pub fn Platform.pump(_p: Platform, mut devices: Devices) -> Pumped needs { Sdl } {
+    let out = Pumped {}
+    let e = RawEvent {}
+    while Sdl.poll_event(mut e) { translate(mut devices, e, mut out) }
+    for id in out.pads_added { let _ = Sdl.open_gamepad(id) }
+    for id in out.pads_removed {
+        if Sdl.gamepad_from_id(id) is .Some(pad) { Sdl.close_gamepad(pad) }
+    }
+    out
+}
+
+/// Shakes a pad for `ms` milliseconds. `low` and `high` are the two motors, 0 to 1.
+pub fn Platform.rumble(_p: Platform, pad: u32, low: f32, high: f32, ms: u32) -> bool needs { Sdl } {
+    let .Some(raw) = Sdl.gamepad_from_id(pad) else { return false }
+    Sdl.rumble(raw, motor(low), motor(high), ms)
+}
+
+priv fn motor(share: f32) -> u16 { (std.num.clamp(share, 0.0, 1.0) * 65535.0).to_u32().to_u16() }
+
+/// Adds what one SDL event means to `out`.
+priv fn translate(mut d: Devices, e: RawEvent, mut out: Pumped) {
+    let w = e.words
+    match e.kind {
+        0x100 | 0x210 => { out.closed = true }
+        0x206 | 0x207 => { out.resized = true }
+        0x20F => out.events.push(.FocusLost)
+        0x300 | 0x301 => {
+            // Byte 1 of word 5 says that the key only repeats.
+            if (w[5] >> 8) & 0xFF != 0 { return }
+            key_event(mut d, w[2], e.kind == 0x300, mut out)
+        }
+        0x400 => out.events.push(.Pointer(math.Vec2.new(std.f32.from_bits(w[3]), std.f32.from_bits(w[4]))))
+        0x401 | 0x402 => {
+            let button: sack.Button = match w[2] & 0xFF {
+                1 => .MouseLeft
+                2 => .MouseMiddle
+                3 => .MouseRight
+                _ => return
+            }
+            out.events.push(if e.kind == 0x401 { .Down(button) } else { .Up(button) })
+        }
+        0x403 => out.events.push(.Scroll(std.f32.from_bits(w[3])))
+        0x650 => axis_event(mut d, w[1] & 0xFF, axis_value(w[2]), mut out)
+        0x651 | 0x652 => {
+            if pad_button(w[1] & 0xFF) is .Some(button) {
+                out.events.push(if e.kind == 0x651 { .Down(button) } else { .Up(button) })
+            }
+        }
+        0x653 => out.pads_added.push(w[0])
+        0x654 => {
+            out.pads_removed.push(w[0])
+            d = Devices { shifts: d.shifts }
+            out.events.push(.FocusLost)
+        }
+        _ => {}
+    }
+}
+
+/// The left and the right key of a pair are one button, held while either is down.
+priv fn key_event(mut d: Devices, scancode: u32, down: bool, mut out: Pumped) {
+    let pair: Option<(u32, sack.Button)> = match scancode {
+        225 => .Some((1, .Shift))
+        229 => .Some((2, .Shift))
+        224 => .Some((4, .Control))
+        228 => .Some((8, .Control))
+        226 => .Some((16, .Alt))
+        230 => .Some((32, .Alt))
+        _ => .None
+    }
+    if pair is .Some(found) {
+        let (bit, button) = found
+        let both: u32 = if bit < 4 { 3 } else if bit < 16 { 12 } else { 48 }
+        let before = d.shifts & both != 0
+        d.shifts = if down { d.shifts | bit } else { d.shifts & (0xFFFF_FFFF ^ bit) }
+        let after = d.shifts & both != 0
+        if before != after { out.events.push(if after { .Down(button) } else { .Up(button) }) }
+        return
+    }
+    if key(scancode) is .Some(button) { out.events.push(if down { .Down(button) } else { .Up(button) }) }
+}
+
+/// A signed 16-bit axis value as -1 to 1.
+priv fn axis_value(word: u32) -> f32 {
+    let bits = word & 0xFFFF
+    let whole = if bits >= 0x8000 { bits.to_f32() - 65536.0 } else { bits.to_f32() }
+    std.num.max(whole / 32767.0, -1.0)
+}
+
+/// Sticks point up for positive Y in the engine and down in SDL.
+priv fn axis_event(mut d: Devices, axis: u32, value: f32, mut out: Pumped) {
+    match axis {
+        0 => { d.left.x = value }
+        1 => { d.left.y = -value }
+        2 => { d.right.x = value }
+        3 => { d.right.y = -value }
+        4 => return trigger(mut d.l2, value, .PadL2, mut out)
+        5 => return trigger(mut d.r2, value, .PadR2, mut out)
+        _ => return
+    }
+    out.events.push(if axis < 2 { .Stick { side: .Left, value: d.left } } else { .Stick { side: .Right, value: d.right } })
+}
+
+priv fn trigger(mut held: bool, value: f32, button: sack.Button, mut out: Pumped) {
+    if !held && value >= TRIGGER_ON {
+        held = true
+        out.events.push(.Down(button))
+    } else if held && value <= TRIGGER_OFF {
+        held = false
+        out.events.push(.Up(button))
+    }
+}
+
+const LETTERS: [sack.Button; 26] = [.A, .B, .C, .D, .E, .F, .G, .H, .I, .J, .K, .L, .M, .N, .O, .P, .Q, .R, .S, .T, .U, .V, .W, .X, .Y, .Z]
+const DIGITS: [sack.Button; 10] = [.Digit1, .Digit2, .Digit3, .Digit4, .Digit5, .Digit6, .Digit7, .Digit8, .Digit9, .Digit0]
+const FUNCTIONS: [sack.Button; 12] = [.F1, .F2, .F3, .F4, .F5, .F6, .F7, .F8, .F9, .F10, .F11, .F12]
+
+/// The engine's button for an SDL scancode, which is a physical key position.
+priv fn key(scancode: u32) -> Option<sack.Button> {
+    let at = scancode.to_u64()
+    if at >= 4 && at <= 29 { return .Some(LETTERS[at - 4]) }
+    if at >= 30 && at <= 39 { return .Some(DIGITS[at - 30]) }
+    if at >= 58 && at <= 69 { return .Some(FUNCTIONS[at - 58]) }
+    match scancode {
+        40 | 88 => .Some(.Enter)
+        41 => .Some(.Escape)
+        42 => .Some(.Backspace)
+        43 => .Some(.Tab)
+        44 => .Some(.Space)
+        79 => .Some(.ArrowRight)
+        80 => .Some(.ArrowLeft)
+        81 => .Some(.ArrowDown)
+        82 => .Some(.ArrowUp)
+        _ => .None
+    }
+}
+
+/// The engine's button for an `SDL_GamepadButton`.
+priv fn pad_button(button: u32) -> Option<sack.Button> {
+    match button {
+        0 => .Some(.PadSouth)
+        1 => .Some(.PadEast)
+        2 => .Some(.PadWest)
+        3 => .Some(.PadNorth)
+        4 => .Some(.PadSelect)
+        6 => .Some(.PadStart)
+        7 => .Some(.PadL3)
+        8 => .Some(.PadR3)
+        9 => .Some(.PadL1)
+        10 => .Some(.PadR1)
+        11 => .Some(.PadUp)
+        12 => .Some(.PadDown)
+        13 => .Some(.PadLeft)
+        14 => .Some(.PadRight)
+        _ => .None
+    }
+}

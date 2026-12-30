@@ -1,0 +1,388 @@
+/// The GPU on this machine, offscreen. Direct3D 12 runs with its validation layer on and must stay
+/// silent. Vulkan runs without one, because the layer ships with the Vulkan SDK.
+namespace platform
+
+const BACKENDS: [Backend; 2] = [.Direct3d12, .Vulkan]
+
+priv fn how(b: Backend) -> GpuOptions { GpuOptions { backend: b, debug: b == Backend.Direct3d12 } }
+
+test "each backend opens under its own name with nothing to complain about" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            dbg(gpu.name())
+            assert gpu.driver() == match b { .Direct3d12 => "direct3d12", _ => "vulkan" }
+            gpu.close()
+        }
+        assert p.complaints() == []
+    }
+}
+
+test "a cleared texture reads back as the colour it was cleared to" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let t = gpu.texture(TextureSpec { width: 5, height: 3, format: .Rgba8, uses: TextureUse { target: true } })?
+            let c = gpu.commands()?
+            c.render([ColorTarget { texture: t, clear: .Some([1.0, 0.0, 0.2, 1.0]) }]).end()
+            c.submit()?
+            let pixels = gpu.read_texture(t)?
+            assert pixels.len() == 60
+            for i in 0..15 { assert pixels[i * 4..i * 4 + 4] == [255, 0, 51, 255] }
+        }
+        assert p.complaints() == []
+    }
+}
+
+test "bytes uploaded to a buffer come back the same, also at an offset" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let buffer = gpu.buffer(1024, compute_read: true)?
+            let staging = gpu.staging(4096)?
+            let c = gpu.commands()?
+            staging.u32s(gpu, buffer, 0, [1, 2, 3])
+            staging.f32s(gpu, buffer, 12, [1.0])
+            staging.flush(gpu, mut c)
+            c.submit()?
+            assert gpu.read_u32(buffer, 0, 4)? == [1, 2, 3, 0x3F80_0000]
+            gpu.release_staging(move staging)
+        }
+        assert p.complaints() == []
+    }
+}
+
+test "an upload that does not fit is reported by submit and never reaches the GPU" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        let gpu = Gpu.open(p, debug: true)?
+        defer gpu.close()
+        let buffer = gpu.buffer(16, compute_read: true)?
+        let staging = gpu.staging(1024)?
+        let c = gpu.commands()?
+        staging.u32s(gpu, buffer, 8, [1, 2, 3])
+        staging.flush(gpu, mut c)
+        let late = try c.submit()
+        assert late.err() == .Some(Error { what: "upload 12 bytes at 8", why: "the buffer holds 16 bytes" })
+
+        let big = gpu.buffer(4096, compute_read: true)?
+        let zeros: Vec<u8> = Vec.filled(2048, 0)
+        let c = gpu.commands()?
+        staging.bytes(gpu, big, 0, zeros)
+        staging.flush(gpu, mut c)
+        assert (try c.submit()).is_err()
+
+        // The error is told once. The next frame starts clean.
+        let c = gpu.commands()?
+        staging.u32s(gpu, buffer, 0, [7])
+        staging.flush(gpu, mut c)
+        c.submit()?
+        assert gpu.read_u32(buffer, 0, 1)? == [7]
+        gpu.release_staging(move staging)
+        assert p.complaints() == []
+    }
+}
+
+/// 32-bit atomics: 4096 threads add, take the maximum, set bits, and each claims its own slot.
+test "compute shaders count with atomics" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let words = gpu.buffer(4 * 5000, compute_write: true)?
+            let probe = gpu.compute(probe_atomics())?
+            let staging = gpu.staging(4 * 5000)?
+            let c = gpu.commands()?
+            let zeros: Vec<u32> = Vec.filled(5000, 0)
+            staging.u32s(gpu, words, 0, zeros)
+            staging.flush(gpu, mut c)
+            c.compute_uniform(0, [4096, 0, 0, 0])
+            let pass = c.compute([], [words])
+            pass.bind(probe)
+            pass.dispatch(64)
+            pass.end()
+            c.submit()?
+            let got = gpu.read_u32(words, 0, 5000)?
+            assert got[0] == 4096
+            assert got[1] == 4095
+            assert got[2] == 0xFFFF_FFFF
+            for i in 4..4100 { assert got[i] == 1 }
+            assert got[4100] == 0
+            gpu.release_staging(move staging)
+        }
+        assert p.complaints() == []
+    }
+}
+
+test "a compute shader reads and writes one storage texture" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let uses = TextureUse { compute_read_write: true }
+            assert gpu.supports(.R32Uint, uses)
+            let image = gpu.texture(TextureSpec { width: 16, height: 16, format: .R32Uint, uses })?
+            let probe = gpu.compute(probe_read_write())?
+            let staging = gpu.staging(4096)?
+            let start_: Vec<u8> = Vec.filled(1024, 0)
+            for i in 0..256 { start_[i * 4] = 100 }
+            let c = gpu.commands()?
+            staging.image(gpu, image, start_)
+            staging.flush(gpu, mut c)
+            let pass = c.compute([TextureWrite { texture: image }], [])
+            pass.bind(probe)
+            pass.dispatch(2, 2)
+            pass.end()
+            c.submit()?
+            let got = gpu.read_texture(image)?
+            for y in 0..16u64 {
+                for x in 0..16u64 { assert got[(y * 16 + x) * 4].to_u64() == 200 + x + y }
+            }
+            gpu.release_staging(move staging)
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// A compute shader writes 1024 draw records and one call draws them all. Each draw covers one
+/// 4 by 4 square, coloured by its first instance, so a missing or repeated draw shows.
+test "one indirect call runs a thousand draws that a compute shader wrote" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let args = gpu.buffer(1024 * 16, compute_write: true, indirect: true)?
+            let cells = gpu.buffer(1024 * 4, vertex: true)?
+            let target = gpu.texture(TextureSpec { width: 128, height: 128, format: .Rgba8, uses: TextureUse { target: true } })?
+            let writer = gpu.compute(probe_draws())?
+            let pipeline = gpu.pipeline(GraphicsSpec {
+                vertex: probe_cell_vs(), fragment: probe_cell_fs()
+                slots: [VertexSlot { attributes: [.U32], per_instance: true }]
+                outputs: [Output { format: .Rgba8 }]
+            })?
+            let numbers: Vec<u32> = []
+            for i in 0..1024u32 { numbers.push(i) }
+            let staging = gpu.staging(8192)?
+            let c = gpu.commands()?
+            staging.u32s(gpu, cells, 0, numbers)
+            staging.flush(gpu, mut c)
+            c.compute_uniform(0, [1024, 0, 0, 0])
+            let compute = c.compute([], [args])
+            compute.bind(writer)
+            compute.dispatch(16)
+            compute.end()
+            let pass = c.render([ColorTarget { texture: target, clear: .Some([0.0, 0.0, 0.0, 0.0]) }])
+            pass.bind(pipeline)
+            pass.vertices([cells])
+            pass.draw_indirect(args, 1024)
+            pass.end()
+            c.submit()?
+            let got = gpu.read_texture(target)?
+            for y in 0..128u64 {
+                for x in 0..128u64 {
+                    let at = (y * 128 + x) * 4
+                    let want_r = (x / 4).to_f32() / 31.0 * 255.0
+                    let want_g = (y / 4).to_f32() / 31.0 * 255.0
+                    assert (got[at].to_f32() - want_r).abs() <= 1.0
+                    assert (got[at + 1].to_f32() - want_g).abs() <= 1.0
+                    assert got[at + 2] == 255
+                }
+            }
+            gpu.release_staging(move staging)
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// 256 indexed records in one call. Each differs in first index, base vertex and first instance, the
+/// vertex shader pulls its corners from a storage buffer, and the fragment shader looks its colour up.
+test "one indexed indirect call draws every record with its own offsets" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let args = gpu.buffer(256 * 20, indirect: true)?
+            let indices = gpu.buffer(12 * 4, index: true)?
+            let corners = gpu.buffer(8 * 4 * 2, storage: true)?
+            let colors = gpu.buffer(256 * 16, storage: true)?
+            let cells = gpu.buffer(256 * 4, vertex: true)?
+            let target = gpu.texture(TextureSpec { width: 64, height: 64, format: .Rgba8, uses: TextureUse { target: true } })?
+            let pipeline = gpu.pipeline(GraphicsSpec {
+                vertex: probe_pull_vs(), fragment: probe_pull_fs()
+                slots: [VertexSlot { attributes: [.U32], per_instance: true }]
+                outputs: [Output { format: .Rgba8 }]
+            })?
+            let records: Vec<u32> = []
+            let numbers: Vec<u32> = []
+            let table: Vec<f32> = []
+            for i in 0..256u32 {
+                // Odd records use the second half of the index buffer, which counts from the other end.
+                records.push(6)
+                records.push(1)
+                records.push(if i % 2 == 0 { 0 } else { 6 })
+                records.push(if i % 3 == 0 { 0 } else { 4 })
+                records.push(i)
+                numbers.push(255 - i)
+                for v in [(i % 16).to_f32() / 15.0, (i / 16).to_f32() / 15.0, 0.4, 1.0] { table.push(v) }
+            }
+            let square: Vec<f32> = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
+            let staging = gpu.staging(1 << 16)?
+            let c = gpu.commands()?
+            staging.u32s(gpu, args, 0, records)
+            staging.u32s(gpu, indices, 0, [0, 1, 2, 0, 2, 3, 3, 2, 1, 3, 1, 0])
+            staging.f32s(gpu, corners, 0, square)
+            staging.f32s(gpu, colors, 0, table)
+            staging.u32s(gpu, cells, 0, numbers)
+            staging.flush(gpu, mut c)
+            let pass = c.render([ColorTarget { texture: target, clear: .Some([0.0, 0.0, 0.0, 0.0]) }])
+            pass.bind(pipeline)
+            pass.vertices([cells])
+            pass.indices(indices, true)
+            pass.vertex_buffers([corners])
+            pass.buffers([colors])
+            pass.draw_indexed_indirect(args, 256)
+            pass.end()
+            c.submit()?
+            let got = gpu.read_texture(target)?
+            for y in 0..64u64 {
+                for x in 0..64u64 {
+                    let at = (y * 64 + x) * 4
+                    assert (got[at].to_f32() - (x / 4).to_f32() * 17.0).abs() <= 1.0
+                    assert (got[at + 1].to_f32() - (y / 4).to_f32() * 17.0).abs() <= 1.0
+                    assert got[at + 2] == 102
+                }
+            }
+            gpu.release_staging(move staging)
+        }
+        assert p.complaints() == []
+    }
+}
+
+test "the GPU reads how much to dispatch from a buffer, and buffers copy to buffers" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let args = gpu.buffer(12, indirect: true)?
+            let words = gpu.buffer(4096, compute_write: true)?
+            let copy = gpu.buffer(4096, compute_read: true)?
+            let probe = gpu.compute(probe_atomics())?
+            let zeros: Vec<u32> = Vec.filled(1024, 0)
+            let staging = gpu.staging(1 << 14)?
+            let c = gpu.commands()?
+            staging.u32s(gpu, args, 0, [3, 2, 1])
+            staging.u32s(gpu, words, 0, zeros)
+            staging.flush(gpu, mut c)
+            c.compute_uniform(0, [0, 0, 0, 0])
+            let pass = c.compute([], [words])
+            pass.bind(probe)
+            pass.dispatch_indirect(args)
+            pass.end()
+            c.copy_buffer(words, copy, 4096)
+            c.submit()?
+            // 3 by 2 groups of 64 threads. The highest thread is 191.
+            assert gpu.read_u32(copy, 0, 2)? == [384, 191]
+            gpu.release_staging(move staging)
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// A shadow map: one pass writes only depth, and the next compares against it.
+test "a depth texture is written by one pass and compared by the next" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let shadow = gpu.texture(TextureSpec { width: 64, height: 4, format: .Depth32, uses: TextureUse { sampled: true, target: true } })?
+            let target = gpu.texture(TextureSpec { width: 64, height: 4, format: .Rgba8, uses: TextureUse { target: true } })?
+            let write = gpu.pipeline(GraphicsSpec { vertex: probe_cover_vs(), fragment: depth_fs(), depth: .Some(DepthTest {}) })?
+            let read = gpu.pipeline(GraphicsSpec { vertex: probe_cover_vs(), fragment: probe_shadow_fs(), outputs: [Output { format: .Rgba8 }] })?
+            let sampler = gpu.sampler(smooth: false, compare: .Some(.Less))?
+            let c = gpu.commands()?
+            let first = c.render([], .Some(DepthTarget { texture: shadow, keep: true }))
+            first.bind(write)
+            first.draw(3)
+            first.end()
+            let second = c.render([ColorTarget { texture: target, clear: .Some([0.0, 0.0, 0.0, 0.0]) }])
+            second.bind(read)
+            second.textures([Sampled { texture: shadow, sampler }])
+            second.draw(3)
+            second.end()
+            c.submit()?
+            // Depth goes from 0 to 1 across 64 pixels, so 0.5 is less than it in the right half.
+            let got = gpu.read_texture(target)?
+            for x in 0..64u64 { assert got[x * 4] == if x < 32 { 0 } else { 255 } }
+        }
+        assert p.complaints() == []
+    }
+}
+
+test "layers of an array and half floats are drawn and read one by one" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        for b in BACKENDS {
+            let gpu = Gpu.open(p, how(b))?
+            defer gpu.close()
+            let t = gpu.texture(TextureSpec { width: 2, height: 2, format: .Rgba16Float, uses: TextureUse { sampled: true, target: true }, shape: .Array, layers: 3 })?
+            let c = gpu.commands()?
+            for layer in 0..3u32 {
+                c.render([ColorTarget { texture: t, layer, clear: .Some([(layer + 1).to_f32() * 2.0, 0.0, 0.0, 1.0]) }]).end()
+            }
+            c.submit()?
+            // 2, 4 and 6 as half floats. They are above 1, so nothing was clamped.
+            let want: [u8; 3] = [0x40, 0x44, 0x46]
+            for layer in 0..3u32 {
+                let got = gpu.read_texture(t, layer)?
+                assert got.len() == 32
+                assert got[0] == 0 && got[1] == want[layer.to_u64()]
+            }
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// Proves that a quiet run means something. SDL finds the first mistake itself. Only Direct3D's own
+/// validation layer can see the second one: a vertex shader input that no buffer feeds.
+test "SDL and the validation layer both report real mistakes" {
+    provide { Native } {
+        let p = start(video: true)?
+        defer stop(move p)
+        let gpu = Gpu.open(p, backend: .Direct3d12, debug: true)?
+        defer gpu.close()
+        let t = gpu.texture(TextureSpec { width: 4, height: 4, format: .Rgba8, uses: TextureUse { target: true } })?
+        let c = gpu.commands()?
+        let pass = c.render([ColorTarget { texture: t, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+        pass.draw(3)
+        pass.end()
+        c.submit()?
+        let first = p.complaints()
+        assert first.len() == 1 && first[0].contains("Graphics pipeline not bound")
+
+        let unfed = GraphicsSpec { vertex: probe_cell_vs(), fragment: probe_cell_fs(), outputs: [Output { format: .Rgba8 }] }
+        assert (try gpu.pipeline(unfed)).is_err()
+        assert p.complaints().any({ line => line.contains("D3D12 ERROR") })
+    }
+}
