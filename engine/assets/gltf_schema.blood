@@ -1,0 +1,773 @@
+/// The JSON half of a glTF file, turned into plain data. Nothing here reads a buffer.
+namespace assets
+
+@derive(Copy, Eq)
+priv enum Comp { I8, U8, I16, U16, U32, F32 }
+
+priv fn comp_size(c: Comp) -> u64 { match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4 } }
+
+priv struct BufferInfo { uri: Option<str>, length: u64 }
+
+/// `stride` 0 means tightly packed.
+@derive(Copy)
+priv struct ViewInfo { buffer: u32, offset: u64, length: u64, stride: u64 }
+
+@derive(Copy)
+priv struct SparseInfo { count: u64, index_view: u32, index_offset: u64, index_comp: Comp, value_view: u32, value_offset: u64 }
+
+@derive(Copy)
+priv struct AccessorInfo {
+    view: Option<u32>
+    offset: u64
+    comp: Comp
+    normalized: bool
+    count: u64
+    /// Numbers per element: 1 to 4, 9 for a 3x3 matrix and 16 for a 4x4 one. A 2x2 matrix has 4.
+    width: u64
+    /// Rows per column when it is a matrix, else 0. Matrix columns start on four-byte boundaries.
+    rows: u64
+    sparse: Option<SparseInfo>
+}
+
+@derive(Copy)
+priv struct TargetInfo { position: Option<u32>, normal: Option<u32>, tangent: Option<u32> }
+
+priv struct PrimInfo {
+    place: str
+    position: Option<u32>
+    normal: Option<u32>
+    tangent: Option<u32>
+    uv0: Option<u32>
+    uv1: Option<u32>
+    color: Option<u32>
+    joints: Vec<u32>
+    weights: Vec<u32>
+    indices: Option<u32>
+    material: Option<u32>
+    mode: u64
+    targets: Vec<TargetInfo>
+}
+
+priv struct ChannelInfo { place: str, node: u32, property: Property, curve: Curve, input: u32, output: u32 }
+priv struct ClipInfo { channels: Vec<ChannelInfo> }
+
+priv struct TextureInfo { image: Option<u32>, sampler: Sampler, needs: str }
+
+/// An image inside the file. `.None` for one in a file of its own.
+@derive(Copy)
+priv struct ImageInfo { view: Option<u32> }
+
+priv struct Schema {
+    buffers: Vec<BufferInfo> = []
+    views: Vec<ViewInfo> = []
+    accessors: Vec<AccessorInfo> = []
+    prims: Vec<Vec<PrimInfo>> = []
+    clips: Vec<ClipInfo> = []
+    /// By skin: its inverse bind matrices.
+    binds: Vec<Option<u32>> = []
+    images: Vec<ImageInfo> = []
+    /// Everything that needs no buffer is already in here.
+    model: Model = Model {}
+}
+
+/// Where the JSON and the binary chunk are in a file.
+@derive(Copy)
+priv struct Container { json_from: u64, json_to: u64, bin_from: u64, bin_to: u64, has_bin: bool }
+
+priv const GLB_MAGIC: u32 = 0x4654_6C67
+priv const CHUNK_JSON: u32 = 0x4E4F_534A
+priv const CHUNK_BIN: u32 = 0x004E_4942
+
+priv fn is_glb(bytes: [u8]) -> bool { bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == GLB_MAGIC }
+
+/// How much JSON a file holds, for guessing how long it takes to read.
+priv fn json_length(bytes: [u8]) -> u64 {
+    if !is_glb(bytes) || bytes.len() < 20 { return bytes.len() }
+    std.num.min(std.bytes.load_u32_le(bytes, 12).to_u64(), bytes.len())
+}
+
+/// Finds the chunks of a GLB file, or takes the whole file as JSON.
+priv fn find_container(bytes: [u8]) -> Container fails { Error } {
+    if !is_glb(bytes) {
+        let from: u64 = if std.bytes.starts_with(bytes, b"\xEF\xBB\xBF") { 3 } else { 0 }
+        let first = from
+        while first < bytes.len() && std.bytes.is_space(bytes[first]) { first += 1 }
+        if first == bytes.len() { fail bad("", "the file is empty") }
+        if bytes[first] != '{' { fail bad("", "is neither glTF JSON nor a GLB file") }
+        return Container { json_from: from, json_to: bytes.len(), bin_from: 0, bin_to: 0, has_bin: false }
+    }
+    if bytes.len() < 20 { fail bad("GLB header", "the file was cut off after ${bytes.len()} bytes") }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version != 2 { fail bad("GLB header", "is version $version, and only version 2 is supported. Export it again as glTF 2.0") }
+    let total = std.bytes.load_u32_le(bytes, 8).to_u64()
+    if total > bytes.len() { fail bad("GLB header", "promises $total bytes and the file has ${bytes.len()}, so it was cut off") }
+    let found = Container { json_from: 0, json_to: 0, bin_from: 0, bin_to: 0, has_bin: false }
+    let at: u64 = 12
+    let n: u64 = 0
+    while at + 8 <= total {
+        let length = std.bytes.load_u32_le(bytes, at).to_u64()
+        let kind = std.bytes.load_u32_le(bytes, at + 4)
+        let from = at + 8
+        if from + length > total { fail bad("GLB chunk $n", "runs past the end of the file") }
+        if n == 0 {
+            if kind != CHUNK_JSON { fail bad("GLB chunk 0", "must hold the JSON") }
+            found.json_from = from
+            found.json_to = from + length
+        } else if kind == CHUNK_BIN && !found.has_bin {
+            found.has_bin = true
+            found.bin_from = from
+            found.bin_to = from + length
+        }
+        at = from + length
+        n += 1
+    }
+    if n == 0 { fail bad("GLB header", "is followed by no chunk") }
+    found
+}
+
+/// The extensions whose data this reader uses.
+priv const KNOWN_EXTENSIONS: [str; 6] = [
+    "KHR_lights_punctual", "KHR_materials_unlit", "KHR_materials_emissive_strength",
+    "KHR_texture_transform", "KHR_mesh_quantization", "EXT_texture_webp",
+]
+
+priv fn check_asset(root: std.json.DocNode) fails { Error } {
+    let .Some(asset) = get_object(root, "asset", "")? else { fail bad("asset", "is missing, so this is not a glTF 2.0 file") }
+    let version = get_text(asset, "version", "asset")? ?? ""
+    if !version.starts_with("2.") { fail bad("asset.version", "is `$version`, and only glTF 2 is supported. Export it again as glTF 2.0") }
+    let least = get_text(asset, "minVersion", "asset")? ?? "2.0"
+    if least != "2.0" { fail bad("asset.minVersion", "is `$least`, and this reader knows glTF 2.0") }
+    let .Some(needed) = get_list(root, "extensionsRequired", "")? else { return }
+    let it = needed.elems()
+    while it.next(needed) is .Some(e) {
+        let .Some(name) = e.as_str() else { fail bad("extensionsRequired", "must hold names") }
+        let known = false
+        for k in KNOWN_EXTENSIONS { if name == k { known = true } }
+        if !known { fail bad("extensionsRequired", "the file needs `$name`, which is not supported. Export it again without that extension") }
+    }
+}
+
+priv fn has_extension(n: std.json.DocNode, name: str, place: str) -> bool fails { Error } {
+    let .Some(all) = get_object(n, "extensions", place)? else { return false }
+    get_object(all, name, place)?.is_some()
+}
+
+priv fn parse_schema(path: str, json: [u8], has_bin: bool) -> Schema fails { Error } {
+    let doc = parse_object(json)?
+    let root = doc.root()
+    check_asset(root)?
+    let s = Schema {}
+    read_buffers(root, has_bin, mut s)?
+    read_accessors(root, mut s)?
+    read_images(root, path, mut s)?
+    let textures = read_textures(root, s.images.len())?
+    read_materials(root, textures, mut s)?
+    read_meshes(root, mut s)?
+    read_cameras(root, mut s.model)?
+    read_lights(root, mut s.model)?
+    read_nodes(root, mut s.model)?
+    link_nodes(mut s.model)?
+    read_scenes(root, mut s.model)?
+    read_skins(root, mut s)?
+    check_node_uses(s.model)?
+    read_clips(root, mut s)?
+    s
+}
+
+priv fn read_buffers(root: std.json.DocNode, has_bin: bool, mut s: Schema) fails { Error } {
+    if get_list(root, "buffers", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(b) {
+            let place = "buffers[${s.buffers.len()}]"
+            let .Some(length) = get_whole(b, "byteLength", place)? else { fail bad(place, "has no byteLength") }
+            let uri = get_text(b, "uri", place)?
+            if uri.is_none() && !(s.buffers.is_empty() && has_bin) {
+                fail bad(place, "has no uri, and the file has no binary chunk for it")
+            }
+            s.buffers.push(BufferInfo { uri, length })
+        }
+    }
+    if get_list(root, "bufferViews", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            let place = "bufferViews[${s.views.len()}]"
+            let .Some(buffer) = get_index(v, "buffer", place, s.buffers.len(), "buffers")? else { fail bad(place, "has no buffer") }
+            let .Some(length) = get_whole(v, "byteLength", place)? else { fail bad(place, "has no byteLength") }
+            let offset = get_whole(v, "byteOffset", place)? ?? 0
+            let stride = get_whole(v, "byteStride", place)? ?? 0
+            if stride != 0 && (stride < 4 || stride > 252 || stride % 4 != 0) {
+                fail bad("$place.byteStride", "is $stride, and it must be a multiple of 4 from 4 to 252")
+            }
+            let have = s.buffers[buffer.to_u64()].length
+            if offset + length > have { fail bad(place, "ends at byte ${offset + length}, and buffers[$buffer] has $have") }
+            s.views.push(ViewInfo { buffer, offset, length, stride })
+        }
+    }
+}
+
+priv fn to_comp(n: std.json.DocNode, place: str) -> Comp fails { Error } {
+    match get_whole(n, "componentType", place)? ?? 0 {
+        5120 => .I8,
+        5121 => .U8,
+        5122 => .I16,
+        5123 => .U16,
+        5125 => .U32,
+        5126 => .F32,
+        x => { fail bad("$place.componentType", "is $x, which glTF does not define") },
+    }
+}
+
+priv fn read_accessors(root: std.json.DocNode, mut s: Schema) fails { Error } {
+    let .Some(list) = get_list(root, "accessors", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(a) {
+        let place = "accessors[${s.accessors.len()}]"
+        let comp = to_comp(a, place)?
+        let kind = get_text(a, "type", place)? ?? ""
+        let (width, rows): (u64, u64) = if kind == "SCALAR" { (1, 0) } else if kind == "VEC2" { (2, 0) } else if kind == "VEC3" { (3, 0) }
+            else if kind == "VEC4" { (4, 0) } else if kind == "MAT2" { (4, 2) } else if kind == "MAT3" { (9, 3) }
+            else if kind == "MAT4" { (16, 4) } else { fail bad("$place.type", "is `$kind`, which glTF does not define") }
+        let count = get_whole(a, "count", place)? ?? 0
+        if count == 0 { fail bad("$place.count", "must be 1 or more") }
+        let normalized = get_flag(a, "normalized", place)?
+        if normalized && (comp == .U32 || comp == .F32) { fail bad("$place.normalized", "goes only with 8-bit and 16-bit numbers") }
+        let info = AccessorInfo {
+            view: get_index(a, "bufferView", place, s.views.len(), "bufferViews")?,
+            offset: get_whole(a, "byteOffset", place)? ?? 0,
+            comp, normalized, count, width, rows, sparse: .None,
+        }
+        if info.view is .Some(v) { let _ = locate(s.views, info, v, info.offset, count, place)? }
+        if get_object(a, "sparse", place)? is .Some(sp) { info.sparse = .Some(read_sparse(sp, "$place.sparse", s.views, info)?) }
+        s.accessors.push(info)
+    }
+}
+
+priv fn read_sparse(n: std.json.DocNode, place: str, views: Vec<ViewInfo>, a: AccessorInfo) -> SparseInfo fails { Error } {
+    let count = get_whole(n, "count", place)? ?? 0
+    if count == 0 || count > a.count { fail bad("$place.count", "is $count, and it must be from 1 to ${a.count}") }
+    let .Some(at) = get_object(n, "indices", place)? else { fail bad(place, "has no indices") }
+    let .Some(to) = get_object(n, "values", place)? else { fail bad(place, "has no values") }
+    let .Some(index_view) = get_index(at, "bufferView", "$place.indices", views.len(), "bufferViews")? else { fail bad("$place.indices", "has no bufferView") }
+    let .Some(value_view) = get_index(to, "bufferView", "$place.values", views.len(), "bufferViews")? else { fail bad("$place.values", "has no bufferView") }
+    let index_comp = to_comp(at, "$place.indices")?
+    if index_comp != .U8 && index_comp != .U16 && index_comp != .U32 { fail bad("$place.indices.componentType", "must be an unsigned whole number type") }
+    let out = SparseInfo {
+        count, index_view, index_comp, value_view,
+        index_offset: get_whole(at, "byteOffset", "$place.indices")? ?? 0,
+        value_offset: get_whole(to, "byteOffset", "$place.values")? ?? 0,
+    }
+    let one = AccessorInfo { comp: index_comp, width: 1, rows: 0, normalized: false, ..a }
+    let _ = locate(views, one, index_view, out.index_offset, count, "$place.indices")?
+    let _ = locate(views, a, value_view, out.value_offset, count, "$place.values")?
+    out
+}
+
+/// The bytes one element takes, with the padding between matrix columns.
+priv fn AccessorInfo.element_size(a: AccessorInfo) -> u64 {
+    if a.rows == 0 { return a.width * comp_size(a.comp) }
+    a.rows * ((a.rows * comp_size(a.comp) + 3) / 4 * 4)
+}
+
+/// Where elements lie in a buffer: the first byte of the first one, and the distance to the next.
+@derive(Copy)
+priv struct Span { buffer: u64, from: u64, stride: u64 }
+
+/// Fails when `count` elements from `offset` on do not fit in the view.
+priv fn locate(views: Vec<ViewInfo>, a: AccessorInfo, view: u32, offset: u64, count: u64, place: str) -> Span fails { Error } {
+    let v = views[view.to_u64()]
+    let size = a.element_size()
+    let stride = if v.stride == 0 { size } else { v.stride }
+    if stride < size { fail bad(place, "has elements of $size bytes, and bufferViews[$view] steps only $stride") }
+    let end = offset + (count - 1) * stride + size
+    if end > v.length { fail bad(place, "needs $end bytes of bufferViews[$view], which has ${v.length}") }
+    Span { buffer: v.buffer.to_u64(), from: v.offset + offset, stride }
+}
+
+priv fn read_images(root: std.json.DocNode, path: str, mut s: Schema) fails { Error } {
+    let .Some(list) = get_list(root, "images", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "images[${s.images.len()}]"
+        let view = get_index(n, "bufferView", place, s.views.len(), "bufferViews")?
+        let uri = get_text(n, "uri", place)?
+        s.images.push(ImageInfo { view })
+        if view.is_some() {
+            if uri.is_some() { fail bad(place, "has both a uri and a bufferView, and it needs exactly one") }
+            // The buffers are not here yet. `Gltf` fills the bytes in.
+            s.model.images.push(ImageSource.Embedded { bytes: [] })
+            continue
+        }
+        let .Some(text) = uri else { fail bad(place, "has neither a uri nor a bufferView") }
+        if text.starts_with("data:") {
+            s.model.images.push(ImageSource.Embedded { bytes: decode_data_uri(text, place)? })
+        } else {
+            let file = resolve(path, text) catch { e => { fail bad("$place.uri", e.why) } }
+            s.model.images.push(ImageSource.File { path: file })
+        }
+    }
+}
+
+/// The bytes of a `data:` address.
+priv fn decode_data_uri(uri: str, place: str) -> Vec<u8> fails { Error } {
+    let all: [u8] = uri
+    let comma = std.bytes.find_byte(all, 0, all.len(), ',')
+    if comma == all.len() { fail bad("$place.uri", "is a `data:` address without a comma") }
+    if !std.bytes.ends_with(all[0..comma], b";base64") { fail bad("$place.uri", "is a `data:` address that is not base64") }
+    let body = all[(comma + 1)..]
+    try { std.enc.base64_decode_vec(body, .Standard)? } catch { std.Malformed { at } => { fail bad("$place.uri", "has bad base64 at character $at") } }
+}
+
+priv fn read_textures(root: std.json.DocNode, images: u64) -> Vec<TextureInfo> fails { Error } {
+    let samplers: Vec<Sampler> = []
+    if get_list(root, "samplers", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) { samplers.push(read_sampler(n, "samplers[${samplers.len()}]")?) }
+    }
+    let out: Vec<TextureInfo> = []
+    let .Some(list) = get_list(root, "textures", "")? else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "textures[${out.len()}]"
+        let sampler = if get_index(n, "sampler", place, samplers.len(), "samplers")? is .Some(i) { samplers[i.to_u64()] } else { Sampler {} }
+        let image = get_index(n, "source", place, images, "images")?
+        if get_object(n, "extensions", place)? is .Some(all) && get_object(all, "EXT_texture_webp", place)? is .Some(webp) { image = get_index(webp, "source", place, images, "images")? }
+        let needs = "an image"
+        if image.is_none() && get_object(n, "extensions", place)? is .Some(e) {
+            let fields = e.fields()
+            if fields.next(e) is .Some(f) { needs = f.key_str() }
+        }
+        out.push(TextureInfo { image, sampler, needs })
+    }
+    out
+}
+
+priv fn read_sampler(n: std.json.DocNode, place: str) -> Sampler fails { Error } {
+    let out = Sampler {
+        wrap_u: to_wrap(get_whole(n, "wrapS", place)? ?? 10497, "$place.wrapS")?,
+        wrap_v: to_wrap(get_whole(n, "wrapT", place)? ?? 10497, "$place.wrapT")?,
+    }
+    match get_whole(n, "magFilter", place)? ?? 9729 {
+        9728 => { out.mag = .Nearest },
+        9729 => { out.mag = .Linear },
+        x => { fail bad("$place.magFilter", "is $x, which glTF does not define") },
+    }
+    let (min, mip): (Filter, Option<Filter>) = match get_whole(n, "minFilter", place)? ?? 9987 {
+        9728 => (.Nearest, .None),
+        9729 => (.Linear, .None),
+        9984 => (.Nearest, .Some(.Nearest)),
+        9985 => (.Linear, .Some(.Nearest)),
+        9986 => (.Nearest, .Some(.Linear)),
+        9987 => (.Linear, .Some(.Linear)),
+        x => { fail bad("$place.minFilter", "is $x, which glTF does not define") },
+    }
+    out.min = min
+    out.mip = mip
+    out
+}
+
+priv fn to_wrap(x: u64, place: str) -> Wrap fails { Error } {
+    match x {
+        10497 => .Repeat,
+        33071 => .Clamp,
+        33648 => .Mirror,
+        _ => { fail bad(place, "is $x, which glTF does not define") },
+    }
+}
+
+priv fn read_slot<T>(n: std.json.DocNode, key: str, place: str, textures: Vec<TextureInfo>) -> Option<Slot<T>> fails { Error } {
+    let .Some(t) = get_object(n, key, place)? else { return .None }
+    let here = "$place.$key"
+    let .Some(index) = get_index(t, "index", here, textures.len(), "textures")? else { fail bad(here, "has no index") }
+    let .Some(image) = textures[index.to_u64()].image else {
+        fail bad("textures[$index]", "uses ${textures[index.to_u64()].needs}, which is not supported. Export it again with PNG or JPEG images")
+    }
+    let uv_set = get_whole(t, "texCoord", here)? ?? 0
+    let slot: Slot<T> = Slot { image, sampler: textures[index.to_u64()].sampler }
+    if get_object(t, "extensions", here)? is .Some(all) && get_object(all, "KHR_texture_transform", here)? is .Some(x) {
+        slot.offset = get_vec2(x, "offset", here)? ?? math.Vec2.ZERO
+        slot.scale = get_vec2(x, "scale", here)? ?? math.Vec2.ONE
+        slot.rotation = get_number(x, "rotation", here)? ?? 0.0
+        uv_set = get_whole(x, "texCoord", here)? ?? uv_set
+    }
+    if uv_set > 1 { fail bad("$here.texCoord", "is $uv_set, and only UV sets 0 and 1 are read") }
+    slot.uv_set = uv_set.to_u32()
+    .Some(slot)
+}
+
+/// Where the slot reads the image for this vertex UV.
+pub fn Slot.place<T>(s: Slot<T>, uv: math.Vec2) -> math.Vec2 {
+    let x = uv.x * s.scale.x
+    let y = uv.y * s.scale.y
+    let c = std.f32.cos(s.rotation)
+    let n = std.f32.sin(s.rotation)
+    math.Vec2.new(s.offset.x + c * x - n * y, s.offset.y + n * x + c * y)
+}
+
+priv fn read_materials(root: std.json.DocNode, textures: Vec<TextureInfo>, mut s: Schema) fails { Error } {
+    let .Some(list) = get_list(root, "materials", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "materials[${s.model.materials.len()}]"
+        let m = Material { name: get_text(n, "name", place)? ?? "" }
+        if get_object(n, "pbrMetallicRoughness", place)? is .Some(p) {
+            let here = "$place.pbrMetallicRoughness"
+            if get_numbers(p, "baseColorFactor", here, 4)? is .Some(c) { m.base_color = math.Vec4.new(c[0], c[1], c[2], c[3]) }
+            m.metallic = get_number(p, "metallicFactor", here)? ?? 1.0
+            m.roughness = get_number(p, "roughnessFactor", here)? ?? 1.0
+            m.base_color_map = read_slot<ColorTexture>(p, "baseColorTexture", here, textures)?
+            m.metallic_roughness_map = read_slot<DataTexture>(p, "metallicRoughnessTexture", here, textures)?
+        }
+        m.normal_map = read_slot<DataTexture>(n, "normalTexture", place, textures)?
+        if get_object(n, "normalTexture", place)? is .Some(t) { m.normal_scale = get_number(t, "scale", place)? ?? 1.0 }
+        m.occlusion_map = read_slot<DataTexture>(n, "occlusionTexture", place, textures)?
+        if get_object(n, "occlusionTexture", place)? is .Some(t) { m.occlusion_strength = get_number(t, "strength", place)? ?? 1.0 }
+        m.emissive_map = read_slot<ColorTexture>(n, "emissiveTexture", place, textures)?
+        m.emissive = get_vec3(n, "emissiveFactor", place)? ?? math.Vec3.ZERO
+        if get_object(n, "extensions", place)? is .Some(all) && get_object(all, "KHR_materials_emissive_strength", place)? is .Some(x) {
+            m.emissive = m.emissive.scale(get_number(x, "emissiveStrength", place)? ?? 1.0)
+            if !m.emissive.is_finite() { fail bad("$place.emissiveFactor", "is too large for a 32-bit float") }
+        }
+        let mode = get_text(n, "alphaMode", place)? ?? "OPAQUE"
+        let cutoff = get_number(n, "alphaCutoff", place)? ?? 0.5
+        m.alpha = if mode == "OPAQUE" { .Opaque } else if mode == "MASK" { Alpha.Mask { cutoff } } else if mode == "BLEND" { .Blend }
+            else { fail bad("$place.alphaMode", "is `$mode`, which glTF does not define") }
+        m.double_sided = get_flag(n, "doubleSided", place)?
+        m.unlit = has_extension(n, "KHR_materials_unlit", place)?
+        s.model.materials.push(move m)
+    }
+}
+
+priv fn read_meshes(root: std.json.DocNode, mut s: Schema) fails { Error } {
+    let .Some(list) = get_list(root, "meshes", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "meshes[${s.prims.len()}]"
+        let mesh = Mesh { name: get_text(n, "name", place)? ?? "" }
+        let .Some(prims) = get_list(n, "primitives", place)? else { fail bad(place, "has no primitives") }
+        let infos: Vec<PrimInfo> = []
+        let morphs: u64 = 0
+        let walk = prims.elems()
+        while walk.next(prims) is .Some(p) {
+            let info = read_primitive(p, "$place.primitives[${infos.len()}]", s)?
+            if info.targets.len() > 0 {
+                if morphs > 0 && morphs != info.targets.len() { fail bad(info.place, "has ${info.targets.len()} morph targets, and another part of the mesh has $morphs") }
+                morphs = info.targets.len()
+            }
+            infos.push(move info)
+        }
+        mesh.weights = get_numbers(n, "weights", place, 0)? ?? Vec.filled(morphs, 0.0)
+        if mesh.weights.len() != morphs { fail bad("$place.weights", "has ${mesh.weights.len()} numbers for $morphs morph targets") }
+        if n.get("extras") is .Some(extras) && extras.get("targetNames") is .Some(names) && names.is_array() && names.len() == morphs {
+            let e = names.elems()
+            while e.next(names) is .Some(x) { mesh.morph_names.push(x.as_str() ?? "") }
+        }
+        s.model.meshes.push(move mesh)
+        s.prims.push(move infos)
+    }
+}
+
+priv fn read_primitive(p: std.json.DocNode, place: str, s: Schema) -> PrimInfo fails { Error } {
+    let .Some(a) = get_object(p, "attributes", place)? else { fail bad(place, "has no attributes") }
+    let here = "$place.attributes"
+    let count = s.accessors.len()
+    let out = PrimInfo {
+        place: place.clone(),
+        position: get_index(a, "POSITION", here, count, "accessors")?,
+        normal: get_index(a, "NORMAL", here, count, "accessors")?,
+        tangent: get_index(a, "TANGENT", here, count, "accessors")?,
+        uv0: get_index(a, "TEXCOORD_0", here, count, "accessors")?,
+        uv1: get_index(a, "TEXCOORD_1", here, count, "accessors")?,
+        color: get_index(a, "COLOR_0", here, count, "accessors")?,
+        joints: [], weights: [],
+        indices: get_index(p, "indices", place, count, "accessors")?,
+        material: get_index(p, "material", place, s.model.materials.len(), "materials")?,
+        mode: get_whole(p, "mode", place)? ?? 4,
+        targets: [],
+    }
+    if out.mode > 6 { fail bad("$place.mode", "is ${out.mode}, which glTF does not define") }
+    let set: u64 = 0
+    while get_index(a, "JOINTS_$set", here, count, "accessors")? is .Some(j) {
+        let .Some(w) = get_index(a, "WEIGHTS_$set", here, count, "accessors")? else { fail bad(here, "has JOINTS_$set and no WEIGHTS_$set") }
+        out.joints.push(j)
+        out.weights.push(w)
+        set += 1
+    }
+    if get_list(p, "targets", place)? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(t) {
+            let at = "$place.targets[${out.targets.len()}]"
+            out.targets.push(TargetInfo {
+                position: get_index(t, "POSITION", at, count, "accessors")?,
+                normal: get_index(t, "NORMAL", at, count, "accessors")?,
+                tangent: get_index(t, "TANGENT", at, count, "accessors")?,
+            })
+        }
+    }
+    out
+}
+
+priv fn read_cameras(root: std.json.DocNode, mut m: Model) fails { Error } {
+    let .Some(list) = get_list(root, "cameras", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "cameras[${m.cameras.len()}]"
+        let name = get_text(n, "name", place)? ?? ""
+        let kind = get_text(n, "type", place)? ?? ""
+        if kind != "perspective" && kind != "orthographic" { fail bad("$place.type", "is `$kind`, which glTF does not define") }
+        let .Some(c) = get_object(n, kind, place)? else { fail bad(place, "has no `$kind`") }
+        let here = "$place.$kind"
+        let near = needed_number(c, "znear", here)?
+        let lens = if kind == "perspective" {
+            let far = get_number(c, "zfar", here)?
+            let fov_y = needed_number(c, "yfov", here)?
+            if !(near > 0.0) { fail bad("$here.znear", "must be above 0") }
+            if !(fov_y > 0.0) { fail bad("$here.yfov", "must be above 0") }
+            if far is .Some(f) && f <= near { fail bad("$here.zfar", "must be above znear") }
+            Lens.Perspective { fov_y, aspect: get_number(c, "aspectRatio", here)?, near, far }
+        } else {
+            let far = needed_number(c, "zfar", here)?
+            if far <= near { fail bad("$here.zfar", "must be above znear") }
+            Lens.Orthographic { half_width: needed_number(c, "xmag", here)?, half_height: needed_number(c, "ymag", here)?, near, far }
+        }
+        m.cameras.push(Camera { name, lens })
+    }
+}
+
+priv fn needed_number(n: std.json.DocNode, key: str, place: str) -> f32 fails { Error } {
+    let .Some(x) = get_number(n, key, place)? else { fail bad(place, "has no $key") }
+    x
+}
+
+priv fn read_lights(root: std.json.DocNode, mut m: Model) fails { Error } {
+    let .Some(every) = get_object(root, "extensions", "")? else { return }
+    let .Some(all) = get_object(every, "KHR_lights_punctual", "extensions")? else { return }
+    let .Some(list) = get_list(all, "lights", "KHR_lights_punctual")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "lights[${m.lights.len()}]"
+        let kind = get_text(n, "type", place)? ?? ""
+        let shape: LightShape = if kind == "directional" { .Sun } else if kind == "point" { .Point } else if kind == "spot" {
+            let inner: f32 = 0.0
+            let outer: f32 = 0.7853982
+            if get_object(n, "spot", place)? is .Some(cone) {
+                inner = get_number(cone, "innerConeAngle", place)? ?? inner
+                outer = get_number(cone, "outerConeAngle", place)? ?? outer
+            }
+            if inner < 0.0 || outer <= inner { fail bad("$place.spot", "needs an outerConeAngle above its innerConeAngle") }
+            LightShape.Spot { inner, outer }
+        } else { fail bad("$place.type", "is `$kind`, and it must be directional, point or spot") }
+        m.lights.push(Light {
+            name: get_text(n, "name", place)? ?? "",
+            shape,
+            color: get_vec3(n, "color", place)? ?? math.Vec3.ONE,
+            intensity: get_number(n, "intensity", place)? ?? 1.0,
+            range: get_number(n, "range", place)?,
+        })
+    }
+}
+
+priv fn read_nodes(root: std.json.DocNode, mut m: Model) fails { Error } {
+    let .Some(list) = get_list(root, "nodes", "")? else { return }
+    let total = list.len()
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "nodes[${m.nodes.len()}]"
+        let node = Node {
+            name: get_text(n, "name", place)? ?? "",
+            mesh: get_index(n, "mesh", place, m.meshes.len(), "meshes")?,
+            camera: get_index(n, "camera", place, m.cameras.len(), "cameras")?,
+            weights: get_numbers(n, "weights", place, 0)? ?? [],
+        }
+        if get_list(root, "skins", "")? is .Some(skins) { node.skin = get_index(n, "skin", place, skins.len(), "skins")? }
+        else if n.get("skin").is_some() { fail bad("$place.skin", "names a skin, and the file has none") }
+        if get_object(n, "extensions", place)? is .Some(all) && get_object(all, "KHR_lights_punctual", place)? is .Some(x) { node.light = get_index(x, "light", place, m.lights.len(), "lights")? }
+        if get_numbers(n, "matrix", place, 16)? is .Some(v) {
+            place_by_matrix(mut node, v, "$place.matrix")?
+        } else {
+            node.translation = get_vec3(n, "translation", place)? ?? math.Vec3.ZERO
+            node.scale = get_vec3(n, "scale", place)? ?? math.Vec3.ONE
+            if get_numbers(n, "rotation", place, 4)? is .Some(q) {
+                let .Some(turn) = math.Quat.from_xyzw(q[0], q[1], q[2], q[3]).try_normalize() else { fail bad("$place.rotation", "is not a rotation, because its length is 0") }
+                node.rotation = turn
+            }
+        }
+        if get_list(n, "children", place)? is .Some(kids) {
+            let k = kids.elems()
+            while k.next(kids) is .Some(c) {
+                let .Some(x) = whole(c) else { fail bad("$place.children", "must hold whole numbers") }
+                node.children.push(checked_index(x, "$place.children", total, "nodes")?)
+            }
+        }
+        m.nodes.push(move node)
+    }
+}
+
+/// Splits a column-major matrix into scale, rotation and translation.
+priv fn place_by_matrix(mut n: Node, v: Vec<f32>, place: str) fails { Error } {
+    let x = math.Vec3.new(v[0], v[1], v[2])
+    let y = math.Vec3.new(v[4], v[5], v[6])
+    let z = math.Vec3.new(v[8], v[9], v[10])
+    if v[3] != 0.0 || v[7] != 0.0 || v[11] != 0.0 || v[15] != 1.0 { fail bad(place, "has a last row that is not 0, 0, 0, 1") }
+    n.translation = math.Vec3.new(v[12], v[13], v[14])
+    let size = math.Vec3.new(x.length(), y.length(), z.length())
+    // A mirrored matrix gets the minus sign on X. Any one axis would do.
+    if x.cross(y).dot(z) < 0.0 { size.x = 0.0 - size.x }
+    n.scale = size
+    if size.x == 0.0 || size.y == 0.0 || size.z == 0.0 { return }
+    let ux = x.scale(1.0 / size.x)
+    let uy = y.scale(1.0 / size.y)
+    let uz = z.scale(1.0 / size.z)
+    if ux.dot(uy).abs() > 0.001 || uy.dot(uz).abs() > 0.001 || uz.dot(ux).abs() > 0.001 {
+        fail bad(place, "is skewed, and a node can only move, turn and scale. Apply the transform before you export")
+    }
+    n.rotation = turn_of(ux, uy, uz)
+}
+
+/// The rotation that takes the axes to these three.
+priv fn turn_of(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        let s = std.f32.sqrt(trace + 1.0) * 2.0
+        math.Quat.from_xyzw((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25 * s)
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.sqrt(1.0 + x.x - y.y - z.z) * 2.0
+        math.Quat.from_xyzw(0.25 * s, (x.y + y.x) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    } else if y.y > z.z {
+        let s = std.f32.sqrt(1.0 + y.y - x.x - z.z) * 2.0
+        math.Quat.from_xyzw((x.y + y.x) / s, 0.25 * s, (y.z + z.y) / s, (z.x - x.z) / s)
+    } else {
+        let s = std.f32.sqrt(1.0 + z.z - x.x - y.y) * 2.0
+        math.Quat.from_xyzw((z.x + x.z) / s, (y.z + z.y) / s, 0.25 * s, (x.y - y.x) / s)
+    }
+    q.normalize_or_identity()
+}
+
+/// Fills in each node's parent and the order of the tree. Fails when the nodes are not a tree.
+priv fn link_nodes(mut m: Model) fails { Error } {
+    for i in 0..m.nodes.len() {
+        for k in 0..m.nodes[i].children.len() {
+            let c = m.nodes[i].children[k].to_u64()
+            if m.nodes[c].parent.is_some() { fail bad("nodes[$c]", "is a child twice, and a node has one parent") }
+            m.nodes[c].parent = .Some(i.to_u32())
+        }
+    }
+    let order: Vec<u32> = Vec.with_capacity(m.nodes.len())
+    for i in 0..m.nodes.len() { if m.nodes[i].parent.is_none() { order.push(i.to_u32()) } }
+    let at: u64 = 0
+    while at < order.len() {
+        for c in m.nodes[order[at].to_u64()].children { order.push(c) }
+        at += 1
+    }
+    if order.len() != m.nodes.len() { fail bad("nodes", "some nodes are their own ancestors") }
+    m.order = order
+}
+
+priv fn read_scenes(root: std.json.DocNode, mut m: Model) fails { Error } {
+    if get_list(root, "scenes", "")? is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(n) {
+            let place = "scenes[${m.scenes.len()}]"
+            let scene = Scene { name: get_text(n, "name", place)? ?? "" }
+            if get_list(n, "nodes", place)? is .Some(tops) {
+                let t = tops.elems()
+                while t.next(tops) is .Some(x) {
+                    let .Some(v) = whole(x) else { fail bad("$place.nodes", "must hold whole numbers") }
+                    let node = checked_index(v, "$place.nodes", m.nodes.len(), "nodes")?
+                    if m.nodes[node.to_u64()].parent.is_some() { fail bad("$place.nodes", "names nodes[$node], which is a child of another node") }
+                    scene.roots.push(node)
+                }
+            }
+            m.scenes.push(move scene)
+        }
+    }
+    if m.scenes.is_empty() {
+        let scene = Scene {}
+        for i in m.order { if m.nodes[i.to_u64()].parent.is_none() { scene.roots.push(i) } }
+        m.scenes.push(move scene)
+    }
+    m.scene = get_index(root, "scene", "", m.scenes.len(), "scenes")? ?? 0
+}
+
+priv fn read_skins(root: std.json.DocNode, mut s: Schema) fails { Error } {
+    let .Some(list) = get_list(root, "skins", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "skins[${s.model.skins.len()}]"
+        let skin = Skin { name: get_text(n, "name", place)? ?? "", root: get_index(n, "skeleton", place, s.model.nodes.len(), "nodes")? }
+        let .Some(joints) = get_list(n, "joints", place)? else { fail bad(place, "has no joints") }
+        if joints.len() == 0 || joints.len() > 65535 { fail bad("$place.joints", "has ${joints.len()} joints, and it must have 1 to 65535") }
+        let place_of: Vec<i32> = Vec.filled(s.model.nodes.len(), -1)
+        let j = joints.elems()
+        while j.next(joints) is .Some(x) {
+            let .Some(v) = whole(x) else { fail bad("$place.joints", "must hold whole numbers") }
+            let node = checked_index(v, "$place.joints", s.model.nodes.len(), "nodes")?
+            if place_of[node.to_u64()] >= 0 { fail bad("$place.joints", "names nodes[$node] twice") }
+            place_of[node.to_u64()] = skin.joints.len().to_i32()
+            skin.joints.push(node)
+        }
+        skin.parents = joint_parents(s.model, skin.joints, place_of)
+        s.binds.push(get_index(n, "inverseBindMatrices", place, s.accessors.len(), "accessors")?)
+        s.model.skins.push(move skin)
+    }
+}
+
+/// For each joint, the place of the nearest joint above it. One pass over the tree, so a chain of
+/// nodes between two joints costs nothing extra.
+priv fn joint_parents(m: Model, joints: Vec<u32>, place_of: Vec<i32>) -> Vec<i32> {
+    let above: Vec<i32> = Vec.filled(m.nodes.len(), -1)
+    for at in m.order {
+        let i = at.to_u64()
+        let .Some(p) = m.nodes[i].parent else { continue }
+        above[i] = if place_of[p.to_u64()] >= 0 { place_of[p.to_u64()] } else { above[p.to_u64()] }
+    }
+    let out: Vec<i32> = Vec.with_capacity(joints.len())
+    for j in joints { out.push(above[j.to_u64()]) }
+    out
+}
+
+/// Checks what a node combines: a skin needs a mesh, and morph weights need morphs.
+priv fn check_node_uses(m: Model) fails { Error } {
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        if n.skin.is_some() && n.mesh.is_none() { fail bad("nodes[$i]", "has a skin and no mesh") }
+        if n.weights.is_empty() { continue }
+        let morphs = if n.mesh is .Some(k) { m.meshes[k.to_u64()].weights.len() } else { 0 }
+        if n.weights.len() != morphs { fail bad("nodes[$i].weights", "has ${n.weights.len()} numbers, and its mesh has $morphs morph targets") }
+    }
+}
+
+priv fn read_clips(root: std.json.DocNode, mut s: Schema) fails { Error } {
+    let .Some(list) = get_list(root, "animations", "")? else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let place = "animations[${s.clips.len()}]"
+        s.model.clips.push(Clip { name: get_text(n, "name", place)? ?? "" })
+        let info = ClipInfo { channels: [] }
+        let .Some(samplers) = get_list(n, "samplers", place)? else { fail bad(place, "has no samplers") }
+        let .Some(channels) = get_list(n, "channels", place)? else { fail bad(place, "has no channels") }
+        let k: u64 = 0
+        let walk = channels.elems()
+        while walk.next(channels) is .Some(c) {
+            if read_channel(c, "$place.channels[$k]", samplers, s)? is .Some(channel) { info.channels.push(channel) }
+            k += 1
+        }
+        s.clips.push(move info)
+    }
+}
+
+/// `.None` for a channel that moves nothing this reader knows. The format says to skip those.
+priv fn read_channel(c: std.json.DocNode, place: str, samplers: std.json.DocNode, s: Schema) -> Option<ChannelInfo> fails { Error } {
+    let .Some(target) = get_object(c, "target", place)? else { fail bad(place, "has no target") }
+    let .Some(node) = get_index(target, "node", "$place.target", s.model.nodes.len(), "nodes")? else { return .None }
+    let path = get_text(target, "path", "$place.target")? ?? ""
+    let property: Property = if path == "translation" { .Translation } else if path == "rotation" { .Rotation }
+        else if path == "scale" { .Scale } else if path == "weights" { .Weights } else { return .None }
+    let .Some(index) = get_index(c, "sampler", place, samplers.len(), "samplers")? else { fail bad(place, "has no sampler") }
+    let .Some(sampler) = samplers.at(index.to_u64()) else { fail bad(place, "has no sampler") }
+    let mode = get_text(sampler, "interpolation", place)? ?? "LINEAR"
+    let curve: Curve = if mode == "LINEAR" { .Linear } else if mode == "STEP" { .Step } else if mode == "CUBICSPLINE" { .Cubic }
+        else { fail bad(place, "blends its keys by `$mode`, which glTF does not define") }
+    let .Some(input) = get_index(sampler, "input", place, s.accessors.len(), "accessors")? else { fail bad(place, "has no input") }
+    let .Some(output) = get_index(sampler, "output", place, s.accessors.len(), "accessors")? else { fail bad(place, "has no output") }
+    .Some(ChannelInfo { place: place.clone(), node, property, curve, input, output })
+}

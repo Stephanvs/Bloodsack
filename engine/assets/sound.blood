@@ -1,0 +1,92 @@
+/// Sounds: WAV and FLAC files.
+namespace assets
+
+/// Decodes a WAV or FLAC file. WAV may hold 8, 16, 24 or 32-bit whole numbers or 32-bit floats.
+pub fn read_sound(bytes: [u8]) -> Sound fails { Error } {
+    if std.bytes.starts_with(bytes, b"fLaC") { return read_flac(bytes)? }
+    if std.bytes.starts_with(bytes, b"RIFF") { return read_wav(bytes)? }
+    if std.bytes.starts_with(bytes, b"OggS") || std.bytes.starts_with(bytes, b"ID3") { fail bad("", "is an OGG or MP3 file, which is not supported. Save it as WAV or FLAC") }
+    fail bad("", "is neither a WAV nor a FLAC file")
+}
+
+priv fn read_flac(bytes: [u8]) -> Sound fails { Error } {
+    let a = try { flac.decode(bytes, MAX_UNPACKED / 4)? } catch {
+        flac.Error.Truncated => { fail bad("", "is a FLAC file that was cut off") },
+        flac.Error.OutputTooLarge => { fail bad("", "unpacks to more than ${MAX_UNPACKED / 4 / 1_048_576} MB, so split it into shorter files") },
+        flac.Error.Unsupported => { fail bad("", "is a FLAC file of a kind that is not supported. Save it as WAV") },
+        _ => { fail bad("", "is a damaged FLAC file") },
+    }
+    let bits = a.format.bits_per_sample.to_u64()
+    let samples = to_samples(a.pcm_le, (bits + 7) / 8, bits, false)
+    Sound { rate: a.format.sample_rate, channels: a.format.channels.to_u32(), samples }
+}
+
+/// Turns little-endian whole numbers of `size` bytes into samples. `bits` is the size of full
+/// volume. In WAV files the 8-bit kind has silence at 128.
+priv fn to_samples(d: [u8], size: u64, bits: u64, biased: bool) -> Vec<f32> {
+    let n = d.len() / size
+    let scale = 1.0 / (1u64 << (bits - 1)).to_f32()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = i * size
+        let x: i32 = match size {
+            1 => if biased { d[at].to_i32() - 128 } else if d[at] > 127 { d[at].to_i32() - 256 } else { d[at].to_i32() },
+            2 => std.bytes.load_i16_le(d, at).to_i32(),
+            3 => std.bytes.load_i24_le(d, at),
+            _ => std.bytes.load_i32_le(d, at),
+        }
+        out.push(x.to_f32() * scale)
+    }
+    out
+}
+
+priv fn read_wav(bytes: [u8]) -> Sound fails { Error } {
+    if bytes.len() < 12 || !std.bytes.eq(bytes[8..12], b"WAVE") { fail bad("", "is a RIFF file that does not hold a WAVE sound") }
+    let kind: u16 = 0
+    let channels: u64 = 0
+    let rate: u32 = 0
+    let bits: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= bytes.len() {
+        let name = bytes[at..(at + 4)]
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let from = at + 8
+        let left = bytes.len() - from
+        if std.bytes.eq(name, b"fmt ") {
+            if size < 16 || size > left { fail bad("fmt chunk", "was cut off") }
+            kind = std.bytes.load_u16_le(bytes, from)
+            channels = std.bytes.load_u16_le(bytes, from + 2).to_u64()
+            rate = std.bytes.load_u32_le(bytes, from + 4)
+            bits = std.bytes.load_u16_le(bytes, from + 14).to_u64()
+            // The extended kind stores the real one further on.
+            if kind == 0xFFFE && size >= 26 { kind = std.bytes.load_u16_le(bytes, from + 24) }
+            if channels == 0 || channels > 8 { fail bad("fmt chunk", "has $channels channels, and it must have 1 to 8") }
+            if rate == 0 { fail bad("fmt chunk", "has a sample rate of 0") }
+        } else if std.bytes.eq(name, b"data") {
+            if channels == 0 { fail bad("data chunk", "comes before the fmt chunk") }
+            // A program that writes to a pipe does not know the size and leaves this in its place.
+            let length = if size == 0xFFFF_FFFF { left } else { size }
+            if length > left { fail bad("data chunk", "promises $length bytes and has $left, so the file was cut off") }
+            return Sound { rate, channels: channels.to_u32(), samples: read_wav_samples(bytes[from..(from + length)], kind, bits, channels)? }
+        }
+        if size > left { break }
+        at = from + size + size % 2
+    }
+    fail bad("", "is a WAV file without sound data")
+}
+
+priv fn read_wav_samples(d: [u8], kind: u16, bits: u64, channels: u64) -> Vec<f32> fails { Error } {
+    let known = (kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) || (kind == 3 && bits == 32)
+    if !known { fail bad("fmt chunk", "stores samples as kind $kind with $bits bits, which is not supported. Save it as 16-bit PCM") }
+    let size = bits / 8
+    // Half a frame at the end says nothing.
+    let whole = d[0..(d.len() / (size * channels) * size * channels)]
+    if kind == 1 { return to_samples(whole, size, bits, bits == 8) }
+    let out: Vec<f32> = Vec.with_capacity(whole.len() / 4)
+    for i in 0..(whole.len() / 4) {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(whole, i * 4))
+        if !x.is_finite() { fail bad("data chunk", NOT_FINITE) }
+        out.push(x)
+    }
+    out
+}

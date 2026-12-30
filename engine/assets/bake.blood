@@ -1,0 +1,409 @@
+/// The baked format: one file per asset that loads without parsing.
+///
+/// All numbers are little-endian. A file is a header of 64 bytes, a table of blobs, the blobs, and
+/// a short record of everything else.
+///
+/// | Bytes | Header field |
+/// |---|---|
+/// | 0 | `BSAK` |
+/// | 4 | Format version, `BAKE_VERSION` |
+/// | 8 | Kind of asset |
+/// | 12 | Number of blobs |
+/// | 16 | Hash of the source files, to see whether the file is out of date |
+/// | 24 | Hash of the rest of this file, to see whether it is damaged |
+/// | 32 | Length of the file |
+/// | 40 | Where the record starts |
+///
+/// A blob is one array in the layout a GPU takes, on a 16-byte boundary: positions, indices, or one
+/// mip. `baked_blobs` lists them, so a renderer can upload one straight from the file's bytes.
+namespace assets
+
+/// Rises when the format changes. A file of another version is refused and must be baked again.
+pub const BAKE_VERSION: u32 = 1
+
+priv const BAKE_MAGIC: u32 = 0x4B41_5342
+priv const HEADER: u64 = 64
+priv const ROW: u64 = 32
+
+/// What kind of asset a file or a handle is.
+@derive(Copy, Eq, Show)
+pub enum Kind { Model, Color, Data, Sound, Sheet }
+
+priv fn kind_number(k: Kind) -> u32 { match k { .Model => 1, .Color => 2, .Data => 3, .Sound => 4, .Sheet => 5 } }
+
+priv fn kind_name(k: Kind) -> str {
+    match k { .Model => "model", .Color => "color", .Data => "data", .Sound => "sound", .Sheet => "sheet" }
+}
+
+/// Where the baked form of a file goes: `hero.png` as a `ColorTexture` is `hero.png.color.baked`.
+/// One picture can be baked both as colours and as data, so the name says which.
+pub fn baked_name<T: Asset>(path: str) -> str { baked_path(path, Asset.kind<T>()) }
+
+priv fn baked_path(path: str, kind: Kind) -> str { "$path.${kind_name(kind)}.baked" }
+
+/// What a blob holds.
+@derive(Copy, Eq, Show)
+pub enum Role { Positions, Normals, Tangents, Uv0, Uv1, Colors, Joints, Weights, Indices, MorphPositions, MorphNormals, MorphTangents, Pixels, Samples, Bytes, Matrices, Keys }
+
+priv const ROLES: [Role; 17] = [
+    .Positions, .Normals, .Tangents, .Uv0, .Uv1, .Colors, .Joints, .Weights, .Indices,
+    .MorphPositions, .MorphNormals, .MorphTangents, .Pixels, .Samples, .Bytes, .Matrices, .Keys,
+]
+
+priv fn role_number(r: Role) -> u32 {
+    for i in 0..ROLES.len { if ROLES[i] == r { return i.to_u32() } }
+    0
+}
+
+/// One array in a baked file: `bytes[b.from..(b.from + b.len)]`.
+@derive(Copy, Eq, Show)
+pub struct Blob {
+    pub role: Role
+    /// The mip level of `Pixels`. For geometry the surface it belongs to, counted through the
+    /// meshes in order.
+    pub owner: u32
+    pub from: u64
+    pub len: u64
+    /// Bytes per element.
+    pub stride: u32
+}
+
+/// What the header of a baked file says.
+@derive(Copy, Eq, Show)
+pub struct BakedInfo {
+    pub kind: Kind
+    pub version: u32
+    pub source: u64
+    pub content: u64
+}
+
+/// Whether these are the bytes of a baked file. The store takes either form for any asset.
+pub fn is_baked(bytes: [u8]) -> bool { bytes.len() >= 4 && std.bytes.load_u32_le(bytes, 0) == BAKE_MAGIC }
+
+/// The hash to bake with: of the source file and of the other files it was made from, in any order.
+/// Compare it with `BakedInfo.source` to see whether a baked file is still right.
+pub fn source_hash(bytes: [u8], files: Vec<File>) -> u64 {
+    let h = std.hash.xxh64(bytes, 0)
+    for f in files { h = h ^ file_hash(f.path, f.bytes) }
+    h
+}
+
+priv fn file_hash(path: str, bytes: [u8]) -> u64 { std.hash.xxh64(bytes, std.hash.xxh64(path, 1)) }
+
+/// Reads and checks the header, without looking at the content.
+pub fn baked_info(d: [u8]) -> BakedInfo fails { Error } {
+    if !is_baked(d) { fail bad("", "is not a baked file") }
+    if d.len() < HEADER { fail bad("header", "the file was cut off after ${d.len()} bytes") }
+    let version = std.bytes.load_u32_le(d, 4)
+    if version != BAKE_VERSION { fail bad("header", "is baked format $version, and this engine reads format $BAKE_VERSION. Bake the file again") }
+    let kind: Kind = match std.bytes.load_u32_le(d, 8) { 1 => .Model, 2 => .Color, 3 => .Data, 4 => .Sound, 5 => .Sheet, x => { fail bad("header", "names the unknown kind $x") } }
+    BakedInfo { kind, version, source: std.bytes.load_u64_le(d, 16), content: std.bytes.load_u64_le(d, 24) }
+}
+
+/// The hash covers everything but itself.
+priv fn content_hash(d: [u8]) -> u64 { std.hash.xxh64(d[32..], std.hash.xxh64(d[0..24], 0)) }
+
+/// Every array in a baked file. Fails when the file is damaged.
+pub fn baked_blobs(d: [u8]) -> Vec<Blob> fails { Error } {
+    let _ = open_baked(d)?
+    let n = std.bytes.load_u32_le(d, 12).to_u64()
+    let out: Vec<Blob> = Vec.with_capacity(n)
+    for i in 0..n { out.push(read_row(d, i)?) }
+    out
+}
+
+priv fn read_row(d: [u8], i: u64) -> Blob fails { Error } {
+    let at = HEADER + i * ROW
+    let role = std.bytes.load_u32_le(d, at).to_u64()
+    if role >= ROLES.len { fail bad("blob $i", "has the unknown role $role") }
+    let b = Blob {
+        role: ROLES[role], owner: std.bytes.load_u32_le(d, at + 4),
+        from: std.bytes.load_u64_le(d, at + 8), len: std.bytes.load_u64_le(d, at + 16), stride: std.bytes.load_u32_le(d, at + 24),
+    }
+    if b.from > d.len() || b.len > d.len() - b.from { fail bad("blob $i", "reaches past the end of the file") }
+    b
+}
+
+/// Checks the whole file and gives a reader at the start of its record.
+priv fn open_baked(d: [u8]) -> Unpacker fails { Error } {
+    let info = baked_info(d)?
+    let total = std.bytes.load_u64_le(d, 32)
+    if total != d.len() { fail bad("header", "promises $total bytes and the file has ${d.len()}. Bake it again") }
+    if content_hash(d) != info.content { fail bad("", "is damaged, because its content does not match its hash. Bake it again") }
+    let blobs = std.bytes.load_u32_le(d, 12).to_u64()
+    let record = std.bytes.load_u64_le(d, 40)
+    if record > total || HEADER + blobs * ROW > total { fail bad("header", "points past the end of the file") }
+    Unpacker { at: record, blob: 0, blobs }
+}
+
+/// Collects an asset's arrays and its record. Only `bake` makes one.
+pub struct Packer {
+    priv record: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    priv blobs: Vec<Blob>
+    priv owner: u32
+}
+
+/// Turns an asset into its baked file. `source` is the `source_hash` of what it was read from.
+pub fn bake<T: Asset>(x: T, source: u64) -> Vec<u8> {
+    let p = Packer { record: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(), blobs: [], owner: 0 }
+    Asset.pack(x, mut p)
+    let front = (HEADER + p.blobs.len() * ROW + 15) / 16 * 16
+    let record = front + p.data.len()
+    let out = std.bytes.Bytes.with_capacity(record + p.record.len())
+    out.push_u32_le(BAKE_MAGIC)
+    out.push_u32_le(BAKE_VERSION)
+    out.push_u32_le(kind_number(Asset.kind<T>()))
+    out.push_u32_le(p.blobs.len().to_u32())
+    out.push_u64_le(source)
+    out.push_u64_le(0)
+    out.push_u64_le(record + p.record.len())
+    out.push_u64_le(record)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    for b in p.blobs {
+        out.push_u32_le(role_number(b.role))
+        out.push_u32_le(b.owner)
+        out.push_u64_le(front + b.from)
+        out.push_u64_le(b.len)
+        out.push_u32_le(b.stride)
+        out.push_u32_le(0)
+    }
+    while out.len() < front { out.push_byte(0) }
+    out.push_bytes(p.data)
+    out.push_bytes(p.record)
+    let hash = content_hash(out)
+    out.put_u64_le(24, hash)
+    out.into_vec()
+}
+
+/// Reads a whole baked file at once. `Loader` does the same in steps.
+pub fn read_baked<T: Asset>(move bytes: Vec<u8>) -> T fails { Error } {
+    let info = baked_info(bytes)?
+    if info.kind != Asset.kind<T>() { fail bad("header", "holds a ${kind_name(info.kind)} and not a ${kind_name(Asset.kind<T>())}") }
+    let l = Loader.new(Asset.kind<T>(), "", move bytes)?
+    while l.step()? {}
+    let .Some(x) = Asset.take<T>(mut l) else { fail bad("", "holds nothing") }
+    x
+}
+
+// Writing the record.
+
+priv fn put_u32(mut p: Packer, x: u32) { p.record.push_u32_le(x) }
+priv fn put_f32(mut p: Packer, x: f32) { p.record.push_u32_le(x.to_bits()) }
+priv fn put_flag(mut p: Packer, x: bool) { p.record.push_byte(if x { 1 } else { 0 }) }
+priv fn put_place(mut p: Packer, x: Option<u32>) { p.record.push_u32_le(x ?? NONE) }
+priv fn put_text(mut p: Packer, x: str) {
+    p.record.push_u32_le(x.len().to_u32())
+    p.record.push_str(x)
+}
+priv fn put_vec2(mut p: Packer, v: math.Vec2) {
+    put_f32(mut p, v.x)
+    put_f32(mut p, v.y)
+}
+priv fn put_vec3(mut p: Packer, v: math.Vec3) {
+    put_f32(mut p, v.x)
+    put_f32(mut p, v.y)
+    put_f32(mut p, v.z)
+}
+priv fn put_vec4(mut p: Packer, v: math.Vec4) {
+    put_vec3(mut p, v.truncate())
+    put_f32(mut p, v.w)
+}
+priv fn put_option(mut p: Packer, x: Option<f32>) {
+    put_flag(mut p, x.is_some())
+    put_f32(mut p, x ?? 0.0)
+}
+priv fn put_places(mut p: Packer, xs: Vec<u32>) {
+    put_u32(mut p, xs.len().to_u32())
+    for x in xs { put_u32(mut p, x) }
+}
+priv fn put_floats(mut p: Packer, xs: Vec<f32>) {
+    put_u32(mut p, xs.len().to_u32())
+    for x in xs { put_f32(mut p, x) }
+}
+
+/// Starts a blob of `count` elements and records the count. An empty array has no blob.
+priv fn start_blob(mut p: Packer, role: Role, stride: u64, count: u64) {
+    put_u32(mut p, count.to_u32())
+    if count == 0 { return }
+    while p.data.len() % 16 != 0 { p.data.push_byte(0) }
+    p.blobs.push(Blob { role, owner: p.owner, from: p.data.len(), len: stride * count, stride: stride.to_u32() })
+    p.data.reserve(stride * count)
+}
+
+priv fn blob_u8(mut p: Packer, role: Role, stride: u64, xs: [u8]) {
+    start_blob(mut p, role, stride, xs.len() / stride)
+    p.data.push_bytes(xs)
+}
+priv fn blob_u32(mut p: Packer, role: Role, xs: [u32]) {
+    start_blob(mut p, role, 4, xs.len())
+    for x in xs { p.data.push_u32_le(x) }
+}
+priv fn blob_f32(mut p: Packer, role: Role, xs: [f32]) {
+    start_blob(mut p, role, 4, xs.len())
+    for x in xs { p.data.push_u32_le(x.to_bits()) }
+}
+priv fn blob_vec2(mut p: Packer, role: Role, xs: [math.Vec2]) {
+    start_blob(mut p, role, 8, xs.len())
+    for v in xs { for x in [v.x, v.y] { p.data.push_u32_le(x.to_bits()) } }
+}
+priv fn blob_vec3(mut p: Packer, role: Role, xs: [math.Vec3]) {
+    start_blob(mut p, role, 12, xs.len())
+    for v in xs { for x in [v.x, v.y, v.z] { p.data.push_u32_le(x.to_bits()) } }
+}
+priv fn blob_vec4(mut p: Packer, role: Role, xs: [math.Vec4]) {
+    start_blob(mut p, role, 16, xs.len())
+    for v in xs { for x in [v.x, v.y, v.z, v.w] { p.data.push_u32_le(x.to_bits()) } }
+}
+priv fn blob_joints(mut p: Packer, xs: [[u16; 4]]) {
+    start_blob(mut p, .Joints, 8, xs.len())
+    for v in xs { for x in v { p.data.push_u16_le(x) } }
+}
+priv fn blob_mat4(mut p: Packer, xs: [math.Mat4]) {
+    start_blob(mut p, .Matrices, 64, xs.len())
+    for m in xs { for v in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for x in [v.x, v.y, v.z, v.w] { p.data.push_u32_le(x.to_bits()) } } }
+}
+
+// Reading the record. The bytes come as an argument, because a loader keeps both between frames.
+
+/// A place in the record, and the next blob.
+@derive(Copy)
+priv struct Unpacker { at: u64, blob: u64, blobs: u64 }
+
+priv fn short() -> Error { bad("record", "ends too early. Bake the file again") }
+
+priv fn get_u32(d: [u8], mut u: Unpacker) -> u32 fails { Error } {
+    if u.at + 4 > d.len() { fail short() }
+    let x = std.bytes.load_u32_le(d, u.at)
+    u.at += 4
+    x
+}
+priv fn get_f32(d: [u8], mut u: Unpacker) -> f32 fails { Error } {
+    let bits = get_u32(d, mut u)?
+    if is_odd(bits) != 0 { fail bad("record", NOT_FINITE) }
+    std.f32.from_bits(bits)
+}
+priv fn unpack_flag(d: [u8], mut u: Unpacker) -> bool fails { Error } {
+    if u.at >= d.len() { fail short() }
+    u.at += 1
+    d[u.at - 1] != 0
+}
+priv fn get_place(d: [u8], mut u: Unpacker) -> Option<u32> fails { Error } {
+    let x = get_u32(d, mut u)?
+    if x == NONE { .None } else { .Some(x) }
+}
+priv fn unpack_text(d: [u8], mut u: Unpacker) -> str fails { Error } {
+    let n = get_u32(d, mut u)?.to_u64()
+    if n > d.len() - u.at { fail short() }
+    u.at += n
+    std.bytes.to_str(d[(u.at - n)..u.at]) ?? { fail bad("record", "holds text that is not UTF-8") }
+}
+priv fn unpack_vec2(d: [u8], mut u: Unpacker) -> math.Vec2 fails { Error } {
+    let x = get_f32(d, mut u)?
+    math.Vec2 { x, y: get_f32(d, mut u)? }
+}
+priv fn unpack_vec3(d: [u8], mut u: Unpacker) -> math.Vec3 fails { Error } {
+    let v = unpack_vec2(d, mut u)?
+    math.Vec3 { x: v.x, y: v.y, z: get_f32(d, mut u)? }
+}
+priv fn unpack_vec4(d: [u8], mut u: Unpacker) -> math.Vec4 fails { Error } {
+    let v = unpack_vec3(d, mut u)?
+    math.Vec4 { x: v.x, y: v.y, z: v.z, w: get_f32(d, mut u)? }
+}
+priv fn unpack_option(d: [u8], mut u: Unpacker) -> Option<f32> fails { Error } {
+    let there = unpack_flag(d, mut u)?
+    let x = get_f32(d, mut u)?
+    if there { .Some(x) } else { .None }
+}
+/// How many entries of at least `least` bytes follow.
+priv fn unpack_count(d: [u8], mut u: Unpacker, least: u64) -> u64 fails { Error } {
+    let n = get_u32(d, mut u)?.to_u64()
+    if n * least > d.len() - u.at { fail short() }
+    n
+}
+priv fn unpack_places(d: [u8], mut u: Unpacker) -> Vec<u32> fails { Error } {
+    let n = unpack_count(d, mut u, 4)?
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(get_u32(d, mut u)?) }
+    out
+}
+priv fn unpack_floats(d: [u8], mut u: Unpacker) -> Vec<f32> fails { Error } {
+    let n = unpack_count(d, mut u, 4)?
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(get_f32(d, mut u)?) }
+    out
+}
+
+/// The bytes of the next blob, which must hold what the record says.
+priv fn next_blob(d: [u8], mut u: Unpacker, role: Role, stride: u64) -> [u8] from { d } fails { Error } {
+    let count = get_u32(d, mut u)?.to_u64()
+    if count == 0 { return d[0..0] }
+    if u.blob >= u.blobs { fail short() }
+    let b = read_row(d, u.blob)?
+    u.blob += 1
+    if b.role != role || b.len != count * stride { fail bad("blob ${u.blob - 1}", "does not hold what the record says. Bake the file again") }
+    d[b.from..(b.from + b.len)]
+}
+
+priv fn unpack_u32s(d: [u8], mut u: Unpacker, role: Role) -> Vec<u32> fails { Error } {
+    let b = next_blob(d, mut u, role, 4)?
+    let out: Vec<u32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..(b.len() / 4) { out.push(std.bytes.load_u32_le(b, i * 4)) }
+    out
+}
+priv fn unpack_f32s(d: [u8], mut u: Unpacker, role: Role) -> Vec<f32> fails { Error } {
+    let b = next_blob(d, mut u, role, 4)?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..(b.len() / 4) { out.push(blob_float(b, i * 4)) }
+    out
+}
+priv fn unpack_vec2s(d: [u8], mut u: Unpacker, role: Role) -> Vec<math.Vec2> fails { Error } {
+    let b = next_blob(d, mut u, role, 8)?
+    let out: Vec<math.Vec2> = Vec.with_capacity(b.len() / 8)
+    for i in 0..(b.len() / 8) { out.push(math.Vec2 { x: blob_float(b, i * 8), y: blob_float(b, i * 8 + 4) }) }
+    out
+}
+priv fn unpack_vec3s(d: [u8], mut u: Unpacker, role: Role) -> Vec<math.Vec3> fails { Error } {
+    let b = next_blob(d, mut u, role, 12)?
+    let out: Vec<math.Vec3> = Vec.with_capacity(b.len() / 12)
+    for i in 0..(b.len() / 12) {
+        let at = i * 12
+        out.push(math.Vec3 { x: blob_float(b, at), y: blob_float(b, at + 4), z: blob_float(b, at + 8) })
+    }
+    out
+}
+priv fn unpack_vec4s(d: [u8], mut u: Unpacker, role: Role) -> Vec<math.Vec4> fails { Error } {
+    let b = next_blob(d, mut u, role, 16)?
+    let out: Vec<math.Vec4> = Vec.with_capacity(b.len() / 16)
+    for i in 0..(b.len() / 16) {
+        let at = i * 16
+        out.push(math.Vec4 { x: blob_float(b, at), y: blob_float(b, at + 4), z: blob_float(b, at + 8), w: blob_float(b, at + 12) })
+    }
+    out
+}
+priv fn unpack_joints(d: [u8], mut u: Unpacker) -> Vec<[u16; 4]> fails { Error } {
+    let b = next_blob(d, mut u, .Joints, 8)?
+    let out: Vec<[u16; 4]> = Vec.with_capacity(b.len() / 8)
+    for i in 0..(b.len() / 8) {
+        let at = i * 8
+        out.push([std.bytes.load_u16_le(b, at), std.bytes.load_u16_le(b, at + 2), std.bytes.load_u16_le(b, at + 4), std.bytes.load_u16_le(b, at + 6)])
+    }
+    out
+}
+priv fn unpack_mat4s(d: [u8], mut u: Unpacker) -> Vec<math.Mat4> fails { Error } {
+    let b = next_blob(d, mut u, .Matrices, 64)?
+    let out: Vec<math.Mat4> = Vec.with_capacity(b.len() / 64)
+    for i in 0..(b.len() / 64) {
+        let axis: [math.Vec4; 4] = [math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+        for k in 0..4 {
+            let at = i * 64 + k * 16
+            axis[k] = math.Vec4 { x: blob_float(b, at), y: blob_float(b, at + 4), z: blob_float(b, at + 8), w: blob_float(b, at + 12) }
+        }
+        out.push(math.Mat4 { x_axis: axis[0], y_axis: axis[1], z_axis: axis[2], w_axis: axis[3] })
+    }
+    out
+}
+
+@inline
+priv fn blob_float(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }

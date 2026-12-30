@@ -1,0 +1,582 @@
+/// The asset store: files by path, loaded over many frames.
+///
+/// The store never touches a file. It lists what it wants with `take_wants`, and whoever runs the
+/// game reads those files and hands them over with `supply`. `work` then does a slice of the
+/// loading each frame.
+///
+/// ```blood
+/// let fox = store.load<assets.Model>("models/fox.glb")
+/// // Every frame, outside the game:
+/// for w in store.take_wants() { store.supply(w, read(w.path)) }
+/// let _ = store.work(2_000_000)
+/// // Every frame, in the game:
+/// if store.get(fox) is .Some(model) { draw(model) }
+/// ```
+namespace assets
+
+/// Names one asset of type `T` in one store. It is a small value to copy around, and it stays right
+/// when the asset is evicted or loaded again.
+@derive(Copy)
+pub struct Handle<T> { priv at: u32 }
+
+impl<T> std.Eq for Handle<T> { fn eq(a: Self, b: Self) -> bool { a.at == b.at } }
+impl<T> sack.Dump for Handle<T> { fn dump(x: Self, mut out: str) { out.push("${x.at}") } }
+
+/// Where an asset is on its way.
+@derive(Eq, Show)
+pub enum State {
+    /// A file is still to come or to be decoded, its own or that of an asset it needs.
+    Waiting
+    /// Loaded, with everything it needs.
+    Ready
+    /// Its file cannot be used. `why` says what to fix, and `reload` tries again.
+    Failed { why: str }
+    /// Dropped to save memory. `touch` or `load` brings it back.
+    Evicted
+}
+
+/// A file the store asks for. Read `baked` when it exists, else `path`, and hand the bytes to
+/// `supply`. `baked` is empty for a file that has no baked form.
+pub struct Want {
+    pub path: str
+    pub baked: str
+    priv entry: u32
+    priv turn: u64
+}
+
+/// An asset whose file could not be used, and why.
+@derive(Eq, Show)
+pub struct Problem { pub path: str, pub why: str }
+
+priv struct Entry {
+    path: str
+    kind: Kind
+    model: Option<Model> = .None
+    color: Option<ColorTexture> = .None
+    data: Option<DataTexture> = .None
+    sound: Option<Sound> = .None
+    sheet: Option<Sheet> = .None
+    version: u64 = 0
+    /// Memory the value takes.
+    size: u64 = 0
+    /// The frame it was last touched in.
+    used: u64 = 0
+    /// Rises with each request, so bytes that answer an older one are ignored.
+    turn: u64 = 0
+    /// Whether it waits for bytes or for work.
+    busy: bool = false
+    loader: Option<Loader> = .None
+    why: Option<str> = .None
+    /// The files it was read from, and their `source_hash`.
+    files: Vec<str> = []
+    source: u64 = 0
+    /// The model whose file holds this image.
+    inside: Option<u32> = .None
+    /// The assets it needs.
+    needs: Vec<u32> = []
+    /// By image of a model: its entry as colours and as data, or `NONE`.
+    as_color: Vec<u32> = []
+    as_data: Vec<u32> = []
+    /// Why a loaded sheet does not fit its image.
+    misfit: Option<str> = .None
+}
+
+/// Every asset of a game. It is a resource: put `pub assets: assets.Assets = assets.Assets.new()` in
+/// the world.
+pub struct Assets {
+    priv entries: Vec<Entry>
+    priv places: Map<str, u32>
+    /// Entries that have work to do, in the order they get it.
+    priv queue: std.VecDeque<u32>
+    priv wants: Vec<Want>
+    priv frame: u64
+}
+
+/// A store with nothing in it.
+pub fn Assets.new() -> Assets { Assets { entries: [], places: Map.new(), queue: std.VecDeque.new(), wants: [], frame: 0 } }
+
+/// Asks for the asset at `path`, and gives its handle at once. Asking again for the same path and
+/// type gives the same handle and loads nothing twice.
+pub fn Assets.load<T: Asset>(mut a: Assets, path: str) -> Handle<T> { Handle { at: a.request(path, Asset.kind<T>()) } }
+
+priv fn Assets.request(mut a: Assets, path: str, kind: Kind) -> u32 {
+    let i = a.entry_for(path, kind)
+    if a.is_idle(i) { a.ask(i) }
+    i
+}
+
+priv fn Assets.entry_for(mut a: Assets, path: str, kind: Kind) -> u32 {
+    let key = "${kind_name(kind)}:$path"
+    if a.places.get_cloned(key) is .Some(i) { return i }
+    let i = a.entries.len().to_u32()
+    a.entries.push(Entry { path: path.clone(), kind, used: a.frame })
+    a.places.insert(move key, i)
+    i
+}
+
+/// Whether it has nothing and nothing is on its way.
+priv fn Assets.is_idle(a: Assets, i: u32) -> bool {
+    let e = a.entries[i.to_u64()]
+    !e.busy && e.why.is_none() && !has_value(e)
+}
+
+priv fn has_value(e: Entry) -> bool {
+    e.model.is_some() || e.color.is_some() || e.data.is_some() || e.sound.is_some() || e.sheet.is_some()
+}
+
+/// Starts from the file again. The value it has stays until the new one is there.
+priv fn Assets.ask(mut a: Assets, i: u32) {
+    let at = i.to_u64()
+    a.entries[at].turn += 1
+    a.entries[at].busy = true
+    a.entries[at].loader = .None
+    if a.entries[at].inside is .Some(m) {
+        // The model's file holds these bytes, so read that again.
+        if !a.entries[m.to_u64()].busy { a.ask(m) }
+        return
+    }
+    let e = a.entries[at]
+    a.wants.push(Want { path: e.path.clone(), baked: baked_path(e.path, e.kind), entry: i, turn: e.turn })
+}
+
+/// The files to read, each once. Hand every one back through `supply` or `refuse`, now or in a
+/// later frame, in any order.
+pub fn Assets.take_wants(mut a: Assets) -> Vec<Want> { std.mem.take(mut a.wants) }
+
+/// Hands over the bytes of a file the store wanted. They may be the source file or its baked form.
+pub fn Assets.supply(mut a: Assets, want: Want, move bytes: Vec<u8>) {
+    let at = want.entry.to_u64()
+    if !a.is_current(want.entry, want.turn) { return }
+    if a.entries[at].loader is .None {
+        a.entries[at].source = match try baked_info(bytes) { .Ok(info) => info.source, .Err(_) => source_hash(bytes, []) }
+        let made = try Loader.new(a.entries[at].kind, a.entries[at].path, move bytes)
+        match move made {
+            .Ok(l) => {
+                a.entries[at].files = [want.path.clone(), want.baked.clone()]
+                a.entries[at].loader = .Some(move l)
+                a.queue.push_back(want.entry)
+            },
+            .Err(e) => a.stop(want.entry, e.text()),
+        }
+        return
+    }
+    let .Some(l) = std.mem.take(mut a.entries[at].loader) else { return }
+    a.entries[at].source = a.entries[at].source ^ file_hash(want.path, bytes)
+    match try l.give(want.path, move bytes) {
+        .Ok(()) => {
+            if l.missing().is_empty() { a.queue.push_back(want.entry) }
+            a.entries[at].loader = .Some(move l)
+        },
+        .Err(e) => a.stop(want.entry, e.text()),
+    }
+}
+
+/// Says that a wanted file cannot be read, and why.
+pub fn Assets.refuse(mut a: Assets, want: Want, why: str) {
+    if a.is_current(want.entry, want.turn) { a.stop(want.entry, "`${want.path}` cannot be read: $why") }
+}
+
+priv fn Assets.is_current(a: Assets, i: u32, turn: u64) -> bool {
+    i.to_u64() < a.entries.len() && a.entries[i.to_u64()].turn == turn && a.entries[i.to_u64()].busy
+}
+
+/// Gives up on this load. An older value stays.
+priv fn Assets.stop(mut a: Assets, i: u32, why: str) {
+    let at = i.to_u64()
+    a.entries[at].busy = false
+    a.entries[at].loader = .None
+    a.entries[at].why = .Some(why.clone())
+    a.stop_images_inside(i, "is in `${a.entries[at].path}`, which failed: $why")
+}
+
+/// Fails the images that still wait for bytes out of this model's file.
+priv fn Assets.stop_images_inside(mut a: Assets, model: u32, why: str) {
+    for e in mut a.entries {
+        if e.inside == Option.Some(model) && e.busy && e.loader.is_none() {
+            e.busy = false
+            e.why = .Some(why.clone())
+        }
+    }
+}
+
+/// One asset's work, taken out of the store. It is plain data, so a host can `run` it on another
+/// thread and hand it back with `give_back`.
+pub struct Work {
+    priv entry: u32
+    priv turn: u64
+    priv loader: Loader
+    priv more: bool
+    priv why: Option<str>
+}
+
+/// Does everything that can be done without another file.
+pub fn Work.run(mut w: Work) { while w.step() {} }
+
+/// Does one step. Says whether another can follow.
+priv fn Work.step(mut w: Work) -> bool {
+    if !w.more || w.why.is_some() { return false }
+    match try w.loader.step() {
+        .Ok(more) => { w.more = more },
+        .Err(e) => { w.why = .Some(e.text()) },
+    }
+    w.more && w.why.is_none() && w.loader.missing().is_empty()
+}
+
+/// Takes the next asset that has work to do. Until it is given back the asset is waiting.
+pub fn Assets.take_work(mut a: Assets) -> Option<Work> {
+    while a.queue.len() > 0 {
+        let i = a.queue.pop_front() ?? 0
+        let at = i.to_u64()
+        // After a reload or an eviction this place in the queue may be an old one. Then there is no
+        // loader, or one that waits for a file and has a place of its own once that is there.
+        if a.entries[at].loader is .Some(l) && l.missing().len() > 0 { continue }
+        let .Some(l) = std.mem.take(mut a.entries[at].loader) else { continue }
+        return .Some(Work { entry: i, turn: a.entries[at].turn, loader: move l, more: true, why: .None })
+    }
+    .None
+}
+
+/// Puts work back, done or not. Work on an asset that was asked for anew since is dropped.
+pub fn Assets.give_back(mut a: Assets, move w: Work) {
+    let Work { entry, turn, loader, more, why } = move w
+    if !a.is_current(entry, turn) { return }
+    if why is .Some(text) {
+        a.stop(entry, text)
+        return
+    }
+    if !more {
+        a.finish(entry, move loader)
+        return
+    }
+    let missing = loader.missing()
+    a.entries[entry.to_u64()].loader = .Some(move loader)
+    if missing.is_empty() { a.queue.push_front(entry) }
+    for path in move missing {
+        a.entries[entry.to_u64()].files.push(path.clone())
+        a.wants.push(Want { path, baked: "", entry, turn })
+    }
+}
+
+/// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame.
+///
+/// The nanoseconds are an estimate from the sizes of things, because the store has no clock. That
+/// way a run repeats exactly. At least one step is done, however small the budget. Decoding one
+/// image is one step, so bake large images or load them through `take_work`.
+pub fn Assets.work(mut a: Assets, budget: u64) -> u64 {
+    a.frame += 1
+    let spent: u64 = 0
+    while a.take_work() is .Some(w) {
+        let room = true
+        let more = true
+        while more {
+            let cost = w.loader.next_cost()
+            if spent > 0 && spent + cost > budget {
+                room = false
+                break
+            }
+            spent += cost
+            more = w.step()
+        }
+        a.give_back(move w)
+        if !room { break }
+    }
+    spent
+}
+
+/// Stores what a loader made, and asks for what the new asset needs.
+priv fn Assets.finish(mut a: Assets, i: u32, move l: Loader) {
+    let at = i.to_u64()
+    match a.entries[at].kind {
+        .Model => { a.entries[at].model = Asset.take<Model>(mut l) },
+        .Color => { a.entries[at].color = Asset.take<ColorTexture>(mut l) },
+        .Data => { a.entries[at].data = Asset.take<DataTexture>(mut l) },
+        .Sound => { a.entries[at].sound = Asset.take<Sound>(mut l) },
+        .Sheet => { a.entries[at].sheet = Asset.take<Sheet>(mut l) },
+    }
+    a.entries[at].busy = false
+    a.entries[at].why = .None
+    a.entries[at].version += 1
+    match a.entries[at].kind {
+        .Model => a.link_images(i),
+        .Sheet => {
+            let path = if a.entries[at].sheet is .Some(s) { s.image.clone() } else { "" }
+            a.entries[at].needs = [a.request(path, .Color)]
+            a.fit_sheets()
+        },
+        .Color => a.fit_sheets(),
+        _ => {},
+    }
+    a.entries[at].size = size_of(a.entries[at])
+}
+
+/// Which images a model's materials read as colours, and which as data.
+priv fn image_uses(m: Model) -> (Vec<bool>, Vec<bool>) {
+    let color: Vec<bool> = Vec.filled(m.images.len(), false)
+    let data: Vec<bool> = Vec.filled(m.images.len(), false)
+    for x in m.materials {
+        mark_use(x.base_color_map, mut color)
+        mark_use(x.emissive_map, mut color)
+        mark_use(x.metallic_roughness_map, mut data)
+        mark_use(x.normal_map, mut data)
+        mark_use(x.occlusion_map, mut data)
+    }
+    (color, data)
+}
+
+priv fn mark_use<T>(s: Option<Slot<T>>, mut used: Vec<bool>) { if s is .Some(x) { used[x.image.to_u64()] = true } }
+
+/// The name of an image that is stored inside a model's file.
+priv fn inside_path(model: str, image: u64) -> str { "$model.image$image" }
+
+/// Gives each image of a loaded model its entry. An image stored in the model's file gets its bytes
+/// here, and the model then names it by path like any other.
+priv fn Assets.link_images(mut a: Assets, i: u32) {
+    let at = i.to_u64()
+    let .Some(m) = std.mem.take(mut a.entries[at].model) else { return }
+    let (color, data) = image_uses(m)
+    let as_color: Vec<u32> = []
+    let as_data: Vec<u32> = []
+    let needs: Vec<u32> = []
+    for k in 0..m.images.len() {
+        let inside = m.images[k] is .Embedded { .. }
+        let path = match m.images[k] { .File { path } => path.clone(), .Embedded { .. } => inside_path(a.entries[at].path, k) }
+        let c = if !color[k] { NONE } else if inside { a.fill(path, .Color, m.images[k], i) } else { a.request(path, .Color) }
+        let d = if !data[k] { NONE } else if inside { a.fill(path, .Data, m.images[k], i) } else { a.request(path, .Data) }
+        as_color.push(c)
+        as_data.push(d)
+        for n in [c, d] { if n != NONE { needs.push(n) } }
+        m.images[k] = ImageSource.File { path }
+    }
+    a.entries[at].model = .Some(move m)
+    a.entries[at].as_color = move as_color
+    a.entries[at].as_data = move as_data
+    a.entries[at].needs = move needs
+    a.stop_images_inside(i, "is no longer in `${a.entries[at].path}`")
+}
+
+/// Starts loading an image from bytes that came with a model.
+priv fn Assets.fill(mut a: Assets, path: str, kind: Kind, source: ImageSource, model: u32) -> u32 {
+    let i = a.entry_for(path, kind)
+    let at = i.to_u64()
+    a.entries[at].inside = .Some(model)
+    a.entries[at].turn += 1
+    a.entries[at].busy = true
+    let bytes: Vec<u8> = match source { .Embedded { bytes } => bytes.clone(), .File { .. } => [] }
+    a.entries[at].source = source_hash(bytes, [])
+    match try Loader.new(kind, path, move bytes) {
+        .Ok(l) => {
+            a.entries[at].loader = .Some(move l)
+            a.queue.push_back(i)
+        },
+        .Err(e) => a.stop(i, e.text()),
+    }
+    i
+}
+
+/// Checks every loaded sheet against its image, once both are there.
+priv fn Assets.fit_sheets(mut a: Assets) {
+    for i in 0..a.entries.len() {
+        if a.entries[i].needs.is_empty() || a.entries[i].kind != .Sheet { continue }
+        let picture = a.entries[i].needs[0].to_u64()
+        let misfit: Option<str> = .None
+        if a.entries[i].sheet is .Some(s) && a.entries[picture].color is .Some(c) {
+            match try s.check(c.mips[0].w, c.mips[0].h) { .Ok(()) => {}, .Err(e) => { misfit = .Some(e.text()) } }
+        }
+        a.entries[i].misfit = move misfit
+    }
+}
+
+/// About how much memory the entry's value takes.
+priv fn size_of(e: Entry) -> u64 {
+    let total: u64 = 0
+    if e.model is .Some(m) {
+        for x in m.meshes {
+            for s in x.surfaces {
+                total += (s.positions.len() + s.normals.len()) * 12 + (s.tangents.len() + s.colors.len() + s.weights.len()) * 16
+                total += (s.uv0.len() + s.uv1.len() + s.joints.len()) * 8 + s.indices.len() * 4
+                for o in s.morphs { total += (o.positions.len() + o.normals.len() + o.tangents.len()) * 12 }
+            }
+        }
+        for c in m.clips { for t in c.tracks { total += (t.times.len() + t.values.len()) * 4 } }
+        total += m.nodes.len() * 200
+    }
+    if e.color is .Some(t) { for m in t.mips { total += m.rgba.len() } }
+    if e.data is .Some(t) { for m in t.mips { total += m.rgba.len() } }
+    if e.sound is .Some(s) { total += s.samples.len() * 4 }
+    if e.sheet is .Some(s) { total += s.frames.len() * 64 }
+    total
+}
+
+/// The asset, once it and everything it needs are loaded.
+pub fn Assets.get<T: Asset>(a: Assets, h: Handle<T>) -> Option<view T> from { a } {
+    if a.state(h) == .Ready { Asset.find<T>(a, h.at.to_u64()) } else { .None }
+}
+
+/// How far the asset is.
+pub fn Assets.state<T: Asset>(a: Assets, h: Handle<T>) -> State {
+    if h.at.to_u64() >= a.entries.len() { return State.Failed { why: "the handle is from another store" } }
+    let own = a.own_state(h.at)
+    if own != .Ready { return own }
+    let waits = false
+    for n in a.entries[h.at.to_u64()].needs {
+        match a.own_state(n) {
+            .Failed { why } => return State.Failed { why: "needs `${a.entries[n.to_u64()].path}`, which failed: $why" },
+            .Ready => {},
+            _ => { waits = true },
+        }
+    }
+    if a.entries[h.at.to_u64()].misfit is .Some(why) { return State.Failed { why: why.clone() } }
+    if waits { .Waiting } else { .Ready }
+}
+
+/// The state without the assets it needs.
+priv fn Assets.own_state(a: Assets, i: u32) -> State {
+    let e = a.entries[i.to_u64()]
+    if has_value(e) { return .Ready }
+    if e.busy { return .Waiting }
+    if e.why is .Some(why) { State.Failed { why: why.clone() } } else { .Evicted }
+}
+
+/// Rises each time the asset is loaded. A renderer uploads again when it changes. 0 before the
+/// first load.
+pub fn Assets.version<T: Asset>(a: Assets, h: Handle<T>) -> u64 {
+    if h.at.to_u64() < a.entries.len() { a.entries[h.at.to_u64()].version } else { 0 }
+}
+
+/// The path it was asked for by.
+pub fn Assets.path<T: Asset>(a: Assets, h: Handle<T>) -> str {
+    if h.at.to_u64() < a.entries.len() { a.entries[h.at.to_u64()].path.clone() } else { "" }
+}
+
+/// The texture that a slot of this model's materials reads. The slot's type says how to read it.
+pub fn Assets.texture<T: Asset>(a: Assets, model: Handle<Model>, slot: Slot<T>) -> Option<Handle<T>> {
+    if model.at.to_u64() >= a.entries.len() { return .None }
+    let e = a.entries[model.at.to_u64()]
+    let image = slot.image.to_u64()
+    if image >= e.as_color.len() { return .None }
+    let at = if Asset.kind<T>() == .Color { e.as_color[image] } else { e.as_data[image] }
+    if at == NONE { .None } else { .Some(Handle { at }) }
+}
+
+/// The image a sheet cuts up, once the sheet is loaded.
+pub fn Assets.sheet_texture(a: Assets, sheet: Handle<Sheet>) -> Option<Handle<ColorTexture>> {
+    if sheet.at.to_u64() >= a.entries.len() || a.entries[sheet.at.to_u64()].needs.is_empty() { return .None }
+    .Some(Handle { at: a.entries[sheet.at.to_u64()].needs[0] })
+}
+
+/// How many assets are still on their way.
+pub fn Assets.waiting(a: Assets) -> u64 {
+    let n: u64 = 0
+    for e in a.entries { if e.busy { n += 1 } }
+    n
+}
+
+/// Every asset whose last load went wrong. After a failed reload the asset is still `Ready` with its
+/// old value, and this is where the reason is.
+pub fn Assets.problems(a: Assets) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    for e in a.entries {
+        if e.why is .Some(why) { out.push(Problem { path: e.path.clone(), why: why.clone() }) }
+        if e.misfit is .Some(why) { out.push(Problem { path: e.path.clone(), why: why.clone() }) }
+    }
+    out
+}
+
+/// Says that the file at `path` changed. Every asset that was read from it is loaded again, and
+/// keeps its handle and its old value until the new one is there. Says whether there was one.
+pub fn Assets.reload(mut a: Assets, path: str) -> bool {
+    let found = false
+    for i in 0..a.entries.len() {
+        if a.entries[i].inside.is_some() || a.is_idle(i.to_u32()) { continue }
+        if a.entries[i].path != path && !a.entries[i].files.contains(path) { continue }
+        a.ask(i.to_u32())
+        found = true
+    }
+    found
+}
+
+/// Marks the asset and what it needs as used in this frame, so `trim` spares them. Asks again for
+/// what was evicted. Call it for everything on screen.
+pub fn Assets.touch<T: Asset>(mut a: Assets, h: Handle<T>) {
+    if h.at.to_u64() >= a.entries.len() { return }
+    a.mark(h.at)
+    let needs = a.entries[h.at.to_u64()].needs.clone()
+    for n in needs { a.mark(n) }
+}
+
+priv fn Assets.mark(mut a: Assets, i: u32) {
+    a.entries[i.to_u64()].used = a.frame
+    if a.is_idle(i) { a.ask(i) }
+}
+
+/// Drops the asset's value and stops loading it. Its handle stays right.
+pub fn Assets.evict<T: Asset>(mut a: Assets, h: Handle<T>) { if h.at.to_u64() < a.entries.len() { a.drop_value(h.at.to_u64()) } }
+
+priv fn Assets.drop_value(mut a: Assets, at: u64) {
+    a.entries[at].turn += 1
+    a.entries[at].model = .None
+    a.entries[at].color = .None
+    a.entries[at].data = .None
+    a.entries[at].sound = .None
+    a.entries[at].sheet = .None
+    a.entries[at].loader = .None
+    a.entries[at].why = .None
+    a.entries[at].busy = false
+    a.entries[at].size = 0
+}
+
+/// About how many bytes the loaded assets take.
+pub fn Assets.size(a: Assets) -> u64 {
+    let total: u64 = 0
+    for e in a.entries { total += e.size }
+    total
+}
+
+/// Evicts assets until the rest take at most `limit` bytes, those unused for longest first. It
+/// spares what was touched since the last `work`. Says how many bytes it freed.
+pub fn Assets.trim(mut a: Assets, limit: u64) -> u64 {
+    let total = a.size()
+    let before = total
+    while total > limit {
+        let oldest: Option<u64> = .None
+        for i in 0..a.entries.len() {
+            if a.entries[i].size == 0 || a.entries[i].used >= a.frame { continue }
+            let older = if oldest is .Some(o) { a.entries[i].used < a.entries[o].used } else { true }
+            if older { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { break }
+        total -= a.entries[i].size
+        a.drop_value(i)
+    }
+    before - total
+}
+
+/// The baked form of every loaded asset, by the path where the store looks for it. A tool loads
+/// what a game uses, writes these files, and the game then loads them in place of the sources.
+pub fn Assets.baked_files(a: Assets) -> Vec<File> {
+    let out: Vec<File> = []
+    for e in a.entries {
+        let path = baked_path(e.path, e.kind)
+        if e.model is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
+        else if e.color is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
+        else if e.data is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
+        else if e.sound is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
+        else if e.sheet is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
+    }
+    out
+}
+
+/// The dump lists each asset with its state and how often it was loaded, and leaves out the data.
+impl sack.Dump for Assets {
+    fn dump(x: Assets, mut out: str) {
+        out.push("{")
+        for i in 0..x.entries.len() {
+            let e = x.entries[i]
+            let state = match x.own_state(i.to_u32()) { .Waiting => "waiting", .Ready => "ready", .Failed { .. } => "failed", .Evicted => "evicted" }
+            if i > 0 { out.push(",") }
+            out.push("${std.json.encode("${kind_name(e.kind)}:${e.path}")}:\"$state ${e.version}\"")
+        }
+        out.push("}")
+    }
+    fn about(_probe: Option<Assets>) -> str { "Every asset of the game, by path." }
+}

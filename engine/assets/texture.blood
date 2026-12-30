@@ -1,0 +1,177 @@
+/// Images: decoding, and the chain of smaller sizes a GPU reads from far away.
+namespace assets
+
+/// 8192 by 8192.
+priv const MAX_PIXELS: u64 = 67_108_864
+
+/// Decodes a PNG, JPEG, WebP, BMP, QOI, GIF or PPM file as colours, with all its mips.
+pub fn read_color_texture(bytes: [u8]) -> ColorTexture fails { Error } {
+    ColorTexture { mips: mip_chain(decode_image(bytes)?, true) }
+}
+
+/// Decodes the same kinds of file as plain numbers, with all its mips.
+pub fn read_data_texture(bytes: [u8]) -> DataTexture fails { Error } {
+    DataTexture { mips: mip_chain(decode_image(bytes)?, false) }
+}
+
+/// The full-size picture in an image file.
+priv fn decode_image(bytes: [u8]) -> Mip fails { Error } {
+    if bytes.is_empty() { fail bad("", "the file is empty") }
+    let caps = image.Caps { max_pixels: MAX_PIXELS, ..image.Caps.default() }
+    let picture = try { image.decode(bytes, caps)? } catch {
+        image.Error.Malformed => { fail bad("", "is a damaged image") },
+        image.Error.Unsupported => { fail bad("", "is no image of a kind that is supported. Save it as PNG or JPEG") },
+        image.Error.PixelLimit { w, h } => { fail bad("", "is $w by $h pixels, and the most is $MAX_PIXELS in all") },
+    }
+    Mip { w: picture.w, h: picture.h, rgba: move picture.pixels }
+}
+
+/// The width and height an image file claims, from its header.
+priv fn image_size(bytes: [u8]) -> (u32, u32) {
+    match image.probe(bytes, image.Caps { max_pixels: MAX_PIXELS, ..image.Caps.default() }) {
+        .Some(h) => (h.w, h.h),
+        .None => (0, 0),
+    }
+}
+
+priv fn mip_chain(move first: Mip, srgb: bool) -> Vec<Mip> {
+    let table = make_table()
+    let out: Vec<Mip> = [move first]
+    while grow_chain(mut out, srgb, table) {}
+    out
+}
+
+/// The most pixels one slice of a mip makes, which takes about a millisecond.
+priv const MIP_SLICE: u64 = 32768
+
+/// Makes the next rows of a chain of mips. Says whether there is more. The last mip may be half
+/// done, and then it has fewer rows than its height.
+priv fn grow_chain(mut mips: Vec<Mip>, srgb: bool, t: SrgbTable) -> bool {
+    let last = mips.len() - 1
+    let rows = mips[last].rgba.len() / 4 / mips[last].w.to_u64()
+    if rows == mips[last].h.to_u64() {
+        if !has_smaller(mips[last]) { return false }
+        let w = std.num.max(mips[last].w / 2, 1)
+        let h = std.num.max(mips[last].h / 2, 1)
+        mips.push(Mip { w, h, rgba: Vec.with_capacity(w.to_u64() * h.to_u64() * 4) })
+        rows = 0
+        last += 1
+    }
+    let to = std.num.min(rows + MIP_SLICE / mips[last].w.to_u64() + 1, mips[last].h.to_u64())
+    let rgba = std.mem.take(mut mips[last].rgba)
+    half_rows(mips[last - 1], srgb, t, rows, to, mut rgba)
+    mips[last].rgba = move rgba
+    to < mips[last].h.to_u64() || has_smaller(mips[last])
+}
+
+priv fn has_smaller(m: Mip) -> bool { m.w > 1 || m.h > 1 }
+
+/// How many sizes a full chain has.
+priv fn mip_count(w: u32, h: u32) -> u64 {
+    let side = std.num.max(w, h)
+    let n: u64 = 1
+    while side > 1 {
+        side = side / 2
+        n += 1
+    }
+    n
+}
+
+/// Turns sRGB bytes into linear light and back, rounding to the nearest byte.
+priv struct SrgbTable {
+    linear: Vec<f32>
+    /// `edges[k]` is the light halfway between byte `k` and the next.
+    edges: Vec<f32>
+    /// A byte at or below the right one, by light in steps of 1/4096.
+    guess: Vec<u8>
+}
+
+priv fn make_table() -> SrgbTable {
+    let linear = [srgb_to_linear(i.to_f64() / 255.0).to_f32() for i in 0..256]
+    let edges = [srgb_to_linear((i.to_f64() + 0.5) / 255.0).to_f32() for i in 0..255]
+    let guess: Vec<u8> = []
+    let k: u64 = 0
+    for i in 0..4097 {
+        while k < 255 && i.to_f32() / 4096.0 >= edges[k] { k += 1 }
+        guess.push(k.to_u8())
+    }
+    SrgbTable { linear, edges, guess }
+}
+
+priv fn srgb_to_linear(x: f64) -> f64 { if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) } }
+
+priv fn to_srgb(t: SrgbTable, light: f32) -> u8 {
+    let k = t.guess[std.num.clamp((light * 4096.0).to_u64(), 0, 4096)].to_u64()
+    while k < 255 && light >= t.edges[k] { k += 1 }
+    k.to_u8()
+}
+
+/// Which source pixels one pixel of the smaller size covers, and how much of each.
+@derive(Copy)
+priv struct Cover { from: u64, count: u64, weight: [f32; 3] }
+
+/// An odd size does not halve evenly, so each pixel then takes parts of three.
+priv fn covers(size: u32) -> Vec<Cover> {
+    if size == 1 { return [Cover { from: 0, count: 1, weight: [1.0, 0.0, 0.0] }] }
+    let n = (size / 2).to_u64()
+    if size % 2 == 0 { return [Cover { from: i * 2, count: 2, weight: [0.5, 0.5, 0.0] } for i in 0..n] }
+    let all = size.to_f32()
+    [Cover { from: i * 2, count: 3, weight: [(n - i).to_f32() / all, n.to_f32() / all, (i + 1).to_f32() / all] } for i in 0..n]
+}
+
+/// Makes the rows from `from` to `to` of the next smaller size. Each pixel is the average of the
+/// area it covers. Colours are averaged as light, and a clear pixel does not tint its neighbours.
+priv fn half_rows(m: Mip, srgb: bool, t: SrgbTable, from: u64, to: u64, mut out: Vec<u8>) {
+    let row = m.w.to_u64() * 4
+    let d: [u8] = m.rgba
+    let across = covers(m.w)
+    let down = covers(m.h)
+    let even = m.w % 2 == 0 && m.h % 2 == 0
+    for y in from..to {
+        for x in 0..across.len() {
+            let at = y * 2 * row + x * 8
+            if even && d[at + 3] == d[at + 7] && d[at + 3] == d[at + row + 3] && d[at + 3] == d[at + row + 7] {
+                average_four(d, at, row, srgb, t, mut out)
+            } else {
+                average_area(d, row, across[x], down[y], srgb, t, mut out)
+            }
+        }
+    }
+}
+
+/// The average of two by two pixels that are equally clear, which most are.
+@inline
+priv fn average_four(d: [u8], at: u64, row: u64, srgb: bool, t: SrgbTable, mut out: Vec<u8>) {
+    let below = at + row
+    if srgb {
+        for c in 0..3 {
+            let light = t.linear[d[at + c].to_u64()] + t.linear[d[at + 4 + c].to_u64()] + t.linear[d[below + c].to_u64()] + t.linear[d[below + 4 + c].to_u64()]
+            out.push(to_srgb(t, light * 0.25))
+        }
+    } else {
+        for c in 0..3 { out.push(((d[at + c].to_u32() + d[at + 4 + c].to_u32() + d[below + c].to_u32() + d[below + 4 + c].to_u32() + 2) / 4).to_u8()) }
+    }
+    out.push(d[at + 3])
+}
+
+priv fn average_area(d: [u8], row: u64, u: Cover, v: Cover, srgb: bool, t: SrgbTable, mut out: Vec<u8>) {
+    // Red, green and blue as they are, then weighted by alpha.
+    let plain: [f32; 3] = [0.0, 0.0, 0.0]
+    let seen: [f32; 3] = [0.0, 0.0, 0.0]
+    let a: f32 = 0.0
+    for y in 0..v.count {
+        for x in 0..u.count {
+            let at = (v.from + y) * row + (u.from + x) * 4
+            let w = v.weight[y] * u.weight[x]
+            let alpha = d[at + 3].to_f32() * w
+            for c in 0..3 {
+                let value = if srgb { t.linear[d[at + c].to_u64()] } else { d[at + c].to_f32() }
+                plain[c] += value * w
+                seen[c] += value * alpha
+            }
+            a += alpha
+        }
+    }
+    for c in 0..3 { out.push(if srgb { to_srgb(t, if a > 0.0 { seen[c] / a } else { plain[c] }) } else { (plain[c] + 0.5).to_u8() }) }
+    out.push((a + 0.5).to_u8())
+}

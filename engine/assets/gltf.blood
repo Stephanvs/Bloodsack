@@ -1,0 +1,568 @@
+/// Reading glTF 2.0 and GLB files in steps, so a large one can load over many frames.
+namespace assets
+
+/// A file and its content.
+pub struct File {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+/// Reads a whole glTF or GLB file at once. `files` holds the other files it names, by path from
+/// the asset folder. `Gltf` does the same in steps.
+pub fn read_gltf(path: str, move bytes: Vec<u8>, move files: Vec<File>) -> Model fails { Error } {
+    let g = Gltf.open(path, move bytes)?
+    for f in move files { g.give(f.path, move f.bytes)? }
+    let missing = g.missing()
+    if missing.len() > 0 { fail bad("", "needs the file `${missing[0]}`") }
+    while g.step()? {}
+    g.into_model()
+}
+
+/// The most memory one file may unpack to. A small file can ask for far more than it holds.
+priv const MAX_UNPACKED: u64 = 536_870_912
+
+/// One buffer: a part of `bytes`, or a file that has not arrived.
+priv struct Buffer { bytes: Vec<u8>, from: u64, len: u64, wants: Option<str> }
+
+@derive(Copy)
+priv enum Task {
+    Unpack { buffer: u32 }
+    Picture { image: u32 }
+    Shape { mesh: u32, surface: u32 }
+    Normals { mesh: u32, surface: u32 }
+    Tangents { mesh: u32, surface: u32 }
+    Bind { skin: u32 }
+    Animate { clip: u32 }
+    Check
+}
+
+/// A glTF file on its way to a `Model`. Open it, give it the files it misses, then call `step`
+/// until it says there is no more.
+pub struct Gltf {
+    priv schema: Schema
+    priv buffers: Vec<Buffer>
+    priv tasks: Vec<Task>
+    priv at: u64
+    /// The tangents of the current surface, when they are half done.
+    priv tangents: Option<TangentWork>
+}
+
+/// Reads the structure of the file. `path` is where the file is, because the files it names are
+/// relative to it.
+pub fn Gltf.open(path: str, move bytes: Vec<u8>) -> Gltf fails { Error } {
+    let c = find_container(bytes)?
+    let g = Gltf { schema: parse_schema(path, bytes[c.json_from..c.json_to], c.has_bin)?, buffers: [], tasks: [], at: 0, tangents: .None }
+    for i in 0..g.schema.buffers.len() {
+        let info = g.schema.buffers[i]
+        let place = "buffers[$i]"
+        let .Some(uri) = info.uri else {
+            // Exporters may round the chunk up to four bytes, so it can be longer than the buffer.
+            if info.length > c.bin_to - c.bin_from { fail bad(place, "is ${info.length} bytes, and the binary chunk has ${c.bin_to - c.bin_from}") }
+            g.buffers.push(Buffer { bytes: [], from: c.bin_from, len: info.length, wants: .None })
+            continue
+        }
+        if uri.starts_with("data:") {
+            g.tasks.push(Task.Unpack { buffer: i.to_u32() })
+            g.buffers.push(Buffer { bytes: [], from: 0, len: info.length, wants: .None })
+        } else {
+            let file = resolve(path, uri) catch { e => { fail bad("$place.uri", e.why) } }
+            g.buffers.push(Buffer { bytes: [], from: 0, len: info.length, wants: .Some(file) })
+        }
+    }
+    if c.has_bin && g.buffers.len() > 0 && g.schema.buffers[0].uri.is_none() { g.buffers[0].bytes = move bytes }
+    g.plan()?
+    g
+}
+
+/// The paths of the files it still needs.
+pub fn Gltf.missing(g: Gltf) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in g.buffers { if b.wants is .Some(path) && !out.contains(path) { out.push(path.clone()) } }
+    out
+}
+
+/// Hands over a file that `missing` named. Any other file is ignored.
+pub fn Gltf.give(mut g: Gltf, path: str, move bytes: Vec<u8>) fails { Error } {
+    let last: Option<u64> = .None
+    for i in 0..g.buffers.len() {
+        let mine = g.buffers[i].wants is .Some(w) && w == path
+        if !mine { continue }
+        if bytes.len() < g.buffers[i].len { fail bad("buffers[$i]", "needs ${g.buffers[i].len} bytes, and `$path` has ${bytes.len()}") }
+        g.buffers[i].wants = .None
+        if last is .Some(l) { g.buffers[l].bytes = bytes.clone() }
+        last = .Some(i)
+    }
+    if last is .Some(l) { g.buffers[l].bytes = move bytes }
+}
+
+/// Lists the work, and refuses a file that would unpack to far too much.
+priv fn Gltf.plan(mut g: Gltf) fails { Error } {
+    let total: u64 = 0
+    for i in 0..g.schema.images.len() {
+        let .Some(v) = g.schema.images[i].view else { continue }
+        total += g.schema.views[v.to_u64()].length
+        g.tasks.push(Task.Picture { image: i.to_u32() })
+    }
+    for m in 0..g.schema.prims.len() {
+        // The format says to skip geometry without positions.
+        g.schema.prims[m].retain { p => p.position.is_some() }
+        for k in 0..g.schema.prims[m].len() {
+            let p = g.schema.prims[m][k]
+            let vertices = g.count_of(p.position)
+            let corners = (if p.indices.is_some() { g.count_of(p.indices) } else { vertices }) * (if p.mode > 4 { 3 } else { 1 })
+            let made = if p.normal.is_none() { corners } else { 0 }
+            total += corners * 4 + (vertices + made) * (56 + 36 * p.targets.len())
+            if total > MAX_UNPACKED { break }
+            let (mesh, surface) = (m.to_u32(), k.to_u32())
+            g.tasks.push(Task.Shape { mesh, surface })
+            if p.mode < 4 { continue }
+            if p.normal.is_none() { g.tasks.push(Task.Normals { mesh, surface }) }
+            if p.normal.is_none() || p.tangent.is_none() { g.tasks.push(Task.Tangents { mesh, surface }) }
+        }
+    }
+    for i in 0..g.schema.binds.len() {
+        total += g.schema.model.skins[i].joints.len() * 64
+        g.tasks.push(Task.Bind { skin: i.to_u32() })
+    }
+    for i in 0..g.schema.clips.len() {
+        for c in g.schema.clips[i].channels {
+            let out = g.schema.accessors[c.output.to_u64()]
+            total += g.schema.accessors[c.input.to_u64()].count * 4 + out.count * out.width * 4
+            if total > MAX_UNPACKED { break }
+        }
+        g.tasks.push(Task.Animate { clip: i.to_u32() })
+    }
+    if total > MAX_UNPACKED { fail bad("", "unpacks to more than ${MAX_UNPACKED / 1_048_576} MB, so split it into smaller files") }
+    g.tasks.push(Task.Check)
+}
+
+priv fn Gltf.count_of(g: Gltf, accessor: Option<u32>) -> u64 {
+    if accessor is .Some(a) { g.schema.accessors[a.to_u64()].count } else { 0 }
+}
+
+/// About how many nanoseconds the next step takes on the machine this was measured on. 0 when
+/// there is no next step.
+pub fn Gltf.next_cost(g: Gltf) -> u64 {
+    if g.at >= g.tasks.len() { return 0 }
+    match g.tasks[g.at] {
+        .Unpack { buffer } => 1000 + g.buffers[buffer.to_u64()].len / 2,
+        .Picture { image } => 1000 + (if g.schema.images[image.to_u64()].view is .Some(v) { g.schema.views[v.to_u64()].length / 4 } else { 0 }),
+        .Shape { mesh, surface } => {
+            let p = g.schema.prims[mesh.to_u64()][surface.to_u64()]
+            1000 + g.count_of(p.position) * (28 + 28 * p.targets.len()) + g.count_of(p.indices) * 2
+        },
+        .Normals { mesh, surface } => 1000 + g.schema.model.meshes[mesh.to_u64()].surfaces[surface.to_u64()].indices.len() * 25,
+        .Tangents { mesh, surface } => {
+            let s = g.schema.model.meshes[mesh.to_u64()].surfaces[surface.to_u64()]
+            let corners = std.num.min(s.indices.len(), SLICE)
+            let phase = if g.tangents is .Some(w) { w.phase } else { TangentPhase.Weld }
+            1000 + match phase {
+                .Weld => s.positions.len() * 4 + std.num.min(s.positions.len(), SLICE) * 50,
+                .Edges => corners * 55,
+                .Groups => corners * 4,
+                .Sums => corners * 45,
+                .Place => s.positions.len() * 30 + s.indices.len() * (6 + 45 * s.morphs.len()),
+                .Done => 0,
+            }
+        },
+        .Bind { skin } => 1000 + g.schema.model.skins[skin.to_u64()].joints.len() * 50,
+        .Animate { clip } => {
+            let numbers: u64 = 0
+            for c in g.schema.clips[clip.to_u64()].channels {
+                let out = g.schema.accessors[c.output.to_u64()]
+                numbers += g.schema.accessors[c.input.to_u64()].count + out.count * out.width
+            }
+            1000 + numbers * 5
+        },
+        .Check => {
+            let numbers: u64 = 0
+            for m in g.schema.model.meshes { for s in m.surfaces { numbers += s.indices.len() + s.joints.len() * 4 } }
+            1000 + numbers
+        },
+    }
+}
+
+/// Does one piece of the work. Says whether there is more. Fails while a file is missing.
+pub fn Gltf.step(mut g: Gltf) -> bool fails { Error } {
+    if g.at >= g.tasks.len() { return false }
+    for b in g.buffers { if b.wants is .Some(path) { fail bad("", "needs the file `$path`") } }
+    match g.tasks[g.at] {
+        .Unpack { buffer } => {
+            let i = buffer.to_u64()
+            let bytes = decode_data_uri(g.schema.buffers[i].uri ?? "", "buffers[$i]")?
+            if bytes.len() < g.buffers[i].len { fail bad("buffers[$i]", "needs ${g.buffers[i].len} bytes, and its data has ${bytes.len()}") }
+            g.buffers[i].bytes = move bytes
+        },
+        .Picture { image } => {
+            if g.schema.images[image.to_u64()].view is .Some(v) {
+                let info = g.schema.views[v.to_u64()]
+                let bytes = g.buffer(info.buffer.to_u64())[info.offset..(info.offset + info.length)].to_vec()
+                g.schema.model.images[image.to_u64()] = ImageSource.Embedded { bytes }
+            }
+        },
+        .Shape { mesh, surface } => {
+            let made = g.read_surface(g.schema.prims[mesh.to_u64()][surface.to_u64()])?
+            g.schema.model.meshes[mesh.to_u64()].surfaces.push(move made)
+        },
+        .Normals { mesh, surface } => add_flat_normals(mut g.schema.model.meshes[mesh.to_u64()].surfaces[surface.to_u64()]),
+        .Tangents { mesh, surface } => {
+            let uv_set: u32 = 0
+            if g.schema.model.meshes[mesh.to_u64()].surfaces[surface.to_u64()].material is .Some(m) && g.schema.model.materials[m.to_u64()].normal_map is .Some(slot) { uv_set = slot.uv_set }
+            let w = std.mem.take(mut g.tangents) ?? start_tangents(g.schema.model.meshes[mesh.to_u64()].surfaces[surface.to_u64()], uv_set)
+            if slice_of_tangents(mut w, mut g.schema.model.meshes[mesh.to_u64()].surfaces[surface.to_u64()]) {
+                g.tangents = .Some(move w)
+                return true
+            }
+        },
+        .Bind { skin } => {
+            let binds = g.read_binds(skin.to_u64())?
+            g.schema.model.skins[skin.to_u64()].inverse_bind = move binds
+        },
+        .Animate { clip } => g.read_clip(clip.to_u64())?,
+        .Check => check_model(g.schema.model)?,
+    }
+    g.at += 1
+    g.at < g.tasks.len()
+}
+
+/// The model. Complete once `step` has said there is no more.
+pub fn Gltf.into_model(move g: Gltf) -> Model {
+    let Gltf { schema, .. } = move g
+    let Schema { model, .. } = move schema
+    model
+}
+
+priv fn Gltf.buffer(g: Gltf, i: u64) -> [u8] from { g } {
+    let b = g.buffers[i]
+    b.bytes[b.from..(b.from + b.len)]
+}
+
+/// Fails when the accessor does not hold elements of `width` numbers.
+priv fn Gltf.expect(g: Gltf, accessor: u32, width: u64, count: u64, place: str) -> AccessorInfo fails { Error } {
+    let a = g.schema.accessors[accessor.to_u64()]
+    if a.width != width || (a.rows != 0) != (width > 4) { fail bad(place, "is accessors[$accessor], which has ${a.width} numbers per element and needs $width") }
+    if count > 0 && a.count != count { fail bad(place, "has ${a.count} values, and it needs $count") }
+    a
+}
+
+/// Reads one number as the format says to: a normalized whole number becomes 0 to 1, or -1 to 1.
+@inline
+priv fn to_float(d: [u8], at: u64, comp: Comp, normalized: bool) -> f32 {
+    match comp {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(d, at)),
+        .U8 => if normalized { d[at].to_f32() / 255.0 } else { d[at].to_f32() },
+        .I8 => {
+            let x = std.bytes.load_i16_le([d[at], if d[at] > 127 { 255 } else { 0 }], 0).to_f32()
+            if normalized { std.num.max(x / 127.0, -1.0) } else { x }
+        },
+        .U16 => {
+            let x = std.bytes.load_u16_le(d, at).to_f32()
+            if normalized { x / 65535.0 } else { x }
+        },
+        .I16 => {
+            let x = std.bytes.load_i16_le(d, at).to_f32()
+            if normalized { std.num.max(x / 32767.0, -1.0) } else { x }
+        },
+        .U32 => std.bytes.load_u32_le(d, at).to_f32(),
+    }
+}
+
+priv fn to_whole(d: [u8], at: u64, comp: Comp) -> u32 {
+    match comp {
+        .U8 | .I8 => d[at].to_u32(),
+        .U16 | .I16 => std.bytes.load_u16_le(d, at).to_u32(),
+        .U32 | .F32 => std.bytes.load_u32_le(d, at),
+    }
+}
+
+priv const NOT_FINITE: str = "holds a number that is infinite or not a number"
+
+/// Every number of an accessor, one element after the other, with sparse changes applied.
+priv fn Gltf.numbers(g: Gltf, a: AccessorInfo, place: str) -> Vec<f32> fails { Error } {
+    let out: Vec<f32> = if a.view.is_none() { Vec.filled(a.count * a.width, 0.0) } else { Vec.with_capacity(a.count * a.width) }
+    let size = comp_size(a.comp)
+    // From one matrix column to the next. Plain elements are one column.
+    let rows = if a.rows == 0 { a.width } else { a.rows }
+    let column = if a.rows == 0 { 0 } else { (rows * size + 3) / 4 * 4 }
+    if a.view is .Some(v) {
+        let span = locate(g.schema.views, a, v, a.offset, a.count, place)?
+        let d = g.buffer(span.buffer)
+        for i in 0..a.count {
+            let from = span.from + i * span.stride
+            for k in 0..a.width { out.push(to_float(d, from + k / rows * column + k % rows * size, a.comp, a.normalized)) }
+        }
+    }
+    if a.sparse is .Some(s) {
+        let places = g.sparse_places(a, s, place)?
+        let span = locate(g.schema.views, a, s.value_view, s.value_offset, s.count, place)?
+        let d = g.buffer(span.buffer)
+        for i in 0..s.count {
+            let from = span.from + i * span.stride
+            let to = places[i].to_u64() * a.width
+            for k in 0..a.width { out[to + k] = to_float(d, from + k / rows * column + k % rows * size, a.comp, a.normalized) }
+        }
+    }
+    for x in out { if !x.is_finite() { fail bad(place, NOT_FINITE) } }
+    out
+}
+
+/// Which elements a sparse accessor replaces.
+priv fn Gltf.sparse_places(g: Gltf, a: AccessorInfo, s: SparseInfo, place: str) -> Vec<u32> fails { Error } {
+    let one = AccessorInfo { comp: s.index_comp, width: 1, rows: 0, normalized: false, ..a }
+    let span = locate(g.schema.views, one, s.index_view, s.index_offset, s.count, place)?
+    let d = g.buffer(span.buffer)
+    let out: Vec<u32> = Vec.with_capacity(s.count)
+    for i in 0..s.count {
+        let x = to_whole(d, span.from + i * span.stride, s.index_comp)
+        if x.to_u64() >= a.count { fail bad(place, "replaces element $x, and it has ${a.count}") }
+        if i > 0 && x <= out[i - 1] { fail bad(place, "has sparse indices that do not rise") }
+        out.push(x)
+    }
+    out
+}
+
+/// Whether the elements are plain floats in a buffer, which the fast readers take.
+priv fn is_plain(a: AccessorInfo) -> bool { a.comp == .F32 && a.sparse.is_none() && a.view.is_some() }
+
+/// 1 for the bits of an infinite float or of one that is no number, else 0.
+@inline
+priv fn is_odd(bits: u32) -> u32 { if bits & 0x7F80_0000 == 0x7F80_0000 { 1 } else { 0 } }
+
+priv fn Gltf.vec3s(g: Gltf, accessor: u32, count: u64, place: str) -> Vec<math.Vec3> fails { Error } {
+    let a = g.expect(accessor, 3, count, place)?
+    let out: Vec<math.Vec3> = Vec.with_capacity(a.count)
+    if !is_plain(a) {
+        let n = g.numbers(a, place)?
+        for i in 0..a.count { out.push(math.Vec3.new(n[i * 3], n[i * 3 + 1], n[i * 3 + 2])) }
+        return out
+    }
+    let span = locate(g.schema.views, a, a.view ?? 0, a.offset, a.count, place)?
+    let d = g.buffer(span.buffer)
+    let odd: u32 = 0
+    for i in 0..a.count {
+        let at = span.from + i * span.stride
+        let (x, y, z) = (std.bytes.load_u32_le(d, at), std.bytes.load_u32_le(d, at + 4), std.bytes.load_u32_le(d, at + 8))
+        odd = odd | is_odd(x) | is_odd(y) | is_odd(z)
+        out.push(math.Vec3 { x: std.f32.from_bits(x), y: std.f32.from_bits(y), z: std.f32.from_bits(z) })
+    }
+    if odd != 0 { fail bad(place, NOT_FINITE) }
+    out
+}
+
+priv fn Gltf.vec2s(g: Gltf, accessor: u32, count: u64, place: str) -> Vec<math.Vec2> fails { Error } {
+    let a = g.expect(accessor, 2, count, place)?
+    let out: Vec<math.Vec2> = Vec.with_capacity(a.count)
+    if !is_plain(a) {
+        let n = g.numbers(a, place)?
+        for i in 0..a.count { out.push(math.Vec2.new(n[i * 2], n[i * 2 + 1])) }
+        return out
+    }
+    let span = locate(g.schema.views, a, a.view ?? 0, a.offset, a.count, place)?
+    let d = g.buffer(span.buffer)
+    let odd: u32 = 0
+    for i in 0..a.count {
+        let at = span.from + i * span.stride
+        let (x, y) = (std.bytes.load_u32_le(d, at), std.bytes.load_u32_le(d, at + 4))
+        odd = odd | is_odd(x) | is_odd(y)
+        out.push(math.Vec2 { x: std.f32.from_bits(x), y: std.f32.from_bits(y) })
+    }
+    if odd != 0 { fail bad(place, NOT_FINITE) }
+    out
+}
+
+priv fn Gltf.vec4s(g: Gltf, accessor: u32, count: u64, place: str) -> Vec<math.Vec4> fails { Error } {
+    let a = g.expect(accessor, 4, count, place)?
+    let n = g.numbers(a, place)?
+    let out: Vec<math.Vec4> = Vec.with_capacity(a.count)
+    for i in 0..a.count { out.push(math.Vec4.new(n[i * 4], n[i * 4 + 1], n[i * 4 + 2], n[i * 4 + 3])) }
+    out
+}
+
+priv fn Gltf.indices(g: Gltf, accessor: u32, vertices: u64, place: str) -> Vec<u32> fails { Error } {
+    let a = g.expect(accessor, 1, 0, place)?
+    if a.comp != .U8 && a.comp != .U16 && a.comp != .U32 { fail bad(place, "must hold unsigned whole numbers") }
+    let out: Vec<u32> = Vec.with_capacity(a.count)
+    let top: u32 = 0
+    if a.view is .Some(v) {
+        let span = locate(g.schema.views, a, v, a.offset, a.count, place)?
+        let d = g.buffer(span.buffer)
+        for i in 0..a.count {
+            let x = to_whole(d, span.from + i * span.stride, a.comp)
+            if x > top { top = x }
+            out.push(x)
+        }
+    } else { out = Vec.filled(a.count, 0) }
+    if a.sparse is .Some(s) {
+        let places = g.sparse_places(a, s, place)?
+        let span = locate(g.schema.views, a, s.value_view, s.value_offset, s.count, place)?
+        let d = g.buffer(span.buffer)
+        for i in 0..s.count {
+            let x = to_whole(d, span.from + i * span.stride, a.comp)
+            if x > top { top = x }
+            out[places[i].to_u64()] = x
+        }
+    }
+    if top.to_u64() >= vertices { fail bad(place, "names vertex $top, and there are $vertices") }
+    out
+}
+
+priv fn Gltf.read_surface(g: Gltf, p: PrimInfo) -> Surface fails { Error } {
+    let place = p.place
+    let .Some(position) = p.position else { fail bad(place, "has no POSITION") }
+    let s = Surface { material: p.material, positions: g.vec3s(position, 0, "$place.attributes.POSITION")? }
+    let n = s.positions.len()
+    if p.normal is .Some(a) {
+        s.normals = g.vec3s(a, n, "$place.attributes.NORMAL")?
+        for x in mut s.normals { x = x.try_normalize() ?? math.Vec3.Y }
+        // Tangents without normals mean nothing, so the format says to ignore them.
+        if p.tangent is .Some(t) {
+            s.tangents = g.vec4s(t, n, "$place.attributes.TANGENT")?
+            for i in 0..n {
+                let t = s.tangents[i]
+                let along = t.truncate().try_normalize() ?? any_tangent(s.normals[i])
+                s.tangents[i] = along.extend(if t.w < 0.0 { -1.0 } else { 1.0 })
+            }
+        }
+    }
+    if p.uv0 is .Some(a) { s.uv0 = g.vec2s(a, n, "$place.attributes.TEXCOORD_0")? }
+    if p.uv1 is .Some(a) { s.uv1 = g.vec2s(a, n, "$place.attributes.TEXCOORD_1")? }
+    if p.color is .Some(a) {
+        if g.schema.accessors[a.to_u64()].width == 3 {
+            s.colors = [c.extend(1.0) for c in g.vec3s(a, n, "$place.attributes.COLOR_0")?]
+        } else { s.colors = g.vec4s(a, n, "$place.attributes.COLOR_0")? }
+    }
+    if p.joints.len() > 0 { g.read_influences(p, n, mut s)? }
+    for i in 0..p.targets.len() {
+        let t = p.targets[i]
+        let m = Morph {}
+        if t.position is .Some(a) { m.positions = g.vec3s(a, n, "$place.targets[$i].POSITION")? }
+        if p.normal.is_some() && t.normal is .Some(a) { m.normals = g.vec3s(a, n, "$place.targets[$i].NORMAL")? }
+        if s.tangents.len() > 0 && t.tangent is .Some(a) { m.tangents = g.vec3s(a, n, "$place.targets[$i].TANGENT")? }
+        s.morphs.push(move m)
+    }
+    let list = if p.indices is .Some(a) { g.indices(a, n, "$place.indices")? } else { [i.to_u32() for i in 0..n] }
+    s.topology = if p.mode == 0 { .Points } else if p.mode < 4 { .Lines } else { .Triangles }
+    s.indices = unroll(move list, p.mode, place)?
+    for v in s.positions { s.bounds = s.bounds.expand(v) }
+    s
+}
+
+/// Turns strips, loops and fans into plain lists.
+priv fn unroll(move list: Vec<u32>, mode: u64, place: str) -> Vec<u32> fails { Error } {
+    let n = list.len()
+    let least: u64 = if mode == 0 { 1 } else if mode < 4 { 2 } else { 3 }
+    if n < least { fail bad(place, "has $n corners, and its mode needs at least $least") }
+    if mode == 1 && n % 2 != 0 { fail bad(place, "draws lines with $n corners, which is not a multiple of 2") }
+    if mode == 4 && n % 3 != 0 { fail bad(place, "draws triangles with $n corners, which is not a multiple of 3") }
+    if mode == 0 || mode == 1 || mode == 4 { return list }
+    let out: Vec<u32> = Vec.with_capacity(n * 3)
+    if mode == 2 || mode == 3 {
+        for i in 0..(n - 1) {
+            out.push(list[i])
+            out.push(list[i + 1])
+        }
+        if mode == 2 {
+            out.push(list[n - 1])
+            out.push(list[0])
+        }
+        return out
+    }
+    for i in 0..(n - 2) {
+        if mode == 5 {
+            out.push(list[i])
+            out.push(list[i + 1 + i % 2])
+            out.push(list[i + 2 - i % 2])
+        } else {
+            out.push(list[i + 1])
+            out.push(list[i + 2])
+            out.push(list[0])
+        }
+    }
+    out
+}
+
+/// Joints and weights, at most four per vertex. A file with more keeps the four that count most.
+priv fn Gltf.read_influences(g: Gltf, p: PrimInfo, n: u64, mut s: Surface) fails { Error } {
+    let place = p.place
+    let joints: Vec<Vec<f32>> = []
+    let weights: Vec<Vec<f32>> = []
+    for k in 0..p.joints.len() {
+        let a = g.expect(p.joints[k], 4, n, "$place.attributes.JOINTS_$k")?
+        if a.comp != .U8 && a.comp != .U16 { fail bad("$place.attributes.JOINTS_$k", "must hold unsigned 8-bit or 16-bit numbers") }
+        joints.push(g.numbers(a, "$place.attributes.JOINTS_$k")?)
+        weights.push(g.numbers(g.expect(p.weights[k], 4, n, "$place.attributes.WEIGHTS_$k")?, "$place.attributes.WEIGHTS_$k")?)
+    }
+    for i in 0..n {
+        let j: [u16; 4] = [0, 0, 0, 0]
+        let w: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..joints.len() {
+            for c in 0..4 {
+                let x = weights[k][i * 4 + c]
+                if x < 0.0 { fail bad("$place.attributes.WEIGHTS_$k", "holds a weight below 0") }
+                if x == 0.0 { continue }
+                let to = c
+                if k > 0 {
+                    to = 0
+                    for q in 1..4 { if w[q] < w[to] { to = q } }
+                    if x <= w[to] { continue }
+                }
+                w[to] = x
+                j[to] = joints[k][i * 4 + c].to_u16()
+            }
+        }
+        let sum = w[0] + w[1] + w[2] + w[3]
+        if sum > 0.0 && sum.is_finite() { for c in 0..4 { w[c] = w[c] / sum } } else { w = [1.0, 0.0, 0.0, 0.0] }
+        s.joints.push(j)
+        s.weights.push(math.Vec4.new(w[0], w[1], w[2], w[3]))
+    }
+}
+
+priv fn Gltf.read_binds(g: Gltf, skin: u64) -> Vec<math.Mat4> fails { Error } {
+    let joints = g.schema.model.skins[skin].joints.len()
+    let .Some(accessor) = g.schema.binds[skin] else { return Vec.filled(joints, math.Mat4.IDENTITY) }
+    let place = "skins[$skin].inverseBindMatrices"
+    let a = g.expect(accessor, 16, 0, place)?
+    if a.count < joints { fail bad(place, "has ${a.count} matrices for $joints joints") }
+    let n = g.numbers(a, place)?
+    let out: Vec<math.Mat4> = Vec.with_capacity(joints)
+    for i in 0..joints {
+        let m = i * 16
+        out.push(math.Mat4.from_cols(
+            math.Vec4.new(n[m], n[m + 1], n[m + 2], n[m + 3]), math.Vec4.new(n[m + 4], n[m + 5], n[m + 6], n[m + 7]),
+            math.Vec4.new(n[m + 8], n[m + 9], n[m + 10], n[m + 11]), math.Vec4.new(n[m + 12], n[m + 13], n[m + 14], n[m + 15])))
+    }
+    out
+}
+
+priv fn Gltf.read_clip(mut g: Gltf, clip: u64) fails { Error } {
+    let tracks: Vec<Track> = []
+    let duration: f32 = 0.0
+    for c in g.schema.clips[clip].channels {
+        let width: u32 = match c.property {
+            .Translation | .Scale => 3,
+            .Rotation => 4,
+            .Weights => g.morphs_of(c.node),
+        }
+        if width == 0 { fail bad(c.place, "moves the morph weights of nodes[${c.node}], which has no morph targets") }
+        let input = g.expect(c.input, 1, 0, "${c.place}.input")?
+        let times = g.numbers(input, "${c.place}.input")?
+        for i in 0..times.len() {
+            if times[i] < 0.0 { fail bad("${c.place}.input", "has a key before time 0") }
+            if i > 0 && times[i] <= times[i - 1] { fail bad("${c.place}.input", "has key times that do not rise") }
+        }
+        let out = g.schema.accessors[c.output.to_u64()]
+        let values = g.numbers(out, "${c.place}.output")?
+        let need = times.len() * width.to_u64() * (if c.curve == .Cubic { 3 } else { 1 })
+        let shape_ok = if c.property == .Weights { out.width == 1 } else { out.width == width.to_u64() }
+        if values.len() != need || !shape_ok { fail bad("${c.place}.output", "has ${values.len()} numbers for ${times.len()} keys, and it needs $need") }
+        if times[times.len() - 1] > duration { duration = times[times.len() - 1] }
+        tracks.push(Track { node: c.node, property: c.property, curve: c.curve, width, times, values })
+    }
+    g.schema.model.clips[clip].tracks = move tracks
+    g.schema.model.clips[clip].duration = duration
+}
+
+priv fn Gltf.morphs_of(g: Gltf, node: u32) -> u32 {
+    let .Some(m) = g.schema.model.nodes[node.to_u64()].mesh else { return 0 }
+    g.schema.model.meshes[m.to_u64()].weights.len().to_u32()
+}

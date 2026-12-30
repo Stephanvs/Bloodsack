@@ -1,0 +1,259 @@
+/// Turning the bytes of one file into an asset, a step at a time.
+namespace assets
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Nothing done yet.
+    Start
+    /// In the hands of `Gltf`.
+    Gltf
+    /// Making the next smaller mip.
+    Mips
+    /// Copying the surfaces or the mips of a baked file.
+    Copies
+    Check
+    Done
+}
+
+/// One file on its way to an asset. It is plain data that touches nothing else, so a host may run
+/// it on another thread.
+pub struct Loader {
+    priv kind: Kind
+    priv path: str
+    priv bytes: Vec<u8>
+    priv stage: Stage
+    priv gltf: Option<Gltf>
+    priv unpack: Unpacker
+    /// For a baked model: how many surfaces each mesh still waits for, and the next part of the
+    /// surface that is being read.
+    priv counts: Vec<u32>
+    priv part: u64
+    /// The part of a baked mip that is still to be copied.
+    priv from: u64
+    priv to: u64
+    priv table: Option<SrgbTable>
+    priv model: Option<Model>
+    priv mips: Vec<Mip>
+    /// Full size of the picture, or the count of mips to copy.
+    priv size: u64
+    priv sound: Option<Sound>
+    priv sheet: Option<Sheet>
+}
+
+/// Takes the bytes of a source file or of a baked one. The work starts with the first `step`.
+pub fn Loader.new(kind: Kind, path: str, move bytes: Vec<u8>) -> Loader fails { Error } {
+    let l = Loader {
+        kind, path: path.clone(), bytes: [], stage: .Start, gltf: .None, unpack: Unpacker { at: 0, blob: 0, blobs: 0 }, counts: [], part: 0, from: 0, to: 0,
+        table: .None, model: .None, mips: [], size: 0, sound: .None, sheet: .None,
+    }
+    if is_baked(bytes) {
+        let info = baked_info(bytes)?
+        if info.kind != kind { fail bad("header", "holds a ${kind_name(info.kind)} and not a ${kind_name(kind)}") }
+    } else if kind == .Color || kind == .Data {
+        let (w, h) = image_size(bytes)
+        l.size = w.to_u64() * h.to_u64()
+    }
+    l.bytes = move bytes
+    l
+}
+
+/// The other files it needs before it can go on. Only a glTF file with buffers beside it has any,
+/// and it knows them after the first step.
+pub fn Loader.missing(l: Loader) -> Vec<str> { if l.gltf is .Some(g) { g.missing() } else { [] } }
+
+/// Hands over a file that `missing` named.
+pub fn Loader.give(mut l: Loader, path: str, move bytes: Vec<u8>) fails { Error } {
+    let .Some(g) = std.mem.take(mut l.gltf) else { return }
+    g.give(path, move bytes)?
+    l.gltf = .Some(move g)
+}
+
+/// About how many nanoseconds the next step takes on the machine this was measured on.
+pub fn Loader.next_cost(l: Loader) -> u64 {
+    match l.stage {
+        .Gltf => if l.gltf is .Some(g) { g.next_cost() } else { 0 },
+        .Start => {
+            if is_baked(l.bytes) { return 1000 + l.bytes.len() / 8 }
+            match l.kind {
+                .Color | .Data => 100_000 + l.size * 6,
+                .Sound => 1000 + l.bytes.len() * 4,
+                .Model => 100_000 + json_length(l.bytes) * 10,
+                .Sheet => 5000 + l.bytes.len() * 10,
+            }
+        },
+        .Mips => {
+            let next = if l.mips.is_empty() { 0 } else { l.mips[l.mips.len() - 1].rgba.len() / 4 }
+            1000 + std.num.min(next, MIP_SLICE) * 30
+        },
+        .Copies => {
+            if l.from < l.to { return 1000 + std.num.min(l.to - l.from, COPY_SLICE) / 3 }
+            // An array that is empty has no blob. Its count is next in the record.
+            let empty = l.part > 0 && l.unpack.at + 4 <= l.bytes.len() && std.bytes.load_u32_le(l.bytes, l.unpack.at) == 0
+            if empty || l.unpack.blob >= l.unpack.blobs { return 1000 }
+            let next = std.bytes.load_u64_le(l.bytes, HEADER + l.unpack.blob * ROW + 16)
+            1000 + (if l.kind == .Model { next } else { std.num.min(next, COPY_SLICE) }) / 3
+        },
+        // The file's bytes are given back too, which takes time when there are many.
+        .Check => 1000 + l.bytes.len() / 10,
+        .Done => 0,
+    }
+}
+
+/// The most bytes of a mip that one step copies.
+priv const COPY_SLICE: u64 = 2_097_152
+
+/// Does one piece of the work. Says whether there is more.
+pub fn Loader.step(mut l: Loader) -> bool fails { Error } {
+    match l.stage {
+        .Start => {
+            if is_baked(l.bytes) { l.start_baked()? } else { l.start_source()? }
+        },
+        .Gltf => {
+            let .Some(g) = std.mem.take(mut l.gltf) else { return false }
+            if g.step()? {
+                l.gltf = .Some(move g)
+            } else {
+                l.model = .Some(Gltf.into_model(move g))
+                l.stage = .Done
+            }
+        },
+        .Mips => {
+            let more = if l.table is .Some(t) { grow_chain(mut l.mips, l.kind == .Color, t) } else { false }
+            if !more { l.stage = .Done }
+        },
+        .Copies => l.copy_next()?,
+        .Check => {
+            if l.model is .Some(m) { check_model(m)? }
+            l.bytes = []
+            l.stage = .Done
+        },
+        .Done => {},
+    }
+    l.stage != .Done
+}
+
+priv fn Loader.start_source(mut l: Loader) fails { Error } {
+    let bytes = std.mem.take(mut l.bytes)
+    l.stage = .Done
+    match l.kind {
+        .Model => {
+            l.gltf = .Some(Gltf.open(l.path, move bytes)?)
+            l.stage = .Gltf
+        },
+        .Color | .Data => {
+            l.mips.push(decode_image(bytes)?)
+            l.table = .Some(make_table())
+            l.stage = .Mips
+        },
+        .Sound => { l.sound = .Some(read_sound(bytes)?) },
+        .Sheet => { l.sheet = .Some(read_sheet(l.path, bytes)?) },
+    }
+}
+
+priv fn Loader.start_baked(mut l: Loader) fails { Error } {
+    let u = open_baked(l.bytes)?
+    l.stage = .Copies
+    match l.kind {
+        .Model => {
+            let (model, counts) = unpack_model(l.bytes, mut u)?
+            l.model = .Some(move model)
+            l.counts = move counts
+            // The next step pops from the end.
+            l.counts.reverse()
+        },
+        .Color | .Data => { l.size = get_u32(l.bytes, mut u)?.to_u64() },
+        .Sound => {
+            let rate = get_u32(l.bytes, mut u)?
+            let channels = get_u32(l.bytes, mut u)?
+            if rate == 0 || channels == 0 || channels > 8 { fail bad("record", "describes no sound. Bake the file again") }
+            l.sound = .Some(Sound { rate, channels, samples: unpack_f32s(l.bytes, mut u, .Samples)? })
+            l.stage = .Done
+        },
+        .Sheet => {
+            l.sheet = .Some(unpack_sheet(l.bytes, mut u)?)
+            l.stage = .Done
+        },
+    }
+    l.unpack = u
+}
+
+/// Copies one array of a surface, or a part of one mip, out of a baked file.
+priv fn Loader.copy_next(mut l: Loader) fails { Error } {
+    if l.kind == .Model { l.copy_surface()? } else { l.copy_mip()? }
+}
+
+priv fn Loader.copy_mip(mut l: Loader) fails { Error } {
+    if l.from == l.to {
+        let u = l.unpack
+        let w = get_u32(l.bytes, mut u)?
+        let h = get_u32(l.bytes, mut u)?
+        let level = l.mips.len()
+        let right = if level == 0 { w > 0 && h > 0 && w <= 65535 && h <= 65535 && mip_count(w, h) == l.size }
+            else { w == std.num.max(l.mips[level - 1].w / 2, 1) && h == std.num.max(l.mips[level - 1].h / 2, 1) }
+        let row = if u.blob < u.blobs { read_row(l.bytes, u.blob)?.from } else { 0 }
+        let len = next_blob(l.bytes, mut u, .Pixels, 4)?.len()
+        if !right || len != w.to_u64() * h.to_u64() * 4 { fail bad("record", "describes no chain of mips. Bake the file again") }
+        l.mips.push(Mip { w, h, rgba: Vec.with_capacity(len) })
+        l.from = row
+        l.to = row + len
+        l.unpack = u
+    }
+    let to = std.num.min(l.from + COPY_SLICE, l.to)
+    let last = l.mips.len() - 1
+    l.mips[last].rgba.push_bytes(l.bytes[l.from..to])
+    l.from = to
+    if l.from == l.to && l.mips.len() == l.size { l.stage = .Check }
+}
+
+priv fn Loader.copy_surface(mut l: Loader) fails { Error } {
+    while l.counts.len() > 0 && l.counts[l.counts.len() - 1] == 0 { let _ = l.counts.pop() ?? 0 }
+    let .Some(m) = std.mem.take(mut l.model) else { return }
+    if l.counts.is_empty() {
+        l.stage = .Check
+    } else {
+        let u = l.unpack
+        let mesh = m.meshes.len() - l.counts.len()
+        if l.part == 0 { m.meshes[mesh].surfaces.push(Surface {}) }
+        let surface = m.meshes[mesh].surfaces.len() - 1
+        if unpack_surface_part(l.bytes, mut u, l.part, mut m.meshes[mesh].surfaces[surface])? {
+            l.part += 1
+        } else {
+            l.part = 0
+            let last = l.counts.len() - 1
+            l.counts[last] -= 1
+        }
+        l.unpack = u
+    }
+    l.model = .Some(move m)
+}
+
+priv fn pack_mips(mips: Vec<Mip>, mut p: Packer) {
+    put_u32(mut p, mips.len().to_u32())
+    for m in mips {
+        put_u32(mut p, m.w)
+        put_u32(mut p, m.h)
+        blob_u8(mut p, .Pixels, 4, m.rgba)
+        p.owner += 1
+    }
+}
+
+priv fn pack_sheet(s: Sheet, mut p: Packer) {
+    put_text(mut p, s.image)
+    put_u32(mut p, s.frames.len().to_u32())
+    for f in s.frames {
+        put_text(mut p, f.name)
+        for x in [f.x, f.y, f.w, f.h] { put_u32(mut p, x) }
+        put_vec2(mut p, f.pivot)
+    }
+}
+
+priv fn unpack_sheet(d: [u8], mut u: Unpacker) -> Sheet fails { Error } {
+    let s = Sheet { image: unpack_text(d, mut u)?, frames: [] }
+    for _ in 0..unpack_count(d, mut u, 28)? {
+        let f = Frame { name: unpack_text(d, mut u)?, x: get_u32(d, mut u)?, y: get_u32(d, mut u)?, w: get_u32(d, mut u)?, h: get_u32(d, mut u)? }
+        if f.x > 65535 || f.y > 65535 || f.w > 65535 || f.h > 65535 { fail bad("record", "holds a frame that is too large. Bake the file again") }
+        f.pivot = unpack_vec2(d, mut u)?
+        s.frames.push(move f)
+    }
+    s
+}

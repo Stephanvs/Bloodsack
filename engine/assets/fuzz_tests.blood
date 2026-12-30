@@ -1,0 +1,131 @@
+/// Damaged files. Each must end in an asset or in an `Error`. A trap would end the test program.
+namespace assets
+
+/// A file to damage, and what it is read as.
+priv struct Victim { kind: Kind, bytes: Vec<u8> }
+
+priv fn victims() -> Vec<Victim> fails { Error, image.Error, flac.Error } {
+    let c = read_color_texture(picture_png(9))?
+    let s = read_sound(wav(1, 2, 16, [0, 64, 0, 0, 0, 0, 0, 192]))?
+    let f = read_sheet("s/a.json", std.bytes.of_str(SHEET))?
+    let pcm: Vec<u8> = [(i * 37 % 251).to_u8() for i in 0..400]
+    [
+        Victim { kind: .Model, bytes: everything().glb() },
+        Victim { kind: .Model, bytes: everything().gltf() },
+        Victim { kind: .Model, bytes: wavy_glb(3, 3, false) },
+        Victim { kind: .Model, bytes: bake(read_gltf("m/a.glb", everything().glb(), [])?, 1) },
+        Victim { kind: .Color, bytes: picture_png(9) },
+        Victim { kind: .Data, bytes: image.jpeg_encode(image.Image { w: 9, h: 9, pixels: Vec.filled(324, 60) }, 80)? },
+        Victim { kind: .Color, bytes: bake(c, 1) },
+        Victim { kind: .Sound, bytes: wav(1, 2, 16, [0, 64, 0, 0, 0, 0, 0, 192]) },
+        Victim { kind: .Sound, bytes: flac.encode(flac.Format { sample_rate: 8000, channels: 1, bits_per_sample: 16 }, pcm)? },
+        Victim { kind: .Sound, bytes: bake(s, 1) },
+        Victim { kind: .Sheet, bytes: std.bytes.of_str(SHEET) },
+        Victim { kind: .Sheet, bytes: bake(f, 1) },
+    ]
+}
+
+/// Loads the bytes and then uses the result the way a game would. Says whether they loaded.
+priv fn survives(kind: Kind, bytes: Vec<u8>) -> bool {
+    let .Ok(l) = try Loader.new(kind, "m/a.glb", bytes.clone()) else { return false }
+    let more = true
+    while more {
+        match try l.step() { .Ok(m) => { more = m }, .Err(_) => return false }
+    }
+    match kind {
+        .Model => {
+            let .Some(m) = Asset.take<Model>(mut l) else { return false }
+            let places = m.world_matrices()
+            for x in m.meshes { for s in x.surfaces { for i in s.indices { let _ = s.positions[i.to_u64()] } } }
+            bake(m, 0).len() > 0 && places.len() == m.nodes.len()
+        },
+        .Color => Asset.take<ColorTexture>(mut l).is_some(),
+        .Data => Asset.take<DataTexture>(mut l).is_some(),
+        .Sound => Asset.take<Sound>(mut l) is .Some(s) && s.frames() * s.channels.to_u64() <= s.samples.len(),
+        .Sheet => Asset.take<Sheet>(mut l).is_some(),
+    }
+}
+
+/// One small act of damage.
+priv fn damage(mut b: Vec<u8>, mut rng: sack.Rng) {
+    if b.is_empty() { return }
+    let at = rng.below(b.len())
+    match rng.below(6) {
+        0 => { b[at] ^= (1 + rng.below(255)).to_u8() },
+        1 => {
+            let odd: [u32; 6] = [0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x7FC0_0000]
+            if at + 4 <= b.len() { b.put_u32_le(at, odd[rng.below(6)]) }
+        },
+        2 => b.truncate(at),
+        // The next digit changes, which breaks counts and indices in JSON.
+        3 => {
+            let k = at
+            while k < b.len() && (b[k] < '0' || b[k] > '9') { k += 1 }
+            if k < b.len() { b[k] = '0' + rng.below(10).to_u8() }
+        },
+        4 => {
+            let k = at
+            while k < b.len() && (b[k] < '0' || b[k] > '9') { k += 1 }
+            if k < b.len() { b.insert(k, '9') ?? () }
+        },
+        _ => {
+            let from = rng.below(b.len())
+            for i in 0..std.num.min(rng.below(16), b.len() - std.num.max(at, from)) { b[at + i] = b[from + i] }
+        },
+    }
+}
+
+/// Damages a file one to three times. A baked file mostly gets its hash repaired, so the damage
+/// reaches the code behind the hash check.
+priv fn damaged(v: Victim, mut rng: sack.Rng) -> Vec<u8> {
+    let b = v.bytes.clone()
+    for _ in 0..(1 + rng.below(3)) { damage(mut b, mut rng) }
+    if is_baked(b) && b.len() >= HEADER && rng.below(4) > 0 {
+        let len = b.len()
+        b.put_u64_le(32, len)
+        let hash = content_hash(b)
+        b.put_u64_le(24, hash)
+    }
+    b
+}
+
+test "a damaged file is refused or loaded and never traps" (seed: u64) {
+    // 8 seeds of 480, so 3,840 damaged files.
+    let all = victims()?
+    let rng = sack.Rng.seeded(seed * 1000 + 17)
+    let loaded: u64 = 0
+    let refused: u64 = 0
+    for i in 0..480 {
+        let v = all[i % all.len()]
+        if survives(v.kind, damaged(v, mut rng)) { loaded += 1 } else { refused += 1 }
+    }
+    // Damage in a colour or a spare byte does no harm, and most of the rest is noticed.
+    assert loaded > 20 && refused > 200
+}
+
+test "a file that was cut off is refused at every length" {
+    let tried: u64 = 0
+    for v in victims()? {
+        assert survives(v.kind, v.bytes)
+        let step = v.bytes.len() / 100 + 1
+        let n: u64 = 0
+        while n < v.bytes.len() {
+            let loaded = survives(v.kind, v.bytes.slice(0, n))
+            // Image files end in marks that a decoder can do without.
+            if v.kind != .Color && v.kind != .Data { assert !loaded }
+            n += step
+            tried += 1
+        }
+    }
+    assert tried > 700
+}
+
+test "random bytes behind each magic number never trap" (seed: u64) {
+    let rng = sack.Rng.seeded(seed + 99)
+    let starts: Vec<Vec<u8>> = [b"glTF\x02\x00\x00\x00", b"BSAK\x01\x00\x00\x00", b"RIFF    WAVEfmt ", b"fLaC", b"\x89PNG\r\n\x1A\n", b"{\"asset\":{\"version\":\"2.0\"},"]
+    for i in 0..300 {
+        let b = starts[i % starts.len()].clone()
+        for _ in 0..rng.below(200) { b.push(rng.below(256).to_u8()) }
+        for kind in [Kind.Model, .Color, .Data, .Sound, .Sheet] { assert !survives(kind, b) }
+    }
+}
