@@ -56,7 +56,7 @@ The milestones give the order for a playable engine. Areas that need no window a
 | 1 | `platform`, `assets`, `anim`, `phys2`, `phys3`, `sound`, `clusters`, `fx`, and a renderer architecture study | Nothing |
 | 2 | The GPU contract and render graph, 2D and 3D rendering, the desktop host | `platform` and the architecture study |
 | 3 | GPU virtual geometry, lights and shadows, sky and air, GPU particles, image quality | The render graph |
-| 4 | Navigation, worlds and levels, UI kit, developer tools, the larger game | Milestone 0. The last two also want a window |
+| 4 | Navigation, worlds and levels, UI kit, developer tools, soft physics, the larger game | Milestone 0. The UI kit, the developer tools and the larger game also want a window. Soft physics waits for `phys3` and the GPU contract |
 
 Every area ships one benchmark and one quality measure. After an area works, it is hillclimbed. One change is made and measured at a time, and it stays only when the number improves and every test passes.
 
@@ -262,7 +262,8 @@ Each area lists its steps in order, with the milestone that holds the step.
 ### 13. Physics
 
 - **M3.** Whatever overlap queries the larger game needs.
-- **M5.** The 2D solver, then the 3D solver.
+- **Wave 1.** The 2D solver and the 3D solver for rigid bodies, on the CPU.
+- **Wave 4.** Cloth, ropes, soft bodies and fluids. A study compares extended position based dynamics with augmented vertex block descent, and runs the better one in GPU compute.
 
 ### 14. Save data and dumps
 
