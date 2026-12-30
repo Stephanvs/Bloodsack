@@ -1,0 +1,434 @@
+/// A space holds pieces and the solids they touch, and steps them together.
+namespace soft
+
+/// Names a piece in a space. It goes stale when the piece is removed, and never names a later one.
+@derive(Copy, Eq, Show)
+pub struct PieceId { priv index: u32, priv gen: u32, priv mark: u32 }
+
+/// Names a solid in a space.
+@derive(Copy, Eq, Show)
+pub struct SolidId { priv index: u32, priv gen: u32, priv mark: u32 }
+
+/// Something hard that pieces touch or hang from: a wall, a player's capsule, the hand of a character.
+/// `soft` does not move solids. The game says where each one goes, and passes on the kicks that pieces gave it.
+pub struct Solid {
+    pub shape: Shape = Shape.Nothing
+    /// Kilograms, for a body in the game's own physics that pieces can push. Such a solid needs
+    /// `Space.follow_body` before each step. 0 is a wall, a hand or a lift that nothing pushes.
+    pub mass: f32 = 0.0
+    pub friction: f32 = 0.5
+    /// A number for the game, such as the body in the game's own physics. It comes back in `Kick`.
+    pub tag: u64 = 0
+}
+
+/// An impulse that the pieces gave a solid in the last step, at a place in the world: what `kick_at` of `phys3`
+/// takes.
+@derive(Copy)
+pub struct Kick {
+    pub solid: SolidId
+    /// The solid's `tag`.
+    pub tag: u64
+    /// Newton seconds.
+    pub impulse: math.Vec3
+    /// For a body, seen from where `follow_body` put it.
+    pub at: math.Vec3
+}
+
+/// How the solver works.
+@derive(Copy, Eq)
+pub struct Config {
+    /// How many short steps make up one step. More is stiffer, calmer and slower.
+    pub substeps: u32 = 10
+}
+
+const NO_PIECE: PieceId = PieceId { index: NONE, gen: 0, mark: 0 }
+const NO_SOLID: SolidId = SolidId { index: NONE, gen: 0, mark: 0 }
+
+struct Slot { gen: u32, mark: u32, live: bool, piece: Piece }
+
+struct Row {
+    gen: u32
+    mark: u32
+    live: bool
+    solid: Solid
+    /// Where it starts the next step, and where it would end it if nothing pushed it.
+    from: Pose
+    to: Pose
+    /// Seconds until it is at `to`.
+    left: f32 = 0.0
+    /// The game's own physics moves it. Then `velocity` and `spin` say where it goes, and pieces push it.
+    body: bool = false
+    velocity: math.Vec3 = math.Vec3.ZERO
+    spin: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Which points of a piece to hold.
+pub enum Where {
+    All
+    /// The top row of a sheet. The highest points of anything else. The others likewise.
+    Top
+    Bottom
+    Left
+    Right
+    /// The two upper corners of a sheet.
+    TopCorners
+    /// All four corners of a sheet.
+    Corners
+    /// The first and the last point of a rope.
+    Start
+    End
+    /// Every point within `reach` metres of a place in the world.
+    Near { at: math.Vec3, reach: f32 }
+    /// By number, as in `Space.points`.
+    Points(Vec<u32>)
+}
+
+/// Pieces, solids, and the air around them.
+pub struct Space {
+    pub gravity: math.Vec3 = math.Vec3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Metres a second.
+    pub wind: math.Vec3 = math.Vec3.ZERO
+    /// How much the wind changes from place to place and from moment to moment, as a share of it. A flag
+    /// needs some to wave.
+    pub gusts: f32 = 0.3
+    pub config: Config = Config {}
+    priv slots: Vec<Slot> = []
+    priv rows: Vec<Row> = []
+    priv movers: Vec<Mover> = []
+    priv feels: Vec<Feel> = []
+    priv gave: Vec<Kick> = []
+    priv tore: u64 = 0
+    priv noted: Vec<str> = []
+    /// Seconds since the start, for the gusts.
+    priv clock: f32 = 0.0
+    /// A number that follows from all that was ever added.
+    priv trail: u32 = 0
+}
+
+pub fn Space.new() -> Space { Space {} }
+
+/// An empty space beside another one, such as a preview beside the level. Give each its own number, 1 to
+/// 255, and neither takes an id of the other, even when both hold the same things.
+@overflow(wrap)
+pub fn Space.numbered(number: u8) -> Space { Space { trail: number.to_u32() * 0x9e37_79b1 } }
+
+/// How many pieces there are.
+pub fn Space.len(s: Space) -> u64 {
+    let n: u64 = 0
+    for x in s.slots { if x.live { n += 1 } }
+    n
+}
+
+/// Adds a piece that was made with `Piece.sheet`, `Piece.rope`, `Piece.block`, `Piece.shell` or `Piece.tyre`.
+@overflow(wrap)
+pub fn Space.add(mut s: Space, move piece: Piece) -> PieceId {
+    s.trail = (s.trail ^ piece.len().to_u32() ^ (if piece.dots.is_empty() { 0 } else { piece.dots[0].x.to_bits() })) * 0x0100_0193 + 1
+    let why = piece.trouble()
+    if why != "" {
+        s.note("`add` took no piece: $why.")
+        return NO_PIECE
+    }
+    let mark = s.trail
+    for i in 0..s.slots.len() {
+        if s.slots[i].live { continue }
+        s.slots[i] = Slot { gen: s.slots[i].gen + 1, mark, live: true, piece }
+        return PieceId { index: i.to_u32(), gen: s.slots[i].gen, mark }
+    }
+    s.slots.push(Slot { gen: 1, mark, live: true, piece })
+    PieceId { index: s.slots.len().to_u32() - 1, gen: 1, mark }
+}
+
+pub fn Space.sheet(mut s: Space, what: Sheet, at: Pose = Pose {}) -> PieceId { s.add(Piece.sheet(what, at)) }
+pub fn Space.rope(mut s: Space, what: Rope) -> PieceId { s.add(Piece.rope(what)) }
+pub fn Space.block(mut s: Space, what: Block, at: Pose = Pose {}) -> PieceId { s.add(Piece.block(what, at)) }
+pub fn Space.tyre(mut s: Space, what: Tyre, at: Pose = Pose {}) -> PieceId { s.add(Piece.tyre(what, at)) }
+
+pub fn Space.has(s: Space, id: PieceId) -> bool { s.slot_of(id).is_some() }
+fn Space.slot_of(s: Space, id: PieceId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < s.slots.len() && s.slots[i].gen == id.gen && s.slots[i].mark == id.mark && s.slots[i].live { .Some(i) } else { .None }
+}
+
+/// Like `slot_of`, and writes down a call that names nothing.
+fn Space.slot_for(mut s: Space, id: PieceId, call: str) -> Option<u64> {
+    let found = s.slot_of(id)
+    if found.is_none() { s.note("`$call` changed nothing: ${s.explain(id)}.") }
+    found
+}
+
+/// How a message names a piece: `p3v1`, the place and how often it was used.
+pub fn PieceId.label(id: PieceId) -> str { if id == NO_PIECE { "no piece" } else { "p${id.index}v${id.gen}" } }
+
+/// How a message names a solid: `s3v1`.
+pub fn SolidId.label(id: SolidId) -> str { if id == NO_SOLID { "no solid" } else { "s${id.index}v${id.gen}" } }
+
+/// Why `id` names no piece of this space, and "" when it names one. A read with such an id answers nothing,
+/// so this is how to find out.
+pub fn Space.explain(s: Space, id: PieceId) -> str {
+    if s.has(id) { return "" }
+    if id == NO_PIECE { return "that id names nobody: the call that should have made the piece was refused, and `problems()` says why" }
+    let i = id.index.to_u64()
+    let here = i < s.slots.len() && (id.gen < s.slots[i].gen || (id.gen == s.slots[i].gen && id.mark == s.slots[i].mark))
+    let now = if here && s.slots[i].live { PieceId { index: id.index, gen: s.slots[i].gen, mark: s.slots[i].mark }.label() } else { "" }
+    gone(id.label(), here, now, "has")
+}
+
+/// The same for a solid.
+pub fn Space.explain_solid(s: Space, id: SolidId) -> str {
+    if s.has_solid(id) { return "" }
+    if id == NO_SOLID { return "that id names nobody: the call that should have made the solid was refused, and `problems()` says why" }
+    let i = id.index.to_u64()
+    let here = i < s.rows.len() && (id.gen < s.rows[i].gen || (id.gen == s.rows[i].gen && id.mark == s.rows[i].mark))
+    let now = if here && s.rows[i].live { SolidId { index: id.index, gen: s.rows[i].gen, mark: s.rows[i].mark }.label() } else { "" }
+    gone(id.label(), here, now, "has_solid")
+}
+
+fn gone(label: str, here: bool, now: str, ask: str) -> str {
+    if !here { return "$label is of another space: this one never made it. Keep an id beside the space that made it" }
+    let after = if now.is_empty() { "" } else { ", and $now has its place now" }
+    "$label was removed$after. Ask `$ask(id)` before using an id that is kept for longer than a step"
+}
+
+/// Takes a piece out.
+pub fn Space.remove(mut s: Space, id: PieceId) { if s.slot_for(id, "remove") is .Some(i) { s.slots[i] = Slot { gen: s.slots[i].gen, mark: s.slots[i].mark, live: false, piece: Piece {} } } }
+
+/// The piece itself, for its points, faces, normals, strain and volume.
+pub fn Space.piece(s: Space, id: PieceId) -> Option<Piece> {
+    let .Some(i) = s.slot_of(id) else { return .None }
+    .Some(s.slots[i].piece.clone())
+}
+
+/// Where every point of a piece is. Empty when the piece is gone.
+pub fn Space.points(s: Space, id: PieceId) -> Vec<math.Vec3> {
+    let .Some(i) = s.slot_of(id) else { return [] }
+    s.slots[i].piece.points()
+}
+
+/// Where one point of a piece is.
+pub fn Space.point(s: Space, id: PieceId, i: u64) -> math.Vec3 {
+    let .Some(k) = s.slot_of(id) else { return math.Vec3.ZERO }
+    s.slots[k].piece.point(i)
+}
+
+// Solids.
+
+/// Adds something hard at `at`.
+pub fn Space.solid(mut s: Space, what: Solid, at: Pose = Pose {}) -> SolidId {
+    let bad = if !at.pos.is_finite() || !at.rotation.is_finite() { "its place is not a number" } else if !(what.mass >= 0.0) || !what.mass.is_finite() { "its mass is ${what.mass}. It is kilograms, and 0 is a solid that nothing pushes" } else if !(what.friction >= 0.0) { "its friction is below 0" } else { "" }
+    if bad != "" {
+        s.note("`solid` made nothing: $bad.")
+        return NO_SOLID
+    }
+    let pose = Pose { pos: at.pos, rotation: at.rotation.normalize_or_identity() }
+    let mark = s.trail
+    for i in 0..s.rows.len() {
+        if s.rows[i].live { continue }
+        s.rows[i] = Row { gen: s.rows[i].gen + 1, mark, live: true, solid: what.clone(), from: pose, to: pose }
+        return SolidId { index: i.to_u32(), gen: s.rows[i].gen, mark }
+    }
+    s.rows.push(Row { gen: 1, mark, live: true, solid: what.clone(), from: pose, to: pose })
+    SolidId { index: s.rows.len().to_u32() - 1, gen: 1, mark }
+}
+
+pub fn Space.has_solid(s: Space, id: SolidId) -> bool { s.row_of(id).is_some() }
+
+fn Space.row_of(s: Space, id: SolidId) -> Option<u64> {
+    let i = id.index.to_u64()
+    if i < s.rows.len() && s.rows[i].live && s.rows[i].gen == id.gen && s.rows[i].mark == id.mark { .Some(i) } else { .None }
+}
+
+fn Space.row_for(mut s: Space, id: SolidId, call: str) -> Option<u64> {
+    let found = s.row_of(id)
+    if found.is_none() { s.note("`$call` changed nothing: ${s.explain_solid(id)}.") }
+    found
+}
+
+/// Moves a solid so that it is at `to` after `seconds`, and carries along what lies on it: a lift, a hand, a
+/// player. Call it before every step for what the game moves by itself. Once there, it stays.
+pub fn Space.drive_to(mut s: Space, id: SolidId, to: Pose, seconds: f32) {
+    let .Some(i) = s.row_for(id, "drive_to") else { return }
+    if !(seconds > 0.0) || !seconds.is_finite() || !to.pos.is_finite() || !to.rotation.is_finite() {
+        s.note("`drive_to` changed nothing: the place or the seconds for ${id.label()} are not numbers above 0.")
+        return
+    }
+    if s.rows[i].solid.mass > 0.0 { s.note("`drive_to` moves ${id.label()} as if nothing could push it, but it has a mass. For a body in your own physics call `follow_body` with its velocity before the step, and give the body its `kicks()` after the step.") }
+    s.rows[i].to = Pose { pos: to.pos, rotation: to.rotation.normalize_or_identity() }
+    s.rows[i].left = seconds
+    s.rows[i].body = false
+}
+
+/// Says where a body of the game's own physics is now and how fast it goes. The next step moves it on from
+/// there, and what the pieces do to it comes back from `kicks`. Call it before `step`, and let the physics
+/// step after it. Then nobody hears of a pull too late.
+pub fn Space.follow_body(mut s: Space, id: SolidId, at: Pose, velocity: math.Vec3, spin: math.Vec3 = math.Vec3.ZERO) {
+    let .Some(i) = s.row_for(id, "follow_body") else { return }
+    if !at.pos.is_finite() || !at.rotation.is_finite() || !velocity.is_finite() || !spin.is_finite() {
+        s.note("`follow_body` changed nothing: the place, velocity or spin for ${id.label()} is not a number. Look for a division by zero or a square root of something negative before the call.")
+        return
+    }
+    if s.rows[i].solid.mass <= 0.0 { s.note("`follow_body` cannot push ${id.label()}, because it has no mass. Give `Solid.mass` the kilograms of the body.") }
+    s.rows[i].from = Pose { pos: at.pos, rotation: at.rotation.normalize_or_identity() }
+    s.rows[i].to = s.rows[i].from
+    s.rows[i].velocity = velocity
+    s.rows[i].spin = spin
+    s.rows[i].body = true
+}
+
+/// Puts a solid somewhere else at once. It does not sweep the way between. To move a lift, use `drive_to`:
+/// then it carries what lies on it.
+pub fn Space.teleport(mut s: Space, id: SolidId, to: Pose) {
+    let .Some(i) = s.row_for(id, "teleport") else { return }
+    if !to.pos.is_finite() || !to.rotation.is_finite() {
+        s.note("`teleport` changed nothing: the place for ${id.label()} is not a number. Look for a division by zero or a square root of something negative before the call.")
+        return
+    }
+    s.rows[i].from = Pose { pos: to.pos, rotation: to.rotation.normalize_or_identity() }
+    s.rows[i].to = s.rows[i].from
+    s.rows[i].velocity = math.Vec3.ZERO
+    s.rows[i].spin = math.Vec3.ZERO
+}
+
+/// Takes a solid out. Points that it held go free.
+pub fn Space.remove_solid(mut s: Space, id: SolidId) {
+    let .Some(i) = s.row_for(id, "remove_solid") else { return }
+    s.rows[i].live = false
+    s.rows[i].solid = Solid {}
+    for k in 0..s.slots.len() {
+        let kept = [h for h in s.slots[k].piece.holds if h.solid != id.index]
+        if kept.len() == s.slots[k].piece.holds.len() { continue }
+        s.slots[k].piece.holds = move kept
+        s.slots[k].piece.regrip = true
+    }
+}
+
+/// What the pieces gave the solids in the last step: up to three kicks for each solid that felt something.
+/// Give them to the bodies before those step:
+/// `for k in s.kicks() { bodies.kick_at(body(k.tag), k.impulse, k.at) }`.
+pub fn Space.kicks(s: Space) -> [Kick] { s.gave }
+
+/// A push and a twist as kicks at places. The twist becomes two that cancel each other and only turn.
+fn kicks_of(solid: SolidId, tag: u64, push: math.Vec3, twist: math.Vec3, at: math.Vec3, mut out: Vec<Kick>) {
+    out.push(Kick { solid, tag, impulse: push, at })
+    let l = size(twist)
+    if l < 1.0e-12 { return }
+    let way = twist.scale(1.0 / l)
+    let arm = unit_or(way.cross(if fabs(way.x) < 0.7 { math.Vec3.X } else { math.Vec3.Y }), math.Vec3.X)
+    let half = way.cross(arm).scale(0.5 * l)
+    out.push(Kick { solid, tag, impulse: half, at: at.add(arm) })
+    out.push(Kick { solid, tag, impulse: half.neg(), at: at.sub(arm) })
+}
+
+/// How many places tore in the last step, for a sound or for sparks.
+pub fn Space.tore(s: Space) -> u64 { s.tore }
+
+// Holding.
+
+/// Ties points of a piece to a place in the world, where they are now. Answers how many points it holds.
+pub fn Space.hold(mut s: Space, id: PieceId, which: Where) -> u64 { s.grip(id, which, NONE, Pose {}) }
+
+/// Ties points of a piece to a solid, at the places where they are now. They go where it goes.
+pub fn Space.hold_to(mut s: Space, id: PieceId, which: Where, solid: SolidId) -> u64 {
+    let .Some(r) = s.row_for(solid, "hold_to") else { return 0 }
+    s.grip(id, which, solid.index, s.rows[r].from)
+}
+
+fn Space.grip(mut s: Space, id: PieceId, which: Where, solid: u32, frame: Pose) -> u64 {
+    let .Some(i) = s.slot_for(id, "hold") else { return 0 }
+    let list = s.slots[i].piece.find(which)
+    let holds = [h for h in s.slots[i].piece.holds if !list.contains(h.point)]
+    for at in list { holds.push(Hold { point: at, solid, local: frame.to_local(s.slots[i].piece.point(at.to_u64())) }) }
+    s.slots[i].piece.holds = move holds
+    s.slots[i].piece.regrip = true
+    let made = list.len()
+    if made == 0 { s.note("`hold` holds nothing: ${id.label()} has no such points. A rope has `.Start` and `.End`, a sheet `.Top` and `.TopCorners`, and everything has `.Near { at, reach }`.") }
+    made
+}
+
+/// Lets go of points that were held. Answers how many.
+pub fn Space.let_go(mut s: Space, id: PieceId, which: Where) -> u64 {
+    let .Some(i) = s.slot_for(id, "let_go") else { return 0 }
+    let list = s.slots[i].piece.find(which)
+    let kept = [h for h in s.slots[i].piece.holds if !list.contains(h.point)]
+    let gone = s.slots[i].piece.holds.len() - kept.len()
+    s.slots[i].piece.holds = move kept
+    if gone > 0 { s.slots[i].piece.regrip = true }
+    gone
+}
+
+/// The numbers of the points that a `Where` means.
+pub fn Piece.find(p: Piece, which: Where) -> Vec<u32> {
+    let n = p.dots.len().to_u32()
+    if n == 0 { return [] }
+    let sheet = p.across > 0
+    let row = p.across
+    let base = if sheet { p.base.to_u32() } else { n }
+    match which {
+        .All => [i for i in 0..n]
+        .Points(list) => [i for i in list if i < n]
+        .Near { at, reach } => [i for i in 0..n if p.point(i.to_u64()).distance(at) <= reach]
+        .Start => [0]
+        .End => [base - 1]
+        .TopCorners => if sheet { [0, row - 1] } else { [] }
+        .Corners => if sheet { [0, row - 1, base - row, base - 1] } else { [] }
+        .Top => if sheet { [i for i in 0..row] } else { p.furthest(math.Vec3.Y) }
+        .Bottom => if sheet { [i for i in base - row..base] } else { p.furthest(math.Vec3.Y.neg()) }
+        .Left => if sheet { [i for i in 0..base if i % row == 0] } else { p.furthest(math.Vec3.X.neg()) }
+        .Right => if sheet { [i for i in 0..base if i % row == row - 1] } else { p.furthest(math.Vec3.X) }
+    }
+}
+
+/// The points that lie furthest along `way`, within a hundredth of the piece's size.
+fn Piece.furthest(p: Piece, way: math.Vec3) -> Vec<u32> {
+    let low = std.f32.MAX
+    let high = -std.f32.MAX
+    for d in p.dots {
+        low = fmin(low, d.pos().dot(way))
+        high = fmax(high, d.pos().dot(way))
+    }
+    let edge = high - 0.01 * (high - low)
+    [i.to_u32() for i in 0..p.dots.len() if p.dots[i].pos().dot(way) >= edge]
+}
+
+// Mistakes.
+
+/// What the space refused so far, one line each, oldest first and at most 32. Empty in a game without
+/// mistakes.
+pub fn Space.problems(s: Space) -> Vec<str> { s.noted.clone() }
+
+/// Forgets them, for a tool that has shown them.
+pub fn Space.clear_problems(mut s: Space) { s.noted.clear() }
+
+fn Space.note(mut s: Space, line: str) { if s.noted.len() < 32 && !s.noted.contains(line) { s.noted.push(line.clone()) } }
+
+/// What is wrong with a piece, or nothing.
+fn Piece.trouble(p: Piece) -> str {
+    let n = p.nature
+    if p.dots.is_empty() { return "it has no points" }
+    for d in p.dots { if !d.pos().is_finite() { return "a point of it is not a number. Look for a division by zero before the call" } }
+    if !(n.weight > 0.0) || !n.weight.is_finite() { return "its weight or density is ${n.weight}, and it must be above 0. It is kilograms for each metre of a rope, square metre of a sheet or cubic metre of a block" }
+    if p.tets.is_empty() && !(n.stretch > 0.0) { return "its stretch is ${n.stretch}, and it must be above 0. It is the pull in newtons that would make it twice as long, so more is stiffer" }
+    if !p.tets.is_empty() && !(n.mu > 0.0) { return "its stiffness must be above 0. It is in pascals: jelly 10000, rubber 3000000" }
+    if !(n.thickness >= 0.0) || !(n.friction >= 0.0) || !(n.bend >= 0.0) { return "its thickness, friction or bend is below 0" }
+    for l in p.links { if !(l.rest > 0.0) { return "a link of the rope has no length. Give `from` and `to` two different places" } }
+    for s in p.squares { if !(s.u[0] > 0.0 && s.u[1] > 0.0 && s.v[0] > 0.0 && s.v[1] > 0.0) { return "a square of the sheet has no size. Give `width` and `height` above 0" } }
+    for t in p.tris { if !(t.area > 0.0) || !t.inv[0].is_finite() || !t.inv[1].is_finite() { return "a triangle of the shell has no area. Drop triangles with two corners at one place" } }
+    for t in p.tets { if !(t.volume > 0.0) { return "a cell of the block has no volume. Give `size` three sides above 0" } }
+    ""
+}
+
+/// A number that changes when any bit of any piece changes. Two runs are the same when their digests are.
+@overflow(wrap)
+pub fn Space.digest(s: Space) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in s.slots {
+        if !x.live { continue }
+        let p = x.piece
+        for i in 0..p.speed.len() {
+            let at = p.home.add(p.dots[i].pos())
+            let v = p.speed[i]
+            for y in [at.x, at.y, at.z, v.x, v.y, v.z] { h = (h ^ y.to_bits().to_u64()) * 0x0000_0100_0000_01b3 }
+            h = h ^ (h >> 29)
+        }
+    }
+    h
+}

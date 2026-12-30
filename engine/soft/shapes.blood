@@ -1,0 +1,336 @@
+/// The shapes that a piece can touch. Each is a distance function: how far a place is from the surface,
+/// and which way is out.
+namespace soft
+
+/// What a solid looks like to a piece, in the solid's own frame.
+pub enum Shape {
+    /// Nothing to touch. A handle that points are tied to.
+    Nothing
+    /// Everything below its own XZ plane is solid.
+    Ground
+    Ball { radius: f32 }
+    /// Along its own Y. `half` is half the length of the straight part.
+    Capsule { half: f32, radius: f32 }
+    Cuboid { half: math.Vec3 }
+    Hull(Hull)
+    Mesh(Mesh)
+    Field(Field)
+}
+
+pub fn Shape.ball(radius: f32) -> Shape { Shape.Ball { radius } }
+
+/// The whole size of a capsule, round ends included.
+@derive(Copy, Eq)
+pub struct CapsuleSize { pub height: f32, pub radius: f32 }
+
+/// An upright capsule around the solid's place: `Shape.capsule(height: 1.8, radius: 0.3)`.
+pub fn Shape.capsule(size: CapsuleSize) -> Shape { Shape.Capsule { half: fmax(0.5 * size.height - size.radius, 0.0), radius: size.radius } }
+
+/// A box with these full sizes.
+pub fn Shape.box(x: f32, y: f32, z: f32) -> Shape { Shape.Cuboid { half: v3(0.5 * x, 0.5 * y, 0.5 * z) } }
+
+/// The convex hull of a few points. `None` when they lie in one plane.
+pub fn Shape.hull(points: [math.Vec3]) -> Option<Shape> { if Hull.around(points) is .Some(h) { .Some(Shape.Hull(h)) } else { .None } }
+
+/// The triangles of a level, as `Mesh.from_triangles` takes them.
+pub fn Shape.mesh(points: [math.Vec3], triangles: [(u32, u32, u32)]) -> Option<Shape> { if Mesh.from_triangles(points, triangles) is .Some(m) { .Some(Shape.Mesh(m)) } else { .None } }
+
+/// Ground from heights, as `Field.from_heights` takes them.
+pub fn Shape.field(heights: [f32], across: u64, cell: f32) -> Option<Shape> { if Field.from_heights(heights, across, cell) is .Some(f) { .Some(Shape.Field(f)) } else { .None } }
+
+/// The planes around a convex body. A place inside is behind all of them.
+pub struct Hull {
+    /// Normals out of the hull, and how far each plane lies along its normal.
+    priv planes: Vec<(math.Vec3, f32)>
+    priv reach: f32
+}
+
+/// Every plane through three points that has no point in front of it. For the few points of a crate, a
+/// rock or a ramp. Time grows with the fourth power of their number.
+pub fn Hull.around(points: [math.Vec3]) -> Option<Hull> {
+    let n = points.len()
+    let reach: f32 = 0.0
+    for p in points {
+        if !p.is_finite() { return .None }
+        reach = fmax(reach, size(p))
+    }
+    let slop = 1.0e-5 * fmax(reach, 1.0e-3)
+    let planes: Vec<(math.Vec3, f32)> = []
+    for i in 0..n { for j in i + 1..n { for k in j + 1..n {
+        let normal = points[j].sub(points[i]).cross(points[k].sub(points[i]))
+        let area = size(normal)
+        if area < 1.0e-9 { continue }
+        normal = normal.scale(1.0 / area)
+        let at = normal.dot(points[i])
+        let (above, below) = (false, false)
+        for p in points {
+            let d = normal.dot(p) - at
+            if d > slop { above = true }
+            if d < -slop { below = true }
+        }
+        if above == below { continue }
+        if above {
+            normal = normal.neg()
+            at = -at
+        }
+        let known = false
+        for q in planes { if q.0.dot(normal) > 0.99999 && fabs(q.1 - at) < 2.0 * slop { known = true } }
+        if !known { planes.push((normal, at)) }
+    } } }
+    if planes.len() < 4 { return .None }
+    .Some(Hull { planes, reach })
+}
+
+/// One triangle of a level.
+@derive(Copy)
+struct Face {
+    a: math.Vec3
+    b: math.Vec3
+    c: math.Vec3
+    n: math.Vec3
+    /// Whether the sides from a, b and c can be touched. One where the next triangle goes on flat or turns
+    /// up cannot, or what slides over it would catch.
+    open: [bool; 3] = [true; 3]
+}
+
+/// The triangles of a level, sorted into cubes so that the near ones are found at once.
+pub struct Mesh {
+    priv faces: Vec<Face>
+    priv cell: f32
+    /// Which cube a triangle reaches into, sorted.
+    priv cubes: Vec<(u64, u32)>
+    priv low: math.Vec3
+    priv high: math.Vec3
+}
+
+/// Builds a mesh. Its triangles are solid from their anticlockwise side. `None` when a triangle names a point
+/// that is not there, or none has an area.
+pub fn Mesh.from_triangles(points: [math.Vec3], triangles: [(u32, u32, u32)]) -> Option<Mesh> {
+    let faces: Vec<Face> = []
+    let long: f32 = 0.0
+    let low = math.Vec3.splat(std.f32.MAX)
+    let high = math.Vec3.splat(-std.f32.MAX)
+    for t in triangles {
+        for i in [t.0, t.1, t.2] { if i.to_u64() >= points.len() || !points[i.to_u64()].is_finite() { return .None } }
+        let (a, b, c) = (points[t.0.to_u64()], points[t.1.to_u64()], points[t.2.to_u64()])
+        let n = b.sub(a).cross(c.sub(a))
+        if size(n) < 1.0e-10 { continue }
+        faces.push(Face { a, b, c, n: unit_or(n, math.Vec3.Y) })
+        let (l, h) = (a.min(b).min(c), a.max(b).max(c))
+        long += size(h.sub(l))
+        low = low.min(l)
+        high = high.max(h)
+    }
+    if faces.is_empty() { return .None }
+    shut_sides(mut faces)
+    let cell = fmax(long / faces.len().to_f32(), 0.01)
+    let cubes: Vec<(u64, u32)> = []
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let (x0, y0, z0) = cube_of(f.a.min(f.b).min(f.c).sub(low), cell)
+        let (x1, y1, z1) = cube_of(f.a.max(f.b).max(f.c).sub(low), cell)
+        for x in x0..x1 + 1 { for y in y0..y1 + 1 { for z in z0..z1 + 1 { cubes.push((x << 42 | y << 21 | z, i.to_u32())) } } }
+    }
+    cubes.sort()
+    .Some(Mesh { faces, cell, cubes, low, high })
+}
+
+/// Closes the sides between two triangles that do not form a ridge.
+fn shut_sides(mut faces: Vec<Face>) {
+    // By the places of their corners, because a level may name one place with two numbers.
+    let sides: Map<(u64, u64, u64), (u32, u32)> = Map.new()
+    for i in 0..faces.len() {
+        let f = faces[i]
+        for (k, a, b) in [(0u32, f.a, f.b), (1, f.b, f.c), (2, f.c, f.a)] { sides.insert(side_key(a, b), (i.to_u32(), k)) }
+    }
+    for i in 0..faces.len() {
+        let f = faces[i]
+        for (k, a, b, c) in [(0u64, f.a, f.b, f.c), (1, f.b, f.c, f.a), (2, f.c, f.a, f.b)] {
+            let .Ok(other) = try sides.get(side_key(b, a)) else { continue }
+            let g = faces[other.0.to_u64()]
+            let tip = if other.1 == 0 { g.c } else if other.1 == 1 { g.a } else { g.b }
+            // The far corner of the neighbour lies below this triangle where the two form a ridge.
+            if tip.sub(a).dot(f.n) > -0.02 * size(tip.sub(a)) { faces[i].open[k] = false }
+        }
+    }
+}
+
+/// The bits of two places. Adding 0 makes -0 the same as 0.
+fn side_key(a: math.Vec3, b: math.Vec3) -> (u64, u64, u64) { (two(a.x, a.y), two(a.z, b.x), two(b.y, b.z)) }
+fn two(a: f32, b: f32) -> u64 { (a + 0.0).to_bits().to_u64() << 32 | (b + 0.0).to_bits().to_u64() }
+
+fn cube_of(p: math.Vec3, cell: f32) -> (u64, u64, u64) { (steps(p.x, cell), steps(p.y, cell), steps(p.z, cell)) }
+fn steps(x: f32, cell: f32) -> u64 { fmin(fmax(x / cell, 0.0), 2000000.0).to_u64() }
+
+/// Puts the triangles that come within `reach` of a place into `out`, each once, in the order of their numbers.
+fn Mesh.near(m: Mesh, at: math.Vec3, reach: f32, mut out: Vec<u32>) {
+    out.clear()
+    let r = math.Vec3.splat(reach)
+    if at.x < m.low.x - reach || at.y < m.low.y - reach || at.z < m.low.z - reach || at.x > m.high.x + reach || at.y > m.high.y + reach || at.z > m.high.z + reach { return }
+    let (x0, y0, z0) = cube_of(at.sub(r).sub(m.low), m.cell)
+    let (x1, y1, z1) = cube_of(at.add(r).sub(m.low), m.cell)
+    for x in x0..x1 + 1 { for y in y0..y1 + 1 { for z in z0..z1 + 1 {
+        let key = x << 42 | y << 21 | z
+        let k = first_at(m.cubes, key)
+        while k < m.cubes.len() && m.cubes[k].0 == key {
+            let i = m.cubes[k].1
+            k += 1
+            if out.contains(i) { continue }
+            let f = m.faces[i.to_u64()]
+            if fabs(at.sub(f.a).dot(f.n)) <= reach { out.push(i) }
+        }
+    } } }
+    out.sort()
+}
+
+/// The first place in a sorted list whose key is not below `key`.
+fn first_at(list: Vec<(u64, u32)>, key: u64) -> u64 {
+    let (low, high) = (0u64, list.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if list[mid].0 < key { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Ground from heights.
+pub struct Field {
+    priv heights: Vec<f32>
+    priv across: u64
+    priv deep: u64
+    priv cell: f32
+}
+
+/// Builds ground: `across` heights along `X` for each of the rows along `Z`, `cell` apart, with its middle at
+/// the solid's place. `None` when the grid has fewer than two points a side or the heights do not fill it.
+pub fn Field.from_heights(heights: [f32], across: u64, cell: f32) -> Option<Field> {
+    if across < 2 || heights.len() % across != 0 || heights.len() / across < 2 || !(cell > 0.0) { return .None }
+    for h in heights { if !h.is_finite() { return .None } }
+    .Some(Field { heights: heights.to_vec(), across, deep: heights.len() / across, cell })
+}
+
+/// How far a place is above the ground, and which way is out. `None` beside the field.
+fn Field.above(f: Field, p: math.Vec3) -> Option<(f32, math.Vec3)> {
+    let x = p.x / f.cell + 0.5 * (f.across - 1).to_f32()
+    let z = p.z / f.cell + 0.5 * (f.deep - 1).to_f32()
+    if x < 0.0 || z < 0.0 || x > (f.across - 1).to_f32() || z > (f.deep - 1).to_f32() { return .None }
+    let i = std.num.min(x.to_u64(), f.across - 2)
+    let j = std.num.min(z.to_u64(), f.deep - 2)
+    let (u, v) = (x - i.to_f32(), z - j.to_f32())
+    let at = j * f.across + i
+    let (h00, h10, h01, h11) = (f.heights[at], f.heights[at + 1], f.heights[at + f.across], f.heights[at + f.across + 1])
+    // The slopes of the triangle it stands on. The side goes from the first corner to the last.
+    let (sx, sz) = if v > u { (h11 - h01, h01 - h00) } else { (h10 - h00, h11 - h10) }
+    let n = unit_or(v3(-sx, f.cell, -sz), math.Vec3.Y)
+    .Some(((p.y - h00 - sx * u - sz * v) * n.y, n))
+}
+
+/// How far the shape reaches from its middle. Everything, for ground.
+fn Shape.reach(s: Shape) -> f32 {
+    match s {
+        .Nothing => 0.0
+        .Ground => std.f32.MAX
+        .Ball { radius } => radius
+        .Capsule { half, radius } => half + radius
+        .Cuboid { half } => size(half)
+        .Hull(h) => h.reach
+        .Mesh(m) => fmax(size(m.low), size(m.high)) + size(m.high.sub(m.low))
+        .Field(_) => std.f32.MAX
+    }
+}
+
+/// How far a place in the shape's own frame is from its surface, below 0 inside, and which way is out.
+/// A place beside a mesh or a field is far.
+pub fn Shape.gap(s: Shape, p: math.Vec3) -> (f32, math.Vec3) {
+    match s {
+        .Mesh(m) => {
+            let near: Vec<u32> = []
+            m.near(p, m.cell, mut near)
+            let best = (std.f32.MAX, math.Vec3.Y)
+            for i in near {
+                let (d, n) = m.faces[i.to_u64()].gap(p)
+                if fabs(d) < fabs(best.0) { best = (d, n) }
+            }
+            best
+        }
+        .Field(f) => f.above(p) ?? (std.f32.MAX, math.Vec3.Y)
+        _ => {
+            let (d, n) = wide_gap(s, vecs(p))
+            (lanes(d)[0], v3(lanes(n.x)[0], lanes(n.y)[0], lanes(n.z)[0]))
+        }
+    }
+}
+
+/// How far a place is from a triangle: along its normal above and below it, and to the nearest side beside it.
+fn Face.gap(f: Face, p: math.Vec3) -> (f32, math.Vec3) {
+    let above = p.sub(f.a).dot(f.n)
+    let best = std.f32.MAX
+    let near = p
+    let beside = false
+    for (a, b, open) in [(f.a, f.b, f.open[0]), (f.b, f.c, f.open[1]), (f.c, f.a, f.open[2])] {
+        let side = b.sub(a)
+        let way = p.sub(a)
+        if side.cross(way).dot(f.n) >= 0.0 { continue }
+        beside = true
+        if !open { continue }
+        let q = plus(a, side, fmin(fmax(way.dot(side) / side.dot(side), 0.0), 1.0))
+        let d = p.distance(q)
+        if d < best {
+            best = d
+            near = q
+        }
+    }
+    if !beside { return (above, f.n) }
+    (if above < 0.0 { std.f32.MAX } else { best }, unit_or(p.sub(near), f.n))
+}
+
+/// The gap of eight places at once, for the shapes that have a formula.
+@inline(always)
+fn wide_gap(s: Shape, p: Vecs) -> (simd<f32, 8>, Vecs) {
+    let zero = all(0.0)
+    match s {
+        .Ground => (p.y, vecs(math.Vec3.Y))
+        .Ball { radius } => from_middle(p, radius)
+        .Capsule { half, radius } => from_middle(Vecs { x: p.x, y: p.y - wide_max(wide_min(p.y, all(half)), all(-half)), z: p.z }, radius)
+        .Cuboid { half } => {
+            let (sx, sy, sz) = (sign(p.x), sign(p.y), sign(p.z))
+            let q = Vecs { x: p.x * sx - all(half.x), y: p.y * sy - all(half.y), z: p.z * sz - all(half.z) }
+            let o = Vecs { x: wide_max(q.x, zero), y: wide_max(q.y, zero), z: wide_max(q.z, zero) }
+            let l = root(o.dot(o))
+            let most = wide_max(q.x, wide_max(q.y, q.z))
+            let outside = most > zero
+            let by = all(1.0) / wide_max(l, all(1.0e-12))
+            // Inside, out is the way to the nearest side.
+            let ix = q.x == most
+            let iy = !ix & (q.y == most)
+            let one = all(1.0)
+            let nx = pick(outside, o.x * by, pick(ix, one, zero))
+            let ny = pick(outside, o.y * by, pick(iy, one, zero))
+            let nz = pick(outside, o.z * by, pick(ix | iy, zero, one))
+            (pick(outside, l, most), Vecs { x: nx * sx, y: ny * sy, z: nz * sz })
+        }
+        .Hull(h) => {
+            let best = all(-std.f32.MAX)
+            let n = vecs(math.Vec3.Y)
+            for q in h.planes {
+                let d = p.x * all(q.0.x) + p.y * all(q.0.y) + p.z * all(q.0.z) - all(q.1)
+                let more = d > best
+                best = pick(more, d, best)
+                n = Vecs { x: pick(more, all(q.0.x), n.x), y: pick(more, all(q.0.y), n.y), z: pick(more, all(q.0.z), n.z) }
+            }
+            (best, n)
+        }
+        _ => (all(std.f32.MAX), vecs(math.Vec3.Y))
+    }
+}
+
+@inline(always)
+fn sign(x: simd<f32, 8>) -> simd<f32, 8> { pick(x < all(0.0), all(-1.0), all(1.0)) }
+
+@inline(always)
+fn from_middle(p: Vecs, radius: f32) -> (simd<f32, 8>, Vecs) {
+    let l = root(p.dot(p))
+    let there = l > all(1.0e-12)
+    let by = all(1.0) / wide_max(l, all(1.0e-12))
+    (l - all(radius), Vecs { x: p.x * by, y: pick(there, p.y * by, all(1.0)), z: p.z * by })
+}

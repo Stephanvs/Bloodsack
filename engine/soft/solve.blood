@@ -1,0 +1,491 @@
+// Kernel: small steps of extended position based dynamics, eight cells at once.
+// Reference: examples/soft_check/study.blood, which compares it with the exact motion.
+/// The solver. A step is cut into small steps, and each goes once over every constraint (Macklin and others,
+/// "Small Steps in Physics Simulation", 2019). Threads are the exception: all links of a thread are solved
+/// together, because a pull must reach the far end within one small step.
+namespace soft
+
+/// Adds to what held points feel. `g` is the pull at the points `at` as mass times way.
+@inline(never)
+fn feel(mut felt: [math.Vec3], at: [u32; 8], w: simd<f32, 8>, g: Vecs) {
+    let (ws, x, y, z) = (lanes(w), lanes(g.x), lanes(g.y), lanes(g.z))
+    for i in 0..8 { if ws[i] == 0.0 { felt[at[i].to_u64()] = felt[at[i].to_u64()].add(v3(x[i], y[i], z[i])) } }
+}
+
+/// The share of its length by which a link may be off before its thread is solved link by link.
+const WILD: f32 = 0.25
+
+/// Solves the links of eight threads one after the other, there and back twice. It is less exact than all at
+/// once, and nothing can upset it. For a thread that was hit so hard that its directions mean little.
+fn solve_alone(run: Run, packs: Packs, mut dots: [Dot], mut pulls: [[f32; 8]], mut felt: [math.Vec3], inv: f32, again: bool) {
+    let first = run.from.to_u64()
+    let n = run.count.to_u64() - 1
+    if !again { for i in 0..n { pulls[first + i] = [0.0; 8] } }
+    for sweep in 0..4 {
+        for k in 0..n {
+            let i = first + (if sweep % 2 == 0 { k } else { n - 1 - k })
+            let a = fetch(dots, packs.nodes[i])
+            let b = fetch(dots, packs.nodes[i + 1])
+            let d = b.p.sub(a.p)
+            let l = root(d.dot(d) + all(1.0e-20))
+            let off = l - eight(packs.rests[i])
+            let old = eight(pulls[i])
+            let give = eight(packs.gives[i]) * all(inv) * pick((off < all(0.0)) & (old <= all(0.0)), all(run.slack), all(1.0))
+            let pull = (off - give * old) / (a.w + b.w + give)
+            pulls[i] = lanes(old + pull)
+            let force = d.times(pull / l)
+            store(mut dots, packs.nodes[i], a.p.add(force.times(a.w)))
+            store(mut dots, packs.nodes[i + 1], b.p.sub(force.times(b.w)))
+            if run.pinned {
+                feel(mut felt, packs.nodes[i], a.w, force)
+                feel(mut felt, packs.nodes[i + 1], b.w, force.times(all(-1.0)))
+            }
+        }
+    }
+}
+
+/// Solves all links of eight threads. The links of a thread touch only their neighbours, so their equations
+/// have three entries in a row, and one pass there and one back solve them.
+///
+/// A point between two tight links resists being moved aside as if it were heavier (Tournier and others,
+/// "Stable Constrained Dynamics", 2015). `tense` says how tight they were in the last small step. Along the
+/// thread it keeps its own weight. Only ropes do this. In a sheet the angles between threads would count the
+/// same point with another weight, and the two would pump each other up.
+///
+/// The equations hold for the way the links point now, and solving them turns the links. So it goes over them
+/// twice, and `again` is the second time. Once makes a cloth that snaps tight jump.
+fn solve_run(run: Run, packs: Packs, mut dots: [Dot], tense: [f32], mut tight: [f32], mut lane: [Lane], mut pulls: [[f32; 8]], mut felt: [math.Vec3], inv: f32, again: bool) {
+    let first = run.from.to_u64()
+    let n = run.count.to_u64()
+    let nodes: [[u32; 8]] = packs.nodes
+    let rests: [[f32; 8]] = packs.rests
+    let gives: [[f32; 8]] = packs.gives
+    let firm_run = all(run.firm)
+    // Where every link points, and whether any is further off than its last pull explains.
+    let wild = all(0.0)
+    let a = fetch(dots, nodes[first]).p
+    for i in 0..n - 1 {
+        let b = fetch(dots, nodes[first + i + 1]).p
+        let d = b.sub(a)
+        let l = root(d.dot(d) + all(1.0e-20))
+        let way = d.times(all(1.0) / l)
+        let off = l - eight(rests[first + i])
+        let odd = off - eight(gives[first + i]) * all(inv) * eight(pulls[first + i])
+        wild = wide_max(wild, wide_max(odd, all(0.0) - odd) - all(WILD) * eight(rests[first + i]))
+        lane[i] = Lane { x: lanes(way.x), y: lanes(way.y), z: lanes(way.z), pull: lanes(off) }
+        a = b
+    }
+    if any_of(wild > all(0.0)) {
+        solve_alone(run, packs, mut dots, mut pulls, mut felt, inv, again)
+        return
+    }
+    let last = vecs(math.Vec3.ZERO)
+    let whole = all(1.0)
+    let pull = all(0.0)
+    let way = lane[0].way()
+    let at = nodes[first]
+    let here = weight_at(fetch(dots, at).w, at, tense, firm_run, way, way)
+    for i in 0..n - 1 {
+        let next = if i + 2 < n { lane[i + 1].way() } else { way }
+        let at = nodes[first + i + 1]
+        let there = weight_at(fetch(dots, at).w, at, tense, firm_run, way, next)
+        // Where the thread folds back on itself its links pull against each other, and to solve them together
+        // would ask for huge moves. There each link solves for itself.
+        let straight = wide_max(wide_min(last.dot(way) * all(2.0), all(1.0)), all(0.0))
+        let low = all(0.0) - here.between(last, way) * straight
+        let link = low / whole
+        let off = eight(lane[i].pull)
+        let give = eight(gives[first + i]) * all(inv)
+        // Slack is what is too short and was not pulled a moment ago. A tight link that is a hair too short
+        // still holds.
+        let pulled = eight(pulls[first + i])
+        if run.slack > 1.0 { give = give * pick((off < all(0.0)) & (pulled <= all(0.0)), all(run.slack), all(1.0)) }
+        // The second time it wants what is missing beside what it pulled the first time.
+        if again { off = off - give * pulled } else { pulls[first + i] = [0.0; 8] }
+        whole = here.between(way, way) + there.between(way, way) + give - low * link
+        pull = (off - low * pull) / whole
+        lane[i].link = lanes(link)
+        lane[i].pull = lanes(pull)
+        last = way
+        way = next
+        here = there
+    }
+    // The way back. `after` is the link that lies further along the thread.
+    let after = vecs(math.Vec3.ZERO)
+    let way_after = lane[n - 2].way()
+    let firm_after = all(0.0)
+    let link_after = all(0.0)
+    let pull_after = all(0.0)
+    let i = n - 1
+    loop {
+        let at = nodes[first + i]
+        let p = fetch(dots, at)
+        let before = vecs(math.Vec3.ZERO)
+        let way = way_after
+        let firm = all(0.0)
+        if i > 0 {
+            let l = lane[i - 1]
+            let solved = eight(l.pull) - link_after * pull_after
+            way = l.way()
+            before = way.times(solved)
+            link_after = eight(l.link)
+            pull_after = solved
+            pulls[first + i - 1] = lanes(eight(pulls[first + i - 1]) + solved)
+            firm = solved / wide_max(eight(rests[first + i - 1]), all(1.0e-9))
+        }
+        let force = after.sub(before)
+        // Further than a link is long now, the directions it was solved for mean nothing any more.
+        let move_by = weight_at(p.w, at, tense, firm_run, way, way_after).times(force)
+        let most = eight(rests[first + (if i > 0 { i - 1 } else { 0 })])
+        let long = root(move_by.dot(move_by) + all(1.0e-20))
+        store(mut dots, at, p.p.add(move_by.times(pick(long > most, most / long, all(1.0)))))
+        let sum = lanes(firm + firm_after)
+        for k in 0..8 { tight[at[k].to_u64()] += sum[k] }
+        if run.pinned { feel(mut felt, at, p.w, force) }
+        after = before
+        way_after = way
+        firm_after = firm
+        if i == 0 { break }
+        i -= 1
+    }
+}
+
+@inline(always)
+fn Lane.way(l: Lane) -> Vecs { Vecs { x: eight(l.x), y: eight(l.y), z: eight(l.z) } }
+
+/// One over the mass that a point shows along its thread, and across it.
+@derive(Copy)
+struct Heavy { along: Vecs, more: simd<f32, 8>, across: simd<f32, 8> }
+
+@inline(always)
+fn weight_at(w: simd<f32, 8>, at: [u32; 8], tense: [f32], firm: simd<f32, 8>, before: Vecs, after: Vecs) -> Heavy {
+    let t = wide_max(eight([
+        tense[at[0].to_u64()], tense[at[1].to_u64()], tense[at[2].to_u64()], tense[at[3].to_u64()]
+        tense[at[4].to_u64()], tense[at[5].to_u64()], tense[at[6].to_u64()], tense[at[7].to_u64()]
+    ]), all(0.0))
+    // A point swings across tight links faster the lighter it is. Up to here a small step follows that swing
+    // by itself, and beyond it the point is held back.
+    let across = w / (all(1.0) + firm * wide_max(w * t - all(0.5), all(0.0)))
+    let sum = before.add(after)
+    // `more` has the length of `sum` in it, so `sum` need not have length 1.
+    Heavy { along: sum, more: (w - across) / wide_max(sum.dot(sum), all(1.0e-6)), across }
+}
+
+@inline(always)
+fn Heavy.between(m: Heavy, a: Vecs, b: Vecs) -> simd<f32, 8> { m.across * a.dot(b) + m.more * a.dot(m.along) * b.dot(m.along) }
+@inline(always)
+fn Heavy.times(m: Heavy, f: Vecs) -> Vecs { f.times(m.across).add(m.along.times(m.more * f.dot(m.along))) }
+
+/// Factors the bends of eight threads. A bend shares points with the two before and the two after it, so
+/// its equation has five entries. They depend on the weights and the small step alone.
+fn factor_folds(run: Run, nodes: [[u32; 8]], mut folds: [Fold], dots: [Dot], inv: f32) {
+    let first = run.from.to_u64()
+    let n = run.count.to_u64()
+    if n < 3 { return }
+    let zero = all(0.0)
+    // Of the row before and the one before that: the pivot, and the entries to the right.
+    let (d1, n1, d2, s1, s2) = (all(1.0), zero, all(1.0), zero, zero)
+    for i in 1..n - 1 {
+        let f = folds[first + i]
+        let w0 = fetch(dots, nodes[first + i - 1]).w
+        let w1 = fetch(dots, nodes[first + i]).w
+        let w2 = fetch(dots, nodes[first + i + 1]).w
+        let (b, h, a) = (eight(f.before), eight(f.here), eight(f.after))
+        // `n1` and `s1` are the entries of the row before, over its pivot `d1`.
+        let whole = w0 * b * b + w1 * h * h + w2 * a * a + eight(f.give) * all(inv) - n1 * n1 * d1 - s2 * s2 * d2
+        let next = zero
+        let second = zero
+        if i + 2 < n {
+            let g = folds[first + i + 1]
+            next = w1 * h * eight(g.before) + w2 * a * eight(g.here) - n1 * s1 * d1
+            if i + 3 < n { second = w2 * a * eight(folds[first + i + 2].before) }
+        }
+        next = next / whole
+        second = second / whole
+        folds[first + i].whole = lanes(all(1.0) / whole)
+        folds[first + i].next = lanes(next)
+        folds[first + i].second = lanes(second)
+        d2 = d1
+        s2 = s1
+        d1 = whole
+        n1 = next
+        s1 = second
+    }
+}
+
+/// Solves all bends of eight threads together, for x, y and z at once.
+fn solve_folds(run: Run, nodes: [[u32; 8]], folds: [Fold], mut dots: [Dot], mut lane: [Lane], mut felt: [math.Vec3]) {
+    let first = run.from.to_u64()
+    let n = run.count.to_u64()
+    if n < 3 { return }
+    let zero = vecs(math.Vec3.ZERO)
+    let p0 = fetch(dots, nodes[first]).p
+    let p1 = fetch(dots, nodes[first + 1]).p
+    let (y1, y2) = (zero, zero)
+    for i in 1..n - 1 {
+        let f = folds[first + i]
+        let p2 = fetch(dots, nodes[first + i + 1]).p
+        let bent = p0.times(eight(f.before)).add(p1.times(eight(f.here))).add(p2.times(eight(f.after)))
+        let y = zero.sub(bent)
+        if i > 1 { y = y.sub(y1.times(eight(folds[first + i - 1].next))) }
+        if i > 2 { y = y.sub(y2.times(eight(folds[first + i - 2].second))) }
+        lane[i].x = lanes(y.x)
+        lane[i].y = lanes(y.y)
+        lane[i].z = lanes(y.z)
+        y2 = y1
+        y1 = y
+        p0 = p1
+        p1 = p2
+    }
+    // The way back. A point feels the bends before, at and after it.
+    let (z1, z2) = (zero, zero)
+    let i = n - 1
+    loop {
+        let z = zero
+        if i >= 2 {
+            let f = folds[first + i - 1]
+            let l = lane[i - 1]
+            z = Vecs { x: eight(l.x), y: eight(l.y), z: eight(l.z) }.times(eight(f.whole)).sub(z1.times(eight(f.next))).sub(z2.times(eight(f.second)))
+        }
+        // Now `z` is the bend before point `i`, `z1` the one at it and `z2` the one after it.
+        let at = nodes[first + i]
+        let d = fetch(dots, at)
+        let force = zero
+        if i >= 2 { force = z.times(eight(folds[first + i - 1].after)) }
+        if i >= 1 && i + 1 < n { force = force.add(z1.times(eight(folds[first + i].here))) }
+        if i + 2 < n { force = force.add(z2.times(eight(folds[first + i + 1].before))) }
+        store(mut dots, at, d.p.add(force.times(d.w)))
+        if run.pinned { feel(mut felt, at, d.w, force) }
+        z2 = z1
+        z1 = z
+        if i == 0 { break }
+        i -= 1
+    }
+}
+
+/// How weft and warp of eight squares change their angle: the pulls at the last corner and at the second. The
+/// other two feel the opposite.
+@inline(always)
+fn lean_ways(c: Lean, p0: Vecs, p1: Vecs, p2: Vecs, p3: Vecs) -> (Vecs, Vecs, simd<f32, 8>) {
+    let fu = eight(c.fu)
+    let fv = eight(c.fv)
+    let across = p3.sub(p0)
+    let other = p1.sub(p2)
+    // The cosine itself, and not the product of the two ways: that grows with every stretch, and a cloth that
+    // is pulled far would push itself further. Turning a way does not make it longer either.
+    let u = across.add(other)
+    let v = across.sub(other)
+    let one_u = all(1.0) / root(u.dot(u) + all(1.0e-20))
+    let one_v = all(1.0) / root(v.dot(v) + all(1.0e-20))
+    let way_u = u.times(one_u)
+    let way_v = v.times(one_v)
+    let lean = way_u.dot(way_v)
+    let gu = way_v.sub(way_u.times(lean)).times(wide_min(one_u, fu * all(4.0)))
+    let gv = way_u.sub(way_v.times(lean)).times(wide_min(one_v, fv * all(4.0)))
+    (gu.add(gv), gu.sub(gv), eight(c.lean) - lean)
+}
+
+/// Brings weft and warp of eight squares back to their angle. The rounds of one small step add up their pull,
+/// and the `first` begins with none.
+fn solve_lean(mut c: Lean, mut dots: [Dot], mut felt: [math.Vec3], inv: f32, first: bool) {
+    let d0 = fetch(dots, c.at[0])
+    let d1 = fetch(dots, c.at[1])
+    let d2 = fetch(dots, c.at[2])
+    let d3 = fetch(dots, c.at[3])
+    let (g3, g1, off) = lean_ways(c, d0.p, d1.p, d2.p, d3.p)
+    let before = if first { all(0.0) } else { eight(c.pull) }
+    let soft = eight(c.give) * all(inv)
+    let sum = (d0.w + d3.w) * g3.dot(g3) + (d1.w + d2.w) * g1.dot(g1)
+    let k = (off - soft * before) / (sum + soft)
+    c.pull = lanes(before + k)
+    store(mut dots, c.at[0], d0.p.sub(g3.times(k * d0.w)))
+    store(mut dots, c.at[1], d1.p.add(g1.times(k * d1.w)))
+    store(mut dots, c.at[2], d2.p.sub(g1.times(k * d2.w)))
+    store(mut dots, c.at[3], d3.p.add(g3.times(k * d3.w)))
+    if c.pinned {
+        let back = all(0.0) - k
+        feel(mut felt, c.at[0], d0.w, g3.times(back))
+        feel(mut felt, c.at[1], d1.w, g1.times(k))
+        feel(mut felt, c.at[2], d2.w, g1.times(back))
+        feel(mut felt, c.at[3], d3.w, g3.times(k))
+    }
+}
+
+/// Brings eight bends back to how they curve at rest.
+fn solve_bend(c: Bend, mut dots: [Dot], mut felt: [math.Vec3], inv: f32) {
+    let d0 = fetch(dots, c.at[0])
+    let d1 = fetch(dots, c.at[1])
+    let d2 = fetch(dots, c.at[2])
+    let d3 = fetch(dots, c.at[3])
+    let s0 = eight(c.share[0])
+    let s1 = eight(c.share[1])
+    let s2 = eight(c.share[2])
+    let s3 = eight(c.share[3])
+    let sum = d0.p.times(s0).add(d1.p.times(s1)).add(d2.p.times(s2)).add(d3.p.times(s3))
+    let l = root(sum.dot(sum) + all(1.0e-20))
+    let whole = d0.w * s0 * s0 + d1.w * s1 * s1 + d2.w * s2 * s2 + d3.w * s3 * s3 + eight(c.give) * all(inv)
+    let f = sum.times((eight(c.rest) / l - all(1.0)) / whole)
+    store(mut dots, c.at[0], d0.p.add(f.times(s0 * d0.w)))
+    store(mut dots, c.at[1], d1.p.add(f.times(s1 * d1.w)))
+    store(mut dots, c.at[2], d2.p.add(f.times(s2 * d2.w)))
+    // The fourth is the second once more when there are only three, with a share of 0.
+    let three = s3 == all(0.0)
+    let p3 = d3.p.add(f.times(s3 * d3.w))
+    let p1 = d1.p.add(f.times(s1 * d1.w))
+    store(mut dots, c.at[3], Vecs { x: pick(three, p1.x, p3.x), y: pick(three, p1.y, p3.y), z: pick(three, p1.z, p3.z) })
+    if c.pinned {
+        feel(mut felt, c.at[0], d0.w, f.times(s0))
+        feel(mut felt, c.at[1], d1.w, f.times(s1))
+        feel(mut felt, c.at[2], d2.w, f.times(s2))
+        feel(mut felt, c.at[3], d3.w, f.times(s3))
+    }
+}
+
+/// Brings eight triangles back to their size, first along one side, then across it, then their angle.
+fn solve_area(c: Area, mut dots: [Dot], mut felt: [math.Vec3], inv: f32) {
+    let d0 = fetch(dots, c.at[0])
+    let d1 = fetch(dots, c.at[1])
+    let d2 = fetch(dots, c.at[2])
+    let one = all(1.0)
+    let (i0, i1, i2, i3) = (eight(c.inv[0]), eight(c.inv[1]), eight(c.inv[2]), eight(c.inv[3]))
+    let (p0, p1, p2) = (d0.p, d1.p, d2.p)
+    for pass in 0..3 {
+        let a = p1.sub(p0)
+        let b = p2.sub(p0)
+        let u = a.times(i0).add(b.times(i2))
+        let v = a.times(i1).add(b.times(i3))
+        let g1 = u
+        let g2 = u
+        let off = one
+        let soft = eight(c.give) * all(inv)
+        if pass < 2 {
+            let (way, s, t) = if pass == 0 { (u, i0, i2) } else { (v, i1, i3) }
+            let l = root(way.dot(way) + all(1.0e-20))
+            let dir = way.times(one / l)
+            g1 = dir.times(s)
+            g2 = dir.times(t)
+            off = l - one
+        } else {
+            g1 = v.times(i0).add(u.times(i1))
+            g2 = v.times(i2).add(u.times(i3))
+            off = u.dot(v)
+            soft = eight(c.give_shear) * all(inv)
+        }
+        let g0 = g1.add(g2)
+        let k = off / (d0.w * g0.dot(g0) + d1.w * g1.dot(g1) + d2.w * g2.dot(g2) + soft)
+        p0 = p0.add(g0.times(k * d0.w))
+        p1 = p1.sub(g1.times(k * d1.w))
+        p2 = p2.sub(g2.times(k * d2.w))
+        if c.pinned {
+            let back = all(0.0) - k
+            feel(mut felt, c.at[0], d0.w, g0.times(k))
+            feel(mut felt, c.at[1], d1.w, g1.times(back))
+            feel(mut felt, c.at[2], d2.w, g2.times(back))
+        }
+    }
+    store(mut dots, c.at[0], p0)
+    store(mut dots, c.at[1], p1)
+    store(mut dots, c.at[2], p2)
+}
+
+/// Brings eight tetrahedra back to their shape and volume (Macklin and Mueller, "A Constraint-based
+/// Formulation of Stable Neo-Hookean Materials", 2021). The two pull against each other even at rest, so
+/// they are solved together. One after the other, a block shrinks by itself.
+fn solve_bulk(c: Bulk, mut dots: [Dot], mut felt: [math.Vec3], inv: f32) {
+    let d0 = fetch(dots, c.at[0])
+    let d1 = fetch(dots, c.at[1])
+    let d2 = fetch(dots, c.at[2])
+    let d3 = fetch(dots, c.at[3])
+    let a = d1.p.sub(d0.p)
+    let b = d2.p.sub(d0.p)
+    let e = d3.p.sub(d0.p)
+    let (px, py, pz) = (eight(c.p[0]), eight(c.p[1]), eight(c.p[2]))
+    let (qx, qy, qz) = (eight(c.q[0]), eight(c.q[1]), eight(c.q[2]))
+    let (rx, ry, rz) = (eight(c.r[0]), eight(c.r[1]), eight(c.r[2]))
+    // The columns of the deformation, and how the length of all nine numbers changes with each corner.
+    let f0 = a.times(px).add(b.times(qx)).add(e.times(rx))
+    let f1 = a.times(py).add(b.times(qy)).add(e.times(ry))
+    let f2 = a.times(pz).add(b.times(qz)).add(e.times(rz))
+    let long = root(f0.dot(f0) + f1.dot(f1) + f2.dot(f2) + all(1.0e-20))
+    let by = all(1.0) / long
+    let s1 = f0.times(px).add(f1.times(py)).add(f2.times(pz)).times(by)
+    let s2 = f0.times(qx).add(f1.times(qy)).add(f2.times(qz)).times(by)
+    let s3 = f0.times(rx).add(f1.times(ry)).add(f2.times(rz)).times(by)
+    let s0 = s1.add(s2).add(s3)
+    // How the volume changes with each corner.
+    let six = eight(c.six)
+    let v1 = b.cross(e).times(six)
+    let v2 = e.cross(a).times(six)
+    let v3 = a.cross(b).times(six)
+    let v0 = v1.add(v2).add(v3)
+    let soft_s = eight(c.give_shape) * all(inv)
+    let soft_v = eight(c.give_volume) * all(inv)
+    // The volume it wants is a little over 1, so that at rest it balances the pull of the shape.
+    let full = a.dot(v1) - all(1.0) - eight(c.give_volume) / eight(c.give_shape)
+    let ss = d0.w * s0.dot(s0) + d1.w * s1.dot(s1) + d2.w * s2.dot(s2) + d3.w * s3.dot(s3) + soft_s
+    let vv = d0.w * v0.dot(v0) + d1.w * v1.dot(v1) + d2.w * v2.dot(v2) + d3.w * v3.dot(v3) + soft_v
+    let sv = d0.w * s0.dot(v0) + d1.w * s1.dot(v1) + d2.w * s2.dot(v2) + d3.w * s3.dot(v3)
+    let one = all(1.0) / (ss * vv - sv * sv)
+    let ks = (long * vv - full * sv) * one
+    let kv = (full * ss - long * sv) * one
+    let g0 = s0.times(ks).add(v0.times(kv))
+    let g1 = s1.times(ks).add(v1.times(kv))
+    let g2 = s2.times(ks).add(v2.times(kv))
+    let g3 = s3.times(ks).add(v3.times(kv))
+    store(mut dots, c.at[0], d0.p.add(g0.times(d0.w)))
+    store(mut dots, c.at[1], d1.p.sub(g1.times(d1.w)))
+    store(mut dots, c.at[2], d2.p.sub(g2.times(d2.w)))
+    store(mut dots, c.at[3], d3.p.sub(g3.times(d3.w)))
+    if c.pinned {
+        let back = all(-1.0)
+        feel(mut felt, c.at[0], d0.w, g0)
+        feel(mut felt, c.at[1], d1.w, g1.times(back))
+        feel(mut felt, c.at[2], d2.w, g2.times(back))
+        feel(mut felt, c.at[3], d3.w, g3.times(back))
+    }
+}
+
+/// How often a small step goes over the constraints that pull against each other. They take turns and add up
+/// their pulls, so that each answers what the others did. To finish one kind first and then the next would
+/// add energy: the second would undo the first and never pay for it.
+const ROUNDS: u32 = 2
+
+/// Goes over every constraint of a piece.
+fn solve_cells(mut packs: Packs, mut dots: [Dot], tense: [f32], mut tight: [f32], mut lane: [Lane], mut pulls: [[f32; 8]], mut felt: [math.Vec3], inv: f32) {
+    let nodes: [[u32; 8]] = packs.nodes
+    let folds: [Fold] = packs.folds
+    if folds.len() > 0 { for r in packs.runs { solve_folds(r, nodes, folds, mut dots, mut lane, mut felt) } }
+    for c in packs.areas { solve_area(c, mut dots, mut felt, inv) }
+    for c in packs.bulks { solve_bulk(c, mut dots, mut felt, inv) }
+    for c in packs.bends { solve_bend(c, mut dots, mut felt, inv) }
+    for round in 0..ROUNDS {
+        for c in mut packs.leans { solve_lean(mut c, mut dots, mut felt, inv, round == 0) }
+        // What holds the most has the last word.
+        for r in packs.runs { solve_run(r, packs, mut dots, tense, mut tight, mut lane, mut pulls, mut felt, inv, round > 0) }
+    }
+}
+
+/// Marks the packs with held points, which also write down what they pull.
+fn Piece.grip(mut p: Piece) {
+    let held = [false for _ in 0..p.dots.len() + 1]
+    for i in 0..p.dots.len() { p.dots[i].w = if p.masses[i] > 0.0 { 1.0 / p.masses[i] } else { 0.0 } }
+    for h in p.holds {
+        held[h.point.to_u64()] = true
+        p.dots[h.point.to_u64()].w = 0.0
+    }
+    for r in mut p.packs.runs {
+        r.pinned = false
+        for i in r.from..r.from + r.count { if any_held(held, p.packs.nodes[i.to_u64()]) { r.pinned = true } }
+    }
+    for c in mut p.packs.leans { c.pinned = any_held(held, c.at[0]) || any_held(held, c.at[1]) || any_held(held, c.at[2]) || any_held(held, c.at[3]) }
+    for c in mut p.packs.bends { c.pinned = any_held(held, c.at[0]) || any_held(held, c.at[1]) || any_held(held, c.at[2]) || any_held(held, c.at[3]) }
+    for c in mut p.packs.areas { c.pinned = any_held(held, c.at[0]) || any_held(held, c.at[1]) || any_held(held, c.at[2]) }
+    for c in mut p.packs.bulks { c.pinned = any_held(held, c.at[0]) || any_held(held, c.at[1]) || any_held(held, c.at[2]) || any_held(held, c.at[3]) }
+    p.regrip = false
+    p.work.factored = 0.0
+}
+
+fn any_held(held: Vec<bool>, at: [u32; 8]) -> bool {
+    for i in at { if held[i.to_u64()] { return true } }
+    false
+}

@@ -26,6 +26,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/phys2/` | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
 | `engine/nav/` | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
 | `engine/phys3/` | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
+| `engine/soft/` | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
 | `engine/gpu/` | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
 | `engine/render/` | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
 | `engine/platform/` | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
@@ -55,6 +56,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
+| `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
 | `examples/gallery/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
 | `examples/first_light/` | A small program that draws with the GPU, and Swarm in a window |
 | `tools/shaders/` | Compiles the Slang shaders of every package for Direct3D 12 and Vulkan, and writes them into the package. Building a game does not need it |

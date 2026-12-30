@@ -1,0 +1,434 @@
+/// A cloth against itself.
+///
+/// Its points, and the middles of its longer sides, keep a distance from every triangle that they do not
+/// belong to. A fold cannot pass between two of these places when the distance is more than half of the way
+/// between them, and `self_thickness` sees to that.
+namespace soft
+
+/// A place on a piece that keeps its distance: a point, or the middle between two.
+@derive(Copy)
+struct Probe { a: u32, b: u32 }
+
+/// A probe near a triangle, and the side it is on: 1 in front, -1 behind. 0 while it is beside the triangle,
+/// where a side means nothing. Over the triangle it stays on its side.
+@derive(Copy)
+struct Close { probe: u32, face: u32, side: f32 }
+
+/// Memory for finding what is close.
+struct Nearby {
+    priv patches: Patches = Patches {}
+    priv probes: Vec<Probe> = []
+    /// The probes patch after patch, and where each patch begins.
+    priv order: Vec<u32> = []
+    priv starts: Vec<u32> = []
+    /// For each face the points across its sides that it leaves alone, because they come near when the cloth
+    /// shears or folds along that side.
+    priv across: Vec<[u32; 3]> = []
+    priv keys: Vec<u64> = []
+    priv close: Vec<Close> = []
+    priv last: Vec<Close> = []
+    /// Where every point was at the last search and how fast it went, and the time since.
+    priv seen: Vec<Dot> = []
+    priv ran: Vec<math.Vec3> = []
+    priv since: f32 = 0.0
+    /// How far ahead that search looked.
+    priv until: f32 = 0.0
+    /// How often it searched in this step.
+    priv searches: u32 = 0
+    priv some: Vec<u32> = []
+    priv boxes: Vec<Eight> = []
+}
+
+/// Eight probes: where they are, how fast they go, and the boxes around their way through the step.
+@align(32)
+@derive(Copy)
+struct Eight {
+    low: [[f32; 8]; 3] = [[1.0e30; 8]; 3]
+    high: [[f32; 8]; 3] = [[-1.0e30; 8]; 3]
+    at: [[f32; 8]; 3] = [[1.0e15; 8]; 3]
+    way: [[f32; 8]; 3] = [[0.0; 8]; 3]
+}
+
+/// How far a cloth keeps from itself: as far as it is thick, and between a third and a half of its smallest
+/// square. Less would let folds through, and more would push its own neighbours away.
+fn Piece.self_thickness(p: Piece) -> f32 {
+    let least = std.f32.MAX
+    for s in p.squares { least = fmin(least, fmin(fmin(s.u[0], s.u[1]), fmin(s.v[0], s.v[1]))) }
+    for t in p.tris { least = fmin(least, std.f32.sqrt(2.0 * t.area)) }
+    if least == std.f32.MAX { return p.nature.thickness }
+    fmin(fmax(p.nature.thickness, 0.35 * least), 0.5 * least)
+}
+
+/// The points, and the middles of the sides that are longer than twice the distance to keep.
+fn Piece.find_probes(p: Piece) -> Vec<Probe> {
+    let out = [Probe { a: i.to_u32(), b: i.to_u32() } for i in 0..p.speed.len()]
+    let sides: Vec<u64> = []
+    for f in p.faces { for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] { sides.push(std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64()) } }
+    sides.sort()
+    let last: u64 = 0xffff_ffff_ffff_ffff
+    for s in sides {
+        let (a, b) = ((s >> 32).to_u32(), (s & 0xffff_ffff).to_u32())
+        if s != last && p.long(a, b) > 1.8 * p.work.self_thick { out.push(Probe { a, b }) }
+        last = s
+    }
+    out
+}
+
+/// Finds every probe and triangle that may touch within `dt`, from how fast they come together.
+fn Piece.look_ahead(mut p: Piece, dt: f32) {
+    if !p.nature.against_self || p.faces.len() < 8 { return }
+    let reach = 1.4 * p.work.self_thick
+    p.work.nearby.patches.wake(p.dots, p.speed, p.faces, reach, dt)
+    find_close(p.dots, p.speed, p.faces, reach, dt, mut p.work.nearby)
+    p.work.nearby.since = 0.0
+    p.work.nearby.until = dt
+    p.work.nearby.searches = 1
+    p.work.nearby.seen.clear()
+    p.work.nearby.ran.clear()
+    for i in 0..p.speed.len() {
+        p.work.nearby.seen.push(p.dots[i])
+        p.work.nearby.ran.push(p.speed[i])
+    }
+}
+
+/// Looks again when a point is not where its speed would have brought it: it hit something, or was pulled.
+/// `left` is what remains of the step.
+fn Piece.look_again(mut p: Piece, h: f32, left: f32) {
+    if !p.nature.against_self || p.faces.len() < 8 { return }
+    p.work.nearby.since += h
+    let most = 0.2 * p.work.self_thick
+    let late = p.work.nearby.since > p.work.nearby.until + 0.5 * h
+    if p.work.nearby.searches >= 5 || (!late && strayed(p.dots, p.work.nearby.seen, p.work.nearby.ran, p.work.nearby.since) <= most * most) { return }
+    // It goes on as it went in this small step, and not as before. Nobody knows for how long, so it looks only
+    // two small steps ahead, and the next time as far as the step goes.
+    let before = p.speed.clone()
+    speeds(mut p.speed, p.dots, p.work.old, 1.0 / h)
+    let count = p.work.nearby.searches
+    p.look_ahead(if count < 2 { fmin(left, 2.0 * h) } else { left })
+    p.work.nearby.searches = count + 1
+    p.speed = move before
+}
+
+/// The square of the furthest that any point is from where it was expected.
+fn strayed(dots: [Dot], seen: [Dot], ran: [math.Vec3], t: f32) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..ran.len() {
+        let x = dots[i].x - seen[i].x - ran[i].x * t
+        let y = dots[i].y - seen[i].y - ran[i].y * t
+        let z = dots[i].z - seen[i].z - ran[i].z * t
+        most = fmax(most, x * x + y * y + z * z)
+    }
+    most
+}
+
+/// Sorts the probes by patch. A middle lies in a patch that has both of its points.
+fn Nearby.place_probes(mut m: Nearby, faces: [[u32; 3]]) {
+    let both: Vec<(u64, u32)> = []
+    for k in 0..faces.len() {
+        let f = faces[k]
+        for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] { both.push((std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64(), m.patches.of_face[k])) }
+    }
+    both.sort()
+    let keys: Vec<u64> = []
+    for i in 0..m.probes.len() {
+        let q = m.probes[i]
+        let patch = m.patches.of_point[q.a.to_u64()]
+        if q.a != q.b {
+            let k = first_at(both, q.a.to_u64() << 32 | q.b.to_u64())
+            if k < both.len() { patch = both[k].1 }
+        }
+        keys.push(patch.to_u64() << 32 | i)
+    }
+    keys.sort()
+    m.order = [(k & 0xffff_ffff).to_u32() for k in keys]
+    m.starts = [0u32 for _ in 0..m.patches.list.len() + 1]
+    for k in keys { m.starts[(k >> 32) + 1] += 1 }
+    for i in 0..m.patches.list.len() { m.starts[i + 1] += m.starts[i] }
+}
+
+/// For each face the points it leaves alone. In a sheet that is the last corner of its square.
+fn Piece.find_across(p: Piece) -> Vec<[u32; 3]> {
+    let out: Vec<[u32; 3]> = []
+    for s in p.squares {
+        out.push([s.at[3], NONE, NONE])
+        out.push([s.at[0], NONE, NONE])
+    }
+    let sides: Vec<(u64, u32, u32)> = []
+    for i in 0..p.tris.len() {
+        let t = p.tris[i].at
+        for (a, b, c) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] { sides.push((std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64(), i.to_u32(), c)) }
+    }
+    sides.sort()
+    let first = out.len()
+    for _ in p.tris { out.push([NONE; 3]) }
+    for k in 1..sides.len() {
+        if sides[k].0 != sides[k - 1].0 { continue }
+        for (face, point) in [(sides[k].1, sides[k - 1].2), (sides[k - 1].1, sides[k].2)] {
+            let row = out[first + face.to_u64()]
+            let free = if row[0] == NONE { 0u64 } else if row[1] == NONE { 1 } else { 2 }
+            row[free] = point
+            out[first + face.to_u64()] = row
+        }
+    }
+    out
+}
+
+fn find_close(dots: [Dot], speed: [math.Vec3], faces: [[u32; 3]], reach: f32, dt: f32, mut m: Nearby) {
+    std.mem.swap(mut m.last, mut m.close)
+    m.close.clear()
+    m.keys.clear()
+    for q in m.patches.open {
+        for (a, b) in [(q.a, q.b), (q.b, q.a)] {
+            let (from, to) = (m.starts[a.to_u64()].to_u64(), m.starts[a.to_u64() + 1].to_u64())
+            let patch = m.patches.list[b.to_u64()]
+            let (first, last) = (patch.from.to_u64(), (patch.from + patch.count).to_u64())
+            meet_patches(dots, speed, faces, m.probes, m.order[from..to], m.patches.faces[first..last], m.across, q.low, q.high, reach, dt, mut m.some, mut m.boxes, mut m.keys)
+            if q.a == q.b { break }
+        }
+    }
+    m.keys.sort()
+    // What was close before keeps its side.
+    let at: u64 = 0
+    for key in m.keys {
+        while at < m.last.len() && (m.last[at].probe.to_u64() << 32 | m.last[at].face.to_u64()) < key { at += 1 }
+        let (probe, face) = ((key >> 32).to_u32(), (key & 0xffff_ffff).to_u32())
+        m.close.push(Close { probe, face, side: if at < m.last.len() && m.last[at].probe == probe && m.last[at].face == face { m.last[at].side } else { 0.0 } })
+    }
+}
+
+@inline(always)
+fn apart(l: math.Vec3, h: math.Vec3, low: math.Vec3, high: math.Vec3) -> bool {
+    l.x > high.x || h.x < low.x || l.y > high.y || h.y < low.y || l.z > high.z || h.z < low.z
+}
+
+/// Tests the probes of one patch against the faces of another, inside the box where the two may touch.
+fn meet_patches(
+    dots: [Dot], speed: [math.Vec3], faces: [[u32; 3]], probes: [Probe], mine: [u32], theirs: [u32], across: [[u32; 3]], low: math.Vec3, high: math.Vec3
+    reach: f32, dt: f32, mut some: Vec<u32>, mut boxes: Vec<Eight>, mut keys: Vec<u64>,
+) {
+    let r = math.Vec3.splat(reach)
+    let (wide_low, wide_high) = (low.sub(r), high.add(r))
+    some.clear()
+    boxes.clear()
+    let one = Eight {}
+    let (all_low, all_high) = (math.Vec3.splat(std.f32.MAX), math.Vec3.splat(-std.f32.MAX))
+    for i in mine {
+        let q = probes[i.to_u64()]
+        let at = dots[q.a.to_u64()].pos().add(dots[q.b.to_u64()].pos()).scale(0.5)
+        let way = speed[q.a.to_u64()].add(speed[q.b.to_u64()]).scale(0.5)
+        let to = plus(at, way, dt)
+        let (l, h) = (at.min(to), at.max(to))
+        if apart(l, h, wide_low, wide_high) { continue }
+        all_low = all_low.min(l)
+        all_high = all_high.max(h)
+        let lane = some.len() % 8
+        for c in 0..3u64 {
+            one.low[c][lane] = [l.x, l.y, l.z][c]
+            one.high[c][lane] = [h.x, h.y, h.z][c]
+            one.at[c][lane] = [at.x, at.y, at.z][c]
+            one.way[c][lane] = [way.x, way.y, way.z][c]
+        }
+        some.push(i)
+        if lane == 7 {
+            boxes.push(one)
+            one = Eight {}
+        }
+    }
+    if some.is_empty() { return }
+    if some.len() % 8 != 0 { boxes.push(one) }
+    // A face must come near the probes themselves, and not only into the box.
+    wide_low = all_low.sub(r)
+    wide_high = all_high.add(r)
+    for k in theirs {
+        let f = faces[k.to_u64()]
+        let (l, h) = swept(dots, speed, f, dt)
+        if apart(l, h, wide_low, wide_high) { continue }
+        l = l.sub(r)
+        h = h.add(r)
+        let (a, b, c) = (dots[f[0].to_u64()].pos(), dots[f[1].to_u64()].pos(), dots[f[2].to_u64()].pos())
+        let (ab, ac) = (b.sub(a), c.sub(a))
+        let n = unit_or(ab.cross(ac), math.Vec3.Y)
+        let v = speed[f[0].to_u64()].add(speed[f[1].to_u64()]).add(speed[f[2].to_u64()]).scale(1.0 / 3.0)
+        let skip = across[k.to_u64()]
+        let (lx, ly, lz) = (all(l.x), all(l.y), all(l.z))
+        let (hx, hy, hz) = (all(h.x), all(h.y), all(h.z))
+        for row in 0..boxes.len() {
+            let x = boxes[row]
+            let hit = (eight(x.low[0]) <= hx) & (eight(x.high[0]) >= lx) & (eight(x.low[1]) <= hy) & (eight(x.high[1]) >= ly) & (eight(x.low[2]) <= hz) & (eight(x.high[2]) >= lz)
+            if !any_of(hit) { continue }
+            // Where each probe is, seen from the face, when it comes nearest to its plane.
+            let rel = Vecs { x: eight(x.way[0]) - all(v.x), y: eight(x.way[1]) - all(v.y), z: eight(x.way[2]) - all(v.z) }
+            let ap = Vecs { x: eight(x.at[0]) - all(a.x), y: eight(x.at[1]) - all(a.y), z: eight(x.at[2]) - all(a.z) }
+            let up = ap.dot(vecs(n))
+            let sink = rel.dot(vecs(n))
+            let t = pick(up * sink < all(0.0), wide_min(all(0.0) - up / pick(sink == all(0.0), all(1.0), sink), all(dt)), all(0.0))
+            let near = ap.add(rel.times(t))
+            // Both may still speed up or turn within the step.
+            let far = all(reach) + all(0.3 * dt) * root(rel.dot(rel))
+            let close = hit & (far * far >= wide_distance(near, ab, ac, n))
+            let bits = std.simd.boolx8.bitmask(close)
+            while bits != 0 {
+                let i = some[8 * row + bits.trailing_zeros().to_u64()]
+                bits &= bits - 1
+                let q = probes[i.to_u64()]
+                if q.a == f[0] || q.a == f[1] || q.a == f[2] || q.b == f[0] || q.b == f[1] || q.b == f[2] { continue }
+                if q.a == skip[0] || q.a == skip[1] || q.a == skip[2] || q.b == skip[0] || q.b == skip[1] || q.b == skip[2] { continue }
+                keys.push(i.to_u64() << 32 | k.to_u64())
+            }
+        }
+    }
+}
+
+/// The square of how far eight places are from a triangle. Places are seen from its first corner, and `n` is
+/// its normal at length 1.
+@inline(always)
+fn wide_distance(p: Vecs, ab: math.Vec3, ac: math.Vec3, n: math.Vec3) -> simd<f32, 8> {
+    let up = p.dot(vecs(n))
+    let best = all(1.0e30)
+    let beside = all(0.0)
+    for (from, side) in [(math.Vec3.ZERO, ab), (ab, ac.sub(ab)), (ac, ac.neg())] {
+        let way = p.sub(vecs(from))
+        beside = pick(way.dot(vecs(n.cross(side))) < all(0.0), all(1.0), beside)
+        let t = wide_max(wide_min(way.dot(vecs(side)) * all(1.0 / fmax(side.dot(side), 1.0e-20)), all(1.0)), all(0.0))
+        let e = way.sub(vecs(side).times(t))
+        best = wide_min(best, e.dot(e))
+    }
+    pick(beside > all(0.0), best, up * up)
+}
+
+/// The shares of the corners in the place of a triangle that is nearest to a place `ap` from its first
+/// corner (Ericson, "Real-Time Collision Detection", 2005, section 5.1.5).
+@inline(always)
+fn nearest_share(ab: math.Vec3, ac: math.Vec3, ap: math.Vec3) -> (f32, f32, f32) {
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return (1.0, 0.0, 0.0) }
+    let bp = ap.sub(ab)
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp))
+    if d3 >= 0.0 && d4 <= d3 { return (0.0, 1.0, 0.0) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3)
+        return (1.0 - t, t, 0.0)
+    }
+    let cp = ap.sub(ac)
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp))
+    if d6 >= 0.0 && d5 <= d6 { return (0.0, 0.0, 1.0) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6)
+        return (1.0 - t, 0.0, t)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let t = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (0.0, 1.0 - t, t)
+    }
+    let s = 1.0 / (va + vb + vc)
+    (va * s, vb * s, vc * s)
+}
+
+/// Pushes probes and triangles apart that are closer than `thick`.
+fn part_close(mut close: [Close], probes: [Probe], faces: [[u32; 3]], mut dots: [Dot], old: [Dot], thick: f32, friction: f32) {
+    for at in 0..close.len() {
+        let c = close[at]
+        let f = faces[c.face.to_u64()]
+        let q = probes[c.probe.to_u64()]
+        let (g, i, j, k, l) = (q.a.to_u64(), q.b.to_u64(), f[0].to_u64(), f[1].to_u64(), f[2].to_u64())
+        let (p0, p1, a, b, e) = (dots[g], dots[i], dots[j], dots[k], dots[l])
+        let p = p0.pos().add(p1.pos()).scale(0.5)
+        let ab = b.pos().sub(a.pos())
+        let ae = e.pos().sub(a.pos())
+        let ap = p.sub(a.pos())
+        let n = ab.cross(ae)
+        let square = n.dot(n)
+        if square < 1.0e-20 { continue }
+        let one = 1.0 / std.f32.sqrt(square)
+        let high = ap.dot(n) * one
+        if c.side == 0.0 && fabs(high) >= thick { continue }
+        let (u, v, w) = nearest_share(ab, ae, ap)
+        let out = math.Vec3.Y
+        let gap: f32 = 0.0
+        if u > 0.0 && v > 0.0 && w > 0.0 {
+            if c.side == 0.0 {
+                // It came over the triangle just now, on the side where it was before.
+                let (o, r0, r1, r2) = (old[g].pos().add(old[i].pos()).scale(0.5), old[j].pos(), old[k].pos(), old[l].pos())
+                c.side = if o.sub(r0).dot(r1.sub(r0).cross(r2.sub(r0))) < 0.0 { -1.0 } else { 1.0 }
+                close[at].side = c.side
+            }
+            gap = c.side * high
+            out = n.scale(c.side * one)
+            // So deep on the wrong side it is lost. To pull it back would tear at the rest.
+            if gap < -2.0 * thick {
+                close[at].side = 0.0
+                continue
+            }
+        } else {
+            let away = ap.sub(ab.scale(v)).sub(ae.scale(w))
+            gap = size(away)
+            if gap > 1.3 * thick { close[at].side = 0.0 }
+            if gap < 1.0e-9 { continue }
+            out = away.scale(1.0 / gap)
+            // Beside the triangle and behind the side it was on, the way out leads around the corner.
+            if c.side != 0.0 && c.side * high < 0.0 { continue }
+        }
+        if gap >= thick { continue }
+        // Both halves of a point are the same point.
+        let share: f32 = if g == i { 1.0 } else { 0.5 }
+        let mine = if g == i { p0.w } else { 0.25 * (p0.w + p1.w) }
+        let whole = mine + u * u * a.w + v * v * b.w + w * w * e.w
+        if whole <= 0.0 { continue }
+        // What is deep comes out a part at a time, so that a pile of layers does not jump.
+        let push = (if gap < 0.0 { fmin(thick - gap, 0.5 * thick) } else { thick - gap }) / whole
+        let slid = p.sub(old[g].pos().add(old[i].pos()).scale(0.5)).sub(a.pos().sub(old[j].pos()).scale(u)).sub(b.pos().sub(old[k].pos()).scale(v)).sub(e.pos().sub(old[l].pos()).scale(w))
+        let along = plus(slid, out, -slid.dot(out))
+        let long = size(along)
+        let hold = if long > 1.0e-9 { -fmin(friction * push, long / whole) / long } else { 0.0 }
+        let way = plus(out.scale(push), along, hold)
+        dots[g] = dot_at(plus(p0.pos(), way, share * p0.w), p0.w)
+        if g != i { dots[i] = dot_at(plus(p1.pos(), way, share * p1.w), p1.w) }
+        dots[j] = dot_at(plus(a.pos(), way, -u * a.w), a.w)
+        dots[k] = dot_at(plus(b.pos(), way, -v * b.w), b.w)
+        dots[l] = dot_at(plus(e.pos(), way, -w * e.w), e.w)
+    }
+}
+
+/// How many sides of triangles go through another triangle of the same piece. 0 in a cloth that never went
+/// through itself. It looks at every pair, so it is for tests and tools.
+pub fn Piece.tangles(p: Piece) -> u64 { p.crossings().len() }
+
+/// The sides and the triangles that they go through.
+fn Piece.crossings(p: Piece) -> Vec<(u32, u32, u32)> {
+    let found: Vec<(u32, u32, u32)> = []
+    let sides: Vec<u64> = []
+    for f in p.faces { for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] { sides.push(std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64()) } }
+    sides.sort()
+    let last: u64 = 0xffff_ffff_ffff_ffff
+    for s in sides {
+        if s == last { continue }
+        last = s
+        let (i, j) = ((s >> 32).to_u32(), (s & 0xffff_ffff).to_u32())
+        let from = p.dots[i.to_u64()].pos()
+        let way = p.dots[j.to_u64()].pos().sub(from)
+        let low = from.min(from.add(way))
+        let high = from.max(from.add(way))
+        for k in 0..p.faces.len() {
+            let f = p.faces[k]
+            if f[0] == i || f[1] == i || f[2] == i || f[0] == j || f[1] == j || f[2] == j { continue }
+            let (a, b, c) = (p.dots[f[0].to_u64()].pos(), p.dots[f[1].to_u64()].pos(), p.dots[f[2].to_u64()].pos())
+            let (l, h) = (a.min(b).min(c), a.max(b).max(c))
+            if l.x > high.x || h.x < low.x || l.y > high.y || h.y < low.y || l.z > high.z || h.z < low.z { continue }
+            let (ab, ac) = (b.sub(a), c.sub(a))
+            let q = way.cross(ac)
+            let det = ab.dot(q)
+            // A side that lies in the plane of the triangle is beside it and not through it.
+            if fabs(det) < 0.001 * size(way) * size(ab) * size(ac) { continue }
+            let t = from.sub(a)
+            let u = t.dot(q) / det
+            let r = t.cross(ab)
+            let v = way.dot(r) / det
+            let at = ac.dot(r) / det
+            if u > 0.0 && v > 0.0 && u + v < 1.0 && at > 0.0 && at < 1.0 { found.push((i, j, k.to_u32())) }
+        }
+    }
+    found
+}

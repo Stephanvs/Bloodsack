@@ -1,0 +1,209 @@
+/// Soft things as a module of a game.
+///
+/// A game puts a `soft.Part` in its world beside its `sack.Store<sack.Transform3>`. An entity with a
+/// transform and a `soft.Sheet`, `soft.Rope`, `soft.Block` or `soft.Tyre` gets a piece, and one with a
+/// `soft.Obstacle` is something that pieces touch. Then the game calls `soft.step` in `fixed_update`:
+///
+/// `soft.step(mut w.soft, w.transform, mut cx)`
+namespace soft
+
+/// What pieces touch, on an entity with a `sack.Transform3`. It goes where the transform goes.
+@derive(sack.Component)
+pub struct Obstacle {
+    pub shape: Shape = Shape.Nothing
+    pub friction: f32 = 0.5
+    /// Kilograms, for a body in the game's own physics that pieces can push. Then `velocity` and `spin` must
+    /// be those of the body, and the body must get what is in `Part.kicks` before its physics steps.
+    pub mass: f32 = 0.0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+}
+
+/// One grip on a piece.
+pub struct Pin {
+    pub which: Where
+    /// The entity it is tied to, which needs a `soft.Obstacle`. `None` is the place where it is now.
+    pub to: Option<sack.Id> = Option.None
+}
+
+/// Where a piece is held. A game that lets go takes a pin out of the list or the component off the entity.
+@derive(sack.Component)
+pub struct Pins { pub list: Vec<Pin> = [] }
+
+/// An impulse that pieces gave an entity in the last step, for `kick_at` of its body.
+@derive(Copy)
+pub struct EntityKick { pub entity: sack.Id, pub impulse: math.Vec3, pub at: math.Vec3 }
+
+@derive(Copy)
+struct Made { entity: sack.Id, piece: PieceId, pins: u64 }
+@derive(Copy)
+struct Stands { entity: sack.Id, solid: SolidId, seen: u64 }
+
+/// Which entity has which piece and which solid.
+pub struct Owners {
+    priv made: Vec<Made> = []
+    priv stands: Vec<Stands> = []
+    priv step: u64 = 0
+}
+
+/// Everything this module stores: `pub soft: soft.Part = soft.Part {}`.
+@derive(sack.Part)
+pub struct Part {
+    pub sheet: sack.Store<Sheet> = sack.Store.new()
+    pub rope: sack.Store<Rope> = sack.Store.new()
+    pub block: sack.Store<Block> = sack.Store.new()
+    pub tyre: sack.Store<Tyre> = sack.Store.new()
+    pub obstacle: sack.Store<Obstacle> = sack.Store.new()
+    pub pins: sack.Store<Pins> = sack.Store.new()
+    /// Gravity, wind, and every call on pieces.
+    pub space: Space = Space {}
+    pub owners: Owners = Owners {}
+    pub kicks: Kicks = Kicks {}
+}
+
+/// What the entities with a mass felt in the last step, and the others. The next step replaces it.
+pub struct Kicks { pub list: Vec<EntityKick> = [] }
+
+impl sack.Dump for Space { fn dump(x: Space, mut out: str) { out.push("{\"pieces\":${x.len()},\"digest\":\"${x.digest()}\"}") } }
+impl sack.Dump for Owners { fn dump(x: Owners, mut out: str) { out.push("${x.made.len()}") } }
+impl sack.Dump for Kicks { fn dump(x: Kicks, mut out: str) { out.push("${x.list.len()}") } }
+
+impl sack.Dump for Shape {
+    fn dump(x: Shape, mut out: str) {
+        match x {
+            .Nothing => out.push("\"nothing\"")
+            .Ground => out.push("\"ground\"")
+            .Ball { radius } => out.push("{\"ball\":$radius}")
+            .Capsule { half, radius } => out.push("{\"capsule\":[$half,$radius]}")
+            .Cuboid { half } => out.push("{\"box\":[${half.x},${half.y},${half.z}]}")
+            .Hull(h) => out.push("{\"hull\":${h.planes.len()}}")
+            .Mesh(m) => out.push("{\"mesh\":${m.faces.len()}}")
+            .Field(f) => out.push("{\"field\":${f.heights.len()}}")
+        }
+    }
+}
+
+impl sack.Dump for Pin {
+    fn dump(x: Pin, mut out: str) { if x.to is .Some(e) { out.push("\"${e.label()}\"") } else { out.push("\"world\"") } }
+}
+
+/// The piece of an entity in `Part.space`. It exists after the first step that saw the entity.
+pub fn Part.piece_of(p: Part, e: sack.Id) -> Option<PieceId> { p.owners.piece_of(e) }
+
+/// The entity that a piece in `Part.space` belongs to.
+pub fn Part.entity_of(p: Part, piece: PieceId) -> Option<sack.Id> {
+    for m in p.owners.made { if m.piece == piece { return .Some(m.entity) } }
+    .None
+}
+
+/// What the module refused so far, one line each: the problems of the space, and entities that lack a
+/// component they need. Empty in a game without mistakes.
+pub fn Part.problems(p: Part) -> Vec<str> { p.space.problems() }
+
+/// Forgets the problems of the module and of its space.
+pub fn Part.clear_problems(mut p: Part) { p.space.clear_problems() }
+
+pub fn Owners.piece_of(o: Owners, e: sack.Id) -> Option<PieceId> {
+    for m in o.made { if m.entity == e { return .Some(m.piece) } }
+    .None
+}
+
+/// Where every point of an entity's piece is, for drawing. Empty before its first step.
+pub fn Part.points(p: Part, e: sack.Id) -> Vec<math.Vec3> { if p.piece_of(e) is .Some(id) { p.space.points(id) } else { [] } }
+
+/// Runs this module's system. A game calls it once from `fixed_update`. With bodies of its own physics it
+/// calls it before that physics, and gives the bodies what is in `Part.kicks` in between.
+pub fn step(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    let seconds = cx.time.dt
+    step_for(mut p, transform, mut cx, seconds)
+}
+
+/// `step` with seconds of the game's own: half of `cx.time.dt` for slow motion, 0 to hold the picture.
+pub fn step_for(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
+    Unbound_for_simulate(mut cx.run, mut p.space, mut p.owners, mut p.kicks, p.sheet, p.rope, p.block, p.tyre, p.obstacle, p.pins, transform, seconds)
+}
+
+/// Makes what is new, moves everything on by a step, and takes out what is gone.
+@derive(sack.Unbound)
+pub fn simulate(
+    mut space: Space, mut owners: Owners, mut kicks: Kicks, sheet: sack.Store<Sheet>, rope: sack.Store<Rope>, block: sack.Store<Block>, tyre: sack.Store<Tyre>
+    obstacle: sack.Store<Obstacle>, pins: sack.Store<Pins>, transform: sack.Store<sack.Transform3>, seconds: f32,
+) {
+    owners.step += 1
+    let now = owners.step
+    // Solids first, so that a new piece can be tied to one.
+    sack.read(obstacle) { e, o =>
+        let .Some(t) = transform.get(e) else {
+            space.note("entity ${e.label()} has a `soft.Obstacle` and no `sack.Transform3`, so nothing can touch it. Give it a transform too.")
+            return
+        }
+        let at = owners.stand_of(e)
+        if at == owners.stands.len() {
+            let solid = space.solid(Solid { shape: o.shape.clone(), mass: o.mass, friction: o.friction, tag: at }, Pose.at(t.pos, t.rotation))
+            owners.stands.push(Stands { entity: e, solid, seen: now })
+        }
+        let id = owners.stands[at].solid
+        owners.stands[at].seen = now
+        if o.mass > 0.0 { space.follow_body(id, Pose.at(t.pos, t.rotation), o.velocity, o.spin) } else if seconds > 0.0 { space.drive_to(id, Pose.at(t.pos, t.rotation), seconds) }
+    }
+    // What is no obstacle any more goes before the pins look for it.
+    for s in owners.stands { if s.seen != now && space.row_of(s.solid).is_some() { space.remove_solid(s.solid) } }
+    owners.stands = [s for s in owners.stands if s.seen == now]
+    sack.read(sheet) { e, x => if owners.is_new(e) { owners.make(mut space, transform, e, "soft.Sheet") { at => Piece.sheet(x, at) } } }
+    sack.read(rope) { e, x => if owners.is_new(e) { owners.made.push(Made { entity: e, piece: space.rope(x), pins: 0 }) } }
+    sack.read(block) { e, x => if owners.is_new(e) { owners.make(mut space, transform, e, "soft.Block") { at => Piece.block(x, at) } } }
+    sack.read(tyre) { e, x => if owners.is_new(e) { owners.make(mut space, transform, e, "soft.Tyre") { at => Piece.tyre(x, at) } } }
+    for i in 0..owners.made.len() {
+        let e = owners.made[i].entity
+        let piece = owners.made[i].piece
+        if !(sheet.has(e) || rope.has(e) || block.has(e) || tyre.has(e)) {
+            if space.has(piece) { space.remove(piece) }
+            continue
+        }
+        tie(mut space, mut owners, i, pins)
+    }
+    owners.made = [m for m in owners.made if space.has(m.piece) || sheet.has(m.entity) || rope.has(m.entity) || block.has(m.entity) || tyre.has(m.entity)]
+    space.step(seconds)
+    kicks.list.clear()
+    for k in space.kicks() { for s in owners.stands { if s.solid == k.solid { kicks.list.push(EntityKick { entity: s.entity, impulse: k.impulse, at: k.at }) } } }
+}
+
+fn Owners.is_new(o: Owners, e: sack.Id) -> bool { o.piece_of(e).is_none() }
+
+/// The place of an entity in `stands`, or their number when it is not there.
+fn Owners.stand_of(o: Owners, e: sack.Id) -> u64 {
+    for i in 0..o.stands.len() { if o.stands[i].entity == e { return i } }
+    o.stands.len()
+}
+
+fn Owners.make(mut o: Owners, mut space: Space, transform: sack.Store<sack.Transform3>, e: sack.Id, name: str, build: Pose -> Piece) {
+    let .Some(t) = transform.get(e) else {
+        space.note("entity ${e.label()} has a `$name` and no `sack.Transform3`, so it is nowhere. Give it a transform too.")
+        return
+    }
+    o.made.push(Made { entity: e, piece: space.add(build(Pose { pos: t.pos, rotation: t.rotation })), pins: 0 })
+}
+
+/// Ties a piece where its pins say. It looks again when their number changes.
+fn tie(mut space: Space, mut owners: Owners, i: u64, pins: sack.Store<Pins>) {
+    let e = owners.made[i].entity
+    let count: u64 = 0
+    if pins.get(e) is .Some(p) { count = p.list.len() }
+    if count == owners.made[i].pins || !space.has(owners.made[i].piece) { return }
+    let piece = owners.made[i].piece
+    if owners.made[i].pins > 0 { let _ = space.let_go(piece, .All) }
+    owners.made[i].pins = count
+    let .Some(p) = pins.get(e) else { return }
+    for pin in p.list {
+        let .Some(to) = pin.to else {
+            let _ = space.hold(piece, pin.which)
+            continue
+        }
+        let at = owners.stand_of(to)
+        if at == owners.stands.len() {
+            space.note("entity ${e.label()} is pinned to ${to.label()}, which has no `soft.Obstacle`. Give it one. `soft.Obstacle {}` without a shape is a plain hook.")
+            continue
+        }
+        let _ = space.hold_to(piece, pin.which, owners.stands[at].solid)
+    }
+}

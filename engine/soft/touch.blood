@@ -1,0 +1,225 @@
+// Kernel: contact of points with a solid, eight points at once.
+// Reference: Shape.gap, tested in shapes_tests.blood
+/// Contact: what a solid does to the points of a piece, and what they do to it.
+namespace soft
+
+/// A solid while a step runs. Places are where it is at the end of this small step and of the one before.
+struct Mover {
+    now: Pose = Pose {}
+    was: Pose = Pose {}
+    /// How fast a body came into the step.
+    first_speed: math.Vec3 = math.Vec3.ZERO
+    first_spin: math.Vec3 = math.Vec3.ZERO
+    /// How far it moved in the step and how fast it goes.
+    shift: math.Vec3 = math.Vec3.ZERO
+    turned: math.Quat = math.Quat.IDENTITY
+    speed: math.Vec3 = math.Vec3.ZERO
+    spin: math.Vec3 = math.Vec3.ZERO
+    inv_mass: f32 = 0.0
+    inv_inertia: f32 = 0.0
+}
+
+/// What the pieces gave a solid: newton seconds, and newton metre seconds about its place.
+@derive(Copy)
+struct Feel {
+    push: math.Vec3 = math.Vec3.ZERO
+    twist: math.Vec3 = math.Vec3.ZERO
+    /// How many points touch it now, and did in the small step before.
+    count: f32 = 0.0
+    before: f32 = 0.0
+}
+
+/// How a piece meets one solid.
+@derive(Copy)
+struct Meet {
+    radius: f32
+    friction: f32
+    /// What the solid weighs to each of the points that touch it, as one over a mass.
+    crowd: f32
+    /// The most a contact may push out in a small step without that becoming speed.
+    pop: f32
+}
+
+/// Three rows that turn eight vectors.
+@derive(Copy)
+struct Turn { x: math.Vec3, y: math.Vec3, z: math.Vec3 }
+
+fn turn_of(q: math.Quat) -> Turn { Turn { x: turn(q, math.Vec3.X), y: turn(q, math.Vec3.Y), z: turn(q, math.Vec3.Z) } }
+
+@inline(always)
+fn Turn.out(t: Turn, v: Vecs) -> Vecs {
+    Vecs {
+        x: v.x * all(t.x.x) + v.y * all(t.y.x) + v.z * all(t.z.x), y: v.x * all(t.x.y) + v.y * all(t.y.y) + v.z * all(t.z.y)
+        z: v.x * all(t.x.z) + v.y * all(t.y.z) + v.z * all(t.z.z)
+    }
+}
+@inline(always)
+fn Turn.back(t: Turn, v: Vecs) -> Vecs {
+    Vecs {
+        x: v.x * all(t.x.x) + v.y * all(t.x.y) + v.z * all(t.x.z), y: v.x * all(t.y.x) + v.y * all(t.y.y) + v.z * all(t.y.z)
+        z: v.x * all(t.z.x) + v.y * all(t.z.y) + v.z * all(t.z.z)
+    }
+}
+
+@inline(always)
+fn fetch_row(m: [Dot], at: u64) -> Dots {
+    let k = at.to_u32()
+    fetch(m, [k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7])
+}
+@inline(always)
+fn store_row(mut m: [Dot], at: u64, p: Vecs) {
+    let k = at.to_u32()
+    store(mut m, [k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7], p)
+}
+
+/// Moves eight points out of a solid by `radius - gap` along `n`, holds them back by friction, and adds up
+/// what the solid feels. `carried` is how far the surface under each point went.
+@inline(always)
+fn resolve(mut dots: [Dot], mut old: [Dot], at: u64, d: Dots, gap: simd<f32, 8>, n: Vecs, carried: Vecs, how: Meet, pos: math.Vec3, mut feel: Feel) {
+    let zero = all(0.0)
+    let deep = all(how.radius) - gap
+    let hit = (deep > zero) & (d.w > zero)
+    if !any_of(hit) { return }
+    // A light solid gives way too. Each point gets its part of the solid's weight.
+    let share = d.w / wide_max(d.w + all(how.crowd), all(1.0e-20))
+    let push = pick(hit, deep * share, zero)
+    let moved = d.p.add(n.times(push))
+    let from = fetch_row(old, at)
+    let way = moved.sub(from.p).sub(carried)
+    let out = way.dot(n)
+    let along = way.sub(n.times(out))
+    let l = root(along.dot(along) + all(1.0e-20))
+    let slip = pick(hit, wide_min(all(how.friction) * push / l, share), zero)
+    let done = moved.sub(along.times(slip))
+    store_row(mut dots, at, done)
+    // What was deep inside from the start comes out without being shot out.
+    let over = pick(hit, wide_max(out - all(how.pop), zero), zero)
+    if any_of(over > zero) { store_row(mut old, at, from.p.add(n.times(over))) }
+    let mass = pick(hit, all(1.0) / wide_max(d.w, all(1.0e-20)), zero)
+    let gave = d.p.sub(done).times(mass)
+    let arm = done.sub(vecs(pos))
+    let twist = arm.cross(gave)
+    feel.push = feel.push.add(v3(total(gave.x), total(gave.y), total(gave.z)))
+    feel.twist = feel.twist.add(v3(total(twist.x), total(twist.y), total(twist.z)))
+    feel.count += total(pick(hit, all(1.0), zero))
+}
+
+@inline(always)
+fn total(x: simd<f32, 8>) -> f32 {
+    let l = lanes(x)
+    ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
+}
+
+/// Contact of all points with one solid. Places are measured from the piece's `home`.
+fn touch_solid(mut dots: [Dot], mut old: [Dot], shape: Shape, now: Pose, was: Pose, how: Meet, mut feel: Feel) {
+    let to = turn_of(now.rotation)
+    let from = turn_of(was.rotation)
+    let still = now == was
+    let reach = shape.reach() + how.radius
+    let far = reach * reach
+    let at: u64 = 0
+    while at < dots.len() {
+        let d = fetch_row(dots, at)
+        let rel = d.p.sub(vecs(now.pos))
+        if reach < 1.0e18 && !any_of(rel.dot(rel) < all(far)) {
+            at += 8
+            continue
+        }
+        let p = to.back(rel)
+        let (gap, n) = match shape {
+            .Field(f) => field_gap(f, p)
+            _ => wide_gap(shape, p)
+        }
+        if any_of(gap < all(how.radius)) {
+            let carried = if still { vecs(math.Vec3.ZERO) } else { rel.sub(from.out(p)).add(vecs(now.pos.sub(was.pos))) }
+            resolve(mut dots, mut old, at, d, gap, to.out(n), carried, how, now.pos, mut feel)
+        }
+        at += 8
+    }
+}
+
+fn field_gap(f: Field, p: Vecs) -> (simd<f32, 8>, Vecs) {
+    let (x, y, z) = (lanes(p.x), lanes(p.y), lanes(p.z))
+    let gap: [f32; 8] = [std.f32.MAX; 8]
+    let nx: [f32; 8] = [0.0; 8]
+    let ny: [f32; 8] = [1.0; 8]
+    let nz: [f32; 8] = [0.0; 8]
+    for i in 0..8 { if f.above(v3(x[i], y[i], z[i])) is .Some(g) {
+        gap[i] = g.0
+        nx[i] = g.1.x
+        ny[i] = g.1.y
+        nz[i] = g.1.z
+    } }
+    (eight(gap), Vecs { x: eight(nx), y: eight(ny), z: eight(nz) })
+}
+
+/// A row of eight points and a triangle of a mesh that is near enough to matter in this step.
+@derive(Copy)
+struct Pair { row: u32, face: u32 }
+
+/// Finds the triangles near each row of eight points, from where the points are now and how far they may go.
+fn near_faces(dots: [Dot], m: Mesh, now: Pose, reach: f32, mut out: Vec<Pair>) {
+    out.clear()
+    let to = turn_of(now.rotation)
+    let list: Vec<u32> = []
+    let at: u64 = 0
+    while at < dots.len() {
+        let d = fetch_row(dots, at)
+        let p = to.back(d.p.sub(vecs(now.pos)))
+        let (x, y, z, w) = (lanes(p.x), lanes(p.y), lanes(p.z), lanes(d.w))
+        let low = math.Vec3.splat(std.f32.MAX)
+        let high = math.Vec3.splat(-std.f32.MAX)
+        for i in 0..8 { if w[i] > 0.0 {
+            low = low.min(v3(x[i], y[i], z[i]))
+            high = high.max(v3(x[i], y[i], z[i]))
+        } }
+        if low.x <= high.x {
+            m.near(low.lerp(high, 0.5), 0.5 * size(high.sub(low)) + reach, mut list)
+            for f in list { out.push(Pair { row: at.to_u32(), face: f }) }
+        }
+        at += 8
+    }
+}
+
+/// Contact with the triangles of a mesh. A triangle is solid behind its face to a depth of `deep`.
+fn touch_mesh(mut dots: [Dot], mut old: [Dot], m: Mesh, pairs: Vec<Pair>, now: Pose, was: Pose, deep: f32, how: Meet, mut feel: Feel) {
+    let to = turn_of(now.rotation)
+    let from = turn_of(was.rotation)
+    let still = now == was
+    let zero = all(0.0)
+    for pair in pairs {
+        let at = pair.row.to_u64()
+        let f = m.faces[pair.face.to_u64()]
+        let d = fetch_row(dots, at)
+        let rel = d.p.sub(vecs(now.pos))
+        let p = to.back(rel)
+        let above = p.sub(vecs(f.a)).dot(vecs(f.n))
+        if !any_of((above < all(how.radius)) & (above > all(-deep))) { continue }
+        // The nearest place on the sides, for the points beside the triangle.
+        let best = all(std.f32.MAX)
+        let near = p
+        let beside = zero
+        for (a, b, open) in [(f.a, f.b, f.open[0]), (f.b, f.c, f.open[1]), (f.c, f.a, f.open[2])] {
+            let side = b.sub(a)
+            let way = p.sub(vecs(a))
+            let out = way.dot(vecs(f.n.cross(side))) < zero
+            beside = pick(out, all(1.0), beside)
+            if !open { continue }
+            let t = wide_max(wide_min(way.dot(vecs(side)) / all(side.dot(side)), all(1.0)), zero)
+            let q = vecs(a).add(vecs(side).times(t))
+            let e = p.sub(q)
+            let l = e.dot(e)
+            let less = l < best
+            best = pick(less, l, best)
+            near = Vecs { x: pick(less, q.x, near.x), y: pick(less, q.y, near.y), z: pick(less, q.z, near.z) }
+        }
+        let next = beside > zero
+        let l = root(wide_max(best, all(1.0e-20)))
+        let e = p.sub(near).times(all(1.0) / l)
+        let gap = pick(next, pick(above < zero, all(std.f32.MAX), l), pick(above > all(-deep), above, all(std.f32.MAX)))
+        if !any_of(gap < all(how.radius)) { continue }
+        let n = Vecs { x: pick(next, e.x, all(f.n.x)), y: pick(next, e.y, all(f.n.y)), z: pick(next, e.z, all(f.n.z)) }
+        let carried = if still { vecs(math.Vec3.ZERO) } else { rel.sub(from.out(p)).add(vecs(now.pos.sub(was.pos))) }
+        resolve(mut dots, mut old, at, d, gap, to.out(n), carried, how, now.pos, mut feel)
+    }
+}

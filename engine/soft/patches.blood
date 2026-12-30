@@ -1,0 +1,172 @@
+/// Which parts of a cloth can touch at all.
+///
+/// The faces are grouped into patches. A patch, or two that lie side by side, cannot touch itself while all
+/// its normals point roughly one way (Volino and Magnenat-Thalmann, "Efficient Self-Collision Detection on
+/// Smoothly Discretized Surface Animations", 1994). Two patches apart cannot touch while the boxes around
+/// them do not meet. What is left is where the search looks.
+namespace soft
+
+/// Faces in a patch, at most.
+const PATCH: u64 = 96
+/// The half angle in radians that the normals of a smooth patch stay within.
+const SMOOTH: f32 = 1.2
+
+/// One patch as it is now.
+@derive(Copy)
+struct Patch {
+    from: u32
+    count: u32
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+    way: math.Vec3 = math.Vec3.ZERO
+    /// How far its normals turn away from `way`, in radians.
+    turn: f32 = 0.0
+}
+
+/// Two patches, or one twice, and where they may touch.
+@derive(Copy)
+struct Meeting { a: u32, b: u32, low: math.Vec3, high: math.Vec3 }
+
+struct Patches {
+    priv list: Vec<Patch> = []
+    /// Faces, patch after patch.
+    priv faces: Vec<u32> = []
+    /// For each two patches, whether they share a point, and for each patch the ones that do.
+    priv beside: Vec<bool> = []
+    priv around: Vec<Vec<u32>> = []
+    /// The patch of each face, and one patch of each point.
+    priv of_face: Vec<u32> = []
+    priv of_point: Vec<u32> = []
+    /// Two patches that may touch in this step, and the box in which they may.
+    priv open: Vec<Meeting> = []
+}
+
+/// Squares along the side of a patch of a sheet.
+const TILE: u64 = 8
+
+/// Groups the faces: a sheet into tiles, anything else from face to face over shared points.
+fn grow_patches(points: u64, faces: [[u32; 3]], squares: u64, across: u64) -> Patches {
+    let p = Patches {}
+    let start = [0u32 for _ in 0..points + 1]
+    for f in faces { for i in f { start[i.to_u64() + 1] += 1 } }
+    for i in 0..points { start[i + 1] += start[i] }
+    let fill = start.clone()
+    let at_point = [0u32 for _ in 0..3 * faces.len()]
+    for k in 0..faces.len() { for i in faces[k] {
+        at_point[fill[i.to_u64()].to_u64()] = k.to_u32()
+        fill[i.to_u64()] += 1
+    } }
+    let owner = [NONE for _ in faces]
+    if squares > 0 {
+        let down = (squares + across - 1) / across
+        for top in 0..(down + TILE - 1) / TILE { for left in 0..(across + TILE - 1) / TILE {
+            let from = p.faces.len()
+            for r in top * TILE..std.num.min((top + 1) * TILE, down) { for c in left * TILE..std.num.min((left + 1) * TILE, across) {
+                let q = r * across + c
+                if q >= squares { continue }
+                for f in [2 * q, 2 * q + 1] {
+                    owner[f] = p.list.len().to_u32()
+                    p.faces.push(f.to_u32())
+                }
+            } }
+            if p.faces.len() > from { p.list.push(Patch { from: from.to_u32(), count: (p.faces.len() - from).to_u32() }) }
+        } }
+    }
+    for seed in 0..faces.len() {
+        if owner[seed] != NONE { continue }
+        let id = p.list.len().to_u32()
+        let from = p.faces.len()
+        p.faces.push(seed.to_u32())
+        owner[seed] = id
+        let k = from
+        while k < p.faces.len() && p.faces.len() - from < PATCH {
+            for i in faces[p.faces[k].to_u64()] { for e in start[i.to_u64()]..start[i.to_u64() + 1] {
+                let g = at_point[e.to_u64()]
+                if owner[g.to_u64()] != NONE || p.faces.len() - from >= PATCH { continue }
+                owner[g.to_u64()] = id
+                p.faces.push(g)
+            } }
+            k += 1
+        }
+        p.list.push(Patch { from: from.to_u32(), count: (p.faces.len() - from).to_u32() })
+    }
+    let n = p.list.len()
+    p.beside = [false for _ in 0..n * n]
+    for i in 0..points { for e in start[i]..start[i + 1] { for g in start[i]..start[i + 1] {
+        p.beside[owner[at_point[e.to_u64()].to_u64()].to_u64() * n + owner[at_point[g.to_u64()].to_u64()].to_u64()] = true
+    } } }
+    for i in 0..n { p.around.push([j.to_u32() for j in 0..n if j != i && p.beside[i * n + j]]) }
+    p.of_point = [if start[i] < start[i + 1] { owner[at_point[start[i].to_u64()].to_u64()] } else { 0 } for i in 0..points]
+    p.of_face = move owner
+    p
+}
+
+/// Finds the patches that may touch within the step.
+fn Patches.wake(mut p: Patches, dots: [Dot], speed: [math.Vec3], faces: [[u32; 3]], reach: f32, dt: f32) {
+    p.open.clear()
+    let n = p.list.len()
+    for i in 0..n { p.list[i] = measure_patch(p.list[i], p.faces, dots, speed, faces, reach, dt) }
+    for i in 0..n {
+        let a = p.list[i]
+        if a.turn > SMOOTH { p.open.push(Meeting { a: i.to_u32(), b: i.to_u32(), low: a.low, high: a.high }) }
+        for j in i + 1..n {
+            let b = p.list[j]
+            if a.low.x > b.high.x || b.low.x > a.high.x || a.low.y > b.high.y || b.low.y > a.high.y || a.low.z > b.high.z || b.low.z > a.high.z { continue }
+            if p.beside[i * n + j] {
+                if smooth_with(a, b, a) { continue }
+            } else {
+                // Two that lie flat beside a third one are one smooth stretch of cloth with it.
+                let flat = false
+                for k in p.around[i] { if p.beside[k.to_u64() * n + j] && smooth_with(a, b, p.list[k.to_u64()]) { flat = true } }
+                if flat { continue }
+            }
+            p.open.push(Meeting { a: i.to_u32(), b: j.to_u32(), low: a.low.max(b.low), high: a.high.min(b.high) })
+        }
+    }
+}
+
+/// The box around a face on its way through the step.
+@inline
+fn swept(dots: [Dot], speed: [math.Vec3], f: [u32; 3], dt: f32) -> (math.Vec3, math.Vec3) {
+    let low = math.Vec3.splat(std.f32.MAX)
+    let high = math.Vec3.splat(-std.f32.MAX)
+    for i in f {
+        let at = dots[i.to_u64()].pos()
+        let to = plus(at, speed[i.to_u64()], dt)
+        low = low.min(at.min(to))
+        high = high.max(at.max(to))
+    }
+    (low, high)
+}
+
+/// Whether the normals of three patches lie within one cone.
+fn smooth_with(a: Patch, b: Patch, c: Patch) -> bool {
+    let way = unit_or(a.way.add(b.way).add(c.way), a.way)
+    for x in [a, b, c] { if std.f32.acos(fmin(fmax(x.way.dot(way), -1.0), 1.0)) + x.turn > SMOOTH { return false } }
+    true
+}
+
+fn measure_patch(was: Patch, list: [u32], dots: [Dot], speed: [math.Vec3], faces: [[u32; 3]], reach: f32, dt: f32) -> Patch {
+    let low = math.Vec3.splat(std.f32.MAX)
+    let high = math.Vec3.splat(-std.f32.MAX)
+    let sum = math.Vec3.ZERO
+    let (first, last) = (was.from.to_u64(), (was.from + was.count).to_u64())
+    for k in first..last {
+        let f = faces[list[k].to_u64()]
+        let (a, b, c) = (dots[f[0].to_u64()].pos(), dots[f[1].to_u64()].pos(), dots[f[2].to_u64()].pos())
+        sum = sum.add(b.sub(a).cross(c.sub(a)))
+        let (l, h) = swept(dots, speed, f, dt)
+        low = low.min(l)
+        high = high.max(h)
+    }
+    let way = unit_or(sum, math.Vec3.Y)
+    let least: f32 = 1.0
+    for k in first..last {
+        let f = faces[list[k].to_u64()]
+        let (a, b, c) = (dots[f[0].to_u64()].pos(), dots[f[1].to_u64()].pos(), dots[f[2].to_u64()].pos())
+        let n = b.sub(a).cross(c.sub(a))
+        least = fmin(least, n.dot(way) / fmax(size(n), 1.0e-20))
+    }
+    let r = math.Vec3.splat(0.5 * reach)
+    Patch { low: low.sub(r), high: high.add(r), way, turn: std.f32.acos(fmin(fmax(least, -1.0), 1.0)), ..was }
+}

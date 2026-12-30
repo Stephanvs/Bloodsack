@@ -1,0 +1,354 @@
+/// A step: small steps for all pieces and solids together, so that a load on a rope is felt at once.
+namespace soft
+
+/// Kilograms in a cubic metre of air.
+const AIR: f32 = 1.2
+
+/// Moves everything on by `dt` seconds.
+pub fn Space.step(mut s: Space, dt: f32) {
+    s.gave.clear()
+    s.tore = 0
+    if dt == 0.0 { return }
+    if !(dt > 0.0) || dt > 0.25 {
+        s.note("`step` did nothing: $dt is not a time it can take. A step is in seconds, above 0 and at most 0.25, such as 1.0 / 60.0.")
+        return
+    }
+    let n = std.num.max(s.config.substeps, 1)
+    let h = dt / n.to_f32()
+    let fresh = [Feel {} for _ in s.rows]
+    s.feels = move fresh
+    s.movers = [Mover { inv_mass: if r.live && r.body && r.solid.mass > 0.0 { 1.0 / r.solid.mass } else { 0.0 }, now: r.from, was: r.from, first_speed: r.velocity, first_spin: r.spin, speed: r.velocity, spin: r.spin } for r in s.rows]
+    for i in 0..s.rows.len() {
+        let reach = s.rows[i].solid.shape.reach()
+        // As a ball that fills the shape. A handle without a shape turns like a ball of half a metre.
+        let r = if reach > 0.0 && reach < 1000.0 { 0.75 * reach } else { 0.5 }
+        s.movers[i].inv_inertia = s.movers[i].inv_mass / (0.4 * r * r)
+    }
+    for i in 0..s.slots.len() { if s.slots[i].live {
+        s.slots[i].piece.ready(h)
+        s.slots[i].piece.look_ahead(dt)
+        let p = s.slots[i].piece.nature
+        if p.pressure > 0.0 && p.pressure * h * h / p.weight > 0.25 * s.slots[i].piece.work.side {
+            s.note("p${i}v${s.slots[i].gen} holds less than its pressure of ${p.pressure}: in one small step it would throw the skin further than a triangle is wide. Raise `config.substeps`, or the skin's `weight`.")
+        }
+    } }
+    let pairs: Vec<Vec<Pair>> = [[] for _ in 0..s.slots.len() * s.rows.len()]
+    for i in 0..s.slots.len() {
+        if !s.slots[i].live { continue }
+        let fast: f32 = 0.0
+        for v in s.slots[i].piece.speed { fast = fmax(fast, v.dot(v)) }
+        for k in 0..s.rows.len() {
+            if !s.rows[k].live { continue }
+            if s.rows[k].solid.shape is .Mesh(m) {
+                let moved = s.rows[k].to.pos.distance(s.rows[k].from.pos) + dt * size(s.rows[k].velocity)
+                let reach = 0.5 * s.slots[i].piece.nature.thickness + 1.5 * dt * std.f32.sqrt(fast) + 2.0 * moved + 0.02
+                let at = Pose { pos: s.rows[k].from.pos.sub(s.slots[i].piece.home), rotation: s.rows[k].from.rotation }
+                near_faces(s.slots[i].piece.dots, m, at, reach, mut pairs[i * s.rows.len() + k])
+            }
+        }
+    }
+    for small in 0..n {
+        let t = (small + 1).to_f32() / n.to_f32()
+        for i in 0..s.rows.len() { if s.rows[i].live {
+            // It may have longer than this step to get there, or less.
+            let share = if s.rows[i].left > 0.0 { fmin(t * dt / s.rows[i].left, 1.0) } else { 1.0 }
+            s.movers[i].advance(s.rows[i].from, s.rows[i].to, share, h)
+        } }
+        s.clock += h
+        for i in 0..s.slots.len() {
+            if !s.slots[i].live { continue }
+            let p = std.mem.replace(mut s.slots[i].piece, Piece {})
+            if small == 0 { p.blow(s.wind, s.gusts, s.clock, dt) }
+            p.tick(s.gravity, h, 1.0 / n.to_f32())
+            p.swell(h)
+            p.go(h)
+            p.follow(s.movers)
+            p.solve(h)
+            p.look_again(h, dt - small.to_f32() * h)
+            if !p.work.nearby.close.is_empty() { part_close(mut p.work.nearby.close, p.work.nearby.probes, p.faces, mut p.dots, p.work.old, p.work.self_thick, p.nature.friction) }
+            for k in 0..s.rows.len() {
+                if !s.rows[k].live || s.rows[k].solid.shape is .Nothing { continue }
+                p.touch(s.rows[k].solid, s.movers[k], pairs[i * s.rows.len() + k], h, mut s.feels[k])
+            }
+            p.settle_speed(s.movers, s.gravity, h, mut s.feels)
+            s.slots[i].piece = move p
+        }
+        for i in 0..s.rows.len() { s.movers[i].recoil(mut s.feels[i], h) }
+    }
+    for i in 0..s.slots.len() { if s.slots[i].live {
+        s.slots[i].piece.rest()
+        s.tore += s.slots[i].piece.tear()
+    } }
+    for i in 0..s.rows.len() {
+        if !s.rows[i].live { continue }
+        // A kick on a body lands where the game still has it, and not where it will be.
+        let at = if s.rows[i].body { s.rows[i].from.pos } else { s.movers[i].now.pos }
+        s.rows[i].from = s.movers[i].now
+        // A thousandth of the step is rounding, and not time that is left.
+        if s.rows[i].body || s.rows[i].left <= 1.001 * dt {
+            s.rows[i].to = s.movers[i].now
+            s.rows[i].left = 0.0
+        } else { s.rows[i].left -= dt }
+        s.rows[i].velocity = s.movers[i].speed
+        s.rows[i].spin = s.movers[i].spin
+        let f = s.feels[i]
+        if f.push == math.Vec3.ZERO && f.twist == math.Vec3.ZERO { continue }
+        kicks_of(SolidId { index: i.to_u32(), gen: s.rows[i].gen, mark: s.rows[i].mark }, s.rows[i].solid.tag, f.push, f.twist, at, mut s.gave)
+    }
+}
+
+/// Moves a solid to where it is after a share `t` of the step, or a body on by its speed.
+fn Mover.advance(mut m: Mover, from: Pose, to: Pose, t: f32, h: f32) {
+    m.was = m.now
+    let near = if from.rotation.dot(to.rotation) < 0.0 { to.rotation.neg() } else { to.rotation }
+    let path = Pose { pos: from.pos.lerp(to.pos, t), rotation: if from.rotation == to.rotation { to.rotation } else { from.rotation.nlerp(near, t) } }
+    if m.inv_mass > 0.0 {
+        m.shift = plus(m.shift, m.speed, h)
+        if m.spin != math.Vec3.ZERO { m.turned = m.turned.integrate(m.spin, h).normalize_or_identity() }
+        path = Pose { pos: path.pos.add(m.shift), rotation: m.turned.mul(path.rotation) }
+    }
+    m.now = path
+}
+
+/// Turns what the pieces gave in this small step into speed, and remembers how many points touched.
+fn Mover.recoil(mut m: Mover, mut f: Feel, h: f32) {
+    f.before = f.count
+    f.count = 0.0
+    if m.inv_mass == 0.0 { return }
+    // `Feel` adds up over the step, so only what is new counts.
+    m.speed = plus(m.first_speed, f.push, m.inv_mass)
+    m.spin = plus(m.first_spin, f.twist, m.inv_inertia)
+}
+
+// What a piece does in a small step.
+
+/// Gets the packs and the memory ready, and adds the point that stands for no point.
+fn Piece.ready(mut p: Piece, h: f32) {
+    if p.stale {
+        p.sort_cells()
+        p.work.self_thick = p.self_thickness()
+        p.work.side = std.f32.MAX
+        for t in p.tris { p.work.side = fmin(p.work.side, std.f32.sqrt(2.0 * t.area)) }
+        p.work.nearby = Nearby {}
+        if p.nature.against_self {
+            p.work.nearby.probes = p.find_probes()
+            p.work.nearby.across = p.find_across()
+            p.work.nearby.patches = grow_patches(p.dots.len(), p.faces, p.squares.len(), std.num.max(p.across, 2).to_u64() - 1)
+            p.work.nearby.place_probes(p.faces)
+        }
+    }
+    if p.regrip { p.grip() }
+    let n = p.dots.len()
+    let middle = p.dots[n / 2].pos()
+    if size(middle) > 16.0 { p.rebase(middle) }
+    // Rows of eight, with at least one empty place at the end.
+    let whole = n + 8 - n % 8
+    while p.dots.len() < whole { p.dots.push(Dot {}) }
+    p.work.old = p.dots.clone()
+    p.work.tight = [0.0 for _ in 0..whole]
+    if p.work.tense.len() != whole { p.work.tense = [0.0 for _ in 0..whole] }
+    p.work.felt = [math.Vec3.ZERO for _ in 0..whole]
+    let most: u64 = 1
+    for r in p.packs.runs { most = std.num.max(most, r.count.to_u64()) }
+    if p.work.lane.len() < most { p.work.lane = [Lane {} for _ in 0..most] }
+    if p.work.pulls.len() != p.packs.nodes.len() { p.work.pulls = [[0.0; 8] for _ in p.packs.nodes] }
+    if !p.packs.folds.is_empty() && p.work.factored != h {
+        for r in p.packs.runs { factor_folds(r, p.packs.nodes, mut p.packs.folds, p.dots, 1.0 / (h * h)) }
+        p.work.factored = h
+    }
+}
+
+/// Takes the empty points out again.
+fn Piece.rest(mut p: Piece) { p.dots.truncate(p.speed.len()) }
+
+/// Gravity and drag.
+fn Piece.tick(mut p: Piece, gravity: math.Vec3, h: f32, share: f32) {
+    let keep = 1.0 / (1.0 + h * p.nature.drag)
+    if !p.work.gave.is_empty() { give_all(mut p.speed, p.work.gave, share) }
+    pull_all(mut p.speed, p.dots, gravity.scale(h), keep)
+}
+
+fn give_all(mut v: [math.Vec3], gave: [math.Vec3], share: f32) { for i in 0..v.len() { v[i] = plus(v[i], gave[i], share) } }
+
+fn pull_all(mut v: [math.Vec3], dots: [Dot], g: math.Vec3, keep: f32) {
+    for i in 0..v.len() { if dots[i].w > 0.0 { v[i] = v3((v[i].x + g.x) * keep, (v[i].y + g.y) * keep, (v[i].z + g.z) * keep) } }
+}
+
+/// What the wind gives every point in this step, as speed. The small steps share it out. It pushes along the triangle's normal with the square of the
+/// speed at which the air comes at it, and never turns that speed around.
+fn Piece.blow(mut p: Piece, wind: math.Vec3, gusts: f32, clock: f32, h: f32) {
+    p.work.gave.clear()
+    if p.nature.air <= 0.0 { return }
+    for _ in p.speed { p.work.gave.push(math.Vec3.ZERO) }
+    if p.faces.is_empty() {
+        blow_links(mut p.work.gave, p.speed, p.dots, p.links, wind, h * AIR * p.nature.air * 0.6 * p.nature.thickness)
+        return
+    }
+    let solid = !p.tets.is_empty() || p.volume > 0.0
+    blow_faces(mut p.work.gave, p.speed, p.dots, p.faces, wind, gusts, clock, h * 0.5 * AIR * p.nature.air, solid)
+}
+
+fn blow_links(mut out: [math.Vec3], v: [math.Vec3], dots: [Dot], links: [Link], wind: math.Vec3, k: f32) {
+    for l in links {
+        let (a, b) = (l.a.to_u64(), l.b.to_u64())
+        let rel = wind.sub(v[a].add(v[b]).scale(0.5))
+        let side = unit_or(dots[b].pos().sub(dots[a].pos()), math.Vec3.Y)
+        let cross = plus(rel, side, -rel.dot(side))
+        let push = k * size(cross) * l.rest
+        out[a] = plus(out[a], cross, fmin(0.5 * push * dots[a].w, 0.5))
+        out[b] = plus(out[b], cross, fmin(0.5 * push * dots[b].w, 0.5))
+    }
+}
+
+fn blow_faces(mut out: [math.Vec3], v: [math.Vec3], dots: [Dot], faces: [[u32; 3]], wind: math.Vec3, gusts: f32, clock: f32, k: f32, solid: bool) {
+    let strong = size(wind)
+    for f in faces {
+        let (a, b, c) = (f[0].to_u64(), f[1].to_u64(), f[2].to_u64())
+        let (pa, pb, pc) = (dots[a].pos(), dots[b].pos(), dots[c].pos())
+        let n = pb.sub(pa).cross(pc.sub(pa))
+        let area = size(n)
+        if area < 1.0e-12 { continue }
+        n = n.scale(1.0 / area)
+        let air = wind
+        if gusts > 0.0 && strong > 0.0 { air = gust(wind, strong * gusts, pa, clock) }
+        let rel = air.sub(v[a].add(v[b]).add(v[c]).scale(1.0 / 3.0))
+        let on = rel.dot(n)
+        // Wind reaches only the outside of a solid thing. Behind it the air is still.
+        if solid && on > 0.0 { continue }
+        let push = k * 0.5 * area * fabs(on) / 3.0
+        let way = n.scale(on)
+        // About six triangles share a point, and together they must not turn it around either.
+        out[a] = plus(out[a], way, push * dots[a].w / (1.0 + 6.0 * push * dots[a].w))
+        out[b] = plus(out[b], way, push * dots[b].w / (1.0 + 6.0 * push * dots[b].w))
+        out[c] = plus(out[c], way, push * dots[c].w / (1.0 + 6.0 * push * dots[c].w))
+    }
+}
+
+/// Wind with waves that travel along with it, a metre or two long.
+fn gust(wind: math.Vec3, by: f32, at: math.Vec3, clock: f32) -> math.Vec3 {
+    let a = 2.1 * at.x + 1.3 * at.y + 1.7 * at.z
+    let t = 0.8 * size(wind) * clock
+    let s1 = std.f32.sin(a - t)
+    let s2 = std.f32.sin(1.9 * a + 2.0 * at.y - 1.6 * t + 1.0)
+    let s3 = std.f32.sin(0.6 * a - 0.7 * at.x - 0.45 * t + 2.0)
+    wind.add(v3(by * (0.5 * s1 + 0.3 * s3), by * (0.4 * s2), by * (0.5 * s3 + 0.4 * s2)))
+}
+
+/// The gas in a closed shell pushes out on every triangle, harder when the shell is smaller. It pushes as
+/// hard as it will at the end of the small step, when the shell has given way, so a light skin does not ring.
+fn Piece.swell(mut p: Piece, h: f32) {
+    if p.nature.pressure <= 0.0 || p.volume <= 0.0 { return }
+    let now = fmax(p.inside(), 0.05 * p.volume)
+    // The gas has the pressure of the air around it and `pressure` more, and their product with the volume
+    // stays the same.
+    let over = (101325.0 + p.nature.pressure) * p.volume / now - 101325.0
+    // How much the volume grows for each pascal in a small step, and how much the pressure falls with it.
+    let grow = h * h * give_of(p.dots, p.faces, mut p.work.felt)
+    let fall = (over + 101325.0) / now
+    let push = over / (1.0 + fall * grow)
+    // No point goes further by it than a part of a triangle.
+    let far = push * h * h / p.nature.weight
+    swell_all(mut p.speed, p.dots, p.faces, push * fmin(1.0, 0.25 * p.work.side / fmax(far, 1.0e-9)) * h / 6.0)
+}
+
+/// The sum over all points of how the volume changes with each, squared, over the point's mass.
+fn give_of(dots: [Dot], faces: [[u32; 3]], mut ways: [math.Vec3]) -> f32 {
+    for f in faces {
+        let a = dots[f[0].to_u64()].pos()
+        let n = dots[f[1].to_u64()].pos().sub(a).cross(dots[f[2].to_u64()].pos().sub(a)).scale(1.0 / 6.0)
+        for i in f { ways[i.to_u64()] = ways[i.to_u64()].add(n) }
+    }
+    let sum: f32 = 0.0
+    for i in 0..ways.len() {
+        sum += dots[i].w * ways[i].dot(ways[i])
+        ways[i] = math.Vec3.ZERO
+    }
+    sum
+}
+
+fn swell_all(mut v: [math.Vec3], dots: [Dot], faces: [[u32; 3]], k: f32) {
+    for f in faces {
+        let (a, b, c) = (f[0].to_u64(), f[1].to_u64(), f[2].to_u64())
+        let pa = dots[a].pos()
+        let n = dots[b].pos().sub(pa).cross(dots[c].pos().sub(pa))
+        v[a] = plus(v[a], n, k * dots[a].w)
+        v[b] = plus(v[b], n, k * dots[b].w)
+        v[c] = plus(v[c], n, k * dots[c].w)
+    }
+}
+
+/// Moves every free point by its speed.
+fn Piece.go(mut p: Piece, h: f32) { go_all(mut p.dots, mut p.work.old, p.speed, h) }
+
+fn go_all(mut dots: [Dot], mut old: [Dot], v: [math.Vec3], h: f32) {
+    for i in 0..v.len() {
+        let d = dots[i]
+        old[i] = d
+        if d.w > 0.0 { dots[i] = Dot { x: d.x + h * v[i].x, y: d.y + h * v[i].y, z: d.z + h * v[i].z, w: d.w } }
+    }
+}
+
+/// Brings held points to where what holds them is now.
+fn Piece.follow(mut p: Piece, movers: Vec<Mover>) {
+    for h in p.holds {
+        let at = if h.solid == NONE { h.local } else { movers[h.solid.to_u64()].now.to_world(h.local) }
+        let here = at.sub(p.home)
+        p.dots[h.point.to_u64()] = dot_at(here, 0.0)
+    }
+}
+
+fn Piece.solve(mut p: Piece, h: f32) {
+    solve_cells(mut p.packs, mut p.dots, p.work.tense, mut p.work.tight, mut p.work.lane, mut p.work.pulls, mut p.work.felt, 1.0 / (h * h))
+    // How tight the threads are now is what the next small step starts from.
+    std.mem.swap(mut p.work.tense, mut p.work.tight)
+    clear_all(mut p.work.tight)
+}
+
+fn clear_all(mut xs: [f32]) { for i in 0..xs.len() { xs[i] = 0.0 } }
+
+fn Piece.touch(mut p: Piece, solid: Solid, m: Mover, pairs: Vec<Pair>, h: f32, mut feel: Feel) {
+    let now = Pose { pos: m.now.pos.sub(p.home), rotation: m.now.rotation }
+    let was = Pose { pos: m.was.pos.sub(p.home), rotation: m.was.rotation }
+    let radius = 0.5 * p.nature.thickness
+    let how = Meet { radius, friction: std.f32.sqrt(p.nature.friction * solid.friction), crowd: m.inv_mass * fmax(feel.before, 1.0), pop: 1.0 * h }
+    let one = Feel { before: feel.before }
+    if solid.shape is .Mesh(mesh) {
+        touch_mesh(mut p.dots, mut p.work.old, mesh, pairs, now, was, fmax(4.0 * radius, 0.05), how, mut one)
+    } else {
+        touch_solid(mut p.dots, mut p.work.old, solid.shape, now, was, how, mut one)
+    }
+    // Mass times way in a small step is an impulse times `h`.
+    feel.push = plus(feel.push, one.push, 1.0 / h)
+    feel.twist = plus(feel.twist, one.twist, 1.0 / h)
+    feel.count += one.count
+}
+
+/// Turns the way of a small step into speed, and hands the pull at held points to what holds them.
+fn Piece.settle_speed(mut p: Piece, movers: Vec<Mover>, gravity: math.Vec3, h: f32, mut feels: Vec<Feel>) {
+    for t in p.holds {
+        let i = t.point.to_u64()
+        let felt = p.work.felt[i]
+        p.work.felt[i] = math.Vec3.ZERO
+        if t.solid == NONE { continue }
+        // The held point has a weight of its own, which the solid carries and speeds up.
+        let v = p.dots[i].pos().sub(p.work.old[i].pos()).scale(1.0 / h)
+        let own = gravity.scale(h).sub(v.sub(p.speed[i])).scale(p.masses[i])
+        let push = plus(own, felt, 1.0 / h)
+        let k = t.solid.to_u64()
+        feels[k].push = feels[k].push.add(push)
+        feels[k].twist = feels[k].twist.add(p.point(i).sub(movers[k].now.pos).cross(push))
+    }
+    speeds(mut p.speed, p.dots, p.work.old, 1.0 / h)
+}
+
+/// The fastest that a point goes, in metres a second. Nothing in a game needs more, and it keeps what is hit
+/// at an absurd speed in the level.
+const TOP: f32 = 150.0
+
+fn speeds(mut v: [math.Vec3], dots: [Dot], old: [Dot], by: f32) {
+    for i in 0..v.len() {
+        let one = v3((dots[i].x - old[i].x) * by, (dots[i].y - old[i].y) * by, (dots[i].z - old[i].z) * by)
+        let square = one.dot(one)
+        v[i] = if square > TOP * TOP { one.scale(TOP / std.f32.sqrt(square)) } else { one }
+    }
+}
