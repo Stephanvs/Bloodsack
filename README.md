@@ -56,6 +56,8 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
 | `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
+| `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |
+| `examples/saltglass_fight/`, `examples/saltglass_level/`, `examples/saltglass_play/` | Its damage module, its levels, and a program that lets a bot play it |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `docs/api.md` | Every public signature of the engine, generated from its source |

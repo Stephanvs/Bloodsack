@@ -1,0 +1,197 @@
+/// Health, damage and status effects. It knows nothing about places, foes or weapons: whoever wants to
+/// hurt an entity calls `wounds.edit(e) { mut w => w.take(2.0) }`, and this module does the rest.
+namespace fight
+
+/// Whose side an entity is on.
+@derive(Copy, Eq, sack.Dump)
+pub enum Side { Keepers, Tide }
+
+/// The side of an entity, which decides whom its shots hurt.
+@derive(Copy, sack.Component)
+pub struct Team { pub side: Side }
+
+/// How much more an entity can take.
+@derive(Copy, sack.Component)
+pub struct Health {
+    pub left: f32
+    pub most: f32
+}
+
+/// An entity that starts unhurt.
+pub fn Health.full(most: f32) -> Health { Health { left: most, most } }
+
+/// How much is left, from 0 to 1.
+pub fn Health.share(h: Health) -> f32 { if h.most > 0.0 { h.left / h.most } else { 0.0 } }
+
+/// Damage that waits for `settle`. Everything that hurts adds to it.
+@derive(Copy, sack.Component)
+pub struct Wounds {
+    pub waiting: f32 = 0.0
+    /// Waiting damage that armor does not stop, such as fire.
+    pub seeping: f32 = 0.0
+}
+
+/// Hurts by `amount`. Armor counts.
+pub fn Wounds.take(mut w: Wounds, amount: f32) { w.waiting += amount }
+
+/// Takes `block` off the damage of every step that has any.
+@derive(Copy, sack.Component)
+pub struct Armor { pub block: f32 = 1.0 }
+
+/// Nothing hurts whoever has it.
+@derive(Copy, sack.Component)
+pub struct Guarded { pub until: sack.Timer }
+
+/// Loses `per_second` until the timer ends.
+@derive(Copy, sack.Component)
+pub struct Burning {
+    pub until: sack.Timer
+    pub per_second: f32
+}
+
+/// Moves at `factor` of its speed until the timer ends.
+@derive(Copy, sack.Component)
+pub struct Slowed {
+    pub until: sack.Timer
+    pub factor: f32
+}
+
+/// Neither moves nor acts until the timer ends.
+@derive(Copy, sack.Component)
+pub struct Stunned { pub until: sack.Timer }
+
+/// Takes `factor` times the damage until the timer ends.
+@derive(Copy, sack.Component)
+pub struct Brittle {
+    pub until: sack.Timer
+    pub factor: f32
+}
+
+/// Is gone when the timer ends.
+@derive(Copy, sack.Component)
+pub struct Fades { pub until: sack.Timer }
+
+/// It was hurt a moment ago and shows it.
+@derive(Copy, sack.Component)
+pub struct Flash { pub until: sack.Timer }
+
+/// Something lost health.
+@derive(Copy, sack.Dump)
+pub struct Hurt {
+    pub who: sack.Id
+    pub side: Side
+    pub amount: f32
+}
+
+/// Something ran out of health.
+@derive(Copy, sack.Dump)
+pub struct Fell {
+    pub who: sack.Id
+    pub side: Side
+}
+
+/// Everything this module stores, and the events it sends.
+@derive(sack.Part)
+pub struct Part {
+    pub team: sack.Store<Team> = sack.Store.new()
+    pub health: sack.Store<Health> = sack.Store.new()
+    pub wounds: sack.Store<Wounds> = sack.Store.new()
+    pub armor: sack.Store<Armor> = sack.Store.new()
+    pub guarded: sack.Store<Guarded> = sack.Store.new()
+    pub burning: sack.Store<Burning> = sack.Store.new()
+    pub slowed: sack.Store<Slowed> = sack.Store.new()
+    pub stunned: sack.Store<Stunned> = sack.Store.new()
+    pub brittle: sack.Store<Brittle> = sack.Store.new()
+    pub flash: sack.Store<Flash> = sack.Store.new()
+    pub fades: sack.Store<Fades> = sack.Store.new()
+    pub hurt: sack.Events<Hurt> = sack.Events.new()
+    pub fell: sack.Events<Fell> = sack.Events.new()
+}
+
+/// This module's systems. `step` runs them in order.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Part, mut cx: sack.Ctx)
+}
+
+/// What a hit leaves behind besides damage. 0 seconds leaves nothing.
+@derive(Copy, sack.Dump)
+pub struct Sting {
+    pub burn: f32 = 0.0
+    pub burn_seconds: f32 = 0.0
+    pub slow: f32 = 1.0
+    pub slow_seconds: f32 = 0.0
+    pub stun_seconds: f32 = 0.0
+    pub brittle: f32 = 1.0
+    pub brittle_seconds: f32 = 0.0
+}
+
+/// Hurts `e` and leaves `sting` on it. Without health it does nothing.
+pub fn Part.strike(mut p: Part, e: sack.Id, damage: f32, sting: Sting, time: sack.Time) {
+    if !p.wounds.has(e) { return }
+    p.wounds.edit(e) { mut w => w.take(damage) }
+    if sting.burn_seconds > 0.0 { p.burning.add(e, Burning { until: sack.Timer.lasting(time, sting.burn_seconds), per_second: sting.burn }) }
+    if sting.slow_seconds > 0.0 { p.slowed.add(e, Slowed { until: sack.Timer.lasting(time, sting.slow_seconds), factor: sting.slow }) }
+    if sting.stun_seconds > 0.0 { p.stunned.add(e, Stunned { until: sack.Timer.lasting(time, sting.stun_seconds) }) }
+    if sting.brittle_seconds > 0.0 { p.brittle.add(e, Brittle { until: sack.Timer.lasting(time, sting.brittle_seconds), factor: sting.brittle }) }
+}
+
+/// Runs this module's systems in order. A game calls it once from `fixed_update`, after what hurts.
+pub fn step(mut p: Part, mut cx: sack.Ctx) {
+    System_for_burn(mut p, mut cx)
+    System_for_settle(mut p, mut cx)
+    System_for_wear_off(mut p, mut cx)
+    System_for_fade(p, mut cx)
+}
+
+/// Lets fire do its damage.
+@derive(System)
+pub fn burn(mut wounds: sack.Store<Wounds>, burning: sack.Store<Burning>, time: sack.Time) {
+    sack.each2(mut wounds, burning) { _, mut w, b => w.seeping += b.per_second * time.dt }
+}
+
+/// Takes the waiting damage off the health. What has none left dies, and `Fell` says so.
+@derive(System)
+pub fn settle(
+    mut health: sack.Store<Health>, mut wounds: sack.Store<Wounds>, mut flash: sack.Store<Flash>,
+    mut hurt: sack.Events<Hurt>, mut fell: sack.Events<Fell>, mut kills: sack.Kills,
+    team: sack.Store<Team>, armor: sack.Store<Armor>, guarded: sack.Store<Guarded>, brittle: sack.Store<Brittle>, time: sack.Time,
+) {
+    sack.both3(mut health, mut wounds, team) { e, mut h, mut w, t =>
+        let blocked = if armor.get(e) is .Some(a) { a.block } else { 0.0 }
+        let worse = if brittle.get(e) is .Some(b) { b.factor } else { 1.0 }
+        let amount = std.f32.max(w.waiting - blocked, 0.0) * worse + w.seeping
+        let struck = w.waiting > 0.0
+        w = Wounds {}
+        if amount <= 0.0 || h.left <= 0.0 || guarded.has(e) { return }
+        h.left = std.f32.max(h.left - amount, 0.0)
+        if struck {
+            hurt.send(Hurt { who: e, side: t.side, amount })
+            flash.add(e, Flash { until: sack.Timer.lasting(time, 0.1) })
+        }
+        if h.left == 0.0 {
+            fell.send(Fell { who: e, side: t.side })
+            kills.add(e)
+        }
+    }
+}
+
+/// Takes every effect away once its timer has run out.
+@derive(System)
+pub fn wear_off(
+    mut guarded: sack.Store<Guarded>, mut burning: sack.Store<Burning>, mut slowed: sack.Store<Slowed>,
+    mut stunned: sack.Store<Stunned>, mut brittle: sack.Store<Brittle>, mut flash: sack.Store<Flash>, time: sack.Time,
+) {
+    guarded.retain { x => x.until.running(time) }
+    burning.retain { x => x.until.running(time) }
+    slowed.retain { x => x.until.running(time) }
+    stunned.retain { x => x.until.running(time) }
+    brittle.retain { x => x.until.running(time) }
+    flash.retain { x => x.until.running(time) }
+}
+
+/// Takes away what has had its time.
+@derive(System)
+pub fn fade(fades: sack.Store<Fades>, mut kills: sack.Kills, time: sack.Time) {
+    sack.read(fades) { e, f => if !f.until.running(time) { kills.add(e) } }
+}

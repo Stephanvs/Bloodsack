@@ -128,6 +128,8 @@ Two risks sit outside any experiment. Blood promises no stable language before 1
 
 ### Milestone 3. A larger game (can run beside milestones 1 and 2)
 
+**Result, 2026-12-30.** Saltglass, in `examples/saltglass`, has 2,909 lines, 59 component types and 67 systems. The verdict is to go on, with changes. Nine change requests needed code, and in eight the finished edit compiled the first time. The first version did not compile, because the derive for the world ran out of steps at 53 stores and 17 kinds of entity. The cause is one loop in `engine/sack/spawns.blood`, and its fix is part of the current work on the core. A size above 59 stores is not tested.
+
 **Goal.** One game with about 40 component types, written with modules. It answers the second question, and it decides which missing parts of game structure are worth building.
 
 **Builds.**

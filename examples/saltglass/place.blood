@@ -1,0 +1,135 @@
+/// The place a level happens in: its walls, its lamps and the stair down.
+namespace saltglass.place
+
+const REACH: f32 = 1.4
+const LIGHT_SECONDS: f32 = 1.5
+
+/// A lamp to light. A keeper who stands by it lights it.
+@derive(Copy, sack.Component)
+pub struct Lamp {
+    /// From 0, dark, to 1, lit.
+    pub lit: f32 = 0.0
+}
+
+/// The way down. It opens when every lamp is lit.
+@derive(Copy, sack.Component)
+pub struct Stair { pub open: bool = false }
+
+@derive(sack.Entity)
+pub struct WallKind {
+    pub transform: sack.Transform2
+    pub body: phys2.Body = phys2.Body.fixed()
+    pub collider: phys2.Collider
+}
+
+/// A lamp on a post nobody can walk through.
+@derive(sack.Entity)
+pub struct LampKind {
+    pub transform: sack.Transform2
+    pub body: phys2.Body = phys2.Body.fixed()
+    pub collider: phys2.Collider = saltglass.walk.outline(0.3, saltglass.walk.WALL)
+    pub lamp: Lamp = Lamp {}
+}
+
+@derive(sack.Entity)
+pub struct StairKind {
+    pub transform: sack.Transform2
+    pub stair: Stair = Stair {}
+}
+
+/// Everything this module stores.
+@derive(sack.Part)
+pub struct Part {
+    pub lamp: sack.Store<Lamp> = sack.Store.new()
+    pub stair: sack.Store<Stair> = sack.Store.new()
+    pub new_walls: sack.Spawns<WallKind> = sack.Spawns.new()
+    pub new_lamps: sack.Spawns<LampKind> = sack.Spawns.new()
+    pub new_stairs: sack.Spawns<StairKind> = sack.Spawns.new()
+    pub floor: Floor = Floor {}
+}
+
+/// The level that is being played, as data, and the way to the keepers from every tile.
+pub struct Floor {
+    pub level: u64 = 0
+    pub plan: level.Plan = level.Plan {}
+    pub grid: nav.Grid = nav.Grid.new(1, 1)
+    /// Towards the nearest keeper.
+    pub flow: nav.Flow = no_flow()
+}
+
+priv fn no_flow() -> nav.Flow { nav.Grid.new(1, 1).flow([]) }
+
+impl sack.Dump for Floor {
+    fn dump(f: Floor, mut out: str) { out.push("{\"level\":${f.level},\"width\":${f.plan.width},\"height\":${f.plan.height}}") }
+    fn about(probe: Option<Floor>) -> str { "The level that is being played, as data, and the way to the keepers from every tile." }
+}
+
+/// The tile under a place.
+pub fn cell(at: math.Vec2) -> nav.Cell { nav.Cell.at(std.f32.max(at.x, 0.0).to_u32(), std.f32.max(at.y, 0.0).to_u32()) }
+
+/// Makes floor `n` of the tower the one that is being played.
+pub fn Floor.load(mut f: Floor, n: u64) {
+    f.level = n
+    f.read(level.tower()[n].plan())
+}
+
+/// Makes `plan` the ground that is being played on.
+pub fn Floor.read(mut f: Floor, move plan: level.Plan) {
+    f.plan = move plan
+    f.grid = nav.Grid.new(f.plan.width, f.plan.height)
+    for y in 0..f.plan.height { for x in 0..f.plan.width {
+        let ground = f.plan.tile(x.to_i64(), y.to_i64())
+        if ground != level.Ground.Floor { f.grid.set_cost(nav.Cell.at(x, y), if ground == level.Ground.Wall { 0 } else { 4 }) }
+    } }
+    for t in f.plan.things { if t.mark == level.Mark.Crate || t.mark == level.Mark.Lamp { f.grid.set_cost(cell(t.at), 0) } }
+    f.flow = f.grid.flow([])
+}
+
+/// A crate that breaks opens its tile. It runs in the hook that kills the crate.
+@derive(saltglass.System)
+fn open_ways(mut floor: Floor, crate: sack.Store<saltglass.loot.Crate>, health: sack.Store<fight.Health>, transform: sack.Store<sack.Transform2>) {
+    sack.read3(crate, health, transform) { _, _, h, t => if h.left <= 0.0 { floor.grid.set_cost(cell(t.pos), 1) } }
+}
+
+/// Whether this is the floor at the bottom of the tower.
+pub fn Floor.is_last(f: Floor) -> bool { f.level + 1 == level.tower().len() }
+
+/// Brine slows whoever wades in it, and eats at the keepers.
+@derive(saltglass.System)
+fn wade(
+    mut slowed: sack.Store<fight.Slowed>, mut wounds: sack.Store<fight.Wounds>,
+    drive: sack.Store<saltglass.walk.Drive>, transform: sack.Store<sack.Transform2>, keeper: sack.Store<saltglass.keeper.Keeper>, floor: Floor, time: sack.Time,
+) {
+    sack.read2(drive, transform) { e, _, t =>
+        if floor.plan.under(t.pos) != level.Ground.Brine { return }
+        // A stronger slowness, such as the bell's, stays.
+        if !slowed.has(e) { slowed.add(e, fight.Slowed { until: sack.Timer.lasting(time, 0.15), factor: 0.55 }) }
+        if keeper.has(e) { wounds.edit(e) { mut w => w.seeping += 0.3 * time.dt } }
+    }
+}
+
+/// Keeps the way to the keepers fresh.
+@derive(saltglass.System)
+fn find_ways(mut floor: Floor, transform: sack.Store<sack.Transform2>, keeper: sack.Store<saltglass.keeper.Keeper>, time: sack.Time) {
+    if time.tick % 10 != 0 { return }
+    let goals: Vec<nav.Cell> = []
+    sack.read2(keeper, transform) { _, _, t => goals.push(cell(t.pos)) }
+    floor.flow = floor.grid.flow(goals)
+}
+
+/// Lights the lamps that keepers stand by, and opens the stair with the last one.
+@derive(saltglass.System)
+fn light_lamps(
+    mut lamp: sack.Store<Lamp>, mut stair: sack.Store<Stair>,
+    transform: sack.Store<sack.Transform2>, keeper: sack.Store<saltglass.keeper.Keeper>, time: sack.Time,
+) {
+    let dark: u64 = 0
+    let any = !lamp.is_empty()
+    sack.each2(mut lamp, transform) { _, mut l, t =>
+        sack.read2(keeper, transform) { _, _, k =>
+            if k.pos.distance(t.pos) < REACH { l.lit = std.f32.min(l.lit + time.dt / LIGHT_SECONDS, 1.0) }
+        }
+        if l.lit < 1.0 { dark += 1 }
+    }
+    if any && dark == 0 { sack.each(mut stair) { _, mut s => s.open = true } }
+}
