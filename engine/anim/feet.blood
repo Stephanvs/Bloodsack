@@ -1,0 +1,690 @@
+/// Feet that stay where they stand, on flat ground, on slopes and on stairs.
+///
+/// A clip says with marks when each foot is down. From its `down` mark to its `up` mark, `Steps` holds
+/// the foot at one place in the world, whatever speeds are mixed and however the body turns. When the foot
+/// leaves, the difference to the clip dies away with the speed that it has, so there is no pop, and it is
+/// gone before the foot lands. While a foot is in the air, the place where it will land is worked out from
+/// the clip, and the foot is carried over the edges on the way. The hips follow the ground under both feet
+/// and sink as far as the legs need.
+///
+/// The idea of planning the next footfall comes from Rune Skovbo Johansen's thesis "Automated
+/// Semi-Procedural Animation for Character Locomotion" (2009). The rest is this package's own.
+namespace anim
+
+/// One foot of a rig, for `Rig.add_feet`.
+pub struct Foot {
+    /// The hip, the knee and the ankle.
+    pub limb: Limb
+    /// The mark of the clips at which the foot is on the ground, and the one at which it leaves.
+    pub down: str
+    pub up: str
+    /// The joint that stays on the ground while the heel rises, such as the ball of the foot. `None`
+    /// takes the ankle.
+    pub toe: Option<u32> = .None
+    /// The way the knee points, in the model. `None` keeps the bend that the clip has.
+    pub knee: Option<math.Vec3> = .None
+}
+
+/// The most feet that a rig may have. `Steps.settle` has room for as many.
+priv const MOST_FEET: u64 = 8
+
+/// A foot as the rig keeps it.
+priv struct Shoe {
+    priv foot: Foot
+    /// The point of the sole that stands on the ground, seen from the toe.
+    priv sole: math.Vec3
+    /// The length of the whole leg.
+    priv long: f32
+}
+
+/// One time that a foot is down in one clip.
+@derive(Copy)
+priv struct Stand {
+    /// The parts of the clip where it lands and leaves. `to` is above 1 when that is after the seam.
+    priv from: f32
+    priv to: f32
+    /// Where the sole is at both moments, in the model.
+    priv from_spot: math.Vec3
+    priv to_spot: math.Vec3
+    /// The way from here to the next landing, at 7 even moments: how much of it is done, and how high the
+    /// sole is.
+    priv swing: Swing
+}
+
+@derive(Copy)
+priv struct Swing { priv along: [f32; 7], priv high: [f32; 7] }
+
+/// A swing that nobody has measured.
+priv const SWING: Swing = Swing { along: [0.042_968_75, 0.156_25, 0.316_406_25, 0.5, 0.683_593_75, 0.843_75, 0.957_031_25], high: [0.0; 7] }
+
+/// When one foot is down in one clip. Without `marked`, the clip says nothing, and the foot always is.
+priv struct Stands { priv marked: bool = false, priv all: Vec<Stand> = [] }
+
+/// Says which joints of the rig are feet. `hips` is the joint that carries both legs. The rest pose must
+/// stand on the ground, with the soles at height 0.
+///
+/// Add the clips first. A clip that has none of a foot's marks keeps that foot on the ground all the time,
+/// which suits a clip that stands. Clips that are added later are covered too.
+pub fn Rig.add_feet(mut r: Rig, hips: u32, feet: [Foot]) fails { Error } {
+    if r.skeleton.joint_problem(hips) is .Some(why) { fail Error { why } }
+    if feet.is_empty() || feet.len() > MOST_FEET { fail Error { why: "a rig has 1 to $MOST_FEET feet, and ${feet.len()} were given" } }
+    let shoes: Vec<Shoe> = []
+    for f in feet {
+        if r.skeleton.limb_problem(f.limb) is .Some(why) { fail Error { why } }
+        if !r.skeleton.is_below(f.limb.upper, hips) || f.limb.upper == hips { fail Error { why: "`${r.skeleton.name(f.limb.upper)}` does not hang below the hips `${r.skeleton.name(hips)}`: give the joint that carries both legs as `hips`" } }
+        let toe = f.toe ?? f.limb.end
+        if !r.skeleton.is_below(toe, f.limb.end) { fail Error { why: "the toe `${toe}` does not hang below the ankle `${r.skeleton.name(f.limb.end)}`: take a joint of the same foot, or leave `toe` out" } }
+        for name in [f.down.clone(), f.up.clone()] {
+            if r.clips.is_empty() || r.clips.any({ c => c.marks.any({ m => m.name == name }) }) { continue }
+            let known: Vec<str> = []
+            for c in r.clips { for m in c.marks { if !known.contains(m.name) { known.push(m.name.clone()) } } }
+            // Clips that never move this leg need no marks, such as those of a character that only stands.
+            let steps = r.clips.any({ c => c.travels() || c.moved.contains(f.limb.upper) || c.moved.contains(f.limb.lower) })
+            if known.is_empty() && !steps { continue }
+            fail Error { why: "no clip has the mark `$name`, so the foot would never move: ${if known.is_empty() { "the clips have no marks. Add them to `ClipSource.marks`, or find them with `find_steps`" } else { "the clips have ${std.text.join(known, ", ")}" }}" }
+        }
+        let rest = r.skeleton.rest()
+        let at = r.skeleton.place(rest, toe)
+        let a = r.skeleton.place(rest, f.limb.upper).pos
+        let b = r.skeleton.place(rest, f.limb.lower).pos
+        let c = r.skeleton.place(rest, f.limb.end).pos
+        shoes.push(Shoe { foot: f.clone(), sole: at.inverse().point(math.Vec3.new(at.pos.x, 0.0, at.pos.z)), long: a.distance(b) + b.distance(c) })
+    }
+    r.hips = hips
+    r.shoes = move shoes
+    r.touches.clear()
+    for i in 0..r.clips.len() { touch_down(mut r, i) }
+}
+
+/// Works out when and where every foot is down in clip `i`.
+priv fn touch_down(mut r: Rig, i: u64) {
+    let pose = Pose {}
+    for k in 0..r.shoes.len() {
+        let c = r.clips[i]
+        let at: Vec<(f32, bool, math.Vec3)> = []
+        for m in c.marks {
+            let down = m.name == r.shoes[k].foot.down
+            // Two marks of one kind in a row say nothing new.
+            if (!down && m.name != r.shoes[k].foot.up) || (!at.is_empty() && at[at.len() - 1].1 == down) { continue }
+            c.sample(m.at, mut pose)
+            at.push((m.at / c.seconds, down, sole_of(r.skeleton, pose, r.shoes[k])))
+        }
+        let row = Stands { marked: !at.is_empty() }
+        let n = at.len()
+        for j in 0..n {
+            let a = at[j]
+            // A clip that plays once stands before its first `up` and after its last `down`.
+            if !a.1 && j == 0 && !c.loops { row.all.push(Stand { from: -std.f32.INFINITY, to: a.0, from_spot: a.2, to_spot: a.2, swing: SWING }) }
+            if !a.1 { continue }
+            let b = at[(j + 1) % n]
+            if j + 1 < n { row.all.push(Stand { from: a.0, to: b.0, from_spot: a.2, to_spot: b.2, swing: SWING }) }
+            else if c.loops && n > 1 { row.all.push(Stand { from: a.0, to: b.0 + 1.0, from_spot: a.2, to_spot: b.2, swing: SWING }) }
+            else { row.all.push(Stand { from: a.0, to: std.f32.INFINITY, from_spot: a.2, to_spot: a.2, swing: SWING }) }
+        }
+        let count = row.all.len()
+        for j in 0..count {
+            let here = row.all[j]
+            let next = row.all[(j + 1) % count]
+            let lands = if j + 1 < count { next.from } else if c.loops { next.from + 1.0 } else { std.f32.INFINITY }
+            if here.to.is_finite() && lands.is_finite() && lands > here.to {
+                row.all[j].swing = swing_of(r.skeleton, c, r.shoes[k], here, lands, next.from_spot)
+            }
+        }
+        r.touches.push(move row)
+    }
+}
+
+/// Follows the sole of a clip over the ground from where it leaves to where it lands.
+priv fn swing_of(s: Skeleton, c: Clip, shoe: Shoe, here: Stand, lands: f32, spot: math.Vec3) -> Swing {
+    let out = SWING
+    let pose = Pose {}
+    let end = way_between(c, here.to, lands).point(spot)
+    let span = math.Vec3.new(end.x - here.to_spot.x, 0.0, end.z - here.to_spot.z)
+    for i in 0..7 {
+        let at = here.to + (lands - here.to) * (i + 1).to_f32() / 8.0
+        c.sample(c.seconds * (at - std.f32.floor(at)), mut pose)
+        let p = way_between(c, here.to, at).point(sole_of(s, pose, shoe))
+        out.high[i] = std.f32.max(p.y, 0.0)
+        // On the spot, a foot goes nowhere, and any part of the way is the same place.
+        if span.length_sq() > 0.000_1 { out.along[i] = math.Vec3.new(p.x - here.to_spot.x, 0.0, p.z - here.to_spot.z).dot(span) / span.length_sq() }
+    }
+    out
+}
+
+/// A leg of the pose before anything has changed it, and its sole.
+@derive(Copy)
+priv struct Stance { priv leg: LimbPlace, priv sole: math.Vec3 }
+
+priv fn stance_of(s: Skeleton, pose: Pose, shoe: Shoe) -> Stance {
+    let leg = leg_of(s, pose, shoe.foot.limb)
+    let toe = shoe.foot.toe ?? shoe.foot.limb.end
+    let at = if toe == shoe.foot.limb.end { leg.end } else if s.parent(toe) == .Some(shoe.foot.limb.end) { leg.end.mul(pose.joints[toe.to_u64()]) } else { s.place(pose, toe) }
+    Stance { leg, sole: at.point(shoe.sole) }
+}
+
+/// Where the sole is in the model.
+priv fn sole_of(s: Skeleton, pose: Pose, shoe: Shoe) -> math.Vec3 { s.place(pose, shoe.foot.toe ?? shoe.foot.limb.end).point(shoe.sole) }
+
+/// What the clips say about one foot at this moment.
+@derive(Copy)
+priv struct Contact {
+    priv down: bool
+    /// Seconds since that began, and until it ends. Infinite when it always is so.
+    priv since: f32
+    priv until: f32
+    /// For a foot in the air, where it will land, seen from where the character is now, and how the clip
+    /// takes it there.
+    priv landing: math.Vec3
+    priv swing: Swing
+}
+
+/// Asks the clips that `cues` mix. The heaviest one says which landing counts, and the times and places
+/// around it are mixed by weight. So a mix of a walk and a run stands for a time between theirs.
+priv fn contact_of(rig: Rig, cues: [Cue], speed: f32, foot: u64) -> Contact {
+    let forever = Contact { down: true, since: std.f32.INFINITY, until: std.f32.INFINITY, landing: math.Vec3.ZERO, swing: SWING }
+    if cues.is_empty() || cues.any({ q => q.clip.to_u64() >= rig.clips.len() }) { return forever }
+    let best = cues[0]
+    let seconds: f32 = 0.0
+    for q in cues {
+        if q.weight > best.weight { best = q }
+        seconds += q.weight * rig.clip(q.clip).seconds
+    }
+    if !stands_of(rig, best, foot).marked { return forever }
+    let back = speed < 0.0
+    let pace = if speed == 0.0 { std.f32.INFINITY } else { seconds / speed.abs() }
+    let lead = beside(rig, best, foot, .None)
+    let sum: f32 = 0.0
+    // How far the last landing is behind, how long the foot stands, and how far the next landing is ahead.
+    let (a, s, b): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for q in cues {
+        if !stands_of(rig, q, foot).marked { continue }
+        let x = beside(rig, q, foot, .Some(lead.since))
+        sum += q.weight
+        let t = q.weight / sum
+        let first = sum == q.weight
+        a = if first { x.since } else { mix_time(a, x.since, t) }
+        s = if first { x.long } else { mix_time(s, x.long, t) }
+        b = if first { x.ahead } else { mix_time(b, x.ahead, t) }
+    }
+    let down = a >= 0.0 && a < s
+    let gone = if down { a } else { a - s }
+    let left = if down { s - a } else { b }
+    let out = Contact { down, since: (if back { left } else { gone }) * pace, until: (if back { gone } else { left }) * pace, landing: math.Vec3.ZERO, swing: SWING }
+    if down || !out.until.is_finite() { return out }
+    sum = 0.0
+    for q in cues {
+        if !stands_of(rig, q, foot).marked { continue }
+        let x = beside(rig, q, foot, .Some(lead.since))
+        let c = rig.clip(q.clip)
+        let to = if back { q.to - (x.since - x.long) } else { q.to + x.ahead }
+        if !to.is_finite() { continue }
+        sum += q.weight
+        let t = q.weight / sum
+        let spot = way_between(c, q.to, to).point(if back { x.was_spot } else { x.next_spot })
+        out.landing = out.landing.lerp(spot, t)
+        if back { continue }
+        for i in 0..7 {
+            out.swing.along[i] = std.f32.lerp(out.swing.along[i], x.swing.along[i], t)
+            out.swing.high[i] = std.f32.lerp(out.swing.high[i], x.swing.high[i], t)
+        }
+    }
+    out
+}
+
+/// Mixes two times, of which one may be endless.
+priv fn mix_time(a: f32, b: f32, t: f32) -> f32 { if a.is_finite() && b.is_finite() { a + (b - a) * t } else if t > 0.5 { b } else { a } }
+
+/// How far the clip carries the character from one part of it to another. `to` may lie beyond the seam.
+priv fn way_between(c: Clip, from: f32, to: f32) -> Transform {
+    if !c.travels() { return Transform.IDENTITY }
+    let laps = std.f32.floor(to)
+    if to < from { return c.travel_between(phase_time(c, to - laps), phase_time(c, from), (-laps).to_u32()).inverse() }
+    c.travel_between(phase_time(c, from), phase_time(c, if to == 1.0 { 1.0 } else { to - laps }), if to == 1.0 { 0 } else { laps.to_u32() })
+}
+
+@inline(always)
+priv fn stands_of(rig: Rig, q: Cue, foot: u64) -> view Stands from { rig } { rig.touches[q.clip.to_u64() * rig.shoes.len() + foot] }
+
+/// A moment of one clip between two landings, in parts of the clip.
+@derive(Copy)
+priv struct Beside {
+    /// Since the last landing, how long the foot stands after it, and until the next one.
+    priv since: f32
+    priv long: f32
+    priv ahead: f32
+    /// Where the sole leaves after the last landing, and where it lands next.
+    priv was_spot: math.Vec3
+    priv next_spot: math.Vec3
+    priv swing: Swing
+}
+
+/// The landings around the moment of `q`. With `like`, the last landing is the one that is about as far
+/// behind as that, which may be a landing just ahead.
+priv fn beside(rig: Rig, q: Cue, foot: u64, like: Option<f32>) -> Beside {
+    let row = stands_of(rig, q, foot).all
+    let forever = std.f32.INFINITY
+    let n = row.len()
+    let loops = rig.clip(q.clip).loops
+    if n == 0 {
+        // The clip only lifts the foot, so it hangs in the air for good.
+        return Beside { since: forever, long: 0.0, ahead: forever, was_spot: math.Vec3.ZERO, next_spot: math.Vec3.ZERO, swing: SWING }
+    }
+    let k = n
+    for i in 0..n { if row[i].from <= q.to { k = i } }
+    if k == n {
+        if !loops { return Beside { since: forever, long: 0.0, ahead: row[0].from - q.to, was_spot: row[0].from_spot, next_spot: row[0].from_spot, swing: SWING } }
+        k = n - 1
+    }
+    let since = q.to - row[k].from
+    if since < 0.0 { since += 1.0 }
+    let last = k + 1 == n
+    let ahead = if !last { row[k + 1].from - q.to } else if loops { row[0].from - row[k].from + 1.0 - since } else { forever }
+    let next = row[if last { 0 } else { k + 1 }]
+    let round = since + ahead
+    if like is .Some(l) && loops && since - l > 0.5 * round { return Beside { since: since - round, long: next.to - next.from, ahead: ahead + round, was_spot: next.to_spot, next_spot: next.from_spot, swing: next.swing } }
+    if like is .Some(l) && loops && l - since > 0.5 * round { return Beside { since: since + round, long: row[k].to - row[k].from, ahead: ahead - round, was_spot: row[k].to_spot, next_spot: row[k].from_spot, swing: row[k].swing } }
+    Beside { since, long: row[k].to - row[k].from, ahead, was_spot: row[k].to_spot, next_spot: next.from_spot, swing: row[k].swing }
+}
+
+/// How a foot in the air goes over the ground: along the straight line from the height it left to the
+/// height it lands on, and `over` higher in the middle.
+@derive(Copy, Eq)
+priv struct Plan {
+    /// The part of the way that is done, and how much of it a second takes.
+    priv t: f32 = 0.0
+    priv rate: f32 = 0.0
+    priv end: f32 = 0.0
+    priv over: f32 = 0.0
+    /// The landing that the clip says, and how far the foot lands beside it to stand on one step of a stair.
+    priv clip_end: math.Vec3 = math.Vec3.ZERO
+    priv aside: math.Vec3 = math.Vec3.ZERO
+    priv end_normal: math.Vec3 = math.Vec3.Y
+}
+
+/// What one foot of one character is doing.
+@derive(Copy, Eq)
+priv struct Step {
+    priv down: bool = false
+    priv known: bool = false
+    /// Where the sole is shown, in the world, and how fast it moves.
+    priv at: math.Vec3 = math.Vec3.ZERO
+    priv speed: math.Vec3 = math.Vec3.ZERO
+    /// Where the clip had the sole in the last step, on the plan over the ground.
+    priv wanted: math.Vec3 = math.Vec3.ZERO
+    /// The place and the ground that the foot left.
+    priv left: math.Vec3 = math.Vec3.ZERO
+    priv left_normal: math.Vec3 = math.Vec3.Y
+    priv normal: math.Vec3 = math.Vec3.Y
+    priv plan: Plan = Plan {}
+    /// The height of the ground that this foot gives to the hips.
+    priv floor: f32 = 0.0
+    /// The difference between the sole that shows and the clip, on its way to nothing.
+    priv off: Fall = Fall { at: math.Vec3.ZERO, speed: math.Vec3.ZERO, force: math.Vec3.ZERO, push: math.Vec3.ZERO, brake: math.Vec3.ONE }
+    priv off_age: f32 = 0.0
+    priv off_seconds: f32 = 0.0
+    /// Seconds into a step that the foot makes on its own, or below 0.
+    priv hop: f32 = -1.0
+}
+
+/// The feet of one character: which of them stand, and where. One for each `Foot` of the rig.
+@derive(Eq)
+pub struct Steps {
+    priv feet: Vec<Step> = []
+    /// The height of the ground under the body as the hips follow it, and how fast that changes.
+    priv floor: f32 = 0.0
+    priv floor_speed: f32 = 0.0
+    /// How far the hips are lowered so that every standing leg reaches, and how fast that changes.
+    priv drop: f32 = 0.0
+    priv drop_speed: f32 = 0.0
+}
+
+/// Feet that have not touched the ground yet.
+pub fn Steps.new() -> Steps { Steps {} }
+
+/// Forgets where the feet stand. Call it when the character is moved to another place at once.
+pub fn Steps.reset(mut st: Steps) { st.feet.clear() }
+
+/// Whether foot `i` stands.
+pub fn Steps.is_down(st: Steps, i: u64) -> bool { i < st.feet.len() && st.feet[i].down }
+
+/// Where the sole of foot `i` is in the world, for dust and footprints.
+pub fn Steps.sole(st: Steps, i: u64) -> Option<math.Vec3> { if i < st.feet.len() { .Some(st.feet[i].at) } else { .None } }
+
+/// Seconds that a foot takes for a step of its own, when the body has turned or drifted away from it.
+priv const HOP: f32 = 0.28
+/// The longest time that a difference takes to die away.
+priv const LET_GO: f32 = 0.25
+
+/// Moves the feet on by `dt` seconds and changes `pose` so that they stand. Call it after
+/// `player.advance` and after the character has moved by `player.travel`.
+///
+/// `place` is where the character is in the world, with Y up. `ground` gives the height of the ground, in
+/// the world, and the way it faces, under a point of the world. A ray cast from the game's physics answers
+/// it. It is asked about 8 times a step for each foot in the air, and once for each foot that stands.
+pub fn Steps.advance(mut st: Steps, rig: Rig, player: Player, mut pose: Pose, place: Transform, dt: f32, ground: math.Vec3 -> Ground) {
+    if rig.shoes.is_empty() {
+        pose.problem = .Some("the rig has no feet to stand on: name them once with `rig.add_feet(hips, [anim.Foot { .. }])`")
+        return
+    }
+    if !fits(rig.skeleton, pose) {
+        refuse_joints(rig.skeleton, mut pose, [])
+        return
+    }
+    if !finite3(place.pos) || !(place.scale.y > 0.0) {
+        refuse_target(mut pose, "the character", place.pos)
+        return
+    }
+    if !(dt > 0.0) { return }
+    let fresh = st.feet.len() != rig.shoes.len()
+    if fresh {
+        st.feet.clear()
+        for _ in rig.shoes { st.feet.push(Step {}) }
+    }
+    let size = place.scale.y
+    let speed = newest_speed(player)
+    let legs = [Stance { leg: LimbPlace { upper: Transform.IDENTITY, lower: Transform.IDENTITY, end: Transform.IDENTITY, over_upper: math.Quat.IDENTITY, over_lower: math.Quat.IDENTITY, over_end: math.Quat.IDENTITY }, sole: math.Vec3.ZERO }; 8]
+    for i in 0..st.feet.len() {
+        let long = rig.shoes[i].long * size
+        legs[i] = stance_of(rig.skeleton, pose, rig.shoes[i])
+        let sole = legs[i].sole
+        let lift = std.f32.max(sole.y, 0.0) * size
+        // The height of the character is left out. A body that climbs a stair at once must not push a foot.
+        let flat = on_plan(place.point(math.Vec3.new(sole.x, 0.0, sole.z)))
+        let c = contact_of(rig, player.cues, speed, i)
+        let others = true
+        for k in 0..st.feet.len() { if k != i && !st.feet[k].down { others = false } }
+        st.feet[i].step(place, flat, lift, c, long, others, player.fading(), dt, ground)
+    }
+    st.settle(rig, mut pose, legs, place, fresh, dt)
+}
+
+/// Moves one foot on. `flat` is the sole of the clip on the plan, and `lift` its height over the ground.
+priv fn Step.step(mut f: Step, place: Transform, flat: math.Vec3, lift: f32, c: Contact, long: f32, others: bool, settling: bool, dt: f32, ground: math.Vec3 -> Ground) {
+    if !f.known || f.wanted.distance(flat) > 2.0 * long {
+        let g = ground(flat)
+        let low = c.down && (lift < LOW * long || !settling)
+        f = Step { known: true, down: low, at: math.Vec3.new(flat.x, g.height + (if low { 0.0 } else { lift }), flat.z), wanted: flat, left: math.Vec3.new(flat.x, g.height, flat.z), left_normal: g.normal, normal: g.normal, plan: Plan { end: g.height }, floor: g.height }
+        return
+    }
+    let going = flat.sub(f.wanted).scale(1.0 / dt)
+    let from = f.at
+    f.wanted = flat
+    if f.down {
+        // A foot that the clip lifts leaves. One that the body has left behind takes a step of its own.
+        // A foot that landed beside its place, to stand on one step of a stair, has not been left behind.
+        let drift = plan_distance(f.at.sub(f.plan.aside), flat)
+        let tight = if c.until.is_finite() { 0.5 * long } else { 0.1 * long }
+        let torn = drift > tight && (others || drift > 2.0 * tight)
+        if c.down && !torn {
+            let g = ground(f.at)
+            f.off_age += dt
+            f.at = math.Vec3.new(f.at.x, g.height + f.rest().y, f.at.z)
+            f.floor = g.height
+            f.normal = f.normal.lerp(g.normal, std.f32.min(1.0, dt * 20.0)).try_normalize() ?? math.Vec3.Y
+            f.speed = f.at.sub(from).scale(1.0 / dt)
+            return
+        }
+        f.down = false
+        f.left = math.Vec3.new(f.at.x, f.floor, f.at.z)
+        f.left_normal = f.normal
+        f.hop = if c.down { 0.0 } else { -1.0 }
+        f.plan = Plan { end: f.floor }
+        // The clip has moved on by one step since the foot was held, and that step is part of the way.
+        let was = flat.sub(going.scale(dt))
+        f.let_go(math.Vec3.new(f.at.x - was.x, f.at.y - f.floor, f.at.z - was.z), going.scale(-1.0), if c.down { HOP } else { std.num.clamp(0.8 * c.until, 0.05, LET_GO) })
+    }
+    // A clip that lifts the foot ends a step that it made on its own.
+    if !c.down { f.hop = -1.0 }
+    let lands = f.hop < 0.0 && c.down && f.plan.rate > 0.0 && f.plan.t + f.plan.rate * dt > 0.8
+    if c.down && f.hop < 0.0 && !lands {
+        // The motion changed while the foot was in the air, and the new one has it down. It finishes the
+        // step on its own, from where it is.
+        f.hop = 0.0
+        f.left = math.Vec3.new(from.x, ground(from).height, from.z)
+        f.left_normal = f.normal
+        f.plan = Plan { end: f.left.y }
+        let was = flat.sub(going.scale(dt))
+        f.let_go(math.Vec3.new(from.x - was.x, from.y - f.left.y, from.z - was.z), f.speed.sub(going), 0.8 * HOP)
+    }
+    if f.hop >= 0.0 { f.hop += dt }
+    let hopping = f.hop >= 0.0
+    // A foot that the clip keeps in the air for good, as in a fall, hangs over the ground below it.
+    let until = if hopping { std.f32.max(HOP - f.hop, 0.0) } else if lands { 0.0 } else { c.until }
+    let since = if hopping { f.hop } else if lands { 1.0 } else { c.since }
+    let ends = until.is_finite() && since.is_finite()
+    let next = Plan { t: 0.5 }
+    if lands { next = Plan { t: 1.0, rate: f.plan.rate } } else if ends && since + until > 0.0 { next = Plan { t: since / (since + until), rate: 1.0 / (since + until) } }
+    let landing = if !ends || hopping || lands { flat } else { on_plan(place.point(c.landing)) }
+    if ends && f.plan.rate > 0.0 && (lands || plan_distance(landing, f.plan.clip_end) < 0.005 * long) {
+        next = Plan { t: next.t, rate: next.rate, ..f.plan }
+    } else {
+        next.clip_end = landing
+        if ends { next.aside = foothold(landing, turn(place.rotation, math.Vec3.Z), long, ground) }
+        let end = ground(landing.add(next.aside))
+        next.end = end.height
+        next.end_normal = end.normal
+        if ends { next.over = f.over_edges(landing.add(next.aside), end.height, if hopping { SWING } else { c.swing }, place.scale.y, ground) } else { f.left.y = end.height }
+    }
+    // What the plan changes at once, such as the height of the landing, becomes part of the difference.
+    let was = Plan { t: std.f32.min(f.plan.t + f.plan.rate * dt, 1.0), ..f.plan }
+    let jump = was.aside.scale(was.eased()).sub(next.aside.scale(next.eased())).add(math.Vec3.new(0.0, f.height(was, lift, f.along(was, flat.add(f.rest()))) - f.height(next, lift, f.along(next, flat.add(f.rest()))), 0.0))
+    let fresh = f.plan.rate == 0.0 && next.rate > 0.0 && next.t < 0.2
+    f.off_age += dt
+    if !fresh && jump.length() > 0.000_5 * long { f.shift(jump, std.num.clamp(if ends { 0.8 * until } else { LET_GO }, 0.05, LET_GO)) }
+    f.plan = next
+    let rest = f.rest().add(next.aside.scale(next.eased()))
+    f.at = math.Vec3.new(flat.x + rest.x, f.height(next, lift, f.along(next, flat.add(rest))) + (if hopping { 0.06 * long * bump(next.t) } else { 0.0 }) + rest.y, flat.z + rest.z)
+    f.floor = std.f32.lerp(f.left.y, next.end, next.t)
+    f.normal = f.left_normal.lerp(next.end_normal, next.t).try_normalize() ?? math.Vec3.Y
+    f.speed = f.at.sub(from).scale(1.0 / dt)
+    if (hopping && f.hop >= HOP) || lands {
+        let g = ground(f.at)
+        f.down = true
+        f.hop = -1.0
+        f.let_go(math.Vec3.new(0.0, f.at.y - g.height, 0.0), math.Vec3.ZERO, 0.1)
+        f.floor = g.height
+    }
+}
+
+/// How low a foot is that lands, as a part of the leg.
+priv const LOW: f32 = 0.02
+
+/// The height of the sole on a plan, without the difference that is dying away. Mixed clips have a standing foot a little above the ground or in it, so
+/// the clip's own height counts only between the two ends.
+///
+/// `along` is how much of the way over the ground is done. The line follows that and not the time, so on a
+/// slope it is the ground itself.
+priv fn Step.height(f: Step, p: Plan, lift: f32, along: f32) -> f32 {
+    let own = if p.rate == 0.0 { lift } else { lift * std.f32.smoothstep(0.0, 0.2, p.t) * std.f32.smoothstep(0.0, 0.2, 1.0 - p.t) }
+    // The higher one of the clip's own lift and what the edges need, without a corner between them.
+    let edge = p.over * clear(p.t)
+    let soft = 0.2 * p.over
+    std.f32.lerp(f.left.y, p.end, along) + 0.5 * (own + edge + std.f32.sqrt((own - edge) * (own - edge) + soft * soft) - soft)
+}
+
+/// How much of the way from where the foot left to where it lands is done at `here`. On the spot, the
+/// time says it.
+priv fn Step.along(f: Step, p: Plan, here: math.Vec3) -> f32 {
+    let span = on_plan(p.clip_end.add(p.aside).sub(f.left))
+    let long = span.length_sq()
+    if p.rate == 0.0 || long < 0.002 { return p.t }
+    let done = std.num.clamp(on_plan(here.sub(f.left)).dot(span) / long, 0.0, 1.0)
+    // A foot that lands a little short is on the ground all the same.
+    std.f32.lerp(done, 1.0, std.f32.smoothstep(0.7, 0.95, p.t))
+}
+
+/// How the height that clears an edge comes and goes: 0 at both ends of a step and 1 for most of it.
+@inline(always)
+priv fn clear(t: f32) -> f32 { std.f32.smoothstep(0.0, 0.25, t) * std.f32.smoothstep(0.0, 0.25, 1.0 - t) }
+
+/// The difference that still shows.
+priv fn Step.rest(f: Step) -> math.Vec3 { if f.off_age < f.off_seconds { left_of(f.off, f.off_age / f.off_seconds) } else { math.Vec3.ZERO } }
+
+/// Starts to let a difference die away.
+priv fn Step.let_go(mut f: Step, off: math.Vec3, speed: math.Vec3, seconds: f32) {
+    f.off = fall(off, speed, seconds)
+    f.off_age = 0.0
+    f.off_seconds = seconds
+}
+
+/// Adds `off` to the difference that is dying away, and keeps its speed.
+priv fn Step.shift(mut f: Step, off: math.Vec3, seconds: f32) {
+    let left = f.rest()
+    let speed = if f.off_age < f.off_seconds { left_speed(f.off, f.off_age / f.off_seconds).scale(1.0 / f.off_seconds) } else { math.Vec3.ZERO }
+    f.let_go(left.add(off), speed, seconds)
+}
+
+/// How much of the way aside is done.
+priv fn Plan.eased(p: Plan) -> f32 { std.f32.smoothstep(0.0, 1.0, p.t) }
+
+/// How much higher than the straight line the foot must be in the middle, to clear what is on its way.
+priv fn Step.over_edges(f: Step, to: math.Vec3, end: f32, swing: Swing, size: f32, ground: math.Vec3 -> Ground) -> f32 {
+    let over: f32 = 0.0
+    let start = Plan { end: end, rate: 1.0 }
+    for i in 0..7 {
+        let u = (i + 1).to_f32() / 8.0
+        // Edges are where heights jump, so the ground just ahead and just behind counts too.
+        for beside in [-0.06f32, 0.0, 0.06] {
+            let along = std.num.clamp(swing.along[i] + beside, 0.0, 1.0)
+            let g = ground(math.Vec3.new(f.left.x + (to.x - f.left.x) * along, 0.0, f.left.z + (to.z - f.left.z) * along))
+            let done = std.num.clamp(swing.along[i], 0.0, 1.0)
+            let line = std.f32.lerp(f.left.y, end, done)
+            let need = g.height + 0.02 * size
+            if g.height - line <= 0.03 * size || f.height(Plan { t: u, ..start }, swing.high[i] * size, done) >= need { continue }
+            over = std.f32.max(over, (need - line) / clear(u))
+        }
+    }
+    over
+}
+
+/// How far a foot lands beside `at`, so that its heel and its toe are on the same piece of ground. It
+/// looks along `ahead` for the nearest place where they are, and gives nothing when there is none.
+priv fn foothold(at: math.Vec3, ahead: math.Vec3, long: f32, ground: math.Vec3 -> Ground) -> math.Vec3 {
+    for k in 0..11 {
+        let far = ((k + 1) / 2).to_f32() * 0.04 * long * (if k % 2 == 0 { 1.0 } else { -1.0 })
+        let to = at.add(ahead.scale(far))
+        let g = ground(to)
+        let level = true
+        for d in [-0.08 * long, 0.16 * long] {
+            let there = ground(to.add(ahead.scale(d)))
+            // Where a slope takes the ground to at that distance.
+            let slope = if g.normal.y > 0.1 { -(g.normal.x * ahead.x + g.normal.z * ahead.z) / g.normal.y } else { 0.0 }
+            if (there.height - g.height - slope * d).abs() > 0.03 * long { level = false }
+        }
+        if level { return ahead.scale(far) }
+    }
+    math.Vec3.ZERO
+}
+
+/// `p` without its height.
+@inline(always)
+priv fn on_plan(p: math.Vec3) -> math.Vec3 { math.Vec3 { x: p.x, y: 0.0, z: p.z } }
+
+priv fn plan_distance(a: math.Vec3, b: math.Vec3) -> f32 {
+    let x = a.x - b.x
+    let z = a.z - b.z
+    std.f32.sqrt(x * x + z * z)
+}
+
+/// 0 at both ends of a step and 1 in the middle.
+@inline(always)
+priv fn bump(t: f32) -> f32 { 4.0 * t * (1.0 - t) }
+
+/// The most that a foot tilts with the ground, in radians.
+priv const TILT: f32 = 0.7
+priv const TILT_COS: f32 = 0.764_842_2
+/// The part of its length that a leg may stretch to.
+priv const STRETCH: f32 = 0.98
+
+/// Puts the hips where the standing legs reach, and bends the legs.
+priv fn Steps.settle(mut st: Steps, rig: Rig, mut pose: Pose, legs: [Stance; 8], place: Transform, fresh: bool, dt: f32) {
+    let s = rig.skeleton
+    let back = place.inverse()
+    let sum: f32 = 0.0
+    for f in st.feet { sum += f.floor }
+    let floor = sum / st.feet.len().to_f32()
+    if fresh {
+        st.floor = floor
+        st.floor_speed = 0.0
+        st.drop = 0.0
+        st.drop_speed = 0.0
+    }
+    let next = motion.sample(motion.Spring { duration: 0.12, bounce: 0.0 }, st.floor, st.floor_speed, floor, dt)
+    st.floor = next.x
+    st.floor_speed = next.v
+    let sink = (st.floor - place.pos.y) / place.scale.y
+    // Where each ankle goes, in the model, and how the foot is turned.
+    let ankles: [(math.Vec3, math.Quat); 8] = [(math.Vec3.ZERO, math.Quat.IDENTITY); 8]
+    let count = std.num.min(st.feet.len(), MOST_FEET)
+    let lower = sink
+    for i in 0..count {
+        let shoe = rig.shoes[i]
+        let ankle = legs[i].leg.end
+        let tilt = lean_with(turn(back.rotation, st.feet[i].normal))
+        let to = back.point(st.feet[i].at).add(turn(tilt, ankle.pos.sub(legs[i].sole)))
+        ankles[i] = (to, tilt.mul(ankle.rotation))
+        let hip = legs[i].leg.upper.pos
+        let long = shoe.long * STRETCH
+        let x = to.x - hip.x
+        let z = to.z - hip.z
+        let up = long * long - x * x - z * z
+        if up <= 0.0 { continue }
+        // The highest that the hips may rise by, so that this leg still reaches. A foot in the air asks for
+        // less the farther it is from both ends of its step.
+        let f = st.feet[i]
+        // A foot in the air counts more and more as its landing comes near.
+        let slack = if f.down { 0.0 } else if f.plan.rate > 0.0 { std.f32.smoothstep(0.0, 0.6, 1.0 - f.plan.t) * shoe.long } else { shoe.long }
+        let most = to.y + std.f32.sqrt(up) - hip.y + slack
+        lower = soft_min(lower, most, 0.05 * long)
+    }
+    // A leg that is stretched pulls the hips down at once, because its foot must not slide. When it lets
+    // go, they come up again softly.
+    let pulled = lower - sink
+    let eased = motion.sample(motion.Spring { duration: 0.25, bounce: 0.0 }, st.drop, st.drop_speed, 0.0, dt)
+    if pulled <= eased.x || fresh {
+        st.drop_speed = if fresh { 0.0 } else { (pulled - st.drop) / dt }
+        st.drop = pulled
+    } else {
+        st.drop_speed = eased.v
+        st.drop = eased.x
+    }
+    lower = sink + st.drop
+    let h = rig.hips.to_u64()
+    let over = if s.parent(rig.hips) is .Some(p) { s.place(pose, p) } else { Transform.IDENTITY }
+    pose.joints[h].pos = over.inverse().point(over.point(pose.joints[h].pos).add(math.Vec3.new(0.0, lower, 0.0)))
+    for i in 0..count {
+        let limb = rig.shoes[i].foot.limb
+        // Lowering the hips has moved the whole leg down, and has turned nothing.
+        let leg = legs[i].leg
+        leg.upper.pos.y += lower
+        leg.lower.pos.y += lower
+        leg.end.pos.y += lower
+        // The knee is a hinge, so the way it points turns with the leg. A fixed way would flip when the
+        // leg swings through it.
+        let pole = rig.shoes[i].foot.knee
+        if pole is .Some(k) {
+            let way = ankles[i].0.sub(leg.upper.pos)
+            pole = .Some(math.Vec3.Y.neg().cross(k).cross(way))
+        }
+        // A foot in the air may stay a little behind, so that its knee does not snap straight.
+        let f = st.feet[i]
+        let soft = if f.down { 0.0 } else if f.plan.rate > 0.0 { 0.12 * bump(f.plan.t) } else { 0.12 }
+        let bent = bend_limb(mut pose, limb, leg, ankles[i].0, Reach { pole, soft: soft * rig.shoes[i].long, keep_end: false })
+        pose.joints[limb.end.to_u64()].rotation = unit(bent.over_end.conjugate().mul(ankles[i].1))
+    }
+}
+
+/// The turn that puts a sole on ground that faces `n`, but no farther than a foot tilts.
+priv fn lean_with(n: math.Vec3) -> math.Quat {
+    if n.y > 0.999_999 { return math.Quat.IDENTITY }
+    let whole = math.Quat.from_rotation_arc(math.Vec3.Y, n)
+    if n.y >= TILT_COS { return whole }
+    let lean = log(whole)
+    exp(lean.scale(TILT / lean.length()))
+}
+
+/// The smaller of two numbers, without a corner where they cross. It is never above either.
+priv fn soft_min(a: f32, b: f32, soft: f32) -> f32 {
+    let near_by = std.f32.max(soft - (a - b).abs(), 0.0)
+    std.f32.min(a, b) - near_by * near_by / (4.0 * soft)
+}

@@ -37,7 +37,7 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |
 | 19 | Platforms and packaging | Windows as the development machine | Linux, macOS, the web, a shippable folder |
 | 20 | Docs and examples | The design document, the generated API listing, four example games | A guide for people and agents, more examples, the website |
-| 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs | Drawing it, foot locking, GPU skinning |
+| 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, planted feet, 2D sprites and rigs, characters imported from glTF. A state that restores exactly | Choosing clips by motion matching, morph targets |
 | 22 | Particles and effects | `engine/fx` describes and simulates 15 finished effects, and `engine/vfx` runs and draws them on the GPU with the same bits. A million particles take about 1.9 ms on an RTX 3090 at 2560 by 1440 (measured by its worker) | Smoke in the fog of `engine/air`, a place in the renderer |
 | 23 | Virtual geometry | `engine/clusters` prepares meshes, and `engine/vgeo` culls, selects, draws and resolves them on the GPU, with streaming. A canyon of 842 million triangles takes about 1.2 ms on an RTX 3090 at 2560 by 1440, without lighting (measured) | Less popping, cut-out and moving meshes, a place in the renderer |
 | 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |

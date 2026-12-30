@@ -4,19 +4,27 @@
 /// The method is David Bollo's, "Inertialization: High-Performance Animation Transitions in Gears of
 /// War", GDC 2018. This version fades each axis of an offset on its own, where the talk fades its
 /// length only. An offset that changes direction then keeps its velocity too.
+///
+/// The curve is not the talk's quintic. An offset `d` that dies away over `T` seconds on a quintic has a
+/// largest acceleration of 5.77 d / T^2, and a speed `v` costs 3.94 v / T more. Here the offset is pushed
+/// evenly, coasts for a third of the time, and is braked with the same force. That needs 4.5 d / T^2 and
+/// 2.67 v / T, while a crossfade on a smoothstep needs 6 d / T^2.
 namespace anim
 
-/// How one number dies away: its value, its speed and its bend at the start, over a span of 1.
+/// How one number dies away over a span of 1: its value and its speed at the start, the force that
+/// pushes it to 0, when the push ends, and when the brake begins. The brake is as strong as the push.
 @derive(Copy, Eq)
-priv struct Fall { priv at: math.Vec3, priv speed: math.Vec3, priv bend: math.Vec3 }
+priv struct Fall { priv at: math.Vec3, priv speed: math.Vec3, priv force: math.Vec3, priv push: math.Vec3, priv brake: math.Vec3 }
 
-@derive(Eq)
-priv struct Offset { priv pos: Fall, priv turn: Fall, priv scale: Fall }
+@derive(Copy, Eq)
+priv struct Offset { priv pos: Fall, priv turn: Fall }
 
 /// The difference between what was shown and what plays now, on its way to nothing.
 @derive(Eq)
 pub struct Inertia {
     priv joints: Vec<Offset> = []
+    /// One for each joint when any scale differs, and else empty.
+    priv scales: Vec<Fall> = []
     priv values: Vec<Fall> = []
     priv seconds: f32 = 0.0
     priv age: f32 = 0.0
@@ -25,16 +33,36 @@ pub struct Inertia {
 /// No difference.
 pub fn Inertia.new() -> Inertia { Inertia {} }
 
-/// The fall for a number that starts at `at` and changes by `speed` a second, over `seconds`. The bend
-/// is the talk's: none, unless the number runs through zero so fast that it has to brake.
+/// The part of the time that an offset coasts.
+priv const COAST: f32 = 0.333_333_34
+
+/// The fall for a number that starts at `at` and changes by `speed` a second, over `seconds`.
 priv fn fall(at: math.Vec3, speed: math.Vec3, seconds: f32) -> Fall {
     let v = speed.scale(seconds)
-    Fall { at, speed: v, bend: math.Vec3 { x: bend_of(at.x, v.x), y: bend_of(at.y, v.y), z: bend_of(at.z, v.z) } }
+    let x = force_of(at.x, v.x)
+    let y = force_of(at.y, v.y)
+    let z = force_of(at.z, v.z)
+    Fall { at, speed: v, force: math.Vec3 { x: x.0, y: y.0, z: z.0 }, push: math.Vec3 { x: x.1, y: y.1, z: z.1 }, brake: math.Vec3 { x: x.2, y: y.2, z: z.2 } }
 }
 
-priv fn bend_of(x: f32, v: f32) -> f32 {
-    let s: f32 = if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else if v > 0.0 { -1.0 } else { 1.0 }
-    s * std.f32.max(0.0, -8.0 * v * s - 20.0 * x * s)
+/// The force, the end of the push and the start of the brake that take `x` with the speed `v` to rest at
+/// 0 at the time 1.
+///
+/// The push lasts `s` and the brake `e`, and together they last `b`. The speed gives `v = f * (s - e)`,
+/// and the place gives `f^2 * (2b - b^2) - 2 f (2x + v) - v^2 = 0`. When the speed is so large that the
+/// brake would last less than nothing, the coast is left out, and then it always fits.
+priv fn force_of(x: f32, v: f32) -> (f32, f32, f32) {
+    let q = 2.0 * x + v
+    if q == 0.0 && v == 0.0 { return (0.0, 0.0, 1.0) }
+    for b in [1.0 - COAST, 1.0] {
+        let m = b * (2.0 - b)
+        let root = std.f32.sqrt(q * q + m * v * v)
+        let f = (if q < 0.0 { q - root } else { q + root }) / m
+        let r = v / f
+        if r.abs() <= b { return (f, 0.5 * (b + r), 1.0 - 0.5 * (b - r)) }
+    }
+    // Only rounding gets here, at the edge where the whole time is one brake.
+    (-v.abs() * (if x < 0.0 { -1.0 } else { 1.0 }), 0.0, 0.0)
 }
 
 /// Starts to blend from what was shown to what plays now, over `seconds`.
@@ -44,12 +72,27 @@ priv fn bend_of(x: f32, v: f32) -> f32 {
 /// speed, so neither the pose nor its velocity jumps.
 pub fn Inertia.start(mut n: Inertia, shown: Pose, before: Pose, now: Pose, next: Pose, gap: f32, seconds: f32) {
     n.joints.clear()
+    n.scales.clear()
     n.values.clear()
     n.seconds = seconds
     n.age = 0.0
+    let joints = shown.joints.len()
+    let alike = before.joints.len() == joints && now.joints.len() == joints && next.joints.len() == joints
+    let values = shown.values.len()
+    if !alike || before.values.len() != values || now.values.len() != values || next.values.len() != values { return }
     if !(seconds > 0.0) || !(gap > 0.0) { return }
     let rate = 1.0 / gap
-    for i in 0..shown.joints.len() {
+    for i in 0..joints {
+        let s = shown.joints[i].scale
+        if s == before.joints[i].scale && s == now.joints[i].scale && s == next.joints[i].scale { continue }
+        for k in 0..joints {
+            let off = shown.joints[k].scale.sub(now.joints[k].scale)
+            let off_next = shown.joints[k].scale.scale(2.0).sub(before.joints[k].scale).sub(next.joints[k].scale)
+            n.scales.push(fall(off, off_next.sub(off).scale(rate), seconds))
+        }
+        break
+    }
+    for i in 0..joints {
         let s = shown.joints[i]
         let b = before.joints[i]
         let t0 = now.joints[i]
@@ -61,12 +104,9 @@ pub fn Inertia.start(mut n: Inertia, shown: Pose, before: Pose, now: Pose, next:
         let going = unit(s.rotation.mul(b.rotation.conjugate())).mul(s.rotation)
         let spin = log(turned)
         let spin_next = nearest_turn(log(unit(going.mul(t1.rotation.conjugate()))), spin)
-        let size = s.scale.sub(t0.scale)
-        let size_next = s.scale.scale(2.0).sub(b.scale).sub(t1.scale)
         n.joints.push(Offset {
             pos: fall(off, off_next.sub(off).scale(rate), seconds)
             turn: fall(spin, spin_next.sub(spin).scale(rate), seconds)
-            scale: fall(size, size_next.sub(size).scale(rate), seconds)
         })
     }
     for i in 0..shown.values.len() {
@@ -93,29 +133,49 @@ pub fn Inertia.active(n: Inertia) -> bool { !n.joints.is_empty() || !n.values.is
 pub fn Inertia.apply(mut n: Inertia, s: Skeleton, mut pose: Pose, dt: f32) {
     if !n.active() { return }
     n.age += dt
-    if n.age >= n.seconds {
+    if n.age >= n.seconds || pose.joints.len() != n.joints.len() || pose.values.len() != n.values.len() {
         n.joints.clear()
+        n.scales.clear()
         n.values.clear()
         return
     }
-    // The three quintics that start with only a value, only a speed or only a bend, and end at rest.
     let u = n.age / n.seconds
-    let u2 = u * u
-    let u3 = u2 * u
-    let k0 = 1.0 - u3 * (10.0 - u * (15.0 - 6.0 * u))
-    let k1 = u - u3 * (6.0 - u * (8.0 - 3.0 * u))
-    let k2 = 0.5 * u2 - u3 * (1.5 - u * (1.5 - 0.5 * u))
     for i in 0..n.joints.len() {
         let o = n.joints[i]
         let p = pose.joints[i]
-        pose.joints[i] = Transform {
-            pos: p.pos.add(o.pos.left(k0, k1, k2))
-            rotation: unit(exp(o.turn.left(k0, k1, k2)).mul(p.rotation))
-            scale: p.scale.add(o.scale.left(k0, k1, k2))
-        }
+        pose.joints[i].pos = p.pos.add(left_of(o.pos, u))
+        pose.joints[i].rotation = unit(exp(left_of(o.turn, u)).mul(p.rotation))
     }
-    for i in 0..n.values.len() { if !s.values[i].whole { pose.values[i] += n.values[i].left(k0, k1, k2).x } }
+    for i in 0..n.scales.len() { pose.joints[i].scale = pose.joints[i].scale.add(left_of(n.scales[i], u)) }
+    for i in 0..n.values.len() { if !s.values[i].whole { pose.values[i] += left_of(n.values[i], u).x } }
+}
+
+/// How fast what is left of a fall changes at the part `u` of its time, in units over the whole span.
+priv fn left_speed(f: Fall, u: f32) -> math.Vec3 {
+    math.Vec3 {
+        x: speed_on(f.speed.x, f.force.x, f.push.x, f.brake.x, u)
+        y: speed_on(f.speed.y, f.force.y, f.push.y, f.brake.y, u)
+        z: speed_on(f.speed.z, f.force.z, f.push.z, f.brake.z, u)
+    }
+}
+
+priv fn speed_on(speed: f32, force: f32, push: f32, brake: f32, u: f32) -> f32 {
+    speed - force * (u - std.f32.max(u - push, 0.0) - std.f32.max(u - brake, 0.0))
+}
+
+/// What is left of a fall at the part `u` of its time.
+@inline(always)
+priv fn left_of(f: Fall, u: f32) -> math.Vec3 {
+    math.Vec3 {
+        x: left_on(f.at.x, f.speed.x, f.force.x, f.push.x, f.brake.x, u)
+        y: left_on(f.at.y, f.speed.y, f.force.y, f.push.y, f.brake.y, u)
+        z: left_on(f.at.z, f.speed.z, f.force.z, f.push.z, f.brake.z, u)
+    }
 }
 
 @inline(always)
-priv fn Fall.left(f: Fall, k0: f32, k1: f32, k2: f32) -> math.Vec3 { f.at.scale(k0).add(f.speed.scale(k1)).add(f.bend.scale(k2)) }
+priv fn left_on(at: f32, speed: f32, force: f32, push: f32, brake: f32, u: f32) -> f32 {
+    let a = std.f32.max(u - push, 0.0)
+    let b = std.f32.max(u - brake, 0.0)
+    at + speed * u - 0.5 * force * (u * u - a * a - b * b)
+}

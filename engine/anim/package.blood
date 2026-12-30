@@ -3,13 +3,180 @@
 /// One player, one set of blending rules and one kind of state machine serve skeletons, 2D bone rigs
 /// and sprites. `animator.play(run, fade: 0.2)` keeps the velocity of every joint through the change.
 ///
+/// # Where to look
+///
+/// `engine/anim/api.md` lists every public type and function. The guide below has three complete programs.
+/// `examples/walkers` is a small game with a character from a file, and `examples/anim_check` one with a
+/// character made by code.
+///
+/// | You want | Use |
+/// |---|---|
+/// | Sprite frames with marks | `sprite_rig`, `Player`, `Sheet.cell` |
+/// | A skeleton with clips | `Skeleton.build`, `Rig.new`, `Rig.add`, `Rig.find` |
+/// | A mix by speed or direction | `Rig.add_line`, `Rig.add_plane`, `Player.steer` |
+/// | States with ways between them | `Graph`, `Machine`, `Graph.problems` in a test |
+/// | A wave or a breath on top | `Layer`, `Skeleton.mask_below`, `ClipSource.additive` |
+/// | Feet that stand still | `Rig.add_feet`, `Animator.stand`, `find_steps` for clips without marks |
+/// | A hand on a handle, a look, a tail | `Skeleton.reach`, `Skeleton.look`, `Skeleton.solve_chain`, `Sway` |
+/// | All of it in a world | `Part`, `System_for_animate`, `System_for_skin`, in the order that `module.blood` gives |
+/// | To know what went wrong | `Animator.problem`, `Part.problems`, `Pose.problem` |
+/// | To save and go on | `Animator.save`, `Animator.restore`, `Machine.resume`, or `.clone()` |
+///
+/// # A sprite with marks
+///
+/// ```blood
+/// namespace game
+///
+/// /// A coin that spins and shines, until it is taken.
+/// pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, anim.Error } {
+///     // A sheet of 4 columns and 3 rows. Frames count from 0 at the top left. A mark names a frame of the strip.
+///     let sheet = anim.Sheet { columns: 4, rows: 3 }
+///     let rig = anim.sprite_rig([
+///         anim.Strip { name: "spin", frames: anim.frames(0, 8), rate: 12.0, marks: [(5, "shine")] },
+///         anim.Strip { name: "taken", frames: [8, 9, 10], rate: 20.0, loops: false },
+///     ])?
+///     let spin = rig.find("spin")?
+///     let taken = rig.find("taken")?
+///     let coin = anim.Player.new()
+///     let shone: u64 = 0
+///     for step in 0..100 {
+///         // Playing what plays already does nothing, so this may run every step.
+///         coin.play(if step < 80 { spin } else { taken }, fade: 0.0)
+///         coin.advance(rig, 1.0 / 60.0)
+///         for mark in coin.drain() { if mark == "shine" { shone += 1 } }
+///     }
+///     let part = sheet.cell(coin.pose.frame())
+///     std.sys.Stdio.write_out("shone $shone times, and shows ${part.left} to ${part.right} across and ${part.top} to ${part.bottom} down\n")?
+///     assert shone == 2 && coin.ended() && coin.pose.frame() == 10 && coin.problem is .None
+/// }
+/// ```
+///
+/// # A character from a file
+///
+/// `walkers.import` is `examples/walkers/import.blood`, about 150 lines that turn what `engine/assets` reads
+/// into a skeleton, clips and vertices. Copy that file into your game.
+///
+/// ```blood
+/// namespace game
+///
+/// /// A character from a glTF file walks for two seconds, and its skin is ready to draw.
+/// pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, assets.Error, anim.Error } {
+///     let bytes = std.sys.Fs.read("examples/walkers/assets/rogue.glb")?
+///     let file = walkers.import(assets.read_gltf("rogue.glb", bytes, [])?)?
+///     let sk = file.skeleton
+///     let feet = [
+///         anim.Foot { limb: sk.limb("upperleg.l", "lowerleg.l", "foot.l")?, toe: sk.joint("toes.l"), down: "left down", up: "left up" },
+///         anim.Foot { limb: sk.limb("upperleg.r", "lowerleg.r", "foot.r")?, toe: sk.joint("toes.r"), down: "right down", up: "right up" },
+///     ]
+///     // The file does not say how fast the character walks or when its feet stand. This finds it out.
+///     let rig = anim.Rig.new(sk.clone())
+///     let walk = rig.add(file.walk_clip("Walking_A", feet, sk.named("root")?)?)?
+///     let hero = anim.Animator { rig: anim.RigId {} }
+///     let place = anim.Transform.IDENTITY
+///     hero.play(walk)
+///     for _ in 0..120 {
+///         hero.advance(rig, 1.0 / 60.0)
+///         place = place.mul(hero.player.travel)
+///     }
+///     hero.finish(rig)
+///     // On the graphics card, a shader does this with `hero.skin`.
+///     let pos: Vec<math.Vec3> = []
+///     let normals: Vec<math.Vec3> = []
+///     anim.skin_mesh(file.vertices, hero.skin, mut pos, mut normals)
+///     std.sys.Stdio.write_out("${sk.len()} joints and ${pos.len()} vertices walked ${place.pos.z} units\n")?
+///     assert (place.pos.z - 2.0 * rig.speed(walk)).abs() < 0.01 && hero.skin.len() == sk.len() && hero.problem() is .None
+/// }
+/// ```
+///
+/// # Reaching, and feet on uneven ground
+///
+/// ```blood
+/// namespace game
+///
+/// /// A character stands with each foot on its own step, and reaches for a button.
+/// pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, anim.Error } {
+///     // Each place is seen from the parent. The soles are at height 0. The character looks along Z.
+///     let joints: Vec<anim.Joint> = [anim.Joint { name: "hips", rest: anim.Transform.at(math.Vec3.new(0.0, 0.9, 0.0)) }]
+///     for limb in [("left leg", math.Vec3.new(0.1, 0.0, 0.0), 0.45f32), ("right leg", math.Vec3.new(-0.1, 0.0, 0.0), 0.45), ("left arm", math.Vec3.new(0.2, 0.5, 0.0), 0.3)] {
+///         let first = joints.len().to_u32()
+///         let bone = anim.Transform.at(math.Vec3.new(0.0, -limb.2, 0.0))
+///         joints.push(anim.Joint { name: "${limb.0} 1", parent: .Some(0), rest: anim.Transform.at(limb.1) })
+///         joints.push(anim.Joint { name: "${limb.0} 2", parent: .Some(first), rest: bone })
+///         joints.push(anim.Joint { name: "${limb.0} 3", parent: .Some(first + 1), rest: bone })
+///     }
+///     let rig = anim.Rig.new(anim.Skeleton.build(joints)?)
+///     let sk = rig.skeleton.clone()
+///     let stand = rig.add(anim.ClipSource { name: "stand", seconds: 1.0, loops: true })?
+///     let forward = Option.Some(math.Vec3.Z)
+///     rig.add_feet(0, [
+///         anim.Foot { limb: sk.limb("left leg 1", "left leg 2", "left leg 3")?, down: "left down", up: "left up", knee: forward },
+///         anim.Foot { limb: sk.limb("right leg 1", "right leg 2", "right leg 3")?, down: "right down", up: "right up", knee: forward },
+///     ])?
+///     let arm = sk.limb("left arm 1", "left arm 2", "left arm 3")?
+///     // The button is in the model: a place of the world goes through `place.inverse().point(..)` first.
+///     let button = math.Vec3.new(0.3, 1.2, 0.4)
+///     let hero = anim.Animator { rig: anim.RigId {} }
+///     let place = anim.Transform.IDENTITY
+///     hero.play(stand)
+///     for _ in 0..60 {
+///         hero.advance(rig, 1.0 / 60.0)
+///         // The ground under the left foot is a step of 0.2 units.
+///         hero.stand(rig, place, 1.0 / 60.0) { p => anim.Ground { height: if p.x > 0.0 { 0.2 } else { 0.0 } } }
+///         let _ = rig.skeleton.reach(mut hero.pose, arm, button, pole: .Some(math.Vec3.Z.neg()))
+///         hero.finish(rig)
+///     }
+///     let hand = hero.model[arm.end.to_u64()].pos()
+///     let feet = (hero.model[sk.named("left leg 3")?.to_u64()].pos().y, hero.model[sk.named("right leg 3")?.to_u64()].pos().y)
+///     std.sys.Stdio.write_out("the hand is ${hand.distance(button)} from the button, and the feet are at ${feet.0} and ${feet.1}\n")?
+///     assert hand.distance(button) < 0.001 && (feet.0 - 0.2).abs() < 0.001 && feet.1.abs() < 0.001 && hero.problem() is .None
+/// }
+/// ```
+///
+/// # Spaces, units and limits
+///
+/// - **Axes.** Right-handed with Y up. A character looks along Z, and its left is at positive X. A 2D rig
+///   lies in the XY plane and turns about Z, anticlockwise.
+/// - **Units.** Lengths are the units of the mesh, which are metres in a glTF file. Angles are radians. Times
+///   are seconds. A clip, a fade and a mark count in seconds. `Play.from` and `Player.phase` go from 0 to 1.
+/// - **Joint space.** `Pose.joints` and every track are seen from the parent joint. A point is scaled, then
+///   turned, then moved.
+/// - **Model space.** `Animator.model`, `Skeleton.place`, and the targets of `reach`, `look`, `solve_chain`
+///   and `plant` are seen from the character. `place.inverse().point(p)` takes a point of the world there.
+/// - **World space.** `Steps.advance`, `Animator.stand` and `Sway.advance` take the place of the character,
+///   and ask for the ground in the world. That is why feet can stay while the character moves.
+/// - **Matrices.** `Animator.skin` has one `Matrix` a joint, three rows of four `f32`, 48 bytes. A shader moves
+///   a point with `dot(row, vec4(p, 1))`. `Matrix.to_mat4` gives four columns.
+/// - **Order in a step.** Say what plays, `advance`, move the character by `player.travel`, `stand`, then
+///   `reach` and `look`, then `sway`, then `finish`.
+/// - **Who owns what.** A `Rig` never changes while it plays, and many characters share it. An `Animator`
+///   owns its state. A motion belongs to the rig that gave it, and another rig refuses it.
+/// - **Refusals.** Building a clip, a skeleton or a rig fails with an `Error` that names the part and the
+///   fix. While the game runs, nothing fails and nothing stops the program. A wrong joint, a pose of another
+///   rig or a number that is not finite changes nothing and is written into `problem`.
+/// - **Scale.** Skinning is exact with any scale of any joint. Inverse kinematics and the feet need joints
+///   above and in the limb that scale every axis alike, and so do correct normals from `skin_mesh`.
+/// - **Feet.** Clips need one mark where a foot lands and one where it leaves. One rig has at most 8 feet. When
+///   a character runs down steep stairs, a foot in the air may cut a step for a moment.
+/// - **Sizes.** A rig holds 16,384 clips. A vertex follows four joints. Marks that nobody drains are kept up
+///   to 32 a player.
+/// - **Not here.** Drawing, morph targets as shapes (they arrive as named values), motion matching, and
+///   moving a clip to a skeleton with other proportions.
+///
+/// # How good it is
+///
+/// `blood run --release anim_check.main` prints the quality of fades, reaching and feet, and takes `fades`,
+/// `reach` or `feet`. `blood run --release walkers.main -- feet` does it for the character from the file.
+/// `blood run --release anim_check.speed.main` prints what 1,000 animators cost and allocate.
+///
+/// # Sources
+///
 /// The core needs no world: `Skeleton`, `Clip`, `Rig`, `Player`, `Graph`, the solvers and the springs
 /// are plain functions over plain data. `module.blood` puts them in a `sack` world.
 ///
 /// The code is original. The methods come from these papers and talks, which the files name too:
 /// David Bollo's "Inertialization" (GDC 2018), "FABRIK" by Andreas Aristidou and Joan Lasenby (2011),
-/// and gradient band interpolation from Rune Skovbo Johansen's thesis (2009). Springs and easing curves
-/// are those of Blood's own `motion` package.
+/// and gradient band interpolation and planned footfalls from Rune Skovbo Johansen's thesis (2009).
+/// Springs and easing curves are those of Blood's own `motion` package.
 Package {
     name: "anim"
     version: "0.1.0"

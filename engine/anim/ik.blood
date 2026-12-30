@@ -21,11 +21,45 @@ pub struct Reach {
 }
 
 /// Bends a limb so that its end is at `target`, or as near as the bones allow. It returns the distance
-/// that is left at full weight.
+/// that is left at full weight. When the limb or the pose does not fit the skeleton, the pose stays as
+/// it is, `Pose.problem` says why, and the distance is infinite.
 pub fn Skeleton.reach(s: Skeleton, mut pose: Pose, limb: Limb, target: math.Vec3, how: Reach = Reach {}) -> f32 {
-    let upper = s.place(pose, limb.upper)
-    let lower = s.place(pose, limb.lower)
-    let end = s.place(pose, limb.end)
+    if !(fits(s, pose) && joined(s, limb) && finite3(target)) {
+        s.refuse_reach(mut pose, limb, target)
+        return std.f32.INFINITY
+    }
+    let l = leg_of(s, pose, limb)
+    bend_limb(mut pose, limb, l, target, how).left
+}
+
+/// Where the joints of a limb are in the model, and the rotations that they hang on.
+@derive(Copy)
+priv struct LimbPlace {
+    priv upper: Transform
+    priv lower: Transform
+    priv end: Transform
+    priv over_upper: math.Quat
+    priv over_lower: math.Quat
+    priv over_end: math.Quat
+}
+
+/// Walks up the skeleton once for the whole limb.
+priv fn leg_of(s: Skeleton, pose: Pose, limb: Limb) -> LimbPlace {
+    let top = if s.parent(limb.upper) is .Some(p) { s.place(pose, p) } else { Transform.IDENTITY }
+    let upper = top.mul(pose.joints[limb.upper.to_u64()])
+    let over_lower = if s.parent(limb.lower) == .Some(limb.upper) { upper } else { s.place(pose, s.parent(limb.lower) ?? limb.upper) }
+    let lower = over_lower.mul(pose.joints[limb.lower.to_u64()])
+    let over_end = if s.parent(limb.end) == .Some(limb.lower) { lower } else { s.place(pose, s.parent(limb.end) ?? limb.lower) }
+    LimbPlace { upper, lower, end: over_end.mul(pose.joints[limb.end.to_u64()]), over_upper: top.rotation, over_lower: over_lower.rotation, over_end: over_end.rotation }
+}
+
+/// What a bent limb left: the distance to the target, and the rotation that its end hangs on now.
+@derive(Copy)
+priv struct Bent { priv left: f32, priv over_end: math.Quat }
+
+/// The work of `Skeleton.reach`, for a limb whose places are known.
+priv fn bend_limb(mut pose: Pose, limb: Limb, l: LimbPlace, target: math.Vec3, how: Reach) -> Bent {
+    let (upper, lower, end) = (l.upper, l.lower, l.end)
     let a = upper.pos
     let la = lower.pos.distance(a)
     let lb = end.pos.distance(lower.pos)
@@ -37,23 +71,26 @@ pub fn Skeleton.reach(s: Skeleton, mut pose: Pose, limb: Limb, target: math.Vec3
     let swing = math.Quat.from_rotation_arc(was, way)
     let knee_was = across(lower.pos.sub(a), was)
     let wanted = if how.pole is .Some(p) { p } else { turn(swing, knee_was ?? math.Vec3.ZERO) }
-    let bend = across(wanted, way) ?? turn(swing, knee_was ?? any_across(was))
+    let side = across(wanted, way) ?? turn(swing, knee_was ?? any_across(was))
     let along: f32 = if d > 0.0 { std.f32.max(-la, std.f32.min((la * la + d * d - lb * lb) / (2.0 * d), la)) } else { 0.0 }
     let out = std.f32.sqrt(std.f32.max(0.0, la * la - along * along))
-    let b = a.add(way.scale(along)).add(bend.scale(out))
+    let b = a.add(way.scale(along)).add(side.scale(out))
     let c = a.add(way.scale(d))
     // Turn both bones with the plane, so the hinge of the knee stays the hinge.
-    let hinge_was = was.cross(knee_was ?? turn(swing.conjugate(), bend))
-    let hinge = way.cross(bend)
+    let hinge_was = was.cross(knee_was ?? turn(swing.conjugate(), side))
+    let hinge = way.cross(side)
     let r1 = turn_frame(lower.pos.sub(a), hinge_was, b.sub(a), hinge)
     let r2 = turn_frame(end.pos.sub(lower.pos), hinge_was, c.sub(b), hinge)
-    let over_upper = over(s, pose, limb.upper)
-    let over_lower = over(s, pose, limb.lower)
-    let over_end = over(s, pose, limb.end)
-    turn_local(mut pose, limb.upper, over_upper.conjugate().mul(r1.mul(upper.rotation)), how.weight)
-    turn_local(mut pose, limb.lower, r1.mul(over_lower).conjugate().mul(r2.mul(lower.rotation)), how.weight)
-    if how.keep_end { turn_local(mut pose, limb.end, r2.mul(over_end).conjugate().mul(end.rotation), how.weight) }
-    c.distance(target)
+    turn_local(mut pose, limb.upper, l.over_upper.conjugate().mul(r1.mul(upper.rotation)), how.weight)
+    turn_local(mut pose, limb.lower, r1.mul(l.over_lower).conjugate().mul(r2.mul(lower.rotation)), how.weight)
+    let over_end = r2.mul(l.over_end)
+    if how.keep_end { turn_local(mut pose, limb.end, over_end.conjugate().mul(end.rotation), how.weight) }
+    Bent { left: c.distance(target), over_end }
+}
+
+@cold
+priv fn Skeleton.refuse_reach(s: Skeleton, mut pose: Pose, limb: Limb, target: math.Vec3) {
+    if !fits(s, pose) { refuse_joints(s, mut pose, []) } else if s.limb_problem(limb) is .Some(why) { pose.problem = .Some(why) } else { refuse_target(mut pose, "the target of the limb", target) }
 }
 
 priv fn soften(d: f32, full: f32, soft: f32) -> f32 {
@@ -88,9 +125,13 @@ priv fn any_across(way: math.Vec3) -> math.Vec3 {
 priv fn turn_frame(v0: math.Vec3, n0: math.Vec3, v1: math.Vec3, n1: math.Vec3) -> math.Quat {
     let first = math.Quat.from_rotation_arc(v0, v1)
     let .Some(axis) = v1.try_normalize() else { return first }
+    // The turn about `axis` from `n` to `n1`, by its half angle: `(1 + cos, sin)`, brought to length 1.
     let n = turn(first, n0)
-    let angle = std.f32.atan2(n.cross(n1).dot(axis), n.dot(n1))
-    math.Quat.from_axis_angle(axis, angle).mul(first)
+    let (s, c) = (n.cross(n1).dot(axis), n.dot(n1))
+    let size = std.f32.sqrt(s * s + c * c)
+    let w = size + c
+    let q = if w > 0.000_1 * size { math.Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w } } else { math.Quat { x: axis.x, y: axis.y, z: axis.z, w: 0.0 } }
+    unit(q).mul(first)
 }
 
 /// How a head or a body turns to look at something.
@@ -108,6 +149,15 @@ pub struct Look {
 /// of 1, the last joint looks exactly at the target, if the limit allows.
 pub fn Skeleton.look(s: Skeleton, mut pose: Pose, joints: [(u32, f32)], target: math.Vec3, how: Look = Look {}) {
     if joints.is_empty() { return }
+    for j in joints {
+        if takes(s, pose, j.0) { continue }
+        refuse_joints(s, mut pose, [j.0])
+        return
+    }
+    if !finite3(target) {
+        refuse_target(mut pose, "the target of the look", target)
+        return
+    }
     let eye = joints[joints.len() - 1].0
     let straight = turn(s.place(pose, eye).rotation, how.forward)
     for j in joints {
@@ -121,203 +171,6 @@ pub fn Skeleton.look(s: Skeleton, mut pose: Pose, joints: [(u32, f32)], target: 
         let part = slerp(math.Quat.IDENTITY, left, j.1 * how.weight)
         s.face(mut pose, j.0, part.mul(s.place(pose, j.0).rotation))
     }
-}
-
-/// A row of joints that bends as one, such as a tail, a tentacle or a spine.
-pub struct Chain {
-    /// From the first joint that turns to the tip. Each is the parent of the next.
-    pub joints: Vec<u32>
-    /// By joint, the farthest it turns away from its rest pose, in radians. Empty for no limits.
-    pub limits: Vec<f32> = []
-    /// Near enough, in units.
-    pub tolerance: f32 = 0.000_5
-    /// The most rounds it takes. It stops sooner when the tip is near enough.
-    pub rounds: u32 = 24
-}
-
-/// Bends a chain so that its tip is at `target`, or as near as the bones and the limits allow. It
-/// returns the distance that is left at full weight.
-///
-/// This is FABRIK, by Andreas Aristidou and Joan Lasenby, "FABRIK: A fast, iterative solver for the
-/// Inverse Kinematics problem" (2011). On the way out from the root, each joint is turned and its limit
-/// applied, so every round ends in a pose that the limits allow. FABRIK gets near in a few rounds and
-/// then slows down, so the last part is left to damped least squares, which is exact in two or three.
-/// When that is stuck as well, the joints turn one by one, which gets a chain out of a corner.
-pub fn Skeleton.reach_chain(s: Skeleton, mut pose: Pose, chain: Chain, target: math.Vec3, weight: f32 = 1.0) -> f32 {
-    let n = chain.joints.len()
-    if n < 2 { return 0.0 }
-    let c = Bend { root: s.place(pose, chain.joints[0]).pos, over: over(s, pose, chain.joints[0]) }
-    for i in 0..n {
-        let j = chain.joints[i]
-        c.local.push(pose.joints[j.to_u64()].rotation)
-        c.rest.push(s.rest().joints[j.to_u64()].rotation)
-        c.limit.push(if i < chain.limits.len() { chain.limits[i] } else { std.f32.INFINITY })
-        c.at.push(s.place(pose, j).pos)
-        if i > 0 {
-            // The bone to this joint, seen from the joint before it, in units of the model.
-            let before = s.place(pose, chain.joints[i - 1])
-            c.bone.push(turn(before.rotation.conjugate(), c.at[i].sub(before.pos)))
-        }
-    }
-    c.start(target)
-    let best = c.local.clone()
-    let left = c.at[n - 1].distance(target)
-    let near_by = false
-    let damp: f32 = 0.001
-    let failed: u32 = 0
-    for _ in 0..chain.rounds {
-        if left <= chain.tolerance { break }
-        if !near_by { c.fabrik(target) } else if failed > 3 { c.one_by_one(target) } else { c.together(target, damp) }
-        let now = c.at[n - 1].distance(target)
-        // FABRIK has done its part once a round no longer halves the distance.
-        if !near_by { near_by = now > left * 0.5 } else if failed > 3 { failed = 0 } else if now < left {
-            damp = damp * 0.1
-            failed = 0
-        } else {
-            damp = damp * 10.0
-            failed += 1
-        }
-        if now < left {
-            left = now
-            best = c.local.clone()
-        } else if failed <= 3 {
-            c.local = best.clone()
-            c.straighten()
-        }
-    }
-    for i in 0..n - 1 { turn_local(mut pose, chain.joints[i], best[i], weight) }
-    left
-}
-
-/// A chain while it is being solved.
-priv struct Bend {
-    priv root: math.Vec3
-    priv over: math.Quat
-    priv local: Vec<math.Quat> = []
-    priv rest: Vec<math.Quat> = []
-    priv limit: Vec<f32> = []
-    priv at: Vec<math.Vec3> = []
-    priv bone: Vec<math.Vec3> = []
-}
-
-/// Bends a straight chain a little when the target lies along it, because no round could.
-priv fn Bend.start(mut c: Bend, target: math.Vec3) {
-    let n = c.at.len()
-    let .Some(way) = target.sub(c.root).try_normalize() else { return }
-    for p in c.at { if across(p.sub(c.root), way) is .Some(_) && p.sub(c.root).cross(way).length() > 0.001 * p.distance(c.root) { return } }
-    let side = any_across(way)
-    for i in 1..n - 1 { c.at[i] = c.at[i].add(side.scale(c.bone[i - 1].length() * 0.1)) }
-    c.outward()
-}
-
-/// One round: from the target back to the root, then out again with the limits.
-priv fn Bend.fabrik(mut c: Bend, target: math.Vec3) {
-    let n = c.at.len()
-    let reach: f32 = 0.0
-    for b in c.bone { reach += b.length() }
-    if target.distance(c.root) >= reach {
-        // Out of reach: straight toward it.
-        let way = target.sub(c.root).normalize_or_zero()
-        let far: f32 = 0.0
-        for i in 1..n {
-            far += c.bone[i - 1].length()
-            c.at[i] = c.root.add(way.scale(far))
-        }
-    } else {
-        c.at[n - 1] = target
-        let i = n - 1
-        while i > 1 {
-            i -= 1
-            let way = c.at[i].sub(c.at[i + 1]).try_normalize() ?? math.Vec3.Y
-            c.at[i] = c.at[i + 1].add(way.scale(c.bone[i].length()))
-        }
-    }
-    c.outward()
-}
-
-/// Turns every joint toward the place of the next one, as far as its limit lets it, and puts the next
-/// one at the end of the bone.
-priv fn Bend.outward(mut c: Bend) {
-    let over = c.over
-    c.at[0] = c.root
-    for i in 0..c.bone.len() {
-        let g = over.mul(c.local[i])
-        let arc = math.Quat.from_rotation_arc(turn(g, c.bone[i]), c.at[i + 1].sub(c.at[i]))
-        c.set_turn(i, over.conjugate().mul(arc.mul(g)))
-        over = unit(over.mul(c.local[i]))
-        c.at[i + 1] = c.at[i].add(turn(over, c.bone[i]))
-    }
-}
-
-/// Turns all joints at once by the smallest turns that bring the tip to the target. A turn `w` of joint
-/// `i` moves the tip by `w x r`, where `r` is the way from the joint to the tip. So the turns are
-/// `r x y`, and `y` solves a 3 by 3 system. `damp` keeps the turns small where the system is weak, such as
-/// near full stretch. The caller lowers it while the rounds help and raises it when one does not.
-priv fn Bend.together(mut c: Bend, target: math.Vec3, damp: f32) {
-    let n = c.at.len()
-    let tip = c.at[n - 1]
-    let sum = math.Mat3.ZERO
-    let size: f32 = 0.0
-    for i in 0..n - 1 {
-        let r = tip.sub(c.at[i])
-        let q = r.length_sq()
-        size += q
-        sum = math.Mat3.from_cols(
-            sum.x_axis.sub(r.scale(r.x)).add(math.Vec3.new(q, 0.0, 0.0)),
-            sum.y_axis.sub(r.scale(r.y)).add(math.Vec3.new(0.0, q, 0.0)),
-            sum.z_axis.sub(r.scale(r.z)).add(math.Vec3.new(0.0, 0.0, q)),
-        )
-    }
-    let miss = target.sub(tip)
-    sum.x_axis.x += damp * size
-    sum.y_axis.y += damp * size
-    sum.z_axis.z += damp * size
-    let .Some(back) = sum.try_inverse() else { return }
-    let y = back.mul_vec3(miss)
-    let over = c.over
-    for i in 0..n - 1 {
-        // The turns of the joints before this one are already in `over`.
-        let turned = exp(tip.sub(c.at[i]).cross(y)).mul(over.mul(c.local[i]))
-        c.set_turn(i, over.conjugate().mul(turned))
-        over = unit(over.mul(c.local[i]))
-    }
-    c.straighten()
-}
-
-/// Works out where the joints are from their rotations.
-priv fn Bend.straighten(mut c: Bend) {
-    let over = c.over
-    c.at[0] = c.root
-    for i in 0..c.bone.len() {
-        over = unit(over.mul(c.local[i]))
-        c.at[i + 1] = c.at[i].add(turn(over, c.bone[i]))
-    }
-}
-
-/// Turns each joint in turn, from the tip to the root, so that the tip points at the target.
-priv fn Bend.one_by_one(mut c: Bend, target: math.Vec3) {
-    let n = c.at.len()
-    let k = n - 1
-    while k > 0 {
-        k -= 1
-        let over = c.over
-        for i in 0..k { over = unit(over.mul(c.local[i])) }
-        let g = over.mul(c.local[k])
-        let arc = math.Quat.from_rotation_arc(c.at[n - 1].sub(c.at[k]), target.sub(c.at[k]))
-        c.set_turn(k, over.conjugate().mul(arc.mul(g)))
-        for i in k..n - 1 {
-            over = unit(over.mul(c.local[i]))
-            c.at[i + 1] = c.at[i].add(turn(over, c.bone[i]))
-        }
-    }
-}
-
-/// Sets the rotation of joint `i`, no farther from its rest pose than its limit.
-priv fn Bend.set_turn(mut c: Bend, i: u64, to: math.Quat) {
-    let away = unit(c.rest[i].conjugate().mul(to))
-    let v = log(away)
-    let angle = v.length()
-    c.local[i] = if angle > c.limit[i] { unit(c.rest[i].mul(exp(v.scale(c.limit[i] / angle)))) } else { unit(to) }
 }
 
 /// A leg that stands on the ground.
@@ -350,7 +203,20 @@ pub struct Plant {
 /// the other knees bend. Each foot keeps its height above its own ground and tilts with it.
 /// `grounds` has one entry a leg.
 pub fn Skeleton.plant(s: Skeleton, mut pose: Pose, hips: u32, legs: [Leg], grounds: [Ground], how: Plant = Plant {}) {
-    if legs.is_empty() || grounds.len() < legs.len() { return }
+    if legs.is_empty() { return }
+    if grounds.len() < legs.len() {
+        pose.problem = .Some("there are ${legs.len()} legs and ${grounds.len()} grounds: give one `Ground` for each leg")
+        return
+    }
+    if !takes(s, pose, hips) {
+        refuse_joints(s, mut pose, [hips])
+        return
+    }
+    for l in legs {
+        if joined(s, l.limb) { continue }
+        pose.problem = s.limb_problem(l.limb)
+        return
+    }
     let low: f32 = std.f32.INFINITY
     for i in 0..legs.len() { low = std.f32.min(low, grounds[i].height) }
     let feet = [s.place(pose, l.limb.end) for l in legs]

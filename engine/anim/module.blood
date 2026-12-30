@@ -12,6 +12,8 @@ namespace anim
 pub struct Part {
     pub rigs: Rigs = Rigs {}
     pub animator: sack.Store<Animator> = sack.Store.new()
+    /// Room that `animate` works in.
+    pub scratch: Scratch = Scratch {}
 }
 
 /// This module's systems.
@@ -33,8 +35,18 @@ pub fn Rigs.add(mut r: Rigs, move rig: Rig) -> RigId {
     RigId { index: (r.all.len() - 1).to_u32() }
 }
 
-/// The rig that `id` names.
+/// The rig that `id` names. It must come from `Rigs.add` of the same world. `Rigs.find` is for an id
+/// that may be wrong.
 pub fn Rigs.get(r: Rigs, id: RigId) -> view Rig { r.all[id.index.to_u64()] }
+
+/// The rig that `id` names, or `None` when there is no such rig.
+pub fn Rigs.find(r: Rigs, id: RigId) -> Option<view Rig> from { r } { r.all.get_view(id.index.to_u64()) }
+
+/// Why no rig has this id, or `None` when one does.
+pub fn Rigs.problem(r: Rigs, id: RigId) -> Option<str> {
+    if id.index.to_u64() < r.all.len() { return .None }
+    .Some("the animator uses rig ${id.index}, and the world has ${r.all.len()} rigs: use the id that `anim.rigs.add(rig)` gave")
+}
 
 impl sack.Dump for Rigs {
     fn dump(r: Rigs, mut out: str) {
@@ -76,20 +88,31 @@ pub fn Layer.stop(mut l: Layer, fade: f32 = 0.2) {
 
 /// Moves the layer on by `dt` seconds and puts it on `pose`.
 pub fn Layer.advance(mut l: Layer, rig: Rig, mut pose: Pose, dt: f32) {
+    let w = std.mem.replace(mut l.player.own, Scratch {})
+    l.advance_with(rig, mut pose, dt, mut w)
+    l.player.own = move w
+}
+
+/// `advance` with room to work in that many layers share.
+pub fn Layer.advance_with(mut l: Layer, rig: Rig, mut pose: Pose, dt: f32, mut w: Scratch) {
     if !l.on && l.shown <= 0.0 { return }
-    l.player.advance(rig, dt)
+    l.player.advance_with(rig, dt, mut w)
     if l.on && l.player.ended() { l.on = false }
     let by: f32 = if l.fade > 0.0 { dt / l.fade } else { 1.0 }
     l.shown = std.f32.max(0.0, std.f32.min(if l.on { l.shown + by } else { l.shown - by }, 1.0))
     let weight = l.weight * std.f32.smoothstep(0.0, 1.0, l.shown)
-    if rig.adds(l.player) { rig.skeleton.add(mut pose, l.player.pose, weight, l.mask) } else { rig.skeleton.blend_masked(mut pose, l.player.pose, weight, l.mask) }
+    if !rig.adds(l.player) {
+        rig.skeleton.blend_masked(mut pose, l.player.pose, weight, l.mask)
+    } else if alone(l.player) is .Some(clip) && fits(rig.skeleton, pose) && fits(rig.skeleton, l.player.pose) && masks(rig.skeleton, l.mask) {
+        add_some(rig.skeleton, mut pose, l.player.pose, weight, l.mask, rig.clip(clip).moved)
+    } else {
+        rig.skeleton.add(mut pose, l.player.pose, weight, l.mask)
+    }
 }
 
-/// Whether what `player` plays is additive.
+/// Whether what `player` plays is additive. All clips of a blend space are, or none.
 priv fn Rig.adds(r: Rig, player: Player) -> bool {
-    let shares: Vec<Share> = []
-    if player.playing() is .Some(m) { r.shares(m, math.Vec2.ZERO, mut shares) }
-    !shares.is_empty() && r.clip(shares[0].clip).additive
+    if player.playing() is .Some(m) && r.has(m) { r.clip(first_clip(r, m)).additive } else { false }
 }
 
 /// Animates an entity, in 2D or in 3D: `Animator { rig }`.
@@ -100,12 +123,38 @@ pub struct Animator {
     /// What plays on top, in order.
     pub layers: Vec<Layer> = []
     pub sway: Sway = Sway {}
+    /// Where the feet stand, for `Animator.stand`.
+    pub steps: Steps = Steps {}
     /// The pose with every layer. A game may change it before the matrices are made.
     pub pose: Pose = Pose {}
     /// Where every joint is in the model. A sword goes on `animator.model[HAND]`.
     pub model: Vec<Matrix> = []
     /// One matrix a joint, ready for a GPU buffer.
     pub skin: Vec<Matrix> = []
+    /// Why the entity is not animated at all. `Animator.problem` asks this and everything below it.
+    pub lost: Option<str> = .None
+}
+
+/// Why something that the animator was asked to do was not done, and what to do about it: a motion of
+/// another rig, a joint that is not there, a pose that does not fit. `None` when all is well.
+/// `anim.Part.problems` collects them for the whole world.
+pub fn Animator.problem(a: Animator) -> Option<str> {
+    if a.lost is .Some(why) { return .Some(why.clone()) }
+    if a.player.problem is .Some(why) { return .Some(why.clone()) }
+    for i in 0..a.layers.len() { if a.layers[i].player.problem is .Some(why) { return .Some("on layer $i, $why") } }
+    a.pose.problem.clone()
+}
+
+/// An entity whose animation was refused, and why.
+@derive(Eq, Show)
+pub struct Problem { pub entity: sack.Id, pub why: str }
+
+/// Every entity whose animator has a problem. Print them while you make a game, and assert in a test
+/// that there are none: `assert w.anim.problems().is_empty()`.
+pub fn Part.problems(p: Part) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    sack.read(p.animator) { e, a => if a.problem() is .Some(why) { out.push(Problem { entity: e, why }) } }
+    out
 }
 
 /// Plays `motion` on the whole body from the next step on: `animator.play(run, fade: 0.2)`.
@@ -118,15 +167,37 @@ pub fn Animator.drain(mut a: Animator) -> Vec<str> {
     out
 }
 
+/// `drain` for a game with many characters: it adds the marks to `out` and keeps the memory of both.
+pub fn Animator.drain_into(mut a: Animator, mut out: Vec<str>) {
+    a.player.drain_into(mut out)
+    for l in mut a.layers { l.player.drain_into(mut out) }
+}
+
 /// Moves on by `dt` seconds and writes `pose`. It needs no world.
 pub fn Animator.advance(mut a: Animator, rig: Rig, dt: f32) {
-    a.player.advance(rig, dt)
+    let w = std.mem.replace(mut a.player.own, Scratch {})
+    a.advance_with(rig, dt, mut w)
+    a.player.own = move w
+}
+
+/// `advance` with room to work in that all animators share, as the system `animate` does it.
+pub fn Animator.advance_with(mut a: Animator, rig: Rig, dt: f32, mut w: Scratch) {
+    a.player.advance_with(rig, dt, mut w)
     a.pose.copy_from(a.player.pose)
-    for l in mut a.layers { l.advance(rig, mut a.pose, dt) }
+    for l in mut a.layers { l.advance_with(rig, mut a.pose, dt, mut w) }
+}
+
+/// Keeps the feet where they stand. Call it after `advance` and after the character has moved, and before
+/// `finish`. `place` is where the character is in the world. `ground` gives the height of the ground and
+/// the way it faces under a point of the world: `a.stand(rig, place, time.dt) { at => ground_under(at) }`.
+/// The rig needs `Rig.add_feet` once.
+pub fn Animator.stand(mut a: Animator, rig: Rig, place: Transform, dt: f32, ground: math.Vec3 -> Ground) {
+    a.steps.advance(rig, a.player, mut a.pose, place, dt, ground)
 }
 
 /// Makes `model` and `skin` from `pose`.
 pub fn Animator.finish(mut a: Animator, rig: Rig) {
+    if !fits(rig.skeleton, a.pose) { refuse_joints(rig.skeleton, mut a.pose, []) }
     rig.skeleton.to_model(a.pose, mut a.model)
     rig.skeleton.to_skin(a.model, mut a.skin)
 }
@@ -140,6 +211,7 @@ impl sack.Dump for Animator {
         sack.dump_member(mut out, ",\"phase\":", a.player.phase())
         sack.dump_member(mut out, ",\"fading\":", a.player.fading())
         sack.dump_member(mut out, ",\"pose\":", a.pose.fingerprint())
+        if a.problem() is .Some(why) { sack.dump_member(mut out, ",\"problem\":", why) }
         out.push("}")
     }
     fn about(probe: Option<Animator>) -> str { "Animates an entity. The dump holds a fingerprint of the pose, which differs when any joint does." }
@@ -160,14 +232,21 @@ pub fn Pose.fingerprint(p: Pose) -> u64 {
 
 /// Moves every animator on by one step and writes its pose.
 @derive(System)
-pub fn animate(mut animator: sack.Store<Animator>, rigs: Rigs, time: sack.Time) {
-    sack.each(mut animator) { _, mut a => a.advance(rigs.get(a.rig), time.dt) }
+pub fn animate(mut animator: sack.Store<Animator>, mut scratch: Scratch, rigs: Rigs, time: sack.Time) {
+    sack.each(mut animator) { _, mut a =>
+        if rigs.find(a.rig) is .Some(rig) {
+            if a.lost.is_some() { a.lost = .None }
+            a.advance_with(rig, time.dt, mut scratch)
+        } else {
+            a.lost = rigs.problem(a.rig)
+        }
+    }
 }
 
 /// Makes the matrices for drawing from every pose.
 @derive(System)
 pub fn skin(mut animator: sack.Store<Animator>, rigs: Rigs) {
-    sack.each(mut animator) { _, mut a => a.finish(rigs.get(a.rig)) }
+    sack.each(mut animator) { _, mut a => if rigs.find(a.rig) is .Some(rig) { a.finish(rig) } }
 }
 
 /// Moves every 3D entity by the travel of its motion. A game with physics moves its body instead.
@@ -183,7 +262,7 @@ pub fn carry(mut transform: sack.Store<sack.Transform3>, animator: sack.Store<An
 /// Lets the loose bones of every 3D entity trail behind. Call it last before `skin`.
 @derive(sack.Unbound)
 pub fn trail(mut animator: sack.Store<Animator>, rigs: Rigs, transform: sack.Store<sack.Transform3>, time: sack.Time) {
-    sack.each2(mut animator, transform) { _, mut a, t => a.sway.advance(rigs.get(a.rig).skeleton, mut a.pose, placed(t), time.dt) }
+    sack.each2(mut animator, transform) { _, mut a, t => if rigs.find(a.rig) is .Some(rig) { a.sway.advance(rig.skeleton, mut a.pose, placed(t), time.dt) } }
 }
 
 priv fn placed(t: sack.Transform3) -> Transform { Transform { pos: t.pos, rotation: t.rotation, scale: math.Vec3.splat(t.scale) } }

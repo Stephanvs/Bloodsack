@@ -32,6 +32,8 @@ pub struct Skeleton {
     priv inverse_bind: Vec<Matrix>
     priv values: Vec<Value>
     priv rest: Pose
+    /// Differs between skeletons whose joints or values have other names or parents.
+    priv check: u32
 }
 
 /// Checks `joints` and `values` and makes a skeleton of them.
@@ -52,7 +54,10 @@ pub fn Skeleton.build(joints: [Joint], values: [Value] = []) -> Skeleton fails {
         kept.push(v.clone())
         rest.values.push(v.rest)
     }
-    let s = Skeleton { names: move names, order: order_of(parents, joints)?, parents: move parents, inverse_bind: [], values: move kept, rest: move rest }
+    let check: u32 = 0
+    for i in 0..names.len() { check = checked_place(parents[i].to_u64() & 0x3fff, check, names[i]) }
+    for v in kept { check = checked_place(1, check, v.name) }
+    let s = Skeleton { names: move names, order: order_of(parents, joints)?, parents: move parents, inverse_bind: [], values: move kept, rest: move rest, check }
     let model: Vec<Matrix> = []
     s.to_model(s.rest, mut model)
     for i in 0..joints.len() {
@@ -93,11 +98,12 @@ pub fn Skeleton.joint(s: Skeleton, name: str) -> Option<u32> {
 /// The place of the value called `name` in `Pose.values`.
 pub fn Skeleton.value(s: Skeleton, name: str) -> Option<u64> { s.values.find_index({ v => v.name == name }) }
 
-/// The name of joint `joint`.
+/// The name of joint `joint`, which is below `Skeleton.len`.
 pub fn Skeleton.name(s: Skeleton, joint: u32) -> view str { s.names[joint.to_u64()] }
 
-/// The parent of `joint`, or `None` for a root.
+/// The parent of `joint`, or `None` for a root and for a joint that the skeleton does not have.
 pub fn Skeleton.parent(s: Skeleton, joint: u32) -> Option<u32> {
+    if joint.to_u64() >= s.parents.len() { return .None }
     let p = s.parents[joint.to_u64()]
     if p == 0 { .None } else { .Some(p - 1) }
 }
@@ -115,8 +121,13 @@ pub fn Skeleton.is_below(s: Skeleton, joint: u32, ancestor: u32) -> bool {
     false
 }
 
-/// Where every joint of `pose` is in the model.
+/// Where every joint of `pose` is in the model. A pose with another number of joints, such as an empty
+/// one, gives the rest pose, and `Skeleton.problem` says what is wrong with it.
 pub fn Skeleton.to_model(s: Skeleton, pose: Pose, mut out: Vec<Matrix>) {
+    if pose.joints.len() != s.parents.len() {
+        if s.rest.joints.len() == s.parents.len() { s.to_model(s.rest, mut out) }
+        return
+    }
     size_matrices(mut out, s.parents.len())
     let to: [Matrix] = out.view_of_mut()
     for j in s.order {
@@ -128,8 +139,14 @@ pub fn Skeleton.to_model(s: Skeleton, pose: Pose, mut out: Vec<Matrix>) {
 }
 
 /// The matrices that move the vertices of a mesh, one for each joint, from where the joints are in the
-/// model. Copy them into a GPU buffer as they are.
+/// model. Copy them into a GPU buffer as they are. A `model` with another number of matrices than the
+/// skeleton has joints gives matrices that move nothing.
 pub fn Skeleton.to_skin(s: Skeleton, model: [Matrix], mut out: Vec<Matrix>) {
+    if model.len() != s.inverse_bind.len() {
+        out.clear()
+        size_matrices(mut out, s.parents.len())
+        return
+    }
     size_matrices(mut out, s.parents.len())
     let to: [Matrix] = out.view_of_mut()
     for i in 0..s.inverse_bind.len() { to[i] = model[i].mul(s.inverse_bind[i]) }
@@ -143,8 +160,10 @@ priv fn size_matrices(mut out: Vec<Matrix>, n: u64) {
     }
 }
 
-/// Where one joint of `pose` is in the model, without working out the others.
+/// Where one joint of `pose` is in the model, without working out the others. A joint that the skeleton
+/// does not have, or a pose that does not fit it, gives the model's origin.
 pub fn Skeleton.place(s: Skeleton, pose: Pose, joint: u32) -> Transform {
+    if joint.to_u64() >= s.parents.len() || pose.joints.len() != s.parents.len() { return Transform.IDENTITY }
     let t = pose.joints[joint.to_u64()]
     let at = s.parent(joint)
     while at is .Some(p) {
@@ -156,18 +175,26 @@ pub fn Skeleton.place(s: Skeleton, pose: Pose, joint: u32) -> Transform {
 
 /// Turns `joint` so that its rotation in the model becomes `rotation`.
 pub fn Skeleton.face(s: Skeleton, mut pose: Pose, joint: u32, rotation: math.Quat) {
+    if !takes(s, pose, joint) {
+        refuse_joints(s, mut pose, [joint])
+        return
+    }
     let over = if s.parent(joint) is .Some(p) { s.place(pose, p).rotation } else { math.Quat.IDENTITY }
     pose.joints[joint.to_u64()].rotation = unit(over.conjugate().mul(rotation))
 }
 
 /// How much of a layer each joint takes, from 0 to 1.
 @derive(Eq, sack.Dump)
-pub struct Mask { pub weights: Vec<f32> = [] }
+pub struct Mask {
+    pub weights: Vec<f32> = []
+    /// Why the mask takes no joint, and what to do about it. `None` when all is well.
+    pub problem: Option<str> = .None
+}
 
 /// A mask that takes `joint` and everything below it. The weight grows over `soften` joints, so an
 /// upper body does not bend at one joint only.
 pub fn Skeleton.mask_below(s: Skeleton, joint: u32, soften: u32 = 0) -> Mask {
-    let m = Mask { weights: Vec.filled<f32>(s.len(), 0.0) }
+    let m = Mask { weights: Vec.filled<f32>(s.len(), 0.0), problem: s.joint_problem(joint) }
     for j in s.order {
         if !s.is_below(j, joint) { continue }
         let deep: u32 = 0

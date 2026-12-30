@@ -2,10 +2,17 @@
 /// every one.
 namespace anim_check
 
-const STEP: f32 = 1.0 / 60.0
+/// The seconds of one step.
+pub const STEP: f32 = 1.0 / 60.0
 
-/// How far a joint is from where it would be if it had kept its velocity, over one step, in
-/// millimetres. A motion makes some of this by itself, and a change of motion should add little.
+/// How hard joints are pushed, as second differences. For one joint at three steps in a row, `a`, `b` and
+/// `c`, it is the length of `c - 2b + a`: how far the joint is from where it would be if it had kept its
+/// velocity. The unit is mm / step^2 with steps of 1/60 s, so 1 is 3.6 m/s^2. It is an acceleration and
+/// not a jerk, and it is no judgement of how a fade looks.
+///
+/// Of each step, only the joint with the largest one counts. `worst` is the largest of all steps, and
+/// `mean` is the average over the steps. A motion makes some of this by itself, and a change of motion
+/// should add little.
 @derive(Copy)
 pub struct Jolt {
     pub worst: f32 = 0.0
@@ -40,20 +47,71 @@ pub fn transitions(rig: anim.Rig, m: Motions, how: Option<anim.Play>) -> Jolt {
                     rig.skeleton.to_model(p.pose, mut model)
                     trail.push([x.pos() for x in model])
                 }
-                for i in 2..trail.len() {
-                    let largest: f32 = 0.0
-                    for j in 0..model.len() {
-                        let off = trail[i][j].sub(trail[i - 1][j].scale(2.0)).add(trail[i - 2][j]).length() * 1000.0
-                        largest = std.f32.max(largest, off)
-                    }
-                    out.worst = std.f32.max(out.worst, largest)
-                    out.sum += largest
-                    out.count += 1
-                }
+                out.follow(trail)
             }
         }
     }
     out
+}
+
+/// One thing to play in a hard change, and after how many steps the next one cuts it short.
+@derive(Copy)
+priv struct Turn { motion: anim.Motion, speed: f32, steps: u64 }
+
+/// Changes that were not used to choose the curve of the fade: turns, stops, and fades that another fade
+/// cuts short. Every joint is followed in the world, with the travel of the character, at 12 moments of
+/// the first motion. `how` is `None` for the last motion alone.
+pub fn hard_changes(rig: anim.Rig, m: Motions, how: Option<anim.Play>) -> Jolt {
+    let idle = Turn { motion: m.idle, speed: 0.0, steps: 30 }
+    let walk = Turn { motion: m.go, speed: 1.2, steps: 30 }
+    let run = Turn { motion: m.go, speed: 4.06, steps: 30 }
+    let jump = Turn { motion: m.jump, speed: 0.0, steps: 30 }
+    let turn = Turn { motion: m.turn, speed: 0.0, steps: 30 }
+    let rows: Vec<Vec<Turn>> = [
+        [idle, turn], [walk, turn], [run, turn], [turn, idle], [turn, walk], [turn, run],
+        [run, idle], [walk, idle], [Turn { speed: 2.6, ..run }, idle],
+        [run, Turn { steps: 4, ..jump }, idle], [idle, Turn { steps: 5, ..run }, jump], [jump, Turn { steps: 6, ..run }, turn],
+        [jump, Turn { steps: 4, ..idle }, Turn { steps: 4, ..run }, jump], [turn, Turn { steps: 3, ..walk }, Turn { steps: 5, ..turn }, run],
+    ]
+    let out = Jolt {}
+    let model: Vec<anim.Matrix> = []
+    for row in rows {
+        for moment in 0..12 {
+            let p = anim.Player.new()
+            let place = anim.Transform.IDENTITY
+            let trail: Vec<Vec<math.Vec3>> = []
+            for k in 0..row.len() {
+                // Without changes, the first and the last motion are followed alone.
+                if how is .None && k > 0 && k + 1 < row.len() { continue }
+                if k == 0 || how is .None { p = anim.Player.new() }
+                p.play(row[k].motion, if k > 0 && how is .Some(h) { h } else { anim.Play { from: moment.to_f32() / 12.0 } })
+                p.steer(math.Vec2.new(row[k].speed, 0.0))
+                if how is .None { trail.clear() }
+                for _ in 0..(if k == 0 { 4 } else { row[k].steps }) {
+                    p.advance(rig, STEP)
+                    place = place.mul(p.travel)
+                    rig.skeleton.to_model(p.pose, mut model)
+                    trail.push([place.point(x.pos()) for x in model])
+                }
+                if how is .None { out.follow(trail) }
+            }
+            if how is .Some(_) { out.follow(trail) }
+        }
+    }
+    out
+}
+
+/// Adds the second differences of a run. `trail` has the places of all joints for each step.
+pub fn Jolt.follow(mut out: Jolt, trail: [Vec<math.Vec3>]) {
+    for i in 2..trail.len() {
+        let largest: f32 = 0.0
+        for j in 0..trail[i].len() {
+            largest = std.f32.max(largest, trail[i][j].sub(trail[i - 1][j].scale(2.0)).add(trail[i - 2][j]).length() * 1000.0)
+        }
+        out.worst = std.f32.max(out.worst, largest)
+        out.sum += largest
+        out.count += 1
+    }
 }
 
 /// How far a solver ended from its targets, in millimetres.
@@ -76,7 +134,7 @@ priv fn Miss.take(mut m: Miss, off: f32) {
     if mm > 1.0 { m.missed += 1 }
 }
 
-priv fn any_way(mut rng: sack.Rng) -> math.Vec3 {
+fn any_way(mut rng: sack.Rng) -> math.Vec3 {
     let z = rng.range(-1.0, 1.0)
     let a = rng.range(0.0, 2.0 * std.f32.PI)
     let r = std.f32.sqrt(1.0 - z * z)
@@ -97,11 +155,51 @@ pub fn leg_miss(sk: anim.Skeleton, n: u64, seed: u64) -> Miss {
     out
 }
 
-/// A chain of six joints and five bones of 0.2 units. Each target is where the tip is when every joint
-/// is turned at random within `limit`, so the chain can always reach it.
-pub fn chain_miss(n: u64, limit: f32, limited: bool, seed: u64) -> Miss fails { anim.Error } {
+/// Six joints in a row with five bones of 0.2 units.
+pub fn six_joints() -> anim.Skeleton fails { anim.Error } {
     let row = [anim.Joint { name: "bone $i", parent: if i == 0 { .None } else { .Some(i - 1) }, rest: anim.Transform.at(math.Vec3.new(0.0, if i == 0 { 0.0 } else { 0.2 }, 0.0)) } for i in 0..6u32]
-    let sk = anim.Skeleton.build(row)?
+    anim.Skeleton.build(row)?
+}
+
+/// A turn that `kind` allows, at random.
+priv fn any_turn(kind: anim.Limit, mut rng: sack.Rng) -> math.Quat {
+    match kind {
+        .Free => math.Quat.from_axis_angle(any_way(mut rng), 2.0 * rng.unit())
+        .Turn(most) => math.Quat.from_axis_angle(any_way(mut rng), most * rng.unit())
+        .Hinge { axis, from, to } => math.Quat.from_axis_angle(axis, rng.range(from, to))
+        .Ball { swing, twist } => {
+            let a = rng.range(0.0, 2.0 * std.f32.PI)
+            let lean = math.Quat.from_axis_angle(math.Vec3.new(std.f32.cos(a), 0.0, std.f32.sin(a)), swing * rng.unit())
+            lean.mul(math.Quat.from_rotation_y(rng.range(-twist, twist)))
+        }
+    }
+}
+
+/// Six joints in a row whose five turning joints are of these kinds. Each target is where the tip is when
+/// every joint is turned at random as its kind allows, so the chain can always reach it. It fails when a
+/// joint ends beyond its limit.
+pub fn kinds_miss(n: u64, kinds: [anim.Limit], restarts: u32, seed: u64) -> Miss fails { anim.Error } {
+    let sk = six_joints()?
+    let chain = anim.Chain { joints: sk.chain("bone 0", "bone 5")?, kinds: kinds.to_vec(), restarts }
+    let rng = sack.Rng.seeded(seed)
+    let out = Miss {}
+    for _ in 0..n {
+        let there = sk.rest().to_owned()
+        for i in 0..5 { there.joints[i].rotation = any_turn(kinds[i], mut rng) }
+        let target = sk.place(there, 5).pos
+        let pose = sk.rest().to_owned()
+        let r = sk.solve_chain(mut pose, chain, target)
+        let off = sk.place(pose, 5).pos.distance(target)
+        out.take(off)
+        assert (r.left - off).abs() < 0.000_01 && (r.outcome == .Reached) == (r.left <= chain.tolerance)
+        for i in 0..5u32 { assert sk.beyond_limit(pose, i, i + 1, kinds[i.to_u64()]) < 0.001 }
+    }
+    out
+}
+
+/// `kinds_miss` for joints that all turn at most `limit`, or not limited at all.
+pub fn chain_miss(n: u64, limit: f32, limited: bool, seed: u64) -> Miss fails { anim.Error } {
+    let sk = six_joints()?
     let chain = anim.Chain { joints: [0, 1, 2, 3, 4, 5], limits: if limited { [limit, limit, limit, limit, limit] } else { [] } }
     let rng = sack.Rng.seeded(seed)
     let out = Miss {}
@@ -115,6 +213,19 @@ pub fn chain_miss(n: u64, limit: f32, limited: bool, seed: u64) -> Miss fails { 
     }
     out
 }
+
+/// Five hinges that turn about X and Z in turn, as in a crane.
+pub const CRANE: [anim.Limit; 5] = [
+    anim.Limit.Hinge { axis: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, from: -1.2, to: 1.2 }, anim.Limit.Hinge { axis: math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }, from: -1.0, to: 1.0 },
+    anim.Limit.Hinge { axis: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, from: 0.0, to: 2.0 }, anim.Limit.Hinge { axis: math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }, from: -1.0, to: 1.0 },
+    anim.Limit.Hinge { axis: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, from: -0.3, to: 1.5 },
+]
+
+/// A ball, a hinge that opens one way, and three balls that hardly twist, as in an arm that holds a rope.
+pub const ARM: [anim.Limit; 5] = [
+    anim.Limit.Ball { swing: 1.4, twist: 0.8 }, anim.Limit.Hinge { axis: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, from: 0.0, to: 2.4 },
+    anim.Limit.Ball { swing: 0.5, twist: 0.1 }, anim.Limit.Ball { swing: 0.5, twist: 0.0 }, anim.Limit.Ball { swing: 0.5, twist: 0.1 },
+]
 
 /// How far a standing foot slides over the ground in one step of the game, in millimetres, while the
 /// clip carries the character.
@@ -140,24 +251,62 @@ pub fn foot_slide(rig: anim.Rig, motion: anim.Motion, speed: f32, stands: f32) -
     worst
 }
 
-/// Prints every measure, one a line, as `name = value`.
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, anim.Error } {
+/// Prints every measure, one a line, as `name = value`. An argument prints one part: `fades`, `reach` or
+/// `feet`.
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, anim.Error } {
+    let args = std.os.args()
+    let part = if args.len() > 0 { args[0].clone() } else { "" }
     let (rig, m) = walker()?
-    let out = "Jolts are in mm a step, over 112 changes between motions, 30 steps each.\n"
+    if part.is_empty() || part == "fades" { std.sys.Stdio.write_out(fades_report(rig, m))? }
+    if part.is_empty() || part == "reach" { std.sys.Stdio.write_out(reach_report(rig)?)? }
+    if part.is_empty() || part == "feet" { std.sys.Stdio.write_out(feet_report(rig, m))? }
+}
+
+priv fn fades_report(rig: anim.Rig, m: Motions) -> str {
+    let out = "Second differences of the joints, in mm / step^2, steps of 1/60 s. `jolt` is over 112 changes\n"
+    out.push("between motions, seen from the hips. `hard` is over 168 turns, stops and cut-short fades, seen from the ground.\n")
     for row in [
         ("none", Option<anim.Play>.None), ("inertial", .Some(anim.Play {})),
         ("cross", .Some(anim.Play { style: .Cross })), ("cut", .Some(anim.Play { fade: 0.0 })),
     ] {
         let j = transitions(rig, m, row.1)
+        let k = hard_changes(rig, m, row.1)
         out.push("jolt_${row.0}_worst = ${j.worst}\njolt_${row.0}_mean = ${j.mean()}\n")
+        out.push("hard_${row.0}_worst = ${k.worst}\nhard_${row.0}_mean = ${k.mean()}\n")
     }
-    out.push("\nMisses are in mm, over 1000 targets that can be reached.\n")
-    for row in [("leg", leg_miss(rig.skeleton, 1000, 1)), ("chain", chain_miss(1000, 2.0, false, 2)?), ("limited_chain", chain_miss(1000, 0.8, true, 3)?)] {
+    out
+}
+
+priv fn reach_report(rig: anim.Rig) -> str fails { anim.Error } {
+    let out = "\nMisses are in mm, over targets that can be reached: 1000 for `leg`, `chain` and `limited_chain`, and 10000\n"
+    out.push("for the others. `missed` counts those off by more than 1 mm.\n")
+    for row in [
+        ("leg", leg_miss(rig.skeleton, 1000, 1)), ("chain", chain_miss(1000, 2.0, false, 2)?), ("limited_chain", chain_miss(1000, 0.8, true, 3)?),
+        ("limited_10000", chain_miss(10000, 0.8, true, 17)?), ("tight_10000", chain_miss(10000, 0.3, true, 6)?),
+        ("hinges_10000", kinds_miss(10000, CRANE, 12, 7)?), ("arm_10000", kinds_miss(10000, ARM, 12, 8)?),
+    ] {
         out.push("ik_${row.0}_worst = ${row.1.worst}\nik_${row.0}_mean = ${row.1.mean()}\nik_${row.0}_missed = ${row.1.missed}\n")
     }
-    out.push("\nThe slide of a standing foot, in mm a step.\n")
+    out
+}
+
+/// The grounds that the feet are measured on.
+pub fn grounds() -> Vec<(str, Terrain)> {
+    [("flat", Terrain.Flat), ("up", .Slope(0.3)), ("down", .Slope(-0.3)), ("bank", .Bank(0.2)), ("stairs_up", .Stairs(0.17, 0.3)), ("stairs_down", .Stairs(-0.17, 0.3))]
+}
+
+priv fn feet_report(rig: anim.Rig, m: Motions) -> str {
+    let out = "\nThe slide of a standing foot without help, in mm a step.\n"
     out.push("slide_walk = ${foot_slide(rig, m.walk, 0.0, WALKING.stands)}\n")
     out.push("slide_run = ${foot_slide(rig, m.run, 0.0, RUNNING.stands)}\n")
     out.push("slide_between = ${foot_slide(rig, m.go, 2.6, RUNNING.stands)}\n")
-    std.sys.Stdio.write_out(out)?
+    out.push("\nFeet on the ground, over 24 speeds from 0.6 to 4.05 and one that changes, 4 s each. Lengths in mm a step.\n")
+    for g in grounds() {
+        for locked in [false, true] {
+            let t = walk_all(rig, m.go, g.1, locked)
+            let name = if locked { "held_${g.0}" } else { "free_${g.0}" }
+            out.push("$name = slide ${t.slide_worst} worst ${t.slide_mean()} mean, touch ${t.touch_worst}, gap ${t.gap_worst}, dip ${t.dip_worst}, push ${t.push_worst} worst ${t.push_mean()} mean\n")
+        }
+    }
+    out
 }

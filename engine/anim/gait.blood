@@ -1,0 +1,178 @@
+/// Finding the steps in a clip that says nothing about them, as most files do: when each foot stands, and
+/// how fast the character walks although the clip plays on the spot.
+namespace anim
+
+/// What `find_steps` found.
+pub struct Gait {
+    /// How fast the character goes over the ground while the clip plays, in units a second, in the model.
+    /// Zero for a clip that stands, or that moves its root by itself.
+    pub velocity: math.Vec3
+    /// The marks of the feet, at the moments when they land and leave.
+    pub marks: Vec<Mark>
+}
+
+/// How low a foot is that stands, as a part of the height that it is lifted to.
+priv const LOW_PART: f32 = 0.15
+
+/// The moments of a clip that `find_steps` looks at.
+priv const LOOKS: u64 = 128
+
+/// Finds when each foot stands. A foot that stands is low and does not swing forward. The speed of the
+/// character is how fast such a foot goes back, at the middle of all moments sorted by speed, because in
+/// many clips the body goes faster and slower within a step. A foot that never leaves the ground gets no
+/// marks, which `Rig.add_feet` takes as standing all the time.
+///
+/// It suits walks, runs, jumps and gestures on level ground. Look at the result for anything else, and
+/// write the marks by hand where it is wrong.
+pub fn find_steps(source: ClipSource, skeleton: Skeleton, feet: [Foot]) -> Gait fails { Error } {
+    let clip = Clip.build(source, skeleton)?
+    let out = Gait { velocity: math.Vec3.ZERO, marks: [] }
+    let step = clip.seconds / LOOKS.to_f32()
+    let pose = Pose {}
+    let places: Vec<Vec<math.Vec3>> = []
+    let speeds: Vec<Vec<math.Vec3>> = []
+    let longs: Vec<f32> = []
+    for f in feet {
+        if skeleton.limb_problem(f.limb) is .Some(why) { fail Error { why } }
+        let rest = skeleton.rest()
+        let at = skeleton.place(rest, f.toe ?? f.limb.end)
+        let long = skeleton.place(rest, f.limb.upper).pos.distance(skeleton.place(rest, f.limb.lower).pos) + skeleton.place(rest, f.limb.lower).pos.distance(skeleton.place(rest, f.limb.end).pos)
+        let shoe = Shoe { foot: f.clone(), sole: at.inverse().point(math.Vec3.new(at.pos.x, 0.0, at.pos.z)), long }
+        let row: Vec<math.Vec3> = []
+        for i in 0..LOOKS + 1 {
+            // The end of a loop is its start, so the last look is taken just before it.
+            let t = if i == LOOKS { clip.seconds * 0.999_99 } else { i.to_f32() * step }
+            clip.sample(t, mut pose)
+            row.push(way_between(clip, 0.0, t / clip.seconds).point(sole_of(skeleton, pose, shoe)))
+        }
+        speeds.push([row[i + 1].sub(row[i]).scale(1.0 / step) for i in 0..LOOKS])
+        places.push(move row)
+        longs.push(long)
+    }
+    // The speed of the ground, seen from the character.
+    let slow: Vec<math.Vec3> = []
+    let moves = false
+    for f in 0..feet.len() {
+        let (low, high) = heights(places[f])
+        if high - low < 0.03 * longs[f] { continue }
+        moves = true
+        for i in 0..LOOKS { if places[f][i].y < low + LOW_PART * (high - low) { slow.push(on_plan(speeds[f][i])) } }
+    }
+    if !moves { return out }
+    // The way that most low feet go. A foot that swings low over the ground goes the other way.
+    let most = agreed(slow)
+    let still = most.length() < 0.35 * longs[0]
+    let back = most.normalize_or_zero()
+    let paces = [v.dot(back) for v in slow if v.dot(back) > 0.15 * most.length()]
+    paces.sort_by({ (a: f32, b: f32) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let ground = if paces.is_empty() { math.Vec3.ZERO } else { back.scale(paces[paces.len() / 2]) }
+    for f in 0..feet.len() {
+        let (low, high) = heights(places[f])
+        if high - low < 0.03 * longs[f] { continue }
+        let stands = [places[f][i].y < low + LOW_PART * (high - low) && (if still { on_plan(speeds[f][i]).length() < longs[f] } else { on_plan(speeds[f][i]).dot(back) > 0.15 * most.length() }) for i in 0..LOOKS]
+        settle_runs(mut stands, clip.loops, false, LOOKS / 25)
+        settle_runs(mut stands, clip.loops, true, LOOKS / 25)
+        for i in 0..LOOKS {
+            let before = if i > 0 { stands[i - 1] } else if clip.loops { stands[LOOKS - 1] } else { stands[0] }
+            if stands[i] != before { out.marks.push(Mark { at: i.to_f32() * step, name: if stands[i] { feet[f].down.clone() } else { feet[f].up.clone() } }) }
+        }
+    }
+    // The feet of a gesture on the spot drift a little, which is no walk.
+    if !still { out.velocity = ground.neg() }
+    out
+}
+
+priv fn heights(row: [math.Vec3]) -> (f32, f32) {
+    let low: f32 = std.f32.INFINITY
+    let high: f32 = -std.f32.INFINITY
+    for p in row {
+        low = std.f32.min(low, p.y)
+        high = std.f32.max(high, p.y)
+    }
+    (low, high)
+}
+
+/// The velocity that has the most others near it, averaged with those.
+priv fn agreed(all: [math.Vec3]) -> math.Vec3 {
+    let best = math.Vec3.ZERO
+    let most: u64 = 0
+    for a in all {
+        let reach = std.f32.max(0.15 * a.length(), 0.05)
+        let sum = math.Vec3.ZERO
+        let count: u64 = 0
+        for b in all {
+            if a.distance(b) > reach { continue }
+            sum = sum.add(b)
+            count += 1
+        }
+        if count > most {
+            most = count
+            best = sum.scale(1.0 / count.to_f32())
+        }
+    }
+    best
+}
+
+/// Turns runs of `value` that are shorter than `least` into the other value.
+priv fn settle_runs(mut row: Vec<bool>, loops: bool, value: bool, least: u64) {
+    let n = row.len()
+    let i: u64 = 0
+    while i < n {
+        let starts = row[i] == value && (if i > 0 { row[i - 1] != value } else { !loops || row[n - 1] != value })
+        if !starts {
+            i += 1
+            continue
+        }
+        let long: u64 = 0
+        while long < n && (loops || i + long < n) && row[(i + long) % n] == value { long += 1 }
+        // At the end of a clip that plays once, a short run may go on after it.
+        let cut = !loops && (i == 0 || i + long == n)
+        if long < least && !cut { for k in 0..long { row[(i + k) % n] = !value } }
+        i += std.num.max(long, 1)
+    }
+}
+
+/// Gives a clip the marks and the speed that `find_steps` found, so it carries the character. `root` is
+/// the joint that moves with the whole body, which is the top one of the skeleton. A clip that already
+/// travels or stands keeps its movement and gets the marks only.
+pub fn ClipSource.take_gait(mut c: ClipSource, gait: Gait, skeleton: Skeleton, root: u32) fails { Error } {
+    if skeleton.joint_problem(root) is .Some(why) { fail Error { why } }
+    for m in gait.marks { c.marks.push(m.clone()) }
+    if gait.velocity == math.Vec3.ZERO || c.travel.is_some() { return }
+    let over = if skeleton.parent(root) is .Some(p) { skeleton.place(skeleton.rest(), p) } else { Transform.IDENTITY }
+    let v = turn(over.rotation.conjugate(), gait.velocity).scale(1.0 / over.scale.x)
+    c.travel = .Some(Travel { joint: root })
+    for t in mut c.tracks {
+        if !(t.target is .Pos(j) && j == root) { continue }
+        if t.curve is .Step { t.curve = .Linear }
+        let wide: u64 = if t.curve is .Cubic { 9 } else { 3 }
+        for i in 0..t.times.len() {
+            let way = [v.x * t.times[i], v.y * t.times[i], v.z * t.times[i]]
+            let slope = [v.x, v.y, v.z]
+            for k in 0..3u64 {
+                if wide == 9 {
+                    t.values[i * 9 + k] += slope[k]
+                    t.values[i * 9 + 3 + k] += way[k]
+                    t.values[i * 9 + 6 + k] += slope[k]
+                } else {
+                    t.values[i * 3 + k] += way[k]
+                }
+            }
+        }
+        // A track with one key would stop the character where the key is.
+        let last = t.times.len() - 1
+        if t.times[last] < c.seconds - SEAM {
+            let from = t.values.len() - wide
+            let at = if wide == 9 { from + 3 } else { from }
+            let gap = c.seconds - t.times[last]
+            let end = [t.values[at] + v.x * gap, t.values[at + 1] + v.y * gap, t.values[at + 2] + v.z * gap]
+            if wide == 9 { push_floats(mut t.values, [v.x, v.y, v.z]) }
+            push_floats(mut t.values, end)
+            if wide == 9 { push_floats(mut t.values, [v.x, v.y, v.z]) }
+            t.times.push(c.seconds)
+        }
+        return
+    }
+    let rest = skeleton.rest().joints[root.to_u64()].pos
+    c.tracks.push(pos_track(root, [(0.0, rest), (c.seconds, rest.add(v.scale(c.seconds)))]))
+}

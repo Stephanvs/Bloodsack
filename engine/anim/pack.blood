@@ -1,0 +1,130 @@
+/// Rotations of eight joints at once. In most clips nearly every joint turns, and all of them have keys at
+/// the same times, so eight joints go through the same steps with different numbers.
+namespace anim
+
+/// Up to eight rotation tracks with the same key times and the same curve.
+@derive(Copy)
+priv struct Pack {
+    priv curve: Curve
+    /// Where its numbers start in `Clip.packed`. A key has 32: eight `x`, eight `y`, eight `z`, eight `w`. On a
+    /// cubic it has 96: the slopes before it, the key, and the slopes after it.
+    priv at: u32
+    /// The joints, and how many of the eight lanes are used.
+    priv targets: [u32; 8]
+    priv used: u32
+}
+
+/// Four numbers for each of eight joints.
+@derive(Copy)
+priv struct Eight { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, w: simd<f32, 8> }
+
+@inline(always)
+priv fn eight_at(data: [f32], at: u64) -> Eight {
+    Eight { x: std.simd.f32x8.load_slice(data, at), y: std.simd.f32x8.load_slice(data, at + 8), z: std.simd.f32x8.load_slice(data, at + 16), w: std.simd.f32x8.load_slice(data, at + 24) }
+}
+
+@inline(always)
+priv fn dot8(a: Eight, b: Eight) -> simd<f32, 8> { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+/// `a * s + b * t`, lane by lane.
+@inline(always)
+priv fn mix8(a: Eight, s: simd<f32, 8>, b: Eight, t: simd<f32, 8>) -> Eight {
+    Eight { x: a.x * s + b.x * t, y: a.y * s + b.y * t, z: a.z * s + b.z * t, w: a.w * s + b.w * t }
+}
+
+@inline(always)
+priv fn scale8(a: Eight, s: simd<f32, 8>) -> Eight { Eight { x: a.x * s, y: a.y * s, z: a.z * s, w: a.w * s } }
+
+/// 1 where `x` is 0 or above, and -1 where it is below.
+@inline(always)
+priv fn sign8(x: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(-1.0), std.simd.f32x8.splat(1.0))
+}
+
+/// `slerp4` for eight pairs of rotations at the same part `t`. The lane with the widest turn decides how many
+/// terms of the series all of them get.
+@inline
+priv fn slerp8(a: Eight, b: Eight, t: f32) -> Eight {
+    let dot = dot8(a, b)
+    let sign = sign8(dot)
+    let away = std.simd.f32x8.splat(1.0) - dot * sign
+    let widest = std.simd.f32x8.reduce_max(away)
+    let u = 1.0 - t
+    let terms: u64 = if widest < 0.01 { 3 } else if widest < 0.08 { 5 } else { 20 }
+    let wa = arc8(u * u, away, terms) * std.simd.f32x8.splat(u)
+    let wb = arc8(t * t, away, terms) * std.simd.f32x8.splat(t) * sign
+    let q = mix8(a, wa, b, wb)
+    scale8(q, std.simd.f32x8.splat(1.5) - std.simd.f32x8.splat(0.5) * dot8(q, q))
+}
+
+/// The series of `arc_far` on eight lanes.
+@inline(always)
+priv fn arc8(tt: f32, away: simd<f32, 8>, terms: u64) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let sum = one
+    let i = terms
+    while i > 0 {
+        let n = i.to_f32()
+        i -= 1
+        sum = one + away * std.simd.f32x8.splat((n * n - tt) * ARC[i]) * sum
+    }
+    sum
+}
+
+/// Eight rotations with length 1.
+@inline(always)
+priv fn unit8(q: Eight) -> Eight {
+    let n = std.simd.f32x8.max(dot8(q, q), std.simd.f32x8.splat(0.000_000_000_001))
+    scale8(q, std.simd.f32x8.splat(1.0) / std.simd.f32x8.sqrt(n))
+}
+
+/// Writes the rotations of one pack between two keys.
+@inline
+priv fn write_pack(p: Pack, data: [f32], h: Hit, mut joints: [Transform]) {
+    let at = p.at.to_u64()
+    let q = if p.curve is .Cubic {
+        let a = eight_at(data, at + h.a * 96 + 32)
+        let leave = eight_at(data, at + h.a * 96 + 64)
+        let enter = eight_at(data, at + h.b * 96)
+        let b = eight_at(data, at + h.b * 96 + 32)
+        // Only the step over the seam can meet a rotation with the other sign.
+        let sign = sign8(dot8(a, b))
+        let (t1, t2, t3) = (h.t, h.t * h.t, h.t * h.t * h.t)
+        let from = mix8(a, std.simd.f32x8.splat(2.0 * t3 - 3.0 * t2 + 1.0), leave, std.simd.f32x8.splat((t3 - 2.0 * t2 + t1) * h.span))
+        let to = mix8(b, std.simd.f32x8.splat(3.0 * t2 - 2.0 * t3) * sign, enter, std.simd.f32x8.splat((t3 - t2) * h.span) * sign)
+        unit8(mix8(from, std.simd.f32x8.splat(1.0), to, std.simd.f32x8.splat(1.0)))
+    } else if p.curve is .Step {
+        eight_at(data, at + h.a * 32)
+    } else {
+        slerp8(eight_at(data, at + h.a * 32), eight_at(data, at + h.b * 32), h.t)
+    }
+    let x = std.simd.f32x8.to_array(q.x)
+    let y = std.simd.f32x8.to_array(q.y)
+    let z = std.simd.f32x8.to_array(q.z)
+    let w = std.simd.f32x8.to_array(q.w)
+    for i in 0..p.used.to_u64() { joints[p.targets[i].to_u64()].rotation = math.Quat { x: x[i], y: y[i], z: z[i], w: w[i] } }
+}
+
+/// Puts the rotation tracks `members`, which share their times and their curve, into packs. A pack with free
+/// lanes repeats its first track there.
+priv fn pack_up(mut c: Clip, tracks: [Keyed], members: [u64]) {
+    let first: u64 = 0
+    while first < members.len() {
+        let used = std.num.min(members.len() - first, 8)
+        let p = Pack { curve: tracks[members[first]].curve, at: c.packed.len().to_u32(), targets: [0; 8], used: used.to_u32() }
+        for i in 0..used { p.targets[i] = tracks[members[first + i]].target }
+        for key in 0..tracks[members[first]].times.len() {
+            for part in 0..3u64 {
+                if part != 1 && !(p.curve is .Cubic) { continue }
+                for n in 0..4 {
+                    for i in 0..8u64 {
+                        let t = tracks[members[first + (if i < used { i } else { 0 })]]
+                        c.packed.push(if part == 0 { t.before[key][n] } else if part == 1 { t.keys[key][n] } else { t.after[key][n] })
+                    }
+                }
+            }
+        }
+        c.packs.push(p)
+        first += used
+    }
+}

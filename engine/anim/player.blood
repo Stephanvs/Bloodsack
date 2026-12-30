@@ -33,6 +33,8 @@ priv struct Voice {
     priv motion: Motion
     priv at: math.Vec2
     priv phase: f32
+    /// Where a blend space is between its marks, or below 0 before that is known.
+    priv beat: f32
     priv speed: f32
     priv age: f32
     priv fade: f32
@@ -45,6 +47,23 @@ priv struct Start { priv motion: Motion, priv at: math.Vec2, priv how: Play }
 /// Travel a second: the way and the turn.
 @derive(Copy, Eq)
 priv struct Pace { priv ahead: math.Vec3 = math.Vec3.ZERO, priv turn: math.Vec3 = math.Vec3.ZERO }
+
+/// Room to work in, for `Animator.advance_with` and `Player.advance_with`. It holds nothing that lasts
+/// from one step to the next, so one is enough for all characters. The module's part has one.
+pub struct Scratch {
+    priv spare: Pose = Pose {}
+    priv next: Pose = Pose {}
+    priv now: Pose = Pose {}
+    priv shares: Vec<Share> = []
+}
+
+/// Room to work in.
+pub fn Scratch.new() -> Scratch { Scratch {} }
+
+impl sack.Dump for Scratch {
+    fn dump(s: Scratch, mut out: str) { out.push("null") }
+    fn about(probe: Option<Scratch>) -> str { "Room to work in. It holds no state." }
+}
 
 /// Plays motions of one rig and holds the pose that shows. It needs no entity and no world.
 pub struct Player {
@@ -66,9 +85,12 @@ pub struct Player {
     priv drift: Pace = Pace {}
     priv drift_age: f32 = 0.0
     priv drift_fade: f32 = 0.0
-    priv spare: Pose = Pose {}
-    priv spare_next: Pose = Pose {}
-    priv shares: Vec<Share> = []
+    /// Used by `advance` only. `advance_with` leaves it empty.
+    priv own: Scratch = Scratch {}
+    priv cues: Vec<Cue> = []
+    /// Why the last thing it was asked to do was not done, and what to do about it. `None` when all is
+    /// well. It stays until a motion starts that the rig has.
+    pub problem: Option<str> = .None
 }
 
 /// The most marks that wait for a game that does not drain them. Older ones are dropped.
@@ -104,6 +126,10 @@ pub fn Player.steer(mut p: Player, at: math.Vec2) {
 
 /// Sets how fast the newest motion plays. 1 is as made, and a negative speed plays backwards.
 pub fn Player.set_speed(mut p: Player, speed: f32) {
+    if !speed.is_finite() {
+        p.problem = .Some("the speed of a motion was set to $speed: look for a division by zero before `set_speed`")
+        return
+    }
     if p.start is .Some(s) { p.start = .Some(Start { how: Play { speed, ..s.how }, ..s }) } else if !p.voices.is_empty() {
         let last = p.voices.len() - 1
         p.voices[last].speed = speed
@@ -130,14 +156,39 @@ pub fn Player.ended(p: Player) -> bool { p.start.is_none() && !p.voices.is_empty
 /// Whether an older motion still shows through.
 pub fn Player.fading(p: Player) -> bool { p.voices.len() > 1 || p.inertia.active() }
 
+/// How fast the newest motion plays.
+priv fn newest_speed(p: Player) -> f32 { if p.voices.is_empty() { 0.0 } else { p.voices[p.voices.len() - 1].speed } }
+
+/// The clip that the pose shows, when it is one clip and nothing else.
+priv fn alone(p: Player) -> Option<u32> { if p.voices.len() == 1 && p.cues.len() == 1 && !p.inertia.active() { .Some(p.cues[0].clip) } else { .None } }
+
 /// The names of the marks that were passed since the last call, such as footsteps. Only the newest
 /// motion makes marks, and in a blend space only its heaviest clip.
 pub fn Player.drain(mut p: Player) -> Vec<str> { std.mem.take(mut p.marks) }
 
+/// `drain` for a game with many characters: it adds the marks to `out` and keeps the memory of both.
+pub fn Player.drain_into(mut p: Player, mut out: Vec<str>) {
+    for m in p.marks { out.push(m.clone()) }
+    p.marks.clear()
+}
+
 /// Moves on by `dt` seconds. It writes `pose` and `travel` and collects marks. `rig` must be the same
-/// one every time.
+/// one every time. When the rig does not have the motion that `play` asked for, the player goes on with
+/// what it played before, and `Player.problem` says why.
 pub fn Player.advance(mut p: Player, rig: Rig, dt: f32) {
+    let w = std.mem.replace(mut p.own, Scratch {})
+    p.advance_with(rig, dt, mut w)
+    p.own = move w
+}
+
+/// `advance` with room to work in that many players share. It gives the same poses, and with a thousand
+/// characters it is faster, because less memory goes through the processor's cache.
+pub fn Player.advance_with(mut p: Player, rig: Rig, dt: f32, mut w: Scratch) {
     p.travel = Transform.IDENTITY
+    if !dt.is_finite() {
+        p.problem = .Some("the time of a step is $dt seconds: give the length of the step, such as `time.dt`")
+        return
+    }
     let rest = rig.skeleton.rest()
     if p.pose.joints.len() != rest.joints.len() || p.pose.values.len() != rest.values.len() {
         p.pose.copy_from(rest)
@@ -145,7 +196,17 @@ pub fn Player.advance(mut p: Player, rig: Rig, dt: f32) {
         p.gap = 0.0
     }
     if !(dt > 0.0) { return }
-    p.take_start(rig)
+    p.take_start(rig, mut w)
+    for i in 0..p.voices.len() {
+        if rig.has(p.voices[i].motion) { continue }
+        // Only a player that was moved to another rig gets here.
+        p.problem = rig.problem(p.voices[i].motion)
+        p.voices.clear()
+        p.inertia = Inertia {}
+        p.drift_fade = 0.0
+        p.pose.copy_from(rest)
+        return
+    }
     if p.voices.is_empty() { return }
     std.mem.swap(mut p.pose, mut p.before)
     p.gap = dt
@@ -153,31 +214,61 @@ pub fn Player.advance(mut p: Player, rig: Rig, dt: f32) {
     let full: u64 = 0
     for i in 0..p.voices.len() {
         let v = p.voices[i]
-        rig.shares(v.motion, v.at, mut p.shares)
-        let (seconds, loops) = mix_length(rig, p.shares)
+        rig.shares(v.motion, v.at, mut w.shares)
         let from = v.phase
-        let laps = v.step(dt, seconds, loops)
+        let _ = v.step(rig, w.shares, dt, mut p.cues)
         let weight = if v.fade > 0.0 { std.f32.smoothstep(0.0, 1.0, v.age / v.fade) } else { 1.0 }
         p.voices[i] = v
         if weight >= 1.0 { full = i }
-        let step = mix_travel(rig, p.shares, from, v.phase, laps)
+        let step = mix_travel(rig, p.cues)
         if i == 0 || weight >= 1.0 {
-            mix(rig, p.shares, v.phase, mut p.pose, mut p.spare)
+            mix(rig, p.cues, mut p.pose, mut w.spare)
             p.travel = step
         } else {
-            mix(rig, p.shares, v.phase, mut p.spare_next, mut p.spare)
-            rig.skeleton.blend(mut p.pose, p.spare_next, weight)
+            mix(rig, p.cues, mut w.next, mut w.spare)
+            rig.skeleton.blend(mut p.pose, w.next, weight)
             p.travel = p.travel.blend(step, weight)
         }
-        if i == newest { p.hear(rig, from, v, laps) }
+        if i == newest { p.hear(rig, from, v) }
     }
     if full > 0 { p.voices.drop_front(full) }
     p.inertia.apply(rig.skeleton, mut p.pose, dt)
     p.coast(dt)
 }
 
-/// Moves the voice on and returns how often it went over the seam. Going backwards counts below 0.
-priv fn Voice.step(mut v: Voice, dt: f32, seconds: f32, loops: bool) -> i32 {
+/// Moves the voice on by `dt` seconds and writes what each clip of the mix does. It returns how often the
+/// mix went over the seam. Going backwards counts below 0.
+priv fn Voice.step(mut v: Voice, rig: Rig, shares: [Share], dt: f32, mut cues: Vec<Cue>) -> i32 {
+    cues.clear()
+    let (seconds, loops) = mix_length(rig, shares)
+    let from = v.phase
+    let pulse = pulse_of(rig, v.motion)
+    if (v.motion is .Clip(_)) || beats(pulse) == 0 {
+        let laps = v.go(dt, seconds, loops)
+        for s in shares { cues.push(Cue { clip: s.clip, weight: s.weight, from, to: v.phase, laps }) }
+        return laps
+    }
+    // The clips meet at their marks. The beat stays when the weights change, so steering moves no clip.
+    let count = beats(pulse).to_f32()
+    if v.beat < 0.0 { v.beat = std.f32.rem_euclid(beat_of_part(pulse, shares, v.phase), count) }
+    let was = v.beat
+    let part = part_of_beat(pulse, shares, was)
+    let now = beat_of_part(pulse, shares, part + (if seconds > 0.0 { dt * v.speed / seconds } else { 0.0 }))
+    v.age += dt
+    for s in shares {
+        let a = clip_part(pulse, s.clip, was)
+        let b = clip_part(pulse, s.clip, now)
+        let (a_laps, b_laps) = (std.f32.floor(a), std.f32.floor(b))
+        cues.push(Cue { clip: s.clip, weight: s.weight, from: a - a_laps, to: b - b_laps, laps: (b_laps - a_laps).to_i32() })
+    }
+    let to = part_of_beat(pulse, shares, now)
+    v.beat = std.f32.rem_euclid(now, count)
+    v.phase = to - std.f32.floor(to)
+    (std.f32.floor(to) - std.f32.floor(part)).to_i32()
+}
+
+/// Moves on the part of a motion whose clips all are at the same part of their length.
+priv fn Voice.go(mut v: Voice, dt: f32, seconds: f32, loops: bool) -> i32 {
     v.age += dt
     if !(seconds > 0.0) { return 0 }
     let to = v.phase + dt * v.speed / seconds
@@ -197,13 +288,17 @@ priv fn Voice.step(mut v: Voice, dt: f32, seconds: f32, loops: bool) -> i32 {
 }
 
 /// Turns the motion that `play` asked for into a voice.
-priv fn Player.take_start(mut p: Player, rig: Rig) {
+priv fn Player.take_start(mut p: Player, rig: Rig, mut w: Scratch) {
     let .Some(s) = p.start else { return }
     p.start = .None
-    if !rig.has(s.motion) { return }
+    if !rig.has(s.motion) {
+        p.problem = rig.problem(s.motion)
+        return
+    }
+    if p.problem.is_some() { p.problem = .None }
     let first = p.voices.is_empty()
-    let from = if s.how.in_step && !first { p.phase() } else { s.how.from }
-    let v = Voice { motion: s.motion, at: s.at, phase: from, speed: s.how.speed, age: 0.0, fade: 0.0, ended: false }
+    let from = if s.how.in_step && !first { in_step_part(rig, p.voices[p.voices.len() - 1], s) } else if s.how.from >= 0.0 { std.f32.min(s.how.from, 1.0) } else { 0.0 }
+    let v = Voice { motion: s.motion, at: s.at, phase: from, beat: -1.0, speed: if s.how.speed.is_finite() { s.how.speed } else { 1.0 }, age: 0.0, fade: 0.0, ended: false }
     if first || !(s.how.fade > 0.0) {
         p.voices.clear()
         p.inertia = Inertia {}
@@ -217,15 +312,15 @@ priv fn Player.take_start(mut p: Player, rig: Rig) {
         return
     }
     let gap = p.gap
-    rig.shares(v.motion, v.at, mut p.shares)
-    let (seconds, loops) = mix_length(rig, p.shares)
-    mix(rig, p.shares, v.phase, mut p.spare_next, mut p.spare)
-    let now = p.spare_next.clone()
+    rig.shares(v.motion, v.at, mut w.shares)
     let later = v
-    let laps = later.step(gap, seconds, loops)
-    mix(rig, p.shares, later.phase, mut p.spare_next, mut p.spare)
-    p.inertia.start(p.pose, p.before, now, p.spare_next, gap, s.how.fade)
-    let new_pace = pace_of(mix_travel(rig, p.shares, v.phase, later.phase, laps), gap)
+    let _ = later.step(rig, w.shares, 0.0, mut p.cues)
+    mix(rig, p.cues, mut w.next, mut w.spare)
+    w.now.copy_from(w.next)
+    let _ = later.step(rig, w.shares, gap, mut p.cues)
+    mix(rig, p.cues, mut w.next, mut w.spare)
+    p.inertia.start(p.pose, p.before, w.now, w.next, gap, s.how.fade)
+    let new_pace = pace_of(mix_travel(rig, p.cues), gap)
     p.drift = Pace { ahead: p.pace.ahead.sub(new_pace.ahead), turn: p.pace.turn.sub(new_pace.turn) }
     p.drift_age = 0.0
     p.drift_fade = s.how.fade
@@ -256,15 +351,41 @@ priv fn pace_of(step: Transform, dt: f32) -> Pace {
     Pace { ahead: step.pos.scale(1.0 / dt), turn: log(step.rotation).scale(1.0 / dt) }
 }
 
-priv fn mix_travel(rig: Rig, shares: [Share], from: f32, to: f32, laps: i32) -> Transform {
+/// The part of the motion `next` asks for that goes with where `old` is: between the same two marks when
+/// both have the same ones, and else at the same part of the length.
+priv fn in_step_part(rig: Rig, old: Voice, next: Start) -> f32 {
+    let a = pulse_of(rig, old.motion)
+    let b = pulse_of(rig, next.motion)
+    let n = beats(a)
+    if n == 0 || beats(b) != n { return old.phase }
+    let turn_by: Option<u64> = .None
+    for t in 0..n {
+        let same = true
+        for k in 0..n { if a.names[(k + t) % n] != b.names[k] { same = false } }
+        if same && turn_by is .None { turn_by = .Some(t) }
+    }
+    let .Some(t) = turn_by else { return old.phase }
+    let shares: Vec<Share> = []
+    rig.shares(old.motion, old.at, mut shares)
+    let beat = if old.beat >= 0.0 { old.beat } else { beat_of_part(a, shares, old.phase) }
+    rig.shares(next.motion, next.at, mut shares)
+    std.f32.rem_euclid(part_of_beat(b, shares, beat - t.to_f32()), 1.0)
+}
+
+priv fn mix_travel(rig: Rig, cues: [Cue]) -> Transform {
     let out = Transform.IDENTITY
     let sum: f32 = 0.0
-    for s in shares {
+    for s in cues {
         let c = rig.clip(s.clip)
-        let step = if laps >= 0 && (laps > 0 || to >= from) {
-            c.travel_between(phase_time(c, from), phase_time(c, to), laps.to_u32())
+        if !c.travels() {
+            sum += s.weight
+            out = out.blend(Transform.IDENTITY, s.weight / sum)
+            continue
+        }
+        let step = if s.laps >= 0 && (s.laps > 0 || s.to >= s.from) {
+            c.travel_between(phase_time(c, s.from), phase_time(c, s.to), s.laps.to_u32())
         } else {
-            c.travel_between(phase_time(c, to), phase_time(c, from), (-laps).to_u32()).inverse()
+            c.travel_between(phase_time(c, s.to), phase_time(c, s.from), (-s.laps).to_u32()).inverse()
         }
         sum += s.weight
         out = out.blend(step, s.weight / sum)
@@ -272,13 +393,13 @@ priv fn mix_travel(rig: Rig, shares: [Share], from: f32, to: f32, laps: i32) -> 
     out
 }
 
-priv fn Player.hear(mut p: Player, rig: Rig, from: f32, v: Voice, laps: i32) {
-    if v.speed < 0.0 || p.shares.is_empty() { return }
-    let best = p.shares[0]
-    for s in p.shares { if s.weight > best.weight { best = s } }
+priv fn Player.hear(mut p: Player, rig: Rig, from: f32, v: Voice) {
+    if v.speed < 0.0 || p.cues.is_empty() { return }
+    let best = p.cues[0]
+    for s in p.cues { if s.weight > best.weight { best = s } }
     let c = rig.clip(best.clip)
     // A clip that is over stands on its last mark. It must not be heard again.
     if from >= 1.0 { return }
-    c.marks_between(phase_time(c, from), phase_time(c, v.phase), std.num.max(laps, 0).to_u32(), v.ended, mut p.marks)
+    c.marks_between(phase_time(c, best.from), phase_time(c, best.to), std.num.max(best.laps, 0).to_u32(), v.ended, mut p.marks)
     if p.marks.len() > MARKS_KEPT { p.marks.drop_front(p.marks.len() - MARKS_KEPT) }
 }

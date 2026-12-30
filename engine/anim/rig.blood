@@ -3,16 +3,65 @@ namespace anim
 
 /// Something a rig can play: one clip, or a blend space that mixes several. A rig hands them out when a
 /// clip or a blend space is added, counting from 0, so a game may also write them as constants.
-@derive(Copy, Eq, Show)
+///
+/// A motion that a rig handed out remembers the name of its clip and the joints of its rig. Another rig
+/// plays it only when it has a clip of the same name in the same place, on the same joints. A constant
+/// such as `Motion.Clip(0)` remembers nothing, so any rig with that many clips plays it. Ask
+/// `Motion.place` for the plain number, because the number inside also holds what is remembered.
+@derive(Copy)
 pub enum Motion { Clip(u32), Line(u32), Plane(u32) }
+
+/// The low bits of the number in a motion count the clips. The high bits are the check.
+priv const PLACE_BITS: u32 = 14
+priv const PLACE_MASK: u32 = 0x3fff
+
+/// Which clip or blend space of the rig it is, counting from 0.
+pub fn Motion.place(m: Motion) -> u32 { m.raw() & PLACE_MASK }
+
+@inline(always)
+priv fn Motion.raw(m: Motion) -> u32 { match m { .Clip(i) | .Line(i) | .Plane(i) => i } }
+
+/// Two motions are the same when they have the same place, unless both remember different names.
+impl std.Eq for Motion {
+    fn eq(a: Motion, b: Motion) -> bool {
+        let alike = match (a, b) {
+            (.Clip(_), .Clip(_)) | (.Line(_), .Line(_)) | (.Plane(_), .Plane(_)) => true
+            _ => false
+        }
+        let x = a.raw()
+        let y = b.raw()
+        alike && (x == y || (x & PLACE_MASK == y & PLACE_MASK && (x <= PLACE_MASK || y <= PLACE_MASK)))
+    }
+}
+
+impl std.Show for Motion {
+    fn show(m: Motion, mut out: str) {
+        match m {
+            .Clip(_) => out.push("Motion.Clip(${m.place()})")
+            .Line(_) => out.push("Motion.Line(${m.place()})")
+            .Plane(_) => out.push("Motion.Plane(${m.place()})")
+        }
+    }
+}
 
 /// The motion in words, such as `clip 3`.
 pub fn Motion.label(m: Motion) -> str {
     match m {
-        .Clip(i) => "clip $i"
-        .Line(i) => "line $i"
-        .Plane(i) => "plane $i"
+        .Clip(_) => "clip ${m.place()}"
+        .Line(_) => "line ${m.place()}"
+        .Plane(_) => "plane ${m.place()}"
     }
+}
+
+/// `place` with a check made of `seed` and `name`. It is never 0, so it differs from a constant.
+@overflow(wrap)
+priv fn checked_place(place: u64, seed: u32, name: str) -> u32 {
+    let h = seed ^ 0x811c_9dc5
+    let bytes: [u8] = name
+    for b in bytes { h = (h ^ b.to_u32()) * 0x0100_0193 }
+    h = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    let check = (h ^ (h >> 13)) >> PLACE_BITS
+    place.to_u32() | ((if check == 0 { 1 } else { check }) << PLACE_BITS)
 }
 
 impl sack.Dump for Motion {
@@ -25,6 +74,18 @@ pub struct Rig {
     priv clips: Vec<Clip> = []
     priv lines: Vec<Vec<(f32, u32)>> = []
     priv planes: Vec<Vec<(math.Vec2, u32)>> = []
+    /// By place, the number that the motion holds when this rig handed it out.
+    priv clip_marks: Vec<u32> = []
+    priv line_marks: Vec<u32> = []
+    priv plane_marks: Vec<u32> = []
+    /// By place, the marks that keep the clips of a motion in step.
+    priv clip_pulses: Vec<Pulse> = []
+    priv line_pulses: Vec<Pulse> = []
+    priv plane_pulses: Vec<Pulse> = []
+    /// The feet, the joint that carries them, and for each clip and foot when it is down.
+    priv hips: u32 = 0
+    priv shoes: Vec<Shoe> = []
+    priv touches: Vec<Stands> = []
 }
 
 /// A rig without motions.
@@ -33,13 +94,21 @@ pub fn Rig.new(move skeleton: Skeleton) -> Rig { Rig { skeleton: move skeleton }
 /// Adds a clip and returns the motion that plays it.
 pub fn Rig.add(mut r: Rig, source: ClipSource) -> Motion fails { Error } {
     if r.motion(source.name).is_some() { fail Error { why: "the rig already has a clip `${source.name}`" } }
+    if r.clips.len() > PLACE_MASK.to_u64() { fail Error { why: "the clip `${source.name}` is one too many: a rig holds ${PLACE_MASK + 1} clips, so put it on a second rig" } }
     r.clips.push(Clip.build(source, r.skeleton)?)
-    Motion.Clip((r.clips.len() - 1).to_u32())
+    r.clip_marks.push(checked_place(r.clips.len() - 1, r.skeleton.check, source.name))
+    r.clip_pulses.push(find_pulse(r.clips, [(r.clips.len() - 1).to_u32()]))
+    touch_down(mut r, r.clips.len() - 1)
+    Motion.Clip(r.clip_marks[r.clips.len() - 1])
 }
 
 /// Adds a blend space along one number, such as the speed of walking and running. Each point is the
-/// number at which its clip plays alone. The clips play in step with each other, so their feet should
-/// touch the ground at the same part of the clip.
+/// number at which its clip plays alone.
+///
+/// The clips play in step. When all of them loop and have marks of the same names in the same order, such
+/// as `left down` and `right down`, they pass each of those marks together, wherever it is in each clip.
+/// Without such marks, each clip is at the same part of its length, so their feet should touch the ground
+/// at the same part.
 pub fn Rig.add_line(mut r: Rig, points: [(f32, Motion)]) -> Motion fails { Error } {
     let kept: Vec<(f32, u32)> = []
     for p in points {
@@ -47,8 +116,11 @@ pub fn Rig.add_line(mut r: Rig, points: [(f32, Motion)]) -> Motion fails { Error
         kept.push((p.0, r.clip_for(p.1)?))
     }
     r.alike(kept.map { p => p.1 })?
+    let name = r.names_of(kept.map { p => p.1 })
+    r.line_pulses.push(find_pulse(r.clips, kept.map { p => p.1 }))
     r.lines.push(move kept)
-    Motion.Line((r.lines.len() - 1).to_u32())
+    r.line_marks.push(checked_place(r.lines.len() - 1, r.skeleton.check, name))
+    Motion.Line(r.line_marks[r.lines.len() - 1])
 }
 
 /// Adds a blend space over a plane, such as the direction and speed of walking. Each point is where its
@@ -60,14 +132,24 @@ pub fn Rig.add_plane(mut r: Rig, points: [(math.Vec2, Motion)]) -> Motion fails 
         kept.push((p.0, r.clip_for(p.1)?))
     }
     r.alike(kept.map { p => p.1 })?
+    let name = r.names_of(kept.map { p => p.1 })
+    r.plane_pulses.push(find_pulse(r.clips, kept.map { p => p.1 }))
     r.planes.push(move kept)
-    Motion.Plane((r.planes.len() - 1).to_u32())
+    r.plane_marks.push(checked_place(r.planes.len() - 1, r.skeleton.check, name))
+    Motion.Plane(r.plane_marks[r.planes.len() - 1])
+}
+
+priv fn Rig.names_of(r: Rig, clips: [u32]) -> str {
+    let out = ""
+    for i in clips { out.push("${r.clips[i.to_u64()].name}\n") }
+    out
 }
 
 priv fn Rig.clip_for(r: Rig, m: Motion) -> u32 fails { Error } {
+    if r.problem(m) is .Some(why) { fail Error { why: "a blend space mixes clips of its own rig: $why" } }
     match m {
-        .Clip(i) if i.to_u64() < r.clips.len() => i
-        _ => fail Error { why: "a blend space mixes clips of its own rig" }
+        .Clip(_) => m.place()
+        _ => fail Error { why: "a blend space mixes clips of its own rig, and ${m.label()} is a blend space: give it the clips" }
     }
 }
 
@@ -83,19 +165,60 @@ priv fn Rig.alike(r: Rig, clips: [u32]) fails { Error } {
 
 /// The motion that plays the clip called `name`.
 pub fn Rig.motion(r: Rig, name: str) -> Option<Motion> {
-    if r.clips.find_index({ c => c.name == name }) is .Some(i) { .Some(Motion.Clip(i.to_u32())) } else { .None }
+    if r.clips.find_index({ c => c.name == name }) is .Some(i) { .Some(Motion.Clip(r.clip_marks[i])) } else { .None }
 }
 
-/// The clip in place `i`.
-pub fn Rig.clip(r: Rig, i: u32) -> view Clip { r.clips[i.to_u64()] }
+/// The motion that plays the clip called `name`. The refusal lists the names that the rig has.
+pub fn Rig.find(r: Rig, name: str) -> Motion fails { Error } {
+    if r.motion(name) is .Some(m) { return m }
+    fail Error { why: "the rig has no clip `$name`: it has ${r.inventory()}" }
+}
 
-/// Whether the rig has the motion `m`.
+/// The clip in place `i`, which is below `Rig.len`. `Motion.place` and `Share.clip` give such a place.
+pub fn Rig.clip(r: Rig, i: u32) -> view Clip { r.clips[(i & PLACE_MASK).to_u64()] }
+
+/// How many clips the rig has.
+pub fn Rig.len(r: Rig) -> u64 { r.clips.len() }
+
+/// Whether the rig can play `m`. `Rig.problem` says why not.
+@inline
 pub fn Rig.has(r: Rig, m: Motion) -> bool {
     match m {
-        .Clip(i) => i.to_u64() < r.clips.len()
-        .Line(i) => i.to_u64() < r.lines.len()
-        .Plane(i) => i.to_u64() < r.planes.len()
+        .Clip(i) => known_place(r.clip_marks, i)
+        .Line(i) => known_place(r.line_marks, i)
+        .Plane(i) => known_place(r.plane_marks, i)
     }
+}
+
+@inline(always)
+priv fn known_place(marks: [u32], raw: u32) -> bool {
+    let at = (raw & PLACE_MASK).to_u64()
+    at < marks.len() && (raw <= PLACE_MASK || marks[at] == raw)
+}
+
+/// Whether the rig has something in the place of `m`, and it is not what `m` was made for.
+pub fn Rig.is_foreign(r: Rig, m: Motion) -> bool {
+    let count = match m { .Clip(_) => r.clips.len(), .Line(_) => r.lines.len(), .Plane(_) => r.planes.len() }
+    !r.has(m) && m.place().to_u64() < count
+}
+
+/// Why the rig cannot play `m`, and what to do about it. `None` when it can.
+pub fn Rig.problem(r: Rig, m: Motion) -> Option<str> {
+    if r.has(m) { return .None }
+    let at = m.place().to_u64()
+    if !r.is_foreign(m) {
+        return .Some("${m.label()} is not on this rig, which has ${r.inventory()}: play a motion that this rig's `add` or `motion(name)` gave")
+    }
+    let here = match m { .Clip(_) => "`${r.clips[at].name}`", _ => "another mix" }
+    .Some("${m.label()} comes from another rig, and on this one ${m.label()} is $here: play a motion that this rig's `add` or `motion(name)` gave")
+}
+
+priv fn Rig.inventory(r: Rig) -> str {
+    let names: Vec<str> = []
+    for i in 0..std.num.min(r.clips.len(), 8) { names.push("`${r.clips[i].name}`") }
+    if r.clips.len() > 8 { names.push("${r.clips.len() - 8} more") }
+    let clips = if names.is_empty() { "no clips" } else { "the clips ${std.text.join(names, ", ")}" }
+    if r.lines.is_empty() && r.planes.is_empty() { clips } else { "$clips, ${r.lines.len()} lines and ${r.planes.len()} planes" }
 }
 
 /// The clips that `m` mixes when it is steered to `at`. A line takes the X of `at`. A motion that the
@@ -103,23 +226,44 @@ pub fn Rig.has(r: Rig, m: Motion) -> bool {
 pub fn Rig.shares(r: Rig, m: Motion, at: math.Vec2, mut out: Vec<Share>) {
     out.clear()
     if !r.has(m) { return }
+    let i = m.place()
     match m {
-        .Clip(i) => out.push(Share { clip: i, weight: 1.0 })
-        .Line(i) => line_shares(r.lines[i.to_u64()], at.x, mut out)
-        .Plane(i) => plane_shares(r.planes[i.to_u64()], at, mut out)
+        .Clip(_) => out.push(Share { clip: i, weight: 1.0 })
+        .Line(_) => line_shares(r.lines[i.to_u64()], at.x, mut out)
+        .Plane(_) => plane_shares(r.planes[i.to_u64()], at, mut out)
     }
 }
 
-/// Writes the mix of `shares` into `out`, each clip at the same part `phase` of its length.
-priv fn mix(r: Rig, shares: [Share], phase: f32, mut out: Pose, mut spare: Pose) {
+/// The marks that `m` keeps in step. Empty for a motion without them.
+@inline
+priv fn pulse_of(r: Rig, m: Motion) -> view Pulse from { r } {
+    match m {
+        .Clip(_) => r.clip_pulses[m.place().to_u64()]
+        .Line(_) => r.line_pulses[m.place().to_u64()]
+        .Plane(_) => r.plane_pulses[m.place().to_u64()]
+    }
+}
+
+/// The first clip of a motion that the rig has.
+priv fn first_clip(r: Rig, m: Motion) -> u32 {
+    let i = m.place()
+    match m { .Clip(_) => i, .Line(_) => r.lines[i.to_u64()][0].1, .Plane(_) => r.planes[i.to_u64()][0].1 }
+}
+
+/// What one clip of a mix does in one step: from which part of it to which, and how often over the seam.
+@derive(Copy)
+priv struct Cue { priv clip: u32, priv weight: f32, priv from: f32, priv to: f32, priv laps: i32 }
+
+/// Writes the mix of `cues` into `out`, each clip where its cue ends.
+priv fn mix(r: Rig, cues: [Cue], mut out: Pose, mut spare: Pose) {
     let sum: f32 = 0.0
-    for s in shares {
+    for s in cues {
         let c = r.clips[s.clip.to_u64()]
         sum += s.weight
         if sum == s.weight {
-            c.sample(phase_time(c, phase), mut out)
+            c.sample(phase_time(c, s.to), mut out)
         } else {
-            c.sample(phase_time(c, phase), mut spare)
+            c.sample(phase_time(c, s.to), mut spare)
             r.skeleton.blend(mut out, spare, s.weight / sum)
         }
     }
