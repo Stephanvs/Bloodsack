@@ -9,7 +9,9 @@ namespace sound
 /// One in 32.32 fixed point. Positions and speeds use it, so they add up without rounding.
 priv const ONE: i64 = 4294967296
 
-/// Weights for playing a source at up to `top` times its own rate.
+/// Which weights a sound needs. The weights themselves are constants in `kernels.blood`, so a mixer
+/// holds none of them: a new one is cheap, and so is a copy.
+@derive(Copy)
 priv struct Kernel {
     /// The highest speed it is for.
     top: f64
@@ -17,70 +19,29 @@ priv struct Kernel {
     taps: u64
     /// Rows in the table, as a power of two.
     row_bits: u64
-    /// `taps` weights for each fractional position, and one more row for blending.
-    weights: Vec<f32>
+    /// Its number in `with_table`.
+    table: u64
 }
 
 /// The taps of a kernel for a source that plays at its own rate.
 priv const TAPS: u64 = 48
-priv const ROW_BITS: u64 = 9
-/// The middle of the filter's slope, as a share of the source rate.
-priv const CUTOFF: f64 = 0.46
-/// The Kaiser window's shape. It puts what the filter must remove at about -90 dB.
-priv const KAISER: f64 = 8.96
 
-/// The modified Bessel function of order zero, which the Kaiser window is made of.
-priv fn bessel0(x: f64) -> f64 {
-    let sum: f64 = 1.0
-    let term: f64 = 1.0
-    let q = x * x * 0.25
-    for k in 1..40 {
-        term = term * q / (k * k).to_f64()
-        sum += term
-        if term < sum * 0.0000000000001 { break }
-    }
-    sum
-}
+/// How far beyond its own speed a kernel may be used while the mixer plays. The kernels remove everything
+/// from 0.52 of the source rate on. At 1.12 times the speed that lies at 28 kHz, and what is left between
+/// 24 and 28 kHz folds back to between 20 and 24 kHz, where nobody hears it. In return a sound whose pitch
+/// is raised a little keeps its treble.
+priv const SLACK: f64 = 1.12
 
-priv fn kernel_new(top: f64, taps: u64, row_bits: u64, cutoff: f64, window: f64) -> Kernel {
-    let rows = 1u64 << row_bits
-    let weights = Vec.with_capacity<f32>((rows + 1) * taps)
-    let half = taps.to_f64() * 0.5
-    let scale = 1.0 / bessel0(window)
-    for r in 0..(rows + 1) {
-        let frac = r.to_f64() / rows.to_f64()
-        let row: Vec<f64> = []
-        let sum: f64 = 0.0
-        for k in 0..taps {
-            let x = k.to_f64() - (half - 1.0) - frac
-            let edge = 1.0 - (x / half) * (x / half)
-            let angle = 2.0 * std.f64.PI * cutoff * x
-            let sinc = if angle.abs() < 0.000000001 { 1.0 } else { std.f64.sin(angle) / angle }
-            let w = if edge > 0.0 { sinc * bessel0(window * std.f64.sqrt(edge)) * scale } else { 0.0 }
-            row.push(w)
-            sum += w
-        }
-        for w in row { weights.push((w / sum).to_f32()) }
-    }
-    Kernel { top, taps, row_bits, weights }
-}
+/// The kernel for a speed. Above 8 the last one serves, and the sound may alias.
+priv fn kernel_for(step: i64) -> Kernel { kernel_within(step, 1.000001) }
 
-/// The kernels for speeds up to 8. A faster sound uses the last one and may alias.
-priv fn speed_kernels() -> Vec<Kernel> {
-    let out: Vec<Kernel> = []
-    for i in 0..10 {
-        let top = std.f64.exp2(i.to_f64() / 3.0)
-        let taps = ((TAPS.to_f64() * top / 8.0 - 0.01).to_u64() + 1) * 8
-        // The slower the weights change, the fewer rows blending needs.
-        out.push(kernel_new(top, taps, ROW_BITS - i / 3, CUTOFF / top, KAISER))
-    }
-    out
-}
+/// The kernel for a sound that plays at this speed.
+priv fn kernel_playing(step: i64) -> Kernel { kernel_within(step, SLACK) }
 
-priv fn kernel_for(kernels: [Kernel], step: i64) -> u64 {
+priv fn kernel_within(step: i64, slack: f64) -> Kernel {
     let speed = step.to_f64() / ONE.to_f64()
-    for i in 0..kernels.len() { if speed <= kernels[i].top * 1.000001 { return i } }
-    kernels.len() - 1
+    for i in 0..SPEEDS.len() { if speed <= SPEEDS[i].top * slack { return SPEEDS[i] } }
+    SPEEDS[SPEEDS.len() - 1]
 }
 
 /// How far a position moves in `n` frames when its speed starts at `step` and changes by `bend` a frame.
@@ -89,54 +50,73 @@ priv fn distance(step: i64, bend: i64, n: u64) -> i64 {
     if m == 0 { 0 } else { step * m + bend * (m * (m - 1) / 2) }
 }
 
-/// The weighted sum at one fractional position.
+/// The sum of eight numbers, in pairs. `reduce_add` adds them one after the other, and each addition
+/// waits for the last.
+@inline(always)
+priv fn sum8(v: simd<f32, 8>) -> f32 {
+    let x = std.simd.f32x8.to_array(v)
+    let q = std.simd.f32x4.from_array([x[0], x[1], x[2], x[3]]) + std.simd.f32x4.from_array([x[4], x[5], x[6], x[7]])
+    let y = std.simd.f32x4.to_array(q)
+    (y[0] + y[2]) + (y[1] + y[3])
+}
+
+/// The weighted sum at one fractional position: the sum with the row before it and the one with the row
+/// after it, blended.
 @inline
-priv fn weigh(src: [f32], at: u64, weights: [f32], row: u64, taps: u64, blend: f32) -> f32 {
-    let mix = std.simd.f32x8.splat(blend)
-    let even = std.simd.f32x8.splat(0.0)
-    let odd = std.simd.f32x8.splat(0.0)
+priv fn weigh(src: [f32], a: [f32], b: [f32], blend: f32) -> f32 {
+    let taps = a.len()
+    if src.len() != taps || b.len() != taps || taps % 8 != 0 { return 0.0 }
+    let zero = std.simd.f32x8.splat(0.0)
+    let a0 = zero
+    let a1 = zero
+    let b0 = zero
+    let b1 = zero
     let k: u64 = 0
     while k + 16 <= taps {
-        let a = std.simd.f32x8.load_slice(weights, row + k)
-        let b = std.simd.f32x8.load_slice(weights, row + taps + k)
-        even = std.simd.f32x8.fma(std.simd.f32x8.fma(mix, b - a, a), std.simd.f32x8.load_slice(src, at + k), even)
-        let c = std.simd.f32x8.load_slice(weights, row + k + 8)
-        let d = std.simd.f32x8.load_slice(weights, row + taps + k + 8)
-        odd = std.simd.f32x8.fma(std.simd.f32x8.fma(mix, d - c, c), std.simd.f32x8.load_slice(src, at + k + 8), odd)
+        let x = std.simd.f32x8.load_slice(src, k)
+        a0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(a, k), a0)
+        b0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(b, k), b0)
+        let y = std.simd.f32x8.load_slice(src, k + 8)
+        a1 = std.simd.f32x8.fma(y, std.simd.f32x8.load_slice(a, k + 8), a1)
+        b1 = std.simd.f32x8.fma(y, std.simd.f32x8.load_slice(b, k + 8), b1)
         k += 16
     }
     if k < taps {
-        let a = std.simd.f32x8.load_slice(weights, row + k)
-        let b = std.simd.f32x8.load_slice(weights, row + taps + k)
-        even = std.simd.f32x8.fma(std.simd.f32x8.fma(mix, b - a, a), std.simd.f32x8.load_slice(src, at + k), even)
+        let x = std.simd.f32x8.load_slice(src, k)
+        a0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(a, k), a0)
+        b0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(b, k), b0)
     }
-    std.simd.f32x8.reduce_add(even + odd)
+    let low = a0 + a1
+    sum8(std.simd.f32x8.fma(std.simd.f32x8.splat(blend), (b0 + b1) - low, low))
 }
 
-/// Eight blended weights times eight samples, added to `sum`.
-@inline(always)
-priv fn weigh8(src: [f32], a: [f32], b: [f32], at: u64, mix: simd<f32, 8>, sum: simd<f32, 8>) -> simd<f32, 8> {
-    let low = std.simd.f32x8.load_slice(a, at)
-    let w = std.simd.f32x8.fma(mix, std.simd.f32x8.load_slice(b, at) - low, low)
-    std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(src, at), sum)
-}
-
-/// `weigh` for the 48 taps that almost every sound uses. All three slices have 48 items, so the
-/// compiler can drop the bounds checks.
+/// `weigh` for the 48 taps that almost every sound uses, where the compiler can unroll the loop.
 @inline
 priv fn weigh48(src: [f32], a: [f32], b: [f32], blend: f32) -> f32 {
     if src.len() != 48 || a.len() != 48 || b.len() != 48 { return 0.0 }
-    let mix = std.simd.f32x8.splat(blend)
-    let zero = std.simd.f32x8.splat(0.0)
-    let x = weigh8(src, a, b, 24, mix, weigh8(src, a, b, 0, mix, zero))
-    let y = weigh8(src, a, b, 32, mix, weigh8(src, a, b, 8, mix, zero))
-    let z = weigh8(src, a, b, 40, mix, weigh8(src, a, b, 16, mix, zero))
-    std.simd.f32x8.reduce_add(x + y + z)
+    weigh(src[0..48], a[0..48], b[0..48], blend)
 }
 
 /// Fills `out` from `src`. The first output sample sits `frac` past the source sample at index
 /// `taps / 2 - 1`, so `src` starts that many samples early and runs half a kernel past the end.
 priv fn resample(mut out: [f32], src: [f32], k: Kernel, frac: i64, step: i64, bend: i64) {
+    match k.table {
+        0 => resample_with(mut out, src, TABLE_0, k, frac, step, bend)
+        1 => resample_with(mut out, src, TABLE_1, k, frac, step, bend)
+        2 => resample_with(mut out, src, TABLE_2, k, frac, step, bend)
+        3 => resample_with(mut out, src, TABLE_3, k, frac, step, bend)
+        4 => resample_with(mut out, src, TABLE_4, k, frac, step, bend)
+        5 => resample_with(mut out, src, TABLE_5, k, frac, step, bend)
+        6 => resample_with(mut out, src, TABLE_6, k, frac, step, bend)
+        7 => resample_with(mut out, src, TABLE_7, k, frac, step, bend)
+        8 => resample_with(mut out, src, TABLE_8, k, frac, step, bend)
+        9 => resample_with(mut out, src, TABLE_9, k, frac, step, bend)
+        _ => resample_with(mut out, src, TABLE_EAR, k, frac, step, bend)
+    }
+}
+
+/// `resample` with the weights given, so a test can hand it wrong ones.
+priv fn resample_with(mut out: [f32], src: [f32], weights: [f32], k: Kernel, frac: i64, step: i64, bend: i64) {
     let whole_step = step == ONE && bend == 0 && frac == 0 && k.top == 1.0
     if whole_step {
         // Nothing to convert: the samples pass through untouched.
@@ -145,7 +125,7 @@ priv fn resample(mut out: [f32], src: [f32], k: Kernel, frac: i64, step: i64, be
         return
     }
     if step == ONE && bend == 0 && k.taps <= 48 {
-        resample_still(mut out, src, k, frac)
+        resample_still(mut out, src, weights, k, frac)
         return
     }
     let pos = frac
@@ -158,8 +138,8 @@ priv fn resample(mut out: [f32], src: [f32], k: Kernel, frac: i64, step: i64, be
         let part = (pos & (ONE - 1)).to_u64()
         let row = (part >> shift) * k.taps
         let blend = (part & below).to_f32() * unit
-        out[i] = if k.taps == 48 { weigh48(src[at..(at + 48)], k.weights[row..(row + 48)], k.weights[(row + 48)..(row + 96)], blend) }
-            else { weigh(src, at, k.weights, row, k.taps, blend) }
+        out[i] = if k.taps == 48 { weigh48(src[at..(at + 48)], weights[row..(row + 48)], weights[(row + 48)..(row + 96)], blend) }
+            else { weigh(src[at..(at + k.taps)], weights[row..(row + k.taps)], weights[(row + k.taps)..(row + 2 * k.taps)], blend) }
         pos += speed
         speed += bend
     }
@@ -167,7 +147,7 @@ priv fn resample(mut out: [f32], src: [f32], k: Kernel, frac: i64, step: i64, be
 
 /// `resample` at speed 1. The fractional position never changes, so one set of weights serves all of
 /// `out`, eight samples at a time.
-priv fn resample_still(mut out: [f32], src: [f32], k: Kernel, frac: i64) {
+priv fn resample_still(mut out: [f32], src: [f32], weights: [f32], k: Kernel, frac: i64) {
     let shift = 32 - k.row_bits
     let part = (frac & (ONE - 1)).to_u64()
     let row = (part >> shift) * k.taps
@@ -175,8 +155,8 @@ priv fn resample_still(mut out: [f32], src: [f32], k: Kernel, frac: i64) {
     let first = (frac >> 32).to_u64()
     let w: [f32; 48] = [0.0; 48]
     for t in 0..k.taps {
-        let a = k.weights[row + t]
-        w[t] = a + blend * (k.weights[row + k.taps + t] - a)
+        let a = weights[row + t]
+        w[t] = a + blend * (weights[row + k.taps + t] - a)
     }
     let i: u64 = 0
     // Four sums side by side keep the processor busy while each one waits for its last addition.
@@ -218,25 +198,24 @@ priv fn resample_still(mut out: [f32], src: [f32], k: Kernel, frac: i64) {
 /// Converts a whole clip to another rate. For tools and for loading: a mixer converts while it plays.
 pub fn Clip.at_rate(c: Clip, rate: u32) -> Clip {
     if c.rate == rate || c.rate == 0 || rate == 0 { return Clip { rate: c.rate, left: c.left.clone(), right: c.right.clone() } }
-    let kernels = speed_kernels()
     Clip {
         rate
-        left: convert(c.left, c.rate, rate, kernels)
-        right: if c.is_stereo() { convert(c.right, c.rate, rate, kernels) } else { [] }
+        left: convert(c.left, c.rate, rate)
+        right: if c.is_stereo() { convert(c.right, c.rate, rate) } else { [] }
     }
 }
 
 priv fn step_of(speed: f64) -> i64 { std.f64.round(speed * ONE.to_f64()).to_i64() }
 
-priv fn convert(xs: [f32], from: u32, to: u32, kernels: [Kernel]) -> Vec<f32> {
+priv fn convert(xs: [f32], from: u32, to: u32) -> Vec<f32> {
     let step = step_of(from.to_f64() / to.to_f64())
-    let k = kernel_for(kernels, step)
-    let half = kernels[k].taps / 2
+    let k = kernel_for(step)
+    let half = k.taps / 2
     let padded = Vec.filled(half - 1, 0.0f32)
     for x in xs { padded.push(x) }
     for _ in 0..(half + 2) { padded.push(0.0) }
     let n = (xs.len() * to.to_u64() + from.to_u64() - 1) / from.to_u64()
     let out = Vec.filled(n, 0.0f32)
-    resample(mut out.slice_mut(0, n), padded, kernels[k], 0, step, 0)
+    resample(mut out.slice_mut(0, n), padded, k, 0, step, 0)
     out
 }

@@ -1,0 +1,122 @@
+/// The inverse transform that turns a spectrum into samples (section 4.3.7), and the window's slopes.
+///
+/// A block of `n` samples has `m = n / 2` frequencies. Its samples are a DCT of type IV, unfolded with
+/// changed signs. The DCT is one complex Fourier transform of `m / 2` points between two turns by
+/// `exp(-i * pi * (k + 1/8) / m)`. Both steps follow from writing the cosine as half of a complex
+/// exponential, and the derivation is in the comments of `dct4`.
+namespace vorbis
+
+/// What a transform of one block size needs.
+priv struct Waves {
+    /// Samples in a block.
+    n: u64
+    turn_re: Vec<f32>
+    turn_im: Vec<f32>
+    /// The Fourier transform's own turns. The stage that joins halves of `h` points has them at `h..2h`.
+    wave_re: Vec<f32>
+    wave_im: Vec<f32>
+    /// Where each point goes before the first stage.
+    order: Vec<u32>
+    /// The rising half of the window, `n / 2` long.
+    slope: Vec<f32>
+}
+
+priv fn new_waves(n: u64) -> Waves {
+    let m = n / 2
+    let points = m / 2
+    let w = Waves { n, turn_re: [], turn_im: [], wave_re: [0.0], wave_im: [0.0], order: [], slope: [] }
+    let bits = ilog(points) - 1
+    for k in 0..points {
+        let (s, c) = std.f64.sin_cos(std.f64.PI * (k.to_f64() + 0.125) / m.to_f64())
+        w.turn_re.push(c.to_f32())
+        w.turn_im.push((0.0 - s).to_f32())
+        w.order.push((reversed(k) >> (32 - bits)).to_u32())
+    }
+    let h: u64 = 1
+    while h < points {
+        for k in 0..h {
+            let (s, c) = std.f64.sin_cos(std.f64.PI * k.to_f64() / h.to_f64())
+            w.wave_re.push(c.to_f32())
+            w.wave_im.push((0.0 - s).to_f32())
+        }
+        h = h * 2
+    }
+    for i in 0..m {
+        let s = std.f64.sin((i.to_f64() + 0.5) / m.to_f64() * 0.5 * std.f64.PI)
+        w.slope.push(std.f64.sin(0.5 * std.f64.PI * s * s).to_f32())
+    }
+    w
+}
+
+/// The Fourier transform of `points` numbers that already lie in the order of `Waves.order`.
+priv fn fourier(w: Waves, mut re: [f32], mut im: [f32]) {
+    let points = re.len()
+    let h: u64 = 1
+    while h < points {
+        let at: u64 = 0
+        while at < points {
+            if h >= 8 {
+                let k: u64 = 0
+                while k < h {
+                    let c = std.simd.f32x8.load_slice(w.wave_re, h + k)
+                    let s = std.simd.f32x8.load_slice(w.wave_im, h + k)
+                    let br = std.simd.f32x8.load_slice(re, at + h + k)
+                    let bi = std.simd.f32x8.load_slice(im, at + h + k)
+                    let ar = std.simd.f32x8.load_slice(re, at + k)
+                    let ai = std.simd.f32x8.load_slice(im, at + k)
+                    let tr = br * c - bi * s
+                    let ti = br * s + bi * c
+                    std.simd.f32x8.store_slice(ar + tr, mut re, at + k)
+                    std.simd.f32x8.store_slice(ai + ti, mut im, at + k)
+                    std.simd.f32x8.store_slice(ar - tr, mut re, at + h + k)
+                    std.simd.f32x8.store_slice(ai - ti, mut im, at + h + k)
+                    k += 8
+                }
+            } else {
+                for k in 0..h {
+                    let c = w.wave_re[h + k]
+                    let s = w.wave_im[h + k]
+                    let br = re[at + h + k]
+                    let bi = im[at + h + k]
+                    let tr = br * c - bi * s
+                    let ti = br * s + bi * c
+                    let ar = re[at + k]
+                    let ai = im[at + k]
+                    re[at + k] = ar + tr
+                    im[at + k] = ai + ti
+                    re[at + h + k] = ar - tr
+                    im[at + h + k] = ai - ti
+                }
+            }
+            at += 2 * h
+        }
+        h = h * 2
+    }
+}
+
+/// `x[k]` becomes the sum over `j` of `x[j] * cos(pi / m * (k + 1/2) * (j + 1/2))`, for `m` numbers.
+///
+/// With `e[j] = x[2j]`, `o[j] = x[m - 1 - 2j]` and `p = pi / m * (2k + 1/2) * (2j + 1/2)`, the even
+/// results are the sums of `e cos p + o sin p`, and result `m - 1 - 2k` is the sum of
+/// `e sin p - o cos p`. These are the real part and the negated imaginary part of the sum of
+/// `(e + i o) exp(-i p)`. And `p = 2 pi j k / (m / 2) + pi / m * (k + 1/8) + pi / m * (j + 1/8)`.
+priv fn dct4(w: Waves, mut x: [f32], mut re: [f32], mut im: [f32]) {
+    let m = w.n / 2
+    let points = m / 2
+    for j in 0..points {
+        let to = w.order[j].to_u64()
+        let e = x[2 * j]
+        let o = x[m - 1 - 2 * j]
+        let c = w.turn_re[j]
+        let s = w.turn_im[j]
+        re[to] = e * c - o * s
+        im[to] = e * s + o * c
+    }
+    fourier(w, mut re[0..points], mut im[0..points])
+    for k in 0..points {
+        let c = w.turn_re[k]
+        let s = w.turn_im[k]
+        x[2 * k] = re[k] * c - im[k] * s
+        x[m - 1 - 2 * k] = 0.0 - (re[k] * s + im[k] * c)
+    }
+}

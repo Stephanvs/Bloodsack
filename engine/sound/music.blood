@@ -3,9 +3,11 @@
 /// Every change is planned as a mixer frame, so it lands on its sample, however often the game asks.
 namespace sound
 
-/// One layer of a song, such as the drums. All layers start together and stay together.
+/// One layer of a song, such as the drums. All layers start together and stay together, also when one of
+/// them has to wait for its file.
 @derive(Copy)
 pub struct Stem {
+    /// A clip, or a file of `Mixer.add_file`, which is decoded while it plays.
     pub clip: ClipId
     pub volume: f32 = 1.0
     /// The intensity at which it starts to be heard. With `full` at 0 it is always heard.
@@ -22,6 +24,7 @@ pub fn Stem.volume_at(s: Stem, intensity: f32) -> f32 {
     s.volume * std.f32.sin(0.5 * PI * t)
 }
 
+/// Layers that play together, with the tempo that changes wait for.
 pub struct Song {
     pub stems: Vec<Stem>
     /// Beats in a minute.
@@ -32,9 +35,13 @@ pub struct Song {
     pub looped: bool = true
 }
 
-/// Names a song that a `Music` knows.
+/// Names a song that one `Music` knows.
 @derive(Copy, Eq, Show)
-pub struct SongId { priv at: u32 }
+pub struct SongId {
+    priv at: u32
+    /// Whose it is: see `mark_with`.
+    priv mark: u32 = 0
+}
 
 /// Where in the song that plays now a change may fall.
 @derive(Copy, Eq, Show)
@@ -56,6 +63,7 @@ priv struct Playing { song: SongId, start: u64, voices: Vec<Voice> }
 /// Which song plays, which come after it, and how intense the game is.
 pub struct Music {
     priv songs: Vec<Song> = []
+    priv marks: Vec<u32> = []
     priv now: Vec<Playing> = []
     /// Planned, but its first frame has not come yet.
     priv next: Vec<Playing> = []
@@ -63,19 +71,44 @@ pub struct Music {
     priv intensity: f32 = 0.0
 }
 
+/// Music without songs.
 pub fn Music.new() -> Music { Music {} }
 
+/// Adds a song. The answer names it, in this `Music` and in no other.
 pub fn Music.add(mut music: Music, move song: Song) -> SongId {
+    let mark = if music.marks.is_empty() { 1u32 } else { music.marks[music.marks.len() - 1] }
+    for s in song.stems { mark = mark_with(mark, s.clip.mark.to_u64()) }
+    mark = mark_with(mark, song.tempo.to_bits().to_u64())
     music.songs.push(move song)
-    SongId { at: (music.songs.len() - 1).to_u32() }
+    music.marks.push(mark)
+    SongId { at: (music.songs.len() - 1).to_u32(), mark }
 }
 
 /// Changes to a song. Silence gives way at once. Otherwise the change waits for the next bar, or for
 /// what `how.when` says. Asking again before it happens replaces it.
 pub fn Music.change(mut music: Music, mut m: Mixer, song: SongId, how: Change = Change {}) {
     settle_music(mut music, m)
+    if song_fault(music, m, song) is .Some(why) {
+        note(mut m, "a change of music was refused: $why")
+        return
+    }
     let at = music.boundary(m, how.when)
     plan(mut music, mut m, song, at, how)
+}
+
+/// Why this song cannot play. The song that plays now goes on.
+priv fn song_fault(music: Music, m: Mixer, id: SongId) -> Option<str> {
+    let at = id.at.to_u64()
+    if at >= music.songs.len() || music.marks[at] != id.mark { return .Some("song ${id.at} belongs to another `Music`. Add the song to this one, and use the name that `add` answers") }
+    let s = music.songs[at]
+    if !std.f32.is_finite(s.tempo) || s.tempo <= 0.0 { return .Some("song ${id.at} has a tempo of ${s.tempo}. Give the beats in a minute, such as 120") }
+    if s.beats == 0 { return .Some("song ${id.at} has 0 beats in a bar. Give 4, or what the music has") }
+    if s.stems.is_empty() { return .Some("song ${id.at} has no layers. Give it at least one `Stem`") }
+    for i in 0..s.stems.len() {
+        if clip_at(m, s.stems[i].clip) == NOWHERE { return .Some("layer $i of song ${id.at} cannot play, because ${clip_missing(m, s.stems[i].clip)}") }
+        if !finite4(s.stems[i].volume, s.stems[i].from, s.stems[i].full, 0.0) { return .Some("layer $i of song ${id.at} has a `volume`, `from` or `full` that is not a finite number") }
+    }
+    .None
 }
 
 /// Plays a song after the one that plays now has reached its end. A looped song finishes the round it
@@ -85,7 +118,7 @@ pub fn Music.queue(mut music: Music, song: SongId) { music.queue.push(song) }
 /// Moves on to the next song in the queue at the next bar. False when the queue is empty.
 pub fn Music.skip(mut music: Music, mut m: Mixer, how: Change = Change {}) -> bool {
     if music.queue.is_empty() { return false }
-    let song = music.queue.remove(0) ?? SongId { at: 0 }
+    let song = music.queue.remove(0) ?? SongId { at: NOWHERE }
     music.change(mut m, song, how)
     true
 }
@@ -114,7 +147,7 @@ priv fn set_layers(song: Song, p: Playing, mut m: Mixer, intensity: f32, seconds
 pub fn Music.update(mut music: Music, mut m: Mixer) {
     settle_music(mut music, m)
     if music.queue.is_empty() || !music.next.is_empty() { return }
-    let song = music.queue.remove(0) ?? SongId { at: 0 }
+    let song = music.queue.remove(0) ?? SongId { at: NOWHERE }
     music.change(mut m, song, when: When.End, fade_out: 0.05)
 }
 
@@ -136,7 +169,8 @@ pub fn Music.beat(music: Music, m: Mixer) -> f64 {
 }
 
 /// The next mixer frame at which a beat, a bar or the end of the song falls. A sound played at that
-/// frame is in time: `mixer.play(STING, at: music.boundary(mixer, .Beat))`. Without music it is now.
+/// frame is in time: `mixer.play(STING, at: music.boundary(mixer, .Beat))`. Without music it is now, and
+/// so is the end of a song whose files do not say how long they are.
 pub fn Music.boundary(music: Music, m: Mixer, when: When) -> u64 {
     let .Some((id, start)) = current(music, m) else { return m.now() }
     if when == When.Now { return m.now() }
@@ -158,8 +192,10 @@ priv fn beat_frames(song: Song) -> f64 { 60.0 * RATE.to_f64() / std.f64.max(song
 priv fn song_frames(song: Song, m: Mixer) -> f64 {
     let most: f64 = 0.0
     for s in song.stems {
-        let c = s.clip.at.to_u64()
-        most = std.f64.max(most, m.clips[c].frames().to_f64() * RATE.to_f64() / m.clips[c].rate.to_f64())
+        let c = clip_at(m, s.clip)
+        if c == NOWHERE { continue }
+        let (frames, rate) = length_of(m, c)
+        most = std.f64.max(most, frames.to_f64() * RATE.to_f64() / rate.to_f64())
     }
     most
 }
@@ -184,12 +220,17 @@ priv fn plan(mut music: Music, mut m: Mixer, song: SongId, at: u64, how: Change)
     for p in music.now { for v in p.voices { fade_away(mut m, v, at, how.fade_out, shape) } }
     let s = music.songs[song.at.to_u64()]
     let voices: Vec<Voice> = []
+    m.bands += 1
+    let band = m.bands
     for stem in s.stems {
         let v = m.play(
             stem.clip, bus: Bus.MUSIC, priority: 255u8, at: at, volume: stem.volume_at(music.intensity),
             fade_in: how.fade_in, loop_at: if s.looped { Option.Some(Loop {}) } else { .None },
         )
-        m.slots[v.slot.to_u64()].fade.shape = shape
+        if m.playing(v) {
+            m.slots[v.slot.to_u64()].fade.shape = shape
+            m.slots[v.slot.to_u64()].band = band
+        }
         voices.push(v)
     }
     music.next.push(Playing { song, start: at, voices })

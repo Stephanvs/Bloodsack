@@ -1,0 +1,118 @@
+# API of the `vorbis` package
+
+This file is generated. Do not edit it. Run `python examples/sound_check/make_api.py` to write it again.
+
+It lists all 20 public names, in the namespace `vorbis`. The guide, with three programs to start from, is the
+doc of `engine/vorbis/package.blood`.
+
+| Module | What it holds |
+|---|---|
+| `vorbis` | The decoder |
+| `headers` | What a file says about itself |
+| `fixtures` | A small file for tests |
+
+## `vorbis.blood`: The decoder
+
+```blood
+/// The most frames `decode` makes when asked for `MOST`: 45 minutes at 48000 frames a second.
+pub const MOST: u64 = 129600000
+
+/// A whole file, decoded.
+pub struct Audio {
+    pub rate: u32
+    /// The samples of each channel, from -1 to 1. A loud file goes a little beyond that.
+    pub channels: Vec<Vec<f32>>
+}
+
+/// What `Decoder.next` did.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// It made this many frames. `Decoder.channel` lends them until the next step.
+    Samples { frames: u64 }
+    /// It needs more of the file than it was given.
+    Hungry
+    /// The song is over.
+    Done
+}
+
+/// Bytes that one Ogg page can take at most. A caller that hands over this many always moves on.
+pub const PAGE_MOST: u64 = 65307
+
+/// Decodes a file one packet at a time, in memory that does not depend on the file's length.
+pub struct Decoder {
+    // private state
+}
+
+/// A decoder at the start of a file.
+pub fn Decoder.new() -> Decoder
+
+/// How many bytes of the file it has taken in. The next step wants the file from there on.
+pub fn Decoder.at(d: Decoder) -> u64
+
+/// What the file holds, once the headers have been read.
+pub fn Decoder.info(d: Decoder) -> Option<Info>
+
+/// The samples of one channel from the last step.
+pub fn Decoder.channel(d: Decoder, which: u64) -> [f32]
+
+/// Goes back to the first sound without reading the headers again.
+pub fn Decoder.rewind(mut d: Decoder)
+
+/// A place in the file to come back to, for a loop that does not begin at the start.
+pub struct Mark {
+    // private state
+}
+
+/// Remembers where the decoder is now.
+pub fn Decoder.mark(d: Decoder) -> Mark
+
+/// Moves a mark of the same file to where the decoder is now. It asks for no memory.
+pub fn Decoder.mark_to(d: Decoder, mut m: Mark)
+
+/// Goes back to a mark of the same file. It asks for no memory.
+pub fn Decoder.back_to(mut d: Decoder, m: Mark)
+
+/// Decodes the next packet that makes sound. `input` is the file from byte `d.at()` on, as far as it is
+/// there, and `last` says that nothing comes after it. `PAGE_MOST` bytes are always enough.
+///
+/// A damaged file fails at the first damage. What was decoded before it stays good.
+pub fn Decoder.next(mut d: Decoder, input: [u8], last: bool) -> Step fails { Bad }
+
+/// Decodes a whole file. It fails when the file is damaged or cut off, and when it has more than
+/// `max_frames` frames.
+pub fn decode(data: [u8], max_frames: u64) -> Audio fails { Bad }
+
+/// How many frames a whole file has, from its last page alone. `.None` when no page says it.
+pub fn count_frames(data: [u8]) -> Option<u64>
+```
+
+## `headers.blood`: What a file says about itself
+
+```blood
+/// Why a file cannot be decoded.
+@derive(Eq, Show)
+pub struct Bad {
+    /// What is wrong, and what to do about it.
+    pub why: str
+    /// The byte of the file at which it was noticed.
+    pub at: u64
+}
+
+/// What the first header says.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    pub channels: u64
+    /// Frames in a second.
+    pub rate: u32
+    /// Samples in a short and in a long block.
+    pub short: u64
+    pub long: u64
+}
+```
+
+## `fixtures.blood`: A small file for tests
+
+```blood
+/// A small OGG Vorbis file for tests: 6615 frames of a tone, one channel at 22050 frames a second.
+pub fn sample_file() -> Vec<u8>
+```

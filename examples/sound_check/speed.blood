@@ -1,0 +1,85 @@
+/// How long the mixer takes: `blood run --release sound_check.speed.main`, about 20 seconds.
+///
+/// The work is always the same: 128 sounds that circle the listener, half of them at 44100 Hz, each with a
+/// part of it in the reverb, on speakers and in headphones, and then the same with a song of four FLAC
+/// layers that are decoded while they play. Each is mixed for 10 seconds, three times over, in calls of
+/// 480 frames, which are 10 ms of sound. It prints the middle run of the three.
+///
+/// `cycles.py` runs `sound_check.speed.main -- NAME BLOCKS` and reads the processor's cycles from outside.
+namespace sound_check.speed
+
+/// One run of one kind of work, in microseconds for a call of 10 ms.
+@derive(Copy)
+pub struct Run {
+    pub median: f64
+    pub p95: f64
+    pub worst: f64
+    /// Requests for memory while it mixed, which must be 0.
+    pub allocs: u64
+    pub voices: u64
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 2 {
+        let r = measure(args[0], std.num.parse_u64(args[1]) ?? 0)
+        std.sys.Stdio.write_out("${args[0]} ${r.voices} voices, ${r.allocs} requests for memory\n")?
+        return
+    }
+    for name in ["speakers", "headphones", "song"] {
+        let runs: Vec<Run> = [measure(name, 1000), measure(name, 1000), measure(name, 1000)]
+        runs.sort_by { a, b => if a.median < b.median { Ordering.Less } else { Ordering.Greater } }
+        let r = runs[1]
+        let allocs = runs[0].allocs + runs[1].allocs + runs[2].allocs
+        let least = std.f64.min(std.f64.min(runs[0].worst, runs[1].worst), runs[2].worst)
+        std.sys.Stdio.write_out("$name: ${r.voices} voices, 10 ms of sound take ${r.median} us in the median, ${r.p95} at the 95th percentile, ${r.worst} at worst (the calmest run: $least), $allocs requests for memory\n")?
+    }
+}
+
+/// Mixes `calls` times 10 ms of one kind of work.
+pub fn measure(name: str, calls: u64) -> Run {
+    let m = sound.Mixer.new()
+    if name == "headphones" { m.output = .Headphones }
+    m.limit = 140
+    let low = m.add(sound.Clip.mono(44100, move sound.sine(330.0, 0.05, 44100, 44100)))
+    let high = m.add(sound.Clip.mono(48000, move sound.sine(550.0, 0.05, 48000, 48000)))
+    let voices: Vec<sound.Voice> = []
+    for i in 0..128 { voices.push(m.play(if i % 2 == 0 { low } else { high }, loop_at: .Some(sound.Loop {}), reverb: 0.3, place: .Some(circling(i, 0)))) }
+    if name == "song" { for k in 0..4 { let _ = m.play(layer_file(mut m, k), bus: sound.Bus.MUSIC, volume: 0.1, loop_at: .Some(sound.Loop {})) } }
+    let out = Vec.filled(960, 0.0f32)
+    let times: Vec<f64> = Vec.with_capacity(calls)
+    for call in 0..60 {
+        for i in 0..128 { m.set_place(voices[i], circling(i, call)) }
+        m.render(mut out[0..960])
+    }
+    let before = std.perf.heap_allocs()
+    for call in 60..(60 + calls) {
+        for i in 0..128 { m.set_place(voices[i], circling(i, call)) }
+        let from = std.perf.now_ns()
+        m.render(mut out[0..960])
+        times.push((std.perf.now_ns() - from).to_f64() / 1000.0)
+    }
+    let allocs = std.perf.heap_allocs() - before
+    if times.is_empty() { return Run { median: 0.0, p95: 0.0, worst: 0.0, allocs, voices: m.heard() } }
+    times.sort_by { a, b => if a < b { Ordering.Less } else { Ordering.Greater } }
+    Run { median: times[calls / 2], p95: times[calls * 95 / 100], worst: times[calls - 1], allocs, voices: m.heard() }
+}
+
+priv fn circling(i: u64, block: u64) -> sound.Place {
+    let a = i.to_f32() * 0.7 + (block % 6283).to_f32() * 0.01
+    let r = 2.0 + (i % 16).to_f32()
+    let (s, c) = std.f32.sin_cos(a)
+    sound.Place { pos: math.Vec3.new(r * c, 0.0, r * s), velocity: math.Vec3.new(0.0 - r * s, 0.0, r * c) }
+}
+
+/// Four seconds of a stereo layer with some noise, which FLAC cannot shrink to nothing.
+priv fn layer_file(mut m: sound.Mixer, k: u64) -> sound.ClipId {
+    let rng = sack.Rng.seeded(k + 1)
+    let xs = sound.sine(110.0 * (k + 1).to_f64(), 0.3, 176400, 44100)
+    let pcm = std.bytes.Bytes.with_capacity(176400 * 4)
+    for x in xs {
+        for _ in 0..2 { pcm.push_u16_le((std.f32.round((x + rng.range(-0.02, 0.02)) * 32767.0).to_i64() + 65536).to_u16()) }
+    }
+    let bytes = flac.encode(flac.Format { sample_rate: 44100, channels: 2, bits_per_sample: 16 }, std.bytes.Bytes.into_vec(move pcm)) ?? []
+    match try sound.File.whole(move bytes) { .Ok(f) => m.add_file(move f), .Err(_) => m.add(sound.Clip.mono(48000, [])) }
+}

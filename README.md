@@ -33,6 +33,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/net/` | Multiplayer: shared components, a server with prediction, rollback for two to four players, and a simulated network. Namespace `net` |
 | `engine/air/` | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
 | `engine/vfx/` | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
+| `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |

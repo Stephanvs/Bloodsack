@@ -1,0 +1,139 @@
+/// Copies of a mixer, and games that take steps back.
+///
+/// A mixer is a value. A copy goes on exactly like the original, to the last bit, so a saved game that
+/// holds one sounds the same after it is loaded. `Mixer.moment` is a copy without the samples, for a game
+/// that saves often.
+///
+/// A multiplayer game is different. It takes back steps that were guessed wrong and runs them again, while
+/// the player hears the first run. The rule there is: **the mixer stays outside the world**. The world
+/// holds `Asks`, a small list of what each step wants to be heard. After every step, also one that runs
+/// again, the game hands that list to a `Once`:
+///
+/// `w.asks.play(HIT, who: enemy.index(), place: .Some(place))` in the step
+/// `once.step(mut mixer, mut events, tick, w.asks)` after it, outside the world
+///
+/// A sound that was asked for before in the same step is not started again. One that the second run no
+/// longer asks for fades out. One that is new starts, as far in as it is late.
+namespace sound
+
+/// One thing that a step wants to be heard.
+@derive(Copy)
+pub struct Wish {
+    /// What makes the sound, such as `id.index()`. Two enemies that are hit in one step make two sounds.
+    pub who: u64 = 0
+    pub place: Option<Place> = Option.None
+    /// Multiplies the event's volume.
+    pub volume: f32 = 1.0
+    /// Multiplies the event's pitch.
+    pub pitch: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct Ask { event: EventId, wish: Wish }
+
+/// What the running step wants to be heard. It lives in the world, and copying it costs next to nothing.
+pub struct Asks { priv list: Vec<Ask> = [] }
+
+/// Asks for an event. Nothing sounds before the list is handed to `Once.step`.
+pub fn Asks.play(mut a: Asks, event: EventId, wish: Wish = Wish {}) { a.list.push(Ask { event, wish }) }
+
+/// Forgets the last step. Call it where a step begins.
+pub fn Asks.clear(mut a: Asks) { a.list.clear() }
+
+/// How many sounds the step asked for.
+pub fn Asks.len(a: Asks) -> u64 { a.list.len() }
+
+impl sack.Dump for Asks {
+    fn dump(a: Asks, mut out: str) { out.push("{\"asks\":${a.list.len()}}") }
+}
+
+/// Steps that a `Once` remembers. A game that takes back more than two seconds may hear a sound twice.
+pub const REMEMBERED: u64 = 128
+
+priv struct Played {
+    tick: u64
+    event: EventId
+    who: u64
+    voice: Voice
+    asked: bool
+}
+
+/// Remembers which step has been heard. It stays outside the world, beside the mixer.
+pub struct Once {
+    priv played: Vec<Played> = []
+    priv newest: u64 = 0
+}
+
+/// One that has heard nothing yet. A game needs one beside each mixer.
+pub fn Once.new() -> Once { Once {} }
+
+/// Plays what step number `tick` asks for, unless it was played when that step ran before. Call it after
+/// every step, with the number of the step and not of the run.
+pub fn Once.step(mut o: Once, mut m: Mixer, mut events: Events, tick: u64, asks: Asks) {
+    o.newest = std.num.max(o.newest, tick)
+    let oldest = o.newest - std.num.min(o.newest, REMEMBERED)
+    o.played.retain { p => p.tick >= oldest }
+    for p in mut o.played { if p.tick == tick { p.asked = false } }
+    let late = (o.newest - tick).to_f32() / 60.0
+    for a in asks.list {
+        let known = false
+        for p in mut o.played {
+            // The same event of the same source twice in a step takes two entries.
+            if !known && !p.asked && p.tick == tick && p.event == a.event && p.who == a.wish.who {
+                p.asked = true
+                known = true
+            }
+        }
+        if known { continue }
+        let voice = events.play(mut m, a.event, place: a.wish.place, volume: a.wish.volume, pitch: a.wish.pitch, skip: late) ?? NOBODY
+        o.played.push(Played { tick, event: a.event, who: a.wish.who, voice, asked: true })
+    }
+    for p in o.played { if p.tick == tick && !p.asked { m.stop(p.voice, 0.03) } }
+    o.played.retain { p => p.tick != tick || p.asked }
+}
+
+/// Everything about a mixer that changes while it plays: voices, buses, echoes, and streams with what they
+/// have decoded. The samples and files stay in the mixer.
+pub struct Moment { priv m: Mixer }
+
+/// Remembers this moment. It takes about 1 MB, however many clips there are.
+pub fn Mixer.moment(m: Mixer) -> Moment {
+    let marks = m.marks.clone()
+    Moment { m: Mixer {
+        output: m.output, limit: m.limit, listener: m.listener, marks, leaving: m.leaving.clone(), mark: m.mark
+        problems: m.problems.clone(), failed: m.failed.clone(), bands: m.bands
+        named: m.named.clone(), streams: m.streams.clone(), free_streams: m.free_streams.clone(), slots: m.slots.clone()
+        buses: m.buses.clone(), order: m.order.clone(), ducks: m.ducks.clone(), limiter: m.limiter.clone(), bench: m.bench.clone()
+        ready: m.ready.clone(), taken: m.taken, clock: m.clock, started: m.started, ranked: m.ranked.clone(), sweep: m.sweep
+    } }
+}
+
+/// Goes back to a moment of this mixer. The same commands then give the same samples again.
+///
+/// Clips that were added since then stay, and their names stay good. A voice whose clip was removed since
+/// then is gone. Add and remove clips when a level loads, not in steps that are taken back.
+pub fn Mixer.back_to(mut m: Mixer, at: Moment) {
+    let clips = std.mem.replace(mut m.clips, [])
+    let files = std.mem.replace(mut m.files, [])
+    let file_of = std.mem.replace(mut m.file_of, [])
+    let marks = std.mem.replace(mut m.marks, [])
+    m = at.m.clone()
+    m.clips = move clips
+    m.files = move files
+    m.file_of = move file_of
+    m.marks = move marks
+    m.leaving.clear()
+    for i in 0..m.slots.len() {
+        let c = m.slots[i].clip
+        if m.slots[i].live && c != NOWHERE && m.marks[c.to_u64()] == 0 { end_voice(mut m, i) }
+    }
+    // A file whose decoder was with a voice that this moment does not have lost it, so one is read again.
+    for i in 0..m.files.len() {
+        if m.files[i].tape != Tape.Ogg || !m.files[i].ogg.is_empty() || m.files[i].bytes.is_empty() { continue }
+        let lent = false
+        for s in m.streams { if s.file.to_u64() == i && !s.ogg.is_empty() { lent = true } }
+        if lent { continue }
+        let again = open_ogg(m.files[i].bytes, m.files[i].size) catch { BadSound { .. } => continue }
+        m.files[i].ogg = std.mem.replace(mut again.ogg, [])
+    }
+}

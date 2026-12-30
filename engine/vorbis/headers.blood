@@ -1,0 +1,244 @@
+/// The three headers that every file begins with (section 4.2 of the specification).
+namespace vorbis
+
+/// Why a file cannot be decoded.
+@derive(Eq, Show)
+pub struct Bad {
+    /// What is wrong, and what to do about it.
+    pub why: str
+    /// The byte of the file at which it was noticed.
+    pub at: u64
+}
+
+@cold
+priv fn bad_setup(why: str) -> Bad { Bad { why: "the setup header is damaged: $why. Export the file again", at: 0 } }
+
+/// What the first header says.
+@derive(Copy, Eq, Show)
+pub struct Info {
+    pub channels: u64
+    /// Frames in a second.
+    pub rate: u32
+    /// Samples in a short and in a long block.
+    pub short: u64
+    pub long: u64
+}
+
+/// The curve that shapes a spectrum: straight lines between points, on a scale of decibels (section 7).
+priv struct Floor {
+    classes: Vec<u64>
+    dims: [u64; 16] = [0; 16]
+    bits: [u64; 16] = [0; 16]
+    master: [u64; 16] = [0; 16]
+    /// Eight books for each class. 0 is none, and `n + 1` is book `n`.
+    books: [u64; 128] = [0; 128]
+    multiplier: u64 = 1
+    xs: Vec<u64>
+    /// The points from left to right, and the neighbours of each among the points before it in the list.
+    order: Vec<u64>
+    low: Vec<u64>
+    high: Vec<u64>
+}
+
+/// How the details of a spectrum are stored (section 8).
+priv struct Residue {
+    kind: u64
+    begin: u64
+    end: u64
+    size: u64
+    classes: u64
+    class_book: u64
+    /// Eight passes for each class. 0 is none, and `n + 1` is book `n`.
+    books: Vec<u64>
+}
+
+priv struct Mapping {
+    /// Pairs of channels stored as magnitude and angle.
+    magnitude: Vec<u64>
+    angle: Vec<u64>
+    /// By channel, its group.
+    mux: Vec<u64>
+    /// By group.
+    floor: Vec<u64>
+    residue: Vec<u64>
+}
+
+@derive(Copy)
+priv struct Mode { long: bool, mapping: u64 }
+
+/// Everything the headers say. It never changes while a file plays.
+priv struct Setup {
+    info: Info
+    books: Vec<Book>
+    floors: Vec<Floor>
+    residues: Vec<Residue>
+    mappings: Vec<Mapping>
+    modes: Vec<Mode>
+    mode_bits: u64
+    short: Waves
+    long: Waves
+}
+
+/// Whether a packet is the header of this kind: 1, 3 or 5.
+priv fn is_header(p: [u8], kind: u8) -> bool {
+    p.len() >= 7 && p[0] == kind && p[1] == 118 && p[2] == 111 && p[3] == 114 && p[4] == 98 && p[5] == 105 && p[6] == 115
+}
+
+priv fn read_info(data: [u8], from: u64, end: u64) -> Info fails { Bad } {
+    let b = Bits { at: (from + 7) * 8, end: end * 8 }
+    let version = take(mut b, data, 32)
+    let channels = take(mut b, data, 8)
+    let rate = take(mut b, data, 32)
+    for _ in 0..3 { let _ = take(mut b, data, 32) }
+    let short = 1u64 << take(mut b, data, 4)
+    let long = 1u64 << take(mut b, data, 4)
+    let framed = flag(mut b, data)
+    if b.over || !framed { fail Bad { why: "the first header is damaged. Export the file again", at: 0 } }
+    if version != 0 { fail Bad { why: "this is version $version of Vorbis, and only version 0 exists. The first header is damaged", at: 0 } }
+    if channels == 0 || channels > 8 { fail Bad { why: "it has $channels channels, and it must have 1 to 8", at: 0 } }
+    if rate == 0 { fail Bad { why: "it has a sample rate of 0. Export the file again", at: 0 } }
+    if short < 64 || long > 8192 || short > long { fail Bad { why: "its block sizes $short and $long are not allowed. The first header is damaged", at: 0 } }
+    Info { channels, rate: rate.to_u32(), short, long }
+}
+
+priv fn read_setup(data: [u8], from: u64, end: u64, info: Info) -> Setup fails { Bad } {
+    let b = Bits { at: (from + 7) * 8, end: end * 8 }
+    let books: Vec<Book> = []
+    let spent = Spent {}
+    for i in 0..(take(mut b, data, 8) + 1) { books.push(read_book(mut b, data, mut spent, i)?) }
+    for _ in 0..(take(mut b, data, 6) + 1) { if take(mut b, data, 16) != 0 { fail bad_setup("a time setting is not 0") } }
+    let floors: Vec<Floor> = []
+    for _ in 0..(take(mut b, data, 6) + 1) { floors.push(read_floor(mut b, data, books.len())?) }
+    let residues: Vec<Residue> = []
+    for _ in 0..(take(mut b, data, 6) + 1) { residues.push(read_residue(mut b, data, books)?) }
+    let mappings: Vec<Mapping> = []
+    for _ in 0..(take(mut b, data, 6) + 1) { mappings.push(read_mapping(mut b, data, info.channels, floors.len(), residues.len())?) }
+    let modes: Vec<Mode> = []
+    for _ in 0..(take(mut b, data, 6) + 1) {
+        let long = flag(mut b, data)
+        let kinds = take(mut b, data, 32)
+        let mapping = take(mut b, data, 8)
+        if b.over || kinds != 0 || mapping >= mappings.len() { fail bad_setup("a block mode is wrong") }
+        modes.push(Mode { long, mapping })
+    }
+    if !flag(mut b, data) { fail bad_setup("its end mark is missing") }
+    let mode_bits = ilog(modes.len() - 1)
+    Setup { info, books, floors, residues, mappings, modes, mode_bits, short: new_waves(info.short), long: new_waves(info.long) }
+}
+
+priv fn read_floor(mut b: Bits, data: [u8], books: u64) -> Floor fails { Bad } {
+    let kind = take(mut b, data, 16)
+    if kind == 0 { fail Bad { why: "it uses floor type 0, which only the first test versions of the format wrote. Export the file again with a current encoder", at: 0 } }
+    if kind != 1 { fail bad_setup("it has the unknown floor type $kind") }
+    let f = Floor { classes: [], xs: [], order: [], low: [], high: [] }
+    let most: u64 = 0
+    for _ in 0..take(mut b, data, 5) {
+        let class = take(mut b, data, 4)
+        most = std.num.max(most, class + 1)
+        f.classes.push(class)
+    }
+    for c in 0..most {
+        f.dims[c] = take(mut b, data, 3) + 1
+        f.bits[c] = take(mut b, data, 2)
+        if f.bits[c] > 0 {
+            f.master[c] = take(mut b, data, 8)
+            if f.master[c] >= books { fail bad_setup("a floor names a codebook that is not there") }
+        }
+        for j in 0..(1u64 << f.bits[c]) {
+            f.books[c * 8 + j] = take(mut b, data, 8)
+            if f.books[c * 8 + j] > books { fail bad_setup("a floor names a codebook that is not there") }
+        }
+    }
+    f.multiplier = take(mut b, data, 2) + 1
+    let range = take(mut b, data, 4)
+    f.xs.push(0)
+    f.xs.push(1u64 << range)
+    for c in f.classes { for _ in 0..f.dims[c] { f.xs.push(take(mut b, data, range)) } }
+    if b.over { fail bad_setup("it ends inside a floor") }
+    let count = f.xs.len()
+    if count > 65 { fail bad_setup("a floor has $count points, and 65 is the most") }
+    for i in 0..count {
+        f.order.push(i)
+        let low: u64 = 0
+        let high: u64 = 1
+        for j in 0..i {
+            if f.xs[j] == f.xs[i] { fail bad_setup("a floor has two points at one place") }
+            if f.xs[j] < f.xs[i] && f.xs[j] >= f.xs[low] { low = j }
+            if f.xs[j] > f.xs[i] && f.xs[j] <= f.xs[high] { high = j }
+        }
+        f.low.push(low)
+        f.high.push(high)
+    }
+    let xs = f.xs.clone()
+    f.order.sort_by { a, b => xs[a].cmp(xs[b]) }
+    f
+}
+
+priv fn read_residue(mut b: Bits, data: [u8], books: [Book]) -> Residue fails { Bad } {
+    let kind = take(mut b, data, 16)
+    if kind > 2 { fail bad_setup("it has the unknown residue type $kind") }
+    let begin = take(mut b, data, 24)
+    let end = take(mut b, data, 24)
+    let size = take(mut b, data, 24) + 1
+    let classes = take(mut b, data, 6) + 1
+    let class_book = take(mut b, data, 8)
+    if class_book >= books.len() || end < begin { fail bad_setup("a residue is wrong") }
+    let words: u64 = 1
+    for _ in 0..books[class_book].dims {
+        words = words * classes
+        if words > books[class_book].entries { fail bad_setup("a residue has more classes than its codebook") }
+    }
+    let cascade: Vec<u64> = []
+    for _ in 0..classes {
+        let low = take(mut b, data, 3)
+        let high = if flag(mut b, data) { take(mut b, data, 5) } else { 0 }
+        cascade.push(high * 8 + low)
+    }
+    let r = Residue { kind, begin, end, size, classes, class_book, books: [] }
+    for c in cascade {
+        for pass in 0..8 {
+            if (c >> pass) & 1 == 0 {
+                r.books.push(0)
+                continue
+            }
+            let book = take(mut b, data, 8)
+            if book >= books.len() || books[book].values.is_empty() { fail bad_setup("a residue names a codebook without numbers") }
+            if size % books[book].dims != 0 { fail bad_setup("a residue does not fit its codebook") }
+            r.books.push(book + 1)
+        }
+    }
+    if b.over { fail bad_setup("it ends inside a residue") }
+    r
+}
+
+priv fn read_mapping(mut b: Bits, data: [u8], channels: u64, floors: u64, residues: u64) -> Mapping fails { Bad } {
+    if take(mut b, data, 16) != 0 { fail bad_setup("it has an unknown mapping type") }
+    let groups = if flag(mut b, data) { take(mut b, data, 4) + 1 } else { 1 }
+    let m = Mapping { magnitude: [], angle: [], mux: [], floor: [], residue: [] }
+    if flag(mut b, data) {
+        let bits = ilog(channels - 1)
+        for _ in 0..(take(mut b, data, 8) + 1) {
+            let magnitude = take(mut b, data, bits)
+            let angle = take(mut b, data, bits)
+            if magnitude == angle || magnitude >= channels || angle >= channels { fail bad_setup("a pair of channels is wrong") }
+            m.magnitude.push(magnitude)
+            m.angle.push(angle)
+        }
+    }
+    if take(mut b, data, 2) != 0 { fail bad_setup("a reserved field is not 0") }
+    for _ in 0..channels {
+        let group = if groups > 1 { take(mut b, data, 4) } else { 0 }
+        if group >= groups { fail bad_setup("a channel is in a group that is not there") }
+        m.mux.push(group)
+    }
+    for _ in 0..groups {
+        let _ = take(mut b, data, 8)
+        let floor = take(mut b, data, 8)
+        let residue = take(mut b, data, 8)
+        if floor >= floors || residue >= residues { fail bad_setup("a mapping names a floor or residue that is not there") }
+        m.floor.push(floor)
+        m.residue.push(residue)
+    }
+    if b.over { fail bad_setup("it ends inside a mapping") }
+    m
+}

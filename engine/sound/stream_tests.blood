@@ -105,3 +105,224 @@ test "bytes that are not a sound are refused" {
     assert (try decode_wav(junk)).is_err() && (try decode_flac(junk)).is_err()
     assert (try Stream.wav(junk.clone())).is_err() && (try Stream.flac(junk.clone())).is_err()
 }
+
+/// A sound of whole periods in each kind of file. OGG comes from the tests of `engine/vorbis`.
+priv fn flac_song(seconds: u64) -> Vec<u8> {
+    let xs = sine(441.0, 0.4, 44100 * seconds, 44100)
+    flac.encode(flac.Format { sample_rate: 44100, channels: 2, bits_per_sample: 16 }, pcm16(xs, xs)) ?? []
+}
+
+@tag("stream")
+test "a file in the mixer plays like the clip it decodes to, again and again" {
+    let bytes = flac_song(2)
+    let clip = decode(bytes)?
+    let a = Mixer.new()
+    let whole = a.add(move clip)
+    let b = Mixer.new()
+    let file = b.add_file(move File.whole(move bytes)?)
+    for _ in 0..2 {
+        let _ = a.play(whole)
+        let v = b.play(file)
+        let x = a.take(100000)
+        let y = b.take(100000)
+        assert !b.playing(v) && b.state(v) == State.Ended
+        // A stream always rounds off its first and last 64 frames, and the second round begins inside a block.
+        for i in 600..190000 { assert (x[i] - y[i]).abs() < 0.0000001 }
+    }
+    assert b.problems() == [] && b.streams.len() == 1
+}
+
+@tag("stream")
+test "a file repeats a stretch as a clip does, also after a beginning that is heard once" {
+    let bytes = flac_song(1)
+    let clip = decode(bytes)?
+    for l in [Loop {}, Loop { from: 13230 }, Loop { from: 13230, to: 30870 }] {
+        let a = Mixer.new()
+        let _ = a.play(a.add(Clip { rate: clip.rate, left: clip.left.clone(), right: clip.right.clone() }), loop_at: .Some(l))
+        let b = Mixer.new()
+        let v = b.play(b.add_file(move File.whole(bytes.clone())?), loop_at: .Some(l))
+        let x = a.take(150000)
+        let y = b.take(150000)
+        assert b.playing(v)
+        // A stream always rounds off its first 64 frames.
+        for i in 600..300000 { assert (x[i] - y[i]).abs() < 0.0000001 }
+    }
+}
+
+/// Plays a file in parts, with a host that answers `late` blocks after it was asked.
+priv fn play_parts(mut m: Mixer, bytes: [u8], v: Voice, frames: u64, late: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let waiting: Vec<(u64, Want)> = []
+    for block in 0..(frames / 480) {
+        for w in m.take_wants() { waiting.push((block + late, w)) }
+        while !waiting.is_empty() && waiting[0].0 <= block {
+            let w = waiting[0].1
+            waiting = waiting[1..].to_vec()
+            m.supply(w, bytes[w.from..(w.from + w.count)])
+        }
+        out.append_copy(m.take(480))
+    }
+    out
+}
+
+@tag("stream")
+test "a file that arrives in parts plays the same, also when it repeats" {
+    let rng = sack.Rng.seeded(3)
+    let xs: Vec<f32> = []
+    for _ in 0..(44100 * 4) { xs.push(rng.range(-0.3, 0.3)) }
+    let made = flac.encode(flac.Format { sample_rate: 44100, channels: 2, bits_per_sample: 16 }, pcm16(xs, xs))?
+    let wav = encode_wav(44100, both_sides(xs))
+    for bytes in [move made, move wav] {
+        assert bytes.len() > 300000
+        let a = Mixer.new()
+        let _ = a.play(a.add_file(move File.whole(bytes.clone())?), loop_at: .Some(Loop { from: 50000 }))
+        let b = Mixer.new()
+        let v = b.play(b.add_file(move File.parts(bytes[0..65536], bytes.len())?), loop_at: .Some(Loop { from: 50000 }))
+        let x = a.take(480 * 900)
+        let y = play_parts(mut b, bytes, v, 480 * 900, 5)
+        assert b.problems() == [] && x == y
+        // What one stream holds: the ring, the window of the file and no more.
+        assert b.streams[0].bytes.len() <= WINDOW
+    }
+}
+
+@tag("stream")
+test "a stream says when it waits, plays, ends and fails, and why" {
+    let bytes = encode_wav(48000, both_sides(sine(300.0, 0.4, 96000, 48000)))
+    let m = Mixer.new()
+    let id = m.add_file(move File.parts(bytes[0..65536], bytes.len())?)
+    let v = m.play(id, pan: 0.0)
+    assert m.state(v) == State.Playing
+    let _ = m.take(24000)
+    // The first 64 KB are used up, and nobody answered.
+    assert m.state(v) == State.Waiting && m.playing(v)
+    let w = m.take_wants()
+    assert w.len() == 1 && w[0].from == 65536 && w[0].clip == id && w[0].voice == v && m.take_wants().is_empty()
+    m.supply(w[0], bytes[65536..(65536 + w[0].count)])
+    let _ = m.take(4800)
+    assert m.state(v) == State.Playing
+    let again = m.take_wants()
+    m.supply_failed(again[0], "the disk is gone")
+    let _ = m.take(48000)
+    assert !m.playing(v)
+    assert m.state(v) is .Failed { why } && why.contains("could not be read: the disk is gone")
+    assert m.problems().len() == 1 && m.problems()[0].contains("the file of clip 0 stopped early")
+    let u = m.play(m.add(short_clip(0.2)))
+    let _ = m.take(9600)
+    assert m.state(u) == State.Ended
+}
+
+@tag("stream")
+test "a FLAC file damaged late plays up to the damage and then says where" {
+    let rng = sack.Rng.seeded(4)
+    let xs: Vec<f32> = []
+    for _ in 0..(44100 * 3) { xs.push(rng.range(-0.3, 0.3)) }
+    let bytes = flac.encode(flac.Format { sample_rate: 44100, channels: 2, bits_per_sample: 16 }, pcm16(xs, xs))?
+    let at = bytes.len() * 2 / 3
+    bytes[at] = bytes[at] ^ 0x55
+    let m = Mixer.new()
+    let v = m.play(m.add_file(move File.whole(bytes.clone())?))
+    let _ = m.take(48000)
+    assert m.state(v) == State.Playing
+    let _ = m.take(48000 * 2)
+    assert !m.playing(v)
+    assert m.state(v) is .Failed { why } && why.contains("damaged") && why.contains("seconds into the sound")
+    // Cut off instead, between two frames or inside one.
+    let n = Mixer.new()
+    let u = n.play_stream(move Stream.flac(bytes[0..(at - 5000)].to_vec())?)
+    let _ = n.take(48000 * 3)
+    assert n.state(u) is .Failed { why } && why.contains("cut off")
+}
+
+@tag("stream")
+test "songs made of files change on the bar, and their layers stay together when one has to wait" {
+    let low = flac_song(4)
+    let high = encode_wav(48000, both_sides(sine(1000.0, 0.2, 192000, 48000)))
+    let m = Mixer.new()
+    let music = Music.new()
+    let a = m.add_file(move File.whole(move low)?)
+    let b = m.add_file(move File.parts(high[0..65536], high.len())?)
+    let song = music.add(Song { stems: [Stem { clip: a }, Stem { clip: b }] })
+    music.change(mut m, song)
+    let _ = m.take(48000)
+    // Layer b ran out of bytes, so layer a stands still with it.
+    let p = m.streams[0].written - ahead_of(m.slots[0], m.streams[0])
+    let _ = m.take(9600)
+    assert m.slots[0].starved && m.slots[1].starved
+    assert p == m.streams[0].written - ahead_of(m.slots[0], m.streams[0])
+    for w in m.take_wants() { m.supply(w, high[w.from..(w.from + w.count)]) }
+    let _ = m.take(9600)
+    music.update(mut m)
+    assert !m.slots[0].starved && (m.played(music.now[0].voices[0]) - m.played(music.now[0].voices[1])).abs() < 0.0001
+    assert music.boundary(m, .End) == 192000
+}
+
+@tag("stream")
+test "streams that run ask for no memory" {
+    let wav = encode_wav(48000, both_sides(sine(300.0, 0.4, 96000, 48000)))
+    let m = Mixer.new()
+    for bytes in [flac_song(2), move wav] { let _ = m.play(m.add_file(move File.whole(bytes.clone())?), loop_at: .Some(Loop { from: 9000 })) }
+    let out = Vec.filled(960, 0.0f32)
+    for _ in 0..100 { m.render(mut out[0..960]) }
+    let before = std.perf.heap_allocs()
+    for _ in 0..500 { m.render(mut out[0..960]) }
+    assert std.perf.heap_allocs() == before
+}
+
+@tag("stream")
+test "a stop begins and ends on its frame" {
+    for output in [Output.Speakers, Output.Headphones] {
+        let m = Mixer.new()
+        m.output = output
+        let id = m.add(Clip.mono(48000, move wall(48000)))
+        let whole = m.clone()
+        let place: Option<Place> = if output == Output.Speakers { .None } else { .Some(Place { pos: math.Vec3.new(0.0, 0.0, -1.0) }) }
+        let v = m.play(id, volume: 0.5, place: place)
+        let _ = whole.play(id, volume: 0.5, place: place)
+        m.stop_at(v, 5001, 0.01)
+        let a = channel(m.take(8000), 0)
+        let b = channel(whole.take(8000), 0)
+        for i in 0..(5001 + LIMITER_DELAY) { assert a[i] == b[i] }
+        for i in 0..480 {
+            let fade = 0.5 + 0.5 * std.f32.cos(PI * i.to_f32() / 480.0)
+            let at = 5001 + LIMITER_DELAY + i
+            assert (a[at] - b[at] * fade).abs() < 0.00001
+        }
+        for i in (5481 + LIMITER_DELAY)..8000 { assert a[i] == 0.0 }
+    }
+}
+
+@tag("stream")
+test "an OGG file plays, repeats, plays twice at once, and goes back to a moment" {
+    // A mono file of 6615 frames at 22050 Hz, made for the tests of `engine/vorbis`.
+    let bytes = vorbis.sample_file()
+    let clip = decode(bytes)?
+    assert clip.frames() == 6615 && clip.rate == 22050 && !clip.is_stereo()
+    for l in [Loop {}, Loop { from: 2500 }, Loop { from: 2500, to: 6000 }] {
+        let a = Mixer.new()
+        let whole = a.add(Clip { rate: clip.rate, left: clip.left.clone() })
+        let _ = a.play(whole, loop_at: .Some(l), pan: -1.0)
+        let b = Mixer.new()
+        let file = b.add_file(move File.whole(bytes.clone())?)
+        assert b.files[0].frames == 6615
+        let v = b.play(file, loop_at: .Some(l), pan: -1.0)
+        let _ = a.take(20000)
+        let _ = b.take(20000)
+        let now = b.moment()
+        // A second voice of the same file, on the other side.
+        let _ = a.play(whole, pan: 1.0)
+        let w = b.play(file, pan: 1.0)
+        let x = a.take(40000)
+        let y = b.take(40000)
+        assert b.playing(v) && !b.playing(w) && b.state(w) == State.Ended
+        for i in 0..80000 {
+            // The second voice rounds off its first and last 64 frames.
+            if i < 1200 || (i > 28000 && i < 30000) { continue }
+            assert (x[i] - y[i]).abs() < 0.000001
+        }
+        b.back_to(now)
+        let again = b.take(480)
+        b.back_to(now)
+        assert b.take(480) == again && b.problems() == []
+    }
+}

@@ -28,7 +28,7 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 9 | Text | One built-in stroke font that stays sharp at any size | Other fonts, layout |
 | 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
 | 11 | Assets | `engine/assets`. glTF 2.0, PNG, JPEG, WebP, WAV, FLAC and sprite sheets, typed handles, a loading budget, reload, a baked format | The engine passing file requests to the host, compressed textures, OGG |
-| 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones, adaptive music, WAV and FLAC | A device to play it on, OGG, songs that stream |
+| 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones with up and down, adaptive music, and WAV, FLAC and OGG files that play while they load. The desktop host plays it | A test with real speakers |
 | 13 | Physics | Circle and box overlap in the core. `engine/phys2` and `engine/phys3` with rigid bodies, joints, queries, sensors and a character mover | Characters that push bodies, soft bodies, cloth |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
 | 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures | Scoring the real renderer, CI |

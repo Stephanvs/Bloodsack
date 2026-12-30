@@ -15,6 +15,8 @@ pub enum Output {
     Headphones
 }
 
+/// Clips, voices and buses, and the samples they make together: see the top of this file. A copy goes on
+/// exactly like the original.
 pub struct Mixer {
     /// Speakers or headphones. A change fades over within a few milliseconds.
     pub output: Output = Output.Speakers
@@ -23,11 +25,21 @@ pub struct Mixer {
     pub limit: u64 = 96
     priv listener: Listener = Listener {}
     priv clips: Vec<Clip> = []
+    /// By clip: whose name it has, or 0 when it is gone, and its file, or `NOWHERE` for one with samples.
+    priv marks: Vec<u32> = []
+    priv file_of: Vec<u32> = []
+    priv files: Vec<File> = []
+    /// Clips that were removed and still fade out.
+    priv leaving: Vec<u32> = []
+    /// What this mixer has done so far, as one number: see `mark_with`.
+    priv mark: u32 = 1
+    priv problems: Vec<str> = []
+    /// Streams that stopped early, by the voice that played them.
+    priv failed: Vec<Failure> = []
+    priv bands: u32 = 0
     priv named: Vec<Named> = []
     priv streams: Vec<Stream> = []
     priv free_streams: Vec<u32> = []
-    priv kernels: Vec<Kernel>
-    priv ear_kernel: Kernel
     priv slots: Vec<Slot> = []
     priv buses: Vec<BusState>
     /// The buses in the order they are mixed: a bus comes after all that flow into it.
@@ -43,6 +55,8 @@ pub struct Mixer {
     priv sweep: u64 = 0
 }
 
+priv struct Failure { voice: Voice, why: str }
+
 /// A clip that goes by the name of an engine asset.
 priv struct Named { sound: sack.Sound, clip: ClipId }
 
@@ -54,9 +68,8 @@ pub fn Mixer.new() -> Mixer {
     let buses: Vec<BusState> = []
     for name in ["master", "reverb", "music", "effects", "speech"] { buses.push(bus_new(name, 0)) }
     buses[Bus.REVERB.at.to_u64()].effects.room = .Some(Room {})
+    buses[Bus.REVERB.at.to_u64()].reverb.push(reverb_new())
     let m = Mixer {
-        kernels: speed_kernels()
-        ear_kernel: kernel_new(1.0, 16, 8, 0.47, 5.0)
         buses
         ducks: [Ducking { how: Duck {} }]
         limiter: Limiter.new(-1.0)
@@ -69,14 +82,95 @@ pub fn Mixer.new() -> Mixer {
 
 // Clips
 
-/// Hands a clip to the mixer.
+/// Hands a clip to the mixer. The answer names it, in this mixer and in no other.
+///
+/// A clip that cannot be played is refused: `problems` says why, and playing its name does nothing.
+/// `Clip.check` finds out beforehand.
 pub fn Mixer.add(mut m: Mixer, move clip: Clip) -> ClipId {
+    if clip_fault(clip) is .Some(why) {
+        note(mut m, "`add` refused a clip of ${clip.frames()} frames: $why")
+        return ClipId { at: NOWHERE }
+    }
+    let sum = sum_of(clip.left) ^ (sum_of(clip.right) >> 1) ^ clip.rate.to_u64()
+    shelve(mut m, move clip, NOWHERE, sum)
+}
+
+/// Hands a file to the mixer, to be decoded while it plays. Its name works wherever a clip's does.
+pub fn Mixer.add_file(mut m: Mixer, move file: File) -> ClipId {
+    let sum = file.size ^ (file.first << 20) ^ (file.rate.to_u64() << 40)
+    for i in 0..std.num.min(file.bytes.len(), 65536) { sum = mark_with(sum.to_u32(), file.bytes[i].to_u64() ^ sum).to_u64() }
+    let at = m.files.len()
+    let empty = Clip { rate: file.rate, left: [] }
+    m.files.push(move file)
+    let id = shelve(mut m, move empty, at.to_u32(), sum)
+    m.files[at].clip = id
+    id
+}
+
+priv fn shelve(mut m: Mixer, move clip: Clip, file: u32, sum: u64) -> ClipId {
+    m.mark = mark_with(m.mark, sum)
     m.clips.push(move clip)
-    ClipId { at: (m.clips.len() - 1).to_u32() }
+    m.marks.push(m.mark)
+    m.file_of.push(file)
+    ClipId { at: (m.clips.len() - 1).to_u32(), mark: m.mark }
+}
+
+/// Takes a clip or a file out of the mixer and frees its memory. What still plays of it fades out first,
+/// within 10 ms. Its name is refused from now on.
+pub fn Mixer.remove(mut m: Mixer, clip: ClipId) {
+    let c = clip_at(m, clip)
+    if c == NOWHERE {
+        note(mut m, "`remove` was refused: ${clip_missing(m, clip)}")
+        return
+    }
+    for i in 0..m.slots.len() {
+        if !m.slots[i].live || m.slots[i].clip != c { continue }
+        // A paused voice makes no sound to fade, and it must not keep the samples.
+        if m.slots[i].paused && m.slots[i].gate == 0.0 { end_voice(mut m, i) }
+        else { fade_away(mut m, Voice { slot: i.to_u32(), gen: m.slots[i].gen, mark: m.slots[i].mark }, m.clock, 0.01, .Soft) }
+    }
+    m.marks[c.to_u64()] = 0
+    m.leaving.push(c)
+    let gone = clip
+    m.named.retain { n => n.clip != gone }
+    sweep_clips(mut m)
+}
+
+/// Frees the clips that were removed and that nothing plays any more.
+priv fn sweep_clips(mut m: Mixer) {
+    let k: u64 = 0
+    while k < m.leaving.len() {
+        let c = m.leaving[k]
+        let used = false
+        for v in m.slots { if v.live && v.clip == c { used = true } }
+        if used {
+            k += 1
+            continue
+        }
+        m.clips[c.to_u64()] = Clip { rate: RATE, left: [] }
+        let f = m.file_of[c.to_u64()]
+        if f != NOWHERE {
+            m.files[f.to_u64()].bytes = []
+            m.files[f.to_u64()].flac = []
+            m.files[f.to_u64()].ogg = []
+        }
+        m.leaving[k] = m.leaving[m.leaving.len() - 1]
+        m.leaving.truncate(m.leaving.len() - 1)
+    }
+}
+
+/// Frames and rate of a clip or file. A file that does not know its length has 0 frames.
+priv fn length_of(m: Mixer, c: u32) -> (u64, u32) {
+    let f = m.file_of[c.to_u64()]
+    if f == NOWHERE { (m.clips[c.to_u64()].frames(), m.clips[c.to_u64()].rate) } else { (m.files[f.to_u64()].frames, m.files[f.to_u64()].rate) }
 }
 
 /// Lets a clip answer to an engine asset, so `play_cue` finds it.
 pub fn Mixer.name(mut m: Mixer, sound: sack.Sound, clip: ClipId) {
+    if clip_at(m, clip) == NOWHERE {
+        note(mut m, "`name` was refused for `${sound.path}`: ${clip_missing(m, clip)}")
+        return
+    }
     for n in mut m.named {
         if n.sound == sound {
             n.clip = clip
@@ -86,6 +180,7 @@ pub fn Mixer.name(mut m: Mixer, sound: sack.Sound, clip: ClipId) {
     m.named.push(Named { sound: sound.clone(), clip })
 }
 
+/// The clip that answers to an engine asset.
 pub fn Mixer.find(m: Mixer, sound: sack.Sound) -> Option<ClipId> {
     for n in m.named { if n.sound == sound { return .Some(n.clip) } }
     .None
@@ -102,7 +197,8 @@ pub fn Mixer.play_cue(mut m: Mixer, cue: sack.Cue) -> Option<Voice> {
 /// Frames mixed so far, which is also when the next command takes effect. 48000 are one second.
 pub fn Mixer.now(m: Mixer) -> u64 { m.clock }
 
-priv fn take_slot(mut m: Mixer, how: Play, source: Feed, rate: u32) -> u64 {
+/// Starts a voice for a sound that was checked. `clip` is its place in the mixer, or `NOWHERE`.
+priv fn take_slot(mut m: Mixer, how: Play, source: Feed, clip: u32, rate: u32) -> u64 {
     let at = m.slots.len()
     for i in 0..m.slots.len() { if !m.slots[i].live { at = i; break } }
     if at == m.slots.len() { m.slots.push(slot_new()) }
@@ -110,7 +206,10 @@ priv fn take_slot(mut m: Mixer, how: Play, source: Feed, rate: u32) -> u64 {
     v.gen = m.slots[at].gen + 1
     v.live = true
     v.source = source
-    v.bus = if how.bus.at.to_u64() < m.buses.len() { how.bus.at } else { Bus.EFFECTS.at }
+    v.clip = clip
+    m.mark = mark_with(m.mark, ((m.started << 32) ^ m.clock) + (at << 48) + clip.to_u64())
+    v.mark = m.mark
+    v.bus = how.bus.at
     v.order = m.started
     v.priority = how.priority
     v.start = std.num.max(how.at, m.clock)
@@ -133,29 +232,52 @@ priv fn take_slot(mut m: Mixer, how: Play, source: Feed, rate: u32) -> u64 {
     at
 }
 
-/// Plays a clip. The answer names the voice, to change it or stop it later.
+/// Plays a clip or a file. The answer names the voice, to change it or stop it later.
+///
+/// What makes no sense is refused, such as a clip of another mixer, a volume that is not a number or a
+/// loop that ends before it begins. Then nothing plays, `state` of the voice is `Failed`, and `problems`
+/// says why.
 pub fn Mixer.play(mut m: Mixer, clip: ClipId, how: Play = Play {}) -> Voice {
-    let c = clip.at.to_u64()
-    let at = take_slot(mut m, how, .Clip(clip.at), m.clips[c].rate)
-    let frames = m.clips[c].frames()
+    let c = clip_at(m, clip)
+    if c == NOWHERE { return refuse(mut m, "`play` was refused: ${clip_missing(m, clip)}") }
+    let (frames, rate) = length_of(m, c)
+    let begin = (std.f32.max(finite(how.skip), 0.0).to_f64() * rate.to_f64()).to_u64()
+    if start_fault(m, how, begin, frames, c) is .Some(why) { return refuse(mut m, why) }
+    let f = m.file_of[c.to_u64()]
+    if f != NOWHERE { return play_file(mut m, f, c, how, begin) }
+    let at = take_slot(mut m, how, .Clip(c), c, rate)
+    let i = c.to_u64()
     let v = m.slots[at]
     let edge = (EDGE.to_f64() * std.f64.max(1.0, v.rate * v.pitch.to_f64())).to_u64()
-    let begin = v.begin
     let gen = v.gen
-    let looped = false
-    let from: u64 = 0
-    let to = frames
+    let mark = v.mark
+    m.slots[at].loop_to = frames
     if how.loop_at is .Some(l) {
-        to = if l.to == 0 { frames } else { std.num.min(l.to, frames) }
-        from = l.from
-        looped = from < to && begin < to
+        m.slots[at].looped = true
+        m.slots[at].loop_from = l.from
+        if l.to != 0 { m.slots[at].loop_to = l.to }
     }
-    m.slots[at].looped = looped
-    m.slots[at].loop_from = from
-    m.slots[at].loop_to = to
-    if loud_at(m.clips[c], begin) { m.slots[at].edge_in = edge }
-    if !looped && frames > 0 && loud_at(m.clips[c], frames - 1) { m.slots[at].edge_out = edge }
-    Voice { slot: at.to_u32(), gen }
+    if loud_at(m.clips[i], begin) { m.slots[at].edge_in = edge }
+    if how.loop_at.is_none() && frames > 0 && loud_at(m.clips[i], frames - 1) { m.slots[at].edge_out = edge }
+    Voice { slot: at.to_u32(), gen, mark }
+}
+
+@cold
+priv fn refuse(mut m: Mixer, why: str) -> Voice {
+    note(mut m, why)
+    NOBODY
+}
+
+/// Why a sound of `frames` frames cannot start like this. The clip is `NOWHERE` for a stream.
+priv fn start_fault(m: Mixer, how: Play, begin: u64, frames: u64, clip: u32) -> Option<str> {
+    let easy = finite4(how.volume, how.pitch, how.pan, how.reverb) && finite4(how.fade_in, how.skip, 0.0, 0.0)
+        && bus_at(m, how.bus) != NOWHERE && how.loop_at.is_none() && how.place.is_none()
+    if easy { return .None }
+    let who = if clip == NOWHERE { "`play_stream`" } else { "`play` of clip $clip" }
+    if play_fault(who, how) is .Some(why) { return .Some(why) }
+    if bus_at(m, how.bus) == NOWHERE { return .Some("$who was refused: ${bus_missing(how.bus)}") }
+    if how.loop_at is .Some(l) { return loop_fault(who, l, begin, frames) }
+    .None
 }
 
 /// Whether a clip that started or stopped at this frame would click.
@@ -163,20 +285,79 @@ priv fn loud_at(c: Clip, frame: u64) -> bool {
     frame < c.frames() && (c.left[frame].abs() > 0.001 || (c.is_stereo() && c.right[frame].abs() > 0.001))
 }
 
-/// Plays a stream. `loop_at` and `skip` do not apply: `Stream.looped` repeats the whole file.
+/// Plays a stream. `loop_at` repeats a stretch of a file, and `Stream.looped` all of it. `skip` works for
+/// WAV, whose frames can be found without decoding what lies before them.
 pub fn Mixer.play_stream(mut m: Mixer, move stream: Stream, how: Play = Play {}) -> Voice {
     let s = stream
-    // The first second is decoded now, so the sound starts on its frame.
-    while !s.ended && s.written < READY && !(s.tape is .Fed) { stream_fill(mut s, 0) }
+    let begin = (std.f32.max(finite(how.skip), 0.0).to_f64() * s.rate.to_f64()).to_u64()
+    if s.rate == 0 { return refuse(mut m, "`play_stream` was refused: the stream has a rate of 0. Give `Stream.fed` the frames a second you will feed") }
+    let frames = s.layout.frames
+    if start_fault(m, how, begin, frames, NOWHERE) is .Some(why) { return refuse(mut m, why) }
+    if s.looped && how.loop_at.is_none() { stream_loop(mut s, Loop {}) }
+    start_stream(mut m, move s, how, begin, NOWHERE)
+}
+
+/// Plays a file of the mixer, which stays there for the next voice.
+priv fn play_file(mut m: Mixer, file: u32, clip: u32, how: Play, begin: u64) -> Voice {
+    let i = file.to_u64()
+    let s = stream_from(m.files[i])
+    s.file = file
+    if s.tape == Tape.Ogg { s.ogg = lend_decoder(mut m, file) }
+    if m.files[i].parts {
+        // The beginning is here already, so the sound can start before the first answer.
+        s.parts = true
+        s.base = s.next
+        s.bytes = Vec.with_capacity(WINDOW)
+        s.bytes.push_bytes(m.files[i].bytes[s.next..])
+    }
+    start_stream(mut m, move s, how, begin, clip)
+}
+
+/// An OGG decoder holds the file's codebooks, about 400 KB, so a file has only one. It lends it to the voice
+/// that plays and gets it back from `end_voice`. A second voice at the same time takes a copy.
+priv fn lend_decoder(mut m: Mixer, file: u32) -> Vec<vorbis.Decoder> {
+    let i = file.to_u64()
+    if !m.files[i].ogg.is_empty() { return std.mem.replace(mut m.files[i].ogg, []) }
+    for s in m.streams {
+        if s.file == file && !s.ogg.is_empty() {
+            let copy = s.ogg.clone()
+            copy[0].rewind()
+            return copy
+        }
+    }
+    []
+}
+
+priv fn start_stream(mut m: Mixer, move stream: Stream, how: Play, begin: u64, clip: u32) -> Voice {
+    let s = stream
+    if how.loop_at is .Some(l) { if s.tape != Tape.Fed { stream_loop(mut s, l) } }
+    if begin > 0 {
+        if s.tape != Tape.Wav { return refuse(mut m, "a stream was refused: `skip` only works for WAV files and decoded clips, because a FLAC or OGG stream has to begin at its start. Decode the sound with `sound.decode`, or leave `skip` out") }
+        s.pos = std.num.min(begin, s.layout.frames)
+        s.next = s.layout.at + s.pos * s.layout.width * s.layout.channels
+        if s.parts {
+            // Only what is asked for from here on.
+            s.bytes.clear()
+            s.base = s.next
+        }
+    }
     let rate = s.rate
     let id = m.free_streams.pop() ?? m.streams.len().to_u32()
-    if id.to_u64() == m.streams.len() { m.streams.push(move s) } else { m.streams[id.to_u64()] = move s }
-    let at = take_slot(mut m, how, .Stream(id), rate)
+    let i = id.to_u64()
+    if i == m.streams.len() { m.streams.push(move s) } else { m.streams[i] = move s }
+    let at = take_slot(mut m, how, .Stream(id), clip, rate)
     m.slots[at].begin = 0
     m.slots[at].whole = 0
     m.slots[at].edge_in = EDGE
     m.slots[at].edge_out = EDGE
-    Voice { slot: at.to_u32(), gen: m.slots[at].gen }
+    // As much as the first blocks need, so the sound starts on its frame. Later blocks decode the rest.
+    let need = 2 * margin_of(m.slots[at])
+    for _ in 0..64 {
+        if m.streams[i].ended || m.streams[i].dry || m.streams[i].written >= need || m.streams[i].tape == Tape.Fed { break }
+        stream_piece(mut m.streams[i], m.files)
+    }
+    if !m.streams[i].why.is_empty() { note_failure(mut m, i) }
+    Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }
 }
 
 priv fn stream_of_voice(m: Mixer, v: Voice) -> Option<u64> {
@@ -187,6 +368,7 @@ priv fn stream_of_voice(m: Mixer, v: Voice) -> Option<u64> {
 /// Gives samples to a stream made with `Stream.fed`. It takes what fits and answers how many frames
 /// that was. `right` is ignored for a stream with one channel.
 pub fn Mixer.feed(mut m: Mixer, v: Voice, left: [f32], right: [f32]) -> u64 {
+    if !may(mut m, v, "feed") { return 0 }
     let .Some(i) = stream_of_voice(m, v) else { return 0 }
     let used = m.slots[v.slot.to_u64()].whole
     if m.streams[i].ended || !(m.streams[i].tape is .Fed) { return 0 }
@@ -200,27 +382,29 @@ pub fn Mixer.feed(mut m: Mixer, v: Voice, left: [f32], right: [f32]) -> u64 {
 
 /// Says that a fed stream is complete, so the voice ends when it has played everything.
 pub fn Mixer.finish(mut m: Mixer, v: Voice) {
+    if !may(mut m, v, "finish") { return }
     if stream_of_voice(m, v) is .Some(i) { m.streams[i].ended = true }
 }
 
 /// Whether the voice still plays, is paused, or runs unheard.
 pub fn Mixer.playing(m: Mixer, v: Voice) -> bool {
     let at = v.slot.to_u64()
-    at < m.slots.len() && m.slots[at].live && m.slots[at].gen == v.gen
+    at < m.slots.len() && m.slots[at].live && m.slots[at].gen == v.gen && m.slots[at].mark == v.mark
 }
 
 /// Fades a voice out and ends it. The default is short enough to feel immediate and does not click.
 pub fn Mixer.stop(mut m: Mixer, v: Voice, seconds: f32 = 0.01) { m.stop_at(v, m.clock, seconds) }
 
-/// `stop`, with the fade starting at a given frame.
-pub fn Mixer.stop_at(mut m: Mixer, v: Voice, frame: u64, seconds: f32 = 0.01) { fade_away(mut m, v, frame, seconds, .Soft) }
+/// `stop`, with the fade starting at a given frame. The voice is as loud as before up to that frame and
+/// silent from `frame + frames_in(seconds)` on, to the frame. The shortest fade has 128 frames.
+pub fn Mixer.stop_at(mut m: Mixer, v: Voice, frame: u64, seconds: f32 = 0.01) { if may(mut m, v, "stop") { fade_away(mut m, v, frame, seconds, .Soft) } }
 
 priv fn fade_away(mut m: Mixer, v: Voice, frame: u64, seconds: f32, shape: Shape) {
     if !m.playing(v) { return }
     let at = v.slot.to_u64()
     let begin = std.num.max(frame, m.clock)
     if m.slots[at].fresh && m.slots[at].start >= begin {
-        m.slots[at].live = false
+        end_voice(mut m, at)
         return
     }
     let frames = std.num.max(frames_in(seconds), 2 * BLOCK)
@@ -229,26 +413,53 @@ priv fn fade_away(mut m: Mixer, v: Voice, frame: u64, seconds: f32, shape: Shape
     m.slots[at].ending = true
 }
 
+/// Ends a voice now, and frees its stream. A stream that failed is remembered for `state`.
+priv fn end_voice(mut m: Mixer, at: u64) {
+    m.slots[at].live = false
+    let .Stream(s) = m.slots[at].source else { return }
+    let i = s.to_u64()
+    if !m.streams[i].why.is_empty() {
+        if m.failed.len() >= PROBLEMS { let _ = m.failed.remove(0) ?? Failure { voice: NOBODY, why: "" } }
+        m.failed.push(Failure { voice: Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }, why: m.streams[i].why.clone() })
+    }
+    let f = m.streams[i].file
+    if f != NOWHERE && !m.streams[i].ogg.is_empty() && m.files[f.to_u64()].ogg.is_empty() {
+        m.streams[i].ogg[0].rewind()
+        m.files[f.to_u64()].ogg = std.mem.replace(mut m.streams[i].ogg, [])
+    }
+    m.streams[i] = stream_of_nothing()
+    m.free_streams.push(s)
+    m.slots[at].source = .Clip(NOWHERE)
+}
+
 /// Holds a voice where it is.
-pub fn Mixer.pause(mut m: Mixer, v: Voice) { if m.playing(v) { m.slots[v.slot.to_u64()].paused = true } }
-pub fn Mixer.resume(mut m: Mixer, v: Voice) { if m.playing(v) { m.slots[v.slot.to_u64()].paused = false } }
+pub fn Mixer.pause(mut m: Mixer, v: Voice) { if may(mut m, v, "pause") { m.slots[v.slot.to_u64()].paused = true } }
+/// Lets a paused voice go on from where it was held.
+pub fn Mixer.resume(mut m: Mixer, v: Voice) { if may(mut m, v, "resume") { m.slots[v.slot.to_u64()].paused = false } }
 
 /// Moves a voice's volume to a new value.
 pub fn Mixer.set_volume(mut m: Mixer, v: Voice, volume: f32, seconds: f32 = 0.02) {
-    if !m.playing(v) { return }
+    if !may_set(mut m, v, "set_volume", volume) { return }
     let at = v.slot.to_u64()
     let to = std.f32.max(finite(volume), 0.0)
     if m.slots[at].volume.to == to { return }
     m.slots[at].volume = Ramp { from: m.slots[at].volume.value(m.clock), to, at: m.clock, frames: std.num.max(frames_in(seconds), BLOCK) }
 }
 
-pub fn Mixer.set_pitch(mut m: Mixer, v: Voice, pitch: f32) { if m.playing(v) { m.slots[v.slot.to_u64()].pitch = finite(pitch) } }
-pub fn Mixer.set_pan(mut m: Mixer, v: Voice, pan: f32) { if m.playing(v) { m.slots[v.slot.to_u64()].pan = within(pan, -1.0, 1.0) } }
-pub fn Mixer.set_reverb(mut m: Mixer, v: Voice, amount: f32) { if m.playing(v) { m.slots[v.slot.to_u64()].reverb = std.f32.max(finite(amount), 0.0) } }
+/// Changes how fast a voice plays: 2 is an octave up. It glides there.
+pub fn Mixer.set_pitch(mut m: Mixer, v: Voice, pitch: f32) { if may_set(mut m, v, "set_pitch", pitch) { m.slots[v.slot.to_u64()].pitch = finite(pitch) } }
+/// Moves a voice without a place, from -1 at the left to 1 at the right.
+pub fn Mixer.set_pan(mut m: Mixer, v: Voice, pan: f32) { if may_set(mut m, v, "set_pan", pan) { m.slots[v.slot.to_u64()].pan = within(pan, -1.0, 1.0) } }
+/// Sets how much of a voice goes to `Bus.REVERB`.
+pub fn Mixer.set_reverb(mut m: Mixer, v: Voice, amount: f32) { if may_set(mut m, v, "set_reverb", amount) { m.slots[v.slot.to_u64()].reverb = std.f32.max(finite(amount), 0.0) } }
 
 /// Moves the source of a voice that was started with a place.
 pub fn Mixer.set_place(mut m: Mixer, v: Voice, place: Place) {
-    if !m.playing(v) { return }
+    if !may(mut m, v, "set_place") { return }
+    if !place_is_finite(place) {
+        note(mut m, place_fault("`set_place`", place))
+        return
+    }
     let at = v.slot.to_u64()
     m.slots[at].place = place
     m.slots[at].stale = true
@@ -256,10 +467,16 @@ pub fn Mixer.set_place(mut m: Mixer, v: Voice, place: Place) {
 
 /// Moves the listener.
 pub fn Mixer.set_listener(mut m: Mixer, listener: Listener) {
+    let l = listener
+    if !finite4(l.pos.x, l.pos.y, l.pos.z, 0.0) || !finite4(l.velocity.x, l.velocity.y, l.velocity.z, 0.0) || !finite4(l.rotation.x, l.rotation.y, l.rotation.z, l.rotation.w) {
+        note(mut m, "`set_listener` was refused: a position, velocity or rotation is not a finite number. The listener stays where it was. Check what moves its entity")
+        return
+    }
     m.listener = listener
     for v in mut m.slots { v.stale = true }
 }
 
+/// Where the listener is now.
 pub fn Mixer.listener(m: Mixer) -> Listener { m.listener }
 
 /// Seconds of the source that a voice has played. A loop keeps counting.
@@ -285,51 +502,108 @@ pub fn Mixer.heard(m: Mixer) -> u64 {
 
 // Buses
 
-/// A new bus that flows into `parent`.
+/// A new bus that flows into `parent`. The answer names it, in this mixer and in no other.
 pub fn Mixer.add_bus(mut m: Mixer, name: str, parent: Bus = Bus.MASTER) -> Bus {
-    m.buses.push(bus_new(name, if parent.at.to_u64() < m.buses.len() { parent.at } else { 0 }))
+    let up = bus_or_note(mut m, parent, "add_bus")
+    if up == NOWHERE { return Bus { at: NOWHERE } }
+    let bus = bus_new(name, up)
+    m.mark = mark_with(m.mark, m.buses.len() ^ 0x6275730000)
+    for i in 0..name.len() { m.mark = mark_with(m.mark, name.byte(i).to_u64()) }
+    bus.mark = m.mark
+    m.buses.push(move bus)
     let _ = order_buses(mut m)
-    Bus { at: (m.buses.len() - 1).to_u32() }
+    Bus { at: (m.buses.len() - 1).to_u32(), mark: m.mark }
 }
 
 /// The bus with this name.
 pub fn Mixer.bus(m: Mixer, name: str) -> Option<Bus> {
-    for i in 0..m.buses.len() { if m.buses[i].name == name { return .Some(Bus { at: i.to_u32() }) } }
+    for i in 0..m.buses.len() { if m.buses[i].name == name { return .Some(Bus { at: i.to_u32(), mark: m.buses[i].mark }) } }
     .None
 }
 
-priv fn bus_at(m: Mixer, b: Bus) -> u64 { if b.at.to_u64() < m.buses.len() { b.at.to_u64() } else { 0 } }
+/// Turns a whole bus up or down: 1 is as it comes. For a volume slider in a menu.
+pub fn Mixer.set_bus_volume(mut m: Mixer, b: Bus, volume: f32) {
+    let i = bus_or_note(mut m, b, "set_bus_volume")
+    if i == NOWHERE { return }
+    if !std.f32.is_finite(volume) {
+        note(mut m, not_finite("`set_bus_volume`", "volume", volume))
+        return
+    }
+    m.buses[i.to_u64()].volume = std.f32.max(volume, 0.0)
+}
 
-pub fn Mixer.set_bus_volume(mut m: Mixer, b: Bus, volume: f32) { m.buses[bus_at(m, b)].volume = std.f32.max(finite(volume), 0.0) }
-pub fn Mixer.bus_volume(m: Mixer, b: Bus) -> f32 { m.buses[bus_at(m, b)].volume }
-pub fn Mixer.mute(mut m: Mixer, b: Bus, on: bool) { m.buses[bus_at(m, b)].mute = on }
+/// The volume that was set. A bus of another mixer has 0.
+pub fn Mixer.bus_volume(m: Mixer, b: Bus) -> f32 {
+    let i = bus_at(m, b)
+    if i == NOWHERE { 0.0 } else { m.buses[i.to_u64()].volume }
+}
+
+/// Silences a bus, or lets it sound again.
+pub fn Mixer.mute(mut m: Mixer, b: Bus, on: bool) {
+    let i = bus_or_note(mut m, b, "mute")
+    if i != NOWHERE { m.buses[i.to_u64()].mute = on }
+}
 
 /// While any bus is solo, only solo buses are heard, with what flows into them and the reverb.
-pub fn Mixer.solo(mut m: Mixer, b: Bus, on: bool) { m.buses[bus_at(m, b)].solo = on }
+pub fn Mixer.solo(mut m: Mixer, b: Bus, on: bool) {
+    let i = bus_or_note(mut m, b, "solo")
+    if i != NOWHERE { m.buses[i.to_u64()].solo = on }
+}
 
 /// Sets a bus's effects: `mixer.set_effects(sound.Bus.MUSIC, high_cut: 800.0)`. Cutoffs slide.
-pub fn Mixer.set_effects(mut m: Mixer, b: Bus, effects: Effects) { m.buses[bus_at(m, b)].effects = effects }
-pub fn Mixer.effects(m: Mixer, b: Bus) -> Effects { m.buses[bus_at(m, b)].effects }
+pub fn Mixer.set_effects(mut m: Mixer, b: Bus, effects: Effects) {
+    let i = bus_or_note(mut m, b, "set_effects")
+    if i == NOWHERE { return }
+    if effects_fault(effects) is .Some(x) {
+        note(mut m, not_finite("`set_effects`", x.0, x.1))
+        return
+    }
+    m.buses[i.to_u64()].effects = effects
+    // Their memory is asked for here, so that no block has to.
+    if effects.echo.is_some() && m.buses[i.to_u64()].echo.is_empty() { m.buses[i.to_u64()].echo.push(echo_new()) }
+    if effects.room.is_some() && m.buses[i.to_u64()].reverb.is_empty() { m.buses[i.to_u64()].reverb.push(reverb_new()) }
+}
+
+/// The effects that were set. A bus of another mixer has none.
+pub fn Mixer.effects(m: Mixer, b: Bus) -> Effects {
+    let i = bus_at(m, b)
+    if i == NOWHERE { Effects {} } else { m.buses[i.to_u64()].effects }
+}
 
 /// Sends a part of one bus to another, after its volume. It answers false, and changes nothing, when
 /// the sound would run in a circle.
 pub fn Mixer.send(mut m: Mixer, from: Bus, to: Bus, level: f32) -> bool {
-    let f = bus_at(m, from)
+    let a = bus_or_note(mut m, from, "send")
+    let b = bus_or_note(mut m, to, "send")
+    if a == NOWHERE || b == NOWHERE { return false }
+    if !std.f32.is_finite(level) {
+        note(mut m, not_finite("`send`", "level", level))
+        return false
+    }
+    let f = a.to_u64()
     for s in mut m.buses[f].sends {
-        if s.to == to.at {
+        if s.to == b {
             s.level = level
             return true
         }
     }
-    m.buses[f].sends.push(Send { to: to.at, level, now: 0.0 })
+    m.buses[f].sends.push(Send { to: b, level, now: 0.0 })
     if order_buses(mut m) { return true }
     let _ = m.buses[f].sends.pop() ?? Send { to: 0, level: 0.0, now: 0.0 }
     let _ = order_buses(mut m)
+    note(mut m, "`send` from bus `${m.buses[f].name}` to bus `${m.buses[b.to_u64()].name}` was refused: the sound would run in a circle. Send the other way, or to a bus that does not lead back")
     false
 }
 
 /// Replaces the ducking of `duck.bus` under `duck.under`, or adds it. `by_db: 0` turns it off.
 pub fn Mixer.duck(mut m: Mixer, how: Duck = Duck {}) {
+    if bus_or_note(mut m, how.bus, "duck") == NOWHERE || bus_or_note(mut m, how.under, "duck") == NOWHERE { return }
+    for x in [("by_db", how.by_db), ("above_db", how.above_db), ("attack", how.attack), ("hold", how.hold), ("release", how.release)] {
+        if !std.f32.is_finite(x.1) {
+            note(mut m, not_finite("`duck`", x.0, x.1))
+            return
+        }
+    }
     for d in mut m.ducks {
         if d.how.bus == how.bus && d.how.under == how.under {
             d.how = how
@@ -339,12 +613,21 @@ pub fn Mixer.duck(mut m: Mixer, how: Duck = Duck {}) {
     m.ducks.push(Ducking { how })
 }
 
-/// How loud a bus was in the last 64 frames, as its largest sample.
-pub fn Mixer.level(m: Mixer, b: Bus) -> f32 { m.buses[bus_at(m, b)].level }
+/// How loud a bus was in the last 64 frames, as its largest sample. A bus of another mixer has 0.
+pub fn Mixer.level(m: Mixer, b: Bus) -> f32 {
+    let i = bus_at(m, b)
+    if i == NOWHERE { 0.0 } else { m.buses[i.to_u64()].level }
+}
 
 /// Sets the level nothing may pass. The default is -1 dB, which leaves room for what a converter
 /// draws between two samples.
-pub fn Mixer.set_ceiling(mut m: Mixer, db: f32) { m.limiter.ceiling = std.f32.min(gain_of(db), 1.0) }
+pub fn Mixer.set_ceiling(mut m: Mixer, db: f32) {
+    if !std.f32.is_finite(db) {
+        note(mut m, not_finite("`set_ceiling`", "db", db))
+        return
+    }
+    m.limiter.ceiling = std.f32.min(gain_of(db), 1.0)
+}
 
 /// The gain the limiter applies now. Below about 0.7 the mix is too loud.
 pub fn Mixer.limiter_gain(m: Mixer) -> f32 { m.limiter.gain() }
@@ -410,20 +693,21 @@ priv fn mix_block(mut m: Mixer) {
         if v.live && v.placed && v.stale {
             v.heard = hear(m.listener, v.place)
             v.stale = false
+            v.aimed = false
         }
     }
     if (m.clock / BLOCK) % CHOOSE == 0 || m.slots.len() > m.limit { choose(mut m) }
+
+    if m.streams.len() > m.free_streams.len() { streams_step(mut m) }
 
     let ears = m.output == .Headphones
     for i in 0..m.slots.len() {
         if !m.slots[i].live { continue }
         let path = path_gain(m, m.slots[i].bus)
-        voice_block(mut m.slots[i], m.clips, mut m.streams, m.kernels, m.ear_kernel, mut m.bench, mut m.buses, m.clock, ears, path)
-        if !m.slots[i].live && m.slots[i].source is .Stream(s) {
-            m.streams[s.to_u64()] = Stream { bytes: [], left: [], right: [], ..stream_of_nothing() }
-            m.free_streams.push(s)
-        }
+        voice_block(mut m.slots[i], m.clips, mut m.streams, mut m.bench, mut m.buses, m.clock, ears, path)
+        if !m.slots[i].live { end_voice(mut m, i) }
     }
+    if !m.leaving.is_empty() { sweep_clips(mut m) }
 
     duck_step(mut m)
     let solo = false
@@ -518,7 +802,7 @@ priv fn duck_gain(m: Mixer, bus: u64) -> f32 {
 priv fn duck_step(mut m: Mixer) {
     for k in 0..m.ducks.len() {
         let how = m.ducks[k].how
-        if m.buses[bus_at(m, how.under)].level > gain_of(how.above_db) { m.ducks[k].held = frames_in(how.hold) + BLOCK }
+        if m.buses[how.under.at.to_u64()].level > gain_of(how.above_db) { m.ducks[k].held = frames_in(how.hold) + BLOCK }
         let down = m.ducks[k].held >= BLOCK
         if down { m.ducks[k].held -= BLOCK }
         let want = if down { gain_of(how.by_db) } else { 1.0 }
@@ -553,7 +837,7 @@ priv fn choose(mut m: Mixer) {
         let endless = m.slots[i].looped || m.slots[i].source is .Stream(_)
         if out && !endless {
             // It had its chance. A short fade makes room without a click.
-            let v = Voice { slot: i.to_u32(), gen: m.slots[i].gen }
+            let v = Voice { slot: i.to_u32(), gen: m.slots[i].gen, mark: m.slots[i].mark }
             fade_away(mut m, v, m.clock, 0.004, .Soft)
         } else {
             m.slots[i].culled = out

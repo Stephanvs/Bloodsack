@@ -1,0 +1,202 @@
+namespace vorbis
+
+
+
+/// The largest difference to libvorbis in steps of 16 bits, over every 13th frame, which no block size
+/// divides. ffmpeg starts up to two blocks too early or too late, so the shift that fits best counts.
+priv fn off_by(ours: Audio, samples: [u8]) -> f64 {
+    let ch = ours.channels.len()
+    let theirs = samples.len() / 2 / ch
+    let best: f64 = 1000000.0
+    for s in 0..2401 {
+        let shift = s.to_i64() - 1200
+        let worst: f64 = 0.0
+        let seen: u64 = 0
+        for i in 0..theirs {
+            let k = (i * 13).to_i64() + shift
+            if k < 0 || k >= ours.channels[0].len().to_i64() { continue }
+            seen += 1
+            for c in 0..ch {
+                let x = std.f64.clamp(ours.channels[c][k.to_u64()].to_f64() * 32768.0, -32768.0, 32767.0)
+                worst = std.f64.max(worst, (x - std.bytes.load_i16_le(samples, (i * ch + c) * 2).to_f64()).abs())
+            }
+            if worst > best { break }
+        }
+        if seen * 10 > theirs * 8 { best = std.f64.min(best, worst) }
+    }
+    best
+}
+
+@tag("vorbis")
+test "files of two encoders decode to what libvorbis makes of them, within rounding" {
+    let files: Vec<(str, str, u64, u64)> = [(BELLS, BELLS_SAMPLES, 2, 11466), (TONES, TONES_SAMPLES, 1, 6615), (OTHER, OTHER_SAMPLES, 2, 8820)]
+    for (file, samples, channels, frames) in files {
+        let a = decode(bytes_of(file), MOST)?
+        // The files say how long they are, to the frame.
+        assert a.channels.len() == channels
+        for c in a.channels { assert c.len() == frames }
+        assert count_frames(bytes_of(file)) == .Some(frames)
+        // libvorbis rounds to 16 bits, which is half a step by itself.
+        assert off_by(a, bytes_of(samples)) < 0.51
+    }
+}
+
+@tag("vorbis")
+test "the inverse transform is the sum of cosines that defines it" {
+    for n in [64u64, 128, 2048] {
+        let m = n / 2
+        let w = new_waves(n)
+        let x: Vec<f32> = []
+        for k in 0..m { x.push(((k * 37 + 11) % 101).to_f32() / 50.0 - 1.0) }
+        let y = x.clone()
+        let re = Vec.filled(m / 2, 0.0f32)
+        let im = Vec.filled(m / 2, 0.0f32)
+        dct4(w, mut y[0..m], mut re[0..], mut im[0..])
+        for i in 0..m {
+            if n == 2048 && i % 41 != 0 { continue }
+            let sum: f64 = 0.0
+            for k in 0..m { sum += x[k].to_f64() * std.f64.cos(std.f64.PI / m.to_f64() * (i.to_f64() + 0.5) * (k.to_f64() + 0.5)) }
+            assert (y[i].to_f64() - sum).abs() < 0.0001
+        }
+    }
+}
+
+/// Decodes the first channel with never more than `size` bytes at hand beyond what a step asks for.
+priv fn in_pieces(mut d: Decoder, data: [u8], size: u64) -> Vec<f32> fails { Bad } {
+    let out: Vec<f32> = []
+    let have = std.num.min(d.at() + size, data.len())
+    loop {
+        match d.next(data[d.at()..have], have == data.len())? {
+            .Samples { .. } => { for x in d.channel(0) { out.push(x) } },
+            .Hungry => { have = std.num.min(have + size, data.len()) },
+            .Done => { break },
+        }
+        continue
+    }
+    out
+}
+
+@tag("vorbis")
+test "the pieces a file arrives in do not change its sound, and a rewind plays it again" {
+    let data = bytes_of(BELLS)
+    let whole = decode(data, MOST)?
+    for size in [1u64, 100, 4096] {
+        let d = Decoder.new()
+        assert in_pieces(mut d, data, size)? == whole.channels[0]
+        d.rewind()
+        assert in_pieces(mut d, data, size)? == whole.channels[0]
+    }
+}
+
+@tag("vorbis")
+test "a mark leads back to the same samples" {
+    let data = bytes_of(BELLS)
+    let d = Decoder.new()
+    for _ in 0..5 { let _ = d.next(data[d.at()..], true)? }
+    let m = d.mark()
+    let first = in_pieces(mut d, data, data.len())?
+    d.back_to(m)
+    assert first.len() > 2000 && in_pieces(mut d, data, data.len())? == first
+}
+
+@tag("vorbis")
+test "after the headers a decoder asks for no memory" {
+    let data = bytes_of(BELLS)
+    let d = Decoder.new()
+    let _ = d.next(data[0..], true)?
+    let before = std.perf.heap_allocs()
+    let steps: u64 = 0
+    while (d.next(data[d.at()..], true) ?? Step.Done) is .Samples { .. } { steps += 1 }
+    d.rewind()
+    while (d.next(data[d.at()..], true) ?? Step.Done) is .Samples { .. } { steps += 1 }
+    assert steps > 20 && std.perf.heap_allocs() == before
+}
+
+priv fn why_not(data: [u8]) -> str { match try decode(data, MOST) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+@tag("damage")
+test "a file that was cut off says so, wherever the cut is" {
+    let data = bytes_of(TONES)
+    for i in 1..40 {
+        let cut = data.len() * i / 40
+        assert why_not(data[0..cut]).contains("cut off after $cut bytes")
+    }
+}
+
+@tag("damage")
+test "a changed byte is noticed, with the place" {
+    let data = bytes_of(TONES)
+    for i in 0..60 {
+        let bad = data.clone()
+        let at = 5 + i * (data.len() - 6) / 60
+        bad[at] = bad[at] ^ 0x10
+        let why = why_not(bad)
+        assert why.contains("damaged") || why.contains("cut off") || why.contains("missing")
+    }
+}
+
+@tag("damage")
+test "what is not Ogg Vorbis is named, with what to do" {
+    assert why_not(b"RIFF....WAVE") == "it is not an Ogg file: it does not begin with `OggS`"
+    assert why_not([]) == "it is not an Ogg file: it does not begin with `OggS`"
+    // The first page of an Opus file.
+    let data = bytes_of(TONES)
+    let name = b"OpusHead"
+    for i in 0..8 { data[28 + i] = name[i] }
+    mend(mut data)
+    assert why_not(data).contains("it holds Opus, not Vorbis") && why_not(data).contains("ffmpeg")
+}
+
+/// Gives every page the checksum of what it holds now, so that damage reaches the decoder behind it.
+priv fn mend(mut data: Vec<u8>) {
+    let at: u64 = 0
+    while at < data.len() {
+        let size = page_size(data[at..])
+        if size == 0 || at + size > data.len() { return }
+        for i in 22..26 { data[at + i] = 0 }
+        let crc = crc_of(data[at..(at + size)], 0)
+        for i in 0..4 { data[at + 22 + i] = ((crc >> (8 * i)) & 255).to_u8() }
+        at += size
+    }
+}
+
+@tag("damage")
+test "damage behind a right checksum ends quickly, without a trap and without much memory" (seed: u64) {
+    let files = [bytes_of(BELLS), bytes_of(TONES), bytes_of(OTHER)]
+    let state = seed * 7919 + 17
+    let refused: u64 = 0
+    for round in 0..60 {
+        let data = files[round % 3].clone()
+        // A page header stays as it is, and one to eight bytes behind it change.
+        for _ in 0..(1 + round % 8) {
+            state = (state * 1103515245 + 12345) % 2147483648
+            // Half of the damage goes to the headers, which decide how much memory is asked for.
+            let within = if round % 2 == 0 { std.num.min(data.len(), 4200) } else { data.len() }
+            let at = 28 + state % (within - 28)
+            let page = data[at - 1]
+            if at > 58 && page != 79u8 { data[at] = (state / 65536 % 256).to_u8() }
+        }
+        mend(mut data)
+        let before = std.perf.heap_bytes()
+        let d = Decoder.new()
+        let steps: u64 = 0
+        let made: u64 = 0
+        loop {
+            match try d.next(data[d.at()..], true) {
+                .Ok(.Samples { frames }) => { made += frames },
+                .Ok(_) => { break },
+                .Err(e) => {
+                    refused += 1
+                    assert e.why.len() > 20
+                    break
+                },
+            }
+            steps += 1
+            assert steps < 400
+            continue
+        }
+        assert made < 400 * 4096
+        assert std.perf.heap_bytes() - before < 32000000
+    }
+    assert refused > 10
+}

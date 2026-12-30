@@ -1,0 +1,323 @@
+/// The decoder: Ogg pages in, blocks of samples out.
+namespace vorbis
+
+/// The most frames `decode` makes when asked for `MOST`: 45 minutes at 48000 frames a second.
+pub const MOST: u64 = 129600000
+
+/// A whole file, decoded.
+pub struct Audio {
+    pub rate: u32
+    /// The samples of each channel, from -1 to 1. A loud file goes a little beyond that.
+    pub channels: Vec<Vec<f32>>
+}
+
+/// What `Decoder.next` did.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// It made this many frames. `Decoder.channel` lends them until the next step.
+    Samples { frames: u64 }
+    /// It needs more of the file than it was given.
+    Hungry
+    /// The song is over.
+    Done
+}
+
+/// Bytes that one Ogg page can take at most. A caller that hands over this many always moves on.
+pub const PAGE_MOST: u64 = 65307
+/// The setup header of a real file has a few thousand bytes, and an audio packet fewer.
+priv const PACKET_MOST: u64 = 1048576
+/// Room for a packet that goes on in the next page. Packets of sound have a few hundred bytes to a few thousand.
+priv const CARRY: u64 = 16384
+
+/// Where a decoder is in its file, with everything that the next packet depends on.
+priv struct Flow {
+    /// Bytes of the file taken in.
+    at: u64 = 0
+    /// The number of the page that must come next.
+    page: u32 = 0
+    /// The page being read: its packets, and `PAD` zeros.
+    body: Vec<u8> = []
+    laces: Vec<u8> = []
+    lace: u64 = 0
+    place: u64 = 0
+    /// Frames of the file up to the end of the page, when the page says so.
+    granule: Option<u64> = Option.None
+    last: bool = false
+    /// The start of a packet that goes on in the next page, and `PAD` zeros.
+    carry: Vec<u8> = []
+    carrying: bool = false
+    /// The size of the block before this one, or 0.
+    before: u64 = 0
+    /// The falling half of the block before this one, `long / 2` for each channel.
+    tail: Vec<f32> = []
+    /// Frames made so far, counted before any are cut.
+    made: u64 = 0
+    /// Frames to leave out at the start, and the file's own number for the first one.
+    cut: u64 = 0
+    origin: u64 = 0
+    timed: bool = false
+}
+
+/// Decodes a file one packet at a time, in memory that does not depend on the file's length.
+pub struct Decoder {
+    priv flow: Flow = Flow {}
+    priv serial: u32 = 0
+    priv stage: u64 = 0
+    priv info: Option<Info> = Option.None
+    priv setup: Vec<Setup> = []
+    /// Where the first page with sound begins, and its number.
+    priv sound_at: u64 = 0
+    priv sound_page: u32 = 0
+    /// Room for one block: the spectra or samples of each channel, and the finished frames.
+    priv spectra: Vec<f32> = []
+    priv out: Vec<f32> = []
+    priv out_from: u64 = 0
+    priv out_frames: u64 = 0
+    priv re: Vec<f32> = []
+    priv im: Vec<f32> = []
+    priv heights: Vec<i64> = []
+    priv bent: Vec<bool> = []
+    priv sounds: Vec<bool> = []
+    priv coded: Vec<bool> = []
+    priv classes: Vec<u8> = []
+}
+
+/// A decoder at the start of a file.
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+/// How many bytes of the file it has taken in. The next step wants the file from there on.
+pub fn Decoder.at(d: Decoder) -> u64 { d.flow.at }
+
+/// What the file holds, once the headers have been read.
+pub fn Decoder.info(d: Decoder) -> Option<Info> { if d.setup.is_empty() { .None } else { d.info } }
+
+/// The samples of one channel from the last step.
+pub fn Decoder.channel(d: Decoder, which: u64) -> [f32] {
+    let from = which * d.long() / 2 + d.out_from
+    d.out[from..(from + d.out_frames)]
+}
+
+priv fn Decoder.long(d: Decoder) -> u64 { if d.setup.is_empty() { 0 } else { d.setup[0].info.long } }
+
+/// Goes back to the first sound without reading the headers again.
+pub fn Decoder.rewind(mut d: Decoder) {
+    d.flow.at = d.sound_at
+    d.flow.page = d.sound_page
+    d.flow.body.clear()
+    d.flow.laces.clear()
+    d.flow.lace = 0
+    d.flow.place = 0
+    d.flow.granule = .None
+    d.flow.last = false
+    d.flow.carry.clear()
+    d.flow.carrying = false
+    d.flow.before = 0
+    d.flow.made = 0
+    d.flow.cut = 0
+    d.flow.origin = 0
+    d.flow.timed = false
+    d.out_frames = 0
+}
+
+/// A place in the file to come back to, for a loop that does not begin at the start.
+pub struct Mark { priv flow: Flow }
+
+/// Remembers where the decoder is now.
+pub fn Decoder.mark(d: Decoder) -> Mark {
+    let m = Mark { flow: d.flow.clone() }
+    // Room for any page, so that `mark_to` never asks for memory.
+    m.flow.body = Vec.with_capacity(65025 + 2 * PAD)
+    m.flow.laces = Vec.with_capacity(256)
+    m.flow.carry = Vec.with_capacity(CARRY)
+    copy_flow(mut m.flow, d.flow)
+    m
+}
+
+/// Moves a mark of the same file to where the decoder is now. It asks for no memory.
+pub fn Decoder.mark_to(d: Decoder, mut m: Mark) { copy_flow(mut m.flow, d.flow) }
+
+/// Goes back to a mark of the same file. It asks for no memory.
+pub fn Decoder.back_to(mut d: Decoder, m: Mark) {
+    copy_flow(mut d.flow, m.flow)
+    d.out_frames = 0
+}
+
+priv fn copy_flow(mut to: Flow, f: Flow) {
+    to.at = f.at
+    to.page = f.page
+    refill(mut to.body, f.body)
+    refill(mut to.laces, f.laces)
+    to.lace = f.lace
+    to.place = f.place
+    to.granule = f.granule
+    to.last = f.last
+    refill(mut to.carry, f.carry)
+    to.carrying = f.carrying
+    to.before = f.before
+    for i in 0..f.tail.len() { to.tail[i] = f.tail[i] }
+    to.made = f.made
+    to.cut = f.cut
+    to.origin = f.origin
+    to.timed = f.timed
+}
+
+priv fn refill(mut to: Vec<u8>, from: [u8]) {
+    to.clear()
+    to.push_bytes(from)
+}
+
+/// Decodes the next packet that makes sound. `input` is the file from byte `d.at()` on, as far as it is
+/// there, and `last` says that nothing comes after it. `PAGE_MOST` bytes are always enough.
+///
+/// A damaged file fails at the first damage. What was decoded before it stays good.
+pub fn Decoder.next(mut d: Decoder, input: [u8], last: bool) -> Step fails { Bad } {
+    let from: u64 = 0
+    d.out_frames = 0
+    loop {
+        if d.flow.lace == d.flow.laces.len() {
+            if d.flow.last { return .Done }
+            let took = take_page(mut d, input[from..], last)?
+            if took == 0 { return .Hungry }
+            from += took
+            continue
+        }
+        // One packet, or the part of it that lies in this page.
+        let begin = d.flow.place
+        let end = begin
+        let whole = false
+        while d.flow.lace < d.flow.laces.len() && !whole {
+            let n = d.flow.laces[d.flow.lace].to_u64()
+            end += n
+            whole = n < 255
+            d.flow.lace += 1
+        }
+        d.flow.place = end
+        if d.stage == 1 && d.flow.carrying {
+            // The comments may hold a picture of any size. Nothing here needs them.
+            if whole {
+                d.flow.carrying = false
+                d.stage = 2
+            }
+            continue
+        }
+        if d.flow.carrying || !whole {
+            if !d.flow.carrying { d.flow.carry.clear() }
+            if d.stage == 1 && !is_header(d.flow.body[begin..end], 3) { fail Bad { why: "the second header is not there. Export the file again", at: d.flow.at } }
+            if d.stage != 1 { d.flow.carry.push_bytes(d.flow.body[begin..end]) }
+            if d.flow.carry.len() > PACKET_MOST { fail Bad { why: "a packet has more than $PACKET_MOST bytes, which no encoder writes. The file is damaged", at: d.flow.at } }
+            d.flow.carrying = !whole
+            if !whole { continue }
+        }
+        let made = d.packet(begin, end)?
+        if made > 0 { return .Samples { frames: made } }
+        continue
+    }
+}
+
+/// Handles one whole packet: in `carry` when it has something, else in the page. It answers how many
+/// frames came out.
+priv fn Decoder.packet(mut d: Decoder, begin: u64, end: u64) -> u64 fails { Bad } {
+    let spans = !d.flow.carry.is_empty()
+    let data = if spans { std.mem.replace(mut d.flow.carry, []) } else { std.mem.replace(mut d.flow.body, []) }
+    let a = if spans { 0 } else { begin }
+    let z = if spans { data.len() } else { end }
+    if spans { for _ in 0..PAD { data.push(0) } }
+    let got = try d.packet_in(data, a, z)
+    if spans {
+        data.clear()
+        d.flow.carry = move data
+    } else { d.flow.body = move data }
+    got?
+}
+
+priv fn Decoder.packet_in(mut d: Decoder, data: [u8], begin: u64, end: u64) -> u64 fails { Bad } {
+    if d.stage == 3 { return sound(mut d, data, begin, end) }
+    if d.stage == 0 {
+        if !is_header(data[begin..end], 1) { fail Bad { why: what_else(data[begin..end]), at: 0 } }
+        d.info = .Some(read_info(data, begin, end)?)
+        d.stage = 1
+    } else if d.stage == 1 {
+        if !is_header(data[begin..end], 3) { fail Bad { why: "the second header is not there. Export the file again", at: d.flow.at } }
+        d.stage = 2
+    } else {
+        if !is_header(data[begin..end], 5) { fail Bad { why: "the setup header is not there. Export the file again", at: d.flow.at } }
+        let .Some(info) = d.info else { return 0 }
+        d.setup.push(read_setup(data, begin, end, info)?)
+        d.stage = 3
+        d.sound_at = d.flow.at
+        d.sound_page = d.flow.page
+        make_room(mut d, info)
+    }
+    0
+}
+
+/// Everything a decoder ever needs, so that no step after the headers asks for memory.
+priv fn make_room(mut d: Decoder, info: Info) {
+    let half = info.long / 2
+    d.flow.tail = Vec.filled(info.channels * half, 0.0)
+    d.spectra = Vec.filled(info.channels * half, 0.0)
+    d.out = Vec.filled(info.channels * half, 0.0)
+    d.re = Vec.filled(half / 2, 0.0)
+    d.im = Vec.filled(half / 2, 0.0)
+    d.heights = Vec.filled(info.channels * 65, 0)
+    d.bent = Vec.filled(info.channels * 65, false)
+    d.sounds = Vec.filled(info.channels, false)
+    d.coded = Vec.filled(info.channels, false)
+    let most: u64 = 0
+    for r in d.setup[0].residues { most = std.num.max(most, std.num.min(r.end, half * info.channels) / r.size + 64) }
+    d.classes = Vec.filled(info.channels * most, 0u8)
+    // Room for the largest page, unless a packet is larger still.
+    let body: Vec<u8> = Vec.with_capacity(65025 + 2 * PAD)
+    body.append_copy(d.flow.body)
+    d.flow.body = move body
+    let laces: Vec<u8> = Vec.with_capacity(256)
+    laces.append_copy(d.flow.laces)
+    d.flow.laces = move laces
+    d.flow.carry = Vec.with_capacity(CARRY)
+}
+
+/// Says what an Ogg file holds instead of Vorbis.
+priv fn what_else(p: [u8]) -> str {
+    if std.bytes.starts_with(p, b"OpusHead") { "it holds Opus, not Vorbis. Convert it, for example with `ffmpeg -i in.opus -c:a libvorbis out.ogg`" }
+    else if std.bytes.starts_with(p, b"\x7fFLAC") { "it holds FLAC inside Ogg. Save it as a plain .flac file, or as Vorbis" }
+    else { "the Ogg file does not hold Vorbis. Save the sound as Ogg Vorbis, FLAC or WAV" }
+}
+
+/// Decodes a whole file. It fails when the file is damaged or cut off, and when it has more than
+/// `max_frames` frames.
+pub fn decode(data: [u8], max_frames: u64) -> Audio fails { Bad } {
+    let d = Decoder.new()
+    let channels: Vec<Vec<f32>> = []
+    let made: u64 = 0
+    loop {
+        match d.next(data[d.at()..], true)? {
+            .Samples { frames } => {
+                let .Some(info) = d.info else { break }
+                while channels.len() < info.channels { channels.push([]) }
+                made += frames
+                if made > max_frames { fail Bad { why: "it is longer than the $max_frames frames allowed. Split it, or play it as a stream", at: d.at() } }
+                for c in 0..channels.len() { for x in d.channel(c) { channels[c].push(x) } }
+            },
+            .Hungry | .Done => { break },
+        }
+        continue
+    }
+    let rate = if d.info is .Some(i) { i.rate } else { 0 }
+    if d.info is .Some(i) { while channels.len() < i.channels { channels.push([]) } }
+    Audio { rate, channels }
+}
+
+/// How many frames a whole file has, from its last page alone. `.None` when no page says it.
+pub fn count_frames(data: [u8]) -> Option<u64> {
+    let at = if data.len() < 27 { return .None } else { data.len() - 27 }
+    let least = if data.len() > 2 * PAGE_MOST { data.len() - 2 * PAGE_MOST } else { 0 }
+    loop {
+        if std.bytes.starts_with(data[at..], b"OggS") {
+            let g = std.bytes.load_u64_le(data, at + 6)
+            if g < 1u64 << 62 { return .Some(g) }
+        }
+        if at <= least { return .None }
+        at -= 1
+        continue
+    }
+}

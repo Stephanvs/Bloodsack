@@ -1,14 +1,18 @@
 /// One playing sound, from its samples to the buses.
 namespace sound
 
-/// Names a sound that plays. It goes stale when the sound ends, and never names a later one.
+/// Names a sound that plays. It goes stale when the sound ends, and never names a later one or one of
+/// another mixer. Commands for a voice that has ended do nothing.
 @derive(Copy, Eq, Show)
 pub struct Voice {
     priv slot: u32
     priv gen: u32
+    /// Whose it is: see `mark_with`.
+    priv mark: u32 = 0
 }
 
-/// A stretch that plays again and again, in frames of the clip.
+/// A stretch that plays again and again, in frames of the clip. It works for files too, so a song can have
+/// a beginning that is heard once.
 @derive(Copy, Eq, Show)
 pub struct Loop {
     pub from: u64 = 0
@@ -48,7 +52,12 @@ priv enum Feed { Clip(u32), Stream(u32) }
 /// Everything the mixer knows about one voice.
 priv struct Slot {
     gen: u32 = 0
+    mark: u32 = 0
     live: bool = false
+    /// Its place among the mixer's clips, or `NOWHERE` for a stream of its own.
+    clip: u32 = NOWHERE
+    /// The layers of one song have the same number, and wait for each other. 0 is none.
+    band: u32 = 0
     source: Feed = Feed.Clip(0)
     bus: u32 = 0
     order: u64 = 0
@@ -109,6 +118,9 @@ priv struct Slot {
     delay_r: f32 = 0.0
     shade_l: f32 = 1.0
     shade_r: f32 = 1.0
+    pinna: Pinna = Pinna {}
+    /// Whether the notches know the place the sound has now.
+    aimed: bool = false
     past: [f32; 64] = [0.0; 64]
     shadow: [f32; 4] = [0.0; 4]
 }
@@ -229,8 +241,7 @@ priv const FAINT: f32 = 0.0000158
 /// Runs one voice for one block, which starts at mixer frame `now`. `path` is the gain of the buses
 /// it goes through before the master, for its reverb send.
 priv fn voice_block(
-    mut v: Slot, clips: [Clip], mut streams: Vec<Stream>, kernels: [Kernel], ear_kernel: Kernel,
-    mut w: Bench, mut buses: Vec<BusState>, now: u64, ears: bool, path: f32,
+    mut v: Slot, clips: [Clip], mut streams: Vec<Stream>, mut w: Bench, mut buses: Vec<BusState>, now: u64, ears: bool, path: f32,
 ) {
     if v.start >= now + BLOCK { return }
     let skip = if v.start > now { v.start - now } else { 0 }
@@ -240,13 +251,9 @@ priv fn voice_block(
         .Clip(i) => clips[i.to_u64()].is_stereo()
         .Stream(i) => streams[i.to_u64()].stereo
     }
-    if v.source is .Stream(i) {
-        stream_fill(mut streams[i.to_u64()], v.whole)
-        let margin = (v.rate * v.pitch.to_f64() * 640.0).to_u64() + 400
-        let ready = streams[i.to_u64()].written - std.num.min(v.whole, streams[i.to_u64()].written)
-        let enough = streams[i.to_u64()].ended || ready >= if v.starved { std.num.min(margin * 4, READY) } else { margin }
-        v.starved = !enough
-        if v.fresh && v.starved { return }
+    if v.fresh && v.starved {
+        if v.ending && v.fade.done(now + BLOCK) { v.live = false }
+        return
     }
 
     let switching = v.placed && v.ears != ears
@@ -259,7 +266,11 @@ priv fn voice_block(
     }
     let halted = (v.paused || v.starved) && v.gate == 0.0 && gate == 0.0
     v.gate = gate
-    if halted { return }
+    if halted {
+        // A voice that was stopped while it was silent has nothing to fade.
+        if v.ending && v.fade.done(now + BLOCK) { v.live = false }
+        return
+    }
 
     // Everything the game sets is followed smoothly, except at the very start.
     let h = v.heard
@@ -273,7 +284,10 @@ priv fn voice_block(
     let bend = (step - v.step) / n.to_i64()
     if bend == 0 { v.step = step }
 
-    let level = v.volume.value(now + BLOCK) * v.fade.value(now + BLOCK) * gate
+    // A fade works on every sample, so it starts and ends on its frame. All other changes of level are
+    // straight lines from block to block.
+    let fading = !v.fade.done(now) && v.fade.at < now + BLOCK
+    let level = v.volume.value(now + BLOCK) * gate * if fading { 1.0 } else { v.fade.value(now + BLOCK) }
     let in_ears = v.placed && v.ears
     let sides = if in_ears { [0.70710677f32, 0.70710677, 0.0, 0.0] } else { side_gains(stereo && !v.placed, v.side) }
     let next: [f32; 4] = [0.0; 4]
@@ -296,10 +310,10 @@ priv fn voice_block(
         && std.f32.max(std.f32.max(v.gains[0], v.gains[1]), std.f32.max(v.gains[3], v.wet)) < FAINT
     v.cold = faint
     if !faint {
-        let k = kernel_for(kernels, std.num.max(v.step, step))
-        let half = kernels[k].taps / 2
+        let k = kernel_playing(std.num.max(v.step, step))
+        let half = k.taps / 2
         let first = v.whole.to_i64() - (half - 1).to_i64()
-        let count = std.num.min(span + kernels[k].taps + 2, REACH)
+        let count = std.num.min(span + k.taps + 2, REACH)
         let two = stereo && !v.placed
         match v.source {
             .Clip(i) => {
@@ -316,8 +330,8 @@ priv fn voice_block(
             w.a[i] = 0.0
             w.b[i] = 0.0
         }
-        resample(mut w.a[skip..BLOCK], w.src[0..count], kernels[k], v.frac, v.step, bend)
-        if two { resample(mut w.b[skip..BLOCK], w.more[0..count], kernels[k], v.frac, v.step, bend) }
+        resample(mut w.a[skip..BLOCK], w.src[0..count], k, v.frac, v.step, bend)
+        if two { resample(mut w.b[skip..BLOCK], w.more[0..count], k, v.frac, v.step, bend) }
 
         let bus = v.bus.to_u64()
         let room = Bus.REVERB.at.to_u64()
@@ -327,10 +341,19 @@ priv fn voice_block(
             slide_run(mut v.cut, true, h.high_cut, mut w.a[0..BLOCK], mut w.b[0..0])
         }
         if in_ears {
-            both_ears(mut v, ear_kernel, mut w, v.fresh || warming)
+            both_ears(mut v, EAR_KERNEL, mut w, v.fresh || warming)
+            if fading {
+                fade_block(v.fade, now, mut w.ears[0..BLOCK])
+                fade_block(v.fade, now, mut w.ears[BLOCK..(2 * BLOCK)])
+                fade_block(v.fade, now, mut w.a[0..BLOCK])
+            }
             add_ramped(mut buses[bus].left[0..BLOCK], w.ears[0..BLOCK], v.gains[0], next[0])
             add_ramped(mut buses[bus].right[0..BLOCK], w.ears[BLOCK..(2 * BLOCK)], v.gains[1], next[1])
         } else {
+            if fading {
+                fade_block(v.fade, now, mut w.a[0..BLOCK])
+                if two { fade_block(v.fade, now, mut w.b[0..BLOCK]) }
+            }
             add_ramped(mut buses[bus].left[0..BLOCK], w.a, v.gains[0], next[0])
             add_ramped(mut buses[bus].right[0..BLOCK], w.a, v.gains[1], next[1])
             if two {
@@ -360,10 +383,14 @@ priv fn voice_block(
     if over || (v.ending && v.fade.done(now + BLOCK)) { v.live = false }
 }
 
+/// Multiplies a block that starts at frame `now` by a fade, sample by sample.
+priv fn fade_block(r: Ramp, now: u64, mut xs: [f32]) { for i in 0..xs.len() { xs[i] = xs[i] * r.value(now + i) } }
+
 /// Frames that both ears wait, so the kernel can look on both sides of its place.
 priv const EAR_LEAD: f32 = 8.0
 
-/// Turns the one channel in `w.a` into what the two ears get: each its own delay and its own shadow.
+/// Turns the one channel in `w.a` into what the two ears get. The outer ear's notches come first, because
+/// both ears share them. Then each ear has its own delay and its own shadow.
 /// `snap` starts at the right place instead of gliding there, for a voice that is not heard yet.
 priv fn both_ears(mut v: Slot, k: Kernel, mut w: Bench, snap: bool) {
     let h = v.heard
@@ -379,14 +406,24 @@ priv fn both_ears(mut v: Slot, k: Kernel, mut w: Bench, snap: bool) {
     v.shade_l = ease(shade_l, h.left.shade, share)
     v.shade_r = ease(shade_r, h.right.shade, share)
 
+    // `w.b` is free, because a sound with a place has one channel.
+    if !v.aimed {
+        pinna_aim(mut v.pinna, h)
+        v.aimed = true
+    }
+    for i in 0..BLOCK { w.b[i] = w.a[i] }
+    pinna_run(mut v.pinna, snap, mut w.b[0..BLOCK])
     let line: [f32; 136] = [0.0; 136]
     for i in 0..BLOCK { line[i] = v.past[i] }
-    for i in 0..BLOCK { line[BLOCK + i] = w.a[i] }
+    for i in 0..BLOCK { line[BLOCK + i] = w.b[i] }
     one_ear(mut w.ears[0..BLOCK], line, k, from_l, v.delay_l)
     one_ear(mut w.ears[BLOCK..(2 * BLOCK)], line, k, from_r, v.delay_r)
-    for i in 0..BLOCK { v.past[i] = w.a[i] }
+    for i in 0..BLOCK { v.past[i] = w.b[i] }
 
-    shadows(mut v, mut w.ears, (shade_l, v.shade_l), (shade_r, v.shade_r))
+    let from = v.shadow
+    let l = shadow(mut w.ears[0..BLOCK], shade_l, v.shade_l, (from[0], from[1]))
+    let r = shadow(mut w.ears[BLOCK..(2 * BLOCK)], shade_r, v.shade_r, (from[2], from[3]))
+    v.shadow = [l.0, l.1, r.0, r.1]
 }
 
 /// `ease`, landing when the rest is under a thousandth of a frame.
@@ -400,10 +437,10 @@ priv const SLOW: f32 = 0.12
 /// Reads `line` a little late. The delay moves from `d0` to `d1` frames over the block.
 priv fn one_ear(mut out: [f32], line: [f32], k: Kernel, d0: f32, d1: f32) {
     if (d1 - d0).abs() < SLOW {
-        fixed_delay(mut out, line, k, d0)
+        fixed_delay(mut out, line, d0)
         if d1 != d0 {
             let end: [f32; 64] = [0.0; 64]
-            fixed_delay(mut end, line, k, d1)
+            fixed_delay(mut end, line, d1)
             scale_ramped(mut out, 1.0, 0.0)
             add_ramped(mut out, end, 0.0, 1.0)
         }
@@ -416,38 +453,99 @@ priv fn one_ear(mut out: [f32], line: [f32], k: Kernel, d0: f32, d1: f32) {
     resample(mut out, line[at..136], k, from & (ONE - 1), step, 0)
 }
 
-priv fn fixed_delay(mut out: [f32], line: [f32], k: Kernel, delay: f32) {
+/// Reads a block out of `line` with a delay that stays the same: `resample` at speed 1, for 16 taps and 64
+/// samples, whose lengths the compiler knows.
+priv fn fixed_delay(mut out: [f32], line: [f32], delay: f32) {
+    let k = EAR_KERNEL
     let from = (BLOCK - (k.taps / 2 - 1)).to_i64() * ONE - step_of(delay.to_f64())
-    resample(mut out, line[(from >> 32).to_u64()..136], k, from & (ONE - 1), ONE, 0)
+    let shift = 32 - k.row_bits
+    let part = (from & (ONE - 1)).to_u64()
+    let row = (part >> shift) * 16
+    let mix = std.simd.f32x8.splat((part & ((1u64 << shift) - 1)).to_f32() / (1u64 << shift).to_f32())
+    let w: [f32; 16] = [0.0; 16]
+    for h in 0..2 {
+        let a = std.simd.f32x8.load_slice(TABLE_EAR, row + h * 8)
+        let b = std.simd.f32x8.load_slice(TABLE_EAR, row + 16 + h * 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(mix, b - a, a), mut w, h * 8)
+    }
+    let first = (from >> 32).to_u64()
+    let x = line[first..(first + 80)]
+    if x.len() != 80 { return }
+    // Eight sums side by side keep the processor busy while each one waits for its last addition.
+    let zero = std.simd.f32x8.splat(0.0)
+    let s0 = zero
+    let s1 = zero
+    let s2 = zero
+    let s3 = zero
+    let s4 = zero
+    let s5 = zero
+    let s6 = zero
+    let s7 = zero
+    for t in 0..16 {
+        let g = std.simd.f32x8.splat(w[t])
+        s0 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 0), s0)
+        s1 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 8), s1)
+        s2 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 16), s2)
+        s3 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 24), s3)
+        s4 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 32), s4)
+        s5 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 40), s5)
+        s6 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 48), s6)
+        s7 = std.simd.f32x8.fma(g, std.simd.f32x8.load_slice(x, t + 56), s7)
+    }
+    std.simd.f32x8.store_slice(s0, mut out, 0)
+    std.simd.f32x8.store_slice(s1, mut out, 8)
+    std.simd.f32x8.store_slice(s2, mut out, 16)
+    std.simd.f32x8.store_slice(s3, mut out, 24)
+    std.simd.f32x8.store_slice(s4, mut out, 32)
+    std.simd.f32x8.store_slice(s5, mut out, 40)
+    std.simd.f32x8.store_slice(s6, mut out, 48)
+    std.simd.f32x8.store_slice(s7, mut out, 56)
 }
 
-/// The head's shadow on both ears: low sounds pass, and high ones get the gain `shade`, which moves
-/// over the block. It is one pole and one zero, with the pole at twice the speed of sound over the
-/// head's radius. Both ears share a loop, because each has to wait for its own last sample.
-priv fn shadows(mut v: Slot, mut ears: Vec<f32>, left: (f32, f32), right: (f32, f32)) {
-    let k = RATE_F * HEAD_RADIUS / SOUND_SPEED
-    let down = 1.0 / (1.0 + k)
-    let keep = (k - 1.0) * down
-    let high = k * down
-    let step_l = (left.1 - left.0) / BLOCK_F
-    let step_r = (right.1 - right.0) / BLOCK_F
-    let sl = left.0
-    let sr = right.0
-    let xl = v.shadow[0]
-    let yl = v.shadow[1]
-    let xr = v.shadow[2]
-    let yr = v.shadow[3]
-    for i in 0..BLOCK {
-        sl += step_l
-        sr += step_r
-        let a = ears[i]
-        let b = ears[BLOCK + i]
-        yl = (a + xl) * down + (a - xl) * sl * high + yl * keep
-        yr = (b + xr) * down + (b - xr) * sr * high + yr * keep
-        xl = a
-        xr = b
-        ears[i] = yl
-        ears[BLOCK + i] = yr
+/// What a shadow's pole keeps of the last sample. The pole is at twice the speed of sound over the head's
+/// radius.
+priv const SHADOW: f32 = RATE_F * HEAD_RADIUS / SOUND_SPEED
+priv const SHADOW_KEEPS: f32 = (SHADOW - 1.0) / (SHADOW + 1.0)
+priv const SHADOW_DOWN: f32 = 1.0 / (1.0 + SHADOW)
+
+/// Powers of `SHADOW_KEEPS` behind seven zeros, so that the pole can make eight samples at a time.
+priv fn shadow_powers() -> [f32; 16] {
+    let out: [f32; 16] = [0.0; 16]
+    let p: f32 = 1.0
+    for i in 7..16 {
+        out[i] = p
+        p = p * SHADOW_KEEPS
     }
-    v.shadow = [xl, settle(yl), xr, settle(yr)]
+    out
+}
+priv const SHADOW_POWERS: [f32; 16] = shadow_powers()
+
+/// The head's shadow on one ear: low sounds pass, and high ones get the gain `shade`, which moves over the
+/// block. It is one pole and one zero. `last` holds the last sample that went in and the last that came out.
+priv fn shadow(mut xs: [f32], shade0: f32, shade1: f32, last: (f32, f32)) -> (f32, f32) {
+    let was: [f32; 72] = [0.0; 72]
+    was[0] = last.0
+    for i in 0..BLOCK { was[i + 1] = xs[i] }
+    let down = std.simd.f32x8.splat(SHADOW_DOWN)
+    let high = std.simd.f32x8.splat(SHADOW * SHADOW_DOWN)
+    let slope = (shade1 - shade0) / BLOCK_F
+    let shade = ramp_start(shade0, slope)
+    let more = std.simd.f32x8.splat(slope * 8.0)
+    let y = last.1
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let a = std.simd.f32x8.load_slice(xs, i)
+        let b = std.simd.f32x8.load_slice(was, i)
+        let u = std.simd.f32x8.to_array(std.simd.f32x8.fma((a - b) * shade, high, (a + b) * down))
+        // The pole: each sample is `u` and what is kept of the one before. The old output comes last, so
+        // that the next step waits for it alone.
+        let out = std.simd.f32x8.splat(0.0)
+        for k in 0..8 { out = std.simd.f32x8.fma(std.simd.f32x8.splat(u[k]), std.simd.f32x8.load_slice(SHADOW_POWERS, 7 - k), out) }
+        out = std.simd.f32x8.fma(std.simd.f32x8.splat(y), std.simd.f32x8.load_slice(SHADOW_POWERS, 8), out)
+        std.simd.f32x8.store_slice(out, mut xs, i)
+        y = std.simd.f32x8.lane(out, 7)
+        shade = shade + more
+        i += 8
+    }
+    (was[BLOCK], settle(y))
 }

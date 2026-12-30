@@ -1,29 +1,51 @@
 /// Long sounds that are decoded a piece at a time while they play.
+///
+/// A stream keeps 65536 frames, which are 512 KB for two channels. Each block of 64 frames decodes at
+/// most `PIECES` pieces for all streams together, the one with the least in store first, so no block
+/// takes long. Where the bytes come from does not matter here: a file in memory, or parts that the host
+/// reads from the disk.
 namespace sound
 
-/// Samples a stream keeps in memory: 1.4 seconds at 48 kHz.
+/// Frames a stream keeps: 1.4 seconds at 48 kHz.
 priv const KEEP: u64 = 65536
-/// Samples a stream tries to have ready before they are needed.
+/// Frames a stream tries to have ready before they are needed.
 priv const READY: u64 = 24576
+/// Pieces that all streams together may decode in one block. A piece is at least 512 frames, and a block
+/// uses 64 of each stream, so two are enough for sixteen streams.
+priv const PIECES: u64 = 2
+/// Bytes of a file in parts that one stream holds, and how many it asks for at a time.
+priv const WINDOW: u64 = 262144
+priv const ASK: u64 = 65536
+/// Bytes within which a FLAC frame must end.
+priv const FRAME_MOST: u64 = 196608
 
-/// Where a stream's samples come from.
-@derive(Copy, Eq, Show)
-priv enum Tape { Wav, Flac, Fed }
-
-/// A sound that is decoded while it plays. It holds the file's bytes and about a second of samples.
+/// A sound that is decoded while it plays. `Mixer.play_stream` takes it.
+///
+/// A song that plays more than once, or belongs to a `Song`, is better off as a `File`.
 pub struct Stream {
     pub rate: u32
     pub stereo: bool
     /// Starts again at the end of the file.
     pub looped: bool = false
     priv tape: Tape
-    priv bytes: Vec<u8>
     priv layout: Layout
-    /// The next frame of a WAV file, or the next byte of a FLAC file.
+    priv gain: f32 = 1.0
+    /// The mixer's file it plays, or `NOWHERE` when the bytes are its own.
+    priv file: u32 = NOWHERE
+    /// Its own bytes. They begin at byte `base` of the file, which has `size`.
+    priv bytes: Vec<u8> = []
+    priv base: u64 = 0
+    priv size: u64 = 0
+    priv parts: bool = false
+    /// Rises when it goes to another place of the file, so an answer to an older question is passed over.
+    priv turn: u32 = 0
+    priv asking: bool = false
+    /// It cannot go on before more bytes come.
+    priv dry: bool = false
+    /// The next byte of the file to decode.
     priv next: u64 = 0
-    /// Where the first FLAC frame starts.
-    priv first: u64 = 0
     priv decoder: Vec<flac.Decoder> = []
+    priv ogg: Vec<vorbis.Decoder> = []
     priv pcm: Vec<u8> = []
     priv left: Vec<f32>
     priv right: Vec<f32>
@@ -31,64 +53,110 @@ pub struct Stream {
     priv written: u64 = 0
     /// Nothing more will come.
     priv ended: bool = false
-    /// The file was damaged at some point and stopped there.
-    priv broken: bool = false
+    /// Why it stopped early, or nothing.
+    priv why: str = ""
+    /// The frame of the file that comes next, and how many to pass over before one is kept.
+    priv pos: u64 = 0
+    priv drop: u64 = 0
+    /// The stretch that repeats. `to` is 0 for the end of the file.
+    priv from: u64 = 0
+    priv to: u64 = 0
+    /// The last place at or before `from` where decoding can begin.
+    priv mark_next: u64 = 0
+    priv mark_pos: u64 = 0
+    priv marks: Vec<vorbis.Mark> = []
 }
 
-priv fn stream_of(tape: Tape, l: Layout) -> Stream {
-    Stream {
-        rate: l.rate
-        stereo: l.channels > 1
-        tape
-        bytes: []
-        layout: l
-        left: Vec.filled(KEEP, 0.0)
-        right: if l.channels > 1 { Vec.filled(KEEP, 0.0) } else { [] }
-    }
+/// What a voice is doing.
+@derive(Eq, Show)
+pub enum State {
+    /// It plays, is paused, waits for its first frame, or runs unheard.
+    Playing
+    /// It is silent until more samples or bytes come: `Mixer.feed`, or `Mixer.take_wants` and `supply`.
+    Waiting
+    /// It has played to its end or was stopped.
+    Ended
+    /// It could not play, or stopped early. `why` says what is wrong and what to do.
+    Failed { why: str }
+}
+
+/// Bytes that a stream needs next. Read them from the file that `clip` names, and hand them to
+/// `Mixer.supply`.
+@derive(Copy, Eq, Show)
+pub struct Want {
+    pub clip: ClipId
+    pub voice: Voice
+    /// The first byte, counted from the start of the file.
+    pub from: u64
+    pub count: u64
+    priv turn: u32
 }
 
 /// A stream over the bytes of a WAV file.
 pub fn Stream.wav(move bytes: Vec<u8>) -> Stream fails { BadSound } {
-    let l = wav_layout(bytes)?
-    let s = stream_of(.Wav, l)
-    s.bytes = move bytes
-    s
+    let _ = wav_layout(bytes, bytes.len())?
+    stream_whole(move bytes)?
 }
 
 /// A stream over the bytes of a FLAC file. Blood's `flac` package decodes the frames.
 pub fn Stream.flac(move bytes: Vec<u8>) -> Stream fails { BadSound } {
-    let info = try { flac.probe(bytes)? } catch { _ => fail BadSound { why: "not a FLAC file" } }
-    // The metadata blocks: a flag and a kind in one byte, then the length in three.
-    let at: u64 = 4
-    loop {
-        if at + 4 > bytes.len() { fail BadSound { why: "the FLAC header is cut short" } }
-        let last = bytes[at] >= 128
-        let size = (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
-        at += 4 + size
-        if last { break }
-        continue
-    }
-    if at > bytes.len() { fail BadSound { why: "the FLAC header is cut short" } }
-    let d = try { flac.Decoder.from_stream_header(bytes[0..at])? } catch { _ => fail BadSound { why: "the FLAC header is damaged" } }
-    let s = stream_of(.Flac, pcm_layout(info.format, info.samples_per_channel))
-    s.decoder.push(move d)
-    s.first = at
-    s.next = at
+    if !std.bytes.starts_with(bytes, b"fLaC") { fail BadSound { why: "not a FLAC file: ${begins(bytes)}. `Stream.open` finds the kind of a file by itself" } }
+    stream_whole(move bytes)?
+}
+
+/// A stream over the bytes of an OGG Vorbis file.
+pub fn Stream.ogg(move bytes: Vec<u8>) -> Stream fails { BadSound } {
+    if !std.bytes.starts_with(bytes, b"OggS") { fail BadSound { why: "not an OGG file: ${begins(bytes)}. `Stream.open` finds the kind of a file by itself" } }
+    stream_whole(move bytes)?
+}
+
+/// A stream over the bytes of a WAV, FLAC or OGG Vorbis file. The first bytes tell which it is.
+pub fn Stream.open(move bytes: Vec<u8>) -> Stream fails { BadSound } { stream_whole(move bytes)? }
+
+priv fn stream_whole(move bytes: Vec<u8>) -> Stream fails { BadSound } {
+    let f = open_file(bytes, bytes.len())?
+    let s = stream_from(f)
+    s.ogg = std.mem.replace(mut f.ogg, [])
     s.bytes = move bytes
     s
 }
 
 /// A stream that the game or the host fills with `Mixer.feed`, for speech or for sound from a network.
 pub fn Stream.fed(rate: u32, stereo: bool) -> Stream {
-    stream_of(.Fed, Layout { rate, channels: if stereo { 2 } else { 1 }, width: 4, float: true, from_zero: false, at: 0, frames: 0 })
+    let l = Layout { rate, channels: if stereo { 2 } else { 1 }, width: 4, float: true, from_zero: false, at: 0, frames: 0 }
+    Stream { rate, stereo, tape: .Fed, layout: l, left: Vec.filled(KEEP, 0.0), right: if stereo { Vec.filled(KEEP, 0.0) } else { [] } }
+}
+
+/// A new stream at the start of a file, without the file's bytes and without an OGG decoder.
+priv fn stream_from(f: File) -> Stream {
+    let l = f.layout
+    l.frames = f.frames
+    let s = Stream {
+        rate: f.rate, stereo: f.stereo, tape: f.tape, layout: l, gain: f.gain, size: f.size, next: f.first
+        mark_next: f.first, decoder: f.flac.clone()
+        left: Vec.filled(KEEP, 0.0), right: if f.stereo { Vec.filled(KEEP, 0.0) } else { [] }
+    }
+    // Room for the largest block, so that no later one asks for memory.
+    if f.tape == Tape.Flac { s.pcm = Vec.with_capacity(BLOCK_MOST * l.width * l.channels) }
+    s
 }
 
 /// Seconds of the file, or 0 when the length is not known.
 pub fn Stream.seconds(s: Stream) -> f32 { (s.layout.frames.to_f64() / s.rate.to_f64()).to_f32() }
 
-/// True when the file was damaged and the sound stopped early.
-pub fn Stream.is_broken(s: Stream) -> bool { s.broken }
+/// True when the file was damaged and the sound stopped early. After `play_stream`, ask `Mixer.state`.
+pub fn Stream.is_broken(s: Stream) -> bool { !s.why.is_empty() }
 
+/// Sets the stretch that repeats. Decoding must begin at or before it when it comes back.
+priv fn stream_loop(mut s: Stream, l: Loop) {
+    s.looped = true
+    s.from = l.from
+    s.to = if l.to == s.layout.frames { 0 } else { l.to }
+    if s.tape == Tape.Wav { s.mark_pos = l.from }
+    if s.tape == Tape.Ogg && l.from > 0 { s.marks.push(s.ogg[0].mark()) }
+}
+
+@inline
 priv fn stream_put(mut s: Stream, left: f32, right: f32) {
     let at = s.written & (KEEP - 1)
     s.left[at] = left
@@ -96,32 +164,99 @@ priv fn stream_put(mut s: Stream, left: f32, right: f32) {
     s.written += 1
 }
 
-/// Decodes one piece when fewer than `READY` samples lie after `used`.
-priv fn stream_fill(mut s: Stream, used: u64) {
-    if s.ended || s.written >= used + READY { return }
+/// Takes one decoded frame. True when it was the last one of the stretch that repeats.
+@inline
+priv fn emit(mut s: Stream, left: f32, right: f32) -> bool {
+    s.pos += 1
+    if s.drop > 0 {
+        s.drop -= 1
+        return false
+    }
+    stream_put(mut s, left, right)
+    s.looped && s.pos == s.to
+}
+
+/// Decodes one piece: at least 512 frames, unless the file ends or its bytes are not there yet.
+priv fn stream_piece(mut s: Stream, files: [File]) {
+    if s.ended || s.dry { return }
+    if s.file != NOWHERE && !s.parts {
+        decode_piece(mut s, files[s.file.to_u64()].bytes)
+        return
+    }
+    let own = std.mem.replace(mut s.bytes, [])
+    let turn = s.turn
+    decode_piece(mut s, own)
+    // After a jump back in a file in parts the window begins again at the new place.
+    if s.turn != turn { own.clear() }
+    s.bytes = move own
+}
+
+priv fn decode_piece(mut s: Stream, data: [u8]) {
     match s.tape {
         .Fed => ()
-        .Wav => {
-            let l = s.layout
-            let stride = l.width * l.channels
-            let n = std.num.min(l.frames - s.next, 512)
-            for i in s.next..(s.next + n) {
-                let at = l.at + i * stride
-                let x = sample_at(s.bytes, at, l)
-                let y = if s.stereo { sample_at(s.bytes, at + l.width, l) } else { 0.0 }
-                stream_put(mut s, x, y)
-            }
-            s.next += n
-            if s.next == l.frames { if s.looped && l.frames > 0 { s.next = 0 } else { s.ended = true } }
+        .Wav => wav_piece(mut s, data)
+        .Flac => flac_piece(mut s, data)
+        .Ogg => ogg_piece(mut s, data)
+    }
+}
+
+/// Stops early. What was decoded so far still plays.
+@cold
+priv fn stream_fail(mut s: Stream, why: str) {
+    s.why = why.clone()
+    s.ended = true
+}
+
+priv fn cut_off(mut s: Stream) {
+    stream_fail(mut s, "the file is cut off after ${s.size} bytes, ${s.pos.to_f64() / s.rate.to_f64()} seconds into the sound. Copy or export it again")
+}
+
+/// The file has no more frames, or the stretch that repeats has none.
+priv fn at_end(mut s: Stream) { if s.looped && s.pos > s.from { jump_back(mut s) } else { s.ended = true } }
+
+/// Goes back to where the loop begins.
+priv fn jump_back(mut s: Stream) {
+    s.next = s.mark_next
+    s.pos = s.mark_pos
+    s.drop = s.from - s.mark_pos
+    match s.tape {
+        .Ogg => {
+            if s.marks.is_empty() { s.ogg[0].rewind() } else { s.ogg[0].back_to(s.marks[0]) }
+            s.next = s.ogg[0].at()
         }
-        .Flac => {
-            if s.next >= s.bytes.len() {
-                if s.looped && s.written > 0 { s.next = s.first } else { s.ended = true }
-                return
-            }
-            flac_piece(mut s)
+        .Wav => { s.next = s.layout.at + s.pos * s.layout.width * s.layout.channels }
+        _ => ()
+    }
+    if s.parts {
+        s.base = s.next
+        s.turn += 1
+        s.asking = false
+        s.dry = true
+    }
+}
+
+priv fn wav_piece(mut s: Stream, data: [u8]) {
+    let l = s.layout
+    let stride = l.width * l.channels
+    let left = l.frames - std.num.min(s.pos, l.frames)
+    let at = l.at + s.pos * stride - s.base
+    let there = if at < data.len() { (data.len() - at) / stride } else { 0 }
+    let n = std.num.min(std.num.min(left, there), 1024)
+    if n == 0 && left > 0 {
+        if s.base + data.len() >= s.size { cut_off(mut s) } else { s.dry = true }
+        return
+    }
+    for i in 0..n {
+        let from = at + i * stride
+        let x = sample_at(data, from, l)
+        let y = if s.stereo { sample_at(data, from + l.width, l) } else { 0.0 }
+        if emit(mut s, x, y) {
+            jump_back(mut s)
+            return
         }
     }
+    s.next += n * stride
+    if s.pos >= l.frames { at_end(mut s) }
 }
 
 /// The check byte at the end of a FLAC frame header (RFC 9639, section 9.1.8).
@@ -150,30 +285,211 @@ priv fn frame_starts(data: [u8], at: u64) -> bool {
 
 /// Decodes the next FLAC frame. A frame does not say how long it is, so its end is where the next
 /// one starts. Sound data can look like a start by chance. The frame's checksum then fails, and the
-/// search goes on.
-priv fn flac_piece(mut s: Stream) {
-    let end = s.next + 2
+/// search goes on, but not for long: a damaged file must not hold up the mixer.
+priv fn flac_piece(mut s: Stream, data: [u8]) {
+    if s.next >= s.size {
+        if s.pos < s.layout.frames && !(s.looped && s.to > 0) { cut_off(mut s) } else { at_end(mut s) }
+        return
+    }
+    if s.looped && s.pos <= s.from {
+        s.mark_next = s.next
+        s.mark_pos = s.pos
+    }
+    let at = s.next - s.base
+    let limit = std.num.min(data.len(), at + FRAME_MOST)
+    let end = at + 2
+    let tries: u64 = 0
     loop {
-        while end < s.bytes.len() && !frame_starts(s.bytes, end) { end += 1 }
-        let got = try s.decoder[0].decode_frame_into(s.bytes[s.next..end], mut s.pcm)
+        while end < limit && !frame_starts(data, end) { end += 1 }
+        let last = end >= limit && s.base + limit >= s.size
+        if end >= limit && !last {
+            if limit < at + FRAME_MOST {
+                s.dry = true
+                return
+            }
+            break
+        }
+        end = std.num.min(end, limit)
+        let got = try s.decoder[0].decode_frame_into(data[at..end], mut s.pcm)
         if got is .Ok(info) {
-            let gain = depth_gain(flac.Format { sample_rate: s.rate, channels: s.layout.channels.to_u8(), bits_per_sample: s.decoder[0].info().format.bits_per_sample })
             let l = s.layout
             let stride = l.width * l.channels
+            s.next = s.base + end
             for i in 0..info.samples_per_channel {
-                let x = sample_at(s.pcm, i * stride, l) * gain
-                let y = if s.stereo { sample_at(s.pcm, i * stride + l.width, l) * gain } else { 0.0 }
-                stream_put(mut s, x, y)
+                let x = sample_at(s.pcm, i * stride, l) * s.gain
+                let y = if s.stereo { sample_at(s.pcm, i * stride + l.width, l) * s.gain } else { 0.0 }
+                if emit(mut s, x, y) {
+                    jump_back(mut s)
+                    return
+                }
             }
-            s.next = end
-            break
+            return
         }
-        if end >= s.bytes.len() {
-            s.broken = true
-            s.ended = true
-            break
-        }
+        tries += 1
+        if last || tries >= 4 { break }
         end += 1
         continue
     }
+    stream_fail(mut s, "the FLAC file is damaged or cut off near byte ${s.next}, ${s.pos.to_f64() / s.rate.to_f64()} seconds into the sound. Copy or export it again")
+}
+
+/// Decodes OGG packets until there are 512 frames. Packets hold 64 to 4096 of them.
+priv fn ogg_piece(mut s: Stream, data: [u8]) {
+    let start = s.written
+    for _ in 0..8 {
+        if s.written - start >= 512 { return }
+        if s.looped && !s.marks.is_empty() && s.pos <= s.from && s.pos + 8192 > s.from {
+            s.ogg[0].mark_to(mut s.marks[0])
+            s.mark_pos = s.pos
+        }
+        let at = std.num.min(s.ogg[0].at() - s.base, data.len())
+        match try s.ogg[0].next(data[at..], s.base + data.len() >= s.size) {
+            .Ok(.Samples { frames }) => {
+                s.next = s.ogg[0].at()
+                for i in 0..frames {
+                    let x = finite(s.ogg[0].channel(0)[i])
+                    let y = if s.stereo { finite(s.ogg[0].channel(1)[i]) } else { 0.0 }
+                    if emit(mut s, x, y) {
+                        jump_back(mut s)
+                        return
+                    }
+                }
+            },
+            .Ok(.Hungry) => {
+                s.next = s.ogg[0].at()
+                s.dry = true
+                return
+            },
+            .Ok(.Done) => {
+                at_end(mut s)
+                return
+            },
+            .Err(e) => {
+                stream_fail(mut s, "the OGG file stops ${s.pos.to_f64() / s.rate.to_f64()} seconds into the sound: ${e.why}")
+                return
+            },
+        }
+    }
+}
+
+/// Source frames a voice must have before it, so that the next blocks have all they look at.
+priv fn margin_of(v: Slot) -> u64 { std.num.min((v.rate * within(v.pitch, 0.001, 64.0).to_f64() * 640.0).to_u64() + 400, READY) }
+
+/// Frames a stream has ready for its voice.
+@inline
+priv fn ahead_of(v: Slot, s: Stream) -> u64 { s.written - std.num.min(v.whole, s.written) }
+
+/// Decodes for this block, and decides which streams have run dry. The layers of a song wait for each
+/// other, so they stay together.
+priv fn streams_step(mut m: Mixer) {
+    for _ in 0..PIECES {
+        let least = READY
+        let who: Option<u64> = .None
+        for v in m.slots {
+            if !v.live { continue }
+            let .Stream(i) = v.source else { continue }
+            let s = m.streams[i.to_u64()]
+            if s.ended || s.dry || s.tape == Tape.Fed { continue }
+            let ahead = ahead_of(v, s)
+            if ahead < least {
+                least = ahead
+                who = .Some(i.to_u64())
+            }
+        }
+        let .Some(i) = who else { break }
+        stream_piece(mut m.streams[i], m.files)
+        if !m.streams[i].why.is_empty() { note_failure(mut m, i) }
+    }
+    let hold: u32 = 0
+    for v in mut m.slots {
+        if !v.live || v.start >= m.clock + BLOCK { continue }
+        let .Stream(i) = v.source else { continue }
+        let s = m.streams[i.to_u64()]
+        let margin = margin_of(v)
+        // Once dry, it waits for a little more than it needs, so that it does not stutter.
+        let need = if v.starved { std.num.min(margin * 4, READY) } else { margin }
+        v.starved = !s.ended && ahead_of(v, s) < need
+        if v.starved && v.band != 0 { hold = v.band }
+    }
+    if hold == 0 { return }
+    for v in mut m.slots { if v.live && v.band == hold { v.starved = true } }
+}
+
+@cold
+priv fn note_failure(mut m: Mixer, stream: u64) {
+    let why = m.streams[stream].why.clone()
+    let file = m.streams[stream].file
+    let who = if file == NOWHERE { "a stream" } else { "the file of clip ${m.files[file.to_u64()].clip.at}" }
+    note(mut m, "$who stopped early: $why")
+}
+
+/// What a voice is doing. A voice that is over keeps its answer, so a game can ask late why a song
+/// stopped.
+pub fn Mixer.state(m: Mixer, v: Voice) -> State {
+    if v.slot == NOWHERE { return .Failed { why: "it was never started, and `Mixer.problems` says why" } }
+    if m.playing(v) {
+        let at = v.slot.to_u64()
+        let .Stream(i) = m.slots[at].source else { return .Playing }
+        let s = m.streams[i.to_u64()]
+        if !s.why.is_empty() { return .Failed { why: s.why.clone() } }
+        let waits = !s.ended && (m.slots[at].starved || ahead_of(m.slots[at], s) < margin_of(m.slots[at]))
+        return if waits { .Waiting } else { .Playing }
+    }
+    for f in m.failed { if f.voice == v { return .Failed { why: f.why.clone() } } }
+    if is_foreign(m, v) { return .Failed { why: "it was started by another mixer. Ask the mixer that played it" } }
+    .Ended
+}
+
+/// The bytes that streams of files in parts need next. Ask once a frame, outside the game, read each from
+/// its file, and hand it back:
+///
+/// `for w in mixer.take_wants() { mixer.supply(w, read(path_of(w.clip), w.from, w.count)) }`
+///
+/// Each want is listed once. A stream has half a second in store, so the answer may take a few frames.
+pub fn Mixer.take_wants(mut m: Mixer) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for at in 0..m.slots.len() {
+        if !m.slots[at].live { continue }
+        let .Stream(i) = m.slots[at].source else { continue }
+        let s = i.to_u64()
+        if !m.streams[s].parts || m.streams[s].ended || m.streams[s].asking { continue }
+        let have = m.streams[s].base + m.streams[s].bytes.len()
+        let held = have - std.num.min(m.streams[s].next, have)
+        if have >= m.streams[s].size || held + ASK > WINDOW { continue }
+        m.streams[s].asking = true
+        let voice = Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }
+        let clip = m.files[m.streams[s].file.to_u64()].clip
+        out.push(Want { clip, voice, from: have, count: std.num.min(ASK, m.streams[s].size - have), turn: m.streams[s].turn })
+    }
+    out
+}
+
+/// Answers a want with the bytes of the file. Fewer bytes than were asked for mean that the file ends
+/// there. An answer for a voice that is over is passed over.
+pub fn Mixer.supply(mut m: Mixer, w: Want, bytes: [u8]) {
+    if !may(mut m, w.voice, "supply") { return }
+    let .Stream(i) = m.slots[w.voice.slot.to_u64()].source else { return }
+    let s = i.to_u64()
+    if m.streams[s].turn != w.turn || !m.streams[s].asking { return }
+    let n = std.num.min(bytes.len(), w.count)
+    m.streams[s].asking = false
+    m.streams[s].dry = false
+    let used = std.num.min(m.streams[s].next - m.streams[s].base, m.streams[s].bytes.len())
+    let rest = m.streams[s].bytes.len() - used
+    std.Vec.copy_within(mut m.streams[s].bytes, 0, used, rest)
+    m.streams[s].bytes.truncate(rest)
+    m.streams[s].base += used
+    m.streams[s].bytes.push_bytes(bytes[0..n])
+    if n < w.count { m.streams[s].size = m.streams[s].base + m.streams[s].bytes.len() }
+}
+
+/// Says that a want cannot be answered, for example because the file is gone. The voice plays what it has
+/// and ends as `State.Failed`.
+pub fn Mixer.supply_failed(mut m: Mixer, w: Want, why: str) {
+    if !may(mut m, w.voice, "supply_failed") { return }
+    let .Stream(i) = m.slots[w.voice.slot.to_u64()].source else { return }
+    let s = i.to_u64()
+    if m.streams[s].turn != w.turn || m.streams[s].ended { return }
+    stream_fail(mut m.streams[s], "byte ${w.from} of the file could not be read: $why")
+    note_failure(mut m, s)
 }

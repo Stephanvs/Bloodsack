@@ -1,0 +1,122 @@
+/// Sound files that stay as they are and are decoded while they play.
+namespace sound
+
+/// The kinds of file, and `Fed` for samples that the game hands over itself.
+@derive(Copy, Eq, Show)
+priv enum Tape { Wav, Flac, Ogg, Fed }
+
+/// Frames in the longest FLAC block a stream takes. Encoders write 4096.
+priv const BLOCK_MOST: u64 = 16384
+
+/// A WAV, FLAC or OGG Vorbis file that a mixer plays without decoding it first. Half an hour of music
+/// would fill 700 MB as samples.
+///
+/// `let theme = mixer.add_file(sound.File.whole(bytes)?)`
+///
+/// The answer is a `ClipId` like any other: `play` it, or put it into a `Stem` of a song.
+pub struct File {
+    pub rate: u32
+    pub stereo: bool
+    /// Frames in the whole file, or 0 when it does not say. `When.End` of a song needs it, so set it when
+    /// you know it.
+    pub frames: u64
+    priv tape: Tape
+    priv layout: Layout
+    priv gain: f32 = 1.0
+    /// The first byte of sound, and how many bytes the whole file has.
+    priv first: u64
+    priv size: u64
+    /// The whole file, or its beginning when the rest comes later.
+    priv bytes: Vec<u8> = []
+    priv parts: bool = false
+    priv flac: Vec<flac.Decoder> = []
+    priv ogg: Vec<vorbis.Decoder> = []
+    /// The name it has in its mixer.
+    priv clip: ClipId = ClipId { at: NOWHERE }
+}
+
+/// A file that is in memory as a whole.
+pub fn File.whole(move bytes: Vec<u8>) -> File fails { BadSound } {
+    let f = open_file(bytes, bytes.len())?
+    f.bytes = move bytes
+    f
+}
+
+/// A file of which only the beginning is here, for songs that stay on the disk. `head` is its first part,
+/// 65536 bytes or more, and `size` is the length of the whole file in bytes. While it plays, the mixer
+/// asks for the rest with `Mixer.take_wants`.
+pub fn File.parts(head: [u8], size: u64) -> File fails { BadSound } {
+    if size < head.len() { fail BadSound { why: "the file was said to have $size bytes, and ${head.len()} of them are here. Give the size of the whole file" } }
+    let f = open_file(head, size)?
+    if f.tape == Tape.Ogg && f.frames == 0 && size == head.len() { f.frames = vorbis.count_frames(head) ?? 0 }
+    f.bytes = head.to_vec()
+    f.parts = size > head.len()
+    f
+}
+
+/// Seconds of the file, or 0 when the length is not known.
+pub fn File.seconds(f: File) -> f32 { (f.frames.to_f64() / f.rate.to_f64()).to_f32() }
+
+priv fn open_file(data: [u8], size: u64) -> File fails { BadSound } {
+    if std.bytes.starts_with(data, b"RIFF") { return open_wav(data, size)? }
+    if std.bytes.starts_with(data, b"fLaC") { return open_flac(data, size)? }
+    if std.bytes.starts_with(data, b"OggS") { return open_ogg(data, size)? }
+    fail BadSound { why: "not a sound file: ${begins(data)}. Save it as WAV, FLAC or OGG Vorbis" }
+}
+
+/// How a file begins, for a message about what it is not.
+@cold
+priv fn begins(data: [u8]) -> str {
+    if data.len() < 12 { return "it has only ${data.len()} bytes" }
+    if std.bytes.starts_with(data, b"ID3") || (data[0] == 255 && data[1] >= 224) { return "it is an MP3 file, which is not supported" }
+    if std.bytes.starts_with(data, b"RIFF") { return "it is a WAV file" }
+    if std.bytes.starts_with(data, b"fLaC") { return "it is a FLAC file" }
+    if std.bytes.starts_with(data, b"OggS") { return "it is an Ogg file" }
+    "it begins with the bytes ${data[0]}, ${data[1]}, ${data[2]} and ${data[3]}"
+}
+
+priv fn open_wav(data: [u8], size: u64) -> File fails { BadSound } {
+    let l = wav_layout(data, size)?
+    File { rate: l.rate, stereo: l.channels > 1, frames: l.frames, tape: .Wav, layout: l, first: l.at, size }
+}
+
+priv fn open_flac(data: [u8], size: u64) -> File fails { BadSound } {
+    // The metadata blocks: a flag and a kind in one byte, then the length in three.
+    let at: u64 = 4
+    loop {
+        if at + 4 > data.len() { fail short_head("FLAC", data, size) }
+        let last = data[at] >= 128
+        let long = (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+        at += 4 + long
+        if last { break }
+        continue
+    }
+    if at > data.len() || data.len() < 42 { fail short_head("FLAC", data, size) }
+    let d = try { flac.Decoder.from_stream_header(data[0..at])? } catch { _ => fail BadSound { why: "the FLAC header is damaged. Copy or export the file again" } }
+    let info = d.info()
+    let block = (data[10].to_u64() << 8) | data[11].to_u64()
+    if block > BLOCK_MOST { fail BadSound { why: "the FLAC file has blocks of $block frames, and a stream takes at most $BLOCK_MOST. Encode it again with `flac -b 4096`" } }
+    let l = pcm_layout(info.format, info.samples_per_channel)
+    if l.rate == 0 { fail BadSound { why: "the FLAC file has a rate of 0. Export it again" } }
+    File { rate: l.rate, stereo: l.channels > 1, frames: l.frames, tape: .Flac, layout: l, gain: depth_gain(info.format), first: at, size, flac: [d] }
+}
+
+priv fn open_ogg(data: [u8], size: u64) -> File fails { BadSound } {
+    let d = vorbis.Decoder.new()
+    let step = try { d.next(data, data.len() == size)? } catch { vorbis.Bad { why, .. } => fail BadSound { why: "the OGG file cannot be used: $why" } }
+    let .Some(info) = d.info() else {
+        if step == vorbis.Step.Hungry { fail short_head("OGG", data, size) }
+        fail BadSound { why: "the OGG file has no sound. Export it again" }
+    }
+    // The first packet was only read to see that it can be.
+    d.rewind()
+    let l = Layout { rate: info.rate, channels: info.channels, width: 4, float: true, from_zero: false, at: 0, frames: 0 }
+    let frames = if data.len() == size { vorbis.count_frames(data) ?? 0 } else { 0 }
+    File { rate: info.rate, stereo: info.channels > 1, frames, tape: .Ogg, layout: l, first: d.at(), size, ogg: [d] }
+}
+
+@cold
+priv fn short_head(kind: str, data: [u8], size: u64) -> BadSound {
+    if data.len() < size { BadSound { why: "the ${data.len()} bytes given do not reach the end of the $kind header. Give a longer beginning of the file" } }
+    else { BadSound { why: "the $kind file is cut off after ${data.len()} bytes, inside its header. Copy or export it again" } }
+}

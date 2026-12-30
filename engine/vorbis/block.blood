@@ -1,0 +1,315 @@
+/// Turning one packet into samples (sections 4.3, 7.2 and 8.6 of the specification).
+namespace vorbis
+
+/// Decodes one packet of sound and answers how many frames came out. The first block of a song only
+/// prepares the next one.
+priv fn sound(mut d: Decoder, data: [u8], begin: u64, end: u64) -> u64 {
+    // A packet that is not sound is to be ignored.
+    let size = block_size(d, data, begin, end)
+    if size == 0 { return 0 }
+    let info = d.setup[0].info
+    let channels = info.channels
+    let half = size / 2
+    let stride = info.long / 2
+
+    let b = Bits { at: begin * 8 + 1, end: end * 8 }
+    let mode = d.setup[0].modes[take(mut b, data, d.setup[0].mode_bits)]
+    let long_before = !mode.long || flag(mut b, data)
+    let long_after = !mode.long || flag(mut b, data)
+    let map = mode.mapping
+
+    for c in 0..channels {
+        let floor = d.setup[0].mappings[map].floor[d.setup[0].mappings[map].mux[c]]
+        d.sounds[c] = read_heights(d.setup[0].floors[floor], d.setup[0].books, mut b, data, mut d.heights[(c * 65)..(c * 65 + 65)], mut d.bent[(c * 65)..(c * 65 + 65)])
+        d.coded[c] = d.sounds[c]
+    }
+    let pairs = d.setup[0].mappings[map].magnitude.len()
+    for i in 0..pairs {
+        let m = d.setup[0].mappings[map].magnitude[i]
+        let a = d.setup[0].mappings[map].angle[i]
+        if d.sounds[m] || d.sounds[a] {
+            d.coded[m] = true
+            d.coded[a] = true
+        }
+    }
+    for c in 0..channels { std.slice.fill(mut d.spectra[(c * stride)..(c * stride + half)], 0.0f32) }
+    for g in 0..d.setup[0].mappings[map].residue.len() {
+        let who: [u64; 8] = [0; 8]
+        let count: u64 = 0
+        for c in 0..channels {
+            if d.setup[0].mappings[map].mux[c] == g {
+                who[count] = c
+                count += 1
+            }
+        }
+        let r = d.setup[0].mappings[map].residue[g]
+        read_details(d.setup[0].residues[r], d.setup[0].books, mut b, data, who[0..count], d.coded, mut d.spectra, stride, half, mut d.classes)
+    }
+    for k in 0..pairs {
+        let i = pairs - 1 - k
+        uncouple(mut d.spectra, d.setup[0].mappings[map].magnitude[i] * stride, d.setup[0].mappings[map].angle[i] * stride, half)
+    }
+
+    let before = d.flow.before
+    let frames = if before > 0 { before / 4 + size / 4 } else { 0 }
+    for c in 0..channels {
+        let at = c * stride
+        if d.sounds[c] {
+            let floor = d.setup[0].mappings[map].floor[d.setup[0].mappings[map].mux[c]]
+            shape(d.setup[0].floors[floor], d.heights[(c * 65)..(c * 65 + 65)], d.bent[(c * 65)..(c * 65 + 65)], mut d.spectra[at..(at + half)])
+            if mode.long { dct4(d.setup[0].long, mut d.spectra[at..(at + half)], mut d.re[0..], mut d.im[0..]) }
+            else { dct4(d.setup[0].short, mut d.spectra[at..(at + half)], mut d.re[0..], mut d.im[0..]) }
+        } else { std.slice.fill(mut d.spectra[at..(at + half)], 0.0f32) }
+        let near = if mode.long && long_before { d.setup[0].long.slope.view_of() } else { d.setup[0].short.slope.view_of() }
+        if frames > 0 { join(mut d.out[at..(at + frames)], d.flow.tail[at..(at + stride)], d.spectra[at..(at + half)], near, before) }
+        let after = if mode.long && long_after { d.setup[0].long.slope.view_of() } else { d.setup[0].short.slope.view_of() }
+        keep_tail(mut d.flow.tail[at..(at + half)], d.spectra[at..(at + half)], after)
+    }
+    d.flow.before = size
+
+    // The first and the last page may say that some of these frames are not part of the song.
+    let made = d.flow.made
+    d.flow.made += frames
+    let from = std.num.min(d.flow.cut - std.num.min(made, d.flow.cut), frames)
+    let to = frames
+    if d.flow.last && d.flow.granule is .Some(g) {
+        let total = g + d.flow.cut - std.num.min(d.flow.origin, g + d.flow.cut)
+        to = std.num.min(total - std.num.min(made, total), frames)
+    }
+    d.out_from = from
+    d.out_frames = to - std.num.min(from, to)
+    d.out_frames
+}
+
+/// The heights of a floor's points, and which of them bend the curve (section 7.2.3 and step 1 of
+/// 7.2.4). False when the channel is silent in this block.
+priv fn read_heights(f: Floor, books: [Book], mut b: Bits, data: [u8], mut y: [i64], mut bent: [bool]) -> bool {
+    if !flag(mut b, data) { return false }
+    let range: i64 = match f.multiplier { 1 => 256, 2 => 128, 3 => 86, _ => 64 }
+    let bits = ilog(range.to_u64() - 1)
+    y[0] = take(mut b, data, bits).to_i64()
+    y[1] = take(mut b, data, bits).to_i64()
+    let at: u64 = 2
+    for class in f.classes {
+        let sub = f.bits[class]
+        let which: u64 = 0
+        if sub > 0 { which = read_code(books[f.master[class]], mut b, data) }
+        if b.over { return false }
+        for _ in 0..f.dims[class] {
+            let book = f.books[class * 8 + (which & ((1u64 << sub) - 1))]
+            which = which >> sub
+            y[at] = if book > 0 { read_code(books[book - 1], mut b, data).to_i64() } else { 0 }
+            at += 1
+        }
+    }
+    if b.over { return false }
+    bent[0] = true
+    bent[1] = true
+    for i in 2..at {
+        let lo = f.low[i]
+        let hi = f.high[i]
+        let guess = height_between(f.xs[lo].to_i64(), y[lo], f.xs[hi].to_i64(), y[hi], f.xs[i].to_i64())
+        let val = y[i]
+        bent[i] = val != 0
+        if val == 0 {
+            y[i] = guess
+            continue
+        }
+        bent[lo] = true
+        bent[hi] = true
+        let above = range - guess
+        let below = guess
+        let room = 2 * std.num.min(above, below)
+        let to = if val >= room { if above > below { val - below + guess } else { guess - val + above - 1 } }
+            else if val & 1 == 1 { guess - (val + 1) / 2 }
+            else { guess + val / 2 }
+        y[i] = std.num.clamp(to, 0, range - 1)
+    }
+    true
+}
+
+/// The height at `x` of a line between two points (section 9.2.6).
+@inline
+priv fn height_between(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
+    let rise = y1 - y0
+    let off = rise.abs() * (x - x0) / (x1 - x0)
+    if rise < 0 { y0 - off } else { y0 + off }
+}
+
+/// Multiplies a spectrum by the curve through a floor's points (step 2 of section 7.2.4).
+priv fn shape(f: Floor, y: [i64], bent: [bool], mut x: [f32]) {
+    let step = f.multiplier.to_i64()
+    let lx: u64 = 0
+    let ly = y[0] * step
+    for k in 1..f.order.len() {
+        let i = f.order[k]
+        if !bent[i] { continue }
+        let hx = f.xs[i]
+        let hy = y[i] * step
+        line(mut x, lx, ly, hx, hy)
+        lx = hx
+        ly = hy
+    }
+    let rest = HEIGHT[std.num.clamp(ly, 0, 255).to_u64()]
+    for i in lx..x.len() { x[i] = x[i] * rest }
+}
+
+/// Multiplies `x0` up to `x1` by a line of heights, drawn with whole numbers (section 9.2.7).
+priv fn line(mut x: [f32], x0: u64, y0: i64, x1: u64, y1: i64) {
+    let wide = (x1 - x0).to_i64()
+    let rise = y1 - y0
+    let base = rise / wide
+    let extra = rise.abs() - base.abs() * wide
+    let turn: i64 = if rise < 0 { -1 } else { 1 }
+    let err: i64 = 0
+    let y = y0
+    for i in x0..std.num.min(x1, x.len()) {
+        x[i] = x[i] * HEIGHT[std.num.clamp(y, 0, 255).to_u64()]
+        err += extra
+        y += base
+        if err >= wide {
+            err -= wide
+            y += turn
+        }
+    }
+}
+
+/// Reads the details of the spectra of one group of channels (section 8.6.2).
+priv fn read_details(
+    r: Residue, books: [Book], mut b: Bits, data: [u8], who: [u64], coded: [bool],
+    mut out: Vec<f32>, stride: u64, half: u64, mut classes: Vec<u8>,
+) {
+    if who.is_empty() { return }
+    let mixed = r.kind == 2
+    let any = false
+    for c in who { if coded[c] { any = true } }
+    if !any { return }
+    let actual = if mixed { half * who.len() } else { half }
+    let begin = std.num.min(r.begin, actual)
+    let parts = (std.num.min(r.end, actual) - begin) / r.size
+    let vectors = if mixed { 1u64 } else { who.len() }
+    let words = books[r.class_book].dims
+    for pass in 0..8 {
+        let part: u64 = 0
+        while part < parts {
+            if pass == 0 {
+                for j in 0..vectors {
+                    if !mixed && !coded[who[j]] { continue }
+                    let word = read_code(books[r.class_book], mut b, data)
+                    if word == NO_ENTRY { return }
+                    for k in 0..words {
+                        let i = words - 1 - k
+                        if part + i < parts { classes[j * parts + part + i] = (word % r.classes).to_u8() }
+                        word = word / r.classes
+                    }
+                }
+            }
+            let until = std.num.min(part + words, parts)
+            while part < until {
+                for j in 0..vectors {
+                    if !mixed && !coded[who[j]] { continue }
+                    let book = r.books[classes[j * parts + part].to_u64() * 8 + pass]
+                    if book == 0 { continue }
+                    let from = begin + part * r.size
+                    let good = if mixed { add_mixed(books[book - 1], mut b, data, mut out, who, stride, from, r.size) }
+                        else {
+                            let at = who[j] * stride + from
+                            add_plain(books[book - 1], mut b, data, mut out[at..(at + r.size)], r.kind == 0)
+                        }
+                    if !good { return }
+                }
+                part += 1
+            }
+        }
+    }
+}
+
+/// Adds vectors to one partition of one channel. `spread` is residue type 0, which lays the numbers of a
+/// vector far apart. False at the end of the packet.
+priv fn add_plain(k: Book, mut b: Bits, data: [u8], mut out: [f32], spread: bool) -> bool {
+    let step = out.len() / k.dims
+    for i in 0..step {
+        let e = read_code(k, mut b, data)
+        if e == NO_ENTRY { return false }
+        let from = e * k.dims
+        for j in 0..k.dims {
+            let to = if spread { i + j * step } else { i * k.dims + j }
+            out[to] = out[to] + k.values[from + j]
+        }
+    }
+    true
+}
+
+/// Adds vectors to a partition that runs across the channels: residue type 2.
+priv fn add_mixed(k: Book, mut b: Bits, data: [u8], mut out: Vec<f32>, who: [u64], stride: u64, from: u64, size: u64) -> bool {
+    let side = from % who.len()
+    let at = from / who.len()
+    let done: u64 = 0
+    while done < size {
+        let e = read_code(k, mut b, data)
+        if e == NO_ENTRY { return false }
+        for x in k.values[(e * k.dims)..(e * k.dims + k.dims)] {
+            let to = who[side] * stride + at
+            out[to] = out[to] + x
+            side += 1
+            if side == who.len() {
+                side = 0
+                at += 1
+            }
+        }
+        done += k.dims
+    }
+    true
+}
+
+/// Turns a magnitude and an angle back into two channels (section 4.3.5).
+priv fn uncouple(mut x: Vec<f32>, magnitude: u64, angle: u64, half: u64) {
+    for i in 0..half {
+        let m = x[magnitude + i]
+        let a = x[angle + i]
+        if m > 0.0 {
+            if a > 0.0 { x[angle + i] = m - a }
+            else {
+                x[angle + i] = m
+                x[magnitude + i] = m + a
+            }
+        } else if a > 0.0 { x[angle + i] = m + a }
+        else {
+            x[angle + i] = m
+            x[magnitude + i] = m - a
+        }
+    }
+}
+
+/// Lays the rising half of a block over the falling half of the one before it. `c` is the block's DCT,
+/// whose first half of samples is `c[m/2..m]` and then the same backwards and negated.
+priv fn join(mut out: [f32], tail: [f32], c: [f32], slope: [f32], before: u64) {
+    let m = c.len()
+    let quarter = m / 2
+    let lead = before / 4
+    let kept = std.num.min(out.len(), before / 2)
+    for i in 0..kept { out[i] = tail[i] }
+    for i in kept..out.len() { out[i] = 0.0 }
+    // Sample `s` of the block lies at `s + lead - quarter` of the output. The slope is centred on `quarter`.
+    let rise = slope.len()
+    let start = quarter - rise / 2
+    for s in std.num.max(start, quarter - std.num.min(lead, quarter))..m {
+        let y = if s < quarter { c[s + quarter] } else { 0.0 - c[m + quarter - 1 - s] }
+        let g = if s < start + rise { slope[s - start] } else { 1.0 }
+        let i = s + lead - quarter
+        out[i] = out[i] + y * g
+    }
+}
+
+/// Keeps the falling half of a block: `c[0..m/2]` backwards and negated, and then the same forwards.
+priv fn keep_tail(mut tail: [f32], c: [f32], slope: [f32]) {
+    let m = c.len()
+    let quarter = m / 2
+    let fall = slope.len()
+    let start = quarter - fall / 2
+    for s in 0..m {
+        let y = if s < quarter { 0.0 - c[quarter - 1 - s] } else { 0.0 - c[s - quarter] }
+        let g = if s < start { 1.0 } else if s < start + fall { slope[fall - 1 - (s - start)] } else { 0.0 }
+        tail[s] = y * g
+    }
+}

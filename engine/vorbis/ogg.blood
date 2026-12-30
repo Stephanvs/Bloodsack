@@ -1,0 +1,117 @@
+/// The Ogg pages that carry the packets (RFC 3533).
+namespace vorbis
+
+priv fn crc_table() -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let r = i << 24
+        for _ in 0..8 { r = if r & 0x80000000 != 0 { ((r << 1) ^ 0x04c11db7) & 0xffffffff } else { r << 1 } }
+        out[i] = r.to_u32()
+    }
+    out
+}
+priv const CRC: [u32; 256] = crc_table()
+
+priv fn crc_of(data: [u8], from: u64) -> u64 {
+    let crc = from
+    for b in data { crc = ((crc << 8) & 0xffffffff) ^ CRC[((crc >> 24) ^ b.to_u64()) & 255].to_u64() }
+    crc
+}
+
+/// Takes the next page of this song from the start of `input`, and answers how many bytes that was, or 0
+/// when more must come first.
+priv fn take_page(mut d: Decoder, input: [u8], last: bool) -> u64 fails { Bad } {
+    let at = d.flow.at
+    let need = page_size(input)
+    let known = std.num.min(input.len(), 4)
+    for i in 0..known { if input[i] != b"OggS"[i] { fail not_a_page(at) } }
+    if need == 0 || need > input.len() {
+        if !last { return 0 }
+        if at == 0 && input.len() < 4 { fail not_a_page(0) }
+        fail Bad { why: "the file is cut off after ${at + input.len()} bytes, before the song ends. Copy or export it again", at: at + input.len() }
+    }
+    let laces = input[26].to_u64()
+    let head = 27 + laces
+    let sum = std.bytes.load_u32_le(input, 22).to_u64()
+    let zeros: [u8; 4] = [0; 4]
+    let crc = crc_of(input[26..need], crc_of(zeros, crc_of(input[0..22], 0)))
+    if crc != sum || input[4] != 0u8 { fail Bad { why: "the file is damaged between bytes $at and ${at + need}: the checksum of that page is wrong. Copy or export it again", at } }
+
+    let flags = input[5].to_u64()
+    let serial = std.bytes.load_u32_le(input, 14)
+    let page = std.bytes.load_u32_le(input, 18)
+    if at == 0 {
+        if flags & 2 == 0 { fail Bad { why: "the file begins in the middle of a song. Export it again", at } }
+        d.serial = serial
+        d.flow.page = page
+    } else if serial != d.serial {
+        // Another stream that runs beside the sound, such as a picture.
+        d.flow.at += need
+        return need
+    }
+    if page != d.flow.page || (flags & 1 != 0) != d.flow.carrying {
+        fail Bad { why: "a part of the file before byte $at is missing. Copy or export it again", at }
+    }
+    d.flow.page = d.flow.page.wrapping_add(1)
+    d.flow.at += need
+    d.flow.laces.clear()
+    d.flow.laces.push_bytes(input[27..head])
+    d.flow.lace = 0
+    d.flow.body.clear()
+    d.flow.body.push_bytes(input[head..need])
+    for _ in 0..PAD { d.flow.body.push(0) }
+    d.flow.place = 0
+    d.flow.last = flags & 4 != 0
+    let granule = std.bytes.load_u64_le(input, 6)
+    d.flow.granule = if granule < 1u64 << 62 { Option.Some(granule) } else { .None }
+    if d.stage == 3 && !d.flow.timed { set_origin(mut d) }
+    need
+}
+
+/// The size of the page that `input` begins with, or 0 when too little of it is there to know.
+priv fn page_size(input: [u8]) -> u64 {
+    if input.len() < 27 { return 0 }
+    let laces = input[26].to_u64()
+    if input.len() < 27 + laces { return 0 }
+    let body: u64 = 0
+    for i in 0..laces { body += input[27 + i].to_u64() }
+    27 + laces + body
+}
+
+@cold
+priv fn not_a_page(at: u64) -> Bad {
+    if at == 0 { Bad { why: "it is not an Ogg file: it does not begin with `OggS`", at } }
+    else { Bad { why: "the file is damaged at byte $at, where the next Ogg page should begin. Copy or export it again", at } }
+}
+
+/// The first page with sound says how many frames there are up to its end. When its packets make more,
+/// the first of them are not part of the song. When they make fewer, the song was cut out of a longer one.
+priv fn set_origin(mut d: Decoder) {
+    let .Some(granule) = d.flow.granule else { return }
+    d.flow.timed = true
+    if d.flow.last { return }
+    let made: u64 = 0
+    let before: u64 = 0
+    let at: u64 = 0
+    let begin: u64 = 0
+    for n in d.flow.laces {
+        at += n.to_u64()
+        if n == 255u8 { continue }
+        let size = block_size(d, d.flow.body, begin, at)
+        if size > 0 {
+            if before > 0 { made += before / 4 + size / 4 }
+            before = size
+        }
+        begin = at
+    }
+    if made > granule { d.flow.cut = made - granule } else { d.flow.origin = granule - made }
+}
+
+/// Samples in the block of a packet, or 0 for a packet that is not sound.
+priv fn block_size(d: Decoder, data: [u8], begin: u64, end: u64) -> u64 {
+    let b = Bits { at: begin * 8, end: end * 8 }
+    if take(mut b, data, 1) != 0 { return 0 }
+    let mode = take(mut b, data, d.setup[0].mode_bits)
+    if b.over || mode >= d.setup[0].modes.len() { return 0 }
+    if d.setup[0].modes[mode].long { d.setup[0].info.long } else { d.setup[0].info.short }
+}

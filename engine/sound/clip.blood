@@ -1,9 +1,13 @@
-/// Decoded sound in memory, and reading and writing WAV and FLAC bytes.
+/// Decoded sound in memory, reading WAV, FLAC and OGG Vorbis bytes, and writing WAV.
 namespace sound
 
-/// Bytes that are not a sound this package can read.
+/// A sound that cannot be used. `why` names what is wrong and what to do about it.
 @derive(Eq, Show)
 pub struct BadSound { pub why: str }
+
+/// The most frames `decode` makes: 45 minutes at 48000 frames a second. A small file can claim any length,
+/// so there has to be an end. Longer sounds play as a `File`.
+pub const MOST_FRAMES: u64 = 129600000
 
 /// The samples of one sound, one list per channel, at the rate it was recorded at.
 pub struct Clip {
@@ -13,10 +17,15 @@ pub struct Clip {
     pub right: Vec<f32> = []
 }
 
-/// Names a clip that a mixer holds.
+/// Names a clip or a file that a mixer holds. Another mixer refuses it.
 @derive(Copy, Eq, Show)
-pub struct ClipId { priv at: u32 }
+pub struct ClipId {
+    priv at: u32
+    /// Whose it is: see `mark_with`.
+    priv mark: u32 = 0
+}
 
+/// A sound with one channel, at `rate` frames a second.
 pub fn Clip.mono(rate: u32, move samples: Vec<f32>) -> Clip { Clip { rate, left: move samples } }
 
 /// Both channels must have the same length. The longer one is cut.
@@ -27,8 +36,11 @@ pub fn Clip.stereo(rate: u32, move left: Vec<f32>, move right: Vec<f32>) -> Clip
     Clip { rate, left: move left, right: move right }
 }
 
+/// Samples of one channel.
 pub fn Clip.frames(c: Clip) -> u64 { c.left.len() }
+/// Whether it has two channels.
 pub fn Clip.is_stereo(c: Clip) -> bool { !c.right.is_empty() }
+/// How long it lasts at its own rate.
 pub fn Clip.seconds(c: Clip) -> f32 { if c.rate == 0 { 0.0 } else { (c.frames().to_f64() / c.rate.to_f64()).to_f32() } }
 
 /// Makes a clip loop without a seam. The last `seconds` are blended into the start and cut off, so
@@ -74,9 +86,11 @@ priv fn tag_is(data: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
     data[at] == a && data[at + 1] == b && data[at + 2] == c && data[at + 3] == d
 }
 
-priv fn wav_layout(data: [u8]) -> Layout fails { BadSound } {
+/// Reads the beginning of a WAV file. `total` is the length of the whole file, of which `data` may be only
+/// the first part.
+priv fn wav_layout(data: [u8], total: u64) -> Layout fails { BadSound } {
     if data.len() < 12 || !tag_is(data, 0, 82, 73, 70, 70) || !tag_is(data, 8, 87, 65, 86, 69) {
-        fail BadSound { why: "not a WAV file" }
+        fail BadSound { why: "not a WAV file: ${begins(data)}. `sound.decode` finds the kind of a file by itself" }
     }
     let at: u64 = 12
     let kind: u64 = 0
@@ -85,7 +99,7 @@ priv fn wav_layout(data: [u8]) -> Layout fails { BadSound } {
         let size = le(data, at + 4, 4)
         let body = at + 8
         if tag_is(data, at, 102, 109, 116, 32) {
-            if size < 16 || body + size > data.len() { fail BadSound { why: "the WAV format chunk is cut short" } }
+            if size < 16 || body + size > data.len() { fail BadSound { why: "the WAV file is cut off inside its format chunk. Copy or export it again" } }
             kind = le(data, body, 2)
             // The extensible form keeps the real kind in the first bytes of its long id.
             if kind == 65534 && size >= 26 { kind = le(data, body + 24, 2) }
@@ -96,18 +110,21 @@ priv fn wav_layout(data: [u8]) -> Layout fails { BadSound } {
             out.float = kind == 3
             out.from_zero = bits == 8
             let plain = kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)
-            if !plain && !(kind == 3 && bits == 32) { fail BadSound { why: "WAV samples of this kind are not supported" } }
-            if out.rate == 0 || out.channels == 0 { fail BadSound { why: "the WAV file has no rate or no channels" } }
+            if !plain && !(kind == 3 && bits == 32) { fail BadSound { why: "the WAV file holds samples of kind $kind with $bits bits, which is not supported. Save it as 16-bit PCM" } }
+            if out.rate == 0 || out.channels == 0 { fail BadSound { why: "the WAV file says it has ${out.rate} frames a second and ${out.channels} channels, and neither may be 0. Export it again" } }
         } else if tag_is(data, at, 100, 97, 116, 97) {
-            if out.channels == 0 { fail BadSound { why: "the WAV file has samples before its format" } }
-            let there = std.num.min(size, data.len() - body)
+            if out.channels == 0 { fail BadSound { why: "the WAV file has samples before its format chunk. Export it again" } }
+            // A program that writes to a pipe does not know the size and leaves this in its place.
+            let there = if size == 0xffffffff { total - body } else { size }
+            if there > total - body { fail BadSound { why: "the WAV file is cut off: it promises $there bytes of sound and has ${total - body}. Copy or export it again" } }
             out.at = body
             out.frames = there / (out.width * out.channels)
             return out
         }
         at = body + size + (size & 1)
     }
-    fail BadSound { why: "the WAV file has no samples" }
+    if data.len() < total { fail short_head("WAV", data, total) }
+    fail BadSound { why: "the WAV file has no sound in it. Export it again" }
 }
 
 /// One sample as a number from -1 to 1.
@@ -133,7 +150,7 @@ priv fn read_frames(data: [u8], l: Layout, from: u64, count: u64, mut left: Vec<
 
 /// Reads a whole WAV file: 8, 16, 24 or 32-bit samples, or 32-bit floats.
 pub fn decode_wav(data: [u8]) -> Clip fails { BadSound } {
-    let l = wav_layout(data)?
+    let l = wav_layout(data, data.len())?
     let c = Clip { rate: l.rate, left: [], right: [] }
     read_frames(data, l, 0, l.frames, mut c.left, mut c.right)
     c
@@ -157,10 +174,34 @@ priv fn depth_gain(f: flac.Format) -> f32 {
     (1u64 << (((bits + 7) / 8) * 8 - bits)).to_f32()
 }
 
+/// Reads a whole WAV, FLAC or OGG Vorbis file. The first bytes tell which it is.
+pub fn decode(data: [u8]) -> Clip fails { BadSound } {
+    if std.bytes.starts_with(data, b"RIFF") { return decode_wav(data)? }
+    if std.bytes.starts_with(data, b"fLaC") { return decode_flac(data)? }
+    if std.bytes.starts_with(data, b"OggS") { return decode_ogg(data)? }
+    fail BadSound { why: "not a sound file: ${begins(data)}. Save it as WAV, FLAC or OGG Vorbis" }
+}
+
+/// Reads a whole OGG Vorbis file. Of more than two channels it takes the first two.
+pub fn decode_ogg(data: [u8]) -> Clip fails { BadSound } {
+    if !std.bytes.starts_with(data, b"OggS") { fail BadSound { why: "not an OGG file: ${begins(data)}. `sound.decode` finds the kind of a file by itself" } }
+    let a = try { vorbis.decode(data, MOST_FRAMES)? } catch { vorbis.Bad { why, .. } => fail BadSound { why: "the OGG file cannot be used: $why" } }
+    while a.channels.len() > 2 { let _ = a.channels.pop() ?? [] }
+    let right: Vec<f32> = if a.channels.len() > 1 { a.channels.pop() ?? [] } else { [] }
+    Clip { rate: a.rate, left: a.channels.pop() ?? [], right }
+}
+
 /// Reads a whole FLAC file. Blood's `flac` package decodes it.
 pub fn decode_flac(data: [u8]) -> Clip fails { BadSound } {
-    let sound = try { flac.decode(data, 4_000_000_000)? } catch { _ => fail BadSound { why: "not a FLAC file, or a damaged one" } }
-    let stride = sound.format.channels.to_u64() * ((sound.format.bits_per_sample.to_u64() + 7) / 8)
+    if !std.bytes.starts_with(data, b"fLaC") { fail BadSound { why: "not a FLAC file: ${begins(data)}. `sound.decode` finds the kind of a file by itself" } }
+    let info = try { flac.probe(data)? } catch { _ => fail BadSound { why: "the FLAC header is damaged or cut off. Copy or export the file again" } }
+    let stride = info.format.channels.to_u64() * ((info.format.bits_per_sample.to_u64() + 7) / 8)
+    let sound = try { flac.decode(data, MOST_FRAMES * stride)? } catch {
+        flac.Error.Truncated => { fail BadSound { why: "the FLAC file is cut off after ${data.len()} bytes. Copy or export it again" } },
+        flac.Error.OutputTooLarge => { fail BadSound { why: "the FLAC file has more than $MOST_FRAMES frames. Play it as a stream, with `mixer.add_file(sound.File.whole(bytes)?)`" } },
+        flac.Error.Unsupported => { fail BadSound { why: "the FLAC file is of a kind that is not supported. Encode it again with 16 or 24 bits" } },
+        _ => { fail BadSound { why: "the FLAC file is damaged. Copy or export it again" } },
+    }
     let l = pcm_layout(sound.format, sound.pcm_le.len() / stride)
     let c = Clip { rate: l.rate, left: [], right: [] }
     read_frames(sound.pcm_le, l, 0, l.frames, mut c.left, mut c.right)

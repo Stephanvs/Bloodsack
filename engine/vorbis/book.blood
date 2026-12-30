@@ -1,0 +1,203 @@
+/// Codebooks: Huffman codes, and the vectors they stand for (section 3 of the specification).
+namespace vorbis
+
+/// Codes up to this many bits are found with one look into a table.
+priv const QUICK: u64 = 10
+/// What `read_code` answers at the end of a packet.
+priv const NO_ENTRY: u64 = 0xffffffff
+/// Code words and vector values that all books of a file may have together. Encoders stay far below, and
+/// a damaged file cannot ask for more memory than this.
+priv const MOST_WORDS: u64 = 262144
+priv const MOST_VALUES: u64 = 1048576
+
+priv struct Book {
+    dims: u64
+    entries: u64
+    /// By the next bits of the packet: the entry times 256 plus the length of its code. 0 for a longer code.
+    quick: Vec<u32>
+    quick_mask: u64
+    /// The longer codes in order, with their first bit as the highest of 32, and what they stand for.
+    codes: Vec<u32>
+    found: Vec<u32>
+    /// `dims` numbers for each entry. Empty for a book that only gives entries.
+    values: Vec<f32>
+}
+
+/// The next entry, or `NO_ENTRY` when the packet ends first.
+@inline
+priv fn read_code(k: Book, mut b: Bits, data: [u8]) -> u64 {
+    let word = peek(b, data)
+    let hit = k.quick[word & k.quick_mask].to_u64()
+    if hit != 0 {
+        b.at += hit & 255
+        if b.at > b.end { return ran_out(mut b) }
+        return hit >> 8
+    }
+    read_long(k, mut b, data, word)
+}
+
+@cold
+priv fn ran_out(mut b: Bits) -> u64 {
+    b.over = true
+    b.at = b.end
+    NO_ENTRY
+}
+
+@inline(never)
+priv fn read_long(k: Book, mut b: Bits, data: [u8], word: u64) -> u64 {
+    if k.codes.is_empty() { return ran_out(mut b) }
+    let code = reversed(word & 0xffffffff)
+    // The last code that is not above the bits read is the one they begin with.
+    let lo: u64 = 0
+    let hi = k.codes.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if k.codes[mid].to_u64() <= code { lo = mid } else { hi = mid }
+    }
+    let hit = k.found[lo].to_u64()
+    b.at += hit & 255
+    if b.at > b.end { return ran_out(mut b) }
+    hit >> 8
+}
+
+/// A number in the format of section 9.2.2.
+priv fn unpack_float(x: u64) -> f64 {
+    let size = (x & 0x1fffff).to_f64() * std.f64.exp2(((x >> 21) & 1023).to_f64() - 788.0)
+    if x & 0x80000000 != 0 { 0.0 - size } else { size }
+}
+
+/// The largest number whose `dims`-th power is at most `entries` (section 9.2.3).
+priv fn lookup1_values(entries: u64, dims: u64) -> u64 {
+    let r: u64 = 1
+    loop {
+        let power: u64 = 1
+        for _ in 0..dims {
+            power = power * (r + 1)
+            if power > entries { return r }
+        }
+        r += 1
+        continue
+    }
+}
+
+/// How much of the limits the books before this one have used.
+priv struct Spent { words: u64 = 0, values: u64 = 0 }
+
+priv fn read_book(mut b: Bits, data: [u8], mut spent: Spent, name: u64) -> Book fails { Bad } {
+    if take(mut b, data, 24) != 0x564342 { fail bad_setup("codebook $name does not begin with its mark") }
+    let dims = take(mut b, data, 16)
+    let entries = take(mut b, data, 24)
+    if dims == 0 || entries == 0 { fail bad_setup("codebook $name is empty") }
+    spent.words += entries
+    if spent.words > MOST_WORDS { fail bad_setup("its codebooks have more than $MOST_WORDS code words") }
+
+    let lengths: Vec<u8> = Vec.with_capacity(entries)
+    if flag(mut b, data) {
+        let length = take(mut b, data, 5) + 1
+        while lengths.len() < entries {
+            if length > 32 || b.over { fail bad_setup("the code lengths of codebook $name are wrong") }
+            let count = take(mut b, data, ilog(entries - lengths.len()))
+            if count > entries - lengths.len() { fail bad_setup("codebook $name has too many codes") }
+            for _ in 0..count { lengths.push(length.to_u8()) }
+            length += 1
+        }
+    } else {
+        let sparse = flag(mut b, data)
+        for _ in 0..entries {
+            let used = !sparse || flag(mut b, data)
+            lengths.push(if used { (take(mut b, data, 5) + 1).to_u8() } else { 0 })
+        }
+    }
+    if b.over { fail bad_setup("it ends inside codebook $name") }
+
+    let k = Book { dims, entries, quick: [], quick_mask: 0, codes: [], found: [], values: [] }
+    make_codes(mut k, lengths, name)?
+    read_values(mut k, mut b, data, mut spent, name)?
+    k
+}
+
+/// Gives each entry the lowest code that is still free, in the order of the entries. `free[n]` is the one
+/// free branch at depth `n`, as a code of 32 bits, or `TAKEN`. There is never more than one at a depth,
+/// because a branch is only split when no deeper one is free.
+priv fn make_codes(mut k: Book, lengths: [u8], name: u64) fails { Bad } {
+    let used: u64 = 0
+    let longest: u64 = 0
+    let only: u64 = 0
+    for i in 0..lengths.len() {
+        if lengths[i] == 0u8 { continue }
+        used += 1
+        only = i
+        longest = std.num.max(longest, lengths[i].to_u64())
+    }
+    if used == 0 { fail bad_setup("codebook $name has no codes") }
+    if used == 1 {
+        // The errata of 2015: one bit is read, whatever it is.
+        if longest != 1 { fail bad_setup("codebook $name has one code, and it is not one bit long") }
+        k.quick = Vec.filled(2, ((only << 8) | 1).to_u32())
+        k.quick_mask = 1
+        return
+    }
+    let bits = std.num.min(longest, QUICK)
+    k.quick = Vec.filled(1u64 << bits, 0u32)
+    k.quick_mask = (1u64 << bits) - 1
+
+    let TAKEN: u64 = 1u64 << 32
+    let free: [u64; 33] = [TAKEN; 33]
+    free[0] = 0
+    let long: Vec<(u32, u32)> = []
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u64()
+        if length == 0 { continue }
+        let depth = length
+        while depth > 0 && free[depth] == TAKEN { depth -= 1 }
+        if free[depth] == TAKEN { fail bad_setup("codebook $name has more codes than fit") }
+        let code = free[depth]
+        free[depth] = TAKEN
+        for d in (depth + 1)..(length + 1) { free[d] = code + (1u64 << (32 - d)) }
+        let hit = ((i << 8) | length).to_u32()
+        if length <= bits {
+            // The table is read by the bits as they lie in the packet, the first one lowest.
+            let low = reversed(code)
+            while low < k.quick.len() {
+                k.quick[low] = hit
+                low += 1u64 << length
+            }
+        } else { long.push((code.to_u32(), hit)) }
+    }
+    for f in free { if f != TAKEN { fail bad_setup("codebook $name leaves codes without a meaning") } }
+    long.sort_by { a, b => a.0.cmp(b.0) }
+    for x in long {
+        k.codes.push(x.0)
+        k.found.push(x.1)
+    }
+}
+
+priv fn read_values(mut k: Book, mut b: Bits, data: [u8], mut spent: Spent, name: u64) fails { Bad } {
+    let kind = take(mut b, data, 4)
+    if kind == 0 { return }
+    if kind > 2 { fail bad_setup("codebook $name has the unknown lookup type $kind") }
+    let least = unpack_float(take(mut b, data, 32))
+    let step = unpack_float(take(mut b, data, 32))
+    let bits = take(mut b, data, 4) + 1
+    let running = flag(mut b, data)
+    spent.values += k.entries * k.dims
+    if spent.values > MOST_VALUES { fail bad_setup("its codebooks hold more than $MOST_VALUES numbers") }
+    let count = if kind == 1 { lookup1_values(k.entries, k.dims) } else { k.entries * k.dims }
+    let parts: Vec<f64> = Vec.with_capacity(count)
+    for _ in 0..count { parts.push(take(mut b, data, bits).to_f64()) }
+    if b.over { fail bad_setup("it ends inside codebook $name") }
+    k.values = Vec.with_capacity(k.entries * k.dims)
+    for i in 0..k.entries {
+        let last: f64 = 0.0
+        let rest = i
+        for d in 0..k.dims {
+            let at = if kind == 1 { rest % count } else { i * k.dims + d }
+            rest = rest / count
+            let x = parts[at] * step + least + last
+            if running { last = x }
+            let y = x.to_f32()
+            if !std.f32.is_finite(y) { fail bad_setup("codebook $name holds a number that is too large") }
+            k.values.push(y)
+        }
+    }
+}

@@ -1,0 +1,227 @@
+namespace sound
+
+priv fn short_clip(level: f32) -> Clip { Clip.mono(48000, move Vec.filled(4096, level)) }
+
+priv const NAN: f32 = std.f32.from_bits(0x7fc00000)
+
+/// The one problem of a mixer, which must hold all of these words.
+priv fn says(m: Mixer, words: [str]) -> bool {
+    if m.problems().len() != 1 { return false }
+    for w in words { if !m.problems()[0].contains(w) { return false } }
+    true
+}
+
+@tag("misuse")
+test "a clip of another mixer is refused, and nothing plays" {
+    let a = Mixer.new()
+    let b = Mixer.new()
+    let quiet = a.add(short_clip(0.1))
+    let _ = b.add(short_clip(0.6))
+    let v = b.play(quiet)
+    assert says(b, ["`play`", "clip 0", "another mixer", "Add the sound to this mixer"])
+    assert !b.playing(v) && b.voices() == 0 && peak(b.take(1200)) == 0.0
+    assert b.state(v) is .Failed { .. }
+    assert a.problems() == []
+}
+
+@tag("misuse")
+test "a voice of another mixer changes nothing here" {
+    let a = Mixer.new()
+    let b = Mixer.new()
+    let one = a.play(a.add(short_clip(0.1)))
+    let two = b.play(b.add(short_clip(0.6)))
+    b.stop(one, 0.0)
+    b.set_volume(one, 0.0)
+    b.set_pitch(one, 3.0)
+    b.pause(one)
+    let _ = b.take(1200)
+    assert b.playing(two) && peak(b.take(480)) > 0.4
+    assert b.problems().len() == 4
+    for p in b.problems() { assert p.contains("another mixer") && p.contains("Keep a voice beside the mixer that played it") }
+}
+
+@tag("misuse")
+test "a bus of another mixer changes nothing here, and the five standard ones fit every mixer" {
+    let a = Mixer.new()
+    let b = Mixer.new()
+    let one = a.add_bus("one")
+    let two = b.add_bus("two")
+    assert one != two
+    b.mute(one, true)
+    assert says(b, ["`mute`", "bus 5", "another mixer", "`add_bus`"])
+    b.clear_problems()
+    let id = b.add(short_clip(0.6))
+    let v = b.play(id, bus: one)
+    assert !b.playing(v) && says(b, ["`play` of clip 0", "bus 5 belongs to another mixer"])
+    b.clear_problems()
+    let w = b.play(id, bus: two)
+    let _ = b.take(960)
+    assert b.playing(w) && peak(b.take(480)) > 0.4
+    a.mute(Bus.MUSIC, true)
+    b.set_bus_volume(Bus.MUSIC, 0.5)
+    assert a.problems() == [] && b.problems() == []
+}
+
+@tag("misuse")
+test "two mixers with the same past are copies, and a name works in both" {
+    let a = Mixer.new()
+    let id = a.add(short_clip(0.1))
+    let v = a.play(id)
+    let b = a.clone()
+    let _ = a.take(100)
+    b.stop(v)
+    assert b.problems() == []
+    // From here on their pasts differ.
+    let w = a.play(id, volume: 0.5)
+    let _ = b.take(960)
+    let _ = b.play(id)
+    b.stop(w)
+    assert b.problems().len() == 1
+}
+
+@tag("misuse")
+test "clips that cannot play are refused with the reason and the fix" {
+    let m = Mixer.new()
+    let cases: Vec<(Clip, str, str)> = [
+        (Clip.mono(0, move Vec.filled(32, 0.2f32)), "its rate is 0", "such as 48000")
+        (Clip { rate: 48000, left: Vec.filled(100, 0.1f32), right: Vec.filled(40, 0.1f32) }, "100 samples and its right side 40", "`Clip.stereo`")
+        (Clip.mono(48000, [0.0, 0.5, NAN, 0.5]), "sample 2 of its left side", "finite number")
+        (Clip.stereo(48000, [0.0, 0.5], [0.0, 1.0 / 0.0f32]), "sample 1 of its right side", "finite number")
+    ]
+    for c in cases {
+        m.clear_problems()
+        assert (try c.0.check()).is_err()
+        let id = m.add(c.0.clone())
+        assert says(m, ["`add` refused a clip", c.1.clone(), c.2.clone()])
+        m.clear_problems()
+        assert !m.playing(m.play(id)) && says(m, ["`Mixer.add` had refused that clip"])
+    }
+    assert m.voices() == 0 && (try short_clip(0.5).check()).is_ok()
+}
+
+@tag("misuse")
+test "loops that are no stretch of the clip are refused" {
+    let m = Mixer.new()
+    let id = m.add(short_clip(0.5))
+    let cases: Vec<(Loop, f32, str)> = [
+        (Loop { from: 500, to: 100 }, 0.0, "from frame 500 to frame 100")
+        (Loop { from: 100, to: 100 }, 0.0, "from frame 100 to frame 100")
+        (Loop { from: 4096 }, 0.0, "from frame 4096 to frame 4096")
+        (Loop { to: 5000 }, 0.0, "ends at frame 5000, and the sound has 4096 frames")
+        (Loop { to: 1000 }, 0.05, "`skip` starts it at frame 2400")
+    ]
+    for c in cases {
+        m.clear_problems()
+        assert !m.playing(m.play(id, loop_at: .Some(c.0), skip: c.1))
+        assert says(m, ["`play` of clip 0 was refused", c.2.clone()])
+    }
+    m.clear_problems()
+    assert m.playing(m.play(id, loop_at: .Some(Loop { from: 100, to: 4096 }))) && m.problems() == []
+}
+
+@tag("misuse")
+test "numbers that are not finite are refused, and what was set before stays" {
+    let m = Mixer.new()
+    let id = m.add(Clip.mono(48000, move Vec.filled(96000, 0.5f32)))
+    for how in [Play { volume: NAN }, Play { pitch: 1.0 / 0.0f32 }, Play { pan: NAN }, Play { skip: NAN }, Play { place: .Some(Place { pos: math.Vec3.new(0.0, NAN, 0.0) }) }] {
+        assert !m.playing(m.play(id, how))
+    }
+    let told = m.problems()
+    assert told.len() == 5 && told[0] == "`play` of clip 0 was refused: `volume` is NaN. Give a finite number"
+    assert told[4].contains("`place.pos.y` is NaN")
+    let v = m.play(id, pan: -1.0)
+    let _ = m.take(960)
+    let before = m.take(960)
+    m.set_volume(v, NAN)
+    m.set_pan(v, NAN)
+    m.set_pitch(v, 1.0 / 0.0f32)
+    m.set_reverb(v, NAN)
+    m.set_place(v, Place { near: NAN })
+    m.set_listener(Listener { pos: math.Vec3.new(NAN, 0.0, 0.0) })
+    m.set_bus_volume(Bus.EFFECTS, NAN)
+    m.set_effects(Bus.EFFECTS, echo: .Some(Echo { time: NAN }))
+    m.set_ceiling(NAN)
+    m.duck(by_db: NAN)
+    assert !m.send(Bus.EFFECTS, Bus.REVERB, NAN)
+    assert m.problems().len() == 16
+    assert m.take(960) == before
+}
+
+@tag("misuse")
+test "problems are kept once each, and never more than 32" {
+    let m = Mixer.new()
+    let id = m.add(short_clip(0.5))
+    for _ in 0..100 { let _ = m.play(id, volume: NAN) }
+    assert m.problems().len() == 1
+    for i in 0..100 { let _ = m.play(id, loop_at: .Some(Loop { from: 5000 + i, to: 10 })) }
+    assert m.problems().len() == 32
+}
+
+@tag("misuse")
+test "events and songs of another owner are refused by name" {
+    let m = Mixer.new()
+    let id = m.add(short_clip(0.5))
+    let mine = Events.new(1)
+    let other = Events.new(2)
+    let hit = other.add(Event { clips: [id] })
+    let _ = mine.add(Event { clips: [id] })
+    assert mine.play(mut m, hit).is_none() && says(m, ["event 0", "another `Events`"])
+    m.clear_problems()
+    let music = Music.new()
+    let band = Music.new()
+    let song = band.add(Song { stems: [Stem { clip: id }] })
+    music.change(mut m, song)
+    assert music.playing(m).is_none() && says(m, ["song 0", "another `Music`"])
+    m.clear_problems()
+    let still = music.add(Song { stems: [Stem { clip: id }], tempo: 0.0 })
+    music.change(mut m, still)
+    assert says(m, ["song 0 has a tempo of 0", "such as 120"])
+}
+
+@tag("misuse")
+test "a clip that is removed fades out, frees its samples, and its name is refused" {
+    let m = Mixer.new()
+    let id = m.add(Clip.mono(48000, move Vec.filled(96000, 1.0f32)))
+    let v = m.play(id, pan: -1.0)
+    let paused = m.play(id)
+    m.pause(paused)
+    let out = m.take(2000)
+    m.remove(id)
+    out.append_copy(m.take(2000))
+    assert !m.playing(v) && !m.playing(paused) && m.voices() == 0
+    assert m.clips[0].left.is_empty() && m.leaving.is_empty()
+    assert largest_step(channel(out, 0)) < STEEPEST
+    let _ = m.play(id)
+    assert says(m, ["clip 0 was removed from this mixer"])
+}
+
+@tag("misuse")
+test "a voice that is stopped while it is paused or not heard ends" {
+    let m = Mixer.new()
+    let id = m.add(Clip.mono(48000, move Vec.filled(96000, 0.5f32)))
+    let v = m.play(id)
+    let _ = m.take(960)
+    m.pause(v)
+    let _ = m.take(960)
+    m.stop(v)
+    let _ = m.take(960)
+    assert !m.playing(v) && m.voices() == 0 && m.state(v) == State.Ended
+}
+
+priv fn why(r: Result<Clip, BadSound>) -> str { match r { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+@tag("misuse")
+test "bytes that are no sound say what they are and what to do" {
+    assert why(try decode_wav([1, 2, 3])) == "not a WAV file: it has only 3 bytes. `sound.decode` finds the kind of a file by itself"
+    assert why(try decode_flac([1, 2, 3])).contains("not a FLAC file: it has only 3 bytes")
+    let mp3 = Vec.filled(100, 0u8)
+    mp3[0] = 73
+    mp3[1] = 68
+    mp3[2] = 51
+    assert why(try decode(mp3)) == "not a sound file: it is an MP3 file, which is not supported. Save it as WAV, FLAC or OGG Vorbis"
+    let wav = encode_wav(48000, Vec.filled(200, 0.1f32))
+    assert why(try decode(wav)) == ""
+    assert why(try decode(wav[0..300])).contains("it promises 600 bytes of sound and has 256")
+    wav[34] = 12
+    assert why(try decode(wav)).contains("kind 1 with 12 bits")
+}

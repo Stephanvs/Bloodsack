@@ -1,0 +1,120 @@
+/// Filters that make eight samples at a time.
+///
+/// A recursive filter needs its last state for the next sample, so sample by sample a processor mostly
+/// waits. But the filter is linear. Eight samples ahead, both the output and the state are fixed sums of
+/// the state now and of the eight samples that come in. The numbers in those sums are what the filter
+/// answers to a state of its own and to a single click. `Stride` finds them by running the filter for eight
+/// steps from each of these, and then a block is only sums. The result is the same up to rounding.
+namespace sound
+
+priv struct Stride {
+    /// The output over eight samples from each of up to four states of size 1.
+    free: [f32; 32] = [0.0; 32]
+    /// The states eight samples later, from each of them.
+    after: [f32; 16] = [0.0; 16]
+    /// The output after a click, behind seven zeros, and the states after each of its samples.
+    click: [f32; 16] = [0.0; 16]
+    kept: [f32; 32] = [0.0; 32]
+}
+
+/// Runs `xs` through the filter in steps of eight. `states` is how many of the four it uses. What is left at
+/// the end, when the length is not a multiple of eight, stays as it is.
+priv fn stride_run(t: Stride, states: u64, mut s: [f32; 4], mut xs: [f32]) {
+    let now = std.simd.f32x4.from_array(s)
+    let i: u64 = 0
+    while i + 8 <= xs.len() {
+        let z = std.simd.f32x4.to_array(now)
+        let out = std.simd.f32x8.splat(0.0)
+        let next = std.simd.f32x4.splat(0.0)
+        for k in 0..8 {
+            let x = xs[i + k]
+            out = std.simd.f32x8.fma(std.simd.f32x8.splat(x), std.simd.f32x8.load_slice(t.click, 7 - k), out)
+            next = std.simd.f32x4.fma(std.simd.f32x4.splat(x), std.simd.f32x4.load_slice(t.kept, (7 - k) * 4), next)
+        }
+        // The old state comes last, so that the next step waits for these sums alone.
+        for j in 0..states {
+            out = std.simd.f32x8.fma(std.simd.f32x8.splat(z[j]), std.simd.f32x8.load_slice(t.free, j * 8), out)
+            next = std.simd.f32x4.fma(std.simd.f32x4.splat(z[j]), std.simd.f32x4.load_slice(t.after, j * 4), next)
+        }
+        std.simd.f32x8.store_slice(out, mut xs, i)
+        now = next
+        i += 8
+    }
+    s = std.simd.f32x4.to_array(now)
+}
+
+/// The numbers for a low pass with these three coefficients.
+priv fn low_stride(a1: f32, a2: f32, a3: f32) -> Stride {
+    let t = Stride {}
+    for from in 0..3 {
+        // From each state, and then from a click.
+        let a: f32 = if from == 0 { 1.0 } else { 0.0 }
+        let b: f32 = if from == 1 { 1.0 } else { 0.0 }
+        for i in 0..8 {
+            let x: f32 = if from == 2 && i == 0 { 1.0 } else { 0.0 }
+            let na = next_a(a, b, x, a1, a2)
+            let nb = next_b(a, b, x, a2, a3)
+            let y = 0.5 * (b + nb)
+            a = na
+            b = nb
+            if from == 2 {
+                t.click[7 + i] = y
+                t.kept[i * 4] = a
+                t.kept[i * 4 + 1] = b
+            } else { t.free[from * 8 + i] = y }
+        }
+        if from < 2 {
+            t.after[from * 4] = a
+            t.after[from * 4 + 1] = b
+        }
+    }
+    t
+}
+
+/// The numbers for two bells in a row, each with the four coefficients that `bell` gives.
+///
+/// The five runs go side by side: lanes 0 to 3 start with a state of 1, and lane 4 with a click.
+priv fn bells_stride(c: (f32, f32, f32, f32), e: (f32, f32, f32, f32)) -> Stride {
+    let t = Stride {}
+    let a1 = std.simd.f32x8.from_array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let b1 = std.simd.f32x8.from_array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let a2 = std.simd.f32x8.from_array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let b2 = std.simd.f32x8.from_array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    let x = std.simd.f32x8.from_array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    for i in 0..8 {
+        let na = lanes_a(a1, b1, x, c.0, c.1)
+        let nb = lanes_b(a1, b1, x, c.1, c.2)
+        let y = std.simd.f32x8.fma(std.simd.f32x8.splat(c.3), a1 + na, x)
+        let ma = lanes_a(a2, b2, y, e.0, e.1)
+        let mb = lanes_b(a2, b2, y, e.1, e.2)
+        let out = std.simd.f32x8.to_array(std.simd.f32x8.fma(std.simd.f32x8.splat(e.3), a2 + ma, y))
+        a1 = na
+        b1 = nb
+        a2 = ma
+        b2 = mb
+        x = std.simd.f32x8.splat(0.0)
+        t.free[i] = out[0]
+        t.free[8 + i] = out[1]
+        t.free[16 + i] = out[2]
+        t.free[24 + i] = out[3]
+        t.click[7 + i] = out[4]
+        t.kept[i * 4] = std.simd.f32x8.lane(na, 4)
+        t.kept[i * 4 + 1] = std.simd.f32x8.lane(nb, 4)
+        t.kept[i * 4 + 2] = std.simd.f32x8.lane(ma, 4)
+        t.kept[i * 4 + 3] = std.simd.f32x8.lane(mb, 4)
+    }
+    let z: [[f32; 8]; 4] = [std.simd.f32x8.to_array(a1), std.simd.f32x8.to_array(b1), std.simd.f32x8.to_array(a2), std.simd.f32x8.to_array(b2)]
+    for from in 0..4 { for k in 0..4 { t.after[from * 4 + k] = z[k][from] } }
+    t
+}
+
+/// `next_a` and `next_b` for eight filters side by side.
+@inline(always)
+priv fn lanes_a(a: simd<f32, 8>, b: simd<f32, 8>, x: simd<f32, 8>, a1: f32, a2: f32) -> simd<f32, 8> {
+    std.simd.f32x8.fma(std.simd.f32x8.splat(2.0 * a1 - 1.0), a, std.simd.f32x8.fma(std.simd.f32x8.splat(-2.0 * a2), b, x * std.simd.f32x8.splat(2.0 * a2)))
+}
+
+@inline(always)
+priv fn lanes_b(a: simd<f32, 8>, b: simd<f32, 8>, x: simd<f32, 8>, a2: f32, a3: f32) -> simd<f32, 8> {
+    std.simd.f32x8.fma(std.simd.f32x8.splat(1.0 - 2.0 * a3), b, std.simd.f32x8.fma(std.simd.f32x8.splat(2.0 * a2), a, x * std.simd.f32x8.splat(2.0 * a3)))
+}

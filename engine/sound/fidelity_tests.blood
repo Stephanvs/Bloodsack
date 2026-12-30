@@ -1,0 +1,217 @@
+/// Checks with sounds that are not a single sine: noise, clicks, sweeps and what lies above the limit.
+///
+/// Each meter is tried on a planted mistake as well. A meter that lets it pass proves nothing.
+namespace sound
+
+/// Converts at any speed with weights that a test gives.
+priv fn convert_with(xs: [f32], weights: [f32], speed: f64, n: u64) -> Vec<f32> {
+    let k = kernel_for(step_of(speed))
+    let padded = Vec.filled(k.taps / 2 - 1, 0.0f32)
+    for x in xs { padded.push(x) }
+    for _ in 0..(k.taps + 2) { padded.push(0.0) }
+    let out = Vec.filled(n, 0.0f32)
+    resample_with(mut out[0..n], padded, weights, k, 0, step_of(speed), 0)
+    out
+}
+
+/// A sum of 40 sines with their own phases, which is noise with a known value at every moment, also
+/// between two samples. It reaches up to `top` hertz.
+priv fn noise_at(seconds: f64, top: f64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..40 {
+        let hz = top * (k.to_f64() + 0.5 + 0.3 * std.f64.sin(k.to_f64() * 1.7)) / 40.0
+        sum += std.f64.sin(2.0 * std.f64.PI * hz * seconds + k.to_f64() * k.to_f64())
+    }
+    sum * 0.02
+}
+
+/// How far a conversion of that noise is from the truth, in dB below the noise.
+priv fn noise_error(weights: [f32], from: u32, to: u32, top: f64) -> f32 {
+    let xs: Vec<f32> = []
+    for i in 0..6000 { xs.push(noise_at(i.to_f64() / from.to_f64(), top).to_f32()) }
+    let n = 6000 * to.to_u64() / from.to_u64() - 200
+    let out = convert_with(xs, weights, from.to_f64() / to.to_f64(), n)
+    let wrong: f64 = 0.0
+    let whole: f64 = 0.0
+    for i in 200..(n - 200) {
+        let truth = noise_at(i.to_f64() / to.to_f64(), top)
+        wrong += (out[i].to_f64() - truth) * (out[i].to_f64() - truth)
+        whole += truth * truth
+    }
+    (10.0 * std.f64.log10(whole / wrong)).to_f32()
+}
+
+@tag("fidelity")
+test "noise comes out of a conversion as it would have been recorded at the other rate" {
+    // The slope of the filter begins at 0.4 of the source rate, or of the slower rate when it goes down.
+    let cases: Vec<(u32, u32, f64)> = [(44100, 48000, 17000.0), (22050, 48000, 8600.0), (32000, 48000, 12500.0), (48000, 44100, 15000.0)]
+    for (from, to, top) in cases {
+        let good = if from > to { noise_error(TABLE_1, from, to, top) } else { noise_error(TABLE_0, from, to, top) }
+        assert good > 84.0
+    }
+}
+
+@tag("fidelity")
+test "the noise meter catches a resampler with a wrong tap, a row off by one, and a missing blend" {
+    let tap = TABLE_0.to_vec()
+    // One tap of 48 is off by a thousandth of the sound.
+    for r in 0..513 { tap[r * 48 + 23] += 0.001 }
+    assert noise_error(tap, 44100, 48000, 17000.0) < 70.0
+    let shifted = TABLE_0.to_vec()
+    for i in 0..(512 * 48) { shifted[i] = TABLE_0[i + 48] }
+    assert noise_error(shifted, 44100, 48000, 17000.0) < 60.0
+    // Every second row twice, which is what a blend with the wrong neighbour does.
+    let stairs = TABLE_0.to_vec()
+    for r in 0..512 { for t in 0..48 { stairs[r * 48 + t] = TABLE_0[(r / 2 * 2) * 48 + t] } }
+    assert noise_error(stairs, 44100, 48000, 17000.0) < 60.0
+}
+
+/// The largest fault of a table: a row that does not add up to one, or that is not the mirror of the row at
+/// the opposite position.
+priv fn table_fault(t: [f32], k: Kernel) -> f32 {
+    let rows = 1u64 << k.row_bits
+    let worst: f32 = 0.0
+    for r in 0..(rows + 1) {
+        let sum: f64 = 0.0
+        for i in 0..k.taps {
+            sum += t[r * k.taps + i].to_f64()
+            worst = std.f32.max(worst, (t[r * k.taps + i] - t[(rows - r) * k.taps + k.taps - 1 - i]).abs())
+        }
+        worst = std.f32.max(worst, (sum - 1.0).abs().to_f32())
+    }
+    worst
+}
+
+@tag("fidelity")
+test "every table is even and adds up to one, and a single wrong weight of 24624 is caught" {
+    assert table_fault(TABLE_0, SPEEDS[0]) < 0.0000005 && table_fault(TABLE_3, SPEEDS[3]) < 0.0000005
+    assert table_fault(TABLE_9, SPEEDS[9]) < 0.0000005 && table_fault(TABLE_EAR, EAR_KERNEL) < 0.0000005
+    let one = TABLE_0.to_vec()
+    one[200 * 48 + 23] += 0.00001
+    assert table_fault(one, SPEEDS[0]) > 0.000005
+}
+
+@tag("fidelity")
+test "a pitch raised by a few percent keeps its treble, and nothing folds back below 20 kHz" {
+    for pitch in [1.0f32, 1.02, 1.1, 1.3] {
+        let m = Mixer.new()
+        let _ = m.play(m.add(Clip.mono(48000, move sine(15000.0 / pitch.to_f64(), 0.5, 48000, 48000))), pan: -1.0, pitch: pitch)
+        let _ = m.take(2000)
+        let t = measure_tone(channel(m.take(19200), 0), 15000.0 / pitch.to_f64() * pitch.to_f64(), 48000)
+        assert db_of(t.level / 0.5).abs() < 0.1
+    }
+    // 23.5 kHz played at 1.1 times the speed is 25.85 kHz, whose image lies at 22.15.
+    let m = Mixer.new()
+    let _ = m.play(m.add(Clip.mono(48000, move sine(23500.0, 0.5, 48000, 48000))), pan: -1.0, pitch: 1.1)
+    let _ = m.take(2000)
+    let xs = channel(m.take(19200), 0)
+    let below: f32 = 0.0
+    for i in 0..79 { below = std.f32.max(below, measure_tone(xs, 250.0 + 250.0 * i.to_f64(), 48000).level) }
+    assert db_of(below / 0.5) < -70.0
+}
+
+/// The strongest thing below 20 kHz that a tone above the limit leaves behind, in dB of the tone.
+priv fn alias_of(weights: [f32], hz: f64, from: u32, to: u32) -> f32 {
+    let out = convert_with(sine(hz, 1.0, 9600, from), weights, from.to_f64() / to.to_f64(), 9600 * to.to_u64() / from.to_u64() - 100)
+    db_of(peak(out[400..(out.len() - 400)]))
+}
+
+@tag("fidelity")
+test "what the lower rate cannot hold is gone at every frequency, and a wide filter is caught" {
+    for hz in [26500.0f64, 28000.0, 30000.0, 36000.0, 41000.0, 47000.0] {
+        assert alias_of(TABLE_3, hz, 96000, 48000) < -80.0
+    }
+    // A filter as wide as the source, which forgets that the target is slower.
+    let taps = SPEEDS[3].taps
+    let wide = Vec.filled(((1u64 << SPEEDS[3].row_bits) + 1) * taps, 0.0f32)
+    fill_table(mut wide[0..], taps, SPEEDS[3].row_bits, CUTOFF, KAISER)
+    assert alias_of(wide, 30000.0, 96000, 48000) > -3.0
+}
+
+@tag("fidelity")
+test "a sweep comes through without a hole or a bump" {
+    // From 100 Hz to 19 kHz in one second. At `t` it has turned by the integral of its frequency.
+    let xs: Vec<f32> = []
+    for i in 0..44100 {
+        let t = i.to_f64() / 44100.0
+        xs.push((std.f64.sin(2.0 * std.f64.PI * (100.0 * t + 9450.0 * t * t)) * 0.5).to_f32())
+    }
+    let c = Clip.mono(44100, move xs).at_rate(48000)
+    let wrong: f64 = 0.0
+    for i in 480..47500 {
+        let t = i.to_f64() / 48000.0
+        let truth = std.f64.sin(2.0 * std.f64.PI * (100.0 * t + 9450.0 * t * t)) * 0.5
+        let off = (c.left[i].to_f64() - truth).abs()
+        // 60 dB below the sweep up to 17 kHz. From there to 19 kHz the slope of the filter takes at most
+        // half a decibel, which is 0.028 of the sweep's 0.5.
+        if 100.0 + 18900.0 * t < 17000.0 { wrong = std.f64.max(wrong, off) } else { assert off < 0.028 }
+    }
+    assert wrong < 0.0005
+}
+
+@tag("fidelity")
+test "a click stays one click: symmetric, in its place, and with all of its strength" {
+    let xs = Vec.filled(400, 0.0f32)
+    xs[200] = 1.0
+    let out = convert_with(xs, TABLE_0, 0.5, 780)
+    // Sample 200 of the source is sample 400 at twice the rate.
+    let sum: f32 = 0.0
+    for x in out { sum += x }
+    assert (sum - 2.0).abs() < 0.0001
+    assert (out[400] - 0.92).abs() < 0.001 && peak(out) == out[400]
+    for i in 1..48 { assert (out[400 - i] - out[400 + i]).abs() < 0.000001 }
+    for i in 0..350 { assert out[i].abs() < 0.0000001 }
+}
+
+/// The largest step of a full-scale sound that is faded out by `gain`.
+priv fn step_of_fade(frames: u64, gain: u64 -> f32) -> f32 {
+    let xs = wall(frames + 400)
+    for i in 0..xs.len() { xs[i] = xs[i] * if i < 200 { 1.0 } else if i >= 200 + frames { 0.0 } else { gain(i - 200) } }
+    largest_step(xs, 1.0)
+}
+
+@tag("fidelity")
+test "the step meter passes the mixer's fade and catches four broken ones" {
+    let good = Ramp { from: 1.0, to: 0.0, at: 0, frames: 128, shape: .Soft }
+    assert step_of_fade(128) { i => good.value(i) } < STEEPEST
+    // It stops at once, is far too short, forgets its last eighth, or moves once for each 16 samples.
+    assert step_of_fade(1) { _ => 0.0 } > STEEPEST
+    assert step_of_fade(32) { i => Ramp { frames: 32, ..good }.value(i) } > STEEPEST
+    assert step_of_fade(128) { i => if i < 112 { good.value(i) } else { 0.0 } } > STEEPEST
+    assert step_of_fade(128) { i => good.value(i / 16 * 16) } > STEEPEST
+}
+
+@tag("fidelity")
+test "noise through the whole mixer comes out as it went in, and a hidden gain error is caught" {
+    let rng = sack.Rng.seeded(21)
+    let xs: Vec<f32> = []
+    for _ in 0..9600 { xs.push(rng.range(-0.5, 0.5)) }
+    let m = Mixer.new()
+    let _ = m.play(m.add(Clip.mono(48000, move xs.clone())), pan: -1.0)
+    let out = channel(m.take(9600), 0)
+    let wrong: f32 = 0.0
+    let planted: f32 = 0.0
+    for i in 64..9400 {
+        wrong = std.f32.max(wrong, (out[i + LIMITER_DELAY] - xs[i]).abs())
+        planted = std.f32.max(planted, (out[i + LIMITER_DELAY] * 1.00001 - xs[i]).abs())
+    }
+    assert wrong < 0.000001 && planted > 0.000001
+}
+
+@tag("fidelity")
+test "at every pitch, what lies too high leaves nothing below 20 kHz" {
+    for pitch in [1.1f32, 1.39, 2.2, 3.9, 7.5] {
+        // Where the tone would lie after the pitch, in kHz. 24 is the limit.
+        for lands in [25.9f64, 28.5, 33.0, 41.0] {
+            let hz = lands * 1000.0 / pitch.to_f64()
+            if hz > 23900.0 { continue }
+            let m = Mixer.new()
+            let _ = m.play(m.add(Clip.mono(48000, move sine(hz, 0.5, 96000, 48000))), pan: -1.0, pitch: pitch)
+            let _ = m.take(1000)
+            let xs = channel(m.take(9600), 0)
+            let worst: f32 = -200.0
+            for i in 0..80 { worst = std.f32.max(worst, db_of(measure_tone(xs, 245.0 + 247.0 * i.to_f64(), 48000).level / 0.5)) }
+            assert worst < -60.0
+        }
+    }
+}
