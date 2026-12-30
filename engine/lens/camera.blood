@@ -13,7 +13,19 @@ pub struct Shot {
     pub jitter: math.Vec2 = math.Vec2.ZERO
     /// Counts the frames that `set_truth` adds up.
     pub index: u32 = 0
-    pub truth: bool = false
+    pub truth: Truth = Truth.Off
+}
+
+/// How a still scene is gathered into the picture that antialiasing is measured against.
+@derive(Copy, Eq, Show)
+pub enum Truth {
+    Off
+    /// Each sample counts for the pixel that it falls into: the sharpest right answer. A line thinner than a pixel jumps
+    /// from one pixel to the next when it moves.
+    Pixel
+    /// Samples also count for the pixels beside, the less the farther they are. A thin line then glides, so this one
+    /// is for measuring what lags behind.
+    Soft
 }
 
 /// What the light meter read a few frames ago.
@@ -41,7 +53,7 @@ pub service Camera {
     /// Adds up plain frames without end instead of using history. Many frames of a scene that stands still
     /// give the picture that antialiasing is measured against. It starts over with each call, and when the frame
     /// before is gone: after a cut, with another size, or on another card.
-    fn set_truth(on: bool);
+    fn set_truth(truth: Truth);
     fn reading() -> Reading;
 
     fn begin(frame: u32, now_ns: u64) -> Shot;
@@ -63,7 +75,7 @@ priv struct Memory {
     player: Player = Player {}
     table: Option<Table> = .None
     table_key: u64 = 1
-    truth: bool = false
+    truth: Truth = Truth.Off
     added: u32 = 0
     shot: Shot = Shot {}
     problem: Option<str> = .None
@@ -94,9 +106,9 @@ pub layer Held: Camera {
         }
     }
     fn table() -> (Table, u64) { std.sync.Shared.with_mutex(held) { mut m => (m.table.clone() ?? Table.neutral(), m.table_key) } }
-    fn set_truth(on: bool) {
+    fn set_truth(truth: Truth) {
         std.sync.Shared.with_mutex(held) { mut m =>
-            m.truth = on
+            m.truth = truth
             m.added = 0
         }
     }
@@ -126,16 +138,18 @@ priv fn Memory.begin(mut m: Memory, frame: u32, now_ns: u64) -> Shot {
     if m.problem is .None { m.problem = m.player.problem() }
     // A look with a mistake in it is not drawn, and the frame fails with the reason.
     if m.problem is .Some(_) { look = Look {} }
-    let scale = m.player.quality.scale()
-    if m.player.hold > 0.0 && !m.truth && m.player.quality != .Raw {
+    let how = m.player.antialiasing
+    let exact = m.truth != .Off
+    let scale = how.scale()
+    if m.player.hold > 0.0 && !exact && how.is_temporal() {
         if m.last_ns > 0 { m.hold = m.hold.after((now_ns - m.last_ns).to_f32() / 1e6, 1000.0 / m.player.hold) }
         scale = std.num.min(scale, STEPS[m.hold.step])
     }
     m.last_ns = now_ns
-    if m.truth { scale = 1.0 }
+    if exact { scale = 1.0 }
     m.shot = Shot {
-        look: m.player.over(look), player: m.player, scale, index: if m.truth { m.added } else { frame }, truth: m.truth
-        jitter: if m.truth { spread(m.added) } else if m.player.quality == .Raw { math.Vec2.ZERO } else { jitter(frame, scale) }
+        look: m.player.over(look), player: m.player, scale, index: if exact { m.added } else { frame }, truth: m.truth
+        jitter: if exact { spread(m.added, m.truth == .Soft) } else if how.is_temporal() { jitter(frame, scale) } else { math.Vec2.ZERO }
     }
     m.added += 1
     m.shot
@@ -143,6 +157,12 @@ priv fn Memory.begin(mut m: Memory, frame: u32, now_ns: u64) -> Shot {
 
 /// What is wrong with a player's settings. `.None` when they are fine.
 pub fn Player.problem(p: Player) -> Option<str> {
+    match p.antialiasing {
+        .Supersampled(n) => if n < 2 || n > 16 { return .Some("`Antialiasing.Supersampled($n)` is not possible. Give it 2 to 16 samples for each pixel, or take `.Off`") }
+        .Multisampled(n) => if n != 2 && n != 4 && n != 8 { return .Some("`Antialiasing.Multisampled($n)` is not possible. Cards have 2, 4 or 8 samples") }
+        _ => {}
+    }
+    if p.hold > 0.0 && !p.antialiasing.is_temporal() { return .Some("`Player.hold` draws the scene smaller, and only `.Temporal(..)` can bring back what that leaves out. Set `hold: 0.0`, or take `antialiasing: .Temporal(.Native)`") }
     if !(p.hold == 0.0 || (p.hold >= 10.0 && p.hold <= 1000.0)) { return .Some("`Player.hold` is ${p.hold}. It is frames a second, from 10 to 1000, or 0 to keep the quality") }
     if !(p.motion_blur >= 0.0 && p.motion_blur <= 1.0) { return .Some("`Player.motion_blur` is ${p.motion_blur}. It is a share of the game's, from 0 to 1") }
     if !(p.film_effects >= 0.0 && p.film_effects <= 1.0) { return .Some("`Player.film_effects` is ${p.film_effects}. It is a share of the game's, from 0 to 1") }
@@ -173,7 +193,11 @@ pub fn jitter(frame: u32, scale: f32) -> math.Vec2 {
 }
 
 /// Shifts without an end, for the truth. Roberts, "The unreasonable effectiveness of quasirandom sequences", 2018.
-priv fn spread(i: u32) -> math.Vec2 {
+priv fn spread(i: u32, soft: bool) -> math.Vec2 {
     let n = i.to_f64() + 0.5
-    math.Vec2.new((std.f64.fract(0.7548776662466927 * n) - 0.5).to_f32(), (std.f64.fract(0.5698402909980532 * n) - 0.5).to_f32())
+    let (x, y) = (std.f64.fract(0.7548776662466927 * n).to_f32(), std.f64.fract(0.5698402909980532 * n).to_f32())
+    if soft { math.Vec2.new(tent(x), tent(y)) } else { math.Vec2.new(x - 0.5, y - 0.5) }
 }
+
+/// Turns numbers spread evenly from 0 to 1 into places from -1 to 1 that lie thicker around 0, in a straight slope.
+priv fn tent(x: f32) -> f32 { if x < 0.5 { std.f32.sqrt(2.0 * x) - 1.0 } else { 1.0 - std.f32.sqrt(2.0 - 2.0 * x) } }

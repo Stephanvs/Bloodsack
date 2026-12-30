@@ -1,0 +1,105 @@
+/// Every kind of antialiasing beside the others: how close it comes to 64 samples a pixel, still and moving, and what
+/// it costs. The numbers are the table in the comment of `engine/lens`.
+namespace lens_check
+
+const CHOICES: [(str, lens.Antialiasing); 10] = [
+    ("off", .Off), ("filter", .Filter), ("multi4", .Multisampled(4)), ("multi8", .Multisampled(8)), ("super4", .Supersampled(4)), ("super9", .Supersampled(9))
+    ("native", .Temporal(.Native)), ("fine", .Temporal(.Fine)), ("balanced", .Temporal(.Balanced)), ("fast", .Temporal(.Fast))
+]
+
+/// What the still error is the mean of: thin lines, a fence, cut-out leaves, small triangles, plain boxes, and a floor
+/// that glitters.
+const LOOKED_AT: [str; 6] = ["wires", "fence", "cutouts", "dense", "solids", "floor"]
+
+/// One line for each choice. `error` is the mean FLIP of six still scenes. `flicker` is how much the error changes from
+/// frame to frame while the camera pans slowly over thin rods. `behind` is the share of the last frame that is still
+/// there behind a ball that crosses the picture, and `lines` the same for the rods. Then the error of each still scene.
+pub fn choices(mut s: Studio, folder: str, only: str) -> str needs { gpu.Driver, render.Passes, lens.Camera, std.sys.Fs } fails { gpu.Error, Unknown, std.sys.IoError } {
+    s.r.add_model(mut s.g, "lens/bar", bar())?
+    let look = lens.Look.plain()
+    let stills: Vec<(sack.Scene, reference.Picture)> = []
+    for name in LOOKED_AT {
+        let scene = s.scene(name)?
+        let truth = s.still(scene, look: look, truth: 64)?
+        if folder != "" { save("$folder/choice_${name}_truth.png", truth)? }
+        stills.push((scene, picture_of(truth)))
+    }
+    let paths: Vec<(str, sack.Scene, Vec<reference.Picture>)> = []
+    for x in [("rods", "wires"), ("rush", "solids")] {
+        let base = s.scene(x.1)?
+        let truth: Vec<reference.Picture> = []
+        for k in 0..FRAMES {
+            let shot = s.still(moment(base, x.0, k.to_i32()), look: look, truth: 64, soft: true)?
+            if folder != "" { save("$folder/choice_${x.0}_truth_$k.png", shot)? }
+            truth.push(picture_of(shot))
+        }
+        paths.push((x.0.clone(), base, truth))
+    }
+    let out = "choice     error   flicker  behind  lines   ${std.text.join([padded(n, 7) for n in LOOKED_AT], " ")}\n"
+    for w in CHOICES {
+        if only != "" && only != w.0 { continue }
+        let player = lens.Player { antialiasing: w.1 }
+        let sum = 0.0f64
+        let each = ""
+        for i in 0..stills.len() {
+            let mine = s.still(stills[i].0, look: look, player: player)?
+            if folder != "" { save("$folder/choice_${LOOKED_AT[i]}_${w.0}.png", mine)? }
+            if (try reference.compare(stills[i].1, picture_of(mine), .Standard)) is .Ok(x) {
+                sum += x.flip
+                each.push("  ${fixed(x.flip.to_f32(), 4)}")
+            }
+        }
+        let line = "${padded(w.0, 10)} ${fixed((sum / stills.len().to_f64()).to_f32(), 4)}  "
+        let ghosts = ""
+        for p in paths {
+            let shots = s.play(p.1, p.0, player, look)?
+            if folder != "" { for k in 0..shots.len() { save("$folder/choice_${p.0}_${w.0}_$k.png", shots[k])? } }
+            let mine: Vec<reference.Picture> = [picture_of(x) for x in shots]
+            let .Ok(score) = (try reference.compare_sequence(p.2, mine, [], 1.0)) else { continue }
+            if p.0 == "rods" {
+                line.push("${fixed(score.flicker.to_f32(), 5)}  ")
+                ghosts = fixed(score.ghost.to_f32(), 3)
+            } else { line.push("${fixed(score.ghost.to_f32(), 3)}   ") }
+        }
+        out.push("$line$ghosts$each\n")
+    }
+    out
+}
+
+/// GPU milliseconds of the whole frame for each choice, and how much that is more than without antialiasing. The choices
+/// take turns, and each number is the lower quartile of 24 runs: whatever else uses the card can only make a run longer.
+pub fn costs(mut s: Studio, only: str) -> str needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error, Unknown } {
+    let scene = s.scene("cutouts")?
+    lens.Camera.set_look(lens.Look.plain())
+    let out = "GPU milliseconds on ${s.g.caps().card}, ${s.g.caps().driver}, the lower quartile of 24 runs\nchoice       1920 x 1080     2560 x 1440\n"
+    let rows: Vec<Vec<f32>> = []
+    for size in [(1920u32, 1080u32), (2560, 1440)] {
+        let t = s.canvas(size.0, size.1)?
+        let all: Vec<Vec<f32>> = [[] for _ in CHOICES]
+        for round in 0..25u64 {
+            for i in 0..CHOICES.len() {
+                lens.Camera.set_player(lens.Player { antialiasing: CHOICES[i].1 })
+                for _ in 0..3 { s.frame(scene, t)? }
+                s.g.wait()
+                let ms = s.r.measure_frame(mut s.g, scene, t)?
+                // The first round wakes the card and makes the pipelines.
+                if round > 0 { all[i].push(ms) }
+            }
+        }
+        s.g.release_texture(t)
+        rows.push([quartile(v) for v in all])
+    }
+    for i in 0..CHOICES.len() {
+        if only != "" && only != CHOICES[i].0 { continue }
+        out.push("${padded(CHOICES[i].0, 12)} ${fixed(rows[0][i], 2)} (${signed(rows[0][i] - rows[0][0])})    ${fixed(rows[1][i], 2)} (${signed(rows[1][i] - rows[1][0])})\n")
+    }
+    out
+}
+
+priv fn quartile(v: Vec<f32>) -> f32 {
+    let x = v.clone()
+    x.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if x.is_empty() { 0.0 } else { x[x.len() / 4] }
+}
+
+priv fn signed(x: f32) -> str { if x < 0.0 { "-${fixed(-x, 2)}" } else { "+${fixed(x, 2)}" } }

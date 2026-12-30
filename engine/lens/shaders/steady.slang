@@ -11,7 +11,7 @@
 COMPUTE_FRAME;
 struct Mine
 {
-    float4 how;    // 0 history, 1 plain mean, 2 this frame alone; frames in the mean; 1 for a box in RGB; 1 without locks
+    float4 how;    // 0 history, 1 plain mean of frames, 2 this frame alone, 3 the mean of several samples a pixel; frames in the mean; 1 for a box in RGB, or for a soft mean; 1 without locks
     float4 keep;   // most frames of history at rest, in motion, the size of the box, frames a lock lives
 };
 COMPUTE_UNIFORM(Mine, mine, 1);
@@ -24,7 +24,7 @@ COMPUTE_SAMPLED(Sampler2D, last, 5);
 COMPUTE_SAMPLED(Sampler2D, past, 6);
 COMPUTE_READ(StructuredBuffer<float4>, meter, 7);
 COMPUTE_WRITE(RWTexture2D<float4>, steady, 0);      // light, and how many samples are in it
-COMPUTE_WRITE(RWTexture2D<float4>, past_now, 1);    // depth, key, the life of a lock
+COMPUTE_WRITE(RWTexture2D<float4>, past_now, 1);    // depth, key, lock and zone, and the depth of the thin thing they are for
 
 // The light of last frame between texels, with the sharp filter of Catmull and Rom in five reads.
 // Jimenez, "Filmic SMAA", 2016.
@@ -57,6 +57,62 @@ float3 into_box(float3 c, float3 middle, float3 reach)
     return most > 1 ? middle + d / most : c;
 }
 
+// Thin things. A line thinner than a pixel is missed by most frames, and what these frames show in its place says
+// nothing against it. Two numbers in the past protect it, packed into one: its lock, which is 1 where a sample has just
+// hit it and fades, and the zone around it. In the zone the past moves with the thin thing and is not held against
+// this frame's colours.
+//
+// The zone is three pixels wide each way for a reason. The filter that moves the past keeps a line in its place only
+// together with the faint dips that it makes beside it. Without those, a line lags a third of a pixel behind. Beside
+// something very bright the dips would show as a dark rim, so they have a limit. The sign of the number tells which side
+// the dips are on: it is negative for a thing that is darker than what is around it.
+static const float LOCKS = 31, ZONES = 63, ZONE_STEP = 21, DEEPEST_DIP = 0.1;
+float packed(float lock, float zone, float side) { return (round(saturate(lock) * LOCKS) * (ZONES + 1) + clamp(round(zone), 0, ZONES)) * side; }
+float lock_of(float x) { return floor(abs(x) / (ZONES + 1)) / LOCKS; }
+float zone_of(float x) { return abs(x) - floor(abs(x) / (ZONES + 1)) * (ZONES + 1); }
+
+// How much of a lock the past holds at a place between its pixels, for the thing at this depth: the part of each of
+// the four around it.
+float lock_at(float2 uv, float2 size, float expected, float slack)
+{
+    float2 at = uv * size - 0.5;
+    float2 corner = floor(at + 0.001), f = saturate(at - corner);
+    float sum = 0;
+    for (int i = 0; i < 4; i++) {
+        float2 o = float2(i & 1, i >> 1);
+        float4 held = TEXEL(past, corner + o, 1 / size);
+        if (abs(held.r - expected) > slack) continue;
+        float2 w = lerp(1 - f, f, o);
+        sum += w.x * w.y * lock_of(held.b);
+    }
+    return sum;
+}
+
+// The zone that reaches this place, and the depth, key and side of its thin thing. It grows by a pixel a frame, and each step
+// takes a third of it.
+float zone_at(float2 uv, float2 size, out float thin, out float key, out float side)
+{
+    float2 mid = floor(uv * size);
+    float best = 0;
+    thin = 0;
+    key = 0;
+    side = 1;
+    for (int i = 0; i < 9; i++) {
+        float2 o = float2(i % 3 - 1, i / 3 - 1);
+        float4 held = TEXEL(past, mid + o, 1 / size);
+        float z = zone_of(held.b) - (i == 4 ? 1 : ZONE_STEP);
+        if (z > best || (z == best && z > 0 && held.a > thin)) { best = z; thin = held.a; key = held.g; side = held.b < 0 ? -1 : 1; }
+    }
+    return best;
+}
+
+// Where a thing at this depth, seen through this pixel, was a frame ago.
+float2 place_before(float2 uv, float depth)
+{
+    float4 back = mul(frame.to_clip_last, float4(world_at(frame, uv + frame.lens.zw, depth), 1));
+    return float2(back.x, -back.y) / back.w * 0.5 + 0.5;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void steady_cs(uint3 id : SV_DispatchThreadID)
@@ -73,8 +129,9 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     bool boxed_in_rgb = mine.how.z > 0;
 
     if (mine.how.x == 1) {
-        // The truth: every sample counts the same, and nothing is dropped.
-        float3 c = TEXEL(hdr, near, frame.size.zw).rgb;
+        // The truth: every sample counts the same, and nothing is dropped. The soft one also takes samples from beside
+        // the pixel, where the shift has put them.
+        float3 c = TEXEL(hdr, mine.how.z > 0 ? int2(id.xy) : near, frame.size.zw).rgb;
         float n = mine.how.y;
         if (n > 0) c = lerp(TEXEL(last, id.xy, 1 / out_size).rgb, c, 1 / (n + 1));
         steady[id.xy] = float4(c, n + 1);
@@ -88,11 +145,27 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    if (mine.how.x == 3) {
+        // The samples that fall into this pixel. A very bright one counts less, or its edge would keep its steps.
+        float2 wide = frame.size.xy / out_size;
+        float2 from_ = id.xy * wide, to = from_ + wide;
+        float3 sum = 0;
+        float count = 0;
+        for (int y = int(floor(from_.y)); y < to.y; y++) for (int x = int(floor(from_.x)); x < to.x; x++) {
+            float2 w = min(float2(x, y) + 1, to) - max(float2(x, y), from_);
+            sum += squeeze(TEXEL(hdr, clamp(int2(x, y), 0, in_size - 1), frame.size.zw).rgb, k) * w.x * w.y;
+            count += w.x * w.y;
+        }
+        steady[id.xy] = float4(min(unsqueeze(sum / count, k), 60000), 1);
+        past_now[id.xy] = 0;
+        return;
+    }
+
     // The neighbours: the new light, the box that light of the past must fit into, and the nearest surface.
     float3 samples[9];
     float depths[9];
     float3 low = 1e9, high = -1e9, m1 = 0, m2 = 0;
-    float nearest = -1;
+    float nearest = -1, farthest = 1e9;
     int2 at_nearest = near;
     float reactive = 0;
     for (int i = 0; i < 9; i++) {
@@ -109,6 +182,7 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         m2 += c * c;
         float d = TEXEL(depth, p, frame.size.zw).r;
         depths[i] = d;
+        farthest = min(farthest, d);
         if (d > nearest) { nearest = d; at_nearest = p; }
     }
     m1 /= 9;
@@ -128,8 +202,11 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     // Is it the same thing? One neighbour of the past with the right distance and key is enough.
     bool usable = mine.how.x == 0 && frame.expose.w > 0 && all(before > 0) && all(before < 1) && (nearest <= 0 || then.w > 0);
     float expected = nearest > 0 ? frame.lens.x / then.w : 0;
-    float slack = (alone > 0.1 ? 0.15 : 0.04) * expected + 1e-5;
-    float lock = 0;
+    // Toward the horizon the next row lies much farther away, and a small shift of the picture shows another place.
+    // The smaller step on each axis is the slope of the surface itself, and not of an edge.
+    float slope = min(abs(depths[1] - depths[4]), abs(depths[7] - depths[4])) + min(abs(depths[3] - depths[4]), abs(depths[5] - depths[4]));
+    float slack = (alone > 0.1 ? 0.15 : 0.04) * expected + min(slope * 2, 0.5 * expected) + 1e-5;
+    float lock = 0, zone = 0, thin = 0, far_thin = 0, side = 1;
     bool same = false;
     if (usable) {
         float2 half_texel = 0.5 / out_size;
@@ -137,35 +214,33 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         float4 k0 = past.GatherGreen(before - half_texel), k1 = past.GatherGreen(before + half_texel);
         same = any(abs(d0 - expected) < slack && abs(k0 - key) < 0.5) || any(abs(d1 - expected) < slack && abs(k1 - key) < 0.5);
         if (mine.how.w == 0 && alone < 0.1) {
-            // A thin thing that this frame has missed. The past knows its distance, and with that where it is now.
-            float4 l0 = past.GatherBlue(before - half_texel), l1 = past.GatherBlue(before + half_texel);
-            float far0 = 0;
-            for (int g = 0; g < 4; g++) {
-                if (l0[g] > 0.02) far0 = max(far0, d0[g]);
-                if (l1[g] > 0.02) far0 = max(far0, d1[g]);
+            // Is a thin thing near that this frame may have missed? The past knows its distance, and with that where it
+            // was. The camera may have come closer since.
+            float held_key;
+            zone = zone_at(before, out_size, thin, held_key, side);
+            if (zone > 0) {
+                float closer = dot(frame.eye.xyz - frame.eye_last.xyz, -frame.to_view[2].xyz);
+                thin = frame.lens.x / max(frame.lens.x / max(thin, 1e-7) - closer, frame.lens.x);
+                before = place_before(uv, thin);
+                zone = zone_at(before, out_size, far_thin, held_key, side);
             }
-            if (far0 > nearest * 1.02 + 1e-5) {
-                float4 back = mul(frame.to_clip_last, float4(world_at(frame, uv + frame.lens.zw, far0), 1));
-                float2 there = float2(back.x, -back.y) / back.w * 0.5 + 0.5;
-                float4 held = past.SampleLevel(there, 0);
-                if (held.b > 0.02 && abs(held.r - far0) < 0.04 * far0) {
-                    before = there;
-                    speed = length((there - uv) * out_size);
-                    nearest = far0;
-                    key = held.g;
-                    lock = held.b;
-                    same = true;
-                }
-            } else if (nearest > 0) {
-                float4 held = past.SampleLevel(before, 0);
-                if (abs(held.r - expected) < slack) lock = held.b;
+            // What stands before it hides it.
+            if (zone > 0 && nearest < thin * 1.02 + 1e-5 && all(before > 0) && all(before < 1)) {
+                speed = length((before - uv) * out_size);
+                lock = lock_at(before, out_size, far_thin, 0.04 * far_thin);
+                same = true;
+                if (nearest < thin * 0.98 && lock > 0.02) { nearest = thin; key = held_key; }
+            } else {
+                zone = 0;
+                thin = 0;
+                before = uv + moved;
             }
         }
     }
 
     // The new light: the samples around, each by how near it lies to the middle of this pixel.
     float4 old = usable ? history(before, out_size) : 0;
-    float n = same || lock > 0.05 ? min(old.a, lerp(mine.keep.x, mine.keep.y, saturate(speed * 0.5))) : 0;
+    float n = same ? min(old.a, lerp(mine.keep.x, mine.keep.y, saturate(speed * 0.5))) : 0;
     // Until there is a past, a wider filter hides the steps.
     float sharp = lerp(1.1, 6, saturate(n / 8));
     float3 fresh = 0;
@@ -194,10 +269,20 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     bool4 near_out = bool4(depths[0] < depths[4] * 0.98, depths[2] < depths[4] * 0.98, depths[6] < depths[4] * 0.98, depths[8] < depths[4] * 0.98);
     ridge = ridge && (near_in.x || near_in.y || near_out.x) && (near_in.x || near_in.z || near_out.y)
         && (near_in.w || near_in.y || near_out.z) && (near_in.w || near_in.z || near_out.w);
+    // Three in a row on one side belong to something thick, and this is only its tip, such as the rim of a leaf.
+    ridge = ridge && (near_in.x || near_out.x || near_out.y) && (near_in.w || near_out.z || near_out.w)
+        && (near_in.y || near_out.x || near_out.z) && (near_in.z || near_out.y || near_out.w);
     float2 off = near + 0.5 - jitter - q;
     bool hit = all(abs(off * out_size * frame.size.zw) < 0.75);
     lock = max(lock - 1 / mine.keep.w, 0);
-    if (ridge && hit && alone < 0.1 && mine.how.w == 0) lock = 1;
+    if (ridge && hit && alone < 0.1 && mine.how.w == 0) {
+        lock = 1;
+        thin = nearest;
+        side = mid < m1.x ? -1 : 1;
+    }
+    // Where the thing fills all nine, this frame has missed nothing.
+    float kept = zone > 0 && farthest < thin * 0.98 ? 1 : 0;
+    if (lock > 0.25) zone = ZONES;
 
     float3 result = fresh;
     if (n > 0) {
@@ -205,7 +290,9 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         if (!boxed_in_rgb) was = to_ycc(was);
         float3 a = max(low, m1 - spread * mine.keep.z), b = min(high, m1 + spread * mine.keep.z);
         float3 fit = into_box(was, (a + b) * 0.5, (b - a) * 0.5);
-        fit = lerp(fit, was, saturate(lock * 4) * (1 - reactive));
+        float3 dip = side > 0 ? max(was, low * (1 - DEEPEST_DIP)) : min(was, high * (1 + DEEPEST_DIP));
+        was = boxed_in_rgb ? dip : float3(dip.x, was.yz);
+        fit = lerp(fit, was, kept * (1 - reactive));
         n *= 1 - 0.7 * saturate(reactive * 2);
         result = lerp(fit, fresh, closest / (n + closest));
     }
@@ -213,5 +300,5 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     result = unsqueeze(max(result, 0), k);
     if (any(isnan(result)) || any(isinf(result))) result = 0;
     steady[id.xy] = float4(min(result, 60000), n + closest);
-    past_now[id.xy] = float4(max(nearest, 0), key, lock, 0);
+    past_now[id.xy] = float4(max(nearest, 0), key, packed(lock, zone, side), thin);
 }

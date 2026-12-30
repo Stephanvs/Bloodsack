@@ -13,6 +13,7 @@
 /// | `lens_speed`, `lens_streaks` | `.Lens`, with a shutter | `lens_streaked`: blur of what moves |
 /// | `lens_glow` | `.Lens` | `lens_glow1` to `lens_glow6`: light that the lens scatters |
 /// | `lens_film` | `.Tone` | `picture`, in place of the engine's `tone` |
+/// | `lens_steps`, `lens_parts`, `lens_smooth` | `.Tone`, with `Antialiasing.Filter` | `picture` without its steps |
 ///
 /// The engine's `overlay` draws the interface and 2D things after all of them, in the pixels of the window.
 /// Nothing here reads `picture`, so text never gets into the past, the glow or the grain.
@@ -56,7 +57,10 @@ pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera } {
         plan.scale = shot.scale
         plan.jitter = shot.jitter
         // Textures may be sharper than one frame could show, because sixteen frames show it together.
-        plan.mip_bias = if shot.truth { -3.0 } else if shot.player.quality == .Raw { 0.0 } else { std.f32.log2(shot.scale) - 0.5 }
+        let how = shot.player.antialiasing
+        plan.mip_bias = if shot.truth != .Off { -3.0 } else if how.is_temporal() { std.f32.log2(shot.scale) - 0.5 } else { 0.0 }
+        plan.gathers = shot.truth != .Off || how.is_temporal()
+        if how is .Multisampled(n) { plan.samples = n }
         plan.drop("tone")
         let (table, table_key) = Camera.table()
         plan.pass("lens_table", at: .Prepare, by: .Compute, key: table_key, makes: [render.Make { name: "lens_table", size: .Fixed { width: table.side, height: table.side }, shape: .Volume, layers: table.side }])
@@ -67,7 +71,8 @@ pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera } {
         plan.pass("lens_steady", at: .Lens, by: .Both, reads: ["hdr", "lens_solid", "depth", "motion", "ambient", "steady.last", "lens_past.last", "lens_meter"], makes: [
             render.Make { name: "steady", size: .Picture, keep: true }, render.Make { name: "lens_past", size: .Picture, keep: true }
         ])
-        if shot.look.reflections > 0.0 && shot.player.quality != .Raw {
+        // Edges with several samples hold their light already, so nothing can be added to it.
+        if shot.look.reflections > 0.0 && !(how is .Multisampled(_)) {
             plan.pass("lens_rays", at: .Ambient, by: .Compute, reads: ["depth", "surface", "motion", "steady.last"], makes: [render.Make { name: "lens_rays", size: .Half }])
             // By both ways, so that the renderer can scale what is kept when `plan.scale` changes.
             plan.pass("lens_mirror", at: .Ambient, by: .Both, reads: ["lens_rays", "depth", "surface", "motion", "lens_mirror.last"], makes: [render.Make { name: "lens_mirror", size: .Half, keep: true }])
@@ -91,7 +96,13 @@ pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera } {
             }
             plan.pass("lens_glow", at: .Lens, reads: [light.clone()], makes: glows)
         }
-        plan.pass("lens_film", at: .Tone, reads: [light.clone(), if shot.look.glow > 0.0 { glow_name(0) } else { light.clone() }, "lens_grade", "lens_meter"], writes: ["picture"])
+        let read: Vec<str> = [light.clone(), if shot.look.glow > 0.0 { glow_name(0) } else { light.clone() }, "lens_grade", "lens_meter"]
+        if how is .Filter && shot.truth == .Off {
+            plan.pass("lens_film", at: .Tone, reads: read, makes: [render.Make { name: "lens_shown", size: .Picture, format: .Rgba8Srgb }])
+            plan.pass("lens_steps", at: .Tone, reads: ["lens_shown"], makes: [render.Make { name: "lens_steps", size: .Picture, format: .Rg8 }])
+            plan.pass("lens_parts", at: .Tone, reads: ["lens_steps"], makes: [render.Make { name: "lens_parts", size: .Picture, format: .Rgba8 }])
+            plan.pass("lens_smooth", at: .Tone, reads: ["lens_shown", "lens_parts"], writes: ["picture"])
+        } else { plan.pass("lens_film", at: .Tone, reads: read, writes: ["picture"]) }
     }
 
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
@@ -114,9 +125,9 @@ pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera } {
             }
             "lens_steady" => {
                 // The past is black, so it must not count.
-                if shot.truth && !f.view.steady { shot = Camera.start_over() }
-                let how: f32 = if shot.truth { 1.0 } else if shot.player.quality == .Raw { 2.0 } else { 0.0 }
-                steady(mut g, mut c, mut f, [how, shot.index.to_f32(), 0.0, 0.0, 32.0, 10.0, 1.25, 20.0 / (shot.scale * shot.scale)])?
+                if shot.truth != .Off && !f.view.steady { shot = Camera.start_over() }
+                let how: f32 = if shot.truth != .Off { 1.0 } else { match shot.player.antialiasing { .Temporal(_) => 0.0, .Supersampled(_) => 3.0, _ => 2.0 } }
+                steady(mut g, mut c, mut f, [how, shot.index.to_f32(), if shot.truth == .Soft { 1.0 } else { 0.0 }, 0.0, 32.0, 10.0, 1.25, 20.0 / (shot.scale * shot.scale)])?
             }
             "lens_rays" => f.compute(mut g, mut c, .{}) { rays_cs() }?
             "lens_mirror" => f.compute(mut g, mut c, .{}) { mirror_cs() }?
@@ -131,9 +142,12 @@ pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera } {
             "lens_glow" => glow(mut g, mut c, mut f, shot.look.finished())?
             "lens_film" => {
                 let l = shot.look
-                let sharp = if shot.truth || shot.player.quality == .Raw { 0.0 } else { l.sharpness }
+                let sharp = if shot.truth != .Off || shot.player.antialiasing == .Off { 0.0 } else { l.sharpness }
                 f.cover(mut g, mut c, numbers: [l.glow, sharp, l.vignette, l.fringe, l.grain, (f.view.frame % 1024).to_f32(), 0.0, 0.0]) { film_fs() }?
             }
+            "lens_steps" => f.cover(mut g, mut c, .{}) { smooth_steps_fs() }?
+            "lens_parts" => f.cover(mut g, mut c, .{}) { smooth_parts_fs() }?
+            "lens_smooth" => f.cover(mut g, mut c, .{}) { smooth_fs() }?
             _ => render.Passes.run(mut g, mut c, mut f)?
         }
     }

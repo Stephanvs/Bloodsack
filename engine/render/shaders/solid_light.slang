@@ -28,6 +28,14 @@ Out solid_fs(Seen i, bool front : SV_IsFrontFace) { return write(i, shade(i, fro
 [shader("fragment")]
 Out cut_fs(Seen i, bool front : SV_IsFrontFace) { return write(i, shade(i, front, true)); }
 
+// All light of a cut-out thing in one colour. `glass_fs` is the same for solid things.
+[shader("fragment")]
+float4 whole_cut_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
+{
+    Lit x = shade(i, front, true);
+    return float4(min(x.direct + x.around, 60000), 1);
+}
+
 [shader("fragment")]
 float4 glass_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
 {
