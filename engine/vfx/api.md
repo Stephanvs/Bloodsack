@@ -42,7 +42,7 @@ pub struct Vfx {
 pub fn Vfx.open(mut g: gpu.Gpu, mut stage: fx.Stage, how: Options = Options {}) -> Vfx needs { gpu.Driver } fails { Trouble }
 
 /// `open` for a stage that its game has moved to the card already, with `Stage.move_to_card`.
-pub fn Vfx.open_for(mut g: gpu.Gpu, stage: fx.Stage, how: Options = Options {}) -> Vfx needs { gpu.Driver } fails { Trouble }
+pub fn Vfx.open_for<S: fx.Playable>(mut g: gpu.Gpu, stage: S, how: Options = Options {}) -> Vfx needs { gpu.Driver } fails { Trouble }
 
 /// Releases everything it has on the card.
 pub fn Vfx.close(mut g: gpu.Gpu, move v: Vfx) needs { gpu.Driver }
@@ -51,8 +51,9 @@ pub fn Vfx.close(mut g: gpu.Gpu, move v: Vfx) needs { gpu.Driver }
 /// drawing. `seen` is what the camera saw last, for effects that bounce off the scene.
 pub fn Vfx.play(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, mut stage: fx.Stage, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
 
-/// `play` for orders that `fx.Stage.hand_over` set aside, so the stage itself stays as it is.
-pub fn Vfx.play_orders(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: fx.Stage, move orders: fx.Orders, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
+/// `play` for orders that `fx.Stage.hand_over` set aside, so the stage itself stays as it is. Like `look`, it takes the
+/// stage or the `fx.Sheet` that the stage has written.
+pub fn Vfx.play_orders<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: S, move orders: fx.Orders, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
 
 /// Gives the card the game's own pictures. `fx.Sprite.Image(0)` is the first of them. Colours are
 /// sRGB, and cover is not multiplied in.
@@ -69,7 +70,7 @@ pub fn Vfx.draw_solids(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, onto: gp
 /// Makes the quads of one view, and the lists of the lights in it. Call it after `play`, and before
 /// what the scene is lit by, if particles light it. It may be called for several views, each
 /// followed by its `draw`.
-pub fn Vfx.look(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: fx.Stage, view: View, around: Around, style: Style = Style {}) needs { gpu.Driver } fails { Trouble }
+pub fn Vfx.look<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: S, view: View, around: Around, style: Style = Style {}) needs { gpu.Driver } fails { Trouble }
 
 /// What `draw` reads besides the quads.
 @derive(Copy)

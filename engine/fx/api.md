@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 144
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 147
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -21,6 +21,7 @@ functions of the package, in the namespace `fx`.
 | `orders` | What a stage hands to a graphics card that plays its particles |
 | `picture` | What a playing effect looks like at one moment, ready for instance buffers |
 | `run` | One playing effect |
+| `sheet` | The little of a stage that a graphics card needs for a picture |
 | `sight` | What a camera sees of the effects: far ones count for less, and ones out of view sleep |
 | `sprite` | The built-in pictures, computed instead of loaded |
 | `stage` | All effects of a game together: the ones it knows, the ones that play, and one budget for them |
@@ -877,8 +878,12 @@ pub fn Stage.hand_over(mut s: Stage)
 /// The orders that `hand_over` set aside.
 pub fn Stage.handed_over(s: Stage) -> view Orders
 
-/// How often `hand_over` ran. A new number means new orders.
-pub fn Stage.turns(s: Stage) -> u64
+/// A number that stands for all orders that were handed over so far, one after the other. Two stages with the same
+/// number have told a card the same.
+pub fn Stage.story(s: Stage) -> u64
+
+/// `story` before the last `hand_over`. A card that has played up to there can go on with `handed_over`, and no other.
+pub fn Stage.story_before(s: Stage) -> u64
 
 /// Orders for a card that has none of the stage's particles, such as after a snapshot came back. What flew is gone.
 /// What streams fills up again with the orders that follow.
@@ -1121,6 +1126,40 @@ pub fn Run.particle(r: Run, i: u32, k: u64) -> Particle
 
 /// The bytes that the particles alive now take.
 pub fn Run.bytes(r: Run) -> u64
+```
+
+## `sheet.blood`: The little of a stage that a graphics card needs for a picture
+
+```blood
+/// What a card asks of the effects it plays. A `Stage` answers it, and so does the `Sheet` that it leaves for whoever
+/// draws later.
+pub trait Playable {
+    /// The most particles alive in all effects together.
+    fn budget(s: Self) -> u32
+    /// Whether a card has the particles, and how many steps were not handed to it yet.
+    fn is_on_card(s: Self) -> bool
+    fn waiting(s: Self) -> u64
+    /// How many effects are known, what each is called, and its flat form.
+    fn learned(s: Self) -> u64
+    fn name(s: Self, kind: Kind) -> str
+    fn flat(s: Self, kind: Kind) -> view Flat
+    /// See `Stage.looks` and `Stage.shows`.
+    fn looks(s: Self) -> Vec<u32>
+    fn shows(s: Self) -> u32
+}
+
+/// What a picture needs of a stage besides its orders: where its emitters are and how they look, without particles.
+/// Whoever draws later than the game steps keeps one, and brings it up to date with `Stage.write_sheet`.
+pub struct Sheet {
+    // private state
+}
+
+/// An empty one, for `Stage.write_sheet`.
+pub fn Sheet.new() -> Sheet
+
+/// Brings a sheet up to this moment. The effects themselves are copied only when the stage knows another number of
+/// them, or with `anew`, which is for a sheet that may be of another stage.
+pub fn Stage.write_sheet(s: Stage, mut out: Sheet, anew: bool = false)
 ```
 
 ## `sight.blood`: What a camera sees of the effects: far ones count for less, and ones out of view sleep

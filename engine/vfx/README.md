@@ -24,6 +24,18 @@ Nothing else changes. `stage.burst(blast, place)` and `fx.Playing.of(torch)` wor
 
 An effect that gameplay reads belongs in a second stage that has no card. Both give the same particles.
 
+A program that draws later than the game steps does not copy the stage. It keeps an `fx.Sheet`, which holds what a picture needs and no particles:
+
+```blood
+w.fx.stage.hand_over()
+w.fx.stage.write_sheet(mut sheet)
+// Later, without the world:
+cards.play_orders(mut gpu, mut c, sheet, move orders)?
+cards.look(mut gpu, mut c, sheet, view, light)?
+```
+
+`engine/scenery` does this for a game, so a game writes none of it.
+
 ## What there is
 
 | For | Call |
