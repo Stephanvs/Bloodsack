@@ -21,6 +21,6 @@ float4 cut_shadow_fs(Dark i) : SV_Target
     }
     Taps taps = taps_of(ddx(uv), ddy(uv));
     float whole = cut.cutoff.x / max(cut.base.a, 1e-6);
-    if (!drawn_at(read(base_map, uv, taps).a, whole, cut.thin, cut.cutoff.w, level_of(taps, cut.cutoff.yz), longest_of(taps, cut.cutoff.yz), i.pos.xy, false, 0)) discard;
+    if (!drawn_at(read(base_map, uv, taps).a, whole, 1, cut.thin, cut.cutoff.w, level_of(taps, cut.cutoff.yz), longest_of(taps, cut.cutoff.yz), i.pos.xy, false, 0)) discard;
     return 0;
 }

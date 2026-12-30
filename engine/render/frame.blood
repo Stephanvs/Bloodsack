@@ -147,41 +147,66 @@ fn Frame.fits(f: Frame, order: Order, last: View) -> bool {
 
 /// Takes over a new `Plan.scale`. What follows the picture stays as it is, and what is kept for the next
 /// frame is scaled, so a change of scale is not a cut.
+///
+/// Every new texture is made before anything is recorded. A driver keeps what a list uses until that list is done, so
+/// after a failure in the middle the old ones could not give their memory back.
 fn Frame.rescale(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, order: Order, last: View) needs { gpu.Driver } fails { gpu.Error } {
     // The textures fit, but the keys of its passes may be new.
     f.order = order.clone()
     if last.width == f.view.width && last.height == f.view.height { return }
-    for i in 0..f.order.needs.len() {
-        let slot = f.slots[i]
-        let first = for k in 0..i { if f.slots[k] == slot { break false } } else { true }
-        let m = f.order.needs[i].make.clone()
-        if !first || m.bytes > 0 || m.size.of_picture() || m.size is .Fixed { .. } { continue }
-        let uses = gpu.TextureUse { sampled: m.samples == 1 }
-        for k in 0..f.order.needs.len() {
-            if f.slots[k] != slot { continue }
-            uses.target = uses.target || f.order.needs[k].target
-            uses.compute_write = uses.compute_write || f.order.needs[k].written
+    let fresh: Vec<Fresh> = []
+    let made = try { for i in 0..f.order.needs.len() { f.make_again(mut g, i, mut fresh)? } }
+    if made is .Err(e) {
+        for x in fresh {
+            g.release_texture(x.texture)
+            if x.other is .Some(t) { g.release_texture(t) }
         }
-        let (width, height) = m.size.pixels(f.view.width, f.view.height)
-        let spec = gpu.TextureSpec { width, height, format: m.format, uses, shape: m.shape, layers: m.layers, mips: m.mips, samples: m.samples }
+        fail e.clone()
+    }
+    for x in fresh {
+        let m = f.order.needs[x.need].make.clone()
+        let slot = f.slots[x.need]
         let old = f.held[slot]
-        let made = g.texture(spec)?
-        g.name_texture(made, m.name)
-        f.held[slot].texture = .Some(made)
-        // Before anything else can fail, so that it is not forgotten.
+        f.held[slot].texture = .Some(x.texture)
         if old.texture is .Some(t) { g.release_texture(t) }
-        if old.other is .Some(before) {
-            let next = g.texture(spec)?
-            g.name_texture(next, "${m.name}, last frame's")
+        if old.other is .Some(before) && x.other is .Some(next) {
             f.held[slot].other = .Some(next)
-            if uses.target && !m.format.is_depth() && m.layers == 1 && m.mips == 1 { c.blit(before, next) } else { f.view.steady = false }
+            if x.target && !m.format.is_depth() && m.layers == 1 && m.mips == 1 { c.blit(before, next) } else { f.view.steady = false }
             g.release_texture(before)
         }
-        for p in f.order.passes { if p.key != 0 && p.makes.any({ x => x.name == m.name }) { let _ = f.keys.remove(p.name) } }
+        for p in f.order.passes { if p.key != 0 && p.makes.any({ y => y.name == m.name }) { let _ = f.keys.remove(p.name) } }
     }
 }
 
-priv fn Frame.release(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } {
+/// A texture in a new size for one of the needs, and the one that holds last frame's.
+priv struct Fresh { need: u64, texture: gpu.Texture, other: Option<gpu.Texture>, target: bool }
+
+/// Makes the textures of one need again, when its size follows the drawn scene.
+priv fn Frame.make_again(f: Frame, mut g: gpu.Gpu, i: u64, mut out: Vec<Fresh>) needs { gpu.Driver } fails { gpu.Error } {
+    let slot = f.slots[i]
+    let first = for k in 0..i { if f.slots[k] == slot { break false } } else { true }
+    let m = f.order.needs[i].make.clone()
+    if !first || m.bytes > 0 || m.size.of_picture() || m.size is .Fixed { .. } { return }
+    let uses = gpu.TextureUse { sampled: m.samples == 1 }
+    for k in 0..f.order.needs.len() {
+        if f.slots[k] != slot { continue }
+        uses.target = uses.target || f.order.needs[k].target
+        uses.compute_write = uses.compute_write || f.order.needs[k].written
+    }
+    let (width, height) = m.size.pixels(f.view.width, f.view.height)
+    let spec = gpu.TextureSpec { width, height, format: m.format, uses, shape: m.shape, layers: m.layers, mips: m.mips, samples: m.samples }
+    let made = g.texture(spec)?
+    g.name_texture(made, m.name)
+    out.push(Fresh { need: i, texture: made, other: .None, target: uses.target })
+    if f.held[slot].other is .Some(_) {
+        let next = g.texture(spec)?
+        g.name_texture(next, "${m.name}, last frame's")
+        out[out.len() - 1].other = .Some(next)
+    }
+}
+
+/// Lets go of every texture and buffer of the passes. The next frame makes them again.
+fn Frame.release(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } {
     for h in f.held {
         if h.texture is .Some(t) { g.release_texture(t) }
         if h.other is .Some(t) { g.release_texture(t) }
