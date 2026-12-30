@@ -91,7 +91,7 @@ A fourth cause lies in no single part. Pushing out an overlap lifts a box a litt
 
 ## What chance does to these numbers
 
-A pile is chaos. A change in the last digit of the stiffness gives another pile, and one run says little. Forty runs with tiny changes, for the solver before and after the direct joints:
+A pile is chaos. A change in the last digit of the stiffness gives another pile, and one run says little. So `phys3_check.main` measures 24 of each. Forty runs with tiny changes, for the solver before and after the direct joints:
 
 | Measure | Before: median, mean, worst | Now: median, mean, worst |
 |---|---|---|
@@ -102,11 +102,40 @@ A pile is chaos. A change in the last digit of the stiffness gives another pile,
 | Pile of 300: bodies awake after 6 s | 18, 22, 45 | 18, 20, 57 |
 | Pile of 300: steps until all sleep | 463, 589, never in 2,000 | 484, 586, never in 2,000 |
 
+And 72 runs each before and after the changes for speed below, where no other number is given:
+
+| Measure | Before: median, mean, worst | Now: median, mean, worst |
+|---|---|---|
+| Bowl: deepest overlap from second 2 to 10, mm | 25, 28, 114 | 22, 26, 107 |
+| Pile of 240 to 311: deepest overlap from second 1 to 6, mm | 15, 16, 43 | 18, 17, 31 |
+| Pile of 240 to 311: bodies awake after 6 s | 17, 19, 71 | 15, 19, 53 |
+| 96 piles: steps until all sleep | 500, 627, two never in 2,400 | 462, 522, 1,626 |
+| 24 crooked towers of 20, 8 substeps: drift in 50 s, mm | 5.0, 5.1, 6.7 | 4.8, 4.8, 5.5 |
+
+A straight stack is chaos too. Nothing but rounding tells it which way to lean, and one run of ten straight boxes swayed by 10 mm before and by 21 mm after. Forty-eight stacks that began a little crooked swayed the same in both, to within half a percent.
+
+Turning the normals of a carried contact with the bodies changed none of these numbers. Solving every second pass backwards made all of them worse, and no pile fell asleep any more: each substep starts from what the last one ended with, and that only fits when the order stays.
+
 ## Speed
 
-- **Eight contacts at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD.
+A step of 5,000 boxes goes through about 10 MB of data. The arithmetic is quick. The wait for memory is what costs, and all the more when other programs use the same cache. Most of the points below are about that.
+
+- **Eight at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD. So is what each body needs before the solver and after it.
+- **One plane, two numbers.** All points of a contact patch lie across its normal. The arm of a point is the arm of the middle and two lengths along the tangents, for both bodies. A push then takes two multiplications where it took twelve.
 - **Blocks.** Bodies are split by place into blocks of at most 320, which can be solved on different threads. Contacts between blocks and all joints wait for a sequential part, the seam. The split depends only on the bodies, so one thread and many give the same bits.
-- **A budget of movement.** A pair of shapes is looked at again only after the two have moved 3 mm against each other. Until then its contacts follow the bodies.
+- **A substep in one visit.** Without joints a block does both passes of a substep at once. The second pass finds the contacts in the cache of its core, and threads meet once in a substep and not three times.
+- **Pairs in the order of the blocks.** A job goes on with bodies it has just seen.
+- **A budget of movement.** A pair of shapes is looked at again only after the two have moved 3 mm against each other. What they do together does not count. Until then its contacts follow the bodies.
+- **A tree that trades branches.** The tree of boxes swaps a child with a grandchild when that makes a box smaller (Kensler, 2008). Before, it evened out the heights, and after the boxes had landed a search went through 280 nodes. Now it goes through 60. Neighbours are put in the order of their numbers, so the shape of the tree has no say in the result.
+
+5,000 awake boxes on an otherwise quiet Ryzen AI 9 HX 370, before and after these changes. Medians of five runs before, and of three after:
+
+| Step, ms | Before: median, p95 | Now: median, p95 |
+|---|---|---|
+| One thread | 6.46, 8.75 | 4.89, 6.70 |
+| All threads | 2.97, 4.01 | 2.50, 2.84 |
+
+Other programs on the same processor can double these times.
 
 ## Choices that follow
 
@@ -126,5 +155,6 @@ A pile is chaos. A change in the last digit of the stiffness gives another pile,
 - Elmer Gilbert, Daniel Johnson, Sathiya Keerthi, "A fast procedure for computing the distance between complex objects in three-dimensional space", 1988.
 - Dirk Gregorius, "The Separating Axis Test between Convex Polyhedra", GDC 2013, for the test of edge pairs on the Gauss map.
 - Christer Ericson, "Real-Time Collision Detection", 2005, for closest points on segments and triangles.
+- Andrew Kensler, "Tree Rotations for Improving Bounding Volume Hierarchies", 2008.
 
 Apart from the Solver2D page, which was read for this comparison, these are cited from memory. No library's source code was read or ported.

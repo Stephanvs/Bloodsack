@@ -10,14 +10,15 @@ priv struct Node {
     priv parent: u32
     /// `NONE` for a leaf.
     priv left: u32
+    /// For a leaf, how often it moved without a new place in the tree.
     priv right: u32
     /// The caller's number, on a leaf. The next free node, on a node that is not in use.
     priv item: u32
     priv height: u32
 }
 
-/// Items with a box each. Insertion keeps the total surface of the boxes small, and rotations keep
-/// the tree shallow, so a query visits few nodes.
+/// Items with a box each. Insertion and rotations both keep the total surface of the boxes small, so a
+/// query visits few nodes.
 struct Tree {
     priv nodes: Vec<Node> = []
     priv root: u32 = NONE
@@ -57,7 +58,7 @@ priv fn give_node(mut t: Tree, at: u32) {
 
 /// Adds an item and returns its leaf, which names it from then on.
 fn Tree.insert(mut t: Tree, bounds: Bounds, item: u32) -> u32 {
-    let leaf = take_node(mut t, Node { bounds, parent: NONE, left: NONE, right: NONE, item, height: 0 })
+    let leaf = take_node(mut t, Node { bounds, parent: NONE, left: NONE, right: 0, item, height: 0 })
     link(mut t, leaf)
     t.count += 1
     leaf
@@ -72,7 +73,20 @@ fn Tree.remove(mut t: Tree, leaf: u32) {
 
 /// Gives an item a new box.
 fn Tree.move_to(mut t: Tree, leaf: u32, bounds: Bounds) {
+    let parent = t.nodes[leaf.to_u64()].parent
+    if parent != NONE {
+        // Most things move by a little, and stay beside what they were beside. After a few times that is no
+        // longer sure, and it is time for a new place.
+        let around = t.nodes[parent.to_u64()].bounds
+        if t.nodes[leaf.to_u64()].right < STAYS && around.join(bounds).area() <= 1.3 * around.area() {
+            t.nodes[leaf.to_u64()].bounds = bounds
+            t.nodes[leaf.to_u64()].right += 1
+            refit(mut t, parent)
+            return
+        }
+    }
     unlink(mut t, leaf)
+    t.nodes[leaf.to_u64()].right = 0
     t.nodes[leaf.to_u64()].bounds = bounds
     link(mut t, leaf)
 }
@@ -99,7 +113,8 @@ priv fn link(mut t: Tree, leaf: u32) {
     let above = t.nodes[at.to_u64()].parent
     let sibling = t.nodes[at.to_u64()]
     let joint = take_node(mut t, Node {
-        bounds: sibling.bounds.join(box), parent: above, left: at, right: leaf, item: NONE, height: sibling.height + 1,
+        // `refit` gives it a height. As it is, it counts as changed, and the walk goes on above it.
+        bounds: sibling.bounds.join(box), parent: above, left: at, right: leaf, item: NONE, height: 0,
     })
     t.nodes[at.to_u64()].parent = joint
     t.nodes[leaf.to_u64()].parent = joint
@@ -135,41 +150,98 @@ priv fn unlink(mut t: Tree, leaf: u32) {
     if p.parent != NONE { refit(mut t, p.parent) }
 }
 
-/// Walks up from `at`, rotating where one side is two levels deeper and fitting every box.
+/// An item keeps its place in the tree for this many moves.
+priv const STAYS: u32 = 4
+
+/// Walks up from `at`, fitting every box and trading branches where that makes a box smaller. It ends where
+/// nothing changes.
 priv fn refit(mut t: Tree, at: u32) {
     let i = at
     while i != NONE {
-        i = balance(mut t, i)
-        let n = t.nodes[i.to_u64()]
-        let l = t.nodes[n.left.to_u64()]
-        let r = t.nodes[n.right.to_u64()]
-        t.nodes[i.to_u64()].bounds = l.bounds.join(r.bounds)
-        t.nodes[i.to_u64()].height = 1 + std.num.max(l.height, r.height)
-        i = n.parent
+        let was = t.nodes[i.to_u64()]
+        let traded = rotate(mut t, i)
+        fit(mut t, i)
+        if !traded && t.nodes[i.to_u64()].bounds == was.bounds && t.nodes[i.to_u64()].height == was.height { break }
+        i = was.parent
     }
+    // No game has come near this. A query keeps its way on a stack of fixed size, so it may not happen.
+    if t.height() > MAX_HEIGHT { rebuild(mut t) }
 }
 
-/// Lifts the deeper child of `a` above it when the two sides differ by two levels or more. Returns
-/// the node that is now at `a`'s place.
-priv fn balance(mut t: Tree, a: u32) -> u32 {
-    let n = t.nodes[a.to_u64()]
-    let hl = t.nodes[n.left.to_u64()].height
-    let hr = t.nodes[n.right.to_u64()].height
-    if hl <= hr + 1 && hr <= hl + 1 { return a }
-    let up = if hl > hr { n.left } else { n.right }
-    let stay = if hl > hr { n.right } else { n.left }
-    let u = t.nodes[up.to_u64()]
-    // The taller grandchild stays with `up`, the other one goes to `a`.
-    let left_taller = t.nodes[u.left.to_u64()].height >= t.nodes[u.right.to_u64()].height
-    let keep = if left_taller { u.left } else { u.right }
-    let give = if left_taller { u.right } else { u.left }
-    let shared = t.nodes[stay.to_u64()].bounds.join(t.nodes[give.to_u64()].bounds)
-    let height = 1 + std.num.max(t.nodes[stay.to_u64()].height, t.nodes[give.to_u64()].height)
-    t.nodes[a.to_u64()] = Node { bounds: shared, parent: up, left: stay, right: give, item: NONE, height }
-    t.nodes[give.to_u64()].parent = a
-    t.nodes[up.to_u64()] = Node { bounds: u.bounds, parent: n.parent, left: keep, right: a, item: NONE, height: u.height }
-    replace_child(mut t, n.parent, a, up)
-    up
+/// A tree that is higher is built anew. A good one with a million items has a height of about 30.
+priv const MAX_HEIGHT: u32 = 80
+
+/// Fits the box of a node around its two children.
+@inline
+priv fn fit(mut t: Tree, at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let (lb, lh) = (t.nodes[n.left.to_u64()].bounds, t.nodes[n.left.to_u64()].height)
+    let (rb, rh) = (t.nodes[n.right.to_u64()].bounds, t.nodes[n.right.to_u64()].height)
+    t.nodes[at.to_u64()].bounds = lb.join(rb)
+    t.nodes[at.to_u64()].height = 1 + std.num.max(lh, rh)
+}
+
+/// Trades a child of `at` for a grandchild on the other side, when that makes the box between them
+/// smaller. These are the rotations of Kensler, "Tree rotations for improving bounding volume
+/// hierarchies" (2008). A tree whose boxes move stays as good as a new one with them. Evening out the
+/// heights instead made it four times slower to ask.
+priv fn rotate(mut t: Tree, at: u32) -> bool {
+    let n = t.nodes[at.to_u64()]
+    // The child that goes down, the grandchild that comes up, and the one that stays below.
+    let (down, up, stay) = (NONE, NONE, NONE)
+    let best: f32 = 0.0
+    for side in 0..2 {
+        let (low, high) = if side == 0 { (n.left, n.right) } else { (n.right, n.left) }
+        let h = t.nodes[high.to_u64()]
+        if h.left == NONE { continue }
+        let box = t.nodes[low.to_u64()].bounds
+        let was = h.bounds.area()
+        let left_up = box.join(t.nodes[h.right.to_u64()].bounds).area() - was
+        let right_up = box.join(t.nodes[h.left.to_u64()].bounds).area() - was
+        // A gain that rounding could make would let two branches trade for ever.
+        let least = lower(best, -1.0e-4 * was)
+        if left_up < least && left_up <= right_up {
+            best = left_up
+            down = low
+            up = h.left
+            stay = high
+        } else if right_up < least {
+            best = right_up
+            down = low
+            up = h.right
+            stay = high
+        }
+    }
+    if up == NONE { return false }
+    replace_child(mut t, at, down, up)
+    replace_child(mut t, stay, up, down)
+    t.nodes[up.to_u64()].parent = at
+    t.nodes[down.to_u64()].parent = stay
+    fit(mut t, stay)
+    true
+}
+
+/// Builds everything above the leaves anew. The leaves keep their numbers.
+priv fn rebuild(mut t: Tree) {
+    let leaves: Vec<u32> = []
+    let walk: Vec<u32> = [t.root]
+    while !walk.is_empty() {
+        let at = walk[walk.len() - 1]
+        walk.truncate(walk.len() - 1)
+        let n = t.nodes[at.to_u64()]
+        if n.left == NONE {
+            leaves.push(at)
+            continue
+        }
+        walk.push(n.right)
+        walk.push(n.left)
+        give_node(mut t, at)
+    }
+    let boxes: Vec<Bounds> = []
+    for x in leaves { boxes.push(t.nodes[x.to_u64()].bounds) }
+    let order: Vec<u32> = []
+    for i in 0..leaves.len() { order.push(i.to_u32()) }
+    t.root = build(mut t, boxes, leaves, mut order, 0, leaves.len(), NONE)
 }
 
 /// Hands every item whose box overlaps `bounds` to `f`.
@@ -227,17 +299,23 @@ fn Tree.of(boxes: Vec<Bounds>) -> Tree {
     let t = Tree.new()
     if boxes.is_empty() { return t }
     let order: Vec<u32> = []
-    for i in 0..boxes.len() { order.push(i.to_u32()) }
-    t.root = build(mut t, boxes, mut order, 0, boxes.len(), NONE)
+    let leaves: Vec<u32> = []
+    for i in 0..boxes.len() {
+        order.push(i.to_u32())
+        leaves.push(take_node(mut t, Node { bounds: boxes[i], parent: NONE, left: NONE, right: 0, item: i.to_u32(), height: 0 }))
+    }
+    t.root = build(mut t, boxes, leaves, mut order, 0, boxes.len(), NONE)
     t.count = boxes.len()
     t
 }
 
-/// Builds the node over `order[from..to]`, splitting at the middle item along the widest axis.
-priv fn build(mut t: Tree, boxes: Vec<Bounds>, mut order: Vec<u32>, from: u64, to: u64, parent: u32) -> u32 {
+/// Builds the node over `order[from..to]`, splitting at the middle item along the widest axis. Item `i` has
+/// the box `boxes[i]` and the leaf `leaves[i]`.
+priv fn build(mut t: Tree, boxes: Vec<Bounds>, leaves: Vec<u32>, mut order: Vec<u32>, from: u64, to: u64, parent: u32) -> u32 {
     let first = order[from]
     if to - from == 1 {
-        return take_node(mut t, Node { bounds: boxes[first.to_u64()], parent, left: NONE, right: NONE, item: first, height: 0 })
+        t.nodes[leaves[first.to_u64()].to_u64()].parent = parent
+        return leaves[first.to_u64()]
     }
     let bounds = boxes[first.to_u64()]
     let lo = bounds.center()
@@ -259,8 +337,8 @@ priv fn build(mut t: Tree, boxes: Vec<Bounds>, mut order: Vec<u32>, from: u64, t
     for i in from..to { order[i] = part[i - from] }
     let mid = from + (to - from) / 2
     let at = take_node(mut t, Node { bounds, parent, left: NONE, right: NONE, item: NONE, height: 0 })
-    let left = build(mut t, boxes, mut order, from, mid, at)
-    let right = build(mut t, boxes, mut order, mid, to, at)
+    let left = build(mut t, boxes, leaves, mut order, from, mid, at)
+    let right = build(mut t, boxes, leaves, mut order, mid, to, at)
     t.nodes[at.to_u64()].left = left
     t.nodes[at.to_u64()].right = right
     t.nodes[at.to_u64()].height = 1 + std.num.max(t.nodes[left.to_u64()].height, t.nodes[right.to_u64()].height)

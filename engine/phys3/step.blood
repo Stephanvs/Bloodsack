@@ -78,6 +78,9 @@ fn Space.begin(mut s: Space, dt: f32) {
         return
     }
     s.touches.clear()
+    // Room by the number of bodies, so that a busy moment asks for none later.
+    s.touches.reserve(s.awake.len() / 2 + s.late.len() + 64)
+    s.late.reserve(s.awake.len() / 2 + 64)
     // What ended between the steps comes first.
     for t in s.late { s.touches.push(t) }
     s.late.clear()
@@ -87,9 +90,10 @@ fn Space.begin(mut s: Space, dt: f32) {
     let substeps = std.num.max(s.config.substeps, 1)
     let h = dt / substeps.to_f32()
     s.work.left = substeps.to_u64()
+    s.work.substeps = substeps.to_u64()
     s.work.job = Job {
         what: .Look, dt, h, soft: soften(lower(s.config.contact_hertz, 0.2071 / h), s.config.contact_damping, h)
-        push_out: s.config.push_out, bounce_from: s.config.bounce_above, go: false
+        push_out: s.config.push_out, bounce_from: s.config.bounce_above
     }
     s.work.next = .Look
 }
@@ -112,6 +116,7 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
             .Pair => {
                 for j in 0..work.jobs { for n in work.workers[j].near { s.asked += 1; consider_pair(mut s, n.0, n.1) } }
                 s.moved.clear()
+                note_trips(s, mut work)
                 done(.Pairs)
                 clear_shelves(mut work)
                 work.next = .Touch
@@ -119,6 +124,7 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
             }
             .Touch => if work.start < s.pairs.len() {
                 work.jobs = share_out(mut work, work.start, s.pairs.len(), 128)
+                work.job_room = roomy(work.job_room, (s.pairs.len() - work.start) / work.jobs + 1)
                 for j in 0..work.jobs { work.workers[j].shelf = (work.used + j).to_u32() }
                 hand_out(mut work, .Touch, .Keep)
             } else {
@@ -135,7 +141,7 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
                 0
             }
             .Load => {
-                split_bodies(mut s, mut work)
+                split_bodies(s, mut work)
                 share_pairs(mut s, mut work)
                 work.jobs = work.blocks
                 for b in 0..work.blocks {
@@ -146,34 +152,36 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
             }
             .Join => {
                 if has_seam(work) { load_seam(s, mut work) }
-                grow_trees(s, work.joints, work.seam, mut work.trees)
+                grow_trees(s, work.homes, work.joints, work.seam, mut work.trees)
                 if has_limbs(work) { mark_touched(s, mut work) }
                 ready_joints(mut s, work.joints, if s.last_dt > 0.0 { work.job.dt / s.last_dt } else { 0.0 })
                 done(.Prepare)
                 work.next = .Speed
                 0
             }
-            .Speed => if work.left > 0 {
+            .Speed => if work.left > 0 && !has_limbs(work) {
+                if has_seam(work) { seam_first(mut work, work.left == work.substeps) }
+                work.left -= 1
+                hand_out(mut work, .Whole, .Speed)
+            } else if work.left > 0 {
                 work.left -= 1
                 hand_out(mut work, .Speed, .Lean)
             } else {
                 if has_seam(work) {
                     pull(mut work)
+                    if !has_limbs(work) { seam_last(mut work) }
                     bounce(mut work.seam, work.job.bounce_from)
                     push_back(mut work)
                 }
                 hand_out(mut work, .Bounce, .Store)
             }
             .Lean => {
-                if has_seam(work) {
-                    pull(mut work)
-                    if has_limbs(work) { solve_joints(mut s, work.joints, work.trees, mut work.seam, work.job.h, true, true) }
-                    solve_seam(mut s, mut work, true, true)
-                    push_back(mut work)
-                }
+                pull(mut work)
+                solve_joints(mut s, work.homes, work.joints, work.trees, mut work.seam, work.job.h, true, true)
+                solve_seam(mut s, mut work, true, true)
+                push_back(mut work)
                 work.turns = 0
-                work.job.go = !has_limbs(work)
-                hand_out(mut work, .Lean, if has_limbs(work) { .Again } else { .Relax })
+                hand_out(mut work, .Lean, .Again)
             }
             .Again => {
                 // A limb that hit something hard was stopped after its joints were solved. The two go on in
@@ -202,12 +210,10 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
                 0
             }
             .Relax => {
-                if has_seam(work) {
-                    pull(mut work)
-                    solve_seam(mut s, mut work, false, false)
-                    push_back(mut work)
-                }
-                hand_out(mut work, .Relax, if has_limbs(work) { .Close } else { .Speed })
+                pull(mut work)
+                solve_seam(mut s, mut work, false, false)
+                push_back(mut work)
+                hand_out(mut work, .Relax, .Close)
             }
             .Close => {
                 // Without this the next substep would start with joints that the contacts pulled open.
@@ -263,13 +269,11 @@ priv const MOST_TURNS: u64 = 8
 /// And only while a joint would open by more than this in the substep, in metres.
 priv const SLACK: f32 = 0.00001
 
-/// One pass over the joints and over the contacts between blocks.
+/// One pass over the joints and over the contacts between blocks. Only for a space with joints.
 priv fn solve_seam(mut s: Space, mut work: Work, lean: bool, first: bool) {
     let job = work.job
-    if !work.joints.is_empty() {
-        solve_joints(mut s, work.joints, work.trees, mut work.seam, job.h, false, lean)
-        if lean { solve_limbs(mut s, mut work.trees, mut work.seam, job.h, first) } else { turn_limbs(mut s, mut work.trees, mut work.seam, job.h) }
-    }
+    solve_joints(mut s, work.homes, work.joints, work.trees, mut work.seam, job.h, false, lean)
+    if lean { solve_limbs(mut s, mut work.trees, mut work.seam, job.h, first) } else { turn_limbs(mut s, mut work.trees, mut work.seam, job.h) }
     solve_rolls(mut work.seam, lean)
     solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, lean)
 }
@@ -287,7 +291,7 @@ priv fn clear_shelves(mut work: Work) {
 priv fn keep_contacts(mut s: Space, mut work: Work) {
     work.wake.clear()
     take_contacts(mut s, work.workers, work.jobs, work.start, mut work.wake)
-    while work.fresh.len() < work.used + work.jobs { work.fresh.push([]) }
+    while work.fresh.len() < work.used + work.jobs { work.fresh.push(Vec.with_capacity(2 * work.job_room)) }
     for j in 0..work.jobs {
         std.mem.swap(mut work.workers[j].manifolds, mut work.fresh[work.used + j])
     }
@@ -344,6 +348,12 @@ priv struct Landing {
     priv colliders: u32
 }
 
+priv const NO_LANDING: Landing = Landing {
+    body: NONE, center: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rotation: math.Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    velocity: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, spin: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    moved: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, turned: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, rushed: false, colliders: 0
+}
+
 /// Where a collider ends up, and its box in the tree when it needs a new one.
 @derive(Copy)
 priv struct Placing {
@@ -357,52 +367,39 @@ priv struct Placing {
 priv fn land_block(s: Space, mut w: Worker, dt: f32, first: u64) {
     w.landings.clear()
     w.placings.clear()
-    for k in first..w.motions.len() {
-        let i = w.hefts[k].body.to_u64()
-        let l = landing_of(s.config.continuous, s.bodies[i], w.hefts[k].body, w.motions[k], w.hefts[k].held, dt)
-        // What hangs on joints is stopped with everything it hangs on, in `land_trees`.
-        if l.rushed && s.bodies[i].jointed == 0 {
-            let from = Pose { pos: s.bodies[i].center, rotation: s.bodies[i].pose.rotation }
-            let to = Pose { pos: l.center, rotation: l.rotation }
-            let share = first_wall(s, l.body, from, to, true)
-            if share < 1.0 { l = stopped(l, from, to, share) }
-        }
-        let before = w.placings.len()
-        place_shapes(s, s.bodies[i], l, dt, mut w.placings)
-        l.colliders = (w.placings.len() - before).to_u32()
-        w.landings.push(l)
+    let k = first
+    while k < w.motions.len() {
+        let n = std.num.min(w.motions.len() - k, 8)
+        let eight = land_eight(s, w, k, n, dt)
+        for i in 0..n { land_one(s, mut w, eight[i], dt) }
+        k += n
     }
 }
 
-/// Where a body would get if nothing were in its way.
-priv fn landing_of(continuous: bool, b: BodyData, body: u32, m: Motion, held: bool, dt: f32) -> Landing {
-    let v = capped(m.v, MAX_SPEED)
-    let w = m.w
-    let center = b.center.add(capped(m.dx, MAX_SPEED * dt))
-    let rotation = b.pose.rotation
-    if m.da != math.Vec3.ZERO { rotation = spin_by(rotation, m.da) }
-    if b.kind == .Dynamic && !b.round && b.turns && w != math.Vec3.ZERO {
-        // Angular momentum is what lasts. The spin follows from it at the new rotation.
-        let half = turn_matrix(spin_by(b.pose.rotation, b.spin.scale(0.5 * dt)))
-        let slow = if b.time > 0.0 { 1.0 / (b.time * b.time) } else { 1.0 }
-        let momentum = b.inertia.turned(half).apply(w).scale(slow)
-        if !held { rotation = tumble(b, momentum, dt) }
-        w = b.inv_inertia.turned(turn_matrix(rotation)).apply(momentum)
+/// Stops a body at the first wall in its way, and works out where its shapes are.
+priv fn land_one(s: Space, mut w: Worker, free: Landing, dt: f32) {
+    let l = free
+    let i = l.body.to_u64()
+    // What hangs on joints is stopped with everything it hangs on, in `land_trees`.
+    if l.rushed && s.bodies[i].jointed == 0 {
+        let from = Pose { pos: s.bodies[i].center, rotation: s.bodies[i].pose.rotation }
+        let to = Pose { pos: l.center, rotation: l.rotation }
+        let share = first_wall(s, l.body, from, to, true)
+        if share < 1.0 { l = stopped(l, from, to, share) }
     }
-    if !(center.is_finite() && rotation.is_finite() && v.is_finite() && w.is_finite()) {
-        // Someone pushed it with an infinite force. It stops where it was, and the others go on.
-        return Landing {
-            body, center: b.center, rotation: b.pose.rotation, velocity: math.Vec3.ZERO, spin: math.Vec3.ZERO
-            moved: math.Vec3.ZERO, turned: math.Vec3.ZERO, rushed: false, colliders: 0
-        }
-    }
-    let moved = center.sub(b.center)
-    let turned = if rotation == b.pose.rotation { math.Vec3.ZERO } else { turn_vector(rotation.mul(b.pose.rotation.conjugate())) }
-    Landing {
-        body, center, rotation, velocity: v, spin: if b.kind == .Dynamic && b.cornered { capped(w, MAX_TURN / dt) } else { w }
-        moved, turned, colliders: 0
-        rushed: continuous && b.kind == .Dynamic && b.first != NONE && size(moved) + size(m.da) * b.reach > 0.5 * b.thickness
-    }
+    let before = w.placings.len()
+    place_shapes(s, s.bodies[i], l, dt, mut w.placings)
+    l.colliders = (w.placings.len() - before).to_u32()
+    w.landings.push(l)
+}
+
+/// Where a kinematic body gets. It goes where its velocity takes it, whatever is in the way.
+priv fn driven(b: BodyData, body: u32, dt: f32) -> Landing {
+    let turned = b.spin.scale(dt)
+    let center = b.center.add(capped(b.velocity.scale(dt), MAX_SPEED * dt))
+    let rotation = if turned == math.Vec3.ZERO { b.pose.rotation } else { spin_by(b.pose.rotation, turned) }
+    if !(center.is_finite() && rotation.is_finite()) { return Landing { body, center: b.center, rotation: b.pose.rotation, ..NO_LANDING } }
+    Landing { body, center, rotation, velocity: capped(b.velocity, MAX_SPEED), spin: b.spin, moved: center.sub(b.center), turned, rushed: false, colliders: 0 }
 }
 
 /// The landing of a body that met something after a share of its way.
@@ -442,10 +439,8 @@ priv fn placing_of(s: Space, c: ColliderData, i: u32, fixed: bool, pos: math.Vec
 /// Puts everything where the blocks found it lands.
 priv fn land_all(mut s: Space, mut work: Work, dt: f32) {
     for i in work.drivers {
-        // A kinematic body goes where its velocity takes it, whatever is in the way.
         let b = s.bodies[i.to_u64()]
-        let m = Motion { v: b.velocity, w: b.spin, dx: b.velocity.scale(dt), da: b.spin.scale(dt) }
-        let l = landing_of(false, b, i, m, true, dt)
+        let l = driven(b, i, dt)
         work.seam.placings.clear()
         place_shapes(s, b, l, dt, mut work.seam.placings)
         put_body(mut s, l)
@@ -524,38 +519,33 @@ priv fn trip_of(b: BodyData) -> (Pose, Pose) {
     (Pose { pos: b.center.sub(b.moved), rotation: spin_by(b.pose.rotation, b.turned.neg()) }, Pose { pos: b.center, rotation: b.pose.rotation })
 }
 
-priv fn put_body(mut s: Space, l: Landing) {
-    let i = l.body.to_u64()
-    s.bodies[i].velocity = l.velocity
-    s.bodies[i].spin = l.spin
-    s.bodies[i].moved = l.moved
-    s.bodies[i].turned = l.turned
-    s.bodies[i].center = l.center
-    s.bodies[i].pose = Pose { pos: l.center.sub(turn(l.rotation, s.bodies[i].local_center)), rotation: l.rotation }
-    s.bodies[i].force = math.Vec3.ZERO
-    s.bodies[i].torque = math.Vec3.ZERO
+priv fn put_body(mut s: Space, l: Landing) { put_one(mut s.bodies[l.body.to_u64()], l) }
+
+/// Its own function, so that the list is asked for the body once and not for each field.
+@inline
+priv fn put_one(mut b: BodyData, l: Landing) {
+    b.velocity = l.velocity
+    b.spin = l.spin
+    b.moved = l.moved
+    b.turned = l.turned
+    b.center = l.center
+    b.pose = Pose { pos: l.center.sub(turn(l.rotation, b.local_center)), rotation: l.rotation }
+    b.force = math.Vec3.ZERO
+    b.torque = math.Vec3.ZERO
 }
 
 priv fn put_collider(mut s: Space, p: Placing) {
     let i = p.collider.to_u64()
-    s.colliders[i].frame = p.frame
-    s.colliders[i].tight = p.tight
+    place_one(mut s.colliders[i], p)
     if p.fat is .Some(box) {
-        s.colliders[i].fat = box
         if s.bodies[s.colliders[i].body.to_u64()].kind == .Fixed { s.level.move_to(s.colliders[i].leaf, box) } else { s.movers.move_to(s.colliders[i].leaf, box) }
         s.moved.push(p.collider)
     }
 }
 
-/// The rotation of a body that nothing touches after `dt`. Four midpoint steps keep the energy, and
-/// the momentum never changes.
-priv fn tumble(b: BodyData, momentum: math.Vec3, dt: f32) -> math.Quat {
-    let q = b.pose.rotation
-    let h = dt * 0.25
-    for _ in 0..4 {
-        let w = b.inv_inertia.turned(turn_matrix(q)).apply(momentum)
-        let mid = b.inv_inertia.turned(turn_matrix(spin_by(q, w.scale(0.5 * h)))).apply(momentum)
-        q = spin_by(q, mid.scale(h))
-    }
-    q
+@inline
+priv fn place_one(mut c: ColliderData, p: Placing) {
+    c.frame = p.frame
+    c.tight = p.tight
+    if p.fat is .Some(box) { c.fat = box }
 }

@@ -28,7 +28,7 @@ def run(exe, *args):
 
 
 def main():
-    args, runs, exe, names, more = sys.argv[1:], 3, None, [], []
+    args, runs, exe, names, more = sys.argv[1:], 3, None, [], ["one"]
     while args:
         a = args.pop(0)
         if a == "--runs": runs = int(args.pop(0))

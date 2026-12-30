@@ -23,16 +23,26 @@ priv struct Motion {
 /// What the solver only reads about a body.
 @derive(Copy)
 priv struct Heft {
+    /// How it answers to a turning push, in world directions, held still for the step: `xx`, `yy`, `zz`,
+    /// `xy`, `xz`, `yz`, and then `inv_mass`.
+    priv tensor: [f32; 8] = [0.0; 8]
+    /// What forces do to its speed and to its spin in a second.
+    priv pull: [f32; 8] = [0.0; 8]
+    /// What drag leaves of both in a substep.
+    priv slow: [f32; 8] = [1.0; 8]
     priv inv_mass: f32 = 0.0
-    /// In world directions, held still for the step.
-    priv inv_inertia: Sym3 = Sym3.ZERO
-    priv accel: math.Vec3 = math.Vec3.ZERO
-    priv turn_accel: math.Vec3 = math.Vec3.ZERO
-    priv drag: f32 = 0.0
-    priv spin_drag: f32 = 0.0
     priv body: u32 = NONE
     /// True when a contact or a joint acts on it.
     priv held: bool = false
+    /// True for a body of a block that is in the seam too.
+    priv tied: bool = false
+}
+
+/// `Heft.tensor` as a tensor.
+@inline
+priv fn tensor_of(h: Heft) -> Sym3 {
+    let t = h.tensor
+    Sym3 { xx: t[0], yy: t[1], zz: t[2], xy: t[3], xz: t[4], yz: t[5] }
 }
 
 /// How a soft constraint corrects an error: a spring and a damper, written so that it stays stable at
@@ -52,23 +62,25 @@ priv fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
 }
 
 /// One contact point in each lane.
+///
+/// All points of a patch lie across its normal. So the arm of a point is that of the middle and two
+/// lengths along the tangents, for both bodies.
 @derive(Copy)
 priv struct LanePoint {
-    /// The arms crossed with the normal.
-    priv na: Eight3
-    priv nb: Eight3
+    priv u: [f32; 8]
+    priv w: [f32; 8]
     priv gap: [f32; 8]
     priv push: [f32; 8]
     /// The hardest push so far in this step.
     priv most: [f32; 8]
-    /// The distance from the middle of the patch.
+    /// The distance from the middle of the patch: the length of `u` and `w`.
     priv lever: [f32; 8]
     /// One over how much the speed along the normal answers to a push here. 0 where there is no point.
     priv mass: [f32; 8]
 }
 
 priv const NO_LANE_POINT: LanePoint = LanePoint {
-    na: NO_EIGHT3, nb: NO_EIGHT3, gap: [1.0; 8], push: [0.0; 8], most: [0.0; 8], lever: [0.0; 8], mass: [0.0; 8]
+    u: [0.0; 8], w: [0.0; 8], gap: [1.0; 8], push: [0.0; 8], most: [0.0; 8], lever: [0.0; 8], mass: [0.0; 8]
 }
 
 /// Eight manifolds, made ready for the solver.
@@ -77,7 +89,6 @@ priv struct Bunch {
     /// The places of the bodies among the motions.
     priv a: [u32; 8]
     priv b: [u32; 8]
-    priv manifold: [u32; 8]
     /// How many lanes are in use, and how many points the fullest one has.
     priv used: u32
     priv deep: u32
@@ -116,7 +127,7 @@ priv struct Bunch {
 }
 
 priv const NO_BUNCH: Bunch = Bunch {
-    a: [0; 8], b: [0; 8], manifold: [0; 8], used: 0, deep: 0
+    a: [0; 8], b: [0; 8], used: 0, deep: 0
     n: Eight3 { x: [0.0; 8], y: [1.0; 8], z: [0.0; 8] }, t1: NO_EIGHT3, ra: NO_EIGHT3, rb: NO_EIGHT3, ia: NO_EIGHT6, ib: NO_EIGHT6
     ma: [0.0; 8], mb: [0.0; 8], m11: [0.0; 8], m12: [0.0; 8], m22: [0.0; 8], rub1: [0.0; 8], rub2: [0.0; 8]
     twist_mass: [0.0; 8], twist: [0.0; 8], friction: [0.0; 8], torsion: [0.0; 8], shared: NO_EIGHT3
@@ -126,6 +137,7 @@ priv const NO_BUNCH: Bunch = Bunch {
 /// What only the start and the end of a step need to know about a bunch.
 @derive(Copy)
 priv struct BunchNotes {
+    priv manifold: [u32; 8]
     priv count: [u32; 8]
     priv restitution: [f32; 8]
     priv bouncy: bool
@@ -133,7 +145,16 @@ priv struct BunchNotes {
     priv speed: [[f32; 8]; 4]
 }
 
-priv const NO_NOTES: BunchNotes = BunchNotes { count: [0; 8], restitution: [0.0; 8], bouncy: false, speed: [[0.0; 8]; 4] }
+/// The arms of the points of a bunch from the first centre of mass, while it fills. Those from the second
+/// differ from them by `apart`, which is the same for all points of a patch.
+@derive(Copy)
+priv struct Arms { priv points: [Eight3; 4], priv apart: Eight3 }
+
+priv const NO_ARMS: Arms = Arms { points: [NO_EIGHT3; 4], apart: NO_EIGHT3 }
+
+priv const NO_NOTES: BunchNotes = BunchNotes {
+    manifold: [0; 8], count: [0; 8], restitution: [0.0; 8], bouncy: false, speed: [[0.0; 8]; 4]
+}
 
 /// The rolling friction of one manifold. Few contacts have any, so it stays out of the bunches.
 @derive(Copy)
@@ -162,105 +183,123 @@ priv fn mix(a: Surface, b: Surface) -> Surface {
     }
 }
 
-/// Finds the first open bunch in which neither body is yet. The bunches fill in the order of the
-/// contacts, so the order in which things are solved does not depend on anything else.
-priv fn seat(mut work: Worker, mut open: [u32; 24], mut count: u64, a: u64, b: u64) -> (u64, u64) {
+/// The bunches that wait for more manifolds.
+priv struct Open {
+    priv count: u64
+    priv bunch: [u32; 24]
+    /// Where the arms of each wait.
+    priv arms: [u32; 24]
+}
+
+/// Finds the first open bunch in which neither body is yet, and returns its place among the open ones. The
+/// bunches fill in the order of the contacts, so the order in which things are solved does not depend on
+/// anything else.
+priv fn seat(mut work: Worker, mut open: Open, a: u64, b: u64) -> u64 {
     let taken = work.seen[a] | work.seen[b]
     let place = OPEN
-    for i in 0..count {
+    for i in 0..open.count {
         if taken & (1u32 << i.to_u32()) == 0 {
             place = i
             break
         }
     }
     if place == OPEN {
-        if count == OPEN {
-            // The oldest one goes on with the lanes it has.
-            close_bunch(mut work, mut open, mut count, 0)
-        }
+        // The oldest one goes on with the lanes it has.
+        if open.count == OPEN { close_bunch(mut work, mut open, 0) }
         work.bunches.push(NO_BUNCH)
         work.notes.push(NO_NOTES)
-        open[count] = (work.bunches.len() - 1).to_u32()
-        place = count
-        count += 1
+        place = open.count
+        open.bunch[place] = (work.bunches.len() - 1).to_u32()
+        open.count += 1
     }
-    let at = open[place].to_u64()
-    let lane = work.bunches[at].used.to_u64()
-    work.bunches[at].used += 1
     // Place 0 is the level, which any number of contacts may share.
     if a > 0 { work.seen[a] = work.seen[a] | (1u32 << place.to_u32()) }
     if b > 0 { work.seen[b] = work.seen[b] | (1u32 << place.to_u32()) }
-    work.bunches[at].a[lane] = a.to_u32()
-    work.bunches[at].b[lane] = b.to_u32()
-    if lane == 7 { close_bunch(mut work, mut open, mut count, place) }
-    (at, lane)
+    place
 }
 
-/// Takes a bunch off the open ones. The last open one moves into its place.
-priv fn close_bunch(mut work: Worker, mut open: [u32; 24], mut count: u64, place: u64) {
-    let last = count - 1
-    let gone = work.bunches[open[place].to_u64()]
+/// Makes a bunch ready for the solver, while all of it is still at hand, and takes it off the open ones. The
+/// last open one moves into its place.
+priv fn close_bunch(mut work: Worker, mut open: Open, place: u64) {
+    let at = open.bunch[place].to_u64()
+    ready_bunch(mut work.bunches[at], mut work.notes[at], work.arms[open.arms[place].to_u64()], work.hefts, mut work.motions)
+    let last = open.count - 1
+    let (a, b, used) = (work.bunches[at].a, work.bunches[at].b, work.bunches[at].used.to_u64())
     let bit = 1u32 << place.to_u32()
-    for i in 0..gone.used.to_u64() {
-        work.seen[gone.a[i].to_u64()] = work.seen[gone.a[i].to_u64()] & (0xffff_ffffu32 ^ bit)
-        work.seen[gone.b[i].to_u64()] = work.seen[gone.b[i].to_u64()] & (0xffff_ffffu32 ^ bit)
+    for i in 0..used {
+        work.seen[a[i].to_u64()] = work.seen[a[i].to_u64()] & (0xffff_ffffu32 ^ bit)
+        work.seen[b[i].to_u64()] = work.seen[b[i].to_u64()] & (0xffff_ffffu32 ^ bit)
     }
     if place != last {
-        let moved = work.bunches[open[last].to_u64()]
+        let from = open.bunch[last].to_u64()
+        let (c, d, more) = (work.bunches[from].a, work.bunches[from].b, work.bunches[from].used.to_u64())
         let old = 1u32 << last.to_u32()
-        for i in 0..moved.used.to_u64() {
-            for k in [moved.a[i].to_u64(), moved.b[i].to_u64()] {
+        for i in 0..more {
+            for k in [c[i].to_u64(), d[i].to_u64()] {
                 if k > 0 { work.seen[k] = (work.seen[k] & (0xffff_ffffu32 ^ old)) | bit }
             }
         }
-        open[place] = open[last]
+        open.bunch[place] = open.bunch[last]
+        let free = open.arms[place]
+        open.arms[place] = open.arms[last]
+        open.arms[last] = free
     }
-    count = last
+    open.count = last
 }
 
 /// Seats every manifold of the pairs that `work` has, and makes the bunches ready. At least one body of
 /// each pair can move.
-priv fn make_bunches(s: Space, mut work: Worker) {
+priv fn make_bunches(s: Space, homes: Vec<Home>, mut work: Worker) {
     work.bunches.clear()
     work.notes.clear()
     work.rolls.clear()
+    // Eight manifolds to a bunch, and some that do not fill up.
+    work.bunch_room = roomy(work.bunch_room, (work.pairs_to - work.pairs_from) / 6 + 8)
+    work.bunches.reserve(work.bunch_room)
+    work.notes.reserve(work.bunch_room)
     while work.seen.len() < work.motions.len() { work.seen.push(0) }
-    let open: [u32; 24] = [0; 24]
-    let count: u64 = 0
-    for q in 0..work.pairs.len() {
-        let p = s.pairs[work.pairs[q].to_u64()]
+    while work.arms.len() < OPEN { work.arms.push(NO_ARMS) }
+    let open = Open { count: 0, bunch: [0; 24], arms: [0; 24] }
+    for i in 0..OPEN { open.arms[i] = i.to_u32() }
+    for q in work.pairs_from..work.pairs_to {
+        let p = s.pairs[q]
+        if p.count == 0 || p.sensor { continue }
         let (ca, cb) = (p.a.to_u64(), p.b.to_u64())
-        let a = place_in(s.bodies[s.colliders[ca].body.to_u64()], work.seam)
-        let b = place_in(s.bodies[s.colliders[cb].body.to_u64()], work.seam)
+        let a = place_in(homes[p.body_a.to_u64()], work.seam)
+        let b = place_in(homes[p.body_b.to_u64()], work.seam)
         work.hefts[a].held = true
         work.hefts[b].held = true
         let surface = mix(s.colliders[ca].surface, s.colliders[cb].surface)
         let (round_a, round_b) = (s.colliders[ca].solid.radius > 0.0, s.colliders[cb].solid.radius > 0.0)
         let radius = if round_b { s.colliders[cb].solid.radius } else { s.colliders[ca].solid.radius }
         for k in p.first..p.first + p.count {
-            let (at, lane) = seat(mut work, mut open, mut count, a, b)
-            let terms = Terms { manifold: k, round_a, round_b, friction: surface.friction, torsion: surface.torsion * radius, restitution: surface.restitution }
-            fill_lane(mut work.bunches[at], mut work.notes[at], lane, s.shelves[shelf_of(k)][place_on(k)], work.hefts[a], work.hefts[b], terms)
+            let place = seat(mut work, mut open, a, b)
+            let at = open.bunch[place].to_u64()
+            let lane = work.bunches[at].used.to_u64()
+            let terms = Terms { a: a.to_u32(), b: b.to_u32(), manifold: k, round_a, round_b, friction: surface.friction, torsion: surface.torsion * radius, restitution: surface.restitution }
+            fill_lane(mut work.bunches[at], mut work.notes[at], mut work.arms[open.arms[place].to_u64()], lane, s.shelves[shelf_of(k)][place_on(k)], terms)
             if surface.rolling > 0.0 {
                 work.rolls.push(Roll {
                     a: a.to_u32(), b: b.to_u32(), bunch: at.to_u32(), lane: lane.to_u32(), manifold: k, arm: surface.rolling * radius
-                    mass: work.hefts[a].inv_inertia.add(work.hefts[b].inv_inertia).inverse(), roll: s.shelves[shelf_of(k)][place_on(k)].roll
+                    mass: tensor_of(work.hefts[a]).add(tensor_of(work.hefts[b])).inverse(), roll: s.shelves[shelf_of(k)][place_on(k)].roll
                 })
             }
+            if lane == 7 { close_bunch(mut work, mut open, place) }
         }
     }
-    while count > 0 { close_bunch(mut work, mut open, mut count, count - 1) }
-    for i in 0..work.bunches.len() { ready_bunch(mut work.bunches[i], mut work.notes[i], mut work.motions) }
+    while open.count > 0 { close_bunch(mut work, mut open, open.count - 1) }
     for r in work.rolls { owe_roll(r, work.hefts, mut work.motions) }
 }
 
 /// Where a body is among the motions of a block, or of the seam between the blocks.
 @inline
-priv fn place_in(b: BodyData, seam: bool) -> u64 { if seam && b.kind == .Dynamic { b.seam.to_u64() } else { b.slot.to_u64() } }
+priv fn place_in(h: Home, seam: bool) -> u64 { if seam { h.seam.to_u64() } else { h.slot.to_u64() } }
 
 /// What the two surfaces add to a manifold.
 @derive(Copy)
 priv struct Terms {
+    priv a: u32
+    priv b: u32
     priv manifold: u32
     priv round_a: bool
     priv round_b: bool
@@ -269,14 +308,13 @@ priv struct Terms {
     priv restitution: f32
 }
 
-priv fn fill_lane(mut r: Bunch, mut notes: BunchNotes, lane: u64, m: Manifold, a: Heft, b: Heft, t: Terms) {
-    r.manifold[lane] = t.manifold
+priv fn fill_lane(mut r: Bunch, mut notes: BunchNotes, mut arms: Arms, lane: u64, m: Manifold, t: Terms) {
+    r.used += 1
+    r.a[lane] = t.a
+    r.b[lane] = t.b
+    notes.manifold[lane] = t.manifold
     if m.count > r.deep { r.deep = m.count }
     put3(mut r.n, lane, m.normal)
-    put6(mut r.ia, lane, a.inv_inertia)
-    put6(mut r.ib, lane, b.inv_inertia)
-    r.ma[lane] = a.inv_mass
-    r.mb[lane] = b.inv_mass
     r.friction[lane] = t.friction
     r.torsion[lane] = t.torsion
     r.twist[lane] = m.twist
@@ -284,11 +322,9 @@ priv fn fill_lane(mut r: Bunch, mut notes: BunchNotes, lane: u64, m: Manifold, a
     r.corner_a[lane] = if t.round_a { 0.0 } else { 1.0 }
     r.corner_b[lane] = if t.round_b { 0.0 } else { 1.0 }
     r.share[lane] = if t.round_a == t.round_b { 0.5 } else if t.round_b { 1.0 } else { 0.0 }
-    r.both[lane] = if a.inv_mass > 0.0 && b.inv_mass > 0.0 { 1.0 } else { 0.0 }
+    put3(mut arms.apart, lane, m.apart)
     for i in 0..m.count.to_u64() {
-        // The arms wait in the place of their products until the bunch is made ready.
-        put3(mut r.points[i].na, lane, m.points[i].ra)
-        put3(mut r.points[i].nb, lane, m.points[i].rb)
+        put3(mut arms.points[i], lane, m.points[i].ra)
         r.points[i].gap[lane] = m.points[i].gap
         r.points[i].push[lane] = m.points[i].push
         r.points[i].mass[lane] = 1.0
@@ -299,12 +335,18 @@ priv fn fill_lane(mut r: Bunch, mut notes: BunchNotes, lane: u64, m: Manifold, a
 }
 
 /// Works out what stays the same for the whole step, and starts what the bodies are owed.
-priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, mut motions: Vec<Motion>) {
+priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, arms: Arms, hefts: [Heft], mut motions: [Moving]) {
     let n = wide3(r.n)
     let one = all8(1.0)
     let zero = all8(0.0)
-    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
-    let sum = wide1(r.ma) + wide1(r.mb)
+    let (ia, mass_a) = tensors(hefts, r.a)
+    let (ib, mass_b) = tensors(hefts, r.b)
+    r.ia = tight6(ia)
+    r.ib = tight6(ib)
+    r.ma = tight1(mass_a)
+    r.mb = tight1(mass_b)
+    r.both = tight1(choose(mass_a * mass_b > zero, one, zero))
+    let sum = mass_a + mass_b
     let deep = r.deep.to_u64()
     // The same choice of tangent as `across`.
     let flat = std.simd.f32x8.select(n.x > zero, n.x, -n.x) < all8(0.57735)
@@ -312,51 +354,60 @@ priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, mut motions: Vec<Motion
     let t1 = scale3(raw, one / std.simd.f32x8.sqrt(dot3(raw, raw)))
     let t2 = cross3(n, t1)
     r.t1 = tight3(t1)
-    let ra = Wide3 { x: zero, y: zero, z: zero }
-    let rb = ra
+    let none = Wide3 { x: zero, y: zero, z: zero }
+    let ra = none
     let points = zero
     for i in 0..deep {
-        ra = plus3(ra, wide3(r.points[i].na), wide1(r.points[i].mass))
-        rb = plus3(rb, wide3(r.points[i].nb), wide1(r.points[i].mass))
+        ra = plus3(ra, wide3(arms.points[i]), wide1(r.points[i].mass))
         points = points + wide1(r.points[i].mass)
     }
-    let part = one / greater(points, one)
-    ra = scale3(ra, part)
-    rb = scale3(rb, part)
+    ra = scale3(ra, one / greater(points, one))
+    let rb = add3(ra, wide3(arms.apart))
     r.ra = tight3(ra)
     r.rb = tight3(rb)
     let ma = gathered(motions, r.a)
     let mb = gathered(motions, r.b)
-    let speed = dot3(n, sub3(mb.v, ma.v))
-    let na: [Wide3; 4] = [ra; 4]
-    let nb: [Wide3; 4] = [rb; 4]
-    let ja: [Wide3; 4] = [ra; 4]
-    let jb: [Wide3; 4] = [rb; 4]
-    let push = zero
-    let turn_a = Wide3 { x: zero, y: zero, z: zero }
-    let turn_b = turn_a
+    // A push at the middle, and what one further along each tangent adds to its turn. `t1` crossed with
+    // the normal is `-t2`, and `t2` crossed with it is `t1`.
+    let (na, nb) = (cross3(ra, n), cross3(rb, n))
+    let (ja, jb, j1, j2) = (apply3(ia, na), apply3(ib, nb), add3(apply3(ia, t1), apply3(ib, t1)), add3(apply3(ia, t2), apply3(ib, t2)))
+    let g00 = sum + dot3(na, ja) + dot3(nb, jb)
+    let (g01, g02) = (-(dot3(t2, ja) + dot3(t2, jb)), dot3(t1, ja) + dot3(t1, jb))
+    let (g11, g12, g22) = (dot3(t2, j2), -dot3(t2, j1), dot3(t1, j1))
+    let spin_now = sub3(mb.w, ma.w)
+    let speed = dot3(n, sub3(mb.v, ma.v)) + dot3(nb, mb.w) - dot3(na, ma.w)
+    let (speed_u, speed_w) = (-dot3(t2, spin_now), dot3(t1, spin_now))
+    let us: [simd<f32, 8>; 4] = [zero; 4]
+    let ws: [simd<f32, 8>; 4] = [zero; 4]
+    // How the speed at a point answers to a push at the middle, and to one further along each tangent.
+    let to_mid: [simd<f32, 8>; 4] = [zero; 4]
+    let to_u: [simd<f32, 8>; 4] = [zero; 4]
+    let to_w: [simd<f32, 8>; 4] = [zero; 4]
+    let (push, push_u, push_w) = (zero, zero, zero)
     for i in 0..deep {
         let on = wide1(r.points[i].mass)
-        let arm = sub3(wide3(r.points[i].na), ra)
-        r.points[i].lever = tight1(std.simd.f32x8.sqrt(dot3(arm, arm)) * on)
-        na[i] = scale3(cross3(wide3(r.points[i].na), n), on)
-        nb[i] = scale3(cross3(wide3(r.points[i].nb), n), on)
-        ja[i] = apply3(ia, na[i])
-        jb[i] = apply3(ib, nb[i])
-        r.points[i].na = tight3(na[i])
-        r.points[i].nb = tight3(nb[i])
-        let k = sum + dot3(na[i], ja[i]) + dot3(nb[i], jb[i])
+        let arm = sub3(wide3(arms.points[i]), ra)
+        let (u, w) = (dot3(arm, t1) * on, dot3(arm, t2) * on)
+        us[i] = u
+        ws[i] = w
+        r.points[i].u = tight1(u)
+        r.points[i].w = tight1(w)
+        r.points[i].lever = tight1(std.simd.f32x8.sqrt(fused(u * u, w, w)))
+        to_mid[i] = fused(fused(g00, g01, u), g02, w)
+        to_u[i] = fused(fused(g01, g11, u), g12, w)
+        to_w[i] = fused(fused(g02, g12, u), g22, w)
+        let k = fused(fused(to_mid[i], to_u[i], u), to_w[i], w)
         r.points[i].mass = tight1(choose(k > zero, on / k, zero))
-        notes.speed[i] = tight1((speed + dot3(nb[i], mb.w) - dot3(na[i], ma.w)) * on)
+        notes.speed[i] = tight1(fused(fused(speed, speed_u, u), speed_w, w) * on)
         let p = wide1(r.points[i].push)
         push = push + p
-        turn_a = plus3(turn_a, na[i], p)
-        turn_b = plus3(turn_b, nb[i], p)
+        push_u = fused(push_u, u, p)
+        push_w = fused(push_w, w, p)
     }
     let at: u64 = 0
     for i in 0..4 {
         for j in (i + 1)..4 {
-            if j < deep { r.across[at] = tight1(sum + dot3(na[i], ja[j]) + dot3(nb[i], jb[j])) }
+            if j < deep { r.across[at] = tight1(fused(fused(to_mid[i], to_u[i], us[j]), to_w[i], ws[j])) }
             at += 1
         }
     }
@@ -379,10 +430,9 @@ priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, mut motions: Vec<Motion
     r.shared = NO_EIGHT3
     // What the last step ended with is what this one starts with.
     let twist = wide1(r.twist)
-    let side = plus3(scale3(t1, x), t2, y)
-    let line = plus3(side, n, push)
-    turn_a = plus3(plus_cross3(turn_a, ra, side), n, twist)
-    turn_b = plus3(plus_cross3(turn_b, rb, side), n, twist)
+    let line = plus3(plus3(scale3(t1, x), t2, y), n, push)
+    let tilt = plus3(plus3(scale3(t1, push_w), t2, -push_u), n, twist)
+    let (turn_a, turn_b) = (plus_cross3(tilt, ra, line), plus_cross3(tilt, rb, line))
     owe(mut motions, r.a, scale3(line, -wide1(r.ma)), scale3(apply3(ia, turn_a), -one))
     owe(mut motions, r.b, scale3(line, wide1(r.mb)), apply3(ib, turn_b))
 }
@@ -390,12 +440,12 @@ priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, mut motions: Vec<Motion
 /// One pass over all contacts. With `lean` the constraints also work against overlap. Without it they
 /// only stop motion, which takes back the speed that the correction added, and note what the bodies are
 /// owed in the next substep.
-priv fn solve_bunches(mut bunches: Vec<Bunch>, mut motions: Vec<Motion>, inv_h: f32, soft: Soft, push_out: f32, lean: bool) {
+priv fn solve_bunches(mut bunches: [Bunch], mut motions: [Moving], inv_h: f32, soft: Soft, push_out: f32, lean: bool) {
     for i in 0..bunches.len() { solve_bunch(mut bunches[i], mut motions, inv_h, soft, push_out, lean) }
 }
 
 @inline
-priv fn solve_bunch(mut r: Bunch, mut motions: Vec<Motion>, inv_h: f32, soft: Soft, push_out: f32, lean: bool) {
+priv fn solve_bunch(mut r: Bunch, mut motions: [Moving], inv_h: f32, soft: Soft, push_out: f32, lean: bool) {
     let a = gathered(motions, r.a)
     let b = gathered(motions, r.b)
     let zero = all8(0.0)
@@ -441,26 +491,19 @@ priv fn solve_bunch(mut r: Bunch, mut motions: Vec<Motion>, inv_h: f32, soft: So
     r.rub2 = tight1(y)
     r.twist = tight1(twisted)
     // The normals come last, because they matter most.
-    let speed = dot3(n, sub3(b.v, a.v))
-    let way = dot3(n, sub3(b.dx, a.dx))
+    let (na, nb) = (cross3(ra, n), cross3(rb, n))
+    let (spin, turned) = (sub3(b.w, a.w), sub3(b.da, a.da))
+    let speed = dot3(n, sub3(b.v, a.v)) + dot3(nb, b.w) - dot3(na, a.w)
+    let way = dot3(n, sub3(b.dx, a.dx)) + dot3(nb, b.da) - dot3(na, a.da)
+    let (speed_u, speed_w) = (-dot3(t2, spin), dot3(t1, spin))
+    let (way_u, way_w) = (-dot3(t2, turned), dot3(t1, turned))
     let vn: [simd<f32, 8>; 4] = [speed; 4]
-    let gaps: [simd<f32, 8>; 4] = [way; 4]
-    let na: [Wide3; 4] = [ra; 4]
-    let nb: [Wide3; 4] = [rb; 4]
+    for i in 0..deep { vn[i] = fused(fused(speed, speed_u, wide1(r.points[i].u)), speed_w, wide1(r.points[i].w)) }
+    let (sum, sum_u, sum_w) = (zero, zero, zero)
+    let (more, more_u, more_w) = (zero, zero, zero)
     for i in 0..deep {
-        na[i] = wide3(r.points[i].na)
-        nb[i] = wide3(r.points[i].nb)
-        vn[i] = speed + dot3(nb[i], b.w) - dot3(na[i], a.w)
-        gaps[i] = wide1(r.points[i].gap) + way + dot3(nb[i], b.da) - dot3(na[i], a.da)
-    }
-    let sum = zero
-    let more = zero
-    let turn_a = Wide3 { x: zero, y: zero, z: zero }
-    let turn_b = turn_a
-    let owed_a = turn_a
-    let owed_b = turn_a
-    for i in 0..deep {
-        let gap = gaps[i]
+        let (u, w) = (wide1(r.points[i].u), wide1(r.points[i].w))
+        let gap = fused(fused(wide1(r.points[i].gap) + way, way_u, u), way_w, w)
         let apart = gap > zero
         let was = wide1(r.points[i].push)
         let ahead = gap * all8(inv_h)
@@ -488,13 +531,15 @@ priv fn solve_bunch(mut r: Bunch, mut motions: Vec<Motion>, inv_h: f32, soft: So
         r.points[i].most = tight1(greater(wide1(r.points[i].most), next))
         sum = sum + next
         more = more + d
-        turn_a = plus3(turn_a, na[i], d)
-        turn_b = plus3(turn_b, nb[i], d)
+        more_u = fused(more_u, u, d)
+        more_w = fused(more_w, w, d)
         if !lean {
-            owed_a = plus3(owed_a, na[i], next)
-            owed_b = plus3(owed_b, nb[i], next)
+            sum_u = fused(sum_u, u, next)
+            sum_w = fused(sum_w, w, next)
         }
     }
+    let tilt_more = plus3(scale3(t1, more_w), t2, -more_u)
+    let (turn_a, turn_b) = (plus3(tilt_more, na, more), plus3(tilt_more, nb, more))
     // The solver holds the arms of a contact still for the step, while the bodies turn and slip past
     // each other. This gives an impulse between two moving bodies the arm it really has, so that both
     // feel it at one point and the pair keeps its angular momentum. The point on a box turns with the
@@ -502,12 +547,12 @@ priv fn solve_bunch(mut r: Bunch, mut motions: Vec<Motion>, inv_h: f32, soft: So
     let side = plus3(scale3(t1, x), t2, y)
     let total = plus3(side, n, sum)
     let fresh = scale3(sub3(total, wide3(r.shared)), wide1(r.both))
-    let turned_a = scale3(cross3(a.da, ra), wide1(r.corner_a))
-    let turned_b = scale3(cross3(b.da, rb), wide1(r.corner_b))
-    let slid = sub3(add3(b.dx, turned_b), add3(a.dx, turned_a))
+    let swung_a = scale3(cross3(a.da, ra), wide1(r.corner_a))
+    let swung_b = scale3(cross3(b.da, rb), wide1(r.corner_b))
+    let slid = sub3(add3(b.dx, swung_b), add3(a.dx, swung_a))
     let share = wide1(r.share)
-    turn_a = plus_cross3(turn_a, plus3(turned_a, slid, share), fresh)
-    turn_b = plus_cross3(turn_b, plus3(turned_b, slid, share - all8(1.0)), fresh)
+    turn_a = plus_cross3(turn_a, plus3(swung_a, slid, share), fresh)
+    turn_b = plus_cross3(turn_b, plus3(swung_b, slid, share - all8(1.0)), fresh)
     a.v = plus3(a.v, n, -(more * ma))
     b.v = plus3(b.v, n, more * mb)
     a.w = sub3(a.w, apply3(ia, turn_a))
@@ -519,8 +564,8 @@ priv fn solve_bunch(mut r: Bunch, mut motions: Vec<Motion>, inv_h: f32, soft: So
         return
     }
     r.shared = NO_EIGHT3
-    owed_a = plus3(plus_cross3(owed_a, ra, side), n, twisted)
-    owed_b = plus3(plus_cross3(owed_b, rb, side), n, twisted)
+    let tilt = plus3(plus3(scale3(t1, sum_w), t2, -sum_u), n, twisted)
+    let (owed_a, owed_b) = (plus_cross3(tilt, ra, total), plus_cross3(tilt, rb, total))
     owe(mut motions, r.a, scale3(total, -ma), scale3(apply3(ia, owed_a), all8(-1.0)))
     owe(mut motions, r.b, scale3(total, mb), apply3(ib, owed_b))
 }
@@ -532,19 +577,20 @@ priv fn solve_rolls(mut work: Worker, lean: bool) {
         let push: f32 = 0.0
         for k in 0..4 { push += work.bunches[r.bunch.to_u64()].points[k].push[r.lane.to_u64()] }
         let (a, b) = (r.a.to_u64(), r.b.to_u64())
-        let next = capped(r.roll.sub(r.mass.apply(work.motions[b].w.sub(work.motions[a].w))), r.arm * push)
+        let (wa, wb) = (back(work.motions[a].speed), back(work.motions[b].speed))
+        let next = capped(r.roll.sub(r.mass.apply(wb.sub(wa))), r.arm * push)
         let d = next.sub(r.roll)
-        work.motions[a].w = work.motions[a].w.sub(work.hefts[a].inv_inertia.apply(d))
-        work.motions[b].w = work.motions[b].w.add(work.hefts[b].inv_inertia.apply(d))
+        work.motions[a].speed = row(front(work.motions[a].speed), wa.sub(tensor_of(work.hefts[a]).apply(d)))
+        work.motions[b].speed = row(front(work.motions[b].speed), wb.add(tensor_of(work.hefts[b]).apply(d)))
         work.rolls[i].roll = next
         if !lean { owe_roll(work.rolls[i], work.hefts, mut work.motions) }
     }
 }
 
-priv fn owe_roll(r: Roll, hefts: Vec<Heft>, mut motions: Vec<Motion>) {
+priv fn owe_roll(r: Roll, hefts: Vec<Heft>, mut motions: Vec<Moving>) {
     let (a, b) = (r.a.to_u64(), r.b.to_u64())
-    motions[a].fw = motions[a].fw.sub(hefts[a].inv_inertia.apply(r.roll))
-    motions[b].fw = motions[b].fw.add(hefts[b].inv_inertia.apply(r.roll))
+    motions[a].owed = row(front(motions[a].owed), back(motions[a].owed).sub(tensor_of(hefts[a]).apply(r.roll)))
+    motions[b].owed = row(front(motions[b].owed), back(motions[b].owed).add(tensor_of(hefts[b]).apply(r.roll)))
 }
 
 /// Lets fast impacts bounce, once the contacts are solved.
@@ -555,7 +601,7 @@ priv fn bounce(mut work: Worker, from: f32) {
     }
 }
 
-priv fn bounce_bunch(mut r: Bunch, notes: BunchNotes, mut motions: Vec<Motion>, from: f32) {
+priv fn bounce_bunch(mut r: Bunch, notes: BunchNotes, mut motions: [Moving], from: f32) {
     let a = gathered(motions, r.a)
     let b = gathered(motions, r.b)
     let zero = all8(0.0)
@@ -563,8 +609,11 @@ priv fn bounce_bunch(mut r: Bunch, notes: BunchNotes, mut motions: Vec<Motion>, 
     let (ia, ib) = (wide6(r.ia), wide6(r.ib))
     let rest = wide1(notes.restitution)
     let line = zero
+    let t1 = wide3(r.t1)
+    let t2 = cross3(n, t1)
     for i in 0..r.deep.to_u64() {
-        let (na, nb) = (wide3(r.points[i].na), wide3(r.points[i].nb))
+        let tilt = plus3(scale3(t1, wide1(r.points[i].w)), t2, -wide1(r.points[i].u))
+        let (na, nb) = (plus_cross3(tilt, wide3(r.ra), n), plus_cross3(tilt, wide3(r.rb), n))
         let vn = dot3(n, sub3(b.v, a.v)) + dot3(nb, b.w) - dot3(na, a.w)
         let was = wide1(r.points[i].push)
         let speed = wide1(notes.speed[i])
@@ -590,25 +639,28 @@ priv fn bounce_bunch(mut r: Bunch, notes: BunchNotes, mut motions: Vec<Motion>, 
 /// Keeps the impulses for the next step, and notes what each manifold did in this one.
 priv fn store_bunches(mut s: Space, work: Worker) {
     for k in 0..work.bunches.len() {
-        for lane in 0..work.bunches[k].used.to_u64() { store_lane(mut s, work.bunches[k], work.notes[k], lane) }
+        for lane in 0..work.bunches[k].used.to_u64() {
+            let at = work.notes[k].manifold[lane]
+            store_lane(mut s.shelves[shelf_of(at)][place_on(at)], work.bunches[k], work.notes[k], lane)
+        }
     }
     for r in work.rolls { s.shelves[shelf_of(r.manifold)][place_on(r.manifold)].roll = r.roll }
 }
 
-priv fn store_lane(mut s: Space, r: Bunch, notes: BunchNotes, lane: u64) {
-    let (shelf, at) = (shelf_of(r.manifold[lane]), place_on(r.manifold[lane]))
+@inline
+priv fn store_lane(mut m: Manifold, r: Bunch, notes: BunchNotes, lane: u64) {
     let t1 = take3(r.t1, lane)
-    s.shelves[shelf][at].rub = plus(t1.scale(r.rub1[lane]), take3(r.n, lane).cross32(t1), r.rub2[lane])
-    s.shelves[shelf][at].twist = r.twist[lane]
+    m.rub = plus(t1.scale(r.rub1[lane]), take3(r.n, lane).cross32(t1), r.rub2[lane])
+    m.twist = r.twist[lane]
     let fast: f32 = 0.0
     for i in 0..notes.count[lane].to_u64() {
-        s.shelves[shelf][at].points[i].push = r.points[i].push[lane]
+        m.points[i].push = r.points[i].push[lane]
         if r.points[i].most[lane] == 0.0 { continue }
-        s.shelves[shelf][at].pushed = true
+        m.pushed = true
         if notes.speed[i][lane] < fast {
             fast = notes.speed[i][lane]
-            s.shelves[shelf][at].fast = fast
-            s.shelves[shelf][at].fast_point = i.to_u32()
+            m.fast = fast
+            m.fast_point = i.to_u32()
         }
     }
 }

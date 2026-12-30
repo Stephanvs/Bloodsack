@@ -1,0 +1,288 @@
+/// What a step works out for every body alone, done for eight bodies at once: how it resists the solver, and
+/// where it lands.
+///
+/// All bodies go through the same formulas. Where some differ, both ways are worked out and each lane
+/// takes its own. The last few bodies of a block share their registers with copies of the last one.
+namespace phys3
+
+@derive(Copy)
+priv struct WideQuat { priv x: simd<f32, 8>, priv y: simd<f32, 8>, priv z: simd<f32, 8>, priv w: simd<f32, 8> }
+
+/// A rotation as the three axes that it turns `x`, `y` and `z` to.
+@derive(Copy)
+priv struct WideMat { priv x: Wide3, priv y: Wide3, priv z: Wide3 }
+
+@inline(always)
+priv fn choose3(m: simd<bool, 8>, t: Wide3, f: Wide3) -> Wide3 { Wide3 { x: choose(m, t.x, f.x), y: choose(m, t.y, f.y), z: choose(m, t.z, f.z) } }
+
+@inline(always)
+priv fn choose4(m: simd<bool, 8>, t: WideQuat, f: WideQuat) -> WideQuat {
+    WideQuat { x: choose(m, t.x, f.x), y: choose(m, t.y, f.y), z: choose(m, t.z, f.z), w: choose(m, t.w, f.w) }
+}
+
+/// `a` after `b`.
+@inline(always)
+priv fn mul4(a: WideQuat, b: WideQuat) -> WideQuat {
+    WideQuat {
+        x: fused(fused(fused(a.w * b.x, a.x, b.w), a.y, b.z), -a.z, b.y)
+        y: fused(fused(fused(a.w * b.y, a.y, b.w), a.z, b.x), -a.x, b.z)
+        z: fused(fused(fused(a.w * b.z, a.z, b.w), a.x, b.y), -a.y, b.x)
+        w: fused(fused(fused(a.w * b.w, -a.x, b.x), -a.y, b.y), -a.z, b.z)
+    }
+}
+
+/// `spin_by` for eight.
+@inline
+priv fn spun(q: WideQuat, v: Wide3) -> WideQuat {
+    let one = all8(1.0)
+    let half2 = dot3(v, v) * all8(0.25)
+    // The same series as in `spin_by`.
+    let c = one - half2 * (all8(0.5) - half2 * (all8(0.041666668) - half2 * all8(0.0013888889)))
+    let s = all8(0.5) * (one - half2 * (all8(0.16666667) - half2 * (all8(0.008333334) - half2 * all8(0.0001984127))))
+    let wild = (half2 >= all8(0.01)).bitmask()
+    if wild != 0 {
+        let (cs, ss, squares) = (tight1(c), tight1(s), tight1(half2))
+        for i in 0..8 {
+            if wild & (1u32 << i.to_u32()) == 0 { continue }
+            let half = std.f32.sqrt(squares[i])
+            let (sn, cn) = std.f32.sin_cos(half)
+            cs[i] = cn
+            ss[i] = 0.5 * sn / half
+        }
+        c = wide1(cs)
+        s = wide1(ss)
+    }
+    let r = mul4(WideQuat { x: v.x * s, y: v.y * s, z: v.z * s, w: c }, q)
+    let k = one / std.simd.f32x8.sqrt(fused(fused(fused(r.x * r.x, r.y, r.y), r.z, r.z), r.w, r.w))
+    WideQuat { x: r.x * k, y: r.y * k, z: r.z * k, w: r.w * k }
+}
+
+/// `turn_vector` for eight.
+@inline
+priv fn wide_turn(q: WideQuat) -> Wide3 {
+    let back = q.w < all8(0.0)
+    let u = Wide3 { x: choose(back, -q.x, q.x), y: choose(back, -q.y, q.y), z: choose(back, -q.z, q.z) }
+    let s2 = dot3(u, u)
+    // Twice the arc sine of the length over the length, which these terms give exactly for a small turn.
+    let k = all8(2.0) + s2 * (all8(0.33333334) + s2 * (all8(0.15) + s2 * all8(0.08928572)))
+    let wild = (s2 >= all8(0.004)).bitmask()
+    if wild != 0 {
+        let (ks, squares, ws) = (tight1(k), tight1(s2), tight1(q.w))
+        for i in 0..8 {
+            if wild & (1u32 << i.to_u32()) == 0 { continue }
+            let s = std.f32.sqrt(squares[i])
+            ks[i] = 2.0 * std.f32.atan2(s, ws[i].abs()) / s
+        }
+        k = wide1(ks)
+    }
+    scale3(u, k)
+}
+
+/// `turn_matrix` for eight.
+@inline(always)
+priv fn wide_matrix(q: WideQuat) -> WideMat {
+    let one = all8(1.0)
+    let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z)
+    let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2)
+    let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2)
+    let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2)
+    WideMat {
+        x: Wide3 { x: one - (yy + zz), y: xy + wz, z: xz - wy }
+        y: Wide3 { x: xy - wz, y: one - (xx + zz), z: yz + wx }
+        z: Wide3 { x: xz + wy, y: yz - wx, z: one - (xx + yy) }
+    }
+}
+
+/// `Sym3.apply_turned` for eight.
+@inline(always)
+priv fn apply_turned3(m: Wide6, r: WideMat, v: Wide3) -> Wide3 {
+    let l = apply3(m, Wide3 { x: dot3(r.x, v), y: dot3(r.y, v), z: dot3(r.z, v) })
+    plus3(plus3(scale3(r.x, l.x), r.y, l.y), r.z, l.z)
+}
+
+/// `Sym3.turned` for eight.
+@inline(always)
+priv fn turned6(m: Wide6, r: WideMat) -> Wide6 {
+    let r0 = Wide3 { x: r.x.x, y: r.y.x, z: r.z.x }
+    let r1 = Wide3 { x: r.x.y, y: r.y.y, z: r.z.y }
+    let r2 = Wide3 { x: r.x.z, y: r.y.z, z: r.z.z }
+    let (m0, m1, m2) = (apply3(m, r0), apply3(m, r1), apply3(m, r2))
+    Wide6 { xx: dot3(r0, m0), yy: dot3(r1, m1), zz: dot3(r2, m2), xy: dot3(r0, m1), xz: dot3(r0, m2), yz: dot3(r1, m2) }
+}
+
+/// The vectors, shortened to `max` where they are longer.
+@inline(always)
+priv fn capped3(v: Wide3, max: f32) -> Wide3 {
+    let n2 = dot3(v, v)
+    let long = n2 > all8(max * max)
+    if !long.any() { return v }
+    scale3(v, choose(long, all8(max) / std.simd.f32x8.sqrt(choose(long, n2, all8(1.0))), all8(1.0)))
+}
+
+/// What both jobs read about eight bodies.
+@derive(Copy)
+priv struct WideBody {
+    priv rotation: WideQuat
+    priv spin: Wide3
+    priv inertia: Wide6
+    priv inv_inertia: Wide6
+    priv time: simd<f32, 8>
+    /// Above 0 for a body whose inertia differs from axis to axis, and which may turn.
+    priv wobbles: simd<f32, 8>
+}
+
+priv fn wide_bodies(bodies: [BodyData], at: [u64; 8]) -> WideBody {
+    let (qx, qy, qz, qw) = (NO_LANES, NO_LANES, NO_LANES, NO_LANES)
+    let (spin, inertia, inv, time, wobbles) = (NO_EIGHT3, NO_EIGHT6, NO_EIGHT6, NO_LANES, NO_LANES)
+    for i in 0..8 {
+        let b = bodies[at[i]]
+        qx[i] = b.pose.rotation.x
+        qy[i] = b.pose.rotation.y
+        qz[i] = b.pose.rotation.z
+        qw[i] = b.pose.rotation.w
+        put3(mut spin, i, b.spin)
+        put6(mut inertia, i, b.inertia)
+        put6(mut inv, i, b.inv_inertia)
+        time[i] = b.time
+        wobbles[i] = if !b.round && b.turns { 1.0 } else { 0.0 }
+    }
+    WideBody {
+        rotation: WideQuat { x: wide1(qx), y: wide1(qy), z: wide1(qz), w: wide1(qw) }, spin: wide3(spin)
+        inertia: wide6(inertia), inv_inertia: wide6(inv), time: wide1(time), wobbles: wide1(wobbles)
+    }
+}
+
+/// Copies what the solver needs of the bodies `ids[from..to]`. `h` is the length of a substep.
+priv fn load_hefts(s: Space, ids: [Whereabouts], from: u64, to: u64, mut w: Worker, dt: f32, h: f32) {
+    let bodies: [BodyData] = s.bodies
+    let (zero, one) = (all8(0.0), all8(1.0))
+    let first = from
+    while first < to {
+        let n = std.num.min(to - first, 8)
+        let at: [u64; 8] = [0; 8]
+        for i in 0..8 { at[i] = ids[first + std.num.min(i, n - 1)].body.to_u64() }
+        let b = wide_bodies(bodies, at)
+        let (velocity, force, torque) = (NO_EIGHT3, NO_EIGHT3, NO_EIGHT3)
+        let (mass, gravity, drag, spin_drag) = (NO_LANES, NO_LANES, NO_LANES, NO_LANES)
+        for i in 0..8 {
+            let x = bodies[at[i]]
+            put3(mut velocity, i, x.velocity)
+            put3(mut force, i, x.force)
+            put3(mut torque, i, x.torque)
+            mass[i] = x.inv_mass
+            gravity[i] = if x.inv_mass > 0.0 { x.gravity } else { 0.0 }
+            drag[i] = x.drag
+            spin_drag[i] = x.spin_drag
+        }
+        // The tensor is held still for the step, as it will be halfway through. The angular momentum
+        // decides the spin, so the solver starts from what the body really has.
+        let half = wide_matrix(spun(b.rotation, scale3(b.spin, all8(0.5 * dt))))
+        let turned = turned6(b.inv_inertia, half)
+        let wobbles = b.wobbles > zero
+        let inv = Wide6 {
+            xx: choose(wobbles, turned.xx, b.inv_inertia.xx), yy: choose(wobbles, turned.yy, b.inv_inertia.yy), zz: choose(wobbles, turned.zz, b.inv_inertia.zz)
+            xy: choose(wobbles, turned.xy, b.inv_inertia.xy), xz: choose(wobbles, turned.xz, b.inv_inertia.xz), yz: choose(wobbles, turned.yz, b.inv_inertia.yz)
+        }
+        let share = b.time * b.time
+        let kept = apply3(inv, apply_turned3(b.inertia, wide_matrix(b.rotation), b.spin))
+        let spin = choose3(b.wobbles * b.time > zero, scale3(kept, one / share), b.spin)
+        let g = wide1(gravity) * share
+        let pull = Wide3 { x: all8(s.gravity.x) * g, y: all8(s.gravity.y) * g, z: all8(s.gravity.z) * g }
+        let accel = plus3(pull, wide3(force), wide1(mass))
+        let turn_accel = apply3(inv, wide3(torque))
+        let line = one / (one + all8(h) * wide1(drag) * b.time)
+        let turn = one / (one + all8(h) * wide1(spin_drag) * b.time)
+        let speeds = eight_rows(wide3(velocity), zero, spin, zero)
+        let pulls = eight_rows(accel, zero, turn_accel, zero)
+        let tensors = eight_rows(Wide3 { x: inv.xx, y: inv.yy, z: inv.zz }, inv.xy, Wide3 { x: inv.xz, y: inv.yz, z: wide1(mass) }, zero)
+        let (lines, turns) = (tight1(line), tight1(turn))
+        for i in 0..n {
+            w.motions.push(Moving { speed: speeds[i] })
+            w.hefts.push(Heft {
+                inv_mass: mass[i], tensor: tensors[i], pull: pulls[i], body: at[i].to_u32()
+                slow: [lines[i], lines[i], lines[i], 0.0, turns[i], turns[i], turns[i], 0.0]
+            })
+        }
+        first += n
+    }
+}
+
+/// `tumble` for eight.
+priv fn tumbled(b: WideBody, momentum: Wide3, dt: f32) -> WideQuat {
+    let q = b.rotation
+    let h = dt * 0.25
+    for _ in 0..4 {
+        let w = apply_turned3(b.inv_inertia, wide_matrix(q), momentum)
+        let mid = apply_turned3(b.inv_inertia, wide_matrix(spun(q, scale3(w, all8(0.5 * h)))), momentum)
+        q = spun(q, scale3(mid, all8(h)))
+    }
+    q
+}
+
+/// Where the bodies at the places `first..first + n` of a block would get if nothing were in their way.
+/// `n` is at most 8.
+priv fn land_eight(s: Space, w: Worker, first: u64, n: u64, dt: f32) -> [Landing; 8] {
+    let bodies: [BodyData] = s.bodies
+    let zero = all8(0.0)
+    let (at, place): ([u64; 8], [u32; 8]) = ([0; 8], [0; 8])
+    let (centers, held, cornered, reach, thickness) = (NO_EIGHT3, NO_LANES, NO_LANES, NO_LANES, NO_LANES)
+    for i in 0..8 {
+        let k = first + std.num.min(i, n - 1)
+        place[i] = k.to_u32()
+        at[i] = w.hefts[k].body.to_u64()
+        let x = bodies[at[i]]
+        put3(mut centers, i, x.center)
+        held[i] = if w.hefts[k].held { 1.0 } else { 0.0 }
+        cornered[i] = if x.cornered { 1.0 } else { 0.0 }
+        reach[i] = x.reach
+        // Nothing stops a body without a shape.
+        thickness[i] = if x.first != NONE { x.thickness } else { std.f32.INFINITY }
+    }
+    let b = wide_bodies(bodies, at)
+    let m = gathered(w.motions, place)
+    let velocity = capped3(m.v, MAX_SPEED)
+    let was = wide3(centers)
+    let center = add3(was, capped3(m.dx, MAX_SPEED * dt))
+    // The solver turned the body by `da`. A free body goes on turning in a better way below.
+    let turned = m.da
+    let rotation = choose4(dot3(m.da, m.da) > zero, spun(b.rotation, m.da), b.rotation)
+    let spin = m.w
+    // Angular momentum is what lasts. The spin follows from it at the new rotation.
+    let wobbles = b.wobbles * dot3(spin, spin) > zero
+    if wobbles.any() {
+        let half = wide_matrix(spun(b.rotation, scale3(b.spin, all8(0.5 * dt))))
+        let slow = choose(b.time > zero, all8(1.0) / (b.time * b.time), all8(1.0))
+        let momentum = scale3(apply_turned3(b.inertia, half, spin), slow)
+        let free = choose(wobbles, all8(1.0) - wide1(held), zero) > zero
+        if free.any() {
+            let q = tumbled(b, momentum, dt)
+            rotation = choose4(free, q, rotation)
+            turned = choose3(free, wide_turn(mul4(q, WideQuat { x: -b.rotation.x, y: -b.rotation.y, z: -b.rotation.z, w: b.rotation.w })), turned)
+        }
+        spin = choose3(wobbles, apply_turned3(b.inv_inertia, wide_matrix(rotation), momentum), spin)
+    }
+    let all = center.x + center.y + center.z + rotation.x + rotation.y + rotation.z + rotation.w
+        + velocity.x + velocity.y + velocity.z + spin.x + spin.y + spin.z
+    let sound = (all - all >= zero).bitmask()
+    spin = choose3(wide1(cornered) > zero, capped3(spin, MAX_TURN / dt), spin)
+    let moved = sub3(center, was)
+    let far = std.simd.f32x8.sqrt(dot3(moved, moved)) + std.simd.f32x8.sqrt(dot3(m.da, m.da)) * wide1(reach)
+    let rushed = if s.config.continuous { (far > all8(0.5) * wide1(thickness)).bitmask() } else { 0 }
+
+    let (c, v, sp, mo, tu) = (tight3(center), tight3(velocity), tight3(spin), tight3(moved), tight3(turned))
+    let (qx, qy, qz, qw) = (tight1(rotation.x), tight1(rotation.y), tight1(rotation.z), tight1(rotation.w))
+    let out: [Landing; 8] = [NO_LANDING; 8]
+    for i in 0..n {
+        let bit = 1u32 << i.to_u32()
+        out[i] = if sound & bit != 0 {
+            Landing {
+                body: at[i].to_u32(), center: take3(c, i), rotation: math.Quat { x: qx[i], y: qy[i], z: qz[i], w: qw[i] }
+                velocity: take3(v, i), spin: take3(sp, i), moved: take3(mo, i), turned: take3(tu, i), rushed: rushed & bit != 0, colliders: 0
+            }
+        } else {
+            // Someone pushed it with an infinite force. It stops where it was, and the others go on.
+            Landing { body: at[i].to_u32(), center: bodies[at[i]].center, rotation: bodies[at[i]].pose.rotation, ..NO_LANDING }
+        }
+    }
+    out
+}

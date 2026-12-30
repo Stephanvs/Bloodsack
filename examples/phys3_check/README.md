@@ -15,7 +15,7 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 | U5 | The guide's programs run as tests. Units, ownership, mistakes and limits have a heading each | `engine/phys3/package.blood`, `docs/api.md` |
 | Vocabulary | The same small program for `phys2` and `phys3`, compared line by line. Every public name and argument is shared or has a reason | `--tag vocabulary` |
 | F1 | Normals and gaps of all kinds of shape against formulas, within 0.1 mm | `-k F1` |
-| F2 | Twenty boxes for a minute with 8 substeps, and a free rotor | `-k F2` |
+| F2 | Five crooked towers of twenty boxes for a minute with 8 substeps, and a free rotor | `-k F2` |
 | F3 | 13,334 sweeps against still and moving panes of 2 cm for each seed, and bodies at 60 to 200 m/s | `-k F3` |
 | F4 | Rays, casts and overlaps against a look at each shape alone, with layers, a body to skip, sensors and removed shapes | `-k F4` |
 | F5 | A machine of all joints for a minute, and people who fall down stairs with their limits within a degree | `-k F5` |
@@ -27,7 +27,8 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 
 ## Measures
 
-- `blood run --release phys3_check.main` prints the quality table.
+- `blood run --release phys3_check.main` prints the quality table, with the median and the worst of 24 runs where chance has a part.
+- `blood run --release phys3_check.speed.main -- rain` times 5,000 awake boxes, on one thread and on all.
 - `python examples/phys3_check/measure.py [fall|stand|rain|rest] [--threads]` times four workloads and counts CPU cycles. Windows only.
 - `blood run --release phys3_check.lab.main -- chain` compares ways to solve joints. `-- 10` compares solvers on a stack.
 - `blood bench examples/phys3_check` times a pile of a thousand boxes.

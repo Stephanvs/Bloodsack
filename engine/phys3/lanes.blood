@@ -119,57 +119,171 @@ priv fn apply3(m: Wide6, v: Wide3) -> Wide3 {
 @derive(Copy)
 priv struct WideMotion { priv v: Wide3, priv w: Wide3, priv dx: Wide3, priv da: Wide3 }
 
-@inline(always)
-priv fn gathered(motions: Vec<Motion>, at: [u32; 8]) -> WideMotion {
-    let (a, b, c, d) = (motions[at[0].to_u64()], motions[at[1].to_u64()], motions[at[2].to_u64()], motions[at[3].to_u64()])
-    let (e, f, g, h) = (motions[at[4].to_u64()], motions[at[5].to_u64()], motions[at[6].to_u64()], motions[at[7].to_u64()])
-    WideMotion {
-        v: Wide3 {
-            x: wide1([a.v.x, b.v.x, c.v.x, d.v.x, e.v.x, f.v.x, g.v.x, h.v.x])
-            y: wide1([a.v.y, b.v.y, c.v.y, d.v.y, e.v.y, f.v.y, g.v.y, h.v.y])
-            z: wide1([a.v.z, b.v.z, c.v.z, d.v.z, e.v.z, f.v.z, g.v.z, h.v.z])
-        }
-        w: Wide3 {
-            x: wide1([a.w.x, b.w.x, c.w.x, d.w.x, e.w.x, f.w.x, g.w.x, h.w.x])
-            y: wide1([a.w.y, b.w.y, c.w.y, d.w.y, e.w.y, f.w.y, g.w.y, h.w.y])
-            z: wide1([a.w.z, b.w.z, c.w.z, d.w.z, e.w.z, f.w.z, g.w.z, h.w.z])
-        }
-        dx: Wide3 {
-            x: wide1([a.dx.x, b.dx.x, c.dx.x, d.dx.x, e.dx.x, f.dx.x, g.dx.x, h.dx.x])
-            y: wide1([a.dx.y, b.dx.y, c.dx.y, d.dx.y, e.dx.y, f.dx.y, g.dx.y, h.dx.y])
-            z: wide1([a.dx.z, b.dx.z, c.dx.z, d.dx.z, e.dx.z, f.dx.z, g.dx.z, h.dx.z])
-        }
-        da: Wide3 {
-            x: wide1([a.da.x, b.da.x, c.da.x, d.da.x, e.da.x, f.da.x, g.da.x, h.da.x])
-            y: wide1([a.da.y, b.da.y, c.da.y, d.da.y, e.da.y, f.da.y, g.da.y, h.da.y])
-            z: wide1([a.da.z, b.da.z, c.da.z, d.da.z, e.da.z, f.da.z, g.da.z, h.da.z])
-        }
-    }
+/// The motion of a body as it lies in memory: two vectors to a row, each with a zero behind it. A row is
+/// one register, so eight bodies are read with sixteen loads. Loose vectors took a load for each number.
+@derive(Copy)
+priv struct Moving {
+    /// `v` and `w`.
+    priv speed: [f32; 8] = [0.0; 8]
+    /// `dx` and `da`.
+    priv way: [f32; 8] = [0.0; 8]
+    /// `fv` and `fw`.
+    priv owed: [f32; 8] = [0.0; 8]
 }
 
-/// Writes the velocities back. Lanes of place 0 stand for things that cannot move and stay as they are.
+priv const AT_REST: Moving = Moving { speed: [0.0; 8], way: [0.0; 8], owed: [0.0; 8] }
+
+@inline
+priv fn row(a: math.Vec3, b: math.Vec3) -> [f32; 8] { [a.x, a.y, a.z, 0.0, b.x, b.y, b.z, 0.0] }
+
+@inline
+priv fn front(r: [f32; 8]) -> math.Vec3 { math.Vec3 { x: r[0], y: r[1], z: r[2] } }
+
+@inline
+priv fn back(r: [f32; 8]) -> math.Vec3 { math.Vec3 { x: r[4], y: r[5], z: r[6] } }
+
+@inline
+priv fn packed(m: Motion) -> Moving { Moving { speed: row(m.v, m.w), way: row(m.dx, m.da), owed: row(m.fv, m.fw) } }
+
+@inline
+priv fn motion_of(m: Moving) -> Motion {
+    Motion { v: front(m.speed), w: back(m.speed), dx: front(m.way), da: back(m.way), fv: front(m.owed), fw: back(m.owed) }
+}
+
 @inline(always)
-priv fn scatter(mut motions: Vec<Motion>, at: [u32; 8], m: WideMotion) {
-    let v = tight3(m.v)
-    let w = tight3(m.w)
-    for i in 0..8 {
-        let k = at[i].to_u64()
-        if k == 0 { continue }
-        motions[k].v = math.Vec3 { x: v.x[i], y: v.y[i], z: v.z[i] }
-        motions[k].w = math.Vec3 { x: w.x[i], y: w.y[i], z: w.z[i] }
-    }
+priv fn lane(a: simd<f32, 8>, i: u64) -> f32 { std.simd.f32x8.lane(a, i) }
+
+// Each of these six takes lanes of two registers, which the compiler turns into one instruction.
+
+/// a0 b0 a1 b1 | a4 b4 a5 b5
+@inline(always)
+priv fn zip_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    wide1([lane(a, 0), lane(b, 0), lane(a, 1), lane(b, 1), lane(a, 4), lane(b, 4), lane(a, 5), lane(b, 5)])
+}
+
+/// a2 b2 a3 b3 | a6 b6 a7 b7
+@inline(always)
+priv fn zip_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    wide1([lane(a, 2), lane(b, 2), lane(a, 3), lane(b, 3), lane(a, 6), lane(b, 6), lane(a, 7), lane(b, 7)])
+}
+
+/// a0 a1 b0 b1 | a4 a5 b4 b5
+@inline(always)
+priv fn pair_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    wide1([lane(a, 0), lane(a, 1), lane(b, 0), lane(b, 1), lane(a, 4), lane(a, 5), lane(b, 4), lane(b, 5)])
+}
+
+/// a2 a3 b2 b3 | a6 a7 b6 b7
+@inline(always)
+priv fn pair_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    wide1([lane(a, 2), lane(a, 3), lane(b, 2), lane(b, 3), lane(a, 6), lane(a, 7), lane(b, 6), lane(b, 7)])
+}
+
+/// a0 a1 a2 a3 | b0 b1 b2 b3
+@inline(always)
+priv fn fronts(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    wide1([lane(a, 0), lane(a, 1), lane(a, 2), lane(a, 3), lane(b, 0), lane(b, 1), lane(b, 2), lane(b, 3)])
+}
+
+/// a4 a5 a6 a7 | b4 b5 b6 b7
+@inline(always)
+priv fn backs(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    wide1([lane(a, 4), lane(a, 5), lane(a, 6), lane(a, 7), lane(b, 4), lane(b, 5), lane(b, 6), lane(b, 7)])
+}
+
+/// Two vectors of eight bodies out of their eight rows.
+@inline(always)
+priv fn from_rows(
+    a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, e: simd<f32, 8>, f: simd<f32, 8>, g: simd<f32, 8>, h: simd<f32, 8>
+) -> (Wide3, Wide3) {
+    let (p, q, r, s) = (zip_low(a, b), zip_low(c, d), zip_high(a, b), zip_high(c, d))
+    let (x, y, z) = (pair_low(p, q), pair_high(p, q), pair_low(r, s))
+    let (t, u, v, w) = (zip_low(e, f), zip_low(g, h), zip_high(e, f), zip_high(g, h))
+    let (k, l, m) = (pair_low(t, u), pair_high(t, u), pair_low(v, w))
+    (Wide3 { x: fronts(x, k), y: fronts(y, l), z: fronts(z, m) }, Wide3 { x: backs(x, k), y: backs(y, l), z: backs(z, m) })
+}
+
+/// The rows of four bodies out of two vectors, whose lanes for these bodies come in `x`, `y` and `z`, and
+/// the number behind each vector in `t`.
+@inline(always)
+priv fn to_rows(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, t: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let (p, q, r, s) = (zip_low(x, y), zip_low(z, t), zip_high(x, y), zip_high(z, t))
+    (pair_low(p, q), pair_high(p, q), pair_low(r, s), pair_high(r, s))
+}
+
+/// The rows of eight bodies: a vector and a number, and another vector and a number.
+@inline(always)
+priv fn eight_rows(v: Wide3, t: simd<f32, 8>, w: Wide3, u: simd<f32, 8>) -> [[f32; 8]; 8] {
+    let (a, b, c, d) = to_rows(fronts(v.x, w.x), fronts(v.y, w.y), fronts(v.z, w.z), fronts(t, u))
+    let (e, f, g, h) = to_rows(backs(v.x, w.x), backs(v.y, w.y), backs(v.z, w.z), backs(t, u))
+    [tight1(a), tight1(b), tight1(c), tight1(d), tight1(e), tight1(f), tight1(g), tight1(h)]
+}
+
+/// The tensors and the masses of eight bodies, out of their rows.
+@inline(always)
+priv fn tensors(hefts: [Heft], at: [u32; 8]) -> (Wide6, simd<f32, 8>) {
+    let (a, b) = (wide1(hefts[at[0].to_u64()].tensor), wide1(hefts[at[1].to_u64()].tensor))
+    let (c, d) = (wide1(hefts[at[2].to_u64()].tensor), wide1(hefts[at[3].to_u64()].tensor))
+    let (e, f) = (wide1(hefts[at[4].to_u64()].tensor), wide1(hefts[at[5].to_u64()].tensor))
+    let (g, h) = (wide1(hefts[at[6].to_u64()].tensor), wide1(hefts[at[7].to_u64()].tensor))
+    let (p, q, r, s) = (zip_low(a, b), zip_low(c, d), zip_high(a, b), zip_high(c, d))
+    let (t, u, v, w) = (zip_low(e, f), zip_low(g, h), zip_high(e, f), zip_high(g, h))
+    let (i, j, k, l) = (pair_low(p, q), pair_high(p, q), pair_low(r, s), pair_high(r, s))
+    let (m, n, o, z) = (pair_low(t, u), pair_high(t, u), pair_low(v, w), pair_high(v, w))
+    (Wide6 { xx: fronts(i, m), yy: fronts(j, n), zz: fronts(k, o), xy: fronts(l, z), xz: backs(i, m), yz: backs(j, n) }, backs(k, o))
+}
+
+@inline(always)
+priv fn tight6(a: Wide6) -> Eight6 {
+    Eight6 { xx: tight1(a.xx), yy: tight1(a.yy), zz: tight1(a.zz), xy: tight1(a.xy), xz: tight1(a.xz), yz: tight1(a.yz) }
+}
+
+@inline(always)
+priv fn gathered(motions: [Moving], at: [u32; 8]) -> WideMotion {
+    let (a, b, c, d) = (at[0].to_u64(), at[1].to_u64(), at[2].to_u64(), at[3].to_u64())
+    let (e, f, g, h) = (at[4].to_u64(), at[5].to_u64(), at[6].to_u64(), at[7].to_u64())
+    let (v, w) = from_rows(
+        wide1(motions[a].speed), wide1(motions[b].speed), wide1(motions[c].speed), wide1(motions[d].speed),
+        wide1(motions[e].speed), wide1(motions[f].speed), wide1(motions[g].speed), wide1(motions[h].speed),
+    )
+    let (dx, da) = from_rows(
+        wide1(motions[a].way), wide1(motions[b].way), wide1(motions[c].way), wide1(motions[d].way),
+        wide1(motions[e].way), wide1(motions[f].way), wide1(motions[g].way), wide1(motions[h].way),
+    )
+    WideMotion { v, w, dx, da }
+}
+
+/// Writes the velocities back. Place 0 stands for things that cannot move and stays as it is.
+@inline(always)
+priv fn scatter(mut motions: [Moving], at: [u32; 8], m: WideMotion) {
+    let (a, b, c, d) = to_rows(fronts(m.v.x, m.w.x), fronts(m.v.y, m.w.y), fronts(m.v.z, m.w.z), all8(0.0))
+    let (e, f, g, h) = to_rows(backs(m.v.x, m.w.x), backs(m.v.y, m.w.y), backs(m.v.z, m.w.z), all8(0.0))
+    motions[at[0].to_u64()].speed = tight1(a)
+    motions[at[1].to_u64()].speed = tight1(b)
+    motions[at[2].to_u64()].speed = tight1(c)
+    motions[at[3].to_u64()].speed = tight1(d)
+    motions[at[4].to_u64()].speed = tight1(e)
+    motions[at[5].to_u64()].speed = tight1(f)
+    motions[at[6].to_u64()].speed = tight1(g)
+    motions[at[7].to_u64()].speed = tight1(h)
+    motions[0] = AT_REST
 }
 
 /// Adds to what each body is owed at the start of the next substep.
 @inline(always)
-priv fn owe(mut motions: Vec<Motion>, at: [u32; 8], line: Wide3, turn: Wide3) {
-    let v = tight3(line)
-    let w = tight3(turn)
-    for i in 0..8 {
-        let k = at[i].to_u64()
-        if k == 0 { continue }
-        let m = motions[k]
-        motions[k].fv = math.Vec3 { x: m.fv.x + v.x[i], y: m.fv.y + v.y[i], z: m.fv.z + v.z[i] }
-        motions[k].fw = math.Vec3 { x: m.fw.x + w.x[i], y: m.fw.y + w.y[i], z: m.fw.z + w.z[i] }
-    }
+priv fn owe(mut motions: [Moving], at: [u32; 8], line: Wide3, turn: Wide3) {
+    let (a, b, c, d) = to_rows(fronts(line.x, turn.x), fronts(line.y, turn.y), fronts(line.z, turn.z), all8(0.0))
+    let (e, f, g, h) = to_rows(backs(line.x, turn.x), backs(line.y, turn.y), backs(line.z, turn.z), all8(0.0))
+    add_owed(mut motions[at[0].to_u64()], a)
+    add_owed(mut motions[at[1].to_u64()], b)
+    add_owed(mut motions[at[2].to_u64()], c)
+    add_owed(mut motions[at[3].to_u64()], d)
+    add_owed(mut motions[at[4].to_u64()], e)
+    add_owed(mut motions[at[5].to_u64()], f)
+    add_owed(mut motions[at[6].to_u64()], g)
+    add_owed(mut motions[at[7].to_u64()], h)
+    motions[0] = AT_REST
 }
+
+@inline(always)
+priv fn add_owed(mut m: Moving, more: simd<f32, 8>) { m.owed = tight1(wide1(m.owed) + more) }

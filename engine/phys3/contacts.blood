@@ -25,9 +25,25 @@ priv fn look_near(s: Space, mut w: Worker) {
         if !s.colliders[c.to_u64()].alive { continue }
         let (body, fat) = (s.colliders[c.to_u64()].body, s.colliders[c.to_u64()].fat)
         let near = std.mem.replace(mut w.near, [])
+        let start = near.len()
         s.movers.overlapping(fat) { o => if s.colliders[o.to_u64()].body != body { near.push((c, o)) } }
         if s.bodies[body.to_u64()].kind != .Fixed { s.level.overlapping(fat) { o => near.push((c, o)) } }
+        // In the order of their numbers, so that nothing depends on how the tree has grown.
+        put_in_order(mut near, start)
         w.near = move near
+    }
+}
+
+/// Sorts the few neighbours from place `start` on.
+priv fn put_in_order(mut near: Vec<(u32, u32)>, start: u64) {
+    for i in start + 1..near.len() {
+        let x = near[i]
+        let k = i
+        while k > start && near[k - 1].1 > x.1 {
+            near[k] = near[k - 1]
+            k -= 1
+        }
+        near[k] = x
     }
 }
 
@@ -49,12 +65,15 @@ priv fn consider_pair(mut s: Space, c: u32, o: u32) {
     if !s.quiet.is_empty() && s.quiet.lookup(pair_key(x.body, y.body)) is .Some(n) && n > 0 { return }
     if !s.known.insert(pair_key(c, o)) { return }
     let c_first = rx > ry || (rx == ry && c < o)
-    s.pairs.push(Pair { a: if c_first { c } else { o }, b: if c_first { o } else { c }, first: 0, count: 0, touching: false, sensor: x.sensor || y.sensor, room: 0.0 })
+    let (a, b) = if c_first { (c, o) } else { (o, c) }
+    s.pairs.push(Pair {
+        a, b, body_a: if c_first { x.body } else { y.body }, body_b: if c_first { y.body } else { x.body }, first: 0, count: 0, touching: false
+        sensor: x.sensor || y.sensor, round: (if c_first { y.solid.radius } else { x.solid.radius }) > 0.0, room: 0.0
+    })
 }
 
 priv fn touch_of(s: Space, p: Pair, phase: Phase) -> Touch {
-    let (a, b) = (s.colliders[p.a.to_u64()].body, s.colliders[p.b.to_u64()].body)
-    Touch { phase, a: body_id(s, a), b: body_id(s, b), collider_a: collider_id(s, p.a), collider_b: collider_id(s, p.b), sensor: p.sensor }
+    Touch { phase, a: body_id(s, p.body_a), b: body_id(s, p.body_b), collider_a: collider_id(s, p.a), collider_b: collider_id(s, p.b), sensor: p.sensor }
 }
 
 /// Reports that a pair no longer touches.
@@ -75,73 +94,101 @@ priv struct Looked {
     priv wakes: bool
 }
 
+/// How many pairs `find_contacts` looks over at a time.
+priv const AT_A_TIME: u64 = 32
+
 /// Finds the contact points of the pairs `from..to` and puts them on the worker's own shelf. It only
 /// reads the space, so any number of these can run side by side.
+///
+/// It goes over a few pairs three times: which can be held, which have parted, and only then the work. In the
+/// first two rounds nothing depends on the pair before, so the processor waits for the memory of many at once.
 priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
     w.found.clear()
     w.manifolds.clear()
+    w.spots.clear()
     // Room for more than there usually is, so that a warm space finds its contacts without new memory.
-    w.found.reserve(w.to - w.from)
-    w.manifolds.reserve(2 * (w.to - w.from))
+    w.found.reserve(s.work.job_room)
+    w.manifolds.reserve(2 * s.work.job_room)
     w.spots.reserve(64)
     let keep = if s.last_dt > 0.0 { dt / s.last_dt } else { 0.0 }
-    let base = w.shelf << SHELF_BITS
-    for i in w.from..w.to {
-        let p = s.pairs[i]
-        let (a, b) = (p.a.to_u64(), p.b.to_u64())
-        let first = base + w.manifolds.len().to_u32()
-        let none = Looked { gone: false, first, count: 0, inside: false, room: 0.0, wakes: false }
-        if !s.colliders[a].fat.overlaps(s.colliders[b].fat) {
-            w.found.push(Looked { gone: true, ..none })
-            continue
+    let rooms: [f32; 32] = [0.0; 32]
+    let parted: [bool; 32] = [false; 32]
+    let start = w.from
+    while start < w.to {
+        let n = std.num.min(w.to - start, AT_A_TIME)
+        for k in 0..n {
+            let p = s.pairs[start + k]
+            // No point of one went further than this against the other. What they did together changes nothing.
+            let (a, b) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
+            rooms[k] = p.room - size(b.moved.sub(a.moved)) - a.sway - b.sway
         }
-        let (ba, bb) = (s.colliders[a].body.to_u64(), s.colliders[b].body.to_u64())
-        let room = p.room - went(s.bodies[ba]) - went(s.bodies[bb])
-        if room > 0.0 {
-            // Hardly anything happened here. The old contacts are right, once they follow the bodies.
-            for k in p.first..p.first + p.count { w.manifolds.push(carried(s.shelves[shelf_of(k)][place_on(k)], s.bodies[ba], s.bodies[bb], s.colliders[b].solid.radius > 0.0, keep)) }
-            w.found.push(Looked { count: p.count, room, ..none })
-            continue
+        for k in 0..n {
+            let p = s.pairs[start + k]
+            parted[k] = rooms[k] <= 0.0 && !s.colliders[p.a.to_u64()].fat.overlaps(s.colliders[p.b.to_u64()].fat)
         }
-        w.spots.clear()
-        let margin = if p.sensor { 0.0 } else { pair_margin(s, ba, bb, dt) }
-        // A pair without contacts is looked at a little wider, to leave it alone for a while.
-        let more: f32 = if p.sensor || p.count > 0 { 0.0 } else { ASIDE }
-        if s.colliders[a].tight.overlaps(s.colliders[b].tight.grown(margin + more)) {
-            let place = s.colliders[b].frame.of_in(s.colliders[a].frame)
-            if s.colliders[a].solid.kind.is_ground() {
-                collide_ground(s.lib, s.colliders[a].solid, s.colliders[b].solid, place, margin + more, mut w.spots)
-            } else {
-                collide_convex(s.lib, s.colliders[a].solid, s.colliders[b].solid, place, margin + more, mut w.spots)
-            }
-        }
-        if p.sensor {
-            w.found.push(Looked { inside: !w.spots.is_empty(), ..none })
-            continue
-        }
-        if w.spots.is_empty() {
-            w.found.push(Looked { room: more, ..none })
-            continue
-        }
-        if more > 0.0 {
-            let kept: u64 = 0
-            for k in 0..w.spots.len() {
-                if w.spots[k].gap <= margin {
-                    w.spots[kept] = w.spots[k]
-                    kept += 1
+        for k in 0..n {
+            let p = s.pairs[start + k]
+            let first = (w.shelf << SHELF_BITS) + w.manifolds.len().to_u32()
+            let none = Looked { gone: false, first, count: 0, inside: false, room: 0.0, wakes: false }
+            if rooms[k] > 0.0 {
+                // Hardly anything happened here. The old contacts are right, once they follow the bodies.
+                if p.count > 0 {
+                    let (a, b) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
+                    for q in p.first..p.first + p.count { w.manifolds.push(carried(s.shelves[shelf_of(q)][place_on(q)], a, b, p.round, keep)) }
                 }
+                w.found.push(Looked { count: p.count, room: rooms[k], ..none })
+            } else if parted[k] {
+                w.found.push(Looked { gone: true, ..none })
+            } else {
+                let looked = look_at(s, mut w, p, none, dt, keep)
+                w.found.push(looked)
             }
-            w.spots.truncate(kept)
         }
-        let before = w.manifolds.len()
-        let near = gather(mut w.spots, s.colliders[a].frame, s.bodies[ba].center, s.bodies[bb].center, s, p, mut w.manifolds)
-        for k in before..w.manifolds.len() { remember(mut w.manifolds[k], s, p, keep) }
-        // What wakes a body also joins its island. If not, two groups could wake each other for ever.
-        let asleep = s.bodies[ba].group != NONE || s.bodies[bb].group != NONE
-        let count = (w.manifolds.len() - before).to_u32()
-        w.found.push(Looked { count, room: if count > 0 { CARRY } else { 0.0 }, wakes: asleep && near <= TOUCH_GAP, ..none })
+        start += n
     }
 }
+
+/// Finds the contact points of one pair.
+priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f32) -> Looked {
+    let (a, b) = (p.a.to_u64(), p.b.to_u64())
+    let (ta, tb) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
+    if !ta.awake { ta = went_of(s.bodies[p.body_a.to_u64()], false) }
+    if !tb.awake { tb = went_of(s.bodies[p.body_b.to_u64()], false) }
+    w.spots.clear()
+    let margin = if p.sensor { 0.0 } else { pair_margin(s.config.margin, ta, tb, dt) }
+    // A pair without contacts is looked at a little wider, to leave it alone for a while.
+    let more: f32 = if p.sensor || p.count > 0 { 0.0 } else { ASIDE }
+    if s.colliders[a].tight.overlaps(s.colliders[b].tight.grown(margin + more)) {
+        let place = s.colliders[b].frame.of_in(s.colliders[a].frame)
+        if s.colliders[a].solid.kind.is_ground() {
+            collide_ground(s.lib, s.colliders[a].solid, s.colliders[b].solid, place, margin + more, mut w.spots)
+        } else {
+            collide_convex(s.lib, s.colliders[a].solid, s.colliders[b].solid, place, margin + more, mut w.spots)
+        }
+    }
+    if p.sensor { return Looked { inside: !w.spots.is_empty(), ..none } }
+    if w.spots.is_empty() { return Looked { room: more, ..none } }
+    if more > 0.0 {
+        let kept: u64 = 0
+        for k in 0..w.spots.len() {
+            if w.spots[k].gap <= margin {
+                w.spots[kept] = w.spots[k]
+                kept += 1
+            }
+        }
+        w.spots.truncate(kept)
+    }
+    let before = w.manifolds.len()
+    let near = gather(mut w.spots, !s.colliders[a].solid.kind.is_ground(), s.colliders[a].frame, ta.center, tb.center, s, p, mut w.manifolds)
+    for k in before..w.manifolds.len() { remember(mut w.manifolds[k], s, p, keep) }
+    let count = (w.manifolds.len() - before).to_u32()
+    // What wakes a body also joins its island. If not, two groups could wake each other for ever.
+    let wakes = count > 0 && near <= TOUCH_GAP && (sleeps_now(s, ta, p.body_a) || sleeps_now(s, tb, p.body_b))
+    Looked { count, room: if count > 0 { CARRY } else { 0.0 }, wakes, ..none }
+}
+
+@inline
+priv fn sleeps_now(s: Space, t: Went, body: u32) -> bool { !t.awake && s.bodies[body.to_u64()].group != NONE }
 
 /// Takes in what the workers found about the pairs from `start` on. Pairs that ended leave the list, and
 /// the others keep their order. Returns the bodies to wake in `wake`.
@@ -163,8 +210,8 @@ priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64,
             } else {
                 s.pairs[to] = Pair { first: f.first, count: f.count, room: f.room, ..p }
                 if f.wakes {
-                    wake.push(s.colliders[p.a.to_u64()].body)
-                    wake.push(s.colliders[p.b.to_u64()].body)
+                    wake.push(p.body_a)
+                    wake.push(p.body_b)
                 }
             }
             to += 1
@@ -173,25 +220,19 @@ priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64,
     s.pairs.truncate(to)
 }
 
-/// The furthest that any point of a body went in the last step.
-@inline
-priv fn went(b: BodyData) -> f32 {
-    if b.moved == math.Vec3.ZERO && b.turned == math.Vec3.ZERO { 0.0 } else { size(b.moved) + size(b.turned) * b.reach }
-}
-
 /// The manifold after both bodies moved a little. Its points go with the second body, and the gaps are
 /// exact to the first order. The point under a `round` body does not turn with it.
-priv fn carried(m: Manifold, a: BodyData, b: BodyData, round: bool, keep: f32) -> Manifold {
+priv fn carried(m: Manifold, a: Went, b: Went, round: bool, keep: f32) -> Manifold {
     let out = m
     let slid = b.moved.sub(a.moved)
+    out.apart = m.apart.sub(slid)
     for i in 0..m.count.to_u64() {
-        let p = m.points[i]
-        let swing = if round { math.Vec3.ZERO } else { b.turned.cross32(p.rb) }
+        let at = m.points[i]
+        let swing = if round { math.Vec3.ZERO } else { b.turned.cross32(at.ra.add(m.apart)) }
         let way = slid.add(swing)
-        out.points[i].gap = p.gap + m.normal.dot(way.sub(a.turned.cross32(p.ra)))
-        out.points[i].rb = p.rb.add(swing)
-        out.points[i].ra = p.ra.add(way)
-        out.points[i].push = p.push * keep
+        out.points[i].gap = at.gap + m.normal.dot(way.sub(a.turned.cross32(at.ra)))
+        out.points[i].ra = at.ra.add(way)
+        out.points[i].push = at.push * keep
     }
     out.rub = m.rub.scale(keep)
     out.twist = m.twist * keep
@@ -203,21 +244,18 @@ priv fn carried(m: Manifold, a: BodyData, b: BodyData, round: bool, keep: f32) -
 
 /// How far ahead to look for contacts: more for bodies that rush at each other, so that they meet
 /// at the surface and not inside it.
-priv fn pair_margin(s: Space, a: u64, b: u64, dt: f32) -> f32 {
-    let v = s.bodies[b].velocity.sub(s.bodies[a].velocity)
-    let turn = size(s.bodies[a].spin) * s.bodies[a].reach + size(s.bodies[b].spin) * s.bodies[b].reach
-    let (ta, tb) = (s.bodies[a].thickness, s.bodies[b].thickness)
-    let thin = if ta == 0.0 { tb } else if tb == 0.0 { ta } else { lower(ta, tb) }
-    let way = (size(v) + turn) * dt
+priv fn pair_margin(least: f32, a: Went, b: Went, dt: f32) -> f32 {
+    let thin = if a.thickness == 0.0 { b.thickness } else if b.thickness == 0.0 { a.thickness } else { lower(a.thickness, b.thickness) }
+    let way = (size(b.velocity.sub(a.velocity)) + a.whirl + b.whirl) * dt
     // A fast body alone may go deeper: the sweep stops it at the level. Stopping one limb of a ragdoll
     // that way would tear it off, so jointed bodies see all of their way, and the solver stops them
     // together.
-    let jointed = s.bodies[a].jointed > 0 || s.bodies[b].jointed > 0
-    s.config.margin + if jointed { lower(way, 0.5) } else { lower(way, 0.25 * thin) }
+    least + if a.jointed || b.jointed { lower(way, 0.5) } else { lower(way, 0.25 * thin) }
 }
 
-/// Sorts the spots into manifolds by their normal. Returns the smallest gap.
-priv fn gather(mut spots: Vec<Spot>, fa: Frame, ca: math.Vec3, cb: math.Vec3, s: Space, p: Pair, mut out: Vec<Manifold>) -> f32 {
+/// Sorts the spots into manifolds by their normal. Two convex shapes have only `one`. Returns the smallest
+/// gap.
+priv fn gather(mut spots: Vec<Spot>, one: bool, fa: Frame, ca: math.Vec3, cb: math.Vec3, s: Space, p: Pair, mut out: Vec<Manifold>) -> f32 {
     let least = std.f32.INFINITY
     let start: u64 = 0
     let made: u32 = 0
@@ -227,25 +265,26 @@ priv fn gather(mut spots: Vec<Spot>, fa: Frame, ca: math.Vec3, cb: math.Vec3, s:
         let normal = spots[deep].normal
         if spots[deep].gap < least { least = spots[deep].gap }
         // The spots with this normal move to the front.
-        let end = start
-        for i in start..spots.len() {
-            if spots[i].normal.dot(normal) > SAME_NORMAL {
-                spots.swap(i, end)
-                end += 1
+        let end = if one { spots.len() } else { start }
+        if !one {
+            for i in start..spots.len() {
+                if spots[i].normal.dot(normal) > SAME_NORMAL {
+                    spots.swap(i, end)
+                    end += 1
+                }
             }
         }
         let m = Manifold {
-            normal: into_world(fa.axes, normal), count: 0, points: [NO_POINT; 4], rub: math.Vec3.ZERO, twist: 0.0, roll: math.Vec3.ZERO
+            normal: into_world(fa.axes, normal), apart: ca.sub(cb), count: 0, points: [NO_POINT; 4], rub: math.Vec3.ZERO, twist: 0.0, roll: math.Vec3.ZERO
             pushed: false, fast: 0.0, fast_point: 0
         }
-        let picked = pick_four(spots, start, end, normal)
+        let picked = if end - start <= 8 { pick_of_eight(spots, start, end, normal) } else { pick_four(spots, start, end, normal) }
         // With four or fewer there is no choice. With more, last step's choice comes first.
         if end - start > 4 { picked = keep_four(spots, start, end, normal, m.normal, s, p, picked) }
-        let (oa, ob) = (fa.pos.sub(ca), fa.pos.sub(cb))
+        let from = fa.pos.sub(ca)
         for k in 0..picked.1 {
             let spot = spots[picked.0[k]]
-            let at = into_world(fa.axes, spot.at)
-            m.points[k] = Point { ra: at.add(oa), rb: at.add(ob), gap: spot.gap, id: spot.id, push: 0.0 }
+            m.points[k] = Point { ra: into_world(fa.axes, spot.at).add(from), gap: spot.gap, id: spot.id, push: 0.0 }
         }
         m.count = picked.1.to_u32()
         out.push(m)
@@ -253,6 +292,52 @@ priv fn gather(mut spots: Vec<Spot>, fa: Frame, ca: math.Vec3, cb: math.Vec3, s:
         start = end
     }
     least
+}
+
+/// The first lane that holds `x`, which one of them does.
+@inline(always)
+priv fn lane_of(a: simd<f32, 8>, x: f32) -> u64 { (a >= all8(x)).bitmask().trailing_zeros().to_u64() }
+
+/// `pick_four` for up to eight spots, which is every pair of boxes. The spots lie side by side in registers
+/// and flat on the plane across `n`, so there is nothing to guess for the processor.
+priv fn pick_of_eight(spots: Vec<Spot>, from: u64, to: u64, n: math.Vec3) -> ([u64; 4], u64) {
+    let out: [u64; 4] = [from, from + 1, from + 2, from + 3]
+    if to - from == 1 { return (out, 1) }
+    let side = across(n)
+    let up = n.cross32(side)
+    let (xs, ys, gaps): ([f32; 8], [f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8], [std.f32.INFINITY; 8])
+    for i in 0..to - from {
+        let at = spots[from + i].at
+        xs[i] = at.dot(side)
+        ys[i] = at.dot(up)
+        gaps[i] = spots[from + i].gap
+    }
+    let (x, y, gap, zero) = (wide1(xs), wide1(ys), wide1(gaps), all8(0.0))
+    let real = gap < all8(std.f32.INFINITY)
+    let edge = choose(gap <= all8(std.simd.f32x8.reduce_min(gap) + 0.002), x, all8(std.f32.NEG_INFINITY))
+    let a = lane_of(edge, std.simd.f32x8.reduce_max(edge))
+    let (dx, dy) = (x - all8(xs[a]), y - all8(ys[a]))
+    let away = choose(real, dx * dx + dy * dy, all8(-1.0))
+    let far = std.simd.f32x8.reduce_max(away)
+    let b = lane_of(away, far)
+    out[0] = from + a
+    // Spots closer than a millimetre are one.
+    if !(far >= 1.0e-6) { return (out, 1) }
+    out[1] = from + b
+    let area = choose(real, all8(xs[b] - xs[a]) * dy - all8(ys[b] - ys[a]) * dx, zero)
+    let (more, less) = (std.simd.f32x8.reduce_max(area), std.simd.f32x8.reduce_min(area))
+    // A sliver narrower than a millimetre adds nothing.
+    let narrow = 0.001 * std.f32.sqrt(far)
+    let count: u64 = 2
+    if more > narrow {
+        out[count] = from + lane_of(area, more)
+        count += 1
+    }
+    if less < -narrow {
+        out[count] = from + lane_of(-area, -less)
+        count += 1
+    }
+    (out, count)
 }
 
 /// Up to four spots of `spots[from..to]` that hold the largest area, among them a deepest one.
@@ -323,12 +408,23 @@ priv fn pick_four(spots: Vec<Spot>, from: u64, to: u64, n: math.Vec3) -> ([u64; 
 priv fn keep_four(
     spots: Vec<Spot>, from: u64, to: u64, n: math.Vec3, normal: math.Vec3, s: Space, p: Pair, fresh: ([u64; 4], u64)
 ) -> ([u64; 4], u64) {
+    let few = to - from <= 8
+    let ids: [u32; 8] = [0; 8]
+    if few { for i in 0..to - from { ids[i] = spots[from + i].id } }
+    let held = (1u32 << std.num.min(to - from, 8).to_u32()) - 1
     for k in p.first..p.first + p.count {
         let was = s.shelves[shelf_of(k)][place_on(k)]
         if was.count < 4 || was.normal.dot(normal) < 0.99 { continue }
         let kept: [u64; 4] = [0; 4]
         let found: u64 = 0
         for j in 0..4 {
+            if few {
+                let same = (std.simd.u32x8.from_array(ids) == std.simd.u32x8.splat(was.points[j].id)).bitmask() & held
+                if same == 0 { break }
+                kept[found] = from + same.trailing_zeros().to_u64()
+                found += 1
+                continue
+            }
             for i in from..to {
                 if spots[i].id == was.points[j].id {
                     kept[found] = i
@@ -387,11 +483,12 @@ priv fn remember(mut m: Manifold, s: Space, p: Pair, keep: f32) {
             }
         }
     }
+    let shift = was.apart.sub(m.apart)
     for i in 0..m.count.to_u64() {
         if found[i] { continue }
         for j in 0..was.count.to_u64() {
             let da = was.points[j].ra.sub(m.points[i].ra)
-            let db = was.points[j].rb.sub(m.points[i].rb)
+            let db = da.add(shift)
             if !used[j] && lower(da.dot(da), db.dot(db)) < SAME_PLACE {
                 m.points[i].push = was.points[j].push * keep
                 used[j] = true

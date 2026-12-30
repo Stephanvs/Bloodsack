@@ -21,8 +21,6 @@ priv struct Job {
     priv soft: Soft = RIGID
     priv push_out: f32 = 0.0
     priv bounce_from: f32 = 0.0
-    /// Whether the bodies move right after `Lean`.
-    priv go: bool = false
 }
 
 @derive(Copy, Eq)
@@ -33,6 +31,8 @@ priv enum Kernel {
     Touch
     /// Copies the bodies of a block and makes its contacts ready.
     Load
+    /// A whole substep of a block, when no joint has to be solved in between.
+    Whole
     /// Adds forces to the velocities.
     Speed
     /// Solves the contacts with the correction of overlap.
@@ -78,15 +78,19 @@ priv enum Next {
 priv struct Worker {
     // The solver's side: a block, or the seam.
     priv seam: bool = false
-    priv motions: Vec<Motion> = []
+    priv motions: Vec<Moving> = []
     priv hefts: Vec<Heft> = []
     priv bunches: Vec<Bunch> = []
+    priv bunch_room: u64 = 0
     priv notes: Vec<BunchNotes> = []
     priv rolls: Vec<Roll> = []
     /// For each body, one bit for every open bunch that has it.
     priv seen: Vec<u32> = []
-    /// The pairs whose contacts are solved here.
-    priv pairs: Vec<u32> = []
+    /// The arms of bunches that are filling.
+    priv arms: Vec<Arms> = []
+    /// The pairs of the space whose contacts are solved here.
+    priv pairs_from: u64 = 0
+    priv pairs_to: u64 = 0
     priv landings: Vec<Landing> = []
     priv placings: Vec<Placing> = []
     // The side that finds contacts: a range of a list, and what was found there.
@@ -107,12 +111,15 @@ priv struct Work {
     priv next: Next = .Nothing
     /// The worker of another space, while this one is the desk of a thread.
     priv hand: Worker = Worker {}
-    /// Substeps to go.
+    /// Substeps to go, and how many there are.
     priv left: u64 = 0
+    priv substeps: u64 = 0
     /// How often joints and contacts went on in turns in this substep.
     priv turns: u64 = 0
     /// The shelves being filled, how many are, and the first pair to look at.
     priv fresh: Vec<Vec<Manifold>> = []
+    /// Every job that finds contacts has room for this many pairs.
+    priv job_room: u64 = 0
     priv used: u64 = 0
     priv start: u64 = 0
     priv workers: Vec<Worker> = []
@@ -126,8 +133,19 @@ priv struct Work {
     /// Kinematic bodies come first in every block, in this order.
     priv drivers: Vec<u32> = []
     priv order: Vec<Whereabouts> = []
+    /// For every body, where it is solved, and how it moved in the last step. `housed` and `gone` are those
+    /// for whom that says something.
+    priv homes: Vec<Home> = []
+    priv housed: Vec<u32> = []
+    priv trips: Vec<Went> = []
+    priv gone: Vec<u32> = []
     /// Where each block starts in `order`, and the end.
     priv starts: Vec<u64> = []
+    /// For `share_pairs`: the part that each pair goes to, where the parts begin, and room for the pairs.
+    priv part_of: Vec<u32> = []
+    priv parts: Vec<u64> = []
+    priv sorted: Vec<Pair> = []
+    priv pair_room: u64 = 0
     /// Shelves of the step before, to be filled again.
     priv spare: Vec<Vec<Manifold>> = []
     priv wake: Vec<u32> = []
@@ -139,6 +157,63 @@ priv struct Work {
 /// A body and where it is, for the split.
 @derive(Copy)
 priv struct Whereabouts { priv at: math.Vec3, priv body: u32 }
+
+/// Where a body is solved in this step.
+@derive(Copy)
+priv struct Home {
+    /// `NONE` when the solver may not move it.
+    priv block: u32
+    /// Its place in the block, and its place in the seam between the blocks. 0 stands for something that
+    /// cannot move, and for a body that is not in the seam. A kinematic body has one place everywhere.
+    priv slot: u32
+    priv seam: u32
+}
+priv const NOWHERE: Home = Home { block: NONE, slot: 0, seam: 0 }
+
+/// All that the contacts need to know about a body, on one line of the cache. They ask it about both bodies
+/// of every pair, and a pair that hardly moved needs nothing else.
+@derive(Copy)
+priv struct Went {
+    /// How it moved in the last step, and the furthest that any point of it went because it turned.
+    priv moved: math.Vec3
+    priv sway: f32
+    priv turned: math.Vec3
+    /// How fast its surface goes because it turns.
+    priv whirl: f32
+    priv velocity: math.Vec3
+    priv thickness: f32
+    priv center: math.Vec3
+    /// False for a body that is not awake. Then nothing here is filled in.
+    priv awake: bool
+    priv jointed: bool
+}
+priv const STAYED: Went = Went {
+    moved: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, sway: 0.0, turned: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, whirl: 0.0
+    velocity: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, thickness: 0.0, center: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, awake: false, jointed: false
+}
+
+@inline
+priv fn went_of(b: BodyData, awake: bool) -> Went {
+    Went {
+        moved: b.moved, sway: size(b.turned) * b.reach, turned: b.turned, whirl: size(b.spin) * b.reach
+        velocity: b.velocity, thickness: b.thickness, center: b.center, awake, jointed: b.jointed > 0
+    }
+}
+
+/// Notes how the awake bodies moved. All others stayed.
+priv fn note_trips(s: Space, mut work: Work) {
+    for i in work.gone { work.trips[i.to_u64()] = STAYED }
+    work.gone.clear()
+    while work.trips.len() < s.bodies.len() { work.trips.push(STAYED) }
+    for i in s.awake {
+        work.gone.push(i)
+        work.trips[i.to_u64()] = went_of(s.bodies[i.to_u64()], true)
+    }
+}
+
+/// The room for `need` things. When it has to grow it grows by half, so that a number that goes up and down
+/// by a little does not ask for memory each time it is higher than ever before.
+priv fn roomy(have: u64, need: u64) -> u64 { if need > have { need + need / 2 } else { have } }
 
 /// Makes sure there are `n` workers.
 priv fn staff(mut work: Work, n: u64) { while work.workers.len() < n { work.workers.push(Worker {}) } }
@@ -157,15 +232,19 @@ priv fn share_out(mut work: Work, from: u64, to: u64, size: u64) -> u64 {
 }
 
 /// Splits the awake bodies into blocks and gives each its places.
-priv fn split_bodies(mut s: Space, mut work: Work) {
+priv fn split_bodies(s: Space, mut work: Work) {
     work.order.clear()
     work.drivers.clear()
+    for i in work.housed { work.homes[i.to_u64()] = NOWHERE }
+    work.housed.clear()
+    while work.homes.len() < s.bodies.len() { work.homes.push(NOWHERE) }
     for i in s.awake {
         let at = i.to_u64()
-        s.bodies[at].seam = 0
+        work.housed.push(i)
         if s.bodies[at].kind == .Kinematic {
             work.drivers.push(i)
-            s.bodies[at].slot = work.drivers.len().to_u32()
+            let place = work.drivers.len().to_u32()
+            work.homes[at] = Home { block: NONE, slot: place, seam: place }
         } else {
             work.order.push(Whereabouts { at: s.bodies[at].center, body: i })
         }
@@ -179,11 +258,9 @@ priv fn split_bodies(mut s: Space, mut work: Work) {
     staff(mut work, work.blocks)
     let first = work.drivers.len() + 1
     for b in 0..work.blocks {
-        work.workers[b].pairs.clear()
         for k in work.starts[b]..work.starts[b + 1] {
             let at = work.order[k].body.to_u64()
-            s.bodies[at].block = b.to_u32()
-            s.bodies[at].slot = (first + k - work.starts[b]).to_u32()
+            work.homes[at] = Home { block: if moves(s.bodies[at]) { b.to_u32() } else { NONE }, slot: (first + k - work.starts[b]).to_u32(), seam: 0 }
         }
     }
 }
@@ -236,34 +313,60 @@ priv fn part_at(mut order: Vec<Whereabouts>, from: u64, to: u64, mid: u64, axis:
 
 /// Hands every pair that has contacts to the block or the seam that solves it, and every live joint to
 /// the seam.
+///
+/// The pairs of the space are put in that order: block after block, then the seam, then those of which
+/// neither body moves. A job then goes on with bodies it has just seen. In their old order the pairs jump
+/// from one end of a large space to the other, and each jump waits for memory.
 priv fn share_pairs(mut s: Space, mut work: Work) {
-    work.seam.pairs.clear()
     work.ties.clear()
     work.joints.clear()
     let first = work.drivers.len().to_u32() + 1
+    let (seam, rest) = (work.blocks, work.blocks + 1)
+    work.parts.clear()
+    for _ in 0..work.blocks + 3 { work.parts.push(0) }
+    work.part_of.clear()
+    for p in s.pairs {
+        let (in_a, in_b) = (work.homes[p.body_a.to_u64()].block, work.homes[p.body_b.to_u64()].block)
+        let across = in_a != in_b && in_a != NONE && in_b != NONE && p.count > 0 && !p.sensor
+        let part = if across { seam } else if in_a != NONE { in_a.to_u64() } else if in_b != NONE { in_b.to_u64() } else { rest }
+        work.part_of.push(part.to_u32())
+        work.parts[part + 1] += 1
+    }
+    for k in 1..work.parts.len() { work.parts[k] += work.parts[k - 1] }
+    for b in 0..work.blocks {
+        work.workers[b].pairs_from = work.parts[b]
+        work.workers[b].pairs_to = work.parts[b + 1]
+    }
+    work.seam.pairs_from = work.parts[seam]
+    work.seam.pairs_to = work.parts[seam + 1]
+    let sorted = std.mem.replace(mut work.sorted, [])
+    if s.pairs.len() > work.pair_room {
+        // The two lists take turns, so both get the room.
+        work.pair_room = roomy(work.pair_room, s.pairs.len())
+        sorted = Vec.with_capacity(work.pair_room)
+        s.pairs.reserve(work.pair_room - s.pairs.len())
+    }
+    sorted.truncate(std.num.min(sorted.len(), s.pairs.len()))
+    while sorted.len() < s.pairs.len() { sorted.push(s.pairs[sorted.len()]) }
     for i in 0..s.pairs.len() {
-        let p = s.pairs[i]
-        if p.sensor || p.count == 0 { continue }
-        let (a, b) = (s.colliders[p.a.to_u64()].body.to_u64(), s.colliders[p.b.to_u64()].body.to_u64())
-        let (da, db) = (moves(s.bodies[a]), moves(s.bodies[b]))
-        if !da && !db { continue }
-        if da && db && s.bodies[a].block != s.bodies[b].block {
-            tie(mut s, mut work, a, first)
-            tie(mut s, mut work, b, first)
-            work.seam.pairs.push(i.to_u32())
-        } else {
-            work.workers[s.bodies[if da { a } else { b }].block.to_u64()].pairs.push(i.to_u32())
-        }
+        let part = work.part_of[i].to_u64()
+        sorted[work.parts[part]] = s.pairs[i]
+        work.parts[part] += 1
+    }
+    work.sorted = std.mem.replace(mut s.pairs, move sorted)
+    for i in work.seam.pairs_from..work.seam.pairs_to {
+        tie(mut work, s.pairs[i].body_a.to_u64(), first)
+        tie(mut work, s.pairs[i].body_b.to_u64(), first)
     }
     if s.joints.len() == s.free_joints.len() { return }
     for i in 0..s.joints.len() {
         if !s.joints[i].alive { continue }
         let (a, b) = (s.joints[i].a.to_u64(), s.joints[i].b.to_u64())
         if s.bodies[a].off || s.bodies[b].off { continue }
-        let (da, db) = (moves(s.bodies[a]), moves(s.bodies[b]))
+        let (da, db) = (work.homes[a].block != NONE, work.homes[b].block != NONE)
         if !da && !db { continue }
-        if da { tie(mut s, mut work, a, first) }
-        if db { tie(mut s, mut work, b, first) }
+        if da { tie(mut work, a, first) }
+        if db { tie(mut work, b, first) }
         work.joints.push(i.to_u32())
     }
 }
@@ -273,46 +376,28 @@ priv fn share_pairs(mut s: Space, mut work: Work) {
 priv fn moves(b: BodyData) -> bool { b.kind == .Dynamic && b.group == NONE && b.inv_mass > 0.0 }
 
 /// Gives a body a place in the seam, once.
-priv fn tie(mut s: Space, mut work: Work, b: u64, first: u32) {
-    if s.bodies[b].seam != 0 { return }
-    s.bodies[b].seam = first + work.ties.len().to_u32()
-    work.ties.push((s.bodies[b].block, s.bodies[b].slot))
+priv fn tie(mut work: Work, b: u64, first: u32) {
+    if work.homes[b].seam != 0 { return }
+    work.homes[b].seam = first + work.ties.len().to_u32()
+    work.ties.push((work.homes[b].block, work.homes[b].slot))
 }
 
 /// Copies what the solver needs of the bodies of block `b`.
 priv fn load_block(s: Space, order: Vec<Whereabouts>, drivers: Vec<u32>, mut w: Worker, dt: f32) {
     load_drivers(s, drivers, mut w)
-    for k in w.from..w.to { load_body(s.gravity, s.bodies[order[k].body.to_u64()], order[k].body, mut w, dt) }
+    load_hefts(s, order, w.from, w.to, mut w, dt, s.work.job.h)
 }
 
 /// Place 0 stands for everything that cannot move. The kinematic bodies follow.
 priv fn load_drivers(s: Space, drivers: Vec<u32>, mut w: Worker) {
     w.motions.clear()
     w.hefts.clear()
-    w.motions.push(Motion {})
+    w.motions.push(AT_REST)
     w.hefts.push(Heft {})
     for i in drivers {
-        w.motions.push(Motion { v: s.bodies[i.to_u64()].velocity, w: s.bodies[i.to_u64()].spin })
+        w.motions.push(Moving { speed: row(s.bodies[i.to_u64()].velocity, s.bodies[i.to_u64()].spin) })
         w.hefts.push(Heft { body: i })
     }
-}
-
-priv fn load_body(gravity: math.Vec3, b: BodyData, i: u32, mut work: Worker, dt: f32) {
-    let inv = b.inv_inertia
-    let w = b.spin
-    if !b.round && b.turns {
-        // The tensor is held still for the step, as it will be halfway through. The angular momentum
-        // decides the spin, so the solver starts from what the body really has.
-        let now = turn_matrix(b.pose.rotation)
-        let half = turn_matrix(spin_by(b.pose.rotation, b.spin.scale(0.5 * dt)))
-        inv = b.inv_inertia.turned(half)
-        if b.time > 0.0 { w = inv.apply(b.inertia.turned(now).apply(b.spin)).scale(1.0 / (b.time * b.time)) }
-    }
-    work.motions.push(Motion { v: b.velocity, w })
-    work.hefts.push(Heft {
-        inv_mass: b.inv_mass, inv_inertia: inv, accel: plus(gravity.scale(if b.inv_mass > 0.0 { b.gravity * b.time * b.time } else { 0.0 }), b.force, b.inv_mass)
-        turn_accel: inv.apply(b.torque), drag: b.drag * b.time, spin_drag: b.spin_drag * b.time, body: i
-    })
 }
 
 /// Fills the seam with copies of its bodies, and makes its contacts ready.
@@ -321,25 +406,22 @@ priv fn load_seam(s: Space, mut work: Work) {
     for t in work.ties {
         let home = work.workers[t.0.to_u64()].hefts[t.1.to_u64()]
         work.workers[t.0.to_u64()].hefts[t.1.to_u64()].held = true
+        work.workers[t.0.to_u64()].hefts[t.1.to_u64()].tied = true
         work.seam.hefts.push(home)
-        work.seam.motions.push(Motion { fv: math.Vec3.ZERO, fw: math.Vec3.ZERO, ..work.workers[t.0.to_u64()].motions[t.1.to_u64()] })
+        work.seam.motions.push(Moving { owed: [0.0; 8], ..work.workers[t.0.to_u64()].motions[t.1.to_u64()] })
     }
-    make_bunches(s, mut work.seam)
+    make_bunches(s, work.homes, mut work.seam)
     // What the seam's contacts owe the bodies is paid out in their blocks.
     push_back(mut work)
 }
 
 /// Notes which bodies of the seam have contacts. A tree that touches nothing keeps its energy.
 priv fn mark_touched(s: Space, mut work: Work) {
-    for p in work.seam.pairs { mark_pair(s, s.pairs[p.to_u64()], mut work.trees.touched) }
-    for b in 0..work.blocks { for p in work.workers[b].pairs { mark_pair(s, s.pairs[p.to_u64()], mut work.trees.touched) } }
+    for i in 0..work.seam.pairs_to { if s.pairs[i].count > 0 && !s.pairs[i].sensor { mark_pair(work.homes, s.pairs[i], mut work.trees.touched) } }
 }
 
-priv fn mark_pair(s: Space, p: Pair, mut touched: Vec<bool>) {
-    for c in [p.a, p.b] {
-        let at = place_in(s.bodies[s.colliders[c.to_u64()].body.to_u64()], true)
-        touched[at] = true
-    }
+priv fn mark_pair(homes: Vec<Home>, p: Pair, mut touched: Vec<bool>) {
+    for b in [p.body_a, p.body_b] { touched[place_in(homes[b.to_u64()], true)] = true }
 }
 
 /// Brings the motions of the seam's bodies up to date from their blocks.
@@ -348,7 +430,45 @@ priv fn pull(mut work: Work) {
     for k in 0..work.ties.len() {
         let t = work.ties[k]
         let m = work.workers[t.0.to_u64()].motions[t.1.to_u64()]
-        work.seam.motions[first + k] = Motion { fv: math.Vec3.ZERO, fw: math.Vec3.ZERO, ..m }
+        work.seam.motions[first + k] = Moving { owed: [0.0; 8], ..m }
+    }
+}
+
+/// The part of a substep that belongs to the seam, when there are no joints. Its contacts let go of the
+/// last substep, its bodies take on speed, and its contacts work against overlap. Then each block does the
+/// rest in one visit, while its contacts are in the cache of a core.
+priv fn seam_first(mut work: Work, first: bool) {
+    let job = work.job
+    pull_all(mut work)
+    if !first { seam_last(mut work) }
+    speed_up(mut work.seam, job.h, true)
+    solve_rolls(mut work.seam, true)
+    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, true)
+    push_all(mut work)
+}
+
+/// The contacts of the seam take back the speed that the correction of overlap added.
+priv fn seam_last(mut work: Work) {
+    let job = work.job
+    solve_rolls(mut work.seam, false)
+    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, false)
+}
+
+/// `pull`, with what the blocks owe the bodies.
+priv fn pull_all(mut work: Work) {
+    let first = work.drivers.len() + 1
+    for k in 0..work.ties.len() {
+        let t = work.ties[k]
+        work.seam.motions[first + k] = work.workers[t.0.to_u64()].motions[t.1.to_u64()]
+    }
+}
+
+/// Takes the bodies of the seam back to their blocks as they are.
+priv fn push_all(mut work: Work) {
+    let first = work.drivers.len() + 1
+    for k in 0..work.ties.len() {
+        let t = work.ties[k]
+        work.workers[t.0.to_u64()].motions[t.1.to_u64()] = work.seam.motions[first + k]
     }
 }
 
@@ -358,8 +478,8 @@ priv fn push_back(mut work: Work) {
     for k in 0..work.ties.len() {
         let t = work.ties[k]
         let m = work.seam.motions[first + k]
-        let home = work.workers[t.0.to_u64()].motions[t.1.to_u64()]
-        work.workers[t.0.to_u64()].motions[t.1.to_u64()] = Motion { v: m.v, w: m.w, dx: home.dx, da: home.da, fv: home.fv.add(m.fv), fw: home.fw.add(m.fw) }
+        work.workers[t.0.to_u64()].motions[t.1.to_u64()].speed = m.speed
+        add_owed(mut work.workers[t.0.to_u64()].motions[t.1.to_u64()], wide1(m.owed))
     }
 }
 
@@ -369,28 +489,29 @@ priv fn push_places(mut work: Work) {
     for k in 0..work.ties.len() {
         let t = work.ties[k]
         let m = work.seam.motions[first + k]
-        let home = work.workers[t.0.to_u64()].motions[t.1.to_u64()]
-        work.workers[t.0.to_u64()].motions[t.1.to_u64()] = Motion { fv: home.fv, fw: home.fw, ..m }
+        work.workers[t.0.to_u64()].motions[t.1.to_u64()].speed = m.speed
+        work.workers[t.0.to_u64()].motions[t.1.to_u64()].way = m.way
     }
 }
 
-/// Adds a substep of force to every velocity, and what the contacts did in the last substep.
-priv fn speed_up(mut w: Worker, h: f32) {
+/// Adds a substep of force to every velocity, and what the contacts did in the last substep. Without `all`
+/// it leaves out the bodies of the seam.
+priv fn speed_up(mut w: Worker, h: f32, all: bool) {
     for i in 1..w.motions.len() {
-        let k = w.hefts[i]
-        let m = w.motions[i]
-        w.motions[i].v = plus(m.v, k.accel, h).scale(1.0 / (1.0 + h * k.drag)).add(m.fv)
-        w.motions[i].w = plus(m.w, k.turn_accel, h).scale(1.0 / (1.0 + h * k.spin_drag)).add(m.fw)
-        w.motions[i].fv = math.Vec3.ZERO
-        w.motions[i].fw = math.Vec3.ZERO
+        if w.hefts[i].tied && !all { continue }
+        push_on(mut w.motions[i], w.hefts[i], h)
     }
+}
+
+@inline(always)
+priv fn push_on(mut m: Moving, k: Heft, h: f32) {
+    m.speed = tight1((wide1(m.speed) + wide1(k.pull) * all8(h)) * wide1(k.slow) + wide1(m.owed))
+    m.owed = [0.0; 8]
 }
 
 priv fn go_on(mut w: Worker, h: f32) {
     for i in 1..w.motions.len() {
-        let m = w.motions[i]
-        w.motions[i].dx = plus(m.dx, m.v, h)
-        w.motions[i].da = plus(m.da, m.w, h)
+        w.motions[i].way = tight1(wide1(w.motions[i].way) + wide1(w.motions[i].speed) * all8(h))
     }
 }
 
@@ -403,13 +524,20 @@ priv fn run_job(s: Space, mut w: Worker) {
         .Touch => find_contacts(s, mut w, job.dt)
         .Load => {
             load_block(s, s.work.order, s.work.drivers, mut w, job.dt)
-            make_bunches(s, mut w)
+            make_bunches(s, s.work.homes, mut w)
         }
-        .Speed => speed_up(mut w, job.h)
+        .Whole => {
+            speed_up(mut w, job.h, false)
+            solve_rolls(mut w, true)
+            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, true)
+            go_on(mut w, job.h)
+            solve_rolls(mut w, false)
+            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, false)
+        }
+        .Speed => speed_up(mut w, job.h, true)
         .Lean => {
             solve_rolls(mut w, true)
             solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, true)
-            if job.go { go_on(mut w, job.h) }
         }
         .Go => go_on(mut w, job.h)
         .Relax => {
