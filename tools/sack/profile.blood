@@ -1,0 +1,258 @@
+/// `sack profile`, `sack run --profile` and `sack run --inspect`: which system costs how much, and what a running game
+/// does.
+///
+/// A game must not read a clock, so the engine has none. These commands build the game from a copy of the project
+/// in `build/.profile` or `build/.inspect`, in which the engine measures around each system, and in which the inspector
+/// runs the game. The project itself is not touched.
+namespace sack_tool
+
+/// What a copy of the project is for. Each has a folder of its own in `build`, which git ignores. Its name begins with a dot,
+/// and Blood does not look for packages there. Else those of the copy would be members of a workspace with `members: ["**"]`.
+@derive(Copy, Eq)
+pub enum Copied { Profile, Inspect, Design }
+
+priv fn Copied.folder(c: Copied) -> str {
+    match c {
+        .Profile => "build/.profile"
+        .Inspect => "build/.inspect"
+        .Design => "build/.design"
+    }
+}
+
+/// The file of the engine that has the two lines, and what they become in the copy.
+const COSTS: str = "engine/sack/costs.blood"
+const SWITCHED: [(str, str); 2] = [
+    ("pub const MEASURES: bool = false // sack profile", "pub const MEASURES: bool = true"),
+    ("pub fn read_costs() -> Reading { Reading {} } // sack profile",
+        "pub fn read_costs() -> Reading { Reading { ns: std.perf.now_ns(), allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() } }"),
+]
+
+/// The same for the inspector: the place in `platform` where a run begins, and the packages that this then needs.
+const BEGIN: str = "engine/platform/begin.blood"
+const INSPECTED: [(str, str); 1] = [
+    ("    provide { Desktop(how) } { sack.run_with<G> { w => each(w) }? } // sack inspect",
+        "    // The inspector writes the recording, because it knows what the game was given.\n    provide { screen.Over, Desktop(DesktopOptions { record: \"\", keep: .None, apart: true, ..how.clone() }) } {\n        // Without a window and without a hand nobody can go on where the recording ends.\n        let looked = inspect.How { record: how.record.clone(), replay: Played.recording(), ends: how.hidden && how.hand == \"\" }\n        inspect.run_with<G>(looked, { path, text => write_text(path, text) }, { w => each(w) })?\n    }")
+]
+const NEEDED: str = "engine/platform/package.blood"
+const NEEDS: [(str, str); 1] = [("        Dep { name: \"profile\" }\n", "        Dep { name: \"profile\" }\n        Dep { name: \"inspect\" }\n        Dep { name: \"screen\" }\n")]
+
+/// The engine's file with the clock in it.
+pub fn with_clock(text: str) -> str fails { Stop } { switched(COSTS, text, SWITCHED)? }
+
+/// What a file of the project is in the copy.
+pub fn in_copy(copied: Copied, path: str, text: str) -> str fails { Stop } {
+    if path == COSTS && copied != Copied.Design { return with_clock(text)? }
+    if copied == Copied.Inspect && path == BEGIN { return switched(path, text, INSPECTED)? }
+    if copied == Copied.Inspect && path == NEEDED { return switched(path, text, NEEDS)? }
+    text.clone()
+}
+
+priv fn switched(path: str, text: str, lines: [(str, str)]) -> str fails { Stop } {
+    let out = text.clone()
+    for (off, on) in lines {
+        if !out.contains(off) { fail Stop { code: MISSING, why: "$path has no line `${off.trim()}`, so this tool and the engine in this project are not from the same version. Copy the folders engine and tools/sack from one version of Bloodsack" } }
+        out = out.replace(off, on)
+    }
+    out
+}
+
+/// Whether a file of a package belongs in the copy.
+pub fn is_source(path: str) -> bool { !path.ends_with("_tests.blood") && !path.ends_with("_bench.blood") }
+
+/// The folder of a game and those of every package that it needs, and of those that play it.
+priv fn folders_for(mut packages: Packages, game: Package, copied: Copied) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let first: Vec<Package> = [game.clone()]
+    let more: Vec<str> = match copied {
+        .Profile => ["headless", "profile"]
+        .Inspect => ["headless", "inspect"]
+        .Design => ["headless"]
+    }
+    for p in more {
+        if !(std.sys.Fs.exists("engine/$p/$PACKAGE_FILE") ?? false) { fail Stop { code: MISSING, why: "this project has no copy of engine/$p. `sack add $p` brings it" } }
+        if packages.named(p)? is .Some(found) { first.push(found) }
+    }
+    [p.folder.clone() for p in packages.below(first, "", { _ => true })?]
+}
+
+/// `sack profile`: plays the game without a window, and prints what each system cost. `rest` goes to the game,
+/// but for a folder in front, which names another package than the game of the project.
+priv fn profile_game(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let (file, others) = value_after(rest, "--profile")
+    let (folder, words) = folder_first(others, "profile", "plays")?
+    // Somebody has to play, or most systems have nothing to do.
+    if !rest.contains("--replay") && !rest.contains("--random") && !rest.contains("--help") { words.push("--random") }
+    run_measured(folder, PROBE_ENTRY, words, .Profile, file)?
+}
+
+/// Builds `entry` with the clock, runs it in the project's folder, and prints the table. `folder` has the game. The numbers go
+/// to `file`, or to a file in `build` when it is empty.
+priv fn run_measured(folder: str, entry: str, rest: Vec<str>, copied: Copied, file: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let packages = Packages {}
+    let whose = packages.at(folder)?
+    let name = whose.name.clone()
+    // Code that does not compile is easier to correct in the project than in a copy.
+    let checked = blood_says(["check"])?
+    if !went_well(checked) {
+        say("${checked.stdout}${checked.stderr}")
+        fail Stop { code: FAILED, why: "the compiler refuses the code above, so the game did not start" }
+    }
+    // A window opens in the `main` of the package, which knows its game. To play unseen, the tool has to know it.
+    let game: Option<GameAt> = if entry == PROBE_ENTRY { .Some(only_game(folder)?) } else { .None }
+    let folders = folders_for(mut packages, whose, copied)?
+    copy_project(game, whose, folders, copied)?
+    // The copy is whole, and the tests of this tool look at it on every system.
+    if entry != PROBE_ENTRY && !std.os.windows() { fail Stop { code: MISSING, why: NO_WINDOW } }
+
+    let what = if copied == Copied.Inspect { "inspect" } else { "profile" }
+    say("building $name with ${if copied == Copied.Inspect { "the inspector" } else { "a clock" }} in it, for release. The first time that takes a minute or two\n")
+    let program = "build/$name-$what${if std.os.windows() { ".exe" } else { "" }}"
+    build_copy(copied, entry, program)?
+
+    let numbers = if file.is_empty() { "build/$name-profile.txt" } else { file.clone() }
+    let run = std.sys.command(std.sys.Fs.resolve(program) ?? program.clone())
+    run.args = rest.clone()
+    if copied == Copied.Profile {
+        run.args.push("--profile")
+        run.args.push(numbers.clone())
+    }
+    run.stdout = .Inherit
+    run.stderr = .Inherit
+    let ended = start(run)?
+    if !(ended.status is .Code { code } && code == 0) { return if ended.status is .Code { code } && code == 2 { USAGE } else { FAILED } }
+    if rest.contains("--help") || copied == Copied.Inspect { return DONE }
+    let costs = profile.parse(std.sys.Fs.read_text(numbers) ?? "") catch { e => fail Stop { code: FAILED, why: "$numbers cannot be read, because ${e.why}" } }
+    let places = places_of_systems(folders)?
+    say("\n${costs.table { system => places.lookup(if system.contains(HEAVY_HOOK) { HEAVY_HOOK } else { system }) ?? "" }}")
+    DONE
+}
+
+/// Builds `entry` in the copy, as `program` in the project.
+priv fn build_copy(copied: Copied, entry: str, program: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let c = std.sys.command(compiler()?)
+    // Nobody waits for a list to be printed fast.
+    c.args = ["build", entry.clone(), if copied == Copied.Design { "--dev" } else { "--release" }, "-o", "../../$program"]
+    c.cwd = copied.folder()
+    let built = start(c)?
+    if went_well(built) { return }
+    say("${built.stdout}${built.stderr}")
+    fail Stop { code: FAILED, why: "the copy in ${copied.folder()} does not build, and the lines above say why" }
+}
+
+/// `sack design`: what the systems of a game read and write. The game has to be built for that, and here it is built without a
+/// window, so it works on every system.
+priv fn show_design(folder: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    if !went_well(blood_says(["check"])?) { return blood(["check"], [])? }
+    let run = probe_of(only_game(folder)?)?
+    run.args = ["--design"]
+    run.stdout = .Inherit
+    run.stderr = .Inherit
+    if went_well(start(run)?) { DONE } else { FAILED }
+}
+
+/// A program that knows this game and plays it without a window, ready to be given its arguments. It is built for a quick answer
+/// and not for speed.
+priv fn probe_of(game: GameAt) -> std.sys.Command needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let packages = Packages {}
+    let whose = packages.at(game.folder)?
+    let folders = folders_for(mut packages, whose, .Design)?
+    copy_project(.Some(game.clone()), whose, folders, .Design)?
+    let program = "build/${whose.name}-design${if std.os.windows() { ".exe" } else { "" }}"
+    build_copy(.Design, PROBE_ENTRY, program)?
+    std.sys.command(std.sys.Fs.resolve(program) ?? program.clone())
+}
+
+priv fn only_game(folder: str) -> GameAt needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let games = games_of(direct_callers("sack.Game")?, [folder.clone()])?
+    if games.is_empty() { fail Stop { code: FAILED, why: "there is no `impl sack.Game` in $folder, so there is nothing to play" } }
+    if games.len() > 1 { fail Stop { code: FAILED, why: "$folder has ${games.len()} games, and this tool can only play a package with one. Move the others into tests, or into a package of their own" } }
+    games[0].clone()
+}
+
+/// The hook that shares out work. What that took has a row with this word in it.
+const HEAVY_HOOK: str = "heavy_update"
+
+/// Takes a switch out of the words of a command, and the value after it when there is one.
+pub fn value_after(words: Vec<str>, switch: str) -> (str, Vec<str>) {
+    let out: Vec<str> = []
+    let value = ""
+    for i in 0..words.len() {
+        if words[i] == switch { continue }
+        if i > 0 && words[i - 1] == switch && !words[i].starts_with("--") { value = words[i].clone() } else { out.push(words[i].clone()) }
+    }
+    (value, out)
+}
+
+/// Where each system of these packages is written, by its name, and the `heavy_update` of the game.
+priv fn places_of_systems(folders: Vec<str>) -> Map<str, str> needs { std.sys.Fs } fails { Stop } {
+    let out: Map<str, str> = Map.new()
+    for folder in folders {
+        for path in package_files(folder)? {
+            if !path.ends_with(".blood") || !is_source(path) { continue }
+            let text = text_of("$folder/$path")?
+            for f in derived_in(text) { out.insert(f.name.clone(), "$folder/$path:${f.line}") }
+            if folder.starts_with("engine/") { continue }
+            let lines = text.lines()
+            for at in 0..lines.len() { if lines[at].trim().starts_with("fn $HEAVY_HOOK(") { out.insert(HEAVY_HOOK.clone(), "$folder/$path:${at + 1}") } }
+        }
+    }
+    out
+}
+
+/// Brings the copy of a package up to date, and adds the program that plays `game` without a window when there is one. A file that is
+/// the same is not written again, so the compiler has little to do the next time.
+priv fn copy_project(game: Option<GameAt>, whose: Package, folders: Vec<str>, copied: Copied) needs { std.sys.Fs } fails { Stop } {
+    let place = copied.folder()
+    let wanted: Vec<str> = []
+    // The copy has only the packages that the game needs, so its workspace names no other one.
+    let members = folders.clone()
+    if game.is_some() { members.push("tools/probe") }
+    put_new("$place/$WORKSPACE", std.bytes.of_str(with_members(text_of(WORKSPACE)?, members)))?
+    wanted.push(WORKSPACE.clone())
+    let sources: Vec<str> = ["package.lock"]
+    for folder in folders { for path in package_files(folder)? { if is_source(path) { sources.push("$folder/$path") } } }
+    for path in sources {
+        let bytes = get(path)?
+        if path == COSTS || path == BEGIN || path == NEEDED { bytes = std.bytes.of_str(in_copy(copied, path, std.text.from_utf8(bytes) ?? "")?) }
+        put_new("$place/$path", bytes)?
+        wanted.push(path.clone())
+    }
+    // Blood lets a `main` open a window only in a package that no other one depends on. So the program that plays
+    // unseen is there only when it is wanted.
+    if game is .Some(g) {
+        // A package may use no more than what its own manifest names, and the game is a part of this one.
+        let caps: Vec<str> = [".Fs", ".Stdio", ".Env", ".Scheduler"]
+        for c in whose.caps { if !caps.contains(".$c") { caps.push(".$c") } }
+        let probe = [("tools/probe/package.blood", PROBE_MANIFEST.replace("NAME", whose.name).replace("CAPS", std.text.join(caps, ", "))), ("tools/probe/probe.blood", PROBE.replace("WORLD", "${g.space}.${g.name}").replace("NAME", whose.name))]
+        for (path, text) in probe {
+            put_new("$place/$path", std.bytes.of_str(text))?
+            wanted.push(path.clone())
+        }
+    }
+    // What the project no longer has must not stay in the copy.
+    for path in files_below(place)? {
+        if wanted.contains(path) { continue }
+        std.sys.Fs.remove("$place/$path") catch { e => fail cannot("remove $place/$path", e) }
+    }
+}
+
+priv fn put_new(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Stop } {
+    if (try std.sys.Fs.read(path)) is .Ok(old) && std.bytes.eq(old, bytes) { return }
+    put(path, bytes)?
+}
+
+const PROBE_ENTRY: str = "sack_probe.main"
+
+/// It is in `tools`, so the workspace of every project has it as a member.
+const PROBE_MANIFEST: str = r#"/// Plays the game without a window. `sack profile` wrote this.
+Package {
+    name: "sack_probe"
+    entry: "sack_probe.main"
+    caps: [CAPS]
+    deps: [Dep { name: "NAME", allow_ffi: true, caps: [CAPS] }, Dep { name: "headless", caps: [.Fs, .Stdio, .Env, .Scheduler] }]
+}
+"#
+
+const PROBE: str = r#"namespace sack_probe
+
+pub fn main() -> u8 needs { headless.Computer } { headless.play<WORLD>("NAME") }
+"#

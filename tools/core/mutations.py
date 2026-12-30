@@ -19,11 +19,12 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Name, file, what is there, what is there instead, the test file that must notice. A file without a folder is in
-# engine/sack. With one, such as `phys3/part.blood`, it is in that package, and so are its tests.
+# engine/sack. With one, such as `phys3/part.blood`, it is in that package, and so are its tests. A longer one, such as
+# `tools/sack/members.blood`, begins at the root of the repository.
 BREAKS = [
     ("a piece of physics is not done", "phys3/part.blood", "{ run_job(p.space, mut desk.space.work.hand) }", "{}", "heavy"),
     ("the first hook is lost", "game.blood", "    Game.fixed_update(mut world, mut cx)\n", "", "heavy"),
-    ("work is left for the end of the step", "game.blood", "{ fixed_step_with(mut world, mut cx, tick) { mut w => World.work_alone(mut w) } }", "{ fixed_step_with(mut world, mut cx, tick) { mut _w => () } }", "heavy"),
+    ("work is left for the end of the step", "game.blood", "{ fixed_step_with(mut world, mut cx, tick) { mut w => on_this_thread(mut w) } }", "{ fixed_step_with(mut world, mut cx, tick) { mut _w => 1 } }", "heavy"),
     ("the second module does the pieces of the first", "world.blood", "$third - $before) } else { $trade }", "$third) } else { $trade }", "heavy"),
     ("alive ignores the generation", "entity.blood", "es.live[at] && es.gens[at] == e.gen", "es.live[at]", "ids"),
     ("the numbers of worlds are dropped", "entity.blood", "Entities { world: world.to_u32() << GEN_BITS }", "Entities {}", "ids"),
@@ -62,6 +63,39 @@ BREAKS = [
     ("an echo that is silent keeps its old time", "sound/reverb.blood", "let silent = d.loud <= d.since || d.head - d.loud >= want", "let silent = false", "effects"),
     ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
     ("a grandchild is carried before its parent", "links.blood", "{ moved.push(l.order[i]) }", "{}", "links"),
+    ("a field inside of a field takes its place", "snapshot.blood", "    if out.depth > 0 { return }\n", "", "garage"),
+    ("the first variant of a saved enum is no variant", "fields.blood", 'if form.starts_with(" | ") { form[3..form.len()].clone() } else { form.clone() }', "form.clone()", "garage"),
+    ("a type may read something else than it wrote", "edits.blood", "!std.bytes.eq(back.bytes, x.bytes)", "false", "garage"),
+    ("a number becomes infinite", "fields.blood", "!x.is_finite() || kind != \"f64\" && !x.to_f32().is_finite()", "!x.is_finite()", "garage"),
+    ("a text with a space is no longer one word", "edits.blood", "if b <= 32 ||", "if b < 32 ||", "garage"),
+    ("a change in a match alone reaches only the steps", "net/solo.blood", "{ x.also(mut w.game) } else", "{} else", "edit"),
+    ("a change is made on one machine of a match", "net/server.blood", "{ x.refuse(NOT_HERE_ALONE) }", "{ sack.World.edit(mut _w.game, mut x) }", "edit"),
+    # The inspector, against the rules in chance_tests.blood. The build measures, or nobody knows which system ran.
+    ("the inspector takes the clicks of a recording", "inspect/run.blood", "    let out = script.frames[frame].clone()\n", "    let out = script.frames[frame].clone()\n    out.events.retain { e => e != .Down(.MouseLeft) }\n", "chance"),
+    ("a recording goes on with the keys of who looks", "inspect/run.blood", "    out.exact = given.exact\n", "    out.exact = given.exact\n    for e in given.events { out.events.push(e) }\n    out.events.push(.Down(.W))\n", "chance"),
+    ("a file is lost by going back", "inspect/run.blood", "    for f in back.forgotten { for x in f.files { s.inspector.late.files.push(x.clone()) } }\n", "", "chance"),
+    ("a file is lost by going back twice", "inspect/run.blood", "    s.inspector.late.files = move files\n", "", "chance"),
+    ("a gamepad is lost by going back", "inspect/run.blood", "{ i.late.events.push(.PadAdded) }", "{}", "chance"),
+    ("the window keeps its old size after going back", "inspect/run.blood", "{ i.late.resized = .Some(size) }\n}", "{}\n}", "chance"),
+    ("the host keeps what was saved later", "inspect/run.blood", "    s.saves = s.run.cx.save.instead_of(later)\n", "", "chance"),
+    ("a problem comes twice", "inspect/past.blood", "    c.problems = std.mem.replace(mut cx.problems, sack.Problems.new())\n", "", "chance"),
+    ("a problem is told before its time", "inspect/run.blood", "for p in i.problems if p.tick <= now]", "for p in i.problems]", "chance"),
+    ("the game stops where no step was", "inspect/run.blood", "    let there = stepped ||", "    let there = true ||", "chance"),
+    ("a change by hand is blamed on the hook", "inspect/past.blood", "by.push(YOU.clone())", 'by.push("")', "chance"),
+    ("a new thing has the story of another one", "inspect/past.blood", "if !old && k > 0 && runs[n].len()", "if false && runs[n].len()", "chance"),
+    ("a system is left out of the story", "inspect/past.blood", "found_after(world, cx, input, n + 1, e, known)", "found_after(world, cx, input, n, e, known)", "chance"),
+    ("a file that a recording waited for is asked for by nobody", "inspect/run.blood", "        if s.script.own_files { s.run.cx.ask_for_files_again() }\n", "", "chance"),
+    ("a file from behind the end of a recording is lost by going back", "inspect/run.blood", "if target + i >= recorded { for x in", "if false { for x in", "chance"),
+    ("the test that every game has fails because of a tool", "trial.blood", "    for p in first.cx.problems.list {", "    for x in try_edits(mut second.world) { out.push(x.what.clone()) }\n    for p in first.cx.problems.list {", "forms"),
+    ("a choice with values of its own is taken apart", "edits.blood", " && !choices.contains(component)", "", "forms"),
+    ("a package inside of another one is a part of it", "tools/sack/packages.blood", "    all.filter { f => !inner.any { i => f.starts_with(i) } }\n", "    all\n", "packages"),
+    ("the game of another folder is taken for this one", "tools/sack/packages.blood", " && found.folder == folder { return found }", " { return found }", "packages"),
+    ("a package with its source is overlooked", "tools/sack/manifest.blood", '{ b[s..end].starts_with(".Blood") || b[s..end].starts_with(".Git") }', "{ s > 0 }", "packages"),
+    ("a name with room before its colon is overlooked", "tools/sack/manifest.blood", "let colon = past_room(b, i + name.len())", "let colon = i + name.len()", "packages"),
+    ("a field that nobody can change is told its choices", "edits.blood", ' || closed.contains("${c.path}.${f.name}")', "", "forms"),
+    ("a comma at the end of a list stays there", "tools/sack/manifest.blood", '"${manifest[from..last]}${if there.is_empty() { "" } else { ", " }}', '"${manifest[from..room]}${if there.is_empty() { "" } else { ", " }}', "sack_tool"),
+    ("a list that Blood does not read is written into", "tools/sack/manifest.blood", "if !apart || !b", "if !b", "sack_tool"),
+    ("nobody says that too much ran", "inspect/past.blood", "        out.unknown = true\n", "", "past"),
 ]
 
 # Name, file, what is there, what is there instead, what the compiler must say. Such a change is no mistake
@@ -86,25 +120,46 @@ def split(file):
     return package or "sack", name
 
 
+def home(package):
+    """Where a package lies, seen from the root of the repository."""
+    return package if "/" in package else f"engine/{package}"
+
+
 def with_needs(packages):
-    """These packages and every package of the engine that they need."""
-    found, open_ones = set(), list(packages)
-    while open_ones:
-        package = open_ones.pop()
-        if package in found or not os.path.isdir(f"{ROOT}/engine/{package}"):
+    """These packages and all that they need."""
+    out, todo = set(), list(packages)
+    while todo:
+        name = todo.pop()
+        if name in out or not os.path.isdir(f"{ROOT}/{home(name)}"):
             continue
-        found.add(package)
-        with open(f"{ROOT}/engine/{package}/package.blood", encoding="utf-8") as f:
-            open_ones += re.findall(r'^[^/]*?Dep \{ name: "(\w+)" \}', f.read(), re.M)
-    return sorted(found)
+        out.add(name)
+        with open(f"{ROOT}/{home(name)}/package.blood", encoding="utf-8") as f:
+            lines = [line for line in f if not line.lstrip().startswith("//")]
+        todo += re.findall(r'Dep \{ name: "(\w+)"', "".join(lines))
+    return out
+
+
+# What makes a build measure, as `sack profile` does it. The inspector needs that.
+MEASURING = [
+    ("pub const MEASURES: bool = false // sack profile", "pub const MEASURES: bool = true"),
+    ("{ Reading {} } // sack profile", "{ Reading { ns: std.perf.now_ns(), allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() } }"),
+]
 
 
 def workspace(folder, packages=("sack",)):
-    """A workspace with nothing but the engine's core, and these packages on top of it."""
+    """A workspace with nothing but the engine's core, and these packages with what they need on top of it."""
     os.makedirs(folder)
-    members = with_needs({"sack", *packages})
+    members = sorted(with_needs({"sack", *packages}))
     for package in members:
-        shutil.copytree(f"{ROOT}/engine/{package}", f"{folder}/{package}")
+        shutil.copytree(f"{ROOT}/{home(package)}", f"{folder}/{package}")
+    if "inspect" in packages:
+        path = f"{folder}/sack/costs.blood"
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        for off, on in MEASURING:
+            text = text.replace(off, on)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     shutil.copy(f"{ROOT}/package.lock", folder)
     with open(f"{ROOT}/workspace.blood", encoding="utf-8") as f:
         pin = re.search(r'toolchain: "(.*?)"', f.read()).group(1)

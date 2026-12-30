@@ -6,12 +6,93 @@ The command line. `blood build sack_tool.main -o sack` makes the program, and `s
 sack new my_game
 cd my_game
 sack run
+sack check
 sack pack
 ```
 
-`new` copies the engine into the project, so the game builds the same next year. It finds the engine above the program or the working folder, or where `BLOODSACK` says. `BLOOD` names the compiler when it is not on the `PATH`.
+`new` copies the engine into the project, so the game builds the same next year. It finds the engine in the working folder or above it, above the program, or where `BLOODSACK` says. The project notes that place in the file `.sack`, so `sack add` finds it again. Git ignores the file. On another computer, set `BLOODSACK`. `BLOOD` names the compiler when it is not on the `PATH`.
 
-`sack add gui` copies the UI kit into the project, and with it `screen`, which draws it. It then prints the lines that a menu needs in the manifest, the world, `update` and `main`.
+`run` and `pack` work on Windows only so far, because a window does. `check`, `test`, `profile` and `design` work on Linux too.
+
+## Is the game in order?
+
+`sack check` answers with one command. It ends with 0 when all is well, and each complaint says where it is and what to do.
+
+```
+ok: everything compiles
+ok: 3 tests pass
+
+game/game.blood:101: `my_game.drop_stars` calls `std.perf.now_ns`, which reads a clock. Two runs with the same input can differ. Use `cx.time.now` or `cx.time.tick`
+    let t = std.perf.now_ns()
+game/game.blood:156: no hook calls the system `my_game.wind`, so it never runs. Write `System_for_wind(mut w, mut cx)` in `fixed_update`, or delete the system
+sack: 2 things to correct
+```
+
+- It asks the compiler who calls each system, so it does not matter behind which condition a call is.
+- The compiler proves for a test that plays the game that nothing in reach depends on anything but the input. That holds on every path, also on one that no test takes. A game without such a test gets the line to add.
+- A note is no failure. It lists the systems of a module that the game does not call, or a function of Blood's image decoder that nobody can prove.
+- A note also says what `sack run --inspect` cannot change in the components of the game, and why: a choice with values of its own, a value that a type refuses, or a `save` that does not say where a field is. For that the check builds the game once more and plays a second of it. `--quick` leaves it out.
+- A game may be split into packages. Those that `workspace.blood` names, wherever they are, and that the game uses count as the game's own. A system that nobody calls is found in them too. Blood says which packages these are, so it does not matter how a manifest is written.
+- Each `sack.Image`, `sack.Sound` and `sack.Model` that the source names must be in the asset folder. No test finds a missing one, because a test without files has no asset folder.
+- `--quick` runs only the tests that play the game. They prove that two runs are equal, so they cannot be left out. `sack check FOLDER` checks another package of the workspace.
+
+On a small game it takes about a second when little has changed, and some seconds the first time.
+
+## Where does the time go?
+
+`sack profile` plays the game without a window and prints what each system cost, the costliest first. This is a game with two slow systems:
+
+```
+2000 frames. The game took 74.36 microseconds (us) a frame, and 3096.27 in the longest.
+
+  us a frame   share  longest frame  runs a frame  allocations  bytes a frame  system
+       56.54    75 %        3079.71          0.85         0.00              0  my_game.brood in fixed_update, game/game.blood:159
+       16.35    22 %          87.23          0.85       852.35          74938  my_game.hoard in fixed_update, game/game.blood:168
+        0.17     0 %                         0.85         0.00              0  `fixed_update` outside of its systems
+        0.73     1 %                                                           the engine: input, spawns, kills, events and the camera
+```
+
+- Somebody who tries every button plays 600 frames. `--frames 3000` and `--seed 7` change that, and `--replay run.txt` plays a recording instead.
+- `sack run --profile` plays the game in a window, shows the last second over the picture, and prints the table at the end. F8 hides the numbers.
+- The table is about frames, so what `start` does is not in it.
+- What `heavy(mut w)` in `heavy_update` took has a row of its own, which says how many threads could work on it. The memory in the table is what the thread of the game asked for, and not the others.
+- `sack profile FOLDER` measures another package of the workspace that has a game. `sack run FOLDER` takes one too, with all its switches.
+- The run ends in the same state as without the profiler. The numbers are nowhere in the game, and what the measuring itself takes is left out of them.
+- A game must not read a clock. So `sack` builds the game from a copy in `build/.profile`, in which the engine has one. The project and every other build stay without it, and pay nothing. The copy is built for release, which takes a minute or two the first time.
+- `build/NAME-profile.txt` has the numbers for another program, or the file that you name after `--profile`, with the least time of each system. That is the one to compare two versions by, because other programs on the computer only ever add to a time.
+- The time of the graphics card is not measured yet.
+
+## Why does this thing not do what I think?
+
+`sack run --inspect` plays the game with a panel beside it. Click on a thing in the picture. The panel shows its components with their values, and for each component:
+
+- which system changed it in the last step, and what the value was before
+- which systems ran and left it alone
+- which did not run, because their hook did not reach them
+- which systems read it
+
+What the engine and the packages said about the entity stands above that. When it dies, the panel names the system that killed it.
+
+| Key | What it does |
+|---|---|
+| F1 | Shows and hides the panel. Without it, the game gets every click |
+| F2 | Stops the game at the end of its next step, and lets it go on |
+| F3 | Runs one step |
+| F4 | Goes back a second, and with Shift one step. The inspector remembers the last half minute |
+
+- Who changed what is known while the game stands still.
+- While it stands still, a number, a text, a vector or a choice can be changed. The change comes with the next step, like a key.
+- `sack run --inspect --replay FILE` looks into a recording. The game gets what is in the recording and nothing else, and your mouse and keys work the inspector. The recording waits while the game stands still. Where it ends the game stops, and whoever lets it go on plays from there.
+- `Save run` writes the run up to here as a recording, each into a file of its own in `moments`. `--record FILE` writes it at the end. Both have the changes in them, as lines such as `edit 3v1 Health.left 5` that you can read and write. So `sack run --replay FILE` shows the same run, with or without the inspector.
+- What the panel gets, such as a click on it, is not in the recording. After going back, the recording goes on from there, and the save data in the file is as it was then.
+- `--hand FILE` plays a recording on the inspector in place of a person. With `--offscreen --png shot.png` a script can look into a game.
+- A click finds what is drawn there, in 2D and in 3D, and a second click the thing behind it. The game says nothing about whose a draw is, and need not. The inspector draws the picture again from copies in which some entities are missing, and sees with which one the thing is gone. A floor is nobody's. Something without a look or a place is in the list of all things.
+- `sack run FOLDER --inspect` looks into another package of the workspace, such as `examples/harbour`.
+- Like the profiler it runs a copy of the project, in `build/.inspect`. No other build has anything of it.
+
+## Packages and recordings
+
+`sack add gui` copies the UI kit into the project, and with it `screen`, which draws it. It names both in the manifest of the game, whichever way the list there is written, and prints the lines that a menu needs in the world, in `update` and in `main`. For any other package it says where to read how a game uses it.
 
 `sack run --record run.txt` writes down what the player does, and `sack run --replay run.txt` does it again. `sack run --keep moments` saves the last 30 seconds when the player presses F9. All of them are the same kind of file, a `sack.Recording`.
 
@@ -39,4 +120,4 @@ It also writes `sack-pack.txt`, a list of the files that it has put there. The n
 
 ## Checks
 
-`blood test tools/sack` covers the commands on a disk in memory. `sh tools/sack/check.sh` runs all of them with the real compiler and takes a few minutes.
+`blood test tools/sack` covers the commands on a disk in memory. `python3 tools/core/prove.py SACK` runs `sack check` with the real compiler on games with planted mistakes. `sh tools/sack/check.sh` runs all of them with the real compiler and takes a few minutes.

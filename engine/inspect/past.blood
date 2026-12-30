@@ -1,0 +1,272 @@
+/// The last half minute of a run. It goes back, and it finds out which system changed what.
+namespace inspect
+
+/// A run as it was before the frame `frame`.
+priv struct Moment<G> { world: G, cx: sack.Ctx, frame: u64 }
+
+/// How many frames are between two moments that are kept, and how many moments that is at most.
+const EVERY: u64 = 30
+const MOST: u64 = 60
+
+/// What a run was, up to now. It keeps a copy of the whole game every half second, and what each frame brought in
+/// between. Any frame of the last half minute can be built again from that, because a run is a function of its input.
+pub struct Past<G> {
+    priv kept: Vec<Moment<G>> = []
+    /// What each frame brought since the first moment that is kept, and the step that the game was at before it.
+    priv inputs: Vec<sack.FrameIn> = []
+    priv ticks: Vec<u64> = []
+    /// The frames before that, as a recording.
+    priv tape: sack.Tape
+    /// How many frames have run.
+    priv count: u64 = 0
+}
+
+/// Of a run that has not begun. `shape` is the `sack.world_shape` of its world, for the recording.
+pub fn Past.new<G>(boot: sack.Boot, shape: u64) -> Past<G> { Past { tape: sack.Tape.new(boot, shape) } }
+
+/// How many frames have run.
+pub fn Past.frames<G>(p: Past<G>) -> u64 { p.count }
+
+/// The earliest frame that `go_back` reaches.
+pub fn Past.earliest<G>(p: Past<G>) -> u64 { if p.kept.is_empty() { p.count } else { p.kept[0].frame + 1 } }
+
+/// Call it before every frame, with the game as it is and what the frame is about to bring.
+pub fn Past.note<G: std.Clone + Storable>(mut p: Past<G>, world: G, cx: sack.Ctx, input: sack.FrameIn) {
+    if p.kept.is_empty() || p.count - p.kept[p.kept.len() - 1].frame >= EVERY {
+        p.kept.push(Moment { world: world.clone(), cx: cx.clone(), frame: p.count })
+        if p.kept.len() > MOST {
+            let gone = p.kept[1].frame - p.kept[0].frame
+            let _ = try p.kept.remove(0)
+            for i in 0..gone { p.tape.add(p.inputs[i]) }
+            p.inputs = p.inputs.slice(gone, p.inputs.len())
+            p.ticks = p.ticks.slice(gone, p.ticks.len())
+        }
+    }
+    p.inputs.push(input.clone())
+    p.ticks.push(cx.time.tick)
+    p.count += 1
+}
+
+/// The game after `frame` frames, built again. `.None` when that is too long ago.
+priv fn Past.at<G: sack.Game + sack.World + std.Clone + Storable>(p: Past<G>, frame: u64) -> Option<(G, sack.Ctx)> {
+    if p.kept.is_empty() || frame < p.kept[0].frame || frame > p.count { return .None }
+    let near: u64 = 0
+    for i in 0..p.kept.len() { if p.kept[i].frame <= frame { near = i } }
+    let world = p.kept[near].world.clone()
+    let cx = p.kept[near].cx.clone()
+    let first = p.kept[0].frame
+    for i in p.kept[near].frame..frame {
+        let out = sack.advance(mut world, mut cx, p.inputs[i - first])
+        cx.recycle(mut out.scene)
+    }
+    .Some((move world, move cx))
+}
+
+/// The frame that ended `steps` steps ago, when the game is now at the step `tick`. It is one that had a step, because one
+/// without tells little about the systems. A screen may show several frames for one step. A game that is paused has no
+/// steps, and then its frames count. Never earlier than `earliest`.
+pub fn Past.frame_before<G>(p: Past<G>, tick: u64, steps: u64) -> u64 {
+    if p.kept.is_empty() { return p.count }
+    let first = p.kept[0].frame
+    if p.ticks[0] == tick { return std.num.max(p.count - std.num.min(steps, p.count), p.earliest()) }
+    let best = p.earliest()
+    for k in 0..p.ticks.len() {
+        let after = if k + 1 < p.ticks.len() { p.ticks[k + 1] } else { tick }
+        if after + steps <= tick && after > p.ticks[k] { best = first + k + 1 }
+    }
+    best
+}
+
+/// A frame that the inspector went back to.
+pub struct Return {
+    /// Its picture.
+    pub scene: sack.Scene
+    /// What the frames after it brought, which are forgotten now.
+    pub forgotten: Vec<sack.FrameIn>
+}
+
+/// Goes back to the end of the frame `frame`, and forgets what came after it. `.None` changes nothing, when that is too
+/// long ago or has not been yet. What the game has said in `cx.problems` stays said, so nobody hears it twice.
+///
+/// The keys that were held then may not be held now. So the next frame has to begin with `.FocusLost` and
+/// `.FocusGained`, which lets go of all of them. What a host tells only once is in `Return.forgotten`.
+pub fn Past.go_back<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Past<G>, frame: u64, mut world: G, mut cx: sack.Ctx) -> Option<Return> {
+    if frame < p.earliest() || frame > p.count { return .None }
+    let .Some(before) = p.at(frame - 1) else { return .None }
+    let (w, c) = move before
+    let first = p.kept[0].frame
+    let out = sack.advance(mut w, mut c, p.inputs[frame - 1 - first])
+    let _ = c.take_costs()
+    c.problems = std.mem.replace(mut cx.problems, sack.Problems.new())
+    world = move w
+    cx = move c
+    let forgotten = p.inputs.slice(frame - first, p.inputs.len())
+    p.inputs = p.inputs.slice(0, frame - first)
+    p.ticks = p.ticks.slice(0, frame - first)
+    p.kept.retain { m => m.frame < frame }
+    p.count = frame
+    .Some(Return { scene: std.mem.replace(mut out.scene, sack.Scene.new()), forgotten })
+}
+
+/// The whole run up to now, as a recording that `--replay` plays.
+pub fn Past.recording<G>(p: Past<G>) -> str {
+    let t = p.tape.clone()
+    for f in p.inputs { t.add(f) }
+    t.last(1.0e9)
+}
+
+/// One change of one entity in one frame.
+@derive(Eq, Show)
+pub struct Deed {
+    /// The function with its namespace. Empty for the engine, and for a hook that did it outside of its systems. `YOU` for
+    /// somebody who changed the value with the inspector.
+    pub system: str
+    pub component: str
+    /// Empty when the whole component came or went.
+    pub field: str
+    /// The values as JSON. Empty when there was none.
+    pub was: str
+    pub now: str
+}
+
+/// What happened to an entity in the last frame.
+pub struct Story {
+    /// The systems that ran, in their order.
+    pub ran: Vec<str> = []
+    pub deeds: Vec<Deed> = []
+    /// Whether nobody knows who did what, because more systems ran than are taken apart.
+    pub unknown: bool = false
+}
+
+/// Who changed a value with the inspector. No system has this name, because every one is in a namespace.
+pub const YOU: str = "you"
+
+/// A frame with more runs of systems than this is not taken apart.
+const MOST_RUNS: u64 = 600
+
+/// Who changed what of `e` in the last frame. It runs copies of that frame: first without any system and without what
+/// somebody changed, then with that, then with the first system, then with two, and so on. What changes from one to the next
+/// is the work of the one that came in, and that includes what the engine did because of it, such as a kill.
+///
+/// The build has to measure: see `sack.MEASURES`. In any other build all changes are by nobody.
+pub fn Past.story<G: sack.Game + sack.World + std.Clone + Storable>(p: Past<G>, e: sack.Id) -> Story {
+    let out = Story {}
+    if p.count == 0 { return out }
+    let .Some(before) = p.at(p.count - 1) else { return out }
+    let (world, cx) = move before
+    let input = p.inputs[p.inputs.len() - 1].clone()
+    let (w, c) = (world.clone(), cx.clone())
+    let _ = c.take_costs()
+    let _ = sack.advance(mut w, mut c, input)
+    for x in c.take_costs() { if is_system(x.system) { out.ran.push(x.system.clone()) } }
+    if out.ran.len() > MOST_RUNS {
+        out.unknown = true
+        return out
+    }
+    let known = sack.World.live(world)
+    let by: Vec<str> = [""]
+    let bare = sack.FrameIn { edits: [], ..input.clone() }
+    let runs: Vec<Vec<Found>> = [found_after(world, cx, bare, 0, e, known)]
+    if !input.edits.is_empty() {
+        by.push(YOU.clone())
+        runs.push(found_after(world, cx, input, 0, e, known))
+    }
+    for n in 0..out.ran.len() {
+        by.push(out.ran[n].clone())
+        runs.push(found_after(world, cx, input, n + 1, e, known))
+    }
+    let texts = follow(runs, e, known.contains(e))
+    let was = text_of(world, e)
+    for n in 0..texts.len() {
+        if texts[n] != was { for d in changes(was, texts[n], by[n]) { out.deeds.push(d.clone()) } }
+        was = texts[n].clone()
+    }
+    out
+}
+
+/// An entity after one of the runs.
+priv struct Found { id: sack.Id, text: str }
+
+/// What a frame leaves behind in which only the first `n` systems run: `e` alone when it was there before the frame, and
+/// else everything that is new.
+priv fn found_after<G: sack.Game + sack.World + std.Clone + Storable>(world: G, cx: sack.Ctx, input: sack.FrameIn, n: u64, e: sack.Id, known: Vec<sack.Id>) -> Vec<Found> {
+    let (w, c) = (world.clone(), cx.clone())
+    c.run_first(n)
+    let _ = sack.advance(mut w, mut c, input)
+    if known.contains(e) { return [Found { id: e, text: text_of(w, e) }] }
+    let old: Set<u64> = Set.new()
+    for x in known { let _ = old.insert(x.key()) }
+    [Found { id: x, text: text_of(w, x) } for x in sack.World.live(w) if !old.contains(x.key())]
+}
+
+/// The text of `e` after each run.
+///
+/// The number of a new entity depends on how many others are new, so with a system less it may belong to another one. What
+/// is the same in all runs is its place among the new ones with the same components, because each queue is filled in the
+/// order of the calls. From one run to the one with a system less the numbers move only when that system made something.
+priv fn follow(runs: Vec<Vec<Found>>, e: sack.Id, old: bool) -> Vec<str> {
+    let out: Vec<str> = ["" for _ in runs]
+    let now = e
+    for k in 0..runs.len() {
+        let n = runs.len() - 1 - k
+        if !old && k > 0 && runs[n].len() != runs[n + 1].len() {
+            let place = place_among(runs[n + 1], now) ?? { break }
+            let like = names_of(runs[n + 1], now)
+            let same = runs[n].filter { x => names_in(x.text) == like }
+            // With a system less it is not there, so that system made it.
+            if place >= same.len() { break }
+            now = same[place].id
+        }
+        for x in runs[n] { if x.id == now { out[n] = x.text.clone() } }
+    }
+    out
+}
+
+priv fn names_of(run: Vec<Found>, e: sack.Id) -> Vec<str> {
+    for x in run { if x.id == e { return names_in(x.text) } }
+    []
+}
+
+/// How many entities with the same components come before `e`.
+priv fn place_among(run: Vec<Found>, e: sack.Id) -> Option<u64> {
+    let like = names_of(run, e)
+    let n: u64 = 0
+    for x in run {
+        if x.id == e { return .Some(n) }
+        if names_in(x.text) == like { n += 1 }
+    }
+    .None
+}
+
+priv fn names_in(text: str) -> Vec<str> { [c.name.clone() for c in components(text)] }
+
+/// A cost also stands for a whole hook, without a name, and for what the engine did, with spaces in it.
+priv fn is_system(name: str) -> bool { !name.is_empty() && !name.contains(" ") }
+
+priv fn text_of<G: sack.World>(w: G, e: sack.Id) -> str {
+    let out = ""
+    sack.World.dump_entity(w, e, mut out)
+    out
+}
+
+/// What is different between two texts of one entity.
+pub fn changes(was: str, now: str, by: str) -> Vec<Deed> {
+    let out: Vec<Deed> = []
+    let (old, new) = (components(was), components(now))
+    for o in old {
+        let there = new.any { n => n.name == o.name }
+        if !there { out.push(Deed { system: by.clone(), component: o.name.clone(), field: "", was: "there", now: "" }) }
+    }
+    for n in new {
+        let .Some(at) = old.find_index({ o => o.name == n.name }) else {
+            out.push(Deed { system: by.clone(), component: n.name.clone(), field: "", was: "", now: "there" })
+            continue
+        }
+        for i in 0..n.fields.len() {
+            let f = n.fields[i]
+            let before = if i < old[at].fields.len() { old[at].fields[i].value.clone() } else { "" }
+            if before != f.value { out.push(Deed { system: by.clone(), component: n.name.clone(), field: f.name.clone(), was: before, now: f.value.clone() }) }
+        }
+    }
+    out
+}

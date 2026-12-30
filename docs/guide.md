@@ -1,8 +1,10 @@
 # How to write a game
 
-This guide is for a person or a coding agent who has never seen Blood or Bloodsack. It has ten short programs. Each one is complete: put it in a file such as `first_tests.blood`, run `blood check` and `blood test`, and change it. In a real game only the tests go in a file with `_tests` in its name. A script takes the programs out of this page and runs them, so they work: `python3 docs/guide.py`.
+This guide is for a person or a coding agent who has never seen Blood or Bloodsack. It has ten short programs. Each one is complete: put it in a file such as `first_tests.blood`, run `blood check` and `blood test`, and change it. In a real game only the tests go in a file with `_tests` in its name. In the engine's repository a script takes the programs out of this page and runs them, so they work: `python3 docs/guide.py`.
 
-[`api.md`](api.md) lists every public function. [`../examples/town`](../examples/town/) is a game of forty components from three modules.
+`sack new my_game` makes a project with a small game that runs, and with this guide in it. `sack check` says whether a game is in order.
+
+[`api.md`](api.md) lists every public function. In the engine's repository, [`examples/town`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/town) is a game of forty components from three modules.
 
 ## What you need
 
@@ -433,7 +435,7 @@ test "Bay holds together" { assert sack.try_game<Bay>() == "" }
 
 A value that the system only reads is passed without `mut`, as `w.wind` is here. A module may also give the game one function that runs all its systems, as `phys2.step(mut w.phys, mut w.transform, mut cx)` does.
 
-`sack.design<Kitchen>().table()` prints every component and every system with what it reads and writes. `blood run design.main -- 30 0` does it for Swarm.
+`sack.design<Kitchen>().table()` prints every component and every system with what it reads and writes. `sack design` does it for the game of a project.
 
 Most games need no thought about threads. One with a thousand bodies or more moves its physics out of `fixed_update` into `heavy_update`, which runs right after it in the same step. There it says with `heavy(mut w)` where the large work of its modules belongs: between `phys3.begin_step` and `phys3.end_step`. What has to come after the physics in the same step goes behind `end_step`. In a window all threads then do the work together, and `main` stays the same. A test does it on one thread and ends in the same state. The doc comment of `sack.Game.heavy_update` shows the three lines. This test checks that the threads change nothing:
 
@@ -873,10 +875,10 @@ impl sack.Game for Race {
 }
 ```
 
-The hint tells you to add `needs { std.sys.Clock }`. A hook cannot have that, because a game is a function of its seed, its saves and its input. Use `cx.time.now` for the time and `cx.rng` for chance. A few functions of Blood, such as `std.perf.now_ns()`, pass `blood check` all the same. This finds them, and names the function and the line:
+The hint tells you to add `needs { std.sys.Clock }`. A hook cannot have that, because a game is a function of its seed, its saves and its input. Use `cx.time.now` for the time and `cx.rng` for chance. A few functions of Blood, such as `std.perf.now_ns()`, pass `blood check` all the same. `sack check` finds them, and names the function and the line:
 
-```sh
-python3 tools/core/pure.py examples/my_game
+```
+game/game.blood:101: `my_game.drop_stars` calls `std.perf.now_ns`, which reads a clock. Two runs with the same input can differ. Use `cx.time.now` or `cx.time.tick`
 ```
 
 ### The same store twice in one join
@@ -912,8 +914,9 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | Which system reads and writes what, and in which order? | `sack.design<G>().table()` |
 | What is in the world now? | `sack.brief(t.world)`, one line for each entity, without default values |
 | Are two runs equal? | `a.dump() == b.dump()` |
-| Which system takes how long? | `sack.system_times<G>({ => std.perf.now_ns() }, frames: 600)`, called from a `main` in a release build |
-| Did I forget to call a system? | `python3 tools/core/systems.py examples/my_game` |
+| Why does this thing not do what I think? | `sack run --inspect`, and a click on it. The panel shows its values, which system changed them in the last step, which ran and left them alone, and which did not run |
+| Which system takes how long, and how much memory? | `sack profile` plays the game without a window, with random input, and prints a table. `sack profile --replay run.txt` plays a recording. `sack run --profile` shows the costliest systems over the game, and F8 hides them |
+| Did I forget to call a system? | `sack check` |
 
 A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once:
 
@@ -923,9 +926,28 @@ A call that makes no sense, such as a kick for a body that is gone, changes noth
 
 ## The checks of a game
 
+One command runs them all in a project that `sack new` made. `sack check examples/my_game` does the same for a package somewhere else.
+
 ```sh
-blood check                                 # everything compiles, also what no test reaches
-blood test examples/my_game                 # the tests, with `sack.try_game` among them
-python3 tools/core/pure.py examples/my_game     # no hook can reach a clock, a thread or an address
-python3 tools/core/systems.py examples/my_game  # a hook calls every system
+sack check
 ```
+
+```
+ok: everything compiles
+ok: 3 tests pass
+ok: `World` depends on the seed, the saves and the input alone
+ok: a hook calls every system, 6 systems in all
+ok: 2 files that the source names are in the asset folder
+ok: all is well
+```
+
+| Line | What it means |
+|---|---|
+| `everything compiles` | `blood check` passes, also for what no test reaches |
+| `3 tests pass` | `blood test` ran them, with `sack.try_game` among them. `sack check --quick` runs only those that play the game |
+| `a hook calls every system` | No function with `@derive(System)` is forgotten. For a module that the game names in its `package.blood`, a note lists the systems that it does not call |
+| `2 files that the source names ..` | Every picture, sound and model that the game names lies in `assets`. No test finds a missing one, because a test without files has no asset folder |
+| `note: in ..` | What the inspector cannot change in a component, and why. That is no mistake |
+| `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one |
+
+It ends with 0 when all is well, and with 1 when there is something to correct. Each complaint says where it is and what to do.

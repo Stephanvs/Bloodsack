@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""Usage: python3 tools/core/prove.py SACK
+
+Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer`, only those parts of it run. SACK is the program that `blood build sack_tool.main -o SACK` makes.
+
+- `sack check` must name every line in tools/core/impure that ends in `// leak` or `// forgotten`, and nothing
+  else in those games.
+- A game from `sack new` must pass it. With a mistake planted, the check must fail and say what to do.
+- A game that is split into packages, one of them three folders deep, in a workspace with one more package that the game
+  does not use, must pass, be profiled, and have its forgotten system and its clock named in the package where they are.
+- Four more ways to name a package, one package inside of the folder of another, one pattern for all of them, and every
+  package of the engine that `sack add` can bring must be seen by each command as Blood sees them. `sack add` writes into a
+  list in every form so that Blood finds the package there, or leaves the file alone and says what to write.
+- What a newcomer does first must work: `sack new` in the root of the repository, `sack add`, a game that loads its assets
+  itself, a name of a file that is not there, `sack design` without a window, and `sack run` on a system without one.
+- `sack profile` must name two planted slow systems first, count their memory exactly, find that one does three
+  times the work of the other, and leave the state at the end of the run as it is without the profiler.
+
+- `sack run --inspect` must make a copy that compiles, and in that copy, where the engine measures, the tests of
+  `engine/inspect` must find out which system changed what.
+
+The seven parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def sack(program, folder, *args):
+    """The exit code of a `sack` command, and all that it prints."""
+    run = subprocess.run([program, *args], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, encoding="utf-8", env={**os.environ, "BLOODSACK": ROOT})
+    return run.returncode, run.stdout
+
+
+def planted(program, tmp):
+    """Every marked line is named, and no other."""
+    folder = f"{tmp}/planted"
+    shutil.copytree(f"{ROOT}/engine/sack", f"{folder}/engine/sack", ignore=shutil.ignore_patterns("*_tests.blood"))
+    shutil.copy(f"{ROOT}/package.lock", folder)
+    pin = re.search(r'toolchain: "(.*?)"', read(f"{ROOT}/workspace.blood")).group(1)
+    want = {}
+    for package, name in (("leaks", "games"), ("mill", "mill"), ("module", "module")):
+        text = read(f"{ROOT}/tools/core/impure/{name}.blood")
+        games, tests = text[: text.index('test "')], text[text.index('test "'):]
+        os.makedirs(f"{folder}/{package}")
+        write(f"{folder}/{package}/{name}.blood", games)
+        write(f"{folder}/{package}/{name}_tests.blood", f"namespace {package}\n\n{tests}")
+        write(f"{folder}/{package}/package.blood", f'Package {{\n    name: "{package}"\n    caps: []\n    deps: [Dep {{ name: "sack" }}]\n}}\n')
+        for at, line in enumerate(games.split("\n")):
+            if mark := re.search(r"// (leak|forgotten)(?:: (.*))?$", line):
+                want[f"{package}/{name}.blood:{at + 1}"] = mark.group(2) or "Two runs with the same input can differ"
+    write(f"{folder}/workspace.blood", f'Workspace {{\n    toolchain: "{pin}"\n    members: ["engine/*", "leaks", "mill", "module"]\n}}\n')
+    code, out = sack(program, folder, "check", "--quick", "leaks", "mill", "module")
+    named = {m.group(1): m.group(2) for m in re.finditer(r"^(\w+/\w+\.blood:\d+): (.*)$", out, re.M)}
+    if code != 1 or set(named) != set(want) or any(want[at] not in named[at] for at in want) or f"sack: {len(want)} things to correct" not in out:
+        return [f"the marked lines are {sorted(want)}, and `sack check` ended with {code} and said:\n{out}"]
+    print(f"prove: `sack check` named all {len(want)} planted lines, and nothing else")
+    return []
+
+
+def new_game(program, tmp):
+    """A new game passes without a note. Then five mistakes are made in it, three of them at once, and the
+    answer to each must have the text beside it."""
+    code, out = sack(program, tmp, "new", "stars")
+    if code != 0:
+        return [f"`sack new` ended with {code}:\n{out}"]
+    folder = f"{tmp}/stars"
+    wrong = [f"a new game has no {name}" for name in ("docs/guide.md", "docs/api.md") if not os.path.exists(f"{folder}/{name}")]
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: all is well" not in out or "note:" in out:
+        return wrong + [f"`sack check` must pass on a new game without a note. It ended with {code}:\n{out}"]
+    game, tests = read(f"{folder}/game/game.blood"), read(f"{folder}/game/game_tests.blood")
+    # A line that a package reports is no failure of its own. `sack.try_game` finds it, and all of them are shown.
+    three = game + """
+@derive(System)
+fn haunt(mut problems: sack.Problems) {
+    for i in 0..5 { problems.note("ghosts", "number $i was refused, because it is not alive. Give it a body, or take it off the list of ghosts") }
+}
+"""
+    for old, new in (("rng.range(-320.0, -200.0)", "rng.range(-320.0, -200.0) + (std.perf.now_ns() % 9).to_f32()"),
+                     ("        System_for_draw_score(w, mut cx)\n", "        System_for_haunt(w, mut cx)\n"), ("score.caught += 1\n", "score.caught += 2\n")):
+        if old not in game:
+            wrong.append(f"the new game has no `{old.strip()}` any more, so this script needs another place for its mistake")
+        three = three.replace(old, new)
+    rounds = [
+        ([], three, tests, [
+            "tests failed. The lines above say which",
+            "`stars.drop_stars` calls `std.perf.now_ns`, which reads a clock",
+            "Write `System_for_draw_score(w, mut cx)` in `draw`, or delete the system",
+            "ghosts: number 4 was refused",
+            "sack: 3 things to correct"]),
+        ([], game + "\nfn broken() -> u64 { true }\n", tests, ["game/game.blood:", "the compiler refuses the code above"]),
+        (["--quick"], game, "namespace stars\n\ntest \"nothing\" { assert true }\n", [
+            "Add `test \"World holds together\" { assert sack.try_game<World>() == \"\" }` to a file such as game/game_tests.blood"]),
+    ]
+    for args, its_game, its_tests, want in rounds:
+        write(f"{folder}/game/game.blood", its_game)
+        write(f"{folder}/game/game_tests.blood", its_tests)
+        code, out = sack(program, folder, "check", *args)
+        for text in want:
+            if code != 1 or text not in out:
+                wrong.append(f"`sack check` must fail and say: {text}\nIt ended with {code}:\n{out}")
+    if not wrong:
+        print("prove: a new game passes `sack check`, and five mistakes in it are answered")
+    return wrong
+
+
+PACKAGE = 'Package {\n    name: "NAME"\n    version: "0.1.0"\n    caps: []\n    deps: [DEPS]\n}\n'
+
+# Two systems in a package of the game's own. Nobody calls the second.
+FOES = """namespace foes
+
+@derive(sack.Component)
+pub struct Foe { pub left: u64 = 3 }
+
+@derive(sack.Unbound)
+pub fn chase(mut foe: sack.Store<Foe>) { sack.each(mut foe) { _, mut f => f.left = path.further(f.left) } }
+
+@derive(sack.Unbound)
+pub fn never(mut foe: sack.Store<Foe>) { sack.each(mut foe) { _, mut f => f.left += 2 } }
+"""
+
+
+def split_game(program, tmp):
+    """A game that is made of packages of its own is checked and measured as a whole."""
+    os.makedirs(f"{tmp}/split")
+    _, out = sack(program, f"{tmp}/split", "new", "stars")
+    folder = f"{tmp}/split/stars"
+    dep = '    deps: [Dep { name: "sack" }'
+    manifest, game = read(f"{folder}/game/package.blood"), read(f"{folder}/game/game.blood")
+    members = '    members: ["game", "engine/*", "tools/*"]'
+    first, hook = "    pub ids: sack.Entities = sack.Entities.new()\n", "    fn fixed_update(mut w: World, mut cx: sack.Ctx) {\n"
+    workspace = read(f"{folder}/workspace.blood")
+    for text, what in ((manifest.replace("\n", " "), 'Dep { name: "sack" }'), (workspace, members), (game, first), (game, hook)):
+        if what not in text:
+            return [f"the new game has no `{what.strip()}` any more, so this script needs another place for its packages"]
+    for path, name, deps, text in (("foes", "foes", 'Dep { name: "sack" }, Dep {\n        name: "path"\n    }', FOES), ("editor", "editor", 'Dep { name: "sack" }', "namespace editor\n"),
+                                   ("mods/ai/ways/path", "path", 'Dep { name: "sack" }', "namespace path\n\npub fn further(n: u64) -> u64 { n + 1 }\n")):
+        os.makedirs(f"{folder}/{path}")
+        write(f"{folder}/{path}/package.blood", PACKAGE.replace("NAME", name).replace("DEPS", deps))
+        write(f"{folder}/{path}/{name}.blood", text)
+    write(f"{folder}/workspace.blood", workspace.replace(members, '    members: [\n        "game", // The game itself.\n        "foes", "editor", "mods/**",\n        "engine/*", "tools/*"\n    ]'))
+    write(f"{folder}/game/package.blood", manifest.replace('Dep { name: "sack" }', 'Dep { name: "sack" }, Dep { name: "foes" }', 1))
+    write(f"{folder}/game/game.blood", game.replace(first, first + "    pub foe: sack.Store<foes.Foe> = sack.Store.new()\n").replace(hook, hook + "        foes.Unbound_for_chase(mut cx.run, mut w.foe)\n"))
+    wrong = []
+    line = 1 + FOES.split("\n").index("pub fn never(mut foe: sack.Store<Foe>) { sack.each(mut foe) { _, mut f => f.left += 2 } }")
+    code, out = sack(program, folder, "check", "--quick")
+    if code != 1 or f"foes/foes.blood:{line}: no hook calls the system `foes.never`" not in out or "sack: one thing to correct" not in out:
+        wrong.append(f"`foes.never` in line {line} is called by nobody, and `sack check` ended with {code} and said:\n{out}")
+    write(f"{folder}/foes/foes.blood", FOES[: FOES.index("@derive(sack.Unbound)\npub fn never")].replace("path.further(f.left)", "path.further(f.left) + std.perf.now_ns() % 2"))
+    code, out = sack(program, folder, "check", "--quick")
+    if code != 1 or "foes/foes.blood:7: `foes.chase` calls `std.perf.now_ns`, which reads a clock" not in out:
+        wrong.append(f"`foes.chase` reads a clock, and `sack check` ended with {code} and said:\n{out}")
+    write(f"{folder}/foes/foes.blood", FOES[: FOES.index("@derive(sack.Unbound)\npub fn never")])
+    # Its only test has the type on the left.
+    write(f"{folder}/game/game_tests.blood", 'namespace stars\n\ntest "it runs" {\n    let t: sack.Sim<World> = sack.headless()\n    t.step(3)\n    assert t.cx.time.tick == 3\n}\n')
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: all is well" not in out or "ok: `World` depends on the seed" not in out:
+        wrong.append(f"the split game is in order, and `sack check` ended with {code} and said:\n{out}")
+    # `--quick` runs the tests that play the game, and one of them fails.
+    write(f"{folder}/game/game_tests.blood", 'namespace stars\n\ntest "it runs" {\n    let t: sack.Sim<World> = sack.headless()\n    t.step(3)\n    assert t.cx.time.tick == 4\n}\n')
+    code, out = sack(program, folder, "check", "--quick")
+    if code != 1 or "1 test failed" not in out or "all is well" in out:
+        wrong.append(f"a test that plays the game fails, and `sack check --quick` ended with {code} and said:\n{out}")
+    code, out = sack(program, folder, "profile", "--frames", "60", "--profile", "costs.txt")
+    if code != 0 or "foes.chase in fixed_update, foes/foes.blood:7" not in out or not os.path.exists(f"{folder}/costs.txt"):
+        wrong.append(f"`sack profile` must measure the split game and write costs.txt. It ended with {code}:\n{out}")
+    if not wrong:
+        print("prove: a game that is split into packages is checked and measured as a whole")
+    return wrong
+
+
+# A package with one system.
+IDLE = """namespace NAME
+
+@derive(sack.Unbound)
+pub fn idle(mut time: sack.Time) { time.paused = false }
+"""
+PLAIN = 'Package {\n    name: "NAME"\n    caps: []\n    deps: [Dep { name: "sack" }]\n}\n'
+
+# How a game names a package that lies in mods/foes, how that package writes its own manifest, and its name.
+WAYS = {
+    "with its source": ('Dep { name: "NAME", source: .Workspace }', PLAIN, "foes"),
+    "with room before the colons": ('Dep { name : "NAME" }', 'Package { name : "NAME", caps : [], deps : [Dep { name : "sack" }] }\n', "foes"),
+    "over several lines": ('Dep {\n            name: "NAME"\n        }', 'Package {\n    deps: [\n        Dep {\n            name: "sack"\n        }\n    ]\n    name: "NAME"\n}\n', "foes"),
+    "by its folder": ('Dep { name: "foes", source: .Path { path: "../mods/foes" } }', PLAIN, "enemies"),
+}
+
+# The manifest of a game in every form of its list that somebody has thought of. `HEAD` is a package with its name.
+HEAD = 'Package {\n    name: "stars"\n'
+LISTS = {
+    "all on one line": 'Package { name: "stars", deps: [Dep { name: "sack" }] }\n',
+    "room before the colons": HEAD + '    deps : [Dep { name : "sack" }]\n}\n',
+    "no room at all": HEAD + '    deps:[Dep{name:"sack"}]\n}\n',
+    "the list on the next line": HEAD + '    deps:\n        [Dep { name: "sack" }]\n}\n',
+    "the name on the next line": HEAD + '    deps: [Dep { name:\n "sack" }]\n}\n',
+    "an entry over several lines": HEAD + '    deps: [\n        Dep {\n            name: "sack"\n            caps: []\n        }\n    ]\n}\n',
+    "its source": HEAD + '    deps: [Dep { name: "sack", source: .Workspace }]\n}\n',
+    "a comma at the end": HEAD + '    deps: [Dep { name: "sack" },]\n}\n',
+    "a comma with room": HEAD + '    deps: [ Dep { name: "sack" } , ]\n}\n',
+    "a comma on a line of its own": HEAD + '    deps: [\n        Dep { name: "sack" }\n        ,\n    ]\n}\n',
+    "commas at the ends of lines": HEAD + '    deps: [\n        Dep { name: "sack" },\n    ]\n}\n',
+    "the bracket behind the last": HEAD + '    deps: [\n        Dep { name: "gpu" }\n        Dep { name: "sack" }]\n}\n',
+    "the first behind the bracket": HEAD + '    deps: [Dep { name: "gpu" },\n        Dep { name: "sack" }\n    ]\n}\n',
+    "two on a line": HEAD + '    deps: [\n        Dep { name: "gpu" }, Dep { name: "sack" }\n    ]\n}\n',
+    "empty lines": HEAD + '    deps: [\n\n        Dep { name: "sack" }\n\n    ]\n}\n',
+    "comments with brackets": HEAD + '    deps: [ // what it needs, [ and "\n        Dep { name: "sack" } // the last ] } "\n        // Dep { name: "old" }\n    ]\n}\n',
+    "a comment behind the list": HEAD + '    deps: [Dep { name: "sack" }] // Dep { name: "replay" }\n}\n',
+    "tabs": HEAD + '\tdeps: [\n\t\tDep { name: "sack" }\n\t]\n}\n',
+    "the ends of lines of Windows": (HEAD + '    deps: [\n        Dep { name: "sack" }\n    ]\n}\n').replace("\n", "\r\n"),
+    "one line with the end of Windows": (HEAD + '    deps: [Dep { name: "sack" }]\n}\n').replace("\n", "\r\n"),
+    "the list before the name": 'Package {\n    deps: [\n        Dep {\n            name: "sack"\n        }\n    ]\n    name: "stars"\n}\n',
+    "the long name of a Dep": HEAD + '    deps: [pkg.Dep { name: "sack" }]\n}\n',
+    "nothing in it": HEAD + "    deps: []\n}\n",
+    "nothing in its lines": HEAD + "    deps: [\n    ]\n}\n",
+    "only a comment": HEAD + "    deps: [\n        // nothing yet\n    ]\n}\n",
+    "a comment behind its bracket": HEAD + "    deps: [ // nothing yet\n    ]\n}\n",
+    "no list": HEAD + "}\n",
+    "a list in a text": HEAD + '    windows: Windows { product: "x \\" deps: [" }\n    deps: [Dep { name: "sack" }]\n}\n',
+    "brackets in its comment": "/// A { [ thing.\n" + HEAD + '    deps: [Dep { name: "sack" }]\n}\n',
+    "test_deps first": HEAD + '    test_deps: [Dep { name: "gpu" }]\n    deps: [Dep { name: "sack" }]\n}\n',
+    "two without a comma": HEAD + '    deps: [Dep { name: "gpu" } Dep { name: "sack" }]\n}\n',
+}
+
+
+def manifests(program, tmp):
+    """Blood reads a manifest in many forms, and every command has to see the same packages in it."""
+    os.makedirs(f"{tmp}/manifests")
+    base = f"{tmp}/manifests/stars"
+    _, out = sack(program, f"{tmp}/manifests", "new", "stars")
+    first, members, hook = '        Dep { name: "sack" }\n', 'members: ["game", "engine/*", "tools/*"]', "    fn fixed_update(mut w: World, mut cx: sack.Ctx) {\n"
+    for path, what in (("game/package.blood", first), ("workspace.blood", members), ("game/game.blood", hook)):
+        if what not in read(f"{base}/{path}"):
+            return [f"the new game has no `{what.strip()}` any more, so this script needs another place for its packages:\n{out}"]
+
+    def package(folder, path, name, manifest=PLAIN):
+        os.makedirs(f"{folder}/{path}", exist_ok=True)
+        write(f"{folder}/{path}/package.blood", manifest.replace("NAME", name))
+        write(f"{folder}/{path}/{name}.blood", IDLE.replace("NAME", name))
+
+    def change(path, old, new):
+        write(path, read(path).replace(old, new, 1))
+
+    def blood_reads(folder, *words):
+        run = subprocess.run(["blood", *words], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        return "" if run.returncode == 0 else run.stdout[:600]
+
+    def one_way(way):
+        dep, manifest, name = WAYS[way]
+        folder, wrong = f"{tmp}/manifests/{name}{len(way)}", []
+        shutil.copytree(base, folder)
+        change(f"{folder}/workspace.blood", members, 'members : ["game", "mods/**", "engine/*", "tools/*"]')
+        package(folder, "mods/foes", name, manifest)
+        # It lies inside of the other one, and the game does not use it.
+        package(folder, "mods/foes/minds", "minds")
+        change(f"{folder}/game/package.blood", first, f'        {dep.replace("NAME", name)}\n{first}')
+        code, out = sack(program, folder, "check", "--quick")
+        if code != 1 or f"no hook calls the system `{name}.idle`" not in out or "minds" in out or "sack: one thing to correct" not in out:
+            wrong.append(f"a package that is named {way}: `sack check` must find its system that nobody calls, and nothing else. It ended with {code}:\n{out}")
+        change(f"{folder}/game/game.blood", hook, f"{hook}        {name}.Unbound_for_idle(mut cx.run, mut cx.time)\n")
+        code, out = sack(program, folder, "check", "--quick")
+        if code != 0 or "ok: a hook calls every system, 7 systems in all" not in out or "ok: all is well" not in out:
+            wrong.append(f"a package that is named {way}: the game is in order, and `sack check` ended with {code}:\n{out}")
+        code, out = sack(program, folder, "profile", "--frames", "30")
+        if code != 0 or f"{name}.idle" not in out:
+            wrong.append(f"a package that is named {way}: `sack profile` must measure its system. It ended with {code}:\n{out}")
+        if "NAME" in dep:
+            _, out = sack(program, folder, "add", "replay")
+            change(f"{folder}/game/package.blood", 'Dep { name: "replay" }', dep.replace("NAME", "replay"))
+            before = read(f"{folder}/game/package.blood")
+            code, out = sack(program, folder, "add", "replay")
+            refused = blood_reads(folder, "check")
+            if code != 3 or "is already in this project" not in out or read(f"{folder}/game/package.blood") != before or refused:
+                wrong.append(f"a package that is named {way}: `sack add` must see that it is there. It ended with {code}:\n{out}{refused}")
+        return wrong
+
+    def inside():
+        """Both the package and the one in its folder are used, and one system is forgotten."""
+        folder = f"{tmp}/manifests/inside"
+        shutil.copytree(base, folder)
+        change(f"{folder}/workspace.blood", members, 'members: ["game", "mods/**", "engine/*", "tools/*"]')
+        package(folder, "mods/foes", "foes")
+        package(folder, "mods/foes/minds", "minds")
+        change(f"{folder}/game/package.blood", first, f'        Dep {{ name: "foes" }}\n        Dep {{ name: "minds" }}\n{first}')
+        change(f"{folder}/game/game.blood", hook, f"{hook}        foes.Unbound_for_idle(mut cx.run, mut cx.time)\n")
+        code, out = sack(program, folder, "check", "--quick")
+        if code != 1 or out.count("`minds.idle`") != 1 or "sack: one thing to correct" not in out:
+            return [f"a package inside of the folder of another one: its system is to be named once. `sack check` ended with {code}:\n{out}"]
+        return []
+
+    def lists():
+        """`sack add` writes into a list so that Blood finds the package there, or leaves the file alone and says what to write."""
+        folder, wrong, left = f"{tmp}/manifests/lists", [], []
+        shutil.copytree(base, folder)
+        sack(program, folder, "add", "replay")
+        path = f"{folder}/game/package.blood"
+        for form, text in LISTS.items():
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            good = blood_reads(folder, "pkg", "info", "stars") == ""
+            code, out = sack(program, folder, "add", "replay")
+            with open(path, encoding="utf-8", newline="") as f:
+                after = f.read()
+            if not good:
+                if code == 0 or after != text:
+                    wrong.append(f"a list with {form}: Blood refuses it, so `sack add` must not touch it. It ended with {code}:\n{out}{after}")
+                continue
+            info = subprocess.run(["blood", "pkg", "info", "stars", "--json"], cwd=folder, stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout
+            if after == text:
+                left.append(form)
+                if code != 0 or 'Dep { name: "replay" }' not in out:
+                    wrong.append(f"a list with {form}: `sack add` must say what to write. It ended with {code}:\n{out}")
+            elif code != 0 or '"replay"' not in info or after.count('Dep { name: "replay" }') != 1 + text.count('// Dep { name: "replay" }'):
+                wrong.append(f"a list with {form}: Blood must find what `sack add` wrote. It ended with {code}:\n{out}{info}{after}")
+        if left != ["no list"]:
+            wrong.append(f"`sack add` can write into every list that is there, and it left these alone: {left}")
+        return wrong
+
+    def everything():
+        """One pattern names all packages, so a copy of the project must not lie where Blood looks for them."""
+        folder, wrong = f"{tmp}/manifests/everything", []
+        shutil.copytree(base, folder)
+        change(f"{folder}/workspace.blood", members, 'members: ["**"]')
+        for words in (["check"], ["design"], ["profile", "--frames", "30"], ["check"]):
+            code, out = sack(program, folder, *words)
+            refused = blood_reads(folder, "check")
+            if code != 0 or refused:
+                return [f"with `members: [\"**\"]` a project must stay in order after `sack {' '.join(words)}`, which ended with {code}:\n{out}{refused}"]
+        # Every package of the engine, with all that it needs.
+        for name in sorted(os.listdir(f"{ROOT}/engine")):
+            if not os.path.exists(f"{ROOT}/engine/{name}/package.blood"):
+                continue
+            code, out = sack(program, folder, "add", name)
+            refused = blood_reads(folder, "pkg", "info", name)
+            if code not in (0, 3) or refused:
+                wrong.append(f"`sack add {name}` must bring all that it needs. It ended with {code}:\n{out}{refused}")
+        refused = blood_reads(folder, "check")
+        if refused:
+            wrong.append(f"with every package of the engine the project must compile:\n{refused}")
+        return wrong
+
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(everything), pool.submit(inside), pool.submit(lists)] + [pool.submit(one_way, way) for way in WAYS]
+        wrong = [w for job in jobs for w in job.result()]
+    if not wrong:
+        print(f"prove: {len(WAYS)} ways to name a package, one inside of another, {len(LISTS)} forms of a list and every package of the engine are seen as Blood sees them")
+    return wrong
+
+
+# The first game in the comment of engine/assets, with the test that every game has.
+POSTER = """namespace posters
+
+const CLICK: sack.Sound = sack.Sound { path: "Catch.wav" }
+
+@derive(sack.World)
+pub struct World {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub store: assets.Assets
+    pub picture: assets.Handle<assets.ColorTexture>
+}
+
+impl sack.Game for World {
+    fn start(mut cx: sack.Ctx) -> World {
+        let store = assets.Assets.new()
+        let picture = store.load<assets.ColorTexture>("star.png")
+        cx.audio.play(CLICK)
+        World { store, picture }
+    }
+    fn fixed_update(mut w: World, mut cx: sack.Ctx) { w.store.exchange(mut cx.files, mut cx.problems) }
+    fn draw(w: World, mut cx: sack.Ctx) {
+        let .Some(texture) = w.store.get(w.picture) else { return }
+        cx.scene.shape(sack.Shape2.rect(math.Vec2.ZERO, texture.mips[0].w.to_f32(), texture.mips[0].h.to_f32()))
+    }
+}
+
+pub fn main() -> u8 needs { platform.Computer } { provide { platform.Native } { platform.play<World>("posters") } }
+"""
+
+
+def newcomer(program, tmp):
+    """The first steps, as four people took them who had only the guide."""
+    wrong = []
+    os.makedirs(f"{tmp}/first")
+    folder = f"{tmp}/first/posters"
+    bare = {k: v for k, v in os.environ.items() if k != "BLOODSACK"}
+    # Somebody stands in the root of the repository, and nothing says where the engine is.
+    run = subprocess.run([program, "new", folder], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=bare)
+    if run.returncode != 0:
+        return [f"`sack new` in the root of the repository ended with {run.returncode}:\n{run.stdout}"]
+    run = subprocess.run([program, "new", "x"], cwd=f"{tmp}/first", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", env=bare)
+    if run.returncode != 4 or "engine/sack/package.blood and package.lock" not in run.stdout:
+        wrong.append(f"far from the repository `sack new` must say what it looked for. It ended with {run.returncode}:\n{run.stdout}")
+    # `assets` is in every project, and the manifest does not name it yet. `phys2` is in neither.
+    for package in ("assets", "phys2"):
+        code, out = sack(program, folder, "add", package)
+        if code != 0 or f"The first lines of engine/{package}/package.blood" not in out or f'Dep {{ name: "{package}" }}' not in read(f"{folder}/game/package.blood"):
+            wrong.append(f"`sack add {package}` must name it in the manifest. It ended with {code}:\n{out}")
+    write(f"{folder}/game/game.blood", POSTER)
+    write(f"{folder}/game/game_tests.blood", 'namespace posters\n\ntest "World holds together" { assert sack.try_game<World>() == "" }\n')
+    line = 1 + POSTER.split("\n").index('const CLICK: sack.Sound = sack.Sound { path: "Catch.wav" }')
+    code, out = sack(program, folder, "check", "--quick")
+    if code != 1 or f"game/game.blood:{line}: a `sack.Sound` names `Catch.wav`" not in out or "The file there is `catch.wav`" not in out or "sack: one thing to correct" not in out:
+        wrong.append(f"`sack check` must name the file that is not there, and nothing else. It ended with {code}:\n{out}")
+    write(f"{folder}/game/game.blood", POSTER.replace("Catch.wav", "catch.wav"))
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: all is well" not in out:
+        wrong.append(f"a game that loads its assets is in order, and `sack check` ended with {code}:\n{out}")
+    write(f"{folder}/game/game.blood", POSTER.replace("catch.wav", "catch.wav").replace("w.store.exchange", "System_for_look(w, mut cx); w.store.exchange") + """
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: World, mut cx: sack.Ctx) }
+
+@derive(System)
+fn look(input: sack.Input) {}
+""")
+    code, out = sack(program, folder, "design")
+    if code != 0 or "look" not in out or "Input" not in out:
+        wrong.append(f"`sack design` must print the systems on every system. It ended with {code}:\n{out}")
+    if os.name != "nt":
+        for words in (["run"], ["run", "--help"], ["run", "--offscreen", "--frames", "2"]):
+            code, out = sack(program, folder, *words)
+            if code != 4 or "works on Windows only so far" not in out or len(out.splitlines()) != 1:
+                wrong.append(f"`sack {' '.join(words)}` must say in one line that there is no window here. It ended with {code}:\n{out[:1500]}")
+    if not wrong:
+        print("prove: the first steps of a newcomer work, and a file that is not there is named")
+    return wrong
+
+
+# `brood` and `ponder` do the same work, and `ponder` three times as much. `hoard` asks for memory 1,001 times.
+# It is one piece of code for both, because the compiler would build a faster loop for one of them.
+SLOW = """
+@inline(never)
+fn count_to(n: u64, start: u64) -> u64 {
+    let x = start + 1
+    for i in 0..n { x = (x * 1103515245 + i) % 2147483648 }
+    x
+}
+
+@derive(System)
+fn brood(mut score: Score) { if count_to(100000, score.caught) == 7 { score.best += 1 } }
+
+@derive(System)
+fn ponder(mut score: Score) { if count_to(300000, score.caught) == 7 { score.best += 1 } }
+
+@derive(System)
+fn hoard(mut score: Score) {
+    let all: Vec<Vec<u64>> = Vec.with_capacity(1000)
+    for i in 0..1000u64 { all.push([i, i]) }
+    if all.len() == 7 { score.best += 1 }
+}
+"""
+
+
+def profiler(program, tmp):
+    """`sack profile` blames the right systems, counts their memory, and changes nothing."""
+    os.makedirs(f"{tmp}/profiled")
+    code, out = sack(program, f"{tmp}/profiled", "new", "stars")
+    folder = f"{tmp}/profiled/stars"
+    before = read(f"{folder}/game/game.blood")
+    calls = "        System_for_steer(mut w, mut cx)\n"
+    game = before.replace(calls, calls + "".join(f"        System_for_{s}(mut w, mut cx)\n" for s in ("brood", "ponder", "hoard"))) + SLOW
+    # A system may run before the first hook does.
+    begin = "        w.new_baskets.add(BasketKind {})\n"
+    game = game.replace(begin, begin + "        System_for_hoard(mut w, mut cx)\n")
+    # The work that threads share has a row of its own.
+    step = "    fn fixed_update(mut w: World, mut cx: sack.Ctx) {\n"
+    game = game.replace(step, "    fn heavy_update(mut w: World, mut cx: sack.Ctx, heavy: (mut World) -> ()) { heavy(mut w) }\n" + step)
+    if game.count("System_for_hoard") != 2 or "fn heavy_update" not in game:
+        return ["the new game has another `start` or `fixed_update`, so this script needs other places for its slow systems"]
+    write(f"{folder}/game/game.blood", game)
+    costs = read(f"{folder}/engine/sack/costs.blood")
+    run = ["--frames", "600", "--seed", "5"]
+    code, out = sack(program, folder, "profile", *run, "--dump", "measured.json")
+    if code != 0:
+        return [f"`sack profile` ended with {code}:\n{out}"]
+    wrong = []
+    rows = re.findall(r"^ +[\d.]+ +\d+ %.*  (\S+) in (\w+), (\S+):(\d+)$", out, re.M)
+    lines = game.split("\n")
+    want = [("stars.ponder", "fn ponder"), ("stars.brood", "fn brood")]
+    for (name, start), row in zip(want, rows):
+        if row[0] != name or row[2] != "game/game.blood" or not lines[int(row[3]) - 1].startswith(start):
+            wrong.append(f"the table must have {name} here, and has {row}:\n{out}")
+    heavy = next(i + 1 for i, line in enumerate(lines) if "fn heavy_update" in line)
+    if f"  `heavy` in `heavy_update`, on one thread, game/game.blood:{heavy}\n" not in out:
+        wrong.append(f"the table must have a row for `heavy`, which line {heavy} calls:\n{out}")
+    numbers = [line.split("\t") for line in read(f"{folder}/build/stars-profile.txt").split("\n")]
+    systems = {n[1]: [int(x) for x in n[3:]] for n in numbers if n[0] == "system" and n[1]}
+    whole = next(int(n[2]) for n in numbers if n[0] == "run")
+    runs, _, _, _, allocs, _ = systems["stars.hoard"]
+    if allocs != runs * 1001:
+        wrong.append(f"`hoard` asks for memory 1,001 times in each of its {runs} runs, and the profiler counted {allocs}")
+    # The least time of each, because other programs only ever add to a time.
+    ratio = systems["stars.ponder"][3] / systems["stars.brood"][3]
+    if not 2.9 < ratio < 3.1:
+        wrong.append(f"`ponder` does three times the work of `brood`, and the profiler says {ratio:.2f} times")
+    # The line of a hook has its systems in it. This game's hooks do nothing else, so the rest is the profiler's.
+    own = {}
+    for n in numbers:
+        if n[0] == "system":
+            own[n[2]] = own.get(n[2], 0) + (-int(n[7]) if n[1] else int(n[7]))
+    if len(own) != 4 or any(own.values()):
+        wrong.append(f"no hook of this game asks for memory outside of its systems, and the profiler counted {own}, so it counts its own")
+    if sum(s[1] for s in systems.values()) > whole:
+        wrong.append("the systems took more time than the whole frames")
+    if read(f"{folder}/engine/sack/costs.blood") != costs or "= false // sack profile" not in costs:
+        wrong.append("`sack profile` changed the engine of the project")
+    # The same program without the clock.
+    write(f"{folder}/build/.profile/engine/sack/costs.blood", costs)
+    build = subprocess.run(["blood", "build", "sack_probe.main", "--release", "-o", "../plain.exe"], cwd=f"{folder}/build/.profile",
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    plain = [f"{folder}/build/plain.exe", *run, "--random"]
+    if build.returncode != 0 or subprocess.run([*plain, "--dump", "plain.json"], cwd=folder).returncode != 0:
+        return wrong + [f"the program without the clock does not run:\n{build.stdout}"]
+    if read(f"{folder}/measured.json") != read(f"{folder}/plain.json") or len(read(f"{folder}/plain.json")) < 200:
+        wrong.append("a run with the profiler must end in the same state as one without")
+    told = subprocess.run([*plain, "--profile", "x.txt"], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    if told.returncode != 1 or "`sack profile` makes one that does" not in told.stdout:
+        wrong.append(f"a program without the clock must refuse `--profile`, and said:\n{told.stdout}")
+    for args, exit_code, text in ((["--frams", "9"], 2, "there is no switch `--frams`"), (["nowhere"], 3, "there is no package in `nowhere`")):
+        code, out = sack(program, folder, "profile", *args)
+        if code != exit_code or text not in out:
+            wrong.append(f"`sack profile {' '.join(args)}` must end with {exit_code} and say: {text}\nIt ended with {code}:\n{out}")
+    if not wrong:
+        print(f"prove: `sack profile` blames the planted systems (3 times the work reads as {ratio:.2f}), counts memory exactly, and changes no bit of the run")
+    return wrong
+
+
+def inspector(program, tmp):
+    """The copy with the inspector compiles, and there it knows who changed what."""
+    os.makedirs(f"{tmp}/looked")
+    code, out = sack(program, f"{tmp}/looked", "new", "stars")
+    folder = f"{tmp}/looked/stars"
+    code, both = sack(program, folder, "run", "--inspect", "--profile")
+    if code != 2 or "go one at a time" not in both:
+        return [f"`sack run --inspect --profile` must end with 2. It ended with {code}:\n{both}"]
+    # A window needs Windows, so elsewhere the last step, the linker, fails. The copy is complete by then.
+    _, out = sack(program, folder, "run", "--inspect", "--offscreen", "--frames", "2")
+    copy = f"{folder}/build/.inspect"
+    if not os.path.exists(f"{copy}/engine/platform/begin.blood"):
+        return [f"`sack run --inspect` made no copy:\n{out}"]
+    for name in os.listdir(f"{ROOT}/engine/inspect"):
+        if name.endswith("_tests.blood"):
+            shutil.copy(f"{ROOT}/engine/inspect/{name}", f"{copy}/engine/inspect/{name}")
+    for args in (["check"], ["test", "engine/inspect"]):
+        run = subprocess.run(["blood", *args], cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        if run.returncode != 0:
+            return [f"`blood {' '.join(args)}` fails in the copy with the inspector:\n{run.stdout[:3000]}"]
+    if "inspect.run_with<G>" not in read(f"{copy}/engine/platform/begin.blood") or "inspect" in read(f"{folder}/engine/platform/package.blood"):
+        return ["the inspector must be in the copy, and not in the project"]
+    print(f"prove: a game with the inspector compiles, and in a build that measures {re.search(r'passed=(\d+)', run.stdout).group(1)} tests of it pass")
+    return []
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
+    program = os.path.abspath(sys.argv[1])
+    parts = [f for f in (planted, new_game, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(7) as pool:
+        wrong = [w for part in pool.map(lambda f: f(program, tmp), parts) for w in part]
+    for w in wrong:
+        print(f"prove: {w}")
+    sys.exit(1 if wrong else 0)
+
+
+main()

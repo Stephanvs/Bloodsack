@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 113 types and 350 functions. `engine/platform` runs a
+namespace `sack`. The package has 122 types and 371 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -17,6 +17,9 @@ game in a window on Windows.
 | `events` | Events between systems and modules |
 | `state` | Game states and the gates that run systems by state |
 | `links` | Links between entities, and transforms that follow them |
+| `edits` | Changing a component from outside |
+| `fields` | One field in the bytes of a component |
+| `costs` | What each system costs, in a build that measures |
 | `system` | Systems |
 | `components` | Components and systems the engine brings |
 | `collide` | Shapes and collision queries |
@@ -138,6 +141,9 @@ pub trait World {
     fn dump_resources(w: Self, mut out: str)
     /// `dump_entity` without what has its default value: see `sack.brief`.
     fn brief_entity(w: Self, e: Id, mut out: str) { World.dump_entity(w, e, mut out) }
+    /// Reads or changes one component from outside: see `sack.Edit`. A world that is written by hand passes it on to the
+    /// world that it holds, or refuses it with `x.refuse(why)`.
+    fn edit(mut w: Self, mut x: EditJob)
     /// Lists the component types, the kinds, the events and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
     /// What the world refused so far: see `Entities.problems`.
@@ -692,6 +698,146 @@ pub fn carry2(mut transform: Store<Transform2>, mut velocity: Store<Velocity2>, 
 pub fn carry3(mut transform: Store<Transform3>, offset: Store<Offset3>, links: Links)
 ```
 
+## `edits.blood`: Changing a component from outside
+
+```blood
+/// A field of a component of one entity, and what it is to hold.
+@derive(Eq, Show)
+pub struct Edit {
+    pub entity: Id
+    /// The component and its field as a dump names them: `Health.left`, or `harm.Health.left` in a world with two
+    /// `Health`. A component that is a choice, and has no field, stands alone.
+    pub what: str
+    /// The value as somebody writes it: `3`, `[1.5,2]`, `true`, `Angry`, or a text without quotes.
+    pub value: str
+}
+
+/// The bytes of one component on their way through the stores of a world, and how that went.
+pub struct EditJob {
+    // private state
+}
+
+/// For a world that must not be changed from outside: says why, in place of a change. See `World.edit`.
+pub fn EditJob.refuse(mut x: EditJob, why: str)
+
+/// Whether a world had the component and did what the job says.
+pub fn EditJob.is_done(x: EditJob) -> bool
+
+/// Makes the same change in one more world, which holds the same entities, such as the picture of a match.
+pub fn EditJob.also<W: World>(mut x: EditJob, mut w: W)
+
+/// Called by derived code: does what `x` says when it is about this store.
+pub fn Store.edit_if<T: Dump>(mut s: Store<T>, path: str, mut x: EditJob)
+
+/// Makes a change in a copy of a world, and says why it cannot be made, or nothing. A tool asks this before it promises
+/// something. A change of the game itself comes with `FrameIn.edits`, or no recording would know of it.
+pub fn edit_fault<W: World>(mut copy: W, e: Edit) -> str
+
+/// A change that somebody could make in the panel of `sack run --inspect`, and that went another way than they meant.
+@derive(Eq, Show)
+pub struct EditSurprise {
+    /// The type with its namespace, `harm.Health`.
+    pub component: str
+    /// Empty when the component is a choice.
+    pub field: str
+    /// Both, as a dump names them: `Health.left`.
+    pub what: str
+    pub value: str
+    /// Why it was refused. Empty when the change was made.
+    pub why: str = ""
+    /// Nobody can change this field at all, whatever they write.
+    pub never: bool = false
+    /// What the dump shows changed, when that is not this field alone.
+    pub changed: Vec<str> = []
+}
+
+/// Changes every field of every kind of component that this world has, once, and puts each back. It compares what the dump
+/// says, which knows nothing of the bytes. The answer is what went another way.
+///
+/// That need not be a mistake. A type may refuse a value because it must, and a dump that is written by hand may leave out
+/// what changed. So `try_game` does not ask this, and no game has to. The engine asks it about its own components.
+pub fn try_edits<W: World>(mut w: W) -> Vec<EditSurprise>
+
+/// What nobody can change from outside in a component, and why.
+@derive(Eq, Show)
+pub struct EditNote {
+    /// The type with its namespace, `harm.Health`.
+    pub component: str
+    pub text: str
+}
+
+/// What `sack run --inspect` cannot change in the components of this world, in plain words, for `sack check`: a choice with
+/// values of its own, a value that a type refuses, and a `save` that does not say where its fields are. A dump that shows less
+/// than there is has a reason, so nothing is said about it.
+pub fn edit_notes<W: World>(mut w: W) -> Vec<EditNote>
+
+/// The members of a JSON object, `{"left":3,"at":[1.0,2.0]}`, or of its inside with a comma in front, which is how
+/// a world writes the components of an entity.
+pub fn json_members(json: str) -> Vec<(str, str)>
+```
+
+## `fields.blood`: One field in the bytes of a component
+
+```blood
+/// The types of a world, by name, with their fields or variants in words.
+pub struct Types {
+    // private state
+}
+
+/// The types of a world.
+pub fn types_of<W: World>(w: W) -> Types
+
+/// Whether somebody can change this field: a number, a text, yes or no, a vector, or one of several words.
+pub fn Types.opens(t: Types, component: str, field: str) -> bool
+
+/// Why a field cannot hold what somebody typed, or nothing when it can.
+pub fn Types.objection(t: Types, component: str, field: str, text: str) -> str
+```
+
+## `costs.blood`: What each system costs, in a build that measures
+
+```blood
+/// Whether this build measures.
+pub const MEASURES: bool = false // sack profile
+
+/// The clock in nanoseconds, and what the thread has allocated until now.
+@derive(Copy)
+pub struct Reading { pub ns: u64 = 0, pub allocs: u64 = 0, pub bytes: u64 = 0 }
+
+/// Called by derived code in a build that measures.
+pub fn read_costs() -> Reading
+
+/// What one run of one system took, or of a whole hook.
+pub struct Cost {
+    /// The function with its namespace: `foes.chase`. Empty for the hook itself, with all its systems. A text
+    /// with spaces is something that the engine did for the game.
+    pub system: str
+    pub stage: Stage
+    /// Whether it ran after the hooks, and not in one.
+    pub outside: bool = false
+    pub ns: u64
+    /// How often it asked for memory, and for how many bytes. What other threads ask for is not in it.
+    pub allocs: u64
+    pub bytes: u64
+    /// For a hook: how long the measuring itself took in it. The other numbers are without that.
+    pub measuring_ns: u64 = 0
+}
+
+/// Called by derived code in a build that measures: `system` ran from `since` until now.
+pub fn Schedule.spent(mut s: Schedule, system: str, since: Reading)
+
+/// Called by derived code in a build that measures: whether one more system may run.
+pub fn Schedule.has_turn(mut s: Schedule) -> bool
+
+/// Lets only the first `n` systems run that are called from now on, and leaves out the others. A tool runs a copy of
+/// a frame with one system more each time, and sees which one changed something. It works in a build that measures,
+/// and does nothing in any other.
+pub fn Ctx.run_first(mut cx: Ctx, n: u64)
+
+/// What every system took since the last call, in the order they ran. Empty in a build that does not measure.
+pub fn Ctx.take_costs(mut cx: Ctx) -> Vec<Cost>
+```
+
 ## `system.blood`: Systems
 
 ```blood
@@ -727,8 +873,8 @@ pub struct Schedule {
     // private state
 }
 
-/// Called by derived code: whether the system `name` runs now. Not while listing.
-pub fn Schedule.goes(mut s: Schedule, name: str) -> bool
+/// Called by derived code: whether systems run now. Not while the design tool is listing them.
+pub fn Schedule.goes(s: Schedule) -> bool
 
 /// Called by derived code: true while the design tool is listing systems.
 pub fn Schedule.listing(s: Schedule) -> bool
@@ -1010,7 +1156,7 @@ pub fn TouchFinder.touching<A, B>(mut f: TouchFinder, ids: Entities, transform: 
 /// for byte, on the same kind of processor. Two checks hold that up. A hook cannot declare `needs`, so a
 /// system that asks for the clock, a file, the network, chance or a task does not compile. A few
 /// functions of Blood read a clock or a counter without asking, such as `std.perf.now_ns`.
-/// `tools/core/pure.py` finds a hook that can reach one, and names the line.
+/// `sack check` finds a hook that can reach one, and names the line.
 pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
@@ -1106,6 +1252,8 @@ pub struct FrameIn {
     pub closed: bool = false
     /// Asks for `FrameOut.snapshot`, the live state dump.
     pub snapshot: bool = false
+    /// Components that somebody changes who looks into the game.
+    pub edits: Vec<Edit> = []
     /// Shows the last fixed step as it is, instead of blending towards it. Headless runs set it.
     pub exact: bool = false
 }
@@ -1123,6 +1271,8 @@ pub struct FrameOut {
     pub snapshot: Option<str>
     /// What went wrong for the first time in this frame.
     pub problems: Vec<Problem> = []
+    /// What each system took, in a build that measures. `sack.run_with` fills it in.
+    pub costs: Vec<Cost> = []
     /// Whether fixed steps can run: the game is neither paused nor away.
     pub running: bool = true
     /// The run ends after this frame.
@@ -1178,7 +1328,7 @@ pub struct Design {
 /// A hook is called again for each gate, with that gate shut, so an `else` after `on_enter`, `while_in`,
 /// `on_exit` or `when` is listed too. A plain `if` on something in the world is not a gate, and what it
 /// hides on a fresh world is not listed: write `cx.run.when(..)`. `sack.try_game` names a system that ran
-/// and is not in the design, and `tools/core/systems.py` names a system that no hook calls.
+/// and is not in the design, and `sack check` names a system that no hook calls.
 pub fn design<G: Game + World>() -> Design
 
 /// What the named system takes by read borrow. Empty when no hook calls it.
@@ -1381,6 +1531,10 @@ pub fn derive_saved(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 
 ```blood
 pub fn derive_kept(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+
+/// Asks the host again for every file that is still on its way. Whoever goes on with a run somewhere else needs that, because
+/// nobody is left who was asked before.
+pub fn Ctx.ask_for_files_again(mut cx: Ctx)
 ```
 
 ## `snapshot.blood`: Snapshots of a run, and the run that goes on from one
@@ -1509,6 +1663,10 @@ pub fn Shapes.saved_argument<T: Saved>(mut s: Shapes)
 
 /// Called by derived code: describes one field of the world, which `what` holds.
 pub fn Shapes.slot<T: Dump>(mut s: Shapes, field: str, what: str, _probe: Option<T>)
+
+/// Every type in a world and how it is saved, one line for each: `harm.Health = left: u64`. A tool reads a value in
+/// the bytes of a component with it.
+pub fn shape_of_world<W: World>(w: W) -> str
 pub fn Entities.save(es: Entities, mut out: Saver)
 pub fn Entities.load(mut from: Loader) -> Entities fails { BadSnapshot }
 pub fn Store.save<T: Dump>(s: Store<T>, field: str, mut out: Saver) fails { BadSnapshot }
@@ -1629,7 +1787,7 @@ pub struct Trial {
 ///
 /// It answers with text and not with a list, because a failing `assert` shows nothing of a list.
 ///
-/// `tools/core/pure.py` proves the first for every path, and names the line. It needs a test that runs the
+/// `sack check` proves the first for every path, and names the line. It needs a test that runs the
 /// game, and this is one.
 pub fn try_game<G: Game + World>(how: Trial = Trial {}) -> str
 
@@ -1643,18 +1801,18 @@ pub fn try_game<G: Game + World>(how: Trial = Trial {}) -> str
 /// `test_caps: [.Scheduler]` beside `caps: []`. The hooks of the game still cannot start one.
 pub fn same_on_threads<G: Game + World + std.Portable + std.Shareable + std.Storable>(how: Trial = Trial {}) -> str needs { std.tasks.Tasks }
 
-/// Plays the game with random input and says how long each system takes in a frame, the costliest first:
-///
-/// `sack.system_times<MyGame>({ => std.perf.now_ns() }, frames: 600)`
-///
-/// Call it from a `main` or a benchmark, in a release build. The clock comes from there, because a game
-/// that could reach one would no longer be a function of its input.
-///
-/// It looks at 12 frames, spread over the run. It plays each of them again and again from a copy, first
-/// without any system, then with the first one, then with two, and so on. What a system adds is its time,
-/// and that includes what the engine does with the entities that it spawns and kills. A time of a few
-/// microseconds is within the noise.
-pub fn system_times<G: Game + World + std.Clone + std.Storable>(clock: () -> u64, how: Trial = Trial
+/// Somebody who tries every button, and sometimes looks at another window. `sack.try_game` plays with one, and
+/// so does a host that has no player.
+pub struct Visitor {
+    // private state
+}
+
+/// A visitor whose choices follow from the seed.
+pub fn Visitor.seeded(seed: u64) -> Visitor
+
+/// What a player might do in one frame. After a while in a pause they press again what began it, because most
+/// games end one like that, and a paused game shows few mistakes.
+pub fn Visitor.input(mut v: Visitor, paused: bool) -> Vec<InputEvent>
 ```
 
 ## `time.blood`: Time, timers, and chance
@@ -2271,6 +2429,10 @@ pub fn Save.has_run(s: Save, key: str) -> bool
 /// Why the last `keep_run` or `resume_run` did not work. Empty when it did.
 pub fn Save.run_trouble(s: Save) -> str
 
+/// What a host has to store, so that its file is as it was at this moment, when it has already stored what `later` has. An
+/// entry that was not there yet becomes an empty one, which reads as nothing. For a tool that goes back in time.
+pub fn Save.instead_of(s: Save, later: Save) -> Vec<SaveEntry>
+
 /// What the mouse cursor does.
 @derive(Copy, Eq, Show)
 pub enum Cursor {
@@ -2306,6 +2468,9 @@ pub fn Window.new() -> Window
 
 /// Ends `run` after this frame.
 pub fn Window.close(mut w: Window)
+
+/// Whether the game asked to end. The loop that runs a game looks at it after each frame.
+pub fn Window.is_closing(w: Window) -> bool
 
 /// The 2D camera. Aim `target`, and the engine moves `pos` after `update`.
 @derive(Copy, Eq, Dump)
@@ -2662,12 +2827,20 @@ pub struct NoDesk {}
 /// Called by derived code.
 pub fn no_desk<W>() -> W fails { NoDesk }
 
+/// How `work_together` did the work.
+pub struct WorkedHow {
+    /// How many threads could work on it at once. 1 when there was nothing to hand out.
+    pub threads: u64 = 1
+    /// The field because of which it all ran on this thread: see `World.no_default`.
+    pub no_default: str = ""
+}
+
 /// Does the work that waits in the world, on every thread that `std.tasks.Tasks` gives. `desks` is memory
 /// for the next time, one for each thread that can work at once. `sack.run` calls it where a game says
 /// `heavy(mut w)`.
 ///
-/// Without desks it does the work on this thread, and returns the field that is the reason.
-pub fn work_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) -> str needs { std.tasks.Tasks }
+/// Without desks it does the work on this thread, and says which field is the reason.
+pub fn work_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) -> WorkedHow needs { std.tasks.Tasks }
 ```
 
 ## `vec.blood`: Colour and vector helpers

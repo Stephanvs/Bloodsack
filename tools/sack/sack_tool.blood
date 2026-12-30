@@ -18,12 +18,25 @@ pub const MISSING: u8 = 4
 @derive(Eq, Show)
 pub struct Stop { pub code: u8, pub why: str }
 
+/// The engine has its own copy of SDL for Windows only. Without this sentence the linker would say so, in a hundred lines.
+const NO_WINDOW: str = "`sack run` opens a window, and that works on Windows only so far. `sack check`, `sack test`, `sack profile` and `sack design` work here too"
+
 const HELP: str = "sack: make, run, test and pack a game
 
   sack new FOLDER        make a small game that runs, in a new or empty folder
-  sack run [SWITCHES]    play the game of this folder. `sack run --help` lists the switches
+  sack run [FOLDER] [SWITCHES]
+                         play the game of this project, or the one in FOLDER, such as an example.
+                         `sack run --help` lists the switches
+  sack check [FOLDER]    say whether the game is in order: it compiles, its tests pass, no hook
+                         reads a clock, and a hook calls every system. --quick runs only the tests
+                         that play the game
+  sack run --inspect     play it and look into it: click on a thing to see what it is made of, which
+                         systems change it and which did not. Stop, step and go back
+  sack profile [FOLDER] [SWITCHES]
+                         play it without a window, and say what each system costs in time and memory.
+                         `--replay FILE` plays a recording. `sack run --profile` shows it over the game
   sack test [ARGS]       run its tests. ARGS go to `blood test`
-  sack design            print its components, its systems and what each reads and writes
+  sack design [FOLDER]   print its components, its systems and what each reads and writes
   sack add PACKAGE       copy another engine package into the project, such as `sound` or `anim`
   sack bake [FOLDER]     load every model and picture, report the broken ones, and write
                          a copy of the assets that loads faster (build/assets)
@@ -56,31 +69,55 @@ priv fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         "new" => {
             let folder = one(rest, "new", "a folder, such as `sack new my_game`")?
             make_game(folder, engine_home()?)?
-            say("made $folder\n\n  cd $folder\n  sack run         play it\n  sack test        run its tests\n\nThe game is in game/game.blood. AGENTS.md says how the project works.\nWithout `sack` on your PATH, write `blood run sack_tool.main -- run`.\n")
+            say("made $folder\n\n  cd $folder\n  sack run         play it\n  sack check       see whether it is in order\n\nThe game is in game/game.blood. AGENTS.md says how the project works, and docs/guide.md how to write a game.\nWithout `sack` on your PATH, write `blood run sack_tool.main -- run`.\n")
             DONE
         }
         "run" => {
-            let game = find_game(".")?
-            let words: Vec<str> = ["run", "$game.main", "--"]
-            blood(words, rest)?
+            // `sack run --profile costs.txt` also says where the numbers go.
+            let (file, others) = value_after(rest, "--profile")
+            let (folder, words) = folder_first(others, "run", "runs")?
+            let packages = Packages {}
+            let entry = packages.at(folder)?.entry
+            let (profiled, inspected) = (rest.contains("--profile"), words.contains("--inspect"))
+            if profiled && inspected { fail Stop { code: USAGE, why: "`--profile` and `--inspect` go one at a time, because looking into a game takes time that the profiler would count" } }
+            if profiled { return run_measured(folder, entry, words, .Profile, file)? }
+            if inspected { return run_measured(folder, entry, words.filter { w => w != "--inspect" }, .Inspect, "")? }
+            if !std.os.windows() { fail Stop { code: MISSING, why: NO_WINDOW } }
+            let start: Vec<str> = ["run", entry, "--"]
+            blood(start, words)?
         }
+        "check" => {
+            let (folders, quick) = check_words(rest)?
+            if folders.is_empty() {
+                let _ = find_game(".")?
+                folders.push("game")
+            }
+            check(folders, quick)?
+        }
+        "profile" => profile_game(rest)?
         "test" => {
             let _ = find_game(".")?
             let words: Vec<str> = ["test", "game"]
             blood(words, rest)?
         }
         "design" => {
-            none(rest, "design")?
-            let game = find_game(".")?
-            let words: Vec<str> = ["run", "$game.main", "--", "--design"]
-            blood(words, [])?
+            let (folder, words) = folder_first(rest, "design", "describes")?
+            none(words, "design")?
+            show_design(folder)?
         }
         "add" => {
             let game = find_game(".")?
             let package = one(rest, "add", "a package, such as `sack add sound`")?
+            let packages = Packages {}
+            let there = packages.at("game")?.deps
             let added = add_package(package, engine_home()?)?
-            for i in 1..added.len() { say("added engine/${added[i]} too, because it belongs to another one\n") }
-            say("added engine/$package. ${how_to_use(package, game)}")
+            let new: Vec<Package> = []
+            for name in asked_for(package) { if !there.contains(name) && packages.named(name)? is .Some(p) { new.push(p) } }
+            let told = tell_deps(new)?
+            if added.is_empty() && told.is_empty() { fail Stop { code: FOLDER, why: "engine/$package is already in this project, and game/package.blood names it. ${how_to_use(package, game).trim()}" } }
+            for a in added { say("added engine/$a${if a == package { "" } else { ", because it belongs to another one" }}\n") }
+            say(told)
+            say(how_to_use(package, game))
             DONE
         }
         "bake" => {
@@ -128,13 +165,21 @@ pub fn find_game(root: str) -> str needs { std.sys.Fs } fails { Stop } {
     let text = std.sys.Fs.read_text("$root/game/package.blood") catch {
         _ => fail Stop { code: FOLDER, why: "there is no game in this folder, because game/package.blood is missing. Go to the folder that `sack new` made, or make one with `sack new my_game`" }
     }
-    for line in text.lines() {
-        let l = line.trim()
-        if !l.starts_with("name:") { continue }
-        let parts: Vec<str> = l.split("\"")
-        if parts.len() >= 2 && !parts[1].is_empty() { return parts[1].clone() }
-    }
+    let name = name_in(text)
+    if !name.is_empty() { return name }
     fail Stop { code: FOLDER, why: "game/package.blood names no package. Add a line such as `name: \"my_game\"`" }
+}
+
+/// The folder of the game that a command is about, and the other words. Without a folder in front it is the game of
+/// this project.
+priv fn folder_first(rest: Vec<str>, command: str, does: str) -> (str, Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    if rest.is_empty() || rest[0].starts_with("-") {
+        let _ = find_game(".")?
+        return ("game", rest.clone())
+    }
+    let folder = tidy_folder(rest[0])
+    if !(std.sys.Fs.exists("$folder/package.blood") ?? false) { fail Stop { code: FOLDER, why: "there is no package in `$folder`, because $folder/package.blood is missing. `sack $command` without a name $does the game of this folder" } }
+    (folder, rest.slice(1, rest.len()))
 }
 
 /// Starts `blood` in this folder and lets it print. Answers 0 when it did well, and 1 otherwise.
@@ -144,12 +189,24 @@ priv fn blood(words: Vec<str>, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
     for w in rest { c.args.push(w.clone()) }
     c.stdout = .Inherit
     c.stderr = .Inherit
-    let out = std.sys.Process.run_status(c) catch { e => fail Stop { code: MISSING, why: "`${c.program}` does not start (${e.kind}). Install Blood from https://blood-lang.org" } }
-    match out.status {
+    match start(c)?.status {
         .Code { code } => if code == 0 { DONE } else if code == 2 && words[0] == "run" { USAGE } else { FAILED }
         _ => FAILED
     }
 }
+
+/// Starts `blood` in this folder and keeps what it prints.
+priv fn blood_says(words: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let c = std.sys.command(compiler()?)
+    c.args = words.clone()
+    start(c)?
+}
+
+priv fn start(c: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    std.sys.Process.run_status(c) catch { e => fail Stop { code: MISSING, why: "`${c.program}` does not start (${e.kind}). Install Blood from https://blood-lang.org" } }
+}
+
+priv fn went_well(out: std.sys.Output) -> bool { out.status is .Code { code } && code == 0 }
 
 /// The compiler: what `BLOOD` names, or `blood` on the `PATH`.
 priv fn compiler() -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
@@ -157,24 +214,40 @@ priv fn compiler() -> str needs { std.sys.Fs, std.sys.Env } fails { Stop } {
     std.sys.which("blood", .BinaryOnly) ?? { fail Stop { code: MISSING, why: "there is no `blood` on your PATH. Install Blood from https://blood-lang.org, or set BLOOD to the path of the program" } }
 }
 
-/// The folder that holds `engine/sack`: what `BLOODSACK` names, else the nearest one above this program
-/// or above the working folder.
+/// The folder that holds the engine's repository: what `BLOODSACK` names, else what this project was made from,
+/// else the nearest one above this program or the working folder.
 priv fn engine_home() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
     if std.sys.Env.var("BLOODSACK") is .Some(path) && !path.is_empty() {
         if is_home(path) { return path.clone() }
         fail Stop { code: MISSING, why: "BLOODSACK is `$path`, and there is no engine/sack in it. Set it to a copy of the Bloodsack repository" }
     }
-    for from in [std.sys.Process.self_path() ?? "", std.sys.Fs.resolve(".") ?? ""] {
-        let at = from.replace("\\", "/")
-        while at.contains("/") {
-            let parts: Vec<str> = at.split("/")
+    let here = std.sys.Fs.resolve(".") ?? ""
+    let program = std.sys.Process.self_path() ?? ""
+    if home_above(program, here) is .Some(home) { return home }
+    fail Stop { code: MISSING, why: "there is no copy of the Bloodsack repository in `$here`, in a folder above it, or above the program `$program`. It is the folder that has engine/sack/package.blood and package.lock in it. Go there, or set BLOODSACK to its path" }
+}
+
+/// The repository that a project was made from, or the nearest one above the folder `here`, with `here`
+/// itself, or above `program`. A project has an engine too, but only the packages that it was given.
+pub fn home_above(program: str, here: str) -> Option<str> needs { std.sys.Fs } {
+    for from in [here.clone(), program.clone()] {
+        let parts: Vec<str> = from.replace("\\", "/").split("/")
+        while !parts.is_empty() {
+            let at = std.text.join(parts, "/")
+            if is_project(at) {
+                let made_from = (std.sys.Fs.read_text("$at/$MADE_FROM") ?? "").trim()
+                if !made_from.is_empty() && is_home(made_from) { return .Some(made_from) }
+            } else if is_home(at) { return .Some(at) }
             let _ = parts.pop() ?? ""
-            at = std.text.join(parts, "/")
-            if is_home(at) { return at }
         }
     }
-    fail Stop { code: MISSING, why: "the engine is not above this program or this folder. Set BLOODSACK to a copy of the Bloodsack repository" }
+    .None
 }
+
+/// The file in a project that says where its engine came from. It is for this computer alone, so git ignores it.
+const MADE_FROM: str = ".sack"
+
+priv fn is_project(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$path/game/package.blood") ?? false }
 
 priv fn is_home(path: str) -> bool needs { std.sys.Fs } {
     (std.sys.Fs.exists("$path/engine/sack/package.blood") ?? false) && (std.sys.Fs.exists("$path/package.lock") ?? false)

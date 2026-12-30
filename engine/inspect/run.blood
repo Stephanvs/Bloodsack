@@ -1,0 +1,659 @@
+/// The loop of a game that somebody looks into.
+namespace inspect
+
+/// What the loop has to know from the outside.
+pub struct How {
+    /// Writes the whole run to this file when it ends, as a recording. Empty writes none.
+    pub record: str = ""
+    /// Where the button `Keep` puts its recordings.
+    pub folder: str = "moments"
+    /// A recording to look into, with its files. The game gets it frame by frame, and nothing else. What the host reports
+    /// is for the inspector alone, and the recording waits while the game stands still. Where it ends the game stands
+    /// still, and whoever lets it go on plays from there.
+    pub replay: Option<sack.Recording> = .None
+    /// Ends the run where the recording ends, because nobody is there to go on.
+    pub ends: bool = false
+}
+
+/// How many frames a changed value stays marked.
+const MARKED: u64 = 30
+/// How many steps `F4` goes back. With Shift it is one.
+const SECOND: u64 = 60
+/// How many frames without a step the game may run on after somebody stopped it. A game that is paused has none.
+const PATIENCE: u64 = 60
+
+/// The state of the inspector. Nothing of it is in the game, and the game cannot see it.
+pub struct Inspector {
+    pub ui: gui.Ui
+    pub board: Board = Board {}
+    /// The panel is on the picture. While it is not, the game gets everything but F1 to F4.
+    pub open: bool = true
+    priv design: sack.Design
+    priv kinds: Vec<sack.KindInfo>
+    priv docs: Vec<sack.ComponentInfo>
+    /// How many steps still run while the game stands still.
+    priv steps: u64 = 0
+    /// Somebody stopped the game, and it still runs up to its next step.
+    priv stops: bool = false
+    priv waited: u64 = 0
+    /// The game has its input from a recording, and not from whoever is here.
+    priv scripted: bool = false
+    /// What the host has told once: how many gamepads there are, and how large the window is.
+    priv pads: u64 = 0
+    priv size: Option<math.Vec2> = .None
+    /// How large the picture on the screen is. One that is played back may have been another size.
+    priv view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
+    priv back: Option<u64> = .None
+    priv keep: bool = false
+    priv shift: bool = false
+    priv pointer: math.Vec2 = math.Vec2.ZERO
+    /// Where somebody clicked and nobody has looked yet.
+    priv click: Option<math.Vec2> = .None
+    /// The buttons whose press the inspector took, so that it takes their release too, and whether the panel heard of it.
+    /// It must not hear half: a key that is let go would move its focus.
+    priv mine: Vec<(sack.Button, bool)> = []
+    /// For the panel's next frame. It begins with a pointer, or the panel would expect somebody at the keys and show them
+    /// where they are.
+    priv heard: Vec<gui.Event> = [.Pointer(math.Vec2.ZERO)]
+    /// What the game has to hear when it runs again: what was let go, files, and a new size.
+    priv late: sack.FrameIn = sack.FrameIn {}
+    priv picked: Option<sack.Id> = .None
+    priv others: Vec<sack.Id> = []
+    priv listed: Vec<sack.Id> = []
+    /// The systems that ran in the last step, and those of the other hooks in the last frame.
+    priv ran: Vec<str> = []
+    priv ran_beside: Vec<str> = []
+    priv problems: Vec<sack.Problem> = []
+    /// The entity as the last look found it, and when each of its fields changed.
+    priv seen: str = ""
+    priv changed: Map<str, u64> = Map.new()
+    /// What happened in the last frame, while the game stands still.
+    priv story: Option<Story> = .None
+    /// What is drawn for the chosen entity, by its numbers in the picture, and the frame and entity for which that was
+    /// found out.
+    priv drawn: Vec<u64> = []
+    priv drawn_at: Option<(u64, sack.Id)> = .None
+    /// How the chosen thing ended.
+    priv ending: str = ""
+    /// How large what is drawn is, as far as the renderer has said.
+    pub sizes: screen.Sizes = screen.Sizes {}
+    /// What can be changed in this world.
+    priv types: sack.Types
+    /// Somebody pressed `Set`.
+    priv set: bool = false
+}
+
+/// For a game with this design. `layout` is the `sack.layout` of its world, and `types` its `sack.types_of`.
+pub fn Inspector.new(design: sack.Design, layout: sack.Layout, types: sack.Types) -> Inspector {
+    let ui = gui.Ui.new()
+    ui.theme = look()
+    let docs = layout.components.clone()
+    Inspector { ui, design: design.clone(), kinds: layout.kinds.clone(), docs, types: types.clone() }
+}
+
+/// Whether the game runs in this frame.
+pub fn Inspector.runs(i: Inspector) -> bool { !i.board.held || i.steps > 0 }
+
+/// Sorts what somebody did into what the panel gets and what the game gets, which is the answer. While the game
+/// stands still it gets nothing. What it must not miss, such as a key that is let go, waits for its next frame. A game that
+/// has its input from a recording hears nothing of the hands that are here now.
+pub fn Inspector.sort(mut i: Inspector, input: sack.FrameIn) -> sack.FrameIn {
+    i.view = input.view
+    if input.resized is .Some(_) { i.size = input.resized }
+    for e in input.events {
+        if e is .PadAdded { i.pads += 1 }
+        if e is .PadRemoved && i.pads > 0 { i.pads -= 1 }
+    }
+    let typing = i.open && i.ui.caret().is_some()
+    let over = i.open && !i.ui.pointer_is_free()
+    let out: Vec<sack.InputEvent> = []
+    let must: Vec<sack.InputEvent> = []
+    let moved = false
+    for e in input.events {
+        // The panel knows what is under the pointer once it has heard where that is. A quick click, or a finger,
+        // moves and presses in one frame.
+        if moved && e is .Down(b) && is_mouse(b) {
+            i.show(input.view, input.scale, 0.0)
+            over = i.open && !i.ui.pointer_is_free()
+            moved = false
+        }
+        match e {
+            .Pointer(at) => {
+                i.pointer = at
+                moved = true
+                i.heard.push(.Pointer(at))
+                if !over { out.push(e) }
+            }
+            .Down(b) => {
+                if b == .Shift { i.shift = true }
+                if i.command(b) { i.mine.push((b, false)) }
+                    else if i.open && b == .MouseLeft && (over || i.board.clicks) {
+                        i.mine.push((b, over))
+                        if over { i.heard.push(.Down(b)) } else { i.click = .Some(i.pointer) }
+                    } else if typing && !is_mouse(b) {
+                        // What a key writes comes as text, so the field gets only the keys that move and end.
+                        let moves = b is .ArrowLeft | .ArrowRight | .Enter | .Escape | .Tab
+                        i.mine.push((b, moves))
+                        if moves { i.heard.push(.Down(b)) }
+                    } else if over && is_mouse(b) {
+                        i.mine.push((b, true))
+                        i.heard.push(.Down(b))
+                    } else { out.push(e) }
+            }
+            .Up(b) => {
+                if b == .Shift { i.shift = false }
+                if i.mine.find_index({ x => x.0 == b }) is .Some(at) {
+                    if i.mine[at].1 { i.heard.push(.Up(b)) }
+                    i.mine.retain { x => x.0 != b }
+                } else { must.push(e); out.push(e) }
+            }
+            .Scroll(n) => if over { i.heard.push(.Wheel(n)) } else { out.push(e) }
+            .Typed(c) => if !typing { out.push(e) } else if c == 8 {
+                i.heard.push(.Down(.Backspace))
+                i.heard.push(.Up(.Backspace))
+            } else { i.heard.push(.Text(letter(c))) }
+            .FocusLost => {
+                i.heard.push(.FocusLost)
+                i.mine.clear()
+                must.push(e)
+                out.push(e)
+            }
+            .FocusGained | .PadAdded | .PadRemoved | .Stick { .. } => { must.push(e); out.push(e) }
+            .Travel(_) | .Touch { .. } => out.push(e)
+        }
+    }
+    if i.scripted {
+        out.clear()
+        must.clear()
+    }
+    // One of the keys may just have stopped the game, or made it step.
+    if !i.runs() {
+        for e in must { i.late.events.push(e) }
+        for f in input.files { i.late.files.push(f.clone()) }
+        for e in input.edits { i.late.edits.push(e.clone()) }
+        if input.resized is .Some(size) && !i.scripted { i.late.resized = .Some(size) }
+        return sack.FrameIn { events: [], files: [], edits: [], resized: .None, ..input.clone() }
+    }
+    let late = std.mem.replace(mut i.late, sack.FrameIn {})
+    for e in out { late.events.push(e) }
+    for f in input.files { late.files.push(f.clone()) }
+    for e in input.edits { late.edits.push(e.clone()) }
+    sack.FrameIn {
+        events: late.events.clone(), files: late.files.clone(), edits: late.edits.clone(), resized: if i.scripted { .None } else if input.resized.is_some() { input.resized } else { late.resized }
+        // One step is one fixed step, however long the display takes.
+        elapsed_ns: if i.board.held { sack.TICK_NS } else { input.elapsed_ns }, ..input.clone()
+    }
+}
+
+priv fn is_mouse(b: sack.Button) -> bool { b == .MouseLeft || b == .MouseRight || b == .MouseMiddle }
+
+/// A character as text, in UTF-8.
+pub fn letter(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    // UTF-8: seven bits in one byte, and else six in each byte after the first.
+    if c < 0x80 { b.push_byte(c.to_u8()) } else {
+        let more: u32 = if c < 0x800 { 1 } else if c < 0x10000 { 2 } else { 3 }
+        b.push_byte((((0xFF00 >> (more + 1)) & 0xFF) | (c >> (6 * more))).to_u8())
+        for k in 1..=more { b.push_byte((0x80 | ((c >> (6 * (more - k))) & 0x3F)).to_u8()) }
+    }
+    b.to_str() ?? ""
+}
+
+/// Does what one of the keys F1 to F4 asks for.
+priv fn Inspector.command(mut i: Inspector, b: sack.Button) -> bool {
+    match b {
+        .F1 => { i.open = !i.open }
+        .F2 => i.ask(.Hold)
+        .F3 => i.ask(.Step)
+        .F4 => i.ask(.Back)
+        _ => return false
+    }
+    true
+}
+
+/// Does what somebody asked for in the panel.
+pub fn Inspector.ask(mut i: Inspector, move a: Ask) {
+    i.board.said = ""
+    match move a {
+        .Hold => if i.board.held { i.board.held = false } else { i.stops = !i.stops }
+        .Step => {
+            i.steps += 1
+            i.board.held = true
+            i.stops = false
+        }
+        .Back => {
+            i.back = .Some(if i.shift { 1 } else { SECOND })
+            i.hold()
+            i.steps = 0
+        }
+        .Keep => { i.keep = true }
+        .Tab(n) => { i.board.tab = n }
+        .Pick(n) => if n < i.listed.len() {
+            i.choose(i.listed[n])
+            i.others = []
+            i.board.tab = 0
+        }
+        .Other(n) => if n < i.others.len() {
+            let next = i.others[n]
+            if i.picked is .Some(now) { i.others[n] = now } else { let _ = try i.others.remove(n) }
+            i.choose(next)
+        }
+        .Search(text) => { i.board.search = text }
+        .Clicks(on) => { i.board.clicks = on }
+        .Change(which) => {
+            i.board.change = .Some(which)
+            i.board.wrong = ""
+            i.board.draft = ""
+        }
+        .Draft(text) => { i.board.draft = text }
+        .Set => { i.set = true }
+        .Leave => { i.board.change = .None }
+    }
+}
+
+priv fn Inspector.hold(mut i: Inspector) {
+    i.board.held = true
+    i.stops = false
+}
+
+priv fn Inspector.choose(mut i: Inspector, e: sack.Id) {
+    i.picked = .Some(e)
+    i.seen = ""
+    i.changed = Map.new()
+    i.story = .None
+    i.ending = ""
+    i.board.change = .None
+}
+
+/// Takes the change that somebody made. It becomes a part of what the next frame brings, and the world stays as
+/// it is until then. Whether it can be made is tried on a copy of the world, so the panel promises nothing else.
+pub fn Inspector.take_change<G: sack.World + std.Clone + std.Storable>(mut i: Inspector, world: G) {
+    if !std.mem.take(mut i.set) { return }
+    let (.Some(which), .Some(e), .Some(t)) = (i.board.change, i.picked, i.board.thing.clone()) else { return }
+    let (p, r) = (which / ROWS, which % ROWS)
+    if p >= t.parts.len() || r >= t.parts[p].rows.len() { return }
+    let (part, row) = (t.parts[p].name.clone(), t.parts[p].rows[r].name.clone())
+    let value = i.board.draft.clone()
+    let what = if row.is_empty() { part } else { "$part.$row" }
+    let copy = world.clone()
+    i.board.wrong = sack.edit_fault(mut copy, sack.Edit { entity: e, what: what.clone(), value: value.clone() })
+    if !i.board.wrong.is_empty() { return }
+    i.late.edits.retain { x => x.entity != e || x.what != what }
+    i.late.edits.push(sack.Edit { entity: e, what: what.clone(), value: value.clone() })
+    i.board.said = "$what becomes $value in the next step. F3 makes one"
+    i.board.change = .None
+}
+
+/// The type of a component with its namespace, from the name in the dump.
+priv fn Inspector.path_of(i: Inspector, name: str) -> str {
+    for d in i.docs { if d.name == name { return d.path.clone() } }
+    name.clone()
+}
+
+/// A frame of the game ran: what its systems cost, and what was said for the first time. `stepped` is whether it had a
+/// step. On a screen that is faster than the game most frames have none, and `out.running` says whether that is the reason.
+pub fn Inspector.saw(mut i: Inspector, costs: Vec<sack.Cost>, out: sack.FrameOut, stepped: bool) {
+    // Somebody who stops the game wants to know who did what. A frame without a step has none of the systems of
+    // `fixed_update`, so the game stops at the end of one with a step.
+    i.waited = if stepped { 0 } else { i.waited + 1 }
+    let there = stepped || !out.running || i.waited >= PATIENCE
+    if i.steps > 0 && there { i.steps -= 1 }
+    if i.stops && there { i.hold() }
+    i.story = .None
+    if stepped || !out.running { i.ran.clear() }
+    i.ran_beside.clear()
+    for c in costs {
+        if !is_system(c.system) { continue }
+        if c.stage == .FixedUpdate { if !i.ran.contains(c.system) { i.ran.push(c.system.clone()) } } else if !i.ran_beside.contains(c.system) { i.ran_beside.push(c.system.clone()) }
+    }
+    for p in out.problems { i.problems.push(p.clone()) }
+}
+
+/// Whether a system ran in the frame that is shown. After going back only the story of that frame knows.
+priv fn Inspector.has_run(i: Inspector, system: str) -> bool { if i.story is .Some(s) { s.ran.contains(system) } else { i.ran.contains(system) || i.ran_beside.contains(system) } }
+
+/// Brings the board up to date with the game. `scene` is the picture that the player sees.
+pub fn Inspector.look<G: sack.Game + sack.World + std.Clone + std.Storable>(mut i: Inspector, world: G, cx: sack.Ctx, past: Past<G>, scene: sack.Scene) {
+    i.board.frame = past.frames()
+    if i.click is .Some(click) {
+        i.click = .None
+        let size = scene.camera.view
+        let at = math.Vec2.new(click.x * size.x / std.num.max(i.view.x, 1.0), click.y * size.y / std.num.max(i.view.y, 1.0))
+        let places: Vec<Place> = []
+        for e in sack.World.live(world) { if place_in(e, components(text_of(world, e))) is .Some(p) { places.push(p) } }
+        let found = whose(world, cx, scene, under(scene, i.sizes, at))
+        for e in near(scene, places, at) { if !found.contains(e) { found.push(e) } }
+        i.board.tab = 0
+        if found.is_empty() { i.board.said = "No entity is drawn there. The list of all things has every entity." } else {
+            // A second click on the same spot goes to the thing behind.
+            let next: u64 = 0
+            for n in 0..found.len() { if i.picked == .Some(found[n]) { next = (n + 1) % found.len() } }
+            i.choose(found[next])
+            i.others = found.filter { e => e != found[next] }
+        }
+    }
+    if !i.open { return }
+    if i.picked is .Some(e) && i.drawn_at != .Some((past.frames(), e)) {
+        i.drawn = drawn_for(world, cx, scene, e)
+        i.drawn_at = .Some((past.frames(), e))
+    }
+    i.board.thing = .None
+    if i.picked is .Some(e) { i.board.thing = .Some(i.thing(world, past, e)) }
+    i.board.others = i.others.map { e => i.name_of(world, e) }
+    // After going back some of them have not come up yet.
+    let now = cx.time.tick
+    i.board.problems = ["$p" for p in i.problems if p.tick <= now]
+    if i.board.tab == 1 { i.fill_list(world) }
+}
+
+/// `Rock 3v1`: the kind and the number.
+priv fn Inspector.name_of<G: sack.World>(i: Inspector, world: G, e: sack.Id) -> str { "${i.title(sack.components_of(world, e))} ${e.label()}" }
+
+priv fn Inspector.title(i: Inspector, names: Vec<str>) -> str {
+    let kind = kind_of(i.kinds, names)
+    if !kind.is_empty() { kind } else if names.is_empty() { "An empty entity" } else { "A thing with ${names[0]}" }
+}
+
+priv fn Inspector.fill_list<G: sack.World>(mut i: Inspector, world: G) {
+    let want = i.board.search.trim()
+    i.listed = []
+    i.board.list = []
+    let live = sack.World.live(world)
+    i.board.all = live.len()
+    for e in live {
+        let names = sack.components_of(world, e)
+        let text = "${i.title(names)} ${e.label()}"
+        if !want.is_empty() && !same_letters(text, want) && !names.any({ n => same_letters(n, want) }) { continue }
+        i.listed.push(e)
+        i.board.list.push(text)
+    }
+}
+
+/// Whether `text` has `part` in it, in small or capital letters.
+priv fn same_letters(text: str, part: str) -> bool { small(text).contains(small(part)) }
+
+priv fn small(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? ""
+}
+
+/// The chosen entity with everything that is known about it.
+priv fn Inspector.thing<G: sack.Game + sack.World + std.Clone + Storable>(mut i: Inspector, world: G, past: Past<G>, e: sack.Id) -> Thing {
+    let now = text_of(world, e)
+    let lives = !now.is_empty()
+    let frame = past.frames()
+    let died = now.is_empty() && !i.seen.is_empty() && i.ending.is_empty()
+    // Who changed what takes a run of the frame for each system, so it is known while the game stands still. How
+    // a thing ended is worth it at any time.
+    if (i.board.held || died) && i.story.is_none() { i.story = .Some(past.story(e)) }
+    let deeds: Vec<Deed> = if i.story is .Some(s) { s.deeds.clone() } else { [] }
+    if died {
+        let by = ""
+        for d in deeds { if d.now.is_empty() && !d.system.is_empty() { by = d.system.clone() } }
+        i.ending = "It is gone since frame $frame.${if by.is_empty() { "" } else { " `$by` did that." }} Go back to see it alive"
+    }
+    if !now.is_empty() {
+        if !i.seen.is_empty() { for d in changes(i.seen, now, "") { i.changed.insert("${d.component}.${d.field}", frame) } }
+        i.seen = now.clone()
+    }
+    let parts: Vec<Part> = []
+    let all = components(i.seen)
+    for c in all { parts.push(i.part_of(c, deeds, frame, !now.is_empty())) }
+    let notes: Vec<str> = []
+    if !i.ending.is_empty() { notes.push(i.ending.clone()) }
+    for d in deeds {
+        if d.field.is_empty() && !now.is_empty() {
+            notes.push("${d.component} ${if d.now.is_empty() { "went" } else { "came" }} in the last frame${if d.system.is_empty() { "" } else { ", by `${d.system}`" }}")
+        } else if d.system == YOU { notes.push("You changed ${if d.field.is_empty() { d.component.clone() } else { "${d.component}.${d.field}" }}") }
+            else if d.system.is_empty() && !d.field.is_empty() && !(i.ran.is_empty() && i.ran_beside.is_empty()) {
+                notes.push("${d.component}.${d.field} changed outside of every system. Look at what the hook does itself")
+            }
+    }
+    if i.story is .Some(s) && s.unknown { notes.push("This frame ran ${s.ran.len()} systems, which is too many to find out which one changed what") }
+    let label = e.label()
+    Thing {
+        title: i.title([c.name.clone() for c in all]), label: label.clone(), parts, notes
+        problems: [ "$p" for p in i.problems if is_about(p.line, label)]
+    }
+}
+
+priv fn Inspector.part_of(i: Inspector, c: Component, deeds: Vec<Deed>, frame: u64, alive: bool) -> Part {
+    let rows: Vec<Row> = []
+    for f in c.fields {
+        let was = ""
+        // The first change in the frame has the value from before it.
+        for d in deeds { if alive && was.is_empty() && d.component == c.name && d.field == f.name && d.was != f.value { was = shown(d.was) } }
+        let since = i.changed.lookup("${c.name}.${f.name}")
+        rows.push(Row { name: f.name.clone(), value: shown(f.value), was, open: alive && i.types.opens(i.path_of(c.name), f.name), fresh: since is .Some(n) && frame - std.num.min(n, frame) < MARKED })
+    }
+    let writers: Vec<Writer> = []
+    let readers: Vec<str> = []
+    for s in i.design.systems {
+        let writes = s.writes.contains(c.name) || s.writes.contains(i.design.world)
+        if writes && !writers.any({ w => w.system == s.name }) {
+            let did = if deeds.any({ d => d.system == s.path && d.component == c.name }) { Did.Changed }
+                else if !sack.MEASURES { Did.Unknown }
+                else if !i.has_run(s.path) { Did.Idle }
+                else if i.story is .Some(x) && !x.unknown { Did.Kept } else { Did.Ran }
+            writers.push(Writer { system: s.name.clone(), did })
+        }
+        if !writes && (s.reads.contains(c.name) || s.reads.contains(i.design.world)) && !readers.contains(s.name) { readers.push(s.name.clone()) }
+    }
+    let doc = ""
+    for d in i.docs { if d.name == c.name { doc = first_line(d.doc) } }
+    Part { name: c.name.clone(), doc, rows, writers, readers }
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+/// Builds the panel for this frame, and does what somebody asked for in it.
+pub fn Inspector.show(mut i: Inspector, view: math.Vec2, scale: f32, seconds: f32) {
+    let (b, open) = (i.board.clone(), i.open)
+    let events = std.mem.take(mut i.heard)
+    let asked = i.ui.frame<Ask>(gui.Screen { width: view.x, height: view.y, density: scale }, events, seconds) { mut v => if open { panel(b, mut v) } }
+    for a in move asked { i.ask(move a) }
+}
+
+/// The window that the host makes: the game's, with typed text for the search, and with a pointer to click with.
+priv fn Inspector.window(i: Inspector, want: sack.Window) -> sack.Window {
+    let out = want.clone()
+    if i.open {
+        out.cursor = .Shown
+        out.typing = i.ui.caret().is_some()
+    }
+    out
+}
+
+/// Puts a frame around the chosen thing in the picture.
+pub fn Inspector.mark(i: Inspector, mut scene: sack.Scene) {
+    let .Some(e) = i.picked else { return }
+    if !i.open || !i.ending.is_empty() { return }
+    let .Some((low, high)) = frame_of(scene, i.sizes, i.drawn, place_in(e, components(i.seen))) else { return }
+    let (middle, half) = (low.add(high).scale(0.5), high.sub(low).scale(0.5))
+    let bars: [(f32, f32, f32, f32); 4] = [(0.0, -half.y, half.x, 1.0), (0.0, half.y, half.x, 1.0), (-half.x, 0.0, 1.0, half.y), (half.x, 0.0, 1.0, half.y)]
+    for (x, y, w, h) in bars {
+        let c = scene.camera
+        let bar = sack.Shape2.rect(c.to_world(math.Vec2.new(middle.x + x, middle.y + y)), w * 2.0 / c.zoom, h * 2.0 / c.zoom)
+        scene.shape(bar, color: sack.Color.rgb(1.0, 0.8, 0.2), layer: std.i32.MAX)
+    }
+}
+
+/// A run that somebody looks into. `run_with` gives it one frame of the host after the other, and a test can do the same.
+pub struct Session<G> {
+    pub run: sack.Sim<G>
+    pub past: Past<G>
+    pub inspector: Inspector
+    /// The picture of the game, without the frame around the chosen thing.
+    pub scene: sack.Scene = sack.Scene.new()
+    /// What has to be written, with the paths. A `#` in one is for a number that no file there has yet.
+    pub files: Vec<(str, str)> = []
+    priv how: How
+    priv script: sack.Recording
+    /// Memory for the threads.
+    priv desks: Vec<G> = []
+    /// The files that a recording without its own got at each frame, for when that frame comes again.
+    priv answers: Vec<(u64, sack.File)> = []
+    /// What the host has to store after going back.
+    priv saves: Vec<sack.SaveEntry> = []
+}
+
+/// A run at its beginning, or where the recording begins that somebody wants to see.
+pub fn Session.new<G: sack.Game + sack.World + std.Clone + std.Storable>(how: How, boot: sack.Boot) -> Session<G> {
+    let script = how.replay.clone() ?? sack.Recording.of(boot.seed, [])
+    let from = if how.replay.is_some() { sack.Boot { seed: script.seed, saves: script.saves.clone() } } else { sack.Boot { seed: boot.seed, saves: boot.saves.clone() } }
+    let run: sack.Sim<G> = sack.headless(seed: from.seed, saves: from.saves.clone())
+    let s = Session {
+        past: Past.new(from, sack.world_shape(run.world)), inspector: Inspector.new(sack.design<G>(), sack.layout(run.world), sack.types_of(run.world))
+        run: move run, how: How { replay: .None, ..how.clone() }, script: move script
+    }
+    // Frames that only lead up to what the recording shows.
+    while s.script.own_files && s.past.frames() < s.script.skip && s.past.frames() + 1 < s.script.frames.len() {
+        let given = s.script.frames[s.past.frames()].clone()
+        s.past.note(s.run.world, s.run.cx, given)
+        let out = sack.advance(mut s.run.world, mut s.run.cx, given)
+        for p in out.problems { s.inspector.problems.push(p.clone()) }
+        s.run.cx.recycle(mut out.scene)
+    }
+    let _ = s.run.cx.take_costs()
+    s
+}
+
+/// One frame of the host: the game runs or stands still, and the panel is built. The answer is for the host.
+pub fn Session.frame<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(mut s: Session<G>, input: sack.FrameIn) -> sack.FrameOut needs { std.tasks.Tasks } {
+    let recorded = s.script.frames.len()
+    let was_scripted = s.inspector.scripted
+    s.inspector.scripted = s.past.frames() < recorded
+    // Whoever goes on after the recording has other keys down than were held in it.
+    if was_scripted && !s.inspector.scripted {
+        s.inspector.take_over(s.run.cx)
+        // The recording was to bring its files, and some may not have come when it ended.
+        if s.script.own_files { s.run.cx.ask_for_files_again() }
+    }
+    let given = s.inspector.sort(input)
+    let out = sack.FrameOut { scene: sack.Scene.new(), cues: [], samples: [], rumbles: [], saves: [], wants: [], snapshot: .None, running: false }
+    let ended = false
+    if std.mem.take(mut s.inspector.back) is .Some(n) { s.go_back(n) } else if s.inspector.runs() {
+        let frame = s.past.frames()
+        if s.inspector.scripted { given = from_script(s.script, frame, given, mut s.answers) }
+        s.past.note(s.run.world, s.run.cx, given)
+        let tick = s.run.cx.time.tick
+        out = sack.advance_together(mut s.run.world, mut s.run.cx, given, mut s.desks)
+        s.inspector.saw(s.run.cx.take_costs(), out, s.run.cx.time.tick != tick)
+        s.scene = out.scene.clone()
+        if s.inspector.scripted && s.script.own_files { out.wants = [] }
+        if s.inspector.scripted && frame + 1 == recorded {
+            s.inspector.hold()
+            s.inspector.board.said = "The recording ends here. Whoever lets the game go on plays from here"
+            ended = s.how.ends
+        }
+    }
+    for x in std.mem.take(mut s.saves) { if !out.saves.any({ y => y.key == x.key }) { out.saves.push(x.clone()) } }
+    out.last = input.closed || ended || s.run.cx.window.is_closing()
+    s.inspector.board.tick = s.run.cx.time.tick
+    s.inspector.look(s.run.world, s.run.cx, s.past, s.scene)
+    s.inspector.show(input.view, input.scale, input.elapsed_ns.to_f32() / 1000000000.0)
+    s.inspector.take_change(s.run.world)
+    if std.mem.take(mut s.inspector.keep) { s.files.push(("${s.how.folder}/looked-#.txt", s.past.recording())) }
+    if out.last && !s.how.record.is_empty() { s.files.push((s.how.record.clone(), s.past.recording())) }
+    out.scene = s.scene.clone()
+    s.inspector.mark(mut out.scene)
+    out
+}
+
+/// `sack.run_with` for a game that somebody looks into. `write` puts a text into a file, by its path. A `#` in the path is for
+/// a number that no file there has yet, and the answer is the path that was written.
+@inline
+pub fn run_with<G: sack.Game + sack.World + std.Clone + std.Portable + std.Shareable + std.Storable>(how: How, write: (str, str) -> str, each: (G) -> ()) needs { sack.Host, screen.Glass, std.tasks.Tasks } fails { sack.HostError } {
+    let boot = sack.Host.boot()?
+    let s: Session<G> = Session.new(how, boot)
+    loop {
+        let input = sack.Host.next_frame(s.inspector.window(s.run.cx.window))?
+        let out = s.frame(input)
+        if input.snapshot || out.last && boot.snapshot_last { out.snapshot = .Some(sack.dump(s.run.world, s.run.cx)) }
+        for (path, text) in std.mem.take(mut s.files) {
+            let written = write(path, text)
+            s.inspector.board.said = "The run up to here is in $written. `sack run --replay $written` plays it"
+        }
+        // How large things are is known from the pictures before.
+        s.inspector.sizes = screen.Glass.sizes(s.scene)
+        screen.show_over(s.inspector.ui)
+        each(s.run.world)
+        sack.Host.present(out, s.run.cx.audio)?
+        s.run.cx.recycle(mut out.scene)
+        if out.last { break }
+    }
+}
+
+/// The next frame of a recording: all that is in it, and what somebody changed with the inspector.
+priv fn from_script(script: sack.Recording, frame: u64, given: sack.FrameIn, mut answers: Vec<(u64, sack.File)>) -> sack.FrameIn {
+    let out = script.frames[frame].clone()
+    for e in given.edits { out.edits.push(e.clone()) }
+    if !script.own_files {
+        for f in given.files { answers.push((frame, f.clone())) }
+        // The host answers once, and a frame may come a second time.
+        for (at, f) in answers { if at == frame { out.files.push(f.clone()) } }
+    }
+    out.exact = given.exact
+    // Whoever closed the window then does not close it now.
+    out.closed = false
+    out.snapshot = false
+    out
+}
+
+/// Goes back by some steps, or as far as it can.
+priv fn Session.go_back<G: sack.Game + sack.World + std.Clone + std.Storable>(mut s: Session<G>, by: u64) {
+    let target = s.past.frame_before(s.run.cx.time.tick, by)
+    if target >= s.past.frames() {
+        s.inspector.board.said = "This is as far back as the inspector remembers"
+        return
+    }
+    let later = s.run.cx.save.clone()
+    let .Some(back) = s.past.go_back(target, mut s.run.world, mut s.run.cx) else { return }
+    s.scene = back.scene.clone()
+    s.saves = s.run.cx.save.instead_of(later)
+    // The host brings a file once, and the game may have to ask for it again. Some may still wait for the next frame.
+    let files = std.mem.take(mut s.inspector.late.files)
+    s.inspector.is_back(s.run.world, target)
+    s.inspector.late.files = move files
+    let recorded = s.script.frames.len()
+    if target < recorded {
+        // A recording has its own files, or `answers` has those that came while it ran. What came after its end is in neither.
+        if !s.script.own_files { for i in 0..back.forgotten.len() { if target + i >= recorded { for x in back.forgotten[i].files { s.inspector.late.files.push(x.clone()) } } } }
+        return
+    }
+    s.inspector.take_over(s.run.cx)
+    for f in back.forgotten { for x in f.files { s.inspector.late.files.push(x.clone()) } }
+}
+
+/// Forgets what was known about the frames that are gone.
+priv fn Inspector.is_back<G: sack.World>(mut i: Inspector, world: G, frame: u64) {
+    i.story = .None
+    i.ending = ""
+    i.seen = ""
+    i.changed = Map.new()
+    i.drawn_at = .None
+    // An entity that came later is not there yet, and its number may go to another one.
+    if i.picked is .Some(e) && !sack.World.live(world).contains(e) {
+        i.picked = .None
+        i.others = []
+    }
+    i.board.change = .None
+    i.late = sack.FrameIn {}
+    i.board.said = "Back in frame $frame. What came after it is gone, also from the recording"
+}
+
+/// Tells the game with its next frame what is true now: no key is held, how many gamepads there are, and how large the window
+/// is. It needs that after going back, and when a person goes on where a recording ended.
+priv fn Inspector.take_over(mut i: Inspector, cx: sack.Ctx) {
+    i.late.events = [.FocusLost, .FocusGained]
+    for _ in cx.input.pads..std.num.max(i.pads, cx.input.pads) { i.late.events.push(.PadAdded) }
+    for _ in i.pads..std.num.max(i.pads, cx.input.pads) { i.late.events.push(.PadRemoved) }
+    if i.size is .Some(size) && size != cx.window.size { i.late.resized = .Some(size) }
+}

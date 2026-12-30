@@ -7,9 +7,10 @@
 # and `blood test` at the repository root and in every sketch workspace. It runs
 # engine/refusals.sh, engine/net/refusals.sh and engine/render-refusals.sh, and `blood check` in every
 # fixture under sketches/refusals, where the compiler must refuse with the text in expect.txt. It runs the
-# programs of docs/guide.md, tools/core/pure.py, which proves that the example games depend on their
-# input only, tools/core/systems.py, which finds systems that no hook calls, and tools/core/starts.py,
-# which starts every game under examples/.
+# programs of docs/guide.md, and `sack check` on every package, which proves that the games depend on their
+# input only, finds systems that no hook calls, and engine functions that read a clock. tools/core/prove.py
+# checks that it finds what it should, and that `sack profile` measures right and changes nothing.
+# tools/core/starts.py starts every game under examples/.
 # It checks that the compiled shaders of every package were made from the shaders beside them.
 # It also checks that every sketch workspace pins the same compiler as the root.
 # -h prints this text. With --write it rewrites the quoted code and the API listings from the sources.
@@ -214,15 +215,17 @@ finish shaders
 start guide python3 docs/guide.py
 finish guide
 
-# The purity check reads what the tests above have compiled. Each `--prove` works in a workspace of its own.
-start pure python3 tools/core/pure.py
-start pure-proof python3 tools/core/pure.py --prove
+# `sack check` reads what the tests above have compiled, and proves itself in workspaces of its own.
+start sack blood build sack_tool.main --dev -o "$jobs/sack.exe"
+finish sack
+packages=$(for p in engine/* examples/*; do if [ -f "$p/package.blood" ]; then echo "$p"; fi; done)
+# shellcheck disable=SC2086  # One word for each folder.
+start sack-check "$jobs/sack.exe" check --quick $packages
+start sack-proof python3 tools/core/prove.py "$jobs/sack.exe"
 start starts-proof python3 tools/core/starts.py --prove
-finish pure pure-proof starts-proof
-start systems python3 tools/core/systems.py
-start systems-proof python3 tools/core/systems.py --prove
+finish sack-check sack-proof starts-proof
 start starts python3 tools/core/starts.py
-finish systems systems-proof starts
+finish starts
 
 if [ "$status" -eq 0 ]; then
 	echo "verify: ok"

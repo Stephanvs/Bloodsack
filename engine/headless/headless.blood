@@ -1,0 +1,236 @@
+namespace headless
+
+/// What a `main` needs for `headless.play`: files, the console, its arguments and threads.
+pub bundle Computer = { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads }
+
+/// How to play.
+pub struct How {
+    /// Ends the run after this many frames. Each is one fixed step.
+    pub frames: u64 = 600
+    pub seed: u64 = 1
+    /// Plays with somebody who tries every button. Without it nobody touches anything.
+    pub random: bool = false
+    /// Runs the recording in this file, to its end.
+    pub replay: str = ""
+    /// Writes the state at the end here, as JSON.
+    pub dump: str = ""
+    /// Writes what each system cost here, for `profile.parse`. The build has to measure: see `sack.MEASURES`.
+    pub profile: str = ""
+    /// The asset folder, seen from the working folder.
+    pub assets: str = "assets"
+    /// Prints what every system reads and writes, and plays nothing.
+    pub design: bool = false
+    /// Plays, and then prints what `sack run --inspect` cannot change in this world: the component, a tab and the reason.
+    pub edits: bool = false
+}
+
+/// What kept a run from starting or from ending well.
+@derive(Eq, Show)
+pub struct Error { pub what: str, pub why: str }
+
+priv struct Session {
+    how: How
+    script: Option<sack.Recording>
+    visitor: sack.Visitor
+    frame: u64 = 0
+    /// Whether the last frame stood still, because the game is paused or looks away.
+    paused: bool = false
+    /// Files for the next frame.
+    files: Vec<sack.File> = []
+    /// When the game got its last frame.
+    given_ns: u64 = 0
+    costs: profile.Profile = profile.Profile.new()
+}
+
+/// Runs a game and gives the program's exit code: 0 when it ended well, 1 when it could not run, 2 when the
+/// arguments are wrong. `name` is how the program calls itself.
+pub fn play<G: sack.Game + sack.World + std.Portable + std.Shareable + std.Storable>(name: str) -> u8 needs { Computer } {
+    match try read_arguments(std.os.args()) {
+        .Err(e) => stopped(name, "could not ${e.what}: ${e.why}", 2)
+        .Ok(how) => {
+            if how is .Some(h) && h.design {
+                std.sys.Stdio.write_out(sack.design<G>().table()) catch { _ => {} }
+                return 0
+            }
+            if how is .Some(h) && h.edits {
+                show_edits<G>(h)
+                return 0
+            }
+            let .Some(asked) = how else {
+                std.sys.Stdio.write_out("$name [switches]\n\n$SWITCHES") catch { _ => {} }
+                return 0
+            }
+            try {
+                provide { NoWindow(asked), std.tasks.PoolTasks } { sack.run<G>()? }
+                0
+            } catch {
+                Error { what, why } => stopped(name, "could not $what: $why", 1)
+                sack.HostError { why } => stopped(name, why, 1)
+            }
+        }
+    }
+}
+
+/// Plays by itself, so that there is something in the world. Then it tries every field of every component on it.
+priv fn show_edits<G: sack.Game + sack.World + std.Storable>(how: How) needs { std.sys.Fs, std.sys.Stdio } {
+    let t: sack.Sim<G> = sack.headless(seed: how.seed)
+    let visitor = sack.Visitor.seeded(how.seed)
+    let files: Vec<sack.File> = []
+    let paused = false
+    for _ in 0..how.frames {
+        let events: Vec<sack.InputEvent> = if how.random { visitor.input(paused) } else { [] }
+        let out = sack.advance(mut t.world, mut t.cx, sack.FrameIn { events, files: std.mem.take(mut files), exact: true })
+        paused = !out.running
+        for want in out.wants { files.push(read_inside(how.assets, want)) }
+    }
+    for n in sack.edit_notes(mut t.world) { std.sys.Stdio.write_out("${n.component}\t${n.text}\n") catch { _ => {} } }
+}
+
+priv fn stopped(name: str, why: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: $why")
+    code
+}
+
+const SWITCHES: str = "  --frames N        end after N frames (600)
+  --seed N          the seed of the game's chance, and of the random player
+  --random          play with somebody who tries every button
+  --replay FILE     run a recording to its end
+  --dump FILE       write the state at the end as JSON
+  --profile FILE    write what each system cost. Only a build from `sack profile` can do that
+  --assets DIR      the asset folder (assets)
+  --design          print what every system reads and writes, and play nothing
+  --edits           play, and print what `sack run --inspect` cannot change, and why
+  --help            print this
+"
+
+/// The switches, or nothing when they ask for help.
+pub fn read_arguments(args: Vec<str>) -> Option<How> fails { Error } {
+    let how = How {}
+    let what = "read the arguments"
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--help" || name == "-h" { return .None }
+        match name {
+            "--random" => { how.random = true; continue }
+            "--design" => { how.design = true; continue }
+            "--edits" => { how.edits = true; continue }
+            _ => {}
+        }
+        if !(name is "--frames" | "--seed" | "--replay" | "--dump" | "--profile" | "--assets") {
+            fail Error { what, why: "there is no switch `$name`. `--help` lists them" }
+        }
+        if i >= args.len() || args[i].starts_with("--") { fail Error { what, why: "`$name` needs a value after it" } }
+        let value = args[i].clone()
+        i += 1
+        match name {
+            "--replay" => { how.replay = value }
+            "--dump" => { how.dump = value }
+            "--profile" => { how.profile = value }
+            "--assets" => { how.assets = value }
+            _ => {
+                let n = std.num.parse_u64(value) ?? { fail Error { what, why: "`$name $value` needs a whole number" } }
+                if name == "--seed" { how.seed = n } else { how.frames = n }
+            }
+        }
+    }
+    if how.frames == 0 { fail Error { what, why: "`--frames 0` would play nothing. Write how many frames to run" } }
+    .Some(how)
+}
+
+/// The host: no window, no sound, one fixed step for each frame.
+pub layer NoWindow(how: How): sack.Host needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let held: std.sync.Shared<std.sync.Mutex<Session>> = open(how)?;
+    defer close(move held);
+
+    fn boot() -> sack.Boot fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let last = s.how.dump != ""
+            if s.script is .Some(r) { sack.Boot { seed: r.seed, saves: r.saves.clone(), snapshot_last: last } } else { sack.Boot { seed: s.how.seed, snapshot_last: last } }
+        }
+    }
+
+    fn next_frame(_window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut s => next_frame_of(mut s) }
+    }
+
+    fn present(out: sack.FrameOut, _audio: sack.Audio) fails { sack.HostError } {
+        let done = std.sync.Shared.with_mutex(held) { mut s => try take_frame(mut s, out) }
+        if done is .Err(e) { fail sack.HostError { why: "could not ${e.what}: ${e.why}" } }
+    }
+
+    fn log(line: str) { std.sys.Stdio.eprintln(line) }
+}
+
+priv fn open(how: How) -> std.sync.Shared<std.sync.Mutex<Session>> needs { std.sys.Fs } fails { Error } {
+    if how.profile != "" && !sack.MEASURES { fail Error { what: "profile the game", why: "this build does not measure. `sack profile` makes one that does" } }
+    let script: Option<sack.Recording> = if how.replay == "" { .None } else { .Some(read_recording(how.replay, how.assets)?) }
+    if script is .Some(r) && r.frames.is_empty() { fail Error { what: "replay ${how.replay}", why: "it has no frame. Add a line such as `step 60`" } }
+    std.sync.Shared.new_mutex(Session { how: how.clone(), script, visitor: sack.Visitor.seeded(how.seed) })
+}
+
+priv fn close(move held: std.sync.Shared<std.sync.Mutex<Session>>) { std.sync.Shared.release_mutex_with(move held) { move _ => {} } }
+
+priv fn next_frame_of(mut s: Session) -> sack.FrameIn {
+    let files = std.mem.take(mut s.files)
+    let input = if s.script is .Some(r) {
+        let f = r.frames[s.frame].clone()
+        if !r.own_files { f.files = files }
+        f.closed = s.frame + 1 == r.frames.len()
+        f
+    } else {
+        let events: Vec<sack.InputEvent> = if s.how.random { s.visitor.input(s.paused) } else { [] }
+        sack.FrameIn { events, files, closed: s.frame + 1 == s.how.frames }
+    }
+    input.exact = true
+    s.frame += 1
+    s.given_ns = std.perf.now_ns()
+    input
+}
+
+priv fn take_frame(mut s: Session, out: sack.FrameOut) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let took = std.perf.now_ns() - s.given_ns
+    if sack.MEASURES { s.costs.add(out.costs, took) }
+    s.paused = !out.running
+    for p in out.problems { std.sys.Stdio.eprintln("$p") }
+    for want in out.wants { s.files.push(read_inside(s.how.assets, want)) }
+    if !out.last { return }
+    if s.how.dump != "" { write(s.how.dump, "${out.snapshot ?? "{}"}\n")? }
+    if s.how.profile != "" { write(s.how.profile, s.costs.text())? }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    std.sys.write_text(path, text) catch { e => fail Error { what: "write $path", why: "${e.kind}. Check that the folder exists and that you may write in it" } }
+}
+
+/// Reads a recording and the files it needs.
+priv fn read_recording(path: str, assets: str) -> sack.Recording needs { std.sys.Fs } fails { Error } {
+    let what = "replay $path"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Error { what, why: "$kind. Record a run with `sack run --record $path` first" }
+        std.Malformed { .. } => fail Error { what, why: "it is not text. A recording starts with `sack recording 1`" }
+    }
+    let r = sack.Recording.parse(text) catch { e => fail Error { what, why: "line ${e.line}: ${e.why}" } }
+    let files: Map<str, Vec<u8>> = Map.new()
+    for want in r.files_needed() {
+        let got = read_inside(assets, want)
+        if got.ok() { files.insert(want.path.clone(), got.bytes) }
+    }
+    r.frames = r.frames_with(files) catch { e => fail Error { what, why: "line ${e.line}: ${e.why}" } }
+    r
+}
+
+/// Reads a file of the folder `root`: the baked form when there is one, else the file itself. A path or a link
+/// that leads out of the folder is refused.
+pub fn read_inside(root: str, want: sack.FileWant) -> sack.File needs { std.sys.Fs } {
+    let folder = std.sys.Fs.resolve(root) ?? ""
+    for path in [want.baked.clone(), want.path.clone()] {
+        if path.is_empty() || sack.path_fault(path) is .Some(_) { continue }
+        let real = std.sys.Fs.resolve("$folder/$path") ?? ""
+        if folder.is_empty() || !real.replace("\\", "/").starts_with("${folder.replace("\\", "/")}/") { continue }
+        if (try std.sys.Fs.read(real)) is .Ok(bytes) { return sack.File { path: want.path.clone(), baked: want.baked.clone(), bytes: bytes.clone() } }
+    }
+    let why = sack.path_fault(want.path) ?? "there is no `${want.path}` in the asset folder `$root`. Put the file there, or correct the path"
+    sack.File { path: want.path.clone(), baked: want.baked.clone(), why }
+}

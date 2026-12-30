@@ -49,6 +49,9 @@ This repository is one Blood workspace that also holds the documentation and the
 | `engine/vfx/` | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
 | `engine/scenery/` | Draws what a game has besides models and sprites in the same frame. For now that is its effects from `engine/fx`. Namespace `scenery` |
 | `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
+| `engine/profile/` | Adds up what each system costs in time and memory, for `sack profile` and `sack run --profile`. Namespace `profile` |
+| `engine/headless/` | Plays a game without a window, on any system, with random input or a recording. Namespace `headless` |
+| `engine/inspect/` | Looks into a running game, for `sack run --inspect`: a thing with its values and the systems that change it, stop, step and going back. [`inspect.png`](docs/pictures/inspect.png) shows it. Namespace `inspect` |
 | `engine/gui/` | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
 | `engine/screen/` | Draws the menus of `gui` over the game, with one layer in `main` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
@@ -57,6 +60,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
 | `examples/moving/` | A module for things that move. A module is a library package that owns its component storage |
 | `examples/harm/` | A second module, for health and damage |
+| `examples/edit_check/` | Every component of the engine, each field changed once as `sack run --inspect` does it |
 | `examples/rocks/` | A small game composed of those two modules, with its tests |
 | `examples/rounds/` | The same modules in a game with a menu, rounds and a result. It shows game states and events |
 | `examples/anim_check/`, `examples/anim_check_cli/` | A headless character and a sprite that exercise `engine/anim`. `anim_check.cli.main` prints the quality measures |
@@ -86,8 +90,8 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/gui_check/` | A main menu, settings, an inventory and a score display. [`pictures/screens.png`](examples/gui_check/pictures/screens.png) shows them in each theme |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
-| `tools/sack/` | The command line: makes, runs, tests and packs a game |
-| `tools/core/` | Checks for people who work on the engine's core: that games depend on their input only, that a hook calls every system, that the tests notice a broken engine, and how many cycles a step takes |
+| `tools/sack/` | The command line: makes, runs, checks and packs a game |
+| `tools/core/` | Checks for people who work on the engine's core: that `sack check` finds what it should, that every example starts, that the tests notice a broken engine, and how many cycles a step takes |
 | `docs/guide.md` | How to write a game, in ten short programs. Start here |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |

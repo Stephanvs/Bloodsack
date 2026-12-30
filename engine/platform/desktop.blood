@@ -68,8 +68,13 @@ pub struct DesktopOptions {
     /// Plays without a sound device that anyone hears.
     pub silent: bool = false
     pub script: Vec<Scripted> = []
+    /// Does what happens in this recording as if the player did it, in the same frames. `play` puts it into `script`.
+    pub hand: str = ""
     /// Runs the recording in this file instead of listening to the player, then ends.
     pub replay: str = ""
+    /// Hands the recording of `replay` over with `Played.recording`, and goes on reporting what the player does. For a
+    /// tool that plays the recording itself, such as `sack run --inspect`, where somebody works the panel meanwhile.
+    pub apart: bool = false
     /// Writes everything that happens to this file, for `replay` and `sack.replay`.
     pub record: str = ""
     /// Lets the player keep the last seconds of the run. The whole run is then in memory, which takes 5
@@ -88,6 +93,9 @@ pub struct DesktopOptions {
     pub problems: bool = false
     /// Prints how even the frames and the sound were when the run ends.
     pub report: bool = false
+    /// Shows what the systems cost over the picture, and writes the numbers of the whole run to this file, for
+    /// `profile.parse`. F8 hides them. The build has to measure, and `sack run --profile` makes one that does.
+    pub profile: str = ""
     /// With `debug` on, the first thing the validation layer reports ends the run.
     pub gpu: GpuOptions = GpuOptions {}
     pub after_loss: AfterLoss = AfterLoss {}
@@ -160,6 +168,9 @@ priv linear struct Session {
     /// How long the game and the drawing took in each measured frame, without waiting.
     works: Vec<u64>
     times: Vec<u64>
+    /// What the systems cost, while `how.profile` is set.
+    costs: profile.Profile
+    costs_shown: bool
     frame: u64
     /// The first frame that this graphics card shows. It waits for its images.
     first: u64
@@ -174,8 +185,11 @@ priv linear struct Session {
     packed: bool
 }
 
+/// The recording that a run was asked to replay, for a tool that plays it itself: see `DesktopOptions.apart`.
+pub service Played { fn recording() -> Option<sack.Recording>; }
+
 /// The desktop host. Give it the pictures and sounds a game makes in code, or none.
-pub layer Desktop(how: DesktopOptions): sack.Host needs { Plain, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Error } {
+pub layer Desktop(how: DesktopOptions): sack.Host, Played needs { Plain, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Error } {
     let held: std.sync.Shared<std.sync.Mutex<Session>> = open_session(how)?;
     defer close_session(move held);
 
@@ -197,6 +211,8 @@ pub layer Desktop(how: DesktopOptions): sack.Host needs { Plain, std.sys.Fs, std
     }
 
     fn log(line: str) { std.sys.Stdio.eprintln(line) }
+
+    fn recording() -> Option<sack.Recording> { std.sync.Shared.with_mutex(held) { mut s => if s.how.apart { s.script.clone() } else { .None } } }
 }
 
 /// Whether the run must repeat exactly, so nothing may depend on how fast the computer is.
@@ -250,7 +266,7 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
         surface, canvas, renderer: move renderer, devices: Devices.new()
         images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], voices: [], feeder, files: [], pads: [], saves, saves_path
         script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
-        pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], frame: 0, first: 1, losses: [], shown: true, told: [], said
+        pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], costs: profile.Profile.new(), costs_shown: true, frame: 0, first: 1, losses: [], shown: true, told: [], said
         packed: std.sys.Fs.exists("${p.home()}SDL3-LICENSE.txt") ?? false
     })
 }
@@ -314,7 +330,7 @@ priv fn next_frame_of(mut s: Session, want: sack.Window) -> sack.FrameIn needs {
 /// Makes the window what the game wants, waits for the next frame and reports what happened since the
 /// last one.
 priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, std.sys.Fs } fails { Error, gpu.Error } {
-    s.unseen = s.script is .Some(r) && s.frame < r.skip
+    s.unseen = !s.how.apart && s.script is .Some(r) && s.frame < r.skip
     follow(mut s, want)
     let seen = s.platform.pump(mut s.devices)
     for id in seen.pads_added { s.pads.push(id) }
@@ -337,7 +353,7 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
     for x in s.how.script { if x.frame == s.frame { out.events.push(x.event) } }
     unpack(mut s)?
     out.files = std.mem.take(mut s.files)
-    if s.script is .Some(r) {
+    if s.script is .Some(r) && !s.how.apart {
         // The recording decides everything but the player's wish to stop.
         let quit = seen.closed || s.frame + 1 >= r.frames.len()
         let answers = std.mem.take(mut out.files)
@@ -359,6 +375,7 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
         }
     }
     if !s.kept.is_empty() { keep_frame(mut s, out) }
+    if s.how.profile != "" && out.events.contains(.Down(.F8)) { s.costs_shown = !s.costs_shown }
     s.given_ns = s.platform.now_ns()
     out
 }
@@ -481,16 +498,21 @@ priv fn show_frame(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs 
 /// Draws the picture, plays the sound, shakes the pads and hands the reader its errands.
 priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Plain, std.sys.Fs, std.sys.Stdio } fails { Error, gpu.Error } {
     if s.how.problems || !s.packed { for p in out.problems { std.sys.Stdio.eprintln("$p") } }
-    if !(s.script is .Some(r) && r.own_files) { for want in out.wants { send_errand(mut s.reader, .Bytes(want.clone())) } }
+    if s.how.apart || !(s.script is .Some(r) && r.own_files) { for want in out.wants { send_errand(mut s.reader, .Bytes(want.clone())) } }
     if s.unseen && !out.last {
         say_all(mut s)
         return
     }
+    if s.how.profile != "" { s.costs.add(out.costs, s.platform.now_ns() - s.given_ns) }
     sound(mut s, out, audio)
     for r in out.rumbles { for id in s.pads { let _ = s.platform.rumble(id, r.low, r.high, (std.num.clamp(r.seconds, 0.0, 10.0) * 1000.0).to_u32()) } }
     if !out.saves.is_empty() { keep_saves(mut s, out.saves) }
 
-    let drawn = try draw_picture(mut s, out.scene)
+    let drawn = if s.how.profile != "" && s.costs_shown {
+        let scene = out.scene.clone()
+        s.costs.show(mut scene)
+        try draw_picture(mut s, scene)
+    } else { try draw_picture(mut s, out.scene) }
     if drawn is .Err(e) {
         if !s.gpu.lost() { fail e.clone() }
         // After the last frame nobody needs another card.
@@ -536,6 +558,7 @@ priv fn say_all(mut s: Session) needs { std.sys.Stdio } { for line in move std.m
 /// What a run leaves behind: the state, the report and the last picture, which only a card that still answers has.
 priv fn finish(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, std.sys.Stdio } fails { Error, gpu.Error } {
     if s.how.dump != "" { write_file(s.how.dump, std.bytes.of_str("${out.snapshot ?? "{}"}\n"))? }
+    if s.how.profile != "" { write_file(s.how.profile, std.bytes.of_str(s.costs.text()))? }
     if s.how.report {
         let line = report_line(pace_of(s.times, s.works, s.picture_ns), s.feeder.report(), if s.speaker is .Some(open) { open.driver() } else if s.pretend is .Some(_) { "pretend" } else { "none" })
         std.sys.Stdio.write_out(line) catch { _ => {} }

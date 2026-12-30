@@ -1,0 +1,281 @@
+/// Somebody looks into a small game. The host plays what is written down here, and nobody draws.
+///
+/// `python3 tools/core/prove.py` runs these tests once more in a build that measures.
+namespace inspect.meadow
+
+/// How much it can take.
+@derive(Copy, sack.Component)
+pub struct Health { pub left: u64 = 3 }
+
+@derive(sack.Entity)
+pub struct Sheep { pub transform: sack.Transform2, pub velocity: sack.Velocity2 = sack.Velocity2 {}, pub health: Health = Health {} }
+
+@derive(sack.World)
+pub struct Meadow {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub health: sack.Store<Health> = sack.Store.new()
+    pub new_sheep: sack.Spawns<Sheep> = sack.Spawns.new()
+    pub taps: u64 = 0
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Meadow, mut cx: sack.Ctx) }
+
+/// The arrow keys move everything.
+@derive(System)
+fn herd(mut velocity: sack.Store<sack.Velocity2>, input: sack.Input) {
+    sack.each(mut velocity) { _, mut v => v.linear = math.Vec2.new(if input.held(.D) { 60.0 } else { 0.0 }, 0.0) }
+}
+
+/// Every tap of the mouse hurts all of them.
+@derive(System)
+fn hurt(mut health: sack.Store<Health>, mut kills: sack.Kills, mut taps: u64, input: sack.Input) {
+    if !input.pressed(.MouseLeft) { return }
+    taps += 1
+    sack.each(mut health) { e, mut h => { h.left -= std.num.min(h.left, 1); if h.left == 0 { kills.add(e) } } }
+}
+
+@derive(System)
+fn paint(mut scene: sack.Scene, transform: sack.Store<sack.Transform2>) { sack.read(transform) { _, t => scene.shape(sack.Shape2.rect(t.pos, 30.0, 30.0)) } }
+
+impl sack.Game for Meadow {
+    fn start(mut cx: sack.Ctx) -> Meadow {
+        let w = Meadow {}
+        for x in [-200.0f32, 0.0] { w.new_sheep.add(Sheep { transform: sack.Transform2.at(math.Vec2.new(x, 0.0)) }) }
+        w
+    }
+    fn fixed_update(mut w: Meadow, mut cx: sack.Ctx) {
+        System_for_herd(mut w, mut cx)
+        sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+        System_for_hurt(mut w, mut cx)
+    }
+    fn draw(w: Meadow, mut cx: sack.Ctx) { System_for_paint(w, mut cx) }
+}
+
+/// What the player does, frame by frame, and what the host was given to show.
+struct Night {
+    frames: Vec<Vec<sack.InputEvent>>
+    at: u64 = 0
+    /// How many frames ran, and the state in the end.
+    running: u64 = 0
+    end: str = ""
+    files: Map<str, str> = Map.new()
+    /// The marks around the chosen thing in the last picture.
+    marks: u64 = 0
+}
+
+/// What the panel said in every frame, for the tests to read.
+service Watch {
+    fn take() -> Night;
+    fn panel() -> str;
+}
+
+priv fn open_night(frames: Vec<Vec<sack.InputEvent>>) -> std.sync.Shared<std.sync.Mutex<Night>> { std.sync.Shared.new_mutex(Night { frames: frames.clone() }) }
+priv fn open_glass() -> std.sync.Shared<std.sync.Mutex<str>> { std.sync.Shared.new_mutex("") }
+priv fn close_night(move n: std.sync.Shared<std.sync.Mutex<Night>>) { std.sync.Shared.release_mutex(move n) }
+priv fn close_glass(move g: std.sync.Shared<std.sync.Mutex<str>>) { std.sync.Shared.release_mutex(move g) }
+
+layer Script(frames: Vec<Vec<sack.InputEvent>>): sack.Host, screen.Glass, Watch {
+    let held: std.sync.Shared<std.sync.Mutex<Night>> = open_night(frames);
+    let glass: std.sync.Shared<std.sync.Mutex<str>> = open_glass();
+    defer close_night(move held);
+    defer close_glass(move glass);
+
+    fn boot() -> sack.Boot fails { sack.HostError } { sack.Boot { snapshot_last: true } }
+    fn next_frame(_w: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut n =>
+            let events = n.frames[n.at].clone()
+            n.at += 1
+            sack.FrameIn { events, closed: n.at == n.frames.len() }
+        }
+    }
+    fn present(out: sack.FrameOut, _a: sack.Audio) fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut n =>
+            if out.running { n.running += 1 }
+            n.marks = 0
+            for d in out.scene.draws2 { if d.layer == std.i32.MAX { n.marks += 1 } }
+            if out.snapshot is .Some(text) { n.end = text.clone() }
+        }
+    }
+    fn log(_line: str) {}
+    fn sizes(_scene: sack.Scene) -> screen.Sizes { screen.Sizes {} }
+    fn lay(ui: gui.Ui) { std.sync.Shared.with_mutex(glass) { mut g => { g = ui.outline() } } }
+    fn take() -> Night { std.sync.Shared.with_mutex(held) { mut n => n.clone() } }
+    fn panel() -> str { std.sync.Shared.with_mutex(glass) { mut g => g.clone() } }
+}
+
+/// Plays these frames under the inspector, and answers with the end and the last panel.
+priv fn watch(frames: Vec<Vec<sack.InputEvent>>) -> (Night, str) needs { std.tasks.Tasks } fails { sack.HostError } {
+    let files: Map<str, str> = Map.new()
+    provide { Script(frames) } {
+        inspect.run_with<Meadow>(inspect.How { record: "run.txt" }, { path, text => { files.insert(path.clone(), text.clone()); path.clone() } }) { _ => {} }?
+        let n = Watch.take()
+        n.files = files.clone()
+        (n, Watch.panel())
+    }
+}
+
+priv fn idle(n: u64) -> Vec<Vec<sack.InputEvent>> { [[] for _ in 0..n] }
+
+priv fn then(mut all: Vec<Vec<sack.InputEvent>>, events: Vec<sack.InputEvent>, quiet: u64) {
+    all.push(events.clone())
+    for _ in 0..quiet { all.push([]) }
+}
+
+/// The middle of the picture, where the second sheep stands.
+const MIDDLE: math.Vec2 = math.Vec2 { x: 640.0, y: 360.0 }
+
+test "a click shows the thing with its values and the systems that reach it, and the game does not get the click" {
+    let f = idle(3)
+    then(mut f, [.Pointer(MIDDLE), .Down(.MouseLeft)], 1)
+    then(mut f, [.Up(.MouseLeft)], 2)
+    let (n, panel) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    for part in ["Sheep", "1v1", "Transform2", "[0.0, 0.0]", "Health", "How much it can take.", "read by paint"] { assert panel.contains(part) }
+    assert n.end.contains("\"taps\":0") && n.end.contains("\"left\":3") && n.marks == 4
+}
+
+test "with the clicks given to the game, a click hurts, and nothing is chosen" {
+    let f = idle(2)
+    then(mut f, [.Down(.F1)], 1)
+    then(mut f, [.Pointer(MIDDLE), .Down(.MouseLeft)], 1)
+    then(mut f, [.Up(.MouseLeft)], 2)
+    let (n, panel) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    assert n.end.contains("\"taps\":1") && n.end.contains("\"left\":2") && n.marks == 0 && !panel.contains("Stop")
+}
+
+test "a game that stands still does nothing, a step is one step, and a key that was let go meanwhile is not stuck" {
+    let f = idle(2)
+    then(mut f, [.Down(.D)], 9)
+    then(mut f, [.Down(.F2), .Up(.F2)], 5)
+    then(mut f, [.Up(.D)], 5)
+    then(mut f, [.Down(.F3), .Up(.F3)], 5)
+    let (n, _) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    // 2 frames, 10 with the key, the one in which somebody stops the game, and one step in which the key is up.
+    assert n.running == 14 && n.end.starts_with("{\"tick\":14,") && n.end.contains("\"pos\":[11.0,0.0]") && n.end.contains("\"linear\":[0.0,0.0]")
+    then(mut f, [.Down(.F2)], 3)
+    let (later, _) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    assert later.running == 18
+}
+
+test "going back takes the run back, and the recording is the run that is left" {
+    let f = idle(5)
+    then(mut f, [.Down(.D)], 99)
+    // A second back, and then on for ten frames, without the key.
+    then(mut f, [.Down(.F4), .Up(.F4)], 3)
+    then(mut f, [.Down(.F2), .Up(.F2)], 9)
+    let (n, _) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    assert n.end.starts_with("{\"tick\":55,") && n.end.contains("\"pos\":[40.0,0.0]")
+    let text = n.files.lookup("run.txt") ?? ""
+    let again: sack.Sim<Meadow> = sack.replay(sack.Recording.parse(text)?)?
+    assert again.dump() == n.end
+}
+
+test "a thing that dies says so, and who did it" {
+    let f = idle(2)
+    then(mut f, [.Pointer(MIDDLE), .Down(.MouseLeft)], 0)
+    then(mut f, [.Up(.MouseLeft)], 1)
+    // From here on the clicks are the game's.
+    then(mut f, [.Down(.F1)], 1)
+    for _ in 0..3 {
+        then(mut f, [.Down(.MouseLeft)], 1)
+        then(mut f, [.Up(.MouseLeft)], 1)
+    }
+    f.push([.Down(.F1)])
+    let (n, panel) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    assert n.end.contains("\"taps\":3") && n.end.contains("\"entities\":[]") && n.marks == 0
+    assert panel.contains("It is gone since frame")
+}
+
+test "standing still, the panel says who changed what, who left it alone and who did not run" {
+    let f = idle(2)
+    then(mut f, [.Pointer(MIDDLE), .Down(.MouseLeft)], 0)
+    then(mut f, [.Up(.MouseLeft), .Down(.D)], 3)
+    then(mut f, [.Down(.F2)], 2)
+    let (_, panel) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    if !sack.MEASURES { return }
+    assert panel.contains("changed by motion") && panel.contains("was [")
+    assert panel.contains("ran and left it alone: hurt") && panel.contains("ran and left it alone: herd")
+}
+
+test "the panel has no fault of its own, and typed letters arrive whole" {
+    let ui = gui.Ui.new()
+    ui.theme = inspect.look()
+    let parts: Vec<inspect.Part> = [inspect.Part {
+        name: "Health", rows: [inspect.Row { name: "left", value: "2", was: "3", fresh: true }], readers: ["paint"]
+        writers: [inspect.Writer { system: "hurt", did: .Changed }, inspect.Writer { system: "heal", did: .Idle }]
+    }]
+    let b = inspect.Board { held: true, thing: .Some(inspect.Thing { title: "Sheep", label: "1v1", parts }), others: ["Sheep 2v1"] }
+    for tab in 0..3u64 {
+        b.tab = tab
+        let _ = ui.frame<inspect.Ask>(gui.Screen {}, [], 0.1) { mut v => inspect.panel(b, mut v) }
+        if tab == 0 { assert ui.outline().contains("changed by hurt") && ui.outline().contains("did not run: heal") }
+    }
+    assert ui.problems() == []
+    assert inspect.letter(97) == "a" && inspect.letter(246) == "ö" && inspect.letter(8364) == "€" && inspect.letter(128017) == "🐑"
+}
+
+/// One frame of `run_with`, without a host.
+priv fn one_frame(mut i: inspect.Inspector, mut t: sack.Sim<Meadow>, mut past: inspect.Past<Meadow>, mut scene: sack.Scene, events: Vec<sack.InputEvent>) {
+    let given = i.sort(sack.FrameIn { events: events.clone() })
+    if i.runs() {
+        past.note(t.world, t.cx, given)
+        let tick = t.cx.time.tick
+        let out = sack.advance(mut t.world, mut t.cx, given)
+        i.saw(t.cx.take_costs(), out, t.cx.time.tick != tick)
+        scene = out.scene.clone()
+    }
+    i.look(t.world, t.cx, past, scene)
+    i.show(math.Vec2.new(1280.0, 720.0), 1.0, 0.016)
+    i.take_change(t.world)
+}
+
+test "the panel does not hear of a key that the inspector took, or it would show a focus that nobody asked for" {
+    let t = sack.headless<Meadow>()
+    let past: inspect.Past<Meadow> = inspect.Past.new(sack.Boot {}, 0)
+    let i = inspect.Inspector.new(sack.design<Meadow>(), sack.layout(t.world), sack.types_of(t.world))
+    let scene = sack.Scene.new()
+    let all: Vec<Vec<sack.InputEvent>> = [[], [.Down(.F2)], [.Up(.F2)]]
+    for events in all { one_frame(mut i, mut t, mut past, mut scene, events) }
+    assert i.board.held && i.ui.state().device == .Pointer
+    all = [[.Pointer(MIDDLE), .Down(.MouseLeft)], [.Up(.MouseLeft)]]
+    for events in all { one_frame(mut i, mut t, mut past, mut scene, events) }
+    assert i.board.thing.is_some() && i.ui.state().device == .Pointer
+}
+
+test "a value that somebody changes is new after the next step, and the run can be repeated" {
+    let t = sack.headless<Meadow>()
+    let past: inspect.Past<Meadow> = inspect.Past.new(sack.Boot {}, 0)
+    let i = inspect.Inspector.new(sack.design<Meadow>(), sack.layout(t.world), sack.types_of(t.world))
+    let scene = sack.Scene.new()
+    one_frame(mut i, mut t, mut past, mut scene, [])
+    one_frame(mut i, mut t, mut past, mut scene, [.Pointer(MIDDLE), .Down(.MouseLeft)])
+    one_frame(mut i, mut t, mut past, mut scene, [.Up(.MouseLeft), .Down(.F2)])
+    let .Some(thing) = i.board.thing.clone() else { assert false; return }
+    let part = thing.parts.find_index({ p => p.name == "Health" }) ?? 99
+    assert thing.parts[part].rows[0].open
+    i.ask(.Change(part * inspect.ROWS))
+    i.ask(.Draft("many"))
+    i.ask(.Set)
+    one_frame(mut i, mut t, mut past, mut scene, [])
+    assert i.board.wrong.starts_with("write a whole number, such as 3") && t.dump().contains("\"left\":3")
+    i.ask(.Draft("40"))
+    i.ask(.Set)
+    one_frame(mut i, mut t, mut past, mut scene, [])
+    assert i.board.said == "Health.left becomes 40 in the next step. F3 makes one" && !t.dump().contains("\"left\":40")
+    one_frame(mut i, mut t, mut past, mut scene, [.Down(.F3)])
+    assert t.dump().contains("\"left\":40") && past.frames() == 4
+    assert past.recording().contains("\nedit 1v1 Health.left 40\nstep 1\n")
+    let again: sack.Sim<Meadow> = sack.replay(sack.Recording.parse(past.recording())?)?
+    assert again.dump() == t.dump()
+}
+
+test "a pointer that jumps onto the panel and presses in the same frame presses the panel" {
+    let f = idle(3)
+    // The button `Stop` is at the top left of the panel.
+    then(mut f, [.Pointer(math.Vec2.new(912.0, 60.0)), .Down(.MouseLeft)], 1)
+    then(mut f, [.Up(.MouseLeft)], 6)
+    let (n, panel) = move provide { std.tasks.PoolTasks } { watch(f)? }
+    assert panel.contains("Go on") && !panel.contains("There is nothing") && n.running == 7 && n.end.contains("\"taps\":0")
+}

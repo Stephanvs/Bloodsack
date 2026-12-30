@@ -11,7 +11,7 @@ namespace sack
 /// for byte, on the same kind of processor. Two checks hold that up. A hook cannot declare `needs`, so a
 /// system that asks for the clock, a file, the network, chance or a task does not compile. A few
 /// functions of Blood read a clock or a counter without asking, such as `std.perf.now_ns`.
-/// `tools/core/pure.py` finds a hook that can reach one, and names the line.
+/// `sack check` finds a hook that can reach one, and names the line.
 pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
@@ -143,6 +143,8 @@ pub struct FrameIn {
     pub closed: bool = false
     /// Asks for `FrameOut.snapshot`, the live state dump.
     pub snapshot: bool = false
+    /// Components that somebody changes who looks into the game.
+    pub edits: Vec<Edit> = []
     /// Shows the last fixed step as it is, instead of blending towards it. Headless runs set it.
     pub exact: bool = false
 }
@@ -160,6 +162,8 @@ pub struct FrameOut {
     pub snapshot: Option<str>
     /// What went wrong for the first time in this frame.
     pub problems: Vec<Problem> = []
+    /// What each system took, in a build that measures. `sack.run_with` fills it in.
+    pub costs: Vec<Cost> = []
     /// Whether fixed steps can run: the game is neither paused nor away.
     pub running: bool = true
     /// The run ends after this frame.
@@ -187,10 +191,15 @@ priv fn settle<G: World>(mut world: G, mut cx: Ctx) {
 /// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` and
 /// `heavy_update` run, and what they queued takes effect. `advance` calls it for each step of a frame. A network session
 /// calls it to run a step again.
-pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) { fixed_step_with(mut world, mut cx, tick) { mut w => World.work_alone(mut w) } }
+pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) { fixed_step_with(mut world, mut cx, tick) { mut w => on_this_thread(mut w) } }
 
-/// `fixed_step`, in which `heavy` is what `Game.heavy_update` gets.
-fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy: (mut G) -> ()) {
+priv fn on_this_thread<G: World>(mut w: G) -> u64 {
+    World.work_alone(mut w)
+    1
+}
+
+/// `fixed_step`, in which `heavy` is what `Game.heavy_update` gets. It returns how many threads could work.
+fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy: (mut G) -> u64) {
     cx.time.dt = TICK
     cx.time.tick = tick
     cx.problems.tick = tick
@@ -198,8 +207,16 @@ fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy:
     input_begin_tick(mut cx.input)
     let around = enter_hook(mut cx.run, .FixedUpdate)
     World.begin(mut world, .FixedUpdate)
+    let hook = hook_begins(mut cx.run)
     Game.fixed_update(mut world, mut cx)
-    Game.heavy_update(mut world, mut cx) { mut w => heavy(mut w) }
+    let spent = HeavySpent {}
+    Game.heavy_update(mut world, mut cx) { mut w =>
+        let since = read_costs()
+        let threads = heavy(mut w)
+        if MEASURES { spent = HeavySpent { cost: spent_between(since, read_costs()), threads } }
+    }
+    heavy_spent(mut cx.run, spent)
+    hook_spent(mut cx.run, hook)
     cx.run.inside = around
     settle(mut world, mut cx)
 }
@@ -209,13 +226,17 @@ fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy:
 /// What a system queues takes effect when the running hook returns. Entities it spawned arrive, the
 /// ones it killed lose their components, its events can be read, and the state it asked for begins.
 /// Whatever a test queued between two frames takes effect before the first hook.
-pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut { advance_with(mut world, mut cx, input) { mut w => World.work_alone(mut w) } }
+pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut { advance_with(mut world, mut cx, input) { mut w => on_this_thread(mut w) } }
 
 /// `advance`, with the heavy work of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
 /// for the next frame. It ends in the same state as `advance`.
 pub fn advance_together<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, input: FrameIn, mut desks: Vec<G>) -> FrameOut needs { std.tasks.Tasks } {
     let field = ""
-    let out = advance_with(mut world, mut cx, input) { mut w => field = work_together(mut w, mut desks) }
+    let out = advance_with(mut world, mut cx, input) { mut w =>
+        let went = work_together(mut w, mut desks)
+        field = went.no_default
+        went.threads
+    }
     if !field.is_empty() {
         cx.problems.note("sack", "the heavy work of this game runs on one thread, because `$field` in its world has no default value. Give it one, so that each thread can have an empty world to work on.")
         out.problems.append_move(fresh_problems(mut cx.problems))
@@ -223,8 +244,8 @@ pub fn advance_together<G: Game + World + std.Portable + std.Shareable + std.Sto
     out
 }
 
-/// `advance`, in which `heavy` is what `Game.heavy_update` gets.
-fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heavy: (mut G) -> ()) -> FrameOut {
+/// `advance`, in which `heavy` is what `Game.heavy_update` gets. See `fixed_step_with`.
+fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heavy: (mut G) -> u64) -> FrameOut {
     cx.camera.view = input.view
     cx.window.scale = input.scale
     if input.resized is .Some(size) { cx.window.size = size }
@@ -234,6 +255,7 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
         input_apply(mut cx.input, e)
     }
     for file in input.files { file_arrives(mut cx.files, file) }
+    if !input.edits.is_empty() { make_edits(mut world, mut cx, input.edits) }
     settle(mut world, mut cx)
 
     let away = cx.window.pause_unfocused && !cx.window.focused
@@ -253,13 +275,17 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     input_begin_frame(mut cx.input)
     let around = enter_hook(mut cx.run, .Update)
     World.begin(mut world, .Update)
+    let hook = hook_begins(mut cx.run)
     Game.update(mut world, mut cx)
+    hook_spent(mut cx.run, hook)
     cx.run.inside = around
     settle(mut world, mut cx)
     step_camera(mut cx.camera, cx.time.dt)
     around = enter_hook(mut cx.run, .LateUpdate)
     World.begin(mut world, .LateUpdate)
+    hook = hook_begins(mut cx.run)
     Game.late_update(mut world, mut cx)
+    hook_spent(mut cx.run, hook)
     cx.run.inside = around
     settle(mut world, mut cx)
 
@@ -274,7 +300,9 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     cx.scene = fresh_scene(mut cx, lag)
     around = enter_hook(mut cx.run, .Draw)
     World.begin(mut world, .Draw)
+    hook = hook_begins(mut cx.run)
     Game.draw(world, mut cx)
+    hook_spent(mut cx.run, hook)
     cx.run.inside = around
     // `draw` has no world to change, and a kill would reach it one frame later through `cx`.
     if cx.kills.len() > 0 {
@@ -295,7 +323,10 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
         running: !cx.time.paused && !away
     }
     // Everything that goes out has gone out, so a run that is saved here does not do it twice.
+    let began = hook_begins(mut cx.run)
+    let saves = MEASURES && (!cx.save.keeping.is_empty() || cx.save.resuming.is_some())
     save_or_resume(mut world, mut cx)
+    if saves { saving_spent(mut cx.run, began) }
     out.saves = save_take_changed(mut cx.save)
     // Last, because a run that could not be saved is among them.
     out.problems = fresh_problems(mut cx.problems)

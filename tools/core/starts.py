@@ -14,15 +14,15 @@ a game asks for is started in it too.
 --prove checks the check: a game that stops in `start`, one with a function in its world, and one with a function in
 the type of a field, must each be named.
 """
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
-sys.dont_write_bytecode = True
-from ask import blood, games_of, sources
-
+GAME = re.compile(r"^(?:namespace ([\w.]+)|impl sack\.Game for (\w+) )", re.M)
 AROUND = re.compile(r"^(?:namespace ([\w.]+)|impl<G: ([^>]*)> sack\.Game for (\w+)<G> )", re.M)
 # What every game has.
 COMMON = {"sack.Game", "sack.World", "std.Clone", "Storable", "std.Storable"}
@@ -45,6 +45,38 @@ layer Five: sack.Host {
     fn log(_line: str) {}
 }
 """
+
+
+def blood(db, *args, cwd):
+    """What a `blood` command answers as JSON."""
+    command = ["blood", "--db", db, "--json", *args]
+    run = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    try:
+        return json.JSONDecoder().raw_decode(run.stdout[run.stdout.find("{"):])[0]
+    except ValueError:
+        sys.exit(f"{' '.join(command)} gave no answer:\n{run.stdout[:2000]}")
+
+
+def sources(folder):
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(".blood"):
+            with open(f"{folder}/{name}", encoding="utf-8") as f:
+                yield f"{folder}/{name}", f.read()
+
+
+def games_of(folder):
+    """The games of a package outside of its tests, each with its namespace."""
+    out = []
+    for path, text in sources(folder):
+        if path.endswith(("_tests.blood", "_bench.blood")):
+            continue
+        space = ""
+        for m in GAME.finditer(text):
+            if m.group(1):
+                space = m.group(1)
+            else:
+                out.append(f"{space}.{m.group(2)}")
+    return out
 
 
 def games_around(root):

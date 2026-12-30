@@ -38,6 +38,9 @@ cd stars
 expect 0 "$sack" run --frames 60 --offscreen --dump first.json
 expect 0 "$sack" run --frames 60 --offscreen --dump second.json
 cmp first.json second.json
+expect 0 "$sack" check
+expect 2 "$sack" check --fast
+expect 3 "$sack" check nowhere
 # A recording is one file for every use: the switches, and the package `replay` in a test.
 expect 0 "$sack" run --frames 90 --offscreen --seed 4 --record run.txt --dump recorded.json
 expect 0 "$sack" run --offscreen --replay run.txt --dump replayed.json
@@ -47,8 +50,7 @@ expect 1 "$sack" run --offscreen --replay none.txt
 expect 0 "$sack" run --frames 5 --offscreen --keep moments
 test -d moments
 expect 0 "$sack" add replay
-sed -i.old 's/^    ]$/    ]\n    test_deps: [Dep { name: "replay" }]/' game/package.blood
-rm game/package.blood.old
+grep -q 'Dep { name: "replay" }' game/package.blood
 {
 	echo 'namespace stars'
 	echo 'const RUN: str = r#"'"$(cat run.txt)"
@@ -145,18 +147,19 @@ for pair in "whole dark" "dark empty"; do
 done
 if [ -n "${KEEP_PICTURES:-}" ]; then cp whole.png dark.png empty.png "$KEEP_PICTURES/"; fi
 echo "check: a new game shows a model, a lamp and a shadow"
-# A new game gets a button in the four places that `sack add gui` names. The pointer on it changes the
-# picture, and a click and Enter both press it.
+# `sack add gui` writes the packages into the manifest, and a new game gets a button in the three places that it
+# names. The pointer on it changes the picture, and a click and Enter both press it.
 cd "$tmp"
 expect 0 "$sack" new buttons
 cd buttons
 expect 0 "$sack" add gui
 test -f engine/screen/package.blood
-for part in 'Dep { name: "gui" }' 'Dep { name: "screen" }' 'pub ui: gui.Ui = gui.Ui.new()' 'w.ui.show(mut cx)' 'platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }'; do
+for part in 'Dep { name: "gui" }' 'Dep { name: "screen" }'; do
+	[ "$(grep -cF "$part" game/package.blood)" = 1 ] || { echo "check: \`sack add gui\` does not write $part into the manifest once"; exit 1; }
+done
+for part in 'pub ui: gui.Ui = gui.Ui.new()' 'w.ui.show(mut cx)' 'platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }'; do
 	grep -qF "$part" "$tmp/out.txt" || { echo "check: \`sack add gui\` does not say $part"; exit 1; }
 done
-sed -i.old 's/^        Dep { name: "sack" }$/&\n        Dep { name: "gui" }\n        Dep { name: "screen" }/' game/package.blood
-rm game/package.blood.old
 sed -i.old \
 	-e 's/^    pub score: Score = Score {}$/&\n    pub ui: gui.Ui = gui.Ui.new()/' \
 	-e 's/^    fn update(mut w: World, mut cx: sack.Ctx) { System_for_menu(w, mut cx) }$/    fn update(mut w: World, mut cx: sack.Ctx) {\n        let asked = w.ui.show(mut cx) { mut v =>\n            v.row { mut v =>\n                v.image(sack.Image { path: "gift.png" }, .Px(48.0), .Px(48.0))\n                v.button("A gift", Ask.Gift)\n            }\n        }\n        for a in asked { match a { .Gift => w.score.caught += 100 } }\n    }/' \

@@ -1,0 +1,298 @@
+/// Changing a component from outside, for somebody who looks into a running game.
+///
+/// A change is part of what a frame brings, like a key: `FrameIn.edits`. The engine makes it before the first
+/// hook of the frame, and a recording writes it down. So a run with changes can be repeated like any other.
+namespace sack
+
+/// A field of a component of one entity, and what it is to hold.
+@derive(Eq, Show)
+pub struct Edit {
+    pub entity: Id
+    /// The component and its field as a dump names them: `Health.left`, or `harm.Health.left` in a world with two
+    /// `Health`. A component that is a choice, and has no field, stands alone.
+    pub what: str
+    /// The value as somebody writes it: `3`, `[1.5,2]`, `true`, `Angry`, or a text without quotes.
+    pub value: str
+}
+
+/// The bytes of one component on their way through the stores of a world, and how that went.
+pub struct EditJob {
+    priv entity: Id
+    /// The type with its namespace, `harm.Health`.
+    priv component: str
+    priv bytes: Vec<u8> = []
+    /// Where each field lies in the bytes, from who wrote them.
+    priv places: Vec<FieldPlace> = []
+    /// Reads the bytes instead of writing them.
+    priv reads: bool = false
+    priv done: bool = false
+    priv why: str = ""
+}
+
+/// For a world that must not be changed from outside: says why, in place of a change. See `World.edit`.
+pub fn EditJob.refuse(mut x: EditJob, why: str) {
+    // Reading is no change, and the answer to the change itself says why.
+    x.done = true
+    x.why = why.clone()
+}
+
+/// Whether a world had the component and did what the job says.
+pub fn EditJob.is_done(x: EditJob) -> bool { x.done }
+
+/// Makes the same change in one more world, which holds the same entities, such as the picture of a match.
+pub fn EditJob.also<W: World>(mut x: EditJob, mut w: W) {
+    if x.reads || !x.done || !x.why.is_empty() { return }
+    let same = EditJob { entity: x.entity, component: x.component.clone(), bytes: x.bytes.clone() }
+    World.edit(mut w, mut same)
+}
+
+/// Reads a component as bytes. It is `done` when the entity has the component, and `why` says what kept it from being saved.
+priv fn component_of<W: World>(mut w: W, e: Id, component: str) -> EditJob {
+    let x = EditJob { entity: e, component: component.clone(), reads: true }
+    World.edit(mut w, mut x)
+    x
+}
+
+/// Called by derived code: does what `x` says when it is about this store.
+pub fn Store.edit_if<T: Dump>(mut s: Store<T>, path: str, mut x: EditJob) {
+    if x.done || x.component != path { return }
+    let .Some(i) = slot_of(s, x.entity) else { return }
+    x.done = true
+    if x.reads {
+        let out = Saver { notes: true }
+        Dump.save(s.dense[i], mut out) catch { e => { x.why = e.text() } }
+        x.bytes = out.bytes.clone()
+        x.places = std.mem.take(mut out.places)
+        return
+    }
+    let from = Loader { bytes: x.bytes.clone(), slots: std.u64.MAX }
+    match move (try Dump.load<T>(mut from)) {
+        .Ok(new) => {
+            // What was read has to be what was meant, to the last byte. Else nothing is changed.
+            let back = Saver {}
+            Dump.save(new, mut back) catch { e => { x.why = e.text() } }
+            if x.why.is_empty() && !std.bytes.eq(back.bytes, x.bytes) { x.why = "`${short_name(path)}` makes another value of it when it is loaded" }
+            if x.why.is_empty() { s.dense[i] = move new }
+        }
+        .Err(e) => { x.why = e.text() }
+    }
+}
+
+/// Makes the changes that a frame brings, in their order. One that cannot be made changes nothing, and is named.
+priv fn make_edits<W: World>(mut w: W, mut cx: Ctx, edits: Vec<Edit>) {
+    let types = types_of(w)
+    let known = layout(w).components
+    for e in edits {
+        let why = make_edit(mut w, types, known, e)
+        if !why.is_empty() { cx.problems.note("sack", "`${e.what}` of ${e.entity.label()} could not be changed to `${e.value}`: $why. It is as it was.") }
+    }
+}
+
+/// Makes a change in a copy of a world, and says why it cannot be made, or nothing. A tool asks this before it promises
+/// something. A change of the game itself comes with `FrameIn.edits`, or no recording would know of it.
+pub fn edit_fault<W: World>(mut copy: W, e: Edit) -> str { make_edit(mut copy, types_of(copy), layout(copy).components, e) }
+
+/// Makes one change. The answer says why it could not be made, or nothing.
+priv fn make_edit<W: World>(mut w: W, types: Types, known: Vec<ComponentInfo>, e: Edit) -> str {
+    let (path, field) = component_in(known, e.what)
+    if path.is_empty() { return "no component of this world has that name" }
+    let old = component_of(mut w, e.entity, path)
+    if !old.done { return "the entity does not have this component now" }
+    if !old.why.is_empty() { return old.why.clone() }
+    let new = match bytes_for(types, path, field, e.value) { .Ok(b) => b.clone(), .Err(why) => return why.clone() }
+    let (from, to) = if field.is_empty() { (0u64, old.bytes.len()) } else {
+        let at = old.places.find_index({ p => p.name == field }) ?? { return "`${short_name(path)}` does not say where this field is, because its `save` is written by hand. Use `sack.save_member` in it" }
+        (old.places[at].from, old.places[at].to)
+    }
+    let bytes: Vec<u8> = old.bytes.view_of()[0..from].to_vec()
+    for b in new { bytes.push(b) }
+    for b in old.bytes.view_of()[to..old.bytes.len()] { bytes.push(b) }
+    let x = EditJob { entity: e.entity, component: path, bytes }
+    World.edit(mut w, mut x)
+    x.why.clone()
+}
+
+/// A change that somebody could make in the panel of `sack run --inspect`, and that went another way than they meant.
+@derive(Eq, Show)
+pub struct EditSurprise {
+    /// The type with its namespace, `harm.Health`.
+    pub component: str
+    /// Empty when the component is a choice.
+    pub field: str
+    /// Both, as a dump names them: `Health.left`.
+    pub what: str
+    pub value: str
+    /// Why it was refused. Empty when the change was made.
+    pub why: str = ""
+    /// Nobody can change this field at all, whatever they write.
+    pub never: bool = false
+    /// What the dump shows changed, when that is not this field alone.
+    pub changed: Vec<str> = []
+}
+
+/// Changes every field of every kind of component that this world has, once, and puts each back. It compares what the dump
+/// says, which knows nothing of the bytes. The answer is what went another way.
+///
+/// That need not be a mistake. A type may refuse a value because it must, and a dump that is written by hand may leave out
+/// what changed. So `try_game` does not ask this, and no game has to. The engine asks it about its own components.
+pub fn try_edits<W: World>(mut w: W) -> Vec<EditSurprise> {
+    let out: Vec<EditSurprise> = []
+    let types = types_of(w)
+    let known = layout(w).components
+    let choices: Vec<str> = []
+    for c in known { if is_choice(types, c.path) { choices.push(c.name.clone()); choices.push(c.path.clone()) } }
+    let tried: Set<str> = Set.new()
+    for e in World.live(w) {
+        for c in known {
+            if tried.contains(c.path) { continue }
+            let old = component_of(mut w, e, c.path)
+            if !old.done || !old.why.is_empty() { continue }
+            let _ = tried.insert(c.path.clone())
+            let before = fields_of_entity(w, e, choices)
+            // A type that does not even read back what it wrote takes no change.
+            let again = EditJob { entity: e, component: c.path.clone(), bytes: old.bytes.clone() }
+            World.edit(mut w, mut again)
+            for f in open_fields(types, c.path) {
+                let what = if f.name.is_empty() { c.path.clone() } else { "${c.path}.${f.name}" }
+                let shown = if f.name.is_empty() { c.name.clone() } else { "${c.name}.${f.name}" }
+                for value in samples(types, f.kind) {
+                    let one = EditSurprise { component: c.path.clone(), field: f.name.clone(), what: shown.clone(), value: value.clone(), never: !again.why.is_empty() || !f.name.is_empty() && !old.places.any({ p => p.name == f.name }) }
+                    one.why = make_edit(mut w, types, known, Edit { entity: e, what: what.clone(), value: value.clone() })
+                    if !one.why.is_empty() {
+                        out.push(one)
+                        continue
+                    }
+                    let after = fields_of_entity(w, e, choices)
+                    for i in 0..std.num.min(before.len(), after.len()) { if before[i] != after[i] { one.changed.push(before[i].0.clone()) } }
+                    let same = component_of(mut w, e, c.path).bytes == old.bytes
+                    if !same && one.changed != [shown.clone()] { out.push(one) }
+                    let back = EditJob { entity: e, component: c.path.clone(), bytes: old.bytes.clone() }
+                    World.edit(mut w, mut back)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What nobody can change from outside in a component, and why.
+@derive(Eq, Show)
+pub struct EditNote {
+    /// The type with its namespace, `harm.Health`.
+    pub component: str
+    pub text: str
+}
+
+/// What `sack run --inspect` cannot change in the components of this world, in plain words, for `sack check`: a choice with
+/// values of its own, a value that a type refuses, and a `save` that does not say where its fields are. A dump that shows less
+/// than there is has a reason, so nothing is said about it.
+pub fn edit_notes<W: World>(mut w: W) -> Vec<EditNote> {
+    let types = types_of(w)
+    let refused: Vec<EditNote> = []
+    // What cannot be changed at all. Which choices it has is of no use then.
+    let closed: Set<str> = Set.new()
+    let found = try_edits(mut w)
+    for i in 0..found.len() {
+        let x = found[i]
+        if x.why.is_empty() || found.slice(0, i).any({ y => y.what == x.what && y.component == x.component && !y.why.is_empty() }) { continue }
+        if x.never {
+            let _ = closed.insert("${x.component}.${x.field}")
+            refused.push(EditNote { component: x.component.clone(), text: "`${x.what}` cannot be changed: ${x.why}" })
+        } else { refused.push(EditNote { component: x.component.clone(), text: "`${x.what}` does not take every value, such as `${x.value}`: ${x.why}" }) }
+    }
+    let out: Vec<EditNote> = []
+    for c in layout(w).components {
+        let fields: Vec<TypedField> = if is_choice(types, c.path) { [TypedField { name: "", kind: c.path.clone() }] } else { fields_in(types.forms.lookup(c.path) ?? "") }
+        for f in fields {
+            let all = variants(types.forms.lookup(f.kind) ?? "")
+            let rich = [v.0.clone() for v in all if !v.1.is_empty()]
+            if rich.is_empty() || closed.contains("${c.path}.${f.name}") { continue }
+            let plain = [v.0.clone() for v in all if v.1.is_empty()]
+            let what = if f.name.is_empty() { c.name.clone() } else { "${c.name}.${f.name}" }
+            out.push(EditNote {
+                component: c.path.clone()
+                text: if plain.is_empty() { "`$what` cannot be changed, because each of its choices has values of its own: ${std.text.join(rich, ", ")}" }
+                    else { "`$what` can be set to ${std.text.join(plain, " or ")}, and not to ${std.text.join(rich, " or ")}, because ${if rich.len() == 1 { "that has" } else { "these have" }} values of ${if rich.len() == 1 { "its" } else { "their" }} own" }
+            })
+        }
+    }
+    out.append_move(refused)
+    out
+}
+
+/// Each field of an entity by its name, `Health.left`, and what it holds as JSON. `choices` are the names of the components
+/// that are a choice. Such a one is a single value, also when it has values of its own.
+priv fn fields_of_entity<W: World>(w: W, e: Id, choices: Vec<str>) -> Vec<(str, str)> {
+    let text = ""
+    World.dump_entity(w, e, mut text)
+    let out: Vec<(str, str)> = []
+    for (component, value) in json_members(text) {
+        let fields = if value.starts_with("{") && !choices.contains(component) { json_members(value) } else { [] }
+        if fields.is_empty() { out.push((component.clone(), value.clone())) }
+        for (name, x) in fields { out.push(("$component.$name", x.clone())) }
+    }
+    out
+}
+
+/// The members of a JSON object, `{"left":3,"at":[1.0,2.0]}`, or of its inside with a comma in front, which is how
+/// a world writes the components of an entity.
+pub fn json_members(json: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from: u64 = if json.starts_with("{") || json.starts_with(",") { 1 } else { 0 }
+    let end = if json.starts_with("{") && json.ends_with("}") { json.len() - 1 } else { json.len() }
+    let depth: u64 = 0
+    let quoted = false
+    let colon: Option<u64> = .None
+    let i = from
+    while i <= end {
+        let c = if i < end { json.byte(i) } else { ',' }
+        if i < end && quoted {
+            if c == '\\' { i += 1 } else if c == '"' { quoted = false }
+        } else if c == '"' { quoted = true }
+            else if c == '{' || c == '[' { depth += 1 }
+            else if c == '}' || c == ']' { depth -= std.num.min(depth, 1) }
+            else if c == ':' && depth == 0 && colon.is_none() { colon = .Some(i) }
+            else if c == ',' && depth == 0 {
+                if colon is .Some(at) && at >= from + 2 { out.push((json[from + 1..at - 1].clone(), json[at + 1..i].clone())) }
+                from = i + 1
+                colon = .None
+            }
+        i += 1
+    }
+    out
+}
+
+/// Splits `Health.left` into the type of the component and its field. The name may have its namespace. Empty when
+/// there is no such component.
+priv fn component_in(known: Vec<ComponentInfo>, what: str) -> (str, str) {
+    for c in known {
+        for name in [c.name.clone(), c.path.clone()] {
+            if what == name { return (c.path.clone(), "") }
+            if what.starts_with("$name.") { return (c.path.clone(), what[name.len() + 1..what.len()].clone()) }
+        }
+    }
+    ("", "")
+}
+
+/// `edit 3v1 Health.left 5`. A value with a space in it stands in quotes, and is never changed: it may be a text.
+priv fn edit_line(e: Edit) -> str { "edit ${e.entity.label()} ${e.what} ${quoted(e.value)}" }
+
+priv fn quoted(value: str) -> str {
+    let bare = !value.is_empty()
+    // Whatever is no letter, digit or sign that a word can have in the middle.
+    for b in std.bytes.of_str(value) { if b <= 32 || b == '"' || b == '\\' || b == 127 { bare = false } }
+    if bare { value.clone() } else { std.json.encode(value) }
+}
+
+/// The entity that `Id.label` wrote: `3v1`, or `3v1w2` in the world with the number 2.
+priv fn id_of(label: str) -> Option<Id> {
+    let halves: Vec<str> = label.split("w")
+    let world = if halves.len() > 1 { std.num.parse_u64(halves[1]) ?? { return .None } } else { 0 }
+    let parts: Vec<str> = halves[0].split("v")
+    if parts.len() != 2 { return .None }
+    let slot = std.num.parse_u64(parts[0]) ?? { return .None }
+    let gen = std.num.parse_u64(parts[1]) ?? { return .None }
+    if slot > std.u32.MAX.to_u64() || gen > LAST_GEN.to_u64() || world > 255 { return .None }
+    let e = Id { slot: slot.to_u32(), gen: gen.to_u32() | world.to_u32() << GEN_BITS }
+    if e.label() == label { .Some(e) } else { .None }
+}

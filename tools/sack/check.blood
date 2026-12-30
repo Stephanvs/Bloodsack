@@ -1,0 +1,545 @@
+/// `sack check`: one command that says whether a game is in order.
+///
+/// It compiles everything, runs the tests, and asks the compiler two questions that no test answers. Can a hook
+/// reach a clock, a counter or a thread? Then two runs with the same input can differ. And is there a system
+/// that no hook calls? Then it never runs, and nothing else would say so.
+namespace sack_tool
+
+/// A game: the struct with `impl sack.Game`, and the package that it is in.
+@derive(Eq)
+pub struct GameAt { pub folder: str, pub space: str, pub name: str }
+
+/// What a hook can call although it asks for nothing, why the answer is not a function of the input, and what
+/// to write instead. The compiler decides whether a game is a function of its input. This list only finds the line.
+const LEAKS: [(str, str, str); 15] = [
+    ("std.perf.now_ns", "reads a clock", "Use `cx.time.now` or `cx.time.tick`"),
+    ("std.perf.span_mark", "reads a clock", "Use `cx.time.now` or `cx.time.tick`"),
+    ("std.perf.Span.end", "reads a clock", "Use `cx.time.now` or `cx.time.tick`"),
+    ("std.perf.steps", "counts steps of the virtual machine", "Count fixed steps with `cx.time.tick`"),
+    ("std.perf.heap_allocs", "counts allocations of the thread", "Measure in a benchmark or in `main`"),
+    ("std.perf.heap_bytes", "counts allocated bytes of the thread", "Measure in a benchmark or in `main`"),
+    ("std.perf.buffer_copies", "counts copies of the thread", "Measure in a benchmark or in `main`"),
+    ("std.perf.thread_id", "tells which thread runs", "Use the id of an entity"),
+    ("std.tasks.job_id", "tells which task runs", "Use the id of an entity"),
+    ("std.Vec.cap", "depends on the allocator", "Use `len()`"),
+    ("std.bytes.Bytes.cap", "depends on the allocator", "Use `len()`"),
+    ("std.Vec.sort_unstable", "may order equal items differently in another build", "Use `sort()`"),
+    ("std.Vec.sort_unstable_by", "may order equal items differently in another build", "Use `sort_by`"),
+    ("std.slice.sort_unstable", "may order equal items differently in another build", "Use `sort()`"),
+    ("std.slice.sort_unstable_by", "may order equal items differently in another build", "Use `sort_by`"),
+]
+
+/// Memory that several threads share. A game that keeps some in a hook has a value beside its world, where no
+/// snapshot finds it. A package may have it for the layers that `main` provides.
+const SHARED: [(str, str, str); 2] = [
+    ("std.sync.Shared.new_mutex", "makes memory that lives outside of the world", "Keep the value in the world, where a snapshot has it too"),
+    ("std.sync.Shared.new_atomic", "makes memory that lives outside of the world", "Keep the value in the world, where a snapshot has it too"),
+]
+
+/// Functions of Blood and its packages that do such a thing inside. Somebody has read each of them, and what they
+/// return does not depend on it. The compiler cannot know that, so a game that reaches one is not proven, and the
+/// check says so without failing.
+const READ: [str; 8] = [
+    "image.image_try_write_out_u8", "image.png_decode_frame_into", "image.png.inflate_rows_into", "image.tiff_check_chain"
+    "std.slice.sort_u64", "std.slice.sort_i64", "std.slice.sort_u32", "std.slice.sort_i32"
+]
+
+/// The tiers of a test that reaches nothing outside its arguments.
+const PURE: [str; 3] = ["Pure", "TargetPure", "Sandboxed"]
+
+/// A call that can make two runs differ.
+pub struct Leak {
+    /// What is called, such as `std.perf.now_ns`.
+    pub call: str
+    /// The function, hook or test that calls it.
+    pub by: Caller
+    /// Everything that reaches the call, `by` among it.
+    pub reach: Vec<Caller>
+}
+
+/// The arguments of `sack check`: the folders, and whether to run only the tests that play a game.
+pub fn check_words(rest: Vec<str>) -> (Vec<str>, bool) fails { Stop } {
+    let folders: Vec<str> = []
+    let quick = false
+    for word in rest {
+        if word == "--quick" {
+            quick = true
+            continue
+        }
+        if word.starts_with("-") { fail Stop { code: USAGE, why: "`sack check` has no switch `$word`. It has `--quick`, which runs only the tests that play a game" } }
+        let folder = tidy_folder(word)
+        if !folders.contains(folder) { folders.push(folder.clone()) }
+    }
+    (folders, quick)
+}
+
+/// `game` for `.\\game\\`, as somebody types it.
+pub fn tidy_folder(word: str) -> str {
+    let folder = word.replace("\\", "/")
+    while folder.ends_with("/") && folder.len() > 1 { folder = folder[0..folder.len() - 1].clone() }
+    if folder.starts_with("./") { folder[2..folder.len()].clone() } else { folder }
+}
+
+/// Checks the packages in `folders`, and prints what is wrong with each place and what to do about it.
+priv fn check(folders: Vec<str>, quick: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    for f in folders {
+        if !(std.sys.Fs.exists("$f/package.blood") ?? false) { fail Stop { code: FOLDER, why: "there is no package in `$f`, because $f/package.blood is missing. `sack check` without a name checks the game of this folder" } }
+    }
+    let compiled = blood_says(["check"])?
+    if !went_well(compiled) {
+        say("${compiled.stdout}${compiled.stderr}")
+        fail Stop { code: FAILED, why: "the compiler refuses the code above, so the tests did not run. Correct the first error first, because the others may come from it" }
+    }
+    say("ok: everything compiles\n")
+
+    let known = knowledge(folders)?
+    let played = tests_of_games(known)?
+    let which = folders.clone()
+    if quick {
+        // These say whether two runs are equal, so nobody can leave them out.
+        which = []
+        for (_, names) in played { for n in names { if !which.contains(n) { which.push(n.clone()) } } }
+    }
+    let ran = tests(which)?
+    let failing = if quick && which.is_empty() { "" } else { tell_tests(ran, which)? }
+    let wrong: Vec<str> = []
+    let without = folders.filter { f => !known.folders.contains(f) }
+    if !without.is_empty() { for w in leaks_of_packages(without)? { wrong.push(w.clone()) } }
+    if !known.games.is_empty() {
+        // A clock in a hook makes tests fail, so it comes before them.
+        for w in outside_input(known, played, ran.choices)? { wrong.push(w.clone()) }
+        for w in forgotten_systems(known)? { wrong.push(w.clone()) }
+        for w in missing_files(known)? { wrong.push(w.clone()) }
+    }
+    if !failing.is_empty() { wrong.push(failing) }
+    if wrong.is_empty() {
+        // It takes a program of its own, and says nothing about the game's own order.
+        if !quick { note_edits(known) }
+        say("ok: all is well\n")
+        return DONE
+    }
+    say("\n")
+    for w in wrong { say("$w\n") }
+    fail Stop { code: FAILED, why: if wrong.len() == 1 { "one thing to correct" } else { "${wrong.len()} things to correct" } }
+}
+
+/// Notes what `sack run --inspect` cannot change in the components of these games, and why. That is no mistake of the game. When
+/// nobody could find out, the note says so.
+priv fn note_edits(k: Known) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    for g in k.games {
+        match try limits_of(g) {
+            .Ok(lines) => for l in lines { say("note: in `sack run --inspect`, $l\n") }
+            .Err(e) => say("note: nobody looked at what `sack run --inspect` can change in `${g.name}`, because ${e.why}\n")
+        }
+    }
+}
+
+/// How many frames the game plays before somebody looks at what is in its world.
+const WARM_UP: str = "60"
+
+/// What cannot be changed in the components of a game and of its own packages. The engine knows its own.
+priv fn limits_of(game: GameAt) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let run = probe_of(game)?
+    run.args = ["--edits", "--random", "--frames", WARM_UP]
+    let ran = start(run)?
+    if !went_well(ran) { fail Stop { code: FAILED, why: "`${game.name}` stopped when it played by itself" } }
+    own_notes(ran.stdout, engine_packages())
+}
+
+/// The packages of the engine in this project, by name.
+priv fn engine_packages() -> Vec<str> needs { std.sys.Fs } { [x.name.clone() for x in std.sys.Fs.list("engine") ?? []] }
+
+/// The reasons in what `--edits` printed, a component, a tab and a text on each line, without the components of the engine.
+pub fn own_notes(printed: str, engines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in printed.lines() {
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() == 2 && !engines.contains(parts[0].split(".")[0]) { out.push(parts[1].clone()) }
+    }
+    out
+}
+
+/// Says how the tests went, and answers with the complaint when one failed. Then it shows what `blood test` says.
+/// The tests that passed are not run again for that. All that `sack.try_game` found is among it, also what the
+/// packages of the game refused.
+priv fn tell_tests(ran: TestsAnswer, which: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    if ran.choices.is_empty() {
+        say("note: there are no tests in ${std.text.join(which, ", ")}\n")
+        return ""
+    }
+    // Elsewhere than on Windows a test that opens a window cannot be built, and that is no fault of the game.
+    let elsewhere = ran.choices.filter({ t => t.wants_a_window() }).len()
+    if elsewhere > 0 { say("note: ${many(elsewhere, "test")} did not run, because ${if elsewhere == 1 { "it opens" } else { "they open" }} a window, and that works on Windows only so far\n") }
+    if ran.failed + ran.refused == elsewhere {
+        say("ok: ${many(ran.passed, "test")} pass\n")
+        return ""
+    }
+    let words: Vec<str> = ["test", "--show-output"]
+    for w in which { words.push(w.clone()) }
+    let again = blood_says(words)?
+    say(cut_long("${again.stdout}${again.stderr}", 400))
+    if ran.failed > 0 { "${many(ran.failed, "test")} failed. The lines above say which, and how to run one alone" } else { "the tests did not run. The lines above say why" }
+}
+
+/// The text with no line longer than `most` bytes. Two states that differ would fill the screen.
+pub fn cut_long(text: str, most: u64) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.len() <= most { out.push(line) } else { out.push("${line[0..line.floor_char_boundary(most)]} ..") }
+        out.push("\n")
+    }
+    out
+}
+
+/// `1 test` or `3 tests`.
+pub fn many(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// The games among the implementations of `sack.Game`, in these folders and outside their tests.
+pub fn games_in(found: Vec<Caller>, folders: Vec<str>) -> Vec<GameAt> {
+    let out: Vec<GameAt> = []
+    for c in found {
+        let at = c.name.find("sack_Game_for_") catch { _ => continue }
+        if !c.is_hook() { continue }
+        let .Some(folder) = folder_of(c, folders) else { continue }
+        out.push(GameAt { folder, space: space(c.name), name: c.name[at + 14..c.name.len()].clone() })
+    }
+    out
+}
+
+/// `games_in`, without those that wrap any other game, such as `net.Solo<G>`. A test plays them with a game inside,
+/// and it is that game's test.
+priv fn games_of(found: Vec<Caller>, folders: Vec<str>) -> Vec<GameAt> needs { std.sys.Fs } fails { Stop } {
+    let own: Vec<Caller> = []
+    for c in found { if c.is_hook() && folder_of(c, folders).is_some() && !wraps_a_game(text_of(c.file)?, c.line) { own.push(c.clone()) } }
+    games_in(own, folders)
+}
+
+/// Whether the implementation at this line is for a type with a game as its argument: `impl<G: sack.Game> ..`.
+pub fn wraps_a_game(text: str, line: u64) -> bool {
+    for l in body_at(text, line).lines() { if l.starts_with("impl") { return l.starts_with("impl<") } }
+    false
+}
+
+/// The folder among `folders` whose package has this caller in it.
+pub fn folder_of(c: Caller, folders: Vec<str>) -> Option<str> { if folders.contains(c.home) { .Some(c.home.clone()) } else { .None } }
+
+/// What the compiler knows about some packages with games.
+priv struct Known {
+    /// The packages that have a game.
+    folders: Vec<str>
+    games: Vec<GameAt>
+    /// The packages of the engine that a game uses: the game's folder, the package and its folder.
+    modules: Vec<(str, str, str)>
+    /// The folders of the project's own packages that a game uses and that have no game. They are a part of that game.
+    parts: Vec<(str, str)>
+    /// The systems of the games and of their modules.
+    systems: Vec<System>
+    /// Who calls these systems, and who starts a game.
+    calls: Calls
+}
+
+/// Asks the compiler about the packages in `folders`.
+priv fn knowledge(folders: Vec<str>) -> Known needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Stop } {
+    let modules: Vec<(str, str, str)> = []
+    let parts: Vec<(str, str)> = []
+    let places = folders.clone()
+    let packages = Packages {}
+    for f in folders {
+        // A game may be split into packages, so what they use counts for it too.
+        let first: Vec<Package> = [packages.at(f)?]
+        for p in packages.below(first, "", { p => p.folder == f || !is_engines(p.folder) })? {
+            // The game itself, and two that it reaches without a system.
+            if p.folder == f || p.name == "sack" || p.name == "platform" { continue }
+            if is_engines(p.folder) { modules.push((f.clone(), p.name.clone(), p.folder.clone())) } else { parts.push((f.clone(), p.folder.clone())) }
+            if !places.contains(p.folder) { places.push(p.folder.clone()) }
+        }
+    }
+    let maybe: Vec<System> = []
+    for place in places {
+        for file in package_files(place)? {
+            if !file.ends_with(".blood") || is_test_file(file) { continue }
+            for s in maybe_systems(place, file, text_of("$place/$file")?) { maybe.push(s.clone()) }
+        }
+    }
+
+    // One question for all of it.
+    let names: Vec<str> = ["sack.Game", "sack.derive_wired"]
+    for p in PLAYERS { names.push(p.clone()) }
+    let twins: Vec<str> = []
+    for s in maybe { twins.push(s.twin.clone()) }
+    for t in twins { names.push(t.clone()) }
+    let calls = Calls {}
+    calls.add(callers(names)?)
+
+    let games = games_of(calls.direct("sack.Game"), folders)?
+    let traits: Vec<str> = ["Unbound"]
+    for t in calls.direct("sack.derive_wired") { if t.kind == "trait" { traits.push(short(t.name)) } }
+    maybe.retain { s => calls.known.contains(s.twin) && traits.contains(s.derive) }
+    for p in PLAYERS {
+        for c in calls.direct(p) { if c.kind == "fn" && folder_of(c, folders).is_some() { twins.push(c.name.clone()) } }
+    }
+    calls.climb<Stop>(twins, { c => !c.file.starts_with("std/") }) { more => callers(more)? }?
+    let with_games = folders.filter { f => games.any { g => g.folder == f } }
+    modules.retain { m => with_games.contains(m.0) }
+    // A package with a game of its own is another game, also when this one borrows from it.
+    let others: Vec<str> = []
+    for c in calls.direct("sack.Game") { for (_, home) in parts { if c.is_hook() && c.home == home && !others.contains(home) { others.push(home.clone()) } } }
+    parts.retain { p => with_games.contains(p.0) && !others.contains(p.1) && !folders.contains(p.1) }
+    Known { folders: with_games, games, modules, parts, systems: maybe, calls }
+}
+
+// Systems.
+
+/// Complains about each system of the games and of their own packages that no hook calls, and prints which systems of a module
+/// of the engine a game leaves out. That is a note, because a game may not need them all.
+priv fn forgotten_systems(k: Known) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let wrong: Vec<str> = []
+    let count: u64 = 0
+    for s in k.systems {
+        if !k.folders.contains(s.home) && !k.parts.any({ p => p.1 == s.home }) { continue }
+        count += 1
+        if hooked(k.calls, s.twin, "") { continue }
+        wrong.push("${s.file}:${s.line}: no hook calls the system `${s.name}`, so it never runs. ${how_to_call(s, written(s.name)?, k.games)}, or delete the system")
+    }
+    if wrong.is_empty() { say("ok: a hook calls every system, ${many(count, "system")} in all\n") }
+    for (folder, name, home) in k.modules {
+        let missing: Vec<str> = []
+        let all: u64 = 0
+        for s in k.systems {
+            if s.home != home { continue }
+            all += 1
+            if !hooked(k.calls, s.twin, folder) { missing.push("`${s.name}`") }
+        }
+        if missing.is_empty() { continue }
+        let more = missing.len() - std.num.min(missing.len(), 6)
+        let list = "${std.text.join(missing.slice(0, missing.len() - more), ", ")}${if more > 0 { " and $more more" } else { "" }}"
+        say("note: $folder uses `$name`, and its hooks call ${all - missing.len()} of ${many(all, "system")} there. Not called: $list\n")
+    }
+    wrong
+}
+
+/// Whether a hook of the package in the folder `home` reaches a function, or any hook when that is empty.
+priv fn hooked(calls: Calls, name: str, home: str) -> bool {
+    for c in calls.reach(name) { if c.is_hook() && (home.is_empty() || c.home == home) { return true } }
+    false
+}
+
+/// A system, the derive that makes it one, and the function that a hook calls for it.
+pub struct System { pub twin: str, pub derive: str, pub name: str, pub file: str, pub line: u64, pub home: str = "" }
+
+/// The functions in a file of the package in `home` that may be systems. A derive writes `System_for_fall` beside `fall`, so it is one when
+/// the compiler knows such a name.
+pub fn maybe_systems(home: str, file: str, text: str) -> Vec<System> {
+    let out: Vec<System> = []
+    for f in derived_in(text) {
+        for derive in derive_names(f.derives) {
+            let twin = "${space(f.name)}.${derive}_for_${short(f.name)}"
+            out.push(System { twin, derive: derive.clone(), name: f.name.clone(), file: "$home/$file", line: f.line, home: home.clone() })
+        }
+    }
+    out
+}
+
+/// The call that a hook needs for a system, from the function that the derive wrote.
+pub fn how_to_call(s: System, source: str, games: Vec<GameAt>) -> str {
+    let near = games.any { g => g.space == space(s.name) }
+    let name = if near { short(s.twin) } else { s.twin.clone() }
+    let hook = if source.contains("v1.ui") || source.contains("v1.scene") { "draw" } else { "fixed_update" }
+    if short(s.twin).starts_with("Unbound_for_") { return "Call `$name(mut cx.run, ..)` with its stores in `$hook`" }
+    let given = if source.contains("(mut v0:") { "mut w" } else { "w" }
+    // A system of a module takes the module's part, and the world has a field for that.
+    let whole = games.any { g => has_word(source, g.name) }
+    if whole { "Write `$name($given, mut cx)` in `$hook`" } else { "Write `$name($given.PART, mut cx)` in `$hook`, with the field of the world that holds the module's part" }
+}
+
+// What is outside the input.
+
+/// Complains about each game that can reach something outside its seed, its saves and its input.
+priv fn outside_input(k: Known, runs: Vec<(GameAt, Vec<str>)>, tests: Vec<Test>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let wrong: Vec<str> = []
+    let tiers: Map<str, str> = Map.new()
+    for t in tests { tiers.insert(t.name.clone(), t.tier.clone()) }
+
+    // One pure test proves its game. Another one may measure memory or read a file.
+    let open: Vec<(GameAt, Vec<str>)> = []
+    for (game, names) in runs {
+        if names.is_empty() {
+            wrong.push("${game.folder}: no test plays `${game.name}`, so nobody knows whether two runs of it are equal. Add ${the_test(game)}")
+            continue
+        }
+        let proven = names.any { n => is_pure(tiers, n) }
+        if !proven { open.push((game.clone(), names.clone())) }
+    }
+    let proven = runs.len() - open.len() - wrong.len()
+    if proven > 0 { say("ok: ${if k.games.len() == 1 { "`${k.games[0].name}` depends" } else { "${many(proven, "game")} of ${k.games.len()} depend" }} on the seed, the saves and the input alone\n") }
+    if open.is_empty() { return wrong }
+
+    let calls: Vec<str> = []
+    for (call, _, _) in LEAKS { calls.push(call.clone()) }
+    for (call, _, _) in SHARED { calls.push(call.clone()) }
+    for call in READ { if call.starts_with("std.") { calls.push(call.clone()) } }
+    let near: Vec<str> = []
+    let homes: Vec<Vec<str>> = []
+    let packages = Packages {}
+    for (game, _) in open {
+        // What opens the window is not among them, because no hook reaches it.
+        let first: Vec<Package> = [packages.at(game.folder)?]
+        let below = [p.folder.clone() for p in packages.below(first, "platform", { _ => true })?]
+        for f in below { if !near.contains(f) { near.push(f.clone()) } }
+        homes.push(below)
+    }
+    let graph = Calls {}
+    graph.climb<Stop>(calls, { c => folder_of(c, near).is_some() }) { names => callers(names)? }?
+    let leaks = leaks_in(graph, calls)
+    // Blood's own packages are many functions deep, so the check asks about them only when the code of a game
+    // and its modules explains nothing.
+    let puzzles: u64 = 0
+    for i in 0..open.len() { if !leaks.any({ l => !is_bloods(l.by.file) && !one_of(READ, l.call) && l.concerns(open[i].1, homes[i]) }) { puzzles += 1 } }
+    if puzzles > 0 {
+        graph.climb<Stop>(calls, { c => is_bloods(c.file) || folder_of(c, near).is_some() }) { names => callers(names)? }?
+        leaks = leaks_in(graph, calls)
+    }
+    for i in 0..open.len() {
+        let (lines, notes) = why_open(open[i].0, open[i].1, leaks, homes[i]) { file => text_of(file) ?? "" }
+        for l in lines { if !wrong.contains(l) { wrong.push(l.clone()) } }
+        for n in notes { say("note: $n\n") }
+    }
+    wrong
+}
+
+/// Whether a hook of these packages reaches the leak.
+pub fn Leak.is_hooked(l: Leak, near: Vec<str>) -> bool { l.reach.any { c => c.is_hook() && folder_of(c, near).is_some() } }
+
+/// Whether a hook of these packages or one of these tests reaches the leak.
+pub fn Leak.concerns(l: Leak, names: Vec<str>, near: Vec<str>) -> bool {
+    l.is_hooked(near) || l.reach.any { c => c.kind == "test" && names.contains(c.name) }
+}
+
+/// The test that every game has.
+priv fn the_test(game: GameAt) -> str {
+    "`test \"${game.name} holds together\" { assert sack.try_game<${game.name}>() == \"\" }` to a file such as ${game.folder}/game_tests.blood"
+}
+
+priv fn is_pure(tiers: Map<str, str>, test_name: str) -> bool {
+    if tiers.get_view(test_name) is .Some(tier) { one_of(PURE, tier) } else { false }
+}
+
+priv fn one_of(list: [str], name: str) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+/// Every game with the tests that play it, also through a function that starts the game for them.
+priv fn tests_of_games(k: Known) -> Vec<(GameAt, Vec<str>)> needs { std.sys.Fs } fails { Stop } {
+    let starters: Vec<Starter> = []
+    let files: Map<str, str> = Map.new()
+    for p in PLAYERS {
+        for c in k.calls.direct(p) {
+            if folder_of(c, k.folders).is_none() || starters.any({ s => s.name == c.name }) { continue }
+            if !files.contains(c.file) { files.insert(c.file.clone(), text_of(c.file)?) }
+            starters.push(Starter { name: c.name.clone(), kind: c.kind.clone(), home: c.home.clone(), text: body_at(files.lookup(c.file) ?? "", c.line) })
+        }
+    }
+    let out: Vec<(GameAt, Vec<str>)> = []
+    for g in k.games { out.push((g.clone(), tests_that_play(g, starters, k.calls))) }
+    out
+}
+
+/// A test or function that starts a game, with its source.
+pub struct Starter { pub name: str, pub kind: str, pub home: str, pub text: str }
+
+/// The tests that play one game, from the source of everything that starts a game.
+pub fn tests_that_play(game: GameAt, texts: Vec<Starter>, calls: Calls) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in texts {
+        if s.home != game.folder || !plays(s.text, game.name) { continue }
+        let reach = calls.reach(s.name)
+        let above = reach.filter { c => c.kind == "test" }
+        // A benchmark starts a game too, and proves nothing.
+        if s.kind == "test" && !out.contains(s.name) { out.push(s.name.clone()) }
+        for c in above { if !out.contains(c.name) { out.push(c.name.clone()) } }
+    }
+    out
+}
+
+/// Whether a file belongs to a package that Blood brought. Blood 0.0.25 keeps them in `.blood`, and 0.0.27 gives
+/// the whole path of a place outside of the project.
+pub fn is_bloods(file: str) -> bool { file.starts_with(".blood/") || file.starts_with("/") || file.contains(":") }
+
+/// Every call to one of `names` that is not inside Blood's own library, with what reaches it.
+pub fn leaks_in(calls: Calls, names: Vec<str>) -> Vec<Leak> {
+    let out: Vec<Leak> = []
+    for call in names {
+        for by in calls.direct(call) {
+            if by.file.starts_with("std/") { continue }
+            let reach: Vec<Caller> = [by.clone()]
+            for c in calls.reach(by.name) { reach.push(c.clone()) }
+            out.push(Leak { call: call.clone(), by: by.clone(), reach })
+        }
+    }
+    out
+}
+
+/// Complains about each function of packages without a game that reads a clock or a counter. A new function may
+/// have no caller and no test yet, and a game that uses it would no longer be a function of its input. A package
+/// that asks for a capability talks to the outside anyway, so it is left out.
+priv fn leaks_of_packages(folders: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Stop } {
+    let pure: Vec<str> = []
+    for f in folders { if uses_nothing(text_of("$f/package.blood")?) { pure.push(f.clone()) } }
+    if pure.is_empty() { return [] }
+    let names: Vec<str> = []
+    for (call, _, _) in LEAKS { names.push(call.clone()) }
+    let wrong: Vec<str> = []
+    for found in callers(names)? {
+        for c in found.callers {
+            if c.kind == "test" || is_test_file(c.file) || short(c.name) == "main" || folder_of(c, pure).is_none() { continue }
+            wrong.push(complaint(found.target, c, text_of(c.file)?))
+        }
+    }
+    if wrong.is_empty() { say("ok: no function in ${many(pure.len(), "package")} without a game reads a clock or a counter\n") }
+    wrong
+}
+
+/// What to tell about a call in LEAKS or SHARED.
+priv fn complaint(call: str, by: Caller, text: str) -> str {
+    let (line, code) = line_of_word(text, by.line, short(call))
+    for list in [LEAKS[0..LEAKS.len()], SHARED[0..SHARED.len()]] {
+        for (name, why, instead) in list {
+            if name == call { return "${by.file}:$line: `${by.name}` calls `$call`, which $why. Two runs with the same input can differ. $instead\n    $code" }
+        }
+    }
+    ""
+}
+
+/// Why no test proves this game: what is wrong, and what only a person can judge. `near` are the folders of the
+/// packages that the game is made of, and `read` gives the text of a file.
+pub fn why_open(game: GameAt, names: Vec<str>, leaks: Vec<Leak>, near: Vec<str>, read: str -> str) -> (Vec<str>, Vec<str>) {
+    let wrong: Vec<str> = []
+    let inside: Vec<str> = []
+    let own: Vec<str> = []
+    for l in leaks {
+        if !l.concerns(names, near) { continue }
+        if is_bloods(l.by.file) || one_of(READ, l.call) {
+            let what = if one_of(READ, l.call) { l.call.clone() } else { l.by.name.clone() }
+            if !inside.contains(what) { inside.push(what) }
+            continue
+        }
+        if !l.is_hooked(near) {
+            if !own.contains(l.call) { own.push(l.call.clone()) }
+            continue
+        }
+        wrong.push(complaint(l.call, l.by, read(l.by.file)))
+    }
+    if !wrong.is_empty() { return (wrong, []) }
+    let unread = inside.filter { n => !one_of(READ, n) }
+    if !unread.is_empty() {
+        return (["${game.folder}: `${game.name}` reaches `${std.text.join(unread, "`, `")}`, which comes with Blood and looks at something outside the input. Nobody has read yet whether that changes a run. Report it to Bloodsack"], [])
+    }
+    if !inside.is_empty() {
+        return ([], ["nobody can prove that `${game.name}` depends on its input alone, because `${std.text.join(inside, "`, `")}` of Blood look at more than what they are given, such as the room in a buffer. Somebody has read them, and what they return does not depend on it"])
+    }
+    if !own.is_empty() {
+        return (["${game.folder}: every test that plays `${game.name}` calls `${std.text.join(own, "`, `")}` itself, so none can show that two runs are equal. Add ${the_test(game)}"], [])
+    }
+    (["${game.folder}: the test `${names[0]}` reaches something outside the input of `${game.name}`, and `sack check` does not know what. If the test itself reads a file or asks for a service, add ${the_test(game)}. Otherwise look at the newest system that it runs"], [])
+}
