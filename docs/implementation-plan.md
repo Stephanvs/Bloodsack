@@ -41,7 +41,7 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 22 | Particles and effects | `engine/fx`, on the CPU. Effects as data, a simulator, ribbons, fog puffs, 15 finished effects | Drawing them, GPU simulation |
 | 23 | Virtual geometry | `engine/clusters` prepares meshes, and `engine/vgeo` culls, selects, draws and resolves them on the GPU, with streaming. A canyon of 842 million triangles takes about 1.2 ms on an RTX 3090 at 2560 by 1440, without lighting (measured) | Less popping, cut-out and moving meshes, a place in the renderer |
 | 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |
-| 25 | Sky and air | Nothing | Atmospheric scattering, distance haze, volumetric fog, clouds |
+| 25 | Sky and air | `engine/air`. Atmosphere from the ground to space, sun, moon and stars, haze, volumetric fog with shafts and lamps, clouds, weather presets. About 1.3 ms on an RTX 3090 at 2560 by 1440 (measured by its worker) | Shadows of lamps in fog, sharper clouds, a warmer sunset, a place in the renderer |
 | 26 | Image quality | Nothing | Exposure, tone mapping, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |
 | 27 | Navigation and game AI | `engine/nav`. Grids, navigation meshes, crowds, steering, behaviour trees, a utility scorer, senses | Rebuilding part of a mesh, detailed heights |
 | 28 | Worlds and levels | `engine/worlds`. Levels as text, prefabs, tile maps with Tiled import, terrain with detail levels, erosion, generated layouts, entities that stream | Terrain and tiles that stream in pieces |

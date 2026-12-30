@@ -1,0 +1,219 @@
+/// Draws scenes offscreen and reads the pictures back.
+namespace air_check
+
+/// A solid block of the test stage.
+@derive(Copy)
+pub struct Block { pub low: math.Vec3, pub high: math.Vec3, pub color: math.Vec3 = math.Vec3 { x: 0.5, y: 0.5, z: 0.5 } }
+
+/// What stands in the scene.
+pub struct Set {
+    pub blocks: Vec<Block> = []
+    /// Mountains in the distance.
+    pub hills: bool = false
+    /// The share of the sky's light that reaches the blocks.
+    pub open: f32 = 1.0
+    /// Lights the blocks with the lamps of the scene too.
+    pub lit: bool = false
+    /// Half the side of the square that the shadow map covers around the eye's target. 0 for no map.
+    pub shadow: f32 = 0.0
+    pub shadow_middle: math.Vec3 = math.Vec3.ZERO
+}
+
+/// The GPU side of the test stage for one size of picture.
+pub struct Studio {
+    pub air: air.Air
+    solid: platform.Texture
+    depth: platform.Texture
+    map: platform.Texture
+    pub picture: platform.Texture
+    stage: platform.Pipeline
+    stage_shadow: platform.Pipeline
+    glass: platform.Pipeline
+    width: u32
+    height: u32
+}
+
+const MAP: u32 = 1024
+
+/// Makes everything for pictures of one size.
+pub fn Studio.open(mut gpu: platform.Gpu, width: u32, height: u32) -> Studio needs { platform.Native } fails { platform.Error } {
+    let color = platform.TextureUse { sampled: true, target: true }
+    let depth_test = platform.DepthTest { pass: .Always }
+    Studio {
+        air: air.Air.open(mut gpu, width, height)?
+        solid: gpu.texture(platform.TextureSpec { width, height, format: .Rgba16Float, uses: color })?
+        depth: gpu.texture(platform.TextureSpec { width, height, format: .Depth32, uses: color })?
+        map: gpu.texture(platform.TextureSpec { width: MAP, height: MAP, format: .Depth32, uses: color })?
+        picture: gpu.texture(platform.TextureSpec { width, height, format: .Rgba16Float, uses: color })?
+        stage: gpu.pipeline(platform.GraphicsSpec { vertex: stage_vs(), fragment: stage_fs(), outputs: [platform.Output { format: .Rgba16Float }], depth: .Some(depth_test) })?
+        stage_shadow: gpu.pipeline(platform.GraphicsSpec { vertex: stage_vs(), fragment: stage_shadow_fs(), depth: .Some(depth_test) })?
+        glass: gpu.pipeline(platform.GraphicsSpec { vertex: glass_vs(), fragment: glass_fs(), outputs: [platform.Output { format: .Rgba16Float, blend: .Premultiplied }] })?
+        width, height
+    }
+}
+
+/// Releases what the GPU does not own.
+pub fn Studio.close(move s: Studio, gpu: platform.Gpu) needs { platform.Native } {
+    let Studio { air, .. } = move s
+    air.close(gpu)
+}
+
+fn Set.numbers(s: Set, scene: air.Scene, exposure: f32) -> Vec<f32> {
+    let out: Vec<f32> = [s.blocks.len().to_f32(), if s.hills { 1.0 } else { 0.0 }, 0.0, s.open]
+    for i in 0..24u64 {
+        if i < s.blocks.len() {
+            let b = s.blocks[i]
+            for v in [b.low, b.high, b.color] { for x in [v.x, v.y, v.z, 1.0f32] { out.push(x) } }
+        } else { for _ in 0..12 { out.push(0.0) } }
+    }
+    for i in 0..4u64 {
+        if s.lit && i < scene.lamps.len() {
+            let l = scene.lamps[i]
+            let way = l.toward ?? math.Vec3.ZERO
+            for x in [l.pos.x, l.pos.y, l.pos.z, l.range, l.candela.x * exposure, l.candela.y * exposure, l.candela.z * exposure, 0.0] { out.push(x) }
+            for x in [way.x, way.y, way.z, if l.toward is .Some(_) { std.f32.cos(l.outer * 0.017453292) } else { -2.0 }] { out.push(x) }
+        } else { for _ in 0..12 { out.push(0.0) } }
+    }
+    out
+}
+
+/// A row of a matrix: how far along `axis` a place is from `middle`, scaled, plus `add`.
+fn row(axis: math.Vec3, middle: math.Vec3, scale: f32, add: f32) -> math.Vec4 { axis.scale(scale).extend(add - axis.dot(middle) * scale) }
+
+/// Draws one frame of a scene into `picture`.
+pub fn Studio.draw(mut s: Studio, mut gpu: platform.Gpu, wanted: air.Scene, set: Set) -> air.Frame needs { platform.Native } fails { platform.Error } {
+    let light: Vec<f32> = Vec.filled(16, 0.0)
+    let scene = wanted.clone()
+    if set.shadow > 0.0 {
+        let day = s.air.light(scene)?
+        let deep = set.shadow * 6.0
+        let way = day.toward.neg()
+        let from_ = set.shadow_middle.sub(way.scale(deep * 0.5))
+        let v = air.View.toward(from_, way)
+        let r = set.shadow
+        // From the world to the map: across, down, and along the light.
+        let x = row(v.right, from_, 0.5 / r, 0.5)
+        let y = row(v.up, from_, -0.5 / r, 0.5)
+        let z = row(way, from_, 1.0 / deep, 0.0)
+        let to_map = math.Mat4 {
+            x_axis: math.Vec4.new(x.x, y.x, z.x, 0.0), y_axis: math.Vec4.new(x.y, y.y, z.y, 0.0)
+            z_axis: math.Vec4.new(x.z, y.z, z.z, 0.0), w_axis: math.Vec4.new(x.w, y.w, z.w, 1.0)
+        }
+        scene.shadow = .Some(air.Shadow { map: s.map, to_map: [to_map; 4] })
+        light = [from_.x, from_.y, from_.z, 0.0, v.right.x, v.right.y, v.right.z, r, v.up.x, v.up.y, v.up.z, 0.0, way.x, way.y, way.z, deep]
+    }
+    let frame = s.air.frame(scene)?
+    let c = gpu.commands()?
+    s.air.begin(gpu, mut c, frame)
+    let shade = platform.Sampled { texture: s.air.clouds.shade, sampler: s.air.passes.smooth }
+    c.fragment_uniform(0, frame.numbers)
+    c.fragment_uniform(1, set.numbers(scene, frame.exposure))
+    c.fragment_uniform(2, light)
+    if set.shadow > 0.0 {
+        let pass = c.render([], .Some(platform.DepthTarget { texture: s.map, keep: true, fresh: true }))
+        pass.bind(s.stage_shadow)
+        pass.textures([shade])
+        pass.draw(3)
+        pass.end()
+    }
+    let pass = c.render([platform.ColorTarget { texture: s.solid, clear: .Some([0.0, 0.0, 0.0, 0.0]), fresh: true }], .Some(platform.DepthTarget { texture: s.depth, clear: .Some(0.0), keep: true, fresh: true }))
+    pass.bind(s.stage)
+    pass.textures([shade])
+    pass.draw(3)
+    pass.end()
+    s.air.finish(mut c, frame, s.solid, s.depth, s.picture)
+    c.submit()?
+    frame
+}
+
+/// Draws a see-through pane over the finished picture, `distance` metres ahead. `color` is its light
+/// times the exposure, and `cover` is how much it hides.
+pub fn Studio.pane(mut s: Studio, mut gpu: platform.Gpu, f: air.Frame, distance: f32, color: math.Vec3, cover: f32) needs { platform.Native } fails { platform.Error } {
+    let c = gpu.commands()?
+    c.fragment_uniform(0, f.numbers)
+    c.fragment_uniform(1, [color.x * cover, color.y * cover, color.z * cover, cover, distance, 0.0, 0.0, 0.0])
+    let pass = c.render([platform.ColorTarget { texture: s.picture }])
+    pass.bind(s.glass)
+    pass.textures(s.air.sheets())
+    pass.draw(3)
+    pass.end()
+    c.submit()?
+}
+
+/// A picture in linear light, three numbers a pixel, times the exposure.
+pub struct Linear { pub width: u64, pub height: u64, pub rgb: Vec<f32> }
+
+/// Reads a texture of half floats back.
+pub fn read_linear(gpu: platform.Gpu, t: platform.Texture) -> Linear needs { platform.Native } fails { platform.Error } {
+    let bytes = gpu.read_texture(t)?
+    let n = t.width.to_u64() * t.height.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n * 3)
+    for i in 0..n { for k in 0..3u64 { out.push(half(bytes[i * 8 + k * 2].to_u32() | bytes[i * 8 + k * 2 + 1].to_u32() << 8)) } }
+    Linear { width: t.width.to_u64(), height: t.height.to_u64(), rgb: out }
+}
+
+/// A 16-bit float as a 32-bit one.
+pub fn half(bits: u32) -> f32 {
+    let sign: f32 = if bits & 0x8000 != 0 { -1.0 } else { 1.0 }
+    let power = bits >> 10 & 31
+    let rest = (bits & 1023).to_f32()
+    if power == 0 { return sign * rest * 5.9604645e-8 }
+    if power == 31 { return if rest == 0.0 { sign * std.f32.INFINITY } else { std.f32.NAN } }
+    sign * (1.0 + rest / 1024.0) * std.f32.exp2(power.to_f32() - 15.0)
+}
+
+/// The light of one pixel.
+pub fn Linear.at(p: Linear, x: u64, y: u64) -> math.Vec3 {
+    let i = (y * p.width + x) * 3
+    math.Vec3.new(p.rgb[i], p.rgb[i + 1], p.rgb[i + 2])
+}
+
+/// Light as a camera balanced for daylight of 5500 K shows it on a screen: a film curve (Narkowicz, 2015), then sRGB, then a little noise that
+/// hides the steps of 8 bits.
+pub fn Linear.shown(p: Linear) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity(p.width * p.height * 4)
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let c = p.at(x, y).mul(math.Vec3.new(0.786, 0.927, 1.044))
+            let noise = std.f32.fract(52.982918 * std.f32.fract(0.06711056 * x.to_f32() + 0.00583715 * y.to_f32())) - 0.5
+            // Very bright light turns white, as film does.
+            let most = std.f32.max(std.f32.max(c.x, c.y), c.z)
+            let white = std.f32.smoothstep(1.0, 40.0, most) * 0.6
+            for v in [c.x, c.y, c.z] {
+                let v = std.f32.min(v + (most - v) * white, 1000.0)
+                let film = std.f32.clamp(v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0)
+                let s = if film <= 0.0031308 { film * 12.92 } else { 1.055 * std.f32.pow(film, 0.41666667) - 0.055 }
+                out.push(std.f32.clamp(s * 255.0 + 0.5 + noise, 0.0, 255.0).to_u8())
+            }
+            out.push(255)
+        }
+    }
+    image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: out }
+}
+
+/// Pictures of one size side by side, `across` in a row.
+pub fn sheet(pictures: Vec<image.Image>, across: u64) -> image.Image {
+    let (w, h) = (pictures[0].w.to_u64(), pictures[0].h.to_u64())
+    let down = (pictures.len() + across - 1) / across
+    let out = Vec.filled<u8>(w * across * h * down * 4, 255)
+    for i in 0..pictures.len() {
+        for y in 0..h {
+            let to = ((i / across * h + y) * w * across + i % across * w) * 4
+            let from_ = y * w * 4
+            for k in 0..w * 4 { out[to + k] = pictures[i].pixels[from_ + k] }
+        }
+    }
+    image.Image { w: (w * across).to_u32(), h: (h * down).to_u32(), pixels: out }
+}
+
+/// The bytes of a shader, for `shaders.blood`. `engine/air/passes.blood` says why.
+fn code(text: str) -> Vec<u8> {
+    let t: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(t.len() / 2)
+    let i: u64 = 0
+    while i + 1 < t.len() {
+        out.push((t[i] - 'a') << 4 | (t[i + 1] - 'a'))
+        i += 2
+    }
+    out
+}

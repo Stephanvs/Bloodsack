@@ -31,6 +31,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/worlds/` | Levels as text, tile maps, terrain, generated layouts and streaming. A module in the namespace `worlds` |
 | `engine/vgeo/` | Draws virtual geometry on the GPU, for scenes of hundreds of millions of triangles. Namespace `vgeo` |
 | `engine/net/` | Multiplayer: shared components, a server with prediction, rollback for two to four players, and a simulated network. Namespace `net` |
+| `engine/air/` | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
@@ -52,6 +53,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/worlds_check/` | Draws and measures terrain, tile maps, a dungeon and a streamed world made with `engine/worlds` |
 | `examples/vgeo_check/` | Flies through a canyon of 842 million triangles, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png) shows it |
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
+| `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `docs/api.md` | Every public signature of the engine, generated from its source |

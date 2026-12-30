@@ -1,0 +1,257 @@
+/// The truth to compare with: light through the air by brute force, in 64 bits.
+///
+/// It shares no code and no table with `engine/air`. Light scattered once is integrated in fine steps.
+/// Light scattered more often is a path tracer that follows single photons backwards, with exact phase
+/// functions and any number of bounces, so its only error is noise.
+namespace air_check
+
+/// Three numbers in 64 bits.
+@derive(Copy)
+pub struct V { pub x: f64, pub y: f64, pub z: f64 }
+
+const NOTHING: V = V { x: 0.0, y: 0.0, z: 0.0 }
+
+fn V.plus(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn V.times(a: V, s: f64) -> V { V { x: a.x * s, y: a.y * s, z: a.z * s } }
+fn V.dot(a: V, b: V) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn V.length(a: V) -> f64 { std.f64.sqrt(a.dot(a)) }
+fn V.at(a: V, i: u64) -> f64 { if i == 0 { a.x } else if i == 1 { a.y } else { a.z } }
+fn wide(a: math.Vec3) -> V { V { x: a.x.to_f64(), y: a.y.to_f64(), z: a.z.to_f64() } }
+/// The same numbers in 32 bits.
+pub fn V.narrow(a: V) -> math.Vec3 { math.Vec3.new(a.x.to_f32(), a.y.to_f32(), a.z.to_f32()) }
+
+/// The air for one colour of light, measured from the middle of the planet.
+@derive(Copy)
+struct Mono { radius: f64, top: f64, gas: f64, gas_h: f64, dust: f64, dust_out: f64, dust_h: f64, g: f64, ozone: f64, middle: f64, reach: f64, ground: f64 }
+
+fn mono(p: air.Planet, i: u64) -> Mono {
+    let r = p.radius.to_f64()
+    let dust = wide(p.dust).at(i)
+    Mono {
+        radius: r, top: r + p.height.to_f64(), gas: wide(p.gas).at(i), gas_h: p.gas_height.to_f64()
+        dust, dust_out: dust + wide(p.dust_dark).at(i), dust_h: p.dust_height.to_f64(), g: p.dust_forward.to_f64()
+        ozone: wide(p.ozone).at(i), middle: p.ozone_middle.to_f64(), reach: p.ozone_reach.to_f64(), ground: wide(p.ground).at(i)
+    }
+}
+
+/// Scattering by gas, scattering by dust, and all that leaves a ray, for each metre.
+fn Mono.medium(m: Mono, r: f64) -> (f64, f64, f64) {
+    let h = std.f64.max(r - m.radius, 0.0)
+    let gas = m.gas * std.f64.exp(-h / m.gas_h)
+    let thin = std.f64.exp(-h / m.dust_h)
+    (gas, m.dust * thin, gas + m.dust_out * thin + m.ozone * std.f64.max(1.0 - (h - m.middle).abs() / m.reach, 0.0))
+}
+
+/// Where a ray enters and leaves a ball around the planet's middle. An empty range when it misses.
+fn ball(o: V, d: V, radius: f64) -> (f64, f64) {
+    let b = o.dot(d)
+    let q = b * b - o.dot(o) + radius * radius
+    if q < 0.0 { return (1.0, 0.0) }
+    let s = std.f64.sqrt(q)
+    (-b - s, -b + s)
+}
+
+/// Whether the ground is ahead, and where.
+fn Mono.ground(m: Mono, o: V, d: V) -> Option<f64> {
+    let (a, b) = ball(o, d, m.radius)
+    if b >= a && a > 0.001 { .Some(a) } else { .None }
+}
+
+/// The optical depth of a ray from a place to the edge of the air. The steps grow away from the point
+/// where the ray is lowest, since the air is thickest there.
+fn Mono.depth_out(m: Mono, o: V, d: V) -> f64 {
+    let (_, end) = ball(o, d, m.top)
+    if end <= 0.0 { return 0.0 }
+    let low = std.f64.clamp(-o.dot(d), 0.0, end)
+    let sum: f64 = 0.0
+    let n: u64 = 48
+    for side in 0..2u64 {
+        let length = if side == 0 { low } else { end - low }
+        if length <= 0.0 { continue }
+        for i in 0..n {
+            let a = i.to_f64() / n.to_f64()
+            let b = (i + 1).to_f64() / n.to_f64()
+            let t = length * (a * a + b * b) * 0.5
+            let q = o.plus(d.times(if side == 0 { low - t } else { low + t }))
+            sum += m.medium(q.length()).2 * length * (b * b - a * a)
+        }
+    }
+    sum
+}
+
+/// The share of the sun's light that arrives. The planet hides the part of the disc below the horizon.
+fn Mono.lit(m: Mono, o: V, sun: V) -> f64 {
+    let r = o.length()
+    let horizon = -std.f64.sqrt(std.f64.max(1.0 - m.radius * m.radius / (r * r), 0.0))
+    let up = o.dot(sun) / r
+    let seen = std.f64.smoothstep(-0.004675, 0.004675, up - horizon)
+    if seen <= 0.0 { return 0.0 }
+    seen * std.f64.exp(-m.depth_out(o, sun))
+}
+
+fn gas_share(c: f64) -> f64 { 3.0 / (16.0 * std.f64.PI) * (1.0 + c * c) }
+fn dust_share(c: f64, g: f64) -> f64 {
+    let d = 1.0 + g * g - 2.0 * g * c
+    3.0 / (8.0 * std.f64.PI) * (1.0 - g * g) * (1.0 + c * c) / ((2.0 + g * g) * d * std.f64.sqrt(d))
+}
+
+/// Chance from a seed, the same on every run (splitmix64).
+pub struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> f64 {
+    d.state = d.state + 0x9E3779B97F4A7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    ((z ^ (z >> 31)) >> 11).to_f64() / 9007199254740992.0
+}
+
+/// A direction at an angle with cosine `c` from `d`, turned by chance.
+fn Dice.around(mut dice: Dice, d: V, c: f64) -> V {
+    let s = std.f64.sqrt(std.f64.max(1.0 - c * c, 0.0))
+    let (sin, cos) = std.f64.sin_cos(dice.next() * std.f64.TAU)
+    // Two directions across `d` (Duff and others, 2017).
+    let sign = if d.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (sign + d.z)
+    let b = d.x * d.y * a
+    let t = V { x: 1.0 + sign * d.x * d.x * a, y: sign * b, z: -sign * d.x }
+    let u = V { x: b, y: sign + d.y * d.y * a, z: -d.y }
+    let out = d.times(c).plus(t.times(s * cos)).plus(u.times(s * sin))
+    out.times(1.0 / out.length())
+}
+
+/// The cosine of a bounce off gas or dust, drawn by its phase function.
+fn Dice.bend(mut dice: Dice, gas: bool, g: f64) -> f64 {
+    // Rejection against an envelope that is easy to draw from.
+    for _ in 0..1000 {
+        if gas {
+            let c = dice.next() * 2.0 - 1.0
+            if dice.next() * 2.0 <= 1.0 + c * c { return c }
+        } else {
+            let x = (1.0 - g * g) / (1.0 - g + 2.0 * g * dice.next())
+            let c = if g.abs() < 0.001 { dice.next() * 2.0 - 1.0 } else { std.f64.clamp((1.0 + g * g - x * x) / (2.0 * g), -1.0, 1.0) }
+            if dice.next() * 2.0 <= 1.0 + c * c { return c }
+        }
+    }
+    1.0
+}
+
+/// The next place where a photon meets something, by delta tracking. `.None` when it leaves the air.
+fn Mono.fly(m: Mono, o: V, d: V, mut dice: Dice) -> Option<(V, bool)> {
+    let (_, edge) = ball(o, d, m.top)
+    let ground = m.ground(o, d)
+    let end = ground ?? edge
+    let t: f64 = 0.0
+    while true {
+        // The air is thickest at the lowest point ahead, so that bounds what the ray can meet.
+        let q = o.plus(d.times(t))
+        let low = std.f64.clamp(-q.dot(d), 0.0, end - t)
+        let bound = m.medium(q.plus(d.times(low)).length()).2 + m.ozone
+        t -= std.f64.ln(1.0 - dice.next()) / bound
+        if t >= end { break }
+        let p = o.plus(d.times(t))
+        if dice.next() * bound < m.medium(p.length()).2 { return .Some((p, false)) }
+    }
+    if ground is .Some(g) { .Some((o.plus(d.times(g)), true)) } else { .None }
+}
+
+/// The light a photon path collects after its first bounce at `o`, going along `d`.
+fn Mono.follow(m: Mono, o: V, d: V, sun: V, mut dice: Dice) -> f64 {
+    let sum: f64 = 0.0
+    let weight: f64 = 1.0
+    let (at, dir) = (o, d)
+    for _ in 0..200 {
+        let .Some(hit) = m.fly(at, dir, mut dice) else { break }
+        at = hit.0
+        if hit.1 {
+            let up = at.times(1.0 / at.length())
+            // Lift it off the ground, so that rounding cannot put it inside.
+            at = up.times(m.radius + 0.01)
+            weight *= m.ground
+            let c = up.dot(sun)
+            if c > 0.0 { sum += weight * c / std.f64.PI * m.lit(at, sun) }
+            dir = dice.around(up, std.f64.sqrt(dice.next()))
+        } else {
+            let (gas, dust, out) = m.medium(at.length())
+            weight *= (gas + dust) / out
+            let c = dir.dot(sun)
+            sum += weight * (gas * gas_share(c) + dust * dust_share(c, m.g)) / (gas + dust) * m.lit(at, sun)
+            dir = dice.around(dir, dice.bend(dice.next() * (gas + dust) < gas, m.g))
+        }
+        // Dim paths end by chance, and the ones that go on count for more.
+        if weight < 0.1 {
+            if dice.next() > weight * 5.0 { break }
+            weight = 0.2
+        }
+    }
+    sum
+}
+
+/// What the truth says about one ray, for a sun of 1 lux.
+@derive(Copy)
+pub struct Truth {
+    /// Light scattered once.
+    pub once: V
+    /// Light scattered more often.
+    pub again: V
+    pub through: V
+}
+
+/// All the light.
+pub fn Truth.light(t: Truth) -> V { t.once.plus(t.again) }
+
+/// Steps along the ray for light scattered once.
+const FINE: u64 = 256
+
+/// Follows one ray from `eye` along `dir` for at most `reach` metres, with `paths` photons a colour.
+pub fn truth(planet: air.Planet, eye: math.Vec3, dir: math.Vec3, sun: math.Vec3, reach: f64, paths: u64, seed: u64) -> Truth {
+    let o = wide(eye).plus(V { x: 0.0, y: planet.radius.to_f64(), z: 0.0 })
+    let d = wide(dir).times(1.0 / wide(dir).length())
+    let s = wide(sun).times(1.0 / wide(sun).length())
+    let once: [f64; 3] = [0.0; 3]
+    let again: [f64; 3] = [0.0; 3]
+    let through: [f64; 3] = [1.0; 3]
+    for k in 0..3u64 {
+        let m = mono(planet, k)
+        let (a, b) = ball(o, d, m.top)
+        let start = std.f64.max(a, 0.0)
+        let end = std.f64.min(if m.ground(o, d) is .Some(g) { g } else { b }, reach)
+        if end <= start { continue }
+        let length = end - start
+        // The optical depth up to each step, which the photons below also use.
+        let depths: Vec<f64> = Vec.with_capacity(FINE + 1)
+        let depth: f64 = 0.0
+        for i in 0..FINE {
+            depths.push(depth)
+            let (x, y) = (i.to_f64() / FINE.to_f64(), (i + 1).to_f64() / FINE.to_f64())
+            let step = length * (y * y - x * x)
+            let p = o.plus(d.times(start + length * (x * x + y * y) * 0.5))
+            let (gas, dust, take) = m.medium(p.length())
+            let c = d.dot(s)
+            let light = (gas * gas_share(c) + dust * dust_share(c, m.g)) * m.lit(p, s)
+            once[k] += std.f64.exp(-depth) * light * (1.0 - std.f64.exp(-take * step)) / std.f64.max(take, 1.0e-30)
+            depth += take * step
+        }
+        depths.push(depth)
+        through[k] = std.f64.exp(-depth)
+        let dice = Dice { state: seed * 1000003 + k * 7919 + 17 }
+        let sum: f64 = 0.0
+        for i in 0..paths {
+            // First bounces are spread evenly along the ray, so no luck is lost on where they are.
+            let u = (i.to_f64() + dice.next()) / paths.to_f64()
+            let p = o.plus(d.times(start + length * u * u))
+            let j = std.num.min((u * FINE.to_f64()).to_u64(), FINE - 1)
+            let part = u * FINE.to_f64() - j.to_f64()
+            let (gas, dust, _) = m.medium(p.length())
+            let weight = std.f64.exp(-(depths[j] + (depths[j + 1] - depths[j]) * part)) * (gas + dust) * 2.0 * u * length
+            let next = dice.around(d, dice.bend(dice.next() * (gas + dust) < gas, m.g))
+            sum += weight * m.follow(p, next, s, mut dice)
+        }
+        if paths > 0 { again[k] = sum / paths.to_f64() }
+    }
+    Truth { once: V { x: once[0], y: once[1], z: once[2] }, again: V { x: again[0], y: again[1], z: again[2] }, through: V { x: through[0], y: through[1], z: through[2] } }
+}
+
+/// How bright a colour looks.
+pub fn bright(c: math.Vec3) -> f32 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }

@@ -1,0 +1,178 @@
+/// All the air of one view: `begin` before you draw solid things, `finish` after.
+///
+/// ```blood
+/// let sky = air.Air.open(mut gpu, 1920, 1080)?
+/// // Each frame:
+/// let view = air.View.looking(eye, target, width: 1920, height: 1080)
+/// let frame = sky.frame(air.Scene { view, weather: air.golden_hour(), seconds })?
+/// let c = gpu.commands()?
+/// sky.begin(gpu, mut c, frame)
+/// draw_my_things(mut c, view.to_clip(), frame.daylight, frame.exposure, solid, depth)
+/// sky.finish(mut c, frame, solid, depth, picture)
+/// c.submit()?
+/// ```
+namespace air
+
+/// The textures, pipelines and memory of the air of one view.
+pub struct Air {
+    pub passes: Passes
+    pub tables: Tables
+    pub sky: SkyTables
+    pub fog: FogGrid
+    pub clouds: CloudTextures
+    priv blank: platform.Texture
+    priv staging: platform.Staging
+    priv past: Option<Past> = .None
+    /// Frames drawn so far.
+    pub frames: u32 = 0
+    priv planet_done: bool = false
+    /// Tables of another planet that are not complete yet.
+    priv next: Option<Tables> = .None
+    priv blank_done: bool = false
+    /// The light of the last scene, and what it depended on.
+    priv known: Option<([f32; 8], Daylight)> = .None
+    /// Whether `begin` waits for its `finish`.
+    priv begun: bool = false
+    /// A mistake that a call noticed that cannot fail. `frame` reports it.
+    priv trouble: Option<str> = .None
+    priv noise_done: bool = false
+    priv width: u32
+    priv height: u32
+}
+
+/// Makes everything for pictures of `width` by `height`. `format` is the picture that `draw` fills.
+pub fn Air.open(mut gpu: platform.Gpu, width: u32, height: u32, format: platform.Format = platform.Format.Rgba16Float) -> Air needs { platform.Native } fails { platform.Error } {
+    if width == 0 || height == 0 { fail platform.Error { what: "open the air", why: "the picture is $width by $height pixels. Give it the size of the picture to draw" } }
+    Air {
+        passes: Passes.open(mut gpu, format)?, tables: Tables.new(Planet.earth(2.0)), sky: SkyTables.open(mut gpu)?
+        fog: FogGrid.open(mut gpu, width, height)?, clouds: CloudTextures.open(mut gpu, width, height)?
+        blank: gpu.texture(platform.TextureSpec { width: 1, height: 1, format: .Rgba8, uses: platform.TextureUse { sampled: true } })?
+        staging: gpu.staging(1 << 18)?, width, height
+    }
+}
+
+/// Releases what the GPU does not own.
+pub fn Air.close(move a: Air, gpu: platform.Gpu) needs { platform.Native } {
+    let Air { staging, .. } = move a
+    gpu.release_staging(move staging)
+}
+
+/// What a shader needs to put see-through things into the air, in the order of the arguments of
+/// `through_air` in `shaders/air.slang`: haze, haze that gets through, fog, cloud shadows. Bind them
+/// after `finish`, with `Frame.numbers` as the uniform.
+pub fn Air.sheets(a: Air) -> [platform.Sampled; 4] {
+    let s = a.passes.smooth
+    [
+        platform.Sampled { texture: a.sky.haze, sampler: s }, platform.Sampled { texture: a.sky.haze_through, sampler: s }
+        platform.Sampled { texture: a.fog.sum, sampler: s }, platform.Sampled { texture: a.clouds.shade, sampler: s }
+    ]
+}
+
+fn same(a: math.Vec3, b: math.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+fn Planet.same(a: Planet, b: Planet) -> bool {
+    a.radius == b.radius && a.height == b.height && same(a.ground, b.ground) && same(a.gas, b.gas) && a.gas_height == b.gas_height && same(a.dust, b.dust)
+        && same(a.dust_dark, b.dust_dark) && a.dust_height == b.dust_height && a.dust_forward == b.dust_forward && same(a.ozone, b.ozone)
+        && a.ozone_middle == b.ozone_middle && a.ozone_reach == b.ozone_reach && a.sea == b.sea
+}
+
+/// Checks the scene and brings the tables of the planet up to date.
+priv fn Air.follow(mut a: Air, s: Scene) fails { platform.Error } {
+    if s.problem() is .Some(why) { fail platform.Error { what: "draw the air", why } }
+    if s.view.lens.width != a.width || s.view.lens.height != a.height {
+        fail platform.Error { what: "draw the air", why: "the view is ${s.view.lens.width} by ${s.view.lens.height} and the air was opened for ${a.width} by ${a.height}. Open it again after a resize" }
+    }
+    let planet = s.planet ?? s.weather.planet()
+    if planet.same(a.tables.planet) { return }
+    if a.frames == 0 || s.cut {
+        a.tables = Tables.new(planet)
+        a.known = .None
+        a.next = .None
+        a.planet_done = false
+        return
+    }
+    // While the haze changes, the next tables are built a row or two a frame, and the air stays as it
+    // was until they are complete. That takes about half a second and never holds up a frame.
+    let next = std.mem.replace(mut a.next, .None) ?? Tables.start(planet)
+    if next.go_on() {
+        a.tables = move next
+        a.known = .None
+        a.planet_done = false
+    } else { a.next = .Some(move next) }
+}
+
+/// The light of a scene, or the last one again when nothing that it depends on has changed.
+priv fn Air.day(mut a: Air, s: Scene) -> Daylight {
+    let w = s.weather
+    let key: [f32; 8] = [w.hour, w.latitude, w.day, w.moon, w.clouds, w.storm, a.tables.planet.dust.y, std.f32.round(a.tables.planet.altitude(s.view.eye))]
+    if a.known is .Some(k) && k.0 == key && !s.cut { return k.1 }
+    let day = w.daylight(a.tables, s.view.eye)
+    a.known = .Some((key, day))
+    day
+}
+
+/// The light of the sun, the moon and the sky for this scene, without anything else. `frame` has it too.
+/// Ask for it first when you need its `toward` to place a shadow map.
+pub fn Air.light(mut a: Air, s: Scene) -> Daylight fails { platform.Error } {
+    a.follow(s)?
+    let day = a.day(s)
+    Daylight { exposure: s.exposure ?? day.exposure, ..day }
+}
+
+/// Works out one frame: the light, and every number the passes need. This is the only call each frame
+/// that can fail, so make it before you start the commands.
+pub fn Air.frame(mut a: Air, s: Scene) -> Frame fails { platform.Error } {
+    a.follow(s)?
+    if a.trouble is .Some(why) {
+        let why = why.clone()
+        a.trouble = .None
+        fail platform.Error { what: "draw the air", why }
+    }
+    let day = a.day(s)
+    Frame.build(s, a.tables, day, a.past, a.frames)
+}
+
+/// Records what does not need the picture of solid things: the sky, the haze and the shadows of the
+/// clouds. Then draw your things. `Frame.daylight` lights them, `Frame.exposure` scales their light,
+/// and `clouds.shade` holds the shadows of the clouds.
+pub fn Air.begin(mut a: Air, gpu: platform.Gpu, mut c: platform.Commands, f: Frame) needs { platform.Native } {
+    if a.begun { a.trouble = .Some("`begin` ran twice without `finish`, so a picture has no air. Call `finish` after your things are drawn") }
+    a.begun = true
+    if !a.blank_done { a.staging.image(gpu, a.blank, [255, 255, 255, 255]) }
+    a.blank_done = true
+    a.staging.f32s(gpu, a.fog.lamps, 0, f.lamps)
+    a.staging.f32s(gpu, a.fog.bodies, 0, f.bodies)
+    a.staging.flush(gpu, mut c)
+    if !a.planet_done { a.passes.planet(mut c, f, a.sky) }
+    a.planet_done = true
+    if f.cloudy {
+        if !a.noise_done { a.passes.cloud_noise(mut c, a.clouds) }
+        a.noise_done = true
+        a.passes.cloud_shade(mut c, f, a.clouds)
+    }
+    a.passes.sky(mut c, f, a.clouds.shade, a.sky)
+    a.passes.haze(mut c, f, a.clouds.shade, a.sky)
+}
+
+/// Records the clouds and the fog, and puts all the air over the picture of solid things into `to`.
+/// `solid` holds light times `Frame.exposure`, and `depth` is its depth buffer. Fill the shadow map
+/// of the scene before this.
+pub fn Air.finish(mut a: Air, mut c: platform.Commands, f: Frame, solid: platform.Texture, depth: platform.Texture, to: platform.Texture) needs { platform.Native } {
+    if !a.begun { a.trouble = .Some("`finish` ran without `begin`, so the sky is an old one. Call `begin` with the same frame first") }
+    a.begun = false
+    for t in [("solid", solid), ("depth", depth), ("to", to)] {
+        if t.1.width != a.width || t.1.height != a.height {
+            a.trouble = .Some("`finish` got a texture `${t.0}` of ${t.1.width} by ${t.1.height}, and the air was opened for ${a.width} by ${a.height}. Both must have the size of the picture")
+        }
+    }
+    a.fog = FogGrid { now: a.fog.before, before: a.fog.now, ..a.fog }
+    if f.cloudy {
+        a.clouds = CloudTextures { kept: a.clouds.before, before: a.clouds.kept, ..a.clouds }
+        a.passes.cloud_trace(mut c, f, depth, a.sky, a.clouds)
+        a.passes.cloud_keep(mut c, f, a.clouds)
+    }
+    a.passes.fog(mut c, f, f.shadow ?? a.blank, a.clouds.shade, a.fog)
+    a.passes.compose(mut c, f, solid, depth, a.sky, a.fog, a.clouds, to)
+    a.past = .Some(f.past)
+    a.frames += 1
+}
