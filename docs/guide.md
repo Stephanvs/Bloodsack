@@ -946,7 +946,7 @@ fn box_at(x: f32, y: f32, z: f32, sides: math.Vec3, color: sack.Color) -> BoxKin
         transform: sack.Transform3.at(math.Vec3.new(x, y, z))
         mesh: sack.Mesh { model: sack.BOX, stretch: sides, color }
         // A crate of this density weighs 50 kg. Water has 1000.
-        collider: phys3.Collider { shape: phys3.Shape.box(sides.x, sides.y, sides.z), density: 100.0 }
+        collider: phys3.Collider { shape: phys3.Shape.box(sides), density: 100.0 }
     }
 }
 

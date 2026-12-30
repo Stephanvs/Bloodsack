@@ -332,7 +332,7 @@ pub struct CapsuleSize { pub height: f32, pub radius: f32 }
 pub fn Shape.capsule(size: CapsuleSize) -> Shape
 
 /// A box with these full sizes.
-pub fn Shape.box(x: f32, y: f32, z: f32) -> Shape
+pub fn Shape.box(size: math.Vec3) -> Shape
 
 /// The convex hull of a few points. `None` when they lie in one plane.
 pub fn Shape.hull(points: [math.Vec3]) -> Option<Shape>

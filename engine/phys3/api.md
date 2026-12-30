@@ -935,8 +935,9 @@ pub struct CapsuleSize { pub height: f32, pub radius: f32 }
 /// `Shape.capsule(height: 1.8, radius: 0.3)`.
 pub fn Shape.capsule(size: CapsuleSize) -> Shape
 
-/// A box with these full sizes.
-pub fn Shape.box(x: f32, y: f32, z: f32) -> Shape
+/// A box with these sides in metres. One constant can be the body and the picture:
+/// `phys3.Shape.box(DOOR)` beside `sack.Mesh { model: sack.BOX, stretch: DOOR }`.
+pub fn Shape.box(size: math.Vec3) -> Shape
 ```
 
 ## `space.blood`: A space of rigid bodies: what is in it, and how a game adds, moves and removes it
