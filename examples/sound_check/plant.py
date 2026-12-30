@@ -30,7 +30,7 @@ for name in names or MISTAKES:
     file, there, planted, tag = MISTAKES[name]
     if root.exists(): shutil.rmtree(root)
     for p in ["sack", "sound", "vorbis"]: shutil.copytree(pathlib.Path("engine") / p, root / "engine" / p)
-    shutil.copy("package.lock", root); (root / "workspace.blood").write_text('Workspace {\n    toolchain: "0.0.25"\n    members: ["engine/*"]\n}\n')
+    shutil.copy("package.lock", root); (root / "workspace.blood").write_text('Workspace {\n    toolchain: "0.0.27"\n    members: ["engine/*"]\n}\n')
     path = root / "engine" / file
     text = path.read_text(encoding="utf-8")
     if text.count(there) < 1: sys.exit("plant: `%s` is not in %s any more" % (there, file))

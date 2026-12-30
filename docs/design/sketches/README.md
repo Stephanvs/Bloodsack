@@ -2,7 +2,7 @@
 
 Each folder here holds one or more Blood workspaces, except `ecs/`, whose code became the engine. None of it is engine code, and nothing here opens a window. Every platform backend is a stub.
 
-| Sketch | What it is | Result with Blood 0.0.25 |
+| Sketch | What it is | Result with Blood 0.0.27 |
 |---|---|---|
 | [`limits/`](limits/) | Compiler prototypes for the language limits that shape the API | 8 tests pass |
 | [`refusals/`](refusals/) | Nine small fixtures that the compiler must refuse, each with the expected message in `expect.txt` | All nine are refused as expected |
@@ -24,7 +24,7 @@ Three changes were made when the designs were copied here:
 
 - In `rebuilt-scene`, the hooks `fixed` and `late` became `fixed_update` and `late_update`.
 - In `retained-scene`, the namespace `bs` became `sack`.
-- Both workspaces gained a compiler pin. It was `toolchain: "0.0.22"` then and is `toolchain: "0.0.25"` now.
+- Both workspaces gained a compiler pin. It was `toolchain: "0.0.22"` then and is `toolchain: "0.0.27"` now.
 
 Both sketches passed their tests again after those changes.
 

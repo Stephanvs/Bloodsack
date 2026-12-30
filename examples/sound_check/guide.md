@@ -78,4 +78,4 @@ In a game that takes steps back, such as a multiplayer game, keep the mixer outs
 
 # Where it comes from
 
-Blood's `flac` package (MIT) decodes FLAC, and `engine/vorbis` decodes OGG Vorbis. Everything else is written here from the papers that the files name. Blood's `audio` package is not used: at 0.0.25 it asks for file access.
+Blood's `flac` package (MIT) decodes FLAC, and `engine/vorbis` decodes OGG Vorbis. Everything else is written here from the papers that the files name. Blood's `audio` package is not used: it asked for file access until 0.0.26.

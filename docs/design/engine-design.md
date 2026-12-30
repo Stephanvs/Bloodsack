@@ -49,7 +49,7 @@ These are not goals for the first milestones: an editor, visual scripting, and c
 
 ## What Blood gives the engine and what it does not
 
-The compiler installed on the development machine is Blood 0.0.25, and every workspace pins it. The source that the research read is the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95`. That commit also reports version 0.0.25, but it is a later development commit and not the release, which was built from commit `427981f4`. File paths below are relative to that repository.
+Every workspace pins Blood 0.0.27. The research was done with 0.0.25. The source that it read is the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95`. That commit also reports version 0.0.25, but it is a later development commit and not the release, which was built from commit `427981f4`. File paths below are relative to that repository.
 
 ### Language limits that shape the API
 
@@ -64,13 +64,15 @@ The compiler installed on the development machine is Blood 0.0.25, and every wor
 | Stored function pointers cannot use `needs` | A list of systems cannot call engine services. | `blood guide language` |
 | Views cannot outlive their lender | A game cannot keep a reference into engine storage. It keeps a handle. | `blood guide ownership` |
 | One type cannot implement a generic trait twice | The world cannot answer for any component type, so a system cannot be generic over the world. | The compiler refused it. The fixture is `generic_trait_twice` |
+| Generic code cannot change a value that it made, unless the type is `std.Storable`, and that refuses a type that holds a function | Whatever starts a game for a type that it does not know does so inside `World.hold`, which the derive writes for the type. A world may hold functions, as `anim.Graph` does. | The compiler refuses it since 0.0.26 or 0.0.27. `hold_tests.blood` shows what still works |
+| A package that another member depends on is no program | A program that others take code from is two packages, such as `anim_check` and `anim_check.cli`. `blood check` refuses a `main` with a `provide`, and misses one that only has `needs`. | `blood run` refused both |
 | A derive takes no type argument | A game cannot name its world where it declares a system. It declares one trait that names the world. | The compiler refused it. The fixture is `derive_with_type_argument` |
 
 ### What the engine can reuse
 
 All of these are pure Blood with no host capabilities (traced in the package READMEs and sources).
 
-- `math` has `Vec2`, `Vec3`, `Vec4`, `Mat3`, `Mat4`, `Quat`, `Transform`, `Aabb`, and `Ray`. It is right-handed with Y up and uses radians.
+- `math` has `Vec2`, `Vec3`, `Vec4`, `Mat3`, `Mat4`, `Quat`, `Transform`, `Aabb`, and `Ray`. It is right-handed with Y up and uses radians. Its cross product and `Quat.mul_vec3` calculate in 64 bits. Where a shader or SIMD lanes must get the same bits, a package has a `cross32` of its own, as `fx` and `phys3` do.
 - `gpu` has a `service Gpu` contract with linear handles, plus frame-ring, lease, and cache bookkeeping, and an in-memory simulator for tests.
 - `image` decodes raster images. `audio` has voices, a block mixer, DSP, and WAV and FLAC decoding.
 - `noise`, `color`, and `motion` (springs and easing) cover common gameplay helpers.
@@ -334,7 +336,7 @@ The owner also asked for a tool that answers questions about the design. Its fir
 
 ### What the `ecs` sketch showed
 
-Blood 0.0.25 can express it. The `ecs` sketch has the same game, 34 passing tests, and the design tool. Its designer's reasoning is in [`sketches/ecs/RATIONALE.md`](sketches/ecs/RATIONALE.md).
+Blood 0.0.27 can express it. The `ecs` sketch has the same game, 34 passing tests, and the design tool. Its designer's reasoning is in [`sketches/ecs/RATIONALE.md`](sketches/ecs/RATIONALE.md).
 
 The sketch has since become the engine. Its engine package is [`engine/sack`](../../engine/sack/), its game is [`examples/swarm`](../../examples/swarm/), and its API is listed in [`docs/api.md`](../api.md). The code below is quoted from there, so it shows the engine as it is now. The numbers in this section were measured on the sketch, at commit `72b74e1`.
 
@@ -1198,7 +1200,7 @@ docs/               design documents and research
 | A. Role-named folders, as above | Readable without knowing Blood's conventions | Differs from Blood's own repository |
 | B. Blood's own layout (`pkg/`, `apps/`, `examples/`, `site/`) | Familiar to Blood contributors | `pkg` and `apps` say less than `engine` and `tools` |
 
-**Recommendation.** Option A. The workspace root pins `toolchain: "0.0.25"`. Its members are `engine/*`, `examples/*`, and `tools/*`. The first packages are `engine/sack`, `examples/swarm`, `examples/viewer`, and `tools/design`.
+**Recommendation.** Option A. The workspace root pins `toolchain: "0.0.27"`. Its members are `engine/*`, `examples/*`, and `tools/*`. The first packages are `engine/sack`, `examples/swarm`, `examples/viewer`, and `tools/design`.
 
 Three rules keep the workspace healthy:
 
@@ -1212,7 +1214,7 @@ Three rules keep the workspace healthy:
 | Option | For | Against |
 |---|---|---|
 | A. A static site generator such as Astro Starlight or VitePress | Documentation, search, and navigation work on day one | A Node toolchain in a Blood repository |
-| B. Blood, with the `blood-web` framework that builds blood-lang.org | One toolchain. Live WebAssembly demos of the example games on the page | A young framework. Its README names Blood 0.0.23, and nobody has tried it here with the pinned 0.0.25. Search and navigation are ours to write |
+| B. Blood, with the `blood-web` framework that builds blood-lang.org | One toolchain. Live WebAssembly demos of the example games on the page | A young framework. Its README names Blood 0.0.23, and nobody has tried it here with the pinned 0.0.27. Search and navigation are ours to write |
 | C. Option A now, with demos embedded once the web target exists. Revisit B later | A site soon, and the demos still arrive | Two site technologies over the project's life if B wins later |
 
 **Recommendation.** Option C. The documentation's first reader is an agent, so the docs are Markdown in the repository and ship inside every project. The site renders the same files.
@@ -1270,7 +1272,7 @@ The owner's decisions leave these questions to experiments.
 
 ## Evidence
 
-Everything below was run on the development machine (Windows 11) between 2026-12-28 and 2026-12-30. Every row was run with Blood 0.0.25, except the two pool probes, which were run with Blood 0.0.22 and not repeated.
+Everything below was run on the development machine (Windows 11) between 2026-12-28 and 2026-12-30. Every row was run with Blood 0.0.25, except the two pool probes, which were run with Blood 0.0.22 and not repeated. After the move to 0.0.27, `verify.sh` was run again and passes. Runs with `cine`, `worlds` or the springs of `anim` end a little differently since then, because Blood's `math` and `motion` calculate with more digits: `Vec3.cross`, `Quat.mul_vec3` and the spring.
 
 | What | Command | Result |
 |---|---|---|
