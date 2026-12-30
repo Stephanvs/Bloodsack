@@ -18,6 +18,7 @@ blood build --release light_check.main -o light.exe
 ./light.exe answer                   # frames until a lamp in the next room has lit this one
 ./light.exe edges                    # how straight the edges of the sun's shadows are
 ./light.exe cost street              # milliseconds of each pass at 2560 by 1440
+./light.exe cost street 1            # the same behind a pane of glass that fills the view
 ./light.exe cost crowded             # the same with 4,096 lamps. `--rests off` keeps up the full work of a changing world
 ./light.exe arrival                  # what a model of 200,000 triangles costs when it arrives during play
 ./light.exe look SCENE TEXTURE FILE  # any texture of the frame, with every check on
@@ -55,6 +56,7 @@ RTX 3090 shared with other work, Direct3D 12. Vulkan gives the same means to fou
 | Whole picture, mean FLIP of 7 scenes | 0.103 | 0.100 | 0.165 | 0.047 |
 | All light passes, `street` with 1,000 lamps, ms | 9.2 | 6.4 | 4.9 | |
 | All light passes, `doorway`, ms | 6.2 | 4.2 | 3.1 | |
+| A pane that fills the view, in `doorway`, `street` and `crowded`, ms | 0.8, 1.4, 2.1 | | | |
 | Frames until the next room has 90 % of a new lamp's light | 28 | 22 | 28 | |
 
 The times and the frames of `medium` and `low` are from a quiet morning, before the last changes to shadows and corners and before the work on 4,096 lamps below, which made every scene with many lamps faster.
@@ -86,7 +88,7 @@ In a still picture `medium` is as good as `high`. The difference is noise in har
 | `quality`, mean FLIP of all layers, with `tube` and `panel` | 0.098 |
 | Edges of the sun's shadows, mean distance from a straight line | 0.08 pixels |
 | Flicker under a moving lamp, and in a moving view against a standing one | 0.0022, and 0.0118 against 0.0122 |
-| Trails under a moving lamp | 0.017 |
+| Trails under a moving lamp | 0.017. It was 0.0001 before the points of the light field worked out the wall behind them |
 | Light through walls of 50 mm, and of 100 mm | 0.0001 %, and less than 0.0001 % |
 | The same in the `low` tier | 0.43 %, and 0.18 % |
 | `blood bench engine/light`: 1,000 lamps sorted, 1,000 instances in a tree | 0.17 ms, 1.8 ms |
@@ -114,6 +116,26 @@ So the point works out what falls on the wall behind it. Its own rays tell it ho
 A part of this comes from `panel`. The path tracer's panels are black boards, and the scene now has such a board for the engine too.
 
 What did not help: twice as many directions for each point, and rounding fairly where the running mean is stored. That one gives back light that 16-bit floats lose, and makes the whole picture 0.105.
+
+## Glass
+
+`render.Cover.Glass { clear: 0.9 }` multiplies what is behind it by its colour and adds what it mirrors. The same share holds for the light that passes it. Beside each shadow map lies a picture of half its side, drawn from where the light is: it starts white, and every pane multiplies it. Rays that bounce take the colour from the triangles of the pane.
+
+The path tracer knows no glass, so the tests ask for exact shares instead:
+
+| What | Expected | Within |
+|---|---|---|
+| A glowing board behind a green pane, with the layer and without | colour times `clear` times 0.96 | 2 % |
+| A floor under a green pane, in the sun and under a lamp | the same | 2 % |
+| What lies before the pane, and the floor beside it | unchanged | 2 % |
+| A room whose only light comes through a green pane | the same | 8 %, because some light goes back and forth |
+| The same rooms with the sun and with the sky alone | the same | 8 % |
+| A lamp under a glass shade, and a single sheet from both sides, on the floor and in what bounces | the same, and no colour from behind a sheet with one side | 2 % and 8 % |
+| A white ball of glass with two sides before a white sky | cannot be seen | 1 %, and up to a fifth darker with the layer |
+| A pane that has faded away by the colour of its instance | no colour anywhere | 1 % |
+| A pane that lets nothing through, against a solid one | the same light | 5 % |
+
+A pane that fills the view at 2560 by 1440 takes 0.8 ms in `doorway`, 1.4 ms in `street` and 2.1 ms in `crowded`. Once a game has glass, direct light in `crowded` takes 3.5 ms and no longer 2.9. A game without glass pays nothing.
 
 ## 4,096 lamps
 

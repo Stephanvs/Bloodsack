@@ -36,6 +36,14 @@ float4 whole_cut_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
     return float4(min(x.direct + x.around, 60000), 1);
 }
 
+// What a pane leaves of the light from behind it. `glass_fs` then adds what the pane itself sends.
+[shader("fragment")]
+float4 veil_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
+{
+    Lit x = look(i, front, false);
+    return float4(lerp(1, x.passes, x.alpha), 1);
+}
+
 [shader("fragment")]
 float4 glass_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
 {

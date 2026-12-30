@@ -86,6 +86,50 @@ priv fn cast(models: Vec<Vec<light.Tri>>, placed: Vec<light.Placed>, rays: Vec<f
     g.read_f32(found, 0, (rays.len() / 2).to_u32())?
 }
 
+/// A lamp that flies ahead of its map reaches places past the map's end. What was drawn in their direction stands in the way
+/// there too, and where nothing was drawn it is light. The map holds the same in all directions: nothing, or a wall 4 metres away.
+test "a wall in a lamp's map throws its shadow past the end of the map, and an empty map throws none" {
+    provide { platform.Plain, gpu.Checked } {
+        for backend in [platform.Backend.Direct3d12, .Vulkan] {
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend)?
+            defer g.close()
+            // Before the wall, behind it, and past the end at 10 metres. Then the same for a lamp with a size.
+            let places: Vec<f32> = []
+            for radius in [0.0f32, 0.1] { for far in [2.0f32, 6.0, 9.9, 10.5, 14.0] { for way in [math.Vec3.X, math.Vec3.new(0.3, -0.5, 0.8).normalize_or_zero()] { for v in [way.x * far, way.y * far, way.z * far, radius] { places.push(v) } } } }
+            let map = g.texture(gpu.TextureSpec { width: 192, height: 192, format: .Depth32, uses: gpu.TextureUse { sampled: true, target: true } })?
+            let compare = g.sampler(gpu.SamplerSpec { compare: .Some(.LessEqual) })?
+            let sharp = g.sampler(gpu.SamplerSpec { smooth: false })?
+            let given = g.buffer((places.len() * 4).to_u32(), compute_read: true)?
+            let found = g.buffer((places.len() * 4).to_u32(), compute_write: true, compute_read: true)?
+            let x = g.compute(shadow_test_cs())?
+            // The depth of 4 metres straight ahead: `map_depth` in `lamp_shadow.slangh`.
+            for (depth, wall) in [(1.0f32, false), (10.0 / 9.98 * (1.0 - 0.02 / 4.0), true)] {
+                let staging = g.staging(4096)?
+                let c = g.commands()?
+                staging.f32s(g, given, 0, places)
+                staging.flush(g, mut c)
+                c.render([], .Some(gpu.DepthTarget { texture: map, clear: .Some(depth), keep: true })).end()
+                let pass = c.compute([], [found])
+                pass.bind(x)
+                pass.textures([gpu.Sampled { texture: map, sampler: compare }, gpu.Sampled { texture: map, sampler: sharp }])
+                pass.buffers([given])
+                pass.dispatch(1)
+                pass.end()
+                let done = try c.submit_and_wait(g)
+                g.release_staging(move staging)
+                done?
+                let lit = g.read_f32(found, 0, places.len().to_u32())?
+                for i in 0..places.len() / 4 {
+                    let far = math.Vec3.new(places[i * 4], places[i * 4 + 1], places[i * 4 + 2]).length()
+                    assert lit[i * 4] == (if wall && far > 5.0 { 0.0 } else { 1.0 })
+                }
+            }
+        }
+    }
+}
+
 /// Pixels across to draw, and across the picture that comes back.
 @derive(Copy)
 priv struct Sizes { width: u32 = 384, small: u32 = 384 }
@@ -540,9 +584,321 @@ test "glass finds its lamps in the lists, on both backends" {
 priv fn panes(backend: platform.Backend, s: sack.Scene) -> Vec<u8> needs { platform.Plain, gpu.Driver, render.Passes } fails { platform.Error, gpu.Error } {
     let b = Bench.open(backend)?
     defer b.shut()
-    b.renderer.add_model(mut b.gpu, "pane", render.Model.box(math.Vec3.new(2.0, 1.4, 0.02), render.Material { color: sack.Color { r: 0.9, g: 0.95, b: 1.0, a: 0.5 }, roughness: 0.4, cover: .Glass }))?
+    b.renderer.add_model(mut b.gpu, "pane", render.Model.box(math.Vec3.new(2.0, 1.4, 0.02), render.Material { color: sack.Color { r: 0.9, g: 0.95, b: 1.0, a: 0.5 }, roughness: 0.4, cover: .Fade }))?
     for _ in 0..3 { let _ = b.renderer.snapshot(mut b.gpu, s, 480, 270)? }
     b.renderer.snapshot(mut b.gpu, s, 480, 270)?
+}
+
+/// Glass that lets nothing through must look as the same pane does when it is solid: the shadow of the post, the soft lamp
+/// and the light that has bounced in from the next room. The solid pane is held against the path tracer by other tests.
+@timeout(ms: 180000)
+test "glass that lets nothing through is lit as a solid pane, on both backends" {
+    let paint = render.Material { color: sack.Color.rgb(0.7, 0.6, 0.5), roughness: 0.35 }
+    for backend in [platform.Backend.Direct3d12, .Vulkan] {
+        provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}) } {
+            let where_ = pane_shot(backend, paint, .Some(render.Material { color: sack.Color.rgb(0.0, 1.0, 0.0), flat: true }), 2)?
+            let solid = pane_shot(backend, paint, .None, 60)?
+            let glass = pane_shot(backend, paint, .Some(render.Material { cover: .Fade, ..paint }), 60)?
+            let (count, off, all, dark) = (0u64, 0.0f64, 0.0f64, 0u64)
+            for i in 0..solid.pixels.len() {
+                let m = where_.pixels[i]
+                if m.y < 0.99 || m.x > 0.01 { continue }
+                let (a, b) = (bright(solid.pixels[i]), bright(glass.pixels[i]))
+                count += 1
+                all += a.to_f64()
+                off += (a - b).abs().to_f64()
+                if a < 0.5 { dark += 1 }
+            }
+            assert count > 1000 && off / all < 0.05
+        }
+    }
+}
+
+/// What stands where the camera looks, as the mean of the middle of the picture.
+priv fn middle_of(backend: platform.Backend, s: sack.Scene, move models: Vec<platform.NamedModel>, frames: u32) -> math.Vec3 needs { platform.Plain, gpu.Driver, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    b.load(Adopted { scene: s.clone(), models: move models })?
+    let p = read_layer(mut b.gpu, mut b.renderer, s, Shot { width: 192, height: 128, frames }, "hdr", 192)?
+    middle_in(p)
+}
+
+/// The mean of the 8 by 8 pixels in the middle of a picture that is 192 pixels wide.
+priv fn middle_in(p: reference.Picture) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for y in 60..68u64 { for x in 92..100u64 { sum = sum.add(p.pixels[y * 192 + x]) } }
+    sum.scale(1.0 / 64.0)
+}
+
+priv fn mean_in(p: reference.Picture) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for c in p.pixels { sum = sum.add(c) }
+    sum.scale(1.0 / p.pixels.len().to_f32())
+}
+
+/// The alpha of a material says nothing about glass, so the tests give it one that would show.
+priv const GREEN: sack.Color = sack.Color { r: 0.2, g: 0.75, b: 0.5, a: 0.35 }
+priv const CLEAR: f32 = 0.9
+
+/// Whether `after` is `before` times what a green pane lets through, or the same as `before`.
+priv fn is_tinted(before: math.Vec3, after: math.Vec3, tinted: bool, slack: f32) -> bool {
+    for (a, b, k) in [(before.x, after.x, GREEN.r), (before.y, after.y, GREEN.g), (before.z, after.z, GREEN.b)] {
+        let share = if tinted { k * CLEAR * 0.96 } else { 1.0 }
+        if a <= 0.001 || (b / a / share - 1.0).abs() > slack { return false }
+    }
+    true
+}
+
+priv fn told(all: Vec<math.Vec3>) -> str {
+    let out = ""
+    for v in all { out.push("(${v.x} ${v.y} ${v.z}) ") }
+    out
+}
+
+priv fn block(size: math.Vec3, m: render.Material) -> render.Model { render.Model.box(size, m) }
+
+/// Behind the pane stands a board that glows. Nothing else gives light, so the pane adds nothing of its own.
+@timeout(ms: 180000)
+test "what is seen through glass takes on its colour, with the layer and without, on both backends" {
+    let paint = render.Material { color: sack.Color.BLACK, glow: sack.Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 } }
+    for backend in [platform.Backend.Direct3d12, .Vulkan] {
+        for layered in [false, true] {
+            let seen: Vec<math.Vec3> = []
+            for (there, two_sided) in [(false, false), (true, false), (true, true)] {
+                let s = sack.Scene.new()
+                s.adapts = false
+                s.sky.light = 0.0
+                s.look(math.Vec3.new(0.0, 0.0, 4.0), math.Vec3.ZERO)
+                s.model(sack.Model { path: "board" }, sack.Transform3 { pos: math.Vec3.new(0.0, 0.0, -1.0) }, key: 1)
+                if there { s.model(sack.Model { path: "pane" }, sack.Transform3 {}, key: 2) }
+                let models: Vec<platform.NamedModel> = [
+                    platform.NamedModel { path: "board", model: block(math.Vec3.new(8.0, 8.0, 0.1), paint) }
+                    platform.NamedModel { path: "pane", model: block(math.Vec3.new(2.0, 2.0, 0.02), render.Material { color: GREEN, cover: .Glass { clear: CLEAR }, two_sided }) }
+                ]
+                seen.push(if layered { provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}) } { middle_of(backend, s, move models, 3)? } } else { provide { platform.Plain, gpu.Checked } { middle_of(backend, s, move models, 3)? } })
+            }
+            assert is_tinted(seen[0], seen[1], true, 0.02)
+            // Glass with two sides counts on both.
+            assert is_tinted(seen[0].scale(CLEAR * 0.96), math.Vec3.new(seen[2].x / GREEN.r, seen[2].y / GREEN.g, seen[2].z / GREEN.b), true, 0.04)
+        }
+    }
+}
+
+/// Everything around is white and equally bright. White glass sends on what it does not let through, so it cannot be seen there,
+/// however much of the light passes. Its near side has to dim what its far side sends.
+@timeout(ms: 180000)
+test "white glass with two sides is no brighter than the white around it" {
+    for layered in [false, true] {
+        for clear in [0.0f32, 0.3, 0.9] {
+            let s = sack.Scene.new()
+            s.adapts = false
+            s.sky = sack.Sky { top: sack.Color.WHITE, side: sack.Color.WHITE, ground: sack.Color.WHITE, light: 1.0 }
+            s.look(math.Vec3.new(0.0, 0.0, 3.0), math.Vec3.ZERO)
+            // Something has to be in the scene for a sky to be drawn. It lies behind the camera.
+            s.model(sack.BALL, sack.Transform3 { pos: math.Vec3.new(0.0, 0.0, 40.0) }, key: 2)
+            let empty = provide { platform.Plain, gpu.Checked } { middle_of(.Direct3d12, s, [], 3)? }
+            s.model(sack.Model { path: "ball" }, sack.Transform3 {}, key: 1)
+            let models: Vec<platform.NamedModel> = [platform.NamedModel { path: "ball", model: render.Model.ball_of(1.0, 48, render.Material { roughness: 0.6, cover: .Glass { clear }, two_sided: true }) }]
+            let seen = if layered { provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}) } { middle_of(.Direct3d12, s, move models, 20)? } } else { provide { platform.Plain, gpu.Checked } { middle_of(.Direct3d12, s, move models, 3)? } }
+            // With the layer the far side lies in the light that its rays find inside the ball. What the glass itself scatters there is
+            // missing, so it is a little darker.
+            assert seen.y < empty.y * 1.01 && seen.y > empty.y * (if layered { 0.8 } else { 0.99 })
+        }
+    }
+}
+
+/// A lamp under a shade, and a single sheet. Whether glass counts must not depend on who asks: the floor in the light of the lamp,
+/// or a ray that bounces. `floor` and `room` are the light of a lamp and what bounces in the next room, without the glass and with it.
+@timeout(ms: 180000)
+test "a lamp shade and a sheet of glass colour the floor and what bounces alike" {
+    let paint = render.Material { color: GREEN, cover: .Glass { clear: CLEAR } }
+    let up = math.Quat.from_rotation_x(std.f32.PI / 2.0)
+    let lamp = math.Vec3.new(1.2, 2.0, -2.4)
+    // The front of a sheet looks along Z here, into the camera's room, or away from it.
+    for (what, model, place, tinted) in [
+        ("shade", block(math.Vec3.new(0.2, 0.2, 0.2), paint), sack.Transform3 { pos: lamp }, true)
+        ("sheet toward the room", render.Model.ground(2.2, paint), sack.Transform3 { pos: math.Vec3.new(-0.5, 1.05, 0.0), rotation: up }, true)
+        ("sheet from behind", render.Model.ground(2.2, paint), sack.Transform3 { pos: math.Vec3.new(-0.5, 1.05, 0.0), rotation: math.Quat.from_rotation_x(-std.f32.PI / 2.0) }, false)
+    ] {
+        let (floor, room): (Vec<math.Vec3>, Vec<math.Vec3>) = ([], [])
+        for there in [false, true] {
+            let a = adopt(two_rooms(true))
+            a.models.push(platform.NamedModel { path: "glass", model: model.clone() })
+            if there { a.scene.model(sack.Model { path: "glass" }, place, key: 901) }
+            // Through the door the lamp reaches this place on the floor. The pictures show it from this side of the door.
+            a.scene.look(math.Vec3.new(-1.4, 1.5, 2.5), math.Vec3.new(-0.95, 0.0, 0.55))
+            provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}), DirectOnly } {
+                let b = Bench.open(.Direct3d12)?
+                defer b.shut()
+                b.load(a)?
+                floor.push(middle_in(read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames: 3 }, "hdr", 192)?))
+            }
+            a.scene.look(math.Vec3.new(1.5, 1.5, 0.6), math.Vec3.new(-1.0, 1.0, 3.5))
+            provide { platform.Plain, light.Dynamic(light.Options {}) } {
+                let b = Bench.open(.Direct3d12)?
+                defer b.shut()
+                b.load(a)?
+                room.push(mean_in(read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames: 90 }, "ambient", 48)?))
+            }
+        }
+        assert is_tinted(floor[0], floor[1], tinted, 0.02) && is_tinted(room[0], room[1], tinted, 0.08)
+    }
+}
+
+/// The room gets all its light through one door, from the sun and the sky, and a green pane fills it.
+@timeout(ms: 180000)
+test "light of the sun and of the sky that bounces behind glass has its colour" {
+    for sun in [true, false] {
+        let seen: Vec<math.Vec3> = []
+        for there in [false, true] {
+            let s = scene_named("doorway") ?? two_rooms(true)
+            if !sun { s.lights.clear() }
+            let a = adopt(s)
+            a.scene.look(math.Vec3.new(0.5, 1.5, -2.0), math.Vec3.new(0.6, 1.0, 2.4))
+            a.models.push(platform.NamedModel { path: "pane", model: block(math.Vec3.new(1.0, 2.05, 0.02), render.Material { color: GREEN, cover: .Glass { clear: CLEAR } }) })
+            if there { a.scene.model(sack.Model { path: "pane" }, sack.Transform3 { pos: math.Vec3.new(-0.7, 1.025, -2.5) }, key: 901) }
+            provide { platform.Plain, light.Dynamic(light.Options {}) } {
+                let b = Bench.open(.Direct3d12)?
+                defer b.shut()
+                b.load(a)?
+                seen.push(mean_in(read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames: 90 }, "ambient", 48)?))
+            }
+        }
+        assert is_tinted(seen[0], seen[1], true, 0.08)
+    }
+}
+
+/// A game lets a window dissolve by the alpha of the colour that the scene gives it. At 0 it is gone for the eye, for the floor and
+/// for what bounces.
+@timeout(ms: 180000)
+test "a pane that has faded away colours nothing any more" {
+    let seen: Vec<math.Vec3> = []
+    for there in [false, true] {
+        provide { platform.Plain, light.Dynamic(light.Options {}) } {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let a = adopt(two_rooms(true))
+            a.models.push(platform.NamedModel { path: "pane", model: block(math.Vec3.new(1.0, 2.1, 0.02), render.Material { color: GREEN, cover: .Glass { clear: CLEAR } }) })
+            if there { a.scene.model(sack.Model { path: "pane" }, sack.Transform3 { pos: math.Vec3.new(-0.5, 1.05, 0.0) }, color: sack.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }, key: 901) }
+            b.load(a)?
+            seen.push(mean_in(read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames: 60 }, "hdr", 48)?))
+        }
+    }
+    assert is_tinted(seen[0], seen[1], false, 0.01)
+}
+
+/// A pane lies in the air over a floor, and light falls from above. The camera looks at the floor from under the pane, then at
+/// a block that lies on the pane, which the light reaches first.
+@timeout(ms: 180000)
+test "light that falls through glass takes on its colour, and what is before the glass does not" {
+    let chalk = render.Material { color: sack.Color.rgb(0.6, 0.6, 0.6), roughness: 1.0 }
+    for backend in [platform.Backend.Direct3d12, .Vulkan] {
+        for sun in [false, true] {
+            for (eye, target, tinted) in [
+                (math.Vec3.new(0.4, 0.6, 3.0), math.Vec3.new(0.4, 0.0, 0.1), true)
+                (math.Vec3.new(-0.3, 2.6, 2.0), math.Vec3.new(-0.3, 1.31, 0.0), false)
+                (math.Vec3.new(2.2, 0.8, 3.0), math.Vec3.new(2.2, 0.0, 0.1), false)
+            ] {
+                let seen: Vec<math.Vec3> = []
+                for there in [false, true] {
+                    let s = sack.Scene.new()
+                    s.adapts = false
+                    s.sky.light = 0.0
+                    s.look(eye, target)
+                    if sun { s.sun(math.Vec3.new(0.05, -1.0, 0.03), sack.Light.sunlight(4.0)) } else { s.light(sack.Light { form: .Ball { radius: 0.05 }, intensity: 30.0, range: 12.0 }, sack.Transform3 { pos: math.Vec3.new(0.2, 3.5, 0.0) }) }
+                    s.model(sack.Model { path: "floor" }, sack.Transform3 { pos: math.Vec3.new(0.0, -0.05, 0.0) }, key: 1)
+                    s.model(sack.Model { path: "block" }, sack.Transform3 { pos: math.Vec3.new(-0.3, 1.16, 0.0) }, key: 2)
+                    if there { s.model(sack.Model { path: "pane" }, sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 0.0) }, key: 3) }
+                    let models: Vec<platform.NamedModel> = [
+                        platform.NamedModel { path: "floor", model: block(math.Vec3.new(8.0, 0.1, 8.0), chalk) }
+                        platform.NamedModel { path: "block", model: block(math.Vec3.new(0.8, 0.3, 0.8), chalk) }
+                        platform.NamedModel { path: "pane", model: block(math.Vec3.new(1.8, 0.02, 1.8), render.Material { color: GREEN, cover: .Glass { clear: CLEAR } }) }
+                    ]
+                    seen.push(provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}), DirectOnly } { middle_of(backend, s, move models, 3)? })
+                }
+                assert is_tinted(seen[0], seen[1], tinted, 0.02)
+            }
+        }
+    }
+}
+
+/// The lamp hangs in the next room, and a green pane fills the door. All light in this room has come through it, and a little
+/// has gone back and forth. So each colour is what it is without the pane, times what the pane lets through. The camera looks away
+/// from the door, because what is behind the pane has its own light.
+@timeout(ms: 180000)
+test "light that bounces through glass takes on its colour" {
+    for how in [light.Options {}, light.Options { tier: .Low }] {
+        let sums: Vec<math.Vec3> = []
+        for there in [false, true] {
+            provide { platform.Plain, light.Dynamic(how) } {
+                let b = Bench.open(.Direct3d12)?
+                defer b.shut()
+                let a = adopt(two_rooms(true))
+                a.scene.look(math.Vec3.new(1.5, 1.5, 0.6), math.Vec3.new(-1.0, 1.0, 3.5))
+                a.models.push(platform.NamedModel { path: "pane", model: block(math.Vec3.new(1.0, 2.1, 0.02), render.Material { color: GREEN, cover: .Glass { clear: CLEAR } }) })
+                if there { a.scene.model(sack.Model { path: "pane" }, sack.Transform3 { pos: math.Vec3.new(-0.5, 1.05, 0.0) }, key: 901) }
+                b.load(a)?
+                let p = read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames: 90 }, "ambient", 48)?
+                let sum = math.Vec3.ZERO
+                for c in p.pixels { sum = sum.add(c) }
+                sums.push(sum.scale(1.0 / p.pixels.len().to_f32()))
+            }
+        }
+        assert is_tinted(sums[0], sums[1], true, 0.08)
+    }
+}
+
+/// Clear glass scatters nothing, so all that a lamp shows in it is the highlight. It must be that of a black board with the same
+/// polish, however much light the glass lets through.
+@timeout(ms: 180000)
+test "a highlight on clear glass is as strong as on a solid thing" {
+    let seen: Vec<math.Vec3> = []
+    for cover in [render.Cover.Solid, .Glass { clear: 1.0 }] {
+        let s = sack.Scene.new()
+        s.adapts = false
+        s.sky.light = 0.0
+        s.look(math.Vec3.new(0.0, 0.0, 3.0), math.Vec3.ZERO)
+        s.light(sack.Light { intensity: 5.0, range: 12.0 }, sack.Transform3 { pos: math.Vec3.new(0.1, 0.1, 3.0) })
+        s.model(sack.Model { path: "pane" }, sack.Transform3 {}, key: 1)
+        let color = if cover == .Solid { sack.Color.BLACK } else { sack.Color.WHITE }
+        let models: Vec<platform.NamedModel> = [platform.NamedModel { path: "pane", model: block(math.Vec3.new(2.0, 2.0, 0.02), render.Material { color, roughness: 0.3, cover }) }]
+        seen.push(provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}) } { middle_of(.Direct3d12, s, move models, 3)? })
+    }
+    assert seen[0].y > 0.01 && (seen[1].y / seen[0].y - 1.0).abs() < 0.02
+}
+
+/// Glass once took its light from the sky wherever it stood, so a pane shone in a cellar.
+@timeout(ms: 180000)
+test "a pane in a closed room shows nothing of the sky outside" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let seen: Vec<f64> = []
+        for closed in [true, false] {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let s = sealed(0.1)
+            // Without its ceiling the room is as bright as the day.
+            if !closed { s.shapes = [s.shapes[i] for i in 0..s.shapes.len() if i != 2] }
+            let a = adopt(s)
+            a.models.push(platform.NamedModel { path: "pane", model: render.Model.box(math.Vec3.new(1.6, 1.4, 0.02), render.Material { color: sack.Color { r: 0.8, g: 0.9, b: 1.0, a: 0.5 }, roughness: 0.1, cover: .Fade }) })
+            a.scene.model(sack.Model { path: "pane" }, sack.Transform3 { pos: math.Vec3.new(0.0, 1.3, 0.0), rotation: math.Quat.from_rotation_y(0.8) }, key: 901)
+            b.load(a)?
+            let p = read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames: 50 }, "hdr", 192)?
+            let sum = 0.0f64
+            for c in p.pixels { sum += c.y.to_f64() }
+            seen.push(sum)
+        }
+        assert seen[1] > 0.0 && seen[0] < seen[1] * 0.0005
+    }
+}
+
+priv fn bright(c: math.Vec3) -> f32 { c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722 }
+
+priv fn pane_shot(backend: platform.Backend, pane: render.Material, front: Option<render.Material>, frames: u32) -> reference.Picture needs { platform.Plain, gpu.Driver, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let a = pane_room(pane, front)
+    b.load(a)?
+    read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 192, height: 128, frames }, "hdr", 192)?
 }
 
 /// Light is kept in 16-bit floats, which end at 65,504. At noon a sign with a glow of 40 gives off more than a million

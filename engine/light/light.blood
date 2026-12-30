@@ -70,6 +70,8 @@ pub struct State {
     priv resized: bool = false
     /// Shadow maps of lamps drawn in the last frame.
     pub maps_drawn: u64 = 0
+    /// The last map that could go to a lamp without one did.
+    priv helped: bool = false
 }
 
 /// Textures and buffers that outlive a frame and belong to no plan.
@@ -86,6 +88,7 @@ priv struct Kit {
     none: gpu.Buffer
     atlas: gpu.Texture
     lobes: gpu.Texture
+    tints: Tints
     field: FieldKit
 }
 
@@ -121,6 +124,7 @@ pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver
             "opaque" | "given" if large_enough(f.view.picture_width, f.view.picture_height) => without_lamps(mut g, mut c, mut f)?
             "light lamps" => std.sync.Shared.with_mutex(held) { mut s => prepare_lamps(mut s, mut g, mut c, mut f)? }
             "light shadows" => std.sync.Shared.with_mutex(held) { mut s => draw_maps(mut s, mut g, mut c, mut f)? }
+            "light glass" => std.sync.Shared.with_mutex(held) { mut s => draw_tints(mut s, mut g, mut c, mut f)? }
             "light depth" => std.sync.Shared.with_mutex(held) { mut s => halve(mut s, mut g, mut c, mut f)? }
             "light lists" => std.sync.Shared.with_mutex(held) { mut s => list_lamps(mut s, mut g, mut c, mut f)? }
             "light direct" => std.sync.Shared.with_mutex(held) { mut s => shine_lamps(mut s, mut g, mut c, mut f)? }
@@ -152,6 +156,8 @@ fn add_passes(how: Options, mut plan: render.Plan) {
     plan.pass("light lists", at: .Shadow, by: .Compute, reads: [render.ADDED_LAMPS])
     plan.pass("light field", at: .Shadow, by: .Compute, reads: ["environment"])
     plan.pass("light shadows", at: .Shadow)
+    // After it, and after the sun's maps.
+    plan.pass("light glass", at: .Shadow, reads: ["shadow"])
     // `.Both`, so that what is kept starts out black.
     plan.pass("light depth", at: .Ambient, by: .Both, reads: ["depth", "surface"], makes: [
         render.Make { name: "half surface", size: .Half, keep: true }
@@ -233,6 +239,7 @@ priv fn open_kit(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, world: u64) 
         atlas: g.texture(gpu.TextureSpec { width: s.atlas.side, height: s.atlas.side, format: .Depth32, uses: gpu.TextureUse { sampled: true, target: true } })?
         none: g.buffer(64, BOTH)?
         lobes: g.texture(gpu.TextureSpec { width: LOBES.to_u32(), height: LOBES.to_u32(), format: .Rgba32Float })?
+        tints: Tints.open(mut g, mut c, .None)?
         field: FieldKit.open(mut g, mut c, s.how.tier)?
     }
     g.name_texture(k.atlas, "lamp shadows")
@@ -378,20 +385,27 @@ fn list_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.F
     p.end()
 }
 
+/// Looks at a lamp's shadow map for one place.
+fn lamp_taps(t: Tier) -> f32 { match t { .High => 24.0, .Medium => 12.0, .Low => 6.0 } }
+
 fn shine_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
     let .Some(k) = s.kit else { return }
-    let x = f.pipeline(mut g, "light direct") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: direct_fs(), outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] } }?
+    let panes = k.tints.there
+    let x = f.pipeline(mut g, if panes { "light direct, panes" } else { "light direct" }) { =>
+        gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: if panes { direct_panes_fs() } else { direct_fs() }, outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] }
+    }?
     let (sx, sy) = slopes(f.view)
-    let (sun, lamp, close): (f32, f32, f32) = match s.how.tier { .High => (32.0, 24.0, 12.0), .Medium => (20.0, 12.0, 8.0), .Low => (12.0, 6.0, 0.0) }
+    let (sun, close): (f32, f32) = match s.how.tier { .High => (32.0, 12.0), .Medium => (20.0, 8.0), .Low => (12.0, 0.0) }
     c.fragment_uniform(1, f.shadow_numbers())
-    c.fragment_uniform(2, [sun, lamp, 0.0, 0.0, sx, sy, close, if s.how.show == .LampCount { 1.0 } else { 0.0 }])
+    c.fragment_uniform(2, [sun, lamp_taps(s.how.tier), 0.0, 0.0, sx, sy, close, if s.how.show == .LampCount { 1.0 } else { 0.0 }])
     let sun_map = f.texture("shadow")
-    let maps = [
+    let maps: Vec<gpu.Sampled> = [
         f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy")
         gpu.Sampled { texture: sun_map, sampler: f.compare }, gpu.Sampled { texture: sun_map, sampler: f.sharp }
         gpu.Sampled { texture: k.atlas, sampler: f.compare }, gpu.Sampled { texture: k.atlas, sampler: f.sharp }
         gpu.Sampled { texture: k.lobes, sampler: f.smooth }, f.whole("half depth")
     ]
+    if panes { for t in [k.tints.sun, k.tints.lamps] { maps.push(gpu.Sampled { texture: t, sampler: f.smooth }) } }
     let p = f.render(mut c, ["hdr"], "")
     p.bind(x)
     p.textures(maps)

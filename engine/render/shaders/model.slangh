@@ -1,27 +1,20 @@
-// What light does to a point of a model. With `LAMP_LISTS` it asks only the lamps that reach the pixel's tile, from
-// the three buffers of `World.lists`, and without it every lamp of the scene.
+// What a model's surface is at a pixel, and the renderer's own light on it.
+//
+// A layer that lights see-through models itself, by `World.glass_light`, sets `MAPS` to the number of textures that its
+// shader reads and then includes this. It calls `look` and adds its own light.
 #ifndef MODEL_SLANGH
 #define MODEL_SLANGH
-#ifdef LAMP_LISTS
-#include "lamp_lists.slangh"
-#else
 #include "lighting.slangh"
-#endif
+#include "piece.slangh"
 #include "taps.slangh"
 #include "thin.slangh"
 
-struct Material
-{
-    float4 base;
-    float4 glow;        // emitted colour, and its strength
-    float4 kind;        // metallic, roughness, normal scale, occlusion strength
-    uint4 thin;         // what alpha is tested against in smaller copies of the picture
-    float4 place;       // scale and offset of texture places
-    float cutoff;
-    uint mode;          // 0 solid, 1 cut out, 2 see-through
-    uint flags;         // 1: ignores light, 2: has pictures; the upper half is `Thin.dots` in steps of 1/1024
-    uint sides;         // width and height of the colour picture, 16 bits each
-};
+// Buffers are numbered after the textures.
+#ifndef MAPS
+#define MAPS 8
+#define OWN_LIGHT
+#endif
+#define BUFFER_AT(T, name, n) FRAGMENT_STORAGE(T, name, n)
 
 FRAGMENT_FRAME;
 FRAGMENT_UNIFORM(Shadows, shadows, 1);
@@ -36,51 +29,24 @@ FRAGMENT_SAMPLED(Sampler2D, occlusion_map, 4);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, shadow, 5);
 FRAGMENT_SAMPLED(Sampler2D, environment, 6);
 FRAGMENT_SAMPLED(Sampler2D, energy, 7);
-FRAGMENT_STORAGE(StructuredBuffer<Material>, materials, 8);
-#ifdef LAMP_LISTS
-FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 9);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, lamp_bits, 10);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, lamp_steps, 11);
-#else
+BUFFER_AT(StructuredBuffer<Material>, materials, MAPS);
+#ifdef OWN_LIGHT
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 9);
 #endif
 
-struct Seen
+struct Lit
 {
-    float4 pos : SV_Position;
-    float4 at : TEXCOORD0;
-    float3 normal : TEXCOORD1;
-    float4 tangent : TEXCOORD2;
-    float2 uv : TEXCOORD3;
-    float3 now : TEXCOORD4;
-    float3 last : TEXCOORD5;
-    float4 tint : TEXCOORD6;
-    nointerpolation float key : TEXCOORD7;
+    float3 direct;      // what it gives off, and then the light from the sun and from lamps
+    float3 around;      // light from everywhere else
+    float alpha;
+    Surface s;          // `s.roughness` is -1 when it ignores light
+    float open;         // the material's own occlusion
+    float3 flat_n;      // the normal without bumps
+    float3 passes;      // the share of the light from behind that glass lets through
 };
 
-struct Lit { float3 direct; float3 around; float alpha; Surface s; float open; };
-
-// Light that comes straight from the sun and from lamps.
-float3 direct_light(Seen i, Surface s, float3 flat_n)
-{
-#ifdef LAMP_LISTS
-    float3 sum = sun_direct(frame, shadows, shadow, s, i.at.xyz, flat_n, i.at.w);
-    uint shone = 0;
-    EACH_LAMP(k, i.pos, i.at.w, lamp_bits, lamp_steps) {
-        // Leaves the innermost loop. What is left is one look for each 32 lamps.
-        if (shone >= MOST_ASKED) break;
-        float3 lit = lamp_direct(lamps[k], s, i.at.xyz, flat_n);
-        if (!any(lit > 0)) continue;
-        sum += lit;
-        shone++;
-    }
-    return sum;
-#else
-    return light_direct(frame, shadows, shadow, lights, s, i.at.xyz, flat_n, i.at.w);
-#endif
-}
-
-Lit shade(Seen i, bool front, bool cut)
+// The surface, before any light falls on it.
+Lit look(Seen i, bool front, bool cut)
 {
     Material m = materials[part.material];
     float2 uv = i.uv * m.place.xy + m.place.zw;
@@ -113,16 +79,37 @@ Lit shade(Seen i, bool front, bool cut)
     o.alpha = base.a;
     o.open = lerp(1, read(occlusion_map, uv, taps).r, m.kind.w);
     o.s = surface_of(base.rgb, saturate(m.kind.x * kind.b), rough, n, view, energy);
-    float3 glow = read(glow_map, uv, taps).rgb * m.glow.rgb * m.glow.a;
+    o.flat_n = flat_n;
+    o.around = 0;
+    o.passes = 0;
+    if (m.mode == 3) {
+        // Glass has no alpha of its own. A game lets a pane fade by the colour of the instance.
+        o.alpha = i.tint.a;
+        // What enters is what the coat does not send back. A part of it passes, and the rest is scattered.
+        float coat, kept;
+        float3 metal;
+        o.s.metallic = 0;
+        gains(o.s, coat, metal, kept);
+        o.passes = base.rgb * m.cutoff * kept;
+        o.s.base *= 1 - m.cutoff;
+    }
+    o.direct = read(glow_map, uv, taps).rgb * m.glow.rgb * m.glow.a * glow_shown(frame);
     if ((m.flags & 1) != 0) {
         // Shown as it was painted: the exposure comes out again.
-        o.direct = base.rgb + glow * glow_shown(frame);
-        o.around = 0;
+        o.direct += o.s.base;
         o.s.roughness = -1;   // so that a pass which lights `surface` leaves it alone
-        return o;
     }
-    o.direct = direct_light(i, o.s, flat_n) * frame.expose.x + glow * glow_shown(frame);
+    return o;
+}
+
+#ifdef OWN_LIGHT
+Lit shade(Seen i, bool front, bool cut)
+{
+    Lit o = look(i, front, cut);
+    if (o.s.roughness < 0) return o;
+    o.direct += light_direct(frame, shadows, shadow, lights, o.s, i.at.xyz, o.flat_n, i.at.w) * frame.expose.x;
     o.around = light_around(environment, o.s) * o.open * frame.expose.x;
     return o;
 }
+#endif
 #endif

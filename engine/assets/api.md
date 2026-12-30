@@ -348,6 +348,9 @@ pub struct Model {
     pub clips: Vec<Clip> = []
     pub cameras: Vec<Camera> = []
     pub lights: Vec<Light> = []
+    /// What the file asks for and the engine cannot show, in words. The model is of use all the same. A store has these lines among
+    /// its `problems`.
+    pub notes: Vec<str> = []
 }
 
 /// One set of nodes to show together.
@@ -521,6 +524,8 @@ pub struct Material {
     pub emissive: math.Vec3 = math.Vec3.ZERO
     pub emissive_map: Option<Slot<ColorTexture>> = .None
     pub alpha: Alpha = .Opaque
+    /// The share of light that passes through and takes on the base colour: 0 for all but glass. Glass takes no notice of `alpha`.
+    pub clear: f32 = 0.0
     pub double_sided: bool = false
     /// Shows the base colour and ignores light.
     pub unlit: bool = false
@@ -700,7 +705,7 @@ pub fn Sound.duration(s: Sound) -> f32
 ///
 /// The other fields are `metallic`, `metallic_roughness_map`, `normal_scale`, `occlusion_map`,
 /// `occlusion_strength`, `emissive`, `emissive_map`, `alpha` (`"opaque"`, `"mask"` or `"blend"`), `cutoff`,
-/// `double_sided`, `unlit`, `wrap` (`"repeat"`, `"mirror"` or `"clamp"`) and `filter` (`"linear"` or
+/// `clear` (for glass, from 0 to 1), `double_sided`, `unlit`, `wrap` (`"repeat"`, `"mirror"` or `"clamp"`) and `filter` (`"linear"` or
 /// `"nearest"`). They mean what the fields of `Material` mean.
 @derive(Eq)
 pub struct MaterialFile {
@@ -870,7 +875,7 @@ pub fn Assets.upload_bytes(a: Assets, u: Upload) -> Vec<u8>
 
 ```blood
 /// Rises when the format changes. A file of another version is refused and must be baked again.
-pub const BAKE_VERSION: u32 = 2
+pub const BAKE_VERSION: u32 = 3
 
 /// What kind of asset a file or a handle is.
 @derive(Copy, Eq, Show, sack.Saved)

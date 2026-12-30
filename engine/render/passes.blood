@@ -102,7 +102,7 @@ priv fn shadow(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dr
             let (first, count) = f.world.pieces_of(m)
             for k in first..first + count {
                 let x = f.world.pieces[k]
-                if x.mode == 2 { continue }
+                if x.see_through() { continue }
                 let want = if x.mode == 1 { if x.bends { bent_cut } else { cut } } else if x.bends { bent } else { plain }
                 if bound != .Some(want) {
                     p.bind(want)
@@ -142,19 +142,37 @@ priv fn solid_spec(bends: bool, cut: bool, two_sided: bool) -> gpu.GraphicsSpec 
     }
 }
 
-priv fn glass_spec(bends: bool, listed: bool) -> gpu.GraphicsSpec {
+/// A pipeline for see-through models. Those that fade cover what is behind them. Glass first multiplies it by what it lets
+/// through, with `veil_fs`, and then adds its own light. Kinds 2 and 3 are the near side of glass, and 4 and 5 the far side.
+priv fn glass_spec(kind: u64, blend: gpu.Blend, move light: gpu.Shader) -> gpu.GraphicsSpec {
+    let bends = kind & 1 != 0
     gpu.GraphicsSpec {
-        vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: if listed { glass_lists_fs() } else { glass_fs() }
-        slots: slots_of(bends), outputs: [gpu.Output { format: .Rgba16Float, blend: .Alpha }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
+        vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: move light
+        slots: slots_of(bends), outputs: [gpu.Output { format: .Rgba16Float, blend }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
+        cull: if kind < 2 { .None } else if kind < 4 { .Back } else { .Front }
     }
 }
 
-/// Binds the textures and tables that light a piece.
-priv fn bind_material(mut c: gpu.Commands, mut p: gpu.RenderPass, f: Frame, x: Piece, light: [gpu.Sampled; 3]) needs { gpu.Driver } {
-    let all: [gpu.Sampled; 8] = [light[0]; 8]
+/// The kinds of pipelines that draw a see-through piece, in their order. The odd ones bend. Glass with two sides is drawn in two
+/// rounds, because the near side dims what the far side sends.
+priv fn glass_kinds(x: Piece) -> Vec<u64> {
+    let bends: u64 = if x.bends { 1 } else { 0 }
+    if x.mode != 3 { [bends] } else if x.two_sided { [4 + bends, 2 + bends] } else { [2 + bends] }
+}
+
+/// The pipelines for see-through models under the light of this shader, for `GlassLight`.
+pub fn Frame.glass_pipelines(mut f: Frame, mut g: gpu.Gpu, name: str, light: () -> gpu.Shader) -> Vec<gpu.Pipeline> needs { gpu.Driver } fails { gpu.Error } {
+    let out: Vec<gpu.Pipeline> = []
+    for i in 0..6u64 { out.push(f.pipeline(mut g, "$name $i") { => glass_spec(i, if i < 2 { .Alpha } else { .Add }, light()) }?) }
+    out
+}
+
+/// Binds the textures and tables that light a piece: its own five, and then those in `light`.
+priv fn bind_material(mut c: gpu.Commands, mut p: gpu.RenderPass, f: Frame, x: Piece, light: [gpu.Sampled]) needs { gpu.Driver } {
+    let all: [gpu.Sampled; 16] = [light[0]; 16]
     for i in 0..5u64 { all[i] = gpu.Sampled { texture: x.maps[i], sampler: f.tiled } }
-    for i in 0..3u64 { all[5 + i] = light[i] }
-    p.textures(all)
+    for i in 0..light.len() { all[5 + i] = light[i] }
+    p.textures(all[0..5 + light.len()])
     c.fragment_uniform(2, [std.f32.from_bits(x.material), 0.0, 0.0, 0.0])
 }
 
@@ -185,7 +203,7 @@ priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, k
         let (first, count) = f.world.pieces_of(m)
         for k in first..first + count {
             let x = f.world.pieces[k]
-            if x.mode == 2 { continue }
+            if x.see_through() { continue }
             let kind = (if x.bends { 1 } else { 0 }) + (if x.mode == 1 { 2 } else { 0 }) + (if x.two_sided { 4 } else { 0 })
             if bound != .Some(kind) {
                 p.bind(kinds[kind])
@@ -255,11 +273,21 @@ priv fn through(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.D
         p.end()
     }
     if f.world.glass.is_empty() && f.cards.runs.is_empty() && f.cards.band_corners() == 0 { return }
-    // Glass has no depth in the picture, so the lists of surfaces do not hold for it. These cover the whole view.
-    let lists = f.world.lists
-    let listed = lists.is_some()
-    let glass = f.pipeline(mut g, if listed { "glass, listed" } else { "glass" }) { => glass_spec(false, listed) }?
-    let bent = f.pipeline(mut g, if listed { "glass, bent, listed" } else { "glass, bent" }) { => glass_spec(true, listed) }?
+    let shine: Vec<gpu.Sampled> = light.to_vec()
+    let buffers: Vec<gpu.Buffer> = [f.world.materials]
+    let (kinds, veils): (Vec<gpu.Pipeline>, Vec<gpu.Pipeline>) = ([], [])
+    if !f.world.glass.is_empty() {
+        if f.world.glass_light is .Some(l) {
+            shine.append_copy(l.maps)
+            buffers.append_copy(l.buffers)
+            c.fragment_uniform(3, l.numbers)
+            kinds.append_copy(l.pipelines)
+        } else {
+            buffers.push(f.world.lights)
+            kinds = f.glass_pipelines(mut g, "glass") { => glass_fs() }?
+        }
+        for i in 2..6u64 { veils.push(f.pipeline(mut g, "veil $i") { => glass_spec(i, .Multiply, veil_fs()) }?) }
+    }
     let card = f.pipeline(mut g, "cards") { => gpu.GraphicsSpec { vertex: card_vs(), fragment: card_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }], outputs: blended.clone(), depth: behind } }?
     let band = f.pipeline(mut g, "bands") { => gpu.GraphicsSpec { vertex: band_vs(), fragment: card_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4] }], outputs: blended.clone(), depth: behind } }?
     c.fragment_uniform(1, f.shadow_numbers())
@@ -267,11 +295,20 @@ priv fn through(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.D
     for i in 0..f.world.glass.len() {
         let (_, piece, place) = f.world.glass[i]
         let x = f.world.pieces[piece]
-        p.bind(if x.bends { bent } else { glass })
-        bind_geometry(mut p, f.world, x.bends)
-        if lists is .Some(l) { p.buffers([f.world.materials, l.lamps, l.bits, l.steps]) } else { p.buffers([f.world.materials, f.world.lights]) }
-        bind_material(mut c, mut p, f, x, light)
-        p.draw_indexed(x.indices, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: place)
+        for kind in glass_kinds(x) {
+            if kind >= 2 {
+                p.bind(veils[kind - 2])
+                bind_geometry(mut p, f.world, x.bends)
+                p.buffers([f.world.materials, f.world.lights])
+                bind_material(mut c, mut p, f, x, light)
+                p.draw_indexed(x.indices, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: place)
+            }
+            p.bind(kinds[kind])
+            bind_geometry(mut p, f.world, x.bends)
+            p.buffers(buffers)
+            bind_material(mut c, mut p, f, x, shine)
+            p.draw_indexed(x.indices, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: place)
+        }
     }
     if !f.cards.runs.is_empty() {
         p.bind(card)

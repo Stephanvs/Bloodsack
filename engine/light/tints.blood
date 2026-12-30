@@ -1,0 +1,116 @@
+/// Light takes on the colour of the glass that it passes: pictures beside the shadow maps, drawn from where the light is.
+/// They are there once a scene has a model of glass.
+namespace light
+
+/// The pictures for the sun and for lamps, of half the side of the maps beside them. Without glass they are one white texel.
+@derive(Copy)
+priv struct Tints {
+    sun: gpu.Texture
+    lamps: gpu.Texture
+    /// The side of the picture for lamps.
+    side: u32
+    there: bool
+}
+
+fn Tints.open(mut g: gpu.Gpu, mut c: gpu.Commands, atlas: Option<u32>) -> Tints needs { gpu.Driver } fails { gpu.Error } {
+    let uses = gpu.TextureUse { sampled: true, target: true }
+    let side = (atlas ?? 2) / 2
+    let sun = if atlas is .Some(_) { render.MAP_SIDE / 2 } else { 1 }
+    let t = Tints {
+        sun: g.texture(gpu.TextureSpec { width: sun, height: sun, format: .Rgba8, uses, shape: .Array, layers: render.PARTS.to_u32() })?
+        lamps: g.texture(gpu.TextureSpec { width: side, height: side, format: .Rgba8, uses })?
+        side, there: atlas is .Some(_)
+    }
+    g.name_texture(t.sun, "sun through glass")
+    g.name_texture(t.lamps, "lamps through glass")
+    for i in 0..render.PARTS.to_u32() { c.render([gpu.ColorTarget { texture: t.sun, clear: .Some([1.0; 4]), layer: i }]).end() }
+    c.render([gpu.ColorTarget { texture: t.lamps, clear: .Some([1.0; 4]) }]).end()
+    t
+}
+
+priv fn pane_spec(bends: bool, sun: bool) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: if bends { render.bent_vs() } else { render.rigid_vs() }, fragment: if sun { pane_sun_fs() } else { pane_lamp_fs() }
+        slots: map_slots(bends), outputs: [gpu.Output { format: .Rgba8, blend: .Multiply }]
+    }
+}
+
+/// One draw of glass: which instances, and what the light is.
+@derive(Copy)
+priv struct PaneDraw { first: u32, count: u32, toward: math.Vec4, part: u32, size: f32, reach: f32, deep: f32, map: gpu.Sampled }
+
+priv fn draw_panes(mut c: gpu.Commands, mut p: gpu.RenderPass, f: render.Frame, model: u64, kinds: [gpu.Pipeline; 2], list: gpu.Buffer, d: PaneDraw) needs { gpu.Driver } {
+    let (first, count) = f.world.pieces_of(model)
+    for q in first..first + count {
+        let x = f.world.pieces[q]
+        if x.mode != GLASS { continue }
+        p.bind(kinds[if x.bends { 1 } else { 0 }])
+        if x.bends { p.vertices([f.world.vertices, f.world.bends, list]) } else { p.vertices([f.world.vertices, list]) }
+        p.indices(f.world.indices, true)
+        p.vertex_buffers([f.world.instances, f.world.joints])
+        c.fragment_uniform(0, [d.toward.x, d.toward.y, d.toward.z, d.toward.w, std.f32.from_bits(x.material), std.f32.from_bits(if x.two_sided { 1 } else { 0 }), std.f32.from_bits(d.part), d.size, d.reach, d.deep, 0.0, 0.0])
+        p.textures([gpu.Sampled { texture: x.maps[0], sampler: f.tiled }, d.map])
+        p.buffers([f.world.materials])
+        p.draw_indexed(x.indices, instances: d.count, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: d.first)
+    }
+}
+
+/// The frame's numbers as the vertex shaders of models read them, seen through another matrix.
+priv fn seen_through(m: math.Mat4, v: render.View) -> Vec<f32> {
+    let out = v.numbers()
+    let own = gpu.matrix(m)
+    for i in 0..16u64 { out[i] = own[i] }
+    out
+}
+
+/// Draws glass into the pictures of the sun, and into those of the lamps whose maps were drawn in this frame.
+fn draw_tints(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    if !k.tints.there {
+        if !f.world.pieces.any({ x => x.mode == GLASS }) { return }
+        g.release_texture(k.tints.sun)
+        g.release_texture(k.tints.lamps)
+        k.tints = Tints.open(mut g, mut c, .Some(s.atlas.side))?
+        s.kit = .Some(k)
+    }
+    let none = f.pipeline(mut g, "light no pane") { => gpu.GraphicsSpec { vertex: wipe_vs(), fragment: no_pane_fs(), outputs: [gpu.Output { format: .Rgba8 }] } }?
+    if s.jobs.len() > 0 {
+        let kinds = [f.pipeline(mut g, "light pane, lamp") { => pane_spec(false, false) }?, f.pipeline(mut g, "light pane, lamp, bent") { => pane_spec(true, false) }?]
+        let p = c.render([gpu.ColorTarget { texture: k.tints.lamps }])
+        for j in s.jobs {
+            let b = s.atlas.blocks[j.block]
+            if j.wipe {
+                let half = b.side / 2
+                let (x, y) = (b.x / 2 + (j.face % 3).to_u32() * half, b.y / 2 + (j.face / 3).to_u32() * half)
+                p.viewport(x.to_f32(), y.to_f32(), half.to_f32(), half.to_f32())
+                p.scissor(x.to_i32(), y.to_i32(), half.to_i32(), half.to_i32())
+                p.bind(none)
+                p.draw(3)
+                c.vertex_uniform(0, seen_through(side_matrix(b.at, j.face, b.range), f.view))
+                continue
+            }
+            let map = gpu.Sampled { texture: k.atlas, sampler: f.sharp }
+            draw_panes(mut c, mut p, f, j.model, kinds, k.casters, PaneDraw { first: j.first, count: j.count, toward: b.at.extend(1.0), part: 0, size: 1.0 / k.tints.side.to_f32(), reach: b.range, deep: 0.0, map })
+        }
+        p.end()
+    }
+    if f.view.sun is .Some(sun) && sun.shadow {
+        let kinds = [f.pipeline(mut g, "light pane, sun") { => pane_spec(false, true) }?, f.pipeline(mut g, "light pane, sun, bent") { => pane_spec(true, true) }?]
+        let map = gpu.Sampled { texture: f.texture("shadow"), sampler: f.sharp }
+        for i in 0..render.PARTS {
+            let p = c.render([gpu.ColorTarget { texture: k.tints.sun, clear: .Some([1.0; 4]), layer: i.to_u32() }])
+            let to_clip = f.world.shadows.to_clip[i]
+            let deep = math.Vec3.new(to_clip.x_axis.z, to_clip.y_axis.z, to_clip.z_axis.z).length()
+            c.vertex_uniform(0, seen_through(to_clip, f.view))
+            for m in 0..f.world.models() {
+                let r = f.world.run_of(i + 1, m)
+                if r.count == 0 { continue }
+                draw_panes(mut c, mut p, f, m, kinds, f.world.visible, PaneDraw { first: r.first, count: r.count, toward: sun.toward.neg().extend(0.0), part: i.to_u32(), size: 2.0 / render.MAP_SIDE.to_f32(), reach: 0.0, deep, map })
+            }
+            p.end()
+        }
+    }
+    // The frame's own numbers go back.
+    c.vertex_uniform(0, f.view.numbers())
+    c.fragment_uniform(0, f.view.numbers())
+}
