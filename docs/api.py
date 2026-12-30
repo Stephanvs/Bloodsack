@@ -370,6 +370,19 @@ GENERATED = "This file is generated. Do not edit it. Run `python3 docs/api.py` t
 ASK = """`blood show phys3.Body` prints one type or function with its comment, and `blood map --sig engine/phys3` the
 signatures of a package. Both also work in a game that has the package."""
 
+VECTORS = """`math.Vec2`, `math.Vec3` and `math.Quat` are Blood's own, and Blood has no `+` and `*` for them. These are the ones that
+nearly every system needs:
+
+- `t.pos = t.pos.add(v.linear.scale(time.dt))` moves a thing. `a.sub(b)`, `a.length()` and `a.distance(b)` go the same way.
+- `goal.sub(t.pos).normalize_or_zero()` is the way to a goal, 1 long. At the goal it is zero.
+- `t.look_at(goal)` turns a thing to a place. `t.rotation = t.rotation.mul(math.Quat.from_rotation_y(speed * time.dt))`
+  turns it to its left, in radians a second.
+- `let .Some(hero) = transform.get(who) else { return }` looks at another entity. After it, `hero.pos` is its place.
+
+`+Y` is up. Things face along `+Z`, and `t.forward()` says which way that is now. `t.right()` is their right hand, `-X`.
+
+`blood map --sig 'math.Vec3*'` lists the rest, and `blood map --sig 'math.Quat*'` all about turning."""
+
 
 def with_programs(name, doc):
     """The doc of a package with the programs of its guide as they are now. Each begins with `namespace game`."""
@@ -421,6 +434,8 @@ Each package has a list of its public types and functions, and a comment that sa
 {rows}
 
 {ASK}
+
+{VECTORS}
 
 # The package `sack`
 

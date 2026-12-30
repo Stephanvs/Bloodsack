@@ -43,9 +43,22 @@ Each package has a list of its public types and functions, and a comment that sa
 `blood show phys3.Body` prints one type or function with its comment, and `blood map --sig engine/phys3` the
 signatures of a package. Both also work in a game that has the package.
 
+`math.Vec2`, `math.Vec3` and `math.Quat` are Blood's own, and Blood has no `+` and `*` for them. These are the ones that
+nearly every system needs:
+
+- `t.pos = t.pos.add(v.linear.scale(time.dt))` moves a thing. `a.sub(b)`, `a.length()` and `a.distance(b)` go the same way.
+- `goal.sub(t.pos).normalize_or_zero()` is the way to a goal, 1 long. At the goal it is zero.
+- `t.look_at(goal)` turns a thing to a place. `t.rotation = t.rotation.mul(math.Quat.from_rotation_y(speed * time.dt))`
+  turns it to its left, in radians a second.
+- `let .Some(hero) = transform.get(who) else { return }` looks at another entity. After it, `hero.pos` is its place.
+
+`+Y` is up. Things face along `+Z`, and `t.forward()` says which way that is now. `t.right()` is their right hand, `-X`.
+
+`blood map --sig 'math.Vec3*'` lists the rest, and `blood map --sig 'math.Quat*'` all about turning.
+
 # The package `sack`
 
-Every game has it. These are its 123 types and 308 functions, in the namespace `sack`.
+Every game has it. These are its 124 types and 319 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -404,7 +417,10 @@ pub fn Store.take<T>(mut s: Store<T>, e: Id) -> Option<T>
 ///
 /// `if health.get(e) is .Some(h) && h.left == 0 { .. }`
 ///
-/// To keep the value, copy what you need out of it: `let left = h.left`. To change it, use `edit`.
+/// To keep the value, copy what you need out of it: `let left = h.left`. To change it, use `edit`. A system that can do
+/// nothing without it asks once, for example for the place of the player:
+///
+/// `let .Some(hero) = transform.get(who) else { return }`
 pub fn Store.get<T>(s: Store<T>, e: Id) -> Option<view T>
 
 /// Changes one entity's component in place. Does nothing when it has none.
@@ -879,13 +895,18 @@ pub struct Transform2 {
 
 pub fn Transform2.at(pos: math.Vec2) -> Transform2
 
-/// How fast a 2D thing moves, in units a second. `sack.motion` applies it.
+/// How fast a 2D thing moves, in units a second. This line in `fixed_update` applies it:
+///
+/// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
+///
+/// In 3D that is `Velocity3` with `Unbound_for_motion3`.
 @derive(Copy, Component)
 pub struct Velocity2 {
     pub linear: math.Vec2 = math.Vec2.ZERO
 }
 
-/// What a 2D thing collides as, centred on its transform.
+/// What a 2D thing collides as, centred on its transform. `sack.touching` finds who meets whom. In 3D the package
+/// `phys3` does this, with a `phys3.Collider` beside a `phys3.Body`, and things push each other there.
 @derive(Copy, Component)
 pub struct Collider2 {
     pub half: math.Vec2
@@ -912,12 +933,46 @@ pub struct Sprite {
     pub adds: bool = false
 }
 
-/// Where a 3D thing is, how it is turned and how big it is.
+/// Where a 3D thing is, how it is turned and how big it is. `+Y` is up. One that is not turned faces along `+Z`, as a
+/// model from a glTF file and a character of `anim` do.
 @derive(Copy, Component)
 pub struct Transform3 {
     pub pos: math.Vec3 = math.Vec3.ZERO
     pub rotation: math.Quat = math.Quat.IDENTITY
     pub scale: f32 = 1.0
+}
+
+pub fn Transform3.at(pos: math.Vec3) -> Transform3
+
+/// The way it faces, 1 metre long: `t.pos = t.pos.add(t.forward().scale(speed * time.dt))`. `look_at` turns it.
+pub fn Transform3.forward(t: Transform3) -> math.Vec3
+
+/// The way to its right hand, 1 metre long. For a thing that is not turned that is `-X`, since it looks towards you.
+pub fn Transform3.right(t: Transform3) -> math.Vec3
+
+/// The way to its upper side, 1 metre long.
+pub fn Transform3.up(t: Transform3) -> math.Vec3
+
+/// Turns it so that it faces a place, and stays upright: `t.look_at(goal)`. When the place is straight above or below, it
+/// leans back or forward and keeps the way it was turned. At its own place nothing changes. A walker that should not lean
+/// takes a goal at its own height: `t.look_at(math.Vec3.new(goal.x, t.pos.y, goal.z))`.
+pub fn Transform3.look_at(mut t: Transform3, goal: math.Vec3)
+
+/// Where a place on the thing is in the world: a camera 2 metres above and 5 behind stands at
+/// `t.to_world(math.Vec3.new(0.0, 2.0, -5.0))`.
+pub fn Transform3.to_world(t: Transform3, p: math.Vec3) -> math.Vec3
+
+/// Where a place in the world is, seen from the thing: `z` in front of it, `y` above it and `-x` to its right.
+pub fn Transform3.to_local(t: Transform3, p: math.Vec3) -> math.Vec3
+
+/// How fast a 3D thing moves, in metres a second. This line in `fixed_update` applies it:
+///
+/// `sack.Unbound_for_motion3(mut cx.run, mut w.transform, w.velocity, cx.time)`
+///
+/// For things that fall, push and stop at walls, take the package `phys3`: a `phys3.Body` has a velocity of its own.
+@derive(Copy, Component)
+pub struct Velocity3 {
+    pub linear: math.Vec3 = math.Vec3.ZERO
 }
 
 /// Models that every game has, 1 metre large and with their middle at the origin. `GROUND` is a square
@@ -936,7 +991,8 @@ pub struct Joints { pub rows: Vec<math.Vec4> = [] }
 pub struct Mesh {
     pub model: Model
     pub color: Color = Color.WHITE
-    /// How often as wide, as high and as deep as the model it is drawn, before `Transform3` turns it.
+    /// How often as wide, as high and as deep as the model it is drawn, before `Transform3` turns it. A number below 0
+    /// mirrors: `stretch: math.Vec3.new(-1.0, 1.0, 1.0)` makes a right shoe of a left one.
     pub stretch: math.Vec3 = math.Vec3.ONE
     /// Empty shows a model with joints in its rest pose.
     pub joints: Joints = Joints {}
@@ -982,7 +1038,8 @@ pub struct Light {
     pub range: f32 = 10.0
 }
 
-/// A perspective camera. The picture is seen from its entity's transform, looking at `target`.
+/// A perspective camera. The picture is seen from its entity's place, looking at `target`. How the entity is turned does
+/// not count. To look the way it faces, set `target` to `t.pos.add(t.forward())`.
 @derive(Copy, Component)
 pub struct Camera3 {
     pub target: math.Vec3 = math.Vec3.ZERO
@@ -995,6 +1052,9 @@ pub fn Id.key(e: Id) -> u64
 
 /// Moves everything that has a velocity by one step.
 pub fn motion(mut transform: Store<Transform2>, velocity: Store<Velocity2>, time: Time)
+
+/// Moves every 3D thing that has a velocity by one step.
+pub fn motion3(mut transform: Store<Transform3>, velocity: Store<Velocity3>, time: Time)
 
 /// Draws every entity that has a transform and a sprite.
 pub fn draw_sprites(transform: Store<Transform2>, velocity: Store<Velocity2>, sprite: Store<Sprite>, mut scene: Scene)
@@ -1722,6 +1782,10 @@ pub fn Timer.lasting(time: Time, seconds: f32) -> Timer
 pub fn Timer.start(mut t: Timer, time: Time, seconds: f32)
 pub fn Timer.running(t: Timer, time: Time) -> bool
 
+/// The seconds until it ends, and 0 when it is not running. For a clock on the screen, in whole seconds:
+/// `scene.ui.text("${std.f32.ceil(clock.left(time)).to_u64()}")`.
+pub fn Timer.left(t: Timer, time: Time) -> f32
+
 /// True at most once per `seconds`: `if held && reload.every(time, 0.15) { fire() }`. A new timer is true at once. To
 /// wait first, as an autosave does, call `start` on it in `Game.start`.
 pub fn Timer.every(mut t: Timer, time: Time, seconds: f32) -> bool
@@ -1741,6 +1805,12 @@ pub fn Rng.below(mut r: Rng, n: u64) -> u64
 /// A number in `[0, 1)`.
 pub fn Rng.unit(mut r: Rng) -> f32
 pub fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32
+
+/// True as often as `p` says: `rng.chance(0.3)` in 3 of 10 calls. 0 is never, and 1 is always.
+pub fn Rng.chance(mut r: Rng, p: f32) -> bool
+
+/// One of these, each as likely as the others: `rng.pick([Coin.Copper, .Silver, .Gold])`. The list must not be empty.
+pub fn Rng.pick<T: std.Clone>(mut r: Rng, from: [T]) -> T
 ```
 
 ## `input.blood`: Keyboard, pointer, and gamepad
@@ -2118,7 +2188,7 @@ pub fn Scene.text(mut s: Scene, text: str, pos: math.Vec2, how: TextStyle = Text
 @derive(Copy)
 pub struct ModelStyle {
     pub color: Color = Color.WHITE
-    /// See `Mesh.stretch`: `scene.model(sack.BOX, place, stretch: DOOR)`.
+    /// See `Mesh.stretch`: `scene.model(sack.BOX, place, stretch: DOOR)`. A number below 0 mirrors.
     pub stretch: math.Vec3 = math.Vec3.ONE
     /// See `Draw3.key`.
     pub key: u64 = 0
@@ -2764,6 +2834,11 @@ pub struct Color {
 
 pub const Color.WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
 pub const Color.BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const Color.GRAY: Color = Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }
 pub const Color.RED: Color = Color { r: 0.9, g: 0.2, b: 0.2, a: 1.0 }
+pub const Color.ORANGE: Color = Color { r: 0.95, g: 0.55, b: 0.15, a: 1.0 }
+pub const Color.YELLOW: Color = Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 }
+pub const Color.GREEN: Color = Color { r: 0.25, g: 0.75, b: 0.3, a: 1.0 }
+pub const Color.BLUE: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }
 pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color
 ```

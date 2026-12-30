@@ -1067,6 +1067,8 @@ Four agents who had never seen the engine each wrote a game with nothing but the
 - **An idle game knows how long it was away.** The host measures the time since the save data was written and hands it over with the saves, so a recording has it, and no game reads a clock. `window.is_closing()` is true in the last frame, and what is saved then is stored.
 - **`sack.try_game` can have the asset folder.** Without it a trial never gets past the loading screen of a game.
 
+A fifth reader then had only `docs/api.md`, wrote five small games in 3D, and noted each name that they guessed and did not find. Where a guess could work as it was written, it does now: `Transform3.at`, `look_at`, `forward`, `right`, `up`, `to_world` and `to_local`, `rng.chance` and `rng.pick`, `Timer.left`, and the usual colours. `Velocity3` with `motion3` moves a thing through 3D as shortly as in 2D, for a game that needs no physics. A `Collider3` does not exist, because `phys3` does that, and `Collider2` says so. Blood has no operators for vectors, so the list begins with the lines that take their place. `forward` is `+Z`, the way a model from a glTF file faces. At first it was `-Z`, as for a camera, and the first character of everybody would have walked backwards.
+
 ## 3. How game code reaches the engine
 
 Blood offers two mechanisms, and both designers picked the same one.
@@ -1390,7 +1392,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,172 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,179 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |

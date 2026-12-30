@@ -906,7 +906,7 @@ Package {
 
 ## 11. A small game in 3D
 
-A yard with a floor, a wall with a door in it, a crate to push, and somebody who walks and jumps. The camera follows, and a lamp hangs over the door. Lengths are metres, `+Y` is up, and `-Z` is ahead.
+A yard with a floor, a wall with a door in it, a crate to push, and somebody who walks and jumps. The camera follows, and a lamp hangs over the door. Lengths are metres and `+Y` is up. The camera looks along `-Z`, so W walks that way. A model faces along `+Z`, towards the camera, until something turns it: `t.look_at(goal)`.
 
 `sack.BOX` is one metre large. A `stretch` makes a door or a wall of it, and is then its sides in metres. The same numbers make the body, so what the player sees is what they run into.
 
@@ -943,7 +943,7 @@ pub trait System { fn run(mut w: Yard, mut cx: sack.Ctx) }
 
 fn box_at(x: f32, y: f32, z: f32, sides: math.Vec3, color: sack.Color) -> BoxKind {
     BoxKind {
-        transform: sack.Transform3 { pos: math.Vec3.new(x, y, z) }
+        transform: sack.Transform3.at(math.Vec3.new(x, y, z))
         mesh: sack.Mesh { model: sack.BOX, stretch: sides, color }
         // A crate of this density weighs 50 kg. Water has 1000.
         collider: phys3.Collider { shape: phys3.Shape.box(sides.x, sides.y, sides.z), density: 100.0 }
@@ -968,13 +968,13 @@ fn show(mover: sack.Store<phys3.Mover>, transform: sack.Store<sack.Transform3>, 
     scene.model(sack.BALL, t.to_owned(), stretch: math.Vec3.new(0.6, 1.8, 0.6))
     scene.look(t.pos.add(math.Vec3.new(0.0, 2.5, 6.0)), t.pos)
     scene.sun(math.Vec3.new(-0.5, -1.0, -0.3))
-    scene.light(sack.Light.lamp(1500.0), sack.Transform3 { pos: math.Vec3.new(0.0, 2.8, -5.0) })
+    scene.light(sack.Light.lamp(1500.0), sack.Transform3.at(math.Vec3.new(0.0, 2.8, -5.0)))
 }
 
 impl sack.Game for Yard {
     fn start(mut cx: sack.Ctx) -> Yard {
         let w = Yard {}
-        w.heroes.add(HeroKind { transform: sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 4.0) } })
+        w.heroes.add(HeroKind { transform: sack.Transform3.at(math.Vec3.new(0.0, 1.0, 4.0)) })
         w.boxes.add(box_at(0.0, -0.5, 0.0, FLOOR, sack.Color.WHITE))
         w.boxes.add(box_at(-2.6, 1.5, -6.0, WALL, sack.Color.WHITE))
         w.boxes.add(box_at(2.6, 1.5, -6.0, WALL, sack.Color.WHITE))
