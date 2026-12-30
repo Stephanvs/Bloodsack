@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 108 types and 327 functions. `engine/platform` runs a
+namespace `sack`. The package has 109 types and 328 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -856,18 +856,44 @@ pub struct Mesh {
     pub joints: Joints = Joints {}
 }
 
-/// A light. With `range` 0 it is a sun that shines along its transform's `-Z`. With a range it
-/// is a point light at its transform, and with a `cone` too it is a spot light that shines along `-Z`.
+/// What kind of light it is. The numbers that only one kind has are in that kind, in metres. All but a sun
+/// are lamps: they stand at their transform, and their light ends at `Light.range`.
 ///
-/// A white wall that faces a sun of intensity 3 looks almost white. A lamp of intensity 3 does the same
-/// from 1 metre away, and a quarter of it from 2.
+/// With `engine/light` a ball, a tube and a panel light as softly as their size says. Without it they light from their
+/// middle, and a panel still only to its front.
+@derive(Copy, Eq, Show, Dump)
+pub enum LightForm {
+    /// Shines all around from one place.
+    Point
+    /// Shines along `-Z`, and opens `cone` degrees wide.
+    Spot { cone: f32 }
+    /// A glowing ball, such as a round bulb.
+    Ball { radius: f32 }
+    /// A glowing tube along `X`.
+    Tube { length: f32, radius: f32 }
+    /// A flat panel, `width` along `X` and `height` along `Y`. It shines along `-Z` and is dark behind.
+    Panel { width: f32, height: f32 }
+    /// Shines along `-Z` from very far away, on everything alike. It has no place and no range.
+    Sun
+}
+
+/// A light: a point that shines all around, unless `form` says otherwise.
+///
+/// ```
+/// sack.Light { intensity: 30.0, form: .Spot { cone: 36.0 } }
+/// ```
+///
+/// `intensity` is lux for a sun and candela for a lamp. A white wall that faces a sun of intensity 3 looks almost white.
+/// A lamp of intensity 3 does the same from 1 metre away, and a quarter of it from 2. `Light.lamp`, `Light.sunlight` and
+/// their neighbours make lights by name.
 @derive(Copy, Component)
 pub struct Light {
+    pub form: LightForm = LightForm.Point
     pub color: Color = Color.WHITE
     pub intensity: f32 = 1.0
-    pub range: f32 = 0.0
-    /// How wide a spot light opens, in degrees. 0 shines all around.
-    pub cone: f32 = 0.0
+    /// Metres from a lamp to where its light ends. At 10 metres an intensity of 3 leaves less than one
+    /// hundredth of white. Short ranges make many lamps cheap. A sun has none.
+    pub range: f32 = 10.0
 }
 
 /// A perspective camera. The picture is seen from its entity's transform, looking at `target`.
@@ -1868,14 +1894,20 @@ pub struct Puff {
     pub color: Color = Color.WHITE
 }
 
-/// One light in the picture.
+/// One light in the picture. `Scene.light` and `Scene.sun` make it.
 @derive(Copy)
 pub struct Lamp {
     pub pos: math.Vec3
-    /// The way it shines.
+    /// The way it shines: the `-Z` of its transform.
     pub toward: math.Vec3
+    /// The `X` of its transform, along which a tube lies and a panel is `width` wide. `Scene.sun` leaves it 0.
+    pub right: math.Vec3
     pub light: Light
+    // private state
 }
+
+/// The entity that has the light, or `.None` when a system drew it by itself.
+pub fn Lamp.entity(l: Lamp) -> Option<Id>
 
 /// Where the 3D picture is seen from.
 @derive(Copy, Eq)
@@ -1948,7 +1980,7 @@ pub fn Scene.bend(mut s: Scene, rows: [math.Vec4])
 /// Adds a light at a place. A sun shines along the place's `-Z`.
 pub fn Scene.light(mut s: Scene, light: Light, place: Transform3)
 
-/// Adds a sun that shines this way: `scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))`. The first one casts shadows.
+/// Adds a sun that shines this way: `scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))`. The brightest one casts shadows.
 pub fn Scene.sun(mut s: Scene, toward: math.Vec3, light: Light = Light { intensity: 3.0 })
 
 /// Puts the 3D camera at `from_`, looking at `target`.

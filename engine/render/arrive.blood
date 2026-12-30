@@ -18,6 +18,8 @@ pub struct Packed {
     priv pictures: Vec<Picture>
     /// The pictures that materials show: each once as colours (`true`) and once as numbers.
     priv uses: Vec<(u32, bool)>
+    /// For each material.
+    priv means: Vec<Mean>
     priv middle: math.Vec3
     priv radius: f32
 }
@@ -60,7 +62,7 @@ priv fn maps_of(x: Material) -> [(Option<u32>, bool); 5] {
 pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
     m.check(name)?
     let (middle, radius) = m.ball()
-    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], middle, radius }
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], means: [], middle, radius }
     if out.materials.is_empty() { out.materials.push(Material {}) }
     for p in m.parts {
         out.cuts.push(Cut {
@@ -74,6 +76,7 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
         for i in p.indices { out.indices.push(i) }
     }
     for x in m.pictures { out.pictures.push(Picture { width: x.width, height: x.height, rgba: x.rgba.clone() }) }
+    for x in out.materials { out.means.push(out.mean_of(x)) }
     for x in out.materials { for slot in maps_of(x) { if slot.0 is .Some(k) && !out.uses.contains((k, slot.1)) { out.uses.push((k, slot.1)) } } }
     out
 }
@@ -90,7 +93,7 @@ priv fn Arrival.bytes(a: Arrival) -> u64 {
 }
 
 /// Copies as much of the queue as `budget` allows. What is whole is drawn from this frame on.
-priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut queue: Vec<Arrival>, mut spent: Vec<Packed>, budget: u64) needs { gpu.Driver } fails { gpu.Error } {
+priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut queue: Vec<Arrival>, at_once: bool, budget: u64) needs { gpu.Driver } fails { gpu.Error } {
     let left = budget
     let whole: Vec<gpu.Texture> = []
     let known = f.world.material_words.len()
@@ -114,7 +117,7 @@ priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut stag
             queue.push(Arrival { name, model, image: picture, at })
             left = 0
         } else if model is .Some(p) {
-            spent.push(p)
+            f.world.arrived.push(Whole { model: f.world.models() - 1, packed: move p, at_once })
         }
     }
     if f.world.material_words.len() != known {
@@ -226,6 +229,87 @@ priv fn move_picture(mut g: gpu.Gpu, mut staging: gpu.Staging, x: Picture, kind:
     true
 }
 
+/// A model that has just become whole, for a pass that works out light by itself. Its triangles are in its rest pose.
+pub struct Whole {
+    /// Its number, as `World.pieces_of` takes it.
+    pub model: u64
+    pub packed: Packed
+    /// It was added at once, so whoever waits for it can wait a little longer.
+    pub at_once: bool
+}
+
+/// What a material looks like from far away: its numbers, and the mean of its pictures.
+@derive(Copy)
+pub struct Mean {
+    /// Linear colour, and the share of the surface that is there. Below 1 only where a picture leaves holes.
+    pub color: [f32; 4] = [1.0; 4]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    /// What it gives off, as `Material.glow` says.
+    pub glow: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Parts of a packed model, each with one material. They stand in the order of `World.pieces_of`.
+pub fn Packed.parts(p: Packed) -> u64 { p.cuts.len() }
+
+/// Triangles in a part.
+pub fn Packed.triangles(p: Packed, part: u64) -> u64 { p.cuts[part].indices.to_u64() / 3 }
+
+/// Corner `i` of a part, three for each triangle.
+@inline
+pub fn Packed.corner(p: Packed, part: u64, i: u64) -> math.Vec3 {
+    let at = (p.cuts[part].first_vertex + p.indices[p.cuts[part].first_index.to_u64() + i]).to_u64() * VERTEX_WORDS
+    math.Vec3.new(std.f32.from_bits(p.vertices[at]), std.f32.from_bits(p.vertices[at + 1]), std.f32.from_bits(p.vertices[at + 2]))
+}
+
+/// Reads a model back from the GPU, for a pass that was not there when it arrived. It waits for the GPU. Only the
+/// triangles come back.
+pub fn World.read_back(w: World, g: gpu.Gpu, model: u64) -> Packed needs { gpu.Driver } fails { gpu.Error } {
+    let (first, count) = w.pieces_of(model)
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: [], pictures: [], uses: [], means: [], middle: w.models[model].middle, radius: w.models[model].radius }
+    for k in first..first + count {
+        let x = w.pieces[k]
+        let ids = g.read_u32(w.indices, x.first_index, x.indices)?
+        let most: u32 = 0
+        for i in ids { most = std.num.max(most, i) }
+        out.cuts.push(Cut { first_index: out.indices.len().to_u32(), indices: x.indices, first_vertex: (out.vertices.len() / VERTEX_WORDS).to_u32(), material: 0, bends: x.bends })
+        for v in g.read_u32(w.vertices, x.base_vertex.to_u32() * VERTEX_WORDS.to_u32(), (most + 1) * VERTEX_WORDS.to_u32())? { out.vertices.push(v) }
+        for i in ids { out.indices.push(i) }
+    }
+    out
+}
+
+/// Takes back a model that a pass had from `arrived`, once the pass is done with it. The host clears it away.
+pub fn World.give_back(mut w: World, move p: Packed) { w.returned.push(p) }
+
+/// The mean of a material. A model is packed on another thread, so this holds up no frame.
+priv fn Packed.mean_of(p: Packed, x: Material) -> Mean {
+    let (color, kind, glow) = (p.mean(x.color_map, true), p.mean(x.kind_map, false), p.mean(x.glow_map, true))
+    Mean {
+        color: [x.color.r * color[0], x.color.g * color[1], x.color.b * color[2], if x.cover is .Cut { .. } { x.color.a * color[3] } else { 1.0 }]
+        metallic: x.metallic * kind[2], roughness: x.roughness * kind[1], glow: math.Vec3.new(x.glow.r * glow[0], x.glow.g * glow[1], x.glow.b * glow[2])
+    }
+}
+
+/// The mean of a picture from at most 64 by 64 of its pixels, or white without one.
+priv fn Packed.mean(p: Packed, picture: Option<u32>, colors: bool) -> [f32; 4] {
+    let .Some(k) = picture else { return [1.0; 4] }
+    let x = p.pictures[k.to_u64()]
+    let (w, h) = (x.width.to_u64(), x.height.to_u64())
+    let (across, down) = (std.num.min(w, 64), std.num.min(h, 64))
+    let sum: [f32; 4] = [0.0; 4]
+    for j in 0..down { for i in 0..across {
+        // The middle of each cell of the grid.
+        let at = ((j * 2 + 1) * h / (down * 2) * w + (i * 2 + 1) * w / (across * 2)) * 4
+        for c in 0..4u64 {
+            let v = x.rgba[at + c].to_f32() / 255.0
+            sum[c] += if colors && c < 3 { linear(v) } else { v }
+        }
+    } }
+    for c in 0..4u64 { sum[c] /= (across * down).to_f32() }
+    sum
+}
+
 /// Lists a model that is whole, so scenes can draw it.
 priv fn World.settle(mut w: World, p: Packed, at: Progress, name: str) {
     let first = w.pieces.len()
@@ -244,7 +328,7 @@ priv fn World.settle(mut w: World, p: Packed, at: Progress, name: str) {
         w.pieces.push(Piece {
             first_index: at.first_index + cut.first_index, indices: cut.indices, base_vertex: (at.first_vertex + cut.first_vertex).to_i32()
             material: first_material + cut.material, bends: cut.bends, two_sided: x.two_sided, mode, cutoff, alpha: x.color.a
-            scale: x.scale, offset: x.offset, maps
+            scale: x.scale, offset: x.offset, maps, mean: p.means[cut.material.to_u64()]
         })
         bent = bent || cut.bends
     }
@@ -276,10 +360,9 @@ priv fn Renderer.add_now(mut r: Renderer, mut g: gpu.Gpu, move a: Arrival) needs
     if bytes > MOST_COPY { fail gpu.Error { what: "add ${a.name}", why: "it has $bytes bytes, and $MOST_COPY can move at once. Use `bring_model` or `bring_image`, which take several frames" } }
     let staging = g.staging(bytes.to_u32())?
     let queue: Vec<Arrival> = [move a]
-    let spent: Vec<Packed> = []
     let done = try {
         let c = g.commands()?
-        let moved = try r.frame.unload(mut g, mut c, mut staging, mut queue, mut spent, MOST_COPY)
+        let moved = try r.frame.unload(mut g, mut c, mut staging, mut queue, true, MOST_COPY)
         c.submit()?
         if moved is .Err(e) { fail e.clone() }
     }
@@ -352,7 +435,8 @@ fn Renderer.take_in(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands) needs 
         }
         .None => g.staging((share + gaps).to_u32())?
     }
-    let done = try r.frame.unload(mut g, mut c, mut dock, mut r.queue, mut r.spent, if share == total { MOST_COPY } else { share })
+    r.frame.world.filling = true
+    let done = try r.frame.unload(mut g, mut c, mut dock, mut r.queue, false, if share == total { MOST_COPY } else { share })
     r.dock = .Some(move dock)
     done?
 }

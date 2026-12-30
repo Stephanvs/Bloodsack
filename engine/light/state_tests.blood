@@ -1,0 +1,474 @@
+/// What the layer keeps from frame to frame, in the simulator: which map belongs to which lamp, what rays meet, and what a
+/// second renderer or another size of the picture changes.
+namespace light
+
+priv fn target(mut g: gpu.Gpu, width: u32 = 320, height: u32 = 180) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    g.texture(gpu.TextureSpec { width, height, uses: gpu.TextureUse { sampled: true, target: true } })?
+}
+
+/// Draws one frame and hands its work in, which is where the simulator refuses what is wrong.
+priv fn show(mut r: render.Renderer, mut g: gpu.Gpu, s: sack.Scene, t: gpu.Texture) needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, s, t)
+    let sent = try c.submit()
+    drawn?
+    sent?
+}
+
+/// What the layer does before it casts rays, with a state that the test can look into.
+priv fn prepare(mut s: State, mut r: render.Renderer, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    let c = g.commands()?
+    let done = try {
+        let _ = open_kit(mut s, mut g, mut c, r.frame.world.number)?
+        s.choose_maps(r.frame.world, r.frame.view.eye, false)
+        let _ = s.note_change(r.frame.world, r.frame.view, false)
+        send_things(mut s, mut g, mut c, mut r.frame)?
+    }
+    let sent = try c.submit()
+    done?
+    sent?
+}
+
+priv fn seen_from(eye: math.Vec3, target_: math.Vec3) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.eye = sack.Eye3 { pos: eye, target: target_, fov: 60.0 }
+    s.model(sack.BOX, sack.Transform3 {}, key: 1)
+    s
+}
+
+/// Lamps in a row, `on` says which. With `owned` they belong to entities, and without a system draws them.
+priv fn row(on: u64 -> bool, owned: bool) -> sack.Scene {
+    let s = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+    let ids = sack.Entities.new()
+    let transform: sack.Store<sack.Transform3> = sack.Store.new()
+    let light: sack.Store<sack.Light> = sack.Store.new()
+    for i in 0..40u64 {
+        let place = sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 3.0 - 60.0, 2.0, 0.0) }
+        let l = sack.Light { intensity: if on(i) { 50.0 } else { 0.0 }, range: 5.0 }
+        let e = ids.spawn()
+        transform.add(e, place)
+        light.add(e, l)
+        // One that is gone and not only dark, so the places of the others change as well.
+        if !owned && on(i) { s.light(l, place) }
+    }
+    if owned { sack.draw_lights(transform, light, mut s) }
+    s
+}
+
+/// Lamps whose map was drawn from another place than they are at. No lamp here ever moves.
+priv fn wrong(s: State, w: render.World) -> u64 {
+    let n: u64 = 0
+    for b in s.atlas.blocks { if b.lamp is .Some(i) && b.drawn && lamp_at(w.light_words, i.to_u64()).at != b.at { n += 1 } }
+    n
+}
+
+test "a lamp that goes out, blinks or is new leaves every other lamp its own shadow map" {
+    provide { gpu.Sim, render.Engine } {
+        for owned in [false, true] {
+            let g = gpu.simulated()
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let t = target(mut g)?
+            let s = State.new(Options {})
+            let drawn: u64 = 0
+            for n in 0..200u64 {
+                // First all, then without the first, then two that blink against each other, then others come and go.
+                show(mut r, mut g, row({ i => if n < 20 { true } else if n < 40 { i != 0 } else if n < 120 { i != 7 + n / 4 % 2 } else { (i * 7 + n / 8) % 5 != 0 } }, owned), t)?
+                s.choose_maps(r.frame.world, r.frame.view.eye, false)
+                assert wrong(s, r.frame.world) == 0
+                if n >= 60 && n < 120 { drawn += s.maps_drawn }
+            }
+            // A lamp that blinks finds its old map again.
+            assert drawn == 0
+            r.close(g)
+        }
+    }
+}
+
+test "a lamp that moves keeps its map until the new one is drawn, and a spot that turns gets the side it shines into" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        for n in 0..30u64 {
+            let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+            x.light(sack.Light { intensity: 50.0, range: 5.0 }, sack.Transform3 { pos: math.Vec3.new(n.to_f32() * 0.1, 2.0, 0.0) })
+            x.light(sack.Light { form: .Spot { cone: 20.0 }, intensity: 50.0, range: 5.0 }, sack.Transform3 { pos: math.Vec3.new(3.0, 2.0, 0.0), rotation: math.Quat.from_rotation_y(n.to_f32() * 0.1) })
+            show(mut r, mut g, x, t)?
+            let before = [b.at for b in s.atlas.blocks if b.drawn]
+            s.choose_maps(r.frame.world, r.frame.view.eye, false)
+            assert before.len() == if n == 0 { 0 } else { 2 }
+            for b in s.atlas.blocks {
+                let .Some(i) = b.lamp else { continue }
+                let l = lamp_at(r.frame.world.light_words, i.to_u64())
+                assert b.drawn && b.at == l.at && faces_of(l) & (b.faces ^ 63) == 0 && b.is_right(b.had)
+            }
+        }
+        r.close(g)
+    }
+}
+
+test "a wall that changes its colour does so for rays too" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        for n in 0..14 {
+            let x = sack.Scene.new()
+            x.model(sack.BOX, sack.Transform3 {}, key: 1, color: if n < 10 { sack.Color.WHITE } else { sack.Color.rgb(1.0, 0.0, 0.0) })
+            show(mut r, mut g, x, t)?
+            prepare(mut s, mut r, mut g)?
+            let .Some(k) = s.kit else { assert false; return }
+            if n == 9 { assert g.read_f32(k.field.room.things, 12, 3)? == [1.0, 1.0, 1.0] }
+            if n >= 10 { assert g.read_f32(k.field.room.things, 12, 3)? == [1.0, 0.0, 0.0] }
+        }
+        r.close(g)
+    }
+}
+
+test "of more things than rays can meet, those near the camera are chosen, also after a walk" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        for n in 0..14 {
+            let at: f32 = if n < 12 { 0.0 } else { 9990.0 }
+            let x = seen_from(math.Vec3.new(at, 1.0, 5.0), math.Vec3.new(at, 1.0, 0.0))
+            for i in 0..5000u64 { x.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 2.0, 0.0, 0.0) }, key: i + 2) }
+            show(mut r, mut g, x, t)?
+            prepare(mut s, mut r, mut g)?
+            let near: f32 = 1e30
+            for i in 0..s.things.thing_words.len() / THING_WORDS { near = std.num.min(near, (-std.f32.from_bits(s.things.thing_words[i * THING_WORDS + 3]) - at).abs()) }
+            // The first frames make the trees.
+            if n > 10 { assert s.things.count == MOST_THINGS && near < 3.0 }
+        }
+        r.close(g)
+    }
+}
+
+test "a second renderer on the same device has its own models for rays" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        for (name, model, half) in [("ball.glb", render.Model.ball_of(), 0.5f32), ("floor.glb", render.Model.ground(), 100.0)] {
+            let r = render.Renderer.open(mut g)?
+            r.add_model(mut g, name, model)?
+            let x = sack.Scene.new()
+            x.model(sack.Model { path: name.clone() }, sack.Transform3 {}, key: 1)
+            for _ in 0..12 {
+                show(mut r, mut g, x, t)?
+                prepare(mut s, mut r, mut g)?
+            }
+            assert s.studies.count() == 0 && (s.things.shells[r.frame.world.words[28].to_u64()].half.x - half).abs() < 0.01 * half
+            r.close(g)
+        }
+    }
+}
+
+/// Draws half of all frames at half the size, as `lens` does when it holds a rate of frames.
+priv layer Half: render.Passes needs { render.Passes } {
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        plan.scale = if plan.frame % 8 < 4 { 0.5 } else { 1.0 }
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+test "another size of the scene is no cut" {
+    provide { gpu.Sim, render.Engine, Dynamic(Options {}), Half } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let sizes: u64 = 0
+        for n in 0..100u64 {
+            let before = r.frame.view.width
+            show(mut r, mut g, row({ i => true }, true), t)?
+            assert r.frame.view.steady == (n > 0)
+            if r.frame.view.width != before { sizes += 1 }
+        }
+        assert sizes > 20
+        r.close(g)
+    }
+}
+
+test "a picture of any size can be drawn with the layer" {
+    provide { gpu.Sim, render.Engine, Dynamic(Options {}) } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        for size in [(1u32, 1u32), (12, 12), (15, 3), (16, 1), (17, 9), (64, 16), (320, 180)] {
+            let t = target(mut g, size.0, size.1)?
+            for _ in 0..3 {
+                let done = try show(mut r, mut g, row({ i => true }, true), t)
+                if done is .Err(e) { assert "${size.0} by ${size.1}: ${e.what}: ${e.why}" == "" }
+            }
+        }
+        r.close(g)
+    }
+}
+
+test "a model that is there from the first frame needs no copy of what was never written" {
+    provide { gpu.Sim, render.Engine, Dynamic(Options {}) } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        r.add_model(mut g, "big.glb", render.Model.ball_of(0.5, 36))?
+        for _ in 0..3 { show(mut r, mut g, row({ i => true }, true), t)? }
+        r.close(g)
+    }
+}
+
+test "the instances stay in the tree when its buffer grows in a frame in which nothing moves" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        r.expect_model("late.glb")
+        let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+        for n in 0..40 {
+            if n == 5 { r.bring_model("late.glb", render.Model.ball_of(0.5, 80).pack("late.glb")?) }
+            show(mut r, mut g, x, t)?
+            prepare(mut s, mut r, mut g)?
+            let .Some(k) = s.kit else { assert false; return }
+            assert g.read_u32(k.field.room.nodes, 0, 16)? == s.things.top[0..16].to_vec()
+        }
+        r.close(g)
+    }
+}
+
+test "a thing at no place is met by no ray" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        let x = sack.Scene.new()
+        for i in 0..6u64 {
+            let far = if i == 2 { std.f32.NAN } else if i == 4 { std.f32.INFINITY } else { i.to_f32() * 3.0 }
+            x.model(sack.BALL, sack.Transform3 { pos: math.Vec3.new(far, 0.0, 0.0) }, key: i + 1)
+        }
+        for _ in 0..12 {
+            show(mut r, mut g, x, t)?
+            prepare(mut s, mut r, mut g)?
+        }
+        assert s.things.count == 4
+        for k in 0..s.things.top.len() / NODE_WORDS {
+            for side in 0..2u64 {
+                if s.things.top[k * NODE_WORDS + 12 + side] != NOBODY { assert std.f32.from_bits(s.things.top[k * NODE_WORDS + side * 4 + 1]) < 20.0 }
+            }
+        }
+        r.close(g)
+    }
+}
+
+test "a lamp without an end has a shadow map with a depth" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let x = sack.Scene.new()
+        x.light(sack.Light { intensity: 100.0, range: std.f32.INFINITY }, sack.Transform3 {})
+        x.model(sack.BOX, sack.Transform3 {}, key: 1)
+        show(mut r, mut g, x, t)?
+        let l = lamp_at(r.frame.world.light_words, 0)
+        let p = side_matrix(l.at, 0, l.range).mul_vec4(math.Vec3.new(2.0, 0.0, 0.0).extend(1.0))
+        assert p.z / p.w > 0.9 && p.z / p.w < 1.0 && r.problems().is_empty()
+        r.close(g)
+    }
+}
+
+test "a figure that bends is noticed in every frame, also while others vanish" {
+    let words: Vec<u32> = Vec.filled(render.INSTANCE_WORDS * 10, 0)
+    words[32] = 7
+    let balls: Vec<math.Vec4> = [math.Vec3.X.scale(i.to_f32() * 5.0).extend(1.0) for i in 0..10u64]
+    let s = State.new(Options {})
+    for n in 0..8u64 {
+        let count = 10 - n
+        s.watch.look(words[0..count * render.INSTANCE_WORDS], balls[0..count].to_vec(), s.watch_frames())
+        assert s.watch.moved.any { m => m.x == 0.0 }
+    }
+}
+
+/// A pick names a lamp by its place in the sorted list, and the list is sorted for the way that the camera looks.
+test "picks are drawn anew whenever the lamps were sorted again" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        let turns: Vec<u32> = []
+        for n in 0..100u64 {
+            let turn = if n < 80 { 0.0 } else { (n - 80).to_f32() * 0.05 }
+            let x = row({ i => true }, true)
+            // The exposure would follow what the camera looks at, and that ends the rest.
+            x.adapts = false
+            x.eye.target = x.eye.pos.add(math.Vec3.new(std.f32.sin(turn), 0.0, -std.f32.cos(turn)))
+            show(mut r, mut g, x, t)?
+            turns.push(rest_turns(mut s, mut r, mut g)?)
+        }
+        assert turns[79] == PICK_TURNS
+        for n in 81..100u64 { assert turns[n] == 1 }
+        r.close(g)
+    }
+}
+
+/// In how many frames all picks have their turn now.
+priv fn rest_turns(mut s: State, mut r: render.Renderer, mut g: gpu.Gpu) -> u32 needs { gpu.Driver } fails { gpu.Error } {
+    prepare(mut s, mut r, mut g)?
+    let v = r.frame.view
+    let now = [v.eye, math.Vec3.new(-v.to_view.x_axis.z, -v.to_view.y_axis.z, -v.to_view.z_axis.z), math.Vec3.new(v.fov, 0.0, 0.0)]
+    s.stands = v.steady && s.seen_from == [now[0], now[1], now[2]]
+    s.seen_from = [now[0], now[1], now[2]]
+    s.field.known = true
+    s.pick_turns(s.field.numbers(v.eye, s.how.tier))
+}
+
+test "a layer that comes while models are on their way reads nothing back before they are there" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+        for _ in 0..3 { show(mut r, mut g, x, t)? }
+        let s = State.new(Options {})
+        r.frame.world.filling = true
+        for _ in 0..3 { prepare(mut s, mut r, mut g)? }
+        assert s.studies.count() == r.frame.world.models() && s.things.shells.is_empty()
+        // The renderer ends that with the frame.
+        show(mut r, mut g, x, t)?
+        assert !r.frame.world.filling
+        for _ in 0..20 { prepare(mut s, mut r, mut g)? }
+        assert s.studies.count() == 0 && s.things.shells.len() == r.frame.world.models()
+        r.close(g)
+    }
+}
+
+test "with the layer any number of lamps shines" {
+    provide { gpu.Sim, render.Engine, Dynamic(Options {}) } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+        for i in 0..3000u64 { x.light(sack.Light { range: 2.0 }, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 0.1 - 150.0, 1.0, 0.0) }) }
+        for _ in 0..2 { show(mut r, mut g, x, t)? }
+        assert r.problems().is_empty()
+        r.close(g)
+    }
+}
+
+test "a new device after the first was closed gets its own buffers" {
+    provide { gpu.Sim, render.Engine, Dynamic(Options {}) } {
+        for _ in 0..3 {
+            let g = gpu.simulated()
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let t = target(mut g)?
+            for _ in 0..3 { show(mut r, mut g, row({ i => true }, true), t)? }
+            r.close(g)
+        }
+    }
+}
+
+test "a cut is one also when the scene gets another size in the same frame" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        // Every fourth frame has another size, also the one with the cut.
+        for n in 0..12u64 {
+            provide { Half } {
+                if n == 8 { r.cut = true }
+                show(mut r, mut g, row({ i => true }, true), t)?
+                assert s.is_cut(r.frame.view) == (n == 8)
+            }
+        }
+        r.close(g)
+    }
+}
+
+/// Two rooms with a wall between them, and lamps that reach 40 metres. One goes out in the left room, and in the same frame
+/// or later another one comes in the right one. The old map shows the left room, and from there the right one lies in the dark.
+test "a new lamp never has the shadows of one that hung in the next room" {
+    provide { gpu.Sim, render.Engine } {
+        for (owned, pause) in [(false, 0u64), (false, 3), (true, 0), (true, 3)] {
+            let g = gpu.simulated()
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let t = target(mut g)?
+            let s = State.new(Options { tier: .Low })
+            let ids = sack.Entities.new()
+            let (a, b) = (ids.spawn(), ids.spawn())
+            for n in 0..40u64 {
+                let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+                // Others keep the queue busy.
+                for i in 0..10u64 { x.light(sack.Light { intensity: 90.0, range: 40.0 }, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 2.0 - 9.0, 3.0 + (n % 7).to_f32() * 0.1, 4.0) }) }
+                let transform: sack.Store<sack.Transform3> = sack.Store.new()
+                let light: sack.Store<sack.Light> = sack.Store.new()
+                let l = sack.Light { intensity: 50.0, range: 40.0 }
+                let (left, right) = (sack.Transform3 { pos: math.Vec3.new(-0.9, 2.0, 0.0) }, sack.Transform3 { pos: math.Vec3.new(0.9, 2.0, 0.0) })
+                if n < 25 {
+                    if owned {
+                        transform.add(a, left)
+                        light.add(a, l)
+                    } else { x.light(l, left) }
+                } else if n >= 25 + pause {
+                    if owned {
+                        transform.add(b, right)
+                        light.add(b, l)
+                    } else { x.light(l, right) }
+                }
+                sack.draw_lights(transform, light, mut x)
+                show(mut r, mut g, x, t)?
+                s.choose_maps(r.frame.world, r.frame.view.eye, false)
+                for k in s.atlas.blocks { if k.lamp.is_some() && k.had.at == right.pos && k.serves(k.had) { assert k.at == right.pos } }
+            }
+            r.close(g)
+        }
+    }
+}
+
+test "an entity that jumps through a wall leaves its old map behind" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        let ids = sack.Entities.new()
+        let e = ids.spawn()
+        for n in 0..12u64 {
+            let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+            let transform: sack.Store<sack.Transform3> = sack.Store.new()
+            let light: sack.Store<sack.Light> = sack.Store.new()
+            let place = math.Vec3.new(if n < 6 { -0.9 } else { 0.9 }, 2.0, 0.0)
+            transform.add(e, sack.Transform3 { pos: place })
+            light.add(e, sack.Light { intensity: 50.0, range: 40.0 })
+            sack.draw_lights(transform, light, mut x)
+            show(mut r, mut g, x, t)?
+            // Before the frame's own map is drawn, the old one is all that there is.
+            s.atlas.follow([Stand { lamp: 0, at: place, range: 40.0, owner: e.key() }])
+            for k in s.atlas.blocks { if k.lamp.is_some() && n == 6 { assert !k.serves(Stand { at: place, range: 40.0, owner: e.key() }) } }
+            s.choose_maps(r.frame.world, r.frame.view.eye, false)
+        }
+        r.close(g)
+    }
+}

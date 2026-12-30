@@ -1,0 +1,93 @@
+// The lamps that reach a place of the view, for any pass. `render.World.lists` holds the three buffers.
+//
+//     FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 3);
+//     FRAGMENT_STORAGE(StructuredBuffer<uint>, lamp_bits, 4);
+//     FRAGMENT_STORAGE(StructuredBuffer<uint>, lamp_steps, 5);
+//     ...
+//     float3 sum = 0;
+//     EACH_LAMP(k, pixel, distance, lamp_bits, lamp_steps) {
+//         float3 toward;
+//         sum += lamp_at(lamps[k], at, toward) * phase(dot(toward, view));
+//     }
+//
+// `pixel` is a place in the picture in pixels, and `distance` is metres along the view. The place need not lie
+// on a surface. No list can be full, so no lamp is ever left out. `engine/light/lists.blood` says why.
+//
+// A compute pass adds lamps like this, and they shine in the same frame:
+//
+//     COMPUTE_WRITE(RWStructuredBuffer<Light>, added, 0);
+//     add_lamp(added, point_lamp(at, range, candela));
+#ifndef LAMP_LISTS_SLANGH
+#define LAMP_LISTS_SLANGH
+#include "lighting.slangh"
+
+static const uint TILE = 16;
+static const uint STEPS = 256;
+static const uint MOST_ADDED = 512;
+// What `steps` holds behind the steps: lamps that passes added, where they begin, words a tile, tiles a row.
+static const uint ADDED_COUNT = 256, ADDED_FIRST = 257, WORDS = 258, ACROSS = 259;
+
+// Kinds of `Light` with a size, after 0 sun, 1 point and 2 spot. `light` is candela seen from the front.
+static const uint BALL = 3;    // `toward.w` its radius
+static const uint TUBE = 4;    // `toward.xyz` its axis, `toward.w` half its length, `inner` its radius
+static const uint PANEL = 5;   // `toward.xyz` the way it shines, `toward.w` and `inner` its half sides, `flags` its turn
+
+uint step_of(float distance) { return distance <= 0.05 ? 0 : min(uint(log2(distance * 20) * 16), STEPS - 1); }
+
+// Takes the lowest bit out of `left` and gives the lamp it stands for. False when none is left.
+bool next_lamp(inout uint left, uint word, out uint k)
+{
+    k = 0;
+    if (left == 0) return false;
+    k = word * 32 + firstbitlow(left);
+    left &= left - 1;
+    return true;
+}
+
+// Runs the block that follows for each lamp `k` that may reach the place. `continue` goes on to the next.
+#define EACH_LAMP(k, pixel, distance, bits, steps) \
+    uint k##_range = steps[step_of(distance)]; \
+    uint k##_low = k##_range & 0xFFFF, k##_high = k##_range >> 16; \
+    uint k##_near = k##_low == 0xFFFF ? 0 : k##_high / 32 - k##_low / 32 + 1; \
+    uint k##_all = min(k##_near, 2064) + (min(steps[ADDED_COUNT], MOST_ADDED) + 31) / 32; \
+    uint k##_tile = (uint((pixel).y) / TILE * steps[ACROSS] + uint((pixel).x) / TILE) * steps[WORDS]; \
+    uint k = 0; \
+    [loop] for (uint k##_i = 0; k##_i < k##_all; k##_i++) \
+    [loop] for (uint k##_word = k##_i < k##_near ? k##_low / 32 + k##_i : steps[ADDED_FIRST] / 32 + k##_i - k##_near, k##_left = bits[k##_tile + k##_word]; next_lamp(k##_left, k##_word, k);) \
+    if (k##_i >= k##_near || (k >= k##_low && k <= k##_high))
+
+// Light that a lamp sends to a place: illuminance facing it. `toward` points to the lamp. This is all that a
+// pass needs which takes every lamp for a point, and it holds the rules that such a pass could forget: a panel
+// is dark behind and weaker from the side, a tube from its ends, and nothing is nearer than its own size.
+float3 lamp_at(Light l, float3 at, out float3 toward)
+{
+    toward = -l.toward.xyz;
+    if (l.kind == 0) return l.light.rgb;
+    float3 way = l.at.xyz - at;
+    float d2 = dot(way, way);
+    if (l.at.w > 0 && d2 >= l.at.w * l.at.w) return 0;
+    toward = way / sqrt(max(d2, 1e-8));
+    return l.light.rgb * arrives_from(l, toward, d2);
+}
+
+Light point_lamp(float3 at, float range, float3 candela)
+{
+    Light l;
+    l.at = float4(at, range);
+    l.light = float4(candela, luminance(candela));
+    l.toward = float4(0, -1, 0, -1);
+    l.kind = 1;
+    l.shadow = 0xFFFFFFFF;
+    l.inner = -1;
+    l.flags = 0;
+    return l;
+}
+
+// The first record of `added` counts, and the lamps come after it.
+void add_lamp(RWStructuredBuffer<Light> added, Light l)
+{
+    uint n;
+    InterlockedAdd(added[0].kind, 1, n);
+    if (n < MOST_ADDED) added[n + 1] = l;
+}
+#endif

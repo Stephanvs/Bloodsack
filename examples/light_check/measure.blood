@@ -1,0 +1,456 @@
+/// The numbers: how far each layer is from the path tracer's, how steady it is, what leaks, and what it costs.
+namespace light_check
+
+/// An open GPU with a renderer for one scene at a time.
+pub linear struct Bench {
+    platform: platform.Platform
+    gpu: gpu.Gpu
+    renderer: render.Renderer
+}
+
+pub fn Bench.open(backend: platform.Backend, debug: bool = false) -> Bench needs { platform.Plain } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    errdefer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: debug)?
+    errdefer g.close()
+    let r = render.Renderer.open(mut g)?
+    Bench { platform: move p, gpu: move g, renderer: move r }
+}
+
+/// Closes everything, and gives what the validation layer had to say.
+pub fn Bench.close(move b: Bench) -> Vec<str> needs { platform.Plain } {
+    let Bench { platform: p, gpu: g, renderer: r } = move b
+    r.close(g)
+    let said = p.complaints()
+    g.close()
+    platform.stop(move p)
+    said
+}
+
+/// Closes everything.
+pub fn Bench.shut(move b: Bench) needs { platform.Plain } { let _ = b.close() }
+
+/// Adds the models of a scene that are not there yet.
+pub fn Bench.load(mut b: Bench, a: Adopted) needs { platform.Plain } fails { gpu.Error } {
+    for m in a.models { if !b.renderer.has_model(m.path) { b.renderer.add_model(mut b.gpu, m.path, m.model)? } }
+}
+
+/// Draws a scene `frames` times after a cut and reads one texture in nits, `small` pixels wide.
+pub fn Bench.layer(mut b: Bench, s: reference.Scene, how: Shot, name: str, small: u32) -> reference.Picture needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    let a = adopt(s)
+    b.load(a)?
+    let p = read_layer(mut b.gpu, mut b.renderer, a.scene, how, name, small)?
+    scaled(p, 1.0 / a.scene.exposure)
+}
+
+/// Draws one more frame of a moving scene, and reads it when asked.
+pub fn Bench.next(mut b: Bench, s: reference.Scene, how: Shot, read: Option<str>, small: u32) -> Option<reference.Picture> needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    let a = adopt(s)
+    b.load(a)?
+    b.renderer.show = if read is .Some(n) { n.clone() } else { "" }
+    let turn = b.renderer.frame.view.frame % 8 + 1
+    b.renderer.jitter = if how.jitter { math.Vec2.new((halton(turn, 2) - 0.5) / how.width.to_f32(), (halton(turn, 3) - 0.5) / how.height.to_f32()) } else { math.Vec2.ZERO }
+    let t = b.gpu.texture(gpu.TextureSpec { width: how.width, height: how.height, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let c = b.gpu.commands()?
+    let drawn = try b.renderer.draw(mut b.gpu, mut c, a.scene, t)
+    let sent = try c.submit()
+    drawn?
+    sent?
+    b.gpu.release_texture(t)
+    let .Some(n) = read else { return .None }
+    let .Some(x) = b.renderer.texture(n) else { return .None }
+    let bytes = b.gpu.read_texture(x)?
+    .Some(scaled(shrink(bytes, x.width, x.height, x.width / small), 1.0 / a.scene.exposure))
+}
+
+/// Lines of text on their way out.
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// One layer of the path tracer: two runs, and their mean.
+priv struct Truth { first: reference.Picture, second: reference.Picture, mean: reference.Picture }
+
+/// Reads one stored layer of the path tracer.
+priv fn truth_of(folder: str, scene: str, layer: str) -> Truth needs { std.sys.Fs } fails { std.sys.IoError, reference.BadPicture } {
+    // The whole picture has no layer in its name.
+    let end = if layer == "full" { "pfm" } else { "$layer.pfm" }
+    let first = reference.Picture.from_pfm(std.sys.Fs.read("$folder/a/$scene.$end")?)?
+    let second = reference.Picture.from_pfm(std.sys.Fs.read("$folder/b/$scene.$end")?)?
+    if layer == "direct" {
+        // The renderer's direct light holds what glows by itself, and the path tracer keeps that apart.
+        for i in 0..2u64 {
+            let glow = reference.Picture.from_pfm(std.sys.Fs.read("$folder/${["a", "b"][i]}/$scene.emission.pfm")?)?
+            for k in 0..glow.pixels.len() { if i == 0 { first.pixels[k] = first.pixels[k].add(glow.pixels[k]) } else { second.pixels[k] = second.pixels[k].add(glow.pixels[k]) } }
+        }
+    }
+    let mean = reference.Picture { width: first.width, height: first.height, pixels: [first.pixels[i].add(second.pixels[i]).scale(0.5) for i in 0..first.pixels.len()] }
+    Truth { first: move first, second: move second, mean: move mean }
+}
+
+/// Scores one layer over some scenes, and gives the mean. `texture` is what the renderer calls it, and
+/// `layer` what the path tracer does. With a folder `out` it saves both pictures and where they differ.
+pub fn score_layer(backend: platform.Backend, texture: str, layer: str, scenes: Vec<str>, how: Shot, truth: str, out: str) -> f64 needs { platform.Plain, render.Passes, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, image.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    score_all(mut b, texture, layer, scenes, how, truth, out)?
+}
+
+/// A picture that waits for its score.
+priv struct Drawn { name: str, exposure: f64, mine: reference.Picture }
+
+priv fn score_all(mut b: Bench, texture: str, layer: str, scenes: Vec<str>, how: Shot, truth: str, out: str) -> f64 needs { platform.Plain, render.Passes, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, image.Error } {
+    say("$layer      FLIP    noise   worst tile  luminance")?
+    let open = layer == "openness"
+    let viewing: reference.Viewing = if open { .Standard } else { .High }
+    let drawn: Vec<Drawn> = []
+    let truths: Vec<Truth> = []
+    for name in scenes {
+        let .Some(s) = scene_named(name) else { continue }
+        let mine = b.layer(s, how, texture, 192)?
+        // Openness is a share and not light, so it needs no exposure.
+        if open { mine = scaled(mine, s.exposure.to_f32()) }
+        drawn.push(Drawn { name: name.clone(), exposure: if open { 1.0 } else { s.exposure }, mine: move mine })
+        truths.push(truth_of(truth, name, layer)?)
+    }
+    // The comparison is slow and needs no GPU.
+    let scores = std.tasks.for_n_bounded(drawn.len(), 6) { i =>
+        let score = try reference.compare(truths[i].mean, drawn[i].mine, viewing)
+        let noise = try reference.compare(truths[i].first, truths[i].second, viewing)
+        (score.ok(), noise.ok())
+    }
+    let sum = 0.0
+    for i in 0..drawn.len() {
+        let x = drawn[i]
+        let (.Some(score), .Some(noise)) = scores[i] else { continue }
+        sum += score.flip
+        say("  ${padded(x.name, 11)} ${short(score.flip)}  ${short(noise.flip)}  ${short(score.flip_worst_tile)}      ${short(score.luminance)}")?
+        if out.is_empty() { continue }
+        std.sys.Fs.write("$out/${x.name}.$layer.pfm", x.mine.to_pfm())?
+        let heat = scaled(reference.error_map(truths[i].mean, x.mine, viewing)?.heat(), (1.0 / x.exposure).to_f32())
+        std.sys.Fs.write("$out/${x.name}.$layer.png", strip([x.mine.clone(), truths[i].mean.clone(), move heat], 3).to_png(x.exposure)?)?
+    }
+    let mean = sum / std.num.max(drawn.len(), 1).to_f64()
+    say("  mean        ${short(mean)}")?
+    mean
+}
+
+/// Pictures of one size side by side, each pixel enlarged.
+pub fn strip(all: Vec<reference.Picture>, by: u64) -> reference.Picture {
+    let (w, h) = (all[0].width * by, all[0].height * by)
+    let out = reference.Picture.filled(w * all.len(), h, math.Vec3.ZERO)
+    for i in 0..all.len() { for y in 0..h { for x in 0..w { out.pixels[y * w * all.len() + i * w + x] = all[i].at(x / by, y / by) } } }
+    out
+}
+
+/// How a picture in motion differs from one that stands still.
+@derive(Copy)
+pub struct Steady {
+    /// How much the difference changes from frame to frame, following the motion.
+    pub flicker: f64
+    /// The share of the last frame that is left over where the picture changes.
+    pub trails: f64
+    /// The mean difference, as a share of the light.
+    pub off: f64
+}
+
+/// How steady a moving scene is. Each frame is drawn in passing, as a game does, and once more from a
+/// standstill of many frames. What the two differ by is the renderer's own doing.
+pub fn score_steady(backend: platform.Backend, name: str, scene: f64 -> reference.Scene, how: Shot, out: str) -> Steady needs { platform.Plain, render.Passes, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadScene, reference.BadSequence, image.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    steady_all(mut b, name, scene, how, out)?
+}
+
+const SEQUENCE: u64 = 12
+/// Long enough for a scene to come to rest in which only the camera moves.
+const RUN_UP: u64 = 100
+
+priv fn steady_all(mut b: Bench, name: str, scene: f64 -> reference.Scene, how: Shot, out: str) -> Steady needs { platform.Plain, render.Passes, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadScene, reference.BadSequence, image.Error } {
+    let small: u32 = 192
+    let passing: Vec<reference.Picture> = []
+    b.renderer.cut = true
+    for i in 0..RUN_UP + SEQUENCE {
+        let p = b.next(scene(i.to_f64()), how, .Some("hdr"), small)?
+        if i >= RUN_UP && p is .Some(x) { passing.push(reference.Picture { width: x.width, height: x.height, pixels: x.pixels.clone() }) }
+    }
+    let still: Vec<reference.Picture> = []
+    let motion: Vec<reference.Picture> = []
+    for i in RUN_UP..RUN_UP + SEQUENCE {
+        let s = scene(i.to_f64())
+        motion.push(reference.World.build(s.clone())?.guides(small.to_u64(), (how.height * small / how.width).to_u64()).motion.clone())
+        still.push(b.layer(s, Shot { frames: 40, ..how }, "hdr", small)?)
+    }
+    let exposure = scene(0.0).exposure
+    if !out.is_empty() {
+        let shown = passing[SEQUENCE - 1].clone()
+        let stood = still[SEQUENCE - 1].clone()
+        // The third picture is ten times the difference.
+        let off = reference.Picture { width: shown.width, height: shown.height, pixels: [shown.pixels[i].sub(stood.pixels[i]).abs().scale(10.0) for i in 0..shown.pixels.len()] }
+        std.sys.Fs.write("$out/$name.steady.png", strip([move shown, move stood, move off], 3).to_png(exposure)?)?
+    }
+    let (off, all) = (0.0f64, 0.0f64)
+    for f in 0..SEQUENCE { for i in 0..still[f].pixels.len() {
+        off += (passing[f].pixels[i].y - still[f].pixels[i].y).abs().to_f64()
+        all += still[f].pixels[i].y.to_f64()
+    } }
+    // The ruler counts trails only where the picture changes by a twentieth of the display's range. These scenes
+    // are dark, so they are shown eight times as bright.
+    let score = reference.compare_sequence(still, passing, motion, exposure * 8.0)?
+    let steady = Steady { flicker: score.flicker, trails: score.ghost, off: off / all }
+    say("  ${padded(name, 9)} flicker ${short(steady.flicker)}  trails ${short(steady.trails)}  off by ${percent(steady.off)}")?
+    steady
+}
+
+/// Light inside a closed room, as a share of what the ground outside gets, for some thicknesses of wall in
+/// millimetres. The first number is the mean, and the second the brightest place.
+pub fn score_leaks(backend: platform.Backend, how: Shot) -> Vec<(u64, f64, f64)> needs { platform.Plain, render.Passes, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    leaks_all(mut b, how)?
+}
+
+priv fn leaks_all(mut b: Bench, how: Shot) -> Vec<(u64, f64, f64)> needs { platform.Plain, render.Passes, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+    let out: Vec<(u64, f64, f64)> = []
+    // Sky and sun on the ground, over pi.
+    let outside = 4000.0 + 60000.0 * 0.62 / std.f64.PI
+    for mm in [20u64, 50, 100, 200] {
+        let p = b.layer(sealed(mm.to_f64() / 1000.0), how, "hdr", 96)?
+        let (sum, most) = (0.0f64, 0.0f64)
+        for c in p.pixels {
+            let l = c.y.to_f64() / 0.8
+            sum += l
+            most = std.f64.max(most, l)
+        }
+        let x = (mm, sum / p.pixels.len().to_f64() / outside, most / outside)
+        say("  walls of $mm mm: ${percent(x.1)} of the light outside, at most ${percent(x.2)}")?
+        out.push(x)
+    }
+    out
+}
+
+/// Frames from switching a lamp on in the next room until the room in view has nine tenths of its light.
+pub fn score_answer(backend: platform.Backend, how: Shot) -> u64 needs { platform.Plain, render.Passes, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    answer_all(mut b, how)?
+}
+
+priv fn answer_all(mut b: Bench, how: Shot) -> u64 needs { platform.Plain, render.Passes, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+    b.renderer.cut = true
+    // It reads the same texture from the start, because a change of that restarts the renderer's textures.
+    // Long enough for the light field to rest, so that it has to wake up first.
+    for _ in 0..80 { let _ = b.next(two_rooms(false), how, .Some("hdr"), 96)? }
+    let light: Vec<f64> = []
+    for _ in 0..90 {
+        let sum = 0.0
+        if b.next(two_rooms(true), how, .Some("hdr"), 96)? is .Some(p) { for c in p.pixels { sum += c.y.to_f64() } }
+        light.push(sum)
+    }
+    let whole = 0.0
+    for x in light[70..90] { whole += x / 20.0 }
+    let curve = ""
+    for i in [0u64, 2, 4, 7, 11, 15, 20, 25, 30, 40, 50] { curve.push(" $i:${short(light[i] / whole)}") }
+    say("  light in the room by frame:$curve")?
+    let frames: u64 = 0
+    for i in 0..light.len() { if light[i] < 0.9 * whole { frames = i + 1 } }
+    say("  the next room has nine tenths of a new lamp's light after $frames frames")?
+    frames
+}
+
+fn percent(v: f64) -> str { "${short(v * 100.0)} %" }
+
+/// What each pass costs at 2560 by 1440.
+pub fn cost(backend: platform.Backend, s: reference.Scene, repeats: u32) -> str needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    cost_all(mut b, s, repeats)?
+}
+
+/// How often `cost` measures. It gives the medians.
+const TIMES: u64 = 5
+
+priv fn cost_all(mut b: Bench, s: reference.Scene, repeats: u32) -> str needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let a = adopt(s)
+    b.load(a)?
+    let how = Shot { width: 2560, height: 1440 }
+    // Long enough for a scene in which nothing moves to come to rest.
+    for _ in 0..80 { let _ = b.next(s, how, .None, 1)? }
+    let t = b.gpu.texture(gpu.TextureSpec { width: 2560, height: 1440, uses: gpu.TextureUse { sampled: true, target: true } })?
+    // Starting up takes longer than measuring, so one start measures several times.
+    let runs: Vec<Vec<render.PassTime>> = []
+    for _ in 0..TIMES { runs.push(b.renderer.measure(mut b.gpu, a.scene, t, repeats)?) }
+    let rows: Vec<render.PassTime> = []
+    for i in 0..runs[0].len() {
+        let gpu_ms = [r[i].gpu_ms for r in runs]
+        let cpu_ms = [r[i].cpu_ms for r in runs]
+        gpu_ms.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        cpu_ms.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        rows.push(render.PassTime { name: runs[0][i].name.clone(), cpu_ms: cpu_ms[TIMES / 2], gpu_ms: gpu_ms[TIMES / 2] })
+    }
+    let out = ""
+    let mine: f32 = 0.0
+    for x in rows {
+        if x.gpu_ms < 0.005 && x.cpu_ms < 0.05 { continue }
+        if x.name.starts_with("light ") { mine += x.gpu_ms }
+        out.push("  ${padded(x.name, 20)} GPU ${short(x.gpu_ms.to_f64())} ms  CPU ${short(x.cpu_ms.to_f64())} ms\n")
+    }
+    out.push("  ${padded("all light passes", 20)} GPU ${short(mine.to_f64())} ms\n")
+    out
+}
+
+/// The finished picture after `frames` frames.
+pub fn Bench.photo(mut b: Bench, s: reference.Scene, width: u32, height: u32, frames: u32) -> image.Image needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    let a = adopt(s)
+    b.load(a)?
+    b.renderer.cut = true
+    b.renderer.show = ""
+    for i in 0..frames { let _ = b.next(s, Shot { width, height }, .None, 1)? }
+    image.Image { w: width, h: height, pixels: b.renderer.snapshot(mut b.gpu, a.scene, width, height)? }
+}
+
+/// Renders the truth of some scenes with the path tracer, for two seeds, into the folders `a` and `b`.
+pub fn make_truth(names: Vec<str>, folder: str, samples: u64, threads: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, reference.BadScene } {
+    for name in names {
+        let .Some(s) = scene_named(name) else { continue }
+        let w = reference.World.build(s)?
+        // What surfaces give off by themselves, without the sky behind them. It takes few rays.
+        let dark = s.clone()
+        dark.sky = .Dark
+        dark.lights.clear()
+        let glowing = reference.World.build(dark)?
+        for seed in [("a", 1u64), ("b", 2u64)] {
+            let o = reference.Options { width: 192, height: 128, samples, seed: seed.1 }
+            std.sys.Fs.make_dir_all("$folder/${seed.0}")?
+            let base = "$folder/${seed.0}/$name"
+            let few = reference.Options { samples: 64, bounces: 1, ..o }
+            let glow = reference.Film.assemble(few, std.tasks.for_n_bounded(few.tiles(), threads) { i => glowing.render_tile(few, i) })
+            std.sys.Fs.write("$base.emission.pfm", glow.picture(.Emission).to_pfm())?
+            // A folder from before the glow was kept is soon complete.
+            if samples <= 64 { continue }
+            let film = reference.Film.assemble(o, std.tasks.for_n_bounded(o.tiles(), threads) { i => w.render_tile(o, i) })
+            std.sys.Fs.write("$base.pfm", film.picture(.Full).to_pfm())?
+            std.sys.Fs.write("$base.direct.pfm", film.picture(.Direct).to_pfm())?
+            std.sys.Fs.write("$base.irradiance.pfm", film.picture(.IndirectIrradiance).to_pfm())?
+            std.sys.Fs.write("$base.openness.pfm", w.openness(reference.Options { samples: 256, ..o }, 1.0).to_pfm())?
+        }
+        say("$name")?
+    }
+}
+
+/// How far the edge of a shadow on flat ground strays from a straight line, in pixels: the mean over all rows. A
+/// slab above the view throws it, two and a half metres up.
+priv fn straying(p: reference.Picture) -> f64 {
+    let at: Vec<(f64, f64)> = []
+    for y in p.height * 11 / 20..p.height - 4 {
+        let (low, high) = (p.at(4, y).y, p.at(p.width - 5, y).y)
+        let half = (low + high) * 0.5
+        for x in 4..p.width - 5 {
+            let (a, b) = (p.at(x, y).y, p.at(x + 1, y).y)
+            if a < half && b >= half {
+                at.push((y.to_f64(), x.to_f64() + ((half - a) / (b - a)).to_f64()))
+                break
+            }
+        }
+    }
+    let n = at.len().to_f64()
+    let (sy, sx, syy, syx) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for q in at {
+        sy += q.0
+        sx += q.1
+        syy += q.0 * q.0
+        syx += q.0 * q.1
+    }
+    let slope = (n * syx - sy * sx) / (n * syy - sy * sy)
+    let start = (sx - slope * sy) / n
+    let off = 0.0f64
+    for q in at { off += (q.1 - start - slope * q.0).abs() }
+    if at.len() < 100 { 99.0 } else { off / n }
+}
+
+/// The mean of `straying` over edges that lie at different angles on the shadow map.
+pub fn score_edges(backend: platform.Backend) -> f64 needs { platform.Plain, render.Passes, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    provide { DirectOnly } {
+        let b = Bench.open(backend)?
+        defer b.shut()
+        let sum = 0.0f64
+        let turns = [0.1f64, 0.25, 0.4, 0.55]
+        for t in turns {
+            let made = Build.new("edge_${(t * 100.0).to_u64()}", "The edge of a slab's shadow.", v3(1.5, 1.5, 4.0), v3(-0.3, 0.0, -0.5), 50.0, 0.0001)
+            let stone = made.paint(v3(0.5, 0.5, 0.5))
+            made.ground(stone)
+            made.box(v3(-6.0, 2.5, 0.0), v3(6.0, 0.02, 12.0), stone, t)
+            made.scene.lights.push(.Sun(reference.SunLight { toward: v3(0.35, -1.0, 0.2), lux: 50000.0, radius: 0.2665 }))
+            let off = straying(b.layer(made.scene, Shot { width: 960, height: 640 }, "hdr", 960)?)
+            say("  edge at ${short(t)}   strays ${short(off)} pixels")?
+            sum += off
+        }
+        say("  mean        ${short(sum / turns.len().to_f64())}")?
+        sum / turns.len().to_f64()
+    }
+}
+
+/// The mean over a picture of 2560 by 1440 of what `light.Layer.LampCount` shows.
+pub fn score_counts(backend: platform.Backend, s: reference.Scene) -> math.Vec3 needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let p = b.layer(s, Shot { width: 2560, height: 1440 }, "hdr", 160)?
+    let sum = math.Vec3.ZERO
+    for x in p.pixels { sum = sum.add(x) }
+    // `Bench.layer` takes the exposure out, and a count has none.
+    sum.scale(s.exposure.to_f32() / p.pixels.len().to_f32())
+}
+
+/// The mean brightness of one texture over the last 16 of `frames` frames, where it holds something.
+pub fn score_mean(backend: platform.Backend, s: reference.Scene, name: str, frames: u32) -> str needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let a = adopt(s)
+    b.load(a)?
+    b.renderer.show = name.clone()
+    let t = b.gpu.texture(gpu.TextureSpec { width: 560, height: 316, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let (sum, count) = (0.0f64, 0.0f64)
+    for i in 0..frames {
+        let c = b.gpu.commands()?
+        let drawn = try b.renderer.draw(mut b.gpu, mut c, a.scene, t)
+        c.submit()?
+        drawn?
+        if i + 16 < frames { continue }
+        let .Some(x) = b.renderer.texture(name) else { fail gpu.Error { what: "read $name", why: "it is not there" } }
+        let bytes = b.gpu.read_texture(x)?
+        for k in 0..x.width.to_u64() * x.height.to_u64() {
+            if name == "bounce" && half_of(bytes, k * 8 + 6) < 0.0 { continue }
+            sum += (half_of(bytes, k * 8) * 0.2126 + half_of(bytes, k * 8 + 2) * 0.7152 + half_of(bytes, k * 8 + 4) * 0.0722).to_f64()
+            count += 1.0
+        }
+    }
+    "mean ${short(sum / std.num.max(count, 1.0) * 1000.0)} thousandths, from ${(count / 16.0).to_u64()} pixels a frame"
+}
+
+/// Brings a large model into a running scene, and gives the time that the CPU takes for a frame: the median before,
+/// and the median and the longest one after. The model is packed beforehand, as a host does it on another thread.
+pub fn score_arrival(backend: platform.Backend) -> str needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let a = adopt(two_rooms(true))
+    b.load(a)?
+    let large = render.Model.ball_of(0.3, 224)
+    let triangles = large.parts[0].indices.len() / 3
+    let packed: Option<render.Packed> = .Some(large.pack("large")?)
+    a.scene.model(sack.Model { path: "large" }, sack.Transform3 { pos: math.Vec3.new(0.5, 0.5, 1.5) }, key: 999)
+    b.renderer.expect_model("large")
+    let t = b.gpu.texture(gpu.TextureSpec { width: 640, height: 400, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let times: Vec<u64> = []
+    for i in 0..220u64 {
+        if i == 60 && std.mem.take(mut packed) is .Some(p) { b.renderer.bring_model("large", move p) }
+        let c = b.gpu.commands()?
+        let start = b.gpu.now_ns()
+        let drawn = try b.renderer.draw(mut b.gpu, mut c, a.scene, t)
+        times.push(b.gpu.now_ns() - start)
+        c.submit_and_wait(b.gpu)?
+        drawn?
+    }
+    let before = times[20..60].to_vec()
+    let after = times[60..220].to_vec()
+    before.sort()
+    after.sort()
+    "$triangles triangles: a frame takes ${short(before[20].to_f64() / 1e6)} ms before, and then ${short(after[80].to_f64() / 1e6)}, at most ${short(after[159].to_f64() / 1e6)} and next ${short(after[158].to_f64() / 1e6)}"
+}

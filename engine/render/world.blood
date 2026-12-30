@@ -7,6 +7,12 @@ pub const VIEWS: u64 = 5
 pub const INSTANCE_WORDS: u64 = 40
 /// Joints of the rest pose at the start of the joint buffer.
 const REST: u64 = 256
+/// The most lamps that a pixel asks when nobody has listed those that reach it. `lighting.slangh` has the same number.
+const MOST_ASKED: u64 = 1024
+/// Metres after which every lamp ends. A shadow map cannot reach endlessly far.
+const FARTHEST: f32 = 1e6
+/// Lines that `Renderer.problems` keeps.
+const MOST_PROBLEMS: u64 = 32
 
 /// One part of a model in the shared buffers, with all that a draw needs.
 @derive(Copy)
@@ -26,6 +32,8 @@ pub struct Piece {
     pub offset: math.Vec2
     /// Colour, roughness and metallic, normal, glow and occlusion.
     pub maps: [gpu.Texture; 5]
+    /// Its material from far away.
+    pub mean: Mean = Mean {}
 }
 
 /// A model that is on the GPU.
@@ -54,6 +62,13 @@ pub struct World {
     pub joints: gpu.Buffer
     /// 64 bytes a light. The sun with the shadow is not among them.
     pub lights: gpu.Buffer
+    /// Which of the lamps reach which place of the view, when a layer such as `engine/light` works that out.
+    pub lists: Option<LampLists> = .None
+    /// No other world of this device has the same. A layer that keeps something about the models looks at it, because a
+    /// second renderer counts its models from the start again.
+    pub number: u64
+    /// Models are on their way into the buffers in this frame, so nothing can be read back before the next one.
+    pub filling: bool = false
     pub pieces: Vec<Piece> = []
     pub shadows: Shadows = Shadows {}
     /// Instances and lights in this frame.
@@ -68,10 +83,13 @@ pub struct World {
     priv material_words: Vec<u32> = []
     priv white: gpu.Texture
     priv level: gpu.Texture
-    priv staging: gpu.Staging
+    /// Memory for uploads, which stays from frame to frame. A pass that sends something calls `World.make_room`, queues
+    /// into this, and ends with `flush`.
+    pub staging: gpu.Staging
 
     // One frame's numbers. They stay between frames, so no frame allocates.
-    priv words: Vec<u32> = []
+    /// What `instances` holds, `INSTANCE_WORDS` each.
+    pub words: Vec<u32> = []
     priv keys: Vec<u64> = []
     priv firsts: Vec<u32> = []
     priv last_words: Vec<u32> = []
@@ -79,19 +97,30 @@ pub struct World {
     priv last_firsts: Vec<u32> = []
     priv rows: Vec<f32> = []
     priv last_rows: Vec<f32> = []
+    /// What `Renderer.problems` gives.
+    priv problems: Vec<str> = []
+    /// The most that was asked of `staging` lately, and for how many frames.
+    priv asked: u64 = 0
+    priv asked_for: u32 = 0
     priv shown: Vec<u32> = []
     priv runs: Vec<Run> = []
     priv starts: Vec<u64> = []
     /// What `lights` holds, 16 words each.
     pub light_words: Vec<u32> = []
+    /// `Id.key` of the entity that has each of them, or 0. Their places change whenever a lamp comes or goes.
+    pub light_owners: Vec<u64> = []
     /// See-through draws, the farthest first: the piece and the instance.
     priv glass: Vec<(f32, u64, u32)> = []
+    /// The models that became whole since the last frame in 3D, each with its triangles in memory. A pass that needs them
+    /// takes them with `std.mem.take` and ends with `World.give_back`. Whoever comes later asks `World.read_back`.
+    pub arrived: Vec<Whole> = []
+    priv returned: Vec<Packed> = []
     /// Models that a scene asked for and nobody added.
     priv missing: Vec<str> = []
     /// Models that somebody promised and that are not whole yet.
     priv coming: Vec<str> = []
     /// The ball around each instance: its middle, and its radius in `w`.
-    priv balls: Vec<math.Vec4> = []
+    pub balls: Vec<math.Vec4> = []
     priv tones: Tones
 }
 
@@ -120,7 +149,7 @@ pub fn World.open(mut g: gpu.Gpu) -> World needs { gpu.Driver } fails { gpu.Erro
     staging.f32s(g, joints, 0, rest_rows())
     staging.flush(g, mut c)
     c.submit()?
-    World { vertices, bends, indices, materials, instances, visible, joints, lights, white, level, staging, tones: Tones.new() }
+    World { number: g.now_ns(), vertices, bends, indices, materials, instances, visible, joints, lights, white, level, staging, tones: Tones.new() }
 }
 
 /// Releases what the GPU does not own.
@@ -183,9 +212,11 @@ pub fn World.shown_in(w: World, view: u64) -> u64 {
 }
 
 /// Works out this frame's instances, lights, shadow maps and visible lists, and sends them to the GPU.
-pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View) needs { gpu.Driver } fails { gpu.Error } {
+pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View, listed: bool = false) needs { gpu.Driver } fails { gpu.Error } {
+    // A layer that makes lists names them again in each frame.
+    w.lists = .None
     w.place(scene, view)
-    let nearest = w.lights_and_reach(scene, mut view)
+    let nearest = w.lights_and_reach(scene, mut view, listed)
     if view.sun is .Some(sun) { w.shadows = Shadows.fit(view, sun, nearest) }
     w.choose(view)
     w.send(mut g, mut c)?
@@ -324,8 +355,10 @@ priv fn fit64(mut v: Vec<u64>, n: u64) {
 }
 
 /// Fills in the lights, and gives how near to the sun the scene reaches.
-priv fn World.lights_and_reach(mut w: World, scene: sack.Scene, mut view: View) -> f32 {
+/// `listed` says that a layer lists the lamps of each place, so that nobody has to ask them all.
+priv fn World.lights_and_reach(mut w: World, scene: sack.Scene, mut view: View, listed: bool) -> f32 {
     w.light_words.clear()
+    w.light_owners.clear()
     let sun = sun_index(scene)
     for i in 0..scene.lights.len() {
         if sun is .Some(k) && k == i { continue }
@@ -333,19 +366,74 @@ priv fn World.lights_and_reach(mut w: World, scene: sack.Scene, mut view: View) 
         if l.light.intensity <= 0.0 { continue }
         let c = light_of(l.light)
         let t = l.toward.try_normalize() ?? math.Vec3.NEG_Y
-        let half = std.num.clamp(l.light.cone, 0.0, 179.0) * std.f32.PI / 360.0
-        let kind: u32 = if l.light.range <= 0.0 { 0 } else if l.light.cone > 0.0 { 2 } else { 1 }
-        for x in [l.pos.x, l.pos.y, l.pos.z, l.light.range, c.x, c.y, c.z, l.light.intensity, t.x, t.y, t.z, std.f32.cos(half)] { w.light_words.push(x.to_bits()) }
-        // The cone starts to fade at four fifths of its width.
-        for x in [kind, 0xFFFF_FFFF, std.f32.cos(half * 0.8).to_bits(), 0] { w.light_words.push(x) }
+        if dark(l.light) is .Some(why) {
+            w.note(i, l, why)
+            continue
+        }
+        // What stands beside the way it shines, and in `inner`. `Light` in `lighting.slangh` has the list.
+        let (kind, beside, inner): (u32, f32, f32) = match l.light.form {
+            .Sun => (0, 1.0, 1.0)
+            .Point => (1, 1.0, 1.0)
+            .Spot { cone } => {
+                let half = std.num.min(cone, 179.0) * std.f32.PI / 360.0
+                // The cone starts to fade at four fifths of its width.
+                (2, std.f32.cos(half), std.f32.cos(half * 0.8))
+            }
+            // Light from nothing would be endless, so nothing is thinner than two millimetres.
+            .Ball { radius } => (3, std.num.max(radius, 0.002), std.num.max(radius, 0.002))
+            .Tube { length, radius } => (4, std.num.max(length * 0.5, 0.002), std.num.max(radius, 0.002))
+            .Panel { width, height } => (5, std.num.max(width * 0.5, 0.002), std.num.max(height * 0.5, 0.002))
+        }
+        let way = if kind == 4 { l.right.try_normalize() ?? math.Vec3.X } else { t }
+        let turn: f32 = if kind == 5 { turn_about(t, l.right) } else { 0.0 }
+        for x in [l.pos.x, l.pos.y, l.pos.z, if kind == 0 { 0.0 } else { std.num.min(l.light.range, FARTHEST) }, c.x, c.y, c.z, l.light.intensity, way.x, way.y, way.z, beside] { w.light_words.push(x.to_bits()) }
+        for x in [kind, 0xFFFF_FFFF, inner.to_bits(), turn.to_bits()] { w.light_words.push(x) }
+        w.light_owners.push(if l.entity() is .Some(e) { e.key() } else { 0 })
     }
     w.light_count = w.light_words.len() / 16
-    view.lights = w.light_count.to_u32()
+    if w.light_count > MOST_ASKED && !listed {
+        w.note_line("the scene has more than $MOST_ASKED lamps, and only the first $MOST_ASKED shine. Provide `light.Dynamic` of `engine/light`, which finds the lamps that reach each place")
+    }
+    view.lights = std.num.min(w.light_count, MOST_ASKED).to_u32()
     let .Some(s) = view.sun else { return 0.0 }
     let nearest: f32 = 1e9
     for b in w.balls { nearest = std.num.min(nearest, b.x * s.toward.x + b.y * s.toward.y + b.z * s.toward.z - b.w) }
     if w.count == 0 { 0.0 } else { nearest }
 }
+
+/// The angle of `side` around `n`, from the first of two directions across `n` that a shader makes from `n` alone: Duff and
+/// others, 2017.
+priv fn turn_about(n: math.Vec3, side: math.Vec3) -> f32 {
+    let s: f32 = if n.z >= 0.0 { 1.0 } else { -1.0 }
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    std.f32.atan2(side.dot(math.Vec3.new(b, s + n.y * n.y * a, -n.y)), side.dot(math.Vec3.new(1.0 + s * n.x * n.x * a, s * b, -s * n.x)))
+}
+
+/// Why a light with some intensity lights nothing, or nothing when it does.
+priv fn dark(l: sack.Light) -> Option<str> {
+    if l.form == .Sun { return .None }
+    if !(l.range > 0.0) { return .Some("has the range ${l.range}. Give `range` the metres to where its light ends, or use `form: .Sun` for light from far away") }
+    match l.form {
+        .Spot { cone } => if !(cone > 0.0) { return .Some("is a spot with the cone $cone. Give `cone` the degrees that it opens, or use `form: .Point`") }
+        .Ball { radius } => if !(radius >= 0.0) { return .Some("is a ball with the radius $radius. Give `radius` in metres, 0 or more") }
+        .Tube { length, radius } => if !(length >= 0.0 && radius >= 0.0) { return .Some("is a tube with the length $length and the radius $radius. Give both in metres, 0 or more") }
+        .Panel { width, height } => if !(width >= 0.0 && height >= 0.0) { return .Some("is a panel of $width by $height. Give both in metres, 0 or more") }
+        _ => {}
+    }
+    .None
+}
+
+/// Notes a light that lights nothing: once, however many frames show it. `i` is its place in the scene.
+@cold
+priv fn World.note(mut w: World, i: u64, l: sack.Lamp, why: str) {
+    if w.problems.len() >= MOST_PROBLEMS { return }
+    let who = match l.entity() { .Some(e) => "the light of the entity ${e.label()}", .None => "the light at place $i of `scene.lights`" }
+    w.note_line("$who lights nothing, because it $why")
+}
+
+@cold
+priv fn World.note_line(mut w: World, line: str) { if w.problems.len() < MOST_PROBLEMS && !w.problems.contains(line) { w.problems.push(line.clone()) } }
 
 /// Lists the instances that each view may show.
 priv fn World.choose(mut w: World, view: View) {
@@ -381,15 +469,33 @@ priv fn World.choose(mut w: World, view: View) {
     w.glass.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
 }
 
+/// Makes sure that `staging` takes `bytes` before its next `flush`. Each upload may begin with a gap of 512 bytes.
+pub fn World.make_room(mut w: World, mut g: gpu.Gpu, bytes: u64) needs { gpu.Driver } fails { gpu.Error } {
+    w.asked = std.num.max(w.asked, bytes)
+    if bytes <= w.staging.bytes { return }
+    let larger = g.staging((bytes + bytes / 2).to_u32())?
+    g.release_staging(std.mem.replace(mut w.staging, move larger))
+}
+
+/// Gives most of `staging` back when for some seconds nobody has asked for a quarter of it.
+priv fn World.save_room(mut w: World, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    w.asked_for += 1
+    if w.asked_for < 240 { return }
+    if w.staging.bytes > 4 << 20 && w.asked * 4 < w.staging.bytes {
+        let smaller = g.staging(std.num.max(w.asked * 2, 1 << 20).to_u32())?
+        g.release_staging(std.mem.replace(mut w.staging, move smaller))
+    }
+    w.asked = 0
+    w.asked_for = 0
+}
+
 priv fn World.send(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    w.save_room(mut g)?
     let head = REST * 48
     let rows = w.rows.len() * 4
     let old_rows = w.last_rows.len() * 4
     let total = w.words.len() * 4 + w.shown.len() * 4 + rows + old_rows + w.light_words.len() * 4 + 8 * 512
-    if total > w.staging.bytes {
-        let larger = g.staging((total + total / 2).to_u32())?
-        g.release_staging(std.mem.replace(mut w.staging, move larger))
-    }
+    w.make_room(mut g, total)?
     w.instances = grow(mut g, mut c, w.instances, 0, w.words.len() * 4, TABLE, "instances")?
     w.visible = grow(mut g, mut c, w.visible, 0, w.shown.len() * 4, GEOMETRY, "visible instances")?
     w.lights = grow(mut g, mut c, w.lights, 0, w.light_words.len() * 4, TABLE, "lights")?

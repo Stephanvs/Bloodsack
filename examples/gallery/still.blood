@@ -1,0 +1,135 @@
+/// Whether the sun's shadows stand still while the camera moves: `blood run --release gallery.main -- still`.
+///
+/// A shader asks the shadow function itself at fixed places of the ground, so no pixel edge blurs the answer.
+/// Nothing in the scene moves. Whatever changes from frame to frame comes from the choice of the shadow map.
+namespace gallery.still
+
+/// A place to ask about, and what the shader found there.
+@derive(Copy)
+pub struct Spot {
+    pub at: math.Vec3
+    pub normal: math.Vec3 = math.Vec3.Y
+    /// How much sunlight reaches it, from 0 to 1.
+    pub lit: f32 = 0.0
+    /// The maps that said so, and the share of the second. 4 is no map.
+    pub first: u32 = 0
+    pub second: u32 = 0
+    pub blend: f32 = 0.0
+}
+
+/// Draws a scene and asks for the light at some places, on the view that the scene has.
+pub fn ask(mut g: gpu.Gpu, mut r: render.Renderer, scene: sack.Scene, mut spots: Vec<Spot>, width: u32 = 960, height: u32 = 540) needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    r.show = "shadow"
+    let _ = r.snapshot(mut g, scene, width, height)?
+    let .Some(map) = r.texture("shadow") else { fail gpu.Error { what: "ask for shadows", why: "the frame has no sun" } }
+    let v = r.frame.view
+    let .Some(sun) = v.sun else { fail gpu.Error { what: "ask for shadows", why: "the scene has no sun" } }
+    let words: Vec<f32> = Vec.with_capacity(spots.len() * 12)
+    for s in spots {
+        for x in [s.at.x, s.at.y, s.at.z, s.at.sub(v.eye).dot(forward(v)), s.normal.x, s.normal.y, s.normal.z, 0.0, -sun.toward.x, -sun.toward.y, -sun.toward.z, 0.0] { words.push(x) }
+    }
+    let given = g.buffer((words.len() * 4).to_u32(), compute_read: true)?
+    let found = g.buffer((spots.len() * 16).to_u32(), compute_read: true, compute_write: true)?
+    let x = r.frame.compute_pipeline(mut g, "shadow at") { => gallery.shadow_at_cs() }?
+    let staging = g.staging((words.len() * 4 + 1024).to_u32())?
+    let c = g.commands()?
+    staging.f32s(g, given, 0, words)
+    staging.flush(g, mut c)
+    c.compute_floats(0, r.frame.shadow_numbers())
+    let p = c.compute([], [found])
+    p.bind(x)
+    p.textures([gpu.Sampled { texture: map, sampler: r.frame.compare }])
+    p.buffers([given])
+    p.dispatch((spots.len().to_u32() + 63) / 64)
+    p.end()
+    let sent = try c.submit()
+    g.release_staging(move staging)
+    sent?
+    let back = g.read_f32(found, 0, (spots.len() * 4).to_u32())?
+    g.release_buffer(given)
+    g.release_buffer(found)
+    for i in 0..spots.len() {
+        spots[i].lit = back[i * 4]
+        spots[i].first = back[i * 4 + 1].to_u32()
+        spots[i].second = back[i * 4 + 2].to_u32()
+        spots[i].blend = back[i * 4 + 3]
+    }
+}
+
+/// The way the camera looks.
+pub fn forward(v: render.View) -> math.Vec3 { math.Vec3.new(-v.to_view.x_axis.z, -v.to_view.y_axis.z, -v.to_view.z_axis.z) }
+
+/// What moved although nothing did.
+@derive(Copy)
+pub struct Unrest {
+    /// The mean change of a place in the edge of a shadow from one frame to the next, from 0 to 1.
+    pub mean: f64 = 0.0
+    /// The largest change of any place.
+    pub most: f64 = 0.0
+    /// Places that changed by more than a tenth in one frame, in all frames.
+    pub jumps: u64 = 0
+    /// Places in the edge of a shadow, in all frames.
+    pub asked: u64 = 0
+}
+
+/// Walks and turns the camera through a scene for `frames` frames, at walking speed and 60 frames a second.
+pub fn walk(mut g: gpu.Gpu, mut r: render.Renderer, mut scene: sack.Scene, frames: u64) -> Unrest needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let out = Unrest {}
+    let start = scene.eye
+    let spots: Vec<Spot> = []
+    for z in 0..160u64 { for x in 0..200u64 { spots.push(Spot { at: math.Vec3.new(x.to_f32() * 0.08 - 8.0, 0.0, 5.0 - z.to_f32() * 0.12) }) } }
+    let last: Vec<Spot> = []
+    for f in 0..frames {
+        let t = f.to_f32() / 60.0
+        // 1.4 metres a second, a slow turn, and the bob of a step.
+        let turn = 0.35 * std.f32.sin(t * 0.7)
+        let ahead = math.Quat.from_rotation_y(turn).mul_vec3(start.target.sub(start.pos))
+        scene.eye.pos = start.pos.add(math.Vec3.new(1.4 * std.f32.sin(t * 0.5), 0.04 * std.f32.sin(t * 11.0), -1.4 * t))
+        scene.eye.target = scene.eye.pos.add(ahead)
+        ask(mut g, mut r, scene, mut spots)?
+        let v = r.frame.view
+        if f > 0 {
+            for i in 0..spots.len() {
+                let q = v.to_clip_now.mul_vec4(spots[i].at.extend(1.0))
+                let seen = q.w > render.NEAR && q.x.abs() <= q.w && q.y.abs() <= q.w
+                let (a, b) = (last[i].lit, spots[i].lit)
+                // A place that is all lit or all dark in both frames says nothing.
+                if !seen || (a == b && (a <= 0.0 || a >= 1.0)) { continue }
+                let d = (a - b).abs().to_f64()
+                out.asked += 1
+                out.mean += d
+                out.most = std.num.max(out.most, d)
+                if d > 0.1 { out.jumps += 1 }
+            }
+        }
+        last = spots.clone()
+    }
+    out.mean /= std.num.max(out.asked, 1).to_f64()
+    out
+}
+
+/// The walk through two scenes of the gallery as a table.
+pub fn table(b: platform.Backend) -> str needs { platform.Plain } fails { platform.Error, gpu.Error } {
+    let out = "scene       mean change   largest   jumps of places asked\n"
+    for name in ["solids", "materials"] {
+        let u = stroll(b, name, 180)?
+        out.push("$name   ${u.mean}   ${u.most}   ${u.jumps} of ${u.asked}\n")
+    }
+    out
+}
+
+/// `walk` through one scene of the gallery, with a renderer of its own.
+pub fn stroll(b: platform.Backend, name: str, frames: u64) -> Unrest needs { platform.Plain } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: b)?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let done = try {
+        for m in gallery.models() { r.add_model(mut g, m.path, m.model)? }
+        let .Some(s) = gallery.scene(name) else { fail gpu.Error { what: "walk through $name", why: "the gallery has no such scene" } }
+        walk(mut g, mut r, mut s, frames)?
+    }
+    r.close(g)
+    done?
+}

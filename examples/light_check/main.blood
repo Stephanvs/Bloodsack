@@ -1,0 +1,402 @@
+/// `blood run --release light_check.main -- COMMAND`:
+///
+/// - `layers TRUTH [OUT]` scores direct light, bounced light, openness and the whole picture against the
+///   path tracer. `TRUTH` holds what `reference.cli` wrote, in the folders `a` and `b` for two seeds.
+/// - `steady [OUT]`, `leaks`, `answer` and `edges` measure what moves, what leaks, how fast light arrives, and how
+///   straight the edges of shadows are.
+/// - `equal SCENE RUNS --frames N` compares runs that should be equal, texture by texture.
+/// - `quality TRUTH` runs all of these.
+/// - `arrival` brings a ball of 200,000 triangles into a running scene and prints how long the frames take.
+/// - `means SCENE` prints the mean brightness of the textures of bounced light, where nothing may get lost on the way.
+/// - `count SCENE` prints how many lamps a pixel looks at, how many of them reach it, and how many shadows it asks for.
+/// - `cost [SCENE]` prints the milliseconds of each pass at 2560 by 1440.
+/// - `pictures OUT` draws the scenes, and `room FILE` the example game.
+/// - `truth TRUTH SCENE... --frames SAMPLES` renders scenes with the path tracer, which takes minutes. Up to 64 samples
+///   write only what glows by itself.
+///
+/// Add `--tier high|medium|low`, `--rests off` to see the work of a scene that changes all the time, `--jitter on` for `steady`, `--bounce rays|points`, `--only NAME` or `--backend vulkan`.
+namespace light_check
+
+@derive(Show)
+pub struct Usage { pub why: str }
+
+/// What the command line said.
+priv struct Wants {
+    words: Vec<str> = []
+    how: light.Options = light.Options {}
+    backend: platform.Backend = platform.Backend.Direct3d12
+    only: str = ""
+    layer: str = ""
+    frames: u32 = 4
+    jitter: bool = false
+}
+
+priv fn wants_of(args: Vec<str>) -> Wants fails { Usage } {
+    let w = Wants {}
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("--") {
+            w.words.push(args[i].clone())
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { fail Usage { why: "${args[i]} wants a value" } }
+        let v = args[i + 1].clone()
+        match args[i] {
+            "--tier" => { w.how.tier = match v { "high" => .High, "medium" => .Medium, "low" => .Low, _ => fail Usage { why: "a tier is high, medium or low" } } }
+            "--bounce" => { w.how.bounce = match v { "rays" => .Rays, "points" => .Points, _ => fail Usage { why: "a bounce is rays or points" } } }
+            "--backend" => { w.backend = if v == "vulkan" { .Vulkan } else { .Direct3d12 } }
+            "--show" => { w.how.show = match v { "count" => .LampCount, "irradiance" => .Irradiance, "openness" => .Openness, _ => .Light } }
+            "--rests" => { w.how.rests = v != "off" }
+            "--jitter" => { w.jitter = v == "on" }
+            "--only" => { w.only = v }
+            "--layer" => { w.layer = v }
+            "--frames" => { w.frames = (std.num.parse_u64(v) catch { _ => fail Usage { why: "--frames wants a whole number" } }).to_u32() }
+            _ => fail Usage { why: "unknown argument ${args[i]}" }
+        }
+        i += 2
+    }
+    if w.words.is_empty() { fail Usage { why: "say what to do: layers, steady, leaks, answer, quality, cost or pictures" } }
+    w
+}
+
+priv fn word(w: Wants, i: u64) -> str { if i < w.words.len() { w.words[i].clone() } else { "" } }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let w = wants_of(std.os.args())?
+        // The checker must stand under the engine's own passes too, so it is named here.
+        if w.words[0] == "truth" {
+            provide { std.tasks.PoolTasks } { make_truth([w.words[i].clone() for i in 2..w.words.len()], word(w, 1), w.frames.to_u64(), 5)? }
+        } else if w.words[0] == "room" {
+            provide { std.sys.Threads.Live, platform.Native, light.Dynamic(w.how), platform.Desktop(light_check.room.options(90, word(w, 1))) } { sack.run<light_check.room.Room>()? }
+        } else if w.words[0] == "look" { provide { platform.Plain, gpu.Checked, std.tasks.PoolTasks } { obey(w)? } } else { provide { platform.Plain, std.tasks.PoolTasks } { obey(w)? } }
+        0
+    } catch {
+        Usage { why } => complain(why)
+        platform.Error { what, why } | gpu.Error { what, why } => complain("could not $what: $why")
+        std.sys.IoError { path, kind } => complain("$path: $kind")
+        sack.HostError { why } => complain(why)
+        reference.BadSequence { frame } => complain("the sequences differ at frame $frame")
+        e => complain("a picture or a scene is damaged")
+    }
+}
+
+priv fn obey(w: Wants) needs { platform.Plain, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Usage, platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, reference.BadScene, reference.BadSequence, image.Error } {
+    match w.words[0] {
+        "layers" => { let _ = layers(w, word(w, 1), word(w, 2))? }
+        "steady" => { let _ = steady(w, word(w, 1))? }
+        "leaks" => { let _ = provide { light.Dynamic(w.how) } { score_leaks(w.backend, Shot { width: 480, height: 320, frames: 50 })? } }
+        "count" => {
+            let s = scene_called(word(w, 1))?
+            let p = provide { light.Dynamic(light.Options { show: .LampCount, bounce: .Points, ..w.how }), DirectOnly } { score_counts(w.backend, s)? }
+            say("  lamps a pixel looks at ${short(p.x.to_f64())}, that reach it ${short(p.y.to_f64())}, shadows asked for ${short(p.z.to_f64())}")?
+        }
+        "arrival" => {
+            for on in [false, true] {
+                let line = if on { provide { light.Dynamic(w.how) } { score_arrival(w.backend)? } } else { score_arrival(w.backend)? }
+                say("  ${if on { "with the light layer" } else { "without it          " }}  $line")?
+            }
+        }
+        "means" => {
+            let s = scene_called(word(w, 1))?
+            for name in ["bounce", "bounce held", "bounce quick", "bounce b", "ambient"] { say("  ${padded(name, 13)} ${provide { light.Dynamic(w.how) } { score_mean(w.backend, s, name, std.num.max(w.frames, 200))? }}")? }
+        }
+        "edges" => { let _ = provide { light.Dynamic(w.how) } { score_edges(w.backend)? } }
+        "answer" => { let _ = provide { light.Dynamic(w.how) } { score_answer(w.backend, Shot { width: 384, height: 256 })? } }
+        "quality" => quality(w)?
+        "same" => same(w, std.num.parse_u64(word(w, 1)) catch { _ => 200 })?
+        "marks" => marks(w, scene_called(word(w, 1))?)?
+        "equal" => equal(w, scene_called(word(w, 1))?, std.num.parse_u64(word(w, 2)) catch { _ => 8 })?
+        "cost" => {
+            let name = word(w, 1)
+            let s = scene_called(if name.is_empty() { "street" } else { name })?
+            say("$name, Direct3D 12 unless named, 2560 by 1440, medians")?
+            say(provide { light.Dynamic(w.how) } { cost(w.backend, s, 4)? })?
+        }
+        "pictures" => pictures(w, word(w, 1))?
+        "look" => provide { light.Dynamic(w.how) } { look(w, scene_called(word(w, 1))?, word(w, 2), word(w, 3))? }
+        _ => fail Usage { why: "unknown command ${w.words[0]}" }
+    }
+}
+
+priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("light_check: $why")
+    1
+}
+
+/// Scenes in which both work out the same direct light, and those whose sky the engine can show too.
+priv fn direct_scenes() -> Vec<str> { ["cornell", "doorway", "lamps", "fence", "wires", "spheres", "dense", "relief", "mover", "columns", "street", "tube", "panel"] }
+priv fn whole_scenes() -> Vec<str> { ["cornell", "doorway", "mover", "columns", "street", "tube", "panel"] }
+
+/// All of them, or the one that was asked for, also when it is not on the list.
+priv fn picked_from(all: Vec<str>, only: str) -> Vec<str> { if only.is_empty() { all.clone() } else { [only.clone()] } }
+
+/// Scores every layer, and gives the mean of each: direct, irradiance, openness and full.
+priv fn layers(w: Wants, truth: str, out: str) -> [f64; 4] needs { platform.Plain, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, image.Error } {
+    let sums: [f64; 4] = [0.0; 4]
+    let still = Shot { frames: 90, shifts: 2 }
+    let (direct, whole) = (picked_from(direct_scenes(), w.only), picked_from(whole_scenes(), w.only))
+    if (w.layer.is_empty() || w.layer == "direct") && !direct.is_empty() {
+        sums[0] = provide { light.Dynamic(w.how), DirectOnly } { score_layer(w.backend, "hdr", "direct", direct, Shot { shifts: 8 }, truth, out)? }
+    }
+    if (w.layer.is_empty() || w.layer == "openness") && !whole.is_empty() {
+        sums[2] = provide { light.Dynamic(light.Options { show: .Openness, ..w.how }) } { score_layer(w.backend, "ambient", "openness", whole, Shot { frames: 16, shifts: 2 }, truth, out)? }
+    }
+    if whole.is_empty() { return sums }
+    if w.layer.is_empty() || w.layer == "irradiance" {
+        sums[1] = provide { light.Dynamic(light.Options { show: .Irradiance, ..w.how }) } { score_layer(w.backend, "ambient", "irradiance", whole, still, truth, out)? }
+    }
+    if w.layer.is_empty() || w.layer == "full" {
+        sums[3] = provide { light.Dynamic(w.how) } { score_layer(w.backend, "hdr", "full", whole, still, truth, out)? }
+    }
+    sums
+}
+
+/// Flicker and trails under a moving lamp and under a moving camera.
+priv fn steady(w: Wants, out: str) -> [Steady; 2] needs { platform.Plain, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadScene, reference.BadSequence, image.Error } {
+    let how = Shot { width: 768, height: 512, jitter: w.jitter }
+    let a = provide { light.Dynamic(w.how) } { score_steady(w.backend, "columns", { f => columns(f) }, how, out)? }
+    let b = provide { light.Dynamic(w.how) } { score_steady(w.backend, "drift", { f => drift(f) }, how, out)? }
+    // The same place without any motion: what is left there is noise, and the floor for the line above.
+    let _ = provide { light.Dynamic(w.how) } { score_steady(w.backend, "standing", { _f => drift(46.0) }, how, "")? }
+    [a, b]
+}
+
+priv fn quality(w: Wants) needs { platform.Plain, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, reference.BadScene, reference.BadSequence, image.Error } {
+    let flip = layers(w, word(w, 1), word(w, 2))?
+    let moving = steady(w, "")?
+    let leaks = provide { light.Dynamic(w.how) } { score_leaks(w.backend, Shot { width: 480, height: 320, frames: 50 })? }
+    let answer = provide { light.Dynamic(w.how) } { score_answer(w.backend, Shot { width: 384, height: 256 })? }
+    say("\nquality of ${w.how.tier}")?
+    say("  mean FLIP        ${short((flip[0] + flip[1] + flip[2] + flip[3]) / 4.0)}")?
+    say("  flicker          ${short(std.f64.max(moving[0].flicker, moving[1].flicker))}")?
+    say("  trails           ${short(std.f64.max(moving[0].trails, moving[1].trails))}")?
+    say("  leaks at 50 mm   ${percent(leaks[1].1)}")?
+    say("  frames to answer $answer")?
+}
+
+/// A scene of the path tracer or of this package.
+priv fn scene_called(name: str) -> reference.Scene fails { Usage } {
+    if scene_named(name) is .Some(s) { return s }
+    fail Usage { why: "no scene is called $name. Try street, columns, two_rooms, or a scene of the path tracer such as doorway" }
+}
+
+priv fn pictures(w: Wants, out: str) needs { platform.Plain, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Usage, platform.Error, gpu.Error, std.sys.IoError, image.Error } {
+    for name in picked_from(["street", "doorway", "cornell", "columns", "two_rooms"], w.only) {
+        let s = scene_called(name)?
+        let p = provide { light.Dynamic(w.how) } { portrait(w.backend, s, std.num.max(w.frames, 90))? }
+        std.sys.Fs.write("$out/$name.png", image.png_encode(p)?)?
+    }
+}
+
+/// The textures of a frame in the order in which passes write them.
+const TEXTURES: Vec<str> = ["depth", "surface", "albedo", "motion", "half depth", "half surface", "open raw", "open", "bounce", "bounce held", "bounce quick", "bounce a", "bounce b", "ambient", "hdr"]
+
+/// Draws a scene in many separate runs and compares every texture of every frame with the first run's:
+/// `equal SCENE RUNS --frames N`. For the first frame that differs it names each texture, how many pixels
+/// differ, and by how much. None should.
+priv fn equal(w: Wants, s: reference.Scene, runs: u64) needs { platform.Plain, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let first: Vec<Vec<u8>> = []
+    let bad: u64 = 0
+    for run in 0..runs {
+        let all = provide { light.Dynamic(w.how) } {
+            let b = Bench.open(w.backend)?
+            defer b.shut()
+            let out: Vec<Vec<u8>> = []
+            b.renderer.cut = true
+            for _ in 0..w.frames {
+                let _ = b.next(s, Shot { width: 384, height: 256 }, .None, 1)?
+                for name in TEXTURES { out.push(if b.renderer.texture(name) is .Some(t) { b.gpu.read_texture(t)? } else { [] }) }
+            }
+            out
+        }
+        if run == 0 {
+            first = move all
+            continue
+        }
+        let i: u64 = 0
+        while i < first.len() && first[i] == all[i] { i += 1 }
+        if i == first.len() { continue }
+        bad += 1
+        let frame = i / TEXTURES.len()
+        say("  run $run, frame $frame")?
+        for k in 0..TEXTURES.len() {
+            let (a, b): ([u8], [u8]) = (first[frame * TEXTURES.len() + k], all[frame * TEXTURES.len() + k])
+            // A texture that is not kept may hold what a later pass wrote into the same memory.
+            if a != b { say("    ${padded(TEXTURES[k], 13)} ${gap(a, b)}")? }
+        }
+    }
+    say("${s.name}: $bad of ${runs - 1} runs differ from the first")?
+}
+
+/// Prints a mark for each texture of the first frames: `marks SCENE --frames N`. Two processes that print
+/// different marks have drawn different pictures.
+priv fn marks(w: Wants, s: reference.Scene) needs { platform.Plain, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let line = ""
+    provide { light.Dynamic(w.how) } {
+        let b = Bench.open(w.backend)?
+        defer b.shut()
+        b.renderer.cut = true
+        for f in 0..w.frames {
+            let _ = b.next(s, Shot { width: 384, height: 256 }, .None, 1)?
+            for name in TEXTURES { if b.renderer.texture(name) is .Some(t) { line.push(" $f/$name=${mark(b.gpu.read_texture(t)?)}") } }
+        }
+    }
+    say(line)?
+}
+
+/// How two pictures of half floats differ.
+priv fn gap(a: [u8], b: [u8]) -> str {
+    let count: u64 = 0
+    let worst: f32 = 0.0
+    let where_: u64 = 0
+    for i in 0..a.len() / 8 {
+        let differs = false
+        for c in 0..4u64 {
+            let (x, y) = (half_of(a, i * 8 + c * 2), half_of(b, i * 8 + c * 2))
+            if x == y { continue }
+            differs = true
+            let off = (x - y).abs() / std.num.max(std.num.max(x.abs(), y.abs()), 0.000001)
+            if off > worst {
+                worst = off
+                where_ = i
+            }
+        }
+        if differs { count += 1 }
+    }
+    "$count of ${a.len() / 8} pixels, at most by a share of $worst, at pixel $where_"
+}
+
+/// Makes a device and some compute pipelines again and again, and runs each shader a few times on inputs that
+/// never change: `same RUNS`. Says which results came out, by the number of the dispatch. Each shader should
+/// have one. No pass of the renderer is involved, so a second result comes from the driver.
+priv fn same(w: Wants, runs: u64) needs { platform.Plain, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let names: [str; 3] = ["openness_cs", "steady_open_cs", "bounce_smooth_cs"]
+    let kinds: [Vec<u64>; 3] = [[], [], []]
+    let counts: [Vec<[u32; 8]>; 3] = [[], [], []]
+    for _ in 0..runs {
+        let marks = dispatches(w.backend)?
+        for s in 0..3u64 { for d in 0..8u64 {
+            let m = marks[d * 3 + s]
+            let k: u64 = 0
+            while k < kinds[s].len() && kinds[s][k] != m { k += 1 }
+            if k == kinds[s].len() {
+                kinds[s].push(m)
+                counts[s].push([0; 8])
+            }
+            counts[s][k][d] += 1
+        } }
+    }
+    for s in 0..3u64 {
+        say("${names[s]}: ${kinds[s].len()} different results on the same inputs")?
+        for c in counts[s] { say("  seen in dispatch 0 to 7: ${c[0]} ${c[1]} ${c[2]} ${c[3]} ${c[4]} ${c[5]} ${c[6]} ${c[7]}")? }
+    }
+}
+
+priv fn dispatches(backend: platform.Backend) -> Vec<u64> needs { platform.Plain } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    let (wide, high): (u32, u32) = (192, 128)
+    let near = g.texture(gpu.TextureSpec { width: wide, height: high, format: .R32Float, mips: 4 })?
+    let staging = g.staging(1 << 21)?
+    for mip in 0..4u32 {
+        let bytes = std.bytes.Bytes.new()
+        for y in 0..high >> mip { for x in 0..wide >> mip { bytes.push_u32_le((3.0 + (x << mip).to_f32() * 0.011 + std.f32.sin((y << mip).to_f32() * 0.31) * 0.4).to_bits()) } }
+        staging.image(g, near, bytes.view_of(), mip: mip)
+    }
+    // Five pictures of half floats: normals, motion, two kinds of light, and an old one.
+    let maps: Vec<gpu.Texture> = []
+    for m in 0..5u64 {
+        let t = g.texture(gpu.TextureSpec { width: wide, height: high, format: .Rgba16Float })?
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..(wide * high).to_u64() { for c in 0..4u64 {
+            let x = random(i * 20 + m * 4 + c)
+            let v = if m == 1 { 0.0 } else if m == 4 && c == 3 { 3.0 + x * 0.1 } else if m >= 2 { 0.05 + x } else { x * 0.2 }
+            bytes.push_u16_le(half_bits(v.to_f32()))
+        } }
+        staging.image(g, t, bytes.view_of())
+        maps.push(t)
+    }
+    let c = g.commands()?
+    staging.flush(g, mut c)
+    let sent = try c.submit_and_wait(g)
+    g.release_staging(move staging)
+    sent?
+    let to = g.texture(gpu.TextureSpec { width: wide, height: high, format: .Rgba16Float, uses: gpu.TextureUse { sampled: true, compute_write: true } })?
+    let sharp = g.sampler(smooth: false)?
+    let view = render.View { width: 384, height: 256, frame: 5, steady: true, to_clip_last: render.perspective(1.0, 1.5, 0.05), from_clip: render.perspective(1.0, 1.5, 0.05).try_inverse() ?? math.Mat4.IDENTITY }
+    let numbers = view.numbers()
+    let shaders = [g.compute(light.openness_cs())?, g.compute(light.steady_open_cs())?, g.compute(light.bounce_smooth_cs())?]
+    let reads: [Vec<gpu.Texture>; 3] = [[near, maps[0]], [near, maps[0], maps[1], maps[2], maps[4]], [near, maps[0], maps[4], maps[3]]]
+    let mine: [[f32; 8]; 3] = [[1.0, 3.0, 8.0, 5.0, 0.8, 0.53, 0.0, 0.0], [0.0; 8], [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+    let out: Vec<u64> = []
+    for _ in 0..8 { for s in 0..3u64 {
+        let c = g.commands()?
+        c.compute_floats(0, numbers)
+        c.compute_floats(1, mine[s])
+        let pass = c.compute([gpu.TextureWrite { texture: to }], [])
+        pass.bind(shaders[s])
+        let bound: Vec<gpu.Sampled> = [gpu.Sampled { texture: t, sampler: sharp } for t in reads[s]]
+        pass.textures(bound)
+        pass.dispatch(24, 16)
+        pass.end()
+        c.submit_and_wait(g)?
+        out.push(mark(g.read_texture(to)?))
+    } }
+    out
+}
+
+/// A number from 0.0001 to 1000 as a 16-bit float, cut off.
+priv fn half_bits(v: f32) -> u16 {
+    let b = std.num.max(v, 0.0).to_bits()
+    let e = (b >> 23) & 255
+    if e < 113 { 0 } else { (((e - 112) << 10) | ((b >> 13) & 1023)).to_u16() }
+}
+
+/// A number that stands for some bytes.
+@overflow(wrap)
+priv fn mark(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+/// Saves one texture of a frame as a picture, with every check on: `look SCENE TEXTURE FILE`.
+priv fn look(w: Wants, s: reference.Scene, texture: str, file: str) needs { platform.Plain, render.Passes, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, image.Error } {
+    let b = Bench.open(w.backend, w.backend != .Vulkan)?
+    let a = adopt(s)
+    let done = try {
+        b.load(a)?
+        for _ in 0..w.frames { let _ = b.next(s, Shot { width: 960, height: 640 }, .None, 1)? }
+        b.renderer.show = texture.clone()
+        b.renderer.snapshot(mut b.gpu, a.scene, 960, 640)?
+    }
+    let plan = b.renderer.plan()
+    let wrong = b.close()
+    say(plan)?
+    for x in wrong { say("complaint: $x")? }
+    std.sys.Fs.write(file, image.png_encode(image.Image { w: 960, h: 640, pixels: done? })?)?
+}
+
+/// The finished picture of a scene that has stood still for so many frames.
+priv fn portrait(backend: platform.Backend, s: reference.Scene, frames: u32) -> image.Image needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    b.photo(s, 1120, 630, frames)?
+}
+
+fn padded(s: str, n: u64) -> str {
+    let out = s.clone()
+    while out.len() < n { out.push(" ") }
+    out
+}
+
+/// A number with four digits after the point.
+fn short(v: f64) -> str {
+    let n = (v.abs() * 10000.0).round().to_u64()
+    let digits = "${10000 + n % 10000}"
+    "${n / 10000}.${digits[1..5]}"
+}

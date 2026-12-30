@@ -1,0 +1,232 @@
+/// Hundreds of frames of lamps that do everything a game may do with them, and the three rules of `atlas.blood` in each one.
+namespace light
+
+/// What a lamp does.
+@derive(Copy, Eq, Show)
+priv enum Habit {
+    Still
+    Walk
+    /// 36 metres a second, at 60 frames.
+    Fly
+    /// A torch in a hand: it walks, and its strength and range differ in each frame.
+    Torch
+    /// A lantern that hangs in one place and flickers.
+    Lantern
+    Blink
+    /// A spot that turns where it stands.
+    Turn
+    /// It is somewhere else in each frame, so nobody can follow it.
+    Jump
+}
+
+/// One lamp, or two at one place.
+@derive(Copy)
+priv struct Actor {
+    habit: Habit
+    owned: bool
+    twin: bool
+    start: math.Vec3
+    way: math.Vec3
+    born: u64
+    dies: u64
+}
+
+/// A number from 0 to 1 that depends on three others.
+@overflow(wrap)
+priv fn luck(a: u64, b: u64, c: u64) -> f32 {
+    let x = (a * 0x9E3779B97F4A7C15) ^ (b * 0xC2B2AE3D27D4EB4F) ^ (c * 0x165667B19E3779F9)
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    ((x ^ (x >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+priv const HABITS: [Habit; 8] = [.Still, .Walk, .Fly, .Torch, .Lantern, .Blink, .Turn, .Jump]
+
+/// The frame after which nothing happens any more.
+const QUIET: u64 = 300
+const FRAMES: u64 = 460
+
+priv fn cast_of(seed: u64, count: u64) -> Vec<Actor> {
+    let out: Vec<Actor> = []
+    for i in 0..count {
+        let turn = luck(seed, i, 1) * 6.2832
+        out.push(Actor {
+            habit: HABITS[(luck(seed, i, 2) * 7.99).to_u64()], owned: luck(seed, i, 3) < 0.5, twin: luck(seed, i, 4) < 0.2
+            start: math.Vec3.new(luck(seed, i, 5) * 40.0 - 20.0, 1.0 + luck(seed, i, 6) * 3.0, luck(seed, i, 7) * 40.0 - 20.0), way: math.Vec3.new(std.f32.cos(turn), 0.0, std.f32.sin(turn))
+            // A quarter arrives later, and a quarter goes for good.
+            born: if luck(seed, i, 8) < 0.25 { (luck(seed, i, 9) * 200.0).to_u64() } else { 0 }, dies: if luck(seed, i, 10) < 0.25 { 100 + (luck(seed, i, 11) * 150.0).to_u64() } else { 1_000_000 }
+        })
+    }
+    out
+}
+
+/// Back and forth between 0 and `far`.
+priv fn there_and_back(x: f32, far: f32) -> f32 {
+    let y = x - std.f32.floor(x / (far * 2.0)) * far * 2.0
+    if y > far { far * 2.0 - y } else { y }
+}
+
+/// Where a lamp is and how it shines in a frame. `.None` while it is out.
+priv fn Actor.shines(a: Actor, seed: u64, i: u64, n: u64) -> Option<(sack.Light, sack.Transform3)> {
+    if n < a.born || n >= a.dies { return .None }
+    let t = n.to_f32()
+    let chance = luck(seed + n, i, 12)
+    let place = sack.Transform3 { pos: a.start }
+    // A third of them reaches 40 metres, where an eighth of the range is a whole room.
+    let light = sack.Light { intensity: 50.0, range: if luck(seed, i, 14) < 0.33 { 40.0 } else { 5.0 } }
+    match a.habit {
+        .Still => {}
+        .Walk => { place.pos = a.start.add(a.way.scale(there_and_back(t * 0.05, 8.0))) }
+        .Fly => { place.pos = a.start.add(a.way.scale(there_and_back(t * 0.6, 30.0))) }
+        .Torch => {
+            place.pos = a.start.add(a.way.scale(there_and_back(t * 0.05, 8.0))).add(math.Vec3.Y.scale(chance * 0.05))
+            light = sack.Light { intensity: 40.0 + chance * 20.0, range: light.range * (0.92 + chance * 0.16) }
+        }
+        .Lantern => { light = sack.Light { intensity: 40.0 + chance * 20.0, range: light.range * (0.92 + chance * 0.16) } }
+        .Blink => { if (n / (3 + i % 9)) % 2 == 1 { return .None } }
+        .Turn => {
+            light.form = .Spot { cone: 30.0 }
+            place.rotation = math.Quat.from_rotation_y(t * 0.07)
+        }
+        .Jump => { place.pos = math.Vec3.new(chance * 40.0 - 20.0, 2.0, luck(seed + n, i, 13) * 40.0 - 20.0) }
+    }
+    .Some((light, place))
+}
+
+/// The second lamp of a pair: a spot at the same place.
+priv fn beside(l: sack.Light) -> sack.Light { if l.form is .Spot { .. } { sack.Light { form: .Point, range: 3.0, ..l } } else { sack.Light { form: .Spot { cone: 30.0 }, range: 9.0, ..l } } }
+
+/// Who a lamp of the scene is: twice its place in the cast, and one more for the second of a pair.
+priv struct Known2 { at: math.Vec3, spot: bool, who: u64 }
+
+/// Plays a cast and holds the rules against each frame. The text says what was broken first, or nothing.
+priv fn play(tier: Tier, seed: u64, count: u64) -> str needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let g = gpu.simulated()
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    defer r.close(g)
+    let t = g.texture(gpu.TextureSpec { width: 320, height: 180, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let s = State.new(Options { tier })
+    let blocks = s.atlas.blocks.len()
+    let bound = longest_wait(tier, blocks)
+    let actors = cast_of(seed, count)
+    let ids = sack.Entities.new()
+    let owners = [ids.spawn() for _ in 0..count]
+    // From where the picture in each block was really drawn, as the draws say.
+    let inside: Vec<Option<math.Vec3>> = Vec.filled(blocks, Option.None)
+    let waited: Vec<u64> = Vec.filled(count * 2, 0)
+    // Where each lamp has been since it came or last jumped.
+    let path: Vec<Vec<math.Vec3>> = [[] for _ in 0..count * 2]
+    for n in 0..FRAMES {
+        let now = std.num.min(n, QUIET)
+        let x = sack.Scene.new()
+        x.eye = sack.Eye3 { pos: math.Vec3.new(0.0, 6.0, 24.0), target: math.Vec3.ZERO, fov: 60.0 }
+        // Something that moves makes maps wrong whose lamps stand still.
+        x.model(sack.BALL, sack.Transform3 { pos: math.Vec3.new(there_and_back(now.to_f32() * 0.1, 30.0) - 15.0, 1.0, 0.0) }, key: 1)
+        let transform: sack.Store<sack.Transform3> = sack.Store.new()
+        let (one, two): (sack.Store<sack.Light>, sack.Store<sack.Light>) = (sack.Store.new(), sack.Store.new())
+        let known: Vec<Known2> = []
+        for i in 0..count {
+            let a = actors[i]
+            let .Some(shown) = a.shines(seed, i, now) else { continue }
+            let (light, place) = shown
+            for (k, l) in [(0u64, light), (1, beside(light))] {
+                if k == 1 && !a.twin { continue }
+                known.push(Known2 { at: place.pos, spot: l.form is .Spot { .. }, who: i * 2 + k })
+                if !a.owned { x.light(l, place) } else if k == 0 { one.add(owners[i], l) } else { two.add(owners[i], l) }
+            }
+            if a.owned { transform.add(owners[i], place) }
+        }
+        sack.draw_lights(transform, one, mut x)
+        sack.draw_lights(transform, two, mut x)
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, x, t)
+        c.submit()?
+        drawn?
+        let words = r.frame.world.light_words
+        s.choose_maps(r.frame.world, r.frame.view.eye, false)
+        for j in s.jobs { if j.wipe && j.face == 0 { inside[j.block] = .Some(lamp_at(words, j.model).at) } }
+        if s.maps_drawn > budget(tier) { return "$tier, seed $seed, $count lamps, frame $n: more maps than one frame may draw" }
+
+        // Rule 1, with what the shader is given.
+        s.sorted = Sorted.of(words, r.frame.view.eye, math.Vec3.NEG_Z)
+        let cubes = s.name_cubes()
+        for i in 0..s.sorted.from_.len() {
+            let cube = s.sorted.words[i * LAMP_WORDS + 13]
+            if cube == NOBODY { continue }
+            let l = lamp_at(s.sorted.words, i)
+            let q: [f32] = cubes[cube.to_u64() * 8..cube.to_u64() * 8 + 8]
+            let from_ = math.Vec3.new(q[0], q[1], q[2])
+            let block = for k in 0..blocks { if s.atlas.blocks[k].x.to_f32() == q[4] && s.atlas.blocks[k].y.to_f32() == q[5] { break k } } else { blocks }
+            if block == blocks || inside[block] != .Some(from_) { return "$tier, seed $seed, $count lamps, frame $n: a lamp has a map that was drawn from another place than it says" }
+            if from_.distance(l.at) > std.num.min(l.range / 8.0, 2.0) { return "$tier, seed $seed, $count lamps, frame $n: a lamp uses a map from ${from_.distance(l.at)} m away, and reaches ${l.range} m" }
+            if q[3] < l.range { return "$tier, seed $seed, $count lamps, frame $n: a lamp reaches farther than its map" }
+        }
+
+        // And the lamp must have come from there by itself. Anywhere else there may be a wall between the two places.
+        for k in known {
+            let p = k.who
+            if path[p].len() > 0 && path[p][path[p].len() - 1].distance(k.at) > 1.5 { path[p].clear() }
+            path[p].push(k.at)
+        }
+        for i in 0..s.sorted.from_.len() {
+            let cube = s.sorted.words[i * LAMP_WORDS + 13]
+            if cube == NOBODY { continue }
+            let l = lamp_at(s.sorted.words, i)
+            let from_ = math.Vec3.new(cubes[cube.to_u64() * 8], cubes[cube.to_u64() * 8 + 1], cubes[cube.to_u64() * 8 + 2])
+            for k in known {
+                if k.at != l.at || k.spot != (l.kind == 2) || path[k.who].any({ p => p == from_ }) { continue }
+                // Two that pass close by each other can be mistaken for one another, when no entity tells them apart.
+                let a = actors[k.who / 2]
+                if a.owned { return "$tier, seed $seed, $count lamps, frame $n: a lamp that does `${a.habit}` uses a map from a place ${from_.distance(l.at)} m away, where it has never been" }
+            }
+        }
+
+        // Rule 3: who waits, and for how long.
+        let shines: Vec<bool> = Vec.filled(count * 2, false)
+        let held = [b for b in s.atlas.blocks if b.lamp.is_some()].len()
+        for i in 0..words.len() / LAMP_WORDS {
+            let l = lamp_at(words, i)
+            let .Some(k) = (for k in 0..known.len() { if known[k].at == l.at && known[k].spot == (l.kind == 2) { break Option.Some(k) } } else { Option.None }) else { return "$tier, seed $seed, $count lamps, frame $n: a lamp that nobody knows" }
+            let who = known[k].who
+            shines[who] = true
+            let block: Option<Block> = .None
+            for b in s.atlas.blocks { if b.lamp == .Some(i.to_u32()) { block = .Some(b) } }
+            if block is .Some(b) {
+                waited[who] = if b.is_right(b.had) { 0 } else { waited[who] + 1 }
+                // Without an entity a lamp can be taken for another that passes close by, and then waits anew. One that is
+                // elsewhere in each frame is a new lamp each time. Their blocks still keep the bound, as is asked below.
+                let a = actors[who / 2]
+                let most = if a.owned { bound } else if a.habit == .Jump { 1_000_000 } else { bound * 2 }
+                if waited[who] > most { return "$tier, seed $seed, $count lamps, frame $n: a lamp that does `${actors[who / 2].habit}` waits for ${waited[who]} frames, and $most are the most" }
+            } else {
+                waited[who] = 0
+                if held < blocks { return "$tier, seed $seed, $count lamps, frame $n: a lamp has no block, and one is free" }
+            }
+        }
+        for who in 0..count * 2 { if !shines[who] {
+            waited[who] = 0
+            path[who].clear()
+        } }
+        for b in s.atlas.blocks { if b.lamp.is_some() && b.waits.to_u64() > bound { return "$tier, seed $seed, $count lamps, frame $n: a block waits for ${b.waits} frames, and $bound are the most" } }
+
+        // Rule 2: when nothing happens there is nothing to do.
+        if n > QUIET + 100 && s.maps_drawn > 0 { return "$tier, seed $seed, $count lamps, frame $n: ${s.maps_drawn} maps are drawn, and nothing has moved for ${n - QUIET} frames" }
+    }
+    "".clone()
+}
+
+@timeout(ms: 120000)
+test "no lamp has another's shadows, waits for ever or works for nothing: high tier" {
+    provide { gpu.Sim, render.Engine } { for seed in 1..17u64 { for count in [12u64, 45, 90] { assert play(.High, seed, count)? == "" } } }
+}
+
+@timeout(ms: 120000)
+test "no lamp has another's shadows, waits for ever or works for nothing: medium tier" {
+    provide { gpu.Sim, render.Engine } { for seed in 101..117u64 { for count in [8u64, 30, 70] { assert play(.Medium, seed, count)? == "" } } }
+}
+
+@timeout(ms: 120000)
+test "no lamp has another's shadows, waits for ever or works for nothing: low tier" {
+    provide { gpu.Sim, render.Engine } { for seed in 201..217u64 { for count in [2u64, 20, 50] { assert play(.Low, seed, count)? == "" } } }
+}

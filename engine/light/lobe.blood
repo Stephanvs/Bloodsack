@@ -1,0 +1,212 @@
+/// The table that lets a lamp with a surface shine on a glossy one.
+///
+/// A linear map turns the clamped cosine into something close to the mirror lobe of a rough surface. The
+/// light of a polygon under that lobe is then the light of the mapped polygon under a cosine, which has a
+/// closed form: Heitz, Dupuy, Hill and Neubelt, "Real-Time Polygonal-Light Shading with Linearly
+/// Transformed Cosines", 2016. `Lobe.fit` finds the map for one view angle and one roughness by itself,
+/// from the surface formula of `surface.slangh`, so no table from elsewhere is used.
+namespace light
+
+/// The table has this many view angles and this many roughnesses. Angle `i` has the cosine `(i / 31)^2`, and
+/// roughness `j` is `0.045 + 0.955 * j / 31`, as in the renderer's energy table.
+pub const LOBES: u64 = 32
+
+/// The map from a cosine to a lobe, in a frame whose X lies under the view: rows `(a, 0, b)`, `(0, c, 0)` and
+/// `(d, 0, e)` of its inverse, divided by `c`.
+@derive(Copy)
+pub struct Lobe {
+    pub a: f64
+    pub b: f64
+    pub d: f64
+    pub e: f64
+    /// The parameters of the search. The fit of the next angle starts from them.
+    pub search: [f64; 3] = [1.0, 1.0, 0.0]
+}
+
+/// The map while it is searched for: the lobe's own frame, and what it stretches.
+@derive(Copy)
+priv struct Shape {
+    x: Triple
+    z: Triple
+    m11: f64
+    m22: f64
+    m13: f64
+    /// The inverse's rows and the determinant of the map.
+    i11: f64
+    i13: f64
+    i22: f64
+    i31: f64
+    i33: f64
+    det: f64
+}
+
+/// Three numbers of double precision.
+@derive(Copy)
+priv struct Triple { x: f64, y: f64, z: f64 }
+
+priv fn dot3(a: Triple, b: Triple) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn unit3(a: Triple) -> Triple {
+    let l = std.f64.max(dot3(a, a).sqrt(), 1e-300)
+    Triple { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+
+/// The map `[x, y, z] * [[m11, 0, m13], [0, m22, 0], [0, 0, 1]]` and its inverse. `y` is always Y.
+priv fn shape(z: Triple, m11: f64, m22: f64, m13: f64) -> Shape {
+    // X lies in the plane of the view, across Z.
+    let x = Triple { x: z.z, y: 0.0, z: -z.x }
+    let (a, b) = (x.x * m11, x.x * m13 + z.x)
+    let (d, e) = (x.z * m11, x.z * m13 + z.z)
+    let det2 = a * e - b * d
+    Shape { x, z, m11, m22, m13, i11: e / det2, i13: -b / det2, i22: 1.0 / m22, i31: -d / det2, i33: a / det2, det: (det2 * m22).abs() }
+}
+
+/// The density of the mapped cosine toward `l`.
+priv fn Shape.density(s: Shape, l: Triple) -> f64 {
+    let q = Triple { x: s.i11 * l.x + s.i13 * l.z, y: s.i22 * l.y, z: s.i31 * l.x + s.i33 * l.z }
+    let n2 = dot3(q, q)
+    // cos(q) / pi * |d q / d l|, with the Jacobian 1 / (det * |q|^3).
+    std.f64.max(q.z, 0.0) / std.f64.PI / (n2 * n2 * s.det)
+}
+
+priv fn Shape.draw(s: Shape, u: f64, v: f64) -> Triple {
+    let r = u.sqrt()
+    let (sn, cs) = (v * std.f64.TAU).sin_cos()
+    let q = Triple { x: r * cs, y: r * sn, z: (1.0 - u).sqrt() }
+    let (a, b) = (s.x.x * s.m11, s.x.x * s.m13 + s.z.x)
+    let (d, e) = (s.x.z * s.m11, s.x.z * s.m13 + s.z.z)
+    unit3(Triple { x: a * q.x + b * q.z, y: s.m22 * q.y, z: d * q.x + e * q.z })
+}
+
+/// The mirror lobe times the cosine, and the density with which `facet_draw` finds that direction.
+priv fn lobe_at(v: Triple, l: Triple, alpha: f64) -> (f64, f64) {
+    if l.z <= 0.0 { return (0.0, 0.0) }
+    let h = unit3(Triple { x: v.x + l.x, y: v.y + l.y, z: v.z + l.z })
+    let a2 = alpha * alpha
+    let bottom = h.z * h.z * (a2 - 1.0) + 1.0
+    let d = a2 / (std.f64.PI * bottom * bottom)
+    let vis = 0.5 / (v.z * (a2 + (1.0 - a2) * l.z * l.z).sqrt() + l.z * (a2 + (1.0 - a2) * v.z * v.z).sqrt())
+    (d * vis * l.z, d * h.z / (4.0 * std.f64.max(dot3(v, h), 1e-12)))
+}
+
+priv fn facet_draw(v: Triple, alpha: f64, u: f64, w: f64) -> Triple {
+    let r = alpha * (u / (1.0 - u)).sqrt()
+    let (sn, cs) = (w * std.f64.TAU).sin_cos()
+    let h = unit3(Triple { x: r * cs, y: r * sn, z: 1.0 })
+    let t = 2.0 * dot3(v, h)
+    Triple { x: t * h.x - v.x, y: t * h.y - v.y, z: t * h.z - v.z }
+}
+
+const DRAWS: u64 = 28
+
+/// The map of three search parameters. A lobe seen from straight above is round.
+priv fn mapped(z: Triple, p: [f64; 3], round: bool) -> Shape {
+    let m11 = std.f64.max(p[0], 1e-7)
+    shape(z, m11, if round { m11 } else { std.f64.max(p[1], 1e-7) }, if round { 0.0 } else { p[2] })
+}
+
+/// The place `t` of the way from `a` to `b`.
+priv fn toward(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+
+/// How far the mapped cosine is from the lobe: the cube of the difference, over all directions.
+priv fn distance(s: Shape, v: Triple, alpha: f64, whole: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..DRAWS {
+        for j in 0..DRAWS {
+            let (u, w) = ((i.to_f64() + 0.5) / DRAWS.to_f64(), (j.to_f64() + 0.5) / DRAWS.to_f64())
+            for l in [s.draw(u, w), facet_draw(v, alpha, u, w)] {
+                let (f, p) = lobe_at(v, l, alpha)
+                let q = s.density(l)
+                if p + q <= 0.0 { continue }
+                let off = (f / whole - q).abs()
+                sum += off * off * off / (p + q)
+            }
+        }
+    }
+    sum / (DRAWS * DRAWS).to_f64()
+}
+
+/// Finds the map for the cosine `nv` of the view and a roughness. `from_` is a guess, such as the map of a
+/// neighbour.
+pub fn Lobe.fit(nv: f64, roughness: f64, from_: [f64; 3]) -> Lobe {
+    let alpha = roughness * roughness
+    let c = std.f64.clamp(nv, 0.01, 1.0)
+    let v = Triple { x: (1.0 - c * c).sqrt(), y: 0.0, z: c }
+    // The whole of the lobe and its mean direction.
+    let whole = 0.0
+    let mean = Triple { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0..DRAWS * 2 {
+        for j in 0..DRAWS * 2 {
+            let l = facet_draw(v, alpha, (i.to_f64() + 0.5) / (DRAWS * 2).to_f64(), (j.to_f64() + 0.5) / (DRAWS * 2).to_f64())
+            let (f, p) = lobe_at(v, l, alpha)
+            if p <= 0.0 { continue }
+            whole += f / p
+            mean = Triple { x: mean.x + l.x * f / p, y: 0.0, z: mean.z + l.z * f / p }
+        }
+    }
+    whole /= (DRAWS * DRAWS * 4).to_f64()
+    let z = if nv >= 0.9999 { Triple { x: 0.0, y: 0.0, z: 1.0 } } else { unit3(mean) }
+    let round = nv >= 0.9999
+    // The simplex search of Nelder and Mead, 1965.
+    let at: [[f64; 3]; 4] = [from_; 4]
+    for i in 0..3u64 { at[i + 1][i] += if i < 2 { std.f64.max(from_[i] * 0.1, 0.0005) } else { 0.02 } }
+    let cost: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 { cost[i] = distance(mapped(z, at[i], round), v, alpha, whole) }
+    for _ in 0..90 {
+        let (low, high): (u64, u64) = (0, 0)
+        for i in 1..4u64 {
+            if cost[i] < cost[low] { low = i }
+            if cost[i] >= cost[high] { high = i }
+        }
+        if low == high || (cost[high] - cost[low]).abs() <= 1e-6 * (cost[high] + cost[low]) { break }
+        let center: [f64; 3] = [0.0; 3]
+        for i in 0..4u64 { if i != high { for k in 0..3u64 { center[k] += at[i][k] / 3.0 } } }
+        let next: u64 = if high == 0 { 1 } else { 0 }
+        for i in 0..4u64 { if i != high && cost[i] > cost[next] { next = i } }
+        let worst = at[high]
+        let turned = toward(center, worst, -1.0)
+        let c1 = distance(mapped(z, turned, round), v, alpha, whole)
+        if c1 < cost[low] {
+            let far = toward(center, worst, -2.0)
+            let c2 = distance(mapped(z, far, round), v, alpha, whole)
+            at[high] = if c2 < c1 { far } else { turned }
+            cost[high] = std.f64.min(c1, c2)
+        } else if c1 < cost[next] {
+            at[high] = turned
+            cost[high] = c1
+        } else {
+            let near = toward(center, worst, if c1 < cost[high] { -0.5 } else { 0.5 })
+            let c2 = distance(mapped(z, near, round), v, alpha, whole)
+            if c2 < std.f64.min(c1, cost[high]) {
+                at[high] = near
+                cost[high] = c2
+            } else {
+                for i in 0..4u64 {
+                    if i == low { continue }
+                    for k in 0..3u64 { at[i][k] = (at[i][k] + at[low][k]) * 0.5 }
+                    cost[i] = distance(mapped(z, at[i], round), v, alpha, whole)
+                }
+            }
+        }
+    }
+    let low: u64 = 0
+    for i in 1..4u64 { if cost[i] < cost[low] { low = i } }
+    let p = at[low]
+    let s = mapped(z, p, round)
+    Lobe { a: s.i11 / s.i22, b: s.i13 / s.i22, d: s.i31 / s.i22, e: s.i33 / s.i22, search: [std.f64.max(p[0], 1e-7), std.f64.max(if round { p[0] } else { p[1] }, 1e-7), if round { 0.0 } else { p[2] }] }
+}
+
+/// One roughness of the table, from the angle that looks straight down to the one along the surface.
+pub fn Lobe.row(j: u64) -> Vec<Lobe> {
+    let roughness = 0.045 + 0.955 * j.to_f64() / (LOBES - 1).to_f64()
+    let alpha = roughness * roughness
+    let out: Vec<Lobe> = []
+    let guess: [f64; 3] = [alpha, alpha, 0.0]
+    for back in 0..LOBES {
+        let x = (LOBES - 1 - back).to_f64() / (LOBES - 1).to_f64()
+        let l = Lobe.fit(x * x, roughness, guess)
+        guess = l.search
+        out.push(l)
+    }
+    out.reverse()
+    out
+}

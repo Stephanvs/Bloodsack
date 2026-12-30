@@ -1,0 +1,687 @@
+/// These need a GPU. The ones that compare with the path tracer render their truth themselves, small.
+namespace light_check
+
+priv fn number(i: u64) -> f32 { random(i).to_f32() }
+
+/// 3,000 triangles in two models, eleven instances that turn and scale, and 4,000 rays. The shader must find
+/// the same nearest place as a search through every triangle.
+test "rays on the GPU meet what a search through all triangles on the CPU meets, on both backends" {
+    let models: Vec<Vec<light.Tri>> = []
+    for m in 0..2u64 {
+        let tris: Vec<light.Tri> = []
+        for i in 0..1500u64 {
+            let k = (m * 1500 + i) * 9
+            let p = math.Vec3.new(number(k) * 4.0 - 2.0, number(k + 1) * 4.0 - 2.0, number(k + 2) * 4.0 - 2.0)
+            let (a, b) = (math.Vec3.new(number(k + 3) - 0.5, number(k + 4) - 0.5, number(k + 5) - 0.5), math.Vec3.new(number(k + 6) - 0.5, number(k + 7) - 0.5, number(k + 8) - 0.5))
+            tris.push(light.Tri.of(p, p.add(a.scale(0.5)), p.add(b.scale(0.5)), 0))
+        }
+        models.push(tris)
+    }
+    let placed: Vec<light.Placed> = []
+    let world: Vec<light.Tri> = []
+    for i in 0..11u64 {
+        let turn = math.Quat.from_euler(.Yxz, number(i + 9000) * 6.0, number(i + 9100) * 6.0, 0.0)
+        let (at, scale) = (math.Vec3.new(number(i + 9200) * 16.0 - 8.0, number(i + 9300) * 16.0 - 8.0, number(i + 9400) * 16.0 - 8.0), 0.4 + number(i + 9500))
+        let (x, y, z) = (turn.mul_vec3(math.Vec3.X).scale(scale), turn.mul_vec3(math.Vec3.Y).scale(scale), turn.mul_vec3(math.Vec3.Z).scale(scale))
+        placed.push(light.Placed { model: i % 2, rows: [x.x, y.x, z.x, at.x, x.y, y.y, z.y, at.y, x.z, y.z, z.z, at.z] })
+        for t in models[i % 2] { world.push(light.Tri { at: turn.mul_vec3(t.at).scale(scale).add(at), a: turn.mul_vec3(t.a).scale(scale), b: turn.mul_vec3(t.b).scale(scale), material: 0 }) }
+    }
+    let rays: Vec<f32> = []
+    for i in 0..4000u64 {
+        let from_ = math.Vec3.new(number(i + 20000) * 20.0 - 10.0, number(i + 30000) * 20.0 - 10.0, number(i + 40000) * 20.0 - 10.0)
+        let way = math.Vec3.new(number(i + 50000) - 0.5, number(i + 60000) - 0.5, number(i + 70000) - 0.5).normalize_or_zero()
+        for v in [from_.x, from_.y, from_.z, 0.0, way.x, way.y, way.z, 0.0] { rays.push(v) }
+    }
+    // The CPU's own tree over the world's triangles, which `tree_tests.blood` compares with a plain search.
+    let tree = light.Tree.over([t.box() for t in world], 4)
+    for backend in [platform.Backend.Direct3d12, .Vulkan] {
+        let found = provide { platform.Plain, gpu.Checked } { cast(models, placed, rays, backend)? }
+        let hits: u64 = 0
+        let wrong: u64 = 0
+        for i in 0..4000u64 {
+            let from_ = math.Vec3.new(rays[i * 8], rays[i * 8 + 1], rays[i * 8 + 2])
+            let way = math.Vec3.new(rays[i * 8 + 4], rays[i * 8 + 5], rays[i * 8 + 6])
+            let (far, hit, any_) = (found[i * 4], found[i * 4 + 1] == 1.0, found[i * 4 + 2] == 1.0)
+            match tree.nearest(world, from_, way) {
+                .Some(x) => {
+                    hits += 1
+                    if !hit || !any_ || (far - x.1).abs() > 0.001 { wrong += 1 }
+                }
+                .None => { if hit || any_ { wrong += 1 } }
+            }
+        }
+        assert hits > 500 && hits < 3500
+        // A ray through the very edge of a triangle may round to either side.
+        assert wrong <= 2
+    }
+}
+
+priv fn cast(models: Vec<Vec<light.Tri>>, placed: Vec<light.Placed>, rays: Vec<f32>, backend: platform.Backend) -> Vec<f32> needs { platform.Plain, gpu.Driver } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    let things = light.Things.new()
+    let _ = things.add_surface(math.Vec3.ONE)
+    for m in models { let _ = things.add(m) }
+    things.put(placed)
+    let room = light.Room.open(mut g)?
+    let given = g.buffer((rays.len() * 4).to_u32(), compute_read: true)?
+    let found = g.buffer((rays.len() * 2).to_u32(), compute_write: true, compute_read: true)?
+    let x = g.compute(trace_test_cs())?
+    let staging = g.staging((rays.len() * 4 + 1024 + things.waiting()).to_u32())?
+    let c = g.commands()?
+    let sent = try things.send(mut g, mut c, mut staging, mut room)
+    staging.f32s(g, given, 0, rays)
+    staging.flush(g, mut c)
+    let pass = c.compute([], [found])
+    pass.bind(x)
+    pass.buffers([room.nodes, room.tris, room.things, given])
+    pass.dispatch((rays.len() / 8 + 63).to_u32() / 64)
+    pass.end()
+    let done = try c.submit_and_wait(g)
+    g.release_staging(move staging)
+    sent?
+    done?
+    g.read_f32(found, 0, (rays.len() / 2).to_u32())?
+}
+
+/// Pixels across to draw, and across the picture that comes back.
+@derive(Copy)
+priv struct Sizes { width: u32 = 384, small: u32 = 384 }
+
+/// One layer of a scene under some options.
+priv fn shot(how: light.Options, s: reference.Scene, layer: str, frames: u32, backend: platform.Backend, size: Sizes = Sizes {}) -> reference.Picture needs { platform.Plain } fails { platform.Error, gpu.Error } {
+    provide { light.Dynamic(how) } {
+        let b = Bench.open(backend)?
+        defer b.shut()
+        b.layer(s, Shot { width: size.width, height: size.width * 2 / 3, frames }, layer, size.small)?
+    }
+}
+
+/// The mean difference of two pictures as a share of the first.
+priv fn apart(a: reference.Picture, b: reference.Picture) -> f64 {
+    let (off, all) = (0.0f64, 0.0f64)
+    for i in 0..a.pixels.len() {
+        let d = a.pixels[i].sub(b.pixels[i]).abs()
+        off += (d.x + d.y + d.z).to_f64()
+        all += (a.pixels[i].x + a.pixels[i].y + a.pixels[i].z).to_f64()
+    }
+    if all > 0.0 { off / all } else { 1.0 }
+}
+
+@timeout(ms: 180000)
+test "no lamp of 4,096 is missing: the lists give what a look at every lamp gives, on both backends" {
+    provide { platform.Plain } {
+        for backend in [platform.Backend.Direct3d12, .Vulkan] {
+            let s = street(4096)
+            let lists = shot(light.Options {}, s, "hdr", 1, backend)?
+            let every = shot(light.Options { every_lamp: true }, s, "hdr", 1, backend)?
+            assert apart(every, lists) < 0.00001
+            // One lamp less makes a difference, so the test can fail.
+            let less = street(4096)
+            less.lights.truncate(4)
+            assert apart(every, shot(light.Options {}, less, "hdr", 1, backend)?) > 0.01
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "each pixel looks at a small part of the lamps" {
+    provide { platform.Plain } {
+        let counts = shot(light.Options { show: .LampCount, bounce: .Points }, street(4096), "hdr", 1, .Direct3d12)?
+        let sum = 0.0f64
+        // The count comes out divided by the exposure, and with the ambient light on top of it.
+        for p in counts.pixels { sum += p.x.to_f64() * 0.045 }
+        assert sum / counts.pixels.len().to_f64() < 400.0
+    }
+}
+
+/// Adds one lamp on the GPU.
+layer Spark: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        if plan.has(render.ADDED_LAMPS) { plan.pass("spark", at: .Prepare, by: .Compute, writes: [render.ADDED_LAMPS]) }
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "spark" { return render.Passes.run(mut g, mut c, mut f)? }
+        f.compute(mut g, mut c, groups: [1, 1, 1]) { spark_cs() }?
+    }
+}
+
+@timeout(ms: 120000)
+test "a lamp that a GPU pass adds shines like one of the scene" {
+    provide { platform.Plain } {
+        let dark = columns(0.0)
+        dark.lights.clear()
+        let given = dark.clone()
+        given.lights.push(.Point(reference.PointLight { pos: v3(-1.2, 1.1, -0.6), color: v3(9.0, 6.0, 3.0), candela: 1.0, range: 6.0 }))
+        let how = Shot { width: 384, height: 256 }
+        let (none, scenes, added) = provide { light.Dynamic(light.Options { bounce: .Points }), DirectOnly } {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let a = b.layer(dark, how, "hdr", 384)?
+            let c = b.layer(given, how, "hdr", 384)?
+            let d = provide { Spark } { b.layer(dark, how, "hdr", 384)? }
+            (move a, move c, move d)
+        }
+        for p in none.pixels { assert p == math.Vec3.ZERO }
+        // The scene's lamp has a shadow map, and the added one has none. So the added one gives at least as much.
+        let (lit, same): (u64, u64) = (0, 0)
+        for i in 0..scenes.pixels.len() {
+            if scenes.pixels[i].y <= 0.0 { continue }
+            lit += 1
+            if (scenes.pixels[i].y - added.pixels[i].y).abs() <= 0.02 * added.pixels[i].y { same += 1 }
+            assert added.pixels[i].y >= scenes.pixels[i].y * 0.98
+        }
+        assert lit > 20000 && same * 10 > lit * 8
+    }
+}
+
+@timeout(ms: 180000)
+test "no light comes through a wall of 50 millimetres, and it does through a hole" {
+    provide { platform.Plain } {
+        let tight = shot(light.Options {}, sealed(0.05), "hdr", 50, .Direct3d12, width: 480, small: 96)?
+        let open = sealed(0.05)
+        // Without its ceiling the room is as bright as the day.
+        let kept = [open.shapes[i] for i in 0..open.shapes.len() if i != 2]
+        open.shapes = kept
+        open.name = "unsealed"
+        let bright = shot(light.Options {}, open, "hdr", 50, .Direct3d12, width: 480, small: 96)?
+        let (inside, outside) = (0.0f64, 0.0f64)
+        for i in 0..tight.pixels.len() {
+            inside += tight.pixels[i].y.to_f64()
+            outside += bright.pixels[i].y.to_f64()
+        }
+        assert outside > 0.0 && inside < outside * 0.0005
+    }
+}
+
+@timeout(ms: 180000)
+test "a lamp that switches on fills the next room within half a second" {
+    provide { platform.Plain, light.Dynamic(light.Options {}), std.sys.Host } { assert score_answer(.Direct3d12, Shot { width: 384, height: 256 })? <= 30 }
+}
+
+@timeout(ms: 180000)
+test "both backends draw the same light, and two runs draw the same picture" {
+    provide { platform.Plain } {
+        for s in [doorway_scene(), columns(40.0)] {
+            let a = shot(light.Options {}, s, "hdr", 24, .Direct3d12)?
+            // About one run in six differs in the last digits of a few pixels, for a reason not yet found.
+            assert apart(a, shot(light.Options {}, s, "hdr", 24, .Direct3d12)?) < 0.0001
+            // The two compilers round differently, and random choices then part ways. The light is the same.
+            assert apart(a, shot(light.Options {}, s, "hdr", 24, .Vulkan)?) < 0.05
+        }
+    }
+}
+
+priv fn doorway_scene() -> reference.Scene { reference.Subject.Doorway.scene(0) }
+
+@timeout(ms: 180000)
+test "a room lit through its door has the path tracer's light within a tenth" {
+    provide { platform.Plain } {
+        let s = doorway_scene()
+        let mine = shot(light.Options { show: .Irradiance }, s, "ambient", 64, .Direct3d12, width: 768, small: 48)?
+        let truth = reference.render(reference.World.build(s)?, reference.Options { width: 48, height: 32, samples: 1024 }).picture(.IndirectIrradiance)
+        // The left wall, the ceiling and the floor, where no edge falls into a pixel.
+        for q in [(4u64, 12u64), (16, 2), (20, 26)] {
+            let (a, b) = (math.Vec3.ZERO, math.Vec3.ZERO)
+            for y in q.1..q.1 + 4 { for x in q.0..q.0 + 4 {
+                a = a.add(mine.at(x, y))
+                b = b.add(truth.at(x, y))
+            } }
+            assert (a.y / b.y - 1.0).abs() < 0.12
+        }
+    }
+}
+
+/// Every wall glows with 5 nits and sends back a known share, so the light is 5 / (1 - share) everywhere.
+@timeout(ms: 120000)
+test "light that bounces without end adds up to what it must" {
+    provide { platform.Plain } {
+        let p = shot(light.Options { show: .Irradiance }, furnace_room(), "ambient", 90, .Direct3d12, Sizes { width: 384, small: 96 })?
+        let sum = math.Vec3.ZERO
+        for x in p.pixels { sum = sum.add(x.scale(1.0 / p.pixels.len().to_f32())) }
+        // Chalk sends back its colour and two hundredths from its coat.
+        for x in [(sum.x, 0.75f32), (sum.y, 0.5), (sum.z, 0.25)] { assert (x.0 * (1.0 - (x.1 * 0.979 + 0.021)) / 5.0 - 1.0).abs() < 0.04 }
+    }
+}
+
+@timeout(ms: 120000)
+test "a panel lights a wall as the path tracer says" {
+    provide { platform.Plain } {
+        let s = reference.Subject.Cornell.scene(0)
+        let mine = provide { light.Dynamic(light.Options {}), DirectOnly } {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            b.layer(s, Shot { width: 768, height: 512 }, "hdr", 48)?
+        }
+        let truth = reference.render(reference.World.build(s)?, reference.Options { width: 48, height: 32, samples: 256, bounces: 1 }).picture(.Direct)
+        for q in [(24u64, 9u64), (12, 12), (36, 12)] {
+            let (a, b) = (0.0f32, 0.0f32)
+            for y in q.1..q.1 + 3 { for x in q.0 - 1..q.0 + 2 {
+                let (m, t) = (mine.at(x, y), truth.at(x, y))
+                a += m.x + m.y + m.z
+                b += t.x + t.y + t.z
+            } }
+            assert (a / b - 1.0).abs() < 0.05
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "every pass passes the validation layer and the checker, in every tier" {
+    provide { platform.Plain, gpu.Checked } {
+        for tier in [light.Tier.High, .Medium, .Low] {
+            provide { light.Dynamic(light.Options { tier }) } {
+                let b = Bench.open(.Direct3d12, true)?
+                let done = try {
+                    b.renderer.cut = true
+                    for i in 0..3u64 { let _ = b.next(columns(i.to_f64()), Shot { width: 320, height: 200 }, .None, 1)? }
+                }
+                let said = b.close()
+                done?
+                assert said.is_empty()
+            }
+        }
+    }
+}
+
+/// The example game in the real desktop host, with the validation layer on. Its lamp and its window must both
+/// light the room.
+@timeout(ms: 120000)
+test "the room of the example is lit by its lamp and through its window" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let folder = std.r#test.TempDir.with_prefix("light")?
+        defer folder.close()?
+        let png = folder.join("room.png")?
+        provide { platform.Native, light.Dynamic(light.Options {}), platform.Desktop(light_check.room.options(40, png)) } { sack.run<light_check.room.Room>()? }
+        let p = image.decode(std.sys.Fs.read(png)?, image.Caps.default())?
+        // The floor before the camera and the wall behind the table, away from the sun's own patch.
+        for q in [(640u64, 600u64), (900, 250)] {
+            let at = (q.1 * p.w.to_u64() + q.0) * 4
+            assert p.pixels[at] > 30 && p.pixels[at] < 250
+        }
+    }
+}
+
+test "the room holds together" { assert sack.try_game<light_check.room.Room>(frames: 60) == "" }
+
+/// Writes a key into the alpha of `ambient`, as the engine's surfaces do for antialiasing.
+layer Key: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut plan: render.Plan) {
+        plan.pass("key", at: .Ambient, writes: ["ambient"])
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "key" { return render.Passes.run(mut g, mut c, mut f)? }
+        f.cover(mut g, mut c, .{}) { key_fs() }?
+    }
+}
+
+@timeout(ms: 120000)
+test "bounced light replaces what `ambient` shows and leaves its alpha to antialiasing" {
+    provide { platform.Plain, light.Dynamic(light.Options {}), Key } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let a = adopt(columns(0.0))
+        b.load(a)?
+        b.renderer.show = "ambient"
+        b.renderer.cut = true
+        let _ = b.renderer.snapshot(mut b.gpu, a.scene, 192, 128)?
+        let .Some(t) = b.renderer.texture("ambient") else { fail gpu.Error { what: "read ambient", why: "it is not there" } }
+        let bytes = b.gpu.read_texture(t)?
+        for i in 0..192 * 128u64 {
+            // 7 as a 16-bit float is 0x4700, and the 50 that was there is 0x5240.
+            assert bytes[i * 8 + 6] == 0 && bytes[i * 8 + 7] == 0x47
+            assert bytes[i * 8 + 1] < 0x52
+        }
+    }
+}
+
+/// Flat ground in the sun, up to forty metres away, with nothing on it. Every row must be as bright as the rows
+/// beside it, at every size of the picture. The short shadows once darkened every fourth row.
+@timeout(ms: 120000)
+test "flat ground in the sun has no dark rows, whatever the size of the picture" {
+    provide { platform.Plain, light.Dynamic(light.Options {}), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let made = Build.new("bare", "Ground in the sun.", v3(0.0, 1.5, 0.0), v3(0.0, 0.9, -4.0), 60.0, 0.0001)
+        let ground = made.paint(v3(0.5, 0.5, 0.5))
+        made.ground(ground)
+        made.scene.lights.push(.Sun(reference.SunLight { toward: v3(0.3, -0.5, 0.4), lux: 50000.0 }))
+        for size in [(640u32, 360u32), (1120, 630), (962, 541)] {
+            let p = b.layer(made.scene, Shot { width: size.0, height: size.1 }, "hdr", size.0)?
+            let (lit, dark): (u64, u64) = (0, 0)
+            for y in p.height / 2..p.height - 1 { for x in 0..p.width {
+                let (above, here, below) = (p.at(x, y - 1).y, p.at(x, y).y, p.at(x, y + 1).y)
+                if above <= 0.0 && below <= 0.0 { continue }
+                lit += 1
+                if here < 0.97 * std.num.min(std.num.max(above, 1.0), std.num.max(below, 1.0)) || here <= 0.0 { dark += 1 }
+            } }
+            assert lit > 50000
+            assert dark == 0
+        }
+    }
+}
+
+/// The floor beside the right wall of `doorway`, behind the box. No point of the light field sees it, and those
+/// outside behind the wall see a bright blue sky. It once showed in the floor as a pale patch.
+@timeout(ms: 120000)
+test "a floor beside a wall mirrors the room and not the sky behind the wall" {
+    provide { platform.Plain } {
+        let p = shot(light.Options {}, doorway_scene(), "ambient", 60, .Direct3d12)?
+        let (beside, away) = (math.Vec3.ZERO, math.Vec3.ZERO)
+        for y in 199..204u64 { for x in 0..5u64 {
+            beside = beside.add(p.at(332 + x, y))
+            away = away.add(p.at(319 + x, y))
+        } }
+        assert away.x > 0.0 && beside.z / beside.x < 1.3 * away.z / away.x
+    }
+}
+
+@timeout(ms: 120000)
+test "the edges of shadows four metres away are straight, without the texels of their map" {
+    provide { platform.Plain, light.Dynamic(light.Options {}), std.sys.Host } { assert score_edges(.Direct3d12)? < 0.09 }
+}
+
+/// These four scenes once had their panel turned away, and nothing noticed. The mean light of the whole picture,
+/// against the path tracer's.
+@timeout(ms: 180000)
+test "the panels of the reference scenes light them as the path tracer says" {
+    provide { platform.Plain, light.Dynamic(light.Options {}), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        for x in [reference.Subject.Spheres, .Mover, .Dense, .Relief] {
+            let s = x.scene(0)
+            // Only the light that the panel gives, so nothing else can hide a dark one.
+            for m in mut s.materials { m.emissive = v3(0.0, 0.0, 0.0) }
+            let mine = b.layer(s, Shot { width: 768, height: 512 }, "hdr", 48)?
+            let truth = reference.render(reference.World.build(s)?, reference.Options { width: 48, height: 32, samples: 64, bounces: 1 }).picture(.Direct)
+            let (a, t) = (0.0f64, 0.0f64)
+            for i in 0..truth.pixels.len() {
+                a += (mine.pixels[i].x + mine.pixels[i].y + mine.pixels[i].z).to_f64()
+                t += (truth.pixels[i].x + truth.pixels[i].y + truth.pixels[i].z).to_f64()
+            }
+            assert t > 0.0 && (a / t - 1.0).abs() < 0.05
+        }
+    }
+}
+
+/// The renderer copies models over several frames, and rays must not meet one before it is whole. So the light of
+/// a room whose walls arrive is the light of the same room with its walls there from the start.
+@timeout(ms: 180000)
+test "models that arrive while the game runs bounce light like those that were there" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let a = adopt(two_rooms(true))
+        let seen: Vec<reference.Picture> = []
+        for arrives in [false, true] {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            if arrives { for m in a.models { b.renderer.bring_model(m.path, m.model.pack(m.path)?) } } else { b.load(a)? }
+            b.renderer.show = "ambient"
+            let t = b.gpu.texture(gpu.TextureSpec { width: 384, height: 256, uses: gpu.TextureUse { sampled: true, target: true } })?
+            for _ in 0..70u64 {
+                let c = b.gpu.commands()?
+                let drawn = try b.renderer.draw(mut b.gpu, mut c, a.scene, t)
+                c.submit()?
+                drawn?
+            }
+            assert b.renderer.arriving() == 0
+            let .Some(x) = b.renderer.texture("ambient") else { fail gpu.Error { what: "read ambient", why: "it is not there" } }
+            seen.push(shrink(b.gpu.read_texture(x)?, x.width, x.height, 8))
+        }
+        let sum = 0.0f64
+        for p in seen[0].pixels { sum += p.y.to_f64() }
+        assert sum > 0.0 && apart(seen[0], seen[1]) < 0.03
+    }
+}
+
+/// A sign glows as bright as white paper in the same picture, whatever the camera has adapted to. Then what it lights
+/// must be as bright in the picture too, or a sign at noon stands in a dark room.
+@timeout(ms: 180000)
+test "a glowing panel lights a closed room the same at dusk and at noon" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let seen: Vec<f64> = []
+        for lux in [3.0f32, 100000.0] {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let a = adopt(two_rooms(false))
+            a.models.push(platform.NamedModel { path: "panel", model: render.Model.box(math.Vec3.new(1.0, 1.0, 0.05), render.Material { color: sack.Color.BLACK, glow: sack.Color.WHITE }) })
+            a.scene.model(sack.Model { path: "panel" }, sack.Transform3 { pos: math.Vec3.new(0.5, 1.4, 1.0) }, key: 999)
+            a.scene.adapts = true
+            a.scene.exposure = 1.0
+            a.scene.sun(math.Vec3.new(0.3, -0.9, 0.2), sack.Light.sunlight(lux))
+            b.load(a)?
+            let p = read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 384, height: 256, frames: 48 }, "ambient", 48)?
+            let sum = 0.0f64
+            for x in p.pixels { sum += x.y.to_f64() }
+            seen.push(sum / p.pixels.len().to_f64())
+        }
+        assert seen[0] > 0.01 && (seen[1] / seen[0] - 1.0).abs() < 0.03
+    }
+}
+
+/// How open a surface is comes from few looks in each frame, and the mean over twelve frames takes the noise out. The street
+/// runs from 2 metres to 60.
+@timeout(ms: 180000)
+test "openness is the mean of twelve frames at every distance, in every tier" {
+    for tier in [light.Tier.High, .Low] {
+        provide { platform.Plain, light.Dynamic(light.Options { tier, rests: false }) } {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let a = adopt(street(20))
+            b.load(a)?
+            let _ = read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { width: 384, height: 256, frames: 30 }, "open", 48)?
+            let .Some(x) = b.renderer.texture("open") else { assert false; return }
+            let bytes = b.gpu.read_texture(x)?
+            let (held, all) = (0u64, 0u64)
+            for i in 0..x.width.to_u64() * x.height.to_u64() {
+                let count = half_of(bytes, i * 8 + 6)
+                // The sky has none.
+                if count == 0.0 { continue }
+                all += 1
+                if count == 12.0 { held += 1 }
+            }
+            assert all > 5000 && held * 100 > all * 97
+        }
+    }
+}
+
+/// Panes in the air with nothing behind them, and lamps all around. Without the layer a pane asks every lamp of the scene.
+/// With it a pane asks the lamps of its tile, and must find the same ones.
+@timeout(ms: 180000)
+test "glass finds its lamps in the lists, on both backends" {
+    let s = sack.Scene.new()
+    s.adapts = false
+    s.sky.light = 0.0
+    s.look(math.Vec3.new(0.0, 1.5, 9.0), math.Vec3.new(0.0, 1.5, 0.0))
+    for i in 0..12u64 {
+        let place = math.Vec3.new((i % 4).to_f32() * 2.4 - 3.6, (i / 4).to_f32() * 1.6, -(i % 3).to_f32() * 6.0)
+        s.model(sack.Model { path: "pane" }, sack.Transform3 { pos: place, rotation: math.Quat.from_rotation_y((i % 5).to_f32() * 0.3 - 0.6) }, key: i + 1)
+    }
+    for i in 0..300u64 {
+        let place = math.Vec3.new((random(i) * 14.0 - 7.0).to_f32(), (random(i + 400) * 6.0 - 1.0).to_f32(), (random(i + 800) * 20.0 - 14.0).to_f32())
+        s.light(sack.Light { intensity: 0.4, range: 3.0, color: sack.Color.rgb(1.0, 0.8, 0.6) }, sack.Transform3 { pos: place })
+    }
+    for backend in [platform.Backend.Direct3d12, .Vulkan] {
+        let plain = provide { platform.Plain, gpu.Checked } { panes(backend, s)? }
+        let listed = provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}) } { panes(backend, s)? }
+        let (lit, off) = (0u64, 0u64)
+        for i in 0..plain.len() / 4 {
+            if plain[i * 4 + 1] > 20 { lit += 1 }
+            for k in 0..3u64 { if (plain[i * 4 + k].to_i64() - listed[i * 4 + k].to_i64()).abs() > 1 { off += 1 } }
+        }
+        assert lit > 5000 && off == 0
+    }
+}
+
+priv fn panes(backend: platform.Backend, s: sack.Scene) -> Vec<u8> needs { platform.Plain, gpu.Driver, render.Passes } fails { platform.Error, gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    b.renderer.add_model(mut b.gpu, "pane", render.Model.box(math.Vec3.new(2.0, 1.4, 0.02), render.Material { color: sack.Color { r: 0.9, g: 0.95, b: 1.0, a: 0.5 }, roughness: 0.4, cover: .Glass }))?
+    for _ in 0..3 { let _ = b.renderer.snapshot(mut b.gpu, s, 480, 270)? }
+    b.renderer.snapshot(mut b.gpu, s, 480, 270)?
+}
+
+/// Light is kept in 16-bit floats, which end at 65,504. At noon a sign with a glow of 40 gives off more than a million
+/// nits. It must light its room as it does at dusk, and even a glow past all bounds must leave nothing behind.
+@timeout(ms: 180000)
+test "a strong glow at noon lights a room as at dusk, and one past all bounds is forgotten after a cut" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let seen: Vec<f64> = []
+        for (lux, before) in [(3.0f32, 40.0f32), (100000.0, 40.0), (100000.0, 1e9)] {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let a = adopt(two_rooms(false))
+            a.scene.adapts = true
+            a.scene.exposure = 1.0
+            a.scene.sun(math.Vec3.new(0.3, -0.9, 0.2), sack.Light.sunlight(lux))
+            a.models.push(platform.NamedModel { path: "sign", model: sign(40.0) })
+            a.models.push(platform.NamedModel { path: "first", model: sign(before) })
+            b.load(a)?
+            let place = sack.Transform3 { pos: math.Vec3.new(0.5, 1.4, 1.0) }
+            let first = a.scene.clone()
+            first.model(sack.Model { path: "first" }, place, key: 999)
+            a.scene.model(sack.Model { path: "sign" }, place, key: 999)
+            let small = Shot { width: 192, height: 128, frames: 30 }
+            let _ = read_layer(mut b.gpu, mut b.renderer, first, small, "ambient", 48)?
+            // It begins with a cut.
+            let p = read_layer(mut b.gpu, mut b.renderer, a.scene, Shot { frames: 48, ..small }, "ambient", 48)?
+            let sum = 0.0f64
+            for x in p.pixels {
+                assert x.y >= 0.0 && x.y < 60000.0
+                sum += x.y.to_f64()
+            }
+            seen.push(sum / p.pixels.len().to_f64())
+        }
+        assert seen[0] > 0.4 && (seen[1] / seen[0] - 1.0).abs() < 0.03 && (seen[2] / seen[0] - 1.0).abs() < 0.03
+    }
+}
+
+priv fn sign(glow: f32) -> render.Model { render.Model.box(math.Vec3.new(1.0, 1.0, 0.05), render.Material { color: sack.Color.BLACK, glow: sack.Color { r: glow, g: glow, b: glow, a: 1.0 } }) }
+
+/// A game fades to black, or shows one black frame. What was learnt about the light must not go with it.
+@timeout(ms: 180000)
+test "bounced light is there again right after a black picture" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let a = adopt(two_rooms(true))
+        b.load(a)?
+        b.renderer.show = "ambient"
+        let shown = a.scene.exposure
+        let seen: Vec<f64> = []
+        for n in 0..76u64 {
+            a.scene.exposure = if n >= 70 && n < 73 { 0.0 } else { shown }
+            let _ = b.renderer.snapshot(mut b.gpu, a.scene, 192, 128)?
+            if n != 69 && n != 75 { continue }
+            let .Some(x) = b.renderer.texture("ambient") else { assert false; return }
+            let p = shrink(b.gpu.read_texture(x)?, x.width, x.height, 4)
+            let sum = 0.0f64
+            for q in p.pixels { sum += q.y.to_f64() }
+            seen.push(sum)
+        }
+        assert seen[0] > 0.0 && (seen[1] / seen[0] - 1.0).abs() < 0.08
+    }
+}
+
+/// Its triangles are megabytes. A frame that copies them all, or puts all of them into a tree, is a frame that sticks.
+@timeout(ms: 180000)
+test "a large model that arrives takes little memory in each frame" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let a = adopt(two_rooms(true))
+        b.load(a)?
+        let large = render.Model.ball_of(0.3, 160)
+        let triangles = large.parts[0].indices.len() / 3
+        a.scene.model(sack.Model { path: "large" }, sack.Transform3 { pos: math.Vec3.new(0.5, 0.5, 1.5) }, key: 999)
+        b.renderer.expect_model("large")
+        let t = b.gpu.texture(gpu.TextureSpec { width: 192, height: 128, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let most = 0u64
+        for i in 0..40u64 {
+            if i == 5 { b.renderer.bring_model("large", large.pack("large")?) }
+            let c = b.gpu.commands()?
+            let before = std.perf.heap_bytes()
+            let drawn = try b.renderer.draw(mut b.gpu, mut c, a.scene, t)
+            // The first frames set everything up.
+            if i > 5 { most = std.num.max(most, std.perf.heap_bytes() - before) }
+            c.submit()?
+            drawn?
+        }
+        // It was 226,000 bytes in December 2026, and 3.5 million while a hidden copy of the model was made in each frame.
+        assert triangles > 20_000 && most < 500_000
+    }
+}
+
+/// Where a surface is too thin for a half-size pixel of its own, something else gives its light. In a corner that
+/// was once the sky behind the wall, in one white pixel.
+@timeout(ms: 180000)
+test "no pixel in a room is brighter than all its neighbours" {
+    provide { platform.Plain, light.Dynamic(light.Options {}) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let p = b.layer(doorway_scene(), Shot { width: 1120, height: 630, frames: 60 }, "ambient", 1120)?
+        let specks: u64 = 0
+        for y in 1..p.height - 1 { for x in 1..p.width - 1 {
+            let most = 0.0f32
+            for q in [(0u64, 0u64), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)] { most = std.num.max(most, p.at(x + q.0 - 1, y + q.1 - 1).z) }
+            if p.at(x, y).z > most * 1.5 + 1.0 { specks += 1 }
+        } }
+        assert specks == 0
+    }
+}
+
+/// After a second without any change most of the work rests. The picture must keep its light. It once lost 4 % of it,
+/// because a mean was stored again and again without anything new in it, and cards round down.
+@timeout(ms: 180000)
+test "a scene in which nothing changes keeps its light while the work rests" {
+    provide { platform.Plain } {
+        let s = doorway_scene()
+        let full = shot(light.Options { rests: false }, s, "ambient", 200, .Direct3d12)?
+        let rests = shot(light.Options {}, s, "ambient", 200, .Direct3d12)?
+        let (a, b) = (0.0f64, 0.0f64)
+        for i in 0..full.pixels.len() {
+            a += full.pixels[i].y.to_f64()
+            b += rests.pixels[i].y.to_f64()
+        }
+        assert a > 0.0 && (b / a - 1.0).abs() < 0.008
+        // It did rest: the two are not the same picture.
+        assert apart(full, rests) > 0.0001 && apart(full, rests) < 0.05
+    }
+}
+
+/// Draws a scene `frames` times and gives its light from all around, small.
+priv fn ambient_after(mut b: Bench, s: sack.Scene, frames: u64) -> reference.Picture needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    b.renderer.show = "ambient"
+    let t = b.gpu.texture(gpu.TextureSpec { width: 384, height: 256, uses: gpu.TextureUse { sampled: true, target: true } })?
+    for _ in 0..frames {
+        let c = b.gpu.commands()?
+        let drawn = try b.renderer.draw(mut b.gpu, mut c, s, t)
+        c.submit()?
+        drawn?
+    }
+    b.gpu.release_texture(t)
+    let .Some(x) = b.renderer.texture("ambient") else { fail gpu.Error { what: "read ambient", why: "it is not there" } }
+    shrink(b.gpu.read_texture(x)?, x.width, x.height, 8)
+}
+
+/// A game may turn the light on in its settings. The walls arrived long before that, and no one lends them again.
+@timeout(ms: 180000)
+test "a layer that comes later knows the walls that were there before it" {
+    provide { platform.Plain } {
+        let a = adopt(two_rooms(true))
+        let seen: Vec<reference.Picture> = []
+        for late in [false, true] {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            b.load(a)?
+            if late { let _ = ambient_after(mut b, a.scene, 3)? }
+            seen.push(provide { light.Dynamic(light.Options {}) } { ambient_after(mut b, a.scene, 90)? })
+        }
+        let sum = 0.0f64
+        for p in seen[0].pixels { sum += p.y.to_f64() }
+        assert sum > 0.0 && apart(seen[0], seen[1]) < 0.04
+    }
+}

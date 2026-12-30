@@ -1,0 +1,347 @@
+/// Light that bounces: the passes that find it, and what they keep.
+namespace light
+
+/// Nested grids of points around the camera, `field.slangh` has the same numbers.
+const LEVELS: u64 = 5
+const GRID: [i32; 3] = [16, 8, 16]
+/// Metres between the points of the finest grid. Each next one is twice as wide.
+const SPACE: f32 = 0.5
+/// The grid that says which lamps to try where a ray lands: metres along one side of a cell.
+const CELL: f32 = 1.5
+const PICK_BYTES: u32 = 32 * 16 * 32 * 4 * 8
+
+/// Where bounced light comes from. A game leaves this alone, and `light_check` compares them.
+@derive(Copy, Eq, Show)
+pub enum Bounce {
+    /// As the tier says.
+    Auto
+    /// A ray for each half-size pixel, and the light field where the rays land.
+    Rays
+    /// The light field alone.
+    Points
+}
+
+/// Where the grids stand, this frame and the last.
+pub struct FieldState {
+    priv level: [[f32; 4]; 5] = [[0.0; 4]; 5]
+    priv before: [[f32; 4]; 5] = [[0.0; 4]; 5]
+    /// Which of the two copies of the light field is the newest, and which of what the rays found.
+    priv turn: u64 = 0
+    priv found: u64 = 0
+    /// Whether the light field holds anything.
+    priv known: bool = false
+    /// The exposure that the light in the newest copy was multiplied by.
+    priv exposed: f32 = 1.0
+    priv count: u32 = 0
+    /// Nothing has changed for a while, so the points take turns.
+    priv rests: bool = false
+    /// Where the grid of picks stood when all of them were drawn.
+    priv cells: [f32; 3] = [0.0; 3]
+}
+
+/// Frames without any change after which the light field rests: about as long as light takes to settle.
+const SETTLED: u64 = 60
+/// While it rests, one of so many blocks of picks is drawn anew in each frame.
+const PICK_TURNS: u32 = 4
+
+/// Rays of each point that stay the same from frame to frame, to see whether the light has changed.
+const WATCH: u32 = 8
+
+/// Rays from each point of the light field.
+priv fn rays_for(t: Tier) -> u32 { match t { .High => 48, .Medium => 32, .Low => 24 } }
+
+/// Moves the grids along with the eye, in whole steps.
+fn FieldState.follow(mut s: FieldState, eye: math.Vec3) {
+    s.before = s.level
+    let space = SPACE
+    for i in 0..LEVELS {
+        s.level[i] = [
+            std.f32.floor(eye.x / space) - (GRID[0] / 2 - 1).to_f32(), std.f32.floor(eye.y / space) - (GRID[1] / 2 - 1).to_f32()
+            std.f32.floor(eye.z / space) - (GRID[2] / 2 - 1).to_f32(), space
+        ]
+        space *= 2.0
+    }
+    if !s.known { s.before = s.level }
+}
+
+/// The numbers of `Field` in `field.slangh`, in its order.
+fn FieldState.numbers(s: FieldState, eye: math.Vec3, tier: Tier, exposure: f32 = 1.0) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(52)
+    for l in s.level { for x in l { out.push(x) } }
+    for l in s.before { for x in l { out.push(x) } }
+    for x in [rays_for(tier).to_f32(), (s.count % 60000).to_f32(), if !s.known { 1.0 } else if s.rests { -1.0 } else { 0.0 }, 0.16] { out.push(x) }
+    for x in [(std.f32.floor(eye.x / CELL) - 16.0) * CELL, (std.f32.floor(eye.y / CELL) - 8.0) * CELL, (std.f32.floor(eye.z / CELL) - 16.0) * CELL, CELL] { out.push(x) }
+    // Exactly 1 while the exposure stands still, or rounding would take a little light in each frame.
+    for x in [1.0 / s.exposed, exposure, if exposure == s.exposed { 1.0 } else { exposure / s.exposed }, 0.0] { out.push(x) }
+    out
+}
+
+/// Textures and buffers of the light field.
+@derive(Copy)
+priv struct FieldKit {
+    light: [gpu.Texture; 2]
+    reach: [gpu.Texture; 2]
+    /// What the rays of the points found, this frame and the last.
+    found: [gpu.Buffer; 2]
+    picks: gpu.Buffer
+    room: Room
+}
+
+fn FieldKit.open(mut g: gpu.Gpu, mut c: gpu.Commands, tier: Tier) -> FieldKit needs { gpu.Driver } fails { gpu.Error } {
+    let uses = gpu.TextureUse { sampled: true, target: true, compute_write: true }
+    let points = (GRID[0] * GRID[1] * GRID[2]).to_u32() * LEVELS.to_u32()
+    let both = gpu.BufferUse { compute_read: true, compute_write: true }
+    let small = gpu.TextureSpec { width: 2048, height: 320, format: .Rgba16Float, uses }
+    let large = gpu.TextureSpec { width: 4096, height: 640, format: .Rgba16Float, uses }
+    let k = FieldKit {
+        light: [g.texture(small)?, g.texture(small)?], reach: [g.texture(large)?, g.texture(large)?]
+        found: [g.buffer(points * (rays_for(tier) + WATCH) * 16, both)?, g.buffer(points * (rays_for(tier) + WATCH) * 16, both)?], picks: g.buffer(PICK_BYTES, both)?, room: Room.open(mut g)?
+    }
+    // They are read before anything was learnt, so they start out knowing nothing.
+    for t in k.light {
+        g.name_texture(t, "light field")
+        c.render([gpu.ColorTarget { texture: t, clear: .Some([0.0, 0.0, 0.0, 0.0]) }]).end()
+    }
+    for t in k.reach {
+        g.name_texture(t, "light field reach")
+        c.render([gpu.ColorTarget { texture: t, clear: .Some([0.0, 0.0, 0.0, 0.0]) }]).end()
+    }
+    k
+}
+
+/// Tells the GPU what rays can meet, once something is new or has moved.
+fn send_things(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    s.studies.go_on(mut s.things, g, mut f.world)?
+    if s.things.new_models || !s.watch.moved.is_empty() || s.watch.recolored || s.things.top.is_empty() || s.things.left_behind(f.view.eye) { s.things.place(f.world, f.view.eye) }
+    // Walls that have only just come change everything.
+    if s.things.new_models { s.still = 0 }
+    f.world.make_room(mut g, s.things.waiting())?
+    s.things.send(mut g, mut c, mut f.world.staging, mut k.field.room)?
+    s.kit = .Some(k)
+    s.field.follow(f.view.eye)
+    s.field.rests = s.how.rests && s.field.known && s.still > SETTLED && s.field.level == s.field.before
+}
+
+/// Draws lamps for the grid, casts the rays of the light field and learns from them.
+fn learn_field(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let draw = f.compute_pipeline(mut g, "light picks") { => picks_cs() }?
+    let cast = f.compute_pipeline(mut g, "light field rays") { => field_rays_cs() }?
+    let light = f.compute_pipeline(mut g, "light field learn") { => field_light_cs() }?
+    let reach = f.compute_pipeline(mut g, "light field reach") { => field_reach_cs() }?
+    let empty = f.compute_pipeline(mut g, "light forget") { => forget_cs() }?
+    let back = f.compute_pipeline(mut g, "light field back") { => field_back_cs() }?
+    let environment = f.sampled("environment")
+    let numbers = s.field.numbers(f.view.eye, s.how.tier)
+    c.compute_floats(1, numbers)
+    let turns = s.pick_turns(numbers)
+    c.compute_floats(2, [(s.added_first() + render.MOST_ADDED.to_u64()).to_f32(), turns.to_f32(), (s.field.count % turns).to_f32(), if s.how.every_lamp { 1.0 } else { 0.0 }])
+    let p = c.compute([], [k.field.picks])
+    p.bind(draw)
+    p.buffers([k.lamps])
+    p.dispatch(8, 4, 8)
+    p.end()
+    // A field that knows nothing learns some frames' worth at once, so a new place is lit from the start.
+    // A black picture says nothing about how bright to store light, so it stays as it was.
+    let exposure = if f.view.exposure > DARKEST { f.view.exposure } else { s.field.exposed }
+    for _ in 0..if s.field.known { 1 } else { FIRST_ROUNDS } { learn_once(mut s, mut c, k, environment, f.smooth, f.sharp, [cast, light, reach, empty, back], f.view.eye, exposure) }
+}
+
+/// In how many frames all picks have their turn. The picks of a grid that has moved belong to other places. And a pick
+/// names a lamp by its place in the sorted list, so all are drawn anew when the lamps were sorted for another view.
+fn State.pick_turns(mut s: State, numbers: Vec<f32>) -> u32 {
+    let cells: [f32; 3] = [numbers[44], numbers[45], numbers[46]]
+    let turns = if s.field.rests && s.stands && cells == s.field.cells { PICK_TURNS } else { 1 }
+    s.field.cells = cells
+    turns
+}
+
+const FIRST_ROUNDS: u64 = 6
+/// Below this exposure nothing is seen. `field.slangh` has the same number.
+const DARKEST: f32 = 1e-6
+
+/// Casts the rays of the points and mixes in what they find. The copy that was the newest becomes the older one.
+priv fn learn_once(mut s: State, mut c: gpu.Commands, k: Kit, environment: gpu.Sampled, smooth: gpu.Sampler, sharp: gpu.Sampler, x: [gpu.ComputePipeline; 5], eye: math.Vec3, exposure: f32) needs { gpu.Driver } {
+    let old = s.field.turn
+    let new = 1 - old
+    let (found_old, found_new) = (s.field.found, 1 - s.field.found)
+    // At rest one grid is at work. Its rows are written into the other copy and then back, and the newest stays where it is.
+    let level = (s.field.count % LEVELS.to_u32())
+    c.compute_floats(1, s.field.numbers(eye, s.how.tier, exposure))
+    if !s.field.known {
+        let p = c.compute([], [k.field.found[found_old]])
+        p.bind(x[3])
+        p.dispatch(1024, k.field.found[found_old].bytes / 16 / 65536 + 1)
+        p.end()
+    }
+    let points = (GRID[0] * GRID[1] * GRID[2]).to_u32() * LEVELS.to_u32()
+    let p = c.compute([], [k.field.found[found_new]])
+    p.bind(x[0])
+    p.textures([environment, gpu.Sampled { texture: k.field.light[old], sampler: smooth }])
+    p.buffers([k.field.room.nodes, k.field.room.tris, k.field.room.things, k.field.room.stuff, k.lamps, k.field.picks, k.field.found[found_old]])
+    p.dispatch((rays_for(s.how.tier) + WATCH + 7) / 8, points / 8)
+    p.end()
+    for which in 0..2u64 {
+        let (from_, to) = if which == 0 { (k.field.light[old], k.field.light[new]) } else { (k.field.reach[old], k.field.reach[new]) }
+        let rows = if s.field.rests { to.height / LEVELS.to_u32() } else { to.height }
+        let first = if s.field.rests { (level * rows).to_f32() } else { 0.0 }
+        c.compute_floats(2, [first, 0.0, 0.0, 0.0])
+        let p = c.compute([gpu.TextureWrite { texture: to }], [])
+        p.bind(x[1 + which])
+        p.textures([gpu.Sampled { texture: from_, sampler: sharp }])
+        p.buffers([k.field.found[found_new], k.field.found[found_old]])
+        p.dispatch(to.width / 8, rows / 8)
+        p.end()
+        if !s.field.rests { continue }
+        c.compute_floats(1, [first, 1.0 / to.width.to_f32(), 1.0 / to.height.to_f32(), 0.0])
+        let p = c.compute([gpu.TextureWrite { texture: from_ }], [])
+        p.bind(x[4])
+        p.textures([gpu.Sampled { texture: to, sampler: sharp }])
+        p.dispatch(to.width / 8, rows / 8)
+        p.end()
+        c.compute_floats(1, s.field.numbers(eye, s.how.tier, exposure))
+    }
+    s.field.exposed = exposure
+    if !s.field.rests { s.field.turn = new }
+    s.field.found = found_new
+    s.field.before = s.field.level
+    s.field.count += 1
+    s.field.known = true
+}
+
+/// How open each surface is, and the same without noise.
+fn find_open(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let x = f.compute_pipeline(mut g, "light open") { => openness_cs() }?
+    let (sx, sy) = slopes(f.view)
+    let (slices, steps): (f32, f32) = match s.how.tier { .High => (3.0, 8.0), .Medium => (2.0, 6.0), .Low => (1.0, 5.0) }
+    c.compute_floats(1, [s.how.radius, slices, steps, (f.view.frame % 64).to_f32(), sx, sy, if s.field.rests && s.stands { 1.0 } else { 0.0 }, 0.0])
+    let to = f.texture("open raw")
+    let maps = [f.whole("half depth"), f.whole("half surface")]
+    over(mut c, x, [to], maps, [], to)
+}
+
+fn steady_open(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let x = f.compute_pipeline(mut g, "light open steady") { => steady_open_cs() }?
+    let to = f.texture("open")
+    let maps = [f.whole("half depth"), f.whole("half surface"), f.whole("motion"), f.whole("open raw"), f.whole("open.last"), f.whole("half distance.last")]
+    over(mut c, x, [to], maps, [], to)
+}
+
+/// Runs a compute shader once for each texel of `size`.
+fn over(mut c: gpu.Commands, x: gpu.ComputePipeline, to: [gpu.Texture], maps: [gpu.Sampled], buffers: [gpu.Buffer], size: gpu.Texture) needs { gpu.Driver } {
+    let writes: Vec<gpu.TextureWrite> = [gpu.TextureWrite { texture: t } for t in to]
+    let p = c.compute(writes, [])
+    p.bind(x)
+    p.textures(maps)
+    if buffers.len() > 0 { p.buffers(buffers) }
+    p.dispatch((size.width + x.threads[0] - 1) / x.threads[0], (size.height + x.threads[1] - 1) / x.threads[1])
+    p.end()
+}
+
+/// Half-size pixels along one side of the square that shares a ray.
+fn apart(t: Tier) -> u32 { if t == .High { 1 } else { 2 } }
+
+fn cast_bounce(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let x = f.compute_pipeline(mut g, "light bounce rays") { => bounce_rays_cs() }?
+    let now = s.field.turn
+    let to = f.texture("bounce")
+    let maps = [
+        f.sampled("environment"), gpu.Sampled { texture: k.field.light[now], sampler: f.smooth }, f.whole("half depth"), f.whole("half surface")
+    ]
+    c.compute_floats(1, s.field.numbers(f.view.eye, s.how.tier))
+    c.compute_floats(2, [apart(s.how.tier).to_f32(), 0.0, 0.0, 0.0])
+    over(mut c, x, [to], maps, [k.field.room.nodes, k.field.room.tris, k.field.room.things, k.field.room.stuff, k.lamps, k.field.picks], to)
+}
+
+/// A ray for each half-size pixel, and the choice between what it found and what the pixel holds.
+fn draw_bounce(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let x = f.compute_pipeline(mut g, "light bounce draw") { => bounce_draw_cs() }?
+    let (to, old) = (f.buffer("bounce samples"), f.buffer("bounce samples.last"))
+    let size = f.texture("half surface")
+    let maps = [
+        f.sampled("environment"), gpu.Sampled { texture: k.field.light[s.field.turn], sampler: f.smooth }, f.whole("half depth"), f.whole("half surface")
+        f.whole("half distance.last"), f.whole("half surface.last"), f.whole("motion")
+    ]
+    // Samples stand in a buffer row by row, so those of another size are of no use.
+    if !f.view.steady || s.resized {
+        let empty = f.compute_pipeline(mut g, "light forget") { => forget_cs() }?
+        let p = c.compute([], [old])
+        p.bind(empty)
+        p.dispatch(1024, old.bytes / 16 / 65536 + 1)
+        p.end()
+    }
+    c.compute_floats(1, s.field.numbers(f.view.eye, s.how.tier))
+    let p = c.compute([], [to])
+    p.bind(x)
+    p.textures(maps)
+    p.buffers([k.field.room.nodes, k.field.room.tris, k.field.room.things, k.field.room.stuff, k.lamps, k.field.picks, old])
+    p.dispatch((size.width + 7) / 8, (size.height + 7) / 8)
+    p.end()
+}
+
+/// Lets neighbours use each other's samples, and gives the light that arrives.
+fn share_bounce(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let x = f.compute_pipeline(mut g, "light bounce share") { => bounce_share_cs() }?
+    let to = f.texture("bounce")
+    let samples = f.buffer("bounce samples")
+    let maps = [f.whole("half depth"), f.whole("half surface")]
+    over(mut c, x, [to], maps, [k.field.room.nodes, k.field.room.tris, k.field.room.things, samples], to)
+}
+
+fn steady_bounce(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let x = f.compute_pipeline(mut g, "light bounce steady") { => bounce_steady_cs() }?
+    let .Some(k) = s.kit else { return }
+    let now = s.field.turn
+    c.compute_floats(1, [apart(s.how.tier).to_f32(), 48.0, 0.0, 0.0])
+    c.compute_floats(2, s.field.numbers(f.view.eye, s.how.tier))
+    let maps = [
+        f.whole("half depth"), f.whole("half surface"), f.whole("half distance.last"), f.whole("half surface.last"), f.whole("motion")
+        f.whole("bounce"), f.whole("bounce held.last"), f.whole("bounce quick.last"), gpu.Sampled { texture: k.field.light[now], sampler: f.smooth }
+    ]
+    let to = [f.texture("bounce held"), f.texture("bounce quick")]
+    over(mut c, x, to, maps, [], to[0])
+}
+
+/// Runs of the blur, each twice as wide as the one before. An even number ends in `bounce b`.
+const RUNS: u64 = 4
+
+fn smooth_bounce(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let x = f.compute_pipeline(mut g, "light bounce smooth") { => bounce_smooth_cs() }?
+    let (near, surface, quick) = (f.whole("half depth"), f.whole("half surface"), f.whole("bounce quick"))
+    let (a, b) = (f.whole("bounce a"), f.whole("bounce b"))
+    let from_ = f.whole("bounce held")
+    for i in 0..RUNS {
+        let to = if i % 2 == 0 { a } else { b }
+        c.compute_floats(1, [(1u32 << i.to_u32()).to_f32(), if i == 0 { 1.0 } else { 0.0 }, 0.0, 0.0])
+        over(mut c, x, [to.texture], [near, surface, from_, quick], [], to.texture)
+        from_ = to
+    }
+}
+
+/// Puts everything but the light that comes straight from lamps into `ambient`. Its alpha holds the key of the
+/// thing in each pixel, which antialiasing needs. So this first multiplies by black and then adds, and both
+/// leave the alpha alone.
+fn shine_around(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, rays: bool) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let x = f.pipeline(mut g, "light around") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: around_fs(), outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] } }?
+    let dark = f.pipeline(mut g, "light dark") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: dark_fs(), outputs: [gpu.Output { format: .Rgba16Float, blend: .Multiply }] } }?
+    let now = s.field.turn
+    c.fragment_uniform(1, s.field.numbers(f.view.eye, s.how.tier))
+    c.fragment_uniform(2, [if rays { 1.0 } else { 0.0 }, match s.how.show { .Irradiance => 1.0, .Openness => 2.0, _ => 0.0 }, 0.0, 0.0])
+    let open = f.whole("open")
+    let maps = [
+        f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy"), f.sampled("environment"), f.whole("half depth"), f.whole("half surface"), open
+        gpu.Sampled { texture: k.field.light[now], sampler: f.smooth }, gpu.Sampled { texture: k.field.reach[now], sampler: f.smooth }, if rays { f.whole("bounce b") } else { open }
+    ]
+    let p = f.render(mut c, ["ambient"], "")
+    p.bind(dark)
+    p.draw(3)
+    p.bind(x)
+    p.textures(maps)
+    p.draw(3)
+    p.end()
+}

@@ -1,0 +1,137 @@
+// Lamps with a size, and the light of a polygon on a surface.
+#ifndef LAMP_SHAPE_SLANGH
+#define LAMP_SHAPE_SLANGH
+#include "common.slangh"
+
+// The two half sides of a panel.
+void panel_sides(Light l, out float3 right, out float3 up)
+{
+    float3 x, y;
+    across_of(l.toward.xyz, x, y);
+    float s, c;
+    sincos(asfloat(l.flags), s, c);
+    right = (x * c + y * s) * l.toward.w;
+    up = (y * c - x * s) * l.inner;
+}
+
+// Brightness of the lamp's surface, for an intensity of 1.
+float shape_nits(Light l)
+{
+    if (l.kind == BALL) return 1 / (PI * l.toward.w * l.toward.w);
+    if (l.kind == TUBE) return 1 / (4 * l.toward.w * l.inner);
+    return 1 / (4 * l.toward.w * l.inner);
+}
+
+// How far the lamp reaches to two sides, seen from the direction `toward` it. Its shadow is as soft as this.
+void shape_reach(Light l, float3 toward, out float3 a, out float3 b, out bool square)
+{
+    square = l.kind == PANEL || l.kind == TUBE;
+    if (l.kind == PANEL) panel_sides(l, a, b);
+    else if (l.kind == TUBE) {
+        a = l.toward.xyz * l.toward.w;
+        float3 side = cross(l.toward.xyz, toward);
+        b = dot(side, side) > 1e-8 ? normalize(side) * l.inner : 0;
+    } else {
+        across_of(toward, a, b);
+        float r = l.kind == BALL ? l.toward.w : 0;
+        a *= r;
+        b *= r;
+    }
+    a -= toward * dot(a, toward);
+    b -= toward * dot(b, toward);
+}
+
+struct Polygon { float3 p[9]; uint count; };
+
+// The lamp's outline from the point `at`. A ball and a tube are flat shapes that face the point.
+Polygon outline(Light l, float3 at)
+{
+    Polygon o;
+    o.count = 4;
+    [loop] for (uint i = 0; i < 9; i++) o.p[i] = 0;
+    float3 to = l.at.xyz - at;
+    float3 a, b;
+    if (l.kind == PANEL) {
+        if (dot(to, l.toward.xyz) >= 0) { o.count = 0; return o; }
+        panel_sides(l, a, b);
+    } else if (l.kind == TUBE) {
+        a = l.toward.xyz * l.toward.w;
+        float3 side = cross(l.toward.xyz, to);
+        b = normalize(dot(side, side) > 1e-10 ? side : float3(0, 1, 0)) * l.inner;
+    } else {
+        float d = max(length(to), l.toward.w * 1.001);
+        float3 way = to / d;
+        across_of(way, a, b);
+        // What the point sees of a ball is a cone, a little wider than the ball's middle.
+        float r = l.toward.w * d / sqrt(d * d - l.toward.w * l.toward.w);
+        // Eight corners with the area of the circle.
+        r *= 1.0539;
+        o.count = 8;
+        [loop] for (uint k = 0; k < 8; k++) {
+            float s, c;
+            sincos(k * PI / 4, s, c);
+            o.p[k] = to + (a * c + b * s) * r;
+        }
+        return o;
+    }
+    o.p[0] = to - a - b;
+    o.p[1] = to + a - b;
+    o.p[2] = to + a + b;
+    o.p[3] = to - a + b;
+    return o;
+}
+
+// The share of a cosine lobe around +Z that a polygon covers. The part under the horizon is cut off, and the
+// rest is Lambert's sum over the edges, with the fit of Heitz and Hill, 2017, for the arc's length.
+float cosine_share(Polygon q)
+{
+    float3 kept[10];
+    uint n = 0;
+    [loop] for (uint i = 0; i < q.count; i++) {
+        float3 p = q.p[i], r = q.p[i + 1 == q.count ? 0 : i + 1];
+        if (p.z > 0 && n < 10) kept[n++] = p;
+        if ((p.z > 0) != (r.z > 0) && n < 10) { kept[n] = lerp(p, r, p.z / (p.z - r.z)); kept[n].z = 0; n++; }
+    }
+    if (n < 3) return 0;
+    float sum = 0;
+    float3 u = normalize(kept[0]);
+    float3 first = u;
+    [loop] for (uint k = 0; k < n; k++) {
+        float3 v = k + 1 == n ? first : normalize(kept[k + 1]);
+        float x = dot(u, v), y = abs(x);
+        float t = (0.8543985 + (0.4965155 + 0.0145206 * y) * y) / (3.4175940 + (4.1616724 + y) * y);
+        float arc = x > 0 ? t : 0.5 * rsqrt(max(1 - x * x, 1e-7)) - t;
+        sum += (u.x * v.y - u.y * v.x) * arc;
+        u = v;
+    }
+    return abs(sum);
+}
+
+// What a lamp with a size gives a surface that nothing shades: radiance toward the camera.
+float3 reflect_shape(Surface s, Light l, float3 at, Sampler2D lobes)
+{
+    Polygon p = outline(l, at);
+    if (p.count == 0) return 0;
+    float3 t = s.view - s.normal * dot(s.view, s.normal);
+    t = dot(t, t) > 1e-8 ? normalize(t) : normalize(cross(s.normal, abs(s.normal.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0)));
+    float3 b = cross(s.normal, t);
+    float4 m = lobes.SampleLevel(energy_place(s.nv, s.roughness), 0);
+    Polygon flat, sharp;
+    flat.count = sharp.count = p.count;
+    [loop] for (uint i = 0; i < 9; i++) {
+        float3 q = i < p.count ? float3(dot(p.p[i], t), dot(p.p[i], b), dot(p.p[i], s.normal)) : 0;
+        flat.p[i] = q;
+        sharp.p[i] = float3(m.x * q.x + m.y * q.z, q.y, m.z * q.x + m.w * q.z);
+    }
+    return reflect_around(s, cosine_share(flat), cosine_share(sharp)) * shape_nits(l);
+}
+
+// The fade to nothing at the lamp's range.
+float fades(Light l, float d2)
+{
+    if (l.at.w <= 0) return 1;
+    float r2 = d2 / (l.at.w * l.at.w);
+    float x = saturate(1 - r2 * r2);
+    return x * x;
+}
+#endif

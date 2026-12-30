@@ -1,0 +1,249 @@
+/// Trees of boxes, so that a ray meets a few triangles instead of all. Built on the CPU, walked by the
+/// GPU in `trace.slangh` and by `Tree.first_box` here.
+///
+/// The build puts boxes into bins and takes the cheapest cut by surface area: Wald, "On fast Construction
+/// of SAH-based Bounding Volume Hierarchies", 2007. A node holds the boxes of its two children: Aila and
+/// Laine, "Understanding the Efficiency of Ray Traversal on GPUs", 2009.
+namespace light
+
+/// A box along the axes.
+@derive(Copy)
+pub struct Box3 {
+    pub low: math.Vec3 = math.Vec3 { x: 1e30, y: 1e30, z: 1e30 }
+    pub high: math.Vec3 = math.Vec3 { x: -1e30, y: -1e30, z: -1e30 }
+}
+
+@inline
+pub fn Box3.join(a: Box3, b: Box3) -> Box3 { Box3 { low: a.low.min(b.low), high: a.high.max(b.high) } }
+
+/// The box around `a` and a point.
+@inline
+pub fn Box3.hold(a: Box3, p: math.Vec3) -> Box3 { Box3 { low: a.low.min(p), high: a.high.max(p) } }
+
+/// Half of its surface, or 0 when it holds nothing.
+@inline
+priv fn half_area(b: Box3) -> f32 {
+    let d = b.high.sub(b.low)
+    if d.x < 0.0 { 0.0 } else { d.x * d.y + d.y * d.z + d.z * d.x }
+}
+
+/// Words in one node: the two boxes, the two children, and two that are free.
+pub const NODE_WORDS: u64 = 16
+/// Marks a child that is a run of things and not a node. Bits 28 to 30 hold how many, less one.
+pub const LEAF: u32 = 0x8000_0000
+/// Marks a child that is not there.
+pub const NOBODY: u32 = 0xFFFF_FFFF
+
+const BINS: u64 = 12
+/// Below this depth a node is cut in the middle, which ends a tree of `2^20` things in twenty more steps.
+/// The shader's stack holds both.
+const DEEP: u32 = 22
+
+/// A tree. Node 0 is the root.
+pub struct Tree {
+    /// `NODE_WORDS` a node: low x, high x, low y, high y of the first child, the same of the second, low z
+    /// and high z of both, then the children.
+    pub words: Vec<u32> = []
+    /// The things in the order that leaves name them.
+    pub order: Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct Todo { first: u64, count: u64, box: Box3, slot: u64, depth: u32 }
+
+@derive(Copy)
+priv struct Bin { box: Box3 = Box3 {}, count: u64 = 0 }
+
+/// The tree over some boxes, with at most `most` of them in a leaf.
+pub fn Tree.over(boxes: [Box3], most: u64) -> Tree requires most >= 1 && most <= 8 {
+    let t = Tree { words: [], order: [i.to_u32() for i in 0..boxes.len()] }
+    let all = Box3 {}
+    for b in boxes { all = all.join(b) }
+    t.new_node()
+    if boxes.is_empty() { return t }
+    if boxes.len() <= most {
+        // The root is always a node, so a tree of one thing has an empty second child.
+        t.set_child(0, 0, all, leaf(0, boxes.len()))
+        return t
+    }
+    // `slot` is where the parent keeps the child: the node, and which side in the lowest bit.
+    let todo: Vec<Todo> = []
+    t.cut(boxes, Todo { first: 0, count: boxes.len(), box: all, slot: 0, depth: 0 }, 0, most, mut todo)
+    while todo.len() > 0 {
+        let x = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let node = t.new_node()
+        t.set_child(x.slot / 2, x.slot % 2, x.box, node.to_u32())
+        t.cut(boxes, x, node, most, mut todo)
+    }
+    t
+}
+
+priv fn leaf(first: u64, count: u64) -> u32 { LEAF | ((count - 1).to_u32() << 28) | first.to_u32() }
+
+priv fn Tree.new_node(mut t: Tree) -> u64 {
+    let id = t.words.len() / NODE_WORDS
+    for _ in 0..NODE_WORDS { t.words.push(0) }
+    t.set_child(id, 0, Box3 {}, NOBODY)
+    t.set_child(id, 1, Box3 {}, NOBODY)
+    id
+}
+
+priv fn Tree.set_child(mut t: Tree, node: u64, side: u64, b: Box3, child: u32) {
+    let at = node * NODE_WORDS
+    let xy = at + side * 4
+    t.words[xy] = b.low.x.to_bits()
+    t.words[xy + 1] = b.high.x.to_bits()
+    t.words[xy + 2] = b.low.y.to_bits()
+    t.words[xy + 3] = b.high.y.to_bits()
+    t.words[at + 8 + side * 2] = b.low.z.to_bits()
+    t.words[at + 9 + side * 2] = b.high.z.to_bits()
+    t.words[at + 12 + side] = child
+}
+
+@inline
+priv fn along(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+@inline
+priv fn middle_of(b: Box3) -> math.Vec3 { b.low.add(b.high).scale(0.5) }
+
+/// Cuts a run of things in two and gives each half to `node`, as a leaf or as work to do.
+priv fn Tree.cut(mut t: Tree, boxes: [Box3], x: Todo, node: u64, most: u64, mut todo: Vec<Todo>) {
+    let middles = Box3 {}
+    for i in x.first..x.first + x.count { middles = middles.hold(middle_of(boxes[t.order[i].to_u64()])) }
+    let best_cost: f32 = 1e30
+    let best_axis: u64 = 0
+    let best_bin: u64 = 0
+    if x.depth < DEEP {
+        for axis in 0..3u64 {
+            let low = along(middles.low, axis)
+            let wide = along(middles.high, axis) - low
+            if wide <= 1e-9 { continue }
+            let bins: [Bin; 12] = [Bin {}; 12]
+            let scale = BINS.to_f32() / wide
+            for i in x.first..x.first + x.count {
+                let b = boxes[t.order[i].to_u64()]
+                let k = std.num.min(((along(middle_of(b), axis) - low) * scale).to_u64(), BINS - 1)
+                bins[k].box = bins[k].box.join(b)
+                bins[k].count += 1
+            }
+            // What everything right of a cut costs, then the left side beside it.
+            let right: [f32; 12] = [0.0; 12]
+            let sum = Bin {}
+            let k = BINS - 1
+            while k > 0 {
+                sum = Bin { box: sum.box.join(bins[k].box), count: sum.count + bins[k].count }
+                right[k] = half_area(sum.box) * sum.count.to_f32()
+                k -= 1
+            }
+            sum = Bin {}
+            for k in 0..BINS - 1 {
+                sum = Bin { box: sum.box.join(bins[k].box), count: sum.count + bins[k].count }
+                if sum.count == 0 || sum.count == x.count { continue }
+                let cost = half_area(sum.box) * sum.count.to_f32() + right[k + 1]
+                if cost < best_cost {
+                    best_cost = cost
+                    best_axis = axis
+                    best_bin = k
+                }
+            }
+        }
+    }
+    let middle = x.first + x.count / 2
+    if best_cost < 1e30 {
+        let low = along(middles.low, best_axis)
+        let scale = BINS.to_f32() / (along(middles.high, best_axis) - low)
+        let i = x.first
+        let j = x.first + x.count
+        while i < j {
+            let id = t.order[i]
+            if std.num.min(((along(middle_of(boxes[id.to_u64()]), best_axis) - low) * scale).to_u64(), BINS - 1) <= best_bin { i += 1 } else {
+                j -= 1
+                t.order[i] = t.order[j]
+                t.order[j] = id
+            }
+        }
+        middle = i
+    }
+    for side in 0..2u64 {
+        let (from_, to) = if side == 0 { (x.first, middle) } else { (middle, x.first + x.count) }
+        let b = Box3 {}
+        for i in from_..to { b = b.join(boxes[t.order[i].to_u64()]) }
+        if to - from_ <= most { t.set_child(node, side, b, leaf(from_, to - from_)) } else {
+            todo.push(Todo { first: from_, count: to - from_, box: b, slot: node * 2 + side, depth: x.depth + 1 })
+        }
+    }
+}
+
+/// A triangle for rays: a corner, the two sides from it, and the row of its material.
+@derive(Copy)
+pub struct Tri {
+    pub at: math.Vec3
+    pub a: math.Vec3
+    pub b: math.Vec3
+    pub material: u32 = 0
+}
+
+pub fn Tri.of(p: math.Vec3, q: math.Vec3, r: math.Vec3, material: u32) -> Tri { Tri { at: p, a: q.sub(p), b: r.sub(p), material } }
+
+pub fn Tri.box(t: Tri) -> Box3 { Box3 {}.hold(t.at).hold(t.at.add(t.a)).hold(t.at.add(t.b)) }
+
+/// How far along `way` a ray meets the triangle, from either side. Möller and Trumbore, 1997.
+pub fn Tri.meet(t: Tri, from_: math.Vec3, way: math.Vec3) -> Option<f32> {
+    let p = way.cross(t.b)
+    let det = t.a.dot(p)
+    if det.abs() < 1e-20 { return .None }
+    let s = from_.sub(t.at)
+    let u = s.dot(p) / det
+    if u < 0.0 || u > 1.0 { return .None }
+    let q = s.cross(t.a)
+    let v = way.dot(q) / det
+    if v < 0.0 || u + v > 1.0 { return .None }
+    let d = t.b.dot(q) / det
+    if d > 0.0 { .Some(d) } else { .None }
+}
+
+priv fn enters(low: math.Vec3, high: math.Vec3, from_: math.Vec3, over: math.Vec3, most: f32) -> bool {
+    let a = low.sub(from_).mul(over)
+    let b = high.sub(from_).mul(over)
+    let near = a.min(b)
+    let far = a.max(b)
+    let enter = std.num.max(std.num.max(near.x, near.y), std.num.max(near.z, 0.0))
+    let leave = std.num.min(std.num.min(far.x, far.y), std.num.min(far.z, most))
+    enter <= leave
+}
+
+priv fn one_over(x: f32) -> f32 { 1.0 / (if x.abs() > 1e-12 { x } else if x < 0.0 { -1e-12 } else { 1e-12 }) }
+
+/// The nearest triangle on a ray, and how far it is. `tris` are in the order they had when the tree was
+/// built. The GPU does the same walk.
+pub fn Tree.nearest(t: Tree, tris: [Tri], from_: math.Vec3, way: math.Vec3) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    let most: f32 = 1e30
+    let inverse = math.Vec3.new(one_over(way.x), one_over(way.y), one_over(way.z))
+    let stack: Vec<u32> = [0]
+    while stack.len() > 0 {
+        let c = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        if c == NOBODY { continue }
+        if c & LEAF != 0 {
+            let first = (c & 0x0FFF_FFFF).to_u64()
+            for i in first..first + ((c >> 28) & 7).to_u64() + 1 {
+                let id = t.order[i].to_u64()
+                if tris[id].meet(from_, way) is .Some(d) && d < most {
+                    most = d
+                    best = .Some((id, d))
+                }
+            }
+            continue
+        }
+        let at = c.to_u64() * NODE_WORDS
+        for side in 0..2u64 {
+            let f: [f32; 6] = [0.0; 6]
+            for k in 0..4u64 { f[k] = std.f32.from_bits(t.words[at + side * 4 + k]) }
+            for k in 0..2u64 { f[4 + k] = std.f32.from_bits(t.words[at + 8 + side * 2 + k]) }
+            if enters(math.Vec3.new(f[0], f[2], f[4]), math.Vec3.new(f[1], f[3], f[5]), from_, inverse, most) { stack.push(t.words[at + 12 + side]) }
+        }
+    }
+    best
+}

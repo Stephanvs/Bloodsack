@@ -1,0 +1,277 @@
+/// The shadow maps of lamps, side by side in one texture.
+///
+/// Each lamp that has a map gets a block of three by two squares, one for each side of a cube around it. The
+/// lamps that matter most to the picture get the largest. A map is drawn again only when its lamp or
+/// something near it has moved, and a lamp keeps its block as long as it stays near its rank. A lamp that goes out leaves
+/// its map behind, so one that blinks finds it again.
+///
+/// Three rules hold this together. A lamp uses only a map that was drawn where it stands, or near by where it has just come from,
+/// so finding the wrong block costs work and never shows the shadows of another room. Finding the block again is a guess that saves work. And every block that has to be
+/// drawn waits its turn, with a small head start for what matters more, so none waits for ever.
+namespace light
+
+/// A block of the atlas: six squares of `side` texels from `x`, `y`, and what is drawn in them.
+///
+/// The map in a block stays there until another one is drawn, whoever has the block. What makes it usable for a lamp is where
+/// it was drawn, and that the lamp came from there by itself: see `Block.serves`.
+@derive(Copy)
+pub struct Block {
+    pub x: u32
+    pub y: u32
+    pub side: u32
+    /// The lamp that has the block, by its place in this frame's scene.
+    pub lamp: Option<u32> = .None
+    pub drawn: bool = false
+    /// Where the map was drawn from, and how far it reaches.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub range: f32 = 0.0
+    /// The sides of the cube that were drawn, one bit each. A spot leaves out those that it does not shine into.
+    pub faces: u32 = 0
+    /// The lamp that has the block has gone from where the map was drawn to where it stands without a jump. Without that there may
+    /// be a wall between the two places.
+    pub followed: bool = false
+    /// Something in reach has moved since.
+    pub touched: bool = false
+    /// Frames for which the block has waited to be drawn. It belongs to the block, so a lamp that is lost and found again
+    /// does not begin to wait anew.
+    pub waits: u32 = 0
+    /// The lamp that had it last, to find that one again.
+    pub had: Stand = Stand {}
+}
+
+/// A lamp of this frame, as the atlas knows it again.
+@derive(Copy)
+pub struct Stand {
+    /// Its place in the scene.
+    pub lamp: u32 = 0
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub range: f32 = 0.0
+    /// The sides of a cube around it that it shines into, one bit each.
+    pub faces: u32 = 63
+    /// What its entity is known by, or 0 for a lamp that a system drew by itself.
+    pub owner: u64 = 0
+    /// Its colour and strength as one number.
+    pub look: u64 = 0
+}
+
+/// How far from a lamp its map may have been drawn: this share of the lamp's range, and never more than so many metres. Farther
+/// away the shadows would lie at another place than what throws them.
+pub const NEAR_ENOUGH: f32 = 0.125
+pub const FARTHEST_OFF: f32 = 2.0
+/// Metres that a lamp may go in one frame. What goes farther has jumped, perhaps through a wall. This is 90 metres a second at
+/// 60 frames.
+pub const LEAP: f32 = 1.5
+/// A map reaches farther than its lamp by this factor, so a flame whose range flickers needs no new one.
+pub const SPARE: f32 = 1.25
+
+/// Whether the block's map may stand for this lamp's shadows, even if it is not quite right any more. The shader looks from the
+/// place at which the map was drawn. So that is either where the lamp stands, or near by where it stood a moment ago. From the
+/// next room its own would lie in the dark.
+pub fn Block.serves(b: Block, s: Stand) -> bool {
+    b.drawn && s.range <= b.range && (s.at == b.at || (b.followed && s.at.distance(b.at) <= std.num.min(s.range * NEAR_ENOUGH, FARTHEST_OFF)))
+}
+
+/// Whether the map is exactly what would be drawn now, so that nothing is gained by drawing it again.
+pub fn Block.is_right(b: Block, s: Stand) -> bool { b.drawn && !b.touched && s.at == b.at && s.range <= b.range && s.range * 4.0 >= b.range && s.faces & (b.faces ^ 63) == 0 }
+
+/// How many blocks of each size to make, the largest first.
+pub struct Atlas {
+    pub side: u32
+    pub blocks: Vec<Block> = []
+}
+
+/// Fills a square of `side` texels with blocks whose squares have the sides in `sizes`, each at most as
+/// often as asked. What is left of a row holds smaller ones.
+pub fn Atlas.new(side: u32, sizes: Vec<(u32, u32)>) -> Atlas {
+    let a = Atlas { side, blocks: [] }
+    let left = [s.1 for s in sizes]
+    a.fill(0, 0, side, side, sizes, 0, mut left)
+    a
+}
+
+priv fn Atlas.fill(mut a: Atlas, x: u32, y: u32, w: u32, h: u32, sizes: Vec<(u32, u32)>, from_: u64, mut left: Vec<u32>) {
+    for k in from_..sizes.len() {
+        let s = sizes[k].0
+        let across = w / (s * 3)
+        if across == 0 || h < s * 2 || left[k] == 0 { continue }
+        let rows = std.num.min(h / (s * 2), (left[k] + across - 1) / across)
+        for r in 0..rows { for i in 0..across {
+            if left[k] == 0 { continue }
+            a.blocks.push(Block { x: x + i * s * 3, y: y + r * s * 2, side: s })
+            left[k] -= 1
+        } }
+        if across * s * 3 < w { a.fill(x + across * s * 3, y, w - across * s * 3, rows * s * 2, sizes, k + 1, mut left) }
+        if rows * s * 2 < h { a.fill(x, y + rows * s * 2, w, h - rows * s * 2, sizes, k, mut left) }
+        return
+    }
+}
+
+/// How much a lamp's shadow matters: larger for bright lamps that reach over much of the picture.
+pub fn weight_of(at: math.Vec3, range: f32, light: f32, eye: math.Vec3) -> f32 {
+    let reach = std.num.min(range, 50.0)
+    reach / std.num.max(at.distance(eye) - reach, 1.0) * std.f32.sqrt(std.f32.sqrt(std.num.max(light, 0.0)))
+}
+
+/// Metres within which a lamp without an entity may be one of the last frame.
+const STRIDE: f32 = 3.0
+
+/// How little a lamp looks like the one that had the block, in metres. An entity stays itself wherever it goes, and what flickers
+/// has another look in each frame.
+priv fn strange(had: Stand, s: Stand) -> f32 {
+    (if had.owner != s.owner { 1.0 } else { 0.0 }) + (if had.faces != s.faces { 0.3 } else { 0.0 }) + (if had.look != s.look { 0.1 } else { 0.0 })
+}
+
+/// Finds the blocks of the last frame's lamps again, for the lamps in `stands`. Their places in the scene are new whenever
+/// another lamp comes or goes. First each lamp that stands still takes the block that it had, or else a map that was drawn exactly
+/// at its place. Of the others, those that are nearest to each other go together. A wrong guess does no harm, because `Block.serves` says what a
+/// map is good for.
+pub fn Atlas.follow(mut a: Atlas, stands: Vec<Stand>) {
+    let shone = [b.lamp.is_some() for b in a.blocks]
+    for b in mut a.blocks { b.lamp = .None }
+    let left: Vec<Stand> = []
+    for s in stands {
+        let best: Option<u64> = .None
+        let least: f32 = 1e30
+        for i in 0..a.blocks.len() {
+            let b = a.blocks[i]
+            if b.lamp.is_some() { continue }
+            // Its own block comes first, also while nothing is drawn in it yet. Of two lamps at one place each keeps its own.
+            let own = shone[i] && b.had.at == s.at
+            if !own && (!b.drawn || b.at != s.at) { continue }
+            let far = strange(b.had, s) + (if own { 0.0 } else { 0.03 }) + (if b.is_right(s) { 0.0 } else { 0.02 })
+            if far < 0.2 && far < least {
+                least = far
+                best = .Some(i)
+            }
+        }
+        if best is .Some(i) {
+            a.blocks[i].lamp = .Some(s.lamp)
+            if a.blocks[i].at == s.at { a.blocks[i].followed = true }
+        } else { left.push(s) }
+    }
+    if left.is_empty() { return }
+    let pairs: Vec<(f32, u64, u64)> = []
+    for i in 0..a.blocks.len() {
+        let b = a.blocks[i]
+        if b.lamp.is_some() { continue }
+        let had = b.had
+        for k in 0..left.len() {
+            // Either its lamp was near, or its map was drawn at this very place.
+            let far = if shone[i] { left[k].at.distance(had.at) } else { STRIDE }
+            if b.drawn && b.at == left[k].at { far = 0.0 }
+            // An entity is the same one wherever it went, so its block comes before any that is only near.
+            let same = shone[i] && had.owner != 0 && had.owner == left[k].owner
+            if same || far < STRIDE { pairs.push(((if same { std.num.min(far, STRIDE) * 0.01 } else { far }) + strange(had, left[k]), i, k)) }
+        }
+    }
+    pairs.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    let taken: Vec<bool> = Vec.filled(left.len(), false)
+    for p in pairs {
+        if taken[p.2] || a.blocks[p.1].lamp.is_some() { continue }
+        taken[p.2] = true
+        let b = a.blocks[p.1]
+        let at = left[p.2].at
+        b.lamp = .Some(left[p.2].lamp)
+        b.followed = at == b.at || (b.followed && shone[p.1] && b.had.owner == left[p.2].owner && at.distance(b.had.at) <= LEAP)
+        a.blocks[p.1] = b
+    }
+}
+
+/// Gives the blocks to the lamps with the highest weight. `wants` holds lamps by their place in the scene
+/// with their weights, the highest first. A lamp keeps its block while it stays within a third of the rank
+/// that the block's size is for, so a small change of rank moves nobody.
+pub fn Atlas.give(mut a: Atlas, wants: Vec<(u32, f32)>) {
+    let before = [(b.lamp, b.waits) for b in a.blocks]
+    let rank: Map<u32, u64> = Map.new()
+    for i in 0..wants.len() { let _ = rank.put(wants[i].0, i) }
+    let sizes = [b.side for b in a.blocks]
+    sizes.sort_by { x, y => y.cmp(x) }
+    let placed: Set<u32> = Set.new()
+    let done: u64 = 0
+    while done < sizes.len() {
+        let size = sizes[done]
+        let here = [i for i in 0..a.blocks.len() if a.blocks[i].side == size]
+        done += here.len()
+        for i in here {
+            let .Some(l) = a.blocks[i].lamp else { continue }
+            let stays = if rank.lookup(l) is .Some(r) { r < done + done / 3 + 1 } else { false }
+            if stays && placed.insert(l) { continue }
+            a.blocks[i].lamp = .None
+        }
+        let next: u64 = 0
+        // Blocks without a map first, because the others may still be of use to a lamp that comes back.
+        for turn in 0..2 { for i in here {
+            if a.blocks[i].lamp is .Some(_) || a.blocks[i].drawn != (turn == 1) { continue }
+            while next < wants.len() && placed.contains(wants[next].0) { next += 1 }
+            if next >= wants.len() { break }
+            a.blocks[i].lamp = .Some(wants[next].0)
+            // What is drawn there belongs to somebody else.
+            a.blocks[i].followed = false
+            let _ = placed.insert(wants[next].0)
+        } }
+    }
+    a.pass_on(before)
+}
+
+/// Hands on the places in the queue after some lamps have changed their blocks. A lamp takes the time that it has waited along.
+/// What is left over goes to those that are new, the longest first, so that also a lamp which nobody can follow gets its
+/// turn. No time is lost or counted twice, and so the longest wait stays what it is.
+priv fn Atlas.pass_on(mut a: Atlas, before: Vec<(Option<u32>, u32)>) {
+    let had: Map<u32, u64> = Map.new()
+    for i in 0..before.len() { if before[i].0 is .Some(l) { let _ = had.put(l, i) } }
+    // Blocks whose lamp is another one than before, or that nobody had.
+    let open = [i for i in 0..before.len() if a.blocks[i].lamp != before[i].0 || before[i].0 is .None]
+    let taken: Vec<bool> = Vec.filled(before.len(), false)
+    let empty: Vec<u64> = []
+    for i in open {
+        if a.blocks[i].lamp is .Some(l) && had.lookup(l) is .Some(k) {
+            a.blocks[i].waits = before[k].1
+            taken[k] = true
+        } else { empty.push(i) }
+    }
+    let rest = [before[k].1 for k in open if !taken[k]]
+    rest.sort_by { x, y => y.cmp(x) }
+    let next: u64 = 0
+    for turn in 0..2 { for i in empty {
+        if a.blocks[i].lamp.is_some() != (turn == 0) { continue }
+        a.blocks[i].waits = rest[next]
+        next += 1
+    } }
+}
+
+/// The six ways a cube looks, in the order of `cube_side` in `lamp_shadow.slangh`: forward, right and up.
+pub fn side_of(face: u64) -> (math.Vec3, math.Vec3, math.Vec3) {
+    match face {
+        0 => (math.Vec3.X, math.Vec3.NEG_Z, math.Vec3.Y)
+        1 => (math.Vec3.NEG_X, math.Vec3.Z, math.Vec3.Y)
+        2 => (math.Vec3.Y, math.Vec3.X, math.Vec3.NEG_Z)
+        3 => (math.Vec3.NEG_Y, math.Vec3.X, math.Vec3.Z)
+        4 => (math.Vec3.Z, math.Vec3.X, math.Vec3.Y)
+        _ => (math.Vec3.NEG_Z, math.Vec3.NEG_X, math.Vec3.Y)
+    }
+}
+
+/// Metres from a lamp to the nearest thing that casts a shadow.
+pub const LAMP_NEAR: f32 = 0.02
+
+/// The matrix that draws one side of the cube. Depth is 0 near the lamp and 1 at `range`.
+pub fn side_matrix(at: math.Vec3, face: u64, range: f32) -> math.Mat4 {
+    let (ahead, right, up) = side_of(face)
+    let far = std.num.max(range, LAMP_NEAR * 2.0)
+    let (a, b) = (far / (far - LAMP_NEAR), -far * LAMP_NEAR / (far - LAMP_NEAR))
+    // Clip space: x and y from the two axes, w the distance ahead, and z = a * w + b.
+    let (x, y, w) = (right.extend(-right.dot(at)), up.extend(-up.dot(at)), ahead.extend(-ahead.dot(at)))
+    math.Mat4.from_cols(
+        math.Vec4 { x: x.x, y: y.x, z: a * w.x, w: w.x }, math.Vec4 { x: x.y, y: y.y, z: a * w.y, w: w.y },
+        math.Vec4 { x: x.z, y: y.z, z: a * w.z, w: w.z }, math.Vec4 { x: x.w, y: y.w, z: a * w.w + b, w: w.w },
+    )
+}
+
+/// Whether one side of the cube may see a ball.
+pub fn side_sees(at: math.Vec3, face: u64, ball: math.Vec4) -> bool {
+    let (ahead, right, up) = side_of(face)
+    let to = ball.truncate().sub(at)
+    let d = to.dot(ahead)
+    let slack = ball.w * 1.4143
+    d > -ball.w && to.dot(right).abs() <= d + slack && to.dot(up).abs() <= d + slack
+}

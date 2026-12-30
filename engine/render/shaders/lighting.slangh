@@ -9,12 +9,14 @@ struct Light
 {
     float4 at;          // position and range
     float4 light;       // colour times intensity, and the intensity alone
-    float4 toward;      // the way it shines, and the cosine of its outer cone
-    uint kind;          // 0 sun, 1 point, 2 spot
+    float4 toward;      // the way it shines, and in w the cosine of its outer cone or the first number of its size
+    uint kind;          // 0 sun, 1 point, 2 spot, 3 ball, 4 tube, 5 panel
     uint shadow;
-    float inner;        // the cosine of its inner cone
+    float inner;        // the cosine of its inner cone, or the second number of its size
     uint flags;
 };
+// The numbers of a size, `toward.w` and `inner`: the radius of a ball in both, half the length of a tube and its radius, half
+// the sides of a panel. The `toward` of a tube is its axis. The `flags` of a panel are its turn, a float in radians.
 
 // How much of a lamp's light arrives: the square law, faded to nothing at its range, inside its cone.
 float arrives(Light l, float3 toward, float d2)
@@ -32,31 +34,55 @@ float arrives(Light l, float3 toward, float d2)
     return fade / max(d2, 0.0001);
 }
 
-// Light from the sun and from every lamp. `flat_n` is the surface's own normal, without bumps, and
-// `distance` is metres along the view.
+// `arrives`, for a lamp of any kind that is taken for a point at its middle. A panel is dark behind and weaker from the
+// side, a tube weaker from its ends, and nothing is nearer than its own size.
+float arrives_from(Light l, float3 toward, float d2)
+{
+    if (l.kind < 3) return arrives(l, toward, d2);
+    float size = l.toward.w;
+    float along = dot(toward, l.toward.xyz);
+    float share = arrives(l, toward, l.kind == 3 ? max(d2, size * size) : d2);
+    if (l.kind == 5) share *= saturate(-along);
+    if (l.kind == 4) share *= sqrt(saturate(1 - along * along));
+    if (l.kind >= 4) share *= d2 / (d2 + size * size);
+    return share;
+}
+
+// Light from the sun. `flat_n` is the surface's own normal, without bumps, and `distance` is metres along the view.
+float3 sun_direct(Frame f, Shadows shadows, Sampler2DArrayShadow shadow, Surface s, float3 at, float3 flat_n, float distance)
+{
+    if (f.sun_toward.w <= 0) return 0;
+    float3 sun = -f.sun_toward.xyz;
+    float3 lit = reflect_light(s, sun);
+    if (!any(lit > 0)) return 0;
+    return lit * f.sun_light.rgb * (f.sun_light.w > 0 ? sun_shadow(shadows, shadow, at, flat_n, sun, distance) : 1);
+}
+
+// Light from one lamp, without its shadow.
+float3 lamp_direct(Light l, Surface s, float3 at, float3 flat_n)
+{
+    float3 way = l.at.xyz - at;
+    float d2 = dot(way, way);
+    float share = 1;
+    float3 toward = -l.toward.xyz;
+    if (l.kind != 0) {
+        if (l.at.w > 0 && d2 >= l.at.w * l.at.w) return 0;
+        toward = way / sqrt(max(d2, 1e-8));
+        share = arrives_from(l, toward, d2);
+    }
+    // A bump can face a light that the surface itself turns away from.
+    return share > 0 && dot(flat_n, toward) > 0 ? reflect_light(s, toward) * l.light.rgb * share : 0;
+}
+
+// The most lamps that `light_direct` asks. The renderer hands over no more, and says so when a scene has them.
+static const uint MOST_ASKED = 1024;
+
+// Light from the sun and from every lamp.
 float3 light_direct(Frame f, Shadows shadows, Sampler2DArrayShadow shadow, StructuredBuffer<Light> lights, Surface s, float3 at, float3 flat_n, float distance)
 {
-    float3 sum = 0;
-    if (f.sun_toward.w > 0) {
-        float3 sun = -f.sun_toward.xyz;
-        float3 lit = reflect_light(s, sun);
-        if (any(lit > 0)) sum += lit * f.sun_light.rgb * (f.sun_light.w > 0 ? sun_shadow(shadows, shadow, at, flat_n, sun, distance) : 1);
-    }
-    uint count = uint(f.counts.x);
-    for (uint k = 0; k < count; k++) {
-        Light l = lights[k];
-        float3 way = l.at.xyz - at;
-        float d2 = dot(way, way);
-        float share = 1;
-        float3 toward = -l.toward.xyz;
-        if (l.kind != 0) {
-            if (l.at.w > 0 && d2 >= l.at.w * l.at.w) continue;
-            toward = way / sqrt(max(d2, 1e-8));
-            share = arrives(l, toward, d2);
-        }
-        // A bump can face a light that the surface itself turns away from.
-        if (share > 0 && dot(flat_n, toward) > 0) sum += reflect_light(s, toward) * l.light.rgb * share;
-    }
+    float3 sum = sun_direct(f, shadows, shadow, s, at, flat_n, distance);
+    uint count = min(uint(f.counts.x), MOST_ASKED);
+    [loop] for (uint k = 0; k < count; k++) sum += lamp_direct(lights[k], s, at, flat_n);
     return sum;
 }
 

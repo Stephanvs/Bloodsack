@@ -1,0 +1,154 @@
+/// Turns the renderer's models into trees for rays, a little in each frame.
+///
+/// A tree of 20,000 triangles takes 40 milliseconds, which no frame has. So a model that arrives while the game runs
+/// is cut into runs of 512 triangles in the order of its mesh. A frame gives trees to 1,024 triangles, and the last step
+/// puts a tree over the runs. Rays pass through the model until then. A model that was added at once gets one tree at
+/// once, because whoever added it is waiting anyway.
+namespace light
+
+/// Triangles in a run. Its tree takes about 0.6 milliseconds.
+const RUN: u64 = 512
+/// Triangles that one frame turns into trees.
+const A_FRAME: u64 = 1024
+/// What each tree costs besides its triangles, counted in triangles.
+const A_TREE: u64 = 16
+
+/// A model on its way into the trees.
+priv struct Study {
+    model: u64
+    /// `.None` while it has to be read back, because it came before this layer did.
+    packed: Option<render.Packed>
+    at_once: bool
+    begun: bool = false
+    part: u64 = 0
+    /// Triangles of the part that are done.
+    done: u64 = 0
+    has_room: bool = false
+    /// The row of the first part's surface.
+    first_row: u32 = 0
+    /// The box and the root of each run.
+    tops: Vec<Box3> = []
+    roots: Vec<u32> = []
+}
+
+/// The models that wait for their trees, the oldest first.
+pub struct Studies {
+    priv waiting: Vec<Study> = []
+    /// Models of the renderer that are in the trees or wait here.
+    priv known: u64 = 0
+}
+
+/// How many models rays do not meet yet.
+pub fn Studies.count(s: Studies) -> u64 { s.waiting.len() }
+
+/// Takes in the models that have arrived, and those that came before this layer. Then it does a frame's share of work.
+fn Studies.go_on(mut s: Studies, mut t: Things, g: gpu.Gpu, mut w: render.World) needs { gpu.Driver } fails { gpu.Error } {
+    let first = s.known
+    let all = w.models()
+    for m in first..all { s.waiting.push(Study { model: m, packed: .None, at_once: false }) }
+    s.known = all
+    for x in move std.mem.take(mut w.arrived) {
+        let render.Whole { model, packed, at_once } = move x
+        // It may be in the list already, when a pass that is measured runs twice.
+        let place: Option<u64> = .None
+        for i in 0..s.waiting.len() { if s.waiting[i].model == model && s.waiting[i].packed is .None { place = .Some(i) } }
+        if place is .Some(i) {
+            s.waiting[i].packed = .Some(move packed)
+            s.waiting[i].at_once = at_once
+        } else { w.give_back(move packed) }
+    }
+    let left = A_FRAME
+    let kept: Vec<Study> = []
+    let broken: Option<gpu.Error> = .None
+    for x in move std.mem.take(mut s.waiting) {
+        // Models get their trees in order, because a model's number is its place among them.
+        if !kept.is_empty() || (left == 0 && !x.at_once) {
+            kept.push(x)
+            continue
+        }
+        if x.packed is .None {
+            // While models are on their way into the buffers, their copy is not submitted yet.
+            if w.filling {
+                kept.push(move x)
+                continue
+            }
+            match try w.read_back(g, x.model) {
+                .Ok(p) => { x.packed = .Some(move p) }
+                .Err(e) => {
+                    // The list stays whole, or later models would get the trees of others.
+                    broken = .Some(e.clone())
+                    kept.push(move x)
+                    continue
+                }
+            }
+            // Reading waits for the GPU, which is enough for one frame.
+            if w.pieces_of(x.model).1 > 0 { left = 0 }
+        }
+        // Taken out while it is read: a `match` on the field would copy all its triangles.
+        let done = false
+        if std.mem.take(mut x.packed) is .Some(p) {
+            done = t.study(w, mut x, p, mut left)
+            if !done { x.packed = .Some(move p) } else if !x.at_once { w.give_back(move p) }
+        }
+        if !done { kept.push(move x) }
+    }
+    s.waiting = move kept
+    if broken is .Some(e) { fail e.clone() }
+}
+
+/// Goes on with one model. True once rays can meet it.
+priv fn Things.study(mut t: Things, w: render.World, mut x: Study, packed: render.Packed, mut left: u64) -> bool {
+    let (first, count) = w.pieces_of(x.model)
+    if !x.begun {
+        x.begun = true
+        x.first_row = ((t.sent[2] + t.stuff_words.len()) / STUFF_WORDS).to_u32()
+        for k in first..first + count {
+            let m = w.pieces[k].mean
+            // Where a cut-out picture leaves holes, the mean of its alpha says how much is there.
+            for v in [m.color[0], m.color[1], m.color[2], coat_of(m.roughness) * (1.0 - m.metallic), m.glow.x, m.glow.y, m.glow.z, m.color[3]] { t.stuff_words.push(v) }
+        }
+        t.grown = t.grown || count > 0
+    }
+    if x.part == 0 && x.done == 0 && !x.at_once && x.roots.is_empty() && !x.has_room {
+        x.has_room = true
+        let all: u64 = 0
+        for k in 0..packed.parts() { all += packed.triangles(k) }
+        if all > A_FRAME {
+            // A tree has about a node for three triangles. Making the buffers takes this frame's time.
+            t.ahead = [t.sent[0] + t.node_words.len() + all / 2 * NODE_WORDS, t.sent[1] + t.tri_words.len() + all * TRI_WORDS]
+            left = 0
+            return false
+        }
+    }
+    if x.at_once {
+        let tris: Vec<Tri> = []
+        for k in 0..packed.parts() {
+            // Light passes through glass. The colour it takes on is left out.
+            if w.pieces[first + k].mode == 2 { continue }
+            for i in 0..packed.triangles(k) { tris.push(corner_tri(packed, k, i, x.first_row + k.to_u32())) }
+        }
+        let _ = t.add(tris)
+        return true
+    }
+    while x.part < packed.parts() {
+        let all = if w.pieces[first + x.part].mode == 2 { 0 } else { packed.triangles(x.part) }
+        while x.done < all {
+            if left == 0 { return false }
+            let tris: Vec<Tri> = Vec.with_capacity(RUN)
+            for i in x.done..std.num.min(x.done + RUN, all) { tris.push(corner_tri(packed, x.part, i, x.first_row + x.part.to_u32())) }
+            let shell = t.add_tree(tris)
+            x.tops.push(Box3 { low: shell.middle.sub(shell.half), high: shell.middle.add(shell.half) })
+            x.roots.push(shell.root)
+            x.done += tris.len()
+            t.grown = true
+            left -= std.num.min(left, tris.len() + A_TREE)
+        }
+        x.part += 1
+        x.done = 0
+    }
+    t.crown(x.tops, x.roots)
+    true
+}
+
+@inline
+priv fn corner_tri(p: render.Packed, part: u64, i: u64, row: u32) -> Tri { Tri.of(p.corner(part, i * 3), p.corner(part, i * 3 + 1), p.corner(part, i * 3 + 2), row) }

@@ -1,0 +1,271 @@
+/// Which shadow maps of lamps a frame draws, and drawing them.
+namespace light
+
+/// What stood where in the last frame, to see what has moved.
+pub struct Watch {
+    priv marks: Vec<u64> = []
+    priv balls: Vec<math.Vec4> = []
+    /// The balls around everything that moved, at both ends.
+    pub moved: Vec<math.Vec4> = []
+    priv colors: u64 = 0
+    /// Whether anything has another colour than in the last frame.
+    pub recolored: bool = false
+}
+
+/// One draw into a shadow map: a square of the atlas, a side of the cube, a model, and where its instances
+/// are in the list of casters.
+@derive(Copy)
+priv struct MapDraw { block: u64, face: u64, model: u64, first: u32, count: u32, wipe: bool }
+
+@overflow(wrap)
+priv fn mark_of(words: [u32], frame: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..12u64 { h = (h ^ words[i].to_u64()) * 1099511628211 }
+    h = (h ^ words[28].to_u64()) * 1099511628211
+    // A model that bends moves without its place changing.
+    if words[32] != 0 { h = (h ^ frame) * 1099511628211 }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn mixed(h: u64, x: u32) -> u64 { (h ^ x.to_u64()) * 1099511628211 }
+
+/// Notes what moved since the last call. `frame` differs from call to call.
+pub fn Watch.look(mut w: Watch, instances: [u32], balls: Vec<math.Vec4>, frame: u64) {
+    w.moved.clear()
+    let n = balls.len()
+    let marks: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { marks.push(mark_of(instances[i * render.INSTANCE_WORDS..(i + 1) * render.INSTANCE_WORDS], frame)) }
+    for i in 0..std.num.max(n, w.marks.len()) {
+        if i < n && i < w.marks.len() && marks[i] == w.marks[i] { continue }
+        if i < n { w.moved.push(balls[i]) }
+        if i < w.balls.len() { w.moved.push(w.balls[i]) }
+    }
+    let colors: u64 = 14695981039346656037
+    for i in 0..n { for k in 36..40u64 { colors = mixed(colors, instances[i * render.INSTANCE_WORDS + k]) } }
+    w.recolored = colors != w.colors
+    w.colors = colors
+    w.marks = move marks
+    w.balls = balls.clone()
+}
+
+@inline
+priv fn near(at: math.Vec3, range: f32, ball: math.Vec4) -> bool {
+    let far = range + ball.w
+    ball.truncate().distance_sq(at) < far * far
+}
+
+/// How many lamps may have their maps drawn in one frame.
+priv fn budget(t: Tier) -> u64 { match t { .High => 6, .Medium => 3, .Low => 1 } }
+
+/// Frames of head start in the queue for maps. A lamp without a map that serves it shines through walls, which is worse than a
+/// shadow that is late. Larger blocks belong to lamps that show more.
+priv fn head_start(b: Block, serves: bool) -> u32 { (if serves { 0 } else { 6 }) + (if b.side >= 512 { 4 } else if b.side >= 256 { 2 } else { 0 }) }
+
+/// The most frames that a block can wait for its map: one round of all blocks, and the largest head start of others.
+fn longest_wait(t: Tier, blocks: u64) -> u64 { (blocks + budget(t) - 1) / budget(t) + 10 }
+
+/// Gives blocks to lamps, and picks those to draw: the ones that have waited longest, with a small head start for what matters
+/// more. A head start is worth some frames and no more, so everything gets its turn.
+fn State.choose_maps(mut s: State, w: render.World, eye: math.Vec3, fresh: bool) {
+    s.watch.look(w.words, w.balls, s.watch_frames())
+    let wants: Vec<(u32, f32)> = []
+    let lamps = w.light_words.len() / LAMP_WORDS
+    for i in 0..lamps {
+        let l = lamp_at(w.light_words, i)
+        if l.kind == 0 { continue }
+        wants.push((i.to_u32(), weight_of(l.at, l.range, l.light, eye)))
+    }
+    wants.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+    // Lamps of a lower rank than this keep no block.
+    let ranked = std.num.min(wants.len(), s.atlas.blocks.len() * 4 / 3 + 1)
+    s.atlas.follow([stand_of(w, x.0) for x in wants[0..ranked]])
+    s.atlas.give(wants)
+    let todo: Vec<(u32, u32, u64)> = []
+    for b in 0..s.atlas.blocks.len() {
+        let x = s.atlas.blocks[b]
+        if x.drawn && !x.touched && s.watch.moved.any({ m => near(x.at, x.range, m) }) { x.touched = true }
+        if x.lamp is .Some(i) {
+            x.had = stand_of(w, i)
+            if x.is_right(x.had) { x.waits = 0 } else {
+                x.waits += 1
+                todo.push((x.waits + head_start(x, x.serves(x.had)), x.waits, b))
+            }
+        }
+        s.atlas.blocks[b] = x
+    }
+    // Between equals the one that has really waited longer goes first, or a head start would be worth a frame more.
+    todo.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
+    if !fresh && todo.len() > budget(s.how.tier) { todo.truncate(budget(s.how.tier)) }
+    s.maps_drawn = todo.len()
+    s.jobs.clear()
+    for t in todo {
+        let had = s.atlas.blocks[t.2].had
+        s.atlas.blocks[t.2] = Block { drawn: true, followed: true, at: had.at, range: had.range * SPARE, faces: had.faces, touched: false, waits: 0, ..s.atlas.blocks[t.2] }
+        for face in 0..6u64 { s.jobs.push(MapDraw { block: t.2, face, model: had.lamp.to_u64(), first: 0, count: 0, wipe: true }) }
+    }
+}
+
+/// A lamp of this frame as the atlas knows it again.
+priv fn stand_of(w: render.World, i: u32) -> Stand {
+    let at = i.to_u64()
+    let l = lamp_at(w.light_words, at)
+    let look: u64 = 14695981039346656037
+    for k in 3..8u64 { look = mixed(look, w.light_words[at * LAMP_WORDS + k]) }
+    Stand { lamp: i, at: l.at, range: l.range, faces: faces_of(l), owner: w.light_owners[at], look }
+}
+
+/// The sides of the cube that a lamp shines into, one bit each.
+priv fn faces_of(l: Known) -> u32 {
+    let out: u32 = 0
+    for face in 0..6u64 { if shines_through(l, face) { out |= 1u32 << face.to_u32() } }
+    out
+}
+
+/// Counts up with every frame that was watched.
+fn State.watch_frames(mut s: State) -> u64 {
+    s.frames += 1
+    s.frames
+}
+
+@derive(Copy)
+priv struct Known { at: math.Vec3, range: f32, light: f32, toward: math.Vec3, outer: f32, kind: u32 }
+
+@inline
+priv fn lamp_at(words: [u32], i: u64) -> Known {
+    let w: [u32] = words[i * LAMP_WORDS..(i + 1) * LAMP_WORDS]
+    Known {
+        at: math.Vec3.new(std.f32.from_bits(w[0]), std.f32.from_bits(w[1]), std.f32.from_bits(w[2])), range: std.f32.from_bits(w[3])
+        light: std.num.max(std.num.max(std.f32.from_bits(w[4]), std.f32.from_bits(w[5])), std.f32.from_bits(w[6]))
+        toward: math.Vec3.new(std.f32.from_bits(w[8]), std.f32.from_bits(w[9]), std.f32.from_bits(w[10])), outer: std.f32.from_bits(w[11]), kind: w[12]
+    }
+}
+
+/// Writes into the sorted lamps which cube each one may use, and gives the cubes as `lamp_shadow.slangh` reads them.
+fn State.name_cubes(mut s: State) -> Vec<f32> {
+    let cube_of: Map<u32, u32> = Map.new()
+    let out: Vec<f32> = []
+    for i in 0..s.atlas.blocks.len() {
+        let b = s.atlas.blocks[i]
+        let .Some(l) = b.lamp else { continue }
+        // `had` is that lamp as it stands now. When it has just got a larger block, nothing is drawn there yet. Until then a map
+        // that it left behind at this very place does as well.
+        if !b.serves(b.had) {
+            let left = for x in s.atlas.blocks { if x.lamp is .None && x.drawn && x.at == b.had.at && b.had.range <= x.range && b.had.faces & (x.faces ^ 63) == 0 { break Option.Some(x) } } else { Option.None }
+            let .Some(x) = left else { continue }
+            b = x
+        }
+        let _ = cube_of.put(l, (out.len() / 8).to_u32())
+        for x in [b.at.x, b.at.y, b.at.z, std.num.max(b.range, LAMP_NEAR * 2.0), b.x.to_f32(), b.y.to_f32(), b.side.to_f32(), 1.0 / s.atlas.side.to_f32()] { out.push(x) }
+    }
+    for i in 0..s.sorted.from_.len() { s.sorted.words[i * LAMP_WORDS + 13] = if cube_of.lookup(s.sorted.from_[i]) is .Some(c) { c } else { NOBODY } }
+    if out.is_empty() { out = Vec.filled(8, 0.0) }
+    out
+}
+
+/// Whether light of the lamp may leave through one side of its cube.
+priv fn shines_through(l: Known, face: u64) -> bool {
+    let (ahead, right, up) = side_of(face)
+    if l.kind == 5 { return l.toward.dot(ahead) + l.toward.dot(right).abs() + l.toward.dot(up).abs() > 0.0 }
+    if l.kind != 2 { return true }
+    // The corners of a side are 54.7 degrees from its middle.
+    let between = std.f32.acos(std.num.clamp(l.toward.dot(ahead), -1.0, 1.0))
+    between < 0.9553 + std.f32.acos(std.num.clamp(l.outer, -1.0, 1.0))
+}
+
+/// Replaces the list of lamps to draw by the draws for each side of each cube, and gives the instances they name.
+fn State.list_casters(mut s: State, w: render.World) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let jobs: Vec<MapDraw> = []
+    let last: u64 = 0xFFFF_FFFF
+    let reached: Vec<u32> = []
+    for j in s.jobs {
+        jobs.push(j)
+        let l = lamp_at(w.light_words, j.model)
+        if j.block != last {
+            last = j.block
+            reached.clear()
+            let range = s.atlas.blocks[j.block].range
+            for i in 0..w.balls.len() { if near(l.at, range, w.balls[i]) { reached.push(i.to_u32()) } }
+        }
+        if !shines_through(l, j.face) { continue }
+        // Instances of one model stand side by side, so a run ends where the model changes.
+        let run = MapDraw { wipe: false, model: 0, first: 0, count: 0, ..j }
+        for i in reached {
+            if !side_sees(l.at, j.face, w.balls[i.to_u64()]) { continue }
+            let model = w.words[i.to_u64() * render.INSTANCE_WORDS + 28].to_u64()
+            if run.count > 0 && model != run.model {
+                jobs.push(run)
+                run.count = 0
+            }
+            if run.count == 0 {
+                run.model = model
+                run.first = out.len().to_u32()
+            }
+            out.push(i)
+            run.count += 1
+        }
+        if run.count > 0 { jobs.push(run) }
+    }
+    s.jobs = move jobs
+    if out.is_empty() { out.push(0) }
+    out
+}
+
+priv fn map_slots(bends: bool) -> Vec<gpu.VertexSlot> {
+    let out: Vec<gpu.VertexSlot> = [gpu.VertexSlot { attributes: [.F32x3, .F32x2, .Snorm16x2, .Snorm16x4] }]
+    if bends { out.push(gpu.VertexSlot { attributes: [.U8x4, .Unorm8x4] }) }
+    out.push(gpu.VertexSlot { attributes: [.U32], per_instance: true })
+    out
+}
+
+priv fn map_spec(bends: bool, cut: bool) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: if bends { render.bent_shadow_vs() } else { render.rigid_shadow_vs() }, fragment: if cut { render.cut_shadow_fs() } else { gpu.depth_fs() }
+        slots: map_slots(bends), depth: .Some(gpu.DepthTest { pass: .LessEqual })
+    }
+}
+
+/// Draws the maps that `choose_maps` picked.
+fn draw_maps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    if s.jobs.is_empty() { return }
+    let wipe = f.pipeline(mut g, "light wipe") { => gpu.GraphicsSpec { vertex: wipe_vs(), fragment: gpu.depth_fs(), depth: .Some(gpu.DepthTest { pass: .Always }) } }?
+    let kinds: Vec<gpu.Pipeline> = []
+    for i in 0..4u64 {
+        let (bends, cut) = (i & 1 != 0, i & 2 != 0)
+        kinds.push(f.pipeline(mut g, "light map $i") { => map_spec(bends, cut) }?)
+    }
+    let p = c.render([], .Some(gpu.DepthTarget { texture: k.atlas, clear: .None, keep: true }))
+    for j in s.jobs {
+        let b = s.atlas.blocks[j.block]
+        if j.wipe {
+            let (x, y) = (b.x + (j.face % 3).to_u32() * b.side, b.y + (j.face / 3).to_u32() * b.side)
+            p.viewport(x.to_f32(), y.to_f32(), b.side.to_f32(), b.side.to_f32())
+            p.scissor(x.to_i32(), y.to_i32(), b.side.to_i32(), b.side.to_i32())
+            p.bind(wipe)
+            p.draw(3)
+            c.vertex_uniform(1, gpu.matrix(side_matrix(b.at, j.face, b.range)))
+            continue
+        }
+        let (first, count) = f.world.pieces_of(j.model)
+        for q in first..first + count {
+            let x = f.world.pieces[q]
+            if x.mode == 2 { continue }
+            let kind: u64 = (if x.bends { 1 } else { 0 }) + (if x.mode == 1 { 2 } else { 0 })
+            p.bind(kinds[kind])
+            if x.bends { p.vertices([f.world.vertices, f.world.bends, k.casters]) } else { p.vertices([f.world.vertices, k.casters]) }
+            p.indices(f.world.indices, true)
+            p.vertex_buffers([f.world.instances, f.world.joints])
+            if x.mode == 1 {
+                c.fragment_uniform(0, [x.scale.x, x.scale.y, x.offset.x, x.offset.y, 1.0, 1.0, 1.0, x.alpha, x.cutoff, 0.0, 0.0, 0.0])
+                p.textures([gpu.Sampled { texture: x.maps[0], sampler: f.tiled }])
+            }
+            p.draw_indexed(x.indices, instances: j.count, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: j.first)
+        }
+    }
+    p.end()
+    // The cut-out shader kept its own numbers in slot 0. The frame's go back.
+    c.fragment_uniform(0, f.view.numbers())
+}

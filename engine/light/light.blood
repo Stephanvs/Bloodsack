@@ -1,0 +1,403 @@
+/// The layer that puts dynamic light into the renderer's frame.
+namespace light
+
+/// How much work the light may be. Every tier shows the same lamps with the same strength.
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    /// For a strong desktop card at 2560 by 1440.
+    High
+    /// For a middling card.
+    Medium
+    /// For small computers.
+    Low
+}
+
+/// What a game may choose. It need not.
+@derive(Copy)
+pub struct Options {
+    pub tier: Tier = Tier.High
+    /// Looks at every lamp for every pixel, without lists. A test compares the lists with it.
+    pub every_lamp: bool = false
+    /// Does less while nothing in the scene changes. A test and a measurement turn it off to see the full work.
+    pub rests: bool = true
+    pub bounce: Bounce = Bounce.Auto
+    /// What to put in the place of light, for tests and tools.
+    pub show: Layer = Layer.Light
+    /// Metres in which one surface shades another from the light all around, where no rays do it better.
+    pub radius: f32 = 1.0
+}
+
+/// What the passes write instead of light.
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Light
+    /// In `hdr`, how many lamps each pixel looks at, how many of them reach it, and how many shadows it asks for.
+    LampCount
+    /// The light that arrives from around, over pi, in `ambient`.
+    Irradiance
+    /// How open each surface is, in `ambient`.
+    Openness
+}
+
+/// Everything the layer keeps between frames.
+pub struct State {
+    pub how: Options
+    /// What lives on the GPU, and the device it belongs to.
+    priv kit: Option<Kit> = .None
+    priv device: u64 = 0
+    /// The renderer whose models and lamps this is about: `World.number`.
+    priv world: u64 = 0
+    pub atlas: Atlas
+    priv sorted: Sorted = Sorted {}
+    priv watch: Watch = Watch {}
+    pub things: Things = Things {}
+    /// Models that have no tree yet.
+    pub studies: Studies = Studies {}
+    pub field: FieldState = FieldState {}
+    priv jobs: Vec<MapDraw> = []
+    priv frames: u64 = 0
+    /// Frames since a lamp, a thing, the sun or the sky was another.
+    priv still: u64 = 0
+    priv lamps_before: Vec<u32> = []
+    priv sky_before: Vec<f32> = []
+    /// Where the camera was, the way it looked and how wide, and whether it still does.
+    priv seen_from: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+    priv stands: bool = false
+    /// The size of the last frame's scene, and of its picture.
+    priv size: [u32; 2] = [0; 2]
+    priv picture: [u32; 2] = [0; 2]
+    /// The scene is drawn at another size than one frame ago.
+    priv resized: bool = false
+    /// Shadow maps of lamps drawn in the last frame.
+    pub maps_drawn: u64 = 0
+}
+
+/// Textures and buffers that outlive a frame and belong to no plan.
+@derive(Copy)
+priv struct Kit {
+    lamps: gpu.Buffer
+    bits: gpu.Buffer
+    /// The same for surfaces alone.
+    near_bits: gpu.Buffer
+    steps: gpu.Buffer
+    cubes: gpu.Buffer
+    casters: gpu.Buffer
+    /// An empty record, which takes back the lamps that passes have added.
+    none: gpu.Buffer
+    atlas: gpu.Texture
+    lobes: gpu.Texture
+    field: FieldKit
+}
+
+pub fn State.new(how: Options) -> State {
+    let atlas = match how.tier {
+        .High => Atlas.new(4096, [(512, 4), (256, 14), (128, 44)])
+        .Medium => Atlas.new(3072, [(512, 2), (256, 8), (128, 32)])
+        .Low => Atlas.new(2048, [(256, 4), (128, 24)])
+    }
+    State { how, atlas }
+}
+
+priv fn hold_state(how: Options) -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State.new(how)) }
+priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Light that follows whatever moves: every lamp of the scene with soft shadows, and light that bounces.
+/// Name it after `platform.Native`:
+///
+/// ```
+/// provide { platform.Native, light.Dynamic(light.Options {}), platform.Desktop(options) } { sack.run<MyGame>()? }
+/// ```
+pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state(how);
+    defer drop_state(move held);
+
+    fn list(mut plan: render.Plan) {
+        if plan.space && large_enough(plan.width, plan.height) { add_passes(how, mut plan) }
+        render.Passes.list(mut plan)
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        match f.name {
+            "opaque" | "given" if large_enough(f.view.picture_width, f.view.picture_height) => without_lamps(mut g, mut c, mut f)?
+            "light lamps" => std.sync.Shared.with_mutex(held) { mut s => prepare_lamps(mut s, mut g, mut c, mut f)? }
+            "light shadows" => std.sync.Shared.with_mutex(held) { mut s => draw_maps(mut s, mut g, mut c, mut f)? }
+            "light depth" => std.sync.Shared.with_mutex(held) { mut s => halve(mut s, mut g, mut c, mut f)? }
+            "light lists" => std.sync.Shared.with_mutex(held) { mut s => list_lamps(mut s, mut g, mut c, mut f)? }
+            "light direct" => std.sync.Shared.with_mutex(held) { mut s => shine_lamps(mut s, mut g, mut c, mut f)? }
+            "light things" => std.sync.Shared.with_mutex(held) { mut s => send_things(mut s, mut g, mut c, mut f)? }
+            "light field" => std.sync.Shared.with_mutex(held) { mut s => learn_field(mut s, mut g, mut c, mut f)? }
+            "light open" => std.sync.Shared.with_mutex(held) { mut s => find_open(mut s, mut g, mut c, mut f)? }
+            "light open steady" => steady_open(mut g, mut c, mut f)?
+            "light bounce rays" => std.sync.Shared.with_mutex(held) { mut s => cast_bounce(mut s, mut g, mut c, mut f)? }
+            "light bounce draw" => std.sync.Shared.with_mutex(held) { mut s => draw_bounce(mut s, mut g, mut c, mut f)? }
+            "light bounce share" => std.sync.Shared.with_mutex(held) { mut s => share_bounce(mut s, mut g, mut c, mut f)? }
+            "light bounce steady" => std.sync.Shared.with_mutex(held) { mut s => steady_bounce(mut s, mut g, mut c, mut f)? }
+            "light bounce smooth" => smooth_bounce(mut g, mut c, mut f)?
+            "light around" => std.sync.Shared.with_mutex(held) { mut s => shine_around(mut s, mut g, mut c, mut f, casts_rays(how))? }
+            _ => render.Passes.run(mut g, mut c, mut f)?
+        }
+    }
+}
+
+/// The passes work at half size and make pictures of an eighth of that. A smaller picture has the renderer's own light.
+priv fn large_enough(width: u32, height: u32) -> bool { std.num.max(width, height) >= 16 }
+
+/// Whether each pixel casts rays of its own.
+priv fn casts_rays(how: Options) -> bool { match how.bounce { .Auto => how.tier != .Low, .Rays => true, .Points => false } }
+
+fn add_passes(how: Options, mut plan: render.Plan) {
+    plan.pass("light lamps", at: .Prepare, by: .Compute, makes: [render.Make { name: render.ADDED_LAMPS, bytes: 64 * (render.MOST_ADDED + 1) }])
+    plan.pass("light things", at: .Prepare, by: .Compute)
+    // At a later place, so that every pass which adds lamps is done.
+    plan.pass("light lists", at: .Shadow, by: .Compute, reads: [render.ADDED_LAMPS])
+    plan.pass("light field", at: .Shadow, by: .Compute, reads: ["environment"])
+    plan.pass("light shadows", at: .Shadow)
+    // `.Both`, so that what is kept starts out black.
+    plan.pass("light depth", at: .Ambient, by: .Both, reads: ["depth", "surface"], makes: [
+        render.Make { name: "half surface", size: .Half, keep: true }
+        render.Make { name: "half depth", format: .R32Float, size: .Half, mips: 4 }
+        // The first of them for the next frame. The renderer brings what is kept to a new size only without mips.
+        render.Make { name: "half distance", format: .R32Float, size: .Half, keep: true }
+    ])
+    plan.pass("light direct", at: .Ambient, reads: ["depth", "surface", "albedo", "energy", "shadow", "half depth"], writes: ["hdr"])
+    plan.pass("light open", at: .Ambient, by: .Compute, reads: ["half depth", "half surface"], makes: [render.Make { name: "open raw", size: .Half }])
+    plan.pass("light open steady", at: .Ambient, by: .Both, reads: ["half depth", "half surface", "half distance.last", "motion", "open raw", "open.last"], makes: [render.Make { name: "open", size: .Half, keep: true }])
+    let around: Vec<str> = ["depth", "surface", "albedo", "energy", "environment", "half depth", "half surface", "open"]
+    if casts_rays(how) {
+        if apart(how.tier) == 1 {
+            // 32 bytes for each half-size pixel.
+            let bytes = (plan.width + 1) / 2 * ((plan.height + 1) / 2) * 32
+            plan.pass("light bounce draw", at: .Ambient, by: .Compute, reads: ["environment", "half depth", "half surface", "half distance.last", "half surface.last", "motion", "bounce samples.last"], makes: [render.Make { name: "bounce samples", bytes, keep: true }])
+            plan.pass("light bounce share", at: .Ambient, by: .Compute, reads: ["half depth", "half surface", "bounce samples"], makes: [render.Make { name: "bounce", size: .Half }])
+        } else {
+            plan.pass("light bounce rays", at: .Ambient, by: .Compute, reads: ["environment", "half depth", "half surface"], makes: [render.Make { name: "bounce", size: .Quarter }])
+        }
+        plan.pass("light bounce steady", at: .Ambient, by: .Both, reads: ["half depth", "half surface", "half distance.last", "half surface.last", "motion", "bounce", "bounce held.last", "bounce quick.last"], makes: [
+            render.Make { name: "bounce held", size: .Half, keep: true }, render.Make { name: "bounce quick", size: .Half, keep: true }
+        ])
+        plan.pass("light bounce smooth", at: .Ambient, by: .Compute, reads: ["half depth", "half surface", "bounce held", "bounce quick"], makes: [render.Make { name: "bounce a", size: .Half }, render.Make { name: "bounce b", size: .Half }])
+        around.push("bounce b")
+    }
+    plan.pass("light around", at: .Ambient, reads: around, writes: ["ambient"])
+}
+
+priv fn tiles(pixels: u32) -> u32 { (pixels + TILE - 1) / TILE }
+
+/// The engine's own passes for surfaces, told that there are no lamps. They still write what the surfaces
+/// are and what they give off, and `light direct` lights each pixel once.
+priv fn without_lamps(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { render.Passes, gpu.Driver } fails { gpu.Error } {
+    let real = f.view
+    f.view.sun = .None
+    f.view.lights = 0
+    c.fragment_uniform(0, f.view.numbers())
+    let done = try render.Passes.run(mut g, mut c, mut f)
+    f.view = real
+    c.fragment_uniform(0, f.view.numbers())
+    done?
+}
+
+/// The tangents of half the view, across and up.
+fn slopes(v: render.View) -> (f32, f32) {
+    let up = std.f32.tan(v.fov * 0.5)
+    (up * v.width.to_f32() / v.height.to_f32(), up)
+}
+
+/// A larger buffer in the place of one that is too small. What was in it is gone.
+fn room(mut g: gpu.Gpu, b: gpu.Buffer, need: u64, uses: gpu.BufferUse, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    if need <= b.bytes.to_u64() { return b }
+    if need > 0x7000_0000 { fail gpu.Error { what: "make room for $name", why: "$need bytes are too many for one buffer" } }
+    let larger = g.buffer((need + need / 2).to_u32() / 16 * 16 + 16, uses)?
+    g.name_buffer(larger, name)
+    g.release_buffer(b)
+    larger
+}
+
+/// Read by every stage and written by compute shaders.
+const BOTH: gpu.BufferUse = gpu.BufferUse { storage: true, compute_read: true, compute_write: true }
+const READ: gpu.BufferUse = gpu.BufferUse { storage: true, compute_read: true }
+
+/// What the layer has on the GPU. Another device needs all of it anew. Another renderer has other models, so what was
+/// learnt about them goes, and the memory stays.
+priv fn open_kit(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, world: u64) -> Kit needs { gpu.Driver } fails { gpu.Error } {
+    let there = s.kit is .Some(_) && s.device == g.id()
+    if !there || s.world != world {
+        s.things = Things {}
+        s.studies = Studies {}
+        s.field = FieldState {}
+        for b in mut s.atlas.blocks { b = Block { x: b.x, y: b.y, side: b.side } }
+        s.world = world
+    }
+    if there && s.kit is .Some(k) { return k }
+    s.device = g.id()
+    let k = Kit {
+        lamps: g.buffer(64 * 1024, BOTH)?, bits: g.buffer(1 << 16, BOTH)?, near_bits: g.buffer(1 << 16, BOTH)?
+        steps: g.buffer((STEPS * 4 + 16).to_u32(), BOTH)?, cubes: g.buffer(32 * 128, READ)?, casters: g.buffer(1 << 14, gpu.BufferUse { vertex: true })?
+        atlas: g.texture(gpu.TextureSpec { width: s.atlas.side, height: s.atlas.side, format: .Depth32, uses: gpu.TextureUse { sampled: true, target: true } })?
+        none: g.buffer(64, BOTH)?
+        lobes: g.texture(gpu.TextureSpec { width: LOBES.to_u32(), height: LOBES.to_u32(), format: .Rgba32Float })?
+        field: FieldKit.open(mut g, mut c, s.how.tier)?
+    }
+    g.name_texture(k.atlas, "lamp shadows")
+    let staging = g.staging(1 << 17)?
+    staging.image(g, k.lobes, LOBE_BYTES)
+    staging.u32s(g, k.none, 0, Vec.filled<u32>(LAMP_WORDS, 0))
+    // Rays look here before the first model has its tree.
+    let room = k.field.room
+    for b in [room.nodes, room.tris, room.things, room.stuff] { staging.u32s(g, b, 0, Vec.filled<u32>(THING_WORDS, 0)) }
+    staging.flush(g, mut c)
+    g.release_staging(move staging)
+    // The whole atlas starts out empty.
+    c.render([], .Some(gpu.DepthTarget { texture: k.atlas, clear: .Some(1.0), keep: true })).end()
+    s.kit = .Some(k)
+    k
+}
+
+/// Whether the last frame says nothing about this one, although the picture has the size it had. Asked once in each frame.
+fn State.is_cut(mut s: State, v: render.View) -> bool {
+    let picture: [u32; 2] = [v.picture_width, v.picture_height]
+    let same = s.picture == picture
+    s.picture = picture
+    same && !v.steady
+}
+
+/// Sorts the lamps, decides which shadow maps to draw, and sends both to the GPU.
+fn prepare_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    // After a cut everything may be new, so all shadow maps are drawn at once and the light field starts over. A
+    // new size of the picture is no cut: the field stands in the world.
+    let cut = s.is_cut(f.view)
+    let fresh = s.kit is .None || s.device != g.id() || s.world != f.world.number || cut
+    if cut { s.field.known = false }
+    s.resized = s.size != [f.view.width, f.view.height]
+    s.size = [f.view.width, f.view.height]
+    let k = open_kit(mut s, mut g, mut c, f.world.number)?
+    let v = f.view
+    let forward = math.Vec3.new(-v.to_view.x_axis.z, -v.to_view.y_axis.z, -v.to_view.z_axis.z)
+    s.choose_maps(f.world, v.eye, fresh)
+    let steady = s.note_change(f.world, v, fresh)
+    f.world.lists = .Some(render.LampLists { lamps: k.lamps, bits: k.bits, steps: k.steps })
+    // Nothing is added yet.
+    c.copy_buffer(k.none, f.buffer(render.ADDED_LAMPS), 64)
+    // The same lamps, seen from the same place, are sorted already.
+    s.stands = f.view.steady && s.seen_from == [v.eye, forward, math.Vec3.new(v.fov, 0.0, 0.0)]
+    if steady && s.stands && !s.resized && s.jobs.is_empty() { return }
+    s.seen_from = [v.eye, forward, math.Vec3.new(v.fov, 0.0, 0.0)]
+    s.sorted = Sorted.of(f.world.light_words, v.eye, forward)
+    if s.how.every_lamp { for x in mut s.sorted.steps { x = (std.num.max(f.world.light_count, 1).to_u32() - 1) << 16 } }
+    let cubes = s.name_cubes()
+    let casters = s.list_casters(f.world)
+    // Lamps that GPU passes add begin at a whole word of bits. The places before it stay dark.
+    let first = s.added_first()
+    let all = first + render.MOST_ADDED.to_u64()
+    s.sorted.words.reserve(first * LAMP_WORDS - s.sorted.words.len())
+    while s.sorted.words.len() < first * LAMP_WORDS { s.sorted.words.push(0) }
+    let (across, down) = (tiles(v.width).to_u64(), tiles(v.height).to_u64())
+    for x in [0u64, first, words_for(all), across] { s.sorted.steps.push(x.to_u32()) }
+    k.lamps = room(mut g, k.lamps, all * 64, BOTH, "lamps")?
+    k.bits = room(mut g, k.bits, across * down * words_for(all) * 4, BOTH, "lamp bits")?
+    k.near_bits = room(mut g, k.near_bits, across * down * words_for(all) * 4, BOTH, "lamp bits of surfaces")?
+    k.cubes = room(mut g, k.cubes, cubes.len() * 4, READ, "lamp cubes")?
+    k.casters = room(mut g, k.casters, casters.len() * 4, gpu.BufferUse { vertex: true }, "shadow casters")?
+    s.kit = .Some(k)
+    f.world.lists = .Some(render.LampLists { lamps: k.lamps, bits: k.bits, steps: k.steps })
+    f.world.make_room(mut g, (s.sorted.words.len() + s.sorted.steps.len() + cubes.len() + casters.len()) * 4 + 4096)?
+    f.world.staging.u32s(g, k.lamps, 0, s.sorted.words)
+    f.world.staging.u32s(g, k.steps, 0, s.sorted.steps)
+    f.world.staging.f32s(g, k.cubes, 0, cubes)
+    f.world.staging.u32s(g, k.casters, 0, casters)
+    f.world.staging.flush(g, mut c)
+}
+
+/// Counts the frames without a change, and says whether this is one of them.
+fn State.note_change(mut s: State, w: render.World, v: render.View, fresh: bool) -> bool {
+    // The sun, the sky, the ground and the exposure, as every shader reads them.
+    let sky = v.numbers()[96..117].to_vec()
+    let same = !fresh && s.watch.moved.is_empty() && !s.watch.recolored && w.light_words == s.lamps_before && sky == s.sky_before
+    if !same {
+        s.lamps_before = w.light_words.clone()
+        s.sky_before = move sky
+    }
+    s.still = if same { s.still + 1 } else { 0 }
+    same
+}
+
+/// The place of the first lamp that a GPU pass adds.
+fn State.added_first(s: State) -> u64 { words_for(s.sorted.from_.len()) * 32 }
+
+/// The surfaces at half size, their distances in four sizes, and the lamps that may reach them.
+priv fn halve(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let x = f.compute_pipeline(mut g, "light depth") { => depth_cs() }?
+    let d = f.texture("half depth")
+    let half = f.texture("half surface")
+    let inputs = [f.whole("depth"), f.whole("surface")]
+    let p = c.compute([
+        gpu.TextureWrite { texture: half }, gpu.TextureWrite { texture: d }, gpu.TextureWrite { texture: d, mip: 1 }
+        gpu.TextureWrite { texture: d, mip: 2 }, gpu.TextureWrite { texture: d, mip: 3 }, gpu.TextureWrite { texture: f.texture("half distance") }
+    ], [])
+    p.bind(x)
+    p.textures(inputs)
+    p.dispatch((half.width + 7) / 8, (half.height + 7) / 8)
+    p.end()
+    let .Some(k) = s.kit else { return }
+    let near = f.compute_pipeline(mut g, "light near lists") { => near_lists_cs() }?
+    let depth = f.whole("depth")
+    c.compute_floats(1, s.tile_numbers(f.view))
+    let p = c.compute([], [k.near_bits])
+    p.bind(near)
+    p.textures([depth])
+    p.buffers([k.lamps, k.bits])
+    p.dispatch(tiles(f.view.width), tiles(f.view.height))
+    p.end()
+}
+
+/// The numbers of `Mine` in `lists.slang` and `near_lists.slang`.
+priv fn State.tile_numbers(s: State, v: render.View) -> Vec<f32> {
+    let words = words_for(s.added_first() + render.MOST_ADDED.to_u64())
+    let (sx, sy) = slopes(v)
+    [tiles(v.width).to_f32(), tiles(v.height).to_f32(), words.to_f32(), if s.how.every_lamp { 1.0 } else { 0.0 }, sx, sy, 0.0, 0.0]
+}
+
+/// Takes in the lamps that other passes added, and finds the lamps of each tile.
+fn list_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let join = f.compute_pipeline(mut g, "light added") { => added_cs() }?
+    let x = f.compute_pipeline(mut g, "light lists") { => lists_cs() }?
+    let first = s.added_first().to_u32()
+    let words = words_for((first + render.MOST_ADDED).to_u64()).to_u32()
+    let added = f.buffer(render.ADDED_LAMPS)
+    c.compute_uniform(0, [first, 0, 0, 0])
+    let p = c.compute([], [k.lamps, k.steps])
+    p.bind(join)
+    p.buffers([added])
+    p.dispatch(render.MOST_ADDED / 64)
+    p.end()
+    c.compute_floats(0, f.view.numbers())
+    let (across, down) = (tiles(f.view.width), tiles(f.view.height))
+    c.compute_floats(1, s.tile_numbers(f.view))
+    let p = c.compute([], [k.bits])
+    p.bind(x)
+    p.buffers([k.lamps])
+    p.dispatch((across + 7) / 8, (down + 7) / 8, words)
+    p.end()
+}
+
+fn shine_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let x = f.pipeline(mut g, "light direct") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: direct_fs(), outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] } }?
+    let (sx, sy) = slopes(f.view)
+    let (sun, lamp, close): (f32, f32, f32) = match s.how.tier { .High => (32.0, 24.0, 12.0), .Medium => (20.0, 12.0, 8.0), .Low => (12.0, 6.0, 0.0) }
+    c.fragment_uniform(1, f.shadow_numbers())
+    c.fragment_uniform(2, [sun, lamp, 0.0, 0.0, sx, sy, close, if s.how.show == .LampCount { 1.0 } else { 0.0 }])
+    let sun_map = f.texture("shadow")
+    let maps = [
+        f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy")
+        gpu.Sampled { texture: sun_map, sampler: f.compare }, gpu.Sampled { texture: sun_map, sampler: f.sharp }
+        gpu.Sampled { texture: k.atlas, sampler: f.compare }, gpu.Sampled { texture: k.atlas, sampler: f.sharp }
+        gpu.Sampled { texture: k.lobes, sampler: f.smooth }, f.whole("half depth")
+    ]
+    let p = f.render(mut c, ["hdr"], "")
+    p.bind(x)
+    p.textures(maps)
+    p.buffers([k.lamps, k.near_bits, k.steps, k.cubes])
+    p.draw(3)
+    p.end()
+}

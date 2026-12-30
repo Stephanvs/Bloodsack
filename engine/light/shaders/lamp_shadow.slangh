@@ -1,0 +1,103 @@
+// The shadow maps of lamps: six squares for each lamp in one texture. `atlas.blood` places them.
+#ifndef LAMP_SHADOW_SLANGH
+#define LAMP_SHADOW_SLANGH
+#include "lamp_shape.slangh"
+
+static const float LAMP_NEAR = 0.02;
+
+// A block: where the lamp was when its map was drawn and its range, then the block's corner, the side of a
+// square and one over the side of the atlas, in texels.
+struct Cube { float4 at; float4 place; };
+
+// The square that a direction falls into, and where in it from -1 to 1. `major` is the distance ahead.
+uint cube_side(float3 d, out float2 p, out float major)
+{
+    float3 a = abs(d);
+    if (a.x >= a.y && a.x >= a.z) { major = a.x; p = d.x > 0 ? float2(-d.z, d.y) : float2(d.z, d.y); p /= major; return d.x > 0 ? 0 : 1; }
+    if (a.y >= a.z) { major = a.y; p = d.y > 0 ? float2(d.x, -d.z) : float2(d.x, d.z); p /= major; return d.y > 0 ? 2 : 3; }
+    major = a.z; p = d.z > 0 ? float2(d.x, d.y) : float2(-d.x, d.y); p /= major; return d.z > 0 ? 4 : 5;
+}
+
+float2 cube_place(Cube c, uint side, float2 p)
+{
+    // Blending four texels must not reach into the next square.
+    float2 q = clamp((p * float2(0.5, -0.5) + 0.5) * c.place.z, 0.5, c.place.z - 0.5);
+    return (c.place.xy + float2(side % 3, side / 3) * c.place.z + q) * c.place.w;
+}
+
+float map_depth(float range, float major) { return range / (range - LAMP_NEAR) * (1 - LAMP_NEAR / max(major, LAMP_NEAR)); }
+float map_major(float range, float depth) { return LAMP_NEAR / max(1 - depth * (range - LAMP_NEAR) / range, 1e-7); }
+
+// How much of the lamp a point sees, from 0 to 1. The first loop finds what stands in the way, the second
+// blurs its edge as wide as the lamp's size and the distances ask: Fernando, "Percentage-Closer Soft
+// Shadows", 2005. `flat_n` is the surface's own normal.
+float lamp_shadow(Cube c, Light l, Sampler2DShadow map, Sampler2D raw, float3 at, float3 flat_n, uint taps, float turn)
+{
+    float range = c.at.w;
+    float3 from_ = at - c.at.xyz;
+    float d = length(from_);
+    if (d >= range || d < LAMP_NEAR) return 1;
+    float3 toward = -from_ / d;
+    float texel = 2 / c.place.z;
+    // Step off the surface by about a texel, more where light grazes it.
+    float facing = saturate(dot(flat_n, toward));
+    from_ += flat_n * (d * texel * (0.75 + 1.5 * (1 - facing)) + 0.001);
+    float3 a, b;
+    bool square;
+    shape_reach(l, toward, a, b, square);
+    float size = max(length(a), length(b));
+    float3 ta, tb;
+    across_of(toward, ta, tb);
+    // A plane under the filter keeps a slanted surface from shading itself.
+    float3 plane = flat_n / max(dot(flat_n, toward), 0.12);
+    float wide = 0;
+    bool all_blocked = true;
+    if (size > 0) {
+        // Blockers lie between the point and a little in front of the lamp.
+        float sum = 0, count = 0;
+        const uint LOOKS = 12;
+        [loop] for (uint i = 0; i < LOOKS; i++) {
+            float2 k = square ? float2(frac((i + 0.5) / LOOKS), frac(i * 0.61803399 + turn)) * 2 - 1 : sunflower(i, LOOKS, turn);
+            // Where a ray from the point to the lamp's surface is, seen from the lamp's middle, halfway along.
+            [loop] for (uint half_way = 0; half_way < 2; half_way++) {
+                float t = half_way == 0 ? 0.3 : 0.7;
+                float3 q = lerp(from_, a * k.x + b * k.y, t);
+                float2 p;
+                float major;
+                uint side = cube_side(q, p, major);
+                float far = length(q);
+                float z = map_major(range, raw.SampleLevel(cube_place(c, side, p), 0).r) * (far / major);
+                // The surface itself is no blocker, however it slants: its plane says how far it is this way.
+                float down = dot(q, flat_n) / far;
+                float own = down < -0.001 ? dot(from_, flat_n) / down : 1e9;
+                if (z < own * 0.985 - 0.01) { sum += z; count += 1; }
+            }
+        }
+        if (count == 0) return 1;
+        all_blocked = count == LOOKS * 2;
+        float z = max(sum / count, 0.02);
+        wide = clamp((d - z) / (d * z), 0, 3);
+    }
+    // A lamp without a size is blurred over little more than a texel, which eight taps cover. Most places are all lit
+    // or all dark, and the outermost taps say so. A wide edge may hide something thin in its middle, so there only the
+    // dark can be told early.
+    if (size <= 0) taps = min(taps, 8);
+    uint enough = size > 0 ? 8 : 4;
+    float lit = 0;
+    [loop] for (uint n = 0; n < taps; n++) {
+        if (n == enough && all_blocked && (lit <= 0 || (size <= 0 && lit >= n))) return lit / n;
+        uint i = square ? n * 7 % taps : taps - 1 - n;
+        float2 k = square ? float2((i + 0.5) / taps, frac(i * 0.61803399 + turn)) * 2 - 1 : sunflower(i, taps, turn);
+        float2 r = sunflower(i, taps, turn);
+        // The edge of a lamp without a size is still blurred over the map's own texels.
+        float3 off = (a * k.x + b * k.y) * wide * d + (ta * r.x + tb * r.y) * d * texel * 1.25;
+        // Follow the surface's plane.
+        float3 q = from_ + off - toward * dot(off, plane);
+        float2 p;
+        float major;
+        uint side = cube_side(q, p, major);
+        lit += map.SampleCmpLevelZero(cube_place(c, side, p), map_depth(range, major * 0.998 - 0.002));
+    }
+    return lit / taps;
+}
+#endif

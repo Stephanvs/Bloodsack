@@ -1,0 +1,267 @@
+/// The scene as rays see it: a tree of triangles for each model, and a tree of all instances over them.
+///
+/// The tree of a model is built once: `learn.blood` does it, over several frames when the model is large. The tree of
+/// instances is built again in frames in which something moved. A model that bends is met in its rest pose, and what another package
+/// draws without a model is not met at all.
+namespace light
+
+/// Instances that rays can meet. A scene with more keeps the ones that look largest.
+pub const MOST_THINGS: u64 = 4096
+/// Nodes kept free at the start of the buffer for the tree of instances.
+const TOP_NODES: u64 = MOST_THINGS * 2
+/// Words of a triangle, an instance and a surface in `trace.slangh`.
+const TRI_WORDS: u64 = 12
+const THING_WORDS: u64 = 20
+const STUFF_WORDS: u64 = 8
+
+/// A model as rays know it.
+@derive(Copy)
+priv struct Shell { root: u32, middle: math.Vec3, half: math.Vec3, solid: bool }
+
+/// The trees and what they hold, on both sides.
+pub struct Things {
+    priv shells: Vec<Shell> = []
+    /// Nodes, triangles and surfaces that the GPU does not have yet. What it has is not kept here. The nodes stand behind
+    /// the first `TOP_NODES`.
+    priv node_words: Vec<u32> = []
+    priv tri_words: Vec<u32> = []
+    priv stuff_words: Vec<f32> = []
+    priv top: Vec<u32> = []
+    priv thing_words: Vec<u32> = []
+    /// Words of nodes, triangles and surfaces that the GPU has.
+    priv sent: [u64; 3] = [0; 3]
+    /// Words that will be there when the models that wait are done. One large buffer now costs less than several later.
+    priv ahead: [u64; 2] = [0; 2]
+    /// Whether there are triangles, nodes or surfaces that the GPU does not have.
+    priv grown: bool = false
+    /// Whether the models or the instances changed since they were last sent.
+    priv new_models: bool = false
+    priv new_things: bool = false
+    /// Instances in the tree.
+    pub count: u64 = 0
+    /// Where the camera was when some had to be left out.
+    priv chosen_at: Option<math.Vec3> = .None
+}
+
+/// Metres that the camera may go before the nearest things are chosen anew.
+const WALK: f32 = 4.0
+
+/// Whether the camera has left the place for which `Things.place` chose the largest of too many things.
+fn Things.left_behind(t: Things, eye: math.Vec3) -> bool { if t.chosen_at is .Some(at) { at.distance_sq(eye) > WALK * WALK } else { false } }
+
+/// A scene with nothing in it.
+pub fn Things.new() -> Things { Things {} }
+
+/// Triangles that rays can meet, each model counted once.
+pub fn Things.triangles(t: Things) -> u64 { (t.sent[1] + t.tri_words.len()) / TRI_WORDS }
+
+/// Adds a model by its triangles and gives its number. Their `material` is what `add_surface` gave. A model
+/// without triangles is met by no ray.
+pub fn Things.add(mut t: Things, tris: Vec<Tri>) -> u64 {
+    t.shells.push(t.add_tree(tris))
+    t.grown = true
+    t.new_models = true
+    t.shells.len() - 1
+}
+
+/// Adds a surface and gives its number: its linear colour, whether it is bare metal from 0 to 1, its
+/// roughness, and the light it gives off in nits.
+pub fn Things.add_surface(mut t: Things, color: math.Vec3, metal: f32 = 0.0, roughness: f32 = 1.0, glow: math.Vec3 = math.Vec3.ZERO) -> u32 {
+    for v in [color.x, color.y, color.z, coat_of(roughness) * (1.0 - metal), glow.x, glow.y, glow.z, 1.0] { t.stuff_words.push(v) }
+    t.grown = true
+    ((t.sent[2] + t.stuff_words.len()) / STUFF_WORDS - 1).to_u32()
+}
+
+/// The share of even light that the coat of a non-metal sends back, whatever its colour: the mean over all
+/// angles of the energy table in `tools/reference`, which gives 0.086, 0.045 and 0.021 at the roughnesses 0, 0.53
+/// and 1. A wall that sends back one hundredth too much makes a white room four hundredths too bright.
+fn coat_of(roughness: f32) -> f32 {
+    let r = std.num.clamp(roughness, 0.0, 1.0)
+    0.086 - 0.086 * r + 0.021 * r * r
+}
+
+/// Adds the tree of one model behind the others.
+fn Things.add_tree(mut t: Things, tris: Vec<Tri>) -> Shell {
+    let boxes = [x.box() for x in tris]
+    let all = Box3 {}
+    for b in boxes { all = all.join(b) }
+    if tris.is_empty() { return Shell { root: 0, middle: math.Vec3.ZERO, half: math.Vec3.ZERO, solid: false } }
+    let tree = Tree.over(boxes, 4)
+    let first_node = (TOP_NODES + (t.sent[0] + t.node_words.len()) / NODE_WORDS).to_u32()
+    let first_tri = ((t.sent[1] + t.tri_words.len()) / TRI_WORDS).to_u32()
+    for i in 0..tree.words.len() {
+        let x = tree.words[i]
+        if i % NODE_WORDS >= 12 && i % NODE_WORDS < 14 && x != NOBODY { x += if x & LEAF != 0 { first_tri } else { first_node } }
+        t.node_words.push(x)
+    }
+    for id in tree.order {
+        let x = tris[id.to_u64()]
+        for v in [x.at.x, x.at.y, x.at.z] { t.tri_words.push(v.to_bits()) }
+        t.tri_words.push(x.material)
+        for v in [x.a.x, x.a.y, x.a.z, 0.0, x.b.x, x.b.y, x.b.z, 0.0] { t.tri_words.push(v.to_bits()) }
+    }
+    Shell { root: first_node, middle: all.low.add(all.high).scale(0.5), half: all.high.sub(all.low).scale(0.5), solid: true }
+}
+
+/// Makes a model of runs that have trees of their own: a tree over their boxes, whose leaves are their roots.
+fn Things.crown(mut t: Things, tops: Vec<Box3>, roots: Vec<u32>) {
+    t.new_models = true
+    if tops.is_empty() {
+        t.shells.push(Shell { root: 0, middle: math.Vec3.ZERO, half: math.Vec3.ZERO, solid: false })
+        return
+    }
+    let all = Box3 {}
+    for b in tops { all = all.join(b) }
+    let root = roots[0]
+    if roots.len() > 1 {
+        let tree = Tree.over(tops, 1)
+        root = (TOP_NODES + (t.sent[0] + t.node_words.len()) / NODE_WORDS).to_u32()
+        for i in 0..tree.words.len() {
+            let x = tree.words[i]
+            if i % NODE_WORDS >= 12 && i % NODE_WORDS < 14 && x != NOBODY { x = if x & LEAF != 0 { roots[tree.order[(x & 0x0FFF_FFFF).to_u64()].to_u64()] } else { x + root } }
+            t.node_words.push(x)
+        }
+        t.grown = true
+    }
+    t.shells.push(Shell { root, middle: all.low.add(all.high).scale(0.5), half: all.high.sub(all.low).scale(0.5), solid: true })
+}
+
+/// One model in the scene.
+@derive(Copy)
+pub struct Placed {
+    pub model: u64
+    /// The top three rows of the matrix from the model to the world. It turns, moves and scales evenly.
+    pub rows: [f32; 12]
+    /// Multiplies the colour of its surfaces.
+    pub tint: [f32; 4] = [1.0; 4]
+}
+
+/// Puts this frame's instances of the renderer into a tree.
+fn Things.place(mut t: Things, w: render.World, eye: math.Vec3) {
+    let which: Vec<(f32, u32)> = []
+    for i in 0..w.balls.len() {
+        let model = w.words[i * render.INSTANCE_WORDS + 28].to_u64()
+        if model >= t.shells.len() || !t.shells[model].solid || w.balls[i].w <= 0.0 { continue }
+        // Something at no place would be met by every ray.
+        if !(w.balls[i].truncate().length_sq() < 1e30 && w.balls[i].w < 1e15) { continue }
+        which.push((w.balls[i].w / std.num.max(w.balls[i].truncate().distance(eye), 0.1), i.to_u32()))
+    }
+    t.chosen_at = if which.len() > MOST_THINGS { .Some(eye) } else { .None }
+    if which.len() > MOST_THINGS {
+        which.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+        which.truncate(MOST_THINGS)
+    }
+    let placed: Vec<Placed> = Vec.with_capacity(which.len())
+    for x in which {
+        let at = x.1.to_u64() * render.INSTANCE_WORDS
+        let p = Placed { model: w.words[at + 28].to_u64(), rows: [0.0; 12] }
+        for k in 0..12u64 { p.rows[k] = std.f32.from_bits(w.words[at + k]) }
+        for k in 0..4u64 { p.tint[k] = std.f32.from_bits(w.words[at + 36 + k]) }
+        placed.push(p)
+    }
+    t.put(placed)
+}
+
+/// Puts models into the scene, in the place of those that were there. At most `MOST_THINGS` of them count.
+pub fn Things.put(mut t: Things, placed: Vec<Placed>) {
+    t.thing_words.clear()
+    let kept = [p for p in placed if p.model < t.shells.len() && t.shells[p.model].solid && math.Vec3.new(p.rows[3], p.rows[7], p.rows[11]).length_sq() < 1e30]
+    if kept.len() > MOST_THINGS { kept.truncate(MOST_THINGS) }
+    let boxes: Vec<Box3> = Vec.with_capacity(kept.len())
+    for p in kept {
+        let (m, s) = (p.rows, t.shells[p.model])
+        let middle = math.Vec3.new(row_of(m, 0, s.middle) + m[3], row_of(m, 1, s.middle) + m[7], row_of(m, 2, s.middle) + m[11])
+        let half = math.Vec3.new(wide_of(m, 0, s.half), wide_of(m, 1, s.half), wide_of(m, 2, s.half))
+        boxes.push(Box3 { low: middle.sub(half), high: middle.add(half) })
+    }
+    let tree = Tree.over(boxes, 1)
+    t.count = kept.len()
+    for id in tree.order {
+        let p = kept[id.to_u64()]
+        let m = p.rows
+        // The matrix turns and scales evenly, so its inverse is its transpose over the square of the scale.
+        let s2 = std.num.max(m[0] * m[0] + m[4] * m[4] + m[8] * m[8], 1e-20)
+        for c in 0..3u64 {
+            let (x, y, z) = (m[c] / s2, m[c + 4] / s2, m[c + 8] / s2)
+            for v in [x, y, z, -(x * m[3] + y * m[7] + z * m[11])] { t.thing_words.push(v.to_bits()) }
+        }
+        for v in p.tint { t.thing_words.push(v.to_bits()) }
+        t.thing_words.push(t.shells[p.model].root)
+        for _ in 0..3 { t.thing_words.push(0) }
+    }
+    t.top = tree.words.clone()
+    t.new_things = true
+}
+
+@inline
+priv fn row_of(m: [f32; 12], r: u64, v: math.Vec3) -> f32 { m[r * 4] * v.x + m[r * 4 + 1] * v.y + m[r * 4 + 2] * v.z }
+@inline
+priv fn wide_of(m: [f32; 12], r: u64, v: math.Vec3) -> f32 { m[r * 4].abs() * v.x + m[r * 4 + 1].abs() * v.y + m[r * 4 + 2].abs() * v.z }
+
+/// The four buffers that a shader with `trace.slangh` reads, in the order `nodes`, `tris`, `things`, `stuff`.
+@derive(Copy)
+pub struct Room {
+    pub nodes: gpu.Buffer
+    pub tris: gpu.Buffer
+    pub things: gpu.Buffer
+    pub stuff: gpu.Buffer
+}
+
+pub fn Room.open(mut g: gpu.Gpu) -> Room needs { gpu.Driver } fails { gpu.Error } {
+    let r = Room { nodes: g.buffer((TOP_NODES * NODE_WORDS * 4 + 65536).to_u32(), READ)?, tris: g.buffer(1 << 16, READ)?, things: g.buffer((MOST_THINGS * THING_WORDS * 4).to_u32(), READ)?, stuff: g.buffer(4096, READ)? }
+    g.name_buffer(r.nodes, "light nodes")
+    g.name_buffer(r.tris, "light triangles")
+    g.name_buffer(r.things, "light things")
+    g.name_buffer(r.stuff, "light surfaces")
+    r
+}
+
+/// A larger buffer with what the old one held, when `need` bytes do not fit.
+priv fn wider(mut g: gpu.Gpu, mut c: gpu.Commands, b: gpu.Buffer, used: u64, need: u64, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    if need <= b.bytes.to_u64() { return b }
+    if need > 0x7000_0000 { fail gpu.Error { what: "make room for $name", why: "$need bytes are too many for one buffer" } }
+    let larger = g.buffer((need + need / 2).to_u32() / 16 * 16 + 16, READ)?
+    g.name_buffer(larger, name)
+    if used > 0 { c.copy_buffer(b, larger, used.to_u32()) }
+    g.release_buffer(b)
+    larger
+}
+
+/// Bytes of upload memory that the next `send` needs.
+pub fn Things.waiting(t: Things) -> u64 {
+    let new = if t.grown { t.node_words.len() + t.tri_words.len() + t.stuff_words.len() } else { 0 }
+    // A larger buffer needs the instances again.
+    let moved = if t.new_things || t.grown { t.top.len() + t.thing_words.len() } else { 0 }
+    if new + moved == 0 { 0 } else { (new + moved) * 4 + 8192 }
+}
+
+/// Sends what changed since the last time through `staging`, which has room for `Things.waiting` bytes.
+pub fn Things.send(mut t: Things, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut r: Room) needs { gpu.Driver } fails { gpu.Error } {
+    if !t.grown && !t.new_models && !t.new_things { return }
+    let head = TOP_NODES * NODE_WORDS
+    let sent = t.sent
+    if t.grown {
+        let all: [u64; 3] = [sent[0] + t.node_words.len(), sent[1] + t.tri_words.len(), sent[2] + t.stuff_words.len()]
+        // Before the first nodes there is nothing to copy. The instances at the start go in again.
+        let nodes = wider(mut g, mut c, r.nodes, if sent[0] == 0 { 0 } else { (head + sent[0]) * 4 }, (head + std.num.max(all[0], t.ahead[0])) * 4, "light nodes")?
+        if nodes != r.nodes { t.new_things = true }
+        r.nodes = nodes
+        r.tris = wider(mut g, mut c, r.tris, sent[1] * 4, std.num.max(all[1], t.ahead[1]) * 4, "light triangles")?
+        r.stuff = wider(mut g, mut c, r.stuff, sent[2] * 4, all[2] * 4, "light surfaces")?
+        staging.u32s(g, r.nodes, ((head + sent[0]) * 4).to_u32(), t.node_words)
+        staging.u32s(g, r.tris, (sent[1] * 4).to_u32(), t.tri_words)
+        staging.f32s(g, r.stuff, (sent[2] * 4).to_u32(), t.stuff_words)
+        t.sent = all
+        t.node_words.clear()
+        t.tri_words.clear()
+        t.stuff_words.clear()
+    }
+    if t.new_things {
+        staging.u32s(g, r.nodes, 0, t.top)
+        staging.u32s(g, r.things, 0, t.thing_words)
+    }
+    staging.flush(g, mut c)
+    t.grown = false
+    t.new_models = false
+    t.new_things = false
+}
