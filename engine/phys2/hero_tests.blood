@@ -1,0 +1,445 @@
+/// The laws of a hero, for every shape, slope, speed and gravity. Two readers broke each of them once.
+///
+/// 1. In the air the walk adds nothing upwards. So nobody rises higher than their jump.
+/// 2. Whoever jumps lands.
+/// 3. Nobody is inside of anything solid, and nobody gets below the floor.
+/// 4. `grounded` agrees with the shape of the ground, which the test knows by itself.
+namespace phys2
+
+/// A game: a space, a hero, and keys that give a speed to the side. Gravity is the game's.
+struct Play {
+    s: Space
+    m: Mover
+    pos: math.Vec2
+    g: f32
+    /// Steps since the hero was on the ground.
+    air: u64 = 0
+}
+
+const HEROES: u64 = 5
+priv fn body_of(which: u64) -> Shape { if which == 4 { Shape.capsule(height: 0.5, radius: 0.1) } else { hero(which) } }
+priv fn foot(which: u64) -> f32 { body_of(which).bounds(Pose {}).min.y * -1.0 }
+
+priv fn play(which: u64, pos: math.Vec2, g: f32) -> Play { Play { s: Space { gravity: v2(0.0, -g) }, m: Mover.of(body_of(which)), pos, g } }
+
+/// A box from one corner to the other.
+priv fn block(mut s: Space, x0: f32, y0: f32, x1: f32, y1: f32, one_way: bool = false) -> BodyId {
+    s.put(Body.fixed(), Collider { shape: Shape.rect(x1 - x0, y1 - y0), one_way }, at(0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+}
+
+/// One step with a speed to the side, and a jump when it is above 0. The first law holds in every one.
+priv fn tick(mut p: Play, speed: f32, jump: f32 = 0.0) needs { std.test.Asserts } {
+    p.m.velocity.x = speed
+    if jump > 0.0 { p.m.velocity.y = jump } else if !p.m.grounded { p.m.velocity.y -= p.g * DT }
+    p.s.step(DT)
+    let (was, up, stood) = (p.pos, fmax(p.m.velocity.y, 0.0), p.m.grounded)
+    p.pos = p.s.walk(mut p.m, p.pos, DT)
+    if p.m.grounded {
+        assert p.m.velocity.y == 0.0
+        p.air = 0
+        return
+    }
+    p.air += 1
+    assert p.m.velocity.y <= up + 0.001
+    // The ground may have carried it a little in the step in which it left it.
+    if !stood { assert p.pos.y - was.y <= up * DT + 0.006 }
+}
+
+/// How deep the hero is in something that is solid from all sides.
+priv fn sunk(p: Play) -> f32 {
+    let deep: f32 = 0.0
+    for k in in_bounds(p.s, p.m.shape.bounds(Pose { pos: p.pos })) {
+        let c = p.s.colliders[k.to_u64()]
+        if c.one_way || c.sensor || (p.m.stand_in is .Some(id) && find_row(p.s, id) == c.body) { continue }
+        let (_, gap) = apart(p.s.shapes[k.to_u64()], p.s.bodies[c.body.to_u64()].pose, p.m.shape, Pose { pos: p.pos }, 0.005)
+        deep = fmax(deep, -gap)
+    }
+    deep
+}
+
+/// Ground as a line of points from left to right: flats, hills that the hero can walk, slopes that are too steep,
+/// stairs up and down, and cliffs. After a steep piece mostly comes a flat one. Without it there may be a notch.
+priv fn country(mut rng: sack.Rng) -> Vec<math.Vec2> {
+    let line: Vec<math.Vec2> = [v2(-40.0, 0.0), v2(-3.0, 0.0), v2(3.0, 0.0)]
+    while line[line.len() - 1].x < 25.0 {
+        let l = line[line.len() - 1]
+        let sign: f32 = if rng.below(2) == 0 { 1.0 } else { -1.0 }
+        let kind = rng.below(6)
+        let steep = true
+        match kind {
+            0 => {
+                let a = sign * rng.range(0.1, 0.82)
+                let far = rng.range(0.6, 4.0)
+                line.push(l.add(v2(far * std.f32.cos(a), far * std.f32.sin(a))))
+                steep = rng.below(2) == 0
+            }
+            1 => {
+                let a = sign * rng.range(0.95, 1.5)
+                let far = rng.range(0.5, 4.0)
+                line.push(l.add(v2(far * std.f32.cos(a), far * std.f32.sin(a))))
+            }
+            2 => line.push(l.add(v2(0.0, sign * rng.range(0.5, 2.0))))
+            _ => {
+                let (high, deep) = (sign * rng.range(0.05, 0.28), rng.range(0.5, 1.2))
+                for _ in 0..2 + rng.below(5) {
+                    let e = line[line.len() - 1]
+                    line.push(e.add(v2(0.0, high)))
+                    line.push(e.add(v2(deep, high)))
+                }
+                steep = false
+            }
+        }
+        // A way up needs a top, and a cliff a foot, or there would be a wall without any thickness.
+        if steep && (sign > 0.0 || kind == 2 || rng.below(4) > 0) { line.push(line[line.len() - 1].add(v2(rng.range(1.2, 4.0), 0.0))) }
+    }
+    line.push(line[line.len() - 1].add(v2(40.0, 0.0)))
+    line
+}
+
+/// The height of the ground at `x`, and its slope there in radians.
+priv fn ground_at(line: [math.Vec2], x: f32) -> (f32, f32) {
+    for i in 1..line.len() {
+        let (a, b) = (line[i - 1], line[i])
+        if x >= a.x && x < b.x { return (a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x), std.f32.atan2(b.y - a.y, b.x - a.x)) }
+    }
+    (0.0, 0.0)
+}
+
+@timeout(ms: 60000)
+test "through any country a hero keeps the four laws" (seed: u64) {
+    let rng = sack.Rng.seeded(seed)
+    for round in 0..15u64 {
+        let g = rng.range(8.0, 40.0)
+        let which = round % HEROES
+        let p = play(which, v2(0.0, foot(which) + 0.01), g)
+        let line = country(mut rng)
+        let floor = p.s.add(Body.fixed(), at(0.0, 0.0))
+        if rng.below(2) == 0 { p.s.add_chain(floor, line, false, Collider.of(Shape.circle(0.0))) } else {
+            for i in 1..line.len() {
+                let (a, b) = (line[i - 1], line[i])
+                if b.x - a.x < 0.0001 { continue }
+                if Shape.polygon([v2(a.x, -60.0), v2(b.x, -60.0), b, a]) is .Some(shape) { let _ = p.s.attach(floor, Collider.of(shape)) }
+            }
+        }
+        assert p.s.problems().is_empty()
+        let top = rng.range(1.0, 9.0)
+        let speed: f32 = 0.0
+        // The longest that a jump of 9 lasts from the highest place to the lowest, down a slope of 0.95 at worst.
+        let long = (1.6 * 60.0 * (9.0 + std.f32.sqrt(81.0 + 2.0 * g * 30.0)) / g).to_u64() + 10
+        for step in 0..700 {
+            if step % 40 == 0 { speed = rng.range(-0.3, 1.0) * top }
+            let jumps = p.m.grounded && rng.below(40) == 0
+            let stood = p.m.grounded
+            tick(mut p, speed, if jumps { rng.range(2.0, 9.0) } else { 0.0 })
+            assert sunk(p) < 0.0055 && p.air < long
+            let (high, slope) = ground_at(line, p.pos.x)
+            assert p.pos.y > high
+            // It follows the ground down as far as it says, when that is ground to walk on.
+            let below = p.pos.y - foot(which) - high
+            if stood && !jumps && fabs(slope) < 0.85 && below < p.m.follow_down - 0.01 { assert p.m.grounded }
+            // What it stands on is close, and nothing holds it in the air. A foot that rolls over a stair is on its
+            // way to the next one for a moment.
+            if p.m.grounded && !(fabs(slope) < 0.88 && below < p.m.follow_down + 0.01) { assert p.s.cast(p.m.shape, Pose { pos: p.pos }, p.pos.sub(v2(0.0, 0.02)), Filter { except: p.m.stand_in }).is_some() }
+        }
+    }
+}
+
+test "a jump at a slope that is too steep gets no higher than a jump" {
+    for which in 0..HEROES { for angle in [0.95f32, 1.1, 1.3, 1.45, 1.55] { for speed in [3.0f32, 6.0, 9.0] { for g in [10.0f32, 28.0] {
+        let p = play(which, v2(-1.0, foot(which) + 0.01), g)
+        let ground = p.s.add(Body.fixed(), at(0.0, 0.0))
+        p.s.add_chain(ground, [v2(-10.0, 0.0), v2(0.0, 0.0), v2(200.0 * std.f32.cos(angle), 200.0 * std.f32.sin(angle))], false, Collider.of(Shape.circle(0.0)))
+        for _ in 0..60 { tick(mut p, speed) }
+        assert p.m.grounded
+        for k in 0..200 {
+            tick(mut p, speed, if k == 0 { 5.0 } else { 0.0 })
+            // Where the foot of a hero stands when it touches the slope is a little above the floor.
+            assert p.pos.y - foot(which) < 12.5 / g + 0.1
+        }
+        assert p.m.grounded
+    } } } }
+}
+
+test "a jump uphill lands, and is no longer than one on the flat" {
+    for which in 0..HEROES { for g in [10.0f32, 28.0] { for angle in [0.3f32, 0.5, 0.7853982, 0.85] { for speed in [3.0f32, 6.0, 9.0] { for jump in [2.0f32, 4.0, 6.0, 8.0, 11.0] {
+        let p = play(which, v2(0.0, 2.0), g)
+        let _ = p.s.put(Body.fixed(), Collider.of(Shape.rect(400.0, 2.0)), Pose.at(math.Vec2.ZERO, angle))
+        for _ in 0..60 { tick(mut p, 0.0) }
+        for _ in 0..10 { tick(mut p, speed) }
+        let from = p.pos.y
+        tick(mut p, speed, jump)
+        let steps: u64 = 1
+        while !p.m.grounded {
+            tick(mut p, speed)
+            steps += 1
+            assert steps.to_f32() < 120.0 * jump / g + 4.0
+        }
+        assert p.pos.y - from < 0.5 * jump * jump / g + speed * DT * steps.to_f32()
+    } } } } }
+}
+
+test "stairs up and down keep the hero on the ground, at any speed" {
+    for which in 0..HEROES { for g in [10.0f32, 28.0] { for high in [0.1f32, 0.2, 0.28] { for speed in [0.1f32, 0.3, 1.0, 3.0, 6.0] { for way in [1.0f32, -1.0] {
+        let p = play(which, v2(if way > 0.0 { 0.0 } else { 5.0 }, foot(which) + 0.01 + (if way > 0.0 { 0.0 } else { 4.0 * high })), g)
+        let _ = block(mut p.s, -5.0, -1.0, 1.0, 0.0)
+        for k in 0..4 { let _ = block(mut p.s, 1.0 + k.to_f32(), -1.0, if k == 3 { 15.0 } else { 2.0 + k.to_f32() }, (k + 1).to_f32() * high) }
+        for _ in 0..10 { tick(mut p, 0.0) }
+        let steps: u64 = 0
+        while if way > 0.0 { p.pos.x < 5.0 } else { p.pos.x > 0.0 } {
+            tick(mut p, way * speed)
+            steps += 1
+            assert p.m.grounded && sunk(p) < 0.0055 && steps.to_f32() < 330.0 / speed + 10.0
+        }
+        assert near(p.pos.y - foot(which), if way > 0.0 { 4.0 * high } else { 0.0 }, 0.0065)
+    } } } } }
+}
+
+test "the top of a hill is no place to take off" {
+    for which in 0..HEROES { for angle in [0.4f32, 0.6, 0.7853982, 0.85] { for speed in [0.5f32, 2.0, 3.0, 6.0, 9.0] { for boxes in [false, true] { for phase in 0..4u64 {
+        let low = v2(-4.0 * std.f32.cos(angle), -4.0 * std.f32.sin(angle))
+        let p = play(which, v2(low.x - 1.0 + phase.to_f32() * 0.0147, low.y + foot(which) + 0.01), 20.0)
+        if boxes {
+            let _ = block(mut p.s, -20.0, low.y - 1.0, low.x, low.y)
+            let turned = Pose.at(math.Vec2.ZERO, angle)
+            let _ = p.s.put(Body.fixed(), Collider.of(Shape.rect(4.0, 0.5)), Pose { pos: low.scale(0.5).add(turned.to_world(v2(0.0, -0.25))), rotation: turned.rotation })
+            let _ = block(mut p.s, 0.0, -0.3, 20.0, 0.0)
+        } else {
+            let ground = p.s.add(Body.fixed(), at(0.0, 0.0))
+            p.s.add_chain(ground, [v2(-20.0, low.y), low, v2(0.0, 0.0), v2(20.0, 0.0)], false, Collider.of(Shape.circle(0.0)))
+        }
+        for _ in 0..5 { tick(mut p, 0.0) }
+        while p.pos.x < 1.0 {
+            tick(mut p, speed)
+            assert p.m.grounded && p.pos.y - foot(which) < 0.01
+        }
+    } } } } }
+}
+
+test "a hero that does not follow the ground down still gets up the stairs" {
+    for which in 0..HEROES { for g in [10.0f32, 28.0] { for high in [0.1f32, 0.2, 0.28] { for speed in [0.3f32, 1.0, 3.0, 6.0] {
+        let p = play(which, v2(0.0, foot(which) + 0.01), g)
+        p.m.follow_down = 0.0
+        let _ = block(mut p.s, -5.0, -1.0, 1.0, 0.0)
+        for k in 0..4 { let _ = block(mut p.s, 1.0 + k.to_f32(), -1.0, if k == 3 { 15.0 } else { 2.0 + k.to_f32() }, (k + 1).to_f32() * high) }
+        for _ in 0..10 { tick(mut p, 0.0) }
+        for _ in 0..(330.0 / speed).to_u64() + 10 {
+            tick(mut p, speed)
+            // A fast foot shoots a little past a corner that it does not follow.
+            assert p.m.grounded || speed > 3.0 && p.air <= 4
+        }
+        assert near(p.pos.y - foot(which), 4.0 * high, 0.0065)
+    } } } }
+}
+
+test "who falls into a notch too narrow for them stands in it, and can jump out" {
+    for which in 0..HEROES { for lines in [true, false] { for wall in [false, true] {
+        let p = play(which, v2(0.02, 1.5), 20.0)
+        // Two sides of 1.2 radians that meet at a point, or one of them and an upright wall.
+        let (left, right_) = (v2(-1.0, 2.57), if wall { v2(0.0, 2.0) } else { v2(1.0, 2.57) })
+        let ground = p.s.add(Body.fixed(), at(0.0, 0.0))
+        if lines { p.s.add_chain(ground, [v2(-9.0, 2.57), left, v2(0.0, 0.0), right_, v2(9.0, right_.y)], false, Collider.of(Shape.circle(0.0))) } else {
+            for (a, b) in [(v2(0.0, 0.0), left), (right_, v2(0.0, 0.0))] { if Shape.polygon([v2(b.x - 0.001, -9.0), v2(a.x + 0.001, -9.0), v2(a.x + 0.001, a.y), v2(b.x - 0.001, b.y)]) is .Some(shape) { let _ = p.s.attach(ground, Collider.of(shape)) } }
+        }
+        p.pos = v2(if wall { -0.45 } else { 0.0 }, 4.0)
+        for _ in 0..120 { tick(mut p, 0.0) }
+        for _ in 0..60 {
+            tick(mut p, 0.0)
+            assert p.m.grounded
+        }
+        let low = p.pos.y
+        for k in 0..12 { tick(mut p, 0.0, if k == 0 { 8.0 } else { 0.0 }) }
+        assert p.pos.y > low + 0.8
+    } } }
+}
+
+test "a box that begins a hair inside of the floor is held by it, and gets out of it" {
+    let s = Space.new()
+    let floor = block(mut s, -5.0, -1.0, 5.0, 0.0)
+    let box = Shape.rect(0.7, 1.2)
+    for deep in [0.0002f32, 0.002, 0.02] {
+        let from = Pose.at(v2(0.0, 0.6 - deep))
+        let into = s.cast(box, from, v2(0.0, 0.1))
+        assert into is .Some(h) && h.fraction == 0.0 && h.body == floor && h.normal.y > 0.999
+        assert s.cast(box, from, v2(0.0, 2.0)).is_none() && s.cast(box, from, v2(1.0, 0.6)).is_none()
+    }
+}
+
+test "the tip between a steep slope and a sheer drop stops what falls on it" {
+    let s = Space.new()
+    let ground = s.add(Body.fixed(), at(0.0, 0.0))
+    s.add_chain(ground, [v2(-5.0, 0.0), v2(0.0, 0.0), v2(0.18, 2.0), v2(0.18, -1.0), v2(5.0, -1.0)], false, Collider.of(Shape.circle(0.0)))
+    for x in [0.1f32, 0.18, 0.25, 0.5] {
+        // A ball of 0.4 that comes straight down, and the tip `x - 0.18` to the side of its middle.
+        let hit = s.cast(Shape.circle(0.4), at(x, 4.0), v2(x, -0.5))
+        let off = x - 0.18
+        assert hit is .Some(h) && near(4.0 - h.distance, 2.0 + std.f32.sqrt(0.405 * 0.405 - off * off), 0.004)
+    }
+}
+
+test "a hero crosses every valley between two hills that it can walk, and loses no speed in it" {
+    for which in 0..HEROES { for down in [0.2f32, 0.6, 0.7853982, 0.84] { for climb_ in [0.2f32, 0.6, 0.7853982, 0.84] { for speed in [0.5f32, 3.0, 9.0] {
+        let p = play(which, v2(-5.5 * std.f32.cos(down), 5.5 * std.f32.sin(down) + foot(which) + 0.5), 20.0)
+        let ground = p.s.add(Body.fixed(), at(0.0, 0.0))
+        p.s.add_chain(ground, [v2(-9.0 * std.f32.cos(down), 9.0 * std.f32.sin(down)), v2(0.0, 0.0), v2(9.0 * std.f32.cos(climb_), 9.0 * std.f32.sin(climb_))], false, Collider.of(Shape.circle(0.0)))
+        for _ in 0..60 { tick(mut p, 0.0) }
+        assert p.m.grounded
+        // Five units down and as much up again, but for what the round foot cuts off in the corner.
+        for _ in 0..(10.5 / speed * 60.0).to_u64() + 3 {
+            tick(mut p, speed)
+            assert p.m.grounded && sunk(p) < 0.0055
+        }
+        assert p.pos.x > 4.6 * std.f32.cos(climb_)
+    } } } }
+}
+
+test "a ramp that ends in the air throws nobody up" {
+    for which in 0..HEROES { for speed in [2.0f32, 6.0, 12.0] {
+        let p = play(which, v2(-4.0, -2.0), 10.0)
+        let turned = Pose.at(math.Vec2.ZERO, 0.6)
+        let _ = p.s.put(Body.fixed(), Collider.of(Shape.rect(12.0, 0.4)), Pose { pos: turned.to_world(v2(-6.0, -0.2)), rotation: turned.rotation })
+        for _ in 0..60 { tick(mut p, 0.0) }
+        for _ in 0..600 {
+            tick(mut p, speed)
+            assert p.pos.y < foot(which) + 0.12
+        }
+        assert p.pos.y < -20.0
+    } }
+}
+
+test "one short press of drop gets the hero through a platform" {
+    for which in 0..HEROES { for g in [10.0f32, 20.0, 40.0] { for press in 1..5u64 { for lift in [-1.0f32, 0.0, 1.0] {
+        let p = play(which, v2(0.0, foot(which) + 0.05), g)
+        let plank = p.s.put(Body.kinematic(v2(0.0, lift)), Collider { shape: Shape.rect(6.0, 0.2), one_way: true }, at(0.0, -0.1))
+        for _ in 0..30 { tick(mut p, 0.0) }
+        assert p.m.stands_on == Option.Some(plank)
+        p.m.drop = true
+        for _ in 0..press { tick(mut p, 0.0) }
+        p.m.drop = false
+        for _ in 0..90 {
+            tick(mut p, 0.0)
+            assert !p.m.grounded
+        }
+        // On solid ground it does nothing.
+        let q = play(which, v2(0.0, foot(which) + 0.05), g)
+        let _ = block(mut q.s, -3.0, -1.0, 3.0, 0.0)
+        for _ in 0..30 { tick(mut q, 0.0) }
+        q.m.drop = true
+        for _ in 0..press {
+            tick(mut q, 0.0)
+            assert q.m.grounded
+        }
+    } } } }
+}
+
+test "drop held on solid ground changes nothing, on any slope and on a corner" {
+    for which in 0..HEROES { for angle in [0.0f32, 0.3, 0.6, 0.7853982, 0.85] { for speed in [-3.0f32, 0.0, 3.0] {
+        let ends: Vec<math.Vec2> = []
+        for drop in [false, true] {
+            let p = play(which, v2(0.0, 3.0), 20.0)
+            let _ = p.s.put(Body.fixed(), Collider.of(Shape.rect(400.0, 2.0)), Pose.at(math.Vec2.ZERO, angle))
+            for _ in 0..60 { tick(mut p, 0.0) }
+            p.m.drop = drop
+            for _ in 0..60 { tick(mut p, speed) }
+            assert p.m.grounded
+            ends.push(p.pos)
+        }
+        assert norm(ends[0].sub(ends[1])) < 0.001
+    } } }
+    // With the middle of the foot beyond the corner of a block, as far as it still stands.
+    for which in 0..HEROES { for over in [0.02f32, 0.05] {
+        let p = play(which, v2(over, foot(which) + 0.05), 20.0)
+        let _ = block(mut p.s, -4.0, -1.0, 0.0, 0.0)
+        for _ in 0..30 { tick(mut p, 0.0) }
+        let there = p.pos
+        p.m.drop = true
+        for _ in 0..60 { tick(mut p, 0.0) }
+        assert p.m.grounded && norm(p.pos.sub(there)) < 0.001
+    } }
+}
+
+test "a hero who is put exactly on the floor, or a hair into it, walks at once" {
+    for which in 0..HEROES { for lines in [false, true] { for deep in [-0.001f32, 0.0, 0.0001, 0.0005, 0.0009, 0.002] {
+        let p = play(which, v2(0.0, foot(which) - deep), 20.0)
+        let floor = p.s.add(Body.fixed(), at(0.0, 0.0))
+        // A floor, and a wall that is exactly as far away as the hero is wide.
+        if lines { p.s.add_chain(floor, [v2(-9.0, 0.0), v2(9.0, 0.0)], false, Collider.of(Shape.circle(0.0))) } else { let _ = p.s.attach(floor, Collider.of(rect_at(v2(9.0, 0.5), v2(0.0, -0.5), 0.0))) }
+        tick(mut p, 0.0)
+        for _ in 0..60 {
+            tick(mut p, 6.0)
+            assert p.m.grounded
+        }
+        assert near(p.pos.x, 6.0, 0.01)
+        let q = play(which, v2(0.0, 5.0), 20.0)
+        let wide = body_of(which).bounds(Pose {}).max.x
+        let wall = q.s.add(Body.fixed(), at(0.0, 0.0))
+        if lines { q.s.add_chain(wall, [v2(wide - deep, -40.0), v2(wide - deep, 40.0)], false, Collider.of(Shape.circle(0.0))) } else { let _ = q.s.attach(wall, Collider.of(rect_at(v2(1.0, 40.0), v2(1.0 + wide - deep, 0.0), 0.0))) }
+        for _ in 0..60 { tick(mut q, 0.0) }
+        // Ten metres in a second from rest.
+        assert near(q.pos.y, 5.0 - 10.0, 0.25)
+    } } }
+}
+
+test "a cast along a flat line of points meets nothing, and stops at a corner that sticks out" {
+    let s = Space.new()
+    let ground = s.add(Body.fixed(), at(0.0, 0.0))
+    let points = [v2(i.to_f32() - 10.0, 0.0) for i in 0..21]
+    s.add_chain(ground, points, false, Collider.of(Shape.circle(0.0)))
+    for shape in [Shape.circle(0.4), Shape.capsule(height: 0.5, radius: 0.1), Shape.capsule(height: 1.8, radius: 0.3), Shape.rect(0.7, 1.2)] {
+        let low = shape.bounds(Pose {}).min.y * -1.0
+        for gap in [0.004f32, 0.005, 0.0055, 0.006, 0.007, 0.02] {
+            for way in [1.0f32, -1.0] { assert s.cast(shape, at(-5.5 * way, low + gap), v2(4.5 * way, low + gap)).is_none() }
+        }
+    }
+    // The same line with a bump of two centimetres in it.
+    let t = Space.new()
+    let bumpy = t.add(Body.fixed(), at(0.0, 0.0))
+    t.add_chain(bumpy, [v2(-10.0, 0.0), v2(-1.0, 0.0), v2(0.0, 0.02), v2(1.0, 0.0), v2(10.0, 0.0)], false, Collider.of(Shape.circle(0.0)))
+    assert t.cast(Shape.circle(0.4), at(-5.5, 0.405), v2(4.5, 0.405)) is .Some(h) && h.normal.y > 0.99
+}
+
+test "a crate on the head pushes nobody through the platform below" {
+    for which in 0..HEROES { for g in [10.0f32, 28.0] { for fall in [0.05f32, 0.5, 2.0] { for x in [0.0f32, 0.3, 0.55] { for density in [1.0f32, 50.0] { for one_way in [true, false] {
+        let p = play(which, v2(0.0, foot(which) + 0.01), g)
+        let _ = if one_way { block(mut p.s, -5.0, -0.2, 5.0, 0.0, true) } else { block(mut p.s, -5.0, -1.0, 5.0, 0.0) }
+        for _ in 0..10 { tick(mut p, 0.0) }
+        let _ = p.s.put(Body {}, Collider { density, ..box_of(0.4) }, at(x, 2.0 * foot(which) + 0.42 + fall))
+        for _ in 0..90 {
+            tick(mut p, 0.0)
+            assert p.m.grounded && p.pos.y - foot(which) > -0.001
+        }
+    } } } } } }
+}
+
+test "a lift that comes down on a hero presses nobody through the floor" {
+    for which in 0..HEROES { for lines in [true, false] { for x in [-0.9f32, 0.0, 0.7] { for speed in [0.5f32, 1.5, 5.0] {
+        let p = play(which, v2(x, foot(which) + 0.01), 20.0)
+        let ground = p.s.add(Body.fixed(), at(0.0, 0.0))
+        // Ten cells of rock, as the outline of a tile map or as a box.
+        if lines { p.s.add_chain(ground, [v2(-10.0, -10.0), v2(-10.0, 0.0), v2(10.0, 0.0), v2(10.0, -10.0)], true, Collider.of(Shape.circle(0.0))) } else { let _ = p.s.attach(ground, Collider.of(rect_at(v2(10.0, 5.0), v2(0.0, -5.0), 0.0))) }
+        let tower = p.s.put(Body.kinematic(v2(0.0, -speed)), Collider.of(Shape.rect(2.0, 0.4)), at(0.0, 3.0))
+        for _ in 0..(3.2 / speed * 60.0).to_u64() + 30 {
+            // It stops when it lies on the floor.
+            if p.s.pose(tower).pos.y < 0.2 { p.s.set_velocity(tower, math.Vec2.ZERO) }
+            tick(mut p, 0.0)
+            assert p.pos.y - foot(which) > -0.001
+        }
+        // It gets out of there with the keys.
+        for _ in 0..120 { tick(mut p, if p.pos.x < 0.0 { -3.0 } else { 3.0 }) }
+        assert fabs(p.pos.x) > 1.0 && p.m.grounded
+    } } } }
+}
+
+test "a platform that turns and rises keeps the hero grounded in every step" {
+    for which in 0..HEROES { for one_way in [false, true] { for up in [1.0f32, 3.0] { for aside in [0.0f32, 3.0] { for spin in [0.0f32, 0.5] {
+        let p = play(which, v2(0.3, foot(which) + 0.105), 20.0)
+        let lift = p.s.put(Body.kinematic(math.Vec2.ZERO), Collider { shape: Shape.rect(6.0, 0.2), one_way }, at(0.0, 0.0))
+        for _ in 0..10 { tick(mut p, 0.0) }
+        for k in 0..480 {
+            let sign: f32 = if k / 40 % 2 == 0 { 1.0 } else { -1.0 }
+            p.s.set_velocity(lift, v2(aside * sign, up * sign))
+            p.s.set_spin(lift, spin * (if (k + 20) / 40 % 2 == 0 { 1.0 } else { -1.0 }))
+            tick(mut p, 0.0)
+            assert p.m.stands_on == Option.Some(lift) && sunk(p) < 0.0055
+        }
+    } } } } }
+}

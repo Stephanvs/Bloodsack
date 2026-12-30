@@ -1,0 +1,316 @@
+/// Hopper, a platformer in metres: run, jump, ride the lifts and take every coin. Spikes and the pit hurt.
+///
+/// A and D run, W or Space jumps, S drops through a ledge, and Escape pauses. A gamepad works too. The level is
+/// `assets/hollow.level`. The game reads it again for every new run, so change it, save it and press Again.
+namespace hopper
+
+pub const LEVEL: str = "hollow.level"
+
+pub const JUMP: sack.Action = sack.Action { name: "jump", buttons: [.Space, .W, .ArrowUp, .PadSouth] }
+pub const DROP: sack.Action = sack.Action { name: "drop", buttons: [.S, .ArrowDown, .PadDown] }
+pub const PAUSE: sack.Action = sack.Action { name: "pause", buttons: [.Escape, .PadStart] }
+
+/// Metres and seconds. This jump is a little over two metres high.
+const SPEED: f32 = 6.0
+const JUMP_SPEED: f32 = 11.0
+const GRAVITY: f32 = 28.0
+/// A jump still counts this long after an edge, and this long before a landing.
+const GRACE: f32 = 0.1
+
+@derive(Copy, Eq, sack.Dump)
+pub enum Screen { Loading, Playing, Hurt, Won }
+
+/// The one the player moves.
+@derive(Copy, sack.Component)
+pub struct Hero {
+    /// Runs while the ground is, or just was, below the feet.
+    pub ground: sack.Timer = sack.Timer.new()
+    /// Runs while a press of the jump button waits for ground.
+    pub wish: sack.Timer = sack.Timer.new()
+}
+
+/// Goes this far in so many seconds, and back again.
+@derive(Copy, sack.Component)
+pub struct Shuttle {
+    pub by: math.Vec2
+    pub seconds: f32
+    pub away: bool = false
+    pub turn: sack.Timer = sack.Timer.new()
+}
+
+/// What happens to the hero who touches it.
+@derive(Copy, Eq, sack.Component)
+pub enum Touch { Take, Hurt }
+
+/// The rock. `worlds` builds its map from the plan, and `harden` makes that solid.
+@derive(sack.Entity)
+pub struct Cave {
+    pub plan: worlds.TilePlan
+    pub transform: sack.Transform2 = sack.Transform2 {}
+    pub body: phys2.Body = phys2.Body.fixed()
+}
+
+@derive(sack.Entity)
+pub struct Player {
+    pub transform: sack.Transform2
+    pub mover: phys2.Mover = phys2.Mover.of(phys2.Shape.capsule(height: 0.9, radius: 0.35))
+    pub hero: Hero = Hero {}
+}
+
+@derive(sack.Entity)
+pub struct Lift {
+    pub transform: sack.Transform2
+    pub body: phys2.Body = phys2.Body.kinematic(math.Vec2.ZERO)
+    pub collider: phys2.Collider = phys2.Collider.of(phys2.Shape.rect(2.0, 0.4))
+    pub shuttle: Shuttle
+}
+
+/// Solid from above only.
+@derive(sack.Entity)
+pub struct Ledge {
+    pub transform: sack.Transform2
+    pub body: phys2.Body = phys2.Body.fixed()
+    pub collider: phys2.Collider = phys2.Collider { shape: phys2.Shape.rect(3.0, 0.2), one_way: true }
+}
+
+@derive(sack.Entity)
+pub struct Coin {
+    pub transform: sack.Transform2
+    pub body: phys2.Body = phys2.Body.fixed()
+    pub collider: phys2.Collider = phys2.Collider.sensor(phys2.Shape.circle(0.3))
+    pub touch: Touch = .Take
+}
+
+@derive(sack.Entity)
+pub struct Spike {
+    pub transform: sack.Transform2
+    pub body: phys2.Body = phys2.Body.fixed()
+    pub collider: phys2.Collider = phys2.Collider.sensor(phys2.Shape.rect(1.7, 0.5))
+    pub touch: Touch = .Hurt
+}
+
+@derive(Copy, Eq, sack.Dump)
+pub struct Score { pub taken: u64 = 0, pub left: u64 = 0 }
+
+@derive(sack.World, worlds.Levels)
+pub struct Hopper {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub phys: phys2.Part = phys2.Part {}
+    pub worlds: worlds.Part = worlds.Part {}
+    pub hero: sack.Store<Hero> = sack.Store.new()
+    pub shuttle: sack.Store<Shuttle> = sack.Store.new()
+    pub touch: sack.Store<Touch> = sack.Store.new()
+    pub new_caves: sack.Spawns<Cave> = sack.Spawns.new()
+    pub new_players: sack.Spawns<Player> = sack.Spawns.new()
+    pub new_lifts: sack.Spawns<Lift> = sack.Spawns.new()
+    pub new_ledges: sack.Spawns<Ledge> = sack.Spawns.new()
+    pub new_coins: sack.Spawns<Coin> = sack.Spawns.new()
+    pub new_spikes: sack.Spawns<Spike> = sack.Spawns.new()
+    pub screen: sack.State<Screen> = sack.State.new(.Loading)
+    pub score: Score = Score {}
+    pub ui: gui.Ui = gui.Ui.new()
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Hopper, mut cx: sack.Ctx) }
+
+/// The tiles that a level can name.
+pub fn tiles() -> worlds.TileSet { worlds.TileSet { name: "cave", tiles: [worlds.Tile { name: "rock", solid: .Full }] } }
+
+/// A run from the beginning, with the menu as it was.
+fn fresh(move ui: gui.Ui) -> Hopper {
+    let w = Hopper { ui: move ui }
+    w.worlds.add_set(tiles())
+    w
+}
+
+/// Opens the level when its file has come. With a mistake in it the screen says so, and the game looks again.
+fn load(mut w: Hopper, mut cx: sack.Ctx) {
+    let .Some(file) = cx.files.take(LEVEL) else { return }
+    let why = file.why.clone()
+    if why.is_empty() {
+        worlds.open(mut w, file.text(), LEVEL)
+        why = w.worlds.stage.problem.clone()
+    }
+    let coins: u64 = 0
+    sack.read(w.touch) { _, x => if x == Touch.Take { coins += 1 } }
+    if why.is_empty() && (w.hero.is_empty() || coins == 0) { why = "$LEVEL has no `Player` or no `Coin`. Is it cut off, or saved as something else than UTF-8?" }
+    if why.is_empty() { w.screen.set(.Playing) } else {
+        // From the beginning, because a part of the level may be there.
+        w = fresh(std.mem.replace(mut w.ui, gui.Ui.new()))
+        w.worlds.stage.problem = why
+    }
+}
+
+/// Makes the ground of each map that was just built.
+@derive(System)
+fn harden(tile_map: sack.Store<worlds.TileMap>, mut chain: sack.Store<phys2.Chain>) {
+    sack.read(tile_map) { e, map => if !chain.has(e) { chain.add(e, phys2.Chain.around(map.outlines(0))) } }
+}
+
+@derive(System)
+fn steer(mut mover: sack.Store<phys2.Mover>, mut hero: sack.Store<Hero>, input: sack.Input, time: sack.Time) {
+    sack.both(mut mover, mut hero) { _, mut m, mut h =>
+        m.velocity.x = SPEED * input.move_side()
+        m.drop = DROP.held(input)
+        if m.grounded { h.ground.start(time, GRACE) }
+        if JUMP.pressed(input) { h.wish.start(time, GRACE) }
+        if h.wish.running(time) && h.ground.running(time) {
+            m.velocity.y = JUMP_SPEED
+            h.wish = sack.Timer.new()
+            h.ground = sack.Timer.new()
+        } else if !m.grounded {
+            // Who lets go early jumps less high.
+            let pull = if m.velocity.y > 0.0 && !JUMP.held(input) { 2.5 } else { 1.0 }
+            m.velocity.y -= GRAVITY * pull * time.dt
+        }
+    }
+}
+
+@derive(System)
+fn shuttle(mut body: sack.Store<phys2.Body>, mut shuttle: sack.Store<Shuttle>, time: sack.Time) {
+    sack.both(mut body, mut shuttle) { _, mut b, mut s =>
+        if s.turn.every(time, s.seconds) { s.away = !s.away }
+        b.velocity = s.by.scale(if s.away { 1.0 } else { -1.0 } / s.seconds)
+    }
+}
+
+/// What the hero touched in this step, and whether the run is over.
+@derive(System)
+fn meet(
+    bumps: phys2.Bumps, hero: sack.Store<Hero>, touch: sack.Store<Touch>, transform: sack.Store<sack.Transform2>,
+    mut kills: sack.Kills, mut score: Score, mut screen: sack.State<Screen>,
+) {
+    let .Some(who) = hero.first() else { return }
+    score.left = 0
+    sack.read(touch) { _, x => if x == Touch.Take { score.left += 1 } }
+    for b in bumps.list {
+        if b.phase != .Began { continue }
+        let .Some(other) = b.other(who) else { continue }
+        match touch.get(other) {
+            .Some(.Take) => {
+                kills.add(other)
+                score.taken += 1
+                score.left -= 1
+            }
+            .Some(.Hurt) => screen.set(.Hurt)
+            .None => {}
+        }
+    }
+    if transform.get(who) is .Some(t) && t.pos.y < -4.0 { screen.set(.Hurt) }
+    if score.left == 0 { screen.set(.Won) }
+}
+
+@derive(System)
+fn follow(mut camera: sack.Camera2, transform: sack.Store<sack.Transform2>, hero: sack.Store<Hero>) {
+    sack.read2(hero, transform) { _, _, t => camera.target = math.Vec2.new(t.pos.x, std.f32.max(t.pos.y, 4.5)) }
+}
+
+/// Plain shapes, all in metres.
+@derive(System)
+fn paint(
+    mut scene: sack.Scene, transform: sack.Store<sack.Transform2>, tile_map: sack.Store<worlds.TileMap>,
+    collider: sack.Store<phys2.Collider>, touch: sack.Store<Touch>, hero: sack.Store<Hero>, mover: sack.Store<phys2.Mover>,
+) {
+    scene.background = sack.Color.rgb(0.07, 0.09, 0.16)
+    sack.read(tile_map) { _, map =>
+        let (_, _, right, top) = map.bounds(0) ?? (0, 0, 0, 0)
+        for b in map.boxes(0) {
+            // Rock at the rim of the map goes on outside of it.
+            let low = math.Vec2.new(if b.min.x <= 0.0 { -30.0 } else { b.min.x }, if b.min.y <= 0.0 { -30.0 } else { b.min.y })
+            let high = math.Vec2.new(if b.max.x > right.to_f32() { b.max.x + 30.0 } else { b.max.x }, if b.max.y > top.to_f32() { b.max.y + 30.0 } else { b.max.y })
+            scene.shape(sack.Shape2.rect(low.add(high).scale(0.5), high.x - low.x, high.y - low.y), color: sack.Color.rgb(0.24, 0.27, 0.36))
+        }
+    }
+    sack.read2(collider, transform) { e, c, t =>
+        let size = c.shape.bounds(phys2.Pose {}).max.scale(2.0)
+        match touch.get(e) {
+            .Some(.Take) => scene.shape(sack.Shape2.circle(t.pos, 0.5 * size.x), color: sack.Color.rgb(1.0, 0.8, 0.25))
+            .Some(.Hurt) => { for x in [-0.55f32, 0.0, 0.55] { for step in 0..5 {
+                // Three small towers of five stones, each narrower than the one below it.
+                let up = step.to_f32() * 0.1
+                scene.shape(sack.Shape2.rect(t.pos.add(math.Vec2.new(x, up - 0.2)), 0.5 - up, 0.1), color: sack.Color.rgb(0.9, 0.25, 0.3))
+            } } }
+            .None => scene.shape(sack.Shape2.rect(t.pos, size.x, size.y), color: sack.Color.rgb(0.62, 0.48, 0.32))
+        }
+    }
+    sack.read3(hero, transform, mover) { _, _, t, m =>
+        let skin = sack.Color.rgb(0.45, 0.78, 1.0)
+        for y in [-0.1f32, 0.0, 0.1] { scene.shape(sack.Shape2.circle(t.pos.add(math.Vec2.new(0.0, y)), 0.35), color: skin, layer: 1) }
+        // It looks where it goes.
+        let eye = t.pos.add(math.Vec2.new(0.02 * m.velocity.x, 0.15))
+        for side in [-0.1f32, 0.1] { scene.shape(sack.Shape2.circle(eye.add(math.Vec2.new(side, 0.0)), 0.05), color: sack.Color.rgb(0.05, 0.08, 0.15), layer: 2) }
+    }
+}
+
+/// What the player asks for in the menu.
+pub enum Ask { GoOn, Again, Quit }
+
+fn menu(score: Score, screen: Screen, paused: bool, mut v: gui.View<Ask>) {
+    v.hud()
+    v.col(at: .TopLeft) { mut v => v.plain("Coins ${score.taken} of ${score.taken + score.left}") }
+    if paused {
+        v.dialog("Paused", .GoOn) { mut v =>
+            v.button("Go on", .GoOn)
+            v.button("Again", .Again)
+            v.button("Quit", .Quit)
+        }
+    } else if screen == Screen.Hurt || screen == Screen.Won {
+        v.dialog(if screen == Screen.Won { "Every coin is yours" } else { "Ouch" }, .Again) { mut v =>
+            v.button("Again", .Again)
+            v.button("Quit", .Quit)
+        }
+    }
+}
+
+impl sack.Game for Hopper {
+    fn start(mut cx: sack.Ctx) -> Hopper {
+        cx.window.title = "Hopper"
+        cx.window.pause_unfocused = true
+        // Pixels a metre.
+        cx.camera.zoom = 64.0
+        cx.camera.smoothing = 0.1
+        fresh(gui.Ui.new())
+    }
+
+    fn fixed_update(mut w: Hopper, mut cx: sack.Ctx) {
+        if cx.run.while_in(w.screen, .Loading) { load(mut w, mut cx) }
+        if cx.run.while_in(w.screen, .Playing) {
+            worlds.System_for_build(mut w.worlds, mut cx)
+            System_for_harden(mut w, mut cx)
+            System_for_steer(mut w, mut cx)
+            System_for_shuttle(mut w, mut cx)
+            phys2.step(mut w.phys, mut w.transform, mut cx)
+            System_for_meet(mut w, mut cx)
+        }
+    }
+
+    fn update(mut w: Hopper, mut cx: sack.Ctx) {
+        let (score, screen, paused) = (w.score, w.screen.now(), cx.time.paused)
+        let asked = w.ui.show(mut cx) { mut v => menu(score, screen, paused, mut v) }
+        if w.ui.action_pressed(cx.input, PAUSE) { cx.time.paused = true }
+        for a in asked {
+            match a {
+                .GoOn => cx.time.paused = false
+                .Again => {
+                    w = fresh(std.mem.replace(mut w.ui, gui.Ui.new()))
+                    cx.time.paused = false
+                }
+                .Quit => cx.window.close()
+            }
+        }
+        System_for_follow(w, mut cx)
+    }
+
+    fn draw(w: Hopper, mut cx: sack.Ctx) {
+        System_for_paint(w, mut cx)
+        worlds.System_for_show_problem(w.worlds, mut cx)
+    }
+}
+
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, screen.Screen } {
+        platform.play_with<Hopper>("hopper", platform.DesktopOptions { assets: "examples/hopper/assets" }) { w => screen.show(w.ui) }
+    }
+}

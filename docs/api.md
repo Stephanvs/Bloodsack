@@ -59,7 +59,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 124 types and 319 functions, in the namespace `sack`.
+Every game has it. These are its 124 types and 320 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -928,7 +928,8 @@ pub struct Sprite {
     pub layer: i32 = 0
     /// The part of the image that shows, such as one frame of a sheet.
     pub area: Area = Area {}
-    /// 1 is one pixel a world unit. A negative number mirrors it.
+    /// 1 is one pixel a world unit. A negative number mirrors it. In a game in metres it is 1 divided by the pixels
+    /// that make a metre: `math.Vec2.splat(1.0 / 48.0)` shows a picture of 48 pixels one metre wide.
     pub scale: math.Vec2 = math.Vec2.ONE
     /// Adds its light instead of covering what is behind it.
     pub adds: bool = false
@@ -1922,8 +1923,13 @@ pub fn Input.type_into(i: Input, mut text: str)
 /// A stick with its dead zone removed: `+Y` is up, and the length is at most 1.
 pub fn Input.stick(i: Input, side: Side) -> math.Vec2
 
-/// WASD, the arrow keys, the d-pad and the left stick as one direction of length at most 1.
+/// WASD, the arrow keys, the d-pad and the left stick as one direction of length at most 1, for a game seen
+/// from above. In one seen from the side W jumps, and with W held this gives less to the side: take `move_side`.
 pub fn Input.move_dir(i: Input) -> math.Vec2
+
+/// Left and right alone, from -1 to 1: A and D, the arrow keys, the d-pad and the left stick. For a game seen from
+/// the side, where up is a jump and slows nobody down.
+pub fn Input.move_side(i: Input) -> f32
 
 /// Four buttons as a direction, for keys the player can rebind.
 pub fn Input.vector(i: Input, left: Button, right: Button, down: Button, up: Button) -> math.Vec2

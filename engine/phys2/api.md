@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 136
+2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 137
 functions of the package, in the namespace `phys2`.
 
 | File | What it holds |
@@ -30,11 +30,22 @@ pub struct Chain {
     pub points: Vec<math.Vec2>
     /// The last point joins the first.
     pub closed: bool = false
+    /// More lines of the same ground, all of them closed. `Chain.around` fills it.
+    pub rings: Vec<Vec<math.Vec2>> = []
     pub friction: f32 = 0.6
     pub bounce: f32 = 0.0
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
 }
+
+/// Ground inside of closed lines, for a whole tile map in one entity. The solid side is on the right of each
+/// line, as `worlds` gives them:
+///
+/// `Ground { transform, body: phys2.Body.fixed(), chain: phys2.Chain.around(map.outlines(0)) }`
+///
+/// It has no joints to catch on, and only its surface is there. What begins inside of the ground is not pushed
+/// out, as it is by the boxes of `TileMap.boxes`.
+pub fn Chain.around(lines: Vec<Vec<math.Vec2>>) -> Chain
 
 /// More colliders for the body of an entity, beside its `phys2.Collider` or without one: a hammer of a
 /// head and a handle, a ship with a sensor around it.
@@ -212,7 +223,8 @@ pub struct Collider {
     pub mask: u32 = 0xffff_ffff
     /// It pushes nothing and only reports what is inside it.
     pub sensor: bool = false
-    /// Solid from above only, along the body's own up. For platforms to jump through.
+    /// Solid from above only, along the body's own up. For platforms to jump through. What is in it already goes on
+    /// through it, and is never held inside.
     pub one_way: bool = false
 }
 
@@ -466,19 +478,23 @@ pub fn Space.joint_beyond(s: Space, id: JointId) -> f32
 @derive(Copy, sack.Component)
 pub struct Mover {
     pub shape: Shape = Shape.capsule(height: 1.8, radius: 0.3)
-    /// Where it wants to go, in units a second. The walk takes away what a wall or a floor stopped.
+    /// Where it wants to go, in units a second. The walk takes away what a wall or a floor stopped. On the ground
+    /// it is the speed along the ground, up a hill as on the flat, and the walk leaves nothing upwards in it. So
+    /// whatever a game puts upwards is a jump.
     pub velocity: math.Vec2 = math.Vec2.ZERO
     /// The steepest slope it can walk up and stand on, in radians.
     pub steepest: f32 = 0.87
     /// The highest step it climbs without a jump.
     pub step_up: f32 = 0.3
-    /// How far it follows the ground down, so it does not hop off slopes and steps.
+    /// How far it follows the ground down, so it does not hop off slopes and steps. Where nothing is below it
+    /// that near, it runs off the edge at its speed and begins to fall from there.
     pub follow_down: f32 = 0.3
     /// The most force it puts on a dynamic body in its way.
     pub strength: f32 = 20.0
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
-    /// It falls through one-way platforms. Set it while the player holds down.
+    /// It falls through one-way platforms. Set it while the player holds down. A short press is enough, because
+    /// it goes on through a platform that it is in.
     pub drop: bool = false
     /// Bodies, sensors and other movers see it. Off, it is a ghost that still walks on the ground.
     pub solid: bool = true

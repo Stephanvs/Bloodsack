@@ -10,19 +10,23 @@ namespace phys2
 @derive(Copy, sack.Component)
 pub struct Mover {
     pub shape: Shape = Shape.capsule(height: 1.8, radius: 0.3)
-    /// Where it wants to go, in units a second. The walk takes away what a wall or a floor stopped.
+    /// Where it wants to go, in units a second. The walk takes away what a wall or a floor stopped. On the ground
+    /// it is the speed along the ground, up a hill as on the flat, and the walk leaves nothing upwards in it. So
+    /// whatever a game puts upwards is a jump.
     pub velocity: math.Vec2 = math.Vec2.ZERO
     /// The steepest slope it can walk up and stand on, in radians.
     pub steepest: f32 = 0.87
     /// The highest step it climbs without a jump.
     pub step_up: f32 = 0.3
-    /// How far it follows the ground down, so it does not hop off slopes and steps.
+    /// How far it follows the ground down, so it does not hop off slopes and steps. Where nothing is below it
+    /// that near, it runs off the edge at its speed and begins to fall from there.
     pub follow_down: f32 = 0.3
     /// The most force it puts on a dynamic body in its way.
     pub strength: f32 = 20.0
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
-    /// It falls through one-way platforms. Set it while the player holds down.
+    /// It falls through one-way platforms. Set it while the player holds down. A short press is enough, because
+    /// it goes on through a platform that it is in.
     pub drop: bool = false
     /// Bodies, sensors and other movers see it. Off, it is a ghost that still walks on the ground.
     pub solid: bool = true
@@ -59,7 +63,8 @@ pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     }
     // It must not run into its own stand-in.
     let mask = hide(mut s, m.stand_in, 0)
-    let end = walk_free(mut s, mut m, pos, dt)
+    // No time goes by while the game holds the picture, and nothing carries it.
+    let end = if dt > 0.0 { walk_free(mut s, mut m, pos, dt) } else { pos }
     let _ = hide(mut s, m.stand_in, mask)
     show(mut s, mut m, end)
     end
@@ -128,20 +133,39 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     // The ground moved in the step before this walk, so catch up with it.
     let ride = math.Vec2.ZERO
     if was_grounded && m.stands_on is .Some(id) && s.has(id) {
-        let moved = s.velocity_at(id, along(here, up, -0.5)).scale(dt)
-        ride = moved
         // It cannot push the mover through a wall.
+        ride = carried(s, id, along(here, up, -foot_of(m.shape, up)))
         here = free_way(s, m, here, ride, filter)
     }
+    if !m.drop { here = lifted(s, m, pos, here, up, filter) }
     here = push_free(s, m, here, filter)
 
     let rising = m.velocity.dot(up) > 0.01 * s.config.unit
+    // Down into a platform that is solid from above only, so far that it no longer holds. Solid ground stops it.
     let walks = was_grounded && !rising
+    if m.drop && walks {
+        // Straight down. Along a slope it would creep down the hill.
+        let down = up.scale(-2.5 * slop_of(s.config))
+        let sunk = if cast_with(s, m.shape, Pose { pos: here }, down, filter, false) is .Some(h) { along(here, down, h.fraction) } else { here.add(down) }
+        if here.sub(sunk).dot(up) > slop_of(s.config) {
+            // It falls from here on, with the speed that the platform had when that sinks.
+            here = sunk
+            walks = false
+            m.velocity = along(m.velocity, up, fmin(ride.dot(up) / dt, 0.0))
+        }
+    }
+    let side = right(up)
+    // Whether it follows the ground down: it stood there, or it lands in this step.
+    let follows = was_grounded
+    // What it has upwards by itself. The walk adds nothing to that, or a hill would throw it.
+    let had = fmax(m.velocity.dot(up), 0.0)
+    // The direction in which its speed counts.
+    let along_ground = side
     if walks {
         // Along the ground, at the same speed on a slope as on the flat.
-        let side = right(up)
         let speed = m.velocity.dot(side)
-        m.velocity = right(m.ground).scale(speed)
+        along_ground = right(footing(s, m, here, up, flat, speed, filter))
+        m.velocity = along_ground.scale(speed)
     }
     let left_over = m.velocity.scale(dt)
     let met: [math.Vec2; 4] = [math.Vec2.ZERO; 4]
@@ -165,16 +189,35 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
                 break
             }
         }
+        // It meets a slope in the air. When walking there is quicker than its way up, it has landed. Otherwise it
+        // goes along the slope and keeps its own speed up or down: its speed to the side does not carry it up,
+        // and a slope that is too steep to stand on does not hold it.
+        let falls = !walks && level > 0.0 && level < 0.9999
+        if falls && level >= flat && had <= fabs(m.velocity.dot(side)) * std.f32.sqrt(1.0 - level * level) {
+            rising = false
+            falls = false
+            follows = true
+        }
+        if walks && level >= flat && count < 3 {
+            // The ground bends. It walks on along the new one, as fast as before.
+            along_ground = right(n)
+            let on: f32 = if left_over.dot(side) < 0.0 { -1.0 } else { 1.0 }
+            left_over = along_ground.scale(on * norm(left_over))
+            m.velocity = along_ground.scale(on * norm(m.velocity))
+            met[count] = n
+            count += 1
+            continue
+        }
         if level < flat && level > -flat {
-            m.wall = n
+            m.wall = h.normal
             // A slope too steep to stand on is a wall to someone who walks.
             if walks && level > 0.0 { n = unit_or(along(n, up, -level), n) }
         }
         if level <= -flat { m.ceiling = true }
         met[count] = n
         count += 1
-        left_over = clipped(left_over, met, count)
-        m.velocity = clipped(m.velocity, met, count)
+        left_over = if falls { beside(left_over, n, up) } else { clipped(left_over, met, count) }
+        m.velocity = if falls { beside(m.velocity, n, up) } else { clipped(m.velocity, met, count) }
     }
 
     m.grounded = false
@@ -182,17 +225,142 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     m.stands_on = .None
     if !rising {
         let slop = slop_of(s.config)
-        let reach = if was_grounded { m.follow_down + slop } else { 3.0 * slop }
-        if cast_with(s, m.shape, Pose { pos: here }, up.scale(-reach), filter, !m.drop) is .Some(h) && h.normal.dot(up) >= flat {
+        let reach = if follows { fmax(m.follow_down, 2.0 * slop) + slop } else { 3.0 * slop }
+        if cast_with(s, m.shape, Pose { pos: here }, up.scale(-reach), filter, !m.drop) is .Some(h) && carries(s, m, h, here, reach * h.fraction, up, flat, follows, filter) is .Some(ground) && (reach * h.fraction <= 3.0 * slop || on_face(s, h) || !flies_off(s, m, h, here, up, flat, filter)) {
             here = along(here, up, -reach * h.fraction)
             m.grounded = true
-            m.ground = h.normal
+            m.ground = ground
             m.stands_on = .Some(h.body)
-            let into = m.velocity.dot(h.normal)
-            if into < 0.0 { m.velocity = along(m.velocity, h.normal, -into) }
+            let into = m.velocity.dot(ground)
+            if into < 0.0 { m.velocity = along(m.velocity, ground, -into) }
+            // Its way up a hill is no jump, so it does not stay in there for the next step.
+            m.velocity = side.scale(m.velocity.dot(along_ground))
         }
     }
+    let over = m.velocity.dot(up) - had
+    if !m.grounded && over > 0.0 { m.velocity = along(m.velocity, up, -over) }
     here
+}
+
+/// `v` turned along a slope with the normal `n`, with the same speed upwards.
+@inline
+priv fn beside(v: math.Vec2, n: math.Vec2, up: math.Vec2) -> math.Vec2 {
+    let side = right(up)
+    let high = v.dot(up)
+    up.scale(high).add(side.scale(-high * n.dot(up) / n.dot(side)))
+}
+
+/// Out of the ground, when what the cast down met `far` below `here` carries the mover. That is a surface it can
+/// walk on. It is also a corner, whose own direction says nothing, when a floor is close below. Else the mover
+/// slides, and what it meets then may carry it: the floor at the foot of a slope, or a second slope. Two that are
+/// both too steep hold who is wedged between them, or nobody could ever jump out of a notch.
+priv fn carries(s: Space, m: Mover, h: Hit, here: math.Vec2, far: f32, up: math.Vec2, flat: f32, follows: bool, filter: Filter) -> Option<math.Vec2> {
+    if h.normal.dot(up) >= flat { return .Some(h.normal) }
+    let slop = slop_of(s.config)
+    let side = right(up)
+    if follows && floor_below(s, m, here, up, flat, filter) is .Some(n) { return .Some(n) }
+    let slide = up.scale(-4.0 * slop)
+    slide = along(slide, h.normal, -slide.dot(h.normal))
+    let .Some(next) = cast_with(s, m.shape, Pose { pos: along(here, up, -far) }, slide, filter, !m.drop) else { return .None }
+    if next.normal.dot(up) >= flat { return .Some(next.normal) }
+    if next.normal.dot(up) > -0.001 && next.normal.dot(side) * h.normal.dot(side) < 0.0 { .Some(up) } else { .None }
+}
+
+/// Whether a hit is on an edge of a polygon and not on one of its corners.
+priv fn on_face(s: Space, h: Hit) -> bool {
+    let k = find_collider(s, h.collider).to_u64()
+    let shape = s.shapes[k]
+    let n = s.bodies[s.colliders[k].body.to_u64()].pose.rotation.turn_back(h.normal)
+    for i in 0..sides(shape) { if shape.normals[i].dot(n) > 0.99999 { return true } }
+    false
+}
+
+/// How far the lowest point of a shape is below its middle.
+priv fn foot_of(shape: Shape, up: math.Vec2) -> f32 {
+    let low: f32 = shape.corners[0].dot(up)
+    for i in 1..shape.count.to_u64() { low = fmin(low, shape.corners[i].dot(up)) }
+    shape.radius - low
+}
+
+/// How far the last step took the point `p` that lies on a body.
+priv fn carried(s: Space, id: BodyId, p: math.Vec2) -> math.Vec2 {
+    let row = find_row(s, id).to_u64()
+    if s.more[row].came_at != s.steps { return math.Vec2.ZERO }
+    s.bodies[row].pose.to_world(before(s, row).to_local(p)).sub(p)
+}
+
+/// Where a body was before the last step.
+priv fn before(s: Space, row: u64) -> Pose {
+    let m = s.more[row]
+    if m.came_at != s.steps { return s.bodies[row].pose }
+    pose_then(s.bodies[row], m.came, m.came_round.angle(), m.local, 0.0)
+}
+
+/// Lifts a mover onto the one-way platforms that rose or turned into its feet in the last step. It was at
+/// `from` before that step.
+priv fn lifted(s: Space, m: Mover, from: math.Vec2, pos: math.Vec2, up: math.Vec2, filter: Filter) -> math.Vec2 {
+    let here = pos
+    let slop = slop_of(s.config)
+    for k in in_bounds(s, m.shape.bounds(Pose { pos })) {
+        let c = s.colliders[k.to_u64()]
+        if !c.one_way || !sees(s, filter, c) { continue }
+        let outline = s.shapes[k.to_u64()]
+        let pose = s.bodies[c.body.to_u64()].pose
+        // Both seen from the platform, which is where above and below are.
+        let a = seen_from(before(s, c.body.to_u64()), Pose { pos: from })
+        let b = seen_from(pose, Pose { pos: here })
+        let near = nearest(outline, m.shape, a)
+        let gap = near.core - outline.radius - m.shape.radius
+        // It was in the platform before, so it did not come from above.
+        if near.core <= 0.0 || gap < -slop { continue }
+        let point = near.on_a
+        let normal = near.normal
+        if gap > 1.25 * slop {
+            if b.pos.y >= a.pos.y { continue }
+            let path = Sweep { local: math.Vec2.ZERO, from: a.pos, to: b.pos, rotation: a.rotation, angle: Rot.between(a.rotation, b.rotation).angle() }
+            let .Some(hit) = first_touch(outline, m.shape, path, slop) else { continue }
+            point = hit.point
+            normal = hit.normal
+        }
+        if normal.y < 0.7 { continue }
+        // How deep its lowest point is now below the surface that it met.
+        let low: f32 = b.to_world(m.shape.corners[0]).sub(point).dot(normal)
+        for i in 1..m.shape.count.to_u64() { low = fmin(low, b.to_world(m.shape.corners[i]).sub(point).dot(normal)) }
+        let deep = slop - (low - m.shape.radius)
+        if deep <= 0.0 { continue }
+        // Straight up, so that a board that swings does not carry it to the side.
+        let out = pose.rotation.turn(normal)
+        let rise = out.dot(up)
+        here = free_way(s, m, here, if rise > 0.5 { up.scale(deep / rise) } else { out.scale(deep) }, filter)
+    }
+    here
+}
+
+/// Out of the floor below the middle of a mover, when it can walk on it and it is as near as it follows down.
+priv fn floor_below(s: Space, m: Mover, here: math.Vec2, up: math.Vec2, flat: f32, filter: Filter) -> Option<math.Vec2> {
+    let down = foot_of(m.shape, up) + m.follow_down + slop_of(s.config)
+    if s.ray(here, along(here, up, -down), filter) is .Some(h) && h.normal.dot(up) >= flat { .Some(h.normal) } else { .None }
+}
+
+/// Whether a mover that lost the floor below its middle is too fast to roll round the edge with its foot:
+/// its fall takes it further out than the edge is round. An edge leans the way it goes. A flat foot does not
+/// roll, and a crest leans back or not at all.
+priv fn flies_off(s: Space, m: Mover, h: Hit, here: math.Vec2, up: math.Vec2, flat: f32, filter: Filter) -> bool {
+    let side = right(up)
+    h.normal.dot(side) * m.velocity.dot(side) > 0.001 * norm(m.velocity) && m.velocity.length_sq() > norm(s.gravity) * m.shape.radius && floor_below(s, m, here, up, flat, filter).is_none()
+}
+
+/// The ground whose direction a mover follows. That is what it stands on. Only on the way over an edge it
+/// is the floor that ends there: the round foot leans over the edge, and the way does not.
+priv fn footing(s: Space, m: Mover, here: math.Vec2, up: math.Vec2, flat: f32, speed: f32, filter: Filter) -> math.Vec2 {
+    let lean = m.ground.dot(right(up))
+    if lean * speed <= 0.0 || floor_below(s, m, here, up, flat, filter).is_some() { return m.ground }
+    // Where it touches the edge, and a little back from there.
+    let slop = slop_of(s.config)
+    let foot = along(along(here, up, m.shape.radius - foot_of(m.shape, up)), m.ground, -m.shape.radius - slop)
+    let back = along(foot, right(up), if lean > 0.0 { -4.0 * slop } else { 4.0 * slop })
+    let .Some(h) = s.ray(along(back, up, 0.1 * m.step_up + 4.0 * slop), along(back, up, -0.1 * m.step_up - 4.0 * slop), filter) else { return m.ground }
+    if h.normal.dot(up) >= flat { h.normal } else { m.ground }
 }
 
 /// Takes away the parts of `v` that go into any of the first `count` directions.
@@ -213,6 +381,22 @@ priv fn free_way(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, filter: Fi
     if cast_with(s, m.shape, Pose { pos: here }, way, but, false) is .Some(h) { along(here, way, h.fraction) } else { here.add(way) }
 }
 
+/// Moves a mover by `way`, along whatever is in the way, but for the body `but`. That holds for a push too: what
+/// comes down on a hero must not press it through the floor.
+priv fn shoved(s: Space, m: Mover, pos: math.Vec2, way: math.Vec2, but: Option<BodyId>, filter: Filter) -> math.Vec2 {
+    let here = pos
+    let rest = way
+    let others = Filter { except: but, ..filter }
+    for _ in 0..3 {
+        if rest.length_sq() < 0.0000000001 { break }
+        let .Some(h) = cast_with(s, m.shape, Pose { pos: here }, rest, others, !m.drop) else { return here.add(rest) }
+        here = along(here, rest, h.fraction)
+        rest = rest.scale(1.0 - h.fraction)
+        rest = along(rest, h.normal, -fmin(rest.dot(h.normal), 0.0))
+    }
+    here
+}
+
 /// Moves a mover out of what overlaps it.
 priv fn push_free(s: Space, m: Mover, pos: math.Vec2, filter: Filter) -> math.Vec2 {
     let here = pos
@@ -220,6 +404,7 @@ priv fn push_free(s: Space, m: Mover, pos: math.Vec2, filter: Filter) -> math.Ve
     for _ in 0..4 {
         let worst: f32 = 0.0
         let out = math.Vec2.ZERO
+        let who: Option<BodyId> = .None
         for k in in_bounds(s, m.shape.bounds(Pose { pos: here })) {
             let c = s.colliders[k.to_u64()]
             if !sees(s, filter, c) || c.one_way { continue }
@@ -228,10 +413,11 @@ priv fn push_free(s: Space, m: Mover, pos: math.Vec2, filter: Filter) -> math.Ve
             if gap < worst {
                 worst = gap
                 out = n
+                who = .Some(id_of(s, c.body))
             }
         }
         if worst > -0.2 * slop { break }
-        here = along(here, out, slop - worst)
+        here = shoved(s, m, here, out.scale(slop - worst), who, filter)
     }
     here
 }
@@ -246,14 +432,19 @@ priv fn apart(a: Shape, pa: Pose, b: Shape, pb: Pose, slop: f32) -> (math.Vec2, 
     (if first { pa.rotation.turn(m.normal) } else { pb.rotation.turn(m.normal).neg() }, least)
 }
 
+/// The direction out of `a` towards `b` for two that overlap or just touch.
+priv fn out_of(a: Shape, pa: Pose, b: Shape, pb: Pose, slop: f32) -> math.Vec2 {
+    if rank(a) >= rank(b) { pa.rotation.turn(touch(a, b, seen_from(pa, pb), slop, slop).normal) } else { pb.rotation.turn(touch(b, a, seen_from(pb, pa), slop, slop).normal).neg() }
+}
+
 /// Tries to get over what is in the way: up, forward and down again.
 priv fn climb(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, up: math.Vec2, flat: f32, filter: Filter) -> Option<math.Vec2> {
     if m.step_up <= 0.0 { return .None }
     let side = right(up)
     let ahead = way.dot(side)
     let slop = slop_of(s.config)
-    // At least far enough that the foot stands on the step and not on its corner.
-    let least = 0.1 * m.shape.radius + 2.0 * slop
+    // At least far enough that the round foot stands on the corner no steeper than it can.
+    let least = m.shape.radius * (1.0 - std.f32.sqrt(1.0 - flat * flat)) + 3.0 * slop
     let forward = side.scale(if ahead >= 0.0 { fmax(ahead, least) } else { fmin(ahead, -least) })
     let rise = up.scale(m.step_up)
     let high = if cast_with(s, m.shape, Pose { pos: here }, rise, filter, false) is .Some(h) { along(here, rise, h.fraction) } else { here.add(rise) }

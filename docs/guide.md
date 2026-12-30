@@ -2,7 +2,7 @@
 
 This guide is for a person or a coding agent who has never seen Blood or Bloodsack. It has short programs, one for each thing that a game needs. Each one is complete: put it in a file such as `first_tests.blood`, run `blood check` and `blood test`, and change it. In a real game only the tests go in a file with `_tests` in its name. In the engine's repository a script takes the programs out of this page and runs them, so they work: `python3 docs/guide.py`.
 
-[`api.md`](api.md) has a table of all packages and lists the public types and functions of each. `blood show sack.Sprite` prints one with its comment, also in your own game. In the engine's repository, [`examples/town`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/town) is a game of forty components from three modules.
+[`api.md`](api.md) has a table of all packages and lists the public types and functions of each. `blood show sack.Sprite` prints one with its comment, also in your own game. In the engine's repository, [`examples/hopper`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/hopper) is a small 2D platformer with its level in a file, and [`examples/town`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/town) is a game of forty components from three modules.
 
 ## From nothing to a running game
 
@@ -292,7 +292,7 @@ pub trait System { fn run(mut w: Walk, mut cx: sack.Ctx) }
 /// `held` is true as long as the key is down, and `pressed` is true once for each press.
 @derive(System)
 fn walk(mut walker: Walker, input: sack.Input, time: sack.Time) {
-    walker.x += input.move_dir().x * 60.0 * time.dt
+    walker.x += input.move_side() * 60.0 * time.dt
     if input.pressed(.Space) { walker.jumps += 1 }
 }
 
@@ -792,7 +792,7 @@ fn rain(mut new_coins: sack.Spawns<CoinKind>, mut score: Score, mut rng: sack.Rn
 
 @derive(System)
 fn steer(mut velocity: sack.Store<sack.Velocity2>, basket: sack.Store<Basket>, input: sack.Input) {
-    sack.each2(mut velocity, basket) { _, mut v, _ => v.linear = math.Vec2.new(input.move_dir().x * 200.0, 0.0) }
+    sack.each2(mut velocity, basket) { _, mut v, _ => v.linear = math.Vec2.new(input.move_side() * 200.0, 0.0) }
 }
 
 /// Whatever touches the basket is caught, and whatever is far below it is missed.
@@ -1118,6 +1118,8 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | Nothing happens after `new_things.add(..)` | The entity arrives when the hook returns. In a test, call `t.step(1)` or `sack.World.flush(mut t.world)` |
 | Text that `update` writes never shows | Every picture starts empty, and only `draw` fills it. The terminal and `sack.try_game` say so |
 | A press seems to be ignored in the first step after `t.tap(..)` | `update` runs after `fixed_update` of the same step |
+| A hero seen from the side runs slower while W is held | `input.move_dir()` has a length of at most 1, for games seen from above. Take `input.move_side()` |
+| A sprite fills the screen in a game in metres | One pixel is one unit. Write `scale: math.Vec2.splat(1.0 / 48.0)` when 48 pixels make a metre |
 | A listener hears an event one step late | Every hook hears it in its next run |
 | `a + b` is refused for two vectors | Write `a.add(b)`, `a.sub(b)` and `a.scale(2.0)`. `blood map --sig 'math.Vec2*'` lists the rest |
 | Two joins visit the same things in another order | A join follows the store with the fewest entities. Keep the id, and do not match two joins by their place |

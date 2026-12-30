@@ -244,8 +244,8 @@ pub fn TilePlan.build(p: TilePlan, set: TileSet) -> (TileMap, Vec<str>)
 pub fn Part.add_set(mut p: Part, move set: TileSet)
 
 /// Builds the tile map or the ground of every entity that has a plan and nothing built yet. A plan that names a
-/// set or a tile that is not there is reported in `stage.problem`.
-pub fn build(tile_plan: sack.Store<TilePlan>, mut tile_map: sack.Store<TileMap>, ground_plan: sack.Store<GroundPlan>, mut ground: sack.Store<Terrain>, mut stage: Stage)
+/// set or a tile that is not there is reported in `stage.problem` and in `cx.problems`.
+pub fn build(tile_plan: sack.Store<TilePlan>, mut tile_map: sack.Store<TileMap>, ground_plan: sack.Store<GroundPlan>, mut ground: sack.Store<Terrain>, mut stage: Stage, mut problems: sack.Problems)
 ```
 
 ## `collapse.blood`: Wave function collapse: fills a map so that every two neighbours fit, after rules or after an example
@@ -328,13 +328,6 @@ pub fn Filled.draw(r: Filled, mut m: TileMap, layer: u64, x: i32, y: i32)
 @derive(Copy, Eq)
 pub struct Box2 { pub min: math.Vec2, pub max: math.Vec2 }
 
-/// A closed line around solid ground. Anticlockwise around the outside, and clockwise around a hole in it, so
-/// the solid side is always on the left.
-pub struct Outline {
-    pub points: Vec<math.Vec2>
-    pub is_hole: bool
-}
-
 /// The full cells of a square grid as boxes that do not overlap and cover exactly those cells. Many cells
 /// become few boxes. Tiles with a shape of their own are in `TileMap.shapes`. Other grids have no boxes along
 /// the axes and return none. Use `outlines` for them.
@@ -349,8 +342,13 @@ pub fn TileMap.boxes_in(m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i
 /// The solid shapes of the tiles that have one of their own, each anticlockwise.
 pub fn TileMap.shapes(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>>
 
-/// The lines around the full cells, on any grid. Cells that touch only at a corner get lines of their own.
-pub fn TileMap.outlines(m: TileMap, layer: u64) -> Vec<Outline>
+/// The lines around the full cells, on any grid. Each is closed: its last point joins the first. Cells that
+/// touch only at a corner get lines of their own. Tiles with a shape of their own are in `TileMap.shapes`.
+///
+/// The open side is on the left of each line and the solid one on its right, so the top of a floor goes from
+/// left to right. That is what a physics engine wants of ground, such as `phys2.Chain.around(map.outlines(0))`.
+/// So a line runs clockwise around the outside, and anticlockwise around a hole.
+pub fn TileMap.outlines(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>>
 ```
 
 ## `erosion.blood`: Rain and landslides that wear ground down
@@ -572,10 +570,21 @@ pub fn derive_levels(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
 /// `worlds.System_for_show_problem` puts that on the screen. Use `worlds.load` to handle it in code.
 pub fn open<W: Levels + sack.World>(mut w: W, text: str, file: str = "")
 
+/// What `report` may know besides the text of a level.
+pub struct Beside {
+    /// The name of the file, for the messages.
+    pub file: str = ""
+    /// The tile sets that the game gives to `Part.add_set`.
+    pub sets: Vec<TileSet> = []
+}
+
 /// What is wrong with `text` as a level of the world `W`, or an empty text. A test of a game's level is one line:
 ///
 /// `assert worlds.report<Rocks>(LEVEL) == ""`
-pub fn report<W: Levels + sack.World>(text: str, file: str = "") -> str
+///
+/// A level with tile maps needs the tile sets of the game. Then a wrong set, tile or sign is found too:
+/// `worlds.report<Rocks>(LEVEL, sets: [cave_set()])`.
+pub fn report<W: Levels + sack.World>(text: str, beside: Beside = Beside {}) -> str
 
 /// Compares a level with the types of the world `W`, without loading it.
 pub fn check<W: Levels + sack.World>(level: Level) fails { Bad }
