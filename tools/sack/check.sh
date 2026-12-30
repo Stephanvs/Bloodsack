@@ -62,6 +62,9 @@ test "a recording of the tool opens in the package replay" {
 }
 END
 } > game/run_tests.blood
+# `sound` needs another package of the engine, and the project must still build with it.
+expect 0 "$sack" add sound
+test -f engine/vorbis/package.blood
 expect 2 "$sack" run --offscreen
 expect 0 "$sack" test
 expect 0 "$sack" design
