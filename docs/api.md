@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 94 types and 214 functions. `engine/platform` runs a
+namespace `sack`. The package has 94 types and 226 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -26,6 +26,7 @@ game in a window on Windows.
 | `input` | Keyboard, pointer, and gamepad |
 | `actions` | Named actions that the player can rebind |
 | `scene` | The picture and the UI |
+| `lights` | Lights by name, and the camera that adapts to them |
 | `devices` | Assets, sound, saves, window, and camera |
 | `files` | Files read while the game runs |
 | `sim` | Headless runs |
@@ -1203,6 +1204,9 @@ pub struct WorldText {
     pub size: f32
 }
 
+/// `Sky.light` for a sky that goes with the scene's sun.
+pub const FROM_SUN: f32 = -1.0
+
 /// The sky of a 3D picture: what is behind everything, and the light it sheds on it.
 @derive(Copy, Eq, Show, Dump)
 pub struct Sky {
@@ -1212,8 +1216,9 @@ pub struct Sky {
     pub side: Color = Color { r: 0.8, g: 0.87, b: 0.94, a: 1.0 }
     /// The colour of the land below the horizon. The sun and the sky light it, and it sends light back up.
     pub ground: Color = Color { r: 0.55, g: 0.53, b: 0.5, a: 1.0 }
-    /// How bright the sky is. A night has little, such as 0.02.
-    pub light: f32 = 0.7
+    /// How bright a white part of it is, in candela for each square metre. A clear day has 23,000, dusk 1, and a night
+    /// 0.02. `FROM_SUN` takes what goes with the scene's sun, so a moon makes a night. A scene without a sun has 0.7.
+    pub light: f32 = FROM_SUN
 }
 
 /// What a card shows.
@@ -1232,7 +1237,8 @@ pub struct Card {
     pub size: f32 = 1.0
     pub look: CardLook = CardLook.Soft
     pub area: Area = Area {}
-    /// Its colour as linear light, which may be above 1, and how much it covers in `a`.
+    /// Its colour as linear light, and how much it covers in `a`. 1 is as bright as white paper in the same picture,
+    /// by day and by night, and it may be above 1.
     pub color: Color = Color.WHITE
     /// Adds its light instead of covering what is behind it.
     pub adds: bool = false
@@ -1302,6 +1308,8 @@ pub struct Scene {
     pub sky: Sky = Sky {}
     /// Multiplies all light in the 3D picture. 2 is one stop brighter.
     pub exposure: f32 = 1.0
+    /// The camera adapts to the light at the place that it looks at, as an eye does. Off, `exposure` alone counts.
+    pub adapts: bool = true
     /// Three rows for each joint of every bent model.
     pub joints: Vec<math.Vec4> = []
     pub cards: Vec<Card> = []
@@ -1385,6 +1393,45 @@ pub struct Ui {
 
 /// `ui.text("Score ${score.points}", at: .TopLeft)`.
 pub fn Ui.text(mut u: Ui, text: str, how: UiStyle = UiStyle {})
+```
+
+## `lights.blood`: Lights by name, and the camera that adapts to them
+
+```blood
+/// The sun: `scene.sun(way, sack.Light.sunlight())`. 100,000 lux is a clear noon, 10,000 a low sun, and 400 the
+/// moment it sets.
+pub fn Light.sunlight(lux: f32 = 100000.0) -> Light
+
+/// The moon. 0.25 lux is a full one on a clear night. Films use 1 or 2, so that more shows.
+pub fn Light.moonlight(lux: f32 = 0.25) -> Light
+
+/// A lamp by the number on its box: `Light.lamp(1500.0)`. A dim bulb has 400 lumens, an ordinary one 800, and a
+/// bright one 1500.
+pub fn Light.lamp(lumens: f32 = 800.0, color: Color = WARM) -> Light
+pub fn Light.candle() -> Light
+
+/// A torch in a hand.
+pub fn Light.torch() -> Light
+pub fn Light.campfire() -> Light
+pub fn Light.street_lamp() -> Light
+
+/// A lamp that shines one way, `cone` degrees wide: `Light.spot(2000.0, 40.0)`. A narrower one is brighter, as the
+/// same light goes to a smaller place.
+pub fn Light.spot(lumens: f32 = 1000.0, cone: f32 = 40.0, color: Color = Color.WHITE) -> Light
+
+/// How bright the sky is: `Sky.light`, or what goes with the brightest sun when that is `FROM_SUN`.
+pub fn Scene.sky_light(s: Scene) -> f32
+
+/// The light around the place that the camera looks at, in lux: the suns, the sky, and the lamps that reach it. It is
+/// taken over what the camera sees there, half as wide as the camera is away, so a lamp beside a table fills the eye
+/// from a chair and is one spot among others from across the yard. What stands in the way does not count.
+pub fn Scene.light_there(s: Scene) -> f32
+
+/// What all light in the 3D picture is multiplied by. A white wall in the light of `light_there` then looks almost white.
+pub fn Scene.exposed(s: Scene) -> f32
+
+/// How bright a colour is to the eye, from 0 to 1 for the colours of a screen.
+pub fn Color.brightness(c: Color) -> f32
 ```
 
 ## `devices.blood`: Assets, sound, saves, window, and camera

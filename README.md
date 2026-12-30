@@ -29,6 +29,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/soft/` | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
 | `engine/gpu/` | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
 | `engine/render/` | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
+| `engine/lens/` | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
 | `engine/platform/` | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
 | `engine/cine/` | Cameras for 2D and 3D, blends, shake, and cutscenes written as text. A module in the namespace `cine` |
 | `engine/replay/` | Records a run, plays it again exactly, and compares two runs. Namespace `replay` |
@@ -66,6 +67,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/vgeo_check/` | Flies through a canyon of 842 million triangles, a forest and a crowd, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png), [`sheets/forest.png`](examples/vgeo_check/sheets/forest.png) and [`sheets/crowd.png`](examples/vgeo_check/sheets/crowd.png) show them |
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
+| `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
 | `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
 | `examples/harbour/` | A harbour at night in 3D: models with shadows, lamps, music, sounds, actions and a save, all loaded from files |
 | `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |

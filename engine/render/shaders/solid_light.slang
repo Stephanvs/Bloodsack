@@ -40,6 +40,7 @@ struct Seen
     float3 now : TEXCOORD4;
     float3 last : TEXCOORD5;
     float4 tint : TEXCOORD6;
+    nointerpolation float key : TEXCOORD7;
 };
 
 struct Lit { float3 direct; float3 around; float alpha; Surface s; float open; };
@@ -48,10 +49,11 @@ Lit shade(Seen i, bool front, bool cut)
 {
     Material m = materials[part.material];
     float2 uv = i.uv * m.place.xy + m.place.zw;
-    float4 base = base_map.Sample(uv) * m.base * i.tint;
+    float bias = frame.counts.y;
+    float4 base = base_map.SampleBias(uv, bias) * m.base * i.tint;
     if (cut && base.a < m.cutoff) discard;
-    float3 kind = kind_map.Sample(uv).rgb;
-    float3 bump = normal_map.Sample(uv).rgb * 2 - 1;
+    float3 kind = kind_map.SampleBias(uv, bias).rgb;
+    float3 bump = normal_map.SampleBias(uv, bias).rgb * 2 - 1;
     bump.xy *= m.kind.z;
     float3 flat_n = normalize(i.normal) * (front ? 1 : -1);
     float3 n = flat_n;
@@ -66,16 +68,16 @@ Lit shade(Seen i, bool front, bool cut)
     n = normalize(n + view * max(0, 0.001 - dot(n, view)));
     Lit o;
     o.alpha = base.a;
-    o.open = lerp(1, occlusion_map.Sample(uv).r, m.kind.w);
+    o.open = lerp(1, occlusion_map.SampleBias(uv, bias).r, m.kind.w);
     o.s = surface_of(base.rgb, saturate(m.kind.x * kind.b), m.kind.y * kind.g, n, view, energy);
-    float3 glow = glow_map.Sample(uv).rgb * m.glow.rgb * m.glow.a;
+    float3 glow = glow_map.SampleBias(uv, bias).rgb * m.glow.rgb * m.glow.a;
     if ((m.flags & 1) != 0) {
         // Shown as it was painted: the exposure comes out again.
-        o.direct = base.rgb + glow * frame.expose.x;
+        o.direct = base.rgb + glow * glow_shown(frame);
         o.around = 0;
         return o;
     }
-    o.direct = (light_direct(frame, shadows, shadow, lights, o.s, i.at.xyz, flat_n, i.at.w) + glow) * frame.expose.x;
+    o.direct = light_direct(frame, shadows, shadow, lights, o.s, i.at.xyz, flat_n, i.at.w) * frame.expose.x + glow * glow_shown(frame);
     o.around = light_around(environment, o.s) * o.open * frame.expose.x;
     return o;
 }
@@ -83,7 +85,7 @@ Lit shade(Seen i, bool front, bool cut)
 struct Out
 {
     float4 hdr : SV_Target0;       // direct light and glow
-    float4 ambient : SV_Target1;   // light from the surroundings
+    float4 ambient : SV_Target1;   // light from the surroundings, and the key of the thing in `a`
     float4 surface : SV_Target2;   // folded normal, roughness, occlusion of the material
     float4 albedo : SV_Target3;    // base colour and metallic
     float2 motion : SV_Target4;    // last place minus this one, in texture places
@@ -93,7 +95,7 @@ Out write(Seen i, Lit x)
 {
     Out o;
     o.hdr = float4(min(x.direct, 60000), 1);
-    o.ambient = float4(min(x.around, 60000), 1);
+    o.ambient = float4(min(x.around, 60000), i.key);
     o.surface = float4(fold(x.s.normal), x.s.roughness, x.open);
     o.albedo = float4(x.s.base, x.s.metallic);
     float2 now = i.now.xy / i.now.z, last = i.last.xy / i.last.z;

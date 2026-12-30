@@ -1,0 +1,257 @@
+/// The passes, in the order they run.
+///
+/// | Pass | Where | Makes |
+/// |---|---|---|
+/// | `lens_table` | `.Prepare`, when it changes | `lens_table`: the game's own colour table |
+/// | `lens_grade` | `.Prepare`, when the look changes | `lens_grade`: the film for every colour |
+/// | `lens_rays`, `lens_mirror` | `.Ambient` | `lens_mirror`: what smooth surfaces see of the picture |
+/// | `lens_reflect` | `.Ambient` | puts that in the place of the sky's light in `ambient` |
+/// | `lens_before` | `.Air` | `lens_solid`: the picture before anything see-through |
+/// | `lens_meter` | `.Lens` | `lens_meter`: the exposure, in a buffer |
+/// | `lens_steady` | `.Lens` | `steady`: `hdr` without steps, in the size of the picture |
+/// | `lens_soft`, `lens_focus` | `.Lens`, with an aperture | `lens_focused`: blur of what is out of focus |
+/// | `lens_speed`, `lens_streaks` | `.Lens`, with a shutter | `lens_streaked`: blur of what moves |
+/// | `lens_glow` | `.Lens` | `lens_glow1` to `lens_glow6`: light that the lens scatters |
+/// | `lens_film` | `.Tone` | `picture`, in place of the engine's `tone` |
+///
+/// The engine's `overlay` draws the interface and 2D things after all of them, in the pixels of the window.
+/// Nothing here reads `picture`, so text never gets into the past, the glow or the grain.
+namespace lens
+
+/// The passes and their camera. A program names it after `platform.Native`:
+///
+/// ```
+/// provide { platform.Native, lens.Film, platform.Desktop(options) } {
+///     lens.Camera.set_look(lens.Look.cinema())     // or nothing, for the default look
+///     sack.run<MyGame>()?
+/// }
+/// ```
+pub bundle Film = { Held, Lens }
+
+/// Pictures in the stack of glow. Six reach a tenth of the picture's height.
+const GLOWS: u64 = 6
+
+priv fn glow_name(i: u64) -> str { "lens_glow${i + 1}" }
+
+/// Differs whenever the film does.
+@overflow(wrap)
+priv fn grade_key(l: Look, peak: f32, table: u64) -> u64 {
+    let h: u64 = (14695981039346656037 ^ table) * 1099511628211 ^ l.table.to_bits().to_u64()
+    for x in grade_numbers(l.grade(peak)) { h = (h ^ x.to_bits().to_u64()) * 1099511628211 }
+    h | 1
+}
+
+/// The numbers of `Grade` in `film.slangh`, in its order.
+priv fn grade_numbers(g: Grade) -> Vec<f32> {
+    [g.balance.x, g.balance.y, g.balance.z, g.contrast, g.shade.x, g.shade.y, g.shade.z, g.saturation, g.light.x, g.light.y, g.light.z, g.peak]
+}
+
+/// Draws the passes of this package. It needs a `Camera`, which `Film` brings.
+pub layer Lens: render.Passes needs { render.Passes, gpu.Driver, Camera } {
+    fn list(mut plan: render.Plan) {
+        // The other passes come first, so whatever a game draws into `hdr` at `.Lens` is in the picture.
+        render.Passes.list(mut plan)
+        if !plan.space { return }
+        let shot = Camera.begin(plan.frame, gpu.Driver.now_ns())
+        plan.scale = shot.scale
+        plan.jitter = shot.jitter
+        // Textures may be sharper than one frame could show, because sixteen frames show it together.
+        plan.mip_bias = if shot.truth { -3.0 } else if shot.player.quality == .Raw { 0.0 } else { std.f32.log2(shot.scale) - 0.5 }
+        plan.drop("tone")
+        let (table, table_key) = Camera.table()
+        plan.pass("lens_table", at: .Prepare, by: .Compute, key: table_key, makes: [render.Make { name: "lens_table", size: .Fixed { width: table.side, height: table.side }, shape: .Volume, layers: table.side }])
+        plan.pass("lens_grade", at: .Prepare, by: .Compute, key: grade_key(shot.look, shot.player.peak, table_key), reads: ["lens_table"], makes: [render.Make { name: "lens_grade", size: .Fixed { width: 64, height: 64 }, shape: .Volume, layers: 64 }])
+        plan.pass("lens_before", at: .Air, reads: ["hdr"], makes: [render.Make { name: "lens_solid", format: .Rg11b10Float }])
+        plan.pass("lens_meter", at: .Lens, by: .Compute, reads: ["hdr", "lens_meter.last"], makes: [render.Make { name: "lens_counts", bytes: 512 }, render.Make { name: "lens_meter", bytes: 16, keep: true }])
+        // By both ways, and so the renderer clears what is kept: the rays read it before it was ever written.
+        plan.pass("lens_steady", at: .Lens, by: .Both, reads: ["hdr", "lens_solid", "depth", "motion", "ambient", "steady.last", "lens_past.last", "lens_meter"], makes: [
+            render.Make { name: "steady", size: .Picture, keep: true }, render.Make { name: "lens_past", size: .Picture, keep: true }
+        ])
+        if shot.look.reflections > 0.0 && shot.player.quality != .Raw {
+            plan.pass("lens_rays", at: .Ambient, by: .Compute, reads: ["depth", "surface", "motion", "steady.last"], makes: [render.Make { name: "lens_rays", size: .Half }])
+            // By both ways, so that the renderer can scale what is kept when `plan.scale` changes.
+            plan.pass("lens_mirror", at: .Ambient, by: .Both, reads: ["lens_rays", "depth", "surface", "motion", "lens_mirror.last"], makes: [render.Make { name: "lens_mirror", size: .Half, keep: true }])
+            plan.pass("lens_reflect", at: .Ambient, reads: ["lens_mirror", "depth", "surface", "albedo", "environment", "energy"], writes: ["ambient"])
+        }
+        if shot.look.aperture > 0.0 {
+            plan.pass("lens_soft", at: .Lens, by: .Compute, reads: ["steady", "depth"], makes: [render.Make { name: "lens_soft", size: .HalfPicture }])
+            plan.pass("lens_focus", at: .Lens, by: .Compute, reads: ["steady", "lens_soft", "depth"], makes: [render.Make { name: "lens_focused", size: .Picture }])
+        }
+        if shot.look.shutter > 0.0 {
+            let (w, h) = tiles(plan.width, plan.height)
+            plan.pass("lens_speed", at: .Lens, by: .Compute, reads: ["motion", "depth"], makes: [render.Make { name: "lens_speed", format: .Rgba16Float, size: .Fixed { width: w, height: h } }])
+            plan.pass("lens_streaks", at: .Lens, by: .Compute, reads: [if shot.look.aperture > 0.0 { "lens_focused" } else { "steady" }, "motion", "depth", "lens_speed"], makes: [render.Make { name: "lens_streaked", size: .Picture }])
+        }
+        let light = shot.look.finished()
+        if shot.look.glow > 0.0 {
+            let glows: Vec<render.Make> = []
+            for i in 0..GLOWS {
+                let n: u32 = 2 << i.to_u32()
+                glows.push(render.Make { name: glow_name(i), size: .Fixed { width: std.num.max(plan.width / n, 1), height: std.num.max(plan.height / n, 1) }, format: .Rgba16Float })
+            }
+            plan.pass("lens_glow", at: .Lens, reads: [light.clone()], makes: glows)
+        }
+        plan.pass("lens_film", at: .Tone, reads: [light.clone(), if shot.look.glow > 0.0 { glow_name(0) } else { light.clone() }, "lens_grade", "lens_meter"], writes: ["picture"])
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        let shot = Camera.shot()
+        match f.name {
+            "lens_table" => {
+                let (table, _) = Camera.table()
+                let t = f.texture("lens_table")
+                let staging = g.staging(table.side * (table.side * table.side * 8 + 512))?
+                for b in 0..table.side { staging.image(g, t, table.slice(b), layer: b) }
+                staging.flush(g, mut c)
+                g.release_staging(move staging)
+            }
+            "lens_grade" => grade(mut g, mut c, mut f, shot)?
+            "lens_before" => f.cover(mut g, mut c, .{}) { before_fs() }?
+            "lens_meter" => {
+                if Camera.problem() is .Some(why) { f.refuse(why) }
+                meter(mut g, mut c, mut f, shot)?
+                listen(g, mut f)?
+            }
+            "lens_steady" => {
+                let how: f32 = if shot.truth { 1.0 } else if shot.player.quality == .Raw { 2.0 } else { 0.0 }
+                steady(mut g, mut c, mut f, [how, shot.index.to_f32(), 0.0, 0.0, 32.0, 10.0, 1.25, 20.0 / (shot.scale * shot.scale)])?
+            }
+            "lens_rays" => f.compute(mut g, mut c, .{}) { rays_cs() }?
+            "lens_mirror" => f.compute(mut g, mut c, .{}) { mirror_cs() }?
+            "lens_reflect" => f.cover(mut g, mut c, blend: .Add, numbers: [shot.look.reflections, 0.0, 0.0, 0.0]) { reflect_fs() }?
+            "lens_soft" => f.compute(mut g, mut c, numbers: blur_numbers(shot.look, f.view)) { soft_cs() }?
+            "lens_focus" => f.compute(mut g, mut c, numbers: blur_numbers(shot.look, f.view)) { focus_cs() }?
+            "lens_speed" | "lens_streaks" => {
+                let (w, h) = tiles(f.view.picture_width, f.view.picture_height)
+                let numbers: Vec<f32> = [shot.look.shutter / 360.0, LONGEST, w.to_f32(), h.to_f32()]
+                if f.name == "lens_speed" { f.compute(mut g, mut c, numbers: numbers) { speed_cs() }? } else { f.compute(mut g, mut c, numbers: numbers) { streaks_cs() }? }
+            }
+            "lens_glow" => glow(mut g, mut c, mut f, shot.look.finished())?
+            "lens_film" => {
+                let l = shot.look
+                let sharp = if shot.truth || shot.player.quality == .Raw { 0.0 } else { l.sharpness }
+                f.cover(mut g, mut c, numbers: [l.glow, sharp, l.vignette, l.fringe, l.grain, (f.view.frame % 1024).to_f32(), 0.0, 0.0]) { film_fs() }?
+            }
+            _ => render.Passes.run(mut g, mut c, mut f)?
+        }
+    }
+}
+
+priv fn grade(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, shot: Shot) needs { gpu.Driver, Camera } fails { gpu.Error } {
+    let numbers = grade_numbers(shot.look.grade(shot.player.peak))
+    let own = f.sampled("lens_table")
+    let share = if Camera.table().1 == 1 { 0.0 } else { shot.look.table }
+    for x in [share, own.texture.height.to_f32(), 0.0, 0.0] { numbers.push(x) }
+    let x = f.compute_pipeline(mut g, "lens_grade") { => grade_cs() }?
+    c.compute_floats(1, numbers)
+    let p = c.compute([gpu.TextureWrite { texture: f.texture("lens_grade") }], [])
+    p.bind(x)
+    p.textures([own])
+    p.dispatch(16, 16, 16)
+    p.end()
+}
+
+priv fn meter(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, shot: Shot) needs { gpu.Driver } fails { gpu.Error } {
+    let clear = f.compute_pipeline(mut g, "lens_meter, clear") { => meter_clear_cs() }?
+    let count = f.compute_pipeline(mut g, "lens_meter, count") { => meter_count_cs() }?
+    let settle = f.compute_pipeline(mut g, "lens_meter") { => meter_cs() }?
+    let (counts, now) = (f.buffer("lens_counts"), f.buffer("lens_meter"))
+    let p = c.compute([], [counts])
+    p.bind(clear)
+    p.dispatch(2)
+    p.end()
+    let p = c.compute([], [counts])
+    p.bind(count)
+    p.textures([f.sampled("hdr")])
+    p.dispatch((f.view.width + 31) / 32, (f.view.height + 31) / 32)
+    p.end()
+    let l = shot.look
+    c.compute_floats(1, [AIM, l.adapt, -l.most_closed, l.most_open, l.close_speed, l.open_speed, if l.adapt == 0.0 || !f.view.adapts { 1.0 } else { 0.0 }, l.stops, l.calm, 0.0, 0.0, 0.0])
+    let p = c.compute([], [now])
+    p.bind(settle)
+    // Without a past the shader does not read the second one. It must still be a buffer with something in it,
+    // and not the first one again, because SDL loses count of a buffer that one pass binds twice.
+    p.buffers([counts, if f.view.steady { f.buffer("lens_meter.last") } else { f.world.lights }])
+    p.dispatch(1)
+    p.end()
+}
+
+priv fn steady(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, numbers: Vec<f32>) needs { gpu.Driver } fails { gpu.Error } {
+    let x = f.compute_pipeline(mut g, "lens_steady") { => steady_cs() }?
+    let (now, past) = (f.texture("steady"), f.texture("lens_past"))
+    let read = [f.whole("hdr"), f.whole("lens_solid"), f.whole("depth"), f.whole("motion"), f.whole("ambient"), f.sampled("steady.last"), f.whole("lens_past.last")]
+    c.compute_floats(1, numbers)
+    let p = c.compute([gpu.TextureWrite { texture: now }, gpu.TextureWrite { texture: past }], [])
+    p.bind(x)
+    p.textures(read)
+    p.buffers([f.buffer("lens_meter")])
+    p.dispatch((now.width + 7) / 8, (now.height + 7) / 8)
+    p.end()
+}
+
+/// Asks for the exposure of the last frame, and takes an answer that has arrived. It never waits.
+priv fn listen(g: gpu.Gpu, mut f: render.Frame) needs { gpu.Driver, Camera } fails { gpu.Error } {
+    // `gpu.Download` must be taken before the program ends, and a layer that closes has no GPU to take it
+    // with. The driver's own number can be left behind: closing the GPU frees what it stands for.
+    if Camera.waiting() is .Some(r) {
+        if !gpu.Driver.is_read(g.id(), r) { return }
+        let numbers: Vec<f32> = []
+        let bytes = std.bytes.Reader.new(gpu.Driver.finish_read(g.id(), r, 16)?)
+        while bytes.u32_le() is .Some(x) { numbers.push(std.f32.from_bits(x)) }
+        Camera.heard(numbers)
+        Camera.wait_for(.None)
+    }
+    if f.view.steady { Camera.wait_for(.Some(gpu.Driver.start_read(g.id(), f.buffer("lens_meter.last"), 0, 16)?)) }
+}
+
+/// How much less a bright texel counts in the first step of the glow. Above 0 a tiny light flickers less and
+/// loses light.
+const DAMP: f32 = 0.01
+
+/// The longest streak of a moving thing, as a share of the picture's height.
+const LONGEST: f32 = 0.06
+/// The widest circle of something out of focus, as a radius and a share of the picture's height.
+const WIDEST: f32 = 0.02
+
+/// Squares of 16 pixels that cover a picture.
+priv fn tiles(width: u32, height: u32) -> (u32, u32) { ((width + 15) / 16, (height + 15) / 16) }
+
+/// The texture that holds the light once the lens has blurred it.
+priv fn Look.finished(l: Look) -> str { if l.shutter > 0.0 { "lens_streaked" } else if l.aperture > 0.0 { "lens_focused" } else { "steady" } }
+
+/// The blur of a thin lens, as `soft.slang` wants it. A point at infinity becomes a circle of
+/// `aperture / (2 * focus * tan(fov / 2))` of the picture's height.
+priv fn blur_numbers(l: Look, v: render.View) -> Vec<f32> {
+    [l.focus, l.aperture / 1000.0 / (4.0 * l.focus * std.f32.tan(v.fov * 0.5)), std.num.max(v.picture_height.to_f32() * WIDEST, 2.0), 0.0]
+}
+
+/// Down the stack and up again. On the way up each picture gives its share to the next larger one.
+priv fn glow(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, light: str) needs { gpu.Driver } fails { gpu.Error } {
+    let down = f.pipeline(mut g, "lens_glow, down") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: glow_down_fs(), outputs: [gpu.Output { format: .Rgba16Float }] } }?
+    let up = f.pipeline(mut g, "lens_glow, up") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: glow_up_fs(), outputs: [gpu.Output { format: .Rgba16Float, blend: .Alpha }] } }?
+    let from_ = f.texture(light)
+    for i in 0..GLOWS {
+        let to = f.texture(glow_name(i))
+        c.fragment_uniform(1, [1.0 / from_.width.to_f32(), 1.0 / from_.height.to_f32(), if i == 0 { DAMP } else { 0.0 }, 0.0])
+        let p = c.render([gpu.ColorTarget { texture: to, clear: .Some([0.0, 0.0, 0.0, 1.0]), fresh: true }])
+        p.bind(down)
+        p.textures([gpu.Sampled { texture: from_, sampler: f.smooth }])
+        p.draw(3)
+        p.end()
+        from_ = to
+    }
+    for k in 1..GLOWS {
+        let i = GLOWS - 1 - k
+        let to = f.texture(glow_name(i))
+        c.fragment_uniform(1, [1.0 / from_.width.to_f32(), 1.0 / from_.height.to_f32(), 0.0, 0.65])
+        let p = c.render([gpu.ColorTarget { texture: to }])
+        p.bind(up)
+        p.textures([gpu.Sampled { texture: from_, sampler: f.smooth }])
+        p.draw(3)
+        p.end()
+        from_ = to
+    }
+}
+
+/// The brightness that the meter takes for ordinary: the mean, in stops, of the gallery's scenes in the sun.
+const AIM: f32 = 0.3

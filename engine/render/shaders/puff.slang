@@ -54,5 +54,5 @@ float4 puff_fs(PuffOut i) : SV_Target
     if (to <= from_) discard;
     float thick = i.color.a * (inside(to, closest2, i.ball.w) - inside(from_, closest2, i.ball.w));
     float cover = 1 - exp(-thick);
-    return float4(min(i.color.rgb * cover * frame.expose.x, 60000), cover);
+    return float4(min(i.color.rgb * cover * glow_shown(frame), 60000), cover);
 }

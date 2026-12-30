@@ -51,7 +51,16 @@ struct Seen
     float3 now : TEXCOORD4;      // clip x, y and w without jitter
     float3 last : TEXCOORD5;
     float4 tint : TEXCOORD6;
+    nointerpolation float key : TEXCOORD7;
 };
+
+// A number from 1 to 1023 for the thing a pixel shows, the same each frame, so a pass with a history can
+// tell one thing from another. Two things share one now and then.
+float key_of(uint4 ids)
+{
+    uint h = ids.z * 0x9E3779B1u ^ ids.w * 0x85EBCA77u ^ ids.x * 0xC2B2AE3Du;
+    return float((h ^ h >> 15) % 1023 + 1);
+}
 
 Seen see(Instance x, Corner c, float3 here, float3 before, float3 normal, float3 tangent)
 {
@@ -65,6 +74,7 @@ Seen see(Instance x, Corner c, float3 here, float3 before, float3 normal, float3
     o.now = mul(vframe.to_clip_now, float4(at, 1)).xyw;
     o.last = mul(vframe.to_clip_last, float4(move(x.last, before), 1)).xyw;
     o.tint = x.tint;
+    o.key = key_of(x.ids);
     return o;
 }
 

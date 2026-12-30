@@ -29,8 +29,8 @@ Out given_fs(Cover i)
     float3 view = normalize(frame.eye.xyz - at);
     float3 seen = normalize(n + view * max(0, 0.001 - dot(n, view)));
     Surface s = surface_of(a.rgb, a.a, g.z, seen, view, energy);
-    float3 direct = light_direct(frame, shadows, shadow, lights, s, at, n, view_distance(frame, d)) + glow.SampleLevel(i.uv, 0).rgb;
-    o.hdr = float4(min(direct * frame.expose.x, 60000), 1);
+    float3 direct = light_direct(frame, shadows, shadow, lights, s, at, n, view_distance(frame, d)) * frame.expose.x + glow.SampleLevel(i.uv, 0).rgb * glow_shown(frame);
+    o.hdr = float4(min(direct, 60000), 1);
     o.ambient = float4(min(light_around(environment, s) * g.w * frame.expose.x, 60000), 1);
     return o;
 }

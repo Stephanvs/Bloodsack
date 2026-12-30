@@ -1,0 +1,276 @@
+/// Reflections, focus and streaks against a truth, and what glow does to the light of a picture.
+namespace lens_check
+
+/// Whether a pixel of the hall shows the floor and no ball. The camera has no jitter here.
+priv fn shows_floor(x: u64, y: u64, w: u64, h: u64) -> bool {
+    let (from_, to) = (reference.V3 { x: 0.0, y: 1.5, z: 6.0 }, reference.V3 { x: 0.0, y: 0.75, z: 0.0 })
+    let ahead = to.sub(from_).unit()
+    let right = ahead.cross(reference.V3.Y).unit()
+    let up = right.cross(ahead)
+    let tall = (20.0 * std.f64.PI / 180.0).tan()
+    let way = ahead.along(right, ((x.to_f64() + 0.5) / w.to_f64() * 2.0 - 1.0) * tall * w.to_f64() / h.to_f64()).along(up, (1.0 - (y.to_f64() + 0.5) / h.to_f64() * 2.0) * tall).unit()
+    if way.y > -0.02 { return false }
+    for i in 0..truth.BALLS {
+        let c = truth.ball(i).pos.sub(from_)
+        let near = c.dot(way)
+        // A little wider than the ball, so its edge does not count.
+        if c.dot(c) - near * near < 0.63 * 0.63 { return false }
+    }
+    true
+}
+
+/// One line for each floor: the mean FLIP error of the pixels that show the floor, without and with mirror
+/// images. `noise` is how far a second run of the path tracer is. The folder holds what `lens_check.truth.main`
+/// wrote.
+pub fn mirrors(mut s: Studio, folder: str) -> str needs { gpu.Driver, render.Passes, lens.Camera, std.sys.Fs } fails { gpu.Error, Unknown, std.sys.IoError } {
+    let (w, h) = (truth.WIDTH, truth.HEIGHT)
+    let out = "floor         sky only  mirrored  noise\n"
+    for i in 0..truth.FLOORS.len() {
+        let f = truth.FLOORS[i]
+        let want = developed(read_truth("$folder/hall_${i}_1.pfm")?)
+        let noise = floor_error(want, developed(read_truth("$folder/hall_${i}_2.pfm")?), w, h)
+        let .Ok(a) = (try gallery.adopt(truth.hall(f.1, f.2))) else { fail Unknown { why: "the renderer cannot show the hall" } }
+        for m in a.models { s.r.add_model(mut s.g, "${m.path}/$i", m.model)? }
+        let scene = a.scene
+        for m in mut scene.models { m.path = "${m.path}/$i" }
+        let sky = sack.Color.rgb(picked(0.6), picked(0.75), 1.0)
+        scene.sky = sack.Sky { top: sky, side: sky, light: 1.0, ground: sack.Color.rgb(0.6, 0.6, 0.6) }
+        scene.adapts = false
+        let scores: Vec<f64> = []
+        for share in [0.0f32, 1.0] {
+            let mine = s.still(scene, width: w.to_u32(), height: h.to_u32(), look: lens.Look { reflections: share, ..lens.Look.plain() }, frames: 64)?
+            save("$folder/hall_${i}_${if share > 0.0 { "mirrored" } else { "sky" }}.png", mine)?
+            scores.push(floor_error(want, picture_of(mine), w, h))
+        }
+        if (try want.to_png(1.0)) is .Ok(png) { std.sys.Fs.write("$folder/hall_${i}_truth.png", png.clone())? }
+        out.push("${padded(f.0, 13)} ${fixed(scores[0].to_f32(), 4)}    ${fixed(scores[1].to_f32(), 4)}    ${fixed(noise.to_f32(), 4)}\n")
+    }
+    out
+}
+
+priv fn read_truth(path: str) -> reference.Picture needs { std.sys.Fs } fails { Unknown } {
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { fail Unknown { why: "there is no $path. Run `blood run --release lens_check.truth.main -- FOLDER` first" } }
+    let .Ok(p) = (try reference.Picture.from_pfm(bytes)) else { fail Unknown { why: "$path is damaged" } }
+    p
+}
+
+/// Light of the path tracer through this package's film.
+priv fn developed(p: reference.Picture) -> reference.Picture {
+    let g = lens.Grade {}
+    reference.Picture { width: p.width, height: p.height, pixels: [g.develop(c.scale(truth.EXPOSURE)) for c in p.pixels] }
+}
+
+priv fn picked(x: f64) -> f32 { reference.srgb_from_linear(x).to_f32() }
+
+priv fn floor_error(want: reference.Picture, got: reference.Picture, w: u64, h: u64) -> f64 {
+    let .Ok(map) = (try reference.error_map(want, got, .Standard)) else { return 1.0 }
+    let (sum, count) = (0.0f64, 0.0f64)
+    for y in 0..h {
+        for x in 0..w {
+            if !shows_floor(x, y, w, h) { continue }
+            sum += map.values[y * w + x]
+            count += 1.0
+        }
+    }
+    sum / std.num.max(count, 1.0)
+}
+
+/// Averages `count` frames of a scene that changes from one to the next.
+priv fn Studio.mean(mut s: Studio, count: u32, look: lens.Look, scene_at: u32 -> sack.Scene) -> image.Image needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error } {
+    lens.Camera.set_look(look)
+    lens.Camera.set_player(lens.Player {})
+    lens.Camera.set_truth(true)
+    let t = s.canvas(480, 270)?
+    s.r.cut = true
+    for i in 0..count { s.frame(scene_at(i), t)? }
+    lens.Camera.set_truth(false)
+    let pixels = s.g.read_texture(t)?
+    s.g.release_texture(t)
+    image.Image { w: 480, h: 270, pixels }
+}
+
+const FOCUS: f32 = 6.8
+const APERTURE: f32 = 150.0
+
+/// The gallery's boxes with something close to the camera, seen through a point `off` of the lens opening.
+priv fn table_top(base: sack.Scene, off: math.Vec2) -> sack.Scene {
+    let s = base.clone()
+    s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.95, 1.05, 4.3), rotation: math.Quat.from_rotation_y(0.4), scale: 0.45 }, color: sack.Color.rgb(0.2, 0.7, 0.4))
+    let ahead = s.eye.target.sub(s.eye.pos).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(ahead)
+    let sharp = s.eye.pos.add(ahead.scale(FOCUS))
+    s.eye.pos = s.eye.pos.add(right.scale(off.x)).add(up.scale(off.y))
+    s.eye.target = sharp
+    s
+}
+
+/// The fast ball and the spinning bar at any moment, in frames.
+priv fn rush_at(base: sack.Scene, t: f32) -> sack.Scene {
+    let s = base.clone()
+    s.model(sack.BALL, sack.Transform3 { pos: math.Vec3.new(-3.2 + 0.24 * t, 1.1, 2.0), scale: 0.8 }, color: sack.Color.rgb(1.0, 0.95, 0.2), key: 71)
+    s.model(gallery_bar(), sack.Transform3 { pos: math.Vec3.new(1.2, 1.8, 2.2), rotation: math.Quat.from_rotation_z(0.11 * t) }, color: sack.Color.rgb(0.1, 0.1, 0.12), key: 72)
+    s
+}
+
+/// Two lines: a lens with an opening against the mean of 400 points of it, and an open shutter against the
+/// mean of 200 moments. `without` is the picture with the effect turned off.
+pub fn blurs(mut s: Studio, folder: str) -> str needs { gpu.Driver, render.Passes, lens.Camera, std.sys.Fs } fails { gpu.Error, Unknown, std.sys.IoError } {
+    s.r.add_model(mut s.g, "lens/bar", bar())?
+    let base = s.scene("solids")?
+    let plain = lens.Look.plain()
+    let lens_truth = s.mean(400, plain) { i =>
+        let (r, a) = (std.f32.sqrt((i.to_f32() + 0.5) / 400.0) * APERTURE / 2000.0, i.to_f32() * 2.3999632)
+        table_top(base, math.Vec2.new(std.f32.cos(a) * r, std.f32.sin(a) * r))
+    }?
+    let flat = s.still(table_top(base, math.Vec2.ZERO), look: plain)?
+    let soft = s.still(table_top(base, math.Vec2.ZERO), look: lens.Look { focus: FOCUS, aperture: APERTURE, ..plain })?
+    let moment: f32 = 10.0
+    let time_truth = s.mean(200, plain) { i => rush_at(base, moment + ((i.to_f32() + 0.5) / 200.0 - 0.5) * 0.5) }?
+    let stopped = s.run(base, plain, moment)?
+    let streaked = s.run(base, lens.Look { shutter: 180.0, ..plain }, moment)?
+    let out = "effect         without  with\n"
+    for x in [("focus", lens_truth, flat, soft), ("streaks", time_truth, stopped, streaked)] {
+        out.push("${padded(x.0, 14)} ${flip_of(x.1, x.2)}   ${flip_of(x.1, x.3)}\n")
+        if folder != "" {
+            save("$folder/${x.0}_truth.png", x.1)?
+            save("$folder/${x.0}_without.png", x.2)?
+            save("$folder/${x.0}_with.png", x.3)?
+            if (try reference.error_map(picture_of(x.1), picture_of(x.3), .Standard)) is .Ok(m) && (try m.heat().to_png(1.0)) is .Ok(png) { std.sys.Fs.write("$folder/${x.0}_error.png", png.clone())? }
+        }
+    }
+    out
+}
+
+priv fn flip_of(truth: image.Image, got: image.Image) -> str {
+    if (try reference.compare(picture_of(truth), picture_of(got), .Standard)) is .Ok(q) { fixed(q.flip.to_f32(), 4) } else { "-" }
+}
+
+/// Plays the fast ball up to a moment.
+priv fn Studio.run(mut s: Studio, base: sack.Scene, look: lens.Look, to: f32) -> image.Image needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error } {
+    lens.Camera.set_look(look)
+    lens.Camera.set_player(lens.Player {})
+    let t = s.canvas(480, 270)?
+    s.r.cut = true
+    for i in 0..41u32 { s.frame(rush_at(base, to - 40.0 + i.to_f32()), t)? }
+    let pixels = s.g.read_texture(t)?
+    s.g.release_texture(t)
+    image.Image { w: 480, h: 270, pixels }
+}
+
+/// A glowing ball in the dark, from smaller than a pixel to a tenth of the picture. `kept` is the light of the
+/// glow over the light of the picture it was made from: 1 loses nothing. `flicker` is how much the light of
+/// the glow changes from frame to frame while the ball drifts by a third of a pixel each time.
+pub fn glows(mut s: Studio) -> str needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error, Unknown } {
+    let lamp = render.Model.ball_of(0.5, 24, render.Material { glow: sack.Color { r: 40.0, g: 24.0, b: 8.0, a: 1.0 } })
+    s.r.add_model(mut s.g, "lens/lamp", lamp)?
+    lens.Camera.set_look(lens.Look { glow: 0.04, ..lens.Look.plain() })
+    lens.Camera.set_player(lens.Player {})
+    let out = "width in pixels  kept    flicker of the glow, and of the picture\n"
+    let t = s.canvas(480, 270)?
+    // One pixel is 5 cm wide at this distance.
+    for width in [0.5f32, 2.0, 8.0, 27.0] {
+        let kept: Vec<f32> = []
+        for name in ["steady", "lens_glow1"] {
+            s.r.show = name.clone()
+            s.r.cut = true
+            let sums: Vec<f32> = []
+            for i in 0..40u32 {
+                let scene = sack.Scene.new()
+                scene.sky.light = 0.0
+                scene.adapts = false
+                scene.eye = sack.Eye3 { pos: math.Vec3.ZERO, target: math.Vec3.NEG_Z, fov: 45.0 }
+                scene.model(sack.Model { path: "lens/lamp" }, sack.Transform3 { pos: math.Vec3.new(0.0167 * i.to_f32(), 0.011 * i.to_f32(), -16.3), scale: width * 0.05 }, key: 9)
+                s.frame(scene, t)?
+                if i < 24 { continue }
+                let .Some(x) = s.r.texture(name) else { continue }
+                sums.push(total(s.g.read_texture(x)?) * (480.0 / x.width.to_f32()) * (270.0 / x.height.to_f32()))
+            }
+            let mean = 0.0f32
+            for x in sums { mean += x / sums.len().to_f32() }
+            let change = 0.0f32
+            for k in 1..sums.len() { change += (sums[k] - sums[k - 1]).abs() / mean / (sums.len() - 1).to_f32() }
+            kept.push(mean)
+            kept.push(change)
+        }
+        out.push("${padded(fixed(width, 1), 16)} ${fixed(kept[2] / kept[0], 3)}   ${fixed(kept[3], 4)}   ${fixed(kept[1], 4)}\n")
+    }
+    s.r.show = ""
+    s.g.release_texture(t)
+    out
+}
+
+/// The brightness of every pixel of a 16-bit float texture, added up.
+priv fn total(b: Vec<u8>) -> f32 {
+    let sum = 0.0f64
+    for i in 0..b.len() / 8 { sum += (half(b, i * 8) * 0.2126 + half(b, i * 8 + 2) * 0.7152 + half(b, i * 8 + 4) * 0.0722).to_f64() }
+    sum.to_f32()
+}
+
+/// A 16-bit float.
+fn half(b: [u8], at: u64) -> f32 {
+    let x = b[at].to_u32() | (b[at + 1].to_u32() << 8)
+    let e = (x >> 10) & 31
+    let m = (x & 1023).to_f32()
+    if e == 0 { m / 16777216.0 } else { (1.0 + m / 1024.0) * std.f32.pow(2.0, e.to_f32() - 15.0) }
+}
+
+/// The largest number in each channel of a texture between two passes, with every effect on, while a ball
+/// crosses the hall. It shows at once which pass gives nothing.
+pub fn peek(mut s: Studio, folder: str, only: str) -> str needs { gpu.Driver, render.Passes, lens.Camera, std.sys.Fs } fails { gpu.Error, Unknown, std.sys.IoError } {
+    let .Ok(a) = (try gallery.adopt(truth.hall(0.05, true))) else { return "" }
+    for m in a.models { s.r.add_model(mut s.g, m.path, m.model)? }
+    lens.Camera.set_look(lens.Look { shutter: 180.0, aperture: 100.0, focus: 6.0 })
+    let t = s.canvas(480, 270)?
+    let out = ""
+    for name in ["motion", "steady", "lens_rays", "lens_mirror", "lens_speed", "lens_soft", "lens_focused", "lens_streaked", "lens_glow1"] {
+        if only != "" && only != name { continue }
+        s.r.show = name.clone()
+        s.r.cut = true
+        for i in 0..20u32 { s.frame(rush_at(a.scene, i.to_f32()), t)? }
+        let .Some(x) = s.r.texture(name) else { continue }
+        let bytes = s.g.read_texture(x)?
+        let most = [0.0f32; 4]
+        let channels = x.format.bytes().to_u64() / 2
+        for k in 0..bytes.len() / 2 {
+            let raw = half(bytes, k * 2)
+            let v = if bytes[k * 2 + 1] >= 128 { half([bytes[k * 2], bytes[k * 2 + 1] & 127], 0) } else { raw }
+            if v > most[k % channels] { most[k % channels] = v }
+        }
+        out.push("${padded(name, 14)} ${x.width} by ${x.height}: ${fixed(most[0], 4)} ${fixed(most[1], 4)} ${fixed(most[2], 4)} ${fixed(most[3], 4)}\n")
+        if folder != "" { save("$folder/peek_$name.png", image.Image { w: 480, h: 270, pixels: s.g.read_texture(t)? })? }
+    }
+    s.r.show = ""
+    s.g.release_texture(t)
+    if only == "" { out.push(s.r.plan()) }
+    out
+}
+
+/// How far the film on the GPU is from `lens.Grade.develop`, in steps of the screen of 255: the worst channel of
+/// 24 glowing boxes in grey, gold and blue, from five stops below 1 to five and a half above.
+pub fn film_error(mut s: Studio, look: lens.Look) -> f64 needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error } {
+    let lights: Vec<math.Vec3> = []
+    for c in [math.Vec3.ONE, math.Vec3.new(1.0, 0.55, 0.2), math.Vec3.new(0.03, 0.1, 1.0)] { for k in 0..8u32 { lights.push(c.scale(std.f32.pow(2.0, k.to_f32() * 1.5 - 5.0))) } }
+    let scene = sack.Scene.new()
+    scene.sky.light = 0.0
+    scene.adapts = false
+    scene.eye = sack.Eye3 { pos: math.Vec3.new(0.0, 0.0, 10.0), target: math.Vec3.ZERO, fov: 45.0 }
+    for i in 0..lights.len() {
+        let l = lights[i]
+        s.r.add_model(mut s.g, "film/$i", render.Model.box(math.Vec3.ONE, render.Material { color: sack.Color.BLACK, glow: sack.Color { r: l.x, g: l.y, b: l.z, a: 1.0 }, flat: true }))?
+        scene.model(sack.Model { path: "film/$i" }, sack.Transform3 { pos: math.Vec3.new((i % 8).to_f32() * 1.5 - 5.25, 1.5 - (i / 8).to_f32() * 1.5, 0.0) })
+    }
+    let shot = s.still(scene, look: look)?
+    let g = look.grade()
+    let worst = 0.0f64
+    for i in 0..lights.len() {
+        // 270 pixels show 2 * 9.5 * tan(22.5 degrees) metres at the front of the boxes.
+        let scale = 270.0f32 / (2.0 * 9.5 * 0.41421356)
+        let x = (240.0 + ((i % 8).to_f32() * 1.5 - 5.25) * scale).to_u64()
+        let y = (135.0 - (1.5 - (i / 8).to_f32() * 1.5) * scale).to_u64()
+        let want = g.develop(lights[i])
+        let at = (y * 480 + x) * 4
+        for k in [(0u64, want.x), (1, want.y), (2, want.z)] { worst = std.num.max(worst, (shot.pixels[at + k.0].to_f64() - reference.srgb_from_linear(k.1.to_f64()) * 255.0).abs()) }
+    }
+    worst
+}

@@ -40,6 +40,7 @@ MODULES = {
         ("input", "Keyboard, pointer, and gamepad"),
         ("actions", "Named actions that the player can rebind"),
         ("scene", "The picture and the UI"),
+        ("lights", "Lights by name, and the camera that adapts to them"),
         ("devices", "Assets, sound, saves, window, and camera"),
         ("files", "Files read while the game runs"),
         ("sim", "Headless runs"),

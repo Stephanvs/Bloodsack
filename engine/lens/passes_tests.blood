@@ -1,0 +1,155 @@
+/// The passes on a GPU that draws nothing: the plan, the order, and every call checked.
+namespace lens
+
+priv fn world() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.model(sack.GROUND, sack.Transform3 {})
+    s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, 0.5, 0.0) }, key: 1)
+    s.sun(math.Vec3.new(-0.5, -1.0, -0.4))
+    s
+}
+
+priv fn draw(mut r: render.Renderer, mut g: gpu.Gpu, s: sack.Scene, t: gpu.Texture) -> str needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, s, t)
+    let sent = try c.submit()
+    if drawn is .Err(e) { return "${e.what}: ${e.why}" }
+    if sent is .Err(e) { return "${e.what}: ${e.why}" }
+    ""
+}
+
+priv fn target(mut g: gpu.Gpu) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } { g.texture(gpu.TextureSpec { width: 320, height: 180, uses: gpu.TextureUse { sampled: true, target: true } })? }
+
+test "without a word a frame gets every pass that makes it better, and the interface comes last" {
+    provide { gpu.Sim, render.Engine, Film } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        for _ in 0..4 { assert draw(mut r, mut g, world(), t)? == "" }
+        let plan = r.plan()
+        for name in ["lens_grade", "lens_reflect", "lens_before", "lens_meter", "lens_steady", "lens_glow", "lens_film"] { assert plan.contains(" $name: ") }
+        // What a picture may do without is off, and the engine's own curve is gone.
+        for name in ["lens_focus", "lens_streaks", "tone"] { assert !plan.contains(" $name: ") }
+        let lines = plan.lines()
+        assert lines[lines.len() - 2].starts_with("Tone: lens_film") && lines[lines.len() - 1].starts_with("Overlay: overlay")
+        // Nothing reads the finished picture, so text cannot get into the past or the glow.
+        for l in lines { assert !l.split(" -> ")[0].contains("picture") }
+        r.close(g)
+    }
+}
+
+test "a 2D picture is left alone" {
+    provide { gpu.Sim, render.Engine, Film } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = sack.Scene.new()
+        s.shape(sack.Shape2.circle(math.Vec2.ZERO, 10.0))
+        assert draw(mut r, mut g, s, t)? == ""
+        assert r.plan() == "Tone: clear: nothing -> picture\nOverlay: overlay: nothing -> picture\n"
+        r.close(g)
+    }
+}
+
+test "every effect, quality and change of size draws without a mistake, and the past survives a change of quality" {
+    provide { gpu.Sim, render.Engine, Film } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = world()
+        Camera.set_look(Look { aperture: 50.0, ..Look.cinema() })
+        assert draw(mut r, mut g, s, t)? == ""
+        for q in [Quality.Native, .Fine, .Balanced, .Fast, .Native] {
+            Camera.set_player(Player { quality: q })
+            assert draw(mut r, mut g, s, t)? == ""
+            assert r.frame.view.width == std.f32.round(320.0 * q.scale()).to_u32() && r.frame.view.picture_width == 320
+            assert r.frame.view.steady
+        }
+        assert r.plan().contains(" lens_focus: ") && r.plan().contains(" lens_streaks: ")
+        Camera.set_player(Player { quality: .Raw })
+        assert draw(mut r, mut g, s, t)? == ""
+        r.close(g)
+    }
+}
+
+test "a look with a mistake stops the frame and says which number is wrong" {
+    provide { gpu.Sim, render.Engine, Film } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = world()
+        Camera.set_look(Look { contrast: 12.0 })
+        assert draw(mut r, mut g, s, t)? == "draw the pass `lens_meter`: `Look.contrast` is 12.0. Give it a number from 0.2 to 3.0"
+        Camera.set_look(Look {})
+        assert draw(mut r, mut g, world(), t)? == ""
+        r.close(g)
+    }
+}
+
+test "the exposure comes back some frames later, and no frame waits for it" {
+    provide { gpu.Sim, render.Engine, Film } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        assert Camera.reading() == Reading {}
+        for _ in 0..3 { assert draw(mut r, mut g, world(), t)? == "" }
+        // The simulator runs no shaders, so its meter reads 0. That it reads at all is the point.
+        assert Camera.reading().exposure == 0.0
+        r.close(g)
+    }
+}
+
+test "shifts fill a pixel evenly around its middle" {
+    for scale in [1.0f32, 0.667, 0.5] {
+        let count = std.f32.ceil(16.0 / (scale * scale)).to_u32()
+        let sum = math.Vec2.ZERO
+        for i in 0..count {
+            let j = jitter(i, scale)
+            assert j.x.abs() < 0.55 && j.y.abs() < 0.55
+            sum = sum.add(j)
+        }
+        assert sum.length() / count.to_f32() < 0.0001
+        assert jitter(0, scale) == jitter(count, scale)
+    }
+}
+
+/// A pass of a game's own, as the package doc of `engine/render` shows one.
+priv layer Dark: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut plan: render.Plan) {
+        if plan.space { plan.pass("dark", at: .Lens, writes: ["hdr"]) }
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "dark" { return render.Passes.run(mut g, mut c, mut f)? }
+        f.cover(mut g, mut c, blend: .Multiply) { gpu.Shader { name: "dark_fs", stage: .Fragment, dxil: [], spirv: [], uniforms: 1 } }?
+    }
+}
+
+test "a pass that a game adds at `.Lens` is in the picture, whichever of the two is named first" {
+    let plans: Vec<str> = []
+    provide { gpu.Sim, render.Engine, Film, Dark } { plans.push(planned()?) }
+    provide { gpu.Sim, render.Engine, Dark, Film } { plans.push(planned()?) }
+    // Naming the passes before the engine's own is a mistake that costs nothing.
+    provide { gpu.Sim, Film, Dark, render.Engine } { plans.push(planned()?) }
+    for p in plans {
+        let (dark, meter, steady) = (p.find("Lens: dark: ") ?? 0, p.find("Lens: lens_meter: ") ?? 0, p.find("Lens: lens_steady: ") ?? 0)
+        assert dark > 0 && dark < meter && meter < steady
+        assert !p.contains("Tone: tone: ")
+    }
+}
+
+priv fn planned() -> str needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let g = gpu.simulated()
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let t = target(mut g)?
+    let wrong = draw(mut r, mut g, world(), t)?
+    let plan = r.plan()
+    r.close(g)
+    if wrong != "" { wrong } else { plan }
+}

@@ -1,0 +1,126 @@
+/// The passes on real cards, with the checker and the validation layer silent.
+namespace lens_check
+
+const OFF: u8 = 8
+
+priv fn far_off(a: image.Image, b: image.Image) -> u64 fails { image.Error } { image.diff(a, b, image.DiffOptions.within(OFF))?.mismatched }
+
+/// Two scenes with everything on, drawn for this long.
+priv fn shots(backend: platform.Backend, look: lens.Look, quality: lens.Quality) -> Vec<image.Image> needs { platform.Plain, lens.Camera } fails { platform.Error, gpu.Error, Unknown } {
+    let s = open(backend, backend == .Direct3d12)?
+    defer s.close()
+    let out: Vec<image.Image> = []
+    for name in ["cutouts", "materials"] {
+        let scene = s.scene(name)?
+        out.push(s.still(scene, width: 320, height: 180, look: look, player: lens.Player { quality })?)
+    }
+    let wrong = s.p.complaints()
+    if !wrong.is_empty() { fail Unknown { why: wrong[0].clone() } }
+    out
+}
+
+@timeout(ms: 180000)
+test "both backends draw the same picture, with every effect and at every size, and the checkers are silent" {
+    let all = lens.Look { aperture: 60.0, focus: 6.0, grain: 0.0, ..lens.Look.cinema() }
+    for q in [lens.Quality.Native, .Fast] {
+        let a = provide { platform.Plain, gpu.Checked, lens.Film } { shots(.Direct3d12, all, q)? }
+        let b = provide { platform.Plain, gpu.Checked, lens.Film } { shots(.Vulkan, all, q)? }
+        for i in 0..a.len() {
+            // One pixel in two hundred may differ by more than 8 of 255.
+            assert far_off(a[i], b[i])? * 200 < 320 * 180
+        }
+        assert far_off(a[0], a[1])? > 5000
+    }
+}
+
+@timeout(ms: 180000)
+test "history brings thin rods and a fence closer to the supersampled picture than a plain frame, also at half the size" {
+    provide { platform.Plain, lens.Film } {
+        let s = open(.Direct3d12)?
+        defer s.close()
+        let x: Vec<f64> = []
+        for name in ["wires", "fence"] {
+            let scene = s.scene(name)?
+            let truth = picture_of(s.still(scene, look: lens.Look.plain(), truth: 256)?)
+            for q in [lens.Quality.Raw, .Native, .Balanced] { x.push(reference.compare(truth, picture_of(s.still(scene, look: lens.Look.plain(), player: lens.Player { quality: q })?), .Standard)?.flip) }
+        }
+        assert x[1] < x[0] * 0.75 && x[2] < x[0] * 0.8 && x[4] < x[3] * 0.75 && x[5] < x[3] * 0.85
+    }
+}
+
+/// The picture after a cut must be the picture that a new start gives. Nothing says that there is a cut.
+@timeout(ms: 180000)
+test "a camera that jumps leaves nothing of the old place, in the first frame already" {
+    provide { platform.Plain, lens.Film } {
+        let s = open(.Direct3d12)?
+        defer s.close()
+        let scene = s.scene("solids")?
+        let t = s.canvas(320, 180)?
+        lens.Camera.set_look(lens.Look.plain())
+        for _ in 0..30 { s.frame(scene, t)? }
+        let there = moment(scene, "cut", 9)
+        s.frame(there, t)?
+        let jumped = image.Image { w: 320, h: 180, pixels: s.g.read_texture(t)? }
+        let fresh = s.still(there, width: 320, height: 180, look: lens.Look.plain(), frames: 1)?
+        let old = s.still(scene, width: 320, height: 180, look: lens.Look.plain(), frames: 1)?
+        // The two differ in their shift, so edges differ. A ghost would fill whole shapes.
+        assert far_off(jumped, fresh)? * 40 < 320 * 180 && far_off(old, fresh)? * 4 > 320 * 180
+    }
+}
+
+/// The film exists twice, for the GPU and for the CPU.
+@timeout(ms: 180000)
+test "the film on the GPU is the film on the CPU, for grey, gold and blue from dark to far above white" {
+    provide { platform.Plain, lens.Film } {
+        let s = open(.Direct3d12)?
+        defer s.close()
+        // The noise that hides bands takes half a step of the screen, and rounding another half.
+        assert film_error(mut s, lens.Look.plain())? <= 2.0
+        assert film_error(mut s, lens.Look { contrast: 1.2, saturation: 0.7, warmth: 0.5, shade: sack.Color.rgb(0.8, 0.9, 1.1), ..lens.Look.plain() })? <= 2.0
+    }
+}
+
+/// `engine/lens/shaders/meter.slang` against what its rule says, for a picture of one brightness.
+@timeout(ms: 180000)
+test "the meter leaves an ordinary scene and a night alone, opens in a cave by day and closes for a bright picture" {
+    provide { platform.Plain, lens.Film } {
+        let s = open(.Direct3d12)?
+        let done = try {
+            let out: Vec<lens.Reading> = []
+            lens.Camera.set_look(lens.Look {})
+            lens.Camera.set_player(lens.Player {})
+            let t = s.canvas(160, 90)?
+            // The brightness of the picture before the meter, in stops, and a sun that closes the camera in the scene.
+            for (stops, sun) in [(-2.0f32, 0.0f32), (-7.0, 0.0), (-7.0, 100000.0), (3.0, 0.0)] {
+                let scene = sack.Scene.new()
+                // A sky of 0.25 is too weak to close the camera.
+                let light = std.f32.min(std.f32.pow(2.0, stops), 0.25)
+                scene.exposure = std.f32.pow(2.0, stops) / light
+                scene.sky = sack.Sky { top: sack.Color.WHITE, side: sack.Color.WHITE, ground: sack.Color.WHITE, light }
+                if sun > 0.0 {
+                    scene.sun(math.Vec3.Y, sack.Light.sunlight(sun))
+                    scene.sky.light = light / scene.exposed()
+                }
+                scene.eye = sack.Eye3 { pos: math.Vec3.ZERO, target: math.Vec3.Y, fov: 45.0 }
+                scene.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, -50.0, 0.0) })
+                s.r.cut = true
+                for _ in 0..6 {
+                    s.frame(scene, t)?
+                    s.g.wait()
+                }
+                out.push(lens.Camera.reading())
+            }
+            out
+        }
+        s.close()
+        let x = done?
+        // Ordinary is 0.3, which is -1.74 stops. -2 is within 1.75 stops of it.
+        assert x[0].stops == 0.0 && (x[0].mean + 2.0).abs() < 0.2
+        // At night the camera is wide open, and half a stop is all that is left.
+        assert x[1].stops == 0.5
+        // Outside the cave is noon. The picture is 5.26 stops too dark: (5.26 - 1.75) / 2 = 1.76 stops to open.
+        assert (x[2].stops - 1.76).abs() < 0.12
+        // 4.74 stops brighter: (4.74 - 1.75) / 2 = 1.49 stops to close.
+        assert (x[3].stops + 1.49).abs() < 0.12
+    }
+}

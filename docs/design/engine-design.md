@@ -929,6 +929,14 @@ What was built differs from the text above in these points.
 | One renderer | One renderer that runs a list of passes. Each pass is a layer of the service `render.Passes` | A game or another package adds, replaces or drops a pass without a change to the engine |
 | The frame description holds all that is drawn | A game also lends data from its world to a pass, with `platform.play_with` and one function beside `draw` | Menus and effects need more than the scene holds, and `sack` need not know them |
 
+**Light in real units, 2026-12-30.** `Light.intensity` is lux for a sun and candela for a lamp, and `Sky.light` is candela for each square metre. The numbers that games wrote before keep their picture, because the renderer always added light this way. Three rules make real numbers usable.
+
+- **The camera adapts.** Up to the light of a plain scene, 3.87 lux, it is wide open. Above that it halves its exposure for each doubling. So noon with 100,000 lux and the plain sun with 3 make the same picture, and a night stays dark. `Scene.light_there` is what it goes by, and `scene.adapts = false` turns it off.
+- **The sky goes with the sun** unless the game says how bright it is. A game that sets a moon gets a night.
+- **What glows is as bright as it says in the picture**, by day and by night. A glow of 1 is white paper. A sign that glows in real units would vanish at noon and blind at night, and each game would have to correct that by hand.
+
+`Scene.sun` without a light stays at 3 lux and not at 100,000. A lamp of a few candela beside it shows, as a newcomer expects. At noon it would not.
+
 **What a pass can rely on.** A pass names what it reads, writes and makes, and a place in the frame such as `.Opaque` or `.Lens`. The renderer orders the passes and owns the textures. Solid things fill five targets: `hdr`, `ambient`, `surface`, `albedo` and `motion`. Light from the surroundings stays apart in `ambient` until the place `.Combine`, so that occlusion can dim it alone. Depth is 0.05 metres divided by the distance. It is 1 close to the camera and 0 where nothing is, and it has no far end. 2D things and text are drawn on the finished picture.
 
 **What SDL's GPU API leaves out.** It has no GPU clocks, so a pass is timed by repeating it between two waits. It has no mesh shaders, ray tracing, 64-bit atomics or one large table of textures. A shader stage gets 8 storage buffers, 8 storage textures and 16 samplers. A shader cannot read one level of a texture while it writes the next, and cannot sample a texture of whole numbers. `gpu.Caps` lists what a backend can do, so a later one can offer more.

@@ -80,6 +80,6 @@ float4 card_fs(CardOut i) : SV_Target
         float e = saturate(1 - r2);
         color.a *= i.kind.x == 2 ? e : e * e * e;
     }
-    float3 light = color.rgb * color.a * frame.expose.x;
+    float3 light = color.rgb * color.a * glow_shown(frame);
     return float4(min(light, 60000), i.kind.y > 0 ? 0 : color.a);
 }

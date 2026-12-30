@@ -1,0 +1,119 @@
+/// Moving pictures against a supersampled one of every frame: what flickers, what trails, and how a cut settles.
+namespace lens_check
+
+/// The sequences. `rods` pans slowly over rods thinner than a pixel. `rest` looks at them without moving.
+/// `rush` has a ball that crosses the picture and a thin bar that spins. `cut` jumps to another place.
+pub const SEQUENCES: [str; 4] = ["rest", "rods", "rush", "cut"]
+
+const FRAMES: u32 = 16
+/// The frame of `cut` that shows the new place first.
+const CUT: u32 = 4
+
+priv fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The scene at one frame. Frames below 0 stand for the time before.
+pub fn moment(base: sack.Scene, name: str, frame: i32) -> sack.Scene {
+    let s = base.clone()
+    let t = std.num.max(frame, 0).to_f32()
+    match name {
+        "rods" => {
+            let by = at(0.0045 * t, 0.002 * t, 0.0)
+            s.eye.pos = s.eye.pos.add(by)
+            s.eye.target = s.eye.target.add(by)
+        }
+        "rush" => {
+            s.model(sack.BALL, sack.Transform3 { pos: at(-3.2 + 0.24 * frame.to_f32(), 1.1, 2.0), scale: 0.8 }, color: sack.Color.rgb(1.0, 0.95, 0.2), key: 71)
+            s.model(gallery_bar(), sack.Transform3 { pos: at(1.2, 1.8, 2.2), rotation: math.Quat.from_rotation_z(0.11 * frame.to_f32()) }, color: sack.Color.rgb(0.1, 0.1, 0.12), key: 72)
+        }
+        "cut" => if frame >= CUT.to_i32() { s.look(at(4.0, 1.2, -3.0), at(-1.0, 0.8, 0.5)) }
+        _ => {}
+    }
+    s
+}
+
+pub fn gallery_bar() -> sack.Model { sack.Model { path: "lens/bar" } }
+
+/// The model of `gallery_bar`: a bar two centimetres thick.
+pub fn bar() -> render.Model { render.Model.box(at(1.6, 0.02, 0.02), render.Material {}) }
+
+/// Three numbers for each sequence and quality. `flicker` is how much the error changes from frame to frame,
+/// `trail` the share of the last frame that is still there where the picture moves on, and `settle` the frames
+/// after the cut until no more than a tenth of it is left.
+pub fn moving(mut s: Studio, folder: str, only: str, part: u64, parts: u64) -> str needs { gpu.Driver, render.Passes, lens.Camera, std.sys.Fs } fails { gpu.Error, Unknown, std.sys.IoError } {
+    s.r.add_model(mut s.g, "lens/bar", bar())?
+    let ways: [(str, lens.Quality); 4] = [("raw", .Raw), ("native", .Native), ("balanced", .Balanced), ("fast", .Fast)]
+    let out = "sequence  quality   flicker  trail   settle  FLIP of the last frame\n"
+    for i in 0..SEQUENCES.len() {
+        let name = SEQUENCES[i]
+        if (only != "" && only != name) || i % parts != part { continue }
+        let base = s.scene(if name == "rods" || name == "rest" { "wires" } else { "solids" })?
+        let look = lens.Look.plain()
+        let truth: Vec<reference.Picture> = []
+        for k in 0..FRAMES { truth.push(picture_of(s.still(moment(base, name, k.to_i32()), look: look, truth: 100)?)) }
+        for w in ways {
+            let shots = s.play(base, name, lens.Player { quality: w.1 }, look)?
+            let mine: Vec<reference.Picture> = [picture_of(x) for x in shots]
+            let .Ok(score) = (try reference.compare_sequence(truth, mine, [], 1.0)) else { continue }
+            let shown = "-"
+            if name == "cut" { shown = if (try reference.settle_frames(truth, mine, CUT.to_u64(), 0.1, 1.0)) is .Ok(.Some(n)) { "$n" } else { "never" } }
+            let last = if (try reference.compare(truth[FRAMES.to_u64() - 1], mine[FRAMES.to_u64() - 1], .Standard)) is .Ok(x) { x.flip } else { 1.0 }
+            out.push("${padded(name, 9)} ${padded(w.0, 9)} ${fixed(score.flicker.to_f32(), 5)}  ${fixed(score.ghost.to_f32(), 3)}   ${padded(shown, 7)} ${fixed(last.to_f32(), 4)}\n")
+            if folder != "" { for k in [5u64, 10] { save("$folder/${name}_${w.0}_$k.png", shots[k])? } }
+        }
+    }
+    out
+}
+
+/// Plays a sequence after half a second of rest, and keeps its frames.
+priv fn Studio.play(mut s: Studio, base: sack.Scene, name: str, player: lens.Player, look: lens.Look) -> Vec<image.Image> needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error } {
+    lens.Camera.set_look(look)
+    lens.Camera.set_player(player)
+    let t = s.canvas(480, 270)?
+    s.r.cut = true
+    let out: Vec<image.Image> = []
+    // What moves has been moving, so the past is as it would be in a game.
+    let first: i32 = if name == "rush" { -8 } else { -32 }
+    for k in first..FRAMES.to_i32() {
+        s.r.time = (k + 32).to_f32() / 60.0
+        s.frame(moment(base, name, k), t)?
+        if k >= 0 { out.push(image.Image { w: 480, h: 270, pixels: s.g.read_texture(t)? }) }
+    }
+    s.g.release_texture(t)
+    out
+}
+
+/// Whether a change of the drawn size shows. The camera stands still while the quality goes down and up again,
+/// eight frames each. The number is the largest FLIP error between two frames in a row, among the three frames
+/// after each change, because later ones differ less. `steady` keeps one quality all the time.
+pub fn jumps(mut s: Studio, part: u64 = 0, parts: u64 = 1) -> str needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error, Unknown } {
+    let out = "scene      steady   changing\n"
+    let t = s.canvas(240, 135)?
+    lens.Camera.set_look(lens.Look.plain())
+    for i in 0..3u64 {
+        if i % parts != part { continue }
+        let name = ["fence", "solids", "wires"][i]
+        let scene = s.scene(name)?
+        out.push(padded(name, 10))
+        for changing in [false, true] {
+            lens.Camera.set_player(lens.Player {})
+            s.r.cut = true
+            for _ in 0..48 { s.frame(scene, t)? }
+            let worst = 0.0f64
+            for q in [lens.Quality.Fine, .Balanced, .Fast, .Balanced, .Fine, .Native] {
+                let before = picture_of(image.Image { w: 240, h: 135, pixels: s.g.read_texture(t)? })
+                if changing { lens.Camera.set_player(lens.Player { quality: q }) }
+                for k in 0..8u64 {
+                    s.frame(scene, t)?
+                    if k > 2 { continue }
+                    let now = picture_of(image.Image { w: 240, h: 135, pixels: s.g.read_texture(t)? })
+                    if (try reference.compare(before, now, .Standard)) is .Ok(x) { worst = std.num.max(worst, x.flip) }
+                    before = now
+                }
+            }
+            out.push(" ${fixed(worst.to_f32(), 5)} ")
+        }
+        out.push("\n")
+    }
+    s.g.release_texture(t)
+    out
+}
