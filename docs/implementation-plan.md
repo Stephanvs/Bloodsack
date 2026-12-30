@@ -37,7 +37,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |
 | 19 | Platforms and packaging | Windows as the development machine | Linux, macOS, the web, a shippable folder |
 | 20 | Docs and examples | The design document, the generated API listing, two example games | A guide for people and agents, more examples, the website |
-| 21 | Animation | Nothing | Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs |
+| 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs | Drawing it, foot locking, GPU skinning |
 | 22 | Particles and effects | Nothing | Effect descriptions, a CPU reference, GPU simulation, ribbons, volumetric particles |
 | 23 | Virtual geometry | Nothing | A cluster hierarchy builder, GPU culling and selection, a visibility buffer, streaming |
 | 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |

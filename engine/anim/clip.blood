@@ -1,0 +1,530 @@
+/// Clips: keyed motion for the joints and the named values of a skeleton, and how to sample it.
+namespace anim
+
+/// What a track moves. The number is the joint.
+@derive(Eq, Show)
+pub enum Target { Pos(u32), Rotation(u32), Scale(u32), Value(str) }
+
+/// The target in words, such as `the rotation of joint 3`.
+pub fn Target.label(t: Target) -> str {
+    match t {
+        .Pos(j) => "the place of joint $j"
+        .Rotation(j) => "the rotation of joint $j"
+        .Scale(j) => "the scale of joint $j"
+        .Value(name) => "the value `$name`"
+    }
+}
+
+/// What happens between two keys.
+@derive(Copy, Eq, Show)
+pub enum Curve {
+    /// Holds each key until the next one.
+    Step,
+    /// A straight line, or for a rotation the shortest arc at constant speed.
+    Linear,
+    /// A curve through the keys. The slopes come from the keys beside each key.
+    Smooth,
+    /// A cubic whose slopes are given, in glTF's layout: for each key the slope before it, the key and
+    /// the slope after it. Slopes are per second.
+    Cubic,
+}
+
+/// The keys of one part of one joint, as flat numbers, the way glTF stores them. A position and a scale
+/// have 3 numbers a key, a rotation has 4 (`x y z w`) and a value has 1.
+pub struct Track {
+    pub target: Target
+    /// Seconds from the start of the clip, rising.
+    pub times: Vec<f32>
+    pub values: Vec<f32>
+    pub curve: Curve = Curve.Linear
+}
+
+/// A track that moves `joint` through `keys`, each a time in seconds and a place.
+pub fn pos_track(joint: u32, keys: [(f32, math.Vec3)], curve: Curve = Curve.Linear) -> Track {
+    vec_track(Target.Pos(joint), keys, curve)
+}
+
+/// A track that scales `joint` through `keys`.
+pub fn scale_track(joint: u32, keys: [(f32, math.Vec3)], curve: Curve = Curve.Linear) -> Track {
+    vec_track(Target.Scale(joint), keys, curve)
+}
+
+/// A track that turns `joint` through `keys`.
+pub fn rotation_track(joint: u32, keys: [(f32, math.Quat)], curve: Curve = Curve.Linear) -> Track {
+    let t = Track { target: .Rotation(joint), times: [], values: [], curve }
+    for k in keys {
+        t.times.push(k.0)
+        push_floats(mut t.values, [k.1.x, k.1.y, k.1.z, k.1.w])
+    }
+    t
+}
+
+/// A track that changes the value called `name` through `keys`.
+pub fn value_track(name: str, keys: [(f32, f32)], curve: Curve = Curve.Linear) -> Track {
+    let t = Track { target: .Value(name.clone()), times: [], values: [], curve }
+    for k in keys {
+        t.times.push(k.0)
+        t.values.push(k.1)
+    }
+    t
+}
+
+priv fn vec_track(move target: Target, keys: [(f32, math.Vec3)], curve: Curve) -> Track {
+    let t = Track { target: move target, times: [], values: [], curve }
+    for k in keys {
+        t.times.push(k.0)
+        push_floats(mut t.values, [k.1.x, k.1.y, k.1.z])
+    }
+    t
+}
+
+priv fn push_floats(mut out: Vec<f32>, xs: [f32]) { for x in xs { out.push(x) } }
+
+/// Something that happens at a moment of a clip, such as a footstep.
+@derive(Eq, Show)
+pub struct Mark {
+    /// Seconds from the start of the clip.
+    pub at: f32
+    pub name: str
+}
+
+/// Which part of a joint's movement carries the whole character.
+@derive(Copy, Eq, Show)
+pub enum Carry {
+    /// Across the ground, along X and Z, and the turn about Y. Height stays in the pose.
+    Ground,
+    /// Along X only, for a 2D game seen from the side.
+    Side,
+}
+
+/// Takes the movement of `joint` out of the pose, so the game can move the character by it.
+@derive(Copy, Eq, Show)
+pub struct Travel {
+    pub joint: u32
+    pub carry: Carry = Carry.Ground
+}
+
+/// A clip as a game describes it, or as it converts one from a file.
+pub struct ClipSource {
+    pub name: str
+    pub seconds: f32
+    /// True when the clip starts again after its end. The seam is closed for you. A track that ends at
+    /// another value than it starts with has the difference spread over the whole clip.
+    pub loops: bool = false
+    /// True for a clip that is added on top of another motion, such as breathing or a recoil. Every
+    /// track then holds the difference from its first key.
+    pub additive: bool = false
+    pub tracks: Vec<Track> = []
+    pub marks: Vec<Mark> = []
+    pub travel: Option<Travel> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Piece { Pos, Rotation, Scale, Value }
+
+/// Tracks that have the same key times share one timeline, so a sample searches the times once.
+@derive(Copy)
+priv struct Timeline {
+    priv first: u32
+    priv count: u32
+    /// Keys a second when they are evenly spaced, else 0.
+    priv rate: f32
+    priv from: u32
+    priv to: u32
+}
+
+@derive(Copy)
+priv struct Channel {
+    priv part: Piece
+    priv curve: Curve
+    priv target: u32
+    /// Where its numbers start in `Clip.data`. Every key has four, or twelve on a cubic.
+    priv at: u32
+}
+
+/// Which two keys a moment lies between.
+@derive(Copy)
+priv struct Hit { priv a: u64, priv b: u64, priv t: f32, priv span: f32 }
+
+/// A clip, checked against its skeleton and laid out to be sampled. It never changes.
+pub struct Clip {
+    pub name: str
+    pub seconds: f32
+    pub loops: bool
+    pub additive: bool
+    priv marks: Vec<Mark>
+    /// The rest pose with every track that never changes already in it.
+    priv base: Pose
+    priv lines: Vec<Timeline>
+    priv channels: Vec<Channel>
+    priv times: Vec<f32>
+    priv data: Vec<f32>
+    /// The movement that was taken out of the pose, at even steps from the start to the end.
+    priv path: Vec<Transform>
+}
+
+priv const TRAVEL_RATE: f32 = 60.0
+priv const SEAM: f32 = 0.000_1
+
+/// Checks `source` against `skeleton` and makes a clip of it.
+pub fn Clip.build(source: ClipSource, skeleton: Skeleton) -> Clip fails { Error } {
+    if !(source.seconds > 0.0) || !source.seconds.is_finite() { fail Error { why: "the clip `${source.name}` has a length of ${source.seconds} seconds" } }
+    let tracks: Vec<Keyed> = []
+    for t in source.tracks { tracks.push(keyed(source, t, skeleton)?) }
+    for i in 0..tracks.len() {
+        for j in 0..i {
+            if tracks[i].part == tracks[j].part && tracks[i].target == tracks[j].target { fail Error { why: "the clip `${source.name}` has two tracks for ${source.tracks[i].target.label()}" } }
+        }
+    }
+    let path: Vec<Transform> = []
+    if source.travel is .Some(t) {
+        if t.joint.to_u64() >= skeleton.len() { fail Error { why: "the clip `${source.name}` travels with joint ${t.joint}, and there are ${skeleton.len()} joints" } }
+        path = take_travel(mut tracks, source, t, skeleton)
+    }
+    let marks: Vec<Mark> = []
+    for m in source.marks {
+        if !(m.at >= 0.0 && m.at <= source.seconds) { fail Error { why: "the mark `${m.name}` of the clip `${source.name}` is at ${m.at} seconds, outside the clip" } }
+        let at = if source.loops && m.at >= source.seconds { 0.0 } else { m.at }
+        marks.push(Mark { at, name: m.name.clone() })
+    }
+    marks.sort_by({ (a: Mark, b: Mark) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    let c = Clip {
+        name: source.name.clone(), seconds: source.seconds, loops: source.loops, additive: source.additive, marks: move marks,
+        base: if source.additive { nothing(skeleton) } else { skeleton.rest().to_owned() }, lines: [], channels: [], times: [], data: [], path: move path,
+    }
+    for t in mut tracks {
+        t.close(c.seconds, c.loops)
+        slope_track(mut t, c.seconds, c.loops)
+        if c.additive { t.count_from_first() }
+    }
+    lay_out(mut c, tracks)
+    c
+}
+
+/// A track with four numbers a key, on its way into a clip.
+priv struct Keyed {
+    priv part: Piece
+    priv target: u32
+    priv curve: Curve
+    priv times: Vec<f32>
+    priv keys: Vec<[f32; 4]>
+    /// The slopes before and after each key. Empty unless the curve is a cubic.
+    priv before: Vec<[f32; 4]>
+    priv after: Vec<[f32; 4]>
+}
+
+priv fn keyed(source: ClipSource, t: Track, skeleton: Skeleton) -> Keyed fails { Error } {
+    let (part, target) = match t.target {
+        .Pos(j) => (Piece.Pos, j)
+        .Rotation(j) => (Piece.Rotation, j)
+        .Scale(j) => (Piece.Scale, j)
+        .Value(name) => {
+            let .Some(i) = skeleton.value(name) else { fail Error { why: "the clip `${source.name}` moves the value `$name`, which the skeleton does not have" } }
+            (Piece.Value, i.to_u32())
+        }
+    }
+    let what = "the clip `${source.name}`, on ${t.target.label()},"
+    if part != Piece.Value && target.to_u64() >= skeleton.len() { fail Error { why: "$what names a joint out of ${skeleton.len()}" } }
+    let width: u64 = match part { .Rotation => 4, .Value => 1, .Pos | .Scale => 3 }
+    let each: u64 = if t.curve is .Cubic { 3 } else { 1 }
+    if t.times.is_empty() { fail Error { why: "$what has no keys" } }
+    if t.values.len() != t.times.len() * width * each { fail Error { why: "$what has ${t.times.len()} keys and ${t.values.len()} numbers, and needs ${t.times.len() * width * each}" } }
+    if !t.values.all({ x => x.is_finite() }) { fail Error { why: "$what has a number that is not finite" } }
+    let end: f32 = -1.0
+    for at in t.times {
+        if !(at >= 0.0 && at <= source.seconds + SEAM) { fail Error { why: "$what has a key at $at seconds, outside the clip" } }
+        if !(at > end) { fail Error { why: "$what has keys whose times do not rise" } }
+        end = at
+    }
+    let k = Keyed { part, target, curve: t.curve, times: t.times.clone(), keys: [], before: [], after: [] }
+    for i in 0..t.times.len() {
+        let at = i * width * each
+        if each == 3 {
+            k.before.push(four(t.values, at, width))
+            k.keys.push(four(t.values, at + width, width))
+            k.after.push(four(t.values, at + 2 * width, width))
+        } else {
+            k.keys.push(four(t.values, at, width))
+        }
+    }
+    if part == Piece.Rotation { align_track(mut k) }
+    k
+}
+
+priv fn four(xs: [f32], at: u64, width: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..width { out[i] = xs[at + i] }
+    out
+}
+
+priv fn quat_of(a: [f32; 4]) -> math.Quat { math.Quat { x: a[0], y: a[1], z: a[2], w: a[3] } }
+priv fn four_of(q: math.Quat) -> [f32; 4] { [q.x, q.y, q.z, q.w] }
+
+/// Gives every rotation length 1 and the sign that is nearest to the key before it.
+priv fn align_track(mut k: Keyed) {
+    for i in 0..k.keys.len() {
+        let q = quat_of(k.keys[i])
+        let size = std.f32.sqrt(q.dot(q))
+        let u = unit(q)
+        let flip = i > 0 && u.dot(quat_of(k.keys[i - 1])) < 0.0
+        k.keys[i] = four_of(if flip { u.neg() } else { u })
+        if k.before.len() > i && size > 0.0 {
+            let s = if flip { -1.0 / size } else { 1.0 / size }
+            for c in 0..4 {
+                k.before[i][c] = k.before[i][c] * s
+                k.after[i][c] = k.after[i][c] * s
+            }
+        }
+    }
+}
+
+/// Makes the last key of a looping track equal to the first when both sit on the seam. The difference is
+/// spread evenly over the clip. A track that stops before the seam needs nothing, because a sample
+/// crosses the gap from the last key to the first.
+priv fn Keyed.close(mut k: Keyed, seconds: f32, loops: bool) {
+    let n = k.keys.len()
+    if !loops || n < 2 || k.curve is .Step || k.times[0] > SEAM || k.times[n - 1] < seconds - SEAM { return }
+    k.times[0] = 0.0
+    k.times[n - 1] = seconds
+    let first = k.keys[0]
+    let last = k.keys[n - 1]
+    if k.part == Piece.Rotation {
+        let back = quat_of(first).mul(quat_of(last).conjugate())
+        for i in 0..n {
+            let fix = slerp(math.Quat.IDENTITY, back, k.times[i] / seconds)
+            k.keys[i] = four_of(unit(fix.mul(quat_of(k.keys[i]))))
+            if k.before.len() > i {
+                k.before[i] = four_of(fix.mul(quat_of(k.before[i])))
+                k.after[i] = four_of(fix.mul(quat_of(k.after[i])))
+            }
+        }
+        align_track(mut k)
+        return
+    }
+    for c in 0..4 {
+        let off = last[c] - first[c]
+        for i in 0..n {
+            k.keys[i][c] = if i + 1 == n { first[c] } else { k.keys[i][c] - off * k.times[i] / seconds }
+            if k.before.len() > i {
+                k.before[i][c] = k.before[i][c] - off / seconds
+                k.after[i][c] = k.after[i][c] - off / seconds
+            }
+        }
+    }
+}
+
+/// Works out the slopes of a smooth track, which makes it a cubic. The slope at a key is that of the
+/// parabola through it and its two neighbours. On a loop, the neighbours reach over the seam.
+priv fn slope_track(mut k: Keyed, seconds: f32, loops: bool) {
+    if !(k.curve is .Smooth) { return }
+    let n = k.keys.len()
+    if n < 2 {
+        k.curve = .Step
+        return
+    }
+    k.curve = .Cubic
+    // With a key on both sides of the seam, the first and the last key are one key.
+    let on_seam = loops && k.times[0] <= SEAM && k.times[n - 1] >= seconds - SEAM
+    for i in 0..n {
+        let prev: Option<(u64, f32)> = if i > 0 { .Some((i - 1, 0.0)) } else if !loops { .None } else if on_seam { .Some((n - 2, -seconds)) } else { .Some((n - 1, -seconds)) }
+        let next: Option<(u64, f32)> = if i + 1 < n { .Some((i + 1, 0.0)) } else if !loops { .None } else if on_seam { .Some((1, seconds)) } else { .Some((0, seconds)) }
+        let here = k.keys[i]
+        let m: [f32; 4] = match (prev, next) {
+            (.Some(p), .Some(q)) => {
+                let h0 = k.times[i] - (k.times[p.0] + p.1)
+                let h1 = k.times[q.0] + q.1 - k.times[i]
+                let a = k.nearest(p.0, here)
+                let b = k.nearest(q.0, here)
+                let out: [f32; 4] = [0.0; 4]
+                for c in 0..4 { out[c] = ((here[c] - a[c]) / h0 * h1 + (b[c] - here[c]) / h1 * h0) / (h0 + h1) }
+                out
+            }
+            (.Some(p), .None) => line_slope(k.nearest(p.0, here), here, k.times[i] - k.times[p.0])
+            (.None, .Some(q)) => line_slope(here, k.nearest(q.0, here), k.times[q.0] - k.times[i])
+            (.None, .None) => [0.0; 4]
+        }
+        k.before.push(m)
+        k.after.push(m)
+    }
+}
+
+/// The pose that adds nothing.
+priv fn nothing(s: Skeleton) -> Pose {
+    Pose { joints: Vec.filled<Transform>(s.len(), Transform.IDENTITY), values: Vec.filled<f32>(s.rest().values.len(), 0.0) }
+}
+
+/// Makes every key the difference from the first one, the way `difference` does.
+priv fn Keyed.count_from_first(mut k: Keyed) {
+    let first = k.keys[0]
+    for i in 0..k.keys.len() {
+        match k.part {
+            .Rotation => {
+                let back = quat_of(first).conjugate()
+                k.keys[i] = four_of(back.mul(quat_of(k.keys[i])))
+                if k.before.len() > i {
+                    k.before[i] = four_of(back.mul(quat_of(k.before[i])))
+                    k.after[i] = four_of(back.mul(quat_of(k.after[i])))
+                }
+            }
+            .Scale => for c in 0..3 {
+                k.keys[i][c] = k.keys[i][c] / first[c]
+                if k.before.len() > i {
+                    k.before[i][c] = k.before[i][c] / first[c]
+                    k.after[i][c] = k.after[i][c] / first[c]
+                }
+            }
+            .Pos | .Value => for c in 0..4 { k.keys[i][c] = k.keys[i][c] - first[c] }
+        }
+    }
+}
+
+priv fn line_slope(a: [f32; 4], b: [f32; 4], h: f32) -> [f32; 4] {
+    [(b[0] - a[0]) / h, (b[1] - a[1]) / h, (b[2] - a[2]) / h, (b[3] - a[3]) / h]
+}
+
+/// Key `i`, with the sign nearest to `to` when it is a rotation.
+priv fn Keyed.nearest(k: Keyed, i: u64, to: [f32; 4]) -> [f32; 4] {
+    let x = k.keys[i]
+    if k.part == Piece.Rotation && quat_of(x).dot(quat_of(to)) < 0.0 { [-x[0], -x[1], -x[2], -x[3]] } else { x }
+}
+
+/// Whether the track is the same at every moment.
+priv fn Keyed.still(k: Keyed) -> bool {
+    let first = k.keys[0]
+    for x in k.keys { for c in 0..4 { if x[c] != first[c] { return false } } }
+    for i in 0..k.before.len() { for c in 0..4 { if k.before[i][c] != 0.0 || k.after[i][c] != 0.0 { return false } } }
+    true
+}
+
+priv fn lay_out(mut c: Clip, tracks: [Keyed]) {
+    let done = Vec.filled<bool>(tracks.len(), false)
+    for i in 0..tracks.len() {
+        if done[i] { continue }
+        if tracks[i].still() {
+            write_part(mut c.base, tracks[i].part, tracks[i].target, tracks[i].keys[0])
+            continue
+        }
+        let times = tracks[i].times
+        let n = times.len()
+        let line = Timeline { first: c.times.len().to_u32(), count: n.to_u32(), rate: even_rate(times), from: c.channels.len().to_u32(), to: 0 }
+        c.times.append_copy(times)
+        for j in i..tracks.len() {
+            let t = tracks[j]
+            if done[j] || t.still() || t.times != times { continue }
+            done[j] = true
+            c.channels.push(Channel { part: t.part, curve: t.curve, target: t.target, at: c.data.len().to_u32() })
+            for key in 0..n {
+                if t.curve is .Cubic { push_floats(mut c.data, t.before[key]) }
+                push_floats(mut c.data, t.keys[key])
+                if t.curve is .Cubic { push_floats(mut c.data, t.after[key]) }
+            }
+        }
+        line.to = c.channels.len().to_u32()
+        c.lines.push(line)
+    }
+}
+
+priv fn even_rate(times: [f32]) -> f32 {
+    let n = times.len()
+    if n < 2 { return 0.0 }
+    let step = (times[n - 1] - times[0]) / (n - 1).to_f32()
+    for i in 0..n { if (times[i] - times[0] - step * i.to_f32()).abs() > step * 0.01 { return 0.0 } }
+    1.0 / step
+}
+
+@inline(always)
+priv fn write_part(mut out: Pose, part: Piece, target: u32, x: [f32; 4]) {
+    let i = target.to_u64()
+    match part {
+        .Pos => out.joints[i].pos = math.Vec3 { x: x[0], y: x[1], z: x[2] }
+        .Rotation => out.joints[i].rotation = unit(math.Quat { x: x[0], y: x[1], z: x[2], w: x[3] })
+        .Scale => out.joints[i].scale = math.Vec3 { x: x[0], y: x[1], z: x[2] }
+        .Value => out.values[i] = x[0]
+    }
+}
+
+/// The moment of the clip at `seconds` after its start. A loop goes round, and a clip that plays once
+/// stops at its ends.
+pub fn Clip.wrap(c: Clip, seconds: f32) -> f32 {
+    if !c.loops { return std.f32.max(0.0, std.f32.min(seconds, c.seconds)) }
+    let t = std.f32.rem_euclid(seconds, c.seconds)
+    if t < c.seconds { t } else { 0.0 }
+}
+
+/// Writes the pose `seconds` after the start of the clip into `out`.
+pub fn Clip.sample(c: Clip, seconds: f32, mut out: Pose) {
+    out.copy_from(c.base)
+    let t = c.wrap(seconds)
+    let data: [f32] = c.data
+    for line in c.lines {
+        let h = c.find(line, t)
+        for i in line.from.to_u64()..line.to.to_u64() {
+            let ch = c.channels[i]
+            let at = ch.at.to_u64()
+            match ch.curve {
+                .Step => write_part(mut out, ch.part, ch.target, std.simd.f32x4.to_array(std.simd.f32x4.load_slice(data, at + h.a * 4)))
+                .Linear | .Smooth => {
+                    let a = std.simd.f32x4.load_slice(data, at + h.a * 4)
+                    let b = std.simd.f32x4.load_slice(data, at + h.b * 4)
+                    if ch.part == Piece.Rotation {
+                        out.joints[ch.target.to_u64()].rotation = quat4(slerp4(a, b, h.t))
+                    } else {
+                        write_part(mut out, ch.part, ch.target, std.simd.f32x4.to_array(a + (b - a) * std.simd.f32x4.splat(h.t)))
+                    }
+                }
+                .Cubic => {
+                    let a = std.simd.f32x4.load_slice(data, at + h.a * 12 + 4)
+                    let leave = std.simd.f32x4.load_slice(data, at + h.a * 12 + 8)
+                    let enter = std.simd.f32x4.load_slice(data, at + h.b * 12)
+                    let b0 = std.simd.f32x4.load_slice(data, at + h.b * 12 + 4)
+                    // Only the step over the seam can meet a rotation with the other sign.
+                    let sign: f32 = if ch.part == Piece.Rotation && std.simd.f32x4.reduce_add(a * b0) < 0.0 { -1.0 } else { 1.0 }
+                    let t1 = h.t
+                    let t2 = t1 * t1
+                    let t3 = t2 * t1
+                    let x = a * std.simd.f32x4.splat(2.0 * t3 - 3.0 * t2 + 1.0) + leave * std.simd.f32x4.splat((t3 - 2.0 * t2 + t1) * h.span)
+                        + b0 * std.simd.f32x4.splat((3.0 * t2 - 2.0 * t3) * sign) + enter * std.simd.f32x4.splat((t3 - t2) * h.span * sign)
+                    write_part(mut out, ch.part, ch.target, std.simd.f32x4.to_array(x))
+                }
+            }
+        }
+    }
+}
+
+@inline
+priv fn Clip.find(c: Clip, line: Timeline, t: f32) -> Hit {
+    let n = line.count.to_u64()
+    let base = line.first.to_u64()
+    let times: [f32] = c.times.view_of()[base..(base + n)]
+    let first = times[0]
+    let last = times[n - 1]
+    if t < first || t >= last {
+        let gap = first + c.seconds - last
+        if c.loops && gap > SEAM {
+            let x = if t < first { t + c.seconds - last } else { t - last }
+            return Hit { a: n - 1, b: 0, t: x / gap, span: gap }
+        }
+        let k = if t < first { 0 } else { n - 1 }
+        return Hit { a: k, b: k, t: 0.0, span: 0.0 }
+    }
+    let k: u64 = if line.rate > 0.0 {
+        let guess = std.num.min(((t - first) * line.rate).to_u64(), n - 2)
+        if times[guess] > t { guess - 1 } else if times[guess + 1] <= t { guess + 1 } else { guess }
+    } else {
+        std.slice.partition_point(times, { x => x <= t }) - 1
+    }
+    let span = times[k + 1] - times[k]
+    Hit { a: k, b: k + 1, t: (t - times[k]) / span, span }
+}
+
+/// Adds the marks that are passed while the clip plays from `from` to `to`, both seconds inside the clip,
+/// going over the seam `laps` times. A mark at `from` counts and one at `to` does not, so the next call
+/// has it. With `ended`, a mark at `to` counts too.
+pub fn Clip.marks_between(c: Clip, from: f32, to: f32, laps: u32, ended: bool, mut out: Vec<str>) {
+    if c.marks.is_empty() { return }
+    for lap in 0..(laps + 1) {
+        let lo = if lap == 0 { from } else { 0.0 }
+        let hi = if lap == laps { to } else { std.f32.INFINITY }
+        for m in c.marks { if m.at >= lo && (m.at < hi || (ended && lap == laps && m.at == to)) { out.push(m.name.clone()) } }
+    }
+}

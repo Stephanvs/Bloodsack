@@ -1,0 +1,284 @@
+/// Playing motions on a rig, one after the other, with a fade between them.
+namespace anim
+
+/// How a new motion takes over from the old one.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum Style {
+    /// The new motion plays at once and the difference to the old one dies away. It keeps the velocity
+    /// of every joint and samples one motion only.
+    Inertial,
+    /// Both motions play, and the weight moves from the old one to the new one.
+    Cross,
+}
+
+/// How to start a motion. The defaults suit most changes.
+@derive(Copy, Eq)
+pub struct Play {
+    /// Seconds until only the new motion shows. 0 cuts.
+    pub fade: f32 = 0.2
+    pub style: Style = Style.Inertial
+    /// The part of the motion to start at, from 0 to 1.
+    pub from: f32 = 0.0
+    /// Starts at the part that the old motion is at, so a walk and a run keep their feet together.
+    pub in_step: bool = false
+    pub speed: f32 = 1.0
+    /// Starts over when the motion plays already. Without it, playing the same motion again does
+    /// nothing, so a game may call `play` every step.
+    pub again: bool = false
+}
+
+/// One motion that is playing.
+@derive(Copy, Eq)
+priv struct Voice {
+    priv motion: Motion
+    priv at: math.Vec2
+    priv phase: f32
+    priv speed: f32
+    priv age: f32
+    priv fade: f32
+    priv ended: bool
+}
+
+@derive(Copy, Eq)
+priv struct Start { priv motion: Motion, priv at: math.Vec2, priv how: Play }
+
+/// Travel a second: the way and the turn.
+@derive(Copy, Eq)
+priv struct Pace { priv ahead: math.Vec3 = math.Vec3.ZERO, priv turn: math.Vec3 = math.Vec3.ZERO }
+
+/// Plays motions of one rig and holds the pose that shows. It needs no entity and no world.
+pub struct Player {
+    /// The pose that shows.
+    pub pose: Pose = Pose {}
+    /// How far the motion carried the character in the last step, seen from where it stood:
+    /// `place = place.mul(player.travel)`.
+    pub travel: Transform = Transform.IDENTITY
+    /// Oldest first. Each fades in over the ones before it.
+    priv voices: Vec<Voice> = []
+    priv start: Option<Start> = .None
+    priv marks: Vec<str> = []
+    /// The pose that showed `gap` seconds before `pose`.
+    priv before: Pose = Pose {}
+    priv gap: f32 = 0.0
+    priv inertia: Inertia = Inertia {}
+    /// The travel a second, forward and turning, and what is left of the old motion's.
+    priv pace: Pace = Pace {}
+    priv drift: Pace = Pace {}
+    priv drift_age: f32 = 0.0
+    priv drift_fade: f32 = 0.0
+    priv spare: Pose = Pose {}
+    priv spare_next: Pose = Pose {}
+    priv shares: Vec<Share> = []
+}
+
+/// The most marks that wait for a game that does not drain them. Older ones are dropped.
+priv const MARKS_KEPT: u64 = 32
+
+/// A player that plays nothing yet.
+pub fn Player.new() -> Player { Player {} }
+
+/// Plays `motion` from the next step on: `player.play(run, fade: 0.2)`.
+pub fn Player.play(mut p: Player, motion: Motion, how: Play = Play {}) {
+    if !how.again {
+        if p.start is .Some(s) {
+            if s.motion == motion { return }
+        } else if p.playing() is .Some(m) && m == motion {
+            return
+        }
+    }
+    // Going back to what plays before the change was seen is no change.
+    if !how.again && p.start.is_some() && !p.voices.is_empty() && p.voices[p.voices.len() - 1].motion == motion {
+        p.start = .None
+        return
+    }
+    p.start = .Some(Start { motion, at: p.steered(), how })
+}
+
+/// Steers the blend space that plays: the speed for a line, or the point for a plane.
+pub fn Player.steer(mut p: Player, at: math.Vec2) {
+    if p.start is .Some(s) { p.start = .Some(Start { at, ..s }) } else if !p.voices.is_empty() {
+        let last = p.voices.len() - 1
+        p.voices[last].at = at
+    }
+}
+
+/// Sets how fast the newest motion plays. 1 is as made, and a negative speed plays backwards.
+pub fn Player.set_speed(mut p: Player, speed: f32) {
+    if p.start is .Some(s) { p.start = .Some(Start { how: Play { speed, ..s.how }, ..s }) } else if !p.voices.is_empty() {
+        let last = p.voices.len() - 1
+        p.voices[last].speed = speed
+    }
+}
+
+priv fn Player.steered(p: Player) -> math.Vec2 {
+    if p.start is .Some(s) { s.at } else if p.voices.is_empty() { math.Vec2.ZERO } else { p.voices[p.voices.len() - 1].at }
+}
+
+/// The newest motion.
+pub fn Player.playing(p: Player) -> Option<Motion> {
+    if p.start is .Some(s) { .Some(s.motion) } else if p.voices.is_empty() { .None } else { .Some(p.voices[p.voices.len() - 1].motion) }
+}
+
+/// The part of the newest motion that shows, from 0 to 1.
+pub fn Player.phase(p: Player) -> f32 {
+    if p.start is .Some(s) { s.how.from } else if p.voices.is_empty() { 0.0 } else { p.voices[p.voices.len() - 1].phase }
+}
+
+/// Whether the newest motion plays once and is over.
+pub fn Player.ended(p: Player) -> bool { p.start.is_none() && !p.voices.is_empty() && p.voices[p.voices.len() - 1].ended }
+
+/// Whether an older motion still shows through.
+pub fn Player.fading(p: Player) -> bool { p.voices.len() > 1 || p.inertia.active() }
+
+/// The names of the marks that were passed since the last call, such as footsteps. Only the newest
+/// motion makes marks, and in a blend space only its heaviest clip.
+pub fn Player.drain(mut p: Player) -> Vec<str> { std.mem.take(mut p.marks) }
+
+/// Moves on by `dt` seconds. It writes `pose` and `travel` and collects marks. `rig` must be the same
+/// one every time.
+pub fn Player.advance(mut p: Player, rig: Rig, dt: f32) {
+    p.travel = Transform.IDENTITY
+    let rest = rig.skeleton.rest()
+    if p.pose.joints.len() != rest.joints.len() || p.pose.values.len() != rest.values.len() {
+        p.pose.copy_from(rest)
+        p.before.copy_from(rest)
+        p.gap = 0.0
+    }
+    if !(dt > 0.0) { return }
+    p.take_start(rig)
+    if p.voices.is_empty() { return }
+    std.mem.swap(mut p.pose, mut p.before)
+    p.gap = dt
+    let newest = p.voices.len() - 1
+    let full: u64 = 0
+    for i in 0..p.voices.len() {
+        let v = p.voices[i]
+        rig.shares(v.motion, v.at, mut p.shares)
+        let (seconds, loops) = mix_length(rig, p.shares)
+        let from = v.phase
+        let laps = v.step(dt, seconds, loops)
+        let weight = if v.fade > 0.0 { std.f32.smoothstep(0.0, 1.0, v.age / v.fade) } else { 1.0 }
+        p.voices[i] = v
+        if weight >= 1.0 { full = i }
+        let step = mix_travel(rig, p.shares, from, v.phase, laps)
+        if i == 0 || weight >= 1.0 {
+            mix(rig, p.shares, v.phase, mut p.pose, mut p.spare)
+            p.travel = step
+        } else {
+            mix(rig, p.shares, v.phase, mut p.spare_next, mut p.spare)
+            rig.skeleton.blend(mut p.pose, p.spare_next, weight)
+            p.travel = p.travel.blend(step, weight)
+        }
+        if i == newest { p.hear(rig, from, v, laps) }
+    }
+    if full > 0 { p.voices.drop_front(full) }
+    p.inertia.apply(rig.skeleton, mut p.pose, dt)
+    p.coast(dt)
+}
+
+/// Moves the voice on and returns how often it went over the seam. Going backwards counts below 0.
+priv fn Voice.step(mut v: Voice, dt: f32, seconds: f32, loops: bool) -> i32 {
+    v.age += dt
+    if !(seconds > 0.0) { return 0 }
+    let to = v.phase + dt * v.speed / seconds
+    if loops {
+        let laps = std.f32.floor(to)
+        v.phase = to - laps
+        // A phase just below 0 can round up to 1.
+        if v.phase >= 1.0 {
+            v.phase = 0.0
+            return laps.to_i32() + 1
+        }
+        return laps.to_i32()
+    }
+    v.phase = std.f32.max(0.0, std.f32.min(to, 1.0))
+    v.ended = if v.speed < 0.0 { to <= 0.0 } else { to >= 1.0 }
+    0
+}
+
+/// Turns the motion that `play` asked for into a voice.
+priv fn Player.take_start(mut p: Player, rig: Rig) {
+    let .Some(s) = p.start else { return }
+    p.start = .None
+    if !rig.has(s.motion) { return }
+    let first = p.voices.is_empty()
+    let from = if s.how.in_step && !first { p.phase() } else { s.how.from }
+    let v = Voice { motion: s.motion, at: s.at, phase: from, speed: s.how.speed, age: 0.0, fade: 0.0, ended: false }
+    if first || !(s.how.fade > 0.0) {
+        p.voices.clear()
+        p.inertia = Inertia {}
+        p.drift_fade = 0.0
+        p.voices.push(v)
+        return
+    }
+    if s.how.style is .Cross {
+        v.fade = s.how.fade
+        p.voices.push(v)
+        return
+    }
+    let gap = p.gap
+    rig.shares(v.motion, v.at, mut p.shares)
+    let (seconds, loops) = mix_length(rig, p.shares)
+    mix(rig, p.shares, v.phase, mut p.spare_next, mut p.spare)
+    let now = p.spare_next.clone()
+    let later = v
+    let laps = later.step(gap, seconds, loops)
+    mix(rig, p.shares, later.phase, mut p.spare_next, mut p.spare)
+    p.inertia.start(p.pose, p.before, now, p.spare_next, gap, s.how.fade)
+    let new_pace = pace_of(mix_travel(rig, p.shares, v.phase, later.phase, laps), gap)
+    p.drift = Pace { ahead: p.pace.ahead.sub(new_pace.ahead), turn: p.pace.turn.sub(new_pace.turn) }
+    p.drift_age = 0.0
+    p.drift_fade = s.how.fade
+    p.voices.clear()
+    p.voices.push(v)
+}
+
+/// Lets the travel of the old motion run out, so a character does not stop dead when its walk ends.
+priv fn Player.coast(mut p: Player, dt: f32) {
+    if p.drift_fade > 0.0 {
+        p.drift_age += dt
+        if p.drift_age >= p.drift_fade {
+            p.drift_fade = 0.0
+        } else {
+            let left = dt * (1.0 - std.f32.smoothstep(0.0, 1.0, p.drift_age / p.drift_fade))
+            p.travel = Transform {
+                pos: p.travel.pos.add(p.drift.ahead.scale(left))
+                rotation: unit(p.travel.rotation.mul(exp(p.drift.turn.scale(left))))
+                scale: p.travel.scale
+            }
+        }
+    }
+    p.pace = pace_of(p.travel, dt)
+}
+
+priv fn pace_of(step: Transform, dt: f32) -> Pace {
+    if !(dt > 0.0) { return Pace {} }
+    Pace { ahead: step.pos.scale(1.0 / dt), turn: log(step.rotation).scale(1.0 / dt) }
+}
+
+priv fn mix_travel(rig: Rig, shares: [Share], from: f32, to: f32, laps: i32) -> Transform {
+    let out = Transform.IDENTITY
+    let sum: f32 = 0.0
+    for s in shares {
+        let c = rig.clip(s.clip)
+        let step = if laps >= 0 && (laps > 0 || to >= from) {
+            c.travel_between(phase_time(c, from), phase_time(c, to), laps.to_u32())
+        } else {
+            c.travel_between(phase_time(c, to), phase_time(c, from), (-laps).to_u32()).inverse()
+        }
+        sum += s.weight
+        out = out.blend(step, s.weight / sum)
+    }
+    out
+}
+
+priv fn Player.hear(mut p: Player, rig: Rig, from: f32, v: Voice, laps: i32) {
+    if v.speed < 0.0 || p.shares.is_empty() { return }
+    let best = p.shares[0]
+    for s in p.shares { if s.weight > best.weight { best = s } }
+    let c = rig.clip(best.clip)
+    // A clip that is over stands on its last mark. It must not be heard again.
+    if from >= 1.0 { return }
+    c.marks_between(phase_time(c, from), phase_time(c, v.phase), std.num.max(laps, 0).to_u32(), v.ended, mut p.marks)
+    if p.marks.len() > MARKS_KEPT { p.marks.drop_front(p.marks.len() - MARKS_KEPT) }
+}

@@ -1,0 +1,121 @@
+/// Inertial blending. A new motion takes over at once, and the difference to the old one dies away as
+/// if the body had weight. Only one motion is sampled, and the old one is not needed any more.
+///
+/// The method is David Bollo's, "Inertialization: High-Performance Animation Transitions in Gears of
+/// War", GDC 2018. This version fades each axis of an offset on its own, where the talk fades its
+/// length only. An offset that changes direction then keeps its velocity too.
+namespace anim
+
+/// How one number dies away: its value, its speed and its bend at the start, over a span of 1.
+@derive(Copy, Eq)
+priv struct Fall { priv at: math.Vec3, priv speed: math.Vec3, priv bend: math.Vec3 }
+
+@derive(Eq)
+priv struct Offset { priv pos: Fall, priv turn: Fall, priv scale: Fall }
+
+/// The difference between what was shown and what plays now, on its way to nothing.
+@derive(Eq)
+pub struct Inertia {
+    priv joints: Vec<Offset> = []
+    priv values: Vec<Fall> = []
+    priv seconds: f32 = 0.0
+    priv age: f32 = 0.0
+}
+
+/// No difference.
+pub fn Inertia.new() -> Inertia { Inertia {} }
+
+/// The fall for a number that starts at `at` and changes by `speed` a second, over `seconds`. The bend
+/// is the talk's: none, unless the number runs through zero so fast that it has to brake.
+priv fn fall(at: math.Vec3, speed: math.Vec3, seconds: f32) -> Fall {
+    let v = speed.scale(seconds)
+    Fall { at, speed: v, bend: math.Vec3 { x: bend_of(at.x, v.x), y: bend_of(at.y, v.y), z: bend_of(at.z, v.z) } }
+}
+
+priv fn bend_of(x: f32, v: f32) -> f32 {
+    let s: f32 = if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else if v > 0.0 { -1.0 } else { 1.0 }
+    s * std.f32.max(0.0, -8.0 * v * s - 20.0 * x * s)
+}
+
+/// Starts to blend from what was shown to what plays now, over `seconds`.
+///
+/// `shown` is the last pose and `before` the one `gap` seconds earlier. `now` is the new motion at the
+/// moment of `shown`, and `next` is the new motion `gap` seconds later. The four give the offset and its
+/// speed, so neither the pose nor its velocity jumps.
+pub fn Inertia.start(mut n: Inertia, shown: Pose, before: Pose, now: Pose, next: Pose, gap: f32, seconds: f32) {
+    n.joints.clear()
+    n.values.clear()
+    n.seconds = seconds
+    n.age = 0.0
+    if !(seconds > 0.0) || !(gap > 0.0) { return }
+    let rate = 1.0 / gap
+    for i in 0..shown.joints.len() {
+        let s = shown.joints[i]
+        let b = before.joints[i]
+        let t0 = now.joints[i]
+        let t1 = next.joints[i]
+        let off = s.pos.sub(t0.pos)
+        // Where the old motion would be next if it went on as it did.
+        let off_next = s.pos.scale(2.0).sub(b.pos).sub(t1.pos)
+        let turned = unit(s.rotation.mul(t0.rotation.conjugate()))
+        let going = unit(s.rotation.mul(b.rotation.conjugate())).mul(s.rotation)
+        let spin = log(turned)
+        let spin_next = nearest_turn(log(unit(going.mul(t1.rotation.conjugate()))), spin)
+        let size = s.scale.sub(t0.scale)
+        let size_next = s.scale.scale(2.0).sub(b.scale).sub(t1.scale)
+        n.joints.push(Offset {
+            pos: fall(off, off_next.sub(off).scale(rate), seconds)
+            turn: fall(spin, spin_next.sub(spin).scale(rate), seconds)
+            scale: fall(size, size_next.sub(size).scale(rate), seconds)
+        })
+    }
+    for i in 0..shown.values.len() {
+        let off = shown.values[i] - now.values[i]
+        let off_next = 2.0 * shown.values[i] - before.values[i] - next.values[i]
+        n.values.push(fall(math.Vec3 { x: off, y: 0.0, z: 0.0 }, math.Vec3 { x: (off_next - off) * rate, y: 0.0, z: 0.0 }, seconds))
+    }
+}
+
+/// `v` or the same turn written the long way round, whichever is nearer to `to`. An offset of about
+/// half a turn would jump to the other side otherwise.
+priv fn nearest_turn(v: math.Vec3, to: math.Vec3) -> math.Vec3 {
+    let angle = v.length()
+    if angle < 0.000_001 { return v }
+    let other = v.scale((angle - 2.0 * std.f32.PI) / angle)
+    if other.distance_sq(to) < v.distance_sq(to) { other } else { v }
+}
+
+/// Whether there is still a difference to blend away.
+pub fn Inertia.active(n: Inertia) -> bool { !n.joints.is_empty() || !n.values.is_empty() }
+
+/// Moves on by `dt` seconds and adds what is left of the difference to `pose`. Values that are `whole`
+/// in the skeleton are left as they are.
+pub fn Inertia.apply(mut n: Inertia, s: Skeleton, mut pose: Pose, dt: f32) {
+    if !n.active() { return }
+    n.age += dt
+    if n.age >= n.seconds {
+        n.joints.clear()
+        n.values.clear()
+        return
+    }
+    // The three quintics that start with only a value, only a speed or only a bend, and end at rest.
+    let u = n.age / n.seconds
+    let u2 = u * u
+    let u3 = u2 * u
+    let k0 = 1.0 - u3 * (10.0 - u * (15.0 - 6.0 * u))
+    let k1 = u - u3 * (6.0 - u * (8.0 - 3.0 * u))
+    let k2 = 0.5 * u2 - u3 * (1.5 - u * (1.5 - 0.5 * u))
+    for i in 0..n.joints.len() {
+        let o = n.joints[i]
+        let p = pose.joints[i]
+        pose.joints[i] = Transform {
+            pos: p.pos.add(o.pos.left(k0, k1, k2))
+            rotation: unit(exp(o.turn.left(k0, k1, k2)).mul(p.rotation))
+            scale: p.scale.add(o.scale.left(k0, k1, k2))
+        }
+    }
+    for i in 0..n.values.len() { if !s.values[i].whole { pose.values[i] += n.values[i].left(k0, k1, k2).x } }
+}
+
+@inline(always)
+priv fn Fall.left(f: Fall, k0: f32, k1: f32, k2: f32) -> math.Vec3 { f.at.scale(k0).add(f.speed.scale(k1)).add(f.bend.scale(k2)) }

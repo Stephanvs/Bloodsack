@@ -1,0 +1,163 @@
+/// How good the animation is, in numbers. `blood run anim_check.main` prints them. Lower is better for
+/// every one.
+namespace anim_check
+
+const STEP: f32 = 1.0 / 60.0
+
+/// How far a joint is from where it would be if it had kept its velocity, over one step, in
+/// millimetres. A motion makes some of this by itself, and a change of motion should add little.
+@derive(Copy)
+pub struct Jolt {
+    pub worst: f32 = 0.0
+    pub sum: f32 = 0.0
+    pub count: u64 = 0
+}
+
+pub fn Jolt.mean(j: Jolt) -> f32 { if j.count == 0 { 0.0 } else { j.sum / j.count.to_f32() } }
+
+/// Changes from every motion to every other one, at eight moments of the first, and follows each joint
+/// for half a second. `how` is `None` for no change at all.
+pub fn transitions(rig: anim.Rig, m: Motions, how: Option<anim.Play>) -> Jolt {
+    let all = [(m.idle, 0.0f32), (m.go, 1.2), (m.go, 2.6), (m.go, 4.06), (m.jump, 0.0)]
+    let out = Jolt {}
+    let model: Vec<anim.Matrix> = []
+    for a in 0..all.len() {
+        for b in 0..all.len() {
+            // A change of speed inside the blend line is steered and not played.
+            if all[a].0 == all[b].0 || (how is .None && b != (if a == 0 { 4 } else { 0 })) { continue }
+            for moment in 0..8 {
+                let p = anim.Player.new()
+                p.play(all[a].0)
+                p.steer(math.Vec2.new(all[a].1, 0.0))
+                let trail: Vec<Vec<math.Vec3>> = []
+                for i in 0..(moment * 5 + 34) {
+                    if i == moment * 5 + 4 && how is .Some(h) {
+                        p.play(all[b].0, h)
+                        p.steer(math.Vec2.new(all[b].1, 0.0))
+                    }
+                    p.advance(rig, STEP)
+                    if i + 3 < moment * 5 + 4 { continue }
+                    rig.skeleton.to_model(p.pose, mut model)
+                    trail.push([x.pos() for x in model])
+                }
+                for i in 2..trail.len() {
+                    let largest: f32 = 0.0
+                    for j in 0..model.len() {
+                        let off = trail[i][j].sub(trail[i - 1][j].scale(2.0)).add(trail[i - 2][j]).length() * 1000.0
+                        largest = std.f32.max(largest, off)
+                    }
+                    out.worst = std.f32.max(out.worst, largest)
+                    out.sum += largest
+                    out.count += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How far a solver ended from its targets, in millimetres.
+@derive(Copy)
+pub struct Miss {
+    pub worst: f32 = 0.0
+    pub sum: f32 = 0.0
+    pub count: u64 = 0
+    /// Targets missed by more than a millimetre.
+    pub missed: u64 = 0
+}
+
+pub fn Miss.mean(m: Miss) -> f32 { if m.count == 0 { 0.0 } else { m.sum / m.count.to_f32() } }
+
+priv fn Miss.take(mut m: Miss, off: f32) {
+    let mm = off * 1000.0
+    m.worst = std.f32.max(m.worst, mm)
+    m.sum += mm
+    m.count += 1
+    if mm > 1.0 { m.missed += 1 }
+}
+
+priv fn any_way(mut rng: sack.Rng) -> math.Vec3 {
+    let z = rng.range(-1.0, 1.0)
+    let a = rng.range(0.0, 2.0 * std.f32.PI)
+    let r = std.f32.sqrt(1.0 - z * z)
+    math.Vec3.new(r * std.f32.cos(a), r * std.f32.sin(a), z)
+}
+
+/// The leg of the character, on `n` random targets that it can reach.
+pub fn leg_miss(sk: anim.Skeleton, n: u64, seed: u64) -> Miss {
+    let rng = sack.Rng.seeded(seed)
+    let out = Miss {}
+    for _ in 0..n {
+        let pose = sk.rest().to_owned()
+        let hip = sk.place(pose, LEFT_LEG.upper).pos
+        let target = hip.add(any_way(mut rng).scale(rng.range(0.05, 0.84)))
+        let _ = sk.reach(mut pose, LEFT_LEG, target, pole: .Some(math.Vec3.Z))
+        out.take(sk.place(pose, LEFT_LEG.end).pos.distance(target))
+    }
+    out
+}
+
+/// A chain of six joints and five bones of 0.2 units. Each target is where the tip is when every joint
+/// is turned at random within `limit`, so the chain can always reach it.
+pub fn chain_miss(n: u64, limit: f32, limited: bool, seed: u64) -> Miss fails { anim.Error } {
+    let row = [anim.Joint { name: "bone $i", parent: if i == 0 { .None } else { .Some(i - 1) }, rest: anim.Transform.at(math.Vec3.new(0.0, if i == 0 { 0.0 } else { 0.2 }, 0.0)) } for i in 0..6u32]
+    let sk = anim.Skeleton.build(row)?
+    let chain = anim.Chain { joints: [0, 1, 2, 3, 4, 5], limits: if limited { [limit, limit, limit, limit, limit] } else { [] } }
+    let rng = sack.Rng.seeded(seed)
+    let out = Miss {}
+    for _ in 0..n {
+        let there = sk.rest().to_owned()
+        for i in 0..5 { there.joints[i].rotation = math.Quat.from_axis_angle(any_way(mut rng), limit * rng.unit()) }
+        let target = sk.place(there, 5).pos
+        let pose = sk.rest().to_owned()
+        let _ = sk.reach_chain(mut pose, chain, target)
+        out.take(sk.place(pose, 5).pos.distance(target))
+    }
+    out
+}
+
+/// How far a standing foot slides over the ground in one step of the game, in millimetres, while the
+/// clip carries the character.
+pub fn foot_slide(rig: anim.Rig, motion: anim.Motion, speed: f32, stands: f32) -> f32 {
+    let p = anim.Player.new()
+    p.play(motion)
+    p.steer(math.Vec2.new(speed, 0.0))
+    let place = anim.Transform.IDENTITY
+    let worst: f32 = 0.0
+    let last: Option<math.Vec3> = .None
+    for _ in 0..240 {
+        p.advance(rig, STEP)
+        place = place.mul(p.travel)
+        // The left foot stands from the start of the clip on.
+        if p.phase() > 0.02 && p.phase() < stands - 0.02 {
+            let now = place.point(rig.skeleton.place(p.pose, LEFT_LEG.end).pos)
+            if last is .Some(l) { worst = std.f32.max(worst, now.distance(l) * 1000.0) }
+            last = .Some(now)
+        } else {
+            last = .None
+        }
+    }
+    worst
+}
+
+/// Prints every measure, one a line, as `name = value`.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, anim.Error } {
+    let (rig, m) = walker()?
+    let out = "Jolts are in mm a step, over 112 changes between motions, 30 steps each.\n"
+    for row in [
+        ("none", Option<anim.Play>.None), ("inertial", .Some(anim.Play {})),
+        ("cross", .Some(anim.Play { style: .Cross })), ("cut", .Some(anim.Play { fade: 0.0 })),
+    ] {
+        let j = transitions(rig, m, row.1)
+        out.push("jolt_${row.0}_worst = ${j.worst}\njolt_${row.0}_mean = ${j.mean()}\n")
+    }
+    out.push("\nMisses are in mm, over 1000 targets that can be reached.\n")
+    for row in [("leg", leg_miss(rig.skeleton, 1000, 1)), ("chain", chain_miss(1000, 2.0, false, 2)?), ("limited_chain", chain_miss(1000, 0.8, true, 3)?)] {
+        out.push("ik_${row.0}_worst = ${row.1.worst}\nik_${row.0}_mean = ${row.1.mean()}\nik_${row.0}_missed = ${row.1.missed}\n")
+    }
+    out.push("\nThe slide of a standing foot, in mm a step.\n")
+    out.push("slide_walk = ${foot_slide(rig, m.walk, 0.0, WALKING.stands)}\n")
+    out.push("slide_run = ${foot_slide(rig, m.run, 0.0, RUNNING.stands)}\n")
+    out.push("slide_between = ${foot_slide(rig, m.go, 2.6, RUNNING.stands)}\n")
+    std.sys.Stdio.write_out(out)?
+}
