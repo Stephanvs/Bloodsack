@@ -1,0 +1,119 @@
+/// How particles are born: how many in a step, where in the emitter's shape, and with what speed.
+namespace fx
+
+/// Properties whose numbers only this file uses. See `scramble`.
+const FOR_DEPTH: u32 = 9
+const FOR_SPREAD: u32 = 10
+
+/// What a particle comes from: the effect itself or a parent particle.
+@derive(Copy)
+struct Source {
+    pos: math.Vec3
+    rotation: math.Quat
+    vel: math.Vec3
+}
+
+/// The births by rate in one step, and what is left over for the next. The parts are counted in
+/// 2^32nds and carry over exactly, so the count after any number of steps is `rate * steps`, rounded
+/// down, and it can be known without playing them.
+@overflow(wrap)
+fn births_due(rate: f32, part: u32) -> (u32, u32) {
+    let whole = std.f32.floor(rate)
+    let left = part + ((rate - whole) * 4294967296.0).to_u32()
+    (whole.to_u32() + if left < part { 1 } else { 0 }, left)
+}
+
+/// The births by rate after `steps` steps, and the part of the next one.
+fn births_after(rate: f32, steps: u64) -> (u32, u32) {
+    let whole = std.f32.floor(rate)
+    let parts = ((rate - whole) * 4294967296.0).to_u64() * steps
+    ((whole.to_u64() * steps + (parts >> 32)).to_u32(), parts.to_u32())
+}
+
+/// Which time burst `b` happens in this step, if it does.
+fn burst_now(b: BurstRow, step: u32) -> Option<u32> {
+    if step < b.start || (step - b.start) % b.every != 0 { return .None }
+    let time = (step - b.start) / b.every
+    if b.times != 0 && time >= b.times { return .None }
+    .Some(time)
+}
+
+fn burst_size(key: u32, b: BurstRow, index: u32, time: u32) -> u32 {
+    b.lo + (unit(scramble(key ^ (index + 1), time, FOR_COUNT).0) * (b.hi - b.lo + 1).to_f32()).to_u32()
+}
+
+/// A point in the unit disc's rim and radius, for a number of an even or a random sequence.
+fn radius_of(hollow: f32, x: f32) -> f32 { std.f32.sqrt(hollow * hollow + (1.0 - hollow * hollow) * x) }
+
+/// Where in its shape a particle is born and which way it leaves, before the effect's rotation.
+/// `a` and `b` are the first two of its numbers. An even emitter hands in evenly spaced ones.
+fn spot(f: Flat, r: Row, plane: bool, key: u32, id: u32, a: f32, b: f32) -> (math.Vec3, math.Vec3) {
+    let (_, _, w) = roll(key, id, FOR_PLACE)
+    let n = r.form
+    let (p, d) = if r.shape == SHAPE_SPHERE && !plane {
+        let y = 1.0 - 2.0 * a
+        let s = std.f32.sqrt(std.f32.max(1.0 - y * y, 0.0))
+        let (cos, sin) = turn(b)
+        let d = math.Vec3.new(s * cos, y, s * sin)
+        // The largest of three numbers is spread like the radius in a full ball.
+        let (u, v, x) = roll(key, id, FOR_DEPTH)
+        (d.scale(n[0] * (n[1] + (1.0 - n[1]) * std.f32.max(u, std.f32.max(v, x)))), d)
+    } else if r.shape == SHAPE_SPHERE || r.shape == SHAPE_DISC {
+        let rim = n[1] > 0.999
+        let (cos, sin) = turn(if rim { a } else { b })
+        let d = if plane { math.Vec3.new(cos, sin, 0.0) } else { math.Vec3.new(cos, 0.0, sin) }
+        (d.scale(n[0] * if rim { 1.0 } else { radius_of(n[1], a) }), d)
+    } else if r.shape == SHAPE_BOX {
+        (math.Vec3.new((2.0 * a - 1.0) * n[0], (2.0 * w - 1.0) * n[1], (2.0 * b - 1.0) * n[2]), math.Vec3.Y)
+    } else if r.shape == SHAPE_CONE && plane {
+        let (cos, sin) = turn(n[2] * (2.0 * a - 1.0))
+        (math.Vec3.new(n[0] * (2.0 * a - 1.0), 0.0, 0.0), math.Vec3.new(sin, cos, 0.0))
+    } else if r.shape == SHAPE_CONE {
+        // The further out it starts, the further it leans, so paths do not cross.
+        let y = 1.0 - a * n[1]
+        let s = std.f32.sqrt(std.f32.max(1.0 - y * y, 0.0))
+        let (cos, sin) = turn(b)
+        let out = n[0] * std.f32.sqrt(a)
+        (math.Vec3.new(cos * out, 0.0, sin * out), math.Vec3.new(s * cos, y, s * sin))
+    } else if r.shape == SHAPE_LINE {
+        (math.Vec3.new(n[0], n[1], n[2]).scale(a), math.Vec3.Y)
+    } else if r.shape == SHAPE_SURFACE {
+        let (corner, e1, e2) = f.triangle(r.triangle_first, r.triangle_count, a)
+        let s = std.f32.sqrt(b)
+        (corner.add(e1.scale(s * (1.0 - w))).add(e2.scale(s * w)), e1.cross(e2).normalize_or_zero())
+    } else {
+        (math.Vec3.ZERO, math.Vec3.Y)
+    }
+    let place = r.up.mul_vec3(p).add(r.at)
+    let way = if r.flags & FLAG_AIMED == FLAG_AIMED { r.aim } else { r.up.mul_vec3(d) }
+    (place, if r.spread > 0.0 { stray(way, r.spread, plane, key, id) } else { way })
+}
+
+/// `d`, turned at random. `spread` is one minus the cosine of the most it may turn. The axes across
+/// `d` are from Duff and others, "Building an orthonormal basis, revisited", JCGT 6(1), 2017.
+fn stray(d: math.Vec3, spread: f32, plane: bool, key: u32, id: u32) -> math.Vec3 {
+    let (u, v, _) = roll(key, id, FOR_SPREAD)
+    if plane {
+        let cos = 1.0 - spread * u * u
+        let s = std.f32.sqrt(std.f32.max(1.0 - cos * cos, 0.0))
+        let sin = if v < 0.5 { 0.0 - s } else { s }
+        return math.Vec3.new(d.x * cos - d.y * sin, d.x * sin + d.y * cos, 0.0)
+    }
+    let cos = 1.0 - spread * u
+    let sin = std.f32.sqrt(std.f32.max(1.0 - cos * cos, 0.0))
+    let (c, s) = turn(v)
+    let sign: f32 = if d.z < 0.0 { -1.0 } else { 1.0 }
+    let a = -1.0 / (sign + d.z)
+    let b = d.x * d.y * a
+    let e1 = math.Vec3.new(1.0 + sign * d.x * d.x * a, sign * b, 0.0 - sign * d.x)
+    let e2 = math.Vec3.new(b, sign + d.y * d.y * a, 0.0 - d.y)
+    d.scale(cos).add(e1.scale(sin * c)).add(e2.scale(sin * s))
+}
+
+/// The value a particle has between the two ends of a range.
+@inline
+fn Range.pick(r: Range, x: f32) -> f32 { r.lo + (r.hi - r.lo) * x }
+
+/// `k` places along a sequence that fills `[0, 1)` evenly however long it gets (the golden ratio).
+@overflow(wrap)
+fn golden(k: u32) -> f32 { unit(k * 0x9e37_79b9) }

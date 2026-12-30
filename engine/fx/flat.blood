@@ -1,0 +1,406 @@
+/// The flat form of an effect: one list of 32-bit words that a compute shader can bind as a storage
+/// buffer. The simulator reads nothing else.
+///
+/// Everything is little-endian. `f` is an `f32`, `u` is a `u32`, and offsets are in bytes. An offset
+/// inside the buffer is counted in words, so a shader indexes with it as it is. `NONE`, all ones,
+/// stands for "no such thing". The sections follow one another in the order of the header.
+///
+/// Header, 64 bytes:
+///
+/// | Byte | Type | Meaning |
+/// |---|---|---|
+/// | 0 | u | The letters `SFX1` |
+/// | 4 | u | Version of this layout, 1 |
+/// | 8 | u | Words in the whole buffer |
+/// | 12 | u | 2 or 3 dimensions |
+/// | 16, 20 | u | Emitters: first word, count |
+/// | 24, 28 | u | Forces: first word, count |
+/// | 32, 36 | u | Bursts: first word, count |
+/// | 40, 44 | u | Triangles: first word, count |
+/// | 48, 52 | u | Tables and heights: first word, words |
+/// | 56 | u | Budget of the effect, in particles |
+/// | 60 | u | Steps of warm-up |
+///
+/// Emitter, 336 bytes. A parent comes before its children:
+///
+/// | Byte | Type | Meaning |
+/// |---|---|---|
+/// | 0 | u | Look: 0 hidden, 1 sprite, 2 streak, 3 flipbook, 4 model, 5 light, 6 volume, 7 ribbon, 8 trail, 9 lying |
+/// | 4 | u | Shape: 0 point, 1 sphere, 2 box, 3 cone, 4 disc, 5 line, 6 surface |
+/// | 8 | u | Flags: 1 adds light, 2 attached, 4 even, 8 aims at `aim`, 16 kin |
+/// | 12 | u | What children wait for: 1 birth, 2 death, 4 hit, 8 along |
+/// | 16 | u | Parent emitter, or `NONE` |
+/// | 20 | u | What feeds it, one of the same bits, or 0 without a parent |
+/// | 24, 28 | u | First force, count |
+/// | 32, 36 | u | First burst, count |
+/// | 40, 44 | u | First step, steps the rate lasts (0 is without end) |
+/// | 48 | f | Births a step |
+/// | 52 | f | Births a unit of length |
+/// | 56 | u | Most alive at once if nothing thins it. `NONE` is not known |
+/// | 60 | f | Importance |
+/// | 64, 68 | f | Children for each event, least and most. For `along`, the first is a rate a second |
+/// | 72 | u | Steps until everything a particle leads to has ended |
+/// | 76 | u | Sprite, 8 and up are the game's own pictures |
+/// | 80 | 3f | Place |
+/// | 92 | f | One minus the cosine of the spread |
+/// | 96 | 4f | Rotation that takes `+Y` to `up`, a quaternion |
+/// | 112 | 3f | Aim |
+/// | 124 | f | Carry |
+/// | 128 | 4f | The shape's numbers: radius and hollow, half size, or radius and one minus a cosine |
+/// | 144, 148 | f | Life, least and most |
+/// | 152, 156 | f | Speed |
+/// | 160, 164 | f | Size |
+/// | 168, 172 | f | Angle, in turns |
+/// | 176, 180 | f | Spin, in turns a second |
+/// | 184 | u | Table of `size_over`, 64 numbers, or `NONE` |
+/// | 188 | u | Table of `color`, 64 times red, green, blue and cover, or `NONE` |
+/// | 192 | 4f | The look's numbers |
+/// | 208 | 4f | Tint, one end |
+/// | 224 | 4f | Tint, other end |
+/// | 240 | f | Glow |
+/// | 244, 248, 252 | f | Decay, reach and rise, which solve one step (see `Row`) |
+/// | 256 | 3f | The acceleration that is the same for every particle |
+/// | 268 | f | The sum of all grips |
+/// | 272, 276 | u | First triangle, count |
+/// | 280 | 14u | Zero |
+///
+/// Force, 64 bytes: `u` kind, `u` table of its strength or `NONE`, `u` flags, `f` grip, and three
+/// `4f` that `force_words` fills by kind. Burst, 32 bytes: `u` first step, `u` steps between, `u`
+/// times or 0, `u` least, `u` most, 3 zeros. Triangle, 48 bytes: `f` the part of the whole area up to
+/// and with it, `3f` a corner, `3f` and `3f` the two edges from there, 2 zeros. A table holds 64
+/// samples from the start to the end of a life, and a reader blends the two nearest.
+namespace fx
+
+/// `SFX1` in little-endian order.
+pub const MAGIC: u32 = 0x3158_4653
+/// The version of the layout that this package writes and reads.
+pub const VERSION: u32 = 1
+/// Stands for "no such thing" where an offset or an index is expected.
+pub const NONE: u32 = 0xffff_ffff
+/// Samples in a baked curve or gradient.
+pub const SAMPLES: u32 = 64
+/// The length of one step of every effect, in seconds.
+pub const STEP: f32 = sack.TICK
+
+const HEADER_WORDS: u64 = 16
+const EMITTER_WORDS: u64 = 84
+const FORCE_WORDS: u64 = 16
+const BURST_WORDS: u64 = 8
+const TRIANGLE_WORDS: u64 = 12
+
+pub const LOOK_HIDDEN: u32 = 0
+pub const LOOK_SPRITE: u32 = 1
+pub const LOOK_STREAK: u32 = 2
+pub const LOOK_FLIPBOOK: u32 = 3
+pub const LOOK_MODEL: u32 = 4
+pub const LOOK_LIGHT: u32 = 5
+pub const LOOK_VOLUME: u32 = 6
+pub const LOOK_RIBBON: u32 = 7
+pub const LOOK_TRAIL: u32 = 8
+pub const LOOK_LYING: u32 = 9
+
+const SHAPE_POINT: u32 = 0
+const SHAPE_SPHERE: u32 = 1
+const SHAPE_BOX: u32 = 2
+const SHAPE_CONE: u32 = 3
+const SHAPE_DISC: u32 = 4
+const SHAPE_LINE: u32 = 5
+const SHAPE_SURFACE: u32 = 6
+
+const FLAG_ADDS: u32 = 1
+const FLAG_ATTACHED: u32 = 2
+const FLAG_EVEN: u32 = 4
+const FLAG_AIMED: u32 = 8
+const FLAG_KIN: u32 = 16
+
+const ON_BIRTH: u32 = 1
+const ON_DEATH: u32 = 2
+const ON_HIT: u32 = 4
+const ON_ALONG: u32 = 8
+
+const FORCE_PULL: u32 = 1
+const FORCE_WIND: u32 = 2
+const FORCE_CURL: u32 = 3
+const FORCE_VORTEX: u32 = 4
+const FORCE_ATTRACT: u32 = 5
+const FORCE_ORBIT: u32 = 6
+const FORCE_LIMIT: u32 = 7
+const FORCE_FLOOR: u32 = 8
+const FORCE_GROUND: u32 = 9
+/// The particle dies where it hits. In the flags of a floor or a ground.
+const HIT_KILLS: u32 = 1
+
+/// An effect in its flat form. `bake` makes one, and `from_bytes` checks one that was stored.
+@derive(Eq)
+pub struct Flat { priv words: Vec<u32> }
+
+/// Bytes that are not an effect this package can run.
+@derive(Copy, Eq, Show)
+pub struct Malformed {
+    /// The byte where the first fault is.
+    pub at: u64
+}
+
+/// One emitter, as the flat form states it. The fields are explained in the table above.
+///
+/// Decay, reach and rise solve `v' = a + pull - grip * v` over one step exactly for a steady `a`:
+/// `v1 = v0 * decay + a * reach` and `p1 = p0 + v0 * reach + a * rise`.
+pub struct Row {
+    pub look: u32
+    pub shape: u32
+    pub flags: u32
+    pub raises: u32
+    pub parent: u32
+    pub fed_on: u32
+    pub force_first: u32
+    pub force_count: u32
+    pub burst_first: u32
+    pub burst_count: u32
+    pub start: u32
+    pub steps: u32
+    pub rate: f32
+    pub per_unit: f32
+    pub peak: u32
+    pub importance: f32
+    pub count: Range
+    pub ends_after: u32
+    pub sprite: u32
+    pub at: math.Vec3
+    pub spread: f32
+    pub up: math.Quat
+    pub aim: math.Vec3
+    pub carry: f32
+    pub form: [f32; 4]
+    pub life: Range
+    pub speed: Range
+    pub size: Range
+    pub angle: Range
+    pub spin: Range
+    pub size_table: u32
+    pub color_table: u32
+    pub look_numbers: [f32; 4]
+    pub tint_from: sack.Color
+    pub tint_to: sack.Color
+    pub glow: f32
+    pub decay: f32
+    pub reach: f32
+    pub rise: f32
+    pub pull: math.Vec3
+    pub grip: f32
+    pub triangle_first: u32
+    pub triangle_count: u32
+}
+
+/// One force, as the flat form states it.
+@derive(Copy)
+pub struct ForceRow {
+    pub kind: u32
+    pub table: u32
+    pub flags: u32
+    pub grip: f32
+    pub n: [f32; 12]
+}
+
+/// One burst, as the flat form states it.
+@derive(Copy)
+pub struct BurstRow { pub start: u32, pub every: u32, pub times: u32, pub lo: u32, pub hi: u32 }
+
+@inline
+fn Flat.u(f: Flat, at: u64) -> u32 { f.words[at] }
+@inline
+fn Flat.f(f: Flat, at: u64) -> f32 { std.f32.from_bits(f.words[at]) }
+fn Flat.range(f: Flat, at: u64) -> Range { Range { lo: f.f(at), hi: f.f(at + 1) } }
+fn Flat.vec3(f: Flat, at: u64) -> math.Vec3 { math.Vec3.new(f.f(at), f.f(at + 1), f.f(at + 2)) }
+fn Flat.four(f: Flat, at: u64) -> [f32; 4] { [f.f(at), f.f(at + 1), f.f(at + 2), f.f(at + 3)] }
+fn Flat.color(f: Flat, at: u64) -> sack.Color { sack.Color { r: f.f(at), g: f.f(at + 1), b: f.f(at + 2), a: f.f(at + 3) } }
+
+/// How many emitters it has, children included.
+pub fn Flat.emitters(f: Flat) -> u32 { f.u(5) }
+/// Whether it lies in a plane.
+pub fn Flat.is_plane(f: Flat) -> bool { f.u(3) == 2 }
+/// The most particles it may have alive.
+pub fn Flat.budget(f: Flat) -> u32 { f.u(14) }
+/// The most particles it can have alive if nothing thins it, or `.None` when that has no limit, as
+/// with children for every bounce or births by distance. A budget of at least this much never thins the effect and lets
+/// `Run.seek` skip ahead.
+pub fn Flat.peak(f: Flat) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..f.emitters() {
+        let one = f.row(i).peak
+        if one == NONE { return .None }
+        n += one.to_u64()
+    }
+    .Some(n)
+}
+
+/// Steps it has already played when it starts.
+pub fn Flat.warm_up(f: Flat) -> u32 { f.u(15) }
+
+/// The words, for a storage buffer.
+pub fn Flat.words(f: Flat) -> [u32] { f.words.view_of() }
+
+/// Emitter `i`.
+pub fn Flat.row(f: Flat, i: u32) -> Row {
+    let o = f.u(4).to_u64() + i.to_u64() * EMITTER_WORDS
+    Row {
+        look: f.u(o), shape: f.u(o + 1), flags: f.u(o + 2), raises: f.u(o + 3)
+        parent: f.u(o + 4), fed_on: f.u(o + 5), force_first: f.u(o + 6), force_count: f.u(o + 7)
+        burst_first: f.u(o + 8), burst_count: f.u(o + 9), start: f.u(o + 10), steps: f.u(o + 11)
+        rate: f.f(o + 12), per_unit: f.f(o + 13), peak: f.u(o + 14), importance: f.f(o + 15)
+        count: f.range(o + 16), ends_after: f.u(o + 18), sprite: f.u(o + 19)
+        at: f.vec3(o + 20), spread: f.f(o + 23)
+        up: math.Quat.from_xyzw(f.f(o + 24), f.f(o + 25), f.f(o + 26), f.f(o + 27))
+        aim: f.vec3(o + 28), carry: f.f(o + 31), form: f.four(o + 32)
+        life: f.range(o + 36), speed: f.range(o + 38), size: f.range(o + 40)
+        angle: f.range(o + 42), spin: f.range(o + 44)
+        size_table: f.u(o + 46), color_table: f.u(o + 47), look_numbers: f.four(o + 48)
+        tint_from: f.color(o + 52), tint_to: f.color(o + 56)
+        glow: f.f(o + 60), decay: f.f(o + 61), reach: f.f(o + 62), rise: f.f(o + 63)
+        pull: f.vec3(o + 64), grip: f.f(o + 67), triangle_first: f.u(o + 68), triangle_count: f.u(o + 69)
+    }
+}
+
+/// Force `i` of the whole effect.
+pub fn Flat.force(f: Flat, i: u32) -> ForceRow {
+    let o = f.u(6).to_u64() + i.to_u64() * FORCE_WORDS
+    let n: [f32; 12] = [0.0; 12]
+    for k in 0..12 { n[k] = f.f(o + 4 + k) }
+    ForceRow { kind: f.u(o), table: f.u(o + 1), flags: f.u(o + 2), grip: f.f(o + 3), n }
+}
+
+/// Burst `i` of the whole effect.
+pub fn Flat.burst(f: Flat, i: u32) -> BurstRow {
+    let o = f.u(8).to_u64() + i.to_u64() * BURST_WORDS
+    BurstRow { start: f.u(o), every: f.u(o + 1), times: f.u(o + 2), lo: f.u(o + 3), hi: f.u(o + 4) }
+}
+
+/// The value of a table of numbers at `t` in `[0, 1]`. `NONE` is 1 throughout.
+@inline
+pub fn Flat.number(f: Flat, table: u32, t: f32) -> f32 {
+    if table == NONE { return 1.0 }
+    let (i, part) = sample_at(t)
+    let o = f.u(12).to_u64() + table.to_u64() + i
+    let a = f.f(o)
+    a + (f.f(o + 1) - a) * part
+}
+
+/// The value of a table of colours at `t` in `[0, 1]`. `NONE` is white.
+pub fn Flat.shade(f: Flat, table: u32, t: f32) -> sack.Color {
+    if table == NONE { return sack.Color.WHITE }
+    let (i, part) = sample_at(t)
+    let o = f.u(12).to_u64() + table.to_u64() + i * 4
+    blend(f.color(o), f.color(o + 4), part)
+}
+
+@inline
+fn sample_at(t: f32) -> (u64, f32) {
+    let x = std.f32.max(0.0, std.f32.min(t, 1.0)) * (SAMPLES - 1).to_f32()
+    let i = std.num.min(x.to_u64(), SAMPLES.to_u64() - 2)
+    (i, x - i.to_f32())
+}
+
+/// A height of a ground, by its place in the section of tables.
+@inline
+fn Flat.height(f: Flat, at: u64) -> f32 { f.f(f.u(12).to_u64() + at) }
+
+/// The triangle that holds the part `x` of the whole area: a corner and two edges.
+fn Flat.triangle(f: Flat, first: u32, count: u32, x: f32) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let o = f.u(10).to_u64() + first.to_u64() * TRIANGLE_WORDS
+    let lo: u64 = 0
+    let hi = count.to_u64() - 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.f(o + mid * TRIANGLE_WORDS) > x { hi = mid } else { lo = mid + 1 }
+    }
+    let t = o + lo * TRIANGLE_WORDS
+    (f.vec3(t + 1), f.vec3(t + 4), f.vec3(t + 7))
+}
+
+/// The flat form as bytes, for a file or a network.
+pub fn Flat.to_bytes(f: Flat) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(f.words.len() * 4)
+    for w in f.words { out.push_u32_le(w) }
+    out.into_vec()
+}
+
+/// Reads what `to_bytes` wrote. It checks every offset, index and number, so an effect from outside
+/// cannot make the simulator read out of bounds or loop without end.
+pub fn Flat.from_bytes(bytes: [u8]) -> Flat fails { Malformed } {
+    if bytes.len() % 4 != 0 { fail Malformed { at: bytes.len() } }
+    let words: Vec<u32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        let o = i * 4
+        words.push(bytes[o].to_u32() | (bytes[o + 1].to_u32() << 8) | (bytes[o + 2].to_u32() << 16) | (bytes[o + 3].to_u32() << 24))
+    }
+    let f = Flat { words }
+    check_flat(f)?
+    f
+}
+
+/// Fails with the byte of word `at` unless `ok`.
+fn need(ok: bool, at: u64) fails { Malformed } { if !ok { fail Malformed { at: at * 4 } } }
+
+fn check_flat(f: Flat) fails { Malformed } {
+    let len = f.words.len()
+    need(len >= HEADER_WORDS, len)?
+    need(f.u(0) == MAGIC, 0)?
+    need(f.u(1) == VERSION, 1)?
+    need(f.u(2).to_u64() == len, 2)?
+    need(f.u(3) == 2 || f.u(3) == 3, 3)?
+    // The sections follow one another without gaps, so together they are the whole buffer.
+    let next = HEADER_WORDS
+    let sizes = [EMITTER_WORDS, FORCE_WORDS, BURST_WORDS, TRIANGLE_WORDS, 1]
+    for s in 0..5 {
+        need(f.u(4 + s * 2).to_u64() == next, 4 + s * 2)?
+        next += f.u(5 + s * 2).to_u64() * sizes[s]
+        need(next <= len, 5 + s * 2)?
+    }
+    need(next == len, 2)?
+    let emitters = f.u(4).to_u64()
+    let forces = f.u(6).to_u64()
+    let bursts = f.u(8).to_u64()
+    let triangles = f.u(10).to_u64()
+    let tables = f.u(12).to_u64()
+    for i in tables..len { need(f.f(i).is_finite(), i)? }
+    for i in 0..f.u(5) {
+        let o = emitters + i.to_u64() * EMITTER_WORDS
+        let r = f.row(i)
+        need(r.look <= LOOK_LYING, o)?
+        need(r.shape <= SHAPE_SURFACE, o + 1)?
+        need(r.parent == NONE || r.parent < i, o + 4)?
+        need((r.parent == NONE) == (r.fed_on == 0), o + 5)?
+        need(r.force_first.to_u64() + r.force_count.to_u64() <= f.u(7).to_u64(), o + 6)?
+        need(r.burst_first.to_u64() + r.burst_count.to_u64() <= f.u(9).to_u64(), o + 8)?
+        for k in 12..14 { need(f.f(o + k).is_finite() && f.f(o + k) >= 0.0 && f.f(o + k) <= 100000.0, o + k)? }
+        need(f.f(o + 15).is_finite() && r.importance > 0.0, o + 15)?
+        for k in 16..18 { need(f.f(o + k).is_finite() && f.f(o + k) >= 0.0 && f.f(o + k) <= 100000.0, o + k)? }
+        for k in 20..46 { need(f.f(o + k).is_finite(), o + k)? }
+        need(r.life.lo > 0.0 && r.life.hi >= r.life.lo, o + 36)?
+        need(r.size_table == NONE || r.size_table.to_u64() + 64 <= f.u(13).to_u64(), o + 46)?
+        need(r.color_table == NONE || r.color_table.to_u64() + 256 <= f.u(13).to_u64(), o + 47)?
+        for k in 48..68 { need(f.f(o + k).is_finite(), o + k)? }
+        need(r.look != LOOK_TRAIL || (r.look_numbers[0] >= 2.0 && r.look_numbers[0] <= 64.0 && r.look_numbers[1] >= 1.0), o + 48)?
+        need(r.shape != SHAPE_SURFACE || r.triangle_count > 0, o + 69)?
+        need(r.triangle_first.to_u64() + r.triangle_count.to_u64() <= f.u(11).to_u64(), o + 68)?
+    }
+    for i in 0..f.u(7) {
+        let o = forces + i.to_u64() * FORCE_WORDS
+        let r = f.force(i)
+        need(r.kind >= FORCE_PULL && r.kind <= FORCE_GROUND, o)?
+        need(r.table == NONE || r.table.to_u64() + 64 <= f.u(13).to_u64(), o + 1)?
+        for k in 3..16 { need(f.f(o + k).is_finite(), o + k)? }
+        if r.kind == FORCE_CURL { need(r.n[3] >= 1.0 && r.n[3] <= 4.0, o + 7)? }
+        if r.kind == FORCE_GROUND {
+            let side = r.n[2].to_u64()
+            need(side >= 2 && side <= 4096 && r.n[0] > 0.0 && r.n[1] > 0.0, o + 4)?
+            need(r.n[3] >= 0.0 && r.n[3].to_u64() + side * side <= f.u(13).to_u64(), o + 7)?
+        }
+    }
+    for i in 0..f.u(9) {
+        let o = bursts + i.to_u64() * BURST_WORDS
+        let b = f.burst(i)
+        need(b.every > 0, o + 1)?
+        need(b.lo <= b.hi && b.hi <= 1000000, o + 3)?
+    }
+    for i in triangles..tables { need(f.f(i).is_finite(), i)? }
+}

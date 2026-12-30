@@ -1,0 +1,403 @@
+/// Turns the description of an effect into its flat form.
+namespace fx
+
+/// The sections while they are being filled.
+struct Baker {
+    rows: Vec<u32>
+    forces: Vec<u32>
+    bursts: Vec<u32>
+    triangles: Vec<u32>
+    tables: Vec<u32>
+    plans: Vec<Plan>
+}
+
+/// What limits how many particles one emitter can have, for its children to build on.
+struct Plan {
+    parent: u32
+    fed_on: u32
+    /// The most births for each event of the parent, or a second along it.
+    each: f32
+    rate: f32
+    /// A particle can hit something more than once, so the number of hits has no limit.
+    many_hits: bool
+    /// It has births by distance, and nothing limits how fast an effect moves.
+    by_distance: bool
+    bursts: Vec<BurstRow>
+    life: f32
+    /// Seconds between the birth of the first ancestor and the last birth it leads to here.
+    begins: f32
+}
+
+/// The flat form of `e`. Curves become tables, times become steps, and constant forces become
+/// numbers that are ready to use.
+pub fn bake(e: Effect) -> Flat {
+    let b = Baker { rows: [], forces: [], bursts: [], triangles: [], tables: [], plans: [] }
+    for emitter in e.emitters { lay_out(mut b, emitter, e.space, NONE, 0, just(0.0)) }
+    let count = b.plans.len()
+    for i in 0..count {
+        let at = i * EMITTER_WORDS
+        b.rows[at + 14] = peak_of(b.plans, i)
+        // Children come later in the list, so the last of a family is known from its members.
+        let last: f32 = 0.0
+        for j in i..count {
+            if descends(b.plans, j, i) { last = std.f32.max(last, b.plans[j].begins + b.plans[j].life) }
+        }
+        b.rows[at + 18] = steps_of(last - b.plans[i].begins) + 2
+    }
+    let words: Vec<u32> = [MAGIC, VERSION, 0, if e.space == .Two { 2 } else { 3 }]
+    let next = HEADER_WORDS
+    let sizes = [EMITTER_WORDS, FORCE_WORDS, BURST_WORDS, TRIANGLE_WORDS, 1]
+    let lens = [b.rows.len(), b.forces.len(), b.bursts.len(), b.triangles.len(), b.tables.len()]
+    for s in 0..5 {
+        words.push(next.to_u32())
+        words.push((lens[s] / sizes[s]).to_u32())
+        next += lens[s]
+    }
+    words.push(std.num.max(e.budget, 1))
+    words.push(steps_of(e.warm_up))
+    words[2] = next.to_u32()
+    words.append_move(move b.rows)
+    words.append_move(move b.forces)
+    words.append_move(move b.bursts)
+    words.append_move(move b.triangles)
+    words.append_move(move b.tables)
+    Flat { words }
+}
+
+/// Whole steps in `seconds`, to the nearest.
+fn steps_of(seconds: f32) -> u32 { (std.f32.max(seconds, 0.0) * 60.0 + 0.5).to_u32() }
+
+fn descends(plans: Vec<Plan>, child: u64, of: u64) -> bool {
+    let i = child
+    while i != of {
+        if plans[i].parent == NONE { return false }
+        i = plans[i].parent.to_u64()
+    }
+    true
+}
+
+/// The most particles emitter `i` can have alive, or `NONE` when nothing limits it.
+fn peak_of(plans: Vec<Plan>, i: u64) -> u32 {
+    // Two steps more than its life: a step has its births before it is known what died in it.
+    let n = births_in(plans, i, plans[i].life + STEP * 2.0)
+    if n < 0.0 || n > 1000000000.0 { NONE } else { std.f32.ceil(n).to_u32() }
+}
+
+/// The most births emitter `i` can have in any `window` seconds. Negative when nothing limits it.
+fn births_in(plans: Vec<Plan>, i: u64, window: f32) -> f32 {
+    let p = plans[i]
+    if p.parent == NONE {
+        if p.by_distance { return -1.0 }
+        let n = p.rate * window + 1.0
+        for b in p.bursts {
+            let fits = std.f32.floor(window * 60.0 / b.every.to_f32()) + 1.0
+            n += b.hi.to_f32() * if b.times == 0 { fits } else { std.f32.min(fits, b.times.to_f32()) }
+        }
+        return n
+    }
+    let parent = p.parent.to_u64()
+    if p.fed_on == ON_BIRTH { return births_in(plans, parent, window) * p.each }
+    if p.fed_on == ON_HIT && plans[parent].many_hits { return -1.0 }
+    let life = plans[parent].life
+    let parents = births_in(plans, parent, window + life + STEP)
+    if p.fed_on == ON_ALONG { return parents * (p.each * std.f32.min(window, life) + 1.0) }
+    parents * p.each
+}
+
+fn push_f(mut out: Vec<u32>, x: f32) { out.push(x.to_bits()) }
+fn push_range(mut out: Vec<u32>, r: Range) {
+    push_f(mut out, std.f32.min(r.lo, r.hi))
+    push_f(mut out, std.f32.max(r.lo, r.hi))
+}
+fn push_vec3(mut out: Vec<u32>, v: math.Vec3) {
+    push_f(mut out, v.x)
+    push_f(mut out, v.y)
+    push_f(mut out, v.z)
+}
+fn push_color(mut out: Vec<u32>, c: sack.Color) {
+    push_f(mut out, c.r)
+    push_f(mut out, c.g)
+    push_f(mut out, c.b)
+    push_f(mut out, c.a)
+}
+
+/// Puts a curve in the tables and answers where. A curve without keys needs no table.
+fn number_table(mut b: Baker, c: Curve) -> u32 {
+    if c.keys.len() == 0 { return NONE }
+    let at = b.tables.len().to_u32()
+    for i in 0..SAMPLES { push_f(mut b.tables, c.at(i.to_f32() / (SAMPLES - 1).to_f32())) }
+    at
+}
+
+fn color_table(mut b: Baker, g: Gradient) -> u32 {
+    if g.stops.len() == 0 { return NONE }
+    let at = b.tables.len().to_u32()
+    for i in 0..SAMPLES { push_color(mut b.tables, g.at(i.to_f32() / (SAMPLES - 1).to_f32())) }
+    at
+}
+
+/// Adds `e` and, after it, its children.
+fn lay_out(mut b: Baker, e: Emitter, space: Space, parent: u32, fed_on: u32, count: Range) {
+    let me = b.plans.len().to_u32()
+    let life = Range { lo: std.f32.max(std.f32.min(e.life.lo, e.life.hi), 0.001), hi: std.f32.max(std.f32.max(e.life.lo, e.life.hi), 0.001) }
+
+    let force_first = (b.forces.len() / FORCE_WORDS).to_u32()
+    let grip: f32 = 0.0
+    let steady = math.Vec3.ZERO
+    let kills = false
+    let hits = false
+    for f in e.forces {
+        grip += grip_of(f)
+        let plain = f.over.keys.len() == 0
+        match f.does {
+            .Pull { acceleration } if plain => steady = steady.add(acceleration),
+            .Wind { velocity, grip: g } if plain => steady = steady.add(velocity.scale(g)),
+            .Drag { .. } => {}
+            _ => force_words(mut b, f),
+        }
+        match f.does {
+            .Floor { hit, .. } => { hits = true; if hit.dies { kills = true } }
+            .Ground { hit, .. } => { hits = true; if hit.dies { kills = true } }
+            _ => {}
+        }
+    }
+    let force_count = (b.forces.len() / FORCE_WORDS).to_u32() - force_first
+
+    let burst_first = (b.bursts.len() / BURST_WORDS).to_u32()
+    let bursts: Vec<BurstRow> = []
+    if parent == NONE {
+        for x in e.bursts {
+            let r = BurstRow { start: steps_of(e.delay + x.at), every: std.num.max(steps_of(x.every), 1), times: x.times, lo: x.count, hi: std.num.max(x.count, x.up_to) }
+            for w in [r.start, r.every, r.times, r.lo, r.hi, 0, 0, 0] { b.bursts.push(w) }
+            bursts.push(r)
+        }
+    }
+
+    let burst_count = bursts.len().to_u32()
+    let raises: u32 = 0
+    for c in e.then { raises = raises | when_bit(c.when) }
+    let rate = if parent == NONE { std.f32.max(e.rate, 0.0) } else { 0.0 }
+    let begins = if parent == NONE { 0.0 } else {
+        let p = b.plans[parent.to_u64()]
+        p.begins + if fed_on == ON_BIRTH { 0.0 } else { p.life }
+    }
+    b.plans.push(Plan { parent, fed_on, each: count.hi, rate, many_hits: hits && !kills, by_distance: parent == NONE && e.per_unit > 0.0, bursts, life: life.hi, begins })
+
+    let size_table = number_table(mut b, e.size_over)
+    let shade_table = color_table(mut b, e.color)
+    let (shape, form, triangle_first, triangle_count) = shape_words(mut b, e.shape)
+    let (look, looks) = look_words(e.look)
+    let flags: u32 = 0
+    if e.blend == .Add { flags = flags | FLAG_ADDS }
+    if e.attached { flags = flags | FLAG_ATTACHED }
+    if e.even { flags = flags | FLAG_EVEN }
+    if e.aim is .Toward(_) { flags = flags | FLAG_AIMED }
+    if e.kin { flags = flags | FLAG_KIN }
+    let aim = if e.aim is .Toward(v) { v.normalize_or_zero() } else { math.Vec3.Y }
+    let up = e.up.try_normalize() ?? math.Vec3.Y
+    let turned = math.Quat.from_rotation_arc(math.Vec3.Y, up)
+    if space == .Two && up.y < -0.99999 { turned = math.Quat.from_rotation_z(std.f32.PI) }
+    let (decay, reach, rise) = solve_step(grip)
+
+    for w in [look, shape, flags, raises, parent, fed_on, force_first, force_count] { b.rows.push(w) }
+    for w in [burst_first, burst_count, steps_of(e.delay), steps_of(e.lasts)] { b.rows.push(w) }
+    push_f(mut b.rows, rate * STEP)
+    push_f(mut b.rows, std.f32.max(e.per_unit, 0.0))
+    b.rows.push(0)
+    push_f(mut b.rows, std.f32.max(e.importance, 0.001))
+    push_range(mut b.rows, count)
+    b.rows.push(0)
+    b.rows.push(sprite_word(e.sprite))
+    push_vec3(mut b.rows, e.at)
+    push_f(mut b.rows, 1.0 - std.f32.cos(std.f32.min(e.spread.abs(), std.f32.PI)))
+    for x in [turned.x, turned.y, turned.z, turned.w] { push_f(mut b.rows, x) }
+    push_vec3(mut b.rows, aim)
+    push_f(mut b.rows, e.carry)
+    for x in form { push_f(mut b.rows, x) }
+    push_range(mut b.rows, life)
+    push_range(mut b.rows, e.speed)
+    push_range(mut b.rows, e.size)
+    push_range(mut b.rows, Range { lo: e.angle.lo * std.f32.INV_PI * 0.5, hi: e.angle.hi * std.f32.INV_PI * 0.5 })
+    push_range(mut b.rows, Range { lo: e.spin.lo * std.f32.INV_PI * 0.5, hi: e.spin.hi * std.f32.INV_PI * 0.5 })
+    b.rows.push(size_table)
+    b.rows.push(shade_table)
+    for x in looks { push_f(mut b.rows, x) }
+    push_color(mut b.rows, e.tint.from)
+    push_color(mut b.rows, e.tint.to)
+    for x in [e.glow, decay, reach, rise] { push_f(mut b.rows, x) }
+    push_vec3(mut b.rows, steady)
+    push_f(mut b.rows, grip)
+    b.rows.push(triangle_first)
+    b.rows.push(triangle_count)
+    for _ in 0..14 { b.rows.push(0) }
+
+    for c in e.then {
+        for child in c.emitter { lay_out(mut b, child, space, me, when_bit(c.when), c.count) }
+    }
+}
+
+fn when_bit(w: When) -> u32 {
+    match w { .Birth => ON_BIRTH, .Death => ON_DEATH, .Hit => ON_HIT, .Along => ON_ALONG }
+}
+
+fn grip_of(f: Force) -> f32 {
+    match f.does {
+        .Drag { grip } => std.f32.max(grip, 0.0),
+        .Wind { grip, .. } => std.f32.max(grip, 0.0),
+        .Curl { grip, .. } => std.f32.max(grip, 0.0),
+        .Vortex { grip, .. } => std.f32.max(grip, 0.0),
+        _ => 0.0,
+    }
+}
+
+/// Decay, reach and rise for one step (see `Row`). The differences lose digits for a small grip, so
+/// they are taken in `f64`, and a tiny grip uses the first terms of the series.
+fn solve_step(grip: f32) -> (f32, f32, f32) {
+    let dt = STEP.to_f64()
+    let k = grip.to_f64()
+    if k * dt < 0.0001 {
+        let kt = k * dt
+        return ((1.0 - kt + kt * kt * 0.5).to_f32(), (dt * (1.0 - kt * 0.5)).to_f32(), (dt * dt * (0.5 - kt / 6.0)).to_f32())
+    }
+    let decay = std.f64.exp(0.0 - k * dt)
+    let reach = (1.0 - decay) / k
+    (decay.to_f32(), reach.to_f32(), ((dt - reach) / k).to_f32())
+}
+
+/// Adds one force. The numbers by kind, in the order of the three groups of four:
+///
+/// - Pull 1, wind 2: acceleration or velocity.
+/// - Curl 3: speed, swirls a unit of length, changes a second, octaves.
+/// - Vortex 4: center and speed; axis and one over the radius; inward, lift.
+/// - Attract 5: center and strength; one over the radius.
+/// - Orbit 6: center; axis; cosine and sine of the angle of one step.
+/// - Limit 7: the speed.
+/// - Floor 8: point and bounce; normal and what friction leaves.
+/// - Ground 9: half, samples a unit of length, side, first height; bounce, what friction leaves.
+fn force_words(mut b: Baker, f: Force) {
+    let n: [f32; 12] = [0.0; 12]
+    let flags: u32 = 0
+    let kind: u32 = match f.does {
+        .Pull { acceleration: a } => {
+            n = [a.x, a.y, a.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            FORCE_PULL
+        }
+        .Wind { velocity: v, .. } => {
+            n = [v.x, v.y, v.z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            FORCE_WIND
+        }
+        .Curl { speed, scale, change, octaves, .. } => {
+            n[0] = speed
+            n[1] = 1.0 / std.f32.max(scale, 0.0001)
+            n[2] = change
+            n[3] = std.num.clamp(octaves, 1, 4).to_f32()
+            FORCE_CURL
+        }
+        .Vortex { speed, center: c, axis, radius, inward, lift, .. } => {
+            let a = axis.try_normalize() ?? math.Vec3.Y
+            n = [c.x, c.y, c.z, speed, a.x, a.y, a.z, 1.0 / std.f32.max(radius, 0.0001), inward, lift, 0.0, 0.0]
+            FORCE_VORTEX
+        }
+        .Attract { strength, center: c, radius } => {
+            n = [c.x, c.y, c.z, strength, 1.0 / std.f32.max(radius, 0.0001), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            FORCE_ATTRACT
+        }
+        .Orbit { turns, center: c, axis } => {
+            let a = axis.try_normalize() ?? math.Vec3.Y
+            let (cos, sin) = turn(turns * STEP)
+            n = [c.x, c.y, c.z, 0.0, a.x, a.y, a.z, 0.0, cos, sin, 0.0, 0.0]
+            FORCE_ORBIT
+        }
+        .Limit { speed } => {
+            n[0] = std.f32.max(speed, 0.0)
+            FORCE_LIMIT
+        }
+        .Floor { point: p, normal, hit } => {
+            let a = normal.try_normalize() ?? math.Vec3.Y
+            if hit.dies { flags = HIT_KILLS }
+            n = [p.x, p.y, p.z, hit.bounce, a.x, a.y, a.z, 1.0 - hit.friction, 0.0, 0.0, 0.0, 0.0]
+            FORCE_FLOOR
+        }
+        .Ground { ground: g, hit } => {
+            if hit.dies { flags = HIT_KILLS }
+            n[0] = g.half
+            n[1] = (g.side - 1).to_f32() / (2.0 * g.half)
+            n[2] = g.side.to_f32()
+            n[3] = b.tables.len().to_f32()
+            n[4] = hit.bounce
+            n[5] = 1.0 - hit.friction
+            for h in g.heights { push_f(mut b.tables, h) }
+            FORCE_GROUND
+        }
+        .Drag { .. } => return,
+    }
+    let table = number_table(mut b, f.over)
+    b.forces.push(kind)
+    b.forces.push(table)
+    b.forces.push(flags)
+    push_f(mut b.forces, grip_of(f))
+    for x in n { push_f(mut b.forces, x) }
+}
+
+/// The kind of a shape, its four numbers, and its triangles.
+fn shape_words(mut b: Baker, s: Shape) -> (u32, [f32; 4], u32, u32) {
+    let first = (b.triangles.len() / TRIANGLE_WORDS).to_u32()
+    match s {
+        .Point => (SHAPE_POINT, [0.0, 0.0, 0.0, 0.0], first, 0),
+        .Sphere { radius, hollow } => (SHAPE_SPHERE, [radius, hollow, 0.0, 0.0], first, 0),
+        .Box { half } => (SHAPE_BOX, [half.x, half.y, half.z, 0.0], first, 0),
+        .Cone { radius, angle } => (SHAPE_CONE, [radius, 1.0 - std.f32.cos(std.f32.min(angle.abs(), std.f32.PI)), angle * std.f32.INV_PI * 0.5, 0.0], first, 0),
+        .Disc { radius, hollow } => (SHAPE_DISC, [radius, hollow, 0.0, 0.0], first, 0),
+        .Line { to } => (SHAPE_LINE, [to.x, to.y, to.z, 0.0], first, 0),
+        .Surface { corners } => {
+            let total: f32 = 0.0
+            let count = corners.len() / 3
+            for i in 0..count { total += area(corners, i) }
+            if count == 0 || total <= 0.0 { return (SHAPE_POINT, [0.0, 0.0, 0.0, 0.0], first, 0) }
+            let sum: f32 = 0.0
+            for i in 0..count {
+                sum += area(corners, i)
+                let a = corners[i * 3]
+                push_f(mut b.triangles, if i + 1 == count { 1.0 } else { sum / total })
+                push_vec3(mut b.triangles, a)
+                push_vec3(mut b.triangles, corners[i * 3 + 1].sub(a))
+                push_vec3(mut b.triangles, corners[i * 3 + 2].sub(a))
+                b.triangles.push(0)
+                b.triangles.push(0)
+            }
+            (SHAPE_SURFACE, [0.0, 0.0, 0.0, 0.0], first, count.to_u32())
+        }
+    }
+}
+
+fn area(corners: Vec<math.Vec3>, i: u64) -> f32 {
+    let a = corners[i * 3]
+    corners[i * 3 + 1].sub(a).cross(corners[i * 3 + 2].sub(a)).length() * 0.5
+}
+
+/// The kind of a look and its four numbers. A trail stores how many points it has and how many steps
+/// lie between two of them.
+fn look_words(l: Look) -> (u32, [f32; 4]) {
+    match l {
+        .Hidden => (LOOK_HIDDEN, [0.0, 0.0, 0.0, 0.0]),
+        .Sprite => (LOOK_SPRITE, [0.0, 0.0, 0.0, 0.0]),
+        .Lying => (LOOK_LYING, [0.0, 0.0, 0.0, 0.0]),
+        .Streak { seconds } => (LOOK_STREAK, [seconds, 0.0, 0.0, 0.0]),
+        .Flipbook { columns, rows, fps } => (LOOK_FLIPBOOK, [columns.to_f32(), rows.to_f32(), fps, 0.0]),
+        .Model { model } => (LOOK_MODEL, [model.to_f32(), 0.0, 0.0, 0.0]),
+        .Light { range } => (LOOK_LIGHT, [range, 0.0, 0.0, 0.0]),
+        .Volume { density } => (LOOK_VOLUME, [density, 0.0, 0.0, 0.0]),
+        .Ribbon => (LOOK_RIBBON, [0.0, 0.0, 0.0, 0.0]),
+        .Trail { points, seconds } => {
+            let n = std.num.clamp(points, 2, 64)
+            (LOOK_TRAIL, [n.to_f32(), std.f32.max(std.f32.round(seconds * 60.0 / (n - 1).to_f32()), 1.0), 0.0, 0.0])
+        }
+    }
+}
+
+fn sprite_word(s: Sprite) -> u32 {
+    match s {
+        .Soft => 0, .Spark => 1, .Dot => 2, .Puff => 3, .Ring => 4, .Star => 5, .Flake => 6, .Flame => 7
+        .Image(i) => 8 + i,
+    }
+}

@@ -1,0 +1,441 @@
+/// A small software renderer for previews. It works in linear light, draws back to front, and ends
+/// with bloom and a tone curve. It is made to judge effects by eye, not to be fast.
+namespace fx_check
+
+/// Where a preview is seen from, and what is around the effect.
+@derive(Copy)
+pub struct View {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    /// Vertical field of view in radians. For a flat view, the height it shows in units.
+    pub fov: f32
+    /// Looks straight at the plane `z = 0`, without perspective.
+    pub flat: bool = false
+    pub sky_low: sack.Color
+    pub sky_high: sack.Color
+    /// The colour of the floor at `y = 0`. A cover of 0 leaves the floor out.
+    pub floor: sack.Color
+    /// Light from everywhere.
+    pub ambient: sack.Color
+}
+
+/// The camera, ready to project with.
+@derive(Copy)
+struct Lens {
+    eye: math.Vec3
+    right: math.Vec3
+    up: math.Vec3
+    ahead: math.Vec3
+    /// Pixels for one unit at distance 1, or at any distance in a flat view.
+    focal: f32
+    middle: f32
+    flat: bool
+}
+
+fn lens_of(v: View, size: u32) -> Lens {
+    let ahead = v.target.sub(v.eye).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let half = size.to_f32() * 0.5
+    Lens {
+        eye: v.eye, right, up: right.cross(ahead), ahead, middle: half, flat: v.flat
+        focal: if v.flat { size.to_f32() / v.fov } else { half / std.f32.tan(v.fov * 0.5) }
+    }
+}
+
+/// The pixel of a point, its distance along the view, and the pixels for one unit there.
+fn Lens.project(l: Lens, p: math.Vec3) -> (f32, f32, f32, f32) {
+    let d = p.sub(l.eye)
+    let depth = d.dot(l.ahead)
+    let k = if l.flat { l.focal } else { l.focal / std.f32.max(depth, 0.01) }
+    (l.middle + d.dot(l.right) * k, l.middle - d.dot(l.up) * k, depth, k)
+}
+
+/// The start and the direction of the ray through a pixel. Its length along the view is 1.
+fn Lens.ray(l: Lens, x: f32, y: f32) -> (math.Vec3, math.Vec3) {
+    let a = (x - l.middle) / l.focal
+    let b = (l.middle - y) / l.focal
+    if l.flat { return (l.eye.add(l.right.scale(a)).add(l.up.scale(b)), l.ahead) }
+    (l.eye, l.ahead.add(l.right.scale(a)).add(l.up.scale(b)))
+}
+
+/// One square picture in linear light.
+pub struct Canvas {
+    pub size: u32
+    /// Red, green and blue of each pixel.
+    pub light: Vec<f32>
+    /// How far away the floor is in each pixel.
+    priv floor: Vec<f32>
+}
+
+/// The built-in sprites, sampled once.
+pub struct Atlas { priv tiles: Vec<f32> }
+
+const TILE: u64 = 64
+
+/// Tiles 0 to 7 are the sprites. After them come the frames of the puff and of the flame.
+pub fn Atlas.new() -> Atlas {
+    let tiles: Vec<f32> = Vec.with_capacity(TILE * TILE * 40)
+    for t in 0u32..40u32 {
+        let (sprite, frame) = if t < 8 { (t, 0u32) } else if t < 24 { (3u32, t - 8) } else { (7u32, t - 24) }
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let u = (x.to_f32() + 0.5) / 32.0 - 1.0
+                let v = 1.0 - (y.to_f32() + 0.5) / 32.0
+                tiles.push(fx.sprite_cover(sprite, u, v, frame))
+            }
+        }
+    }
+    Atlas { tiles }
+}
+
+fn Atlas.sample(a: Atlas, tile: u64, u: f32, v: f32) -> f32 {
+    let x = (u * 0.5 + 0.5) * 64.0 - 0.5
+    let y = (0.5 - v * 0.5) * 64.0 - 0.5
+    if x <= 0.0 || y <= 0.0 || x >= 63.0 || y >= 63.0 { return 0.0 }
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let fx = x - i.to_f32()
+    let fy = y - j.to_f32()
+    let at = (tile * TILE + j) * TILE + i
+    let top = a.tiles[at] + (a.tiles[at + 1] - a.tiles[at]) * fx
+    let low = a.tiles[at + TILE] + (a.tiles[at + TILE + 1] - a.tiles[at + TILE]) * fx
+    top + (low - top) * fy
+}
+
+/// A sprite at a frame, blended into the next one.
+fn Atlas.cover(a: Atlas, sprite: u32, frame: f32, u: f32, v: f32) -> f32 {
+    if sprite != 3 && sprite != 7 { return a.sample(std.num.min(sprite, 7).to_u64(), u, v) }
+    let first: u64 = if sprite == 3 { 8 } else { 24 }
+    let i = frame.to_u64()
+    let part = frame - i.to_f32()
+    let one = a.sample(first + i % 16, u, v)
+    if part <= 0.0 { return one }
+    one + (a.sample(first + (i + 1) % 16, u, v) - one) * part
+}
+
+/// What light falls on a place from the particles that shine.
+fn lit(p: math.Vec3, normal: math.Vec3, glows: Vec<fx.Glow>, ambient: sack.Color) -> math.Vec3 {
+    let sum = math.Vec3.new(ambient.r, ambient.g, ambient.b)
+    for g in glows {
+        let to = g.pos.add(math.Vec3.new(0.0, 0.25, 0.0)).sub(p)
+        let d2 = to.length_sq()
+        let near = 1.0 - d2 / (g.range * g.range)
+        if near <= 0.0 { continue }
+        let facing = if normal == math.Vec3.ZERO { 0.6 } else { std.f32.max(to.dot(normal) / std.f32.sqrt(d2 + 0.0001), 0.0) }
+        let k = near * near * facing * g.color.a / (1.0 + d2 * 1.5)
+        sum = sum.add(math.Vec3.new(g.color.r, g.color.g, g.color.b).scale(k))
+    }
+    sum
+}
+
+fn mix(a: f32, b: f32, f: f32) -> f32 { a + (b - a) * f }
+
+/// Draws the surroundings: a sky, and a floor with thin lines a unit apart.
+fn paint_back(l: Lens, v: View, size: u32, glows: Vec<fx.Glow>) -> Canvas {
+    let c = Canvas { size, light: Vec.with_capacity(size.to_u64() * size.to_u64() * 3), floor: Vec.with_capacity(size.to_u64() * size.to_u64()) }
+    for y in 0..size {
+        for x in 0..size {
+            let (from, d) = l.ray(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let h = y.to_f32() / size.to_f32()
+            let sky = math.Vec3.new(mix(v.sky_high.r, v.sky_low.r, h), mix(v.sky_high.g, v.sky_low.g, h), mix(v.sky_high.b, v.sky_low.b, h))
+            let far: f32 = 1000000.0
+            if !v.flat && v.floor.a > 0.0 && d.y < -0.0001 {
+                let t = from.y / (0.0 - d.y)
+                let p = from.add(d.scale(t))
+                let lx = (p.x - std.f32.round(p.x)).abs()
+                let lz = (p.z - std.f32.round(p.z)).abs()
+                let wide = 0.012 + t * 0.0012
+                let line = if lx < wide || lz < wide { 1.35 } else { 1.0 }
+                let grain = 0.8 + 0.4 * fx.cloud(math.Vec3.new(p.x * 5.0, 3.0, p.z * 5.0), 3)
+                let e = lit(p, math.Vec3.Y, glows, v.ambient).scale(line * grain)
+                let fade = std.f32.exp(0.0 - t * t * 0.0045)
+                sky = sky.lerp(math.Vec3.new(e.x * v.floor.r, e.y * v.floor.g, e.z * v.floor.b), fade)
+                far = t
+            }
+            c.light.push(sky.x)
+            c.light.push(sky.y)
+            c.light.push(sky.z)
+            c.floor.push(far)
+        }
+    }
+    c
+}
+
+/// Adds or covers one pixel. `k` is how much of the particle shows there.
+@inline
+fn Canvas.blend(mut c: Canvas, at: u64, color: math.Vec3, k: f32, adds: bool) {
+    let keep = if adds { 1.0 } else { 1.0 - k }
+    c.light[at * 3] = c.light[at * 3] * keep + color.x * k
+    c.light[at * 3 + 1] = c.light[at * 3 + 1] * keep + color.y * k
+    c.light[at * 3 + 2] = c.light[at * 3 + 2] * keep + color.z * k
+}
+
+/// The pixels from `lo` to `hi`, cut to the picture.
+fn span(lo: f32, hi: f32, size: u32) -> (u32, u32) {
+    let n = size.to_f32()
+    (std.f32.max(0.0, std.f32.min(std.f32.floor(lo), n)).to_u32(), std.f32.max(0.0, std.f32.min(std.f32.ceil(hi) + 1.0, n)).to_u32())
+}
+
+fn Canvas.card(mut c: Canvas, l: Lens, a: Atlas, card: fx.Card, sprite: u32, adds: bool, tone: math.Vec3) {
+    let (x, y, depth, k) = l.project(card.pos)
+    if depth < 0.05 || card.color.a <= 0.0 || card.size <= 0.0 { return }
+    let half = card.size * 0.5 * k
+    let along: f32 = 0.0
+    let (ax, ay): (f32, f32) = (0.0, 1.0)
+    let (cx, cy) = (x, y)
+    let streak = card.along != math.Vec3.ZERO
+    if streak {
+        // From where it was to where it is.
+        let (bx, by, _, _) = l.project(card.pos.sub(card.along))
+        let (dx, dy) = (x - bx, by - y)
+        let n = std.f32.sqrt(dx * dx + dy * dy)
+        if n > 0.001 {
+            ax = dx / n
+            ay = dy / n
+        }
+        along = n * 0.5
+        cx = (x + bx) * 0.5
+        cy = (y + by) * 0.5
+    } else {
+        ax = 0.0 - std.f32.sin(card.angle * std.f32.TAU)
+        ay = std.f32.cos(card.angle * std.f32.TAU)
+    }
+    let lies = card.facing != math.Vec3.ZERO
+    let tilt = math.Quat.from_rotation_arc(math.Vec3.Y, if lies { card.facing } else { math.Vec3.Y })
+    let e1 = tilt.mul_vec3(math.Vec3.X)
+    let e2 = tilt.mul_vec3(math.Vec3.Z)
+    // What is thinner than a pixel is drawn a pixel wide and that much fainter.
+    let least: f32 = 0.9
+    let thin = if half < least { half / least } else { 1.0 }
+    let strength = card.color.a * if streak { thin } else { thin * thin }
+    let wide = std.f32.max(half, least)
+    let long = wide + along
+    let reach = if streak { long } else { wide * 1.4143 }
+    let color = math.Vec3.new(card.color.r * tone.x, card.color.g * tone.y, card.color.b * tone.z)
+    let (x0, x1) = span(cx - reach, cx + reach, c.size)
+    let (y0, y1) = span(cy - reach, cy + reach, c.size)
+    let soft = 1.0 / std.f32.max(card.size * 0.35, 0.02)
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let dx = i.to_f32() + 0.5 - cx
+            let dy = cy - j.to_f32() - 0.5
+            let v = (dx * ax + dy * ay) / long
+            let u = (dx * ay - dy * ax) / wide
+            if lies {
+                // Where the ray through the pixel meets the plane that the picture lies in.
+                let (from, d) = l.ray(i.to_f32() + 0.5, j.to_f32() + 0.5)
+                let slant = d.dot(card.facing)
+                if slant.abs() < 0.001 { continue }
+                let off = from.add(d.scale(card.pos.sub(from).dot(card.facing) / slant)).sub(card.pos).scale(2.0 / card.size)
+                u = off.dot(e1)
+                v = off.dot(e2)
+            }
+            if u.abs() >= 1.0 || v.abs() >= 1.0 { continue }
+            let at = j.to_u64() * c.size.to_u64() + i.to_u64()
+            // It fades where it dips into the floor instead of being cut.
+            let gap = if lies { 1.0 } else { (c.floor[at] - depth) * soft + 0.35 }
+            if gap <= 0.0 { continue }
+            let k = a.cover(sprite, card.frame, u, v) * strength * std.f32.min(gap, 1.0)
+            if k > 0.0 { c.blend(at, color, k, adds) }
+        }
+    }
+}
+
+fn Canvas.band(mut c: Canvas, l: Lens, p: fx.BandPoint, q: fx.BandPoint, adds: bool) {
+    let (x0, y0, d0, k0) = l.project(p.pos)
+    let (x1, y1, d1, k1) = l.project(q.pos)
+    if d0 < 0.05 || d1 < 0.05 { return }
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let n2 = dx * dx + dy * dy
+    if n2 < 0.0001 { return }
+    let h0 = p.width * 0.5 * k0
+    let h1 = q.width * 0.5 * k1
+    let most = std.f32.max(std.f32.max(h0, h1), 0.9)
+    let (i0, i1) = span(std.f32.min(x0, x1) - most, std.f32.max(x0, x1) + most, c.size)
+    let (j0, j1) = span(std.f32.min(y0, y1) - most, std.f32.max(y0, y1) + most, c.size)
+    for j in j0..j1 {
+        for i in i0..i1 {
+            let ox = i.to_f32() + 0.5 - x0
+            let oy = j.to_f32() + 0.5 - y0
+            let t = (ox * dx + oy * dy) / n2
+            if t < 0.0 || t >= 1.0 { continue }
+            let half = mix(h0, h1, t)
+            let wide = std.f32.max(half, 0.9)
+            let away = (ox * dy - oy * dx) / std.f32.sqrt(n2) / wide
+            if away.abs() >= 1.0 { continue }
+            let s = 1.0 - away * away
+            let k = s * s * std.f32.min(half / wide, 1.0) * mix(p.color.a, q.color.a, t)
+            let at = j.to_u64() * c.size.to_u64() + i.to_u64()
+            if c.floor[at] < mix(d0, d1, t) { continue }
+            c.blend(at, math.Vec3.new(mix(p.color.r, q.color.r, t), mix(p.color.g, q.color.g, t), mix(p.color.b, q.color.b, t)), k, adds)
+        }
+    }
+}
+
+/// Marches through the fog. Light comes down and from the right through it, so smoke shades itself.
+fn Canvas.fog(mut c: Canvas, l: Lens, g: fx.Fog, v: View, glows: Vec<fx.Glow>) {
+    let through = Vec.filled<f32>(g.density.len(), 1.0)
+    let nx = g.nx.to_u64()
+    let ny = g.ny.to_u64()
+    for z in 0..g.nz.to_u64() {
+        for x in 0..nx {
+            let left: f32 = 1.0
+            for up in 0..ny {
+                let at = (z * ny + (ny - 1 - up)) * nx + x
+                left = left * std.f32.exp(0.0 - g.density[at] * g.cell * 0.55)
+                through[at] = left
+            }
+        }
+    }
+    // Half of the light comes from the right, so a column has a bright and a dark side.
+    for row in 0..g.density.len() / nx {
+        let left: f32 = 1.0
+        for back in 0..nx {
+            let at = row * nx + (nx - 1 - back)
+            left = left * std.f32.exp(0.0 - g.density[at] * g.cell * 0.55)
+            through[at] = through[at] * 0.4 + left * 0.6
+        }
+    }
+    let high = g.low.add(math.Vec3.new(g.nx.to_f32(), g.ny.to_f32(), g.nz.to_f32()).scale(g.cell))
+    let sun = math.Vec3.new(1.15, 1.1, 1.0)
+    let glow = lit(g.low.add(high).scale(0.5), math.Vec3.ZERO, glows, sack.Color.BLACK)
+    let shade = fx.Fog { density: through, color: [], ..g }
+    let step = g.cell * 0.8
+    for j in 0..c.size {
+        for i in 0..c.size {
+            let (from, d) = l.ray(i.to_f32() + 0.5, j.to_f32() + 0.5)
+            let at = j.to_u64() * c.size.to_u64() + i.to_u64()
+            let (t0, t1) = through_box(from, d, g.low, high)
+            t1 = std.f32.min(t1, c.floor[at])
+            let clear: f32 = 1.0
+            let sum = math.Vec3.ZERO
+            // Starts at a different depth in each pixel, which hides the steps.
+            let t = t0 + step * fx.unit(fx.scramble(i, j, 5).0)
+            while t < t1 && clear > 0.01 {
+                let p = from.add(d.scale(t))
+                let n = g.at(p)
+                // Detail finer than the grid, as a game's renderer would add from a noise texture.
+                if n > 0.001 { n = n * std.f32.max(0.0, std.f32.min((fx.cloud(p.scale(2.6), 3) - 0.3) * 3.2, 1.7)) }
+                if n > 0.001 {
+                    let gone = 1.0 - std.f32.exp(0.0 - n * step)
+                    let s = shade.at(p)
+                    let light = math.Vec3.new(v.ambient.r, v.ambient.g, v.ambient.b).add(sun.scale(s)).add(glow)
+                    sum = sum.add(light.scale(clear * gone * 0.42))
+                    clear = clear * (1.0 - gone)
+                }
+                t += step
+            }
+            for k in 0..3 {
+                let x = if k == 0 { sum.x } else if k == 1 { sum.y } else { sum.z }
+                c.light[at * 3 + k] = c.light[at * 3 + k] * clear + x
+            }
+        }
+    }
+}
+
+fn through_box(from: math.Vec3, d: math.Vec3, low: math.Vec3, high: math.Vec3) -> (f32, f32) {
+    let t0: f32 = 0.0
+    let t1: f32 = 1000000.0
+    for (o, v, a, b) in [(from.x, d.x, low.x, high.x), (from.y, d.y, low.y, high.y), (from.z, d.z, low.z, high.z)] {
+        if v.abs() < 0.000001 {
+            if o < a || o > b { return (1.0, 0.0) }
+            continue
+        }
+        let p = (a - o) / v
+        let q = (b - o) / v
+        t0 = std.f32.max(t0, std.f32.min(p, q))
+        t1 = std.f32.min(t1, std.f32.max(p, q))
+    }
+    (t0, t1)
+}
+
+/// One thing to draw, by its distance.
+@derive(Copy)
+struct Item { depth: f32, batch: u32, at: u32 }
+
+/// Draws a picture of effects into a square of `size` pixels.
+pub fn render(p: fx.Picture, v: View, size: u32, atlas: Atlas) -> Canvas {
+    let l = lens_of(v, size)
+    let c = paint_back(l, v, size, p.glows)
+    if p.puffs.len() > 0 {
+        let g = fx.Fog.new(math.Vec3.new(-3.0, 0.0, -2.4), 0.12, 72, 72, 40)
+        g.add_all(p)
+        c.fog(l, g, v, p.glows)
+    }
+    let items: Vec<Item> = []
+    for b in 0..p.batches.len() {
+        let batch = p.batches[b]
+        let bands = batch.look == fx.LOOK_RIBBON || batch.look == fx.LOOK_TRAIL
+        if batch.look == fx.LOOK_LIGHT || batch.look == fx.LOOK_VOLUME || batch.look == fx.LOOK_MODEL { continue }
+        for i in batch.first..batch.first + batch.count {
+            let pos = if bands { p.bands[i.to_u64()].pos } else { p.cards[i.to_u64()].pos }
+            items.push(Item { depth: pos.sub(l.eye).dot(l.ahead), batch: b.to_u32(), at: i })
+        }
+    }
+    if !v.flat { items.sort_by { a, b => if a.depth > b.depth { .Less } else if a.depth < b.depth { .Greater } else { a.at.cmp(b.at) } } }
+    for x in items {
+        let batch = p.batches[x.batch.to_u64()]
+        let i = x.at.to_u64()
+        if batch.look == fx.LOOK_RIBBON || batch.look == fx.LOOK_TRAIL {
+            if p.bands[i].joins { c.band(l, p.bands[i - 1], p.bands[i], batch.adds) }
+        } else {
+            // What covers is lit like the floor. What adds light is its own.
+            let tone = if batch.adds || v.flat { math.Vec3.ONE } else { lit(p.cards[i].pos, math.Vec3.ZERO, p.glows, v.ambient) }
+            c.card(l, atlas, p.cards[i], batch.sprite, batch.adds, tone)
+        }
+    }
+    c
+}
+
+/// Lets bright places spill over. Two blurs of different width stand in for the glare of a lens.
+fn Canvas.bloom(mut c: Canvas) {
+    let n = c.size.to_u64()
+    let bright: Vec<f32> = Vec.with_capacity(c.light.len())
+    for x in c.light { bright.push(std.f32.min(std.f32.max(x - 0.55, 0.0), 12.0)) }
+    let narrow = blurred(bright, n, std.num.max(n / 90, 1))
+    let wide = blurred(narrow, n, std.num.max(n / 22, 2))
+    for i in 0..c.light.len() { c.light[i] += narrow[i] * 0.28 + wide[i] * 0.24 }
+}
+
+/// Three box blurs along each axis, which come close to a Gaussian.
+fn blurred(source: Vec<f32>, n: u64, r: u64) -> Vec<f32> {
+    let a = source.clone()
+    let b = Vec.filled<f32>(source.len(), 0.0)
+    let part = 1.0 / (2 * r + 1).to_f32()
+    for pass in 0..6 {
+        let across = pass % 2 == 0
+        let step = if across { 3 } else { n * 3 }
+        let line = if across { n * 3 } else { 3 }
+        for row in 0..n {
+            for k in 0..3 {
+                let base = row * line + k
+                let sum: f32 = 0.0
+                for i in 0..std.num.min(r, n) { sum += a[base + i * step] }
+                for i in 0..n {
+                    if i + r < n { sum += a[base + (i + r) * step] }
+                    b[base + i * step] = sum * part
+                    if i >= r { sum -= a[base + (i - r) * step] }
+                }
+            }
+        }
+        std.mem.swap(mut a, mut b)
+    }
+    a
+}
+
+/// The finished pixels as red, green, blue and cover, a byte each.
+pub fn Canvas.finish(mut c: Canvas) -> Vec<u8> {
+    c.bloom()
+    let out: Vec<u8> = Vec.with_capacity(c.light.len() / 3 * 4)
+    for i in 0..c.light.len() / 3 {
+        // A little noise hides the steps between two shades.
+        let noise = fx.unit(fx.scramble(i.to_u32(), 3, 9).0) - 0.5
+        for k in 0..3 {
+            let x = 1.0 - std.f32.exp(0.0 - std.f32.max(c.light[i * 3 + k], 0.0) * 1.15)
+            let s = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 0.41666667) - 0.055 }
+            out.push(std.f32.max(0.0, std.f32.min(s * 255.0 + 0.5 + noise, 255.0)).to_u8())
+        }
+        out.push(255)
+    }
+    out
+}

@@ -1,0 +1,467 @@
+/// The particles of one emitter, with one list for each property, and how they move.
+namespace fx
+
+/// Particles that go through the forces together. They stay in the processor's nearest cache.
+const BLOCK: u64 = 256
+
+/// Something that happened to a particle in this step and feeds a child emitter.
+@derive(Copy)
+struct Event {
+    on: u32
+    id: u32
+    pos: math.Vec3
+    vel: math.Vec3
+    /// Off the surface that was hit.
+    normal: math.Vec3
+    /// Seconds between the event and the end of the step.
+    late: f32
+}
+
+/// The particles of one emitter, oldest first. The lists are at least `len` long, and their length
+/// is a multiple of 8, so eight particles go through at a time.
+pub struct Bed {
+    priv len: u64 = 0
+    priv px: Vec<f32> = []
+    priv py: Vec<f32> = []
+    priv pz: Vec<f32> = []
+    priv vx: Vec<f32> = []
+    priv vy: Vec<f32> = []
+    priv vz: Vec<f32> = []
+    priv age: Vec<f32> = []
+    priv life: Vec<f32> = []
+    priv id: Vec<u32> = []
+    /// Where each particle was, for a trail: `points` places of three numbers for each.
+    priv past: Vec<f32> = []
+    priv points: u64 = 0
+    /// The part of the next birth that has gathered, as a fraction of 2^32.
+    priv part: u32 = 0
+    /// Births by rate so far. It numbers the particles.
+    priv born: u32 = 0
+    /// The part of the next birth by distance, and how many there were.
+    priv walked: f32 = 0.0
+    priv strides: u32 = 0
+    /// The part of all particles that are kept. Below 1 it thins the emitter out.
+    priv keep: f32 = 1.0
+    /// Births that found no room.
+    priv refused: u64 = 0
+    priv events: Vec<Event> = []
+}
+
+/// What is the same for all particles of an emitter in one step.
+@derive(Copy)
+struct Now {
+    key: u32
+    plane: bool
+    /// What places in the forces are relative to.
+    center: math.Vec3
+    wind: math.Vec3
+    /// Seconds since the effect started.
+    time: f32
+}
+
+fn Bed.pos(b: Bed, i: u64) -> math.Vec3 { math.Vec3.new(b.px[i], b.py[i], b.pz[i]) }
+fn Bed.vel(b: Bed, i: u64) -> math.Vec3 { math.Vec3.new(b.vx[i], b.vy[i], b.vz[i]) }
+
+/// Whether thinning to `keep` leaves this particle. The particles that are left at a lower `keep` are
+/// always among those left at a higher one, so an effect thins out without changing its shape.
+@inline
+fn stays(key: u32, id: u32, keep: f32) -> bool { unit(scramble(key, id, FOR_THINNING).0) < keep }
+
+/// Makes the lists long enough for `n` particles.
+fn Bed.reserve(mut b: Bed, n: u64) {
+    if n <= b.px.len() { return }
+    let want = std.num.max(b.px.len() * 2, (n + 7) / 8 * 8)
+    lengthen(mut b.px, want)
+    lengthen(mut b.py, want)
+    lengthen(mut b.pz, want)
+    lengthen(mut b.vx, want)
+    lengthen(mut b.vy, want)
+    lengthen(mut b.vz, want)
+    lengthen(mut b.age, want)
+    lengthen(mut b.life, want)
+    lengthen(mut b.past, want * b.points * 3)
+    let ids = Vec.filled<u32>(want, 0)
+    std.slice.copy_from(mut ids, b.id)
+    b.id = ids
+}
+
+fn lengthen(mut xs: Vec<f32>, want: u64) {
+    let longer = Vec.filled<f32>(want, 0.0)
+    std.slice.copy_from(mut longer, xs)
+    xs = longer
+}
+
+/// Adds one particle.
+fn Bed.push(mut b: Bed, id: u32, p: math.Vec3, v: math.Vec3, age: f32, life: f32) {
+    let i = b.len
+    b.reserve(i + 1)
+    b.px[i] = p.x
+    b.py[i] = p.y
+    b.pz[i] = p.z
+    b.vx[i] = v.x
+    b.vy[i] = v.y
+    b.vz[i] = v.z
+    b.age[i] = age
+    b.life[i] = life
+    b.id[i] = id
+    let at = i * b.points * 3
+    for k in 0..b.points {
+        b.past[at + k * 3] = p.x
+        b.past[at + k * 3 + 1] = p.y
+        b.past[at + k * 3 + 2] = p.z
+    }
+    b.len = i + 1
+}
+
+/// Moves every particle one step and ages it.
+fn Bed.move_all(mut b: Bed, f: Flat, r: Row, now: Now) {
+    let base = r.pull.add(now.wind.scale(r.grip))
+    let ax: [f32; 256] = [0.0; 256]
+    let ay: [f32; 256] = [0.0; 256]
+    let az: [f32; 256] = [0.0; 256]
+    let strength: [f32; 256] = [1.0; 256]
+    let at: u64 = 0
+    while at < b.len {
+        let lanes = (std.num.min(b.len - at, BLOCK) + 7) / 8 * 8
+        for i in 0..lanes {
+            ax[i] = base.x
+            ay[i] = base.y
+            az[i] = base.z
+        }
+        let settles = false
+        for k in 0..r.force_count {
+            let force = f.force(r.force_first + k)
+            if force.kind > FORCE_ATTRACT {
+                settles = true
+                continue
+            }
+            if force.table == NONE { for i in 0..lanes { strength[i] = 1.0 } }
+            else { for i in 0..lanes { strength[i] = f.number(force.table, b.age[at + i] / std.f32.max(b.life[at + i], STEP)) } }
+            push_on(b, force, now, at, lanes, strength, mut ax, mut ay, mut az)
+        }
+        integrate(mut b, r, at, lanes, ax, ay, az)
+        if settles {
+            for k in 0..r.force_count {
+                let force = f.force(r.force_first + k)
+                if force.kind > FORCE_ATTRACT { settle(mut b, f, r, force, now, at, lanes, ax, ay, az) }
+            }
+        }
+        at += BLOCK
+    }
+    // What has to go lives out the rest of its life six times as fast, so it fades instead of vanishing.
+    if b.keep < 1.0 {
+        for i in 0..b.len { if !stays(now.key, b.id[i], b.keep) { b.age[i] += STEP * 5.0 } }
+    }
+}
+
+/// Adds the acceleration of one force to a block. A fluid with a grip adds its speed times the grip.
+/// What it takes away in return is in the emitter's decay.
+@inline(never)
+fn push_on(b: Bed, force: ForceRow, now: Now, at: u64, lanes: u64, strength: [f32], mut ax: [f32], mut ay: [f32], mut az: [f32]) {
+    let n = force.n
+    let cx = all(now.center.x + n[0])
+    let cy = all(now.center.y + n[1])
+    let cz = all(now.center.z + n[2])
+    let octaves = n[3].to_u32()
+    let moments: [Moment; 4] = [Moment { from: 0, to: 0, from_weight: 1.0, to_weight: 0.0 }; 4]
+    let loud: f32 = 1.0
+    if force.kind == FORCE_CURL {
+        let sum: f32 = 0.0
+        let part: f32 = 1.0
+        for o in 0..octaves {
+            // Small swirls live shorter than large ones.
+            moments[o.to_u64()] = Moment.new(now.key ^ o.wrapping_mul(0x5bd1_e995), now.time * n[2] * (1.0 + o.to_f32()))
+            sum += part * part
+            part *= 0.5
+        }
+        loud = force.grip * n[0] / std.f32.sqrt(sum)
+    }
+    let i: u64 = 0
+    while i < lanes {
+        let s = std.simd.f32x8.load_slice(strength, i)
+        let x = std.simd.f32x8.load_slice(b.px, at + i)
+        let y = std.simd.f32x8.load_slice(b.py, at + i)
+        let z = std.simd.f32x8.load_slice(b.pz, at + i)
+        let ox = std.simd.f32x8.load_slice(ax, i)
+        let oy = std.simd.f32x8.load_slice(ay, i)
+        let oz = std.simd.f32x8.load_slice(az, i)
+        if force.kind == FORCE_CURL {
+            let size: f32 = n[1]
+            let gain = loud
+            for o in 0..octaves {
+                let p = Vec3x8 { x: x * all(size), y: y * all(size), z: z * all(size) }
+                let v = if now.plane { curl2(p, moments[o.to_u64()]) } else { curl3(p, moments[o.to_u64()]) }
+                let g = s * all(gain)
+                ox = ox + v.x * g
+                oy = oy + v.y * g
+                oz = oz + v.z * g
+                size *= 2.0
+                gain *= 0.5
+            }
+        } else if force.kind == FORCE_VORTEX {
+            let nx = all(n[4])
+            let ny = all(n[5])
+            let nz = all(n[6])
+            let dx = x - cx
+            let dy = y - cy
+            let dz = z - cz
+            let h = dx * nx + dy * ny + dz * nz
+            let rx = dx - nx * h
+            let ry = dy - ny * h
+            let rz = dz - nz * h
+            let near = all(n[7])
+            let w = s * all(force.grip * 2.0) / (all(1.0) + (rx * rx + ry * ry + rz * rz) * near * near)
+            let round = w * all(n[3]) * near
+            let inward = w * all(n[8]) * near
+            let lift = w * all(n[9] * 0.5)
+            ox = ox + (ny * rz - nz * ry) * round - rx * inward + nx * lift
+            oy = oy + (nz * rx - nx * rz) * round - ry * inward + ny * lift
+            oz = oz + (nx * ry - ny * rx) * round - rz * inward + nz * lift
+        } else if force.kind == FORCE_ATTRACT {
+            let dx = x - cx
+            let dy = y - cy
+            let dz = z - cz
+            let near = all(n[4])
+            let w = s * all(n[3] * 2.0) * near / (all(1.0) + (dx * dx + dy * dy + dz * dz) * near * near)
+            ox = ox - dx * w
+            oy = oy - dy * w
+            oz = oz - dz * w
+        } else {
+            let w = if force.kind == FORCE_WIND { s * all(force.grip) } else { s }
+            ox = ox + w * all(n[0])
+            oy = oy + w * all(n[1])
+            oz = oz + w * all(n[2])
+        }
+        std.simd.f32x8.store_slice(ox, mut ax, i)
+        std.simd.f32x8.store_slice(oy, mut ay, i)
+        std.simd.f32x8.store_slice(oz, mut az, i)
+        i += 8
+    }
+}
+
+/// One step for a block, exact for an acceleration that is steady over the step.
+@inline(never)
+fn integrate(mut b: Bed, r: Row, at: u64, lanes: u64, ax: [f32], ay: [f32], az: [f32]) {
+    let i: u64 = 0
+    while i < lanes {
+        let j = at + i
+        advance_axis(mut b.px, mut b.vx, ax, i, j, r)
+        advance_axis(mut b.py, mut b.vy, ay, i, j, r)
+        advance_axis(mut b.pz, mut b.vz, az, i, j, r)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(b.age, j) + all(STEP), mut b.age, j)
+        i += 8
+    }
+}
+
+@inline(always)
+fn advance_axis(mut p: Vec<f32>, mut v: Vec<f32>, a: [f32], i: u64, j: u64, r: Row) {
+    let a8 = std.simd.f32x8.load_slice(a, i)
+    let v8 = std.simd.f32x8.load_slice(v, j)
+    let p8 = std.simd.f32x8.load_slice(p, j)
+    std.simd.f32x8.store_slice(p8 + (v8 * all(r.reach) + a8 * all(r.rise)), mut p, j)
+    std.simd.f32x8.store_slice(v8 * all(r.decay) + a8 * all(r.reach), mut v, j)
+}
+
+/// Applies a force that sets places or speeds directly: orbits, limits, floors and grounds.
+@inline(never)
+fn settle(mut b: Bed, f: Flat, r: Row, force: ForceRow, now: Now, at: u64, lanes: u64, ax: [f32], ay: [f32], az: [f32]) {
+    let n = force.n
+    let cx = now.center.x + n[0]
+    let cy = now.center.y + n[1]
+    let cz = now.center.z + n[2]
+    let end = std.num.min(b.len, at + lanes)
+    if force.kind == FORCE_ORBIT {
+        let center = Vec3x8 { x: all(cx), y: all(cy), z: all(cz) }
+        let none = Vec3x8 { x: all(0.0), y: all(0.0), z: all(0.0) }
+        let i = at
+        while i < at + lanes {
+            carry_round(mut b.px, mut b.py, mut b.pz, i, center, n)
+            carry_round(mut b.vx, mut b.vy, mut b.vz, i, none, n)
+            i += 8
+        }
+    } else if force.kind == FORCE_LIMIT {
+        let most = all(n[0])
+        let i = at
+        while i < at + lanes {
+            let x = std.simd.f32x8.load_slice(b.vx, i)
+            let y = std.simd.f32x8.load_slice(b.vy, i)
+            let z = std.simd.f32x8.load_slice(b.vz, i)
+            let speed = std.simd.f32x8.sqrt(x * x + y * y + z * z)
+            let k = std.simd.f32x8.select(speed > most, most / speed, all(1.0))
+            std.simd.f32x8.store_slice(x * k, mut b.vx, i)
+            std.simd.f32x8.store_slice(y * k, mut b.vy, i)
+            std.simd.f32x8.store_slice(z * k, mut b.vz, i)
+            i += 8
+        }
+    } else if force.kind == FORCE_FLOOR {
+        let normal = math.Vec3.new(n[4], n[5], n[6])
+        let height = cx * n[4] + cy * n[5] + cz * n[6]
+        let i = at
+        while i < at + lanes {
+            let x = std.simd.f32x8.load_slice(b.px, i)
+            let y = std.simd.f32x8.load_slice(b.py, i)
+            let z = std.simd.f32x8.load_slice(b.pz, i)
+            let under = all(height) - (x * all(n[4]) + y * all(n[5]) + z * all(n[6]))
+            let hit = (under > all(0.0)).bitmask()
+            if hit != 0 {
+                let depths = std.simd.f32x8.to_array(under)
+                for k in 0u64..8u64 {
+                    if (hit >> k.to_u32()) & 1 == 1 && i + k < end {
+                        let j = i + k - at
+                        strike(mut b, r, i + k, normal, depths[k], math.Vec3.new(ax[j], ay[j], az[j]), n[3], n[7], force.flags)
+                    }
+                }
+            }
+            i += 8
+        }
+    } else {
+        for i in at..end {
+            let (height, slope_x, slope_z) = ground_at(f, n, b.px[i] - now.center.x, b.pz[i] - now.center.z)
+            let above = b.py[i] - now.center.y - height
+            if above < 0.0 {
+                let steep = 1.0 / std.f32.sqrt(1.0 + slope_x * slope_x + slope_z * slope_z)
+                let normal = math.Vec3.new(0.0 - slope_x * steep, steep, 0.0 - slope_z * steep)
+                let j = i - at
+                strike(mut b, r, i, normal, 0.0 - above * steep, math.Vec3.new(ax[j], ay[j], az[j]), n[4], n[5], force.flags)
+            }
+        }
+    }
+}
+
+/// Turns eight vectors around the orbit's axis by the angle of one step.
+@inline(always)
+fn carry_round(mut xs: Vec<f32>, mut ys: Vec<f32>, mut zs: Vec<f32>, i: u64, center: Vec3x8, n: [f32; 12]) {
+    let nx = all(n[4])
+    let ny = all(n[5])
+    let nz = all(n[6])
+    let cos = all(n[8])
+    let sin = all(n[9])
+    let x = std.simd.f32x8.load_slice(xs, i) - center.x
+    let y = std.simd.f32x8.load_slice(ys, i) - center.y
+    let z = std.simd.f32x8.load_slice(zs, i) - center.z
+    let along = (x * nx + y * ny + z * nz) * (all(1.0) - cos)
+    std.simd.f32x8.store_slice(center.x + (x * cos + (ny * z - nz * y) * sin + nx * along), mut xs, i)
+    std.simd.f32x8.store_slice(center.y + (y * cos + (nz * x - nx * z) * sin + ny * along), mut ys, i)
+    std.simd.f32x8.store_slice(center.z + (z * cos + (nx * y - ny * x) * sin + nz * along), mut zs, i)
+}
+
+/// The height of a ground and its slope along `x` and `z`. Past its edge it goes on level.
+fn ground_at(f: Flat, n: [f32; 12], x: f32, z: f32) -> (f32, f32, f32) {
+    let side = n[2].to_u64()
+    let last = (side - 1).to_f32()
+    let u = std.f32.max(0.0, std.f32.min((x + n[0]) * n[1], last))
+    let v = std.f32.max(0.0, std.f32.min((z + n[0]) * n[1], last))
+    let i = std.num.min(u.to_u64(), side - 2)
+    let j = std.num.min(v.to_u64(), side - 2)
+    let a = u - i.to_f32()
+    let b = v - j.to_f32()
+    let at = n[3].to_u64() + j * side + i
+    let h00 = f.height(at)
+    let h10 = f.height(at + 1)
+    let h01 = f.height(at + side)
+    let h11 = f.height(at + side + 1)
+    let near = h00 + (h10 - h00) * a
+    let far = h01 + (h11 - h01) * a
+    let slope = (h10 - h00) + ((h11 - h01) - (h10 - h00)) * b
+    (near + (far - near) * b, slope * n[1], (far - near) * n[1])
+}
+
+/// Particle `i` is `depth` below a surface. This finds the moment it went through, turns its speed
+/// around there, and plays the rest of the step from the surface, so a bounce of 1 keeps its energy.
+@inline(never)
+fn strike(mut b: Bed, r: Row, i: u64, normal: math.Vec3, depth: f32, push: math.Vec3, bounce: f32, slides: f32, flags: u32) {
+    let v = b.vel(i)
+    let down = v.dot(normal)
+    if down >= 0.0 { return }
+    let pull = push.dot(normal)
+    // With `down` the speed now and `t` the time since: `depth = pull * t * t / 2 - down * t`.
+    let since = std.f32.min(2.0 * depth / (std.f32.sqrt(std.f32.max(down * down + 2.0 * pull * depth, 0.0)) - down), STEP)
+    let struck = std.f32.min(down - pull * since, 0.0)
+    let p = b.pos(i).add(normal.scale(depth))
+    let along = v.sub(normal.scale(down))
+    if flags & HIT_KILLS == HIT_KILLS {
+        b.age[i] = b.life[i]
+        b.px[i] = p.x
+        b.py[i] = p.y
+        b.pz[i] = p.z
+        raise(mut b, r, ON_HIT, i, p, along, normal, since)
+        return
+    }
+    let away = 0.0 - bounce * struck
+    let up: f32 = 0.0
+    let rest = away <= 2.0 * STEP * pull.abs()
+    if !rest {
+        up = std.f32.max(away * since + 0.5 * pull * since * since, 0.0)
+        away = away + pull * since
+    } else { away = 0.0 }
+    let out = along.scale(slides).add(normal.scale(away))
+    b.px[i] = p.x + normal.x * up
+    b.py[i] = p.y + normal.y * up
+    b.pz[i] = p.z + normal.z * up
+    b.vx[i] = out.x
+    b.vy[i] = out.y
+    b.vz[i] = out.z
+    if !rest { raise(mut b, r, ON_HIT, i, p, out, normal, since) }
+}
+
+/// Notes an event, if a child emitter waits for it.
+fn raise(mut b: Bed, r: Row, on: u32, i: u64, pos: math.Vec3, vel: math.Vec3, normal: math.Vec3, late: f32) {
+    if r.raises & on == on { b.events.push(Event { on, id: b.id[i], pos, vel, normal, late }) }
+}
+
+/// Takes out the particles whose life has ended. The others keep their order.
+fn Bed.bury(mut b: Bed, r: Row) {
+    let gone: Vec<u64> = []
+    let i: u64 = 0
+    while i < b.len {
+        let over = (std.simd.f32x8.load_slice(b.age, i) >= std.simd.f32x8.load_slice(b.life, i)).bitmask()
+        if over != 0 {
+            for k in 0u64..8u64 { if (over >> k.to_u32()) & 1 == 1 && i + k < b.len { gone.push(i + k) } }
+        }
+        i += 8
+    }
+    if r.raises & ON_DEATH == ON_DEATH {
+        for g in gone {
+            let late = std.f32.min(b.age[g] - b.life[g], STEP)
+            let v = b.vel(g)
+            raise(mut b, r, ON_DEATH, g, b.pos(g).sub(v.scale(late)), v, math.Vec3.Y, late)
+        }
+    }
+    b.remove(gone)
+}
+
+/// Removes the particles at these places, which are in rising order.
+fn Bed.remove(mut b: Bed, gone: Vec<u64>) {
+    if gone.len() == 0 { return }
+    let to = gone[0]
+    for g in 0..gone.len() {
+        let from = gone[g] + 1
+        let count = (if g + 1 < gone.len() { gone[g + 1] } else { b.len }) - from
+        if count > 0 {
+            b.px.copy_within(to, from, count)
+            b.py.copy_within(to, from, count)
+            b.pz.copy_within(to, from, count)
+            b.vx.copy_within(to, from, count)
+            b.vy.copy_within(to, from, count)
+            b.vz.copy_within(to, from, count)
+            b.age.copy_within(to, from, count)
+            b.life.copy_within(to, from, count)
+            b.id.copy_within(to, from, count)
+            let wide = b.points * 3
+            if wide > 0 { b.past.copy_within(to * wide, from * wide, count * wide) }
+        }
+        to += count
+    }
+    b.len = to
+}
+
+/// Writes where every particle is now into its trail.
+fn Bed.remember(mut b: Bed, slot: u64) {
+    let wide = b.points * 3
+    for i in 0..b.len {
+        let at = i * wide + slot * 3
+        b.past[at] = b.px[i]
+        b.past[at + 1] = b.py[i]
+        b.past[at + 2] = b.pz[i]
+    }
+}

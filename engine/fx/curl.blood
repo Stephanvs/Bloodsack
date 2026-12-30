@@ -1,0 +1,191 @@
+/// A smooth, turbulent velocity field that neither gathers nor thins out what drifts in it.
+///
+/// The field is the curl of a vector potential, so its divergence is zero (Bridson, Hourihan and
+/// Nordenstam, "Curl-noise for procedural fluid flow", SIGGRAPH 2007). The potential used here is
+/// this package's own. Each lattice corner `c` holds a random vector `w` and contributes
+/// `fade(p - c) * 0.5 * cross(w, p - c)`, a small rigid swirl. The curl of a swirl is `w` itself, so
+/// the field equals the random vector at every corner and has no still points on the lattice. The
+/// curl of the sum needs one hash per corner:
+///
+/// `sum of w * (fade + 0.5 * dot(grad, d)) - d * 0.5 * dot(grad, w)`, where `d = p - c` and `grad`
+/// is the gradient of `fade`.
+///
+/// Eight points go through at a time.
+namespace fx
+
+/// Scales the field so that its speed has a root mean square of 1. This is one over the square root of
+/// the mean of the squared speed, integrated over a lattice cell for independent corner vectors.
+const GAIN_3: f32 = 1.6517707
+const GAIN_2: f32 = 1.3851928
+
+/// A moment of a field that changes over time. The field blends between two sets of random vectors.
+/// The weights keep the speed even: their squares add up to 1.
+@derive(Copy)
+pub struct Moment {
+    pub from: u32
+    pub to: u32
+    pub from_weight: f32
+    pub to_weight: f32
+}
+
+/// The field `at` lattice moments after the start.
+@overflow(wrap)
+pub fn Moment.new(seed: u32, at: f32) -> Moment {
+    let slice = std.f32.floor(at)
+    let f = at - slice
+    let n = (slice + 1048576.0).to_u32()
+    let s = f * f * (3.0 - 2.0 * f)
+    let size = std.f32.sqrt(s * s + (1.0 - s) * (1.0 - s))
+    Moment {
+        from: seed ^ (n * 0x27d4_eb2f)
+        to: seed ^ ((n + 1) * 0x27d4_eb2f)
+        from_weight: (1.0 - s) / size
+        to_weight: s / size
+    }
+}
+
+/// Eight 3D vectors.
+@derive(Copy)
+pub struct Vec3x8 {
+    pub x: simd<f32, 8>
+    pub y: simd<f32, 8>
+    pub z: simd<f32, 8>
+}
+
+@inline(always)
+fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The largest whole number not above each lane, for lanes within four million of zero.
+@inline(always)
+fn floor8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let r = (x + all(12582912.0)) - all(12582912.0)
+    std.simd.f32x8.select(r > x, r - all(1.0), r)
+}
+
+@inline(always) @overflow(wrap)
+fn mix8(h: simd<u32, 8>) -> simd<u32, 8> {
+    let a = (h ^ (h >> std.simd.u32x8.splat(15))) * std.simd.u32x8.splat(0x2c1b_3c6d)
+    let b = (a ^ (a >> std.simd.u32x8.splat(12))) * std.simd.u32x8.splat(0x297a_2d39)
+    b ^ (b >> std.simd.u32x8.splat(15))
+}
+
+/// Ten bits of each word as a number in `[-1, 1]`.
+@inline(always)
+fn signed8(h: simd<u32, 8>, shift: u32) -> simd<f32, 8> {
+    let bits = (h >> std.simd.u32x8.splat(shift)) & std.simd.u32x8.splat(1023)
+    std.simd.u32x8.to_f32(bits) * all(0.0019550342) - all(1.0)
+}
+
+/// One octave at `p`, in lattice units.
+@inline(always) @overflow(wrap)
+pub fn curl3(p: Vec3x8, m: Moment) -> Vec3x8 {
+    let cx = floor8(p.x)
+    let cy = floor8(p.y)
+    let cz = floor8(p.z)
+    let fx = p.x - cx
+    let fy = p.y - cy
+    let fz = p.z - cz
+    let one = all(1.0)
+    let bias = all(1048576.0)
+    let kx = std.simd.u32x8.splat(0x9e37_79b1)
+    let ky = std.simd.u32x8.splat(0x85eb_ca77)
+    let kz = std.simd.u32x8.splat(0xc2b2_ae3d)
+    let base = std.simd.f32x8.to_u32(cx + bias) * kx + std.simd.f32x8.to_u32(cy + bias) * ky + std.simd.f32x8.to_u32(cz + bias) * kz
+    let sx = fx * fx * fx * (fx * (fx * all(6.0) - all(15.0)) + all(10.0))
+    let sy = fy * fy * fy * (fy * (fy * all(6.0) - all(15.0)) + all(10.0))
+    let sz = fz * fz * fz * (fz * (fz * all(6.0) - all(15.0)) + all(10.0))
+    let gx = all(30.0) * fx * fx * (fx - one) * (fx - one)
+    let gy = all(30.0) * fy * fy * (fy - one) * (fy - one)
+    let gz = all(30.0) * fz * fz * (fz - one) * (fz - one)
+    let from = std.simd.u32x8.splat(m.from)
+    let to = std.simd.u32x8.splat(m.to)
+    let wa = all(m.from_weight)
+    let wb = all(m.to_weight)
+    let half = all(0.5)
+    let vx = all(0.0)
+    let vy = all(0.0)
+    let vz = all(0.0)
+    for corner in 0u32..8u32 {
+        let right = corner & 1 == 1
+        let above = corner & 2 == 2
+        let front = corner & 4 == 4
+        let h = base
+        if right { h = h + kx }
+        if above { h = h + ky }
+        if front { h = h + kz }
+        let ax = if right { sx } else { one - sx }
+        let ay = if above { sy } else { one - sy }
+        let az = if front { sz } else { one - sz }
+        let bx = if right { gx } else { -gx }
+        let by = if above { gy } else { -gy }
+        let bz = if front { gz } else { -gz }
+        let dx = if right { fx - one } else { fx }
+        let dy = if above { fy - one } else { fy }
+        let dz = if front { fz - one } else { fz }
+        let ha = mix8(h ^ from)
+        let hb = mix8(h ^ to)
+        let ox = signed8(ha, 0) * wa + signed8(hb, 0) * wb
+        let oy = signed8(ha, 10) * wa + signed8(hb, 10) * wb
+        let oz = signed8(ha, 20) * wa + signed8(hb, 20) * wb
+        let ex = bx * ay * az
+        let ey = ax * by * az
+        let ez = ax * ay * bz
+        let w = ax * ay * az + half * (ex * dx + ey * dy + ez * dz)
+        let q = half * (ex * ox + ey * oy + ez * oz)
+        vx = vx + ox * w - dx * q
+        vy = vy + oy * w - dy * q
+        vz = vz + oz * w - dz * q
+    }
+    let gain = all(GAIN_3)
+    Vec3x8 { x: vx * gain, y: vy * gain, z: vz * gain }
+}
+
+/// One octave of a field in the plane, from the potential `fade(p - c) * dot(g, p - c)` with a random
+/// `g` at every corner. Its `z` is 0.
+@inline(always) @overflow(wrap)
+pub fn curl2(p: Vec3x8, m: Moment) -> Vec3x8 {
+    let cx = floor8(p.x)
+    let cy = floor8(p.y)
+    let fx = p.x - cx
+    let fy = p.y - cy
+    let one = all(1.0)
+    let bias = all(1048576.0)
+    let kx = std.simd.u32x8.splat(0x9e37_79b1)
+    let ky = std.simd.u32x8.splat(0x85eb_ca77)
+    let base = std.simd.f32x8.to_u32(cx + bias) * kx + std.simd.f32x8.to_u32(cy + bias) * ky
+    let sx = fx * fx * fx * (fx * (fx * all(6.0) - all(15.0)) + all(10.0))
+    let sy = fy * fy * fy * (fy * (fy * all(6.0) - all(15.0)) + all(10.0))
+    let gx = all(30.0) * fx * fx * (fx - one) * (fx - one)
+    let gy = all(30.0) * fy * fy * (fy - one) * (fy - one)
+    let vx = all(0.0)
+    let vy = all(0.0)
+    for corner in 0u32..4u32 {
+        let right = corner & 1 == 1
+        let above = corner & 2 == 2
+        let h = base
+        if right { h = h + kx }
+        if above { h = h + ky }
+        let ax = if right { sx } else { one - sx }
+        let ay = if above { sy } else { one - sy }
+        let bx = if right { gx } else { -gx }
+        let by = if above { gy } else { -gy }
+        let dx = if right { fx - one } else { fx }
+        let dy = if above { fy - one } else { fy }
+        let ha = mix8(h ^ std.simd.u32x8.splat(m.from))
+        let hb = mix8(h ^ std.simd.u32x8.splat(m.to))
+        let ox = signed8(ha, 0) * all(m.from_weight) + signed8(hb, 0) * all(m.to_weight)
+        let oy = signed8(ha, 10) * all(m.from_weight) + signed8(hb, 10) * all(m.to_weight)
+        let reach = ox * dx + oy * dy
+        vx = vx + ax * ay * oy + ax * by * reach
+        vy = vy - ax * ay * ox - bx * ay * reach
+    }
+    let gain = all(GAIN_2)
+    Vec3x8 { x: vx * gain, y: vy * gain, z: all(0.0) }
+}
+
+/// The velocity of the field at one point and moment, for tools and tests. `speed` 1.
+pub fn curl_at(p: math.Vec3, m: Moment, plane: bool) -> math.Vec3 {
+    let q = Vec3x8 { x: all(p.x), y: all(p.y), z: all(p.z) }
+    let v = if plane { curl2(q, m) } else { curl3(q, m) }
+    math.Vec3.new(v.x.lane(0), v.y.lane(0), v.z.lane(0))
+}

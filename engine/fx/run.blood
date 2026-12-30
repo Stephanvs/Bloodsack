@@ -1,0 +1,453 @@
+/// One playing effect.
+///
+/// A compute shader that runs the same flat form gets the same effect. Which particles are born, with
+/// which numbers, places and speeds, follows from 32-bit integers and from the particle's own number,
+/// so it does not depend on the order of the work. Each particle then moves by itself, by additions,
+/// multiplications, divisions and square roots. A graphics card may round the last two differently and
+/// may fuse a multiplication with an addition, so places can differ in their last digits. No shader
+/// runs this form yet.
+namespace fx
+
+/// What gameplay changes while an effect plays. The defaults leave the effect as it was described.
+@derive(Copy, Eq, sack.Dump)
+pub struct Params {
+    /// Multiplies the births by rate and by distance.
+    pub rate: f32 = 1.0
+    /// Multiplies the speed that new particles start with.
+    pub speed: f32 = 1.0
+    /// Multiplies the size of all particles.
+    pub size: f32 = 1.0
+    /// Multiplies the light of all particles.
+    pub glow: f32 = 1.0
+    /// Multiplies the colour of all particles.
+    pub color: sack.Color = sack.Color.WHITE
+    /// The air's own speed. It carries every particle that has a drag or another grip.
+    pub wind: math.Vec3 = math.Vec3.ZERO
+    /// Multiplies the effect's importance. A game lowers it for what is far away.
+    pub importance: f32 = 1.0
+}
+
+/// The state of one playing effect. It holds no description: each call takes the `Flat` it plays.
+pub struct Run {
+    /// Where it plays. Assign it to move the effect. Its scale holds for the whole run.
+    pub place: sack.Transform3
+    pub params: Params = Params {}
+    priv last: math.Vec3
+    priv seed: u32
+    priv step: u32 = 0
+    priv stopped: bool = false
+    priv beds: Vec<Bed>
+}
+
+/// Starts an effect at `place`. The same seed gives the same effect. The warm-up is already played.
+pub fn Run.new(f: Flat, seed: u32, place: sack.Transform3) -> Run {
+    let r = Run { place, last: place.pos, seed, beds: fresh_beds(f) }
+    if f.warm_up() > 0 { r.seek(f, f.warm_up()) }
+    r
+}
+
+fn fresh_beds(f: Flat) -> Vec<Bed> {
+    let beds: Vec<Bed> = []
+    for i in 0..f.emitters() {
+        let r = f.row(i)
+        beds.push(Bed { points: if r.look == LOOK_TRAIL { r.look_numbers[0].to_u64() } else { 0 } })
+    }
+    beds
+}
+
+/// Steps since it started, the warm-up included.
+pub fn Run.steps(r: Run) -> u32 { r.step }
+
+/// How many particles are alive.
+pub fn Run.len(r: Run) -> u64 {
+    let n: u64 = 0
+    for b in r.beds { n += b.len }
+    n
+}
+
+/// How many births found no room so far.
+pub fn Run.refused(r: Run) -> u64 {
+    let n: u64 = 0
+    for b in r.beds { n += b.refused }
+    n
+}
+
+/// Ends all births. What is alive lives on.
+pub fn Run.stop(mut r: Run) { r.stopped = true }
+
+pub fn Run.is_stopped(r: Run) -> bool { r.stopped }
+
+/// Whether nothing is alive and nothing will be born.
+pub fn Run.is_over(r: Run, f: Flat) -> bool {
+    if r.len() > 0 { return false }
+    if r.stopped { return true }
+    for i in 0..f.emitters() {
+        let row = f.row(i)
+        if row.parent != NONE { continue }
+        if (row.rate > 0.0 || row.per_unit > 0.0) && (row.steps == 0 || r.step < row.start + row.steps) { return false }
+        for k in 0..row.burst_count {
+            let b = f.burst(row.burst_first + k)
+            if b.times == 0 || r.step.to_u64() <= b.start.to_u64() + (b.times - 1).to_u64() * b.every.to_u64() { return false }
+        }
+    }
+    true
+}
+
+/// Plays one step of 1/60 s, with nothing else to share the budget with.
+pub fn Run.advance(mut r: Run, f: Flat) {
+    let own = f.budget().to_u64()
+    let coming = r.thin(f, own.to_f32())
+    if r.len() + coming > own { r.make_room() }
+    let free = own - std.num.min(r.len(), own)
+    r.play(f, mut free)
+}
+
+/// How many particles it would have after the next births if nothing thinned it.
+fn Run.wants(r: Run, f: Flat) -> f32 {
+    let n: f32 = 0.0
+    for i in 0..f.emitters() {
+        let b = r.beds[i.to_u64()]
+        n += b.len.to_f32() / b.keep + r.coming(f, f.row(i), i).to_f32()
+    }
+    n
+}
+
+/// The births of an emitter without a parent in the next step, before thinning.
+fn Run.coming(r: Run, f: Flat, row: Row, i: u32) -> u32 {
+    if row.parent != NONE || r.stopped { return 0 }
+    let n = if r.is_running(row) { births_due(row.rate * r.params.rate, r.beds[i.to_u64()].part).0 } else { 0 }
+    for k in 0..row.burst_count {
+        let b = f.burst(row.burst_first + k)
+        if burst_now(b, r.step) is .Some(time) { n += burst_size(r.key(i), b, k, time) }
+    }
+    n
+}
+
+fn Run.is_running(r: Run, row: Row) -> bool { r.step >= row.start && (row.steps == 0 || r.step - row.start < row.steps) }
+
+fn Run.key(r: Run, i: u32) -> u32 { scramble(r.seed, i, 0).0 }
+
+/// The part of each of several crowds to keep, so that together they fit in `room`. Crowds of equal
+/// weight lose the same part of their particles. One of twice the weight keeps twice the part, up to
+/// all of them, and what it does not need goes to the others.
+pub fn share(want: Vec<f32>, weight: Vec<f32>, room: f32) -> Vec<f32> {
+    let keep = Vec.filled<f32>(want.len(), 1.0)
+    let total: f32 = 0.0
+    for w in want { total += w }
+    if total <= room { return keep }
+    let whole = Vec.filled<bool>(want.len(), false)
+    let left = std.f32.max(room, 0.0)
+    for _ in 0..want.len() {
+        let pressed: f32 = 0.0
+        for i in 0..want.len() { if !whole[i] { pressed += want[i] * weight[i] } }
+        if pressed <= 0.0 { break }
+        let level = left / pressed
+        let changed = false
+        for i in 0..want.len() {
+            if !whole[i] && level * weight[i] >= 1.0 {
+                whole[i] = true
+                left -= want[i]
+                changed = true
+            }
+        }
+        if !changed {
+            for i in 0..want.len() { if !whole[i] { keep[i] = std.f32.max(level * weight[i], 0.0) } }
+            break
+        }
+    }
+    keep
+}
+
+/// Decides what part of each emitter to keep, so that about `room` particles are left. The result is
+/// how many births to expect in the next step, those of children not counted.
+fn Run.thin(mut r: Run, f: Flat, room: f32) -> u64 {
+    let want: Vec<f32> = []
+    let weight: Vec<f32> = []
+    let births: Vec<f32> = []
+    for i in 0..f.emitters() {
+        let row = f.row(i)
+        let n = r.coming(f, row, i)
+        let b = r.beds[i.to_u64()]
+        want.push(b.len.to_f32() / b.keep + n.to_f32())
+        weight.push(row.importance)
+        births.push(n.to_f32())
+    }
+    let keep = share(want, weight, std.f32.min(room, f.budget().to_f32()))
+    let coming: f32 = 0.0
+    for i in 0..keep.len() {
+        // Down at once, and back up over the better part of a second, so nothing flickers.
+        r.beds[i].keep = std.f32.max(std.f32.min(keep[i], r.beds[i].keep + 0.02), 0.0001)
+        coming += births[i] * r.beds[i].keep
+    }
+    std.f32.ceil(coming).to_u64()
+}
+
+/// Plays one step. `free` is how many more particles may be alive in all, and it follows every birth
+/// and death.
+fn Run.play(mut r: Run, f: Flat, mut free: u64) {
+    let own = f.budget().to_u64()
+    let scale = std.f32.max(r.place.scale, 0.000001)
+    let here = r.place.pos.scale(1.0 / scale)
+    let before = r.last.scale(1.0 / scale)
+    let vel = here.sub(before).scale(60.0)
+    for i in 0..f.emitters() {
+        let row = f.row(i)
+        let e = i.to_u64()
+        let attached = row.flags & FLAG_ATTACHED == FLAG_ATTACHED
+        let now = Now {
+            key: r.key(i)
+            plane: f.is_plane()
+            center: if attached { math.Vec3.ZERO } else { here }
+            wind: r.params.wind.scale(1.0 / scale)
+            time: r.step.to_f32() * STEP
+        }
+        let alive = r.beds[e].len
+        r.beds[e].events.clear()
+        r.beds[e].move_all(f, row, now)
+        r.beds[e].bury(row)
+        free += alive - r.beds[e].len
+        let rest = own - std.num.min(r.len(), own)
+        let births = Births { room: std.num.min(free, rest), used: 0 }
+        if row.parent == NONE {
+            if !r.stopped { r.bear_own(f, row, i, now, attached, before, here, vel, mut births) }
+        } else { r.bear_children(f, row, i, now, attached, here, mut births) }
+        free -= births.used
+        if row.look == LOOK_TRAIL {
+            let every = row.look_numbers[1].to_u32()
+            if r.step % every == 0 { r.beds[e].remember((r.step / every % row.look_numbers[0].to_u32()).to_u64()) }
+        }
+    }
+    r.last = r.place.pos
+    r.step += 1
+}
+
+/// Takes out at once the particles that thinning takes away.
+fn Run.make_room(mut r: Run) {
+    for i in 0..r.beds.len() {
+        let key = r.key(i.to_u32())
+        let keep = r.beds[i].keep
+        if keep >= 1.0 { continue }
+        let gone: Vec<u64> = []
+        for k in 0..r.beds[i].len { if !stays(key, r.beds[i].id[k], keep) { gone.push(k) } }
+        r.beds[i].remove(gone)
+    }
+}
+
+/// Takes out up to `n` more particles, the youngest first, and answers how many. Thinning goes by
+/// chance and can miss a budget by a few. This makes up for them.
+fn Run.trim(mut r: Run, n: u64) -> u64 {
+    let left = n
+    for b in mut r.beds {
+        let cut = std.num.min(left, b.len)
+        b.len -= cut
+        left -= cut
+    }
+    n - left
+}
+
+/// How many births there is room for in this step, and how many there were.
+struct Births { room: u64, used: u64 }
+
+/// The births of an emitter that the effect itself feeds.
+fn Run.bear_own(mut r: Run, f: Flat, row: Row, i: u32, now: Now, attached: bool, before: math.Vec3, here: math.Vec3, vel: math.Vec3, mut births: Births) {
+    let e = i.to_u64()
+    let turned = if attached { math.Quat.IDENTITY } else { r.place.rotation }
+    let still = attached || before == here
+    let source = Source { pos: if attached { math.Vec3.ZERO } else { here }, rotation: turned, vel: if attached { math.Vec3.ZERO } else { vel } }
+    if r.is_running(row) {
+        let rate = row.rate * r.params.rate
+        let part = r.beds[e].part
+        let (n, left) = births_due(rate, part)
+        let first = r.beds[e].born
+        r.beds[e].part = left
+        r.beds[e].born = first.wrapping_add(n)
+        for k in 0..n {
+            // The moment in the step at which the count passed a whole number.
+            let at = std.f32.min(((k + 1).to_f32() - part.to_f32() * 0.00000000023283064365386963) / rate, 1.0)
+            if !still { source.pos = before.lerp(here, at) }
+            let id = first.wrapping_add(k)
+            r.bear(f, row, e, now, id, source, (1.0 - at) * STEP, even_pair(row, id), mut births)
+        }
+        let moved = std.f32.sqrt(here.distance_sq(before))
+        if row.per_unit > 0.0 && moved > 0.0 {
+            let gathered = r.beds[e].walked + moved * row.per_unit * r.params.rate
+            let count = std.f32.min(std.f32.floor(gathered), 100000.0)
+            for k in 0..count.to_u32() {
+                let at = std.f32.min(((k + 1).to_f32() - r.beds[e].walked) / (gathered - r.beds[e].walked), 1.0)
+                if !attached { source.pos = before.lerp(here, at) }
+                let id = r.beds[e].strides ^ 0x8000_0000
+                r.beds[e].strides = r.beds[e].strides.wrapping_add(1)
+                r.bear(f, row, e, now, id, source, (1.0 - at) * STEP, even_pair(row, id), mut births)
+            }
+            r.beds[e].walked = gathered - count
+        }
+    }
+    if !still { source.pos = before }
+    for k in 0..row.burst_count {
+        let b = f.burst(row.burst_first + k)
+        if burst_now(b, r.step) is .Some(time) {
+            let n = burst_size(now.key, b, k, time)
+            let first = scramble(now.key ^ (k + 1), time, FOR_CHILD).0
+            for j in 0..n { r.bear(f, row, e, now, first.wrapping_add(j), source, STEP, spread_pair(row, j, n), mut births) }
+        }
+    }
+}
+
+/// The births of an emitter that the particles of its parent feed.
+fn Run.bear_children(mut r: Run, f: Flat, row: Row, i: u32, now: Now, attached: bool, here: math.Vec3, mut births: Births) {
+    let e = i.to_u64()
+    let p = row.parent.to_u64()
+    let parent_attached = f.row(row.parent).flags & FLAG_ATTACHED == FLAG_ATTACHED
+    // From the parent's space to the child's, when only one of them moves along with the effect.
+    let there = Source { pos: math.Vec3.ZERO, rotation: math.Quat.IDENTITY, vel: math.Vec3.ZERO }
+    if parent_attached && !attached { there = Source { pos: here, rotation: r.place.rotation, ..there } }
+    if !parent_attached && attached {
+        let back = r.place.rotation.conjugate()
+        there = Source { pos: back.mul_vec3(here).neg(), rotation: back, ..there }
+    }
+    if row.fed_on == ON_ALONG {
+        let rate = row.count.lo
+        for j in 0..r.beds[p].len {
+            let id = r.beds[p].id[j]
+            let age = r.beds[p].age[j]
+            let phase = unit(scramble(now.key, id, FOR_CHILD).0)
+            let first = std.f32.floor(std.f32.max(age - STEP, 0.0) * rate + phase)
+            let last = std.f32.floor(age * rate + phase)
+            let v = r.beds[p].vel(j)
+            let n = (last - first).to_u32()
+            for k in 0..n {
+                let late = std.f32.max(age - (first + (k + 1).to_f32() - phase) / rate, 0.0)
+                let source = Source { pos: there.rotation.mul_vec3(r.beds[p].pos(j).sub(v.scale(late))).add(there.pos), rotation: there.rotation, vel: there.rotation.mul_vec3(v) }
+                r.bear(f, row, e, now, child_id(id, i, first.to_u32() + k), source, late, even_pair(row, first.to_u32() + k), mut births)
+            }
+        }
+        return
+    }
+    for j in 0..r.beds[p].events.len() {
+        let x = r.beds[p].events[j]
+        if x.on != row.fed_on { continue }
+        // A particle can hit something in many steps, so the step is part of the child's number.
+        let salt = if x.on == ON_HIT { r.step } else { 0 }
+        let n = row.count.pick(unit(scramble(now.key ^ salt, x.id, FOR_COUNT).0))
+        let count = (n + unit(scramble(now.key ^ salt, x.id, FOR_COUNT).1)).to_u32()
+        let turned = if x.on == ON_HIT { math.Quat.from_rotation_arc(math.Vec3.Y, x.normal) } else { math.Quat.IDENTITY }
+        let source = Source { pos: there.rotation.mul_vec3(x.pos).add(there.pos), rotation: there.rotation.mul(turned), vel: there.rotation.mul_vec3(x.vel) }
+        for k in 0..count {
+            r.bear(f, row, e, now, child_id(x.id ^ (salt << 8), i, k), source, x.late, spread_pair(row, k, count), mut births)
+        }
+    }
+}
+
+/// The number of a child. It follows from its parent's number alone, so the order in which parents
+/// are handled does not matter. The lowest byte stays the same in a whole family.
+fn child_id(parent: u32, emitter: u32, k: u32) -> u32 {
+    (scramble(parent, emitter, k ^ 0x4000_0000).0 & 0xffff_ff00) | (parent & 255)
+}
+
+/// Two evenly spread numbers for an even emitter: for one without an end, and for `n` at once.
+fn even_pair(row: Row, k: u32) -> Option<(f32, f32)> {
+    if row.flags & FLAG_EVEN == 0 { return .None }
+    .Some((golden(k), golden(k.wrapping_mul(0x9e37_79b9))))
+}
+
+fn spread_pair(row: Row, k: u32, n: u32) -> Option<(f32, f32)> {
+    if row.flags & FLAG_EVEN == 0 { return .None }
+    .Some(((k.to_f32() + 0.5) / n.to_f32(), golden(k)))
+}
+
+/// Adds one particle that was born `late` seconds before the end of this step, unless it is thinned
+/// out or finds no room.
+fn Run.bear(mut r: Run, f: Flat, row: Row, e: u64, now: Now, id: u32, from: Source, late: f32, even: Option<(f32, f32)>, mut births: Births) {
+    if r.beds[e].keep < 1.0 && !stays(now.key, id, r.beds[e].keep) { return }
+    let (a, b, _) = roll(now.key, id, FOR_PLACE)
+    let (life_x, speed_x, _) = roll(now.key, id, FOR_START)
+    let life = row.life.pick(life_x)
+    if late >= life { return }
+    if births.used >= births.room {
+        r.beds[e].refused += 1
+        return
+    }
+    births.used += 1
+    let (x, y) = even ?? (a, b)
+    let (p, d) = spot(f, row, now.plane, now.key, id, x, y)
+    let v = from.rotation.mul_vec3(d).scale(row.speed.pick(speed_x) * r.params.speed).add(from.vel.scale(row.carry))
+    let start = from.rotation.mul_vec3(p).add(from.pos)
+    let pos = start.add(v.scale(late)).add(row.pull.scale(0.5 * late * late))
+    let vel = v.add(row.pull.scale(late))
+    r.beds[e].push(id, pos, vel, late, life)
+    if row.raises & ON_BIRTH == ON_BIRTH {
+        r.beds[e].events.push(Event { on: ON_BIRTH, id, pos: start, vel: v, normal: math.Vec3.Y, late })
+    }
+}
+
+/// Plays it as if it had been at this place, with these parameters, for `steps` steps. When nothing
+/// is thinned it skips the time that no living particle remembers, so a seek costs no more than the
+/// longest life in the effect. The result equals playing every step.
+pub fn Run.seek(mut r: Run, f: Flat, steps: u32) {
+    r.beds = fresh_beds(f)
+    r.last = r.place.pos
+    r.step = 0
+    let memory: u32 = 0
+    for i in 0..f.emitters() {
+        let row = f.row(i)
+        if row.parent == NONE { memory = std.num.max(memory, row.ends_after) }
+    }
+    let whole = f.peak() is .Some(most) && most.to_f32() * std.f32.max(r.params.rate, 1.0) <= f.budget().to_f32()
+    if whole && !r.stopped && steps > memory {
+        r.step = steps - memory
+        for i in 0..f.emitters() {
+            let row = f.row(i)
+            if row.parent != NONE || r.step <= row.start { continue }
+            let ran = if row.steps == 0 { r.step - row.start } else { std.num.min(r.step - row.start, row.steps) }
+            let (born, part) = births_after(row.rate * r.params.rate, ran.to_u64())
+            r.beds[i.to_u64()].born = born
+            r.beds[i.to_u64()].part = part
+        }
+    }
+    while r.step < steps { r.advance(f) }
+}
+
+/// A number that differs when anything in the state of the particles does.
+pub fn Run.digest(r: Run) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325 ^ r.step.to_u64()
+    for b in r.beds {
+        h = stir(h, b.len.to_u32())
+        for i in 0..b.len {
+            h = stir(h, b.id[i])
+            for x in [b.px[i], b.py[i], b.pz[i], b.vx[i], b.vy[i], b.vz[i], b.age[i], b.life[i]] { h = stir(h, x.to_bits()) }
+        }
+        for i in 0..b.len * b.points * 3 { h = stir(h, b.past[i].to_bits()) }
+    }
+    h
+}
+
+@inline @overflow(wrap)
+fn stir(h: u64, x: u32) -> u64 { (h ^ x.to_u64()) * 0x0000_0100_0000_01b3 ^ (h >> 29) }
+
+/// One particle as numbers, for tests, tools and gameplay that reacts to one.
+@derive(Copy)
+pub struct Particle {
+    pub id: u32
+    /// In the world, or in the effect's own space when its emitter is attached.
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub age: f32
+    pub life: f32
+}
+
+/// How many particles emitter `i` has. Children follow their parent in the numbering.
+pub fn Run.count(r: Run, i: u32) -> u64 { r.beds[i.to_u64()].len }
+
+/// Particle `k` of emitter `i`, oldest first.
+pub fn Run.particle(r: Run, i: u32, k: u64) -> Particle {
+    let b = r.beds[i.to_u64()]
+    let s = r.place.scale
+    Particle { id: b.id[k], pos: b.pos(k).scale(s), vel: b.vel(k).scale(s), age: b.age[k], life: b.life[k] }
+}
+
+/// The bytes that the particles alive now take.
+pub fn Run.bytes(r: Run) -> u64 {
+    let n: u64 = 0
+    for b in r.beds { n += b.len * (36 + b.points * 12) }
+    n
+}
