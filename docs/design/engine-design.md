@@ -587,7 +587,7 @@ The owner wanted every concept in a game to carry one derive that says what it i
 | A module's storage | `@derive(sack.Part)` | The marker `sack.Part`, after it has checked every field |
 | A resource, an event or a game state | `@derive(sack.Dump)` | The state dump |
 | The world | `@derive(sack.World)` | What the engine does with every store, queue, event, state, and resource |
-| A system of a game or a module | `@derive(System)`, a trait of its own package | A twin that takes the world or the part, and the context |
+| A system of a game or a module | `@derive(System)`, a trait of its own package | A twin that takes the world or the part, what the game lends to a module, and the context |
 | A system that no world is named for | `@derive(sack.Unbound)` | A twin that takes the schedule and the system's own parameters |
 
 Three names changed for this. The id of an entity is now `sack.Id`, because `sack.Entity` is the derive. A game calls its system trait `System`, where it was `Sys`. The engine's derive for explicit arguments is `sack.Unbound`, where it was `sack.System`.
@@ -721,6 +721,7 @@ It has limits.
 - **Parts nest one level.** The world's derive and the lookup for wired systems both look one level into the world. The rule against a part in a part keeps the two in agreement.
 - **A part that holds only resources must be named `Part`.** The world's derive cannot see which derives a type carries. It tells a part by its stores, queues, events and states, and else by that name. A resource named `Part` is therefore taken for a part, and the compiler refuses it with "no impl of `sack.Part`".
 - **A world's own stores and an entity's fields get the compiler's words.** They still say "no impl of `sack.Component` for `refusal.Speed`", with a hint to write the impl by hand. The right fix is `@derive(sack.Component)`. A derive can ask whether a type implements a trait only for the trait it derives (`std.meta.has_impl`). The part's derive asks through `impl<T: Component> Part for Store<T>`. The same trick on the world would make every store pass as a world, so `sack.despawn(mut w.enemy, e)` would compile. On an entity it would need an impl for every type, which overlaps with the derived ones.
+- **A resource without a dump gets the compiler's words, and a name that says what to do.** The message reads "no impl of `sack.Dump` for `refusal.Tally` (refusal.Game_resources_need_derive_sack_Dump)". The hint below it still proposes to write the impl by hand. A derive cannot ask whether a type implements another trait, and Blood allows no impl for every type. But the message names the function in which it failed, and a derive chooses the name of a function that it writes.
 - **A dump key changes when a clash arrives.** A game that adds a second `Health` finds the first one under `harm.Health` in its dumps from then on. A test that compares dump text has to follow.
 - **The table does not see into a whole part.** A system that takes `mut w: Part` is listed as writing `Part`, and not each component in it.
 
@@ -806,7 +807,7 @@ fn fixed_update(mut w: Rounds, mut cx: sack.Ctx) {
 | An event in a part that cannot be dumped | "an event can be dumped, and `refusal.Died` cannot: add `@derive(sack.Dump)` to `Died`" |
 | A component with a tuple in it, also in a variant of an enum | "Aimed.at: a tuple has no dump, because its parts have no names: give it a struct with `@derive(sack.Dump)`" |
 | A dumped type with a plain struct in it | "Held.by: `refusal.Hand` has no dump: add `@derive(sack.Dump)` to `Hand`" |
-| A state that cannot be compared or dumped | "a state can be compared and dumped, and `refusal.Screen` cannot: add `@derive(Copy, Eq, sack.Dump)` to `Screen`" |
+| A state that cannot be compared or dumped | "a state can be compared and dumped, and `refusal.Screen` cannot: add `@derive(Eq, sack.Dump)` to `Screen`" |
 | A state that cannot be copied | "a type not declared `@derive(Copy)`, which moves" |
 | A listener that sends, or a reader that changes the state | "cannot_mutate_immutable_borrow" |
 | Events in a struct that is not a part | "no impl of `sack.Part` for `refusal.Harm`" |
@@ -850,13 +851,17 @@ An independent review scored the core on 2026-12-30 and found four holes. A hook
 | `std.perf.now_ns`, `heap_allocs`, `heap_bytes`, `buffer_copies`, `steps` and `thread_id`, and `std.tasks.job_id` | They compile in a hook. `tools/core/pure.py` finds them |
 | `Vec.cap`, which shows what the allocator did, and the unstable sorts, which may order equal items differently in another build | They compile in a hook. `tools/core/pure.py` finds them |
 
-`python3 tools/core/pure.py` does not compare two runs. The compiler sorts every test into a tier by what its code can reach on any path, and only a test that reaches nothing outside its arguments is `Pure`. A test that runs a game with `sack.headless` reaches all its hooks. So one pure test proves the game, also for a branch that no test takes. When a test is not pure, the script walks the callers from each known leak to the hook and prints the function, the line and what to use instead. A leak that it does not know still fails the check, without a line. `--prove` runs it on six games that each leak in another way, and it must name exactly the marked lines.
+`python3 tools/core/pure.py` does not compare two runs. The compiler sorts every test into a tier by what its code can reach on any path, and only a test that reaches nothing outside its arguments is `Pure`. A test that runs a game with `sack.headless` reaches all its hooks. So one pure test proves the game, also for a branch that no test takes. When a test is not pure, the script walks the callers from each known leak to the hook and prints the function, the line and what to use instead. A leak that it does not know still fails the check, without a line. `--prove` runs it on six games and three functions that each leak in another way, and it must name exactly the marked lines.
+
+A package of the engine has no game, and a new function in it may have no test. So the check also looks at every function of the engine packages that ask for no capability, whether something calls it or not. Calls of this kind inside Blood's own packages are listed in the script with the reason why they change nothing. A game that reaches one is named, because the compiler cannot prove it.
 
 What is not promised: the same floating point results on another kind of processor, or from another version of the compiler.
 
 **Ids.** `Entities.new()` is a pure function, so two calls give two equal values, and their ids are equal too. No engine code can tell them apart. Blood 0.0.25 does not let a function see where it was called from either (`std.dbg_site` is refused outside `dbg`). This is also what one wants for a clone, a restored snapshot, a replay, or a client beside its server, which must agree on what an id names. A program with two different worlds gives them numbers, `sack.Entities.numbered(1)`. The number is in the id, in 8 bits that the generation does not need, so it costs nothing. An id of another number is never alive, and no store has it. A slot whose 16,777,215 generations are used up is not used again.
 
 **Mistakes are safe, and they are named.** A component given to an entity that is not alive is dropped when the running hook returns. `Entities.problems` says what was given to whom and why it was dropped. An entity that dies in the same hook is no mistake.
+
+**One place collects what every package refused.** `cx.problems` keeps each line once, with the package that says so and the step in which it came up first. The engine puts its own lines there: something given to an entity that is not alive, a parent that is gone or that would close a circle, and a kill in `draw`. A package passes on its list at the end of its step function, with one call, and the game writes nothing. The desktop host prints a new line once. A packed game is silent, because its player can do nothing about it, unless it is started with `--problems`. Nothing in a game can read the lines, so no game depends on them. They are in no snapshot, and a run that goes back in time does not say them again. A network client that runs a step again notes what is new in it, because the first run had not seen the input of the other players yet.
 
 **`sack.try_game<Game>()` is the one test that every game has.** It plays random input twice, and once more from a snapshot in the middle, and answers with text that is empty when all is well. A failing test prints the start of that text, and nothing of a list. So the gravest line comes first, and the lines are short. Now and then the window loses the focus for five frames. A game that waits meanwhile, as every game of `sack new` does, is still played to the end. It has a verb for a name because it plays. In every package, `x.problems()` is a list that is there already.
 
@@ -886,7 +891,7 @@ A game calls `save.keep_run("slot 1")` and `save.resume_run("slot 1")`. What out
 | B. Bytes, with the shape of every type in front | Exact, small and fast. A changed field is found before anything is read, and the message shows both shapes | Not readable. A new field makes old snapshots useless |
 | C. Bytes, with a name before every value | A game could read older snapshots | Every entity pays for the names, and a default would have to stand in for what is missing without a word |
 
-Option B is built. The shape of a type with arguments names them, because `Bar<u32>` and `Bar<f32>` have different bytes. A type that writes `sack.Dump` by hand still compiles without `save`, `load` and `shape`, and refuses the snapshot with the path of its field. A missing `shape` alone is refused too. The next version of the game could not tell that the type has changed. The two physics packages write the whole memory of their solver, so a stack of crates goes on without a jolt. `save.has_run` says no to a run of another version, because the number of its shape stands in front of it. One machine of a match over a network has no snapshot, because the others would not go back with it. `net.Solo` has one.
+Option B is built. The shape of a type with arguments names them, because `Bar<u32>` and `Bar<f32>` have different bytes. A type that writes `sack.Dump` by hand still compiles without `save`, `load` and `shape`, and refuses the snapshot with the path of its field. A missing `shape` alone is refused too. The next version of the game could not tell that the type has changed. The two physics packages write the whole memory of their solver, so a stack of crates goes on without a jolt. `engine/soft` writes the cells of a piece and what one step hands to the next, and works out the rest again, so a cape in a storm goes on bit for bit as well. `save.has_run` says no to a run of another version, because the number of its shape stands in front of it. One machine of a match over a network has no snapshot, because the others would not go back with it. `net.Solo` has one.
 
 **Links.** `sack.Links` holds who hangs on whom, with every child after its parent. One pass in that order moves children and their children, and one pass kills them. `attach` refuses a circle and says so. A child or a parent that is dead or of another world is found at the flush, and named. The world has one `sack.Links`, and the derive refuses a second. A component `ChildOf` was the other design. It would need a second store for the children, and nothing would refuse a circle. A level of `engine/worlds` uses the same links: a placement inside another one hangs on it, and dies with it.
 
@@ -1278,9 +1283,9 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,825 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,857 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
-| What the engine's shape forbids | `sh engine/refusals.sh` | All 57 cases are refused as expected |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 62 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |
@@ -1296,9 +1301,9 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Kills, events and states change nothing the design tool prints for Swarm | The same command at commit `97584e7` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 | A declared output that a derive leaves out | A probe with `outputs: ["default", "impl sack.Dump for {T}"]` on `sack.Part` | Refused: "missing declared @deriver output" |
 | A kill in `draw` | An engine test with a hook that adds to `cx.kills` in `draw` | Nothing dies, and `Kills.problems` names the entity and the hooks that may kill |
-| The example games depend on their input only | `python3 tools/core/pure.py` | 34 games in 21 packages are pure. The harbour and the games of `asset_check` cannot be proven, because Blood's image decoder looks at the capacity of its buffer |
+| The example games depend on their input only | `python3 tools/core/pure.py` | 30 games in 20 packages are pure. The harbour cannot be proven, because Blood's image decoder looks at the capacity of its buffer |
 | The purity check finds what it should | `python3 tools/core/pure.py --prove` | Six games that leak are caught at their marked lines, and a seventh is not |
-| Every system is called | `python3 tools/core/systems.py` | Hooks reach all 169 systems of 21 packages |
+| Every system is called | `python3 tools/core/systems.py` | Hooks reach all 164 systems of 20 packages |
 | A forgotten system is found | `python3 tools/core/systems.py --prove` | One of three systems is named, at its line |
 | The guide's programs work | `python3 docs/guide.py` | 10 programs pass with 17 tests, and 5 mistakes are refused with the text on the page |
 | The tests notice a broken engine | `python3 tools/core/mutations.py` | All 26 breaks fail a test, and 2 changes that a test could not notice do not compile |

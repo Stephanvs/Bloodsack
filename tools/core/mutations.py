@@ -31,7 +31,7 @@ BREAKS = [
     ("a long frame simulates all of it", "game.blood", "MAX_STEPS: u64 = 5", "MAX_STEPS: u64 = 500", "engine"),
     ("presses in a pause fire after it", "game.blood", "    if cx.time.paused || away { input_drop_tick(mut cx.input) }\n", "", "engine"),
     ("an event is heard again and again", "events.blood", "    q.shown[at] = q.to\n", "", "queued"),
-    ("a state is entered in every run", "state.blood", "    s.last[at] = .Some(s.current)\n", "", "queued"),
+    ("a state is entered in every run", "state.blood", "    s.last[at] = .Some(s.current.clone())\n", "", "queued"),
     ("a snapshot forgets the random numbers", "kept.blood", '"Ctx.time" | "Ctx.rng" => .Some(.Game)', '"Ctx.time" => .Some(.Game)\n        "Ctx.rng" => .Some(.Gone)', "snapshot"),
     ("a key that was held at the save is stuck", "kept.blood", '| "Input.for_frame" => .Some(.Game)', '| "Input.for_frame" | "Input.down" => .Some(.Game)', "snapshot"),
     ("a file that was on its way is not asked for again", "kept.blood", "for s in f.slots if s.file.is_none() ]", "for s in f.slots if false ]", "snapshot"),

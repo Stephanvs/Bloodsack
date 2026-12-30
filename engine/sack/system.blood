@@ -128,10 +128,10 @@ priv fn split_names(list: str) -> Vec<str> {
 ///
 /// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
 ///
-/// This is for a system that no world is named for: the engine's own, or one in a library that takes
-/// something only the game's world has, such as `sack.Entities`. To kill, a library needs only
-/// `mut kills: sack.Kills`. A game's systems and most of a module's use a trait of their own, and then
-/// a hook does not repeat their parameters: see `sack.derive_wired`.
+/// This is for a system that no world is named for, such as the engine's own. A game's systems and a
+/// module's use a trait of their own, and then a hook does not repeat their parameters: see
+/// `sack.derive_wired`. There a game can also lend a module what only its world has. To kill, a module
+/// needs only `mut kills: sack.Kills`.
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
 /// runs it, in which order, and what it reads, writes, spawns and sends. A `sack.Spawns` queue taken
@@ -222,22 +222,30 @@ pub fn derive_unbound(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
     twin(mut b, s, system, params, run, args)
 }
 
-/// Where a system parameter's value comes from: the world or the context, and the fields to walk.
-/// An empty path is the whole world. `["score"]` is `w.score`. `["scene", "ui"]` is `cx.scene.ui`.
+/// Where a system parameter's value comes from: a parameter of the trait's `run`, and the fields to walk.
+/// An empty path is the whole value. `["score"]` of the first is `w.score`, and `["scene", "ui"]` of the
+/// last is `cx.scene.ui`.
 priv struct Place {
-    priv root: Root
+    /// Which parameter of `run`.
+    priv root: u64
+    /// What `run` calls it.
+    priv name: str
     priv path: Vec<str>
 }
 
-@derive(Copy, Eq)
-priv enum Root { World, Ctx }
-
 /// The place as a hook would write it: `cx.scene.ui`.
 priv fn Place.text(p: Place) -> str {
-    let out = if p.root == Root.World { "w" } else { "cx" }
+    let out = p.name.clone()
     for step in p.path { out.push(".$step") }
     out
 }
+
+/// What a system calls it by: the field, or a value that is lent.
+priv fn Place.last(p: Place) -> str { if p.path.is_empty() { p.name.clone() } else { p.path[p.path.len() - 1].clone() } }
+
+/// The path as one name, for two parts with a field of the same name: `harm_total`. A value that is lent has no
+/// path, and only its name.
+priv fn Place.spelled(p: Place) -> str { if p.path.is_empty() { p.name.clone() } else { std.text.join(p.path, "_") } }
 
 /// Whether the two share a value, which is when one path is the start of the other.
 priv fn Place.overlaps(a: Place, b: Place) -> bool {
@@ -289,54 +297,69 @@ priv fn same_type(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty) -> bool {
 }
 
 /// Adds the fields of `from`, a value of type `owner`, that have the type `want`. A private field of
-/// the engine is left out, because the twin is the game's code and cannot reach it.
-priv fn push_places(mut out: Vec<Place>, s: std.meta.Schema, from: Place, owner: std.meta.Ty, want: std.meta.Ty) {
+/// the engine is left out when `open` is set, because the twin is the game's code and cannot reach it.
+priv fn push_places(mut out: Vec<Place>, s: std.meta.Schema, from: Place, owner: std.meta.Ty, want: std.meta.Ty, open: bool) {
     for f in fields_of(s, owner) {
-        if f.private && from.root == Root.Ctx { continue }
+        if f.private && open { continue }
         if same_type(s, f.ty, want) {
             let path = from.path.clone()
             path.push(f.name.clone())
-            out.push(Place { root: from.root, path })
+            out.push(Place { root: from.root, name: from.name.clone(), path })
         }
     }
 }
 
+/// Adds what `from`, a world, a part or a lent value of type `owner`, has of the type `want`: itself, its
+/// fields, and the fields of its parts. With `open` private fields do not count.
+priv fn push_held(mut out: Vec<Place>, s: std.meta.Schema, from: Place, owner: std.meta.Ty, want: std.meta.Ty, open: bool) {
+    if same_type(s, owner, want) { out.push(from.clone()) }
+    push_places(mut out, s, from, owner, want, open)
+    for f in fields_of(s, owner) {
+        if is_part(s, f.ty) { push_places(mut out, s, Place { root: from.root, name: from.name.clone(), path: [f.name.clone()] }, f.ty, want, open) }
+    }
+}
+
 /// The one place that parameter `p` means.
-priv fn place_of(s: std.meta.Schema, world: std.meta.Ty, ctx: std.meta.Ty, p: std.meta.ParamSig) -> Place fails { std.meta.Refused } {
+priv fn place_of(s: std.meta.Schema, given: Vec<std.meta.ParamSig>, p: std.meta.ParamSig) -> Place fails { std.meta.Refused } {
     let .Some(key) = type_key(s, p.ty) else {
         fail std.meta.Refused { field: p.name.clone(), reason: "a system parameter has a named type, so the derive can find the field it means" }
     }
     let found: Vec<Place> = []
-    let whole = Place { root: .World, path: [] }
-    if type_key(s, world) is .Some(k) && k == key { found.push(whole.clone()) }
-    push_places(mut found, s, whole, world, p.ty)
-    for f in fields_of(s, world) {
-        if is_part(s, f.ty) { push_places(mut found, s, Place { root: .World, path: [f.name.clone()] }, f.ty, p.ty) }
-    }
-    push_places(mut found, s, Place { root: .Ctx, path: [] }, ctx, p.ty)
+    let ctx = given.len() - 1
+    for i in 0..ctx { push_held(mut found, s, Place { root: i, name: given[i].name.clone(), path: [] }, given[i].ty, p.ty, i > 0) }
+    push_places(mut found, s, Place { root: ctx, name: "cx", path: [] }, given[ctx].ty, p.ty, true)
     if found.is_empty() {
-        for f in fields_of(s, ctx) {
-            if f.name == "scene" { push_places(mut found, s, Place { root: .Ctx, path: ["scene"] }, f.ty, p.ty) }
+        for f in fields_of(s, given[ctx].ty) {
+            if f.name == "scene" { push_places(mut found, s, Place { root: ctx, name: "cx", path: ["scene"] }, f.ty, p.ty, true) }
         }
     }
     if found.is_empty() {
-        let near = near_miss(s, world, key)
-        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world or its parts, of `sack.Ctx` or of `cx.scene` has the type `$key`$near. A system is handed a field for each parameter, so add the field, or take the type that the world has" }
+        let near = near_miss(s, given[0].ty, key)
+        // A part stands in the world's place in a module, and there something can be lent.
+        let lend = if !is_part(s, given[0].ty) { "add the field, or take the type that the world has" } else {
+            "add the field, or let the game lend it, in the trait that `@derive` names: `fn run(mut w: Part, mut ${p.name}: $key, mut cx: sack.Ctx)`"
+        }
+        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world or its parts, of `sack.Ctx` or of `cx.scene` has the type `$key`$near. A system is handed a field for each parameter, so $lend" }
     }
     if found.len() == 1 { return found[0].clone() }
-    let named = found.filter { x => x.path.len() > 0 && x.path[x.path.len() - 1] == p.name }
+    let named = found.filter { x => x.last() == p.name }
     if named.len() == 1 { return named[0].clone() }
-    let spelled = found.filter { x => std.text.join(x.path, "_") == p.name }
+    let spelled = found.filter { x => x.spelled() == p.name }
     if spelled.len() == 1 { return spelled[0].clone() }
     let all = std.text.join(found.map { x => x.text() }, ", ")
     let fix = if named.len() > 1 { path_names(named) } else { "" }
+    // The game lends one of them, and only the trait's author can tell it from the others.
+    for x in named {
+        if !x.path.is_empty() || x.root == 0 { continue }
+        fix = ". The game lends `${x.name}`, and something else has that name and type too. Give what is lent a name of its own in the trait, such as `lent_${x.name}: $key`, and call the parameter that"
+    }
     fail std.meta.Refused { field: p.name.clone(), reason: "`$key` is the type of several fields ($all): the parameter's name must be the name of exactly one of them$fix" }
 }
 
 /// What to call a parameter when two parts have a field of the same type and name. Empty when their
 /// paths do not tell them apart either.
 priv fn path_names(places: Vec<Place>) -> str {
-    let names = places.map { x => std.text.join(x.path, "_") }
+    let names = places.map { x => x.spelled() }
     for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { return "" } } }
     ", or its path, such as `${std.text.join(names, "` or `")}`"
 }
@@ -352,15 +375,15 @@ priv fn near_miss(s: std.meta.Schema, world: std.meta.Ty, key: str) -> str {
     ""
 }
 
-/// The world's type and the context's, as the game's trait names them.
-priv fn wired_types(s: std.meta.Schema) -> (std.meta.Ty, std.meta.Ty) fails { std.meta.Refused } {
-    if std.meta.def_info(s, s.trait_def).shape is .Trait { fns } && fns.len() == 1 && fns[0].params.len() == 2 {
-        let world = fns[0].params[0]
-        let ctx = fns[0].params[1]
-        let shaped = world.convention is .Inout && ctx.convention is .Inout && std.meta.ty_node(s, fns[0].return_type) is .Unit
-        if shaped && !fields_of(s, world.ty).is_empty() && type_key(s, ctx.ty) is .Some(k) && k == "sack.Ctx" { return (world.ty, ctx.ty) }
+/// What the trait's `run` is given: the world or a part, what the game lends to a module, and the context.
+priv fn wired_params(s: std.meta.Schema) -> Vec<std.meta.ParamSig> fails { std.meta.Refused } {
+    if std.meta.def_info(s, s.trait_def).shape is .Trait { fns } && fns.len() == 1 && fns[0].params.len() >= 2 {
+        let given = fns[0].params.clone()
+        let ctx = given[given.len() - 1].clone()
+        let shaped = given[0].convention is .Inout && ctx.convention is .Inout && std.meta.ty_node(s, fns[0].return_type) is .Unit
+        if shaped && !fields_of(s, given[0].ty).is_empty() && type_key(s, ctx.ty) is .Some(k) && k == "sack.Ctx" { return given }
     }
-    fail std.meta.Refused { field: "", reason: "a game's system trait has one function, which names the world: `fn run(mut w: MyWorld, mut cx: sack.Ctx)`" }
+    fail std.meta.Refused { field: "", reason: "a game's system trait has one function, which names the world: `fn run(mut w: MyWorld, mut cx: sack.Ctx)`. What a game lends to a module stands between the two: `fn run(mut w: Part, mut at: sack.Store<sack.Transform2>, mut cx: sack.Ctx)`" }
 }
 
 /// Derives a game's systems. The game declares one trait that names its world:
@@ -382,27 +405,45 @@ priv fn wired_types(s: std.meta.Schema) -> (std.meta.Ty, std.meta.Ty) fails { st
 ///
 /// A library does not know the game's world. A module's trait names its `sack.Part` in the world's
 /// place, `fn run(mut w: Part, mut cx: sack.Ctx)`, and the game's hook passes the part:
-/// `moving.System_for_drift(mut w.moving, mut cx)`. A system that needs more than the part and the
-/// context uses `sack.Unbound`.
+/// `moving.System_for_drift(mut w.moving, mut cx)`.
+///
+/// Most modules need the places of things too, and those are in the game's world. The trait then says what
+/// the game lends, between the part and the context:
+///
+/// `fn run(mut w: Part, mut at: sack.Store<sack.Transform2>, mut cx: sack.Ctx)`
+///
+/// A system takes it by its type like everything else, and every twin has the same parameters:
+/// `loot.System_for_pick_up(mut w.loot, mut w.transform, mut cx)`. A value that the system only reads is
+/// passed without `mut`. A module that serves many worlds, with different things to lend, uses
+/// `sack.Unbound`.
 @budget(max_steps: 8000000)
 pub fn derive_wired(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let system = system_fn(s)?
-    let (world, ctx) = wired_types(s)?
+    let given = wired_params(s)?
     let b = std.meta.builder(s)
-    let w = std.meta.param(mut b, 0)
-    let cx = std.meta.param(mut b, 1)
-    let changes_world = false
+    let ctx = given.len() - 1
+    let values: Vec<std.meta.Expr> = []
+    let changes: Vec<bool> = []
+    for i in 0..given.len() {
+        values.push(std.meta.param(mut b, i.to_u32()))
+        changes.push(i == ctx)
+    }
     let places: Vec<Place> = []
     let args: Vec<std.meta.CallArg> = []
     for p in system.sig.params {
-        let place = place_of(s, world, ctx, p)?
+        let place = place_of(s, given, p)?
         for i in 0..places.len() {
             if place.overlaps(places[i]) {
                 fail std.meta.Refused { field: p.name.clone(), reason: "it means `${place.text()}`, and `${system.sig.params[i].name}` already means `${places[i].text()}`: a system takes each value once, so drop one of the two" }
             }
         }
-        if place.root == Root.World && !(p.convention is .Read) { changes_world = true }
-        let value = if place.root == Root.World { w } else { cx }
+        if !(p.convention is .Read) {
+            if given[place.root].convention is .Read {
+                fail std.meta.Refused { field: p.name.clone(), reason: "the trait lends `${place.name}` to read, and this system changes it. Write `mut ${place.name}` in the trait, or take it without `mut` here" }
+            }
+            changes[place.root] = true
+        }
+        let value = values[place.root]
         for step in place.path {
             let field = step.clone()
             value = quote { $value.$field }
@@ -410,7 +451,9 @@ pub fn derive_wired(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         args.push(std.meta.CallArg { convention: p.convention, value })
         places.push(place)
     }
-    let params: Vec<std.meta.ParamSig> = [twin_param("w", world, if changes_world { .Inout } else { .Read }), twin_param("cx", ctx, .Inout)]
-    let run = quote { $cx.run }
+    let params: Vec<std.meta.ParamSig> = []
+    for i in 0..given.len() { params.push(twin_param(given[i].name, given[i].ty, if changes[i] { .Inout } else { .Read })) }
+    let last = values[ctx]
+    let run = quote { $last.run }
     twin(mut b, s, system, params, run, args)
 }

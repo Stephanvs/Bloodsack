@@ -40,6 +40,7 @@ MODULES = {
         ("saved", "Private state in a snapshot"),
         ("kept", "What a snapshot does with the context"),
         ("snapshot", "Snapshots of a run, and the run that goes on from one"),
+        ("problems", "What went wrong while a game runs"),
         ("trial", "The one test that every game has"),
         ("time", "Time, timers, and chance"),
         ("input", "Keyboard, pointer, and gamepad"),

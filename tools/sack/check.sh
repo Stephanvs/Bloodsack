@@ -70,11 +70,32 @@ expect 2 "$sack" run --offscreen
 expect 0 "$sack" test
 expect 0 "$sack" design
 expect 0 "$sack" bake
+
+# A mistake in the game: `draw` asks for a kill. The terminal says so once, the game's own test fails, and a
+# packed game keeps it to itself unless somebody asks.
+sed -i.old 's/^    fn draw(w: World, mut cx: sack.Ctx) {$/&\
+        if w.ids.at(0) is .Some(e) { cx.kills.add(e) }/' game/game.blood
+rm game/game.blood.old
+said() {
+	got=$(grep -c "was to be killed in .draw., which only looks at the world" "$tmp/out.txt" || true)
+	if [ "$got" -ne "$1" ]; then
+		cat "$tmp/out.txt"
+		echo "check: the mistake was printed $got times, and $1 was expected"
+		exit 1
+	fi
+	echo "check: a mistake is printed $1 times when $2"
+}
+expect 0 "$sack" run --frames 30 --offscreen
+said 1 "the game runs"
+expect 1 "$sack" test
 expect 0 "$sack" pack
 mkdir "$tmp/friend"
 cp -r build/stars "$tmp/friend/"
 cd /
 expect 0 "$tmp/friend/stars/stars.exe" --frames 30 --offscreen
+said 0 "a packed game runs"
+expect 0 "$tmp/friend/stars/stars.exe" --frames 30 --offscreen --problems
+said 1 "a packed game is asked"
 
 # A new game shows a model from its asset folder, a lamp and a shadow. It is drawn three times: whole,
 # without the sun that casts the shadow, and without the file of the model. All three must differ.

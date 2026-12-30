@@ -426,13 +426,14 @@ pub fn derive_levels(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
         if kind_names.contains(name) { fail refuse(q.path, "two entity types are named `$name`, and a level names a type by its short name: rename one of them") }
         let number = kind_names.len()
         kind_names.push(name.clone())
-        let .Struct { linear: _, fields: comps } = info.shape else { fail refuse(q.path, "`$name` is not a struct") }
-        place.push(place_kind(mut b, s, homes, kind, name, number, comps, q.path)?)
+        let .Struct { linear: _, fields: own } = info.shape else { fail refuse(q.path, "`$name` is not a struct") }
+        let comps: Vec<KindPart> = []
+        push_parts(mut comps, s, homes, q.path, name, "", own, true)?
+        place.push(place_kind(mut b, s, homes, kind, name, number, comps)?)
         let has = quote { true }
         let count: u64 = 0
         for c in comps {
-            let .Some(h) = store_for(s, homes, c.ty) else { continue }
-            let store = reach_path(mut b, w, h)
+            let store = reach_path(mut b, w, c.store)
             has = quote { $has && sack.Store.has($store, $second) }
             count += 1
         }
@@ -590,45 +591,79 @@ priv fn store_for(s: std.meta.Schema, homes: Vec<Home>, t: std.meta.Ty) -> Optio
     .None
 }
 
+/// One component of a kind. It may stand in a kind that is a field of this one, and a level names it as if it
+/// did not: `Fox a { fur.thick: 2 }`.
+priv struct KindPart {
+    priv name: str
+    /// Where it is in the kind: `base.animal.fur`.
+    priv path: str
+    priv ty: std.meta.Ty
+    /// The path of its store in the world.
+    priv store: str
+    /// Nobody chose a default for it, neither its own kind nor one around it.
+    priv bare: bool
+}
+
+/// Adds the components of `fields`, those of a kind inside a kind too. `open` says that every kind around them
+/// is without a default.
+priv fn push_parts(
+    mut out: Vec<KindPart>, s: std.meta.Schema, homes: Vec<Home>, queue: str, kind: str, before: str, fields: Vec<std.meta.Field>, open: bool,
+) fails { std.meta.Refused } {
+    for f in fields {
+        let path = "$before${f.name}"
+        let bare = open && f.default is .Required
+        if store_for(s, homes, f.ty) is .Some(store) {
+            for x in out {
+                if x.name == f.name { fail refuse(queue, "a level names a component by its field, and `$kind` has two that are named `${f.name}`, at `${x.path}` and at `$path`: rename one of them") }
+            }
+            out.push(KindPart { name: f.name.clone(), path, ty: f.ty, store, bare })
+            continue
+        }
+        let inner = struct_fields(s, f.ty)
+        if inner.is_empty() { fail refuse(queue, "the world has no store for `$kind.$path`") }
+        push_parts(mut out, s, homes, queue, kind, "$path.", inner, bare)?
+    }
+}
+
 /// `if kind == 3 { .. }`: builds an entity of one type, walks over it, and gives it to the world.
 priv fn place_kind(
-    mut b: std.meta.Builder, s: std.meta.Schema, homes: Vec<Home>, kind: std.meta.Def, name: str, number: u64, comps: Vec<std.meta.Field>, queue: str,
+    mut b: std.meta.Builder, s: std.meta.Schema, homes: Vec<Home>, kind: std.meta.Def, name: str, number: u64, comps: Vec<KindPart>,
 ) -> std.meta.Expr fails { std.meta.Refused } {
     let w = std.meta.param(mut b, 0)
     let which = std.meta.param(mut b, 1)
     let e = std.meta.param(mut b, 2)
     let p = std.meta.param(mut b, 3)
     let made = std.meta.local(mut b, "made")
-    let names = field_names(s, comps, 0)
+    let names = std.text.join([ c.name.clone() for c in comps if shape_of(s, c.ty, 1) != Shape.Opaque ], ",")
     let option = std.meta.declared_use(s, "std.Option")?
     let inner: Vec<std.meta.Expr> = [quote { worlds.Pass.kind(mut $p, $name, $names) }]
     let gets: Vec<std.meta.Expr> = []
     let adds: Vec<std.meta.Expr> = []
     for c in comps {
-        let .Some(path) = store_for(s, homes, c.ty) else { fail refuse(queue, "the world has no store for `$name.${c.name}`") }
-        let store = reach_path(mut b, w, path)
-        let field = c.name.clone()
+        let store = reach_path(mut b, w, c.store)
+        let field = reach_path(mut b, made, c.path)
         let have = std.meta.local(mut b, "have")
         let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, "have") }] })
-        let copy = std.meta.arm(mut b, some, quote { $made.$field = worlds.own($have) })
+        let copy = std.meta.arm(mut b, some, quote { $field = worlds.own($have) })
         let skip = std.meta.arm(mut b, std.meta.wild_pat(mut b), quote { () })
         gets.push(std.meta.match_expr(mut b, quote { sack.Store.get($store, $e) }, [copy, skip]))
-        adds.push(quote { sack.Store.add(mut $store, $e, move $made.$field) })
+        adds.push(quote { sack.Store.add(mut $store, $e, move $field) })
     }
     inner.push(quote { if worlds.Pass.from_world($p) { ..$gets; } })
     let stands = false
     for c in comps {
         let path = path_of(s, c.ty)
-        let field = c.name.clone()
-        let needed = c.default is .Required && path != "sack.Transform2" && path != "sack.Transform3"
-        walk(mut b, s, p, quote { $made.$field }, c.ty, c.name, c.default is .Required, needed, 0, mut inner)?
+        let called = c.name.clone()
+        let field = reach_path(mut b, made, c.path)
+        let needed = c.bare && path != "sack.Transform2" && path != "sack.Transform3"
+        walk(mut b, s, p, field, c.ty, c.name, c.bare, needed, 0, mut inner)?
         if path == "sack.Transform2" {
             stands = true
-            inner.push(quote { worlds.Pass.stand2(mut $p, $field, mut $made.$field) })
+            inner.push(quote { worlds.Pass.stand2(mut $p, $called, mut $field) })
         }
         if path == "sack.Transform3" {
             stands = true
-            inner.push(quote { worlds.Pass.stand3(mut $p, $field, mut $made.$field) })
+            inner.push(quote { worlds.Pass.stand3(mut $p, $called, mut $field) })
         }
     }
     if !stands { inner.push(quote { worlds.Pass.stand_nowhere(mut $p) }) }

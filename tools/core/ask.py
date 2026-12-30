@@ -32,9 +32,15 @@ def sources(folder):
                 yield path.replace("\\", "/"), f.read()
 
 
+ASKED = {}
+
+
 def callers(db, names, cwd):
-    """By name, who calls it directly: (name, kind, file, line)."""
-    found = {}
+    """By name, who calls it directly: (name, kind, file, line). The same question is asked once."""
+    key = (db, cwd, tuple(names))
+    if key in ASKED:
+        return ASKED[key]
+    found = ASKED[key] = {}
     answer = blood(db, "show", "--callers", *names, cwd=cwd)
     for item in answer.get("items", [answer]):
         if "callers" in item:

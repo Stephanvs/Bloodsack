@@ -378,6 +378,59 @@ test "an oven gets hot, and the design says who made it so" {
 test "Kitchen holds together" { assert sack.try_game<Kitchen>() == "" }
 ```
 
+Most modules move things, and where things are is in the game's world. The game lends it. The module's trait says so between the part and the context, and a system takes it by its type like everything else.
+
+<!-- program: lent -->
+```blood
+/// The module: a wind that carries what has a sail.
+namespace guide.lent.wind
+
+@derive(Copy, sack.Component)
+pub struct Sail { pub area: f32 = 1.0 }
+
+@derive(sack.Part)
+pub struct Part { pub sail: sack.Store<Sail> = sack.Store.new(), pub speed: f32 = 3.0 }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Part, mut at: sack.Store<sack.Transform2>, mut cx: sack.Ctx) }
+
+@derive(System)
+pub fn blow(mut at: sack.Store<sack.Transform2>, sail: sack.Store<Sail>, speed: f32, time: sack.Time) {
+    sack.each2(mut at, sail) { _, mut t, s => t.pos.x += speed * s.area * time.dt }
+}
+
+/// The game.
+namespace guide.lent
+
+@derive(sack.World)
+pub struct Bay {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub wind: guide.lent.wind.Part = guide.lent.wind.Part {}
+}
+
+impl sack.Game for Bay {
+    fn start(mut cx: sack.Ctx) -> Bay {
+        let w = Bay {}
+        let boat = w.ids.spawn()
+        w.transform.add(boat, sack.Transform2 {})
+        w.wind.sail.add(boat, guide.lent.wind.Sail { area: 2.0 })
+        w
+    }
+    fn fixed_update(mut w: Bay, mut cx: sack.Ctx) { guide.lent.wind.System_for_blow(w.wind, mut w.transform, mut cx) }
+}
+
+test "the wind carries a boat with a sail" {
+    let t = sack.headless<Bay>()
+    t.step(60)
+    assert t.world.transform.one() is .Some(x) && (x.pos.x - 6.0).abs() < 0.001
+}
+
+test "Bay holds together" { assert sack.try_game<Bay>() == "" }
+```
+
+A value that the system only reads is passed without `mut`, as `w.wind` is here. A module may also give the game one function that runs all its systems, as `phys2.step(mut w.phys, mut w.transform, mut cx)` does.
+
 `sack.design<Kitchen>().table()` prints every component and every system with what it reads and writes. `blood run design.main -- 30 0` does it for Swarm.
 
 ## 7. Say that something happened, and change the screen
@@ -598,7 +651,7 @@ pub struct CoinKind {
 pub struct BasketKind {
     pub transform: sack.Transform2 = sack.Transform2 {}
     pub velocity: sack.Velocity2 = sack.Velocity2 {}
-    pub collider: sack.Collider2 = sack.Collider2.rect(math.Vec2.new(20.0, 5.0))
+    pub collider: sack.Collider2 = sack.Collider2.rect(40.0, 10.0)
     pub basket: Basket = Basket {}
 }
 
@@ -661,7 +714,7 @@ fn show(mut ui: sack.Ui, score: Score, screen: sack.State<Screen>) {
 @derive(System)
 fn paint(mut scene: sack.Scene, transform: sack.Store<sack.Transform2>, coin: sack.Store<Coin>, basket: sack.Store<Basket>) {
     sack.read2(coin, transform) { _, _, t => scene.shape(sack.Shape2.circle(t.pos, 4.0), color: sack.Color.rgb(1.0, 0.8, 0.2)) }
-    sack.read2(basket, transform) { _, _, t => scene.shape(sack.Shape2.rect(t.pos, math.Vec2.new(20.0, 5.0)), color: sack.Color.rgb(0.4, 0.7, 1.0)) }
+    sack.read2(basket, transform) { _, _, t => scene.shape(sack.Shape2.rect(t.pos, 40.0, 10.0), color: sack.Color.rgb(0.4, 0.7, 1.0)) }
 }
 
 impl sack.Game for Catch {
@@ -834,6 +887,7 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 |---|---|
 | `no impl of std.Eq for view ..` | `store.get(e)` was compared, and the component has no `Eq`. Add it to the derives, or write `if s.get(e) is .Some(x) && x.n == 12` |
 | Nothing happens after `new_things.add(..)` | The entity arrives when the hook returns. In a test, call `t.step(1)` or `sack.World.flush(mut t.world)` |
+| Text that `update` writes never shows | Every picture starts empty, and only `draw` fills it. The terminal and `sack.try_game` say so |
 | A press seems to be ignored in the first step after `t.tap(..)` | `update` runs after `fixed_update` of the same step |
 | A listener hears an event one step late | Every hook hears it in its next run |
 | `the integer literal has no type` | Write `[30u64, 60]` or `let n: u64 = 30` |
@@ -848,6 +902,12 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | Are two runs equal? | `a.dump() == b.dump()` |
 | Which system takes how long? | `sack.system_times<G>({ => std.perf.now_ns() }, frames: 600)`, called from a `main` in a release build |
 | Did I forget to call a system? | `python3 tools/core/systems.py examples/my_game` |
+
+A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once:
+
+`assert t.problem_text() == ""`
+
+`sack.try_game` does that too. A system of your own adds a line with `mut problems: sack.Problems` and `problems.note("game", "the door has no key")`.
 
 ## The checks of a game
 
