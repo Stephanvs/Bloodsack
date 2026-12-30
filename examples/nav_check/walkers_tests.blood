@@ -1,0 +1,315 @@
+namespace nav_check
+
+/// The night game on the guards' yard, as ground that can change.
+priv fn open_yard() -> sack.Sim<Night> {
+    let t = sack.headless<Night>()
+    t.world.nav.ground = nav.Ground.of(courtyard(), nav.Body {})
+    t
+}
+
+priv fn send(mut t: sack.Sim<Night>, from: math.Vec3, to: math.Vec3) {
+    let w = nav.Walker { pos: from }
+    w.go(to)
+    t.world.new_thieves.add(ThiefKind { walker: w })
+}
+
+@tag("game")
+test "no step ever visits more nodes than its budget, and long searches still end" {
+    for budget in [7u64, 60, 400] {
+        let t = rush(60)
+        t.world.nav.traffic.budget = budget
+        let steps: u64 = 0
+        let waiting = true
+        while waiting && steps < 3000 {
+            t.step(1)
+            steps += 1
+            assert t.world.nav.traffic.spent <= budget
+            waiting = false
+            sack.read(t.world.nav.walker) { _, w => if w.travel == nav.Travel.Idle { waiting = true } }
+        }
+        assert !waiting
+        sack.read(t.world.nav.walker) { _, w => assert w.travel != nav.Travel.Lost }
+    }
+}
+
+@tag("game")
+test "an obstacle on the way sends walkers round it, also when it comes while they search" {
+    for delay in [0u64, 1, 3, 60, 200] {
+        let t = open_yard()
+        // So small that a search takes many steps.
+        t.world.nav.traffic.budget = if delay < 10 { 2 } else { 2000 }
+        send(mut t, at(8.0, 0.0, 1.0), at(8.0, 0.0, 16.0))
+        t.step(1 + delay)
+        // A long crate across the lane between two blocks, with a gap at the left end only.
+        let crate = t.world.nav.ground.add_box(at(7.4, 0.0, 9.0), at(10.2, 2.0, 10.0))
+        t.step(20)
+        t.world.nav.traffic.budget = 2000
+        for _ in 0..1200 {
+            t.step(1)
+            let p = walker_of(t, 0).pos
+            // Once it has had time to notice, it keeps its radius from the crate.
+            if delay < 100 { assert !(p.x > 7.1 && p.x < 10.5 && p.z > 8.7 && p.z < 10.3) }
+        }
+        let w = walker_of(t, 0)
+        assert w.travel == nav.Travel.Arrived && w.pos.distance(at(8.0, 0.0, 16.0)) < 0.2
+        assert t.world.nav.ground.remove(crate) && t.world.nav.problems() == []
+    }
+}
+
+@tag("game")
+test "a walker that is shut in is lost, and goes on by itself when the way opens" {
+    let t = open_yard()
+    send(mut t, at(8.0, 0.0, 6.0), at(20.0, 0.0, 6.0))
+    let walls = [
+        t.world.nav.ground.add_box(at(6.0, 0.0, 14.0), at(24.0, 2.0, 14.5)), t.world.nav.ground.add_box(at(13.0, 0.0, 4.0), at(13.5, 2.0, 14.5)),
+        t.world.nav.ground.add_box(at(6.0, 0.0, 1.0), at(6.5, 2.0, 4.5)), t.world.nav.ground.add_box(at(6.0, 0.0, 1.0), at(10.5, 2.0, 1.5)),
+    ]
+    t.step(60)
+    assert t.world.nav.ground.level.waiting() == 0
+    let w = walker_of(t, 0)
+    assert w.travel == nav.Travel.Lost && w.why(t.world.nav.ground).contains("no way leads from")
+    for k in walls { assert t.world.nav.ground.remove(k) }
+    t.step(900)
+    assert walker_of(t, 0).travel == nav.Travel.Arrived && walker_of(t, 0).pos.distance(at(20.0, 0.0, 6.0)) < 0.2
+}
+
+@tag("game")
+test "a walker under a new obstacle walks out of it" {
+    let t = open_yard()
+    send(mut t, at(8.0, 0.0, 16.0), at(8.0, 0.0, 16.0))
+    t.step(10)
+    let _ = t.world.nav.ground.add_box(at(7.0, 0.0, 15.0), at(9.0, 2.0, 17.0))
+    let last = walker_of(t, 0).pos
+    for _ in 0..120 {
+        t.step(1)
+        let now = walker_of(t, 0).pos
+        // It is never put somewhere else. It goes there, at most twice as fast as it walks.
+        assert now.distance(last) <= 2.0 * 3.0 / 60.0 + 0.001
+        last = now
+    }
+    assert last.x < 6.61 || last.x > 9.39 || last.z < 14.61 || last.z > 17.39
+}
+
+@tag("game")
+test "a walker that settles for less stands at the nearest place it can reach" {
+    let t = open_yard()
+    // The top of a block, which no ramp leads to.
+    let goal = at(5.0, 3.0, 9.0)
+    let w = nav.Walker { pos: at(9.0, 0.0, 9.0), nearest: true }
+    w.go(goal)
+    t.world.new_thieves.add(ThiefKind { walker: w })
+    send(mut t, at(9.0, 0.0, 16.0), goal)
+    t.step(400)
+    let near = walker_of(t, 0)
+    assert near.travel == nav.Travel.Short && near.route.short_by > 3.0 && near.route.short_by < 3.6
+    assert near.pos.distance(near.route.points[near.route.points.len() - 1]) < 0.2
+    assert near.why(t.world.nav.ground).contains("at the nearest place that can be reached")
+    assert walker_of(t, 1).travel == nav.Travel.Lost
+}
+
+@tag("game")
+test "a copy of a running world goes on bit for bit, in the middle of searches and changes" {
+    let t = rush(60)
+    t.world.nav.ground = nav.Ground.of(courtyard(), nav.Body {})
+    t.world.nav.traffic.budget = 45
+    for n in 0..8 {
+        t.step(17)
+        let _ = t.world.nav.ground.add_box(at(9.0 + n.to_f32(), 0.0, 16.0), at(9.5 + n.to_f32(), 2.0, 16.5))
+        t.step(1)
+        let copy = t.clone()
+        for _ in 0..40 {
+            t.step(1)
+            copy.step(1)
+            assert t.dump() == copy.dump()
+        }
+        t = move copy
+    }
+}
+
+@tag("game")
+test "ten thousand requests that are taken back leave nothing behind" {
+    let t = rush(20)
+    t.world.nav.traffic.budget = 30
+    let ids = t.world.nav.walker.entities()
+    let allocs: u64 = 0
+    for n in 0..500 {
+        // The first rounds may ask for the memory that the rest then uses again.
+        if n == 250 { allocs = std.perf.heap_allocs() }
+        for id in ids { t.world.nav.walker.edit(id) { mut w => w.go(at(2.0 + (n % 7).to_f32(), 0.0, 1.0)) } }
+        nav.find_ways(mut t.world.nav.walker, mut t.world.nav.traffic, t.world.nav.ground)
+        for id in ids { t.world.nav.walker.edit(id) { mut w => w.halt() } }
+        nav.find_ways(mut t.world.nav.walker, mut t.world.nav.traffic, t.world.nav.ground)
+        assert t.world.nav.traffic.queue == 0
+    }
+    // Entities and edits ask for some themselves, but no more in later rounds than a handful each.
+    assert std.perf.heap_allocs() - allocs < 250 * 4
+}
+
+@tag("game")
+test "a walker that makes no sense is named and stands still, and the others go on" {
+    let t = open_yard()
+    send(mut t, at(8.0, 0.0, 6.0), at(8.0, 0.0, 15.0))
+    let bad = nav.Walker { pos: at(9.0, 0.0, 6.0), speed: -3.0 }
+    bad.go(at(9.0, 0.0, 15.0))
+    t.world.new_thieves.add(ThiefKind { walker: bad })
+    let strange = nav.Walker { pos: at(9.0, 0.0, 7.0), body: 4 }
+    strange.go(at(9.0, 0.0, 15.0))
+    t.world.new_thieves.add(ThiefKind { walker: strange })
+    t.step(300)
+    assert walker_of(t, 0).travel == nav.Travel.Arrived
+    assert walker_of(t, 1).travel == nav.Travel.Lost && walker_of(t, 1).pos == at(9.0, 0.0, 6.0)
+    let texts = t.world.nav.problems()
+    assert texts.len() == 4
+    assert texts[0] == "walker 1v1 cannot go: its `speed` is -3.0. Give 0 or more, in units a second"
+    assert texts[1] == "walker 2v1 cannot go: its `body` is 4, and the ground has 1 kinds, which count from 0. Use the number that `Ground.add_body` answered"
+    assert walker_of(t, 2).why(t.world.nav.ground).starts_with("its `body` is 4")
+}
+
+@tag("game")
+test "walkers stand on the triangles of bumpy ground, not on the mesh over it" {
+    let t = sack.headless<Night>()
+    let s = nav.Soup {}
+    for z in 0..40 { for x in 0..40 {
+        let (a, b) = (x.to_f32() * 0.5, z.to_f32() * 0.5)
+        s.add_quad(at(a, bump(a, b), b), at(a, bump(a, b + 0.5), b + 0.5), at(a + 0.5, bump(a + 0.5, b + 0.5), b + 0.5), at(a + 0.5, bump(a + 0.5, b), b), 0)
+    } }
+    t.world.nav.ground = nav.Ground.of(s, nav.Body {})
+    for k in 0..8 { send(mut t, at(1.0, bump(1.0, 2.0 + k.to_f32() * 2.0), 2.0 + k.to_f32() * 2.0), at(18.5, bump(18.5, 17.0 - k.to_f32() * 2.0), 17.0 - k.to_f32() * 2.0)) }
+    let worst: f32 = 0.0
+    for n in 0..700 {
+        t.step(1)
+        if n < 5 { continue }
+        // A quad of half a unit differs from the smooth ground by less than 0.02.
+        sack.read(t.world.nav.walker) { _, w => worst = std.f32.max(worst, (w.pos.y - bump(w.pos.x, w.pos.z)).abs()) }
+    }
+    assert worst < 0.03
+    sack.read(t.world.nav.walker) { _, w => assert w.travel == nav.Travel.Arrived }
+}
+
+priv fn bump(x: f32, z: f32) -> f32 { std.f32.sin(x * 0.9) * std.f32.sin(z * 0.8) * 0.6 + 1.0 }
+
+@tag("quality")
+test "held-out crowds and maps stay within the bounds this package declares" {
+    // Seeds that no setting was chosen on.
+    let l = measure_lengths(4, 1009)
+    assert l.mesh_worst < 1.000001
+    for (rough, links) in [(false, 6u64), (true, 0), (true, 6)] {
+        let e = measure_excess(3, 1013, rough, links)
+        assert e.ways > 20 && e.missed == 0 && e.worst <= 1.05
+    }
+    let d = measure_doorway(200, 5.0, 0.3, 60, 1019)
+    assert d.arrived * 100 >= 99 * 200 && d.overlap <= 0.5
+    let c = measure_doorway(40, 1.8, 0.3, 90, 1021)
+    assert c.arrived == 40 && c.overlap <= 0.5
+}
+
+priv fn spot(m: nav.Mesh, x: f32, z: f32) -> nav.Spot { m.locate(at(x, 0.0, z), 0.2) ?? nav.Spot { poly: nav.NOWHERE, pos: at(x, 0.0, z) } }
+
+@tag("game")
+test "a jump, a door, mud and a tile map in one level, where partly there and not at all are two answers" {
+    // Rows run along z. 9 is mud, and the last two columns are an island.
+    let map = nav.Grid.parse(["......#.", "..99..#.", "..99..#.", "#.####..", "......#.", "......#."])
+    let ground = map.to_ground(1.0)
+    let island = nav.Grid.parse(["......##.", "......##.", "......##."]).to_ground(1.0)
+    let search = nav.MeshSearch.new()
+    let a = spot(ground.mesh, 0.5, 1.5)
+    let b = spot(ground.mesh, 5.5, 1.5)
+    // Mud: the way goes round it, and straight through when mud costs as much as grass.
+    let .Some(round) = search.find(ground.mesh, a, b, ground.terrain) else { fail std.Malformed { at: 1 } }
+    let .Some(through) = search.find(ground.mesh, a, b) else { fail std.Malformed { at: 2 } }
+    assert round.length() > through.length() + 0.1 && (through.length() - 5.0).abs() < 0.001
+    // A door: the one cell that joins the halves. Shut, the lower half is not to be reached, and the nearest place is beside it.
+    let below = spot(ground.mesh, 1.5, 5.5)
+    assert search.find(ground.mesh, a, below, ground.terrain).is_some()
+    ground.set_cell(nav.Cell.at(1, 3), 0)
+    while ground.patch(1) > 0 {}
+    let above = spot(ground.mesh, 0.5, 1.5)
+    let under = spot(ground.mesh, 1.5, 5.5)
+    assert search.find(ground.mesh, above, under, ground.terrain) is .None && search.answer == nav.Answer.NoWay
+    let .Some(part) = search.find_near(ground.mesh, above, under, ground.terrain) else { fail std.Malformed { at: 3 } }
+    assert (part.short_by - 2.5).abs() < 0.001 && part.points[part.points.len() - 1].distance(at(1.5, 0.0, 3.0)) < 0.001
+    // A jump: without the link the island is out of reach, and with it the way says where the jump starts.
+    let c = spot(island.mesh, 0.5, 1.5)
+    let d = spot(island.mesh, 8.5, 1.5)
+    assert search.find(island.mesh, c, d) is .None && search.answer == nav.Answer.NoWay
+    assert island.mesh.add_link(from: at(5.5, 0.0, 1.5), to: at(8.5, 0.0, 1.5), cost: 4.0)
+    let .Some(over) = search.find(island.mesh, spot(island.mesh, 0.5, 1.5), d) else { fail std.Malformed { at: 4 } }
+    assert over.jumps == [1] && over.cost == 9.0 && over.short_by == 0.0
+    // A question that makes no sense is a third answer.
+    assert search.find(island.mesh, a, d) is .None && search.answer == nav.Answer.Refused
+}
+
+@tag("game")
+test "lost walkers try again when a link appears, and a new ground under everybody stops nobody" {
+    let t = sack.headless<Night>()
+    t.world.nav.ground = nav.Grid.parse(["...#...", "...#..."]).to_ground(1.0)
+    send(mut t, at(0.5, 0.0, 0.5), at(6.5, 0.0, 0.5))
+    t.step(10)
+    assert walker_of(t, 0).travel == nav.Travel.Lost
+    assert t.world.nav.ground.add_link(from: at(2.5, 0.0, 0.5), to: at(4.5, 0.0, 0.5), cost: 2.0)
+    t.step(240)
+    assert walker_of(t, 0).travel == nav.Travel.Arrived && walker_of(t, 0).pos.distance(at(6.5, 0.0, 0.5)) < 0.2
+
+    // The yard, with a history of changes, is replaced while a walker crosses it.
+    let u = open_yard()
+    send(mut u, at(8.0, 0.0, 1.0), at(8.0, 0.0, 16.0))
+    for n in 0..5 {
+        let _ = u.world.nav.ground.add_box(at(18.0, 0.0, 5.0 + n.to_f32() * 0.2), at(18.5, 1.0, 5.1 + n.to_f32() * 0.2))
+        u.step(12)
+    }
+    u.world.nav.ground = nav.Ground.of(courtyard(), nav.Body { radius: 0.5 })
+    u.step(400)
+    assert walker_of(u, 0).travel == nav.Travel.Arrived && walker_of(u, 0).pos.distance(at(8.0, 0.0, 16.0)) < 0.2
+}
+
+/// Four blocks on a floor, `o` units from the origin in both directions.
+priv fn four_blocks(o: f32) -> nav.Ground {
+    let s = nav.Soup {}
+    s.add_quad(at(o, 0.0, -o), at(o, 0.0, 24.0 - o), at(o + 24.0, 0.0, 24.0 - o), at(o + 24.0, 0.0, -o), 0)
+    s.add_box(at(o + 4.0, 0.0, 4.0 - o), at(o + 6.0, 3.0, 14.0 - o), 0)
+    s.add_box(at(o + 10.0, 0.0, 2.0 - o), at(o + 18.0, 3.0, 4.0 - o), 0)
+    s.add_box(at(o + 10.0, 0.0, 8.0 - o), at(o + 12.0, 3.0, 13.0 - o), 0)
+    s.add_box(at(o + 3.0, 0.0, 18.0 - o), at(o + 7.0, 3.0, 20.0 - o), 0)
+    nav.Ground.of(s, nav.Body {})
+}
+
+@tag("game")
+test "a lone walker that starts a hair beside any corner gets away from it, also far from the origin" {
+    for (o, off) in [(0.0f32, 0.0f32), (0.0, 0.00001), (0.0, 0.0013), (300.0, 0.00004), (2000.0, 0.0004), (2000.0, 0.0013)] {
+        let ground = four_blocks(o)
+        let .Some(start) = ground.mesh.locate(at(o + 12.0, 0.0, 14.5 - o), 2.0) else {
+            assert false
+            return
+        }
+        let walls: Vec<(math.Vec3, math.Vec3)> = []
+        ground.mesh.walls_near(start, 100.0, mut walls)
+        assert walls.len() > 20
+        let t = sack.headless<Night>()
+        t.world.nav.ground = four_blocks(o)
+        t.world.nav.traffic.budget = 100000
+        // Nobody sees anybody, so each of them walks alone.
+        t.world.nav.traffic.manners.count = 0
+        for w in walls {
+            let along = w.1.sub(w.0).normalize_or_zero().scale(off)
+            for goal in [at(o + 2.0, 0.0, 2.0 - o), at(o + 22.0, 0.0, 1.0 - o), at(o + 2.0, 0.0, 22.0 - o), at(o + 22.0, 0.0, 22.0 - o)] {
+                for from in [w.0.add(along), w.0.sub(along), w.1.add(along)] {
+                    let k = nav.Walker { pos: from, radius: 0.0 }
+                    k.go(goal)
+                    t.world.new_thieves.add(ThiefKind { walker: k })
+                }
+            }
+        }
+        t.step(1200)
+        sack.read(t.world.nav.walker) { _, k => assert k.travel == nav.Travel.Arrived }
+    }
+}
+
+@tag("game")
+test "a game keeps its own crowd, without a world" {
+    let c = nav.Crowd.new()
+    c.add(nav.Mover { pos: math.Vec2.new(0.0, 0.0), wish: math.Vec2.new(1.0, 0.0), radius: 0.5, speed: 1.0 })
+    c.add(nav.Mover { pos: math.Vec2.new(1.5, 0.0), wish: math.Vec2.new(-1.0, 0.0), radius: 0.5, speed: 1.0 })
+    c.choose_all(1.0 / 60.0)
+    assert c.chosen.len() == 2
+    assert c.chosen[0].x < 1.0 && c.chosen[1].x > -1.0
+}

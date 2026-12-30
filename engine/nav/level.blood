@@ -1,0 +1,559 @@
+/// A level that can change while the game runs: it keeps what a mesh was built from, takes obstacles that come and
+/// go, and builds again only the tiles they touch.
+namespace nav
+
+/// Names an obstacle of one level.
+@derive(Copy, Eq, Show, sack.Dump)
+pub struct ObstacleId { priv number: u64 }
+
+/// What an obstacle looks like from above.
+@derive(Copy, Eq)
+priv enum Print { Square, Round }
+
+/// Something in the way that was not there when the level was made: a crate, a parked cart, a closed gate.
+@derive(Copy)
+priv struct Obstacle {
+    priv id: ObstacleId
+    /// The box around it.
+    priv lo: math.Vec3
+    priv hi: math.Vec3
+    priv print: Print = Print.Square
+    /// For a turned box: its half size and the angle of its own x axis.
+    priv half: math.Vec2 = math.Vec2.ZERO
+    priv angle: f32 = 0.0
+    /// Whether one can stand on it, and the area number of its top.
+    priv stand: bool = false
+    priv area: u32 = 0
+}
+
+/// Whether the obstacle covers a part of the square voxel at `a`.
+priv fn covers(o: Obstacle, a: math.Vec2, cell: f32) -> bool {
+    let middle = plan(o.lo).lerp(plan(o.hi), 0.5)
+    match o.print {
+        .Round => {
+            let near = middle.clamp(a, a.add(math.Vec2.splat(cell)))
+            near.distance(middle) < (o.hi.x - o.lo.x) * 0.5
+        }
+        .Square => {
+            if o.angle == 0.0 { return true }
+            let c = std.f32.cos(o.angle)
+            let s = std.f32.sin(o.angle)
+            let d = a.add(math.Vec2.splat(cell * 0.5)).sub(middle)
+            // The voxel's own reach along the two axes of the box.
+            let reach = cell * 0.5 * (c.abs() + s.abs())
+            (d.x * c + d.y * s).abs() < o.half.x + reach && (d.y * c - d.x * s).abs() < o.half.y + reach
+        }
+    }
+}
+
+/// One tile of a level: what lies over it, and the polygons it has now.
+priv struct Tile {
+    priv triangles: Vec<u32> = []
+    priv slices: Vec<Slice> = []
+    /// By slice: the number of its polygon in the mesh.
+    priv ids: Vec<u32> = []
+    priv waits: bool = false
+}
+
+/// The makings of a mesh. Keep it beside the mesh when the level can change.
+///
+/// ```blood
+/// let level = nav.Level.new(soup, nav.Body {})
+/// let mesh = level.build()
+/// let crate = level.add_box(math.Vec3.new(4.0, 0.0, 4.0), math.Vec3.new(5.0, 1.0, 5.0))
+/// // In every step: build at most one tile again. It answers how many still wait.
+/// let left = level.patch(mut mesh, 1)
+/// let _ = level.remove(crate)
+/// ```
+///
+/// In a world, `Ground.of` keeps a level with its mesh, and `nav.step` patches it.
+pub struct Level {
+    priv soup: Soup = Soup {}
+    /// The level is this grid instead of a soup, when it has a width.
+    priv grid: Grid = Grid.new(0, 0)
+    priv costs: Vec<u32> = []
+    priv body: Body = Body {}
+    priv detail: Detail = Detail {}
+    priv min: math.Vec3 = math.Vec3.ZERO
+    /// In voxels, and in tiles.
+    priv width: u64 = 0
+    priv depth: u64 = 0
+    priv across: u64 = 0
+    priv down: u64 = 0
+    priv tiles: Vec<Tile> = []
+    priv things: Vec<Obstacle> = []
+    priv made: u64 = 0
+    /// Tiles to build again, the one that waited longest first.
+    priv waiting: Vec<u32> = []
+    /// By place in voxels: the points of the mesh there, with their heights.
+    priv known: Map<(i64, i64), Vec<(i64, u32)>> = Map.new()
+    priv surface: Surface = Surface {}
+    priv trouble: Vec<str> = []
+}
+
+/// The most voxels a level can have on a side.
+priv const WIDEST: f32 = 65536.0
+
+/// Prepares a level for characters with this body: `nav.Level.new(soup, nav.Body { radius: 0.5 }, cell: 0.25)`.
+///
+/// When something makes no sense, the level is empty and `problems` says why.
+pub fn Level.new(soup: Soup, body: Body, detail: Detail = Detail {}) -> Level {
+    let l = Level { body, detail }
+    let fault = body_fault(body, detail)
+    if fault is .None { fault = soup_fault(soup) }
+    let box = math.Aabb.EMPTY
+    if fault is .None {
+        for i in soup.triangles { box = box.expand(soup.points[i.to_u64()]) }
+        let wide = std.f32.max(box.max.x - box.min.x, box.max.z - box.min.z) / detail.cell
+        if !soup.triangles.is_empty() && wide > WIDEST { fault = .Some("the soup is ${wide.to_u64()} voxels wide, and $WIDEST is the most. Give a larger `cell`, or cut the level in two") }
+    }
+    if fault is .Some(why) {
+        note(mut l.trouble, "the level was refused: $why")
+        return l
+    }
+    if soup.triangles.is_empty() { return l }
+    l.soup = soup.clone()
+    l.min = box.min
+    l.width = std.num.max(std.f32.ceil((box.max.x - box.min.x) / detail.cell - 0.001).to_u64(), 1)
+    l.depth = std.num.max(std.f32.ceil((box.max.z - box.min.z) / detail.cell - 0.001).to_u64(), 1)
+    lay_tiles(mut l)
+    let pad = padding(body, detail).to_f32() * detail.cell
+    for t in 0..soup.areas.len() {
+        let r = math.Aabb.EMPTY
+        for k in 0..3 { r = r.expand(soup.points[soup.triangles[3 * t + k].to_u64()]) }
+        let (x0, z0, x1, z1) = tiles_under(l, r.min, r.max, pad)
+        for z in z0..z1 { for x in x0..x1 { l.tiles[z * l.across + x].triangles.push(t.to_u32()) } }
+    }
+    l.surface = Surface.of(l.soup)
+    l
+}
+
+/// A level from a grid. Cell `(x, y)` covers `x` to `x + 1` and `y` to `y + 1`, times `cell`, on the mesh's `x` and `z`.
+/// The area number of a polygon is the place of its cost in `costs`.
+priv fn grid_level(g: Grid, cell: f32) -> Level {
+    let l = Level { grid: g.clone(), detail: Detail { cell, rise: 1.0, cut: 0.0 }, body: Body { radius: 0.0, step: 0.0 } }
+    if !(cell > 0.0) || !cell.is_finite() {
+        note(mut l.trouble, "the ground of the grid was refused: its `cell` is $cell. Give the size of a cell in units, such as 1.0")
+        return l
+    }
+    if g.cost.is_empty() { return l }
+    for c in g.cost { if c > 0 && !l.costs.contains(c) { l.costs.push(c) } }
+    l.costs.sort()
+    l.width = g.width.to_u64()
+    l.depth = g.height.to_u64()
+    lay_tiles(mut l)
+    l
+}
+
+priv fn lay_tiles(mut l: Level) {
+    let size = tile_size(l)
+    l.across = (l.width + size - 1) / size
+    l.down = (l.depth + size - 1) / size
+    for _ in 0..l.across * l.down { l.tiles.push(Tile {}) }
+}
+
+priv fn tile_size(l: Level) -> u64 { std.num.max(l.detail.chunk, 4).to_u64() }
+
+/// The tiles that a rectangle touches, with `pad` units around it: the first and the one after the last, on both axes.
+priv fn tiles_under(l: Level, lo: math.Vec3, hi: math.Vec3, pad: f32) -> (u64, u64, u64, u64) {
+    let size = tile_size(l).to_f32() * l.detail.cell
+    if hi.x + pad < l.min.x || hi.z + pad < l.min.z { return (0, 0, 0, 0) }
+    let x0 = std.num.min(((lo.x - pad - l.min.x) / size).to_u64(), l.across)
+    let z0 = std.num.min(((lo.z - pad - l.min.z) / size).to_u64(), l.down)
+    let x1 = std.num.min(((hi.x + pad - l.min.x) / size).to_u64() + 1, l.across)
+    let z1 = std.num.min(((hi.z + pad - l.min.z) / size).to_u64() + 1, l.down)
+    (x0, z0, x1, z1)
+}
+
+/// What was wrong with this level and with what was asked of it, oldest first, at most 32.
+pub fn Level.problems(l: Level) -> Vec<str> { l.trouble.clone() }
+
+/// How many tiles the level has.
+pub fn Level.len(l: Level) -> u64 { l.tiles.len() }
+
+/// How many tiles wait for `patch`.
+pub fn Level.waiting(l: Level) -> u64 { l.waiting.len() }
+
+/// Builds the mesh of the whole level, with every obstacle that is in it.
+pub fn Level.build(mut l: Level) -> Mesh {
+    let m = Mesh { slack: l.body.step + l.detail.bend + 2.0 * l.detail.rise, trouble: l.trouble.clone() }
+    l.known.clear()
+    l.waiting.clear()
+    let count: u64 = 0
+    for t in 0..l.tiles.len() {
+        l.tiles[t].slices = cut_tile(l, t)
+        l.tiles[t].waits = false
+        count += l.tiles[t].slices.len()
+    }
+    let far = l.min.add(math.Vec3.new(l.width.to_f32() * l.detail.cell, 0.0, l.depth.to_f32() * l.detail.cell))
+    size_buckets(mut m, math.Aabb.EMPTY.expand(l.min).expand(far), count)
+    let all: Vec<u32> = []
+    for t in 0..l.tiles.len() {
+        l.tiles[t].ids.clear()
+        for k in 0..l.tiles[t].slices.len() {
+            let id = put_slice(mut l, mut m, t, k)
+            l.tiles[t].ids.push(id)
+            all.push(id)
+        }
+    }
+    join_edges(mut m, all)
+    settle(mut m)
+    if all.is_empty() && l.trouble.is_empty() && !l.soup.areas.is_empty() { note(mut m.trouble, no_ground(l)) }
+    m
+}
+
+/// Why a level with triangles has nowhere to stand.
+priv fn no_ground(l: Level) -> str {
+    let steepest = std.f32.cos(l.body.slope)
+    let count = l.soup.areas.len()
+    let up: u64 = 0
+    let gentle: u64 = 0
+    for t in 0..count {
+        let a = l.soup.points[l.soup.triangles[3 * t].to_u64()]
+        let normal = l.soup.points[l.soup.triangles[3 * t + 1].to_u64()].sub(a).cross(l.soup.points[l.soup.triangles[3 * t + 2].to_u64()].sub(a)).normalize_or_zero()
+        if normal.y > 0.0 { up += 1 }
+        if normal.y >= steepest { gentle += 1 }
+    }
+    if up == 0 { return "the level has no ground to walk on: of its $count triangles, $count look down. Give the corners of a floor anticlockwise as seen from above" }
+    if gentle == 0 { return "the level has no ground to walk on: every triangle is steeper than the body's `slope` of ${l.body.slope} radians" }
+    "the level has no ground to walk on: nowhere does a body with the radius ${l.body.radius} and the height ${l.body.height} fit. Give a smaller body, or check that the level is in the same units"
+}
+
+/// Builds a mesh for characters with this body: `soup.build(nav.Body { radius: 0.5 }, cell: 0.25)`. The
+/// mesh covers only ground where the whole body fits. When something makes no sense the mesh is empty, and
+/// `Mesh.problems` says why.
+///
+/// For a level that changes while the game runs, keep a `Level` or a `Ground`.
+pub fn Soup.build(s: Soup, body: Body, detail: Detail = Detail {}) -> Mesh {
+    let l = Level.new(s, body, detail)
+    l.build()
+}
+
+/// Builds the tiles that wait again, at most `tiles` of them, and puts them into the mesh that `build` gave. It answers
+/// how many still wait. Polygons outside those tiles keep their numbers.
+pub fn Level.patch(mut l: Level, mut m: Mesh, tiles: u64) -> u64 {
+    let count = std.num.min(tiles, l.waiting.len())
+    if count == 0 { return l.waiting.len() }
+    let size = tile_size(l).to_f32() * l.detail.cell
+    for k in 0..count {
+        let t = l.waiting[k].to_u64()
+        l.tiles[t].waits = false
+        replace_tile(mut l, mut m, t)
+        let lo = l.min.add(math.Vec3.new((t % l.across).to_f32() * size, 0.0, (t / l.across).to_f32() * size))
+        note_change(mut m, lo, lo.add(math.Vec3.new(size, 0.0, size)))
+    }
+    l.waiting = l.waiting.view_of()[count..].to_vec()
+    settle(mut m)
+    let _ = next_stamp(mut m, 0)
+    l.waiting.len()
+}
+
+/// The polygons of one tile, from everything that lies over it.
+priv fn cut_tile(l: Level, t: u64) -> Vec<Slice> {
+    let size = tile_size(l)
+    let x = (t % l.across) * size
+    let z = (t / l.across) * size
+    let win = Window { x0: x, z0: z, x1: std.num.min(x + size, l.width), z1: std.num.min(z + size, l.depth) }
+    let pad = if l.grid.width > 0 { 1 } else { padding(l.body, l.detail) }
+    let wide = Window { x0: if x > pad { x - pad } else { 0 }, z0: if z > pad { z - pad } else { 0 }, x1: std.num.min(win.x1 + pad, l.width), z1: std.num.min(win.z1 + pad, l.depth) }
+    if l.grid.width > 0 { return tile_polygons(grid_floors(l, wide), win, l.detail) }
+    let near: Vec<Obstacle> = []
+    let reach = (pad + 1).to_f32() * l.detail.cell
+    for o in l.things {
+        let (x0, z0, x1, z1) = tiles_under(l, o.lo, o.hi, reach)
+        if t % l.across >= x0 && t % l.across < x1 && t / l.across >= z0 && t / l.across < z1 { near.push(o) }
+    }
+    tile_polygons(voxelize(l.soup, l.tiles[t].triangles, near, l.body, l.detail, l.min, wide), win, l.detail)
+}
+
+priv fn grid_floors(l: Level, win: Window) -> Floors {
+    let f = Floors { width: win.x1 - win.x0, depth: win.z1 - win.z0, x0: win.x0, z0: win.z0 }
+    for z in win.z0..win.z1 {
+        for x in win.x0..win.x1 {
+            let cost = l.grid.cost[z * l.width + x]
+            if cost > 0 {
+                f.column.push(((z - win.z0) * f.width + x - win.x0).to_u32())
+                f.y.push(0)
+                f.top.push(1)
+                f.area.push((l.costs.find_index { c => c == cost } ?? 0).to_u32())
+            }
+            f.first.push(f.y.len().to_u32())
+        }
+    }
+    link_floors(mut f, 0, 1)
+    f
+}
+
+/// Puts new polygons where a tile's old ones were. The tiles beside it keep theirs, and get other corners on the border.
+priv fn replace_tile(mut l: Level, mut m: Mesh, t: u64) {
+    for id in l.tiles[t].ids { remove_polygon(mut m, id) }
+    l.tiles[t].ids.clear()
+    l.tiles[t].slices = cut_tile(l, t)
+    for k in 0..l.tiles[t].slices.len() {
+        let id = put_slice(mut l, mut m, t, k)
+        l.tiles[t].ids.push(id)
+    }
+    // The tiles beside it get new corners on the border, and so their polygons find all their neighbours again.
+    let touched: Vec<u64> = [t]
+    for side in 0..4 {
+        let .Some(n) = tile_beside(l, t, side) else { continue }
+        if !touched.contains(n) { touched.push(n) }
+        for far in 0..4 { if tile_beside(l, n, far) is .Some(o) && !touched.contains(o) { touched.push(o) } }
+        for k in 0..l.tiles[n].ids.len() {
+            let border = false
+            for q in l.tiles[n].slices[k].ring { if q.beyond == SEAM { border = true } }
+            if !border { continue }
+            let id = l.tiles[n].ids[k]
+            let (ring, shut) = ring_of(mut l, mut m, n, k)
+            clear_ring(mut m, id.to_u64())
+            write_ring(mut m, id.to_u64(), ring, shut)
+            for v in ring { m.uses[v.to_u64()] -= 1 }
+        }
+    }
+    let near: Vec<u32> = []
+    for n in touched { for id in l.tiles[n].ids { near.push(id) } }
+    join_edges(mut m, near)
+}
+
+priv fn tile_beside(l: Level, t: u64, side: u64) -> Option<u64> {
+    let x = (t % l.across).to_i64() + SIDE_X[side]
+    let z = (t / l.across).to_i64() + SIDE_Z[side]
+    if x < 0 || z < 0 || x >= l.across.to_i64() || z >= l.down.to_i64() { return .None }
+    .Some(z.to_u64() * l.across + x.to_u64())
+}
+
+priv fn put_slice(mut l: Level, mut m: Mesh, t: u64, k: u64) -> u32 {
+    let (ring, shut) = ring_of(mut l, mut m, t, k)
+    let id = add_polygon(mut m, ring, shut, l.tiles[t].slices[k].area)
+    for v in ring { m.uses[v.to_u64()] -= 1 }
+    id
+}
+
+/// The corners of a slice as points of the mesh, with the corners that the tile beside it has on the same border, and
+/// which of its edges are walls. Each point is held once more, until the ring is written.
+priv fn ring_of(mut l: Level, mut m: Mesh, t: u64, k: u64) -> (Vec<u32>, Vec<bool>) {
+    let knots: Vec<Knot> = []
+    let n = l.tiles[t].slices[k].ring.len()
+    for i in 0..n {
+        let a = l.tiles[t].slices[k].ring[i]
+        knots.push(a)
+        if a.beyond == SEAM { add_border(l, t, a, l.tiles[t].slices[k].ring[(i + 1) % n], mut knots) }
+    }
+    let ring: Vec<u32> = []
+    for q in knots {
+        let id = point_at(mut l, mut m, q)
+        m.uses[id.to_u64()] += 1
+        ring.push(id)
+    }
+    (ring, [q.beyond == 0 for q in knots])
+}
+
+/// Adds the corners between `a` and `b` that the tile on the other side of the border has.
+priv fn add_border(l: Level, t: u64, a: Knot, b: Knot, mut out: Vec<Knot>) {
+    let size = tile_size(l).to_i64()
+    let x = (t % l.across).to_i64() * size
+    let z = (t / l.across).to_i64() * size
+    let side: u64 = if a.x == b.x && a.x == x + size { 0 } else if a.z == b.z && a.z == z + size { 1 } else if a.x == b.x && a.x == x { 2 } else { 3 }
+    let .Some(n) = tile_beside(l, t, side) else { return }
+    let step = std.num.max((l.body.step / l.detail.rise).to_i64(), 1)
+    let found: Vec<Knot> = []
+    let whole = (b.x - a.x).abs() + (b.z - a.z).abs()
+    for s in l.tiles[n].slices {
+        for i in 0..s.ring.len() {
+            let q = s.ring[i]
+            let before = s.ring[(i + s.ring.len() - 1) % s.ring.len()]
+            if q.beyond != SEAM && before.beyond != SEAM { continue }
+            let far = (q.x - a.x).abs() + (q.z - a.z).abs()
+            if turn(a, b, q) != 0 || far == 0 || far >= whole || (q.x - b.x).abs() + (q.z - b.z).abs() >= whole { continue }
+            // Another storey can have a border at the same place.
+            let level = a.y + (b.y - a.y) * far / whole
+            if (q.y - level).abs() > step + 2 { continue }
+            if !found.contains(Knot { beyond: SEAM, ..q }) { found.push(Knot { beyond: SEAM, ..q }) }
+        }
+    }
+    found.sort_by { p, q => ((p.x - a.x).abs() + (p.z - a.z).abs()).cmp((q.x - a.x).abs() + (q.z - a.z).abs()) }
+    let last = a
+    for q in found {
+        if q.x == last.x && q.z == last.z { continue }
+        out.push(q)
+        last = q
+    }
+}
+
+/// The point of the mesh at a knot, a new one when there is none.
+priv fn point_at(mut l: Level, mut m: Mesh, k: Knot) -> u32 {
+    let step = (l.body.step / l.detail.rise).to_i64()
+    let at = l.min.add(math.Vec3.new(k.x.to_f32() * l.detail.cell, k.y.to_f32() * l.detail.rise, k.z.to_f32() * l.detail.cell))
+    let here = l.known.get((k.x, k.z)) ?? []
+    // A point whose last polygon is gone may be somewhere else by now.
+    here.retain { h => m.uses[h.1.to_u64()] > 0 && m.points[h.1.to_u64()].x == at.x && m.points[h.1.to_u64()].z == at.z }
+    let id = NONE
+    for h in here { if (h.0 - k.y).abs() <= step { id = h.1 } }
+    if id == NONE {
+        id = add_point(mut m, at)
+        here.push((k.y, id))
+    }
+    l.known.insert((k.x, k.z), move here)
+    id
+}
+
+/// How an obstacle stands in a level.
+@derive(Copy)
+pub struct Standing {
+    /// The angle it is turned by, in radians, from x towards z.
+    pub angle: f32 = 0.0
+    /// Whether characters may walk on its top, when it is no higher than a step or a ramp leads there.
+    pub stand: bool = false
+    /// The area number of its top.
+    pub area: u32 = 0
+}
+
+/// Puts a box into the level. The tiles it touches wait for `patch`. A box that is no higher than a step does not stop
+/// anybody.
+pub fn Level.add_box(mut l: Level, lo: math.Vec3, hi: math.Vec3, how: Standing = Standing {}) -> ObstacleId {
+    let half = math.Vec2.new((hi.x - lo.x) * 0.5, (hi.z - lo.z) * 0.5)
+    let middle = lo.lerp(hi, 0.5)
+    let c = std.f32.cos(how.angle).abs()
+    let s = std.f32.sin(how.angle).abs()
+    let wide = math.Vec3.new(half.x * c + half.y * s, 0.0, half.x * s + half.y * c)
+    let o = Obstacle { id: ObstacleId { number: 0 }, lo, hi, half, angle: how.angle, stand: how.stand, area: how.area }
+    if how.angle != 0.0 {
+        o.lo = math.Vec3.new(middle.x - wide.x, lo.y, middle.z - wide.z)
+        o.hi = math.Vec3.new(middle.x + wide.x, hi.y, middle.z + wide.z)
+    }
+    add_thing(mut l, "add_box", o)
+}
+
+/// Puts an upright cylinder into the level. `at` is the middle of its foot.
+pub fn Level.add_disc(mut l: Level, at: math.Vec3, radius: f32, height: f32, how: Standing = Standing {}) -> ObstacleId {
+    let r = math.Vec3.new(radius, 0.0, radius)
+    add_thing(mut l, "add_disc", Obstacle { id: ObstacleId { number: 0 }, lo: at.sub(r), hi: at.add(r).add(math.Vec3.new(0.0, height, 0.0)), print: .Round, stand: how.stand, area: how.area })
+}
+
+priv fn add_thing(mut l: Level, name: str, o: Obstacle) -> ObstacleId {
+    if !o.lo.is_finite() || !o.hi.is_finite() || !(o.hi.x > o.lo.x) || !(o.hi.y > o.lo.y) || !(o.hi.z > o.lo.z) {
+        note(mut l.trouble, "`$name` was refused: it runs from (${o.lo.x}, ${o.lo.y}, ${o.lo.z}) to (${o.hi.x}, ${o.hi.y}, ${o.hi.z}). The second corner must be greater on every axis, and every number finite")
+        return ObstacleId { number: 0 }
+    }
+    if l.grid.width > 0 {
+        note(mut l.trouble, "`$name` was refused: this level was made from a grid. Change its cells with `Ground.set_cell`")
+        return ObstacleId { number: 0 }
+    }
+    l.made += 1
+    let thing = Obstacle { id: ObstacleId { number: l.made }, ..o }
+    l.things.push(thing)
+    disturb(mut l, thing.lo, thing.hi)
+    thing.id
+}
+
+/// Takes an obstacle away. The tiles it touched wait for `patch`. It answers false when the level has no such obstacle.
+pub fn Level.remove(mut l: Level, id: ObstacleId) -> bool {
+    let .Some(i) = l.things.find_index { o => o.id == id } else {
+        note(mut l.trouble, "`remove` was refused: this level has no obstacle ${id.number}. It was taken away before, was refused when it was added, or is of another level")
+        return false
+    }
+    let o = l.things[i]
+    l.things.retain { x => x.id != id }
+    disturb(mut l, o.lo, o.hi)
+    true
+}
+
+/// Has every tile near this rectangle built again.
+priv fn disturb(mut l: Level, lo: math.Vec3, hi: math.Vec3) {
+    let pad = (padding(l.body, l.detail) + 1).to_f32() * l.detail.cell
+    let (x0, z0, x1, z1) = tiles_under(l, lo, hi, pad)
+    for z in z0..z1 { for x in x0..x1 { wait_for(mut l, z * l.across + x) } }
+}
+
+priv fn wait_for(mut l: Level, t: u64) {
+    if l.tiles[t].waits { return }
+    l.tiles[t].waits = true
+    l.waiting.push(t.to_u32())
+}
+
+/// The exact height of the ground under a place of the mesh, where the mesh itself is only close. `None` when the level
+/// has no surface there, as one from a grid.
+pub fn Level.height(l: Level, at: math.Vec3) -> Option<f32> {
+    let up = l.detail.bend + 2.0 * l.detail.rise
+    let down = l.body.step + up
+    let best = l.surface.height(l.soup, at, up, down)
+    for o in l.things {
+        if !o.stand || o.hi.y > at.y + up || o.hi.y < at.y - down || !covers(o, plan(at), 0.0) { continue }
+        if plan(at).clamp(plan(o.lo), plan(o.hi)) != plan(at) { continue }
+        if best is .None || best is .Some(y) && o.hi.y > y { best = .Some(o.hi.y) }
+    }
+    best
+}
+
+/// Where the triangles that look up are, for exact heights.
+priv struct Surface {
+    priv min: math.Vec2 = math.Vec2.ZERO
+    priv size: f32 = 1.0
+    priv across: u64 = 0
+    priv down: u64 = 0
+    priv first: Vec<u32> = []
+    priv who: Vec<u32> = []
+}
+
+priv fn Surface.of(s: Soup) -> Surface {
+    let up: Vec<u32> = []
+    let box = math.Aabb.EMPTY
+    for t in 0..s.areas.len() {
+        let a = s.points[s.triangles[3 * t].to_u64()]
+        let b = s.points[s.triangles[3 * t + 1].to_u64()]
+        let c = s.points[s.triangles[3 * t + 2].to_u64()]
+        // Seen from above, a triangle that looks up runs the other way than a polygon of the mesh.
+        if side(a, b, c) >= 0.0 { continue }
+        up.push(t.to_u32())
+        box = box.expand(a).expand(b).expand(c)
+    }
+    if up.is_empty() { return Surface {} }
+    let wide = box.max.x - box.min.x
+    let deep = box.max.z - box.min.z
+    let size = std.f32.max(std.f32.max((wide * deep / up.len().to_f32()).sqrt() * 1.2, std.f32.max(wide, deep) / 1024.0), 0.001)
+    let f = Surface { min: plan(box.min), size, across: (wide / size).to_u64() + 1, down: (deep / size).to_u64() + 1 }
+    let pairs: Vec<(u32, u32)> = []
+    for t in up {
+        let r = math.Aabb.EMPTY
+        for k in 0..3 { r = r.expand(s.points[s.triangles[3 * t.to_u64() + k].to_u64()]) }
+        let (x0, z0) = f.cell_of(plan(r.min))
+        let (x1, z1) = f.cell_of(plan(r.max))
+        for z in z0..=z1 { for x in x0..=x1 { pairs.push(((z * f.across + x).to_u32(), t)) } }
+    }
+    let count = Vec.filled<u32>(f.across * f.down + 1, 0)
+    for q in pairs { count[q.0.to_u64() + 1] += 1 }
+    for i in 1..count.len() { count[i] += count[i - 1] }
+    f.first = count.clone()
+    f.who = Vec.filled<u32>(pairs.len(), 0)
+    for q in pairs {
+        f.who[count[q.0.to_u64()].to_u64()] = q.1
+        count[q.0.to_u64()] += 1
+    }
+    f
+}
+
+priv fn Surface.cell_of(f: Surface, p: math.Vec2) -> (u64, u64) {
+    (std.num.min(((p.x - f.min.x) / f.size).to_u64(), f.across - 1), std.num.min(((p.y - f.min.y) / f.size).to_u64(), f.down - 1))
+}
+
+/// The highest surface at a place that is at most `up` above it and `down` below it.
+priv fn Surface.height(f: Surface, s: Soup, at: math.Vec3, up: f32, down: f32) -> Option<f32> {
+    if f.across == 0 { return .None }
+    let (x, z) = f.cell_of(plan(at))
+    let c = z * f.across + x
+    let best: Option<f32> = .None
+    for k in f.first[c].to_u64()..f.first[c + 1].to_u64() {
+        let t = f.who[k].to_u64()
+        let a = s.points[s.triangles[3 * t].to_u64()]
+        let b = s.points[s.triangles[3 * t + 1].to_u64()]
+        let d = s.points[s.triangles[3 * t + 2].to_u64()]
+        let whole = side(a, b, d)
+        let v = side(d, a, at) / whole
+        let w = side(a, b, at) / whole
+        if v < -0.0001 || w < -0.0001 || v + w > 1.0001 { continue }
+        let y = (a.y.to_f64() + (b.y - a.y).to_f64() * v + (d.y - a.y).to_f64() * w).to_f32()
+        if y > at.y + up || y < at.y - down { continue }
+        if best is .None || best is .Some(high) && y > high { best = .Some(y) }
+    }
+    best
+}

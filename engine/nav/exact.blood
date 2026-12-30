@@ -1,6 +1,7 @@
 /// The shortest way over even ground, exactly. This is Polyanya: Cui, Harabor and Grastien, "Compromise-free
-/// Pathfinding on a Navigation Mesh" (IJCAI 2017), written from the paper. A search node is a stretch of a
-/// shared edge that is all in sight of one point, the root, where the way last bent.
+/// Pathfinding on a Navigation Mesh" (IJCAI 2017), written from the paper, with links and shut doors added. A
+/// search node is a stretch of a shared edge that is all in sight of one point, the root, where the way last bent
+/// or landed.
 namespace nav
 
 @derive(Copy, Eq)
@@ -15,58 +16,76 @@ priv struct End {
     priv mark: u32
 }
 
+/// A search node: a stretch of a shared edge that is in sight of its root. A landing has no `edge`: the way stands at
+/// its root in the polygon `into`. A whole way has no `into`, and goes straight from its root to the goal.
 @derive(Copy)
 priv struct Cone {
-    /// Where the way last bent: a mesh point, or `NONE` for the start.
-    priv root: u32
-    priv from: Flat
-    /// The length of the way up to the root.
-    priv paid: f64
     /// The ends as someone who walks through has them.
     priv right: End
     priv left: End
+    /// Its place in the table of roots.
+    priv root: u32
     /// The shared edge, and the polygon behind it.
     priv edge: u32
     priv into: u32
-    /// The node this one came from, or `NONE`.
-    priv parent: u32
-    /// For a whole way: where it bends last, `NONE` for not at all. Its `into` is `NONE`.
-    priv bend: u32
+}
+
+/// A place where a way can bend or land. The start is the first root, then come the points of the mesh, and then the
+/// hops.
+@derive(Copy)
+priv struct Root {
+    priv at: Flat = Flat { x: 0.0, z: 0.0 }
+    /// The least cost of a way up to here, and the root before this one on that way.
+    priv paid: f64 = 0.0
+    priv came: u32 = 0
+    /// How often a cheaper way to it was found in this round.
+    priv version: u32 = 0
+    priv round: u32 = 0
 }
 
 /// The memory the exact search works in.
 priv struct Cones {
     priv all: Vec<Cone> = []
     priv open: std.BinaryHeap<Reach> = std.BinaryHeap.new()
-    priv best: Vec<f64> = []
-    priv round: Vec<u32> = []
+    priv roots: Vec<Root> = []
+    /// The nodes that one step found.
+    priv fresh: Vec<Cone> = []
+    priv seen: Vec<Seen> = []
+    priv filled: u64 = 0
     priv now: u32 = 0
-    /// By mesh point: how often a shorter way to it was found.
-    priv version: Vec<u32> = []
-    priv seen: Set<Seen> = Set.new()
+    /// What is multiplied with a straight distance so that no way can be cheaper, links included.
+    priv scale: f64 = 1.0
+    /// Whether some ground is shut. Then a way can bend at any point.
+    priv doors: bool = false
 }
 
-/// What makes two nodes the same. Several equally short ways can reach a point, and each would spread the same nodes
-/// from it. That multiplies at every bend.
-@derive(Copy, Eq, Hash)
+/// What makes two turns the same. Several equally short ways can reach a point, and each would spread the same nodes
+/// from it. That multiplies at every bend. Entries of older rounds count as empty.
+@derive(Copy)
 priv struct Seen {
-    priv root: u32
-    priv version: u32
-    priv edge: u32
-    priv into: u32
-    priv right: u32
-    priv left: u32
+    priv round: u32 = 0
+    priv root: u32 = 0
+    priv version: u32 = 0
+    /// A place in the mesh's list of corners, which names an edge and the polygon it is crossed from.
+    priv side: u32 = 0
+    priv right: u32 = 0
+    priv left: u32 = 0
 }
 
 /// Below this, a turn is straight. Places come from 32-bit numbers, so it is far below what they can tell apart.
 priv const STRAIGHT_ON: f64 = 0.000000001
+priv const WHOLE: u32 = 268_435_456
 
+@inline
 priv fn flat(p: math.Vec3) -> Flat { Flat { x: p.x.to_f64(), z: p.z.to_f64() } }
+@inline
 priv fn flat_gap(a: Flat, b: Flat) -> f64 { ((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)).sqrt() }
 /// Positive when `c` is on the left of the way from `a` to `b`.
+@inline
 priv fn flat_side(a: Flat, b: Flat, c: Flat) -> f64 { (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x) }
 
 /// The least a way from `root` through the stretch to `to` can be, when `to` lies beyond it.
+@inline
 priv fn through(root: Flat, right: Flat, left: Flat, to: Flat) -> f64 {
     if flat_side(root, right, to) < 0.0 { return flat_gap(root, right) + flat_gap(right, to) }
     if flat_side(root, left, to) > 0.0 { return flat_gap(root, left) + flat_gap(left, to) }
@@ -74,6 +93,7 @@ priv fn through(root: Flat, right: Flat, left: Flat, to: Flat) -> f64 {
 }
 
 /// `to` on the far side of the line through the stretch, mirrored when it is on the root's side.
+@inline
 priv fn beyond_line(right: Flat, left: Flat, to: Flat) -> Flat {
     // Whoever walks through has the far side on the right of the way from left to right.
     let s = flat_side(right, left, to)
@@ -84,118 +104,298 @@ priv fn beyond_line(right: Flat, left: Flat, to: Flat) -> Flat {
     Flat { x: to.x + 2.0 * s * dz / long, z: to.z - 2.0 * s * dx / long }
 }
 
-priv fn add_cone(mut c: Cones, cone: Cone, to: Flat) {
-    // A stretch without width sees nothing that its neighbours do not see.
-    if cone.right.mark == cone.left.mark { return }
-    let version: u32 = 0
-    if cone.root != NONE {
-        let r = cone.root.to_u64()
-        if c.round[r] != c.now {
-            c.round[r] = c.now
-            c.best[r] = cone.paid
-            c.version[r] = 0
-        } else if cone.paid > c.best[r] + STRAIGHT_ON { return } else if cone.paid < c.best[r] - STRAIGHT_ON {
-            c.best[r] = cone.paid
-            c.version[r] += 1
-        }
-        version = c.version[r]
+/// Notes that a root can be reached for `paid` from the root `came`. It answers false when a cheaper way to it is known.
+@inline
+priv fn is_best(mut c: Cones, root: u64, at: Flat, paid: f64, came: u32) -> bool {
+    let r = c.roots[root]
+    if r.round != c.now {
+        c.roots[root] = Root { at, paid, came, version: 0, round: c.now }
+        return true
     }
-    if !c.seen.insert(Seen { root: cone.root, version, edge: cone.edge, into: cone.into, right: cone.right.mark, left: cone.left.mark }) { return }
-    let rest = through(cone.from, cone.right.at, cone.left.at, beyond_line(cone.right.at, cone.left.at, to))
-    c.open.push(Reach { rank: cone.paid + rest, node: c.all.len().to_u32() })
+    if paid > r.paid + STRAIGHT_ON { return false }
+    if paid < r.paid - STRAIGHT_ON { c.roots[root] = Root { at, paid, came, version: r.version + 1, round: c.now } }
+    true
+}
+
+/// Queues a node.
+@inline
+priv fn queue(mut c: Cones, cone: Cone, to: Flat) {
+    let r = c.roots[cone.root.to_u64()]
+    let rest = through(r.at, cone.right.at, cone.left.at, beyond_line(cone.right.at, cone.left.at, to))
+    c.open.push(Reach { rank: r.paid + rest * c.scale, node: c.all.len().to_u32() })
     c.all.push(cone)
 }
 
-/// The shortest way in plan between two places, when all ground costs the same. It takes no links, and
-/// `cost` is its length in plan.
-pub fn MeshSearch.shortest(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot) -> Option<Route> {
-    s.visited = 0
-    let start = flat(from.pos)
-    let goal = flat(to.pos)
-    if from.poly == to.poly { return .Some(Route { points: [from.pos, to.pos], cost: flat_gap(start, goal).to_f32() }) }
-    if m.part[from.poly.to_u64()] != m.part[to.poly.to_u64()] { return .None }
-    if s.cones.round.len() != m.points.len() || s.cones.now == NONE {
-        s.cones.best = Vec.filled<f64>(m.points.len(), 0.0)
-        s.cones.round = Vec.filled<u32>(m.points.len(), 0)
-        s.cones.version = Vec.filled<u32>(m.points.len(), 0)
-        s.cones.now = 0
+@overflow(wrap)
+priv fn is_new(mut c: Cones, x: Seen) -> bool {
+    if c.filled * 2 >= c.seen.len() { grow_seen(mut c) }
+    let mask = c.seen.len() - 1
+    let i = seen_hash(x) & mask
+    while c.seen[i].round == x.round {
+        let y = c.seen[i]
+        if y.root == x.root && y.side == x.side && y.right == x.right && y.left == x.left && y.version == x.version { return false }
+        i = (i + 1) & mask
     }
-    s.cones.now += 1
-    s.cones.all.clear()
-    s.cones.open.clear()
-    s.cones.seen.clear()
-    let p = from.poly.to_u64()
-    for i in m.first[p].to_u64()..m.first[p + 1].to_u64() {
-        if m.portal[i] == NONE { continue }
-        let a = m.corner[i]
-        let b = m.corner[after(m, p, i)]
-        // Walking out has the start of the polygon's own edge on the right.
-        let right = End { at: flat(m.points[a.to_u64()]), corner: a, mark: 0 }
-        let left = End { at: flat(m.points[b.to_u64()]), corner: b, mark: WHOLE }
-        let into = across(m.portals[m.portal[i].to_u64()], from.poly)
-        add_cone(mut s.cones, Cone { root: NONE, from: start, paid: 0.0, right, left, edge: m.portal[i], into, parent: NONE, bend: NONE }, goal)
-    }
-    while s.cones.open.pop() is .Some(top) {
-        let c = s.cones.all[top.node.to_u64()]
-        s.visited += 1
-        if c.into == NONE { return .Some(bends(s.cones, m, c, from, to, top.rank)) }
-        if c.root != NONE && s.cones.best[c.root.to_u64()] < c.paid - STRAIGHT_ON { continue }
-        if c.into == to.poly { arrive_at(mut s.cones, c, top.node, goal) } else { spread(mut s.cones, m, c, top.node, goal) }
-    }
-    .None
+    c.seen[i] = x
+    c.filled += 1
+    true
 }
 
-/// Adds the whole way for a stretch that opens on the goal's polygon.
-priv fn arrive_at(mut s: Cones, c: Cone, at: u32, goal: Flat) {
-    let bend = if flat_side(c.from, c.right.at, goal) < -STRAIGHT_ON { c.right.corner } else if flat_side(c.from, c.left.at, goal) > STRAIGHT_ON { c.left.corner } else { c.root }
-    // Past an end that is no corner, a wider stretch next to this one holds the shorter way.
-    if bend == NONE && c.root != NONE { return }
-    s.open.push(Reach { rank: c.paid + through(c.from, c.right.at, c.left.at, goal), node: s.all.len().to_u32() })
-    s.all.push(Cone { into: NONE, parent: at, bend, ..c })
+@overflow(wrap)
+@inline
+priv fn seen_hash(x: Seen) -> u64 {
+    let h = (x.root.to_u64() | (x.side.to_u64() << 32)) * 0x9e37_79b9_7f4a_7c15
+    let k = (h ^ (h >> 32) ^ (x.right.to_u64() | (x.left.to_u64() << 32))) * 0xbf58_476d_1ce4_e5b9
+    k ^ (k >> 29)
+}
+
+@cold
+priv fn grow_seen(mut c: Cones) {
+    let old = std.mem.replace(mut c.seen, Vec.filled<Seen>(std.num.max(c.seen.len() * 2, 256), Seen {}))
+    let mask = c.seen.len() - 1
+    for x in old {
+        if x.round != c.now { continue }
+        let i = seen_hash(x) & mask
+        while c.seen[i].round == c.now { i = (i + 1) & mask }
+        c.seen[i] = x
+    }
+}
+
+/// Makes the memory ready for a search with roots up to `roots`.
+priv fn begin_cones(mut c: Cones, roots: u64) {
+    if c.now == NONE {
+        c.roots = []
+        c.seen = []
+        c.now = 0
+    }
+    while c.roots.len() < roots { c.roots.push(Root {}) }
+    c.now += 1
+    c.filled = 0
+    c.all.clear()
+    c.open.clear()
+}
+
+/// Whether a character may walk on this polygon.
+@inline
+priv fn is_open(t: Terrain, m: Mesh, poly: u32) -> bool { area_cost(t, m.polys[poly.to_u64()].area) > 0.0 }
+
+/// Puts the start into the exact search.
+priv fn start_exact(mut c: Cones, m: Mesh, from: Spot, to: Spot, terrain: Terrain) {
+    begin_cones(mut c, 1 + m.points.len() + m.hops.len())
+    let least: f64 = 1.0
+    for x in terrain.links { if x > 0.0 { least = std.f64.min(least, x.to_f64()) } }
+    c.scale = if m.hops.is_empty() { 1.0 } else { std.f64.min(m.least_hop * least, 1.0) }
+    c.doors = false
+    for x in terrain.cost { if x <= 0.0 { c.doors = true } }
+    let _ = is_best(mut c, 0, flat(from.pos), 0.0, NONE)
+    land(mut c, 0, from.poly, flat(to.pos))
+}
+
+/// Queues a node that stands at a root inside a polygon.
+priv fn land(mut c: Cones, root: u32, poly: u32, goal: Flat) {
+    let r = c.roots[root.to_u64()]
+    let end = End { at: r.at, corner: NONE, mark: 0 }
+    c.open.push(Reach { rank: r.paid + flat_gap(r.at, goal) * c.scale, node: c.all.len().to_u32() })
+    c.all.push(Cone { right: end, left: end, root, edge: NONE, into: poly })
+}
+
+/// Goes on with the exact search for at most `nodes` nodes. It answers the last root of the shortest way once
+/// there is one, and `NONE` when there is none. `left` counts what is left of `nodes`, and with 0 left the search is
+/// not over.
+priv fn go_on_exact(mut c: Cones, m: Mesh, to: Spot, terrain: Terrain, mut left: u64, mut visited: u64) -> u32 {
+    let goal = flat(to.pos)
+    while left > 0 {
+        let .Some(top) = c.open.pop() else { return NONE }
+        let cone = c.all[top.node.to_u64()]
+        // The rank holds what was paid when it was queued. When its root got cheaper since, it is of no use.
+        while left > 0 {
+            left -= 1
+            visited += 1
+            if cone.into == NONE { return cone.root }
+            c.fresh.clear()
+            if cone.edge == NONE { spread_from_place(mut c, m, cone, to, goal, terrain) } else {
+                if cone.into == to.poly { arrive_at(mut c, cone, goal) } else { spread(mut c, m, cone, to.poly, terrain) }
+                let h = m.polys[cone.into.to_u64()].hop
+                while h != NONE {
+                    take_hop(mut c, m, cone, h, goal, terrain)
+                    h = m.hops[h.to_u64()].next
+                }
+            }
+            if c.fresh.len() == 1 && left > 0 {
+                // With one way on there is nothing to choose, so it does not go through the queue.
+                cone = c.fresh[0]
+                continue
+            }
+            for k in 0..c.fresh.len() { queue(mut c, c.fresh[k], goal) }
+            break
+        }
+    }
+    NONE
+}
+
+/// Where a way through a stretch to a place behind it bends: `NONE` for at no corner, and `None` when a wider stretch
+/// next to this one holds the shorter way.
+priv fn bend_before(from: Flat, c: Cone, to: Flat) -> Option<End> {
+    if flat_side(from, c.right.at, to) < -STRAIGHT_ON { return if c.right.corner == NONE { .None } else { .Some(c.right) } }
+    if flat_side(from, c.left.at, to) > STRAIGHT_ON { return if c.left.corner == NONE { .None } else { .Some(c.left) } }
+    .Some(End { at: from, corner: NONE, mark: 0 })
+}
+
+/// The root of a way through a stretch to a place behind it: the corner it bends at, or the root of the stretch.
+priv fn root_before(mut c: Cones, cone: Cone, to: Flat) -> Option<u32> {
+    let r = c.roots[cone.root.to_u64()]
+    let .Some(bend) = bend_before(r.at, cone, to) else { return .None }
+    if bend.corner == NONE { return .Some(cone.root) }
+    if is_best(mut c, bend.corner.to_u64() + 1, bend.at, r.paid + flat_gap(r.at, bend.at), cone.root) { .Some(bend.corner + 1) } else { .None }
+}
+
+/// Queues the whole way for a root that sees the goal.
+priv fn finish_from(mut c: Cones, root: u32, goal: Flat) {
+    let r = c.roots[root.to_u64()]
+    let end = End { at: goal, corner: NONE, mark: 0 }
+    c.open.push(Reach { rank: r.paid + flat_gap(r.at, goal), node: c.all.len().to_u32() })
+    c.all.push(Cone { right: end, left: end, root, edge: NONE, into: NONE })
+}
+
+/// Queues the whole way for a stretch that opens on the goal's polygon.
+priv fn arrive_at(mut c: Cones, cone: Cone, goal: Flat) { if root_before(mut c, cone, goal) is .Some(root) { finish_from(mut c, root, goal) } }
+
+/// Goes from a stretch to the start of a link in the polygon behind it, and over the link.
+priv fn take_hop(mut c: Cones, m: Mesh, cone: Cone, h: u32, goal: Flat, terrain: Terrain) {
+    let .Some(root) = root_before(mut c, cone, flat(m.hops[h.to_u64()].from.pos)) else { return }
+    hop_from(mut c, m, root, h, goal, terrain)
+}
+
+/// Goes from a root to the start of a link that it sees, and over the link.
+priv fn hop_from(mut c: Cones, m: Mesh, root: u32, h: u32, goal: Flat, terrain: Terrain) {
+    let hop = m.hops[h.to_u64()]
+    let factor = link_cost(terrain, hop.kind)
+    if factor <= 0.0 || !is_open(terrain, m, hop.to.poly) { return }
+    let r = c.roots[root.to_u64()]
+    let paid = r.paid + flat_gap(r.at, flat(hop.from.pos)) + hop.cost * factor
+    let own = 1 + m.points.len() + h.to_u64()
+    if c.roots[own].round == c.now && c.roots[own].paid <= paid + STRAIGHT_ON { return }
+    if is_best(mut c, own, flat(hop.to.pos), paid, root) { land(mut c, own.to_u32(), hop.to.poly, goal) }
+}
+
+/// Goes from a place inside a polygon to everything in sight there.
+priv fn spread_from_place(mut c: Cones, m: Mesh, cone: Cone, to: Spot, goal: Flat, terrain: Terrain) {
+    let p = cone.into.to_u64()
+    if cone.into == to.poly { finish_from(mut c, cone.root, goal) }
+    for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+        if m.sides[i].portal == NONE || leads_nowhere(m, m.sides[i].beyond, to.poly) || !is_open(terrain, m, m.sides[i].beyond) { continue }
+        // Walking out has the start of the polygon's own edge on the right.
+        turn_into(mut c, m, cone.root, i, corner_end(m, i, 0), corner_end(m, after(m, p, i), WHOLE))
+    }
+    let h = m.polys[p].hop
+    while h != NONE {
+        hop_from(mut c, m, cone.root, h, goal, terrain)
+        h = m.hops[h.to_u64()].next
+    }
+}
+
+/// Whether a polygon that was entered has no way on, and neither the goal nor a link in it.
+@inline
+priv fn leads_nowhere(m: Mesh, poly: u32, goal: u32) -> bool {
+    let p = m.polys[poly.to_u64()]
+    p.exits < 2 && p.hop == NONE && poly != goal
+}
+
+/// Adds the first stretch after a bend or a landing, unless the same one was there before.
+priv fn turn_into(mut c: Cones, m: Mesh, root: u32, side: u64, right: End, left: End) {
+    if right.mark == left.mark { return }
+    let version = c.roots[root.to_u64()].version
+    if is_new(mut c, Seen { round: c.now, root, version, side: side.to_u32(), right: right.mark, left: left.mark }) {
+        c.fresh.push(Cone { right, left, root, edge: m.sides[side].portal, into: m.sides[side].beyond })
+    }
+}
+
+/// Whether a place on the line through a stretch lies outside of it.
+@inline
+priv fn is_beside(at: Flat, right: Flat, left: Flat) -> bool { (right.x - at.x) * (left.x - at.x) + (right.z - at.z) * (left.z - at.z) > STRAIGHT_ON }
+
+/// Goes on from a stretch that its root sees edge-on. Nothing behind it is in view. The way can only follow the line to
+/// the near end of the stretch, and look again from there.
+priv fn go_past(mut c: Cones, m: Mesh, cone: Cone, r: Root, side: u64) {
+    let near = if flat_gap(r.at, cone.right.at) < flat_gap(r.at, cone.left.at) { cone.right } else { cone.left }
+    if near.corner == NONE || !(c.doors || m.walls_at[near.corner.to_u64()] > 0) { return }
+    if !is_best(mut c, near.corner.to_u64() + 1, near.at, r.paid + flat_gap(r.at, near.at), cone.root) { return }
+    let root = near.corner + 1
+    let version = c.roots[root.to_u64()].version
+    if is_new(mut c, Seen { round: c.now, root, version, side: side.to_u32(), right: cone.right.mark, left: cone.left.mark }) { c.fresh.push(Cone { root, ..cone }) }
 }
 
 /// Pushes a stretch through its polygon to the edges behind it.
-priv fn spread(mut s: Cones, m: Mesh, c: Cone, at: u32, goal: Flat) {
-    let p = c.into.to_u64()
-    let lo = m.first[p].to_u64()
-    let n = m.first[p + 1].to_u64() - lo
+priv fn spread(mut c: Cones, m: Mesh, cone: Cone, goal: u32, terrain: Terrain) {
+    let p = cone.into.to_u64()
+    let r = c.roots[cone.root.to_u64()]
+    let lo = m.polys[p].first.to_u64()
+    let n = m.polys[p].last.to_u64() - lo
     let entry = lo
-    while m.portal[entry] != c.edge { entry += 1 }
-    let right_turn = c.right.corner != NONE && m.rim[c.right.corner.to_u64()]
-    let left_turn = c.left.corner != NONE && m.rim[c.left.corner.to_u64()]
+    while m.sides[entry].portal != cone.edge { entry += 1 }
+    if flat_side(r.at, cone.right.at, cone.left.at).abs() <= STRAIGHT_ON && is_beside(r.at, cone.right.at, cone.left.at) {
+        go_past(mut c, m, cone, r, entry)
+        return
+    }
+    let right_turn = cone.right.corner != NONE && (c.doors || m.walls_at[cone.right.corner.to_u64()] > 0)
+    let left_turn = cone.left.corner != NONE && (c.doors || m.walls_at[cone.left.corner.to_u64()] > 0)
+    // 0 for not asked yet, 1 for a bend that is worth it, 2 for one that is not.
+    let right_worth: u32 = 0
+    let left_worth: u32 = 0
     // The polygon's edges after the way in run from the right to the left.
-    for k in 1..n {
-        let i = lo + (entry - lo + k) % n
-        if m.portal[i] == NONE { continue }
-        let next = across(m.portals[m.portal[i].to_u64()], c.into)
-        let u = corner_end(m, i, 0)
-        let w = corner_end(m, after(m, p, i), WHOLE)
-        let ru = flat_side(c.from, c.right.at, u.at)
-        let rw = flat_side(c.from, c.right.at, w.at)
-        let lu = flat_side(c.from, c.left.at, u.at)
-        let lw = flat_side(c.from, c.left.at, w.at)
+    let i = after(m, p, entry)
+    let u = corner_end(m, i, 0)
+    let ru = flat_side(r.at, cone.right.at, u.at)
+    let lu = flat_side(r.at, cone.left.at, u.at)
+    for _ in 1..n {
+        let own = i
+        i = after(m, p, i)
+        let w = corner_end(m, i, WHOLE)
+        let rw = flat_side(r.at, cone.right.at, w.at)
+        let lw = flat_side(r.at, cone.left.at, w.at)
+        let (from, right_from, left_from) = (u, ru, lu)
+        u = End { mark: 0, ..w }
+        ru = rw
+        lu = lw
+        if m.sides[own].portal == NONE { continue }
         // Along the edge: first what is right of the view, then the view, then what is left of it. An edge that
         // starts on the border of the view and turns away from it is out of view.
-        let view_from = if rw < -STRAIGHT_ON || (rw <= STRAIGHT_ON && ru < -STRAIGHT_ON) { 1.0 } else if ru >= -STRAIGHT_ON { 0.0 } else { ru / (ru - rw) }
-        let view_to = if lu > STRAIGHT_ON || (lu >= -STRAIGHT_ON && lw > STRAIGHT_ON) { 0.0 } else if lw <= STRAIGHT_ON { 1.0 } else { lu / (lu - lw) }
-        let base = Cone { edge: m.portal[i], into: next, parent: at, bend: NONE, ..c }
-        if view_from > 0.0 && right_turn {
-            let paid = c.paid + flat_gap(c.from, c.right.at)
-            add_cone(mut s, Cone { root: c.right.corner, from: c.right.at, paid, right: u, left: along(u, w, view_from), ..base }, goal)
+        let view_from = if rw < -STRAIGHT_ON || (rw <= STRAIGHT_ON && right_from < -STRAIGHT_ON) { 1.0 } else if right_from >= -STRAIGHT_ON { 0.0 } else { right_from / (right_from - rw) }
+        let view_to = if left_from > STRAIGHT_ON || (left_from >= -STRAIGHT_ON && lw > STRAIGHT_ON) { 0.0 } else if lw <= STRAIGHT_ON { 1.0 } else { left_from / (left_from - lw) }
+        let goes_right = view_from > 0.0 && right_turn
+        let goes_left = view_to < 1.0 && left_turn
+        if !goes_right && !goes_left && view_to <= view_from { continue }
+        let next = m.sides[own].beyond
+        if c.doors && !is_open(terrain, m, next) { continue }
+        if leads_nowhere(m, next, goal) { continue }
+        if goes_right {
+            if right_worth == 0 { right_worth = if is_best(mut c, cone.right.corner.to_u64() + 1, cone.right.at, r.paid + flat_gap(r.at, cone.right.at), cone.root) { 1 } else { 2 } }
+            if right_worth == 1 { turn_into(mut c, m, cone.right.corner + 1, own, from, along(from, w, view_from)) }
         }
-        if view_to > view_from { add_cone(mut s, Cone { right: along(u, w, view_from), left: along(u, w, view_to), ..base }, goal) }
-        if view_to < 1.0 && left_turn {
-            let paid = c.paid + flat_gap(c.from, c.left.at)
-            add_cone(mut s, Cone { root: c.left.corner, from: c.left.at, paid, right: along(u, w, view_to), left: w, ..base }, goal)
+        if view_to > view_from {
+            let right = along(from, w, view_from)
+            let left = along(from, w, view_to)
+            // A stretch without width sees nothing that its neighbours do not see.
+            // Around a root that is a corner of the polygon the way could go in circles, so that is checked like a turn.
+            if right.at == r.at || left.at == r.at { turn_into(mut c, m, cone.root, own, right, left) } else if right.mark != left.mark {
+                c.fresh.push(Cone { right, left, root: cone.root, edge: m.sides[own].portal, into: next })
+            }
+        }
+        if goes_left {
+            if left_worth == 0 { left_worth = if is_best(mut c, cone.left.corner.to_u64() + 1, cone.left.at, r.paid + flat_gap(r.at, cone.left.at), cone.root) { 1 } else { 2 } }
+            if left_worth == 1 { turn_into(mut c, m, cone.left.corner + 1, own, along(from, w, view_to), w) }
         }
     }
 }
 
-priv const WHOLE: u32 = 268_435_456
-
-priv fn corner_end(m: Mesh, i: u64, mark: u32) -> End { End { at: flat(m.points[m.corner[i].to_u64()]), corner: m.corner[i], mark } }
+@inline
+priv fn corner_end(m: Mesh, i: u64, mark: u32) -> End {
+    let s = m.sides[i]
+    End { at: flat(s.at), corner: s.point, mark }
+}
 
 /// The point at share `t` of an edge.
+@inline
 priv fn along(u: End, w: End, t: f64) -> End {
     let mark = std.f64.round(t * WHOLE.to_f64()).to_u32()
     if mark == 0 { return u }
@@ -203,18 +403,28 @@ priv fn along(u: End, w: End, t: f64) -> End {
     End { mark, at: Flat { x: u.at.x + (w.at.x - u.at.x) * t, z: u.at.z + (w.at.z - u.at.z) * t }, corner: NONE }
 }
 
-/// The corners of a whole way, from its chain of nodes.
-priv fn bends(s: Cones, m: Mesh, last: Cone, from: Spot, to: Spot, length: f64) -> Route {
+/// The corners of a whole way, from its last root back to the start.
+priv fn bends(c: Cones, m: Mesh, last: u32, from: Spot, to: Spot) -> Route {
     let back: Vec<u32> = []
-    if last.bend != NONE { back.push(last.bend) }
-    let c = last
-    while true {
-        if c.root != NONE && (back.is_empty() || back[back.len() - 1] != c.root) { back.push(c.root) }
-        if c.parent == NONE { break }
-        c = s.all[c.parent.to_u64()]
+    let root = last
+    while root != 0 {
+        back.push(root)
+        root = c.roots[root.to_u64()].came
     }
-    let out = Route { points: [from.pos], cost: length.to_f32() }
-    for k in 0..back.len() { push_corner(mut out.points, m.points[back[back.len() - 1 - k].to_u64()]) }
+    let r = c.roots[last.to_u64()]
+    let out = Route { points: [from.pos], cost: (r.paid + flat_gap(r.at, flat(to.pos))).to_f32() }
+    let points = m.points.len()
+    for k in 0..back.len() {
+        let at = back[back.len() - 1 - k].to_u64() - 1
+        if at < points {
+            push_corner(mut out.points, m.points[at])
+            continue
+        }
+        let hop = m.hops[at - points]
+        push_corner(mut out.points, hop.from.pos)
+        out.jumps.push((out.points.len() - 1).to_u32())
+        out.points.push(hop.to.pos)
+    }
     push_corner(mut out.points, to.pos)
     out
 }

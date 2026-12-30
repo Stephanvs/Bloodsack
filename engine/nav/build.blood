@@ -12,23 +12,24 @@ priv struct Knot {
     priv beyond: u32
 }
 
-/// Builds a mesh for characters with this body: `soup.build(nav.Body { radius: 0.5 }, cell: 0.25)`. The
-/// mesh covers only ground where the whole body fits.
-pub fn Soup.build(s: Soup, body: Body, detail: Detail = Detail {}) -> Mesh { mesh_floors(voxelize(s, body, detail), detail, (body.step / detail.rise).to_i64()) }
+/// Marks an edge that lies on the border of a tile, with walkable ground behind it.
+priv const SEAM: u32 = 4_294_967_295
+/// Marks an edge between two polygons of one tile.
+priv const INNER: u32 = 4_294_967_294
 
-/// The mesh over the floors. Corners at the same place are one point when their heights differ by at most
-/// `step` voxels.
-priv fn mesh_floors(f: Floors, detail: Detail, step: i64) -> Mesh {
-    let zone = regions(f, std.num.max(detail.chunk, 1).to_u64())
-    let points: Vec<math.Vec3> = []
-    let heights: Vec<i64> = []
-    let known: Map<(i64, i64), Vec<u32>> = Map.new()
-    let polygons: Vec<Vec<u32>> = []
-    let areas: Vec<u32> = []
-    let walls: Vec<(u32, u32)> = []
+/// A convex polygon of one tile, before its edges get the corners of the tiles beside it.
+priv struct Slice {
+    priv ring: Vec<Knot>
+    priv area: u32
+}
+
+/// The polygons of the ground inside `win`. The floors must reach one voxel further where the level goes on.
+priv fn tile_polygons(f: Floors, win: Window, detail: Detail) -> Vec<Slice> {
+    let zone = smooth_regions(f, win, detail)
+    let out: Vec<Slice> = []
     let done: Set<u32> = Set.new()
     for i in 0..f.y.len() {
-        if zone[i] == 0 || done.contains(zone[i]) { continue }
+        if zone[i] == 0 || zone[i] == SEAM || done.contains(zone[i]) { continue }
         let .Some(side) = edge_side(f, zone, i) else { continue }
         let _ = done.insert(zone[i])
         let raw = outline(f, zone, i, side)
@@ -40,27 +41,18 @@ priv fn mesh_floors(f: Floors, detail: Detail, step: i64) -> Mesh {
             triangles = triangulate(ring)
         }
         let .Some(pieces) = triangles else { continue }
-        let ids: Vec<u32> = []
-        for k in ring {
-            let here = known.get((k.x, k.z)) ?? []
-            let id = NONE
-            for h in here { if (heights[h.to_u64()] - k.y).abs() <= step { id = h } }
-            if id == NONE {
-                id = points.len().to_u32()
-                points.push(f.min.add(math.Vec3.new(k.x.to_f32() * detail.cell, k.y.to_f32() * detail.rise, k.z.to_f32() * detail.cell)))
-                heights.push(k.y)
-                here.push(id)
-                known.insert((k.x, k.z), move here)
-            }
-            ids.push(id)
-        }
-        for k in 0..ring.len() { if ring[k].beyond == 0 { walls.push((ids[k], ids[(k + 1) % ids.len()])) } }
+        let n = ring.len()
         for p in merge(ring, pieces) {
-            polygons.push([ids[c.to_u64()] for c in p])
-            areas.push(f.area[i])
+            let own: Vec<Knot> = []
+            for k in 0..p.len() {
+                let at = p[k].to_u64()
+                let next = p[(k + 1) % p.len()].to_u64()
+                own.push(Knot { beyond: if next == (at + 1) % n { ring[at].beyond } else { INNER }, ..ring[at] })
+            }
+            out.push(Slice { ring: own, area: f.area[i] })
         }
     }
-    join_polygons(points, polygons, areas, walls)
+    out
 }
 
 /// The floor behind one side, when it belongs to the walkable part.
@@ -78,21 +70,82 @@ priv struct Run {
     priv id: u32 = 0
 }
 
-/// Numbers the floors from 1 so that a region has one run of voxels per row. Such a region has no
-/// holes, so it has one outline. Regions end at chunk borders, which keeps polygons compact.
-priv fn regions(f: Floors, chunk: u64) -> Vec<u32> {
+/// Regions whose ground is so even that a flat polygon stays close to it. Uneven ones are cut into smaller squares, again
+/// and again, down to four voxels.
+priv fn smooth_regions(f: Floors, win: Window, detail: Detail) -> Vec<u32> {
+    let square = Vec.filled<u32>(f.y.len(), std.u32.MAX)
+    let zone = regions(f, win, square)
+    let limit = detail.bend.to_f64() / detail.rise.to_f64() + 0.5
+    for size in [16u32, 8, 4] {
+        let rough = uneven_regions(f, zone, limit)
+        let any = false
+        for i in 0..f.y.len() {
+            if zone[i] == 0 || zone[i] == SEAM || !rough[zone[i].to_u64()] { continue }
+            square[i] = size
+            any = true
+        }
+        if !any { return zone }
+        zone = regions(f, win, square)
+    }
+    zone
+}
+
+/// Which regions have a floor further than `limit` voxels above or below the plane that fits them best.
+priv fn uneven_regions(f: Floors, zone: Vec<u32>, limit: f64) -> Vec<bool> {
+    let count: u64 = 1
+    for z in zone { if z != SEAM { count = std.num.max(count, z.to_u64() + 1) } }
+    // By region: the number of floors, and the sums of x, z, y, xx, xz, zz, xy and zy.
+    let sums: Vec<[f64; 9]> = Vec.filled<[f64; 9]>(count, [0.0; 9])
+    for i in 0..zone.len() {
+        if zone[i] == 0 || zone[i] == SEAM { continue }
+        let x = (f.column[i].to_u64() % f.width).to_f64()
+        let z = (f.column[i].to_u64() / f.width).to_f64()
+        let y = f.y[i].to_f64()
+        let r = zone[i].to_u64()
+        for (k, v) in [(0u64, 1.0f64), (1, x), (2, z), (3, y), (4, x * x), (5, x * z), (6, z * z), (7, x * y), (8, z * y)] { sums[r][k] += v }
+    }
+    let planes: Vec<(f64, f64, f64)> = []
+    for s in sums {
+        let n = std.f64.max(s[0], 1.0)
+        let (mx, mz, my) = (s[1] / n, s[2] / n, s[3] / n)
+        let (xx, xz, zz) = (s[4] / n - mx * mx, s[5] / n - mx * mz, s[6] / n - mz * mz)
+        let (xy, zy) = (s[7] / n - mx * my, s[8] / n - mz * my)
+        let whole = xx * zz - xz * xz
+        let a = if whole > 0.000001 { (xy * zz - zy * xz) / whole } else if xx > 0.000001 { xy / xx } else { 0.0 }
+        let b = if whole > 0.000001 { (zy * xx - xy * xz) / whole } else if xx <= 0.000001 && zz > 0.000001 { zy / zz } else { 0.0 }
+        planes.push((a, b, my - a * mx - b * mz))
+    }
+    let out = Vec.filled<bool>(count, false)
+    for i in 0..zone.len() {
+        if zone[i] == 0 || zone[i] == SEAM { continue }
+        let (a, b, c) = planes[zone[i].to_u64()]
+        let want = a * (f.column[i].to_u64() % f.width).to_f64() + b * (f.column[i].to_u64() / f.width).to_f64() + c
+        if (f.y[i].to_f64() - want).abs() > limit { out[zone[i].to_u64()] = true }
+    }
+    out
+}
+
+/// Numbers the floors of the window from 1 so that a region has one run of voxels per row. Such a region has no
+/// holes, so it has one outline. Walkable floors around the window are `SEAM`. By floor, `square` is the size of the
+/// squares whose borders its region ends at.
+priv fn regions(f: Floors, win: Window, square: Vec<u32>) -> Vec<u32> {
     let out = Vec.filled<u32>(f.y.len(), 0)
     let run_of = Vec.filled<u32>(f.y.len(), 0)
     let touched: Vec<u32> = [0]
-    for z in 0..f.depth {
+    for i in 0..f.y.len() {
+        let x = f.column[i].to_u64() % f.width + f.x0
+        let z = f.column[i].to_u64() / f.width + f.z0
+        if f.keep[i] && (x < win.x0 || x >= win.x1 || z < win.z0 || z >= win.z1) { out[i] = SEAM }
+    }
+    for z in win.z0 - f.z0..win.z1 - f.z0 {
         let runs: Vec<Run> = []
-        let lo = f.first[z * f.width].to_u64()
-        let hi = f.first[(z + 1) * f.width].to_u64()
+        let lo = f.first[z * f.width + win.x0 - f.x0].to_u64()
+        let hi = f.first[z * f.width + win.x1 - f.x0].to_u64()
         for i in lo..hi {
             if !f.keep[i] { continue }
-            let x = f.column[i].to_u64() % f.width
             let joined = false
-            if x % chunk != 0 && walk_to(f, i, 2) is .Some(j) && f.area[j] == f.area[i] {
+            let x = (f.column[i].to_u64() % f.width + f.x0 - win.x0).to_u32()
+            if walk_to(f, i, 2) is .Some(j) && out[j] != SEAM && f.area[j] == f.area[i] && square[j] == square[i] && x % square[i] != 0 {
                 run_of[i] = run_of[j]
                 joined = true
             }
@@ -100,7 +153,8 @@ priv fn regions(f: Floors, chunk: u64) -> Vec<u32> {
                 run_of[i] = runs.len().to_u32()
                 runs.push(Run {})
             }
-            if z % chunk != 0 && walk_to(f, i, 3) is .Some(j) && f.area[j] == f.area[i] {
+            let row = (z + f.z0 - win.z0).to_u32()
+            if walk_to(f, i, 3) is .Some(j) && out[j] != SEAM && f.area[j] == f.area[i] && square[j] == square[i] && row % square[i] != 0 {
                 let r = run_of[i].to_u64()
                 if runs[r].touches > 0 && runs[r].above != out[j] { runs[r].mixed = true }
                 runs[r].above = out[j]
@@ -133,8 +187,8 @@ priv fn outline(f: Floors, zone: Vec<u32>, start: u64, start_side: u64) -> Vec<K
     let i = start
     let side = start_side
     while true {
-        let x = (f.column[i].to_u64() % f.width).to_i64()
-        let z = (f.column[i].to_u64() / f.width).to_i64()
+        let x = (f.column[i].to_u64() % f.width + f.x0).to_i64()
+        let z = (f.column[i].to_u64() / f.width + f.z0).to_i64()
         out.push(Knot {
             x: x + (if side < 2 { 1 } else { 0 })
             z: z + (if side == 1 || side == 2 { 1 } else { 0 })

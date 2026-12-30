@@ -1,6 +1,7 @@
-/// The way over a mesh. Where ground costs differ or links exist, the search runs over a few points of each
-/// shared edge, and the funnel algorithm then pulls the way tight. The funnel follows Lee and Preparata (1984) in the
-/// form Mikko Mononen published as the simple stupid funnel algorithm (2010).
+/// Finding a way over a mesh, all at once or a little in every frame. On even ground, with links and shut doors, the
+/// way is the shortest there is. Where ground costs differ, the search runs over points of shared edges, and
+/// the way is then pulled tight. The funnel follows Lee and Preparata (1984) in the form Mikko Mononen published as
+/// the simple stupid funnel algorithm (2010).
 namespace nav
 
 /// A way over a mesh.
@@ -12,6 +13,9 @@ pub struct Route {
     pub jumps: Vec<u32> = []
     /// What the way costs: its length times the cost of the ground, and the cost of the links.
     pub cost: f32 = 0.0
+    /// How far the end of the way is from the goal. 0 for a way that reaches it. Only `find_near` and a walker with
+    /// `nearest` answer a way that does not.
+    pub short_by: f32 = 0.0
 }
 
 /// How long the way is.
@@ -21,6 +25,21 @@ pub fn Route.length(r: Route) -> f32 {
     sum
 }
 
+/// How a search stands.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum Answer {
+    /// Nothing was asked yet.
+    Idle
+    /// It is not over. Call `advance` again.
+    Searching
+    /// There is a way. `take` hands it over.
+    Found
+    /// Both places are good, and no way leads from one to the other.
+    NoWay
+    /// It could not be asked like that. `why` says what is wrong.
+    Refused
+}
+
 @derive(Copy, Eq)
 priv struct Reach {
     priv rank: f64
@@ -28,24 +47,58 @@ priv struct Reach {
 }
 
 impl std.Ord for Reach {
+    @inline
     fn cmp(a: Reach, b: Reach) -> Ordering {
         if a.rank < b.rank { .Greater } else if b.rank < a.rank { .Less } else { b.node.cmp(a.node) }
     }
     fn unordered(_x: Reach) -> bool { false }
 }
 
-/// The memory a mesh search works in. Keep one and use it again. A shared edge has three nodes: its middle and its
-/// two ends. The hops come after them, and the goal comes last.
-pub struct MeshSearch {
-    priv best: Vec<f64> = []
-    priv from: Vec<u32> = []
+/// What the weighted search knows about a node.
+@derive(Copy)
+priv struct Node {
+    priv best: f64 = 0.0
+    priv from: u32 = 0
     /// The polygon the way enters after this node.
-    priv into: Vec<u32> = []
-    priv round: Vec<u32> = []
-    priv done: Vec<bool> = []
+    priv into: u32 = 0
+    priv round: u32 = 0
+    priv done: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Exact, Weighted, Flood }
+
+/// A search and the memory it works in. Keep one and use it again, for any mesh. Then a search allocates only its
+/// answer.
+///
+/// `find` does it all at once. To spread a long search over frames, `begin` it, `advance` it by some nodes in every
+/// frame until the answer is not `Searching`, and `take` the way. Both give the same way.
+pub struct MeshSearch {
+    /// By node of the weighted search. First come the places on shared edges, then the hops, and then the goal.
+    priv nodes: Vec<Node> = []
     priv now: u32 = 0
+    priv goal: u32 = 0
+    /// Whether the weighted search looks at every place of an edge.
+    priv dense: bool = true
     priv open: std.BinaryHeap<Reach> = std.BinaryHeap.new()
     priv cones: Cones = Cones {}
+    /// By polygon, for the nearest place that can be reached.
+    priv met: Vec<u32> = []
+    priv flood: Vec<u32> = []
+    priv flooded: u64 = 0
+    priv nearest: Spot = Spot { poly: 4_294_967_295, pos: math.Vec3.ZERO }
+    priv gap: f32 = 0.0
+    priv phase: Phase = Phase.Exact
+    priv start: Spot = Spot { poly: 4_294_967_295, pos: math.Vec3.ZERO }
+    priv end: Spot = Spot { poly: 4_294_967_295, pos: math.Vec3.ZERO }
+    priv terrain: Terrain = Terrain {}
+    /// The state of the mesh that the search began on.
+    priv mark: u64 = 0
+    priv near: bool = false
+    priv route: Route = Route {}
+    priv trouble: str = ""
+    /// How the search stands.
+    pub answer: Answer = Answer.Idle
     /// How many nodes the last search visited.
     pub visited: u64 = 0
 }
@@ -53,155 +106,420 @@ pub struct MeshSearch {
 /// Empty working memory.
 pub fn MeshSearch.new() -> MeshSearch { MeshSearch {} }
 
-/// The way from one place to another. `None` when no way exists. It is the shortest there is when all ground
-/// costs the same and the mesh has no links. Otherwise it is what `cheapest` finds.
+/// The way from one place to another. `None` when no way exists, and when the question makes no sense. `answer` tells
+/// the two apart, and `why` says it in words.
+///
+/// It is the shortest there is when all ground costs the same, also with links and with shut doors. Where costs
+/// differ it is what `cheapest` finds.
 pub fn MeshSearch.find(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot, terrain: Terrain = Terrain {}) -> Option<Route> {
-    let even = true
-    for c in terrain.cost { if c != 1.0 { even = false } }
-    if even && m.hops.is_empty() { s.shortest(m, from, to) } else { s.cheapest(m, from, to, terrain) }
+    let _ = s.begin(m, from, to, terrain)
+    let _ = s.advance(m, std.u64.MAX)
+    s.take()
 }
 
-/// The cheapest way through the middles of shared edges and those of their ends that a wall touches (A*), pulled
-/// tight. It knows what areas cost and it takes links. A better way can cross an edge elsewhere, so the answer is
-/// not always the best there is.
+/// `find`, but when no way exists it answers the way to the place nearest to the goal that can be reached. `short_by`
+/// of the route says how far that is from the goal.
+pub fn MeshSearch.find_near(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot, terrain: Terrain = Terrain {}) -> Option<Route> {
+    let _ = s.begin_near(m, from, to, terrain)
+    let _ = s.advance(m, std.u64.MAX)
+    s.take()
+}
+
+/// The shortest way in plan between two places, as if all ground cost 1. It takes links.
+pub fn MeshSearch.shortest(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot) -> Option<Route> { s.find(m, from, to) }
+
+/// The cheapest way through points of the shared edges (A*), pulled tight. `find` uses it where ground costs differ. A
+/// better way can cross an edge elsewhere, so the answer is not always the best there is.
 pub fn MeshSearch.cheapest(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot, terrain: Terrain) -> Option<Route> {
-    let edges = 3 * m.portals.len()
-    let goal = (edges + m.hops.len()).to_u32()
-    if s.round.len() != goal.to_u64() + 1 || s.now == NONE {
-        let n = goal.to_u64() + 1
-        s.best = Vec.filled<f64>(n, 0.0)
-        s.from = Vec.filled<u32>(n, NONE)
-        s.into = Vec.filled<u32>(n, 0)
-        s.round = Vec.filled<u32>(n, 0)
-        s.done = Vec.filled<bool>(n, false)
+    prepare(mut s, m, from, to, terrain, false)
+    if s.answer == Answer.Searching {
+        s.phase = .Weighted
+        start_weighted(mut s, m)
+    }
+    let _ = s.advance(m, std.u64.MAX)
+    s.take()
+}
+
+/// Begins a search. It answers `Searching`, `NoWay` when that is plain at once, or `Refused`.
+pub fn MeshSearch.begin(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot, terrain: Terrain = Terrain {}) -> Answer {
+    prepare(mut s, m, from, to, terrain, false)
+    if s.answer == Answer.Searching { start(mut s, m) }
+    s.answer
+}
+
+/// Begins a search that settles for the nearest place that can be reached.
+pub fn MeshSearch.begin_near(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot, terrain: Terrain = Terrain {}) -> Answer {
+    prepare(mut s, m, from, to, terrain, true)
+    if s.answer == Answer.Searching { start(mut s, m) }
+    s.answer
+}
+
+/// Goes on with a search for at most `nodes` nodes. The mesh must be the one it began on. When that has changed
+/// since, the search is `Refused`, and `why` says so.
+pub fn MeshSearch.advance(mut s: MeshSearch, m: Mesh, nodes: u64) -> Answer {
+    if s.answer != Answer.Searching { return s.answer }
+    if m.mark != s.mark {
+        refuse(mut s, "the mesh changed while the search was under way, or it is another mesh. Begin again with places that `locate` finds on it now")
+        return s.answer
+    }
+    let left = nodes
+    while left > 0 && s.answer == Answer.Searching {
+        match s.phase {
+            .Exact => {
+                let terrain = std.mem.replace(mut s.terrain, Terrain {})
+                let last = go_on_exact(mut s.cones, m, s.end, terrain, mut left, mut s.visited)
+                s.terrain = move terrain
+                if last != NONE {
+                    finish(mut s, bends(s.cones, m, last, s.start, s.end))
+                } else if left > 0 { give_up(mut s, m) }
+            }
+            .Weighted => {
+                let found = go_on_weighted(mut s, m, mut left)
+                if found {
+                    let r = trace(s, m)
+                    finish(mut s, move r)
+                } else if left > 0 { give_up(mut s, m) }
+            }
+            .Flood => go_on_flood(mut s, m, mut left)
+        }
+    }
+    s.answer
+}
+
+/// Hands over the way that was found. `None` when there is none, or none yet.
+pub fn MeshSearch.take(mut s: MeshSearch) -> Option<Route> {
+    if s.answer != Answer.Found { return .None }
+    s.answer = .Idle
+    .Some(std.mem.replace(mut s.route, Route {}))
+}
+
+/// Why there is no way, in words. Empty when there is one, or when the search is not over.
+pub fn MeshSearch.why(s: MeshSearch) -> str { s.trouble.clone() }
+
+@cold
+priv fn refuse(mut s: MeshSearch, why: str) {
+    s.answer = .Refused
+    s.trouble = "the search was refused: $why"
+}
+
+/// Checks the question and remembers it.
+priv fn prepare(mut s: MeshSearch, m: Mesh, from: Spot, to: Spot, terrain: Terrain, near: bool) {
+    s.visited = 0
+    s.answer = .Searching
+    s.trouble = ""
+    s.near = near
+    s.gap = 0.0
+    s.start = from
+    s.end = to
+    s.mark = m.mark
+    if !fits(m, from) { return refuse(mut s, "`from`: ${m.fault(from) ?? ""}") }
+    if !fits(m, to) { return refuse(mut s, "`to`: ${m.fault(to) ?? ""}") }
+    if !terrain.cost.is_empty() || !terrain.links.is_empty() {
+        if terrain_fault(terrain) is .Some(why) { return refuse(mut s, "`terrain`: $why") }
+    }
+    if s.terrain.cost != terrain.cost { s.terrain.cost = terrain.cost.clone() }
+    if s.terrain.links != terrain.links { s.terrain.links = terrain.links.clone() }
+}
+
+/// Whether all ground of this mesh that can be entered costs 1.
+priv fn is_even(m: Mesh, t: Terrain) -> bool {
+    for a in 0..t.cost.len() {
+        if t.cost[a] == 1.0 || t.cost[a] == 0.0 { continue }
+        // Only ground that is there counts.
+        if a >= COUNTED || (a < m.tally.len() && m.tally[a] > 0) { return false }
+    }
+    true
+}
+
+priv fn start(mut s: MeshSearch, m: Mesh) {
+    if m.part[s.start.poly.to_u64()] != m.part[s.end.poly.to_u64()] || !is_open(s.terrain, m, s.end.poly) { return give_up(mut s, m) }
+    if is_even(m, s.terrain) {
+        s.phase = .Exact
+        start_exact(mut s.cones, m, s.start, s.end, s.terrain)
+    } else {
+        s.phase = .Weighted
+        start_weighted(mut s, m)
+    }
+}
+
+priv fn finish(mut s: MeshSearch, move r: Route) {
+    s.route = move r
+    s.route.short_by = s.gap
+    s.answer = .Found
+}
+
+/// There is no way. Either that is the answer, or the nearest place that can be reached is looked for.
+priv fn give_up(mut s: MeshSearch, m: Mesh) {
+    if !s.near {
+        s.answer = .NoWay
+        s.trouble = "no way leads from (${s.start.pos.x}, ${s.start.pos.y}, ${s.start.pos.z}) to (${s.end.pos.x}, ${s.end.pos.y}, ${s.end.pos.z}). A link can join two places, and `find_near` goes as close as it can"
+        return
+    }
+    s.near = false
+    s.phase = .Flood
+    s.now += 1
+    while s.met.len() < m.polys.len() { s.met.push(0) }
+    s.flood.clear()
+    s.flooded = 0
+    s.flood.push(s.start.poly)
+    s.met[s.start.poly.to_u64()] = s.now
+    s.nearest = s.start
+    s.gap = std.f32.INFINITY
+}
+
+/// Looks at every polygon that can be reached, for the place nearest to the goal.
+priv fn go_on_flood(mut s: MeshSearch, m: Mesh, mut left: u64) {
+    while left > 0 {
+        if s.flooded == s.flood.len() {
+            s.end = s.nearest
+            start(mut s, m)
+            return
+        }
+        let poly = s.flood[s.flooded]
+        s.flooded += 1
+        s.visited += 1
+        left -= 1
+        let at = nearest_on(m, poly, s.end.pos)
+        let gap = at.distance(s.end.pos)
+        if gap < s.gap || (gap == s.gap && poly < s.nearest.poly) {
+            s.gap = gap
+            s.nearest = Spot { poly, pos: at, stamp: m.polys[poly.to_u64()].stamp }
+        }
+        let p = poly.to_u64()
+        for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() { meet(mut s, m, m.sides[i].beyond) }
+        let h = m.polys[p].hop
+        while h != NONE {
+            let hop = m.hops[h.to_u64()]
+            if link_cost(s.terrain, hop.kind) > 0.0 { meet(mut s, m, hop.to.poly) }
+            h = hop.next
+        }
+    }
+}
+
+priv fn meet(mut s: MeshSearch, m: Mesh, poly: u32) {
+    if poly == NONE || s.met[poly.to_u64()] == s.now || !is_open(s.terrain, m, poly) { return }
+    s.met[poly.to_u64()] = s.now
+    s.flood.push(poly)
+}
+
+/// Up to this distance, in widths of the squares that `near` has, the weighted search looks at every place.
+priv const DENSE_UP_TO: f32 = 16.0
+
+priv fn start_weighted(mut s: MeshSearch, m: Mesh) {
+    let goal = m.places.len() + m.hops.len()
+    if s.now >= NONE - 2 {
+        s.nodes = []
+        s.met = []
         s.now = 0
     }
+    while s.nodes.len() <= goal { s.nodes.push(Node {}) }
+    s.goal = goal.to_u32()
+    s.dense = s.start.pos.distance(s.end.pos) <= m.near.size * DENSE_UP_TO
     s.now += 1
     s.open.clear()
-    s.visited = 0
-    let scale = std.f64.min(least_cost_of(terrain), m.least_hop)
-    let poly = from.poly
-    let at = from.pos
-    let node = NONE
-    let paid: f64 = 0.0
-    while true {
-        let rate = area_cost(terrain, m.area[poly.to_u64()])
-        if rate > 0.0 {
-            if poly == to.poly { offer(mut s, goal, paid + apart(at, to.pos) * rate, 0.0, node, poly) }
-            let p = poly.to_u64()
-            for i in m.first[p].to_u64()..m.first[p + 1].to_u64() {
-                let e = m.portal[i]
-                if e == NONE { continue }
-                let portal = m.portals[e.to_u64()]
-                let next = across(portal, poly)
-                if area_cost(terrain, m.area[next.to_u64()]) <= 0.0 { continue }
-                for (k, q) in [(0u32, portal.mid), (1, m.points[portal.a.to_u64()]), (2, m.points[portal.b.to_u64()])] {
-                    if k == 1 && !m.rim[portal.a.to_u64()] || k == 2 && !m.rim[portal.b.to_u64()] { continue }
-                    offer(mut s, 3 * e + k, paid + apart(at, q) * rate, apart(q, to.pos) * scale, node, next)
-                }
-            }
-            let h = m.first_hop[p]
-            while h != NONE {
-                let hop = m.hops[h.to_u64()]
-                if area_cost(terrain, m.area[hop.to.poly.to_u64()]) > 0.0 {
-                    let cost = paid + apart(at, hop.from.pos) * rate + hop.cost
-                    offer(mut s, edges.to_u32() + h, cost, apart(hop.to.pos, to.pos) * scale, node, hop.to.poly)
-                }
-                h = hop.next
-            }
-        }
-        let next: Option<Reach> = .None
-        while s.open.pop() is .Some(top) {
-            if s.done[top.node.to_u64()] { continue }
-            next = .Some(top)
-            break
-        }
-        let .Some(top) = next else { return .None }
-        node = top.node
-        let n = node.to_u64()
-        s.done[n] = true
+    expand(mut s, m, NONE, s.start.poly, s.start.pos, 0.0)
+}
+
+/// Goes on with the weighted search. It answers true once the goal is reached.
+priv fn go_on_weighted(mut s: MeshSearch, m: Mesh, mut left: u64) -> bool {
+    let edges = m.places.len()
+    while left > 0 {
+        let .Some(top) = s.open.pop() else { return false }
+        let n = top.node.to_u64()
+        if s.nodes[n].done { continue }
+        left -= 1
+        s.nodes[n].done = true
         s.visited += 1
-        if node == goal { return .Some(trace(s, m, from, to, goal, terrain)) }
-        paid = s.best[n]
-        poly = s.into[n]
-        at = if n < edges { node_place(m, n) } else { m.hops[n - edges].to.pos }
+        if top.node == s.goal { return true }
+        let at = if n < edges { m.places[n].at } else { m.hops[n - edges].to.pos }
+        let node = s.nodes[n]
+        expand(mut s, m, top.node, node.into, at, node.best)
     }
-    .None
+    false
 }
 
-/// Where a node on a shared edge lies.
-priv fn node_place(m: Mesh, node: u64) -> math.Vec3 {
-    let e = m.portals[node / 3]
-    match node % 3 { 0 => e.mid, 1 => m.points[e.a.to_u64()], _ => m.points[e.b.to_u64()] }
+/// Offers everything that can be reached from a place inside a polygon.
+priv fn expand(mut s: MeshSearch, m: Mesh, node: u32, poly: u32, at: math.Vec3, paid: f64) {
+    let edges = m.places.len()
+    let p = poly.to_u64()
+    // Whoever stands on shut ground may still leave it.
+    let rate = positive_or_one(area_cost(s.terrain, m.polys[p].area))
+    let scale = least_rate(m, s.terrain)
+    if poly == s.end.poly { offer(mut s, s.goal, paid + apart(at, s.end.pos) * rate, 0.0, node, poly) }
+    for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+        let e = m.sides[i].portal
+        if e == NONE || !is_open(s.terrain, m, m.sides[i].beyond) { continue }
+        let portal = m.portals[e.to_u64()]
+        let last = portal.count - 1
+        let k: u32 = 0
+        while k <= last {
+            let n = portal.base + k
+            let ends_count = s.dense || !(k == 0 && !portal.a_bends || k == last && !portal.b_bends)
+            // Over a long distance every other place will do, and on a short edge its middle and the ends where a way bends.
+            k += if s.dense { 1 } else { 2 }
+            if n == node || !ends_count { continue }
+            let q = m.places[n.to_u64()].at
+            offer(mut s, n, paid + apart(at, q) * rate, apart(q, s.end.pos) * scale, node, m.sides[i].beyond)
+        }
+    }
+    let h = m.polys[p].hop
+    while h != NONE {
+        let hop = m.hops[h.to_u64()]
+        let factor = link_cost(s.terrain, hop.kind)
+        if factor > 0.0 && is_open(s.terrain, m, hop.to.poly) {
+            let cost = paid + apart(at, hop.from.pos) * rate + hop.cost * factor
+            offer(mut s, edges.to_u32() + h, cost, apart(hop.to.pos, s.end.pos) * scale, node, hop.to.poly)
+        }
+        h = hop.next
+    }
 }
 
-priv fn least_cost_of(t: Terrain) -> f64 {
+priv fn positive_or_one(x: f64) -> f64 { if x > 0.0 { x } else { 1.0 } }
+
+/// The least that a unit of way can cost, links included.
+priv fn least_rate(m: Mesh, t: Terrain) -> f64 {
     let least: f64 = 1.0
     for c in t.cost { if c > 0.0 { least = std.f64.min(least, c.to_f64()) } }
-    least
+    if m.hops.is_empty() { return least }
+    let factor: f64 = 1.0
+    for x in t.links { if x > 0.0 { factor = std.f64.min(factor, x.to_f64()) } }
+    std.f64.min(least, m.least_hop * factor)
 }
 
+@inline
 priv fn offer(mut s: MeshSearch, node: u32, cost: f64, rest: f64, from: u32, into: u32) {
     let n = node.to_u64()
-    if s.round[n] == s.now && (s.done[n] || s.best[n] <= cost) { return }
-    s.round[n] = s.now
-    s.done[n] = false
-    s.best[n] = cost
-    s.from[n] = from
-    s.into[n] = into
+    let old = s.nodes[n]
+    if old.round == s.now && (old.done || old.best <= cost) { return }
+    s.nodes[n] = Node { best: cost, from, into, round: s.now, done: false }
     s.open.push(Reach { rank: cost + rest, node })
 }
 
-/// Pulls the way tight. Links and borders between ground of different cost stay where the search put them, and each
-/// stretch between two of them is pulled on its own. So a way never gets dearer by it.
-priv fn trace(s: MeshSearch, m: Mesh, from: Spot, to: Spot, goal: u32, terrain: Terrain) -> Route {
+/// A stretch of a way over ground of one cost, up to a border or a link.
+priv struct Stretch {
+    priv gates: Vec<(math.Vec3, math.Vec3)> = []
+    priv rate: f64 = 1.0
+    /// Where it ends.
+    priv end: math.Vec3 = math.Vec3.ZERO
+    /// The border it ends on, when its end may slide along one.
+    priv border: Option<(math.Vec3, math.Vec3)> = Option<(math.Vec3, math.Vec3)>.None
+    /// The hop that starts at its end, or `NONE`.
+    priv hop: u32 = 4_294_967_295
+}
+
+/// Pulls the way tight. Every stretch over ground of one cost is pulled on its own. The places where the way crosses from
+/// one cost to another then slide along their borders until the whole costs the least. So a way only gets cheaper by it.
+priv fn trace(s: MeshSearch, m: Mesh) -> Route {
+    let edges = m.places.len()
     let nodes: Vec<u32> = []
-    let n = s.from[goal.to_u64()]
+    let n = s.nodes[s.goal.to_u64()].from
     while n != NONE {
         nodes.push(n)
-        n = s.from[n.to_u64()]
+        n = s.nodes[n.to_u64()].from
     }
     nodes.reverse()
-    let out = Route { points: [from.pos] }
-    let paid: f64 = 0.0
-    let gates: Vec<(math.Vec3, math.Vec3)> = []
-    let start = from.pos
-    let rate = area_cost(terrain, m.area[from.poly.to_u64()])
+    let all: Vec<Stretch> = []
+    let now = Stretch { rate: positive_or_one(area_cost(s.terrain, m.polys[s.start.poly.to_u64()].area)) }
     for node in nodes {
-        let into = s.into[node.to_u64()]
-        let next = area_cost(terrain, m.area[into.to_u64()])
-        if node.to_u64() >= 3 * m.portals.len() {
-            let hop = m.hops[node.to_u64() - 3 * m.portals.len()]
-            paid += pull(start, hop.from.pos, gates, mut out.points) * rate + hop.cost
-            out.jumps.push((out.points.len() - 1).to_u32())
-            out.points.push(hop.to.pos)
-            start = hop.to.pos
-            gates.clear()
-        } else if next != rate {
-            let border = node_place(m, node.to_u64())
-            paid += pull(start, border, gates, mut out.points) * rate
-            start = border
-            gates.clear()
+        let into = s.nodes[node.to_u64()].into
+        let next = positive_or_one(area_cost(s.terrain, m.polys[into.to_u64()].area))
+        if node.to_u64() >= edges {
+            now.hop = node - edges.to_u32()
+            now.end = m.hops[now.hop.to_u64()].from.pos
+        } else if next != now.rate {
+            now.end = m.places[node.to_u64()].at
+            let e = m.portals[m.places[node.to_u64()].edge.to_u64()]
+            now.border = .Some((e.a_at, e.b_at))
         } else {
-            gates.push(gate(m, m.portals[node.to_u64() / 3], into))
+            now.gates.push(gate(m, m.places[node.to_u64()].edge.to_u64(), into))
+            continue
         }
-        rate = next
+        all.push(std.mem.replace(mut now, Stretch { rate: next }))
     }
-    paid += pull(start, to.pos, gates, mut out.points) * rate
+    now.end = s.end.pos
+    all.push(move now)
+    slide_borders(m, s.start.pos, mut all)
+
+    let out = Route { points: [s.start.pos] }
+    let paid: f64 = 0.0
+    let start = s.start.pos
+    for k in 0..all.len() {
+        paid += pull(start, all[k].end, all[k].gates, mut out.points) * all[k].rate
+        start = all[k].end
+        if all[k].hop == NONE { continue }
+        let hop = m.hops[all[k].hop.to_u64()]
+        paid += hop.cost * link_cost(s.terrain, hop.kind)
+        out.jumps.push((out.points.len() - 1).to_u32())
+        out.points.push(hop.to.pos)
+        start = hop.to.pos
+    }
     out.cost = paid.to_f32()
     out
 }
 
-/// The ends of a portal as someone who walks into `into` has them: left, then right.
-priv fn gate(m: Mesh, p: Portal, into: u32) -> (math.Vec3, math.Vec3) {
-    let q = into.to_u64()
-    for i in m.first[q].to_u64()..m.first[q + 1].to_u64() {
-        let a = m.corner[i]
-        let b = m.corner[after(m, q, i)]
-        // The polygon is on the left of its own edge, so walking in has the edge's start on the left.
-        if ordered(a, b) == (p.a, p.b) { return (m.points[a.to_u64()], m.points[b.to_u64()]) }
+priv const GOLDEN: f32 = 0.618034
+
+/// Slides every border crossing to where the two stretches beside it cost the least together, again and again until
+/// nothing gets better.
+priv fn slide_borders(m: Mesh, start: math.Vec3, mut all: Vec<Stretch>) {
+    let work: Vec<math.Vec3> = []
+    for _ in 0..8 {
+        let gained: f64 = 0.0
+        for k in 0..all.len() {
+            let .Some((a, b)) = all[k].border else { continue }
+            let from = if k == 0 { start } else if all[k - 1].hop != NONE { m.hops[all[k - 1].hop.to_u64()].to.pos } else { all[k - 1].end }
+            let was = beside_cost(all, k, from, all[k].end, mut work)
+            // The cost is convex along the border. The golden section finds its least with one new probe in each round.
+            let lo: f32 = 0.0
+            let hi: f32 = 1.0
+            let t: f32 = 1.0 - GOLDEN
+            let u: f32 = GOLDEN
+            let at_t = beside_cost(all, k, from, a.lerp(b, t), mut work)
+            let at_u = beside_cost(all, k, from, a.lerp(b, u), mut work)
+            for _ in 0..13 {
+                if at_t <= at_u {
+                    hi = u
+                    u = t
+                    at_u = at_t
+                    t = hi - (hi - lo) * GOLDEN
+                    at_t = beside_cost(all, k, from, a.lerp(b, t), mut work)
+                } else {
+                    lo = t
+                    t = u
+                    at_t = at_u
+                    u = lo + (hi - lo) * GOLDEN
+                    at_u = beside_cost(all, k, from, a.lerp(b, u), mut work)
+                }
+            }
+            let at = a.lerp(b, (lo + hi) * 0.5)
+            let now = beside_cost(all, k, from, at, mut work)
+            if now < was {
+                all[k].end = at
+                gained += was - now
+            }
+        }
+        if gained < 0.001 { return }
     }
-    (p.mid, p.mid)
+}
+
+/// What stretch `k` and the next one cost when the border between them is crossed at `at`.
+priv fn beside_cost(all: Vec<Stretch>, k: u64, from: math.Vec3, at: math.Vec3, mut work: Vec<math.Vec3>) -> f64 {
+    work.clear()
+    work.push(from)
+    let first = pull(from, at, all[k].gates, mut work) * all[k].rate
+    work.clear()
+    work.push(at)
+    first + pull(at, all[k + 1].end, all[k + 1].gates, mut work) * all[k + 1].rate
+}
+
+/// The ends of a shared edge as someone who walks into `into` has them: left, then right.
+priv fn gate(m: Mesh, edge: u64, into: u32) -> (math.Vec3, math.Vec3) {
+    let q = into.to_u64()
+    for i in m.polys[q].first.to_u64()..m.polys[q].last.to_u64() {
+        // The polygon is on the left of its own edge, so walking in has the edge's start on the left.
+        if m.sides[i].portal == edge.to_u32() { return (corner_place(m, i), corner_place(m, after(m, q, i))) }
+    }
+    (m.portals[edge].a_at, m.portals[edge].b_at)
 }
 
 /// Appends the corners of the shortest way from `start` to `end` through the gates, then `end`. It answers how long
@@ -215,7 +533,16 @@ priv fn pull(start: math.Vec3, end: math.Vec3, gates: Vec<(math.Vec3, math.Vec3)
     let right_at: u64 = 0
     let i: u64 = 0
     while i <= gates.len() {
-        let (l, r) = if i < gates.len() { gates[i] } else { (end, end) }
+        if i < gates.len() && stands_in(apex, gates[i]) {
+            // Whoever stands in a gate has passed it, and may go on in any direction.
+            left = apex
+            right = apex
+            left_at = i
+            right_at = i
+            i += 1
+            continue
+        }
+        let (l, r) = if i < gates.len() { seen_from(apex, gates[i]) } else { (end, end) }
         if side(apex, right, r) >= 0.0 {
             if same_plan(apex, right) || side(apex, left, r) < 0.0 {
                 right = r
@@ -249,5 +576,37 @@ priv fn pull(start: math.Vec3, end: math.Vec3, gates: Vec<(math.Vec3, math.Vec3)
     for k in already..out.len() { length += apart(out[k - 1], out[k]) }
     length
 }
+
+/// Whether a place is on the line through a gate.
+@inline
+priv fn in_line(at: math.Vec3, gate: (math.Vec3, math.Vec3)) -> bool {
+    let off = side(gate.0, gate.1, at)
+    let x = (gate.1.x - gate.0.x).to_f64()
+    let z = (gate.1.z - gate.0.z).to_f64()
+    off * off <= EDGE_ON * (x * x + z * z)
+}
+
+/// Whether a place lies in a gate, its ends included.
+@inline
+priv fn stands_in(at: math.Vec3, gate: (math.Vec3, math.Vec3)) -> bool {
+    if !in_line(at, gate) { return false }
+    let x = (gate.0.x - at.x).to_f64() * (gate.1.x - at.x).to_f64()
+    let z = (gate.0.z - at.z).to_f64() * (gate.1.z - at.z).to_f64()
+    x + z <= 0.000001
+}
+
+/// A gate as someone at `at` has it, who does not stand in it. Seen edge-on it is only its near end, because every way to
+/// it along its line comes by there first.
+@inline
+priv fn seen_from(at: math.Vec3, gate: (math.Vec3, math.Vec3)) -> (math.Vec3, math.Vec3) {
+    if !in_line(at, gate) { return gate }
+    let (l, r) = gate
+    let a = (l.x - at.x).abs() + (l.z - at.z).abs()
+    let b = (r.x - at.x).abs() + (r.z - at.z).abs()
+    if a < b { (l, l) } else { (r, r) }
+}
+
+/// The square of how far from the line through a gate a place may be to count as on it.
+priv const EDGE_ON: f64 = 0.0000000001
 
 priv fn push_corner(mut out: Vec<math.Vec3>, p: math.Vec3) { if !same_plan(out[out.len() - 1], p) || out.len() == 1 { out.push(p) } }

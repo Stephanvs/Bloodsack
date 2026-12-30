@@ -48,33 +48,29 @@ priv fn middle(s: Sample, p: u64) -> math.Vec3 {
     sum.scale(1.0 / s.polygons[p].len().to_f32())
 }
 
+/// How many places the search can cross each shared edge at.
+priv fn crossings(m: Mesh) -> Map<(u32, u32), u32> {
+    let out: Map<(u32, u32), u32> = Map.new()
+    for e in m.portals { out.insert(ordered(e.a, e.b), e.count) }
+    out
+}
+
 priv fn node_id(n: u64) -> graph.NodeId { graph.NodeId.from_u32(n.to_u32()) }
 
-/// The cost of the best way through a few points of every shared edge, from Blood's `graph` package. Shared edges
-/// are found by comparing every pair of polygons, not with the mesh's own table. The points are the middle of an
-/// edge, and with `ends` also each end that lies on an edge with only one polygon.
-priv fn reference_cost(s: Sample, from: Spot, to: Spot, t: Terrain, ends: bool) -> Option<f64> fails { graph.Error } {
-    let sides: Map<(u32, u32), u64> = Map.new()
-    for ring in s.polygons {
-        for i in 0..ring.len() {
-            let key = ordered(ring[i], ring[(i + 1) % ring.len()])
-            sides.insert(key, (sides.get(key) ?? 0) + 1)
-        }
-    }
-    let on_wall = Vec.filled<bool>(s.points.len(), false)
-    for (key, count) in sides.entries() {
-        if count == 1 {
-            on_wall[key.0.to_u64()] = true
-            on_wall[key.1.to_u64()] = true
-        }
-    }
+/// The cost of the best way through a few places on every shared edge, from Blood's `graph` package. Shared edges
+/// are found by comparing every pair of polygons, not with the mesh's own table. The places are the middle of an
+/// edge. With `counts` they are the ones the search uses: as many as `counts` says, evenly from end to end.
+priv fn reference_cost(s: Sample, from: Spot, to: Spot, t: Terrain, counts: Map<(u32, u32), u32>) -> Option<f64> fails { graph.Error } {
     let doors: Vec<(u64, u64, math.Vec3)> = []
     for p in 0..s.polygons.len() {
         for q in p + 1..s.polygons.len() {
             let shared: Vec<u32> = [c for c in s.polygons[p] if s.polygons[q].contains(c)]
             if shared.len() != 2 { continue }
-            doors.push((p, q, s.points[shared[0].to_u64()].lerp(s.points[shared[1].to_u64()], 0.5)))
-            for c in shared { if ends && on_wall[c.to_u64()] { doors.push((p, q, s.points[c.to_u64()])) } }
+            let a = s.points[shared[0].to_u64()]
+            let b = s.points[shared[1].to_u64()]
+            let count = counts.get(ordered(shared[0], shared[1])) ?? 0
+            if count == 0 { doors.push((p, q, a.lerp(b, 0.5))) }
+            for k in 0..count { doors.push((p, q, a.lerp(b, k.to_f32() / (count - 1).to_f32()))) }
         }
     }
     let start = doors.len()
@@ -131,12 +127,12 @@ test "the cost of a mesh path equals a Dijkstra reference on 520 random meshes" 
         let q = rng.below(s.polygons.len())
         let from = Spot { poly: p.to_u32(), pos: middle(s, p) }
         let to = Spot { poly: q.to_u32(), pos: middle(s, q) }
-        let want = reference_cost(s, from, to, terrain, true)?
+        let want = reference_cost(s, from, to, terrain, crossings(m))?
         let got = search.cheapest(m, from, to, terrain)
         assert got.is_some() == want.is_some()
         if got is .Some(r) && want is .Some(w) {
             found += 1
-            assert (search.best[search.best.len() - 1] - w).abs() <= 0.000001 * (1.0 + w)
+            assert (search.nodes[search.goal.to_u64()].best - w).abs() <= 0.000001 * (1.0 + w)
             assert r.cost.to_f64() <= w * 1.000001
         } else { blocked += 1 }
     }
@@ -161,7 +157,7 @@ test "a route stays on the mesh and is never longer than the way through edge mi
         let .Some(r) = search.cheapest(m, from, to, Terrain {}) else { continue }
         found += 1
         assert r.points[0] == from.pos && r.points[r.points.len() - 1] == to.pos
-        let .Some(through) = reference_cost(s, from, to, Terrain { cost: [1.0, 1.0, 1.0] }, false)? else { fail std.Malformed { at: found } }
+        let .Some(through) = reference_cost(s, from, to, Terrain { cost: [1.0, 1.0, 1.0] }, Map.new())? else { fail std.Malformed { at: found } }
         assert plan_length(r.points) <= through + 0.0001
         if plan_length(r.points) < through - 0.01 { shorter += 1 }
         for i in 1..r.points.len() {
@@ -256,4 +252,18 @@ test "a place is found on the nearer of two floors" {
     assert m.locate(math.Vec3.new(0.5, 0.4, 0.5), 2.0) is .Some(s) && s.pos.y == 0.0
     assert m.locate(math.Vec3.new(0.5, 2.9, 0.5), 2.0) is .Some(s) && s.pos.y == 3.0
     assert m.locate(math.Vec3.new(9.0, 0.0, 0.5), 2.0).is_none()
+}
+
+@tag("mesh")
+test "a way that starts on the line of the next opening goes to its near end" {
+    // Floor of cost 1 with one dear square at the right. The best way leaves it at the top and runs along the line z = 1.
+    let g = Grid.parse(["11111111", "##11##95", "##11##55"])
+    let ground = g.to_ground(1.0)
+    let .Some(from) = ground.mesh.locate(point(6.5, 0.0, 1.5), 0.1) else { fail std.Malformed { at: 0 } }
+    let .Some(to) = ground.mesh.locate(point(3.5, 0.0, 2.5), 0.1) else { fail std.Malformed { at: 0 } }
+    let search = MeshSearch.new()
+    let .Some(r) = search.find(ground.mesh, from, to, ground.terrain) else { fail std.Malformed { at: 0 } }
+    for p in r.points { assert p.x >= 3.4 }
+    // Out of the dear square, two units along the line to the corner at (4, 1), and down to the goal.
+    assert r.cost < 0.75 * 9.0 + 2.5 + 1.6
 }

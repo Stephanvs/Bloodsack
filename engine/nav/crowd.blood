@@ -14,6 +14,10 @@ pub struct Mover {
     pub speed: f32 = 3.0
     /// True when it would rather wait than walk round whoever is in the way, as near its goal.
     pub calm: bool = false
+    /// True when it has not come closer for a while. Somebody who only stands in its way then steps aside.
+    pub pressing: bool = false
+    /// How high it stands. Others far above or below do not count.
+    pub height: f32 = 0.0
 }
 
 /// How characters avoid each other.
@@ -21,10 +25,15 @@ pub struct Mover {
 pub struct Manners {
     /// How many seconds ahead they look.
     pub ahead: f32 = 1.0
+    /// How many seconds ahead when one of the two only stands there. It will not come closer by itself, so a walker may
+    /// pass near it.
+    pub ahead_still: f32 = 0.3
     /// How far away someone still matters.
     pub range: f32 = 6.0
     /// How many of the nearest others count.
     pub count: u32 = 10
+    /// Others that stand this much higher or lower are on another floor.
+    pub headroom: f32 = 1.5
     /// How far a wish turns to the right, in radians, as soon as somebody is in the way. Everyone then passes on
     /// the same side.
     pub lean: f32 = 0.7
@@ -52,60 +61,207 @@ pub struct Fence {
     pub b: math.Vec2
 }
 
-/// How many seconds before it would reach a wall a mover slows down.
-priv const WALL_AHEAD: f32 = 0.15
+/// How many steps before it would reach a wall a mover slows down.
+priv const WALL_STEPS: f32 = 2.0
+
+/// Within this distance of a wall's line or of its end a mover stands on it.
+priv const ON_WALL: f32 = 0.0005
+
+/// Why a mover cannot be steered, and what to do. `None` when it can.
+pub fn Mover.fault(m: Mover) -> Option<str> {
+    if !m.pos.is_finite() || !m.velocity.is_finite() || !m.wish.is_finite() || !m.height.is_finite() {
+        return .Some("one of its places or velocities is not finite: `pos` (${m.pos.x}, ${m.pos.y}), `velocity` (${m.velocity.x}, ${m.velocity.y}), `wish` (${m.wish.x}, ${m.wish.y}), `height` ${m.height}. Look for the division by zero it came from")
+    }
+    if !(m.radius >= 0.0) || !m.radius.is_finite() { return .Some("its `radius` is ${m.radius}. Give 0 or more, in units") }
+    if !(m.speed >= 0.0) || !m.speed.is_finite() { return .Some("its `speed` is ${m.speed}. Give 0 or more, in units a second") }
+    .None
+}
+
+@inline
+priv fn is_sound(m: Mover) -> bool {
+    let sum = m.pos.x + m.pos.y + m.velocity.x + m.velocity.y + m.wish.x + m.wish.y + m.height + m.radius + m.speed
+    sum * 0.0 == 0.0 && m.radius >= 0.0 && m.speed >= 0.0
+}
 
 /// The velocity for each mover for the next `dt` seconds. The answer has the order of `movers`.
+///
+/// A mover that makes no sense gets the velocity 0, and the others do not see it. `Mover.fault` says why. With a `dt` that
+/// is not above 0 nobody moves. A game with many movers keeps a `Crowd`, which uses its memory again.
 pub fn avoid(movers: Vec<Mover>, dt: f32, manners: Manners = Manners {}) -> Vec<math.Vec2> { avoid_fenced(movers, [], dt, manners) }
 
 /// `avoid` between walls. `fences` is sorted by mover. Nobody is pushed through a wall, whoever is in the way.
 pub fn avoid_fenced(movers: Vec<Mover>, fences: Vec<Fence>, dt: f32, manners: Manners) -> Vec<math.Vec2> {
-    let near = Near.new(movers, manners.range)
-    let out: Vec<math.Vec2> = Vec.with_capacity(movers.len())
-    let found: Vec<(f32, u32)> = []
-    let limits: Vec<Limit> = []
+    let c = Crowd {}
+    for m in movers { c.add(m) }
+    for f in fences { c.fences.push(f) }
+    c.choose_all(dt, manners)
+    std.mem.take(mut c.chosen)
+}
+
+/// Movers with the memory that avoiding each other needs. `Crowd.new` makes one. In every step: `clear`, `add` each mover,
+/// `choose_all`, and read `chosen`. After the first steps it asks for no more memory.
+pub struct Crowd {
+    /// The velocities that `choose_all` found, in the order the movers were added in.
+    pub chosen: Vec<math.Vec2> = []
+    /// Whether the mover touches somebody without a wish who is in the way of its own.
+    pub held_up: Vec<bool> = []
+    priv movers: Vec<Mover> = []
+    priv fences: Vec<Fence> = []
+    priv near: Near = Near {}
+    priv found: Vec<(f32, u32)> = []
+    priv limits: Vec<Limit> = []
+    priv even: Vec<Limit> = []
+    priv walls: Vec<(math.Vec3, math.Vec3)> = []
+    priv open: Vec<u32> = []
+}
+
+/// A crowd without movers.
+pub fn Crowd.new() -> Crowd { Crowd {} }
+
+/// Takes all movers out, and keeps the memory.
+pub fn Crowd.clear(mut c: Crowd) {
+    c.movers.clear()
+    c.fences.clear()
+}
+
+/// Adds a mover. Its velocity will be `chosen[n]` for the `n`th one added, counted from 0.
+pub fn Crowd.add(mut c: Crowd, m: Mover) { c.movers.push(m) }
+
+/// Adds the walls of a mesh within `reach` of the mover that was added last.
+pub fn Crowd.add_walls(mut c: Crowd, m: Mesh, at: Spot, reach: f32) {
+    if c.movers.is_empty() || at.poly.to_u64() >= m.polys.len() { return }
+    c.walls.clear()
+    collect_walls(m, at, reach, mut c.open, mut c.walls)
+    for w in c.walls { c.fences.push(Fence { who: (c.movers.len() - 1).to_u32(), a: plan(w.0), b: plan(w.1) }) }
+}
+
+/// Finds the velocity of every mover for the next `dt` seconds.
+pub fn Crowd.choose_all(mut c: Crowd, dt: f32, manners: Manners = Manners {}) {
+    c.chosen.clear()
+    c.held_up.clear()
+    if !(dt > 0.0) || !dt.is_finite() {
+        for _ in c.movers {
+            c.chosen.push(math.Vec2.ZERO)
+            c.held_up.push(false)
+        }
+        return
+    }
+    sort_near(mut c.near, c.movers, manners.range)
     let fence: u64 = 0
-    for i in 0..movers.len() {
-        let me = movers[i]
-        limits.clear()
-        while fence < fences.len() && fences[fence].who.to_u64() == i {
-            limits.push(limit_of_wall(me.pos, fences[fence]))
+    for i in 0..c.movers.len() {
+        let me = c.movers[i]
+        c.limits.clear()
+        while fence < c.fences.len() && c.fences[fence].who.to_u64() == i {
+            if limit_of_wall(me.pos, me.wish, c.fences[fence], dt * WALL_STEPS) is .Some(l) { c.limits.push(l) }
             fence += 1
         }
-        let walls = limits.len()
-        near.around(movers, i, manners, mut found)
-        for f in found { limits.push(limit_for(me, movers[f.1.to_u64()], manners.ahead, dt)) }
-        let wish = sack.clamp_length(me.wish, me.speed)
-        let v = choose(limits, walls, wish, me.speed)
+        if !is_sound(me) {
+            c.chosen.push(math.Vec2.ZERO)
+            c.held_up.push(false)
+            continue
+        }
+        let walls = c.limits.len()
+        find_near(c.near, c.movers, i, manners, mut c.found)
+        for f in c.found { c.limits.push(limit_for(me, c.movers[f.1.to_u64()], if me.wish == math.Vec2.ZERO || c.movers[f.1.to_u64()].wish == math.Vec2.ZERO { manners.ahead_still } else { manners.ahead }, dt)) }
+        let wish = if me.wish == math.Vec2.ZERO { step_aside(c.movers, me, c.found) } else { sack.clamp_length(me.wish, me.speed) }
+        let v = choose(c.limits, mut c.even, walls, wish, me.speed)
         let full = wish.length_sq()
-        if full > 0.0 && !me.calm && !found.is_empty() {
+        if full > 0.0 && !me.calm && !c.found.is_empty() {
             let lost = 1.0 - std.f32.clamp(v.dot(wish) / full, 0.0, 1.0)
             // Somebody is in the way. The less of the wish is left, the further it turns.
             if lost > 0.0001 {
                 let angle = manners.lean + manners.detour * lost * lost
-                v = choose(limits, walls, right_of(wish, angle), me.speed)
+                v = choose(c.limits, mut c.even, walls, right_of(wish, angle), me.speed)
                 // On the right may be a wall. Then it passes on the side that gets it further.
                 if walls > 0 && v.dot(wish) < 0.5 * full {
-                    let left = choose(limits, walls, right_of(wish, -angle), me.speed)
+                    let left = choose(c.limits, mut c.even, walls, right_of(wish, -angle), me.speed)
                     if left.dot(wish) > v.dot(wish) { v = left }
                 }
             }
         }
-        out.push(v)
+        c.chosen.push(v)
+        let held = false
+        for f in c.found {
+            let other = c.movers[f.1.to_u64()]
+            let touch = (me.radius + other.radius) * TOUCHING
+            if f.0 > touch * touch { break }
+            if other.wish == math.Vec2.ZERO && other.pos.sub(me.pos).dot(wish) > 0.0 { held = true }
+        }
+        c.held_up.push(held)
     }
-    out
 }
 
-/// Keeps a mover from reaching a wall too soon.
-priv fn limit_of_wall(pos: math.Vec2, f: Fence) -> Limit {
+/// Whether those who stand around a place fill it so far that a mover with this radius, `gap` away from it, is as near as it
+/// gets. It looks at the movers of the last `choose_all`.
+pub fn Crowd.is_full(c: Crowd, at: math.Vec2, gap: f32, radius: f32) -> bool {
+    if c.near.who.is_empty() || !at.is_finite() { return false }
+    let n = c.near
+    let home = cell_at(n, at)
+    let x = home % n.across
+    let y = home / n.across
+    let filled: f32 = 0.0
+    for cy in (if y > 0 { y - 1 } else { 0 })..=std.num.min(y + 1, n.down - 1) {
+        for cx in (if x > 0 { x - 1 } else { 0 })..=std.num.min(x + 1, n.across - 1) {
+            let i = cy * n.across + cx
+            for k in n.first[i].to_u64()..n.first[i + 1].to_u64() {
+                let m = c.movers[n.who[k].to_u64()]
+                if m.wish != math.Vec2.ZERO { continue }
+                let far = m.pos.distance(at)
+                if far < gap { filled += m.radius * m.radius }
+                // Next to a goal that is taken there is nothing to fill.
+                if far < m.radius + radius && gap < (m.radius + radius) * TOUCHING { return true }
+            }
+        }
+    }
+    filled >= FULL * gap * gap
+}
+
+/// The share of a disc that standing walkers cover when nobody else gets in.
+priv const FULL: f32 = 0.15
+
+/// Two movers this many times their radii apart touch.
+priv const TOUCHING: f32 = 2.2
+
+/// What somebody who only stands there wants: nothing, or half a step out of the way of one who presses.
+priv fn step_aside(movers: Vec<Mover>, me: Mover, found: Vec<(f32, u32)>) -> math.Vec2 {
+    for f in found {
+        let other = movers[f.1.to_u64()]
+        let touch = (me.radius + other.radius) * TOUCHING
+        if f.0 > touch * touch { break }
+        let to = me.pos.sub(other.pos)
+        if !other.pressing || other.wish.dot(to) <= 0.0 { continue }
+        let way = other.wish.normalize_or_zero()
+        let beside = to.sub(way.scale(to.dot(way)))
+        let out = beside.try_normalize() ?? math.Vec2.new(way.y, -way.x)
+        return out.scale(me.speed * 0.5)
+    }
+    math.Vec2.ZERO
+}
+
+/// Keeps a mover from reaching a wall in less than `ahead` seconds. `None` when it is beside the end of the wall and its
+/// wish leads past it.
+priv fn limit_of_wall(pos: math.Vec2, wish: math.Vec2, f: Fence, ahead: f32) -> Option<Limit> {
     let edge = f.b.sub(f.a)
-    let long = edge.length_sq()
-    let t = if long > 0.0 { std.f32.clamp(pos.sub(f.a).dot(edge) / long, 0.0, 1.0) } else { 0.0 }
-    let to = f.a.add(edge.scale(t)).sub(pos)
-    let gap = to.length()
-    // On the wall itself, outwards is the right of its direction.
-    let out = if gap > 0.0001 { to.scale(1.0 / gap) } else { math.Vec2.new(edge.y, -edge.x).normalize_or_zero() }
-    Limit { at: out.scale(gap / WALL_AHEAD), dir: math.Vec2.new(-out.y, out.x) }
+    let long = edge.length()
+    if long <= 0.0 { return .None }
+    let along = edge.scale(1.0 / long)
+    let out = math.Vec2.new(along.y, -along.x)
+    let gap = f.a.sub(pos).dot(out)
+    // Behind the wall's line it is round the corner already. Then this wall holds it no more.
+    if gap < -ON_WALL { return .None }
+    gap = std.f32.max(gap, 0.0)
+    let at = pos.sub(f.a).dot(along)
+    // Rounding must not put a mover that stands on a corner beside both walls, for then no way is left.
+    if at <= ON_WALL { at = std.f32.min(at, 0.0) }
+    if at >= long - ON_WALL { at = std.f32.max(at, long) }
+    if at <= 0.0 || at >= long {
+        let fast = wish.dot(out)
+        if fast <= 0.0 { return .None }
+        let hit = at + wish.dot(along) * gap / fast
+        // On the end itself, a wish that runs along the other side of the corner passes too.
+        if hit < 0.0 || hit > long || (at <= 0.0 && wish.dot(along) <= 0.0) || (at >= long && wish.dot(along) >= 0.0) { return .None }
+    }
+    .Some(Limit { at: out.scale(gap / ahead), dir: math.Vec2.new(-out.y, out.x) })
 }
 
 /// `v` turned to the right by `angle`.
@@ -142,11 +298,11 @@ priv fn limit_for(me: Mover, other: Mover, ahead: f32, dt: f32) -> Limit {
 
 /// The allowed velocity nearest to the wish. When the limits contradict each other, the one that breaks
 /// the worst broken limit the least. The first `walls` limits are never broken for the others.
-priv fn choose(limits: Vec<Limit>, walls: u64, wish: math.Vec2, speed: f32) -> math.Vec2 {
+priv fn choose(limits: Vec<Limit>, mut even: Vec<Limit>, walls: u64, wish: math.Vec2, speed: f32) -> math.Vec2 {
     let v = sack.clamp_length(wish, speed)
     for i in 0..limits.len() {
         if cross(limits[i].dir, limits[i].at.sub(v)) <= 0.0 { continue }
-        if on_limit(limits.view_of()[0..i], limits[i], wish, false, speed) is .Some(better) { v = better } else { return least_bad(limits, walls, i, v, speed) }
+        if on_limit(limits.view_of()[0..i], limits[i], wish, false, speed) is .Some(better) { v = better } else { return least_bad(limits, mut even, walls, i, v, speed) }
     }
     v
 }
@@ -174,14 +330,15 @@ priv fn on_limit(others: [Limit], line: Limit, wish: math.Vec2, outward: bool, s
     .Some(line.at.add(line.dir.scale(t)))
 }
 
-priv fn least_bad(limits: Vec<Limit>, walls: u64, from: u64, start: math.Vec2, speed: f32) -> math.Vec2 {
+priv fn least_bad(limits: Vec<Limit>, mut even: Vec<Limit>, walls: u64, from: u64, start: math.Vec2, speed: f32) -> math.Vec2 {
     let v = start
     let worst: f32 = 0.0
     for i in std.num.max(from, walls)..limits.len() {
         let line = limits[i]
         if cross(line.dir, line.at.sub(v)) <= worst { continue }
         // Where two limits are broken equally is a line again.
-        let even: Vec<Limit> = limits.view_of()[0..walls].to_vec()
+        even.clear()
+        for k in 0..walls { even.push(limits[k]) }
         for o in limits.view_of()[walls..i] {
             let turn = cross(line.dir, o.dir)
             let at = if turn.abs() <= 0.00001 {
@@ -207,55 +364,72 @@ priv fn least_bad(limits: Vec<Limit>, walls: u64, from: u64, start: math.Vec2, s
 
 /// Who is near whom: movers sorted into square cells as wide as the range.
 priv struct Near {
-    priv min: math.Vec2
-    priv cell: f32
-    priv across: u64
-    priv down: u64
-    priv first: Vec<u32>
-    priv who: Vec<u32>
+    priv min: math.Vec2 = math.Vec2.ZERO
+    priv cell: f32 = 1.0
+    priv across: u64 = 1
+    priv down: u64 = 1
+    priv first: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv who: Vec<u32> = []
 }
 
-priv fn Near.new(movers: Vec<Mover>, range: f32) -> Near {
+priv fn sort_near(mut n: Near, movers: Vec<Mover>, range: f32) {
     let min = math.Vec2.splat(std.f32.INFINITY)
     let max = math.Vec2.splat(std.f32.NEG_INFINITY)
+    let any = false
     for m in movers {
+        if !is_sound(m) { continue }
         min = min.min(m.pos)
         max = max.max(m.pos)
+        any = true
     }
-    if movers.is_empty() {
+    if !any {
         min = math.Vec2.ZERO
         max = math.Vec2.ZERO
     }
     // A sparse crowd spread over a large map gets larger cells, so the table stays small.
-    let cell = std.f32.max(std.f32.max(range, 0.001), std.f32.max(max.x - min.x, max.y - min.y) / 256.0)
-    let n = Near { min, cell, across: ((max.x - min.x) / cell).to_u64() + 1, down: ((max.y - min.y) / cell).to_u64() + 1, first: [], who: [] }
-    let count = Vec.filled<u32>(n.across * n.down + 1, 0)
-    for m in movers { count[n.cell_of(m.pos) + 1] += 1 }
-    for i in 1..count.len() { count[i] += count[i - 1] }
-    n.first = count.clone()
-    n.who = Vec.filled<u32>(movers.len(), 0)
-    for i in 0..movers.len() {
-        let c = n.cell_of(movers[i].pos)
-        n.who[count[c].to_u64()] = i.to_u32()
-        count[c] += 1
+    n.min = min
+    n.cell = std.f32.max(std.f32.max(range, 0.001), std.f32.max(max.x - min.x, max.y - min.y) / 256.0)
+    n.across = ((max.x - min.x) / n.cell).to_u64() + 1
+    n.down = ((max.y - min.y) / n.cell).to_u64() + 1
+    let cells = n.across * n.down
+    n.first.clear()
+    for _ in 0..cells + 1 { n.first.push(0) }
+    let count: u32 = 0
+    for m in movers {
+        if !is_sound(m) { continue }
+        n.first[cell_at(n, m.pos) + 1] += 1
+        count += 1
     }
-    n
+    for i in 1..cells + 1 { n.first[i] += n.first[i - 1] }
+    n.next.clear()
+    for i in 0..cells { n.next.push(n.first[i]) }
+    n.who.clear()
+    for _ in 0..count { n.who.push(0) }
+    for i in 0..movers.len() {
+        if !is_sound(movers[i]) { continue }
+        let c = cell_at(n, movers[i].pos)
+        n.who[n.next[c].to_u64()] = i.to_u32()
+        n.next[c] += 1
+    }
 }
 
-priv fn Near.cell_of(n: Near, p: math.Vec2) -> u64 {
+@inline
+priv fn cell_at(n: Near, p: math.Vec2) -> u64 {
     let x = std.num.min(((p.x - n.min.x) / n.cell).to_u64(), n.across - 1)
     let y = std.num.min(((p.y - n.min.y) / n.cell).to_u64(), n.down - 1)
     y * n.across + x
 }
 
 /// The nearest others, nearest first.
-priv fn Near.around(n: Near, movers: Vec<Mover>, i: u64, manners: Manners, mut out: Vec<(f32, u32)>) {
+priv fn find_near(n: Near, movers: Vec<Mover>, i: u64, manners: Manners, mut out: Vec<(f32, u32)>) {
     out.clear()
     let at = movers[i].pos
+    let height = movers[i].height
     let limit = manners.range * manners.range
     let count = manners.count.to_u64()
     if count == 0 { return }
-    let home = n.cell_of(at)
+    let home = cell_at(n, at)
     let x = home % n.across
     let y = home / n.across
     for cy in (if y > 0 { y - 1 } else { 0 })..=std.num.min(y + 1, n.down - 1) {
@@ -263,9 +437,9 @@ priv fn Near.around(n: Near, movers: Vec<Mover>, i: u64, manners: Manners, mut o
             let c = cy * n.across + cx
             for k in n.first[c].to_u64()..n.first[c + 1].to_u64() {
                 let j = n.who[k]
-                if j.to_u64() == i { continue }
                 let gap = movers[j.to_u64()].pos.distance_sq(at)
-                if gap >= limit || (out.len() == count && gap >= out[count - 1].0) { continue }
+                if gap >= limit || (out.len() == count && gap >= out[count - 1].0) || j.to_u64() == i { continue }
+                if (movers[j.to_u64()].height - height).abs() > manners.headroom { continue }
                 if out.len() == count { out.truncate(count - 1) }
                 let p = out.len()
                 out.push((gap, j))

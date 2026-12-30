@@ -2,12 +2,15 @@
 /// plan is `x` and `z`, and what a query calls inside, left or straight is measured there.
 namespace nav
 
-/// A place on a mesh.
+/// A place on a mesh. `Mesh.locate` answers one.
 @derive(Copy, Eq, sack.Dump)
 pub struct Spot {
-    /// The polygon it lies on.
+    /// The number of the polygon it lies on.
     pub poly: u32
     pub pos: math.Vec3
+    /// Says which polygon of which mesh had that number. `locate` fills it in. A spot that is written by hand
+    /// leaves it 0, and then only its place is checked.
+    pub stamp: u32 = 0
 }
 
 /// An edge that two polygons share.
@@ -15,64 +18,152 @@ pub struct Spot {
 priv struct Portal {
     priv a: u32
     priv b: u32
-    priv one: u32
-    priv two: u32
-    priv mid: math.Vec3
+    priv a_at: math.Vec3
+    priv b_at: math.Vec3
+    /// How many places the weighted search looks at on it: 5 or more, evenly from end to end. 0 while the number is free.
+    priv count: u32
+    /// Its places are `places[base..base + count]` of the mesh.
+    priv base: u32 = 0
+    /// Whether a way can bend at its ends, because of a wall or because different ground meets.
+    priv a_bends: bool = false
+    priv b_bends: bool = false
 }
 
-/// One direction of an off-mesh link.
+/// Where the weighted search can cross a shared edge.
+@derive(Copy)
+priv struct Place {
+    priv at: math.Vec3
+    priv edge: u32
+}
+
+/// One direction of a link that is in use.
 @derive(Copy)
 priv struct Hop {
     priv from: Spot
     priv to: Spot
     priv cost: f64
+    priv kind: u32
     /// The next hop that leaves the same polygon.
     priv next: u32
 }
 
 /// A walkable surface of convex polygons.
+///
+/// Polygons have numbers from 0 to `len`. When `Level.patch` replaces a part of the mesh, numbers become free
+/// and are given out again, and every polygon that gets one has a stamp of its own. So a `Spot` from before
+/// the change, or from another mesh, is refused and never means the wrong polygon.
 pub struct Mesh {
-    priv points: Vec<math.Vec3>
-    /// Polygon `p` has the corners `first[p]..first[p + 1]`, anticlockwise in plan.
-    priv first: Vec<u32>
-    priv corner: Vec<u32>
-    /// For the edge that starts at a corner: its portal, or `NONE` for a wall.
-    priv portal: Vec<u32>
-    priv area: Vec<u32>
-    /// By point: whether a wall touches it, so a way can bend there.
-    priv rim: Vec<bool>
-    /// By polygon: which connected piece of surface it belongs to.
-    priv part: Vec<u32>
-    priv portals: Vec<Portal>
-    priv hops: Vec<Hop>
-    priv first_hop: Vec<u32>
-    priv least_hop: f64
-    priv buckets: Buckets
+    priv points: Vec<math.Vec3> = []
+    /// By point: how many corners use it, and how many walls end in it.
+    priv uses: Vec<u32> = []
+    priv walls_at: Vec<u32> = []
+    priv polys: Vec<Poly> = []
+    /// Polygon `p` has the sides `polys[p].first..polys[p].last`, anticlockwise in plan. A free number has none.
+    priv sides: Vec<Side> = []
+    /// By polygon: which piece of surface it belongs to, counting links as joined.
+    priv part: Vec<u32> = []
+    priv portals: Vec<Portal> = []
+    priv places: Vec<Place> = []
+    priv links: Vec<Link> = []
+    priv hops: Vec<Hop> = []
+    priv least_hop: f64 = 1.0
+    /// How many polygons have each area number.
+    priv tally: Vec<u32> = []
+    priv near: Buckets = Buckets {}
+    priv spare: Spare = Spare {}
+    /// How far the height of a spot may be from its polygon.
+    priv slack: f32 = 0.5
+    /// Changes with every change of the mesh, and differs between meshes.
+    priv mark: u64 = 0
+    /// The rectangles that changed last, and how many changes there were in all.
+    priv changes: Vec<Change> = []
+    priv changed: u64 = 0
+    priv trouble: Vec<str> = []
 }
 
-/// Which polygons lie near a place in plan.
+/// A part of the mesh that is not what it was, in plan.
+@derive(Copy)
+priv struct Change { priv lo: math.Vec2, priv hi: math.Vec2 }
+
+/// Changes a mesh remembers. A walker that missed more than these looks for a new way in any case.
+priv const REMEMBERED: u64 = 64
+
+priv fn note_change(mut m: Mesh, lo: math.Vec3, hi: math.Vec3) {
+    let c = Change { lo: plan(lo), hi: plan(hi) }
+    let at = m.changed % REMEMBERED
+    if m.changes.len() <= at { m.changes.push(c) } else { m.changes[at] = c }
+    m.changed += 1
+}
+
+/// What a search needs to know about a polygon.
+@derive(Copy)
+priv struct Poly {
+    priv first: u32 = 0
+    priv last: u32 = 0
+    /// How many of its sides lead on.
+    priv exits: u32 = 0
+    /// The first hop that leaves it, or `NONE`.
+    priv hop: u32 = 4_294_967_295
+    priv area: u32 = 0
+    priv stamp: u32 = 0
+}
+
+/// One side of a polygon, from its corner `at` to the next one.
+@derive(Copy)
+priv struct Side {
+    priv at: math.Vec3 = math.Vec3.ZERO
+    priv point: u32 = 0
+    /// The shared edge and the polygon behind it, or `NONE` for a wall.
+    priv portal: u32 = 4_294_967_295
+    priv beyond: u32 = 4_294_967_295
+    /// Whether it must stay a wall.
+    priv shut: bool = false
+}
+
+/// Numbers that are free again.
+priv struct Spare {
+    priv polys: Vec<u32> = []
+    priv points: Vec<u32> = []
+    priv portals: Vec<u32> = []
+    /// Blocks of corners, by a quarter of their size.
+    priv blocks: Vec<Vec<u32>> = []
+}
+
+/// Which polygons lie near a place in plan: a list for every square of ground.
 priv struct Buckets {
-    priv min_x: f32
-    priv min_z: f32
-    priv size: f32
-    priv across: u64
-    priv down: u64
-    priv first: Vec<u32>
-    priv polys: Vec<u32>
+    priv min_x: f32 = 0.0
+    priv min_z: f32 = 0.0
+    priv size: f32 = 1.0
+    priv across: u64 = 1
+    priv down: u64 = 1
+    priv head: Vec<u32> = [4_294_967_295]
+    priv poly: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv spare: u32 = 4_294_967_295
 }
 
-/// What each area costs to walk on, by area number. An area past the end costs 1. An area that costs 0
-/// cannot be entered.
+/// What ground costs to walk on, by area number, and which links may be taken, by their kind.
+///
+/// An area past the end costs 1. An area that costs 0 cannot be entered. Two kinds of character share a mesh
+/// with a `Terrain` each: a door that only guards may pass costs others 0.
 @derive(sack.Dump)
-pub struct Terrain { pub cost: Vec<f32> = [] }
+pub struct Terrain {
+    pub cost: Vec<f32> = []
+    /// By kind of link: what its cost is multiplied by. 0 is a link that this character cannot take. A kind past the
+    /// end counts once.
+    pub links: Vec<f32> = []
+}
 
 priv fn area_cost(t: Terrain, area: u32) -> f64 { if area.to_u64() < t.cost.len() { t.cost[area.to_u64()].to_f64() } else { 1.0 } }
+priv fn link_cost(t: Terrain, kind: u32) -> f64 { if kind.to_u64() < t.links.len() { t.links[kind.to_u64()].to_f64() } else { 1.0 } }
 
 /// Twice the area of the triangle in plan. Positive when `c` is on the left of the way from `a` to `b`.
+@inline
 priv fn side(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f64 {
     (b.x.to_f64() - a.x.to_f64()) * (c.z.to_f64() - a.z.to_f64()) - (b.z.to_f64() - a.z.to_f64()) * (c.x.to_f64() - a.x.to_f64())
 }
 
+@inline
 priv fn apart(a: math.Vec3, b: math.Vec3) -> f64 {
     let x = a.x.to_f64() - b.x.to_f64()
     let y = a.y.to_f64() - b.y.to_f64()
@@ -81,215 +172,447 @@ priv fn apart(a: math.Vec3, b: math.Vec3) -> f64 {
 }
 
 priv fn same_plan(a: math.Vec3, b: math.Vec3) -> bool { a.x == b.x && a.z == b.z }
+priv fn ordered(a: u32, b: u32) -> (u32, u32) { if a < b { (a, b) } else { (b, a) } }
 
 /// A mesh with nothing on it.
-pub fn Mesh.new() -> Mesh { Mesh.from_polygons([], []) }
+pub fn Mesh.new() -> Mesh { Mesh {} }
 
 /// Builds a mesh from convex polygons over shared points. Two polygons are neighbours where they
 /// have the same two points in a row. `areas` holds one number per polygon, and an empty list means 0.
-pub fn Mesh.from_polygons(points: Vec<math.Vec3>, polygons: Vec<Vec<u32>>, areas: Vec<u32> = []) -> Mesh { join_polygons(points, polygons, areas, []) }
-
-/// `walls` lists pairs of points that stay walls even where two polygons share them.
-priv fn join_polygons(points: Vec<math.Vec3>, polygons: Vec<Vec<u32>>, areas: Vec<u32>, walls: Vec<(u32, u32)>) -> Mesh {
-    let first: Vec<u32> = [0]
-    let corner: Vec<u32> = []
-    let area: Vec<u32> = []
-    for p in 0..polygons.len() {
-        // A polygon with fewer than three corners has no surface. It keeps its number.
-        let ring: Vec<u32> = if polygons[p].len() < 3 { [] } else { polygons[p].clone() }
-        let twice: f64 = 0.0
-        for i in 1..std.num.max(ring.len(), 2) - 1 { twice += side(points[ring[0].to_u64()], points[ring[i].to_u64()], points[ring[i + 1].to_u64()]) }
-        if twice < 0.0 { ring.reverse() }
-        for c in ring { corner.push(c) }
-        first.push(corner.len().to_u32())
-        area.push(if p < areas.len() { areas[p] } else { 0 })
-    }
-    let portal: Vec<u32> = Vec.filled<u32>(corner.len(), NONE)
-    let portals: Vec<Portal> = []
-    let shut: Set<(u32, u32)> = Set.new()
-    for w in walls { let _ = shut.insert(ordered(w.0, w.1)) }
-    let waiting: Map<(u32, u32), (u32, u32)> = Map.new()
-    for p in 0..area.len() {
-        let lo = first[p].to_u64()
-        let hi = first[p + 1].to_u64()
-        for i in lo..hi {
-            let a = corner[i]
-            let b = corner[if i + 1 == hi { lo } else { i + 1 }]
-            let key = ordered(a, b)
-            if shut.contains(key) { continue }
-            if waiting.remove(key) is .Some(other) {
-                let id = portals.len().to_u32()
-                portal[i] = id
-                portal[other.1.to_u64()] = id
-                let mid = points[a.to_u64()].lerp(points[b.to_u64()], 0.5)
-                portals.push(Portal { a: key.0, b: key.1, one: other.0, two: p.to_u32(), mid })
-            } else {
-                waiting.insert(key, (p.to_u32(), i.to_u32()))
-            }
-        }
-    }
-    let rim = Vec.filled<bool>(points.len(), false)
-    for p in 0..area.len() {
-        for i in first[p].to_u64()..first[p + 1].to_u64() {
-            if portal[i] != NONE { continue }
-            rim[corner[i].to_u64()] = true
-            rim[corner[if i + 1 == first[p + 1].to_u64() { first[p].to_u64() } else { i + 1 }].to_u64()] = true
-        }
-    }
-    let part = connected(first, portal, portals)
-    let buckets = bucket_polygons(points, first, corner)
-    let first_hop = Vec.filled<u32>(area.len(), NONE)
-    Mesh { points: points.clone(), first, corner, portal, area, rim, part, portals, hops: [], first_hop, least_hop: std.f64.INFINITY, buckets }
-}
-
-/// Numbers the pieces of surface that shared edges hold together.
-priv fn connected(first: Vec<u32>, portal: Vec<u32>, portals: Vec<Portal>) -> Vec<u32> {
-    let n = first.len() - 1
-    let part = Vec.filled<u32>(n, NONE)
-    let open: Vec<u32> = []
-    for start in 0..n {
-        if part[start] != NONE { continue }
-        part[start] = start.to_u32()
-        open.push(start.to_u32())
-        while !open.is_empty() {
-            let p = open.pop() ?? NONE
-            for i in first[p.to_u64()].to_u64()..first[p.to_u64() + 1].to_u64() {
-                if portal[i] == NONE { continue }
-                let q = across(portals[portal[i].to_u64()], p)
-                if part[q.to_u64()] != NONE { continue }
-                part[q.to_u64()] = start.to_u32()
-                open.push(q)
-            }
-        }
-    }
-    part
-}
-
-priv fn ordered(a: u32, b: u32) -> (u32, u32) { if a < b { (a, b) } else { (b, a) } }
-
-priv fn bucket_polygons(points: Vec<math.Vec3>, first: Vec<u32>, corner: Vec<u32>) -> Buckets {
-    let polys = first.len() - 1
+///
+/// A polygon that cannot be used keeps its number and has no surface, and `Mesh.problems` says why.
+pub fn Mesh.from_polygons(points: Vec<math.Vec3>, polygons: Vec<Vec<u32>>, areas: Vec<u32> = []) -> Mesh {
+    let m = Mesh { points: points.clone(), uses: Vec.filled<u32>(points.len(), 0), walls_at: Vec.filled<u32>(points.len(), 0) }
     let box = math.Aabb.EMPTY
-    for c in corner { box = box.expand(points[c.to_u64()]) }
-    if polys == 0 { return Buckets { min_x: 0.0, min_z: 0.0, size: 1.0, across: 1, down: 1, first: [0, 0], polys: [] } }
+    for p in points { if p.is_finite() { box = box.expand(p) } }
+    size_buckets(mut m, box, polygons.len())
+    let all: Vec<u32> = []
+    for p in 0..polygons.len() {
+        let area = if p < areas.len() { areas[p] } else { 0 }
+        let ring: Vec<u32> = if ring_fault(points, polygons[p]) is .Some(why) {
+            note(mut m.trouble, "polygon $p was refused: $why")
+            []
+        } else { facing_up(points, polygons[p]) }
+        all.push(add_polygon(mut m, ring, [], area))
+    }
+    join_edges(mut m, all)
+    settle(mut m)
+    m
+}
+
+/// The ring turned so that it runs anticlockwise in plan.
+priv fn facing_up(points: Vec<math.Vec3>, ring: Vec<u32>) -> Vec<u32> {
+    let twice: f64 = 0.0
+    for i in 1..ring.len() - 1 { twice += side(points[ring[0].to_u64()], points[ring[i].to_u64()], points[ring[i + 1].to_u64()]) }
+    let out = ring.clone()
+    if twice < 0.0 { out.reverse() }
+    out
+}
+
+/// Prepares the squares of ground for about `polys` polygons inside `box`.
+priv fn size_buckets(mut m: Mesh, box: math.Aabb, polys: u64) {
+    if polys == 0 || !(box.max.x >= box.min.x) { return }
     let wide = box.max.x - box.min.x
     let deep = box.max.z - box.min.z
     let size = std.f32.max((wide * deep / polys.to_f32()).sqrt() * 1.5, std.f32.max(wide, deep) / 1024.0)
     size = std.f32.max(size, 0.001)
-    let b = Buckets { min_x: box.min.x, min_z: box.min.z, size, across: (wide / size).to_u64() + 1, down: (deep / size).to_u64() + 1, first: [], polys: [] }
-    let pairs: Vec<(u32, u32)> = []
-    for p in 0..polys {
-        let lo = first[p].to_u64()
-        let r = math.Aabb.EMPTY
-        for i in lo..first[p + 1].to_u64() { r = r.expand(points[corner[i].to_u64()]) }
-        for z in bucket_row(b, r.min.z)..=bucket_row(b, r.max.z) {
-            for x in bucket_column(b, r.min.x)..=bucket_column(b, r.max.x) { pairs.push(((z * b.across + x).to_u32(), p.to_u32())) }
-        }
-    }
-    let count = Vec.filled<u32>(b.across * b.down + 1, 0)
-    for q in pairs { count[q.0.to_u64() + 1] += 1 }
-    for i in 1..count.len() { count[i] += count[i - 1] }
-    b.first = count.clone()
-    b.polys = Vec.filled<u32>(pairs.len(), 0)
-    for q in pairs {
-        let at = q.0.to_u64()
-        b.polys[count[at].to_u64()] = q.1
-        count[at] += 1
-    }
-    b
+    let across = (wide / size).to_u64() + 1
+    let down = (deep / size).to_u64() + 1
+    m.near = Buckets { min_x: box.min.x, min_z: box.min.z, size, across, down, head: Vec.filled<u32>(across * down, NONE) }
 }
 
+@inline
 priv fn bucket_column(b: Buckets, x: f32) -> u64 { std.num.min(((x - b.min_x) / b.size).to_u64(), b.across - 1) }
+@inline
 priv fn bucket_row(b: Buckets, z: f32) -> u64 { std.num.min(((z - b.min_z) / b.size).to_u64(), b.down - 1) }
 
-/// How many polygons the mesh has.
-pub fn Mesh.len(m: Mesh) -> u64 { m.area.len() }
-
-/// The corners of a polygon, anticlockwise in plan.
-pub fn Mesh.outline(m: Mesh, poly: u32) -> Vec<math.Vec3> {
-    let p = poly.to_u64()
-    [m.points[m.corner[i].to_u64()] for i in m.first[p].to_u64()..m.first[p + 1].to_u64()]
+/// The rectangle around a polygon in plan: least and greatest corner.
+priv fn around(m: Mesh, p: u64) -> (math.Vec3, math.Vec3) {
+    let box = math.Aabb.EMPTY
+    for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() { box = box.expand(m.sides[i].at) }
+    (box.min, box.max)
 }
 
-/// The area number of a polygon.
-pub fn Mesh.area_of(m: Mesh, poly: u32) -> u32 { m.area[poly.to_u64()] }
+/// Adds a polygon and answers its number. `ring` runs anticlockwise in plan. `shut` says for each edge whether it
+/// stays a wall, and may be empty.
+priv fn add_polygon(mut m: Mesh, ring: Vec<u32>, shut: Vec<bool>, area: u32) -> u32 {
+    let id = m.spare.polys.pop() ?? m.polys.len().to_u32()
+    let p = id.to_u64()
+    if p == m.polys.len() {
+        m.polys.push(Poly {})
+        m.part.push(NONE)
+    }
+    // The stamp depends on where the polygon lies, so two meshes with as many polygons differ in it.
+    for v in ring { m.mark = mixed(m.mark, m.points[v.to_u64()]) }
+    m.polys[p].stamp = next_stamp(mut m, id)
+    m.polys[p].area = area
+    count_area(mut m, area, true)
+    write_ring(mut m, p, ring, shut)
+    if ring.is_empty() { return id }
+    let (lo, hi) = around(m, p)
+    for z in bucket_row(m.near, lo.z)..=bucket_row(m.near, hi.z) {
+        for x in bucket_column(m.near, lo.x)..=bucket_column(m.near, hi.x) {
+            let cell = z * m.near.across + x
+            let entry = m.near.spare
+            if entry == NONE {
+                entry = m.near.poly.len().to_u32()
+                m.near.poly.push(0)
+                m.near.next.push(NONE)
+            } else { m.near.spare = m.near.next[entry.to_u64()] }
+            m.near.poly[entry.to_u64()] = id
+            m.near.next[entry.to_u64()] = m.near.head[cell]
+            m.near.head[cell] = entry
+        }
+    }
+    id
+}
 
-/// Gives a polygon another area number, for a door that shuts or a floor that burns.
-pub fn Mesh.set_area(mut m: Mesh, poly: u32, area: u32) { m.area[poly.to_u64()] = area }
+@overflow(wrap)
+priv fn mixed(mark: u64, at: math.Vec3) -> u64 {
+    let h = (mark ^ (at.x.to_bits().to_u64() | (at.z.to_bits().to_u64() << 32))) * 0x9e37_79b9_7f4a_7c15
+    (h ^ (h >> 31) ^ at.y.to_bits().to_u64()) * 0xbf58_476d_1ce4_e5b9
+}
+
+@overflow(wrap)
+priv fn next_stamp(mut m: Mesh, id: u32) -> u32 {
+    m.mark = (m.mark ^ (id.to_u64() + 1)) * 0x9e37_79b9_7f4a_7c15
+    m.mark = m.mark ^ (m.mark >> 29)
+    let s = (m.mark >> 32).to_u32()
+    if s == 0 { 1 } else { s }
+}
+
+/// Areas past this number are not counted one by one.
+priv const COUNTED: u64 = 256
+
+priv fn count_area(mut m: Mesh, area: u32, more: bool) {
+    let a = std.num.min(area.to_u64(), COUNTED)
+    while m.tally.len() <= a { m.tally.push(0) }
+    if more { m.tally[a] += 1 } else { m.tally[a] -= 1 }
+}
+
+/// Gives polygon `p` its corners. Every edge is a wall until `join_edges` finds the polygon behind it.
+priv fn write_ring(mut m: Mesh, p: u64, ring: Vec<u32>, shut: Vec<bool>) {
+    let quarters = (ring.len() + 3) / 4
+    while m.spare.blocks.len() <= quarters { m.spare.blocks.push([]) }
+    let at = m.spare.blocks[quarters].pop() ?? m.sides.len().to_u32()
+    let lo = at.to_u64()
+    if lo == m.sides.len() {
+        for _ in 0..quarters * 4 {
+            m.sides.push(Side {})
+        }
+    }
+    m.polys[p].first = at
+    m.polys[p].last = at + ring.len().to_u32()
+    m.polys[p].exits = 0
+    for i in 0..ring.len() {
+        m.sides[lo + i] = Side { at: m.points[ring[i].to_u64()], point: ring[i], shut: i < shut.len() && shut[i] }
+        m.uses[ring[i].to_u64()] += 1
+        m.walls_at[ring[i].to_u64()] += 1
+        m.walls_at[ring[if i + 1 == ring.len() { 0 } else { i + 1 }].to_u64()] += 1
+    }
+}
+
+/// Takes the corners of polygon `p` away. Its neighbours get walls where it was.
+priv fn clear_ring(mut m: Mesh, p: u64) {
+    let lo = m.polys[p].first.to_u64()
+    let hi = m.polys[p].last.to_u64()
+    for i in lo..hi {
+        let a = m.sides[i].point.to_u64()
+        let b = m.sides[after(m, p, i)].point.to_u64()
+        let e = m.sides[i].portal
+        if e == NONE {
+            m.walls_at[a] -= 1
+            m.walls_at[b] -= 1
+            continue
+        }
+        let q = m.sides[i].beyond.to_u64()
+        for j in m.polys[q].first.to_u64()..m.polys[q].last.to_u64() {
+            if m.sides[j].portal != e || (q == p && j == i) { continue }
+            m.sides[j].portal = NONE
+            m.sides[j].beyond = NONE
+            m.polys[q].exits -= 1
+            m.walls_at[a] += 1
+            m.walls_at[b] += 1
+        }
+        m.portals[e.to_u64()].count = 0
+        m.spare.portals.push(e)
+    }
+    for i in lo..hi {
+        let a = m.sides[i].point.to_u64()
+        m.uses[a] -= 1
+        if m.uses[a] == 0 { m.spare.points.push(a.to_u32()) }
+    }
+    m.spare.blocks[(hi - lo + 3) / 4].push(lo.to_u32())
+    m.polys[p].last = m.polys[p].first
+    m.polys[p].exits = 0
+}
+
+priv fn remove_polygon(mut m: Mesh, id: u32) {
+    let p = id.to_u64()
+    if m.polys[p].last > m.polys[p].first {
+        let (lo, hi) = around(m, p)
+        for z in bucket_row(m.near, lo.z)..=bucket_row(m.near, hi.z) {
+            for x in bucket_column(m.near, lo.x)..=bucket_column(m.near, hi.x) {
+                let cell = z * m.near.across + x
+                let before = NONE
+                let at = m.near.head[cell]
+                while at != NONE && m.near.poly[at.to_u64()] != id {
+                    before = at
+                    at = m.near.next[at.to_u64()]
+                }
+                if at == NONE { continue }
+                if before == NONE { m.near.head[cell] = m.near.next[at.to_u64()] } else { m.near.next[before.to_u64()] = m.near.next[at.to_u64()] }
+                m.near.next[at.to_u64()] = m.near.spare
+                m.near.spare = at
+            }
+        }
+        clear_ring(mut m, p)
+    }
+    count_area(mut m, m.polys[p].area, false)
+    m.polys[p].stamp = 0
+    m.part[p] = NONE
+    m.spare.polys.push(id)
+}
+
+/// A new point, or a free one.
+priv fn add_point(mut m: Mesh, at: math.Vec3) -> u32 {
+    if !m.spare.points.is_empty() {
+        let id = m.spare.points.pop() ?? 0
+        m.points[id.to_u64()] = at
+        m.walls_at[id.to_u64()] = 0
+        return id
+    }
+    m.points.push(at)
+    m.uses.push(0)
+    m.walls_at.push(0)
+    (m.points.len() - 1).to_u32()
+}
+
+/// Lengths of edges, as shares of the width of the squares that `near` has. Those are 1.5 times as wide as a polygon of
+/// middling size. An edge up to the first length has five places where the weighted search crosses it. On a longer
+/// one they are as far apart as the second.
+priv const ORDINARY: f32 = 0.8
+priv const FINE: f32 = 0.12
+priv const MOST_PLACES: u64 = 33
+
+/// Opens every wall between two of these polygons that have the same two points there.
+priv fn join_edges(mut m: Mesh, polys: Vec<u32>) {
+    let waiting: Map<(u32, u32), (u32, u32)> = Map.new()
+    for id in polys {
+        let p = id.to_u64()
+        for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+            if m.sides[i].portal != NONE || m.sides[i].shut { continue }
+            let a = m.sides[i].point
+            let b = m.sides[after(m, p, i)].point
+            let key = ordered(a, b)
+            if waiting.remove(key) is .Some(other) {
+                let a_at = m.points[key.0.to_u64()]
+                let b_at = m.points[key.1.to_u64()]
+                // An even number of steps, so that the middle is always one of the places.
+                let long = a_at.distance(b_at) / m.near.size
+                let steps = if long <= ORDINARY { 4 } else { 2 * std.f32.ceil(long / (FINE * 2.0)).to_u64() }
+                let portal = Portal { a: key.0, b: key.1, a_at, b_at, count: std.num.clamp(steps + 1, 3, MOST_PLACES).to_u32() }
+                let e = m.spare.portals.pop() ?? m.portals.len().to_u32()
+                if e.to_u64() == m.portals.len() { m.portals.push(portal) } else { m.portals[e.to_u64()] = portal }
+                let j = other.1.to_u64()
+                m.sides[i].portal = e
+                m.sides[j].portal = e
+                m.sides[i].beyond = other.0
+                m.sides[j].beyond = id
+                m.polys[p].exits += 1
+                m.polys[other.0.to_u64()].exits += 1
+                m.walls_at[a.to_u64()] -= 2
+                m.walls_at[b.to_u64()] -= 2
+            } else { waiting.insert(key, (id, i.to_u32())) }
+        }
+    }
+}
+
+/// Finds the links and the connected pieces again, after polygons came or went.
+priv fn settle(mut m: Mesh) {
+    attach_links(mut m)
+    lay_places(mut m)
+    let n = m.polys.len()
+    for p in 0..n { m.part[p] = NONE }
+    // A link leads one way, and for this both its ends are joined.
+    let back: Map<u32, Vec<u32>> = Map.new()
+    for h in m.hops {
+        let list = back.get(h.to.poly) ?? []
+        list.push(h.from.poly)
+        back.insert(h.to.poly, move list)
+    }
+    let open: Vec<u32> = []
+    for start in 0..n {
+        if m.part[start] != NONE || m.polys[start].last == m.polys[start].first { continue }
+        m.part[start] = start.to_u32()
+        open.push(start.to_u32())
+        while !open.is_empty() {
+            let p = (open.pop() ?? NONE).to_u64()
+            for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() { reach_part(mut m.part, mut open, m.sides[i].beyond, start.to_u32()) }
+            if m.hops.is_empty() { continue }
+            let h = m.polys[p].hop
+            while h != NONE {
+                reach_part(mut m.part, mut open, m.hops[h.to_u64()].to.poly, start.to_u32())
+                h = m.hops[h.to_u64()].next
+            }
+            if back.get_view(p.to_u32()) is .Some(list) { for q in list { reach_part(mut m.part, mut open, q, start.to_u32()) } }
+        }
+    }
+}
+
+/// Lists the places on every shared edge.
+priv fn lay_places(mut m: Mesh) {
+    m.places.clear()
+    // By point: whether a way can bend there, because of a wall or because different ground meets.
+    let bends = [w > 0 for w in m.walls_at]
+    let ground = Vec.filled<u32>(m.points.len(), NONE)
+    for p in m.polys {
+        for i in p.first.to_u64()..p.last.to_u64() {
+            let v = m.sides[i].point.to_u64()
+            if ground[v] == NONE { ground[v] = p.area } else if ground[v] != p.area { bends[v] = true }
+        }
+    }
+    for e in 0..m.portals.len() {
+        let p = m.portals[e]
+        m.portals[e].base = m.places.len().to_u32()
+        for k in 0..p.count { m.places.push(Place { at: p.a_at.lerp(p.b_at, k.to_f32() / (p.count - 1).to_f32()), edge: e.to_u32() }) }
+        m.portals[e].a_bends = p.count > 0 && bends[p.a.to_u64()]
+        m.portals[e].b_bends = p.count > 0 && bends[p.b.to_u64()]
+    }
+}
+
+priv fn reach_part(mut part: Vec<u32>, mut open: Vec<u32>, q: u32, name: u32) {
+    if q == NONE || part[q.to_u64()] != NONE { return }
+    part[q.to_u64()] = name
+    open.push(q)
+}
+
+/// How many polygon numbers there are. On a mesh that was patched some of them can be free, and `outline` is empty
+/// for those.
+pub fn Mesh.len(m: Mesh) -> u64 { m.polys.len() }
+
+/// How many polygons there are.
+pub fn Mesh.count(m: Mesh) -> u64 { m.polys.len() - m.spare.polys.len() }
+
+/// The corners of a polygon, anticlockwise in plan. Empty when there is no such polygon.
+pub fn Mesh.outline(m: Mesh, poly: u32) -> Vec<math.Vec3> {
+    let p = poly.to_u64()
+    if p >= m.polys.len() { return [] }
+    [m.sides[i].at for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64()]
+}
+
+/// The area number of a polygon, or `NOWHERE` when there is no such polygon.
+pub fn Mesh.area_of(m: Mesh, poly: u32) -> u32 { if poly.to_u64() < m.polys.len() && m.polys[poly.to_u64()].stamp != 0 { m.polys[poly.to_u64()].area } else { NOWHERE } }
+
+/// Gives a polygon another area number, for a door that shuts or a floor that burns. Walkers that are already on
+/// their way notice within a third of a second. A polygon that does not exist is a problem in `problems`.
+pub fn Mesh.set_area(mut m: Mesh, poly: u32, area: u32) {
+    let p = poly.to_u64()
+    if p >= m.polys.len() || m.polys[p].stamp == 0 {
+        note(mut m.trouble, "`set_area` was refused: ${no_polygon(m, poly)}")
+        return
+    }
+    if m.polys[p].area == area { return }
+    count_area(mut m, m.polys[p].area, false)
+    count_area(mut m, area, true)
+    m.polys[p].area = area
+    lay_places(mut m)
+    let (lo, hi) = around(m, p)
+    note_change(mut m, lo, hi)
+    let _ = next_stamp(mut m, poly)
+}
 
 /// The edges with no polygon on the other side, as pairs of points.
 pub fn Mesh.walls(m: Mesh) -> Vec<(math.Vec3, math.Vec3)> {
     let out: Vec<(math.Vec3, math.Vec3)> = []
     for p in 0..m.len() {
-        for i in m.first[p].to_u64()..m.first[p + 1].to_u64() {
-            if m.portal[i] == NONE { out.push((m.points[m.corner[i].to_u64()], m.points[m.corner[after(m, p, i)].to_u64()])) }
+        for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+            if m.sides[i].portal == NONE { out.push((m.sides[i].at, m.sides[after(m, p, i)].at)) }
         }
     }
     out
 }
 
 /// The place in `corner` that follows `i` around polygon `p`.
-priv fn after(m: Mesh, p: u64, i: u64) -> u64 { if i + 1 == m.first[p + 1].to_u64() { m.first[p].to_u64() } else { i + 1 } }
+@inline
+priv fn after(m: Mesh, p: u64, i: u64) -> u64 { if i + 1 == m.polys[p].last.to_u64() { m.polys[p].first.to_u64() } else { i + 1 } }
+
+/// The place in `sides` before `i` around polygon `p`.
+@inline
+priv fn before(m: Mesh, p: u64, i: u64) -> u64 { if i == m.polys[p].first.to_u64() { m.polys[p].last.to_u64() - 1 } else { i - 1 } }
+
+@inline
+priv fn corner_place(m: Mesh, i: u64) -> math.Vec3 { m.sides[i].at }
 
 /// The point of a polygon nearest to `at` in plan, on the polygon's surface.
 priv fn nearest_on(m: Mesh, poly: u32, at: math.Vec3) -> math.Vec3 {
     let p = poly.to_u64()
-    let lo = m.first[p].to_u64()
-    let hi = m.first[p + 1].to_u64()
+    let lo = m.polys[p].first.to_u64()
+    let hi = m.polys[p].last.to_u64()
     let inside = true
-    let best = m.points[m.corner[lo].to_u64()]
+    let best = corner_place(m, lo)
     let least = std.f32.INFINITY
+    let a = corner_place(m, hi - 1)
     for i in lo..hi {
-        let a = m.points[m.corner[i].to_u64()]
-        let b = m.points[m.corner[after(m, p, i)].to_u64()]
-        if side(a, b, at) >= 0.0 { continue }
-        inside = false
-        let dx = b.x - a.x
-        let dz = b.z - a.z
-        let along = dx * dx + dz * dz
-        let t = if along > 0.0 { std.f32.clamp(((at.x - a.x) * dx + (at.z - a.z) * dz) / along, 0.0, 1.0) } else { 0.0 }
-        let q = a.lerp(b, t)
-        let gap = (q.x - at.x) * (q.x - at.x) + (q.z - at.z) * (q.z - at.z)
-        if gap < least {
-            least = gap
-            best = q
+        let b = corner_place(m, i)
+        if side(a, b, at) < 0.0 {
+            inside = false
+            let dx = b.x - a.x
+            let dz = b.z - a.z
+            let along = dx * dx + dz * dz
+            let t = if along > 0.0 { std.f32.clamp(((at.x - a.x) * dx + (at.z - a.z) * dz) / along, 0.0, 1.0) } else { 0.0 }
+            let q = a.lerp(b, t)
+            let gap = (q.x - at.x) * (q.x - at.x) + (q.z - at.z) * (q.z - at.z)
+            if gap < least {
+                least = gap
+                best = q
+            }
         }
+        a = b
     }
-    if !inside { return best }
-    let a = m.points[m.corner[lo].to_u64()]
-    for i in lo + 1..hi - 1 {
-        let b = m.points[m.corner[i].to_u64()]
-        let c = m.points[m.corner[i + 1].to_u64()]
+    if inside { math.Vec3.new(at.x, height_on(m, p, at), at.z) } else { best }
+}
+
+/// The height of a polygon's surface at a place inside it in plan.
+priv fn height_on(m: Mesh, p: u64, at: math.Vec3) -> f32 {
+    let lo = m.polys[p].first.to_u64()
+    let a = corner_place(m, lo)
+    for i in lo + 1..m.polys[p].last.to_u64() - 1 {
+        let b = corner_place(m, i)
+        let c = corner_place(m, i + 1)
         let whole = side(a, b, c)
         if whole <= 0.0 || side(a, c, at) > 0.0 { continue }
         let v = side(c, a, at) / whole
         let w = side(a, b, at) / whole
-        let y = a.y.to_f64() * (1.0 - v - w) + b.y.to_f64() * v + c.y.to_f64() * w
-        return math.Vec3.new(at.x, y.to_f32(), at.z)
+        return (a.y.to_f64() * (1.0 - v - w) + b.y.to_f64() * v + c.y.to_f64() * w).to_f32()
     }
-    math.Vec3.new(at.x, a.y, at.z)
+    a.y
 }
 
 /// The place on the mesh nearest to `at`, no further away than `reach`. On a mesh with several floors
-/// it is the nearest floor.
+/// it is the nearest floor. `None` also when a number is not finite.
 pub fn Mesh.locate(m: Mesh, at: math.Vec3, reach: f32) -> Option<Spot> {
-    let best: Option<Spot> = .None
+    if !(reach >= 0.0) || !at.is_finite() { return .None }
+    let best = Spot { poly: NONE, pos: at }
     let least = reach * reach
-    let b = m.buckets
+    let b = m.near
     for z in bucket_row(b, at.z - reach)..=bucket_row(b, at.z + reach) {
         for x in bucket_column(b, at.x - reach)..=bucket_column(b, at.x + reach) {
-            let cell = z * b.across + x
-            for k in b.first[cell].to_u64()..b.first[cell + 1].to_u64() {
-                let pos = nearest_on(m, b.polys[k], at)
+            let entry = b.head[z * b.across + x]
+            while entry != NONE {
+                let poly = b.poly[entry.to_u64()]
+                entry = b.next[entry.to_u64()]
+                let pos = nearest_on(m, poly, at)
                 let gap = pos.distance_sq(at)
-                if gap < least || (gap == least && best.is_none()) {
+                // Of two that are equally near, the lower number wins, whatever order they were added in.
+                if gap < least || (gap == least && poly < best.poly) {
                     least = gap
-                    best = .Some(Spot { poly: b.polys[k], pos })
+                    best = Spot { poly, pos }
                 }
             }
         }
     }
-    best
+    if best.poly == NONE { .None } else { .Some(Spot { stamp: m.polys[best.poly.to_u64()].stamp, ..best }) }
 }
 
 /// A way between two places that the surface does not join, such as a jump, a ladder or a teleporter.
@@ -302,23 +625,55 @@ pub struct Link {
     pub both_ways: bool = false
     /// How far each end may be from the mesh.
     pub reach: f32 = 1.0
+    /// The game's own number for what it takes to cross it. `Terrain.links` says who can.
+    pub kind: u32 = 0
 }
 
 /// Adds a link: `m.add_link(from: ledge, to: ground, cost: 2.0)`. It answers false, and adds nothing,
-/// when an end is not on the mesh.
+/// when an end is not on the mesh, and `problems` says which.
+///
+/// When `Level.patch` changes the ground under an end, the link is found again there. While an end has no ground,
+/// nobody takes it.
 pub fn Mesh.add_link(mut m: Mesh, link: Link) -> bool {
-    let .Some(a) = m.locate(link.from, link.reach) else { return false }
-    let .Some(b) = m.locate(link.to, link.reach) else { return false }
-    add_hop(mut m, a, b, link.cost.to_f64())
-    if link.both_ways { add_hop(mut m, b, a, link.cost.to_f64()) }
+    if link_fault(m, link) is .Some(why) {
+        note(mut m.trouble, "`add_link` was refused: $why")
+        return false
+    }
+    m.links.push(link)
+    settle(mut m)
+    let _ = next_stamp(mut m, 0)
     true
 }
 
-priv fn add_hop(mut m: Mesh, from: Spot, to: Spot, cost: f64) {
+/// How many links there are, with those that have no ground now.
+pub fn Mesh.link_count(m: Mesh) -> u64 { m.links.len() }
+
+/// Takes away every link that `out` answers true for.
+pub fn Mesh.remove_links(mut m: Mesh, out: Link -> bool) {
+    m.links.retain { l => !out(l) }
+    settle(mut m)
+    let _ = next_stamp(mut m, 0)
+}
+
+priv fn attach_links(mut m: Mesh) {
+    if m.links.is_empty() && m.hops.is_empty() { return }
+    m.hops.clear()
+    m.least_hop = 1.0
+    for p in 0..m.polys.len() { m.polys[p].hop = NONE }
+    for k in 0..m.links.len() {
+        let l = m.links[k]
+        let .Some(a) = m.locate(l.from, l.reach) else { continue }
+        let .Some(b) = m.locate(l.to, l.reach) else { continue }
+        add_hop(mut m, a, b, l)
+        if l.both_ways { add_hop(mut m, b, a, l) }
+    }
+}
+
+priv fn add_hop(mut m: Mesh, from: Spot, to: Spot, l: Link) {
     let length = apart(from.pos, to.pos)
-    if length > 0.0 { m.least_hop = std.f64.min(m.least_hop, cost / length) }
-    m.hops.push(Hop { from, to, cost, next: m.first_hop[from.poly.to_u64()] })
-    m.first_hop[from.poly.to_u64()] = (m.hops.len() - 1).to_u32()
+    if length > 0.0 { m.least_hop = std.f64.min(m.least_hop, l.cost.to_f64() / length) }
+    m.hops.push(Hop { from, to, cost: l.cost.to_f64(), kind: l.kind, next: m.polys[from.poly.to_u64()].hop })
+    m.polys[from.poly.to_u64()].hop = (m.hops.len() - 1).to_u32()
 }
 
 /// Where a ray along the surface ended.
@@ -348,8 +703,16 @@ priv fn beside_edge(a: math.Vec3, b: math.Vec3, from: math.Vec3, to: math.Vec3, 
 }
 
 /// Walks straight from `from` towards `to` along the surface, until it arrives or a wall stops it. A ray
-/// that passes exactly through the corner of a wall may be stopped there.
+/// that touches the corner of a wall, or runs along a wall, goes on.
+///
+/// From a spot that is not on this mesh it is stopped at once, and `Mesh.fault` says why.
 pub fn Mesh.ray(m: Mesh, from: Spot, to: math.Vec3) -> Ray {
+    if !fits(m, from) || !to.is_finite() { return Ray { end: from, blocked: true, share: 0.0 } }
+    cast(m, from, to)
+}
+
+/// `Mesh.ray` for a spot that is known to be on this mesh.
+priv fn cast(m: Mesh, from: Spot, to: math.Vec3) -> Ray {
     let poly = from.poly
     let came = NONE
     let share: f64 = 0.0
@@ -358,10 +721,10 @@ pub fn Mesh.ray(m: Mesh, from: Spot, to: math.Vec3) -> Ray {
         let least: f64 = 1.0
         let miss = std.f64.INFINITY
         let out: u64 = std.u64.MAX
-        for i in m.first[p].to_u64()..m.first[p + 1].to_u64() {
-            if came != NONE && m.portal[i] == came { continue }
-            let a = m.points[m.corner[i].to_u64()]
-            let b = m.points[m.corner[after(m, p, i)].to_u64()]
+        for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+            if came != NONE && m.sides[i].portal == came { continue }
+            let a = corner_place(m, i)
+            let b = corner_place(m, after(m, p, i))
             let end = side(a, b, to)
             if end >= 0.0 { continue }
             let start = std.f64.max(side(a, b, from.pos), 0.0)
@@ -369,34 +732,75 @@ pub fn Mesh.ray(m: Mesh, from: Spot, to: math.Vec3) -> Ray {
             if out != std.u64.MAX && t > least + SAME { continue }
             // Edges in one line are all crossed at the same moment. The way out is the one that holds the
             // crossing, and at a corner it is the one that leads on.
-            let off = beside_edge(a, b, from.pos, to, t) + (if m.portal[i] == NONE { SAME } else { 0.0 })
+            let off = beside_edge(a, b, from.pos, to, t) + (if m.sides[i].portal == NONE { SAME } else { 0.0 })
             if out == std.u64.MAX || t < least - SAME || off < miss {
                 least = t
                 miss = off
                 out = i
             }
         }
-        if out == std.u64.MAX { return Ray { end: Spot { poly, pos: nearest_on(m, poly, to) }, blocked: false, share: 1.0 } }
+        if out == std.u64.MAX { return Ray { end: Spot { poly, pos: nearest_on(m, poly, to), stamp: m.polys[p].stamp }, blocked: false, share: 1.0 } }
         share = std.f64.max(share, least)
-        if m.portal[out] == NONE {
+        if m.sides[out].portal == NONE {
             let at = from.pos.lerp(to, share.to_f32())
-            let along = m.points[m.corner[after(m, p, out)].to_u64()].sub(m.points[m.corner[out].to_u64()])
+            // Exactly at the end of the wall, the way may go on in another polygon round the corner.
+            let a = corner_place(m, out)
+            let b = corner_place(m, after(m, p, out))
+            let at_start = near_plan(at, a)
+            if at_start || near_plan(at, b) {
+                let next = round_corner(m, p, out, at_start, at, to)
+                if next != NONE {
+                    came = NONE
+                    poly = next
+                    continue
+                }
+            }
+            let along = corner_place(m, after(m, p, out)).sub(corner_place(m, out))
             let wall = math.Vec2.new(along.x, along.z).normalize_or_zero()
-            return Ray { end: Spot { poly, pos: nearest_on(m, poly, at) }, blocked: true, share: share.to_f32(), wall }
+            return Ray { end: Spot { poly, pos: nearest_on(m, poly, at), stamp: m.polys[p].stamp }, blocked: true, share: share.to_f32(), wall }
         }
-        came = m.portal[out]
-        poly = across(m.portals[came.to_u64()], poly)
+        came = m.sides[out].portal
+        poly = m.sides[out].beyond
     }
     Ray { end: from, blocked: true, share: 0.0 }
 }
 
+/// Whether two places are one, apart from rounding. Far from the origin numbers are coarser.
+priv fn near_plan(a: math.Vec3, b: math.Vec3) -> bool { (a.x - b.x).abs() + (a.z - b.z).abs() < 0.00001 + (b.x.abs() + b.z.abs()) * 0.00000025 }
+
+/// The polygon round a corner that the way to `to` leads into, or `NONE`. The corner is the start or the end of the wall
+/// `wall` of polygon `p`, and the polygons around it are looked at away from that wall. `at` is where the way meets the
+/// corner, apart from rounding.
+priv fn round_corner(m: Mesh, p: u64, wall: u64, at_start: bool, at: math.Vec3, to: math.Vec3) -> u32 {
+    let q = p
+    let side_at = if at_start { before(m, p, wall) } else { after(m, p, wall) }
+    let v = corner_place(m, if at_start { wall } else { side_at })
+    // The way as it would go exactly through the corner. Otherwise a short step that starts a hair beside it points into
+    // the block, and whoever takes such steps stands there for ever.
+    let aim = math.Vec3.new(to.x + (v.x - at.x), to.y, to.z + (v.z - at.z))
+    for _ in 0..64 {
+        let e = m.sides[side_at].portal
+        if e == NONE { return NONE }
+        q = m.sides[side_at].beyond.to_u64()
+        let j = m.polys[q].first.to_u64()
+        while m.sides[j].portal != e { j += 1 }
+        let (into, away) = if at_start { (before(m, q, j), j) } else { (j, after(m, q, j)) }
+        if side(corner_place(m, into), v, aim) >= 0.0 && side(v, corner_place(m, after(m, q, away)), aim) >= 0.0 { return q.to_u32() }
+        side_at = if at_start { into } else { away }
+    }
+    NONE
+}
+
 /// Moves towards `to` along the surface and slides along the walls in the way. The answer is always on
-/// the mesh.
-pub fn Mesh.slide(m: Mesh, from: Spot, to: math.Vec3) -> Spot {
+/// the mesh. From a spot that is not on this mesh nothing moves.
+pub fn Mesh.slide(m: Mesh, from: Spot, to: math.Vec3) -> Spot { if fits(m, from) && to.is_finite() { glide(m, from, to) } else { from } }
+
+/// `Mesh.slide` for a spot that is known to be on this mesh.
+priv fn glide(m: Mesh, from: Spot, to: math.Vec3) -> Spot {
     let at = from
     let target = to
     for _ in 0..3 {
-        let r = m.ray(at, target)
+        let r = cast(m, at, target)
         at = r.end
         if !r.blocked { return at }
         let left = math.Vec2.new(target.x - at.pos.x, target.z - at.pos.z)
@@ -409,19 +813,23 @@ pub fn Mesh.slide(m: Mesh, from: Spot, to: math.Vec3) -> Spot {
 /// Adds the walls within `reach` of a place that belong to the surface around it. A wall of another floor, or behind a
 /// wall, is left out.
 pub fn Mesh.walls_near(m: Mesh, from: Spot, reach: f32, mut out: Vec<(math.Vec3, math.Vec3)>) {
-    let open: Vec<u32> = [from.poly]
+    let open: Vec<u32> = []
+    if fits(m, from) { collect_walls(m, from, reach, mut open, mut out) }
+}
+
+/// `Mesh.walls_near` for a spot that is known to be on this mesh. `open` is working memory.
+priv fn collect_walls(m: Mesh, from: Spot, reach: f32, mut open: Vec<u32>, mut out: Vec<(math.Vec3, math.Vec3)>) {
+    open.clear()
+    open.push(from.poly)
     let k: u64 = 0
     while k < open.len() {
         let p = open[k].to_u64()
         k += 1
-        for i in m.first[p].to_u64()..m.first[p + 1].to_u64() {
-            let a = m.points[m.corner[i].to_u64()]
-            let b = m.points[m.corner[after(m, p, i)].to_u64()]
+        for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+            let a = corner_place(m, i)
+            let b = corner_place(m, after(m, p, i))
             if gap_to_edge(from.pos, a, b) > reach { continue }
-            if m.portal[i] == NONE { out.push((a, b)) } else {
-                let next = across(m.portals[m.portal[i].to_u64()], p.to_u32())
-                if !open.contains(next) { open.push(next) }
-            }
+            if m.sides[i].portal == NONE { out.push((a, b)) } else if !open.contains(m.sides[i].beyond) { open.push(m.sides[i].beyond) }
         }
     }
 }
@@ -434,16 +842,18 @@ priv fn gap_to_edge(at: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
     plan(a).add(edge.scale(t)).distance(plan(at))
 }
 
-/// A number that differs when two meshes differ, for a dump that cannot list every polygon.
+/// A number that differs when two meshes differ, also in how their polygons are numbered, for a dump that cannot list
+/// every polygon.
 @overflow(wrap)
 pub fn Mesh.checksum(m: Mesh) -> u64 {
     let sum: u64 = 14_695_981_039_346_656_037
-    for p in m.points { for x in [p.x, p.y, p.z] { sum = (sum ^ (x * 4096.0).to_i64().to_u64()) * 1_099_511_628_211 } }
-    for x in m.first { sum = (sum ^ x.to_u64()) * 1_099_511_628_211 }
-    for x in m.corner { sum = (sum ^ x.to_u64()) * 1_099_511_628_211 }
-    for x in m.area { sum = (sum ^ x.to_u64()) * 1_099_511_628_211 }
+    for p in 0..m.polys.len() {
+        sum = (sum ^ m.polys[p].area.to_u64()) * 1_099_511_628_211
+        for i in m.polys[p].first.to_u64()..m.polys[p].last.to_u64() {
+            let q = corner_place(m, i)
+            for x in [q.x, q.y, q.z] { sum = (sum ^ (x * 4096.0).to_i64().to_u64()) * 1_099_511_628_211 }
+        }
+    }
     for h in m.hops { sum = (sum ^ (h.from.poly.to_u64() * 65_537 + h.to.poly.to_u64())) * 1_099_511_628_211 }
     sum
 }
-
-priv fn across(p: Portal, poly: u32) -> u32 { if p.one == poly { p.two } else { p.one } }

@@ -16,8 +16,11 @@ pub enum Travel {
     Jumping
     /// It reached its goal, or came as close as the others there let it.
     Arrived
-    /// There is no way to its goal, or it is not on the mesh.
+    /// There is no way to its goal, or it is not on the mesh. `Walker.why` says which.
     Lost
+    /// There is no way to its goal, and it stands at the nearest place that can be reached. Only a walker with
+    /// `nearest` ends so.
+    Short
 }
 
 /// Something that walks the mesh.
@@ -25,14 +28,21 @@ pub enum Travel {
 pub struct Walker {
     pub pos: math.Vec3
     pub speed: f32 = 3.0
+    /// How wide it is among the others. The mesh keeps the radius of its `Body` from the walls.
     pub radius: f32 = 0.4
     /// How fast it moves, in plan. `step` writes it.
     pub velocity: math.Vec2 = math.Vec2.ZERO
     pub travel: Travel = Travel.Idle
     /// True while the game moves it, for example by physics. `step` then writes `velocity` and leaves `pos` alone.
     pub driven: bool = false
+    /// Which kind of body it has: 0 for the ground's own mesh, or a number that `Ground.add_body` answered.
+    pub body: u32 = 0
+    /// Whether it goes to the nearest place that can be reached when there is no way to its goal.
+    pub nearest: bool = false
     /// The polygon under it, or `NOWHERE` before the first step.
     pub poly: u32 = NOWHERE
+    /// Which polygon had that number when it stepped on it.
+    pub stamp: u32 = 0
     pub goal: math.Vec3 = math.Vec3.ZERO
     /// True while it waits for a way. It keeps to its old one meanwhile.
     pub waiting: bool = false
@@ -47,23 +57,28 @@ pub struct Walker {
     pub stalled: u32 = 0
     /// How often it has given up a spot since it was sent.
     pub tries: u32 = 0
+    /// Whether the place around its goal is full, and it touches one of those who stand there.
+    pub held_up: bool = false
+    /// How many changes of the mesh it knows about, and which state of the mesh that was.
+    pub noticed: u64 = 0
+    pub known: u64 = 0
 }
 
 /// A walker that comes no closer for this many steps gives up on the spot, one second.
 priv const PATIENCE: u32 = 60
+/// After this many steps without progress it asks those who stand in its way to step aside.
+priv const PRESSING: u32 = 15
 /// Near its goal it gives up sooner.
-priv const PATIENCE_NEAR: u32 = 20
-/// How near that is, in radii. It grows by as much with every try, because others may fill the place around the goal.
-priv const CROWDED: f32 = 8.0
-
+priv const PATIENCE_NEAR: u32 = 2
+/// This near a corner a walker stands on it, also when it has no radius.
+priv const ON_CORNER: f32 = 0.002
 /// How near a corner a walker may cut it, in radii.
 priv const CORNER: f32 = 10.0
+/// How far from the mesh a walker or a goal may be to belong to it.
+priv const STRAY: f32 = 2.0
 
-/// Whether a walker is so near its goal that whoever is in the way is probably there to stay.
-priv fn near_goal(w: Walker) -> bool {
-    w.travel == Travel.Walking && w.next.to_u64() + 1 == w.route.points.len()
-        && plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= w.radius * CROWDED * (w.tries + 1).to_f32()
-}
+/// Whether a walker is as near its goal as the others there let it come.
+priv fn near_goal(w: Walker) -> bool { w.held_up && w.travel == Travel.Walking && w.next.to_u64() + 1 == w.route.points.len() }
 
 /// Sends a walker somewhere. The way is found in one of the next steps. It keeps its place in the queue when
 /// it is sent somewhere else while it waits.
@@ -82,41 +97,182 @@ pub fn Walker.halt(mut w: Walker) {
     if w.travel != Travel.Jumping { w.travel = .Idle }
 }
 
+/// What is wrong with a walker's own numbers, and what to do. `None` when nothing is. `nav.step` leaves such a walker
+/// alone, and notes the same text in `Part.problems`.
+pub fn Walker.fault(w: Walker, ground: Ground) -> Option<str> {
+    if !w.pos.is_finite() { return .Some("its `pos` is (${w.pos.x}, ${w.pos.y}, ${w.pos.z}). Look for the division by zero it came from") }
+    if !(w.speed >= 0.0) || !w.speed.is_finite() { return .Some("its `speed` is ${w.speed}. Give 0 or more, in units a second") }
+    if !(w.radius >= 0.0) || !w.radius.is_finite() { return .Some("its `radius` is ${w.radius}. Give 0 or more, in units") }
+    if w.body.to_u64() > ground.more.len() { return .Some("its `body` is ${w.body}, and the ground has ${ground.more.len() + 1} kinds, which count from 0. Use the number that `Ground.add_body` answered") }
+    .None
+}
+
+/// Why a walker is `Lost` or `Short`, in words. Empty when it is neither.
+pub fn Walker.why(w: Walker, ground: Ground) -> str {
+    if w.travel == Travel.Short { return "no way leads to its goal. It stands ${w.route.short_by} units away from it, at the nearest place that can be reached" }
+    if w.travel != Travel.Lost { return "" }
+    if w.fault(ground) is .Some(why) { return why }
+    let m = mesh_of(ground, w.body)
+    if m.count() == 0 { return "the ground is empty. Give it a mesh, for example with `Ground.of(soup, body)`" }
+    if !w.goal.is_finite() { return "its goal is (${w.goal.x}, ${w.goal.y}, ${w.goal.z}), and that is no place" }
+    if m.locate(w.pos, STRAY).is_none() { return "it is at (${w.pos.x}, ${w.pos.y}, ${w.pos.z}), and no ground is within $STRAY of it" }
+    if m.locate(w.goal, STRAY).is_none() { return "its goal is (${w.goal.x}, ${w.goal.y}, ${w.goal.z}), and no ground is within $STRAY of it" }
+    "no way leads from (${w.pos.x}, ${w.pos.y}, ${w.pos.z}) to (${w.goal.x}, ${w.goal.y}, ${w.goal.z}). Join the two places with `add_link`, or set `nearest` to go as close as it can"
+}
+
+/// The mesh, the costs and the level for one more kind of body.
+pub struct Layer {
+    pub mesh: Mesh = Mesh.new()
+    pub terrain: Terrain = Terrain {}
+    pub level: Level = Level {}
+}
+
 /// What the walkers walk on.
+///
+/// `w.nav.ground = nav.Ground.of(soup, nav.Body { radius: 0.4 })` keeps the level with its mesh. Then `add_box` and
+/// `remove` change it while the game runs, and `nav.step` builds the touched tiles again, `Traffic.tiles` in each step.
+/// A game with a mesh of its own writes to `ground.mesh`, and that mesh stays as it is.
 pub struct Ground {
     pub mesh: Mesh = Mesh.new()
     pub terrain: Terrain = Terrain {}
+    /// What the mesh was built from. It is empty for a mesh that never changes.
+    pub level: Level = Level {}
+    /// The same level for other kinds of body: see `add_body`.
+    pub more: Vec<Layer> = []
 }
 
-/// A dump names the mesh by its size and its checksum.
+/// Ground for characters with this body, from the triangles of a level.
+pub fn Ground.of(soup: Soup, body: Body, detail: Detail = Detail {}) -> Ground {
+    let level = Level.new(soup, body, detail)
+    let mesh = level.build()
+    Ground { mesh, level }
+}
+
+/// How another kind of body gets about.
+pub struct Gait {
+    pub detail: Detail = Detail {}
+    /// What it can enter and which links it can take.
+    pub terrain: Terrain = Terrain {}
+}
+
+/// Builds the same level for another kind of body, with the obstacles and links it has now. It answers the number for
+/// `Walker.body`: `let ogre = ground.add_body(nav.Body { radius: 1.2, height: 3.0 })`.
+pub fn Ground.add_body(mut g: Ground, body: Body, how: Gait = Gait {}) -> u32 {
+    let level = Level.new(g.level.soup, body, how.detail)
+    level.things = g.level.things.clone()
+    level.made = g.level.made
+    let mesh = level.build()
+    for l in g.mesh.links { let _ = mesh.add_link(l) }
+    g.more.push(Layer { mesh, terrain: Terrain { cost: how.terrain.cost.clone(), links: how.terrain.links.clone() }, level })
+    g.more.len().to_u32()
+}
+
+/// The mesh for a kind of body.
+priv fn mesh_of(g: Ground, body: u32) -> view Mesh from { g } { if body == 0 { g.mesh } else { g.more[body.to_u64() - 1].mesh } }
+priv fn terrain_of(g: Ground, body: u32) -> view Terrain from { g } { if body == 0 { g.terrain } else { g.more[body.to_u64() - 1].terrain } }
+
+/// Puts a box into the level, for every kind of body. See `Level.add_box`.
+pub fn Ground.add_box(mut g: Ground, lo: math.Vec3, hi: math.Vec3, how: Standing = Standing {}) -> ObstacleId {
+    for l in mut g.more { let _ = l.level.add_box(lo, hi, how) }
+    g.level.add_box(lo, hi, how)
+}
+
+/// Puts an upright cylinder into the level, for every kind of body. See `Level.add_disc`.
+pub fn Ground.add_disc(mut g: Ground, at: math.Vec3, radius: f32, height: f32, how: Standing = Standing {}) -> ObstacleId {
+    for l in mut g.more { let _ = l.level.add_disc(at, radius, height, how) }
+    g.level.add_disc(at, radius, height, how)
+}
+
+/// Takes an obstacle away again. False when there is no such obstacle.
+pub fn Ground.remove(mut g: Ground, id: ObstacleId) -> bool {
+    for l in mut g.more { let _ = l.level.remove(id) }
+    g.level.remove(id)
+}
+
+/// Adds a link for every kind of body. It answers whether both ends are on the ground of the first one.
+pub fn Ground.add_link(mut g: Ground, link: Link) -> bool {
+    for l in mut g.more { let _ = l.mesh.add_link(link) }
+    g.mesh.add_link(link)
+}
+
+/// Gives a cell of ground that `Grid.to_ground` made another cost, 0 for a wall. The next steps build its tile again.
+pub fn Ground.set_cell(mut g: Ground, c: Cell, cost: u32) {
+    if g.level.grid.width == 0 || c.x >= g.level.grid.width || c.y >= g.level.grid.height {
+        note(mut g.level.trouble, "`set_cell` was refused: cell (${c.x}, ${c.y}) is not on the grid of this ground, which is ${g.level.grid.width} by ${g.level.grid.height} cells. Only `Grid.to_ground` makes ground from a grid")
+        return
+    }
+    if g.level.grid.cost_at(c) == cost { return }
+    g.level.grid.set_cost(c, cost)
+    if cost > 0 && !g.level.costs.contains(cost) {
+        g.level.costs.push(cost)
+        g.terrain.cost.push(cost.to_f32())
+    }
+    let at = math.Vec3.new((c.x.to_f32() + 0.5) * g.level.detail.cell, 0.0, (c.y.to_f32() + 0.5) * g.level.detail.cell)
+    disturb(mut g.level, at, at)
+}
+
+/// Builds waiting tiles again, at most `tiles` for each kind of body, and answers how many still wait. `nav.step` does it.
+pub fn Ground.patch(mut g: Ground, tiles: u64) -> u64 {
+    let left = g.level.patch(mut g.mesh, tiles)
+    for l in mut g.more {
+        let level = std.mem.replace(mut l.level, Level {})
+        left += level.patch(mut l.mesh, tiles)
+        l.level = move level
+    }
+    left
+}
+
+/// Everything that was refused on this ground, oldest first for each mesh.
+pub fn Ground.problems(g: Ground) -> Vec<str> {
+    let out = g.level.problems()
+    for p in g.mesh.problems() { if !out.contains(p) { out.push(p.clone()) } }
+    for l in g.more {
+        for p in l.level.problems() { if !out.contains(p) { out.push(p.clone()) } }
+        for p in l.mesh.problems() { if !out.contains(p) { out.push(p.clone()) } }
+    }
+    out
+}
+
+/// A dump names each mesh by its size and its checksum.
 impl sack.Dump for Ground {
     fn dump(g: Ground, mut out: str) {
-        out.push("{\"polygons\":${g.mesh.len()},\"checksum\":${g.mesh.checksum()}")
+        out.push("{\"polygons\":${g.mesh.count()},\"checksum\":${g.mesh.checksum()},\"waiting\":${g.level.waiting()}")
         sack.dump_member(mut out, ",\"cost\":", g.terrain.cost)
-        out.push("}")
+        out.push(",\"more\":[")
+        for k in 0..g.more.len() { out.push("${if k == 0 { "" } else { "," }}${g.more[k].mesh.checksum()}") }
+        out.push("]}")
     }
     fn about(_probe: Option<Ground>) -> str { "What the walkers walk on." }
 }
 
 /// How requests for a way are served.
 pub struct Traffic {
-    /// How many nodes of the mesh the searches of one step may visit. A search that has begun is finished, so
-    /// a step can go over by one search.
+    /// How many nodes of the mesh the searches of one step may visit. A longer search goes on in the next step.
     pub budget: u64 = 2000
+    /// How many changed tiles one step builds again, for each kind of body.
+    pub tiles: u64 = 1
     /// How walkers avoid each other.
     pub manners: Manners = Manners {}
-    /// How many nodes the last step visited.
+    /// How many nodes the last step visited. Never more than `budget`.
     pub spent: u64 = 0
     /// How many walkers still wait.
     pub queue: u64 = 0
     priv tickets: u64 = 0
+    /// Who waits, by ticket, from `head` on.
+    priv line: Vec<(u64, sack.Id)> = []
+    priv head: u64 = 0
+    /// The search that is under way, for whom, and to where.
     priv search: MeshSearch = MeshSearch.new()
+    priv who: Option<sack.Id> = Option<sack.Id>.None
+    priv sought: math.Vec3 = math.Vec3.ZERO
+    priv crowd: Crowd = Crowd {}
+    priv trouble: Vec<str> = []
 }
 
 /// A dump leaves out the working memory of the search.
 impl sack.Dump for Traffic {
     fn dump(t: Traffic, mut out: str) {
-        out.push("{\"budget\":${t.budget},\"spent\":${t.spent},\"queue\":${t.queue},\"tickets\":${t.tickets}")
+        out.push("{\"budget\":${t.budget},\"spent\":${t.spent},\"queue\":${t.queue},\"tickets\":${t.tickets},\"visited\":${t.search.visited}")
         sack.dump_member(mut out, ",\"manners\":", t.manners)
         out.push("}")
     }
@@ -134,76 +290,145 @@ pub struct Part {
     pub traffic: Traffic = Traffic {}
 }
 
+/// Everything that was refused or makes no sense, for a test and for a debug view: `assert w.nav.problems() == []`.
+pub fn Part.problems(p: Part) -> Vec<str> {
+    let out = p.ground.problems()
+    for t in p.traffic.trouble { out.push(t.clone()) }
+    out
+}
+
 /// This package's systems. `step` runs them all.
 @deriver(sack.derive_wired)
 pub trait System {
     fn run(mut w: Part, mut cx: sack.Ctx)
 }
 
-/// Finds ways for the walkers that wait, first come first served, until the budget of this step is spent.
+/// Builds tiles again where the level changed.
+@derive(System)
+pub fn patch_ground(mut ground: Ground, traffic: Traffic) { let _ = ground.patch(traffic.tiles) }
+
+/// Finds ways for the walkers that wait, first come first served, until the budget of this step is spent. A search that
+/// does not fit goes on in the next step.
 @derive(System)
 pub fn find_ways(mut walker: sack.Store<Walker>, mut traffic: Traffic, ground: Ground) {
-    let line: Vec<(u64, sack.Id)> = []
+    traffic.spent = 0
+    traffic.queue = 0
     sack.each(mut walker) { id, mut w =>
-        if w.waiting && w.travel != Travel.Jumping {
+        if w.waiting {
+            traffic.queue += 1
             if w.ticket == 0 {
                 traffic.tickets += 1
                 w.ticket = traffic.tickets
+                traffic.line.push((w.ticket, id))
             }
-            line.push((w.ticket, id))
         }
     }
-    line.sort_by { a, b => a.0.cmp(b.0) }
-    traffic.spent = 0
-    traffic.queue = line.len()
-    for (_, id) in line {
-        if traffic.spent >= traffic.budget { return }
-        walker.edit(id) { mut w =>
-            w.waiting = false
-            w.ticket = 0
-            aim_at(mut w, 1)
-            w.route = Route {}
-            w.travel = .Lost
-            if ground.mesh.locate(w.pos, 2.0) is .Some(from) && ground.mesh.locate(w.goal, 2.0) is .Some(to) {
-                w.poly = from.poly
-                if traffic.search.find(ground.mesh, from, to, ground.terrain) is .Some(r) {
-                    w.route = r
-                    w.travel = .Walking
-                }
-                traffic.spent += traffic.search.visited
+    let left = traffic.budget
+    while left > 0 {
+        if traffic.who is .None {
+            if traffic.head == traffic.line.len() { break }
+            let (ticket, id) = traffic.line[traffic.head]
+            // A walker that jumps has no place on the mesh yet, so it lets the others go first.
+            let ready = walker.get(id) is .Some(w) && w.waiting && w.ticket == ticket
+            if ready && walker.get(id) is .Some(w) && w.travel == Travel.Jumping {
+                traffic.line.push((ticket, id))
+                traffic.head += 1
+                if all_jump(walker, traffic) { break }
+                continue
             }
+            traffic.head += 1
+            if !ready { continue }
+            left -= 1
             traffic.spent += 1
+            walker.edit(id) { mut w => begin_way(mut w, id, mut traffic, ground) }
+            continue
         }
-        traffic.queue -= 1
+        let .Some(id) = traffic.who else { break }
+        let going = walker.get(id) is .Some(w) && w.waiting && w.fault(ground) is .None
+        if !going {
+            traffic.who = .None
+            continue
+        }
+        let before = traffic.search.visited
+        let body: u32 = if walker.get(id) is .Some(w) { w.body } else { 0 }
+        let answer = traffic.search.advance(mesh_of(ground, body), left)
+        let used = traffic.search.visited - before
+        left -= std.num.min(used, left)
+        traffic.spent += used
+        if answer == Answer.Searching { break }
+        if answer == Answer.Refused {
+            // The mesh changed under the search, so it begins again from where the walker is now.
+            if left == 0 { break }
+            left -= 1
+            traffic.spent += 1
+            walker.edit(id) { mut w => begin_way(mut w, id, mut traffic, ground) }
+            continue
+        }
+        walker.edit(id) { mut w => end_way(mut w, mut traffic, ground) }
+    }
+    if traffic.head > 256 && traffic.head * 2 > traffic.line.len() {
+        traffic.line = traffic.line.view_of()[traffic.head..].to_vec()
+        traffic.head = 0
     }
 }
 
-/// Points every walker along its way, and then lets all of them make room for each other.
-@derive(System)
-pub fn choose_velocities(mut walker: sack.Store<Walker>, ground: Ground, traffic: Traffic, time: sack.Time) {
-    if time.dt <= 0.0 { return }
-    let movers: Vec<Mover> = []
-    let fences: Vec<Fence> = []
-    let walls: Vec<(math.Vec3, math.Vec3)> = []
-    sack.each(mut walker) { id, mut w =>
-        if w.travel != Travel.Jumping {
-            if w.poly != NOWHERE {
-                walls.clear()
-                ground.mesh.walls_near(Spot { poly: w.poly, pos: w.pos }, w.speed * WALL_AHEAD, mut walls)
-                for e in walls { fences.push(Fence { who: movers.len().to_u32(), a: plan(e.0), b: plan(e.1) }) }
-            }
-            let wish = wish_of(mut w, ground, time, time.tick + id.index())
-            movers.push(Mover { pos: plan(w.pos), velocity: w.velocity, wish, radius: w.radius, speed: w.speed, calm: near_goal(w) })
-        }
+/// Whether everybody left in the queue is jumping.
+priv fn all_jump(walker: sack.Store<Walker>, t: Traffic) -> bool {
+    for k in t.head..t.line.len() { if walker.get(t.line[k].1) is .Some(w) && w.waiting && w.travel != Travel.Jumping { return false } }
+    true
+}
+
+/// Begins the search for one walker, or says that there can be none.
+priv fn begin_way(mut w: Walker, id: sack.Id, mut traffic: Traffic, ground: Ground) {
+    if w.fault(ground) is .Some(why) {
+        note(mut traffic.trouble, "walker ${id.label()} cannot go: $why")
+        lose(mut w, mut traffic)
+        return
     }
-    let chosen = avoid_fenced(movers, fences, time.dt, traffic.manners)
-    let k: u64 = 0
-    sack.each(mut walker) { _, mut w =>
-        if w.travel != Travel.Jumping {
-            w.velocity = chosen[k]
-            k += 1
-        }
+    let m = mesh_of(ground, w.body)
+    let from = m.locate(w.pos, STRAY)
+    let to = m.locate(w.goal, STRAY)
+    // Whoever settles for less than its goal may ask for a place far off the ground.
+    if to is .None && w.nearest { to = m.locate(w.goal, FAR) }
+    let .Some(a) = from else { return lose(mut w, mut traffic) }
+    let .Some(b) = to else { return lose(mut w, mut traffic) }
+    if w.stamp == 0 {
+        w.poly = a.poly
+        w.stamp = a.stamp
+        w.pos = a.pos
     }
+    traffic.who = .Some(id)
+    traffic.sought = w.goal
+    let _ = if w.nearest { traffic.search.begin_near(m, a, b, terrain_of(ground, w.body)) } else { traffic.search.begin(m, a, b, terrain_of(ground, w.body)) }
+    if traffic.search.answer == Answer.Refused { note(mut traffic.trouble, "walker ${id.label()} cannot go: ${traffic.search.why()}") }
+    if traffic.search.answer == Answer.Refused || traffic.search.answer == Answer.NoWay { lose(mut w, mut traffic) }
+}
+
+/// How far a goal may be from the ground for a walker with `nearest`.
+priv const FAR: f32 = 1000.0
+
+priv fn lose(mut w: Walker, mut traffic: Traffic) {
+    traffic.who = .None
+    traffic.queue -= 1
+    w.waiting = false
+    w.ticket = 0
+    w.route = Route {}
+    w.travel = .Lost
+}
+
+/// Hands a finished search over to its walker.
+priv fn end_way(mut w: Walker, mut traffic: Traffic, ground: Ground) {
+    let .Some(r) = traffic.search.take() else { return lose(mut w, mut traffic) }
+    traffic.who = .None
+    w.route = move r
+    w.travel = .Walking
+    w.ticket = 0
+    w.noticed = mesh_of(ground, w.body).changed
+    w.known = mesh_of(ground, w.body).mark
+    aim_at(mut w, 1)
+    // It was sent somewhere else meanwhile. This way is a start, and it asks again.
+    w.waiting = w.goal != traffic.sought
+    if !w.waiting { traffic.queue -= 1 }
 }
 
 /// Makes a point of the route the next one.
@@ -213,11 +438,113 @@ priv fn aim_at(mut w: Walker, next: u32) {
     w.stalled = 0
 }
 
+/// Points every walker along its way, and then lets all of them make room for each other.
+@derive(System)
+pub fn choose_velocities(mut walker: sack.Store<Walker>, ground: Ground, mut traffic: Traffic, time: sack.Time) {
+    if !(time.dt > 0.0) { return }
+    traffic.crowd.clear()
+    sack.each(mut walker) { id, mut w =>
+        if w.travel != Travel.Jumping && w.fault(ground) is .None {
+            let m = mesh_of(ground, w.body)
+            find_footing(mut w, m)
+            notice_changes(mut w, m)
+            let wish = wish_of(mut w, m, time, time.tick + id.index())
+            let calm = near_goal(w)
+            traffic.crowd.add(Mover { pos: plan(w.pos), velocity: w.velocity, wish, radius: w.radius, speed: w.speed, calm, height: w.pos.y, pressing: w.stalled >= PRESSING && w.travel == Travel.Walking })
+            if w.poly != NOWHERE { traffic.crowd.add_walls(m, Spot { poly: w.poly, pos: w.pos }, w.speed * time.dt * WALL_STEPS) }
+        }
+    }
+    traffic.crowd.choose_all(time.dt, traffic.manners)
+    let k: u64 = 0
+    sack.each(mut walker) { id, mut w =>
+        if w.travel != Travel.Jumping {
+            if w.fault(ground) is .Some(why) {
+                note(mut traffic.trouble, "walker ${id.label()} stands still: $why")
+                w.velocity = math.Vec2.ZERO
+            } else {
+                w.velocity = traffic.crowd.chosen[k]
+                // Somebody who stands on the way is walked round. Only a place that is full ends the walk.
+                w.held_up = traffic.crowd.held_up[k] && w.travel == Travel.Walking && w.next.to_u64() + 1 == w.route.points.len()
+                    && traffic.crowd.is_full(plan(w.route.points[w.next.to_u64()]), plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)), w.radius)
+                k += 1
+            }
+        }
+    }
+}
+
+/// Checks that the polygon under a walker is still the one it stepped on.
+priv fn find_footing(mut w: Walker, m: Mesh) {
+    if w.poly == NOWHERE { return }
+    if w.poly.to_u64() < m.polys.len() && m.polys[w.poly.to_u64()].stamp == w.stamp && w.stamp != 0 { return }
+    w.poly = NOWHERE
+    if m.locate(w.pos, STRAY) is .Some(s) && plan(s.pos).distance(plan(w.pos)) < 0.01 {
+        w.poly = s.poly
+        w.stamp = s.stamp
+    }
+}
+
+/// Has a walker look for a new way when the ground changed where its way leads, or when it had none.
+priv fn notice_changes(mut w: Walker, m: Mesh) {
+    if w.known == m.mark { return }
+    let since = w.noticed
+    let first = w.known == 0
+    w.noticed = m.changed
+    w.known = m.mark
+    if w.waiting || first { return }
+    if w.travel == Travel.Lost || w.travel == Travel.Short {
+        w.waiting = true
+        return
+    }
+    if w.travel == Travel.Walking && since > m.changed {
+        // It is another mesh altogether.
+        w.waiting = true
+        return
+    }
+    if w.travel != Travel.Walking { return }
+    if m.changed - since > REMEMBERED {
+        w.waiting = true
+        return
+    }
+    for n in since..m.changed {
+        let c = m.changes[n % REMEMBERED]
+        let from = plan(w.pos)
+        for k in w.next.to_u64()..w.route.points.len() {
+            let to = plan(w.route.points[k])
+            if crosses(from, to, c.lo, c.hi) {
+                w.waiting = true
+                return
+            }
+            from = to
+        }
+    }
+}
+
+/// Whether a line touches a rectangle.
+priv fn crosses(a: math.Vec2, b: math.Vec2, lo: math.Vec2, hi: math.Vec2) -> bool {
+    if std.f32.max(a.x, b.x) < lo.x || std.f32.min(a.x, b.x) > hi.x || std.f32.max(a.y, b.y) < lo.y || std.f32.min(a.y, b.y) > hi.y { return false }
+    let d = b.sub(a)
+    let left = false
+    let right = false
+    for q in [lo, math.Vec2.new(hi.x, lo.y), hi, math.Vec2.new(lo.x, hi.y)] {
+        let s = cross(d, q.sub(a))
+        if s >= 0.0 { left = true }
+        if s <= 0.0 { right = true }
+    }
+    left && right
+}
+
 /// Where a walker would go if it were alone. `turn` counts steps, and says on which of them the walker looks around.
-priv fn wish_of(mut w: Walker, ground: Ground, time: sack.Time, turn: u64) -> math.Vec2 {
-    if w.travel != Travel.Walking || w.route.points.is_empty() { return math.Vec2.ZERO }
+priv fn wish_of(mut w: Walker, m: Mesh, time: sack.Time, turn: u64) -> math.Vec2 {
+    if w.travel != Travel.Walking || w.route.points.len() < 2 { return math.Vec2.ZERO }
+    if w.next.to_u64() >= w.route.points.len() {
+        // Somebody wrote to it. The way is looked for again.
+        w.waiting = true
+        return math.Vec2.ZERO
+    }
     let last = (w.route.points.len() - 1).to_u32()
+    let done: Travel = if w.route.short_by > 0.0 { .Short } else { .Arrived }
     let reach = std.f32.max(w.radius * 0.25, w.speed * time.dt)
+    let here = Spot { poly: w.poly, pos: w.pos }
     while plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= reach {
         if w.route.jumps.contains(w.next) {
             w.travel = .Jumping
@@ -225,8 +552,22 @@ priv fn wish_of(mut w: Walker, ground: Ground, time: sack.Time, turn: u64) -> ma
             return math.Vec2.ZERO
         }
         if w.next == last {
-            w.travel = .Arrived
+            w.travel = done
             return math.Vec2.ZERO
+        }
+        if w.poly != NOWHERE {
+            if plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= std.f32.max(w.radius * 0.1, ON_CORNER) {
+                // As good as there. It goes exactly there, for a hair beside a corner rounding decides whether the wall is in
+                // the way, and a step may be refused where the whole way is free.
+                let s = glide(m, here, w.route.points[w.next.to_u64()])
+                w.pos = s.pos
+                w.poly = s.poly
+                w.stamp = s.stamp
+                here = s
+            } else if cast(m, here, w.route.points[w.next.to_u64() + 1]).blocked {
+                // Near a corner is not round it. While the wall still hides what comes next, it goes all the way.
+                break
+            }
         }
         aim_at(mut w, w.next + 1)
     }
@@ -234,7 +575,7 @@ priv fn wish_of(mut w: Walker, ground: Ground, time: sack.Time, turn: u64) -> ma
     // queue for one point.
     if turn % 4 == 0 && w.next < last && !w.route.jumps.contains(w.next) && w.poly != NOWHERE {
         let near = plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= w.radius * CORNER
-        if near && !ground.mesh.ray(Spot { poly: w.poly, pos: w.pos }, w.route.points[w.next.to_u64() + 1]).blocked { aim_at(mut w, w.next + 1) }
+        if near && !cast(m, here, w.route.points[w.next.to_u64() + 1]).blocked { aim_at(mut w, w.next + 1) }
     }
     let gap = plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos))
     if gap < w.closest - w.speed * time.dt * 0.1 {
@@ -242,7 +583,7 @@ priv fn wish_of(mut w: Walker, ground: Ground, time: sack.Time, turn: u64) -> ma
         w.stalled = 0
     } else { w.stalled += 1 }
     if near_goal(w) && w.stalled >= PATIENCE_NEAR {
-        w.travel = .Arrived
+        w.travel = done
         return math.Vec2.ZERO
     }
     if w.stalled >= PATIENCE {
@@ -252,48 +593,80 @@ priv fn wish_of(mut w: Walker, ground: Ground, time: sack.Time, turn: u64) -> ma
     }
     if turn % 20 == 0 && w.poly != NOWHERE && !w.waiting {
         // Others may have pushed it round a corner. Then the way it had no longer fits.
-        let r = ground.mesh.ray(Spot { poly: w.poly, pos: w.pos }, w.route.points[w.next.to_u64()])
+        let r = cast(m, here, w.route.points[w.next.to_u64()])
         if r.blocked && r.end.pos.distance(w.route.points[w.next.to_u64()]) > w.radius { w.waiting = true }
     }
     let target = plan(w.route.points[w.next.to_u64()])
-    if w.next == last { arrive(plan(w.pos), target, w.speed, w.speed * 0.25) } else { seek(plan(w.pos), target, w.speed) }
+    // Not past the corner in one step.
+    if w.next == last { arrive(plan(w.pos), target, w.speed, w.speed * 0.25) } else { seek(plan(w.pos), target, std.f32.min(w.speed, gap / time.dt)) }
 }
 
-/// Moves every walker by its velocity. It slides along walls and never leaves the mesh, apart from a link.
+/// Moves every walker by its velocity. It slides along walls and never leaves the mesh, apart from a link. On ground with a
+/// `Level` it stands exactly on the triangles.
 @derive(System)
 pub fn move_walkers(mut walker: sack.Store<Walker>, ground: Ground, time: sack.Time) {
-    if time.dt <= 0.0 { return }
+    if !(time.dt > 0.0) { return }
     sack.each(mut walker) { _, mut w =>
-        if w.travel == Travel.Jumping {
-            let to = w.route.points[w.next.to_u64()]
-            let gap = to.distance(w.pos)
-            let stride = w.speed * time.dt
-            w.velocity = seek(plan(w.pos), plan(to), w.speed)
-            if gap <= stride {
-                w.pos = to
-                w.poly = NOWHERE
-                w.travel = if w.next.to_u64() + 1 < w.route.points.len() { .Walking } else { .Arrived }
-                if w.travel == Travel.Walking { aim_at(mut w, w.next + 1) }
-            } else { w.pos = w.pos.lerp(to, stride / gap) }
-        } else if !w.driven {
-            if w.poly == NOWHERE && ground.mesh.locate(w.pos, 2.0) is .Some(s) {
-                w.poly = s.poly
-                w.pos = s.pos
+        if w.fault(ground) is .None {
+            let m = mesh_of(ground, w.body)
+            if w.travel == Travel.Jumping { fly(mut w, time.dt) } else if w.driven { w.poly = NOWHERE } else {
+                if w.poly == NOWHERE { step_on(mut w, m, time.dt) }
+                if w.poly != NOWHERE && w.velocity != math.Vec2.ZERO {
+                    let to = w.pos.add(math.Vec3.new(w.velocity.x * time.dt, 0.0, w.velocity.y * time.dt))
+                    let s = glide(m, Spot { poly: w.poly, pos: w.pos }, to)
+                    // The others must see how it really moves, also when a wall held it.
+                    w.velocity = plan(s.pos).sub(plan(w.pos)).scale(1.0 / time.dt)
+                    w.poly = s.poly
+                    w.stamp = s.stamp
+                    w.pos = s.pos
+                    let level = if w.body == 0 { ground.level.height(s.pos) } else { ground.more[w.body.to_u64() - 1].level.height(s.pos) }
+                    if level is .Some(y) { w.pos.y = y }
+                }
             }
-            if w.poly != NOWHERE && w.velocity != math.Vec2.ZERO {
-                let to = w.pos.add(math.Vec3.new(w.velocity.x * time.dt, 0.0, w.velocity.y * time.dt))
-                let s = ground.mesh.slide(Spot { poly: w.poly, pos: w.pos }, to)
-                // The others must see how it really moves, also when a wall held it.
-                w.velocity = plan(s.pos).sub(plan(w.pos)).scale(1.0 / time.dt)
-                w.poly = s.poly
-                w.pos = s.pos
-            }
-        } else { w.poly = NOWHERE }
+        }
     }
+}
+
+/// Carries a walker over a link.
+priv fn fly(mut w: Walker, dt: f32) {
+    if w.next.to_u64() >= w.route.points.len() {
+        w.travel = .Lost
+        w.poly = NOWHERE
+        w.waiting = true
+        return
+    }
+    let to = w.route.points[w.next.to_u64()]
+    let gap = to.distance(w.pos)
+    let stride = w.speed * dt
+    w.velocity = seek(plan(w.pos), plan(to), w.speed)
+    if gap <= stride {
+        w.pos = to
+        w.poly = NOWHERE
+        w.stamp = 0
+        w.travel = if w.next.to_u64() + 1 < w.route.points.len() { .Walking } else if w.route.short_by > 0.0 { .Short } else { .Arrived }
+        if w.travel == Travel.Walking { aim_at(mut w, w.next + 1) }
+    } else { w.pos = w.pos.lerp(to, stride / gap) }
+}
+
+/// Brings a walker onto the mesh. One that never stood on it is put there. One that lost the ground under it, because
+/// something was built there, walks out by the shortest way.
+priv fn step_on(mut w: Walker, m: Mesh, dt: f32) {
+    let .Some(s) = m.locate(w.pos, STRAY) else { return }
+    let gap = plan(s.pos).distance(plan(w.pos))
+    let stride = std.f32.max(w.speed, 1.0) * dt * 2.0
+    if w.stamp == 0 || gap <= stride {
+        w.pos = s.pos
+        w.poly = s.poly
+        w.stamp = s.stamp
+        return
+    }
+    w.velocity = plan(s.pos).sub(plan(w.pos)).scale(stride / gap / dt)
+    w.pos = w.pos.lerp(s.pos, stride / gap)
 }
 
 /// Runs this package's systems in order: `nav.step(mut w.nav, mut cx)` in a fixed update.
 pub fn step(mut part: Part, mut cx: sack.Ctx) {
+    System_for_patch_ground(mut part, mut cx)
     System_for_find_ways(mut part, mut cx)
     System_for_choose_velocities(mut part, mut cx)
     System_for_move_walkers(mut part, mut cx)
@@ -320,22 +693,8 @@ pub fn place_solid(mut transform: sack.Store<sack.Transform3>, walker: sack.Stor
 /// The ground a grid describes, for characters that walk straight lines and not from cell to cell. Cell
 /// `(x, y)` covers `x` to `x + 1` and `y` to `y + 1`, times `cell`, on the mesh's `x` and `z`.
 pub fn Grid.to_ground(g: Grid, cell: f32) -> Ground {
-    let costs: Vec<u32> = []
-    for c in g.cost { if c > 0 && !costs.contains(c) { costs.push(c) } }
-    costs.sort()
-    let f = Floors {
-        width: std.num.max(g.width, 1).to_u64(), depth: g.height.to_u64(), min: math.Vec3.ZERO
-        first: [0], column: [], y: [], top: [], area: [], link: [], keep: []
-    }
-    for i in 0..g.cost.len() {
-        if g.cost[i] > 0 {
-            f.column.push(i.to_u32())
-            f.y.push(0)
-            f.top.push(1)
-            f.area.push((costs.find_index { c => c == g.cost[i] } ?? 0).to_u32())
-        }
-        f.first.push(f.y.len().to_u32())
-    }
-    link_floors(mut f, 0, 1)
-    Ground { mesh: mesh_floors(f, Detail { cell, cut: 0.0 }, 0), terrain: Terrain { cost: [c.to_f32() for c in costs] } }
+    let level = grid_level(g, cell)
+    let mesh = level.build()
+    let cost: Vec<f32> = [c.to_f32() for c in level.costs]
+    Ground { mesh, terrain: Terrain { cost }, level }
 }
