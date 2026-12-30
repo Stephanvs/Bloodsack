@@ -1,0 +1,206 @@
+/// Pictures of `vgeo` against pictures of the same triangles drawn the ordinary way.
+namespace vgeo_check
+
+const W: u32 = 480
+const H: u32 = 270
+
+/// How two pictures of a surface differ.
+@derive(Copy, Show)
+priv struct Off {
+    covered: u64 = 0
+    /// Pixels that only one picture covers, or whose depth differs by more than a part in 2000.
+    edges: u64 = 0
+    /// The largest differences over the other pixels: colour, normal as a distance between unit
+    /// vectors, roughness, emission and motion in pixels.
+    color: f32 = 0.0
+    /// Pixels whose colour is off by more than 2 of 255.
+    colored: u64 = 0
+    normal: f32 = 0.0
+    /// The mean of the same, and pixels where it is above 0.002.
+    normal_mean: f32 = 0.0
+    bent: u64 = 0
+    rough: f32 = 0.0
+    glow: f32 = 0.0
+    motion: f32 = 0.0
+}
+
+priv fn unfold(x: f32, y: f32) -> math.Vec3 {
+    let z = 1.0 - x.abs() - y.abs()
+    let t = (-z).max(0.0)
+    math.Vec3.new(x + (if x >= 0.0 { -t } else { t }), y + (if y >= 0.0 { -t } else { t }), z).normalize_or_zero()
+}
+
+priv fn differ(gpu: platform.Gpu, r: vgeo.Renderer, p: Plain) -> Off needs { platform.Native } fails { platform.Error } {
+    let depth = [read_plane(gpu, r.depth)?, read_plane(gpu, p.depth)?]
+    let g0 = [read_plane(gpu, r.surface.g0)?, read_plane(gpu, p.g0)?]
+    let g1 = [read_plane(gpu, r.surface.g1)?, read_plane(gpu, p.g1)?]
+    let g2 = [read_plane(gpu, r.surface.g2)?, read_plane(gpu, p.g2)?]
+    let motion = [read_plane(gpu, r.surface.motion)?, read_plane(gpu, p.motion)?]
+    let o = Off {}
+    let sum: f32 = 0.0
+    for y in 0..H.to_u64() {
+        for x in 0..W.to_u64() {
+            let a = depth[0].at(x, y, 0)
+            let b = depth[1].at(x, y, 0)
+            if a == 0.0 && b == 0.0 { continue }
+            o.covered += 1
+            if a == 0.0 || b == 0.0 || (a - b).abs() > 0.0005 * a {
+                o.edges += 1
+                continue
+            }
+            let color: f32 = 0.0
+            for k in 0..4 {
+                color = std.f32.max(color, (g0[0].at(x, y, k) - g0[1].at(x, y, k)).abs())
+                o.glow = std.f32.max(o.glow, (g2[0].at(x, y, k) - g2[1].at(x, y, k)).abs())
+            }
+            o.color = std.f32.max(o.color, color)
+            if color * 255.0 > 2.5 { o.colored += 1 }
+            let bend = unfold(g1[0].at(x, y, 0), g1[0].at(x, y, 1)).distance(unfold(g1[1].at(x, y, 0), g1[1].at(x, y, 1)))
+            o.normal = std.f32.max(o.normal, bend)
+            sum += bend
+            if bend > 0.002 { o.bent += 1 }
+            for k in 2..4 { o.rough = std.f32.max(o.rough, (g1[0].at(x, y, k) - g1[1].at(x, y, k)).abs()) }
+            o.motion = std.f32.max(o.motion, (motion[0].at(x, y, 0) - motion[1].at(x, y, 0)).abs() * W.to_f32())
+            o.motion = std.f32.max(o.motion, (motion[0].at(x, y, 1) - motion[1].at(x, y, 1)).abs() * H.to_f32())
+        }
+    }
+    o.normal_mean = sum / std.num.max(o.covered, 1).to_f32()
+    o
+}
+
+/// A texture of coloured checks with every mip, so that a wrong gradient changes the colour.
+priv fn checks(mut gpu: platform.Gpu) -> platform.Texture needs { platform.Native } fails { platform.Error } {
+    let side: u32 = 256
+    let t = gpu.texture(platform.TextureSpec { width: side, height: side, format: .Rgba8, shape: .Array, layers: 2, mips: 9 })?
+    let staging = gpu.staging(4 << 20)?
+    let c = gpu.commands()?
+    for layer in 0..2u32 {
+        for mip in 0..9u32 {
+            let n = side >> mip
+            let pixels: Vec<u8> = []
+            for y in 0..n {
+                for x in 0..n {
+                    // Each mip has a colour of its own, which shows the mip that was read.
+                    let on = ((x * 16 / n) + (y * 16 / n)) % 2 == 0
+                    pixels.push(if on { 230 } else { 90 })
+                    pixels.push((mip * 28).to_u8())
+                    pixels.push(if layer == 0 { 60 } else { 200 })
+                    pixels.push(255)
+                }
+            }
+            staging.image(gpu, t, pixels, mip: mip, layer: layer)
+        }
+    }
+    staging.flush(gpu, mut c)
+    let sent = try c.submit()
+    gpu.release_staging(move staging)
+    if sent is .Err(e) { fail e.clone() }
+    t
+}
+
+/// Draws one crate and one knot, moving, both ways.
+priv fn compare_surfaces(b: platform.Backend) needs { platform.Native, std.tasks.Tasks } fails { platform.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let gpu = platform.Gpu.open(p, how(b))?
+    defer gpu.close()
+    let r = vgeo.Renderer.open(mut gpu, width: W, height: H)?
+    let plain = Plain.open(mut gpu, W, H)?
+    r.textures = vgeo.Textures { colors: checks(mut gpu)?, ..r.textures }
+    let red = r.scene.material(color: math.Vec3.new(0.9, 0.3, 0.2), color_layer: .Some(0), metallic: 0.25, roughness: 0.4)
+    let blue = r.scene.material(color: math.Vec3.new(0.2, 0.4, 0.9), color_layer: .Some(1), uv_scale: math.Vec2.new(3.0, 2.0), emissive: math.Vec3.new(0.5, 0.25, 0.0))
+    let packed = [cook(clusters_check.crate_box(16))?, cook(clusters_check.knot(160, 14))?]
+    let models = [r.scene.add(packed[0].clone(), [red, blue, red, blue, red, blue, red, blue, red, blue, red, blue])?, r.scene.add(packed[1].clone(), [blue])?]
+    let turn = math.Quat.from_axis_angle(math.Vec3.new(0.6, 0.0, 0.8), 0.7)
+    let before = [
+        clusters.Placement { pos: math.Vec3.new(-1.6, 0.0, 0.0), rotation: turn }
+        clusters.Placement { pos: math.Vec3.new(2.0, 0.1, -1.0), rotation: turn, scale: 0.6 }
+    ]
+    let now = [
+        clusters.Placement { pos: math.Vec3.new(-1.5, 0.05, 0.1), rotation: turn }
+        clusters.Placement { pos: math.Vec3.new(2.0, 0.0, -1.1), rotation: math.Quat.from_axis_angle(math.Vec3.new(0.6, 0.0, 0.8), 0.8), scale: 0.62 }
+    ]
+    let copies = [r.scene.place(models[0], before[0])?, r.scene.place(models[1], before[1], tint: math.Vec3.new(1.0, 0.8, 0.9))?]
+    r.load_everything(mut gpu)?
+    let old = vgeo.Camera.looking(math.Vec3.new(0.1, 1.4, 5.0), math.Vec3.new(0.2, 0.0, 0.0), width: W.to_f32(), height: H.to_f32())
+    let camera = vgeo.Camera { jitter: math.Vec2.new(0.3, -0.2), ..vgeo.Camera.looking(math.Vec3.new(0.0, 1.5, 4.8), math.Vec3.ZERO, width: W.to_f32(), height: H.to_f32()) }
+    frame(mut r, mut gpu, old)?
+    for i in 0..2 { r.scene.move_to(copies[i], now[i])? }
+    frame(mut r, mut gpu, camera)?
+
+    // The same clusters as an ordinary mesh.
+    let list: Vec<PlainCopy> = []
+    let chosen = r.lists.chosen(gpu)?
+    for i in 0..2u64 {
+        let first = r.scene.first_cluster(models[i])
+        let mine = [x.cluster - first for x in chosen if x.copy.to_u64() == i]
+        assert mine.len() > 20
+        list.push(PlainCopy {
+            mesh: plain.add_clusters(mut gpu, packed[i], mine)?, now: now[i], before: before[i]
+            tint: if i == 0 { math.Vec3.ONE } else { math.Vec3.new(1.0, 0.8, 0.9) }, first_material: r.scene.first_material_of(models[i])
+        })
+    }
+    let c = gpu.commands()?
+    plain.draw(mut c, list, camera, old, r.geometry.materials, r.textures)
+    c.submit()?
+    let o = differ(gpu, r, plain)?
+    assert o.covered > 20000
+    assert o.edges * 1000 <= o.covered
+    assert o.colored * 200 <= o.covered
+    // The card moves vertices to a 256th of a pixel, which shows in triangles about as small as one.
+    assert o.normal < 0.01 && o.bent * 1000 <= o.covered && o.normal_mean < 0.0002
+    assert o.rough < 0.002 && o.glow < 0.002 && o.motion < 0.05
+    r.close(gpu)
+    let wrong = p.complaints()
+    if wrong.len() > 0 { dbg(wrong[0].clone()) }
+    assert wrong.is_empty()
+}
+
+@timeout(ms: 120000)
+test "on Direct3D 12 the resolved surface is the one that ordinary drawing gives" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_surfaces(.Direct3d12)) }
+}
+
+@timeout(ms: 120000)
+test "on Vulkan the resolved surface is the one that ordinary drawing gives" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_surfaces(.Vulkan)) }
+}
+
+/// A picture of the yard on one backend.
+priv fn yard_picture(b: platform.Backend, models: Vec<clusters.Packed>) -> [Plane; 4] needs { platform.Native } fails { platform.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let gpu = platform.Gpu.open(p, how(b))?
+    defer gpu.close()
+    let r = vgeo.Renderer.open(mut gpu, width: W, height: H)?
+    let _ = yard(mut r.scene, models, 60)?
+    r.load_everything(mut gpu)?
+    for i in 0..2 { frame(mut r, mut gpu, vgeo.Camera.looking(math.Vec3.new(i.to_f32() * 0.2, 5.0, 11.0), math.Vec3.new(0.0, 0.0, -8.0), width: W.to_f32(), height: H.to_f32()))? }
+    let out = [read_plane(gpu, r.depth)?, read_plane(gpu, r.surface.g0)?, read_plane(gpu, r.surface.g1)?, read_plane(gpu, r.surface.motion)?]
+    r.close(gpu)
+    out
+}
+
+/// At most one pixel in a thousand differs by more than 2 of 255, or by a hundredth in a normal.
+priv fn compare_backends() needs { platform.Native, std.tasks.Tasks } fails { platform.Error } {
+    let models = yard_models()?
+    let a = yard_picture(.Direct3d12, models)?
+    let b = yard_picture(.Vulkan, models)?
+    let bad: u64 = 0
+    for i in 0..W.to_u64() * H.to_u64() {
+        let same = (a[0].values[i] - b[0].values[i]).abs() <= 0.0005 * a[0].values[i]
+        for k in 0..4u64 {
+            if (a[1].values[i * 4 + k] - b[1].values[i * 4 + k]).abs() > 0.008 { same = false }
+            if (a[2].values[i * 4 + k] - b[2].values[i * 4 + k]).abs() > 0.01 { same = false }
+        }
+        for k in 0..2u64 { if (a[3].values[i * 2 + k] - b[3].values[i * 2 + k]).abs() * W.to_f32() > 0.05 { same = false } }
+        if !same { bad += 1 }
+    }
+    if bad > 0 { dbg(bad) }
+    assert bad * 1000 <= W.to_u64() * H.to_u64()
+}
+
+@timeout(ms: 120000)
+test "Direct3D 12 and Vulkan give the same surface" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_backends()) }
+}

@@ -1,0 +1,158 @@
+/// Tests that need no GPU: the books of the page pool, the scene, and cameras.
+namespace vgeo
+
+/// Numbers that look random, from a seed.
+@overflow(wrap)
+priv fn roll(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+/// Forty pages. The first two are pinned, and each other page needs one or two of those before it.
+priv fn web() -> Vec<Vec<u32>> {
+    let state: u64 = 3
+    let out: Vec<Vec<u32>> = [[], []]
+    for p in 2..40u64 {
+        let a = (roll(mut state) % p).to_u32()
+        let b = (roll(mut state) % p).to_u32()
+        out.push(if a == b { [a] } else { [a, b] })
+    }
+    out
+}
+
+/// Asks for random pages for 300 ticks and returns every load.
+priv fn play(seed: u64, slots: u64) -> (Vec<Load>, Traffic) fails { platform.Error } {
+    let needs = web()
+    let r = Residency.new(40, slots, [0, 1])?
+    let state = seed
+    let all: Vec<Load> = []
+    for _ in 0..300 {
+        let asked: Vec<u32> = Vec.filled(40, 0u32)
+        for _ in 0..5 { asked[roll(mut state) % 40] = (0.5 + (roll(mut state) % 100).to_f32()).to_bits() }
+        let loads = r.plan(needs, asked, 3)
+        assert r.is_sound(needs)
+        assert loads.len() <= 5
+        // The pinned pages never leave.
+        assert r.slot_of[0] != clusters.NONE && r.slot_of[1] != clusters.NONE
+        for l in loads { all.push(l) }
+    }
+    (all, r.counts)
+}
+
+test "no request breaks the rules that keep a surface whole, and equal requests give equal loads" {
+    for seed in 1..9u64 {
+        let (a, counts) = play(seed, 9)?
+        let (b, _) = play(seed, 9)?
+        assert a == b
+        assert counts.evicted > 50 && counts.loaded == counts.evicted + 9
+    }
+}
+
+test "with room for all pages each is loaded once" {
+    let (loads, counts) = play(4, 40)?
+    assert loads.len() == 40 && counts == Traffic { loaded: 40, evicted: 0, refused: 0 }
+}
+
+test "a page comes after the pages it needs, and the largest error comes first" {
+    let needs: Vec<Vec<u32>> = [[], [0], [1], [0]]
+    let r = Residency.new(4, 4, [0])?
+    let asked: Vec<u32> = [0, 0, (3.0f32).to_bits(), (2.0f32).to_bits()]
+    assert r.plan(needs, asked, 8) == [Load { page: 0, slot: 0 }, Load { page: 1, slot: 1 }, Load { page: 2, slot: 2 }, Load { page: 3, slot: 3 }]
+}
+
+test "a page that is in use does not leave for another" {
+    let needs: Vec<Vec<u32>> = [[], [0], [0]]
+    let r = Residency.new(3, 2, [0])?
+    assert r.plan(needs, [0, (5.0f32).to_bits(), 0], 8).len() == 2
+    // Page 1 is drawn in the same frame that asks for page 2.
+    assert r.plan(needs, [0, 1, (9.0f32).to_bits()], 8).len() == 0
+    assert r.counts.refused == 1
+    // Later nobody draws it.
+    assert r.plan(needs, [0, 0, (9.0f32).to_bits()], 8) == [Load { page: 2, slot: 1 }]
+}
+
+/// One triangle.
+priv fn small() -> clusters.Packed fails { clusters.MeshError, clusters.PackError } {
+    let m = clusters.Mesh {}
+    let _ = m.vertex(math.Vec3.ZERO, math.Vec3.Z, math.Vec2.ZERO)
+    let _ = m.vertex(math.Vec3.X, math.Vec3.Z, math.Vec2.X)
+    let _ = m.vertex(math.Vec3.Y, math.Vec3.Z, math.Vec2.Y)
+    m.triangle(0, 1, 2, 1)
+    clusters.pack(clusters.build(move m)?)?
+}
+
+priv fn why(r: Result<(), platform.Error>) -> str { if r is .Err(e) { e.why.clone() } else { "" } }
+
+test "a removed copy goes stale, and its place is used again under a new generation" {
+    let s = Scene {}
+    let m = s.add(small()?)?
+    let a = s.place(m, clusters.Placement {})?
+    let b = s.place(m, clusters.Placement { pos: math.Vec3.X })?
+    s.remove(a)?
+    assert why(try s.move_to(a, clusters.Placement {})) == "it was removed before"
+    let c = s.place(m, clusters.Placement {})?
+    assert c != a && c.index == a.index && s.copies.len() == 2
+    s.move_to(c, clusters.Placement { scale: 2.0 })?
+    s.move_to(b, clusters.Placement { scale: 2.0 })?
+    assert s.census() == Census { models: 1, copies: 2, clusters: 1, pages: 1, unique_triangles: 1, source_triangles: 2 }
+    // Two copies of one root cluster, each with a place of its own in the reserve.
+    assert s.roots == 2 && s.copies[0].first_root != s.copies[1].first_root
+}
+
+test "mistakes with a scene say what to do" {
+    let s = Scene {}
+    let m = s.add(small()?)?
+    let empty = clusters.Packed { records: [], nodes: [], pages: [], position_step: 1.0, finer: [], needs: [] }
+    assert (try s.add(move empty)).err() == .Some(platform.Error { what: "add a model", why: "its mesh has no triangles" })
+    assert (try s.place(m, clusters.Placement { scale: 0.0 })).err() == .Some(platform.Error { what: "place a model", why: "its scale is 0.0. It must be above 0" })
+    assert (try s.place(m, clusters.Placement { pos: math.Vec3.splat(std.f32.NAN) })).err() == .Some(platform.Error { what: "place a model", why: "its position is not a number" })
+    let other = Scene {}
+    assert (try other.place(m, clusters.Placement {})).err() == .Some(platform.Error { what: "place a model", why: "it was added to another scene" })
+}
+
+test "a pool without room for the coarsest clusters says how large it must be" {
+    let r = try Residency.new(10, 2, [0, 1, 2])
+    assert r is .Err(e) && e.why.contains("at least 393216")
+}
+
+test "a material of the list replaces the grey one, and the mesh keeps its numbers" {
+    let s = Scene {}
+    let red = s.material(color: math.Vec3.X)
+    let m = s.add(small()?, [red, red])?
+    // The triangle has material 1, so the model takes two places after `red`.
+    assert s.first_material_of(m) == 1 && s.materials.len() == 3
+    assert s.materials[2].color == math.Vec3.X
+}
+
+test "a point goes where the camera sees it, with reversed depth" {
+    let c = Camera.looking(math.Vec3.new(1.0, 2.0, 3.0), math.Vec3.new(1.0, 2.0, -5.0), width: 200.0, height: 100.0, fov: 90.0, near: 0.5)
+    // Ten units ahead and five up: half of the way to the upper edge.
+    let p = c.to_clip().mul_vec4(math.Vec4.new(1.0, 7.0, -7.0, 1.0))
+    assert (p.w - 10.0).abs() < 0.0001 && (p.y / p.w - 0.5).abs() < 0.0001 && p.x.abs() < 0.0001
+    assert (p.z / p.w - 0.05).abs() < 0.00001
+}
+
+test "a sun's depth goes from 0 to 1 through what it covers" {
+    let c = Camera.sun(math.Vec3.NEG_Y, center: math.Vec3.new(0.0, 1.0, 0.0), radius: 10.0, reach: 30.0, size: 512)
+    let top = c.to_clip().mul_vec4(math.Vec4.new(0.0, 41.0, 0.0, 1.0))
+    let low = c.to_clip().mul_vec4(math.Vec4.new(10.0, -9.0, 0.0, 1.0))
+    assert top.z.abs() < 0.0001 && top.w == 1.0
+    assert (low.z - 1.0).abs() < 0.0001 && (low.x.abs() - 1.0).abs() < 0.0001
+}
+
+test "a camera that cannot work is refused with a reason" {
+    let good = Camera.looking(math.Vec3.ZERO, math.Vec3.NEG_Z)
+    check_camera(good)?
+    assert why(try check_camera(Camera { width: 0, ..good })).contains("Give Camera.looking a width")
+    assert why(try check_camera(Camera { view: clusters.View { threshold: 0.0, ..good.view }, ..good })).contains("Use 1.0")
+    assert why(try check_camera(Camera { view: clusters.View { near: 0.0, ..good.view }, ..good })).contains("for example at 0.1")
+    assert why(try check_camera(Camera.looking(math.Vec3.splat(std.f32.NAN), math.Vec3.ZERO))).contains("not a number")
+}
+
+test "the pyramid of a picture has the levels of the CPU reference" {
+    for size in [(1u32, 1u32), (5, 3), (64, 64), (321, 180)] {
+        let (levels, texels) = pyramid_levels(size.0, size.1)
+        let p = clusters.DepthPyramid.new(Vec.filled((size.0 * size.1).to_u64(), 0.5), size.0, size.1)
+        assert levels == p.levels && texels.to_u64() == p.texels.len()
+    }
+}

@@ -1,0 +1,129 @@
+/// How good the picture is, against the source meshes drawn the ordinary way with every triangle.
+namespace vgeo_check
+
+/// Boxes of four by four pixels. A source mesh has many triangles per pixel, so single pixels of the
+/// plain picture are noise.
+priv const BOX: u64 = 4
+
+/// The mean colour of every box, three numbers each, from 0 to 255.
+priv fn boxes(raw: Vec<u8>, w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w / BOX * (h / BOX) * 3)
+    for y in 0..h / BOX {
+        for x in 0..w / BOX {
+            for k in 0..3u64 {
+                let sum: u32 = 0
+                for j in 0..BOX { for i in 0..BOX { sum += raw[((y * BOX + j) * w + x * BOX + i) * 4 + k].to_u32() } }
+                out.push(sum.to_f32() / (BOX * BOX).to_f32())
+            }
+        }
+    }
+    out
+}
+
+/// Pixels whose depth is not between the depths of the plain picture around them. An error of a
+/// pixel is allowed, so the nine pixels around count, and a 500th of the distance.
+priv fn wrong_pixels(got: Plane, plain: Plane) -> u64 {
+    let bad: u64 = 0
+    for y in 1..got.height - 1 {
+        for x in 1..got.width - 1 {
+            let d = got.values[y * got.width + x]
+            let low: f32 = std.f32.INFINITY
+            let high: f32 = 0.0
+            for j in y - 1..y + 2 {
+                for i in x - 1..x + 2 {
+                    let v = plain.values[j * got.width + i]
+                    low = std.f32.min(low, v)
+                    high = std.f32.max(high, v)
+                }
+            }
+            if d < low * 0.998 || d > high * 1.002 { bad += 1 }
+        }
+    }
+    bad
+}
+
+/// Draws and lights one frame without shadows.
+priv fn bare(mut s: Stage, mut gpu: platform.Gpu, camera: vgeo.Camera) needs { platform.Native } fails { platform.Error } {
+    let c = gpu.commands()?
+    let f = try s.r.draw(mut gpu, mut c, camera)
+    s.light.draw(mut c, Lit { shadows: 0.0, ..s.lit() }, camera, sun_for(camera))
+    c.submit()?
+    if f is .Err(e) { fail e.clone() }
+}
+
+priv fn judge(args: Vec<str>) -> str needs { platform.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { platform.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let gpu = platform.Gpu.open(p, backend: backend_of(word(args, 1)))?
+    defer gpu.close()
+    let s = Stage.open(mut gpu, threshold: number(word(args, 2), 1.0))?
+    s.r.load_everything(mut gpu)?
+    let plain = Plain.open(mut gpu, s.width, s.height)?
+    let other = Light.open(mut gpu, s.width, s.height)?
+    let which: Vec<u64> = [i for i in 0..CANYON_MESHES]
+    let meshes = std.tasks.par_map_dynamic(which, 1) { i => clusters.prepare(canyon_mesh(i, 1.0)) }
+    for m in meshes { let _ = plain.add(mut gpu, m)? }
+    let materials = s.r.scene.materials_by_model()
+    let copies = [PlainCopy { mesh: x.mesh, now: x.at, before: x.at, tint: x.tint, first_material: materials[x.mesh] } for x in s.stones]
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    let out = "quality on ${gpu.driver()}, ${s.width} by ${s.height}, against ${s.r.scene.census().source_triangles} triangles drawn plainly, errors up to ${two(s.threshold.to_f64())} pixels\n"
+    let wrong: u64 = 0
+    let pixels: u64 = 0
+    let off_sum: f64 = 0.0
+    let pop_sum: f64 = 0.0
+    let pop_boxes: u64 = 0
+    let pop_worst: f32 = 0.0
+    let box_count: u64 = 0
+    let triangles: u64 = 0
+    for t in [0.03f32, 0.2, 0.33, 0.52, 0.71] {
+        let here: f64 = 0.0
+        let bad: u64 = 0
+        let camera = s.camera(t)
+        let sun = sun_for(camera)
+        for _ in 0..2 { bare(mut s, mut gpu, camera)? }
+        let c = gpu.commands()?
+        plain.draw(mut c, copies, camera, camera, s.r.geometry.materials, s.r.textures)
+        other.draw(mut c, Lit { g0: plain.g0, g1: plain.g1, g2: plain.g2, depth: plain.depth, shadows: 0.0, ..s.lit() }, camera, sun)
+        c.submit_and_wait(gpu)?
+        let a = boxes(gpu.read_texture(s.light.picture)?, w, h)
+        let b = boxes(gpu.read_texture(other.picture)?, w, h)
+        bad = wrong_pixels(read_plane(gpu, s.r.depth)?, read_plane(gpu, plain.depth)?)
+        triangles += drawn_triangles(s.r, gpu)?
+        pixels += w * h
+        wrong += bad
+        for i in 0..a.len() { here += (a[i] - b[i]).abs().to_f64() }
+        here = here / a.len().to_f64()
+        off_sum += here
+
+        // Six frames of a slow walk, one unit a second. Each is drawn with its own clusters and with
+        // those of the frame before. Nothing else differs, so what changes is the popping.
+        s.r.draw_hidden = true
+        for step in 1..7 {
+            let last = s.camera(t + (step - 1).to_f32() * 0.000085)
+            let next = s.camera(t + step.to_f32() * 0.000085)
+            bare(mut s, mut gpu, next)?
+            let fresh = boxes(gpu.read_texture(s.light.picture)?, w, h)
+            s.r.choose_for = .Some(last)
+            bare(mut s, mut gpu, next)?
+            s.r.choose_for = .None
+            let stale = boxes(gpu.read_texture(s.light.picture)?, w, h)
+            for i in 0..fresh.len() / 3 {
+                let worst: f32 = 0.0
+                for k in 0..3u64 { worst = std.f32.max(worst, (fresh[i * 3 + k] - stale[i * 3 + k]).abs()) }
+                pop_sum += worst.to_f64()
+                if worst > 8.0 { pop_boxes += 1 }
+                pop_worst = std.f32.max(pop_worst, worst)
+                box_count += 1
+            }
+        }
+        s.r.draw_hidden = false
+        out.push("  at ${two(t.to_f64())}: ${two(bad.to_f64() * 1000000.0 / (w * h).to_f64())} wrong pixels in a million, colour off by ${two(here)} of 255\n")
+    }
+    out.push("  wrong pixels: ${two(wrong.to_f64() * 1000000.0 / pixels.to_f64())} in a million\n")
+    out.push("  colour: off by ${two(off_sum / 5.0)} of 255 in the mean box of 4 by 4 pixels\n")
+    out.push("  popping: ${two(pop_sum / box_count.to_f64())} of 255 per box and frame of a slow walk. ${two(pop_boxes.to_f64() * 1000000.0 / box_count.to_f64())} boxes in a million jump by more than 8, and the worst by ${two(pop_worst.to_f64())}\n")
+    out.push("  triangles: ${two(triangles.to_f64() / pixels.to_f64())} per pixel\n")
+    s.close(gpu)
+    out
+}

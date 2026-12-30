@@ -1,0 +1,130 @@
+/// Cameras: what a pass draws for, and how the GPU reads it.
+namespace vgeo
+
+/// How distance becomes depth.
+@derive(Copy)
+pub enum Depth {
+    /// 1 at the near plane, `near / distance` beyond it, and 0 at infinity. A main camera uses it
+    /// with a target cleared to 0 and `platform.Compare.GreaterEqual`.
+    Reversed
+    /// 0 at `near` and 1 at `far`. A shadow map uses it with a target cleared to 1 and
+    /// `platform.Compare.LessEqual`.
+    Forward { near: f32, far: f32 }
+}
+
+/// A camera and the picture it is for.
+@derive(Copy)
+pub struct Camera {
+    pub view: clusters.View
+    pub width: u32
+    pub height: u32
+    pub depth: Depth = Depth.Reversed
+    /// Moves the picture by a part of a pixel, right and down. Antialiasing over time uses it.
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+}
+
+/// A camera at `eye` that looks at `target`, with `Y` up.
+pub fn Camera.looking(eye: math.Vec3, target: math.Vec3, lens: clusters.Lens = clusters.Lens {}) -> Camera {
+    Camera { view: clusters.View.looking(eye, target, lens), width: lens.width.to_u32(), height: lens.height.to_u32() }
+}
+
+/// What a square shadow map of a sun covers.
+@derive(Copy)
+pub struct Sunlit {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    /// Everything this close to `center` gets a shadow.
+    pub radius: f32 = 20.0
+    /// Texels along a side.
+    pub size: u32 = 2048
+    /// How far before the lit part things still cast a shadow into it.
+    pub reach: f32 = 200.0
+    /// The most texels that a drawn surface may be off.
+    pub threshold: f32 = 1.0
+}
+
+/// The camera of a sun that shines along `toward`, for a shadow map.
+pub fn Camera.sun(toward: math.Vec3, lit: Sunlit = Sunlit {}) -> Camera {
+    let along = toward.try_normalize() ?? math.Vec3.NEG_Y
+    let away = lit.radius + lit.reach
+    let slab = clusters.Slab { half_width: lit.radius, half_height: lit.radius, height: lit.size.to_f32(), near: 0.0, threshold: lit.threshold }
+    Camera {
+        view: clusters.View.parallel_to(lit.center.sub(along.scale(away)), along, slab)
+        width: lit.size, height: lit.size, depth: .Forward { near: 0.0, far: away + lit.radius }
+    }
+}
+
+/// The matrix from the world to clip space, without the jitter. A pass that draws other things into
+/// the same picture needs it.
+pub fn Camera.to_clip(c: Camera) -> math.Mat4 {
+    let v = c.view
+    let far = v.eye.neg()
+    let d = c.depth_row()
+    let wide = 1.0 / (if v.parallel { v.extent_x } else { v.slope_x })
+    let high = 1.0 / (if v.parallel { v.extent_y } else { v.slope_y })
+    let x = v.right.scale(wide)
+    let y = v.up.scale(high)
+    let along = v.forward.dot(far)
+    math.Mat4.from_cols(
+        math.Vec4.new(x.x, y.x, v.forward.x * d[0], v.forward.x * d[2]),
+        math.Vec4.new(x.y, y.y, v.forward.y * d[0], v.forward.y * d[2]),
+        math.Vec4.new(x.z, y.z, v.forward.z * d[0], v.forward.z * d[2]),
+        math.Vec4.new(x.dot(far), y.dot(far), along * d[0] + d[1], along * d[2] + d[3])
+    )
+}
+
+/// Clip z is the first times the distance plus the second, and clip w the third times it plus the
+/// fourth.
+priv fn Camera.depth_row(c: Camera) -> [f32; 4] {
+    let (z, w) = if c.view.parallel { (0.0f32, 1.0f32) } else { (1.0f32, 0.0f32) }
+    match c.depth {
+        .Reversed => if c.view.parallel { [0.0, 1.0, z, w] } else { [0.0, c.view.near, z, w] }
+        .Forward { near, far } => {
+            let k = 1.0 / (far - near)
+            if c.view.parallel { [k, -near * k, z, w] } else { [far * k, -far * near * k, z, w] }
+        }
+    }
+}
+
+/// Why a camera cannot be drawn for.
+priv fn check_camera(c: Camera) fails { platform.Error } {
+    let what = "draw for the camera"
+    let v = c.view
+    if c.width == 0 || c.height == 0 { fail platform.Error { what, why: "its picture is ${c.width} by ${c.height} pixels. Give Camera.looking a width and a height" } }
+    if !v.eye.is_finite() || !v.forward.is_finite() || !v.right.is_finite() { fail platform.Error { what, why: "its position or direction is not a number" } }
+    if !(v.threshold > 0.0) { fail platform.Error { what, why: "its threshold is ${v.threshold} pixels. Use 1.0, or more for less detail" } }
+    if !v.parallel && !(v.near > 0.0) { fail platform.Error { what, why: "its near plane is at ${v.near}. It must be before the eye, for example at 0.1" } }
+}
+
+/// The words of `Eye` in `shaders/common.slang`.
+priv fn eye_words(c: Camera, mut out: Vec<u32>) {
+    let v = c.view
+    let d = c.depth_row()
+    let rows: [f32; 32] = [
+        v.eye.x, v.eye.y, v.eye.z, v.near
+        v.right.x, v.right.y, v.right.z, v.slope_x
+        v.up.x, v.up.y, v.up.z, v.slope_y
+        v.forward.x, v.forward.y, v.forward.z, v.floor
+        v.extent_x, v.extent_y, (1.0 + v.slope_x * v.slope_x).sqrt(), (1.0 + v.slope_y * v.slope_y).sqrt()
+        d[0], d[1], d[2], d[3]
+        c.width.to_f32(), c.height.to_f32(), c.jitter.x, c.jitter.y
+        v.scale / v.threshold, if v.parallel { 1.0 } else { 0.0 }, 0.0, 0.0
+    ]
+    for x in rows { out.push(x.to_bits()) }
+}
+
+/// How many levels the depth pyramid of a picture has, where each starts, and its size. It has the
+/// layout of `clusters.DepthPyramid`.
+priv fn pyramid_levels(width: u32, height: u32) -> (Vec<u32>, u32) {
+    let starts: Vec<u32> = []
+    let at: u32 = 0
+    let w = width
+    let h = height
+    while true {
+        starts.push(at)
+        at += w * h
+        if w == 1 && h == 1 { break }
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+    }
+    (starts, at)
+}

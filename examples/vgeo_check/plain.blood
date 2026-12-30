@@ -1,0 +1,134 @@
+/// Draws meshes the ordinary way, with a vertex buffer and a fragment shader. Pictures of `vgeo` are
+/// compared with these.
+namespace vgeo_check
+
+/// Meshes on the GPU as lists of triangles, and the targets to draw them into.
+pub struct Plain {
+    pipeline: platform.Pipeline
+    meshes: Vec<PlainMesh>
+    pub depth: platform.Texture
+    pub g0: platform.Texture
+    pub g1: platform.Texture
+    pub g2: platform.Texture
+    pub motion: platform.Texture
+}
+
+@derive(Copy)
+priv struct PlainMesh { vertices: platform.Buffer, indices: Option<platform.Buffer>, count: u32 }
+
+/// A copy of a mesh to draw.
+@derive(Copy)
+pub struct PlainCopy {
+    pub mesh: u64
+    pub now: clusters.Placement
+    pub before: clusters.Placement
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// Added to the material of each triangle.
+    pub first_material: u32 = 0
+}
+
+priv const PLAIN_WORDS: u64 = 9
+
+pub fn Plain.open(mut gpu: platform.Gpu, width: u32, height: u32) -> Plain needs { platform.Native } fails { platform.Error } {
+    let uses = platform.TextureUse { sampled: true, target: true }
+    let spec = platform.TextureSpec { width, height, uses }
+    Plain {
+        pipeline: gpu.pipeline(platform.GraphicsSpec {
+            vertex: plain_vs(), fragment: plain_fs()
+            slots: [platform.VertexSlot { attributes: [.F32x3, .F32x3, .F32x2, .U32] }]
+            outputs: [
+                platform.Output { format: .Rgba8 }, platform.Output { format: .Rgba16Float }, platform.Output { format: .Rgba16Float }
+                platform.Output { format: .Rg16Float }
+            ]
+            depth: .Some(platform.DepthTest { pass: .GreaterEqual }), cull: .Back
+        })?
+        meshes: []
+        depth: gpu.texture(platform.TextureSpec { format: .Depth32, ..spec })?
+        g0: gpu.texture(platform.TextureSpec { format: .Rgba8, ..spec })?
+        g1: gpu.texture(platform.TextureSpec { format: .Rgba16Float, ..spec })?
+        g2: gpu.texture(platform.TextureSpec { format: .Rgba16Float, ..spec })?
+        motion: gpu.texture(platform.TextureSpec { format: .Rg16Float, ..spec })?
+    }
+}
+
+priv fn push_vertex(mut out: Vec<u32>, at: math.Vec3, n: math.Vec3, uv: math.Vec2, material: u32) {
+    for x in [at.x, at.y, at.z, n.x, n.y, n.z, uv.x, uv.y] { out.push(x.to_bits()) }
+    out.push(material)
+}
+
+priv fn upload(mut gpu: platform.Gpu, words: Vec<u32>, uses: platform.BufferUse) -> platform.Buffer needs { platform.Native } fails { platform.Error } {
+    let b = gpu.buffer((words.len() * 4).to_u32(), uses)?
+    let part: u64 = 4 << 20
+    let staging = gpu.staging((part * 4).to_u32())?
+    let at: u64 = 0
+    while at < words.len() {
+        let end = std.num.min(at + part, words.len())
+        let c = gpu.commands()?
+        staging.u32s(gpu, b, (at * 4).to_u32(), words.view_of()[at..end])
+        staging.flush(gpu, mut c)
+        c.submit()?
+        at = end
+    }
+    gpu.release_staging(move staging)
+    b
+}
+
+/// Takes in a source mesh. When it has one material, its triangles share their vertices.
+pub fn Plain.add(mut p: Plain, mut gpu: platform.Gpu, m: clusters.Mesh) -> u64 needs { platform.Native } fails { platform.Error } {
+    let words: Vec<u32> = []
+    let one = true
+    for x in m.materials { if x != m.materials[0] { one = false } }
+    if one {
+        words.reserve(m.positions.len() * PLAIN_WORDS)
+        for i in 0..m.positions.len() { push_vertex(mut words, m.positions[i], m.normals[i], m.uvs[i], m.materials[0]) }
+        let vertices = upload(mut gpu, words, platform.BufferUse { vertex: true })?
+        p.meshes.push(PlainMesh { vertices, indices: .Some(upload(mut gpu, m.indices, platform.BufferUse { index: true })?), count: m.indices.len().to_u32() })
+    } else {
+        for c in 0..m.indices.len() {
+            let v = m.indices[c].to_u64()
+            push_vertex(mut words, m.positions[v], m.normals[v], m.uvs[v], m.materials[c / 3])
+        }
+        p.meshes.push(PlainMesh { vertices: upload(mut gpu, words, platform.BufferUse { vertex: true })?, indices: .None, count: m.indices.len().to_u32() })
+    }
+    p.meshes.len() - 1
+}
+
+priv fn place_matrix(at: clusters.Placement) -> math.Mat4 {
+    math.Mat4.from_scale_rotation_translation(math.Vec3.splat(at.scale), at.rotation, at.pos)
+}
+
+/// Draws the copies into the targets. `materials` is the buffer of the scene, in the scene's layout.
+pub fn Plain.draw(p: Plain, mut c: platform.Commands, copies: Vec<PlainCopy>, camera: vgeo.Camera, before: vgeo.Camera, materials: platform.Buffer, t: vgeo.Textures) needs { platform.Native } {
+    let none: Option<[f32; 4]> = .Some([0.0, 0.0, 0.0, 0.0])
+    let pass = c.render([
+        platform.ColorTarget { texture: p.g0, clear: none }, platform.ColorTarget { texture: p.g1, clear: none }
+        platform.ColorTarget { texture: p.g2, clear: none }, platform.ColorTarget { texture: p.motion, clear: none }
+    ], .Some(platform.DepthTarget { texture: p.depth, clear: .Some(0.0), keep: true }))
+    pass.bind(p.pipeline)
+    pass.textures([
+        platform.Sampled { texture: t.colors, sampler: t.sampler }, platform.Sampled { texture: t.normals, sampler: t.sampler }
+        platform.Sampled { texture: t.mixes, sampler: t.sampler }, platform.Sampled { texture: t.glows, sampler: t.sampler }
+    ])
+    pass.buffers([materials])
+    let shift = math.Mat4.from_translation(math.Vec3.new(2.0 * camera.jitter.x / camera.width.to_f32(), -2.0 * camera.jitter.y / camera.height.to_f32(), 0.0))
+    let to_clip = shift.mul(camera.to_clip())
+    let old = before.to_clip()
+    for x in copies {
+        let block: Vec<f32> = []
+        for v in platform.matrix(to_clip.mul(place_matrix(x.now))) { block.push(v) }
+        for v in platform.matrix(old.mul(place_matrix(x.before))) { block.push(v) }
+        for v in platform.matrix(place_matrix(clusters.Placement { rotation: x.now.rotation })) { block.push(v) }
+        for v in [x.tint.x, x.tint.y, x.tint.z, 1.0f32] { block.push(v) }
+        for v in [camera.width.to_f32(), camera.height.to_f32(), camera.jitter.x, camera.jitter.y] { block.push(v) }
+        for v in [0u32, 0u32, 0u32, x.first_material] { block.push(std.f32.from_bits(v)) }
+        c.vertex_uniform(0, block)
+        c.fragment_uniform(0, block)
+        let m = p.meshes[x.mesh]
+        pass.vertices([m.vertices])
+        if m.indices is .Some(b) {
+            pass.indices(b, true)
+            pass.draw_indexed(m.count)
+        } else { pass.draw(m.count) }
+    }
+    pass.end()
+}

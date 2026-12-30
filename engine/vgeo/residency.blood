@@ -1,0 +1,176 @@
+/// Which pages of geometry are in GPU memory. Plain data and decisions, with no GPU: the same
+/// requests in the same order give the same answer.
+///
+/// Three rules keep the surface whole whatever is missing. A page is loaded only after the pages it
+/// needs, which hold the coarser clusters that its own replace. A page leaves only when no loaded
+/// page needs it. The pages with root clusters never leave.
+namespace vgeo
+
+/// Pages in slots of a pool.
+pub struct Residency {
+    /// For each page, its slot, or `clusters.NONE`.
+    pub slot_of: Vec<u32>
+    /// For each slot, its page, or `clusters.NONE`.
+    priv page_in: Vec<u32>
+    priv free: Vec<u32>
+    /// The last tick in which each page was drawn or asked for.
+    priv used: Vec<u64>
+    /// How many loaded pages need each page.
+    priv holders: Vec<u32>
+    priv pinned: Vec<bool>
+    priv tick: u64
+    pub counts: Traffic
+}
+
+/// What streaming did, since the start.
+@derive(Copy, Eq, Show)
+pub struct Traffic {
+    pub loaded: u64 = 0
+    pub evicted: u64 = 0
+    /// Pages that were asked for and found no slot.
+    pub refused: u64 = 0
+}
+
+/// A page to copy into a slot.
+@derive(Copy, Eq, Show)
+pub struct Load { pub page: u32, pub slot: u32 }
+
+/// An empty pool. `pinned` pages come first and stay.
+pub fn Residency.new(pages: u64, slots: u64, pinned: [u32]) -> Residency fails { platform.Error } {
+    if pinned.len() > slots {
+        fail platform.Error {
+            what: "make room for geometry"
+            why: "the coarsest clusters alone take ${pinned.len()} pages of 128 KB, and the pool has $slots. Raise Options.pool_bytes to at least ${pinned.len() * 131072}"
+        }
+    }
+    let r = Residency {
+        slot_of: Vec.filled(pages, clusters.NONE), page_in: Vec.filled(slots, clusters.NONE), free: [], used: Vec.filled(pages, 0u64)
+        holders: Vec.filled(pages, 0u32), pinned: Vec.filled(pages, false), tick: 1, counts: Traffic {}
+    }
+    for i in 0..slots { r.free.push((slots - 1 - i).to_u32()) }
+    for p in pinned { r.pinned[p.to_u64()] = true }
+    r
+}
+
+/// Whether each page is loaded.
+pub fn Residency.loaded(r: Residency) -> Vec<bool> { [s != clusters.NONE for s in r.slot_of] }
+
+/// Whether as many pages are loaded as there are.
+pub fn Residency.is_full_of(r: Residency, pages: u64) -> bool { r.counts.loaded - r.counts.evicted >= pages }
+
+/// Decides what to load for a list of requests, one word per page: 0 for nothing, 1 for a page that
+/// was drawn, and for a page that was missed the bits of a float that says how much. At most `most`
+/// pages load at once. The caller copies them before the next draw.
+pub fn Residency.plan(mut r: Residency, needs: Vec<Vec<u32>>, requests: [u32], most: u64) -> Vec<Load> {
+    r.tick += 1
+    let out: Vec<Load> = []
+    for p in 0..r.pinned.len() {
+        if r.pinned[p] && r.slot_of[p] == clusters.NONE { let _ = r.load(needs, p.to_u32(), r.tick, mut out) }
+    }
+    let wanted: Vec<u64> = []
+    for p in 0..std.num.min(requests.len(), r.slot_of.len()) {
+        if requests[p] == 0 { continue }
+        r.touch(needs, p.to_u32())
+        if r.slot_of[p] == clusters.NONE { wanted.push((requests[p].to_u64() << 32) | p) }
+    }
+    std.slice.sort_u64(mut wanted)
+    for i in 0..wanted.len() {
+        if out.len() >= most { break }
+        r.bring(needs, wanted[wanted.len() - 1 - i].to_u32(), most, mut out)
+    }
+    out
+}
+
+/// Marks a page and what it needs as used now.
+priv fn Residency.touch(mut r: Residency, needs: Vec<Vec<u32>>, page: u32) {
+    let stack: Vec<u32> = [page]
+    while stack.try_pop() is .Some(p) {
+        if r.used[p.to_u64()] == r.tick { continue }
+        r.used[p.to_u64()] = r.tick
+        for n in needs[p.to_u64()] { stack.push(n) }
+    }
+}
+
+/// Loads what a page needs and then the page, as far as there is room.
+priv fn Residency.bring(mut r: Residency, needs: Vec<Vec<u32>>, page: u32, most: u64, mut out: Vec<Load>) {
+    let stack: Vec<u32> = [page]
+    while stack.len() > 0 && out.len() < most {
+        let p = stack[stack.len() - 1]
+        if r.slot_of[p.to_u64()] != clusters.NONE {
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        let ready = true
+        for n in needs[p.to_u64()] {
+            if r.slot_of[n.to_u64()] == clusters.NONE {
+                stack.push(n)
+                ready = false
+            }
+        }
+        if !ready { continue }
+        if !r.load(needs, p, r.tick, mut out) {
+            r.counts.refused += 1
+            return
+        }
+        stack.truncate(stack.len() - 1)
+    }
+}
+
+/// Puts one page in a slot. False when every slot holds something in use.
+priv fn Residency.load(mut r: Residency, needs: Vec<Vec<u32>>, page: u32, now: u64, mut out: Vec<Load>) -> bool {
+    let slot = r.free.try_pop() ?? r.evict(needs, now)
+    if slot == clusters.NONE { return false }
+    r.slot_of[page.to_u64()] = slot
+    r.page_in[slot.to_u64()] = page
+    r.used[page.to_u64()] = now
+    for n in needs[page.to_u64()] { r.holders[n.to_u64()] += 1 }
+    r.counts.loaded += 1
+    out.push(Load { page, slot })
+    true
+}
+
+/// Empties the slot whose page was used longest ago, and returns it. A page used in this tick stays.
+priv fn Residency.evict(mut r: Residency, needs: Vec<Vec<u32>>, now: u64) -> u32 {
+    let best = clusters.NONE
+    let oldest = now
+    for s in 0..r.page_in.len() {
+        let p = r.page_in[s]
+        if p == clusters.NONE || r.pinned[p.to_u64()] || r.holders[p.to_u64()] > 0 || r.used[p.to_u64()] >= oldest { continue }
+        oldest = r.used[p.to_u64()]
+        best = s.to_u32()
+    }
+    if best == clusters.NONE { return best }
+    let page = r.page_in[best.to_u64()].to_u64()
+    r.slot_of[page] = clusters.NONE
+    r.page_in[best.to_u64()] = clusters.NONE
+    for n in needs[page] { r.holders[n.to_u64()] -= 1 }
+    r.counts.evicted += 1
+    best
+}
+
+/// Whether the three rules hold. Tests ask this after every step.
+pub fn Residency.is_sound(r: Residency, needs: Vec<Vec<u32>>) -> bool {
+    for p in 0..r.slot_of.len() {
+        let slot = r.slot_of[p]
+        if slot == clusters.NONE { continue }
+        if r.page_in[slot.to_u64()].to_u64() != p { return false }
+        for n in needs[p] { if r.slot_of[n.to_u64()] == clusters.NONE { return false } }
+    }
+    for s in 0..r.page_in.len() {
+        let p = r.page_in[s]
+        if p != clusters.NONE && r.slot_of[p.to_u64()].to_u64() != s { return false }
+    }
+    true
+}
+
+/// Makes room in the books for pages that were added to the scene. What is loaded stays.
+pub fn Residency.grow(mut r: Residency, pages: u64, pinned: [u32]) fails { platform.Error } {
+    if pinned.len() > r.page_in.len() { let _ = Residency.new(pages, r.page_in.len(), pinned)? }
+    while r.slot_of.len() < pages {
+        r.slot_of.push(clusters.NONE)
+        r.used.push(0)
+        r.holders.push(0)
+        r.pinned.push(false)
+    }
+    for p in pinned { r.pinned[p.to_u64()] = true }
+}

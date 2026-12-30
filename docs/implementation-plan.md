@@ -39,7 +39,7 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 20 | Docs and examples | The design document, the generated API listing, four example games | A guide for people and agents, more examples, the website |
 | 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs | Drawing it, foot locking, GPU skinning |
 | 22 | Particles and effects | `engine/fx`, on the CPU. Effects as data, a simulator, ribbons, fog puffs, 15 finished effects | Drawing them, GPU simulation |
-| 23 | Virtual geometry | `engine/clusters`, on the CPU. The hierarchy builder, the selection, culling and the GPU layout | GPU culling and selection, a visibility buffer, streaming |
+| 23 | Virtual geometry | `engine/clusters` prepares meshes, and `engine/vgeo` culls, selects, draws and resolves them on the GPU, with streaming. A canyon of 842 million triangles takes about 1.2 ms on an RTX 3090 at 2560 by 1440, without lighting (measured) | Less popping, cut-out and moving meshes, a place in the renderer |
 | 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |
 | 25 | Sky and air | Nothing | Atmospheric scattering, distance haze, volumetric fog, clouds |
 | 26 | Image quality | Nothing | Exposure, tone mapping, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |

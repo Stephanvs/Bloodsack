@@ -1,0 +1,385 @@
+/// What there is to draw: models, copies of them, and materials. Plain data on the CPU, with no GPU.
+/// `Geometry` keeps the GPU's copy up to date.
+namespace vgeo
+
+/// An error of this package. It has the shape of the platform's, so one `catch` handles both.
+priv fn cannot(what: str, why: str) -> platform.Error { platform.Error { what: what.clone(), why: why.clone() } }
+
+/// A mesh that `Scene.add` took in.
+@derive(Copy, Eq, Show)
+pub struct Model { priv index: u32 }
+
+/// One copy of a model in the scene. It goes stale when it is removed.
+@derive(Copy, Eq, Show)
+pub struct Instance { priv index: u32, priv generation: u32 }
+
+/// A material that `Scene.material` took in.
+@derive(Copy, Eq, Show)
+pub struct Material { priv index: u32 }
+
+/// What a surface is made of. Colours are linear.
+@derive(Copy)
+pub struct MaterialSpec {
+    pub color: math.Vec3 = math.Vec3 { x: 0.8, y: 0.8, z: 0.8 }
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.8
+    pub emissive: math.Vec3 = math.Vec3.ZERO
+    /// Layers of the texture arrays that the resolve gets. `.None` uses the numbers above alone.
+    pub color_layer: Option<u32> = .None
+    pub normal_layer: Option<u32> = .None
+    /// Occlusion, roughness and metallic in red, green and blue.
+    pub packed_layer: Option<u32> = .None
+    pub emissive_layer: Option<u32> = .None
+    pub normal_scale: f32 = 1.0
+    pub uv_scale: math.Vec2 = math.Vec2.ONE
+    pub uv_offset: math.Vec2 = math.Vec2.ZERO
+}
+
+/// How a copy differs from its model.
+@derive(Copy)
+pub struct Look {
+    /// Replaces the materials of the mesh.
+    pub material: Option<Material> = .None
+    /// Multiplies the colour.
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// A number that stays with this copy for its whole life. Effects that remember the last frame
+    /// use it. 0 lets the scene choose.
+    pub key: u64 = 0
+}
+
+/// Where the parts of a model are in the scene's lists.
+@derive(Copy)
+priv struct Placed {
+    first_record: u32
+    records: u32
+    first_node: u32
+    first_page: u32
+    pages: u32
+    first_root: u32
+    roots: u32
+    step: f32
+    /// Around the whole model.
+    bounds: clusters.Sphere
+}
+
+priv struct Copy_ {
+    model: u32
+    now: clusters.Placement
+    before: clusters.Placement
+    look: Look
+    generation: u32
+    shown: bool
+    first_root: u32
+    /// `before` still differs from `now`, so one more upload is due.
+    moving: bool
+}
+
+/// Everything there is to draw.
+pub struct Scene {
+    priv models: Vec<Placed> = []
+    priv records: Vec<u32> = []
+    priv nodes: Vec<u32> = []
+    /// For each cluster, the page with the finer clusters it was made from, or `NONE`.
+    priv finer: Vec<u32> = []
+    priv pages: Vec<u32> = []
+    /// For each page, the pages that must be loaded before it.
+    priv needs: Vec<Vec<u32>> = []
+    /// Pages with root clusters. They are always loaded.
+    priv pinned: Vec<u32> = []
+    priv copies: Vec<Copy_> = []
+    priv free: Vec<u32> = []
+    priv changed: Vec<u32> = []
+    priv materials: Vec<MaterialSpec> = []
+    /// Material `i` of a mesh is `materials[first_material + i]` of the scene for its model.
+    priv first_material: Vec<u32> = []
+    /// Root clusters of all copies.
+    priv roots: u32 = 0
+    /// The deepest search tree.
+    priv depth: u32 = 0
+    /// Grows whenever a model or a material is added.
+    priv version: u64 = 1
+    priv next_key: u64 = 1
+}
+
+/// An empty scene. A `Renderer` brings one of its own.
+pub fn Scene.new() -> Scene { Scene {} }
+
+priv const RECORD: u64 = 16
+priv const NODE: u64 = 12
+priv const PAGE: u64 = 32768
+/// The most levels of a search tree that the counters have room for.
+priv const MOST_LEVELS: u32 = 15
+
+/// Adds a material.
+pub fn Scene.material(mut s: Scene, spec: MaterialSpec) -> Material {
+    s.version += 1
+    s.materials.push(spec)
+    Material { index: (s.materials.len() - 1).to_u32() }
+}
+
+/// Adds a mesh that `clusters.pack` packed. Material `i` of the mesh becomes `materials[i]`. A
+/// material without an entry in the list looks grey.
+pub fn Scene.add(mut s: Scene, move p: clusters.Packed, materials: [Material] = []) -> Model fails { platform.Error } {
+    let what = "add a model"
+    let count = p.records.len() / RECORD
+    if count == 0 { fail cannot(what, "its mesh has no triangles") }
+    let first_record = (s.records.len() / RECORD).to_u32()
+    let first_node = (s.nodes.len() / NODE).to_u32()
+    let first_page = s.needs.len().to_u32()
+    let nodes = p.nodes.len() / NODE
+    if first_node.to_u64() + nodes >= 1 << 24 { fail cannot(what, "the scene would have more than 16 million search nodes") }
+    if s.needs.len() + p.page_count() >= 1 << 19 { fail cannot(what, "the scene would have more than 524288 pages, which is 64 GB") }
+    let depth = depth_of(p)
+    if depth > MOST_LEVELS { fail cannot(what, "its search tree has $depth levels, and $MOST_LEVELS is the most") }
+    let used: u32 = 0
+    for m in materials_of(p) { used = std.num.max(used, m + 1) }
+    let first_material = s.materials.len().to_u32()
+    for i in 0..std.num.max(used, 1) {
+        s.materials.push(if i.to_u64() < materials.len() { s.materials[materials[i.to_u64()].index.to_u64()] } else { MaterialSpec {} })
+    }
+
+    let first_root = count
+    while first_root > 0 && p.records[(first_root - 1) * RECORD + 13] == INFINITE_BITS { first_root -= 1 }
+    s.records.append_copy(p.records)
+    s.finer.reserve(count)
+    for i in 0..count {
+        // A page counts from the start of the scene and no longer from the start of the model.
+        let at = (first_record.to_u64() + i) * RECORD + 15
+        s.records[at] = s.records[at] + (first_page << 13)
+        s.finer.push(if p.finer[i] == clusters.NONE { clusters.NONE } else { p.finer[i] + first_page })
+        if i >= first_root {
+            let page = s.records[at] >> 13
+            if !s.pinned.contains(page) { s.pinned.push(page) }
+        }
+    }
+    s.nodes.append_copy(p.nodes)
+    for i in 0..nodes {
+        let at = (first_node.to_u64() + i) * NODE
+        s.nodes[at + 9] = s.nodes[at + 9] + (if s.nodes[at + 11] == 1 { first_record } else { first_node })
+        // The packed vertices are up to 0.87 steps from where the sphere was measured.
+        s.nodes[at + 7] = (std.f32.from_bits(s.nodes[at + 7]) + p.position_step).to_bits()
+    }
+    for n in p.needs { s.needs.push([x + first_page for x in n]) }
+    let root = p.node(0)
+    s.models.push(Placed {
+        first_record, records: count.to_u32(), first_node, first_page, pages: p.page_count().to_u32()
+        first_root: first_record + first_root.to_u32(), roots: (count - first_root).to_u32(), step: p.position_step, bounds: root.bounds
+    })
+    s.first_material.push(first_material)
+    let clusters.Packed { pages, .. } = move p
+    if s.pages.is_empty() { s.pages = move pages } else { s.pages.append_copy(pages) }
+    s.depth = std.num.max(s.depth, depth)
+    s.version += 1
+    Model { index: (s.models.len() - 1).to_u32() }
+}
+
+priv const INFINITE_BITS: u32 = 0x7F80_0000
+
+/// How many levels the search tree of a packed model has.
+priv fn depth_of(p: clusters.Packed) -> u32 {
+    let deepest: u32 = 0
+    let stack: Vec<(u32, u32)> = [(0, 1)]
+    while stack.try_pop() is .Some(x) {
+        let (node, level) = x
+        let at = node.to_u64() * NODE
+        deepest = std.num.max(deepest, level)
+        if p.nodes[at + 11] == 1 { continue }
+        for k in p.nodes[at + 9]..p.nodes[at + 9] + p.nodes[at + 10] { stack.push((k, level + 1)) }
+    }
+    deepest
+}
+
+/// Every material number that a packed model uses, once.
+priv fn materials_of(p: clusters.Packed) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled(clusters.MAX_MATERIALS.to_u64(), false)
+    for i in 0..p.records.len() / RECORD {
+        let at = p.start(i)
+        let one = p.pages[at + 7]
+        seen[(one & 2047).to_u64()] = true
+        if (one >> 11) & 1 == 0 { continue }
+        for t in 0..p.sizes(i).0 { seen[(p.pages[at + 8 + t] >> 21).to_u64()] = true }
+    }
+    [m.to_u32() for m in 0..seen.len() if seen[m]]
+}
+
+/// Puts a copy of a model in the scene.
+pub fn Scene.place(mut s: Scene, m: Model, at: clusters.Placement, look: Look = Look {}) -> Instance fails { platform.Error } {
+    check_placement("place a model", at)?
+    if m.index.to_u64() >= s.models.len() { fail cannot("place a model", "it was added to another scene") }
+    if look.material is .Some(x) && x.index.to_u64() >= s.materials.len() { fail cannot("place a model", "its material was made by another scene") }
+    let key = if look.key != 0 { look.key } else { s.next_key }
+    s.next_key += 1
+    let fresh = Copy_ { model: m.index, now: at, before: at, look: Look { key, ..look }, generation: 0, shown: true, first_root: 0, moving: false }
+    s.roots += s.models[m.index.to_u64()].roots
+    // A freed place is used again only when it has room for as many root clusters.
+    for i in 0..s.free.len() {
+        let index = s.free[i]
+        let old = s.copies[index.to_u64()]
+        if s.models[old.model.to_u64()].roots != s.models[m.index.to_u64()].roots { continue }
+        let generation = old.generation + 1
+        let first_root = old.first_root
+        s.roots -= s.models[m.index.to_u64()].roots
+        s.free[i] = s.free[s.free.len() - 1]
+        s.free.truncate(s.free.len() - 1)
+        s.copies[index.to_u64()] = Copy_ { generation, first_root, ..fresh }
+        s.changed.push(index)
+        return Instance { index, generation }
+    }
+    fresh.first_root = s.roots - s.models[m.index.to_u64()].roots
+    s.copies.push(fresh)
+    let index = (s.copies.len() - 1).to_u32()
+    s.changed.push(index)
+    Instance { index, generation: 0 }
+}
+
+priv fn check_placement(what: str, at: clusters.Placement) fails { platform.Error } {
+    if !at.pos.is_finite() { fail cannot(what, "its position is not a number") }
+    if !(at.scale > 0.0) || !std.f32.is_finite(at.scale) { fail cannot(what, "its scale is ${at.scale}. It must be above 0") }
+}
+
+/// Moves a copy. The picture then holds how far each of its pixels moved.
+pub fn Scene.move_to(mut s: Scene, i: Instance, at: clusters.Placement) fails { platform.Error } {
+    check_placement("move a copy", at)?
+    s.find("move a copy", i)?
+    let index = i.index.to_u64()
+    s.copies[index].now = at
+    s.copies[index].moving = true
+    s.changed.push(i.index)
+}
+
+/// Shows a copy or hides it.
+pub fn Scene.show(mut s: Scene, i: Instance, shown: bool) fails { platform.Error } {
+    s.find("show a copy", i)?
+    s.copies[i.index.to_u64()].shown = shown
+    s.changed.push(i.index)
+}
+
+/// Takes a copy out of the scene.
+pub fn Scene.remove(mut s: Scene, i: Instance) fails { platform.Error } {
+    s.find("remove a copy", i)?
+    s.copies[i.index.to_u64()].shown = false
+    s.copies[i.index.to_u64()].generation += 1
+    s.free.push(i.index)
+    s.changed.push(i.index)
+}
+
+priv fn Scene.find(s: Scene, what: str, i: Instance) fails { platform.Error } {
+    if i.index.to_u64() >= s.copies.len() || s.copies[i.index.to_u64()].generation != i.generation { fail cannot(what, "it was removed before") }
+}
+
+/// Counts of a scene.
+@derive(Copy, Eq, Show)
+pub struct Census {
+    pub models: u64
+    pub copies: u64
+    pub clusters: u64
+    pub pages: u64
+    /// Triangles of the source meshes, each mesh once.
+    pub unique_triangles: u64
+    /// Triangles of the source meshes over all copies that are shown.
+    pub source_triangles: u64
+}
+
+/// Counts what the scene holds.
+pub fn Scene.census(s: Scene) -> Census {
+    let of_model: Vec<u64> = []
+    for m in s.models {
+        let sum: u64 = 0
+        for c in m.first_record..m.first_record + m.records {
+            // Level 0 is the source.
+            if s.records[c.to_u64() * RECORD + 14] >> 24 == 0 { sum += s.sizes(c).0 }
+        }
+        of_model.push(sum)
+    }
+    let unique: u64 = 0
+    for n in of_model { unique += n }
+    let all: u64 = 0
+    let shown: u64 = 0
+    for c in s.copies {
+        if !c.shown { continue }
+        shown += 1
+        all += of_model[c.model.to_u64()]
+    }
+    Census { models: s.models.len(), copies: shown, clusters: s.records.len() / RECORD, pages: s.needs.len(), unique_triangles: unique, source_triangles: all }
+}
+
+/// Where the words of a cluster are in `pages`.
+priv fn Scene.start(s: Scene, cluster: u32) -> u64 {
+    let place = s.records[cluster.to_u64() * RECORD + 15]
+    (place >> 13).to_u64() * PAGE + (place & 0x1FFF).to_u64() * 4
+}
+
+/// The numbers of triangles and vertices in a cluster of the scene.
+pub fn Scene.sizes(s: Scene, cluster: u32) -> (u64, u64) {
+    let head = s.pages[s.start(cluster) + 3]
+    (((head >> 8) & 255).to_u64(), (head & 255).to_u64())
+}
+
+/// One cluster of one copy, as a pass lists it.
+@derive(Copy, Eq, Show)
+pub struct Chosen { pub copy: u32, pub cluster: u32 }
+
+/// The clusters a view needs of the whole scene, chosen on the CPU: the reference for the GPU. It
+/// asks every cluster in turn. `loaded` says which pages are in memory.
+pub fn Scene.choose(s: Scene, v: clusters.View, loaded: Vec<bool>) -> Vec<Chosen> {
+    let out: Vec<Chosen> = []
+    for i in 0..s.copies.len() {
+        let c = s.copies[i]
+        if !c.shown { continue }
+        let m = s.models[c.model.to_u64()]
+        let inside = v.from_inside(c.now)
+        if !inside.frames(m.bounds) { continue }
+        for k in m.first_record..m.first_record + m.records {
+            if s.in_cut(inside, k, loaded) && s.is_visible(inside, k) { out.push(Chosen { copy: i.to_u32(), cluster: k }) }
+        }
+    }
+    out
+}
+
+priv fn Scene.ball(s: Scene, cluster: u32, word: u64) -> clusters.Sphere {
+    let at = cluster.to_u64() * RECORD + word
+    clusters.Sphere {
+        center: math.Vec3.new(std.f32.from_bits(s.records[at]), std.f32.from_bits(s.records[at + 1]), std.f32.from_bits(s.records[at + 2]))
+        radius: std.f32.from_bits(s.records[at + 3])
+    }
+}
+
+/// `clusters.Packed.in_cut`, for a cluster of the scene.
+priv fn Scene.in_cut(s: Scene, v: clusters.View, cluster: u32, loaded: Vec<bool>) -> bool {
+    let at = cluster.to_u64() * RECORD
+    if !loaded[(s.records[at + 15] >> 13).to_u64()] { return false }
+    let finer = s.finer[cluster.to_u64()]
+    let fine_enough = finer == clusters.NONE || !loaded[finer.to_u64()] || v.fits(s.ball(cluster, 4), std.f32.from_bits(s.records[at + 12]))
+    fine_enough && !(s.records[at + 13] != INFINITE_BITS && v.fits(s.ball(cluster, 8), std.f32.from_bits(s.records[at + 13])))
+}
+
+priv fn Scene.is_visible(s: Scene, v: clusters.View, cluster: u32) -> bool {
+    let bounds = s.ball(cluster, 0)
+    v.frames(bounds) && !v.behind(bounds, clusters.unpack_cone(s.records[cluster.to_u64() * RECORD + 14]))
+}
+
+/// The number of a model's first cluster in `Chosen.cluster`.
+pub fn Scene.first_cluster(s: Scene, m: Model) -> u32 { s.models[m.index.to_u64()].first_record }
+
+/// Where the materials of a model start in the material buffer.
+pub fn Scene.first_material_of(s: Scene, m: Model) -> u32 { s.first_material[m.index.to_u64()] }
+
+/// The model of a copy.
+pub fn Scene.model_of(s: Scene, i: Instance) -> Model fails { platform.Error } {
+    s.find("look up a copy", i)?
+    Model { index: s.copies[i.index.to_u64()].model }
+}
+
+/// The root clusters of every copy that is shown: what a frame falls back to when a list is full.
+pub fn Scene.root_clusters(s: Scene) -> Vec<Chosen> {
+    let out: Vec<Chosen> = []
+    for i in 0..s.copies.len() {
+        let m = s.models[s.copies[i].model.to_u64()]
+        if !s.copies[i].shown { continue }
+        for k in m.first_root..m.first_root + m.roots { out.push(Chosen { copy: i.to_u32(), cluster: k }) }
+    }
+    out
+}
+
+/// `first_material_of` for every model, in the order they were added.
+pub fn Scene.materials_by_model(s: Scene) -> Vec<u32> { s.first_material.clone() }

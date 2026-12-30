@@ -1,0 +1,338 @@
+/// The passes as plain functions. Each takes the commands, the geometry and the lists of one view, and
+/// names what it draws into. `Renderer` calls them in order, and a renderer with a frame graph of
+/// its own can call them itself.
+namespace vgeo
+
+/// How long the lists of a view are. A list that is too short never makes a hole: the frame falls
+/// back to the root clusters, and the next frames ask for less detail until everything fits.
+@derive(Copy)
+pub struct Capacity {
+    /// Clusters that one frame can draw. Each takes 16 bytes.
+    pub clusters: u32 = 262144
+    /// Entries of up to 32 clusters that wait for their test. At most 131070.
+    pub chunks: u32 = 131070
+    /// Entries of up to 8 search nodes. At most 524280.
+    pub ranges: u32 = 131072
+}
+
+/// Every shader of this package, ready to run.
+pub struct Kernels {
+    clear: platform.ComputePipeline
+    reset: platform.ComputePipeline
+    views: platform.ComputePipeline
+    walk: platform.ComputePipeline
+    pick: platform.ComputePipeline
+    settle: platform.ComputePipeline
+    roots: platform.ComputePipeline
+    pyramid_first: platform.ComputePipeline
+    pyramid_next: platform.ComputePipeline
+    resolve: platform.ComputePipeline
+    colors: platform.ComputePipeline
+    visibility: platform.Pipeline
+    shadow: platform.Pipeline
+    point: platform.Sampler
+}
+
+/// Builds the pipelines. It takes a moment, so do it while loading.
+pub fn Kernels.open(mut gpu: platform.Gpu) -> Kernels needs { platform.Native } fails { platform.Error } {
+    // One entry of the list of clusters per instance of the draw.
+    let entry = platform.VertexSlot { attributes: [.U32x4], per_instance: true }
+    Kernels {
+        clear: gpu.compute(clear_cs())?
+        reset: gpu.compute(reset_cs())?
+        views: gpu.compute(views_cs())?
+        walk: gpu.compute(walk_cs())?
+        pick: gpu.compute(pick_cs())?
+        settle: gpu.compute(settle_cs())?
+        roots: gpu.compute(roots_cs())?
+        pyramid_first: gpu.compute(pyramid_first_cs())?
+        pyramid_next: gpu.compute(pyramid_next_cs())?
+        resolve: gpu.compute(resolve_cs())?
+        colors: gpu.compute(colors_cs())?
+        visibility: gpu.pipeline(platform.GraphicsSpec {
+            vertex: cluster_vs(), fragment: cluster_fs(), slots: [entry.clone()], outputs: [platform.Output { format: .R32Uint }]
+            depth: .Some(platform.DepthTest { pass: .GreaterEqual }), cull: .Back
+        })?
+        shadow: gpu.pipeline(platform.GraphicsSpec {
+            vertex: cluster_vs(), fragment: platform.depth_fs(), slots: [entry.clone()]
+            depth: .Some(platform.DepthTest { pass: .LessEqual }), cull: .Back, bias: 1.0, slope_bias: 1.5
+        })?
+        point: gpu.sampler(smooth: false)?
+    }
+}
+
+/// The lists of one view. A camera has one, and each shadow map has one of its own.
+pub struct Lists {
+    /// The camera in the space of each instance, and the matrices.
+    pub inside: platform.Buffer
+    pub work: platform.Buffer
+    /// Counters, and the pages that the view asks for.
+    pub tally: platform.Buffer
+    /// A copy of the first counters, for the GPU to read how much to do.
+    pub args: platform.Buffer
+    /// The chosen clusters. Entry `i` has the number `i` in the visibility buffer.
+    pub visible: platform.Buffer
+    /// The farthest depth of every square of the picture. See `clusters.DepthPyramid`.
+    pub pyramid: platform.Buffer
+    pub capacity: Capacity
+    priv width: u32
+    priv height: u32
+    priv levels: Vec<u32>
+    /// New counters are not zero yet.
+    priv raw: bool
+}
+
+/// Words of `tally` before the requests.
+priv const REQUESTS: u32 = 256
+priv const ARGS_BYTES: u32 = 640
+priv const LATE_LEVELS: u32 = 16
+priv const CHUNKS: u32 = 32
+priv const LATE_CHUNKS: u32 = 33
+priv const ROOTS: u32 = 34
+priv const DRAWS: u32 = 36
+
+/// Makes the lists for pictures of up to `width` by `height`.
+pub fn Lists.open(mut gpu: platform.Gpu, width: u32, height: u32, capacity: Capacity = Capacity {}) -> Lists needs { platform.Native } fails { platform.Error } {
+    let what = "open the lists of a view"
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { fail cannot(what, "its picture is $width by $height pixels, and each side must be from 1 to 16384") }
+    if capacity.clusters == 0 || capacity.clusters > 1 << 24 { fail cannot(what, "Capacity.clusters is ${capacity.clusters}, and it must be from 1 to 16777216") }
+    if capacity.chunks == 0 || capacity.chunks > 131070 { fail cannot(what, "Capacity.chunks is ${capacity.chunks}, and it must be from 1 to 131070") }
+    if capacity.ranges == 0 || capacity.ranges > 524280 { fail cannot(what, "Capacity.ranges is ${capacity.ranges}, and it must be from 1 to 524280") }
+    let (levels, texels) = pyramid_levels(width, height)
+    let none = gpu.buffer(16, compute_read: true)?
+    Lists {
+        inside: none, tally: none, visible: none
+        work: gpu.buffer((capacity.ranges * 6 + capacity.chunks * 6) * 4, compute_write: true)?
+        args: gpu.buffer(ARGS_BYTES, indirect: true)?
+        pyramid: gpu.buffer(texels * 4, compute_read: true, compute_write: true)?
+        capacity, width, height, levels, raw: true
+    }
+}
+
+/// Makes the lists long enough for a scene that has grown.
+priv fn Lists.fit(mut l: Lists, mut gpu: platform.Gpu, s: Scene) needs { platform.Native } fails { platform.Error } {
+    let copies = std.num.max(s.copies.len(), 1)
+    if copies > l.capacity.ranges.to_u64() { fail cannot("draw the scene", "it has $copies copies, and Capacity.ranges is ${l.capacity.ranges}. Raise it to at least $copies") }
+    let inside = bytes_of(copies * 17 * 4)?
+    if l.inside.bytes < inside {
+        if l.inside.bytes > 16 { gpu.release_buffer(l.inside) }
+        l.inside = gpu.buffer(inside + inside / 2 / 272 * 272, compute_read: true, compute_write: true, storage: true)?
+    }
+    let tally = bytes_of(REQUESTS.to_u64() + s.needs.len())?
+    if l.tally.bytes < tally {
+        if l.tally.bytes > 16 { gpu.release_buffer(l.tally) }
+        l.tally = gpu.buffer(tally, compute_read: true, compute_write: true)?
+        l.raw = true
+    }
+    let visible = bytes_of((l.capacity.clusters + s.roots).to_u64() * 4)?
+    if l.visible.bytes < visible {
+        if l.visible.bytes > 16 { gpu.release_buffer(l.visible) }
+        l.visible = gpu.buffer(visible, vertex: true, compute_read: true, compute_write: true)?
+    }
+}
+
+/// One frame of one view: the uniform block that every pass reads. Make it with `Lists.frame`.
+pub struct Frame {
+    priv words: Vec<u32>
+    priv copies: u32
+    priv depth: u32
+    priv pages: u32
+}
+
+/// What a frame does besides choosing clusters.
+@derive(Copy)
+pub struct FrameOptions {
+    /// The camera of the last frame. Motion is measured from it.
+    pub before: Option<Camera> = .None
+    /// The depth pyramid holds the last frame. The clusters it did not hide are drawn first, and the
+    /// others wait for the late half.
+    pub history: bool = false
+    /// Chooses the clusters that this camera needs and not the one that draws. A tool holds it still
+    /// and flies around to see what is drawn. It cannot be combined with `history`.
+    pub choose_for: Option<Camera> = .None
+    /// Forgets the requests for pages, because they have been read.
+    pub clear_requests: bool = false
+    /// Counts the nodes and clusters that are tested. It costs a little time.
+    pub count_work: bool = false
+}
+
+/// Gets the lists ready for a frame of `camera`.
+pub fn Lists.frame(mut l: Lists, mut gpu: platform.Gpu, mut c: platform.Commands, mut g: Geometry, s: Scene, camera: Camera, how: FrameOptions = FrameOptions {}) -> Frame needs { platform.Native } fails { platform.Error } {
+    check_camera(camera)?
+    if camera.width != l.width || camera.height != l.height {
+        fail cannot("draw for the camera", "its picture is ${camera.width} by ${camera.height}, and the lists were opened for ${l.width} by ${l.height}. Open new ones after a resize")
+    }
+    if g.version != s.version { fail cannot("draw the scene", "it changed after Geometry.update. Update first, then make the frame") }
+    l.fit(mut gpu, s)?
+    if l.raw {
+        let zeros: Vec<u32> = Vec.filled(l.tally.bytes.to_u64() / 4, 0)
+        send(mut g, gpu, mut c, l.tally, 0, zeros)
+        flush(mut g, gpu, mut c)
+        l.raw = false
+    }
+    if how.choose_for is .Some(other) {
+        check_camera(other)?
+        if how.history { fail cannot("choose clusters for another camera", "the depth pyramid belongs to the camera that draws. Set FrameOptions.history to false") }
+    }
+    let words: Vec<u32> = Vec.with_capacity(120)
+    eye_words(camera, mut words)
+    eye_words(how.before ?? camera, mut words)
+    eye_words(how.choose_for ?? camera, mut words)
+    let flags: u32 = 0
+    if how.history { flags |= 1 }
+    if how.clear_requests { flags |= 4 }
+    if how.count_work { flags |= 8 }
+    for w in [s.copies.len().to_u32(), flags, s.needs.len().to_u32(), s.roots] { words.push(w) }
+    for w in [l.capacity.clusters, l.capacity.chunks, l.capacity.ranges, l.levels.len().to_u32()] { words.push(w) }
+    for i in 0..16 { words.push(if i < l.levels.len() { l.levels[i] } else { 0 }) }
+    Frame { words, copies: s.copies.len().to_u32(), depth: s.depth, pages: s.needs.len().to_u32() }
+}
+
+/// Empties the counters and puts the camera into the space of every instance.
+pub fn begin(k: Kernels, l: Lists, g: Geometry, f: Frame, mut c: platform.Commands) needs { platform.Native } {
+    c.compute_uniform(0, f.words)
+    let pass = c.compute([], [l.tally])
+    pass.bind(k.clear)
+    pass.dispatch((REQUESTS + f.pages + 63) / 64)
+    pass.end()
+    let pass = c.compute([], [l.tally])
+    pass.bind(k.reset)
+    pass.dispatch(REQUESTS / 64)
+    pass.end()
+    let pass = c.compute([], [l.inside, l.work, l.tally])
+    pass.bind(k.views)
+    pass.buffers([g.instances, g.models])
+    pass.dispatch((f.copies + 63) / 64)
+    pass.end()
+}
+
+/// The two halves of a frame. The early one takes what the last frame saw, and the late one what the
+/// early one hid by mistake. A view without a last frame has only the early half.
+@derive(Copy, Eq, Show)
+pub enum Half { Early, Late }
+
+/// Chooses clusters. Afterwards `draw` draws them. The late half needs the pyramid of this frame.
+pub fn select(k: Kernels, l: Lists, g: Geometry, f: Frame, mut c: platform.Commands, half: Half) needs { platform.Native } {
+    let late: u32 = if half == .Late { 1 } else { 0 }
+    let r = l.capacity.ranges
+    let lists: [u32; 2] = [0, r * 2]
+    let hidden = r * 4
+    let chunks = r * 6 + late * l.capacity.chunks * 3
+    let base = late * LATE_LEVELS
+    c.compute_uniform(0, f.words)
+    for level in 0..f.depth {
+        c.copy_buffer(l.tally, l.args, ARGS_BYTES)
+        let from_ = if level == 0 && late == 1 { hidden } else { lists[(level % 2).to_u64()] }
+        c.compute_uniform(1, [
+            from_, base + level, lists[((level + 1) % 2).to_u64()], base + level + 1
+            chunks, CHUNKS + late, hidden, LATE_LEVELS
+            late, 0, 0, 0
+        ])
+        let pass = c.compute([], [l.work, l.tally])
+        pass.bind(k.walk)
+        pass.buffers([l.inside, g.nodes, l.pyramid])
+        pass.dispatch_indirect(l.args, (base + level) * 16)
+        pass.end()
+    }
+    c.copy_buffer(l.tally, l.args, ARGS_BYTES)
+    c.compute_uniform(1, [chunks, CHUNKS + late, r * 6 + l.capacity.chunks * 3, LATE_CHUNKS, late, 0, 0, 0])
+    let pass = c.compute([], [l.visible, l.work, l.tally])
+    pass.bind(k.pick)
+    pass.buffers([l.inside, g.records, g.paging, l.pyramid])
+    pass.dispatch_indirect(l.args, (CHUNKS + late) * 16)
+    pass.end()
+
+    c.compute_uniform(1, [late, 0, 0, 0])
+    let pass = c.compute([], [l.tally])
+    pass.bind(k.settle)
+    pass.dispatch(1)
+    pass.end()
+    c.copy_buffer(l.tally, l.args, ARGS_BYTES)
+    let pass = c.compute([], [l.visible])
+    pass.bind(k.roots)
+    pass.buffers([g.instances, g.models, g.records, g.paging])
+    pass.dispatch_indirect(l.args, (ROOTS + late) * 16)
+    pass.end()
+}
+
+/// Draws what `select` chose, into a pass with one `R32Uint` target and a reversed depth.
+pub fn draw(k: Kernels, l: Lists, g: Geometry, mut pass: platform.RenderPass, half: Half) needs { platform.Native } {
+    pass.bind(k.visibility)
+    draw_bound(l, g, mut pass, half)
+}
+
+/// Draws what `select` chose into a shadow map: a pass with only a depth target.
+pub fn draw_shadow(k: Kernels, l: Lists, g: Geometry, mut pass: platform.RenderPass) needs { platform.Native } {
+    pass.bind(k.shadow)
+    draw_bound(l, g, mut pass, .Early)
+}
+
+priv fn draw_bound(l: Lists, g: Geometry, mut pass: platform.RenderPass, half: Half) needs { platform.Native } {
+    pass.vertices([l.visible])
+    pass.vertex_buffers([l.inside, g.pages])
+    let first = DRAWS + (if half == .Late { 2 } else { 0 })
+    pass.draw_indirect(l.args, 2, first * 16)
+}
+
+/// Builds the depth pyramid from a depth texture of the frame's size.
+pub fn build_pyramid(k: Kernels, l: Lists, f: Frame, mut c: platform.Commands, depth: platform.Texture) needs { platform.Native } {
+    c.compute_uniform(0, f.words)
+    let pass = c.compute([], [l.pyramid])
+    pass.bind(k.pyramid_first)
+    pass.textures([platform.Sampled { texture: depth, sampler: k.point }])
+    pass.dispatch((l.width + 7) / 8, (l.height + 7) / 8)
+    pass.end()
+    let from_: u32 = 3
+    while from_ + 1 < l.levels.len().to_u32() {
+        c.compute_uniform(1, [from_, 0, 0, 0])
+        let pass = c.compute([], [l.pyramid])
+        pass.bind(k.pyramid_next)
+        pass.dispatch((l.width >> from_) / 8 + 1, (l.height >> from_) / 8 + 1)
+        pass.end()
+        from_ += 3
+    }
+}
+
+/// What the GPU counted in a frame. Reading it waits for the GPU.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    /// Clusters drawn in both halves, and in the late one alone.
+    pub clusters: u32
+    pub late: u32
+    /// How many times coarser than asked the clusters are, because a list was almost full.
+    pub pressure: f32
+    /// Whether this frame fell back to the root clusters.
+    pub coarse: bool
+    /// Frames that did so since the lists were made.
+    pub coarse_frames: u32
+    /// With `count_work`: nodes and clusters that were tested, and clusters of the cut that were
+    /// outside the picture, turned away, or hidden.
+    pub nodes: u32
+    pub tested: u32
+    pub outside: u32
+    pub turned: u32
+    pub hidden: u32
+}
+
+/// Reads the counts of the last submitted frame.
+pub fn Lists.report(l: Lists, gpu: platform.Gpu) -> Report needs { platform.Native } fails { platform.Error } {
+    let t = gpu.read_u32(l.tally, 0, REQUESTS)?
+    let at = (DRAWS * 4).to_u64()
+    Report {
+        clusters: t[at + 1] + t[at + 5] + t[at + 9] + t[at + 13], late: t[at + 9] + t[at + 13]
+        pressure: std.f32.from_bits(t[178]), coarse: t[177] != 0, coarse_frames: t[180]
+        nodes: t[184], tested: t[185], outside: t[186], turned: t[187], hidden: t[188]
+    }
+}
+
+/// Reads which clusters the last submitted frame chose, in the order of the visibility buffer.
+pub fn Lists.chosen(l: Lists, gpu: platform.Gpu) -> Vec<Chosen> needs { platform.Native } fails { platform.Error } {
+    let t = gpu.read_u32(l.tally, DRAWS * 4, 16)?
+    let out: Vec<Chosen> = []
+    for i in 0..4u64 {
+        if t[i * 4 + 1] == 0 { continue }
+        let raw = gpu.read_u32(l.visible, t[i * 4 + 3] * 4, t[i * 4 + 1] * 4)?
+        for k in 0..t[i * 4 + 1].to_u64() { out.push(Chosen { copy: raw[k * 4], cluster: raw[k * 4 + 1] }) }
+    }
+    out
+}

@@ -1,0 +1,214 @@
+/// The scene in GPU memory. One `Geometry` serves every view.
+namespace vgeo
+
+/// The buffers that hold a scene.
+pub struct Geometry {
+    pub records: platform.Buffer
+    pub nodes: platform.Buffer
+    pub models: platform.Buffer
+    /// The slot of each page, then for each cluster the page with its finer clusters.
+    pub paging: platform.Buffer
+    pub instances: platform.Buffer
+    pub materials: platform.Buffer
+    /// The pool of pages.
+    pub pages: platform.Buffer
+    pub residency: Residency
+    priv staging: platform.Staging
+    priv queued: u64
+    priv version: u64
+    /// Copies that moved in the last frame. They stand still in this one unless they move again.
+    priv settling: Vec<u32>
+    /// Bytes of pages that one frame may copy.
+    priv page_bytes_per_frame: u64
+}
+
+priv const INSTANCE_WORDS: u64 = 40
+priv const MATERIAL_WORDS: u64 = 24
+priv const PAGE_SIZE: u64 = 131072
+priv const STAGING_BYTES: u64 = 8 << 20
+
+/// Makes the pool. The other buffers follow when there is a scene.
+pub fn Geometry.open(mut gpu: platform.Gpu, pool_bytes: u32, page_bytes_per_frame: u32) -> Geometry needs { platform.Native } fails { platform.Error } {
+    if pool_bytes.to_u64() < PAGE_SIZE { fail cannot("open the geometry pool", "it has $pool_bytes bytes. One page takes 131072, and 268435456 is a good start") }
+    let none = gpu.buffer(16, compute_read: true)?
+    Geometry {
+        records: none, nodes: none, models: none, paging: none, instances: none, materials: none
+        pages: gpu.buffer(pool_bytes / 131072 * 131072, compute_read: true, storage: true)?
+        residency: Residency.new(0, pool_bytes.to_u64() / PAGE_SIZE, [])?
+        staging: gpu.staging(STAGING_BYTES.to_u32())?
+        queued: 0, version: 0, settling: [], page_bytes_per_frame: page_bytes_per_frame.to_u64()
+    }
+}
+
+/// Frees what `Gpu.close` does not.
+pub fn Geometry.close(move g: Geometry, gpu: platform.Gpu) needs { platform.Native } {
+    let Geometry { staging, .. } = move g
+    gpu.release_staging(move staging)
+}
+
+/// Copies words into a buffer, in as many parts as the staging memory needs.
+priv fn send(mut g: Geometry, gpu: platform.Gpu, mut c: platform.Commands, to: platform.Buffer, first: u64, words: [u32]) needs { platform.Native } {
+    let done: u64 = 0
+    while done < words.len() {
+        // The staging memory starts each upload at a multiple of 512 bytes.
+        let room = (STAGING_BYTES - std.num.min(g.queued, STAGING_BYTES)) / 4
+        if room < std.num.min(words.len() - done, 4096) {
+            flush(mut g, gpu, mut c)
+            continue
+        }
+        let count = std.num.min(words.len() - done, room)
+        g.staging.u32s(gpu, to, ((first + done) * 4).to_u32(), words[done..done + count])
+        g.queued += (count * 4 + 511) / 512 * 512
+        done += count
+    }
+}
+
+/// Brings the GPU up to date with the scene: new models and materials, copies that moved, and the
+/// pages that `requests` asks for. Call it once per frame, before the passes. `requests` has one
+/// word per page, as `Renderer.read_requests` reads them, or none when nothing was read. A scene that
+/// fits in the pool needs no requests. It loads by itself over the first frames.
+pub fn Geometry.update(mut g: Geometry, mut gpu: platform.Gpu, mut c: platform.Commands, mut s: Scene, requests: [u32]) needs { platform.Native } fails { platform.Error } {
+    let table_changed = g.version != s.version
+    if table_changed { g.rebuild(mut gpu, mut c, s)? }
+    let most = std.num.max(g.page_bytes_per_frame / PAGE_SIZE, 1)
+    let asked: Vec<u32> = if g.holds_all(s) && !g.residency.is_full_of(s.needs.len()) { Vec.filled(s.needs.len(), 1) } else { requests.to_vec() }
+    let loads = g.residency.plan(s.needs, asked, most)
+    // Without its pinned pages a scene has holes, so those do not wait for the next frame.
+    while s.pinned.any({ p => g.residency.slot_of[p.to_u64()] == clusters.NONE }) {
+        for l in g.residency.plan(s.needs, [], 1 << 19) { loads.push(l) }
+    }
+    for l in loads {
+        send(mut g, gpu, mut c, g.pages, l.slot.to_u64() * PAGE, s.pages.view_of()[l.page.to_u64() * PAGE..(l.page.to_u64() + 1) * PAGE])
+    }
+    if table_changed || loads.len() > 0 {
+        let table = g.residency.slot_of.clone()
+        send(mut g, gpu, mut c, g.paging, 0, table)
+    }
+    g.send_copies(mut gpu, mut c, mut s)?
+    flush(mut g, gpu, mut c)
+}
+
+/// Records the copies that are still queued.
+priv fn flush(mut g: Geometry, gpu: platform.Gpu, mut c: platform.Commands) needs { platform.Native } {
+    g.staging.flush(gpu, mut c)
+    g.queued = 0
+}
+
+/// Whether the pool has room for every page of the scene.
+pub fn Geometry.holds_all(g: Geometry, s: Scene) -> bool { s.needs.len() * PAGE_SIZE <= g.pages.bytes.to_u64() }
+
+/// Whether the scene has changed since the last `update`.
+pub fn Geometry.is_behind(g: Geometry, s: Scene) -> bool { g.version != s.version || s.changed.len() > 0 }
+
+/// Copies every page that fits into the pool now, whatever is asked for. Tools and tests use it.
+pub fn Geometry.load_everything(mut g: Geometry, mut gpu: platform.Gpu, mut c: platform.Commands, mut s: Scene) needs { platform.Native } fails { platform.Error } {
+    let most = g.page_bytes_per_frame
+    g.page_bytes_per_frame = s.needs.len() * PAGE_SIZE
+    let all: Vec<u32> = Vec.filled(s.needs.len(), 1)
+    let done = try g.update(mut gpu, mut c, mut s, all)
+    g.page_bytes_per_frame = most
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn Geometry.rebuild(mut g: Geometry, mut gpu: platform.Gpu, mut c: platform.Commands, s: Scene) needs { platform.Native } fails { platform.Error } {
+    g.version = s.version
+    g.residency.grow(s.needs.len(), s.pinned)?
+    let models: Vec<u32> = []
+    for i in 0..s.models.len() {
+        let m = s.models[i]
+        for w in [m.first_record, m.records, m.first_node, s.first_material[i], m.first_root, m.roots, m.step.to_bits(), m.pages] { models.push(w) }
+    }
+    let materials: Vec<u32> = []
+    for m in s.materials { m.words(mut materials) }
+    for old in [g.records, g.nodes, g.models, g.paging, g.materials] { if old.bytes > 16 { gpu.release_buffer(old) } }
+    g.records = gpu.buffer(bytes_of(s.records.len())?, compute_read: true)?
+    g.nodes = gpu.buffer(bytes_of(s.nodes.len())?, compute_read: true)?
+    g.models = gpu.buffer(bytes_of(models.len())?, compute_read: true)?
+    g.materials = gpu.buffer(bytes_of(materials.len())?, compute_read: true)?
+    g.paging = gpu.buffer(bytes_of(s.needs.len() + s.finer.len())?, compute_read: true)?
+    send(mut g, gpu, mut c, g.records, 0, s.records)
+    send(mut g, gpu, mut c, g.nodes, 0, s.nodes)
+    send(mut g, gpu, mut c, g.models, 0, models)
+    send(mut g, gpu, mut c, g.materials, 0, materials)
+    send(mut g, gpu, mut c, g.paging, s.needs.len(), s.finer)
+}
+
+/// The size of a buffer of `words`, which may not pass 2 GB.
+priv fn bytes_of(words: u64) -> u32 fails { platform.Error } {
+    if words * 4 > 1 << 31 { fail cannot("make room for the scene", "one of its lists takes ${words * 4} bytes, and 2147483648 is the most") }
+    (std.num.max(words, 4) * 4).to_u32()
+}
+
+priv fn Geometry.send_copies(mut g: Geometry, mut gpu: platform.Gpu, mut c: platform.Commands, mut s: Scene) needs { platform.Native } fails { platform.Error } {
+    let want = bytes_of(s.copies.len() * INSTANCE_WORDS)?
+    let dirty = std.mem.replace(mut s.changed, [])
+    for i in g.settling { dirty.push(i) }
+    if g.instances.bytes < want {
+        if g.instances.bytes > 16 { gpu.release_buffer(g.instances) }
+        g.instances = gpu.buffer(want + want / 2 / 160 * 160, compute_read: true)?
+        dirty = [i.to_u32() for i in 0..s.copies.len()]
+    }
+    dirty.sort()
+    g.settling.clear()
+    let words: Vec<u32> = []
+    let first: u64 = 0
+    let last: u64 = 0
+    for k in 0..dirty.len() {
+        if k > 0 && dirty[k] == dirty[k - 1] { continue }
+        let i = dirty[k].to_u64()
+        // Neighbours go in one copy.
+        if words.len() > 0 && i != last + 1 {
+            send(mut g, gpu, mut c, g.instances, first * INSTANCE_WORDS, words)
+            words.clear()
+        }
+        if words.is_empty() { first = i }
+        last = i
+        instance_words(s, i, mut words)
+        if s.copies[i].moving { g.settling.push(dirty[k]) }
+        s.copies[i].before = s.copies[i].now
+        s.copies[i].moving = false
+    }
+    if words.len() > 0 { send(mut g, gpu, mut c, g.instances, first * INSTANCE_WORDS, words) }
+}
+
+/// One instance, `INSTANCE_WORDS` (40 words, 160 bytes).
+///
+/// | Offset | Type | What |
+/// |---|---|---|
+/// | 0 | 3 rows of 4 f32 | the x, y and z axis in the world, each of length one, with one coordinate of the position in the last column |
+/// | 48 | 3 rows of 4 f32 | the same in the last frame |
+/// | 96 | 4 f32 | scale, last scale, and one over each |
+/// | 112 | 4 u32 | model, material or `NONE` for the mesh's own, stable key low and high |
+/// | 128 | f32, 3 u32 | position step, 1 when shown, generation, first root cluster in the reserve |
+/// | 144 | 4 f32 | tint |
+priv fn instance_words(s: Scene, i: u64, mut out: Vec<u32>) {
+    let c = s.copies[i]
+    for at in [c.now, c.before] {
+        let axes = at.axes()
+        let pos: [f32; 3] = [at.pos.x, at.pos.y, at.pos.z]
+        for k in 0..3 { for x in [axes[k].x, axes[k].y, axes[k].z, pos[k]] { out.push(x.to_bits()) } }
+    }
+    for x in [c.now.scale, c.before.scale, 1.0 / c.now.scale, 1.0 / c.before.scale] { out.push(x.to_bits()) }
+    out.push(c.model)
+    out.push(if c.look.material is .Some(m) { m.index } else { clusters.NONE })
+    out.push(c.look.key.to_u32())
+    out.push((c.look.key >> 32).to_u32())
+    out.push(s.models[c.model.to_u64()].step.to_bits())
+    out.push(if c.shown { 1 } else { 0 })
+    out.push(c.generation)
+    out.push(c.first_root)
+    for x in [c.look.tint.x, c.look.tint.y, c.look.tint.z, 1.0f32] { out.push(x.to_bits()) }
+}
+
+/// One material, `MATERIAL_WORDS` (24 words, 96 bytes): the record of the architecture document.
+priv fn MaterialSpec.words(m: MaterialSpec, mut out: Vec<u32>) {
+    let rows: [f32; 12] = [
+        m.color.x, m.color.y, m.color.z, 1.0
+        m.emissive.x, m.emissive.y, m.emissive.z, 1.0
+        m.metallic, m.roughness, m.normal_scale, 1.0
+    ]
+    for x in rows { out.push(x.to_bits()) }
+    for layer in [m.color_layer, m.normal_layer, m.packed_layer, m.emissive_layer] { out.push(layer ?? clusters.NONE) }
+    for x in [m.uv_scale.x, m.uv_scale.y, m.uv_offset.x, m.uv_offset.y] { out.push(x.to_bits()) }
+    for _ in 0..4 { out.push(0) }
+}
