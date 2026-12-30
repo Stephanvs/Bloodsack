@@ -34,6 +34,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/air/` | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
 | `engine/vfx/` | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
 | `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
+| `engine/gui/` | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
@@ -61,6 +62,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |
 | `examples/saltglass_fight/`, `examples/saltglass_level/`, `examples/saltglass_play/` | Its damage module, its levels, and a program that lets a bot play it |
 | `examples/walkers/` | An imported character that walks over ground, slopes and stairs with its feet planted |
+| `examples/gui_check/` | A main menu, settings, an inventory and a score display. [`pictures/screens.png`](examples/gui_check/pictures/screens.png) shows them in each theme |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `tools/sack/` | The command line: makes, runs, tests and packs a game |

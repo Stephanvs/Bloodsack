@@ -1,0 +1,184 @@
+/// The fonts of a UI, and the picture that holds the letters in use.
+namespace gui
+
+/// Which of the UI's fonts a text uses.
+@derive(Copy, Eq, Show)
+pub enum Face { Text, Title }
+
+/// Where a letter is in the atlas.
+@derive(Copy, Eq)
+pub struct Slot {
+    /// Its corner and its size in texels. The size is 0 for a letter without ink, such as a space.
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// Its box from the pen on the line, in ems, `+Y` down.
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+}
+
+/// Every letter in use, as distance fields next to each other. Four bytes a texel: a renderer uploads
+/// it as `Rgba8` without sRGB, and only the rows that changed.
+pub struct Atlas {
+    pub width: u32
+    pub height: u32
+    pub texels: Vec<u8>
+    /// Goes up with every new letter.
+    pub version: u64
+    /// The rows that changed since `changes_taken`.
+    pub first_row: u32
+    pub end_row: u32
+    priv shelf_y: u32
+    priv shelf_h: u32
+    priv next_x: u32
+}
+
+priv const ATLAS_WIDTH: u32 = 1024
+priv const ATLAS_MOST: u32 = 4096
+
+/// An atlas of one field, to draw or to measure it alone.
+pub fn Atlas.of(f: DistanceField) -> Atlas {
+    Atlas { width: f.width, height: f.height, texels: f.texels.clone(), version: 1, first_row: 0, end_row: f.height, shelf_y: 0, shelf_h: 0, next_x: 0 }
+}
+
+/// The fonts and the atlas. Texts look for a letter in their own face first, then in the fallbacks,
+/// in the order they were added.
+pub struct Fonts {
+    pub atlas: Atlas
+    priv list: Vec<Font>
+    priv slots: Vec<Vec<u32>>
+    priv placed: Vec<Slot>
+    /// Goes up when the atlas was emptied, because it was full.
+    pub round: u64
+}
+
+/// The built-in fonts. They cover Latin, Greek, Cyrillic and Hebrew.
+pub fn Fonts.new() -> Fonts {
+    let list: Vec<Font> = []
+    for file in [text_font(), title_font(), hebrew_font()] {
+        // The files are part of the engine, and a test reads each of them. Without them nothing works.
+        try { list.push(Font.read(file)?) } catch { FontError.NotAFont | FontError.Incomplete => assert false }
+    }
+    Fonts.of(move list)
+}
+
+priv fn Fonts.of(move list: Vec<Font>) -> Fonts {
+    let slots = [Vec.filled(f.count.to_u64(), NONE) for f in list]
+    Fonts { atlas: empty_atlas(), list, slots, placed: [], round: 0 }
+}
+
+priv fn empty_atlas() -> Atlas {
+    let height: u32 = 256
+    Atlas {
+        width: ATLAS_WIDTH, height, texels: Vec.filled((ATLAS_WIDTH * height * 4).to_u64(), 0)
+        version: 0, first_row: 0, end_row: height, shelf_y: 1, shelf_h: 0, next_x: 1
+    }
+}
+
+/// Replaces the letters of one face by those of a font file. The built-in ones stay as a fallback.
+pub fn Fonts.set(mut f: Fonts, face: Face, file: [u8]) fails { FontError } {
+    let font = Font.read(file)?
+    let at = face_index(face)
+    let count = font.count.to_u64()
+    let old = std.mem.replace(mut f.list[at], move font)
+    f.slots[at] = Vec.filled(count, NONE)
+    f.slots.push(Vec.filled(old.count.to_u64(), NONE))
+    f.list.push(move old)
+    f.round += 1
+}
+
+/// Adds a font for characters that the others lack.
+pub fn Fonts.add(mut f: Fonts, file: [u8]) fails { FontError } {
+    let font = Font.read(file)?
+    f.slots.push(Vec.filled(font.count.to_u64(), NONE))
+    f.list.push(move font)
+    f.round += 1
+}
+
+/// Says that the renderer has uploaded the rows that changed.
+pub fn Fonts.changes_taken(mut f: Fonts) {
+    f.atlas.first_row = f.atlas.height
+    f.atlas.end_row = 0
+}
+
+priv fn face_index(face: Face) -> u64 {
+    match face {
+        .Text => 0
+        .Title => 1
+    }
+}
+
+/// The font and the glyph for a character: the first font that has it. Without any, it is the empty
+/// box of the face's own font.
+priv fn find_glyph(f: Fonts, face: Face, cp: u32) -> (u32, u32) {
+    let own = face_index(face)
+    let g = f.list[own].glyph(cp)
+    if g != 0 { return (own.to_u32(), g) }
+    for i in 0..f.list.len() {
+        let g = f.list[i].glyph(cp)
+        if g != 0 { return (i.to_u32(), g) }
+    }
+    (own.to_u32(), 0)
+}
+
+/// The font of a face.
+pub fn Fonts.font(f: Fonts, face: Face) -> view Font { f.list[face_index(face)] }
+
+/// Whether some font has the character.
+pub fn Fonts.has(f: Fonts, cp: u32) -> bool {
+    for font in f.list { if font.glyph(cp) != 0 { return true } }
+    false
+}
+
+/// Finds a letter in the atlas, and draws it there when it is new.
+pub fn Fonts.slot(mut f: Fonts, font: u32, glyph: u32) -> Slot {
+    let known = f.slots[font.to_u64()][glyph.to_u64()]
+    if known != NONE { return f.placed[known.to_u64()] }
+    let field = make_field(f.list[font.to_u64()].outline(glyph))
+    let s = Slot { left: field.left / FIELD_EM, top: -field.top / FIELD_EM }
+    if field.width > 0 {
+        if !place(mut f.atlas, field, mut s) {
+            // Full. Everything starts again, and the letters still in use come back one by one.
+            f.atlas = empty_atlas()
+            f.round += 1
+            f.placed.clear()
+            for k in 0..f.slots.len() { for g in 0..f.slots[k].len() { f.slots[k][g] = NONE } }
+            let _ = place(mut f.atlas, field, mut s)
+        }
+    }
+    f.slots[font.to_u64()][glyph.to_u64()] = f.placed.len().to_u32()
+    f.placed.push(s)
+    s
+}
+
+/// Puts a field on the current shelf or on a new one. False when there is no room.
+priv fn place(mut a: Atlas, field: DistanceField, mut s: Slot) -> bool {
+    if a.next_x + field.width + 1 > a.width {
+        a.shelf_y += a.shelf_h + 1
+        a.shelf_h = 0
+        a.next_x = 1
+    }
+    if field.width + 2 > a.width { return false }
+    while a.shelf_y + field.height + 1 > a.height {
+        if a.height * 2 > ATLAS_MOST { return false }
+        a.texels.append_move(move Vec.filled((a.width * a.height * 4).to_u64(), 0u8))
+        a.height *= 2
+    }
+    s.x = a.next_x
+    s.y = a.shelf_y
+    s.w = field.width
+    s.h = field.height
+    let bytes = (field.width * 4).to_u64()
+    for row in 0..field.height {
+        let to = (((s.y + row) * a.width + s.x) * 4).to_u64()
+        let from = row.to_u64() * bytes
+        for k in 0..bytes { a.texels[to + k] = field.texels[from + k] }
+    }
+    a.next_x += field.width + 1
+    a.shelf_h = std.num.max(a.shelf_h, field.height)
+    a.first_row = std.num.min(a.first_row, s.y)
+    a.end_row = std.num.max(a.end_row, s.y + s.h)
+    a.version += 1
+    true
+}

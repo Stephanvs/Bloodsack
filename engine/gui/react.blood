@@ -1,0 +1,676 @@
+/// What the player does, and what the widgets make of it.
+namespace gui
+
+/// Something the player did. `ui.show` makes these from `sack.Input`. A platform or a test can send
+/// more with `ui.send`.
+@derive(Eq)
+pub enum Event {
+    Down(sack.Button)
+    Up(sack.Button)
+    /// The pointer is here now, in pixels from the top left corner.
+    Pointer(math.Vec2)
+    /// Notches of the wheel. Up is positive.
+    Wheel(f32)
+    /// The left stick, once a frame. `+Y` is up.
+    Stick(math.Vec2)
+    /// A finger came down, moved, or left. Only the first finger counts.
+    TouchDown { finger: u32, at: math.Vec2 }
+    TouchMove { finger: u32, at: math.Vec2 }
+    TouchUp { finger: u32 }
+    /// Typed text, after the keyboard layout and dead keys did their work.
+    Text(str)
+    /// Text that an input method is still working on. It replaces what was sent this way before, and
+    /// `Text` or an empty one ends it.
+    Compose(str)
+    /// The window lost the focus. Everything held is let go.
+    FocusLost
+}
+
+/// The nearest box around `at` that is a widget, or `.None`.
+priv fn widget_of(c: Core, at: u64) -> Option<u64> {
+    let o = c.items[at].owner
+    if o == NONE || c.items[o.to_u64()].id == 0 { .None } else { .Some(o.to_u64()) }
+}
+
+/// The topmost box under a place that the pointer cannot go through.
+priv fn hit(c: Core, at: math.Vec2) -> Option<u64> {
+    let top = c.layers.len() - 1
+    // A dialog's scrim covers the screen, so what is below the top layer is never found.
+    let last = if top > 0 { c.layers[top].end.to_u64() } else { c.items.len() }
+    let first = if top > 0 { c.layers[top].first.to_u64() } else { 0 }
+    let i = last
+    while i > first {
+        i -= 1
+        let it = c.items[i]
+        if it.solid && it.layer == top.to_u32() && c.spots[i].rect.has(at) && c.clips[c.spots[i].clip.to_u64()].rect.has(at) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn index_of(c: Core, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    if c.known.get_view(id) is .Some(i) { .Some(i.to_u64()) } else { .None }
+}
+
+priv fn fire(mut c: Core, at: u64, move what: Fire) { c.fired.push(Fired { act: c.items[at].act, what }) }
+
+/// A device that sends a number that is none is not listened to.
+priv fn is_sane(e: Event) -> bool {
+    match e {
+        .Pointer(at) | .Stick(at) => at.x.is_finite() && at.y.is_finite()
+        .Wheel(by) => by.is_finite()
+        .TouchDown { finger: _, at } => at.x.is_finite() && at.y.is_finite()
+        .TouchMove { finger: _, at } => at.x.is_finite() && at.y.is_finite()
+        _ => true
+    }
+}
+
+/// Works through everything that happened since the last frame.
+priv fn react(mut c: Core, events: Vec<Event>) {
+    for e in events {
+        if !is_sane(e) { continue }
+        match e {
+            .Down(b) => button_down(mut c, b)
+            .Up(b) => button_up(mut c, b)
+            .Pointer(at) => {
+                if at != c.state.pointer {
+                    c.state.device = .Pointer
+                    pointer_moved(mut c, at)
+                }
+            }
+            .Wheel(by) => wheel(mut c, by)
+            .Stick(v) => stick(mut c, v)
+            .TouchDown { finger, at } => {
+                if c.state.finger is .None {
+                    c.state.finger = .Some(finger)
+                    c.state.device = .Touch
+                    c.state.pointer = at
+                    pointer_down(mut c)
+                }
+            }
+            .TouchMove { finger, at } => if c.state.finger == Option.Some(finger) { pointer_moved(mut c, at) }
+            .TouchUp { finger } => {
+                if c.state.finger == Option.Some(finger) {
+                    pointer_up(mut c)
+                    c.state.finger = .None
+                    // A finger that left points at nothing.
+                    c.state.pointer = math.Vec2 { x: -1.0, y: -1.0 }
+                }
+            }
+            .Text(s) => typed(mut c, s)
+            .Compose(s) => compose(mut c, s)
+            .FocusLost => let_go(mut c)
+        }
+    }
+    let over = hit(c, c.state.pointer)
+    let on: u64 = if c.state.device == Device.Pointer || c.state.finger.is_some() {
+        if over is .Some(i) { if widget_of(c, i) is .Some(w) { if c.items[w].off { 0 } else { c.items[w].id } } else { 0 } } else { 0 }
+    } else { 0 }
+    c.state.hover = on
+    c.state.over = over.is_some() || c.state.pressed != 0
+}
+
+/// Forgets everything that is held down.
+priv fn let_go(mut c: Core) {
+    c.state.pressed = 0
+    c.state.dragged = 0
+    c.state.finger = .None
+    c.state.way = .None
+    c.state.down.clear()
+    if c.state.carry is .Some(k) && k.by_pointer { c.state.carry = .None }
+}
+
+priv fn way_of(b: sack.Button, typing: bool) -> Option<Way> {
+    match b {
+        .ArrowLeft | .PadLeft => .Some(.Left)
+        .ArrowRight | .PadRight => .Some(.Right)
+        .ArrowUp | .PadUp => .Some(.Up)
+        .ArrowDown | .PadDown => .Some(.Down)
+        .A => if typing { .None } else { .Some(.Left) }
+        .D => if typing { .None } else { .Some(.Right) }
+        .W => if typing { .None } else { .Some(.Up) }
+        .S => if typing { .None } else { .Some(.Down) }
+        _ => .None
+    }
+}
+
+priv fn is_mouse(b: sack.Button) -> bool { b == sack.Button.MouseLeft || b == sack.Button.MouseRight || b == sack.Button.MouseMiddle }
+
+priv fn button_down(mut c: Core, b: sack.Button) {
+    if is_down(c.state, b) { return }
+    let used = press_button(mut c, b)
+    c.state.down.push(Held { button: Pushed { b }, used })
+}
+
+/// Returns whether the UI made use of the button.
+priv fn press_button(mut c: Core, b: sack.Button) -> bool {
+    if c.state.waiting != 0 {
+        let id = c.state.waiting
+        c.state.waiting = 0
+        if index_of(c, id) is .Some(at) && b != sack.Button.Escape { fire(mut c, at, .Button(b)) }
+        return true
+    }
+    if b == sack.Button.MouseLeft {
+        c.state.device = .Pointer
+        pointer_down(mut c)
+        return hit(c, c.state.pointer).is_some()
+    }
+    if is_mouse(b) { return hit(c, c.state.pointer).is_some() }
+    let pad = b >= sack.Button.PadSouth
+    c.state.device = if pad { .Pad } else if c.state.edit is .Some(_) && c.state.device == Device.Pointer { .Pointer } else { .Keys }
+    let typing = c.state.edit.is_some()
+    let on_screen = wants_keyboard(c)
+    if on_screen && pad && keyboard_button(mut c, b) { return true }
+    if typing && !pad {
+        // Somebody took a real keyboard.
+        if on_screen { drop_keyboard(mut c) }
+        return edit_key(mut c, b)
+    }
+    if way_of(b, typing) is .Some(way) {
+        if c.stops.is_empty() { return false }
+        c.state.way = .Some(way)
+        c.state.wait = 0.4
+        c.state.repeats = 0
+        c.state.by_stick = false
+        go(mut c, way)
+        return true
+    }
+    match b {
+        .Enter | .Space | .PadSouth => accept(mut c)
+        .Escape | .PadEast => cancel(mut c)
+        .Tab => {
+            if c.stops.is_empty() { return false }
+            step_focus(mut c, !is_down(c.state, .Shift))
+            true
+        }
+        .PadL1 => turn_tab(mut c, false)
+        .PadR1 => turn_tab(mut c, true)
+        _ => false
+    }
+}
+
+priv fn button_up(mut c: Core, b: sack.Button) {
+    c.state.down.retain { h => h.button.b != b }
+    if b == sack.Button.MouseLeft { pointer_up(mut c) }
+    if way_of(b, false) is .Some(way) && c.state.way == Option.Some(way) && !c.state.by_stick { c.state.way = .None }
+}
+
+/// One step in a direction: a slider or a choice changes, and otherwise the focus moves.
+priv fn go(mut c: Core, way: Way) {
+    if focus_stop(c) is .Some(k) && (way == Way.Left || way == Way.Right) {
+        let at = c.stops[k].to_u64()
+        let it = c.items[at]
+        let up = (way == Way.Right) != c.mirrored
+        if it.role == Role.Slider { return step_slider(mut c, at, up) }
+        if it.role == Role.Choice { return step_choice(mut c, at, up) }
+    }
+    let _ = move_focus(mut c, way)
+}
+
+/// Moves a slider to its next step. A held key goes faster after a while.
+priv fn step_slider(mut c: Core, at: u64, up: bool) {
+    let it = c.items[at]
+    let size = it.step * if c.state.repeats > 12 { 3.0 } else { 1.0 }
+    let raw = (it.value - it.low) / it.step
+    let steps = if up { std.f32.floor(raw + 0.001) } else { std.f32.ceil(raw - 0.001) }
+    let value = it.low + steps * it.step + if up { size } else { -size }
+    set_slider(mut c, at, value)
+}
+
+priv fn set_slider(mut c: Core, at: u64, value: f32) {
+    let it = c.items[at]
+    let x = std.num.clamp(value, it.low, it.high)
+    if x == it.value { return }
+    c.items[at].value = x
+    // The bar and the number are for the old value until the game answers. The bar follows at once.
+    if bar_of(c, at) is .Some(k) { c.items[k].value = (x - it.low) / (it.high - it.low) }
+    fire(mut c, at, .Number(x))
+}
+
+priv fn step_choice(mut c: Core, at: u64, up: bool) {
+    let it = c.items[at]
+    if it.count < 2 { return }
+    let now = it.value.to_u64()
+    let next = if up { (now + 1) % it.count } else { (now + it.count - 1) % it.count }
+    c.items[at].value = next.to_f32()
+    fire(mut c, at, .Index(next))
+}
+
+/// Enter, Space, or A on a pad.
+priv fn accept(mut c: Core) -> bool {
+    if c.state.edit is .Some(e) && !e.by_pad {
+        c.state.edit = .None
+        return true
+    }
+    let .Some(k) = focus_stop(c) else { return !c.stops.is_empty() }
+    let at = c.stops[k].to_u64()
+    activate(mut c, at, .None)
+    true
+}
+
+/// Presses a widget. `place` is where the pointer pressed it.
+priv fn activate(mut c: Core, at: u64, place: Option<math.Vec2>) {
+    let it = c.items[at]
+    match it.role {
+        .Button | .Option => if it.act == KEY_ACT { press_key(mut c, it.count) } else { fire(mut c, at, .Press) }
+        .Toggle => {
+            c.items[at].value = 1.0 - it.value
+            fire(mut c, at, .Flag(it.value < 0.5))
+        }
+        .Tab => fire(mut c, at, .Index(it.value.to_u64()))
+        .Choice => {
+            // The left half of the control goes back. It is the second box in the row.
+            let up = true
+            if place is .Some(p) && at + 2 < c.spots.len() { up = (p.x >= c.spots[at + 2].rect.center().x) != c.mirrored }
+            step_choice(mut c, at, up)
+        }
+        .KeyField => { c.state.waiting = it.id }
+        .Field => begin_edit(mut c, at)
+        .Slot => {
+            if c.state.carry is .Some(k) { drop_on(mut c, k, at) } else if it.chosen {
+                c.state.carry = .Some(Carry { id: it.id, grid: it.grid, index: it.count, by_pointer: false })
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn drop_on(mut c: Core, k: Carry, at: u64) {
+    let it = c.items[at]
+    c.state.carry = .None
+    if it.id != k.id { fire(mut c, at, .Move(Move { from_grid: k.grid, from: k.index, to_grid: it.grid, to: it.count })) }
+}
+
+/// Escape, or B on a pad: what is open closes, one thing at a time.
+priv fn cancel(mut c: Core) -> bool {
+    if c.state.carry is .Some(_) {
+        c.state.carry = .None
+        return true
+    }
+    if c.state.edit is .Some(_) {
+        c.state.edit = .None
+        return true
+    }
+    let top = c.layers.len() - 1
+    let act = if top > 0 { c.layers[top].back } else { c.back }
+    if act < 0 { return false }
+    c.fired.push(Fired { act, what: .Press })
+    true
+}
+
+/// Changes the first group of tabs on the top layer.
+priv fn turn_tab(mut c: Core, forward: bool) -> bool {
+    let group = NONE
+    let now: u64 = 0
+    let count: u64 = 0
+    let act: i32 = -1
+    for i in c.stops {
+        let it = c.items[i.to_u64()]
+        if it.role != Role.Tab || (group != NONE && it.grid != group) { continue }
+        group = it.grid
+        act = it.act
+        count = it.count
+        if it.chosen { now = it.value.to_u64() }
+    }
+    if count < 2 { return false }
+    c.fired.push(Fired { act, what: .Index(if forward { (now + 1) % count } else { (now + count - 1) % count }) })
+    true
+}
+
+priv fn pointer_down(mut c: Core) {
+    let at = c.state.pointer
+    c.state.press_from = at
+    c.state.dragged = 0
+    c.state.pressed = 0
+    let found = hit(c, at)
+    let on: Option<u64> = if found is .Some(i) { widget_of(c, i) } else { .None }
+    if c.state.edit is .Some(e) {
+        let same = if on is .Some(w) { c.items[w].id == e.id || c.items[w].act == KEY_ACT } else { e.by_pad }
+        if !same { c.state.edit = .None }
+    }
+    let .Some(w) = on else { return }
+    let it = c.items[w]
+    if !it.stops { return }
+    c.state.pressed = it.id
+    set_focus(mut c, w)
+    if it.role == Role.Slider && c.state.finger.is_none() { drag_slider(mut c, w) }
+    if it.role == Role.Field {
+        let open = c.state.edit.is_some()
+        if !open { begin_edit(mut c, w) }
+        put_caret(mut c, w, false)
+    }
+}
+
+priv fn pointer_moved(mut c: Core, at: math.Vec2) {
+    let from = c.state.pointer
+    c.state.pointer = at
+    let far = at.sub(c.state.press_from)
+    if c.state.finger.is_some() && c.state.dragged == 0 && far.y.abs() > 8.0 * c.unit && far.y.abs() > far.x.abs() && c.state.carry is .None {
+        // The finger moves the list, not the widget it happened to land on.
+        if hit(c, c.state.press_from) is .Some(i) {
+            let area = if c.items[i].scroll { i.to_u32() } else { area_of(c, i) }
+            if area != NONE {
+                c.state.dragged = c.items[area.to_u64()].id
+                c.state.pressed = 0
+            }
+        }
+    }
+    if c.state.dragged != 0 {
+        for k in 0..c.state.scrolls.len() {
+            if c.state.scrolls[k].id == c.state.dragged {
+                let s = c.state.scrolls[k]
+                s.goal -= at.y - from.y
+                s.y = s.goal
+                c.scrolled = true
+                if c.dt > 0.0 { s.speed = (from.y - at.y) / c.dt }
+                c.state.scrolls[k] = s
+            }
+        }
+        return
+    }
+    let .Some(w) = index_of(c, c.state.pressed) else { return }
+    let it = c.items[w]
+    if it.role == Role.Slider { drag_slider(mut c, w) }
+    if it.role == Role.Field { put_caret(mut c, w, true) }
+    if it.role == Role.Slot && it.chosen && c.state.carry is .None && far.length() > 6.0 * c.unit {
+        c.state.carry = .Some(Carry { id: it.id, grid: it.grid, index: it.count, by_pointer: true })
+    }
+}
+
+/// A press counts when it ends on the widget where it began.
+priv fn pointer_up(mut c: Core) {
+    let id = c.state.pressed
+    c.state.pressed = 0
+    c.state.dragged = 0
+    let at = c.state.pointer
+    let on: Option<u64> = if hit(c, at) is .Some(i) { widget_of(c, i) } else { .None }
+    if c.state.carry is .Some(k) && k.by_pointer {
+        c.state.carry = .None
+        if on is .Some(w) && c.items[w].role == Role.Slot { drop_on(mut c, k, w) }
+        return
+    }
+    let .Some(w) = on else { return }
+    if id == 0 || c.items[w].id != id { return }
+    let role = c.items[w].role
+    if role != Role.Field && role != Role.Slider { activate(mut c, w, .Some(at)) }
+    if role == Role.Slider && c.state.finger.is_some() { drag_slider(mut c, w) }
+}
+
+/// The box of a slider's line.
+priv fn bar_of(c: Core, at: u64) -> Option<u64> {
+    for k in at + 1..std.num.min(at + 5, c.items.len()) { if c.items[k].skin == Skin.Bar { return .Some(k) } }
+    .None
+}
+
+/// Moves a slider to the pointer.
+priv fn drag_slider(mut c: Core, at: u64) {
+    let .Some(bar) = bar_of(c, at) else { return }
+    let r = c.spots[bar].rect
+    let knob = r.h * 0.5
+    let part = std.num.clamp((c.state.pointer.x - r.x - knob) / std.num.max(r.w - knob * 2.0, 1.0), 0.0, 1.0)
+    if c.mirrored { part = 1.0 - part }
+    let it = c.items[at]
+    // A press on the name of the slider only gives it the focus.
+    if !r.grow(10.0 * c.unit).has(c.state.press_from) { return }
+    set_slider(mut c, at, it.low + (it.high - it.low) * part)
+}
+
+/// Scrolls the area under the pointer. An area at its end passes the wheel on to the one around it.
+priv fn wheel(mut c: Core, by: f32) {
+    let .Some(i) = hit(c, c.state.pointer) else { return }
+    let area = if c.items[i].scroll { i.to_u32() } else { area_of(c, i) }
+    while area != NONE {
+        let a = area.to_u64()
+        let place = c.items[a].count
+        let most = std.num.max(c.tree.nodes[a].content_h - c.tree.nodes[a].h, 0.0)
+        let goal = std.num.clamp(c.state.scrolls[place].goal - by * 80.0 * c.unit, 0.0, most)
+        if goal != c.state.scrolls[place].goal {
+            c.state.scrolls[place].goal = goal
+            c.state.scrolls[place].speed = 0.0
+            return
+        }
+        area = area_of(c, a)
+    }
+}
+
+/// The stick works like the arrow keys. It has to come back before it counts again.
+priv fn stick(mut c: Core, v: math.Vec2) {
+    let long = v.length()
+    if c.state.by_stick && long < 0.35 {
+        c.state.way = .None
+        c.state.by_stick = false
+    }
+    if long < 0.55 || c.stops.is_empty() { return }
+    let way: Way = if v.x.abs() > v.y.abs() { if v.x > 0.0 { .Right } else { .Left } } else if v.y > 0.0 { .Up } else { .Down }
+    if c.state.by_stick && c.state.way == Option.Some(way) { return }
+    c.state.device = .Pad
+    c.state.way = .Some(way)
+    c.state.by_stick = true
+    c.state.wait = 0.4
+    c.state.repeats = 0
+    if c.state.edit is .None || wants_keyboard(c) { go(mut c, way) }
+}
+
+priv fn begin_edit(mut c: Core, at: u64) {
+    let it = c.items[at]
+    let text = kept(c, it.body)
+    let end = text.len().to_u32()
+    let by_pad = c.state.device == Device.Pad
+    // On the keyboard of the screen, letters go to the end. With a real one, the first replaces all.
+    c.state.edit = .Some(Edit { id: it.id, text, caret: end, anchor: if by_pad { end } else { 0 }, by_pad })
+    c.state.large = end == 0
+    c.state.more = false
+}
+
+/// Takes the keyboard off the screen and leaves the text open.
+priv fn drop_keyboard(mut c: Core) {
+    if c.state.edit is .Some(old) {
+        let e = old.clone()
+        e.by_pad = false
+        c.state.edit = .Some(e)
+    }
+}
+
+/// Changes the open text and tells the game when it became another one.
+priv fn change_text(mut c: Core, how: (mut Typing, u64) -> ()) {
+    let .Some(old) = c.state.edit else { return }
+    let e = old.clone()
+    let .Some(at) = index_of(c, e.id) else { return }
+    if e.by_pad && c.items[at].act < 0 { return }
+    let t = take_typing(e)
+    how(mut t, c.items[at].count)
+    let changed = t.text != e.text
+    put_typing(mut e, move t)
+    e.compose = ""
+    if changed { fire(mut c, at, .Text(e.text.clone())) }
+    c.state.edit = .Some(e)
+    c.state.rest = 0.0
+}
+
+priv fn typed(mut c: Core, s: str) {
+    if c.state.edit is .None {
+        // Typing on a field that has the focus opens it.
+        let .Some(k) = focus_stop(c) else { return }
+        let at = c.stops[k].to_u64()
+        if c.items[at].role != Role.Field { return }
+        begin_edit(mut c, at)
+        change_text(mut c) { mut t, _ => t.go(t.text.len(), false) }
+    }
+    change_text(mut c) { mut t, most => t.insert(s, most) }
+}
+
+priv fn compose(mut c: Core, s: str) {
+    let .Some(old) = c.state.edit else { return }
+    let e = old.clone()
+    e.compose = s.clone()
+    c.state.edit = .Some(e)
+}
+
+/// A key while a text field is open.
+priv fn edit_key(mut c: Core, b: sack.Button) -> bool {
+    let keep = is_down(c.state, .Shift)
+    let control = is_down(c.state, .Control)
+    // On screen, left is forward in a text that runs from right to left.
+    let flip = false
+    if c.state.edit is .Some(e) { flip = runs_left(e.text) }
+    match b {
+        .Enter => { c.state.edit = .None }
+        .Escape => return cancel(mut c)
+        .Tab => {
+            c.state.edit = .None
+            step_focus(mut c, !keep)
+        }
+        .Backspace => change_text(mut c) { mut t, _ =>
+            if control && t.caret == t.anchor { t.step(forward: false, word: true, keep: true) }
+            t.delete_back()
+        }
+        .ArrowLeft => change_text(mut c) { mut t, _ => t.step(forward: flip, word: control, keep: keep) }
+        .ArrowRight => change_text(mut c) { mut t, _ => t.step(forward: !flip, word: control, keep: keep) }
+        .ArrowUp => change_text(mut c) { mut t, _ => t.go(0, keep) }
+        .ArrowDown => change_text(mut c) { mut t, _ => t.go(t.text.len(), keep) }
+        .A => if control { change_text(mut c) { mut t, _ => t.select_all() } }
+        .C | .X => {
+            if control && c.state.edit is .Some(e) {
+                let part = take_typing(e).selected()
+                if !part.is_empty() { c.clipboard = part }
+                if b == sack.Button.X { change_text(mut c) { mut t, _ => if t.caret != t.anchor { t.delete_back() } } }
+            }
+        }
+        .V => if control {
+            let more = c.clipboard.clone()
+            change_text(mut c) { mut t, most => t.insert(more, most) }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Whether the first letter with a direction runs to the left.
+priv fn runs_left(text: str) -> bool {
+    for cp in text.chars() {
+        let k = ui.tokens.bidi_class(cp)
+        if k == ui.tokens.BIDI_L { return false }
+        if k == ui.tokens.BIDI_R || k == ui.tokens.BIDI_AL { return true }
+    }
+    false
+}
+
+/// The box with the text of a field, which is the fourth one.
+priv fn field_text(c: Core, at: u64) -> Option<u64> {
+    if at + 3 < c.items.len() && c.items[at + 3].role == Role.Field && c.items[at + 3].text >= 0 { .Some(at + 3) } else { .None }
+}
+
+/// Puts the caret where the pointer is.
+priv fn put_caret(mut c: Core, at: u64, keep: bool) {
+    let .Some(t) = field_text(c, at) else { return }
+    let .Some(old) = c.state.edit else { return }
+    let e = old.clone()
+    let x = c.state.pointer.x - c.spots[t].rect.x + e.shift
+    let text = c.items[t].text.to_u64()
+    let byte = caret_at(c.writer.paras[text], 0, x, mut c.writer.desk).to_u64()
+    if e.text.is_empty() { byte = 0 }
+    let typing = take_typing(e)
+    typing.go(byte, keep)
+    put_typing(mut e, move typing)
+    c.state.edit = .Some(e)
+    c.state.rest = 0.0
+}
+
+/// What happens with time alone: held keys, scrolling, and changes of colour.
+priv fn pass_time(mut c: Core) {
+    let dt = c.dt
+    if c.state.way is .Some(way) && (c.state.edit is .None || wants_keyboard(c)) {
+        c.state.wait -= dt
+        // At most a few steps in one frame, however long it took.
+        for _ in 0..4 {
+            if c.state.wait > 0.0 { break }
+            c.state.repeats += 1
+            let slider = if focus_stop(c) is .Some(k) { c.items[c.stops[k].to_u64()].role == Role.Slider } else { false }
+            c.state.wait += if slider { 0.05 } else { 0.11 }
+            go(mut c, way)
+        }
+        if c.state.wait < 0.0 { c.state.wait = 0.0 }
+    }
+    for k in 0..c.areas.len() {
+        let i = c.areas[k].to_u64()
+        let s = c.state.scrolls[c.items[i].count]
+        let before = s.y
+        let n = c.tree.nodes[i]
+        let most = std.num.max(n.content_h - n.h, 0.0)
+        s.room = n.h
+        if c.state.dragged != s.id && s.speed != 0.0 {
+            s.goal += s.speed * dt
+            s.speed *= std.f32.exp(-4.0 * dt)
+            if s.speed.abs() < 8.0 || s.goal <= 0.0 || s.goal >= most { s.speed = 0.0 }
+        }
+        s.goal = std.num.clamp(s.goal, 0.0, most)
+        s.y = if c.theme.motion <= 0.0 { s.goal } else { toward(s.y, s.goal, dt / 0.06, 0.5) }
+        s.y = std.num.clamp(s.y, 0.0, most)
+        if s.y != before { c.scrolled = true }
+        c.state.scrolls[c.items[i].count] = s
+    }
+    let resting = if c.state.device == Device.Keys || c.state.device == Device.Pad { c.state.focus } else { c.state.hover }
+    if resting == c.state.rest_on { c.state.rest += dt } else {
+        c.state.rest_on = resting
+        c.state.rest = 0.0
+    }
+    for t in mut c.state.toasts {
+        t.left -= dt
+        t.age += dt
+    }
+    c.state.toasts.retain { t => t.left > 0.0 }
+}
+
+/// `x` on its way to `goal`. It arrives once it is within `close`.
+priv fn toward(x: f32, goal: f32, steps: f32, close: f32) -> f32 {
+    let y = goal + (x - goal) * std.f32.exp(-steps)
+    if (y - goal).abs() <= close { goal } else { y }
+}
+
+/// Moves every widget's colours on their way. Only widgets that are not at rest are kept.
+priv fn update_glows(mut c: Core) {
+    let frame = c.state.frame
+    let ring = c.state.device == Device.Keys || c.state.device == Device.Pad
+    let steps = if c.theme.motion > 0.0 { c.dt / c.theme.motion * 1.6 } else { 1000.0 }
+    let held = is_down(c.state, .Enter) || is_down(c.state, .Space) || is_down(c.state, .PadSouth)
+    let want: [u64; 3] = [c.state.hover, c.state.pressed, c.state.focus]
+    for id in want {
+        if id == 0 { continue }
+        let there = for g in c.state.glows { if g.id == id { break true } } else { false }
+        if !there { c.state.glows.push(Glow { id }) }
+    }
+    for g in mut c.state.glows {
+        if !c.known.contains(g.id) { continue }
+        let focus = g.id == c.state.focus
+        g.hover = toward(g.hover, if g.id == c.state.hover { 1.0 } else { 0.0 }, steps, 0.01)
+        g.press = toward(g.press, if g.id == c.state.pressed || (focus && held && ring) { 1.0 } else { 0.0 }, steps * 2.0, 0.01)
+        g.focus = toward(g.focus, if focus && ring { 1.0 } else { 0.0 }, steps, 0.01)
+        if g.hover > 0.0 || g.press > 0.0 || g.focus > 0.0 { g.seen = frame }
+    }
+    // The knob of a switch glides. It is remembered for as long as the switch is there.
+    for at in c.switches {
+        let it = c.items[at.to_u64()]
+        let place: u64 = for k in 0..c.state.glows.len() { if c.state.glows[k].id == it.id { break k } } else {
+            c.state.glows.push(Glow { id: it.id, on: it.value })
+            c.state.glows.len() - 1
+        }
+        let g = c.state.glows[place]
+        if g.seen == 0 { g.on = it.value }
+        g.on = toward(g.on, it.value, steps, 0.01)
+        g.seen = frame
+        c.state.glows[place] = g
+    }
+}
+
+/// Forgets what belongs to widgets that are gone.
+priv fn forget_unseen(mut c: Core) {
+    let frame = c.state.frame
+    c.state.glows.retain { g => g.seen == frame }
+    c.state.scrolls.retain { s => s.seen == frame }
+    if c.state.edit is .Some(e) && !c.known.contains(e.id) { c.state.edit = .None }
+    if c.state.carry is .Some(k) && !c.known.contains(k.id) { c.state.carry = .None }
+    if !c.known.contains(c.state.pressed) { c.state.pressed = 0 }
+    if !c.known.contains(c.state.waiting) { c.state.waiting = 0 }
+    c.state.stops.clear()
+    for i in c.stops { c.state.stops.push(c.items[i.to_u64()].id) }
+}

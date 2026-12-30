@@ -1,0 +1,214 @@
+/// The outline of a glyph as lines and curves, from the `glyf` table of TrueType or the `CFF ` table
+/// of OpenType. Written from the OpenType specification and Adobe's technical notes 5176 and 5177.
+namespace gui
+
+/// One piece of an outline, in ems with `+Y` up. It starts where the one before it ends.
+@derive(Copy)
+pub enum Stroke {
+    Line { a: math.Vec2, b: math.Vec2 }
+    /// A curve with one handle.
+    Quad { a: math.Vec2, h: math.Vec2, b: math.Vec2 }
+    /// A curve with two handles.
+    Cubic { a: math.Vec2, h: math.Vec2, k: math.Vec2, b: math.Vec2 }
+}
+
+/// The closed curves of one glyph.
+pub struct Outline {
+    pub strokes: Vec<Stroke> = []
+    /// Where each curve ends in `strokes`.
+    pub ends: Vec<u64> = []
+}
+
+/// A glyph with more pieces than this is damaged.
+priv const MOST_STROKES: u64 = 20000
+
+priv fn stroke_first(s: Stroke) -> math.Vec2 {
+    match s {
+        .Line { a, b: _ } => a
+        .Quad { a, h: _, b: _ } => a
+        .Cubic { a, h: _, k: _, b: _ } => a
+    }
+}
+
+priv fn stroke_last(s: Stroke) -> math.Vec2 {
+    match s {
+        .Line { a: _, b } => b
+        .Quad { a: _, h: _, b } => b
+        .Cubic { a: _, h: _, k: _, b } => b
+    }
+}
+
+/// Ends the curve that is being drawn, and closes it with a line when it is open.
+priv fn end_curve(mut o: Outline) {
+    let from = if o.ends.is_empty() { 0 } else { o.ends[o.ends.len() - 1] }
+    if o.strokes.len() == from { return }
+    let a = stroke_last(o.strokes[o.strokes.len() - 1])
+    let b = stroke_first(o.strokes[from])
+    if a != b { o.strokes.push(.Line { a, b }) }
+    o.ends.push(o.strokes.len())
+}
+
+/// The outline of `glyph`. It is empty for a space, and for a glyph that is damaged.
+pub fn Font.outline(f: Font, glyph: u32) -> Outline {
+    let out = Outline {}
+    if f.cff is .Some(cff) {
+        cff_outline(f.data, cff, glyph, f.units, mut out)
+    } else {
+        let budget: u64 = 64
+        simple_or_composite(f, glyph, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, mut budget, mut out)
+    }
+    if out.strokes.len() > MOST_STROKES { return Outline {} }
+    out
+}
+
+/// A place in font units, moved by a 2 by 3 matrix, in ems.
+priv fn moved(m: [f32; 6], units: f32, x: f32, y: f32) -> math.Vec2 {
+    math.Vec2.new((x * m[0] + y * m[2] + m[4]) / units, (x * m[1] + y * m[3] + m[5]) / units)
+}
+
+priv fn simple_or_composite(f: Font, glyph: u32, m: [f32; 6], depth: u32, mut budget: u64, mut out: Outline) {
+    if glyph >= f.count || depth > 6 || budget == 0 { return }
+    budget -= 1
+    let d: [u8] = f.data
+    let index = glyph.to_u64()
+    let (from, to) = if f.long_loca {
+        (u32_at(d, f.loca.at + index * 4).to_u64(), u32_at(d, f.loca.at + index * 4 + 4).to_u64())
+    } else {
+        (u16_at(d, f.loca.at + index * 2).to_u64() * 2, u16_at(d, f.loca.at + index * 2 + 2).to_u64() * 2)
+    }
+    if from >= to || to > f.glyf.len { return }
+    let at = f.glyf.at + from
+    let curves = i16_at(d, at)
+    if curves >= 0 { return simple(d, at, curves.to_u64(), m, f.units, mut out) }
+    let p = at + 10
+    for _ in 0u32..64 {
+        let flags = u16_at(d, p)
+        let part = u16_at(d, p + 2)
+        p += 4
+        let words = flags & 1 != 0
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        // Without bit 1 the numbers name two points that have to meet. Fonts in use do not do that.
+        if flags & 2 != 0 {
+            x = if words { i16_at(d, p) } else { small(d, p) }.to_f32()
+            y = if words { i16_at(d, p + 2) } else { small(d, p + 1) }.to_f32()
+        }
+        p += if words { 4 } else { 2 }
+        let a: f32 = 1.0
+        let b: f32 = 0.0
+        let c: f32 = 0.0
+        let e: f32 = 1.0
+        if flags & 8 != 0 {
+            a = i16_at(d, p).to_f32() / 16384.0
+            e = a
+            p += 2
+        } else if flags & 64 != 0 {
+            a = i16_at(d, p).to_f32() / 16384.0
+            e = i16_at(d, p + 2).to_f32() / 16384.0
+            p += 4
+        } else if flags & 128 != 0 {
+            a = i16_at(d, p).to_f32() / 16384.0
+            b = i16_at(d, p + 2).to_f32() / 16384.0
+            c = i16_at(d, p + 4).to_f32() / 16384.0
+            e = i16_at(d, p + 6).to_f32() / 16384.0
+            p += 8
+        }
+        let inner: [f32; 6] = [
+            a * m[0] + b * m[2], a * m[1] + b * m[3], c * m[0] + e * m[2], c * m[1] + e * m[3],
+            x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5],
+        ]
+        simple_or_composite(f, part, inner, depth + 1, mut budget, mut out)
+        if flags & 32 == 0 { break }
+    }
+}
+
+priv fn small(d: [u8], at: u64) -> i32 {
+    let v = byte_at(d, at).to_i32()
+    if v > 127 { v - 256 } else { v }
+}
+
+@derive(Copy)
+priv struct Dot { on: bool, x: i32, y: i32 }
+
+priv fn simple(d: [u8], at: u64, curves: u64, m: [f32; 6], units: f32, mut out: Outline) {
+    if curves == 0 || curves > 2000 { return }
+    let ends = at + 10
+    let count = u16_at(d, ends + (curves - 1) * 2).to_u64() + 1
+    if count > d.len() { return }
+    let p = ends + curves * 2
+    p += 2 + u16_at(d, p).to_u64()
+    let flags: Vec<u32> = []
+    while flags.len() < count && p < d.len() {
+        let flag = byte_at(d, p)
+        p += 1
+        flags.push(flag)
+        if flag & 8 != 0 {
+            for _ in 0..byte_at(d, p) { flags.push(flag) }
+            p += 1
+        }
+    }
+    if flags.len() < count { return }
+    let dots: Vec<Dot> = Vec.with_capacity(count)
+    let x: i32 = 0
+    for i in 0..count {
+        let flag = flags[i]
+        if flag & 2 != 0 {
+            x += if flag & 16 != 0 { byte_at(d, p).to_i32() } else { -byte_at(d, p).to_i32() }
+            p += 1
+        } else if flag & 16 == 0 {
+            x += i16_at(d, p)
+            p += 2
+        }
+        dots.push(Dot { on: flag & 1 != 0, x, y: 0 })
+    }
+    let y: i32 = 0
+    for i in 0..count {
+        let flag = flags[i]
+        if flag & 4 != 0 {
+            y += if flag & 32 != 0 { byte_at(d, p).to_i32() } else { -byte_at(d, p).to_i32() }
+            p += 1
+        } else if flag & 32 == 0 {
+            y += i16_at(d, p)
+            p += 2
+        }
+        dots[i].y = y
+    }
+    let from: u64 = 0
+    for c in 0..curves {
+        let to = std.num.min(u16_at(d, ends + c * 2).to_u64() + 1, count)
+        if to > from + 1 { ring(dots.view_of()[from..to], m, units, mut out) }
+        from = std.num.max(from, to)
+    }
+}
+
+/// Draws one closed curve. Between two handles there is a point halfway.
+priv fn ring(dots: [Dot], m: [f32; 6], units: f32, mut out: Outline) {
+    let n = dots.len()
+    let place = [moved(m, units, dot.x.to_f32(), dot.y.to_f32()) for dot in dots]
+    let first: u64 = for i in 0..n { if dots[i].on { break i } } else { n }
+    // A ring of handles only starts halfway between the last one and the first.
+    let start = if first < n { place[first] } else { place[n - 1].add(place[0]).scale(0.5) }
+    let from = if first < n { first + 1 } else { 0 }
+    let steps = if first < n { n } else { n + 1 }
+    let pen = start
+    let handle: Option<math.Vec2> = .None
+    for i in 0..steps {
+        let k = (from + i) % n
+        let on = dots[k].on || i + 1 == steps
+        let here = if i + 1 == steps { start } else { place[k] }
+        if on {
+            if handle is .Some(h) { out.strokes.push(.Quad { a: pen, h, b: here }) }
+            else if pen != here { out.strokes.push(.Line { a: pen, b: here }) }
+            handle = .None
+            pen = here
+        } else {
+            if handle is .Some(h) {
+                let middle = h.add(here).scale(0.5)
+                out.strokes.push(.Quad { a: pen, h, b: middle })
+                pen = middle
+            }
+            handle = .Some(here)
+        }
+    }
+    end_curve(mut out)
+}

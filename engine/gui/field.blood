@@ -1,0 +1,355 @@
+/// Distance fields: small pictures of letters that stay sharp at any size.
+///
+/// The method is from Viktor Chlumsky's thesis "Shape Decomposition for Multi-channel Distance
+/// Fields" (2015), written anew from its text. Every edge of a letter gets two of three colours, and
+/// the two edges at a corner share only one. Each colour holds the distance to its own edges. The
+/// median of the three is the distance to the letter, with the corner intact.
+///
+/// A fourth channel holds the plain distance. Shadows and outlines want that one, because it is round.
+namespace gui
+
+/// A texel is this many ems wide, turned around.
+pub const FIELD_EM: f32 = 40.0
+/// The distances in a field go from this many texels outside to as many inside.
+pub const FIELD_REACH: f32 = 4.0
+
+/// One letter's field. Four bytes a texel, 128 on the edge and more inside.
+pub struct DistanceField {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// The place of its left edge and its top edge, in texels from the pen on the line, `+Y` up.
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub texels: Vec<u8> = []
+}
+
+/// A smooth part of the outline between two corners, or a piece of one, as short lines.
+@derive(Copy)
+priv struct Edge { from: u32, to: u32, colour: u8 }
+
+/// A short line and one over its squared length.
+@derive(Copy)
+priv struct Piece { ax: f32, ay: f32, dx: f32, dy: f32, inverse: f32 }
+
+priv const RED: u8 = 1
+priv const GREEN: u8 = 2
+priv const BLUE: u8 = 4
+
+priv fn turn(a: math.Vec2, b: math.Vec2) -> f32 { a.x * b.y - a.y * b.x }
+
+/// The direction in which a stroke starts, or ends.
+priv fn direction(s: Stroke, end: bool) -> math.Vec2 {
+    let (near, far, last) = match s {
+        .Line { a, b } => (b.sub(a), b.sub(a), b.sub(a))
+        .Quad { a, h, b } => if end { (b.sub(h), b.sub(a), b.sub(a)) } else { (h.sub(a), b.sub(a), b.sub(a)) }
+        .Cubic { a, h, k, b } => if end { (b.sub(k), b.sub(h), b.sub(a)) } else { (h.sub(a), k.sub(a), b.sub(a)) }
+    }
+    let v = if near.length_sq() > 0.0 { near } else if far.length_sq() > 0.0 { far } else { last }
+    v.normalize_or_zero()
+}
+
+/// Cuts a stroke into lines that stay within a sixteenth of a texel.
+priv fn flatten(s: Stroke, scale: f32, mut out: Vec<Piece>) {
+    let bend: f32 = match s {
+        .Line { a: _, b: _ } => 0.0
+        .Quad { a, h, b } => a.add(b).sub(h.scale(2.0)).length() * 0.25
+        .Cubic { a, h, k, b } => std.num.max(a.add(k).sub(h.scale(2.0)).length(), h.add(b).sub(k.scale(2.0)).length()) * 0.75
+    }
+    let n = std.num.clamp(std.f32.ceil(std.f32.sqrt(bend * scale * 16.0)), 1.0, 32.0).to_u32()
+    let last = point_at(s, 0.0)
+    for i in 1..=n {
+        let p = point_at(s, i.to_f32() / n.to_f32())
+        let d = p.sub(last)
+        let length = d.length_sq()
+        if length > 0.0 { out.push(Piece { ax: last.x * scale, ay: last.y * scale, dx: d.x * scale, dy: d.y * scale, inverse: 1.0 / (length * scale * scale) }) }
+        last = p
+    }
+}
+
+priv fn point_at(s: Stroke, t: f32) -> math.Vec2 {
+    let u = 1.0 - t
+    match s {
+        .Line { a, b } => if t == 1.0 { b } else { a.scale(u).add(b.scale(t)) }
+        .Quad { a, h, b } => a.scale(u * u).add(h.scale(2.0 * u * t)).add(b.scale(t * t))
+        .Cubic { a, h, k, b } => a.scale(u * u * u).add(h.scale(3.0 * u * u * t)).add(k.scale(3.0 * u * t * t)).add(b.scale(t * t * t))
+    }
+}
+
+/// Splits the outline at its corners and gives the parts their colours.
+priv fn colour_edges(o: Outline, scale: f32, mut pieces: Vec<Piece>, mut edges: Vec<Edge>) {
+    let from: u64 = 0
+    for end in o.ends {
+        let n = end - from
+        let corners: Vec<u64> = []
+        for i in 0..n {
+            let before = direction(o.strokes[from + (i + n - 1) % n], true)
+            let after = direction(o.strokes[from + i], false)
+            // Sharper than about eight degrees.
+            if before.dot(after) <= 0.0 || turn(before, after).abs() > 0.14 { corners.push(i) }
+        }
+        if corners.len() < 2 {
+            // Without a corner one colour does. With one, the curve is cut in three, so that the two
+            // sides of the corner differ.
+            let first = if corners.is_empty() { 0 } else { corners[0] }
+            let start = pieces.len()
+            for i in 0..n { flatten(o.strokes[from + (first + i) % n], scale, mut pieces) }
+            let count = pieces.len() - start
+            if corners.is_empty() || count < 3 {
+                if count > 0 { edges.push(Edge { from: start.to_u32(), to: pieces.len().to_u32(), colour: 7 }) }
+            } else {
+                let cuts = [start, start + count / 3, start + count * 2 / 3, pieces.len()]
+                let colours: [u8; 3] = [RED | BLUE, 7, RED | GREEN]
+                for k in 0..3 { edges.push(Edge { from: cuts[k].to_u32(), to: cuts[k + 1].to_u32(), colour: colours[k] }) }
+            }
+        } else {
+            let colours: [u8; 3] = [RED | BLUE, RED | GREEN, GREEN | BLUE]
+            let count = corners.len()
+            for k in 0..count {
+                let a = corners[k]
+                let b = if k + 1 < count { corners[k + 1] } else { corners[0] + n }
+                let start = pieces.len()
+                for i in a..b { flatten(o.strokes[from + i % n], scale, mut pieces) }
+                // The last part may not have the colour of the first.
+                let pick = if k + 1 == count && k % 3 == 0 { 1 } else { k % 3 }
+                if pieces.len() > start { edges.push(Edge { from: start.to_u32(), to: pieces.len().to_u32(), colour: colours[pick] }) }
+            }
+        }
+        from = end
+    }
+}
+
+/// The nearest edge of one colour so far.
+@derive(Copy)
+priv struct Near { distance: f32 = 1.0e20, along: f32 = 1.0e20, edge: u32 = NONE, piece: u32 = 0 }
+
+/// Twice the signed area. An outline that runs the other way has its sign turned around.
+priv fn winding(pieces: Vec<Piece>) -> f32 {
+    let sum: f32 = 0.0
+    for p in pieces { sum += p.ax * (p.ay + p.dy) - p.ay * (p.ax + p.dx) }
+    sum
+}
+
+/// How often the pieces go around a place.
+priv fn turns_around(pieces: Vec<Piece>, x: f32, y: f32) -> i32 {
+    let n: i32 = 0
+    for p in pieces {
+        if (p.ay <= y) == (p.ay + p.dy <= y) { continue }
+        if p.ax + (y - p.ay) / p.dy * p.dx > x { n += if p.dy > 0.0 { 1 } else { -1 } }
+    }
+    n
+}
+
+/// Leaves out the pieces that have ink on both sides, where parts of a letter lie over each other. A
+/// distance to one of those would draw a seam.
+priv fn drop_buried(mut pieces: Vec<Piece>, mut edges: Vec<Edge>) {
+    let kept: Vec<Piece> = []
+    let left: Vec<Edge> = []
+    let found = false
+    for e in edges {
+        let from = kept.len().to_u32()
+        for i in e.from..e.to {
+            let p = pieces[i.to_u64()]
+            let step = 0.05 * std.f32.sqrt(p.inverse)
+            let buried = for t in [0.5f32, 0.1, 0.9] {
+                let x = p.ax + p.dx * t
+                let y = p.ay + p.dy * t
+                if turns_around(pieces, x - p.dy * step, y + p.dx * step) == 0 || turns_around(pieces, x + p.dy * step, y - p.dx * step) == 0 {
+                    break false
+                }
+            } else { true }
+            if buried { found = true } else { kept.push(p) }
+        }
+        if kept.len().to_u32() > from { left.push(Edge { from, to: kept.len().to_u32(), colour: e.colour }) }
+    }
+    if !found { return }
+    pieces = kept
+    edges = left
+}
+
+/// The box around an edge: left, bottom, right, top.
+priv fn edge_box(list: [Piece], e: Edge) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e20, 1.0e20, -1.0e20, -1.0e20)
+    for i in e.from..e.to {
+        let p = list[i.to_u64()]
+        x0 = std.num.min(x0, std.num.min(p.ax, p.ax + p.dx))
+        y0 = std.num.min(y0, std.num.min(p.ay, p.ay + p.dy))
+        x1 = std.num.max(x1, std.num.max(p.ax, p.ax + p.dx))
+        y1 = std.num.max(y1, std.num.max(p.ay, p.ay + p.dy))
+    }
+    (x0, y0, x1, y1)
+}
+
+/// Makes the field of an outline. An empty outline gives an empty field.
+pub fn make_field(o: Outline) -> DistanceField {
+    let pieces: Vec<Piece> = []
+    let edges: Vec<Edge> = []
+    colour_edges(o, FIELD_EM, mut pieces, mut edges)
+    drop_buried(mut pieces, mut edges)
+    if edges.is_empty() { return DistanceField {} }
+    let x0: f32 = 1.0e20
+    let y0: f32 = 1.0e20
+    let x1: f32 = -1.0e20
+    let y1: f32 = -1.0e20
+    for p in pieces {
+        x0 = std.num.min(x0, p.ax)
+        y0 = std.num.min(y0, p.ay)
+        x1 = std.num.max(x1, p.ax)
+        y1 = std.num.max(y1, p.ay)
+    }
+    let left = std.f32.floor(x0 - FIELD_REACH)
+    let top = std.f32.ceil(y1 + FIELD_REACH)
+    let width = std.f32.ceil(x1 + FIELD_REACH) - left
+    let height = top - std.f32.floor(y0 - FIELD_REACH)
+    // Only a damaged font has a letter this large.
+    if !(width > 0.0 && height > 0.0 && width < 1000.0 && height < 1000.0) { return DistanceField {} }
+    // Inside is on the right of a curve that runs clockwise, where `signed` counts below zero.
+    let sign: f32 = if winding(pieces) < 0.0 { -1.0 } else { 1.0 }
+    let f = DistanceField { width: width.to_u32(), height: height.to_u32(), left, top, texels: Vec.with_capacity((width * height).to_u64() * 4) }
+    let list: [Piece] = pieces
+    let boxes = [edge_box(list, e) for e in edges]
+    // The nearest edge of the last texel is most likely the nearest one again, so it goes first.
+    let last: u64 = 0
+    let turns: Vec<i32> = Vec.filled(f.width.to_u64() + 1, 0)
+    for row in 0..f.height {
+        let y = top - row.to_f32() - 0.5
+        // How often the outline goes around each texel of this row. It says for sure what is inside.
+        for t in mut turns { t = 0 }
+        for p in list {
+            if (p.ay <= y) == (p.ay + p.dy <= y) { continue }
+            let x = p.ax + (y - p.ay) / p.dy * p.dx - left
+            let way: i32 = if p.dy > 0.0 { 1 } else { -1 }
+            turns[0] += way
+            turns[std.num.clamp(std.f32.ceil(x - 0.5), 0.0, width).to_u64()] -= way
+        }
+        let around: i32 = 0
+        for column in 0..f.width {
+            let x = left + column.to_f32() + 0.5
+            around += turns[column.to_u64()]
+            let best: [Near; 4] = [Near {}, Near {}, Near {}, Near {}]
+            for n in 0..edges.len() {
+                let e = if n == 0 { last } else if n <= last { n - 1 } else { n }
+                let edge = edges[e]
+                // Nothing on this edge can be nearer than its box.
+                let b = boxes[e]
+                let ox = std.num.max(std.num.max(b.0 - x, x - b.2), 0.0)
+                let oy = std.num.max(std.num.max(b.1 - y, y - b.3), 0.0)
+                let bound = (ox * ox + oy * oy) * 0.999
+                if bound > best[3].distance && (edge.colour & 1 == 0 || bound > best[0].distance) && (edge.colour & 2 == 0 || bound > best[1].distance) && (edge.colour & 4 == 0 || bound > best[2].distance) { continue }
+                let near = nearest(list, edge, x, y)
+                near.edge = e.to_u32()
+                for c in 0u8..4 {
+                    if c < 3 && (edge.colour >> c) & 1 == 0 { continue }
+                    let b = best[c.to_u64()]
+                    // Two edges that meet in a corner are equally near to what lies beyond it, but for the
+                    // rounding. The one that lies more across the way knows on which side it is.
+                    let same = (near.distance - b.distance).abs() <= 0.0001 * (near.distance + 0.01)
+                    if if same { near.along < b.along } else { near.distance < b.distance } { best[c.to_u64()] = near }
+                }
+            }
+            last = best[3].edge.to_u64()
+            let guess = signed(list, edges, best[3], x, y, false) * sign
+            let plain = if around != 0 { guess.abs() } else { -guess.abs() }
+            let red = signed(list, edges, best[0], x, y, true) * sign
+            let green = signed(list, edges, best[1], x, y, true) * sign
+            let blue = signed(list, edges, best[2], x, y, true) * sign
+            // Where the median is on the wrong side, the corner trick failed. The plain distance does not.
+            // Further from the outline than one texel's diagonal, no corner can pass, and three equal
+            // colours there keep two neighbours from mixing into a speck of ink.
+            let middle = std.num.max(std.num.min(red, green), std.num.min(std.num.max(red, green), blue))
+            let wrong = (middle > 0.0) != (plain > 0.0) || plain.abs() > 1.5
+            f.texels.push(level(if wrong { plain } else { red }))
+            f.texels.push(level(if wrong { plain } else { green }))
+            f.texels.push(level(if wrong { plain } else { blue }))
+            f.texels.push(level(plain))
+        }
+    }
+    remove_specks(mut f)
+    f
+}
+
+/// Looks between every four texels. Where the mixed colours are much nearer to the ink than the mixed
+/// plain distance, or on its other side, all four take the plain distance.
+///
+/// The two differ at a corner, which the plain distance rounds off. Outside a right angle the colours
+/// are 0.7 times as far from the ink. Less than half as far is no corner of a letter.
+priv fn remove_specks(mut f: DistanceField) {
+    let w = f.width.to_u64()
+    for r in 0..f.height.to_u64() - 1 {
+        for c in 0..w - 1 {
+            let at = [(r * w + c) * 4, (r * w + c + 1) * 4, ((r + 1) * w + c) * 4, ((r + 1) * w + c + 1) * 4]
+            // A mix is never further from the plain distance than the furthest of the four texels, so
+            // most cells need no look.
+            let furthest: i32 = 0
+            for k in at {
+                let plain = f.texels[k + 3].to_i32()
+                for channel in 0..3 { furthest = std.num.max(furthest, (f.texels[k + channel].to_i32() - plain).abs()) }
+            }
+            if furthest.to_f32() <= SPECK { continue }
+            let wrong = false
+            for step in 0..25 {
+                let v = between_texels(f, at, (step % 5).to_f32() * 0.25, (step / 5).to_f32() * 0.25)
+                let m = std.num.max(std.num.min(v[0], v[1]), std.num.min(std.num.max(v[0], v[1]), v[2]))
+                let plain = v[3] - 128.0
+                let near = m - 128.0
+                if (plain < 0.0 && near > std.num.max(plain * 0.5, plain + SPECK)) || (plain > 0.0 && near < std.num.min(plain * 0.5, plain - SPECK)) { wrong = true }
+            }
+            if !wrong { continue }
+            for k in at { for channel in 0..3 { f.texels[k + channel] = f.texels[k + 3] } }
+        }
+    }
+}
+
+/// A third of a texel, which is what mixing between texels gets wrong anyway.
+priv const SPECK: f32 = 11.0
+
+/// The four channels at a place between four texels.
+priv fn between_texels(f: DistanceField, at: [u64; 4], tx: f32, ty: f32) -> [f32; 4] {
+    let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4 {
+        let a = f.texels[at[0] + k].to_f32() * (1.0 - tx) + f.texels[at[1] + k].to_f32() * tx
+        let b = f.texels[at[2] + k].to_f32() * (1.0 - tx) + f.texels[at[3] + k].to_f32() * tx
+        v[k] = a * (1.0 - ty) + b * ty
+    }
+    v
+}
+
+priv fn level(distance: f32) -> u8 { std.num.clamp(128.0 + distance * 127.0 / FIELD_REACH + 0.5, 0.0, 255.0).to_u8() }
+
+/// The nearest place on an edge: its squared distance, and how much the way there runs along the edge.
+@inline
+priv fn nearest(list: [Piece], e: Edge, x: f32, y: f32) -> Near {
+    let least: f32 = 1.0e20
+    let at: u64 = 0
+    for i in e.from.to_u64()..e.to.to_u64() {
+        let p = list[i]
+        let px = x - p.ax
+        let py = y - p.ay
+        let t = std.num.clamp((px * p.dx + py * p.dy) * p.inverse, 0.0, 1.0)
+        let qx = px - p.dx * t
+        let qy = py - p.dy * t
+        let d = qx * qx + qy * qy
+        if d < least {
+            least = d
+            at = i
+        }
+    }
+    let p = list[at]
+    let t = ((x - p.ax) * p.dx + (y - p.ay) * p.dy) * p.inverse
+    // Past the end of the edge: of two edges that meet there, the one more across the way wins.
+    let over = if t < 0.0 { -t } else if t > 1.0 { t - 1.0 } else { 0.0 }
+    Near { distance: least, along: over * over / p.inverse, edge: 0, piece: at.to_u32() }
+}
+
+/// The signed distance to an edge. With `beyond`, the edge goes on straight past its ends.
+priv fn signed(list: [Piece], edges: Vec<Edge>, n: Near, x: f32, y: f32, beyond: bool) -> f32 {
+    if n.edge == NONE { return FIELD_REACH * 4.0 }
+    let e = edges[n.edge.to_u64()]
+    let p = list[n.piece.to_u64()]
+    let when = ((x - p.ax) * p.dx + (y - p.ay) * p.dy) * p.inverse
+    let side = p.dx * (y - p.ay) - p.dy * (x - p.ax)
+    let across = side * std.f32.sqrt(p.inverse)
+    let far = std.f32.sqrt(n.distance)
+    let past = (when < 0.0 && n.piece == e.from) || (when > 1.0 && n.piece + 1 == e.to)
+    if beyond && past && across.abs() <= far { return across }
+    if side < 0.0 { -far } else { far }
+}

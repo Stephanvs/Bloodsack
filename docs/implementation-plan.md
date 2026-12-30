@@ -25,8 +25,8 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 6 | Shaders | `tools/shaders` compiles Slang for Direct3D 12 and Vulkan | Metal |
 | 7 | 2D rendering | A simple renderer for sprites, shapes and text | Batching by atlas, blending modes, effects |
 | 8 | 3D rendering | Mesh, light and camera components, and 3D entries in the picture without materials | Materials, a renderer, a glTF loader |
-| 9 | Text | One built-in stroke font that stays sharp at any size | Other fonts, layout |
-| 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
+| 9 | Text | One built-in stroke font in the renderer. `engine/gui` reads TrueType and OpenType fonts, breaks lines by the Unicode rules and makes distance fields | The fonts of `engine/gui` in the renderer |
+| 10 | In-game UI | `engine/gui`. Layout, widgets, focus with a gamepad, themes, translations, typing, labels over things in the world | A place in the renderer, joined Arabic letters, a screen reader |
 | 11 | Assets | `engine/assets`. glTF 2.0, PNG, JPEG, WebP, WAV, FLAC and sprite sheets, typed handles, a loading budget, reload, a baked format | The engine passing file requests to the host, compressed textures, OGG |
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones with up and down, adaptive music, and WAV, FLAC and OGG files that play while they load. The desktop host plays it | A test with real speakers |
 | 13 | Physics | Circle and box overlap in the core. `engine/phys2` and `engine/phys3` with rigid bodies, joints, queries, sensors and a character mover | Characters that push bodies, soft bodies, cloth |

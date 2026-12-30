@@ -1,0 +1,389 @@
+/// Where the focus goes. Every widget is a stop, and a direction leads from one stop to another.
+///
+/// First each direction leads to the nearest stop on that side. Up and down go around at the ends. Then
+/// the whole map is checked: when some stop cannot be reached from another one, directions that lead
+/// nowhere, and then those that only go around, are used to connect it. So no screen has a trap.
+namespace gui
+
+/// A stop as the map sees it.
+@derive(Copy)
+priv struct Stop {
+    /// Its box. In a scroll area it is where the box would be before scrolling.
+    rect: Rect
+    /// Its box on the screen, pushed to the edge of its scroll area when it is out of sight.
+    shown: Rect
+    hidden: bool
+    /// The scroll area it is in, or `NONE`.
+    area: u32
+    /// Left and right change its value, so they do not lead away.
+    holds_sides: bool
+}
+
+/// This way leads nowhere, and may not be used either.
+priv const CLOSED: u32 = 4294967294
+
+priv fn way_index(w: Way) -> u64 {
+    match w {
+        .Left => 0
+        .Right => 1
+        .Up => 2
+        .Down => 3
+    }
+}
+
+priv fn opposite(w: Way) -> Way {
+    match w {
+        .Left => .Right
+        .Right => .Left
+        .Up => .Down
+        .Down => .Up
+    }
+}
+
+/// The start and the end of a box along a way, and across it.
+@inline
+priv fn turned(r: Rect, way: u64) -> (f32, f32, f32, f32) {
+    if way == 0 { (-r.x - r.w, -r.x, r.y, r.y + r.h) }
+    else if way == 1 { (r.x, r.x + r.w, r.y, r.y + r.h) }
+    else if way == 2 { (-r.y - r.h, -r.y, r.x, r.x + r.w) }
+    else { (r.y, r.y + r.h, r.x, r.x + r.w) }
+}
+
+/// The best stop from `a` in a direction. `back` moves `a` that far against the direction first, which
+/// finds the stop at the other end.
+priv fn nearest_stop(stops: [Stop], from: u64, way: u64, back: f32) -> u32 {
+    let me = stops[from]
+    let inside = turned(me.rect, way)
+    let outside = turned(me.shown, way)
+    let best = NONE
+    let least: f32 = 1.0e30
+    for j in 0..stops.len() {
+        if j == from { continue }
+        // Within one scroll area the whole content counts. Between two, what the player sees.
+        let same = stops[j].area == me.area
+        let (s0, s1, sc0, sc1) = if same { inside } else { outside }
+        let a0 = s0 - back
+        let a1 = s1 - back
+        let (b0, b1, bc0, bc1) = turned(if same { stops[j].rect } else { stops[j].shown }, way)
+        if !(b0 > a0 + 0.5 && b1 > a1 + 0.5) { continue }
+        // Beyond this one, but for a little overlap.
+        if b0 < a1 - std.num.min(a1 - a0, b1 - b0) * 0.5 { continue }
+        let gap = std.num.max(b0 - a1, 0.0)
+        let aside = std.num.max(std.num.max(sc0, bc0) - std.num.min(sc1, bc1), 0.0)
+        let middle = ((sc0 + sc1) - (bc0 + bc1)).abs() * 0.5
+        // An area is left only when it has nothing more that way.
+        let leaves: f32 = if !same && me.area != NONE { 100000.0 } else { 0.0 }
+        let score = gap + aside * 4.0 + middle * 0.25 + leaves + if !same && stops[j].hidden { 2000.0 } else { 0.0 }
+        if score < least {
+            least = score
+            best = j.to_u32()
+        }
+    }
+    best
+}
+
+priv fn apart(a: Rect, b: Rect) -> f32 { a.center().sub(b.center()).length() }
+
+/// The stops that can be reached from `start`, or the ones from which it can be reached.
+priv fn reached(nav: Vec<[u32; 4]>, start: u64, backwards: bool) -> Vec<bool> {
+    let n = nav.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    seen[start] = true
+    if !backwards {
+        let todo: Vec<u32> = [start.to_u32()]
+        while todo.len() > 0 {
+            let i = todo.pop() ?? 0
+            for w in 0..4 {
+                let j = nav[i.to_u64()][w]
+                if j < CLOSED && !seen[j.to_u64()] {
+                    seen[j.to_u64()] = true
+                    todo.push(j)
+                }
+            }
+        }
+        return seen
+    }
+    // The same walk over the arrows turned around, which are gathered by where they end.
+    let starts: Vec<u32> = Vec.filled(n + 1, 0)
+    for row in nav { for j in row { if j < CLOSED { starts[j.to_u64() + 1] += 1 } } }
+    for i in 0..n { starts[i + 1] += starts[i] }
+    let fill = starts.clone()
+    let sources: Vec<u32> = Vec.filled(starts[n].to_u64(), 0)
+    for i in 0..n {
+        for j in nav[i] {
+            if j < CLOSED {
+                sources[fill[j.to_u64()].to_u64()] = i.to_u32()
+                fill[j.to_u64()] += 1
+            }
+        }
+    }
+    let todo: Vec<u32> = [start.to_u32()]
+    while todo.len() > 0 {
+        let i = (todo.pop() ?? 0).to_u64()
+        for k in starts[i]..starts[i + 1] {
+            let j = sources[k.to_u64()]
+            if !seen[j.to_u64()] {
+                seen[j.to_u64()] = true
+                todo.push(j)
+            }
+        }
+    }
+    seen
+}
+
+/// Makes the map: for every stop, the stop to its left, right, up and down.
+priv fn map_stops(stops: [Stop]) -> Vec<[u32; 4]> {
+    let nav: Vec<[u32; 4]> = []
+    let soft: Vec<[bool; 4]> = []
+    let far: f32 = 0.0
+    for s in stops { far = std.num.max(far, std.num.max(s.rect.x.abs() + s.rect.w, s.rect.y.abs() + s.rect.h)) }
+    for i in 0..stops.len() {
+        let row: [u32; 4] = [NONE, NONE, NONE, NONE]
+        let around: [bool; 4] = [false, false, false, false]
+        for w in 0..4 {
+            if w < 2 && stops[i].holds_sides {
+                row[w] = CLOSED
+                continue
+            }
+            row[w] = nearest_stop(stops, i, w, 0.0)
+            if w >= 2 && row[w] == NONE {
+                row[w] = nearest_stop(stops, i, w, far * 4.0 + 1000.0)
+                around[w] = true
+            }
+        }
+        nav.push(row)
+        soft.push(around)
+    }
+    if stops.len() < 2 { return nav }
+    // Connecting one stop can cut off another, so this goes on until both walks see everything.
+    for _ in 0..4 {
+        for _ in 0..stops.len() {
+            let there = reached(nav, 0, false)
+            let .Some(u) = first_missing(there) else { break }
+            connect(stops, mut nav, mut soft, there, only(stops.len(), u))
+        }
+        for _ in 0..stops.len() {
+            let home = reached(nav, 0, true)
+            let .Some(u) = first_missing(home) else { break }
+            connect(stops, mut nav, mut soft, reached(nav, u, false), home)
+        }
+        if is_whole(nav) { return nav }
+    }
+    // The last resort: up and down go through the stops in reading order, which leaves nothing out.
+    for i in 0..stops.len() {
+        nav[i][2] = ((i + stops.len() - 1) % stops.len()).to_u32()
+        nav[i][3] = ((i + 1) % stops.len()).to_u32()
+    }
+    nav
+}
+
+priv fn first_missing(seen: Vec<bool>) -> Option<u64> {
+    for i in 0..seen.len() { if !seen[i] { return .Some(i) } }
+    .None
+}
+
+priv fn only(count: u64, u: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(count, false)
+    out[u] = true
+    out
+}
+
+/// Whether every stop can be reached from every other one.
+priv fn is_whole(nav: Vec<[u32; 4]>) -> bool { first_missing(reached(nav, 0, false)) is .None && first_missing(reached(nav, 0, true)) is .None }
+
+/// Leads from the best stop in `from_these` to the best one in `to_these`.
+priv fn connect(stops: [Stop], mut nav: Vec<[u32; 4]>, mut soft: Vec<[bool; 4]>, from_these: Vec<bool>, to_these: Vec<bool>) {
+    let best: Option<(u64, u64, u64)> = .None
+    let least: f32 = 1.0e30
+    for from in 0..stops.len() {
+        if !from_these[from] { continue }
+        for to in 0..stops.len() {
+            if !to_these[to] || to == from { continue }
+            let long = apart(stops[from].rect, stops[to].rect)
+            for w in 0..4 {
+                let now = nav[from][w]
+                if now == CLOSED { continue }
+                // First a way that leads nowhere, then one that only goes around, then any.
+                let price: f32 = if now == NONE { 0.0 } else if soft[from][w] { 1.0e6 } else { 1.0e9 }
+                let (a0, a1, _, _) = turned(stops[from].rect, w)
+                let (b0, b1, _, _) = turned(stops[to].rect, w)
+                let wrong: f32 = if b0 + b1 > a0 + a1 { 0.0 } else { 3000.0 }
+                let score = price + wrong + long
+                if score < least {
+                    least = score
+                    best = .Some((from, w, to))
+                }
+            }
+        }
+    }
+    let .Some((from, w, to)) = best else { return }
+    nav[from][w] = to.to_u32()
+    soft[from][w] = false
+}
+
+/// Collects what can have the focus: the widgets of the top layer, in reading order.
+priv fn gather_stops(mut c: Core) {
+    c.stops.clear()
+    let top = (c.layers.len() - 1).to_u32()
+    if c.hud && top == 0 { return }
+    for i in 0..c.items.len() { if c.items[i].stops && c.items[i].layer == top { c.stops.push(i.to_u32()) } }
+}
+
+/// The scroll area around a box, or `NONE`.
+priv fn area_of(c: Core, at: u64) -> u32 {
+    let p = c.items[at].parent
+    while p != NONE {
+        if c.items[p.to_u64()].scroll { return p }
+        p = c.items[p.to_u64()].parent
+    }
+    NONE
+}
+
+/// Makes the map for this frame, unless the last one still fits.
+priv fn update_map(mut c: Core) {
+    let list: Vec<Stop> = []
+    let key: u64 = c.stops.len()
+    for i in c.stops {
+        let it = c.items[i.to_u64()]
+        let r = c.spots[i.to_u64()].rect
+        let area = area_of(c, i.to_u64())
+        // In a scroll area the places count that the boxes have before scrolling.
+        let shown = r
+        let hidden = false
+        if area != NONE {
+            r.y += std.f32.floor(c.state.scrolls[c.items[area.to_u64()].count].y + 0.5)
+            let window = seen_rect(c, area.to_u64())
+            hidden = shown.overlap(window).is_empty()
+            let y = std.num.clamp(shown.y, window.y, std.num.max(window.bottom() - 1.0, window.y))
+            shown = Rect { y, h: std.num.max(std.num.min(shown.bottom(), window.bottom()) - y, 1.0), ..shown }
+        }
+        key = hash_mix(key, shown.y.to_bits().to_u64())
+        list.push(Stop { rect: r, shown, hidden, area, holds_sides: it.role == Role.Slider || it.role == Role.Choice })
+        key = hash_mix(key, it.id)
+        key = hash_mix(key, r.x.to_bits().to_u64() * 4294967296 + r.y.to_bits().to_u64())
+        key = hash_mix(key, r.w.to_bits().to_u64() * 4294967296 + r.h.to_bits().to_u64())
+    }
+    if key == c.nav_key && c.nav.len() == list.len() { return }
+    c.nav = map_stops(list)
+    c.nav_key = key
+}
+
+/// The place of the focused widget in `c.stops`.
+priv fn focus_stop(c: Core) -> Option<u64> {
+    if c.state.focus == 0 { return .None }
+    for k in 0..c.stops.len() { if c.items[c.stops[k].to_u64()].id == c.state.focus { return .Some(k) } }
+    .None
+}
+
+/// Gives the focus to the widget in box `at`, and scrolls it into sight.
+priv fn set_focus(mut c: Core, at: u64) {
+    let id = c.items[at].id
+    if c.state.focus != id {
+        c.state.focus = id
+        c.state.visited.retain { x => x != id }
+        c.state.visited.push(id)
+        if c.state.visited.len() > 32 { let _ = c.state.visited.remove(0) ?? 0 }
+    }
+    reveal(mut c, at)
+}
+
+/// Scrolls so that a box is in sight, with a little of what comes after it.
+priv fn reveal(mut c: Core, at: u64) {
+    let area = area_of(c, at)
+    if area == NONE { return }
+    let place = c.items[area.to_u64()].count
+    let room = c.spots[area.to_u64()].rect
+    let s = c.state.scrolls[place]
+    let r = c.spots[at].rect
+    let y = r.y - room.y + std.f32.floor(s.y + 0.5)
+    let edge = std.num.min(pixels(c, 28.0), std.num.max((room.h - r.h) * 0.5, 0.0))
+    if y - edge < s.goal { s.goal = y - edge }
+    if y + r.h + edge > s.goal + room.h { s.goal = y + r.h + edge - room.h }
+    s.speed = 0.0
+    c.state.scrolls[place] = s
+}
+
+/// The stop that came after a widget in the last frame, or the one before it when none did.
+priv fn neighbour_of(c: Core, lost: u64) -> Option<u64> {
+    let before: Option<u64> = .None
+    let past = false
+    for id in c.state.stops {
+        if id == lost {
+            past = true
+            continue
+        }
+        let .Some(at) = index_of(c, id) else { continue }
+        if !c.items[at].stops || c.items[at].layer.to_u64() + 1 != c.layers.len() { continue }
+        if past { return .Some(at) }
+        before = .Some(at)
+    }
+    before
+}
+
+/// Finds a widget for the focus when it has none, or when its widget went away.
+priv fn keep_focus(mut c: Core, new_layer: bool) {
+    if focus_stop(c) is .Some(_) { return }
+    let had = c.state.focus != 0
+    let lost = c.state.focus
+    c.state.focus = 0
+    if c.stops.is_empty() { return }
+    // On the same screen, the neighbour of what went away. On one that comes back, its own last one.
+    let same: u64 = 0
+    for id in c.state.stops { if c.known.contains(id) { same += 1 } }
+    let pick: Option<u64> = .None
+    if had && !new_layer && same * 2 >= c.stops.len() { pick = neighbour_of(c, lost) }
+    if pick.is_none() && !new_layer {
+        for k in 0..c.state.visited.len() {
+            let id = c.state.visited[c.state.visited.len() - 1 - k]
+            for i in c.stops { if c.items[i.to_u64()].id == id { pick = .Some(i.to_u64()) } }
+            if pick.is_some() { break }
+        }
+    }
+    if pick.is_none() { for i in c.stops { if c.items[i.to_u64()].first && pick.is_none() { pick = .Some(i.to_u64()) } } }
+    // Among tabs, the open one.
+    if pick.is_none() && c.items[c.stops[0].to_u64()].role == Role.Tab { for i in c.stops { if c.items[i.to_u64()].role == Role.Tab && c.items[i.to_u64()].chosen { pick = .Some(i.to_u64()) } } }
+    if pick is .Some(at) { set_focus(mut c, at) } else {
+        let at = c.stops[0].to_u64()
+        set_focus(mut c, at)
+    }
+}
+
+/// Moves the focus one step. False when that way leads nowhere.
+priv fn move_focus(mut c: Core, way: Way) -> bool {
+    if c.stops.is_empty() { return false }
+    let .Some(k) = focus_stop(c) else {
+        let at = c.stops[0].to_u64()
+        set_focus(mut c, at)
+        return true
+    }
+    update_map(mut c)
+    let w = way_index(way)
+    let to = c.nav[k][w]
+    // Back to where the focus came from, when that is this way.
+    if c.state.came_from != 0 && c.state.came_way == way && to != CLOSED {
+        for j in 0..c.stops.len() {
+            if c.items[c.stops[j].to_u64()].id != c.state.came_from { continue }
+            // Only when the stop that this would skip is still one step from there.
+            let direct = to >= CLOSED || to.to_u64() == j
+            for x in c.nav[j] { if x == to { direct = true } }
+            if direct { to = j.to_u32() }
+        }
+    }
+    if to >= CLOSED { return false }
+    let from = c.state.focus
+    let at = c.stops[to.to_u64()].to_u64()
+    set_focus(mut c, at)
+    c.state.came_from = from
+    c.state.came_way = opposite(way)
+    true
+}
+
+/// Moves the focus to the next widget in reading order, or to the one before.
+priv fn step_focus(mut c: Core, forward: bool) {
+    let n = c.stops.len()
+    if n == 0 { return }
+    let k = if focus_stop(c) is .Some(k) { if forward { (k + 1) % n } else { (k + n - 1) % n } } else { 0 }
+    let at = c.stops[k].to_u64()
+    set_focus(mut c, at)
+    c.state.came_from = 0
+}

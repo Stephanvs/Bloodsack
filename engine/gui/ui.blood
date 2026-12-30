@@ -1,0 +1,246 @@
+/// A whole UI, and the one call that shows it.
+///
+/// ```blood
+/// pub ui: gui.Ui = gui.Ui.new()                                       // a field of the world
+///
+/// fn update(mut w: Game, mut cx: sack.Ctx) {
+///     let best = w.best                                               // read first, then show
+///     let sent = w.ui.show(cx) { mut v => menu(best, mut v) }
+///     for m in move sent { on(mut w, move m) }
+/// }
+/// ```
+///
+/// The picture is then in `ui.picture`, for the renderer.
+namespace gui
+
+/// A UI: its look, its texts, and what it remembers. A game has one of these in its world, as a resource.
+pub struct Ui {
+    /// The look. Set it at any time.
+    pub theme: Theme
+    /// What the player chose: larger text, more contrast, less motion.
+    pub options: Options
+    /// The texts in every language.
+    pub texts: Texts
+    /// What the last frame looks like.
+    pub picture: Picture
+    /// What was cut or copied last. A platform may exchange it with the system's clipboard.
+    pub clipboard: str
+    /// Pixels in one point, and what a notch covers. A platform sets these.
+    pub density: f32
+    pub safe: Edges
+    priv core: Core
+    /// What `send` was given since the last frame.
+    priv waiting: Vec<Event>
+    /// Whether the platform sends typed text itself. Until it does, letters come from the keys, as a
+    /// US keyboard has them.
+    priv has_text: bool
+    /// The frame of the game that was shown last.
+    priv shown_at: u64
+    /// The theme and the round of the fonts that the texts were measured with.
+    priv measured: (Theme, u64)
+}
+
+/// A UI with the built-in fonts, the theme `night` and no languages.
+pub fn Ui.new() -> Ui {
+    let w = hollow_writer()
+    w.fonts = Fonts.new()
+    let core = new_core(move w)
+    Ui {
+        theme: Theme.night(), options: Options {}, texts: Texts {}, picture: Picture {}, clipboard: "", density: 1.0, safe: Edges {}
+        core, waiting: [], has_text: false, shown_at: 0, measured: (Theme { size: 0.0, ..Theme.night() }, 0)
+    }
+}
+
+/// Shows the screen that `body` builds, for this frame of a game. Call it once in the hook `update`.
+/// Returns what the player asked for, in the order it happened.
+pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, cx: sack.Ctx, body: (mut View<Msg>) -> ()) -> Vec<Msg> {
+    u.read_input(cx.input)
+    let view = cx.camera.view
+    let screen = Screen { width: view.x, height: view.y, density: u.density, safe: u.safe }
+    let events = std.mem.take(mut u.waiting)
+    // While the game is paused its time stands still. The UI's does not.
+    let dt = if cx.time.dt > 0.0 { cx.time.dt } else { 1.0 / 60.0 }
+    let again = u.shown_at == cx.time.frame && cx.time.frame > 0
+    u.shown_at = cx.time.frame
+    let sent = u.frame(screen, events, dt, body)
+    if again { u.core.troubles.push("`ui.show` was called twice in frame ${cx.time.frame}, and only the last screen shows. Build both inside one call: a dialog, or two boxes with their own `at`.") }
+    sent
+}
+
+/// Shows a screen without an engine around it: for tools, for tests, and for platforms of their own.
+/// `dt` is the time since the last frame in seconds.
+pub fn Ui.frame<Msg: std.Storable + std.Clone>(mut u: Ui, screen: Screen, events: Vec<Event>, dt: f32, body: (mut View<Msg>) -> ()) -> Vec<Msg> {
+    let core = u.begin(screen, dt)
+    let v = View<Msg> { core, acts: [] }
+    body(mut v)
+    if wants_keyboard(v.core) { build_keyboard(mut v.core) }
+    let View { core: built, acts } = move v
+    let fired = u.finish(move built, events)
+    let out: Vec<Msg> = []
+    for f in move fired {
+        if f.act < 0 || f.act.to_u64() >= acts.len() { continue }
+        let act = acts[f.act.to_u64()]
+        match move f.what {
+            .Press => if act is .Send(msg) { out.push(msg.clone()) }
+            .Flag(x) => if act is .Flag(make) { out.push(make(x)) }
+            .Number(x) => if act is .Number(make) { out.push(make(x)) }
+            .Index(x) => if act is .Index(make) { out.push(make(x)) }
+            .Text(x) => if act is .Text(make) { out.push(make(move x)) }
+            .Button(x) => if act is .Button(make) { out.push(make(x)) }
+            .Move(x) => if act is .Move(make) { out.push(make(move x)) }
+        }
+    }
+    out
+}
+
+/// Hands over the core for a new frame.
+priv fn Ui.begin(mut u: Ui, screen: Screen, dt: f32) -> Core {
+    let c = std.mem.replace(mut u.core, new_core(hollow_writer()))
+    c.screen = Screen {
+        width: std.num.clamp(if screen.width.is_finite() { screen.width } else { 1280.0 }, 1.0, 16384.0)
+        height: std.num.clamp(if screen.height.is_finite() { screen.height } else { 720.0 }, 1.0, 16384.0), ..screen
+    }
+    let scale = if u.options.scale.is_finite() { std.num.clamp(u.options.scale, 0.5, 3.0) } else { 1.0 }
+    c.unit = c.screen.unit() * scale
+    c.dt = if dt.is_finite() { std.num.clamp(dt, 0.0, 0.25) } else { 0.0 }
+    c.theme = u.theme.with_options(u.options)
+    c.options = u.options
+    c.texts = std.mem.replace(mut u.texts, Texts {})
+    c.clipboard = std.mem.take(mut u.clipboard)
+    if u.measured.0 != c.theme || u.measured.1 != c.writer.fonts.round {
+        writer_forget(mut c.writer)
+        let t = c.theme
+        c.writer.tags = TagColors { names: ["accent", "good", "warn", "bad", "dim"], colors: [t.accent, t.good, t.warn, t.bad, t.dim] }
+        u.measured = (c.theme, c.writer.fonts.round)
+    }
+    begin_frame(mut c)
+    c
+}
+
+/// Places, reacts and paints. Takes the core back.
+priv fn Ui.finish(mut u: Ui, move built: Core, events: Vec<Event>) -> Vec<Fired> {
+    let c = move built
+    while c.open.len() > 0 { close(mut c) }
+    c.tree.solve(c.screen.width, c.screen.height, mut c.writer)
+    settle_spots(mut c)
+    gather_stops(mut c)
+    let top = c.layers[c.layers.len() - 1].id
+    let new_layer = top != 0 && top != c.top
+    c.top = top
+    keep_focus(mut c, new_layer)
+    react(mut c, events)
+    pass_time(mut c)
+    if c.scrolled { settle_spots(mut c) }
+    update_glows(mut c)
+    c.caret = .None
+    paint(mut c, mut u.picture)
+    forget_unseen(mut c)
+    c.state.modal = top != 0
+    c.state.keys = c.stops.len() > 0
+    let fired = std.mem.take(mut c.fired)
+    u.texts = std.mem.replace(mut c.texts, Texts {})
+    u.clipboard = std.mem.take(mut c.clipboard)
+    u.core = c
+    fired
+}
+
+/// Adds something the player did, for the next frame. A platform sends typed text, input methods and
+/// touches this way, and a test sends anything.
+pub fn Ui.send(mut u: Ui, move e: Event) {
+    if e is .Text(_) | .Compose(_) { u.has_text = true }
+    u.waiting.push(e)
+}
+
+/// Shows a short message at the bottom of the screen for a while.
+pub fn Ui.toast(mut u: Ui, key: str, seconds: f32 = 3.0) {
+    let text = if u.texts.get(key) is .Some(own) { own.to_owned() } else { key.clone() }
+    u.core.state.toasts.push(Toast { text, left: if seconds.is_finite() { std.num.clamp(seconds, 0.5, 60.0) } else { 3.0 } })
+    if u.core.state.toasts.len() > 4 { let _ = u.core.state.toasts.remove(0) catch { std.NotFound { .. } => Toast { text: "", left: 0.0 } } }
+}
+
+/// The fonts and the picture of all letters, for the renderer, or to add a font.
+pub fn Ui.fonts(u: Ui) -> view Fonts { u.core.writer.fonts }
+
+/// Replaces a built-in font. The file is a `.ttf` or an `.otf`.
+pub fn Ui.set_font(mut u: Ui, face: Face, file: [u8]) fails { FontError } { u.core.writer.fonts.set(face, file)? }
+
+/// Adds a font for characters that the built-in ones lack, such as Chinese.
+pub fn Ui.add_font(mut u: Ui, file: [u8]) fails { FontError } { u.core.writer.fonts.add(file)? }
+
+/// Says that the renderer has uploaded the letters that changed.
+pub fn Ui.letters_taken(mut u: Ui) { u.core.writer.fonts.changes_taken() }
+
+/// What is remembered between frames, to look at.
+pub fn Ui.state(u: Ui) -> view State { u.core.state }
+
+/// Where the caret of the open text field is, for the window of an input method.
+pub fn Ui.caret(u: Ui) -> Option<Rect> { u.core.caret }
+
+/// Whether the UI has use for this button now, so the game should not act on it. A button that the UI
+/// used stays taken until it is let go.
+pub fn Ui.takes(u: Ui, b: sack.Button) -> bool {
+    let s = u.core.state
+    for h in s.down { if h.button.b == b && h.used { return true } }
+    if s.waiting != 0 || s.modal { return true }
+    if is_mouse(b) { return s.over }
+    if s.edit is .Some(_) { return b < sack.Button.PadSouth }
+    if !s.keys { return false }
+    way_of(b, false) is .Some(_) || b == sack.Button.Enter || b == sack.Button.Space || b == sack.Button.PadSouth
+        || b == sack.Button.Escape || b == sack.Button.PadEast || b == sack.Button.Tab
+}
+
+/// `cx.input.pressed(b)`, unless the UI has use for the button. Ask this in `fixed_update` and `update`.
+pub fn Ui.pressed(u: Ui, input: sack.Input, b: sack.Button) -> bool { input.pressed(b) && !u.takes(b) }
+
+/// `cx.input.held(b)`, unless the UI has use for the button.
+pub fn Ui.held(u: Ui, input: sack.Input, b: sack.Button) -> bool { input.held(b) && !u.takes(b) }
+
+/// `cx.input.move_dir()`, or nothing while the UI uses the keys and the stick.
+pub fn Ui.move_dir(u: Ui, input: sack.Input) -> math.Vec2 {
+    let s = u.core.state
+    if s.keys || s.modal || s.waiting != 0 || s.edit is .Some(_) { math.Vec2.ZERO } else { input.move_dir() }
+}
+
+/// Whether the pointer is on the game and not on the UI.
+pub fn Ui.pointer_is_free(u: Ui) -> bool { !u.core.state.over && !u.core.state.modal }
+
+/// Turns the engine's input into events.
+priv fn Ui.read_input(mut u: Ui, i: sack.Input) {
+    let old = u.core.state.pointer
+    if i.pointer != old && (i.pointer != math.Vec2.ZERO || old.x >= 0.0) && u.core.state.finger is .None && i.pointer_delta() != math.Vec2.ZERO { u.waiting.push(.Pointer(i.pointer)) }
+    let scroll = i.scroll()
+    if scroll != 0.0 { u.waiting.push(.Wheel(scroll)) }
+    for b in all_buttons() {
+        let was = is_down(u.core.state, b)
+        // Let go and pressed again within one frame.
+        if was && i.released(b) { u.waiting.push(.Up(b)) }
+        if i.pressed(b) {
+            u.waiting.push(.Down(b))
+            if !u.has_text && u.core.state.edit is .Some(_) && !i.held(.Control) {
+                let text = key_text(b, i.held(.Shift))
+                if !text.is_empty() { u.waiting.push(.Text(text)) }
+            }
+        }
+        if !was && i.released(b) { u.waiting.push(.Up(b)) }
+    }
+    u.waiting.push(.Stick(i.stick(.Left)))
+}
+
+/// What a key types on a US keyboard. A platform that knows the player's layout sends `Event.Text`.
+priv fn key_text(b: sack.Button, shift: bool) -> str {
+    if b == sack.Button.Space { return " " }
+    let name = button_name(b)
+    if b <= sack.Button.Z { return if shift { name } else { std.text.ascii_lower_str(name) } }
+    if name.starts_with("Digit") {
+        let k = name.byte(5) - '0'
+        return if shift { [")", "!", "@", "#", "$$", "%", "^", "&", "*", "("][k.to_u64()].clone() } else { name[5..].clone() }
+    }
+    ""
+}
+
+impl sack.Dump for Ui {
+    fn dump(x: Ui, mut out: str) {
+        out.push("{\"language\":\"${x.texts.language()}\",\"options\":${sack.to_json(x.options)},\"state\":${sack.to_json(x.core.state)}}")
+    }
+    fn about(probe: Option<Ui>) -> str { "The UI: its options, and what it remembers between frames." }
+}

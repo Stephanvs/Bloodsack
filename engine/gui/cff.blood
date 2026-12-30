@@ -1,0 +1,291 @@
+/// Outlines of OpenType fonts with cubic curves: the `CFF ` table and its little drawing language.
+namespace gui
+
+/// Where the parts of a `CFF ` table are.
+@derive(Copy)
+priv struct Cff {
+    glyphs: CffIndex
+    shared: CffIndex
+    local: CffIndex
+    /// For fonts in several parts: a private part for each glyph.
+    parts: CffIndex
+    select: u64
+    table: u64
+}
+
+/// A list of byte strings of different lengths.
+@derive(Copy)
+priv struct CffIndex { count: u64 = 0, width: u64 = 1, offsets: u64 = 0, base: u64 = 0, end: u64 = 0 }
+
+priv fn cff_index(d: [u8], at: u64) -> CffIndex {
+    let count = u16_at(d, at).to_u64()
+    if count == 0 { return CffIndex { end: at + 2 } }
+    let width = std.num.clamp(byte_at(d, at + 2), 1, 4).to_u64()
+    let offsets = at + 3
+    let base = offsets + (count + 1) * width - 1
+    let i = CffIndex { count, width, offsets, base, end: 0 }
+    i.end = base + offset_at(d, i, count)
+    i
+}
+
+priv fn offset_at(d: [u8], i: CffIndex, k: u64) -> u64 {
+    let v: u64 = 0
+    for b in 0..i.width { v = v * 256 + byte_at(d, i.offsets + k * i.width + b).to_u64() }
+    v
+}
+
+/// The bytes of entry `k`, as a start and an end inside the file.
+priv fn entry(d: [u8], i: CffIndex, k: u64) -> (u64, u64) {
+    if k >= i.count { return (0, 0) }
+    let from = i.base + offset_at(d, i, k)
+    let to = i.base + offset_at(d, i, k + 1)
+    if from > to || to > d.len() { (0, 0) } else { (from, to) }
+}
+
+/// The numbers before the operator `wanted` in a dictionary, at most two. An operator after byte 12
+/// counts from 1200.
+priv fn dict_value(d: [u8], span: (u64, u64), wanted: u32) -> Option<(f32, f32)> {
+    let p = span.0
+    let a: f32 = 0.0
+    let b: f32 = 0.0
+    while p < span.1 {
+        let c = byte_at(d, p)
+        p += 1
+        if c <= 21 {
+            let op = if c == 12 { 1200 + byte_at(d, p) } else { c }
+            if c == 12 { p += 1 }
+            if op == wanted { return .Some((a, b)) }
+            a = 0.0
+            b = 0.0
+            continue
+        }
+        let v: f32 = 0.0
+        if c == 28 {
+            v = i16_at(d, p).to_f32()
+            p += 2
+        } else if c == 29 {
+            v = (u32_at(d, p).to_i64() - (if byte_at(d, p) > 127 { 4294967296 } else { 0 })).to_f32()
+            p += 4
+        } else if c == 30 {
+            // A decimal number in half bytes. No offset is written this way, so it is skipped.
+            while p < span.1 && byte_at(d, p) & 15 != 15 { p += 1 }
+            p += 1
+        } else if c >= 32 && c <= 246 {
+            v = c.to_f32() - 139.0
+        } else if c >= 247 && c <= 250 {
+            v = (c - 247).to_f32() * 256.0 + byte_at(d, p).to_f32() + 108.0
+            p += 1
+        } else if c >= 251 && c <= 254 {
+            v = -(c - 251).to_f32() * 256.0 - byte_at(d, p).to_f32() - 108.0
+            p += 1
+        }
+        a = b
+        b = v
+    }
+    .None
+}
+
+/// Finds the private routines that a dictionary points at.
+priv fn local_routines(d: [u8], table: u64, dict: (u64, u64)) -> CffIndex {
+    let .Some((size, at)) = dict_value(d, dict, 18) else { return CffIndex {} }
+    let from = table + at.to_u64()
+    let span = (from, std.num.min(from + size.to_u64(), d.len()))
+    let .Some((_, offset)) = dict_value(d, span, 19) else { return CffIndex {} }
+    cff_index(d, from + offset.to_u64())
+}
+
+priv fn read_cff(d: [u8], t: Table) -> Option<Cff> {
+    let names = cff_index(d, t.at + byte_at(d, t.at + 2).to_u64())
+    let tops = cff_index(d, names.end)
+    let strings = cff_index(d, tops.end)
+    let shared = cff_index(d, strings.end)
+    let top = entry(d, tops, 0)
+    let .Some((_, glyphs)) = dict_value(d, top, 17) else { return .None }
+    let list = cff_index(d, t.at + glyphs.to_u64())
+    if list.count == 0 { return .None }
+    let c = Cff { glyphs: list, shared, local: local_routines(d, t.at, top), parts: CffIndex {}, select: 0, table: t.at }
+    if dict_value(d, top, 1236) is .Some((_, parts)) { c.parts = cff_index(d, t.at + parts.to_u64()) }
+    if dict_value(d, top, 1237) is .Some((_, select)) { c.select = t.at + select.to_u64() }
+    .Some(c)
+}
+
+/// Which part of a font in several parts draws `glyph`.
+priv fn part_of(d: [u8], at: u64, glyph: u32) -> u64 {
+    if byte_at(d, at) == 0 { return byte_at(d, at + 1 + glyph.to_u64()).to_u64() }
+    for i in 0..u16_at(d, at + 1).to_u64() {
+        let row = at + 3 + i * 3
+        if glyph >= u16_at(d, row) && glyph < u16_at(d, row + 3) { return byte_at(d, row + 2).to_u64() }
+    }
+    0
+}
+
+/// The state of the drawing language.
+priv struct Pen {
+    stack: Vec<f32> = []
+    x: f32 = 0.0
+    y: f32 = 0.0
+    hints: u64 = 0
+    /// Whether the glyph's width, an extra first number, has been dealt with.
+    begun: bool = false
+    steps: u64 = 0
+    units: f32
+    done: bool = false
+}
+
+priv fn cff_outline(d: [u8], c: Cff, glyph: u32, units: f32, mut out: Outline) {
+    let local = if c.parts.count > 0 { local_routines(d, c.table, entry(d, c.parts, part_of(d, c.select, glyph))) } else { c.local }
+    let pen = Pen { units }
+    draw_code(d, entry(d, c.glyphs, glyph.to_u64()), c.shared, local, 0, mut pen, mut out)
+    end_curve(mut out)
+}
+
+priv fn Pen.at(p: Pen, k: u64) -> f32 { if k < p.stack.len() { p.stack[k] } else { 0.0 } }
+priv fn Pen.here(p: Pen) -> math.Vec2 { math.Vec2.new(p.x / p.units, p.y / p.units) }
+
+priv fn Pen.move_by(mut p: Pen, x: f32, y: f32, mut out: Outline) {
+    end_curve(mut out)
+    p.x += x
+    p.y += y
+}
+
+priv fn Pen.line(mut p: Pen, x: f32, y: f32, mut out: Outline) {
+    let a = p.here()
+    p.x += x
+    p.y += y
+    if a != p.here() { out.strokes.push(.Line { a, b: p.here() }) }
+}
+
+priv fn Pen.curve(mut p: Pen, v: [f32; 6], mut out: Outline) {
+    let a = p.here()
+    p.x += v[0]
+    p.y += v[1]
+    let h = p.here()
+    p.x += v[2]
+    p.y += v[3]
+    let k = p.here()
+    p.x += v[4]
+    p.y += v[5]
+    out.strokes.push(.Cubic { a, h, k, b: p.here() })
+}
+
+/// Drops the width in front of the first operator when there is one number more than it takes.
+priv fn Pen.begin(mut p: Pen, extra: bool) {
+    if !p.begun && extra && p.stack.len() > 0 { let _ = p.stack.remove(0) ?? 0.0 }
+    p.begun = true
+}
+
+priv fn draw_code(d: [u8], span: (u64, u64), shared: CffIndex, local: CffIndex, depth: u32, mut p: Pen, mut out: Outline) {
+    if depth > 10 { return }
+    let at = span.0
+    while at < span.1 && !p.done {
+        p.steps += 1
+        if p.steps > 100000 || out.strokes.len() > MOST_STROKES {
+            p.done = true
+            return
+        }
+        let c = byte_at(d, at)
+        at += 1
+        if c >= 32 || c == 28 {
+            let v: f32 = 0.0
+            if c == 28 {
+                v = i16_at(d, at).to_f32()
+                at += 2
+            } else if c <= 246 {
+                v = c.to_f32() - 139.0
+            } else if c <= 250 {
+                v = (c - 247).to_f32() * 256.0 + byte_at(d, at).to_f32() + 108.0
+                at += 1
+            } else if c <= 254 {
+                v = -(c - 251).to_f32() * 256.0 - byte_at(d, at).to_f32() - 108.0
+                at += 1
+            } else {
+                v = i16_at(d, at).to_f32() + u16_at(d, at + 2).to_f32() / 65536.0
+                at += 4
+            }
+            if p.stack.len() < 200 { p.stack.push(v) }
+            continue
+        }
+        let n = p.stack.len()
+        if c == 1 || c == 3 || c == 18 || c == 23 {
+            p.begin(n % 2 == 1)
+            p.hints += p.stack.len() / 2
+        } else if c == 19 || c == 20 {
+            p.begin(n % 2 == 1)
+            p.hints += p.stack.len() / 2
+            at += (p.hints + 7) / 8
+        } else if c == 21 {
+            p.begin(n > 2)
+            p.move_by(p.at(0), p.at(1), mut out)
+        } else if c == 22 {
+            p.begin(n > 1)
+            p.move_by(p.at(0), 0.0, mut out)
+        } else if c == 4 {
+            p.begin(n > 1)
+            p.move_by(0.0, p.at(0), mut out)
+        } else if c == 5 {
+            for i in 0..n / 2 { p.line(p.at(i * 2), p.at(i * 2 + 1), mut out) }
+        } else if c == 6 || c == 7 {
+            for i in 0..n { if (i % 2 == 0) == (c == 6) { p.line(p.at(i), 0.0, mut out) } else { p.line(0.0, p.at(i), mut out) } }
+        } else if c == 8 || c == 24 {
+            for i in 0..n / 6 { p.curve(six(p, i * 6), mut out) }
+            if c == 24 { p.line(p.at(n / 6 * 6), p.at(n / 6 * 6 + 1), mut out) }
+        } else if c == 25 {
+            let lines = if n >= 6 { (n - 6) / 2 } else { 0 }
+            for i in 0..lines { p.line(p.at(i * 2), p.at(i * 2 + 1), mut out) }
+            p.curve(six(p, lines * 2), mut out)
+        } else if c == 26 || c == 27 {
+            let i: u64 = n % 4
+            let extra = if i > 0 { p.at(0) } else { 0.0 }
+            i = std.num.min(i, 1)
+            while i + 4 <= n {
+                let v = [p.at(i), p.at(i + 1), p.at(i + 2), p.at(i + 3)]
+                p.curve(if c == 26 { [extra, v[0], v[1], v[2], 0.0, v[3]] } else { [v[0], extra, v[1], v[2], v[3], 0.0] }, mut out)
+                extra = 0.0
+                i += 4
+            }
+        } else if c == 30 || c == 31 {
+            let flat = c == 31
+            let i: u64 = 0
+            while i + 4 <= n {
+                let v = [p.at(i), p.at(i + 1), p.at(i + 2), p.at(i + 3)]
+                let tail = if n - i == 5 { p.at(i + 4) } else { 0.0 }
+                p.curve(if flat { [v[0], 0.0, v[1], v[2], tail, v[3]] } else { [0.0, v[0], v[1], v[2], v[3], tail] }, mut out)
+                flat = !flat
+                i += 4
+            }
+        } else if c == 10 || c == 29 {
+            let list = if c == 10 { local } else { shared }
+            let bias: f32 = if list.count < 1240 { 107.0 } else if list.count < 33900 { 1131.0 } else { 32768.0 }
+            let k = (p.stack.pop() ?? -100000.0) + bias
+            if k >= 0.0 { draw_code(d, entry(d, list, k.to_u64()), shared, local, depth + 1, mut p, mut out) }
+            continue
+        } else if c == 11 {
+            return
+        } else if c == 14 {
+            p.done = true
+            return
+        } else if c == 12 {
+            let op = byte_at(d, at)
+            at += 1
+            if op == 35 {
+                p.curve(six(p, 0), mut out)
+                p.curve(six(p, 6), mut out)
+            } else if op == 34 {
+                p.curve([p.at(0), 0.0, p.at(1), p.at(2), p.at(3), 0.0], mut out)
+                p.curve([p.at(4), 0.0, p.at(5), -p.at(2), p.at(6), 0.0], mut out)
+            } else if op == 36 {
+                p.curve([p.at(0), p.at(1), p.at(2), p.at(3), p.at(4), 0.0], mut out)
+                p.curve([p.at(5), 0.0, p.at(6), p.at(7), p.at(8), -(p.at(1) + p.at(3) + p.at(7))], mut out)
+            } else if op == 37 {
+                let x = p.at(0) + p.at(2) + p.at(4) + p.at(6) + p.at(8)
+                let y = p.at(1) + p.at(3) + p.at(5) + p.at(7) + p.at(9)
+                let wide = x.abs() > y.abs()
+                p.curve(six(p, 0), mut out)
+                p.curve([p.at(6), p.at(7), p.at(8), p.at(9), if wide { p.at(10) } else { -x }, if wide { -y } else { p.at(10) }], mut out)
+            }
+        }
+        p.stack.clear()
+    }
+}
+
+priv fn six(p: Pen, k: u64) -> [f32; 6] { [p.at(k), p.at(k + 1), p.at(k + 2), p.at(k + 3), p.at(k + 4), p.at(k + 5)] }

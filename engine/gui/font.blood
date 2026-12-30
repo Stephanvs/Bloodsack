@@ -1,0 +1,350 @@
+/// Reads TrueType and OpenType fonts: which glyph shows a character, how wide it is, kerning, where
+/// marks sit, and outlines. Written from the OpenType specification 1.9.
+///
+/// A font file may come from anywhere, so no read trusts it. A number that points outside the file
+/// reads as 0, and every loop has a limit that the size of the file sets.
+namespace gui
+
+/// Why a file is not a font the engine can use.
+@derive(Copy, Eq, Show)
+pub enum FontError {
+    /// It does not start like a TrueType or OpenType file. A `.woff2` file has to be unpacked first.
+    NotAFont
+    /// It lacks a table that every font needs, such as `cmap` or `glyf`.
+    Incomplete
+}
+
+/// What is wrong with the file, and what to do.
+pub fn FontError.why(e: FontError) -> str {
+    match e {
+        .NotAFont => "This is no TrueType or OpenType file. Use a .ttf or an .otf. A .woff2 has to be unpacked first."
+        .Incomplete => "This font file is cut off, or it lacks the tables for characters, widths or outlines. Download it again, or export it with outlines."
+    }
+}
+
+@derive(Copy)
+priv struct Table { at: u64 = 0, len: u64 = 0 }
+
+/// A run of characters whose glyphs follow each other.
+@derive(Copy)
+priv struct CmapRange { first: u32, last: u32, glyph: u32 }
+
+/// A font, ready to use.
+pub struct Font {
+    /// Its file.
+    priv data: Vec<u8>
+    /// Font units in one em, which is the font's size.
+    pub units: f32
+    /// How far letters reach above and below the line, in ems. Both are positive.
+    pub ascent: f32
+    pub descent: f32
+    /// Glyphs in the font.
+    pub count: u32
+    priv ranges: Vec<CmapRange>
+    /// The glyphs of the first characters, so the common ones need no search.
+    priv common: Vec<u16>
+    priv advances: Vec<u16>
+    /// The width of the widest digit, in ems.
+    priv digit: f32
+    priv loca: Table
+    priv long_loca: bool
+    priv glyf: Table
+    priv kern: Vec<u64>
+    priv marks: Vec<u64>
+    /// Pairs from an old `kern` table, sorted.
+    priv pairs: Table
+    priv cff: Option<Cff>
+}
+
+priv const COMMON: u32 = 1280
+
+priv fn byte_at(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+priv fn u16_at(d: [u8], at: u64) -> u32 { if at + 1 < d.len() { d[at].to_u32() * 256 + d[at + 1].to_u32() } else { 0 } }
+priv fn i16_at(d: [u8], at: u64) -> i32 {
+    let v = u16_at(d, at).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+priv fn u32_at(d: [u8], at: u64) -> u32 { u16_at(d, at) * 65536 + u16_at(d, at + 2) }
+
+priv fn find_table(d: [u8], tag: str) -> Table {
+    let count = u16_at(d, 4).to_u64()
+    for i in 0..count {
+        let row = 12 + i * 16
+        if row + 16 > d.len() { break }
+        if d[row] == tag.byte(0) && d[row + 1] == tag.byte(1) && d[row + 2] == tag.byte(2) && d[row + 3] == tag.byte(3) {
+            let at = u32_at(d, row + 8).to_u64()
+            if at >= d.len() { return Table {} }
+            return Table { at, len: std.num.min(u32_at(d, row + 12).to_u64(), d.len() - at) }
+        }
+    }
+    Table {}
+}
+
+/// Reads a `.ttf` or `.otf` file.
+pub fn Font.read(data: [u8]) -> Font fails { FontError } {
+    let d = data
+    let kind = u32_at(d, 0)
+    if kind != 0x00010000 && kind != 0x4F54544F && kind != 0x74727565 { fail FontError.NotAFont }
+    let head = find_table(d, "head")
+    let hhea = find_table(d, "hhea")
+    let hmtx = find_table(d, "hmtx")
+    let maxp = find_table(d, "maxp")
+    let cmap = find_table(d, "cmap")
+    if head.len < 54 || hhea.len < 36 || hmtx.len == 0 || maxp.len < 6 || cmap.len < 4 { fail FontError.Incomplete }
+    let glyf = find_table(d, "glyf")
+    let loca = find_table(d, "loca")
+    let outlines = find_table(d, "CFF ")
+    let cff: Option<Cff> = if outlines.len > 0 { read_cff(d, outlines) } else { .None }
+    if cff is .None && (glyf.len == 0 || loca.len == 0) { fail FontError.Incomplete }
+    let units = std.num.max(u16_at(d, head.at + 18), 16).to_f32()
+    let count = u16_at(d, maxp.at + 4)
+    let ranges = read_cmap(d, cmap, count)
+    let common: Vec<u16> = Vec.filled(COMMON.to_u64(), 0)
+    for r in ranges {
+        if r.first >= COMMON { break }
+        for c in r.first..=std.num.min(r.last, COMMON - 1) { common[c.to_u64()] = (r.glyph + c - r.first).to_u16() }
+    }
+    let long = std.num.max(u16_at(d, hhea.at + 34), 1)
+    let advances: Vec<u16> = []
+    for g in 0..count {
+        let row = std.num.min(g, long - 1).to_u64() * 4
+        advances.push(if row + 2 <= hmtx.len { u16_at(d, hmtx.at + row).to_u16() } else { 0 })
+    }
+    let f = Font {
+        data: d.to_vec(), units, count, ranges, common, advances, loca, long_loca: u16_at(d, head.at + 50) == 1, glyf
+        ascent: std.num.clamp(i16_at(d, hhea.at + 4).to_f32() / units, 0.0, 4.0)
+        descent: std.num.clamp(-i16_at(d, hhea.at + 6).to_f32() / units, 0.0, 4.0)
+        kern: [], marks: [], pairs: Table {}, cff, digit: 0.0
+    }
+    for k in 0u32..10 { f.digit = std.num.max(f.digit, f.advance(f.glyph('0' + k))) }
+    read_lookups(mut f)
+    f
+}
+
+/// Reads the character map: format 12 when there is one, else format 4.
+priv fn read_cmap(d: [u8], t: Table, count: u32) -> Vec<CmapRange> {
+    let out: Vec<CmapRange> = []
+    let best: u64 = 0
+    let rank: u32 = 0
+    for i in 0..std.num.min(u16_at(d, t.at + 2).to_u64(), 64) {
+        let row = t.at + 4 + i * 8
+        let platform = u16_at(d, row)
+        let coding = u16_at(d, row + 2)
+        let at = t.at + u32_at(d, row + 4).to_u64()
+        let format = u16_at(d, at)
+        let unicode = platform == 0 || (platform == 3 && (coding == 1 || coding == 10))
+        let value: u32 = if !unicode { 0 } else if format == 12 { 2 } else if format == 4 { 1 } else { 0 }
+        if value > rank {
+            rank = value
+            best = at
+        }
+    }
+    if rank == 2 {
+        let groups = std.num.min(u32_at(d, best + 12).to_u64(), d.len() / 12)
+        for g in 0..groups {
+            let row = best + 16 + g * 12
+            let first = u32_at(d, row)
+            let last = u32_at(d, row + 4)
+            let glyph = u32_at(d, row + 8)
+            if last < first || last > 0x10FFFF || glyph >= count { continue }
+            out.push(CmapRange { first, last: std.num.min(last, first + (count - 1 - glyph)), glyph })
+        }
+    }
+    if rank == 1 {
+        let segments = u16_at(d, best + 6).to_u64() / 2
+        for s in 0..segments {
+            let last = u16_at(d, best + 14 + s * 2)
+            let first = u16_at(d, best + 16 + segments * 2 + s * 2)
+            let delta = u16_at(d, best + 16 + segments * 4 + s * 2)
+            let slot = best + 16 + segments * 6 + s * 2
+            let offset = u16_at(d, slot).to_u64()
+            if last < first || first == 0xFFFF { continue }
+            for c in first..=last {
+                let g = if offset == 0 { (c + delta) % 65536 } else {
+                    let raw = u16_at(d, slot + offset + (c - first).to_u64() * 2)
+                    if raw == 0 { 0 } else { (raw + delta) % 65536 }
+                }
+                if g == 0 || g >= count { continue }
+                let n = out.len()
+                if n > 0 && out[n - 1].last + 1 == c && out[n - 1].glyph + (c - out[n - 1].first) == g { out[n - 1].last = c } else {
+                    out.push(CmapRange { first: c, last: c, glyph: g })
+                }
+            }
+        }
+    }
+    out.sort_by { (a: CmapRange, b: CmapRange) -> Ordering => a.first.cmp(b.first) }
+    out
+}
+
+/// The glyph that shows `cp`, or 0 when the font has none.
+pub fn Font.glyph(f: Font, cp: u32) -> u32 {
+    if cp < COMMON { return f.common[cp.to_u64()].to_u32() }
+    let lo: u64 = 0
+    let hi = f.ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = f.ranges[mid]
+        if cp < r.first { hi = mid } else if cp > r.last { lo = mid + 1 } else { return r.glyph + (cp - r.first) }
+    }
+    0
+}
+
+/// How far the pen moves after a glyph, in ems.
+pub fn Font.advance(f: Font, glyph: u32) -> f32 {
+    if glyph < f.advances.len().to_u32() { f.advances[glyph.to_u64()].to_f32() / f.units } else { 0.0 }
+}
+
+/// Finds the kerning and the mark lookups in `GPOS`, or the pairs of an old `kern` table.
+priv fn read_lookups(mut f: Font) {
+    let kern: Vec<u64> = []
+    let marks: Vec<u64> = []
+    let d: [u8] = f.data
+    let gpos = find_table(d, "GPOS")
+    if gpos.len >= 10 {
+        let features = gpos.at + u16_at(d, gpos.at + 6).to_u64()
+        let lookups = gpos.at + u16_at(d, gpos.at + 8).to_u64()
+        let lookup_count = u16_at(d, lookups).to_u64()
+        let wanted: Vec<(u64, bool)> = []
+        for i in 0..std.num.min(u16_at(d, features).to_u64(), 512) {
+            let row = features + 2 + i * 6
+            let tag = u32_at(d, row)
+            let is_kern = tag == 0x6B65726E
+            if !is_kern && tag != 0x6D61726B { continue }
+            let feature = features + u16_at(d, row + 4).to_u64()
+            for k in 0..std.num.min(u16_at(d, feature + 2).to_u64(), 128) {
+                let index = u16_at(d, feature + 4 + k * 2).to_u64()
+                if index < lookup_count && !wanted.contains((index, is_kern)) { wanted.push((index, is_kern)) }
+            }
+        }
+        wanted.sort_by { (a: (u64, bool), b: (u64, bool)) -> Ordering => a.0.cmp(b.0) }
+        for (index, is_kern) in wanted {
+            let lookup = lookups + u16_at(d, lookups + 2 + index * 2).to_u64()
+            let kind = u16_at(d, lookup)
+            for s in 0..std.num.min(u16_at(d, lookup + 4).to_u64(), 256) {
+                let sub = lookup + u16_at(d, lookup + 6 + s * 2).to_u64()
+                let real = kind
+                if kind == 9 {
+                    real = u16_at(d, sub + 2)
+                    sub += u32_at(d, sub + 4).to_u64()
+                }
+                if is_kern && real == 2 { kern.push(sub) }
+                if !is_kern && real == 4 { marks.push(sub) }
+            }
+        }
+    }
+    let old = find_table(d, "kern")
+    if kern.is_empty() && old.len > 18 && u16_at(d, old.at) == 0 && u16_at(d, old.at + 8) >> 8 == 0 {
+        f.pairs = Table { at: old.at + 18, len: std.num.min(u16_at(d, old.at + 10).to_u64(), (old.len - 18) / 6) }
+    }
+    f.kern = kern
+    f.marks = marks
+}
+
+/// The place of `glyph` in a coverage table.
+priv fn coverage(d: [u8], at: u64, glyph: u32) -> Option<u64> {
+    let format = u16_at(d, at)
+    let step: u64 = if format == 1 { 2 } else { 6 }
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 4 + mid * step
+        let first = u16_at(d, row)
+        let last = if format == 1 { first } else { u16_at(d, row + 2) }
+        if glyph < first { hi = mid } else if glyph > last { lo = mid + 1 } else {
+            return if format == 1 { .Some(mid) } else { .Some((u16_at(d, row + 4) + glyph - first).to_u64()) }
+        }
+    }
+    .None
+}
+
+priv fn glyph_class(d: [u8], at: u64, glyph: u32) -> u64 {
+    if u16_at(d, at) == 1 {
+        let first = u16_at(d, at + 2)
+        if glyph < first || glyph - first >= u16_at(d, at + 4) { return 0 }
+        return u16_at(d, at + 6 + (glyph - first).to_u64() * 2).to_u64()
+    }
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = at + 4 + mid * 6
+        if glyph < u16_at(d, row) { hi = mid } else if glyph > u16_at(d, row + 2) { lo = mid + 1 } else { return u16_at(d, row + 4).to_u64() }
+    }
+    0
+}
+
+/// How many bytes a value record has, and where its change of the advance is in it.
+priv fn value_shape(format: u32) -> (u64, Option<u64>) {
+    let size: u64 = 0
+    let advance: Option<u64> = .None
+    for bit in 0u32..8 {
+        if (format >> bit) & 1 == 0 { continue }
+        if bit == 2 { advance = .Some(size) }
+        size += 2
+    }
+    (size, advance)
+}
+
+/// How much closer the pen moves between two glyphs, in ems. Negative is closer.
+pub fn Font.kerning(f: Font, left: u32, right: u32) -> f32 {
+    let d: [u8] = f.data
+    for at in f.kern {
+        let .Some(row) = coverage(d, at + u16_at(d, at + 2).to_u64(), left) else { continue }
+        let (one, place) = value_shape(u16_at(d, at + 4))
+        let (two, _) = value_shape(u16_at(d, at + 6))
+        if u16_at(d, at) == 1 {
+            let set = at + u16_at(d, at + 10 + row * 2).to_u64()
+            let size = 2 + one + two
+            let lo: u64 = 0
+            let hi = u16_at(d, set).to_u64()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let pair = set + 2 + mid * size
+                let second = u16_at(d, pair)
+                if right < second { hi = mid } else if right > second { lo = mid + 1 } else {
+                    return if place is .Some(p) { i16_at(d, pair + 2 + p).to_f32() / f.units } else { 0.0 }
+                }
+            }
+        } else {
+            let a = glyph_class(d, at + u16_at(d, at + 8).to_u64(), left)
+            let b = glyph_class(d, at + u16_at(d, at + 10).to_u64(), right)
+            let columns = u16_at(d, at + 14).to_u64()
+            if a >= u16_at(d, at + 12).to_u64() || b >= columns { continue }
+            return if place is .Some(p) { i16_at(d, at + 16 + (a * columns + b) * (one + two) + p).to_f32() / f.units } else { 0.0 }
+        }
+    }
+    let lo: u64 = 0
+    let hi = f.pairs.len
+    let key = left * 65536 + right
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = f.pairs.at + mid * 6
+        let here = u32_at(d, row)
+        if key < here { hi = mid } else if key > here { lo = mid + 1 } else { return i16_at(d, row + 4).to_f32() / f.units }
+    }
+    0.0
+}
+
+/// How far `mark` moves from the start of `base` to sit where the font wants it, in ems with `+Y` up.
+/// `.None` when the font does not say.
+pub fn Font.mark_offset(f: Font, base: u32, mark: u32) -> Option<math.Vec2> {
+    let d: [u8] = f.data
+    for at in f.marks {
+        let .Some(m) = coverage(d, at + u16_at(d, at + 2).to_u64(), mark) else { continue }
+        let .Some(b) = coverage(d, at + u16_at(d, at + 4).to_u64(), base) else { continue }
+        let classes = u16_at(d, at + 6).to_u64()
+        let mark_array = at + u16_at(d, at + 8).to_u64()
+        let base_array = at + u16_at(d, at + 10).to_u64()
+        let class = u16_at(d, mark_array + 2 + m * 4).to_u64()
+        if class >= classes { continue }
+        let offset = u16_at(d, base_array + 2 + (b * classes + class) * 2).to_u64()
+        if offset == 0 { continue }
+        let from = mark_array + u16_at(d, mark_array + 4 + m * 4).to_u64()
+        let to = base_array + offset
+        let x = i16_at(d, to + 2) - i16_at(d, from + 2)
+        let y = i16_at(d, to + 4) - i16_at(d, from + 4)
+        return .Some(math.Vec2.new(x.to_f32() / f.units, y.to_f32() / f.units))
+    }
+    .None
+}

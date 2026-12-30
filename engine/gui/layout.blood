@@ -1,0 +1,675 @@
+/// Turns a tree of boxes into rectangles. It knows nothing about widgets or text, so a tool can use
+/// it alone.
+///
+/// The rules are those of CSS flexbox (W3C, "CSS Flexible Box Layout Module Level 1", section 9) for
+/// rows and columns, and a small part of CSS grid. Widths are settled before heights, because text
+/// needs its width to know its height.
+///
+/// In whole pixel mode every width and height is a whole number that does not depend on where the
+/// parent is. So nothing trembles while a panel slides, and neighbours share their edges.
+namespace gui
+
+/// How a box arranges its children.
+@derive(Copy, Eq, Show)
+pub enum Flow { Row, Column, Stack, Grid }
+
+/// What the layout has to know about one box. All lengths are in pixels.
+@derive(Copy)
+pub struct Spec {
+    pub flow: Flow = Flow.Column
+    pub w: Size = Size.Auto
+    pub h: Size = Size.Auto
+    pub min_w: f32 = 0.0
+    pub max_w: f32 = std.f32.INFINITY
+    pub min_h: f32 = 0.0
+    pub max_h: f32 = std.f32.INFINITY
+    pub pad: Edges = Edges {}
+    /// Between neighbours, and between the columns of a grid.
+    pub gap: f32 = 0.0
+    /// Between the lines of a row that wraps, and between the rows of a grid.
+    pub line_gap: f32 = 0.0
+    pub align: Align = Align.Stretch
+    pub justify: Justify = Justify.Start
+    /// Overrides the parent's `align` for this box.
+    pub own_align: Option<Align> = .None
+    /// In a row: starts a new line when the next child does not fit.
+    pub wrap: bool = false
+    /// Width divided by height, or 0 for none. The height follows the width, unless the height is `.Px`.
+    pub aspect: f32 = 0.0
+    /// Where a child of a stack sits.
+    pub at: sack.Anchor = sack.Anchor.Center
+    /// The content may be larger than the box, which then needs no room for it.
+    pub scroll_x: bool = false
+    pub scroll_y: bool = false
+    /// In a grid: how many columns the box covers.
+    pub span: u32 = 1
+    /// In a stack: the place in pixels where the middle of the box's lower edge goes, in place of `at`.
+    pub pin: Option<math.Vec2> = .None
+    /// A child of the root that ignores the root's padding, such as a background behind a safe area.
+    pub bleed: bool = false
+    /// A number the measurer knows for a box whose content is text or a picture, or -1.
+    pub leaf: i32 = -1
+}
+
+const NONE: u32 = 4294967295
+
+/// One box in the tree, and where it ended up.
+@derive(Copy)
+pub struct Node {
+    pub spec: Spec
+    /// The place in pixels from the parent's corner, before scrolling.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// How far the content reaches, for scrolling. At least as large as the inside of the box.
+    pub content_w: f32 = 0.0
+    pub content_h: f32 = 0.0
+    priv parent: u32 = NONE
+    priv first: u32 = NONE
+    priv last: u32 = NONE
+    priv next: u32 = NONE
+    priv count: u32 = 0
+    /// The least and the most width the content asks for.
+    priv need_w: f32 = 0.0
+    priv want_w: f32 = 0.0
+    priv need_h: f32 = 0.0
+    priv want_h: f32 = 0.0
+    /// What the content wants before the box's own limits. Sharing out room starts from it.
+    priv full_w: f32 = 0.0
+    priv full_h: f32 = 0.0
+    /// The columns of a grid: where its sizes start, and how many.
+    priv tracks: u32 = 0
+    priv track_count: u32 = 0
+    priv at_least: f32 = 0.0
+    /// Where the measured columns of a grid are in `Tree.asked`, or `NONE`.
+    priv asked: u32 = NONE
+    /// The line of a wrapping row, or the row and the column of a grid.
+    priv line: u32 = 0
+    priv column: u32 = 0
+}
+
+/// How many boxes are directly inside.
+pub fn Node.count_children(n: Node) -> u32 { n.count }
+
+/// Answers how large the content of a leaf is.
+pub trait Measure {
+    /// The least width without cutting a word, and the width of everything on one line.
+    fn widths(mut m: Self, leaf: i32) -> (f32, f32)
+    /// The height when the content is `w` wide.
+    fn height(mut m: Self, leaf: i32, w: f32) -> f32
+}
+
+/// One child while room is shared out.
+@derive(Copy)
+priv struct Part {
+    node: u32
+    base: f32
+    least: f32
+    most: f32
+    grow: f32
+    /// How much of the lack it takes: its size without its padding, or 0 when it never shrinks.
+    shrink: f32
+    size: f32
+    fixed: bool
+}
+
+/// A tree of boxes. Add a box, then its children, then `close` it. Then `solve` places them all.
+/// It keeps its memory from one use to the next.
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    /// Whether every length becomes a whole number of pixels.
+    pub whole: bool = true
+    priv open: Vec<u32> = []
+    priv sizes: Vec<Size> = []
+    priv parts: Vec<Part> = []
+    priv tracks: Vec<f32> = []
+    priv needs: Vec<f32> = []
+    priv wants: Vec<f32> = []
+    /// What the columns of every grid need and want, from the first pass over the widths to the second.
+    priv asked: Vec<f32> = []
+}
+
+/// An empty tree. `whole` rounds every length to whole pixels, which is what a screen wants.
+pub fn Tree.new(whole: bool = true) -> Tree { Tree { whole } }
+
+/// Empties the tree and keeps its memory.
+pub fn Tree.clear(mut t: Tree) {
+    t.nodes.clear()
+    t.open.clear()
+    t.sizes.clear()
+}
+
+/// Adds a box inside the open one and opens it. Returns its number.
+pub fn Tree.open(mut t: Tree, spec: Spec) -> u32 {
+    let parent: Option<u32> = if t.open.len() > 0 { .Some(t.open[t.open.len() - 1]) } else { .None }
+    t.open_in(parent, spec)
+}
+
+/// Adds a box to any box that is there, and opens it. A dialog goes into the root this way, from
+/// wherever it is written.
+pub fn Tree.open_in(mut t: Tree, parent: Option<u32>, spec: Spec) -> u32 {
+    let at = t.nodes.len().to_u32()
+    let n = Node { spec }
+    // A box is never smaller than its own padding.
+    n.spec.min_w = std.num.max(spec.min_w, spec.pad.left + spec.pad.right)
+    n.spec.min_h = std.num.max(spec.min_h, spec.pad.top + spec.pad.bottom)
+    if parent is .Some(p) && p < at {
+        n.parent = p
+        let before = t.nodes[p.to_u64()].last
+        if before == NONE { t.nodes[p.to_u64()].first = at } else { t.nodes[before.to_u64()].next = at }
+        t.nodes[p.to_u64()].last = at
+        t.nodes[p.to_u64()].count += 1
+    }
+    t.nodes.push(n)
+    t.open.push(at)
+    at
+}
+
+/// Closes the box that was opened last. Without an open box it does nothing.
+pub fn Tree.close(mut t: Tree) { let _ = t.open.pop() ?? 0 }
+
+/// Adds a box without children.
+pub fn Tree.leaf(mut t: Tree, spec: Spec) -> u32 {
+    let at = t.open(spec)
+    t.close()
+    at
+}
+
+/// Sets the columns of a grid. `scale` turns units into pixels.
+pub fn Tree.columns(mut t: Tree, grid: u32, columns: Columns, scale: f32 = 1.0) {
+    let n = t.nodes[grid.to_u64()]
+    n.tracks = t.sizes.len().to_u32()
+    match columns {
+        .Count(k) => { for _ in 0..std.num.clamp(k, 1, 1000) { t.sizes.push(.Fill) } }
+        .AtLeast(w) => { n.at_least = std.num.max(w * scale, 1.0) }
+        .Sizes(all) => { for s in all { t.sizes.push(if s is .Px(p) { Size.Px(p * scale) } else { s }) } }
+    }
+    n.track_count = t.sizes.len().to_u32() - n.tracks
+    t.nodes[grid.to_u64()] = n
+}
+
+priv fn snap(t: Tree, x: f32) -> f32 { if t.whole { std.f32.floor(x + 0.5) } else { x } }
+priv fn Tree.up(t: Tree, x: f32) -> f32 { if t.whole { std.f32.ceil(x - 0.001) } else { x } }
+
+priv fn hold(x: f32, least: f32, most: f32) -> f32 { std.num.max(std.num.min(x, most), least) }
+
+/// The weight of a size that takes a share of the room, or 0.
+priv fn weight(s: Size) -> f32 {
+    match s {
+        .Fill => 1.0
+        .Share(n) => std.num.max(n, 0.0)
+        _ => 0.0
+    }
+}
+
+/// Places every box. The first box is the root and becomes `width` by `height`.
+pub fn Tree.solve<M: Measure>(mut t: Tree, width: f32, height: f32, mut m: M) {
+    if t.nodes.is_empty() { return }
+    t.asked.clear()
+    for i in 0..t.nodes.len() { t.ask_widths(t.nodes.len() - 1 - i, mut m) }
+    t.nodes[0].w = width
+    for i in 0..t.nodes.len() { if t.nodes[i].count > 0 { t.give_widths(i) } }
+    for i in 0..t.nodes.len() { t.ask_heights(t.nodes.len() - 1 - i, mut m) }
+    t.nodes[0].h = height
+    for i in 0..t.nodes.len() { if t.nodes[i].count > 0 { t.give_heights(i) } }
+}
+
+/// How wide a box wants to be, from its children, which are already known.
+priv fn Tree.ask_widths<M: Measure>(mut t: Tree, i: u64, mut m: M) {
+    let n = t.nodes[i]
+    let s = n.spec
+    let need: f32 = 0.0
+    let want: f32 = 0.0
+    if s.leaf >= 0 {
+        let (a, b) = m.widths(s.leaf)
+        need = t.up(a)
+        want = t.up(b)
+    }
+    if n.count > 0 {
+        let gaps = s.gap * (n.count - 1).to_f32()
+        match s.flow {
+            .Row => {
+                let c = n.first
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    want += k.want_w
+                    need = if s.wrap { std.num.max(need, k.need_w) } else { need + k.need_w }
+                    c = k.next
+                }
+                want += gaps
+                if !s.wrap { need += gaps }
+            }
+            .Column | .Stack => {
+                let c = n.first
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    want = std.num.max(want, k.want_w)
+                    need = std.num.max(need, k.need_w)
+                    c = k.next
+                }
+            }
+            .Grid => {
+                let (a, b) = ask_columns(mut t, n)
+                need = a
+                want = b
+            }
+        }
+    }
+    let pad = s.pad.left + s.pad.right
+    need = if s.scroll_x { pad } else { need + pad }
+    want = want + pad
+    if s.aspect > 0.0 && s.h is .Px(h) {
+        need = snap(t, hold(h, s.min_h, s.max_h) * s.aspect)
+        want = need
+    }
+    if s.w is .Px(w) {
+        need = w
+        want = w
+    }
+    let full = std.num.max(want, need)
+    t.nodes[i].full_w = full
+    t.nodes[i].need_w = hold(need, s.min_w, s.max_w)
+    t.nodes[i].want_w = hold(full, s.min_w, s.max_w)
+}
+
+/// The width a box gets when nobody stretches it.
+priv fn fit(n: Node, room: f32) -> f32 {
+    match n.spec.w {
+        .Px(w) => hold(w, n.spec.min_w, n.spec.max_w)
+        .Percent(p) => hold(room * p / 100.0, n.spec.min_w, n.spec.max_w)
+        _ => hold(std.num.min(std.num.max(n.need_w, room), n.want_w), n.spec.min_w, n.spec.max_w)
+    }
+}
+
+/// Whether a box fills the room across its parent's direction.
+priv fn stretches(s: Size, own: Align) -> bool {
+    match s {
+        .Fill | .Share(_) => true
+        .Auto => own == Align.Stretch
+        _ => false
+    }
+}
+
+/// How far a box moves into the spare room.
+priv fn shift(own: Align, spare: f32) -> f32 {
+    match own {
+        .Center => spare * 0.5
+        .End => spare
+        _ => 0.0
+    }
+}
+
+/// Where the first child starts and how much each gap grows, when `spare` is left over.
+priv fn spread(how: Justify, spare: f32, count: u32) -> (f32, f32) {
+    let n = count.to_f32()
+    match how {
+        .Start => (0.0, 0.0)
+        .Center => (spare * 0.5, 0.0)
+        .End => (spare, 0.0)
+        // Children that do not fit never start outside the box, except when asked to be centred.
+        .Between => if count < 2 || spare < 0.0 { (0.0, 0.0) } else { (0.0, spare / (n - 1.0)) }
+        .Around => if spare < 0.0 { (0.0, 0.0) } else { (spare / n * 0.5, spare / n) }
+        .Evenly => if spare < 0.0 { (0.0, 0.0) } else { (spare / (n + 1.0), spare / (n + 1.0)) }
+    }
+}
+
+/// The steps of a place in a stack: 0 for the start, 0.5 for the middle and 1 for the end.
+priv fn anchor_steps(a: sack.Anchor) -> (f32, f32) {
+    match a {
+        .TopLeft => (0.0, 0.0)
+        .Top => (0.5, 0.0)
+        .TopRight => (1.0, 0.0)
+        .Left => (0.0, 0.5)
+        .Center => (0.5, 0.5)
+        .Right => (1.0, 0.5)
+        .BottomLeft => (0.0, 1.0)
+        .Bottom => (0.5, 1.0)
+        .BottomRight => (1.0, 1.0)
+    }
+}
+
+/// The size a child gets when `left` pixels are shared out, before its limits.
+priv fn Part.goal(p: Part, growing: bool, left: f32, factors: f32, scaled: f32) -> f32 {
+    if growing { return p.base + left * (p.grow / factors) }
+    if scaled > 0.0 { p.base + left * (p.shrink / scaled) } else { p.base }
+}
+
+/// Shares `room` out among `t.parts[from..]`: the "resolve flexible lengths" steps of the CSS
+/// specification, section 9.7.
+priv fn share_out(mut t: Tree, from: u64, room: f32) {
+    let end = t.parts.len()
+    let total: f32 = 0.0
+    for k in from..end {
+        let p = t.parts[k]
+        p.size = hold(p.base, p.least, p.most)
+        total += p.size
+        t.parts[k] = p
+    }
+    let growing = total < room
+    let free = room
+    for k in from..end {
+        let p = t.parts[k]
+        let factor = if growing { p.grow } else { p.shrink }
+        p.fixed = factor == 0.0 || (growing && p.base > p.size) || (!growing && p.base < p.size)
+        free -= if p.fixed { p.size } else { p.base }
+        t.parts[k] = p
+    }
+    let first_free = free
+    // Every round settles at least one part. Numbers that are none could settle nothing, so the rounds
+    // are counted.
+    for _ in from..=end {
+        let left = room
+        let factors: f32 = 0.0
+        let scaled: f32 = 0.0
+        let open: u64 = 0
+        for k in from..end {
+            let p = t.parts[k]
+            left -= if p.fixed { p.size } else { p.base }
+            if !p.fixed {
+                open += 1
+                factors += p.grow
+                scaled += p.shrink
+            }
+        }
+        if open == 0 { break }
+        if growing && factors < 1.0 && (first_free * factors).abs() < left.abs() { left = first_free * factors }
+        // How much holding the children to their limits adds or takes in total decides which of them
+        // are settled in this round.
+        let over: f32 = 0.0
+        for k in from..end {
+            let p = t.parts[k]
+            if p.fixed { continue }
+            let goal = p.goal(growing, left, factors, scaled)
+            p.size = hold(goal, p.least, p.most)
+            over += p.size - goal
+            t.parts[k] = p
+        }
+        for k in from..end {
+            let p = t.parts[k]
+            if p.fixed { continue }
+            let goal = p.goal(growing, left, factors, scaled)
+            p.fixed = over == 0.0 || (over > 0.0 && p.size > goal) || (over < 0.0 && p.size < goal)
+            t.parts[k] = p
+        }
+    }
+}
+
+/// Gives the children of a box their widths and their places from left to right.
+priv fn Tree.give_widths(mut t: Tree, i: u64) {
+    let n = t.nodes[i]
+    let s = n.spec
+    let room = std.num.max(n.w - s.pad.left - s.pad.right, 0.0)
+    let reach: f32 = 0.0
+    match s.flow {
+        .Row => { reach = t.give_row(n, room) }
+        .Column => {
+            let c = n.first
+            while c != NONE {
+                let k = t.nodes[c.to_u64()]
+                let own = k.spec.own_align ?? s.align
+                let w = if stretches(k.spec.w, own) { hold(room, std.num.max(k.spec.min_w, if s.scroll_x { k.need_w } else { 0.0 }), k.spec.max_w) } else { fit(k, room) }
+                put_x(mut t, c, s.pad.left + shift(own, room - w), w)
+                reach = std.num.max(reach, t.nodes[c.to_u64()].x + t.nodes[c.to_u64()].w - s.pad.left)
+                c = k.next
+            }
+        }
+        .Stack => {
+            let c = n.first
+            while c != NONE {
+                let k = t.nodes[c.to_u64()]
+                let inside = if k.spec.bleed { n.w } else { room }
+                let w = if weight(k.spec.w) > 0.0 { hold(inside, k.spec.min_w, k.spec.max_w) } else { fit(k, inside) }
+                let (step, _) = anchor_steps(k.spec.at)
+                let x = if k.spec.pin is .Some(p) { p.x - w * 0.5 } else { (if k.spec.bleed { 0.0 } else { s.pad.left }) + (inside - w) * step }
+                put_x(mut t, c, x, w)
+                reach = std.num.max(reach, t.nodes[c.to_u64()].x + t.nodes[c.to_u64()].w - s.pad.left)
+                c = k.next
+            }
+        }
+        .Grid => { reach = give_columns(mut t, i, room) }
+    }
+    t.nodes[i].content_w = std.num.max(reach + s.pad.left + s.pad.right, n.w)
+}
+
+/// Stores a width and a place, with both edges on whole pixels.
+priv fn put_x(mut t: Tree, c: u32, x: f32, w: f32) {
+    let left = snap(t, x)
+    t.nodes[c.to_u64()].x = left
+    t.nodes[c.to_u64()].w = std.num.max(snap(t, x + w) - left, 0.0)
+}
+
+priv fn Tree.put_y(mut t: Tree, c: u32, y: f32, h: f32) {
+    let top = snap(t, y)
+    t.nodes[c.to_u64()].y = top
+    t.nodes[c.to_u64()].h = std.num.max(snap(t, y + h) - top, 0.0)
+}
+
+priv fn Tree.give_row(mut t: Tree, n: Node, room: f32) -> f32 {
+    let s = n.spec
+    t.parts.clear()
+    let reach: f32 = 0.0
+    let line: u32 = 0
+    let from: u64 = 0
+    let used: f32 = 0.0
+    let c = n.first
+    while c != NONE {
+        let k = t.nodes[c.to_u64()]
+        let base = match k.spec.w {
+            .Px(w) => w
+            .Percent(p) => room * p / 100.0
+            .Fill | .Share(_) => 0.0
+            _ => k.full_w
+        }
+        let flexible = !(k.spec.w is .Px(_) | .Percent(_))
+        let part = Part {
+            node: c, base, most: k.spec.max_w, size: 0.0, fixed: false
+            least: if flexible { std.num.max(k.spec.min_w, std.num.min(k.need_w, k.spec.max_w)) } else { k.spec.min_w }
+            grow: weight(k.spec.w), shrink: if flexible { std.num.max(base - k.spec.pad.left - k.spec.pad.right, 0.0) } else { 0.0 }
+        }
+        let size = hold(base, part.least, part.most)
+        if s.wrap && t.parts.len() > from && used + s.gap + size > room + 0.01 {
+            reach = std.num.max(reach, t.place_line(s, from, room))
+            from = t.parts.len()
+            used = 0.0
+            line += 1
+        }
+        used += size + if t.parts.len() > from { s.gap } else { 0.0 }
+        t.parts.push(part)
+        t.nodes[c.to_u64()].line = line
+        c = k.next
+    }
+    std.num.max(reach, t.place_line(s, from, room))
+}
+
+/// Settles one line of a row and returns how far it reaches.
+priv fn Tree.place_line(mut t: Tree, s: Spec, from: u64, room: f32) -> f32 {
+    let count = (t.parts.len() - from).to_u32()
+    if count == 0 { return 0.0 }
+    let gaps = s.gap * (count - 1).to_f32()
+    if s.scroll_x {
+        for k in from..t.parts.len() { t.parts[k].shrink = 0.0 }
+    }
+    share_out(mut t, from, room - gaps)
+    let used = gaps
+    for k in from..t.parts.len() { used += t.parts[k].size }
+    let (start, more) = spread(if s.scroll_x && used > room { Justify.Start } else { s.justify }, room - used, count)
+    let x = s.pad.left + start
+    for k in from..t.parts.len() {
+        let p = t.parts[k]
+        put_x(mut t, p.node, x, p.size)
+        x += p.size + s.gap + more
+    }
+    x - s.gap - more - s.pad.left
+}
+
+/// How tall a box wants to be. Its width and its children's heights are known.
+priv fn Tree.ask_heights<M: Measure>(mut t: Tree, i: u64, mut m: M) {
+    let n = t.nodes[i]
+    let s = n.spec
+    let pad = s.pad.top + s.pad.bottom
+    let want: f32 = 0.0
+    let need: f32 = 0.0
+    if s.leaf >= 0 {
+        want = t.up(m.height(s.leaf, std.num.max(n.w - s.pad.left - s.pad.right, 0.0)))
+        need = want
+    }
+    if n.count > 0 {
+        match s.flow {
+            .Column => {
+                let c = n.first
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    want += k.want_h
+                    need += k.need_h
+                    c = k.next
+                }
+                want += s.gap * (n.count - 1).to_f32()
+                need += s.gap * (n.count - 1).to_f32()
+            }
+            .Stack => {
+                let c = n.first
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    want = std.num.max(want, k.want_h)
+                    need = std.num.max(need, k.need_h)
+                    c = k.next
+                }
+            }
+            .Row | .Grid => {
+                // One line after the other, each as tall as its tallest child.
+                let line: u32 = 0
+                let tall: f32 = 0.0
+                let least: f32 = 0.0
+                let c = n.first
+                while c != NONE {
+                    let k = t.nodes[c.to_u64()]
+                    if k.line != line {
+                        want += tall + s.line_gap
+                        need += least + s.line_gap
+                        tall = 0.0
+                        least = 0.0
+                        line = k.line
+                    }
+                    tall = std.num.max(tall, k.want_h)
+                    least = std.num.max(least, k.need_h)
+                    c = k.next
+                }
+                want += tall
+                need += least
+            }
+        }
+    }
+    want += pad
+    need = if s.scroll_y { pad } else { need + pad }
+    if s.aspect > 0.0 && !(s.h is .Px(_)) {
+        want = snap(t, n.w / s.aspect)
+        need = want
+    }
+    if s.h is .Px(h) {
+        want = h
+        need = h
+    }
+    let full = std.num.max(want, need)
+    t.nodes[i].full_h = full
+    t.nodes[i].want_h = hold(full, s.min_h, s.max_h)
+    t.nodes[i].need_h = hold(need, s.min_h, s.max_h)
+}
+
+/// The height of a child across a row, in a line that is `line` tall in a box that has `room`.
+priv fn across(k: Node, own: Align, line: f32, room: f32) -> f32 {
+    if k.spec.aspect == 0.0 && stretches(k.spec.h, own) { return hold(line, k.spec.min_h, k.spec.max_h) }
+    match k.spec.h {
+        .Percent(p) => hold(room * p / 100.0, k.spec.min_h, k.spec.max_h)
+        // A scroll area is content with that it does not fit.
+        _ => if k.need_h < k.want_h { hold(line, k.need_h, k.want_h) } else { k.want_h }
+    }
+}
+
+/// Gives the children of a box their heights and their places from top to bottom.
+priv fn Tree.give_heights(mut t: Tree, i: u64) {
+    let n = t.nodes[i]
+    let s = n.spec
+    let room = std.num.max(n.h - s.pad.top - s.pad.bottom, 0.0)
+    let reach: f32 = 0.0
+    match s.flow {
+        .Column => { reach = t.give_column(n, room) }
+        .Stack => {
+            let c = n.first
+            while c != NONE {
+                let k = t.nodes[c.to_u64()]
+                let inside = if k.spec.bleed { n.h } else { room }
+                let h = if k.spec.aspect == 0.0 && weight(k.spec.h) > 0.0 {
+                    hold(inside, k.spec.min_h, k.spec.max_h)
+                } else { across(k, .Start, inside, inside) }
+                let (_, step) = anchor_steps(k.spec.at)
+                let y = if k.spec.pin is .Some(p) { p.y - h } else { (if k.spec.bleed { 0.0 } else { s.pad.top }) + (inside - h) * step }
+                t.put_y(c, y, h)
+                reach = std.num.max(reach, t.nodes[c.to_u64()].y + t.nodes[c.to_u64()].h - s.pad.top)
+                c = k.next
+            }
+        }
+        .Row | .Grid => {
+            let single = s.flow == Flow.Row && !s.wrap
+            let top = s.pad.top
+            let c = n.first
+            while c != NONE {
+                // The line that starts at `c`: first how tall it is, then where its children sit.
+                let line = t.nodes[c.to_u64()].line
+                let tall: f32 = 0.0
+                let k = c
+                while k != NONE && t.nodes[k.to_u64()].line == line {
+                    let kid = t.nodes[k.to_u64()]
+                    tall = std.num.max(tall, if kid.spec.h is .Percent(p) { hold(room * p / 100.0, kid.spec.min_h, kid.spec.max_h) } else { kid.want_h })
+                    k = t.nodes[k.to_u64()].next
+                }
+                if single { tall = room }
+                while c != NONE && t.nodes[c.to_u64()].line == line {
+                    let kid = t.nodes[c.to_u64()]
+                    let own = kid.spec.own_align ?? s.align
+                    let h = across(kid, own, tall, room)
+                    t.put_y(c, top + shift(own, tall - h), h)
+                    reach = std.num.max(reach, t.nodes[c.to_u64()].y + t.nodes[c.to_u64()].h - s.pad.top)
+                    c = kid.next
+                }
+                top += tall + s.line_gap
+            }
+        }
+    }
+    t.nodes[i].content_h = std.num.max(reach + s.pad.top + s.pad.bottom, n.h)
+}
+
+priv fn Tree.give_column(mut t: Tree, n: Node, room: f32) -> f32 {
+    let s = n.spec
+    t.parts.clear()
+    let c = n.first
+    while c != NONE {
+        let k = t.nodes[c.to_u64()]
+        let base = match k.spec.h {
+            .Px(h) => h
+            .Percent(p) => room * p / 100.0
+            .Fill | .Share(_) => 0.0
+            _ => k.full_h
+        }
+        let flexible = !(k.spec.h is .Px(_) | .Percent(_))
+        t.parts.push(Part {
+            node: c, base, most: k.spec.max_h, size: 0.0, fixed: false
+            least: if flexible { std.num.max(k.spec.min_h, std.num.min(k.need_h, k.spec.max_h)) } else { k.spec.min_h }
+            grow: if k.spec.aspect > 0.0 { 0.0 } else { weight(k.spec.h) }
+            shrink: if flexible && !s.scroll_y { std.num.max(base - k.spec.pad.top - k.spec.pad.bottom, 0.0) } else { 0.0 }
+        })
+        c = k.next
+    }
+    let gaps = s.gap * (n.count - 1).to_f32()
+    share_out(mut t, 0, room - gaps)
+    let used = gaps
+    for p in t.parts { used += p.size }
+    let (start, more) = spread(if s.scroll_y && used > room { Justify.Start } else { s.justify }, room - used, n.count)
+    let y = s.pad.top + start
+    for k in 0..t.parts.len() {
+        let p = t.parts[k]
+        t.put_y(p.node, y, p.size)
+        y += p.size + s.gap + more
+    }
+    y - s.gap - more - s.pad.top
+}

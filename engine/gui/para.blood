@@ -1,0 +1,541 @@
+/// Lays out text: letters with kerning and marks, lines, both writing directions, colours, and
+/// buttons inside a sentence.
+///
+/// Levels of writing direction come from Blood's `ui.tokens`, which follows UAX #9 without explicit
+/// embeddings. Letters that change their form with their neighbours, as in Arabic, are not joined.
+namespace gui
+
+/// A stretch of letters that moves as one: a letter with its marks, or a button.
+@derive(Copy)
+priv struct Cluster {
+    /// Its bytes in the plain text.
+    at: u32
+    end: u32
+    /// Its letters in `Para.inks`.
+    from: u32
+    to: u32
+    advance: f32
+    /// The part of `advance` that is kerning. From right to left it moves the letter itself.
+    kern: f32
+    level: u8
+    space: bool
+    /// Whether a line may end after it (1) or has to (2).
+    ends: u8
+    /// The button it shows, as an index into `Para.badges`, or -1.
+    badge: i32
+}
+
+/// One letter, in pixels from the pen on the line with `+Y` down.
+@derive(Copy)
+priv struct Ink { font: u32, glyph: u32, x: f32, y: f32, size: f32, tint: u32 }
+
+/// A line, as a range of clusters without the spaces at its end.
+@derive(Copy, Show)
+priv struct TextLine { from: u32, to: u32, next: u32, width: f32, dots: bool }
+
+/// A button drawn inside a text.
+@derive(Copy)
+priv struct ButtonMark { button: sack.Button, width: f32 }
+
+/// What makes two texts look different.
+@derive(Copy)
+priv struct Look {
+    face: Face = Face.Text
+    /// Pixels in one em.
+    size: f32 = 16.0
+    /// Every digit takes the same room, so a number does not tremble while it counts.
+    even: bool = false
+    /// Square brackets hold colours and buttons.
+    marked: bool = false
+    /// The most lines, or 0 for any number.
+    lines: u32 = 0
+    /// Which name of a button is shown.
+    pad: bool = false
+    rtl: bool = false
+}
+
+/// A text that has been measured. It is kept until it goes unused.
+priv struct Para {
+    plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    clusters: Vec<Cluster> = []
+    inks: Vec<Ink> = []
+    /// Colours in the text. Entry 0 stands for the colour of the style.
+    tints: Vec<sack.Color> = []
+    badges: Vec<ButtonMark> = []
+    lines: Vec<TextLine> = []
+    levels: Vec<u8> = []
+    look: Look = Look {}
+    rtl: bool = false
+    mixed: bool = false
+    /// The widest piece that cannot be broken, and everything on one line.
+    least: f32 = 0.0
+    most: f32 = 0.0
+    wrapped_at: f32 = -1.0
+    /// Whether the last line ends in dots.
+    cut: bool = false
+    used: u64 = 0
+    key: u64 = 0
+    /// Tags in square brackets that nobody knows, and the first character that no font has.
+    strange: Vec<str> = []
+    lost: u32 = 0
+}
+
+/// Room to work in, kept between texts.
+priv struct Desk {
+    ends: Vec<LineEnd> = []
+    units: Vec<Unit> = []
+    marks: Vec<Mark> = []
+    runs: Vec<ui.tokens.BidiRun> = []
+    places: Vec<f32> = []
+}
+
+/// From this byte on, the text has this colour, face and maybe a button.
+@derive(Copy)
+priv struct Mark { at: u32, tint: u32, face: Face, badge: i32 }
+
+/// How tall a line is, and how far its writing line is from its top, in ems.
+priv const LINE: f32 = 1.3
+priv const BASE: f32 = 1.0
+
+/// The number of lines of a text that never breaks and is never cut, because its box moves it.
+priv const ONE_LINE: u32 = 4294967295
+
+/// The character that stands for a button in the plain text. It is one for private use, and breaks
+/// lines like a letter.
+priv const BADGE_CHAR: u32 = 0xE000
+
+/// Names of colours a text can use, which a theme fills in.
+priv struct TagColors { names: Vec<str> = [], colors: Vec<sack.Color> = [] }
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+/// Reads `#ff8800`.
+priv fn hex_color(s: str) -> Option<sack.Color> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let v: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let .Some(a) = hex_digit(s.byte(1 + i * 2)) else { return .None }
+        let .Some(b) = hex_digit(s.byte(2 + i * 2)) else { return .None }
+        v[i] = (a * 16 + b).to_f32() / 255.0
+    }
+    .Some(sack.Color.rgb(v[0], v[1], v[2]))
+}
+
+/// Splits a text with square brackets into plain text and marks. A tag nobody knows stays in the text
+/// as it is written, and `strange` gets its name.
+priv fn read_marks(raw: str, look: Look, tags: TagColors, mut p: Para, mut marks: Vec<Mark>) {
+    marks.push(Mark { at: 0, tint: 0, face: look.face, badge: -1 })
+    if !look.marked || !raw.contains("[") {
+        p.plain.push_str(raw)
+        return
+    }
+    let stack: Vec<Mark> = []
+    let now = marks[0]
+    let i: u64 = 0
+    while i < raw.len() {
+        let open = raw.find_from("[", i) ?? raw.len()
+        p.plain.push_str(raw[i..open])
+        if open == raw.len() { break }
+        if open + 1 < raw.len() && raw.byte(open + 1) == '[' {
+            p.plain.push_byte('[')
+            i = open + 2
+            continue
+        }
+        let close = raw.find_from("]", open) ?? raw.len()
+        if close == raw.len() {
+            p.plain.push_str(raw[open..])
+            break
+        }
+        let tag: view str = raw[open + 1..close]
+        i = close + 1
+        let known = true
+        if tag == "/" {
+            now = stack.pop() ?? Mark { at: 0, tint: 0, face: look.face, badge: -1 }
+        } else if tag == "b" {
+            stack.push(now)
+            now.face = .Title
+        } else if tag_color(tags, tag) is .Some(c) {
+            stack.push(now)
+            now.tint = p.tints.len().to_u32()
+            p.tints.push(c)
+        } else if tag_button(tag, look.pad) is .Some(b) {
+            marks.push(Mark { at: p.plain.len().to_u32(), tint: now.tint, face: now.face, badge: p.badges.len().to_i32() })
+            p.badges.push(ButtonMark { button: b, width: 0.0 })
+            push_utf8(mut p.plain, BADGE_CHAR)
+        } else {
+            p.plain.push_str(raw[open..close + 1])
+            p.strange.push(tag.to_owned())
+            known = false
+        }
+        if known {
+            now.at = p.plain.len().to_u32()
+            marks.push(now)
+        }
+    }
+}
+
+priv fn tag_color(tags: TagColors, tag: str) -> Option<sack.Color> {
+    for i in 0..tags.names.len() { if tags.names[i] == tag { return .Some(tags.colors[i]) } }
+    hex_color(tag)
+}
+
+/// `[Space]` names a button. `[Space|PadWest]` names one for the keyboard and one for the pad.
+priv fn tag_button(tag: str, pad: bool) -> Option<sack.Button> {
+    let bar = tag.find("|") ?? tag.len()
+    if bar == tag.len() { return button_named(tag) }
+    let first = button_named(tag[0..bar])
+    let second = button_named(tag[bar + 1..])
+    if first.is_none() || second.is_none() { return .None }
+    if pad { second } else { first }
+}
+
+/// Measures `raw`. The old content of `p` is overwritten and its memory used again.
+priv fn shape(fonts: Fonts, raw: str, look: Look, tags: TagColors, mut p: Para, mut desk: Desk) {
+    p.plain.clear()
+    p.clusters.clear()
+    p.inks.clear()
+    p.tints.clear()
+    p.badges.clear()
+    p.lines.clear()
+    p.levels.clear()
+    p.strange.clear()
+    p.lost = 0
+    p.tints.push(sack.Color.WHITE)
+    p.look = look
+    p.wrapped_at = -1.0
+    p.cut = false
+    p.mixed = false
+    p.rtl = look.rtl
+    desk.marks.clear()
+    read_marks(raw, look, tags, mut p, mut desk.marks)
+    // Everything came from a `str` and was cut at characters, so this is UTF-8.
+    let text = std.text.from_utf8_slice(p.plain.view_of()) ?? ""
+    if is_one_word(p.plain.view_of()) {
+        if p.badges.is_empty() && !look.rtl { return shape_word(fonts, look, desk.marks, mut p) }
+    }
+    line_ends_with(text, mut desk.ends, mut desk.units)
+
+    let at: u64 = 0
+    let mark: u64 = 0
+    let end: u64 = 0
+    let before: (u32, u32, f32) = (NONE, 0, 0.0)
+    let strong = false
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        while mark + 1 < desk.marks.len() && desk.marks[mark + 1].at.to_u64() <= at { mark += 1 }
+        let style = desk.marks[mark]
+        let c = Cluster {
+            at: at.to_u32(), end: next.to_u32(), from: p.inks.len().to_u32(), to: 0, advance: 0.0, kern: 0.0
+            level: 0, space: false, ends: 0, badge: -1
+        }
+        let class = ui.tokens.BidiCluster.new()
+        let base: (u32, u32) = (NONE, 0)
+        for cp in text[at..next].chars() {
+            class.push(cp)
+            if cp == BADGE_CHAR && style.badge >= 0 {
+                c.badge = style.badge
+                c.advance = shape_badge(fonts, mut p, style, look)
+                continue
+            }
+            if cp == '\n' || cp == '\r' {
+                c.space = true
+                continue
+            }
+            if is_unseen(cp) { continue }
+            if cp == ' ' || cp == '\t' || cp == 0x3000 || cp == 0x2009 { c.space = true }
+            let (font, glyph) = if base.0 == NONE { find_glyph(fonts, style.face, if cp == '\t' { ' ' } else { cp }) } else { mark_glyph(fonts, base, style.face, cp) }
+            if glyph == 0 && p.lost == 0 { p.lost = std.text.scalar_at(text, at) }
+            let f = fonts.list[font.to_u64()]
+            if base.0 == NONE {
+                base = (font, glyph)
+                let wide = f.advance(glyph) * look.size
+                let x: f32 = 0.0
+                if look.even && cp >= '0' && cp <= '9' {
+                    let widest = f.digit * look.size
+                    x = (widest - wide) * 0.5
+                    wide = widest
+                }
+                c.advance = if cp == '\t' { wide * 4.0 } else { wide }
+                p.inks.push(Ink { font, glyph, x, y: 0.0, size: look.size, tint: style.tint })
+                if before.0 == font && !look.even {
+                    let kern = f.kerning(before.1, glyph) * before.2
+                    let n = p.clusters.len()
+                    p.clusters[n - 1].advance += kern
+                    p.clusters[n - 1].kern = kern
+                }
+            } else {
+                // A mark the font has no place for goes over the middle of the letter.
+                let m: Option<math.Vec2> = if font == base.0 { f.mark_offset(base.1, glyph) } else { .None }
+                let by = m ?? math.Vec2.new((c.advance / look.size - f.advance(glyph)) * 0.5, 0.0)
+                p.inks.push(Ink { font, glyph, x: by.x * look.size, y: -by.y * look.size, size: look.size, tint: style.tint })
+            }
+        }
+        before = (base.0, base.1, look.size)
+        c.to = p.inks.len().to_u32()
+        while end < desk.ends.len() && desk.ends[end].at.to_u64() < next { end += 1 }
+        if end < desk.ends.len() && desk.ends[end].at.to_u64() == next { c.ends = if desk.ends[end].must { 2 } else { 1 } }
+        let kind = if c.badge >= 0 { ui.tokens.bidi_pack_class(ui.tokens.BIDI_ON, false) } else { class.finish() }
+        let plain_kind = kind & 127
+        let rtl = plain_kind == ui.tokens.BIDI_R || plain_kind == ui.tokens.BIDI_AL
+        if rtl { p.mixed = true }
+        if !strong && (rtl || plain_kind == ui.tokens.BIDI_L) {
+            strong = true
+            p.rtl = rtl
+        }
+        p.levels.push(kind)
+        p.clusters.push(c)
+        at = next
+    }
+    if p.rtl { p.mixed = true }
+    if p.mixed {
+        ui.tokens.bidi_resolve_implicit_in_place(mut p.levels, p.rtl)
+        for i in 0..p.clusters.len() {
+            p.clusters[i].level = p.levels[i]
+            if p.levels[i] % 2 == 1 { turn_bracket(fonts, text, mut p, i) }
+        }
+    }
+    measure(mut p)
+}
+
+/// A bracket or an arrow that stands in a text from right to left is drawn as its counterpart, which
+/// is rule L4 of UAX #9.
+priv fn turn_bracket(fonts: Fonts, text: str, mut p: Para, i: u64) {
+    let c = p.clusters[i]
+    if c.to != c.from + 1 || c.badge >= 0 { return }
+    let cp = std.text.scalar_at(text, c.at.to_u64())
+    for (a, b) in [(0x28u32, 0x29u32), (0x5B, 0x5D), (0x7B, 0x7D), (0x3C, 0x3E), (0xAB, 0xBB), (0x2039, 0x203A), (0x2264, 0x2265), (0x2190, 0x2192)] {
+        if cp != a && cp != b { continue }
+        let (font, glyph) = find_glyph(fonts, p.look.face, if cp == a { b } else { a })
+        p.inks[c.from.to_u64()].font = font
+        p.inks[c.from.to_u64()].glyph = glyph
+    }
+}
+
+/// Whether a text is plain letters, digits, and marks that sit inside numbers. Such a text has no
+/// place to break, and one letter for each byte.
+priv fn is_one_word(bytes: [u8]) -> bool {
+    for b in bytes {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != ',' && b != '.' && b != ':' { return false }
+    }
+    bytes.len() > 0
+}
+
+/// The short way for one word, which most numbers and labels are.
+priv fn shape_word(fonts: Fonts, look: Look, marks: Vec<Mark>, mut p: Para) {
+    let count = p.plain.len()
+    let mark: u64 = 0
+    let before: (u32, u32) = (NONE, 0)
+    p.rtl = false
+    for i in 0..count {
+        while mark + 1 < marks.len() && marks[mark + 1].at.to_u64() <= i { mark += 1 }
+        let cp = p.plain.view_of()[i].to_u32()
+        let (font, glyph) = find_glyph(fonts, marks[mark].face, cp)
+        let f = fonts.list[font.to_u64()]
+        let wide = f.advance(glyph) * look.size
+        let x: f32 = 0.0
+        if look.even && cp >= '0' && cp <= '9' {
+            let widest = f.digit * look.size
+            x = (widest - wide) * 0.5
+            wide = widest
+        }
+        if before.0 == font && !look.even {
+            let kern = f.kerning(before.1, glyph) * look.size
+            p.clusters[i - 1].advance += kern
+            p.clusters[i - 1].kern = kern
+        }
+        before = (font, glyph)
+        p.inks.push(Ink { font, glyph, x, y: 0.0, size: look.size, tint: marks[mark].tint })
+        let at = i.to_u32()
+        p.clusters.push(Cluster { at, end: at + 1, from: at, to: at + 1, advance: wide, kern: 0.0, level: 0, space: false, ends: if i + 1 == count { 2 } else { 0 }, badge: -1 })
+        p.levels.push(0)
+    }
+    measure(mut p)
+}
+
+/// Characters that change others and show nothing themselves.
+priv fn is_unseen(cp: u32) -> bool {
+    cp == 0xAD || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x2069)
+        || (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF || cp < 9
+}
+
+/// A mark comes from the font of its letter when that font has it.
+priv fn mark_glyph(fonts: Fonts, base: (u32, u32), face: Face, cp: u32) -> (u32, u32) {
+    let g = fonts.list[base.0.to_u64()].glyph(cp)
+    if g != 0 { (base.0, g) } else { find_glyph(fonts, face, cp) }
+}
+
+/// Finds the least and the most width.
+priv fn measure(mut p: Para) {
+    p.least = 0.0
+    p.most = 0.0
+    let word: f32 = 0.0
+    let line: f32 = 0.0
+    let spaces: f32 = 0.0
+    for c in p.clusters {
+        if c.space { spaces += c.advance } else {
+            word += c.advance
+            line += spaces + c.advance
+            spaces = 0.0
+        }
+        if c.space || c.ends > 0 {
+            p.least = std.num.max(p.least, word)
+            word = 0.0
+        }
+        if c.ends == 2 {
+            p.most = std.num.max(p.most, line)
+            line = 0.0
+            spaces = 0.0
+        }
+    }
+    p.least = std.num.max(p.least, word)
+    p.most = std.num.max(p.most, line)
+    if p.look.lines == 1 || p.look.lines == ONE_LINE { p.least = std.num.min(p.most, p.look.size * 3.0) }
+}
+
+/// Breaks the text into lines of at most `room` pixels. A word that is longer is broken between two
+/// letters. Does nothing when the lines are for this width already.
+priv fn wrap(fonts: Fonts, mut p: Para, room: f32) {
+    if p.wrapped_at == room { return }
+    p.wrapped_at = room
+    p.lines.clear()
+    p.cut = false
+    let count = p.clusters.len().to_u32()
+    let from: u32 = 0
+    while from < count {
+        let width: f32 = 0.0
+        let spaces: f32 = 0.0
+        let solid = from
+        let stop = count
+        let best: Option<(u32, u32, f32)> = .None
+        for i in from..count {
+            let c = p.clusters[i.to_u64()]
+            if !c.space && i > from && width + spaces + c.advance > room + 0.02 && p.look.lines != 1 && p.look.lines != ONE_LINE {
+                if best is .Some((last, next, wide)) {
+                    solid = last
+                    stop = next
+                    width = wide
+                } else {
+                    stop = i
+                }
+                break
+            }
+            if c.space { spaces += c.advance } else {
+                width += spaces + c.advance
+                spaces = 0.0
+                solid = i + 1
+            }
+            if c.ends == 2 {
+                stop = i + 1
+                break
+            }
+            if c.ends == 1 { best = .Some((solid, i + 1, width)) }
+        }
+        p.lines.push(TextLine { from, to: solid, next: stop, width, dots: false })
+        from = stop
+    }
+    // A line feed at the end opens one more line, which a text field needs for its caret.
+    if count == 0 || p.clusters[(count - 1).to_u64()].ends == 2 && ends_in_feed(p) {
+        p.lines.push(TextLine { from: count, to: count, next: count, width: 0.0, dots: false })
+    }
+    let most = p.look.lines.to_u64()
+    if most > 0 && p.look.lines != ONE_LINE && (p.lines.len() > most || (most == 1 && p.lines[0].width > room + 0.02)) {
+        p.lines.truncate(most)
+        p.cut = true
+        let line = p.lines[most - 1]
+        let dots = dots_width(fonts, p.look)
+        while line.to > line.from && line.width + dots > room {
+            line.to -= 1
+            line.width -= p.clusters[line.to.to_u64()].advance
+        }
+        line.width += dots
+        line.dots = true
+        p.lines[most - 1] = line
+    }
+}
+
+priv fn ends_in_feed(p: Para) -> bool {
+    let bytes = p.plain.view_of()
+    bytes.len() > 0 && bytes[bytes.len() - 1] == '\n'
+}
+
+priv fn dots_width(fonts: Fonts, look: Look) -> f32 {
+    let (font, glyph) = find_glyph(fonts, look.face, 0x2026)
+    fonts.list[font.to_u64()].advance(glyph) * look.size
+}
+
+/// The left edge of every cluster of a line from the line's left end, in `desk.places`, in the order
+/// of the text.
+priv fn place_clusters(p: Para, line: TextLine, mut desk: Desk) {
+    desk.places.clear()
+    let x: f32 = 0.0
+    if !p.mixed {
+        for c in p.clusters.view_of()[line.from.to_u64()..line.to.to_u64()] {
+            desk.places.push(x)
+            x += c.advance
+        }
+        return
+    }
+    for _ in line.from..line.to { desk.places.push(0.0) }
+    ui.tokens.bidi_coalesce_and_reorder(p.levels.view_of()[line.from.to_u64()..line.to.to_u64()], mut desk.runs)
+    if line.dots && p.rtl { x = p.look.size }
+    for run in desk.runs {
+        for k in 0..run.len {
+            let i = if run.is_rtl() { run.start + run.len - 1 - k } else { run.start + k }
+            desk.places[i] = x
+            x += p.clusters[line.from.to_u64() + i].advance
+        }
+    }
+}
+
+/// The height of all lines, in pixels.
+priv fn para_height(p: Para) -> f32 { std.num.max(p.lines.len(), 1).to_f32() * std.f32.ceil(p.look.size * LINE) }
+
+/// Where a caret in front of byte `at` stands: its line, and its place from the line's left end.
+priv fn caret_place(p: Para, at: u32, mut desk: Desk) -> (u64, f32) {
+    let n = p.lines.len()
+    for i in 0..n {
+        let line = p.lines[i]
+        let last = i + 1 == n
+        let end = if line.next.to_u64() < p.clusters.len() { p.clusters[line.next.to_u64()].at } else { p.plain.len().to_u32() }
+        if at >= end && !last { continue }
+        // The spaces at the end hang over, and the caret walks over them too.
+        let whole = TextLine { to: line.next, dots: false, ..line }
+        place_clusters(p, whole, mut desk)
+        for k in line.from..line.next {
+            let c = p.clusters[k.to_u64()]
+            let x = desk.places[(k - line.from).to_u64()]
+            let rtl = c.level % 2 == 1
+            if at <= c.at { return (i, if rtl { x + c.advance } else { x }) }
+            if k + 1 == line.next { return (i, if rtl { x } else { x + c.advance }) }
+        }
+        return (i, 0.0)
+    }
+    (0, 0.0)
+}
+
+/// The byte in front of which a caret goes for a click at `x` in line `row`.
+priv fn caret_at(p: Para, row: u64, x: f32, mut desk: Desk) -> u32 {
+    if p.lines.is_empty() { return 0 }
+    let line = p.lines[std.num.min(row, p.lines.len() - 1)]
+    place_clusters(p, TextLine { dots: false, ..line }, mut desk)
+    let best = if line.from.to_u64() < p.clusters.len() { p.clusters[line.from.to_u64()].at } else { p.plain.len().to_u32() }
+    let least: f32 = 1.0e20
+    for k in line.from..line.to {
+        let c = p.clusters[k.to_u64()]
+        let left = desk.places[(k - line.from).to_u64()]
+        let rtl = c.level % 2 == 1
+        for (edge, byte) in [(left, if rtl { c.end } else { c.at }), (left + c.advance, if rtl { c.at } else { c.end })] {
+            if (edge - x).abs() < least {
+                least = (edge - x).abs()
+                best = byte
+            }
+        }
+    }
+    best
+}
