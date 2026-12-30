@@ -11,6 +11,7 @@ const REST: u64 = 256
 const MOST_ASKED: u64 = 1024
 /// Metres after which every lamp ends. A shadow map cannot reach endlessly far.
 const FARTHEST: f32 = 1e6
+const NO_PAST: u32 = 0xFFFF_FFFF
 /// Lines that `Renderer.problems` keeps.
 const MOST_PROBLEMS: u64 = 32
 
@@ -120,6 +121,14 @@ pub struct World {
     priv last_words: Vec<u32> = []
     priv last_keys: Vec<u64> = []
     priv last_firsts: Vec<u32> = []
+    /// Where the copies of each model began a frame ago.
+    priv last_starts: Vec<u64> = []
+    /// How many copies of each model without a key have been given a number. It marks a copy's pixels as a key does, for as
+    /// long as the copy is found again, so that two of a model that pass one another are not taken for one. A model that had
+    /// no copies a frame ago starts again, so the same scene gets the same numbers from a renderer that has just begun.
+    priv named: Vec<u32> = []
+    /// See `World.before`.
+    priv pasts: Vec<u32> = []
     priv rows: Vec<f32> = []
     priv last_rows: Vec<f32> = []
     /// What `Renderer.problems` gives.
@@ -232,6 +241,10 @@ priv fn push_material(mut out: Vec<u32>, x: Material, thin: Thin) {
     for v in [cutoff.to_bits(), mode, (if x.flat { 1 } else { 0 }) | (if shows_picture(x) { 2 } else { 0 }) | dots, thin.sides] { out.push(v) }
 }
 
+/// The place in the last frame's instances of the copy that stands at `slot` now. `.None` when it was not there, or when
+/// nobody can say which one it was: a copy without a key that jumped, or that is as close to another one's old place.
+pub fn World.before(w: World, slot: u64) -> Option<u64> { if w.pasts[slot] == NO_PAST { .None } else { .Some(w.pasts[slot].to_u64()) } }
+
 /// Where the visible instances of a model are, in the list of one view.
 pub fn World.run_of(w: World, view: u64, model: u64) -> Run { w.runs[view * w.models.len() + model] }
 
@@ -286,6 +299,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     }
     let n = scene.draws3.len()
     w.count = n
+    w.last_starts = std.mem.replace(mut w.starts, std.mem.take(mut w.last_starts))
     w.mirrored = 0
     w.starts.clear()
     for _ in 0..w.models.len() + 1 { w.starts.push(0) }
@@ -305,6 +319,13 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     for r in scene.joints { for x in [r.x, r.y, r.z, r.w] { w.rows.push(x) } }
     let now_rows = (w.rows.len() / 4).to_u32()
 
+    fit(mut w.pasts, n)
+    // One search for each model, for its copies without a key.
+    let searches: Vec<Search> = []
+    for i in 0..w.models.len() { searches.push(if view.steady && i + 1 < w.last_starts.len() { Search.new(w.last_starts[i], w.last_starts[i + 1]) } else { Search.new(0, 0) }) }
+    fit(mut w.named, w.models.len())
+    for i in 0..w.models.len() { if searches[i].is_empty() { w.named[i] = 0 } }
+
     let far_back: Option<Map<u64, u64>> = .None
     for d in scene.draws3 {
         let id = ids[d.model.to_u64()]
@@ -315,8 +336,12 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         let rows = rows_of(d.pos, d.rotation, d.stretch.scale(d.scale))
         let out: [u32] = w.words.items.slice_mut(at, at + INSTANCE_WORDS)
         for k in 0..12u64 { out[k] = rows[k].to_bits() }
+        let x = rows[0] * m.middle.x + rows[1] * m.middle.y + rows[2] * m.middle.z + rows[3]
+        let y = rows[4] * m.middle.x + rows[5] * m.middle.y + rows[6] * m.middle.z + rows[7]
+        let z = rows[8] * m.middle.x + rows[9] * m.middle.y + rows[10] * m.middle.z + rows[11]
         // Last frame it was most likely in the same slot.
         let before: Option<u64> = .None
+        if d.key == 0 { before = searches[id].next(w.last_words, w.last_keys, m.middle, math.Vec3.new(x, y, z)) }
         if d.key != 0 && view.steady {
             if slot < w.last_keys.len() && w.last_keys[slot] == d.key { before = .Some(slot) } else {
                 if far_back is .None {
@@ -327,10 +352,21 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
                 if far_back is .Some(all) && all.lookup(d.key) is .Some(i) { before = .Some(i) }
             }
         }
-        if before is .Some(b) { for k in 0..12u64 { out[12 + k] = w.last_words[b * INSTANCE_WORDS + k] } } else { for k in 0..12u64 { out[12 + k] = out[k] } }
-        let x = rows[0] * m.middle.x + rows[1] * m.middle.y + rows[2] * m.middle.z + rows[3]
-        let y = rows[4] * m.middle.x + rows[5] * m.middle.y + rows[6] * m.middle.z + rows[7]
-        let z = rows[8] * m.middle.x + rows[9] * m.middle.y + rows[10] * m.middle.z + rows[11]
+        // The highest bit sets the numbers of copies without a key apart from the keys of a game.
+        let (mark, past) = (d.key, NO_PAST)
+        if before is .Some(b) {
+            let last: [u32] = w.last_words.view_of()[b * INSTANCE_WORDS..(b + 1) * INSTANCE_WORDS]
+            for k in 0..12u64 { out[12 + k] = last[k] }
+            if mark == 0 { mark = last[30].to_u64() | (last[31].to_u64() << 32) }
+            past = b.to_u32()
+        } else {
+            for k in 0..12u64 { out[12 + k] = out[k] }
+            if mark == 0 {
+                w.named[id] = w.named[id].wrapping_add(1)
+                mark = w.named[id].to_u64() | (1 << 63)
+            }
+        }
+        w.pasts[slot] = past
         out[24] = x.to_bits()
         out[25] = y.to_bits()
         out[26] = z.to_bits()
@@ -339,8 +375,8 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         w.balls[slot] = math.Vec4 { x, y, z, w: radius }
         out[28] = id.to_u32()
         out[29] = 0xFFFF_FFFF
-        out[30] = (d.key & 0xFFFF_FFFF).to_u32()
-        out[31] = (d.key >> 32).to_u32()
+        out[30] = (mark & 0xFFFF_FFFF).to_u32()
+        out[31] = (mark >> 32).to_u32()
         let bent = m.bends && d.joint_rows > 0
         let first = if bent { (REST * 3).to_u32() + d.first_joint } else { 0 }
         out[32] = first
@@ -348,9 +384,9 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         // Each axis along which the size is below 0 turns its corners around once more.
         let size = d.stretch.scale(d.scale)
         let mirrored = ((size.x < 0.0) != (size.y < 0.0)) != (size.z < 0.0)
-        out[34] = if mirrored { MIRRORED } else { 0 }
         if mirrored { w.mirrored += 1 }
-        out[35] = (d.key >> 32).to_u32()
+        out[34] = (if before is .Some(_) { 0 } else if view.steady { NEW_HERE | UNKNOWN } else { UNKNOWN }) | (if mirrored { MIRRORED } else { 0 })
+        out[35] = out[31]
         out[36] = w.tones.light(d.color.r).to_bits()
         out[37] = w.tones.light(d.color.g).to_bits()
         out[38] = w.tones.light(d.color.b).to_bits()

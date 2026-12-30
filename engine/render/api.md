@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 42 types and 135
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 42 types and 136
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -1169,6 +1169,10 @@ pub fn World.has(w: World, name: str) -> bool
 
 /// The box around a model at rest, in its own space. `.None` while it is not here.
 pub fn World.box_of(w: World, name: str) -> Option<math.Aabb>
+
+/// The place in the last frame's instances of the copy that stands at `slot` now. `.None` when it was not there, or when
+/// nobody can say which one it was: a copy without a key that jumped, or that is as close to another one's old place.
+pub fn World.before(w: World, slot: u64) -> Option<u64>
 
 /// Where the visible instances of a model are, in the list of one view.
 pub fn World.run_of(w: World, view: u64, model: u64) -> Run

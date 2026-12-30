@@ -9,7 +9,7 @@ struct Instance
     float4 last[3];    // the same one frame ago
     float4 ball;       // a sphere around it in the world
     uint4 ids;         // model, material override, and the key in two halves
-    uint4 more;        // first joint row now, first joint row last frame, flags (2: mirrored), generation
+    uint4 more;        // first joint row now, first joint row last frame, flags (1: not there last frame, 2: mirrored), generation
     float4 tint;
 };
 
@@ -91,6 +91,8 @@ Seen see(Instance x, Corner c, float3 here, float3 before, float3 normal, float3
     o.uv = c.uv;
     o.now = mul(vframe.to_clip_now, float4(at, 1)).xyw;
     o.last = mul(vframe.to_clip_last, float4(move(x.last, before), 1)).xyw;
+    // What was not there a frame ago comes from far outside of the picture, where no pass takes any light from.
+    if ((x.more.z & 1) != 0) o.last = float3(o.now.xy + 16 * o.now.z, o.now.z);
     o.tint = x.tint;
     o.key = key_of(x.ids);
     return o;
