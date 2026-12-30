@@ -11,6 +11,19 @@ Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org).
 
 [Public website](https://bloodsack.pages.dev/)
 
+## Make a game
+
+In the root of this repository:
+
+```sh
+blood run sack_tool.main -- new ../my_game
+cd ../my_game
+blood run sack_tool.main -- run
+blood run sack_tool.main -- check
+```
+
+The first line makes a small game that already runs, with a copy of the engine in it. The third one opens it in a window, on Windows, and the last one says whether it is in order. Then change `game/game.blood`, and read [`docs/guide.md`](docs/guide.md). [`tools/sack/README.md`](tools/sack/README.md) has every command, and says how to shorten them to `sack run`.
+
 ## Status
 
 The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, four example games, two example modules, and a tool that prints a game's design. The package `platform` opens a window on Windows. The package `render` draws what is in it: 2D games, and 3D scenes with materials, lamps, a sun with shadows, and a sky. Virtual geometry, air and GPU effects run on the same GPU contract. They do not share one frame with the renderer yet.
@@ -24,36 +37,37 @@ This repository is one Blood workspace that also holds the documentation and the
 | Path | Contents |
 |---|---|
 | `workspace.blood` | The workspace root and the pinned compiler version |
-| `engine/sack/` | The engine package, in the namespace `sack` |
-| `engine/anim/` | Animation for 2D and 3D: clips, skeletons, blending, state machines, inverse kinematics, sprites. A module in the namespace `anim` |
-| `engine/sound/` | Sound mixed in Blood: voices, buses, effects, sound in space, music. A module in the namespace `sound` |
-| `engine/assets/` | Loads glTF models, images, sounds and sprite sheets over many frames, and bakes them. Namespace `assets` |
-| `engine/bc/`, `engine/png/`, `engine/jpeg/` | What `assets` stands on: pictures packed for the graphics card, and two readers that stop between rows, so that a large picture does not hold up a frame |
-| `engine/clusters/` | Virtual geometry on the CPU: cuts a mesh into a hierarchy of clusters and picks the ones a view needs. Namespace `clusters` |
-| `engine/fx/` | Particle effects described as data, with a simulator and a library of 15 effects. A module in the namespace `fx` |
-| `engine/phys2/` | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
-| `engine/nav/` | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
-| `engine/phys3/` | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
-| `engine/soft/` | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
-| `engine/gpu/` | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
-| `engine/rays/` | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
-| `engine/render/` | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
-| `engine/lens/` | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
-| `engine/platform/` | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
-| `engine/cine/` | Cameras for 2D and 3D, blends, shake, and cutscenes written as text. A module in the namespace `cine` |
-| `engine/replay/` | Records a run, plays it again exactly, and compares two runs. Namespace `replay` |
-| `engine/worlds/` | Levels as text, tile maps, terrain, generated layouts and streaming. A module in the namespace `worlds` |
-| `engine/vgeo/` | Draws virtual geometry on the GPU, for scenes of hundreds of millions of triangles. Namespace `vgeo` |
-| `engine/net/` | Multiplayer: shared components, a server with prediction, rollback for two to four players, and a simulated network. Namespace `net` |
-| `engine/air/` | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
-| `engine/vfx/` | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
-| `engine/scenery/` | Draws what a game has besides models and sprites in the same frame. For now that is its effects from `engine/fx`. Namespace `scenery` |
-| `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
-| `engine/profile/` | Adds up what each system costs in time and memory, for `sack profile` and `sack run --profile`. Namespace `profile` |
-| `engine/headless/` | Plays a game without a window, on any system, with random input or a recording. Namespace `headless` |
-| `engine/inspect/` | Looks into a running game, for `sack run --inspect`: a thing with its values and the systems that change it, stop, step and going back. [`inspect.png`](docs/pictures/inspect.png) shows it. Namespace `inspect` |
-| `engine/gui/` | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
-| `engine/screen/` | Draws the menus of `gui` over the game, with one layer in `main` |
+| [`engine/sack/`](engine/sack/package.blood) ([list](docs/api.md)) | The engine package, in the namespace `sack` |
+| [`engine/anim/`](engine/anim/package.blood) ([list](engine/anim/api.md)) | Animation for 2D and 3D: clips, skeletons, blending, state machines, inverse kinematics, sprites. A module in the namespace `anim` |
+| [`engine/sound/`](engine/sound/package.blood) ([list](engine/sound/api.md)) | Sound mixed in Blood: voices, buses, effects, sound in space, music. A module in the namespace `sound` |
+| [`engine/assets/`](engine/assets/package.blood) ([list](engine/assets/api.md)) | Loads glTF models, images, sounds and sprite sheets over many frames, and bakes them. Namespace `assets` |
+| [`engine/bc/`](engine/bc/package.blood) ([list](engine/bc/api.md)), [`engine/png/`](engine/png/package.blood) ([list](engine/png/api.md)), [`engine/jpeg/`](engine/jpeg/package.blood) ([list](engine/jpeg/api.md)) | What `assets` stands on: pictures packed for the graphics card, and two readers that stop between rows, so that a large picture does not hold up a frame |
+| [`engine/clusters/`](engine/clusters/package.blood) ([list](engine/clusters/api.md)) | Virtual geometry on the CPU: cuts a mesh into a hierarchy of clusters and picks the ones a view needs. Namespace `clusters` |
+| [`engine/fx/`](engine/fx/package.blood) ([list](engine/fx/api.md)) | Particle effects described as data, with a simulator and a library of 15 effects. A module in the namespace `fx` |
+| [`engine/phys2/`](engine/phys2/package.blood) ([list](engine/phys2/api.md)) | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
+| [`engine/nav/`](engine/nav/package.blood) ([list](engine/nav/api.md)) | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
+| [`engine/phys3/`](engine/phys3/package.blood) ([list](engine/phys3/api.md)) | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
+| [`engine/soft/`](engine/soft/package.blood) ([list](engine/soft/api.md)) | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
+| [`engine/gpu/`](engine/gpu/package.blood) ([list](engine/gpu/api.md)) | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
+| [`engine/rays/`](engine/rays/package.blood) ([list](engine/rays/api.md)) | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
+| [`engine/render/`](engine/render/package.blood) ([list](engine/render/api.md)) | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
+| [`engine/light/`](engine/light/package.blood) ([list](engine/light/api.md)) | Light that follows whatever moves: many soft lamps, and light that bounces. Namespace `light` |
+| [`engine/lens/`](engine/lens/package.blood) ([list](engine/lens/api.md)) | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
+| [`engine/platform/`](engine/platform/package.blood) ([list](engine/platform/api.md)) | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
+| [`engine/cine/`](engine/cine/package.blood) ([list](engine/cine/api.md)) | Cameras for 2D and 3D, blends, shake, and cutscenes written as text. A module in the namespace `cine` |
+| [`engine/replay/`](engine/replay/package.blood) ([list](engine/replay/api.md)) | Records a run, plays it again exactly, and compares two runs. Namespace `replay` |
+| [`engine/worlds/`](engine/worlds/package.blood) ([list](engine/worlds/api.md)) | Levels as text, tile maps, terrain, generated layouts and streaming. A module in the namespace `worlds` |
+| [`engine/vgeo/`](engine/vgeo/package.blood) ([list](engine/vgeo/api.md)) | Draws virtual geometry on the GPU, for scenes of hundreds of millions of triangles. Namespace `vgeo` |
+| [`engine/net/`](engine/net/package.blood) ([list](engine/net/api.md)) | Multiplayer: shared components, a server with prediction, rollback for two to four players, and a simulated network. Namespace `net` |
+| [`engine/air/`](engine/air/package.blood) ([list](engine/air/api.md)) | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
+| [`engine/vfx/`](engine/vfx/package.blood) ([list](engine/vfx/api.md)) | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
+| [`engine/scenery/`](engine/scenery/package.blood) ([list](engine/scenery/api.md)) | Draws what a game has besides models and sprites in the same frame. For now that is its effects from `engine/fx`. Namespace `scenery` |
+| [`engine/vorbis/`](engine/vorbis/package.blood) ([list](engine/vorbis/api.md)) | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
+| [`engine/profile/`](engine/profile/package.blood) ([list](engine/profile/api.md)) | Adds up what each system costs in time and memory, for `sack profile` and `sack run --profile`. Namespace `profile` |
+| [`engine/headless/`](engine/headless/package.blood) ([list](engine/headless/api.md)) | Plays a game without a window, on any system, with random input or a recording. Namespace `headless` |
+| [`engine/inspect/`](engine/inspect/package.blood) ([list](engine/inspect/api.md)) | Looks into a running game, for `sack run --inspect`: a thing with its values and the systems that change it, stop, step and going back. [`inspect.png`](docs/pictures/inspect.png) shows it. Namespace `inspect` |
+| [`engine/gui/`](engine/gui/package.blood) ([list](engine/gui/api.md)) | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
+| [`engine/screen/`](engine/screen/package.blood) ([list](engine/screen/api.md)) | Draws the menus of `gui` over the game, with one layer in `main` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `engine/render-refusals/` | The same for code that uses the GPU contract and the renderer, checked by `engine/render-refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
@@ -92,8 +106,8 @@ This repository is one Blood workspace that also holds the documentation and the
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `tools/sack/` | The command line: makes, runs, checks and packs a game |
 | `tools/core/` | Checks for people who work on the engine's core: that `sack check` finds what it should, that every example starts, that the tests notice a broken engine, and how many cycles a step takes |
-| `docs/guide.md` | How to write a game, in ten short programs. Start here |
-| `docs/api.md` | Every public signature of the engine, generated from its source |
+| `docs/guide.md` | How to write a game, in short programs. Start here |
+| [`docs/api.md`](docs/api.md) | All packages in one table, each with its list of public types and functions, and the list of `sack` itself. `python3 docs/api.py` writes the lists from the source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
 | `website/` | The public site and its Cloudflare Pages build settings |
 

@@ -21,12 +21,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLOCK = re.compile(r"(?:<!-- (program|refused|window): (.*?) -->\n)?```blood\n(.*?)```", re.S)
-PACKAGE = 'Package {\n    name: "guide"\n    caps: []\n    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]\n}\n'
+PACKAGE = 'Package {\n    name: "guide"\n    caps: []\n    deps: [DEPS, Dep { name: "math", source: .Blood }]\n}\n'
 
 
-def workspace(folder, files, manifest=PACKAGE, engine=("sack",)):
-    """A workspace with a copy of the engine and a package that has `files`."""
+def workspace(folder, files, manifest=None, engine=("sack",)):
+    """A workspace with a copy of the engine and a package that has `files`. It gets the packages that they name."""
     os.makedirs(f"{folder}/guide")
+    if manifest is None:
+        named = {n for text in files.values() for n in re.findall(r"\b([a-z]\w*)\.\w", text) if os.path.isfile(f"{ROOT}/engine/{n}/package.blood")}
+        manifest = PACKAGE.replace("DEPS", ", ".join(f'Dep {{ name: "{n}" }}' for n in sorted(named | {"sack"})))
+        engine = sorted({d for n in named | {"sack"} for d in with_deps(n)})
     for name in engine:
         shutil.copytree(f"{ROOT}/engine/{name}", f"{folder}/{name}", ignore=shutil.ignore_patterns("*_tests.blood"))
     shutil.copy(f"{ROOT}/package.lock", folder)

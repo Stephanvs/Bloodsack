@@ -1,0 +1,1190 @@
+# API of `render`
+
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
+
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 42 types and 135
+functions of the package, in the namespace `render`.
+
+| File | What it holds |
+|---|---|
+| `arrive` | Models and images on their way to the GPU |
+| `cards` | Flat pictures, bands and balls of fog in 3D space, ready for the GPU |
+| `flat` | 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added |
+| `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
+| `frame` | The frame while it is drawn: what a pass may use, and short ways to do what most passes do |
+| `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
+| `loan` | What a game lends to a pass for one picture |
+| `model` | Models as plain data |
+| `passes` | The engine's own passes |
+| `plan` | The plan of a frame: which passes run, in which order, and what each one reads and writes |
+| `renderer` | The renderer: it turns a `sack.Scene` into a picture |
+| `shaders` | `shaders` |
+| `thin` | How a cut-out picture keeps its thickness in its smaller copies |
+| `view` | Where the picture is seen from, and the parts of the view that the sun's shadow maps cover |
+| `world` | The models, materials and lights of a frame in GPU buffers, and which of them each view shows |
+
+## `arrive.blood`: Models and images on their way to the GPU
+
+```blood
+/// A model made ready for the GPU. That is the slow part of adding one and it needs no GPU, so a host does
+/// it on another thread and hands the result to `Renderer.bring_model`.
+///
+/// ```
+/// let ready = fox.pack("models/fox.glb")?      // anywhere
+/// r.bring_model("models/fox.glb", move ready)  // where the renderer is
+/// ```
+pub struct Packed {
+    // private state
+}
+
+/// Makes a model ready for the GPU, or says what is wrong with it. `name` is only for the message.
+pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error }
+
+/// A model that has just become whole, for a pass that works out light by itself. Its triangles are in its rest pose.
+pub struct Whole {
+    /// Its number, as `World.pieces_of` takes it.
+    pub model: u64
+    pub packed: Packed
+    /// It was added at once, so whoever waits for it can wait a little longer.
+    pub at_once: bool
+}
+
+/// What a material looks like from far away: its numbers, and the mean of its pictures.
+@derive(Copy)
+pub struct Mean {
+    /// Linear colour, and the share of the surface that is there. Below 1 only where a picture leaves holes.
+    pub color: [f32; 4] = [1.0; 4]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    /// What it gives off, as `Material.glow` says.
+    pub glow: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Parts of a packed model, each with one material. They stand in the order of `World.pieces_of`.
+pub fn Packed.parts(p: Packed) -> u64
+
+/// Triangles in a part.
+pub fn Packed.triangles(p: Packed, part: u64) -> u64
+
+/// Corner `i` of a part, three for each triangle.
+pub fn Packed.corner(p: Packed, part: u64, i: u64) -> math.Vec3
+
+/// Reads a model back from the GPU, for a pass that was not there when it arrived. It waits for the GPU. Only the
+/// triangles come back.
+pub fn World.read_back(w: World, g: gpu.Gpu, model: u64) -> Packed needs { gpu.Driver } fails { gpu.Error }
+
+/// Takes back a model that a pass had from `arrived`, once the pass is done with it. The host clears it away.
+pub fn World.give_back(mut w: World, move p: Packed)
+
+/// Copies a model to the GPU at once. `path` is what `sack.Model.path` says. The same path again replaces
+/// it. A large model takes longer than a frame: `bring_model` spreads the work.
+pub fn Renderer.add_model(mut r: Renderer, mut g: gpu.Gpu, path: str, m: Model) needs { gpu.Driver } fails { gpu.Error }
+
+/// Copies an image to the GPU at once: four bytes a pixel, the top row first. `path` is what
+/// `sack.Image.path` says.
+pub fn Renderer.add_image(mut r: Renderer, mut g: gpu.Gpu, path: str, width: u32, height: u32, rgba: [u8]) needs { gpu.Driver } fails { gpu.Error }
+
+/// Says that a model is on its way. Until it is there nothing is drawn for it, in place of a pink box.
+pub fn Renderer.expect_model(mut r: Renderer, path: str)
+
+/// Says that an image is on its way. Until it is there nothing is drawn for it.
+pub fn Renderer.expect_image(mut r: Renderer, path: str)
+
+/// Says that an expected model will not come. From now on pink boxes stand in for it.
+pub fn Renderer.give_up_model(mut r: Renderer, path: str)
+
+/// Whether it is expected, and nobody has brought it or given up on it.
+pub fn Renderer.awaits(r: Renderer, path: str) -> bool
+
+/// Takes in a model that was made ready elsewhere. The next frames copy it, `copy_per_frame` bytes in
+/// each, and it is drawn once it is whole.
+pub fn Renderer.bring_model(mut r: Renderer, path: str, move p: Packed)
+
+/// Takes in an image in the same way: four bytes a pixel, the top row first.
+pub fn Renderer.bring_image(mut r: Renderer, path: str, width: u32, height: u32, move rgba: Vec<u8>) fails { gpu.Error }
+
+/// The models that have been copied since the last call, now of no use. Freeing a large one takes longer
+/// than a frame may, so a host lets another thread drop them. Without that they stay in memory.
+pub fn Renderer.take_spent(mut r: Renderer) -> Vec<Packed>
+
+/// How many models and images are still being copied.
+pub fn Renderer.arriving(r: Renderer) -> u64
+```
+
+## `cards.blood`: Flat pictures, bands and balls of fog in 3D space, ready for the GPU
+
+```blood
+/// One frame of effects. What covers is drawn from far to near, and what only adds light comes last.
+pub struct Cards {
+    // private state
+}
+
+pub fn Cards.open(mut g: gpu.Gpu) -> Cards needs { gpu.Driver } fails { gpu.Error }
+pub fn Cards.close(move x: Cards, g: gpu.Gpu) needs { gpu.Driver }
+
+/// How many triangles' corners the bands have, for a pass that draws them itself.
+pub fn Cards.band_corners(x: Cards) -> u32
+
+/// How many balls of fog there are.
+pub fn Cards.puff_count(x: Cards) -> u32
+
+/// 32 bytes a ball: its middle and radius, then its light and density.
+pub fn Cards.puff_buffer(x: Cards) -> gpu.Buffer
+```
+
+## `flat.blood`: 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added
+
+```blood
+/// Collects one frame of quads and draws them in the order they were added.
+///
+/// ```
+/// flat.begin(1280.0, 720.0)
+/// flat.text("Score 10", math.Vec2.new(16.0, 12.0), 24.0, sack.Color.WHITE)
+/// flat.upload(mut gpu, mut commands)   // before the render pass
+/// flat.draw(mut commands, mut pass)    // inside it
+/// ```
+pub struct Flat {
+    pub font: Font
+    /// Shows whole pixels, for pixel art.
+    pub blocky: bool = false
+    // private state
+}
+
+/// How an image is drawn.
+@derive(Copy)
+pub struct ImageStyle {
+    pub color: sack.Color = sack.Color.WHITE
+    /// Clockwise on screen, in radians.
+    pub turn: f32 = 0.0
+    /// The part that shows, from the left, the top, the right and the bottom, each from 0 to 1.
+    pub part: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    /// Adds its light instead of covering what is behind it.
+    pub adds: bool = false
+    /// Blends between pixels. Pixel art turns it off.
+    pub smooth: bool = true
+}
+
+/// Builds the pipeline and bakes the font. `output` and `samples` describe the target it draws in.
+pub fn Flat.open(mut g: gpu.Gpu, output: gpu.Format, samples: u32 = 1) -> Flat needs { gpu.Driver } fails { gpu.Error }
+
+/// Releases the staging memory. The GPU owns the rest.
+pub fn Flat.close(move f: Flat, g: gpu.Gpu) needs { gpu.Driver }
+
+/// Starts a frame for a target of `width` by `height` pixels.
+pub fn Flat.begin(mut f: Flat, width: f32, height: f32)
+
+/// Draws that the quads take.
+pub fn Flat.batches(f: Flat) -> u64
+
+/// Quads added since `begin`.
+pub fn Flat.count(f: Flat) -> u64
+
+/// Draws an image. `at` is its centre in pixels, and `half` is half its size. A negative `half` mirrors it.
+pub fn Flat.image(mut f: Flat, image: gpu.Texture, at: math.Vec2, half: math.Vec2, how: ImageStyle = ImageStyle {})
+
+/// Draws a filled box whose corners are rounded by `radius` pixels. A square with a radius of half
+/// its side is a circle.
+pub fn Flat.block(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, radius: f32, color: sack.Color, adds: bool = false)
+
+/// Draws one line of text from its top left corner, `size` pixels high. `turn` is clockwise around that
+/// corner, in radians.
+pub fn Flat.text(mut f: Flat, text: str, at: math.Vec2, size: f32, color: sack.Color, turn: f32 = 0.0)
+
+/// Sends the quads to the GPU. The buffer grows when a frame needs more than any before.
+pub fn Flat.upload(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error }
+
+/// Draws the quads into the open pass.
+pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass) needs { gpu.Driver }
+
+/// A colour channel as light, from the sRGB value a person picks.
+pub fn linear(channel: f32) -> f32
+
+/// Turns the 2D half of a scene into quads: draws in their order, then the HUD over them. `images` has a
+/// texture for each of the scene's. What lies outside the view is left out.
+pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2)
+```
+
+## `font.blood`: A font drawn with strokes, made for this engine, covering printable ASCII
+
+```blood
+/// The baked font: one byte per texel, 255 on a stroke and 0 at `REACH` units from it.
+pub struct Font {
+    pub width: u32
+    pub height: u32
+    pub texels: Vec<u8>
+    // private state
+}
+
+/// One letter of a line, placed: its box from the top left corner of the text, and its place in the
+/// atlas as left, top, right and bottom from 0 to 1.
+@derive(Copy)
+pub struct Glyph {
+    pub center: math.Vec2
+    pub half: math.Vec2
+    pub uv: [f32; 4]
+}
+
+/// Measures every letter. It takes some tens of milliseconds, once.
+pub fn Font.bake() -> Font
+
+/// How wide a line is at `size` pixels per em.
+pub fn Font.measure(f: Font, text: str, size: f32) -> f32
+
+/// Places every visible letter of a line. The line's box is `size` high, and `+Y` is down.
+pub fn Font.layout(f: Font, text: str, size: f32, mut out: Vec<Glyph>)
+
+/// The distance in units from `at` to the strokes of a letter. Textures made in code use it.
+pub fn stroke_distance(letter: u8, at: math.Vec2) -> f32
+```
+
+## `frame.blood`: The frame while it is drawn: what a pass may use, and short ways to do what most passes do
+
+```blood
+/// The passes of the renderer. Each layer adds its own to the plan, draws the ones it knows, and hands
+/// the others to the layer below it. `package.blood` shows a complete one.
+pub service Passes {
+    /// Adds this layer's passes to the plan, and lets the layers below add theirs.
+    fn list(mut plan: Plan);
+    /// Records the pass that `f.name` names.
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error };
+}
+
+/// The bottom layer. A pass that arrives here was handed down by every layer.
+pub layer NoMore: Passes
+
+/// The engine's own passes. `platform.Native` holds it. Name your layers after it.
+pub bundle Engine = { NoMore, Standard }
+
+/// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
+pub struct Frame {
+    /// The pass that is drawn now.
+    pub name: str = ""
+    pub view: View = View {}
+    /// Models, instances, materials and lights in GPU buffers.
+    pub world: World
+    /// Reads between texels and holds the edge.
+    pub smooth: gpu.Sampler
+    /// Reads whole texels and holds the edge.
+    pub sharp: gpu.Sampler
+    /// Reads between texels and repeats.
+    pub tiled: gpu.Sampler
+    /// Compares a depth with a shadow map.
+    pub compare: gpu.Sampler
+    pub flat: Flat
+    pub cards: Cards
+
+    /// What a 2D picture shows where nothing is.
+    pub background: sack.Color = sack.Color.BLACK
+
+    // private state
+}
+
+/// The image at a path of the asset folder, for a pass that shows images of its own. `.None` while nobody has
+/// it. The host then loads it, and a later frame gets it. While it is on its way, the answer is a picture that
+/// covers nothing.
+pub fn Frame.image(mut f: Frame, path: str) -> Option<gpu.Texture>
+
+/// Reports a mistake of the pass that runs now. The first one of a frame is what `draw` fails with.
+pub fn Frame.refuse(mut f: Frame, why: str)
+
+/// A texture by its name. `NAME.last` is what it held one frame ago, which is of use when
+/// `f.view.steady`.
+pub fn Frame.texture(mut f: Frame, name: str) -> gpu.Texture
+
+/// A buffer by its name.
+pub fn Frame.buffer(mut f: Frame, name: str) -> gpu.Buffer
+
+/// A texture to read between texels, or whole texels when it holds depth.
+pub fn Frame.sampled(mut f: Frame, name: str) -> gpu.Sampled
+
+/// A texture to read whole texels of, for numbers that must not blend, such as normals.
+pub fn Frame.whole(mut f: Frame, name: str) -> gpu.Sampled
+
+/// How `Frame.render` starts.
+@derive(Copy)
+pub struct Start {
+    /// What fills a texture that this pass makes.
+    pub clear: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub clear_depth: f32 = 0.0
+    pub layer: u32 = 0
+}
+
+/// Starts drawing into textures by name. The ones this pass makes are cleared, and the others keep what
+/// they show. `depth` may be empty.
+pub fn Frame.render(mut f: Frame, mut c: gpu.Commands, names: [str], depth: str, how: Start = Start {}) -> gpu.RenderPass needs { gpu.Driver }
+
+/// A pipeline that is built the first time and kept under `name`.
+pub fn Frame.pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.GraphicsSpec) -> gpu.Pipeline needs { gpu.Driver } fails { gpu.Error }
+
+/// A compute pipeline that is built the first time and kept under `name`.
+pub fn Frame.compute_pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.Shader) -> gpu.ComputePipeline needs { gpu.Driver } fails { gpu.Error }
+
+/// How `Frame.cover` draws.
+pub struct CoverSpec {
+    pub blend: gpu.Blend = gpu.Blend.Opaque
+    /// The pass's own numbers, four at a time: uniform 1 of its shader.
+    pub numbers: Vec<f32> = []
+    /// Draws only where nothing solid is. The pass lists `depth` under `writes`.
+    pub behind: bool = false
+}
+
+/// Draws the whole picture with a fragment shader, which is all that most passes do. What the pass reads
+/// is bound in the order it is listed, from slot 0, textures before buffers. It draws into everything
+/// the pass writes and makes, but `depth`.
+///
+/// ```
+/// f.cover(mut g, mut c, blend: .Multiply, numbers: [0.4, 0.0, 0.0, 0.0]) { vignette_fs() }?
+/// ```
+pub fn Frame.cover(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: CoverSpec, shader: () -> gpu.Shader) needs { gpu.Driver } fails { gpu.Error }
+
+/// How `Frame.compute` runs.
+pub struct ComputeSpec {
+    /// The pass's own numbers, four at a time: uniform 1 of its shader.
+    pub numbers: Vec<f32> = []
+    /// Workgroups to run. Without them there are as many as cover the first texture that is written.
+    pub groups: [u32; 3] = [0, 0, 0]
+}
+
+/// Runs one compute shader over what the pass writes. Reads are bound as in `cover`. What the pass makes
+/// and then what it writes are bound in the order they are listed, textures before buffers.
+pub fn Frame.compute(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: ComputeSpec, shader: () -> gpu.Shader) needs { gpu.Driver } fails { gpu.Error }
+
+/// The numbers of the sun's shadow maps, for a shader that includes `shadow.slangh`.
+pub fn Frame.shadow_numbers(f: Frame) -> Vec<f32>
+```
+
+## `lamps.blood`: Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles
+
+```blood
+/// Three buffers to bind for `EACH_LAMP`, in this order.
+@derive(Copy)
+pub struct LampLists {
+    /// 64 bytes a lamp, sorted by their nearest point. Then the lamps that GPU passes added.
+    pub lamps: gpu.Buffer
+    /// One bit for each lamp and tile of 16 by 16 pixels.
+    pub bits: gpu.Buffer
+    /// For each step of distance the first and the last lamp, then the sizes of the lists.
+    pub steps: gpu.Buffer
+}
+
+/// How a layer lights see-through models in the place of the renderer. It names this in `World.glass_light` in every
+/// frame, before `through` runs. Its shader sets `MAPS` and includes `shaders/model.slangh`, which holds the first eight
+/// textures and the materials.
+pub struct GlassLight {
+    /// From `Frame.glass_pipelines`.
+    pub pipelines: Vec<gpu.Pipeline>
+    /// Textures 8 and up.
+    pub maps: Vec<gpu.Sampled>
+    /// Buffers, behind the materials.
+    pub buffers: Vec<gpu.Buffer>
+    /// Numbers for uniform slot 3.
+    pub numbers: Vec<f32>
+}
+
+/// The buffer into which a compute pass appends lamps with `add_lamp`. The pass runs at `.Prepare` or
+/// `.Surface` and lists this name under `writes`. It is there when `plan.has(render.ADDED_LAMPS)`.
+pub const ADDED_LAMPS: str = "added lamps"
+
+/// Lamps that GPU passes may add in one frame. More are left out.
+pub const MOST_ADDED: u32 = 512
+```
+
+## `loan.blood`: What a game lends to a pass for one picture
+
+```blood
+/// Holds something that a game lent until the picture is drawn. The layer that draws it keeps one. The package's
+/// comment shows the whole way from a game to a pass.
+///
+/// The passes of a picture see what was lent for that picture and nothing older: `open` throws away what is left
+/// of the last one.
+pub linear struct Loan<T> {
+    // private state
+}
+
+pub fn Loan.new<T: std.Portable>() -> Loan<T>
+
+/// Takes in what the next picture shows. When a game lends twice, the last one counts.
+pub fn Loan.lend<T: std.Portable + std.Storable>(l: Loan<T>, move thing: T)
+
+/// Begins a picture: call it in `list`, once. False when nothing was lent since the last picture. Then nothing is
+/// there either.
+pub fn Loan.open<T: std.Portable>(l: Loan<T>) -> bool
+
+/// Reads what was lent for this picture: `lent.with { menu => menu.is_open() }`. `.None` when nothing is there.
+pub fn Loan.with<T: std.Portable + std.Storable, R>(l: Loan<T>, read: (T) -> R) -> Option<R>
+
+/// Takes it out, for the only pass or the last one that needs it.
+pub fn Loan.take<T: std.Portable + std.Storable>(l: Loan<T>) -> Option<T>
+
+/// Gives back what `take` gave out, for a pass that is drawn more than once for one picture, as a measuring tool
+/// does. The next `open` throws it away as before.
+pub fn Loan.put_back<T: std.Portable + std.Storable>(l: Loan<T>, move thing: T)
+
+/// Ends it. A layer's `defer` calls no generic function, so it goes through one of your own, as the package's
+/// example does.
+pub fn Loan.close<T: std.Portable>(move l: Loan<T>)
+
+/// The words for `Plan.refuse` when a layer is there and nothing was lent. `layer` is what `main` provides, and
+/// `call` is how a game lends.
+pub fn not_lent(layer: str, call: str) -> str
+```
+
+## `model.blood`: Models as plain data
+
+```blood
+/// A model: parts that each have one material. Space is right-handed with `+Y` up, in metres. The front
+/// of a triangle runs anticlockwise.
+pub struct Model {
+    pub parts: Vec<Part> = []
+    /// Parts index it. Without any, every part looks like `Material {}`.
+    pub materials: Vec<Material> = []
+    /// Materials index it.
+    pub pictures: Vec<Picture> = []
+}
+
+/// Triangles with one material. Every array but `indices` has one entry for each vertex, or is empty.
+pub struct Part {
+    pub positions: Vec<math.Vec3>
+    /// Empty makes smooth ones.
+    pub normals: Vec<math.Vec3> = []
+    /// Along `+U` of the texture. `cross(normal, tangent) * w` points up the picture, against `+V`, as in
+    /// glTF. So `w` is 1 unless the picture is mirrored. Normal maps need them.
+    pub tangents: Vec<math.Vec4> = []
+    /// `(0, 0)` is the top left corner of a picture.
+    pub uvs: Vec<math.Vec2> = []
+    /// Four joints that move each vertex, and how much each one counts. At most 256 joints.
+    pub joints: Vec<[u16; 4]> = []
+    pub weights: Vec<math.Vec4> = []
+    /// Three for each triangle.
+    pub indices: Vec<u32>
+    pub material: u32 = 0
+}
+
+/// Pixels of four bytes, the top row first.
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// How a surface covers what is behind it.
+@derive(Copy, Eq, Show)
+pub enum Cover {
+    Solid
+    /// There where alpha is at least this, and not there elsewhere. For leaves and fences.
+    Cut { from_: f32 }
+    /// As much there as the alpha of its colour says: ghosts that fade away, smoke, stains. A window is `Glass`.
+    Fade
+    /// Lets light through, which takes on the colour. The eye sees it so, and under `light.Dynamic` it also falls so on what stands
+    /// behind. What the glass mirrors keeps its full strength. `clear` is the share that passes: 1.0 is a window, and 0.3 is milk
+    /// glass. White glass has no colour.
+    ///
+    /// It counts on the side that its front faces, like everything with one side. A closed pane counts once from anywhere outside.
+    /// For a single sheet, or for a shade that one also sees from within, set `two_sided`. To let a pane fade away, lower
+    /// the alpha of the colour that the scene gives it.
+    Glass { clear: f32 }
+}
+
+/// How a surface reflects light: metallic and roughness, as in glTF. Colours are linear. A map
+/// multiplies its number, and names a place in `Model.pictures`.
+@derive(Copy)
+pub struct Material {
+    /// Its alpha counts with `Cut` and `Fade` alone. To see through a window, choose `cover: .Glass { clear: 0.9 }`.
+    pub color: sack.Color = sack.Color.WHITE
+    pub color_map: Option<u32> = .None
+    /// 0 for everything but bare metal, which is 1.
+    pub metallic: f32 = 0.0
+    /// 0 is a mirror and 1 is chalk.
+    pub roughness: f32 = 0.6
+    /// Roughness in green and metallic in blue.
+    pub kind_map: Option<u32> = .None
+    pub normal_map: Option<u32> = .None
+    pub normal_scale: f32 = 1.0
+    /// Corners that light from all around does not reach, in red.
+    pub occlusion_map: Option<u32> = .None
+    pub occlusion: f32 = 1.0
+    /// Light it gives off by itself. 1 is as bright as white paper in the same picture, by day and by night.
+    pub glow: sack.Color = sack.Color.BLACK
+    pub glow_map: Option<u32> = .None
+    pub cover: Cover = Cover.Solid
+    /// Shows both sides of its triangles.
+    pub two_sided: bool = false
+    /// Shows its colour and ignores light.
+    pub flat: bool = false
+    /// Places in a picture become `uv * scale + offset`.
+    pub scale: math.Vec2 = math.Vec2.ONE
+    pub offset: math.Vec2 = math.Vec2.ZERO
+}
+
+/// Says what is wrong with a model before a GPU reads past its end.
+pub fn Model.check(m: Model, name: str) fails { gpu.Error }
+
+/// A direction as two numbers from -1 to 1, as `fold` in `pass.slangh` makes them.
+pub fn fold(n: math.Vec3) -> math.Vec2
+
+/// Words in one vertex: position 3, texture place 2, folded normal 1, tangent 2.
+pub const VERTEX_WORDS: u64 = 8
+
+/// A box of these sides around the origin.
+pub fn Model.box(sides: math.Vec3 = math.Vec3.ONE, material: Material = Material {}) -> Model
+
+/// A flat square that faces up.
+pub fn Model.ground(side: f32 = 200.0, material: Material = Material { color: sack.Color { r: 0.42, g: 0.42, b: 0.4, a: 1.0 }, roughness: 0.92 }) -> Model
+
+/// A ball around the origin, with `rows` bands from pole to pole and twice as many around. It has
+/// `4 * rows * (rows - 1)` triangles. The middle of a picture lies on the side of `+Z`.
+pub fn Model.ball_of(radius: f32 = 0.5, rows: u32 = 24, material: Material = Material {}) -> Model requires rows >= 2
+```
+
+## `passes.blood`: The engine's own passes
+
+```blood
+pub layer Standard: Passes needs { Passes, gpu.Driver }
+
+/// The pipelines for see-through models under the light of this shader, for `GlassLight`.
+pub fn Frame.glass_pipelines(mut f: Frame, mut g: gpu.Gpu, name: str, light: () -> gpu.Shader) -> Vec<gpu.Pipeline> needs { gpu.Driver } fails { gpu.Error }
+```
+
+## `plan.blood`: The plan of a frame: which passes run, in which order, and what each one reads and writes
+
+```blood
+/// The place of a pass in the frame. Passes run in this order. Those at the same place run in the
+/// order they were added, except that a pass waits for the ones that make what it uses.
+@derive(Copy, Eq, Show)
+pub enum At {
+    /// Tables, simulation and culling, before anything is drawn.
+    Prepare
+    /// Solid things that a pass of your own draws, such as virtual geometry. Make `depth`, `surface`,
+    /// `albedo`, `glow` and `motion` here, before you hand `list` on. The engine then lights them and
+    /// draws its own models over the same depth.
+    Surface
+    /// Depth as the lights see it. Write `shadow` to add things that cast one.
+    Shadow
+    /// Solid things. The engine's pass here makes `hdr`, `ambient`, `surface`, `motion` and `depth`.
+    Opaque
+    /// What changes light from the surroundings: occlusion, bounced light, reflections. Write `ambient`.
+    Ambient
+    /// `ambient` joins `hdr`, and the sky fills what is empty.
+    Combine
+    /// Fog and clouds, over everything solid.
+    Air
+    /// See-through things and particles.
+    Through
+    /// Work on the whole of `hdr`: antialiasing, bloom, lens effects.
+    Lens
+    /// `hdr` becomes `picture`.
+    Tone
+    /// 2D things and text, on `picture`.
+    Overlay
+}
+
+/// How large a texture is, beside the picture.
+@derive(Copy, Eq, Show)
+pub enum Size {
+    Full
+    Half
+    Quarter
+    /// The three below follow the finished picture, also when `Plan.scale` draws the scene smaller.
+    Picture
+    HalfPicture
+    QuarterPicture
+    Fixed { width: u32, height: u32 }
+}
+
+/// Whether it follows the finished picture and not the size the scene is drawn at.
+pub fn Size.of_picture(s: Size) -> bool
+
+/// How a pass writes, which decides what its textures must allow.
+@derive(Copy, Eq, Show)
+pub enum By { Draw, Compute, Both }
+
+/// Something a pass makes: a texture, or a buffer when `bytes` or `per_pixel` is above 0. The renderer creates it,
+/// sizes it again with the window and frees it.
+@derive(Eq)
+pub struct Make {
+    pub name: str
+    pub format: gpu.Format = .Rgba16Float
+    pub size: Size = .Full
+    pub shape: gpu.Shape = .Flat
+    /// Slices of an array, or the depth of a volume.
+    pub layers: u32 = 1
+    pub mips: u32 = 1
+    /// More than 1 for a target whose edges have several samples: 2, 4 or 8. No pass can read it. Resolve it into
+    /// another texture.
+    pub samples: u32 = 1
+    /// Keeps last frame's too. A pass reads that as `NAME.last`.
+    pub keep: bool = false
+    pub bytes: u32 = 0
+    /// Bytes for each pixel of `size`, for a buffer that holds a record for each. Do not work them out from `Plan.width`:
+    /// a layer that lists its passes later may still have the scene drawn larger.
+    pub per_pixel: u32 = 0
+}
+
+/// What a pass says about itself.
+@derive(Eq)
+pub struct Pass {
+    pub name: str
+    pub at: At = .Lens
+    /// Names of what it reads. `NAME.last` is what a kept thing held one frame ago.
+    pub reads: Vec<str> = []
+    /// Names of what it changes and another pass has made.
+    pub writes: Vec<str> = []
+    /// What it creates.
+    pub makes: Vec<Make> = []
+    pub by: By = .Draw
+    /// For work that rarely changes, such as a table. The pass runs again only when this number
+    /// differs from the last time, and what it makes stays until then. 0 runs it every frame.
+    pub key: u64 = 0
+}
+
+/// How to add a pass: everything about it but the name.
+pub struct PassSpec {
+    pub at: At = .Lens
+    pub reads: Vec<str> = []
+    pub writes: Vec<str> = []
+    pub makes: Vec<Make> = []
+    pub by: By = .Draw
+    pub key: u64 = 0
+}
+
+/// What can be drawn here. A layer that would like more takes what fits, and says so with `Plan.note`.
+pub struct Limits {
+    /// The largest `Plan.scale` for this picture, and why it is not larger.
+    pub scale: f32 = 4.0
+    pub why: str = ""
+    /// How many samples a pixel the card has for edges, besides 1.
+    pub samples: Vec<u32> = [2, 4, 8]
+}
+
+/// The passes of one frame. A layer of `render.Passes` adds to it in `list`.
+pub struct Plan {
+    /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
+    pub space: bool = true
+    /// The size of the picture in pixels.
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    /// Differs whenever the light of the sky or the ground does. Passes that make tables of it use it as `key`.
+    pub sky_key: u64 = 1
+    /// Counts up by one each frame.
+    pub frame: u32 = 1
+    /// Draws the scene at this share of the picture's width and height, from 0.1 to 4. A pass that scales it to the
+    /// picture sets it in `list`.
+    pub scale: f32 = 1.0
+    /// Shifts the scene by a part of a drawn pixel, from -0.5 to 0.5. An antialiasing pass sets it in `list`.
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    /// Added to the mip level of every texture of a model. Below 0 is sharper.
+    pub mip_bias: f32 = 0.0
+    /// A later pass gathers several frames into one. Leaves far away are then drawn by chance, as often as they cover
+    /// a pixel.
+    pub gathers: bool = false
+    /// Draws the edges of the engine's own models with this many samples: 1, 2, 4 or 8.
+    pub samples: u32 = 1
+    pub limits: Limits = Limits {}
+    pub passes: Vec<Pass> = []
+    /// See `note`.
+    notes: Vec<str> = []
+    // private state
+}
+
+/// Stops the frame with a reason, for a layer that lacks what it needs. `draw` fails with the first one.
+pub fn Plan.refuse(mut p: Plan, why: str)
+
+/// Says something once that a person should know, while the frame is drawn all the same: that a setting does not fit
+/// here, and what is drawn instead. `Renderer.problems` has the line, and a game's window prints it.
+pub fn Plan.note(mut p: Plan, line: str)
+
+/// Adds a pass: `plan.pass("vignette", at: .Lens, writes: ["hdr"])`.
+pub fn Plan.pass(mut p: Plan, name: str, move how: PassSpec = PassSpec {})
+
+/// Takes a pass out, for a layer that does its work another way.
+pub fn Plan.drop(mut p: Plan, name: str)
+
+/// Whether some pass makes this.
+pub fn Plan.has(p: Plan, name: str) -> bool
+
+/// The texture that holds the finished picture. It comes from outside, so no pass makes it.
+pub const PICTURE: str = "picture"
+
+/// One texture or buffer of the frame, and where in the order it is alive.
+@derive(Eq)
+pub struct Need {
+    pub make: Make
+    pub maker: u64
+    /// The last pass that touches it, by its place in the order.
+    pub last: u64
+    pub sampled: bool = false
+    pub target: bool = false
+    pub written: bool = false
+    /// It outlives the frame: kept for the next one, or made by a pass that does not run each time.
+    pub stays: bool = false
+}
+
+/// A plan in the order it runs, with every name resolved.
+pub struct Order {
+    pub passes: Vec<Pass>
+    pub needs: Vec<Need>
+}
+
+/// Puts the passes in order and checks that each one finds what it reads. The message names the pass
+/// that asks and, where there is one, the pass that could help.
+pub fn Plan.order(p: Plan) -> Order fails { gpu.Error }
+pub fn At.rank(a: At) -> u64
+
+/// The pixels of a texture beside a picture of `width` by `height`.
+pub fn Size.pixels(s: Size, width: u32, height: u32) -> (u32, u32)
+
+/// The order as text, one pass a line: what it reads, then what it writes and makes.
+pub fn Order.text(o: Order) -> str
+
+/// Which needs may share one texture: for each, the number of its slot. Two share when they look the
+/// same and the first is finished before the second begins.
+pub fn Order.slots(o: Order) -> Vec<u64>
+```
+
+## `renderer.blood`: The renderer: it turns a `sack.Scene` into a picture
+
+```blood
+/// Everything the renderer keeps between frames.
+///
+/// ```
+/// let r = render.Renderer.open(mut g)?
+/// r.add_model(mut g, "models/fox.glb", fox)?
+/// r.draw(mut g, mut c, scene, picture)?
+/// ```
+pub struct Renderer {
+    pub frame: Frame
+    /// The name of a texture to show instead of the finished picture, such as `depth`. Empty shows the
+    /// picture.
+    pub show: str = ""
+    /// Seconds since the start, for passes that move by themselves. Whoever draws sets it.
+    pub time: f32 = 0.0
+    /// The camera has jumped: this frame uses nothing of the last one. It is false again after `draw`.
+    pub cut: bool = false
+    /// Shows 2D images in whole pixels, for pixel art.
+    pub pixel_art: bool = false
+    /// Shifts the picture by a part of a pixel, for an antialiasing pass. As a share of the picture.
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    /// Bytes of models and images that one frame copies to the GPU, of what `bring_model` and
+    /// `bring_image` took in. 8 MB, unless whoever draws changes it.
+    pub copy_per_frame: u64 = 8388608
+    // private state
+}
+
+/// Builds what every frame needs. Pipelines are built by the first frame that uses them.
+pub fn Renderer.open(mut g: gpu.Gpu) -> Renderer needs { gpu.Driver } fails { gpu.Error }
+
+/// Releases what the GPU does not own.
+pub fn Renderer.close(move r: Renderer, g: gpu.Gpu) needs { gpu.Driver }
+
+/// Shows a texture of the caller's wherever the scene names `path`. The caller keeps it alive.
+pub fn Renderer.use_image(mut r: Renderer, path: str, t: gpu.Texture)
+
+/// The images that passes asked for with `f.image` since the last call and nobody has brought. A host loads them
+/// and hands them over with `bring_image`.
+pub fn Renderer.take_wanted(mut r: Renderer) -> Vec<str>
+pub fn Renderer.has_image(r: Renderer, path: str) -> bool
+pub fn Renderer.has_model(r: Renderer, path: str) -> bool
+
+/// A texture of the last frame by its name, to read back in a test or a tool. Set `show` to the name
+/// first, or a later pass may have used its memory again.
+pub fn Renderer.texture(r: Renderer, name: str) -> Option<gpu.Texture>
+
+/// Models that the last scene drew and nobody has added. Pink boxes stand in for them.
+pub fn Renderer.missing(r: Renderer) -> Vec<str>
+
+/// What is wrong with the scenes drawn so far, oldest first, each line once, at most 32: lights that light nothing, more
+/// lamps than can shine, and settings that do not fit this card or this picture. A game without mistakes has none, so a
+/// test can say `assert r.problems().is_empty()`.
+pub fn Renderer.problems(r: Renderer) -> Vec<str>
+
+/// Forgets the problems, for a tool that has shown them.
+pub fn Renderer.clear_problems(mut r: Renderer)
+
+/// Bytes on the card for the textures and buffers of the frame's passes. Models, images and shadow maps of layers are not
+/// among them.
+pub fn Renderer.memory(r: Renderer) -> u64
+
+/// The passes of the last frame in their order, as text.
+pub fn Renderer.plan(r: Renderer) -> str
+
+/// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
+pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error }
+
+/// Draws a scene into a new picture and reads it back: rows from the top, four sRGB bytes a pixel. It
+/// waits for the GPU, so it is for tests and tools.
+pub fn Renderer.snapshot(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, width: u32, height: u32) -> Vec<u8> needs { gpu.Driver, Passes } fails { gpu.Error }
+
+/// What one pass costs.
+pub struct PassTime {
+    pub name: str
+    /// Recording it, in milliseconds.
+    pub cpu_ms: f32
+    /// Running it on the GPU, in milliseconds.
+    pub gpu_ms: f32
+}
+
+/// Measures every pass of a scene. SDL reads no GPU clocks, so each pass runs alone: once, and then
+/// `repeats` more times in one list. The difference, divided by `repeats`, is the pass without the cost
+/// of handing it over. The result is the median of five such pairs. Other programs that use the GPU add
+/// to it.
+///
+/// Three rows are not passes. `(gather)` is the CPU's work before them. `(all)` is every pass of one frame
+/// after another, measured the same way, so it should be near the sum of the others. `(empty)` is how long
+/// the program waits for a list with nothing in it, which is what the subtraction takes out.
+pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 8) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error }
+
+/// GPU milliseconds of one whole frame, without the tables that are made once. One frame is recorded `repeats` times in
+/// one list, so handing it over hardly counts. It is a single run: take several, and the lower quartile of them when
+/// other programs use the card, because they can only make a run longer.
+pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 4) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error }
+```
+
+## `shaders.blood`: `shaders`
+
+```blood
+/// `card_vs` of `shaders/card.slang`.
+pub fn card_vs() -> gpu.Shader
+
+/// `band_vs` of `shaders/card.slang`.
+pub fn band_vs() -> gpu.Shader
+
+/// `card_fs` of `shaders/card.slang`.
+pub fn card_fs() -> gpu.Shader
+
+/// `combine_fs` of `shaders/combine.slang`.
+pub fn combine_fs() -> gpu.Shader
+
+/// `cover_vs` of `shaders/cover.slang`.
+pub fn cover_vs() -> gpu.Shader
+
+/// `sky_fs` of `shaders/cover.slang`.
+pub fn sky_fs() -> gpu.Shader
+
+/// `cut_shadow_fs` of `shaders/cut_shadow.slang`.
+pub fn cut_shadow_fs() -> gpu.Shader
+
+/// `energy_cs` of `shaders/energy.slang`.
+pub fn energy_cs() -> gpu.Shader
+
+/// `environment_cs` of `shaders/environment.slang`.
+pub fn environment_cs() -> gpu.Shader
+
+/// `flat_vs` of `shaders/flat.slang`.
+pub fn flat_vs() -> gpu.Shader
+
+/// `flat_fs` of `shaders/flat.slang`.
+pub fn flat_fs() -> gpu.Shader
+
+/// `given_fs` of `shaders/given.slang`.
+pub fn given_fs() -> gpu.Shader
+
+/// `puff_vs` of `shaders/puff.slang`.
+pub fn puff_vs() -> gpu.Shader
+
+/// `puff_fs` of `shaders/puff.slang`.
+pub fn puff_fs() -> gpu.Shader
+
+/// `show_fs` of `shaders/show.slang`.
+pub fn show_fs() -> gpu.Shader
+
+/// `show_layers_fs` of `shaders/show_layers.slang`.
+pub fn show_layers_fs() -> gpu.Shader
+
+/// `rigid_vs` of `shaders/solid.slang`.
+pub fn rigid_vs() -> gpu.Shader
+
+/// `bent_vs` of `shaders/solid.slang`.
+pub fn bent_vs() -> gpu.Shader
+
+/// `rigid_shadow_vs` of `shaders/solid.slang`.
+pub fn rigid_shadow_vs() -> gpu.Shader
+
+/// `bent_shadow_vs` of `shaders/solid.slang`.
+pub fn bent_shadow_vs() -> gpu.Shader
+
+/// `solid_fs` of `shaders/solid_light.slang`.
+pub fn solid_fs() -> gpu.Shader
+
+/// `cut_fs` of `shaders/solid_light.slang`.
+pub fn cut_fs() -> gpu.Shader
+
+/// `whole_cut_fs` of `shaders/solid_light.slang`.
+pub fn whole_cut_fs() -> gpu.Shader
+
+/// `veil_fs` of `shaders/solid_light.slang`.
+pub fn veil_fs() -> gpu.Shader
+
+/// `glass_fs` of `shaders/solid_light.slang`.
+pub fn glass_fs() -> gpu.Shader
+
+/// `tone_fs` of `shaders/tone.slang`.
+pub fn tone_fs() -> gpu.Shader
+```
+
+## `thin.blood`: How a cut-out picture keeps its thickness in its smaller copies
+
+```blood
+/// What a material needs to be cut out as thick far away as near.
+@derive(Copy)
+pub struct Thin {
+    /// What the picture's own alpha is tested against in its copies, from mip 1 to mip 14, 8 bits each. The last two of
+    /// the 16 say how much of what is let through also passes a stricter test: halfway to 1, and at 1. A copy whose colour
+    /// has an alpha below 1 is tested so, and leaves with soft edges get thinner while they fade out.
+    pub cuts: [u32; 4] = [0; 4]
+    /// The share of the picture that is let through over its mean alpha. So far away that a pixel holds leaves and gaps
+    /// alike, a pixel is drawn as often as its alpha times this. 0 for a picture that is whole or empty: that has no gaps.
+    pub dots: f32 = 0.0
+    /// Width and height of the colour picture, 16 bits each.
+    pub sides: u32 = 0
+}
+```
+
+## `view.blood`: Where the picture is seen from, and the parts of the view that the sun's shadow maps cover
+
+```blood
+/// Metres to the nearest thing a picture shows. There is no farthest one: depth is `NEAR / distance`, so
+/// anything that draws with the same rule can share the engine's depth, such as `engine/vgeo`.
+pub const NEAR: f32 = 0.05
+
+/// The camera and light of one frame. Every shader reads it as `frame`, which `pass.slangh` describes.
+@derive(Copy)
+pub struct View {
+    pub to_clip: math.Mat4 = math.Mat4.IDENTITY
+    /// Without jitter. Last frame's never has any.
+    pub to_clip_now: math.Mat4 = math.Mat4.IDENTITY
+    pub to_clip_last: math.Mat4 = math.Mat4.IDENTITY
+    pub from_clip: math.Mat4 = math.Mat4.IDENTITY
+    pub to_view: math.Mat4 = math.Mat4.IDENTITY
+    pub eye: math.Vec3 = math.Vec3.ZERO
+    pub eye_last: math.Vec3 = math.Vec3.ZERO
+    pub fov: f32 = 1.0
+    /// The size the scene is drawn at.
+    pub width: u32 = 1
+    pub height: u32 = 1
+    /// The size of the finished picture. It is the larger one when `Plan.scale` is below 1.
+    pub picture_width: u32 = 1
+    pub picture_height: u32 = 1
+    /// Added to the mip level of every texture of a model.
+    pub mip_bias: f32 = 0.0
+    /// How far this frame's picture is shifted, as a share of the picture. An antialiasing pass sets it.
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    /// `Plan.gathers`.
+    pub gathers: bool = false
+    pub time: f32 = 0.0
+    pub dt: f32 = 0.0
+    pub sun: Option<Sun> = .None
+    pub sky: sack.Sky = sack.Sky {}
+    /// What `hdr` is multiplied by, now and one frame ago.
+    pub exposure: f32 = 1.0
+    pub exposure_last: f32 = 1.0
+    /// What a glow of 1 adds to `hdr`: `Scene.exposure`. The camera's own adapting leaves out what glows.
+    pub glow: f32 = 1.0
+    /// `Scene.adapts`. Off, no pass may change the exposure by itself either.
+    pub adapts: bool = true
+    pub frame: u32 = 0
+    /// False on the first frame and after a cut or a new size: what was kept is then of no use.
+    pub steady: bool = false
+    pub lights: u32 = 0
+}
+
+/// Light from very far away.
+@derive(Copy)
+pub struct Sun {
+    /// The way it shines.
+    pub toward: math.Vec3
+    /// Linear, on a surface that faces it.
+    pub light: math.Vec3
+    pub shadow: bool = true
+}
+
+/// A perspective view whose depth is `near / distance`: 1 at the near plane, and 0 infinitely far away.
+pub fn perspective(fov: f32, aspect: f32, near: f32) -> math.Mat4
+
+/// The view of a scene, following `last`.
+pub fn View.of(scene: sack.Scene, width: u32, height: u32, last: View, now: Moment) -> View
+
+/// What a frame knows besides its scene.
+@derive(Copy)
+pub struct Moment {
+    /// Seconds since the start.
+    pub time: f32 = 0.0
+    /// The camera jumped, so last frame's textures are of no use.
+    pub cut: bool = false
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    /// The size of the finished picture, when the scene is drawn at another one.
+    pub picture_width: u32 = 0
+    pub picture_height: u32 = 0
+    pub mip_bias: f32 = 0.0
+    pub gathers: bool = false
+}
+
+/// The numbers of `Frame` in `pass.slangh`, in its order.
+pub fn View.numbers(v: View) -> Vec<f32>
+
+/// The planes around what a matrix shows. A point is inside when `dot(n, p) + d >= 0` for all.
+@derive(Copy)
+pub struct Planes { pub all: [math.Vec4; 6] }
+pub fn Planes.of(m: math.Mat4) -> Planes
+
+/// Whether any of a ball may be inside.
+pub fn Planes.touch(p: Planes, at: math.Vec3, radius: f32) -> bool
+
+/// How many parts of the view have a shadow map of their own.
+pub const PARTS: u64 = 4
+
+/// Texels along one side of a shadow map.
+pub const MAP_SIDE: u32 = 2048
+
+/// Metres from the camera to where shadows end.
+pub const SHADOW_REACH: f32 = 80.0
+
+/// The sun's shadow maps for one view.
+@derive(Copy)
+pub struct Shadows {
+    /// World to the clip space of each map. Depth is ordinary here: 0 near the sun.
+    pub to_clip: [math.Mat4; 4] = [math.Mat4.IDENTITY; 4]
+    pub ends: [f32; 4] = [0.0; 4]
+    /// The size of one texel in metres.
+    pub texels: [f32; 4] = [1.0; 4]
+    /// How deep each map is along the light, in sides of the map.
+    pub deep: [f32; 4] = [1.0; 4]
+}
+
+/// Fits the maps to the view. `nearest` and `farthest` are how far the scene reaches along the light,
+/// measured from the origin, so that a thing behind the camera still casts its shadow.
+///
+/// Each part is a ball around its piece of the view, so its size does not change when the camera turns,
+/// and it moves in whole texels. The edges of shadows therefore stand still.
+pub fn Shadows.fit(v: View, sun: Sun, nearest: f32) -> Shadows
+
+/// The numbers of `Shadows` in `shadow.slangh`, in its order.
+pub fn Shadows.numbers(s: Shadows) -> Vec<f32>
+```
+
+## `world.blood`: The models, materials and lights of a frame in GPU buffers, and which of them each view shows
+
+```blood
+/// Views that choose what they draw: the camera first, then the sun's shadow maps.
+pub const VIEWS: u64 = 5
+
+/// Words in one instance. `solid.slang` describes them.
+pub const INSTANCE_WORDS: u64 = 40
+
+/// One part of a model in the shared buffers, with all that a draw needs.
+@derive(Copy)
+pub struct Piece {
+    pub first_index: u32
+    pub indices: u32
+    pub base_vertex: i32
+    /// Its row in the material buffer.
+    pub material: u32
+    pub bends: bool
+    pub two_sided: bool
+    /// 0 solid, 1 cut out, 2 faded, 3 glass.
+    pub mode: u32
+    /// Where a cut-out begins, or the share of light that passes glass.
+    pub cutoff: f32
+    pub thin: Thin
+    pub alpha: f32
+    pub scale: math.Vec2
+    pub offset: math.Vec2
+    /// Colour, roughness and metallic, normal, glow and occlusion.
+    pub maps: [gpu.Texture; 5]
+    /// Its material from far away.
+    pub mean: Mean = Mean {}
+}
+
+/// What `cut_shadow_fs` needs to know of a cut-out piece, as uniform 0 of the fragment shader.
+pub fn Piece.cut_numbers(x: Piece) -> Vec<f32>
+
+/// Whether it is drawn over the solid things, and not among them.
+pub fn Piece.see_through(x: Piece) -> bool
+
+/// A run in the list of visible instances. The last `mirrored` of them are mirrored, so what the camera sees of them has to
+/// be drawn with `gpu.GraphicsSpec.mirrored`. The runs of the shadow maps do not tell, because those show both sides.
+@derive(Copy)
+pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
+
+/// What the GPU knows of the scene. Later passes read the buffers.
+pub struct World {
+    /// 32 bytes a vertex: position, texture place, folded normal, tangent.
+    pub vertices: gpu.Buffer
+    /// 8 bytes a vertex, at the same places: four joints and four weights.
+    pub bends: gpu.Buffer
+    /// `u32`, from each piece's own first vertex.
+    pub indices: gpu.Buffer
+    /// 96 bytes a material.
+    pub materials: gpu.Buffer
+    /// 160 bytes an instance, those of one model side by side.
+    pub instances: gpu.Buffer
+    /// The visible instances of every view, one `u32` each. `run_of` says where each model's are.
+    pub visible: gpu.Buffer
+    /// Three rows a joint: the rest pose, then this frame's, then last frame's.
+    pub joints: gpu.Buffer
+    /// 64 bytes a light. The sun with the shadow is not among them.
+    pub lights: gpu.Buffer
+    /// Which of the lamps reach which place of the view, when a layer such as `engine/light` works that out.
+    pub lists: Option<LampLists> = .None
+    /// Light for see-through models, when a layer has better light than the renderer.
+    pub glass_light: Option<GlassLight> = .None
+    /// No other world of this device has the same. A layer that keeps something about the models looks at it, because a
+    /// second renderer counts its models from the start again.
+    pub number: u64
+    /// Models are on their way into the buffers in this frame, so nothing can be read back before the next one.
+    pub filling: bool = false
+    pub pieces: Vec<Piece> = []
+    pub shadows: Shadows = Shadows {}
+    /// Instances and lights in this frame.
+    pub count: u64 = 0
+    pub light_count: u64 = 0
+    /// How many of the instances are mirrored: those with an odd number of axes along which their size is below 0.
+    pub mirrored: u64 = 0
+
+    /// Memory for uploads, which stays from frame to frame. A pass that sends something calls `World.make_room`, queues
+    /// into this, and ends with `flush`.
+    pub staging: gpu.Staging
+
+    // One frame's numbers. They stay between frames, so no frame allocates.
+    /// What `instances` holds, `INSTANCE_WORDS` each.
+    pub words: Vec<u32> = []
+    /// What `lights` holds, 16 words each.
+    pub light_words: Vec<u32> = []
+    /// `Id.key` of the entity that has each of them, or 0. Their places change whenever a lamp comes or goes.
+    pub light_owners: Vec<u64> = []
+    /// The models that became whole since the last frame in 3D, each with its triangles in memory. A pass that needs them
+    /// takes them with `std.mem.take` and ends with `World.give_back`. Whoever comes later asks `World.read_back`.
+    pub arrived: Vec<Whole> = []
+    /// The ball around each instance: its middle, and its radius in `w`.
+    pub balls: Vec<math.Vec4> = []
+    // private state
+}
+
+pub fn World.open(mut g: gpu.Gpu) -> World needs { gpu.Driver } fails { gpu.Error }
+
+/// Releases what the GPU does not own.
+pub fn World.close(move w: World, g: gpu.Gpu) needs { gpu.Driver }
+
+/// Whether a model of this name is on the GPU.
+pub fn World.has(w: World, name: str) -> bool
+
+/// The box around a model at rest, in its own space. `.None` while it is not here.
+pub fn World.box_of(w: World, name: str) -> Option<math.Aabb>
+
+/// Where the visible instances of a model are, in the list of one view.
+pub fn World.run_of(w: World, view: u64, model: u64) -> Run
+
+/// How many models are on the GPU.
+pub fn World.models(w: World) -> u64
+
+/// The pieces of a model: the first, and how many.
+pub fn World.pieces_of(w: World, model: u64) -> (u64, u64)
+
+/// Instances that a view shows.
+pub fn World.shown_in(w: World, view: u64) -> u64
+
+/// Works out this frame's instances, lights, shadow maps and visible lists, and sends them to the GPU.
+pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View, listed: bool = false) needs { gpu.Driver } fails { gpu.Error }
+
+/// Makes sure that `staging` takes `bytes` before its next `flush`. Each upload may begin with a gap of 512 bytes.
+pub fn World.make_room(mut w: World, mut g: gpu.Gpu, bytes: u64) needs { gpu.Driver } fails { gpu.Error }
+```

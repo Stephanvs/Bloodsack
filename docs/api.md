@@ -1,13 +1,53 @@
-# API of the `sack` engine package
+# API of the engine
 
-This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` to rebuild it from
-`engine/sack`.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 122 types and 371 functions. `engine/platform` runs a
-game in a window on Windows.
+Each package has a list of its public types and functions, and a comment that says how to begin. A game from `sack new` has the packages that it uses, and `sack add phys3` brings one more.
 
-| Module | What it holds |
+| Package | What it is for | Its types and functions |
+|---|---|---|
+| `sack` | Bloodsack as an entity component system | below |
+| [`air`](../engine/air/package.blood) | Sky and air: the atmosphere of a planet, the sun, the moon and the stars, haze over distance, fog with light shafts, and clouds | [list](../engine/air/api.md) |
+| [`anim`](../engine/anim/package.blood) | Animation for 2D and 3D games | [list](../engine/anim/api.md) |
+| [`assets`](../engine/assets/package.blood) | Loading files into typed assets | [list](../engine/assets/api.md) |
+| [`bc`](../engine/bc/package.blood) | Block compression: pictures that a graphics card reads while they are packed | [list](../engine/bc/api.md) |
+| [`cine`](../engine/cine/package.blood) | Cameras and cutscenes for 2D and 3D | [list](../engine/cine/api.md) |
+| [`clusters`](../engine/clusters/package.blood) | Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw | [list](../engine/clusters/api.md) |
+| [`fx`](../engine/fx/package.blood) | Particle effects: described as plain data, baked to a flat binary form, and simulated from it | [list](../engine/fx/api.md) |
+| [`gpu`](../engine/gpu/package.blood) | The engine's own GPU contract | [list](../engine/gpu/api.md) |
+| [`gui`](../engine/gui/package.blood) | The UI kit: menus, settings, inventories, score displays, and labels over things in the game | [list](../engine/gui/api.md) |
+| [`headless`](../engine/headless/package.blood) | Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on | [list](../engine/headless/api.md) |
+| [`inspect`](../engine/inspect/package.blood) | Looks into a running game: why does this thing not do what I think? Namespace `inspect` | [list](../engine/inspect/api.md) |
+| [`jpeg`](../engine/jpeg/package.blood) | Reading JPEG pictures in steps, so that a large one does not hold up a frame | [list](../engine/jpeg/api.md) |
+| [`lens`](../engine/lens/package.blood) | The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film | [list](../engine/lens/api.md) |
+| [`light`](../engine/light/package.blood) | Light that follows whatever moves | [list](../engine/light/api.md) |
+| [`nav`](../engine/nav/package.blood) | Navigation and game AI for 2D and 3D games | [list](../engine/nav/api.md) |
+| [`net`](../engine/net/package.blood) | Multiplayer: what is shared between machines, a server with prediction and lag compensation, rollback for two to four players, and a simulated network to test on | [list](../engine/net/api.md) |
+| [`phys2`](../engine/phys2/package.blood) | 2D rigid bodies for platformers, physics puzzles and games seen from above | [list](../engine/phys2/api.md) |
+| [`phys3`](../engine/phys3/package.blood) | 3D rigid bodies: piles, characters, ragdolls, cars and triangle levels | [list](../engine/phys3/api.md) |
+| [`platform`](../engine/platform/package.blood) | The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence) | [list](../engine/platform/api.md) |
+| [`png`](../engine/png/package.blood) | Reading PNG pictures in steps, so that a large one does not hold up a frame | [list](../engine/png/api.md) |
+| [`profile`](../engine/profile/package.blood) | Adds up what the systems of a game cost, and shows it | [list](../engine/profile/api.md) |
+| [`rays`](../engine/rays/package.blood) | One scene for all rays | [list](../engine/rays/api.md) |
+| [`render`](../engine/render/package.blood) | The engine's renderer | [list](../engine/render/api.md) |
+| [`replay`](../engine/replay/package.blood) | Goes back and forth in a recorded run, compares two runs, and films one | [list](../engine/replay/api.md) |
+| [`scenery`](../engine/scenery/package.blood) | Shows what a game has besides models and sprites, in the same frame | [list](../engine/scenery/api.md) |
+| [`screen`](../engine/screen/package.blood) | Shows a game's menus: it draws what `engine/gui` built, over the engine's picture | [list](../engine/screen/api.md) |
+| [`soft`](../engine/soft/package.blood) | Cloth, ropes and soft bodies in 3D: flags, capes, rope bridges, jelly and tyres | [list](../engine/soft/api.md) |
+| [`sound`](../engine/sound/package.blood) | Bloodsack's sound | [list](../engine/sound/api.md) |
+| [`vfx`](../engine/vfx/package.blood) | Plays and draws the effects of `engine/fx` on the graphics card | [list](../engine/vfx/api.md) |
+| [`vgeo`](../engine/vgeo/package.blood) | Virtualized geometry on the GPU: scenes of hundreds of millions of triangles, drawn with as much detail as the screen can show | [list](../engine/vgeo/api.md) |
+| [`vorbis`](../engine/vorbis/package.blood) | Decodes OGG Vorbis files in plain Blood | [list](../engine/vorbis/api.md) |
+| [`worlds`](../engine/worlds/package.blood) | Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming | [list](../engine/worlds/api.md) |
+
+`blood show phys3.Body` prints one type or function with its comment, and `blood map --sig engine/phys3` the
+signatures of a package. Both also work in a game that has the package.
+
+# The package `sack`
+
+Every game has it. These are its 123 types and 308 functions, in the namespace `sack`.
+
+| File | What it holds |
 |---|---|
 | `marks` | The derives that say what a type is |
 | `world` | The world struct and its derive |
@@ -80,25 +120,6 @@ pub trait Entity {
 /// of them must be named `Part`, and the derive refuses another name.
 @deriver(sack.derive_part, outputs: ["default", "fn {T}_resources_need_derive_sack_Dump"])
 pub trait Part {}
-
-/// Called by derived code, so the compiler refuses a kind with a field that is not a component.
-pub fn one_component<T: Component>(_x: T) -> u64
-
-/// Called by derived code: how many components a kind inside a kind brings.
-pub fn one_kind<K: Entity>(x: K) -> u64
-
-/// Called by derived code, so the compiler refuses a store of something that is not a component.
-pub fn Store.holds_components<T: Component>(_s: Store<T>)
-
-/// Called by derived code, so the compiler refuses a queue of something that is not a kind of entity.
-pub fn Spawns.holds_entities<K: Entity>(_q: Spawns<K>)
-
-/// Called by derived code, so the compiler refuses a part with a resource that has no `sack.Dump`.
-pub fn holds_resource<T: Dump>(_x: T)
-
-/// Called by derived code, so the compiler refuses a struct that holds stores, queues, events or
-/// states and is not a part.
-pub fn holds_stores<P: Part>(_p: P)
 pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 pub fn derive_entity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
@@ -154,8 +175,9 @@ pub trait World {
     fn save(w: Self, mut out: Saver) fails { BadSnapshot } { fail unsaved() }
     /// Reads what `save` wrote over this world.
     fn load(mut w: Self, mut from: Loader) fails { BadSnapshot } { fail unsaved() }
-    /// Describes every field and the types in it.
-    fn shape(w: Self, mut out: Shapes) {}
+    /// Describes every field and the types in it. It needs no world, so the engine knows the shape before `start`
+    /// has built one.
+    fn shape(probe: Option<Self>, mut out: Shapes) {}
     /// Makes a run with `make`, lets `body` change it, and gives it back. Whatever starts a game for a type
     /// that it does not know, such as `sack.run`, does it in here.
     ///
@@ -221,25 +243,6 @@ pub struct Layout {
     // private state
 }
 
-/// Called by derived code. `name` is the type with its namespace.
-pub fn Layout.component(mut l: Layout, name: str, field: str, doc: str, fields: str)
-
-/// Called by derived code. `name` is the type with its namespace. So are the comma-separated types
-/// in `components` and `given`.
-pub fn Layout.kind(mut l: Layout, name: str, field: str, doc: str, components: str, given: str)
-
-/// Called by derived code. `name` is the event's type with its namespace.
-pub fn Layout.event(mut l: Layout, name: str, field: str, doc: str, fields: str)
-
-/// Called by derived code. `name` is the type with its namespace. The doc on the world's field wins
-/// over the doc on the type.
-pub fn Layout.resource(mut l: Layout, name: str, field: str, doc: str, type_doc: str, fields: str)
-
-/// Called by derived code. `world` is the type with its namespace.
-pub fn Layout.named(mut l: Layout, world: str)
-
-/// Called by derived code: the three things that `hold` and `reload` are given to call.
-pub fn made<W>(how: Headless, make: fn(Headless) -> Sim<W>) -> Sim<W>
 pub fn lend<W>(mut run: Sim<W>, body: (mut Sim<W>) -> ())
 pub fn reads(mut from: Loader, rest: (mut Loader) -> bool) -> bool
 
@@ -365,9 +368,6 @@ pub fn Entities.problems(es: Entities) -> Vec<str>
 
 /// Forgets the lines of `problems`.
 pub fn Entities.clear_problems(mut es: Entities)
-
-/// Called by derived code once every store has dropped the dead: their ids can be used again.
-pub fn Entities.retire(mut es: Entities)
 ```
 
 ## `store.blood`: Component storage and joins
@@ -393,9 +393,6 @@ pub fn Store.has<T>(s: Store<T>, e: Id) -> bool
 /// nothing changes. Otherwise the component goes when the running hook returns, and
 /// `Entities.problems` says so.
 pub fn Store.add<T>(mut s: Store<T>, e: Id, move x: T)
-
-/// Called by derived code: gives an entity that has just been made a component of its kind.
-pub fn Store.land<T>(mut s: Store<T>, e: Id, move x: T)
 
 /// Takes this component away from `e`. Does nothing when it has none.
 pub fn Store.remove<T>(mut s: Store<T>, e: Id)
@@ -428,22 +425,6 @@ pub fn Store.one<T>(s: Store<T>) -> Option<view T>
 /// Drops the components of entities that were killed.
 pub fn Store.purge<T>(mut s: Store<T>, es: Entities)
 
-/// Called by derived code when a hook has returned: drops the components of entities that were killed,
-/// and those that `add` gave to an entity that is not alive. `name` is what the world calls `T`.
-pub fn Store.settle<T>(mut s: Store<T>, mut es: Entities, name: str)
-
-/// Called by derived code: the component type's doc comment.
-pub fn Store.about<T: Dump>(_s: Store<T>) -> str
-
-/// Called by derived code: adds `name` when `e` has this component.
-pub fn Store.name_if<T>(s: Store<T>, e: Id, name: str, mut out: Vec<str>)
-
-/// Called by derived code: writes `,"name":value` when `e` has this component.
-pub fn Store.dump_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str)
-
-/// Called by derived code: `dump_if` without what has its default value.
-pub fn Store.brief_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str)
-
 /// Every entity that has an `A`, which the closure may change.
 pub fn each<A: Storable>(mut a: Store<A>, f: (Id, mut A) -> ())
 
@@ -466,6 +447,9 @@ pub fn both3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, mut b: Stor
 pub fn read<A: Storable>(a: Store<A>, f: (Id, A) -> ())
 
 /// Every entity that has an `A` and a `B`, to look at.
+///
+/// This and the other joins follow the store with the fewest entities, so two joins over different stores may go in
+/// another order. Do not match them by their place. Keep the id.
 pub fn read2<A: Storable, B: Storable>(a: Store<A>, b: Store<B>, f: (Id, A, B) -> ())
 
 /// Every entity that has an `A`, a `B` and a `C`, to look at.
@@ -504,19 +488,6 @@ pub fn Spawns.add<K>(mut q: Spawns<K>, move kind: K)
 /// `add`, handing over the new entity's id, for a component that links to it. The id is alive at
 /// once. Its components arrive with the flush, unless the entity is killed first.
 pub fn Spawns.spawn<K>(mut q: Spawns<K>, mut ids: Entities, move kind: K) -> Id
-
-/// Called by derived code: empties the queue and gives every entity in it an id.
-pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Id, K)>
-
-/// Called by derived code: turns the queue around, so that `next` hands over the oldest first and the
-/// queue keeps its memory. Says how many wait.
-pub fn Spawns.ready<K>(mut q: Spawns<K>) -> u64
-
-/// Called by derived code, as often as `ready` said: takes one out and gives it its id.
-pub fn Spawns.next<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> (Id, K)
-
-/// Called by derived code: the kind's doc comment.
-pub fn Spawns.about<K: Dump>(_q: Spawns<K>) -> str
 ```
 
 ## `events.blood`: Events between systems and modules
@@ -554,19 +525,6 @@ pub fn Events.send<T>(mut q: Events<T>, move event: T)
 /// Between two frames, as in a test after `Sim.step`, it is what `draw` last saw: everything sent
 /// since the picture before.
 pub fn Events.read<T>(q: Events<T>) -> [T]
-
-/// Called by derived code before the hook `stage` runs: sets out what the hook has not seen yet, and
-/// drops what every hook has.
-pub fn Events.begin<T>(mut q: Events<T>, stage: Stage)
-
-/// Called by derived code: writes the events that some hook has yet to see, as a list.
-///
-/// `Events` has no `sack.Dump` of its own. If it had one, a world would accept it inside a `Vec`,
-/// where no hook would ever set the events out.
-pub fn Events.dump_waiting<T: Dump>(q: Events<T>, key: str, mut out: str)
-
-/// Called by derived code: the event type's doc comment.
-pub fn Events.about<T: Dump>(_q: Events<T>) -> str
 ```
 
 ## `state.blood`: Game states and the gates that run systems by state
@@ -599,13 +557,6 @@ pub fn State.now<S: std.Clone>(s: State<S>) -> S
 /// Asks for the state `to`. It begins when the running hook returns. When systems of one hook ask for
 /// different states, the last one wins. Asking for the state the game is already in changes nothing.
 pub fn State.set<S: std.Clone>(mut s: State<S>, to: S)
-
-/// Called by derived code before the hook `stage` runs: begins the state that was asked for.
-pub fn State.begin<S: std.Clone>(mut s: State<S>, stage: Stage)
-
-/// Called by derived code: writes the state the game is in. `State` has no `sack.Dump` of its own, for
-/// the reason that `Events.dump_waiting` gives.
-pub fn State.dump_now<S: Dump>(s: State<S>, key: str, mut out: str)
 
 /// True in the first run of the hook that is in the state `x`. While the design tool is listing, it
 /// answers as `when` does.
@@ -665,9 +616,6 @@ pub fn Links.attach(mut l: Links, child: Id, parent: Id) -> bool
 /// Takes `child` off its parent. It stays where it is, and its own children stay on it.
 pub fn Links.detach(mut l: Links, child: Id)
 
-/// Called by derived code before the stores drop the dead: kills what hangs on them.
-pub fn Links.settle(mut l: Links, mut ids: Entities)
-
 /// Where a 2D thing is on its parent, and how it is turned against it. `sack.carry2` reads it.
 @derive(Copy, Component)
 pub struct Offset2 {
@@ -726,9 +674,6 @@ pub fn EditJob.is_done(x: EditJob) -> bool
 /// Makes the same change in one more world, which holds the same entities, such as the picture of a match.
 pub fn EditJob.also<W: World>(mut x: EditJob, mut w: W)
 
-/// Called by derived code: does what `x` says when it is about this store.
-pub fn Store.edit_if<T: Dump>(mut s: Store<T>, path: str, mut x: EditJob)
-
 /// Makes a change in a copy of a world, and says why it cannot be made, or nothing. A tool asks this before it promises
 /// something. A change of the game itself comes with `FrameIn.edits`, or no recording would know of it.
 pub fn edit_fault<W: World>(mut copy: W, e: Edit) -> str
@@ -785,7 +730,7 @@ pub struct Types {
 }
 
 /// The types of a world.
-pub fn types_of<W: World>(w: W) -> Types
+pub fn types_of<W: World>(_w: W) -> Types
 
 /// Whether somebody can change this field: a number, a text, yes or no, a vector, or one of several words.
 pub fn Types.opens(t: Types, component: str, field: str) -> bool
@@ -804,9 +749,6 @@ pub const MEASURES: bool = false // sack profile
 @derive(Copy)
 pub struct Reading { pub ns: u64 = 0, pub allocs: u64 = 0, pub bytes: u64 = 0 }
 
-/// Called by derived code in a build that measures.
-pub fn read_costs() -> Reading
-
 /// What one run of one system took, or of a whole hook.
 pub struct Cost {
     /// The function with its namespace: `foes.chase`. Empty for the hook itself, with all its systems. A text
@@ -822,12 +764,6 @@ pub struct Cost {
     /// For a hook: how long the measuring itself took in it. The other numbers are without that.
     pub measuring_ns: u64 = 0
 }
-
-/// Called by derived code in a build that measures: `system` ran from `since` until now.
-pub fn Schedule.spent(mut s: Schedule, system: str, since: Reading)
-
-/// Called by derived code in a build that measures: whether one more system may run.
-pub fn Schedule.has_turn(mut s: Schedule) -> bool
 
 /// Lets only the first `n` systems run that are called from now on, and leaves out the others. A tool runs a copy of
 /// a frame with one system more each time, and sees which one changed something. It works in a build that measures,
@@ -873,25 +809,9 @@ pub struct Schedule {
     // private state
 }
 
-/// Called by derived code: whether systems run now. Not while the design tool is listing them.
-pub fn Schedule.goes(s: Schedule) -> bool
-
-/// Called by derived code: true while the design tool is listing systems.
-pub fn Schedule.listing(s: Schedule) -> bool
-
-/// Called by derived code: true when a system is to be noted, while listing or while a test watches.
-pub fn Schedule.notes(s: Schedule) -> bool
-
 /// True when `cond` is. While the design tool is listing, a gate says yes and, in another run of the
 /// hook, no. So the systems behind it stay in the design table, and so do those behind an `else`.
 pub fn Schedule.when(mut s: Schedule, cond: bool) -> bool
-
-/// Called by derived code: records one system. `name` is the function with its namespace. `reads`,
-/// `writes` and `spawns` are comma-separated types with their namespaces.
-pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str)
-
-/// Called by derived code: adds to the system noted last the events it sends, comma-separated.
-pub fn Schedule.note_sends(mut s: Schedule, sends: str)
 
 /// A function with `@derive(sack.Unbound)` gains a twin, `Unbound_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
@@ -1001,7 +921,8 @@ pub struct Transform3 {
 }
 
 /// Models that every game has, 1 metre large and with their middle at the origin. `GROUND` is a square
-/// of 200 metres that faces up. They need no file.
+/// of 200 metres that faces up. They need no file. A door or a wall is a box with a `stretch`, which is then its sides
+/// in metres: `sack.Mesh { model: sack.BOX, stretch: math.Vec3.new(1.0, 2.2, 0.1) }`.
 pub const BOX: Model = Model { path: "sack/box" }
 pub const BALL: Model = Model { path: "sack/ball" }
 pub const GROUND: Model = Model { path: "sack/ground" }
@@ -1015,6 +936,8 @@ pub struct Joints { pub rows: Vec<math.Vec4> = [] }
 pub struct Mesh {
     pub model: Model
     pub color: Color = Color.WHITE
+    /// How often as wide, as high and as deep as the model it is drawn, before `Transform3` turns it.
+    pub stretch: math.Vec3 = math.Vec3.ONE
     /// Empty shows a model with joints in its rest pose.
     pub joints: Joints = Joints {}
 }
@@ -1249,7 +1172,11 @@ pub struct FrameIn {
     pub resized: Option<math.Vec2> = .None
     /// Files that a system asked for in an earlier frame.
     pub files: Vec<File> = []
+    /// The player closes the window. The game hears of it, and this frame is the last one.
     pub closed: bool = false
+    /// The run ends after this frame, and the game does not hear of it: a recording is over, or the frames that somebody
+    /// asked for.
+    pub ends: bool = false
     /// Asks for `FrameOut.snapshot`, the live state dump.
     pub snapshot: bool = false
     /// Components that somebody changes who looks into the game.
@@ -1275,7 +1202,7 @@ pub struct FrameOut {
     pub costs: Vec<Cost> = []
     /// Whether fixed steps can run: the game is neither paused nor away.
     pub running: bool = true
-    /// The run ends after this frame.
+    /// The game ends with this frame.
     pub last: bool = false
 }
 
@@ -1436,36 +1363,9 @@ pub fn about_of<T: Dump>(_x: T) -> str
 /// A value as JSON text.
 pub fn to_json<T: Dump>(x: T) -> str
 
-/// Called by derived code: appends text as it is.
-pub fn dump_raw(mut out: str, text: str)
-
-/// Called by derived code: writes `"key":value`.
-pub fn dump_member<T: Dump>(mut out: str, key: str, x: T)
-
 /// A struct becomes an object of its fields. An enum becomes the name of its variant: `"Point"`. With fields it
 /// is an object with that name: `{"Spot":{"cone":0.5}}`, or `{"Wait":[2.0]}` for fields without names.
 pub fn derive_dump(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
-
-/// Called by derived code: a copy, for a value with all its defaults.
-pub fn copy_of<T: std.Clone>(x: T) -> T
-
-/// Called by derived code: writes `"name":value` for a field without a default.
-pub fn brief_member<T: Dump>(mut out: str, name: str, x: T)
-
-/// Called by derived code: the same for a field with a default, and only when it differs from that.
-pub fn brief_other<T: Dump>(mut out: str, name: str, x: T, usual: T)
-
-/// Called by derived code: `save` for one field.
-pub fn save_member<T: Dump>(mut out: Saver, name: str, x: T) fails { BadSnapshot }
-
-/// Called by derived code: `load` for one field.
-pub fn load_member<T: Dump>(mut from: Loader, name: str) -> T fails { BadSnapshot }
-
-/// Called by derived code: `load_over` for one resource.
-pub fn load_member_over<T: Dump>(mut x: T, name: str, mut from: Loader) fails { BadSnapshot }
-
-/// Called by derived code: `load` for an enum whose number no variant has.
-pub fn no_variant<T>(number: u64, name: str) -> T fails { BadSnapshot }
 ```
 
 ## `saved.blood`: Private state in a snapshot
@@ -1510,20 +1410,6 @@ pub trait Saved {
     fn load_all(mut from: Loader, n: u64) -> Option<Vec<Self>> fails { BadSnapshot } { .None }
 }
 
-/// Called by derived code: `save` for one field that is `sack.Saved`.
-pub fn save_part<T: Saved>(mut out: Saver, name: str, x: T) fails { BadSnapshot }
-
-/// Called by derived code: `load` for one field that is `sack.Saved`.
-pub fn load_part<T: Saved>(mut from: Loader, name: str) -> T fails { BadSnapshot }
-
-/// Called by derived code: the items of an array.
-pub fn save_items<T: Saved>(mut out: Saver, name: str, xs: [T]) fails { BadSnapshot }
-
-/// Called by derived code: the items of an array after the first, which fills all of it before.
-pub fn load_items<T: Saved>(mut from: Loader, name: str, mut xs: [T]) fails { BadSnapshot }
-
-/// Called by derived code: describes one field that is `sack.Saved`.
-pub fn Shapes.part<T: Saved>(mut s: Shapes, name: str, many: u64)
 pub fn derive_saved(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 ```
 
@@ -1644,29 +1530,13 @@ pub fn Shapes.put(mut s: Shapes, text: str)
 /// Names the type `path`. When it is new, what follows describes it, up to `leave`.
 pub fn Shapes.enter(mut s: Shapes, path: str) -> bool
 
-/// Called by derived code for a type with arguments, whose name has them: `Bar<u32>`. Between this and
-/// `enter_named` comes the shape of each argument, with `Shapes.put(", ")` between two.
-pub fn Shapes.name(mut s: Shapes, path: str)
-
 /// `enter` for the name that began with `Shapes.name`.
 pub fn Shapes.enter_named(mut s: Shapes) -> bool
 pub fn Shapes.leave(mut s: Shapes)
 
-/// Called by derived code: describes one field.
-pub fn Shapes.field<T: Dump>(mut s: Shapes, name: str)
-
-/// Called by derived code: the shape of a type argument, as part of a name.
-pub fn Shapes.argument<T: Dump>(mut s: Shapes)
-
-/// Called by derived code: the same for a type that is `sack.Saved`.
-pub fn Shapes.saved_argument<T: Saved>(mut s: Shapes)
-
-/// Called by derived code: describes one field of the world, which `what` holds.
-pub fn Shapes.slot<T: Dump>(mut s: Shapes, field: str, what: str, _probe: Option<T>)
-
 /// Every type in a world and how it is saved, one line for each: `harm.Health = left: u64`. A tool reads a value in
 /// the bytes of a component with it.
-pub fn shape_of_world<W: World>(w: W) -> str
+pub fn shape_of_world<W: World>() -> str
 pub fn Entities.save(es: Entities, mut out: Saver)
 pub fn Entities.load(mut from: Loader) -> Entities fails { BadSnapshot }
 pub fn Store.save<T: Dump>(s: Store<T>, field: str, mut out: Saver) fails { BadSnapshot }
@@ -1677,11 +1547,6 @@ pub fn Events.save<T: Dump>(q: Events<T>, field: str, mut out: Saver) fails { Ba
 pub fn Events.load<T: Dump>(mut q: Events<T>, field: str, mut from: Loader) fails { BadSnapshot }
 pub fn State.save<S: Dump>(s: State<S>, field: str, mut out: Saver) fails { BadSnapshot }
 pub fn State.load<S: Dump + std.Clone>(mut s: State<S>, field: str, mut from: Loader) fails { BadSnapshot }
-pub fn Store.probe<T>(_s: Store<T>) -> Option<T>
-pub fn Spawns.probe<K>(_q: Spawns<K>) -> Option<K>
-pub fn Events.probe<T>(_q: Events<T>) -> Option<T>
-pub fn State.probe<S>(_s: State<S>) -> Option<S>
-pub fn probe_of<T>(_x: T) -> Option<T>
 ```
 
 ## `problems.blood`: What went wrong while a game runs
@@ -1734,8 +1599,6 @@ pub fn Problems.note(mut p: Problems, from: str, line: str)
 @derive(Saved)
 pub struct Missing {
     // Without a limit, because a later system may complete any number of entities.
-    /// The hook in which the package looked last.
-    @Saved(skip: "it counts the hooks of this run alone")
     // private state
 }
 
@@ -1766,6 +1629,9 @@ pub struct Trial {
     pub seed: u64 = 1
     /// Whether the game must go on from a snapshot. Say no while a module in it cannot be saved.
     pub snapshots: bool = true
+    /// The asset folder, as in `Headless.files`. With one, the game gets past its loading screen, and a file that it
+    /// asks for and that is not there is named.
+    pub files: Map<str, Vec<u8>> = Map.new()
 }
 
 /// Plays the game with random keys, pointer, sticks and frame times, and says what is wrong, one line
@@ -1856,7 +1722,8 @@ pub fn Timer.lasting(time: Time, seconds: f32) -> Timer
 pub fn Timer.start(mut t: Timer, time: Time, seconds: f32)
 pub fn Timer.running(t: Timer, time: Time) -> bool
 
-/// True at most once per `seconds`: `if held && reload.every(time, 0.15) { fire() }`.
+/// True at most once per `seconds`: `if held && reload.every(time, 0.15) { fire() }`. A new timer is true at once. To
+/// wait first, as an autosave does, call `start` on it in `Game.start`.
 pub fn Timer.every(mut t: Timer, time: Time, seconds: f32) -> bool
 
 /// A seeded generator (SplitMix64). `cx.rng` is the only source of chance a game can reach.
@@ -1893,6 +1760,8 @@ pub enum Button {
     PadL1, PadR1, PadL2, PadR2, PadL3, PadR3, PadStart, PadSelect,
 }
 
+/// Whether it is on a gamepad. The others are keys, and buttons of the mouse.
+pub fn Button.is_pad(b: Button) -> bool
 @derive(Copy, Eq, Show)
 pub enum Side { Left, Right }
 
@@ -1948,11 +1817,19 @@ pub struct Input {
     // private state
 }
 
+/// Whether it is down, or went down since this hook last ran. So a click that was over before the step began still
+/// fires a gun that asks `held`, and the next run of the hook sees it `released`. The two are never true together.
 pub fn Input.held(i: Input, b: Button) -> bool
 
 /// Went down since this hook last ran. Right in `fixed_update` and in `update`.
 pub fn Input.pressed(i: Input, b: Button) -> bool
+
+/// Came up since this hook last ran.
 pub fn Input.released(i: Input, b: Button) -> bool
+
+/// Whether it came up since this hook last ran, also when it had only just gone down. A game asks `released`, which waits
+/// for the next run then. This is for a package that goes through presses and releases one by one, such as a UI.
+pub fn Input.came_up(i: Input, b: Button) -> bool
 
 /// Whether buttons came up since this hook last ran although the player may still hold them: the window lost
 /// the focus, a gamepad was unplugged, or an older run goes on. `released` says yes for them, so nothing
@@ -2012,12 +1889,12 @@ pub fn Input.buttons_for(i: Input, a: Action) -> view Vec<Button> from
 /// Lets `buttons` do `a` from now on. An empty list turns the action off.
 pub fn Input.rebind(mut i: Input, a: Action, buttons: Vec<Button>)
 
-/// Lets `button` do `a` in place of those on the same device:
-/// a key or a mouse button leaves the pad button as it is, and the other way round.
+/// Lets `button` do `a` in place of those that did it on the same device. A new key leaves the button of the gamepad
+/// as it is, and the other way round: `cx.input.rebind_one(FIRE, b)`, with the `b` of `any_pressed`.
+///
+/// Space, Enter, the arrows, Tab and Escape work the menus of `engine/gui`, so an action on one of them does not fire
+/// while a menu has the focus.
 pub fn Input.rebind_one(mut i: Input, a: Action, button: Button)
-
-/// Whether it is on a gamepad.
-pub fn Button.is_pad(b: Button) -> bool
 
 /// Goes back to the buttons that `a` starts with.
 pub fn Input.reset_binding(mut i: Input, a: Action)
@@ -2241,6 +2118,8 @@ pub fn Scene.text(mut s: Scene, text: str, pos: math.Vec2, how: TextStyle = Text
 @derive(Copy)
 pub struct ModelStyle {
     pub color: Color = Color.WHITE
+    /// See `Mesh.stretch`: `scene.model(sack.BOX, place, stretch: DOOR)`.
+    pub stretch: math.Vec3 = math.Vec3.ONE
     /// See `Draw3.key`.
     pub key: u64 = 0
 }
@@ -2416,20 +2295,35 @@ pub struct Save {
 pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
 pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T)
 
+/// The key under which a host tells how long the game was away. It is with the saves, so a recording has it too.
+pub const AWAY_KEY: str = "sack/away"
+
+/// Seconds since the save data was last written, as the host found it at the start. 0 in the first run. A game reads no
+/// clock, so this is how an idle game knows what grew while nobody looked. Write something as the window closes, or it
+/// counts from the save before. In a test: `sack.headless(saves: [sack.SaveEntry { key: sack.AWAY_KEY, text: "3600" }])`.
+pub fn Save.away(s: Save) -> f64
+
 /// Saves the whole run under `key`, as it is after this frame: `save.keep_run("slot 1")`. The host stores it
-/// with the other save data. When it cannot be saved, `run_trouble` says why.
+/// with the other save data. When it cannot be saved, `run_trouble` says why. A run that `resume_run` goes on with in
+/// the same frame is not saved over.
+///
+/// It is for going on where the player stopped, and not for progress: a new version of the game with another
+/// component cannot read it. What has to outlive a version goes into `write`, where a field that an old save lacks gets
+/// its default value.
 pub fn Save.keep_run(mut s: Save, key: str)
 
-/// Goes on with the run that `keep_run` saved under `key`, after this frame. The save data itself stays as
-/// it is, and so do the player's keys, the volume and full screen. Without such a run, or with one of another version of the game, nothing happens but that
-/// `run_trouble` says why.
+/// Goes on with the run that `keep_run` saved under `key`, after this frame: in `start`, or when a menu asks. The save
+/// data itself stays as it is, and so do the player's keys, the volume and full screen. Without such a run, or with one
+/// of another version of the game, nothing happens but that `run_trouble` says why.
 pub fn Save.resume_run(mut s: Save, key: str)
 
 /// Whether there is a run under `key` that this version of the game can go on with. A menu shows "continue"
-/// then. A run from before a component was changed does not count, and `resume_run` would say what changed.
+/// then, and `start` may ask too. A run from before a component was changed does not count. `run_trouble` names it, and
+/// `resume_run` would say what changed.
 pub fn Save.has_run(s: Save, key: str) -> bool
 
-/// Why the last `keep_run` or `resume_run` did not work. Empty when it did.
+/// Why the last `keep_run` or `resume_run` did not work, or that there is a run which another version of the game
+/// saved. Empty when all is well.
 pub fn Save.run_trouble(s: Save) -> str
 
 /// What a host has to store, so that its file is as it was at this moment, when it has already stored what `later` has. An
@@ -2469,10 +2363,13 @@ pub struct Window {
 /// The window as it opens, before a game changes it.
 pub fn Window.new() -> Window
 
-/// Ends `run` after this frame.
+/// Ends the game with the next frame, which is the last one. `is_closing` says so to every hook in it, as it does when
+/// the player closes the window.
 pub fn Window.close(mut w: Window)
 
-/// Whether the game asked to end. The loop that runs a game looks at it after each frame.
+/// Whether this is the last frame, whoever ends the game: the player with the button of the window, or `close` in the
+/// frame before. Each hook hears it once. `fixed_update` hears it too, unless the game is paused. What the game saves now
+/// is stored: `if cx.window.is_closing() { cx.save.keep_run("run") }`.
 pub fn Window.is_closing(w: Window) -> bool
 
 /// The 2D camera. Aim `target`, and the engine moves `pos` after `update`.
@@ -2528,6 +2425,12 @@ pub struct FileHow {
     pub baked: str = ""
 }
 
+/// How a game reads a file.
+pub struct FileRead {
+    /// The game can do without it, such as a list of mods. Otherwise `cx.problems` names a file that is not there.
+    pub optional: bool = false
+}
+
 /// The files a game asked for. Paths use `/` and start at the game's asset folder.
 pub struct Files {
     // private state
@@ -2538,10 +2441,12 @@ pub struct Files {
 pub fn Files.has_folder(f: Files) -> bool
 
 /// The file at `path`, or `.None` while it is on its way. The first call asks for it. It stays here
-/// until `forget`, so later calls read nothing again.
-pub fn Files.read(mut f: Files, path: str) -> Option<view File> from
+/// until `forget`, so later calls read nothing again. One that cannot be read is named in `cx.problems`, unless the game
+/// says that it can do without: `files.read("mods.txt", optional: true)`.
+pub fn Files.read(mut f: Files, path: str, how: FileRead = FileRead {}) -> Option<view File> from
 
-/// Like `read`, and hands the file over when it is there. A call after that reads it again.
+/// Like `read`, and hands the file over when it is there. A call after that reads it again. It is for packages that load
+/// files, which say themselves what they lack.
 pub fn Files.take(mut f: Files, path: str, how: FileHow = FileHow {}) -> Option<File>
 
 /// Drops the file at `path`, so the next `read` asks for it again.
@@ -2591,11 +2496,18 @@ pub struct Sim<G> {
 /// `let t = sack.headless<Swarm>()`.
 pub fn headless<G: Game + World>(how: Headless = Headless {}) -> Sim<G>
 
+/// Whether the game has ended: the window was closed, or the game asked for it with `cx.window.close()`. Then `step` and
+/// `frame` do nothing more, and `relaunch` starts the game again.
+pub fn Sim.is_over<G>(t: Sim<G>) -> bool
+
 /// Runs `n` frames of exactly one fixed step each. The picture shows the last step exactly.
 pub fn Sim.step<G: Game + World>(mut t: Sim<G>, n: u64)
 
 /// Runs one frame of any length as a display would, for testing what depends on its rate.
 pub fn Sim.frame<G: Game + World>(mut t: Sim<G>, elapsed_ns: u64)
+
+/// The player closes the window: one last frame, in which `cx.window.is_closing()` says yes.
+pub fn Sim.close<G: Game + World>(mut t: Sim<G>)
 
 /// Runs a recording to its end. The answer can be stepped further. `files` stands in for the asset
 /// folder. A recording of a real run also says when each file arrived, and what was in it.
@@ -2638,6 +2550,9 @@ pub fn dump_at<G: Game + World>(steps: u64, how: Headless = Headless {}) -> str
 /// What is wrong with a recording, and in which line.
 @derive(Eq, Show)
 pub struct BadRecording { pub line: u64, pub why: str }
+
+/// The whole message: `line 7: ..`, or without a line when it is about the recording as a whole.
+pub fn BadRecording.text(e: BadRecording) -> str
 
 /// Everything a run needs to happen again: the seed, the saves, and what each frame brought.
 ///
@@ -2710,7 +2625,7 @@ pub fn Tape.last(mut t: Tape, seconds: f32) -> str
 
 /// A number for the shape of a world: the fields of every type in it, and in the types that those hold. A
 /// saved run or a recording that names another one was made with another version of the game.
-pub fn world_shape<W: World>(world: W) -> u64
+pub fn world_shape<W: World>() -> u64
 
 /// What to tell someone who runs a recording of another version of the game.
 pub const OTHER_VERSION: str = "this was recorded with another version of the game, so it may end differently"
@@ -2732,6 +2647,9 @@ pub fn Recording.frames_with(r: Recording, files: Map<str, Vec<u8>>) -> Vec<Fram
 ```blood
 @derive(Show)
 pub struct HostError { pub why: str }
+
+/// The whole message.
+pub fn HostError.text(e: HostError) -> str
 
 /// What the platform knows before the first frame.
 pub struct Boot {
@@ -2791,9 +2709,6 @@ pub fn Crew.begin_step(mut c: Crew, module: str, mut cx: Ctx, seconds: Option<f3
 /// See `Crew.step`. False when there was no first half. Then the module leaves the second half out.
 pub fn Crew.end_step(mut c: Crew, module: str, mut cx: Ctx) -> bool
 
-/// Called by derived code, with what `Heavy.share` returned.
-pub fn Crew.take(mut c: Crew, pieces: u64)
-
 /// What a module with work to share implements for its part. Nobody else calls these.
 pub trait Heavy {
     /// The part's `sack.Crew`: `p.crew`. By that field the engine finds the part.
@@ -2808,27 +2723,8 @@ pub trait Heavy {
     fn work(p: Self, mut desk: Self)
 }
 
-/// Called by derived code: how many pieces of this round belong to the part.
-pub fn pieces_of<P: Heavy>(p: P) -> u64
-
-/// Called by derived code: `Heavy.share`.
-pub fn share_part<P: Heavy>(mut p: P) -> u64
-
-/// Called by derived code: `Heavy.trade`.
-pub fn trade_part<P: Heavy>(mut p: P, mut desk: P, at: u64)
-
-/// Called by derived code: `Heavy.work`.
-pub fn work_part<P: Heavy>(p: P, mut desk: P)
-
-/// Called by derived code: all the work that waits in one part, on this thread. The rounds and the pieces are
-/// the same as on many.
-pub fn part_alone<P: Heavy>(mut p: P, mut desk: P)
-
 /// Nobody can make an empty world: see `World.no_default`.
 pub struct NoDesk {}
-
-/// Called by derived code.
-pub fn no_desk<W>() -> W fails { NoDesk }
 
 /// How `work_together` did the work.
 pub struct WorkedHow {

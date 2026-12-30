@@ -1,11 +1,11 @@
-# API of the `png` package
+# API of `png`
 
-This file is generated. Do not edit it. Run `python examples/asset_check/make_api.py` to write it again.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists all 11 public names, in the namespace `png`. The doc of
-`engine/png/package.blood` says how to start.
+Reading PNG pictures in steps, so that a large one does not hold up a frame. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 10
+functions of the package, in the namespace `png`.
 
-| Module | What it holds |
+| File | What it holds |
 |---|---|
 | `png` | The reader |
 
@@ -15,6 +15,9 @@ It lists all 11 public names, in the namespace `png`. The doc of
 /// Why a file is no picture. `why` says what is wrong with it.
 @derive(Eq, Show)
 pub struct Error { pub why: str }
+
+/// The whole message.
+pub fn Error.text(e: Error) -> str
 
 /// A picture on its way. Open it, call `step` until it says there is no more, then take the pixels.
 pub struct Reader {

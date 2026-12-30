@@ -1,11 +1,11 @@
-# API of the `sound` package
+# API of `sound`
 
-This file is generated. Do not edit it. Run `python examples/sound_check/make_api.py` to write it again.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists all 191 public names, in the namespace `sound`. The guide, with three programs to start from, is the
-doc of `engine/sound/package.blood`.
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 129
+functions of the package, in the namespace `sound`.
 
-| Module | What it holds |
+| File | What it holds |
 |---|---|
 | `clip` | Sounds in memory, and reading files |
 | `file` | Files that are decoded while they play |
@@ -33,6 +33,9 @@ doc of `engine/sound/package.blood`.
 /// A sound that cannot be used. `why` names what is wrong and what to do about it.
 @derive(Eq, Show)
 pub struct BadSound { pub why: str }
+
+/// The whole message.
+pub fn BadSound.text(e: BadSound) -> str
 
 /// The most frames `decode` makes: 45 minutes at 48000 frames a second. A small file can claim any length,
 /// so there has to be an end. Longer sounds play as a `File`.
@@ -139,12 +142,6 @@ pub struct Mixer {
     /// How many voices are heard at once. Beyond it, looping voices run on unheard and come back
     /// when there is room. Other voices end.
     pub limit: u64 = 96
-    @sack.Saved(skip: "an asset")
-    @sack.Saved(skip: "an asset")
-    @sack.Saved(skip: "an asset")
-    @sack.Saved(skip: "working memory of one block")
-    /// It has gone back, so a host may still answer for voices that this run does not have.
-    @sack.Saved(skip: "about the host, and not about the sound")
     // private state
 }
 
@@ -347,10 +344,6 @@ pub struct Stream {
     pub stereo: bool
     /// Starts again at the end of the file.
     pub looped: bool = false
-    @sack.Saved(skip: "made again from the header of the file")
-    @sack.Saved(skip: "made again from the headers of the file, and sent to its place by a mark")
-    @sack.Saved(skip: "room for one block")
-    @sack.Saved(skip: "written by the decoder: see `save_decoders`")
     // private state
 }
 
@@ -1016,9 +1009,15 @@ pub trait System {
 
 /// Follows 2D sources and the 2D ears.
 pub fn follow2(
+    transform: sack.Store<sack.Transform2>, source: sack.Store<Source>, ears: sack.Store<Ears>,
+    mut sounding: sack.Store<Sounding>, mut hearing: Hearing, mut mixer: Mixer, mut events: Events, time: sack.Time,
+)
 
 /// Follows 3D sources and the 3D ears.
 pub fn follow3(
+    transform: sack.Store<sack.Transform3>, source: sack.Store<Source>, ears: sack.Store<Ears>,
+    mut sounding: sack.Store<Sounding>, mut hearing: Hearing, mut mixer: Mixer, mut events: Events, time: sack.Time,
+)
 
 /// Moves the music on, mixes the samples of this step and hands them to the engine, which plays them.
 pub fn mix(mut mixer: Mixer, mut music: Music, mut block: Block, mut audio: sack.Audio, time: sack.Time)

@@ -1,13 +1,11 @@
 # API of the `retained-scene` sketch
 
-This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` to rebuild it from
-`docs/design/sketches/retained-scene/engine`.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists every public type and signature of the sketch's engine package. Everything is in the
-namespace `sack`. The sketch has 29 types and 39 functions. Bodies exist in the
+The 29 types and 39 functions of the sketch's engine package, in the namespace `sack`. Bodies exist in the
 sketch sources. Platform backends are stubs.
 
-| Module | What it holds |
+| File | What it holds |
 |---|---|
 | `runtime` | The contract, scheduling, sessions, and the platform boundary |
 | `scene` | Objects, collision queries, and cameras |

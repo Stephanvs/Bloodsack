@@ -109,17 +109,31 @@ fn Save.put(mut s: Save, key: str, text: str) {
     s.entries.push(SaveEntry { key: key.clone(), text: text.clone() })
 }
 
+/// The key under which a host tells how long the game was away. It is with the saves, so a recording has it too.
+pub const AWAY_KEY: str = "sack/away"
+
+/// Seconds since the save data was last written, as the host found it at the start. 0 in the first run. A game reads no
+/// clock, so this is how an idle game knows what grew while nobody looked. Write something as the window closes, or it
+/// counts from the save before. In a test: `sack.headless(saves: [sack.SaveEntry { key: sack.AWAY_KEY, text: "3600" }])`.
+pub fn Save.away(s: Save) -> f64 { std.f64.max(s.read<f64>(AWAY_KEY) ?? 0.0, 0.0) }
+
 /// Saves the whole run under `key`, as it is after this frame: `save.keep_run("slot 1")`. The host stores it
-/// with the other save data. When it cannot be saved, `run_trouble` says why.
+/// with the other save data. When it cannot be saved, `run_trouble` says why. A run that `resume_run` goes on with in
+/// the same frame is not saved over.
+///
+/// It is for going on where the player stopped, and not for progress: a new version of the game with another
+/// component cannot read it. What has to outlive a version goes into `write`, where a field that an old save lacks gets
+/// its default value.
 pub fn Save.keep_run(mut s: Save, key: str) { if !s.keeping.contains(key) { s.keeping.push(key.clone()) } }
 
-/// Goes on with the run that `keep_run` saved under `key`, after this frame. The save data itself stays as
-/// it is, and so do the player's keys, the volume and full screen. Without such a run, or with one of another version of the game, nothing happens but that
-/// `run_trouble` says why.
+/// Goes on with the run that `keep_run` saved under `key`, after this frame: in `start`, or when a menu asks. The save
+/// data itself stays as it is, and so do the player's keys, the volume and full screen. Without such a run, or with one
+/// of another version of the game, nothing happens but that `run_trouble` says why.
 pub fn Save.resume_run(mut s: Save, key: str) { s.resuming = .Some(key.clone()) }
 
 /// Whether there is a run under `key` that this version of the game can go on with. A menu shows "continue"
-/// then. A run from before a component was changed does not count, and `resume_run` would say what changed.
+/// then, and `start` may ask too. A run from before a component was changed does not count. `run_trouble` names it, and
+/// `resume_run` would say what changed.
 pub fn Save.has_run(s: Save, key: str) -> bool {
     // A menu asks in every frame, and a run can be a million characters long, so only the first are read. They
     // look the same in JSON.
@@ -127,8 +141,25 @@ pub fn Save.has_run(s: Save, key: str) -> bool {
     false
 }
 
-/// Why the last `keep_run` or `resume_run` did not work. Empty when it did.
-pub fn Save.run_trouble(s: Save) -> str { s.trouble.clone() }
+/// Why the last `keep_run` or `resume_run` did not work, or that there is a run which another version of the game
+/// saved. Empty when all is well.
+pub fn Save.run_trouble(s: Save) -> str {
+    if !s.trouble.is_empty() { return s.trouble.clone() }
+    for e in s.entries { if is_run(e.text) && !s.has_run(e.key) { return "${foreign_run(e.key)}, so this one cannot go on with it" } }
+    ""
+}
+
+priv fn foreign_run(key: str) -> str { "the run under `$key` was saved by another version of the game" }
+
+/// Whether the JSON text of an entry is a run that `keep_run` saved. The number of its shape stands behind the mark, and a
+/// text that a game saves itself may begin with the mark alone.
+priv fn is_run(text: str) -> bool {
+    let at = 1 + RUN_MARK.len()
+    if !text.starts_with("\"$RUN_MARK") { return false }
+    let i = at
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+    i > at && i < text.len() && text.byte(i) == ':'
+}
 
 const RUN_MARK: str = "run:"
 
@@ -145,27 +176,46 @@ priv fn run_as_json(shape: u64, bytes: [u8]) -> str {
     out.into_str_lossy()
 }
 
-/// Does what `keep_run` and `resume_run` asked for, once a frame is over.
+/// Does what `keep_run` and `resume_run` asked for, once a frame is over. The run to go on with is read before
+/// anything is saved, and stays as it is. A new timer for an autosave fires in the first step, so without that the run
+/// from yesterday would be gone.
 priv fn save_or_resume<G: World>(mut world: G, mut cx: Ctx) {
     let keys = std.mem.take(mut cx.save.keeping)
-    if !keys.is_empty() {
-        match try snapshot(world, cx) {
-            .Ok(bytes) => {
-                let text = run_as_json(cx.save.shape, bytes)
-                for key in keys { cx.save.put(key, text) }
-                cx.save.trouble = ""
-            }
-            .Err(e) => {
-                cx.save.trouble = "the run could not be saved: ${e.text()}"
-                // The player's progress is at stake, so this one does not wait for a game that asks.
-                let line = cx.save.trouble.clone()
-                cx.problems.note("sack", line)
-            }
-        }
-    }
-    if std.mem.take(mut cx.save.resuming) is .Some(key) {
+    let resuming = std.mem.take(mut cx.save.resuming)
+    // Also a run of another version: it cannot go on, and it is not for this frame to delete it.
+    if resuming is .Some(key) && cx.save.entries.any({ e => e.key == key && is_run(e.text) }) { keys.retain { k => k != key } }
+    if !keys.is_empty() { save_runs(world, mut cx, keys) }
+    if resuming is .Some(key) {
+        let there = false
+        for e in cx.save.entries { if e.key == key && is_run(e.text) { there = true } }
         let went = try resume(mut world, mut cx, key)
         cx.save.trouble = if went is .Err(e) { "the saved run could not go on: ${e.text()}" } else { "" }
+        // Without a run there is nothing to lose. With one the player's progress is at stake.
+        if went.is_err() && there {
+            let line = cx.save.trouble.clone()
+            cx.problems.note("sack", line)
+        }
+    }
+}
+
+priv fn save_runs<G: World>(world: G, mut cx: Ctx, keys: Vec<str>) {
+    match try snapshot(world, cx) {
+        .Ok(bytes) => {
+            let text = run_as_json(cx.save.shape, bytes)
+            for key in keys {
+                for e in cx.save.entries {
+                    if e.key == key && is_run(e.text) && !cx.save.has_run(key) { cx.problems.note("sack", "${foreign_run(key)}, and `keep_run` has saved over it. Ask `save.run_trouble()` first, and keep what has to outlive a version with `save.write`") }
+                }
+                cx.save.put(key, text)
+            }
+            cx.save.trouble = ""
+        }
+        .Err(e) => {
+            cx.save.trouble = "the run could not be saved: ${e.text()}"
+            // The player's progress is at stake, so this one does not wait for a game that asks.
+            let line = cx.save.trouble.clone()
+            cx.problems.note("sack", line)
+        }
     }
 }
 
@@ -224,16 +274,22 @@ pub struct Window {
     /// Pixels in one point: 1 on a plain display, 2 on many laptops. The engine keeps it. Multiply
     /// sizes on screen by it, so that text is as large everywhere.
     pub scale: f32 = 1.0
+    /// This frame is the last one.
     priv closing: bool = false
+    /// The game asked to end, so the next frame is the last one.
+    priv leaving: bool = false
 }
 
 /// The window as it opens, before a game changes it.
 pub fn Window.new() -> Window { Window {} }
 
-/// Ends `run` after this frame.
-pub fn Window.close(mut w: Window) { w.closing = true }
+/// Ends the game with the next frame, which is the last one. `is_closing` says so to every hook in it, as it does when
+/// the player closes the window.
+pub fn Window.close(mut w: Window) { w.leaving = true }
 
-/// Whether the game asked to end. The loop that runs a game looks at it after each frame.
+/// Whether this is the last frame, whoever ends the game: the player with the button of the window, or `close` in the
+/// frame before. Each hook hears it once. `fixed_update` hears it too, unless the game is paused. What the game saves now
+/// is stored: `if cx.window.is_closing() { cx.save.keep_run("run") }`.
 pub fn Window.is_closing(w: Window) -> bool { w.closing }
 
 /// The 2D camera. Aim `target`, and the engine moves `pos` after `update`.

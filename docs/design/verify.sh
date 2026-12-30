@@ -2,8 +2,8 @@
 # Usage: docs/design/verify.sh [--write]
 #
 # Checks that code quoted through include markers in docs/design/*.md and
-# docs/design/sketches/*.md still matches its source, that docs/api.md matches
-# engine/sack, and that each api-NAME.md matches its sketch. Then it runs `blood check`
+# docs/design/sketches/*.md still matches its source, and that the lists of public types and functions match every
+# engine package and sketch (docs/api.py). Then it runs `blood check`
 # and `blood test` at the repository root and in every sketch workspace. It runs
 # engine/refusals.sh, engine/net/refusals.sh and engine/render-refusals.sh, and `blood check` in every
 # fixture under sketches/refusals, where the compiler must refuse with the text in expect.txt. It runs the
@@ -127,14 +127,11 @@ for ws in docs/design/sketches/*/workspace.blood docs/design/sketches/refusals/*
 	fi
 done
 
-python3 docs/design/gen_api.py engine/sack "$tmp"
-refresh "$tmp" docs/api.md
-
-for engine in docs/design/sketches/*/engine; do
-	name=$(basename "$(dirname "$engine")")
-	python3 docs/design/gen_api.py "$engine" "$tmp"
-	refresh "$tmp" "docs/design/api-$name.md"
-done
+if [ "$mode" = write ]; then
+	python3 docs/api.py || status=1
+else
+	python3 docs/api.py --check || status=1
+fi
 
 for doc in docs/design/*.md docs/design/sketches/*.md; do
 	if [ -f "$doc" ]; then

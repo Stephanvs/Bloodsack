@@ -1,11 +1,11 @@
-# API of the `vorbis` package
+# API of `vorbis`
 
-This file is generated. Do not edit it. Run `python examples/sound_check/make_api.py` to write it again.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists all 22 public names, in the namespace `vorbis`. The guide, with three programs to start from, is the
-doc of `engine/vorbis/package.blood`.
+Decodes OGG Vorbis files in plain Blood. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 15
+functions of the package, in the namespace `vorbis`.
 
-| Module | What it holds |
+| File | What it holds |
 |---|---|
 | `vorbis` | The decoder |
 | `headers` | What a file says about itself |
@@ -104,6 +104,9 @@ pub struct Bad {
     /// The byte of the file at which it was noticed.
     pub at: u64
 }
+
+/// The whole message: `byte 58: ..`.
+pub fn Bad.text(e: Bad) -> str
 
 /// What the first header says.
 @derive(Copy, Eq, Show)

@@ -1,0 +1,1306 @@
+# API of `worlds`
+
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
+
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 136
+functions of the package, in the namespace `worlds`.
+
+| File | What it holds |
+|---|---|
+| `part` | What this package stores in a game's world, and what a game asks of it |
+| `auto` | Automatic tiles: the author paints "wall", and rules about the neighbours choose the piece of wall |
+| `bake` | The baked form of a level: one block of bytes that loads without reading text or comparing names |
+| `build` | Tile maps and ground as components, described in a level as plain values and built when they arrive |
+| `collapse` | Wave function collapse: fills a map so that every two neighbours fit, after rules or after an example |
+| `collision` | The solid cells of a layer as few shapes: boxes for square grids, and outlines for every grid |
+| `erosion` | Rain and landslides that wear ground down |
+| `grid` | The three grids a tile map can have, and the way between cells and places in the world |
+| `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
+| `levels` | The derive that lets a world take levels |
+| `load` | Loading a level into a world, and writing a world as a level |
+| `lod` | Levels of detail for ground, without cracks |
+| `parse` | The reader of the text format |
+| `pass` | One walk over the fields of an entity type, which reads them from text, writes them as text, or does the same with bytes |
+| `problem` | What is wrong with a level, where it is, and what to write instead |
+| `regions` | Regions of a world: patches of land with borders like those on a map, each with a climate |
+| `rooms` | Rooms and corridors: a floor plan where every room can be reached |
+| `scatter` | Plants and rocks on the ground, by rules, with even gaps between them |
+| `stream` | Streaming: only the part of a level near the viewers is awake, so a world can be larger than a frame allows |
+| `terrain` | Ground as a field of heights: changes while the game runs, holes, rays, normals and materials |
+| `tiled` | Reads maps of the Tiled map editor in its open JSON format (`.tmj` and `.tsj`) |
+| `tiles` | Tile sets and tile maps: layers of cells in chunks, animated tiles, and changes while the game runs |
+| `unfold` | Unfolds a level: every prefab is replaced by what it holds, every override lands where its path points, and every placement knows its parent and its place |
+| `write` | The writer of the text format |
+
+## `part.blood`: What this package stores in a game's world, and what a game asks of it
+
+```blood
+/// An entity that a level placed.
+@derive(sack.Component)
+pub struct Placed {
+    /// Its full name: `gate`, or `west.bulb` for the `bulb` in the prefab placement `west`. Often empty.
+    pub name: str = ""
+    pub tags: Vec<str> = []
+    /// Its place in the unfolded level.
+    pub spot: u32 = 0
+}
+
+/// Everything this module stores. A game puts one in its world: `pub worlds: worlds.Part = worlds.Part {}`.
+@derive(sack.Part)
+pub struct Part {
+    pub placed: sack.Store<Placed> = sack.Store.new()
+    /// Tile maps and ground, as a level describes them and as `System_for_build` made them.
+    pub tile_plan: sack.Store<TilePlan> = sack.Store.new()
+    pub tile_map: sack.Store<TileMap> = sack.Store.new()
+    pub ground_plan: sack.Store<GroundPlan> = sack.Store.new()
+    pub ground: sack.Store<Terrain> = sack.Store.new()
+    pub stage: Stage = Stage {}
+}
+
+/// Which level is loaded, who has which name, and what went wrong.
+@derive(sack.Saved)
+pub struct Stage {
+    /// The name of the level that was loaded last.
+    pub level: str = ""
+    /// The problems of the last `worlds.open`, as text. Empty when it worked.
+    pub problem: str = ""
+    // private state
+}
+
+/// The entity with this name: `w.worlds.find("gate")`.
+pub fn Part.find(p: Part, name: str) -> Option<sack.Id>
+
+/// The entities with this tag, in the order they were loaded.
+pub fn Part.tagged(p: Part, tag: str) -> Vec<sack.Id>
+
+/// Whether the entity has this tag.
+pub fn Part.has_tag(p: Part, e: sack.Id, tag: str) -> bool
+
+/// This module's systems.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Part, mut cx: sack.Ctx)
+}
+
+/// What the last `worlds.open` found wrong, line by line: the place, the mistake and the fix, and under it the
+/// line of the file. Empty when it worked.
+pub fn Part.problems(p: Part) -> Vec<str>
+
+/// Forgets what the last `worlds.open` found wrong.
+pub fn Part.clear_problems(mut p: Part)
+
+/// Shows the problems of the last `worlds.open` on the screen, one line of text each, and passes them on to
+/// `cx.problems`. Call it from `draw`: `worlds.System_for_show_problem(w.worlds, mut cx)`.
+pub fn show_problem(stage: Stage, mut ui: sack.Ui, mut problems: sack.Problems)
+```
+
+## `auto.blood`: Automatic tiles: the author paints "wall", and rules about the neighbours choose the piece of wall
+
+```blood
+/// Which neighbours belong to the same ground, one bit each, clockwise from the top.
+pub const NORTH: u32 = 1
+pub const NORTH_EAST: u32 = 2
+pub const EAST: u32 = 4
+pub const SOUTH_EAST: u32 = 8
+pub const SOUTH: u32 = 16
+pub const SOUTH_WEST: u32 = 32
+pub const WEST: u32 = 64
+pub const NORTH_WEST: u32 = 128
+
+/// What a rule wants of one neighbour.
+@derive(Copy, Eq, sack.Saved)
+pub enum Want { Any, Same, Other }
+
+/// A rule: the tiles to choose from when the neighbours fit. The first rule that fits counts.
+@derive(Eq, sack.Saved)
+pub struct AutoRule {
+    /// In the order of the bits: up, up right, right, and on clockwise.
+    pub around: [Want; 8]
+    /// One of these tiles, by the place of the cell, so a wall is not the same tile everywhere.
+    pub tiles: Vec<u32>
+}
+
+/// How an automatic ground chooses its tiles.
+@derive(Eq, sack.Saved)
+pub enum AutoKind {
+    /// 47 tiles, for edges and corners. The tile for a set of neighbours is `blob_index` of their bits.
+    Blob
+    /// 16 tiles, for edges only. The bits are 1 up, 2 right, 4 down and 8 left.
+    Edges
+    /// 64 tiles for hexagons, one bit for each neighbour in the order of `Grid.neighbours`.
+    HexEdges
+    /// Rules of the author's own, the first that fits.
+    Rules(Vec<AutoRule>)
+}
+
+/// One automatic ground of a tile set.
+@derive(Eq, sack.Saved)
+pub struct Auto {
+    pub name: str
+    pub kind: AutoKind
+    /// Its first tile, for all kinds but `Rules`. The others follow in order.
+    pub first: u32 = 0
+    /// Other tiles that count as the same ground, such as a door in a wall.
+    pub also: Vec<u32> = []
+}
+
+/// A rule from a picture of the nine cells, the top row first: `rule("?#? #x. ?.?", [7])`. `#` is the same
+/// ground, `.` is another one, `?` is any, and the middle is the cell itself. `.None` for another picture.
+pub fn rule(picture: str, tiles: [u32]) -> Option<AutoRule>
+
+/// The neighbours that matter to a blob tile. A corner shows only when both edges beside it are the same ground.
+pub fn blob_mask(around: u32) -> u32
+
+/// Which of the 47 blob tiles fits the neighbours: 0 stands alone, and 46 is surrounded. The order is that of
+/// the bits, counted over the masks that `blob_mask` leaves.
+pub fn blob_index(around: u32) -> u32
+
+/// The number of the automatic ground with this name.
+pub fn TileSet.auto(s: TileSet, name: str) -> Option<u64>
+
+/// Paints one cell with an automatic ground, and fits the cells around it. `ground` is `set.auto("wall")`.
+pub fn TileMap.paint(mut m: TileMap, layer: u64, x: i32, y: i32, ground: u64)
+
+/// Empties a cell, and fits the automatic cells around it.
+pub fn TileMap.erase(mut m: TileMap, layer: u64, x: i32, y: i32)
+
+/// Chooses the tile of every automatic cell in a box again. Call it after changing many cells with `set`.
+pub fn TileMap.fit(mut m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i32)
+```
+
+## `bake.blood`: The baked form of a level: one block of bytes that loads without reading text or comparing names
+
+```blood
+/// A baked level in memory, checked and ready to load. `worlds.stream` reads placements from one too.
+@derive(sack.Saved)
+pub struct Baked {
+    pub name: str = ""
+    // private state
+}
+
+/// How many entities it makes.
+pub fn Baked.len(b: Baked) -> u64
+
+/// Bakes a level for the world `W`.
+pub fn bake<W: Levels + sack.World>(level: Level) -> Vec<u8> fails { Bad }
+
+/// Reads the bytes of `bake`. It fails for bytes that are damaged, and for bytes that were baked for other
+/// entity types than those of `W`.
+pub fn unbake<W: Levels>(bytes: [u8]) -> Baked fails { Bad }
+
+/// Loads a level from the bytes of `bake`. With damaged bytes, nothing is loaded.
+pub fn load_baked<W: Levels + sack.World>(mut w: W, bytes: [u8]) fails { Bad }
+```
+
+## `build.blood`: Tile maps and ground as components, described in a level as plain values and built when they arrive
+
+```blood
+/// What a sign in the rows of a tile map stands for.
+@derive(Eq, sack.Dump)
+pub struct Sign {
+    pub sign: str
+    /// The name of a tile of the set, or of an automatic ground.
+    pub tile: str
+}
+
+/// A tile map as a level describes it.
+@derive(sack.Component)
+pub struct TilePlan {
+    /// The name of a tile set that the game gave to `Part.add_set`.
+    pub set: str
+    pub grid: GridKind = GridKind.Square
+    pub cell: math.Vec2 = math.Vec2.ONE
+    pub legend: Vec<Sign> = []
+    /// The top row first. The lower left sign is the cell `(0, 0)`.
+    pub rows: Vec<str> = []
+}
+
+/// Ground as a level describes it: hills from noise, worn down by rain and slides.
+@derive(Copy, sack.Component)
+pub struct GroundPlan {
+    pub seed: u32 = 1
+    /// Cells on a side, raised to a power of two.
+    pub size: u32 = 256
+    /// Units between two heights.
+    pub spacing: f32 = 2.0
+    pub height: f32 = 60.0
+    /// The width of the largest hills.
+    pub wide: f32 = 260.0
+    pub ridges: f32 = 0.6
+    /// Drops of rain.
+    pub rain: u32 = 0
+    /// Slopes above this angle slide, in degrees. 0 lets none slide.
+    pub slide: f32 = 0.0
+}
+
+/// Builds the ground of a plan. The same plan gives the same ground.
+pub fn GroundPlan.build(g: GroundPlan) -> Terrain
+
+/// Builds the tile map of a plan. It returns what it could not use: signs without a tile, and tiles that the set
+/// does not have.
+pub fn TilePlan.build(p: TilePlan, set: TileSet) -> (TileMap, Vec<str>)
+
+/// Gives the game a tile set that levels can name.
+pub fn Part.add_set(mut p: Part, move set: TileSet)
+
+/// Builds the tile map or the ground of every entity that has a plan and nothing built yet. A plan that names a
+/// set or a tile that is not there is reported in `stage.problem`.
+pub fn build(tile_plan: sack.Store<TilePlan>, mut tile_map: sack.Store<TileMap>, ground_plan: sack.Store<GroundPlan>, mut ground: sack.Store<Terrain>, mut stage: Stage)
+```
+
+## `collapse.blood`: Wave function collapse: fills a map so that every two neighbours fit, after rules or after an example
+
+```blood
+/// Which tiles may lie beside which.
+pub struct Fits {
+    /// The cells that can stand in the result.
+    pub cells: Vec<Cell> = []
+    /// How often each is wanted, next to the others.
+    pub weights: Vec<f32> = []
+    // private state
+}
+
+/// No tiles yet. Add some, then say what fits.
+pub fn Fits.new(cells: [Cell]) -> Fits
+
+/// Lets `b` lie to the right of `a`. Both are places in `cells`.
+pub fn Fits.allow_right(mut f: Fits, a: u64, b: u64)
+
+/// Lets `b` lie above `a`.
+pub fn Fits.allow_above(mut f: Fits, a: u64, b: u64)
+
+/// Learns from an example. It cuts the layer into squares of `size` by `size` cells that overlap, and two
+/// squares fit when they agree where they overlap. So every two neighbours of a result are neighbours in the
+/// example, and shapes up to `size` cells carry over. Size 1 looks at pairs only, 2 keeps lines and corners,
+/// and 3 keeps small rooms. A square is wanted as often as it is there. Squares with an empty cell teach nothing.
+///
+/// With `mirrored`, the example counts mirrored left to right too. That teaches more from a small example, and suits
+/// tiles that look the same both ways, such as grass.
+pub fn learn(m: TileMap, layer: u64, size: u32 = 2, mirrored: bool = false) -> Fits
+
+/// How to fill.
+pub struct Filling {
+    pub seed: u64 = 1
+    pub width: u32 = 32
+    pub height: u32 = 32
+    /// The right edge fits the left one, and the top fits the bottom, so the result repeats without a seam.
+    pub wraps: bool = false
+    /// Cells that are given: `(x, y, cell)`.
+    pub given: Vec<(u32, u32, Cell)> = []
+    /// How often to start again when a cell has nothing left to be.
+    pub tries: u32 = 30
+}
+
+/// A result, row by row from the bottom.
+pub struct Filled {
+    pub width: u32
+    pub height: u32
+    pub cells: Vec<Cell>
+    /// How many tries it took.
+    pub tries: u32
+}
+
+/// Why nothing came out.
+@derive(Copy, Eq, Show)
+pub enum NoFill {
+    /// There are no tiles, or the map has no cells or more than a million.
+    Nothing
+    /// The given cells, or the rules, leave a cell without a tile from the start.
+    Impossible
+    /// Every try ended in a cell with nothing left. More tries or more pairs that fit help.
+    Stuck { tries: u32 }
+}
+
+/// The whole message.
+pub fn NoFill.text(e: NoFill) -> str
+
+/// Fills a map. Any two neighbours of the result are a pair that `f` allows.
+pub fn fill(f: Fits, how: Filling) -> Filled fails { NoFill }
+
+/// Draws a result into a layer, with its lower left cell at `(x, y)`.
+pub fn Filled.draw(r: Filled, mut m: TileMap, layer: u64, x: i32, y: i32)
+```
+
+## `collision.blood`: The solid cells of a layer as few shapes: boxes for square grids, and outlines for every grid
+
+```blood
+/// A box along the axes, in the world.
+@derive(Copy, Eq)
+pub struct Box2 { pub min: math.Vec2, pub max: math.Vec2 }
+
+/// A closed line around solid ground. Anticlockwise around the outside, and clockwise around a hole in it, so
+/// the solid side is always on the left.
+pub struct Outline {
+    pub points: Vec<math.Vec2>
+    pub is_hole: bool
+}
+
+/// The full cells of a square grid as boxes that do not overlap and cover exactly those cells. Many cells
+/// become few boxes. Tiles with a shape of their own are in `TileMap.shapes`. Other grids have no boxes along
+/// the axes and return none. Use `outlines` for them.
+pub fn TileMap.boxes(m: TileMap, layer: u64) -> Vec<Box2>
+
+/// `boxes` for the cells of one chunk, to build again after `Chunk.version` changed.
+pub fn TileMap.chunk_boxes(m: TileMap, layer: u64, chunk_x: i32, chunk_y: i32) -> Vec<Box2>
+
+/// `boxes` for the cells from `(x0, y0)` to `(x1, y1)`, both included.
+pub fn TileMap.boxes_in(m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<Box2>
+
+/// The solid shapes of the tiles that have one of their own, each anticlockwise.
+pub fn TileMap.shapes(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>>
+
+/// The lines around the full cells, on any grid. Cells that touch only at a corner get lines of their own.
+pub fn TileMap.outlines(m: TileMap, layer: u64) -> Vec<Outline>
+```
+
+## `erosion.blood`: Rain and landslides that wear ground down
+
+```blood
+/// Rain: drops run downhill, take ground where they are fast and drop it where they are slow.
+///
+/// Each drop follows the method of Hans Theobald Beyer, "Implementation of a method for hydraulic erosion"
+/// (2015). What a drop still carries at its end is laid down where it ends, so the ground keeps its mass.
+@derive(Copy)
+pub struct Rain {
+    pub seed: u64 = 1
+    /// How many drops fall. About one for each cell gives clear valleys.
+    pub drops: u32 = 60000
+    /// Cells that a drop runs at most.
+    pub steps: u32 = 40
+    /// How far a drop keeps its way instead of running straight down, from 0 to 1.
+    pub inertia: f32 = 0.05
+    /// How much ground water can carry.
+    pub capacity: f32 = 5.0
+    /// How fast it takes ground, from 0 to 1.
+    pub wear: f32 = 0.3
+    /// How fast it lays ground down, from 0 to 1.
+    pub settle: f32 = 0.3
+    /// The part of a drop that dries in one cell.
+    pub dry: f32 = 0.015
+    /// Cells around a drop that it takes ground from. More gives wider valleys.
+    pub radius: u32 = 3
+}
+
+/// Lets rain fall on the ground. Returns how much ground moved, as height times cells.
+pub fn Terrain.rain(mut t: Terrain, r: Rain = Rain {}) -> f64
+
+/// Lets ground slide where it is steeper than `angle` degrees, `rounds` times. Cliffs become slopes of rubble.
+/// Returns how much ground moved, as height times cells.
+pub fn Terrain.slide(mut t: Terrain, angle: f32 = 38.0, rounds: u32 = 30) -> f64
+
+/// All ground above height 0, as height times cells. Rain and slides keep it.
+pub fn Terrain.mass(t: Terrain) -> f64
+```
+
+## `grid.blood`: The three grids a tile map can have, and the way between cells and places in the world
+
+```blood
+/// How the cells of a map lie in the world.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum GridKind {
+    /// Cell `(x, y)` covers the box from `(x, y)` to `(x + 1, y + 1)`, times the cell size.
+    Square
+    /// Squares seen from above at an angle, as diamonds.
+    Isometric
+    /// Hexagons with a corner at the top. Every second row stands half a cell to the right.
+    HexPointy
+    /// Hexagons with an edge at the top. Every second column stands half a cell higher.
+    HexFlat
+}
+
+/// A grid: its kind and the size of one cell. The size of a diamond or a hexagon is that of the box around it.
+@derive(Copy, Eq, sack.Saved)
+pub struct Grid {
+    pub kind: GridKind = GridKind.Square
+    pub cell: math.Vec2 = math.Vec2.ONE
+    /// For hexagons: the rows or columns with an even number are the shifted ones, and not those with an odd one.
+    pub even: bool = false
+}
+
+pub fn Grid.square(size: f32) -> Grid
+pub fn Grid.isometric(w: f32, h: f32) -> Grid
+pub fn Grid.hex(w: f32, h: f32) -> Grid
+
+/// The middle of a cell in the world.
+pub fn Grid.center(g: Grid, x: i32, y: i32) -> math.Vec2
+
+/// The cell that a place in the world is in.
+pub fn Grid.cell_at(g: Grid, p: math.Vec2) -> (i32, i32)
+
+/// The cells that share an edge with this one: four, or six for hexagons. Clockwise from the top, or from
+/// the top right for hexagons with a corner at the top.
+pub fn Grid.neighbours(g: Grid, x: i32, y: i32) -> Vec<(i32, i32)>
+
+/// The outline of a cell in the world, anticlockwise.
+pub fn Grid.outline(g: Grid, x: i32, y: i32) -> Vec<math.Vec2>
+```
+
+## `level.blood`: A level as data: named placements, prefabs, groups and settings, read from text or built by code
+
+```blood
+/// A level. `worlds.parse` reads one from text, `worlds.Level.new` starts an empty one, and
+/// `level.text()` writes it.
+pub struct Level {
+    pub name: str = ""
+    /// The file it came from, for messages.
+    pub file: str = ""
+    // private state
+}
+
+/// An empty level to fill from code.
+pub fn Level.new(name: str) -> Level
+
+/// A value for `Level.set`, as the text format has them.
+pub enum Value {
+    Number(f64)
+    Text(str)
+    /// `true`, `false`, `none`, or a variant of an enum.
+    Word(str)
+    /// Another placement, by name: `@gate`.
+    Link(str)
+    List(Vec<Value>)
+}
+
+/// Names one placement of a level that code builds.
+@derive(Copy, Eq)
+pub struct Spot {
+    // private state
+}
+
+/// Adds a placement: `level.place("Rock", "boulder")`. `kind` is an entity type of the game or a
+/// prefab, and an empty name means none. Nothing is checked before the level is loaded.
+pub fn Level.place(mut l: Level, kind: str, name: str = "") -> Spot
+
+/// Adds a placement inside another one, whose place it moves with.
+pub fn Level.place_in(mut l: Level, parent: Spot, kind: str, name: str = "") -> Spot
+
+/// Starts a prefab. Fill it with `place_in`, then place it by its name.
+pub fn Level.prefab(mut l: Level, name: str) -> Spot
+
+/// Puts a placement at a place in 2D.
+pub fn Level.at2(mut l: Level, s: Spot, at: math.Vec2)
+
+/// Puts a placement at a place in 3D.
+pub fn Level.at3(mut l: Level, s: Spot, at: math.Vec3)
+
+/// Sets one value of a placement: `level.set(rock, "velocity.x", .Number(60.0))`. It replaces the value
+/// that has this key.
+pub fn Level.set(mut l: Level, s: Spot, key: str, value: Value)
+
+/// Takes the prefabs of another level, such as a file of parts that many levels share. A prefab this
+/// level already has stays as it is.
+pub fn Level.take_prefabs(mut l: Level, from: Level)
+
+/// How many placements the file itself has, without what prefabs unfold to.
+pub fn Level.len(l: Level) -> u64
+```
+
+## `levels.blood`: The derive that lets a world take levels
+
+```blood
+/// A world that levels can be loaded into: `@derive(sack.World, worlds.Levels)`.
+///
+/// The derive reads what the world already says. Every `sack.Spawns<K>` queue in it, also in a part, names
+/// an entity type `K` that a level may place. The fields of `K`, of its components and of what is in them
+/// are the keys a level may set. A resource of the world is what `settings` may set. There is nothing to
+/// register, and a wrong name in a level is found by comparing it with these names.
+///
+/// The world holds a `worlds.Part`. A world that streams holds a `worlds.Attic` of its own type too:
+///
+/// ```blood
+/// @derive(sack.World, worlds.Levels)
+/// pub struct Harbour {
+/// pub ids: sack.Entities = sack.Entities.new()
+/// pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+/// pub worlds: worlds.Part = worlds.Part {}
+/// pub asleep: worlds.Attic<Harbour> = worlds.Attic.new()
+/// pub new_gates: sack.Spawns<Gate> = sack.Spawns.new()
+/// }
+/// ```
+///
+/// These types can stand in a level: numbers, `bool`, `str`, `math.Vec2`, `math.Vec3`, `math.Quat`,
+/// `sack.Color`, `sack.Id` as `@name`, enums, structs, and `Option` and `Vec` of any of them. A field of
+/// another type, and a struct whose fields are private, such as `sack.Timer`, keeps its default.
+@deriver(worlds.derive_levels, uses: [sack.Id, sack.World, worlds.Pass, std.Option])
+pub trait Levels {
+    /// The names of the entity types, with commas.
+    fn kinds(probe: Option<Self>) -> str
+    /// Walks over one entity of the type `kind`, and gives it its components when the walk is ready.
+    fn place(mut w: Self, kind: u64, e: sack.Id, mut p: Pass)
+    /// Walks over the resource `name`. False when there is none.
+    fn setting(mut w: Self, name: str, mut p: Pass) -> bool
+    /// The names of the resources that settings can change, with commas.
+    fn setting_names(probe: Option<Self>) -> str
+    /// Which of the entity types has the components of `e`, or `std.u64.MAX`.
+    fn kind_of(w: Self, e: sack.Id) -> u64
+    /// A new entity.
+    fn spawn(mut w: Self) -> sack.Id
+    /// Whether an entity lives.
+    fn alive(w: Self, e: sack.Id) -> bool
+    /// Exchanges the world's `worlds.Part`.
+    fn swap_part(mut w: Self, mut part: Part)
+    /// Exchanges the world's `worlds.Attic`. False when it has none.
+    fn swap_attic(mut w: Self, mut attic: Attic<Self>) -> bool
+    /// Puts an attic with an empty shelf in the place of the one it has. False when it has none.
+    fn clear_attic(mut w: Self) -> bool
+    /// Moves every component of `e` to the other world.
+    fn carry(mut w: Self, mut to: Self, e: sack.Id)
+    /// Moves every transform by `by`.
+    fn shift_origin(mut w: Self, by: math.Vec3)
+    /// Where `e` is, when it has a transform.
+    fn where_is(w: Self, e: sack.Id) -> Option<math.Vec3>
+    /// Hangs `child` on `parent`, at a place seen from it.
+    fn hang(mut w: Self, child: sack.Id, parent: sack.Id, at: Local)
+    /// What the world lacks for `hang`, and how to add it. Empty when it lacks nothing.
+    fn cannot_hang(probe: Option<Self>) -> str
+    /// An empty world of this type, after `body` has changed it. It is made in here for the reason that
+    /// `sack.World.hold` gives.
+    fn blank(body: (mut Self) -> ()) -> Self
+    /// Reads a world that `sack.World.save` wrote, and puts it on the attic's shelf.
+    fn read_shelf(mut attic: Attic<Self>, mut from: sack.Loader) fails { sack.BadSnapshot }
+}
+
+pub fn derive_levels(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+```
+
+## `load.blood`: Loading a level into a world, and writing a world as a level
+
+```blood
+/// Reads `text` and loads it into the world: every placement becomes an entity with its components.
+///
+/// With a mistake in the text, nothing is loaded and `w.worlds.stage.problem` says what to change.
+/// `worlds.System_for_show_problem` puts that on the screen. Use `worlds.load` to handle it in code.
+pub fn open<W: Levels + sack.World>(mut w: W, text: str, file: str = "")
+
+/// What is wrong with `text` as a level of the world `W`, or an empty text. A test of a game's level is one line:
+///
+/// `assert worlds.report<Rocks>(LEVEL) == ""`
+pub fn report<W: Levels + sack.World>(text: str, file: str = "") -> str
+
+/// Compares a level with the types of the world `W`, without loading it.
+pub fn check<W: Levels + sack.World>(level: Level) fails { Bad }
+
+/// Loads a level into the world. It is checked first, so a level with a mistake changes nothing. The
+/// entities are there at once, and `w.worlds.find("gate")` gives them by name.
+///
+/// Two levels can be loaded into one world. A name that both have means the entity of the later one.
+///
+/// A placement inside another one hangs on it in the world's `sack.Links`, and dies with it. `sack.carry2` or
+/// `sack.carry3` moves it along. Call that after what moves the parents.
+pub fn load<W: Levels + sack.World>(mut w: W, level: Level) fails { Bad }
+
+/// The world as a level: every entity that has the components of an entity type becomes a placement, with
+/// what differs from the type's defaults. So a level can start as code that spawns, and go on as text:
+///
+/// `let text = worlds.capture(mut w, "cave").text()`
+///
+/// An entity that fits no type of the world is left out. A child is written where it stands, without its
+/// parent. A component that was added while the game ran is not written, because no entity type has it.
+/// The world stays as it is.
+pub fn capture<W: Levels + sack.World>(mut w: W, name: str) -> Level
+
+/// The entity types a level of the world `W` can place, with every key and its default value, in the format
+/// of a level. Give it to whoever writes the level, a person or an agent.
+pub fn guide<W: Levels>() -> str
+```
+
+## `lod.blood`: Levels of detail for ground, without cracks
+
+```blood
+/// How ground is divided.
+@derive(Copy)
+pub struct Detail {
+    /// Cells on a side of the smallest patch: 8, 16 or 32.
+    pub patch: u32 = 16
+    /// The distance up to which the ground has all its detail. It is raised to four patches when it is less.
+    pub near: f32 = 0.0
+}
+
+/// A part of the ground to draw: `cells` by `cells` quads that are `step` heights wide, from height `(x, z)` on.
+@derive(Copy, Eq)
+pub struct Patch {
+    /// The first height it covers.
+    pub x: u32
+    pub z: u32
+    /// Heights between two of its vertices: 1, 2, 4 and so on.
+    pub step: u32
+    /// Quads on a side.
+    pub cells: u32
+    pub level: u32
+    /// Between these distances its vertices move to the next level.
+    pub morph_from: f32
+    pub morph_to: f32
+}
+
+/// Triangles as three indices each, for upload or for a file.
+pub struct GroundMesh {
+    pub positions: Vec<math.Vec3> = []
+    pub normals: Vec<math.Vec3> = []
+    pub indices: Vec<u32> = []
+}
+
+/// The patches to draw for a viewer at `eye`. They cover all of the ground once.
+pub fn Terrain.patches(t: Terrain, eye: math.Vec3, d: Detail = Detail {}) -> Vec<Patch>
+
+/// How far a vertex of a patch has moved to the next level: 0 not at all, 1 all the way.
+pub fn Patch.morph(p: Patch, distance: f32) -> f32
+
+/// Where the vertex `(i, j)` of a patch is, for a viewer at `eye`. A vertex shader does the same.
+pub fn Terrain.vertex(t: Terrain, p: Patch, i: u32, j: u32, eye: math.Vec3) -> math.Vec3
+
+/// The mesh of the ground for a viewer at `eye`, as one list of triangles that face up. A renderer draws the
+/// patches itself. This is for tests, for files and for a renderer without shaders of its own.
+pub fn Terrain.mesh(t: Terrain, patches: [Patch], eye: math.Vec3) -> GroundMesh
+
+/// How many triangles the patches have, holes included.
+pub fn triangle_count(patches: [Patch]) -> u64
+```
+
+## `parse.blood`: The reader of the text format
+
+```blood
+/// Reads a level. The text is not compared with a game here. `worlds.load` and `worlds.check` do that.
+pub fn parse(text: str, file: str = "") -> Level fails { Bad }
+```
+
+## `pass.blood`: One walk over the fields of an entity type, which reads them from text, writes them as text, or does the same with bytes
+
+```blood
+/// A walk in progress. Derived code calls its methods, and a game has no use for it.
+pub struct Pass {
+    // private state
+}
+
+/// A type that is one value in a level. The numbers, `bool`, `str`, the vectors of `math`, `sack.Color` and
+/// `sack.Id` have it.
+pub trait Leaf {
+    fn walk(mut x: Self, mut p: Pass, name: str, need: bool)
+}
+```
+
+## `problem.blood`: What is wrong with a level, where it is, and what to write instead
+
+```blood
+/// One mistake in a level or another file this package reads.
+@derive(Eq, Show)
+pub struct Problem {
+    /// The line, from 1. It is 0 for a level that was built from code.
+    pub line: u32 = 0
+    /// The column, from 1.
+    pub column: u32 = 0
+    /// What is wrong.
+    pub what: str
+    /// What to write instead.
+    pub fix: str = ""
+}
+
+/// Every mistake that one reading found, in the order of the file.
+@derive(Eq, Show)
+pub struct Bad {
+    /// The file's name, as the caller gave it.
+    pub file: str = ""
+    pub problems: Vec<Problem> = []
+    // private state
+}
+
+/// All problems as text, one block for each: the place, the mistake, the fix, and the line itself.
+///
+/// ```text
+/// harbour.level:3:8: `Rock` has no component `velocty`. Did you mean `velocity`?
+/// Rock { velocty: { x: 60 } }
+/// ```
+pub fn Bad.text(b: Bad) -> str
+```
+
+## `regions.blood`: Regions of a world: patches of land with borders like those on a map, each with a climate
+
+```blood
+/// A kind of land, by the climate that suits it best.
+@derive(Eq)
+pub struct Biome {
+    pub name: str
+    /// From 0 for cold to 1 for hot.
+    pub warm: f32
+    /// From 0 for dry to 1 for wet.
+    pub wet: f32
+}
+
+/// How regions lie.
+@derive(Copy)
+pub struct Climate {
+    pub seed: u32 = 1
+    /// The width of a region, about.
+    pub wide: f32 = 220.0
+    /// How ragged the borders are, from 0 for straight lines to 1.
+    pub ragged: f32 = 0.5
+    /// The width of a change from cold to hot, in regions.
+    pub slow: f32 = 5.0
+}
+
+/// The region at a place.
+@derive(Copy, Eq)
+pub struct Region {
+    /// The same for every place in the region.
+    pub id: u64
+    /// The place in the list of biomes.
+    pub biome: u32
+    /// How far it is to the border, about, in units.
+    pub border: f32
+    /// The middle of the region.
+    pub middle: math.Vec2
+}
+
+/// The region at `(x, y)`. In 3D, `y` is the `Z` of the place.
+pub fn Climate.at(c: Climate, biomes: [Biome], x: f32, y: f32) -> Region
+
+/// The joined areas of equal values in a grid that is `width` cells wide: a number for each cell, from 0 on in the
+/// order they are met, and how many cells each area has. Cells join over their four edges.
+pub fn areas(values: [u32], width: u32) -> (Vec<u32>, Vec<u32>)
+```
+
+## `rooms.blood`: Rooms and corridors: a floor plan where every room can be reached
+
+```blood
+/// What a cell of a floor plan is.
+@derive(Copy, Eq, Show)
+pub enum Plot { Rock, Floor, Corridor, Door }
+
+/// What to dig.
+@derive(Copy)
+pub struct RoomPlan {
+    pub seed: u64 = 1
+    pub width: u32 = 64
+    pub height: u32 = 48
+    /// How many rooms to try for. Fewer are dug when there is no more space.
+    pub rooms: u32 = 14
+    /// Cells on a side of a room.
+    pub smallest: u32 = 4
+    pub largest: u32 = 11
+    /// Rock between two rooms, at least.
+    pub gap: u32 = 3
+    /// The part of the other short ways that is dug too, from 0 for a tree to 1.
+    pub loops: f32 = 0.25
+}
+
+/// A room, in cells.
+@derive(Copy, Eq)
+pub struct Room { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+pub fn Room.middle(r: Room) -> (i32, i32)
+
+/// A floor plan.
+pub struct Dungeon {
+    pub width: i32
+    pub height: i32
+    pub rooms: Vec<Room> = []
+    /// Pairs of rooms with a corridor between them, by their places in `rooms`.
+    pub links: Vec<(u32, u32)> = []
+    /// Two rooms far from each other, for the start and the goal.
+    pub start: u32 = 0
+    pub goal: u32 = 0
+    // private state
+}
+
+/// What the cell `(x, y)` is. Everything outside is rock.
+pub fn Dungeon.at(d: Dungeon, x: i32, y: i32) -> Plot
+
+/// Digs a floor plan. The same plan always gives the same rooms.
+pub fn dig(p: RoomPlan) -> Dungeon
+
+/// Which tiles to draw a floor plan with, by their numbers in the set.
+@derive(Copy)
+pub struct PlanTiles { pub floor: u32 = 0, pub wall: u32 = 1, pub door: Option<u32> = .None }
+
+/// Draws the floor plan into a layer: floors, doors, and a wall around them. Rock farther away stays empty.
+pub fn Dungeon.draw(d: Dungeon, mut m: TileMap, layer: u64, tiles: PlanTiles = PlanTiles {})
+
+/// The floor plan as rows of signs, the top row first: `#` rock, `.` floor, `,` corridor and `+` door.
+pub fn Dungeon.rows(d: Dungeon) -> Vec<str>
+```
+
+## `scatter.blood`: Plants and rocks on the ground, by rules, with even gaps between them
+
+```blood
+/// One kind of thing that grows or lies around, and where.
+@derive(Eq)
+pub struct Plant {
+    pub name: str
+    /// Two of them are at least this far apart.
+    pub radius: f32
+    /// The part of the places it can have that it takes, from 0 to 1.
+    pub density: f32 = 1.0
+    pub from: f32 = -1000000.0
+    pub to: f32 = 1000000.0
+    /// Slopes where it grows, in degrees.
+    pub flat: f32 = 0.0
+    pub steep: f32 = 35.0
+    /// The width of its groves, or 0 to grow everywhere alike.
+    pub groves: f32 = 0.0
+    /// Sizes lie between these two.
+    pub smallest: f32 = 0.8
+    pub largest: f32 = 1.2
+}
+
+/// One plant in its place.
+@derive(Copy, Eq)
+pub struct Grown {
+    /// Its place in the list of plants.
+    pub plant: u32
+    pub at: math.Vec3
+    /// Its turn about `Y`, in radians.
+    pub turn: f32
+    pub size: f32
+}
+
+/// The plants that stand in the box from `(x0, z0)` up to `(x1, z1)`. Earlier plants in the list take their
+/// places first, so put trees before bushes, and bushes before stones.
+pub fn Terrain.scatter(t: Terrain, plants: [Plant], seed: u64, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<Grown>
+```
+
+## `stream.blood`: Streaming: only the part of a level near the viewers is awake, so a world can be larger than a frame allows
+
+```blood
+/// Typed storage for the entities that sleep: a second world of the same type.
+pub struct Attic<W> {
+    // private state
+}
+
+/// An empty attic, for the field of a world: `pub asleep: worlds.Attic<Harbour> = worlds.Attic.new()`.
+pub fn Attic.new<W>() -> Attic<W>
+pub fn Attic.add<W>(mut x: Attic<W>, move w: W)
+
+/// How a level is streamed.
+@derive(Copy, Eq, sack.Saved)
+pub struct StreamPlan {
+    /// The width of a cell.
+    pub cell: f32 = 64.0
+    /// A cell wakes when a viewer is this near to it.
+    pub load: f32 = 160.0
+    /// A cell sleeps when every viewer is farther than this. It is above `load`, so a viewer who walks to and fro
+    /// at a border does not wake it again and again.
+    pub unload: f32 = 200.0
+    /// How many entities wake in one step, about, and how many may fall asleep in it. A family of a parent and its
+    /// children is never cut. The two are counted apart, so a fast viewer cannot keep the way behind it awake.
+    pub budget: u32 = 64
+    /// The origin moves to the first viewer when it is farther away than this, which keeps 32-bit places exact in
+    /// a large world. 0 never moves it.
+    pub shift: f32 = 0.0
+}
+
+/// What a cell of the world is doing.
+@derive(Copy, Eq, Show, sack.Saved)
+pub enum CellState { Asleep, Waking, Awake }
+
+/// A streamed level, and what of it is awake.
+@derive(sack.Saved)
+pub struct Stream {
+    // private state
+}
+
+/// Every cell of a streamed level with its state, for a debug view: its place in cells, and what it does.
+pub fn Part.stream_cells(p: Part) -> Vec<(i32, i32, CellState)>
+
+/// How many entities woke in the last `worlds.stream`, and how many fell asleep.
+pub fn Part.stream_work(p: Part) -> (u32, u32)
+
+/// How many entities within the load distance are not awake yet. When it stays above 0 while a viewer moves, the
+/// budget of the plan is too small for that speed, or the load distance is too short.
+pub fn Part.stream_behind(p: Part) -> u32
+
+/// Whether all that should be awake is awake, so a loading screen can end. False before the first `worlds.stream`.
+pub fn Part.stream_ready(p: Part) -> bool
+
+/// How far the origin moved in the last `worlds.stream`. Transforms have moved already. Add it to whatever
+/// else holds places, such as a camera or the bodies of a physics engine.
+pub fn Part.origin_moved(p: Part) -> math.Vec3
+
+/// The place in the level, in 64 bits, of a place in the world. They differ after the origin moved.
+pub fn Part.level_place(p: Part, at: math.Vec3) -> (f64, f64, f64)
+
+/// Reads `text` and streams it. With a mistake in the text, nothing happens and `w.worlds.stage.problem` says
+/// what to change.
+pub fn open_stream<W: Levels + sack.World>(mut w: W, text: str, plan: StreamPlan = StreamPlan {})
+
+/// Starts to stream a level. Nothing wakes before the first `worlds.stream`. A level that was streamed before is
+/// dropped, with its entities.
+pub fn load_stream<W: Levels + sack.World>(mut w: W, level: Level, plan: StreamPlan = StreamPlan {}) fails { Bad }
+
+/// `load_stream`, for a level from `worlds.unbake`.
+pub fn stream_baked<W: Levels + sack.World>(mut w: W, move level: Baked, plan: StreamPlan = StreamPlan {}) fails { Bad }
+
+/// Wakes what is near the viewers and lets the rest sleep, up to the budget. Call it once in `fixed_update`,
+/// with the place of each viewer in the world: `worlds.stream(mut w, [at.extend(0.0)])` in 2D.
+pub fn stream<W: Levels + sack.World>(mut w: W, viewers: [math.Vec3])
+
+/// Wakes the whole level at once, for a save game or for comparing two worlds.
+pub fn wake_all<W: Levels + sack.World>(mut w: W)
+
+/// Gives an entity that the game spawned to the stream, so it sleeps and wakes like one of the level. Without
+/// this it stays awake everywhere.
+pub fn adopt<W: Levels + sack.World>(mut w: W, e: sack.Id)
+```
+
+## `terrain.blood`: Ground as a field of heights: changes while the game runs, holes, rays, normals and materials
+
+```blood
+/// Cells on each side of a tile of ground, the part that is drawn, streamed and rebuilt as one.
+pub const GROUND_TILE: u32 = 32
+
+/// Ground. The heights are private, so every change also keeps the bounds of the tiles right.
+@derive(sack.Saved)
+pub struct Terrain {
+    /// Which materials the ground has, from its slope and height.
+    pub materials: Vec<Material> = []
+    // private state
+}
+
+/// A material and where the rules put it. The weight fades over the `soft` range beyond each limit.
+@derive(Eq, sack.Saved)
+pub struct Material {
+    pub name: str
+    /// Heights where it lies.
+    pub from: f32 = -1000000.0
+    pub to: f32 = 1000000.0
+    /// The fade beyond `from` and `to`, in units of height.
+    pub soft: f32 = 4.0
+    /// Slopes where it lies, in degrees: 0 is flat and 90 is a wall.
+    pub flat: f32 = 0.0
+    pub steep: f32 = 90.0
+    /// The fade beyond `flat` and `steep`, in degrees.
+    pub soft_slope: f32 = 6.0
+    /// How strongly it holds against the others.
+    pub weight: f32 = 1.0
+}
+
+/// Flat ground at height 0. `size` is the number of cells on a side. It is raised to the next power of two
+/// from 32 to 8192, which the levels of detail need.
+pub fn Terrain.new(size: u32, spacing: f32) -> Terrain
+
+/// Cells on a side.
+pub fn Terrain.size(t: Terrain) -> u32
+
+/// Units between two heights.
+pub fn Terrain.spacing(t: Terrain) -> f32
+
+/// Units on a side.
+pub fn Terrain.width(t: Terrain) -> f32
+
+/// All heights, row by row along `X`. A physics engine takes them as a height field, with `is_open` for holes.
+pub fn Terrain.heights(t: Terrain) -> [f32]
+
+/// Height `(i, j)`. Places outside of the ground have the height of its edge.
+pub fn Terrain.at(t: Terrain, i: i32, j: i32) -> f32
+
+/// Whether the ground is open in the cell `(i, j)`. Outside of the ground everything is open.
+pub fn Terrain.is_open(t: Terrain, i: i32, j: i32) -> bool
+
+/// The height of the ground at a place, on its triangles. Outside, and in a hole, it is `.None`.
+pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> Option<f32>
+
+/// The direction the ground faces at height `(i, j)`, from the heights around it.
+pub fn Terrain.normal_at(t: Terrain, i: i32, j: i32) -> math.Vec3
+
+/// The direction the ground faces at a place, blended between the four heights around it.
+pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> math.Vec3
+
+/// The slope at a place in degrees: 0 is flat.
+pub fn Terrain.slope(t: Terrain, x: f32, z: f32) -> f32
+
+/// How much of each material lies at a place. The weights add up to 1. With painted ground, the paint covers the
+/// rules. Without materials the list is empty.
+pub fn Terrain.weights(t: Terrain, x: f32, z: f32) -> Vec<f32>
+
+/// The weights of `materials` for ground at a height, with a slope in degrees.
+pub fn material_weights(materials: [Material], height: f32, slope: f32) -> Vec<f32>
+
+/// Where a ray meets the ground.
+@derive(Copy)
+pub struct GroundHit {
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    /// Along the ray, in units.
+    pub distance: f32
+}
+
+/// The first place where a ray from above meets the ground, within `reach` units. It passes through holes.
+pub fn Terrain.ray(t: Terrain, from: math.Vec3, toward: math.Vec3, reach: f32) -> Option<GroundHit>
+
+/// How a brush changes the ground.
+@derive(Copy, Eq)
+pub enum Brush {
+    /// Adds this much height in the middle. Below 0 it digs.
+    Raise(f32)
+    /// Pulls the ground to this height.
+    Level(f32)
+    /// Takes out bumps.
+    Smooth
+}
+
+/// Changes the ground around a place, with a soft edge. `strength` from 0 to 1 is how far it goes at once.
+pub fn Terrain.edit(mut t: Terrain, x: f32, z: f32, radius: f32, brush: Brush, strength: f32 = 1.0)
+
+/// Opens or closes the ground in every cell whose middle is within `radius` of a place.
+pub fn Terrain.dig_hole(mut t: Terrain, x: f32, z: f32, radius: f32, open: bool = true)
+
+/// Paints a material over the rules, by its place in `materials`. `.None` gives the ground back to the rules.
+pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>)
+
+/// How often a tile of ground changed, so whatever was built from it knows when to build again. A tile has
+/// `GROUND_TILE` cells on a side.
+pub fn Terrain.version(t: Terrain, tile_x: u32, tile_z: u32) -> u64
+
+/// The lowest and the highest place of the ground.
+pub fn Terrain.range(t: Terrain) -> (f32, f32)
+
+/// Sets every height from its place in the world. A height that is not a number becomes 0.
+pub fn Terrain.fill(mut t: Terrain, height: (f32, f32) -> f32)
+
+/// Hills and mountains from noise.
+@derive(Copy)
+pub struct Hills {
+    pub seed: u32 = 1
+    /// The height of the highest place. The lowest is 0.
+    pub height: f32 = 60.0
+    /// The width of the largest hills.
+    pub wide: f32 = 260.0
+    /// How sharp the ridges are, from 0 for round hills to 1 for alps.
+    pub ridges: f32 = 0.6
+    /// How far noise bends the hills, so they do not look like noise.
+    pub bend: f32 = 0.5
+}
+
+/// Shapes the ground from noise.
+pub fn Terrain.shape(mut t: Terrain, h: Hills = Hills {})
+
+/// The middle of the materials that suit hills of a height: sand, grass, rock and snow.
+pub fn plain_materials(height: f32) -> Vec<Material>
+```
+
+## `tiled.blood`: Reads maps of the Tiled map editor in its open JSON format (`.tmj` and `.tsj`)
+
+```blood
+/// A Tiled map as the types of this package.
+pub struct Tiled {
+    pub map: TileMap = TileMap {}
+    /// The objects of all object layers.
+    pub objects: Vec<TiledObject> = []
+    pub properties: Vec<Property> = []
+    /// The picture of each tile set, with the number of its first tile. All sets become one.
+    pub pictures: Vec<TiledPicture> = []
+}
+
+/// One tile set of a file, in the one set of the map.
+pub struct TiledPicture {
+    pub name: str
+    pub image: str
+    /// The number of its first tile in `TileMap.set`.
+    pub first: u32
+    pub columns: u32
+    pub count: u32
+}
+
+/// An object of an object layer, such as a spawn point.
+pub struct TiledObject {
+    pub name: str = ""
+    /// Its class, which older versions of Tiled call its type. `Tiled.level` places an entity of this type.
+    pub class: str = ""
+    pub layer: str = ""
+    /// Its lower left corner, or its point, in world units.
+    pub at: math.Vec2 = math.Vec2.ZERO
+    pub size: math.Vec2 = math.Vec2.ZERO
+    /// Anticlockwise, in degrees.
+    pub turn: f32 = 0.0
+    /// The corners of a polygon or a line, from `at`.
+    pub points: Vec<math.Vec2> = []
+    /// The tile it shows.
+    pub tile: Cell = Cell.EMPTY
+    pub properties: Vec<Property> = []
+}
+
+/// Reads a map. `beside` has the text of each tile set file that the map names, by the name in the map.
+pub fn read_tiled(text: str, beside: [(str, str)] = []) -> Tiled fails { Bad }
+
+/// The objects that have a class as a level: the class is the entity type or the prefab, and each property is a
+/// key, so a Tiled property `weight.kilos` sets that field. A text property that starts with `@` is a link.
+pub fn Tiled.level(t: Tiled, name: str) -> Level
+```
+
+## `tiles.blood`: Tile sets and tile maps: layers of cells in chunks, animated tiles, and changes while the game runs
+
+```blood
+/// How a tile stops things.
+@derive(Eq, sack.Saved)
+pub enum Solid {
+    No
+    /// All of its cell.
+    Full
+    /// A convex shape in the cell, anticlockwise, from `(0, 0)` at the lower left to `(1, 1)`.
+    Shape(Vec<math.Vec2>)
+}
+
+/// One picture of an animated tile.
+@derive(Copy, Eq, sack.Saved)
+pub struct TileFrame { pub tile: u32, pub seconds: f32 }
+
+/// A value that a tile, a layer or an object carries for the game.
+@derive(Eq, sack.Saved)
+pub struct Property { pub name: str, pub value: PropertyValue }
+
+/// What a property can be.
+@derive(Eq, sack.Saved)
+pub enum PropertyValue { Flag(bool), Number(f64), Text(str) }
+
+/// One tile of a set.
+@derive(Eq, sack.Saved)
+pub struct Tile {
+    pub name: str = ""
+    pub solid: Solid = Solid.No
+    /// The pictures it goes through, or none for a tile that stands still.
+    pub frames: Vec<TileFrame> = []
+    pub properties: Vec<Property> = []
+}
+
+/// The property with this name.
+pub fn Tile.property(t: Tile, name: str) -> Option<view PropertyValue>
+
+/// Tiles that belong together, with the picture they are cut from and the rules that choose among them.
+@derive(Eq, sack.Saved)
+pub struct TileSet {
+    pub name: str = ""
+    pub image: str = ""
+    /// Tiles in one row of the picture. Tile 0 is its upper left one.
+    pub columns: u32 = 1
+    pub tiles: Vec<Tile> = []
+    pub autos: Vec<Auto> = []
+}
+
+/// The number of the tile with this name.
+pub fn TileSet.find(s: TileSet, name: str) -> Option<u32>
+
+/// Which tile's picture to show for `tile` at the time `now`, in seconds. `cx.time.now` is such a time.
+pub fn TileSet.shown(s: TileSet, tile: u32, now: f64) -> u32
+
+/// What one cell of a layer holds: a tile that can be mirrored and turned, or nothing.
+@derive(Copy, Eq, Hash, sack.Saved)
+pub struct Cell {
+    // private state
+}
+
+pub const Cell.EMPTY: Cell = Cell { bits: 0 }
+pub fn Cell.of(tile: u32) -> Cell
+pub fn Cell.is_empty(c: Cell) -> bool
+
+/// The number of its tile in the set.
+pub fn Cell.tile(c: Cell) -> Option<u32>
+
+/// The same cell, mirrored left to right.
+pub fn Cell.flip_x(c: Cell) -> Cell
+
+/// The same cell, mirrored top to bottom.
+pub fn Cell.flip_y(c: Cell) -> Cell
+
+/// The same cell, turned a quarter anticlockwise.
+pub fn Cell.turned(c: Cell) -> Cell
+
+/// Whether the picture is mirrored left to right and top to bottom, after `transposed` swapped its axes.
+pub fn Cell.flips(c: Cell) -> (bool, bool, bool)
+
+/// Where the point `p` of the tile, from `(0, 0)` to `(1, 1)`, is in the cell after its mirrors and turns.
+pub fn Cell.carry(c: Cell, p: math.Vec2) -> math.Vec2
+
+/// Cells on each side of a chunk.
+pub const CHUNK: i32 = 32
+
+/// A square of cells of one layer.
+@derive(sack.Saved)
+pub struct Chunk {
+    /// Its place, in chunks.
+    pub x: i32
+    pub y: i32
+    /// Counts the changes, so a renderer or a physics engine knows when to look again.
+    pub version: u64 = 1
+    // private state
+}
+
+/// One layer of a map.
+@derive(sack.Saved)
+pub struct Layer {
+    pub name: str = ""
+    pub visible: bool = true
+    pub opacity: f32 = 1.0
+    /// Moves the picture of the layer, in world units.
+    pub offset: math.Vec2 = math.Vec2.ZERO
+    /// How much it moves with the camera: 1 with the world, less for a layer far away.
+    pub parallax: math.Vec2 = math.Vec2.ONE
+    pub properties: Vec<Property> = []
+    // private state
+}
+
+/// The chunks that hold something, or once did, in the order they were made.
+pub fn Layer.chunks(l: Layer) -> [Chunk]
+
+/// A map of tiles. It has no edges: a cell that nobody set is empty.
+@derive(sack.Saved)
+pub struct TileMap {
+    pub grid: Grid = Grid {}
+    pub set: TileSet = TileSet {}
+    pub layers: Vec<Layer> = []
+}
+
+/// A map with one layer.
+pub fn TileMap.new(grid: Grid, move set: TileSet) -> TileMap
+
+/// Adds a layer on top and returns its number.
+pub fn TileMap.add_layer(mut m: TileMap, name: str) -> u64
+
+/// The number of the layer with this name.
+pub fn TileMap.layer(m: TileMap, name: str) -> Option<u64>
+
+/// What a cell holds. A layer that is not there is empty.
+pub fn TileMap.get(m: TileMap, layer: u64, x: i32, y: i32) -> Cell
+
+/// Changes a cell. The version of its chunk goes up when the cell was different. `layer` must be there.
+pub fn TileMap.set(mut m: TileMap, layer: u64, x: i32, y: i32, cell: Cell)
+
+/// Fills the cells from `(x0, y0)` to `(x1, y1)`, both included.
+pub fn TileMap.fill(mut m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i32, cell: Cell)
+
+/// Draws rows of signs, the top row first, with its lower left cell at `(0, 0)`. `legend` says which tile a
+/// sign is, by the tile's name. Returns the signs that the legend does not have, or whose tile the set does
+/// not have, so a map with a typing mistake shows itself.
+pub fn TileMap.draw_rows(mut m: TileMap, layer: u64, legend: [(str, str)], rows: [str]) -> Vec<str>
+
+/// The smallest and the largest cell that is not empty, or `.None` for an empty layer.
+pub fn TileMap.bounds(m: TileMap, layer: u64) -> Option<(i32, i32, i32, i32)>
+
+/// Every cell of a layer that is not empty, chunk by chunk.
+pub fn each_cell(m: TileMap, layer: u64, f: (i32, i32, Cell) -> ())
+
+/// Whether the place `p` is in something solid.
+pub fn TileMap.is_solid(m: TileMap, layer: u64, p: math.Vec2) -> bool
+```
+
+## `unfold.blood`: Unfolds a level: every prefab is replaced by what it holds, every override lands where its path points, and every placement knows its parent and its place
+
+```blood
+/// A level unfolds to at most this many placements, so prefabs that hold prefabs cannot fill the memory.
+pub const MOST_PLACEMENTS: u64 = 1000000
+
+/// Where a placement is inside its parent, or in the level. In 2D `turn` is about `Z`.
+@derive(Copy, Eq, sack.Saved)
+pub struct Local {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub scale: f32 = 1.0
+}
+
+/// `inner`, seen from outside of `outer`.
+pub fn Local.then(outer: Local, inner: Local) -> Local
+```
+
+## `write.blood`: The writer of the text format
+
+```blood
+/// The level as text. Reading it back gives the same level, and writing that gives the same text.
+/// Comments and empty lines between statements stay.
+pub fn Level.text(l: Level) -> str
+```

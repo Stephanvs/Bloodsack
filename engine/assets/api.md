@@ -1,11 +1,11 @@
-# API of the `assets` package
+# API of `assets`
 
-This file is generated. Do not edit it. Run `python examples/asset_check/make_api.py` to write it again.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists all 178 public names, in the namespace `assets`. The doc of
-`engine/assets/package.blood` says how to start.
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 68 types and 109
+functions of the package, in the namespace `assets`.
 
-| Module | What it holds |
+| File | What it holds |
 |---|---|
 | `store` | The store: handles, loading, changes, memory |
 | `asset` | The kinds of asset |
@@ -80,15 +80,6 @@ pub struct Problem {
 /// loaded then and is not here, and what was on its way.
 @derive(sack.Saved)
 pub struct Assets {
-    /// Entries that have work to do, in the order they get it.
-    @sack.Saved(skip: "a restore asks for the files again")
-    @sack.Saved(skip: "a restore asks for the files again")
-    /// How many requests there were.
-    @sack.Saved(skip: "the store that runs goes on counting")
-    /// Requests that went to `sack.Files` and have no answer yet.
-    @sack.Saved(skip: "a restore asks for the files again")
-    /// Files whose hash was taken lately, so that ten images of one model read it once.
-    @sack.Saved(skip: "what is on the disk now")
     /// Uses a baked file without comparing it with its source. Set it in a game that is released. Without
     /// it the store reads the source of every baked file once, takes its hash, and loads the source when
     /// it is newer. Where there is no source, as in a player's copy, the baked file is used as it is.
@@ -122,9 +113,6 @@ pub struct Assets {
     /// `Grid` says what a shader does with it.
     @sack.Saved(skip: "a setting of the store that runs")
     pub small_uploads: bool = false
-    @sack.Saved(skip: "for the graphics card, which goes on")
-    /// Requests up to this turn are from before a run was taken back.
-    @sack.Saved(skip: "a restore gives a newer one, see `go_back`")
     // private state
 }
 

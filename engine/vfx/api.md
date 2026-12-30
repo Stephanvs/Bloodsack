@@ -1,0 +1,524 @@
+# API of `vfx`
+
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
+
+Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 20 types and 80
+functions of the package, in the namespace `vfx`.
+
+| File | What it holds |
+|---|---|
+| `vfx` | Effects on the graphics card |
+| `check` | Measures the card against the processor |
+| `fog` | Smoke in a fog grid: the volume particles of `engine/fx` as scattering, extinction and light for each cell of a grid in front of the camera |
+| `shaders` | `shaders` |
+| `simulate` | Plays the orders of an `fx.Stage` in compute shaders |
+| `solid` | Particles that are solid models: `fx.Look.Model { model: 0 }` is the first mesh the game gives |
+| `view` | Where a picture is seen from, and the light around the effects in it |
+
+## `vfx.blood`: Effects on the graphics card
+
+```blood
+/// How much the card makes room for. The stage's `budget` says how many particles.
+@derive(Copy)
+pub struct Options {
+    /// The most effects that play at once.
+    pub effects: u32 = 512
+    /// The most particles that drag a trail at once. One born past it lives without its trail.
+    pub trails: u32 = 16384
+    /// The most quads in a picture. Every sprite is one, and every piece of a trail. 0 is enough for
+    /// the whole budget and a trail of ten pieces for one particle in four.
+    pub quads: u32 = 0
+    /// What effects are drawn into.
+    pub format: gpu.Format = gpu.Format.Rgba16Float
+}
+
+/// The effects of one stage, on the card.
+pub struct Vfx {
+    // private state
+}
+
+/// Makes room on the card for the stage's budget, and has the stage leave its particles to the card
+/// from now on. Set `stage.budget` first. What plays already moves over.
+pub fn Vfx.open(mut g: gpu.Gpu, mut stage: fx.Stage, how: Options = Options {}) -> Vfx needs { gpu.Driver } fails { Trouble }
+
+/// `open` for a stage that its game has moved to the card already, with `Stage.move_to_card`.
+pub fn Vfx.open_for(mut g: gpu.Gpu, stage: fx.Stage, how: Options = Options {}) -> Vfx needs { gpu.Driver } fails { Trouble }
+
+/// Releases everything it has on the card.
+pub fn Vfx.close(mut g: gpu.Gpu, move v: Vfx) needs { gpu.Driver }
+
+/// Plays the steps that the stage has taken since the last call. Call it once a frame, before
+/// drawing. `seen` is what the camera saw last, for effects that bounce off the scene.
+pub fn Vfx.play(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, mut stage: fx.Stage, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
+
+/// `play` for orders that `fx.Stage.hand_over` set aside, so the stage itself stays as it is.
+pub fn Vfx.play_orders(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: fx.Stage, move orders: fx.Orders, seen: Option<Seen> = .None) needs { gpu.Driver } fails { Trouble }
+
+/// Gives the card the game's own pictures. `fx.Sprite.Image(0)` is the first of them. Colours are
+/// sRGB, and cover is not multiplied in.
+pub fn Vfx.pictures(mut v: Vfx, mut g: gpu.Gpu, pictures: [image.Image]) needs { gpu.Driver } fails { Trouble }
+
+/// Gives the card the game's meshes for solid particles. `fx.Look.Model { model: 0 }` is the first of
+/// them. `format` and `depth` are those of the picture and the depth they are drawn into.
+pub fn Vfx.meshes(mut v: Vfx, mut g: gpu.Gpu, meshes: [Mesh], depth: gpu.Format = gpu.Format.Depth32) needs { gpu.Driver } fails { Trouble }
+
+/// Draws the solid particles of the last `look` into the scene, with depth where larger is closer.
+/// Call it with the scene's other solid things, before `draw`.
+pub fn Vfx.draw_solids(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, onto: gpu.Texture, depth: gpu.Texture) needs { gpu.Driver }
+
+/// Makes the quads of one view, and the lists of the lights in it. Call it after `play`, and before
+/// what the scene is lit by, if particles light it. It may be called for several views, each
+/// followed by its `draw`.
+pub fn Vfx.look(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: fx.Stage, view: View, around: Around, style: Style = Style {}) needs { gpu.Driver } fails { Trouble }
+
+/// What `draw` reads besides the quads.
+@derive(Copy)
+pub struct Behind {
+    /// The depth of the scene. Particles fade where they meet it, and hide behind it. Without it they
+    /// are in front of everything.
+    pub depth: Option<gpu.Texture> = .None
+}
+
+/// Draws the effects over a picture of the scene, in linear light.
+pub fn Vfx.draw(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, onto: gpu.Texture, behind: Behind = Behind {}) needs { gpu.Driver } fails { Trouble }
+
+/// Writes the smoke of the last `look` into a fog grid: the effects whose look is `.Volume`. Whoever
+/// lights and draws the fog reads the result.
+pub fn Vfx.smoke(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, grid: FogGrid) -> Smoke needs { gpu.Driver } fails { Trouble }
+
+/// The lights of the last `look`, those of particles included, for whoever lights the scene. The
+/// layout is in `shaders/show.slang`.
+pub fn Vfx.lamps(v: Vfx) -> gpu.Buffer
+
+/// The numbers of the last `look`, as the uniform `Show` of `shaders/show.slang`.
+pub fn Vfx.show(v: Vfx) -> [f32]
+
+/// One particle as the card has it, for tests and tools.
+@derive(Copy)
+pub struct Held {
+    pub slot: u32
+    pub id: u32
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub age: f32
+    pub life: f32
+    /// Its trail, or `fx.NONE`.
+    pub trail: u32
+}
+
+/// Reads the particles back. It waits for the card, so it is for tests and tools.
+pub fn Vfx.read(v: Vfx, g: gpu.Gpu) -> Vec<Held> needs { gpu.Driver } fails { gpu.Error }
+
+/// Totals that the card keeps.
+@derive(Copy, Eq, Show)
+pub struct Counts { pub alive: u32, pub refused: u32, pub pressed: u32, pub free_trails: u32 }
+
+/// Reads the totals back. It waits for the card.
+pub fn Vfx.counts(v: Vfx, g: gpu.Gpu) -> Counts needs { gpu.Driver } fails { gpu.Error }
+
+/// The places of a trail, for tests and tools.
+pub fn Vfx.read_trail(v: Vfx, g: gpu.Gpu, trail: u32, points: u32) -> Vec<math.Vec3> needs { gpu.Driver } fails { gpu.Error }
+```
+
+## `check.blood`: Measures the card against the processor
+
+```blood
+/// How far the particles on the card are from those of a stage that the processor played with the
+/// same calls.
+pub struct Gap {
+    /// Particles compared.
+    pub n: u64 = 0
+    /// Particles that only one of them has, or that differ in number, age or life.
+    pub wrong: u64 = 0
+    /// Particles of which any bit of the place or the speed differs.
+    pub inexact: u64 = 0
+    /// The largest distance between the two places of a particle.
+    pub far: f32 = 0.0
+    /// The first difference, in words. Empty when there is none.
+    pub first: str = ""
+}
+
+/// Compares every particle, in order.
+pub fn gap(cpu: fx.Stage, held: Vec<Held>) -> Gap
+
+/// How well the card sorted the quads of the last `look`.
+@derive(Copy, Show)
+pub struct SortErrors {
+    pub quads: u64
+    /// Neighbours in the list of which the closer one is drawn first.
+    pub swapped: u64
+    /// The largest such mistake, as a part of the distance.
+    pub worst: f32
+}
+
+/// Quads in the last picture, and how many it wanted.
+pub fn Vfx.quads(v: Vfx, device: gpu.Gpu) -> (u32, u32) needs { gpu.Driver } fails { gpu.Error }
+
+/// Checks the order of the last `look` against the exact distances.
+pub fn Vfx.sort_errors(v: Vfx, device: gpu.Gpu, view: View) -> SortErrors needs { gpu.Driver } fails { gpu.Error }
+
+/// Sorts the quads of the last `look` on the processor, by their exact distance, for a picture to
+/// compare others with.
+pub fn Vfx.sort_exactly(mut v: Vfx, mut device: gpu.Gpu, view: View) needs { gpu.Driver } fails { gpu.Error }
+
+/// How bright smoke is in light that comes from everywhere alike, over all the shapes of a puff, weighed
+/// by how much each pixel shows. 1 is as bright as its colour says.
+pub fn Vfx.smoke_brightness(v: Vfx, g: gpu.Gpu) -> f32 needs { gpu.Driver } fails { gpu.Error }
+
+/// Numbers of the quads that the last `look` made, 32 bits each. A quad starts with its place.
+pub fn Vfx.quad_words(v: Vfx, g: gpu.Gpu, first: u32, count: u32) -> Vec<u32> needs { gpu.Driver } fails { gpu.Error }
+
+/// The lights in the list of the last `look`, as place, range and the sum of their colours.
+pub fn Vfx.lights(v: Vfx, g: gpu.Gpu) -> Vec<(math.Vec3, f32, f32)> needs { gpu.Driver } fails { gpu.Error }
+```
+
+## `fog.blood`: Smoke in a fog grid: the volume particles of `engine/fx` as scattering, extinction and light for each cell of a grid in front of the camera
+
+```blood
+/// Where the slices of a fog grid lie. The part `s` of its depth, from 0 to 1, is at the distance
+/// `scale * (exp(steep * s) - start)`.
+@derive(Copy)
+pub struct Slices {
+    pub scale: f32
+    pub steep: f32
+    pub start: f32
+    /// Distances run along the ray through a pixel, and not straight ahead.
+    pub by_ray: bool
+}
+
+/// Slices that grow by the same factor from `near` to `far`, as in the architecture document.
+pub fn Slices.growing(near: f32, far: f32) -> Slices
+
+/// Slices that start at the eye and reach `far` metres along every ray. `steep` 3.5 is what the
+/// package `air` uses.
+pub fn Slices.from_eye(far: f32, steep: f32 = 3.5) -> Slices
+
+/// A fog grid to write smoke into.
+@derive(Copy)
+pub struct FogGrid {
+    pub across: u32
+    pub down: u32
+    pub deep: u32 = 64
+    pub slices: Slices
+    /// What is in the grid already. Smoke is added to it. Red, green and blue scatter, and the fourth
+    /// is extinction, each for a metre. `.None` is clear air.
+    pub media: Option<gpu.Texture> = .None
+    /// The light the grid gives off already.
+    pub glow: Option<gpu.Texture> = .None
+    /// Lumps finer than the particles, so many to a metre. 0 leaves them out.
+    pub detail: f32 = 2.6
+}
+
+/// A grid with the smoke in it. Both are 3D textures of `Rgba16Float`.
+@derive(Copy)
+pub struct Smoke {
+    /// Scattering in red, green and blue, and extinction in the fourth, for a metre.
+    pub media: gpu.Texture
+    /// Light that the smoke gives off for a metre, and in the fourth how much of the sun gets through
+    /// the smoke to the cell. Multiply the sun by it.
+    pub glow: gpu.Texture
+}
+```
+
+## `shaders.blood`: `shaders`
+
+```blood
+/// `begin_cs` of `shaders/clerk.slang`.
+pub fn begin_cs() -> gpu.Shader
+
+/// `want_cs` of `shaders/clerk.slang`.
+pub fn want_cs() -> gpu.Shader
+
+/// `share_cs` of `shaders/clerk.slang`.
+pub fn share_cs() -> gpu.Shader
+
+/// `thin_cs` of `shaders/clerk.slang`.
+pub fn thin_cs() -> gpu.Shader
+
+/// `press_cs` of `shaders/clerk.slang`.
+pub fn press_cs() -> gpu.Shader
+
+/// `trim_cs` of `shaders/clerk.slang`.
+pub fn trim_cs() -> gpu.Shader
+
+/// `tally_cs` of `shaders/clerk.slang`.
+pub fn tally_cs() -> gpu.Shader
+
+/// `items_cs` of `shaders/clerk.slang`.
+pub fn items_cs() -> gpu.Shader
+
+/// `allot_cs` of `shaders/clerk.slang`.
+pub fn allot_cs() -> gpu.Shader
+
+/// `place_cs` of `shaders/clerk.slang`.
+pub fn place_cs() -> gpu.Shader
+
+/// `move_cs` of `shaders/crowd.slang`.
+pub fn move_cs() -> gpu.Shader
+
+/// `mark_cs` of `shaders/crowd.slang`.
+pub fn mark_cs() -> gpu.Shader
+
+/// `drop_cs` of `shaders/crowd.slang`.
+pub fn drop_cs() -> gpu.Shader
+
+/// `count_cs` of `shaders/crowd.slang`.
+pub fn count_cs() -> gpu.Shader
+
+/// `bear_cs` of `shaders/crowd.slang`.
+pub fn bear_cs() -> gpu.Shader
+
+/// `keep_cs` of `shaders/crowd.slang`.
+pub fn keep_cs() -> gpu.Shader
+
+/// `join_cs` of `shaders/crowd.slang`.
+pub fn join_cs() -> gpu.Shader
+
+/// `arrive_cs` of `shaders/crowd.slang`.
+pub fn arrive_cs() -> gpu.Shader
+
+/// `size_up_cs` of `shaders/dress.slang`.
+pub fn size_up_cs() -> gpu.Shader
+
+/// `dress_cs` of `shaders/dress.slang`.
+pub fn dress_cs() -> gpu.Shader
+
+/// `open_frame_cs` of `shaders/frame.slang`.
+pub fn open_frame_cs() -> gpu.Shader
+
+/// `close_frame_cs` of `shaders/frame.slang`.
+pub fn close_frame_cs() -> gpu.Shader
+
+/// `clear_lamps_cs` of `shaders/lamps.slang`.
+pub fn clear_lamps_cs() -> gpu.Shader
+
+/// `merge_lamps_cs` of `shaders/lamps.slang`.
+pub fn merge_lamps_cs() -> gpu.Shader
+
+/// `list_lamps_cs` of `shaders/lamps.slang`.
+pub fn list_lamps_cs() -> gpu.Shader
+
+/// `grid_lamps_cs` of `shaders/lamps.slang`.
+pub fn grid_lamps_cs() -> gpu.Shader
+
+/// `over_vs` of `shaders/over.slang`.
+pub fn over_vs() -> gpu.Shader
+
+/// `over_fs` of `shaders/over.slang`.
+pub fn over_fs() -> gpu.Shader
+
+/// `clear_puffs_cs` of `shaders/puffs.slang`.
+pub fn clear_puffs_cs() -> gpu.Shader
+
+/// `collect_puffs_cs` of `shaders/puffs.slang`.
+pub fn collect_puffs_cs() -> gpu.Shader
+
+/// `list_view_cs` of `shaders/puffs.slang`.
+pub fn list_view_cs() -> gpu.Shader
+
+/// `list_box_cs` of `shaders/puffs.slang`.
+pub fn list_box_cs() -> gpu.Shader
+
+/// `box_density_cs` of `shaders/puffs.slang`.
+pub fn box_density_cs() -> gpu.Shader
+
+/// `box_shade_cs` of `shaders/puffs.slang`.
+pub fn box_shade_cs() -> gpu.Shader
+
+/// `fill_fog_cs` of `shaders/puffs.slang`.
+pub fn fill_fog_cs() -> gpu.Shader
+
+/// `quad_vs` of `shaders/quads.slang`.
+pub fn quad_vs() -> gpu.Shader
+
+/// `quad_fs` of `shaders/quads.slang`.
+pub fn quad_fs() -> gpu.Shader
+
+/// `quad_weighted_fs` of `shaders/quads.slang`.
+pub fn quad_weighted_fs() -> gpu.Shader
+
+/// `sum_blocks_cs` of `shaders/scan.slang`.
+pub fn sum_blocks_cs() -> gpu.Shader
+
+/// `sum_over_blocks_cs` of `shaders/scan.slang`.
+pub fn sum_over_blocks_cs() -> gpu.Shader
+
+/// `sum_inside_cs` of `shaders/scan.slang`.
+pub fn sum_inside_cs() -> gpu.Shader
+
+/// `solid_vs` of `shaders/solid.slang`.
+pub fn solid_vs() -> gpu.Shader
+
+/// `solid_fs` of `shaders/solid.slang`.
+pub fn solid_fs() -> gpu.Shader
+
+/// `solids_cs` of `shaders/solids.slang`.
+pub fn solids_cs() -> gpu.Shader
+
+/// `count_digits_cs` of `shaders/sort.slang`.
+pub fn count_digits_cs() -> gpu.Shader
+
+/// `scatter_cs` of `shaders/sort.slang`.
+pub fn scatter_cs() -> gpu.Shader
+
+/// `sprite_vs` of `shaders/sprites.slang`.
+pub fn sprite_vs() -> gpu.Shader
+
+/// `sprite_fs` of `shaders/sprites.slang`.
+pub fn sprite_fs() -> gpu.Shader
+
+/// `puff_light_fs` of `shaders/sprites.slang`.
+pub fn puff_light_fs() -> gpu.Shader
+```
+
+## `simulate.blood`: Plays the orders of an `fx.Stage` in compute shaders
+
+```blood
+/// What was in front of the camera in the last frame, for particles that bounce off the scene.
+@derive(Copy)
+pub struct Seen {
+    pub depth: gpu.Texture
+    /// World to clip, with depth from 0 to 1 in either direction.
+    pub to_clip: math.Mat4
+    pub eye: math.Vec3
+}
+
+/// Why effects could not play on the card.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// The graphics interface refused something.
+    Gpu { what: str, why: str }
+    /// Something is larger than what `Options` made room for.
+    TooSmall { what: str, fix: str }
+    /// An effect that the shaders cannot play. The processor still can.
+    Unfit { effect: str, why: str }
+    /// Calls in an order that cannot work.
+    Misused { what: str, fix: str }
+}
+
+/// The whole message.
+pub fn Trouble.text(e: Trouble) -> str
+```
+
+## `solid.blood`: Particles that are solid models: `fx.Look.Model { model: 0 }` is the first mesh the game gives
+
+```blood
+/// A mesh for solid particles, about a unit wide. Each vertex is a place and a normal, six `f32`s.
+@derive(Copy)
+pub struct Mesh {
+    pub vertices: gpu.Buffer
+    /// `u32` indices.
+    pub indices: gpu.Buffer
+    pub count: u32
+}
+```
+
+## `view.blood`: Where a picture is seen from, and the light around the effects in it
+
+```blood
+/// A camera and the size of its picture.
+@derive(Copy)
+pub struct View {
+    /// World to clip. Depth runs from 0 to 1, in either direction.
+    pub to_clip: math.Mat4
+    pub eye: math.Vec3
+    /// To the right on the screen, up on it and into it, each of length 1.
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub ahead: math.Vec3
+    pub width: u32
+    pub height: u32
+    /// The size of a pixel in the world at distance 1, or anywhere in a flat view.
+    pub pixel: f32
+    /// Looks at a plane without perspective, as a 2D game does.
+    pub flat: bool = false
+}
+
+/// A camera at `eye` that looks at `target`. `fov` is the vertical field of view in radians. Its
+/// depth is 1 at the near plane and falls to 0 far away, as the engine's main camera has it.
+pub fn View.looking(eye: math.Vec3, target: math.Vec3, fov: f32, width: u32, height: u32, near: f32 = 0.05) -> View
+
+/// The view of the engine's 3D camera: `vfx.View.of(cx.scene.eye, 1920, 1080)`.
+pub fn View.of(eye: sack.Eye3, width: u32, height: u32) -> View
+
+/// The view of the engine's 2D camera, in a picture of its size.
+pub fn View.of_2d(camera: sack.Camera2) -> View
+
+/// The plane `z = 0` of a 2D game: `center` in the middle, and `tall` units from top to bottom.
+pub fn View.plane(center: math.Vec2, tall: f32, width: u32, height: u32) -> View
+
+/// A shadow map of the sun: ordinary depth, smaller is closer to the sun.
+@derive(Copy)
+pub struct Shadow {
+    pub map: gpu.Texture
+    /// World to the map's clip space.
+    pub to_clip: math.Mat4
+    pub bias: f32 = 0.002
+    /// How far around a place it looks, in texels.
+    pub soft: f32 = 2.0
+}
+
+/// A light of the scene.
+@derive(Copy)
+pub struct Lamp {
+    pub pos: math.Vec3
+    pub color: sack.Color
+    /// How far it reaches.
+    pub range: f32
+    /// Multiplies the colour.
+    pub power: f32 = 1.0
+}
+
+/// What lights the particles that cover: smoke, dust and snow. What adds light needs none.
+pub struct Around {
+    /// Toward the sun, of length 1.
+    pub sun: math.Vec3 = math.Vec3.Y
+    /// Black is no sun.
+    pub sun_color: sack.Color = sack.Color.BLACK
+    pub shadow: Option<Shadow> = .None
+    /// Light from above and from below.
+    pub sky: sack.Color = sack.Color.WHITE
+    pub ground: sack.Color = sack.Color.WHITE
+    /// The lights of the scene. The ones that particles cast join them on the card. At most 768.
+    pub lamps: Vec<Lamp> = []
+}
+
+/// How particles that overlap are put together.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// Every quad from back to front, across all effects. Exact.
+    Sorted
+    /// In any order, with an average weighted toward the viewer. Cheaper, and wrong where thick layers
+    /// of different colours overlap.
+    Weighted
+}
+
+/// Where the light on smoke is worked out.
+@derive(Copy, Eq, Show)
+pub enum LitBy {
+    /// Once for each particle.
+    Particle
+    /// In every pixel, so the shadow of a wall cuts through a cloud.
+    Pixel
+}
+
+/// How a picture is made.
+@derive(Copy)
+pub struct Style {
+    pub order: Order = Order.Sorted
+    pub lit_by: LitBy = LitBy.Particle
+    /// Closer to the eye than this, particles fade away.
+    pub near: f32 = 0.2
+    /// Seconds between the moment shown and the last step, as `sack.Time` counts it. The particles
+    /// are shown on their way between two steps.
+    pub lag: f32 = 0.0
+    /// Only effects in these layers. A 2D game draws the ones behind a sprite, then the sprite, then
+    /// the rest.
+    pub lowest: i32 = -32768
+    pub highest: i32 = 32767
+}
+
+/// What this view sees, for `fx.Stage.watch`: effects far from it give way first when the budget is
+/// full, and endless ones out of it sleep.
+pub fn View.sight(v: View) -> fx.Sight
+```

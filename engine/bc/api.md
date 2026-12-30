@@ -1,11 +1,11 @@
-# API of the `bc` package
+# API of `bc`
 
-This file is generated. Do not edit it. Run `python examples/asset_check/make_api.py` to write it again.
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-It lists all 22 public names, in the namespace `bc`. The doc of
-`engine/bc/package.blood` says how to start.
+Block compression: pictures that a graphics card reads while they are packed. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 19
+functions of the package, in the namespace `bc`.
 
-| Module | What it holds |
+| File | What it holds |
 |---|---|
 | `block` | Sizes and errors |
 | `encode7` | Packing colours in BC7 |
@@ -19,6 +19,9 @@ It lists all 22 public names, in the namespace `bc`. The doc of
 /// Why a packed picture cannot be read.
 @derive(Eq, Show)
 pub struct Error { pub why: str }
+
+/// The whole message.
+pub fn Error.text(e: Error) -> str
 
 /// How many blocks a picture has.
 pub fn block_count(w: u32, h: u32) -> u64

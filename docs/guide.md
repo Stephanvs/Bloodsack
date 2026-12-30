@@ -1,10 +1,31 @@
 # How to write a game
 
-This guide is for a person or a coding agent who has never seen Blood or Bloodsack. It has ten short programs. Each one is complete: put it in a file such as `first_tests.blood`, run `blood check` and `blood test`, and change it. In a real game only the tests go in a file with `_tests` in its name. In the engine's repository a script takes the programs out of this page and runs them, so they work: `python3 docs/guide.py`.
+This guide is for a person or a coding agent who has never seen Blood or Bloodsack. It has short programs, one for each thing that a game needs. Each one is complete: put it in a file such as `first_tests.blood`, run `blood check` and `blood test`, and change it. In a real game only the tests go in a file with `_tests` in its name. In the engine's repository a script takes the programs out of this page and runs them, so they work: `python3 docs/guide.py`.
 
-`sack new my_game` makes a project with a small game that runs, and with this guide in it. `sack check` says whether a game is in order.
+[`api.md`](api.md) has a table of all packages and lists the public types and functions of each. `blood show sack.Sprite` prints one with its comment, also in your own game. In the engine's repository, [`examples/town`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/town) is a game of forty components from three modules.
 
-[`api.md`](api.md) lists every public function. In the engine's repository, [`examples/town`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/town) is a game of forty components from three modules.
+## From nothing to a running game
+
+In the root of the engine's repository:
+
+```sh
+blood run sack_tool.main -- new ../my_game
+cd ../my_game
+blood run sack_tool.main -- run
+blood run sack_tool.main -- check
+```
+
+That is a small game with a picture, a sound, a pause and tests, and with a copy of the engine and of this guide beside it. `run` opens it in a window, on Windows. `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
+
+| When | What to type |
+|---|---|
+| To begin | `sack new FOLDER`, `sack run`, `sack check`, `sack add phys3` |
+| Something is wrong | `sack run --inspect`, `sack profile`, `sack design` |
+| To repeat a run | `sack run --record FILE`, `sack run --replay FILE` |
+| To give it away | `sack pack`, on Windows |
+| To look something up | `blood map --sig engine/phys3`, `blood show sack.Store.edit` |
+
+[`tools/sack/README.md`](../tools/sack/README.md) says more about each. The programs below need none of that. They show one thing at a time, and run as tests.
 
 ## What you need
 
@@ -20,7 +41,7 @@ Package {
 
 `caps: []` says that the package cannot reach files, the network or the clock. A game does not need them.
 
-Six rules of Blood are enough to begin.
+Seven rules of Blood are enough to begin.
 
 - There are no imports. You write the full name, such as `sack.Store`.
 - `let` makes a variable, and you may change it. A line has no semicolon.
@@ -28,6 +49,7 @@ Six rules of Blood are enough to begin.
 - `.Some(x)` and `.None` are the two cases of an `Option`. `if o is .Some(x) { .. }` looks inside.
 - A block after a call is a function that the call runs: `sack.read(store) { e, x => .. }`.
 - A number needs a type. `let n: u64 = 0` has one, and so has `0.5` in a field of type `f32`.
+- `f(x, color: c)` fills the field `color` of the struct that is the last parameter. [`api.md`](api.md) shows it as `how: ShapeStyle`. A label is never the name of a parameter.
 
 ## 1. A world, a system and a test
 
@@ -90,6 +112,8 @@ test "Drop holds together" { assert sack.try_game<Drop>() == "" }
 - Things of the engine come the same way: `time: sack.Time`, `input: sack.Input`, `mut rng: sack.Rng`, `mut audio: sack.Audio`, `mut kills: sack.Kills`, and `mut ui: sack.Ui` in `draw`.
 
 **The last test.** `sack.try_game` plays the game with random input. It runs it twice, and once more from a snapshot, and says in words what went wrong. Give every game this test. A failing `assert` shows the first 200 characters of a text. `blood test --show-output` shows all of it.
+
+To print in a test, write `let _ = dbg("${b.height} ${b.speed}")` and run `blood test --show-output`. Write one `assert` for each fact, because a failed one with `&&` does not say which part was false.
 
 ## 2. Look at one entity, and change it
 
@@ -306,6 +330,72 @@ test "a script of keys plays the game" {
 test "Walk holds together" { assert sack.try_game<Walk>() == "" }
 ```
 
+### Buttons, a dialog and a slider
+
+`sack.Ui` writes lines of text, and no more. For buttons, dialogs and settings there is `gui.Ui` in the package `gui`. `sack add gui` brings it into a game of your own and says what to write. The screen is a function that runs for every picture: it looks at what the game knows, and builds the widgets. Each widget sends a value of your own enum, and `update` answers it. Mouse, touch, keys and gamepad all work with that.
+
+<!-- program: buttons -->
+```blood
+namespace guide.buttons
+
+/// What a player can ask for.
+@derive(Copy)
+enum Ask { Open(bool), Buy, Volume(f32) }
+
+@derive(sack.Dump)
+pub struct Shop { pub open: bool = false, pub coins: u64 = 30, pub apples: u64 = 0, pub volume: f32 = 0.5 }
+
+@derive(sack.World)
+pub struct Market { pub ids: sack.Entities = sack.Entities.new(), pub shop: Shop = Shop {}, pub ui: gui.Ui = gui.Ui.new() }
+
+/// The screen. A dialog lies over everything else, and Escape closes it.
+fn stall(s: Shop, mut v: gui.View<Ask>) {
+    v.col { mut v =>
+        v.text("Coins ${s.coins}   Apples ${s.apples}")
+        v.button("Shop", .Open(true), weight: .Main)
+        v.slider("Volume", s.volume, Ask.Volume)
+    }
+    if s.open {
+        v.dialog("Apples for sale", .Open(false)) { mut v => v.button("An apple for 10", .Buy, off: s.coins < 10) }
+    }
+}
+
+impl sack.Game for Market {
+    fn start(mut cx: sack.Ctx) -> Market { Market {} }
+    fn update(mut w: Market, mut cx: sack.Ctx) {
+        let s: view Shop = w.shop
+        let asked = w.ui.show(mut cx) { mut v => stall(s, mut v) }
+        for a in asked {
+            match a {
+                .Open(yes) => w.shop.open = yes
+                .Buy => { w.shop.coins -= 10; w.shop.apples += 1 }
+                .Volume(x) => w.shop.volume = x
+            }
+        }
+    }
+}
+
+test "a player opens the shop, buys an apple and closes it" {
+    let t = sack.headless<Market>()
+    t.step(1)
+    // The main button has the focus, so Enter presses it. Then the dialog has it.
+    for _ in 0..2 { t.tap(.Enter); t.step(2) }
+    assert t.world.ui.outline() == "Dialog \"Apples for sale\"\nText \"Apples for sale\"\nButton \"An apple for 10\" (focus)\n"
+    t.tap(.Escape)
+    t.step(2)
+    assert t.world.shop.apples == 1 && t.world.ui.outline().contains("Coins 20   Apples 1")
+    // With the mouse: point at a widget by its name.
+    t.send(.Pointer(t.world.ui.place("Shop")))
+    t.tap(.MouseLeft)
+    t.step(2)
+    assert t.world.shop.open && t.world.ui.problems().is_empty()
+}
+
+test "Market holds together" { assert sack.try_game<Market>() == "" }
+```
+
+To see it, `main` names the package that draws it, as `sack add gui` prints. The comment in [`engine/gui/package.blood`](../engine/gui/package.blood) lists every widget. `v.controls([JUMP, FIRE])` is a whole page on which players choose their own keys.
+
 ## 6. Put a game together from modules
 
 A module is a package, or a namespace, that owns its components and systems. It holds them in a struct with `@derive(sack.Part)`, and has a system trait of its own that names this part. The game puts the part in its world. The module does not know the game, or any other module.
@@ -513,6 +603,8 @@ test "Match holds together" { assert sack.try_game<Match>() == "" }
 
 Use `cx.run.when(condition)` for any other condition. The design table lists what is behind a gate and what is behind its `else`. A system behind a plain `if` runs just as well, but the table may not list it. `sack.try_game` tells you when that happens.
 
+To start over, write `w = fresh(mut cx)` in `update`, where `fresh` is the function that `start` calls too. The menu and the mixer of a game should stay. Take them out of the old world first: `let ui = std.mem.replace(mut w.ui, gui.Ui.new())`, and put them into the new one.
+
 ## 8. Hang one thing on another
 
 `sack.Links` knows which entity hangs on which. The child moves with its parent, and dies with it.
@@ -624,11 +716,13 @@ A game rarely calls the two itself. A system with `mut save: sack.Save` does it 
 | Line | What it does |
 |---|---|
 | `save.keep_run("slot 1")` | Saves the run after this frame, with the other save data |
-| `save.resume_run("slot 1")` | Goes on with that run after this frame |
-| `save.has_run("slot 1")` | Says whether a menu shows "continue" |
+| `save.resume_run("slot 1")` | Goes on with that run after this frame. `start` may call it too |
+| `save.has_run("slot 1")` | Says whether there is a run to go on with, for a menu or in `start` |
 | `save.run_trouble()` | Says why the last of these did not work, or nothing |
 
-What outlives a run, such as a record, belongs in the save data and not in the world. The world goes back to what it was. Read a record where you show it, with `save.read<Profile>("profile") ?? Profile {}`. A copy in the world would go back with the run, and the title would forget a win. `draw_title` in [`examples/saltglass/shell.blood`](../examples/saltglass/shell.blood) reads it that way. So do the files that `cx.files.read` brought, and one that was still on its way is asked for again. What the player chose for this computer stays as it is now: the keys in `input.bindings`, `audio.volume`, `window.fullscreen`, the options and the language of a `gui.Ui`, and the output and the bus volumes of a `sound.Mixer`.
+A saved run is for going on where the player stopped. It is lost when a new version of the game changes a component. `save.write("profile", profile)` is for progress. It outlives a version, and a field that an old save lacks gets its default value.
+
+What outlives a run, such as a record, belongs in the save data and not in the world. The world goes back to what it was. Read a record where you show it, with `save.read<Profile>("profile") ?? Profile {}`. A copy in the world would go back with the run, and the title would forget a win. `draw_title` in [`examples/saltglass/shell.blood`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/saltglass/shell.blood) reads it that way. So do the files that `cx.files.read` brought, and one that was still on its way is asked for again. What the player chose for this computer stays as it is now: the keys in `input.bindings`, `audio.volume`, `window.fullscreen`, the options and the language of a `gui.Ui`, and the output and the bus volumes of a `sound.Mixer`.
 
 The clips of a mixer, the assets of the package `assets`, and rigs are not in a snapshot. They stay as the running game loaded them, so load them before you go on with a run.
 
@@ -810,6 +904,127 @@ Package {
 
 `blood run guide.catch.main` starts it. What `caps` allows is for `main` alone. The hooks of the game still cannot read a file or start a thread.
 
+## 11. A small game in 3D
+
+A yard with a floor, a wall with a door in it, a crate to push, and somebody who walks and jumps. The camera follows, and a lamp hangs over the door. Lengths are metres, `+Y` is up, and `-Z` is ahead.
+
+`sack.BOX` is one metre large. A `stretch` makes a door or a wall of it, and is then its sides in metres. The same numbers make the body, so what the player sees is what they run into.
+
+<!-- program: yard -->
+```blood
+namespace guide.yard
+
+const FLOOR: math.Vec3 = math.Vec3 { x: 40.0, y: 1.0, z: 40.0 }
+const WALL: math.Vec3 = math.Vec3 { x: 4.0, y: 3.0, z: 0.3 }
+const DOOR: math.Vec3 = math.Vec3 { x: 1.2, y: 2.2, z: 0.1 }
+const CRATE: math.Vec3 = math.Vec3 { x: 0.8, y: 0.8, z: 0.8 }
+const PAINT: sack.Color = sack.Color { r: 0.7, g: 0.3, b: 0.2, a: 1.0 }
+
+/// A `phys3.Mover` is a character. It walks on the ground, climbs steps and pushes what is in its way.
+@derive(sack.Entity)
+pub struct HeroKind { pub transform: sack.Transform3, pub mover: phys3.Mover = phys3.Mover {} }
+
+/// Everything else is a box. `Body.fixed()` stands still, and `Body {}` falls and can be pushed.
+@derive(sack.Entity)
+pub struct BoxKind { pub transform: sack.Transform3, pub mesh: sack.Mesh, pub body: phys3.Body = phys3.Body.fixed(), pub collider: phys3.Collider }
+
+@derive(sack.World)
+pub struct Yard {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+    pub heroes: sack.Spawns<HeroKind> = sack.Spawns.new()
+    pub boxes: sack.Spawns<BoxKind> = sack.Spawns.new()
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Yard, mut cx: sack.Ctx) }
+
+fn box_at(x: f32, y: f32, z: f32, sides: math.Vec3, color: sack.Color) -> BoxKind {
+    BoxKind {
+        transform: sack.Transform3 { pos: math.Vec3.new(x, y, z) }
+        mesh: sack.Mesh { model: sack.BOX, stretch: sides, color }
+        // A crate of this density weighs 50 kg. Water has 1000.
+        collider: phys3.Collider { shape: phys3.Shape.box(sides.x, sides.y, sides.z), density: 100.0 }
+    }
+}
+
+/// The game says how fast. The mover says whether it stands on something, and the game adds the fall.
+@derive(System)
+fn steer(mut mover: sack.Store<phys3.Mover>, input: sack.Input, time: sack.Time) {
+    let way = input.move_dir()
+    sack.each(mut mover) { _, mut m =>
+        m.velocity.x = way.x * 3.0
+        m.velocity.z = 0.0 - way.y * 3.0
+        if !m.grounded { m.velocity.y -= 9.81 * time.dt } else if input.pressed(.Space) { m.velocity.y = 4.5 }
+    }
+}
+
+@derive(System)
+fn show(mover: sack.Store<phys3.Mover>, transform: sack.Store<sack.Transform3>, mut scene: sack.Scene) {
+    let .Some(e) = mover.first() else { return }
+    let .Some(t) = transform.get(e) else { return }
+    scene.model(sack.BALL, t.to_owned(), stretch: math.Vec3.new(0.6, 1.8, 0.6))
+    scene.look(t.pos.add(math.Vec3.new(0.0, 2.5, 6.0)), t.pos)
+    scene.sun(math.Vec3.new(-0.5, -1.0, -0.3))
+    scene.light(sack.Light.lamp(1500.0), sack.Transform3 { pos: math.Vec3.new(0.0, 2.8, -5.0) })
+}
+
+impl sack.Game for Yard {
+    fn start(mut cx: sack.Ctx) -> Yard {
+        let w = Yard {}
+        w.heroes.add(HeroKind { transform: sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 4.0) } })
+        w.boxes.add(box_at(0.0, -0.5, 0.0, FLOOR, sack.Color.WHITE))
+        w.boxes.add(box_at(-2.6, 1.5, -6.0, WALL, sack.Color.WHITE))
+        w.boxes.add(box_at(2.6, 1.5, -6.0, WALL, sack.Color.WHITE))
+        w.boxes.add(box_at(0.0, 1.1, -6.0, DOOR, PAINT))
+        w.boxes.add(BoxKind { body: phys3.Body {}, ..box_at(0.0, 0.4, 1.0, CRATE, PAINT) })
+        w
+    }
+    fn fixed_update(mut w: Yard, mut cx: sack.Ctx) {
+        System_for_steer(mut w, mut cx)
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+    }
+    fn draw(w: Yard, mut cx: sack.Ctx) {
+        sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
+        System_for_show(w, mut cx)
+    }
+}
+
+test "the hero pushes the crate against the door, and the door holds" {
+    let t = sack.headless<Yard>()
+    t.step(60)
+    let hero = t.world.phys.mover.entities()[0]
+    let crate = t.world.phys.body.entities()[4]
+    t.hold(.W)
+    t.step(360)
+    let .Some(me) = t.world.transform.get(hero) else { return assert false }
+    let .Some(it) = t.world.transform.get(crate) else { return assert false }
+    // The middle of the crate lies half a crate before the door.
+    assert (it.pos.z + 5.55).abs() < 0.1
+    assert me.pos.z > it.pos.z
+    assert t.scene.eye.pos.distance(me.pos) < 7.0
+    assert t.scene.lights.len() == 2
+}
+
+test "the hero jumps and lands" {
+    let t = sack.headless<Yard>()
+    t.step(60)
+    t.tap(.Space)
+    t.step(20)
+    assert t.world.phys.mover.one() is .Some(a) && !a.grounded
+    t.step(60)
+    assert t.world.phys.mover.one() is .Some(b) && b.grounded
+}
+
+test "Yard holds together" { assert sack.try_game<Yard>() == "" }
+```
+
+Its `package.blood` has `Dep { name: "phys3" }` beside `sack`. In a project from `sack new`, `sack add phys3` brings the package.
+
+A camera that glides, stays out of walls and rides on rails is in `engine/cine`: `cine.Cam3.follow()`. A model from a glTF file takes the place of the ball when you name it: `sack.Model { path: "models/hero.glb" }`. The host loads it when the game first draws it. `sack.Light` has torches, street lamps and a noon by name.
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.
@@ -904,6 +1119,8 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | Text that `update` writes never shows | Every picture starts empty, and only `draw` fills it. The terminal and `sack.try_game` say so |
 | A press seems to be ignored in the first step after `t.tap(..)` | `update` runs after `fixed_update` of the same step |
 | A listener hears an event one step late | Every hook hears it in its next run |
+| `a + b` is refused for two vectors | Write `a.add(b)`, `a.sub(b)` and `a.scale(2.0)`. `blood map --sig 'math.Vec2*'` lists the rest |
+| Two joins visit the same things in another order | A join follows the store with the fewest entities. Keep the id, and do not match two joins by their place |
 | `the integer literal has no type` | Write `[30u64, 60]` or `let n: u64 = 30` |
 | `sack.try_game` says that a field cannot be saved | Its type writes `sack.Dump` by hand. Add `save`, `load` and `shape`, or call `sack.try_game<G>(snapshots: false)` until it has them |
 
