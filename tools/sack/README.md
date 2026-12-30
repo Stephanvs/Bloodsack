@@ -29,6 +29,8 @@ sack pack
 
 The program built for release, `SDL3.dll` with its licence, and the assets with the baked form of every model and picture. The program also needs Microsoft's `VCRUNTIME140.dll`, which a new Windows does not have. `sack pack --with-vcruntime` copies it from this computer. Without the switch, `pack` says that the player has to install it. Read Microsoft's terms for redistributing it before you use the switch. It then starts the program once from another folder.
 
+It also writes `sack-pack.txt`, a list of the files that it has put there. The next pack replaces the files on that list and nothing else, so what you add to the folder stays. `pack` refuses a folder that has something in it and no such list, a folder that holds the project, and one that holds or lies in `game`, `assets`, `engine`, `tools` or `build/assets`. A pack from before this list has none, so delete that folder yourself before you pack again.
+
 `pack` works on Windows only so far. The other systems need this first:
 
 - **Linux.** The engine's own build of `libSDL3.so.0` in `engine/platform/vendor`, and a `linux` link entry in `engine/platform/package.blood`. Blood refuses `$ORIGIN` in link flags, so the folder needs a start script that sets `LD_LIBRARY_PATH`. The program must be built on an old enough system, because it uses the C library of the player's.

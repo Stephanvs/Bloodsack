@@ -89,6 +89,18 @@ expect 0 "$sack" run --frames 30 --offscreen
 said 1 "the game runs"
 expect 1 "$sack" test
 expect 0 "$sack" pack
+# A pack never goes to a folder of the project, also when the program of the game lies there as in an old pack. What a
+# player's friend put in the pack stays, and a second pack replaces the first.
+find . -type f -not -path "./.blood/*" -not -path "./build/*" | sort > "$tmp/before.txt"
+cp build/stars.exe stars.exe
+for out in . .. "$PWD" build build/ BUILD build/assets assets ./assets assets/pack game engine/sack; do expect 2 "$sack" pack "$out"; done
+rm stars.exe
+find . -type f -not -path "./.blood/*" -not -path "./build/*" | sort | cmp - "$tmp/before.txt"
+test -f build/assets/manifest.json
+echo mine > build/stars/notes.txt
+expect 0 "$sack" pack
+grep -q mine build/stars/notes.txt
+rm build/stars/notes.txt
 mkdir "$tmp/friend"
 cp -r build/stars "$tmp/friend/"
 cd /
