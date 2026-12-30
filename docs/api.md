@@ -277,7 +277,8 @@ pub fn Store.len<T>(s: Store<T>) -> u64
 pub fn Store.is_empty<T>(s: Store<T>) -> bool
 pub fn Store.has<T>(s: Store<T>, e: Id) -> bool
 
-/// Gives `e` this component, or replaces the one it has.
+/// Gives `e` this component, or replaces the one it has. Does nothing when a newer entity has taken the
+/// place of `e` and has this component.
 pub fn Store.add<T>(mut s: Store<T>, e: Id, move x: T)
 
 /// Takes this component away from `e`. Does nothing when it has none.
