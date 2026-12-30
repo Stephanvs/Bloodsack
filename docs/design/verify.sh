@@ -5,7 +5,7 @@
 # docs/design/sketches/*.md still matches its source, that docs/api.md matches
 # engine/sack, and that each api-NAME.md matches its sketch. Then it runs `blood check`
 # and `blood test` at the repository root and in every sketch workspace. It runs
-# engine/refusals.sh, and `blood check` in every fixture under sketches/refusals, where
+# engine/refusals.sh and engine/net/refusals.sh, and `blood check` in every fixture under sketches/refusals, where
 # the compiler must refuse with the text in expect.txt.
 # It also checks that every sketch workspace pins the same compiler as the root.
 # With --write it rewrites the quoted code and the API listings from the sources.
@@ -147,6 +147,9 @@ done
 
 echo "verify: sh engine/refusals.sh"
 sh engine/refusals.sh || status=1
+
+echo "verify: sh engine/net/refusals.sh"
+sh engine/net/refusals.sh || status=1
 
 for fixture in docs/design/sketches/refusals/*/; do
 	want=$(cat "${fixture}expect.txt")

@@ -1,0 +1,176 @@
+/// Bits in and out of a packet. The writer packs values of any width without padding. The reader
+/// takes bytes from a stranger, so every read can fail and none can trap.
+namespace net
+
+/// Why bytes from the network were refused.
+@derive(Copy, Eq, Show)
+pub struct BadPacket {
+    /// What was wrong with them.
+    pub why: Flaw
+}
+
+/// What can be wrong with bytes from the network.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    /// The packet ends before the value does.
+    Short
+    /// A value lies outside what its type allows.
+    Range
+    /// Text that is not UTF-8.
+    Text
+    /// More items than the reader accepts.
+    TooMany
+    /// It refers to state that this machine does not have.
+    Unknown
+}
+
+priv fn bad(why: Flaw) -> BadPacket { BadPacket { why } }
+
+/// Writes values bit by bit, lowest bit first.
+pub struct BitWriter {
+    priv out: Vec<u8> = []
+    /// Bits that wait for a full word, and how many there are. Always fewer than 32.
+    priv acc: u64 = 0
+    priv held: u64 = 0
+}
+
+/// An empty packet.
+pub fn BitWriter.new() -> BitWriter { BitWriter {} }
+
+/// Writes the low `n` bits of `v`. `n` is at most 32.
+@inline
+pub fn BitWriter.bits(mut w: BitWriter, v: u32, n: u64) requires n <= 32 {
+    if n == 0 { return }
+    w.acc = w.acc | ((v.to_u64() & ((1u64 << n) - 1)) << w.held)
+    w.held += n
+    if w.held >= 32 {
+        w.out.push_u32_le((w.acc & 0xffff_ffff).to_u32())
+        w.acc = w.acc >> 32
+        w.held -= 32
+    }
+}
+
+/// One bit.
+pub fn BitWriter.bool(mut w: BitWriter, v: bool) { w.bits(if v { 1 } else { 0 }, 1) }
+/// 64 bits.
+pub fn BitWriter.u64(mut w: BitWriter, v: u64) {
+    w.bits((v & 0xffff_ffff).to_u32(), 32)
+    w.bits((v >> 32).to_u32(), 32)
+}
+
+/// A number that is usually small: 5 bits below 16, 10 below 256, and so on up to 80.
+pub fn BitWriter.small(mut w: BitWriter, v: u64) {
+    let rest = v
+    while rest >= 16 {
+        w.bits((rest & 15).to_u32() | 16, 5)
+        rest = rest >> 4
+    }
+    w.bits(rest.to_u32(), 5)
+}
+
+/// Bytes as they are, without their length.
+pub fn BitWriter.bytes(mut w: BitWriter, data: [u8]) { for b in data { w.bits(b.to_u32(), 8) } }
+
+/// A place to come back to when what was written after it does not fit.
+@derive(Copy)
+priv struct Bookmark {
+    priv len: u64
+    priv acc: u64
+    priv held: u64
+}
+
+priv fn bookmark(w: BitWriter) -> Bookmark { Bookmark { len: w.out.len(), acc: w.acc, held: w.held } }
+
+/// Takes back everything written since `b`.
+priv fn rewind(mut w: BitWriter, b: Bookmark) {
+    w.out.truncate(b.len)
+    w.acc = b.acc
+    w.held = b.held
+}
+
+/// How many bits were written so far.
+pub fn BitWriter.len_bits(w: BitWriter) -> u64 { w.out.len() * 8 + w.held }
+
+/// The packet, filled up with zeros to a whole byte.
+pub fn BitWriter.finish(move w: BitWriter) -> Vec<u8> {
+    let left = w.held
+    let acc = w.acc
+    let BitWriter { out, .. } = move w
+    while left > 0 {
+        out.push((acc & 255).to_u8())
+        acc = acc >> 8
+        left = if left > 8 { left - 8 } else { 0 }
+    }
+    out
+}
+
+/// Reads what a `BitWriter` wrote. It never reads past the end and never trusts a length.
+pub struct BitReader {
+    priv data: Vec<u8>
+    /// The next bit.
+    priv at: u64
+}
+
+/// Reads `data` from its first bit.
+pub fn BitReader.new(move data: Vec<u8>) -> BitReader { BitReader { data: move data, at: 0 } }
+
+/// How many bits are left.
+pub fn BitReader.left(r: BitReader) -> u64 { r.data.len() * 8 - r.at }
+
+/// Reads `n` bits. `n` is at most 32.
+@inline
+pub fn BitReader.bits(mut r: BitReader, n: u64) -> u32 fails { BadPacket } requires n <= 32 {
+    if n > r.data.len() * 8 - r.at { fail bad(.Short) }
+    if n == 0 { return 0 }
+    let from = r.at >> 3
+    let skip = r.at & 7
+    let v: u64 = 0
+    if from + 8 <= r.data.len() {
+        v = std.bytes.load_u64_le(r.data, from)
+    } else {
+        for i in 0..(skip + n + 7) >> 3 { v = v | (r.data[from + i].to_u64() << (i * 8)) }
+    }
+    r.at += n
+    ((v >> skip) & ((1u64 << n) - 1)).to_u32()
+}
+
+/// One bit.
+pub fn BitReader.bool(mut r: BitReader) -> bool fails { BadPacket } { r.bits(1)? == 1 }
+/// 64 bits.
+pub fn BitReader.u64(mut r: BitReader) -> u64 fails { BadPacket } {
+    let lo = r.bits(32)?.to_u64()
+    lo | (r.bits(32)?.to_u64() << 32)
+}
+
+/// Reads what `BitWriter.small` wrote.
+pub fn BitReader.small(mut r: BitReader) -> u64 fails { BadPacket } {
+    let v: u64 = 0
+    for i in 0..16 {
+        let five = r.bits(5)?.to_u64()
+        v = v | ((five & 15) << (i * 4))
+        if five < 16 { return v }
+    }
+    fail bad(.Range)
+}
+
+/// Reads `n` bits that hold a number up to `top`.
+pub fn BitReader.upto(mut r: BitReader, n: u64, top: u32) -> u32 fails { BadPacket } requires n <= 32 {
+    let v = r.bits(n)?
+    if v > top { fail bad(.Range) }
+    v
+}
+
+/// Reads a `small` number that must be at most `most`.
+pub fn BitReader.count(mut r: BitReader, most: u64) -> u64 fails { BadPacket } {
+    let n = r.small()?
+    if n > most { fail bad(.TooMany) }
+    n
+}
+
+/// Reads `n` bytes. It looks at how much is left before it makes room for them.
+pub fn BitReader.bytes(mut r: BitReader, n: u64) -> Vec<u8> fails { BadPacket } {
+    if n > r.left() / 8 { fail bad(.Short) }
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n { out.push(r.bits(8)?.to_u8()) }
+    out
+}

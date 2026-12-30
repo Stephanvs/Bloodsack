@@ -1,0 +1,211 @@
+namespace net
+
+test "on a perfect network nothing is corrected" {
+    let t = rehearse<Pond>(clients: 2)
+    play(mut t, 400)
+    assert t.server.world.guests().len() == 2
+    for i in 0..2 {
+        assert t.clients[i].world.stage() == Stage.Playing
+        assert t.clients[i].world.count.snapshots > 150
+        assert t.clients[i].world.count.corrections == 0
+        assert t.clients[i].world.game.boat.len() == 2
+    }
+    assert t.server.world.count.missed_inputs == 0
+    assert t.server.world.game.tally.hits < 1000
+    let .Some(truth) = boat_of(t.server.world.game, 0) else { assert false; return }
+    assert truth.pos.length() > 0.5
+}
+
+test "server and clients agree after the network calms down" {
+    let t = rehearse<Pond>(clients: 3, weather: Weather { delay_ms: 60.0, jitter_ms: 40.0, loss: 0.2, twice: 0.1, damage: 0.02 })
+    play(mut t, 600)
+    t.air.weather = Weather.fair()
+    rest(mut t, 300)
+    assert t.server.world.game.boat.len() == 3
+    for i in 0..3 {
+        assert t.clients[i].world.game.boat.len() == 3
+        assert t.clients[i].world.game.tally.hits == t.server.world.game.tally.hits
+        for n in 0..3 {
+            let .Some(a) = boat_of(t.server.world.game, n.to_u32()) else { assert false; return }
+            let .Some(b) = boat_of(t.clients[i].world.game, n.to_u32()) else { assert false; return }
+            assert a.pos.distance(b.pos) < 0.02 && a.dry == b.dry
+        }
+    }
+}
+
+test "a shot is judged by what the shooter saw" {
+    let t = rehearse<Pond>(clients: 2, weather: Weather { delay_ms: 50.0 })
+    play(mut t, 400)
+    // Which client is player 0?
+    let c: u64 = if t.clients[0].world.me() is .Some(p) && p.number == 0 { 0 } else { 1 }
+    let compared: u64 = 0
+    let worst: f32 = 0.0
+    let moved: f32 = 0.0
+    for (step, seen) in t.clients[c].world.game.aim.at {
+        if step < 120 { continue }
+        for (s, judged) in t.server.world.game.aim.at {
+            if s != step { continue }
+            compared += 1
+            worst = std.num.max(worst, seen.distance(judged))
+        }
+        // Without going back the server would judge by where the boat is now.
+        for (s, now) in t.server.world.game.aim.at { if s == step + 9 { moved = std.num.max(moved, seen.distance(now)) } }
+    }
+    assert compared > 200
+    assert worst < 0.08
+    assert moved > 0.5
+}
+
+test "a player can come late, leave, and come back to the same place" {
+    let t = rehearse<Pond>(clients: 1, weather: Weather.fair())
+    play(mut t, 120)
+    t.add_client()
+    play(mut t, 120)
+    assert t.server.world.game.boat.len() == 2 && t.clients[1].world.game.boat.len() == 2
+    let .Some(late) = t.clients[1].world.me() else { assert false; return }
+    assert late.number == 1
+
+    // The line is cut for seven seconds. The boat stays, and the player gets it back.
+    let .Some(before) = boat_of(t.server.world.game, 1) else { assert false; return }
+    t.air.weather = Weather { loss: 1.0 }
+    rest(mut t, 420)
+    assert t.server.world.guests()[1].here == false && t.server.world.game.boat.len() == 2
+    t.air.weather = Weather.fair()
+    rest(mut t, 200)
+    assert t.server.world.guests()[1].here && t.clients[1].world.stage() == Stage.Playing
+    assert t.clients[1].world.count.reconnects == 1
+    assert t.clients[1].world.me() is .Some(p) && p == late
+    let .Some(after) = boat_of(t.clients[1].world.game, 1) else { assert false; return }
+    assert after.dry <= before.dry && t.clients[1].world.game.boat.len() == 2
+
+    t.clients[1].world.leave()
+    rest(mut t, 60)
+    assert t.server.world.guests().len() == 1 && t.server.world.game.boat.len() == 1
+    assert t.clients[1].world.stage() == Stage.Idle
+    assert t.clients[0].world.game.boat.len() == 1
+}
+
+test "a lobby waits until everyone is ready" {
+    let t = rehearse<Pond>(clients: 2, weather: Weather.fair())
+    t.server.world.rules.lobby = true
+    t.step(60)
+    assert t.server.world.steps() == 0 && t.clients[0].world.stage() == Stage.Lobby
+    assert t.clients[0].world.guests().len() == 2 && t.clients[0].world.guests()[0].name.starts_with("player")
+    t.clients[0].world.set_ready(true)
+    t.step(30)
+    assert t.server.world.steps() == 0
+    assert t.clients[1].world.guests()[0].ready != t.clients[1].world.guests()[1].ready
+    t.clients[1].world.set_ready(true)
+    t.step(60)
+    assert t.server.world.steps() > 30 && t.clients[0].world.stage() == Stage.Playing
+}
+
+test "a full match and a closed one say so" {
+    let t = rehearse<Pond>(clients: 2)
+    t.server.world.rules.players = 1
+    t.step(60)
+    let sad: u64 = 0
+    for c in t.clients { if c.world.refusal() is .Some(why) && why == "The match is full." { sad += 1 } }
+    assert sad == 1 && t.server.world.guests().len() == 1
+    t.server.world.rules.players = 4
+    t.server.world.rules.join_late = false
+    t.add_client()
+    t.step(30)
+    assert t.clients[2].world.refusal() is .Some(why) && why == "The match does not take new players now."
+}
+
+test "messages arrive once and in order on both sides" {
+    let t = rehearse<Pond>(clients: 2, weather: Weather { delay_ms: 30.0, jitter_ms: 30.0, loss: 0.3 })
+    rest(mut t, 120)
+    let got: Vec<u32> = []
+    let back: Vec<u32> = []
+    for i in 0..200 {
+        if i < 50 {
+            t.clients[0].world.game.players.tell(.None, Shout.Count(i.to_u32()))
+            t.server.world.game.players.tell(.None, Shout.Count(1000 + i.to_u32()))
+        }
+        t.step(1)
+        let heard: Vec<Heard<Shout>> = t.server.world.game.players.hear()
+        for h in heard { if h.said is .Count(n) && h.from == t.clients[0].world.me() { got.push(n) } }
+        let there: Vec<Heard<Shout>> = t.clients[1].world.game.players.hear()
+        for h in there { if h.said is .Count(n) && h.from.is_none() { back.push(n) } }
+    }
+    assert got == [i.to_u32() for i in 0..50]
+    assert back == [1000 + i.to_u32() for i in 0..50]
+}
+
+test "two runs of a match over the simulated network are the same" {
+    let a = rehearse<Pond>(clients: 2, weather: Weather.rough(), seed: 5)
+    let b = rehearse<Pond>(clients: 2, weather: Weather.rough(), seed: 5)
+    play(mut a, 300)
+    play(mut b, 300)
+    assert a.server.dump() == b.server.dump()
+    for i in 0..2 {
+        assert a.clients[i].dump() == b.clients[i].dump()
+        assert a.clients[i].world.count == b.clients[i].world.count
+    }
+    assert a.air.sent == b.air.sent && a.air.lost == b.air.lost && a.air.lost > 10
+}
+
+fn far_away(w: Pond, p: Player, e: sack.Id) -> f32 {
+    if w.pebble.has(e) { return 0.0 }
+    1.0
+}
+
+test "what a player must not know stays on the server" {
+    let t = rehearse<Pond>(clients: 2)
+    t.server.world.interest = .Some(far_away)
+    let most: u64 = 0
+    for _ in 0..200 {
+        play(mut t, 1)
+        most = std.num.max(most, t.server.world.game.pebble.len())
+        for c in t.clients {
+            for e in c.world.game.pebble.entities() { assert c.world.game.owner.get(e) is .Some(o) && c.world.me() is .Some(me) && o.player == me }
+        }
+    }
+    assert most >= 2
+}
+
+test "a player who is sent away stays away" {
+    let t = rehearse<Pond>(clients: 2, weather: Weather.fair())
+    play(mut t, 120)
+    let .Some(p) = t.clients[1].world.me() else { assert false; return }
+    t.server.world.send_away(p)
+    rest(mut t, 300)
+    assert t.server.world.guests().len() == 1 && t.server.world.game.boat.len() == 1
+    assert t.clients[1].world.stage() == Stage.Refused
+    assert t.clients[1].world.refusal() is .Some(why) && why == "The server ended the connection."
+}
+
+test "when not everything fits, everything still arrives" {
+    let t = rehearse<Crowd>(clients: 1)
+    t.server.world.rules.bytes_per_second = 20000
+    t.step(600)
+    // 1,000 moving things share 20,000 bytes a second. Each is told at least once in two seconds.
+    let shown: u64 = 0
+    for e in t.clients[0].world.game.drifter.entities() { if t.clients[0].world.game.drifter.has(e) { shown += 1 } }
+    assert shown == 1000
+    let newest = t.clients[0].world.mirror.tick
+    for i in 1..t.clients[0].world.mirror.rows.len() {
+        let n = t.clients[0].world.mirror.rows[i].samples.len()
+        assert n > 0 && newest - t.clients[0].world.mirror.rows[i].samples[n - 1].tick < 120
+    }
+    assert t.clients[0].world.health().bytes_in <= 20000 * 10 + 2400
+}
+
+test "a client that runs too fast gains nothing" {
+    let t = rehearse<Pond>(clients: 2, weather: Weather.fair())
+    rest(mut t, 60)
+    let c: u64 = if t.clients[0].world.me() is .Some(p) && p.number == 0 { 0 } else { 1 }
+    let .Some(from) = boat_of(t.server.world.game, 0) else { assert false; return }
+    // Player 0 makes three steps for each one of the server, all to the right.
+    for _ in 0..60 {
+        for i in 0..2 { t.clients[i].world.game.players.mine = Row1 { push: math.Vec2.new(1.0, 0.0) } }
+        t.step(1)
+        t.clients[c].step(2)
+        for d in move t.clients[c].world.outgoing() { t.air.send(seat_addr(c), move d) }
+    }
+    let .Some(cheat) = boat_of(t.server.world.game, 0) else { assert false; return }
+    // At 20 units a second squared, 60 steps carry a boat less than 10 units.
+    assert cheat.pos.x - from.pos.x < 10.0
+}

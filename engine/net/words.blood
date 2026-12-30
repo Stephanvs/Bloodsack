@@ -1,0 +1,205 @@
+/// Shared values as flat words. The derive turns a component into a fixed number of `u32`s, and
+/// everything after that, such as comparing, packing, history and checksums, works on words alone.
+namespace net
+
+/// One word of a shared value: how many bits it needs and what it may hold.
+@derive(Copy, Eq)
+pub struct Slot {
+    /// Bits on the wire, at most 32.
+    pub bits: u64
+    /// The largest value a stranger may send.
+    pub top: u32
+    /// The word is the raw bits of an `f32`, which must be finite.
+    pub float: bool = false
+    /// The word is a number with a precision. Its exact form is the raw bits of an `f32`.
+    pub fine: bool = false
+}
+
+/// What a shared type looks like on the wire. `Shared.layout` fills it.
+pub struct Layout {
+    pub slots: Vec<Slot> = []
+    /// The type in words, for a person who compares two versions, and for the version check.
+    pub text: str = ""
+}
+
+/// The layout of `T`.
+pub fn layout_of<T: Shared>() -> Layout {
+    let out = Layout {}
+    Shared.layout<T>(mut out)
+    out
+}
+
+/// Called by derived code: adds to the type's text.
+pub fn Layout.say(mut l: Layout, text: str) { l.text.push(text) }
+
+/// Called by derived code: one whole number from 0 to `top`.
+pub fn Layout.whole(mut l: Layout, top: u32) { l.slots.push(Slot { bits: width_of(top), top }) }
+
+/// Called by derived code: `n` numbers with a precision, `top + 1` steps each.
+pub fn Layout.steps(mut l: Layout, n: u64, top: u32) {
+    for _ in 0..n { l.slots.push(Slot { bits: width_of(top), top, fine: true }) }
+}
+
+/// Called by derived code: `n` numbers that travel as they are.
+pub fn Layout.floats(mut l: Layout, n: u64) {
+    for _ in 0..n { l.slots.push(Slot { bits: 32, top: std.u32.MAX, float: true }) }
+}
+
+/// The bits a number up to `top` needs.
+priv fn width_of(top: u32) -> u64 {
+    let n: u64 = 0
+    while n < 32 && (top.to_u64() >> n) > 0 { n += 1 }
+    n
+}
+
+/// Words with a cursor. `Shared.lower` writes at the cursor and `Shared.raise` reads there.
+pub struct Words {
+    priv data: Vec<u32> = []
+    priv at: u64 = 0
+    /// Keeps numbers as they are instead of rounding them to their precision.
+    priv exact: bool = false
+    /// Links to entities keep their local index, for a checksum among equal peers.
+    priv plain: bool = false
+    /// By local entity index: the entity, and its number on the network plus one.
+    priv outward: Vec<(Option<sack.Id>, u32)> = []
+    /// By number on the network: the local entity.
+    priv inward: Vec<Option<sack.Id>> = []
+}
+
+/// Called by derived code: writes one word.
+@inline
+pub fn Words.put(mut w: Words, v: u32) {
+    if w.at < w.data.len() { w.data[w.at] = v } else { w.data.push(v) }
+    w.at += 1
+}
+
+/// Called by derived code: reads one word.
+@inline
+pub fn Words.take(mut w: Words) -> u32 {
+    let v = w.data[w.at]
+    w.at += 1
+    v
+}
+
+/// Empty words that keep numbers exact, or round them.
+priv fn words_for(exact: bool) -> Words { Words { exact } }
+
+priv fn restart(mut w: Words) {
+    w.data.clear()
+    w.at = 0
+}
+
+/// Starts to read `from`.
+priv fn load(mut w: Words, from: [u32]) {
+    w.data.clear()
+    for v in from { w.data.push(v) }
+    w.at = 0
+}
+
+/// `x` as words.
+priv fn words_of<T: Shared>(x: T, exact: bool) -> Vec<u32> {
+    let w = words_for(exact)
+    Shared.lower(x, mut w)
+    std.mem.take(mut w.data)
+}
+
+/// The value that `words` hold. They must have the layout of `T`.
+priv fn value_of<T: Shared>(words: [u32], exact: bool) -> T from {} {
+    let w = words_for(exact)
+    load(mut w, words)
+    Shared.raise(mut w)
+}
+
+// Packing. Every value from a stranger passes through `read_word`, and nothing else checks it.
+
+/// The bits of one word on the wire.
+@inline
+priv fn bits_of(s: Slot, exact: bool) -> u64 { if exact && s.fine { 32 } else { s.bits } }
+
+@inline
+priv fn check_word(s: Slot, exact: bool, v: u32) fails { BadPacket } {
+    let float = s.float || (exact && s.fine)
+    if float {
+        if (v & 0x7f80_0000) == 0x7f80_0000 { fail bad(.Range) }
+    } else if v > s.top { fail bad(.Range) }
+}
+
+priv fn write_words(mut out: BitWriter, slots: [Slot], words: [u32], exact: bool) {
+    for i in 0..slots.len() { out.bits(words[i], bits_of(slots[i], exact)) }
+}
+
+priv fn read_words(mut r: BitReader, slots: [Slot], exact: bool, mut into: Vec<u32>) fails { BadPacket } {
+    for s in slots {
+        let v = r.bits(bits_of(s, exact))?
+        check_word(s, exact, v)?
+        into.push(v)
+    }
+}
+
+/// Folds a signed step into a small number: 0, -1, 1, -2, 2.
+@overflow(wrap)
+priv fn zigzag(d: u32) -> u32 { (d << 1) ^ (0 - (d >> 31)) }
+@overflow(wrap)
+priv fn unzigzag(z: u32) -> u32 { (z >> 1) ^ (0 - (z & 1)) }
+
+/// Writes `now` against `base`, which the reader has. A number that moved a little costs little.
+@overflow(wrap)
+priv fn write_change(mut out: BitWriter, slots: [Slot], now: [u32], base: [u32], exact: bool) {
+    for i in 0..slots.len() {
+        let v = now[i]
+        let old = base[i]
+        if v == old {
+            out.bits(0, 1)
+            continue
+        }
+        let wide = bits_of(slots[i], exact)
+        let raw = slots[i].float || (exact && slots[i].fine)
+        if wide <= 8 || raw {
+            out.bits(1, 1)
+            out.bits(v, wide)
+            continue
+        }
+        let z = zigzag(v - old)
+        // One bit says it changed, and up to three more say how wide the step is.
+        if z < 16 { out.bits(1 | (z << 2), 6) }
+            else if z < 128 { out.bits(3 | (z << 3), 10) }
+            else if z < 1024 { out.bits(7 | (z << 4), 14) }
+            else {
+                out.bits(15, 4)
+                out.bits(v, wide)
+            }
+    }
+}
+
+@overflow(wrap)
+priv fn read_change(mut r: BitReader, slots: [Slot], base: [u32], exact: bool, mut into: Vec<u32>) fails { BadPacket } {
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if r.bits(1)? == 0 {
+            into.push(base[i])
+            continue
+        }
+        let wide = bits_of(s, exact)
+        let raw = s.float || (exact && s.fine)
+        let v: u32 = 0
+        if wide <= 8 || raw { v = r.bits(wide)? }
+            else if r.bits(1)? == 0 { v = base[i] + unzigzag(r.bits(4)?) }
+            else if r.bits(1)? == 0 { v = base[i] + unzigzag(r.bits(7)?) }
+            else if r.bits(1)? == 0 { v = base[i] + unzigzag(r.bits(10)?) }
+            else { v = r.bits(wide)? }
+        check_word(s, exact, v)?
+        into.push(v)
+    }
+}
+
+// Hashing, for checksums and for the version check.
+
+/// Mixes one word into a running hash.
+@inline
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 29)
+}
+
+priv fn hash_text(h: u64, text: str) -> u64 { mix(h, std.crypto.siphash24(1, 2, text)) }

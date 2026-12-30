@@ -1,0 +1,863 @@
+/// A client. It shows its own player at once and everyone else as the server reported them.
+///
+/// The client runs the game a little ahead of the server, so that its input reaches the server just in
+/// time. It keeps the world of each step that the server has not confirmed. When a snapshot says that
+/// its own entities were somewhere else, it goes back to that step, takes the server's state, and runs
+/// the steps since then again with the input it kept. What moves on the screen because of that fades in.
+///
+/// `net.Client<Duel>` is a game itself: `sack.headless<net.Client<Duel>>()`.
+namespace net
+
+/// How a client looks. Set it before `connect`.
+pub struct View {
+    /// Seconds until half of a correction is gone from the screen.
+    pub smooth: f32 = 0.05
+    /// A correction further than this jumps at once, in units of the world.
+    pub snap: f32 = 1000000.0
+    /// Seconds that the others are shown later than needed. More hides more loss.
+    pub extra_delay: f32 = 0.0
+}
+
+/// How far a client is.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// `connect` was not called yet, or the player left.
+    Idle
+    Calling
+    /// Connected. The match has not begun.
+    Lobby
+    Playing
+    /// The server said no, or cannot be reached. `Client.refusal` says why.
+    Refused
+}
+
+/// What a client did so far.
+@derive(Copy, Eq, Show)
+pub struct ClientCount {
+    /// How often the server's state of this player's entities differed from the prediction.
+    pub corrections: u64 = 0
+    /// The furthest that a correction moved something.
+    pub worst: f32 = 0.0
+    /// Steps that ran again.
+    pub replayed: u64 = 0
+    /// Snapshots that arrived.
+    pub snapshots: u64 = 0
+    pub refused: u64 = 0
+    /// How often the connection was lost and made again.
+    pub reconnects: u64 = 0
+}
+
+/// The world after one predicted step.
+priv struct Save<G> {
+    priv step: u64
+    priv world: G
+    priv inward: Vec<Option<sack.Id>>
+    priv outward: Vec<(Option<sack.Id>, u32)>
+}
+
+/// A correction that still fades on the screen.
+priv struct Fade {
+    priv row: u64
+    priv mask: u64
+    priv was: Vec<u32>
+    priv should: Vec<u32>
+    priv k: f32
+}
+
+const SAVES: u64 = 128
+
+/// A game that a client plays on a server.
+pub struct Client<G> {
+    /// What is on the screen. `update`, `late_update` and `draw` run on it.
+    pub game: G
+    /// The world of the steps, at step `step`.
+    priv sim: G
+    priv told: Told
+    /// Events of the server that wait until the picture is there.
+    priv coming: Vec<Post>
+    pub view: View
+    pub count: ClientCount
+    priv layouts: Layouts
+    priv widths: Vec<u64>
+    priv stage: Stage
+    priv refused: Option<Refusal>
+    priv nonce: u64
+    priv to: Addr
+    priv name: str
+    priv pass: u64
+    priv call: Option<Call>
+    priv channel: Option<Channel>
+    priv leaving: u64
+    priv ready: bool
+    priv me: Player
+    priv seed: u64
+    priv every: u64
+    priv guests: Vec<Guest>
+    priv mirror: Mirror
+    /// The newest snapshot that the world agrees with.
+    priv settled: u64
+    priv step: u64
+    priv saves: Vec<Option<Save<G>>>
+    priv inputs: Vec<(u64, Vec<u32>, f32)>
+    priv idle: Vec<u32>
+    /// The server's step as this client reckons it, and the step that the others are shown at.
+    priv server_step: f32
+    priv shown_step: f32
+    priv started: bool
+    /// Steps to run on top, or to leave out when it is negative.
+    priv extra: i64
+    priv lead_least: i64
+    priv lead_from: u64
+    priv clock: u64
+    priv trip: u64
+    priv desk: Words
+    priv other: Words
+    priv fades: Vec<Fade>
+    priv shown: Vec<(u64, u64, Vec<u32>)>
+    /// Rows of others that a step of this client killed, and the step. They stay away until the server
+    /// has run that step too.
+    priv killed: Vec<(u64, u64)>
+    priv sent_steps: Vec<(u64, u64)>
+    priv got_step: u64
+    priv inbox: Vec<Datagram>
+    priv outbox: Vec<Datagram>
+    priv heard: Vec<Letter>
+}
+
+priv fn new_client<G: Online + std.Clone + Storable>(move game: G, nonce: u64) -> Client<G> {
+    let layouts = layouts_of<G>()
+    let widths = widths_of(layouts)
+    let idle = input_words(game, true)
+    let sim = game.clone()
+    Client {
+        game: move game, sim: move sim, told: Told {}, coming: [], view: View {}, count: ClientCount {}, layouts: move layouts, widths: move widths, stage: .Idle, refused: .None, nonce
+        to: Addr {}, name: "", pass: 0, call: .None, channel: .None, leaving: 0, ready: false, me: Player {}, seed: 0, every: 2, guests: []
+        mirror: Mirror {}, settled: 0, step: 0, saves: [], inputs: [], idle: move idle, server_step: 0.0, shown_step: 0.0, started: false
+        extra: 0, lead_least: 127, lead_from: 0, clock: 0, trip: 0, desk: Words { exact: true }, other: Words {}, fades: [], shown: []
+        killed: [], sent_steps: [], got_step: 0, inbox: [], outbox: [], heard: []
+    }
+}
+
+/// Calls a server. `name` is what the others see, up to 32 bytes.
+pub fn Client.connect<G>(mut c: Client<G>, to: Addr, name: str) {
+    c.to = to
+    c.name = name.clone()
+    c.pass = 0
+    dial(mut c)
+}
+
+fn dial<G>(mut c: Client<G>) {
+    c.nonce = mix(c.nonce, c.clock + 1)
+    c.call = .Some(new_call(c.to, c.nonce, c.name, c.pass, c.layouts))
+    c.channel = .None
+    c.stage = .Calling
+    c.refused = .None
+}
+
+/// Leaves the match. The server frees the place at once.
+pub fn Client.leave<G>(mut c: Client<G>) {
+    if c.channel.is_some() {
+        say_on(mut c.channel, [4], true)
+        c.leaving = 30
+    } else { c.stage = .Idle }
+}
+
+/// Tells the lobby that this player is ready, or not any more.
+pub fn Client.set_ready<G>(mut c: Client<G>, ready: bool) {
+    c.ready = ready
+    say_on(mut c.channel, [3, if ready { 1 } else { 0 }], true)
+}
+
+/// Hands the client a datagram that arrived.
+pub fn Client.receive<G>(mut c: Client<G>, move d: Datagram) { c.inbox.push(move d) }
+/// Takes the datagrams that the client wants to send.
+pub fn Client.outgoing<G>(mut c: Client<G>) -> Vec<Datagram> { std.mem.replace(mut c.outbox, []) }
+/// How far the connection is.
+pub fn Client.stage<G>(c: Client<G>) -> Stage { c.stage }
+/// Why the server said no, as a sentence for the player.
+pub fn Client.refusal<G>(c: Client<G>) -> Option<str> { if c.refused is .Some(r) { .Some(r.text()) } else { .None } }
+/// Everyone in the match or in its lobby.
+pub fn Client.guests<G>(c: Client<G>) -> Vec<Guest> { c.guests.clone() }
+/// This player's number, once connected.
+pub fn Client.me<G>(c: Client<G>) -> Option<Player> { if c.channel.is_some() && c.pass != 0 { .Some(c.me) } else { .None } }
+/// What the connection to the server is like.
+pub fn Client.health<G>(c: Client<G>) -> Health { if c.channel is .Some(ch) { ch.health() } else { Health {} } }
+/// The step that this client has predicted.
+pub fn Client.steps<G>(c: Client<G>) -> u64 { c.step }
+/// The server's step at which this client shows the others.
+pub fn Client.shown_steps<G>(c: Client<G>) -> f32 { c.shown_step }
+/// The local entity for one of the server's, by the index it has there.
+pub fn Client.local<G>(c: Client<G>, server_index: u64) -> Option<sack.Id> {
+    if server_index + 1 < c.desk.inward.len() { c.desk.inward[server_index + 1] } else { .None }
+}
+
+/// Queues a message, when there is a connection.
+priv fn say_on(mut c: Option<Channel>, bytes: [u8], sure: bool) {
+    let .Some(taken) = std.mem.replace(mut c, .None) else { return }
+    let channel = move taken
+    let _ = if sure { channel.say(bytes) } else { channel.mention(bytes) }
+    c = .Some(move channel)
+}
+
+impl<G: sack.Game + sack.World + Online + std.Clone + Storable> sack.Game for Client<G> {
+    fn start(mut cx: sack.Ctx) -> Client<G> {
+        let game: G = sack.Game.start(mut cx)
+        let nonce = cx.rng.next_u64()
+        new_client(move game, nonce)
+    }
+    fn fixed_update(mut w: Client<G>, mut cx: sack.Ctx) { follow(mut w, mut cx) }
+    fn update(mut w: Client<G>, mut cx: sack.Ctx) {
+        sack.Game.update(mut w.game, mut cx)
+        go_on_playing(mut cx)
+    }
+    fn late_update(mut w: Client<G>, mut cx: sack.Ctx) {
+        sack.Game.late_update(mut w.game, mut cx)
+        go_on_playing(mut cx)
+    }
+    fn draw(w: Client<G>, mut cx: sack.Ctx) { sack.Game.draw(w.game, mut cx) }
+}
+
+/// The client's world is the game's world, as it is on the screen.
+impl<G: sack.World> sack.World for Client<G> {
+    fn kill(mut w: Client<G>, e: sack.Id) { sack.World.kill(mut w.game, e) }
+    fn flush(mut w: Client<G>) { sack.World.flush(mut w.game) }
+    fn begin(mut w: Client<G>, stage: sack.Stage) { begin_picture(mut w.game, mut w.told, stage) }
+    fn live(w: Client<G>) -> Vec<sack.Id> { sack.World.live(w.game) }
+    fn names(w: Client<G>, e: sack.Id, mut out: Vec<str>) { sack.World.names(w.game, e, mut out) }
+    fn dump_entity(w: Client<G>, e: sack.Id, mut out: str) { sack.World.dump_entity(w.game, e, mut out) }
+    fn dump_resources(w: Client<G>, mut out: str) { sack.World.dump_resources(w.game, mut out) }
+    fn layout(w: Client<G>, mut out: sack.Layout) { sack.World.layout(w.game, mut out) }
+}
+
+/// One step of a client.
+fn follow<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut c: Client<G>, mut cx: sack.Ctx) {
+    c.clock += 1
+    for d in move std.mem.replace(mut c.inbox, []) { hear_datagram(mut c, move d) }
+    keep_calling(mut c)
+    if c.channel.is_none() { return }
+    hear_messages(mut c)
+    if c.channel.is_none() { return }
+    if c.mirror.tick > 0 {
+        if !c.started { start_playing(mut c, mut cx) }
+        if c.mirror.tick > c.settled { settle(mut c, mut cx) }
+        run_ahead(mut c, mut cx)
+        next_picture(mut c.game, c.sim, mut c.told)
+        show(mut c)
+        deliver_events(mut c)
+    } else {
+        // No step runs yet, and what the picture hooks send does not wait for one.
+        sack.World.begin(mut c.game, .FixedUpdate)
+    }
+    send_turns(mut c)
+}
+
+fn hear_datagram<G>(mut c: Client<G>, move d: Datagram) {
+    if d.addr != c.to || d.bytes.len() > MOST_DATAGRAM { return }
+    if c.call is .Some(_) {
+        let .Some(taken) = std.mem.replace(mut c.call, .None) else { return }
+        let call = move taken
+        call_hear(mut call, d.bytes)
+        // The first packet that fits the keys shows that the server let this player in.
+        if call.stage == CallStage.Answer {
+            let (out_key, in_key) = keys_of(call.token, call.nonce)
+            let channel = Channel.new(out_key, in_key, 32000.0)
+            if channel.owns(d.bytes) {
+                c.channel = .Some(move channel)
+                c.trip = call.trip
+                if c.pass != 0 { c.count.reconnects += 1 }
+                call.stage = .Open
+            }
+        }
+        if call.stage != CallStage.Open { c.call = .Some(move call) }
+    }
+    let .Some(taken) = std.mem.replace(mut c.channel, .None) else { return }
+    let channel = move taken
+    if move channel.open(move d.bytes) is .Some(body) {
+        let r = move body
+        let read: Result<(), BadPacket> = try hear_state(mut c, mut r)
+        if read.is_err() {
+            c.count.refused += 1
+            c.refused = .Some(Refusal.Garbled)
+            c.stage = .Refused
+            return
+        }
+    } else { c.count.refused += 1 }
+    c.channel = .Some(move channel)
+}
+
+fn hear_state<G>(mut c: Client<G>, mut r: BitReader) fails { BadPacket } {
+    if !r.bool()? { return }
+    let lead = r.bits(8)?.to_i64() - 128
+    let counts = r.bool()?
+    let newest = c.mirror.tick
+    let tick = read_snapshot(mut r, c.layouts, c.widths, mut c.mirror)?
+    c.count.snapshots += 1
+    if tick <= newest { return }
+    let off = tick.to_f32() - c.server_step
+    c.server_step = if off.abs() > 30.0 { tick.to_f32() } else { c.server_step + off * 0.1 }
+    if counts && c.started { c.lead_least = std.num.min(c.lead_least, lead) }
+}
+
+/// Calls, and calls again when the connection is lost.
+fn keep_calling<G>(mut c: Client<G>) {
+    if c.channel is .Some(ch) && (ch.silence() > 180 || ch.broken) {
+        c.channel = .None
+        if c.leaving > 0 { c.stage = .Idle } else { dial(mut c) }
+    }
+    let .Some(taken) = std.mem.replace(mut c.call, .None) else { return }
+    let call = move taken
+    if call_tick(mut call) is .Some(bytes) { c.outbox.push(Datagram { addr: c.to, bytes: bytes.clone() }) }
+    if call.stage == CallStage.Over {
+        c.refused = call.refusal.clone()
+        c.stage = .Refused
+        return
+    }
+    c.call = .Some(move call)
+}
+
+fn hear_messages<G: sack.World + Online>(mut c: Client<G>) {
+    let .Some(taken) = std.mem.replace(mut c.channel, .None) else { return }
+    let ch = move taken
+    let said = std.mem.replace(mut ch.arrived, [])
+    let acked = std.mem.replace(mut ch.acked, [])
+    c.channel = .Some(move ch)
+    for seq in acked { for (s, step) in c.sent_steps { if s == seq { c.got_step = std.num.max(c.got_step, step) } } }
+    for m in said {
+        if m.is_empty() { continue }
+        if m[0] == 2 {
+            c.heard.push(Letter { player: .None, from_server: true, sure: true, bytes: m[1..].to_vec() })
+            continue
+        }
+        if m[0] == 7 {
+            let post: Result<Post, BadPacket> = try read_post(m)
+            if move post is .Ok(p) { c.coming.push(move p) }
+            if c.coming.len() > MOST_COMING { let _ = try c.coming.remove(0) }
+            continue
+        }
+        if m[0] == 4 {
+            c.channel = .None
+            c.refused = .Some(Refusal.SentAway)
+            c.stage = .Refused
+            return
+        }
+        let r = BitReader.new(m.clone())
+        let read: Result<(), BadPacket> = try hear_system(mut c, mut r)
+        if read.is_err() { c.count.refused += 1 }
+    }
+}
+
+/// Events of the server that wait at most.
+const MOST_COMING: u64 = 1024
+
+priv fn read_post(m: Vec<u8>) -> Post fails { BadPacket } {
+    let r = BitReader.new(m.clone())
+    let _ = r.bits(8)?
+    let which = r.small()?
+    let step = r.bits(32)?.to_u64()
+    let n = r.count(MOST_BYTES)?
+    Post { which, step, bytes: r.bytes(n)? }
+}
+
+/// Tells the picture the server's events once the others are shown at their step.
+fn deliver_events<G: Online>(mut c: Client<G>) {
+    let later: Vec<Post> = []
+    for p in move std.mem.replace(mut c.coming, []) {
+        if p.step.to_f32() > c.shown_step {
+            later.push(move p)
+            continue
+        }
+        Online.deliver(mut c.game, p, mut c.told)
+    }
+    c.coming = move later
+}
+
+/// One machine cannot stop a match, so a pause menu leaves the time running.
+priv fn go_on_playing(mut cx: sack.Ctx) { cx.time.paused = false }
+
+fn hear_system<G: sack.World + Online>(mut c: Client<G>, mut r: BitReader) fails { BadPacket } {
+    let kind = r.bits(8)?
+    if kind == 1 {
+        let guests: Vec<Guest> = Message.unpack(mut r)?
+        c.guests = move guests
+    }
+    if kind != 0 { return }
+    c.me = Player { number: r.bits(6)? }
+    c.pass = r.u64()?
+    c.seed = r.u64()?
+    let _ = r.bits(32)?
+    c.every = std.num.max(r.bits(8)?.to_u64(), 1)
+    c.stage = .Lobby
+    // The server tells what is shared, so nothing of that kind stays from before.
+    drop_shared(mut c.game, c.widths)
+    drop_shared(mut c.sim, c.widths)
+    c.coming.clear()
+    c.told.steps.clear()
+    c.desk.inward.clear()
+    c.desk.outward.clear()
+    c.fades.clear()
+    c.shown.clear()
+    c.killed.clear()
+    c.settled = 0
+    c.started = false
+    c.got_step = 0
+    c.sent_steps.clear()
+}
+
+/// Takes away every entity with a shared component.
+fn drop_shared<G: sack.World + Online>(mut w: G, widths: Vec<u64>) {
+    for e in strays(w, Words {}, widths) { sack.World.kill(mut w, e) }
+    sack.World.flush(mut w)
+}
+
+// The world of the client. `desk` holds which local entity stands for which of the server's.
+
+priv fn link(mut desk: Words, row: u64, e: sack.Id) {
+    while desk.inward.len() <= row { desk.inward.push(.None) }
+    while desk.outward.len() <= e.index() { desk.outward.push((.None, 0)) }
+    desk.inward[row] = .Some(e)
+    desk.outward[e.index()] = (.Some(e), row.to_u32() + 1)
+}
+
+priv fn unlink(mut desk: Words, row: u64) {
+    if row >= desk.inward.len() { return }
+    if desk.inward[row] is .Some(e) { desk.outward[e.index()] = (.None, 0) }
+    desk.inward[row] = .None
+}
+
+/// The living local entity of a row.
+priv fn local_of<G: Online>(w: G, desk: Words, row: u64, parts: u64) -> Option<sack.Id> {
+    if row >= desk.inward.len() { return .None }
+    let .Some(e) = desk.inward[row] else { return .None }
+    for p in 0..parts { if Online.has(w, p, e) { return .Some(e) } }
+    .None
+}
+
+/// The newest state of a row that is not newer than `tick`.
+priv fn sample_before(k: Known, tick: f32) -> Option<u64> {
+    for j in 0..k.samples.len() {
+        let i = k.samples.len() - 1 - j
+        if k.samples[i].tick.to_f32() <= tick { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the server says that this player owns the row, or it holds the shared resources.
+priv fn is_own(k: Known) -> bool { !k.samples.is_empty() && k.samples[k.samples.len() - 1].fine }
+
+/// Puts one state of a row in the world.
+priv fn put_row<G: Online>(mut w: G, mut desk: Words, s: Sample, widths: [u64], e: Option<sack.Id>) {
+    let at: u64 = 0
+    desk.exact = s.fine
+    for p in 0..widths.len() {
+        if (s.mask >> p) & 1 == 0 {
+            if e is .Some(id) && Online.has(w, p, id) { Online.lose(mut w, p, id) }
+            continue
+        }
+        load(mut desk, s.words[at..at + widths[p]])
+        at += widths[p]
+        Online.raise(mut w, p, e, mut desk)
+    }
+    desk.exact = true
+}
+
+/// Puts this player's own entities where the server had them after step `tick`.
+priv fn put_own<G: sack.World + Online>(mut w: G, mut desk: Words, m: Mirror, widths: [u64], tick: u64) {
+    let parts = widths.len()
+    for i in 1..std.num.max(m.rows.len(), 1) {
+        if !is_own(m.rows[i]) { continue }
+        let here = local_of(w, desk, i, parts)
+        let known = (m.rows[i].gone == 0 || m.rows[i].gone > tick) && sample_before(m.rows[i], tick.to_f32()).is_some()
+        if known && here.is_none() { if Online.spawn(mut w) is .Some(e) { link(mut desk, i, e) } }
+        if !known {
+            if here is .Some(e) { sack.World.kill(mut w, e) }
+            unlink(mut desk, i)
+        }
+    }
+    // Links to other entities find them only now, when all of them are there.
+    for i in 0..m.rows.len() {
+        if !is_own(m.rows[i]) { continue }
+        let .Some(j) = sample_before(m.rows[i], tick.to_f32()) else { continue }
+        let e: Option<sack.Id> = if i < desk.inward.len() { desk.inward[i] } else { .None }
+        if i > 0 && e.is_none() { continue }
+        put_row(mut w, mut desk, m.rows[i].samples[j], widths, e)
+    }
+    sack.World.flush(mut w)
+}
+
+/// Shows everyone else as they were at `shown`, half way between two snapshots where needed.
+priv fn put_others<G: sack.World + Online>(mut w: G, mut desk: Words, mut other: Words, m: Mirror, widths: [u64], shown: f32, killed_rows: Vec<(u64, u64)>) {
+    let parts = widths.len()
+    let killed = false
+    for i in 1..std.num.max(m.rows.len(), 1) {
+        if m.rows[i].samples.is_empty() || is_own(m.rows[i]) { continue }
+        let at = sample_before(m.rows[i], shown)
+        let gone = m.rows[i].gone > 0 && m.rows[i].gone.to_f32() <= shown
+        for (row, step) in killed_rows { if row == i && (step > m.tick || m.rows[i].gone > 0) { gone = true } }
+        let here = local_of(w, desk, i, parts)
+        let .Some(j) = at else {
+            if here is .Some(e) {
+                sack.World.kill(mut w, e)
+                killed = true
+            }
+            unlink(mut desk, i)
+            continue
+        }
+        if gone {
+            if here is .Some(e) {
+                sack.World.kill(mut w, e)
+                killed = true
+            }
+            unlink(mut desk, i)
+            continue
+        }
+        let e = here
+        if e.is_none() {
+            e = Online.spawn(mut w)
+            if e is .Some(id) { link(mut desk, i, id) }
+        }
+        let .Some(id) = e else { continue }
+        if j + 1 == m.rows[i].samples.len() || m.rows[i].samples[j + 1].mask != m.rows[i].samples[j].mask {
+            put_row(mut w, mut desk, m.rows[i].samples[j], widths, .Some(id))
+            continue
+        }
+        let from = m.rows[i].samples[j].tick.to_f32()
+        let k = (shown - from) / (m.rows[i].samples[j + 1].tick.to_f32() - from)
+        let mask = m.rows[i].samples[j].mask
+        desk.exact = m.rows[i].samples[j].fine
+        other.exact = m.rows[i].samples[j + 1].fine
+        let start: u64 = 0
+        for p in 0..parts {
+            if (mask >> p) & 1 == 0 {
+                if Online.has(w, p, id) { Online.lose(mut w, p, id) }
+                continue
+            }
+            load(mut desk, m.rows[i].samples[j].words[start..start + widths[p]])
+            load(mut other, m.rows[i].samples[j + 1].words[start..start + widths[p]])
+            start += widths[p]
+            Online.blend(mut w, p, id, mut desk, mut other, k)
+        }
+        desk.exact = true
+    }
+    if killed { sack.World.flush(mut w) }
+}
+
+/// The exact words of the parts `mask` of an entity.
+priv fn read_row<G: Online>(w: G, mut desk: Words, widths: [u64], mask: u64, e: Option<sack.Id>) -> Vec<u32> {
+    restart(mut desk)
+    desk.exact = true
+    for p in 0..widths.len() { if (mask >> p) & 1 == 1 { Online.lower(w, p, e, mut desk) } }
+    desk.data.clone()
+}
+
+/// Entities with shared components that the server has not told of. The client's own steps made them.
+priv fn strays<G: Online>(w: G, desk: Words, widths: Vec<u64>) -> Vec<sack.Id> {
+    let f = Frame { widths: widths.clone() }
+    f.rows.push(Row {})
+    f.ids.push(.None)
+    Online.mark(w, mut f)
+    let out: Vec<sack.Id> = []
+    for id in f.ids {
+        let .Some(e) = id else { continue }
+        let linked = if e.index() < desk.outward.len() {
+            let (known, _) = desk.outward[e.index()]
+            known is .Some(k) && k == e
+        } else { false }
+        if !linked { out.push(e) }
+    }
+    out
+}
+
+fn save_step<G: std.Clone + Storable>(mut c: Client<G>) {
+    while c.saves.len() < SAVES { c.saves.push(.None) }
+    let world = c.sim.clone()
+    c.saves[c.step % SAVES] = .Some(Save { step: c.step, world: move world, inward: c.desk.inward.clone(), outward: c.desk.outward.clone() })
+}
+
+/// The input of this player for `step`.
+priv fn turn_for(inputs: Vec<(u64, Vec<u32>, f32)>, idle: Vec<u32>, step: u64) -> Vec<u32> {
+    if inputs.is_empty() { return idle.clone() }
+    let (at, words, _) = inputs[step % SAVES]
+    if at == step { words.clone() } else { idle.clone() }
+}
+
+/// Runs the step after `c.step` with this player's input for it.
+fn predict<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut c: Client<G>, mut cx: sack.Ctx, replay: bool) {
+    c.step += 1
+    let x = Exchange { role: Role.Client, me: .Some(c.me), step: c.step, replay }
+    for g in c.guests {
+        while x.seats.len() <= g.player.number.to_u64() { x.seats.push(SeatWords {}) }
+        x.seats[g.player.number.to_u64()].here = g.here
+    }
+    let mine = c.me.number.to_u64()
+    while x.seats.len() <= mine { x.seats.push(SeatWords {}) }
+    x.seats[mine] = SeatWords { here: true, now: turn_for(c.inputs, c.idle, c.step), before: turn_for(c.inputs, c.idle, c.step - 1) }
+    play_told(mut c.sim, mut c.game, mut c.told, mut cx, c.seed, c.step, x)
+    note_kills(mut c)
+    put_others(mut c.sim, mut c.desk, mut c.other, c.mirror, c.widths, c.shown_step, c.killed)
+    save_step(mut c)
+}
+
+/// Notes which entities of others the last step killed.
+fn note_kills<G: Online>(mut c: Client<G>) {
+    for i in 1..std.num.max(c.mirror.rows.len(), 1) {
+        if i >= c.desk.inward.len() || c.desk.inward[i].is_none() || is_own(c.mirror.rows[i]) { continue }
+        if local_of(c.sim, c.desk, i, c.widths.len()).is_some() { continue }
+        c.killed.push((i, c.step))
+        unlink(mut c.desk, i)
+    }
+}
+
+/// The first snapshot is here. The client runs ahead of it by the time to the server and back.
+fn start_playing<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut c: Client<G>, mut cx: sack.Ctx) {
+    c.started = true
+    c.stage = .Playing
+    c.inputs.clear()
+    for _ in 0..SAVES { c.inputs.push((0, [], 0.0)) }
+    c.saves.clear()
+    c.server_step = c.mirror.tick.to_f32()
+    c.shown_step = c.server_step - delay_of(c)
+    c.lead_least = 127
+    c.lead_from = c.clock + c.trip + 10
+    begin_at_newest(mut c, mut cx, c.trip + 3)
+}
+
+/// Takes the newest snapshot as the world and runs `lead` steps from there.
+fn begin_at_newest<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut c: Client<G>, mut cx: sack.Ctx, lead: u64) {
+    c.step = c.mirror.tick
+    rewind_told(mut c.told, c.step)
+    for e in strays(c.sim, c.desk, c.widths) { sack.World.kill(mut c.sim, e) }
+    put_own(mut c.sim, mut c.desk, c.mirror, c.widths, c.step)
+    put_others(mut c.sim, mut c.desk, mut c.other, c.mirror, c.widths, c.shown_step, c.killed)
+    save_step(mut c)
+    c.settled = c.mirror.tick
+    for _ in 0..lead { predict(mut c, mut cx, true) }
+}
+
+/// Compares the newest snapshot with what was predicted for its step, and corrects what differs.
+fn settle<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut c: Client<G>, mut cx: sack.Ctx) {
+    let tick = c.mirror.tick
+    c.settled = tick
+    if tick >= c.step {
+        // The server overtook this client, for example after the machine slept.
+        begin_at_newest(mut c, mut cx, c.trip + 3)
+        c.count.corrections += 1
+        return
+    }
+    let .Some(taken) = std.mem.replace(mut c.saves[tick % SAVES], .None) else {
+        begin_at_newest(mut c, mut cx, c.step - tick)
+        return
+    }
+    let save = move taken
+    if save.step != tick {
+        begin_at_newest(mut c, mut cx, c.step - tick)
+        return
+    }
+    // The links of that step, while this runs.
+    std.mem.swap(mut c.desk.inward, mut save.inward)
+    std.mem.swap(mut c.desk.outward, mut save.outward)
+    let same = true
+    let wrong = false
+    for i in 0..c.mirror.rows.len() {
+        if !is_own(c.mirror.rows[i]) { continue }
+        let here = local_of(save.world, c.desk, i, c.widths.len())
+        let j = sample_before(c.mirror.rows[i], tick.to_f32())
+        let gone = c.mirror.rows[i].gone > 0 && c.mirror.rows[i].gone <= tick
+        if gone || j.is_none() {
+            if here.is_some() { same = false }
+            continue
+        }
+        let .Some(k) = j else { continue }
+        if i > 0 && here.is_none() {
+            same = false
+            continue
+        }
+        let words = read_row(save.world, mut c.desk, c.widths, c.mirror.rows[i].samples[k].mask, here)
+        if !same_words(words, c.mirror.rows[i].samples[k].words) {
+            same = false
+            if i > 0 { wrong = true }
+        }
+    }
+    if same && strays(save.world, c.desk, c.widths).is_empty() {
+        std.mem.swap(mut c.desk.inward, mut save.inward)
+        std.mem.swap(mut c.desk.outward, mut save.outward)
+        c.saves[tick % SAVES] = .Some(move save)
+        return
+    }
+    let to = c.step
+    // What the steps after this one killed, they kill again or not.
+    c.killed.retain { x => x.1 <= tick }
+    let Save { world, .. } = move save
+    c.sim = move world
+    c.step = tick
+    rewind_told(mut c.told, tick)
+    for e in strays(c.sim, c.desk, c.widths) { sack.World.kill(mut c.sim, e) }
+    put_own(mut c.sim, mut c.desk, c.mirror, c.widths, tick)
+    save_step(mut c)
+    while c.step < to {
+        predict(mut c, mut cx, true)
+        c.count.replayed += 1
+    }
+    if wrong { c.count.corrections += 1 }
+    start_fades(mut c)
+}
+
+/// What is on the screen and should not jump fades from there to where it belongs.
+fn start_fades<G: Online>(mut c: Client<G>) {
+    let fades: Vec<Fade> = []
+    for (row, mask, was) in std.mem.replace(mut c.shown, []) {
+        let .Some(e) = local_of(c.sim, c.desk, row, c.widths.len()) else { continue }
+        let whole = true
+        for p in 0..c.widths.len() { if (mask >> p) & 1 == 1 && !Online.has(c.sim, p, e) { whole = false } }
+        if !whole { continue }
+        let should = read_row(c.sim, mut c.desk, c.widths, mask, .Some(e))
+        if same_words(was, should) { continue }
+        let far = row_apart(c.sim, mut c.desk, c.widths, mask, e, was)
+        c.count.worst = std.num.max(c.count.worst, far)
+        if far <= c.view.snap && far > 0.0 { fades.push(Fade { row, mask, was: was.clone(), should: move should, k: 1.0 }) }
+    }
+    c.fades = move fades
+}
+
+/// How far an entity is from the state `words`.
+priv fn row_apart<G: Online>(w: G, mut desk: Words, widths: [u64], mask: u64, e: sack.Id, words: [u32]) -> f32 {
+    let far: f32 = 0.0
+    let at: u64 = 0
+    for p in 0..widths.len() {
+        if (mask >> p) & 1 == 0 { continue }
+        load(mut desk, words[at..at + widths[p]])
+        at += widths[p]
+        far = further(far, Online.apart(w, p, e, mut desk))
+    }
+    far
+}
+
+/// Steps that the others are shown behind the newest snapshot, so that there is one after them.
+priv fn delay_of<G>(c: Client<G>) -> f32 {
+    let wait = c.every.to_f32() + 1.0 + c.view.extra_delay * 60.0
+    if c.channel is .Some(ch) { wait + 2.0 * ch.rtt_var + (if ch.loss > 0.01 { c.every.to_f32() } else { 0.0 }) } else { wait }
+}
+
+/// Runs this step, with the player's input of now.
+fn run_ahead<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut c: Client<G>, mut cx: sack.Ctx) {
+    // The server says how early the input came. Too late costs a correction, and too early costs time.
+    if c.clock >= c.lead_from && c.lead_least < 127 {
+        let off = 2 - c.lead_least
+        if off > 0 || (c.clock >= c.lead_from + 60 && off < -1) {
+            c.extra = std.num.clamp(off, -20, 20)
+            c.lead_from = c.clock + c.trip + 12
+            c.lead_least = 127
+        } else if c.clock >= c.lead_from + 60 {
+            c.lead_from = c.clock
+            c.lead_least = 127
+        }
+    } else if c.clock < c.lead_from { c.lead_least = 127 }
+    let n: u64 = 1
+    if c.extra > 0 {
+        n = 2
+        c.extra -= 1
+    } else if c.extra < 0 && c.clock % 6 == 0 {
+        n = 0
+        c.extra += 1
+    }
+    let mail = Mail { heard: std.mem.replace(mut c.heard, []) }
+    Online.mail(mut c.game, mut mail)
+    let words = input_words(c.game, false)
+    for _ in 0..n {
+        let next = c.step + 1
+        c.inputs[next % SAVES] = (next, words.clone(), c.shown_step)
+        predict(mut c, mut cx, false)
+    }
+    Online.mail(mut c.game, mut mail)
+    for l in mail.out {
+        let bytes: Vec<u8> = [2]
+        bytes.append_copy(l.bytes)
+        say_on(mut c.channel, bytes, l.sure)
+    }
+    c.server_step += 1.0
+    let goal = c.server_step - delay_of(c)
+    let off = goal - (c.shown_step + 1.0)
+    // The others may run up to a tenth faster or slower to get where they belong.
+    c.shown_step = if off.abs() > 30.0 { goal } else { c.shown_step + 1.0 + std.num.clamp(off * 0.1, -0.1, 0.1) }
+    c.killed.retain { x => x.1 > c.mirror.tick || (x.0 < c.mirror.rows.len() && c.mirror.rows[x.0].gone > 0 && c.mirror.rows[x.0].gone.to_f32() > c.shown_step) }
+    put_others(mut c.sim, mut c.desk, mut c.other, c.mirror, c.widths, c.shown_step, c.killed)
+}
+
+/// Moves what was corrected to where it is still shown.
+fn show<G: Online>(mut c: Client<G>) {
+    let keep = std.f32.pow(0.5, sack.TICK / std.num.max(c.view.smooth, 0.0001))
+    let fades: Vec<Fade> = []
+    for f in move std.mem.replace(mut c.fades, []) {
+        let fade = move f
+        fade.k *= keep
+        if fade.k < 0.01 { continue }
+        let .Some(e) = local_of(c.game, c.desk, fade.row, c.widths.len()) else { continue }
+        let at: u64 = 0
+        for p in 0..c.widths.len() {
+            if (fade.mask >> p) & 1 == 0 { continue }
+            let end = at + c.widths[p]
+            if Online.has(c.game, p, e) {
+                load(mut c.desk, fade.was[at..end])
+                c.other.exact = true
+                load(mut c.other, fade.should[at..end])
+                Online.nudge(mut c.game, p, e, mut c.desk, mut c.other, fade.k)
+            }
+            at = end
+        }
+        fades.push(move fade)
+    }
+    c.fades = move fades
+    c.shown.clear()
+    for i in 1..std.num.max(c.mirror.rows.len(), 1) {
+        if !is_own(c.mirror.rows[i]) { continue }
+        let .Some(e) = local_of(c.game, c.desk, i, c.widths.len()) else { continue }
+        let mask: u64 = 0
+        for p in 0..c.widths.len() { if Online.has(c.game, p, e) { mask = mask | (1u64 << p) } }
+        let words = read_row(c.game, mut c.desk, c.widths, mask, .Some(e))
+        c.shown.push((i, mask, move words))
+    }
+}
+
+/// Sends the input that the server may not have yet.
+fn send_turns<G>(mut c: Client<G>) {
+    let .Some(taken) = std.mem.replace(mut c.channel, .None) else { return }
+    let ch = move taken
+    ch.tick()
+    let playing = c.started && c.step > 0
+    let idle = ch.now - ch.sent_at >= 6
+    if playing || idle || ch.has_news() {
+        if move ch.begin(playing) is .Some(started) {
+            let p = move started
+            p.out.bool(playing)
+            if playing {
+                let oldest = std.num.max(c.got_step + 1, if c.step > MOST_TURNS { c.step - MOST_TURNS + 1 } else { 1 })
+                if oldest > c.step { oldest = c.step }
+                let (_, _, sees) = c.inputs[c.step % SAVES]
+                p.out.bits(c.step.to_u32(), 32)
+                p.out.bits((std.num.max(sees, 0.0) * 16.0).to_u32(), 32)
+                // Two steps that ran at once had the same picture before them.
+                let (last_step, _, last_sees) = c.inputs[(c.step + SAVES - 1) % SAVES]
+                p.out.bool(last_step + 1 == c.step && last_sees == sees)
+                p.out.bits((c.step - oldest + 1).to_u32(), 5)
+                let last: Vec<u32> = []
+                for step in oldest..=c.step {
+                    let words = turn_for(c.inputs, c.idle, step)
+                    let fresh = !same_words(words, last)
+                    if step > oldest { p.out.bool(fresh) }
+                    if fresh || step == oldest { write_words(mut p.out, c.layouts.input.slots, words, false) }
+                    last = move words
+                }
+                c.sent_steps.push((p.seq, c.step))
+                if c.sent_steps.len() > 64 { let _ = try c.sent_steps.remove(0) }
+            }
+            c.outbox.push(Datagram { addr: c.to, bytes: ch.finish(move p) })
+        }
+    }
+    c.channel = .Some(move ch)
+    if c.leaving > 0 {
+        c.leaving -= 1
+        if c.leaving == 0 {
+            c.channel = .None
+            c.stage = .Idle
+        }
+    }
+}

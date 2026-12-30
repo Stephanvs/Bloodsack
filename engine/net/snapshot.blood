@@ -1,0 +1,375 @@
+/// What a server tells one client about the world, and how the client reads it.
+///
+/// A snapshot holds only what the client may lack: an entity that did not change since a snapshot that
+/// arrived is left out, and one that did change is written against the state that the client has. When
+/// a packet is full, the entities that waited longest go first.
+namespace net
+
+/// What the server knows about one entity on one client.
+@derive(Copy)
+priv struct Seen {
+    /// The newest snapshot that held it and arrived. 0 is none.
+    priv base: u64 = 0
+    priv base_fine: bool = false
+    /// The newest snapshot that held it.
+    priv sent: u64 = 0
+    priv sent_fine: bool = false
+    priv gen: u32 = 0
+    /// Grows while the entity waits for its turn.
+    priv due: f32 = 0.0
+}
+
+/// What one client has seen.
+priv struct Audience {
+    priv seen: Vec<Seen> = []
+    /// The snapshots on their way.
+    priv parcels: Vec<Carried> = []
+    /// The newest snapshot that arrived.
+    priv arrived: u64 = 0
+    /// How many rows the last packet held.
+    priv fit: u64 = 0
+}
+
+/// What one packet carried.
+priv struct Carried {
+    priv seq: u64
+    priv tick: u64
+    priv rows: Vec<(u32, u32, bool)>
+    priv gone: Vec<u32>
+}
+
+/// The most entities that one world shares.
+pub const MOST_ENTITIES: u64 = 65535
+
+priv fn write_mask(mut out: BitWriter, mask: u64, parts: u64) {
+    out.bits((mask & 0xffff_ffff).to_u32(), std.num.min(parts, 32))
+    if parts > 32 { out.bits((mask >> 32).to_u32(), parts - 32) }
+}
+
+priv fn read_mask(mut r: BitReader, parts: u64) -> u64 fails { BadPacket } {
+    let lo = r.bits(std.num.min(parts, 32))?.to_u64()
+    if parts > 32 { lo | (r.bits(parts - 32)?.to_u64() << 32) } else { lo }
+}
+
+/// Which parts a row may have: resources in row 0, and components in the others.
+priv fn allowed_masks(l: Layouts) -> (u64, u64) {
+    let world: u64 = 0
+    let entity: u64 = 0
+    for i in 0..l.parts.len() { if l.parts[i].resource { world = world | (1u64 << i) } else { entity = entity | (1u64 << i) } }
+    (world, entity)
+}
+
+/// The packet of an acknowledged sequence number arrived, so its rows are what the client has.
+priv fn audience_ack(mut a: Audience, seq: u64) {
+    let keep: Vec<Carried> = []
+    for c in move std.mem.replace(mut a.parcels, []) {
+        if c.seq != seq {
+            // A packet from long ago tells nothing any more.
+            if c.seq + WINDOW > seq { keep.push(move c) }
+            continue
+        }
+        a.arrived = std.num.max(a.arrived, c.tick)
+        for (row, gen, fine) in c.rows {
+            let s = a.seen[row.to_u64()]
+            if s.gen != gen || s.base >= c.tick { continue }
+            a.seen[row.to_u64()].base = c.tick
+            a.seen[row.to_u64()].base_fine = fine
+        }
+        for row in c.gone { if a.seen[row.to_u64()].sent < c.tick { a.seen[row.to_u64()] = Seen {} } }
+    }
+    a.parcels = move keep
+}
+
+/// Writes one row. `base` is the frame that the client has it from.
+priv fn write_row(mut out: BitWriter, l: Layouts, widths: [u64], f: Frame, i: u64, before: u64, s: Seen, fine: bool, base: Option<view Frame>, common: u64) {
+    let row = f.rows[i]
+    let now = row_words(f, row, fine)
+    let parts = l.parts.len()
+    // Whether it stood still until the snapshot before this one.
+    let rested = (if fine { row.was_fine_changed } else { row.was_changed }) <= s.base
+    // Most rows follow the one before, moved all the time, and are based on the newest snapshot that
+    // arrived. One bit says all that.
+    let usual = if base is .Some(b) { i == before + 1 && !fine && s.base == common && !rested && b.rows[i].mask == row.mask } else { false }
+    out.bool(true)
+    out.bool(usual)
+    if !usual {
+        out.bool(i == before + 1)
+        if i != before + 1 { out.small(i) }
+        out.bool(fine)
+        out.bool(base.is_some())
+    }
+    if base is .Some(b) {
+        let old = b.rows[i]
+        if !usual {
+            out.bool(s.base == common)
+            if s.base != common { out.small(f.tick - s.base) }
+            out.bool(rested)
+            out.bool(old.mask == row.mask)
+            if old.mask != row.mask { write_mask(mut out, row.mask, parts) }
+        }
+        let had = row_words(b, old, fine)
+        let at: u64 = 0
+        for p in 0..parts {
+            if (row.mask >> p) & 1 == 0 { continue }
+            let mine = now[at..at + widths[p]]
+            at += widths[p]
+            if (old.mask >> p) & 1 == 0 {
+                write_words(mut out, l.parts[p].layout.slots, mine, fine)
+                continue
+            }
+            let from = offset_of(widths, old.mask, p)
+            let theirs = had[from..from + widths[p]]
+            let same = same_words(mine, theirs)
+            out.bool(!same)
+            if !same { write_change(mut out, l.parts[p].layout.slots, mine, theirs, fine) }
+        }
+        return
+    }
+    out.bits(row.gen & 255, 8)
+    write_mask(mut out, row.mask, parts)
+    let at: u64 = 0
+    for p in 0..parts {
+        if (row.mask >> p) & 1 == 0 { continue }
+        write_words(mut out, l.parts[p].layout.slots, now[at..at + widths[p]], fine)
+        at += widths[p]
+    }
+}
+
+/// How much `p` wants to know about an entity. 0 hides it. A bigger number sends it more often when not
+/// everything fits.
+priv fn interest_of<G>(weigh: Option<fn(G, Player, sack.Id) -> f32>, w: G, p: Player, e: Option<sack.Id>) -> f32 {
+    if weigh is .Some(f) && e is .Some(id) { f(w, p, id) } else { 1.0 }
+}
+
+/// Writes the newest frame for the client of `me`. `patience` is how many steps an answer takes.
+priv fn write_snapshot<G>(mut p: Parcel, h: History, l: Layouts, mut a: Audience, me: Player, w: G, weigh: Option<fn(G, Player, sack.Id) -> f32>, patience: u64) {
+    let f = newest(h)
+    let tick = f.tick
+    let n = f.rows.len()
+    while a.seen.len() < n { a.seen.push(Seen {}) }
+    let gone: Vec<u32> = []
+    let first: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..a.seen.len() {
+        let s = a.seen[i]
+        let here = i < n && f.rows[i].mask != 0
+        let mine = here && (i == 0 || f.rows[i].owner == me.number + 1)
+        let weight: f32 = if here && !mine { interest_of(weigh, w, me, f.ids[i]) } else { 1.0 }
+        if !here || weight <= 0.0 {
+            if s.sent > 0 {
+                a.seen[i].base = 0
+                gone.push(i.to_u32())
+            }
+            continue
+        }
+        let row = f.rows[i]
+        if s.gen != row.gen { a.seen[i] = Seen { gen: row.gen, due: s.due } }
+        let changed = if mine { row.fine_changed } else { row.changed }
+        let now = a.seen[i]
+        if now.sent > 0 && now.sent_fine == mine && changed <= now.sent {
+            // It has this state, or this state is on its way. The client compares its own entities with
+            // each snapshot, so those are never left out while they are on their way.
+            if now.base == now.sent || (!mine && tick - now.sent < patience) { continue }
+        }
+        a.seen[i].due += weight
+        if mine { first.push(i) } else { rest.push(i) }
+    }
+
+    let common = if frame_at(h, a.arrived).is_some() { a.arrived } else { 0 }
+    p.out.bits(tick.to_u32(), 32)
+    p.out.small(tick - (if common == 0 { tick } else { common }))
+    // The end of the rows and the list of the gone must fit too.
+    let told = std.num.min(gone.len(), 64)
+    let reserve: u64 = 32 + told * 20
+    let start = bookmark(p.out)
+    let rows: Vec<(u32, u32, bool)> = []
+    // When far more waits than the last packet held, the first try would be for nothing.
+    let sorted = a.fit > 0 && rest.len() > a.fit * 2
+    if sorted { rest = longest_waiting(rest, a.seen, 2 * a.fit + 64) }
+    while true {
+        let full = false
+        let before: u64 = 0
+        for k in 0..first.len() + rest.len() {
+            let i = if k < first.len() { first[k] } else { rest[k - first.len()] }
+            let mine = k < first.len()
+            let s = a.seen[i]
+            let usable = s.base > 0 && s.base_fine == mine
+            let base: Option<view Frame> = if usable { frame_at(h, s.base) } else { .None }
+            let mark = bookmark(p.out)
+            write_row(mut p.out, l, h.widths, f, i, before, s, mine, base, common)
+            if p.room() < reserve {
+                rewind(mut p.out, mark)
+                full = true
+                // A row that is too big for this packet waits. A small one may still fit.
+                if p.room() < reserve + 80 || !sorted { break }
+                continue
+            }
+            rows.push((i.to_u32(), f.rows[i].gen, mine))
+            before = i
+        }
+        if !full || sorted { break }
+        // Not all fit, so the ones that waited longest go first.
+        rest = longest_waiting(rest, a.seen, 2 * rows.len() + 64)
+        rewind(mut p.out, start)
+        rows.clear()
+        sorted = true
+    }
+    a.fit = rows.len()
+    p.out.bool(false)
+    p.out.small(told)
+    for i in 0..told { p.out.small(gone[i].to_u64()) }
+    for (i, _, fine) in rows {
+        a.seen[i.to_u64()].sent = tick
+        a.seen[i.to_u64()].sent_fine = fine
+        a.seen[i.to_u64()].due = 0.0
+    }
+    gone.truncate(told)
+    a.parcels.push(Carried { seq: p.seq, tick, rows: move rows, gone: move gone })
+}
+
+/// About `want` of the rows, or a few more, that waited longest. The longest comes first.
+priv fn longest_waiting(rows: Vec<u64>, seen: Vec<Seen>, want: u64) -> Vec<u64> {
+    let most: f32 = 0.0
+    for i in rows { most = std.num.max(most, seen[i].due) }
+    if most <= 0.0 { return rows.clone() }
+    // Counting by how long they waited finds the few that matter without sorting all.
+    let scale = 63.0 / most
+    let counts = Vec.filled<u64>(64, 0)
+    for i in rows { counts[(seen[i].due * scale).to_u64()] += 1 }
+    let least: u64 = 63
+    let n = counts[63]
+    while least > 0 && n < want {
+        least -= 1
+        n += counts[least]
+    }
+    let out: Vec<u64> = []
+    for i in rows { if (seen[i].due * scale).to_u64() >= least { out.push(i) } }
+    out.sort_by { x, y => if seen[x].due == seen[y].due { x.cmp(y) } else { order(seen[y].due, seen[x].due) } }
+    out
+}
+
+// The client's side.
+
+/// The state of an entity after one step of the server.
+priv struct Sample {
+    priv tick: u64
+    priv mask: u64
+    /// Exact words, for an entity of this player.
+    priv fine: bool
+    priv words: Vec<u32>
+}
+
+/// Everything a client knows about one entity.
+priv struct Known {
+    priv gen: u32 = 0
+    /// Oldest first.
+    priv samples: Vec<Sample> = []
+    /// The step at which it was gone. 0 while it is there.
+    priv gone: u64 = 0
+}
+
+/// Everything a client knows about the server's world.
+priv struct Mirror {
+    priv rows: Vec<Known> = []
+    /// The newest snapshot.
+    priv tick: u64 = 0
+    /// The snapshot before it.
+    priv before: u64 = 0
+}
+
+/// More than a server can look back, with room for the doubles that mark a rest.
+const MOST_SAMPLES: u64 = 72
+
+priv fn sample_at(k: Known, tick: u64) -> Option<u64> {
+    for j in 0..k.samples.len() {
+        let i = k.samples.len() - 1 - j
+        if k.samples[i].tick == tick { return .Some(i) }
+        if k.samples[i].tick < tick { return .None }
+    }
+    .None
+}
+
+priv fn add_sample(mut k: Known, move s: Sample) {
+    let at = k.samples.len()
+    while at > 0 && k.samples[at - 1].tick > s.tick { at -= 1 }
+    if at > 0 && k.samples[at - 1].tick == s.tick { return }
+    let _ = try k.samples.insert(at, move s)
+    if k.samples.len() > MOST_SAMPLES { let _ = try k.samples.remove(0) }
+}
+
+/// Reads a snapshot into the mirror. The answer is its step.
+priv fn read_snapshot(mut r: BitReader, l: Layouts, widths: [u64], mut m: Mirror) -> u64 fails { BadPacket } {
+    let (world_parts, entity_parts) = allowed_masks(l)
+    let parts = l.parts.len()
+    let tick = r.bits(32)?.to_u64()
+    let age = r.small()?
+    if age > tick || tick == 0 { fail bad(.Range) }
+    let common = tick - age
+    let last = m.tick
+    let before: u64 = 0
+    while r.bool()? {
+        let usual = r.bool()?
+        let i = if usual || r.bool()? { before + 1 } else { r.small()? }
+        if i > MOST_ENTITIES { fail bad(.Range) }
+        before = i
+        let fine = !usual && r.bool()?
+        let allowed = if i == 0 { world_parts } else { entity_parts }
+        while m.rows.len() <= i { m.rows.push(Known {}) }
+        let words: Vec<u32> = []
+        if usual || r.bool()? {
+            let from = common
+            if !usual && !r.bool()? {
+                let back = r.small()?
+                if back > tick { fail bad(.Range) }
+                from = tick - back
+            }
+            let rested = !usual && r.bool()?
+            let .Some(j) = sample_at(m.rows[i], from) else { fail bad(.Unknown) }
+            if m.rows[i].samples[j].fine != fine { fail bad(.Unknown) }
+            let old = m.rows[i].samples[j].mask
+            let mask = if usual || r.bool()? { old } else { read_mask(mut r, parts)? }
+            if mask == 0 || mask & allowed != mask { fail bad(.Range) }
+            for p in 0..parts {
+                if (mask >> p) & 1 == 0 { continue }
+                if (old >> p) & 1 == 0 {
+                    read_words(mut r, l.parts[p].layout.slots, fine, mut words)?
+                    continue
+                }
+                let at = offset_of(widths, old, p)
+                let had = m.rows[i].samples[j].words[at..at + widths[p]]
+                if r.bool()? { read_change(mut r, l.parts[p].layout.slots, had, fine, mut words)? }
+                    else { for v in had { words.push(v) } }
+            }
+            if rested && last > from && last < tick {
+                let same = m.rows[i].samples[j].words.clone()
+                add_sample(mut m.rows[i], Sample { tick: last, mask: old, fine, words: move same })
+            }
+            add_sample(mut m.rows[i], Sample { tick, mask, fine, words: move words })
+        } else {
+            let gen = r.bits(8)?
+            let mask = read_mask(mut r, parts)?
+            if mask == 0 || mask & allowed != mask { fail bad(.Range) }
+            for p in 0..parts { if (mask >> p) & 1 == 1 { read_words(mut r, l.parts[p].layout.slots, fine, mut words)? } }
+            if m.rows[i].gen != gen || m.rows[i].gone > 0 {
+                // An older packet about an entity that is gone does not bring it back.
+                let known = m.rows[i].samples.len()
+                if known > 0 && m.rows[i].samples[known - 1].tick >= tick { continue }
+                if m.rows[i].gone >= tick { continue }
+                m.rows[i] = Known { gen }
+            }
+            add_sample(mut m.rows[i], Sample { tick, mask, fine, words: move words })
+        }
+    }
+    let n = r.count(64)?
+    for _ in 0..n {
+        let i = r.small()?
+        if i >= m.rows.len() || m.rows[i].gone > 0 { continue }
+        let known = m.rows[i].samples.len()
+        if known > 0 && m.rows[i].samples[known - 1].tick < tick { m.rows[i].gone = tick }
+    }
+    if tick > m.tick {
+        m.before = m.tick
+        m.tick = tick
+    }
+    tick
+}

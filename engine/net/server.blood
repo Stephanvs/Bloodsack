@@ -1,0 +1,497 @@
+/// A server that owns the truth.
+///
+/// `net.Server<Duel>` is a game itself, and it runs without a window through
+/// `sack.headless<net.Server<Duel>>()`. It runs only `fixed_update` of the game, because the other hooks are
+/// the picture on a player's screen. Give it the datagrams that arrived before each frame,
+/// and send the ones it hands out after it:
+///
+/// ```blood
+/// let t = sack.headless<net.Server<Duel>>()
+/// loop {
+///     for d in socket.receive() { t.world.receive(move d) }
+///     t.step(1)
+///     for d in t.world.outgoing() { socket.send(d) }
+/// }
+/// ```
+namespace net
+
+/// What a server allows. Set it before the first step: `t.world.rules.players = 4`.
+pub struct Rules {
+    /// The most players at once, up to 64.
+    pub players: u64 = 8
+    /// Steps between two snapshots. 2 is 30 snapshots a second.
+    pub snapshot_every: u64 = 2
+    /// The most bytes a second to one client.
+    pub bytes_per_second: u64 = 32000
+    /// How far back a shot may reach, in seconds. See `net.Past`.
+    pub rewind: f32 = 0.3
+    /// Seconds without a packet until a player counts as away.
+    pub silence: f32 = 5.0
+    /// Seconds that the place of a player who is away stays theirs.
+    pub keep_place: f32 = 30.0
+    /// Whether players can come in while the match runs.
+    pub join_late: bool = true
+    /// Whether the match waits for `Server.begin`, or until every player is ready. Until then the
+    /// game stands still, and players can come and go.
+    pub lobby: bool = false
+}
+
+/// A player, as the server and every client see them.
+@derive(Eq, Show, Message)
+pub struct Guest {
+    pub player: Player
+    pub name: str
+    /// Said `ready` in the lobby.
+    pub ready: bool
+    /// False while the connection is lost. The place is kept for a while.
+    pub here: bool
+}
+
+/// Input for one step.
+priv struct Turn {
+    priv step: u64 = 0
+    priv sees: f32 = 0.0
+    priv words: Vec<u32> = []
+}
+
+const TURNS: u64 = 64
+/// The most inputs in one packet.
+const MOST_TURNS: u64 = 24
+/// A client that sends this much nonsense is sent away.
+const MOST_STRIKES: u64 = 20
+/// A client that sends more datagrams than this in one step has the rest dropped.
+const MOST_ARRIVALS: u64 = 16
+
+/// The connection to one client.
+priv struct Line {
+    priv addr: Addr
+    priv token: u64
+    priv channel: Channel
+    priv audience: Audience = Audience {}
+    priv strikes: u64 = 0
+}
+
+/// One place in the match.
+priv struct Place {
+    priv taken: bool = false
+    priv name: str = ""
+    /// Proves on a later call that this place is theirs.
+    priv pass: u64 = 0
+    priv ready: bool = false
+    priv joined: bool = false
+    priv left: bool = false
+    priv line: Option<Line> = .None
+    /// Datagrams in this step.
+    priv arrivals: u64 = 0
+    priv away_since: u64 = 0
+    priv turns: Vec<Turn> = []
+    /// The newest step that input came for.
+    priv newest: u64 = 0
+    priv now: Vec<u32> = []
+    priv before: Vec<u32> = []
+    priv sees: f32 = 0.0
+    /// Steps since the last input that came in time.
+    priv missed: u64 = 0
+    priv late: u64 = 0
+}
+
+/// What a server did so far.
+@derive(Copy, Eq, Show)
+pub struct ServerCount {
+    /// Steps in which the input of a player had not come in time.
+    pub missed_inputs: u64 = 0
+    /// Datagrams that were damaged, false or from nobody.
+    pub refused: u64 = 0
+}
+
+/// A game that a server runs for its clients.
+pub struct Server<G> {
+    pub game: G
+    pub rules: Rules
+    /// How much a player wants to know about an entity. 0 hides it from that player, and a bigger number
+    /// sends it more often when not everything fits. `.None` shows everything to everyone.
+    pub interest: Option<fn(G, Player, sack.Id) -> f32>
+    pub count: ServerCount
+    priv layouts: Layouts
+    priv history: History
+    priv door: Door
+    priv seed: u64
+    priv step: u64
+    priv clock: u64
+    priv running: bool
+    priv places: Vec<Place>
+    priv idle: Vec<u32>
+    priv inbox: Vec<Datagram>
+    priv outbox: Vec<Datagram>
+    priv heard: Vec<Letter>
+    priv news: bool
+    /// The passes of players who were sent away, so that they do not come straight back.
+    priv unwanted: Vec<u64>
+}
+
+priv fn new_server<G: Online>(move game: G, seed: u64, secret: u64) -> Server<G> {
+    let layouts = layouts_of<G>()
+    let history = new_history(layouts)
+    let door = new_door(secret, layouts)
+    let idle = input_words(game, true)
+    Server {
+        game: move game, rules: Rules {}, interest: .None, count: ServerCount {}, layouts: move layouts, history: move history, door: move door
+        seed, step: 0, clock: 0, running: false, places: [], idle: move idle, inbox: [], outbox: [], heard: [], news: false, unwanted: []
+    }
+}
+
+/// Hands the server a datagram that arrived.
+pub fn Server.receive<G>(mut s: Server<G>, move d: Datagram) { s.inbox.push(move d) }
+
+/// Takes the datagrams that the server wants to send.
+pub fn Server.outgoing<G>(mut s: Server<G>) -> Vec<Datagram> { std.mem.replace(mut s.outbox, []) }
+
+/// Sets the secret that keeps false addresses out. A public server takes 64 bits from the system's
+/// random source here before it starts. Without it the secret follows from the seed of the run.
+pub fn Server.set_secret<G>(mut s: Server<G>, secret: u64) { s.door.secret = secret }
+
+/// Everyone who has a place, by number.
+pub fn Server.guests<G>(s: Server<G>) -> Vec<Guest> {
+    let out: Vec<Guest> = []
+    for i in 0..s.places.len() {
+        if !s.places[i].taken { continue }
+        out.push(Guest { player: Player { number: i.to_u32() }, name: s.places[i].name.clone(), ready: s.places[i].ready, here: s.places[i].line.is_some() })
+    }
+    out
+}
+
+/// What the connection to `p` is like.
+pub fn Server.health<G>(s: Server<G>, p: Player) -> Option<Health> {
+    let i = p.number.to_u64()
+    if i >= s.places.len() { return .None }
+    if s.places[i].line is .Some(line) { .Some(line.channel.health()) } else { .None }
+}
+
+/// How many steps the match has run.
+pub fn Server.steps<G>(s: Server<G>) -> u64 { s.step }
+
+/// Starts the match of a lobby.
+pub fn Server.begin<G>(mut s: Server<G>) { s.running = true }
+
+/// Ends the connection to `p` and frees the place. The game sees them leave, and the same client cannot
+/// come back to this match.
+pub fn Server.send_away<G>(mut s: Server<G>, p: Player) {
+    let i = p.number.to_u64()
+    if i >= s.places.len() || !s.places[i].taken { return }
+    s.unwanted.push(s.places[i].pass)
+    if s.unwanted.len() > 256 { let _ = try s.unwanted.remove(0) }
+    say_goodbye(mut s, i)
+    free_place(mut s, i)
+}
+
+/// Tells a client that it is out. If this packet is lost, the client hears it when it calls again.
+priv fn say_goodbye<G>(mut s: Server<G>, i: u64) {
+    let .Some(taken) = std.mem.replace(mut s.places[i].line, .None) else { return }
+    let line = move taken
+    let _ = line.channel.mention([4])
+    if move line.channel.begin(false) is .Some(started) {
+        let p = move started
+        p.out.bool(false)
+        s.outbox.push(Datagram { addr: line.addr, bytes: line.channel.finish(move p) })
+    }
+}
+
+priv fn free_place<G>(mut s: Server<G>, i: u64) {
+    let was_in = !s.places[i].joined
+    s.places[i] = Place { left: was_in }
+    s.news = true
+}
+
+impl<G: sack.Game + sack.World + Online> sack.Game for Server<G> {
+    fn start(mut cx: sack.Ctx) -> Server<G> {
+        let game: G = sack.Game.start(mut cx)
+        let seed = cx.rng.next_u64()
+        let secret = cx.rng.next_u64()
+        new_server(move game, seed, secret)
+    }
+    /// The game's other three hooks do not run on a server. They are the picture on a player's screen.
+    fn fixed_update(mut w: Server<G>, mut cx: sack.Ctx) { serve(mut w, mut cx) }
+}
+
+/// The server's world is the game's world.
+impl<G: sack.World> sack.World for Server<G> {
+    fn kill(mut w: Server<G>, e: sack.Id) { sack.World.kill(mut w.game, e) }
+    fn flush(mut w: Server<G>) { sack.World.flush(mut w.game) }
+    fn live(w: Server<G>) -> Vec<sack.Id> { sack.World.live(w.game) }
+    fn names(w: Server<G>, e: sack.Id, mut out: Vec<str>) { sack.World.names(w.game, e, mut out) }
+    fn dump_entity(w: Server<G>, e: sack.Id, mut out: str) { sack.World.dump_entity(w.game, e, mut out) }
+    fn dump_resources(w: Server<G>, mut out: str) { sack.World.dump_resources(w.game, mut out) }
+    fn layout(w: Server<G>, mut out: sack.Layout) { sack.World.layout(w.game, mut out) }
+}
+
+fn serve<G: sack.Game + sack.World + Online>(mut s: Server<G>, mut cx: sack.Ctx) {
+    s.clock += 1
+    s.door.now = s.clock
+    for i in 0..s.places.len() { s.places[i].arrivals = 0 }
+    for d in move std.mem.replace(mut s.inbox, []) { take_datagram(mut s, move d) }
+    look_after(mut s)
+    if !s.running && (!s.rules.lobby || all_ready(s)) { s.running = true }
+    if s.running { play_step(mut s, mut cx) }
+    if s.news {
+        s.news = false
+        let roster = s.guests()
+        let bytes = roster_message(roster)
+        for i in 0..s.places.len() { say_to(mut s.places[i], bytes, true) }
+    }
+    for i in 0..s.places.len() { send_to(mut s, i) }
+}
+
+/// Queues a message for the player at a place. Nothing happens while the player is away.
+priv fn say_to(mut p: Place, bytes: [u8], sure: bool) {
+    let .Some(taken) = std.mem.replace(mut p.line, .None) else { return }
+    let line = move taken
+    let _ = if sure { line.channel.say(bytes) } else { line.channel.mention(bytes) }
+    p.line = .Some(move line)
+}
+
+fn all_ready<G>(s: Server<G>) -> bool {
+    let n: u64 = 0
+    for p in s.places {
+        if !p.taken { continue }
+        if !p.ready { return false }
+        n += 1
+    }
+    n > 0
+}
+
+fn take_datagram<G>(mut s: Server<G>, move d: Datagram) {
+    if d.bytes.len() > MOST_DATAGRAM {
+        s.count.refused += 1
+        return
+    }
+    for i in 0..s.places.len() {
+        let owns = if s.places[i].line is .Some(line) { line.addr == d.addr && line.channel.owns(d.bytes) } else { false }
+        if !owns { continue }
+        read_line(mut s, i, move d)
+        return
+    }
+    match move knock(s.door, d.addr, d.bytes) {
+        .Nothing => { s.count.refused += 1 }
+        .Reply(bytes) => { s.outbox.push(Datagram { addr: d.addr, bytes: move bytes }) }
+        .Enter(who) => { let_in(mut s, move who) }
+    }
+}
+
+/// Gives a caller a place: their old one, or a free one.
+fn let_in<G>(mut s: Server<G>, move who: Caller) {
+    for p in s.places { if p.line is .Some(line) && line.token == who.token && line.addr == who.addr { return } }
+    if who.pass != 0 && s.unwanted.contains(who.pass) {
+        s.outbox.push(Datagram { addr: who.addr, bytes: refuse_packet(who.nonce, 3, s.door.census) })
+        return
+    }
+    let at: Option<u64> = .None
+    let back = false
+    for i in 0..s.places.len() {
+        if s.places[i].taken && who.pass != 0 && s.places[i].pass == who.pass {
+            at = .Some(i)
+            back = true
+        }
+    }
+    if at.is_none() {
+        if s.running && !s.rules.join_late {
+            s.outbox.push(Datagram { addr: who.addr, bytes: refuse_packet(who.nonce, 1, s.door.census) })
+            return
+        }
+        for i in 0..std.num.min(s.rules.players, MOST_PLAYERS) {
+            // A place whose player just left is free once the game has been told.
+            if i >= s.places.len() || (!s.places[i].taken && !s.places[i].left) {
+                at = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(i) = at else {
+        s.outbox.push(Datagram { addr: who.addr, bytes: refuse_packet(who.nonce, 0, s.door.census) })
+        return
+    }
+    while s.places.len() <= i { s.places.push(Place {}) }
+    if !back {
+        s.places[i] = Place { taken: true, name: who.name.clone(), joined: true, now: s.idle.clone(), before: s.idle.clone() }
+        s.places[i].pass = mix(who.token, s.door.secret) | 1
+        for _ in 0..TURNS { s.places[i].turns.push(Turn {}) }
+    }
+    let (in_key, out_key) = keys_of(who.token, who.nonce)
+    let channel = Channel.new(out_key, in_key, s.rules.bytes_per_second.to_f32())
+    let hello = BitWriter.new()
+    hello.bits(0, 8)
+    hello.bits(i.to_u32(), 6)
+    hello.u64(s.places[i].pass)
+    hello.u64(s.seed)
+    hello.bits(s.step.to_u32(), 32)
+    hello.bits(s.rules.snapshot_every.to_u32(), 8)
+    let _ = channel.say(hello.finish())
+    s.places[i].line = .Some(Line { addr: who.addr, token: who.token, channel: move channel })
+    s.news = true
+}
+
+priv fn roster_message(guests: Vec<Guest>) -> Vec<u8> {
+    let w = BitWriter.new()
+    w.bits(1, 8)
+    Message.pack(guests, mut w)
+    w.finish()
+}
+
+/// Reads a packet of a player.
+fn read_line<G>(mut s: Server<G>, i: u64, move d: Datagram) {
+    let .Some(taken) = std.mem.replace(mut s.places[i].line, .None) else { return }
+    let line = move taken
+    s.places[i].arrivals += 1
+    if s.places[i].arrivals <= MOST_ARRIVALS {
+        if move line.channel.open(move d.bytes) is .Some(body) {
+            let r = move body
+            let read: Result<(), BadPacket> = try read_turns(mut r, s.layouts.input.slots, s.step, mut s.places[i])
+            if read.is_err() { line.strikes += 1 }
+        }
+    }
+    for seq in std.mem.replace(mut line.channel.acked, []) { audience_ack(mut line.audience, seq) }
+    let said = std.mem.replace(mut line.channel.arrived, [])
+    let over = line.channel.broken || line.strikes > MOST_STRIKES
+    s.places[i].line = .Some(move line)
+    for m in said {
+        if m.is_empty() { continue }
+        if m[0] == 2 { s.heard.push(Letter { player: .Some(Player { number: i.to_u32() }), from_server: false, sure: true, bytes: m[1..].to_vec() }) }
+        if m[0] == 3 && m.len() == 2 {
+            s.places[i].ready = m[1] == 1
+            s.news = true
+        }
+        if m[0] == 4 { over = true }
+    }
+    while s.heard.len() > MOST_UNHEARD { let _ = try s.heard.remove(0) }
+    if over { free_place(mut s, i) }
+}
+
+/// Reads the inputs in a client's packet. The first input that comes for a step counts, and it cannot be
+/// changed later. Input for a step that has run is too late.
+priv fn read_turns(mut r: BitReader, slots: [Slot], done: u64, mut p: Place) fails { BadPacket } {
+    if !r.bool()? { return }
+    let newest = r.bits(32)?.to_u64()
+    let sees = r.bits(32)?.to_f32() / 16.0
+    let double = r.bool()?
+    let n = r.bits(5)?.to_u64()
+    if n == 0 || n > MOST_TURNS || n > newest { fail bad(.Range) }
+    let words: Vec<u32> = []
+    for k in 0..n {
+        if k == 0 || r.bool()? {
+            words.clear()
+            read_words(mut r, slots, false, mut words)?
+        }
+        let step = newest - (n - 1 - k)
+        if step <= done || step > done + TURNS { continue }
+        if p.turns[step % TURNS].step == step { continue }
+        let back = n - 1 - k
+        p.turns[step % TURNS] = Turn { step, sees: sees - (if double && back > 0 { back - 1 } else { back }).to_f32(), words: words.clone() }
+        p.newest = std.num.max(p.newest, step)
+    }
+}
+
+/// Notices who went silent, and frees places that were kept long enough.
+fn look_after<G>(mut s: Server<G>) {
+    for i in 0..s.places.len() {
+        if !s.places[i].taken { continue }
+        let silent = if s.places[i].line is .Some(line) { line.channel.silence().to_f32() / 60.0 > s.rules.silence } else { false }
+        if silent {
+            s.places[i].line = .None
+            s.places[i].away_since = s.clock
+            s.news = true
+        }
+        if s.places[i].line.is_none() && (s.clock - s.places[i].away_since).to_f32() / 60.0 > s.rules.keep_place { free_place(mut s, i) }
+    }
+}
+
+/// Runs one step of the match with the input that came in time.
+fn play_step<G: sack.Game + sack.World + Online>(mut s: Server<G>, mut cx: sack.Ctx) {
+    s.step += 1
+    let step = s.step
+    let x = Exchange { role: Role.Server, step }
+    let oldest = step.to_f32() - s.rules.rewind * 60.0
+    for i in 0..s.places.len() {
+        let p = s.places[i].taken
+        if !p {
+            x.seats.push(SeatWords { left: s.places[i].left })
+            s.places[i].left = false
+            continue
+        }
+        let k = step % TURNS
+        s.places[i].before = s.places[i].now.clone()
+        if s.places[i].turns[k].step == step {
+            s.places[i].now = s.places[i].turns[k].words.clone()
+            s.places[i].sees = s.places[i].turns[k].sees
+            s.places[i].missed = 0
+        } else {
+            // The best guess is that the player goes on as before, for up to half a second.
+            s.places[i].missed += 1
+            s.places[i].sees += 1.0
+            if s.places[i].newest > 0 { s.count.missed_inputs += 1 }
+            if s.places[i].missed > 30 { s.places[i].now = s.idle.clone() }
+        }
+        let sees = std.num.min(std.num.max(s.places[i].sees, oldest), step.to_f32())
+        x.seats.push(SeatWords {
+            here: true, joined: s.places[i].joined, now: s.places[i].now.clone(), before: s.places[i].before.clone()
+            sees: if s.places[i].newest > 0 { .Some(sees) } else { .None }
+        })
+        s.places[i].joined = false
+    }
+    let mail = Mail { heard: std.mem.replace(mut s.heard, []) }
+    Online.mail(mut s.game, mut mail)
+    forget_seen(mut s.game)
+    run_step(mut s.game, mut cx, s.seed, step, x)
+    post_all(mut s, step)
+    Online.mail(mut s.game, mut mail)
+    for l in mail.out {
+        let bytes: Vec<u8> = [2]
+        bytes.append_copy(l.bytes)
+        for i in 0..s.places.len() {
+            if l.player is .Some(to) && to.number.to_u64() != i { continue }
+            say_to(mut s.places[i], bytes, l.sure)
+        }
+    }
+    if step % std.num.max(s.rules.snapshot_every, 1) == 0 { capture(mut s.history, s.game, s.layouts, step) }
+}
+
+/// Sends the shared events of this step to everyone.
+priv fn post_all<G: Online>(mut s: Server<G>, step: u64) {
+    let posts = Posts { step }
+    Online.post(s.game, mut posts)
+    for p in posts.out {
+        let w = BitWriter.new()
+        w.bits(7, 8)
+        w.small(p.which)
+        w.bits(p.step.to_u32(), 32)
+        w.small(p.bytes.len())
+        w.bytes(p.bytes)
+        let bytes = w.finish()
+        for i in 0..s.places.len() { say_to(mut s.places[i], bytes, true) }
+    }
+}
+
+/// Sends a packet to the player at place `i`, when it is time for one.
+fn send_to<G>(mut s: Server<G>, i: u64) {
+    let .Some(taken) = std.mem.replace(mut s.places[i].line, .None) else { return }
+    let line = move taken
+    line.channel.tick()
+    let every = std.num.max(s.rules.snapshot_every, 1)
+    let state = s.running && s.step % every == 0
+    let idle = line.channel.now - line.channel.sent_at >= 6
+    // During a match messages and events wait for the next snapshot, so they need no packet of their own.
+    if state || idle || (line.channel.has_news() && !s.running) {
+        if move line.channel.begin(state) is .Some(started) {
+            let p = move started
+            p.out.bool(state)
+            if state {
+                // How many steps early the newest input came, so that the client can keep its lead.
+                let lead = s.places[i].newest.to_i64() - s.step.to_i64()
+                p.out.bits((std.num.clamp(lead, -128, 127) + 128).to_u32(), 8)
+                p.out.bool(s.places[i].newest > 0)
+                let patience = (line.channel.rtt + 2.0 * line.channel.rtt_var).to_u64() + 2
+                write_snapshot(mut p, s.history, s.layouts, mut line.audience, Player { number: i.to_u32() }, s.game, s.interest, patience)
+            }
+            s.outbox.push(Datagram { addr: line.addr, bytes: line.channel.finish(move p) })
+        }
+    }
+    s.places[i].line = .Some(move line)
+}

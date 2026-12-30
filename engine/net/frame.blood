@@ -1,0 +1,198 @@
+/// The shared state of a world at one step, as flat words, and the last steps of it.
+namespace net
+
+/// One entity of a frame. Row 0 holds the shared resources of the world. The entity with index `i` is
+/// row `i + 1`.
+@derive(Copy)
+priv struct Row {
+    /// Which parts it has, one bit each. 0 is no entity.
+    priv mask: u64 = 0
+    /// Where its words start, rounded to their precision.
+    priv at: u64 = 0
+    priv len: u64 = 0
+    /// Where its exact words start, for the player that owns it.
+    priv fine_at: u64 = 0
+    priv fine: bool = false
+    /// The owner's number plus one, or 0.
+    priv owner: u32 = 0
+    /// Counts the entities that had this row before.
+    priv gen: u32 = 0
+    /// The step at which its words last changed, and the same for the exact ones.
+    priv changed: u64 = 0
+    priv fine_changed: u64 = 0
+    /// What `changed` and `fine_changed` were in the frame before.
+    priv was_changed: u64 = 0
+    priv was_fine_changed: u64 = 0
+}
+
+const NO_PART: u64 = 64
+
+/// The shared state after one step.
+pub struct Frame {
+    priv tick: u64 = 0
+    priv rows: Vec<Row> = []
+    priv ids: Vec<Option<sack.Id>> = []
+    priv coarse: Words = Words {}
+    priv exact: Words = Words { exact: true }
+    /// The widths of the parts, and where `part` lies in a row with the mask `last`.
+    priv widths: Vec<u64> = []
+    priv last_mask: u64 = 0
+    priv last_part: u64 = NO_PART
+    priv last_at: u64 = 0
+}
+
+/// Called by derived code: notes that entity `e` has `part`.
+@inline
+pub fn Frame.mark(mut f: Frame, part: u64, e: sack.Id) {
+    let i = e.index() + 1
+    while f.rows.len() <= i {
+        f.rows.push(Row {})
+        f.ids.push(.None)
+    }
+    f.rows[i].mask = f.rows[i].mask | (1u64 << part)
+    f.ids[i] = .Some(e)
+}
+
+/// Called by derived code: notes a shared resource.
+pub fn Frame.mark_world(mut f: Frame, part: u64) { f.rows[0].mask = f.rows[0].mask | (1u64 << part) }
+
+/// Where `part` starts in the words of a row that has the parts `mask`.
+priv fn offset_of(widths: [u64], mask: u64, part: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..part { if (mask >> i) & 1 == 1 { at += widths[i] } }
+    at
+}
+
+/// Called by derived code: puts the cursor where `part` of row `i` goes.
+@inline
+pub fn Frame.seek(mut f: Frame, part: u64, i: u64) {
+    let row = f.rows[i]
+    if f.last_mask != row.mask || f.last_part != part {
+        f.last_mask = row.mask
+        f.last_part = part
+        f.last_at = offset_of(f.widths, row.mask, part)
+    }
+    f.coarse.at = row.at + f.last_at
+}
+
+/// How many steps a server can look back for a base.
+const FRAMES: u64 = 32
+
+/// The last frames of a server.
+priv struct History {
+    priv frames: Vec<Frame>
+    /// Which frame is the newest.
+    priv at: u64
+    priv widths: Vec<u64>
+    /// By row: the entity that has it, and how many had it before.
+    priv gens: Vec<(Option<sack.Id>, u32)>
+}
+
+priv fn widths_of(l: Layouts) -> Vec<u64> { [p.layout.slots.len() for p in l.parts] }
+
+priv fn new_history(l: Layouts) -> History {
+    let widths = widths_of(l)
+    let frames: Vec<Frame> = []
+    for _ in 0..FRAMES { frames.push(Frame { widths: widths.clone() }) }
+    History { frames, at: 0, widths, gens: [] }
+}
+
+priv fn newest(h: History) -> view Frame { h.frames[h.at] }
+
+/// The frame of `tick`, when it is still here.
+priv fn frame_at(h: History, tick: u64) -> Option<view Frame> {
+    if tick == 0 { return .None }
+    for i in 0..FRAMES {
+        let k = (h.at + FRAMES - i) % FRAMES
+        if h.frames[k].tick == tick { return .Some(h.frames[k]) }
+        if h.frames[k].tick < tick { return .None }
+    }
+    .None
+}
+
+priv fn same_words(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Records the shared state of `w` after step `tick`.
+priv fn capture<G: Online>(mut h: History, w: G, l: Layouts, tick: u64) {
+    let before = h.at
+    let now = (h.at + 1) % FRAMES
+    let f = std.mem.replace(mut h.frames[now], Frame {})
+    f.tick = tick
+    f.rows.clear()
+    f.ids.clear()
+    f.rows.push(Row {})
+    f.ids.push(.None)
+    f.last_part = NO_PART
+    Online.mark(w, mut f)
+
+    let n = f.rows.len()
+    while h.gens.len() < n { h.gens.push((.None, 0)) }
+    let at: u64 = 0
+    let mask: u64 = 0
+    let len: u64 = 0
+    f.coarse.outward.clear()
+    for i in 0..n {
+        let row = f.rows[i]
+        if row.mask != mask {
+            mask = row.mask
+            len = offset_of(h.widths, mask, h.widths.len())
+        }
+        let (had, gen) = h.gens[i]
+        if f.ids[i].is_some() && f.ids[i] != had {
+            gen += 1
+            h.gens[i] = (f.ids[i], gen)
+        }
+        f.rows[i].gen = gen
+        f.rows[i].at = at
+        f.rows[i].len = len
+        at += len
+        if i > 0 { f.coarse.outward.push((f.ids[i], i.to_u32() + 1)) }
+    }
+    while f.coarse.data.len() < at { f.coarse.data.push(0) }
+    Online.fill(w, mut f)
+
+    f.exact.data.clear()
+    f.exact.at = 0
+    std.mem.swap(mut f.exact.outward, mut f.coarse.outward)
+    for i in 0..n {
+        let row = f.rows[i]
+        if row.mask == 0 { continue }
+        if l.owner is .Some(o) && (row.mask >> o) & 1 == 1 {
+            f.rows[i].owner = f.coarse.data[row.at + offset_of(h.widths, row.mask, o)] + 1
+        }
+        if i == 0 || f.rows[i].owner > 0 {
+            f.rows[i].fine = true
+            f.rows[i].fine_at = f.exact.at
+            for p in 0..h.widths.len() { if (row.mask >> p) & 1 == 1 { Online.lower(w, p, f.ids[i], mut f.exact) } }
+        }
+    }
+
+    let old = h.frames[before].rows.len()
+    for i in 0..n {
+        let row = f.rows[i]
+        if row.mask == 0 { continue }
+        f.rows[i].changed = tick
+        f.rows[i].fine_changed = tick
+        if i >= old { continue }
+        let was = h.frames[before].rows[i]
+        if was.mask != row.mask || was.gen != row.gen { continue }
+        f.rows[i].was_changed = was.changed
+        f.rows[i].was_fine_changed = was.fine_changed
+        if same_words(f.coarse.data[row.at..row.at + row.len], h.frames[before].coarse.data[was.at..was.at + was.len]) { f.rows[i].changed = was.changed }
+        if !row.fine || !was.fine { continue }
+        if same_words(f.exact.data[row.fine_at..row.fine_at + row.len], h.frames[before].exact.data[was.fine_at..was.fine_at + was.len]) {
+            f.rows[i].fine_changed = was.fine_changed
+        }
+    }
+    h.frames[now] = move f
+    h.at = now
+}
+
+/// The words of a row, exact or rounded.
+priv fn row_words(f: Frame, row: Row, fine: bool) -> [u32] {
+    if fine { f.exact.data[row.fine_at..row.fine_at + row.len] } else { f.coarse.data[row.at..row.at + row.len] }
+}

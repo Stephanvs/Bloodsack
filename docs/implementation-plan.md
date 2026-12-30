@@ -46,7 +46,7 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 27 | Navigation and game AI | `engine/nav`. Grids, navigation meshes, crowds, steering, behaviour trees, a utility scorer, senses | Rebuilding part of a mesh, detailed heights |
 | 28 | Worlds and levels | `engine/worlds`. Levels as text, prefabs, tile maps with Tiled import, terrain with detail levels, erosion, generated layouts, entities that stream | Terrain and tiles that stream in pieces |
 | 29 | Developer tools in the running game | `engine/replay` records, repeats and compares runs, and keeps the last 30 seconds | A frame profiler, debug drawing, a live inspector, writing a clip to a video file |
-| 30 | Multiplayer | The core is deterministic, which a networked game builds on | A session model, prediction and rollback, replication, transport, a server that runs without a window |
+| 30 | Multiplayer | `engine/net`. Shared components by derive, a server with prediction and lag compensation, rollback, lobby and reconnecting, all on a simulated network | Real sockets, encryption, players who connect to each other directly |
 | 31 | Cameras | `engine/cine`. Follow, orbit, first person, rail and framing cameras, blends, shake, and cutscene timelines | Roll in the picture, 2D wall avoidance |
 
 ## How the wide work runs

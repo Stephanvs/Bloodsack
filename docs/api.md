@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 68 types and 163 functions. Platform backends are stubs.
+namespace `sack`. The package has 68 types and 164 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
@@ -759,6 +759,11 @@ pub struct FrameOut {
     pub saves: Vec<SaveEntry>
     pub snapshot: Option<str>
 }
+
+/// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` runs,
+/// and what it queued takes effect. `advance` calls it for each step of a frame. A network session
+/// calls it to run a step again.
+pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64)
 
 /// Runs one frame: input, fixed steps, update, the camera, late update, draw.
 ///

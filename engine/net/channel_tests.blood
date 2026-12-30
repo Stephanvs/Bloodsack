@@ -1,0 +1,118 @@
+namespace net
+
+/// Two ends of one connection and the air between them.
+priv struct Pair { a: Channel, b: Channel, air: Air }
+
+const HERE: Addr = Addr { hi: 0, lo: 1, port: 1 }
+const THERE: Addr = Addr { hi: 0, lo: 2, port: 2 }
+
+fn pair(weather: Weather, rate: f32) -> Pair { Pair { a: Channel.new(11, 22, rate), b: Channel.new(22, 11, rate), air: Air.new(weather, 77) } }
+
+fn turn(mut p: Pair) {
+    p.air.tick()
+    for d in move p.air.arrivals(HERE) { let _ = p.a.open(move d.bytes) }
+    for d in move p.air.arrivals(THERE) { let _ = p.b.open(move d.bytes) }
+    p.a.tick()
+    p.b.tick()
+    if move p.a.begin(false) is .Some(x) { p.air.send(HERE, Datagram { addr: THERE, bytes: p.a.finish(move x) }) }
+    if move p.b.begin(false) is .Some(x) { p.air.send(THERE, Datagram { addr: HERE, bytes: p.b.finish(move x) }) }
+}
+
+/// A message whose bytes say which one it is and how long.
+fn numbered(i: u64) -> Vec<u8> {
+    let n = if i % 10 == 0 { 3000 + i } else { 3 + i % 50 }
+    let out: Vec<u8> = [(i & 255).to_u8(), (i >> 8).to_u8()]
+    while out.len() < n { out.push(((out.len() * 7 + i) & 255).to_u8()) }
+    out
+}
+
+test "messages arrive once and in order at 30 percent loss" {
+    let p = pair(Weather { delay_ms: 40.0, jitter_ms: 50.0, loss: 0.3, twice: 0.1, damage: 0.03 }, 60000.0)
+    let got: Vec<Vec<u8>> = []
+    let sent: u64 = 0
+    for _ in 0..3000 {
+        if sent < 300 {
+            assert p.a.say(numbered(sent))
+            sent += 1
+        }
+        turn(mut p)
+        got.append_move(std.mem.replace(mut p.b.arrived, []))
+    }
+    assert got.len() == 300
+    for i in 0..300 { assert got[i] == numbered(i) }
+    assert p.a.waiting.is_empty() && !p.a.broken && !p.b.broken
+    // Loss is measured close to what it is: 30 percent and 3 percent that arrive damaged.
+    let h = p.a.health()
+    assert h.loss > 0.2 && h.loss < 0.45
+    // 80 ms of delay, up to 100 of jitter, and the steps that wait at both ends.
+    assert h.round_trip > 0.1 && h.round_trip < 0.25
+}
+
+test "the longest message passes and a longer one is refused" {
+    let p = pair(Weather.perfect(), 200000.0)
+    let long = Vec.filled<u8>(MOST_BYTES, 7)
+    assert p.a.say(long)
+    long.push(7)
+    assert !p.a.say(long) && !p.a.mention(long)
+    for _ in 0..200 { turn(mut p) }
+    assert p.b.arrived.len() == 1 && p.b.arrived[0].len() == MOST_BYTES
+}
+
+test "a channel stays within its budget" {
+    let p = pair(Weather.fair(), 6000.0)
+    for i in 0..40 { let _ = p.a.say(numbered(i * 10)) }
+    for _ in 0..600 { turn(mut p) }
+    // Ten seconds at 6000 bytes a second, and the first burst.
+    assert p.a.bytes_out <= 62400 && p.a.bytes_out > 40000
+}
+
+test "a damaged, false or repeated packet changes nothing" {
+    let p = pair(Weather.perfect(), 60000.0)
+    let _ = p.a.say([1, 2, 3])
+    let .Some(x) = p.a.begin(false) else { assert false; return }
+    let bytes = p.a.finish(move x)
+    for i in 0..bytes.len() {
+        let hurt = bytes.clone()
+        hurt[i] = hurt[i] ^ 16
+        assert p.b.open(move hurt).is_none()
+    }
+    let stranger = Channel.new(1, 2, 60000.0)
+    let .Some(y) = stranger.begin(false) else { assert false; return }
+    assert p.b.open(stranger.finish(move y)).is_none()
+    assert p.b.newest == 0 && p.b.arrived.is_empty()
+    assert p.b.open(bytes.clone()).is_some() && p.b.arrived.len() == 1
+    assert p.b.open(bytes.clone()).is_none() && p.b.arrived.len() == 1
+}
+
+test "only a caller who gets mail at their address comes in" {
+    let l = layouts_of<Pond>()
+    let door = new_door(99, l)
+    let call = new_call(STAGE_DOOR, 5, "ann", 0, l)
+    let .Some(hello) = call_tick(mut call) else { assert false; return }
+    let AtDoor.Reply(token) = knock(door, HERE, hello) else { assert false; return }
+    // The answer is never longer than the question, so a false address floods nobody.
+    assert token.len() < hello.len()
+    call_hear(mut call, token)
+    let .Some(answer) = call_tick(mut call) else { assert false; return }
+    // The same answer from another address does not fit the token.
+    assert knock(door, THERE, answer) is AtDoor.Nothing
+    assert knock(door, HERE, answer) is .Enter(who) && who.name == "ann" && who.addr == HERE
+    // After twenty seconds the token is stale.
+    door.now += 2 * TOKEN_STEPS
+    assert knock(door, HERE, answer) is AtDoor.Nothing
+}
+
+test "another build is refused with the type that differs" {
+    let l = layouts_of<Pond>()
+    let other = layouts_of<Pond>()
+    for p in mut other.parts { if p.name == "Boat" { p.layout.text = "Boat { pos: Vec2 }" } }
+    let door = new_door(99, other)
+    let call = new_call(STAGE_DOOR, 5, "ann", 0, l)
+    let .Some(hello) = call_tick(mut call) else { assert false; return }
+    let AtDoor.Reply(no) = knock(door, HERE, hello) else { assert false; return }
+    assert no.len() <= hello.len()
+    call_hear(mut call, no)
+    let .Some(why) = call.refusal else { assert false; return }
+    assert why.text().starts_with("The two games are not the same version. `Boat` is not the same there. Here it is `Boat { pos: Vec2 within 0.005 in -32..32, ")
+    assert why.text().ends_with("Give every player the same build.")
+}

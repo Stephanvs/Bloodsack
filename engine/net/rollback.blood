@@ -1,0 +1,611 @@
+/// Two to four equal machines that all run the whole game. Only input crosses the network.
+///
+/// Each machine runs on without waiting. For a player whose input is not here yet it assumes that they go
+/// on as before. When the real input differs, the machine goes back to that step and runs again from
+/// there. A small delay on the own input makes that rare. The machines compare checksums of steps that
+/// can no longer change, so a game that does not run the same everywhere is found at once.
+///
+/// `net.Peer<Duel>` is a game itself: `sack.headless<net.Peer<Duel>>()`, then `t.world.meet(..)`.
+namespace net
+
+/// How a match among peers runs. Every machine needs the same `delay`.
+pub struct Pace {
+    /// Steps between a player's input and its effect, on every machine. 2 hides 33 ms.
+    pub delay: u64 = 2
+    /// The most steps to go back. A machine that would need more waits for the others.
+    pub most_back: u64 = 8
+    /// Seconds without a packet until a player is out.
+    pub silence: f32 = 4.0
+}
+
+/// Two machines that ran the same input and do not have the same world.
+@derive(Eq, Show)
+pub struct Desync {
+    /// The first step after which they differ.
+    pub step: u64
+    /// The machine that differs from this one.
+    pub player: Player
+    /// The first type that differs, in the order the world declares them. `Entities` stands for the
+    /// list of the living.
+    pub what: str
+}
+
+/// The desync as a sentence for the developer.
+pub fn Desync.text(d: Desync) -> str {
+    "After step ${d.step} `${d.what}` is not the same here and at player ${d.player.number}. A system that writes `${d.what}` reads something the machines do not share, such as `players.me()`, a `local` field, `cx.camera` or `cx.save`."
+}
+
+/// What a peer did so far.
+@derive(Copy, Eq, Show)
+pub struct PeerCount {
+    /// How often it went back, and how many steps it ran again.
+    pub rollbacks: u64 = 0
+    pub replayed: u64 = 0
+    /// The furthest it went back.
+    pub worst: u64 = 0
+    /// Steps in which it waited for the others.
+    pub waited: u64 = 0
+}
+
+const PEER_SAVES: u64 = 64
+const MOST_PEERS: u64 = 4
+/// How many steps before a difference are looked at too.
+const DOUBTED: u64 = 12
+
+/// What this machine knows about one player.
+priv struct Rival {
+    priv addr: Addr
+    priv channel: Option<Channel>
+    priv call: Option<Call>
+    priv token: u64
+    priv here: bool
+    /// Input by step. The step tells whether the entry is real.
+    priv turns: Vec<(u64, Vec<u32>)>
+    /// All input up to this step is here.
+    priv known: u64
+    /// The step from which this player is out. 0 is never.
+    priv out_from: u64
+    /// Up to which step the other machine has this machine's input.
+    priv got: u64
+    priv sent: Vec<(u64, u64)>
+    /// How far the other machine was, and how far it is ahead of what it knows of this one.
+    priv step: u64
+    priv ahead: f32
+    /// Checksums that came from there, by step.
+    priv sums: Vec<(u64, u32)>
+}
+
+priv struct PeerSave<G> {
+    priv step: u64
+    priv world: G
+}
+
+/// A game that a few equal machines run together.
+pub struct Peer<G> {
+    /// What is on the screen. `update`, `late_update` and `draw` run on it.
+    pub game: G
+    /// The world of the steps, at step `step`.
+    priv sim: G
+    priv told: Told
+    pub pace: Pace
+    pub count: PeerCount
+    /// The first difference that was found. The match should end.
+    pub desync: Option<Desync>
+    priv layouts: Layouts
+    priv idle: Vec<u32>
+    priv me: Player
+    priv rivals: Vec<Rival>
+    priv met: bool
+    priv running: bool
+    priv start: Option<G>
+    priv seed: u64
+    priv step: u64
+    /// Every step up to here had the real input of everyone.
+    priv sure: u64
+    priv saves: Vec<Option<PeerSave<G>>>
+    priv sums: Vec<(u64, u64)>
+    priv accused: Vec<(u64, u64)>
+    priv door: Door
+    priv clock: u64
+    priv inbox: Vec<Datagram>
+    priv outbox: Vec<Datagram>
+    priv heard: Vec<Letter>
+    priv nonce: u64
+}
+
+/// Starts a match among `players`, whose addresses every machine lists in the same order. This machine is
+/// number `me`. `seed` is the same everywhere, so a lobby deals it out. The match runs once all are
+/// connected.
+pub fn Peer.meet<G: std.Clone + Storable>(mut p: Peer<G>, players: Vec<Addr>, me: u64, seed: u64)
+    requires players.len() >= 1 && players.len() <= MOST_PEERS && me < players.len()
+{
+    p.me = Player { number: me.to_u32() }
+    p.seed = seed
+    p.rivals.clear()
+    for i in 0..players.len() {
+        let turns: Vec<(u64, Vec<u32>)> = []
+        for _ in 0..PEER_SAVES { turns.push((0, [])) }
+        // Of two machines the one with the higher number calls.
+        let call: Option<Call> = if i < me { .Some(new_call(players[i], mix(p.nonce, i), "", 0, p.layouts)) } else { .None }
+        p.rivals.push(Rival { addr: players[i], channel: .None, call: move call, token: 0, here: true, turns: move turns, known: 0, out_from: 0, got: 0, sent: [], step: 0, ahead: 0.0, sums: [] })
+    }
+    p.met = true
+    p.running = false
+    p.step = 0
+    p.sure = 0
+    p.saves.clear()
+    for _ in 0..PEER_SAVES { p.saves.push(.None) }
+    p.sums.clear()
+    p.accused.clear()
+    p.desync = .None
+    if p.start is .Some(w) { p.game = w.clone() } else { p.start = .Some(p.game.clone()) }
+    p.sim = p.game.clone()
+    p.told = Told {}
+}
+
+/// Hands the peer a datagram that arrived.
+pub fn Peer.receive<G>(mut p: Peer<G>, move d: Datagram) { p.inbox.push(move d) }
+/// Takes the datagrams that the peer wants to send.
+pub fn Peer.outgoing<G>(mut p: Peer<G>) -> Vec<Datagram> { std.mem.replace(mut p.outbox, []) }
+/// Whether the match runs. Before, the machines still look for each other.
+pub fn Peer.running<G>(p: Peer<G>) -> bool { p.running }
+/// Why another machine does not want to play, such as another version of the game. Of two machines the
+/// one with the higher number learns it.
+pub fn Peer.refusal<G>(p: Peer<G>) -> Option<str> {
+    for r in p.rivals { if r.call is .Some(call) && call.refusal is .Some(why) { return .Some(why.text()) } }
+    .None
+}
+/// The steps that this machine has run.
+pub fn Peer.steps<G>(p: Peer<G>) -> u64 { p.step }
+/// The steps that nothing can change any more.
+pub fn Peer.sure_steps<G>(p: Peer<G>) -> u64 { p.sure }
+/// The checksum of the world after `step`, while it is kept and once it is sure.
+pub fn Peer.sum_at<G>(p: Peer<G>, step: u64) -> Option<u64> {
+    for (s, sum) in p.sums { if s == step { return .Some(sum) } }
+    .None
+}
+/// What the connection to `player` is like.
+pub fn Peer.health<G>(p: Peer<G>, player: Player) -> Option<Health> {
+    let i = player.number.to_u64()
+    if i >= p.rivals.len() { return .None }
+    if p.rivals[i].channel is .Some(ch) { .Some(ch.health()) } else { .None }
+}
+
+impl<G: sack.Game + sack.World + Online + std.Clone + Storable> sack.Game for Peer<G> {
+    fn start(mut cx: sack.Ctx) -> Peer<G> {
+        let game: G = sack.Game.start(mut cx)
+        let nonce = cx.rng.next_u64()
+        let layouts = layouts_of<G>()
+        let idle = input_words(game, true)
+        let door = new_door(mix(nonce, 5), layouts)
+        let sim = game.clone()
+        Peer {
+            game: move game, sim: move sim, told: Told {}, pace: Pace {}, count: PeerCount {}, desync: .None, layouts: move layouts, idle: move idle, me: Player {}, rivals: []
+            met: false, running: false, start: .None, seed: 0, step: 0, sure: 0, saves: [], sums: [], accused: [], door: move door, clock: 0
+            inbox: [], outbox: [], heard: [], nonce
+        }
+    }
+    fn fixed_update(mut w: Peer<G>, mut cx: sack.Ctx) { play_along(mut w, mut cx) }
+    fn update(mut w: Peer<G>, mut cx: sack.Ctx) {
+        sack.Game.update(mut w.game, mut cx)
+        go_on_playing(mut cx)
+    }
+    fn late_update(mut w: Peer<G>, mut cx: sack.Ctx) {
+        sack.Game.late_update(mut w.game, mut cx)
+        go_on_playing(mut cx)
+    }
+    fn draw(w: Peer<G>, mut cx: sack.Ctx) { sack.Game.draw(w.game, mut cx) }
+}
+
+/// The peer's world is the game's world.
+impl<G: sack.World> sack.World for Peer<G> {
+    fn kill(mut w: Peer<G>, e: sack.Id) { sack.World.kill(mut w.game, e) }
+    fn flush(mut w: Peer<G>) { sack.World.flush(mut w.game) }
+    fn begin(mut w: Peer<G>, stage: sack.Stage) { begin_picture(mut w.game, mut w.told, stage) }
+    fn live(w: Peer<G>) -> Vec<sack.Id> { sack.World.live(w.game) }
+    fn names(w: Peer<G>, e: sack.Id, mut out: Vec<str>) { sack.World.names(w.game, e, mut out) }
+    fn dump_entity(w: Peer<G>, e: sack.Id, mut out: str) { sack.World.dump_entity(w.game, e, mut out) }
+    fn dump_resources(w: Peer<G>, mut out: str) { sack.World.dump_resources(w.game, mut out) }
+    fn layout(w: Peer<G>, mut out: sack.Layout) { sack.World.layout(w.game, mut out) }
+}
+
+fn play_along<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut p: Peer<G>, mut cx: sack.Ctx) {
+    if !p.met { return }
+    p.clock += 1
+    p.door.now = p.clock
+    let first_wrong: u64 = 0
+    for d in move std.mem.replace(mut p.inbox, []) {
+        let wrong = hear_peer(mut p, move d)
+        if wrong > 0 && (first_wrong == 0 || wrong < first_wrong) { first_wrong = wrong }
+    }
+    for i in 0..p.rivals.len() { call_peer(mut p, i) }
+    if !p.running && all_met(p) {
+        p.running = true
+        save_peer(mut p)
+    }
+    if p.running {
+        let gone = drop_silent(mut p)
+        if gone > 0 && (first_wrong == 0 || gone < first_wrong) { first_wrong = gone }
+        if first_wrong > 0 && first_wrong <= p.step { go_back(mut p, mut cx, first_wrong) }
+        make_sure(mut p)
+        go_on(mut p, mut cx)
+        make_sure(mut p)
+        find_desync(mut p)
+        next_picture(mut p.game, p.sim, mut p.told)
+    } else {
+        // No step runs yet, and what the picture hooks send does not wait for one.
+        sack.World.begin(mut p.game, .FixedUpdate)
+    }
+    for i in 0..p.rivals.len() { send_peer(mut p, i) }
+}
+
+fn all_met<G>(p: Peer<G>) -> bool {
+    for i in 0..p.rivals.len() { if i != p.me.number.to_u64() && p.rivals[i].channel.is_none() { return false } }
+    true
+}
+
+fn call_peer<G>(mut p: Peer<G>, i: u64) {
+    let .Some(taken) = std.mem.replace(mut p.rivals[i].call, .None) else { return }
+    let call = move taken
+    // Peers wait for each other, so a call has no end.
+    call.now = std.num.min(call.now, CALL_LONGEST - 1)
+    if call.now + 1 >= CALL_LONGEST { call.now = CALL_EVERY; call.sent_at = 0 }
+    if call_tick(mut call) is .Some(bytes) { p.outbox.push(Datagram { addr: p.rivals[i].addr, bytes: bytes.clone() }) }
+    p.rivals[i].call = .Some(move call)
+}
+
+/// Reads a datagram. The answer is the first step whose input was not what this machine assumed, or 0.
+fn hear_peer<G: Online>(mut p: Peer<G>, move d: Datagram) -> u64 {
+    let from: Option<u64> = .None
+    for i in 0..p.rivals.len() { if p.rivals[i].addr == d.addr && i != p.me.number.to_u64() { from = .Some(i) } }
+    let .Some(i) = from else { return 0 }
+    if p.rivals[i].call is .Some(_) {
+        let .Some(taken) = std.mem.replace(mut p.rivals[i].call, .None) else { return 0 }
+        let call = move taken
+        call_hear(mut call, d.bytes)
+        if call.stage == CallStage.Answer {
+            let (out_key, in_key) = keys_of(call.token, call.nonce)
+            let channel = Channel.new(out_key, in_key, 32000.0)
+            if channel.owns(d.bytes) {
+                p.rivals[i].channel = .Some(move channel)
+                call.stage = .Open
+            }
+        }
+        if call.stage != CallStage.Open { p.rivals[i].call = .Some(move call) }
+    }
+    if i > p.me.number.to_u64() {
+        match move knock(p.door, d.addr, d.bytes) {
+            .Nothing => {}
+            .Reply(bytes) => { p.outbox.push(Datagram { addr: d.addr, bytes: move bytes }) }
+            .Enter(who) => {
+                if p.rivals[i].channel.is_none() {
+                    let (in_key, out_key) = keys_of(who.token, who.nonce)
+                    p.rivals[i].channel = .Some(Channel.new(out_key, in_key, 32000.0))
+                }
+                return 0
+            }
+        }
+    }
+    let .Some(taken) = std.mem.replace(mut p.rivals[i].channel, .None) else { return 0 }
+    let ch = move taken
+    let wrong: u64 = 0
+    if move ch.open(move d.bytes) is .Some(body) {
+        let r = move body
+        let read: Result<u64, BadPacket> = try read_rival(mut r, p.layouts.input.slots, p.step, mut p.rivals[i])
+        if read is .Ok(w) { wrong = w }
+    }
+    for seq in std.mem.replace(mut ch.acked, []) {
+        for (s, step) in p.rivals[i].sent { if s == seq { p.rivals[i].got = std.num.max(p.rivals[i].got, step) } }
+    }
+    for m in std.mem.replace(mut ch.arrived, []) {
+        if m.is_empty() { continue }
+        if m[0] == 2 { p.heard.push(Letter { player: .Some(Player { number: i.to_u32() }), from_server: false, sure: true, bytes: m[1..].to_vec() }) }
+        if m[0] == 5 {
+            let heard: Result<u64, BadPacket> = try hear_gone(mut p, m)
+            if heard is .Ok(w) && w > 0 && (wrong == 0 || w < wrong) { wrong = w }
+        }
+        if m[0] == 6 { let _ = try hear_sums(mut p, i, m) }
+    }
+    p.rivals[i].channel = .Some(move ch)
+    wrong
+}
+
+/// The input that a machine assumes for a step it knows nothing of: the last input that came.
+priv fn rival_input(r: Rival, idle: Vec<u32>, step: u64) -> Vec<u32> {
+    if r.out_from > 0 && step >= r.out_from { return idle.clone() }
+    let (at, words) = r.turns[step % PEER_SAVES]
+    if at == step { return words.clone() }
+    if r.known == 0 || r.known + PEER_SAVES <= step { return idle.clone() }
+    let (last, held) = r.turns[r.known % PEER_SAVES]
+    if last == r.known { held.clone() } else { idle.clone() }
+}
+
+priv fn read_rival(mut r: BitReader, slots: [Slot], step: u64, mut from: Rival) -> u64 fails { BadPacket } {
+    if !r.bool()? { return 0 }
+    let newest = r.bits(32)?.to_u64()
+    let there = r.bits(32)?.to_u64()
+    let ahead = r.bits(8)?.to_f32() - 128.0
+    let sum_step = r.bits(32)?.to_u64()
+    let sum = r.bits(32)?
+    let n = r.bits(5)?.to_u64()
+    if n > MOST_TURNS || n > newest { fail bad(.Range) }
+    let words: Vec<u32> = []
+    let wrong: u64 = 0
+    for k in 0..n {
+        if k == 0 || r.bool()? {
+            words.clear()
+            read_words(mut r, slots, false, mut words)?
+        }
+        let at = newest - (n - 1 - k)
+        // Input counts in order and without a gap, so what is assumed for later steps stays simple.
+        if at != from.known + 1 || (from.out_from > 0 && at >= from.out_from) { continue }
+        if at <= step {
+            let assumed = if from.known == 0 { Vec.new<u32>() } else {
+                let (_, held) = from.turns[from.known % PEER_SAVES]
+                held.clone()
+            }
+            let same = if assumed.is_empty() { false } else { same_words(assumed, words) }
+            if !same && wrong == 0 { wrong = at }
+        }
+        from.turns[at % PEER_SAVES] = (at, words.clone())
+        from.known = at
+    }
+    if there > from.step {
+        from.step = there
+        from.ahead = ahead
+    }
+    if sum_step > 0 {
+        from.sums.push((sum_step, sum))
+        if from.sums.len() > 64 { let _ = try from.sums.remove(0) }
+    }
+    wrong
+}
+
+/// Notices who went silent. The lowest machine that is left decides from which step they are out, and tells
+/// the others with the input that they may lack. The answer is the first step that changes, or 0.
+fn drop_silent<G>(mut p: Peer<G>) -> u64 {
+    let changed: u64 = 0
+    let me = p.me.number.to_u64()
+    let lowest = me
+    for i in 0..p.rivals.len() {
+        if i == me || !p.rivals[i].here { continue }
+        let silent = if p.rivals[i].channel is .Some(ch) { ch.silence().to_f32() / 60.0 > p.pace.silence } else { false }
+        if silent { p.rivals[i].here = false } else if i < lowest { lowest = i }
+    }
+    if lowest != me { return 0 }
+    for i in 0..p.rivals.len() {
+        if i == me || p.rivals[i].here || p.rivals[i].out_from > 0 { continue }
+        let from = p.rivals[i].known + 1
+        p.rivals[i].out_from = from
+        p.rivals[i].channel = .None
+        if changed == 0 || from < changed { changed = from }
+        let w = BitWriter.new()
+        w.bits(5, 8)
+        w.bits(i.to_u32(), 6)
+        w.bits(from.to_u32(), 32)
+        let n = std.num.min(from - 1, MOST_TURNS)
+        w.bits(n.to_u32(), 5)
+        for k in 0..n {
+            let (_, words) = p.rivals[i].turns[(from - n + k) % PEER_SAVES]
+            write_words(mut w, p.layouts.input.slots, words, false)
+        }
+        let bytes = w.finish()
+        for j in 0..p.rivals.len() { if j != me && j != i { say_on(mut p.rivals[j].channel, bytes, true) } }
+    }
+    changed
+}
+
+/// Another machine says from which step a player is out.
+fn hear_gone<G>(mut p: Peer<G>, m: Vec<u8>) -> u64 fails { BadPacket } {
+    let r = BitReader.new(m.clone())
+    let _ = r.bits(8)?
+    let i = r.bits(6)?.to_u64()
+    let from = r.bits(32)?.to_u64()
+    let n = r.bits(5)?.to_u64()
+    if i >= p.rivals.len() || i == p.me.number.to_u64() || n >= from || n > MOST_TURNS { fail bad(.Range) }
+    let changed: u64 = 0
+    for k in 0..n {
+        let words: Vec<u32> = []
+        read_words(mut r, p.layouts.input.slots, false, mut words)?
+        let at = from - n + k
+        if at != p.rivals[i].known + 1 { continue }
+        if at <= p.step && changed == 0 { changed = at }
+        p.rivals[i].turns[at % PEER_SAVES] = (at, move words)
+        p.rivals[i].known = at
+    }
+    p.rivals[i].here = false
+    p.rivals[i].out_from = from
+    if changed == 0 && from <= p.step { changed = from }
+    changed
+}
+
+fn save_peer<G: std.Clone + Storable>(mut p: Peer<G>) {
+    let world = p.sim.clone()
+    p.saves[p.step % PEER_SAVES] = .Some(PeerSave { step: p.step, world: move world })
+}
+
+/// Runs the step after `p.step` with what is known and assumed.
+fn peer_step<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut p: Peer<G>, mut cx: sack.Ctx, replay: bool) {
+    p.step += 1
+    let step = p.step
+    let x = Exchange { role: Role.Peer, me: .Some(p.me), step, replay }
+    for r in p.rivals {
+        let out = r.out_from > 0 && step >= r.out_from
+        x.seats.push(SeatWords {
+            here: !out, joined: step == 1, left: r.out_from > 0 && step == r.out_from
+            now: rival_input(r, p.idle, step), before: if step > 1 { rival_input(r, p.idle, step - 1) } else { p.idle.clone() }
+        })
+    }
+    play_told(mut p.sim, mut p.game, mut p.told, mut cx, p.seed, step, x)
+    save_peer(mut p)
+}
+
+/// Goes back to before step `to` and runs again from there.
+fn go_back<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut p: Peer<G>, mut cx: sack.Ctx, to: u64) {
+    let now = p.step
+    let found = false
+    if p.saves[(to - 1) % PEER_SAVES] is .Some(s) && s.step == to - 1 {
+        p.sim = s.world.clone()
+        found = true
+    }
+    if !found { return }
+    p.step = to - 1
+    rewind_told(mut p.told, to - 1)
+    p.count.rollbacks += 1
+    p.count.worst = std.num.max(p.count.worst, now + 1 - to)
+    while p.step < now {
+        peer_step(mut p, mut cx, true)
+        p.count.replayed += 1
+    }
+}
+
+/// The last step for which the input of `r` is certain.
+priv fn certain(r: Rival) -> u64 { if r.out_from > 0 && r.known + 1 >= r.out_from { std.u64.MAX } else { r.known } }
+
+/// Takes the checksums of the steps that nothing can change any more.
+fn make_sure<G: Online>(mut p: Peer<G>) {
+    let sure = p.step
+    for i in 0..p.rivals.len() { sure = std.num.min(sure, certain(p.rivals[i])) }
+    while p.sure < sure {
+        p.sure += 1
+        let sum: Option<u64> = .None
+        if p.saves[p.sure % PEER_SAVES] is .Some(s) && s.step == p.sure { sum = .Some(digest_of(s.world).sum()) }
+        if sum is .Some(v) { p.sums.push((p.sure, v)) }
+        if p.sums.len() > PEER_SAVES { let _ = try p.sums.remove(0) }
+    }
+}
+
+/// Runs this step, or waits when the others are too far behind.
+fn go_on<G: sack.Game + sack.World + Online + std.Clone + Storable>(mut p: Peer<G>, mut cx: sack.Ctx) {
+    let me = p.me.number.to_u64()
+    let least = p.step
+    let ahead: f32 = 0.0
+    for i in 0..p.rivals.len() {
+        if i == me || p.rivals[i].out_from > 0 { continue }
+        least = std.num.min(least, p.rivals[i].known)
+        // Half of the difference between how far each side sees itself ahead.
+        ahead = std.num.max(ahead, (p.step.to_f32() - p.rivals[i].known.to_f32() - p.rivals[i].ahead) / 2.0)
+    }
+    let mail = Mail { heard: std.mem.replace(mut p.heard, []) }
+    Online.mail(mut p.game, mut mail)
+    // A machine that is ahead of the others lets a step out now and then, so nobody waits long.
+    let too_far = p.step >= least + p.pace.most_back
+    if too_far || (ahead > 1.0 && p.clock % 10 == 0) {
+        p.count.waited += 1
+    } else {
+        let at = p.step + 1 + p.pace.delay
+        let words = input_words(p.game, false)
+        while p.rivals[me].known < at {
+            let next = p.rivals[me].known + 1
+            // Before the first input takes effect the player does nothing.
+            p.rivals[me].turns[next % PEER_SAVES] = (next, if next <= p.pace.delay { p.idle.clone() } else { words.clone() })
+            p.rivals[me].known = next
+        }
+        peer_step(mut p, mut cx, false)
+    }
+    Online.mail(mut p.game, mut mail)
+    for l in mail.out {
+        let bytes: Vec<u8> = [2]
+        bytes.append_copy(l.bytes)
+        for j in 0..p.rivals.len() {
+            if j == me { continue }
+            if l.player is .Some(to) && to.number.to_u64() != j { continue }
+            say_on(mut p.rivals[j].channel, bytes, l.sure)
+        }
+    }
+}
+
+/// Compares the sums that came with the ones from here. A difference makes both sides tell the sums of
+/// every type, which names the one that differs.
+fn find_desync<G: Online>(mut p: Peer<G>) {
+    for i in 0..p.rivals.len() {
+        let rest: Vec<(u64, u32)> = []
+        let worst: u64 = 0
+        for (step, sum) in p.rivals[i].sums {
+            let .Some(own) = p.sum_at(step) else {
+                if step > p.sure { rest.push((step, sum)) }
+                continue
+            }
+            if (own & 0xffff_ffff).to_u32() != sum && (worst == 0 || step < worst) { worst = step }
+        }
+        p.rivals[i].sums = move rest
+        if worst == 0 || p.accused.contains((i, worst)) || p.accused.len() > 3 { continue }
+        p.accused.push((i, worst))
+        // Not every step is compared, so the steps before may differ too.
+        for back in 0..std.num.min(worst, DOUBTED) {
+            let step = worst - back
+            if p.saves[step % PEER_SAVES] is .Some(s) && s.step == step {
+                let d = digest_of(s.world)
+                let w = BitWriter.new()
+                w.bits(6, 8)
+                w.bits(step.to_u32(), 32)
+                w.small(d.sums.len())
+                for v in d.sums { w.bits((v & 0xffff_ffff).to_u32(), 32) }
+                say_on(mut p.rivals[i].channel, w.finish(), true)
+            }
+        }
+    }
+}
+
+/// The sums of every type at one step, from machine `i`.
+fn hear_sums<G: Online>(mut p: Peer<G>, i: u64, m: Vec<u8>) fails { BadPacket } {
+    let r = BitReader.new(m.clone())
+    let _ = r.bits(8)?
+    let step = r.bits(32)?.to_u64()
+    let n = r.count(256)?
+    let theirs: Vec<u32> = []
+    for _ in 0..n { theirs.push(r.bits(32)?) }
+    let .Some(s) = p.saves[step % PEER_SAVES] else { return }
+    if s.step != step || step > p.sure { return }
+    let d = digest_of(s.world)
+    for k in 0..std.num.min(n, d.sums.len()) {
+        if (d.sums[k] & 0xffff_ffff).to_u32() == theirs[k] { continue }
+        let earlier = if p.desync is .Some(known) { known.step <= step } else { false }
+        if !earlier { p.desync = .Some(Desync { step, player: Player { number: i.to_u32() }, what: d.names[k].clone() }) }
+        return
+    }
+}
+
+/// Sends this machine's input that the other may not have, and the newest checksum.
+fn send_peer<G>(mut p: Peer<G>, i: u64) {
+    let me = p.me.number.to_u64()
+    if i == me { return }
+    let .Some(taken) = std.mem.replace(mut p.rivals[i].channel, .None) else { return }
+    let ch = move taken
+    ch.tick()
+    if move ch.begin(true) is .Some(started) {
+        let q = move started
+        q.out.bool(p.running)
+        if p.running {
+            let newest = p.rivals[me].known
+            let oldest = std.num.max(p.rivals[i].got + 1, if newest > MOST_TURNS { newest - MOST_TURNS + 1 } else { 1 })
+            let n = if oldest > newest { 0 } else { newest - oldest + 1 }
+            q.out.bits(newest.to_u32(), 32)
+            q.out.bits(p.step.to_u32(), 32)
+            let ahead = p.step.to_i64() - p.rivals[i].known.to_i64()
+            q.out.bits((std.num.clamp(ahead, -128, 127) + 128).to_u32(), 8)
+            let sum_step: u64 = 0
+            let sum: u64 = 0
+            if !p.sums.is_empty() {
+                let (at, v) = p.sums[p.sums.len() - 1]
+                sum_step = at
+                sum = v
+            }
+            q.out.bits(sum_step.to_u32(), 32)
+            q.out.bits((sum & 0xffff_ffff).to_u32(), 32)
+            q.out.bits(n.to_u32(), 5)
+            let last: Vec<u32> = []
+            for k in 0..n {
+                let (_, words) = p.rivals[me].turns[(oldest + k) % PEER_SAVES]
+                let fresh = !same_words(words, last)
+                if k > 0 { q.out.bool(fresh) }
+                if fresh || k == 0 { write_words(mut q.out, p.layouts.input.slots, words, false) }
+                last = words.clone()
+            }
+            p.rivals[i].sent.push((q.seq, newest))
+            if p.rivals[i].sent.len() > 64 { let _ = try p.rivals[i].sent.remove(0) }
+        }
+        p.outbox.push(Datagram { addr: p.rivals[i].addr, bytes: ch.finish(move q) })
+    }
+    p.rivals[i].channel = .Some(move ch)
+}

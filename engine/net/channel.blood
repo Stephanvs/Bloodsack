@@ -1,0 +1,357 @@
+/// Two machines that talk over datagrams, which can be lost, doubled, late and out of order.
+///
+/// Each packet has a sequence number and acknowledges the last 33 packets that arrived. A message that
+/// must arrive is cut into fragments. The fragments carry one running number, so the same few lines
+/// make them arrive once, in order, and whole. State goes along without any promise, because the next
+/// packet holds newer state.
+namespace net
+
+/// Where a datagram goes to or comes from. The platform fills it from the socket's address.
+@derive(Copy, Eq, Show)
+pub struct Addr {
+    pub hi: u64 = 0
+    pub lo: u64 = 0
+    pub port: u32 = 0
+}
+
+/// `net.Addr.v4(192, 168, 0, 7, 4000)`.
+pub fn Addr.v4(a: u32, b: u32, c: u32, d: u32, port: u32) -> Addr {
+    Addr { hi: 0, lo: (0xffffu64 << 32) | ((a & 255) << 24 | (b & 255) << 16 | (c & 255) << 8 | (d & 255)).to_u64(), port }
+}
+
+/// Bytes for the socket to send, or bytes that arrived. `addr` is the other machine.
+pub struct Datagram {
+    pub addr: Addr
+    pub bytes: Vec<u8>
+}
+
+/// No datagram is longer than this many bytes, so none is split on its way.
+pub const MOST_DATAGRAM: u64 = 1200
+/// What the network adds to a datagram.
+const OVERHEAD: u64 = 28
+/// The bytes of a message that one fragment holds.
+const FRAGMENT: u64 = 400
+/// A packet that only acknowledges: the seal, two numbers, the bits for older packets, and two ends.
+const LEAST_PACKET: u64 = 13
+/// How many fragments can be on their way at once.
+const WINDOW: u64 = 256
+/// More waiting fragments than this mean that the other side does not listen.
+const MOST_WAITING: u64 = 4096
+const MOST_CASUAL: u64 = 16
+
+/// One fragment of a message that must arrive.
+priv struct Fragment {
+    priv id: u64
+    priv last: bool
+    priv data: Vec<u8>
+    /// When it was sent last. 0 is never.
+    priv at: u64
+    priv acked: bool
+}
+
+/// A packet that was sent, until its fate is known.
+priv struct Sent {
+    priv seq: u64 = 0
+    priv at: u64 = 0
+    priv acked: bool = false
+    priv fragments: Vec<u64> = []
+}
+
+/// What a connection is like.
+@derive(Copy, Eq, Show)
+pub struct Health {
+    /// The time to the other machine and back, in seconds.
+    pub round_trip: f32 = 0.0
+    /// How much that time varies, in seconds.
+    pub jitter: f32 = 0.0
+    /// The part of the packets that never arrives, 0 to 1.
+    pub loss: f32 = 0.0
+    /// Bytes sent and received so far, with the 28 bytes that the network adds to each datagram.
+    pub bytes_out: u64 = 0
+    pub bytes_in: u64 = 0
+}
+
+/// One end of a connection. Call `tick` once a step.
+pub struct Channel {
+    priv out_key: u64
+    priv in_key: u64
+    priv now: u64 = 1
+    priv seq: u64 = 0
+    priv newest: u64 = 0
+    /// Bit `i` says that packet `newest - i` arrived.
+    priv got: u64 = 0
+    priv sent: Vec<Sent> = []
+    priv newest_acked: u64 = 0
+    priv judged: u64 = 0
+    priv heard_at: u64 = 1
+    priv sent_at: u64 = 0
+    /// In steps.
+    priv rtt: f32 = 0.0
+    priv rtt_var: f32 = 0.0
+    priv rtt_least: f32 = 100000.0
+    priv loss: f32 = 0.0
+    priv waiting: Vec<Fragment> = []
+    priv next_id: u64 = 0
+    priv pieces: Vec<Option<(bool, Vec<u8>)>> = []
+    priv next_in: u64 = 0
+    priv partial: Vec<u8> = []
+    priv casual: Vec<Vec<u8>> = []
+    /// Bytes a second, and the bytes that may leave now.
+    priv rate: f32
+    priv most_rate: f32
+    priv have: f32 = 2400.0
+    priv bytes_out: u64 = 0
+    priv bytes_in: u64 = 0
+    /// The other side broke the rules, or does not listen.
+    priv broken: bool = false
+    /// Whole messages that arrived, in order.
+    pub arrived: Vec<Vec<u8>> = []
+    /// Packets that are now known to have arrived.
+    pub acked: Vec<u64> = []
+}
+
+/// A channel. Both sides know the two keys, and nobody else does. `rate` is the most bytes a second.
+pub fn Channel.new(out_key: u64, in_key: u64, rate: f32) -> Channel {
+    let c = Channel { out_key, in_key, rate, most_rate: rate }
+    for _ in 0..WINDOW {
+        c.sent.push(Sent {})
+        c.pieces.push(.None)
+    }
+    c
+}
+
+/// Lets one step of 1/60 s pass.
+pub fn Channel.tick(mut c: Channel) {
+    c.now += 1
+    c.have = std.num.min(c.have + c.rate / 60.0, 2400.0)
+    if c.now % 60 != 0 { return }
+    // Packets that wait in a queue on the way take longer. Then this side sends less.
+    let crowded = c.rtt > c.rtt_least * 1.5 + 4.0
+    c.rate = if crowded { std.num.max(c.rate * 0.7, c.most_rate * 0.2) } else { std.num.min(c.rate + c.most_rate * 0.1, c.most_rate) }
+}
+
+/// Steps since the last packet arrived.
+pub fn Channel.silence(c: Channel) -> u64 { c.now - c.heard_at }
+
+/// Delay, loss and bytes so far.
+pub fn Channel.health(c: Channel) -> Health {
+    Health { round_trip: c.rtt / 60.0, jitter: c.rtt_var / 60.0, loss: c.loss, bytes_out: c.bytes_out, bytes_in: c.bytes_in }
+}
+
+/// Queues a message that arrives once and in order. False when it is too long.
+pub fn Channel.say(mut c: Channel, message: [u8]) -> bool {
+    if message.len() > MOST_BYTES { return false }
+    let at: u64 = 0
+    while true {
+        let end = std.num.min(at + FRAGMENT, message.len())
+        c.waiting.push(Fragment { id: c.next_id, last: end == message.len(), data: message[at..end].to_vec(), at: 0, acked: false })
+        c.next_id += 1
+        at = end
+        if at == message.len() { break }
+    }
+    if c.waiting.len() > MOST_WAITING { c.broken = true }
+    true
+}
+
+/// Queues a message for the next packet. It may get lost. False when it is too long.
+pub fn Channel.mention(mut c: Channel, message: [u8]) -> bool {
+    if message.len() > FRAGMENT { return false }
+    if c.casual.len() < MOST_CASUAL { c.casual.push(message.to_vec()) }
+    true
+}
+
+/// Whether messages wait for their first or their next try.
+pub fn Channel.has_news(c: Channel) -> bool { !c.waiting.is_empty() || !c.casual.is_empty() }
+
+/// A packet that is being written.
+pub struct Parcel {
+    pub out: BitWriter
+    priv seq: u64
+    /// How many bits it may have.
+    priv most: u64
+}
+
+/// The bits that are left in the packet.
+pub fn Parcel.room(p: Parcel) -> u64 { p.most - std.num.min(p.out.len_bits(), p.most) }
+
+/// Starts a packet, or answers `.None` when the budget is spent. It puts messages in first, and keeps
+/// half of the packet free for `state`.
+pub fn Channel.begin(mut c: Channel, state: bool) -> Option<Parcel> {
+    let most = std.num.min(c.have, (MOST_DATAGRAM - OVERHEAD).to_f32()).to_u64()
+    if most < 100 { return .None }
+    c.seq += 1
+    let out = BitWriter.new()
+    out.bits(0, 32)
+    out.bits((c.seq & 0xffff).to_u32(), 16)
+    out.bits((c.newest & 0xffff).to_u32(), 16)
+    out.bits(((c.got >> 1) & 0xffff_ffff).to_u32(), 32)
+
+    let room = if state { most / 2 } else { most - 8 }
+    let used: u64 = 16
+    let sent: Vec<u64> = []
+    let patience = (c.rtt + 3.0 * c.rtt_var).to_u64() + 2
+    let limit = std.num.min(c.waiting.len(), WINDOW)
+    for i in 0..limit {
+        if c.waiting[i].acked || (c.waiting[i].at > 0 && c.now - c.waiting[i].at < patience) { continue }
+        let size = c.waiting[i].data.len() + 4
+        if used + size > room { break }
+        used += size
+        c.waiting[i].at = c.now
+        out.bool(true)
+        out.bits((c.waiting[i].id & 0xffff).to_u32(), 16)
+        out.bool(c.waiting[i].last)
+        out.bits(c.waiting[i].data.len().to_u32(), 9)
+        out.bytes(c.waiting[i].data)
+        sent.push(c.waiting[i].id)
+    }
+    out.bool(false)
+    for m in std.mem.take(mut c.casual) {
+        if used + m.len() + 4 > room { continue }
+        used += m.len() + 4
+        out.bool(true)
+        out.bits(m.len().to_u32(), 9)
+        out.bytes(m)
+    }
+    out.bool(false)
+    c.sent[c.seq % WINDOW] = Sent { seq: c.seq, at: c.now, fragments: move sent }
+    .Some(Parcel { out: move out, seq: c.seq, most: most * 8 })
+}
+
+/// Seals the packet. The bytes are ready to send.
+pub fn Channel.finish(mut c: Channel, move p: Parcel) -> Vec<u8> {
+    let Parcel { out, .. } = move p
+    let bytes = out.finish()
+    let tag = seal(c.out_key, bytes[4..])
+    bytes.put_u32_le(0, tag)
+    let cost = bytes.len() + OVERHEAD
+    c.have -= cost.to_f32()
+    c.bytes_out += cost
+    c.sent_at = c.now
+    bytes
+}
+
+/// A keyed checksum. Damage and packets from a stranger do not pass it.
+priv fn seal(key: u64, bytes: [u8]) -> u32 { (std.crypto.siphash24(key, 0x626c_6f6f_6473_6163, bytes) & 0xffff_ffff).to_u32() }
+
+/// Whether `bytes` come from the other end of this channel.
+pub fn Channel.owns(c: Channel, bytes: [u8]) -> bool {
+    bytes.len() >= LEAST_PACKET && bytes.len() <= MOST_DATAGRAM && std.bytes.load_u32_le(bytes, 0) == seal(c.in_key, bytes[4..])
+}
+
+/// The full number whose low 16 bits are `low`, nearest to `near`.
+priv fn whole_number(low: u32, near: u64) -> u64 {
+    let base = near + 0x10000
+    let diff = ((low.to_u64() + 0x20000 - (base & 0xffff)) & 0xffff)
+    let n = if diff < 0x8000 { base + diff } else { base + diff - 0x10000 }
+    if n >= 0x10000 { n - 0x10000 } else { 0 }
+}
+
+/// Takes a packet that arrived. The answer reads the state that came with it. `.None` when the packet is
+/// not from the other end, came before, or makes no sense. Then nothing changed.
+pub fn Channel.open(mut c: Channel, move bytes: Vec<u8>) -> Option<BitReader> {
+    if !c.owns(bytes) { return .None }
+    let size = bytes.len()
+    let r = BitReader.new(move bytes)
+    let read: Result<Opened, BadPacket> = try read_packet(mut r, c.newest, c.seq, c.next_in)
+    let .Ok(o) = move read else {
+        c.broken = true
+        return .None
+    }
+    // The same packet twice, or one that is too old to tell.
+    if o.seq == 0 || o.seq + 64 <= c.newest { return .None }
+    if o.seq <= c.newest && (c.got >> (c.newest - o.seq)) & 1 == 1 { return .None }
+    if o.seq > c.newest {
+        let by = o.seq - c.newest
+        c.got = if by >= 64 { 1 } else { (c.got << by) | 1 }
+        c.newest = o.seq
+    } else { c.got = c.got | (1u64 << (c.newest - o.seq)) }
+    c.heard_at = c.now
+    c.bytes_in += size + OVERHEAD
+    note_acks(mut c, o.ack, o.bits)
+    let Opened { fragments, casual, .. } = move o
+    for f in move fragments {
+        let (id, last, data) = move f
+        if id >= c.next_in && id < c.next_in + WINDOW && c.pieces[id % WINDOW].is_none() { c.pieces[id % WINDOW] = .Some((last, move data)) }
+    }
+    while true {
+        let next = std.mem.replace(mut c.pieces[c.next_in % WINDOW], .None)
+        if move next is .Some(piece) {
+            let (last, data) = move piece
+            c.next_in += 1
+            c.partial.append_move(move data)
+            if c.partial.len() > MOST_BYTES {
+                c.broken = true
+                c.partial.clear()
+            }
+            if last { c.arrived.push(std.mem.replace(mut c.partial, [])) }
+        } else { break }
+    }
+    c.arrived.append_move(move casual)
+    .Some(move r)
+}
+
+priv struct Opened {
+    priv seq: u64
+    priv ack: u64
+    priv bits: u32
+    priv fragments: Vec<(u64, bool, Vec<u8>)>
+    priv casual: Vec<Vec<u8>>
+}
+
+priv fn read_packet(mut r: BitReader, newest: u64, sent: u64, next_in: u64) -> Opened fails { BadPacket } {
+    let _ = r.bits(32)?
+    let seq = whole_number(r.bits(16)?, newest)
+    let ack = whole_number(r.bits(16)?, sent)
+    if ack > sent { fail bad(.Unknown) }
+    let bits = r.bits(32)?
+    let fragments: Vec<(u64, bool, Vec<u8>)> = []
+    while r.bool()? {
+        let id = whole_number(r.bits(16)?, next_in)
+        let last = r.bool()?
+        let n = r.bits(9)?.to_u64()
+        if n > FRAGMENT { fail bad(.TooMany) }
+        fragments.push((id, last, r.bytes(n)?))
+    }
+    let casual: Vec<Vec<u8>> = []
+    while r.bool()? {
+        let n = r.bits(9)?.to_u64()
+        if n > FRAGMENT || casual.len() >= MOST_CASUAL { fail bad(.TooMany) }
+        casual.push(r.bytes(n)?)
+    }
+    Opened { seq, ack, bits, fragments: move fragments, casual: move casual }
+}
+
+priv fn note_acks(mut c: Channel, ack: u64, bits: u32) {
+    if ack == 0 { return }
+    c.newest_acked = std.num.max(c.newest_acked, ack)
+    for i in 0..33 {
+        if i > 0 && (bits >> (i - 1).to_u32()) & 1 == 0 { continue }
+        if ack <= i { break }
+        let seq = ack - i
+        let at = seq % WINDOW
+        if c.sent[at].seq != seq || c.sent[at].acked { continue }
+        c.sent[at].acked = true
+        c.acked.push(seq)
+        let took = (c.now - c.sent[at].at).to_f32()
+        if c.rtt == 0.0 {
+            c.rtt = std.num.max(took, 1.0)
+            c.rtt_var = took * 0.25
+        } else {
+            c.rtt_var += ((took - c.rtt).abs() - c.rtt_var) * 0.125
+            c.rtt += (took - c.rtt) * 0.125
+        }
+        c.rtt_least = std.num.min(c.rtt_least, c.rtt)
+        let ids = std.mem.replace(mut c.sent[at].fragments, [])
+        if ids.is_empty() || c.waiting.is_empty() { continue }
+        let first = c.waiting[0].id
+        for id in ids { if id >= first && id - first < c.waiting.len() { c.waiting[id - first].acked = true } }
+    }
+    while !c.waiting.is_empty() && c.waiting[0].acked { let _ = try c.waiting.remove(0) }
+    // A packet that 32 newer ones overtook is lost.
+    while c.judged + 33 < c.newest_acked {
+        c.judged += 1
+        let at = c.judged % WINDOW
+        if c.sent[at].seq != c.judged { continue }
+        c.loss += ((if c.sent[at].acked { 0.0 } else { 1.0 }) - c.loss) / 64.0
+    }
+}

@@ -1,0 +1,262 @@
+/// How two machines start to talk.
+///
+/// The caller sends a hello. The other side keeps nothing. It answers with a token that is made from the
+/// caller's address and a secret, and only a caller who really is at that address can send the token
+/// back. The hello is long and the answer is short, so a false address cannot be used to flood anyone.
+/// The token is also the key of the connection.
+///
+/// This stops guessing and flooding from afar. It does not hide anything: someone who can read the
+/// traffic between two players can read the token too.
+namespace net
+
+/// Marks the packets of the handshake.
+const MAGIC: u32 = 0x6b63_6173
+const HELLO: u32 = 1
+const TOKEN: u32 = 2
+const ANSWER: u32 = 3
+const REFUSE: u32 = 4
+/// The length of a hello and of an answer. No reply is longer.
+const HELLO_BYTES: u64 = 600
+/// A token is good for one to two of these many steps, which is 10 to 20 seconds.
+const TOKEN_STEPS: u64 = 600
+/// The longest name of a player, in bytes.
+pub const MOST_NAME: u64 = 32
+
+/// Why a connection was refused or ended.
+@derive(Eq, Show)
+pub enum Refusal {
+    /// Every place in the match is taken.
+    Full
+    /// The match does not take new players now.
+    Closed
+    /// The other side runs another version of the game. `what` says what differs.
+    OtherBuild { what: str }
+    /// Nobody answered.
+    Silence
+    /// The other side sent this player away.
+    SentAway
+    /// The other side sent something that this game cannot read.
+    Garbled
+}
+
+/// The refusal as a sentence for the player.
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Full => "The match is full."
+        .Closed => "The match does not take new players now."
+        .OtherBuild { what } => "The two games are not the same version. $what Give every player the same build."
+        .Silence => "Nobody answers. Check the address, and check that the server runs."
+        .SentAway => "The server ended the connection."
+        .Garbled => "The other side sent something this game cannot read."
+    }
+}
+
+/// Every shared type with a number that stands for its shape.
+priv struct Census {
+    priv hash: u64
+    priv parts: Vec<(str, u32, str)>
+}
+
+priv fn census(l: Layouts) -> Census {
+    let parts: Vec<(str, u32, str)> = [("input", short_hash(l.input.text), l.input.text.clone())]
+    for p in l.parts { parts.push((p.name.clone(), short_hash(p.layout.text), p.layout.text.clone())) }
+    for (name, text) in l.events { parts.push((name.clone(), short_hash(text), text.clone())) }
+    Census { hash: l.hash(), parts: move parts }
+}
+
+priv fn short_hash(text: str) -> u32 { (hash_text(3, text) >> 32).to_u32() }
+
+/// The side that waits for callers. It remembers nobody, so callers cost it nothing.
+pub struct Door {
+    priv secret: u64
+    priv now: u64 = 0
+    priv census: Census
+}
+
+/// A caller who proved where they are.
+pub struct Caller {
+    pub addr: Addr
+    pub name: str
+    /// Not 0 when the caller was here before.
+    pub pass: u64
+    priv token: u64
+    priv nonce: u64
+}
+
+priv fn new_door(secret: u64, l: Layouts) -> Door { Door { secret, census: census(l) } }
+
+priv fn token_for(d: Door, addr: Addr, nonce: u64, age: u64) -> u64 {
+    let w = BitWriter.new()
+    w.u64(addr.hi)
+    w.u64(addr.lo)
+    w.bits(addr.port, 32)
+    w.u64(nonce)
+    w.u64(d.now / TOKEN_STEPS + 1 - age)
+    std.crypto.siphash24(d.secret, 0x746f_6b65_6e, w.finish())
+}
+
+/// The two keys of a connection: from the caller, and to the caller.
+priv fn keys_of(token: u64, nonce: u64) -> (u64, u64) { (mix(mix(token, nonce), 1), mix(mix(token, nonce), 2)) }
+
+priv fn start_packet(kind: u32, nonce: u64) -> BitWriter {
+    let w = BitWriter.new()
+    w.bits(MAGIC, 32)
+    w.bits(kind, 8)
+    w.u64(nonce)
+    w
+}
+
+/// What the door makes of a datagram.
+priv enum AtDoor {
+    Nothing
+    Reply(Vec<u8>)
+    Enter(Caller)
+}
+
+priv fn knock(d: Door, addr: Addr, bytes: [u8]) -> AtDoor {
+    let read: Result<AtDoor, BadPacket> = try read_knock(d, addr, bytes)
+    read.unwrap_or(AtDoor.Nothing)
+}
+
+priv fn read_knock(d: Door, addr: Addr, bytes: [u8]) -> AtDoor fails { BadPacket } {
+    if bytes.len() != HELLO_BYTES { return AtDoor.Nothing }
+    let r = BitReader.new(bytes.to_vec())
+    if r.bits(32)? != MAGIC { return AtDoor.Nothing }
+    let kind = r.bits(8)?
+    let nonce = r.u64()?
+    let hash = r.u64()?
+    if hash != d.census.hash { return AtDoor.Reply(refuse_packet(nonce, 2, d.census)) }
+    if kind == HELLO {
+        let w = start_packet(TOKEN, nonce)
+        w.u64(token_for(d, addr, nonce, 0))
+        return AtDoor.Reply(w.finish())
+    }
+    if kind != ANSWER { return AtDoor.Nothing }
+    let token = r.u64()?
+    if token != token_for(d, addr, nonce, 0) && token != token_for(d, addr, nonce, 1) { return AtDoor.Nothing }
+    let pass = r.u64()?
+    let n = r.count(MOST_NAME)?
+    let raw = r.bytes(n)?
+    AtDoor.Enter(Caller { addr, name: std.text.from_utf8_lossy(raw), pass, token, nonce })
+}
+
+/// Says no. With `why` 2 it lists the shared types of this side, as far as they fit.
+priv fn refuse_packet(nonce: u64, why: u32, c: Census) -> Vec<u8> {
+    let w = start_packet(REFUSE, nonce)
+    w.bits(why, 8)
+    if why != 2 { return w.finish() }
+    for (name, hash, _) in c.parts {
+        let n = std.num.min(name.len(), 40)
+        if w.len_bits() / 8 + n + 8 > HELLO_BYTES - 8 { break }
+        w.bool(true)
+        w.small(n)
+        w.bytes(std.bytes.of_str(name)[0..n])
+        w.bits(hash, 32)
+    }
+    w.bool(false)
+    w.finish()
+}
+
+/// How far a call has come.
+@derive(Copy, Eq, Show)
+priv enum CallStage { Hello, Answer, Open, Over }
+
+/// The side that calls.
+pub struct Call {
+    priv to: Addr
+    priv nonce: u64
+    priv name: str
+    priv pass: u64
+    priv census: Census
+    priv now: u64 = 0
+    priv sent_at: u64 = 0
+    priv stage: CallStage = CallStage.Hello
+    priv token: u64 = 0
+    /// Steps from the last hello to its answer.
+    priv trip: u64 = 0
+    priv refusal: Option<Refusal> = .None
+}
+
+priv fn new_call(to: Addr, nonce: u64, name: str, pass: u64, l: Layouts) -> Call {
+    Call { to, nonce, name: name.clone(), pass, census: census(l) }
+}
+
+/// How often a caller tries, in steps, and how long.
+const CALL_EVERY: u64 = 12
+const CALL_LONGEST: u64 = 600
+
+/// Lets one step pass. The answer is a packet to send now.
+priv fn call_tick(mut c: Call) -> Option<Vec<u8>> {
+    c.now += 1
+    if c.stage == CallStage.Open || c.stage == CallStage.Over { return .None }
+    if c.now > CALL_LONGEST {
+        c.stage = .Over
+        c.refusal = .Some(Refusal.Silence)
+        return .None
+    }
+    if c.sent_at > 0 && c.now - c.sent_at < CALL_EVERY { return .None }
+    c.sent_at = c.now
+    let w = start_packet(if c.stage == CallStage.Hello { HELLO } else { ANSWER }, c.nonce)
+    w.u64(c.census.hash)
+    if c.stage == CallStage.Answer {
+        w.u64(c.token)
+        w.u64(c.pass)
+        let n = c.name.floor_char_boundary(std.num.min(c.name.len(), MOST_NAME))
+        w.small(n)
+        w.bytes(std.bytes.of_str(c.name)[0..n])
+    }
+    let out = w.finish()
+    while out.len() < HELLO_BYTES { out.push(0) }
+    .Some(move out)
+}
+
+/// Takes a reply of the door. True when the call goes on and the next packet should leave at once.
+priv fn call_hear(mut c: Call, bytes: [u8]) {
+    let read: Result<(), BadPacket> = try read_reply(mut c, bytes)
+    let _ = read
+}
+
+priv fn read_reply(mut c: Call, bytes: [u8]) fails { BadPacket } {
+    if c.stage == CallStage.Open || c.stage == CallStage.Over || bytes.len() > HELLO_BYTES { return }
+    let r = BitReader.new(bytes.to_vec())
+    if r.bits(32)? != MAGIC { return }
+    let kind = r.bits(8)?
+    // Only the machine that got the hello knows this number.
+    if r.u64()? != c.nonce { return }
+    if kind == TOKEN && c.stage == CallStage.Hello {
+        c.token = r.u64()?
+        c.stage = .Answer
+        c.trip = c.now - c.sent_at
+        c.sent_at = 0
+    }
+    if kind != REFUSE { return }
+    let why = r.bits(8)?
+    let refusal = if why == 0 { Refusal.Full } else if why == 1 { Refusal.Closed } else if why == 2 { Refusal.OtherBuild { what: compare(mut r, c.census)? } } else { Refusal.SentAway }
+    c.refusal = .Some(move refusal)
+    c.stage = .Over
+}
+
+/// Says what differs between the types that `r` lists and the ones this side has.
+priv fn compare(mut r: BitReader, own: Census) -> str fails { BadPacket } {
+    let theirs: Vec<(str, u32)> = []
+    while r.bool()? {
+        let n = r.count(40)?
+        let raw = r.bytes(n)?
+        theirs.push((std.text.from_utf8_lossy(raw), r.bits(32)?))
+    }
+    for (name, hash, text) in own.parts {
+        let found = false
+        for (other, h) in theirs {
+            if other != name { continue }
+            found = true
+            if h != hash { return "`$name` is not the same there. Here it is `$text`." }
+        }
+        if !found { return "The other game does not share `$name`." }
+    }
+    for (other, _) in theirs {
+        let known = false
+        for (name, _, _) in own.parts { if other == name { known = true } }
+        if !known { return "The other game also shares `$other`." }
+    }
+    "Their shared types come in another order."
+}

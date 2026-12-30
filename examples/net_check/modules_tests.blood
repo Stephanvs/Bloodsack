@@ -1,0 +1,93 @@
+/// A session with two modules that do not know each other, nor the network. `harm` kills through
+/// `cx.kills` and sends `Died`. The game hears it, and `moving` moves what is left.
+namespace net_check
+
+/// What a player does: one more hit for every rock.
+@derive(Copy, sack.Dump, net.Shared)
+pub struct Strike { pub hit: bool = false }
+
+@derive(Copy, Eq, sack.Dump, net.Shared)
+pub enum Phase { Waiting, Shower, Over }
+
+/// How many rocks died, as the steps heard it.
+@derive(Copy, Eq, sack.Dump, net.Shared)
+pub struct Rubble { pub rocks: u32 = 0 }
+
+/// How many died, as the picture heard it.
+@derive(sack.Dump)
+pub struct Seen { pub rocks: u32 = 0, pub over: u32 = 0 }
+
+@derive(sack.Entity)
+pub struct Rock {
+    pub position: moving.Position = moving.Position {}
+    pub velocity: moving.Velocity
+    pub health: harm.Health
+    pub damage: harm.Damage = harm.Damage {}
+}
+
+const ROCKS: u32 = 12
+
+@derive(sack.World, net.Online)
+pub struct Shower {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub players: net.Players<Strike> = net.Players.new(Strike {})
+    pub owner: sack.Store<net.Owner> = sack.Store.new()
+    pub moving: moving.Part = moving.Part {}
+    pub harm: harm.Part = harm.Part {}
+    pub new_rocks: sack.Spawns<Rock> = sack.Spawns.new()
+    pub phase: sack.State<Phase> = sack.State.new(.Waiting)
+    pub rubble: Rubble = Rubble {}
+    @net.Online(local: true) pub seen: Seen = Seen {}
+}
+
+impl sack.Game for Shower {
+    fn start(mut cx: sack.Ctx) -> Shower { Shower {} }
+
+    fn fixed_update(mut w: Shower, mut cx: sack.Ctx) {
+        // `harm` sent it in the step before.
+        w.rubble.rocks += w.harm.died.read().len().to_u32()
+        if w.phase.now() == Phase.Waiting && w.players.len() > 0 { w.phase.set(.Shower) }
+        if cx.run.on_enter(w.phase, .Shower) {
+            for i in 0..ROCKS { w.new_rocks.add(Rock { velocity: moving.Velocity { x: 1.0 }, health: harm.Health { left: 20 + 10 * i.to_u64() } }) }
+        }
+        let hits: u64 = 0
+        for p in w.players.all() { if w.players.input(p).hit { hits += 1 } }
+        sack.each(mut w.harm.damage) { _, mut d => d.amount = hits }
+        moving.System_for_drift(mut w.moving, mut cx)
+        harm.System_for_apply(mut w.harm, mut cx)
+        if w.rubble.rocks == ROCKS { w.phase.set(.Over) }
+    }
+
+    fn update(mut w: Shower, mut cx: sack.Ctx) {
+        w.seen.rocks += w.harm.died.read().len().to_u32()
+        if cx.run.on_enter(w.phase, .Over) { w.seen.over += 1 }
+    }
+}
+
+fn strike(i: u64, step: u64) -> Strike { Strike { hit: (step / 5 + i * 3) % 4 == 0 } }
+
+test "an event of a module reaches the game on a server" {
+    let t = net.rehearse<Shower>(clients: 2, weather: net.Weather.rough(), seed: 5)
+    for _ in 0..900 {
+        for i in 0..2 { t.clients[i].world.game.players.mine = strike(i, t.clients[i].world.steps() + 1) }
+        t.step(1)
+    }
+    let w = t.server.world.game
+    assert w.rubble.rocks == ROCKS && w.harm.health.is_empty() && w.moving.position.is_empty() && w.phase.now() == Phase.Over
+    for c in t.clients { assert c.world.game.rubble == w.rubble && c.world.game.phase.now() == Phase.Over && c.world.game.seen.over == 1 }
+}
+
+test "an event of a module reaches the game and the picture among peers" {
+    let t = net.rehearse_peers<Shower>(clients: 3, weather: net.Weather.rough(), seed: 5)
+    for _ in 0..900 {
+        for i in 0..3 { t.peers[i].world.game.players.mine = strike(i, t.peers[i].world.steps() + 3) }
+        t.step(1)
+    }
+    for p in t.peers {
+        let w = p.world.game
+        assert p.world.count.rollbacks > 50 && p.world.desync.is_none()
+        assert w.rubble.rocks == ROCKS && w.harm.health.is_empty() && w.phase.now() == Phase.Over
+        // The hits of the others often come late, so most rocks die in a step that runs again.
+        assert w.seen.rocks == ROCKS && w.seen.over == 1
+    }
+}

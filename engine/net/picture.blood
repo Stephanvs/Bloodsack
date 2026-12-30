@@ -1,0 +1,248 @@
+/// The picture on a player's screen, and what it is told.
+///
+/// The machine of a player has two worlds. The steps run in one, some of them again and again. `update`,
+/// `late_update` and `draw` get the other, a copy that is made after the steps of each frame. The copy
+/// keeps its own events and states, so a hook sees each event once and enters each state once, however
+/// often the step behind it ran.
+namespace net
+
+/// What the picture was told. A step that runs again sends its events again, and this knows them.
+pub struct Told {
+    /// By step, modulo the length.
+    priv steps: Vec<ToldStep> = []
+    /// Frames since `draw` ran.
+    priv unseen: u64 = 0
+}
+
+priv struct ToldStep {
+    priv step: u64 = 0
+    priv notes: Vec<ToldNote> = []
+}
+
+/// One event that the picture was told.
+@derive(Copy)
+priv struct ToldNote {
+    priv key: u64
+    /// The steps that now count sent it too. When they did not, the picture was told of a wrong guess.
+    priv matched: bool
+    /// The server sent it too.
+    priv sure: bool
+    /// An event up to this step can still be the same one, although the note is matched. A correction can
+    /// move an event over the step from which the steps ran again.
+    priv edge: u64 = 0
+}
+
+const TOLD_STEPS: u64 = 128
+/// A wrong guess stands for the next event like it, for up to this many steps. So a thing that seems to
+/// die, lives after all, and then dies, is heard once.
+const NEAR: u64 = 30
+/// After this many frames without a picture nobody looks, and events do not wait for it any more.
+const UNSEEN: u64 = 60
+
+/// The steps after `to` will run again.
+priv fn rewind_told(mut t: Told, to: u64) {
+    for i in 0..t.steps.len() {
+        let step = t.steps[i].step
+        if step + 2 < to { continue }
+        for k in 0..t.steps[i].notes.len() { if step > to { t.steps[i].notes[k].matched = false } else { t.steps[i].notes[k].edge = to + 2 } }
+    }
+}
+
+/// Whether the picture was told of the event `key` near `step`. Then it is matched, and no other event
+/// can match it. With `sure` the server sent the event.
+priv fn knows(mut t: Told, step: u64, key: u64, sure: bool) -> bool {
+    let best: u64 = NEAR + 1
+    let slot: u64 = 0
+    let at: u64 = 0
+    for i in 0..t.steps.len() {
+        let s = t.steps[i].step
+        let far = if s > step { s - step } else { step - s }
+        if far >= best { continue }
+        for k in 0..t.steps[i].notes.len() {
+            let n = t.steps[i].notes[k]
+            let free = if sure { !n.sure } else { !n.matched || step <= n.edge }
+            if n.key != key || !free { continue }
+            best = far
+            slot = i
+            at = k
+            break
+        }
+    }
+    if best > NEAR { return false }
+    let note = t.steps[slot].notes[at]
+    if sure {
+        t.steps[slot].notes[at].sure = true
+        return true
+    }
+    // From now on it is a note about this step. Otherwise the next replay would not find it.
+    let _ = try t.steps[slot].notes.swap_remove(at)
+    add_note(mut t, step, ToldNote { matched: true, edge: 0, ..note })
+    true
+}
+
+/// Notes that the picture was told of the event `key` at `step`.
+priv fn note_told(mut t: Told, step: u64, key: u64, sure: bool) { add_note(mut t, step, ToldNote { key, matched: true, sure }) }
+
+priv fn add_note(mut t: Told, step: u64, note: ToldNote) {
+    while t.steps.len() < TOLD_STEPS { t.steps.push(ToldStep {}) }
+    let i = step % TOLD_STEPS
+    if t.steps[i].step != step {
+        if t.steps[i].step > step { return }
+        t.steps[i].step = step
+        t.steps[i].notes.clear()
+    }
+    t.steps[i].notes.push(note)
+}
+
+/// What tells an event from others: its type and everything in it but numbers with a fraction. A
+/// correction moves a place a little, and the event stays the same event.
+priv fn key_of<T: sack.Dump>(which: u64, event: T) -> u64 {
+    let text = sack.to_json(event)
+    let bytes: [u8] = text
+    let h = mix(17, which)
+    let i: u64 = 0
+    let quoted = false
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == '"' && (i == 0 || bytes[i - 1] != '\\') { quoted = !quoted }
+        let digit = (c >= '0' && c <= '9') || c == '-'
+        if quoted || !digit {
+            h = mix(h, c.to_u64())
+            i += 1
+            continue
+        }
+        let end = i
+        let fraction = false
+        while end < bytes.len() && bytes[end] != ',' && bytes[end] != '}' && bytes[end] != ']' {
+            if bytes[end] == '.' || bytes[end] == 'e' { fraction = true }
+            end += 1
+        }
+        if !fraction { for k in i..end { h = mix(h, bytes[k].to_u64()) } }
+        i = end
+    }
+    h
+}
+
+/// Called by derived code: tells the picture the events that the last step sent, once each.
+pub fn tell_events<T: sack.Dump + std.Clone + Storable>(q: sack.Events<T>, mut picture: sack.Events<T>, which: u64, mut told: Told, step: u64) {
+    // In the world of the steps the picture hooks have passed over all earlier events.
+    let last = q.clone()
+    last.begin(.Draw)
+    for event in last.read() {
+        let key = key_of(which, event)
+        if knows(mut told, step, key, false) { continue }
+        note_told(mut told, step, key, false)
+        picture.send(keep_field<T>(event))
+    }
+}
+
+/// Called by derived code: the next picture goes on with the events that this one had.
+pub fn show_events<T: Storable>(mut next: sack.Events<T>, mut old: sack.Events<T>) {
+    std.mem.swap(mut next, mut old)
+    // `fixed_update` never runs in the picture, and nothing waits for it there.
+    next.begin(.FixedUpdate)
+}
+
+/// The state that begins with the next hook.
+priv fn coming_state<S: std.Copy>(s: sack.State<S>) -> S {
+    let peek = s.clone()
+    peek.begin(.Draw)
+    peek.now()
+}
+
+/// Called by derived code: the next picture knows what each of its hooks saw last, and enters the state
+/// that the steps are in.
+pub fn show_state<S: std.Copy + Eq + Storable>(mut next: sack.State<S>, mut old: sack.State<S>) {
+    let to = coming_state(next)
+    std.mem.swap(mut next, mut old)
+    if coming_state(next) != to { next.set(to) }
+}
+
+/// Called by derived code.
+pub fn lower_state<S: Shared + std.Copy>(s: sack.State<S>, at: u64, part: u64, mut out: Words) {
+    if at != part { return }
+    Shared.lower(s.now(), mut out)
+    Shared.lower(coming_state(s), mut out)
+}
+/// Called by derived code.
+pub fn fill_state<S: Shared + std.Copy>(s: sack.State<S>, part: u64, mut f: Frame) {
+    f.seek(part, 0)
+    Shared.lower(s.now(), mut f.coarse)
+    Shared.lower(coming_state(s), mut f.coarse)
+}
+/// Called by derived code: puts a state where the server has it after a step, so that `fixed_update`
+/// enters and leaves it in the same steps as on the server.
+pub fn raise_state<S: Shared + std.Copy + Eq + Storable>(mut s: sack.State<S>, at: u64, part: u64, mut from: Words) {
+    if at != part { return }
+    let now: S = Shared.raise(mut from)
+    let next: S = Shared.raise(mut from)
+    if s.now() == now && coming_state(s) == next { return }
+    s.set(now)
+    s.begin(.FixedUpdate)
+    if next != now { s.set(next) }
+}
+
+/// One event of the server on its way to the clients.
+pub struct Post {
+    priv which: u64
+    priv step: u64
+    priv bytes: Vec<u8>
+}
+
+/// The shared events of one step.
+pub struct Posts { priv out: Vec<Post> = [], priv step: u64 = 0 }
+
+/// Called by derived code: collects the shared events that the last step sent.
+pub fn post_events<T: Message + std.Clone + Storable>(q: sack.Events<T>, which: u64, mut posts: Posts) {
+    let last = q.clone()
+    last.begin(.Draw)
+    for event in last.read() {
+        let w = BitWriter.new()
+        Message.pack(event, mut w)
+        posts.out.push(Post { which, step: posts.step, bytes: w.finish() })
+    }
+}
+
+/// Called by derived code: tells the picture an event of the server, unless this machine foresaw it.
+pub fn deliver_event<T: Message + sack.Dump + Storable>(mut picture: sack.Events<T>, which: u64, p: Post, mut told: Told) {
+    if which != p.which { return }
+    let read: Result<T, BadPacket> = try read_event(p.bytes)
+    if move read is .Ok(event) {
+        let key = key_of(which, event)
+        if knows(mut told, p.step, key, true) { return }
+        note_told(mut told, p.step, key, true)
+        picture.send(move event)
+    }
+}
+
+priv fn read_event<T: Message>(bytes: [u8]) -> T from {} fails { BadPacket } {
+    let r = BitReader.new(bytes.to_vec())
+    Message.unpack(mut r)?
+}
+
+/// Runs a step in `sim`. When the step runs for the first time, it has what belongs to this machine. The
+/// picture is told the events that are new.
+priv fn play_told<G: sack.Game + sack.World + Online>(mut sim: G, mut picture: G, mut told: Told, mut cx: sack.Ctx, seed: u64, tick: u64, x: Exchange) {
+    forget_seen(mut sim)
+    if !x.replay { Online.carry(mut sim, mut picture) }
+    run_step(mut sim, mut cx, seed, tick, x)
+    if !x.replay { Online.carry(mut sim, mut picture) }
+    Online.tell(sim, mut picture, mut told, tick)
+}
+
+/// Makes the next picture from the world of the steps.
+priv fn next_picture<G: sack.World + Online + std.Clone + Storable>(mut picture: G, sim: G, mut told: Told) {
+    let next = sim.clone()
+    Online.show(mut next, mut picture)
+    picture = move next
+    told.unseen += 1
+    if told.unseen > UNSEEN { forget_seen(mut picture) }
+}
+
+/// A picture hook is about to run.
+priv fn begin_picture<G: sack.World>(mut picture: G, mut told: Told, stage: sack.Stage) {
+    // The steps have a world of their own, so the engine's `fixed_update` begins nothing here.
+    if stage == sack.Stage.FixedUpdate { return }
+    if stage == sack.Stage.Draw { told.unseen = 0 }
+    sack.World.begin(mut picture, stage)
+}

@@ -1,0 +1,350 @@
+/// Fireflies in a dark garden. Each player steers one. Pollen drifts by and feeds its glow. A flash
+/// dazzles the others in front of it, and takes some of their glow. The first flash begins the night, and
+/// the brightest firefly wins it.
+///
+/// This file is the whole game. It runs alone, on a server with clients, and among equal peers.
+/// `fixed_update` is the game. `update` and `draw` are the picture on one player's screen: they play the
+/// sounds of the events that the game sent.
+namespace net_check
+
+/// What a player does in one step.
+@derive(Copy, Eq, sack.Dump, net.Shared)
+pub struct Steer {
+    @net.Shared(within: "0.01", range: "-1..1") pub fly: math.Vec2 = math.Vec2.ZERO
+    pub flash: bool = false
+}
+
+/// A firefly.
+@derive(Copy, sack.Component, net.Shared)
+pub struct Fly {
+    @net.Shared(within: "0.005", range: "-24..24") pub pos: math.Vec2 = math.Vec2.ZERO
+    @net.Shared(within: "0.02", range: "-16..16") pub speed: math.Vec2 = math.Vec2.ZERO
+    @net.Shared(within: "0.01", angle: true) pub facing: f32 = 0.0
+    @net.Shared(range: "0..1000") pub glow: u32 = 50
+    /// Steps until it can flash again.
+    @net.Shared(range: "0..90") pub rest: u32 = 0
+    /// Steps that it still sees nothing.
+    @net.Shared(range: "0..60") pub dazzled: u32 = 0
+}
+
+/// A grain of pollen.
+@derive(Copy, sack.Component, net.Shared)
+pub struct Pollen {
+    @net.Shared(within: "0.01", range: "-24..24") pub pos: math.Vec2 = math.Vec2.ZERO
+    @net.Shared(within: "0.01", range: "-2..2") pub drift: math.Vec2 = math.Vec2.ZERO
+}
+
+/// The part of the evening. Everyone sees the same one, because it is shared.
+@derive(Copy, Eq, Show, sack.Dump, net.Shared)
+pub enum Evening { Lobby, Playing, Result }
+
+/// How the night goes.
+@derive(Copy, sack.Dump, net.Shared)
+pub struct Night {
+    pub eaten: u32 = 0
+    pub flashes: u32 = 0
+    /// The step at which this part of the evening ends. A count that went down would have to be sent in
+    /// every step. This is sent once.
+    pub ends: u32 = 0
+    /// Who won the last night.
+    pub winner: net.Player = net.Player {}
+}
+
+/// A firefly flashed. It names a player and not an entity, because every machine knows the players.
+@derive(Copy, sack.Dump, net.Message)
+pub struct Flashed { pub by: net.Player, pub at: math.Vec2 }
+
+/// A firefly ate a grain.
+@derive(Copy, sack.Dump, net.Message)
+pub struct Ate { pub by: net.Player }
+
+/// What the players say to each other.
+@derive(net.Message)
+pub enum Said { Hello { text: str }, WellFlown }
+
+/// A player's firefly.
+@derive(sack.Entity)
+pub struct FlyKind { pub fly: Fly, pub owner: net.Owner }
+/// A grain that drifts in.
+@derive(sack.Entity)
+pub struct PollenKind { pub pollen: Pollen }
+
+/// The whole game.
+@derive(sack.World, net.Online)
+pub struct Garden {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub players: net.Players<Steer> = net.Players.new(Steer {})
+    pub owner: sack.Store<net.Owner> = sack.Store.new()
+    pub fly: sack.Store<Fly> = sack.Store.new()
+    pub pollen: sack.Store<Pollen> = sack.Store.new()
+    pub evening: sack.State<Evening> = sack.State.new(.Lobby)
+    pub night: Night = Night {}
+    @net.Online(shared: true) pub flashed: sack.Events<Flashed> = sack.Events.new()
+    @net.Online(shared: true) pub ate: sack.Events<Ate> = sack.Events.new()
+    @net.Online(local: true) pub past: net.Past<Fly> = net.Past.new()
+    pub new_flies: sack.Spawns<FlyKind> = sack.Spawns.new()
+    pub new_pollen: sack.Spawns<PollenKind> = sack.Spawns.new()
+}
+
+/// This game's systems.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Garden, mut cx: sack.Ctx)
+}
+
+/// Half the size of the garden.
+pub const EDGE: f32 = 20.0
+/// How far a flash reaches.
+pub const REACH: f32 = 7.0
+const MOST_POLLEN: u64 = 40
+/// Steps of one night: 65 seconds.
+pub const NIGHT: u32 = 3900
+/// Steps that the result stays.
+pub const RESULT: u32 = 180
+
+/// Somebody flashed.
+pub const FLASH: sack.Sound = sack.Sound { path: "sfx/flash.wav" }
+/// This player ate a grain.
+pub const CRUNCH: sack.Sound = sack.Sound { path: "sfx/crunch.wav" }
+/// A night is over.
+pub const CHEER: sack.Sound = sack.Sound { path: "sfx/cheer.wav" }
+
+/// Reads the devices of this machine. It runs in `update`, because `fixed_update` sees no devices.
+@derive(System)
+fn steer(mut players: net.Players<Steer>, input: sack.Input) {
+    // A quick tap is down and up again within one frame, so `held` alone would miss it.
+    let flash = input.held(.Space) || input.pressed(.Space) || input.held(.PadSouth) || input.pressed(.PadSouth)
+    players.mine = Steer { fly: input.move_dir(), flash }
+}
+
+/// Gives everyone who comes in a firefly, and takes it away when they leave.
+@derive(System)
+fn come_and_go(mut new_flies: sack.Spawns<FlyKind>, mut kills: sack.Kills, players: net.Players<Steer>, owner: sack.Store<net.Owner>) {
+    for p in players.joined() {
+        let at = sack.from_angle(p.number.to_f32() * 1.5707964).scale(8.0)
+        new_flies.add(FlyKind { fly: Fly { pos: at }, owner: net.Owner.of(p) })
+    }
+    for p in players.left() { sack.read(owner) { e, o => if o.player == p { kills.add(e) } } }
+}
+
+/// In the lobby the first flash begins the night.
+@derive(System)
+fn wait_for_flash(mut evening: sack.State<Evening>, players: net.Players<Steer>) {
+    for p in players.all() { if players.input(p).flash && !players.before(p).flash { evening.set(.Playing) } }
+}
+
+/// A new night: every glow is as small as at first, and nothing has been eaten.
+@derive(System)
+fn begin_night(mut night: Night, mut fly: sack.Store<Fly>, time: sack.Time) {
+    night = Night { ends: time.tick.to_u32() + NIGHT, winner: night.winner }
+    sack.each(mut fly) { _, mut f => f.glow = 50 }
+}
+
+/// Ends the night when its time is over. The brightest firefly wins.
+@derive(System)
+fn end_night(mut night: Night, mut evening: sack.State<Evening>, fly: sack.Store<Fly>, owner: sack.Store<net.Owner>, time: sack.Time) {
+    if time.tick.to_u32() < night.ends { return }
+    let best: u32 = 0
+    sack.read2(fly, owner) { _, f, o =>
+        // With equal glow the lower number wins, so the order of the entities does not matter.
+        if f.glow > best || (f.glow == best && o.player.number < night.winner.number) {
+            best = f.glow
+            night.winner = o.player
+        }
+    }
+    evening.set(.Result)
+}
+
+/// The pollen of the last night dies.
+@derive(System)
+fn sweep(pollen: sack.Store<Pollen>, mut night: Night, mut kills: sack.Kills, time: sack.Time) {
+    sack.read(pollen) { grain, _ => kills.add(grain) }
+    night.ends = time.tick.to_u32() + RESULT
+}
+
+/// After the result everyone is back in the lobby.
+@derive(System)
+fn show_result(night: Night, mut evening: sack.State<Evening>, time: sack.Time) {
+    if time.tick.to_u32() >= night.ends { evening.set(.Lobby) }
+}
+
+/// Pollen drifts in at the edge. Every machine draws the same numbers for the same step.
+@derive(System)
+fn grow(mut new_pollen: sack.Spawns<PollenKind>, pollen: sack.Store<Pollen>, mut rng: sack.Rng, time: sack.Time) {
+    if time.tick % 12 != 0 || pollen.len() >= MOST_POLLEN { return }
+    let pos = math.Vec2.new(rng.range(-EDGE, EDGE), rng.range(-EDGE, EDGE))
+    new_pollen.add(PollenKind { pollen: Pollen { pos, drift: math.Vec2.new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) } })
+}
+
+@derive(System)
+fn drift(mut pollen: sack.Store<Pollen>, time: sack.Time) {
+    sack.each(mut pollen) { _, mut p =>
+        p.pos = p.pos.add(p.drift.scale(time.dt))
+        if p.pos.x.abs() > EDGE { p.drift.x = -p.drift.x }
+        if p.pos.y.abs() > EDGE { p.drift.y = -p.drift.y }
+    }
+}
+
+/// A firefly speeds up where its player steers. A dazzled one drifts.
+@derive(System)
+fn fly_on(mut fly: sack.Store<Fly>, owner: sack.Store<net.Owner>, players: net.Players<Steer>, time: sack.Time) {
+    sack.each2(mut fly, owner) { _, mut f, o =>
+        let want = if f.dazzled > 0 { math.Vec2.ZERO } else { sack.clamp_length(players.input(o.player).fly, 1.0) }
+        f.speed = f.speed.add(want.scale(30.0 * time.dt)).scale(0.95)
+        f.pos = f.pos.add(f.speed.scale(time.dt)).clamp(math.Vec2.splat(-EDGE), math.Vec2.splat(EDGE))
+        if want.length() > 0.1 { f.facing = sack.angle_of(want) }
+        if f.dazzled > 0 { f.dazzled -= 1 }
+        if f.rest > 0 { f.rest -= 1 }
+    }
+}
+
+/// A firefly eats the pollen it touches. A grain feeds one firefly, also when two touch it.
+@derive(System)
+fn eat(
+    mut fly: sack.Store<Fly>, pollen: sack.Store<Pollen>, owner: sack.Store<net.Owner>,
+    mut kills: sack.Kills, mut night: Night, mut ate: sack.Events<Ate>,
+) {
+    sack.read(pollen) { grain, p =>
+        let eater: Option<sack.Id> = .None
+        sack.read(fly) { e, f => if eater.is_none() && p.pos.distance(f.pos) < 0.9 { eater = .Some(e) } }
+        if eater is .Some(e) {
+            // It dies when `fixed_update` returns.
+            kills.add(grain)
+            fly.edit(e) { mut f => f.glow = std.num.min(f.glow + 10, 1000) }
+            night.eaten += 1
+            if owner.get(e) is .Some(o) { ate.send(Ate { by: o.player }) }
+        }
+    }
+}
+
+/// A flash dazzles everyone in front of it. It hits what the player saw, also over a slow network,
+/// because `past.at` looks up where the others were on that player's screen.
+@derive(System)
+fn flash(mut fly: sack.Store<Fly>, owner: sack.Store<net.Owner>, players: net.Players<Steer>, past: net.Past<Fly>, mut night: Night, mut flashed: sack.Events<Flashed>) {
+    for e in fly.entities() {
+        let .Some(me) = fly.get(e) else { continue }
+        let .Some(o) = owner.get(e) else { continue }
+        let who = o.player
+        if !players.input(who).flash || me.rest > 0 || me.dazzled > 0 || me.glow < 10 { continue }
+        let from = me.pos
+        let way = sack.from_angle(me.facing)
+        fly.edit(e) { mut f =>
+            f.rest = 90
+            f.glow -= 10
+        }
+        night.flashes += 1
+        flashed.send(Flashed { by: who, at: from })
+        for other in fly.entities() {
+            if other == e { continue }
+            let .Some(there) = past.at(fly, other, players.sees(who)) else { continue }
+            let to = there.pos.sub(from)
+            if to.length() > REACH || to.normalize_or_zero().dot(way) < 0.9 { continue }
+            let taken: u32 = 0
+            fly.edit(other) { mut f =>
+                taken = std.num.min(f.glow, 20)
+                f.glow -= taken
+                f.dazzled = 60
+            }
+            fly.edit(e) { mut f => f.glow = std.num.min(f.glow + taken, 1000) }
+        }
+    }
+}
+
+/// Keeps where the flies are now, for flashes that come later.
+@derive(System)
+fn keep_past(mut past: net.Past<Fly>, fly: sack.Store<Fly>, players: net.Players<Steer>, time: sack.Time) {
+    net.remember(mut past, fly, players, time)
+}
+
+/// Plays what the game sent. Each event comes here once, also when a step ran twice, and also when another
+/// player caused it.
+@derive(System)
+fn listen(flashed: sack.Events<Flashed>, ate: sack.Events<Ate>, players: net.Players<Steer>, mut audio: sack.Audio) {
+    for _ in flashed.read() { audio.play(FLASH) }
+    for a in ate.read() { if players.me() is .Some(me) && a.by == me { audio.play(CRUNCH) } }
+}
+
+/// The end of a night sounds once on every machine.
+@derive(System)
+fn cheer(mut audio: sack.Audio) { audio.play(CHEER) }
+
+@derive(System)
+fn hud(mut ui: sack.Ui, evening: sack.State<Evening>, night: Night, players: net.Players<Steer>) {
+    match evening.now() {
+        .Lobby => ui.text("Flash to begin", at: .Center)
+        .Playing => ui.text("${(std.num.max(night.ends.to_u64(), players.step()) - players.step()) / 60} seconds", at: .TopLeft)
+        .Result => ui.text("Player ${night.winner.number + 1} shines brightest", at: .Center)
+    }
+}
+
+@derive(System)
+fn draw_garden(fly: sack.Store<Fly>, pollen: sack.Store<Pollen>, mut scene: sack.Scene) {
+    sack.read(pollen) { _, p => scene.shape(sack.Shape2.circle(p.pos, 0.15), color: sack.Color.rgb(0.9, 0.8, 0.3)) }
+    sack.read(fly) { _, f =>
+        let light = if f.dazzled > 0 { 0.2 } else { 0.5 + f.glow.to_f32() / 2000.0 }
+        scene.shape(sack.Shape2.circle(f.pos, 0.6), color: sack.Color.rgb(light, light, 0.3), layer: 1)
+    }
+}
+
+impl sack.Game for Garden {
+    fn start(mut cx: sack.Ctx) -> Garden { Garden {} }
+    fn fixed_update(mut w: Garden, mut cx: sack.Ctx) {
+        System_for_come_and_go(mut w, mut cx)
+        System_for_fly_on(mut w, mut cx)
+        if cx.run.while_in(w.evening, .Lobby) { System_for_wait_for_flash(mut w, mut cx) }
+        if cx.run.on_enter(w.evening, .Playing) { System_for_begin_night(mut w, mut cx) }
+        if cx.run.while_in(w.evening, .Playing) {
+            System_for_grow(mut w, mut cx)
+            System_for_drift(mut w, mut cx)
+            System_for_eat(mut w, mut cx)
+            System_for_flash(mut w, mut cx)
+            System_for_end_night(mut w, mut cx)
+        }
+        if cx.run.on_enter(w.evening, .Result) { System_for_sweep(mut w, mut cx) }
+        if cx.run.while_in(w.evening, .Result) { System_for_show_result(mut w, mut cx) }
+        System_for_keep_past(mut w, mut cx)
+    }
+
+    fn update(mut w: Garden, mut cx: sack.Ctx) {
+        System_for_steer(mut w, mut cx)
+        System_for_listen(w, mut cx)
+        if cx.run.on_enter(w.evening, .Result) { System_for_cheer(w, mut cx) }
+    }
+
+    fn draw(w: Garden, mut cx: sack.Ctx) {
+        System_for_draw_garden(w, mut cx)
+        System_for_hud(w, mut cx)
+    }
+}
+
+/// The firefly of a player.
+pub fn fly_of(w: Garden, p: net.Player) -> Option<Fly> {
+    for e in w.fly.entities() {
+        if w.owner.get(e) is .Some(o) && o.player == p && w.fly.get(e) is .Some(f) { return .Some(f.to_owned()) }
+    }
+    .None
+}
+
+/// A player who is a script. It sees only what is on its own screen. It begins the night when all flies
+/// are there, flies to the nearest pollen, and flashes at whoever is in front of it.
+pub fn think(w: Garden, me: net.Player, all: u64) -> Steer {
+    let .Some(own) = fly_of(w, me) else { return Steer {} }
+    if w.evening.now() != Evening.Playing { return Steer { flash: w.evening.now() == Evening.Lobby && w.fly.len() >= all } }
+    let best: f32 = 1000.0
+    let goal = math.Vec2.ZERO
+    sack.read(w.pollen) { _, p =>
+        // Every player likes another corner, so they do not all chase the same grain.
+        let home = sack.from_angle(me.number.to_f32() * 1.5707964).scale(6.0)
+        let far = p.pos.distance(own.pos) + p.pos.distance(home) * 0.4
+        if far < best {
+            best = far
+            goal = p.pos
+        }
+    }
+    let flash = false
+    sack.read2(w.fly, w.owner) { _, f, o =>
+        let to = f.pos.sub(own.pos)
+        if o.player != me && to.length() < REACH * 0.8 && to.normalize_or_zero().dot(sack.from_angle(own.facing)) > 0.93 { flash = true }
+    }
+    Steer { fly: goal.sub(own.pos).normalize_or_zero(), flash }
+}
