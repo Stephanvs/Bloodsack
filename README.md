@@ -3,6 +3,8 @@ An easy way to write 2D and 3D games in Blood.
 
 Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org). Games are Blood source and assets, with no editor.
 
+[Public website](https://bloodsack.pages.dev/)
+
 ## Status
 
 The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, four example games, two example modules, and a tool that prints a game's design. The package `platform` opens a window on Windows. The package `render` draws what is in it: 2D games, and 3D scenes with materials, lamps, a sun with shadows, and a sky. Virtual geometry, air and GPU effects run on the same GPU contract. They do not share one frame with the renderer yet.
@@ -11,7 +13,7 @@ The design, with the options weighed for each decision and what the owner decide
 
 ## Layout
 
-This repository is one Blood workspace that also holds the documentation and, later, the website.
+This repository is one Blood workspace that also holds the documentation and the website.
 
 | Path | Contents |
 |---|---|
@@ -81,7 +83,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `docs/guide.md` | How to write a game, in ten short programs. Start here |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
-| `website/` | The public site (after the first playable milestone) |
+| `website/` | The public site and its Cloudflare Pages build settings |
 
 ## Check the repository
 
