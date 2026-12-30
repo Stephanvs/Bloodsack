@@ -1,0 +1,207 @@
+/// Effects on the graphics card.
+///
+/// A game describes and plays effects as with `engine/fx` alone. These calls move them to the card:
+///
+/// ```blood
+/// let cards = vfx.Vfx.open(mut gpu, mut w.fx.stage)?                           // once
+///
+/// cards.play(mut gpu, mut commands, mut w.fx.stage)?                           // every frame
+/// cards.look(mut gpu, mut commands, w.fx.stage, view, light)?
+/// cards.draw(mut gpu, mut commands, picture, depth: .Some(depth))?             // over the scene
+/// ```
+namespace vfx
+
+/// How much the card makes room for. The stage's `budget` says how many particles.
+@derive(Copy)
+pub struct Options {
+    /// The most effects that play at once.
+    pub effects: u32 = 512
+    /// The most particles that drag a trail at once. One born past it lives without its trail.
+    pub trails: u32 = 16384
+    /// The most quads in a picture. Every sprite is one, and every piece of a trail. 0 is enough for
+    /// the whole budget and a trail of ten pieces for one particle in four.
+    pub quads: u32 = 0
+    /// What effects are drawn into.
+    pub format: platform.Format = platform.Format.Rgba16Float
+}
+
+/// The effects of one stage, on the card.
+pub struct Vfx {
+    priv sim: Sim
+    priv painter: Painter
+    /// Made when smoke is first written into a grid.
+    priv fogger: Option<Fogger> = .None
+    /// The game's meshes, for solid particles.
+    priv heap: Vec<Heap> = []
+    /// Effects that have been looked over for pictures and meshes that are missing.
+    priv checked: u64 = 0
+    /// The order and the shadow map of the last `look`, which `draw` needs too.
+    priv order: Order = Order.Sorted
+    priv shadow: Option<platform.Texture> = .None
+}
+
+/// Makes room on the card for the stage's budget, and has the stage leave its particles to the card
+/// from now on. Set `stage.budget` first. What plays already moves over.
+pub fn Vfx.open(mut gpu: platform.Gpu, mut stage: fx.Stage, how: Options = Options {}) -> Vfx needs { platform.Native } fails { Trouble } {
+    try {
+        let sim = Sim.open(mut gpu, std.num.max(stage.budget, 1), how.effects, how.trails)?
+        let quads = if how.quads > 0 { how.quads } else { std.num.min(sim.budget + std.num.min(sim.budget / 4, how.trails) * 10, 3_000_000) }
+        let painter = Painter.open(mut gpu, sim, how.format, quads)?
+        stage.move_to_card()
+        Vfx { sim, painter }
+    } catch { platform.Error { what, why } => fail Trouble.Gpu { what, why } }
+}
+
+/// Releases everything it has on the card.
+pub fn Vfx.close(mut gpu: platform.Gpu, move v: Vfx) needs { platform.Native } {
+    let Vfx { sim, painter, fogger, heap, .. } = move v
+    for h in move heap { Heap.close(mut gpu, move h) }
+    if fogger is .Some(f) { Fogger.close(mut gpu, f) }
+    Sim.close(mut gpu, move sim)
+    Painter.close(mut gpu, move painter)
+}
+
+/// Plays the steps that the stage has taken since the last call. Call it once a frame, before
+/// drawing. `seen` is what the camera saw last, for effects that bounce off the scene.
+pub fn Vfx.play(mut v: Vfx, mut gpu: platform.Gpu, mut c: platform.Commands, mut stage: fx.Stage, seen: Option<Seen> = .None) needs { platform.Native } fails { Trouble } {
+    try { v.sim.play(mut gpu, mut c, mut stage, seen)? } catch {
+        platform.Error { what, why } => fail Trouble.Gpu { what, why }
+        e => fail e
+    }
+}
+
+/// Gives the card the game's own pictures. `fx.Sprite.Image(0)` is the first of them. Colours are
+/// sRGB, and cover is not multiplied in.
+pub fn Vfx.pictures(mut v: Vfx, mut gpu: platform.Gpu, pictures: [image.Image]) needs { platform.Native } fails { Trouble } {
+    try { v.painter.learn_pictures(mut gpu, pictures)? } catch { platform.Error { what, why } => fail Trouble.Gpu { what, why } }
+}
+
+/// Gives the card the game's meshes for solid particles. `fx.Look.Model { model: 0 }` is the first of
+/// them. `format` and `depth` are those of the picture and the depth they are drawn into.
+pub fn Vfx.meshes(mut v: Vfx, mut gpu: platform.Gpu, meshes: [Mesh], depth: platform.Format = platform.Format.Depth32) needs { platform.Native } fails { Trouble } {
+    try {
+        let made = Heap.open(mut gpu, meshes, v.painter.format, depth)?
+        for h in move std.mem.replace(mut v.heap, []) { Heap.close(mut gpu, move h) }
+        v.heap.push(move made)
+    } catch { platform.Error { what, why } => fail Trouble.Gpu { what, why } }
+}
+
+/// Draws the solid particles of the last `look` into the scene, with depth where larger is closer.
+/// Call it with the scene's other solid things, before `draw`.
+pub fn Vfx.draw_solids(mut v: Vfx, mut gpu: platform.Gpu, mut c: platform.Commands, onto: platform.Texture, depth: platform.Texture) needs { platform.Native } {
+    for h in mut v.heap { h.draw_into(mut gpu, mut c, v.painter, v.sim, onto, depth, v.shadow) }
+}
+
+/// Makes the quads of one view, and the lists of the lights in it. Call it after `play`, and before
+/// what the scene is lit by, if particles light it. It may be called for several views, each
+/// followed by its `draw`.
+pub fn Vfx.look(mut v: Vfx, mut gpu: platform.Gpu, mut c: platform.Commands, stage: fx.Stage, view: View, around: Around, style: Style = Style {}) needs { platform.Native } fails { Trouble } {
+    if !stage.is_on_card() { fail Trouble.Misused { what: "look at a stage that keeps its particles to itself", fix: "open Vfx with this stage, or draw `stage.picture()`" } }
+    if stage.waiting() > 0 { fail Trouble.Misused { what: "look before ${stage.waiting()} steps of the stage were played", fix: "call `play` with the same stage first, in every frame" } }
+    if !(view.pixel > 0.0) { fail Trouble.Misused { what: "look through a view without a size", fix: "`fov` is in radians, between 0 and 3.14. `View.of` takes a `sack.Eye3`, which counts degrees" } }
+    v.check_assets(stage)?
+    try { v.painter.look(mut gpu, mut c, v.sim, stage, view, around, style)? } catch { platform.Error { what, why } => fail Trouble.Gpu { what, why } }
+    v.order = style.order
+    v.shadow = if around.shadow is .Some(s) { .Some(s.map) } else { .None }
+}
+
+/// Fails when an effect shows a picture or a model that the card does not have.
+fn Vfx.check_assets(mut v: Vfx, stage: fx.Stage) fails { Trouble } {
+    let models: u64 = if v.heap.len() > 0 { v.heap[0].meshes.len() } else { 0 }
+    for i in v.checked..stage.learned() {
+        let kind = fx.Kind { index: i.to_u32() }
+        let f = stage.flat(kind)
+        for e in 0..f.emitters() {
+            let row = f.row(e)
+            let drawn = row.look == fx.LOOK_SPRITE || row.look == fx.LOOK_STREAK || row.look == fx.LOOK_FLIPBOOK || row.look == fx.LOOK_LYING
+            if drawn && row.sprite >= 8 && row.sprite - 8 >= v.painter.owned {
+                fail Trouble.Misused { what: "draw ${stage.name(kind)}: it shows picture ${row.sprite - 8}, and the card has ${v.painter.owned}", fix: "give all pictures to `Vfx.pictures` before `look`" }
+            }
+            if row.look == fx.LOOK_MODEL && row.look_numbers[0].to_u64() >= models {
+                fail Trouble.Misused { what: "draw ${stage.name(kind)}: it shows model ${row.look_numbers[0].to_u32()}, and the card has $models", fix: "give all meshes to `Vfx.meshes` before `look`" }
+            }
+        }
+    }
+    v.checked = stage.learned()
+}
+
+/// What `draw` reads besides the quads.
+@derive(Copy)
+pub struct Behind {
+    /// The depth of the scene. Particles fade where they meet it, and hide behind it. Without it they
+    /// are in front of everything.
+    pub depth: Option<platform.Texture> = .None
+}
+
+/// Draws the effects over a picture of the scene, in linear light.
+pub fn Vfx.draw(mut v: Vfx, mut gpu: platform.Gpu, mut c: platform.Commands, onto: platform.Texture, behind: Behind = Behind {}) needs { platform.Native } fails { Trouble } {
+    if v.painter.show.is_empty() { fail Trouble.Misused { what: "draw before the first `look`", fix: "call `play`, `look` and `draw`, in this order" } }
+    try { v.painter.draw(mut gpu, mut c, onto, behind.depth, v.shadow, v.order)? } catch { platform.Error { what, why } => fail Trouble.Gpu { what, why } }
+}
+
+/// Writes the smoke of the last `look` into a fog grid: the effects whose look is `.Volume`. Whoever
+/// lights and draws the fog reads the result.
+pub fn Vfx.smoke(mut v: Vfx, mut gpu: platform.Gpu, mut c: platform.Commands, grid: FogGrid) -> Smoke needs { platform.Native } fails { Trouble } {
+    try {
+        if v.fogger is .None { v.fogger = .Some(Fogger.open(mut gpu)?) }
+        let f = std.mem.replace(mut v.fogger, .None)
+        let .Some(f) = move f else { fail platform.Error { what: "write smoke", why: "its shaders did not load" } }
+        let made = try f.fill(mut gpu, mut c, v.painter, v.sim, grid)
+        v.fogger = .Some(f)
+        match made { .Ok(x) => x, .Err(e) => fail e.clone() }
+    } catch { platform.Error { what, why } => fail Trouble.Gpu { what, why } }
+}
+
+/// The lights of the last `look`, those of particles included, for whoever lights the scene. The
+/// layout is in `shaders/show.slang`.
+pub fn Vfx.lamps(v: Vfx) -> platform.Buffer { v.painter.lamps }
+
+/// The numbers of the last `look`, as the uniform `Show` of `shaders/show.slang`.
+pub fn Vfx.show(v: Vfx) -> [f32] { v.painter.show.view_of() }
+
+/// One particle as the card has it, for tests and tools.
+@derive(Copy)
+pub struct Held {
+    pub slot: u32
+    pub id: u32
+    pub pos: math.Vec3
+    pub vel: math.Vec3
+    pub age: f32
+    pub life: f32
+    /// Its trail, or `fx.NONE`.
+    pub trail: u32
+}
+
+/// Reads the particles back. It waits for the card, so it is for tests and tools.
+pub fn Vfx.read(v: Vfx, gpu: platform.Gpu) -> Vec<Held> needs { platform.Native } fails { platform.Error } {
+    let n = gpu.read_u32(v.sim.state, 0, 1)?[0]
+    let out: Vec<Held> = []
+    if n == 0 { return out }
+    let w = gpu.read_u32(v.sim.pool, 0, n * PARTICLE)?
+    for i in 0..n.to_u64() {
+        let o = i * PARTICLE.to_u64()
+        if w[o + 9] == fx.NONE { continue }
+        out.push(Held { slot: w[o + 9], id: w[o + 8], pos: math.Vec3.new(number(w, o + 0), number(w, o + 1), number(w, o + 2)), vel: math.Vec3.new(number(w, o + 4), number(w, o + 5), number(w, o + 6)), age: number(w, o + 3), life: number(w, o + 7), trail: w[o + 10] })
+    }
+    out
+}
+
+fn number(w: [u32], at: u64) -> f32 { std.f32.from_bits(w[at]) }
+
+/// Totals that the card keeps.
+@derive(Copy, Eq, Show)
+pub struct Counts { pub alive: u32, pub refused: u32, pub pressed: u32, pub free_trails: u32 }
+
+/// Reads the totals back. It waits for the card.
+pub fn Vfx.counts(v: Vfx, gpu: platform.Gpu) -> Counts needs { platform.Native } fails { platform.Error } {
+    let w = gpu.read_u32(v.sim.state, 0, 12)?
+    Counts { alive: w[1], refused: w[10], pressed: w[11], free_trails: w[8] - std.num.min(w[9], w[8]) }
+}
+
+/// The places of a trail, for tests and tools.
+pub fn Vfx.read_trail(v: Vfx, gpu: platform.Gpu, trail: u32, points: u32) -> Vec<math.Vec3> needs { platform.Native } fails { platform.Error } {
+    let w = gpu.read_u32(v.sim.trail, v.sim.trails + trail * v.sim.points * 3, points * 3)?
+    let out: Vec<math.Vec3> = []
+    for k in 0..points.to_u64() { out.push(math.Vec3.new(std.f32.from_bits(w[k * 3]), std.f32.from_bits(w[k * 3 + 1]), std.f32.from_bits(w[k * 3 + 2]))) }
+    out
+}

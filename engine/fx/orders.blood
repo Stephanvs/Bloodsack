@@ -1,0 +1,456 @@
+/// What a stage hands to a graphics card that plays its particles.
+///
+/// A stage with `on_card` set keeps the clock, the places and the numbering of births, and has no
+/// particles. Each step it writes one order: which effects play, where they are, and which births are
+/// due. The package `vfx` takes the orders and runs them in compute shaders. The result is the same,
+/// to the bit, as when the stage plays the particles itself.
+///
+/// Everything a shader reads is in `words`, as `u32`s or the bits of `f32`s. A place in it is counted
+/// in words from its start. An order starts with 32 words:
+///
+/// | Word | Meaning |
+/// |---|---|
+/// | 0 | 1 when time moves, 0 when the effects are only fitted into the budget, 2 when particles only arrive |
+/// | 1 | Budget of all effects together |
+/// | 2, 3 | Runs: first word, count |
+/// | 4, 5 | Beds: first word, one more than the highest slot |
+/// | 6, 7 | The slots of all beds in the order of their particles: first word, count |
+/// | 8, 9 | Jobs: first word, count |
+/// | 10 | The runs by importance, the highest first: first word |
+/// | 11 | Levels |
+/// | 12, 13, 14 | Arrivals: first word, count, and the particles they bring |
+/// | 16 to 31 | For each level, the slots of its beds by importance: first word, count |
+///
+/// Run, 8 words: `u` its own budget, `u` its beds, `u` first word of their slots, `f` its weight.
+///
+/// Bed, 40 words, one for each emitter of each run, at the place its slot names:
+///
+/// | Word | Type | Meaning |
+/// |---|---|---|
+/// | 0 | u | Its run |
+/// | 1, 2 | u | Its emitter and its flat form, by their first word in `Stage.book` |
+/// | 3 | u | The key of its random numbers |
+/// | 4 | u | Flags of the emitter, 256 in a plane, 512 moves, 1024 trails note their place, 2048 sleeps |
+/// | 5 | u | The slot of its parent, or `NONE` |
+/// | 6, 7 | u | Its jobs: the first, by number, and count |
+/// | 8 | u | Births it expects before thinning |
+/// | 9 | u | Which place of a trail to write |
+/// | 10 | u | First word of what its curl forces need, or `NONE` |
+/// | 11 | u | Steps the run has played |
+/// | 12 | 3f | What places in its forces are relative to |
+/// | 15 | u | Places in a trail, or 0 |
+/// | 16 | 3f | Acceleration that is the same for all, the wind included |
+/// | 19 | f | Multiplies the speed of births |
+/// | 20 | 4f | Rotation of what its births come from |
+/// | 24 | 3f | Place of what its births come from |
+/// | 28 | 3f | Speed of what its births come from |
+/// | 32 | 3f | Place in the last step |
+/// | 35 | f | Scale of the effect, or 0 when it is attached |
+///
+/// Job, 8 words: `u` kind (1 rate, 2 distance, 3 burst), `u` first id, `u` count, `u` births in one
+/// chunk, `f` and `f` where in the step they fall, `u` chunks before it in its bed, `u` slot.
+///
+/// Arrival, 8 words: `u` slot, `u` particles, `f` the part it keeps, `u` births refused so far.
+///
+/// Curl, 20 words for each force of the emitter: `f` its strength, and for each of four octaves `u`,
+/// `u`, `f`, `f`, a `Moment`.
+namespace fx
+
+const ORDER_WORDS: u64 = 32
+const BED_WORDS: u64 = 40
+/// Emitters can feed one another this many deep on a graphics card.
+pub const MOST_LEVELS: u32 = 8
+/// Orders that wait when nobody takes them. Past it, what is alive on the card is given up.
+const MOST_WAITING: u64 = 600
+
+const BED_PLANE: u32 = 256
+const BED_MOVES: u32 = 512
+const BED_NOTES: u32 = 1024
+const BED_SLEEPS: u32 = 2048
+
+const JOB_RATE: u32 = 1
+const JOB_STRIDE: u32 = 2
+const JOB_BURST: u32 = 3
+
+/// One order, and how much of it there is, so its reader can size its work.
+@derive(Copy, Eq, Show)
+pub struct Order {
+    /// Its first word.
+    pub at: u32
+    /// Whether time moves by a step.
+    pub steps: bool
+    /// Whether the effects are fitted into the budget. Not when particles only arrive.
+    pub fits: bool
+    pub runs: u32
+    /// One more than the highest slot in use.
+    pub slots: u32
+    pub levels: u32
+    /// Particles that join from outside, such as those of a warm-up.
+    pub arriving: u32
+}
+
+/// The orders since the last time somebody took them.
+pub struct Orders {
+    pub list: Vec<Order> = []
+    pub words: Vec<u32> = []
+    /// Particles that arrive, 16 words each: place and age, speed and life, id, slot, where in
+    /// `past` its trail starts or `NONE`, zero, the place one step ago, zero.
+    pub particles: Vec<u32> = []
+    /// The trails of arriving particles, three numbers for each place.
+    pub past: Vec<f32> = []
+}
+
+/// What waits to be written into the next order.
+struct Waiting {
+    /// `Arrival` rows.
+    rows: Vec<u32> = []
+    count: u32 = 0
+}
+
+/// Takes the orders out of the stage.
+pub fn Stage.take_orders(mut s: Stage) -> Orders { std.mem.replace(mut s.orders, Orders {}) }
+
+/// The flat forms of all effects the stage has learned, one after another. The orders name places
+/// in it. It only grows.
+pub fn Stage.book(s: Stage) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for f in s.flats { for w in f.words() { out.push(w) } }
+    out
+}
+
+/// How many effects the stage has learned.
+pub fn Stage.learned(s: Stage) -> u64 { s.flats.len() }
+
+/// The flat form of a learned effect.
+pub fn Stage.flat(s: Stage, kind: Kind) -> view Flat { s.flats[kind.index.to_u64()] }
+
+/// The run of the effect that started `i`th among those that play now, for tools and tests.
+pub fn Stage.run(s: Stage, i: u64) -> view Run { s.acts[i].run }
+
+/// What the effect that started `i`th among those that play now is.
+pub fn Stage.kind_of(s: Stage, i: u64) -> Kind { s.acts[i].kind }
+
+/// The places its emitters have on the graphics card, in the order of the emitters.
+pub fn Stage.slots_of(s: Stage, i: u64) -> [u32] { s.acts[i].slots.view_of() }
+
+/// Gives each emitter of a new effect a slot, and notes what the effect brings with it.
+fn Stage.admit(mut s: Stage, i: u64) {
+    let slots: Vec<u32> = []
+    for _ in 0..s.acts[i].run.beds.len() {
+        if s.free_slots.len() > 0 {
+            slots.push(s.free_slots[s.free_slots.len() - 1])
+            s.free_slots.truncate(s.free_slots.len() - 1)
+        } else {
+            slots.push(s.slots)
+            s.slots += 1
+        }
+    }
+    s.acts[i].slots = slots
+    s.send_over(i)
+}
+
+/// Moves the particles that the processor has of an effect into the next order.
+fn Stage.send_over(mut s: Stage, i: u64) {
+    for e in 0..s.acts[i].run.beds.len() {
+        let slot = s.acts[i].slots[e]
+        let b = s.acts[i].run.beds[e]
+        for w in [slot, b.len.to_u32(), b.keep.to_bits(), b.refused.to_u32(), 0, 0, 0, 0] { s.waiting.rows.push(w) }
+        for k in 0..b.len {
+            let was = b.pos(k).sub(b.vel(k).scale(STEP))
+            let past = if b.points == 0 { NONE } else { s.orders.past.len().to_u32() }
+            for x in [b.px[k], b.py[k], b.pz[k], b.age[k], b.vx[k], b.vy[k], b.vz[k], b.life[k]] { s.orders.particles.push(x.to_bits()) }
+            for w in [b.id[k], slot, past, 0, was.x.to_bits(), was.y.to_bits(), was.z.to_bits(), 0] { s.orders.particles.push(w) }
+            for j in 0..b.points * 3 { s.orders.past.push(b.past[k * b.points * 3 + j]) }
+        }
+        s.waiting.count += b.len.to_u32()
+    }
+    for b in mut s.acts[i].run.beds { b.len = 0 }
+}
+
+/// Frees the slots of an effect that is over.
+fn Stage.dismiss(mut s: Stage, slots: Vec<u32>) { for x in slots { s.free_slots.push(x) } }
+
+/// The effects by importance, the highest first.
+fn Stage.by_weight(s: Stage) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..s.acts.len() { order.push(i) }
+    order.sort_by { a, b => if s.weight_of(a) > s.weight_of(b) { .Less } else if s.weight_of(a) < s.weight_of(b) { .Greater } else { a.cmp(b) } }
+    order
+}
+
+fn Stage.weight_of(s: Stage, i: u64) -> f32 {
+    let x = s.acts[i]
+    let near = if s.sight is .Some(sight) { sight.weigh(x.run.place.pos) } else { 1.0 }
+    std.f32.max(s.weights[x.kind.index.to_u64()] * x.run.params.importance * near, 0.0001)
+}
+
+/// What an order is for.
+@derive(Copy, Eq)
+enum Errand { Step, Fit, Arrive }
+
+/// Writes one order. In a step, time moves and the births of that step are numbered.
+fn Stage.write_order(mut s: Stage, errand: Errand) {
+    let steps = errand == .Step
+    if s.orders.list.len() >= MOST_WAITING { s.give_up() }
+    let at = s.orders.words.len()
+    let out = std.mem.take(mut s.orders.words)
+    for _ in 0..ORDER_WORDS { out.push(0) }
+    let order = s.by_weight()
+
+    let runs_at = out.len()
+    let beds = 0u32
+    for x in s.acts {
+        let own = s.flats[x.kind.index.to_u64()].budget()
+        for w in [own, x.slots.len().to_u32(), beds, 0, 0, 0, 0, 0] { out.push(w) }
+        beds += x.slots.len().to_u32()
+    }
+    let pool_at = out.len()
+    for i in 0..s.acts.len() {
+        out[runs_at + i * 8 + 2] += pool_at.to_u32()
+        out[runs_at + i * 8 + 3] = s.weight_of(i).to_bits()
+        for x in s.acts[i].slots { out.push(x) }
+    }
+    let order_at = out.len()
+    for i in order { out.push(i.to_u32()) }
+    let arrivals_at = out.len()
+    out.append_copy(s.waiting.rows)
+    let arrivals = (s.waiting.rows.len() / 8).to_u32()
+    let arriving = s.waiting.count
+    s.waiting = Waiting {}
+
+    let levels: u32 = 0
+    for x in s.acts { levels = std.num.max(levels, x.run.levels()) }
+    levels = std.num.min(levels, MOST_LEVELS)
+    for level in 0..levels {
+        out[at + 16 + level.to_u64() * 2] = out.len().to_u32()
+        let n: u32 = 0
+        for i in order {
+            for e in 0..s.acts[i].slots.len() {
+                if s.acts[i].run.beds[e].level != level { continue }
+                out.push(s.acts[i].slots[e])
+                n += 1
+            }
+        }
+        out[at + 17 + level.to_u64() * 2] = n
+    }
+
+    let beds_at = out.len()
+    for _ in 0..s.slots.to_u64() * BED_WORDS { out.push(0) }
+    let jobs: Vec<u32> = []
+    for i in 0..s.acts.len() {
+        let kind = s.acts[i].kind.index.to_u64()
+        s.write_beds(i, kind, beds_at, steps, mut out, mut jobs)
+    }
+    let jobs_at = out.len()
+    split_jobs(mut jobs)
+    out.append_copy(jobs)
+
+    let head = [
+        match errand { .Step => 1u32, .Fit => 0u32, .Arrive => 2u32 }, s.budget, runs_at.to_u32(), s.acts.len().to_u32(), beds_at.to_u32(), s.slots, pool_at.to_u32(), beds
+        jobs_at.to_u32(), (jobs.len() / 8).to_u32(), order_at.to_u32(), levels, arrivals_at.to_u32(), arrivals, arriving, 0
+    ]
+    for k in 0..16 { out[at + k] = head[k] }
+    s.orders.words = out
+    s.orders.list.push(Order { at: at.to_u32(), steps, fits: errand != .Arrive, runs: s.acts.len().to_u32(), slots: s.slots, levels, arriving })
+}
+
+/// Writes the rows of one effect, and the births that are due.
+fn Stage.write_beds(mut s: Stage, i: u64, kind: u64, beds_at: u64, steps: bool, mut out: Vec<u32>, mut jobs: Vec<u32>) {
+    let book = s.bases[kind]
+    let awake = !s.acts[i].asleep
+    for e in 0..s.acts[i].slots.len() {
+        let f = s.flats[kind]
+        let row = f.row(e.to_u32())
+        let r = s.acts[i].run
+        let go = r.going()
+        let now = r.now(f, row, e.to_u32(), go)
+        let points = r.beds[e].points.to_u32()
+        let every = if points > 0 { row.look_numbers[1].to_u32() } else { 1 }
+        let flags = row.flags
+        if now.plane { flags = flags | BED_PLANE }
+        if !is_attached(row) && go.before != go.here { flags = flags | BED_MOVES }
+        if points > 0 && awake && r.step % every == 0 { flags = flags | BED_NOTES }
+        if !awake { flags = flags | BED_SLEEPS }
+        let source = if row.parent == NONE { own_source(row, go) } else { family_source(f, row, go) }
+        let base = row.pull.add(now.wind.scale(row.grip))
+        let coming = if awake { r.coming(f, row, e.to_u32()) } else { 0 }
+        let ring = if points > 0 { r.step / every % points } else { 0 }
+        let step = r.step
+        let speed = r.params.speed
+        let slot = s.acts[i].slots[e]
+        let first_job = (jobs.len() / 8).to_u32()
+        if steps && awake && row.parent == NONE { s.acts[i].run.write_jobs(s.flats[kind], row, e, slot, go, mut jobs) }
+        let curls = write_curls(s.flats[kind], row, now, mut out)
+        let o = beds_at + s.acts[i].slots[e].to_u64() * BED_WORDS
+        let head = [
+            i.to_u32(), book + (HEADER_WORDS + e * EMITTER_WORDS).to_u32(), book, now.key, flags
+            if row.parent == NONE { NONE } else { s.acts[i].slots[row.parent.to_u64()] }
+            first_job, (jobs.len() / 8).to_u32() - first_job, coming, ring, curls, step
+        ]
+        for k in 0..12 { out[o + k] = head[k] }
+        let q = source.rotation
+        let numbers = [
+            now.center.x, now.center.y, now.center.z, 0.0, base.x, base.y, base.z, speed, q.x, q.y, q.z, q.w
+            source.pos.x, source.pos.y, source.pos.z, 0.0, source.vel.x, source.vel.y, source.vel.z, 0.0, go.before.x, go.before.y, go.before.z, if is_attached(row) { 0.0 } else { go.scale }
+        ]
+        for k in 0..24 { out[o + 12 + k] = numbers[k].to_bits() }
+        out[o + 15] = points
+    }
+    if steps && awake {
+        s.acts[i].run.last = s.acts[i].run.place.pos
+        s.acts[i].run.step += 1
+    }
+}
+
+/// Numbers the births of an emitter in this step without making them.
+fn Run.write_jobs(mut r: Run, f: Flat, row: Row, e: u64, slot: u32, go: Going, mut jobs: Vec<u32>) {
+    if r.stopped { return }
+    if r.is_running(row) {
+        let rate = row.rate * r.params.rate
+        let part = r.beds[e].part
+        let (n, left) = births_due(rate, part)
+        let first = r.beds[e].born
+        r.beds[e].part = left
+        r.beds[e].born = first.wrapping_add(n)
+        push_job(mut jobs, slot, JOB_RATE, first, n, part.to_f32() * 0.00000000023283064365386963, rate)
+        let moved = std.f32.sqrt(go.here.distance_sq(go.before))
+        if row.per_unit > 0.0 && moved > 0.0 {
+            let walked = r.beds[e].walked
+            let gathered = walked + moved * row.per_unit * r.params.rate
+            let count = std.f32.min(std.f32.floor(gathered), 100000.0)
+            push_job(mut jobs, slot, JOB_STRIDE, r.beds[e].strides, count.to_u32(), walked, gathered - walked)
+            r.beds[e].strides = r.beds[e].strides.wrapping_add(count.to_u32())
+            r.beds[e].walked = gathered - count
+        }
+    }
+    let key = r.key(e.to_u32())
+    for k in 0..row.burst_count {
+        let b = f.burst(row.burst_first + k)
+        if burst_now(b, r.step) is .Some(time) { push_job(mut jobs, slot, JOB_BURST, scramble(key ^ (k + 1), time, FOR_CHILD).0, burst_size(key, b, k, time), 0.0, 0.0) }
+    }
+}
+
+fn push_job(mut jobs: Vec<u32>, slot: u32, kind: u32, first: u32, n: u32, a: f32, b: f32) {
+    if n == 0 { return }
+    for w in [kind, first, n, 0, a.to_bits(), b.to_bits(), 0, slot] { jobs.push(w) }
+}
+
+/// Cuts the births of a step into chunks that a shader handles one at a time.
+fn split_jobs(mut jobs: Vec<u32>) {
+    let births: u64 = 0
+    for j in 0..jobs.len() / 8 { births += jobs[j * 8 + 2].to_u64() }
+    let chunk = std.num.max(64, (births + 65535) / 65536).to_u32()
+    let before: u32 = 0
+    for j in 0..jobs.len() / 8 {
+        if j > 0 && jobs[j * 8 + 7] != jobs[j * 8 - 1] { before = 0 }
+        jobs[j * 8 + 3] = chunk
+        jobs[j * 8 + 6] = before
+        before += (jobs[j * 8 + 2] + chunk - 1) / chunk
+    }
+}
+
+/// What the curl forces of an emitter need in this step. It is the same for all particles.
+fn write_curls(f: Flat, row: Row, now: Now, mut out: Vec<u32>) -> u32 {
+    let any = false
+    for k in 0..row.force_count { if f.force(row.force_first + k).kind == FORCE_CURL { any = true } }
+    if !any { return NONE }
+    let at = out.len().to_u32()
+    for k in 0..row.force_count {
+        let force = f.force(row.force_first + k)
+        if force.kind != FORCE_CURL {
+            for _ in 0..20 { out.push(0) }
+            continue
+        }
+        let (loud, moments) = curl_now(force, now)
+        out.push(loud.to_bits())
+        for m in moments { for w in [m.from, m.to, m.from_weight.to_bits(), m.to_weight.to_bits()] { out.push(w) } }
+        for _ in 0..3 { out.push(0) }
+    }
+    at
+}
+
+/// Nobody has taken orders for a long time. Starts over with what is born from now on.
+fn Stage.give_up(mut s: Stage) {
+    s.orders = Orders {}
+    s.waiting = Waiting {}
+    for i in 0..s.acts.len() { s.send_over(i) }
+}
+
+/// Words for each slot in `Stage.looks`.
+pub const LOOK_WORDS: u32 = 32
+
+/// What drawing needs to know about each bed, 32 words at the place its slot names. Slots that
+/// nobody uses hold zeros.
+///
+/// | Word | Type | Meaning |
+/// |---|---|---|
+/// | 0 | u | 1 when the slot is in use |
+/// | 1, 2 | u | Its emitter and its flat form, by their first word in `Stage.book` |
+/// | 3 | u | The key of its random numbers |
+/// | 4 | u | The seed of its run |
+/// | 5 | u | Its run |
+/// | 6 | i | The layer it is drawn in |
+/// | 7 | f | How important it is |
+/// | 8 | 3f | Place |
+/// | 11 | f | Scale |
+/// | 12 | 4f | Rotation |
+/// | 16 | 4f | Colour that multiplies |
+/// | 20, 21 | f | Size and light that multiply |
+/// | 22 | u | The newest place in a trail |
+/// | 23 | f | How far the next one is |
+/// | 24 | 3f | Which way it faces when it lies in the scene, or zero |
+/// | 27 | u | Whether it lies in a plane |
+/// | 28 | 3f | Place in the step before |
+pub fn Stage.looks(s: Stage) -> Vec<u32> {
+    let out = Vec.filled<u32>((s.slots * LOOK_WORDS).to_u64(), 0)
+    for i in 0..s.acts.len() {
+        let x = s.acts[i]
+        let k = x.kind.index.to_u64()
+        let f = s.flats[k]
+        let r = x.run
+        for e in 0..x.slots.len() {
+            let row = f.row(e.to_u32())
+            let o = (x.slots[e] * LOOK_WORDS).to_u64()
+            let head = [1u32, s.bases[k] + (HEADER_WORDS + e * EMITTER_WORDS).to_u32(), s.bases[k], r.key(e.to_u32()), r.seed, i.to_u32(), r.params.layer.to_u32(), s.weight_of(i).to_bits()]
+            for j in 0..8 { out[o + j] = head[j] }
+            let facing = if row.look == LOOK_LYING && !f.is_plane() { r.place.rotation.mul_vec3(row.up.mul_vec3(math.Vec3.Y)) } else { math.Vec3.ZERO }
+            let q = r.place.rotation.normalize_or_identity()
+            let c = r.params.color
+            let points = r.beds[e].points.to_u32()
+            let every = if points > 0 { row.look_numbers[1].to_u32() } else { 1 }
+            let since = if r.step > 0 { r.step - 1 } else { 0 }
+            let numbers = [
+                r.place.pos.x, r.place.pos.y, r.place.pos.z, r.place.scale, q.x, q.y, q.z, q.w
+                c.r, c.g, c.b, c.a, r.params.size, r.params.glow, 0.0, (since % every).to_f32() / every.to_f32()
+                facing.x, facing.y, facing.z, 0.0, r.last.x, r.last.y, r.last.z, 0.0
+            ]
+            for j in 0..24 { out[o + 8 + j] = numbers[j].to_bits() }
+            out[o + 22] = if points > 0 { since / every % points } else { 0 }
+            out[o + 27] = if f.is_plane() { 1 } else { 0 }
+        }
+    }
+    out
+}
+
+/// The looks of the emitters that play now, one bit for each `LOOK_` number, so a renderer can
+/// leave out what nobody needs.
+pub fn Stage.shows(s: Stage) -> u32 {
+    let bits: u32 = 0
+    for x in s.acts {
+        let f = s.flats[x.kind.index.to_u64()]
+        for e in 0..f.emitters() { bits = bits | (1u32 << f.row(e).look) }
+    }
+    bits
+}
+
+/// Whether a graphics card has the particles, and how many orders wait for it.
+pub fn Stage.is_on_card(s: Stage) -> bool { s.on_card }
+pub fn Stage.waiting(s: Stage) -> u64 { s.orders.list.len() }
+
+/// Leaves the particles to a graphics card from now on. What is alive goes there at once.
+pub fn Stage.move_to_card(mut s: Stage) {
+    if s.on_card { return }
+    s.on_card = true
+    for i in 0..s.acts.len() { s.admit(i) }
+    if s.waiting.count > 0 { s.write_order(.Arrive) }
+}

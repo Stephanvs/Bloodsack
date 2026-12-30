@@ -1,0 +1,395 @@
+/// Plays the orders of an `fx.Stage` in compute shaders.
+///
+/// The particles lie in one pool, bed after bed in the order in which the effects started, and the
+/// oldest first in each bed. That is the order the CPU keeps. A step moves them, counts who is left,
+/// numbers and places the births level by level, and copies everybody into a second pool without
+/// gaps. Because the order is the same, the budget refuses the same births.
+namespace vfx
+
+/// Words of a particle.
+const PARTICLE: u32 = 16
+/// Particles that may arrive from the processor between two steps.
+const ARRIVALS: u32 = 65536
+const BLOCKS: u32 = 4096
+/// The most items a parallel sum takes.
+const MOST_ITEMS: u32 = 4_194_303
+const EVENT: u32 = 48
+/// The most emitters in one effect.
+const MOST_EMITTERS: u32 = 32
+/// The most births for one event of a parent.
+const MOST_CHILDREN: f32 = 4096.0
+
+const G_ALIVE: u32 = 1
+const G_ITEMS: u32 = 6
+const TOTALS: u32 = 32
+const RUN_WORDS: u32 = 8
+const SLOT_WORDS: u32 = 16
+
+/// The particles on the card and the shaders that move them.
+struct Sim {
+    budget: u32
+    room: u32
+    runs: u32
+    slots: u32
+    trails: u32
+    points: u32
+    pool: platform.Buffer
+    spare: platform.Buffer
+    born: platform.Buffer
+    state: platform.Buffer
+    work: platform.Buffer
+    args: platform.Buffer
+    trail: platform.Buffer
+    events: platform.Buffer
+    book: platform.Buffer
+    orders: platform.Buffer
+    /// Particles on their way from the processor.
+    incoming: platform.Buffer
+    staging: platform.Staging
+    /// Effects whose flat forms are on the card.
+    learned: u64
+    /// What the work buffer has room for.
+    items: u32
+    children: u32
+    /// Arrivals since the last step.
+    arrived: u32
+    dark: platform.Texture
+    point: platform.Sampler
+    shaders: Steps
+}
+
+/// One pipeline for each pass, named after its shader.
+@derive(Copy)
+struct Steps {
+    begin: platform.ComputePipeline, want: platform.ComputePipeline, share: platform.ComputePipeline, thin: platform.ComputePipeline
+    press: platform.ComputePipeline, mark: platform.ComputePipeline, trim: platform.ComputePipeline, drop: platform.ComputePipeline
+    sum_blocks: platform.ComputePipeline, sum_over: platform.ComputePipeline, sum_inside: platform.ComputePipeline
+    move_: platform.ComputePipeline, tally: platform.ComputePipeline, items: platform.ComputePipeline, count: platform.ComputePipeline
+    allot: platform.ComputePipeline, bear: platform.ComputePipeline, place: platform.ComputePipeline, keep: platform.ComputePipeline
+    join: platform.ComputePipeline, arrive: platform.ComputePipeline
+}
+
+/// What was in front of the camera in the last frame, for particles that bounce off the scene.
+@derive(Copy)
+pub struct Seen {
+    pub depth: platform.Texture
+    /// World to clip, with depth from 0 to 1 in either direction.
+    pub to_clip: math.Mat4
+    pub eye: math.Vec3
+}
+
+/// Why effects could not play on the card.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// The graphics interface refused something.
+    Gpu { what: str, why: str }
+    /// Something is larger than what `Options` made room for.
+    TooSmall { what: str, fix: str }
+    /// An effect that the shaders cannot play. The processor still can.
+    Unfit { effect: str, why: str }
+    /// Calls in an order that cannot work.
+    Misused { what: str, fix: str }
+}
+
+fn trouble(e: platform.Error) -> Trouble { Trouble.Gpu { what: e.what.clone(), why: e.why.clone() } }
+
+fn Steps.load(mut gpu: platform.Gpu) -> Steps needs { platform.Native } fails { platform.Error } {
+    Steps {
+        begin: gpu.compute(begin_cs())?, want: gpu.compute(want_cs())?, share: gpu.compute(share_cs())?, thin: gpu.compute(thin_cs())?
+        press: gpu.compute(press_cs())?, mark: gpu.compute(mark_cs())?, trim: gpu.compute(trim_cs())?, drop: gpu.compute(drop_cs())?
+        sum_blocks: gpu.compute(sum_blocks_cs())?, sum_over: gpu.compute(sum_over_blocks_cs())?, sum_inside: gpu.compute(sum_inside_cs())?
+        move_: gpu.compute(move_cs())?, tally: gpu.compute(tally_cs())?, items: gpu.compute(items_cs())?, count: gpu.compute(count_cs())?
+        allot: gpu.compute(allot_cs())?, bear: gpu.compute(bear_cs())?, place: gpu.compute(place_cs())?, keep: gpu.compute(keep_cs())?
+        join: gpu.compute(join_cs())?, arrive: gpu.compute(arrive_cs())?
+    }
+}
+
+fn Sim.open(mut gpu: platform.Gpu, budget: u32, effects: u32, trails: u32) -> Sim needs { platform.Native } fails { platform.Error } {
+    let room = budget + ARRIVALS
+    let points: u32 = 64
+    let runs = std.num.max(effects, 1)
+    let slots = runs * 8
+    let state = gpu.buffer((TOTALS + runs * RUN_WORDS + slots * SLOT_WORDS) * 4, compute_read: true, compute_write: true, storage: true)?
+    let trail = gpu.buffer((trails + trails * points * 3) * 4, compute_read: true, compute_write: true, storage: true)?
+    let staging = gpu.staging(std.num.max(state.bytes, trails * 4) + 1_048_576)?
+    let dark = gpu.texture(platform.TextureSpec { width: 1, height: 1, format: .R32Float })?
+    let s = Sim {
+        budget, room, runs, slots, trails, points
+        pool: gpu.buffer(room * PARTICLE * 4, compute_read: true, compute_write: true, storage: true)?
+        spare: gpu.buffer(room * PARTICLE * 4, compute_read: true, compute_write: true, storage: true)?
+        born: gpu.buffer(room * PARTICLE * 4, compute_read: true, compute_write: true)?
+        state, trail, staging, dark
+        work: gpu.buffer(64, compute_write: true)?
+        args: gpu.buffer(256, compute_write: true, indirect: true)?
+        events: gpu.buffer(EVENT * 16, compute_write: true)?
+        book: gpu.buffer(64, compute_read: true, storage: true)?
+        orders: gpu.buffer(65536, compute_read: true)?
+        incoming: gpu.buffer(PARTICLE * 4, compute_write: true)?
+        learned: 0, items: 0, children: 0, arrived: 0
+        point: gpu.sampler(smooth: false)?
+        shaders: Steps.load(mut gpu)?
+    }
+    let c = gpu.commands()?
+    let zeros = Vec.filled<u32>((state.bytes / 4).to_u64(), 0)
+    zeros[8] = trails
+    s.staging.u32s(gpu, state, 0, zeros)
+    let free: Vec<u32> = Vec.with_capacity(trails.to_u64())
+    for i in 0..trails { free.push(i) }
+    s.staging.u32s(gpu, trail, 0, free)
+    s.staging.image(gpu, dark, [0, 0, 0, 0])
+    s.staging.flush(gpu, mut c)
+    c.submit()?
+    s
+}
+
+fn Sim.close(mut gpu: platform.Gpu, move s: Sim) needs { platform.Native } {
+    let Sim { pool, spare, born, state, work, args, trail, events, book, orders, incoming, staging, dark, .. } = move s
+    for x in [pool, spare, born, state, work, args, trail, events, book, orders, incoming] { gpu.release_buffer(x) }
+    gpu.release_texture(dark)
+    gpu.release_staging(move staging)
+}
+
+/// Refuses an effect the shaders cannot play, by name, before it plays.
+fn check_effect(name: str, f: fx.Flat) fails { Trouble } {
+    if f.emitters() > MOST_EMITTERS {
+        fail Trouble.Unfit { effect: name.clone(), why: "it has ${f.emitters()} emitters with its children, and the card takes $MOST_EMITTERS. Split it into two effects" }
+    }
+    for i in 0..f.emitters() {
+        let row = f.row(i)
+        if row.parent != fx.NONE && row.count.hi > MOST_CHILDREN && row.fed_on != 8 {
+            fail Trouble.Unfit { effect: name.clone(), why: "one event feeds up to ${row.count.hi} particles, and the card takes $MOST_CHILDREN. Use a burst of an emitter of its own" }
+        }
+        let deep: u32 = 0
+        let up = row.parent
+        while up != fx.NONE {
+            deep += 1
+            up = f.row(up).parent
+        }
+        if deep >= fx.MOST_LEVELS { fail Trouble.Unfit { effect: name.clone(), why: "its emitters feed one another more than ${fx.MOST_LEVELS} deep" } }
+    }
+}
+
+/// Puts the flat forms of new effects on the card, and makes room for what they can do.
+fn Sim.learn(mut s: Sim, mut gpu: platform.Gpu, stage: fx.Stage) needs { platform.Native } fails { Trouble, platform.Error } {
+    if stage.learned() == s.learned { return }
+    let children: u32 = 0
+    let watches = false
+    for i in 0..stage.learned() {
+        let f = stage.flat(fx.Kind { index: i.to_u32() })
+        check_effect(stage.name(fx.Kind { index: i.to_u32() }), f)?
+        for e in 0..f.emitters() {
+            let row = f.row(e)
+            if row.raises & 5 != 0 { watches = true }
+            let n: u32 = 0
+            for k in 0..f.emitters() { if f.row(k).parent == e { n += 1 } }
+            children = std.num.max(children, n)
+        }
+    }
+    let words = stage.book()
+    let bytes = (words.len() * 4).to_u32()
+    if bytes > s.book.bytes {
+        gpu.release_buffer(s.book)
+        s.book = gpu.buffer(bytes * 2, compute_read: true, storage: true)?
+    }
+    s.make_staging(gpu, bytes + 4096)?
+    let c = gpu.commands()?
+    s.staging.u32s(gpu, s.book, 0, words)
+    s.staging.flush(gpu, mut c)
+    c.submit()?
+    if s.items == 0 || children > s.children {
+        // Births by rate and burst come in at most 65,536 chunks and one more for each job.
+        let items = 65536 + s.slots.to_u64() * 8 + s.room.to_u64() * 2 * children.to_u64()
+        if items > MOST_ITEMS.to_u64() {
+            fail Trouble.TooSmall { what: "a budget of ${s.budget} with emitters that feed $children others", fix: "use a budget of at most ${(MOST_ITEMS - 65536 - s.slots * 8) / 2 / children - ARRIVALS}" }
+        }
+        s.items = items.to_u32()
+        s.children = children
+        gpu.release_buffer(s.work)
+        s.work = gpu.buffer((s.room * 2 + s.items * 2 + 16 + BLOCKS) * 4, compute_write: true)?
+    }
+    if watches && s.events.bytes < s.room * 2 * EVENT {
+        gpu.release_buffer(s.events)
+        s.events = gpu.buffer(s.room * 2 * EVENT, compute_write: true)?
+    }
+    s.learned = stage.learned()
+}
+
+fn Sim.make_staging(mut s: Sim, gpu: platform.Gpu, bytes: u32) needs { platform.Native } fails { platform.Error } {
+    if s.staging.bytes >= bytes.to_u64() { return }
+    let bigger = gpu.staging(bytes + bytes / 2)?
+    std.mem.swap(mut s.staging, mut bigger)
+    gpu.release_staging(move bigger)
+}
+
+/// What a pass writes, and what it runs over.
+@derive(Copy)
+enum Groups { Fixed(u32), From(u32) }
+
+/// The words of `Setup` in `shaders/layout.slang`.
+struct Setup { words: [u32; 16] }
+
+const FROM: u64 = 9
+
+fn Sim.setup(s: Sim, order: fx.Order) -> Setup {
+    let counts = s.room * 2 + 4
+    let totals = counts + s.items + 4
+    Setup { words: [order.at, 0, s.room + 2, counts, totals, totals + s.items + 4, TOTALS, TOTALS + s.runs * RUN_WORDS, 0, 0, 0, 0, 1, s.trails, s.points, order.arriving] }
+}
+
+/// A pass of one thread, or of one for each run.
+fn Sim.clerk(s: Sim, mut c: platform.Commands, x: platform.ComputePipeline, how: Groups) needs { platform.Native } {
+    // A pass that reads its group count from `args` cannot write them.
+    let p = c.compute([], [s.state, s.work, if how is .From(_) { s.trail } else { s.args }])
+    p.bind(x)
+    p.buffers([s.book, s.orders])
+    finish(move p, s, how)
+}
+
+fn finish(move p: platform.ComputePass, s: Sim, how: Groups) needs { platform.Native } {
+    match how {
+        .Fixed(n) => p.dispatch(n)
+        .From(which) => p.dispatch_indirect(s.args, which * 12)
+    }
+    p.end()
+}
+
+/// A pass over particles, items or births. `a` and `b` are what it reads from and writes to.
+fn Sim.crowd(s: Sim, mut c: platform.Commands, x: platform.ComputePipeline, a: platform.Buffer, b: platform.Buffer, depth: platform.Texture, how: Groups) needs { platform.Native } {
+    let p = c.compute([], [s.state, s.work, a, b, s.trail, s.events])
+    p.bind(x)
+    p.textures([platform.Sampled { texture: depth, sampler: s.point }])
+    p.buffers([s.book, s.orders])
+    finish(move p, s, how)
+}
+
+/// Adds up a list in `work`. `n` is the word of `state` that holds its length.
+fn Sim.add_up(s: Sim, mut c: platform.Commands, mut u: Setup, from_: u32, to: u32, n: u32, mask: u32, groups: u32) needs { platform.Native } {
+    u.words[FROM] = from_
+    u.words[FROM + 1] = to
+    u.words[FROM + 2] = n
+    u.words[FROM + 3] = mask
+    c.compute_uniform(0, u.words)
+    for (x, how) in [(s.shaders.sum_blocks, Groups.From(groups)), (s.shaders.sum_over, Groups.Fixed(1)), (s.shaders.sum_inside, Groups.From(groups))] {
+        let p = c.compute([], [s.state, s.work])
+        p.bind(x)
+        finish(move p, s, how)
+    }
+}
+
+/// Plays what the stage has written since the last call. Afterwards `pool` holds the particles.
+fn Sim.play(mut s: Sim, mut gpu: platform.Gpu, mut c: platform.Commands, mut stage: fx.Stage, seen: Option<Seen>) needs { platform.Native } fails { Trouble, platform.Error } {
+    s.learn(mut gpu, stage)?
+    if stage.budget > s.budget {
+        fail Trouble.TooSmall { what: "the stage's budget of ${stage.budget}", fix: "open Vfx after setting it, or keep it at ${s.budget} or below" }
+    }
+    let orders = stage.take_orders()
+    if orders.list.len() == 0 { return }
+    for o in orders.list {
+        if o.runs > s.runs || o.slots > s.slots {
+            fail Trouble.TooSmall { what: "${o.runs} effects at once", fix: "open Vfx with a larger `effects`, which is ${s.runs} now" }
+        }
+        s.arrived = o.arriving + if o.steps { 0 } else { s.arrived }
+        if s.arrived > ARRIVALS {
+            fail Trouble.TooSmall { what: "a warm-up that brings ${s.arrived} particles", fix: "keep what starts in one step below $ARRIVALS particles, or shorten its warm_up" }
+        }
+        if o.steps { s.arrived = 0 }
+    }
+    s.upload(mut gpu, mut c, move orders.words, move orders.particles, orders.past)?
+    let depth = s.dark
+    let view = [0.0f32; 40]
+    if seen is .Some(x) {
+        depth = x.depth
+        let there = platform.matrix(x.to_clip)
+        let back = platform.matrix((x.to_clip.try_inverse() ?? math.Mat4.IDENTITY))
+        for i in 0..16 {
+            view[i] = there[i]
+            view[i + 16] = back[i]
+        }
+        for (i, v) in [(32u64, x.eye.x), (33u64, x.eye.y), (34u64, x.eye.z), (36u64, 1.0 / depth.width.to_f32()), (37u64, 1.0 / depth.height.to_f32()), (38u64, 1.0f32)] { view[i] = v }
+    }
+    let bits: [u32; 40] = [0; 40]
+    for i in 0..40 { bits[i] = view[i].to_bits() }
+    c.compute_uniform(1, bits)
+    let came: u32 = 0
+    for o in orders.list {
+        s.play_one(mut c, o, came, depth)
+        came += o.arriving
+        if o.steps { std.mem.swap(mut s.pool, mut s.spare) }
+    }
+}
+
+fn Sim.upload(mut s: Sim, mut gpu: platform.Gpu, mut c: platform.Commands, move words: Vec<u32>, move particles: Vec<u32>, past: Vec<f32>) needs { platform.Native } fails { platform.Error } {
+    let base = words.len().to_u32()
+    for x in past { words.push(x.to_bits()) }
+    for i in 0..particles.len() / 16 { if particles[i * 16 + 10] != fx.NONE { particles[i * 16 + 10] += base } }
+    let bytes = (words.len() * 4).to_u32()
+    let more = (particles.len() * 4).to_u32()
+    if bytes > s.orders.bytes {
+        gpu.release_buffer(s.orders)
+        s.orders = gpu.buffer(bytes * 2, compute_read: true)?
+    }
+    if more > s.incoming.bytes {
+        gpu.release_buffer(s.incoming)
+        s.incoming = gpu.buffer(more * 2, compute_write: true)?
+    }
+    s.make_staging(gpu, bytes + more + 4096)?
+    s.staging.u32s(gpu, s.orders, 0, words)
+    if more > 0 { s.staging.u32s(gpu, s.incoming, 0, particles) }
+    s.staging.flush(gpu, mut c)
+}
+
+/// The places of group counts in `args`, as `shaders/clerk.slang` numbers them.
+const A_ALL: u32 = 0
+const A_ALL_SUM: u32 = 1
+const A_CLEAR: u32 = 2
+const A_CLEAR_SUM: u32 = 3
+const A_CLEAR_ONE: u32 = 4
+const A_ITEMS: u32 = 5
+const A_ITEMS_SUM: u32 = 6
+const A_BEAR: u32 = 7
+const A_KEEP: u32 = 8
+const A_JOIN: u32 = 9
+
+fn Sim.play_one(s: Sim, mut c: platform.Commands, o: fx.Order, came: u32, depth: platform.Texture) needs { platform.Native } {
+    let u = s.setup(o)
+    let x = s.shaders
+    let marks = u.words[1]
+    let sums = u.words[2]
+    let by_run = (o.runs + 15) / 16
+    c.compute_uniform(0, u.words)
+    s.clerk(mut c, x.begin, .Fixed(1))
+    if o.arriving > 0 {
+        u.words[FROM] = came
+        c.compute_uniform(0, u.words)
+        s.crowd(mut c, x.arrive, s.pool, s.incoming, depth, .Fixed((o.arriving + 63) / 64))
+    }
+
+    if !o.fits { return }
+
+    // The budget. What takes particles out at once runs over nothing in most steps.
+    s.clerk(mut c, x.want, .Fixed(by_run))
+    s.clerk(mut c, x.share, .Fixed(1))
+    s.clerk(mut c, x.thin, .Fixed(by_run))
+    s.clerk(mut c, x.press, .Fixed(1))
+    s.crowd(mut c, x.mark, s.pool, s.spare, depth, .From(A_CLEAR))
+    s.add_up(mut c, mut u, marks, sums, 0, 1, A_CLEAR_SUM)
+    s.clerk(mut c, x.trim, .From(A_CLEAR_ONE))
+    s.crowd(mut c, x.drop, s.pool, s.spare, depth, .From(A_CLEAR))
+    if !o.steps { return }
+
+    s.crowd(mut c, x.move_, s.pool, s.spare, depth, .From(A_ALL))
+    s.add_up(mut c, mut u, marks, sums, 0, 1, A_ALL_SUM)
+    s.clerk(mut c, x.tally, .Fixed(1))
+    for level in 0..o.levels {
+        u.words[8] = level
+        c.compute_uniform(0, u.words)
+        s.clerk(mut c, x.items, .Fixed(1))
+        s.crowd(mut c, x.count, s.pool, s.born, depth, .From(A_ITEMS))
+        s.add_up(mut c, mut u, u.words[3], u.words[4], G_ITEMS, fx.NONE, A_ITEMS_SUM)
+        s.clerk(mut c, x.allot, .Fixed(1))
+        s.crowd(mut c, x.bear, s.pool, s.born, depth, .From(A_BEAR))
+    }
+    s.clerk(mut c, x.place, .Fixed(1))
+    s.crowd(mut c, x.keep, s.pool, s.spare, depth, .From(A_KEEP))
+    s.crowd(mut c, x.join, s.born, s.spare, depth, .From(A_JOIN))
+}

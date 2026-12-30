@@ -1,0 +1,489 @@
+/// The pictures, the sort and the light of what the card draws.
+namespace vfx
+
+/// How bright smoke is in light that comes from everywhere alike, over all puffs, weighed by how much
+/// each pixel shows. 1 is as bright as its colour says.
+fn brightness(gpu: platform.Gpu, p: Painter) -> f32 needs { platform.Native } fails { platform.Error } {
+    let sum: f32 = 0.0
+    let total: f32 = 0.0
+    for t in 0..16u32 {
+        let front = gpu.read_texture(p.lit_front, t)?
+        let back = gpu.read_texture(p.lit_back, t)?
+        for i in 0..(SMOKE * SMOKE).to_u64() {
+            let u = ((i % SMOKE.to_u64()).to_f32() + 0.5) / 32.0 - 1.0
+            let v = 1.0 - ((i / SMOKE.to_u64()).to_f32() + 0.5) / 32.0
+            let k = fx.sprite_cover(3, u, v, t)
+            let light: f32 = 0.0
+            for c in 0..3u64 { light += (front[i * 4 + c].to_f32() + back[i * 4 + c].to_f32()) / 255.0 * 2.0 / 6.0 }
+            sum += light * k
+            total += k
+        }
+    }
+    sum / total
+}
+
+@tag("vfx")
+test "smoke in even light is as bright as its colour" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let gpu = platform.Gpu.open(p, how(.Direct3d12))?
+        defer gpu.close()
+        let stage = fx.Stage.new()
+        let card = Vfx.open(mut gpu, mut stage, effects: 1)?
+        let b = brightness(gpu, card.painter)?
+        assert (b - 1.0).abs() < 0.03
+        Vfx.close(mut gpu, move card)
+        assert p.complaints() == []
+    }
+}
+
+/// A stage, its card and a target to draw in, for a test that looks at pixels.
+fn picture_of(mut gpu: platform.Gpu, mut stage: fx.Stage, mut card: Vfx, view: View, around: Around, style: Style, back: [f32; 4]) -> Vec<f32> needs { platform.Native } fails { platform.Error, Trouble } {
+    let t = gpu.texture(platform.TextureSpec { width: view.width, height: view.height, format: .Rgba16Float, uses: platform.TextureUse { sampled: true, target: true } })?
+    let c = gpu.commands()?
+    let made = try { card.play(mut gpu, mut c, mut stage)?; card.look(mut gpu, mut c, stage, view, around, style)? }
+    c.render([platform.ColorTarget { texture: t, clear: .Some(back) }]).end()
+    let drawn = try card.draw(mut gpu, mut c, t)
+    c.submit()?
+    if made is .Err(e) { fail e }
+    if drawn is .Err(e) { fail e }
+    let bytes = gpu.read_texture(t)?
+    gpu.release_texture(t)
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 2 { out.push(from_half(bytes[i * 2].to_u32() | (bytes[i * 2 + 1].to_u32() << 8))) }
+    out
+}
+
+fn from_half(h: u32) -> f32 {
+    let e = (h >> 10) & 31
+    let m = (h & 1023).to_f32() / 1024.0
+    let x = if e == 0 { m * 0.00006103515625 } else { (1.0 + m) * std.f32.pow(2.0, e.to_f32() - 15.0) }
+    if h & 0x8000 != 0 { 0.0 - x } else { x }
+}
+
+/// One particle that stays where it is and fills the middle of the picture.
+fn still(sprite: fx.Sprite, blend: fx.Blend, color: sack.Color) -> fx.Effect {
+    fx.Effect { name: "still", space: .Two, emitters: [fx.Emitter { bursts: [fx.burst(1)], life: fx.just(100.0), size: fx.just(4.0), color: fx.gradient([(0.0, color)]), sprite, blend }] }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "layers draw over one another by their number, whichever effect began first, and can be drawn apart" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            let stage = fx.Stage.new()
+            let red = stage.learn(still(.Dot, .Cover, sack.Color.rgb(1.0, 0.0, 0.0)))
+            let blue = stage.learn(still(.Dot, .Cover, sack.Color.rgb(0.0, 0.0, 1.0)))
+            let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+            stage.burst(blue, sack.Transform3 {}, layer: 7)
+            stage.burst(red, sack.Transform3 {}, layer: 3)
+            stage.step()
+            let view = View.plane(math.Vec2.ZERO, 4.0, 32, 32)
+            let middle: u64 = (16 * 32 + 16) * 4
+            let both = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style {}, [0.0, 0.0, 0.0, 1.0])?
+            assert both[middle] < 0.01 && both[middle + 2] > 0.99
+            let low = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style { highest: 5 }, [0.0, 0.0, 0.0, 1.0])?
+            assert low[middle] > 0.99 && low[middle + 2] < 0.01
+            let none = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style { lowest: 8 }, [0.25, 0.0, 0.0, 1.0])?
+            assert none[middle] == 0.25 && none[middle + 2] == 0.0
+            Vfx.close(mut gpu, move card)
+        }
+        assert p.complaints() == []
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "what adds light adds it and what covers covers, in both orders of blending" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let gpu = platform.Gpu.open(p, how(.Direct3d12))?
+        defer gpu.close()
+        let stage = fx.Stage.new()
+        let half = stage.learn(still(.Dot, .Cover, sack.Color { r: 0.8, g: 0.4, b: 0.0, a: 0.5 }))
+        let glow = stage.learn(still(.Dot, .Add, sack.Color { r: 0.0, g: 0.0, b: 2.0, a: 0.5 }))
+        let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+        stage.burst(half, sack.Transform3 {}, layer: 1)
+        stage.burst(glow, sack.Transform3 {}, layer: 2)
+        stage.step()
+        let view = View.plane(math.Vec2.ZERO, 4.0, 32, 32)
+        let at: u64 = (16 * 32 + 16) * 4
+        for order in [Order.Sorted, .Weighted] {
+            let x = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style { order }, [0.2, 0.2, 0.2, 1.0])?
+            // Half of the colour and half of what is behind, and then the light on top.
+            assert (x[at] - 0.5).abs() < 0.01 && (x[at + 1] - 0.3).abs() < 0.01 && (x[at + 2] - 1.1).abs() < 0.02
+        }
+        Vfx.close(mut gpu, move card)
+        assert p.complaints() == []
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a small room for quads is filled to the last one and never passed, and the sort loses none" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            let stage = fx.Stage.new()
+            let kind = stage.learn(fx.Effect { name: "many", budget: 20000, emitters: [fx.Emitter { bursts: [fx.burst(9000)], life: fx.just(9.0), shape: .Box { half: math.Vec3.splat(2.0) } }] })
+            for (room, want) in [(0u32, 9000u32), (1000, 1000), (9000, 9000)] {
+                let s = fx.Stage.new()
+                let _ = s.learn(fx.Effect { name: "many", budget: 20000, emitters: [fx.Emitter { bursts: [fx.burst(9000)], life: fx.just(9.0), shape: .Box { half: math.Vec3.splat(2.0) } }] })
+                let card = Vfx.open(mut gpu, mut s, effects: 8, quads: room)?
+                s.burst(kind, sack.Transform3 {})
+                s.step()
+                let view = View.looking(math.Vec3.new(0.0, 0.0, 9.0), math.Vec3.ZERO, 1.0, 64, 64)
+                let _ = picture_of(mut gpu, mut s, mut card, view, Around {}, Style {}, [0.0; 4])?
+                assert card.quads(gpu)? == (want, 9000)
+                let e = card.sort_errors(gpu, view)?
+                // 65,535 steps over a range of 200,000 to 1 are 0.019% each.
+                assert e.quads == want.to_u64() && e.worst < 0.0002
+                Vfx.close(mut gpu, move card)
+            }
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// `n` lights that reach 2 units, in a box.
+fn bulb(n: u32, wide: f32) -> fx.Effect {
+    fx.Effect { name: "bulbs", emitters: [fx.Emitter { bursts: [fx.burst(n)], life: fx.just(9.0), shape: .Box { half: math.Vec3.splat(wide) }, look: .Light { range: 2.0 } }] }
+}
+
+/// The lights in the list, as place, range and the sum of their colours.
+fn lights(gpu: platform.Gpu, card: Vfx) -> Vec<(math.Vec3, f32, f32)> needs { platform.Native } fails { platform.Error } {
+    let n = gpu.read_u32(card.lamps(), 0, 1)?[0]
+    let out: Vec<(math.Vec3, f32, f32)> = []
+    if n == 0 { return out }
+    let w = gpu.read_u32(card.lamps(), LAMP_AT, n * LAMP_WORDS)?
+    for i in 0..n.to_u64() {
+        let o = i * 16
+        out.push((math.Vec3.new(number(w, o), number(w, o + 1), number(w, o + 2)), number(w, o + 3), number(w, o + 4) + number(w, o + 5) + number(w, o + 6)))
+    }
+    out
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "lights of particles merge into few, none of their light is lost, and the scene's stay as they are" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            let stage = fx.Stage.new()
+            let tight = stage.learn(bulb(50, 0.02))
+            let wide = stage.learn(bulb(3000, 40.0))
+            let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+            let view = View.looking(math.Vec3.new(0.0, 0.0, 9.0), math.Vec3.ZERO, 1.0, 64, 64)
+            stage.burst(tight, sack.Transform3 { pos: math.Vec3.new(0.3, 0.3, 0.3) })
+            stage.step()
+            let lamp = Lamp { pos: math.Vec3.X, color: sack.Color.rgb(0.5, 0.25, 0.25), range: 7.0 }
+            let _ = picture_of(mut gpu, mut stage, mut card, view, Around { lamps: [lamp] }, Style {}, [0.0; 4])?
+            let few = lights(gpu, card)?
+            // Fifty bulbs in a box of 4 cm sit in one cell, or in a few when it has a side between them.
+            assert few.len() >= 2 && few.len() <= 9
+            assert few[0].0 == math.Vec3.X && few[0].1 == 7.0 && few[0].2 == 1.0
+            let sum: f32 = 0.0
+            for l in few[1..few.len()] {
+                sum += l.2
+                assert l.0.distance(math.Vec3.splat(0.3)) < 0.04
+            }
+            assert (sum - 150.0).abs() < 0.5
+            // Far more lights than there is room for: still bounded, and all of the light is there.
+            stage.burst(wide, sack.Transform3 {})
+            stage.step()
+            let _ = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style {}, [0.0; 4])?
+            let many = lights(gpu, card)?
+            assert many.len() == 256
+            let sum: f32 = 0.0
+            for l in many { sum += l.2 }
+            assert (sum - 9150.0).abs() < 30.0
+            Vfx.close(mut gpu, move card)
+        }
+        assert p.complaints() == []
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "smoke in a fog grid keeps its mass, and smoke that adds light gives it off instead" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            for blend in [fx.Blend.Cover, .Add] {
+                let stage = fx.Stage.new()
+                let kind = stage.learn(fx.Effect { name: "ball", emitters: [fx.Emitter { bursts: [fx.burst(1)], life: fx.just(9.0), size: fx.just(2.0), look: .Volume { density: 3.0 }, blend }] })
+                let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+                stage.burst(kind, sack.Transform3 { pos: math.Vec3.new(0.2, -0.1, 0.0) })
+                stage.step()
+                let view = View.looking(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, 1.0, 128, 128)
+                let sums = gpu.buffer(16, compute_write: true)?
+                let weigh = gpu.compute(weigh_cs())?
+                let staging = gpu.staging(1024)?
+                let sampler = gpu.sampler(smooth: false)?
+                let c = gpu.commands()?
+                staging.u32s(gpu, sums, 0, [0, 0, 0, 0])
+                staging.flush(gpu, mut c)
+                let made = try {
+                    card.play(mut gpu, mut c, mut stage)?
+                    card.look(mut gpu, mut c, stage, view, Around {})?
+                    card.smoke(mut gpu, mut c, FogGrid { across: 64, down: 64, slices: Slices.growing(1.0, 20.0), detail: 0.0 })?
+                }
+                if made is .Ok(smoke) {
+                    let wide = 2.0 * std.f32.tan(0.5)
+                    let numbers: [f32; 8] = [64.0, 64.0, 64.0, 0.0, 1.0, std.f32.ln(20.0), wide, wide]
+                    let bits: [u32; 8] = [0; 8]
+                    for i in 0..8 { bits[i] = numbers[i].to_bits() }
+                    c.compute_uniform(0, bits)
+                    let pass = c.compute([], [sums])
+                    pass.bind(weigh)
+                    pass.textures([platform.Sampled { texture: smoke.media, sampler }, platform.Sampled { texture: smoke.glow, sampler }])
+                    pass.dispatch(16, 16, 16)
+                    pass.end()
+                }
+                c.submit()?
+                if made is .Err(e) { fail e }
+                let w = gpu.read_u32(sums, 0, 2)?
+                // The integral of 3 * (1 - d * d) ^ 2 over a ball of radius 1: 3 * 4 * pi * 8 / 105.
+                let mass = 2.8723
+                let (thick, light) = (w[0].to_f32() / 1000000.0, w[1].to_f32() / 1000000.0)
+                if blend == .Cover { assert (thick / mass - 1.0).abs() < 0.02 && light == 0.0 } else { assert (light / mass - 1.0).abs() < 0.02 && thick == 0.0 }
+                gpu.release_staging(move staging)
+                Vfx.close(mut gpu, move card)
+            }
+        }
+        assert p.complaints() == []
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a solid particle is drawn with its colour and light, and hides behind what is closer" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            let stage = fx.Stage.new()
+            let kind = stage.learn(fx.Effect { name: "chip", emitters: [fx.Emitter { bursts: [fx.burst(1)], life: fx.just(9.0), size: fx.just(2.0), look: .Model { model: 0 }, blend: .Cover, color: fx.gradient([(0.0, sack.Color.rgb(0.5, 0.25, 1.0))]) }] })
+            let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+            // A square that faces +Z.
+            let vertices = gpu.buffer(96, vertex: true)?
+            let indices = gpu.buffer(24, index: true)?
+            let staging = gpu.staging(4096)?
+            let depth = gpu.texture(platform.TextureSpec { width: 32, height: 32, format: .Depth32, uses: platform.TextureUse { sampled: true, target: true } })?
+            let t = gpu.texture(platform.TextureSpec { width: 32, height: 32, format: .Rgba16Float, uses: platform.TextureUse { sampled: true, target: true } })?
+            card.meshes(mut gpu, [Mesh { vertices, indices, count: 6 }])?
+            stage.burst(kind, sack.Transform3 {})
+            stage.step()
+            let view = View.looking(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, 1.0, 32, 32)
+            // The square is 5 away, at a depth of 0.01. A wall at 0.02 is in front of it.
+            for (wall, want) in [(0.0f32, 0.25f32), (0.02, 0.0)] {
+                let c = gpu.commands()?
+                staging.f32s(gpu, vertices, 0, [-0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 0.5, -0.5, 0.0, 0.0, 0.0, 1.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, -0.5, 0.5, 0.0, 0.0, 0.0, 1.0])
+                staging.u32s(gpu, indices, 0, [0, 1, 2, 0, 2, 3])
+                staging.flush(gpu, mut c)
+                let half = sack.Color.rgb(0.5, 0.5, 0.5)
+                let made = try { card.play(mut gpu, mut c, mut stage)?; card.look(mut gpu, mut c, stage, view, Around { sky: half, ground: half })? }
+                c.render([platform.ColorTarget { texture: t, clear: .Some([0.0, 0.0, 0.0, 1.0]) }], .Some(platform.DepthTarget { texture: depth, clear: .Some(wall), keep: true })).end()
+                card.draw_solids(mut gpu, mut c, t, depth)
+                c.submit()?
+                if made is .Err(e) { fail e }
+                let bytes = gpu.read_texture(t)?
+                let at: u64 = (16 * 32 + 16) * 8
+                assert (from_half(bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)) - want).abs() < 0.001
+            }
+            gpu.release_staging(move staging)
+            Vfx.close(mut gpu, move card)
+        }
+        assert p.complaints() == []
+    }
+}
+
+@tag("vfx")
+test "the engine's cameras see the same through a view" {
+    let v = View.of(sack.Eye3 { pos: math.Vec3.new(1.0, 2.0, 5.0), target: math.Vec3.new(1.0, 2.0, 0.0), fov: 90.0 }, 200, 100)
+    // Half a right angle up at a distance of 1 is 1 up, over 50 pixels.
+    assert (v.pixel - 0.02).abs() < 0.0001 && v.ahead.distance(math.Vec3.NEG_Z) < 0.0001 && v.right.distance(math.Vec3.X) < 0.0001
+    // Depth is near over distance, and what turns it back into a distance agrees.
+    assert (v.depth_at(5.0) - 0.01).abs() < 0.00001
+    let k = v.depth_of()
+    assert (1.0 / (k[0] * v.depth_at(7.0) + k[1]) - 7.0).abs() < 0.001 && k[2] == 1.0
+    let flat = View.of_2d(sack.Camera2 { pos: math.Vec2.new(30.0, 4.0), zoom: 2.0 })
+    assert flat.pixel == 0.5 && flat.width == 1280 && flat.flat
+    let sides = flat.sight()
+    // 640 pixels to each side are 320 units.
+    assert sides.sides[0][0] > 0.0 && (sides.sides[0][0] * (30.0 - 320.0) + sides.sides[0][3]).abs() < 0.01
+    let k = flat.depth_of()
+    assert (k[0] * flat.depth_at(60.0) + k[1] - 60.0).abs() < 0.01 && k[2] == 0.0
+}
+
+/// The mean of the red channel over the middle rows of the left and of the right half.
+fn halves(x: Vec<f32>, side: u64) -> (f32, f32) {
+    let sums: [f32; 2] = [0.0, 0.0]
+    for y in side * 3 / 8..side * 5 / 8 {
+        for i in side / 8..side * 7 / 8 { sums[if i < side / 2 { 0u64 } else { 1u64 }] += x[(y * side + i) * 4] }
+    }
+    let n = (side / 4 * (side * 3 / 8)).to_f32()
+    (sums[0] / n, sums[1] / n)
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a shadow map cuts through smoke by the pixel, lamps fall off as stated, and a puff has a bright side" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            let stage = fx.Stage.new()
+            let grey = fx.gradient([(0.0, sack.Color.WHITE)])
+            let sheet = stage.learn(fx.Effect { name: "sheet", emitters: [fx.Emitter { bursts: [fx.burst(1)], life: fx.just(99.0), size: fx.just(8.0), sprite: .Dot, blend: .Cover, color: grey.clone() }] })
+            let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+            stage.burst(sheet, sack.Transform3 {})
+            stage.step()
+            let view = View.looking(math.Vec3.new(0.0, 0.0, 4.0), math.Vec3.ZERO, 0.9, 64, 64)
+            let none = [0.0f32; 4]
+            let black = sack.Color.BLACK
+
+            // A map of two texels: something close to the sun on the left, and nothing on the right.
+            let map = gpu.texture(platform.TextureSpec { width: 2, height: 1, format: .R32Float })?
+            let staging = gpu.staging(4096)?
+            let c = gpu.commands()?
+            staging.image(gpu, map, [0, 0, 0, 0, 0, 0, 0x80, 0x3f])
+            staging.flush(gpu, mut c)
+            c.submit()?
+            gpu.release_staging(move staging)
+            let to_map = math.Mat4.orthographic_rh_zo(-2.0, 2.0, -2.0, 2.0, -10.0, 10.0)
+            let sun = Around { sun: math.Vec3.Z, sun_color: sack.Color.rgb(1.0, 1.0, 1.0), shadow: .Some(Shadow { map, to_clip: to_map, soft: 0.01 }), sky: black, ground: black }
+            let (dark, lit) = halves(picture_of(mut gpu, mut stage, mut card, view, sun, Style { lit_by: .Pixel }, none)?, 64)
+            assert dark < 0.01 && (lit - 0.6).abs() < 0.01
+
+            // A lamp two units in front of the middle, in light for each particle.
+            let lamp = Lamp { pos: math.Vec3.new(0.0, 0.0, 2.0), color: sack.Color.WHITE, range: 8.0, power: 5.0 }
+            let x = picture_of(mut gpu, mut stage, mut card, view, Around { sky: black, ground: black, lamps: [lamp] }, Style {}, none)?
+            // 0.6 * 5 / (4 * 1.5 + 1), and nearly nothing lost to the end of its range.
+            assert (x[(32 * 64 + 32) * 4] - 0.42857 * 0.9922).abs() < 0.004
+
+            // Smoke with the sun on its right.
+            let s = fx.Stage.new()
+            let puff = s.learn(fx.Effect { name: "puff", emitters: [fx.Emitter { bursts: [fx.burst(1)], life: fx.just(99.0), size: fx.just(3.4), sprite: .Puff, look: .Flipbook { columns: 4, rows: 4, fps: 0.0 }, blend: .Cover, color: grey }] })
+            let other = Vfx.open(mut gpu, mut s, effects: 8)?
+            s.burst(puff, sack.Transform3 {})
+            s.step()
+            let from_right = Around { sun: math.Vec3.X, sun_color: sack.Color.WHITE, sky: black, ground: black }
+            let (left, right) = halves(picture_of(mut gpu, mut s, mut other, view, from_right, Style {}, none)?, 64)
+            assert right > left * 1.3 && left > 0.0
+            Vfx.close(mut gpu, move other)
+            Vfx.close(mut gpu, move card)
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// A picture of `across` squares side by side, each of one colour.
+fn squares(colors: Vec<[u8; 3]>) -> image.Image {
+    let side: u32 = 16
+    let pixels: Vec<u8> = []
+    for _ in 0..side { for c in colors { for _ in 0..side { for x in [c[0], c[1], c[2], 255u8] { pixels.push(x) } } } }
+    image.Image { w: side * colors.len().to_u32(), h: side, pixels }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "a game's own pictures show by their number, and a sheet runs through its frames and blends them" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let gpu = platform.Gpu.open(p, how(b))?
+            defer gpu.close()
+            let stage = fx.Stage.new()
+            let plain = stage.learn(still(.Image(1), .Cover, sack.Color.WHITE))
+            // Two frames, one a second. Each particle starts at a frame of its own.
+            let sheet = still(.Image(0), .Cover, sack.Color.WHITE)
+            sheet.emitters[0].look = .Flipbook { columns: 2, rows: 1, fps: 1.0 }
+            let sheet = stage.learn(sheet)
+            let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+            card.pictures(mut gpu, [squares([[255, 0, 0], [0, 0, 255]]), squares([[0, 255, 0]])])?
+            let view = View.plane(math.Vec2.ZERO, 3.0, 32, 32)
+            let at: u64 = (16 * 32 + 16) * 4
+            stage.burst(plain, sack.Transform3 {}, layer: 1)
+            stage.step()
+            let x = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style {}, [0.0; 4])?
+            assert x[at] < 0.01 && x[at + 1] > 0.99 && x[at + 2] < 0.01
+            stage.burst(sheet, sack.Transform3 {}, layer: 2)
+            let reds: Vec<f32> = []
+            for _ in 0..4 {
+                for _ in 0..30 { stage.step() }
+                let x = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style {}, [0.0; 4])?
+                // Red and blue share the light, whatever the mix.
+                assert (x[at] + x[at + 2] - 1.0).abs() < 0.01 && x[at + 1] < 0.01
+                reds.push(x[at])
+            }
+            // Half a second apart, half of a frame further: after a whole second the other colour shows.
+            assert (reds[0] + reds[2] - 1.0).abs() < 0.03 && (reds[1] + reds[3] - 1.0).abs() < 0.03
+            assert (reds[0] - reds[1]).abs() > 0.4 || (reds[1] - reds[2]).abs() > 0.4
+            Vfx.close(mut gpu, move card)
+        }
+        assert p.complaints() == []
+    }
+}
+
+@tag("vfx")
+@timeout(ms: 120000)
+test "between two steps a particle is shown on its way, and one that is not born yet is not shown" {
+    provide { platform.Native } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let gpu = platform.Gpu.open(p, how(.Vulkan))?
+        defer gpu.close()
+        let stage = fx.Stage.new()
+        let kind = stage.learn(fx.Effect { name: "bullet", emitters: [fx.Emitter { bursts: [fx.burst(1), fx.burst(1, at: 0.1)], life: fx.just(9.0), speed: fx.just(6.0) }] })
+        let card = Vfx.open(mut gpu, mut stage, effects: 8)?
+        stage.burst(kind, sack.Transform3 {})
+        for _ in 0..3 { stage.step() }
+        let view = View.looking(math.Vec3.new(0.0, 0.0, 9.0), math.Vec3.ZERO, 1.0, 32, 32)
+        // Three steps at 6 units a second are 0.3, and half a step back is 0.05 less.
+        for (lag, want) in [(0.0f32, 0.3f32), (fx.STEP * 0.5, 0.25)] {
+            let _ = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style { lag }, [0.0; 4])?
+            assert card.quads(gpu)? == (1, 1)
+            assert (number(gpu.read_u32(card.painter.quads, 0, 16)?, 1) - want).abs() < 0.0001
+        }
+        // The second one is born during the seventh step, at its start.
+        for _ in 0..4 { stage.step() }
+        for (lag, want) in [(0.0f32, 2u32), (fx.STEP, 2)] {
+            let _ = picture_of(mut gpu, mut stage, mut card, view, Around {}, Style { lag }, [0.0; 4])?
+            assert card.quads(gpu)?.0 == want
+        }
+        // A stream of two a step: the last was born at the end of the step, and the one before in its middle.
+        let stream = fx.Stage.new()
+        let kind = stream.learn(fx.Effect { name: "stream", emitters: [fx.Emitter { rate: 120.0, life: fx.just(9.0) }] })
+        let other = Vfx.open(mut gpu, mut stream, effects: 8)?
+        stream.burst(kind, sack.Transform3 {})
+        for _ in 0..5 { stream.step() }
+        for (lag, want) in [(0.0f32, 10u32), (fx.STEP * 0.25, 9), (fx.STEP * 0.75, 8)] {
+            let _ = picture_of(mut gpu, mut stream, mut other, view, Around {}, Style { lag }, [0.0; 4])?
+            assert other.quads(gpu)?.0 == want
+        }
+        Vfx.close(mut gpu, move other)
+        Vfx.close(mut gpu, move card)
+        assert p.complaints() == []
+    }
+}

@@ -1,0 +1,136 @@
+/// Smoke in a fog grid: the volume particles of `engine/fx` as scattering, extinction and light for
+/// each cell of a grid in front of the camera.
+namespace vfx
+
+const PUFFS: u32 = 16 + 4096 * 8 + 3456 * 2 + 216 * 2 + 1_000_000
+const SHADE: u32 = 48
+
+/// Where the slices of a fog grid lie. The part `s` of its depth, from 0 to 1, is at the distance
+/// `scale * (exp(steep * s) - start)`.
+@derive(Copy)
+pub struct Slices {
+    pub scale: f32
+    pub steep: f32
+    pub start: f32
+    /// Distances run along the ray through a pixel, and not straight ahead.
+    pub by_ray: bool
+}
+
+/// Slices that grow by the same factor from `near` to `far`, as in the architecture document.
+pub fn Slices.growing(near: f32, far: f32) -> Slices { Slices { scale: near, steep: std.f32.ln(far / near), start: 0.0, by_ray: false } }
+
+/// Slices that start at the eye and reach `far` metres along every ray. `steep` 3.5 is what the
+/// package `air` uses.
+pub fn Slices.from_eye(far: f32, steep: f32 = 3.5) -> Slices { Slices { scale: far / (std.f32.exp(steep) - 1.0), steep, start: 1.0, by_ray: true } }
+
+/// A fog grid to write smoke into.
+@derive(Copy)
+pub struct FogGrid {
+    pub across: u32
+    pub down: u32
+    pub deep: u32 = 64
+    pub slices: Slices
+    /// What is in the grid already. Smoke is added to it. Red, green and blue scatter, and the fourth
+    /// is extinction, each for a metre. `.None` is clear air.
+    pub media: Option<platform.Texture> = .None
+    /// The light the grid gives off already.
+    pub glow: Option<platform.Texture> = .None
+    /// Lumps finer than the particles, so many to a metre. 0 leaves them out.
+    pub detail: f32 = 2.6
+}
+
+/// A grid with the smoke in it. Both are 3D textures of `Rgba16Float`.
+@derive(Copy)
+pub struct Smoke {
+    /// Scattering in red, green and blue, and extinction in the fourth, for a metre.
+    pub media: platform.Texture
+    /// Light that the smoke gives off for a metre, and in the fourth how much of the sun gets through
+    /// the smoke to the cell. Multiply the sun by it.
+    pub glow: platform.Texture
+}
+
+struct Fogger {
+    collect: platform.ComputePipeline, clear: platform.ComputePipeline, list_view: platform.ComputePipeline, list_box: platform.ComputePipeline
+    density: platform.ComputePipeline, shade: platform.ComputePipeline, fill: platform.ComputePipeline
+    puffs: platform.Buffer
+    thick: platform.Texture
+    lit: platform.Texture
+    empty: platform.Texture
+    spare: platform.Texture
+    smooth: platform.Sampler
+    media: Option<platform.Texture>
+    glow: Option<platform.Texture>
+    size: [u32; 3]
+}
+
+fn volume(x: u32, y: u32, z: u32) -> platform.TextureSpec {
+    platform.TextureSpec { width: x, height: y, layers: z, shape: .Volume, format: .Rgba16Float, uses: platform.TextureUse { sampled: true, compute_write: true } }
+}
+
+fn Fogger.open(mut gpu: platform.Gpu) -> Fogger needs { platform.Native } fails { platform.Error } {
+    let f = Fogger {
+        collect: gpu.compute(collect_puffs_cs())?, clear: gpu.compute(clear_puffs_cs())?, list_view: gpu.compute(list_view_cs())?, list_box: gpu.compute(list_box_cs())?
+        density: gpu.compute(box_density_cs())?, shade: gpu.compute(box_shade_cs())?, fill: gpu.compute(fill_fog_cs())?
+        puffs: gpu.buffer(PUFFS * 4, compute_write: true)?
+        thick: gpu.texture(volume(SHADE, SHADE, SHADE))?
+        lit: gpu.texture(volume(SHADE, SHADE, SHADE))?
+        empty: gpu.texture(platform.TextureSpec { width: 1, height: 1, layers: 1, shape: .Volume, format: .Rgba16Float })?
+        spare: gpu.texture(volume(1, 1, 1))?
+        smooth: gpu.sampler()?
+        media: .None, glow: .None, size: [0, 0, 0]
+    }
+    let staging = gpu.staging(1024)?
+    let c = gpu.commands()?
+    staging.image(gpu, f.empty, [0, 0, 0, 0, 0, 0, 0, 0])
+    staging.flush(gpu, mut c)
+    c.submit()?
+    gpu.release_staging(move staging)
+    f
+}
+
+fn Fogger.close(mut gpu: platform.Gpu, f: Fogger) needs { platform.Native } {
+    gpu.release_buffer(f.puffs)
+    for x in [f.thick, f.lit, f.empty, f.spare] { gpu.release_texture(x) }
+    if f.media is .Some(x) { gpu.release_texture(x) }
+    if f.glow is .Some(x) { gpu.release_texture(x) }
+}
+
+fn Fogger.fill(mut f: Fogger, mut gpu: platform.Gpu, mut c: platform.Commands, p: Painter, sim: Sim, g: FogGrid) -> Smoke needs { platform.Native } fails { platform.Error } {
+    let size: [u32; 3] = [g.across, g.down, g.deep]
+    if f.size != size {
+        if f.media is .Some(x) { gpu.release_texture(x) }
+        if f.glow is .Some(x) { gpu.release_texture(x) }
+        f.media = .Some(gpu.texture(volume(g.across, g.down, g.deep))?)
+        f.glow = .Some(gpu.texture(volume(g.across, g.down, g.deep))?)
+        f.size = size
+    }
+    let media = f.media ?? f.spare
+    let glow = f.glow ?? f.spare
+    let by_ray: f32 = if g.slices.by_ray { 1.0 } else { 0.0 }
+    let numbers: [f32; 8] = [g.across.to_f32(), g.down.to_f32(), g.deep.to_f32(), by_ray, g.slices.scale, g.slices.steep, g.slices.start, g.detail]
+    let bits: [u32; 8] = [0; 8]
+    for i in 0..8 { bits[i] = numbers[i].to_bits() }
+    c.compute_uniform(0, bits_of(p.show))
+    c.compute_uniform(1, bits)
+    let other = g.media ?? f.empty
+    let other_glow = g.glow ?? f.empty
+    let shade = (SHADE + 3) / 4
+    let steps: [(platform.ComputePipeline, platform.Texture, platform.Texture, platform.Texture, [u32; 3]); 7] = [
+        (f.clear, f.spare, f.thick, f.empty, [1, 1, 1])
+        (f.collect, f.spare, f.thick, f.empty, [0, 0, 0])
+        (f.list_box, f.spare, f.thick, f.empty, [1, 1, 1])
+        (f.list_view, f.spare, f.thick, f.empty, [4, 3, 6])
+        (f.density, f.thick, f.spare, f.empty, [shade, shade, shade])
+        (f.shade, f.lit, f.spare, f.thick, [shade, shade, shade])
+        (f.fill, media, glow, f.lit, [(g.across + 3) / 4, (g.down + 3) / 4, (g.deep + 3) / 4])
+    ]
+    for (x, a, b, read, n) in steps {
+        let pass = c.compute([platform.TextureWrite { texture: a }, platform.TextureWrite { texture: b }], [f.puffs, p.work])
+        pass.bind(x)
+        pass.textures([platform.Sampled { texture: other, sampler: f.smooth }, platform.Sampled { texture: other_glow, sampler: f.smooth }, platform.Sampled { texture: read, sampler: f.smooth }])
+        pass.buffers([sim.book, p.looks, sim.pool])
+        if n[0] == 0 { pass.dispatch_indirect(p.args, 0) } else { pass.dispatch(n[0], n[1], n[2]) }
+        pass.end()
+    }
+    Smoke { media, glow }
+}

@@ -1,0 +1,378 @@
+/// Draws what plays on the card.
+///
+/// A picture takes two calls. `Vfx.look` turns the particles into quads for one view, sorts them, and
+/// lists the lights they cast, so the scene can be lit by them. `Vfx.draw` puts the quads over the
+/// finished scene, in one indirect draw for all effects.
+namespace vfx
+
+const QUAD: u32 = 64
+/// Words before the lists in the work buffer.
+const HEAD: u32 = 16
+const LAMP_AT: u32 = 16
+const LAMP_WORDS: u32 = 16
+const MOST_LAMPS: u32 = 1024
+const LAMP_CELLS: u32 = 3456
+const LAMP_BUFFER: u32 = 16 + 16384 + 3456 * 64
+const MERGED: u32 = 256 * 12
+/// The side of the game's own pictures on the card.
+const PICTURE: u32 = 256
+const SHAPE: u32 = 128
+const SHAPES: u32 = 40
+const SMOKE: u32 = 64
+
+const A_DRAW: u32 = 16
+/// Where `Show.modes` is among its numbers.
+const MODES: u64 = 64
+
+/// Shaders, pictures and lists for drawing.
+struct Painter {
+    format: platform.Format
+    most: u32
+    room: u32
+    slots: u32
+    quads: platform.Buffer
+    keys: platform.Buffer
+    other: platform.Buffer
+    work: platform.Buffer
+    tally: platform.Buffer
+    args: platform.Buffer
+    looks: platform.Buffer
+    lamps: platform.Buffer
+    merged: platform.Buffer
+    staging: platform.Staging
+    shapes: platform.Texture
+    lit_front: platform.Texture
+    lit_back: platform.Texture
+    pictures: platform.Texture
+    /// The game's own pictures on the card.
+    owned: u32
+    smooth: platform.Sampler
+    point: platform.Sampler
+    dark: platform.Texture
+    /// The targets of weighted blending, made when it is first used.
+    layers: Vec<platform.Texture>
+    shaders: Brushes
+    show: Vec<f32>
+}
+
+@derive(Copy)
+struct Brushes {
+    open_: platform.ComputePipeline, size_up: platform.ComputePipeline, close_: platform.ComputePipeline, dress: platform.ComputePipeline
+    sum_blocks: platform.ComputePipeline, sum_over: platform.ComputePipeline, sum_inside: platform.ComputePipeline
+    count_digits: platform.ComputePipeline, scatter: platform.ComputePipeline
+    clear_lamps: platform.ComputePipeline, merge_lamps: platform.ComputePipeline, list_lamps: platform.ComputePipeline, grid_lamps: platform.ComputePipeline
+    sorted: platform.Pipeline, weighted: platform.Pipeline, over: platform.Pipeline
+}
+
+fn Painter.open(mut gpu: platform.Gpu, sim: Sim, format: platform.Format, most: u32) -> Painter needs { platform.Native } fails { platform.Error } {
+    let words = HEAD + (sim.room + 4) * 2 + BLOCKS + sim.slots + (most / 512 + 2) * 32 + 8
+    let p = Painter {
+        format, most, room: sim.room, slots: sim.slots
+        quads: gpu.buffer(most * QUAD, storage: true, compute_write: true)?
+        keys: gpu.buffer(most * 8, vertex: true, compute_write: true)?
+        other: gpu.buffer(most * 8, vertex: true, compute_write: true)?
+        work: gpu.buffer(words * 4, compute_write: true)?
+        tally: gpu.buffer(256, compute_write: true)?
+        args: gpu.buffer(256, compute_write: true, indirect: true)?
+        looks: gpu.buffer(sim.slots * fx.LOOK_WORDS * 4, compute_read: true, storage: true)?
+        lamps: gpu.buffer(LAMP_BUFFER * 4, compute_read: true, compute_write: true, storage: true)?
+        merged: gpu.buffer(MERGED * 4, compute_write: true)?
+        staging: gpu.staging(sim.slots * fx.LOOK_WORDS * 4 + 131072)?
+        shapes: gpu.texture(picture_array(SHAPE, SHAPES, 8, .R16Float))?
+        lit_front: gpu.texture(picture_array(SMOKE, 16, 7, .Rgba8))?
+        lit_back: gpu.texture(picture_array(SMOKE, 16, 7, .Rgba8))?
+        pictures: gpu.texture(picture_array(1, 1, 1, .Rgba8Srgb))?
+        smooth: gpu.sampler()?
+        point: gpu.sampler(smooth: false)?
+        dark: gpu.texture(platform.TextureSpec { width: 1, height: 1, format: .R32Float })?
+        layers: [], owned: 0
+        shaders: Brushes {
+            open_: gpu.compute(open_frame_cs())?, size_up: gpu.compute(size_up_cs())?, close_: gpu.compute(close_frame_cs())?, dress: gpu.compute(dress_cs())?
+            sum_blocks: sim.shaders.sum_blocks, sum_over: sim.shaders.sum_over, sum_inside: sim.shaders.sum_inside
+            count_digits: gpu.compute(count_digits_cs())?, scatter: gpu.compute(scatter_cs())?
+            clear_lamps: gpu.compute(clear_lamps_cs())?, merge_lamps: gpu.compute(merge_lamps_cs())?, list_lamps: gpu.compute(list_lamps_cs())?, grid_lamps: gpu.compute(grid_lamps_cs())?
+            sorted: gpu.pipeline(platform.GraphicsSpec {
+                vertex: quad_vs(), fragment: quad_fs(), slots: [platform.VertexSlot { attributes: [.U32x2], per_instance: true }]
+                outputs: [platform.Output { format, blend: .Premultiplied }]
+            })?
+            weighted: gpu.pipeline(platform.GraphicsSpec {
+                vertex: quad_vs(), fragment: quad_weighted_fs(), slots: [platform.VertexSlot { attributes: [.U32x2], per_instance: true }]
+                outputs: [
+                    platform.Output { format: .Rgba16Float, blend: .Add }, platform.Output { format: .R16Float, blend: .Add }
+                    platform.Output { format: .R16Float, blend: .Premultiplied }, platform.Output { format: .Rg11b10Float, blend: .Add }
+                ]
+            })?
+            over: gpu.pipeline(platform.GraphicsSpec { vertex: over_vs(), fragment: over_fs(), outputs: [platform.Output { format, blend: .Premultiplied }] })?
+        }
+        show: []
+    }
+    p.paint_shapes(mut gpu)?
+    p
+}
+
+fn picture_array(side: u32, layers: u32, mips: u32, format: platform.Format) -> platform.TextureSpec {
+    platform.TextureSpec { width: side, height: side, format, layers, mips, shape: .Array, uses: platform.TextureUse { sampled: true, target: true } }
+}
+
+fn Painter.close(mut gpu: platform.Gpu, move p: Painter) needs { platform.Native } {
+    let Painter { quads, keys, other, work, tally, args, looks, lamps, merged, staging, shapes, lit_front, lit_back, pictures, dark, layers, .. } = move p
+    for x in [quads, keys, other, work, tally, args, looks, lamps, merged] { gpu.release_buffer(x) }
+    for x in [shapes, lit_front, lit_back, pictures, dark] { gpu.release_texture(x) }
+    for x in layers { gpu.release_texture(x) }
+    gpu.release_staging(move staging)
+}
+
+/// Draws the built-in pictures once: the eight shapes, 16 frames of the puff and of the flame, and
+/// how light falls through the puffs.
+fn Painter.paint_shapes(mut p: Painter, mut gpu: platform.Gpu) needs { platform.Native } fails { platform.Error } {
+    let shape = gpu.pipeline(platform.GraphicsSpec { vertex: sprite_vs(), fragment: sprite_fs(), outputs: [platform.Output { format: .R16Float }] })?
+    let light = gpu.pipeline(platform.GraphicsSpec { vertex: sprite_vs(), fragment: puff_light_fs(), outputs: [platform.Output { format: .Rgba8 }, platform.Output { format: .Rgba8 }] })?
+    let c = gpu.commands()?
+    p.staging.image(gpu, p.dark, [0, 0, 0, 0])
+    p.staging.image(gpu, p.pictures, [255, 255, 255, 255])
+    p.staging.flush(gpu, mut c)
+    for t in 0..SHAPES {
+        let (sprite, frame): (u32, u32) = if t < 8 { (t, 0) } else if t < 24 { (3, t - 8) } else { (7, t - 24) }
+        c.fragment_uniform(0, [std.f32.from_bits(sprite), std.f32.from_bits(frame), SHAPE.to_f32(), 0.0])
+        let pass = c.render([platform.ColorTarget { texture: p.shapes, layer: t, clear: .Some([0.0, 0.0, 0.0, 0.0]) }])
+        pass.bind(shape)
+        pass.draw(3)
+        pass.end()
+    }
+    for t in 0..16u32 {
+        c.fragment_uniform(0, [std.f32.from_bits(3), std.f32.from_bits(t), SMOKE.to_f32(), 0.0])
+        let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let pass = c.render([platform.ColorTarget { texture: p.lit_front, layer: t, clear: .Some(none) }, platform.ColorTarget { texture: p.lit_back, layer: t, clear: .Some(none) }])
+        pass.bind(light)
+        pass.draw(3)
+        pass.end()
+    }
+    for t in [p.shapes, p.lit_front, p.lit_back] { c.make_mips(t) }
+    c.submit()?
+}
+
+/// The game's own pictures, for `fx.Sprite.Image`. Each becomes 256 by 256.
+fn Painter.learn_pictures(mut p: Painter, mut gpu: platform.Gpu, pictures: [image.Image]) needs { platform.Native } fails { platform.Error } {
+    if pictures.len() == 0 { return }
+    let made = gpu.texture(picture_array(PICTURE, pictures.len().to_u32(), 9, .Rgba8Srgb))?
+    let bytes = PICTURE * PICTURE * 4
+    let staging = gpu.staging(bytes + 1024)?
+    for i in 0..pictures.len() {
+        let c = gpu.commands()?
+        staging.image(gpu, made, square(pictures[i]), layer: i.to_u32())
+        staging.flush(gpu, mut c)
+        c.submit()?
+    }
+    let c = gpu.commands()?
+    c.make_mips(made)
+    c.submit()?
+    gpu.release_staging(move staging)
+    gpu.release_texture(p.pictures)
+    p.pictures = made
+    p.owned = pictures.len().to_u32()
+}
+
+/// A picture scaled to 256 by 256 by its nearest pixels, or by their average when it is larger.
+fn square(x: image.Image) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((PICTURE * PICTURE * 4).to_u64())
+    let w = x.w.to_u64()
+    let h = x.h.to_u64()
+    let side = PICTURE.to_u64()
+    for j in 0..side {
+        let y0 = j * h / side
+        let y1 = std.num.max((j + 1) * h / side, y0 + 1)
+        for i in 0..side {
+            let x0 = i * w / side
+            let x1 = std.num.max((i + 1) * w / side, x0 + 1)
+            for k in 0..4u64 {
+                let sum: u64 = 0
+                for b in y0..y1 { for a in x0..x1 { sum += x.pixels[(b * w + a) * 4 + k].to_u64() } }
+                out.push((sum / ((y1 - y0) * (x1 - x0))).to_u8())
+            }
+        }
+    }
+    out
+}
+
+/// The numbers of `Show` in `shaders/show.slang`.
+fn Painter.show_of(p: Painter, v: View, around: Around, style: Style) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(128)
+    for x in platform.matrix(v.to_clip) { out.push(x) }
+    push4(mut out, v.eye, std.f32.max(0.0, std.f32.min(style.lag / fx.STEP, 1.0)))
+    push4(mut out, v.right, v.pixel)
+    push4(mut out, v.up, if v.flat { 1.0 } else { 0.0 })
+    push4(mut out, v.ahead, if v.flat { 0.0 } else { style.near })
+    for x in v.planes() { out.push(x) }
+    for x in v.depth_of() { out.push(x) }
+    for x in [v.width.to_f32(), v.height.to_f32(), 1.0 / v.width.to_f32(), 1.0 / v.height.to_f32()] { out.push(x) }
+    let counts = HEAD
+    let sums = counts + p.room + 4
+    let blocks = sums + p.room + 4
+    let modes: u32 = 0
+    if style.order == .Sorted { modes = modes | 1 }
+    if style.lit_by == .Pixel { modes = modes | 2 }
+    for x in [p.most, counts, sums, blocks, modes, style.lowest.to_u32(), style.highest.to_u32(), blocks + BLOCKS] { out.push(std.f32.from_bits(x)) }
+    push4(mut out, around.sun, if around.shadow is .Some(_) { 1.0 } else { 0.0 })
+    for c in [around.sun_color, around.sky, around.ground] { for x in [c.r, c.g, c.b, 0.0] { out.push(x) } }
+    let shadow = if around.shadow is .Some(s) { s } else { Shadow { map: p.dark, to_clip: math.Mat4.IDENTITY } }
+    for x in platform.matrix(shadow.to_clip) { out.push(x) }
+    for x in [1.0 / shadow.map.width.to_f32(), shadow.bias, shadow.soft, 1.0] { out.push(x) }
+    out
+}
+
+fn push4(mut out: Vec<f32>, a: math.Vec3, w: f32) { for x in [a.x, a.y, a.z, w] { out.push(x) } }
+
+fn bits_of(xs: Vec<f32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(xs.len())
+    for x in xs { out.push(x.to_bits()) }
+    out
+}
+
+/// Makes the quads and the light lists of one view.
+fn Painter.look(mut p: Painter, mut gpu: platform.Gpu, mut c: platform.Commands, sim: Sim, stage: fx.Stage, v: View, around: Around, style: Style) needs { platform.Native } fails { platform.Error } {
+    let x = p.shaders
+    p.show = p.show_of(v, around, style)
+    let looks = stage.looks()
+    if looks.len() > 0 { p.staging.u32s(gpu, p.looks, 0, looks) }
+    let given = std.num.min(around.lamps.len(), 768)
+    let head = Vec.filled<u32>(LAMP_AT.to_u64(), 0)
+    head[1] = given.to_u32()
+    for i in 0..given {
+        let l = around.lamps[i]
+        for y in [l.pos.x, l.pos.y, l.pos.z, l.range, l.color.r, l.color.g, l.color.b, l.power, 0.0, -1.0, 0.0, -2.0] { head.push(y.to_bits()) }
+        for w in [0u32, fx.NONE, (-2.0f32).to_bits(), 0u32] { head.push(w) }
+    }
+    p.staging.u32s(gpu, p.lamps, 0, head)
+    p.staging.flush(gpu, mut c)
+
+    let counts = HEAD
+    let sums = counts + p.room + 4
+    let blocks = sums + p.room + 4
+    let keeps = blocks + BLOCKS
+    let digits = keeps + p.slots
+    let digit_sums = digits + (p.most / 512 + 2) * 16
+    let frame: [u32; 8] = [TOTALS + sim.runs * RUN_WORDS, sim.slots, sim.trails, keeps, sums, p.most, 0, 0]
+    c.compute_uniform(0, frame)
+    let pass = c.compute([], [p.work, p.tally, p.args])
+    pass.bind(x.open_)
+    pass.buffers([sim.state])
+    pass.dispatch((sim.slots + 63) / 64)
+    pass.end()
+
+    let show = bits_of(p.show)
+    let shows = stage.shows()
+    c.compute_uniform(0, show)
+    let steps: Vec<(platform.ComputePipeline, [u32; 3])> = [(x.clear_lamps, [MERGED / 64, 1, 1])]
+    if shows & (1 << 5) != 0 { steps.push((x.merge_lamps, [0, 0, 0])) }
+    steps.push((x.list_lamps, [1, 1, 1]))
+    steps.push((x.grid_lamps, [4, 3, 6]))
+    for (y, n) in steps {
+        let pass = c.compute([], [p.lamps, p.merged, p.work])
+        pass.bind(y)
+        pass.buffers([sim.book, p.looks, sim.pool])
+        if n[0] == 0 { pass.dispatch_indirect(p.args, 0) } else { pass.dispatch(n[0], n[1], n[2]) }
+        pass.end()
+    }
+
+    let map = if around.shadow is .Some(s) { s.map } else { p.dark }
+    p.quads_pass(mut c, sim, x.size_up, map)
+    p.add_up(mut c, counts, sums, blocks, 0, 1)
+    c.compute_uniform(0, frame)
+    let pass = c.compute([], [p.work, p.tally, p.args])
+    pass.bind(x.close_)
+    pass.buffers([sim.state])
+    pass.dispatch(1)
+    pass.end()
+    c.compute_uniform(0, show)
+    p.quads_pass(mut c, sim, x.dress, map)
+    if style.order == .Sorted && !(v.flat && style.lowest == style.highest) { p.sort(mut c, digits, digit_sums, blocks) }
+}
+
+fn Painter.quads_pass(p: Painter, mut c: platform.Commands, sim: Sim, x: platform.ComputePipeline, map: platform.Texture) needs { platform.Native } {
+    let pass = c.compute([], [p.work, p.quads, p.keys])
+    pass.bind(x)
+    pass.textures([platform.Sampled { texture: map, sampler: p.point }])
+    pass.buffers([sim.book, p.looks, sim.pool, sim.trail, p.lamps])
+    pass.dispatch_indirect(p.args, 0)
+    pass.end()
+}
+
+/// Adds up a list in `work`. `n` is the word of `tally` that holds its length, and `groups` which
+/// entry of `args` holds the number of blocks.
+fn Painter.add_up(p: Painter, mut c: platform.Commands, from_: u32, to: u32, blocks: u32, n: u32, groups: u32) needs { platform.Native } {
+    let u: [u32; 16] = [0, 0, 0, 0, 0, blocks, 0, 0, 0, from_, to, n, fx.NONE, 0, 0, 0]
+    c.compute_uniform(0, u)
+    for (x, fixed) in [(p.shaders.sum_blocks, false), (p.shaders.sum_over, true), (p.shaders.sum_inside, false)] {
+        let pass = c.compute([], [p.tally, p.work])
+        pass.bind(x)
+        if fixed { pass.dispatch(1) } else { pass.dispatch_indirect(p.args, groups * 12) }
+        pass.end()
+    }
+}
+
+/// Sorts the keys, four bits at a time. Four rounds end in `keys` again.
+fn Painter.sort(p: Painter, mut c: platform.Commands, digits: u32, sums: u32, blocks: u32) needs { platform.Native } {
+    for round in 0..4u32 {
+        let (from_, to) = if round % 2 == 0 { (p.keys, p.other) } else { (p.other, p.keys) }
+        let u: [u32; 4] = [round * 4, digits, sums, 0]
+        c.compute_uniform(0, u)
+        let pass = c.compute([], [p.tally, p.work, from_, to])
+        pass.bind(p.shaders.count_digits)
+        pass.dispatch_indirect(p.args, 2 * 12)
+        pass.end()
+        p.add_up(mut c, digits, sums, blocks, 3, 3)
+        c.compute_uniform(0, u)
+        let pass = c.compute([], [p.tally, p.work, from_, to])
+        pass.bind(p.shaders.scatter)
+        pass.dispatch_indirect(p.args, 2 * 12)
+        pass.end()
+    }
+}
+
+/// Draws the quads over `onto`.
+fn Painter.draw(mut p: Painter, mut gpu: platform.Gpu, mut c: platform.Commands, onto: platform.Texture, depth: Option<platform.Texture>, shadow: Option<platform.Texture>, order: Order) needs { platform.Native } fails { platform.Error } {
+    // Without a depth texture nothing hides a particle.
+    let modes = p.show[MODES].to_bits() & 3
+    p.show[MODES] = std.f32.from_bits(if depth is .Some(_) { modes | 4 } else { modes })
+    c.vertex_uniform(0, p.show)
+    c.fragment_uniform(0, p.show)
+    if order == .Sorted {
+        let pass = c.render([platform.ColorTarget { texture: onto }])
+        p.quads_into(mut pass, p.shaders.sorted, depth, shadow)
+        pass.end()
+        return
+    }
+    if p.layers.len() == 0 || p.layers[0].width != onto.width || p.layers[0].height != onto.height {
+        for x in p.layers { gpu.release_texture(x) }
+        p.layers.clear()
+        let uses = platform.TextureUse { sampled: true, target: true }
+        for format in [platform.Format.Rgba16Float, .R16Float, .R16Float, .Rg11b10Float] {
+            p.layers.push(gpu.texture(platform.TextureSpec { width: onto.width, height: onto.height, format, uses })?)
+        }
+    }
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let targets: Vec<platform.ColorTarget> = []
+    for x in p.layers { targets.push(platform.ColorTarget { texture: x, clear: .Some(none), fresh: true }) }
+    let pass = c.render(targets)
+    p.quads_into(mut pass, p.shaders.weighted, depth, shadow)
+    pass.end()
+    let pass = c.render([platform.ColorTarget { texture: onto }])
+    pass.bind(p.shaders.over)
+    let read: Vec<platform.Sampled> = []
+    for x in p.layers { read.push(platform.Sampled { texture: x, sampler: p.point }) }
+    pass.textures(read)
+    pass.draw(3)
+    pass.end()
+}
+
+fn Painter.quads_into(p: Painter, mut pass: platform.RenderPass, x: platform.Pipeline, depth: Option<platform.Texture>, shadow: Option<platform.Texture>) needs { platform.Native } {
+    pass.bind(x)
+    pass.vertices([p.keys])
+    pass.vertex_buffers([p.quads])
+    pass.textures([
+        platform.Sampled { texture: p.shapes, sampler: p.smooth }, platform.Sampled { texture: p.lit_front, sampler: p.smooth }, platform.Sampled { texture: p.lit_back, sampler: p.smooth }
+        platform.Sampled { texture: p.pictures, sampler: p.smooth }, platform.Sampled { texture: depth ?? p.dark, sampler: p.point }, platform.Sampled { texture: shadow ?? p.dark, sampler: p.point }
+    ])
+    pass.buffers([p.lamps])
+    pass.draw_indirect(p.args, 1, A_DRAW * 4)
+}

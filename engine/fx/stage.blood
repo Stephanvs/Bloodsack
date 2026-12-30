@@ -11,6 +11,12 @@ struct Act {
     /// The entity it follows, if any.
     owner: Option<sack.Id>
     run: Run
+    /// Where its emitters are on a graphics card.
+    slots: Vec<u32> = []
+    /// Steps since its last birth could happen.
+    quiet: u32 = 0
+    /// It is out of view and stands still.
+    asleep: bool = false
 }
 
 /// The effects that a game knows and plays.
@@ -29,6 +35,21 @@ pub struct Stage {
     priv weights: Vec<f32> = []
     priv acts: Vec<Act> = []
     priv started: u32 = 0
+    /// A graphics card plays the particles. The stage then has none of its own, so `len`, `alive` and
+    /// `picture` say nothing is there, and `take_orders` has to be called every frame. The package
+    /// `vfx` does both. Effects that gameplay reads belong in a stage of their own that stays here.
+    priv on_card: bool = false
+    /// What the camera sees. See `watch`.
+    priv sight: Option<Sight> = .None
+    /// For each learned effect, how far it reaches and whether it never ends.
+    priv reaches: Vec<f32> = []
+    priv endless: Vec<bool> = []
+    /// First word of each learned effect in `book`.
+    priv bases: Vec<u32> = []
+    priv orders: Orders = Orders {}
+    priv waiting: Waiting = Waiting {}
+    priv slots: u32 = 0
+    priv free_slots: Vec<u32> = []
 }
 
 /// A stage that knows no effects yet.
@@ -37,7 +58,13 @@ pub fn Stage.new() -> Stage { Stage {} }
 /// Learns an effect. Do it once, when the game starts.
 pub fn Stage.learn(mut s: Stage, e: Effect) -> Kind {
     s.names.push(e.name.clone())
-    s.flats.push(bake(e))
+    let base: u64 = 0
+    for f in s.flats { base += f.words().len() }
+    s.bases.push(base.to_u32())
+    let f = bake(e)
+    s.reaches.push(f.reach())
+    s.endless.push(f.is_endless())
+    s.flats.push(move f)
     s.weights.push(std.f32.max(e.importance, 0.001))
     Kind { index: (s.names.len() - 1).to_u32() }
 }
@@ -48,19 +75,31 @@ pub fn Stage.find(s: Stage, name: str) -> Option<Kind> {
     .None
 }
 
+/// What a learned effect is called.
+pub fn Stage.name(s: Stage, kind: Kind) -> str { s.names[kind.index.to_u64()].clone() }
+
 /// Plays an effect once at a place. It is gone when its last particle is. An effect without an end
 /// plays on until `stop_all`.
-pub fn Stage.burst(mut s: Stage, kind: Kind, place: sack.Transform3, params: Params = Params {}) { s.start(kind, .None, place, params) }
+pub fn Stage.burst(mut s: Stage, kind: Kind, place: sack.Transform3, params: Params = Params {}) { s.start(kind, .None, place, params, 0) }
 
-fn Stage.start(mut s: Stage, kind: Kind, owner: Option<sack.Id>, place: sack.Transform3, params: Params) {
+/// Plays an effect as if it had started `seconds` ago, for a cut in a film or a door that opens on a
+/// fire that burns. It costs no more than the longest life in the effect.
+pub fn Stage.burst_since(mut s: Stage, kind: Kind, place: sack.Transform3, seconds: f32) {
+    s.start(kind, .None, place, Params {}, steps_of(seconds))
+}
+
+fn Stage.start(mut s: Stage, kind: Kind, owner: Option<sack.Id>, place: sack.Transform3, params: Params, since: u32) {
     let seed = scramble(s.seed, s.started, 0).0
     s.started = s.started.wrapping_add(1)
-    let run = Run.new(s.flats[kind.index.to_u64()], seed, place)
+    let k = kind.index.to_u64()
+    let run = Run.new(s.flats[k], seed, place)
+    if since > 0 { run.seek(s.flats[k], run.step + since) }
     run.params = params
     let warm = run.len() > 0
     s.acts.push(Act { kind, owner, run })
+    if s.on_card { s.admit(s.acts.len() - 1) }
     // One that starts warm brings particles with it, and the budget holds between steps too.
-    if warm { let _ = s.fit() }
+    if warm { if s.on_card { s.write_order(.Fit) } else { let _ = s.fit() } }
 }
 
 /// Ends the births of every effect. What is alive lives on.
@@ -98,19 +137,33 @@ pub fn Stage.count_of(s: Stage, e: sack.Id) -> u64 {
 /// Plays one step of every effect and drops the ones that are over. Important effects take what they
 /// need first.
 pub fn Stage.step(mut s: Stage) {
-    let order = s.fit()
-    let free = s.budget.to_u64() - std.num.min(s.len(), s.budget.to_u64())
-    for i in order {
-        let kind = s.acts[i].kind.index.to_u64()
-        s.acts[i].run.play(s.flats[kind], mut free)
-    }
+    s.nod()
+    if s.on_card { s.write_order(.Step) } else { s.play() }
     let left: Vec<Act> = []
     for x in move std.mem.take(mut s.acts) {
-        let over = x.run.is_over(s.flats[x.kind.index.to_u64()])
+        let f = s.flats[x.kind.index.to_u64()]
+        let over = if s.on_card {
+            // The card has the particles, so this waits as long as any of them could live.
+            x.quiet = if x.asleep || x.run.may_bear(f) { 0 } else { x.quiet + 1 }
+            x.quiet > memory_of(f)
+        } else { x.run.is_over(f) }
         // One that follows an entity stays, so it does not start again.
-        if !over || x.owner.is_some() { left.push(x) }
+        if !over || x.owner.is_some() { left.push(x) } else { s.dismiss(x.slots) }
     }
     s.acts = left
+}
+
+/// Moves and bears the particles of every effect.
+fn Stage.play(mut s: Stage) {
+    let order = s.fit()
+    for x in mut s.acts { if !x.asleep { x.run.move_on(s.flats[x.kind.index.to_u64()]) } }
+    let free = s.budget.to_u64() - std.num.min(s.len(), s.budget.to_u64())
+    let levels: u32 = 0
+    for x in s.acts { levels = std.num.max(levels, x.run.levels()) }
+    for level in 0..levels {
+        for i in order { if !s.acts[i].asleep { s.acts[i].run.bear_level(s.flats[s.acts[i].kind.index.to_u64()], level, mut free) } }
+    }
+    for x in mut s.acts { if !x.asleep { x.run.end_step(s.flats[x.kind.index.to_u64()]) } }
 }
 
 /// Thins the effects until they and the births they expect fit in the budget. The result is their
@@ -118,23 +171,20 @@ pub fn Stage.step(mut s: Stage) {
 fn Stage.fit(mut s: Stage) -> Vec<u64> {
     let want: Vec<f32> = []
     let weight: Vec<f32> = []
-    let order: Vec<u64> = []
     for i in 0..s.acts.len() {
-        let kind = s.acts[i].kind.index.to_u64()
-        want.push(s.acts[i].run.wants(s.flats[kind]))
-        weight.push(std.f32.max(s.weights[kind] * s.acts[i].run.params.importance, 0.0001))
-        order.push(i)
+        want.push(s.acts[i].run.wants(s.flats[s.acts[i].kind.index.to_u64()], !s.acts[i].asleep))
+        weight.push(s.weight_of(i))
     }
+    let order = s.by_weight()
     let keep = share(want, weight, s.budget.to_f32())
     let coming: u64 = 0
-    for i in order {
+    for i in 0..s.acts.len() {
         let kind = s.acts[i].kind.index.to_u64()
         let own = s.flats[kind].budget().to_u64()
-        let n = s.acts[i].run.thin(s.flats[kind], want[i] * keep[i])
+        let n = s.acts[i].run.thin(s.flats[kind], want[i] * keep[i], !s.acts[i].asleep)
         if s.acts[i].run.len() + n > own { s.acts[i].run.make_room() }
         coming += n
     }
-    order.sort_by { a, b => if weight[a] > weight[b] { .Less } else if weight[a] < weight[b] { .Greater } else { a.cmp(b) } }
     if s.len() + coming > s.budget.to_u64() {
         for x in mut s.acts { x.run.make_room() }
         // What chance left over goes from the least important end.
@@ -173,3 +223,7 @@ impl sack.Dump for Stage {
     fn dump(s: Stage, mut out: str) { out.push("{\"playing\":${s.playing()},\"particles\":${s.len()},\"digest\":\"${s.digest()}\"}") }
     fn about(probe: Option<Stage>) -> str { "The effects that play." }
 }
+
+/// Moves the effect that started `i`th among those that play now. An effect on an entity follows it
+/// by itself, so this is for tools and for games without entities.
+pub fn Stage.move_to(mut s: Stage, i: u64, place: sack.Transform3) { s.acts[i].run.place = place }
