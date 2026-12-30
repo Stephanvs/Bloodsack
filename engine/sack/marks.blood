@@ -1,14 +1,14 @@
 /// The derives that say what each of a game's types is, so the compiler refuses a mix-up.
 namespace sack
 
-/// Data that an entity carries: `@derive(sack.Component)` on a struct or on an enum without payloads.
+/// Data that an entity carries: `@derive(sack.Component)` on a struct or on an enum.
 /// It writes `sack.Dump` for the type too. A world is refused when a `sack.Store` in it holds
 /// anything else.
 @deriver(sack.derive_component, outputs: ["default", "impl sack.Dump for {T}"], uses: [sack.Dump])
 pub trait Component {}
 
 /// A kind of entity: `@derive(sack.Entity)` on a struct whose fields are the components an entity of
-/// the kind starts with. It writes `sack.Dump` for the type too. A world is refused when a
+/// the kind starts with. A field may also be another kind, for components that several kinds share. It writes `sack.Dump` for the type too. A world is refused when a
 /// `sack.Spawns` in it holds anything else.
 @deriver(sack.derive_entity, outputs: ["default", "impl sack.Dump for {T}"], uses: [sack.Dump])
 pub trait Entity {
@@ -41,19 +41,75 @@ pub trait Part {
 
 // `std.meta.has_impl` answers only for the trait being derived. These let `derive_part` ask it whether
 // a store holds a component, a queue a kind of entity, and so on.
+/// What a holder lacks when the type in it is not marked: the rule, the type and the fix.
+priv fn mark_missing(owner: str, item: str) -> str {
+    let (rule, lacks, mark) = match owner {
+        "sack.Store" => ("a store holds a component", "is not one", "sack.Component")
+        "sack.Spawns" => ("a queue holds a kind of entity", "is not one", "sack.Entity")
+        "sack.Events" => ("an event can be dumped", "cannot", "sack.Dump")
+        _ => ("a state can be compared and dumped", "cannot", "Copy, Eq, sack.Dump")
+    }
+    "$rule, and `$item` $lacks: add `@derive($mark)` to `${short_name(item)}`"
+}
+
+// The world's derive asks the same way, and `World` has functions without a default. Nothing calls these.
+impl<T: Component> World for Store<T> {
+    fn kill(mut w: Store<T>, e: Id) {}
+    fn flush(mut w: Store<T>) {}
+    fn live(w: Store<T>) -> Vec<Id> { [] }
+    fn names(w: Store<T>, e: Id, mut out: Vec<str>) {}
+    fn dump_entity(w: Store<T>, e: Id, mut out: str) {}
+    fn dump_resources(w: Store<T>, mut out: str) {}
+    fn layout(w: Store<T>, mut out: Layout) {}
+}
+impl<K: Entity> World for Spawns<K> {
+    fn kill(mut w: Spawns<K>, e: Id) {}
+    fn flush(mut w: Spawns<K>) {}
+    fn live(w: Spawns<K>) -> Vec<Id> { [] }
+    fn names(w: Spawns<K>, e: Id, mut out: Vec<str>) {}
+    fn dump_entity(w: Spawns<K>, e: Id, mut out: str) {}
+    fn dump_resources(w: Spawns<K>, mut out: str) {}
+    fn layout(w: Spawns<K>, mut out: Layout) {}
+}
+impl<T: Dump> World for Events<T> {
+    fn kill(mut w: Events<T>, e: Id) {}
+    fn flush(mut w: Events<T>) {}
+    fn live(w: Events<T>) -> Vec<Id> { [] }
+    fn names(w: Events<T>, e: Id, mut out: Vec<str>) {}
+    fn dump_entity(w: Events<T>, e: Id, mut out: str) {}
+    fn dump_resources(w: Events<T>, mut out: str) {}
+    fn layout(w: Events<T>, mut out: Layout) {}
+}
+impl<S: Dump + Eq> World for State<S> {
+    fn kill(mut w: State<S>, e: Id) {}
+    fn flush(mut w: State<S>) {}
+    fn live(w: State<S>) -> Vec<Id> { [] }
+    fn names(w: State<S>, e: Id, mut out: Vec<str>) {}
+    fn dump_entity(w: State<S>, e: Id, mut out: str) {}
+    fn dump_resources(w: State<S>, mut out: str) {}
+    fn layout(w: State<S>, mut out: Layout) {}
+}
+
 impl<T: Component> Part for Store<T> {}
 impl<K: Entity> Part for Spawns<K> {}
 impl<T: Dump> Part for Events<T> {}
-impl<S: Dump + Eq + std.Copy> Part for State<S> {}
+// `has_impl` does not see that a type is `Copy`, so this one does not ask. `State.can_be_copied` does.
+impl<S: Dump + Eq> Part for State<S> {}
 
 /// Called by derived code, so the compiler refuses a kind with a field that is not a component.
 pub fn one_component<T: Component>(_x: T) -> u64 { 1 }
+
+/// Called by derived code: how many components a kind inside a kind brings.
+pub fn one_kind<K: Entity>(x: K) -> u64 { Entity.component_count(x) }
 
 /// Called by derived code, so the compiler refuses a store of something that is not a component.
 pub fn Store.holds_components<T: Component>(_s: Store<T>) {}
 
 /// Called by derived code, so the compiler refuses a queue of something that is not a kind of entity.
 pub fn Spawns.holds_entities<K: Entity>(_q: Spawns<K>) {}
+
+/// Called by derived code, so the compiler refuses a part with a state that is not `Copy`.
+pub fn State.can_be_copied<S: std.Copy>(_s: State<S>) {}
 
 /// Called by derived code, so the compiler refuses a part with a resource that has no `sack.Dump`.
 pub fn holds_resource<T: Dump>(_x: T) {}
@@ -89,7 +145,9 @@ pub fn derive_entity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
     let count = std.meta.u64_lit(mut b, 0)
     for f in fields {
         let field = f.name.clone()
-        count = quote { $count + sack.one_component($e.$field) }
+        // A kind may have another kind as a field, for the components they share.
+        count = if std.meta.has_impl(s, f.ty) { quote { $count + sack.one_kind($e.$field) } }
+            else { quote { $count + sack.one_component($e.$field) } }
     }
     with_dump(mut b, s, [derived("component_count", count)])?
 }
@@ -122,18 +180,13 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         }
         plain = false
         let item = item_key(s, f.ty)
-        if !std.meta.has_impl(s, f.ty) {
-            let (rule, lacks, mark) = match owner {
-                "sack.Store" => ("a store holds a component", "is not one", "sack.Component")
-                "sack.Spawns" => ("a queue holds a kind of entity", "is not one", "sack.Entity")
-                "sack.Events" => ("an event can be dumped", "cannot", "sack.Dump")
-                _ => ("a state can be copied, compared and dumped", "cannot", "Copy, Eq, sack.Dump")
-            }
-            fail std.meta.Refused { field, reason: "$rule, and `$item` $lacks: add `@derive($mark)` to `${short_name(item)}`" }
+        if lacks_mark(s, f.ty) {
+            fail std.meta.Refused { field, reason: mark_missing(owner, item) }
         }
+        if owner == "sack.State" { checks.push(quote { sack.State.can_be_copied($p.$field) }) }
         if owner != "sack.Store" { continue }
         if stored.lookup(item) is .Some(first) {
-            fail std.meta.Refused { field, reason: "a world has one store per component type, and `$first` already stores `$item`" }
+            fail std.meta.Refused { field, reason: "a world has one store per component type, and `$first` already stores `$item`: drop one of the two" }
         }
         stored.insert(item, field)
     }

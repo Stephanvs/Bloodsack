@@ -1,0 +1,145 @@
+/// A store in a snapshot. What it has loaded stays, and whatever nobody will answer is asked for again.
+namespace asset_check.shelf
+
+@derive(sack.World)
+pub struct Shelf { pub ids: sack.Entities = sack.Entities.new(), pub assets: assets.Assets = assets.Assets.new() }
+
+/// A sound of one sample.
+priv fn tone(level: u8) -> Vec<u8> {
+    let b: Vec<u8> = b"RIFF\x26\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1F\x00\x00\x80\x3E\x00\x00\x02\x00\x10\x00data\x02\x00\x00\x00\x00"
+    b.push(level)
+    b
+}
+
+priv fn flat_png(side: u32) -> Vec<u8> { image.png_encode(image.Image { w: side, h: side, pixels: Vec.filled((side * side * 4).to_u64(), 90) }) ?? [] }
+
+priv fn files() -> Map<str, Vec<u8>> {
+    let out = asset_check.hall.folder()
+    out.insert("a.wav", tone(64))
+    out.insert("b.wav", tone(32))
+    out.insert("small.png", flat_png(4))
+    out.insert("large.png", flat_png(64))
+    out
+}
+
+/// Reads until nothing is missing.
+priv fn serve(mut a: assets.Assets, from: Map<str, Vec<u8>>) {
+    while a.waiting() > 0 {
+        for w in a.take_wants() { if from.get_cloned(w.path) is .Some(b) { a.supply(w, b) } else { a.refuse(w, "it is not there") } }
+        let _ = a.work(1_000_000_000)
+    }
+}
+
+/// `to` goes on from where `from` is.
+priv fn go_on(from: Shelf, mut to: Shelf) fails { sack.BadSnapshot } {
+    let cx = sack.Ctx {}
+    sack.restore(mut to, mut cx, sack.snapshot(from, cx)?)?
+}
+
+priv fn level_of(s: Shelf, h: assets.Handle<assets.Sound>) -> f32 { if s.assets.get(h) is .Some(x) { x.samples[0] } else { -1.0 } }
+
+test "handles are right in a store that was asked for other things in another order" {
+    let then = Shelf {}
+    let a = then.assets.load<assets.Sound>("a.wav")
+    let b = then.assets.load<assets.Sound>("b.wav")
+    serve(mut then.assets, files())
+    let now = Shelf {}
+    let _ = now.assets.load<assets.ColorTexture>("small.png")
+    let _ = now.assets.load<assets.Sound>("b.wav")
+    serve(mut now.assets, files())
+    go_on(then, mut now)?
+    // One was here and one is read again. The picture belongs to nobody any more.
+    assert level_of(now, b) == level_of(then, b) && now.assets.state(a) == .Waiting && now.assets.waiting() == 1
+    serve(mut now.assets, files())
+    assert level_of(now, a) == level_of(then, a) && level_of(now, a) != level_of(now, b) && now.assets.problems() == []
+}
+
+test "a late answer to a request from before is passed over without a word" {
+    let s = Shelf {}
+    let a = s.assets.load<assets.Sound>("a.wav")
+    let old = s.assets.take_wants()
+    let then = Shelf {}
+    let _ = then.assets.load<assets.Sound>("a.wav")
+    go_on(then, mut s)?
+    for w in old { s.assets.supply(w, tone(1)) }
+    let _ = s.assets.work(1_000_000_000)
+    assert s.assets.state(a) == .Waiting && s.assets.problems() == []
+    serve(mut s.assets, files())
+    assert level_of(s, a) == 0.5 && s.assets.problems() == []
+}
+
+test "what was evicted is evicted, and the settings are those of the store that runs" {
+    let then = Shelf {}
+    let a = then.assets.load<assets.Sound>("a.wav")
+    let b = then.assets.load<assets.Sound>("b.wav")
+    serve(mut then.assets, files())
+    let now = then.clone()
+    then.assets.evict(a)
+    then.assets.limit = 77
+    now.assets.limit = 9_000_000
+    now.assets.trust_baked = true
+    go_on(then, mut now)?
+    assert now.assets.state(a) == .Evicted && now.assets.state(b) == .Ready && now.assets.waiting() == 0
+    assert now.assets.limit == 9_000_000 && now.assets.trust_baked
+    now.assets.touch(a)
+    serve(mut now.assets, files())
+    assert level_of(now, a) == 0.5
+}
+
+/// The bytes that wait for each path.
+priv fn waiting_for(mut a: assets.Assets, path: str) -> u64 {
+    let out: u64 = 0
+    for u in a.take_uploads(1_000_000_000) {
+        // Every piece can still be read from the store that lists it.
+        assert a.upload_bytes(u).len() == u.len
+        if u.path == path { out += u.len }
+    }
+    out
+}
+
+priv fn pictures(twice: bool, first: str, second: str) -> Shelf {
+    let s = Shelf {}
+    s.assets.track_uploads = true
+    let _ = s.assets.load<assets.ColorTexture>(first)
+    let _ = s.assets.load<assets.ColorTexture>(second)
+    serve(mut s.assets, files())
+    if twice {
+        let _ = s.assets.reload("large.png")
+        serve(mut s.assets, files())
+    }
+    s
+}
+
+test "uploads go on where they were, and begin again for an asset of another version" {
+    let whole = waiting_for(mut pictures(false, "small.png", "large.png").assets, "large.png")
+    // The card has taken a part, and the two assets have changed places since the snapshot.
+    let now = pictures(false, "large.png", "small.png")
+    let before = now.assets.uploads_waiting()
+    let part: u64 = 0
+    for u in now.assets.take_uploads(3000) { part += u.len }
+    assert part > 0
+    go_on(pictures(false, "small.png", "large.png"), mut now)?
+    assert now.assets.uploads_waiting() == before - part
+    assert waiting_for(mut now.assets, "large.png") < whole
+    // The snapshot knows the picture as the second version, so the card must hear of it.
+    go_on(pictures(true, "small.png", "large.png"), mut now)?
+    assert waiting_for(mut now.assets, "large.png") == whole
+}
+
+test "a run that goes on from any step of loading gets everything" {
+    let t = sack.headless<asset_check.hall.Hall>(files: files())
+    for step in 0..14 {
+        let saved = sack.snapshot(t.world, t.cx)?
+        // In a game that has loaded nothing, and in one that has it all.
+        for ahead in [0u64, 20] {
+            let later = sack.headless<asset_check.hall.Hall>(files: files())
+            later.step(ahead)
+            sack.restore(mut later.world, mut later.cx, saved)?
+            later.step(20)
+            assert later.world.assets.waiting() == 0 && later.world.assets.problems() == [] && later.world.seen.drawn > t.world.seen.drawn
+        }
+        t.step(1)
+    }
+}
+
+test "the hall holds together" { assert sack.try_game<asset_check.hall.Hall>() == "" }

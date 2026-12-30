@@ -40,18 +40,54 @@ pub struct Schedule {
     priv listing: bool = false
     priv stage: Stage = Stage.FixedUpdate
     priv systems: Vec<SystemInfo> = []
+    /// While listing: what the first gates of this run of the hook answer. Every later gate says yes.
+    priv answers: Vec<bool> = []
+    /// While listing: how many gates the hook has asked, and how many systems it had named at each.
+    priv gates: Vec<u64> = []
+    /// Set by `sack.try_game`: whether to note which systems run.
+    priv watching: bool = false
+    priv ran: Vec<(Stage, str)> = []
+    /// Set by `sack.system_times`: how many systems still run in this frame, and the names of all that were
+    /// called. Systems after the last one are left out.
+    priv left: u64 = std.u64.MAX
+    priv counting: bool = false
+    priv called: Vec<(Stage, str)> = []
+}
+
+/// Called by derived code: whether the system `name` runs now. Not while listing.
+pub fn Schedule.goes(mut s: Schedule, name: str) -> bool {
+    if s.listing { return false }
+    if !s.counting { return true }
+    s.called.push((s.stage, name.clone()))
+    if s.left == 0 { return false }
+    s.left -= 1
+    true
 }
 
 /// Called by derived code: true while the design tool is listing systems.
 pub fn Schedule.listing(s: Schedule) -> bool { s.listing }
 
-/// True when `cond` is. Always true while the design tool is listing, so the systems behind the
-/// gate stay in the design table.
-pub fn Schedule.when(s: Schedule, cond: bool) -> bool { s.listing || cond }
+/// Called by derived code: true when a system is to be noted, while listing or while a test watches.
+pub fn Schedule.notes(s: Schedule) -> bool { s.listing || s.watching }
+
+/// True when `cond` is. While the design tool is listing, a gate says yes and, in another run of the
+/// hook, no. So the systems behind it stay in the design table, and so do those behind an `else`.
+pub fn Schedule.when(mut s: Schedule, cond: bool) -> bool { if s.listing { s.next_answer() } else { cond } }
+
+priv fn Schedule.next_answer(mut s: Schedule) -> bool {
+    let at = s.gates.len()
+    s.gates.push(s.systems.len())
+    if at < s.answers.len() { s.answers[at] } else { true }
+}
 
 /// Called by derived code: records one system. `name` is the function with its namespace. `reads`,
 /// `writes` and `spawns` are comma-separated types with their namespaces.
 pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str) {
+    if !s.listing {
+        for r in s.ran { if r.0 == s.stage && r.1 == name { return } }
+        s.ran.push((s.stage, name.clone()))
+        return
+    }
     s.systems.push(SystemInfo {
         name: short_name(name),
         path: name.clone(),
@@ -65,7 +101,7 @@ pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: s
 
 /// Called by derived code: adds to the system noted last the events it sends, comma-separated.
 pub fn Schedule.note_sends(mut s: Schedule, sends: str) {
-    if s.systems.len() > 0 { s.systems[s.systems.len() - 1].sends = split_names(sends) }
+    if s.listing && s.systems.len() > 0 { s.systems[s.systems.len() - 1].sends = split_names(sends) }
 }
 
 /// Splits at each comma that is not inside a type's angle brackets.
@@ -130,7 +166,7 @@ priv struct SystemFn {
 
 priv fn system_fn(s: std.meta.Schema) -> SystemFn fails { std.meta.Refused } {
     let .Fn { sig, doc } = std.meta.def_info(s, s.target).shape else {
-        fail std.meta.Refused { field: "", reason: "a system is a function" }
+        fail std.meta.Refused { field: "", reason: "a system is a function: put this derive on a `fn`" }
     }
     if !(std.meta.ty_node(s, sig.return_type) is .Unit) {
         fail std.meta.Refused { field: "", reason: "a system returns nothing: it changes what it is handed" }
@@ -164,7 +200,8 @@ priv fn twin(
     let notes: Vec<std.meta.Expr> = [quote { sack.Schedule.note(mut $run, $name, $doc, $reads, $writes, $spawns) }]
     if !sends.is_empty() { notes.push(quote { sack.Schedule.note_sends(mut $run, $sends) }) }
     let body = quote {
-        if sack.Schedule.listing($run) { ..$notes; } else { $(s.target)(..$args) }
+        if sack.Schedule.notes($run) { ..$notes; }
+        if sack.Schedule.goes(mut $run, $name) { $(s.target)(..$args) }
     }
     std.meta.define(b, params, std.meta.push_ty(mut b, std.meta.TyNode.Unit), body)
 }
@@ -236,12 +273,27 @@ priv fn fields_of(s: std.meta.Schema, t: std.meta.Ty) -> Vec<std.meta.Field> {
     fields.clone()
 }
 
-/// Adds the fields of `from`, a value of type `owner`, that have the type `key`. A private field of
+/// Whether two types are the same. The derive of a system asks this for each parameter and each field of
+/// the world, and spelling the types out would be most of its work.
+priv fn same_type(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty) -> bool {
+    match (std.meta.ty_node(s, a), std.meta.ty_node(s, b)) {
+        (.Named { def: x, args: xs }, .Named { def: y, args: ys }) => {
+            if x.id != y.id || xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !same_type(s, xs[i], ys[i]) { return false } }
+            true
+        }
+        (.Named { def: _, args: _ }, _) => false
+        (_, .Named { def: _, args: _ }) => false
+        _ => type_key(s, a) is .Some(x) && type_key(s, b) is .Some(y) && x == y
+    }
+}
+
+/// Adds the fields of `from`, a value of type `owner`, that have the type `want`. A private field of
 /// the engine is left out, because the twin is the game's code and cannot reach it.
-priv fn push_places(mut out: Vec<Place>, s: std.meta.Schema, from: Place, owner: std.meta.Ty, key: str) {
+priv fn push_places(mut out: Vec<Place>, s: std.meta.Schema, from: Place, owner: std.meta.Ty, want: std.meta.Ty) {
     for f in fields_of(s, owner) {
         if f.private && from.root == Root.Ctx { continue }
-        if type_key(s, f.ty) is .Some(k) && k == key {
+        if same_type(s, f.ty, want) {
             let path = from.path.clone()
             path.push(f.name.clone())
             out.push(Place { root: from.root, path })
@@ -257,19 +309,19 @@ priv fn place_of(s: std.meta.Schema, world: std.meta.Ty, ctx: std.meta.Ty, p: st
     let found: Vec<Place> = []
     let whole = Place { root: .World, path: [] }
     if type_key(s, world) is .Some(k) && k == key { found.push(whole.clone()) }
-    push_places(mut found, s, whole, world, key)
+    push_places(mut found, s, whole, world, p.ty)
     for f in fields_of(s, world) {
-        if is_part(s, f.ty) { push_places(mut found, s, Place { root: .World, path: [f.name.clone()] }, f.ty, key) }
+        if is_part(s, f.ty) { push_places(mut found, s, Place { root: .World, path: [f.name.clone()] }, f.ty, p.ty) }
     }
-    push_places(mut found, s, Place { root: .Ctx, path: [] }, ctx, key)
+    push_places(mut found, s, Place { root: .Ctx, path: [] }, ctx, p.ty)
     if found.is_empty() {
         for f in fields_of(s, ctx) {
-            if f.name == "scene" { push_places(mut found, s, Place { root: .Ctx, path: ["scene"] }, f.ty, key) }
+            if f.name == "scene" { push_places(mut found, s, Place { root: .Ctx, path: ["scene"] }, f.ty, p.ty) }
         }
     }
     if found.is_empty() {
         let near = near_miss(s, world, key)
-        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world or its parts, of `sack.Ctx` or of `cx.scene` has the type `$key`$near" }
+        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world or its parts, of `sack.Ctx` or of `cx.scene` has the type `$key`$near. A system is handed a field for each parameter, so add the field, or take the type that the world has" }
     }
     if found.len() == 1 { return found[0].clone() }
     let named = found.filter { x => x.path.len() > 0 && x.path[x.path.len() - 1] == p.name }

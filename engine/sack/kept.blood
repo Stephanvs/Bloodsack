@@ -1,0 +1,144 @@
+/// What becomes of `sack.Ctx` when a run is saved and read back.
+///
+/// **A snapshot holds the game, and not the world around it.** Every field of the context has one of
+/// these fates, and `fate_of` is the one place that says which.
+///
+/// | Fate | Which fields | On reading a snapshot |
+/// |---|---|---|
+/// | Game | What systems write. What the game was told and has not looked at yet, such as a press. What it asked for and has not gone out yet, such as a sound | As it was |
+/// | Outside | What the host reports or stores: held keys, the pointer, gamepads, the focus, sizes, the save data. What the player chose for this machine: the keys for each action, the volume, full screen | As it is now, on this machine |
+/// | Gone | What has gone out with a frame, or only shows one: a finished picture, the wish to close | Empty |
+///
+/// So the records and the settings of a player do not fall back to last week. A key that was held while the
+/// run was saved is not stuck when it goes on: `sack.restore` lets go of it, and the game sees `released`. A sound or a rumble that went out does not come back. A file is the one
+/// thing that is on its way both ways: when its answer had not come, it is asked for again.
+///
+/// A new field in one of these types does not compile until it has its line here.
+namespace sack
+
+priv enum Fate {
+    Game
+    /// Each of its own fields has a fate.
+    Inside
+    Outside
+    Gone
+}
+
+priv fn fate_of(field: str) -> Option<Fate> {
+    match field {
+        "Ctx.time" | "Ctx.rng" => .Some(.Game)
+        "Ctx.input" | "Ctx.audio" | "Ctx.window" | "Ctx.haptics" | "Ctx.files" | "Ctx.camera" | "Ctx.kills" => .Some(.Inside)
+        "Ctx.save" => .Some(.Outside)
+        "Ctx.scene" | "Ctx.spare" | "Ctx.run" => .Some(.Gone)
+
+        // A press that a hook has yet to see belongs to the game. Whether the key is down does not.
+        "Input.seen_down" | "Input.now" | "Input.for_tick" | "Input.for_frame" => .Some(.Game)
+        "Input.pointer" | "Input.fingers" | "Input.pads" | "Input.down" | "Input.left" | "Input.right" | "Input.pad" => .Some(.Outside)
+        // The player's own choice, which a game keeps in its save data.
+        "Input.bindings" | "Audio.volume" | "Window.fullscreen" => .Some(.Outside)
+
+        "Audio.cues" | "Audio.samples" => .Some(.Game)
+        "Haptics.rumbles" => .Some(.Game)
+
+        "Window.title" | "Window.cursor" | "Window.typing" | "Window.pause_unfocused" => .Some(.Game)
+        "Window.size" | "Window.focused" | "Window.scale" => .Some(.Outside)
+        // A game that is saved as it closes would close again as soon as it goes on.
+        "Window.closing" => .Some(.Gone)
+
+        "Camera2.target" | "Camera2.smoothing" | "Camera2.zoom" | "Camera2.pos" => .Some(.Game)
+        "Camera2.view" => .Some(.Outside)
+
+        // `ask_again` makes the wants anew from the slots that have no file.
+        "Files.slots" => .Some(.Game)
+        "Files.wants" => .Some(.Gone)
+
+        "Kills.waiting" => .Some(.Game)
+        "Kills.problems" => .Some(.Gone)
+        _ => .None
+    }
+}
+
+/// Writes and reads the fields of the context by their fate.
+@deriver(sack.derive_kept)
+priv trait Kept {
+    fn put(x: Self, mut out: Saver) fails { BadSnapshot }
+    /// Reads the game's fields over `x`, and empties what is gone. The outside fields of `x` stay.
+    fn take(mut x: Self, mut from: Loader) fails { BadSnapshot }
+    /// Takes the outside fields of another one.
+    fn look_around(mut x: Self, other: Self)
+    fn form(probe: Option<Self>, mut out: Shapes)
+}
+
+@derive impl Kept for Ctx;
+@derive impl Kept for Input;
+@derive impl Kept for Audio;
+@derive impl Kept for Haptics;
+@derive impl Kept for Window;
+@derive impl Kept for Camera2;
+@derive impl Kept for Files;
+@derive impl Kept for Kills;
+
+@derive impl Saved for Time;
+@derive impl Saved for Edges;
+@derive impl Saved for Button;
+@derive impl Saved for Binding;
+@derive impl Saved for Sound;
+@derive impl Saved for Cue;
+@derive impl Saved for Rumble;
+@derive impl Saved for Cursor;
+@derive impl Saved for FileWant;
+@derive impl Saved for FileSlot;
+
+@budget(max_steps: 4000000)
+pub fn derive_kept(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let first = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let name = std.meta.def_info(s, s.target).name.clone()
+    let put: Vec<std.meta.Expr> = []
+    let take: Vec<std.meta.Expr> = []
+    let look: Vec<std.meta.Expr> = []
+    let form: Vec<std.meta.Expr> = []
+    for f in std.meta.Schema.fields(s) {
+        let field = f.name.clone()
+        let title = "$name.$field"
+        let ty = f.ty
+        let .Some(fate) = fate_of(title) else {
+            fail std.meta.Refused { field, reason: "no snapshot knows what to do with `$title`, so a saved run would lose it without a word. Give it a line in `fate_of` in engine/sack/kept.blood. The rule stands at the top of that file" }
+        }
+        match fate {
+            .Game => {
+                put.push(quote { sack.save_part(mut $second, $title, $first.$field)? })
+                take.push(quote { $first.$field = sack.load_part<$ty>(mut $second, $title)? })
+                form.push(quote { sack.Shapes.part<$ty>(mut $second, $title, 0) })
+            }
+            .Inside => {
+                put.push(quote { sack.put_kept($first.$field, mut $second)? })
+                take.push(quote { sack.take_kept(mut $first.$field, mut $second)? })
+                look.push(quote { sack.look_kept(mut $first.$field, $second.$field) })
+                form.push(quote { sack.form_kept<$ty>(mut $second) })
+            }
+            .Outside => look.push(quote { $first.$field = sack.copy_of($second.$field) })
+            .Gone => {
+                // The value that a fresh one has.
+                let fresh = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: [] })
+                let empty = std.meta.local(mut b, "empty")
+                let me = std.meta.named_ty(mut b, s.target)
+                let set = quote { $first.$field = sack.copy_of($empty.$field) }
+                take.push(std.meta.let_expr(mut b, "empty", me, fresh, set))
+            }
+        }
+    }
+    std.meta.emit(b, [
+        derived("put", quote { ..$put; }), derived("take", quote { ..$take; })
+        derived("look_around", quote { ..$look; }), derived("form", quote { ..$form; })
+    ])
+}
+
+priv fn put_kept<T: Kept>(x: T, mut out: Saver) fails { BadSnapshot } { Kept.put(x, mut out)? }
+priv fn take_kept<T: Kept>(mut x: T, mut from: Loader) fails { BadSnapshot } { Kept.take(mut x, mut from)? }
+priv fn look_kept<T: Kept>(mut x: T, other: T) { Kept.look_around(mut x, other) }
+priv fn form_kept<T: Kept>(mut out: Shapes) { Kept.form<T>(.None, mut out) }
+
+/// Asks again for every file that a system waits for.
+priv fn ask_again(mut f: Files) { f.wants = [ s.want.clone() for s in f.slots if s.file.is_none() ] }

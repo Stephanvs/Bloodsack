@@ -1,0 +1,814 @@
+/// A game that uses everything the engine keeps, so a snapshot that forgets something shows.
+namespace sack.vault
+
+@derive(Copy, Eq, sack.Dump)
+pub enum Phase { Dawn, Day, Night }
+
+@derive(Copy, sack.Dump)
+pub struct Knock { pub by: sack.Id, pub hard: f32 }
+
+/// A component with every kind of field.
+@derive(sack.Component)
+pub struct Chest {
+    pub at: math.Vec2 = math.Vec2.ZERO
+    pub turned: math.Quat = math.Quat.IDENTITY
+    pub label: str = "chest"
+    pub opened_by: Option<sack.Id> = .None
+    pub until: sack.Timer = sack.Timer.new()
+    pub marks: Vec<i32> = []
+    pub worth: f64 = 0.0
+    priv secret: u64 = 7
+}
+
+@derive(Copy, sack.Component)
+pub struct Key { pub fits: u32 = 1 }
+
+@derive(sack.Entity)
+pub struct ChestKind { pub chest: Chest = Chest {}, pub key: Key }
+
+@derive(sack.Part)
+pub struct Lock {
+    pub key: sack.Store<Key> = sack.Store.new()
+    pub knocks: sack.Events<Knock> = sack.Events.new()
+    pub phase: sack.State<Phase> = sack.State.new(.Dawn)
+    pub tries: u64 = 0
+}
+
+@derive(sack.World)
+pub struct Vault {
+    pub chest: sack.Store<Chest> = sack.Store.new()
+    pub ids: sack.Entities = sack.Entities.new()
+    pub lock: Lock = Lock {}
+    pub new_chests: sack.Spawns<ChestKind> = sack.Spawns.new()
+    pub heard: Vec<u64> = []
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Vault, mut cx: sack.Ctx) }
+
+/// Brings chests, knocks on them, and takes the old ones away.
+@derive(System)
+fn work(
+    mut chest: sack.Store<Chest>, key: sack.Store<Key>, mut new_chests: sack.Spawns<ChestKind>, mut knocks: sack.Events<Knock>,
+    mut kills: sack.Kills, mut rng: sack.Rng, time: sack.Time, input: sack.Input,
+) {
+    if rng.below(3) == 0 { new_chests.add(ChestKind { chest: Chest { until: sack.Timer.lasting(time, rng.range(0.1, 1.0)) }, key: Key { fits: rng.below(9).to_u32() } }) }
+    sack.each2(mut chest, key) { e, mut c, k =>
+        c.at = c.at.add(sack.from_angle(rng.range(0.0, 6.0)))
+        c.worth += c.at.x.to_f64() / 3.0
+        if input.held(.W) { c.marks.push(k.fits.to_i32() - 5) }
+        if rng.below(20) == 0 { knocks.send(Knock { by: e, hard: rng.unit() }) }
+        if !c.until.running(time) { kills.add(e) }
+    }
+}
+
+/// Hears the knocks, once in each hook.
+@derive(System)
+fn hear(mut chest: sack.Store<Chest>, knocks: sack.Events<Knock>, mut heard: Vec<u64>, mut tries: u64) {
+    for k in knocks.read() {
+        heard.push(k.by.index())
+        tries += 1
+        chest.edit(k.by) { mut c => c.opened_by = .Some(k.by) }
+    }
+    if heard.len() > 40 { heard.clear() }
+}
+
+/// Moves the day on.
+@derive(System)
+fn pass(mut phase: sack.State<Phase>, input: sack.Input, mut audio: sack.Audio, mut save: sack.Save, time: sack.Time) {
+    if input.pressed(.Space) {
+        phase.set(match phase.now() {
+            .Dawn => .Day
+            .Day => .Night
+            .Night => .Dawn
+        })
+        save.write("frame", time.frame)
+    }
+    if phase.now() == Phase.Night { audio.play(sack.Sound { path: "owl.wav" }) }
+}
+
+impl sack.Game for Vault {
+    fn start(mut cx: sack.Ctx) -> Vault { Vault {} }
+    fn fixed_update(mut w: Vault, mut cx: sack.Ctx) {
+        System_for_work(mut w, mut cx)
+        if cx.run.on_enter(w.lock.phase, .Night) { w.heard.push(1000) }
+        System_for_hear(mut w, mut cx)
+    }
+    fn update(mut w: Vault, mut cx: sack.Ctx) {
+        System_for_pass(mut w, mut cx)
+        System_for_hear(mut w, mut cx)
+        if cx.input.pressed(.P) { cx.time.paused = !cx.time.paused }
+    }
+}
+
+/// One frame of input that depends on `n` only.
+priv fn frame(mut t: sack.Sim<Vault>, n: u64) {
+    if n % 7 == 0 { t.hold(.W) }
+    if n % 7 == 4 { t.release(.W) }
+    if n % 11 == 3 { t.tap(.Space) }
+    if n % 53 == 20 || n % 53 == 26 { t.tap(.P) }
+    t.point_at(math.Vec2.new(n.to_f32(), 3.0))
+    t.frame(if n % 5 == 0 { sack.TICK_NS / 2 } else { sack.TICK_NS })
+}
+
+priv fn bytes(t: sack.Sim<Vault>) -> Vec<u8> fails { sack.BadSnapshot } { sack.snapshot(t.world, t.cx)? }
+
+test "a run that goes on from any frame ends exactly like the run that never stopped" (seed: u64) {
+    let t = sack.headless<Vault>(seed: seed)
+    let kept: Vec<Vec<u8>> = []
+    for n in 0..120 {
+        if n % 9 == 0 { kept.push(bytes(t)?) }
+        frame(mut t, n)
+    }
+    let end = bytes(t)?
+    assert t.world.lock.tries > 10 && t.world.chest.len() > 0
+    for i in 0..kept.len() {
+        // Another seed, so everything has to come from the snapshot. Only the player is the same, because
+        // what they hold down is not in it.
+        let other = sack.headless<Vault>(seed: seed + 100)
+        for n in 0..i * 9 { frame(mut other, n) }
+        sack.restore(mut other.world, mut other.cx, kept[i])?
+        assert bytes(other)? == kept[i]
+        for n in i * 9..120 { frame(mut other, n) }
+        assert other.dump() == t.dump()
+        assert bytes(other)? == end
+    }
+}
+
+test "what waits between two frames is in the snapshot" {
+    let t = sack.headless<Vault>()
+    t.step(20)
+    let old = t.world.ids.all()[0]
+    let e = t.world.new_chests.spawn(mut t.world.ids, ChestKind { chest: Chest { label: "late é", until: sack.Timer.lasting(t.cx.time, 1.0), worth: -0.0, marks: [-3, 4] }, key: Key { fits: 77 } })
+    t.world.new_chests.add(ChestKind { key: Key { fits: 78 } })
+    t.world.lock.phase.set(.Night)
+    t.world.lock.knocks.send(Knock { by: e, hard: std.f32.INFINITY })
+    t.cx.kills.add(old)
+    let other = sack.headless<Vault>(seed: 9)
+    sack.restore(mut other.world, mut other.cx, bytes(t)?)?
+    assert other.world.new_chests.len() == 2 && other.cx.kills.len() == 1 && other.world.ids.alive(e)
+    t.step(2)
+    other.step(2)
+    assert other.world.chest.get(e) is .Some(c) && c.label == "late é" && sack.to_json(c.marks) == "[-3,4]" && c.secret == 7
+    assert other.world.lock.phase.now() == Phase.Night && !other.world.ids.alive(old)
+    assert bytes(other)? == bytes(t)?
+}
+
+test "a snapshot that is not right is refused, says why, and changes nothing" {
+    let t = sack.headless<Vault>()
+    t.step(40)
+    let good = bytes(t)?
+    let before = t.dump()
+    let tries: Vec<(Vec<u8>, str)> = []
+    tries.push(([1, 2, 3], "not a snapshot"))
+    tries.push((good.view_of()[0..good.len() - 5].to_vec(), "cut off"))
+    let hurt = good.clone()
+    hurt[good.len() - 9] = hurt[good.len() - 9] ^ 1
+    tries.push((move hurt, "damaged: its checksum is wrong"))
+    let later = good.clone()
+    later[4] = 99
+    tries.push((move later, "this snapshot has the format 99, and this build of the engine reads 3"))
+    for (saved, want) in tries {
+        let got = try sack.restore(mut t.world, mut t.cx, saved)
+        assert got is .Err(e) && e.text().contains(want)
+        assert t.dump() == before
+    }
+}
+
+namespace sack.vault.later
+
+/// The same game after somebody changed a component of it.
+@derive(Copy, sack.Component)
+pub struct Lamp { pub oil: u32 = 1 }
+
+@derive(sack.World)
+pub struct Hall {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub lamp: sack.Store<Lamp> = sack.Store.new()
+    pub visits: u64 = 0
+}
+
+impl sack.Game for Hall { fn start(mut cx: sack.Ctx) -> Hall { Hall {} } }
+
+/// `text` in the head of a snapshot, replaced by another of the same length.
+priv fn swapped(saved: Vec<u8>, text: str, by: str) -> Vec<u8> {
+    let out = saved.clone()
+    let old = std.bytes.of_str(text)
+    let new = std.bytes.of_str(by)
+    for i in 0..saved.len() - old.len() {
+        if saved.view_of()[i..i + old.len()].to_vec() != old { continue }
+        for k in 0..old.len() { out[i + k] = new[k] }
+        break
+    }
+    out
+}
+
+test "a snapshot of another build is refused with the field that changed" {
+    let t = sack.headless<Hall>()
+    let saved = sack.snapshot(t.world, t.cx)?
+    let narrower = try sack.restore(mut t.world, mut t.cx, swapped(saved, "oil: u32", "oil: f32"))
+    assert narrower is .Err(e) && e.text() == "sack.vault.later.Lamp: the snapshot has `sack.vault.later.Lamp = oil: f32`, and this build of the game has `sack.vault.later.Lamp = oil: u32`"
+    let renamed = try sack.restore(mut t.world, mut t.cx, swapped(saved, "visits =", "guests ="))
+    assert renamed is .Err(e) && e.text() == "guests: the snapshot has `guests = resource u64`, and this build of the game has no `guests`"
+}
+
+/// Writes its own dump, and no `save`.
+pub struct Fog { pub thick: f32 = 0.0 }
+impl sack.Dump for Fog { fn dump(x: Fog, mut out: str) { out.push("\"fog\"") } }
+
+@derive(sack.Component)
+pub struct Cloud { pub fog: Fog = Fog {} }
+
+@derive(sack.World)
+pub struct Moor {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub cloud: sack.Store<Cloud> = sack.Store.new()
+    pub lost: Option<sack.Id> = .None
+}
+
+impl sack.Game for Moor {
+    fn start(mut cx: sack.Ctx) -> Moor {
+        let w = Moor {}
+        let e = w.ids.spawn()
+        w.cloud.add(e, Cloud {})
+        w.lost = .Some(w.ids.spawn())
+        w
+    }
+    fn fixed_update(mut w: Moor, mut cx: sack.Ctx) {
+        // Two mistakes on purpose: it keeps the id of a dead entity, and gives it something.
+        if w.lost is .Some(e) && cx.time.tick == 1 { w.ids.kill(e) }
+        if w.lost is .Some(e) && cx.time.tick == 9 { w.cloud.add(e, Cloud {}) }
+    }
+}
+
+test "`sack.try_game` is silent about a good game, and names what is wrong with a bad one" {
+    assert sack.try_game<sack.vault.Vault>() == ""
+    assert sack.try_game<Hall>(frames: 20) == ""
+    let found = sack.try_game<Moor>(frames: 30).lines()
+    assert found.len() == 2
+    assert found[0] == "1 of 2: frame 15: a saved run cannot go on. cloud of 0v1.fog: its `sack.Dump` is written by hand without `save`, `load` and `shape`. Derive `sack.Dump`, or write all three with `sack.Saved`"
+    assert found[1] == "2 of 2: `Cloud` was given to 1v1, but it is dead. It was dropped. Ask `ids.alive(e)` before `add`."
+    assert sack.try_game<Moor>(frames: 30, snapshots: false) == "`Cloud` was given to 1v1, but it is dead. It was dropped. Ask `ids.alive(e)` before `add`."
+}
+
+/// What belongs to the game, to the world around it, and to neither. `kept.blood` has the rule.
+namespace sack.guest
+
+/// What this game saw.
+@derive(sack.Dump)
+pub struct Seen { pub jumps: u64 = 0, pub level: str = "", pub reads: u64 = 0 }
+
+@derive(sack.World)
+pub struct Guest { pub ids: sack.Entities = sack.Entities.new(), pub seen: Seen = Seen {} }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Guest, mut cx: sack.Ctx) }
+
+@derive(System)
+fn jump(mut seen: Seen, input: sack.Input) { if input.pressed(.Space) { seen.jumps += 1 } }
+
+@derive(System)
+fn load_level(mut seen: Seen, mut files: sack.Files) {
+    if files.read("level.txt") is .Some(f) {
+        seen.level = f.text()
+        seen.reads += 1
+    }
+}
+
+/// F5 saves, F9 goes back, and Q saves and quits.
+@derive(System)
+fn slots(mut save: sack.Save, mut window: sack.Window, input: sack.Input) {
+    if input.pressed(.F5) || input.pressed(.Q) { save.keep_run("slot") }
+    if input.pressed(.F9) { save.resume_run("slot") }
+    if input.pressed(.Q) { window.close() }
+}
+
+impl sack.Game for Guest {
+    fn start(mut cx: sack.Ctx) -> Guest { Guest {} }
+    fn fixed_update(mut w: Guest, mut cx: sack.Ctx) { System_for_jump(mut w, mut cx) }
+    fn update(mut w: Guest, mut cx: sack.Ctx) {
+        System_for_load_level(mut w, mut cx)
+        System_for_slots(w, mut cx)
+    }
+}
+
+priv fn folder() -> Map<str, Vec<u8>> {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("level.txt", std.bytes.of_str("a cave"))
+    files
+}
+
+test "a run goes on in the world as it is now, and with what the game had not seen yet" {
+    let t = sack.headless<Guest>()
+    t.step(1)
+    t.hold(.W)
+    t.send(.FocusLost)
+    t.hold(.D)
+    t.send(.Pointer(math.Vec2.new(30.0, 40.0)))
+    t.send(.PadAdded)
+    t.tap(.Space)
+    // A frame without a fixed step, so `fixed_update` has not seen the press.
+    t.frame(sack.TICK_NS / 4)
+    t.cx.window.title = "Cave"
+    t.cx.window.cursor = sack.Cursor.Captured
+    t.cx.camera.zoom = 3.0
+    t.cx.audio.play(sack.Sound { path: "drip.wav" }, pan: -1.0)
+    t.cx.haptics.rumble(low: 0.5)
+    let saved = sack.snapshot(t.world, t.cx)?
+
+    // Another evening: other keys, another window, and records since.
+    let later = sack.headless<Guest>()
+    later.hold(.A)
+    later.step(3)
+    later.cx.window.size = math.Vec2.new(800.0, 600.0)
+    later.cx.window.scale = 2.0
+    later.cx.camera.view = math.Vec2.new(1600.0, 1200.0)
+    later.cx.save.write("best", 77u64)
+    sack.restore(mut later.world, mut later.cx, saved)?
+    let cx = later.cx.clone()
+    assert cx.input.held(.A) && !cx.input.held(.D) && cx.input.pointer == math.Vec2.ZERO && cx.input.pads == 0
+    assert cx.window.focused && cx.window.scale == 2.0 && cx.window.size == math.Vec2.new(800.0, 600.0)
+    assert cx.camera.view == math.Vec2.new(1600.0, 1200.0) && cx.camera.zoom == 3.0
+    assert cx.window.title == "Cave" && cx.window.cursor == sack.Cursor.Captured
+    assert cx.save.read<u64>("best") == .Some(77)
+    assert later.world.seen.jumps == 0
+    later.step(1)
+    // The jump that was waiting, the sound and the rumble come once.
+    assert later.world.seen.jumps == 1 && later.heard(sack.Sound { path: "drip.wav" }) == 1 && later.rumbles.len() == 1
+    later.step(5)
+    assert later.world.seen.jumps == 1 && later.heard(sack.Sound { path: "drip.wav" }) == 1 && later.rumbles.len() == 1
+}
+
+test "a file that had not come is asked for again, and one that had is there" {
+    let t = sack.headless<Guest>(files: folder())
+    t.step(1)
+    assert t.cx.files.waiting() == 1 && t.world.seen.reads == 0
+    let early = sack.snapshot(t.world, t.cx)?
+    t.step(1)
+    assert t.world.seen.level == "a cave" && t.world.seen.reads == 1
+    let late = sack.snapshot(t.world, t.cx)?
+
+    let a = sack.headless<Guest>(files: folder())
+    sack.restore(mut a.world, mut a.cx, early)?
+    assert a.cx.files.waiting() == 1
+    // One frame to ask and one for the answer.
+    a.step(2)
+    assert a.world.seen.level == "a cave" && a.world.seen.reads == 1
+
+    let b = sack.headless<Guest>()
+    sack.restore(mut b.world, mut b.cx, late)?
+    b.step(1)
+    assert b.cx.files.waiting() == 0 && b.world.seen.level == "a cave" && b.world.seen.reads == 2
+}
+
+test "a system saves the run and goes back to it, also after the game was closed" {
+    let t = sack.headless<Guest>()
+    for _ in 0..3 {
+        t.tap(.Space)
+        t.step(1)
+    }
+    assert !t.cx.save.has_run("slot")
+    t.tap(.Q)
+    t.step(1)
+    assert t.cx.save.has_run("slot") && t.cx.save.run_trouble() == ""
+    let saved = t.cx.time.tick
+    let next = t.relaunch()
+    assert next.world.seen.jumps == 0 && next.cx.save.has_run("slot")
+    next.tap(.F9)
+    next.step(1)
+    assert next.world.seen.jumps == 3 && next.cx.time.tick == saved
+    // It was saved as it closed, and does not close again.
+    next.tap(.Space)
+    next.step(1)
+    assert next.world.seen.jumps == 4 && next.cx.time.tick == saved + 1
+
+    // The save data is not part of the run, so saving twice does not put the first run into the second.
+    next.tap(.F5)
+    next.step(1)
+    let first = next.cx.save.read<str>("slot") ?? ""
+    next.tap(.F5)
+    next.step(1)
+    assert (next.cx.save.read<str>("slot") ?? "").len() < first.len() + 40
+}
+
+test "a run that cannot go on says why, and nothing changes" {
+    let t = sack.headless<Guest>()
+    t.tap(.F9)
+    t.step(1)
+    assert t.cx.save.run_trouble() == "the saved run could not go on: there is no run under `slot`"
+    t.cx.save.write("slot", "hello")
+    t.tap(.F9)
+    t.step(1)
+    assert t.cx.save.run_trouble() == "the saved run could not go on: what is saved under `slot` is not a run"
+    t.cx.save.write("slot", "run:AAAA")
+    t.tap(.F9)
+    t.step(1)
+    assert t.cx.save.run_trouble().contains("these bytes are not a snapshot") && t.cx.time.tick == 3
+}
+
+test "Guest holds together" { assert sack.try_game<Guest>() == "" }
+
+/// Everything that `sack.Saved` can take apart.
+namespace sack.chest
+
+@derive(Copy, Eq, sack.Saved)
+pub enum Lid { Open, Ajar(f32), Shut { lock: u32, by: Option<sack.Id> } }
+
+@derive(Copy, Eq, sack.Saved)
+priv struct Coin { priv worth: u8, priv face: [f32; 3] }
+
+priv fn nowhere() -> (f32, math.Vec3, Lid) { (0.0, math.Vec3.ZERO, Lid.Open) }
+
+@derive(Eq, sack.Saved)
+pub struct Drawer {
+    priv lid: Lid = Lid.Open
+    priv coins: Vec<Coin> = []
+    priv marks: Map<str, (u32, Coin)> = Map.new()
+    priv place: (f32, math.Vec3, Lid) = nowhere()
+    @sack.Saved(skip: "room to work in")
+    priv spare: Vec<u32> = []
+}
+
+impl sack.Dump for Drawer {
+    fn dump(x: Drawer, mut out: str) { out.push("\"a drawer\"") }
+    fn save(x: Drawer, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(x, mut out)? }
+    fn load(mut from: sack.Loader) -> Drawer fails { sack.BadSnapshot } { sack.Saved.load(mut from)? }
+    fn shape(probe: Option<Drawer>, mut out: sack.Shapes) { sack.Saved.shape<Drawer>(.None, mut out) }
+}
+
+/// Tunes are an asset. Which one plays is state.
+pub struct Box { priv tunes: Vec<str> = [], priv plays: u64 = 0 }
+
+impl sack.Dump for Box {
+    fn dump(x: Box, mut out: str) { out.push_u64(x.plays) }
+    fn save(x: Box, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        sack.Dump.save(x.tunes, mut out)?
+        out.u64(x.plays)
+    }
+    fn load_over(mut x: Box, mut from: sack.Loader) -> bool fails { sack.BadSnapshot } {
+        let tunes: Vec<str> = sack.Dump.load(mut from)?
+        for t in tunes { if !x.tunes.contains(t) { fail sack.BadSnapshot { at: "", why: "the tune `$t` is not loaded" } } }
+        x.plays = from.u64()?
+        true
+    }
+    fn shape(probe: Option<Box>, mut out: sack.Shapes) { out.put("Box") }
+}
+
+@derive(sack.World)
+pub struct Attic {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub drawer: Drawer = Drawer {}
+    pub music: Box = Box {}
+}
+
+impl sack.Game for Attic { fn start(mut cx: sack.Ctx) -> Attic {
+        let w = Attic {}
+        w.music.tunes.push("dawn")
+        w
+    }
+}
+
+test "private fields, payloads, maps, tuples and arrays come back, and working memory does not" {
+    let t = sack.headless<Attic>()
+    let e = t.world.ids.spawn()
+    let coin = Coin { worth: 200, face: [1.0, -0.5, 3.25] }
+    t.world.drawer = Drawer { lid: Lid.Shut { lock: 7, by: .Some(e) }, coins: [coin], place: (0.1, math.Vec3.X, Lid.Ajar(0.25)), spare: [1, 2] }
+    t.world.drawer.marks.insert("b", (2, coin))
+    t.world.drawer.marks.insert("a", (1, Coin { worth: 1, face: [0.0, 0.0, 9.0] }))
+    let saved = sack.snapshot(t.world, t.cx)?
+    let other = sack.headless<Attic>()
+    sack.restore(mut other.world, mut other.cx, saved)?
+    assert other.world.drawer.spare.is_empty()
+    other.world.drawer.spare = [1, 2]
+    assert other.world.drawer.lid == t.world.drawer.lid && other.world.drawer.coins == t.world.drawer.coins
+    assert other.world.drawer.place == t.world.drawer.place && other.world.drawer.marks.keys() == ["b", "a"]
+    assert other.world.drawer.marks.lookup("a") is .Some(x) && x.0 == 1 && x.1.face[2] == 9.0
+}
+
+test "assets that were loaded during play stay, and one that is missing is named" {
+    let t = sack.headless<Attic>()
+    t.world.music.tunes.push("dusk")
+    t.world.music.plays = 1
+    let saved = sack.snapshot(t.world, t.cx)?
+    t.world.music.plays = 0
+    sack.restore(mut t.world, mut t.cx, saved)?
+    assert t.world.music.plays == 1 && t.world.music.tunes.len() == 2
+    let fresh = sack.headless<Attic>()
+    let went = try sack.restore(mut fresh.world, mut fresh.cx, saved)
+    assert went is .Err(e) && e.text() == "music: the tune `dusk` is not loaded"
+}
+
+/// A component with an enum whose variants carry numbers of their own, as `sack.Light` has one.
+namespace sack.lamps
+
+@derive(Copy, Eq, sack.Dump)
+pub enum Form { Point, Spot { cone: f32 }, Tube { length: f32, radius: f32 }, Blinks(u32, f32), Tied { to: sack.Id }, Sun }
+
+@derive(Copy, Eq, sack.Component)
+pub struct Lamp { pub form: Form = Form.Point, pub intensity: f32 = 1.0 }
+
+/// The enum may be the component itself.
+@derive(Copy, Eq, sack.Component)
+pub enum Mood { Calm, Angry { at: u64 } }
+
+@derive(sack.World)
+pub struct Room {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub lamp: sack.Store<Lamp> = sack.Store.new()
+    pub mood: sack.Store<Mood> = sack.Store.new()
+}
+
+test "a component whose enum has fields is dumped, saved and read back exactly" {
+    let w = Room {}
+    let first = w.ids.spawn()
+    let forms: Vec<Form> = [.Point, .Spot { cone: 0.1 }, .Tube { length: 2.5, radius: 0.25 }, .Blinks(3, 0.5), .Tied { to: first }, .Sun]
+    for form in forms {
+        let e = w.ids.spawn()
+        w.lamp.add(e, Lamp { form })
+        w.mood.add(e, Mood.Angry { at: e.index() })
+    }
+    w.mood.add(first, Mood.Calm)
+    let cx = sack.Ctx {}
+    let other = Room {}
+    sack.restore(mut other, mut cx, sack.snapshot(w, cx)?)?
+    for e in w.ids.all() { assert other.lamp.get(e) == w.lamp.get(e) && other.mood.get(e) == w.mood.get(e) }
+    assert sack.dump_world(other) == sack.dump_world(w)
+
+    let texts = [sack.to_json(f) for f in forms]
+    assert texts == ["\"Point\"", "{\"Spot\":{\"cone\":0.1}}", "{\"Tube\":{\"length\":2.5,\"radius\":0.25}}", "{\"Blinks\":[3,0.5]}", "{\"Tied\":{\"to\":\"0v1\"}}", "\"Sun\""]
+    assert sack.to_json(Mood.Angry { at: 7 }) == "{\"Angry\":{\"at\":7}}" && sack.to_json(Mood.Calm) == "\"Calm\""
+}
+
+/// An enum may hold a list of itself.
+@derive(Eq, sack.Dump)
+pub enum Plan { Rest, All(Vec<Plan>), Wait { steps: Option<u32> } }
+
+@derive(sack.World)
+pub struct Mind { pub ids: sack.Entities = sack.Entities.new(), pub plan: Plan = Plan.Rest }
+
+test "an enum that holds itself goes through a snapshot" {
+    let w = Mind { plan: .All([.Wait { steps: .Some(3) }, .All([.Rest, .Wait { steps: .None }])]) }
+    let cx = sack.Ctx {}
+    let other = Mind {}
+    sack.restore(mut other, mut cx, sack.snapshot(w, cx)?)?
+    assert other.plan == w.plan
+    // Fields without names are a list, and here the only one is a list itself.
+    assert sack.to_json(w.plan) == "{\"All\":[[{\"Wait\":{\"steps\":3}},{\"All\":[[\"Rest\",{\"Wait\":{\"steps\":null}}]]}]]}"
+}
+
+/// The same room after somebody took a field out of one variant.
+namespace sack.lamps.later
+
+@derive(Copy, Eq, sack.Dump)
+pub enum Form { Point, Spot { cone: f32 }, Tube { length: f32 }, Sun }
+
+@derive(sack.World)
+pub struct Room {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub form: Form = Form.Point
+}
+
+test "the shape of a world names the variants and their fields" {
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(Room { form: .Spot { cone: 0.5 } }, cx)?
+    let old = sack.lamps.Room {}
+    let went = try { sack.restore(mut old, mut cx, saved)? }
+    assert went is .Err(e) && e.text().contains("Spot") && e.text().contains("cone")
+}
+
+/// What belongs to the player and not to the run, and a button that came up in between.
+namespace sack.range
+
+const AIM: sack.Action = sack.Action { name: "aim", buttons: [.MouseRight] }
+
+@derive(sack.Dump)
+pub struct Hero { pub aiming: bool = false, pub interrupted: u64 = 0, pub taps: u64 = 0 }
+
+@derive(sack.World)
+pub struct Range { pub ids: sack.Entities = sack.Entities.new(), pub hero: Hero = Hero {} }
+
+/// `O` is the options screen, Escape is the pause, F5 saves and F9 goes back.
+impl sack.Game for Range {
+    fn start(mut cx: sack.Ctx) -> Range {
+        cx.input.bindings = cx.save.read<Vec<sack.Binding>>("keys") ?? []
+        Range {}
+    }
+    fn fixed_update(mut w: Range, mut cx: sack.Ctx) {
+        if AIM.pressed(cx.input) { w.hero.aiming = true }
+        if AIM.released(cx.input) { w.hero.aiming = false }
+        if cx.input.interrupted() { w.hero.interrupted += 1 }
+        if cx.input.released(.Space) { w.hero.taps += 1 }
+    }
+    fn update(mut w: Range, mut cx: sack.Ctx) {
+        if cx.input.pressed(.O) {
+            cx.input.rebind(AIM, [.K])
+            cx.save.write("keys", cx.input.bindings)
+            cx.audio.volume = 0.25
+            cx.window.fullscreen = true
+        }
+        if cx.input.pressed(.Escape) { cx.time.paused = !cx.time.paused }
+        if cx.input.pressed(.F5) { cx.save.keep_run("slot") }
+        if cx.input.pressed(.F9) { cx.save.resume_run("slot") }
+    }
+}
+
+priv fn press(mut t: sack.Sim<Range>, b: sack.Button) {
+    t.tap(b)
+    t.step(1)
+    assert t.cx.save.run_trouble() == ""
+}
+
+test "the player's keys, volume and full screen stay when an older run goes on" {
+    let monday = sack.headless<Range>()
+    press(mut monday, .F5)
+    press(mut monday, .O)
+    press(mut monday, .F9)
+    let cx = monday.cx.clone()
+    assert cx.input.buttons_for(AIM)[0] == sack.Button.K && cx.audio.volume == 0.25 && cx.window.fullscreen
+
+    // `start` reads the keys on Tuesday, and the run of Monday does not take them back.
+    let tuesday = monday.relaunch()
+    press(mut tuesday, .F9)
+    assert tuesday.cx.input.buttons_for(AIM)[0] == sack.Button.K
+}
+
+test "a button that was down at the save and is up now is let go" {
+    let t = sack.headless<Range>()
+    t.hold(.MouseRight)
+    t.step(2)
+    press(mut t, .F5)
+    assert t.world.hero.aiming
+    let up = t.relaunch()
+    press(mut up, .F9)
+    up.step(1)
+    assert !up.world.hero.aiming && !up.cx.input.held(.MouseRight)
+    // Whoever still holds it goes on aiming.
+    let down = t.relaunch()
+    down.hold(.MouseRight)
+    press(mut down, .F9)
+    down.step(3)
+    assert down.world.hero.aiming
+}
+
+test "a run that was saved in a pause lets go of its buttons when the pause ends" {
+    let t = sack.headless<Range>()
+    t.hold(.MouseRight)
+    t.step(2)
+    press(mut t, .Escape)
+    press(mut t, .F5)
+    let next = t.relaunch()
+    press(mut next, .F9)
+    next.step(2)
+    assert next.cx.time.paused && next.world.hero.aiming && !next.cx.input.held(.MouseRight)
+    press(mut next, .Escape)
+    next.step(5)
+    assert !next.cx.time.paused && !next.world.hero.aiming && next.world.hero.interrupted == 1
+}
+
+test "what was let go while the game waited is heard once it goes on, and a tap in the menu is not" {
+    let t = sack.headless<Range>()
+    t.cx.window.pause_unfocused = true
+    t.hold(.MouseRight)
+    t.step(2)
+    t.send(.FocusLost)
+    t.step(2)
+    assert t.world.hero.aiming
+    t.send(.FocusGained)
+    t.step(5)
+    assert !t.world.hero.aiming && t.world.hero.interrupted == 1
+
+    // The player lets go in the pause.
+    t.hold(.MouseRight)
+    t.step(2)
+    press(mut t, .Escape)
+    t.release(.MouseRight)
+    t.step(1)
+    t.tap(.Space)
+    t.step(1)
+    press(mut t, .Escape)
+    t.step(3)
+    assert !t.world.hero.aiming && t.world.hero.interrupted == 1 && t.world.hero.taps == 0
+
+    // One that is let go and taken again is still held.
+    t.hold(.MouseRight)
+    t.step(2)
+    press(mut t, .Escape)
+    t.release(.MouseRight)
+    t.step(1)
+    t.hold(.MouseRight)
+    t.step(1)
+    press(mut t, .Escape)
+    t.step(3)
+    assert t.world.hero.aiming
+}
+
+test "Range holds together" { assert sack.try_game<Range>() == "" }
+
+/// A dump that is written by hand, with two of the three functions that a snapshot needs.
+namespace sack.tank
+
+pub struct Tank { pub level: i32 = -3, pub waves: u32 = 300 }
+
+impl sack.Dump for Tank {
+    fn dump(x: Tank, mut out: str) { out.push("${x.level}") }
+    fn save(x: Tank, mut out: sack.Saver) fails { sack.BadSnapshot } {
+        sack.Dump.save(x.level, mut out)?
+        sack.Dump.save(x.waves, mut out)?
+    }
+    fn load(mut from: sack.Loader) -> Tank fails { sack.BadSnapshot } { Tank { level: sack.Dump.load(mut from)?, waves: sack.Dump.load(mut from)? } }
+}
+
+@derive(sack.Component)
+pub struct Crew { pub names: Vec<str> = [], pub ride: Option<Tank> = .None }
+
+@derive(sack.World)
+pub struct Depot { pub ids: sack.Entities = sack.Entities.new(), pub tank: Tank = Tank {} }
+
+/// Nobody has a component, and it is refused all the same.
+@derive(sack.World)
+pub struct Barracks { pub ids: sack.Entities = sack.Entities.new(), pub crew: sack.Store<Crew> = sack.Store.new() }
+
+test "a type whose shape nobody wrote is refused when it is saved" {
+    let cx = sack.Ctx {}
+    let depot = try sack.snapshot(Depot {}, cx)
+    assert depot is .Err(a) && a.at == "tank" && a.why.contains("without `save`, `load` and `shape`")
+    let barracks = try sack.snapshot(Barracks {}, cx)
+    assert barracks is .Err(b) && b.at == "sack.tank.Crew.ride" && b.why.contains("`save`, `load` and `shape`")
+}
+
+/// Types with a type argument.
+namespace sack.bars
+
+@derive(Copy, sack.Dump)
+pub struct Bar<T: std.Clone> { pub now: T, pub most: T }
+
+@derive(sack.Saved)
+pub struct Gauge<T> { pub at: Vec<T> }
+
+@derive(Copy, sack.Dump)
+pub enum Maybe<T: std.Clone> { No, Yes(T) }
+
+@derive(sack.World)
+pub struct Before {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub life: Bar<i32> = Bar { now: 1, most: 2 }
+    pub mana: Bar<i32> = Bar { now: -3, most: 4 }
+    pub luck: Maybe<Bar<u32>> = Maybe.No
+}
+
+@derive(sack.World)
+pub struct After {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub life: Bar<i32> = Bar { now: 0, most: 0 }
+    pub mana: Bar<i64> = Bar { now: 0, most: 0 }
+    pub luck: Maybe<Bar<u32>> = Maybe.No
+}
+
+test "another type argument is another shape" {
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(Before {}, cx)?
+    let now = After {}
+    let went = try sack.restore(mut now, mut cx, saved)
+    assert went is .Err(e) && e.text() == "mana: the snapshot has `mana = resource sack.bars.Bar<i32>`, and this build of the game has `mana = resource sack.bars.Bar<i64>`"
+    let same = Before { life: Bar { now: 9, most: 9 } }
+    sack.restore(mut same, mut cx, saved)?
+    assert same.life.now == 1 && same.mana.now == -3
+}
+
+/// What needs to see the inside of a snapshot.
+namespace sack
+
+test "a type argument inside another one counts too" {
+    let s = Shapes {}
+    Dump.shape<sack.bars.Maybe<sack.bars.Bar<u32>>>(.None, mut s)
+    s.put(" ")
+    Dump.shape<sack.bars.Maybe<sack.bars.Bar<f32>>>(.None, mut s)
+    s.put(" ")
+    Saved.shape<sack.bars.Gauge<u32>>(.None, mut s)
+    assert s.now == "sack.bars.Maybe<sack.bars.Bar<u32>> sack.bars.Maybe<sack.bars.Bar<f32>> sack.bars.Gauge<u32>"
+    assert s.lines.contains("sack.bars.Bar<f32> = now: f32 most: f32") && s.lines.contains("sack.bars.Bar<u32> = now: u32 most: u32")
+    assert s.lines.len() == 5
+}
+
+test "a list is as long as its bytes, and bad bytes cannot ask for more" {
+    let many: u64 = 0x100_0001
+    let out = Saver {}
+    out.u64(many)
+    let short = Loader { bytes: out.bytes.clone() }
+    let refused = try short.count()
+    assert refused is .Err(e) && e.why == "it says that 16777217 things follow"
+    out.bytes.append_move(Vec.filled(many, 1u8))
+    let long = Loader { bytes: move out.bytes }
+    assert long.count()? == many
+}
+
+test "a file is saved byte for byte" {
+    let f = File { path: "a.bin", bytes: [0, 127, 128, 255], baked: "a.pack" }
+    let out = Saver {}
+    Saved.save(f, mut out)?
+    // Three texts and a list, each with its length in front of it.
+    assert out.bytes.len() == 6 + 5 + 1 + 7
+    let from = Loader { bytes: move out.bytes }
+    let back: File = Saved.load(mut from)?
+    assert back.path == f.path && back.bytes == f.bytes && back.why == f.why && back.baked == f.baked
+}

@@ -119,3 +119,213 @@ test "a sound that the second run takes back fades out, and one it adds comes in
     let at = 9600 + 1000
     assert (right[at] - (8800 + at - 9600 - LIMITER_DELAY).to_f32() / 48000.0).abs() < 0.002
 }
+
+/// A world with nothing in it but a mixer.
+@derive(sack.World)
+pub struct Radio {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub mixer: Mixer = Mixer.new()
+}
+
+/// `busy`, and a file and a stream whose decoders are in the middle of a loop.
+priv fn on_air() -> (Radio, Vec<Voice>) {
+    let (m, voices) = move busy()
+    let bells = m.add_file(move File.whole(vorbis.sample_file()) ?? stop_here())
+    let _ = m.play(bells, loop_at: .Some(Loop { from: 2500, to: 6000 }))
+    let _ = m.play_stream(move Stream.ogg(vorbis.sample_file()) ?? Stream.fed(1, false), loop_at: .Some(Loop {}))
+    let _ = m.play_stream(move Stream.flac(move flac_song(1)) ?? Stream.fed(1, false), loop_at: .Some(Loop { from: 700 }))
+    let _ = m.take(30011)
+    (Radio { mixer: move m }, move voices)
+}
+
+@tag("state")
+test "a mixer in a snapshot goes on to the last bit, in the same game and in one that was elsewhere" {
+    let (w, voices) = move on_air()
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    let a = go_on(mut w.mixer, voices)
+    // `go_on` ends on speakers, and what the listener wears does not go back.
+    w.mixer.output = .Headphones
+    sack.restore(mut w, mut cx, saved)?
+    assert power(a) > 0.0001 && go_on(mut w.mixer, voices) == a && w.mixer.problems() == []
+    let (other, _) = move on_air()
+    let _ = other.mixer.take(7777)
+    sack.restore(mut other, mut cx, saved)?
+    assert go_on(mut other.mixer, voices) == a && other.mixer.problems() == []
+}
+
+@tag("state")
+test "a snapshot names a sound that the mixer does not have" {
+    let (w, _) = move on_air()
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    let empty = Radio {}
+    let went = try sack.restore(mut empty, mut cx, saved)
+    assert went is .Err(e) && e.text() == "mixer.clips: sound 1 of the snapshot is not in the mixer. Add the same sounds in the same order before the restore"
+    assert empty.mixer.now() == 0
+}
+
+@tag("state")
+test "a run goes on that was saved while the sound of its level still faded out" {
+    let w = Radio {}
+    let clip = w.mixer.add(Clip.mono(48000, Vec.filled(48000, 0.5)))
+    let song = w.mixer.add_file(move File.whole(vorbis.sample_file()) ?? stop_here())
+    let bells = w.mixer.add_file(move File.whole(move flac_song(1)) ?? stop_here())
+    for c in [clip, song, bells] { let _ = w.mixer.play(c, loop_at: .Some(Loop {})) }
+    let own = w.mixer.play_stream(move Stream.ogg(vorbis.sample_file()) ?? Stream.fed(1, false), loop_at: .Some(Loop {}))
+    let _ = w.mixer.take(9000)
+    for c in [clip, song, bells] { w.mixer.remove(c) }
+    assert w.mixer.voices() == 4
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    // The game was started again, and the sounds of the level are not loaded.
+    let later = Radio {}
+    sack.restore(mut later, mut cx, saved)?
+    assert later.mixer.voices() == 1 && later.mixer.playing(own)
+    let a = w.mixer.take(24000)
+    let b = later.mixer.take(24000)
+    // After the fade both play the same.
+    assert power(b) > 0.0001 && a.view_of()[4800..] == b.view_of()[4800..] && later.mixer.problems() == []
+}
+
+@tag("state")
+test "headphones and the volume of each bus stay when an older run goes on" {
+    let w = Radio {}
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    w.mixer.output = .Headphones
+    w.mixer.set_bus_volume(Bus.MUSIC, 0.25)
+    w.mixer.mute(Bus.SPEECH, true)
+    sack.restore(mut w, mut cx, saved)?
+    assert w.mixer.output == Output.Headphones && w.mixer.bus_volume(Bus.MUSIC) == 0.25 && w.mixer.buses[Bus.SPEECH.at.to_u64()].mute
+}
+
+/// Ten seconds of a WAV file that get louder and louder, so each piece differs from the others.
+priv fn growing_wav() -> Vec<u8> {
+    let out = long_wav()
+    for i in 0..240000u64 {
+        let x = (i / 13).to_u32()
+        out.put_u32_le(44 + 4 * i, x | (x << 16))
+    }
+    out
+}
+
+/// The loudest sample of each step, with a disk that answers at once.
+priv fn steps_of(mut m: Mixer, bytes: Vec<u8>, steps: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _ in 0..steps {
+        out.push(largest(m.take(800)))
+        let wants = m.take_wants()
+        answer(mut m, wants, bytes)
+    }
+    out
+}
+
+@tag("state")
+test "a quick load passes over what the disk still reads for the run before" {
+    let bytes = growing_wav()
+    let w = Radio {}
+    let _ = w.mixer.play(w.mixer.add_file(File.parts(bytes.view_of()[0..65536], bytes.len())?))
+    let _ = steps_of(mut w.mixer, bytes, 60)
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    // One more piece comes, and the one after it is on its way at the quick load.
+    let late: Vec<Want> = []
+    for piece in 0..2 {
+        while late.is_empty() {
+            let _ = w.mixer.take(800)
+            late = w.mixer.take_wants()
+        }
+        if piece > 0 { break }
+        answer(mut w.mixer, late, bytes)
+        late.clear()
+    }
+    let right = w.clone()
+    sack.restore(mut right, mut cx, saved)?
+    let want = steps_of(mut right.mixer, bytes, 200)
+
+    sack.restore(mut w, mut cx, saved)?
+    let have: Vec<f32> = []
+    let asked: Vec<Want> = []
+    while asked.is_empty() {
+        have.push(largest(w.mixer.take(800)))
+        asked = w.mixer.take_wants()
+    }
+    assert asked[0].from < late[0].from
+    answer(mut w.mixer, late, bytes)
+    answer(mut w.mixer, asked, bytes)
+    have.append_move(steps_of(mut w.mixer, bytes, 200 - have.len()))
+    assert have == want && w.mixer.problems() == []
+}
+
+@tag("state")
+test "a moment that was kept while the disk was reading asks again" {
+    let bytes = growing_wav()
+    let w = Radio {}
+    let v = w.mixer.play(w.mixer.add_file(File.parts(bytes.view_of()[0..65536], bytes.len())?))
+    let wants: Vec<Want> = []
+    while wants.is_empty() {
+        let _ = w.mixer.take(800)
+        wants = w.mixer.take_wants()
+    }
+    let then = w.mixer.moment()
+    answer(mut w.mixer, wants, bytes)
+    let first = steps_of(mut w.mixer, bytes, 200)
+    w.mixer.back_to(then)
+    assert steps_of(mut w.mixer, bytes, 200) == first && w.mixer.state(v) == State.Playing
+}
+
+/// A second of sound as a WAV file, ten times.
+priv fn long_wav() -> Vec<u8> {
+    let data: u64 = 960000
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u32_le(1u32 | (1u32 << 16))
+    b.push_u32_le(48000)
+    b.push_u32_le(96000)
+    b.push_u32_le(2u32 | (16u32 << 16))
+    b.push_str("data")
+    b.push_u32_le(data.to_u32())
+    for _ in 0..data / 4 { b.push_u32_le(0xe000_2000) }
+    b.into_vec()
+}
+
+priv fn answer(mut m: Mixer, wants: [Want], bytes: Vec<u8>) { for w in wants { m.supply(w, bytes.view_of()[w.from..w.from + w.count]) } }
+
+@tag("state")
+test "a song from the disk goes on after a save that was made while the disk was reading" {
+    let bytes = long_wav()
+    let w = Radio {}
+    let id = w.mixer.add_file(File.parts(bytes.view_of()[0..65536], bytes.len())?)
+    let v = w.mixer.play(id)
+    let old: Vec<Want> = []
+    while old.is_empty() {
+        let _ = w.mixer.take(800)
+        old = w.mixer.take_wants()
+    }
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    let later = Radio {}
+    let _ = later.mixer.add_file(File.parts(bytes.view_of()[0..65536], bytes.len())?)
+    sack.restore(mut later, mut cx, saved)?
+    let asked: u64 = 0
+    let quiet: u64 = 0
+    for _ in 0..180 {
+        if largest(later.mixer.take(800)) < 0.01 { quiet += 1 }
+        let wants = later.mixer.take_wants()
+        asked += wants.len()
+        answer(mut later.mixer, wants, bytes)
+        // An answer to the old question that comes after the new one is passed over.
+        if asked > 0 { answer(mut later.mixer, old, bytes) }
+    }
+    assert asked > 3 && quiet == 0 && later.mixer.state(v) == State.Playing && later.mixer.problems() == []
+}
+
+priv fn largest(xs: Vec<f32>) -> f32 {
+    let out: f32 = 0.0
+    for x in xs { out = std.f32.max(out, x.abs()) }
+    out
+}

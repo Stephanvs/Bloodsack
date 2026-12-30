@@ -2,7 +2,7 @@
 
 Bloodsack is a game engine written in [Blood](https://blood-lang.org). The repository is a Blood workspace (`workspace.blood`) that also holds documentation and, later, a website.
 
-The engine's core is in `engine/sack`, and every other folder under `engine/` is a package that a game adds when it needs it. `engine/platform` runs games in a window on Windows. `tools/sack` makes, runs, tests and packs a game. Read [`docs/design/engine-design.md`](docs/design/engine-design.md) before proposing or changing engine code. [`docs/api.md`](docs/api.md) lists every public signature of the engine.
+The engine's core is in `engine/sack`, and every other folder under `engine/` is a package that a game adds when it needs it. `engine/platform` runs games in a window on Windows. `tools/sack` makes, runs, tests and packs a game. [`docs/guide.md`](docs/guide.md) shows how to write one, in ten short programs. Read [`docs/design/engine-design.md`](docs/design/engine-design.md) before proposing or changing engine code. [`docs/api.md`](docs/api.md) lists every public signature of the engine.
 
 ## Blood
 

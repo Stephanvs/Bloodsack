@@ -1,0 +1,235 @@
+/// Links between entities: a child hangs on its parent, moves with it and dies with it.
+namespace sack
+
+/// Who hangs on whom. The world, or one of its parts, holds one:
+///
+/// `pub links: sack.Links = sack.Links.new()`
+///
+/// A system takes it by `mut` and calls `links.attach(sword, hand)`. From then on
+///
+/// - the child dies when its parent dies, in the same flush, and so do its own children
+/// - `sack.carry2` or `sack.carry3` places the child where its `Offset2` or `Offset3` says, seen from
+///   its parent.
+///
+/// An entity has at most one parent. To let a child outlive its parent, call `detach` first.
+pub struct Links {
+    priv link: Store<Link>
+    /// The children, each one after its parent. An entry that is out of date is skipped: the child's
+    /// `Link.place` is another one, or it has none.
+    priv order: Vec<Id>
+    /// The children that were attached since the last flush.
+    priv recent: Vec<Id>
+    priv refused: Vec<str>
+}
+
+@derive(Copy)
+priv struct Link {
+    priv parent: Id
+    /// Its place in `order`.
+    priv place: u32
+}
+
+pub fn Links.new() -> Links { Links { link: Store.new(), order: [], recent: [], refused: [] } }
+
+/// How many entities have a parent.
+pub fn Links.len(l: Links) -> u64 { l.link.len() }
+
+/// What `e` hangs on.
+pub fn Links.parent(l: Links, e: Id) -> Option<Id> { if l.link.get(e) is .Some(x) { .Some(x.parent) } else { .None } }
+
+/// What hangs on `e` directly, in the order it was attached. It looks at every link.
+pub fn Links.children(l: Links, e: Id) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for i in 0..l.order.len() { if l.at(i) is .Some(x) && x.parent == e { out.push(l.order[i]) } }
+    out
+}
+
+/// Whether `e` hangs on `above`, directly or through others.
+pub fn Links.is_under(l: Links, e: Id, above: Id) -> bool {
+    let at = e
+    while l.link.get(at) is .Some(x) {
+        if x.parent == above { return true }
+        at = x.parent
+    }
+    false
+}
+
+/// The link of the child at place `i` of the order. `None` when the entry is out of date.
+priv fn Links.at(l: Links, i: u64) -> Option<Link> {
+    if l.link.get(l.order[i]) is .Some(x) && x.place.to_u64() == i { .Some(x.to_owned()) } else { .None }
+}
+
+/// Hangs `child` on `parent`, and takes it off the parent it had. Its own children come along.
+///
+/// It says no, and changes nothing, when `child` is `parent` or `parent` hangs on `child`: that would be
+/// a circle. `Entities.problems` then says so too. A child or a parent that is dead, or is of another
+/// world, is noticed at the flush: the link goes, and whichever of the two is alive lives on.
+pub fn Links.attach(mut l: Links, child: Id, parent: Id) -> bool {
+    if child == parent || l.is_under(parent, child) {
+        let how = if child == parent { "that is itself" } else { "${parent.label()} already hangs on ${child.label()}" }
+        l.refused.push("${child.label()} cannot hang on ${parent.label()}: $how. Nothing changed. Call `links.detach` first to trade places.")
+        return false
+    }
+    let moved: Vec<Id> = []
+    if l.link.has(child) || l.has_children(child) {
+        // What hangs on the child has to come after it in the order, so it moves to the end as well.
+        for i in 0..l.order.len() { if l.at(i) is .Some(_) && l.is_under(l.order[i], child) { moved.push(l.order[i]) } }
+    }
+    l.recent.push(child)
+    l.place_last(child, parent)
+    for e in moved { if l.parent(e) is .Some(p) { l.place_last(e, p) } }
+    true
+}
+
+priv fn Links.has_children(l: Links, e: Id) -> bool {
+    for i in 0..l.order.len() { if l.at(i) is .Some(x) && x.parent == e { return true } }
+    false
+}
+
+priv fn Links.place_last(mut l: Links, child: Id, parent: Id) {
+    let place = l.order.len().to_u32()
+    l.link.land(child, Link { parent, place })
+    l.order.push(child)
+}
+
+/// Takes `child` off its parent. It stays where it is, and its own children stay on it.
+pub fn Links.detach(mut l: Links, child: Id) { l.link.remove(child) }
+
+/// Called by derived code before the stores drop the dead: kills what hangs on them.
+pub fn Links.settle(mut l: Links, mut ids: Entities) {
+    l.link.world = ids.world
+    for text in l.refused { note_problem(mut ids.problems, text) }
+    l.refused.clear()
+    for i in 0..l.recent.len() {
+        let e = l.recent[i]
+        // Asked before the parent is looked up: a child of another world may have lost the place to an own one.
+        if !ids.alive(e) && !ids.doomed.contains(e) {
+            let from = if l.parent(e) is .Some(p) { " on ${p.label()}" } else { "" }
+            l.link.remove(e)
+            note_problem(mut ids.problems, "${e.label()} was hung$from, but ${e.label()} is not alive in this world. The link was dropped. Ask `ids.alive(child)` first.")
+            continue
+        }
+        let .Some(p) = l.parent(e) else { continue }
+        // A parent that dies in this same flush is a fair one, and takes the child along.
+        if ids.alive(p) || ids.doomed.contains(p) { continue }
+        l.link.remove(e)
+        note_problem(mut ids.problems, "${e.label()} was hung on ${p.label()}, which is not alive in this world. The link was dropped. Ask `ids.alive(parent)` first.")
+    }
+    l.recent.clear()
+    if l.order.is_empty() { return }
+    if ids.doomed.is_empty() && l.order.len() <= 2 * l.link.len() + 16 { return }
+    // Parents come first, so one pass reaches children of children.
+    for i in 0..l.order.len() { if l.at(i) is .Some(x) && !ids.alive(x.parent) { ids.kill(l.order[i]) } }
+    l.link.purge(ids)
+    let kept: u64 = 0
+    for i in 0..l.order.len() {
+        if l.at(i) is .None { continue }
+        let e = l.order[i]
+        l.order[kept] = e
+        l.link.edit(e) { mut x => x.place = kept.to_u32() }
+        kept += 1
+    }
+    l.order.truncate(kept)
+}
+
+impl Dump for Links {
+    fn dump(l: Links, mut out: str) {
+        out.push("{")
+        let some = false
+        for i in 0..l.order.len() {
+            let .Some(x) = l.at(i) else { continue }
+            if some { out.push(",") }
+            some = true
+            out.push("\"${l.order[i].label()}\":\"${x.parent.label()}\"")
+        }
+        out.push("}")
+    }
+    fn about(probe: Option<Links>) -> str { "Who hangs on whom." }
+    fn save(l: Links, mut out: Saver) fails { BadSnapshot } {
+        out.u64(l.link.world.to_u64())
+        out.u64(l.link.len())
+        for i in 0..l.order.len() {
+            let .Some(x) = l.at(i) else { continue }
+            out.id(l.order[i])
+            out.id(x.parent)
+        }
+        Dump.save(l.recent, mut out)?
+        Dump.save(l.refused, mut out)?
+    }
+    fn load(mut from: Loader) -> Links fails { BadSnapshot } {
+        let l = Links.new()
+        l.link.world = from.u32()?
+        for _ in 0..from.count()? {
+            let child = from.id()?
+            let parent = from.id()?
+            if l.link.has(child) || child == parent || l.is_under(parent, child) {
+                fail BadSnapshot { at: child.label(), why: "it hangs on ${parent.label()} in a circle or twice" }
+            }
+            l.place_last(child, parent)
+        }
+        l.recent = Dump.load(mut from)?
+        l.refused = Dump.load(mut from)?
+        l
+    }
+    fn shape(probe: Option<Links>, mut out: Shapes) { out.put("sack.Links") }
+}
+
+/// Where a 2D thing is on its parent, and how it is turned against it. `sack.carry2` reads it.
+@derive(Copy, Component)
+pub struct Offset2 {
+    pub pos: math.Vec2 = math.Vec2.ZERO
+    pub rotation: f32 = 0.0
+}
+
+/// Where a 3D thing is on its parent, how it is turned against it, and how big it is beside it.
+/// `sack.carry3` reads it.
+@derive(Copy, Component)
+pub struct Offset3 {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub scale: f32 = 1.0
+}
+
+/// `v`, turned by `radians` anticlockwise.
+pub fn turned(v: math.Vec2, radians: f32) -> math.Vec2 {
+    let c = std.f32.cos(radians)
+    let s = std.f32.sin(radians)
+    math.Vec2.new(v.x * c - v.y * s, v.x * s + v.y * c)
+}
+
+/// Puts every child that has an `Offset2` where its parent carries it. Call it after the systems that
+/// move the parents. A child of a child follows in the same call.
+///
+/// A child with a `Velocity2` gets that of its parent, because the picture is drawn a little behind the
+/// last step along the velocity, and the two would shake against each other.
+@derive(Unbound)
+pub fn carry2(mut transform: Store<Transform2>, mut velocity: Store<Velocity2>, offset: Store<Offset2>, links: Links) {
+    for i in 0..links.order.len() {
+        let e = links.order[i]
+        let .Some(link) = links.at(i) else { continue }
+        let .Some(o) = offset.get(e) else { continue }
+        let .Some(p) = transform.get(link.parent) else { continue }
+        let now = Transform2 { pos: p.pos.add(turned(o.pos, p.rotation)), rotation: p.rotation + o.rotation }
+        transform.edit(e) { mut t => t = now }
+        if !velocity.has(e) { continue }
+        let along = if velocity.get(link.parent) is .Some(v) { v.linear } else { math.Vec2.ZERO }
+        velocity.edit(e) { mut v => v.linear = along }
+    }
+}
+
+/// `sack.carry2` in 3D, for children with an `Offset3`.
+@derive(Unbound)
+pub fn carry3(mut transform: Store<Transform3>, offset: Store<Offset3>, links: Links) {
+    for i in 0..links.order.len() {
+        let e = links.order[i]
+        let .Some(link) = links.at(i) else { continue }
+        let .Some(o) = offset.get(e) else { continue }
+        let .Some(p) = transform.get(link.parent) else { continue }
+        let now = Transform3 {
+            pos: p.pos.add(p.rotation.mul_vec3(o.pos.scale(p.scale)))
+            rotation: p.rotation.mul(o.rotation)
+            scale: p.scale * o.scale
+        }
+        transform.edit(e) { mut t => t = now }
+    }
+}

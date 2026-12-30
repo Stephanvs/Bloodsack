@@ -42,28 +42,13 @@ priv fn shape_of(transform: Store<Transform2>, collider: Store<Collider2>, e: Id
 /// Every touching pair of an entity with an `A` and an entity with a `B`, ordered by `a`'s place
 /// in its store, then `b`'s. Only living entities with a transform and a collider count.
 /// Near-linear in the store sizes.
+///
+/// It makes its working memory anew each time. A system that asks in every step can keep it in the
+/// world: see `sack.TouchFinder`.
 pub fn touching<A, B>(ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, a: Store<A>, b: Store<B>) -> Vec<Touch> {
-    let out: Vec<Touch> = []
-    if a.is_empty() || b.is_empty() { return out }
-    let shapes: Vec<Shape2> = []
-    let owners: Vec<Id> = []
-    for e in b.owner {
-        if !ids.alive(e) { continue }
-        let .Some(s) = shape_of(transform, collider, e) else { continue }
-        shapes.push(s)
-        owners.push(e)
-    }
-    let grid = grid_of(shapes)
-    let near: Vec<u32> = []
-    for e in a.owner {
-        if !ids.alive(e) { continue }
-        let .Some(s) = shape_of(transform, collider, e) else { continue }
-        grid_near(grid, s, mut near)
-        for j in near {
-            if s.touches(shapes[j.to_u64()]) { out.push(Touch { a: e, b: owners[j.to_u64()] }) }
-        }
-    }
-    out
+    let finder = TouchFinder.new()
+    finder.search(ids, transform, collider, a, b)
+    std.mem.take(mut finder.found)
 }
 
 /// The first living entity with a `B` that touches `e`.
@@ -76,59 +61,154 @@ pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: 
     .None
 }
 
-@derive(Copy, Eq, Ord)
-priv struct Cell {
-    priv key: u64
-    priv at: u32
+/// `sack.touching` with its working memory kept, so that a system that asks in every step allocates
+/// nothing once the game is warm. The world or a part holds it as a resource:
+///
+/// `pub finder: sack.TouchFinder = sack.TouchFinder.new()`
+///
+/// and a system takes it by `mut`:
+///
+/// `for t in finder.touching(ids, transform, collider, shot, enemy) { kills.add(t.b) }`
+///
+/// Nothing in it is state, so a dump and a snapshot leave out what it holds.
+pub struct TouchFinder {
+    priv shapes: Vec<Shape2> = []
+    priv owners: Vec<Id> = []
+    /// The cell of each shape.
+    priv keys: Vec<u64> = []
+    /// By bucket, where its part of `items` ends. One more in front, which is 0.
+    priv ends: Vec<u32> = []
+    /// Places in `shapes`, by bucket, in ascending order within one.
+    priv items: Vec<u32> = []
+    priv hits: Vec<u32> = []
+    priv found: Vec<Touch> = []
+    /// The side of a cell, and the largest half size among the shapes.
+    priv size: f32 = 1.0
+    priv reach: math.Vec2 = math.Vec2.ZERO
 }
 
-/// A uniform grid over shape centres, sorted by cell, rebuilt for each query batch.
-priv struct Grid {
-    priv size: f32
-    priv reach: math.Vec2
-    priv cells: Vec<Cell>
+pub fn TouchFinder.new() -> TouchFinder { TouchFinder {} }
+
+/// What `sack.touching` answers. The pairs are there until the next question.
+pub fn TouchFinder.touching<A, B>(mut f: TouchFinder, ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, a: Store<A>, b: Store<B>) -> [Touch] {
+    f.search(ids, transform, collider, a, b)
+    f.found.view_of()
 }
 
-priv fn grid_of(shapes: Vec<Shape2>) -> Grid {
-    let reach = math.Vec2.splat(0.5)
-    for s in shapes { reach = reach.max(s.half) }
-    let size = 2.0 * std.f32.max(reach.x, reach.y)
-    let cells: Vec<Cell> = []
-    for i in 0..shapes.len() {
-        let p = shapes[i].pos
-        cells.push(Cell { key: cell_key(cell_of(p.x, size), cell_of(p.y, size)), at: i.to_u32() })
+impl Dump for TouchFinder {
+    fn dump(x: TouchFinder, mut out: str) { out.push("{}") }
+    fn save(x: TouchFinder, mut out: Saver) fails { BadSnapshot } {}
+    fn load(mut from: Loader) -> TouchFinder fails { BadSnapshot } { TouchFinder.new() }
+    fn shape(probe: Option<TouchFinder>, mut out: Shapes) { out.put("sack.TouchFinder") }
+}
+
+priv fn TouchFinder.search<A, B>(mut f: TouchFinder, ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, a: Store<A>, b: Store<B>) {
+    f.found.clear()
+    f.shapes.clear()
+    f.owners.clear()
+    if a.is_empty() || b.is_empty() { return }
+    for e in b.owner {
+        if !ids.alive(e) { continue }
+        let .Some(s) = shape_of(transform, collider, e) else { continue }
+        f.shapes.push(s)
+        f.owners.push(e)
     }
-    cells.sort()
-    Grid { size, reach, cells }
+    f.sort_into_cells()
+    for e in a.owner {
+        if !ids.alive(e) { continue }
+        let .Some(s) = shape_of(transform, collider, e) else { continue }
+        f.meet(s)
+        for i in 0..f.hits.len() { f.found.push(Touch { a: e, b: f.owners[f.hits[i].to_u64()] }) }
+    }
 }
 
-/// Fills `out` with the indices of shapes that could touch `s`, in ascending order.
-priv fn grid_near(g: Grid, s: Shape2, mut out: Vec<u32>) {
-    out.clear()
-    let lo = s.pos.sub(s.half).sub(g.reach)
-    let hi = s.pos.add(s.half).add(g.reach)
-    let y0 = cell_of(lo.y, g.size)
-    let y1 = cell_of(hi.y, g.size)
-    for x in cell_of(lo.x, g.size)..=cell_of(hi.x, g.size) {
-        let i = first_at(g, cell_key(x, y0))
-        let end = cell_key(x, y1)
-        while i < g.cells.len() && g.cells[i].key <= end {
-            out.push(g.cells[i].at)
-            i += 1
+/// Puts the shapes into square cells, four times as wide as the largest shape reaches, by a counting
+/// sort over buckets. Two cells may share a bucket, so a shape's own cell is kept beside it.
+priv fn TouchFinder.sort_into_cells(mut f: TouchFinder) {
+    let reach = math.Vec2.splat(0.5)
+    for s in f.shapes { reach = reach.max(s.half) }
+    f.reach = reach
+    f.size = 4.0 * std.f32.max(reach.x, reach.y)
+    let buckets = buckets_for(f.shapes.len())
+    f.ends.clear()
+    for _ in 0..buckets + 1 { f.ends.push(0) }
+    f.keys.clear()
+    for s in f.shapes {
+        let key = cell_key(cell_of(s.pos.x, f.size), cell_of(s.pos.y, f.size))
+        f.keys.push(key)
+        f.ends[bucket_of(key, buckets) + 1] += 1
+    }
+    for i in 0..buckets { f.ends[i + 1] += f.ends[i] }
+    f.items.clear()
+    for _ in 0..f.shapes.len() { f.items.push(0) }
+    // Filled from the back, so each bucket keeps its shapes in ascending order and `ends` moves down to
+    // where each bucket starts.
+    for n in 0..f.shapes.len() {
+        let i = f.shapes.len() - 1 - n
+        let at = bucket_of(f.keys[i], buckets) + 1
+        f.ends[at] -= 1
+        f.items[f.ends[at].to_u64()] = i.to_u32()
+    }
+}
+
+/// Fills `hits` with the places of the shapes that touch `s`, in ascending order.
+priv fn TouchFinder.meet(mut f: TouchFinder, s: Shape2) {
+    f.hits.clear()
+    let lo = s.pos.sub(s.half).sub(f.reach)
+    let hi = s.pos.add(s.half).add(f.reach)
+    let x0 = cell_of(lo.x, f.size)
+    let x1 = cell_of(hi.x, f.size)
+    let y0 = cell_of(lo.y, f.size)
+    let y1 = cell_of(hi.y, f.size)
+    // A shape that has shrunk below nothing.
+    if x1 < x0 || y1 < y0 { return }
+    if (x1 - x0 + 1) * (y1 - y0 + 1) >= f.shapes.len() {
+        // A shape that covers more cells than there are shapes asks each one.
+        for i in 0..f.shapes.len() { if s.touches(f.shapes[i]) { f.hits.push(i.to_u32()) } }
+        return
+    }
+    let buckets = f.ends.len() - 1
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            let key = cell_key(x, y)
+            let at = bucket_of(key, buckets)
+            let end = if at + 2 <= buckets { f.ends[at + 2].to_u64() } else { f.items.len() }
+            for n in f.ends[at + 1].to_u64()..end {
+                let i = f.items[n].to_u64()
+                if f.keys[i] == key && s.touches(f.shapes[i]) { f.hits.push(i.to_u32()) }
+            }
         }
     }
-    out.sort()
+    sort_few(mut f.hits)
 }
 
-priv fn first_at(g: Grid, key: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = g.cells.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if g.cells[mid].key < key { lo = mid + 1 } else { hi = mid }
+/// Sorts a list that is nearly always short. `sort_unstable` would do, but Blood does not call it
+/// deterministic, and then `tools/core/pure.py` could not vouch for a game.
+priv fn sort_few(mut xs: Vec<u32>) {
+    if xs.len() > 32 {
+        xs.sort()
+        return
     }
-    lo
+    for i in 1..xs.len() {
+        let x = xs[i]
+        let at = i
+        while at > 0 && xs[at - 1] > x {
+            xs[at] = xs[at - 1]
+            at -= 1
+        }
+        xs[at] = x
+    }
 }
+
+/// A power of two that is at least twice `n`.
+priv fn buckets_for(n: u64) -> u64 {
+    let out: u64 = 16
+    while out < 2 * n { out *= 2 }
+    out
+}
+
+@overflow(wrap)
+priv fn bucket_of(key: u64, buckets: u64) -> u64 { ((key * 0x9e37_79b9_7f4a_7c15) >> 32) & (buckets - 1) }
 
 priv fn cell_of(v: f32, size: f32) -> u64 {
     std.f32.clamp(std.f32.floor(v / size) + 1_048_576.0, 0.0, 2_097_151.0).to_u64()

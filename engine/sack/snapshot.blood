@@ -1,0 +1,489 @@
+/// Snapshots: the whole state of a run as bytes, and the run that goes on from them.
+namespace sack
+
+/// Why a snapshot could not be made or read.
+pub struct BadSnapshot {
+    /// The field it is about, as a path in the world: `harm.health of 3v1.left`. Empty when it is about
+    /// the snapshot as a whole.
+    pub at: str
+    pub why: str
+}
+
+impl std.Show for BadSnapshot {
+    fn show(x: BadSnapshot, mut out: str) { out.push(x.text()) }
+}
+
+/// The whole message: `harm.health of 3v1.left: it ends early`.
+pub fn BadSnapshot.text(e: BadSnapshot) -> str { if e.at.is_empty() { e.why.clone() } else { "${e.at}: ${e.why}" } }
+
+/// The same reason, seen from one level further out: `name` goes before the path. For a `load` that is
+/// written by hand.
+pub fn BadSnapshot.within(e: BadSnapshot, name: str) -> BadSnapshot {
+    let at = name.clone()
+    if !e.at.is_empty() {
+        if !e.at.starts_with("[") && !e.at.starts_with(" ") { at.push(".") }
+        at.push(e.at)
+    }
+    BadSnapshot { at, why: e.why.clone() }
+}
+
+@cold
+priv fn unsaved() -> BadSnapshot {
+    BadSnapshot { at: "", why: "its `sack.Dump` is written by hand without `save`, `load` and `shape`. Derive `sack.Dump`, or write all three with `sack.Saved`" }
+}
+
+const MAGIC: str = "sack"
+/// Changes when the engine writes snapshots in another way.
+const FORMAT: u64 = 3
+
+/// Everything the game goes on from: the world with its queues, events and states, and of the context what
+/// belongs to the game, such as the time and the random numbers. What belongs to the world around the
+/// game, such as held keys, the player's settings and the save data, is not in it. The table in `kept.blood` says it for each field.
+///
+/// `let saved = sack.snapshot(t.world, t.cx)?`
+///
+/// Take it between two frames. A run that is restored from it ends exactly as the run that went on, when
+/// the player does the same:
+///
+/// `sack.restore(mut t.world, mut t.cx, saved)?`
+///
+/// A system cannot do this in the middle of a hook. It asks with `save.keep_run("slot")` and
+/// `save.resume_run("slot")`.
+///
+/// It fails when a type in the world writes `sack.Dump` by hand without `save`, `load` and `shape`, and
+/// names the field. `sack.try_game` finds that in a test, before a player does.
+pub fn snapshot<G: World>(world: G, cx: Ctx) -> Vec<u8> fails { BadSnapshot } {
+    let body = Saver {}
+    World.save(world, mut body)?
+    Kept.put(cx, mut body)?
+    save_part(mut body, "down", cx.input.down)?
+    let shape = shape_of_world(world)
+    if shapeless(shape) is .Some(at) { fail unsaved().within(at) }
+    let out = Saver {}
+    out.bytes.push_bytes(std.bytes.of_str(MAGIC))
+    out.u64(FORMAT)
+    out.text(shape)
+    out.fixed(checksum(body.bytes), 8)
+    out.u64(body.bytes.len())
+    out.bytes.push_bytes(body.bytes)
+    std.mem.take(mut out.bytes)
+}
+
+/// Puts the run back to where `saved` was taken. When it fails, `world` and `cx` stay as they are.
+///
+/// A button that was down then and is up now is let go: the game sees `released` once.
+///
+/// The snapshot must be of the same game in the same shape. When a component has gained, lost or changed
+/// a field since, the message says which. Assets that the game loaded, such as the clips of a mixer, are
+/// not in the snapshot: they stay, and the message says when one is missing.
+pub fn restore<G: World>(mut world: G, mut cx: Ctx, saved: [u8]) fails { BadSnapshot } { read_back(mut world, mut cx, saved, false)? }
+
+/// `restore`. With `same_player` the choices of the player come from the snapshot too: see `Loader.same_player`.
+priv fn read_back<G: World>(mut world: G, mut cx: Ctx, saved: [u8], same_player: bool) fails { BadSnapshot } {
+    let from = Loader { bytes: saved.to_vec(), same_player }
+    if saved.len() < MAGIC.len() || std.bytes.of_str(MAGIC) != saved[0..MAGIC.len()].to_vec() {
+        fail BadSnapshot { at: "", why: "these bytes are not a snapshot: they do not begin with `$MAGIC`" }
+    }
+    from.at = MAGIC.len()
+    let format = from.u64()?
+    if format != FORMAT {
+        fail BadSnapshot { at: "", why: "this snapshot has the format $format, and this build of the engine reads $FORMAT" }
+    }
+    let was = from.text()?
+    let now = shape_of_world(world)
+    if was != now { fail shape_change(was, now) }
+    let sum = from.fixed(8)?
+    let length = from.u64()?
+    if length != from.bytes.len() - from.at {
+        fail BadSnapshot { at: "", why: "the snapshot is cut off: ${from.bytes.len() - from.at} bytes of $length are there" }
+    }
+    if checksum(from.bytes.view_of()[from.at..]) != sum { fail BadSnapshot { at: "", why: "the snapshot is damaged: its checksum is wrong" } }
+    let next = World.duplicate(world)?
+    World.load(mut next, mut from)?
+    let next_cx = cx.clone()
+    Kept.take(mut next_cx, mut from)?
+    let was_down: Vec<Button> = load_part(mut from, "down")?
+    let_go_since(mut next_cx.input, was_down)
+    ask_again(mut next_cx.files)
+    if from.at != from.bytes.len() { fail BadSnapshot { at: "", why: "the snapshot has ${from.bytes.len() - from.at} bytes too many" } }
+    world = move next
+    cx = move next_cx
+}
+
+@overflow(wrap)
+priv fn checksum(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
+    h
+}
+
+/// Names the first line that two shapes differ in.
+priv fn shape_change(was: str, now: str) -> BadSnapshot {
+    let old = was.lines()
+    let new = now.lines()
+    let named: Map<str, str> = Map.new()
+    for l in new { named.insert(line_name(l), l.clone()) }
+    for l in old {
+        let name = line_name(l)
+        let .Some(have) = named.lookup(name) else {
+            return BadSnapshot { at: name, why: "the snapshot has `$l`, and this build of the game has no `$name`" }
+        }
+        if have != l { return BadSnapshot { at: name, why: "the snapshot has `$l`, and this build of the game has `$have`" } }
+    }
+    let known: Map<str, str> = Map.new()
+    for l in old { known.insert(line_name(l), "") }
+    for l in new {
+        let name = line_name(l)
+        if !known.contains(name) { return BadSnapshot { at: name, why: "this build of the game has `$l`, and the snapshot has no `$name`" } }
+    }
+    BadSnapshot { at: "", why: "this build of the game declares the same fields in another order" }
+}
+
+priv fn line_name(line: str) -> str { line.split(" ")[0].clone() }
+
+/// Bytes on their way into a snapshot.
+pub struct Saver { priv bytes: Vec<u8> = [] }
+
+/// A whole number, in as few bytes as it needs.
+pub fn Saver.u64(mut out: Saver, x: u64) {
+    let rest = x
+    while rest >= 128 {
+        out.bytes.push(((rest & 127) | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.bytes.push(rest.to_u8())
+}
+
+/// The lowest `count` bytes of `x`.
+pub fn Saver.fixed(mut out: Saver, x: u64, count: u64) { for i in 0..count { out.bytes.push(((x >> (8 * i)) & 255).to_u8()) } }
+
+pub fn Saver.text(mut out: Saver, x: str) {
+    out.u64(x.len())
+    out.bytes.push_str(x)
+}
+
+/// Bytes of a form that somebody else defines, with their number in front.
+pub fn Saver.bytes(mut out: Saver, xs: [u8]) {
+    out.u64(xs.len())
+    out.bytes.push_bytes(xs)
+}
+
+pub fn Saver.id(mut out: Saver, e: Id) {
+    out.u64(e.slot.to_u64())
+    out.u64(e.gen.to_u64())
+}
+
+/// Bytes on their way out of a snapshot. Every read says so when the bytes end too early.
+pub struct Loader {
+    priv bytes: Vec<u8> = []
+    priv at: u64 = 0
+    /// The most entity slots of a world that was read so far. A world inside a world, such as
+    /// `worlds.Attic`, holds components of entities that the outer one has.
+    priv slots: u64 = 0
+    priv same_player: bool = false
+}
+
+/// Whether the player of the snapshot goes on at once, with everything as they set it. `sack.try_game` does that,
+/// to compare a run with one from its middle. A game says no: the player may have changed the settings since.
+///
+/// It is for a `load_over` of a type that holds a choice of the player, such as the language of a menu. The type
+/// saves the choice, and takes it from the snapshot only when this says yes.
+pub fn Loader.same_player(from: Loader) -> bool { from.same_player }
+
+@cold
+priv fn too_short(from: Loader) -> BadSnapshot { BadSnapshot { at: "", why: "the snapshot ends early, at byte ${from.bytes.len()}" } }
+
+pub fn Loader.u64(mut from: Loader) -> u64 fails { BadSnapshot } {
+    let out: u64 = 0
+    for i in 0..10 {
+        if from.at >= from.bytes.len() { fail too_short(from) }
+        let b = from.bytes[from.at].to_u64()
+        from.at += 1
+        out = out | ((b & 127) << (7 * i))
+        if b < 128 { return out }
+    }
+    fail BadSnapshot { at: "", why: "a number in the snapshot is too long" }
+}
+
+pub fn Loader.u32(mut from: Loader) -> u32 fails { BadSnapshot } {
+    let x = from.u64()?
+    if x > 0xffff_ffff { fail BadSnapshot { at: "", why: "$x does not fit in 32 bits" } }
+    x.to_u32()
+}
+
+/// A whole number that is at most `most`.
+pub fn Loader.small(mut from: Loader, most: u64) -> u64 fails { BadSnapshot } {
+    let x = from.u64()?
+    if x > most { fail BadSnapshot { at: "", why: "$x is more than $most" } }
+    x
+}
+
+/// `Saver.bytes`, read back.
+pub fn Loader.bytes(mut from: Loader) -> Vec<u8> fails { BadSnapshot } {
+    let n = from.u64()?
+    if n > from.bytes.len() - from.at { fail too_short(from) }
+    let out = from.bytes.view_of()[from.at..from.at + n].to_vec()
+    from.at += n
+    out
+}
+
+pub fn Loader.fixed(mut from: Loader, count: u64) -> u64 fails { BadSnapshot } {
+    if from.at + count > from.bytes.len() { fail too_short(from) }
+    let out: u64 = 0
+    for i in 0..count { out = out | (from.bytes[from.at + i].to_u64() << (8 * i)) }
+    from.at += count
+    out
+}
+
+/// How many things follow. Bad bytes cannot ask for all memory: more than 16,777,216 things are refused
+/// when there are fewer bytes than things.
+pub fn Loader.count(mut from: Loader) -> u64 fails { BadSnapshot } {
+    let n = from.u64()?
+    if n > 0x100_0000 && n > from.bytes.len() - from.at { fail BadSnapshot { at: "", why: "it says that $n things follow" } }
+    n
+}
+
+pub fn Loader.text(mut from: Loader) -> str fails { BadSnapshot } {
+    let n = from.u64()?
+    if n > from.bytes.len() - from.at { fail too_short(from) }
+    let out = std.bytes.to_str(from.bytes.view_of()[from.at..from.at + n]) catch { std.Malformed { .. } => fail BadSnapshot { at: "", why: "a text in the snapshot is not UTF-8" } }
+    from.at += n
+    out
+}
+
+pub fn Loader.id(mut from: Loader) -> Id fails { BadSnapshot } {
+    let slot = from.u32()?
+    let gen = from.u32()?
+    Id { slot, gen }
+}
+
+/// What the types in a world look like, one line for each: `harm.Health = left: u64`.
+pub struct Shapes {
+    priv lines: Vec<str> = []
+    priv known: Map<str, u64> = Map.new()
+    /// The types being described, the innermost last.
+    priv open: Vec<str> = []
+    /// Where the names begin that `name` has begun, the innermost last.
+    priv names: Vec<u64> = []
+    priv now: str = ""
+}
+
+/// Adds text to the type being described.
+pub fn Shapes.put(mut s: Shapes, text: str) { s.now.push(text) }
+
+/// Names the type `path`. When it is new, what follows describes it, up to `leave`.
+pub fn Shapes.enter(mut s: Shapes, path: str) -> bool {
+    s.now.push(path)
+    if s.known.contains(path) { return false }
+    s.known.insert(path.clone(), 0)
+    s.open.push(std.mem.replace(mut s.now, "$path ="))
+    true
+}
+
+/// Called by derived code for a type with arguments, whose name has them: `Bar<u32>`. Between this and
+/// `enter_named` comes the shape of each argument, with `Shapes.put(", ")` between two.
+pub fn Shapes.name(mut s: Shapes, path: str) {
+    s.names.push(s.now.len())
+    s.now.push("$path<")
+}
+
+/// `enter` for the name that began with `Shapes.name`.
+pub fn Shapes.enter_named(mut s: Shapes) -> bool {
+    let from = s.names.try_pop() ?? 0
+    s.now.push(">")
+    let path = s.now[from..].clone()
+    s.now = s.now[..from].clone()
+    s.enter(path)
+}
+
+pub fn Shapes.leave(mut s: Shapes) {
+    let outer = s.open.try_pop() ?? ""
+    s.lines.push(std.mem.replace(mut s.now, outer))
+}
+
+/// Called by derived code: describes one field.
+pub fn Shapes.field<T: Dump>(mut s: Shapes, name: str) {
+    s.now.push(" $name: ")
+    Dump.shape<T>(.None, mut s)
+}
+
+/// Called by derived code: the shape of a type argument, as part of a name.
+pub fn Shapes.argument<T: Dump>(mut s: Shapes) { Dump.shape<T>(.None, mut s) }
+
+/// Called by derived code: the same for a type that is `sack.Saved`.
+pub fn Shapes.saved_argument<T: Saved>(mut s: Shapes) { Saved.shape<T>(.None, mut s) }
+
+/// Called by derived code: describes one field of the world, which `what` holds.
+pub fn Shapes.slot<T: Dump>(mut s: Shapes, field: str, what: str, _probe: Option<T>) {
+    let line = "$field = $what "
+    s.now = ""
+    Dump.shape<T>(.None, mut s)
+    line.push(s.now)
+    s.now = ""
+    s.lines.push(line)
+}
+
+/// The field that holds a type without a `shape`, or nothing. The default `Dump.shape` writes a `?` for it.
+priv fn shapeless(shape: str) -> Option<str> {
+    for line in shape.lines() {
+        let .Ok(end) = try std.text.find(line, "?") else { continue }
+        // `tank = resource ?` is a field of the world, and `harm.Crew = names: Vec<str> ride: Option<?>` of a type.
+        let field = ""
+        let head = line[..end].clone()
+        for word in head.split(" ") { if word.ends_with(":") { field = ".${word[..word.len() - 1]}" } }
+        return .Some("${line_name(line)}$field")
+    }
+    .None
+}
+
+priv fn shape_of_world<W: World>(w: W) -> str {
+    let s = Shapes {}
+    World.shape(w, mut s)
+    Kept.form<Ctx>(.None, mut s)
+    s.lines.push("cx =${s.now}")
+    std.text.join(s.lines, "\n")
+}
+
+// What the derive of `sack.World` calls for each kind of field. Each knows the type of what it holds from
+// the field itself.
+
+pub fn Entities.save(es: Entities, mut out: Saver) {
+    out.u64(es.world.to_u64())
+    out.u64(es.gens.len())
+    for i in 0..es.gens.len() {
+        out.u64((es.gens[i] & LAST_GEN).to_u64())
+        out.u64(if es.live[i] { 1 } else { 0 })
+    }
+    out.u64(es.free.len())
+    for slot in es.free { out.u64(slot.to_u64()) }
+    out.u64(es.doomed.len())
+    for e in es.doomed { out.id(e) }
+}
+
+pub fn Entities.load(mut from: Loader) -> Entities fails { BadSnapshot } {
+    let es = Entities { world: from.u32()? }
+    let n = from.count()?
+    from.slots = std.num.max(from.slots, n)
+    for _ in 0..n {
+        es.gens.push(from.u32()? | es.world)
+        let live = from.u64()? != 0
+        es.live.push(live)
+        if live { es.count += 1 }
+    }
+    for _ in 0..from.count()? {
+        let slot = from.u32()?
+        if slot.to_u64() >= n || es.live[slot.to_u64()] { fail BadSnapshot { at: "", why: "the slot $slot is not free" } }
+        es.free.push(slot)
+    }
+    for _ in 0..from.count()? { es.doomed.push(from.id()?) }
+    es
+}
+
+pub fn Store.save<T: Dump>(s: Store<T>, field: str, mut out: Saver) fails { BadSnapshot } {
+    save_store(s, mut out) catch { e => fail e.within(field) }
+}
+
+priv fn save_store<T: Dump>(s: Store<T>, mut out: Saver) fails { BadSnapshot } {
+    out.u64(s.owner.len())
+    for i in 0..s.owner.len() {
+        out.id(s.owner[i])
+        Dump.save(s.dense[i], mut out) catch { e => fail e.within(" of ${s.owner[i].label()}") }
+    }
+    out.u64(s.fresh.len())
+    for e in s.fresh { out.id(e) }
+}
+
+pub fn Store.load<T: Dump>(mut s: Store<T>, ids: Entities, field: str, mut from: Loader) fails { BadSnapshot } {
+    load_store(mut s, ids, mut from) catch { e => fail e.within(field) }
+}
+
+priv fn load_store<T: Dump>(mut s: Store<T>, ids: Entities, mut from: Loader) fails { BadSnapshot } {
+    s = Store { dense: [], owner: [], sparse: [], fresh: [], world: ids.world }
+    for _ in 0..from.count()? {
+        let e = from.id()?
+        if e.slot.to_u64() >= from.slots || e.gen == 0 { fail BadSnapshot { at: " of ${e.label()}", why: "the world has no such entity" } }
+        let x: T = Dump.load(mut from) catch { b => fail b.within(" of ${e.label()}") }
+        let before = s.owner.len()
+        put_row(mut s, e, move x)
+        if s.owner.len() == before { fail BadSnapshot { at: " of ${e.label()}", why: "it is in the snapshot twice" } }
+    }
+    for _ in 0..from.count()? { s.fresh.push(from.id()?) }
+}
+
+pub fn Spawns.save<K: Dump>(q: Spawns<K>, field: str, mut out: Saver) fails { BadSnapshot } {
+    save_spawns(q, mut out) catch { e => fail e.within(field) }
+}
+
+priv fn save_spawns<K: Dump>(q: Spawns<K>, mut out: Saver) fails { BadSnapshot } {
+    out.u64(q.queued.len())
+    for i in 0..q.queued.len() {
+        Dump.save(q.queued[i].0, mut out)?
+        Dump.save(q.queued[i].1, mut out) catch { e => fail e.within("[$i]") }
+    }
+}
+
+pub fn Spawns.load<K: Dump>(mut q: Spawns<K>, field: str, mut from: Loader) fails { BadSnapshot } {
+    load_spawns(mut q, mut from) catch { e => fail e.within(field) }
+}
+
+priv fn load_spawns<K: Dump>(mut q: Spawns<K>, mut from: Loader) fails { BadSnapshot } {
+    q = Spawns.new()
+    for i in 0..from.count()? {
+        let named: Option<Id> = Dump.load(mut from)?
+        let kind: K = Dump.load(mut from) catch { e => fail e.within("[$i]") }
+        q.queued.push((named, move kind))
+    }
+}
+
+pub fn Events.save<T: Dump>(q: Events<T>, field: str, mut out: Saver) fails { BadSnapshot } {
+    save_events(q, mut out) catch { e => fail e.within(field) }
+}
+
+priv fn save_events<T: Dump>(q: Events<T>, mut out: Saver) fails { BadSnapshot } {
+    Dump.save(q.sent, mut out)?
+    for n in q.shown { out.u64(n) }
+    out.u64(q.from)
+    out.u64(q.to)
+}
+
+pub fn Events.load<T: Dump>(mut q: Events<T>, field: str, mut from: Loader) fails { BadSnapshot } {
+    load_events(mut q, mut from) catch { e => fail e.within(field) }
+}
+
+priv fn load_events<T: Dump>(mut q: Events<T>, mut from: Loader) fails { BadSnapshot } {
+    q = Events.new()
+    q.sent = Dump.load(mut from)?
+    for i in 0..4 { q.shown[i] = from.u64()? }
+    q.from = from.u64()?
+    q.to = from.u64()?
+    if q.from > q.to || q.to > q.sent.len() { fail BadSnapshot { at: "", why: "its events are not in order" } }
+}
+
+pub fn State.save<S: Dump>(s: State<S>, field: str, mut out: Saver) fails { BadSnapshot } {
+    save_state(s, mut out) catch { e => fail e.within(field) }
+}
+
+priv fn save_state<S: Dump>(s: State<S>, mut out: Saver) fails { BadSnapshot } {
+    Dump.save(s.current, mut out)?
+    Dump.save(s.asked, mut out)?
+    for l in s.last { Dump.save(l, mut out)? }
+    Dump.save(s.before, mut out)?
+}
+
+pub fn State.load<S: Dump + std.Copy>(mut s: State<S>, field: str, mut from: Loader) fails { BadSnapshot } {
+    load_state(mut s, mut from) catch { e => fail e.within(field) }
+}
+
+priv fn load_state<S: Dump + std.Copy>(mut s: State<S>, mut from: Loader) fails { BadSnapshot } {
+    s.current = Dump.load(mut from)?
+    s.asked = Dump.load(mut from)?
+    for i in 0..4 { s.last[i] = Dump.load(mut from)? }
+    s.before = Dump.load(mut from)?
+}
+
+// Called by derived code: nothing, of the type that a field holds.
+pub fn Store.probe<T>(_s: Store<T>) -> Option<T> { .None }
+pub fn Spawns.probe<K>(_q: Spawns<K>) -> Option<K> { .None }
+pub fn Events.probe<T>(_q: Events<T>) -> Option<T> { .None }
+pub fn State.probe<S>(_s: State<S>) -> Option<S> { .None }
+pub fn probe_of<T>(_x: T) -> Option<T> { .None }

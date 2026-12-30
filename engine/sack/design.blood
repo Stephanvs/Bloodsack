@@ -14,29 +14,35 @@ pub struct Design {
     pub events: Vec<ComponentInfo>
     pub resources: Vec<ComponentInfo>
     pub systems: Vec<SystemInfo>
+    /// The hooks with so many gates inside each other that not every way through them was followed. A
+    /// table with such a hook may lack systems, and says so.
+    pub cut_short: Vec<Stage> = []
 }
 
 /// Reads the design from the code: `sack.design<Swarm>()`.
 ///
-/// The components, kinds, events and resources come from the world's derive. The systems come from calling each
-/// hook once on a fresh world with the schedule set to listing, so every call to a system's
+/// The components, kinds, events and resources come from the world's derive. The systems come from calling
+/// each hook on a fresh world with the schedule set to listing, so every call to a system's
 /// twin records the system and runs nothing. Nothing in the result is written by hand, so it cannot
-/// drift from the code. A system a hook does not reach on a fresh world is not listed, so a hook
-/// puts systems behind a condition with `cx.run.when(..)` instead of a plain `if`.
+/// drift from the code.
+///
+/// A hook is called again for each gate, with that gate shut, so an `else` after `on_enter`, `while_in`,
+/// `on_exit` or `when` is listed too. A plain `if` on something in the world is not a gate, and what it
+/// hides on a fresh world is not listed: write `cx.run.when(..)`. `sack.try_game` names a system that ran
+/// and is not in the design, and `tools/core/systems.py` names a system that no hook calls.
 pub fn design<G: Game + World>() -> Design {
     let cx = new_ctx(1, [])
     let world: G = start_world(mut cx)
     cx.run.listing = true
-    cx.run.stage = Stage.FixedUpdate
-    Game.fixed_update(mut world, mut cx)
-    cx.run.stage = Stage.Update
-    Game.update(mut world, mut cx)
-    cx.run.stage = Stage.LateUpdate
-    Game.late_update(mut world, mut cx)
-    cx.run.stage = Stage.Draw
-    Game.draw(world, mut cx)
+    let systems: Vec<SystemInfo> = []
+    let cut_short: Vec<Stage> = []
+    for stage in [Stage.FixedUpdate, Stage.Update, Stage.LateUpdate, Stage.Draw] {
+        cx.run.stage = stage
+        let (listed, whole) = list_hook(mut world, mut cx, stage)
+        systems.append_move(move listed)
+        if !whole { cut_short.push(stage) }
+    }
     let found = layout(world)
-    let systems = std.mem.take(mut cx.run.systems)
     name_systems(mut systems, found.names)
     Design {
         world: found.world.clone(),
@@ -45,6 +51,90 @@ pub fn design<G: Game + World>() -> Design {
         events: found.events.clone(),
         resources: found.resources.clone(),
         systems,
+        cut_short,
+    }
+}
+
+/// How often one hook is called at most. A chain of 40 `else if` needs 41 calls.
+const MOST_RUNS: u64 = 2000
+
+/// One way through a hook: what its first gates answer, and what the run it was taken from looked like.
+priv struct Way {
+    priv answers: Vec<bool>
+    /// What came after the gate that is shut now, in the run where it was open.
+    priv rest: Vec<str>
+}
+
+/// Lists one hook, on every way through its gates that leads somewhere new. Says whether it got to the
+/// end.
+priv fn list_hook<G: Game + World>(mut world: G, mut cx: Ctx, stage: Stage) -> (Vec<SystemInfo>, bool) {
+    let all: Vec<SystemInfo> = []
+    let ways: Vec<Way> = [Way { answers: [], rest: [] }]
+    let at: u64 = 0
+    while at < ways.len() {
+        if at >= MOST_RUNS { return (move all, false) }
+        cx.run.answers = ways[at].answers.clone()
+        cx.run.gates.clear()
+        match stage {
+            .FixedUpdate => Game.fixed_update(mut world, mut cx)
+            .Update => Game.update(mut world, mut cx)
+            .LateUpdate => Game.late_update(mut world, mut cx)
+            .Draw => Game.draw(world, mut cx)
+        }
+        let listed = std.mem.take(mut cx.run.systems)
+        let gates = std.mem.take(mut cx.run.gates)
+        let shut = ways[at].answers.len()
+        // What this run met after the gate that was shut. Where the run with the gate open ended in the
+        // same way, the two came together again, and the gates from there on have been followed.
+        let rest = if shut == 0 { trail(listed, gates, .None) } else { trail(listed, gates, .Some(shut - 1)) }
+        let fresh = rest.len() - common_end(rest, ways[at].rest)
+        at += 1
+        merge(mut all, listed)
+        let new_gates: u64 = 0
+        for i in 0..fresh { if rest[i].is_empty() { new_gates += 1 } }
+        for i in shut..shut + new_gates {
+            let answers = ways[at - 1].answers.clone()
+            while answers.len() < i { answers.push(true) }
+            answers.push(false)
+            ways.push(Way { answers, rest: trail(listed, gates, .Some(i)) })
+        }
+    }
+    (move all, true)
+}
+
+/// The systems and gates that a run met, in order, after its gate `after` or from the start. A gate is an
+/// empty name.
+priv fn trail(listed: Vec<SystemInfo>, gates: Vec<u64>, after: Option<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let next: u64 = if after is .Some(g) { g + 1 } else { 0 }
+    let from: u64 = if after is .Some(g) { gates[g] } else { 0 }
+    for i in from..=listed.len() {
+        while next < gates.len() && gates[next] == i {
+            out.push("")
+            next += 1
+        }
+        if i < listed.len() { out.push(listed[i].path.clone()) }
+    }
+    out
+}
+
+/// How many entries the two have in common at their ends.
+priv fn common_end(a: Vec<str>, b: Vec<str>) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[a.len() - 1 - n] == b[b.len() - 1 - n] { n += 1 }
+    n
+}
+
+/// Adds the systems of one run that `all` does not have yet, each before the next one that it has.
+priv fn merge(mut all: Vec<SystemInfo>, listed: Vec<SystemInfo>) {
+    if all.is_empty() {
+        all.append_cloned(listed)
+        return
+    }
+    let place = all.len()
+    for n in 0..listed.len() {
+        let s = listed[listed.len() - 1 - n].clone()
+        if all.find_index({ x => x.path == s.path }) is .Some(i) { place = i } else { let _ = try all.insert(place, move s) }
     }
 }
 
@@ -170,6 +260,9 @@ pub fn Design.table(d: Design) -> str {
         let s = d.systems[i]
         let sent = if d.events.len() > 0 { " ${code_list(s.sends, d.world)} |" } else { "" }
         out.push("| ${i + 1} | `${s.stage.name()}` | `${s.name}` | ${code_list(s.reads, d.world)} | ${code_list(s.writes, d.world)} | ${code_list(s.spawns, d.world)} |$sent ${one_line(s.doc)} |\n")
+    }
+    for stage in d.cut_short {
+        out.push("\nThis table may lack systems of `${stage.name()}`. The hook has too many gates inside each other to follow every way through it. Move a part of it into a function of its own, or into fewer gates.\n")
     }
     out
 }

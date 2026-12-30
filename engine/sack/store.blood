@@ -3,42 +3,76 @@ namespace sack
 
 /// Every component of one type, packed in one `Vec`, with the entity that owns each.
 /// A world has one store per component type.
+///
+/// Stores that are filled together keep their entities in the same order, and a join over them then
+/// looks nothing up.
 pub struct Store<T> {
     priv dense: Vec<T>
     priv owner: Vec<Id>
-    /// By entity index: 0 for none, else the place in `dense` plus one.
-    priv sparse: Vec<u32>
+    /// By entity index.
+    priv sparse: Vec<Seat>
+    /// Who `add` was called for since the last flush. The flush drops the ones that are not alive.
+    priv fresh: Vec<Id>
+    /// The number of the world that has this store, as an id has it. The flush fills it in.
+    priv world: u32
 }
 
-pub fn Store.new<T>() -> Store<T> { Store { dense: [], owner: [], sparse: [] } }
+/// Where one entity's component is.
+@derive(Copy)
+priv struct Seat {
+    priv place: u32
+    /// The generation of the entity it belongs to. No id has 0, so that says there is none.
+    priv gen: u32
+}
+
+priv const NOWHERE: Seat = Seat { place: 0, gen: 0 }
+
+pub fn Store.new<T>() -> Store<T> { Store { dense: [], owner: [], sparse: [], fresh: [], world: 0 } }
 pub fn Store.len<T>(s: Store<T>) -> u64 { s.dense.len() }
 pub fn Store.is_empty<T>(s: Store<T>) -> bool { s.dense.is_empty() }
 
 priv fn slot_of<T>(s: Store<T>, e: Id) -> Option<u64> {
     let at = e.slot.to_u64()
-    if at >= s.sparse.len() || s.sparse[at] == 0 { return .None }
-    let i = s.sparse[at].to_u64() - 1
-    if s.owner[i] == e { .Some(i) } else { .None }
+    if at < s.sparse.len() && s.sparse[at].gen == e.gen { .Some(s.sparse[at].place.to_u64()) } else { .None }
 }
 
 pub fn Store.has<T>(s: Store<T>, e: Id) -> bool { slot_of(s, e).is_some() }
 
-/// Gives `e` this component, or replaces the one it has. Does nothing when a newer entity has taken the
-/// place of `e` and has this component.
+/// Gives `e` this component, or replaces the one it has.
+///
+/// An entity that is not alive cannot keep a component. When a newer entity has the place of `e`,
+/// nothing changes. Otherwise the component goes when the running hook returns, and
+/// `Entities.problems` says so.
 pub fn Store.add<T>(mut s: Store<T>, e: Id, move x: T) {
+    s.fresh.push(e)
+    put_row(mut s, e, move x)
+}
+
+/// `add` for an entity that is known to be alive.
+priv fn put_row<T>(mut s: Store<T>, e: Id, move x: T) {
     let at = e.slot.to_u64()
-    if at < s.sparse.len() && s.sparse[at] != 0 {
-        let i = s.sparse[at].to_u64() - 1
-        if s.owner[i].gen > e.gen { return }
-        s.owner[i] = e
-        s.dense[i] = move x
+    while s.sparse.len() <= at { s.sparse.push(NOWHERE) }
+    let had = s.sparse[at]
+    if had.gen != 0 {
+        if !takes_over(e, had.gen, s.world) { return }
+        s.owner[had.place.to_u64()] = e
+        s.dense[had.place.to_u64()] = move x
+        s.sparse[at].gen = e.gen
         return
     }
-    while s.sparse.len() <= e.slot.to_u64() { s.sparse.push(0) }
+    s.sparse[at] = Seat { place: s.dense.len().to_u32(), gen: e.gen }
     s.dense.push(move x)
     s.owner.push(e)
-    s.sparse[e.slot.to_u64()] = s.dense.len().to_u32()
 }
+
+/// Whether `e` gets the seat of the owner with the generation `gen`: when it is the same entity or a
+/// newer one. Of two worlds, the one that has the store wins.
+priv fn takes_over(e: Id, gen: u32, world: u32) -> bool {
+    if e.gen >> GEN_BITS == gen >> GEN_BITS { e.gen >= gen } else { e.gen >> GEN_BITS == world >> GEN_BITS }
+}
+
+/// Called by derived code: gives an entity that has just been made a component of its kind.
+pub fn Store.land<T>(mut s: Store<T>, e: Id, move x: T) { put_row(mut s, e, move x) }
 
 /// Takes this component away from `e`. Does nothing when it has none.
 pub fn Store.remove<T>(mut s: Store<T>, e: Id) { let _ = s.take(e) }
@@ -50,11 +84,16 @@ pub fn Store.take<T>(mut s: Store<T>, e: Id) -> Option<T> {
     let moved = s.owner[last]
     s.owner[i] = moved
     s.owner.truncate(last)
-    s.sparse[moved.slot.to_u64()] = (i + 1).to_u32()
-    s.sparse[e.slot.to_u64()] = 0
+    s.sparse[moved.slot.to_u64()].place = i.to_u32()
+    s.sparse[e.slot.to_u64()] = NOWHERE
     (try s.dense.swap_remove(i)).ok()
 }
 
+/// The component of `e`, to look at. It is a view into the store, so match it instead of comparing it:
+///
+/// `if health.get(e) is .Some(h) && h.left == 0 { .. }`
+///
+/// To keep the value, copy what you need out of it: `let left = h.left`. To change it, use `edit`.
 pub fn Store.get<T>(s: Store<T>, e: Id) -> Option<view T> {
     let .Some(i) = slot_of(s, e) else { return .None }
     s.dense.get_view(i)
@@ -83,9 +122,27 @@ pub fn Store.first<T>(s: Store<T>) -> Option<Id> { if s.owner.is_empty() { .None
 /// The component of the first entity that has one. For a component that marks one thing.
 pub fn Store.one<T>(s: Store<T>) -> Option<view T> { s.dense.get_view(0) }
 
-/// Called by derived code: drops the components of entities that were killed.
+/// Drops the components of entities that were killed.
 pub fn Store.purge<T>(mut s: Store<T>, es: Entities) {
     for e in es.doomed { s.remove(e) }
+}
+
+/// Called by derived code when a hook has returned: drops the components of entities that were killed,
+/// and those that `add` gave to an entity that is not alive. `name` is what the world calls `T`.
+pub fn Store.settle<T>(mut s: Store<T>, mut es: Entities, name: str) {
+    s.world = es.world
+    s.purge(es)
+    if s.fresh.is_empty() { return }
+    for e in s.fresh {
+        // An entity that was killed in this same hook was a fair one to give something to.
+        if es.alive(e) || es.doomed.contains(e) { continue }
+        note_dropped(mut es, e, name)
+    }
+    for i in 0..s.fresh.len() {
+        let e = s.fresh[i]
+        if !es.alive(e) { s.remove(e) }
+    }
+    s.fresh.clear()
 }
 
 /// Called by derived code: the component type's doc comment.
@@ -103,6 +160,31 @@ pub fn Store.dump_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str) {
     Dump.dump(s.dense[i], mut out)
 }
 
+/// Called by derived code: `dump_if` without what has its default value.
+pub fn Store.brief_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str) {
+    let .Some(i) = slot_of(s, e) else { return }
+    out.push(",\"$name\":")
+    Dump.brief(s.dense[i], mut out)
+}
+
+// A join walks the store with the fewest entities, `lead`, in runs of up to 64. Stores that were filled
+// together have the same entities at the same places, and comparing 64 ids costs less than looking one
+// up. So a run that is the same in every store is walked by place. Any other run looks each entity up.
+// The order is that of `lead` either way. The design document has the measurements.
+
+const RUN: u64 = 64
+
+/// Whether `ids` has the same entities as `lead` from `at` to `end`.
+@inline
+priv fn same_run(ids: [Id], lead: [Id], at: u64, end: u64) -> bool {
+    if end > ids.len() { return false }
+    let xs = ids[at..end]
+    let ys = lead[at..end]
+    let off: u32 = 0
+    for i in 0..xs.len() { off = off | (xs[i].slot ^ ys[i].slot) | (xs[i].gen ^ ys[i].gen) }
+    off == 0
+}
+
 /// Every entity that has an `A`, which the closure may change.
 pub fn each<A: Storable>(mut a: Store<A>, f: (Id, mut A) -> ()) {
     for i in 0..a.dense.len() { f(a.owner[i], mut a.dense[i]) }
@@ -111,10 +193,22 @@ pub fn each<A: Storable>(mut a: Store<A>, f: (Id, mut A) -> ()) {
 /// Every entity that has an `A` and a `B`. The closure may change the `A`.
 pub fn each2<A: Storable, B: Storable>(mut a: Store<A>, b: Store<B>, f: (Id, mut A, B) -> ()) {
     let lead: [Id] = if a.owner.len() <= b.owner.len() { a.owner } else { b.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        f(e, mut a.dense[i], b.dense[j])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) {
+            let es = lead[at..end]
+            let xs = a.dense.slice_mut(at, end)
+            let ys = b.dense.view_of()[at..end]
+            for i in 0..es.len() { f(es[i], mut xs[i], ys[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                f(e, mut a.dense[i], b.dense[j])
+            }
+        }
+        at = end
     }
 }
 
@@ -122,11 +216,24 @@ pub fn each2<A: Storable, B: Storable>(mut a: Store<A>, b: Store<B>, f: (Id, mut
 pub fn each3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, b: Store<B>, c: Store<C>, f: (Id, mut A, B, C) -> ()) {
     let lead: [Id] = if a.owner.len() <= b.owner.len() && a.owner.len() <= c.owner.len() { a.owner }
         else if b.owner.len() <= c.owner.len() { b.owner } else { c.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        let .Some(k) = slot_of(c, e) else { continue }
-        f(e, mut a.dense[i], b.dense[j], c.dense[k])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) && same_run(c.owner, lead, at, end) {
+            let es = lead[at..end]
+            let xs = a.dense.slice_mut(at, end)
+            let ys = b.dense.view_of()[at..end]
+            let zs = c.dense.view_of()[at..end]
+            for i in 0..es.len() { f(es[i], mut xs[i], ys[i], zs[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                let .Some(k) = slot_of(c, e) else { continue }
+                f(e, mut a.dense[i], b.dense[j], c.dense[k])
+            }
+        }
+        at = end
     }
 }
 
@@ -135,22 +242,48 @@ pub fn each4<A: Storable, B: Storable, C: Storable, D: Storable>(mut a: Store<A>
     let lead: [Id] = if a.owner.len() <= b.owner.len() && a.owner.len() <= c.owner.len() && a.owner.len() <= d.owner.len() { a.owner }
         else if b.owner.len() <= c.owner.len() && b.owner.len() <= d.owner.len() { b.owner }
         else if c.owner.len() <= d.owner.len() { c.owner } else { d.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        let .Some(k) = slot_of(c, e) else { continue }
-        let .Some(l) = slot_of(d, e) else { continue }
-        f(e, mut a.dense[i], b.dense[j], c.dense[k], d.dense[l])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) && same_run(c.owner, lead, at, end) && same_run(d.owner, lead, at, end) {
+            let es = lead[at..end]
+            let xs = a.dense.slice_mut(at, end)
+            let ys = b.dense.view_of()[at..end]
+            let zs = c.dense.view_of()[at..end]
+            let us = d.dense.view_of()[at..end]
+            for i in 0..es.len() { f(es[i], mut xs[i], ys[i], zs[i], us[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                let .Some(k) = slot_of(c, e) else { continue }
+                let .Some(l) = slot_of(d, e) else { continue }
+                f(e, mut a.dense[i], b.dense[j], c.dense[k], d.dense[l])
+            }
+        }
+        at = end
     }
 }
 
 /// Every entity that has an `A` and a `B`. The closure may change both.
 pub fn both<A: Storable, B: Storable>(mut a: Store<A>, mut b: Store<B>, f: (Id, mut A, mut B) -> ()) {
     let lead: [Id] = if a.owner.len() <= b.owner.len() { a.owner } else { b.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        f(e, mut a.dense[i], mut b.dense[j])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) {
+            let es = lead[at..end]
+            let xs = a.dense.slice_mut(at, end)
+            let ys = b.dense.slice_mut(at, end)
+            for i in 0..es.len() { f(es[i], mut xs[i], mut ys[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                f(e, mut a.dense[i], mut b.dense[j])
+            }
+        }
+        at = end
     }
 }
 
@@ -158,11 +291,24 @@ pub fn both<A: Storable, B: Storable>(mut a: Store<A>, mut b: Store<B>, f: (Id, 
 pub fn both3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, mut b: Store<B>, c: Store<C>, f: (Id, mut A, mut B, C) -> ()) {
     let lead: [Id] = if a.owner.len() <= b.owner.len() && a.owner.len() <= c.owner.len() { a.owner }
         else if b.owner.len() <= c.owner.len() { b.owner } else { c.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        let .Some(k) = slot_of(c, e) else { continue }
-        f(e, mut a.dense[i], mut b.dense[j], c.dense[k])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) && same_run(c.owner, lead, at, end) {
+            let es = lead[at..end]
+            let xs = a.dense.slice_mut(at, end)
+            let ys = b.dense.slice_mut(at, end)
+            let zs = c.dense.view_of()[at..end]
+            for i in 0..es.len() { f(es[i], mut xs[i], mut ys[i], zs[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                let .Some(k) = slot_of(c, e) else { continue }
+                f(e, mut a.dense[i], mut b.dense[j], c.dense[k])
+            }
+        }
+        at = end
     }
 }
 
@@ -174,10 +320,19 @@ pub fn read<A: Storable>(a: Store<A>, f: (Id, A) -> ()) {
 /// Every entity that has an `A` and a `B`, to look at.
 pub fn read2<A: Storable, B: Storable>(a: Store<A>, b: Store<B>, f: (Id, A, B) -> ()) {
     let lead: [Id] = if a.owner.len() <= b.owner.len() { a.owner } else { b.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        f(e, a.dense[i], b.dense[j])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) {
+            for i in at..end { f(lead[i], a.dense[i], b.dense[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                f(e, a.dense[i], b.dense[j])
+            }
+        }
+        at = end
     }
 }
 
@@ -185,10 +340,19 @@ pub fn read2<A: Storable, B: Storable>(a: Store<A>, b: Store<B>, f: (Id, A, B) -
 pub fn read3<A: Storable, B: Storable, C: Storable>(a: Store<A>, b: Store<B>, c: Store<C>, f: (Id, A, B, C) -> ()) {
     let lead: [Id] = if a.owner.len() <= b.owner.len() && a.owner.len() <= c.owner.len() { a.owner }
         else if b.owner.len() <= c.owner.len() { b.owner } else { c.owner }
-    for e in lead {
-        let .Some(i) = slot_of(a, e) else { continue }
-        let .Some(j) = slot_of(b, e) else { continue }
-        let .Some(k) = slot_of(c, e) else { continue }
-        f(e, a.dense[i], b.dense[j], c.dense[k])
+    let at: u64 = 0
+    while at < lead.len() {
+        let end = std.num.min(at + RUN, lead.len())
+        if same_run(a.owner, lead, at, end) && same_run(b.owner, lead, at, end) && same_run(c.owner, lead, at, end) {
+            for i in at..end { f(lead[i], a.dense[i], b.dense[i], c.dense[i]) }
+        } else {
+            for e in lead[at..end] {
+                let .Some(i) = slot_of(a, e) else { continue }
+                let .Some(j) = slot_of(b, e) else { continue }
+                let .Some(k) = slot_of(c, e) else { continue }
+                f(e, a.dense[i], b.dense[j], c.dense[k])
+            }
+        }
+        at = end
     }
 }

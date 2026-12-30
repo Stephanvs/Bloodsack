@@ -6,8 +6,12 @@ namespace sack
 /// A hook is a list of systems, top to bottom in the order they run. The game's own are called as
 /// `System_for_chase(mut w, mut cx)`, which `sack.derive_wired` explains. The engine's are called with
 /// their arguments: `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`.
-/// Trait hooks cannot declare `needs`, so a system that reads the clock, a file or the network does
-/// not compile. Every run is therefore a function of its seed, its saves and its input.
+///
+/// A run is a function of its seed, its saves and its input: the same build gives the same state, byte
+/// for byte, on the same kind of processor. Two checks hold that up. A hook cannot declare `needs`, so a
+/// system that asks for the clock, a file, the network, chance or a task does not compile. A few
+/// functions of Blood read a clock or a counter without asking, such as `std.perf.now_ns`.
+/// `tools/core/pure.py` finds a hook that can reach one, and names the line.
 pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
@@ -21,8 +25,8 @@ pub trait Game {
     /// Once a frame, after the engine has moved the camera.
     fn late_update(mut w: Self, mut cx: Ctx) {}
 
-    /// Fills `cx.scene`. It gets the world read-only, so drawing cannot change the game. A system here
-    /// that adds to `cx.kills` stops the run.
+    /// Fills `cx.scene`. It gets the world read-only, so drawing cannot change the game. What a system
+    /// here adds to `cx.kills` does nothing, and `sack.try_game` names it.
     fn draw(w: Self, mut cx: Ctx) {}
 }
 
@@ -43,9 +47,47 @@ pub struct Ctx {
     pub kills: Kills = Kills {}
     /// The picture of this frame. Systems in `draw` fill it.
     pub scene: Scene = Scene {}
+    /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
+    pub spare: Spare = Spare {}
     /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
     /// behind a condition with `if cx.run.when(..)`.
     pub run: Schedule = Schedule {}
+}
+
+/// Memory of a picture that is no longer shown. It has a type of its own, so that a system's `Scene` can
+/// only be `cx.scene`.
+pub struct Spare { priv scene: Scene = Scene {} }
+
+/// Hands back a picture that is no longer shown, and leaves it empty. The next frame draws into its
+/// memory, so a warm frame allocates nothing. Whoever calls `advance` may do this before the call.
+/// Nothing in a game depends on it.
+pub fn Ctx.recycle(mut cx: Ctx, mut old: Scene) { cx.spare.scene = std.mem.replace(mut old, Scene {}) }
+
+/// The scene for the next picture: empty, with the memory of the one that came back.
+priv fn fresh_scene(mut cx: Ctx, lag: f32) -> Scene {
+    let s = std.mem.replace(mut cx.spare.scene, Scene {})
+    s.ui.labels.clear()
+    s.draws2.clear()
+    s.draws3.clear()
+    s.lights.clear()
+    s.images.clear()
+    s.models.clear()
+    s.joints.clear()
+    Scene {
+        camera: cx.camera, lag, ui: Ui { labels: std.mem.take(mut s.ui.labels) }
+        draws2: std.mem.take(mut s.draws2), draws3: std.mem.take(mut s.draws3), lights: std.mem.take(mut s.lights)
+        images: std.mem.take(mut s.images), models: std.mem.take(mut s.models), joints: std.mem.take(mut s.joints)
+    }
+}
+
+/// Sorts the 2D draws by layer. Most pictures are in order already, and the sort needs memory.
+priv fn sort_layers(mut draws: Vec<Draw2>) {
+    for i in 1..draws.len() {
+        if draws[i].layer < draws[i - 1].layer {
+            draws.sort_by { a, b => a.layer.cmp(b.layer) }
+            return
+        }
+    }
 }
 
 /// What the outside world did since the last frame.
@@ -103,7 +145,8 @@ priv fn start_world<G: Game + World>(mut cx: Ctx) -> G {
 
 /// What happens when a hook returns: the entities in `cx.kills` die, and the world is flushed.
 priv fn settle<G: World>(mut world: G, mut cx: Ctx) {
-    for e in move std.mem.take(mut cx.kills.waiting) { World.kill(mut world, e) }
+    for e in cx.kills.waiting { World.kill(mut world, e) }
+    cx.kills.waiting.clear()
     World.flush(mut world)
 }
 
@@ -115,6 +158,7 @@ pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) {
     cx.time.tick = tick
     set_now(mut cx.time, 0)
     input_begin_tick(mut cx.input)
+    cx.run.stage = Stage.FixedUpdate
     World.begin(mut world, .FixedUpdate)
     Game.fixed_update(mut world, mut cx)
     settle(mut world, mut cx)
@@ -152,33 +196,40 @@ pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> Fr
     let past = cx.time.behind_ns
     set_now(mut cx.time, past)
     input_begin_frame(mut cx.input)
+    cx.run.stage = Stage.Update
     World.begin(mut world, .Update)
     Game.update(mut world, mut cx)
     settle(mut world, mut cx)
     step_camera(mut cx.camera, cx.time.dt)
+    cx.run.stage = Stage.LateUpdate
     World.begin(mut world, .LateUpdate)
     Game.late_update(mut world, mut cx)
     settle(mut world, mut cx)
 
     // The picture trails the simulation by up to one step, so motion is even at any display rate.
     let lag = if input.exact { 0.0 } else { (TICK_NS - past).to_f32() / 1000000000.0 }
-    cx.scene = Scene { camera: cx.camera, lag }
+    cx.scene = fresh_scene(mut cx, lag)
+    cx.run.stage = Stage.Draw
     World.begin(mut world, .Draw)
     Game.draw(world, mut cx)
     // `draw` has no world to change, and a kill would reach it one frame later through `cx`.
-    assert cx.kills.len() == 0
-    cx.scene.draws2.sort_by { a, b => a.layer.cmp(b.layer) }
+    if cx.kills.len() > 0 { refuse_kills(mut cx.kills) }
+    sort_layers(mut cx.scene.draws2)
 
-    FrameOut {
+    let out = FrameOut {
         scene: std.mem.replace(mut cx.scene, Scene {})
         cues: std.mem.replace(mut cx.audio.cues, [])
         samples: std.mem.replace(mut cx.audio.samples, [])
         rumbles: std.mem.replace(mut cx.haptics.rumbles, [])
         wants: std.mem.replace(mut cx.files.wants, [])
-        saves: save_take_changed(mut cx.save)
+        saves: []
         snapshot: .None
         running: !cx.time.paused && !away
     }
+    // Everything that goes out has gone out, so a run that is saved here does not do it twice.
+    save_or_resume(mut world, mut cx)
+    out.saves = save_take_changed(mut cx.save)
+    out
 }
 
 priv fn set_now(mut t: Time, past_ns: u64) {

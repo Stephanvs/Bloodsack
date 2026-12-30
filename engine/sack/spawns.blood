@@ -9,13 +9,18 @@ namespace sack
 ///
 /// `new_enemies.add(EnemyKind { transform: sack.Transform2.at(pos) })`
 ///
+/// Kinds that share components can share them as a kind: a field of a kind may be another kind, and its
+/// components belong to the entity as if they were written out.
+///
+/// `pub struct TuskerKind { pub base: FoeKind, pub teeth: Teeth = Teeth {} }`
+///
 /// `World.flush` creates the entities, in the order they were queued.
 pub struct Spawns<K> {
     /// The id is there when `spawn` has already handed it out.
-    priv queued: Vec<(Option<Id>, K)>
+    priv queued: buf<(Option<Id>, K)>
 }
 
-pub fn Spawns.new<K>() -> Spawns<K> { Spawns { queued: [] } }
+pub fn Spawns.new<K>() -> Spawns<K> { Spawns { queued: std.buf.new() } }
 
 /// How many are waiting.
 pub fn Spawns.len<K>(q: Spawns<K>) -> u64 { q.queued.len() }
@@ -34,11 +39,22 @@ pub fn Spawns.spawn<K>(mut q: Spawns<K>, mut ids: Entities, move kind: K) -> Id 
 /// Called by derived code: empties the queue and gives every entity in it an id.
 pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Id, K)> {
     let out: Vec<(Id, K)> = []
-    for next in move std.mem.take(mut q.queued) {
-        let (named, kind) = move next
-        out.push((named ?? ids.spawn(), move kind))
-    }
+    for _ in 0..q.ready() { out.push(q.next(mut ids)) }
     out
+}
+
+/// Called by derived code: turns the queue around, so that `next` hands over the oldest first and the
+/// queue keeps its memory. Says how many wait.
+pub fn Spawns.ready<K>(mut q: Spawns<K>) -> u64 {
+    let n = q.queued.len()
+    for i in 0..n / 2 { q.queued.swap(i, n - 1 - i) }
+    n
+}
+
+/// Called by derived code, as often as `ready` said: takes one out and gives it its id.
+pub fn Spawns.next<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> (Id, K) {
+    let (named, kind) = move q.queued.pop()
+    (named ?? ids.spawn(), move kind)
 }
 
 /// Called by derived code: the kind's doc comment.
@@ -54,6 +70,36 @@ priv struct KindPlan {
     priv land: std.meta.Expr
 }
 
+/// One component of a kind, or of a kind inside it.
+priv struct KindField {
+    /// The way to it: `transform`, or `base.transform`.
+    priv path: str
+    /// Its type, with its namespace.
+    priv key: str
+    /// Whether every spawn gives it.
+    priv given: bool
+}
+
+/// Adds the components among `fields`. A field that is a kind itself adds its own components: it is one
+/// when the world has no store for it, and has one for something in it. `sack.Entity` has already made
+/// sure that a field is a component or a kind.
+priv fn push_kind_fields(
+    mut out: Vec<KindField>, s: std.meta.Schema, homes: Map<str, str>, kind: str, before: str, fields: Vec<std.meta.Field>, given: bool,
+) {
+    for f in fields {
+        let key = type_key(s, f.ty) ?? type_text(s, f.ty)
+        let here = given && f.default is .Required
+        if !homes.contains(key) {
+            let inner = fields_of(s, f.ty)
+            if inner.find_index({ x => homes.contains(type_key(s, x.ty) ?? "") }) is .Some(_) {
+                push_kind_fields(mut out, s, homes, kind, "$before${f.name}.", inner, here)
+                continue
+            }
+        }
+        out.push(KindField { path: "$before${f.name}", key, given: here })
+    }
+}
+
 /// Plans the kind whose queue is at the path `queue` in the world. `homes` holds the path of the store
 /// for each component type, by the type's path. `labels` holds what each of those types is called.
 priv fn plan_kind(
@@ -65,36 +111,42 @@ priv fn plan_kind(
         fail std.meta.Refused { field: queue.clone(), reason: "a kind is a struct with one field per component, and `${info.name}` is not a struct" }
     }
     let w = std.meta.param(mut b, 0)
-    // `quote` renames what it binds, so the loop that binds `born` is built by hand.
+    let parts: Vec<KindField> = []
+    push_kind_fields(mut parts, s, homes, info.name, "", fields, true)
+    // `quote` renames what it binds, so the `let` that binds `born` is built by hand.
     let born = std.meta.local(mut b, "born")
     let components: Vec<str> = []
     let given: Vec<str> = []
     let adds: Vec<std.meta.Expr> = []
-    for f in fields {
-        let part = f.name.clone()
-        let path = type_key(s, f.ty) ?? type_text(s, f.ty)
-        let known = labels.clone()
-        name_types(mut known, [path.clone()]) { p => short_name(p) }
-        let name = known.lookup(path) ?? path.clone()
+    for f in parts {
+        let part = f.path.clone()
+        let path = f.key.clone()
         let .Some(store) = homes.lookup(path) else {
-            fail std.meta.Refused { field: queue.clone(), reason: "`${info.name}.$part` holds a component of type `$name`, and the world has no `sack.Store<$name>`" }
+            let known = labels.clone()
+            name_types(mut known, [path.clone()]) { p => short_name(p) }
+            let name = known.lookup(path) ?? path.clone()
+            fail std.meta.Refused { field: queue.clone(), reason: "`${info.name}.$part` holds a component of type `$name`, and the world has no `sack.Store<$name>`: add one, or the part of the module that has it" }
         }
         if components.contains(path) {
-            fail std.meta.Refused { field: queue.clone(), reason: "an entity has one component of each type, and `${info.name}` has two `$name` fields" }
+            fail std.meta.Refused { field: queue.clone(), reason: "an entity has one component of each type, and `${info.name}` has two `${labels.lookup(path) ?? path}` fields: drop one" }
         }
         let home = reach(mut b, w, store)
-        adds.push(quote { sack.Store.add(mut $home, $born.0, move $born.1.$part) })
-        if f.default is .Required { given.push(path.clone()) }
+        let row = quote { $born.1 }
+        let from = reach(mut b, row, part)
+        adds.push(quote { sack.Store.land(mut $home, $born.0, move $from) })
+        if f.given { given.push(path.clone()) }
         components.push(path)
     }
     let entity = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "sack.Id")?, args: [] })
     let row = std.meta.push_ty(mut b, std.meta.TyNode.Tuple { items: [entity, std.meta.push_ty(mut b, std.meta.TyNode.Named { def: kind, args: [] })] })
     let waiting = reach(mut b, w, queue)
-    let seq = quote { move sack.Spawns.land(mut $waiting, mut $w.$ids) }
-    let binder = std.meta.bind_pat(mut b, "born")
-    let body = quote { ..$adds; }
+    let taken = quote { sack.Spawns.next(mut $waiting, mut $w.$ids) }
+    let body = std.meta.let_expr(mut b, "born", row, taken, quote { ..$adds; })
+    let start = std.meta.u64_lit(mut b, 0)
+    let end = quote { sack.Spawns.ready(mut $waiting) }
+    let binder = std.meta.wild_pat(mut b)
     let land = std.meta.push_expr(mut b, std.meta.ExprNode.For { each: std.meta.ForExpr {
-        ty: row, source: std.meta.ForSource.Seq { access: .Move, seq }, else_body: .None, binder, body,
+        ty: std.meta.u64_ty(mut b), source: std.meta.ForSource.Range { start, end }, else_body: .None, binder, body,
     } })
     KindPlan { components, given, land }
 }

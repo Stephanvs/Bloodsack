@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Usage: python3 tools/core/mutations.py [NAME...]
+
+Breaks the engine on purpose, one place at a time, and checks that its tests notice. Each break is made in
+a copy, must still pass the compiler, and must make a test of the named file fail. The same file must
+pass with the engine as it is, because a test that fails anyway would notice everything. A break that no test
+notices is a hole in the tests. Some changes must not even compile, and the compiler must say why. With names
+it tries only those. Three lanes work side by side, or as many
+as JOBS says. Needs `blood` on PATH.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Name, file, what is there, what is there instead, the test file that must notice.
+BREAKS = [
+    ("alive ignores the generation", "entity.blood", " && es.gens[at] == e.gen", "", "ids"),
+    ("the numbers of worlds are dropped", "entity.blood", "Entities { world: world.to_u32() << GEN_BITS }", "Entities {}", "ids"),
+    ("a dead entity keeps what it was given", "store.blood", "        if !es.alive(e) { s.remove(e) }\n", "", "ids"),
+    ("a lookup ignores the generation", "store.blood", "s.sparse[at].gen == e.gen { .Some", "s.sparse[at].gen != 0 { .Some", "ids"),
+    ("an old id wins over a new one", "store.blood", "{ e.gen >= gen }", "{ true }", "ids"),
+    ("a removal forgets what it moved", "store.blood", "    s.sparse[moved.slot.to_u64()].place = i.to_u32()\n", "", "ids"),
+    ("a join trusts the order of its stores", "store.blood", "    off == 0\n", "    off == 0 || at > 0\n", "ids"),
+    ("the finder mixes up cells", "collide.blood", "f.keys[i] == key && ", "", "engine"),
+    ("a long frame simulates all of it", "game.blood", "MAX_STEPS: u64 = 5", "MAX_STEPS: u64 = 500", "engine"),
+    ("presses in a pause fire after it", "game.blood", "    if cx.time.paused || away { input_drop_tick(mut cx.input) }\n", "", "engine"),
+    ("an event is heard again and again", "events.blood", "    q.shown[at] = q.to\n", "", "queued"),
+    ("a state is entered in every run", "state.blood", "    s.last[at] = .Some(s.current)\n", "", "queued"),
+    ("a snapshot forgets the random numbers", "kept.blood", '"Ctx.time" | "Ctx.rng" => .Some(.Game)', '"Ctx.time" => .Some(.Game)\n        "Ctx.rng" => .Some(.Gone)', "snapshot"),
+    ("a key that was held at the save is stuck", "kept.blood", '| "Input.for_frame" => .Some(.Game)', '| "Input.for_frame" | "Input.down" => .Some(.Game)', "snapshot"),
+    ("a file that was on its way is not asked for again", "kept.blood", "for s in f.slots if s.file.is_none() ]", "for s in f.slots if false ]", "snapshot"),
+    ("a snapshot forgets who heard an event", "snapshot.blood", "q.shown[i] = from.u64()?", "let _ = from.u64()?", "snapshot"),
+    ("a button that came up in between is never let go", "input.blood", "        i.for_tick.released.push(b)\n        i.for_frame.released.push(b)\n        i.interrupt()\n", "", "snapshot"),
+    ("the player's keys go back with the run", "kept.blood", '"Input.now" | "Input.for_tick"', '"Input.bindings" | "Input.now" | "Input.for_tick"', "snapshot"),
+    ("a shape hides that nobody wrote it", "snapshot.blood", "    if shapeless(shape) is .Some(at) { fail unsaved().within(at) }\n", "", "snapshot"),
+    ("a type is described without its arguments", "snapshot.blood", "    s.now = s.now[..from].clone()\n    s.enter(path)", "    s.now = s.now[..from].clone()\n    s.enter(path.split(\"<\")[0])", "snapshot"),
+    ("the dead hang on the living", "links.blood", "        if !ids.alive(e) && !ids.doomed.contains(e) {", "        if false {", "links"),
+    ("the trial never comes back to the window", "trial.blood", "[.FocusGained]", "[]", "trial"),
+    ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
+    ("a grandchild is carried before its parent", "links.blood", "{ moved.push(l.order[i]) }", "{}", "links"),
+]
+
+# Name, file, what is there, what is there instead, what the compiler must say. Such a change is no mistake
+# that a test could notice, so the engine must not compile.
+REFUSED = [
+    ("a new field in the window", "devices.blood", "pub struct Window {\n", "pub struct Window {\n    pub gamma: f32 = 1.0\n",
+     "no snapshot knows what to do with `Window.gamma`"),
+    ("a new field in the context", "game.blood", "pub struct Ctx {\n", "pub struct Ctx {\n    pub weather: u32 = 0\n",
+     "no snapshot knows what to do with `Ctx.weather`"),
+]
+
+
+def blood(folder, *args):
+    run = subprocess.run(["blood", "--db", f"{folder}/db", *args], cwd=folder, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    return run.returncode, run.stdout
+
+
+def workspace(folder):
+    """A workspace with nothing but the engine's core."""
+    os.makedirs(folder)
+    shutil.copytree(f"{ROOT}/engine/sack", f"{folder}/sack")
+    shutil.copy(f"{ROOT}/package.lock", folder)
+    with open(f"{ROOT}/workspace.blood", encoding="utf-8") as f:
+        pin = re.search(r'toolchain: "(.*?)"', f.read()).group(1)
+    with open(f"{folder}/workspace.blood", "w") as f:
+        f.write(f'Workspace {{\n    toolchain: "{pin}"\n    members: ["sack"]\n}}\n')
+
+
+def refused(folder, changes):
+    """What compiled among `changes`, or was refused with another text."""
+    workspace(folder)
+    wrong = []
+    for name, file, old, new, text in changes:
+        path = f"{folder}/sack/{file}"
+        with open(path, encoding="utf-8") as f:
+            whole = f.read()
+        if whole.count(old) != 1:
+            wrong.append(f"{name}: {file} has the text {whole.count(old)} times, and it must be there once: {old.strip()}")
+            continue
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(whole.replace(old, new))
+        code, out = blood(folder, "check", "sack")
+        if code == 0 or text not in out:
+            wrong.append(f"{name}: the compiler must say \"{text}\", and it says:\n{out[:1200]}")
+        else:
+            print(f"mutations: refused: {name}", flush=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(whole)
+    return wrong
+
+
+def lane(folder, breaks):
+    """What went unnoticed among `breaks`, each tried in the workspace `folder`."""
+    workspace(folder)
+    wrong = []
+    for tests in sorted({b[4] for b in breaks}):
+        code, out = blood(folder, "test", f"sack/{tests}_tests.blood")
+        if code != 0:
+            return [f"{tests}_tests.blood fails without any break, so nothing can be learned from it:\n{out[:1200]}"]
+    for name, file, old, new, tests in breaks:
+        path = f"{folder}/sack/{file}"
+        with open(path, encoding="utf-8") as f:
+            whole = f.read()
+        if whole.count(old) != 1:
+            wrong.append(f"{name}: {file} has the text {whole.count(old)} times, and it must be there once: {old.strip()}")
+            continue
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(whole.replace(old, new))
+        _code, out = blood(folder, "test", f"sack/{tests}_tests.blood")
+        failed = re.search(r"failed=(\d+) skipped=\d+ refused=(\d+)", out)
+        if not failed or failed.group(2) != "0":
+            wrong.append(f"{name}: the broken engine does not compile, so this proves nothing:\n{out[:1200]}")
+        elif failed.group(1) == "0":
+            wrong.append(f"{name}: no test in {tests}_tests.blood notices")
+        else:
+            where = re.search(r"assert failed in .*? \((\S+?)\)|blood trap: (\S+)", out)
+            print(f"mutations: noticed: {name} ({where.group(1) or where.group(2) if where else 'failed'})", flush=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(whole)
+    return wrong
+
+
+def main():
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print(__doc__)
+        return
+    breaks = [b for b in BREAKS if not sys.argv[1:] or b[0] in sys.argv[1:]]
+    changes = [r for r in REFUSED if not sys.argv[1:] or r[0] in sys.argv[1:]]
+    if not breaks and not changes:
+        sys.exit("mutations: no break has that name. They are:\n" + "\n".join(b[0] for b in BREAKS + REFUSED))
+    jobs = min(int(os.environ.get("JOBS", "3")), max(len(breaks), 1))
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(jobs) as pool:
+        # Breaks with the same test file go to one lane, so that each lane compiles as little as it can.
+        breaks.sort(key=lambda b: b[4])
+        size = max(-(-len(breaks) // jobs), 1)
+        runs = [pool.submit(refused, f"{tmp}/refused", changes)] if changes else []
+        runs += [pool.submit(lane, f"{tmp}/lane{n}", breaks[n * size:(n + 1) * size]) for n in range(jobs) if breaks]
+        wrong = [w for run in runs for w in run.result()]
+    for w in wrong:
+        print(f"mutations: {w}")
+    if wrong:
+        sys.exit(1)
+    print(f"mutations: ok, the tests notice all {len(breaks)} breaks, and {len(changes)} changes do not compile")
+
+
+main()

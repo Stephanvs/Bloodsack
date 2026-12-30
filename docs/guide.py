@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Usage: python3 docs/guide.py [NAME...]
+
+Takes the programs out of docs/guide.md and runs them. A block of code after `<!-- program: NAME -->` is
+a file that must pass `blood check` and `blood test`, and must have a test. A block after
+`<!-- refused: TEXT -->` is a file that `blood check` must refuse with TEXT. Any other block of Blood in
+the guide is an error, because nothing would run it. A block after `<!-- window: NAME -->` is the `main` of
+that program, and must pass `blood check` in a workspace that also has `platform`. The manifest in the guide
+that names `platform` is the one it is checked with. With names it runs only those programs.
+
+The programs are checked together, in one package. Each mistake has a package of its own. Three lanes
+work side by side, or as many as JOBS says. Needs `blood` on PATH.
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BLOCK = re.compile(r"(?:<!-- (program|refused|window): (.*?) -->\n)?```blood\n(.*?)```", re.S)
+PACKAGE = 'Package {\n    name: "guide"\n    caps: []\n    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]\n}\n'
+
+
+def workspace(folder, files, manifest=PACKAGE, engine=("sack",)):
+    """A workspace with a copy of the engine and a package that has `files`."""
+    os.makedirs(f"{folder}/guide")
+    for name in engine:
+        shutil.copytree(f"{ROOT}/engine/{name}", f"{folder}/{name}", ignore=shutil.ignore_patterns("*_tests.blood"))
+    shutil.copy(f"{ROOT}/package.lock", folder)
+    with open(f"{ROOT}/workspace.blood", encoding="utf-8") as f:
+        pin = re.search(r'toolchain: "(.*?)"', f.read()).group(1)
+    write(f"{folder}/workspace.blood", f'Workspace {{\n    toolchain: "{pin}"\n    members: [{", ".join(f'"{m}"' for m in (*engine, "guide"))}]\n}}\n')
+    write(f"{folder}/guide/package.blood", manifest)
+    for name, text in files.items():
+        write(f"{folder}/guide/{name}.blood", text)
+
+
+def with_deps(name):
+    """An engine package and every engine package that it needs. Those of Blood have a `source`."""
+    out, todo = [], [name]
+    while todo:
+        at = todo.pop()
+        if at not in out:
+            out.append(at)
+            with open(f"{ROOT}/engine/{at}/package.blood", encoding="utf-8") as f:
+                manifest = re.sub(r"^\s*//.*$", "", f.read(), flags=re.M)
+            todo += re.findall(r'Dep \{ name: "(\w+)"(?![^}]*source:)', manifest)
+    return out
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def blood(folder, *args):
+    run = subprocess.run(["blood", "--db", f"{folder}/db", *args], cwd=folder, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    return run.returncode, run.stdout
+
+
+def programs(tmp, files):
+    folder = f"{tmp}/programs"
+    # A test block is allowed in a file whose name ends in `_tests`.
+    workspace(folder, {f"{name}_tests": text for name, text in files.items()})
+    code, out = blood(folder, "check")
+    if code != 0:
+        return [f"the programs do not pass blood check:\n{out}"]
+    code, out = blood(folder, "test", "guide")
+    if code != 0:
+        return [f"the programs do not pass blood test:\n{out}"]
+    print(f"guide: {len(files)} programs pass, {re.search(r'passed=(\d+)', out).group(1)} tests")
+    return []
+
+
+def windows(tmp, files, mains, manifest):
+    """The programs with their `main` compile, with the manifest that the guide gives for them."""
+    folder = f"{tmp}/windows"
+    workspace(folder, {name: files[name] + "\n" + main for name, main in mains.items()}, manifest, with_deps("platform"))
+    code, out = blood(folder, "check")
+    if code != 0:
+        return [f"a program with its main does not pass blood check:\n{out[:3000]}"]
+    print(f"guide: {len(mains)} program compiles for a window")
+    return []
+
+
+def mistakes(tmp, lane, cases):
+    wrong = []
+    folder = f"{tmp}/lane{lane}"
+    for at, (want, text) in enumerate(cases):
+        if at == 0:
+            workspace(folder, {"mistake": text})
+        write(f"{folder}/guide/mistake.blood", text)
+        code, out = blood(folder, "check")
+        if code == 0:
+            wrong.append(f"the compiler must refuse the mistake with: {want}")
+        elif want not in out:
+            wrong.append(f"a mistake is refused, but not with: {want}\n{out[:1500]}")
+        else:
+            print(f"guide: refused as the page says: {want[:90]}")
+    return wrong
+
+
+def main():
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print(__doc__)
+        return
+    with open(f"{ROOT}/docs/guide.md", encoding="utf-8") as f:
+        page = f.read()
+    only = set(sys.argv[1:])
+    files, mains, cases, wrong = {}, {}, [], []
+    manifest = next((m for m in re.findall(r"```\n(Package \{.*?)```", page, re.S) if "platform" in m), None)
+    for kind, what, text in BLOCK.findall(page):
+        if kind == "program":
+            if "\ntest " not in text:
+                wrong.append(f"the program {what} has no test")
+            if not only or what in only:
+                files[what] = text
+        elif kind == "window":
+            if what in files:
+                mains[what] = text
+        elif kind == "refused":
+            cases.append((what, text))
+        else:
+            wrong.append(f"no marker says how to run this block:\n{text[:200]}")
+    if only - set(files):
+        wrong.append(f"the guide has no program {', '.join(sorted(only - set(files)))}")
+    jobs = max(int(os.environ.get("JOBS", "3")), 2)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(jobs) as pool:
+        runs = [pool.submit(programs, tmp, files)]
+        if mains:
+            runs.append(pool.submit(windows, tmp, files, mains, manifest))
+        if not only:
+            runs += [pool.submit(mistakes, tmp, n, cases[n :: jobs - 1]) for n in range(jobs - 1)]
+        for run in runs:
+            wrong += run.result()
+    for w in wrong:
+        print(f"guide: {w}")
+    if wrong:
+        sys.exit(1)
+    print("guide: ok")
+
+
+main()

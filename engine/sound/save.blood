@@ -1,0 +1,70 @@
+/// A mixer in a snapshot of a game: see `sack.snapshot`.
+///
+/// Voices, buses, echoes and streams go into it. Clips and files are assets and do not. The game adds them
+/// when it starts, and a restore checks that they are the same ones. What came out of the speakers before
+/// the snapshot is not played again. What the player chose stays as it is now: speakers or headphones, and how
+/// loud each bus is.
+namespace sound
+
+/// Where the decoder of each stream is. A decoder itself is large, and comes out of the file again.
+priv fn save_decoders(m: Mixer, mut out: sack.Saver) {
+    for s in m.streams {
+        out.u64(s.decoder.len())
+        out.u64(s.ogg.len())
+        if !s.ogg.is_empty() { out.bytes(s.ogg[0].mark().to_bytes()) }
+        out.u64(s.marks.len())
+        for k in s.marks { out.bytes(k.to_bytes()) }
+    }
+}
+
+priv fn load_mixer(mut m: Mixer, mut from: sack.Loader) fails { sack.BadSnapshot } {
+    let at: Mixer = sack.Saved.load(mut from)?
+    for i in 0..at.marks.len() {
+        if at.marks[i] != 0 && (m.marks.get(i) ?? 0) != at.marks[i] {
+            fail sack.BadSnapshot { at: "clips", why: "sound ${i + 1} of the snapshot is not in the mixer. Add the same sounds in the same order before the restore" }
+        }
+    }
+    if !from.same_player() {
+        at.output = m.output
+        for i in 0..std.num.min(at.buses.len(), m.buses.len()) {
+            at.buses[i].volume = m.buses[i].volume
+            at.buses[i].mute = m.buses[i].mute
+        }
+    }
+    let gone: Vec<bool> = [ false for _ in at.streams ]
+    for i in 0..at.slots.len() {
+        let c = at.slots[i].clip
+        if !at.slots[i].live || c == NOWHERE || at.marks[c.to_u64()] != 0 { continue }
+        // Its sound had been removed, and it was fading out within 10 ms. The bytes of its decoder still follow.
+        if at.slots[i].source is .Stream(s) { gone[s.to_u64()] = true }
+        end_voice(mut at, i)
+    }
+    for i in 0..at.streams.len() {
+        let flac = from.u64()?
+        let ogg = from.u64()?
+        let place: Vec<u8> = if ogg > 0 { from.bytes()? } else { [] }
+        let marks: Vec<Vec<u8>> = []
+        for _ in 0..from.count()? { marks.push(from.bytes()?) }
+        if flac + ogg == 0 || gone[i] { continue }
+        let file = at.streams[i].file.to_u64()
+        let again = try { if file < m.files.len() { open_file(m.files[file].bytes, m.files[file].size)? } else { open_file(at.streams[i].bytes, at.streams[i].size)? } } catch {
+            BadSound { why } => fail sack.BadSnapshot { at: "streams[$i]", why }
+        }
+        if flac > 0 {
+            let l = at.streams[i].layout
+            at.streams[i].pcm = Vec.with_capacity(BLOCK_MOST * l.width * l.channels)
+            at.streams[i].decoder = std.mem.take(mut again.flac)
+            continue
+        }
+        for k in marks { at.streams[i].marks.push(mark_from(again.ogg, k, i)?) }
+        let here = mark_from(again.ogg, place, i)?
+        again.ogg[0].back_to(here)
+        at.streams[i].ogg = std.mem.take(mut again.ogg)
+    }
+    m.back_to(Moment { m: move at })
+}
+
+priv fn mark_from(d: Vec<vorbis.Decoder>, bytes: [u8], stream: u64) -> vorbis.Mark fails { sack.BadSnapshot } {
+    if d.is_empty() { fail sack.BadSnapshot { at: "streams[$stream]", why: "the file of this stream was an OGG file in the snapshot, and is none now" } }
+    d[0].read_mark(bytes) catch { vorbis.Bad { why, .. } => fail sack.BadSnapshot { at: "streams[$stream]", why } }
+}

@@ -6,7 +6,7 @@ namespace sack
 /// A game never implements this by hand. It writes `@derive(sack.World)` on a struct that has
 /// one `sack.Entities` field, one `sack.Store<C>` field per component type, one `sack.Spawns<K>`
 /// field per kind of entity that systems spawn, one `sack.Events<T>` field per type of event, a
-/// `sack.State<S>` field if it has game states, one `sack.Part` per module it uses, and any other
+/// `sack.State<S>` field if it has game states, a `sack.Links` field if entities hang on each other, one `sack.Part` per module it uses, and any other
 /// field as a resource, which is a single value every system can be handed.
 ///
 /// `C` derives `sack.Component`, `K` derives `sack.Entity`, and `T`, `S` and a resource derive
@@ -30,8 +30,20 @@ pub trait World {
     fn dump_entity(w: Self, e: Id, mut out: str)
     /// Writes the resources as JSON members.
     fn dump_resources(w: Self, mut out: str)
+    /// `dump_entity` without what has its default value: see `sack.brief`.
+    fn brief_entity(w: Self, e: Id, mut out: str) { World.dump_entity(w, e, mut out) }
     /// Lists the component types, the kinds, the events and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
+    /// What the world refused so far: see `Entities.problems`.
+    fn problems(w: Self) -> Vec<str> { [] }
+    /// A copy of the whole world, for `sack.restore`.
+    fn duplicate(w: Self) -> Self fails { BadSnapshot } { fail unsaved() }
+    /// Writes the whole world into a snapshot: see `sack.snapshot`.
+    fn save(w: Self, mut out: Saver) fails { BadSnapshot } { fail unsaved() }
+    /// Reads what `save` wrote over this world.
+    fn load(mut w: Self, mut from: Loader) fails { BadSnapshot } { fail unsaved() }
+    /// Describes every field and the types in it.
+    fn shape(w: Self, mut out: Shapes) {}
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -215,6 +227,64 @@ pub fn dump_world<W: World>(w: W) -> str {
     out
 }
 
+/// The entities as text to read, one line for each: its id, and its components with the fields that do not
+/// have their default value.
+///
+/// `3v1 Transform2 {"pos":[4.0,0.0]} Health {} Shot {"left":2}`
+///
+/// It is for a person or an agent who looks for something. To compare two runs, use the whole dump.
+pub fn brief<W: World>(w: W) -> str {
+    let out = ""
+    for e in World.live(w) {
+        out.push(e.label())
+        let text = ""
+        World.brief_entity(w, e, mut text)
+        out.push(spaced(text))
+        out.push("\n")
+    }
+    out
+}
+
+/// `,"A":{"x":1},"B":{}` as ` A {"x":1} B {}`.
+priv fn spaced(members: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    let from: u64 = 0
+    for i in 0..members.len() {
+        let c = members.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quoted {
+            if c == '\\' { escaped = true }
+            if c == '"' { quoted = false }
+            if !quoted && depth == 0 && i + 1 < members.len() && members.byte(i + 1) == ':' {
+                // The name of a component: out of its quotes, and a space in the place of the colon.
+                out.push(members[from + 1..i])
+                from = i + 2
+                out.push(" ")
+            }
+            continue
+        }
+        if c == '"' {
+            if depth == 0 { from = i }
+            quoted = true
+        }
+        if c == '{' || c == '[' { depth += 1 }
+        if c == '}' || c == ']' { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(members[from..i])
+            out.push(" ")
+            from = i + 1
+        }
+    }
+    out.push(members[from..members.len()])
+    out
+}
+
 priv fn scalar_text(k: std.meta.Scalar) -> str {
     match k {
         .U8 => "u8"
@@ -282,6 +352,14 @@ priv fn is_holder(s: std.meta.Schema, t: std.meta.Ty) -> bool {
     false
 }
 
+/// Whether a holder holds a type that lacks its derive. A type with type arguments is left to the compiler:
+/// `anim.Tween<T>` is a component when `T` is `Copy`, and `has_impl` does not see `Copy`.
+priv fn lacks_mark(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    if !is_holder(s, t) || std.meta.has_impl(s, t) { return false }
+    let .Named { def: _, args } = std.meta.ty_node(s, t) else { return false }
+    !(args.len() == 1 && std.meta.ty_node(s, args[0]) is .Named { def: _, args: inner } && inner.len() > 0)
+}
+
 priv fn is_entities(s: std.meta.Schema, t: std.meta.Ty) -> bool {
     let .Named { def, args: _ } = std.meta.ty_node(s, t) else { return false }
     std.meta.def_info(s, def).path == "sack.Entities"
@@ -311,6 +389,8 @@ priv struct Slot {
 
 /// Whether `t` is a module's storage: a struct named `Part`, or one that holds more than resources.
 priv fn is_part(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    // It keeps a store of its own, which is nobody else's business.
+    if owner_path(s, t) == "sack.Links" { return false }
     if std.meta.ty_node(s, t) is .Named { def, args: _ } && std.meta.def_info(s, def).name == "Part" { return true }
     for f in fields_of(s, t) {
         if is_holder(s, f.ty) { return true }
@@ -343,19 +423,39 @@ priv fn reach(mut b: std.meta.Builder, root: std.meta.Expr, path: str) -> std.me
     value
 }
 
-@budget(max_steps: 8000000)
+// The derive takes about 5,300 steps for each store and 2,200 for each field of a kind, measured on worlds
+// with 59 to 150 stores. Blood's own message about a budget tells a game's author nothing they could do,
+// so a world that would not fit is refused before.
+priv const STORE_STEPS: u64 = 5300
+priv const FIELD_STEPS: u64 = 2200
+priv const WORLD_STEPS: u64 = 60000000
+
+/// Why a world of this size cannot be derived. `None` when it can.
+priv fn too_large(stores: u64, kind_fields: u64) -> Option<str> {
+    if stores * STORE_STEPS + kind_fields * FIELD_STEPS < WORLD_STEPS / 10 * 9 { return .None }
+    .Some("this world has $stores stores, and its kinds have $kind_fields fields. That is more than the derive can write in the steps that Blood allows it. Give kinds a common part as a field, put things that never meet into a second world, or raise `@budget` above `derive_world` and `WORLD_STEPS` in `engine/sack/world.blood`")
+}
+
+@budget(max_steps: 60000000)
 pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let target = std.meta.def_info(s, s.target)
     let .Struct { linear: _, fields } = target.shape else {
-        return std.meta.DerivePlan.Refuse { field: "", reason: "`sack.World` derives for a struct" }
+        return std.meta.DerivePlan.Refuse { field: "", reason: "a world is a struct with one field per store: put `@derive(sack.World)` on a struct" }
     }
     let slots = slots_of(s, fields)
+    let stores: u64 = 0
+    let kind_fields: u64 = 0
+    for f in slots {
+        if store_item(s, f.ty) is .Some(_) { stores += 1 }
+        if spawns_item(s, f.ty) is .Some(kind) && std.meta.def_info(s, kind).shape is .Struct { linear: _, fields: own } { kind_fields += own.len() }
+    }
+    if too_large(stores, kind_fields) is .Some(reason) { return std.meta.DerivePlan.Refuse { field: "", reason } }
     let homes: Map<str, str> = Map.new()
     for f in slots {
         if store_item(s, f.ty) is .None { continue }
         let key = item_key(s, f.ty)
         if homes.lookup(key) is .Some(first) {
-            return std.meta.DerivePlan.Refuse { field: f.path.clone(), reason: "a world has one store per component type, and `$first` already stores `$key`" }
+            return std.meta.DerivePlan.Refuse { field: f.path.clone(), reason: "a world has one store per component type, and `$first` already stores `$key`: drop one of the two, or give this one a component type of its own" }
         }
         homes.insert(key, f.path.clone())
     }
@@ -365,12 +465,12 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     for f in fields {
         if !is_entities(s, f.ty) { continue }
         if !ids.is_empty() {
-            return std.meta.DerivePlan.Refuse { field: f.name.clone(), reason: "a world has one `sack.Entities` field, and `${ids}` is already it" }
+            return std.meta.DerivePlan.Refuse { field: f.name.clone(), reason: "a world has one `sack.Entities` field, and `${ids}` is already it: drop this one" }
         }
         ids = f.name.clone()
     }
     if ids.is_empty() {
-        return std.meta.DerivePlan.Refuse { field: "", reason: "a world needs one `sack.Entities` field" }
+        return std.meta.DerivePlan.Refuse { field: "", reason: "a world needs one `sack.Entities` field: add `pub ids: sack.Entities = sack.Entities.new()`" }
     }
 
     let b = std.meta.builder(s)
@@ -380,10 +480,16 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let world = target.path.clone()
     let flush: Vec<std.meta.Expr> = []
     let purge: Vec<std.meta.Expr> = []
+    let links = ""
     let names: Vec<std.meta.Expr> = []
     let dump: Vec<std.meta.Expr> = []
+    let brief: Vec<std.meta.Expr> = []
     let resources: Vec<std.meta.Expr> = []
     let begin: Vec<std.meta.Expr> = []
+    let shapes: Vec<std.meta.Expr> = []
+    // The ids come first, so that a store can be checked against them.
+    let save: Vec<std.meta.Expr> = [quote { sack.Entities.save($w.$ids, mut $second) }]
+    let load: Vec<std.meta.Expr> = [quote { $w.$ids = sack.Entities.load(mut $second)? }]
     let layout: Vec<std.meta.Expr> = [quote { sack.Layout.named(mut $second, $world) }]
     for f in fields {
         if !is_part(s, f.ty) { continue }
@@ -398,13 +504,20 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         if owner == "sack.Store" && store_item(s, f.ty).is_none() {
             return std.meta.DerivePlan.Refuse { field, reason: "a store holds a component, and `${item_key(s, f.ty)}` is not one: put it in a struct with `@derive(sack.Component)`" }
         }
+        if lacks_mark(s, f.ty) {
+            return std.meta.DerivePlan.Refuse { field, reason: mark_missing(owner, item_key(s, f.ty)) }
+        }
         if store_item(s, f.ty) is .Some(item) {
             let path = item_key(s, f.ty)
             let name = labels.lookup(path) ?? path.clone()
             let shape = fields_text(s, item)
-            purge.push(quote { sack.Store.purge(mut $at, $w.$ids) })
+            purge.push(quote { sack.Store.settle(mut $at, mut $w.$ids, $name) })
             names.push(quote { sack.Store.name_if($at, $second, $name, mut $third) })
             dump.push(quote { sack.Store.dump_if($at, $second, $name, mut $third) })
+            brief.push(quote { sack.Store.brief_if($at, $second, $name, mut $third) })
+            save.push(quote { sack.Store.save($at, $field, mut $second)? })
+            load.push(quote { sack.Store.load(mut $at, $w.$ids, $field, mut $second)? })
+            shapes.push(quote { sack.Shapes.slot(mut $second, $field, "Store", sack.Store.probe($at)) })
             layout.push(quote { sack.Store.holds_components($at) })
             layout.push(quote { sack.Layout.component(mut $second, $path, $field, sack.Store.about($at), $shape) })
             continue
@@ -415,6 +528,9 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             let components = std.text.join(plan.components, ",")
             let given = std.text.join(plan.given, ",")
             flush.push(plan.land)
+            save.push(quote { sack.Spawns.save($at, $field, mut $second)? })
+            load.push(quote { sack.Spawns.load(mut $at, $field, mut $second)? })
+            shapes.push(quote { sack.Shapes.slot(mut $second, $field, "Spawns", sack.Spawns.probe($at)) })
             layout.push(quote { sack.Spawns.holds_entities($at) })
             layout.push(quote { sack.Layout.kind(mut $second, $name, $field, sack.Spawns.about($at), $components, $given) })
             continue
@@ -424,14 +540,26 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             let name = item_key(s, f.ty)
             let shape = if item_of(s, f.ty, "sack.Events") is .Some(item) { fields_text(s, item) } else { "" }
             begin.push(quote { sack.Events.begin(mut $at, $second) })
+            save.push(quote { sack.Events.save($at, $field, mut $second)? })
+            load.push(quote { sack.Events.load(mut $at, $field, mut $second)? })
+            shapes.push(quote { sack.Shapes.slot(mut $second, $field, "Events", sack.Events.probe($at)) })
             resources.push(quote { sack.Events.dump_waiting($at, $key, mut $second) })
             layout.push(quote { sack.Layout.event(mut $second, $name, $field, sack.Events.about($at), $shape) })
             continue
+        }
+        if owner == "sack.Links" {
+            if !links.is_empty() {
+                return std.meta.DerivePlan.Refuse { field, reason: "a world has one `sack.Links` field, and `$links` is already it: drop this one, and use that one in every system" }
+            }
+            links = field.clone()
         }
         let name = type_key(s, f.ty) ?? type_text(s, f.ty)
         let doc = f.doc.clone()
         if owner == "sack.State" {
             begin.push(quote { sack.State.begin(mut $at, $second) })
+            save.push(quote { sack.State.save($at, $field, mut $second)? })
+            load.push(quote { sack.State.load(mut $at, $field, mut $second)? })
+            shapes.push(quote { sack.Shapes.slot(mut $second, $field, "State", sack.State.probe($at)) })
             resources.push(quote { sack.State.dump_now($at, $key, mut $second) })
             layout.push(quote { sack.Layout.resource(mut $second, $name, $field, $doc, "", "") })
             continue
@@ -441,9 +569,17 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
             _ => ""
         }
         resources.push(quote { sack.dump_member(mut $second, $key, $at) })
+        save.push(quote { sack.save_member(mut $second, $field, $at)? })
+        load.push(quote { sack.load_member_over(mut $at, $field, mut $second)? })
+        shapes.push(quote { sack.Shapes.slot(mut $second, $field, "resource", sack.probe_of($at)) })
         layout.push(quote { sack.Layout.resource(mut $second, $name, $field, $doc, sack.about_of($at), $shape) })
     }
-    // Queues land before the purge, so an entity killed while it waited loses what it just got.
+    // Queues land before the purge, so an entity killed while it waited loses what it just got. What
+    // hangs on the dead dies between the two.
+    if !links.is_empty() {
+        let at = reach(mut b, w, links)
+        flush.push(quote { sack.Links.settle(mut $at, mut $w.$ids) })
+    }
     flush.append_move(move purge)
     flush.push(quote { sack.Entities.retire(mut $w.$ids) })
     std.meta.emit(b, [
@@ -453,7 +589,13 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         derived("live", quote { sack.Entities.all($w.$ids) }),
         derived("names", quote { ..$names; }),
         derived("dump_entity", quote { ..$dump; }),
+        derived("brief_entity", quote { ..$brief; }),
         derived("dump_resources", quote { ..$resources; }),
         derived("layout", quote { ..$layout; }),
+        derived("problems", quote { sack.Entities.problems($w.$ids) }),
+        derived("duplicate", quote { sack.copy_of($w) }),
+        derived("save", quote { ..$save; }),
+        derived("load", quote { ..$load; }),
+        derived("shape", quote { ..$shapes; }),
     ])
 }

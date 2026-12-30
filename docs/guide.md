@@ -1,0 +1,859 @@
+# How to write a game
+
+This guide is for a person or a coding agent who has never seen Blood or Bloodsack. It has ten short programs. Each one is complete: put it in a file such as `first_tests.blood`, run `blood check` and `blood test`, and change it. In a real game only the tests go in a file with `_tests` in its name. A script takes the programs out of this page and runs them, so they work: `python3 docs/guide.py`.
+
+[`api.md`](api.md) lists every public function. [`../examples/town`](../examples/town/) is a game of forty components from three modules.
+
+## What you need
+
+A package has a file `package.blood` beside its source.
+
+```
+Package {
+    name: "guide"
+    caps: []
+    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]
+}
+```
+
+`caps: []` says that the package cannot reach files, the network or the clock. A game does not need them.
+
+Six rules of Blood are enough to begin.
+
+- There are no imports. You write the full name, such as `sack.Store`.
+- `let` makes a variable, and you may change it. A line has no semicolon.
+- A parameter `x: T` is only looked at. `mut x: T` may be changed, and the call says so too: `f(mut x)`.
+- `.Some(x)` and `.None` are the two cases of an `Option`. `if o is .Some(x) { .. }` looks inside.
+- A block after a call is a function that the call runs: `sack.read(store) { e, x => .. }`.
+- A number needs a type. `let n: u64 = 0` has one, and so has `0.5` in a field of type `f32`.
+
+## 1. A world, a system and a test
+
+A game is one struct, the world. Each kind of data that things carry is a component, and the world has one `sack.Store` for each. A system is a function. Its parameters say which stores it reads and which it changes.
+
+<!-- program: first -->
+```blood
+namespace guide.first
+
+/// How fast it falls, and how high it is.
+@derive(Copy, sack.Component)
+pub struct Ball { pub height: f32 = 10.0, pub speed: f32 = 0.0 }
+
+@derive(sack.World)
+pub struct Drop {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub ball: sack.Store<Ball> = sack.Store.new()
+}
+
+/// Every game has these three lines. They name its world.
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Drop, mut cx: sack.Ctx) }
+
+/// Pulls every ball down.
+@derive(System)
+fn fall(mut ball: sack.Store<Ball>, time: sack.Time) {
+    sack.each(mut ball) { _, mut b =>
+        b.speed += 9.8 * time.dt
+        b.height = std.f32.max(b.height - b.speed * time.dt, 0.0)
+    }
+}
+
+impl sack.Game for Drop {
+    fn start(mut cx: sack.Ctx) -> Drop {
+        let w = Drop {}
+        let e = w.ids.spawn()
+        w.ball.add(e, Ball {})
+        w
+    }
+    fn fixed_update(mut w: Drop, mut cx: sack.Ctx) { System_for_fall(mut w, mut cx) }
+}
+
+test "a ball lands within two seconds" {
+    let t = sack.headless<Drop>()
+    t.step(60)
+    assert t.world.ball.one() is .Some(b) && b.height > 0.0
+    t.step(60)
+    assert t.world.ball.one() is .Some(b) && b.height == 0.0
+}
+
+test "Drop holds together" { assert sack.try_game<Drop>() == "" }
+```
+
+**Where `System_for_fall` comes from.** You write the function `fall` and put `@derive(System)` on it. The derive writes a second function, `System_for_fall`. It takes the world and the context, finds the field for each parameter by its type, and calls `fall`. You never write it, and an editor does not show it. A hook such as `fixed_update` is a list of these calls, and they run from top to bottom.
+
+- The call is `System_for_fall(mut w, mut cx)` when the system changes something in the world. It is `System_for_fall(w, mut cx)` when the system only looks at the world.
+- When two fields have the same type, the parameter's name says which one it means.
+- Things of the engine come the same way: `time: sack.Time`, `input: sack.Input`, `mut rng: sack.Rng`, `mut audio: sack.Audio`, `mut kills: sack.Kills`, and `mut ui: sack.Ui` in `draw`.
+
+**The last test.** `sack.try_game` plays the game with random input. It runs it twice, and once more from a snapshot, and says in words what went wrong. Give every game this test. A failing `assert` shows the first 200 characters of a text. `blood test --show-output` shows all of it.
+
+## 2. Look at one entity, and change it
+
+`Store.get` lends you the component. It is a view into the store and not a copy, so you match it. You cannot keep it while you change the store. Copy out what you need. To compare it, as in `coins.get(e) == .Some(Coins { n: 5 })`, the component needs `Eq` among its derives.
+
+<!-- program: views -->
+```blood
+namespace guide.views
+
+@derive(Copy, sack.Component)
+pub struct Coins { pub n: u64 = 0 }
+
+test "look, copy out, change" {
+    let ids = sack.Entities.new()
+    let coins: sack.Store<Coins> = sack.Store.new()
+    let ann = ids.spawn()
+    let ben = ids.spawn()
+    coins.add(ann, Coins { n: 5 })
+    coins.add(ben, Coins {})
+
+    // Look at it.
+    assert coins.get(ann) is .Some(c) && c.n == 5
+
+    // Take the number out first. After that line nothing is borrowed, and the store can change.
+    let gift = if coins.get(ann) is .Some(c) { c.n } else { 0 }
+    coins.edit(ann) { mut c => c.n = 0 }
+    coins.edit(ben) { mut c => c.n += gift }
+    assert coins.get(ben) is .Some(c) && c.n == 5
+
+    // An entity without the component is no error. `get` says `.None`, and `edit` does nothing.
+    coins.remove(ann)
+    assert coins.get(ann).is_none() && !coins.has(ann)
+    coins.edit(ann) { mut c => c.n = 99 }
+    assert coins.len() == 1
+}
+```
+
+## 3. Bring things in and take them away
+
+A kind is a struct that lists the components a new entity starts with. The world has one `sack.Spawns` queue for each kind. A system adds to the queue, and it asks `sack.Kills` to remove something. Both happen when the running hook returns, so a system never sees half of a change.
+
+<!-- program: spawning -->
+```blood
+namespace guide.spawning
+
+/// How many steps a spark still glows.
+@derive(Copy, sack.Component)
+pub struct Glow { pub left: u64 }
+
+@derive(Copy, sack.Component)
+pub struct Place { pub x: f32 = 0.0 }
+
+/// A field without a default has to be given.
+@derive(sack.Entity)
+pub struct Spark { pub glow: Glow, pub place: Place = Place {} }
+
+@derive(sack.World)
+pub struct Fire {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub glow: sack.Store<Glow> = sack.Store.new()
+    pub place: sack.Store<Place> = sack.Store.new()
+    pub new_sparks: sack.Spawns<Spark> = sack.Spawns.new()
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Fire, mut cx: sack.Ctx) }
+
+/// Throws one spark in each step.
+@derive(System)
+fn crackle(mut new_sparks: sack.Spawns<Spark>, mut rng: sack.Rng) {
+    new_sparks.add(Spark { glow: Glow { left: 3 }, place: Place { x: rng.range(-1.0, 1.0) } })
+}
+
+/// Lets every spark glow for a step less, and kills those that are out.
+@derive(System)
+fn fade(mut glow: sack.Store<Glow>, mut kills: sack.Kills) {
+    sack.each(mut glow) { e, mut g =>
+        g.left -= 1
+        if g.left == 0 { kills.add(e) }
+    }
+}
+
+impl sack.Game for Fire {
+    fn start(mut cx: sack.Ctx) -> Fire { Fire {} }
+    fn fixed_update(mut w: Fire, mut cx: sack.Ctx) {
+        System_for_crackle(mut w, mut cx)
+        System_for_fade(mut w, mut cx)
+    }
+}
+
+test "as many sparks go out as come in" {
+    let t = sack.headless<Fire>()
+    t.step(1)
+    assert t.world.ids.len() == 1
+    t.step(50)
+    // A spark arrives after the step that threw it, and fades in the next three.
+    assert t.world.ids.len() == 3 && t.world.place.len() == 3
+}
+
+test "Fire holds together" { assert sack.try_game<Fire>() == "" }
+```
+
+Kinds that share components can share them as a kind. `pub struct Ember { pub base: Spark, pub ash: Ash = Ash {} }` with `@derive(sack.Entity)` has the components of `Spark` and one more.
+
+An id outlives its entity. After the death `ids.alive(e)` is false and `get(e)` is `.None`, also when a new entity has taken the place. What you `add` to a dead entity is dropped at the end of the hook, and `sack.try_game` tells you about it.
+
+## 4. Ask for several components at once
+
+A join visits every entity that has all the components you name. The name says how many stores it takes and how many of them it may change.
+
+| Join | Changes | Reads |
+|---|---|---|
+| `sack.read`, `read2`, `read3` | nothing | 1 to 3 stores |
+| `sack.each`, `each2`, `each3`, `each4` | the first store | the others |
+| `sack.both`, `both3` | the first two | the third |
+
+<!-- program: joins -->
+```blood
+namespace guide.joins
+
+@derive(Copy, sack.Component)
+pub struct Place { pub x: f32 = 0.0 }
+
+@derive(Copy, sack.Component)
+pub struct Speed { pub x: f32 = 0.0 }
+
+/// Stuck things do not move, whatever their speed.
+@derive(Copy, sack.Component)
+pub struct Stuck {}
+
+/// Moves what has a speed and is not stuck.
+fn move_all(mut place: sack.Store<Place>, speed: sack.Store<Speed>, stuck: sack.Store<Stuck>) {
+    sack.each2(mut place, speed) { e, mut p, s => if !stuck.has(e) { p.x += s.x } }
+}
+
+test "only what has a speed and is not stuck moves" {
+    let ids = sack.Entities.new()
+    let place: sack.Store<Place> = sack.Store.new()
+    let speed: sack.Store<Speed> = sack.Store.new()
+    let stuck: sack.Store<Stuck> = sack.Store.new()
+    let cart = ids.spawn()
+    let rock = ids.spawn()
+    let boat = ids.spawn()
+    for e in [cart, rock, boat] { place.add(e, Place {}) }
+    speed.add(cart, Speed { x: 2.0 })
+    speed.add(boat, Speed { x: 2.0 })
+    stuck.add(boat, Stuck {})
+
+    move_all(mut place, speed, stuck)
+    let where: Vec<f32> = []
+    sack.read(place) { _, p => where.push(p.x) }
+    assert where == [2.0, 0.0, 0.0]
+}
+```
+
+You cannot add to a store, or remove from it, inside a join over the same store. Collect the ids in a `Vec` and do it after the join, or use a queue as in program 3.
+
+## 5. Keys, a pause and what is on the screen
+
+`fixed_update` always covers 1/60 of a second, and stops during a pause. `update` runs once for each picture, also during a pause. `draw` gets the world to look at only.
+
+<!-- program: input -->
+```blood
+namespace guide.input
+
+/// A value that the world has once is a resource. It derives `sack.Dump`.
+@derive(sack.Dump)
+pub struct Walker { pub x: f32 = 0.0, pub jumps: u64 = 0 }
+
+@derive(sack.World)
+pub struct Walk { pub ids: sack.Entities = sack.Entities.new(), pub walker: Walker = Walker {} }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Walk, mut cx: sack.Ctx) }
+
+/// `held` is true as long as the key is down, and `pressed` is true once for each press.
+@derive(System)
+fn walk(mut walker: Walker, input: sack.Input, time: sack.Time) {
+    walker.x += input.move_dir().x * 60.0 * time.dt
+    if input.pressed(.Space) { walker.jumps += 1 }
+}
+
+@derive(System)
+fn pause(mut time: sack.Time, input: sack.Input) { if input.pressed(.Escape) { time.paused = !time.paused } }
+
+@derive(System)
+fn show(mut ui: sack.Ui, walker: Walker, time: sack.Time) {
+    ui.text("Jumps ${walker.jumps}")
+    if time.paused { ui.text("Paused", at: .Center) }
+}
+
+impl sack.Game for Walk {
+    fn start(mut cx: sack.Ctx) -> Walk { Walk {} }
+    fn fixed_update(mut w: Walk, mut cx: sack.Ctx) { System_for_walk(mut w, mut cx) }
+    fn update(mut w: Walk, mut cx: sack.Ctx) { System_for_pause(w, mut cx) }
+    fn draw(w: Walk, mut cx: sack.Ctx) { System_for_show(w, mut cx) }
+}
+
+test "a script of keys plays the game" {
+    let t = sack.headless<Walk>()
+    t.hold(.D)
+    t.tap(.Space)
+    t.step(10)
+    assert (t.world.walker.x - 10.0).abs() < 0.001 && t.scene.shows("Jumps 1")
+
+    // `update` comes after `fixed_update`, so the pause begins with the next step.
+    t.tap(.Escape)
+    t.step(1)
+    let there = t.world.walker.x
+    t.step(30)
+    assert t.world.walker.x == there && t.scene.shows("Paused")
+}
+
+test "Walk holds together" { assert sack.try_game<Walk>() == "" }
+```
+
+## 6. Put a game together from modules
+
+A module is a package, or a namespace, that owns its components and systems. It holds them in a struct with `@derive(sack.Part)`, and has a system trait of its own that names this part. The game puts the part in its world. The module does not know the game, or any other module.
+
+<!-- program: modules -->
+```blood
+/// The module: things that get hot. It knows nothing about the game.
+namespace guide.modules.heat
+
+@derive(Copy, sack.Component)
+pub struct Heat { pub degrees: f32 = 20.0 }
+
+@derive(sack.Part)
+pub struct Part { pub heat: sack.Store<Heat> = sack.Store.new() }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Part, mut cx: sack.Ctx) }
+
+/// Everything cools down towards 20 degrees.
+@derive(System)
+pub fn cool(mut heat: sack.Store<Heat>, time: sack.Time) {
+    sack.each(mut heat) { _, mut h => h.degrees += (20.0 - h.degrees) * time.dt }
+}
+
+/// The game. It is the only place that names every module.
+namespace guide.modules
+
+@derive(Copy, sack.Component)
+pub struct Oven { pub on: bool = true }
+
+@derive(sack.Entity)
+pub struct OvenKind { pub oven: Oven = Oven {}, pub heat: guide.modules.heat.Heat = guide.modules.heat.Heat {} }
+
+@derive(sack.World)
+pub struct Kitchen {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub heat: guide.modules.heat.Part = guide.modules.heat.Part {}
+    pub oven: sack.Store<Oven> = sack.Store.new()
+    pub new_ovens: sack.Spawns<OvenKind> = sack.Spawns.new()
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Kitchen, mut cx: sack.Ctx) }
+
+/// The rule that needs both: an oven that is on heats itself. The store is in the part, and the system
+/// is handed it all the same.
+@derive(System)
+fn bake(mut heat: sack.Store<guide.modules.heat.Heat>, oven: sack.Store<Oven>, time: sack.Time) {
+    sack.each2(mut heat, oven) { _, mut h, o => if o.on { h.degrees += 100.0 * time.dt } }
+}
+
+impl sack.Game for Kitchen {
+    fn start(mut cx: sack.Ctx) -> Kitchen {
+        let w = Kitchen {}
+        w.new_ovens.add(OvenKind {})
+        w
+    }
+    fn fixed_update(mut w: Kitchen, mut cx: sack.Ctx) {
+        System_for_bake(mut w, mut cx)
+        // A module's system gets its own part.
+        guide.modules.heat.System_for_cool(mut w.heat, mut cx)
+    }
+}
+
+test "an oven gets hot, and the design says who made it so" {
+    let t = sack.headless<Kitchen>()
+    t.step(120)
+    assert t.world.heat.heat.one() is .Some(h) && h.degrees > 80.0
+    assert sack.design<Kitchen>().writers("Heat") == ["bake", "cool"]
+    sack.despawn(mut t.world, t.world.ids.all()[0])
+    assert t.world.heat.heat.is_empty() && t.world.oven.is_empty()
+}
+
+test "Kitchen holds together" { assert sack.try_game<Kitchen>() == "" }
+```
+
+`sack.design<Kitchen>().table()` prints every component and every system with what it reads and writes. `blood run design.main -- 30 0` does it for Swarm.
+
+## 7. Say that something happened, and change the screen
+
+A system sends an event through a `sack.Events` field. Every hook sees each event once, after the hook that sent it. A `sack.State` field says which screen the game is in, and three gates in a hook run systems by it.
+
+<!-- program: events -->
+```blood
+namespace guide.events
+
+@derive(Copy, Eq, sack.Dump)
+pub enum Screen { Play, Won }
+
+@derive(Copy, sack.Dump)
+pub struct Scored { pub points: u64 }
+
+@derive(sack.World)
+pub struct Match {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub scored: sack.Events<Scored> = sack.Events.new()
+    pub screen: sack.State<Screen> = sack.State.new(.Play)
+    pub points: u64 = 0
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Match, mut cx: sack.Ctx) }
+
+/// Takes the events by `mut`, so it sends.
+@derive(System)
+fn shoot(mut scored: sack.Events<Scored>, input: sack.Input) { if input.pressed(.Space) { scored.send(Scored { points: 2 }) } }
+
+/// Takes them without `mut`, so it listens.
+@derive(System)
+fn count(scored: sack.Events<Scored>, mut points: u64, mut screen: sack.State<Screen>) {
+    for s in scored.read() { points += s.points }
+    if points >= 4 { screen.set(.Won) }
+}
+
+@derive(System)
+fn cheer(mut audio: sack.Audio) { audio.play(sack.Sound { path: "cheer.wav" }) }
+
+impl sack.Game for Match {
+    fn start(mut cx: sack.Ctx) -> Match { Match {} }
+    fn fixed_update(mut w: Match, mut cx: sack.Ctx) {
+        if cx.run.while_in(w.screen, .Play) {
+            System_for_shoot(mut w, mut cx)
+            System_for_count(mut w, mut cx)
+        }
+        if cx.run.on_enter(w.screen, .Won) { System_for_cheer(w, mut cx) }
+    }
+}
+
+test "two goals win, with one cheer" {
+    let t = sack.headless<Match>()
+    for _ in 0..2 {
+        t.tap(.Space)
+        t.step(2)
+    }
+    assert t.world.points == 4 && t.world.screen.now() == Screen.Won
+    t.step(10)
+    assert t.heard(sack.Sound { path: "cheer.wav" }) == 1
+}
+
+test "Match holds together" { assert sack.try_game<Match>() == "" }
+```
+
+Use `cx.run.when(condition)` for any other condition. The design table lists what is behind a gate and what is behind its `else`. A system behind a plain `if` runs just as well, but the table may not list it. `sack.try_game` tells you when that happens.
+
+## 8. Hang one thing on another
+
+`sack.Links` knows which entity hangs on which. The child moves with its parent, and dies with it.
+
+<!-- program: links -->
+```blood
+namespace guide.links
+
+@derive(sack.World)
+pub struct Crane {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub offset: sack.Store<sack.Offset2> = sack.Store.new()
+    pub links: sack.Links = sack.Links.new()
+}
+
+impl sack.Game for Crane {
+    fn start(mut cx: sack.Ctx) -> Crane {
+        let w = Crane {}
+        let arm = w.ids.spawn()
+        w.transform.add(arm, sack.Transform2 {})
+        w.velocity.add(arm, sack.Velocity2 { linear: math.Vec2.new(60.0, 0.0) })
+        let hook = w.ids.spawn()
+        w.transform.add(hook, sack.Transform2 {})
+        w.offset.add(hook, sack.Offset2 { pos: math.Vec2.new(0.0, -5.0) })
+        let _ = w.links.attach(hook, arm)
+        w
+    }
+    fn fixed_update(mut w: Crane, mut cx: sack.Ctx) {
+        // The engine's own systems take their stores one by one. First the parents move, then the children.
+        sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+        sack.Unbound_for_carry2(mut cx.run, mut w.transform, mut w.velocity, w.offset, w.links)
+    }
+}
+
+test "the hook follows the arm, cannot carry it, and goes with it" {
+    let t = sack.headless<Crane>()
+    let arm = t.world.velocity.entities()[0]
+    let hook = t.world.links.children(arm)[0]
+    t.step(3)
+    assert t.world.transform.get(hook) is .Some(p) && p.pos.distance(math.Vec2.new(3.0, -5.0)) < 0.001
+    // A circle is refused.
+    assert !t.world.links.attach(arm, hook)
+    sack.despawn(mut t.world, arm)
+    assert !t.world.ids.alive(hook) && t.world.transform.is_empty()
+}
+```
+
+## 9. Save the whole run and go on later
+
+`sack.snapshot` turns the world and the context into bytes. `sack.restore` reads them back, and the run goes on as if it had never stopped. A snapshot from another build of the game is refused, and the message names the field that changed.
+
+<!-- program: saving -->
+```blood
+namespace guide.saving
+
+@derive(Copy, sack.Component)
+pub struct Dice { pub shows: u64 = 1, pub again: sack.Timer = sack.Timer.new() }
+
+@derive(sack.World)
+pub struct Table { pub ids: sack.Entities = sack.Entities.new(), pub dice: sack.Store<Dice> = sack.Store.new(), pub sum: u64 = 0 }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Table, mut cx: sack.Ctx) }
+
+/// Rolls every dice four times a second.
+@derive(System)
+fn roll(mut dice: sack.Store<Dice>, mut sum: u64, mut rng: sack.Rng, time: sack.Time) {
+    sack.each(mut dice) { _, mut d => if d.again.every(time, 0.25) {
+        d.shows = 1 + rng.below(6)
+        sum += d.shows
+    } }
+}
+
+impl sack.Game for Table {
+    fn start(mut cx: sack.Ctx) -> Table {
+        let w = Table {}
+        for _ in 0..3 {
+            let e = w.ids.spawn()
+            w.dice.add(e, Dice {})
+        }
+        w
+    }
+    fn fixed_update(mut w: Table, mut cx: sack.Ctx) { System_for_roll(mut w, mut cx) }
+}
+
+test "a run that is read back rolls the same numbers" {
+    let t = sack.headless<Table>(seed: 5)
+    t.step(100)
+    let saved = sack.snapshot(t.world, t.cx)?
+    t.step(200)
+
+    let later = sack.headless<Table>()
+    sack.restore(mut later.world, mut later.cx, saved)?
+    later.step(200)
+    assert later.world.sum == t.world.sum && later.dump() == t.dump()
+
+    // Bytes that are not a snapshot change nothing, and the error says why.
+    let went = try sack.restore(mut later.world, mut later.cx, [1, 2, 3])
+    assert went is .Err(e) && e.text().contains("not a snapshot") && later.dump() == t.dump()
+}
+
+test "Table holds together" { assert sack.try_game<Table>() == "" }
+```
+
+A game rarely calls the two itself. A system with `mut save: sack.Save` does it with one line each:
+
+| Line | What it does |
+|---|---|
+| `save.keep_run("slot 1")` | Saves the run after this frame, with the other save data |
+| `save.resume_run("slot 1")` | Goes on with that run after this frame |
+| `save.has_run("slot 1")` | Says whether a menu shows "continue" |
+| `save.run_trouble()` | Says why the last of these did not work, or nothing |
+
+What outlives a run, such as a record, belongs in the save data and not in the world. The world goes back to what it was. So do the files that `cx.files.read` brought, and one that was still on its way is asked for again. What the player chose for this computer stays as it is now: the keys in `input.bindings`, `audio.volume`, `window.fullscreen`, the options and the language of a `gui.Ui`, and the output and the bus volumes of a `sound.Mixer`.
+
+The clips of a mixer, the assets of the package `assets`, and rigs are not in a snapshot. They stay as the running game loaded them, so load them before you go on with a run.
+
+A button that was down at the save and is up when the run goes on gives `released` once, so nothing stays held. `input.interrupted()` says that the player did not let go of it.
+
+A resource with `sack.Dump` written by hand needs `save`, `load` and `shape` too. `@derive(sack.Saved)` does the work of all three, also for private fields, and each is one line that calls it. The doc comment of `sack.Saved` shows them. `sack.try_game` names the field that lacks them.
+
+## 10. A small game with all of it
+
+Coins fall, a basket catches them, and three misses end the game.
+
+<!-- program: catch -->
+```blood
+namespace guide.catch
+
+@derive(Copy, Eq, sack.Dump)
+pub enum Screen { Play, Over }
+
+@derive(Copy, sack.Component)
+pub struct Coin {}
+
+@derive(Copy, sack.Component)
+pub struct Basket {}
+
+@derive(sack.Entity)
+pub struct CoinKind {
+    pub transform: sack.Transform2
+    pub velocity: sack.Velocity2 = sack.Velocity2 { linear: math.Vec2.new(0.0, -120.0) }
+    pub collider: sack.Collider2 = sack.Collider2.circle(4.0)
+    pub coin: Coin = Coin {}
+}
+
+@derive(sack.Entity)
+pub struct BasketKind {
+    pub transform: sack.Transform2 = sack.Transform2 {}
+    pub velocity: sack.Velocity2 = sack.Velocity2 {}
+    pub collider: sack.Collider2 = sack.Collider2.rect(math.Vec2.new(20.0, 5.0))
+    pub basket: Basket = Basket {}
+}
+
+@derive(sack.Dump)
+pub struct Score { pub caught: u64 = 0, pub missed: u64 = 0, pub next: sack.Timer = sack.Timer.new() }
+
+@derive(sack.World)
+pub struct Catch {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub collider: sack.Store<sack.Collider2> = sack.Store.new()
+    pub coin: sack.Store<Coin> = sack.Store.new()
+    pub basket: sack.Store<Basket> = sack.Store.new()
+    pub new_coins: sack.Spawns<CoinKind> = sack.Spawns.new()
+    pub new_basket: sack.Spawns<BasketKind> = sack.Spawns.new()
+    pub screen: sack.State<Screen> = sack.State.new(.Play)
+    pub score: Score = Score {}
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Catch, mut cx: sack.Ctx) }
+
+@derive(System)
+fn rain(mut new_coins: sack.Spawns<CoinKind>, mut score: Score, mut rng: sack.Rng, time: sack.Time) {
+    if score.next.every(time, 1.0) {
+        new_coins.add(CoinKind { transform: sack.Transform2.at(math.Vec2.new(rng.range(-80.0, 80.0), 100.0)) })
+    }
+}
+
+@derive(System)
+fn steer(mut velocity: sack.Store<sack.Velocity2>, basket: sack.Store<Basket>, input: sack.Input) {
+    sack.each2(mut velocity, basket) { _, mut v, _ => v.linear = math.Vec2.new(input.move_dir().x * 200.0, 0.0) }
+}
+
+/// Whatever touches the basket is caught, and whatever is far below it is missed.
+@derive(System)
+fn collect(
+    ids: sack.Entities, transform: sack.Store<sack.Transform2>, collider: sack.Store<sack.Collider2>,
+    coin: sack.Store<Coin>, basket: sack.Store<Basket>, mut kills: sack.Kills, mut score: Score, mut screen: sack.State<Screen>,
+) {
+    for t in sack.touching(ids, transform, collider, coin, basket) {
+        kills.add(t.a)
+        score.caught += 1
+    }
+    sack.read2(coin, transform) { e, _, t => if t.pos.y < -50.0 {
+        kills.add(e)
+        score.missed += 1
+    } }
+    if score.missed >= 3 { screen.set(.Over) }
+}
+
+@derive(System)
+fn show(mut ui: sack.Ui, score: Score, screen: sack.State<Screen>) {
+    ui.text("Caught ${score.caught}")
+    if screen.now() == Screen.Over { ui.text("Game over", at: .Center) }
+}
+
+/// A picture from a file is a component, `sack.Sprite`. Plain shapes need none.
+@derive(System)
+fn paint(mut scene: sack.Scene, transform: sack.Store<sack.Transform2>, coin: sack.Store<Coin>, basket: sack.Store<Basket>) {
+    sack.read2(coin, transform) { _, _, t => scene.shape(sack.Shape2.circle(t.pos, 4.0), color: sack.Color.rgb(1.0, 0.8, 0.2)) }
+    sack.read2(basket, transform) { _, _, t => scene.shape(sack.Shape2.rect(t.pos, math.Vec2.new(20.0, 5.0)), color: sack.Color.rgb(0.4, 0.7, 1.0)) }
+}
+
+impl sack.Game for Catch {
+    fn start(mut cx: sack.Ctx) -> Catch {
+        cx.camera.zoom = 4.0
+        let w = Catch {}
+        w.new_basket.add(BasketKind {})
+        w
+    }
+    fn fixed_update(mut w: Catch, mut cx: sack.Ctx) {
+        if cx.run.while_in(w.screen, .Play) {
+            System_for_rain(mut w, mut cx)
+            System_for_steer(mut w, mut cx)
+            sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+            System_for_collect(mut w, mut cx)
+        }
+    }
+    fn draw(w: Catch, mut cx: sack.Ctx) {
+        System_for_paint(w, mut cx)
+        System_for_show(w, mut cx)
+    }
+}
+
+/// Runs towards the lowest coin, as a player would.
+priv fn play(mut t: sack.Sim<Catch>, steps: u64) {
+    for _ in 0..steps {
+        let x: f32 = 0.0
+        let low: f32 = 1000.0
+        let me: f32 = 0.0
+        sack.read2(t.world.coin, t.world.transform) { _, _, at => if at.pos.y < low {
+            low = at.pos.y
+            x = at.pos.x
+        } }
+        sack.read2(t.world.basket, t.world.transform) { _, _, at => me = at.pos.x }
+        t.release(.A)
+        t.release(.D)
+        if x < me - 5.0 { t.hold(.A) }
+        if x > me + 5.0 { t.hold(.D) }
+        t.step(1)
+    }
+}
+
+test "somebody who runs catches the coins, and somebody who sleeps loses" {
+    let awake = sack.headless<Catch>()
+    play(mut awake, 600)
+    assert awake.world.score.caught >= 8 && awake.world.screen.now() == Screen.Play
+
+    let asleep = sack.headless<Catch>()
+    asleep.step(1200)
+    assert asleep.scene.shows("Game over")
+}
+
+test "Catch holds together" { assert sack.try_game<Catch>() == "" }
+```
+
+To see it in a window, put the program in a file without `_tests` in its name, such as `catch.blood`. Blood builds no test files, so a `main` in one cannot be started. The tests of this program may stay in the same file. Then add a `main`:
+
+<!-- window: catch -->
+```blood
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native } { platform.play<Catch>("catch") }
+}
+```
+
+The package `platform` opens the window, and `main` may use what it needs. So this game's `package.blood` says more than the one at the beginning:
+
+```
+Package {
+    name: "guide"
+    entry: "guide.catch.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "sack" }
+        Dep { name: "platform", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "math", source: .Blood }
+    ]
+}
+```
+
+`blood run guide.catch.main` starts it. What `caps` allows is for `main` alone. The hooks of the game still cannot read a file or start a thread.
+
+## What goes wrong, and what the message means
+
+Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.
+
+### A plain struct in a store
+
+<!-- refused: a store holds a component, and `guide.mistake.Speed` is not one: add `@derive(sack.Component)` to `Speed` -->
+```blood
+namespace guide.mistake
+
+pub struct Speed { pub x: f32 = 0.0 }
+
+@derive(sack.World)
+pub struct Race { pub ids: sack.Entities = sack.Entities.new(), pub speed: sack.Store<Speed> = sack.Store.new() }
+```
+
+A struct in a `sack.Spawns` queue needs `@derive(sack.Entity)` in the same way. For a resource the message is `no impl of sack.Dump for ..`, and its hint tells you to write an `impl`. Put `@derive(sack.Dump)` on the struct instead.
+
+### A world without entities
+
+<!-- refused: a world needs one `sack.Entities` field: add `pub ids: sack.Entities = sack.Entities.new()` -->
+```blood
+namespace guide.mistake
+
+@derive(sack.World)
+pub struct Race { pub laps: u64 = 0 }
+```
+
+### A call to a system that has no derive
+
+<!-- refused: unbound_name: System_for_drive -->
+```blood
+namespace guide.mistake
+
+@derive(sack.World)
+pub struct Race { pub ids: sack.Entities = sack.Entities.new(), pub laps: u64 = 0 }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Race, mut cx: sack.Ctx) }
+
+fn drive(mut laps: u64) { laps += 1 }
+
+impl sack.Game for Race {
+    fn start(mut cx: sack.Ctx) -> Race { Race {} }
+    fn fixed_update(mut w: Race, mut cx: sack.Ctx) { System_for_drive(mut w, mut cx) }
+}
+```
+
+`System_for_drive` exists once `drive` has `@derive(System)`.
+
+### The clock in a hook
+
+<!-- refused: service_wiring -->
+```blood
+namespace guide.mistake
+
+@derive(sack.World)
+pub struct Race { pub ids: sack.Entities = sack.Entities.new(), pub began: u64 = 0 }
+
+impl sack.Game for Race {
+    fn start(mut cx: sack.Ctx) -> Race { Race {} }
+    fn update(mut w: Race, mut cx: sack.Ctx) { w.began = std.sys.Clock.now() }
+}
+```
+
+The hint tells you to add `needs { std.sys.Clock }`. A hook cannot have that, because a game is a function of its seed, its saves and its input. Use `cx.time.now` for the time and `cx.rng` for chance. A few functions of Blood, such as `std.perf.now_ns()`, pass `blood check` all the same. This finds them, and names the function and the line:
+
+```sh
+python3 tools/core/pure.py examples/my_game
+```
+
+### The same store twice in one join
+
+<!-- refused: argument 2 uses the same place argument 1 lends `mut` -->
+```blood
+namespace guide.mistake
+
+@derive(Copy, sack.Component)
+pub struct Speed { pub x: f32 = 0.0 }
+
+fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a, b => a.x -= b.x } }
+```
+
+`sack.each(mut speed)` is enough to change a store by its own values. To compare entities with each other, first copy what you need into a `Vec`.
+
+### Other surprises
+
+| What you see | Why |
+|---|---|
+| `no impl of std.Eq for view ..` | `store.get(e)` was compared, and the component has no `Eq`. Add it to the derives, or write `if s.get(e) is .Some(x) && x.n == 12` |
+| Nothing happens after `new_things.add(..)` | The entity arrives when the hook returns. In a test, call `t.step(1)` or `sack.World.flush(mut t.world)` |
+| A press seems to be ignored in the first step after `t.tap(..)` | `update` runs after `fixed_update` of the same step |
+| A listener hears an event one step late | Every hook hears it in its next run |
+| `the integer literal has no type` | Write `[30u64, 60]` or `let n: u64 = 30` |
+| `sack.try_game` says that a field cannot be saved | Its type writes `sack.Dump` by hand. Add `save`, `load` and `shape`, or call `sack.try_game<G>(snapshots: false)` until it has them |
+
+## Find out what a game does
+
+| Question | Answer |
+|---|---|
+| Which system reads and writes what, and in which order? | `sack.design<G>().table()` |
+| What is in the world now? | `sack.brief(t.world)`, one line for each entity, without default values |
+| Are two runs equal? | `a.dump() == b.dump()` |
+| Which system takes how long? | `sack.system_times<G>({ => std.perf.now_ns() }, frames: 600)`, called from a `main` in a release build |
+| Did I forget to call a system? | `python3 tools/core/systems.py examples/my_game` |
+
+## The checks of a game
+
+```sh
+blood check                                 # everything compiles, also what no test reaches
+blood test examples/my_game                 # the tests, with `sack.try_game` among them
+python3 tools/core/pure.py examples/my_game     # no hook can reach a clock, a thread or an address
+python3 tools/core/systems.py examples/my_game  # a hook calls every system
+```

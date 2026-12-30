@@ -77,6 +77,8 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `tools/sack/` | The command line: makes, runs, tests and packs a game |
+| `tools/core/` | Checks for people who work on the engine's core: that games depend on their input only, that a hook calls every system, that the tests notice a broken engine, and how many cycles a step takes |
+| `docs/guide.md` | How to write a game, in ten short programs. Start here |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
 | `website/` | The public site (after the first playable milestone) |

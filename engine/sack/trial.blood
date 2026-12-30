@@ -1,0 +1,258 @@
+/// The one test that every game has.
+namespace sack
+
+/// How `sack.try_game` tries a game.
+pub struct Trial {
+    /// How many frames it plays.
+    pub frames: u64 = 240
+    /// The seed of the game and of the input.
+    pub seed: u64 = 1
+    /// Whether the game must go on from a snapshot. Say no while a module in it cannot be saved.
+    pub snapshots: bool = true
+}
+
+/// Plays the game with random keys, pointer, sticks and frame times, and says what is wrong, one line
+/// for each problem and the gravest first. A good game has none, so every game has this test:
+///
+/// `test "my game holds together" { assert sack.try_game<MyGame>() == "" }`
+///
+/// A failing `assert` shows the first 200 characters, which are enough for the first line.
+/// `blood test --show-output` prints them all.
+///
+/// It plays the same input twice, and once more from a snapshot in the middle. Now and then the window loses
+/// the focus for a few frames. It reports when
+///
+/// - two runs with the same seed and input differ, with the place in the state
+/// - the run from the snapshot does not go on like the first, or a field cannot be saved
+/// - a component was given to an entity that was not alive, an entity was hung on one that hangs on it,
+///   or `draw` asked for a kill, as `Entities.problems` and `Kills.problems` have it
+/// - a system ran that the design table does not have, because a plain `if` hides it.
+///
+/// It answers with text and not with a list, because a failing `assert` shows nothing of a list.
+///
+/// `tools/core/pure.py` proves the first for every path, and names the line. It needs a test that runs the
+/// game, and this is one.
+pub fn try_game<G: Game + World>(how: Trial = Trial {}) -> str {
+    let out: Vec<str> = []
+    let first: Sim<G> = headless(seed: how.seed)
+    let second: Sim<G> = headless(seed: how.seed)
+    let third: Sim<G> = headless(seed: how.seed + 1)
+    let player = Visitor { rng: Rng.seeded(how.seed ^ 0x5ac5) }
+    let middle = how.frames / 2
+    let restored = false
+    first.cx.run.watching = true
+    for n in 0..how.frames {
+        if n == middle && how.snapshots {
+            let went = try copy_run(first, mut third)
+            if went is .Err(e) { out.push("frame $n: a saved run cannot go on. ${e.text()}") } else { restored = true }
+        }
+        let events = random_input(mut player)
+        let length: u64 = match player.rng.below(6) {
+            0 => TICK_NS / 3
+            1 => TICK_NS * 3
+            _ => TICK_NS
+        }
+        play(mut first, events, length)
+        play(mut second, events, length)
+        // Until the middle it is a game of its own. By then its files have arrived, like those of the first.
+        if restored || (n < middle && how.snapshots) { play(mut third, events, length) }
+        if n % 8 != 7 && n + 1 != how.frames { continue }
+        if out.is_empty() && first.dump() != second.dump() {
+            out.push("frame $n: two runs with the same input differ. ${difference(first.dump(), second.dump())}")
+        }
+        if out.is_empty() && restored && first.dump() != third.dump() {
+            out.push("frame $n: the run from the snapshot of frame $middle differs. ${difference(first.dump(), third.dump())}")
+        }
+    }
+    if out.is_empty() && restored {
+        // The bytes hold more than the dump does: the order in the stores, held keys, waiting events.
+        let a = snapshot(first.world, first.cx) ?? []
+        let b = snapshot(third.world, third.cx) ?? []
+        if a != b { out.push("the run from the snapshot of frame $middle ends with the same dump, and what the dump leaves out differs") }
+    }
+    out.append_move(World.problems(first.world))
+    out.append_move(first.cx.kills.problems())
+    let table = design<G>()
+    for r in first.cx.run.ran {
+        if table.systems.find_index({ s => s.stage == r.0 && s.path == r.1 }) is .Some(_) { continue }
+        out.push("`${r.1}` ran in `${r.0.name()}` behind a plain `if`, so `sack.design` misses it. Write `if cx.run.when(condition) { .. }`.")
+    }
+    // The start says how many there are, because the end may not be shown.
+    if out.len() > 1 { for i in 0..out.len() { out[i] = "${i + 1} of ${out.len()}: ${out[i]}" } }
+    std.text.join(out, "\n")
+}
+
+/// Saves one run and goes on with it in another. Both have the same player, the same disk and the same
+/// window, which are not in a snapshot. The player still holds the same keys, so none is let go.
+priv fn copy_run<G: Game + World>(from: Sim<G>, mut to: Sim<G>) fails { BadSnapshot } {
+    let saved = snapshot(from.world, from.cx)?
+    Kept.look_around(mut to.cx, from.cx)
+    read_back(mut to.world, mut to.cx, saved, true)?
+    // A real run asks for its files again. Here the disk is about to answer the first question.
+    to.cx.files.wants.clear()
+    to.wants = from.wants.clone()
+    to.files = from.files.clone()
+}
+
+priv fn play<G: Game + World>(mut t: Sim<G>, events: Vec<InputEvent>, length: u64) {
+    for e in events { t.send(e) }
+    t.frame(length)
+}
+
+/// Plays the game with random input and says how long each system takes in a frame, the costliest first:
+///
+/// `sack.system_times<MyGame>({ => std.perf.now_ns() }, frames: 600)`
+///
+/// Call it from a `main` or a benchmark, in a release build. The clock comes from there, because a game
+/// that could reach one would no longer be a function of its input.
+///
+/// It looks at 12 frames, spread over the run. It plays each of them again and again from a copy, first
+/// without any system, then with the first one, then with two, and so on. What a system adds is its time,
+/// and that includes what the engine does with the entities that it spawns and kills. A time of a few
+/// microseconds is within the noise.
+pub fn system_times<G: Game + World + std.Clone + std.Storable>(clock: () -> u64, how: Trial = Trial {}) -> str {
+    let t: Sim<G> = headless(seed: how.seed)
+    let player = Visitor { rng: Rng.seeded(how.seed ^ 0x5ac5) }
+    let looks: u64 = std.num.min(12, how.frames)
+    let found: Vec<SystemTime> = []
+    let whole: u64 = 0
+    for n in 0..how.frames {
+        let events = random_input(mut player)
+        if looks > 0 && n % (how.frames / looks) == how.frames / looks - 1 {
+            let calls = frame_calls(t.world, t.cx, events)
+            let before = frame_time(clock, t.world, t.cx, events, 0)
+            whole += before
+            for i in 0..calls.len() {
+                let after = frame_time(clock, t.world, t.cx, events, i + 1)
+                let took = if after > before { after - before } else { 0 }
+                before = std.num.max(before, after)
+                whole += took
+                add_time(mut found, calls[i], took)
+            }
+        }
+        play(mut t, events, TICK_NS)
+    }
+    times_table(move found, whole, std.num.max(looks, 1))
+}
+
+/// One system in the table of `system_times`.
+priv struct SystemTime {
+    priv stage: Stage
+    priv path: str
+    priv calls: u64
+    priv total: u64
+    priv most: u64
+}
+
+priv fn add_time(mut found: Vec<SystemTime>, call: (Stage, str), took: u64) {
+    for i in 0..found.len() {
+        if found[i].stage != call.0 || found[i].path != call.1 { continue }
+        found[i].calls += 1
+        found[i].total += took
+        found[i].most = std.num.max(found[i].most, took)
+        return
+    }
+    found.push(SystemTime { stage: call.0, path: call.1.clone(), calls: 1, total: took, most: took })
+}
+
+/// A copy that has played one frame. A fresh copy has no room to grow, so the first entity it spawned
+/// would pay for moving every store.
+priv fn warm_copy<G: Game + World + std.Clone + std.Storable>(world: G, cx: Ctx, events: Vec<InputEvent>) -> (G, Ctx) {
+    let w = world.clone()
+    let c = cx.clone()
+    let _ = advance(mut w, mut c, FrameIn { events: events.clone(), exact: true })
+    c.run.counting = true
+    (move w, move c)
+}
+
+/// The systems that the timed frame calls, in order.
+priv fn frame_calls<G: Game + World + std.Clone + std.Storable>(world: G, cx: Ctx, events: Vec<InputEvent>) -> Vec<(Stage, str)> {
+    let (w, c) = move warm_copy(world, cx, events)
+    let _ = advance(mut w, mut c, FrameIn { events: events.clone(), exact: true })
+    std.mem.take(mut c.run.called)
+}
+
+/// The least time of three for that frame, with its first `systems` systems only.
+priv fn frame_time<G: Game + World + std.Clone + std.Storable>(clock: () -> u64, world: G, cx: Ctx, events: Vec<InputEvent>, systems: u64) -> u64 {
+    let least = std.u64.MAX
+    for _ in 0..3 {
+        let (w, c) = move warm_copy(world, cx, events)
+        c.run.left = systems
+        let input = FrameIn { events: events.clone(), exact: true }
+        let began = clock()
+        let out = advance(mut w, mut c, input)
+        least = std.num.min(least, clock() - began)
+        // Blood frees a value after its last use. Used here, the copies are not freed while the clock runs.
+        let _ = out.cues.len() + c.time.tick + World.problems(w).len()
+    }
+    least
+}
+
+priv fn times_table(move times: Vec<SystemTime>, whole: u64, looks: u64) -> str {
+    times.sort_by { a, b => b.total.cmp(a.total) }
+    let out = "| System | Hook | Microseconds a frame | Most in one frame | Share |\n|---|---|---|---|---|\n"
+    let known: u64 = 0
+    for t in times {
+        known += t.total
+        out.push("| `${t.path}` | `${t.stage.name()}` | ${tenths(t.total / looks)} | ${tenths(t.most)} | ${t.total * 100 / std.num.max(whole, 1)} % |\n")
+    }
+    out.push("| the engine, and what hooks do themselves | | ${tenths((whole - known) / looks)} | | |\n")
+    out
+}
+
+/// Nanoseconds as microseconds with one digit after the point.
+priv fn tenths(ns: u64) -> str { "${ns / 1000}.${ns % 1000 / 100}" }
+
+const TRIED: [Button; 22] = [
+    .W, .A, .S, .D, .E, .Q, .R, .Space, .Enter, .Escape, .Tab, .Shift, .ArrowUp, .ArrowDown, .ArrowLeft, .ArrowRight,
+    .MouseLeft, .MouseRight, .PadSouth, .PadEast, .PadR2, .PadStart,
+]
+
+/// Somebody who tries every button, and sometimes looks at another window.
+priv struct Visitor {
+    priv rng: Rng
+    /// The frames until they are back.
+    priv away: u64 = 0
+}
+
+/// How long the window is without the focus. Most frames must be played, because a game may stand still in
+/// the meantime.
+const AWAY: u64 = 5
+
+/// What a player might do in one frame.
+priv fn random_input(mut v: Visitor) -> Vec<InputEvent> {
+    if v.away > 0 {
+        v.away -= 1
+        return if v.away == 0 { [.FocusGained] } else { [] }
+    }
+    let out: Vec<InputEvent> = []
+    let rng = v.rng.clone()
+    for _ in 0..rng.below(3) {
+        let b = TRIED[rng.below(TRIED.len())]
+        out.push(match rng.below(8) {
+            0 | 1 | 2 => .Down(b)
+            3 | 4 => .Up(b)
+            5 => .Pointer(math.Vec2.new(rng.range(0.0, 1280.0), rng.range(0.0, 720.0)))
+            6 => .Stick { side: if rng.below(2) == 0 { .Left } else { .Right }, value: math.Vec2.new(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)) }
+            _ => if rng.below(10) == 0 {
+                v.away = AWAY
+                .FocusLost
+            } else { .Scroll(rng.range(-1.0, 1.0)) }
+        })
+        if v.away > 0 { break }
+    }
+    v.rng = rng
+    out
+}
+
+/// The first place where two dumps differ, with a little of what is before and after it.
+priv fn difference(a: str, b: str) -> str {
+    let at: u64 = 0
+    while at < a.len() && at < b.len() && a.byte(at) == b.byte(at) { at += 1 }
+    at = a.floor_char_boundary(at)
+    "After `${piece_of(a, if at > 48 { at - 48 } else { 0 }, at)}` one has `${piece_of(a, at, at + 20)}` and the other `${piece_of(b, at, at + 20)}`."
+}
+
+priv fn piece_of(text: str, from: u64, to: u64) -> str {
+    text[text.floor_char_boundary(from)..text.floor_char_boundary(std.num.min(to, text.len()))].clone()
+}

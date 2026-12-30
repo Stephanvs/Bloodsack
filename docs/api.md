@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 94 types and 226 functions. `engine/platform` runs a
+namespace `sack`. The package has 106 types and 319 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -16,12 +16,17 @@ game in a window on Windows.
 | `spawns` | Kinds of entity and their queues |
 | `events` | Events between systems and modules |
 | `state` | Game states and the gates that run systems by state |
+| `links` | Links between entities, and transforms that follow them |
 | `system` | Systems |
 | `components` | Components and systems the engine brings |
 | `collide` | Shapes and collision queries |
 | `game` | The contract, the context, and the frame |
 | `design` | The design tool |
-| `dump` | State as JSON |
+| `dump` | State as JSON, and what a type adds to a snapshot |
+| `saved` | Private state in a snapshot |
+| `kept` | What a snapshot does with the context |
+| `snapshot` | Snapshots of a run, and the run that goes on from one |
+| `trial` | The one test that every game has |
 | `time` | Time, timers, and chance |
 | `input` | Keyboard, pointer, and gamepad |
 | `actions` | Named actions that the player can rebind |
@@ -37,14 +42,14 @@ game in a window on Windows.
 ## `marks.blood`: The derives that say what a type is
 
 ```blood
-/// Data that an entity carries: `@derive(sack.Component)` on a struct or on an enum without payloads.
+/// Data that an entity carries: `@derive(sack.Component)` on a struct or on an enum.
 /// It writes `sack.Dump` for the type too. A world is refused when a `sack.Store` in it holds
 /// anything else.
 @deriver(sack.derive_component, outputs: ["default", "impl sack.Dump for {T}"], uses: [sack.Dump])
 pub trait Component {}
 
 /// A kind of entity: `@derive(sack.Entity)` on a struct whose fields are the components an entity of
-/// the kind starts with. It writes `sack.Dump` for the type too. A world is refused when a
+/// the kind starts with. A field may also be another kind, for components that several kinds share. It writes `sack.Dump` for the type too. A world is refused when a
 /// `sack.Spawns` in it holds anything else.
 @deriver(sack.derive_entity, outputs: ["default", "impl sack.Dump for {T}"], uses: [sack.Dump])
 pub trait Entity {
@@ -78,11 +83,17 @@ pub trait Part {
 /// Called by derived code, so the compiler refuses a kind with a field that is not a component.
 pub fn one_component<T: Component>(_x: T) -> u64
 
+/// Called by derived code: how many components a kind inside a kind brings.
+pub fn one_kind<K: Entity>(x: K) -> u64
+
 /// Called by derived code, so the compiler refuses a store of something that is not a component.
 pub fn Store.holds_components<T: Component>(_s: Store<T>)
 
 /// Called by derived code, so the compiler refuses a queue of something that is not a kind of entity.
 pub fn Spawns.holds_entities<K: Entity>(_q: Spawns<K>)
+
+/// Called by derived code, so the compiler refuses a part with a state that is not `Copy`.
+pub fn State.can_be_copied<S: std.Copy>(_s: State<S>)
 
 /// Called by derived code, so the compiler refuses a part with a resource that has no `sack.Dump`.
 pub fn holds_resource<T: Dump>(_x: T)
@@ -103,7 +114,7 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 /// A game never implements this by hand. It writes `@derive(sack.World)` on a struct that has
 /// one `sack.Entities` field, one `sack.Store<C>` field per component type, one `sack.Spawns<K>`
 /// field per kind of entity that systems spawn, one `sack.Events<T>` field per type of event, a
-/// `sack.State<S>` field if it has game states, one `sack.Part` per module it uses, and any other
+/// `sack.State<S>` field if it has game states, a `sack.Links` field if entities hang on each other, one `sack.Part` per module it uses, and any other
 /// field as a resource, which is a single value every system can be handed.
 ///
 /// `C` derives `sack.Component`, `K` derives `sack.Entity`, and `T`, `S` and a resource derive
@@ -127,8 +138,20 @@ pub trait World {
     fn dump_entity(w: Self, e: Id, mut out: str)
     /// Writes the resources as JSON members.
     fn dump_resources(w: Self, mut out: str)
+    /// `dump_entity` without what has its default value: see `sack.brief`.
+    fn brief_entity(w: Self, e: Id, mut out: str) { World.dump_entity(w, e, mut out) }
     /// Lists the component types, the kinds, the events and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
+    /// What the world refused so far: see `Entities.problems`.
+    fn problems(w: Self) -> Vec<str> { [] }
+    /// A copy of the whole world, for `sack.restore`.
+    fn duplicate(w: Self) -> Self fails { BadSnapshot } { fail unsaved() }
+    /// Writes the whole world into a snapshot: see `sack.snapshot`.
+    fn save(w: Self, mut out: Saver) fails { BadSnapshot } { fail unsaved() }
+    /// Reads what `save` wrote over this world.
+    fn load(mut w: Self, mut from: Loader) fails { BadSnapshot } { fail unsaved() }
+    /// Describes every field and the types in it.
+    fn shape(w: Self, mut out: Shapes) {}
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -204,6 +227,14 @@ pub fn components_of<W: World>(w: W, e: Id) -> Vec<str>
 /// The entities and resources as JSON: `{"entities":[{"id":"0v1","Enemy":{}}],"resources":{}}`.
 /// An entity that still waits in a `sack.Spawns` queue is not in it.
 pub fn dump_world<W: World>(w: W) -> str
+
+/// The entities as text to read, one line for each: its id, and its components with the fields that do not
+/// have their default value.
+///
+/// `3v1 Transform2 {"pos":[4.0,0.0]} Health {} Shot {"left":2}`
+///
+/// It is for a person or an agent who looks for something. To compare two runs, use the whole dump.
+pub fn brief<W: World>(w: W) -> str
 pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 ```
 
@@ -211,6 +242,11 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 
 ```blood
 /// Names one entity. It goes stale when the entity dies, and never names a later one.
+///
+/// An id belongs to the world that made it and to every copy of that world: a clone, a restored
+/// snapshot, or a second run with the same seed and input. Those agree on what each id names. A
+/// program that has two different worlds at once numbers them, with `Entities.numbered`, and then
+/// neither world accepts an id of the other.
 @derive(Copy, Eq, Show)
 pub struct Id {
     // private state
@@ -219,7 +255,10 @@ pub struct Id {
 /// Its place in `Entities.at`, for tools that pick an entity by number.
 pub fn Id.index(e: Id) -> u64
 
-/// How a dump names it: index, `v`, generation.
+/// The number of the world that made it, 0 unless the world has one.
+pub fn Id.world(e: Id) -> u64
+
+/// How a dump names it: index, `v`, generation. `3v2w1` is of the world with the number 1.
 pub fn Id.label(e: Id) -> str
 
 /// Hands out entity ids and knows which are alive. A world has exactly one.
@@ -229,8 +268,18 @@ pub struct Entities {
 
 pub fn Entities.new() -> Entities
 
+/// The entities of a world that lives beside another one, such as a preview beside the level. Give each
+/// world its own number, 1 to 255. An id of a world with another number is never alive here, and no
+/// store of this world has it.
+///
+/// `pub ids: sack.Entities = sack.Entities.numbered(1)`
+pub fn Entities.numbered(world: u8) -> Entities
+
 /// A new entity with no components. Give it some with `Store.add`.
 pub fn Entities.spawn(mut es: Entities) -> Id
+
+/// Whether `e` is alive. No for an entity that died, for one whose slot has a newer entity, and for an
+/// id of a world with another number.
 pub fn Entities.alive(es: Entities, e: Id) -> bool
 
 /// How many are alive.
@@ -255,6 +304,13 @@ pub struct Kills {
 /// Asks to kill `e`. Asking twice, or for an entity that is already dead, does nothing more.
 pub fn Kills.add(mut k: Kills, e: Id)
 
+/// The requests that came from `draw`, one line each. A picture must not change the game, so they do
+/// nothing. `sack.try_game` looks at them.
+pub fn Kills.problems(k: Kills) -> Vec<str>
+
+/// Forgets the lines of `problems`.
+pub fn Kills.clear_problems(mut k: Kills)
+
 /// How many requests are waiting.
 pub fn Kills.len(k: Kills) -> u64
 
@@ -263,6 +319,14 @@ pub fn Entities.all(es: Entities) -> Vec<Id>
 
 /// The living entity with this index, for tools that pick one by number.
 pub fn Entities.at(es: Entities, index: u64) -> Option<Id>
+
+/// What the world refused so far, one line each, oldest first and at most 32: each component that was
+/// given to an entity that was not alive. It is empty in a game without mistakes, so a test can say
+/// `assert t.world.ids.problems() == []`, and a failing one prints them. `sack.try_game` looks at them too.
+pub fn Entities.problems(es: Entities) -> Vec<str>
+
+/// Forgets the lines of `problems`.
+pub fn Entities.clear_problems(mut es: Entities)
 
 /// Called by derived code once every store has dropped the dead: their ids can be used again.
 pub fn Entities.retire(mut es: Entities)
@@ -273,6 +337,9 @@ pub fn Entities.retire(mut es: Entities)
 ```blood
 /// Every component of one type, packed in one `Vec`, with the entity that owns each.
 /// A world has one store per component type.
+///
+/// Stores that are filled together keep their entities in the same order, and a join over them then
+/// looks nothing up.
 pub struct Store<T> {
     // private state
 }
@@ -282,15 +349,27 @@ pub fn Store.len<T>(s: Store<T>) -> u64
 pub fn Store.is_empty<T>(s: Store<T>) -> bool
 pub fn Store.has<T>(s: Store<T>, e: Id) -> bool
 
-/// Gives `e` this component, or replaces the one it has. Does nothing when a newer entity has taken the
-/// place of `e` and has this component.
+/// Gives `e` this component, or replaces the one it has.
+///
+/// An entity that is not alive cannot keep a component. When a newer entity has the place of `e`,
+/// nothing changes. Otherwise the component goes when the running hook returns, and
+/// `Entities.problems` says so.
 pub fn Store.add<T>(mut s: Store<T>, e: Id, move x: T)
+
+/// Called by derived code: gives an entity that has just been made a component of its kind.
+pub fn Store.land<T>(mut s: Store<T>, e: Id, move x: T)
 
 /// Takes this component away from `e`. Does nothing when it has none.
 pub fn Store.remove<T>(mut s: Store<T>, e: Id)
 
 /// `remove`, handing the component over.
 pub fn Store.take<T>(mut s: Store<T>, e: Id) -> Option<T>
+
+/// The component of `e`, to look at. It is a view into the store, so match it instead of comparing it:
+///
+/// `if health.get(e) is .Some(h) && h.left == 0 { .. }`
+///
+/// To keep the value, copy what you need out of it: `let left = h.left`. To change it, use `edit`.
 pub fn Store.get<T>(s: Store<T>, e: Id) -> Option<view T>
 
 /// Changes one entity's component in place. Does nothing when it has none.
@@ -308,8 +387,12 @@ pub fn Store.first<T>(s: Store<T>) -> Option<Id>
 /// The component of the first entity that has one. For a component that marks one thing.
 pub fn Store.one<T>(s: Store<T>) -> Option<view T>
 
-/// Called by derived code: drops the components of entities that were killed.
+/// Drops the components of entities that were killed.
 pub fn Store.purge<T>(mut s: Store<T>, es: Entities)
+
+/// Called by derived code when a hook has returned: drops the components of entities that were killed,
+/// and those that `add` gave to an entity that is not alive. `name` is what the world calls `T`.
+pub fn Store.settle<T>(mut s: Store<T>, mut es: Entities, name: str)
 
 /// Called by derived code: the component type's doc comment.
 pub fn Store.about<T: Dump>(_s: Store<T>) -> str
@@ -319,6 +402,9 @@ pub fn Store.name_if<T>(s: Store<T>, e: Id, name: str, mut out: Vec<str>)
 
 /// Called by derived code: writes `,"name":value` when `e` has this component.
 pub fn Store.dump_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str)
+
+/// Called by derived code: `dump_if` without what has its default value.
+pub fn Store.brief_if<T: Dump>(s: Store<T>, e: Id, name: str, mut out: str)
 
 /// Every entity that has an `A`, which the closure may change.
 pub fn each<A: Storable>(mut a: Store<A>, f: (Id, mut A) -> ())
@@ -359,6 +445,11 @@ pub fn read3<A: Storable, B: Storable, C: Storable>(a: Store<A>, b: Store<B>, c:
 ///
 /// `new_enemies.add(EnemyKind { transform: sack.Transform2.at(pos) })`
 ///
+/// Kinds that share components can share them as a kind: a field of a kind may be another kind, and its
+/// components belong to the entity as if they were written out.
+///
+/// `pub struct TuskerKind { pub base: FoeKind, pub teeth: Teeth = Teeth {} }`
+///
 /// `World.flush` creates the entities, in the order they were queued.
 pub struct Spawns<K> {
     // private state
@@ -378,6 +469,13 @@ pub fn Spawns.spawn<K>(mut q: Spawns<K>, mut ids: Entities, move kind: K) -> Id
 
 /// Called by derived code: empties the queue and gives every entity in it an id.
 pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Id, K)>
+
+/// Called by derived code: turns the queue around, so that `next` hands over the oldest first and the
+/// queue keeps its memory. Says how many wait.
+pub fn Spawns.ready<K>(mut q: Spawns<K>) -> u64
+
+/// Called by derived code, as often as `ready` said: takes one out and gives it its id.
+pub fn Spawns.next<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> (Id, K)
 
 /// Called by derived code: the kind's doc comment.
 pub fn Spawns.about<K: Dump>(_q: Spawns<K>) -> str
@@ -471,19 +569,95 @@ pub fn State.begin<S: std.Copy>(mut s: State<S>, stage: Stage)
 /// the reason that `Events.dump_waiting` gives.
 pub fn State.dump_now<S: Dump>(s: State<S>, key: str, mut out: str)
 
-/// True in the first run of the hook that is in the state `x`. Always true while the design tool is
-/// listing, as `when` is.
+/// True in the first run of the hook that is in the state `x`. While the design tool is listing, it
+/// answers as `when` does.
 ///
 /// Each hook compares with its own last run, so each hook that asks enters once. A state that begins
 /// and ends between two runs of a hook is one that the hook never enters.
-pub fn Schedule.on_enter<S: std.Copy + Eq>(s: Schedule, state: State<S>, x: S) -> bool
+pub fn Schedule.on_enter<S: std.Copy + Eq>(mut s: Schedule, state: State<S>, x: S) -> bool
 
-/// True in every run of the hook that is in the state `x`. Always true while the design tool is listing.
-pub fn Schedule.while_in<S: std.Copy + Eq>(s: Schedule, state: State<S>, x: S) -> bool
+/// True in every run of the hook that is in the state `x`. While the design tool is listing, it answers
+/// as `when` does.
+pub fn Schedule.while_in<S: std.Copy + Eq>(mut s: Schedule, state: State<S>, x: S) -> bool
 
-/// True in the first run of the hook after the state `x` has ended. Always true while the design tool
-/// is listing.
-pub fn Schedule.on_exit<S: std.Copy + Eq>(s: Schedule, state: State<S>, x: S) -> bool
+/// True in the first run of the hook after the state `x` has ended. While the design tool is listing, it
+/// answers as `when` does.
+pub fn Schedule.on_exit<S: std.Copy + Eq>(mut s: Schedule, state: State<S>, x: S) -> bool
+```
+
+## `links.blood`: Links between entities, and transforms that follow them
+
+```blood
+/// Who hangs on whom. The world, or one of its parts, holds one:
+///
+/// `pub links: sack.Links = sack.Links.new()`
+///
+/// A system takes it by `mut` and calls `links.attach(sword, hand)`. From then on
+///
+/// - the child dies when its parent dies, in the same flush, and so do its own children
+/// - `sack.carry2` or `sack.carry3` places the child where its `Offset2` or `Offset3` says, seen from
+/// its parent.
+///
+/// An entity has at most one parent. To let a child outlive its parent, call `detach` first.
+pub struct Links {
+    // private state
+}
+
+pub fn Links.new() -> Links
+
+/// How many entities have a parent.
+pub fn Links.len(l: Links) -> u64
+
+/// What `e` hangs on.
+pub fn Links.parent(l: Links, e: Id) -> Option<Id>
+
+/// What hangs on `e` directly, in the order it was attached. It looks at every link.
+pub fn Links.children(l: Links, e: Id) -> Vec<Id>
+
+/// Whether `e` hangs on `above`, directly or through others.
+pub fn Links.is_under(l: Links, e: Id, above: Id) -> bool
+
+/// Hangs `child` on `parent`, and takes it off the parent it had. Its own children come along.
+///
+/// It says no, and changes nothing, when `child` is `parent` or `parent` hangs on `child`: that would be
+/// a circle. `Entities.problems` then says so too. A child or a parent that is dead, or is of another
+/// world, is noticed at the flush: the link goes, and whichever of the two is alive lives on.
+pub fn Links.attach(mut l: Links, child: Id, parent: Id) -> bool
+
+/// Takes `child` off its parent. It stays where it is, and its own children stay on it.
+pub fn Links.detach(mut l: Links, child: Id)
+
+/// Called by derived code before the stores drop the dead: kills what hangs on them.
+pub fn Links.settle(mut l: Links, mut ids: Entities)
+
+/// Where a 2D thing is on its parent, and how it is turned against it. `sack.carry2` reads it.
+@derive(Copy, Component)
+pub struct Offset2 {
+    pub pos: math.Vec2 = math.Vec2.ZERO
+    pub rotation: f32 = 0.0
+}
+
+/// Where a 3D thing is on its parent, how it is turned against it, and how big it is beside it.
+/// `sack.carry3` reads it.
+@derive(Copy, Component)
+pub struct Offset3 {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub scale: f32 = 1.0
+}
+
+/// `v`, turned by `radians` anticlockwise.
+pub fn turned(v: math.Vec2, radians: f32) -> math.Vec2
+
+/// Puts every child that has an `Offset2` where its parent carries it. Call it after the systems that
+/// move the parents. A child of a child follows in the same call.
+///
+/// A child with a `Velocity2` gets that of its parent, because the picture is drawn a little behind the
+/// last step along the velocity, and the two would shake against each other.
+pub fn carry2(mut transform: Store<Transform2>, mut velocity: Store<Velocity2>, offset: Store<Offset2>, links: Links)
+
+/// `sack.carry2` in 3D, for children with an `Offset3`.
+pub fn carry3(mut transform: Store<Transform3>, offset: Store<Offset3>, links: Links)
 ```
 
 ## `system.blood`: Systems
@@ -521,12 +695,18 @@ pub struct Schedule {
     // private state
 }
 
+/// Called by derived code: whether the system `name` runs now. Not while listing.
+pub fn Schedule.goes(mut s: Schedule, name: str) -> bool
+
 /// Called by derived code: true while the design tool is listing systems.
 pub fn Schedule.listing(s: Schedule) -> bool
 
-/// True when `cond` is. Always true while the design tool is listing, so the systems behind the
-/// gate stay in the design table.
-pub fn Schedule.when(s: Schedule, cond: bool) -> bool
+/// Called by derived code: true when a system is to be noted, while listing or while a test watches.
+pub fn Schedule.notes(s: Schedule) -> bool
+
+/// True when `cond` is. While the design tool is listing, a gate says yes and, in another run of the
+/// hook, no. So the systems behind it stay in the design table, and so do those behind an `else`.
+pub fn Schedule.when(mut s: Schedule, cond: bool) -> bool
 
 /// Called by derived code: records one system. `name` is the function with its namespace. `reads`,
 /// `writes` and `spawns` are comma-separated types with their namespaces.
@@ -638,6 +818,7 @@ pub const BALL: Model = Model { path: "sack/ball" }
 pub const GROUND: Model = Model { path: "sack/ground" }
 
 /// The joints that bend a model: three rows for each. A game copies them from what animates it.
+@derive(Saved)
 pub struct Joints { pub rows: Vec<math.Vec4> = [] }
 
 /// The model a 3D thing is drawn with.
@@ -717,10 +898,32 @@ pub struct Touch {
 /// Every touching pair of an entity with an `A` and an entity with a `B`, ordered by `a`'s place
 /// in its store, then `b`'s. Only living entities with a transform and a collider count.
 /// Near-linear in the store sizes.
+///
+/// It makes its working memory anew each time. A system that asks in every step can keep it in the
+/// world: see `sack.TouchFinder`.
 pub fn touching<A, B>(ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, a: Store<A>, b: Store<B>) -> Vec<Touch>
 
 /// The first living entity with a `B` that touches `e`.
 pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, e: Id, b: Store<B>) -> Option<Id>
+
+/// `sack.touching` with its working memory kept, so that a system that asks in every step allocates
+/// nothing once the game is warm. The world or a part holds it as a resource:
+///
+/// `pub finder: sack.TouchFinder = sack.TouchFinder.new()`
+///
+/// and a system takes it by `mut`:
+///
+/// `for t in finder.touching(ids, transform, collider, shot, enemy) { kills.add(t.b) }`
+///
+/// Nothing in it is state, so a dump and a snapshot leave out what it holds.
+pub struct TouchFinder {
+    // private state
+}
+
+pub fn TouchFinder.new() -> TouchFinder
+
+/// What `sack.touching` answers. The pairs are there until the next question.
+pub fn TouchFinder.touching<A, B>(mut f: TouchFinder, ids: Entities, transform: Store<Transform2>, collider: Store<Collider2>, a: Store<A>, b: Store<B>) -> [Touch]
 ```
 
 ## `game.blood`: The contract, the context, and the frame
@@ -731,8 +934,12 @@ pub fn first_touching<B>(ids: Entities, transform: Store<Transform2>, collider: 
 /// A hook is a list of systems, top to bottom in the order they run. The game's own are called as
 /// `System_for_chase(mut w, mut cx)`, which `sack.derive_wired` explains. The engine's are called with
 /// their arguments: `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`.
-/// Trait hooks cannot declare `needs`, so a system that reads the clock, a file or the network does
-/// not compile. Every run is therefore a function of its seed, its saves and its input.
+///
+/// A run is a function of its seed, its saves and its input: the same build gives the same state, byte
+/// for byte, on the same kind of processor. Two checks hold that up. A hook cannot declare `needs`, so a
+/// system that asks for the clock, a file, the network, chance or a task does not compile. A few
+/// functions of Blood read a clock or a counter without asking, such as `std.perf.now_ns`.
+/// `tools/core/pure.py` finds a hook that can reach one, and names the line.
 pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
@@ -746,8 +953,8 @@ pub trait Game {
     /// Once a frame, after the engine has moved the camera.
     fn late_update(mut w: Self, mut cx: Ctx) {}
 
-    /// Fills `cx.scene`. It gets the world read-only, so drawing cannot change the game. A system here
-    /// that adds to `cx.kills` stops the run.
+    /// Fills `cx.scene`. It gets the world read-only, so drawing cannot change the game. What a system
+    /// here adds to `cx.kills` does nothing, and `sack.try_game` names it.
     fn draw(w: Self, mut cx: Ctx) {}
 }
 
@@ -768,10 +975,23 @@ pub struct Ctx {
     pub kills: Kills = Kills {}
     /// The picture of this frame. Systems in `draw` fill it.
     pub scene: Scene = Scene {}
+    /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
+    pub spare: Spare = Spare {}
     /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
     /// behind a condition with `if cx.run.when(..)`.
     pub run: Schedule = Schedule {}
 }
+
+/// Memory of a picture that is no longer shown. It has a type of its own, so that a system's `Scene` can
+/// only be `cx.scene`.
+pub struct Spare {
+    // private state
+}
+
+/// Hands back a picture that is no longer shown, and leaves it empty. The next frame draws into its
+/// memory, so a warm frame allocates nothing. Whoever calls `advance` may do this before the call.
+/// Nothing in a game depends on it.
+pub fn Ctx.recycle(mut cx: Ctx, mut old: Scene)
 
 /// What the outside world did since the last frame.
 pub struct FrameIn {
@@ -839,15 +1059,22 @@ pub struct Design {
     pub events: Vec<ComponentInfo>
     pub resources: Vec<ComponentInfo>
     pub systems: Vec<SystemInfo>
+    /// The hooks with so many gates inside each other that not every way through them was followed. A
+    /// table with such a hook may lack systems, and says so.
+    pub cut_short: Vec<Stage> = []
 }
 
 /// Reads the design from the code: `sack.design<Swarm>()`.
 ///
-/// The components, kinds, events and resources come from the world's derive. The systems come from calling each
-/// hook once on a fresh world with the schedule set to listing, so every call to a system's
+/// The components, kinds, events and resources come from the world's derive. The systems come from calling
+/// each hook on a fresh world with the schedule set to listing, so every call to a system's
 /// twin records the system and runs nothing. Nothing in the result is written by hand, so it cannot
-/// drift from the code. A system a hook does not reach on a fresh world is not listed, so a hook
-/// puts systems behind a condition with `cx.run.when(..)` instead of a plain `if`.
+/// drift from the code.
+///
+/// A hook is called again for each gate, with that gate shut, so an `else` after `on_enter`, `while_in`,
+/// `on_exit` or `when` is listed too. A plain `if` on something in the world is not a gate, and what it
+/// hides on a fresh world is not listed: write `cx.run.when(..)`. `sack.try_game` names a system that ran
+/// and is not in the design, and `tools/core/systems.py` names a system that no hook calls.
 pub fn design<G: Game + World>() -> Design
 
 /// What the named system takes by read borrow. Empty when no hook calls it.
@@ -904,7 +1131,7 @@ pub fn inspect<W: World>(w: W, e: Id, d: Design) -> EntityView
 pub fn EntityView.text<W: World>(v: EntityView, w: W, d: Design) -> str
 ```
 
-## `dump.blood`: State as JSON
+## `dump.blood`: State as JSON, and what a type adds to a snapshot
 
 ```blood
 /// Writes a value as JSON. A resource derives it: `@derive(sack.Dump)`. `sack.Component` and
@@ -916,8 +1143,29 @@ pub fn EntityView.text<W: World>(v: EntityView, w: W, d: Design) -> str
 pub trait Dump {
     fn dump(x: Self, mut out: str)
 
+    /// `dump` without the fields that have their default value: see `sack.brief`. Derived with `dump`.
+    fn brief(x: Self, mut out: str) { Dump.dump(x, mut out) }
+
     /// The type's doc comment, for the design table. Derived with `dump`.
     fn about(probe: Option<Self>) -> str { "" }
+
+    /// Writes the value into a snapshot, exactly. Derived with `dump`. An impl that is written by hand
+    /// needs `save`, `load` and `shape` beside `dump`. Without them `sack.snapshot` refuses the world, and
+    /// names the field. `sack.Saved` shows how to write each in one line.
+    fn save(x: Self, mut out: Saver) fails { BadSnapshot } { fail unsaved() }
+
+    /// Reads what `save` wrote.
+    fn load(mut from: Loader) -> Self fails { BadSnapshot } { fail unsaved() }
+
+    /// For a type that holds assets, such as a mixer with its clips. It keeps those of `x`, reads what `save`
+    /// wrote about the rest over it, and says `true`. It fails when an asset of the snapshot is not there.
+    /// For every other type it reads nothing and says `false`, and then `load` does it all. A derive asks
+    /// every field, so a mixer may be anywhere in a struct that is a resource.
+    fn load_over(mut x: Self, mut from: Loader) -> bool fails { BadSnapshot } { false }
+
+    /// Describes the type, so that a snapshot of another build is refused with the name of what changed. The
+    /// `?` of an impl that leaves it out makes `sack.snapshot` refuse the world.
+    fn shape(probe: Option<Self>, mut out: Shapes) { out.put("?") }
 }
 
 /// A type's doc comment: `sack.about_of(w.score)`.
@@ -932,8 +1180,274 @@ pub fn dump_raw(mut out: str, text: str)
 /// Called by derived code: writes `"key":value`.
 pub fn dump_member<T: Dump>(mut out: str, key: str, x: T)
 
-/// A struct becomes an object of its fields. An enum without payloads becomes its variant's name.
+/// A struct becomes an object of its fields. An enum becomes the name of its variant: `"Point"`. With fields it
+/// is an object with that name: `{"Spot":{"cone":0.5}}`, or `{"Wait":[2.0]}` for fields without names.
 pub fn derive_dump(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+
+/// Called by derived code: a copy, for a value with all its defaults.
+pub fn copy_of<T: std.Clone>(x: T) -> T
+
+/// Called by derived code: writes `"name":value` for a field without a default.
+pub fn brief_member<T: Dump>(mut out: str, name: str, x: T)
+
+/// Called by derived code: the same for a field with a default, and only when it differs from that.
+pub fn brief_other<T: Dump>(mut out: str, name: str, x: T, usual: T)
+
+/// Called by derived code: `save` for one field.
+pub fn save_member<T: Dump>(mut out: Saver, name: str, x: T) fails { BadSnapshot }
+
+/// Called by derived code: `load` for one field.
+pub fn load_member<T: Dump>(mut from: Loader, name: str) -> T fails { BadSnapshot }
+
+/// Called by derived code: `load_over` for one resource.
+pub fn load_member_over<T: Dump>(mut x: T, name: str, mut from: Loader) fails { BadSnapshot }
+
+/// Called by derived code: `load` for an enum whose number no variant has.
+pub fn no_variant<T>(number: u64, name: str) -> T fails { BadSnapshot }
+```
+
+## `saved.blood`: Private state in a snapshot
+
+```blood
+/// What a `@sack.Saved(..)` in front of a field may say.
+pub struct SavedAttrs {
+    /// Leaves the field out, and gives it its default value when it is read. The text says why.
+    pub skip: str = ""
+}
+
+/// Writes a value into a snapshot and reads it back, exactly. `@derive(sack.Saved)` does it for a struct
+/// or an enum, with private fields and with payloads. A field that is added later is saved too, without
+/// anybody having to remember it.
+///
+/// A resource whose dump is written by hand uses it like this:
+///
+/// ```blood
+/// @derive(sack.Saved)
+/// pub struct Tank { priv level: f32, priv waves: Vec<Wave> }
+///
+/// impl sack.Dump for Tank {
+/// fn dump(x: Tank, mut out: str) { .. }
+/// fn save(x: Tank, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(x, mut out)? }
+/// fn load(mut from: sack.Loader) -> Tank fails { sack.BadSnapshot } { sack.Saved.load(mut from)? }
+/// fn shape(probe: Option<Tank>, mut out: sack.Shapes) { sack.Saved.shape<Tank>(.None, mut out) }
+/// }
+/// ```
+///
+/// Every field has `sack.Saved` or `sack.Dump`. Working memory that lasts for one step only is left out
+/// with `@sack.Saved(skip: "why")`, and needs a default value.
+@deriver(sack.derive_saved, attrs: sack.SavedAttrs)
+pub trait Saved {
+    fn save(x: Self, mut out: Saver) fails { BadSnapshot }
+    fn load(mut from: Loader) -> Self fails { BadSnapshot }
+    fn shape(probe: Option<Self>, mut out: Shapes)
+}
+
+/// Called by derived code: `save` for one field that is `sack.Saved`.
+pub fn save_part<T: Saved>(mut out: Saver, name: str, x: T) fails { BadSnapshot }
+
+/// Called by derived code: `load` for one field that is `sack.Saved`.
+pub fn load_part<T: Saved>(mut from: Loader, name: str) -> T fails { BadSnapshot }
+
+/// Called by derived code: the items of an array.
+pub fn save_items<T: Saved>(mut out: Saver, name: str, xs: [T]) fails { BadSnapshot }
+
+/// Called by derived code: the items of an array after the first, which fills all of it before.
+pub fn load_items<T: Saved>(mut from: Loader, name: str, mut xs: [T]) fails { BadSnapshot }
+
+/// Called by derived code: describes one field that is `sack.Saved`.
+pub fn Shapes.part<T: Saved>(mut s: Shapes, name: str, many: u64)
+pub fn derive_saved(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+```
+
+## `kept.blood`: What a snapshot does with the context
+
+```blood
+pub fn derive_kept(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+```
+
+## `snapshot.blood`: Snapshots of a run, and the run that goes on from one
+
+```blood
+/// Why a snapshot could not be made or read.
+pub struct BadSnapshot {
+    /// The field it is about, as a path in the world: `harm.health of 3v1.left`. Empty when it is about
+    /// the snapshot as a whole.
+    pub at: str
+    pub why: str
+}
+
+/// The whole message: `harm.health of 3v1.left: it ends early`.
+pub fn BadSnapshot.text(e: BadSnapshot) -> str
+
+/// The same reason, seen from one level further out: `name` goes before the path. For a `load` that is
+/// written by hand.
+pub fn BadSnapshot.within(e: BadSnapshot, name: str) -> BadSnapshot
+
+/// Everything the game goes on from: the world with its queues, events and states, and of the context what
+/// belongs to the game, such as the time and the random numbers. What belongs to the world around the
+/// game, such as held keys, the player's settings and the save data, is not in it. The table in `kept.blood` says it for each field.
+///
+/// `let saved = sack.snapshot(t.world, t.cx)?`
+///
+/// Take it between two frames. A run that is restored from it ends exactly as the run that went on, when
+/// the player does the same:
+///
+/// `sack.restore(mut t.world, mut t.cx, saved)?`
+///
+/// A system cannot do this in the middle of a hook. It asks with `save.keep_run("slot")` and
+/// `save.resume_run("slot")`.
+///
+/// It fails when a type in the world writes `sack.Dump` by hand without `save`, `load` and `shape`, and
+/// names the field. `sack.try_game` finds that in a test, before a player does.
+pub fn snapshot<G: World>(world: G, cx: Ctx) -> Vec<u8> fails { BadSnapshot }
+
+/// Puts the run back to where `saved` was taken. When it fails, `world` and `cx` stay as they are.
+///
+/// A button that was down then and is up now is let go: the game sees `released` once.
+///
+/// The snapshot must be of the same game in the same shape. When a component has gained, lost or changed
+/// a field since, the message says which. Assets that the game loaded, such as the clips of a mixer, are
+/// not in the snapshot: they stay, and the message says when one is missing.
+pub fn restore<G: World>(mut world: G, mut cx: Ctx, saved: [u8]) fails { BadSnapshot }
+
+/// Bytes on their way into a snapshot.
+pub struct Saver {
+    // private state
+}
+
+/// A whole number, in as few bytes as it needs.
+pub fn Saver.u64(mut out: Saver, x: u64)
+
+/// The lowest `count` bytes of `x`.
+pub fn Saver.fixed(mut out: Saver, x: u64, count: u64)
+pub fn Saver.text(mut out: Saver, x: str)
+
+/// Bytes of a form that somebody else defines, with their number in front.
+pub fn Saver.bytes(mut out: Saver, xs: [u8])
+pub fn Saver.id(mut out: Saver, e: Id)
+
+/// Bytes on their way out of a snapshot. Every read says so when the bytes end too early.
+pub struct Loader {
+    // private state
+}
+
+/// Whether the player of the snapshot goes on at once, with everything as they set it. `sack.try_game` does that,
+/// to compare a run with one from its middle. A game says no: the player may have changed the settings since.
+///
+/// It is for a `load_over` of a type that holds a choice of the player, such as the language of a menu. The type
+/// saves the choice, and takes it from the snapshot only when this says yes.
+pub fn Loader.same_player(from: Loader) -> bool
+pub fn Loader.u64(mut from: Loader) -> u64 fails { BadSnapshot }
+pub fn Loader.u32(mut from: Loader) -> u32 fails { BadSnapshot }
+
+/// A whole number that is at most `most`.
+pub fn Loader.small(mut from: Loader, most: u64) -> u64 fails { BadSnapshot }
+
+/// `Saver.bytes`, read back.
+pub fn Loader.bytes(mut from: Loader) -> Vec<u8> fails { BadSnapshot }
+pub fn Loader.fixed(mut from: Loader, count: u64) -> u64 fails { BadSnapshot }
+
+/// How many things follow. Bad bytes cannot ask for all memory: more than 16,777,216 things are refused
+/// when there are fewer bytes than things.
+pub fn Loader.count(mut from: Loader) -> u64 fails { BadSnapshot }
+pub fn Loader.text(mut from: Loader) -> str fails { BadSnapshot }
+pub fn Loader.id(mut from: Loader) -> Id fails { BadSnapshot }
+
+/// What the types in a world look like, one line for each: `harm.Health = left: u64`.
+pub struct Shapes {
+    // private state
+}
+
+/// Adds text to the type being described.
+pub fn Shapes.put(mut s: Shapes, text: str)
+
+/// Names the type `path`. When it is new, what follows describes it, up to `leave`.
+pub fn Shapes.enter(mut s: Shapes, path: str) -> bool
+
+/// Called by derived code for a type with arguments, whose name has them: `Bar<u32>`. Between this and
+/// `enter_named` comes the shape of each argument, with `Shapes.put(", ")` between two.
+pub fn Shapes.name(mut s: Shapes, path: str)
+
+/// `enter` for the name that began with `Shapes.name`.
+pub fn Shapes.enter_named(mut s: Shapes) -> bool
+pub fn Shapes.leave(mut s: Shapes)
+
+/// Called by derived code: describes one field.
+pub fn Shapes.field<T: Dump>(mut s: Shapes, name: str)
+
+/// Called by derived code: the shape of a type argument, as part of a name.
+pub fn Shapes.argument<T: Dump>(mut s: Shapes)
+
+/// Called by derived code: the same for a type that is `sack.Saved`.
+pub fn Shapes.saved_argument<T: Saved>(mut s: Shapes)
+
+/// Called by derived code: describes one field of the world, which `what` holds.
+pub fn Shapes.slot<T: Dump>(mut s: Shapes, field: str, what: str, _probe: Option<T>)
+pub fn Entities.save(es: Entities, mut out: Saver)
+pub fn Entities.load(mut from: Loader) -> Entities fails { BadSnapshot }
+pub fn Store.save<T: Dump>(s: Store<T>, field: str, mut out: Saver) fails { BadSnapshot }
+pub fn Store.load<T: Dump>(mut s: Store<T>, ids: Entities, field: str, mut from: Loader) fails { BadSnapshot }
+pub fn Spawns.save<K: Dump>(q: Spawns<K>, field: str, mut out: Saver) fails { BadSnapshot }
+pub fn Spawns.load<K: Dump>(mut q: Spawns<K>, field: str, mut from: Loader) fails { BadSnapshot }
+pub fn Events.save<T: Dump>(q: Events<T>, field: str, mut out: Saver) fails { BadSnapshot }
+pub fn Events.load<T: Dump>(mut q: Events<T>, field: str, mut from: Loader) fails { BadSnapshot }
+pub fn State.save<S: Dump>(s: State<S>, field: str, mut out: Saver) fails { BadSnapshot }
+pub fn State.load<S: Dump + std.Copy>(mut s: State<S>, field: str, mut from: Loader) fails { BadSnapshot }
+pub fn Store.probe<T>(_s: Store<T>) -> Option<T>
+pub fn Spawns.probe<K>(_q: Spawns<K>) -> Option<K>
+pub fn Events.probe<T>(_q: Events<T>) -> Option<T>
+pub fn State.probe<S>(_s: State<S>) -> Option<S>
+pub fn probe_of<T>(_x: T) -> Option<T>
+```
+
+## `trial.blood`: The one test that every game has
+
+```blood
+/// How `sack.try_game` tries a game.
+pub struct Trial {
+    /// How many frames it plays.
+    pub frames: u64 = 240
+    /// The seed of the game and of the input.
+    pub seed: u64 = 1
+    /// Whether the game must go on from a snapshot. Say no while a module in it cannot be saved.
+    pub snapshots: bool = true
+}
+
+/// Plays the game with random keys, pointer, sticks and frame times, and says what is wrong, one line
+/// for each problem and the gravest first. A good game has none, so every game has this test:
+///
+/// `test "my game holds together" { assert sack.try_game<MyGame>() == "" }`
+///
+/// A failing `assert` shows the first 200 characters, which are enough for the first line.
+/// `blood test --show-output` prints them all.
+///
+/// It plays the same input twice, and once more from a snapshot in the middle. Now and then the window loses
+/// the focus for a few frames. It reports when
+///
+/// - two runs with the same seed and input differ, with the place in the state
+/// - the run from the snapshot does not go on like the first, or a field cannot be saved
+/// - a component was given to an entity that was not alive, an entity was hung on one that hangs on it,
+/// or `draw` asked for a kill, as `Entities.problems` and `Kills.problems` have it
+/// - a system ran that the design table does not have, because a plain `if` hides it.
+///
+/// It answers with text and not with a list, because a failing `assert` shows nothing of a list.
+///
+/// `tools/core/pure.py` proves the first for every path, and names the line. It needs a test that runs the
+/// game, and this is one.
+pub fn try_game<G: Game + World>(how: Trial = Trial {}) -> str
+
+/// Plays the game with random input and says how long each system takes in a frame, the costliest first:
+///
+/// `sack.system_times<MyGame>({ => std.perf.now_ns() }, frames: 600)`
+///
+/// Call it from a `main` or a benchmark, in a release build. The clock comes from there, because a game
+/// that could reach one would no longer be a function of its input.
+///
+/// It looks at 12 frames, spread over the run. It plays each of them again and again from a copy, first
+/// without any system, then with the first one, then with two, and so on. What a system adds is its time,
+/// and that includes what the engine does with the entities that it spawns and kills. A time of a few
+/// microseconds is within the noise.
+pub fn system_times<G: Game + World + std.Clone + std.Storable>(clock: () -> u64, how: Trial = Trial
 ```
 
 ## `time.blood`: Time, timers, and chance
@@ -1002,7 +1516,7 @@ pub fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32
 ```blood
 /// Every digital input on every device, so `held`, `pressed` and `released` cover them all.
 /// Keys are physical positions named by their US label. Pad buttons follow `PadSouth` = Xbox A.
-@derive(Copy, Eq, Ord, Show, std.Json)
+@derive(Copy, Eq, Ord, Show, Dump, std.Json)
 pub enum Button {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
     Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
@@ -1061,7 +1575,8 @@ pub struct Input {
     pub pointer: math.Vec2 = math.Vec2.ZERO
     /// The fingers on the screen, in the order they touched. The first one also acts as the mouse.
     pub fingers: Vec<Finger> = []
-    /// The buttons the player chose for actions. Save this list and assign it back to restore them.
+    /// The buttons the player chose for actions. Save this list and assign it back to restore them. A run
+    /// that is saved does not have them, so an older one leaves them as they are.
     pub bindings: Vec<Binding> = []
     /// How many gamepads are connected.
     pub pads: u64 = 0
@@ -1073,6 +1588,11 @@ pub fn Input.held(i: Input, b: Button) -> bool
 /// Went down since this hook last ran. Right in `fixed_update` and in `update`.
 pub fn Input.pressed(i: Input, b: Button) -> bool
 pub fn Input.released(i: Input, b: Button) -> bool
+
+/// Whether buttons came up since this hook last ran although the player may still hold them: the window lost
+/// the focus, a gamepad was unplugged, or an older run goes on. `released` says yes for them, so nothing
+/// stays held. A bow that shoots when the button is let go asks this first.
+pub fn Input.interrupted(i: Input) -> bool
 
 /// Pointer travel since this hook last ran. Works while the cursor is locked.
 pub fn Input.pointer_delta(i: Input) -> math.Vec2
@@ -1115,7 +1635,7 @@ pub struct Action {
 }
 
 /// The buttons a player chose for one action.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, Dump, std.Json)
 pub struct Binding {
     pub action: str
     pub buttons: Vec<Button>
@@ -1469,7 +1989,7 @@ pub const SAMPLE_RATE: u32 = 48000
 /// What the player hears. `play` needs nothing else. A game with a mixer of its own hands over the
 /// samples of each fixed step with `push`, and both are heard together.
 pub struct Audio {
-    /// Master volume, 0 to 1.
+    /// Master volume, 0 to 1. It is the player's choice, so an older run that goes on leaves it as it is.
     pub volume: f32 = 1.0
     // private state
 }
@@ -1515,6 +2035,21 @@ pub struct Save {
 pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
 pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T)
 
+/// Saves the whole run under `key`, as it is after this frame: `save.keep_run("slot 1")`. The host stores it
+/// with the other save data. When it cannot be saved, `run_trouble` says why.
+pub fn Save.keep_run(mut s: Save, key: str)
+
+/// Goes on with the run that `keep_run` saved under `key`, after this frame. The save data itself stays as
+/// it is, and so do the player's keys, the volume and full screen. Without such a run, or with one of another version of the game, nothing happens but that
+/// `run_trouble` says why.
+pub fn Save.resume_run(mut s: Save, key: str)
+
+/// Whether there is a run under `key`. A menu shows "continue" then.
+pub fn Save.has_run(s: Save, key: str) -> bool
+
+/// Why the last `keep_run` or `resume_run` did not work. Empty when it did.
+pub fn Save.run_trouble(s: Save) -> str
+
 /// What the mouse cursor does.
 @derive(Copy, Eq, Show)
 pub enum Cursor {
@@ -1530,6 +2065,7 @@ pub struct Window {
     /// In points, the unit of the system's own windows. When the player resizes the window, this is
     /// the new size. `cx.camera.view` is the size in pixels.
     pub size: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
+    /// The player's choice, so an older run that goes on leaves it as it is.
     pub fullscreen: bool = false
     pub cursor: Cursor = Cursor.Shown
     /// Turn it on while the player edits text. `input.type_into` then gets what they type.

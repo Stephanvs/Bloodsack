@@ -38,7 +38,7 @@ It lists all 218 public types and functions of the package, in the namespace `an
 /// plays it only when it has a clip of the same name in the same place, on the same joints. A constant
 /// such as `Motion.Clip(0)` remembers nothing, so any rig with that many clips plays it. Ask
 /// `Motion.place` for the plain number, because the number inside also holds what is remembered.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub enum Motion { Clip(u32), Line(u32), Plane(u32) }
 
 /// Which clip or blend space of the rig it is, counting from 0.
@@ -1138,7 +1138,7 @@ pub trait Lanes {
 }
 
 /// What a tween does at its end.
-@derive(Copy, Eq, Show, sack.Dump)
+@derive(Copy, Eq, Show, sack.Dump, sack.Saved)
 pub enum Repeat {
     Once,
     /// Jumps back to the start.
