@@ -1,0 +1,138 @@
+namespace gui_check
+
+/// Draws the sheet of parts at several scales on the card and on the CPU, and says where they differ.
+fn compare_on(backend: platform.Backend) -> Vec<str> needs { platform.Native, screen.Easel } fails { platform.Error, gpu.Error } {
+    let wrong: Vec<str> = []
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: true)?
+    defer g.close()
+    let images = parts_images()
+    let r = renderer_with(mut g, images)?
+    for density in [1.0f32, 1.25, 1.7] {
+        let ui = parts_ui(density)
+        let d = gap_between(on_card(mut g, mut r, ui)?, on_cpu(ui, images))
+        if d.off > 0 { wrong.push("density $density: $d") }
+    }
+    r.close(g)
+    for x in p.complaints() { wrong.push(x.clone()) }
+    wrong
+}
+
+@timeout(ms: 120000)
+test "the card draws every part as the CPU does, on Direct3D 12" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { platform.Native, screen.Screen } { assert compare_on(.Direct3d12)? == [] } }
+}
+
+@timeout(ms: 120000)
+test "the card draws every part as the CPU does, on Vulkan" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { platform.Native, screen.Screen } { assert compare_on(.Vulkan)? == [] } }
+}
+
+/// The options of a run without a window that ends in a picture.
+fn unseen(png: str, assets: str = "assets") -> platform.DesktopOptions {
+    platform.DesktopOptions {
+        hidden: true, frames: 14, png: png.clone(), assets: assets.clone(), gpu: platform.GpuOptions { backend: .Direct3d12, debug: true }
+        script: [platform.Scripted { frame: 3, event: .Down(.ArrowDown) }, platform.Scripted { frame: 5, event: .Up(.ArrowDown) }, platform.Scripted { frame: 8, event: .Down(.Enter) }, platform.Scripted { frame: 9, event: .Up(.Enter) }]
+    }
+}
+
+@timeout(ms: 120000)
+test "a game with a menu shows it through the desktop host, with images from its asset folder" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("menu")?
+        defer dir.close()?
+        let path = "${dir.path()}/bag.png"
+        std.sys.Fs.make_dir_all("${dir.path()}/good")?
+        for x in goods() { std.sys.Fs.write("${dir.path()}/${x.path}", image.png_encode(image.Image { w: x.width.to_u32(), h: x.height.to_u32(), pixels: x.rgba.clone() })?)? }
+        provide { platform.Native, screen.Screen, platform.Desktop(unseen(path, dir.path())) } { sack.run_with<Harbour> { w => screen.show(w.ui) }? }
+        let got = image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
+        // The same game without a window: down, Enter, and the bag is open.
+        let t = sack.headless<Harbour>()
+        t.step(3)
+        t.hold(.ArrowDown)
+        t.step(2)
+        t.release(.ArrowDown)
+        t.step(3)
+        t.tap(.Enter)
+        // The bag opens a few frames before the last one, and its images are there.
+        t.step(6)
+        assert t.world.page.now() == Page.Bag
+        let d = gap_between(got.pixels, on_cpu(t.world.ui, goods()))
+        assert d.off == 0 && d.pixels == 1280 * 720
+    }
+}
+
+@timeout(ms: 60000)
+test "a layer without a loan, and a UI that was never shown, say what to write" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let bare = provide { platform.Native, screen.Screen, platform.Desktop(unseen("")) } { try sack.run<Harbour>() }
+        assert bare is .Err(e) && e.why == "could not plan the frame: `main` provides `screen.Screen`, and nothing was lent to it for this picture. Start the game with `platform.play_with<MyGame>(name, options) { w => screen.show(w.ui) }`, or take `screen.Screen` out of `provide`"
+        let silent = provide { platform.Native, screen.Screen, platform.Desktop(unseen("")) } { try sack.run_with<Silent> { w => screen.show(w.ui) } }
+        assert silent is .Err(e) && e.why == "could not show the UI: it has no picture yet. Call `w.ui.show(mut cx) { mut v => .. }` in the hook `update`, on the UI that `screen.show` lends"
+    }
+}
+
+/// A game that has a UI and never shows it, which is a mistake.
+@derive(sack.World)
+struct Silent {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub ui: gui.Ui = gui.Ui.new()
+}
+
+impl sack.Game for Silent { fn start(mut cx: sack.Ctx) -> Silent { Silent {} } }
+
+test "a label goes where the renderer draws the point, for every camera" {
+    let at = math.Vec3.new(3.0, 8.0, 12.0)
+    let targets: [math.Vec3; 6] = [
+        math.Vec3.ZERO, math.Vec3.new(-4.0, 9.0, 2.0)
+        // Straight down, nearly straight down, straight up, and nowhere.
+        math.Vec3.new(3.0, 0.0, 12.0), math.Vec3.new(3.2, 0.0, 12.1), math.Vec3.new(3.0, 90.0, 12.0), at
+    ]
+    let seen: u64 = 0
+    for target in targets {
+        for fov in [60.0f32, 24.0, 200.0] {
+            let scene = sack.Scene.new()
+            scene.eye = sack.Eye3 { pos: at, target, fov }
+            let view = render.View.of(scene, 1280, 720, render.View {}, render.Moment {})
+            for i in 0..125u64 {
+                let p = math.Vec3.new((i % 5).to_f32() * 7.0 - 14.0, (i / 5 % 5).to_f32() * 6.0 - 10.0, (i / 25).to_f32() * 9.0 - 20.0)
+                let c = view.to_clip_now.mul_vec4(p.extend(1.0))
+                let place = gui.over3(scene.eye, math.Vec2.new(1280.0, 720.0), p)
+                assert place.is_some() == (c.w > 0.05)
+                let .Some(on) = place else { continue }
+                let (x, y) = ((c.x / c.w * 0.5 + 0.5) * 1280.0, (0.5 - c.y / c.w * 0.5) * 720.0)
+                // Far outside the screen a tenth of a pixel says nothing.
+                if x.abs() > 4000.0 || y.abs() > 4000.0 { continue }
+                assert (on.x - x).abs() < 0.05 && (on.y - y).abs() < 0.05
+                seen += 1
+            }
+        }
+    }
+    assert seen > 500
+}
+
+@timeout(ms: 60000)
+test "a UI from a window of another size shows whole" {
+    provide { std.sys.Host, std.sys.Threads.Live, platform.Native, screen.Screen } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: .Direct3d12, debug: true)?
+        defer g.close()
+        let r = renderer_with(mut g, parts_images())?
+        defer r.close(g)
+        let ui = parts_ui(2.0)
+        let (w, h) = (ui.picture.width.to_u64(), ui.picture.height.to_u64())
+        let scene = sack.Scene.new()
+        scene.background = GROUND
+        screen.show(ui)
+        let half = r.snapshot(mut g, scene, (w / 2).to_u32(), (h / 2).to_u32())?
+        // Every pixel is one of the UI's: the second of two, across and down.
+        let whole = on_cpu(ui, parts_images())
+        let want: Vec<u8> = []
+        for y in 0..h / 2 { for x in 0..w / 2 { for k in 0..4 { want.push(whole[((y * 2 + 1) * w + x * 2 + 1) * 4 + k]) } } }
+        let d = gap_between(half, want)
+        assert d.off == 0 && d.pixels == w * h / 4
+        assert p.complaints().is_empty()
+    }
+}

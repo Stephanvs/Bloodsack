@@ -1,0 +1,239 @@
+/// What a game lends, and the pass that draws it.
+namespace screen
+
+/// Lends the UI for the next picture. Call it once for each, as the package's example does.
+pub fn show(ui: gui.Ui) needs { Easel } { Easel.lend(ui) }
+
+/// Takes what a game lends. The layer `screen.Screen` provides it, so a compiler that asks for `screen.Easel`
+/// wants that layer in `main`.
+pub service Easel { fn lend(ui: gui.Ui) }
+
+/// Name it in `main` after `platform.Native`, and after the layers whose work the menus cover.
+pub layer Screen: render.Passes, Easel needs { render.Passes, gpu.Driver } {
+    let lent: render.Loan<gui.Picture> = render.Loan.new();
+    defer give_back(move lent);
+    let held: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State.new());
+    defer let_go(move held);
+
+    fn lend(ui: gui.Ui) {
+        std.sync.Shared.with_mutex(held) { mut s => s.letters.follow(ui.fonts()) }
+        lent.lend(ui.picture.clone())
+    }
+
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        if !lent.open() { return plan.refuse(render.not_lent("screen.Screen", "screen.show(w.ui)")) }
+        plan.pass("screen", at: .Overlay, writes: ["picture"])
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "screen" { return render.Passes.run(mut g, mut c, mut f)? }
+        let .Some(picture) = lent.take() else { return }
+        let s = std.sync.Shared.with_mutex(held) { mut s => std.mem.replace(mut s, State.new()) }
+        let done = try s.draw(mut g, mut c, mut f, picture)
+        std.sync.Shared.with_mutex(held) { mut old => { old = move s } }
+        // A tool that measures draws the same frame many times.
+        if done is .Ok(_) { lent.put_back(move picture) }
+        done?
+    }
+}
+
+fn give_back(move lent: render.Loan<gui.Picture>) { lent.close() }
+fn let_go(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+
+/// The letters as the card has them or is about to: a copy of the atlas in the computer's memory, and the rows
+/// that the card lacks. The copy is there for a card that begins empty.
+priv struct Letters {
+    width: u32 = 0
+    height: u32 = 0
+    texels: Vec<u8> = []
+    stamp: u64 = 0
+    /// From this row up to that one the card has something else.
+    first: u32 = 0
+    end: u32 = 0
+}
+
+/// Takes over what is new in the atlas of a UI.
+priv fn Letters.follow(mut l: Letters, fonts: gui.Fonts) {
+    let .Some(new) = fonts.rows_since(l.stamp, l.height) else { return }
+    l.stamp = fonts.stamp()
+    if new.whole && (l.width != new.width || l.height != new.height) {
+        l.width = new.width
+        l.height = new.height
+        l.texels = Vec.filled((new.width * new.height * 4).to_u64(), 0)
+    }
+    let at = (new.first * new.width * 4).to_u64()
+    for k in 0..new.texels.len() { l.texels[at + k] = new.texels[k] }
+    let end = new.first + (new.texels.len() / (new.width * 4).to_u64()).to_u32()
+    if l.end > l.first {
+        l.first = std.num.min(l.first, new.first)
+        l.end = std.num.max(l.end, end)
+    } else {
+        l.first = new.first
+        l.end = end
+    }
+}
+
+/// What the pass keeps on the card.
+@derive(Copy)
+priv struct Card { atlas: gpu.Texture, quads: gpu.Buffer, sampler: gpu.Sampler }
+
+/// Quads next to each other that share at most eight images.
+@derive(Copy)
+priv struct Batch { images: [gpu.Texture; 8], used: u64, first: u32, count: u32 }
+
+priv struct State {
+    letters: Letters = Letters {}
+    /// The device that `card` and `staging` belong to.
+    device: u64 = 0
+    card: Option<Card> = .None
+    staging: Option<gpu.Staging> = .None
+    numbers: Vec<f32> = []
+    batches: Vec<Batch> = []
+}
+
+fn State.new() -> State { State {} }
+
+/// Numbers of one quad: six times four, in the order `screen.slang` reads them.
+const FLOATS: u64 = 24
+const IMAGES: u64 = 8
+
+const BOX: f32 = 0.0
+const LETTER: f32 = 1.0
+const IMAGE: f32 = 2.0
+
+priv fn State.draw(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, p: gui.Picture) needs { gpu.Driver } fails { gpu.Error } {
+    if p.width == 0.0 { fail gpu.Error { what: "show the UI", why: "it has no picture yet. Call `w.ui.show(mut cx) { mut v => .. }` in the hook `update`, on the UI that `screen.show` lends" } }
+    if s.device != g.id() {
+        // Another device has none of what is here.
+        s.device = g.id()
+        s.card = .None
+        s.staging = .None
+    }
+    let blank = f.texture("picture")
+    s.gather(mut f, p, blank)
+    if s.numbers.is_empty() { return }
+    let card = s.send(mut g, mut c)?
+    let (w, h) = (blank.width.to_f32(), blank.height.to_f32())
+    let x = f.pipeline(mut g, "screen") { =>
+        gpu.GraphicsSpec {
+            vertex: screen_vs(), fragment: screen_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }]
+            outputs: [gpu.Output { format: .Rgba8Srgb, blend: .Premultiplied }]
+        }
+    }?
+    // A recording from a larger or a smaller window has a UI of that size. All of it shows, stretched.
+    c.vertex_uniform(1, [p.width, p.height, card.atlas.width.to_f32(), card.atlas.height.to_f32(), p.width / w, p.height / h, 0.0, 0.0])
+    let pass = f.render(mut c, ["picture"], "")
+    pass.bind(x)
+    pass.vertices([card.quads])
+    for b in s.batches {
+        let all: [gpu.Sampled; 9] = [gpu.Sampled { texture: card.atlas, sampler: card.sampler }; 9]
+        for i in 0..b.used { all[i].texture = b.images[i] }
+        pass.textures(all)
+        pass.draw(6, instances: b.count, first_instance: b.first)
+    }
+    pass.end()
+}
+
+/// Turns the draws into quads.
+priv fn State.gather(mut s: State, mut f: render.Frame, p: gui.Picture, blank: gpu.Texture) {
+    s.numbers.clear()
+    s.batches.clear()
+    let images: Vec<Option<gpu.Texture>> = [f.image(x.path) for x in p.images]
+    s.batches.push(Batch { images: [blank; 8], used: 0, first: 0, count: 0 })
+    let none = sack.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    for d in p.draws {
+        match d {
+            .Box(b) => s.quad(b.rect, color4(b.bottom), b.top, b.border_color, [BOX, b.radius, b.border, b.blur], p.clips[b.clip.to_u64()].rect)
+            .Letters(l) => {
+                let clip = p.clips[l.clip.to_u64()].rect
+                for i in l.first.to_u64()..(l.first + l.count).to_u64() {
+                    let x = p.letters[i]
+                    s.quad(x.rect, [x.texels.x, x.texels.y, x.texels.w, x.texels.h], x.color, none, [LETTER, x.reach, x.halo, 0.0], clip)
+                }
+            }
+            .Image(i) => {
+                // One that is still loading leaves its place empty.
+                let .Some(texture) = images[i.image.to_u64()] else { continue }
+                let slot = s.slot_of(texture, blank).to_f32()
+                let extent = sack.Color { r: texture.width.to_f32(), g: texture.height.to_f32(), b: 0.0, a: 0.0 }
+                s.quad(i.rect, [i.part.x, i.part.y, i.part.w, i.part.h], i.tint, extent, [IMAGE, slot, 0.0, 0.0], p.clips[i.clip.to_u64()].rect)
+            }
+        }
+    }
+}
+
+priv fn color4(c: sack.Color) -> [f32; 4] { [c.r, c.g, c.b, c.a] }
+
+/// The place of an image in the open batch. A new one opens when there is none left.
+priv fn State.slot_of(mut s: State, t: gpu.Texture, blank: gpu.Texture) -> u64 {
+    let last = s.batches.len() - 1
+    for k in 0..s.batches[last].used { if s.batches[last].images[k] == t { return k } }
+    if s.batches[last].used == IMAGES {
+        s.batches.push(Batch { images: [blank; 8], used: 0, first: (s.numbers.len() / FLOATS).to_u32(), count: 0 })
+        last += 1
+    }
+    let k = s.batches[last].used
+    s.batches[last].images[k] = t
+    s.batches[last].used += 1
+    k
+}
+
+priv fn State.quad(mut s: State, r: gui.Rect, part: [f32; 4], color: sack.Color, edge: sack.Color, how: [f32; 4], clip: gui.Rect) {
+    s.batches[s.batches.len() - 1].count += 1
+    let row: [f32; 24] = [
+        r.x, r.y, r.w, r.h, part[0], part[1], part[2], part[3], color.r, color.g, color.b, color.a, edge.r, edge.g, edge.b, edge.a
+        how[0], how[1], how[2], how[3], clip.x, clip.y, clip.x + clip.w, clip.y + clip.h,
+    ]
+    for x in row { s.numbers.push(x) }
+}
+
+/// Copies the quads, and the letters that are new, to the card. What is too small is made again, larger.
+priv fn State.send(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands) -> Card needs { gpu.Driver } fails { gpu.Error } {
+    let bytes = (s.numbers.len() * 4).to_u32()
+    let old = s.card
+    let card = old ?? {
+        let atlas = make_atlas(mut g, s.letters)?
+        Card { atlas, quads: g.buffer(std.num.max(bytes * 2, 65536), vertex: true)?, sampler: g.sampler(smooth: false)? }
+    }
+    if card.atlas.height != s.letters.height {
+        g.release_texture(card.atlas)
+        card.atlas = make_atlas(mut g, s.letters)?
+        old = .None
+    }
+    if old is .None {
+        s.letters.first = 0
+        s.letters.end = s.letters.height
+    }
+    if card.quads.bytes < bytes {
+        g.release_buffer(card.quads)
+        card.quads = g.buffer(bytes + bytes / 2, vertex: true)?
+    }
+    s.card = .Some(card)
+    let row = s.letters.width * 4
+    let need = bytes + (s.letters.end - s.letters.first) * row + 1024
+    let staging = match std.mem.take(mut s.staging) {
+        .Some(x) => {
+            if x.bytes >= need.to_u64() { move x } else {
+                g.release_staging(move x)
+                g.staging(need + need / 2)?
+            }
+        }
+        .None => g.staging(std.num.max(need, 262144))?
+    }
+    staging.f32s(g, card.quads, 0, s.numbers)
+    if s.letters.end > s.letters.first {
+        staging.rows(g, card.atlas, s.letters.first, s.letters.texels.view_of()[(s.letters.first * row).to_u64()..(s.letters.end * row).to_u64()])
+        s.letters.first = 0
+        s.letters.end = 0
+    }
+    staging.flush(g, mut c)
+    s.staging = .Some(move staging)
+    card
+}
+
+priv fn make_atlas(mut g: gpu.Gpu, l: Letters) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let t = g.texture(gpu.TextureSpec { width: std.num.max(l.width, 1), height: std.num.max(l.height, 1), format: .Rgba8 })?
+    g.name_texture(t, "letters of the UI")
+    t
+}

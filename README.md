@@ -40,6 +40,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/scenery/` | Draws what a game has besides models and sprites in the same frame. For now that is its effects from `engine/fx`. Namespace `scenery` |
 | `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
 | `engine/gui/` | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
+| `engine/screen/` | Draws the menus of `gui` over the game, with one layer in `main` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `engine/render-refusals/` | The same for code that uses the GPU contract and the renderer, checked by `engine/render-refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |

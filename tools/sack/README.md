@@ -11,6 +11,8 @@ sack pack
 
 `new` copies the engine into the project, so the game builds the same next year. It finds the engine above the program or the working folder, or where `BLOODSACK` says. `BLOOD` names the compiler when it is not on the `PATH`.
 
+`sack add gui` copies the UI kit into the project, and with it `screen`, which draws it. It then prints the lines that a menu needs in the manifest, the world, `update` and `main`.
+
 `sack run --record run.txt` writes down what the player does, and `sack run --replay run.txt` does it again. `sack run --keep moments` saves the last 30 seconds when the player presses F9. All of them are the same kind of file, a `sack.Recording`.
 
 ## Exit codes

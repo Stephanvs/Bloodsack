@@ -5,7 +5,7 @@
 ///
 /// fn update(mut w: Game, mut cx: sack.Ctx) {
 ///     let best = w.best                                               // read first, then show
-///     let sent = w.ui.show(cx) { mut v => menu(best, mut v) }
+///     let sent = w.ui.show(mut cx) { mut v => menu(best, mut v) }
 ///     for m in move sent { on(mut w, move m) }
 /// }
 /// ```
@@ -25,8 +25,9 @@ pub struct Ui {
     pub picture: Picture
     /// What was cut or copied last. A platform may exchange it with the system's clipboard.
     pub clipboard: str
-    /// Pixels in one point, and what a notch covers. A platform sets these.
+    /// Pixels in one point. `show` takes it from the window.
     pub density: f32
+    /// Pixels at the edges that a notch or round corners take. A platform sets it.
     pub safe: Edges
     priv core: Core
     /// What `send` was given since the last frame.
@@ -38,6 +39,12 @@ pub struct Ui {
     priv shown_at: u64
     /// The theme and the round of the fonts that the texts were measured with.
     priv measured: (Theme, u64)
+    /// What went wrong so far. See `problems`.
+    priv wrong: Vec<str>
+    /// Typed text comes from the game's own input, and Backspace with it.
+    priv typed_here: bool
+    /// Whether the UI has asked the window for typed text.
+    priv typing: bool
 }
 
 /// A UI with the built-in fonts, the theme `night` and no languages.
@@ -46,15 +53,21 @@ pub fn Ui.new() -> Ui {
     w.fonts = Fonts.new()
     let core = new_core(move w)
     Ui {
+        wrong: [], typed_here: false, typing: false
         theme: Theme.night(), options: Options {}, texts: Texts {}, picture: Picture {}, clipboard: "", density: 1.0, safe: Edges {}
         core, waiting: [], has_text: false, shown_at: 0, measured: (Theme { size: 0.0, ..Theme.night() }, 0)
     }
 }
 
-/// Shows the screen that `body` builds, for this frame of a game. Call it once in the hook `update`.
-/// Returns what the player asked for, in the order it happened.
-pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, cx: sack.Ctx, body: (mut View<Msg>) -> ()) -> Vec<Msg> {
+/// Shows the screen that `body` builds, for this frame of a game. Call it once in the hook `update`:
+/// `w.ui.show(mut cx) { mut v => menu(d, mut v) }`. Returns what the player asked for, in the order it
+/// happened. While a text field is open, `cx.window.typing` is on.
+pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, body: (mut View<Msg>) -> ()) -> Vec<Msg> {
+    let from = u.waiting.len()
     u.read_input(cx.input)
+    u.read_typed(cx.input, from)
+    u.read_touch(cx.input, from)
+    u.density = cx.window.scale
     let view = cx.camera.view
     let screen = Screen { width: view.x, height: view.y, density: u.density, safe: u.safe }
     let events = std.mem.take(mut u.waiting)
@@ -63,7 +76,12 @@ pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, cx: sack.Ctx, body: (mu
     let again = u.shown_at == cx.time.frame && cx.time.frame > 0
     u.shown_at = cx.time.frame
     let sent = u.frame(screen, events, dt, body)
-    if again { u.core.troubles.push("`ui.show` was called twice in frame ${cx.time.frame}, and only the last screen shows. Build both inside one call: a dialog, or two boxes with their own `at`.") }
+    let typing = if u.core.state.edit is .Some(e) { !e.by_pad } else { false }
+    if typing != u.typing {
+        u.typing = typing
+        cx.window.typing = typing
+    }
+    if again { complain(mut u, "`ui.show` was called twice in one frame, and only the last screen shows. Build both inside one call: a dialog, or two boxes with their own `at`.") }
     sent
 }
 
@@ -137,6 +155,10 @@ priv fn Ui.finish(mut u: Ui, move built: Core, events: Vec<Event>) -> Vec<Fired>
     forget_unseen(mut c)
     c.state.modal = top != 0
     c.state.keys = c.stops.len() > 0
+    if u.wrong.len() < MOST_PROBLEMS {
+        layout_problems(mut c)
+        for t in c.problems { complain(mut u, t) }
+    }
     let fired = std.mem.take(mut c.fired)
     u.texts = std.mem.replace(mut c.texts, Texts {})
     u.clipboard = std.mem.take(mut c.clipboard)
@@ -167,9 +189,6 @@ pub fn Ui.set_font(mut u: Ui, face: Face, file: [u8]) fails { FontError } { u.co
 /// Adds a font for characters that the built-in ones lack, such as Chinese.
 pub fn Ui.add_font(mut u: Ui, file: [u8]) fails { FontError } { u.core.writer.fonts.add(file)? }
 
-/// Says that the renderer has uploaded the letters that changed.
-pub fn Ui.letters_taken(mut u: Ui) { u.core.writer.fonts.changes_taken() }
-
 /// What is remembered between frames, to look at.
 pub fn Ui.state(u: Ui) -> view State { u.core.state }
 
@@ -177,7 +196,8 @@ pub fn Ui.state(u: Ui) -> view State { u.core.state }
 pub fn Ui.caret(u: Ui) -> Option<Rect> { u.core.caret }
 
 /// Whether the UI has use for this button now, so the game should not act on it. A button that the UI
-/// used stays taken until it is let go.
+/// used stays taken until it is let go. The answer comes from the last screen that was shown, so the steps of
+/// the frame in which a menu opens do not know it yet. A game that knows its page can ask that instead.
 pub fn Ui.takes(u: Ui, b: sack.Button) -> bool {
     let s = u.core.state
     for h in s.down { if h.button.b == b && h.used { return true } }
@@ -191,6 +211,14 @@ pub fn Ui.takes(u: Ui, b: sack.Button) -> bool {
 
 /// `cx.input.pressed(b)`, unless the UI has use for the button. Ask this in `fixed_update` and `update`.
 pub fn Ui.pressed(u: Ui, input: sack.Input, b: sack.Button) -> bool { input.pressed(b) && !u.takes(b) }
+
+/// `FIRE.pressed(cx.input)`, unless the UI has use for the button that did it. A press that chose something in
+/// a menu does not also fire once the menu is gone.
+pub fn Ui.action_pressed(u: Ui, input: sack.Input, a: sack.Action) -> bool {
+    if !a.pressed(input) { return false }
+    for b in input.buttons_for(a) { if (input.held(b) || input.pressed(b)) && u.takes(b) { return false } }
+    true
+}
 
 /// `cx.input.held(b)`, unless the UI has use for the button.
 pub fn Ui.held(u: Ui, input: sack.Input, b: sack.Button) -> bool { input.held(b) && !u.takes(b) }
@@ -225,6 +253,59 @@ priv fn Ui.read_input(mut u: Ui, i: sack.Input) {
     }
     u.waiting.push(.Stick(i.stick(.Left)))
 }
+
+/// Typed text, which the window sends while a field is open. The guesses that `read_input` made from the
+/// keys, after `from`, then go away.
+priv fn Ui.read_typed(mut u: Ui, i: sack.Input, from: u64) {
+    // `type_into` answers with a text. Marks in front of it show how many Backspaces reached further
+    // back than what was typed in this frame.
+    let marks: u64 = 64
+    let text = ""
+    for _ in 0..marks { text.push("\u{2}") }
+    i.type_into(mut text)
+    let left: u64 = 0
+    while left < text.len() && text.byte(left) == 2 { left += 1 }
+    if left < marks || text.len() > left { u.typed_here = true }
+    if !u.typed_here || u.core.state.edit is .None { return }
+    u.drop_since(from) { e => e is .Text(_) | .Down(.Backspace) | .Up(.Backspace) }
+    for _ in left..marks {
+        u.waiting.push(.Down(.Backspace))
+        u.waiting.push(.Up(.Backspace))
+    }
+    if text.len() > left { u.send(.Text(text[left..].clone())) }
+}
+
+/// Fingers. The first one also moves the mouse of the system, which would press everything twice.
+priv fn Ui.read_touch(mut u: Ui, i: sack.Input, from: u64) {
+    let was = u.core.state.finger
+    if was is .None && i.fingers.is_empty() { return }
+    u.drop_since(from) { e => e is .Pointer(_) | .Down(.MouseLeft) | .Up(.MouseLeft) }
+    if was is .Some(id) {
+        for f in i.fingers {
+            if f.id != id { continue }
+            if f.at != u.core.state.pointer { u.waiting.push(.TouchMove { finger: id, at: f.at }) }
+            return
+        }
+        return u.waiting.push(.TouchUp { finger: id })
+    }
+    let f = i.fingers[0]
+    u.waiting.push(.TouchDown { finger: f.id, at: f.from })
+    if f.at != f.from { u.waiting.push(.TouchMove { finger: f.id, at: f.at }) }
+}
+
+/// Takes back events that were added after the first `from`.
+priv fn Ui.drop_since(mut u: Ui, from: u64, which: Event -> bool) {
+    let kept: Vec<Event> = []
+    let k: u64 = 0
+    for e in move std.mem.take(mut u.waiting) {
+        if k < from || !which(e) { kept.push(e) }
+        k += 1
+    }
+    u.waiting = kept
+}
+
+/// Notes something that went wrong: each line once, and at most 32.
+priv fn complain(mut u: Ui, why: str) { if u.wrong.len() < MOST_PROBLEMS && !u.wrong.contains(why) { u.wrong.push(why.clone()) } }
 
 /// What a key types on a US keyboard. A platform that knows the player's layout sends `Event.Text`.
 priv fn key_text(b: sack.Button, shift: bool) -> str {

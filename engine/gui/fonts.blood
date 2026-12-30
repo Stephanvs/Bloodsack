@@ -19,16 +19,11 @@ pub struct Slot {
 }
 
 /// Every letter in use, as distance fields next to each other. Four bytes a texel: a renderer uploads
-/// it as `Rgba8` without sRGB, and only the rows that changed.
+/// it as `Rgba8` without sRGB. `Fonts.rows_since` gives the rows that a copy lacks.
 pub struct Atlas {
     pub width: u32
     pub height: u32
     pub texels: Vec<u8>
-    /// Goes up with every new letter.
-    pub version: u64
-    /// The rows that changed since `changes_taken`.
-    pub first_row: u32
-    pub end_row: u32
     priv shelf_y: u32
     priv shelf_h: u32
     priv next_x: u32
@@ -39,7 +34,7 @@ priv const ATLAS_MOST: u32 = 4096
 
 /// An atlas of one field, to draw or to measure it alone.
 pub fn Atlas.of(f: DistanceField) -> Atlas {
-    Atlas { width: f.width, height: f.height, texels: f.texels.clone(), version: 1, first_row: 0, end_row: f.height, shelf_y: 0, shelf_h: 0, next_x: 0 }
+    Atlas { width: f.width, height: f.height, texels: f.texels.clone(), shelf_y: 0, shelf_h: 0, next_x: 0 }
 }
 
 /// The fonts and the atlas. Texts look for a letter in their own face first, then in the fallbacks,
@@ -49,8 +44,53 @@ pub struct Fonts {
     priv list: Vec<Font>
     priv slots: Vec<Vec<u32>>
     priv placed: Vec<Slot>
+    /// Tells one atlas from another: it changes with every letter, and depends on all letters before it.
+    priv stamp: u64
+    /// The stamp after each letter with ink, and the letter's rows.
+    priv history: Vec<Added>
     /// Goes up when the atlas was emptied, because it was full.
     pub round: u64
+}
+
+@derive(Copy)
+priv struct Added { stamp: u64, top: u32, end: u32 }
+
+/// Whole rows of an atlas, for a copy of it on the graphics card.
+pub struct AtlasRows {
+    /// The size of the whole atlas. When it differs from the copy's, `whole` is true.
+    pub width: u32
+    pub height: u32
+    pub first: u32
+    /// Four bytes a texel, `width` texels a row.
+    pub texels: Vec<u8>
+    /// The copy has these rows and nothing else that counts.
+    pub whole: bool
+}
+
+/// Names this state of the atlas. A copy keeps it, and `rows_since` then says what the copy lacks.
+pub fn Fonts.stamp(f: Fonts) -> u64 { f.stamp }
+
+/// The rows that a copy of the atlas lacks, when the copy was made at `stamp`: only the new ones, or all of
+/// them when the copy is of another atlas. `.None` when it lacks nothing.
+pub fn Fonts.rows_since(f: Fonts, stamp: u64, height: u32) -> Option<AtlasRows> {
+    if stamp == f.stamp && height == f.atlas.height { return .None }
+    let first: u32 = 0
+    let end = std.num.min(f.atlas.shelf_y + f.atlas.shelf_h + 1, f.atlas.height)
+    let whole = true
+    let known: u64 = for k in 0..f.history.len() { if f.history[f.history.len() - 1 - k].stamp == stamp { break f.history.len() - k } } else { 0 }
+    if known > 0 && height == f.atlas.height {
+        whole = false
+        first = end
+        end = 0
+        for a in f.history.view_of()[known..] {
+            first = std.num.min(first, a.top)
+            end = std.num.max(end, a.end)
+        }
+    }
+    if end <= first { return .None }
+    let row = (f.atlas.width * 4).to_u64()
+    let texels: Vec<u8> = f.atlas.texels.view_of()[first.to_u64() * row..end.to_u64() * row].to_vec()
+    .Some(AtlasRows { width: f.atlas.width, height: f.atlas.height, first, texels, whole })
 }
 
 /// The built-in fonts. They cover Latin, Greek, Cyrillic and Hebrew.
@@ -65,14 +105,14 @@ pub fn Fonts.new() -> Fonts {
 
 priv fn Fonts.of(move list: Vec<Font>) -> Fonts {
     let slots = [Vec.filled(f.count.to_u64(), NONE) for f in list]
-    Fonts { atlas: empty_atlas(), list, slots, placed: [], round: 0 }
+    Fonts { atlas: empty_atlas(), list, slots, placed: [], stamp: 0, history: [], round: 0 }
 }
 
 priv fn empty_atlas() -> Atlas {
     let height: u32 = 256
     Atlas {
         width: ATLAS_WIDTH, height, texels: Vec.filled((ATLAS_WIDTH * height * 4).to_u64(), 0)
-        version: 0, first_row: 0, end_row: height, shelf_y: 1, shelf_h: 0, next_x: 1
+        shelf_y: 1, shelf_h: 0, next_x: 1
     }
 }
 
@@ -86,6 +126,7 @@ pub fn Fonts.set(mut f: Fonts, face: Face, file: [u8]) fails { FontError } {
     f.slots.push(Vec.filled(old.count.to_u64(), NONE))
     f.list.push(move old)
     f.round += 1
+    f.stamp = hash_mix(f.stamp, hash_bytes(3, file))
 }
 
 /// Adds a font for characters that the others lack.
@@ -94,12 +135,7 @@ pub fn Fonts.add(mut f: Fonts, file: [u8]) fails { FontError } {
     f.slots.push(Vec.filled(font.count.to_u64(), NONE))
     f.list.push(move font)
     f.round += 1
-}
-
-/// Says that the renderer has uploaded the rows that changed.
-pub fn Fonts.changes_taken(mut f: Fonts) {
-    f.atlas.first_row = f.atlas.height
-    f.atlas.end_row = 0
+    f.stamp = hash_mix(f.stamp, hash_bytes(5, file))
 }
 
 priv fn face_index(face: Face) -> u64 {
@@ -143,9 +179,15 @@ pub fn Fonts.slot(mut f: Fonts, font: u32, glyph: u32) -> Slot {
             f.atlas = empty_atlas()
             f.round += 1
             f.placed.clear()
+            f.stamp = hash_mix(f.stamp, 1)
+            f.history.clear()
             for k in 0..f.slots.len() { for g in 0..f.slots[k].len() { f.slots[k][g] = NONE } }
             let _ = place(mut f.atlas, field, mut s)
         }
+    }
+    if s.w > 0 {
+        f.stamp = hash_mix(hash_mix(f.stamp, f.round * 4294967296 + font.to_u64() + 1), glyph.to_u64())
+        f.history.push(Added { stamp: f.stamp, top: s.y, end: s.y + s.h })
     }
     f.slots[font.to_u64()][glyph.to_u64()] = f.placed.len().to_u32()
     f.placed.push(s)
@@ -177,8 +219,5 @@ priv fn place(mut a: Atlas, field: DistanceField, mut s: Slot) -> bool {
     }
     a.next_x += field.width + 1
     a.shelf_h = std.num.max(a.shelf_h, field.height)
-    a.first_row = std.num.min(a.first_row, s.y)
-    a.end_row = std.num.max(a.end_row, s.y + s.h)
-    a.version += 1
     true
 }

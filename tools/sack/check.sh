@@ -3,7 +3,7 @@
 #
 # Makes a game in an empty folder and runs every command on it with the real compiler. It takes a few
 # minutes, because `pack` builds for release. Needs `blood` on PATH and works on Windows only, like `pack`.
-# KEEP_PICTURES names a folder for the three pictures it compares.
+# KEEP_PICTURES names a folder for the pictures it compares.
 set -eu
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -112,4 +112,45 @@ for pair in "whole dark" "dark empty"; do
 done
 if [ -n "${KEEP_PICTURES:-}" ]; then cp whole.png dark.png empty.png "$KEEP_PICTURES/"; fi
 echo "check: a new game shows a model, a lamp and a shadow"
+# A new game gets a button in the four places that `sack add gui` names. The pointer on it changes the
+# picture, and a click and Enter both press it.
+cd "$tmp"
+expect 0 "$sack" new buttons
+cd buttons
+expect 0 "$sack" add gui
+test -f engine/screen/package.blood
+for part in 'Dep { name: "gui" }' 'Dep { name: "screen" }' 'pub ui: gui.Ui = gui.Ui.new()' 'w.ui.show(mut cx)' 'platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }'; do
+	grep -qF "$part" "$tmp/out.txt" || { echo "check: \`sack add gui\` does not say $part"; exit 1; }
+done
+sed -i.old 's/^        Dep { name: "sack" }$/&\n        Dep { name: "gui" }\n        Dep { name: "screen" }/' game/package.blood
+rm game/package.blood.old
+sed -i.old \
+	-e 's/^    pub score: Score = Score {}$/&\n    pub ui: gui.Ui = gui.Ui.new()/' \
+	-e 's/^    fn update(mut w: World, mut cx: sack.Ctx) { System_for_menu(w, mut cx) }$/    fn update(mut w: World, mut cx: sack.Ctx) {\n        let asked = w.ui.show(mut cx) { mut v =>\n            v.row { mut v =>\n                v.image(sack.Image { path: "gift.png" }, .Px(48.0), .Px(48.0))\n                v.button("A gift", Ask.Gift)\n            }\n        }\n        for a in asked { match a { .Gift => w.score.caught += 100 } }\n    }/' \
+	-e 's/^    provide { platform.Native } { platform.play<World>("buttons") }$/    provide { platform.Native, screen.Screen } {\n        platform.play_with<World>("buttons", platform.DesktopOptions {}) { w => screen.show(w.ui) }\n    }/' \
+	game/game.blood
+rm game/game.blood.old
+echo 'enum Ask { Gift }' >> game/game.blood
+cp assets/star.png assets/gift.png
+printf 'sack recording 1\nseed 1\npointer 9 9\nstep 30\n' > away.txt
+cp away.txt again.txt
+printf 'sack recording 1\nseed 1\npointer 670 360\nstep 30\n' > over.txt
+printf 'sack recording 1\nseed 1\npointer 670 360\nstep 9\ntap MouseLeft\nstep 21\n' > click.txt
+printf 'sack recording 1\nseed 1\nstep 9\ntap Enter\nstep 21\n' > enter.txt
+for run in away again over click enter; do
+	expect 0 "$sack" run --offscreen --debug --replay $run.txt --dump $run.json --png $run.png
+	grep -q "sack: " "$tmp/out.txt" && { cat "$tmp/out.txt"; exit 1; }
+done
+cmp away.png again.png
+if cmp -s away.png over.png; then echo "check: the button does not show, or does not react to the pointer"; exit 1; fi
+grep -q '"caught":0,' away.json
+grep -q '"caught":100,' click.json
+grep -q '"caught":100,' enter.json
+# The menu names its image by its path. Without the file the picture has a gap, and the tool says why.
+rm assets/gift.png
+expect 0 "$sack" run --offscreen --debug --replay away.txt --png gap.png
+grep -q "there is no .gift.png. in the asset folder" "$tmp/out.txt"
+if cmp -s away.png gap.png; then echo "check: the image of the menu does not show"; exit 1; fi
+if [ -n "${KEEP_PICTURES:-}" ]; then cp away.png over.png "$KEEP_PICTURES/"; fi
+echo "check: a new game shows a button that reacts"
 echo "check: ok"

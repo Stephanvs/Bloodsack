@@ -10,6 +10,7 @@ A small harbour game that is mostly screens. It shows how a game uses `engine/gu
 | `game.blood` | The world, the messages, and what each one does |
 | `words.blood` | The texts in English, German, Greek, Russian and Hebrew |
 | `labels.blood` | Names and health bars over boats, with the health of the module `harm` |
+| `play.blood` | `main` for playing it in a window |
 | `play_tests.blood` | A gamepad that walks through all of it |
 | `fit.blood` | Looks for a text that does not fit, in 5 languages on 6 screens |
 
@@ -20,6 +21,9 @@ A small harbour game that is mostly screens. It shows how a game uses `engine/gu
 Run them from the repository root.
 
 ```sh
+blood run gui_check.play.main                        # play it in a window
+blood run --release gui_check.main -- card DIR       # every screen from the graphics card, compared with the CPU
+blood run --release gui_check.main -- load DIR       # what 500 widgets cost, on both backends
 blood run --release gui_check.main -- pictures DIR   # every screen in every theme, as PNG files
 blood run --release gui_check.main -- quality        # layout, focus, contrast, fit, letters, time
 blood run --release gui_check.main -- frames         # only the time of a frame
@@ -32,11 +36,13 @@ blood bench -k gui.                                  # the same frame as a bench
 
 ## The renderer
 
-`canvas.blood` draws a `gui.Picture` one pixel at a time on the CPU. It is slow, and it is the plain meaning of every draw, so a shader can be compared with it. `scene.blood` shows the same picture through `cx.scene`, which has neither letters nor round corners.
+`engine/screen` draws a `gui.Picture` on the graphics card. `canvas.blood` draws the same one pixel at a time on the CPU. It is slow, and it is the plain meaning of every draw, so `card_tests.blood` compares the two on Direct3D 12 and on Vulkan, at three scales of the display.
+
+A channel may differ by 3 of 255. Both sides round to a byte after every layer, and a card may be off by a part of a step each time. Both draw over a light green ground, because the shadow of a text does not show on black.
 
 ## The numbers on 2026-12-30
 
-Measured on a Ryzen 9 5950X at full load from other work, so the times are upper bounds. Each time is the middle one of three runs.
+Measured on a Ryzen 9 5950X and an NVIDIA RTX 3090 at full load from other work, so the times are upper bounds. Each time is the middle one of three runs.
 
 | Measure | Value | Better is |
 |---|---|---|
@@ -49,5 +55,9 @@ Measured on a Ryzen 9 5950X at full load from other work, so the times are upper
 | Texts that do not fit, 5 languages on 6 screens | 0, and 0 with letters 1.5 times as large | 0 |
 | Mean error of a letter's pixels at 14, 19 and 56 px | 0.028, 0.019, 0.008 | lower |
 | First use of a letter | 657 us | lower |
+| Largest difference between the card and the CPU, 18 screens on 2 backends | 3 of 255 | lower |
+| 500 widgets at 1920 x 1080, all in sight: build, place and paint on the CPU | 0.9 ms | lower |
+| The same: lending it to the renderer | 0.03 ms | lower |
+| The same: the pass, on the CPU and on the GPU | 0.26 ms and 0.09 ms | lower |
 | A frame of 1,001 boxes | 230 us, 1 allocation | lower |
 | A frame of 11,002 boxes, 1,000 of them new numbers | 5.8 ms, 1 allocation | lower |
