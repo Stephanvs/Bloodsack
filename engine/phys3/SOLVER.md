@@ -1,6 +1,6 @@
 # Why the solver has this shape
 
-`phys3` solves contacts and joints with substeps and soft constraints. Erin Catto calls this method Soft Step. This page says which methods were compared, what one experiment showed, and what follows from the choice.
+`phys3` solves contacts with substeps and soft constraints, which Erin Catto calls Soft Step. It solves joints directly, a whole chain or ragdoll at once. This page says which methods were compared, what the experiments showed, and what follows from the choice.
 
 ## The three candidates
 
@@ -18,7 +18,7 @@ Soft Step was chosen for three reasons.
 2. Its softness is a formula. How far a contact gives way can be computed, and a test holds the code to that.
 3. Its weak side is known and has a cure that costs only time, which is more substeps.
 
-AVBD was compared on paper only. Nobody ran it here. It is the one to try next if large mass ratios matter more than they do now.
+AVBD was built for joints and compared there, see below. For contacts it was compared on paper only.
 
 ## The experiment
 
@@ -43,14 +43,40 @@ AVBD was compared on paper only. Nobody ran it here. It is the one to try next i
 
 A contact gives way by `load / (mass * omega^2)`, where `omega` is its frequency in radians. Ten boxes on each other add up to `100 * g / omega^2`. That is 10.8 mm at 48 Hz, and the experiment measured 10.781 mm.
 
-Stiffer is better up to a limit. When the frequency of a contact goes above a third of the substep rate, stacks of four and five boxes start to rock by themselves and never stop. `Tuning.contact_hertz` is therefore capped at a fifth of the substep rate.
+Stiffer is better up to a limit. When the frequency of a contact goes above a third of the substep rate, stacks of four and five boxes start to rock by themselves and never stop. `Tuning.contact_hertz` is therefore capped at 0.2071 of the substep rate, which is 49.7 Hz with 4 substeps. The table above was measured at 48 Hz.
 
-| Substeps | Contacts, Hz | Pile of 300: mean overlap, mm | Chain with 100 times a link's weight at its end: widest gap, mm |
-|---|---|---|---|
-| 4 (the default) | 48 | 0.23 | 49 |
-| 8 | 96 | 0.06 | 16 |
+A tower of twenty boxes is near the point where such springs let it buckle. With 4 substeps its top sways by up to 26 cm and does not come to rest within a minute. With 8 substeps it stands, overlaps by 1 mm, and is back in its place to a millimetre after a minute. Use `space.tuning.substeps = 8` for more than a dozen heavy things on each other. Contacts that become stiffer under load were tried as well. They made towers fall, because a contact that gives way no further also stops pushing a leaning tower back.
 
-Use 8 substeps for tall stacks, heavy loads on light chains, and cranes.
+## Joints
+
+Eleven links hang in a row with a ball of a hundred links' weight at the end. They are let go from level and swing for ten seconds. `blood run --release phys3_check.lab.main -- chain` prints the table, except for the first four rows, which are the solver this package had before.
+
+| Solver | Widest gap, mm | Microseconds a step |
+|---|---|---|
+| Joint by joint, 4 substeps | 49.4 | 70 |
+| Joint by joint, 8 substeps | 16.4 | 107 |
+| Joint by joint, 16 substeps | 12.3 | 138 |
+| Joint by joint, 32 substeps | 12.1 | 244 |
+| AVBD, 10 rounds, 1 substep | 64 to 67 | 36 to 42 |
+| AVBD, 40 rounds, 1 substep | 1.8 to 4.4 | 166 to 177 |
+| AVBD, 10 rounds, 4 substeps | 4.5 to 13.0 | 157 to 180 |
+| AVBD, 40 rounds, 4 substeps | 1.0 to 3.4 | 622 to 631 |
+| Direct, 2 substeps | 0.062 | 137 |
+| **Direct, 4 substeps (the default)** | **0.002** | **268** |
+
+The ranges are for two speeds at which AVBD lets a joint's stiffness grow. Other programs used the processor at the same time, so the times are good to about a factor of two. The gaps do not depend on that.
+
+- **More substeps** help up to about 12 mm and no further. The ball's weight has to travel through twelve joints, and each pass moves it by one.
+- **AVBD** is steady and closes the gap with enough rounds. It gained no energy at all.
+- **The direct solve** treats bodies that hang together without a loop as one tree. One sweep from the leaves to the root and one back solve all of their equations exactly (Baraff, 1996). It costs the most for each round and needs only one. It gained 29 J of 21,778 J.
+
+Three things came with it.
+
+- **Closing gaps.** A body that turns takes its joints round on an arc, and the solver moves them along a line. The same tree solve then moves the bodies until the gaps are closed, without touching their speeds.
+- **Energy and turning momentum.** That move would slow a pendulum by 13 percent in ten seconds. A tree that hangs on the world and touches nothing gets back the energy that it lost there, and a tree that hangs on nothing gets back its turning momentum. A pendulum now loses 0.49 percent of a swing in ten seconds.
+- **Contacts and joints in turns.** A contact stops one limb, and the joints then pull on it. The two go on in turns, at most eight times in a substep. The joints have the last word, because a gap would otherwise be closed by pushing a limb into the ground.
+
+A joint that closes a loop is solved on its own, with a spring, before the trees. A light limb under a heavy rock is still the weak spot: the contact is as soft as the limb is light, and a rock of 300 kg sinks into an arm by one or two centimetres.
 
 ## What else keeps things still
 
@@ -60,12 +86,33 @@ Three defects were found by asking why a pile would not fall asleep. Each looked
 - **Three names for one contact.** On rolling ground the triangle's face, the box's face and a pair of edges are nearly equally good. When the box leans less than 25 degrees from the triangle, the contact is now always the triangle's face.
 - **Impulses at two places.** The solver holds contact arms still during a step while the bodies move on. Each impulse between two moving bodies now gets the arm it really has, which keeps the pair's angular momentum to about 0.01 percent in hard collisions.
 
+A fourth cause lies in no single part. Pushing out an overlap lifts a box a little, and on a bump that feeds a rocking of a few millimetres at 6 to 9 cm a second, forever. A body therefore also counts as still when it stays within 8 mm of one place and moves slower than three times `Tuning.still_speed`.
+
+## What chance does to these numbers
+
+A pile is chaos. A change in the last digit of the stiffness gives another pile, and one run says little. Forty runs with tiny changes, for the solver before and after the direct joints:
+
+| Measure | Before: median, mean, worst | Now: median, mean, worst |
+|---|---|---|
+| Ragdolls that fall 13 m: widest gap, mm | 69, 68, 76 | 5.7, 5.8, 14 |
+| Bowl: deepest overlap from second 2 to 10, mm | 23, 28, 75 | 20, 24, 74 |
+| Bowl: bodies awake after 10 s | 0, 3, 125 | 0, 3, 76 |
+| Pile of 300: deepest overlap from second 1 to 6, mm | 23, 24, 41 | 16, 18, 45 |
+| Pile of 300: bodies awake after 6 s | 18, 22, 45 | 18, 20, 57 |
+| Pile of 300: steps until all sleep | 463, 589, never in 2,000 | 484, 586, never in 2,000 |
+
+## Speed
+
+- **Eight contacts at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD.
+- **Blocks.** Bodies are split by place into blocks of at most 320, which can be solved on different threads. Contacts between blocks and all joints wait for a sequential part, the seam. The split depends only on the bodies, so one thread and many give the same bits.
+- **A budget of movement.** A pair of shapes is looked at again only after the two have moved 3 mm against each other. Until then its contacts follow the bodies.
+
 ## Choices that follow
 
 - **No EPA.** Every core is a point, a segment or a solid with flat faces. For those the separating axis test gives the exact depth, so a search with an expanding polytope would add nothing.
 - **Spin follows from angular momentum.** The solver holds each inertia tensor still for a step, at the rotation the body will have halfway through. After the step the spin is worked out again from the angular momentum. Gyroscopic motion comes out of that by itself, and a tumbling brick keeps its momentum.
 - **Triangles are solid from one side,** the side from which their corners run anticlockwise.
-- **Fast bodies are swept against the level.** A body flagged `bullet` is also swept against other bodies. The sweep moves the body back to where it would touch, so it loses the rest of that step.
+- **Fast bodies are swept against the level and against kinematic bodies,** as seen from the thing in the way, so a door that comes toward them counts too. A body flagged `bullet` is also swept against other bodies. The sweep moves the body back to where it would touch, so it loses the rest of that step. Bodies that hang together are moved back together.
 - **A shape with corners turns by at most a quarter turn in a step,** 15 turns a second at 60 steps a second. A ball has no such limit.
 
 ## Sources
@@ -73,6 +120,8 @@ Three defects were found by asking why a pile would not fall asleep. Each looked
 - Erin Catto, [Solver2D](https://box2d.org/posts/2024/02/solver2d/), 2024, and his talks on soft constraints (GDC 2011) and gyroscopic motion (GDC 2015).
 - Matthias Müller, Miles Macklin, Nuttapong Chentanez, Stefan Jeschke, Tae-Yong Kim, "Detailed Rigid Body Simulation with Extended Position Based Dynamics", 2020.
 - Chris Giles, Elie Diaz, Cem Yuksel, "Augmented Vertex Block Descent", 2025.
+- David Baraff, "Linear-Time Dynamics using Lagrange Multipliers", SIGGRAPH 1996, for solving a tree of joints.
+- Khaled Mamou, "Volumetric Hierarchical Approximate Convex Decomposition", in "Game Engine Gems 3", 2016, for cutting a solid into convex parts.
 - Elmer Gilbert, Daniel Johnson, Sathiya Keerthi, "A fast procedure for computing the distance between complex objects in three-dimensional space", 1988.
 - Dirk Gregorius, "The Separating Axis Test between Convex Polyhedra", GDC 2013, for the test of edge pairs on the Gauss map.
 - Christer Ericson, "Real-Time Collision Detection", 2005, for closest points on segments and triangles.

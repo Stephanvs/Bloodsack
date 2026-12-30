@@ -1,0 +1,129 @@
+/// Cars: a body on wheels that are springs. Each wheel looks down with a ball of its own size, so a kerb
+/// lifts it gently. Five numbers in `CarFeel` make a car heavy, nervous or sticky.
+namespace phys3
+
+/// How a car drives. Change one number at a time and drive a lap.
+@derive(Copy, Eq)
+pub struct CarFeel {
+    /// How stiff it sits on its wheels, in bounces a second. 1.2 floats, 1.8 is a family car, 3 a racer.
+    pub spring: f32 = 1.8
+    /// How soon the bouncing dies: 0.2 wallows, 0.5 is calm, 1 does not bounce.
+    pub damping: f32 = 0.5
+    /// How well the tyres hold: 0.3 is ice, 0.9 a wet road, 1.3 a dry one, 2 an arcade.
+    pub grip: f32 = 1.3
+    /// How hard it speeds up at full throttle, in metres a second squared. 4 is ordinary, 10 is fierce.
+    pub power: f32 = 6.0
+    /// How far the front wheels turn, in radians. Less at speed: half of it at 20 m/s.
+    pub steering: f32 = 0.6
+}
+
+/// One wheel of a car.
+@derive(Copy)
+pub struct Wheel {
+    /// The top of its spring, on the body.
+    pub pos: math.Vec3
+    pub radius: f32 = 0.35
+    /// How far the spring lets it down.
+    pub travel: f32 = 0.3
+    pub steers: bool = false
+    pub drives: bool = true
+    /// How far the wheel hangs below `pos` now, how far it has turned, and what it stands on, for drawing.
+    pub drop: f32 = 0.0
+    pub turned: f32 = 0.0
+    pub ground: Option<BodyId> = .None
+    /// How much of its grip it uses. From 1 on it slides, for smoke and sound.
+    pub slip: f32 = 0.0
+}
+
+/// A car. The game sets `throttle`, `steer` and `brake`, and calls `space.drive` before each step.
+pub struct Car {
+    pub body: BodyId
+    pub feel: CarFeel = CarFeel {}
+    pub wheels: Vec<Wheel> = []
+    /// From -1, backwards, to 1.
+    pub throttle: f32 = 0.0
+    /// From -1, left, to 1, right.
+    pub steer: f32 = 0.0
+    /// From 0 to 1.
+    pub brake: f32 = 0.0
+    /// How fast it goes forward, in metres a second.
+    pub speed: f32 = 0.0
+}
+
+/// A car with four wheels around `body`. `half` is from the middle to a wheel: to the side, down to the
+/// springs, and to the front. The front is `-Z`, and the front wheels steer.
+pub fn Car.four(body: BodyId, half: math.Vec3, radius: f32 = 0.35) -> Car {
+    let wheels: Vec<Wheel> = []
+    for z in [-half.z, half.z] { for x in [-half.x, half.x] { wheels.push(Wheel { pos: math.Vec3.new(x, -half.y, z), radius, steers: z < 0.0 }) } }
+    Car { body, wheels }
+}
+
+/// Lets the wheels carry, drive and steer the car in the next step. Call it once before each
+/// `space.step(dt)` with the same `dt`. A car that rests with its hands off falls asleep like any body.
+pub fn Space.drive(mut s: Space, mut car: Car, dt: f32) {
+    let .Some(b) = body_for(mut s, car.body, "drive") else { return }
+    if !(dt > 0.0) || car.wheels.is_empty() { return }
+    let throttle = std.f32.clamp(car.throttle, -1.0, 1.0)
+    let brake = std.f32.clamp(car.brake, 0.0, 1.0)
+    if s.bodies[b].group != NONE {
+        if throttle == 0.0 { return }
+        wake_body(mut s, b.to_u32())
+    }
+    let body = s.bodies[b]
+    let axes = turn_matrix(body.pose.rotation)
+    let up = axes.y_axis
+    let front = axes.z_axis.neg()
+    car.speed = body.velocity.dot(front)
+    let share = body.mass / car.wheels.len().to_f32()
+    let driven: f32 = 0.0
+    for w in car.wheels { if w.drives { driven += 1.0 } }
+    let omega = std.f32.TAU * std.f32.clamp(car.feel.spring, 0.1, 0.2 / dt)
+    let lock = std.f32.clamp(car.steer, -1.0, 1.0) * car.feel.steering / (1.0 + car.speed.abs() / 20.0)
+    let filter = Filter { skip: .Some(car.body) }
+    for i in 0..car.wheels.len() {
+        let w = car.wheels[i]
+        let top = body.pose.point(w.pos)
+        car.wheels[i].turned += (if w.ground.is_some() { car.speed } else { car.speed * 0.98 }) / w.radius * dt
+        car.wheels[i].ground = .None
+        car.wheels[i].drop = w.travel
+        car.wheels[i].slip = 0.0
+        let probe = Probe { core: [math.Vec3.ZERO], solid: Solid { kind: .Ball, radius: w.radius } }
+        let .Some(hit) = cast_probe(s, probe, Pose.at(top), up.scale(-w.travel), filter) else { continue }
+        // A wall beside the wheel is not a road.
+        if hit.normal.dot(up) < 0.3 { continue }
+        car.wheels[i].ground = .Some(hit.body)
+        car.wheels[i].drop = hit.distance
+        let other = s.velocity_at(hit.body, hit.at)
+        let here = body.velocity.add(body.spin.cross(hit.at.sub(body.center))).sub(other)
+        let squeezed = w.travel - hit.distance
+        let load = upper(share * omega * (omega * squeezed - 2.0 * car.feel.damping * here.dot(up)), 0.0)
+        // Along the road, as the wheel points.
+        let heading = if w.steers { front.scale(std.f32.cos(lock)).add(axes.x_axis.scale(std.f32.sin(lock))) } else { front }
+        let ahead = unit_or(plus(heading, hit.normal, -heading.dot(hit.normal)), front)
+        let side = ahead.cross(hit.normal)
+        let most = car.feel.grip * load
+        let rolls = here.dot(ahead)
+        let along = if w.drives && driven > 0.0 { throttle * car.feel.power * body.mass / driven } else { 0.0 }
+        // Brakes and the hands-off drag stop it and never push it backwards.
+        let stop = lower(brake * most + if throttle == 0.0 { 0.02 * load } else { 0.0 }, rolls.abs() * share / dt)
+        along -= if rolls > 0.0 { stop } else { -stop }
+        let across = -here.dot(side) * share / dt
+        let wanted = std.f32.hypot(along, across)
+        let kept = if wanted > most { most / wanted } else { 1.0 }
+        car.wheels[i].slip = if most > 0.0 { wanted / most } else { 0.0 }
+        let force = ahead.scale(along * kept).add(side.scale(across * kept))
+        // Real cars lean on roll bars. Here the tyres push nearer to the height of the centre of mass.
+        let height = body.center.sub(hit.at).dot(up)
+        lean_on(mut s, b, force, plus(hit.at, up, 0.7 * height))
+        lean_on(mut s, b, hit.normal.scale(load), hit.at)
+        if find_body(s, hit.body) is .Some(o) && s.bodies[o].kind == .Dynamic {
+            s.push_at(hit.body, force.add(hit.normal.scale(load)).neg(), hit.at)
+        }
+    }
+}
+
+/// Pushes a body in the next step, and lets it go on to rest.
+priv fn lean_on(mut s: Space, b: u64, force: math.Vec3, at: math.Vec3) {
+    s.bodies[b].force = s.bodies[b].force.add(force)
+    s.bodies[b].torque = s.bodies[b].torque.add(at.sub(s.bodies[b].center).cross(force))
+}

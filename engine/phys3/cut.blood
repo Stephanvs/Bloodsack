@@ -1,0 +1,248 @@
+/// Cuts a solid with hollows into convex parts, because only convex things can move.
+///
+/// The method: the solid is filled with small cubes, by counting how often a line enters and leaves its
+/// surface. A part whose cubes fill their own convex hull well enough is done. Any other part is cut in
+/// two between the two neighbouring slices that differ the most, since that is where the outline
+/// changes: at the inner corner of an L, at the arm of a chair. Cutting along the axes until the hulls
+/// fit follows Mamou, "Volumetric hierarchical approximate convex decomposition", 2016. Where to cut is
+/// this package's own choice, and cheap: one pass over the cubes for each axis.
+namespace phys3
+
+/// How finely `cut_convex` works.
+@derive(Copy, Eq)
+pub struct CutRules {
+    /// Cubes along the longest side. Edges are off by up to half a cube.
+    pub detail: u32 = 24
+    /// No more parts than this.
+    pub most: u32 = 16
+    /// A part is good when the air inside its hull is less than this share of the whole solid.
+    pub air: f32 = 0.02
+}
+
+priv struct Cubes {
+    /// How many there are along each axis.
+    priv n: [u64; 3]
+    priv low: math.Vec3
+    priv side: f32
+    /// The part each cube belongs to, or 0 for air.
+    priv part: Vec<u32>
+}
+
+@inline
+priv fn Cubes.at(c: Cubes, x: u64, y: u64, z: u64) -> u64 { x + c.n[0] * (y + c.n[1] * z) }
+
+priv fn Cubes.mid(c: Cubes, x: u64, y: u64, z: u64) -> math.Vec3 {
+    c.low.add(math.Vec3.new(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5).scale(c.side))
+}
+
+/// A box of cubes, from the first to the one after the last along each axis.
+@derive(Copy)
+priv struct Block { priv from: [u64; 3], priv to: [u64; 3], priv number: u32 }
+
+/// Cuts a closed surface into convex parts. Each part is a cloud of corners for `Space.hull_around` or
+/// `Space.add_parts`. Empty when the surface holds nothing. This is work for loading time: a model of
+/// some thousand triangles takes some milliseconds.
+pub fn cut_convex(points: [math.Vec3], triangles: [(u32, u32, u32)], rules: CutRules = CutRules {}) -> Vec<Vec<math.Vec3>> {
+    let out: Vec<Vec<math.Vec3>> = []
+    let .Some(c) = fill(points, triangles, std.num.clamp(rules.detail, 4, 96)) else { return out }
+    let whole: u64 = 0
+    for p in c.part { if p > 0 { whole += 1 } }
+    if whole == 0 { return out }
+    let open: Vec<Block> = [Block { from: [0, 0, 0], to: c.n, number: 1 }]
+    let made: u32 = 1
+    while !open.is_empty() {
+        let b = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let cloud = cloud_of(c, b, points)
+        let filled = count_of(c, b)
+        if filled == 0 { continue }
+        let wrapped = Hull.around(cloud)
+        let air = if wrapped is .Some(h) { h.bulk.volume / (c.side * c.side * c.side) - filled.to_f32() } else { 0.0 }
+        // The cubes on the surface stand out of the solid or fall short of it by about half their size.
+        let rough = 0.5 * skin_of(c, b).to_f32()
+        if made < rules.most && air - rough > rules.air * whole.to_f32() && best_cut(c, b) is .Some((axis, at)) {
+            made += 1
+            let (low, high) = (b, b)
+            low.to[axis] = at
+            high.from[axis] = at
+            high.number = made
+            for z in high.from[2]..high.to[2] { for y in high.from[1]..high.to[1] { for x in high.from[0]..high.to[0] {
+                let k = c.at(x, y, z)
+                if c.part[k] == b.number { c.part[k] = made }
+            } } }
+            open.push(high)
+            open.push(low)
+        } else if wrapped.is_some() {
+            out.push(cloud)
+        }
+    }
+    out
+}
+
+/// Fills a surface with cubes, row by row.
+priv fn fill(points: [math.Vec3], triangles: [(u32, u32, u32)], detail: u32) -> Option<Cubes> {
+    if points.len() < 4 || triangles.is_empty() { return .None }
+    let box = Bounds { min: points[0], max: points[0] }
+    for p in points {
+        if !p.is_finite() { return .None }
+        box = box.join(Bounds { min: p, max: p })
+    }
+    let long = box.max.sub(box.min)
+    let side = upper(long.x, upper(long.y, long.z)) / detail.to_f32()
+    if !(side > 0.0) { return .None }
+    let n: [u64; 3] = [cubes_for(long.x, side), cubes_for(long.y, side), cubes_for(long.z, side)]
+    let part: Vec<u32> = []
+    for _ in 0..n[0] * n[1] * n[2] { part.push(0) }
+    let c = Cubes { n, low: box.min, side, part: move part }
+    let rows: Vec<Vec<f32>> = []
+    for _ in 0..n[1] * n[2] { rows.push([]) }
+    for t in triangles {
+        let (ia, ib, ic) = (t.0.to_u64(), t.1.to_u64(), t.2.to_u64())
+        if ia >= points.len() || ib >= points.len() || ic >= points.len() { return .None }
+        let (p, q, r) = (points[ia], points[ib], points[ic])
+        let (y0, y1) = (row_of(lower(p.y, lower(q.y, r.y)) - c.low.y, side), row_of(upper(p.y, upper(q.y, r.y)) - c.low.y, side))
+        let (z0, z1) = (row_of(lower(p.z, lower(q.z, r.z)) - c.low.z, side), row_of(upper(p.z, upper(q.z, r.z)) - c.low.z, side))
+        for z in z0..std.num.min(z1 + 1, n[2]) { for y in y0..std.num.min(y1 + 1, n[1]) {
+            // A hair beside the middle, so that no line runs along an edge of a tidy model.
+            let v = c.low.y + (y.to_f32() + 0.50013) * side
+            let w = c.low.z + (z.to_f32() + 0.50029) * side
+            if crossing(p, q, r, v, w) is .Some(x) { rows[y + n[1] * z].push(x) }
+        } }
+    }
+    for z in 0..n[2] { for y in 0..n[1] {
+        let row = rows[y + n[1] * z].clone()
+        row.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let k: u64 = 0
+        while k + 1 < row.len() {
+            for x in 0..n[0] {
+                let m = c.low.x + (x.to_f32() + 0.5) * side
+                if m > row[k] && m < row[k + 1] {
+                    let at = c.at(x, y, z)
+                    c.part[at] = 1
+                }
+            }
+            k += 2
+        }
+    } }
+    .Some(c)
+}
+
+priv fn cubes_for(long: f32, side: f32) -> u64 { std.num.max(std.f32.ceil(long / side - 0.001).to_u64(), 1) }
+
+priv fn row_of(far: f32, side: f32) -> u64 { upper(far / side - 0.6, 0.0).to_u64() }
+
+/// Where the line along `X` at `y` and `z` goes through a triangle.
+priv fn crossing(p: math.Vec3, q: math.Vec3, r: math.Vec3, y: f32, z: f32) -> Option<f32> {
+    let a = (q.y - p.y) * (z - p.z) - (q.z - p.z) * (y - p.y)
+    let b = (r.y - q.y) * (z - q.z) - (r.z - q.z) * (y - q.y)
+    let c = (p.y - r.y) * (z - r.z) - (p.z - r.z) * (y - r.y)
+    if !((a > 0.0 && b > 0.0 && c > 0.0) || (a < 0.0 && b < 0.0 && c < 0.0)) { return .None }
+    // Each corner counts by the area on the other side of the point.
+    .Some((p.x * b + q.x * c + r.x * a) / (a + b + c))
+}
+
+priv fn count_of(c: Cubes, b: Block) -> u64 {
+    let n: u64 = 0
+    for z in b.from[2]..b.to[2] { for y in b.from[1]..b.to[1] { for x in b.from[0]..b.to[0] { if c.part[c.at(x, y, z)] == b.number { n += 1 } } } }
+    n
+}
+
+/// How many cubes of a block have air or another part beside them.
+priv fn skin_of(c: Cubes, b: Block) -> u64 {
+    let n: u64 = 0
+    for z in b.from[2]..b.to[2] { for y in b.from[1]..b.to[1] { for x in b.from[0]..b.to[0] {
+        if c.part[c.at(x, y, z)] == b.number && !inner(c, b.number, x, y, z) { n += 1 }
+    } } }
+    n
+}
+
+priv fn inner(c: Cubes, number: u32, x: u64, y: u64, z: u64) -> bool {
+    if x == 0 || y == 0 || z == 0 || x + 1 == c.n[0] || y + 1 == c.n[1] || z + 1 == c.n[2] { return false }
+    c.part[c.at(x - 1, y, z)] == number && c.part[c.at(x + 1, y, z)] == number && c.part[c.at(x, y - 1, z)] == number
+        && c.part[c.at(x, y + 1, z)] == number && c.part[c.at(x, y, z - 1)] == number && c.part[c.at(x, y, z + 1)] == number
+}
+
+/// The axis and the place where two neighbouring slices of a block differ the most. A cut near the middle
+/// wins a tie, so round things fall into even pieces.
+priv fn best_cut(c: Cubes, b: Block) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    let most: f32 = 0.0
+    for axis in 0..3 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        let slice = ((b.to[u] - b.from[u]) * (b.to[v] - b.from[v])).to_f32()
+        for at in (b.from[axis] + 1)..b.to[axis] {
+            let changed: u64 = 0
+            for i in b.from[u]..b.to[u] { for k in b.from[v]..b.to[v] {
+                let here: [u64; 3] = [0; 3]
+                here[axis] = at
+                here[u] = i
+                here[v] = k
+                let now = c.part[c.at(here[0], here[1], here[2])] == b.number
+                here[axis] = at - 1
+                if now != (c.part[c.at(here[0], here[1], here[2])] == b.number) { changed += 1 }
+            } }
+            let share = (at - b.from[axis]).to_f32() / (b.to[axis] - b.from[axis]).to_f32()
+            let worth = changed.to_f32() / slice + 0.2 * lower(share, 1.0 - share)
+            if worth > most {
+                most = worth
+                best = .Some((axis, at))
+            }
+        }
+    }
+    best
+}
+
+/// The corners of a part: the outermost corners of its cubes in many directions, drawn back to the
+/// solid's own corners where those are near.
+priv fn cloud_of(c: Cubes, b: Block, points: [math.Vec3]) -> Vec<math.Vec3> {
+    let all: Vec<math.Vec3> = []
+    let h = c.side * 0.5
+    for z in b.from[2]..b.to[2] { for y in b.from[1]..b.to[1] { for x in b.from[0]..b.to[0] {
+        if c.part[c.at(x, y, z)] == b.number && !inner(c, b.number, x, y, z) {
+            let m = c.mid(x, y, z)
+            for sx in [-h, h] { for sy in [-h, h] { for sz in [-h, h] { all.push(m.add(math.Vec3.new(sx, sy, sz))) } } }
+        }
+    } } }
+    if all.is_empty() { return all }
+    let out: Vec<math.Vec3> = []
+    let taken: Set<u64> = Set.new()
+    for k in 0..RAYS + 26 {
+        let dir = if k < 26 { corner_way(k) } else { spiral(k - 26) }
+        let at = furthest(all, dir)
+        if taken.insert(at) {
+            let p = all[at]
+            let near = p
+            let least = c.side * 1.8
+            for q in points { if size(q.sub(p)) < least { least = size(q.sub(p)); near = q } }
+            out.push(near)
+        }
+    }
+    out
+}
+
+priv const RAYS: u64 = 48
+
+/// The 26 ways to the faces, edges and corners of a cube.
+priv fn corner_way(k: u64) -> math.Vec3 {
+    let j = if k >= 13 { k + 1 } else { k }
+    math.Vec3.new((j % 3).to_f32() - 1.0, ((j / 3) % 3).to_f32() - 1.0, (j / 9).to_f32() - 1.0)
+}
+
+/// Ways spread evenly over a sphere, along a spiral.
+priv fn spiral(k: u64) -> math.Vec3 {
+    let y = 1.0 - 2.0 * (k.to_f32() + 0.5) / RAYS.to_f32()
+    let r = std.f32.sqrt(1.0 - y * y)
+    let a = 2.399963 * k.to_f32()
+    math.Vec3.new(r * std.f32.cos(a), y, r * std.f32.sin(a))
+}
+
+/// Gives a body one collider for each part, all like `like` but for the shape. Returns how many it could
+/// add. The parts of one body never collide with each other.
+pub fn Space.add_parts(mut s: Space, body: BodyId, parts: [Vec<math.Vec3>], like: Collider) -> u64 {
+    let n: u64 = 0
+    for p in parts {
+        let .Some(id) = s.hull_around(p) else { continue }
+        if s.add_collider(body, Collider { shape: .Hull { id }, ..like }).is_some() { n += 1 }
+    }
+    n
+}

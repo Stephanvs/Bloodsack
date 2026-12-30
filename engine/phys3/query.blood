@@ -1,5 +1,14 @@
-/// Questions about a space: what a ray hits, what a moving shape hits, and what is inside a shape.
-/// They change nothing, and they see bodies where the last step left them.
+/// Questions about a space: what a ray hits, what a moving shape hits, what is inside a shape, and
+/// who is near. They change nothing, and they see bodies where the last step left them.
+///
+/// What a query does with a shape it starts inside:
+///
+/// | Query | Starts inside a solid | Starts behind a triangle |
+/// |---|---|---|
+/// | `cast_ray` | Hits it at distance 0 | Goes out through it |
+/// | `cast_shape` | Hits it at distance 0, unless it moves out | Goes out through it |
+/// | `sweep`, `sweep_shape` | Meets it at fraction 0, always, with `inside` true | Goes out through it |
+/// | `overlapping`, `near`, `nearest` | Finds it | Finds it within reach |
 namespace phys3
 
 /// What a query looks at.
@@ -54,6 +63,27 @@ pub fn Space.cast_ray(s: Space, from: math.Vec3, way: math.Vec3, filter: Filter 
     }
     if found == NONE { return .None }
     .Some(CastHit { collider: collider_id(s, found), body: body_id(s, s.colliders[found.to_u64()].body), at: plus(from, way, best), normal, distance: best * length })
+}
+
+/// Everything a ray goes through, each collider once where the ray enters it, the nearest first. For a
+/// bullet that goes through wood, or to look past a friend.
+pub fn Space.ray_all(s: Space, from: math.Vec3, way: math.Vec3, filter: Filter = Filter {}) -> Vec<CastHit> {
+    let out: Vec<CastHit> = []
+    let length = size(way)
+    if !(length > 1.0e-9 && length.is_finite() && from.is_finite()) { return out }
+    for side in 0..2 {
+        (if side == 0 { s.level } else { s.movers }).along(from, way, math.Vec3.ZERO) { i =>
+            let c = s.colliders[i.to_u64()]
+            if sees(s, c, filter) && ray_on(s.lib, c, from, way, 1.0) is .Some((share, normal)) {
+                out.push(CastHit { collider: collider_id(s, i), body: body_id(s, c.body), at: plus(from, way, share), normal, distance: share * length })
+            }
+            1.0
+        }
+    }
+    out.sort_by { a, b =>
+        if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else if a.collider.index < b.collider.index { .Less } else { .Greater }
+    }
+    out
 }
 
 /// The share of `way` at which a ray enters a collider before `limit`, and the normal there.
@@ -220,6 +250,14 @@ pub fn Space.cast_shape(s: Space, shape: Shape, pos: math.Vec3, rotation: math.Q
     cast_probe(s, p, Pose { pos, rotation: rotation.normalize_or_identity() }, way, filter)
 }
 
+/// Where a shape on its way first meets one collider that stands still.
+priv fn cast_at(s: Space, p: Probe, from: Pose, way: math.Vec3, start: Bounds, c: ColliderData, limit: f32) -> Option<Meeting> {
+    let trip = Trip { from, way, turned: math.Vec3.ZERO, local: Pose.IDENTITY, radius: p.solid.radius, reach: 0.0 }
+    if !c.solid.kind.is_ground() { return meet(trip, p.core, s.lib.core(c.solid), c.frame, c.solid.radius, CAST_GAP, limit, .Count) }
+    let swept = start.join(Bounds { min: start.min.add(way), max: start.max.add(way) }).grown(CAST_GAP)
+    meet_ground(s.lib, trip, p.core, c.solid, c.frame, swept, CAST_GAP, limit, .Count)
+}
+
 priv fn cast_probe(s: Space, p: Probe, from: Pose, way: math.Vec3, filter: Filter) -> Option<CastHit> {
     let trip = Trip { from, way, turned: math.Vec3.ZERO, local: Pose.IDENTITY, radius: p.solid.radius, reach: 0.0 }
     let start = probe_bounds(p, from.frame())
@@ -244,6 +282,173 @@ priv fn cast_probe(s: Space, p: Probe, from: Pose, way: math.Vec3, filter: Filte
     }
     let .Some(m) = best else { return .None }
     .Some(CastHit { collider: collider_id(s, found), body: body_id(s, s.colliders[found.to_u64()].body), at: m.at, normal: m.normal, distance: m.share * size(way) })
+}
+
+/// Something that a shot met on its way through a step.
+@derive(Copy)
+pub struct Strike {
+    pub body: BodyId
+    pub collider: ColliderId
+    /// Where the surfaces met, in the world.
+    pub point: math.Vec3
+    /// Out of what was met, at length 1. Against the way of the shot when it began inside.
+    pub normal: math.Vec3
+    /// How far along the way, from 0 to 1. 0 when it began inside.
+    pub fraction: f32
+    /// The shot was already inside at the start of its way. A foe who touches the shooter is met so, and
+    /// so is the shooter: leave them out with `Filter.skip` or a layer.
+    pub inside: bool
+}
+
+/// Everything that a shot meets on its way through one step, in the order in which it meets it. For
+/// whatever flies: bullets, arrows, sparks.
+///
+/// Give the way of this step, from where the shot was to where it is going, and its radius, or 0 for a
+/// ray. Do it once in every step, after `step`:
+///
+/// `for hit in space.sweep(from, from.add(velocity.scale(dt)), 0.05) { .. }`
+///
+/// Between the two places everything else moved too, and the sweep takes that into account. So a foe that
+/// steps over a shot is hit wherever the steps fall, which a `cast_ray` misses. How a target turned in the
+/// step does not count, and the triangles of a level are open from behind.
+pub fn Space.sweep(s: Space, from: math.Vec3, to: math.Vec3, radius: f32 = 0.0, filter: Filter = Filter {}) -> Vec<Strike> {
+    let r = if radius > 0.0 && radius.is_finite() { radius } else { 0.0 }
+    sweep_probe(s, Probe { core: [math.Vec3.ZERO], solid: Solid { kind: .Ball, radius: r } }, Pose.at(from), to.sub(from), filter)
+}
+
+/// `sweep` for a shape that keeps its rotation, such as a sword or a thrown crate.
+pub fn Space.sweep_shape(s: Space, shape: Shape, rotation: math.Quat, from: math.Vec3, to: math.Vec3, filter: Filter = Filter {}) -> Vec<Strike> {
+    let .Some(p) = probe_of(s.lib, shape) else { return [] }
+    sweep_probe(s, p, Pose { pos: from, rotation: rotation.normalize_or_identity() }, to.sub(from), filter)
+}
+
+priv fn sweep_probe(s: Space, p: Probe, from: Pose, way: math.Vec3, filter: Filter) -> Vec<Strike> {
+    let out: Vec<Strike> = []
+    if !(way.is_finite() && from.pos.is_finite()) { return out }
+    let start = probe_bounds(p, from.frame())
+    // Everything that moves gets this much more room in the search.
+    let drift = s.fastest * s.last_dt
+    let sharp = p.core.len() == 1 && p.solid.radius == 0.0
+    for side in 0..2 {
+        let room = start.half().add(math.Vec3.splat(CAST_GAP + if side == 0 { 0.0 } else { 2.0 * drift }))
+        (if side == 0 { s.level } else { s.movers }).along(start.center(), way, room) { i =>
+            let now = s.colliders[i.to_u64()]
+            if sees(s, now, filter) {
+                let moved = s.bodies[now.body.to_u64()].moved
+                // As seen from the target, which stood here when the step began.
+                let c = ColliderData { frame: Frame { pos: now.frame.pos.sub(moved), axes: now.frame.axes }, ..now }
+                let seen = way.sub(moved)
+                let ground = c.solid.kind.is_ground()
+                if !ground && closest(s.lib.core(c.solid), p.core, from.frame().of_in(c.frame)).distance <= c.solid.radius + p.solid.radius {
+                    out.push(Strike { body: body_id(s, c.body), collider: collider_id(s, i), point: from.pos, normal: unit_or(seen.neg(), math.Vec3.Y), fraction: 0.0, inside: true })
+                } else if sharp {
+                    if ray_on(s.lib, c, from.pos, seen, 1.0) is .Some((share, normal)) {
+                        out.push(Strike { body: body_id(s, c.body), collider: collider_id(s, i), point: plus(from.pos, way, share), normal, fraction: share, inside: false })
+                    }
+                } else if cast_at(s, p, from, seen, start, c, 1.0) is .Some(m) {
+                    out.push(Strike { body: body_id(s, c.body), collider: collider_id(s, i), point: plus(m.at, moved, m.share), normal: m.normal, fraction: m.share, inside: false })
+                }
+            }
+            1.0
+        }
+    }
+    out.sort_by { a, b =>
+        if a.fraction < b.fraction { .Less } else if a.fraction > b.fraction { .Greater } else if a.collider.index < b.collider.index { .Less } else { .Greater }
+    }
+    out
+}
+
+/// A body near a place.
+@derive(Copy)
+pub struct Near {
+    pub body: BodyId
+    pub collider: ColliderId
+    /// From the place to the surface of the body. 0 inside.
+    pub distance: f32
+    /// Where the body's centre of mass is.
+    pub center: math.Vec3
+    /// The collider's own number, see `Collider.tag`.
+    pub tag: u64
+}
+
+@inline
+priv fn near_of(s: Space, i: u32, distance: f32) -> Near {
+    let c = s.colliders[i.to_u64()]
+    Near { body: body_id(s, c.body), collider: collider_id(s, i), distance, center: s.bodies[c.body.to_u64()].center, tag: c.tag }
+}
+
+/// Calls `f` for every body whose surface is within `reach` of `at`, in no useful order, though the same on
+/// every run. It looks only at what is close by, so a crowd ten times as large costs no more when it is
+/// not denser. A body with several colliders is met once for each that is near.
+///
+/// `space.near(at, 3.0, phys3.Filter { layers: FOES }) { n => heal(n.body) }`
+pub fn Space.near(s: Space, at: math.Vec3, reach: f32, filter: Filter, f: (Near) -> ()) {
+    let radius = reach
+    if !(radius >= 0.0 && at.is_finite()) { return }
+    let core: [math.Vec3; 1] = [math.Vec3.ZERO]
+    let box = Bounds.around(at, math.Vec3.splat(radius))
+    for side in 0..2 {
+        (if side == 0 { s.level } else { s.movers }).overlapping(box) { i =>
+            let c = s.colliders[i.to_u64()]
+            if sees(s, c, filter) {
+                let distance = distance_to(s.lib, c, core, at, radius)
+                if distance <= radius { f(near_of(s, i, distance)) }
+            }
+        }
+    }
+}
+
+/// The nearest body within `reach` of `at` for which `ok` answers true. It looks near `at` first and stops
+/// when nothing nearer can come, so it stays quick in a crowd and with a long reach. Of two at the same
+/// distance the one with the lower place counts.
+///
+/// `space.nearest(at, 50.0, phys3.Filter { layers: FOES }) { b => !struck.contains(b) }`
+pub fn Space.nearest(s: Space, at: math.Vec3, reach: f32, filter: Filter, ok: (BodyId) -> bool) -> Option<Near> {
+    let radius = reach
+    if !(radius >= 0.0 && at.is_finite()) { return .None }
+    let best: Option<Near> = .None
+    let limit = radius
+    let core: [math.Vec3; 1] = [math.Vec3.ZERO]
+    // The search begins small and doubles, so that a dense crowd is not measured to its far end.
+    let wide = lower(1.0, radius)
+    while true {
+        let box = Bounds.around(at, math.Vec3.splat(wide))
+        for side in 0..2 {
+            (if side == 0 { s.level } else { s.movers }).overlapping(box) { i =>
+                let c = s.colliders[i.to_u64()]
+                if sees(s, c, filter) && gap_to_box(c.tight, at) <= limit && ok(body_id(s, c.body)) {
+                    let distance = distance_to(s.lib, c, core, at, limit)
+                    let first = if best is .Some(b) { distance < b.distance || (distance == b.distance && i < b.collider.index) } else { true }
+                    if distance <= limit && first {
+                        limit = distance
+                        best = .Some(near_of(s, i, distance))
+                    }
+                }
+            }
+        }
+        // What lies outside the box is further away than `wide`.
+        if wide >= radius || (best.is_some() && limit <= wide) { break }
+        wide = lower(wide * 2.0, radius)
+    }
+    best
+}
+
+/// From a point to a box around something. 0 inside.
+priv fn gap_to_box(b: Bounds, at: math.Vec3) -> f32 {
+    size(upper3(upper3(b.min.sub(at), at.sub(b.max)), math.Vec3.ZERO))
+}
+
+/// From a point to the surface of a collider, or more than `limit` when it is further away.
+priv fn distance_to(lib: Library, c: ColliderData, core: [math.Vec3], at: math.Vec3, limit: f32) -> f32 {
+    let place = Pose.at(at).frame().of_in(c.frame)
+    if !c.solid.kind.is_ground() { return upper(closest(lib.core(c.solid), core, place).distance - c.solid.radius, 0.0) }
+    let least = std.f32.INFINITY
+    lib.near_triangles(c.solid, Bounds.around(place.pos, math.Vec3.splat(limit))) { i =>
+        let t = lib.tri(c.solid, i)
+        let corners: [math.Vec3; 3] = [t.a, t.b, t.c]
+        least = lower(least, closest(corners, core, place).distance)
+    }
+    least
 }
 
 /// The colliders that a shape overlaps.
@@ -273,4 +478,30 @@ priv fn reaches(lib: Library, c: ColliderData, p: Probe, f: Frame, bounds: Bound
         }
     }
     any
+}
+
+/// Where two shapes touch, for tools and tests: the points, their normals and the gaps between the
+/// surfaces, as the solver sees them. `b` stands at `place` as seen from `a`, and the normals point from
+/// `a` to `b`. Points up to `margin` apart count too. Of the two, `a` may be a mesh or a field.
+pub fn Space.contacts_of(mut s: Space, a: Shape, b: Shape, place: Pose, margin: f32) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for shape in [a, b] {
+        if flaw_of(s, shape) is .Some(what) {
+            complain(mut s, "contacts_of", what, "Give both shapes a size above 0")
+            return out
+        }
+    }
+    let (x, y) = (s.lib.solid(a), s.lib.solid(b))
+    if y.kind.is_ground() { return out }
+    if x.kind.is_ground() {
+        collide_ground(s.lib, x, y, place.frame(), margin, mut out)
+    } else if x.kind.rank() >= y.kind.rank() {
+        collide_convex(s.lib, x, y, place.frame(), margin, mut out)
+    } else {
+        // The solver keeps the later kind first. Turned round, the answer is the same.
+        let back = Pose { pos: turn_back(place.rotation, place.pos.neg()), rotation: place.rotation.conjugate() }
+        collide_convex(s.lib, y, x, back.frame(), margin, mut out)
+        for i in 0..out.len() { out[i] = Spot { normal: turn(place.rotation, out[i].normal).neg(), at: place.point(out[i].at), ..out[i] } }
+    }
+    out
 }

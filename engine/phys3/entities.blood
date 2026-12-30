@@ -26,6 +26,8 @@ pub struct RigidBody {
     pub turns: bool = true
     /// True keeps it from jumping over moving bodies too.
     pub bullet: bool = false
+    /// How fast time runs for it, see `BodyDesc.time`.
+    pub time: f32 = 1.0
 }
 
 /// A body that never moves, for the level.
@@ -37,17 +39,24 @@ pub fn RigidBody.kinematic() -> RigidBody { RigidBody { kind: .Kinematic } }
 /// A character that walks on the level. Its transform is where its feet are.
 ///
 /// It is moved by `walk`, and it needs no `RigidBody`. A game sets `wish` and `jump`, and reads the rest.
-/// It is not in the space, so sensors do not see it. Ask `space.overlapping` where it stands.
+/// It pushes the bodies it runs into, its weight presses on what it stands on, and sensors report it in
+/// `Contacts.entered` and `Contacts.left` like any body. Rays do not see it: ask `space.overlapping`, or
+/// give it a kinematic `RigidBody` with a capsule as well.
 @derive(Copy, sack.Component)
 pub struct Walker {
-    /// From the ground to the top, in metres.
+    /// How tall it wants to be, from the ground to the top, in metres. 1.1 crouches.
     pub height: f32 = 1.8
+    /// How tall it is. It stays low while there is no room above it.
+    pub tall: f32 = 1.8
     pub radius: f32 = 0.3
     /// It walks up steps this high.
     pub step: f32 = 0.35
     /// The steepest slope it stands on, in radians.
     pub slope: f32 = 0.85
     pub gravity: f32 = 1.0
+    /// Kilograms, and the hardest it pushes in newtons.
+    pub mass: f32 = 80.0
+    pub strength: f32 = 500.0
     /// The velocity it wants along the ground. Its `Y` does not count.
     pub wish: math.Vec3 = math.Vec3.ZERO
     /// Set a speed to jump with. It goes back to 0 once the walker has left the ground.
@@ -85,6 +94,9 @@ pub struct Contacts {
     pub entered: Vec<EntityTouch> = []
     pub left: Vec<EntityTouch> = []
     pub hits: Vec<EntityHit> = []
+    /// The walkers inside sensors, from the last step and for this one.
+    priv inside: Vec<EntityTouch> = []
+    priv now: Vec<EntityTouch> = []
 }
 
 /// One entity in the space, with the components as the simulation last left them. A difference is
@@ -201,8 +213,14 @@ impl sack.Dump for Links {
 /// Runs this module's systems in order. Call it once from `fixed_update`:
 /// `phys3.step(mut w.physics, mut w.transform, w.ids, cx.time, mut cx.run)`.
 pub fn step(mut part: Part, mut transform: sack.Store<sack.Transform3>, ids: sack.Entities, time: sack.Time, mut run: sack.Schedule) {
-    Unbound_for_simulate(mut run, mut transform, mut part.body, part.collider, mut part.space, mut part.links, mut part.contacts, ids, time)
-    Unbound_for_walk(mut run, mut transform, mut part.walker, part.space, part.links, time)
+    step_for(mut part, mut transform, ids, mut run, time.dt)
+}
+
+/// `step` with seconds of the game's own: half of `time.dt` for slow motion, 0 to hold the picture. To slow
+/// everything but one, give the others `phys3.RigidBody { time: 0.3 }` and leave the one alone.
+pub fn step_for(mut part: Part, mut transform: sack.Store<sack.Transform3>, ids: sack.Entities, mut run: sack.Schedule, seconds: f32) {
+    Unbound_for_simulate(mut run, mut transform, mut part.body, part.collider, mut part.space, mut part.links, mut part.contacts, ids, seconds)
+    Unbound_for_walk(mut run, mut transform, mut part.walker, mut part.space, part.links, mut part.contacts, seconds)
 }
 
 /// Brings what the game changed into the space, moves it ahead by one step, and writes back where
@@ -210,10 +228,10 @@ pub fn step(mut part: Part, mut transform: sack.Store<sack.Transform3>, ids: sac
 @derive(sack.Unbound)
 pub fn simulate(
     mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<RigidBody>, collider: sack.Store<Collider>
-    mut space: Space, mut links: Links, mut contacts: Contacts, ids: sack.Entities, time: sack.Time
+    mut space: Space, mut links: Links, mut contacts: Contacts, ids: sack.Entities, seconds: f32
 ) {
-    take_edits(transform, body, collider, mut space, mut links, ids, time.dt)
-    space.step(time.dt)
+    take_edits(transform, body, collider, mut space, mut links, ids, seconds)
+    space.step(seconds)
     for i in 0..links.links.len() {
         let k = links.links[i]
         let .Some(now) = space.body(k.body) else { continue }
@@ -274,6 +292,7 @@ priv fn take_edits(
             }
         }
         if body.get(k.entity) is .Some(b) {
+            if b.time != k.rigid.time { space.set_time(k.body, b.time) }
             if b.velocity != k.rigid.velocity || b.spin != k.rigid.spin { space.set_velocity(k.body, b.velocity, b.spin) }
             if b.gravity != k.rigid.gravity || b.drag != k.rigid.drag || b.spin_drag != k.rigid.spin_drag { space.set_drag(k.body, b.gravity, b.drag, b.spin_drag) }
             links.links[i].rigid = b.to_owned()
@@ -283,7 +302,7 @@ priv fn take_edits(
         if link_of(links, e).is_none() && ids.alive(e) {
             let desc = BodyDesc {
                 kind: b.kind, pos: t.pos, rotation: t.rotation, velocity: b.velocity, spin: b.spin, gravity: b.gravity
-                drag: b.drag, spin_drag: b.spin_drag, mass: b.mass, turns: b.turns, bullet: b.bullet
+                drag: b.drag, spin_drag: b.spin_drag, mass: b.mass, turns: b.turns, bullet: b.bullet, time: b.time
             }
             let id = space.add(desc, c)
             add_link(mut links, Link { entity: e, body: id, pos: t.pos, rotation: t.rotation, rigid: b, collider: c })
@@ -316,23 +335,32 @@ priv fn name_touches(links: Links, from: Vec<Touch>, mut to: Vec<EntityTouch>) {
 
 /// Moves every walker: over the ground as it wishes, and through the air as gravity says.
 @derive(sack.Unbound)
-pub fn walk(mut transform: sack.Store<sack.Transform3>, mut walker: sack.Store<Walker>, space: Space, links: Links, time: sack.Time) {
+pub fn walk(
+    mut transform: sack.Store<sack.Transform3>, mut walker: sack.Store<Walker>, mut space: Space, links: Links, mut contacts: Contacts, seconds: f32
+) {
+    contacts.now.clear()
     sack.both(mut transform, mut walker) { e, mut t, mut w =>
         let m = Mover {
-            height: w.height, radius: w.radius, step: w.step, slope: w.slope, filter: Filter { skip: links.body_of(e) }
+            height: w.tall, radius: w.radius, mass: w.mass, strength: w.strength, step: w.step, slope: w.slope, filter: Filter { skip: links.body_of(e) }
             velocity: w.velocity, grounded: w.grounded, ground: w.ground, ground_normal: w.ground_normal
         }
         m.stand_at(t.pos)
-        let up = if w.grounded { 0.0 } else { w.velocity.y + space.gravity.y * w.gravity * time.dt }
+        if w.height != w.tall { let _ = space.set_height(mut m, w.height) }
+        w.tall = m.height
+        let up = if w.grounded { 0.0 } else { w.velocity.y + space.gravity.y * w.gravity * seconds }
         if w.jump > 0.0 && w.grounded {
             up = w.jump
             w.jump = 0.0
         }
-        space.move_character(mut m, math.Vec3.new(w.wish.x, up, w.wish.z), time.dt)
+        space.walk(mut m, math.Vec3.new(w.wish.x, up, w.wish.z), seconds)
         t.pos = m.feet()
         w.velocity = m.velocity
         w.grounded = m.grounded
         w.ground = m.ground
         w.ground_normal = m.ground_normal
+        for c in m.sensors { if space.body_of(c) is .Some(b) && links.entity_of(b) is .Some(zone) { contacts.now.push(EntityTouch { a: zone, b: e }) } }
     }
+    for x in contacts.now { if !contacts.inside.contains(x) { contacts.entered.push(x) } }
+    for x in contacts.inside { if !contacts.now.contains(x) { contacts.left.push(x) } }
+    std.mem.swap(mut contacts.inside, mut contacts.now)
 }

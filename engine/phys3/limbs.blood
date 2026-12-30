@@ -1,0 +1,700 @@
+/// Joints solved all at once.
+///
+/// Bodies and joints that hang together without a loop form a tree, like a chain or a ragdoll. The
+/// equations of a tree can be solved exactly, from the leaves to the root and back, in a time that grows
+/// with the number of joints and no faster (Baraff, "Linear-time dynamics using Lagrange multipliers",
+/// 1996). A light link then carries a heavy load as well as a heavy link does. A joint that closes a loop
+/// is solved on its own before the tree.
+namespace phys3
+
+/// One joint of a tree, seen from the body it carries.
+@derive(Copy)
+priv struct Limb {
+    /// `NONE` for the root of a tree that hangs on nothing.
+    priv joint: u32
+    /// Places in the seam. The parent is nearer to the root.
+    priv child: u32
+    priv parent: u32
+    priv child_is_b: bool
+    /// True for the first limb of a tree.
+    priv starts: bool
+}
+
+/// The rows of one joint: up to six directions in which it may not give way.
+@derive(Copy)
+priv struct LimbRows {
+    priv count: u64
+    /// The direction of the push, and what it does to the turning of each body.
+    priv line: [math.Vec3; 6]
+    priv arm_a: [math.Vec3; 6]
+    priv arm_b: [math.Vec3; 6]
+    /// The speed a row should have, or the change it needs.
+    priv goal: [f32; 6]
+    /// Rows from this one on are limits, which only push.
+    priv limits: u64
+}
+
+priv const NO_ROWS: LimbRows = LimbRows {
+    count: 0, line: [math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 6], arm_a: [math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 6]
+    arm_b: [math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }; 6], goal: [0.0; 6], limits: 0
+}
+
+/// The factored blocks of one limb.
+@derive(Copy)
+priv struct LimbWork {
+    priv rows: LimbRows
+    /// Whether the rows ask for a speed, from which the speed they have now is taken off. If not, their
+    /// goals are the changes they need.
+    priv moving: bool
+    /// `jc` and `jp` are the rows as the child and the parent feel them. `x` is the child's answer to `jc`.
+    priv jp: [f64; 36]
+    priv x: [f64; 36]
+    priv s: [f64; 36]
+    priv y: [f64; 6]
+    priv rest: [f64; 6]
+    priv push: [f64; 6]
+    /// The motor, when the joint has one: its direction, and how much push it has left either way.
+    priv motor: LimbMotor
+}
+
+/// A motor is one more row until it would need more than its strength. Then it pushes with all it has.
+@derive(Copy)
+priv struct LimbMotor {
+    /// True while it is the last of the fixed rows.
+    priv row: bool
+    priv line: math.Vec3
+    priv arm_a: math.Vec3
+    priv arm_b: math.Vec3
+    priv low: f32
+    priv high: f32
+    /// Its push when it is not a row.
+    priv full: f32
+}
+
+priv const NO_MOTOR: LimbMotor = LimbMotor {
+    row: false, line: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, arm_a: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, arm_b: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, low: 0.0, high: 0.0, full: 0.0
+}
+
+priv const NO_LIMB_WORK: LimbWork = LimbWork { motor: NO_MOTOR, rows: NO_ROWS, moving: false, jp: [0.0; 36], x: [0.0; 36], s: [0.0; 36], y: [0.0; 6], rest: [0.0; 6], push: [0.0; 6] }
+
+/// What is known about a body while its tree is solved.
+@derive(Copy)
+priv struct LimbBody {
+    /// Its mass and inertia, with everything it carries.
+    priv d: [f64; 36]
+    priv g: [f64; 6]
+    /// How its motion changes.
+    priv dv: [f64; 6]
+}
+
+/// Memory for the trees.
+priv struct Trees {
+    priv limbs: Vec<Limb> = []
+    /// Joints that close a loop.
+    priv loose: Vec<u32> = []
+    priv works: Vec<LimbWork> = []
+    priv bodies: Vec<LimbBody> = []
+    priv head: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv known: Vec<bool> = []
+    priv taken: Vec<bool> = []
+    /// The mass matrix of each body, and whether a contact acts on it.
+    priv weights: Vec<[f64; 36]> = []
+    priv touched: Vec<bool> = []
+    priv energy: Vec<f64> = []
+    priv whirls: Vec<Whirl> = []
+    /// For each place in the seam, whether that body can move.
+    priv movers: Vec<bool> = []
+}
+
+/// Sorts the live joints into trees. `s` gives the places of the bodies in the seam.
+priv fn grow_trees(s: Space, live: Vec<u32>, seam: Worker, mut t: Trees) {
+    t.limbs.clear()
+    t.loose.clear()
+    t.head.clear()
+    t.next.clear()
+    t.known.clear()
+    t.taken.clear()
+    t.movers.clear()
+    t.weights.clear()
+    t.touched.clear()
+    if live.is_empty() { return }
+    for i in 0..seam.motions.len() {
+        t.head.push(NONE)
+        // What cannot move holds a tree and is never a part of one.
+        t.known.push(seam.hefts[i].inv_mass == 0.0)
+        t.movers.push(seam.hefts[i].inv_mass > 0.0)
+        t.weights.push(weight_of(seam.hefts[i]))
+        t.touched.push(false)
+    }
+    for k in 0..live.len() {
+        t.taken.push(false)
+        t.next.push(NONE)
+        t.next.push(NONE)
+    }
+    // From the last to the first, so that each body's list runs in the order of the joints.
+    for back in 0..live.len() {
+        let k = live.len() - 1 - back
+        let (a, b) = ends_of(s, live[k])
+        t.next[2 * k] = t.head[a.to_u64()]
+        t.head[a.to_u64()] = (2 * k).to_u32()
+        t.next[2 * k + 1] = t.head[b.to_u64()]
+        t.head[b.to_u64()] = (2 * k + 1).to_u32()
+    }
+    for k in 0..live.len() {
+        let (a, b) = ends_of(s, live[k])
+        let (fixed_a, fixed_b) = (seam.hefts[a.to_u64()].inv_mass == 0.0, seam.hefts[b.to_u64()].inv_mass == 0.0)
+        if fixed_a == fixed_b || t.known[(if fixed_a { b } else { a }).to_u64()] { continue }
+        t.taken[k] = true
+        t.known[(if fixed_a { b } else { a }).to_u64()] = true
+        let first = t.limbs.len()
+        t.limbs.push(Limb { joint: live[k], child: if fixed_a { b } else { a }, parent: if fixed_a { a } else { b }, child_is_b: fixed_a, starts: true })
+        spread_tree(s, live, mut t, first)
+    }
+    for k in 0..live.len() {
+        let (a, _) = ends_of(s, live[k])
+        if t.taken[k] || t.known[a.to_u64()] { continue }
+        t.known[a.to_u64()] = true
+        let first = t.limbs.len()
+        t.limbs.push(Limb { joint: NONE, child: a, parent: 0, child_is_b: true, starts: true })
+        spread_tree(s, live, mut t, first)
+    }
+    for k in 0..live.len() { if !t.taken[k] { t.loose.push(live[k]) } }
+}
+
+@inline
+priv fn ends_of(s: Space, joint: u32) -> (u32, u32) {
+    let (a, b) = (s.joints[joint.to_u64()].a.to_u64(), s.joints[joint.to_u64()].b.to_u64())
+    (place_in(s.bodies[a], true).to_u32(), place_in(s.bodies[b], true).to_u32())
+}
+
+/// Adds everything that hangs on the limbs from `first` on.
+priv fn spread_tree(s: Space, live: Vec<u32>, mut t: Trees, first: u64) {
+    let at = first
+    while at < t.limbs.len() {
+        let body = t.limbs[at].child
+        let link = t.head[body.to_u64()]
+        while link != NONE {
+            let k = link.to_u64() / 2
+            let (a, b) = ends_of(s, live[k])
+            let other = if link % 2 == 0 { b } else { a }
+            if !t.taken[k] && !t.known[other.to_u64()] {
+                t.taken[k] = true
+                t.known[other.to_u64()] = true
+                t.limbs.push(Limb { joint: live[k], child: other, parent: body, child_is_b: link % 2 == 0, starts: false })
+            }
+            link = t.next[link.to_u64()]
+        }
+        at += 1
+    }
+}
+
+priv fn add_row(mut r: LimbRows, line: math.Vec3, arm_a: math.Vec3, arm_b: math.Vec3, goal: f32) {
+    if r.count == 6 { return }
+    let i = r.count
+    r.line[i] = line
+    r.arm_a[i] = arm_a
+    r.arm_b[i] = arm_b
+    r.goal[i] = goal
+    r.count += 1
+}
+
+/// How fast a row opens now.
+@inline
+priv fn row_speed(r: LimbRows, i: u64, a: Motion, b: Motion) -> f32 {
+    r.line[i].dot(b.v.sub(a.v)) + r.arm_b[i].dot(b.w) - r.arm_a[i].dot(a.w)
+}
+
+/// How a joint stands when its bodies have come this far.
+@derive(Copy)
+priv struct Stance {
+    /// From the joint on the first body to the joint on the second.
+    priv gap: math.Vec3
+    priv ra: math.Vec3
+    priv rb: math.Vec3
+    priv fa: math.Quat
+    priv fb: math.Quat
+    /// The axis as each body has it.
+    priv u: math.Vec3
+    priv v: math.Vec3
+}
+
+priv fn stance_of(j: Joint, a: Motion, b: Motion, ba: BodyData, bb: BodyData) -> Stance {
+    let (qa, qb) = (spin_by(ba.pose.rotation, a.da), spin_by(bb.pose.rotation, b.da))
+    let (ra, rb) = (turn(qa, j.pa), turn(qb, j.pb))
+    let (fa, fb) = (qa.mul(j.qa), qb.mul(j.qb))
+    Stance {
+        gap: bb.center.sub(ba.center).add(b.dx.sub(a.dx)).add(rb.sub(ra)), ra, rb, fa, fb
+        u: turn(fa, math.Vec3.X), v: turn(fb, math.Vec3.X)
+    }
+}
+
+/// A limit joins the rows when it is passed, or for speeds when it would be passed in this substep.
+/// `room` is what is left before it.
+priv fn add_limit(mut r: LimbRows, line: math.Vec3, arm_a: math.Vec3, arm_b: math.Vec3, room: f32, a: Motion, b: Motion, inv_h: f32, mend: bool) {
+    if mend {
+        if room < 0.0 { add_row(mut r, line, arm_a, arm_b, -room) }
+        return
+    }
+    let goal = -upper(room, 0.0) * inv_h
+    if line.dot(b.v.sub(a.v)) + arm_b.dot(b.w) - arm_a.dot(a.w) < goal { add_row(mut r, line, arm_a, arm_b, goal) }
+}
+
+/// The rows of a joint as it stands. For speeds they ask that nothing gives way. With `mend` they ask for
+/// the way that closes every gap.
+priv fn rows_of(j: Joint, p: Stance, a: Motion, b: Motion, inv_h: f32, mend: bool) -> LimbRows {
+    let r = NO_ROWS
+    let none = math.Vec3.ZERO
+    let k: f32 = if mend { -1.0 } else { 0.0 }
+    let far = p.ra.add(p.gap)
+    if j.kind == .Slider {
+        let t1 = across(p.u)
+        for t in [t1, p.u.cross(t1)] { add_row(mut r, t, far.cross(t), p.rb.cross(t), k * t.dot(p.gap)) }
+    } else {
+        for t in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { add_row(mut r, t, p.ra.cross(t), p.rb.cross(t), k * t.dot(p.gap)) }
+    }
+    if j.kind == .Fixed || j.kind == .Slider {
+        let error = turn_vector(p.fb.mul(p.fa.conjugate()))
+        for t in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { add_row(mut r, none, t, t, k * t.dot(error)) }
+    } else if j.kind == .Hinge {
+        let error = p.u.cross(p.v)
+        let t1 = across(p.u)
+        for t in [t1, p.u.cross(t1)] { add_row(mut r, none, t, t, k * t.dot(error)) }
+    }
+    r.limits = r.count
+    if j.limited && (j.kind == .Hinge || j.kind == .Cone) {
+        let axis = if j.kind == .Cone { unit_or(p.u.add(p.v), p.u) } else { p.u }
+        let angle = twist_of(p.fa, p.fb)
+        // At most one of the two can be reached, unless they are the same.
+        if angle - j.lo < j.hi - angle { add_limit(mut r, none, axis, axis, angle - j.lo, a, b, inv_h, mend) }
+            else { add_limit(mut r, none, axis.neg(), axis.neg(), j.hi - angle, a, b, inv_h, mend) }
+    } else if j.limited && j.kind == .Slider {
+        let at = p.u.dot(p.gap)
+        if at - j.lo < j.hi - at { add_limit(mut r, p.u, far.cross(p.u), p.rb.cross(p.u), at - j.lo, a, b, inv_h, mend) }
+            else { add_limit(mut r, p.u.neg(), far.cross(p.u).neg(), p.rb.cross(p.u).neg(), j.hi - at, a, b, inv_h, mend) }
+    }
+    if j.kind == .Cone {
+        let c = p.u.cross(p.v)
+        let n = size(c)
+        // Turning against `c` brings the axes together.
+        if n > 1.0e-5 { add_limit(mut r, none, c.scale(-1.0 / n), c.scale(-1.0 / n), j.swing - std.f32.atan2(n, p.u.dot(p.v)), a, b, inv_h, mend) }
+    }
+    r
+}
+
+/// Factors the leading `n` rows and columns of a symmetric matrix into `l * transpose(l)`, in place.
+priv fn factor(mut m: [f64], n: u64) {
+    for j in 0..n {
+        let sum = m[j * 6 + j]
+        for k in 0..j { sum -= m[j * 6 + k] * m[j * 6 + k] }
+        let root = std.f64.sqrt(std.f64.max(sum, 1.0e-18))
+        m[j * 6 + j] = root
+        for i in (j + 1)..n {
+            let x = m[i * 6 + j]
+            for k in 0..j { x -= m[i * 6 + k] * m[j * 6 + k] }
+            m[i * 6 + j] = x / root
+        }
+    }
+}
+
+/// Solves for one right side with a factored matrix, in place.
+priv fn solve_with(l: [f64], n: u64, mut v: [f64]) {
+    for i in 0..n {
+        let x = v[i]
+        for k in 0..i { x -= l[i * 6 + k] * v[k] }
+        v[i] = x / l[i * 6 + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        let x = v[i]
+        for k in (i + 1)..n { x -= l[k * 6 + i] * v[k] }
+        v[i] = x / l[i * 6 + i]
+    }
+}
+
+/// Row `i` as the first or the second body of the joint feels it: three parts of push, three of turn.
+@inline
+priv fn felt(r: LimbRows, i: u64, by_b: bool) -> [f64; 6] {
+    let sign: f32 = if by_b { 1.0 } else { -1.0 }
+    let l = r.line[i].scale(sign)
+    let t = (if by_b { r.arm_b[i] } else { r.arm_a[i] }).scale(sign)
+    [l.x.to_f64(), l.y.to_f64(), l.z.to_f64(), t.x.to_f64(), t.y.to_f64(), t.z.to_f64()]
+}
+
+/// The mass and the inertia of a body as one matrix.
+priv fn weight_of(h: Heft) -> [f64; 36] {
+    let d: [f64; 36] = [0.0; 36]
+    if h.inv_mass == 0.0 { return d }
+    let m = 1.0 / h.inv_mass.to_f64()
+    for i in 0..3 { d[i * 6 + i] = m }
+    let i = h.inv_inertia.inverse()
+    if h.inv_inertia == Sym3.ZERO {
+        // A body that may not turn resists it a million times harder than it resists a push.
+        for k in 3..6 { d[k * 6 + k] = m * 1.0e6 }
+        return d
+    }
+    d[21] = i.xx.to_f64()
+    d[28] = i.yy.to_f64()
+    d[35] = i.zz.to_f64()
+    d[22] = i.xy.to_f64()
+    d[27] = i.xy.to_f64()
+    d[23] = i.xz.to_f64()
+    d[33] = i.xz.to_f64()
+    d[29] = i.yz.to_f64()
+    d[34] = i.yz.to_f64()
+    d
+}
+
+/// Solves every tree for speeds with which no joint gives way. `first` starts to count anew what the
+/// joints carry.
+priv fn solve_limbs(mut s: Space, mut t: Trees, mut work: Worker, h: f32, first: bool) {
+    if t.limbs.is_empty() { return }
+    if first { for l in t.limbs { if l.joint != NONE && s.joints[l.joint.to_u64()].motor.is_some() { s.joints[l.joint.to_u64()].drive = 0.0 } } }
+    solve_trees(s, mut t, work, 1.0 / h, false)
+    for i in 0..t.limbs.len() {
+        let l = t.limbs[i]
+        let (line, turned) = change_of(t, l.child)
+        work.motions[l.child.to_u64()].v = work.motions[l.child.to_u64()].v.add(line)
+        work.motions[l.child.to_u64()].w = work.motions[l.child.to_u64()].w.add(turned)
+        if l.joint == NONE { continue }
+        // What the joint carries in this substep, for `Space.joint`.
+        let load = math.Vec3.ZERO
+        for k in 0..t.works[i].rows.count { load = plus(load, t.works[i].rows.line[k], t.works[i].push[k].to_f32()) }
+        let at = l.joint.to_u64()
+        let motor = t.works[i].motor
+        s.joints[at].drive += motor.full + if motor.row { t.works[i].push[t.works[i].rows.limits - 1].to_f32() } else { 0.0 }
+        s.joints[at].line = if first { load } else { s.joints[at].line.add(load) }
+    }
+}
+
+/// `solve_limbs` for after the bodies have moved. The joints have come round on their arcs, so the speeds
+/// have to turn with them, and a joint does no work when it turns a speed. Solving alone would take a
+/// little energy away each time, and a pendulum would soon hang still. So a tree that hangs on something
+/// fixed, touches nothing and is not at a limit gets back what it lost.
+priv fn turn_limbs(mut s: Space, mut t: Trees, mut work: Worker, h: f32) {
+    if t.limbs.is_empty() { return }
+    t.energy.clear()
+    for l in t.limbs { t.energy.push(energy_of(t, work, l.child)) }
+    solve_limbs(mut s, mut t, mut work, h, false)
+    let from: u64 = 0
+    while from < t.limbs.len() {
+        let to = tree_end(t, from)
+        let anchor = t.limbs[from].parent.to_u64()
+        let free = t.limbs[from].joint != NONE && work.motions[anchor].v == math.Vec3.ZERO && work.motions[anchor].w == math.Vec3.ZERO
+        let (was, is_now) = (0.0f64, 0.0f64)
+        for i in from..to {
+            if t.works[i].motor.row || t.works[i].motor.full != 0.0 { free = false }
+            if t.touched[t.limbs[i].child.to_u64()] || t.works[i].rows.count > t.works[i].rows.limits { free = false }
+            was += t.energy[i]
+            is_now += energy_of(t, work, t.limbs[i].child)
+        }
+        if free && is_now > 0.0 && was > is_now {
+            let k = std.f64.min(std.f64.sqrt(was / is_now), 1.1).to_f32()
+            for i in from..to {
+                let c = t.limbs[i].child.to_u64()
+                work.motions[c].v = work.motions[c].v.scale(k)
+                work.motions[c].w = work.motions[c].w.scale(k)
+            }
+        }
+        from = to
+    }
+}
+
+priv fn energy_of(t: Trees, work: Worker, body: u32) -> f64 {
+    let m = work.motions[body.to_u64()]
+    let k = t.weights[body.to_u64()]
+    let v = [m.v.x.to_f64(), m.v.y.to_f64(), m.v.z.to_f64(), m.w.x.to_f64(), m.w.y.to_f64(), m.w.z.to_f64()]
+    let sum = 0.0
+    for i in 0..6 { for q in 0..6 { sum += v[i] * k[i * 6 + q] * v[q] } }
+    sum
+}
+
+/// The fastest that any joint of the trees gives way now, in metres a second. After a hard contact this is
+/// large, because the contact stopped one body and not what hangs on it.
+priv fn limb_slack(t: Trees, work: Worker) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..t.limbs.len() {
+        let l = t.limbs[i]
+        if l.joint == NONE { continue }
+        let (a, b) = (if l.child_is_b { l.parent } else { l.child }, if l.child_is_b { l.child } else { l.parent })
+        for k in 0..std.num.min(t.works[i].rows.limits, 3) {
+            most = upper(most, row_speed(t.works[i].rows, k, work.motions[a.to_u64()], work.motions[b.to_u64()]).abs())
+        }
+    }
+    most
+}
+
+/// Closes the gaps that opened while the bodies moved. A body that turns takes its joints round on an
+/// arc, and the solver moved them along a straight line. This moves the bodies and leaves their speeds.
+priv fn mend_limbs(s: Space, mut t: Trees, mut work: Worker) {
+    if t.limbs.is_empty() { return }
+    t.whirls.clear()
+    let from: u64 = 0
+    while from < t.limbs.len() {
+        let to = tree_end(t, from)
+        if t.limbs[from].joint == NONE { t.whirls.push(whirl_of(s, t, work, from, to)) }
+        from = to
+    }
+    for _ in 0..3 {
+        solve_trees(s, mut t, work, 1.0, true)
+        let most: f32 = 0.0
+        for i in 0..t.limbs.len() {
+            let c = t.limbs[i].child.to_u64()
+            let (line, turned) = change_of(t, t.limbs[i].child)
+            work.motions[c].dx = work.motions[c].dx.add(line)
+            work.motions[c].da = turn_vector(spin_by(spin_by(math.Quat.IDENTITY, work.motions[c].da), turned))
+            most = upper(most, upper(size(line), size(turned)))
+        }
+        // Each round squares the error, so after a small step there is nothing left.
+        if most < 0.001 { break }
+    }
+    // The same speeds at other places are another turning momentum. A tree that hangs on nothing gets
+    // back what it lost, by turning as one piece, which no joint notices.
+    from = 0
+    let k: u64 = 0
+    while from < t.limbs.len() {
+        let to = tree_end(t, from)
+        if t.limbs[from].joint == NONE {
+            let was = t.whirls[k]
+            let now = whirl_of(s, t, work, from, to)
+            let w = now.inertia.inverse().apply(was.momentum.sub(now.momentum))
+            // Under a contact this would work against it, and the tree would never lie still.
+            for i in from..to { if t.touched[t.limbs[i].child.to_u64()] { w = math.Vec3.ZERO } }
+            for i in from..to {
+                let c = t.limbs[i].child.to_u64()
+                work.motions[c].v = work.motions[c].v.add(w.cross(center_of(s, work, c).sub(now.center)))
+                work.motions[c].w = work.motions[c].w.add(w)
+            }
+            k += 1
+        }
+        from = to
+    }
+}
+
+/// The place in `limbs` after the last limb of the tree that starts at `from`.
+priv fn tree_end(t: Trees, from: u64) -> u64 {
+    let to = from + 1
+    while to < t.limbs.len() && !t.limbs[to].starts { to += 1 }
+    to
+}
+
+/// How a tree turns around its center of mass.
+@derive(Copy)
+priv struct Whirl {
+    priv center: math.Vec3
+    priv momentum: math.Vec3
+    priv inertia: Sym3
+}
+
+@inline
+priv fn center_of(s: Space, work: Worker, at: u64) -> math.Vec3 { s.bodies[work.hefts[at].body.to_u64()].center.add(work.motions[at].dx) }
+
+priv fn whirl_of(s: Space, t: Trees, work: Worker, from: u64, to: u64) -> Whirl {
+    let (mass, sum) = (0.0f32, math.Vec3.ZERO)
+    // Distances from the first body keep the numbers small far from the origin.
+    let origin = center_of(s, work, t.limbs[from].child.to_u64())
+    for i in from..to {
+        let c = t.limbs[i].child.to_u64()
+        let m = 1.0 / work.hefts[c].inv_mass
+        mass += m
+        sum = plus(sum, center_of(s, work, c).sub(origin), m)
+    }
+    let center = origin.add(sum.scale(1.0 / mass))
+    let w = Whirl { center, momentum: math.Vec3.ZERO, inertia: Sym3.ZERO }
+    for i in from..to {
+        let c = t.limbs[i].child.to_u64()
+        let m = 1.0 / work.hefts[c].inv_mass
+        let r = center_of(s, work, c).sub(center)
+        let own = if work.hefts[c].inv_inertia == Sym3.ZERO { Sym3.ZERO } else { work.hefts[c].inv_inertia.inverse() }
+        w.momentum = w.momentum.add(r.cross(work.motions[c].v).scale(m)).add(own.apply(work.motions[c].w))
+        let far = r.dot(r)
+        w.inertia = w.inertia.add(own).add(Sym3 {
+            xx: m * (far - r.x * r.x), yy: m * (far - r.y * r.y), zz: m * (far - r.z * r.z)
+            xy: -m * r.x * r.y, xz: -m * r.x * r.z, yz: -m * r.y * r.z
+        })
+    }
+    w
+}
+
+/// How the motion of a body changes, as pushes and turns.
+priv fn change_of(t: Trees, body: u32) -> (math.Vec3, math.Vec3) {
+    let dv = t.bodies[body.to_u64()].dv
+    (math.Vec3 { x: dv[0].to_f32(), y: dv[1].to_f32(), z: dv[2].to_f32() }, math.Vec3 { x: dv[3].to_f32(), y: dv[4].to_f32(), z: dv[5].to_f32() })
+}
+
+/// Solves the trees, for a change of speed or with `mend` for a change of place.
+priv fn solve_trees(s: Space, mut t: Trees, work: Worker, inv_h: f32, mend: bool) {
+    while t.works.len() < t.limbs.len() { t.works.push(NO_LIMB_WORK) }
+    while t.bodies.len() < work.motions.len() { t.bodies.push(LimbBody { d: [0.0; 36], g: [0.0; 6], dv: [0.0; 6] }) }
+    for i in 0..t.limbs.len() {
+        let l = t.limbs[i]
+        if l.joint == NONE {
+            t.works[i].motor = NO_MOTOR
+            t.works[i].rows.count = 0
+            t.works[i].rows.limits = 0
+            continue
+        }
+        let j = l.joint.to_u64()
+        let (a, b) = (if l.child_is_b { l.parent } else { l.child }, if l.child_is_b { l.child } else { l.parent })
+        let (ba, bb) = (s.joints[j].a.to_u64(), s.joints[j].b.to_u64())
+        let p = stance_of(s.joints[j], work.motions[a.to_u64()], work.motions[b.to_u64()], s.bodies[ba], s.bodies[bb])
+        t.works[i].rows = rows_of(s.joints[j], p, work.motions[a.to_u64()], work.motions[b.to_u64()], inv_h, mend)
+        t.works[i].moving = !mend
+        t.works[i].motor = NO_MOTOR
+        if !mend && s.joints[j].motor is .Some(m) && (s.joints[j].kind == .Hinge || s.joints[j].kind == .Slider) {
+            start_motor(mut t.works[i], s.joints[j], p, m, work.motions[a.to_u64()], work.motions[b.to_u64()], 1.0 / inv_h)
+        }
+    }
+    load_bodies(mut t)
+    for round in 0..3 {
+        sweep_in(mut t, work.motions)
+        sweep_out(mut t)
+        // A limit that would have to pull lets go, and the tree is solved again without it.
+        let let_go = false
+        for i in 0..t.limbs.len() {
+            if t.limbs[i].joint == NONE { continue }
+            let motor = t.works[i].motor
+            if motor.row && round < 2 {
+                let push = t.works[i].push[t.works[i].rows.limits - 1].to_f32()
+                if push < motor.low || push > motor.high {
+                    t.works[i].motor.row = false
+                    t.works[i].motor.full = std.f32.clamp(push, motor.low, motor.high)
+                    t.works[i].rows.limits -= 1
+                    t.works[i].rows.count = t.works[i].rows.limits
+                    let_go = true
+                    continue
+                }
+            }
+            let kept = t.works[i].rows.limits
+            for k in t.works[i].rows.limits..t.works[i].rows.count {
+                if t.works[i].push[k] < 0.0 && round < 2 { let_go = true } else {
+                    if kept != k { copy_row(mut t.works[i].rows, k, kept) }
+                    kept += 1
+                }
+            }
+            t.works[i].rows.count = kept
+        }
+        if !let_go { break }
+        load_bodies(mut t)
+    }
+}
+
+/// Every body as it is alone, with what the motors push that have no strength left to choose.
+priv fn load_bodies(mut t: Trees) {
+    for l in t.limbs { t.bodies[l.child.to_u64()] = LimbBody { d: t.weights[l.child.to_u64()], g: [0.0; 6], dv: [0.0; 6] } }
+    for i in 0..t.limbs.len() {
+        let m = t.works[i].motor
+        if m.full == 0.0 { continue }
+        let l = t.limbs[i]
+        let (of_a, of_b) = (m.line.scale(-m.full), m.line.scale(m.full))
+        let (turn_a, turn_b) = (m.arm_a.scale(-m.full), m.arm_b.scale(m.full))
+        bear(mut t.bodies[l.child.to_u64()], if l.child_is_b { of_b } else { of_a }, if l.child_is_b { turn_b } else { turn_a })
+        if t.movers[l.parent.to_u64()] { bear(mut t.bodies[l.parent.to_u64()], if l.child_is_b { of_a } else { of_b }, if l.child_is_b { turn_a } else { turn_b }) }
+    }
+}
+
+priv fn bear(mut b: LimbBody, push: math.Vec3, turned: math.Vec3) {
+    let all: [f32; 6] = [push.x, push.y, push.z, turned.x, turned.y, turned.z]
+    for k in 0..6 { b.g[k] += all[k].to_f64() }
+}
+
+/// Gives a joint's motor its row. At a limit there is no place for both: a motor that pushes into the
+/// limit has nothing to do, and one that leaves it does so with all its strength.
+priv fn start_motor(mut w: LimbWork, j: Joint, p: Stance, m: Motor, a: Motion, b: Motion, h: f32) {
+    let most = m.strength.abs() * h
+    let slides = j.kind == .Slider
+    let motor = LimbMotor {
+        line: if slides { p.u } else { math.Vec3.ZERO }, arm_a: if slides { p.ra.add(p.gap).cross(p.u) } else { p.u }, arm_b: if slides { p.rb.cross(p.u) } else { p.u }
+        row: false, low: -most - j.drive, high: most - j.drive, full: 0.0
+    }
+    if w.rows.count == w.rows.limits {
+        add_row(mut w.rows, motor.line, motor.arm_a, motor.arm_b, m.speed)
+        w.rows.limits = w.rows.count
+        motor.row = true
+    } else {
+        let k = w.rows.limits
+        let away = if w.rows.line[k].dot(motor.line) + w.rows.arm_b[k].dot(motor.arm_b) > 0.0 { 1.0f32 } else { -1.0 }
+        let now = motor.line.dot(b.v.sub(a.v)) + motor.arm_b.dot(b.w) - motor.arm_a.dot(a.w)
+        if (m.speed - now) * away > 0.0 && m.speed * away > 0.0 { motor.full = if away > 0.0 { motor.high } else { motor.low } }
+    }
+    w.motor = motor
+}
+
+priv fn copy_row(mut r: LimbRows, from: u64, to: u64) {
+    r.line[to] = r.line[from]
+    r.arm_a[to] = r.arm_a[from]
+    r.arm_b[to] = r.arm_b[from]
+    r.goal[to] = r.goal[from]
+}
+
+/// From the leaves to the roots: each body takes on what it carries.
+priv fn sweep_in(mut t: Trees, motions: Vec<Motion>) {
+    for back in 0..t.limbs.len() {
+        let i = t.limbs.len() - 1 - back
+        let l = t.limbs[i]
+        let c = l.child.to_u64()
+        factor(mut t.bodies[c].d, 6)
+        let y = t.bodies[c].g
+        solve_with(t.bodies[c].d, 6, mut y)
+        t.works[i].y = y
+        if l.joint == NONE { continue }
+        let n = t.works[i].rows.count
+        let (a, b) = (if l.child_is_b { l.parent } else { l.child }, if l.child_is_b { l.child } else { l.parent })
+        let p = l.parent.to_u64()
+        let jc: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        let jp: [[f64; 6]; 6] = [[0.0; 6]; 6]
+        for r in 0..n {
+            jc[r] = felt(t.works[i].rows, r, l.child_is_b)
+            jp[r] = felt(t.works[i].rows, r, !l.child_is_b)
+            let x = jc[r]
+            solve_with(t.bodies[c].d, 6, mut x)
+            for k in 0..6 { t.works[i].x[r * 6 + k] = x[k] }
+            let now = if t.works[i].moving { row_speed(t.works[i].rows, r, motions[a.to_u64()], motions[b.to_u64()]) } else { 0.0 }
+            let want = (t.works[i].rows.goal[r] - now).to_f64()
+            for k in 0..6 { want -= jc[r][k] * y[k] }
+            t.works[i].rest[r] = want
+        }
+        for r in 0..n { for q in 0..=r {
+            let sum = if r == q { 1.0e-12 } else { 0.0 }
+            for k in 0..6 { sum += jc[r][k] * t.works[i].x[q * 6 + k] }
+            t.works[i].s[r * 6 + q] = sum
+        } }
+        factor(mut t.works[i].s, n)
+        for r in 0..n { for k in 0..6 { t.works[i].jp[r * 6 + k] = jp[r][k] } }
+        if !t.movers[l.parent.to_u64()] { continue }
+        // The parent feels the child through the joint.
+        let push = t.works[i].rest
+        solve_with(t.works[i].s, n, mut push)
+        for k in 0..6 {
+            let column: [f64; 6] = [0.0; 6]
+            for r in 0..n { column[r] = jp[r][k] }
+            solve_with(t.works[i].s, n, mut column)
+            for m in 0..6 {
+                let sum = 0.0
+                for r in 0..n { sum += jp[r][m] * column[r] }
+                t.bodies[p].d[m * 6 + k] += sum
+            }
+            let sum = 0.0
+            for r in 0..n { sum += jp[r][k] * push[r] }
+            t.bodies[p].g[k] += sum
+        }
+    }
+}
+
+/// From the roots to the leaves: each joint learns its push, and each body its new motion.
+priv fn sweep_out(mut t: Trees) {
+    for i in 0..t.limbs.len() {
+        let l = t.limbs[i]
+        let n = t.works[i].rows.count
+        let push = t.works[i].rest
+        if l.joint != NONE && t.movers[l.parent.to_u64()] {
+            let dv = t.bodies[l.parent.to_u64()].dv
+            for r in 0..n { for k in 0..6 { push[r] -= t.works[i].jp[r * 6 + k] * dv[k] } }
+        }
+        solve_with(t.works[i].s, n, mut push)
+        t.works[i].push = push
+        let dv = t.works[i].y
+        for r in 0..n { for k in 0..6 { dv[k] += t.works[i].x[r * 6 + k] * push[r] } }
+        t.bodies[l.child.to_u64()].dv = dv
+    }
+}

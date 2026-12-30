@@ -4,13 +4,14 @@
 /// return to it: the run goes on exactly as it did. The copy holds the level's meshes too.
 namespace phys3
 
-/// Names a body. It goes stale when the body is removed, and never names a later one.
+/// Names a body. It goes stale when the body is removed, and never names a later one, nor a body of
+/// another space. A clone of a space knows the ids of the original.
 @derive(Copy, Eq, Show)
-pub struct BodyId { priv index: u32, priv gen: u32 }
+pub struct BodyId { priv index: u32, priv gen: u32, priv owner: u32 }
 
 /// Names a collider, which is one shape of a body.
 @derive(Copy, Eq, Show)
-pub struct ColliderId { priv index: u32, priv gen: u32 }
+pub struct ColliderId { priv index: u32, priv gen: u32, priv owner: u32 }
 
 /// What moves a body.
 @derive(Copy, Eq, Show, sack.Dump)
@@ -46,6 +47,10 @@ pub struct BodyDesc {
     /// True also keeps it from jumping over moving bodies. No body jumps over the level.
     pub bullet: bool = false
     pub sleeps: bool = true
+    /// How fast time runs for it: 1 is normal, 0.25 is slow motion and 0 stands still. `velocity` stays its
+    /// own, so a body at 0.25 with a velocity of 8 gets 2 metres further in a second. Others feel it as
+    /// heavier, by 1 over the square: 16 times at 0.25.
+    pub time: f32 = 1.0
 }
 
 /// How a surface feels.
@@ -85,6 +90,8 @@ pub struct Collider {
 @derive(Copy)
 priv struct BodyData {
     priv gen: u32
+    /// The mark of the space when the body came. It tells ids of other spaces apart.
+    priv owner: u32
     priv alive: bool
     priv kind: BodyKind
     priv pose: Pose
@@ -106,6 +113,11 @@ priv struct BodyData {
     priv drag: f32
     priv spin_drag: f32
     priv given_mass: Option<f32>
+    /// Its share of time. `velocity` and `spin` above are as the world sees them, with this in them.
+    priv time: f32
+    /// Its own velocity and spin while its time stands still.
+    priv held_velocity: math.Vec3
+    priv held_spin: math.Vec3
     priv turns: bool
     priv bullet: bool
     priv sleeps: bool
@@ -115,8 +127,9 @@ priv struct BodyData {
     priv first: u32
     /// The sleeping group it is in, or `NONE` when awake.
     priv group: u32
-    /// Seconds it has been still.
+    /// Seconds it has been still, and where it was at the start of them.
     priv still: f32
+    priv still_at: Pose
     /// How far its surface gets from the centre of mass.
     priv reach: f32
     /// A step shorter than this cannot jump over a wall.
@@ -124,8 +137,11 @@ priv struct BodyData {
     /// Forces for the next step.
     priv force: math.Vec3
     priv torque: math.Vec3
-    /// Its place among the bodies the solver moves in this step.
+    /// The block it is solved in during this step, its place there, and its place in the seam between the
+    /// blocks. 0 stands for something that cannot move.
+    priv block: u32
     priv slot: u32
+    priv seam: u32
     /// How it moved and turned in the last step.
     priv moved: math.Vec3
     priv turned: math.Vec3
@@ -134,6 +150,7 @@ priv struct BodyData {
 @derive(Copy)
 priv struct ColliderData {
     priv gen: u32
+    priv owner: u32
     priv alive: bool
     priv body: u32
     priv next: u32
@@ -158,13 +175,14 @@ priv struct ColliderData {
 priv struct Pair {
     priv a: u32
     priv b: u32
-    /// Its manifolds are `manifolds[first..first + count]`.
+    /// Its manifolds are numbered `first..first + count`. The upper bits of a number are the shelf.
     priv first: u32
     priv count: u32
     priv touching: bool
     priv sensor: bool
-    /// False until its shapes have been held against each other where they are now.
-    priv checked: bool
+    /// How far the two may still move against each other before their shapes have to be looked at again,
+    /// in metres.
+    priv room: f32
 }
 
 /// One point of a manifold.
@@ -194,7 +212,24 @@ priv struct Manifold {
     priv rub: math.Vec3
     priv twist: f32
     priv roll: math.Vec3
+    /// Whether it pushed in the last step, and the fastest approach among the points that did, below
+    /// zero, with its number.
+    priv pushed: bool
+    priv fast: f32
+    priv fast_point: u32
 }
+
+/// Manifolds lie on shelves, one for each job that finds contacts, so that the jobs can run side by
+/// side. A manifold's number holds its shelf and its place there.
+priv const SHELF_BITS: u32 = 22
+
+@inline
+priv fn shelf_of(k: u32) -> u64 { (k >> SHELF_BITS).to_u64() }
+
+@inline
+priv fn place_on(k: u32) -> u64 { (k & 0x003f_ffff).to_u64() }
+
+
 
 /// Bodies that fell asleep together, with their contacts as they were.
 priv struct Group {
@@ -239,8 +274,8 @@ pub struct Tuning {
     /// How many short steps make up one step. More makes stacks and joints stiffer.
     pub substeps: u32 = 4
     /// How stiff contacts are, in oscillations a second. Above a third of the substeps in a second
-    /// small stacks start to rock by themselves, so a fifth is the most that counts: 48 with 4 substeps
-    /// at 60 steps a second, 96 with 8.
+    /// small stacks start to rock by themselves, so 0.2071 of them is the most that counts: 49.7 with
+    /// 4 substeps at 60 steps a second, 99.4 with 8.
     pub contact_hertz: f32 = 120.0
     pub contact_damping: f32 = 10.0
     /// The same for joints, where a quarter is the most that counts.
@@ -252,7 +287,8 @@ pub struct Tuning {
     pub bounce_from: f32 = 1.0
     /// Contacts are found this far before surfaces meet.
     pub margin: f32 = 0.02
-    /// A body slower than this may fall asleep, in metres a second.
+    /// A body slower than this may fall asleep, in metres a second. So may one that is up to three times
+    /// faster and stays within 8 mm of one place, such as a box that rocks on a bump.
     pub still_speed: f32 = 0.05
     /// After this many seconds.
     pub still_time: f32 = 0.5
@@ -266,6 +302,9 @@ pub struct Space {
     pub tuning: Tuning = Tuning {}
     /// What the last step reports.
     pub events: Events = Events {}
+    /// What was refused, see `Space.problems`.
+    priv noted: Vec<str> = []
+    priv mark: u32 = 1
     priv lib: Library = Library.new()
     priv bodies: Vec<BodyData> = []
     priv free_bodies: Vec<u32> = []
@@ -281,7 +320,8 @@ pub struct Space {
     priv pairs: Vec<Pair> = []
     /// The pairs that exist, awake or asleep.
     priv known: Set<u64> = Set.new()
-    priv manifolds: Vec<Manifold> = []
+    /// Shelf 0 holds the contacts of bodies that woke since the last step.
+    priv shelves: Vec<Vec<Manifold>> = [[]]
     priv groups: Vec<Group> = []
     priv free_groups: Vec<u32> = []
     priv joints: Vec<Joint> = []
@@ -294,9 +334,16 @@ pub struct Space {
     priv work: Work = Work {}
     priv last_dt: f32 = 0.0
     priv steps: u64 = 0
+    /// No body is faster than this, in metres a second.
+    priv fastest: f32 = 0.0
 }
 
+/// An empty space with gravity of 9.81 downwards.
 pub fn Space.new() -> Space { Space {} }
+
+/// An empty space beside another one, such as a preview beside the level. Give each its own number, and
+/// neither takes an id of the other, even when both were filled by the same calls.
+pub fn Space.numbered(number: u8) -> Space { Space { mark: marked_by(1, number.to_u32()) } }
 
 /// Adds a hull, to use as `Shape.Hull { id }`.
 pub fn Space.add_hull(mut s: Space, move hull: Hull) -> HullId {
@@ -318,21 +365,38 @@ pub fn Space.add_field(mut s: Space, move field: Field) -> FieldId {
 
 /// Adds a body without a shape. Give it one or more with `add_collider`.
 pub fn Space.add_body(mut s: Space, desc: BodyDesc = BodyDesc {}) -> BodyId {
+    let call = "add_body"
+    let pos = sound(mut s, desc.pos, math.Vec3.ZERO, call, "pos")
+    let velocity = sound(mut s, desc.velocity, math.Vec3.ZERO, call, "velocity")
+    let spin = sound(mut s, desc.spin, math.Vec3.ZERO, call, "spin")
+    let given = desc.mass
+    if given is .Some(m) && !(m > 0.0 && m.is_finite()) {
+        complain(mut s, call, "the mass is $m", "Give a mass above 0, or `None` to take it from the shapes. A body that must not move is `.Fixed`")
+        given = .None
+    }
+    for x in [pos.x, pos.y, pos.z] { s.mark = marked_by(s.mark, x.to_bits()) }
+    let time = desc.time
+    if !(time >= 0.0 && time.is_finite()) {
+        complain(mut s, call, "the time is $time", "1 is normal, 0.5 is half speed and 0 stands still. 1 was used")
+        time = 1.0
+    }
+    let owner = s.mark
     let index = s.free_bodies.pop() ?? s.bodies.len().to_u32()
     let gen = if index.to_u64() < s.bodies.len() { s.bodies[index.to_u64()].gen + 1 } else { 1 }
     let rotation = desc.rotation.normalize_or_identity()
     let body = BodyData {
-        gen, alive: true, kind: desc.kind, pose: Pose { pos: desc.pos, rotation }, center: desc.pos
-        local_center: math.Vec3.ZERO, velocity: desc.velocity, spin: desc.spin, mass: 0.0, inv_mass: 0.0
+        gen, owner, alive: true, kind: desc.kind, pose: Pose { pos, rotation }, center: pos
+        local_center: math.Vec3.ZERO, velocity: velocity.scale(time), spin: spin.scale(time), time, held_velocity: velocity, held_spin: spin, mass: 0.0, inv_mass: 0.0
         inertia: Sym3.ZERO, inv_inertia: Sym3.ZERO, round: true, cornered: false, gravity: desc.gravity, drag: desc.drag
-        spin_drag: desc.spin_drag, given_mass: desc.mass, turns: desc.turns, bullet: desc.bullet, sleeps: desc.sleeps, jointed: 0
-        first: NONE, group: NONE, still: 0.0, reach: 0.0, thickness: 0.0, force: math.Vec3.ZERO, torque: math.Vec3.ZERO, slot: 0
+        spin_drag: desc.spin_drag, given_mass: given, turns: desc.turns, bullet: desc.bullet, sleeps: desc.sleeps, jointed: 0
+        first: NONE, group: NONE, still: 0.0, still_at: Pose { pos, rotation }, reach: 0.0, thickness: 0.0, force: math.Vec3.ZERO, torque: math.Vec3.ZERO, block: 0, slot: 0, seam: 0
         moved: math.Vec3.ZERO, turned: math.Vec3.ZERO
     }
     if index.to_u64() < s.bodies.len() { s.bodies[index.to_u64()] = body } else { s.bodies.push(body) }
     weigh(mut s, index)
     if desc.kind != .Fixed { s.awake.push(index) }
-    BodyId { index, gen }
+    s.fastest = upper(s.fastest, size(velocity))
+    BodyId { index, gen, owner }
 }
 
 /// Adds a body with one shape: `space.add(BodyDesc { pos }, Collider { shape: Shape.ball(0.5) })`.
@@ -342,9 +406,19 @@ pub fn Space.add(mut s: Space, body: BodyDesc, collider: Collider) -> BodyId {
     id
 }
 
-/// Gives a body one more shape, and with it more mass. `None` when the body is gone.
+/// Gives a body one more shape, and with it more mass. `None` when the body is gone or the shape has no
+/// size, and `problems()` says which.
 pub fn Space.add_collider(mut s: Space, body: BodyId, desc: Collider) -> Option<ColliderId> {
-    let .Some(b) = find_body(s, body) else { return .None }
+    let .Some(b) = body_for(mut s, body, "add_collider") else { return .None }
+    if flaw_of(s, desc.shape) is .Some(what) {
+        complain(mut s, "add_collider", what, "Give every shape a size above 0, and hulls, meshes and fields of the same space")
+        return .None
+    }
+    if !desc.pos.is_finite() || !(desc.density >= 0.0 && desc.density.is_finite()) {
+        complain(mut s, "add_collider", "the shape is at ${say(desc.pos)} with the density ${desc.density}", "Both must be finite, and the density 0 or more")
+        return .None
+    }
+    let owner = s.bodies[b].owner
     let index = s.free_colliders.pop() ?? s.colliders.len().to_u32()
     let gen = if index.to_u64() < s.colliders.len() { s.colliders[index.to_u64()].gen + 1 } else { 1 }
     let solid = s.lib.solid(desc.shape)
@@ -355,15 +429,18 @@ pub fn Space.add_collider(mut s: Space, body: BodyId, desc: Collider) -> Option<
     let fat = if fixed { tight } else { tight.grown(FAT) }
     let leaf = if fixed { s.level.insert(fat, index) } else { s.movers.insert(fat, index) }
     let collider = ColliderData {
-        gen, alive: true, body: b.to_u32(), next: s.bodies[b].first, solid, local, frame, tight, fat, leaf
+        gen, owner, alive: true, body: b.to_u32(), next: s.bodies[b].first, solid, local, frame, tight, fat, leaf
         surface: desc.surface, density: desc.density, sensor: desc.sensor, layers: desc.layers, hits: desc.hits, tag: desc.tag
     }
     if index.to_u64() < s.colliders.len() { s.colliders[index.to_u64()] = collider } else { s.colliders.push(collider) }
     s.bodies[b].first = index
     s.moved.push(index)
     weigh(mut s, b.to_u32())
+    if s.bodies[b].kind == .Dynamic && s.bodies[b].inv_mass == 0.0 && !desc.sensor {
+        complain(mut s, "add_collider", "${body.label()} is dynamic and weighs nothing, so nothing can move it", "Give the shape a density, the body a `mass`, or make it `.Fixed`. A mesh has no volume to weigh")
+    }
     if fixed { wake_near(mut s, fat) } else { wake_body(mut s, b.to_u32()) }
-    .Some(ColliderId { index, gen })
+    .Some(ColliderId { index, gen, owner })
 }
 
 /// How much larger the boxes in the tree are, so that small moves leave the tree alone.
@@ -371,17 +448,17 @@ priv const FAT: f32 = 0.05
 
 priv fn find_body(s: Space, id: BodyId) -> Option<u64> {
     let i = id.index.to_u64()
-    if i < s.bodies.len() && s.bodies[i].alive && s.bodies[i].gen == id.gen { .Some(i) } else { .None }
+    if i < s.bodies.len() && s.bodies[i].alive && s.bodies[i].gen == id.gen && s.bodies[i].owner == id.owner { .Some(i) } else { .None }
 }
 
 priv fn find_collider(s: Space, id: ColliderId) -> Option<u64> {
     let i = id.index.to_u64()
-    if i < s.colliders.len() && s.colliders[i].alive && s.colliders[i].gen == id.gen { .Some(i) } else { .None }
+    if i < s.colliders.len() && s.colliders[i].alive && s.colliders[i].gen == id.gen && s.colliders[i].owner == id.owner { .Some(i) } else { .None }
 }
 
-priv fn body_id(s: Space, i: u32) -> BodyId { BodyId { index: i, gen: s.bodies[i.to_u64()].gen } }
+priv fn body_id(s: Space, i: u32) -> BodyId { BodyId { index: i, gen: s.bodies[i.to_u64()].gen, owner: s.bodies[i.to_u64()].owner } }
 
-priv fn collider_id(s: Space, i: u32) -> ColliderId { ColliderId { index: i, gen: s.colliders[i.to_u64()].gen } }
+priv fn collider_id(s: Space, i: u32) -> ColliderId { ColliderId { index: i, gen: s.colliders[i.to_u64()].gen, owner: s.colliders[i.to_u64()].owner } }
 
 /// Adds up the mass, centre and inertia of a body's shapes.
 priv fn weigh(mut s: Space, b: u32) {
@@ -435,8 +512,8 @@ priv fn weigh(mut s: Space, b: u32) {
     s.bodies[b.to_u64()] = BodyData {
         mass, local_center: center, inertia, reach, cornered
         center: body.pose.point(center)
-        inv_mass: if free && mass > 0.0 { 1.0 / mass } else { 0.0 }
-        inv_inertia: if free && body.turns { inertia.inverse() } else { Sym3.ZERO }
+        inv_mass: if free && mass > 0.0 { body.time * body.time / mass } else { 0.0 }
+        inv_inertia: if free && body.turns { inertia.inverse().scale(body.time * body.time) } else { Sym3.ZERO }
         round: most - least <= 0.0001 * most && skew <= 0.0001 * most
         thickness: if thickness.is_finite() { thickness } else { 0.0 }
         ..body
@@ -445,7 +522,7 @@ priv fn weigh(mut s: Space, b: u32) {
 
 /// Removes a body, its shapes and its joints. Does nothing when it is gone.
 pub fn Space.remove(mut s: Space, id: BodyId) {
-    let .Some(b) = find_body(s, id) else { return }
+    let .Some(b) = body_for(mut s, id, "remove") else { return }
     wake_touching(mut s, b.to_u32())
     wake_body(mut s, b.to_u32())
     for j in 0..s.joints.len() {
@@ -522,10 +599,18 @@ pub struct BodyState {
 pub fn Space.body(s: Space, id: BodyId) -> Option<BodyState> {
     let .Some(i) = find_body(s, id) else { return .None }
     let b = s.bodies[i]
-    .Some(BodyState { kind: b.kind, pos: b.pose.pos, rotation: b.pose.rotation, center: b.center, velocity: b.velocity, spin: b.spin, mass: b.mass, asleep: b.group != NONE })
+    .Some(BodyState { kind: b.kind, pos: b.pose.pos, rotation: b.pose.rotation, center: b.center, velocity: own_velocity(b), spin: own_spin(b), mass: b.mass, asleep: b.group != NONE })
 }
 
+/// Whether the id names a body that is still there.
 pub fn Space.has(s: Space, id: BodyId) -> bool { find_body(s, id).is_some() }
+
+/// Every body, in the order of their places. A new body can take the place of one that is gone.
+pub fn Space.all(s: Space) -> Vec<BodyId> {
+    let out: Vec<BodyId> = []
+    for i in 0..s.bodies.len() { if s.bodies[i].alive { out.push(body_id(s, i.to_u32())) } }
+    out
+}
 
 /// How many bodies there are.
 pub fn Space.len(s: Space) -> u64 { s.bodies.len() - s.free_bodies.len() }
@@ -558,7 +643,8 @@ pub fn Space.velocity_at(s: Space, id: BodyId, at: math.Vec3) -> math.Vec3 {
 
 /// Puts a body somewhere at once. Use velocities or forces to move it through things.
 pub fn Space.set_pose(mut s: Space, id: BodyId, pos: math.Vec3, rotation: math.Quat) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "set_pose") else { return }
+    let pos = sound(mut s, pos, s.bodies[i].pose.pos, "set_pose", "pos")
     wake_touching(mut s, i.to_u32())
     wake_body(mut s, i.to_u32())
     let pose = Pose { pos, rotation: rotation.normalize_or_identity() }
@@ -566,9 +652,9 @@ pub fn Space.set_pose(mut s: Space, id: BodyId, pos: math.Vec3, rotation: math.Q
     s.bodies[i].center = pose.point(s.bodies[i].local_center)
     for k in 0..s.pairs.len() {
         let p = s.pairs[k]
-        if s.colliders[p.a.to_u64()].body.to_u64() == i || s.colliders[p.b.to_u64()].body.to_u64() == i { s.pairs[k].checked = false }
+        if s.colliders[p.a.to_u64()].body.to_u64() == i || s.colliders[p.b.to_u64()].body.to_u64() == i { s.pairs[k].room = 0.0 }
     }
-    place_colliders(mut s, i, math.Vec3.ZERO)
+    place_colliders(mut s, i)
     if s.bodies[i].kind == .Fixed {
         let c = s.bodies[i].first
         while c != NONE {
@@ -580,17 +666,23 @@ pub fn Space.set_pose(mut s: Space, id: BodyId, pos: math.Vec3, rotation: math.Q
 
 /// Sets how a body moves: `velocity` of its centre of mass, and `spin`.
 pub fn Space.set_velocity(mut s: Space, id: BodyId, velocity: math.Vec3, spin: math.Vec3) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "set_velocity") else { return }
     if s.bodies[i].kind == .Fixed { return }
     wake_body(mut s, i.to_u32())
-    s.bodies[i].velocity = velocity
-    s.bodies[i].spin = spin
+    let b = s.bodies[i]
+    let fresh = sound(mut s, velocity, own_velocity(b), "set_velocity", "velocity")
+    let turning = sound(mut s, spin, own_spin(b), "set_velocity", "spin")
+    s.bodies[i].held_velocity = fresh
+    s.bodies[i].held_spin = turning
+    s.bodies[i].velocity = fresh.scale(b.time)
+    s.bodies[i].spin = turning.scale(b.time)
+    s.fastest = upper(s.fastest, size(s.bodies[i].velocity))
 }
 
 /// Gives a kinematic body the velocity that brings it to a pose in one step of `dt`. What stands on
 /// it is carried along.
 pub fn Space.drive_to(mut s: Space, id: BodyId, pos: math.Vec3, rotation: math.Quat, dt: f32) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "drive_to") else { return }
     if dt <= 0.0 { return }
     let b = s.bodies[i]
     let goal = Pose { pos, rotation: rotation.normalize_or_identity() }
@@ -600,38 +692,76 @@ pub fn Space.drive_to(mut s: Space, id: BodyId, pos: math.Vec3, rotation: math.Q
 
 /// Pushes at the centre of mass for the next step, in newtons.
 pub fn Space.push(mut s: Space, id: BodyId, force: math.Vec3) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "push") else { return }
     wake_body(mut s, i.to_u32())
-    s.bodies[i].force = s.bodies[i].force.add(force)
+    s.bodies[i].force = s.bodies[i].force.add(sound(mut s, force, math.Vec3.ZERO, "push", "force"))
 }
 
 /// Pushes at the world point `at` for the next step, which also turns the body.
 pub fn Space.push_at(mut s: Space, id: BodyId, force: math.Vec3, at: math.Vec3) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "push_at") else { return }
+    if !force.is_finite() || !at.is_finite() {
+        complain(mut s, "push_at", "the force ${say(force)} at ${say(at)} is not finite", "Look for a division by zero. Nothing was pushed")
+        return
+    }
     s.push(id, force)
     s.bodies[i].torque = s.bodies[i].torque.add(at.sub(s.bodies[i].center).cross(force))
 }
 
 /// Turns a body for the next step, in newton metres.
 pub fn Space.turn(mut s: Space, id: BodyId, torque: math.Vec3) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "turn") else { return }
     wake_body(mut s, i.to_u32())
-    s.bodies[i].torque = s.bodies[i].torque.add(torque)
+    s.bodies[i].torque = s.bodies[i].torque.add(sound(mut s, torque, math.Vec3.ZERO, "turn", "torque"))
 }
 
 /// Kicks a body at the world point `at`, in newton seconds. It changes the velocity at once.
 pub fn Space.kick(mut s: Space, id: BodyId, impulse: math.Vec3, at: math.Vec3) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "kick") else { return }
     wake_body(mut s, i.to_u32())
+    if !impulse.is_finite() || !at.is_finite() {
+        complain(mut s, "kick", "the impulse ${say(impulse)} at ${say(at)} is not finite", "Look for a division by zero. Nothing was kicked")
+        return
+    }
     let b = s.bodies[i]
     let inv = b.inv_inertia.turned(turn_matrix(b.pose.rotation))
     s.bodies[i].velocity = plus(b.velocity, impulse, b.inv_mass)
     s.bodies[i].spin = b.spin.add(inv.apply(at.sub(b.center).cross(impulse)))
+    s.fastest = upper(s.fastest, size(s.bodies[i].velocity))
 }
+
+@inline
+priv fn own_velocity(b: BodyData) -> math.Vec3 { if b.time == 1.0 { b.velocity } else if b.time > 0.0 { b.velocity.scale(1.0 / b.time) } else { b.held_velocity } }
+
+@inline
+priv fn own_spin(b: BodyData) -> math.Vec3 { if b.time == 1.0 { b.spin } else if b.time > 0.0 { b.spin.scale(1.0 / b.time) } else { b.held_spin } }
+
+/// Lets time run slower or faster for one body. See `BodyDesc.time`.
+pub fn Space.set_time(mut s: Space, id: BodyId, share: f32) {
+    let .Some(i) = body_for(mut s, id, "set_time") else { return }
+    if !(share >= 0.0 && share.is_finite()) {
+        complain(mut s, "set_time", "$share for ${id.label()} is not a share of time", "1 is normal, 0.5 is half speed and 0 stands still")
+        return
+    }
+    let b = s.bodies[i]
+    if b.time == share { return }
+    wake_touching(mut s, i.to_u32())
+    wake_body(mut s, i.to_u32())
+    s.bodies[i].held_velocity = own_velocity(b)
+    s.bodies[i].held_spin = own_spin(b)
+    s.bodies[i].time = share
+    s.bodies[i].velocity = s.bodies[i].held_velocity.scale(share)
+    s.bodies[i].spin = s.bodies[i].held_spin.scale(share)
+    s.fastest = upper(s.fastest, size(s.bodies[i].velocity))
+    weigh(mut s, i.to_u32())
+}
+
+/// How fast time runs for a body. 0 when the id names nobody.
+pub fn Space.time_of(s: Space, id: BodyId) -> f32 { if find_body(s, id) is .Some(i) { s.bodies[i].time } else { 0.0 } }
 
 /// Changes how gravity and drag act on a body.
 pub fn Space.set_drag(mut s: Space, id: BodyId, gravity: f32, drag: f32, spin_drag: f32) {
-    let .Some(i) = find_body(s, id) else { return }
+    let .Some(i) = body_for(mut s, id, "set_drag") else { return }
     wake_body(mut s, i.to_u32())
     s.bodies[i].gravity = gravity
     s.bodies[i].drag = drag
@@ -640,7 +770,7 @@ pub fn Space.set_drag(mut s: Space, id: BodyId, gravity: f32, drag: f32, spin_dr
 
 /// Wakes a body and everything that fell asleep with it.
 pub fn Space.wake(mut s: Space, id: BodyId) {
-    if find_body(s, id) is .Some(i) { wake_body(mut s, i.to_u32()) }
+    if body_for(mut s, id, "wake") is .Some(i) { wake_body(mut s, i.to_u32()) }
 }
 
 /// The colliders that touch a body now.
@@ -657,32 +787,14 @@ pub fn Space.touching(s: Space, id: BodyId) -> Vec<ColliderId> {
     out
 }
 
-/// Moves a body's colliders to where the body is now. `ahead` is how far it will move next.
-priv fn place_colliders(mut s: Space, b: u64, ahead: math.Vec3) {
-    let body = s.bodies[b]
-    let axes = turn_matrix(body.pose.rotation)
-    let i = body.first
+/// Moves a body's colliders to where the body is now.
+priv fn place_colliders(mut s: Space, b: u64) {
+    let axes = turn_matrix(s.bodies[b].pose.rotation)
+    let i = s.bodies[b].first
     while i != NONE {
-        let at = i.to_u64()
-        let c = s.colliders[at]
-        let plain = c.local.rotation == math.Quat.IDENTITY
-        let frame = Frame {
-            pos: body.pose.pos.add(into_world(axes, c.local.pos))
-            axes: if plain { axes } else { turn_matrix(body.pose.rotation.mul(c.local.rotation)) }
-        }
-        let tight = s.lib.bounds(c.solid, frame)
-        s.colliders[at].frame = frame
-        s.colliders[at].tight = tight
-        let next = Bounds { min: tight.min.add(ahead), max: tight.max.add(ahead) }
-        if !c.fat.contains(tight.join(next).grown(s.tuning.margin)) {
-            // Twice as long in the direction it moves, so a falling body does not enter the tree each step.
-            let far = Bounds { min: next.min.add(ahead), max: next.max.add(ahead) }
-            let box = if body.kind == .Fixed { tight } else { tight.join(far).grown(FAT) }
-            s.colliders[at].fat = box
-            if body.kind == .Fixed { s.level.move_to(c.leaf, box) } else { s.movers.move_to(c.leaf, box) }
-            s.moved.push(i)
-        }
-        i = c.next
+        let placing = placing_of(s, s.colliders[i.to_u64()], i, s.bodies[b].kind == .Fixed, s.bodies[b].pose.pos, s.bodies[b].pose.rotation, axes, math.Vec3.ZERO)
+        put_collider(mut s, placing)
+        i = s.colliders[i.to_u64()].next
     }
 }
 

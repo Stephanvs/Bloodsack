@@ -1,0 +1,161 @@
+/// The experiment behind the choice for joints: the chain of `phys3_check.chain`, eleven links with a ball of a
+/// hundred links' weight at the end, let go from level, solved by augmented vertex block descent (Giles, Diaz, Yuksel, 2025).
+/// `blood run --release phys3_check.lab.main -- chain` prints it beside the engine's own solver.
+namespace phys3_check.lab
+
+/// A body of the chain. Joint `i` hangs body `i` on body `i - 1`, and joint 0 hangs body 0 on the world.
+@derive(Copy)
+priv struct Bead {
+    priv x: math.Vec3
+    priv q: math.Quat
+    priv v: math.Vec3
+    priv w: math.Vec3
+    priv mass: f64
+    /// About its own axes. The links are long along `X`.
+    priv inertia: math.Vec3
+    /// Its joints, seen from its middle: towards the start of the chain, and towards the end.
+    priv near: math.Vec3
+    priv far: math.Vec3
+}
+
+/// The force and the stiffness that a joint has learned.
+@derive(Copy)
+priv struct Pull { priv force: [f64; 3], priv stiff: [f64; 3], priv start: math.Vec3 }
+
+priv const STIFF_MIN: f64 = 1000.0
+/// Places have 24 bits, so ten metres from the origin a stiffer joint would turn rounding into force.
+priv const STIFF_MAX: f64 = 1.0e8
+
+/// Swings the chain for ten seconds with `rounds` passes over all bodies in each of `substeps` parts of a
+/// step. Returns the widest gap in millimetres, the energy gained above the start in joules, and the
+/// microseconds of a step.
+pub fn avbd_chain(rounds: u64, substeps: u64, grow: f64) -> (f32, f32, f32) {
+    let beads: Vec<Bead> = []
+    for i in 0..12 {
+        let heavy = i == 11
+        beads.push(Bead {
+            x: math.Vec3.new(0.25 + 0.5 * i.to_f32(), 10.0, 0.0), q: math.Quat.IDENTITY, v: math.Vec3.ZERO, w: math.Vec3.ZERO, mass: if heavy { 200.0 } else { 2.0 }
+            inertia: if heavy { math.Vec3.splat(5.0) } else { math.Vec3.new(0.0063, 0.036, 0.036) }
+            near: math.Vec3.new(-0.25, 0.0, 0.0), far: math.Vec3.new(0.25, 0.0, 0.0)
+        })
+    }
+    let n = beads.len()
+    let pulls: Vec<Pull> = []
+    for _ in 0..n { pulls.push(Pull { force: [0.0; 3], stiff: [STIFF_MIN; 3], start: math.Vec3.ZERO }) }
+    let (alpha, gamma) = (0.95f32, 0.999f64)
+    let h = phys3_check.DT / substeps.to_f32()
+    let hh = 1.0 / (h.to_f64() * h.to_f64())
+    let (widest, most): (f32, f32) = (0.0, 0.0)
+    let start = energy_of(beads)
+    let from = std.perf.now_ns()
+    for _ in 0..600 * substeps {
+        let old: Vec<Bead> = beads.clone()
+        let goal: Vec<Bead> = beads.clone()
+        for i in 0..n { pulls[i].start = gap_at(beads, i) }
+        for i in 0..n {
+            for k in 0..3 {
+                pulls[i].force[k] = pulls[i].force[k] * alpha.to_f64() * gamma
+                pulls[i].stiff[k] = std.f64.min(std.f64.max(pulls[i].stiff[k] * gamma, STIFF_MIN), STIFF_MAX)
+            }
+            let b = beads[i]
+            goal[i].x = b.x.add(b.v.scale(h)).add(math.Vec3.new(0.0, -9.81 * h * h, 0.0))
+            goal[i].q = phys3.spin_by(b.q, b.w.scale(h))
+            beads[i].x = goal[i].x
+            beads[i].q = goal[i].q
+        }
+        for _ in 0..rounds {
+            for i in 0..n { descend(mut beads, goal[i], pulls, i, hh, alpha) }
+            for i in 0..n {
+                let c = phys3.plus(gap_at(beads, i), pulls[i].start, -alpha)
+                let all: [f32; 3] = [c.x, c.y, c.z]
+                for k in 0..3 {
+                    pulls[i].force[k] += pulls[i].stiff[k] * all[k].to_f64()
+                    pulls[i].stiff[k] = std.f64.min(pulls[i].stiff[k] + grow * all[k].abs().to_f64(), STIFF_MAX)
+                }
+            }
+        }
+        for i in 0..n {
+            beads[i].v = beads[i].x.sub(old[i].x).scale(1.0 / h)
+            beads[i].w = phys3.turn_vector(beads[i].q.mul(old[i].q.conjugate())).scale(1.0 / h)
+            widest = std.f32.max(widest, phys3.size(gap_at(beads, i)))
+        }
+        most = std.f32.max(most, energy_of(beads) - start)
+    }
+    (widest * 1000.0, most, (std.perf.now_ns() - from).to_f32() / 600000.0)
+}
+
+/// From the end of the body before to the start of body `i`.
+priv fn gap_at(beads: Vec<Bead>, i: u64) -> math.Vec3 {
+    let here = beads[i].x.add(phys3.turn(beads[i].q, beads[i].near))
+    let there = if i == 0 { math.Vec3.new(0.0, 10.0, 0.0) } else { beads[i - 1].x.add(phys3.turn(beads[i - 1].q, beads[i - 1].far)) }
+    here.sub(there)
+}
+
+/// Moves one body to the lowest point of its own energy, with the others held still.
+priv fn descend(mut beads: Vec<Bead>, goal: Bead, pulls: Vec<Pull>, i: u64, hh: f64, alpha: f32) {
+    let b = beads[i]
+    let m: [f64; 36] = [0.0; 36]
+    let f: [f64; 6] = [0.0; 6]
+    let world = phys3.Sym3.diagonal(b.inertia).turned(phys3.turn_matrix(b.q))
+    let away = phys3.turn_vector(b.q.mul(goal.q.conjugate()))
+    let twist = world.apply(away)
+    let line = b.x.sub(goal.x)
+    let (l, t): ([f32; 3], [f32; 3]) = ([line.x, line.y, line.z], [twist.x, twist.y, twist.z])
+    for k in 0..3 {
+        m[k * 7] = b.mass * hh
+        f[k] = -b.mass * hh * l[k].to_f64()
+        f[k + 3] = -hh * t[k].to_f64()
+    }
+    let rows: [[f32; 3]; 3] = [[world.xx, world.xy, world.xz], [world.xy, world.yy, world.yz], [world.xz, world.yz, world.zz]]
+    for r in 0..3 { for c in 0..3 { m[(r + 3) * 6 + c + 3] = rows[r][c].to_f64() * hh } }
+    for end in 0..2 {
+        let j = i + end
+        if j >= beads.len() { continue }
+        let sign: f32 = if end == 0 { 1.0 } else { -1.0 }
+        let arm = phys3.turn(b.q, if end == 0 { b.near } else { b.far })
+        let c = phys3.plus(gap_at(beads, j), pulls[j].start, -alpha)
+        let all: [f32; 3] = [c.x, c.y, c.z]
+        let axes: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+        for k in 0..3 {
+            let turned = arm.cross(axes[k])
+            let g: [f32; 6] = [axes[k].x * sign, axes[k].y * sign, axes[k].z * sign, turned.x * sign, turned.y * sign, turned.z * sign]
+            let push = pulls[j].stiff[k] * all[k].to_f64() + pulls[j].force[k]
+            for r in 0..6 {
+                f[r] -= g[r].to_f64() * push
+                for q in 0..6 { m[r * 6 + q] += pulls[j].stiff[k] * g[r].to_f64() * g[q].to_f64() }
+            }
+            // The pull also bends when the body turns. The paper keeps the size of that on the diagonal.
+            for r in 3..6 { m[r * 7] += push.abs() * phys3.size(arm).to_f64() }
+        }
+    }
+    let d = solved(m, f)
+    beads[i].x = b.x.add(math.Vec3.new(d[0].to_f32(), d[1].to_f32(), d[2].to_f32()))
+    beads[i].q = phys3.spin_by(b.q, math.Vec3.new(d[3].to_f32(), d[4].to_f32(), d[5].to_f32()))
+}
+
+/// Solves six equations by elimination.
+priv fn solved(a: [f64; 36], b: [f64; 6]) -> [f64; 6] {
+    let (m, x) = (a, b)
+    for i in 0..6 {
+        for r in (i + 1)..6 {
+            let k = m[r * 6 + i] / m[i * 7]
+            for c in i..6 { m[r * 6 + c] -= k * m[i * 6 + c] }
+            x[r] -= k * x[i]
+        }
+    }
+    for back in 0..6 {
+        let i = 5 - back
+        for c in (i + 1)..6 { x[i] -= m[i * 6 + c] * x[c] }
+        x[i] = x[i] / m[i * 7]
+    }
+    x
+}
+
+priv fn energy_of(beads: Vec<Bead>) -> f32 {
+    let e: f64 = 0.0
+    for b in beads {
+        let turned = phys3.Sym3.diagonal(b.inertia).turned(phys3.turn_matrix(b.q)).apply(b.w)
+        e += b.mass * (0.5 * b.v.dot(b.v).to_f64() + 9.81 * b.x.y.to_f64()) + 0.5 * turned.dot(b.w).to_f64()
+    }
+    e.to_f32()
+}

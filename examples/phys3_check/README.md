@@ -1,0 +1,41 @@
+# phys3_check
+
+Scenes, measures and proofs for `engine/phys3`. Run every command from the root of the repository.
+
+## Proofs
+
+`blood test examples/phys3_check --release --tag proof` runs all tests in `proof_tests.blood`. `-k F4` picks one. `blood test engine/phys3 --release` runs the tests of the package itself.
+
+| Check | Proof | Where |
+|---|---|---|
+| U1 | Three whole programs: a pile, a walk over a step into a crate, a car | `guide_tests.blood`, `--tag guide`, and the package doc |
+| U2 | A game made of `sack` and `phys3`, with one call for the physics. `blood run phys3_check.main -- yard` prints its systems in their order | `yard.blood`, `--tag game` |
+| U3 | Stale and foreign ids, a mass of 0, places that are not finite, flat hulls, steps that cannot be. Each leaves the state as it was | `engine/phys3/climb_tests.blood`, `--tag misuse` |
+| U4 | Every message names the body or value, the cause and the way out | The same test, and "the five mistakes of a newcomer" in `guide_tests.blood` |
+| U5 | The guide's programs run as tests. Units, ownership, errors and limits are in "Good to know" | `engine/phys3/package.blood`, `docs/api.md` |
+| F1 | Normals and gaps of all kinds of shape against formulas, within 0.1 mm | `-k F1` |
+| F2 | Twenty boxes for a minute with 8 substeps, and a free rotor | `-k F2` |
+| F3 | 13,334 sweeps against still and moving panes of 2 cm for each seed, and bodies at 60 to 200 m/s | `-k F3` |
+| F4 | Rays, casts and overlaps against a look at each shape alone, with layers, a body to skip, sensors and removed shapes | `-k F4` |
+| F5 | A machine of all joints for a minute, and people who fall down stairs with their limits within a degree | `-k F5` |
+| F6 | Seams, stairs, walls and corners. Slopes and lifts are in `engine/phys3/mover_tests.blood` | `-k F6`, `--tag mover` |
+| F7 | The same answers on many threads, while bodies come and go. Sleep and wake are in `engine/phys3/physics_tests.blood` | `-k F7` |
+| F8 | `python examples/phys3_check/measure.py rain --threads` | `speed.blood` |
+| F9 | 100,000 steps twice, 10,000 bodies that come and go, and steps without new memory | `-k F9` |
+| F10 | `blood run --release phys3_check.view.main`, in a window | `view.blood`, `pictures/` |
+
+## Measures
+
+- `blood run --release phys3_check.main` prints the quality table.
+- `python examples/phys3_check/measure.py [fall|stand|rain|rest] [--threads]` times four workloads and counts CPU cycles. Windows only.
+- `blood run --release phys3_check.lab.main -- chain` compares ways to solve joints. `-- 10` compares solvers on a stack.
+- `blood bench examples/phys3_check` times a pile of a thousand boxes.
+
+## On a screen
+
+`blood run --release phys3_check.view.main` shows hills, a tower, a car, falling people and a walk among them. Arrows walk, Space jumps, C crouches, S slows time. Hands off, it plays by itself.
+
+`blood run --release phys3_check.view.main -- --offscreen --frames 36000 --dump state.json` is a walk of ten minutes. The two pictures are frames 640 and 700 of it, in slow motion: every point that presses is a dot, with its force as a line.
+
+![Feet meet the ground](pictures/landing_1.png)
+![Two people have landed](pictures/landing_2.png)

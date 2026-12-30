@@ -1,0 +1,322 @@
+/// A space as bytes: `space.to_bytes()` writes down all of it, and `Space.from_bytes` brings it back.
+/// The run goes on bit for bit, for a save game, for a replay that starts in the middle, or for a test.
+namespace phys3
+
+/// Holds when a type can be written to bytes and read back. The derive writes field after field.
+@deriver(phys3.derive_kept)
+priv trait Kept {
+    fn keep(x: Self, mut out: Vec<u8>);
+    fn back(mut r: Shelf) -> Self;
+}
+
+/// Bytes that are being read. `short` says that they ended too early. What is read after that is zero.
+pub struct Shelf { priv bytes: Vec<u8>, priv at: u64 = 0, priv short: bool = false }
+
+@inline
+priv fn Shelf.word(mut r: Shelf) -> u32 {
+    if r.at + 4 > r.bytes.len() {
+        r.short = true
+        return 0
+    }
+    let x = r.bytes[r.at].to_u32() | (r.bytes[r.at + 1].to_u32() << 8) | (r.bytes[r.at + 2].to_u32() << 16) | (r.bytes[r.at + 3].to_u32() << 24)
+    r.at += 4
+    x
+}
+
+/// Writes one value. The derive calls it for each field.
+priv fn keep_one<T: Kept>(x: T, mut out: Vec<u8>) { Kept.keep(x, mut out) }
+
+/// Reads one value. The derive calls it for each field.
+priv fn back_one<T: Kept>(mut r: Shelf) -> T { Kept.back(mut r) }
+
+/// Writes the number of a variant.
+priv fn keep_tag(x: u64, mut out: Vec<u8>) { out.push_u32_le(x.to_u32()) }
+
+priv fn back_tag(mut r: Shelf) -> u64 { r.word().to_u64() }
+
+/// A struct is kept field by field, and an enum without payloads by the number of its variant.
+@budget(max_steps: 4000000)
+pub fn derive_kept(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let x = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    let r = std.meta.param(mut b, 0)
+    let target = s.target
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: _, fields } => {
+            let stmts: Vec<std.meta.Expr> = []
+            let steps: Vec<std.meta.Step> = []
+            let inits: Vec<std.meta.FieldInit> = []
+            for i in 0..fields.len() {
+                let field = fields[i].name.clone()
+                stmts.push(quote { phys3.keep_one($x.$field, mut $out) })
+                let name = std.meta.numbered("value_", i)
+                steps.push(std.meta.Step.Let { name: name.clone(), ty: fields[i].ty, value: quote { phys3.back_one(mut $r) } })
+                inits.push(std.meta.FieldInit { name: field, value: std.meta.local(mut b, name) })
+            }
+            let built = quote { $target { ..$inits } }
+            let read = std.meta.seq(mut b, steps, built)
+            std.meta.emit(b, [std.meta.ImplFn { name: "keep", overflow: std.meta.OverflowMode.Default, body: quote { ..$stmts; } }, std.meta.ImplFn { name: "back", overflow: std.meta.OverflowMode.Default, body: read }])
+        }
+        std.meta.DefShape.Enum { linear: _, variants } => {
+            let arms: Vec<std.meta.MatchArm> = []
+            for i in 0..variants.len() {
+                if variants[i].fields.len() > 0 { fail std.meta.Refused { field: variants[i].name.clone(), reason: "`Kept` derives only for enums without payloads" } }
+                let pat = std.meta.variant_bind_pat(mut b, s.target, variants[i].name, "", [])
+                arms.push(std.meta.arm(mut b, pat, quote { phys3.keep_tag($i, mut $out) }))
+            }
+            let read = std.meta.enum_unit(mut b, s.target, variants[0].name)
+            let tag = std.meta.local(mut b, "tag")
+            for i in 1..variants.len() {
+                let one = std.meta.enum_unit(mut b, s.target, variants[i].name)
+                read = quote { if $tag == $i { $one } else { $read } }
+            }
+            let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "tag", ty: std.meta.u64_ty(mut b), value: quote { phys3.back_tag(mut $r) } }]
+            std.meta.emit(b, [std.meta.ImplFn { name: "keep", overflow: std.meta.OverflowMode.Default, body: quote { match $x { ..$arms } } }, std.meta.ImplFn { name: "back", overflow: std.meta.OverflowMode.Default, body: std.meta.seq(mut b, steps, read) }])
+        }
+        _ => fail std.meta.Refused { field: "", reason: "`Kept` derives for structs and enums" }
+    }
+}
+
+impl Kept for u32 {
+    fn keep(x: u32, mut out: Vec<u8>) { out.push_u32_le(x) }
+    fn back(mut r: Shelf) -> u32 { r.word() }
+}
+
+impl Kept for u64 {
+    fn keep(x: u64, mut out: Vec<u8>) {
+        out.push_u32_le((x & 0xffff_ffff).to_u32())
+        out.push_u32_le((x >> 32).to_u32())
+    }
+    fn back(mut r: Shelf) -> u64 {
+        let low = r.word().to_u64()
+        low | (r.word().to_u64() << 32)
+    }
+}
+
+impl Kept for f32 {
+    fn keep(x: f32, mut out: Vec<u8>) { out.push_u32_le(x.to_bits()) }
+    fn back(mut r: Shelf) -> f32 { std.f32.from_bits(r.word()) }
+}
+
+impl Kept for bool {
+    fn keep(x: bool, mut out: Vec<u8>) { out.push_u32_le(if x { 1 } else { 0 }) }
+    fn back(mut r: Shelf) -> bool { r.word() != 0 }
+}
+
+impl Kept for math.Vec3 {
+    fn keep(x: math.Vec3, mut out: Vec<u8>) { for f in [x.x, x.y, x.z] { out.push_u32_le(f.to_bits()) } }
+    fn back(mut r: Shelf) -> math.Vec3 {
+        let (x, y, z): (f32, f32, f32) = (back_one(mut r), back_one(mut r), back_one(mut r))
+        math.Vec3 { x, y, z }
+    }
+}
+
+impl Kept for math.Quat {
+    fn keep(x: math.Quat, mut out: Vec<u8>) { for f in [x.x, x.y, x.z, x.w] { out.push_u32_le(f.to_bits()) } }
+    fn back(mut r: Shelf) -> math.Quat {
+        let (x, y, z, w): (f32, f32, f32, f32) = (back_one(mut r), back_one(mut r), back_one(mut r), back_one(mut r))
+        math.Quat { x, y, z, w }
+    }
+}
+
+impl Kept for math.Mat3 {
+    fn keep(x: math.Mat3, mut out: Vec<u8>) { for v in [x.x_axis, x.y_axis, x.z_axis] { Kept.keep(v, mut out) } }
+    fn back(mut r: Shelf) -> math.Mat3 {
+        let (x_axis, y_axis, z_axis): (math.Vec3, math.Vec3, math.Vec3) = (back_one(mut r), back_one(mut r), back_one(mut r))
+        math.Mat3 { x_axis, y_axis, z_axis }
+    }
+}
+
+impl<T: Kept> Kept for Vec<T> {
+    fn keep(x: Vec<T>, mut out: Vec<u8>) {
+        out.push_u32_le(x.len().to_u32())
+        for i in 0..x.len() { Kept.keep(x[i], mut out) }
+    }
+    fn back(mut r: Shelf) -> Vec<T> {
+        let n = r.word()
+        let out: Vec<T> = []
+        for _ in 0..n {
+            if r.short { break }
+            out.push(back_one(mut r))
+        }
+        out
+    }
+}
+
+impl<T: Kept> Kept for Option<T> {
+    fn keep(x: Option<T>, mut out: Vec<u8>) {
+        match x {
+            .Some(v) => { out.push_u32_le(1); Kept.keep(v, mut out) }
+            .None => out.push_u32_le(0)
+        }
+    }
+    fn back(mut r: Shelf) -> Option<T> { if r.word() == 0 { .None } else { .Some(back_one(mut r)) } }
+}
+
+impl<A: Kept, B: Kept> Kept for (A, B) {
+    fn keep(x: (A, B), mut out: Vec<u8>) { Kept.keep(x.0, mut out); Kept.keep(x.1, mut out) }
+    fn back(mut r: Shelf) -> (A, B) {
+        let a: A = back_one(mut r)
+        let b: B = back_one(mut r)
+        (a, b)
+    }
+}
+
+impl Kept for [Point; 4] {
+    fn keep(x: [Point; 4], mut out: Vec<u8>) { for p in x { Kept.keep(p, mut out) } }
+    fn back(mut r: Shelf) -> [Point; 4] {
+        let out: [Point; 4] = [NO_POINT; 4]
+        for i in 0..4 { out[i] = back_one(mut r) }
+        out
+    }
+}
+
+@derive impl Kept for BodyKind;
+@derive impl Kept for JointKind;
+@derive impl Kept for Kind;
+@derive impl Kept for Fold;
+@derive impl Kept for BodyId;
+@derive impl Kept for ColliderId;
+@derive impl Kept for Pose;
+@derive impl Kept for Frame;
+@derive impl Kept for Bounds;
+@derive impl Kept for Sym3;
+@derive impl Kept for Surface;
+@derive impl Kept for Solid;
+@derive impl Kept for BodyData;
+@derive impl Kept for ColliderData;
+@derive impl Kept for Pair;
+@derive impl Kept for Point;
+@derive impl Kept for Manifold;
+@derive impl Kept for Group;
+@derive impl Kept for Motor;
+@derive impl Kept for Joint;
+@derive impl Kept for Touch;
+@derive impl Kept for Hit;
+@derive impl Kept for Events;
+@derive impl Kept for Tuning;
+@derive impl Kept for Node;
+@derive impl Kept for Tree;
+@derive impl Kept for Side;
+@derive impl Kept for Tri;
+@derive impl Kept for Mesh;
+@derive impl Kept for Field;
+@derive impl Kept for Plane;
+@derive impl Kept for Bulk;
+@derive impl Kept for Hull;
+
+/// Says what the bytes are, and changes when a field of a space does.
+priv const HEAD: u32 = 0x3350_4b01
+
+/// All of a space as bytes: bodies, shapes, joints, contacts, meshes and what fell asleep. Read them
+/// back with `Space.from_bytes` in a program of the same version.
+pub fn Space.to_bytes(s: Space) -> Vec<u8> {
+    let out: Vec<u8> = []
+    Kept.keep(s.gravity, mut out)
+    Kept.keep(s.tuning, mut out)
+    Kept.keep(s.events, mut out)
+    Kept.keep(s.lib.cores, mut out)
+    Kept.keep(s.lib.hulls, mut out)
+    Kept.keep(s.lib.meshes, mut out)
+    Kept.keep(s.lib.fields, mut out)
+    let rods: Vec<(u32, u32)> = []
+    for (k, v) in s.lib.rods.entries() { rods.push((k, v)) }
+    Kept.keep(rods, mut out)
+    let cuboids: Vec<((u32, u32), (u32, u32))> = []
+    for (k, v) in s.lib.cuboids.entries() { cuboids.push(((k.0, k.1), (k.2, v))) }
+    Kept.keep(cuboids, mut out)
+    Kept.keep(s.bodies, mut out)
+    Kept.keep(s.free_bodies, mut out)
+    Kept.keep(s.colliders, mut out)
+    Kept.keep(s.free_colliders, mut out)
+    Kept.keep(s.level, mut out)
+    Kept.keep(s.movers, mut out)
+    Kept.keep(s.moved, mut out)
+    Kept.keep(s.awake, mut out)
+    Kept.keep(s.pairs, mut out)
+    let known: Vec<u64> = []
+    for k in s.known.items_view() { known.push(k) }
+    Kept.keep(known, mut out)
+    Kept.keep(s.shelves, mut out)
+    Kept.keep(s.groups, mut out)
+    Kept.keep(s.free_groups, mut out)
+    Kept.keep(s.joints, mut out)
+    Kept.keep(s.free_joints, mut out)
+    let quiet: Vec<(u64, u32)> = []
+    for (k, v) in s.quiet.entries() { quiet.push((k, v)) }
+    Kept.keep(quiet, mut out)
+    Kept.keep(s.late, mut out)
+    Kept.keep(s.last_dt, mut out)
+    Kept.keep(s.steps, mut out)
+    Kept.keep(s.mark, mut out)
+    Kept.keep(s.fastest, mut out)
+    out.push_u32_le(HEAD)
+    let sum = check_sum(out)
+    Kept.keep(sum, mut out)
+    out
+}
+
+/// Why bytes are not a space.
+@derive(Eq, Show)
+pub struct BadBytes { pub why: str }
+
+/// The space that was written with `to_bytes`. It goes on bit for bit, and takes the same ids. It fails,
+/// and says why, for bytes of something else, of another version, or with damage.
+pub fn Space.from_bytes(bytes: [u8]) -> Space fails { BadBytes } {
+    if bytes.len() < 12 { fail BadBytes { why: "these are ${bytes.len()} bytes, and a space needs more. Give what `Space.to_bytes` answered" } }
+    let whole = bytes.len() - 8
+    let r = Shelf { bytes: bytes[whole - 4..].to_vec() }
+    let head = r.word()
+    if head != HEAD {
+        if head >> 8 == HEAD >> 8 { fail BadBytes { why: "this space was written by another version of the engine. Bytes last for one version, so keep what a game must keep in a form of its own" } }
+        fail BadBytes { why: "these bytes are not a whole space. Give all of what `Space.to_bytes` answered" }
+    }
+    let sum: u64 = back_one(mut r)
+    if sum != check_sum(bytes[..whole]) { fail BadBytes { why: "the space is damaged: its checksum is wrong" } }
+    r = Shelf { bytes: bytes[..whole].to_vec() }
+    let s = Space.new()
+    s.gravity = back_one(mut r)
+    s.tuning = back_one(mut r)
+    s.events = back_one(mut r)
+    s.lib.cores = back_one(mut r)
+    s.lib.hulls = back_one(mut r)
+    s.lib.meshes = back_one(mut r)
+    s.lib.fields = back_one(mut r)
+    let rods: Vec<(u32, u32)> = back_one(mut r)
+    for (k, v) in rods { let _ = s.lib.rods.insert(k, v) }
+    let cuboids: Vec<((u32, u32), (u32, u32))> = back_one(mut r)
+    for c in cuboids { let _ = s.lib.cuboids.insert((c.0.0, c.0.1, c.1.0), c.1.1) }
+    s.bodies = back_one(mut r)
+    s.free_bodies = back_one(mut r)
+    s.colliders = back_one(mut r)
+    s.free_colliders = back_one(mut r)
+    s.level = back_one(mut r)
+    s.movers = back_one(mut r)
+    s.moved = back_one(mut r)
+    s.awake = back_one(mut r)
+    s.pairs = back_one(mut r)
+    let known: Vec<u64> = back_one(mut r)
+    for k in known { let _ = s.known.insert(k) }
+    s.shelves = back_one(mut r)
+    s.groups = back_one(mut r)
+    s.free_groups = back_one(mut r)
+    s.joints = back_one(mut r)
+    s.free_joints = back_one(mut r)
+    let quiet: Vec<(u64, u32)> = back_one(mut r)
+    for (k, v) in quiet { let _ = s.quiet.insert(k, v) }
+    s.late = back_one(mut r)
+    s.last_dt = back_one(mut r)
+    s.steps = back_one(mut r)
+    s.mark = back_one(mut r)
+    s.fastest = back_one(mut r)
+    if r.short { fail BadBytes { why: "the space ends too early" } }
+    s
+}
+
+@overflow(wrap)
+priv fn check_sum(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in bytes { h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3 }
+    h
+}

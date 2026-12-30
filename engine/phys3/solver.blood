@@ -1,7 +1,9 @@
 /// The contact solver: short substeps with soft constraints, after Catto. `SOLVER.md` says why.
 ///
-/// A manifold becomes one row. Its normals are solved point by point. Friction, twisting and rolling
-/// are solved once for the whole patch, at its middle.
+/// A manifold becomes one lane of a bunch of eight, and no two lanes of a bunch share a body that
+/// moves. Friction, twisting and rolling are solved once for a whole patch, at its middle. The up to
+/// four normals are solved one after the other in terms of their impulses, so the bodies are read and
+/// written once for each manifold.
 namespace phys3
 
 /// What the solver changes about a body: its motion, and how far it has come in this step.
@@ -12,6 +14,10 @@ priv struct Motion {
     priv dx: math.Vec3 = math.Vec3.ZERO
     /// The turn so far, as a rotation vector.
     priv da: math.Vec3 = math.Vec3.ZERO
+    /// What all contacts together did to it in the last substep. The next one starts with that again,
+    /// so the solver begins near the answer.
+    priv fv: math.Vec3 = math.Vec3.ZERO
+    priv fw: math.Vec3 = math.Vec3.ZERO
 }
 
 /// What the solver only reads about a body.
@@ -25,7 +31,6 @@ priv struct Heft {
     priv drag: f32 = 0.0
     priv spin_drag: f32 = 0.0
     priv body: u32 = NONE
-    priv rotation: math.Quat = math.Quat.IDENTITY
     /// True when a contact or a joint acts on it.
     priv held: bool = false
 }
@@ -46,86 +51,106 @@ priv fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
     Soft { rate: omega / a1, mass: a2 * a3, impulse: a3 }
 }
 
+/// One contact point in each lane.
 @derive(Copy)
-priv struct RowPoint {
-    /// The arms crossed with the normal, and the same through each inverse inertia.
-    priv na: math.Vec3
-    priv nb: math.Vec3
-    priv ia: math.Vec3
-    priv ib: math.Vec3
-    priv mass: f32
-    priv gap: f32
-    priv push: f32
-    priv most: f32
-    /// How fast the surfaces came together before the step.
-    priv speed: f32
+priv struct LanePoint {
+    /// The arms crossed with the normal.
+    priv na: Eight3
+    priv nb: Eight3
+    priv gap: [f32; 8]
+    priv push: [f32; 8]
+    /// The hardest push so far in this step.
+    priv most: [f32; 8]
     /// The distance from the middle of the patch.
-    priv lever: f32
+    priv lever: [f32; 8]
+    /// One over how much the speed along the normal answers to a push here. 0 where there is no point.
+    priv mass: [f32; 8]
 }
 
-priv const NO_ROW_POINT: RowPoint = RowPoint {
-    na: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, nb: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, ia: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
-    ib: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, mass: 0.0, gap: 0.0, push: 0.0, most: 0.0, speed: 0.0, lever: 0.0
+priv const NO_LANE_POINT: LanePoint = LanePoint {
+    na: NO_EIGHT3, nb: NO_EIGHT3, gap: [1.0; 8], push: [0.0; 8], most: [0.0; 8], lever: [0.0; 8], mass: [0.0; 8]
 }
 
-/// One manifold, made ready for the solver.
+/// Eight manifolds, made ready for the solver.
 @derive(Copy)
-priv struct Row {
+priv struct Bunch {
+    /// The places of the bodies among the motions.
+    priv a: [u32; 8]
+    priv b: [u32; 8]
+    priv manifold: [u32; 8]
+    /// How many lanes are in use, and how many points the fullest one has.
+    priv used: u32
+    priv deep: u32
+    priv n: Eight3
+    priv t1: Eight3
+    /// The middle of the patch, from each centre of mass.
+    priv ra: Eight3
+    priv rb: Eight3
+    priv ia: Eight6
+    priv ib: Eight6
+    priv ma: [f32; 8]
+    priv mb: [f32; 8]
+    /// The inverse of the two by two mass of the tangents.
+    priv m11: [f32; 8]
+    priv m12: [f32; 8]
+    priv m22: [f32; 8]
+    priv rub1: [f32; 8]
+    priv rub2: [f32; 8]
+    priv twist_mass: [f32; 8]
+    priv twist: [f32; 8]
+    priv friction: [f32; 8]
+    /// How far off centre a push may act before the body twists.
+    priv torsion: [f32; 8]
+    /// The impulse that already got its true arms in this substep.
+    priv shared: Eight3
+    /// 1 when the contact point turns with the body, 0 for a ball or a capsule.
+    priv corner_a: [f32; 8]
+    priv corner_b: [f32; 8]
+    /// How much of the slip the first body takes, and 1 when both can move at all.
+    priv share: [f32; 8]
+    priv both: [f32; 8]
+    /// How much the speed at one point answers to a push at another: 0 and 1, 0 and 2, 0 and 3, 1 and
+    /// 2, 1 and 3, 2 and 3.
+    priv across: [[f32; 8]; 6]
+    priv points: [LanePoint; 4]
+}
+
+priv const NO_BUNCH: Bunch = Bunch {
+    a: [0; 8], b: [0; 8], manifold: [0; 8], used: 0, deep: 0
+    n: Eight3 { x: [0.0; 8], y: [1.0; 8], z: [0.0; 8] }, t1: NO_EIGHT3, ra: NO_EIGHT3, rb: NO_EIGHT3, ia: NO_EIGHT6, ib: NO_EIGHT6
+    ma: [0.0; 8], mb: [0.0; 8], m11: [0.0; 8], m12: [0.0; 8], m22: [0.0; 8], rub1: [0.0; 8], rub2: [0.0; 8]
+    twist_mass: [0.0; 8], twist: [0.0; 8], friction: [0.0; 8], torsion: [0.0; 8], shared: NO_EIGHT3
+    corner_a: [0.0; 8], corner_b: [0.0; 8], share: [0.5; 8], both: [0.0; 8], across: [[0.0; 8]; 6], points: [NO_LANE_POINT; 4]
+}
+
+/// What only the start and the end of a step need to know about a bunch.
+@derive(Copy)
+priv struct BunchNotes {
+    priv count: [u32; 8]
+    priv restitution: [f32; 8]
+    priv bouncy: bool
+    /// How fast the surfaces came together before the step, for each point.
+    priv speed: [[f32; 8]; 4]
+}
+
+priv const NO_NOTES: BunchNotes = BunchNotes { count: [0; 8], restitution: [0.0; 8], bouncy: false, speed: [[0.0; 8]; 4] }
+
+/// The rolling friction of one manifold. Few contacts have any, so it stays out of the bunches.
+@derive(Copy)
+priv struct Roll {
     priv a: u32
     priv b: u32
+    priv bunch: u32
+    priv lane: u32
     priv manifold: u32
-    priv count: u32
-    priv ma: f32
-    priv mb: f32
-    priv n: math.Vec3
-    priv t1: math.Vec3
-    priv t2: math.Vec3
-    /// The arms of friction crossed with each tangent, and the same through each inverse inertia.
-    priv a1: math.Vec3
-    priv b1: math.Vec3
-    priv a2: math.Vec3
-    priv b2: math.Vec3
-    priv ja1: math.Vec3
-    priv jb1: math.Vec3
-    priv ja2: math.Vec3
-    priv jb2: math.Vec3
-    /// The inverse of the two by two mass of the tangents.
-    priv m11: f32
-    priv m12: f32
-    priv m22: f32
-    priv rub1: f32
-    priv rub2: f32
-    priv wa: math.Vec3
-    priv wb: math.Vec3
-    priv twist_mass: f32
-    priv twist: f32
-    priv friction: f32
-    priv restitution: f32
-    /// Lengths: how far off centre a push may act before the body rolls or twists.
-    priv rolling: f32
-    priv torsion: f32
+    /// How far off centre a push may act before the body rolls.
+    priv arm: f32
+    priv mass: Sym3
     priv roll: math.Vec3
-    priv soft: Soft
-    /// The middle of the patch, from each centre of mass.
-    priv ra: math.Vec3
-    priv rb: math.Vec3
-    /// Whether each side is a ball or a capsule.
-    priv round_a: bool
-    priv round_b: bool
-    /// The impulse `true_arms` has seen in this substep.
-    priv shared: math.Vec3
-    priv points: [RowPoint; 4]
 }
 
-/// Memory for one step.
-priv struct Work {
-    priv motions: Vec<Motion> = []
-    priv hefts: Vec<Heft> = []
-    priv rows: Vec<Row> = []
-    priv manifolds: Vec<Manifold> = []
-    priv spots: Vec<Spot> = []
-    priv roots: Vec<u32> = []
-}
+/// How many bunches wait for more manifolds at a time.
+priv const OPEN: u64 = 24
 
 /// Two surfaces as one contact feels them.
 priv fn mix(a: Surface, b: Surface) -> Surface {
@@ -137,247 +162,453 @@ priv fn mix(a: Surface, b: Surface) -> Surface {
     }
 }
 
-/// Makes a row of every manifold between bodies of which at least one can move.
-priv fn make_rows(mut s: Space, mut work: Work, h: f32) {
-    let soft = soften(lower(s.tuning.contact_hertz, 0.2 / h), s.tuning.contact_damping, h)
-    for p in s.pairs {
-        if p.sensor || p.count == 0 { continue }
-        let ca = s.colliders[p.a.to_u64()]
-        let cb = s.colliders[p.b.to_u64()]
-        let a = s.bodies[ca.body.to_u64()].slot
-        let b = s.bodies[cb.body.to_u64()].slot
-        let ha = work.hefts[a.to_u64()]
-        let hb = work.hefts[b.to_u64()]
-        if ha.inv_mass == 0.0 && hb.inv_mass == 0.0 { continue }
-        work.hefts[a.to_u64()].held = true
-        work.hefts[b.to_u64()].held = true
-        let surface = mix(ca.surface, cb.surface)
-        let radius = if cb.solid.radius > 0.0 { cb.solid.radius } else { ca.solid.radius }
+/// Finds the first open bunch in which neither body is yet. The bunches fill in the order of the
+/// contacts, so the order in which things are solved does not depend on anything else.
+priv fn seat(mut work: Worker, mut open: [u32; 24], mut count: u64, a: u64, b: u64) -> (u64, u64) {
+    let taken = work.seen[a] | work.seen[b]
+    let place = OPEN
+    for i in 0..count {
+        if taken & (1u32 << i.to_u32()) == 0 {
+            place = i
+            break
+        }
+    }
+    if place == OPEN {
+        if count == OPEN {
+            // The oldest one goes on with the lanes it has.
+            close_bunch(mut work, mut open, mut count, 0)
+        }
+        work.bunches.push(NO_BUNCH)
+        work.notes.push(NO_NOTES)
+        open[count] = (work.bunches.len() - 1).to_u32()
+        place = count
+        count += 1
+    }
+    let at = open[place].to_u64()
+    let lane = work.bunches[at].used.to_u64()
+    work.bunches[at].used += 1
+    // Place 0 is the level, which any number of contacts may share.
+    if a > 0 { work.seen[a] = work.seen[a] | (1u32 << place.to_u32()) }
+    if b > 0 { work.seen[b] = work.seen[b] | (1u32 << place.to_u32()) }
+    work.bunches[at].a[lane] = a.to_u32()
+    work.bunches[at].b[lane] = b.to_u32()
+    if lane == 7 { close_bunch(mut work, mut open, mut count, place) }
+    (at, lane)
+}
+
+/// Takes a bunch off the open ones. The last open one moves into its place.
+priv fn close_bunch(mut work: Worker, mut open: [u32; 24], mut count: u64, place: u64) {
+    let last = count - 1
+    let gone = work.bunches[open[place].to_u64()]
+    let bit = 1u32 << place.to_u32()
+    for i in 0..gone.used.to_u64() {
+        work.seen[gone.a[i].to_u64()] = work.seen[gone.a[i].to_u64()] & (0xffff_ffffu32 ^ bit)
+        work.seen[gone.b[i].to_u64()] = work.seen[gone.b[i].to_u64()] & (0xffff_ffffu32 ^ bit)
+    }
+    if place != last {
+        let moved = work.bunches[open[last].to_u64()]
+        let old = 1u32 << last.to_u32()
+        for i in 0..moved.used.to_u64() {
+            for k in [moved.a[i].to_u64(), moved.b[i].to_u64()] {
+                if k > 0 { work.seen[k] = (work.seen[k] & (0xffff_ffffu32 ^ old)) | bit }
+            }
+        }
+        open[place] = open[last]
+    }
+    count = last
+}
+
+/// Seats every manifold of the pairs that `work` has, and makes the bunches ready. At least one body of
+/// each pair can move.
+priv fn make_bunches(s: Space, mut work: Worker) {
+    work.bunches.clear()
+    work.notes.clear()
+    work.rolls.clear()
+    while work.seen.len() < work.motions.len() { work.seen.push(0) }
+    let open: [u32; 24] = [0; 24]
+    let count: u64 = 0
+    for q in 0..work.pairs.len() {
+        let p = s.pairs[work.pairs[q].to_u64()]
+        let (ca, cb) = (p.a.to_u64(), p.b.to_u64())
+        let a = place_in(s.bodies[s.colliders[ca].body.to_u64()], work.seam)
+        let b = place_in(s.bodies[s.colliders[cb].body.to_u64()], work.seam)
+        work.hefts[a].held = true
+        work.hefts[b].held = true
+        let surface = mix(s.colliders[ca].surface, s.colliders[cb].surface)
+        let (round_a, round_b) = (s.colliders[ca].solid.radius > 0.0, s.colliders[cb].solid.radius > 0.0)
+        let radius = if round_b { s.colliders[cb].solid.radius } else { s.colliders[ca].solid.radius }
         for k in p.first..p.first + p.count {
-            work.rows.push(row_of(s.manifolds[k.to_u64()], k, a, b, ha, hb, work.motions[a.to_u64()], work.motions[b.to_u64()], surface, radius, ca.solid.radius > 0.0, cb.solid.radius > 0.0, soft))
+            let (at, lane) = seat(mut work, mut open, mut count, a, b)
+            let terms = Terms { manifold: k, round_a, round_b, friction: surface.friction, torsion: surface.torsion * radius, restitution: surface.restitution }
+            fill_lane(mut work.bunches[at], mut work.notes[at], lane, s.shelves[shelf_of(k)][place_on(k)], work.hefts[a], work.hefts[b], terms)
+            if surface.rolling > 0.0 {
+                work.rolls.push(Roll {
+                    a: a.to_u32(), b: b.to_u32(), bunch: at.to_u32(), lane: lane.to_u32(), manifold: k, arm: surface.rolling * radius
+                    mass: work.hefts[a].inv_inertia.add(work.hefts[b].inv_inertia).inverse(), roll: s.shelves[shelf_of(k)][place_on(k)].roll
+                })
+            }
         }
     }
+    while count > 0 { close_bunch(mut work, mut open, mut count, count - 1) }
+    for i in 0..work.bunches.len() { ready_bunch(mut work.bunches[i], mut work.notes[i], mut work.motions) }
+    for r in work.rolls { owe_roll(r, work.hefts, mut work.motions) }
 }
 
-priv fn row_of(m: Manifold, at: u32, a: u32, b: u32, ha: Heft, hb: Heft, va: Motion, vb: Motion, surface: Surface, radius: f32, round_a: bool, round_b: bool, soft: Soft) -> Row {
-    let n = m.normal
-    let t1 = across(n)
-    let t2 = n.cross(t1)
-    let sum = ha.inv_mass + hb.inv_mass
-    let points: [RowPoint; 4] = [NO_ROW_POINT; 4]
-    let ra = math.Vec3.ZERO
-    let rb = math.Vec3.ZERO
-    let count = m.count.to_u64()
-    let share = 1.0 / m.count.to_f32()
-    for i in 0..count {
-        ra = plus(ra, m.points[i].ra, share)
-        rb = plus(rb, m.points[i].rb, share)
-    }
-    for i in 0..count {
-        let p = m.points[i]
-        let na = p.ra.cross(n)
-        let nb = p.rb.cross(n)
-        let ia = ha.inv_inertia.apply(na)
-        let ib = hb.inv_inertia.apply(nb)
-        let speed = n.dot(vb.v.sub(va.v)) + nb.dot(vb.w) - na.dot(va.w)
-        points[i] = RowPoint {
-            na, nb, ia, ib, mass: 1.0 / (sum + na.dot(ia) + nb.dot(ib)), gap: p.gap, push: p.push, most: 0.0, speed, lever: size(p.ra.sub(ra))
-        }
-    }
-    let (a1, b1, a2, b2) = (ra.cross(t1), rb.cross(t1), ra.cross(t2), rb.cross(t2))
-    let (ja1, jb1, ja2, jb2) = (ha.inv_inertia.apply(a1), hb.inv_inertia.apply(b1), ha.inv_inertia.apply(a2), hb.inv_inertia.apply(b2))
-    let k11 = sum + a1.dot(ja1) + b1.dot(jb1)
-    let k12 = a1.dot(ja2) + b1.dot(jb2)
-    let k22 = sum + a2.dot(ja2) + b2.dot(jb2)
-    let det = 1.0 / (k11 * k22 - k12 * k12)
-    let wa = ha.inv_inertia.apply(n)
-    let wb = hb.inv_inertia.apply(n)
-    let spin = n.dot(wa) + n.dot(wb)
-    Row {
-        a, b, manifold: at, count: m.count, ma: ha.inv_mass, mb: hb.inv_mass, n, t1, t2, a1, b1, a2, b2, ja1, jb1, ja2, jb2
-        m11: k22 * det, m12: -k12 * det, m22: k11 * det, rub1: m.rub.dot(t1), rub2: m.rub.dot(t2)
-        wa, wb, twist_mass: if spin > 0.0 { 1.0 / spin } else { 0.0 }, twist: m.twist
-        friction: surface.friction, restitution: surface.restitution, rolling: surface.rolling * radius, torsion: surface.torsion * radius
-        roll: if surface.rolling > 0.0 { m.roll } else { math.Vec3.ZERO }, soft, ra, rb, round_a, round_b, shared: math.Vec3.ZERO, points
-    }
+/// Where a body is among the motions of a block, or of the seam between the blocks.
+@inline
+priv fn place_in(b: BodyData, seam: bool) -> u64 { if seam && b.kind == .Dynamic { b.seam.to_u64() } else { b.slot.to_u64() } }
+
+/// What the two surfaces add to a manifold.
+@derive(Copy)
+priv struct Terms {
+    priv manifold: u32
+    priv round_a: bool
+    priv round_b: bool
+    priv friction: f32
+    priv torsion: f32
+    priv restitution: f32
 }
 
-/// Applies the impulses of the last substep, so the solver starts near the answer.
-priv fn warm_rows(rows: Vec<Row>, hefts: Vec<Heft>, mut motions: Vec<Motion>) {
-    for r in rows {
-        let a = motions[r.a.to_u64()]
-        let b = motions[r.b.to_u64()]
-        let push: f32 = 0.0
-        for i in 0..r.count.to_u64() {
-            let p = r.points[i]
-            push += p.push
-            a.w = plus(a.w, p.ia, -p.push)
-            b.w = plus(b.w, p.ib, p.push)
-        }
-        let line = plus(plus(r.n.scale(push), r.t1, r.rub1), r.t2, r.rub2)
-        a.v = plus(a.v, line, -r.ma)
-        b.v = plus(b.v, line, r.mb)
-        a.w = plus(plus(plus(a.w, r.ja1, -r.rub1), r.ja2, -r.rub2), r.wa, -r.twist)
-        b.w = plus(plus(plus(b.w, r.jb1, r.rub1), r.jb2, r.rub2), r.wb, r.twist)
-        if r.rolling > 0.0 {
-            a.w = a.w.sub(hefts[r.a.to_u64()].inv_inertia.apply(r.roll))
-            b.w = b.w.add(hefts[r.b.to_u64()].inv_inertia.apply(r.roll))
-        }
-        motions[r.a.to_u64()] = a
-        motions[r.b.to_u64()] = b
+priv fn fill_lane(mut r: Bunch, mut notes: BunchNotes, lane: u64, m: Manifold, a: Heft, b: Heft, t: Terms) {
+    r.manifold[lane] = t.manifold
+    if m.count > r.deep { r.deep = m.count }
+    put3(mut r.n, lane, m.normal)
+    put6(mut r.ia, lane, a.inv_inertia)
+    put6(mut r.ib, lane, b.inv_inertia)
+    r.ma[lane] = a.inv_mass
+    r.mb[lane] = b.inv_mass
+    r.friction[lane] = t.friction
+    r.torsion[lane] = t.torsion
+    r.twist[lane] = m.twist
+    put3(mut r.shared, lane, m.rub)
+    r.corner_a[lane] = if t.round_a { 0.0 } else { 1.0 }
+    r.corner_b[lane] = if t.round_b { 0.0 } else { 1.0 }
+    r.share[lane] = if t.round_a == t.round_b { 0.5 } else if t.round_b { 1.0 } else { 0.0 }
+    r.both[lane] = if a.inv_mass > 0.0 && b.inv_mass > 0.0 { 1.0 } else { 0.0 }
+    for i in 0..m.count.to_u64() {
+        // The arms wait in the place of their products until the bunch is made ready.
+        put3(mut r.points[i].na, lane, m.points[i].ra)
+        put3(mut r.points[i].nb, lane, m.points[i].rb)
+        r.points[i].gap[lane] = m.points[i].gap
+        r.points[i].push[lane] = m.points[i].push
+        r.points[i].mass[lane] = 1.0
     }
+    notes.count[lane] = m.count
+    notes.restitution[lane] = t.restitution
+    if t.restitution > 0.0 { notes.bouncy = true }
+}
+
+/// Works out what stays the same for the whole step, and starts what the bodies are owed.
+priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, mut motions: Vec<Motion>) {
+    let n = wide3(r.n)
+    let one = all8(1.0)
+    let zero = all8(0.0)
+    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
+    let sum = wide1(r.ma) + wide1(r.mb)
+    let deep = r.deep.to_u64()
+    // The same choice of tangent as `across`.
+    let flat = std.simd.f32x8.select(n.x > zero, n.x, -n.x) < all8(0.57735)
+    let raw = Wide3 { x: choose(flat, zero, n.y), y: choose(flat, n.z, -n.x), z: choose(flat, -n.y, zero) }
+    let t1 = scale3(raw, one / std.simd.f32x8.sqrt(dot3(raw, raw)))
+    let t2 = cross3(n, t1)
+    r.t1 = tight3(t1)
+    let ra = Wide3 { x: zero, y: zero, z: zero }
+    let rb = ra
+    let points = zero
+    for i in 0..deep {
+        ra = plus3(ra, wide3(r.points[i].na), wide1(r.points[i].mass))
+        rb = plus3(rb, wide3(r.points[i].nb), wide1(r.points[i].mass))
+        points = points + wide1(r.points[i].mass)
+    }
+    let part = one / greater(points, one)
+    ra = scale3(ra, part)
+    rb = scale3(rb, part)
+    r.ra = tight3(ra)
+    r.rb = tight3(rb)
+    let ma = gathered(motions, r.a)
+    let mb = gathered(motions, r.b)
+    let speed = dot3(n, sub3(mb.v, ma.v))
+    let na: [Wide3; 4] = [ra; 4]
+    let nb: [Wide3; 4] = [rb; 4]
+    let ja: [Wide3; 4] = [ra; 4]
+    let jb: [Wide3; 4] = [rb; 4]
+    let push = zero
+    let turn_a = Wide3 { x: zero, y: zero, z: zero }
+    let turn_b = turn_a
+    for i in 0..deep {
+        let on = wide1(r.points[i].mass)
+        let arm = sub3(wide3(r.points[i].na), ra)
+        r.points[i].lever = tight1(std.simd.f32x8.sqrt(dot3(arm, arm)) * on)
+        na[i] = scale3(cross3(wide3(r.points[i].na), n), on)
+        nb[i] = scale3(cross3(wide3(r.points[i].nb), n), on)
+        ja[i] = apply3(ia, na[i])
+        jb[i] = apply3(ib, nb[i])
+        r.points[i].na = tight3(na[i])
+        r.points[i].nb = tight3(nb[i])
+        let k = sum + dot3(na[i], ja[i]) + dot3(nb[i], jb[i])
+        r.points[i].mass = tight1(choose(k > zero, on / k, zero))
+        notes.speed[i] = tight1((speed + dot3(nb[i], mb.w) - dot3(na[i], ma.w)) * on)
+        let p = wide1(r.points[i].push)
+        push = push + p
+        turn_a = plus3(turn_a, na[i], p)
+        turn_b = plus3(turn_b, nb[i], p)
+    }
+    let at: u64 = 0
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if j < deep { r.across[at] = tight1(sum + dot3(na[i], ja[j]) + dot3(nb[i], jb[j])) }
+            at += 1
+        }
+    }
+    let (a1, b1, a2, b2) = (cross3(ra, t1), cross3(rb, t1), cross3(ra, t2), cross3(rb, t2))
+    let (ja2, jb2) = (apply3(ia, a2), apply3(ib, b2))
+    let k11 = sum + dot3(a1, apply3(ia, a1)) + dot3(b1, apply3(ib, b1))
+    let k12 = dot3(a1, ja2) + dot3(b1, jb2)
+    let k22 = sum + dot3(a2, ja2) + dot3(b2, jb2)
+    let det = k11 * k22 - k12 * k12
+    let inv = choose(det > zero, one / det, zero)
+    r.m11 = tight1(k22 * inv)
+    r.m12 = tight1(-(k12 * inv))
+    r.m22 = tight1(k11 * inv)
+    let spin = dot3(n, apply3(ia, n)) + dot3(n, apply3(ib, n))
+    r.twist_mass = tight1(choose(spin > zero, one / spin, zero))
+    let rub = wide3(r.shared)
+    let (x, y) = (dot3(rub, t1), dot3(rub, t2))
+    r.rub1 = tight1(x)
+    r.rub2 = tight1(y)
+    r.shared = NO_EIGHT3
+    // What the last step ended with is what this one starts with.
+    let twist = wide1(r.twist)
+    let side = plus3(scale3(t1, x), t2, y)
+    let line = plus3(side, n, push)
+    turn_a = plus3(plus_cross3(turn_a, ra, side), n, twist)
+    turn_b = plus3(plus_cross3(turn_b, rb, side), n, twist)
+    owe(mut motions, r.a, scale3(line, -wide1(r.ma)), scale3(apply3(ia, turn_a), -one))
+    owe(mut motions, r.b, scale3(line, wide1(r.mb)), apply3(ib, turn_b))
 }
 
 /// One pass over all contacts. With `lean` the constraints also work against overlap. Without it they
-/// only stop motion, which takes back the speed that the correction added.
-priv fn solve_rows(mut rows: Vec<Row>, hefts: Vec<Heft>, mut motions: Vec<Motion>, inv_h: f32, push_out: f32, lean: bool) {
-    for i in 0..rows.len() {
-        let a = motions[rows[i].a.to_u64()]
-        let b = motions[rows[i].b.to_u64()]
-        solve_row(mut rows[i], hefts, mut a, mut b, inv_h, push_out, lean)
-        motions[rows[i].a.to_u64()] = a
-        motions[rows[i].b.to_u64()] = b
-    }
+/// only stop motion, which takes back the speed that the correction added, and note what the bodies are
+/// owed in the next substep.
+priv fn solve_bunches(mut bunches: Vec<Bunch>, mut motions: Vec<Motion>, inv_h: f32, soft: Soft, push_out: f32, lean: bool) {
+    for i in 0..bunches.len() { solve_bunch(mut bunches[i], mut motions, inv_h, soft, push_out, lean) }
 }
 
 @inline
-priv fn solve_row(mut r: Row, hefts: Vec<Heft>, mut a: Motion, mut b: Motion, inv_h: f32, push_out: f32, lean: bool) {
-    let count = r.count.to_u64()
-    let push: f32 = 0.0
-    let bend = r.torsion * r.points[0].push
-    for i in 0..count {
-        push += r.points[i].push
-        if i > 0 { bend += r.torsion * r.points[i].push }
-        bend += r.friction * r.points[i].lever * r.points[i].push
+priv fn solve_bunch(mut r: Bunch, mut motions: Vec<Motion>, inv_h: f32, soft: Soft, push_out: f32, lean: bool) {
+    let a = gathered(motions, r.a)
+    let b = gathered(motions, r.b)
+    let zero = all8(0.0)
+    let n = wide3(r.n)
+    let t1 = wide3(r.t1)
+    let t2 = cross3(n, t1)
+    let (ra, rb) = (wide3(r.ra), wide3(r.rb))
+    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
+    let (ma, mb) = (wide1(r.ma), wide1(r.mb))
+    let deep = r.deep.to_u64()
+    let push = zero
+    let bend = zero
+    for i in 0..deep {
+        let p = wide1(r.points[i].push)
+        push = push + p
+        bend = fused(bend, wide1(r.points[i].lever), p)
     }
-    if r.rolling > 0.0 {
-        let (ia, ib) = (hefts[r.a.to_u64()].inv_inertia, hefts[r.b.to_u64()].inv_inertia)
-        let was = r.roll
-        r.roll = capped(was.sub(ia.add(ib).inverse().apply(b.w.sub(a.w))), r.rolling * push)
-        let d = r.roll.sub(was)
-        a.w = a.w.sub(ia.apply(d))
-        b.w = b.w.add(ib.apply(d))
-    }
-    // Also without a push, because then the twist of the last step has to go.
-    if bend > 0.0 || r.twist != 0.0 {
-        let was = r.twist
-        r.twist = std.f32.clamp(was - r.twist_mass * r.n.dot(b.w.sub(a.w)), -bend, bend)
-        a.w = plus(a.w, r.wa, was - r.twist)
-        b.w = plus(b.w, r.wb, r.twist - was)
-    }
-    // Friction, as one vector inside a round cone.
-    let dv = b.v.sub(a.v)
-    let c1 = r.t1.dot(dv) + r.b1.dot(b.w) - r.a1.dot(a.w)
-    let c2 = r.t2.dot(dv) + r.b2.dot(b.w) - r.a2.dot(a.w)
-    let x = r.rub1 - (r.m11 * c1 + r.m12 * c2)
-    let y = r.rub2 - (r.m12 * c1 + r.m22 * c2)
-    let hold = r.friction * push
-    let n2 = x * x + y * y
-    if n2 > hold * hold {
-        let k = hold / std.f32.sqrt(n2)
+    // Twisting about the normal, and friction as one vector inside a round cone.
+    let friction = wide1(r.friction)
+    bend = fused(wide1(r.torsion) * push, friction, bend)
+    let twist = wide1(r.twist)
+    let twisted = greater(smaller(twist - wide1(r.twist_mass) * dot3(n, sub3(b.w, a.w)), bend), -bend)
+    let slip = sub3(plus_cross3(sub3(b.v, a.v), b.w, rb), cross3(a.w, ra))
+    let (c1, c2) = (dot3(t1, slip), dot3(t2, slip))
+    let (rub1, rub2) = (wide1(r.rub1), wide1(r.rub2))
+    let x = rub1 - fused(wide1(r.m11) * c1, wide1(r.m12), c2)
+    let y = rub2 - fused(wide1(r.m12) * c1, wide1(r.m22), c2)
+    let hold = friction * push
+    let n2 = fused(x * x, y, y)
+    let over = n2 > hold * hold
+    if over.any() {
+        let k = choose(over, hold / std.simd.f32x8.sqrt(choose(over, n2, all8(1.0))), all8(1.0))
         x = x * k
         y = y * k
     }
-    let (d1, d2) = (x - r.rub1, y - r.rub2)
-    r.rub1 = x
-    r.rub2 = y
-    let line = plus(r.t1.scale(d1), r.t2, d2)
-    a.v = plus(a.v, line, -r.ma)
-    b.v = plus(b.v, line, r.mb)
-    a.w = plus(plus(a.w, r.ja1, -d1), r.ja2, -d2)
-    b.w = plus(plus(b.w, r.jb1, d1), r.jb2, d2)
+    let line = plus3(scale3(t1, x - rub1), t2, y - rub2)
+    let turn = scale3(n, twisted - twist)
+    a.v = plus3(a.v, line, -ma)
+    b.v = plus3(b.v, line, mb)
+    a.w = sub3(a.w, apply3(ia, plus_cross3(turn, ra, line)))
+    b.w = add3(b.w, apply3(ib, plus_cross3(turn, rb, line)))
+    r.rub1 = tight1(x)
+    r.rub2 = tight1(y)
+    r.twist = tight1(twisted)
     // The normals come last, because they matter most.
-    let ds = r.n.dot(b.dx.sub(a.dx))
-    let sum: f32 = 0.0
-    for i in 0..count {
-        let p = r.points[i]
-        let gap = p.gap + ds + p.nb.dot(b.da) - p.na.dot(a.da)
-        let bias: f32 = 0.0
-        let (mass, keep): (f32, f32) = (1.0, 0.0)
-        if gap > 0.0 {
-            bias = gap * inv_h
-        } else if lean {
-            bias = upper(r.soft.rate * gap, -push_out)
-            mass = r.soft.mass
-            keep = r.soft.impulse
-        }
-        let vn = r.n.dot(b.v.sub(a.v)) + p.nb.dot(b.w) - p.na.dot(a.w)
-        let next = upper(p.push - p.mass * mass * (vn + bias) - keep * p.push, 0.0)
-        let d = next - p.push
-        r.points[i].push = next
-        r.points[i].most = upper(p.most, next)
-        sum += next
-        a.v = plus(a.v, r.n, -d * r.ma)
-        b.v = plus(b.v, r.n, d * r.mb)
-        a.w = plus(a.w, p.ia, -d)
-        b.w = plus(b.w, p.ib, d)
+    let speed = dot3(n, sub3(b.v, a.v))
+    let way = dot3(n, sub3(b.dx, a.dx))
+    let vn: [simd<f32, 8>; 4] = [speed; 4]
+    let gaps: [simd<f32, 8>; 4] = [way; 4]
+    let na: [Wide3; 4] = [ra; 4]
+    let nb: [Wide3; 4] = [rb; 4]
+    for i in 0..deep {
+        na[i] = wide3(r.points[i].na)
+        nb[i] = wide3(r.points[i].nb)
+        vn[i] = speed + dot3(nb[i], b.w) - dot3(na[i], a.w)
+        gaps[i] = wide1(r.points[i].gap) + way + dot3(nb[i], b.da) - dot3(na[i], a.da)
     }
-    if r.ma > 0.0 && r.mb > 0.0 {
-        // The bodies move between the pass that leans and the one that does not, so each hands over
-        // the impulses that belong to where the bodies are.
-        let total = plus(plus(r.n.scale(sum), r.t1, r.rub1), r.t2, r.rub2)
-        true_arms(r, hefts, mut a, mut b, total.sub(r.shared))
-        r.shared = if lean { total } else { math.Vec3.ZERO }
+    let sum = zero
+    let more = zero
+    let turn_a = Wide3 { x: zero, y: zero, z: zero }
+    let turn_b = turn_a
+    let owed_a = turn_a
+    let owed_b = turn_a
+    for i in 0..deep {
+        let gap = gaps[i]
+        let apart = gap > zero
+        let was = wide1(r.points[i].push)
+        let ahead = gap * all8(inv_h)
+        let next = zero
+        if lean {
+            let bias = choose(apart, ahead, greater(gap * all8(soft.rate), all8(-push_out)))
+            let mass = wide1(r.points[i].mass) * choose(apart, all8(1.0), all8(soft.mass))
+            next = greater(was - mass * (vn[i] + bias) - choose(apart, zero, all8(soft.impulse)) * was, zero)
+        } else {
+            next = greater(was - wide1(r.points[i].mass) * (vn[i] + choose(apart, ahead, zero)), zero)
+        }
+        let d = next - was
+        // What this push does to the speed at the points that follow.
+        if i == 0 {
+            if deep > 1 { vn[1] = fused(vn[1], wide1(r.across[0]), d) }
+            if deep > 2 { vn[2] = fused(vn[2], wide1(r.across[1]), d) }
+            if deep > 3 { vn[3] = fused(vn[3], wide1(r.across[2]), d) }
+        } else if i == 1 {
+            if deep > 2 { vn[2] = fused(vn[2], wide1(r.across[3]), d) }
+            if deep > 3 { vn[3] = fused(vn[3], wide1(r.across[4]), d) }
+        } else if i == 2 && deep > 3 {
+            vn[3] = fused(vn[3], wide1(r.across[5]), d)
+        }
+        r.points[i].push = tight1(next)
+        r.points[i].most = tight1(greater(wide1(r.points[i].most), next))
+        sum = sum + next
+        more = more + d
+        turn_a = plus3(turn_a, na[i], d)
+        turn_b = plus3(turn_b, nb[i], d)
+        if !lean {
+            owed_a = plus3(owed_a, na[i], next)
+            owed_b = plus3(owed_b, nb[i], next)
+        }
+    }
+    // The solver holds the arms of a contact still for the step, while the bodies turn and slip past
+    // each other. This gives an impulse between two moving bodies the arm it really has, so that both
+    // feel it at one point and the pair keeps its angular momentum. The point on a box turns with the
+    // box. The point on a ball stays under its centre, so there the other body takes all of the slip.
+    let side = plus3(scale3(t1, x), t2, y)
+    let total = plus3(side, n, sum)
+    let fresh = scale3(sub3(total, wide3(r.shared)), wide1(r.both))
+    let turned_a = scale3(cross3(a.da, ra), wide1(r.corner_a))
+    let turned_b = scale3(cross3(b.da, rb), wide1(r.corner_b))
+    let slid = sub3(add3(b.dx, turned_b), add3(a.dx, turned_a))
+    let share = wide1(r.share)
+    turn_a = plus_cross3(turn_a, plus3(turned_a, slid, share), fresh)
+    turn_b = plus_cross3(turn_b, plus3(turned_b, slid, share - all8(1.0)), fresh)
+    a.v = plus3(a.v, n, -(more * ma))
+    b.v = plus3(b.v, n, more * mb)
+    a.w = sub3(a.w, apply3(ia, turn_a))
+    b.w = add3(b.w, apply3(ib, turn_b))
+    scatter(mut motions, r.a, a)
+    scatter(mut motions, r.b, b)
+    if lean {
+        r.shared = tight3(total)
+        return
+    }
+    r.shared = NO_EIGHT3
+    owed_a = plus3(plus_cross3(owed_a, ra, side), n, twisted)
+    owed_b = plus3(plus_cross3(owed_b, rb, side), n, twisted)
+    owe(mut motions, r.a, scale3(total, -ma), scale3(apply3(ia, owed_a), all8(-1.0)))
+    owe(mut motions, r.b, scale3(total, mb), apply3(ib, owed_b))
+}
+
+/// One pass over the contacts that resist rolling.
+priv fn solve_rolls(mut work: Worker, lean: bool) {
+    for i in 0..work.rolls.len() {
+        let r = work.rolls[i]
+        let push: f32 = 0.0
+        for k in 0..4 { push += work.bunches[r.bunch.to_u64()].points[k].push[r.lane.to_u64()] }
+        let (a, b) = (r.a.to_u64(), r.b.to_u64())
+        let next = capped(r.roll.sub(r.mass.apply(work.motions[b].w.sub(work.motions[a].w))), r.arm * push)
+        let d = next.sub(r.roll)
+        work.motions[a].w = work.motions[a].w.sub(work.hefts[a].inv_inertia.apply(d))
+        work.motions[b].w = work.motions[b].w.add(work.hefts[b].inv_inertia.apply(d))
+        work.rolls[i].roll = next
+        if !lean { owe_roll(work.rolls[i], work.hefts, mut work.motions) }
     }
 }
 
-/// The solver holds the arms of a contact still for the whole step, while the bodies turn and slip past
-/// each other. This gives an impulse between two moving bodies the arm it really has, so that both
-/// feel it at one point and the pair keeps its angular momentum.
-///
-/// The point on a box turns with the box. The point on a ball stays under its centre while the ball
-/// rolls, so there the other body takes all of the slip. `fresh` is the impulse since the last call.
-priv fn true_arms(r: Row, hefts: Vec<Heft>, mut a: Motion, mut b: Motion, fresh: math.Vec3) {
-    let turned_a = if r.round_a { math.Vec3.ZERO } else { a.da.cross(r.ra) }
-    let turned_b = if r.round_b { math.Vec3.ZERO } else { b.da.cross(r.rb) }
-    let slip = b.dx.add(turned_b).sub(a.dx).sub(turned_a)
-    // Less than a hundredth of a millimetre changes nothing, and that is nearly every contact at rest.
-    if turned_a.dot(turned_a) + turned_b.dot(turned_b) + slip.dot(slip) < 1.0e-10 { return }
-    let share: f32 = if r.round_a == r.round_b { 0.5 } else if r.round_b { 1.0 } else { 0.0 }
-    a.w = a.w.sub(hefts[r.a.to_u64()].inv_inertia.apply(plus(turned_a, slip, share).cross(fresh)))
-    b.w = b.w.add(hefts[r.b.to_u64()].inv_inertia.apply(plus(turned_b, slip, share - 1.0).cross(fresh)))
+priv fn owe_roll(r: Roll, hefts: Vec<Heft>, mut motions: Vec<Motion>) {
+    let (a, b) = (r.a.to_u64(), r.b.to_u64())
+    motions[a].fw = motions[a].fw.sub(hefts[a].inv_inertia.apply(r.roll))
+    motions[b].fw = motions[b].fw.add(hefts[b].inv_inertia.apply(r.roll))
 }
 
 /// Lets fast impacts bounce, once the contacts are solved.
-priv fn bounce(mut rows: Vec<Row>, hefts: Vec<Heft>, mut motions: Vec<Motion>, from: f32) {
-    for k in 0..rows.len() {
-        if rows[k].restitution == 0.0 { continue }
-        let r = rows[k]
-        let a = motions[r.a.to_u64()]
-        let b = motions[r.b.to_u64()]
-        let push: f32 = 0.0
-        for i in 0..r.count.to_u64() {
-            let p = r.points[i]
-            if p.speed > -from || p.most == 0.0 { continue }
-            let vn = r.n.dot(b.v.sub(a.v)) + p.nb.dot(b.w) - p.na.dot(a.w)
-            let next = upper(p.push - p.mass * (vn + r.restitution * p.speed), 0.0)
-            let d = next - p.push
-            rows[k].points[i].push = next
-            rows[k].points[i].most = upper(p.most, next)
-            push += d
-            a.v = plus(a.v, r.n, -d * r.ma)
-            b.v = plus(b.v, r.n, d * r.mb)
-            a.w = plus(a.w, p.ia, -d)
-            b.w = plus(b.w, p.ib, d)
-        }
-        if push > 0.0 && r.ma > 0.0 && r.mb > 0.0 {
-            // The same care as in `true_arms`, for bodies that have hardly turned yet.
-            let extra = b.dx.sub(a.dx).cross(r.n).scale(-0.5 * push)
-            a.w = a.w.add(hefts[r.a.to_u64()].inv_inertia.apply(extra))
-            b.w = b.w.add(hefts[r.b.to_u64()].inv_inertia.apply(extra))
-        }
-        motions[r.a.to_u64()] = a
-        motions[r.b.to_u64()] = b
+priv fn bounce(mut work: Worker, from: f32) {
+    for k in 0..work.bunches.len() {
+        if !work.notes[k].bouncy { continue }
+        bounce_bunch(mut work.bunches[k], work.notes[k], mut work.motions, from)
     }
 }
 
-/// Keeps the impulses for the next step.
-priv fn store_rows(mut s: Space, work: Work) {
-    for r in work.rows {
-        let at = r.manifold.to_u64()
-        s.manifolds[at].rub = plus(r.t1.scale(r.rub1), r.t2, r.rub2)
-        s.manifolds[at].twist = r.twist
-        s.manifolds[at].roll = r.roll
-        for i in 0..r.count.to_u64() { s.manifolds[at].points[i].push = r.points[i].push }
+priv fn bounce_bunch(mut r: Bunch, notes: BunchNotes, mut motions: Vec<Motion>, from: f32) {
+    let a = gathered(motions, r.a)
+    let b = gathered(motions, r.b)
+    let zero = all8(0.0)
+    let n = wide3(r.n)
+    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
+    let rest = wide1(notes.restitution)
+    let line = zero
+    for i in 0..r.deep.to_u64() {
+        let (na, nb) = (wide3(r.points[i].na), wide3(r.points[i].nb))
+        let vn = dot3(n, sub3(b.v, a.v)) + dot3(nb, b.w) - dot3(na, a.w)
+        let was = wide1(r.points[i].push)
+        let speed = wide1(notes.speed[i])
+        let hit = choose(speed < all8(-from), choose(wide1(r.points[i].most) > zero, rest, zero), zero) > zero
+        let next = choose(hit, greater(was - wide1(r.points[i].mass) * (vn + rest * speed), zero), was)
+        let d = next - was
+        r.points[i].push = tight1(next)
+        r.points[i].most = tight1(greater(wide1(r.points[i].most), next))
+        line = line + d
+        a.v = plus3(a.v, n, -(d * wide1(r.ma)))
+        b.v = plus3(b.v, n, d * wide1(r.mb))
+        a.w = sub3(a.w, apply3(ia, scale3(na, d)))
+        b.w = add3(b.w, apply3(ib, scale3(nb, d)))
+    }
+    // The same care for the arms as in `solve_bunch`, for bodies that have hardly turned yet.
+    let extra = scale3(cross3(sub3(b.dx, a.dx), n), all8(-0.5) * line * wide1(r.both))
+    a.w = add3(a.w, apply3(ia, extra))
+    b.w = add3(b.w, apply3(ib, extra))
+    scatter(mut motions, r.a, a)
+    scatter(mut motions, r.b, b)
+}
+
+/// Keeps the impulses for the next step, and notes what each manifold did in this one.
+priv fn store_bunches(mut s: Space, work: Worker) {
+    for k in 0..work.bunches.len() {
+        for lane in 0..work.bunches[k].used.to_u64() { store_lane(mut s, work.bunches[k], work.notes[k], lane) }
+    }
+    for r in work.rolls { s.shelves[shelf_of(r.manifold)][place_on(r.manifold)].roll = r.roll }
+}
+
+priv fn store_lane(mut s: Space, r: Bunch, notes: BunchNotes, lane: u64) {
+    let (shelf, at) = (shelf_of(r.manifold[lane]), place_on(r.manifold[lane]))
+    let t1 = take3(r.t1, lane)
+    s.shelves[shelf][at].rub = plus(t1.scale(r.rub1[lane]), take3(r.n, lane).cross(t1), r.rub2[lane])
+    s.shelves[shelf][at].twist = r.twist[lane]
+    let fast: f32 = 0.0
+    for i in 0..notes.count[lane].to_u64() {
+        s.shelves[shelf][at].points[i].push = r.points[i].push[lane]
+        if r.points[i].most[lane] == 0.0 { continue }
+        s.shelves[shelf][at].pushed = true
+        if notes.speed[i][lane] < fast {
+            fast = notes.speed[i][lane]
+            s.shelves[shelf][at].fast = fast
+            s.shelves[shelf][at].fast_point = i.to_u32()
+        }
     }
 }

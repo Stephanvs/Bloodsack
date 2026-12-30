@@ -147,9 +147,14 @@ priv fn center_way(s: Space, body: BodyData, from: math.Vec3, to: math.Vec3) -> 
 
 /// How much of its way a fast body can go before it would pass into something: the level when
 /// `level` is true, else doors and lifts, and for a bullet every other body.
-priv fn first_wall(s: Space, b: u32, from: Pose, to: Pose, level: bool) -> f32 {
+priv fn first_wall(s: Space, b: u32, from: Pose, to: Pose, level: bool) -> f32 { first_stop(s, b, from, to, level).0 }
+
+/// `first_wall`, and how far the thing in the way itself still goes after the two have met. The body has
+/// to go along with it, or a door that comes toward a bullet would pass over it.
+priv fn first_stop(s: Space, b: u32, from: Pose, to: Pose, level: bool) -> (f32, math.Vec3) {
     let body = s.bodies[b.to_u64()]
     let share: f32 = 1.0
+    let carried = math.Vec3.ZERO
     let turned = turn_vector(to.rotation.mul(from.rotation.conjugate()))
     if level { share = center_way(s, body, from.pos, to.pos) }
     let c = body.first
@@ -158,20 +163,43 @@ priv fn first_wall(s: Space, b: u32, from: Pose, to: Pose, level: bool) -> f32 {
         if !col.sensor && !col.solid.kind.is_ground() {
             let trip = Trip { from, way: to.pos.sub(from.pos), turned, local: Pose { pos: col.local.pos.sub(body.local_center), rotation: col.local.rotation }, radius: col.solid.radius, reach: body.reach }
             let swept = s.lib.bounds(col.solid, trip.at(0.0).frame()).join(s.lib.bounds(col.solid, trip.at(1.0).frame())).grown(size(turned) * body.reach * 0.5 + STOP_AT)
-            let found: Vec<u32> = []
-            if level { s.level.overlapping(swept) { o => found.push(o) } } else { s.movers.overlapping(swept) { o => found.push(o) } }
-            for o in found {
-                let other = s.colliders[o.to_u64()]
-                let kind = s.bodies[other.body.to_u64()].kind
-                if other.body == b || other.sensor || (kind == .Dynamic && !body.bullet) { continue }
-                if other.layers & col.hits == 0 || col.layers & other.hits == 0 { continue }
-                if !s.quiet.is_empty() && s.quiet.lookup(pair_key(b, other.body)) is .Some(n) && n > 0 { continue }
-                let hit = if other.solid.kind.is_ground() { meet_ground(s.lib, trip, s.lib.core(col.solid), other.solid, other.frame, swept, STOP_AT, share, .Skip) }
-                    else { meet(trip, s.lib.core(col.solid), s.lib.core(other.solid), other.frame, other.solid.radius, STOP_AT, share, .Skip) }
-                if hit is .Some(m) { share = lower(share, m.share) }
-            }
+            if level { s.level.overlapping(swept) { o => share = wall_share(s, b, col, trip, swept, o, share) } }
+                else {
+                    let wide = swept.grown(s.fastest * s.last_dt)
+                    s.movers.overlapping(wide) { o =>
+                        let moved = s.bodies[s.colliders[o.to_u64()].body.to_u64()].moved
+                        let met = wall_share(s, b, col, trip, swept, o, share)
+                        if met < share {
+                            share = met
+                            carried = moved.scale(1.0 - met)
+                        }
+                    }
+                }
         }
         c = col.next
     }
-    share
+    (share, carried)
+}
+
+/// `share`, or less when collider `o` stops the trip of collider `col` of body `b` before that.
+priv fn wall_share(s: Space, b: u32, col: ColliderData, trip: Trip, swept: Bounds, o: u32, share: f32) -> f32 {
+    let other = s.colliders[o.to_u64()]
+    let kind = s.bodies[other.body.to_u64()].kind
+    if other.body == b || other.sensor || (kind == .Dynamic && !s.bodies[b.to_u64()].bullet) { return share }
+    if other.layers & col.hits == 0 || col.layers & other.hits == 0 { return share }
+    if !s.quiet.is_empty() && s.quiet.lookup(pair_key(b, other.body)) is .Some(n) && n > 0 { return share }
+    // What moves has already moved. The trip runs as seen from it, from where it was.
+    let moved = if kind == .Fixed { math.Vec3.ZERO } else { s.bodies[other.body.to_u64()].moved }
+    let there = Frame { pos: other.frame.pos.sub(moved), axes: other.frame.axes }
+    let trip = Trip { way: trip.way.sub(moved), ..trip }
+    let hit = if other.solid.kind.is_ground() { meet_ground(s.lib, trip, s.lib.core(col.solid), other.solid, there, swept.grown(size(moved)), STOP_AT, share, .Skip) }
+        else { meet(trip, s.lib.core(col.solid), s.lib.core(other.solid), there, other.solid.radius, STOP_AT, share, .Skip) }
+    let least = if hit is .Some(m) { lower(share, m.share) } else { share }
+    if kind == .Fixed { return least }
+    // As with the level: what was stopped here and still rushes on could beat the solver.
+    let seen = ColliderData { frame: there, ..other }
+    if ray_on(s.lib, seen, trip.from.pos, trip.way, least) is .Some(x) && x.0 > 0.0 {
+        return upper(x.0 - lower(STOP_AT, 0.25 * s.bodies[b.to_u64()].thickness) / upper(size(trip.way), 1.0e-9), 0.0)
+    }
+    least
 }
