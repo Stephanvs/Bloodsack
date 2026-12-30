@@ -1,0 +1,563 @@
+/// The mixer: every voice, every bus, and the block that comes out.
+///
+/// `Mixer.render` fills a block of any length. Inside, the mixer works in steps of 64 frames. A
+/// command takes effect at the first step that is not mixed yet, so the length of the blocks that the
+/// platform asks for never changes what is heard. A mixer is a plain value: the same commands at the
+/// same frames give the same samples.
+namespace sound
+
+/// What the listener wears.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum Output {
+    /// Two loudspeakers. A side is a difference in volume.
+    Speakers
+    /// Headphones. A side is a difference in time and tone, from a model of the head.
+    Headphones
+}
+
+pub struct Mixer {
+    /// Speakers or headphones. A change fades over within a few milliseconds.
+    pub output: Output = Output.Speakers
+    /// How many voices are heard at once. Beyond it, looping voices run on unheard and come back
+    /// when there is room. Other voices end.
+    pub limit: u64 = 96
+    priv listener: Listener = Listener {}
+    priv clips: Vec<Clip> = []
+    priv named: Vec<Named> = []
+    priv streams: Vec<Stream> = []
+    priv free_streams: Vec<u32> = []
+    priv kernels: Vec<Kernel>
+    priv ear_kernel: Kernel
+    priv slots: Vec<Slot> = []
+    priv buses: Vec<BusState>
+    /// The buses in the order they are mixed: a bus comes after all that flow into it.
+    priv order: Vec<u32> = []
+    priv ducks: Vec<Ducking>
+    priv limiter: Limiter
+    priv bench: Bench
+    priv ready: Vec<f32>
+    priv taken: u64 = 128
+    priv clock: u64 = 0
+    priv started: u64 = 0
+    priv ranked: Vec<Rank> = []
+    priv sweep: u64 = 0
+}
+
+/// A clip that goes by the name of an engine asset.
+priv struct Named { sound: sack.Sound, clip: ClipId }
+
+@derive(Copy)
+priv struct Rank { slot: u32, score: f32 }
+
+/// A mixer with the five standard buses, music that ducks under speech, and a room on `Bus.REVERB`.
+pub fn Mixer.new() -> Mixer {
+    let buses: Vec<BusState> = []
+    for name in ["master", "reverb", "music", "effects", "speech"] { buses.push(bus_new(name, 0)) }
+    buses[Bus.REVERB.at.to_u64()].effects.room = .Some(Room {})
+    let m = Mixer {
+        kernels: speed_kernels()
+        ear_kernel: kernel_new(1.0, 16, 8, 0.47, 5.0)
+        buses
+        ducks: [Ducking { how: Duck {} }]
+        limiter: Limiter.new(-1.0)
+        bench: bench_new()
+        ready: Vec.filled(2 * BLOCK, 0.0)
+    }
+    let _ = order_buses(mut m)
+    m
+}
+
+// Clips
+
+/// Hands a clip to the mixer.
+pub fn Mixer.add(mut m: Mixer, move clip: Clip) -> ClipId {
+    m.clips.push(move clip)
+    ClipId { at: (m.clips.len() - 1).to_u32() }
+}
+
+/// Lets a clip answer to an engine asset, so `play_cue` finds it.
+pub fn Mixer.name(mut m: Mixer, sound: sack.Sound, clip: ClipId) {
+    for n in mut m.named {
+        if n.sound == sound {
+            n.clip = clip
+            return
+        }
+    }
+    m.named.push(Named { sound: sound.clone(), clip })
+}
+
+pub fn Mixer.find(m: Mixer, sound: sack.Sound) -> Option<ClipId> {
+    for n in m.named { if n.sound == sound { return .Some(n.clip) } }
+    .None
+}
+
+/// Plays what a game asked for with `cx.audio.play`. The host calls it for each cue of a frame.
+pub fn Mixer.play_cue(mut m: Mixer, cue: sack.Cue) -> Option<Voice> {
+    let .Some(clip) = m.find(cue.sound) else { return .None }
+    .Some(m.play(clip, volume: cue.volume))
+}
+
+// Voices
+
+/// Frames mixed so far, which is also when the next command takes effect. 48000 are one second.
+pub fn Mixer.now(m: Mixer) -> u64 { m.clock }
+
+priv fn take_slot(mut m: Mixer, how: Play, source: Feed, rate: u32) -> u64 {
+    let at = m.slots.len()
+    for i in 0..m.slots.len() { if !m.slots[i].live { at = i; break } }
+    if at == m.slots.len() { m.slots.push(slot_new()) }
+    let v = slot_new()
+    v.gen = m.slots[at].gen + 1
+    v.live = true
+    v.source = source
+    v.bus = if how.bus.at.to_u64() < m.buses.len() { how.bus.at } else { Bus.EFFECTS.at }
+    v.order = m.started
+    v.priority = how.priority
+    v.start = std.num.max(how.at, m.clock)
+    v.rate = rate.to_f64() / RATE.to_f64()
+    v.begin = (std.f32.max(how.skip, 0.0).to_f64() * rate.to_f64()).to_u64()
+    v.whole = v.begin
+    v.volume = Ramp.still(std.f32.max(finite(how.volume), 0.0))
+    v.pitch = finite(how.pitch)
+    v.pan = within(how.pan, -1.0, 1.0)
+    v.reverb = std.f32.max(finite(how.reverb), 0.0)
+    if how.fade_in > 0.0 { v.fade = Ramp { from: 0.0, to: 1.0, at: v.start, frames: frames_in(how.fade_in), shape: .Soft } }
+    if how.place is .Some(p) {
+        v.placed = true
+        v.place = p
+        v.heard = hear(m.listener, p)
+        v.stale = false
+    }
+    m.started += 1
+    m.slots[at] = move v
+    at
+}
+
+/// Plays a clip. The answer names the voice, to change it or stop it later.
+pub fn Mixer.play(mut m: Mixer, clip: ClipId, how: Play = Play {}) -> Voice {
+    let c = clip.at.to_u64()
+    let at = take_slot(mut m, how, .Clip(clip.at), m.clips[c].rate)
+    let frames = m.clips[c].frames()
+    let v = m.slots[at]
+    let edge = (EDGE.to_f64() * std.f64.max(1.0, v.rate * v.pitch.to_f64())).to_u64()
+    let begin = v.begin
+    let gen = v.gen
+    let looped = false
+    let from: u64 = 0
+    let to = frames
+    if how.loop_at is .Some(l) {
+        to = if l.to == 0 { frames } else { std.num.min(l.to, frames) }
+        from = l.from
+        looped = from < to && begin < to
+    }
+    m.slots[at].looped = looped
+    m.slots[at].loop_from = from
+    m.slots[at].loop_to = to
+    if loud_at(m.clips[c], begin) { m.slots[at].edge_in = edge }
+    if !looped && frames > 0 && loud_at(m.clips[c], frames - 1) { m.slots[at].edge_out = edge }
+    Voice { slot: at.to_u32(), gen }
+}
+
+/// Whether a clip that started or stopped at this frame would click.
+priv fn loud_at(c: Clip, frame: u64) -> bool {
+    frame < c.frames() && (c.left[frame].abs() > 0.001 || (c.is_stereo() && c.right[frame].abs() > 0.001))
+}
+
+/// Plays a stream. `loop_at` and `skip` do not apply: `Stream.looped` repeats the whole file.
+pub fn Mixer.play_stream(mut m: Mixer, move stream: Stream, how: Play = Play {}) -> Voice {
+    let s = stream
+    // The first second is decoded now, so the sound starts on its frame.
+    while !s.ended && s.written < READY && !(s.tape is .Fed) { stream_fill(mut s, 0) }
+    let rate = s.rate
+    let id = m.free_streams.pop() ?? m.streams.len().to_u32()
+    if id.to_u64() == m.streams.len() { m.streams.push(move s) } else { m.streams[id.to_u64()] = move s }
+    let at = take_slot(mut m, how, .Stream(id), rate)
+    m.slots[at].begin = 0
+    m.slots[at].whole = 0
+    m.slots[at].edge_in = EDGE
+    m.slots[at].edge_out = EDGE
+    Voice { slot: at.to_u32(), gen: m.slots[at].gen }
+}
+
+priv fn stream_of_voice(m: Mixer, v: Voice) -> Option<u64> {
+    if !m.playing(v) { return .None }
+    match m.slots[v.slot.to_u64()].source { .Stream(i) => .Some(i.to_u64()), .Clip(_) => .None }
+}
+
+/// Gives samples to a stream made with `Stream.fed`. It takes what fits and answers how many frames
+/// that was. `right` is ignored for a stream with one channel.
+pub fn Mixer.feed(mut m: Mixer, v: Voice, left: [f32], right: [f32]) -> u64 {
+    let .Some(i) = stream_of_voice(m, v) else { return 0 }
+    let used = m.slots[v.slot.to_u64()].whole
+    if m.streams[i].ended || !(m.streams[i].tape is .Fed) { return 0 }
+    // Some samples behind the position stay, because the resampler looks back.
+    let ahead = m.streams[i].written - std.num.min(used, m.streams[i].written)
+    let room = KEEP - 1024 - std.num.min(ahead, KEEP - 1024)
+    let n = std.num.min(room, left.len())
+    for k in 0..n { stream_put(mut m.streams[i], finite(left[k]), if k < right.len() { finite(right[k]) } else { 0.0 }) }
+    n
+}
+
+/// Says that a fed stream is complete, so the voice ends when it has played everything.
+pub fn Mixer.finish(mut m: Mixer, v: Voice) {
+    if stream_of_voice(m, v) is .Some(i) { m.streams[i].ended = true }
+}
+
+/// Whether the voice still plays, is paused, or runs unheard.
+pub fn Mixer.playing(m: Mixer, v: Voice) -> bool {
+    let at = v.slot.to_u64()
+    at < m.slots.len() && m.slots[at].live && m.slots[at].gen == v.gen
+}
+
+/// Fades a voice out and ends it. The default is short enough to feel immediate and does not click.
+pub fn Mixer.stop(mut m: Mixer, v: Voice, seconds: f32 = 0.01) { m.stop_at(v, m.clock, seconds) }
+
+/// `stop`, with the fade starting at a given frame.
+pub fn Mixer.stop_at(mut m: Mixer, v: Voice, frame: u64, seconds: f32 = 0.01) { fade_away(mut m, v, frame, seconds, .Soft) }
+
+priv fn fade_away(mut m: Mixer, v: Voice, frame: u64, seconds: f32, shape: Shape) {
+    if !m.playing(v) { return }
+    let at = v.slot.to_u64()
+    let begin = std.num.max(frame, m.clock)
+    if m.slots[at].fresh && m.slots[at].start >= begin {
+        m.slots[at].live = false
+        return
+    }
+    let frames = std.num.max(frames_in(seconds), 2 * BLOCK)
+    if m.slots[at].ending && begin + frames >= m.slots[at].fade.at + m.slots[at].fade.frames { return }
+    m.slots[at].fade = Ramp { from: m.slots[at].fade.value(begin), to: 0.0, at: begin, frames, shape }
+    m.slots[at].ending = true
+}
+
+/// Holds a voice where it is.
+pub fn Mixer.pause(mut m: Mixer, v: Voice) { if m.playing(v) { m.slots[v.slot.to_u64()].paused = true } }
+pub fn Mixer.resume(mut m: Mixer, v: Voice) { if m.playing(v) { m.slots[v.slot.to_u64()].paused = false } }
+
+/// Moves a voice's volume to a new value.
+pub fn Mixer.set_volume(mut m: Mixer, v: Voice, volume: f32, seconds: f32 = 0.02) {
+    if !m.playing(v) { return }
+    let at = v.slot.to_u64()
+    let to = std.f32.max(finite(volume), 0.0)
+    if m.slots[at].volume.to == to { return }
+    m.slots[at].volume = Ramp { from: m.slots[at].volume.value(m.clock), to, at: m.clock, frames: std.num.max(frames_in(seconds), BLOCK) }
+}
+
+pub fn Mixer.set_pitch(mut m: Mixer, v: Voice, pitch: f32) { if m.playing(v) { m.slots[v.slot.to_u64()].pitch = finite(pitch) } }
+pub fn Mixer.set_pan(mut m: Mixer, v: Voice, pan: f32) { if m.playing(v) { m.slots[v.slot.to_u64()].pan = within(pan, -1.0, 1.0) } }
+pub fn Mixer.set_reverb(mut m: Mixer, v: Voice, amount: f32) { if m.playing(v) { m.slots[v.slot.to_u64()].reverb = std.f32.max(finite(amount), 0.0) } }
+
+/// Moves the source of a voice that was started with a place.
+pub fn Mixer.set_place(mut m: Mixer, v: Voice, place: Place) {
+    if !m.playing(v) { return }
+    let at = v.slot.to_u64()
+    m.slots[at].place = place
+    m.slots[at].stale = true
+}
+
+/// Moves the listener.
+pub fn Mixer.set_listener(mut m: Mixer, listener: Listener) {
+    m.listener = listener
+    for v in mut m.slots { v.stale = true }
+}
+
+pub fn Mixer.listener(m: Mixer) -> Listener { m.listener }
+
+/// Seconds of the source that a voice has played. A loop keeps counting.
+pub fn Mixer.played(m: Mixer, v: Voice) -> f32 {
+    if !m.playing(v) { return 0.0 }
+    let s = m.slots[v.slot.to_u64()]
+    (s.whole.to_f64() / (s.rate * RATE.to_f64())).to_f32()
+}
+
+/// How many voices play, heard or not.
+pub fn Mixer.voices(m: Mixer) -> u64 {
+    let n: u64 = 0
+    for v in m.slots { if v.live { n += 1 } }
+    n
+}
+
+/// How many voices are loud enough and important enough to be mixed.
+pub fn Mixer.heard(m: Mixer) -> u64 {
+    let n: u64 = 0
+    for v in m.slots { if v.live && !v.culled && !v.paused && loudness(v, m.clock) >= FAINT { n += 1 } }
+    n
+}
+
+// Buses
+
+/// A new bus that flows into `parent`.
+pub fn Mixer.add_bus(mut m: Mixer, name: str, parent: Bus = Bus.MASTER) -> Bus {
+    m.buses.push(bus_new(name, if parent.at.to_u64() < m.buses.len() { parent.at } else { 0 }))
+    let _ = order_buses(mut m)
+    Bus { at: (m.buses.len() - 1).to_u32() }
+}
+
+/// The bus with this name.
+pub fn Mixer.bus(m: Mixer, name: str) -> Option<Bus> {
+    for i in 0..m.buses.len() { if m.buses[i].name == name { return .Some(Bus { at: i.to_u32() }) } }
+    .None
+}
+
+priv fn bus_at(m: Mixer, b: Bus) -> u64 { if b.at.to_u64() < m.buses.len() { b.at.to_u64() } else { 0 } }
+
+pub fn Mixer.set_bus_volume(mut m: Mixer, b: Bus, volume: f32) { m.buses[bus_at(m, b)].volume = std.f32.max(finite(volume), 0.0) }
+pub fn Mixer.bus_volume(m: Mixer, b: Bus) -> f32 { m.buses[bus_at(m, b)].volume }
+pub fn Mixer.mute(mut m: Mixer, b: Bus, on: bool) { m.buses[bus_at(m, b)].mute = on }
+
+/// While any bus is solo, only solo buses are heard, with what flows into them and the reverb.
+pub fn Mixer.solo(mut m: Mixer, b: Bus, on: bool) { m.buses[bus_at(m, b)].solo = on }
+
+/// Sets a bus's effects: `mixer.set_effects(sound.Bus.MUSIC, high_cut: 800.0)`. Cutoffs slide.
+pub fn Mixer.set_effects(mut m: Mixer, b: Bus, effects: Effects) { m.buses[bus_at(m, b)].effects = effects }
+pub fn Mixer.effects(m: Mixer, b: Bus) -> Effects { m.buses[bus_at(m, b)].effects }
+
+/// Sends a part of one bus to another, after its volume. It answers false, and changes nothing, when
+/// the sound would run in a circle.
+pub fn Mixer.send(mut m: Mixer, from: Bus, to: Bus, level: f32) -> bool {
+    let f = bus_at(m, from)
+    for s in mut m.buses[f].sends {
+        if s.to == to.at {
+            s.level = level
+            return true
+        }
+    }
+    m.buses[f].sends.push(Send { to: to.at, level, now: 0.0 })
+    if order_buses(mut m) { return true }
+    let _ = m.buses[f].sends.pop() ?? Send { to: 0, level: 0.0, now: 0.0 }
+    let _ = order_buses(mut m)
+    false
+}
+
+/// Replaces the ducking of `duck.bus` under `duck.under`, or adds it. `by_db: 0` turns it off.
+pub fn Mixer.duck(mut m: Mixer, how: Duck = Duck {}) {
+    for d in mut m.ducks {
+        if d.how.bus == how.bus && d.how.under == how.under {
+            d.how = how
+            return
+        }
+    }
+    m.ducks.push(Ducking { how })
+}
+
+/// How loud a bus was in the last 64 frames, as its largest sample.
+pub fn Mixer.level(m: Mixer, b: Bus) -> f32 { m.buses[bus_at(m, b)].level }
+
+/// Sets the level nothing may pass. The default is -1 dB, which leaves room for what a converter
+/// draws between two samples.
+pub fn Mixer.set_ceiling(mut m: Mixer, db: f32) { m.limiter.ceiling = std.f32.min(gain_of(db), 1.0) }
+
+/// The gain the limiter applies now. Below about 0.7 the mix is too loud.
+pub fn Mixer.limiter_gain(m: Mixer) -> f32 { m.limiter.gain() }
+
+/// Sorts the buses so that each comes after all that flow into it. False when they run in a circle.
+priv fn order_buses(mut m: Mixer) -> bool {
+    let n = m.buses.len()
+    let waiting = Vec.filled(n, 0u64)
+    for i in 1..n {
+        waiting[m.buses[i].parent.to_u64()] += 1
+        for s in m.buses[i].sends { waiting[s.to.to_u64()] += 1 }
+    }
+    let order: Vec<u32> = []
+    let done = Vec.filled(n, false)
+    while order.len() < n {
+        // The highest free one first, so the order does not depend on history.
+        let next = n
+        for i in 0..n { if !done[i] && waiting[i] == 0 { next = i } }
+        if next == n { return false }
+        done[next] = true
+        order.push(next.to_u32())
+        if next == 0 { continue }
+        waiting[m.buses[next].parent.to_u64()] -= 1
+        for s in m.buses[next].sends { waiting[s.to.to_u64()] -= 1 }
+    }
+    m.order = move order
+    true
+}
+
+// Mixing
+
+/// Fills `out` with interleaved stereo samples at 48000 frames a second.
+pub fn Mixer.render(mut m: Mixer, mut out: [f32]) {
+    let i: u64 = 0
+    while i < out.len() {
+        if m.taken == m.ready.len() {
+            mix_block(mut m)
+            m.taken = 0
+        }
+        let n = std.num.min(out.len() - i, m.ready.len() - m.taken)
+        for k in 0..n { out[i + k] = m.ready[m.taken + k] }
+        m.taken += n
+        i += n
+    }
+}
+
+/// `render` into a new list. For tests, tools and headless runs.
+pub fn Mixer.take(mut m: Mixer, frames: u64) -> Vec<f32> {
+    let out = Vec.filled(frames * 2, 0.0f32)
+    m.render(mut out[0..(frames * 2)])
+    out
+}
+
+/// Blocks between two choices of which voices are heard.
+priv const CHOOSE: u64 = 8
+
+priv fn mix_block(mut m: Mixer) {
+    for b in mut m.buses {
+        for i in 0..BLOCK { b.left[i] = 0.0 }
+        for i in 0..BLOCK { b.right[i] = 0.0 }
+    }
+    for v in mut m.slots {
+        if v.live && v.placed && v.stale {
+            v.heard = hear(m.listener, v.place)
+            v.stale = false
+        }
+    }
+    if (m.clock / BLOCK) % CHOOSE == 0 || m.slots.len() > m.limit { choose(mut m) }
+
+    let ears = m.output == .Headphones
+    for i in 0..m.slots.len() {
+        if !m.slots[i].live { continue }
+        let path = path_gain(m, m.slots[i].bus)
+        voice_block(mut m.slots[i], m.clips, mut m.streams, m.kernels, m.ear_kernel, mut m.bench, mut m.buses, m.clock, ears, path)
+        if !m.slots[i].live && m.slots[i].source is .Stream(s) {
+            m.streams[s.to_u64()] = Stream { bytes: [], left: [], right: [], ..stream_of_nothing() }
+            m.free_streams.push(s)
+        }
+    }
+
+    duck_step(mut m)
+    let solo = false
+    for b in m.buses { if b.solo { solo = true } }
+    for k in 0..m.order.len() {
+        let i = m.order[k].to_u64()
+        bus_effects(mut m.buses[i])
+        let want = if m.buses[i].mute || (solo && !solo_hears(m, i)) { 0.0 } else { m.buses[i].volume * duck_gain(m, i) }
+        let from = m.buses[i].gain
+        // A quarter of the way each block, and never more than a 256th for each frame.
+        let next = ease(from, want, 0.25)
+        next = within(next, from - 0.25, from + 0.25)
+        m.buses[i].gain = next
+        scale_ramped(mut m.buses[i].left[0..BLOCK], from, next)
+        scale_ramped(mut m.buses[i].right[0..BLOCK], from, next)
+        m.buses[i].level = std.f32.max(peak(m.buses[i].left), peak(m.buses[i].right))
+        if i == 0 { continue }
+        flow(mut m.buses, i, m.buses[i].parent.to_u64(), 1.0, 1.0)
+        for s in 0..m.buses[i].sends.len() {
+            let send = m.buses[i].sends[s]
+            let now = ease(send.now, send.level, 0.12)
+            m.buses[i].sends[s].now = now
+            flow(mut m.buses, i, send.to.to_u64(), send.now, now)
+        }
+    }
+
+    m.limiter.run(mut m.buses[0].left[0..BLOCK], mut m.buses[0].right[0..BLOCK])
+    for i in 0..BLOCK {
+        m.ready[2 * i] = m.buses[0].left[i]
+        m.ready[2 * i + 1] = m.buses[0].right[i]
+    }
+    m.clock += BLOCK
+}
+
+priv fn stream_of_nothing() -> Stream {
+    let none = Layout { rate: RATE, channels: 1, width: 4, float: true, from_zero: false, at: 0, frames: 0 }
+    Stream { rate: RATE, stereo: false, tape: .Fed, bytes: [], layout: none, left: [], right: [], ended: true }
+}
+
+/// Adds one bus's block to another's.
+priv fn flow(mut buses: Vec<BusState>, from: u64, to: u64, g0: f32, g1: f32) {
+    if from == to || (g0 == 0.0 && g1 == 0.0) { return }
+    let left = std.mem.replace(mut buses[from].left, [])
+    let right = std.mem.replace(mut buses[from].right, [])
+    add_ramped(mut buses[to].left[0..BLOCK], left, g0, g1)
+    add_ramped(mut buses[to].right[0..BLOCK], right, g0, g1)
+    buses[from].left = move left
+    buses[from].right = move right
+}
+
+/// The gain from a bus up to the master, without the master's own.
+priv fn path_gain(m: Mixer, bus: u32) -> f32 {
+    let at = bus.to_u64()
+    let gain: f32 = 1.0
+    while at != 0 {
+        gain = gain * m.buses[at].gain
+        at = m.buses[at].parent.to_u64()
+    }
+    gain
+}
+
+/// Whether a bus is heard while some bus is solo: it, one it flows into, or one that flows into it.
+priv fn solo_hears(m: Mixer, bus: u64) -> bool {
+    if bus == 0 || bus == Bus.REVERB.at.to_u64() || solo_above(m, bus) { return true }
+    for i in 1..m.buses.len() {
+        if !m.buses[i].solo { continue }
+        let at = i
+        while at != 0 {
+            if at == bus { return true }
+            at = m.buses[at].parent.to_u64()
+        }
+    }
+    false
+}
+
+priv fn solo_above(m: Mixer, bus: u64) -> bool {
+    let at = bus
+    while at != 0 {
+        if m.buses[at].solo { return true }
+        at = m.buses[at].parent.to_u64()
+    }
+    false
+}
+
+priv fn duck_gain(m: Mixer, bus: u64) -> f32 {
+    let gain: f32 = 1.0
+    for d in m.ducks { if d.how.bus.at.to_u64() == bus { gain = gain * d.gain } }
+    gain
+}
+
+/// Moves every ducking gain by one block, from the levels of the block before.
+priv fn duck_step(mut m: Mixer) {
+    for k in 0..m.ducks.len() {
+        let how = m.ducks[k].how
+        if m.buses[bus_at(m, how.under)].level > gain_of(how.above_db) { m.ducks[k].held = frames_in(how.hold) + BLOCK }
+        let down = m.ducks[k].held >= BLOCK
+        if down { m.ducks[k].held -= BLOCK }
+        let want = if down { gain_of(how.by_db) } else { 1.0 }
+        let seconds = if down { how.attack } else { how.release }
+        m.ducks[k].gain = ease(m.ducks[k].gain, want, share_for(seconds, BLOCK_F))
+    }
+}
+
+/// Decides which voices are heard when more than `limit` could be. The order is the priority, then
+/// the loudness, then the age. A voice that is heard already keeps its place until another one is
+/// clearly louder, so two equal ones do not take turns.
+priv fn choose(mut m: Mixer) {
+    let ranked = std.mem.replace(mut m.ranked, [])
+    ranked.clear()
+    let soon = m.clock + BLOCK
+    for i in 0..m.slots.len() {
+        let v = m.slots[i]
+        if !v.live || v.paused || v.start >= soon { continue }
+        let loud = loudness(v, soon) * path_gain(m, v.bus)
+        if loud < FAINT && !(v.fresh || v.fade.to > 0.0 && !v.fade.done(soon)) { continue }
+        let held = if v.culled || v.fresh { 0.0 } else { 3.0 }
+        ranked.push(Rank { slot: i.to_u32(), score: v.priority.to_f32() * 1000.0 + db_of(loud) + held })
+    }
+    if ranked.len() > m.limit {
+        let slots = m.slots.view_of()
+        ranked.sort_by { a, b => if a.score != b.score { if a.score > b.score { Ordering.Less } else { Ordering.Greater } }
+            else { slots[b.slot.to_u64()].order.cmp(slots[a.slot.to_u64()].order) } }
+    }
+    for r in 0..ranked.len() {
+        let i = ranked[r].slot.to_u64()
+        let out = r >= m.limit
+        let endless = m.slots[i].looped || m.slots[i].source is .Stream(_)
+        if out && !endless {
+            // It had its chance. A short fade makes room without a click.
+            let v = Voice { slot: i.to_u32(), gen: m.slots[i].gen }
+            fade_away(mut m, v, m.clock, 0.004, .Soft)
+        } else {
+            m.slots[i].culled = out
+        }
+    }
+    m.ranked = move ranked
+}

@@ -1,0 +1,199 @@
+/// Decoded sound in memory, and reading and writing WAV and FLAC bytes.
+namespace sound
+
+/// Bytes that are not a sound this package can read.
+@derive(Eq, Show)
+pub struct BadSound { pub why: str }
+
+/// The samples of one sound, one list per channel, at the rate it was recorded at.
+pub struct Clip {
+    pub rate: u32
+    pub left: Vec<f32>
+    /// Empty when the sound has one channel.
+    pub right: Vec<f32> = []
+}
+
+/// Names a clip that a mixer holds.
+@derive(Copy, Eq, Show)
+pub struct ClipId { priv at: u32 }
+
+pub fn Clip.mono(rate: u32, move samples: Vec<f32>) -> Clip { Clip { rate, left: move samples } }
+
+/// Both channels must have the same length. The longer one is cut.
+pub fn Clip.stereo(rate: u32, move left: Vec<f32>, move right: Vec<f32>) -> Clip {
+    let n = std.num.min(left.len(), right.len())
+    left.truncate(n)
+    right.truncate(n)
+    Clip { rate, left: move left, right: move right }
+}
+
+pub fn Clip.frames(c: Clip) -> u64 { c.left.len() }
+pub fn Clip.is_stereo(c: Clip) -> bool { !c.right.is_empty() }
+pub fn Clip.seconds(c: Clip) -> f32 { if c.rate == 0 { 0.0 } else { (c.frames().to_f64() / c.rate.to_f64()).to_f32() } }
+
+/// Makes a clip loop without a seam. The last `seconds` are blended into the start and cut off, so
+/// the clip gets that much shorter.
+pub fn Clip.seamless(move c: Clip, seconds: f32) -> Clip {
+    let n = std.num.min((seconds.to_f64() * c.rate.to_f64()).to_u64(), c.frames() / 2)
+    let keep = c.frames() - n
+    let out = c
+    blend_ends(mut out.left, keep, n)
+    if out.is_stereo() { blend_ends(mut out.right, keep, n) }
+    out
+}
+
+priv fn blend_ends(mut xs: Vec<f32>, keep: u64, n: u64) {
+    for i in 0..n {
+        let angle = 0.5 * PI * (i.to_f32() + 0.5) / n.to_f32()
+        xs[i] = xs[i] * std.f32.sin(angle) + xs[keep + i] * std.f32.cos(angle)
+    }
+    xs.truncate(keep)
+}
+
+/// Where the samples are in the bytes of a file, and how they are written.
+@derive(Copy, Eq, Show)
+priv struct Layout {
+    rate: u32
+    channels: u64
+    /// Bytes for one sample of one channel.
+    width: u64
+    float: bool
+    /// Eight-bit WAV samples count from 0 to 255.
+    from_zero: bool
+    at: u64
+    frames: u64
+}
+
+priv fn le(data: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (data[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+priv fn tag_is(data: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[at] == a && data[at + 1] == b && data[at + 2] == c && data[at + 3] == d
+}
+
+priv fn wav_layout(data: [u8]) -> Layout fails { BadSound } {
+    if data.len() < 12 || !tag_is(data, 0, 82, 73, 70, 70) || !tag_is(data, 8, 87, 65, 86, 69) {
+        fail BadSound { why: "not a WAV file" }
+    }
+    let at: u64 = 12
+    let kind: u64 = 0
+    let out = Layout { rate: 0, channels: 0, width: 0, float: false, from_zero: false, at: 0, frames: 0 }
+    while at + 8 <= data.len() {
+        let size = le(data, at + 4, 4)
+        let body = at + 8
+        if tag_is(data, at, 102, 109, 116, 32) {
+            if size < 16 || body + size > data.len() { fail BadSound { why: "the WAV format chunk is cut short" } }
+            kind = le(data, body, 2)
+            // The extensible form keeps the real kind in the first bytes of its long id.
+            if kind == 65534 && size >= 26 { kind = le(data, body + 24, 2) }
+            let bits = le(data, body + 14, 2)
+            out.rate = le(data, body + 4, 4).to_u32()
+            out.channels = le(data, body + 2, 2)
+            out.width = bits / 8
+            out.float = kind == 3
+            out.from_zero = bits == 8
+            let plain = kind == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)
+            if !plain && !(kind == 3 && bits == 32) { fail BadSound { why: "WAV samples of this kind are not supported" } }
+            if out.rate == 0 || out.channels == 0 { fail BadSound { why: "the WAV file has no rate or no channels" } }
+        } else if tag_is(data, at, 100, 97, 116, 97) {
+            if out.channels == 0 { fail BadSound { why: "the WAV file has samples before its format" } }
+            let there = std.num.min(size, data.len() - body)
+            out.at = body
+            out.frames = there / (out.width * out.channels)
+            return out
+        }
+        at = body + size + (size & 1)
+    }
+    fail BadSound { why: "the WAV file has no samples" }
+}
+
+/// One sample as a number from -1 to 1.
+priv fn sample_at(data: [u8], at: u64, l: Layout) -> f32 {
+    let raw = le(data, at, l.width)
+    if l.float { return finite(std.f32.from_bits(raw.to_u32())) }
+    if l.from_zero { return (raw.to_f32() - 128.0) / 128.0 }
+    let bits = l.width * 8
+    let half = 1u64 << (bits - 1)
+    let v = if raw >= half { raw.to_i64() - (1u64 << bits).to_i64() } else { raw.to_i64() }
+    (v.to_f64() / half.to_f64()).to_f32()
+}
+
+/// Appends `count` frames, starting at frame `from`. Of more than two channels it takes the first two.
+priv fn read_frames(data: [u8], l: Layout, from: u64, count: u64, mut left: Vec<f32>, mut right: Vec<f32>) {
+    let stride = l.width * l.channels
+    for i in from..(from + count) {
+        let at = l.at + i * stride
+        left.push(sample_at(data, at, l))
+        if l.channels > 1 { right.push(sample_at(data, at + l.width, l)) }
+    }
+}
+
+/// Reads a whole WAV file: 8, 16, 24 or 32-bit samples, or 32-bit floats.
+pub fn decode_wav(data: [u8]) -> Clip fails { BadSound } {
+    let l = wav_layout(data)?
+    let c = Clip { rate: l.rate, left: [], right: [] }
+    read_frames(data, l, 0, l.frames, mut c.left, mut c.right)
+    c
+}
+
+priv fn pcm_layout(f: flac.Format, frames: u64) -> Layout {
+    Layout {
+        rate: f.sample_rate
+        channels: f.channels.to_u64()
+        width: (f.bits_per_sample.to_u64() + 7) / 8
+        float: false
+        from_zero: false
+        at: 0
+        frames
+    }
+}
+
+/// How much louder decoded FLAC samples must get when their depth is not a whole number of bytes.
+priv fn depth_gain(f: flac.Format) -> f32 {
+    let bits = f.bits_per_sample.to_u64()
+    (1u64 << (((bits + 7) / 8) * 8 - bits)).to_f32()
+}
+
+/// Reads a whole FLAC file. Blood's `flac` package decodes it.
+pub fn decode_flac(data: [u8]) -> Clip fails { BadSound } {
+    let sound = try { flac.decode(data, 4_000_000_000)? } catch { _ => fail BadSound { why: "not a FLAC file, or a damaged one" } }
+    let stride = sound.format.channels.to_u64() * ((sound.format.bits_per_sample.to_u64() + 7) / 8)
+    let l = pcm_layout(sound.format, sound.pcm_le.len() / stride)
+    let c = Clip { rate: l.rate, left: [], right: [] }
+    read_frames(sound.pcm_le, l, 0, l.frames, mut c.left, mut c.right)
+    let gain = depth_gain(sound.format)
+    if gain != 1.0 {
+        for x in mut c.left { x = x * gain }
+        for x in mut c.right { x = x * gain }
+    }
+    c
+}
+
+/// Writes interleaved stereo samples as a 24-bit WAV file. Samples beyond full scale are cut.
+pub fn encode_wav(rate: u32, samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(44 + samples.len() * 3)
+    let size = (samples.len() * 3).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(36 + size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * 6)
+    out.push_u16_le(6)
+    out.push_u16_le(24)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for x in samples {
+        let v = std.f64.round(within(finite(x), -1.0, 1.0).to_f64() * 8388607.0).to_i64()
+        let u = (v + 16777216).to_u64()
+        out.push_byte((u & 255).to_u8())
+        out.push_byte(((u >> 8) & 255).to_u8())
+        out.push_byte(((u >> 16) & 255).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

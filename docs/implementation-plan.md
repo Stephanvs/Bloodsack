@@ -28,7 +28,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 9 | Text | Text entries in the picture | Glyphs, layout |
 | 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
 | 11 | Assets | Typed handles that hold a path | Loading, decoding, baking, reload |
-| 12 | Audio | A list of sounds to start each frame | A mixer, a device, formats |
+| 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones, adaptive music, WAV and FLAC | A device to play it on, OGG, songs that stream |
 | 13 | Physics | Circle and box overlap, a grid that finds touching pairs | Rigid bodies, a solver, queries, 3D |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
 | 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script | Picture comparison, CI |

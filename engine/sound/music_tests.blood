@@ -1,0 +1,166 @@
+namespace sound
+
+/// Four bars at 120 beats a minute, which are 8 seconds. Each layer is one tone.
+priv fn band() -> (Mixer, Music, SongId, SongId) {
+    let m = Mixer.new()
+    let music = Music.new()
+    let low = m.add(Clip.mono(48000, move sine(200.0, 0.2, 384000, 48000)))
+    let high = m.add(Clip.mono(48000, move sine(1000.0, 0.2, 384000, 48000)))
+    let other = m.add(Clip.mono(48000, move sine(3000.0, 0.2, 384000, 48000)))
+    let calm = music.add(Song { stems: [Stem { clip: low }, Stem { clip: high, from: 0.3, full: 0.6 }] })
+    let fight = music.add(Song { stems: [Stem { clip: other }], tempo: 90.0 })
+    (m, music, calm, fight)
+}
+
+/// How loud a tone is in a stretch of the left side.
+priv fn level_of(out: [f32], from: u64, to: u64, hz: f64) -> f32 { measure_tone(channel(out, 0)[from..to], hz, 48000).level }
+
+@tag("music")
+test "a change waits for the next bar and lands on its sample" {
+    let (m, music, calm, fight) = band()
+    music.change(mut m, calm)
+    let _ = m.take(30000)
+    assert music.playing(m) is .Some(s) && s == calm
+    music.change(mut m, fight, fade_out: 0.01)
+    // A bar of four beats at 120 is two seconds.
+    assert music.next[0].start == 96000
+    let out = m.take(90000)
+    let bar = 96000 - 30000 - 48 + LIMITER_DELAY
+    assert level_of(out, 20000, bar - 960, 3000.0) < 0.0001
+    assert level_of(out, bar + 1920, 80000, 3000.0) > 0.14
+    assert level_of(out, bar + 1920, 80000, 200.0) < 0.0001
+    assert music.playing(m) is .Some(s) && s == fight
+}
+
+@tag("music")
+test "bars stay exact when a beat is not a whole number of frames" {
+    let (m, music, _, _) = band()
+    let clip = m.add(Clip.mono(48000, move sine(200.0, 0.1, 384000, 48000)))
+    let odd = music.add(Song { stems: [Stem { clip }], tempo: 131.0, beats: 3 })
+    music.change(mut m, odd)
+    let _ = m.take(48000 * 20)
+    // 60 / 131 * 48000 * 3 = 65954.198 frames in a bar, and 15 bars are 989312.98.
+    assert music.boundary(m, .Bar) == 989313
+    assert (music.beat(m) - 960000.0 * 131.0 / 60.0 / 48000.0).abs() < 0.001
+}
+
+@tag("music")
+test "layers follow the intensity and stay in time" {
+    let (m, music, calm, _) = band()
+    music.change(mut m, calm)
+    let out = m.take(48000)
+    assert level_of(out, 4800, 48000, 200.0) > 0.14
+    assert level_of(out, 4800, 48000, 1000.0) < 0.0001
+    music.set_intensity(mut m, 1.0, 0.5)
+    let _ = m.take(48000)
+    out = m.take(48000)
+    let high = measure_tone(channel(out, 0), 1000.0, 48000)
+    assert high.level > 0.14
+    // The layer has run from the first frame. Two seconds later it is where it would have been:
+    // 127 frames of limiter delay behind a whole number of periods.
+    let behind = 2.0 * PI * 1000.0 * 127.0 / 48000.0
+    let phase = high.phase + behind
+    assert (phase - 2.0 * PI * std.f32.round(phase / (2.0 * PI))).abs() < 0.001
+}
+
+@tag("music")
+test "the queue goes on at the end of a song, or at the next bar when asked" {
+    let (m, music, calm, fight) = band()
+    music.change(mut m, calm)
+    music.queue(fight)
+    music.queue(calm)
+    for _ in 0..100 {
+        music.update(mut m)
+        let _ = m.take(800)
+    }
+    // Four bars of two seconds.
+    assert music.next.len() == 1 && music.next[0].start == 384000 && music.next[0].song == fight
+    for _ in 0..500 {
+        music.update(mut m)
+        let _ = m.take(800)
+    }
+    assert music.playing(m) is .Some(s) && s == fight
+    assert music.skip(mut m) == false
+    music.queue(fight)
+    assert music.skip(mut m)
+    // The song at 90 beats a minute began at 384000, and its bars have 128000 frames.
+    assert (music.next[0].start - 384000) % 128000 == 0
+}
+
+@tag("music")
+test "an equal-power crossfade keeps the power of two different songs" {
+    let (m, music, calm, fight) = band()
+    music.change(mut m, calm)
+    let _ = m.take(9600)
+    music.change(mut m, fight, when: .Now, fade_in: 2.0, fade_out: 2.0)
+    let out = m.take(96000)
+    // Each tone has the power 0.2 * 0.2 / 2 over both sides.
+    for i in 1..18 {
+        let part = out[(i * 9600)..((i + 1) * 9600)]
+        let total = power(channel(part, 0)) + power(channel(part, 1))
+        assert (total / 0.02 - 1.0).abs() < 0.05
+    }
+}
+
+priv fn steps(count: u64, cooldown: f32, most: u64) -> (Mixer, Events, EventId) {
+    let m = Mixer.new()
+    let e = Events.new(5)
+    let clips: Vec<ClipId> = []
+    for i in 0..count { clips.push(m.add(Clip.mono(48000, move sine(100.0 * (i + 1).to_f64(), 0.1, 24000, 48000)))) }
+    let id = e.add(Event { clips, volume_spread: 3.0, pitch_spread: 2.0, cooldown, most })
+    (m, e, id)
+}
+
+priv fn clip_of(m: Mixer, v: Voice) -> u32 { match m.slots[v.slot.to_u64()].source { .Clip(i) => i, .Stream(i) => i } }
+
+@tag("music")
+test "an event plays every clip before one comes again, and never the same one twice in a row" {
+    let (m, e, id) = steps(4, 0.0, 0)
+    let last: u32 = 99
+    for _ in 0..50 {
+        let seen: Vec<u32> = []
+        for _ in 0..4 {
+            let v = e.play(mut m, id) ?? Voice { slot: 0, gen: 0 }
+            assert m.playing(v)
+            let c = clip_of(m, v)
+            assert c != last && !seen.contains(c)
+            last = c
+            seen.push(c)
+        }
+        let _ = m.take(256)
+    }
+}
+
+@tag("music")
+test "an event varies its volume and pitch within its range" {
+    let (m, e, id) = steps(2, 0.0, 0)
+    let low: f32 = 9.0
+    let high: f32 = 0.0
+    for _ in 0..200 {
+        if e.play(mut m, id) is .Some(v) {
+            let s = m.slots[v.slot.to_u64()]
+            assert db_of(s.volume.to).abs() <= 3.0001
+            assert (12.0 * std.f32.log2(s.pitch)).abs() <= 2.0001
+            low = std.f32.min(low, s.pitch)
+            high = std.f32.max(high, s.pitch)
+        }
+        let _ = m.take(64)
+    }
+    assert low < 0.92 && high > 1.09
+}
+
+@tag("music")
+test "an event waits out its cooldown and keeps to its number of voices" {
+    let (m, e, id) = steps(3, 0.1, 0)
+    assert e.play(mut m, id).is_some()
+    assert e.play(mut m, id).is_none()
+    let _ = m.take(4800)
+    assert e.play(mut m, id).is_some()
+
+    let (n, f, two) = steps(3, 0.0, 2)
+    for _ in 0..10 {
+        assert f.play(mut n, two).is_some()
+        let _ = n.take(960)
+        assert n.voices() <= 2
+    }
+}

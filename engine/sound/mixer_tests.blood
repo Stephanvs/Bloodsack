@@ -1,0 +1,326 @@
+namespace sound
+
+/// A mixer with one clip of the given samples.
+priv fn with_clip(move samples: Vec<f32>) -> (Mixer, ClipId) {
+    let m = Mixer.new()
+    let id = m.add(Clip.mono(48000, move samples))
+    (m, id)
+}
+
+/// A clip that is as bad as it gets for clicks: full scale from its first sample to its last.
+priv fn wall(frames: u64) -> Vec<f32> { Vec.filled(frames, 1.0f32) }
+
+/// Half a raised cosine over 64 frames is never steeper than this.
+priv const STEEPEST: f32 = 0.0246
+
+@tag("voices")
+test "a sound comes out as it went in, after the limiter's delay" {
+    let tone = sine(1000.0, 0.5, 4800, 48000)
+    let (m, id) = with_clip(tone.clone())
+    let _ = m.play(id, pan: -1.0)
+    let left = channel(m.take(4800), 0)
+    for i in LIMITER_DELAY..4800 { assert (left[i] - tone[i - LIMITER_DELAY]).abs() < 0.000001 }
+}
+
+@tag("voices")
+test "a start, a stop, an end, a pause and a theft make no step" {
+    let (m, id) = with_clip(wall(9600))
+    // Starts, and ends by itself.
+    let _ = m.play(id, pan: -1.0)
+    assert largest_step(channel(m.take(12000), 0)) < STEEPEST
+
+    // Stopped in the middle.
+    let v = m.play(id, pan: -1.0)
+    let out = m.take(3000)
+    m.stop(v)
+    out.append_copy(m.take(3000))
+    assert largest_step(channel(out, 0)) < STEEPEST
+    assert !m.playing(v) && out[11000] == 0.0
+
+    // Paused and resumed.
+    let p = m.play(id, pan: -1.0)
+    out = m.take(2000)
+    m.pause(p)
+    out.append_copy(m.take(2000))
+    assert out[2 * 3500] == 0.0 && m.playing(p)
+    m.resume(p)
+    out.append_copy(m.take(2000))
+    assert out[2 * 5500] > 0.85
+    m.stop(p)
+    out.append_copy(m.take(2000))
+    assert largest_step(channel(out, 0)) < STEEPEST
+
+    // Pushed out by a more important sound that is silent itself.
+    let quiet = m.add(Clip.mono(48000, move Vec.filled(9600, 0.0f32)))
+    m.limit = 1
+    let low = m.play(id, pan: -1.0, priority: 1u8)
+    out = m.take(2000)
+    let _ = m.play(quiet, priority: 200u8)
+    out.append_copy(m.take(2000))
+    assert !m.playing(low)
+    assert largest_step(channel(out, 0)) < STEEPEST
+}
+
+@tag("voices")
+test "volume, pan and a change to headphones glide without a step" {
+    let (m, id) = with_clip(wall(480000))
+    // Full scale is allowed here, so the limiter does nothing and only the glides are measured.
+    m.set_ceiling(0.0)
+    let v = m.play(id, pan: -1.0)
+    let out = m.take(1000)
+    m.set_volume(v, 0.1)
+    out.append_copy(m.take(2000))
+    m.set_pan(v, 1.0)
+    out.append_copy(m.take(6000))
+    assert largest_step(channel(out, 0)) < STEEPEST && largest_step(channel(out, 1)) < STEEPEST
+    assert (out[2 * 8900 + 1] - 0.1).abs() < 0.0001 && out[2 * 8900].abs() < 0.0001
+
+    let w = m.play(id, place: .Some(Place { pos: math.Vec3.new(1.0, 0.0, 0.0) }))
+    out = m.take(2000)
+    m.output = .Headphones
+    out.append_copy(m.take(3000))
+    assert m.playing(w)
+    for side in 0..2 {
+        let xs = channel(out, side)
+        assert largest_step(xs[1000..5000], xs[999]) < STEEPEST
+    }
+}
+
+@tag("voices")
+test "a panned sound has the same total power on every side" {
+    let (m, id) = with_clip(sine(1000.0, 0.5, 48000, 48000))
+    for i in 0..9 {
+        let v = m.play(id, pan: i.to_f32() / 4.0 - 1.0)
+        let _ = m.take(480)
+        let out = m.take(960)
+        let total = power(channel(out, 0)) + power(channel(out, 1))
+        // A sine at 0.5 has the power 0.125.
+        assert (total - 0.125).abs() < 0.00001
+        m.stop(v)
+        let _ = m.take(4800)
+    }
+}
+
+@tag("voices")
+test "pitch moves a tone and keeps it clean" {
+    let (m, id) = with_clip(sine(1000.0, 0.5, 96000, 48000))
+    let _ = m.play(id, pan: -1.0, pitch: 1.5)
+    let _ = m.take(1000)
+    let left = channel(m.take(24000), 0)
+    assert (measure_hz(left, 1499.0, 48000) - 1500.0).abs() < 0.001
+    assert measure_tone(left, 1500.0, 48000).clean_db > 90.0
+}
+
+@tag("voices")
+test "a loop goes round its points without a seam" {
+    // The intro is silent. The loop holds exactly ten periods of 1000 Hz.
+    let samples = Vec.filled(480, 0.0f32)
+    samples.append_copy(sine(1000.0, 0.5, 480, 48000))
+    samples.append_copy(wall(480))
+    let (m, id) = with_clip(move samples)
+    let v = m.play(id, pan: -1.0, loop_at: .Some(Loop { from: 480, to: 960 }))
+    let left = channel(m.take(48000), 0)
+    assert peak(left[0..600]) == 0.0
+    assert measure_tone(left[1200..48000], 1000.0, 48000).clean_db > 110.0
+    assert m.playing(v)
+}
+
+@tag("voices")
+test "a sound can start on any frame" {
+    let (m, id) = with_clip([0.0, 1.0, 0.0, 0.0])
+    let _ = m.play(id, pan: -1.0, at: 1001)
+    let left = channel(m.take(2000), 0)
+    // The click is the clip's second sample.
+    for i in 0..2000 { assert left[i] == if i == 1002 + LIMITER_DELAY { m.limiter.ceiling } else { left[i] } }
+    assert (left[1002 + LIMITER_DELAY] - 0.8912509).abs() < 0.00001
+    assert left[1001 + LIMITER_DELAY] == 0.0 && left[1003 + LIMITER_DELAY].abs() < 0.00001
+}
+
+@tag("voices")
+test "above the limit the important and the loud are heard, and loops come back" {
+    let (m, id) = with_clip(sine(500.0, 0.1, 480000, 48000))
+    m.limit = 4
+    let loops: Vec<Voice> = []
+    for i in 0..6 { loops.push(m.play(id, volume: 0.1 + 0.1 * i.to_f32(), loop_at: .Some(Loop {}))) }
+    let _ = m.take(4800)
+    assert m.voices() == 6 && m.heard() == 4
+    assert m.slots[0].culled && m.slots[1].culled && !m.slots[2].culled
+    let boss = m.play(id, volume: 0.05, priority: 200u8)
+    let _ = m.take(4800)
+    assert m.playing(boss) && m.heard() == 4 && m.slots[2].culled
+    m.stop(boss)
+    m.stop(loops[5])
+    m.stop(loops[4])
+    let _ = m.take(4800)
+    assert m.voices() == 4 && m.heard() == 4 && !m.slots[0].culled
+    // A loop that ran unheard kept its place in time.
+    assert (m.played(loops[0]) - m.played(loops[3])).abs() < 0.0001
+}
+
+@tag("mix")
+test "the mix never passes full scale, with a hundred voices at once" {
+    let (m, id) = with_clip(sine(220.0, 1.0, 48000, 48000))
+    m.set_ceiling(0.0)
+    m.limit = 200
+    for i in 0..100 { let _ = m.play(id, pitch: 1.0 + i.to_f32() * 0.01, reverb: 0.3) }
+    let out = m.take(24000)
+    assert peak(out) <= 1.0 && peak(out) > 0.9
+}
+
+/// A little of everything, rendered in blocks of `size` frames. Commands come every 4800 frames.
+priv fn everything(size: u64, output: Output) -> Vec<f32> {
+    let m = Mixer.new()
+    m.output = output
+    m.limit = 12
+    let tone = m.add(Clip.mono(44100, move sine(330.0, 0.4, 44100, 44100)))
+    let hard = m.add(Clip.mono(22050, move wall(5000)))
+    let both = m.add(Clip.stereo(48000, move sine(200.0, 0.3, 30000, 48000), move sine(300.0, 0.3, 30000, 48000)))
+    m.set_effects(Bus.MUSIC, high_cut: 2000.0, echo: .Some(Echo { time: 0.1 }), compress: .Some(Compress {}))
+    let _ = m.play(both, bus: Bus.MUSIC, loop_at: .Some(Loop {}))
+    let mover = m.play(tone, loop_at: .Some(Loop {}), reverb: 0.4, place: .Some(Place { pos: math.Vec3.new(-20.0, 0.0, -3.0) }))
+    let out: Vec<f32> = []
+    for part in 0..10 {
+        let x = part.to_f32() * 4.0 - 20.0
+        m.set_place(mover, Place { pos: math.Vec3.new(x, 0.0, -3.0), velocity: math.Vec3.new(40.0, 0.0, 0.0) })
+        if part % 3 == 0 { let _ = m.play(hard, pitch: 0.7 + 0.1 * part.to_f32(), bus: Bus.SPEECH) }
+        let left: u64 = 4800
+        while left > 0 {
+            let n = std.num.min(size, left)
+            out.append_copy(m.take(n))
+            left -= n
+        }
+    }
+    out
+}
+
+@tag("mix")
+test "the block size does not change the result, and two runs are identical" {
+    for output in [Output.Speakers, Output.Headphones] {
+        let whole = everything(4800, output)
+        assert power(whole) > 0.001
+        for size in [4800u64, 480, 64, 37] {
+            let again = everything(size, output)
+            assert again.len() == whole.len()
+            for i in 0..whole.len() { assert again[i] == whole[i] }
+        }
+    }
+}
+
+@tag("mix")
+test "a passing siren is heard at the Doppler pitch" {
+    let (m, id) = with_clip(sine(1000.0, 0.5, 96000, 48000))
+    let _ = m.play(id, place: .Some(Place { pos: math.Vec3.new(0.0, 0.0, -10.0), velocity: math.Vec3.new(0.0, 0.0, 34.3) }))
+    let _ = m.take(4000)
+    let hz = measure_hz(channel(m.take(24000), 0), 1110.0, 48000)
+    // 1000 * 343 / (343 - 34.3)
+    assert (hz - 1111.1111).abs() < 0.01
+}
+
+@tag("mix")
+test "in headphones the far ear hears a source later by Woodworth's formula" {
+    let unit: f32 = 0.0875 / 343.0
+    for degrees in [10.0f32, 45.0, 90.0] {
+        let (m, id) = with_clip(sine(400.0, 0.5, 48000, 48000))
+        m.output = .Headphones
+        let a = degrees * PI / 180.0
+        let v = m.play(id, place: .Some(Place { pos: math.Vec3.new(std.f32.sin(a), 0.0, 0.0 - std.f32.cos(a)) }))
+        // Without the head's shadow, which has a delay of its own, only the path is left.
+        m.slots[v.slot.to_u64()].heard.left.shade = 1.0
+        m.slots[v.slot.to_u64()].heard.right.shade = 1.0
+        let _ = m.take(2400)
+        let out = m.take(12000)
+        let left = measure_tone(channel(out, 0), 400.0, 48000)
+        let right = measure_tone(channel(out, 1), 400.0, 48000)
+        let later = (right.phase - left.phase) / (2.0 * PI * 400.0)
+        // A hundredth of a sample.
+        assert (later - unit * (a + std.f32.sin(a))).abs() < 0.01 / 48000.0
+        assert left.clean_db > 80.0
+    }
+}
+
+@tag("mix")
+test "in headphones high sounds are quieter in the far ear and low ones are not" {
+    for (hz, least, most) in [(100.0f64, 0.0f32, 0.6f32), (6000.0, 12.0, 26.0)] {
+        let (m, id) = with_clip(sine(hz, 0.3, 48000, 48000))
+        m.output = .Headphones
+        let _ = m.play(id, place: .Some(Place { pos: math.Vec3.new(1.0, 0.0, 0.0) }))
+        let _ = m.take(2400)
+        let out = m.take(9600)
+        let by = db_of(measure_tone(channel(out, 1), hz, 48000).level) - db_of(measure_tone(channel(out, 0), hz, 48000).level)
+        assert by >= least && by <= most
+    }
+}
+
+@tag("buses")
+test "music goes down by 12 dB under speech and comes back" {
+    let m = Mixer.new()
+    let music = m.add(Clip.mono(48000, move sine(440.0, 0.2, 480000, 48000)))
+    let words = m.add(Clip.mono(48000, move sine(1500.0, 0.2, 48000, 48000)))
+    let _ = m.play(music, bus: Bus.MUSIC, pan: -1.0)
+    let _ = m.take(4800)
+    let before = measure_tone(channel(m.take(4800), 0), 440.0, 48000).level
+    let _ = m.play(words, bus: Bus.SPEECH, pan: 1.0)
+    let _ = m.take(38400)
+    let during = measure_tone(channel(m.take(4800), 0), 440.0, 48000).level
+    assert (db_of(during) - db_of(before) + 12.0).abs() < 0.1
+    let _ = m.take(48000 * 5)
+    let after = measure_tone(channel(m.take(4800), 0), 440.0, 48000).level
+    assert (after - before).abs() < 0.0002
+}
+
+@tag("buses")
+test "mute, solo and volume work on whole buses" {
+    let (m, id) = with_clip(sine(500.0, 0.2, 480000, 48000))
+    let _ = m.play(id, bus: Bus.MUSIC, pan: -1.0)
+    let _ = m.play(id, bus: Bus.EFFECTS, pan: 1.0)
+    m.mute(Bus.MUSIC, true)
+    let _ = m.take(9600)
+    let out = m.take(960)
+    assert peak(channel(out, 0)) == 0.0 && peak(channel(out, 1)) > 0.19
+    m.mute(Bus.MUSIC, false)
+    m.solo(Bus.MUSIC, true)
+    let _ = m.take(9600)
+    out = m.take(960)
+    assert peak(channel(out, 0)) > 0.19 && peak(channel(out, 1)) == 0.0
+    m.solo(Bus.MUSIC, false)
+    m.set_bus_volume(Bus.EFFECTS, 0.5)
+    let _ = m.take(9600)
+    assert (peak(channel(m.take(960), 1)) - 0.1).abs() < 0.0001
+}
+
+@tag("buses")
+test "a bus flows into its parent and its sends, and never in a circle" {
+    let (m, id) = with_clip(sine(500.0, 0.2, 480000, 48000))
+    let steps = m.add_bus("steps", Bus.EFFECTS)
+    let cave = m.add_bus("cave")
+    assert m.bus("steps") is .Some(b) && b == steps
+    assert m.send(steps, cave, 0.5)
+    assert !m.send(cave, steps, 0.5) && !m.send(Bus.EFFECTS, steps, 1.0)
+    let _ = m.play(id, bus: steps, pan: -1.0)
+    let _ = m.take(9600)
+    // The sound itself, and half of it again through the cave bus.
+    assert (peak(channel(m.take(960), 0)) - 0.3).abs() < 0.0001
+    m.set_bus_volume(Bus.EFFECTS, 0.0)
+    let _ = m.take(9600)
+    assert (peak(channel(m.take(960), 0)) - 0.1).abs() < 0.0001
+}
+
+@tag("mix")
+test "a mixer that has warmed up mixes without asking for memory" {
+    for output in [Output.Speakers, Output.Headphones] {
+        let (m, voices) = crowd(40, output)
+        // More sounds than voices, so the choice between them runs too.
+        m.limit = 24
+        let out = Vec.filled(960, 0.0f32)
+        for block in 0..20 {
+            for i in 0..voices.len() { m.set_place(voices[i], circling(i, block)) }
+            m.render(mut out[0..960])
+        }
+        let before = std.perf.heap_allocs()
+        for block in 20..40 {
+            for i in 0..voices.len() { m.set_place(voices[i], circling(i, block)) }
+            m.render(mut out[0..960])
+        }
+        assert std.perf.heap_allocs() == before
+    }
+}

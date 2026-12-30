@@ -1,0 +1,453 @@
+/// One playing sound, from its samples to the buses.
+namespace sound
+
+/// Names a sound that plays. It goes stale when the sound ends, and never names a later one.
+@derive(Copy, Eq, Show)
+pub struct Voice {
+    priv slot: u32
+    priv gen: u32
+}
+
+/// A stretch that plays again and again, in frames of the clip.
+@derive(Copy, Eq, Show)
+pub struct Loop {
+    pub from: u64 = 0
+    /// The frame after the last one. 0 is the end of the clip.
+    pub to: u64 = 0
+}
+
+/// How to play a sound. `mixer.play(HIT, volume: 0.5, pitch: 1.2)` names only what differs.
+@derive(Copy)
+pub struct Play {
+    pub bus: Bus = Bus.EFFECTS
+    /// 1 is as recorded.
+    pub volume: f32 = 1.0
+    /// 2 is an octave up and twice as fast.
+    pub pitch: f32 = 1.0
+    /// From -1 at the left to 1 at the right. A sound with a place ignores it.
+    pub pan: f32 = 0.0
+    /// How much goes to `Bus.REVERB`.
+    pub reverb: f32 = 0.0
+    /// Plays until it is stopped: `loop_at: .Some(sound.Loop {})` repeats the whole clip.
+    pub loop_at: Option<Loop> = Option.None
+    /// Among more sounds than `Mixer.limit`, the higher priority is heard.
+    pub priority: u8 = 128u8
+    /// Seconds to fade in.
+    pub fade_in: f32 = 0.0
+    /// Seconds into the clip to start at.
+    pub skip: f32 = 0.0
+    /// The mixer frame to start at, for sounds that must fall on a beat. The default is now.
+    pub at: u64 = 0
+    /// Where it is in the world. Without a place it plays beside the ear.
+    pub place: Option<Place> = Option.None
+}
+
+@derive(Copy, Eq)
+priv enum Feed { Clip(u32), Stream(u32) }
+
+/// Everything the mixer knows about one voice.
+priv struct Slot {
+    gen: u32 = 0
+    live: bool = false
+    source: Feed = Feed.Clip(0)
+    bus: u32 = 0
+    order: u64 = 0
+    priority: u8 = 0u8
+    start: u64 = 0
+    /// The position in the source: whole frames, and the rest in 32.32 fixed point.
+    whole: u64 = 0
+    frac: i64 = 0
+    step: i64 = 0
+    /// Source frames for each output frame at pitch 1.
+    rate: f64 = 1.0
+    begin: u64 = 0
+    /// Source frames over which an abrupt start or end is rounded off.
+    edge_in: u64 = 0
+    edge_out: u64 = 0
+    looped: bool = false
+    loop_from: u64 = 0
+    loop_to: u64 = 0
+    volume: Ramp
+    fade: Ramp
+    ending: bool = false
+    pitch: f32 = 1.0
+    pan: f32 = 0.0
+    reverb: f32 = 0.0
+    paused: bool = false
+    /// Too many sounds are louder or more important, so this one runs unheard.
+    culled: bool = false
+    /// A stream ran dry.
+    starved: bool = false
+    /// Opens and closes over four blocks for pauses, culling and changes of output.
+    gate: f32 = 1.0
+    /// The entity it belongs to, the last sweep that found it, and what its event chose.
+    owner: Option<sack.Id> = Option.None
+    seen: u64 = 0
+    base_volume: f32 = 1.0
+    base_pitch: f32 = 1.0
+
+    placed: bool = false
+    place: Place = Place {}
+    heard: Heard
+    /// The listener and place that `heard` belongs to.
+    stale: bool = true
+    ears: bool = false
+
+    /// Its filters have missed what came before, because it was not worth mixing. The next block only
+    /// fills them.
+    cold: bool = false
+
+    /// What the sound has reached on its way to the settings above.
+    fresh: bool = true
+    speed: f64 = 1.0
+    space: f32 = 1.0
+    side: f32 = 0.0
+    cut: Slide
+    gains: [f32; 4] = [0.0; 4]
+    wet: f32 = 0.0
+    delay_l: f32 = 0.0
+    delay_r: f32 = 0.0
+    shade_l: f32 = 1.0
+    shade_r: f32 = 1.0
+    past: [f32; 64] = [0.0; 64]
+    shadow: [f32; 4] = [0.0; 4]
+}
+
+priv fn slot_new() -> Slot {
+    let still = Ear { delay: 0.0, shade: 1.0 }
+    Slot {
+        volume: Ramp.still(1.0)
+        fade: Ramp.still(1.0)
+        heard: Heard { gain: 1.0, speed: 1.0, side: 0.0, high_cut: OPEN, left: still, right: still }
+        cut: Slide { octave: std.f32.log2(OPEN) }
+    }
+}
+
+/// Room for one block of work, shared by all voices.
+priv struct Bench {
+    src: Vec<f32>
+    more: Vec<f32>
+    a: Vec<f32>
+    b: Vec<f32>
+    ears: Vec<f32>
+}
+
+/// A kernel has up to 384 taps, and 64 frames at 32 times the speed read 2048 samples.
+priv const REACH: u64 = 4096
+/// Nothing plays faster than this many source frames for each output frame.
+priv const FASTEST: f64 = 32.0
+/// Frames an abrupt edge is rounded off over.
+priv const EDGE: u64 = 64
+
+priv fn bench_new() -> Bench {
+    Bench {
+        src: Vec.filled(REACH, 0.0)
+        more: Vec.filled(REACH, 0.0)
+        a: Vec.filled(BLOCK, 0.0)
+        b: Vec.filled(BLOCK, 0.0)
+        ears: Vec.filled(2 * BLOCK, 0.0)
+    }
+}
+
+/// Copies source frames from `first` on into `out`. Frames before the start and after the end are
+/// silent, a loop repeats, and abrupt edges are rounded off.
+priv fn gather_clip(v: Slot, xs: [f32], first: i64, mut out: [f32]) {
+    let n = out.len()
+    let end = xs.len()
+    let done: u64 = 0
+    while done < n {
+        let at = first + done.to_i64()
+        let left = n - done
+        if at < v.begin.to_i64() {
+            let run = std.num.min(left, (v.begin.to_i64() - at).to_u64())
+            for i in 0..run { out[done + i] = 0.0 }
+            done += run
+            continue
+        }
+        let i = at.to_u64()
+        if !v.looped && i >= end {
+            for k in 0..left { out[done + k] = 0.0 }
+            break
+        }
+        let from = if v.looped && i >= v.loop_to { v.loop_from + (i - v.loop_from) % (v.loop_to - v.loop_from) } else { i }
+        let run = std.num.min(left, if v.looped { v.loop_to - from } else { end - from })
+        for k in 0..run { out[done + k] = xs[from + k] }
+        done += run
+    }
+    round_edges(v, end, first, mut out)
+}
+
+priv fn round_edges(v: Slot, end: u64, first: i64, mut out: [f32]) {
+    let last = first + out.len().to_i64()
+    if v.edge_in > 0 && first < (v.begin + v.edge_in).to_i64() {
+        for k in 0..out.len() {
+            let x = first + k.to_i64() - v.begin.to_i64()
+            if x >= v.edge_in.to_i64() { break }
+            if x >= 0 { out[k] = out[k] * soft((x.to_f32() + 0.5) / v.edge_in.to_f32()) }
+        }
+    }
+    if v.edge_out > 0 && last > end.to_i64() - v.edge_out.to_i64() {
+        for k in 0..out.len() {
+            let x = end.to_i64() - 1 - (first + k.to_i64())
+            if x >= 0 && x < v.edge_out.to_i64() { out[k] = out[k] * soft((x.to_f32() + 0.5) / v.edge_out.to_f32()) }
+        }
+    }
+}
+
+@inline
+priv fn soft(x: f32) -> f32 { 0.5 - 0.5 * std.f32.cos(PI * x) }
+
+priv fn gather_stream(v: Slot, s: Stream, right: bool, first: i64, mut out: [f32]) {
+    for k in 0..out.len() {
+        let at = first + k.to_i64()
+        let inside = at >= 0 && at < s.written.to_i64() && at + KEEP.to_i64() >= s.written.to_i64()
+        out[k] = if !inside { 0.0 }
+            else if right { s.right[at.to_u64() & (KEEP - 1)] }
+            else { s.left[at.to_u64() & (KEEP - 1)] }
+    }
+    round_edges(v, if s.ended { s.written } else { std.u32.MAX.to_u64() }, first, mut out)
+}
+
+/// The gains of each source channel to each side, in the order left to left, left to right, right to
+/// left, right to right. One channel is panned with equal power. Of two channels the one on the far
+/// side moves over, and the middle leaves both as they are.
+priv fn side_gains(stereo: bool, side: f32) -> [f32; 4] {
+    if !stereo {
+        let (l, r) = pan_gains(side)
+        return [l, r, 0.0, 0.0]
+    }
+    let (s, c) = std.f32.sin_cos(within(side.abs(), 0.0, 1.0) * 0.5 * PI)
+    if side >= 0.0 { [c, s, 0.0, 1.0] } else { [1.0, 0.0, s, c] }
+}
+
+/// How loud a voice will be, for choosing which ones are heard.
+priv fn loudness(v: Slot, now: u64) -> f32 { v.volume.value(now) * v.fade.value(now) * v.heard.gain }
+
+/// The smallest gain that is worth mixing: -96 dB.
+priv const FAINT: f32 = 0.0000158
+
+/// Runs one voice for one block, which starts at mixer frame `now`. `path` is the gain of the buses
+/// it goes through before the master, for its reverb send.
+priv fn voice_block(
+    mut v: Slot, clips: [Clip], mut streams: Vec<Stream>, kernels: [Kernel], ear_kernel: Kernel,
+    mut w: Bench, mut buses: Vec<BusState>, now: u64, ears: bool, path: f32,
+) {
+    if v.start >= now + BLOCK { return }
+    let skip = if v.start > now { v.start - now } else { 0 }
+    let n = BLOCK - skip
+
+    let stereo = match v.source {
+        .Clip(i) => clips[i.to_u64()].is_stereo()
+        .Stream(i) => streams[i.to_u64()].stereo
+    }
+    if v.source is .Stream(i) {
+        stream_fill(mut streams[i.to_u64()], v.whole)
+        let margin = (v.rate * v.pitch.to_f64() * 640.0).to_u64() + 400
+        let ready = streams[i.to_u64()].written - std.num.min(v.whole, streams[i.to_u64()].written)
+        let enough = streams[i.to_u64()].ended || ready >= if v.starved { std.num.min(margin * 4, READY) } else { margin }
+        v.starved = !enough
+        if v.fresh && v.starved { return }
+    }
+
+    let switching = v.placed && v.ears != ears
+    let open = !v.paused && !v.culled && !v.starved && !switching
+    let gate = if v.fresh { if open || switching { 1.0 } else { 0.0 } }
+        else if open { std.f32.min(v.gate + 0.25, 1.0) } else { std.f32.max(v.gate - 0.25, 0.0) }
+    if (v.fresh || v.gate == 0.0) && switching {
+        v.ears = ears
+        v.cold = !v.fresh
+    }
+    let halted = (v.paused || v.starved) && v.gate == 0.0 && gate == 0.0
+    v.gate = gate
+    if halted { return }
+
+    // Everything the game sets is followed smoothly, except at the very start.
+    let h = v.heard
+    let share: f32 = if v.fresh { 1.0 } else { 0.12 }
+    let speed = std.f64.clamp(v.rate * within(v.pitch, 0.001, 64.0).to_f64() * h.speed.to_f64(), 0.0001, FASTEST)
+    v.speed = if v.fresh || (speed - v.speed).abs() < speed * 0.000001 { speed } else { v.speed + (speed - v.speed) * 0.12 }
+    v.space = if v.placed { ease(v.space, h.gain, share) } else { 1.0 }
+    v.side = ease(v.side, if v.placed { h.side } else { v.pan }, share)
+    let step = step_of(v.speed)
+    if v.step == 0 { v.step = step }
+    let bend = (step - v.step) / n.to_i64()
+    if bend == 0 { v.step = step }
+
+    let level = v.volume.value(now + BLOCK) * v.fade.value(now + BLOCK) * gate
+    let in_ears = v.placed && v.ears
+    let sides = if in_ears { [0.70710677f32, 0.70710677, 0.0, 0.0] } else { side_gains(stereo && !v.placed, v.side) }
+    let next: [f32; 4] = [0.0; 4]
+    for i in 0..4 { next[i] = sides[i] * level * v.space }
+    // A room answers a far sound more loudly than the sound itself arrives.
+    let wet = level * std.f32.sqrt(v.space) * v.reverb * path
+    let warming = v.cold && v.placed
+    if warming {
+        next = [0.0; 4]
+        wet = 0.0
+    }
+    if v.fresh {
+        v.gains = next
+        v.wet = wet
+    }
+
+    let moved = v.frac + distance(v.step, bend, n)
+    let span = (moved >> 32).to_u64()
+    let faint = std.f32.max(level * v.space, wet) < FAINT
+        && std.f32.max(std.f32.max(v.gains[0], v.gains[1]), std.f32.max(v.gains[3], v.wet)) < FAINT
+    v.cold = faint
+    if !faint {
+        let k = kernel_for(kernels, std.num.max(v.step, step))
+        let half = kernels[k].taps / 2
+        let first = v.whole.to_i64() - (half - 1).to_i64()
+        let count = std.num.min(span + kernels[k].taps + 2, REACH)
+        let two = stereo && !v.placed
+        match v.source {
+            .Clip(i) => {
+                gather_clip(v, clips[i.to_u64()].left, first, mut w.src[0..count])
+                if stereo { gather_clip(v, clips[i.to_u64()].right, first, mut w.more[0..count]) }
+            }
+            .Stream(i) => {
+                gather_stream(v, streams[i.to_u64()], false, first, mut w.src[0..count])
+                if stereo { gather_stream(v, streams[i.to_u64()], true, first, mut w.more[0..count]) }
+            }
+        }
+        if stereo && v.placed { for i in 0..count { w.src[i] = 0.5 * (w.src[i] + w.more[i]) } }
+        for i in 0..skip {
+            w.a[i] = 0.0
+            w.b[i] = 0.0
+        }
+        resample(mut w.a[skip..BLOCK], w.src[0..count], kernels[k], v.frac, v.step, bend)
+        if two { resample(mut w.b[skip..BLOCK], w.more[0..count], kernels[k], v.frac, v.step, bend) }
+
+        let bus = v.bus.to_u64()
+        let room = Bus.REVERB.at.to_u64()
+        if v.placed {
+            if v.fresh { v.cut.octave = std.f32.log2(within(h.high_cut, SHUT, OPEN)) }
+            // One channel, so the second filter works on an empty slice.
+            slide_run(mut v.cut, true, h.high_cut, mut w.a[0..BLOCK], mut w.b[0..0])
+        }
+        if in_ears {
+            both_ears(mut v, ear_kernel, mut w, v.fresh || warming)
+            add_ramped(mut buses[bus].left[0..BLOCK], w.ears[0..BLOCK], v.gains[0], next[0])
+            add_ramped(mut buses[bus].right[0..BLOCK], w.ears[BLOCK..(2 * BLOCK)], v.gains[1], next[1])
+        } else {
+            add_ramped(mut buses[bus].left[0..BLOCK], w.a, v.gains[0], next[0])
+            add_ramped(mut buses[bus].right[0..BLOCK], w.a, v.gains[1], next[1])
+            if two {
+                add_ramped(mut buses[bus].left[0..BLOCK], w.b, v.gains[2], next[2])
+                add_ramped(mut buses[bus].right[0..BLOCK], w.b, v.gains[3], next[3])
+            }
+        }
+        if wet > 0.0 || v.wet > 0.0 {
+            let l = if two { 1.0f32 } else { 0.70710677 }
+            add_ramped(mut buses[room].left[0..BLOCK], w.a, v.wet * l, wet * l)
+            if two { add_ramped(mut buses[room].right[0..BLOCK], w.b, v.wet, wet) }
+            else { add_ramped(mut buses[room].right[0..BLOCK], w.a, v.wet * l, wet * l) }
+        }
+    }
+    v.gains = next
+    v.wet = wet
+    v.whole += span
+    v.frac = moved & (ONE - 1)
+    v.step += bend * n.to_i64()
+    v.fresh = false
+
+    let end = match v.source {
+        .Clip(i) => clips[i.to_u64()].frames()
+        .Stream(i) => if streams[i.to_u64()].ended { streams[i.to_u64()].written } else { std.u64.MAX - 1000 }
+    }
+    let over = !v.looped && v.whole >= end + TAPS
+    if over || (v.ending && v.fade.done(now + BLOCK)) { v.live = false }
+}
+
+/// Frames that both ears wait, so the kernel can look on both sides of its place.
+priv const EAR_LEAD: f32 = 8.0
+
+/// Turns the one channel in `w.a` into what the two ears get: each its own delay and its own shadow.
+/// `snap` starts at the right place instead of gliding there, for a voice that is not heard yet.
+priv fn both_ears(mut v: Slot, k: Kernel, mut w: Bench, snap: bool) {
+    let h = v.heard
+    let want_l = EAR_LEAD + h.left.delay * RATE_F
+    let want_r = EAR_LEAD + h.right.delay * RATE_F
+    let share: f32 = if snap { 1.0 } else { 0.12 }
+    let from_l = if snap { want_l } else { v.delay_l }
+    let from_r = if snap { want_r } else { v.delay_r }
+    v.delay_l = ease_to(from_l, want_l, share)
+    v.delay_r = ease_to(from_r, want_r, share)
+    let shade_l = if snap { h.left.shade } else { v.shade_l }
+    let shade_r = if snap { h.right.shade } else { v.shade_r }
+    v.shade_l = ease(shade_l, h.left.shade, share)
+    v.shade_r = ease(shade_r, h.right.shade, share)
+
+    let line: [f32; 136] = [0.0; 136]
+    for i in 0..BLOCK { line[i] = v.past[i] }
+    for i in 0..BLOCK { line[BLOCK + i] = w.a[i] }
+    one_ear(mut w.ears[0..BLOCK], line, k, from_l, v.delay_l)
+    one_ear(mut w.ears[BLOCK..(2 * BLOCK)], line, k, from_r, v.delay_r)
+    for i in 0..BLOCK { v.past[i] = w.a[i] }
+
+    shadows(mut v, mut w.ears, (shade_l, v.shade_l), (shade_r, v.shade_r))
+}
+
+/// `ease`, landing when the rest is under a thousandth of a frame.
+priv fn ease_to(x: f32, to: f32, share: f32) -> f32 { if (to - x).abs() < 0.001 { to } else { x + (to - x) * share } }
+
+/// A delay that moves less than this many frames in a block is a blend of its two ends. For a move of
+/// `d` frames the blend is off by at most `(w * d)^2 / 8` at `w` radians a frame, which is -62 dB at
+/// 5 kHz.
+priv const SLOW: f32 = 0.12
+
+/// Reads `line` a little late. The delay moves from `d0` to `d1` frames over the block.
+priv fn one_ear(mut out: [f32], line: [f32], k: Kernel, d0: f32, d1: f32) {
+    if (d1 - d0).abs() < SLOW {
+        fixed_delay(mut out, line, k, d0)
+        if d1 != d0 {
+            let end: [f32; 64] = [0.0; 64]
+            fixed_delay(mut end, line, k, d1)
+            scale_ramped(mut out, 1.0, 0.0)
+            add_ramped(mut out, end, 0.0, 1.0)
+        }
+        return
+    }
+    let back = step_of(d0.to_f64())
+    let from = BLOCK.to_i64() * ONE - back - (k.taps / 2 - 1).to_i64() * ONE
+    let step = ONE - (step_of(d1.to_f64()) - back) / BLOCK.to_i64()
+    let at = (from >> 32).to_u64()
+    resample(mut out, line[at..136], k, from & (ONE - 1), step, 0)
+}
+
+priv fn fixed_delay(mut out: [f32], line: [f32], k: Kernel, delay: f32) {
+    let from = (BLOCK - (k.taps / 2 - 1)).to_i64() * ONE - step_of(delay.to_f64())
+    resample(mut out, line[(from >> 32).to_u64()..136], k, from & (ONE - 1), ONE, 0)
+}
+
+/// The head's shadow on both ears: low sounds pass, and high ones get the gain `shade`, which moves
+/// over the block. It is one pole and one zero, with the pole at twice the speed of sound over the
+/// head's radius. Both ears share a loop, because each has to wait for its own last sample.
+priv fn shadows(mut v: Slot, mut ears: Vec<f32>, left: (f32, f32), right: (f32, f32)) {
+    let k = RATE_F * HEAD_RADIUS / SOUND_SPEED
+    let down = 1.0 / (1.0 + k)
+    let keep = (k - 1.0) * down
+    let high = k * down
+    let step_l = (left.1 - left.0) / BLOCK_F
+    let step_r = (right.1 - right.0) / BLOCK_F
+    let sl = left.0
+    let sr = right.0
+    let xl = v.shadow[0]
+    let yl = v.shadow[1]
+    let xr = v.shadow[2]
+    let yr = v.shadow[3]
+    for i in 0..BLOCK {
+        sl += step_l
+        sr += step_r
+        let a = ears[i]
+        let b = ears[BLOCK + i]
+        yl = (a + xl) * down + (a - xl) * sl * high + yl * keep
+        yr = (b + xr) * down + (b - xr) * sr * high + yr * keep
+        xl = a
+        xr = b
+        ears[i] = yl
+        ears[BLOCK + i] = yr
+    }
+    v.shadow = [xl, settle(yl), xr, settle(yr)]
+}

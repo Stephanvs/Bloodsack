@@ -1,0 +1,157 @@
+/// Loudness, time, and values that glide. Everything here is a plain function of its arguments.
+namespace sound
+
+/// Frames in a second. The mixer always works at this rate, and clips are converted to it.
+pub const RATE: u32 = 48000
+priv const RATE_F: f32 = 48000.0
+
+/// Frames in one inner step of the mixer. A command takes effect at the start of the next step.
+pub const BLOCK: u64 = 64
+priv const BLOCK_F: f32 = 64.0
+
+/// Seconds as whole frames.
+pub fn frames_in(seconds: f32) -> u64 {
+    if seconds > 0.0 { (seconds.to_f64() * 48000.0 + 0.5).to_u64() } else { 0 }
+}
+
+/// The gain that decibels stand for: 0 is 1, and -6 is about a half.
+pub fn gain_of(db: f32) -> f32 { std.f32.pow(10.0, db / 20.0) }
+
+/// The decibels a gain stands for. Silence is -200.
+pub fn db_of(gain: f32) -> f32 {
+    let g = gain.abs()
+    if g > 0.0000000001 { 20.0 * std.f32.log10(g) } else { -200.0 }
+}
+
+/// How a `Ramp` moves between its ends.
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// In equal steps. For volumes a game sets.
+    Straight
+    /// Slow at both ends. For fades to and from silence.
+    Soft
+    /// Two of these in opposite directions keep the total power the same. For crossfades.
+    Power
+}
+
+/// A value that moves from one level to another over a stretch of frames.
+@derive(Copy)
+pub struct Ramp {
+    pub from: f32
+    pub to: f32
+    /// The frame it starts to move.
+    pub at: u64 = 0
+    pub frames: u64 = 0
+    pub shape: Shape = Shape.Straight
+}
+
+/// A ramp that stays where it is.
+pub fn Ramp.still(x: f32) -> Ramp { Ramp { from: x, to: x } }
+
+pub fn Ramp.done(r: Ramp, frame: u64) -> bool { frame >= r.at + r.frames }
+
+pub fn Ramp.value(r: Ramp, frame: u64) -> f32 {
+    if r.done(frame) { return r.to }
+    if frame <= r.at { return r.from }
+    let x = ((frame - r.at).to_f64() / r.frames.to_f64()).to_f32()
+    match r.shape {
+        .Straight => r.from + (r.to - r.from) * x
+        .Soft => r.from + (r.to - r.from) * (0.5 - 0.5 * std.f32.cos(PI * x))
+        .Power => if r.to >= r.from { r.from + (r.to - r.from) * std.f32.sin(0.5 * PI * x) }
+            else { r.to + (r.from - r.to) * std.f32.cos(0.5 * PI * x) }
+    }
+}
+
+priv const PI: f32 = 3.1415927
+
+/// `x`, or 0 when it is not a number or is infinite.
+@inline
+priv fn finite(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
+
+@inline
+priv fn within(x: f32, lo: f32, hi: f32) -> f32 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
+
+/// Moves `x` a fixed share of the way to `to`, and lands on it when it is close.
+@inline
+priv fn ease(x: f32, to: f32, share: f32) -> f32 {
+    let d = to - x
+    if d.abs() < 0.00002 { to } else { x + d * share }
+}
+
+/// The share `ease` needs in each step of `every` frames to cover two thirds of the way in `seconds`.
+priv fn share_for(seconds: f32, every: f32) -> f32 {
+    if seconds > 0.0 { 1.0 - std.f32.exp(0.0 - every / (seconds * RATE_F)) } else { 1.0 }
+}
+
+/// Zero for numbers so small that the processor slows down on them.
+@inline
+priv fn settle(x: f32) -> f32 { if x.abs() < 0.000000000000001 { 0.0 } else { x } }
+
+/// The first eight gains of a ramp.
+@inline
+priv fn ramp_start(g0: f32, slope: f32) -> simd<f32, 8> {
+    let count = std.simd.f32x8.from_array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    std.simd.f32x8.fma(std.simd.f32x8.splat(slope), count, std.simd.f32x8.splat(g0))
+}
+
+/// Adds `src` to `dst`, with a gain that moves from `g0` to `g1` over the whole of `dst`.
+priv fn add_ramped(mut dst: [f32], src: [f32], g0: f32, g1: f32) {
+    let n = dst.len()
+    if n == 0 || (g0 == 0.0 && g1 == 0.0) { return }
+    let slope = (g1 - g0) / n.to_f32()
+    let i: u64 = 0
+    if n >= 8 {
+        let gain = ramp_start(g0, slope)
+        let more = std.simd.f32x8.splat(slope * 8.0)
+        while i + 8 <= n {
+            let sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(src, i), gain, std.simd.f32x8.load_slice(dst, i))
+            std.simd.f32x8.store_slice(sum, mut dst, i)
+            gain = gain + more
+            i += 8
+        }
+    }
+    while i < n {
+        dst[i] = dst[i] + src[i] * (g0 + slope * (i + 1).to_f32())
+        i += 1
+    }
+}
+
+/// Multiplies by a gain that moves from `g0` to `g1`.
+priv fn scale_ramped(mut xs: [f32], g0: f32, g1: f32) {
+    if g0 == 1.0 && g1 == 1.0 { return }
+    let slope = (g1 - g0) / xs.len().to_f32()
+    let i: u64 = 0
+    if xs.len() >= 8 {
+        let gain = ramp_start(g0, slope)
+        let more = std.simd.f32x8.splat(slope * 8.0)
+        while i + 8 <= xs.len() {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xs, i) * gain, mut xs, i)
+            gain = gain + more
+            i += 8
+        }
+    }
+    while i < xs.len() {
+        xs[i] = xs[i] * (g0 + slope * (i + 1).to_f32())
+        i += 1
+    }
+}
+
+/// The largest sample, whatever its sign.
+pub fn peak(xs: [f32]) -> f32 {
+    let top: f32 = 0.0
+    let i: u64 = 0
+    if xs.len() >= 8 {
+        let most = std.simd.f32x8.splat(0.0)
+        while i + 8 <= xs.len() {
+            let v = std.simd.f32x8.load_slice(xs, i)
+            most = std.simd.f32x8.max(most, std.simd.f32x8.max(v, -v))
+            i += 8
+        }
+        top = std.simd.f32x8.reduce_max(most)
+    }
+    while i < xs.len() {
+        if xs[i].abs() > top { top = xs[i].abs() }
+        i += 1
+    }
+    top
+}

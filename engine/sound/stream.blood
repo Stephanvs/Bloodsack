@@ -1,0 +1,179 @@
+/// Long sounds that are decoded a piece at a time while they play.
+namespace sound
+
+/// Samples a stream keeps in memory: 1.4 seconds at 48 kHz.
+priv const KEEP: u64 = 65536
+/// Samples a stream tries to have ready before they are needed.
+priv const READY: u64 = 24576
+
+/// Where a stream's samples come from.
+@derive(Copy, Eq, Show)
+priv enum Tape { Wav, Flac, Fed }
+
+/// A sound that is decoded while it plays. It holds the file's bytes and about a second of samples.
+pub struct Stream {
+    pub rate: u32
+    pub stereo: bool
+    /// Starts again at the end of the file.
+    pub looped: bool = false
+    priv tape: Tape
+    priv bytes: Vec<u8>
+    priv layout: Layout
+    /// The next frame of a WAV file, or the next byte of a FLAC file.
+    priv next: u64 = 0
+    /// Where the first FLAC frame starts.
+    priv first: u64 = 0
+    priv decoder: Vec<flac.Decoder> = []
+    priv pcm: Vec<u8> = []
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    /// Frames put into the ring since the start.
+    priv written: u64 = 0
+    /// Nothing more will come.
+    priv ended: bool = false
+    /// The file was damaged at some point and stopped there.
+    priv broken: bool = false
+}
+
+priv fn stream_of(tape: Tape, l: Layout) -> Stream {
+    Stream {
+        rate: l.rate
+        stereo: l.channels > 1
+        tape
+        bytes: []
+        layout: l
+        left: Vec.filled(KEEP, 0.0)
+        right: if l.channels > 1 { Vec.filled(KEEP, 0.0) } else { [] }
+    }
+}
+
+/// A stream over the bytes of a WAV file.
+pub fn Stream.wav(move bytes: Vec<u8>) -> Stream fails { BadSound } {
+    let l = wav_layout(bytes)?
+    let s = stream_of(.Wav, l)
+    s.bytes = move bytes
+    s
+}
+
+/// A stream over the bytes of a FLAC file. Blood's `flac` package decodes the frames.
+pub fn Stream.flac(move bytes: Vec<u8>) -> Stream fails { BadSound } {
+    let info = try { flac.probe(bytes)? } catch { _ => fail BadSound { why: "not a FLAC file" } }
+    // The metadata blocks: a flag and a kind in one byte, then the length in three.
+    let at: u64 = 4
+    loop {
+        if at + 4 > bytes.len() { fail BadSound { why: "the FLAC header is cut short" } }
+        let last = bytes[at] >= 128
+        let size = (bytes[at + 1].to_u64() << 16) | (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+        at += 4 + size
+        if last { break }
+        continue
+    }
+    if at > bytes.len() { fail BadSound { why: "the FLAC header is cut short" } }
+    let d = try { flac.Decoder.from_stream_header(bytes[0..at])? } catch { _ => fail BadSound { why: "the FLAC header is damaged" } }
+    let s = stream_of(.Flac, pcm_layout(info.format, info.samples_per_channel))
+    s.decoder.push(move d)
+    s.first = at
+    s.next = at
+    s.bytes = move bytes
+    s
+}
+
+/// A stream that the game or the host fills with `Mixer.feed`, for speech or for sound from a network.
+pub fn Stream.fed(rate: u32, stereo: bool) -> Stream {
+    stream_of(.Fed, Layout { rate, channels: if stereo { 2 } else { 1 }, width: 4, float: true, from_zero: false, at: 0, frames: 0 })
+}
+
+/// Seconds of the file, or 0 when the length is not known.
+pub fn Stream.seconds(s: Stream) -> f32 { (s.layout.frames.to_f64() / s.rate.to_f64()).to_f32() }
+
+/// True when the file was damaged and the sound stopped early.
+pub fn Stream.is_broken(s: Stream) -> bool { s.broken }
+
+priv fn stream_put(mut s: Stream, left: f32, right: f32) {
+    let at = s.written & (KEEP - 1)
+    s.left[at] = left
+    if s.stereo { s.right[at] = right }
+    s.written += 1
+}
+
+/// Decodes one piece when fewer than `READY` samples lie after `used`.
+priv fn stream_fill(mut s: Stream, used: u64) {
+    if s.ended || s.written >= used + READY { return }
+    match s.tape {
+        .Fed => ()
+        .Wav => {
+            let l = s.layout
+            let stride = l.width * l.channels
+            let n = std.num.min(l.frames - s.next, 512)
+            for i in s.next..(s.next + n) {
+                let at = l.at + i * stride
+                let x = sample_at(s.bytes, at, l)
+                let y = if s.stereo { sample_at(s.bytes, at + l.width, l) } else { 0.0 }
+                stream_put(mut s, x, y)
+            }
+            s.next += n
+            if s.next == l.frames { if s.looped && l.frames > 0 { s.next = 0 } else { s.ended = true } }
+        }
+        .Flac => {
+            if s.next >= s.bytes.len() {
+                if s.looped && s.written > 0 { s.next = s.first } else { s.ended = true }
+                return
+            }
+            flac_piece(mut s)
+        }
+    }
+}
+
+/// The check byte at the end of a FLAC frame header (RFC 9639, section 9.1.8).
+priv fn crc8(data: [u8]) -> u8 {
+    let crc: u64 = 0
+    for b in data {
+        crc = crc ^ b.to_u64()
+        for _ in 0..8 { crc = if crc & 128 != 0 { ((crc << 1) ^ 7) & 255 } else { crc << 1 } }
+    }
+    crc.to_u8()
+}
+
+/// Whether a FLAC frame may start here: the sync code, then a header whose check byte is right.
+priv fn frame_starts(data: [u8], at: u64) -> bool {
+    if at + 6 > data.len() || data[at] != 255 || (data[at + 1] & 254) != 248 { return false }
+    let size = data[at + 2].to_u64() >> 4
+    let rate = data[at + 2].to_u64() & 15
+    let lead = data[at + 4].to_u64()
+    let number: u64 = if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 }
+        else if lead < 248 { 4 } else if lead < 252 { 5 } else if lead < 254 { 6 } else { 7 }
+    let more = (if size == 6 { 1u64 } else if size == 7 { 2u64 } else { 0u64 })
+        + (if rate == 12 { 1u64 } else if rate == 13 || rate == 14 { 2u64 } else { 0u64 })
+    let end = at + 4 + number + more
+    end < data.len() && crc8(data[at..end]) == data[end]
+}
+
+/// Decodes the next FLAC frame. A frame does not say how long it is, so its end is where the next
+/// one starts. Sound data can look like a start by chance. The frame's checksum then fails, and the
+/// search goes on.
+priv fn flac_piece(mut s: Stream) {
+    let end = s.next + 2
+    loop {
+        while end < s.bytes.len() && !frame_starts(s.bytes, end) { end += 1 }
+        let got = try s.decoder[0].decode_frame_into(s.bytes[s.next..end], mut s.pcm)
+        if got is .Ok(info) {
+            let gain = depth_gain(flac.Format { sample_rate: s.rate, channels: s.layout.channels.to_u8(), bits_per_sample: s.decoder[0].info().format.bits_per_sample })
+            let l = s.layout
+            let stride = l.width * l.channels
+            for i in 0..info.samples_per_channel {
+                let x = sample_at(s.pcm, i * stride, l) * gain
+                let y = if s.stereo { sample_at(s.pcm, i * stride + l.width, l) * gain } else { 0.0 }
+                stream_put(mut s, x, y)
+            }
+            s.next = end
+            break
+        }
+        if end >= s.bytes.len() {
+            s.broken = true
+            s.ended = true
+            break
+        }
+        end += 1
+        continue
+    }
+}

@@ -1,0 +1,134 @@
+/// Effects that follow how loud the sound is: a compressor and the limiter on the master bus.
+namespace sound
+
+/// Makes loud parts quieter, so quiet parts can be turned up.
+@derive(Copy, Eq, Show)
+pub struct Compress {
+    /// Levels above this get squeezed.
+    pub above_db: f32 = -18.0
+    /// 4 lets one dB through for each four that go in.
+    pub ratio: f32 = 3.0
+    /// Seconds to turn down.
+    pub attack: f32 = 0.01
+    /// Seconds to come back up.
+    pub release: f32 = 0.15
+    /// The width of the bend at the threshold.
+    pub knee_db: f32 = 6.0
+    /// Added to everything afterwards.
+    pub makeup_db: f32 = 0.0
+}
+
+/// How many dB a compressor adds at a steady level. It is 0 or less.
+pub fn Compress.change_db(c: Compress, level_db: f32) -> f32 {
+    let over = level_db - c.above_db
+    let slope = 1.0 / std.f32.max(c.ratio, 1.0) - 1.0
+    let knee = std.f32.max(c.knee_db, 0.001)
+    if over <= 0.0 - knee * 0.5 { 0.0 }
+    else if over >= knee * 0.5 { slope * over }
+    else {
+        let x = over + knee * 0.5
+        slope * x * x / (2.0 * knee)
+    }
+}
+
+/// Frames between two looks at the level.
+priv const LOOK: u64 = 8
+
+/// A compressor at work on a pair of channels. Both get the same gain, so the picture stays put.
+@derive(Copy)
+priv struct Compressor {
+    change: f32 = 0.0
+    gain: f32 = 1.0
+}
+
+priv fn compress_run(mut k: Compressor, c: Compress, mut left: [f32], mut right: [f32]) {
+    let down = share_for(c.attack, LOOK.to_f32())
+    let up = share_for(c.release, LOOK.to_f32())
+    let at: u64 = 0
+    while at + LOOK <= left.len() {
+        let level = std.f32.max(peak(left[at..(at + LOOK)]), peak(right[at..(at + LOOK)]))
+        let want = c.change_db(db_of(level))
+        k.change += (want - k.change) * if want < k.change { down } else { up }
+        let next = gain_of(k.change + c.makeup_db)
+        scale_ramped(mut left[at..(at + LOOK)], k.gain, next)
+        scale_ramped(mut right[at..(at + LOOK)], k.gain, next)
+        k.gain = next
+        at += LOOK
+    }
+}
+
+/// Frames the limiter looks ahead, which is also how much it delays the sound: 127 are 2.6 ms.
+priv const AHEAD: u64 = 128
+pub const LIMITER_DELAY: u64 = 127
+
+/// Keeps the sound at or below a ceiling, and turns it down before a peak arrives.
+///
+/// For each frame it finds the gain that frame needs. It takes the smallest gain of the last 128
+/// frames, lets it rise slowly, and averages it over 128 frames. Every value in that average is at
+/// or below what the frame leaving the delay needs, so the average is too.
+pub struct Limiter {
+    pub ceiling: f32
+    priv left: Vec<f32>
+    priv right: Vec<f32>
+    /// The smallest gains still in the window, as values with the frame each belongs to.
+    priv low: Vec<f32>
+    priv low_at: Vec<u64>
+    priv first: u64
+    priv last: u64
+    priv held: Vec<f32>
+    priv sum: f64
+    priv rising: f32
+    priv at: u64
+}
+
+pub fn Limiter.new(ceiling_db: f32) -> Limiter {
+    Limiter {
+        ceiling: std.f32.min(gain_of(ceiling_db), 1.0)
+        left: Vec.filled(AHEAD, 0.0)
+        right: Vec.filled(AHEAD, 0.0)
+        low: Vec.filled(AHEAD, 1.0)
+        low_at: Vec.filled(AHEAD, 0)
+        first: 0
+        last: 0
+        held: Vec.filled(AHEAD, 1.0)
+        sum: AHEAD.to_f64()
+        rising: 1.0
+        at: 0
+    }
+}
+
+/// The gain it applies now. 1 means it does nothing.
+pub fn Limiter.gain(l: Limiter) -> f32 { (l.sum / AHEAD.to_f64()).to_f32() }
+
+pub fn Limiter.run(mut l: Limiter, mut left: [f32], mut right: [f32]) {
+    let mask = AHEAD - 1
+    let up = share_for(0.08, 1.0)
+    for i in 0..left.len() {
+        let x = finite(left[i])
+        let y = finite(right[i])
+        let top = std.f32.max(x.abs(), y.abs())
+        let need = if top > l.ceiling { l.ceiling / top } else { 1.0 }
+
+        while l.last > l.first && l.low[(l.last - 1) & mask] >= need { l.last -= 1 }
+        l.low[l.last & mask] = need
+        l.low_at[l.last & mask] = l.at
+        l.last += 1
+        if l.low_at[l.first & mask] + AHEAD <= l.at { l.first += 1 }
+
+        let least = l.low[l.first & mask]
+        l.rising = std.f32.min(least, l.rising + (1.0 - l.rising) * up)
+        if l.rising > 0.99999 && least == 1.0 { l.rising = 1.0 }
+        let slot = l.at & mask
+        l.sum += l.rising.to_f64() - l.held[slot].to_f64()
+        l.held[slot] = l.rising
+
+        l.left[slot] = x
+        l.right[slot] = y
+        let old = (l.at + 1) & mask
+        let gain = (l.sum / AHEAD.to_f64()).to_f32()
+        // The clamp only catches rounding in the last digit.
+        left[i] = within(l.left[old] * gain, 0.0 - l.ceiling, l.ceiling)
+        right[i] = within(l.right[old] * gain, 0.0 - l.ceiling, l.ceiling)
+        l.at += 1
+    }
+}

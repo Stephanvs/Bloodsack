@@ -1,0 +1,204 @@
+/// Music that follows the game: songs made of layers, and changes that fall on the beat.
+///
+/// Every change is planned as a mixer frame, so it lands on its sample, however often the game asks.
+namespace sound
+
+/// One layer of a song, such as the drums. All layers start together and stay together.
+@derive(Copy)
+pub struct Stem {
+    pub clip: ClipId
+    pub volume: f32 = 1.0
+    /// The intensity at which it starts to be heard. With `full` at 0 it is always heard.
+    pub from: f32 = 0.0
+    /// The intensity from which it has its whole volume.
+    pub full: f32 = 0.0
+}
+
+/// How loud a layer is at an intensity from 0 to 1.
+pub fn Stem.volume_at(s: Stem, intensity: f32) -> f32 {
+    if s.full <= 0.0 || intensity >= s.full { return s.volume }
+    if intensity <= s.from { return 0.0 }
+    let t = (intensity - s.from) / (s.full - s.from)
+    s.volume * std.f32.sin(0.5 * PI * t)
+}
+
+pub struct Song {
+    pub stems: Vec<Stem>
+    /// Beats in a minute.
+    pub tempo: f32 = 120.0
+    /// Beats in a bar.
+    pub beats: u32 = 4
+    /// Repeats until something else is asked for.
+    pub looped: bool = true
+}
+
+/// Names a song that a `Music` knows.
+@derive(Copy, Eq, Show)
+pub struct SongId { priv at: u32 }
+
+/// Where in the song that plays now a change may fall.
+@derive(Copy, Eq, Show)
+pub enum When { Now, Beat, Bar, End }
+
+/// How one song gives way to another.
+@derive(Copy)
+pub struct Change {
+    pub when: When = When.Bar
+    /// Seconds in which the old song fades, from the moment of the change on.
+    pub fade_out: f32 = 0.3
+    /// Seconds in which the new song fades in. 0 keeps its first beat sharp.
+    pub fade_in: f32 = 0.0
+}
+
+/// A song that plays or is about to.
+priv struct Playing { song: SongId, start: u64, voices: Vec<Voice> }
+
+/// Which song plays, which come after it, and how intense the game is.
+pub struct Music {
+    priv songs: Vec<Song> = []
+    priv now: Vec<Playing> = []
+    /// Planned, but its first frame has not come yet.
+    priv next: Vec<Playing> = []
+    priv queue: Vec<SongId> = []
+    priv intensity: f32 = 0.0
+}
+
+pub fn Music.new() -> Music { Music {} }
+
+pub fn Music.add(mut music: Music, move song: Song) -> SongId {
+    music.songs.push(move song)
+    SongId { at: (music.songs.len() - 1).to_u32() }
+}
+
+/// Changes to a song. Silence gives way at once. Otherwise the change waits for the next bar, or for
+/// what `how.when` says. Asking again before it happens replaces it.
+pub fn Music.change(mut music: Music, mut m: Mixer, song: SongId, how: Change = Change {}) {
+    settle_music(mut music, m)
+    let at = music.boundary(m, how.when)
+    plan(mut music, mut m, song, at, how)
+}
+
+/// Plays a song after the one that plays now has reached its end. A looped song finishes the round it
+/// is in. Call `update` once a frame, and the queue moves on by itself.
+pub fn Music.queue(mut music: Music, song: SongId) { music.queue.push(song) }
+
+/// Moves on to the next song in the queue at the next bar. False when the queue is empty.
+pub fn Music.skip(mut music: Music, mut m: Mixer, how: Change = Change {}) -> bool {
+    if music.queue.is_empty() { return false }
+    let song = music.queue.remove(0) ?? SongId { at: 0 }
+    music.change(mut m, song, how)
+    true
+}
+
+/// Stops the music and forgets the queue.
+pub fn Music.stop(mut music: Music, mut m: Mixer, seconds: f32 = 0.5) {
+    for p in music.next { for v in p.voices { m.stop(v, seconds) } }
+    for p in music.now { for v in p.voices { m.stop(v, seconds) } }
+    music.next.clear()
+    music.now.clear()
+    music.queue.clear()
+}
+
+/// Sets how intense the game is, 0 to 1. Layers fade in and out over `seconds` and stay in time.
+pub fn Music.set_intensity(mut music: Music, mut m: Mixer, intensity: f32, seconds: f32 = 1.0) {
+    music.intensity = within(intensity, 0.0, 1.0)
+    for p in music.now { set_layers(music.songs[p.song.at.to_u64()], p, mut m, music.intensity, seconds) }
+    for p in music.next { set_layers(music.songs[p.song.at.to_u64()], p, mut m, music.intensity, 0.0) }
+}
+
+priv fn set_layers(song: Song, p: Playing, mut m: Mixer, intensity: f32, seconds: f32) {
+    for i in 0..p.voices.len() { m.set_volume(p.voices[i], song.stems[i].volume_at(intensity), seconds) }
+}
+
+/// Keeps the queue moving. Call it once a frame.
+pub fn Music.update(mut music: Music, mut m: Mixer) {
+    settle_music(mut music, m)
+    if music.queue.is_empty() || !music.next.is_empty() { return }
+    let song = music.queue.remove(0) ?? SongId { at: 0 }
+    music.change(mut m, song, when: When.End, fade_out: 0.05)
+}
+
+/// The song that is heard at this moment. A planned one counts from its first frame on.
+priv fn current(music: Music, m: Mixer) -> Option<(SongId, u64)> {
+    if !music.next.is_empty() && music.next[0].start <= m.now() { return .Some((music.next[0].song, music.next[0].start)) }
+    if music.now.is_empty() { .None } else { .Some((music.now[0].song, music.now[0].start)) }
+}
+
+/// The song that plays now.
+pub fn Music.playing(music: Music, m: Mixer) -> Option<SongId> {
+    if current(music, m) is .Some(c) { .Some(c.0) } else { .None }
+}
+
+/// Beats since the song began, for things that move with the music.
+pub fn Music.beat(music: Music, m: Mixer) -> f64 {
+    let .Some((song, start)) = current(music, m) else { return 0.0 }
+    if m.now() < start { 0.0 } else { (m.now() - start).to_f64() / beat_frames(music.songs[song.at.to_u64()]) }
+}
+
+/// The next mixer frame at which a beat, a bar or the end of the song falls. A sound played at that
+/// frame is in time: `mixer.play(STING, at: music.boundary(mixer, .Beat))`. Without music it is now.
+pub fn Music.boundary(music: Music, m: Mixer, when: When) -> u64 {
+    let .Some((id, start)) = current(music, m) else { return m.now() }
+    if when == When.Now { return m.now() }
+    let song = music.songs[id.at.to_u64()]
+    let unit = match when {
+        .Now | .Beat => beat_frames(song)
+        .Bar => beat_frames(song) * std.num.max(song.beats, 1).to_f64()
+        .End => song_frames(song, m)
+    }
+    if unit < 1.0 || m.now() <= start { return std.num.max(start, m.now()) }
+    // Counted from the song's start each time, so rounding never adds up.
+    let n = std.f64.ceil((m.now() - start).to_f64() / unit).to_u64()
+    let at = start + std.f64.round(n.to_f64() * unit).to_u64()
+    if at < m.now() { start + std.f64.round((n + 1).to_f64() * unit).to_u64() } else { at }
+}
+
+priv fn beat_frames(song: Song) -> f64 { 60.0 * RATE.to_f64() / std.f64.max(song.tempo.to_f64(), 1.0) }
+
+priv fn song_frames(song: Song, m: Mixer) -> f64 {
+    let most: f64 = 0.0
+    for s in song.stems {
+        let c = s.clip.at.to_u64()
+        most = std.f64.max(most, m.clips[c].frames().to_f64() * RATE.to_f64() / m.clips[c].rate.to_f64())
+    }
+    most
+}
+
+/// What was planned becomes what plays once its first frame has come, and a finished song is dropped.
+priv fn settle_music(mut music: Music, m: Mixer) {
+    if !music.next.is_empty() && music.next[0].start < m.now() {
+        music.now = std.mem.replace(mut music.next, [])
+    }
+    if !music.now.is_empty() {
+        let alive = false
+        for v in music.now[0].voices { if m.playing(v) { alive = true } }
+        if !alive { music.now.clear() }
+    }
+}
+
+priv fn plan(mut music: Music, mut m: Mixer, song: SongId, at: u64, how: Change) {
+    // A plan that has not started yet has made no sound, so it can go at once.
+    for p in music.next { for v in p.voices { m.stop(v) } }
+    music.next.clear()
+    let shape = if how.fade_in > 0.0 { Shape.Power } else { Shape.Soft }
+    for p in music.now { for v in p.voices { fade_away(mut m, v, at, how.fade_out, shape) } }
+    let s = music.songs[song.at.to_u64()]
+    let voices: Vec<Voice> = []
+    for stem in s.stems {
+        let v = m.play(
+            stem.clip, bus: Bus.MUSIC, priority: 255u8, at: at, volume: stem.volume_at(music.intensity),
+            fade_in: how.fade_in, loop_at: if s.looped { Option.Some(Loop {}) } else { .None },
+        )
+        m.slots[v.slot.to_u64()].fade.shape = shape
+        voices.push(v)
+    }
+    music.next.push(Playing { song, start: at, voices })
+}
+
+impl sack.Dump for Music {
+    fn dump(m: Music, mut out: str) {
+        out.push("{\"intensity\":")
+        sack.Dump.dump(m.intensity, mut out)
+        out.push(",\"queued\":${m.queue.len()}}")
+    }
+}

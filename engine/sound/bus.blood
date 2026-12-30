@@ -1,0 +1,155 @@
+/// Buses: groups of sounds that share a volume and effects, and flow into each other.
+namespace sound
+
+/// Names a bus of a mixer. Every mixer has the five below, and `Mixer.add_bus` makes more.
+@derive(Copy, Eq, Show)
+pub struct Bus { priv at: u32 }
+
+/// Everything ends here. The limiter sits at its end.
+pub const Bus.MASTER: Bus = Bus { at: 0 }
+/// A room. Sounds and buses send a part of themselves to it.
+pub const Bus.REVERB: Bus = Bus { at: 1 }
+pub const Bus.MUSIC: Bus = Bus { at: 2 }
+/// Where a sound goes unless it says otherwise.
+pub const Bus.EFFECTS: Bus = Bus { at: 3 }
+pub const Bus.SPEECH: Bus = Bus { at: 4 }
+
+impl sack.Dump for Bus {
+    fn dump(b: Bus, mut out: str) { out.push("${b.at}") }
+}
+
+/// The effects on a bus, in the order the sound passes them. Each one is off until it is set.
+@derive(Copy)
+pub struct Effects {
+    /// Takes away what lies below this many hertz. 0 is off.
+    pub low_cut: f32 = 0.0
+    /// Takes away what lies above this many hertz. 20000 is off.
+    pub high_cut: f32 = 20000.0
+    pub compress: Option<Compress> = Option.None
+    pub echo: Option<Echo> = Option.None
+    pub room: Option<Room> = Option.None
+}
+
+/// Turns one bus down while another one sounds, such as music under speech.
+@derive(Copy)
+pub struct Duck {
+    pub bus: Bus = Bus.MUSIC
+    /// The bus that must be heard.
+    pub under: Bus = Bus.SPEECH
+    pub by_db: f32 = -12.0
+    /// The level at which `under` counts as sounding.
+    pub above_db: f32 = -45.0
+    /// Seconds to go down.
+    pub attack: f32 = 0.08
+    /// Seconds to stay down after the last sound, so that pauses between words do not pump.
+    pub hold: f32 = 0.35
+    /// Seconds to come back.
+    pub release: f32 = 0.6
+}
+
+priv struct Ducking {
+    how: Duck
+    gain: f32 = 1.0
+    held: u64 = 0
+}
+
+/// A filter that slides to its cutoff and joins or leaves without a click.
+@derive(Copy)
+priv struct Slide {
+    left: Filter = Filter {}
+    right: Filter = Filter {}
+    /// The cutoff now, as octaves above 1 Hz.
+    octave: f32
+    on: bool = false
+}
+
+/// How far a sliding cutoff goes in one block.
+priv const SLIDE: f32 = 0.08
+
+priv struct BusState {
+    name: str
+    parent: u32
+    volume: f32 = 1.0
+    mute: bool = false
+    solo: bool = false
+    /// The gain it has reached, with mute, solo and ducking.
+    gain: f32 = 1.0
+    effects: Effects = Effects {}
+    low: Slide
+    high: Slide
+    compressor: Compressor = Compressor {}
+    reverb: Vec<Reverb> = []
+    echo: Vec<Delay> = []
+    sends: Vec<Send> = []
+    left: Vec<f32>
+    right: Vec<f32>
+    /// Its peak in the last block, after its gain.
+    level: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Send { to: u32, level: f32, now: f32 }
+
+priv fn bus_new(name: str, parent: u32) -> BusState {
+    BusState {
+        name: name.clone()
+        parent
+        low: Slide { octave: std.f32.log2(SHUT) }
+        high: Slide { octave: std.f32.log2(OPEN) }
+        left: Vec.filled(BLOCK, 0.0)
+        right: Vec.filled(BLOCK, 0.0)
+    }
+}
+
+/// Runs a pair of sliding filters over a block. `low` says that it keeps what lies below `hz`.
+priv fn slide_run(mut s: Slide, low: bool, hz: f32, mut left: [f32], mut right: [f32]) {
+    let want = std.f32.log2(within(hz, SHUT, OPEN))
+    let rest = std.f32.log2(if low { OPEN } else { SHUT })
+    if !s.on && want == rest { return }
+    s.octave = ease(s.octave, want, SLIDE)
+    let leave = s.octave == rest && want == rest
+    let join = !s.on
+    let dry_l: [f32; 64] = [0.0; 64]
+    let dry_r: [f32; 64] = [0.0; 64]
+    if join || leave {
+        for i in 0..left.len() { dry_l[i] = left[i] }
+        for i in 0..right.len() { dry_r[i] = right[i] }
+    }
+    let cutoff = std.f32.exp2(s.octave)
+    if low {
+        s.left.low_pass(mut left, cutoff)
+        s.right.low_pass(mut right, cutoff)
+    } else {
+        s.left.high_pass(mut left, cutoff)
+        s.right.high_pass(mut right, cutoff)
+    }
+    if join || leave {
+        // The filter shifts the sound a little in time, so it takes over gradually.
+        let from: f32 = if join { 0.0 } else { 1.0 }
+        scale_ramped(mut left, from, 1.0 - from)
+        scale_ramped(mut right, from, 1.0 - from)
+        add_ramped(mut left, dry_l[0..left.len()], 1.0 - from, from)
+        add_ramped(mut right, dry_r[0..right.len()], 1.0 - from, from)
+    }
+    s.on = !leave
+    if leave {
+        s.left = Filter {}
+        s.right = Filter {}
+    }
+}
+
+/// Runs a bus's effects over its block.
+priv fn bus_effects(mut b: BusState) {
+    let e = b.effects
+    slide_run(mut b.low, false, e.low_cut, mut b.left[0..BLOCK], mut b.right[0..BLOCK])
+    slide_run(mut b.high, true, e.high_cut, mut b.left[0..BLOCK], mut b.right[0..BLOCK])
+    if e.compress is .Some(c) { compress_run(mut b.compressor, c, mut b.left[0..BLOCK], mut b.right[0..BLOCK]) }
+    if e.echo is .Some(c) {
+        if b.echo.is_empty() { b.echo.push(echo_new()) }
+        echo_run(mut b.echo[0], c, mut b.left[0..BLOCK], mut b.right[0..BLOCK])
+    }
+    if e.room is .Some(c) {
+        if b.reverb.is_empty() { b.reverb.push(reverb_new()) }
+        reverb_run(mut b.reverb[0], c, mut b.left[0..BLOCK], mut b.right[0..BLOCK])
+    }
+}

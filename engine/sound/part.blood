@@ -1,0 +1,209 @@
+/// Sound on entities. A `Source` makes an entity sound, and one entity carries the `Ears`.
+///
+/// A game puts `sound: sound.Part = sound.Part {}` in its world and calls `sound.step2` or
+/// `sound.step3` from `fixed_update`. The finished samples then lie in `w.sound.block`.
+namespace sound
+
+/// Makes its entity sound for as long as it has this component.
+@derive(Copy, sack.Component)
+pub struct Source {
+    /// What it plays. The event says how: the bus, the reverb, whether it loops.
+    pub event: EventId
+    pub volume: f32 = 1.0
+    pub pitch: f32 = 1.0
+    /// At this distance and closer it has its full volume.
+    pub near: f32 = 1.0
+    /// At this distance and beyond nobody hears it.
+    pub far: f32 = 60.0
+    pub falloff: Falloff = Falloff.Natural
+    /// How strongly speed changes the pitch. 0 turns that off.
+    pub doppler: f32 = 1.0
+    /// The full angle in radians around where the entity points that gets the full volume.
+    pub cone_inner: f32 = 6.2831855
+    pub cone_outer: f32 = 6.2831855
+    pub cone_volume: f32 = 0.0
+    /// How much stands between it and the listener, 0 to 1. A system of the game sets it.
+    pub occlusion: f32 = 0.0
+    /// Set it to false to fade the sound out, and to true to start the event again.
+    pub on: bool = true
+}
+
+/// Marks the entity that hears. The first one counts.
+@derive(Copy, sack.Component)
+pub struct Ears {
+    /// How far in front of a 2D picture the listener is. About half the view's width works well.
+    pub depth: f32 = 10.0
+}
+
+/// The voice of a source. `sound.step2` and `sound.step3` keep it.
+@derive(Copy, sack.Component)
+pub struct Sounding {
+    pub voice: Voice
+    /// Where the source was one step ago, which gives its speed.
+    pub was: math.Vec3
+}
+
+impl sack.Dump for Voice {
+    fn dump(v: Voice, mut out: str) { out.push("\"${v.slot}v${v.gen}\"") }
+}
+
+impl sack.Dump for Mixer {
+    fn dump(m: Mixer, mut out: str) { out.push("{\"now\":${m.now()},\"voices\":${m.voices()},\"heard\":${m.heard()}}") }
+}
+
+/// Where the ears were one step ago.
+@derive(sack.Dump)
+pub struct Hearing {
+    pub was: math.Vec3 = math.Vec3.ZERO
+    pub known: bool = false
+}
+
+/// The samples of the last step, for the platform to play: interleaved stereo at 48000 frames a second.
+pub struct Block {
+    pub samples: Vec<f32> = []
+    /// Frames made since the start.
+    pub frames: u64 = 0
+}
+
+impl sack.Dump for Block {
+    fn dump(b: Block, mut out: str) { out.push("{\"frames\":${b.frames}}") }
+}
+
+/// Everything this module stores. A game puts one in its world.
+@derive(sack.Part)
+pub struct Part {
+    pub source: sack.Store<Source> = sack.Store.new()
+    pub ears: sack.Store<Ears> = sack.Store.new()
+    pub sounding: sack.Store<Sounding> = sack.Store.new()
+    pub mixer: Mixer = Mixer.new()
+    pub events: Events = Events.new(1)
+    pub music: Music = Music.new()
+    pub hearing: Hearing = Hearing {}
+    pub block: Block = Block {}
+}
+
+/// This module's systems that need nothing but the part and the context.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Part, mut cx: sack.Ctx)
+}
+
+/// Follows 2D sources and the 2D ears.
+@derive(sack.Unbound)
+pub fn follow2(
+    transform: sack.Store<sack.Transform2>, source: sack.Store<Source>, ears: sack.Store<Ears>,
+    mut sounding: sack.Store<Sounding>, mut hearing: Hearing, mut mixer: Mixer, mut events: Events, time: sack.Time,
+) {
+    if ears.first() is .Some(e) && transform.get(e) is .Some(t) && ears.one() is .Some(who) {
+        // The ears look into the picture from in front of it, and turn with their entity.
+        listen(mut mixer, mut hearing, t.pos.extend(who.depth), math.Quat.from_rotation_z(t.rotation), time.dt)
+    }
+    mixer.sweep += 1
+    sack.read2(source, transform) { e, s, t =>
+        let facing = sack.from_angle(t.rotation)
+        follow(mut sounding, mut mixer, mut events, e, s, t.pos.extend(0.0), facing.extend(0.0), time.dt)
+    }
+    let live = mixer.sweep
+    drop_unseen(mut mixer, live)
+}
+
+/// Follows 3D sources and the 3D ears.
+@derive(sack.Unbound)
+pub fn follow3(
+    transform: sack.Store<sack.Transform3>, source: sack.Store<Source>, ears: sack.Store<Ears>,
+    mut sounding: sack.Store<Sounding>, mut hearing: Hearing, mut mixer: Mixer, mut events: Events, time: sack.Time,
+) {
+    if ears.first() is .Some(e) && transform.get(e) is .Some(t) {
+        listen(mut mixer, mut hearing, t.pos, t.rotation, time.dt)
+    }
+    mixer.sweep += 1
+    sack.read2(source, transform) { e, s, t =>
+        follow(mut sounding, mut mixer, mut events, e, s, t.pos, t.rotation.mul_vec3(math.Vec3.NEG_Z), time.dt)
+    }
+    let live = mixer.sweep
+    drop_unseen(mut mixer, live)
+}
+
+/// Moves the music on and mixes the samples of this step.
+@derive(System)
+pub fn mix(mut mixer: Mixer, mut music: Music, mut block: Block, time: sack.Time) {
+    music.update(mut mixer)
+    // A fixed step is 800 frames. Counting from the start keeps rounding out of it.
+    let due = time.tick * 800
+    let n = if due > block.frames { due - block.frames } else { 0 }
+    block.samples = mixer.take(n)
+    block.frames += n
+}
+
+/// Runs this module's systems for a 2D game. A game calls it from `fixed_update`, after its own.
+pub fn step2(mut part: Part, transform: sack.Store<sack.Transform2>, mut cx: sack.Ctx) {
+    Unbound_for_follow2(mut cx.run, transform, part.source, part.ears, mut part.sounding, mut part.hearing, mut part.mixer, mut part.events, cx.time)
+    System_for_mix(mut part, mut cx)
+}
+
+/// Runs this module's systems for a 3D game. A game calls it from `fixed_update`, after its own.
+pub fn step3(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    Unbound_for_follow3(mut cx.run, transform, part.source, part.ears, mut part.sounding, mut part.hearing, mut part.mixer, mut part.events, cx.time)
+    System_for_mix(mut part, mut cx)
+}
+
+/// How far something moved in one step, as a speed. A jump, such as a respawn, is not a movement.
+priv fn speed_from(was: math.Vec3, pos: math.Vec3, dt: f32) -> math.Vec3 {
+    if dt <= 0.0 { return math.Vec3.ZERO }
+    let v = pos.sub(was).scale(1.0 / dt)
+    if v.length() > SOUND_SPEED * 0.8 { math.Vec3.ZERO } else { v }
+}
+
+priv fn listen(mut m: Mixer, mut hearing: Hearing, pos: math.Vec3, rotation: math.Quat, dt: f32) {
+    let velocity = if hearing.known { speed_from(hearing.was, pos, dt) } else { math.Vec3.ZERO }
+    hearing.was = pos
+    hearing.known = true
+    m.set_listener(Listener { pos, velocity, rotation })
+}
+
+priv fn follow(
+    mut sounding: sack.Store<Sounding>, mut m: Mixer, mut events: Events,
+    e: sack.Id, s: Source, pos: math.Vec3, facing: math.Vec3, dt: f32,
+) {
+    let now: Option<Voice> = if sounding.get(e) is .Some(x) { .Some(x.voice) } else { .None }
+    let was = if sounding.get(e) is .Some(x) { x.was } else { pos }
+    let place = Place {
+        pos, velocity: speed_from(was, pos, dt), facing
+        near: s.near, far: s.far, falloff: s.falloff, doppler: s.doppler, occlusion: s.occlusion
+        cone_inner: s.cone_inner, cone_outer: s.cone_outer, cone_volume: s.cone_volume
+    }
+    let .Some(v) = now else {
+        if !s.on { return }
+        let .Some(started) = events.play(mut m, s.event, place: .Some(place)) else { return }
+        let at = started.slot.to_u64()
+        m.slots[at].owner = .Some(e)
+        m.slots[at].seen = m.sweep
+        // What the event chose stays, and the component's own numbers are applied on top each step.
+        m.slots[at].base_volume = m.slots[at].volume.to
+        m.slots[at].base_pitch = m.slots[at].pitch
+        m.slots[at].volume = Ramp.still(std.f32.max(finite(m.slots[at].base_volume * s.volume), 0.0))
+        m.slots[at].pitch = finite(m.slots[at].base_pitch * s.pitch)
+        sounding.add(e, Sounding { voice: started, was: pos })
+        return
+    }
+    if !s.on {
+        m.stop(v, 0.05)
+        sounding.remove(e)
+        return
+    }
+    sounding.edit(e) { mut x => x.was = pos }
+    if !m.playing(v) { return }
+    let at = v.slot.to_u64()
+    m.slots[at].seen = m.sweep
+    m.set_place(v, place)
+    m.set_volume(v, m.slots[at].base_volume * s.volume)
+    m.set_pitch(v, m.slots[at].base_pitch * s.pitch)
+}
+
+/// Fades out the voices of entities that died or lost their source.
+priv fn drop_unseen(mut m: Mixer, sweep: u64) {
+    for i in 0..m.slots.len() {
+        if !m.slots[i].live || m.slots[i].ending || m.slots[i].owner.is_none() || m.slots[i].seen == sweep { continue }
+        m.stop(Voice { slot: i.to_u32(), gen: m.slots[i].gen }, 0.05)
+    }
+}
