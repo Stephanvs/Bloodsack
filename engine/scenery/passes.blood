@@ -1,0 +1,127 @@
+/// The passes.
+///
+/// | Pass | Where | Does |
+/// |---|---|---|
+/// | `scenery effects` | `.Prepare` | moves the particles and builds their quads for this view |
+/// | `scenery particles` | `.Through` | draws them into `hdr`, behind what is closer |
+namespace scenery
+
+/// Name it in `main` after `platform.Native`.
+pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
+    let lent: render.Loan<Option<fx.Stage>> = render.Loan.new();
+    defer give_back(move lent);
+    let held: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State.new());
+    defer let_go(move held);
+
+    fn lend(effects: Option<view fx.Stage>) {
+        let .Some(stage) = effects else { return lent.lend(.None) }
+        std.sync.Shared.with_mutex(held) { mut s => s.keep(stage) }
+        lent.lend(.Some(stage.to_owned()))
+    }
+
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        if !lent.open() { return plan.refuse(render.not_lent("scenery.Scenery", "scenery.show(seen(w))")) }
+        let effects = lent.with({ e => e is .Some(_) }) ?? false
+        if !plan.space || !effects { return }
+        plan.pass("scenery effects", at: .Prepare, by: .Compute)
+        plan.pass("scenery particles", at: .Through, reads: ["depth"], writes: ["hdr"])
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if !f.name.starts_with("scenery ") { return render.Passes.run(mut g, mut c, mut f)? }
+        let s = std.sync.Shared.with_mutex(held) { mut s => std.mem.replace(mut s, State.new()) }
+        let done = try { if f.name == "scenery effects" { if (lent.take() ?? .None) is .Some(stage) { s.move_effects(mut g, mut c, f, stage)? } } else { s.draw_effects(mut g, mut c, mut f)? } }
+        std.sync.Shared.with_mutex(held) { mut old => { old = move s } }
+        // The passes of `vfx` have numbers of their own in slot 0. The frame's go back.
+        let numbers = f.view.numbers()
+        c.vertex_uniform(0, numbers)
+        c.fragment_uniform(0, numbers)
+        c.compute_floats(0, numbers)
+        done?
+    }
+}
+
+/// A trouble of the effects in the words of the renderer.
+priv fn plain(e: vfx.Trouble) -> gpu.Error {
+    match e {
+        .Gpu { what, why } => gpu.Error { what: what.clone(), why: why.clone() }
+        .TooSmall { what, fix } => gpu.Error { what: "show the effects", why: "there is no room for $what: $fix" }
+        .Unfit { effect, why } => gpu.Error { what: "show the effect $effect", why: why.clone() }
+        .Misused { what, fix } => gpu.Error { what: what.clone(), why: fix.clone() }
+    }
+}
+
+priv fn State.move_effects(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, f: render.Frame, stage: fx.Stage) needs { gpu.Driver } fails { gpu.Error } {
+    if stage.waiting() > 0 {
+        fail gpu.Error { what: "show the effects", why: "their last steps were not handed over. Call `stage.hand_over()` once in `update`, on the stage that `scenery.Shown` has" }
+    }
+    if s.device != g.id() {
+        // Another device has none of what is here.
+        s.device = g.id()
+        s.card = .None
+    }
+    let new_card = s.card is .None || s.budget != stage.budget
+    if new_card {
+        if std.mem.take(mut s.card) is .Some(old) { vfx.Vfx.close(mut g, move old) }
+        s.card = .Some(vfx.Vfx.open_for(mut g, stage) catch { e => fail plain(e) })
+        s.budget = stage.budget
+    }
+    let .Some(card) = std.mem.take(mut s.card) else { return }
+    let done = try play(mut card, mut g, mut c, stage, s.take_waiting(stage, new_card))
+    if done is .Ok(_) { done = try { card.look(mut g, mut c, stage, view_of(f.view), around(f)) catch { e => fail plain(e) } } }
+    s.card = .Some(move card)
+    done?
+}
+
+/// Plays what waits. One list of commands has room for some hundred steps, so after a long time without a picture the
+/// first ones go ahead of this frame in lists of their own.
+priv fn play(mut card: vfx.Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: fx.Stage, move waiting: Vec<fx.Orders>) needs { gpu.Driver } fails { gpu.Error } {
+    // The oldest last, where `pop` takes it.
+    waiting.reverse()
+    while waiting.len() > STEPS_AT_ONCE {
+        let own = g.commands()?
+        let played = try { for _ in 0..STEPS_AT_ONCE { card.play_orders(mut g, mut own, stage, waiting.pop() ?? fx.Orders {})? } }
+        own.submit()?
+        if played is .Err(e) { fail plain(e) }
+    }
+    while !waiting.is_empty() { card.play_orders(mut g, mut c, stage, waiting.pop() ?? fx.Orders {}) catch { e => fail plain(e) } }
+}
+
+priv fn State.draw_effects(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(card) = std.mem.take(mut s.card) else { return }
+    let made = try card.draw(mut g, mut c, f.texture("hdr"), depth: .Some(f.texture("depth")))
+    s.card = .Some(move card)
+    if made is .Err(e) { fail plain(e) }
+}
+
+priv fn view_of(v: render.View) -> vfx.View {
+    let m = v.to_view
+    vfx.View {
+        to_clip: v.to_clip, eye: v.eye, right: math.Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x), up: math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y)
+        ahead: math.Vec3.new(-m.x_axis.z, -m.y_axis.z, -m.z_axis.z), width: v.width, height: v.height, pixel: 2.0 * std.f32.tan(v.fov * 0.5) / v.height.to_f32()
+    }
+}
+
+/// The light around the effects, times the exposure: what a white particle in it would show.
+priv fn around(f: render.Frame) -> vfx.Around {
+    // The colours of the sky above, at the horizon and from the ground, as `Frame` in `pass.slangh` has them.
+    let n = f.view.numbers()
+    let k = f.view.exposure
+    let out = vfx.Around { sky: sack.Color { r: n[96] * k, g: n[97] * k, b: n[98] * k, a: 1.0 }, ground: sack.Color { r: n[104] * k, g: n[105] * k, b: n[106] * k, a: 1.0 } }
+    if f.view.sun is .Some(sun) {
+        let by = k / std.f32.PI
+        out.sun = sun.toward.neg()
+        out.sun_color = sack.Color { r: sun.light.x * by, g: sun.light.y * by, b: sun.light.z * by, a: 1.0 }
+    }
+    for i in 0..f.world.light_words.len() / 16 {
+        let w: [u32] = f.world.light_words[i * 16..i * 16 + 16]
+        // Word 12 is the kind of lamp, and 0 a sun.
+        if w[12] == 0 { continue }
+        out.lamps.push(vfx.Lamp {
+            pos: math.Vec3.new(std.f32.from_bits(w[0]), std.f32.from_bits(w[1]), std.f32.from_bits(w[2])), range: std.f32.from_bits(w[3])
+            color: sack.Color { r: std.f32.from_bits(w[4]), g: std.f32.from_bits(w[5]), b: std.f32.from_bits(w[6]), a: 1.0 }, power: k / std.f32.PI
+        })
+    }
+    out
+}

@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 94 types and 213 functions. `engine/platform` runs a
+namespace `sack`. The package has 94 types and 214 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -1771,6 +1771,11 @@ pub layer Host.Desktop: Host
 
 /// Runs a game until the player closes it. This is a game's whole `main`.
 pub fn run<G: Game + World>() needs { Host } fails { HostError }
+
+/// `run`, and lends the world to `each` before every picture is drawn. There a game hands what the engine's
+/// scene cannot hold, such as its menus or its effects, to the package that draws it. `each` reads the world and
+/// cannot change it, so a run stays a function of its seed and its input.
+pub fn run_with<G: Game + World>(each: (G) -> ()) needs { Host } fails { HostError }
 ```
 
 ## `vec.blood`: Colour and vector helpers

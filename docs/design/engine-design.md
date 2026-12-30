@@ -927,6 +927,7 @@ What was built differs from the text above in these points.
 | HLSL as the fallback | Slang alone | Its compiler writes DXIL and SPIR-V, and SDL takes both. SDL_shadercross is not needed |
 | Shaders compiled per backend | `tools/shaders` does it ahead of time, and writes the result into each package as constants | Building a game needs no shader compiler |
 | One renderer | One renderer that runs a list of passes. Each pass is a layer of the service `render.Passes` | A game or another package adds, replaces or drops a pass without a change to the engine |
+| The frame description holds all that is drawn | A game also lends data from its world to a pass, with `platform.play_with` and one function beside `draw` | Menus and effects need more than the scene holds, and `sack` need not know them |
 
 **What a pass can rely on.** A pass names what it reads, writes and makes, and a place in the frame such as `.Opaque` or `.Lens`. The renderer orders the passes and owns the textures. Solid things fill five targets: `hdr`, `ambient`, `surface`, `albedo` and `motion`. Light from the surroundings stays apart in `ambient` until the place `.Combine`, so that occlusion can dim it alone. Depth is 0.05 metres divided by the distance. It is 1 close to the camera and 0 where nothing is, and it has no far end. 2D things and text are drawn on the finished picture.
 

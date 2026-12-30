@@ -35,6 +35,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/net/` | Multiplayer: shared components, a server with prediction, rollback for two to four players, and a simulated network. Namespace `net` |
 | `engine/air/` | The sky of a planet, haze, volumetric fog with light shafts, and clouds, on the GPU. A module in the namespace `air` |
 | `engine/vfx/` | Runs and draws the effects of `engine/fx` on the GPU, with light and smoke. Namespace `vfx` |
+| `engine/scenery/` | Draws what a game has besides models and sprites in the same frame. For now that is its effects from `engine/fx`. Namespace `scenery` |
 | `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
 | `engine/gui/` | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
