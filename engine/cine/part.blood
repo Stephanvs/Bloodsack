@@ -1,0 +1,401 @@
+/// Cameras in a game's world. A thing to film has a `cine.Subject`. A camera is an entity with a
+/// `cine.Cam2` or a `cine.Cam3`.
+///
+/// ```blood
+/// fn fixed_update(mut w: Game, mut cx: sack.Ctx) {
+///     // First whatever moves the hero. Then the cameras.
+///     cine.step2(mut w.cine, w.transform, mut cx)
+/// }
+/// fn late_update(mut w: Game, mut cx: sack.Ctx) { cine.System_for_show2(w.cine, mut cx) }
+/// ```
+namespace cine
+
+/// A thing that cameras look at.
+@derive(Copy, sack.Component)
+pub struct Subject {
+    /// Cameras film the subjects of one group. Give the hero 0 and a boss 1 to film them apart.
+    pub group: u32 = 0
+    /// The room it needs around it, in world units.
+    pub radius: f32 = 0.0
+    /// Set it to false while the thing jumps or falls, for a `Cam2` with `ground`.
+    pub grounded: bool = true
+}
+
+/// One camera in the mix that a timeline asks for.
+@derive(Eq, Show, sack.Dump)
+pub struct Turn {
+    /// The `name` of the camera.
+    pub cam: str
+    /// How much of the picture it takes from the ones before it. 1 takes all.
+    pub weight: f32 = 1.0
+}
+
+/// What a timeline asks of the cameras. While it holds turns, priorities do not count.
+@derive(sack.Dump)
+pub struct Script {
+    pub turns: Vec<Turn> = []
+    /// Seconds from the game's camera to the first turn.
+    pub enter: f32 = 0.0
+    /// Seconds back to the game's camera, once `turns` is empty.
+    pub leave: f32 = 1.0
+    /// Names in `turns` that no camera has. Look here when a shot does not show.
+    pub missing: Vec<str> = []
+    /// The cameras of the mix one step ago, and how far each one was turned from what is below it.
+    /// Kept by the module.
+    pub before: Vec<str> = []
+    pub turned: Vec<f32> = []
+}
+
+/// The way round from one yaw to the next for the turn at `i`. It keeps the side it had one step ago.
+/// The shorter side can change while both cameras move, and then the picture would jump.
+priv fn Script.way_round(s: Script, i: u64, off: f32) -> f32 {
+    for k in 0..std.num.min(s.before.len(), s.turned.len()) {
+        if s.before[k] == s.turns[i].cam { return s.turned[k] + wrap(off - s.turned[k]) }
+    }
+    wrap(off)
+}
+
+/// `View3.mix` with the way round given.
+priv fn mix_round(a: View3, b: View3, t: f32, turn: f32) -> View3 { if t >= 1.0 { b } else { View3 { yaw: a.yaw + turn * t, ..a.onward(b, t) } } }
+
+/// Whether the mix has just cut: what is at the bottom of it was not in the last one.
+priv fn Script.cuts(mut s: Script) -> bool {
+    let cut = s.turns.len() > 0 && !s.before.is_empty() && !s.before.contains(s.turns[0].cam)
+    s.before = [t.cam.clone() for t in s.turns]
+    cut
+}
+
+/// The 2D picture.
+@derive(Copy, sack.Dump)
+pub struct Live2 {
+    /// Lines pixel art up with the pixels of the screen.
+    pub pixels: bool = false
+    /// The camera that is live. `None` without cameras, and while a timeline runs.
+    pub cam: Option<sack.Id> = .None
+    pub scripted: bool = false
+    /// The view without shakes, now and one step ago.
+    pub base: View2 = View2 {}
+    pub was: View2 = View2 {}
+    pub change: Change2 = Change2 {}
+    /// The view on screen, now and one step ago.
+    pub shown: View2 = View2 {}
+    pub before: View2 = View2 {}
+    pub any: bool = false
+}
+
+/// The 3D picture.
+@derive(Copy, sack.Dump)
+pub struct Live3 {
+    /// The camera that is live. `None` without cameras, and while a timeline runs.
+    pub cam: Option<sack.Id> = .None
+    pub scripted: bool = false
+    /// The view as if there were no walls, now and one step ago.
+    pub open: View3 = View3 {}
+    pub open_was: View3 = View3 {}
+    pub change: Change3 = Change3 {}
+    /// How much walls count. Tripods and rails stand where they are put, but on the way to one and
+    /// back a camera keeps out of walls.
+    pub firm: f32 = 0.0
+    /// The change goes to another subject, so its way may lead through walls.
+    pub through: bool = false
+    /// The change began where a wall hides the subject. There is no clean way, so the next step cuts.
+    pub blocked: bool = false
+    pub radius: f32 = 0.25
+    pub boom: Boom = Boom {}
+    /// True in a step in which the picture cut.
+    pub cut: bool = false
+    /// The view between the walls and without shakes.
+    pub base: View3 = View3 {}
+    /// The view on screen, now and one step ago.
+    pub shown: View3 = View3 {}
+    pub before: View3 = View3 {}
+    pub any: bool = false
+}
+
+/// Everything this module stores. A game puts one in its world: `pub cine: cine.Part = cine.Part {}`.
+@derive(sack.Part)
+pub struct Part {
+    pub subject: sack.Store<Subject> = sack.Store.new()
+    pub cam2: sack.Store<Cam2> = sack.Store.new()
+    pub cam3: sack.Store<Cam3> = sack.Store.new()
+    pub live2: Live2 = Live2 {}
+    pub live3: Live3 = Live3 {}
+    pub feel: Feel = Feel {}
+    pub sight: Sight = Sight {}
+    pub rails: Rails = Rails {}
+    pub script: Script = Script {}
+}
+
+/// This module's systems.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Part, mut cx: sack.Ctx)
+}
+
+/// The live camera: the highest priority, and between equals the one that is live already.
+priv fn better(on: bool, priority: i32, e: sack.Id, best: Option<(sack.Id, i32)>, live: Option<sack.Id>) -> bool {
+    if !on { return false }
+    let .Some(b) = best else { return true }
+    priority > b.1 || (priority == b.1 && live is .Some(l) && l == e)
+}
+
+/// Moves every 2D camera and picks the one that is live.
+@derive(sack.Unbound)
+pub fn film2(
+    mut cam2: sack.Store<Cam2>, mut live2: Live2, mut script: Script, mut feel: Feel,
+    subject: sack.Store<Subject>, transform: sack.Store<sack.Transform2>, camera: sack.Camera2, time: sack.Time,
+) {
+    let size = camera.view
+    let dt = time.dt
+    let best: Option<(sack.Id, i32)> = .None
+    let seen: Vec<Seen2> = []
+    sack.each(mut cam2) { e, mut c =>
+        seen.clear()
+        sack.read2(subject, transform) { who, s, t =>
+            let mine = if c.only is .Some(one) { one == who } else { s.group == c.group }
+            if mine { seen.push(Seen2 { pos: t.pos, radius: s.radius, grounded: s.grounded }) }
+        }
+        c.advance(seen, size, dt)
+        if better(c.on, c.priority, e, best, live2.cam) { best = .Some((e, c.priority)) }
+    }
+    feel.advance(dt)
+    script.missing.clear()
+    let next: Option<sack.Id> = if best is .Some(b) { .Some(b.0) } else { .None }
+    let now = live2.base
+    let was = live2.was
+    let length: f32 = 0.0
+    let found = false
+    let jumped = false
+    for t in script.turns {
+        let met = false
+        sack.read(cam2) { _, c =>
+            if met || c.name != t.cam { return }
+            met = true
+            now = if found { View2.mix(now, c.state.view, t.weight) } else { c.state.view }
+            was = if found { View2.mix(was, c.state.was, t.weight) } else { c.state.was }
+            found = true
+        }
+        if !met { script.missing.push(t.cam.clone()) }
+    }
+    let scripted = found
+    if scripted {
+        length = script.enter
+        next = .None
+    } else if next is .Some(e) && cam2.get(e) is .Some(c) {
+        // Without a timeline, or when none of its cameras exist, the game's own camera is live.
+        now = c.state.view
+        was = c.state.was
+        length = if live2.scripted { script.leave } else { c.blend }
+        found = true
+        jumped = c.state.jumped
+    }
+    if !found { return }
+    let cut = script.cuts() || !live2.any || jumped
+    if live2.any && (scripted != live2.scripted || next != live2.cam) {
+        if length > 0.0 { live2.change = Change2.start(live2.was, live2.base, View2.mix(was, now, -1.0), was, length, dt) } else {
+            live2.change = Change2 {}
+            cut = true
+        }
+    }
+    live2.change.age += dt
+    live2.cam = next
+    live2.scripted = scripted
+    live2.was = if cut { was } else { live2.base }
+    live2.base = live2.change.over(now)
+    live2.before = live2.shown
+    live2.shown = feel.over2(live2.base, size)
+    live2.any = true
+    if cut { live2.before = live2.shown }
+}
+
+/// A change to a subject further away than this goes through walls.
+const NEAR: f32 = 2.0
+
+/// Moves every 3D camera, picks the one that is live, changes between cameras, and writes down what
+/// to ask about walls.
+@derive(sack.Unbound)
+pub fn film3(
+    mut cam3: sack.Store<Cam3>, mut live3: Live3, mut sight: Sight, mut script: Script, rails: Rails,
+    subject: sack.Store<Subject>, transform: sack.Store<sack.Transform3>, camera: sack.Camera2, time: sack.Time,
+) {
+    let aspect = camera.view.x / std.f32.max(camera.view.y, 1.0)
+    let dt = time.dt
+    let best: Option<(sack.Id, i32)> = .None
+    let seen: Vec<Seen3> = []
+    sack.each(mut cam3) { e, mut c =>
+        seen.clear()
+        sack.read2(subject, transform) { who, s, t =>
+            let mine = if c.only is .Some(one) { one == who } else { s.group == c.group }
+            if mine {
+                let (yaw, _) = angles_of(t.rotation.mul_vec3(math.Vec3.NEG_Z))
+                seen.push(Seen3 { pos: t.pos, radius: s.radius, yaw })
+            }
+        }
+        c.advance(seen, rails, aspect, dt)
+        if better(c.on, c.priority, e, best, live3.cam) { best = .Some((e, c.priority)) }
+    }
+    sight.asks.clear()
+    sight.clear.clear()
+    sight.veils.clear()
+    script.missing.clear()
+    live3.cut = live3.blocked
+    live3.blocked = false
+
+    let now = live3.open
+    let was = live3.open_was
+    let firm: f32 = 0.0
+    let radius = live3.radius
+    let length: f32 = 0.0
+    let found = false
+    let jumped = false
+    let next: Option<sack.Id> = if best is .Some(b) { .Some(b.0) } else { .None }
+    let turned: Vec<f32> = []
+    for i in 0..script.turns.len() {
+        let t = script.turns[i]
+        let met = false
+        sack.read(cam3) { _, c =>
+            if met || c.name != t.cam { return }
+            met = true
+            let solid: f32 = if c.solid { 1.0 } else { 0.0 }
+            if found {
+                let turn = script.way_round(i, c.state.view.yaw - now.yaw)
+                was = mix_round(was, c.state.was, t.weight, turn + wrap(c.state.was.yaw - was.yaw - turn))
+                now = mix_round(now, c.state.view, t.weight, turn)
+                turned.push(turn)
+            } else {
+                was = c.state.was
+                now = c.state.view
+                turned.push(0.0)
+            }
+            // Between two cameras walls count in full.
+            firm = if found && t.weight < 1.0 { 1.0 } else { solid }
+            radius = c.radius
+            found = true
+        }
+        if !met {
+            turned.push(0.0)
+            script.missing.push(t.cam.clone())
+        }
+    }
+    script.turned = move turned
+    let scripted = found
+    if scripted {
+        length = script.enter
+        next = .None
+    } else if next is .Some(e) && cam3.get(e) is .Some(c) {
+        // Without a timeline, or when none of its cameras exist, the game's own camera is live.
+        now = c.state.view
+        was = c.state.was
+        firm = if c.solid { 1.0 } else { 0.0 }
+        radius = c.radius
+        length = if live3.scripted { script.leave } else { c.blend }
+        found = true
+        jumped = c.state.jumped
+    }
+    if !found { return }
+    let fresh = !live3.any
+    if !fresh && (scripted != live3.scripted || next != live3.cam) {
+        if length > 0.0 {
+            live3.change = Change3.start(live3.open_was, live3.open, was.onward(now, -1.0), was, length, dt)
+            live3.through = live3.open.focus.distance(was.focus) > NEAR
+        } else {
+            live3.change = Change3 {}
+            live3.cut = true
+        }
+    }
+    live3.change.age += dt
+    if live3.change.running() { firm = if live3.through { firm * ease(live3.change.age / live3.change.length) } else { 1.0 } }
+    live3.cut = script.cuts() || live3.cut || fresh || jumped
+    live3.cam = next
+    live3.scripted = scripted
+    live3.open_was = if live3.cut { was } else { live3.open }
+    live3.open = live3.change.over(now)
+    live3.firm = firm
+    live3.radius = radius
+    live3.any = true
+    fan(live3.open, live3.open_was, radius, firm > 0.0, dt, mut sight.asks)
+}
+
+/// Takes the answers about walls, and puts shakes on top.
+@derive(System)
+pub fn settle3(mut live3: Live3, mut sight: Sight, mut feel: Feel, time: sack.Time) {
+    sight.advance(time.dt)
+    feel.advance(time.dt)
+    if !live3.any { return }
+    if live3.cut { live3.boom.ready = false }
+    // Rays without answers are clear: the game has no walls.
+    let clear: [f32] = if sight.clear.len() == sight.asks.len() { sight.clear } else { [] }
+    let starts = live3.change.running() && !live3.through && live3.change.age <= time.dt * 1.5
+    if starts && live3.boom.ready && !clear.is_empty() && clear[0] < live3.open.pos().distance(live3.open.focus) * live3.boom.share * 0.98 {
+        live3.change = Change3 {}
+        live3.blocked = true
+        live3.firm = 0.0
+    }
+    live3.base = live3.boom.hold(live3.open, clear, live3.radius, live3.firm, time.dt)
+    live3.before = live3.shown
+    live3.shown = feel.over3(live3.base)
+    if live3.cut { live3.before = live3.shown }
+}
+
+/// The share of the last fixed step that the picture shows. The engine draws things on their way from
+/// the step before to the last one, and the camera has to be on the same way.
+priv fn share_of(time: sack.Time) -> f32 {
+    let past = time.now - (time.tick * sack.TICK_NS).to_f64() / 1000000000.0
+    let t = past.to_f32() / sack.TICK
+    // A headless step shows the last step itself, and then no time has passed since it.
+    if t < 0.000001 { 1.0 } else { std.f32.min(t, 1.0) }
+}
+
+/// Hands the live 2D view to the engine. Call it from `late_update`.
+@derive(System)
+pub fn show2(live2: Live2, time: sack.Time, mut camera: sack.Camera2) {
+    if !live2.any { return }
+    let v = View2.mix(live2.before, live2.shown, share_of(time))
+    if live2.pixels { v = v.on_pixels(camera.view) }
+    camera.smoothing = 0.0
+    camera.target = v.pos
+    camera.pos = v.pos
+    camera.zoom = v.zoom
+}
+
+/// Shows the 3D picture through the live view. Call it from `draw`. It takes the place of
+/// `sack.look_through`.
+@derive(System)
+pub fn show3(live3: Live3, time: sack.Time, mut scene: sack.Scene) {
+    if !live3.any { return }
+    let v = View3.mix(live3.before, live3.shown, share_of(time))
+    scene.eye = sack.Eye3 { pos: v.pos(), target: v.look, fov: v.fov }
+}
+
+/// Fades the meshes that stand between the camera and its subject, through the alpha of their colour.
+@derive(sack.Unbound)
+pub fn fade_meshes(mut mesh: sack.Store<sack.Mesh>, sight: Sight) {
+    for f in sight.fades { mesh.edit(f.who) { mut m => m.color.a = f.shown } }
+}
+
+/// Runs the cameras of a 2D game for one step. Call it from `fixed_update`, after what moves things.
+pub fn step2(mut part: Part, transform: sack.Store<sack.Transform2>, mut cx: sack.Ctx) {
+    Unbound_for_film2(mut cx.run, mut part.cam2, mut part.live2, mut part.script, mut part.feel, part.subject, transform, cx.camera, cx.time)
+}
+
+/// Runs the cameras of a 3D game without walls for one step. Call it from `fixed_update`, after what
+/// moves things.
+pub fn step3(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    aim3(mut part, transform, mut cx)
+    System_for_settle3(mut part, mut cx)
+}
+
+/// The first half of `step3`, for a game with walls. It leaves questions in `cine.Sight`. The game
+/// answers them in a system of its own, and the second half takes the answers:
+///
+/// ```blood
+/// cine.aim3(mut w.cine, w.transform, mut cx)
+/// System_for_see(mut w, mut cx)
+/// cine.System_for_settle3(mut w.cine, mut cx)
+///
+/// @derive(System)
+/// fn see(mut sight: cine.Sight, walls: Walls) { sight.answer { ask => cine.Answer.wall(walls.cast(ask.from, ask.way())) } }
+/// ```
+pub fn aim3(mut part: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    Unbound_for_film3(mut cx.run, mut part.cam3, mut part.live3, mut part.sight, mut part.script, part.rails, part.subject, transform, cx.camera, cx.time)
+}

@@ -1,0 +1,245 @@
+/// Cameras for 2D games. The names of the methods come from Itay Keren, "Scroll Back: The Theory and
+/// Practice of Cameras in Side-Scrollers" (GDC 2015): a window the hero moves in freely, looking
+/// ahead, and snapping to the platform the hero stands on.
+namespace cine
+
+/// One thing for a 2D camera to look at.
+@derive(Copy)
+pub struct Seen2 {
+    pub pos: math.Vec2
+    /// The room it needs around it, in world units.
+    pub radius: f32 = 0.0
+    /// False while it jumps or falls. Only a camera with `ground` asks.
+    pub grounded: bool = true
+}
+
+/// An upright box in the world.
+@derive(Copy, Eq, Show, sack.Dump)
+pub struct Area {
+    pub left: f32
+    pub bottom: f32
+    pub right: f32
+    pub top: f32
+}
+
+/// The area around `middle` that reaches `half` to each side.
+pub fn Area.around(middle: math.Vec2, half: math.Vec2) -> Area {
+    Area { left: middle.x - half.x, bottom: middle.y - half.y, right: middle.x + half.x, top: middle.y + half.y }
+}
+
+/// A 2D camera. It is a component on an entity of its own, and it films every `cine.Subject` of its
+/// group. The camera with the highest `priority` that is `on` is live.
+///
+/// Sizes in the picture are shares of the way from its middle to its edge, so 0.2 is a fifth of the
+/// way, whatever the screen.
+@derive(sack.Component)
+pub struct Cam2 {
+    /// What a timeline calls it.
+    pub name: str = ""
+    pub on: bool = true
+    /// The highest wins. Between equals the camera that is live stays live.
+    pub priority: i32 = 0
+    /// Seconds the picture takes to change to this camera. 0 cuts.
+    pub blend: f32 = 0.6
+    /// It films the subjects of this group.
+    pub group: u32 = 0
+    /// It films this one alone, when set.
+    pub only: Option<sack.Id> = .None
+    /// From the subject to the middle of the picture, in world units.
+    pub offset: math.Vec2 = math.Vec2.ZERO
+    /// Pixels per world unit. With several subjects, the closest it goes.
+    pub zoom: f32 = 1.0
+    /// How far it zooms out to show every subject.
+    pub zoom_least: f32 = 0.25
+    /// Room around the outermost subjects, in world units.
+    pub margin: f32 = 0.0
+    /// The dead zone. The subject moves in it without moving the camera.
+    pub zone: math.Vec2 = math.Vec2 { x: 0.12, y: 0.2 }
+    /// The subject never leaves this part of the picture.
+    pub limits: math.Vec2 = math.Vec2 { x: 0.75, y: 0.75 }
+    /// Seconds the camera trails behind, sideways and up. 0 follows at once.
+    pub lag: math.Vec2 = math.Vec2 { x: 0.18, y: 0.3 }
+    /// Seconds it looks ahead of a moving subject.
+    pub lead: math.Vec2 = math.Vec2 { x: 0.35, y: 0.0 }
+    /// Seconds a change of zoom trails behind. It widens three times as fast, so nobody is cut off.
+    pub zoom_lag: f32 = 0.5
+    /// Platform snapping: it keeps its height while the subject jumps, and moves when it lands.
+    pub ground: bool = false
+    /// It never shows what is outside, if the view fits in. Change it when the hero changes rooms.
+    pub room: Option<Area> = .None
+    /// Kept by the module.
+    pub state: State2 = State2 {}
+}
+
+/// What a `Cam2` remembers between steps. The module keeps it.
+@derive(Copy, Eq, sack.Dump)
+pub struct State2 {
+    pub view: View2 = View2 {}
+    /// The view one step ago.
+    pub was: View2 = View2 {}
+    /// False until the first step, and after `cut`.
+    pub ready: bool = false
+    /// True in a step in which it jumped and did not glide.
+    pub jumped: bool = false
+    pub count: u64 = 0
+    /// The middle of the subjects.
+    pub middle: math.Vec2 = math.Vec2.ZERO
+    /// Moves only when the subject pushes the dead zone.
+    pub anchor: math.Vec2 = math.Vec2.ZERO
+    /// Trails the anchor. Its speed says where to look ahead.
+    pub trail: Glide2 = Glide2 {}
+    pub pos: Glide2 = Glide2 {}
+    /// The logarithm of the zoom.
+    pub zoom: Glide = Glide {}
+    pub roomy: bool = false
+    pub low: Glide2 = Glide2 {}
+    pub high: Glide2 = Glide2 {}
+}
+
+/// Seconds over which the speed for looking ahead is smoothed.
+const STEADY: f32 = 0.3
+
+/// Seconds the edges take to follow a new `room`.
+const ROOM_LAG: f32 = 0.35
+
+/// Goes straight to its subject in the next step, without a glide. For a respawn or a teleport.
+pub fn Cam2.cut(mut c: Cam2) { c.state.ready = false }
+
+/// Moves on by `dt` seconds. It needs no world: `size` is the picture in pixels.
+pub fn Cam2.advance(mut c: Cam2, seen: [Seen2], size: math.Vec2, dt: f32) {
+    c.state.was = c.state.view
+    c.state.jumped = false
+    if seen.is_empty() || size.x < 1.0 || size.y < 1.0 || dt <= 0.0 { return }
+    let low = seen[0].pos.sub(math.Vec2.splat(seen[0].radius))
+    let high = seen[0].pos.add(math.Vec2.splat(seen[0].radius))
+    let grounded = true
+    for s in seen {
+        low = low.min(s.pos.sub(math.Vec2.splat(s.radius)))
+        high = high.max(s.pos.add(math.Vec2.splat(s.radius)))
+        grounded = grounded && s.grounded
+    }
+    let middle = low.add(high).scale(0.5)
+    let spread = high.sub(low).scale(0.5)
+    if !middle.is_finite() || !spread.is_finite() { return }
+
+    let far = size.scale(1.0 / std.f32.max(c.state.view.zoom, 0.0001))
+    let leap = middle.sub(c.state.middle).abs()
+    let fresh = !c.state.ready || (seen.len() == c.state.count && (leap.x > far.x || leap.y > far.y))
+    if fresh {
+        c.state.anchor = middle
+        c.state.trail = Glide2.rest(middle)
+    } else if seen.len() != c.state.count {
+        // Someone came or left. That moves the middle, but nobody ran there.
+        let by = middle.sub(c.state.middle)
+        c.state.trail.x.shift(by.x)
+        c.state.trail.y.shift(by.y)
+        c.state.anchor = c.state.anchor.add(by)
+    }
+    c.state.count = seen.len()
+    c.state.middle = middle
+
+    // Zoom so that everyone fits, with their margin, inside the limits.
+    let closest = std.f32.max(c.zoom, 0.0001)
+    let widest = std.f32.clamp(c.zoom_least, 0.0001, closest)
+    let need = spread.add(math.Vec2.splat(std.f32.max(c.margin, 0.0)))
+    let fits = std.f32.min(fit(need.x, c.limits.x * size.x), fit(need.y, c.limits.y * size.y))
+    let want = std.f32.ln(std.f32.clamp(fits, widest, closest))
+    let bare = std.f32.min(fit(spread.x, c.limits.x * size.x), fit(spread.y, c.limits.y * size.y))
+    let most = std.f32.ln(std.f32.max(bare, widest))
+    if fresh { c.state.zoom = Glide.rest(want) } else {
+        // The faster they part, the less it trails, so the margin is seldom used up.
+        let parting = (c.state.zoom.goal - want) / dt
+        let lag = if want < c.state.zoom.at { shorter(c.zoom_lag * 0.35, parting, std.f32.max(most - want, 0.05)) } else { c.zoom_lag }
+        c.state.zoom.follow(want, lag, dt)
+    }
+    if c.state.zoom.at > most { hold(mut c.state.zoom, most, dt) }
+    let zoom = std.f32.exp(c.state.zoom.at)
+    let half = size.scale(0.5 / zoom)
+
+    // The anchor moves when the subject pushes the edge of the dead zone.
+    let zone = half.mul(c.zone.min(c.limits).max(math.Vec2.ZERO))
+    let free = half.mul(c.limits)
+    let anchor = c.state.anchor
+    anchor.x = std.f32.clamp(anchor.x, middle.x - zone.x, middle.x + zone.x)
+    if !c.ground {
+        anchor.y = std.f32.clamp(anchor.y, middle.y - zone.y, middle.y + zone.y)
+    } else if grounded {
+        anchor.y = middle.y
+    } else {
+        // In the air the camera waits, unless the hero nears the top or falls below where it stood.
+        anchor.y = std.f32.clamp(anchor.y, middle.y - free.y * 0.7, middle.y + zone.y)
+    }
+    c.state.anchor = anchor
+    c.state.trail.follow(anchor, math.Vec2.splat(STEADY), dt)
+
+    let speed = c.state.trail.speed()
+    let ahead = speed.mul(c.lead).clamp(free.scale(-0.6), free.scale(0.6))
+    let goal = anchor.add(c.offset).add(ahead)
+    if c.room is .Some(r) {
+        let l = math.Vec2.new(std.f32.min(r.left, r.right), std.f32.min(r.bottom, r.top))
+        let h = math.Vec2.new(std.f32.max(r.left, r.right), std.f32.max(r.bottom, r.top))
+        goal = inside(goal, half, l, h)
+        if fresh {
+            c.state.low = Glide2.rest(l)
+            c.state.high = Glide2.rest(h)
+        } else {
+            if !c.state.roomy {
+                // The room closes in from where the picture is now.
+                c.state.low = Glide2.rest(l.min(c.state.view.pos.sub(half)))
+                c.state.high = Glide2.rest(h.max(c.state.view.pos.add(half)))
+            }
+            // An edge out of sight may come as far as the edge of the picture at once.
+            let near = c.state.view.pos.sub(half)
+            let away = c.state.view.pos.add(half)
+            hurry(mut c.state.low.x, std.f32.min(l.x, near.x), 1.0)
+            hurry(mut c.state.low.y, std.f32.min(l.y, near.y), 1.0)
+            hurry(mut c.state.high.x, std.f32.max(h.x, away.x), -1.0)
+            hurry(mut c.state.high.y, std.f32.max(h.y, away.y), -1.0)
+            c.state.low.follow(l, math.Vec2.splat(ROOM_LAG), dt)
+            c.state.high.follow(h, math.Vec2.splat(ROOM_LAG), dt)
+        }
+    }
+    c.state.roomy = c.room.is_some()
+
+    if fresh { c.state.pos = Glide2.rest(goal) } else {
+        // A fast subject shortens the lag, so the camera seldom runs into the limits.
+        let quick = math.Vec2.new(shorter(c.lag.x, speed.x, free.x), shorter(c.lag.y, speed.y, free.y))
+        c.state.pos.follow(goal, quick, dt)
+    }
+    let room = free.sub(spread).max(math.Vec2.ZERO)
+    let at = c.state.pos.at()
+    let kept = at.clamp(middle.sub(room), middle.add(room))
+    if c.room.is_some() { kept = inside(kept, half, c.state.low.at(), c.state.high.at()) }
+    if kept.x != at.x { hold(mut c.state.pos.x, kept.x, if fresh { 0.0 } else { dt }) }
+    if kept.y != at.y { hold(mut c.state.pos.y, kept.y, if fresh { 0.0 } else { dt }) }
+    c.state.view = View2 { pos: kept, zoom }
+    if fresh {
+        c.state.was = c.state.view
+        c.state.jumped = c.state.ready
+        c.state.ready = true
+    }
+}
+
+/// The zoom at which something `need` units to each side fills `pixels`.
+priv fn fit(need: f32, pixels: f32) -> f32 { std.f32.max(pixels, 1.0) * 0.5 / std.f32.max(need, 0.0001) }
+
+/// Puts a glide on `x`, moving as fast as that moved it.
+priv fn hold(mut g: Glide, x: f32, dt: f32) {
+    let last = g.at - g.speed * dt
+    g.at = x
+    g.speed = if dt > 0.0 { (x - last) / dt } else { 0.0 }
+}
+
+/// Puts a glide on `x` when that lies further in the direction of `sign`.
+priv fn hurry(mut g: Glide, x: f32, sign: f32) { if (x - g.at) * sign > 0.0 { g.at = x } }
+
+/// The lag that keeps something with this speed within half of the free way.
+priv fn shorter(lag: f32, speed: f32, free: f32) -> f32 { std.f32.min(lag, 0.5 * free / std.f32.max(speed.abs(), 0.0001)) }
+
+/// The place nearest to `at` from which a picture that reaches `half` shows nothing outside.
+priv fn inside(at: math.Vec2, half: math.Vec2, low: math.Vec2, high: math.Vec2) -> math.Vec2 {
+    math.Vec2.new(between(at.x, low.x + half.x, high.x - half.x), between(at.y, low.y + half.y, high.y - half.y))
+}
+
+/// `x` limited to a range, or the middle of the range when its ends have crossed.
+priv fn between(x: f32, lo: f32, hi: f32) -> f32 { if lo >= hi { (lo + hi) * 0.5 } else { std.f32.clamp(x, lo, hi) } }

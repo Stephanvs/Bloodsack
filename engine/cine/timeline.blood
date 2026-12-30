@@ -1,0 +1,293 @@
+/// Cutscenes as plain data: which camera is live when, numbers and places that change over time, cues
+/// that the game acts on, and moments that wait for the player.
+///
+/// All state is one number, the step. So going to a time gives the same state as playing to it.
+namespace cine
+
+/// From `at` on, the camera named `cam` is live.
+@derive(Eq, Show)
+pub struct Shot {
+    pub at: f32
+    /// The `name` of a `Cam2` or a `Cam3`.
+    pub cam: str
+    /// Seconds the picture takes to change to it. 0 cuts.
+    pub blend: f32 = 0.0
+}
+
+/// How a curve gets to a key from the one before.
+@derive(Copy, Eq, Show)
+pub enum Ease { Hold, Line, Smooth, Spline }
+
+/// The value of a curve at one time.
+@derive(Copy, Eq)
+pub struct Key {
+    pub at: f32
+    /// A number is in `x`.
+    pub value: math.Vec3
+    pub ease: Ease = Ease.Line
+}
+
+/// A number or a place that changes over time. The game reads it by its name.
+@derive(Eq)
+pub struct Curve {
+    pub name: str
+    /// Three numbers, and not one.
+    pub wide: bool = false
+    pub keys: Vec<Key> = []
+}
+
+/// The value at a time. Before the first key it is the first, and after the last key the last.
+pub fn Curve.at(c: Curve, t: f32) -> math.Vec3 {
+    let n = c.keys.len()
+    if n == 0 { return math.Vec3.ZERO }
+    let i: u64 = 0
+    while i < n && c.keys[i].at <= t { i += 1 }
+    if i == 0 { return c.keys[0].value }
+    if i == n { return c.keys[n - 1].value }
+    let (a, b) = (c.keys[i - 1], c.keys[i])
+    let u = (t - a.at) / std.f32.max(b.at - a.at, 0.000001)
+    match b.ease {
+        .Hold => a.value
+        .Line => a.value.lerp(b.value, u)
+        .Smooth => a.value.lerp(b.value, ease(u))
+        .Spline => {
+            // The slope at a key is the one between its neighbours, measured in time.
+            let from = c.slope(i - 1).scale(b.at - a.at)
+            let to = c.slope(i).scale(b.at - a.at)
+            let u2 = u * u
+            let u3 = u2 * u
+            a.value.scale(2.0 * u3 - 3.0 * u2 + 1.0).add(from.scale(u3 - 2.0 * u2 + u)).add(b.value.scale(3.0 * u2 - 2.0 * u3)).add(to.scale(u3 - u2))
+        }
+    }
+}
+
+priv fn Curve.slope(c: Curve, i: u64) -> math.Vec3 {
+    if i == 0 || i + 1 >= c.keys.len() { return math.Vec3.ZERO }
+    let (a, b) = (c.keys[i - 1], c.keys[i + 1])
+    b.value.sub(a.value).scale(1.0 / std.f32.max(b.at - a.at, 0.000001))
+}
+
+/// A cue at a time.
+pub struct CueAt<C> {
+    pub at: f32
+    pub what: C
+    /// Seconds it goes on, for `Player.active`.
+    pub lasts: f32 = 0.0
+    /// It is also handed out when the player skips the timeline. For what must happen, such as a door
+    /// that opens.
+    pub always: bool = false
+}
+
+/// A moment at which the timeline stands still until the game calls `Player.answer`.
+@derive(Eq, Show)
+pub struct Wait {
+    pub at: f32
+    pub name: str
+}
+
+/// A cutscene. Write it as text and read it with `Timeline.parse`, or build it here.
+pub struct Timeline<C> {
+    pub name: str = ""
+    /// Seconds. 0 means until the last thing in it has ended.
+    pub length: f32 = 0.0
+    /// Seconds in which the picture goes back to the game's own camera.
+    pub leave: f32 = 1.0
+    pub shots: Vec<Shot> = []
+    pub curves: Vec<Curve> = []
+    pub cues: Vec<CueAt<C>> = []
+    pub waits: Vec<Wait> = []
+}
+
+/// How long it is, in seconds.
+pub fn Timeline.seconds<C>(t: Timeline<C>) -> f32 {
+    if t.length > 0.0 { return t.length }
+    let end: f32 = 0.0
+    for s in t.shots { end = std.f32.max(end, s.at + s.blend) }
+    for c in t.curves { for k in c.keys { end = std.f32.max(end, k.at) } }
+    for c in t.cues { end = std.f32.max(end, c.at + c.lasts) }
+    for w in t.waits { end = std.f32.max(end, w.at) }
+    end
+}
+
+/// The fixed step at a time.
+priv fn step_of(seconds: f32) -> u64 { if seconds > 0.0 { std.f32.round(std.f32.min(seconds, 100000.0) * 60.0).to_u64() } else { 0 } }
+
+/// Plays a timeline. A game keeps one in its world as a resource: `pub scene: cine.Player<Cue>`.
+pub struct Player<C> {
+    pub timeline: Timeline<C>
+    priv step: u64 = 0
+    priv on: bool = false
+    priv paused: bool = false
+    /// The waits that are behind it.
+    priv passed: u64 = 0
+    /// Indices of the cues that came up since the last `drain`.
+    priv fired: Vec<u64> = []
+}
+
+/// A player that has not started. What is out of order in the timeline is put in order.
+pub fn Player.new<C>(move timeline: Timeline<C>) -> Player<C> {
+    let t = move timeline
+    t.shots.sort_by { a, b => step_of(a.at).cmp(step_of(b.at)) }
+    t.cues.sort_by { a, b => step_of(a.at).cmp(step_of(b.at)) }
+    t.waits.sort_by { a, b => step_of(a.at).cmp(step_of(b.at)) }
+    for c in mut t.curves { c.keys.sort_by { a, b => step_of(a.at).cmp(step_of(b.at)) } }
+    Player { timeline: move t }
+}
+
+/// Starts from the beginning.
+pub fn Player.play<C>(mut p: Player<C>) {
+    p.step = 0
+    p.passed = 0
+    p.on = true
+    p.paused = false
+    p.fired.clear()
+    p.fire(0)
+}
+
+/// Stands still until `resume`.
+pub fn Player.pause<C>(mut p: Player<C>) { p.paused = true }
+pub fn Player.resume<C>(mut p: Player<C>) { p.paused = false }
+
+/// Ends at once, and hands out nothing more.
+pub fn Player.stop<C>(mut p: Player<C>) {
+    p.on = false
+    p.fired.clear()
+}
+
+/// Ends at once as if it had played: the cues marked `always` that were still to come are handed out.
+pub fn Player.skip<C>(mut p: Player<C>) {
+    if !p.on { return }
+    for i in 0..p.timeline.cues.len() {
+        if p.timeline.cues[i].always && step_of(p.timeline.cues[i].at) > p.step { p.fired.push(i) }
+    }
+    p.step = p.end()
+    p.passed = p.timeline.waits.len()
+    p.on = false
+}
+
+/// Goes to a time, forwards or backwards. The state is then the one that playing to it gives. The cues
+/// in between are not handed out. `active` says which ones are going on.
+///
+/// This holds for the timeline. A camera that trails behind a moving subject, or that a wall holds
+/// close, remembers the last second, and settles to the same picture within about two seconds. To get the
+/// whole game as it was, seek in a recorded run with the package `replay`.
+pub fn Player.scrub<C>(mut p: Player<C>, seconds: f32) {
+    p.step = std.num.min(step_of(seconds), p.end())
+    p.passed = 0
+    for w in p.timeline.waits { if step_of(w.at) < p.step { p.passed += 1 } }
+    p.on = true
+    p.fired.clear()
+}
+
+/// Goes on past the wait with this name. Says whether it was waiting for it.
+pub fn Player.answer<C>(mut p: Player<C>, name: str) -> bool {
+    let hit = p.waiting() is .Some(w) && w == name
+    if hit { p.passed += 1 }
+    hit
+}
+
+/// Moves on by one fixed step. Call it once in `fixed_update`.
+pub fn Player.advance<C>(mut p: Player<C>) {
+    if !p.on || p.paused || p.waiting().is_some() { return }
+    if p.step >= p.end() {
+        p.on = false
+        return
+    }
+    p.step += 1
+    p.fire(p.step)
+}
+
+priv fn Player.fire<C>(mut p: Player<C>, step: u64) {
+    for i in 0..p.timeline.cues.len() { if step_of(p.timeline.cues[i].at) == step { p.fired.push(i) } }
+}
+
+priv fn Player.end<C>(p: Player<C>) -> u64 { step_of(p.timeline.seconds()) }
+
+/// The cues that came up since the last call, in order. The game acts on them.
+pub fn Player.drain<C: std.Clone>(mut p: Player<C>) -> Vec<C> {
+    let out: Vec<C> = []
+    for i in p.fired { out.push(p.timeline.cues[i].what.clone()) }
+    p.fired.clear()
+    out
+}
+
+/// True from `play` until the end, also while it is paused or waits.
+pub fn Player.playing<C>(p: Player<C>) -> bool { p.on }
+
+/// Seconds since the start.
+pub fn Player.time<C>(p: Player<C>) -> f32 { p.step.to_f32() / 60.0 }
+
+/// The name of the wait it stands at, if it does.
+pub fn Player.waiting<C>(p: Player<C>) -> Option<str> {
+    if !p.on || p.passed >= p.timeline.waits.len() { return .None }
+    let w = p.timeline.waits[p.passed]
+    if step_of(w.at) <= p.step { .Some(w.name.clone()) } else { .None }
+}
+
+/// The number curve with this name, now. `None` when there is none, or when it holds places.
+pub fn Player.number<C>(p: Player<C>, name: str) -> Option<f32> {
+    for c in p.timeline.curves { if c.name == name && !c.wide { return .Some(c.at(p.time()).x) } }
+    .None
+}
+
+/// The curve of places with this name, now.
+pub fn Player.vector<C>(p: Player<C>, name: str) -> Option<math.Vec3> {
+    for c in p.timeline.curves { if c.name == name && c.wide { return .Some(c.at(p.time())) } }
+    .None
+}
+
+/// A cue that is going on.
+@derive(Copy, Eq, Show)
+pub struct Going {
+    /// Its place in `player.timeline.cues`.
+    pub cue: u64
+    /// Seconds since it came up.
+    pub age: f32
+}
+
+/// The cues that are going on now, for a game that sets its state after a `scrub`.
+pub fn Player.active<C>(p: Player<C>) -> Vec<Going> {
+    let out: Vec<Going> = []
+    for i in 0..p.timeline.cues.len() {
+        let c = p.timeline.cues[i]
+        let from = step_of(c.at)
+        if p.step >= from && p.step < from + step_of(c.lasts) { out.push(Going { cue: i, age: (p.step - from).to_f32() / 60.0 }) }
+    }
+    out
+}
+
+/// The cameras in the mix now, each on top of the ones before it.
+pub fn Player.turns<C>(p: Player<C>) -> Vec<Turn> {
+    let out: Vec<Turn> = []
+    if !p.on { return out }
+    for s in p.timeline.shots {
+        let from = step_of(s.at)
+        if from > p.step { break }
+        // The first shot has nothing below it. `Script.enter` brings it in from the game's camera.
+        let weight = if out.is_empty() || s.blend <= 0.0 { 1.0 } else { ease((p.step - from).to_f32() / 60.0 / s.blend) }
+        if weight >= 1.0 { out.clear() }
+        out.push(Turn { cam: s.cam.clone(), weight })
+    }
+    out
+}
+
+/// Tells the cameras what to show. Call it each step, before `cine.step2` or `cine.step3`:
+/// `w.scene.direct(mut w.cine.script)`.
+pub fn Player.direct<C>(p: Player<C>, mut script: Script) {
+    script.turns = p.turns()
+    script.enter = if p.timeline.shots.is_empty() { 0.0 } else { p.timeline.shots[0].blend }
+    script.leave = p.timeline.leave
+}
+
+impl<C> sack.Dump for Player<C> {
+    fn dump(p: Player<C>, mut out: str) {
+        sack.dump_member(mut out, "{\"timeline\":", p.timeline.name)
+        sack.dump_member(mut out, ",\"step\":", p.step)
+        sack.dump_member(mut out, ",\"playing\":", p.on)
+        sack.dump_member(mut out, ",\"paused\":", p.paused)
+        sack.dump_member(mut out, ",\"passed\":", p.passed)
+        sack.dump_member(mut out, ",\"fired\":", p.fired)
+        out.push("}")
+    }
+    fn about(probe: Option<Player<C>>) -> str { "Plays a cutscene." }
+}

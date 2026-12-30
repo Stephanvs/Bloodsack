@@ -1,0 +1,257 @@
+/// Recording a run and playing it again.
+///
+/// ```blood
+/// let r = replay.record<Swarm>(7)        // a run with seed 7
+/// r.hold(.D)
+/// r.step(600)
+/// let file = r.clip().to_bytes()
+///
+/// let p = replay.open<Swarm>(replay.Clip.from_bytes(file, replay.schema_of(r.world))?)?
+/// p.seek(5.0)                            // p.world and p.cx are now what they were then
+/// ```
+///
+/// A platform that runs the game in a window calls `r.advance(input)` where it would call
+/// `sack.advance`. Then every bug and every good moment is already recorded.
+namespace replay
+
+/// The whole state of a run after a number of frames.
+priv struct Kept<G> {
+    /// Frames that ran before it.
+    priv frame: u64
+    priv world: G
+    priv cx: sack.Ctx
+}
+
+/// Some seconds of a run with the state at their start, in memory. It plays at once, however long the
+/// run was before it.
+pub struct Moment<G> {
+    priv start: Kept<G>
+    priv frames: Vec<Frame>
+}
+
+/// Seconds it holds.
+pub fn Moment.seconds<G>(m: Moment<G>) -> f64 {
+    let ns: f64 = 0.0
+    for f in m.frames { ns += f.elapsed_ns.to_f64() }
+    ns / 1000000000.0
+}
+
+/// A stretch of the ring: a state and the frames that follow it.
+priv struct Stretch<G> {
+    priv start: Kept<G>
+    priv frames: Vec<Frame>
+    priv ns: u64
+}
+
+/// How a run is recorded.
+@derive(Copy)
+pub struct RecorderOptions {
+    /// Seconds that `last` can always give, once the run is that old.
+    pub keep: f32 = 30.0
+    /// Seconds between two stored states. Fewer makes `last` start nearer to the time asked for, and
+    /// takes more memory.
+    pub every: f32 = 2.0
+    /// Keeps the input of the whole run, which `clip` needs. It takes a few kilobytes a minute.
+    pub whole: bool = true
+}
+
+/// A run that is recorded while it goes on. It holds the game, and is used like a `sack.Sim`.
+pub struct Recorder<G> {
+    pub world: G
+    pub cx: sack.Ctx
+    /// The picture from the last frame that `step` or `frame` ran.
+    pub scene: sack.Scene
+    pub how: RecorderOptions
+    priv schema: u64
+    priv seed: u64
+    priv saves: Vec<sack.SaveEntry>
+    priv log: Packer
+    priv ring: Vec<Stretch<G>>
+    /// Frames so far.
+    priv ran: u64
+    priv queued: Vec<sack.InputEvent>
+}
+
+/// Builds the game `G` from a seed and saves, and records it from its first frame.
+pub fn record<G: sack.Game + sack.World + Storable>(seed: u64, saves: Vec<sack.SaveEntry> = [], how: RecorderOptions = RecorderOptions {}) -> Recorder<G> {
+    let sim: sack.Sim<G> = sack.headless(sack.Headless { seed, saves: saves.clone() })
+    let schema = schema_of(sim.world)
+    Recorder {
+        world: move sim.world, cx: move sim.cx, scene: move sim.scene, how, schema, seed, saves: saves.clone()
+        log: Packer {}, ring: [], ran: 0, queued: []
+    }
+}
+
+/// Runs one frame of the game, as `sack.advance` does, and records it.
+pub fn Recorder.advance<G: sack.Game + sack.World + std.Clone + Storable>(mut r: Recorder<G>, input: sack.FrameIn) -> sack.FrameOut {
+    if r.due() {
+        let start = Kept { frame: r.ran, world: r.world.clone(), cx: r.cx.clone() }
+        r.keep(move start)
+    }
+    let f = Frame { elapsed_ns: input.elapsed_ns, events: input.events.clone(), view: input.view, closed: input.closed, exact: input.exact }
+    if r.how.whole { r.log.push(f) }
+    if r.ring.len() > 0 {
+        let last = r.ring.len() - 1
+        r.ring[last].ns += f.elapsed_ns
+        r.ring[last].frames.push(move f)
+    }
+    r.ran += 1
+    sack.advance(mut r.world, mut r.cx, input)
+}
+
+/// Input arrives at the start of the next frame that `step` or `frame` runs.
+pub fn Recorder.send<G>(mut r: Recorder<G>, e: sack.InputEvent) { r.queued.push(e) }
+pub fn Recorder.hold<G>(mut r: Recorder<G>, b: sack.Button) { r.send(.Down(b)) }
+pub fn Recorder.release<G>(mut r: Recorder<G>, b: sack.Button) { r.send(.Up(b)) }
+
+pub fn Recorder.tap<G>(mut r: Recorder<G>, b: sack.Button) {
+    r.hold(b)
+    r.release(b)
+}
+
+/// Runs `n` frames of one fixed step each.
+pub fn Recorder.step<G: sack.Game + sack.World + std.Clone + Storable>(mut r: Recorder<G>, n: u64) { for _ in 0..n { r.run(sack.TICK_NS, true) } }
+
+/// Runs one frame of any length, as a display would.
+pub fn Recorder.frame<G: sack.Game + sack.World + std.Clone + Storable>(mut r: Recorder<G>, elapsed_ns: u64) { r.run(elapsed_ns, false) }
+
+priv fn Recorder.run<G: sack.Game + sack.World + std.Clone + Storable>(mut r: Recorder<G>, elapsed_ns: u64, exact: bool) {
+    let events = std.mem.replace(mut r.queued, [])
+    let out = r.advance(sack.FrameIn { elapsed_ns, events: move events, exact })
+    r.scene = out.scene
+}
+
+/// The state dump, to compare with `Playback.dump`.
+pub fn Recorder.dump<G: sack.World>(r: Recorder<G>) -> str { sack.dump(r.world, r.cx) }
+
+/// Whether it is time to store a state.
+priv fn Recorder.due<G>(r: Recorder<G>) -> bool {
+    if r.how.keep <= 0.0 { return false }
+    let every = (std.f32.clamp(r.how.every, 0.1, 60.0).to_f64() * 1000000000.0).to_u64()
+    r.ring.is_empty() || r.ring[r.ring.len() - 1].ns >= every
+}
+
+/// Stores a state, and forgets what is older than `keep`.
+priv fn Recorder.keep<G: Storable>(mut r: Recorder<G>, move start: Kept<G>) {
+    r.ring.push(Stretch { start: move start, frames: [], ns: 0 })
+    let want = (std.f32.min(r.how.keep, 3600.0).to_f64() * 1000000000.0).to_u64()
+    let after: u64 = 0
+    for s in r.ring { after += s.ns }
+    while r.ring.len() > 1 && after - r.ring[0].ns >= want {
+        after -= r.ring[0].ns
+        let _ = try r.ring.remove(0)
+    }
+}
+
+/// Frames recorded so far.
+pub fn Recorder.len<G>(r: Recorder<G>) -> u64 { r.ran }
+
+/// Bytes that the input of the whole run takes so far.
+pub fn Recorder.bytes<G>(r: Recorder<G>) -> u64 { r.log.bytes() }
+
+/// How many states are stored. It stays below `keep / every + 2`.
+pub fn Recorder.states<G>(r: Recorder<G>) -> u64 { r.ring.len() }
+
+/// The run so far, ready for a file: `r.clip().to_bytes()`. Cut it with `Clip.cut`. It has no frames
+/// when `whole` is off, because a file can only start at the beginning of a run.
+pub fn Recorder.clip<G>(r: Recorder<G>) -> Clip {
+    let n = r.log.len()
+    let bytes = seal(r.schema, r.seed, r.saves, 0, n, mut r.log.clone())
+    (try Clip.from_bytes(bytes, r.schema)).ok() ?? Clip { schema: r.schema, seed: r.seed, saves: r.saves.clone(), frames: [] }
+}
+
+/// The last `seconds` of the run, up to now. It starts at the last stored state before that, so it may
+/// hold up to `every` more. `None` before the first frame.
+pub fn Recorder.last<G: std.Clone + Storable>(r: Recorder<G>, seconds: f32) -> Option<Moment<G>> {
+    if r.ring.is_empty() { return .None }
+    let want = std.num.max(seconds.to_f64(), 0.0) * 1000000000.0
+    let i = r.ring.len() - 1
+    let have = r.ring[i].ns.to_f64()
+    while i > 0 && have < want {
+        i -= 1
+        have += r.ring[i].ns.to_f64()
+    }
+    let frames: Vec<Frame> = []
+    for k in i..r.ring.len() { frames.append_cloned(r.ring[k].frames) }
+    .Some(Moment { start: r.ring[i].start.clone(), frames: move frames })
+}
+
+/// Plays a recorded run. Read `world` and `cx` directly.
+pub struct Playback<G> {
+    pub world: G
+    pub cx: sack.Ctx
+    priv frames: Vec<Frame>
+    /// The next frame to run.
+    priv at: u64
+    priv from: u64
+    priv to: u64
+    /// States on the way, so that going back is quick. The first is the start.
+    priv kept: Vec<Kept<G>>
+}
+
+/// Frames between two states that a playback stores.
+const APART: u64 = 120
+
+/// Builds the game anew from the clip's seed and saves, and goes to the first frame that it shows. It
+/// fails when the clip was recorded with another shape of the world.
+pub fn open<G: sack.Game + sack.World + std.Clone + Storable>(clip: Clip) -> Playback<G> fails { Error } {
+    let sim: sack.Sim<G> = sack.headless(sack.Headless { seed: clip.seed, saves: clip.saves.clone() })
+    let now = schema_of(sim.world)
+    if now != clip.schema { fail Error.OtherGame { recorded: clip.schema, now } }
+    let to = std.num.min(clip.to, clip.frames.len())
+    let p = Playback { kept: [Kept { frame: 0, world: sim.world.clone(), cx: sim.cx.clone() }], world: move sim.world, cx: move sim.cx, frames: clip.frames.clone(), at: 0, from: std.num.min(clip.from, to), to }
+    p.seek_frame(p.from)
+    p
+}
+
+/// Plays a moment from memory, from its first frame.
+pub fn Moment.play<G: std.Clone + Storable>(m: Moment<G>) -> Playback<G> {
+    let start = Kept { frame: 0, world: m.start.world.clone(), cx: m.start.cx.clone() }
+    Playback { world: start.world.clone(), cx: start.cx.clone(), frames: m.frames.clone(), at: 0, from: 0, to: m.frames.len(), kept: [move start] }
+}
+
+/// Runs the next frame, and gives its picture and its sounds. `None` at the end.
+pub fn Playback.next<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>) -> Option<sack.FrameOut> {
+    if p.at >= p.to { return .None }
+    let f = p.frames[p.at]
+    let input = sack.FrameIn { elapsed_ns: f.elapsed_ns, events: f.events.clone(), view: f.view, closed: f.closed, exact: f.exact }
+    let out = sack.advance(mut p.world, mut p.cx, input)
+    p.at += 1
+    if p.at % APART == 0 && p.kept[p.kept.len() - 1].frame < p.at { p.kept.push(Kept { frame: p.at, world: p.world.clone(), cx: p.cx.clone() }) }
+    .Some(move out)
+}
+
+/// Goes to the state after `frame` frames of the run, forwards or backwards.
+pub fn Playback.seek_frame<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, frame: u64) {
+    let want = std.num.min(frame, p.to)
+    let best: u64 = 0
+    for i in 0..p.kept.len() { if p.kept[i].frame <= want { best = i } }
+    if want < p.at || p.kept[best].frame > p.at {
+        p.world = p.kept[best].world.clone()
+        p.cx = p.kept[best].cx.clone()
+        p.at = p.kept[best].frame
+    }
+    while p.at < want { let _ = p.next() }
+}
+
+/// Goes to `seconds` after the first frame that it shows.
+pub fn Playback.seek<G: sack.Game + sack.World + std.Clone + Storable>(mut p: Playback<G>, seconds: f64) {
+    let left = seconds * 1000000000.0
+    let i = p.from
+    while i < p.to && left > 0.0 {
+        left -= p.frames[i].elapsed_ns.to_f64()
+        i += 1
+    }
+    p.seek_frame(i)
+}
+
+/// Frames that have run, counted from the start of the run.
+pub fn Playback.frame<G>(p: Playback<G>) -> u64 { p.at }
+
+/// How many frames it shows.
+pub fn Playback.len<G>(p: Playback<G>) -> u64 { p.to - p.from }
+
+pub fn Playback.ended<G>(p: Playback<G>) -> bool { p.at >= p.to }
+
+/// The state dump, to compare with the one of the run that was recorded.
+pub fn Playback.dump<G: sack.World>(p: Playback<G>) -> str { sack.dump(p.world, p.cx) }
