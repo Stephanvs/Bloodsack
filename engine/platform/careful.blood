@@ -1,0 +1,294 @@
+/// Keeping calls away from a graphics card that is lost.
+///
+/// Windows starts the graphics driver again when a shader runs for about two seconds, when the driver is updated, or
+/// when a laptop changes cards. Every program then loses what it had on the card. SDL 3.4.22 has no word for that. Its
+/// calls fail one by one, some of them return while they still hold a lock, and `SDL_PushGPU*UniformData` uses a buffer
+/// that the driver refused to make, which ends the program.
+///
+/// `Careful` lies over SDL's driver and does three things:
+///
+/// - **It notices.** Before each list of work, before uniform data and after each failed call it asks whether the card
+///   still answers: it maps 16 bytes of memory. That takes 0.16 microseconds, and Direct3D 12 refuses it from the very
+///   moment on that the device is lost. Two other questions were measured. Making a buffer of 16 bytes takes 300
+///   microseconds or more. A fence that was done long ago takes 0.007, and shows a loss one to three milliseconds late.
+///   `SDL_GetError` has the rest.
+/// - **It keeps quiet.** From then on nothing is recorded, made, sent or waited for. What only gives back goes on: a
+///   lost device must be closed completely, because Direct3D 12 opens no second one for the same card while something
+///   of the first is left. So it also remembers what nobody else would give back: open lists, downloads and staging
+///   memory.
+/// - **It numbers.** SDL's number of a device is its address, and the next device may get the same one. `Gpu.id` is
+///   never the same twice.
+///
+/// A gap is left. The card can be lost between the question and the uniform data that follows it, less than a millionth
+/// of a second later. Only SDL can close that. SDL's Vulkan backend keeps its memory mapped, so there the loss shows at
+/// the first call that fails, and uniform data before that is as risky as without this layer.
+namespace platform
+
+/// A card that was opened: its number, and what `answers` asks.
+@derive(Copy)
+pub struct OpenCard {
+    pub device: u64
+    pub proof: u64
+}
+
+/// Opens graphics cards and gives them windows. `SdlDriver` does it, and `Careful` lies over it. A test can put cards
+/// in memory in its place.
+pub service Cards {
+    fn open(how: GpuOptions) -> OpenCard fails { Error };
+    /// False once the card is lost. It is asked some hundred times in a frame.
+    fn answers(device: u64, proof: u64) -> bool;
+    /// `window` is the backend's number of a window.
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { Error };
+    /// Takes the window back, from a lost card too, because a window shows the pictures of one card at a time.
+    fn detach(device: u64, window: u64);
+    /// Gives back what `Gpu` knows nothing of, before the device closes: the proof, lists that were never submitted, and
+    /// downloads that nobody took. It must not use the card.
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]);
+}
+
+/// The low bits of a number are SDL's own, an address. The bits above say which device it belongs to, counted from 1.
+/// The highest one is left to backends that make their own numbers.
+const ADDRESS: u64 = 0xFFFF_FFFF_FFFF
+const MOST_CARDS: u64 = 0x7FFF
+
+priv struct Known {
+    number: u64
+    /// SDL's number.
+    below: u64
+    proof: u64
+    caps: gpu.Caps
+    lost: bool = false
+    lists: Vec<u64> = []
+    reads: Vec<gpu.Reading> = []
+    stagings: Vec<u64> = []
+}
+
+priv struct Book {
+    next: u64 = 1
+    cards: Vec<Known> = []
+}
+
+priv linear struct Watch {
+    /// Cards that were lost since the start. While it is 0 nothing has to be looked up, which keeps every draw cheap.
+    losses: std.sync.Shared<std.sync.Atomic<u64>>
+    pages: std.sync.Shared<std.sync.Mutex<Book>>
+}
+
+priv fn open_book() -> Watch { Watch { losses: std.sync.Shared.new_atomic<u64>(0), pages: std.sync.Shared.new_mutex(Book {}) } }
+priv fn close_book(move book: Watch) {
+    let Watch { losses, pages } = move book
+    std.sync.Shared.release_atomic(move losses)
+    std.sync.Shared.release_mutex(move pages)
+}
+
+/// The place of the card that a number belongs to. `.None` for one that was closed.
+priv fn Book.place(b: Book, id: u64) -> Option<u64> {
+    for i in 0..b.cards.len() { if b.cards[i].number == id >> 48 { return .Some(i) } }
+    .None
+}
+
+/// Whether calls with this number must not go on: its card is lost, or was closed.
+priv fn mute(book: Watch, id: u64) -> bool {
+    if book.losses.with({ n => n.load(std.sync.Ordering.Acquire) }) == 0 { return false }
+    std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(id) is .Some(i) { b.cards[i].lost } else { true } }
+}
+
+/// Asks the card. False when it is lost, and then it is written down.
+priv fn ask(book: Watch, id: u64) -> bool needs { gpu.Driver, Cards } {
+    let k: Option<(u64, u64, bool)> = std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(id) is .Some(i) { .Some((b.cards[i].below, b.cards[i].proof, b.cards[i].lost)) } else { .None } }
+    let .Some((below, proof, lost)) = k else { return false }
+    if lost { return false }
+    if Cards.answers(below, proof) && !gpu.Driver.lost(below) { return true }
+    write_off(book, id)
+    false
+}
+
+priv fn write_off(book: Watch, id: u64) {
+    std.sync.Shared.with_mutex(book.pages) { mut b =>
+        if b.place(id) is .Some(i) { b.cards[i].lost = true }
+    }
+    let _ = book.losses.with({ n => n.fetch_add(1, std.sync.Ordering.Release) })
+}
+
+/// SDL's number of a card that is not known to be lost.
+priv fn below(book: Watch, id: u64, what: str) -> u64 fails { gpu.Error } {
+    if mute(book, id) { fail gpu.Error { what: what.clone(), why: gpu.LOST } }
+    id & ADDRESS
+}
+
+/// What a failed call means. SDL's own words stay in brackets when the card is lost.
+priv fn heard(book: Watch, id: u64, e: gpu.Error) -> gpu.Error needs { gpu.Driver, Cards } {
+    if says_lost(e.why) { write_off(book, id) }
+    if ask(book, id) { e.clone() } else { gpu.Error { what: e.what.clone(), why: "${gpu.LOST} (${e.why})" } }
+}
+
+/// `DXGI_ERROR_DEVICE_REMOVED`, `_HUNG`, `_RESET` and `_DRIVER_INTERNAL_ERROR`, or `VK_ERROR_DEVICE_LOST`.
+priv fn says_lost(why: str) -> bool {
+    for x in ["0x887A0005", "0x887A0006", "0x887A0007", "0x887A0020", "DEVICE_LOST"] { if why.contains(x) { return true } }
+    false
+}
+
+/// The number of something that belongs to the same card as `id`. 0 stays 0, which means none.
+priv fn beside(id: u64, raw: u64) -> u64 { if raw == 0 { 0 } else { id & ~ADDRESS | raw } }
+
+/// Lies over a driver and the `Cards` that open it, as the comment above tells. `platform.Plain` holds it.
+pub layer Careful: gpu.Driver, Cards needs { gpu.Driver, Cards } {
+    let book: Watch = open_book();
+    defer close_book(move book);
+
+    fn open(how: GpuOptions) -> OpenCard fails { Error } {
+        let number = std.sync.Shared.with_mutex(book.pages) { mut b =>
+            b.next += 1
+            b.next - 1
+        }
+        if number > MOST_CARDS { fail Error { what: "open the GPU", why: "this program has opened $MOST_CARDS of them already, and their numbers have run out. Keep one open instead of opening one each time" } }
+        let o = Cards.open(how)?
+        let caps = gpu.Driver.caps(o.device)
+        std.sync.Shared.with_mutex(book.pages) { mut b => b.cards.push(Known { number, below: o.device, proof: o.proof, caps }) }
+        OpenCard { device: number << 48 | o.device, proof: o.proof }
+    }
+    fn answers(device: u64, _proof: u64) -> bool { ask(book, device) }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { Error } {
+        if mute(book, device) { fail Error { what: "draw in the window", why: gpu.LOST } }
+        Cards.attach(device & ADDRESS, window, vsync) catch {
+            e => if ask(book, device) && !says_lost(e.why) { fail e } else {
+                write_off(book, device)
+                fail Error { what: e.what, why: "${gpu.LOST} (${e.why})" }
+            }
+        }
+    }
+    fn detach(device: u64, window: u64) { Cards.detach(device & ADDRESS, window) }
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) { Cards.let_go(device & ADDRESS, proof, lists, reads) }
+
+    fn caps(device: u64) -> gpu.Caps {
+        let kept: Option<gpu.Caps> = std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(device) is .Some(i) { .Some(b.cards[i].caps.clone()) } else { .None } }
+        kept ?? gpu.Caps { driver: "closed", card: "unknown" }
+    }
+    fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool { !mute(book, device) && gpu.Driver.supports(device & ADDRESS, format, uses) }
+    fn now_ns() -> u64 { gpu.Driver.now_ns() }
+    fn wait(device: u64) { if !mute(book, device) { gpu.Driver.wait(device & ADDRESS) } }
+    fn lost(device: u64) -> bool { !ask(book, device) }
+    fn close(device: u64) {
+        let gone: Option<Known> = std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(device) is .Some(i) { (try b.cards.remove(i)).ok() } else { .None } }
+        let .Some(k) = gone else { return }
+        for x in k.stagings { gpu.Driver.drop(k.below, .Staging, x) }
+        Cards.let_go(k.below, k.proof, k.lists, k.reads)
+        gpu.Driver.close(k.below)
+    }
+
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "make a buffer of $bytes bytes")?
+        gpu.Driver.make_buffer(d, bytes, uses) catch { e => fail heard(book, device, e) }
+    }
+    fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "make a ${spec.width} by ${spec.height} ${spec.format} texture")?
+        gpu.Driver.make_texture(d, spec) catch { e => fail heard(book, device, e) }
+    }
+    fn make_sampler(device: u64, spec: gpu.SamplerSpec) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "make a sampler")?
+        gpu.Driver.make_sampler(d, spec) catch { e => fail heard(book, device, e) }
+    }
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "build the pipeline of ${spec.vertex.name} and ${spec.fragment.name}")?
+        gpu.Driver.make_pipeline(d, spec) catch { e => fail heard(book, device, e) }
+    }
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "build the compute pipeline of ${shader.name}")?
+        gpu.Driver.make_compute(d, shader) catch { e => fail heard(book, device, e) }
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "make $bytes bytes of staging memory")?
+        let x = gpu.Driver.make_staging(d, bytes) catch { e => fail heard(book, device, e) }
+        std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(device) is .Some(i) { b.cards[i].stagings.push(x) } }
+        x
+    }
+    fn label(device: u64, kind: gpu.Kind, id: u64, name: str) { if !mute(book, device) { gpu.Driver.label(device & ADDRESS, kind, id, name) } }
+    /// A lost card takes things back too. Else it could never be opened again.
+    fn drop(device: u64, kind: gpu.Kind, id: u64) {
+        let open = std.sync.Shared.with_mutex(book.pages) { mut b =>
+            let at = b.place(device)
+            if at is .Some(i) && kind == .Staging { b.cards[i].stagings.retain { x => x != id } }
+            at is .Some(_)
+        }
+        if open { gpu.Driver.drop(device & ADDRESS, kind, id) }
+    }
+
+    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } {
+        let d = below(book, device, "map staging memory")?
+        gpu.Driver.map(d, staging) catch { e => fail heard(book, device, e) }
+    }
+    fn put_bytes(at: u64, data: [u8]) { gpu.Driver.put_bytes(at, data) }
+    fn put_f32(at: u64, data: [f32]) { gpu.Driver.put_f32(at, data) }
+    fn put_u32(at: u64, data: [u32]) { gpu.Driver.put_u32(at, data) }
+    fn unmap(device: u64, staging: u64) { if !mute(book, device) { gpu.Driver.unmap(device & ADDRESS, staging) } }
+
+    fn read_buffer(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        let d = below(book, device, "read back $bytes bytes")?
+        gpu.Driver.read_buffer(d, b, offset, bytes) catch { e => fail heard(book, device, e) }
+    }
+    fn read_texture(device: u64, t: gpu.Texture, mip: u32, layer: u32) -> Vec<u8> fails { gpu.Error } {
+        let d = below(book, device, "read back a texture")?
+        gpu.Driver.read_texture(d, t, mip, layer) catch { e => fail heard(book, device, e) }
+    }
+    fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        let d = below(book, device, "read back $bytes bytes")?
+        let r = gpu.Driver.start_read(d, b, offset, bytes) catch { e => fail heard(book, device, e) }
+        std.sync.Shared.with_mutex(book.pages) { mut s => if s.place(device) is .Some(i) { s.cards[i].reads.push(r) } }
+        r
+    }
+    /// A lost card counts as ready, so whoever waits comes to `finish_read` and learns of it.
+    fn is_read(device: u64, r: gpu.Reading) -> bool { mute(book, device) || gpu.Driver.is_read(device & ADDRESS, r) || !ask(book, device) }
+    fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        // On a lost card it stays in the book, and `close` lets it go.
+        let d = below(book, device, "read back $bytes bytes")?
+        std.sync.Shared.with_mutex(book.pages) { mut s => if s.place(device) is .Some(i) { s.cards[i].reads.retain { x => x.memory != r.memory } } }
+        gpu.Driver.finish_read(d, r, bytes) catch { e => fail heard(book, device, e) }
+    }
+
+    fn begin(device: u64) -> u64 fails { gpu.Error } {
+        let what = "start a command list"
+        if !ask(book, device) { fail gpu.Error { what, why: gpu.LOST } }
+        let c = gpu.Driver.begin(device & ADDRESS) catch { e => fail heard(book, device, e) }
+        std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(device) is .Some(i) { b.cards[i].lists.push(c) } }
+        beside(device, c)
+    }
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } {
+        // On a lost card it stays in the book, and `close` lets it go.
+        if !ask(book, device) { fail gpu.Error { what: "submit work", why: gpu.LOST } }
+        std.sync.Shared.with_mutex(book.pages) { mut b => if b.place(device) is .Some(i) { b.cards[i].lists.retain { x => x != c & ADDRESS } } }
+        gpu.Driver.submit(device & ADDRESS, c & ADDRESS, wait) catch { e => fail heard(book, device, e) }
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
+        let list = below(book, c, "get the window's next picture")?
+        gpu.Driver.lend_picture(list, surface) catch { e => fail heard(book, c, e) }
+    }
+    fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) { if !mute(book, c) { gpu.Driver.copy_in(c & ADDRESS, staging, buffers, textures) } }
+    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) { if !mute(book, c) { gpu.Driver.copy_buffer(c & ADDRESS, from_, from_at, to, to_at, bytes) } }
+    fn make_mips(c: u64, t: gpu.Texture) { if !mute(book, c) { gpu.Driver.make_mips(c & ADDRESS, t) } }
+    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) { if !mute(book, c) { gpu.Driver.blit(c & ADDRESS, from_, to) } }
+    /// The card is asked each time, because this is the call in which SDL crashes on a lost one.
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) { if ask(book, c) { gpu.Driver.uniform_f32(c & ADDRESS, stage, slot, data) } }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) { if ask(book, c) { gpu.Driver.uniform_u32(c & ADDRESS, stage, slot, data) } }
+    fn group(c: u64, name: str) { if !mute(book, c) { gpu.Driver.group(c & ADDRESS, name) } }
+    fn end_group(c: u64) { if !mute(book, c) { gpu.Driver.end_group(c & ADDRESS) } }
+
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 { if mute(book, c) { 0 } else { beside(c, gpu.Driver.begin_render(c & ADDRESS, colors, depth)) } }
+    fn bind(p: u64, x: gpu.Pipeline) { if !mute(book, p) { gpu.Driver.bind(p & ADDRESS, x) } }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { if !mute(book, p) { gpu.Driver.viewport(p & ADDRESS, x, y, w, h) } }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { if !mute(book, p) { gpu.Driver.scissor(p & ADDRESS, x, y, w, h) } }
+    fn bind_vertices(p: u64, xs: [gpu.Buffer]) { if !mute(book, p) { gpu.Driver.bind_vertices(p & ADDRESS, xs) } }
+    fn bind_indices(p: u64, b: gpu.Buffer, wide: bool) { if !mute(book, p) { gpu.Driver.bind_indices(p & ADDRESS, b, wide) } }
+    fn bind_textures(p: u64, stage: gpu.Stage, xs: [gpu.Sampled]) { if !mute(book, p) { gpu.Driver.bind_textures(p & ADDRESS, stage, xs) } }
+    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) { if !mute(book, p) { gpu.Driver.bind_storage_textures(p & ADDRESS, stage, xs) } }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) { if !mute(book, p) { gpu.Driver.bind_buffers(p & ADDRESS, stage, xs) } }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) { if !mute(book, p) { gpu.Driver.draw(p & ADDRESS, vertices, how) } }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) { if !mute(book, p) { gpu.Driver.draw_indexed(p & ADDRESS, indices, how) } }
+    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) { if !mute(book, p) { gpu.Driver.draw_indirect(p & ADDRESS, args, indexed, count, offset) } }
+    fn end_render(p: u64) { if !mute(book, p) { gpu.Driver.end_render(p & ADDRESS) } }
+
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 { if mute(book, c) { 0 } else { beside(c, gpu.Driver.begin_compute(c & ADDRESS, textures, buffers)) } }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) { if !mute(book, p) { gpu.Driver.bind_compute(p & ADDRESS, x) } }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { if !mute(book, p) { gpu.Driver.dispatch(p & ADDRESS, x, y, z) } }
+    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) { if !mute(book, p) { gpu.Driver.dispatch_indirect(p & ADDRESS, args, offset) } }
+    fn end_compute(p: u64) { if !mute(book, p) { gpu.Driver.end_compute(p & ADDRESS) } }
+}

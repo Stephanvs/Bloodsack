@@ -86,6 +86,18 @@ c.submit()?
 - With `debug: true`, `Platform.complaints` lists what SDL and the validation layer found. A test asserts that it is empty.
 - `provide { platform.Native, gpu.Checked }` checks every call and says what to do about a mistake. `gpu.Sim` does the same without a GPU.
 
+## When the graphics card is lost
+
+Windows starts the graphics driver again when a shader runs for about two seconds, or when the driver is updated. Every program then loses what it had on the card. A game that starts with `platform.play` goes on: the picture stands still for one to three seconds, the models and images load again, and a line in the log says so. The game's world is in the computer's memory and loses nothing.
+
+- A hidden run, or one with `--debug`, ends with a message instead. A test must not take what is left for a good result.
+- A sixth loss within a minute ends the game, because then the game itself is the likely cause.
+- `Gpu.lost` tells a tool that draws without `play`. Close the GPU and open it again, in that order: Direct3D 12 opens no second device while anything of the lost one is left.
+- A pass that keeps something on the card between frames compares `g.id()` with the number it saw last. No two GPUs of a program have the same one.
+- `provide { platform.Native, gpu.Losing([gpu.Loss { submits: 300 }]), platform.Desktop(options) }` pretends a loss after 300 lists of work. The real card notices nothing. In a hidden run, set `after_loss: platform.AfterLoss { go_on: true }` in the options.
+
+SDL 3.4.22 crashes when uniform data goes to a lost device. The layer `Careful` asks the card before each such call and keeps the call away. `careful.blood` says what is left of the gap. One more is SDL's own: a device that is lost while `SDL_CreateGPUDevice` still runs ends the program, because SDL then reads memory that it has just freed.
+
 ## Shaders
 
 `tools/shaders` compiles Slang and writes a function per entry point into `shaders.blood`. That function carries the code for both backends and the resource counts, so nobody counts bindings.
@@ -102,4 +114,5 @@ The header of 3.4.22 has no function for these: a draw count read from a buffer,
 ## Checks
 
 - `blood test engine/platform` draws offscreen on Direct3D 12, with its validation layer, and on Vulkan. The layer needs the optional Windows feature "Graphics Tools".
+- `recover_tests.blood` loses the card at many moments of a game, on a card in memory. `LOSE_AT_EVERY_CALL=0..160 blood test engine/platform -k "every single call"` tries each call of the first frame.
 - `layout_tests.blood` compares struct sizes with the ones clang gives for SDL's header.

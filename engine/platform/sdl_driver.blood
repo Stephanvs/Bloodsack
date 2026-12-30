@@ -6,43 +6,68 @@ const SPIRV: u32 = 2
 const DXIL: u32 = 8
 
 /// Opens the GPU. Without a `backend`, SDL picks one that takes the shaders this package ships.
-pub fn open_gpu(_p: Platform, how: GpuOptions = GpuOptions {}) -> gpu.Gpu needs { Sdl, SdlGpu } fails { Error } {
-    let name: Option<std.ffi.CStr> = match how.backend {
-        .Any => .None
-        .Direct3d12 => .Some(c"direct3d12")
-        .Vulkan => .Some(c"vulkan")
-    }
-    let .Some(raw) = SdlGpu.create_device(SPIRV | DXIL, how.debug, name) else { fail refused("open the GPU") }
-    gpu.Gpu.adopt(raw.raw)
-}
+pub fn open_gpu(_p: Platform, how: GpuOptions = GpuOptions {}) -> gpu.Gpu needs { Cards } fails { Error } { gpu.Gpu.adopt(Cards.open(how)?.device) }
 
 /// Gives the GPU a window to draw in. The picture takes linear light where the system allows it, like
 /// every `Srgb` texture. With `vsync` a frame waits for the display.
-pub fn attach(g: gpu.Gpu, w: Window, vsync: bool = true) -> gpu.Surface needs { Sdl, SdlGpu } fails { Error } {
-    let d = RawDevice { raw: g.id() }
-    if !SdlGpu.claim_window(d, w.raw) { fail refused("draw in the window") }
-    // SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR, or plain SDR, which every system has.
-    let composition: u32 = if SdlGpu.supports_composition(d, w.raw, 1) { 1 } else { 0 }
-    // SDL_GPU_PRESENTMODE_IMMEDIATE, or MAILBOX where immediate is missing, or VSYNC.
-    let mode: u32 = if vsync { 0 } else if SdlGpu.supports_present(d, w.raw, 1) { 1 } else if SdlGpu.supports_present(d, w.raw, 2) { 2 } else { 0 }
-    if !SdlGpu.set_swapchain(d, w.raw, composition, mode) { fail refused("set up the window's picture") }
-    gpu.Surface.adopt(w.raw.raw, match SdlGpu.swapchain_format(d, w.raw) {
-        4 => .Rgba8
-        52 => .Rgba8Srgb
-        53 => .Bgra8Srgb
-        _ => .Bgra8
-    })
-}
+pub fn attach(g: gpu.Gpu, w: Window, vsync: bool = true) -> gpu.Surface needs { Cards } fails { Error } { Cards.attach(g.id(), w.raw.raw, vsync)? }
 
 /// Takes the window back. Do it before the window closes.
-pub fn detach(g: gpu.Gpu, w: Window) needs { SdlGpu } {
-    let d = RawDevice { raw: g.id() }
-    let _ = SdlGpu.wait_idle(d)
-    SdlGpu.release_window(d, w.raw)
-}
+pub fn detach(g: gpu.Gpu, w: Window) needs { Cards } { Cards.detach(g.id(), w.raw.raw) }
 
-/// `gpu.Driver` through SDL. `platform.Native` holds it.
-pub layer SdlDriver: gpu.Driver needs { Sdl, SdlGpu } {
+/// `gpu.Driver` through SDL. `platform.Native` holds it, with `Careful` over it.
+pub layer SdlDriver: gpu.Driver, Cards needs { Sdl, SdlGpu } {
+    fn open(how: GpuOptions) -> OpenCard fails { Error } {
+        let name: Option<std.ffi.CStr> = match how.backend {
+            .Any => .None
+            .Direct3d12 => .Some(c"direct3d12")
+            .Vulkan => .Some(c"vulkan")
+        }
+        // The words of an earlier loss must not be taken for a new one.
+        let _ = Sdl.clear_error()
+        let .Some(d) = SdlGpu.create_device(SPIRV | DXIL, how.debug, name) else { fail refused("open the GPU") }
+        // Memory that the card writes and the processor reads: `answers` asks it.
+        let proof = SdlGpu.create_transfer(d, RawBufferSpec { usage: 1, size: 16, props: 0 })
+        if proof is .Some(x) && says_yes(d, x) { return OpenCard { device: d.raw, proof: x.raw } }
+        // It opened and gives no memory. So it was lost right then.
+        let why = Sdl.error().to_str() ?? "(not UTF-8)"
+        if proof is .Some(x) { SdlGpu.release_transfer(d, x) }
+        SdlGpu.destroy_device(d)
+        fail Error { what: "open the GPU", why: "${gpu.LOST} ($why)" }
+    }
+    fn answers(device: u64, proof: u64) -> bool { says_yes(RawDevice { raw: device }, RawTransfer { raw: proof }) }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { Error } {
+        let d = RawDevice { raw: device }
+        let w = RawWindow { raw: window }
+        if !SdlGpu.claim_window(d, w) { fail refused("draw in the window") }
+        // SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR, or plain SDR, which every system has.
+        let composition: u32 = if SdlGpu.supports_composition(d, w, 1) { 1 } else { 0 }
+        // SDL_GPU_PRESENTMODE_IMMEDIATE, or MAILBOX where immediate is missing, or VSYNC.
+        let mode: u32 = if vsync { 0 } else if SdlGpu.supports_present(d, w, 1) { 1 } else if SdlGpu.supports_present(d, w, 2) { 2 } else { 0 }
+        if !SdlGpu.set_swapchain(d, w, composition, mode) { fail refused("set up the window's picture") }
+        gpu.Surface.adopt(window, match SdlGpu.swapchain_format(d, w) {
+            4 => .Rgba8
+            52 => .Rgba8Srgb
+            53 => .Bgra8Srgb
+            _ => .Bgra8
+        })
+    }
+    /// SDL waits for its fences first. A loss completes them all, so that ends at once.
+    fn detach(device: u64, window: u64) { SdlGpu.release_window(RawDevice { raw: device }, RawWindow { raw: window }) }
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) {
+        let d = RawDevice { raw: device }
+        // A lost card does nothing with them, and SDL gives back all they hold. `SDL_CancelGPUCommandBuffer` forgets the
+        // window's picture, on a healthy card too, and then Direct3D 12 never opens the card again.
+        for c in lists { let _ = SdlGpu.submit(RawCommands { raw: c }) }
+        for r in reads {
+            SdlGpu.release_fence(d, RawFence { raw: r.fence })
+            SdlGpu.release_transfer(d, RawTransfer { raw: r.memory })
+        }
+        SdlGpu.release_transfer(d, RawTransfer { raw: proof })
+    }
+
+    /// `Careful` finds out and remembers.
+    fn lost(_device: u64) -> bool { false }
     fn caps(device: u64) -> gpu.Caps {
         let d = RawDevice { raw: device }
         let name = if SdlGpu.device_driver(d) is .Some(n) { n.to_str() ?? "unknown" } else { "unknown" }
@@ -327,6 +352,14 @@ pub layer SdlDriver: gpu.Driver needs { Sdl, SdlGpu } {
     fn dispatch(p: u64, x: u32, y: u32, z: u32) { SdlGpu.dispatch(computing(p), x, y, z) }
     fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) { SdlGpu.dispatch_indirect(computing(p), RawBuffer { raw: args.id() }, offset) }
     fn end_compute(p: u64) { SdlGpu.end_compute(computing(p)) }
+}
+
+/// Whether SDL can still map this download memory. Direct3D 12 refuses from the moment on that the device is lost. SDL's
+/// Vulkan backend keeps all memory mapped, so there the answer is always yes.
+priv fn says_yes(d: RawDevice, x: RawTransfer) -> bool needs { SdlGpu } {
+    if SdlGpu.map(d, x, false) is .None { return false }
+    SdlGpu.unmap(d, x)
+    true
 }
 
 priv fn drawing(p: u64) -> Option<RawRenderPass> { if p == 0 { .None } else { .Some(RawRenderPass { raw: p }) } }

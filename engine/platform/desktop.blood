@@ -87,6 +87,7 @@ pub struct DesktopOptions {
     pub report: bool = false
     /// With `debug` on, the first thing the validation layer reports ends the run.
     pub gpu: GpuOptions = GpuOptions {}
+    pub after_loss: AfterLoss = AfterLoss {}
 }
 
 /// What `sack.Window` starts as. A game changes it in `start`.
@@ -157,6 +158,10 @@ priv linear struct Session {
     works: Vec<u64>
     times: Vec<u64>
     frame: u64
+    /// The first frame that this graphics card shows. It waits for its images.
+    first: u64
+    /// When the graphics card was lost in the last minute.
+    losses: Vec<u64>
     shown: bool
     /// What to tell the developer.
     said: Vec<str>
@@ -212,13 +217,9 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
     let saves = read_saves(saves_path)?
     let window = Window.open(p, FIRST_TITLE, 1280, 720, hidden: how.hidden)?
     errdefer window.close()
-    let g = open_gpu(p, how.gpu)?
+    let stage = open_first_stage(p, window, how)?
+    let Stage { gpu: g, surface, canvas, renderer } = move stage
     errdefer g.close()
-    let surface: Option<gpu.Surface> = if how.hidden { .None } else { .Some(attach(g, window)?) }
-    let (width, height) = window.pixels()
-    let canvas = make_canvas(mut g, width, height)?
-    let renderer = render.Renderer.open(mut g)?
-    for m in how.models { renderer.add_model(mut g, m.path, m.model)? }
     let writer = sack.RecordingWriter.new()
     let boot = if script is .Some(r) { sack.Boot { seed: r.seed, saves: r.saves.clone() } } else { sack.Boot { seed: how.seed, saves: saves.clone() } }
     if how.record != "" { write_file(how.record, std.bytes.of_str(writer.begin(boot, how.shape)))? }
@@ -242,13 +243,13 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
         surface, canvas, renderer: move renderer, devices: Devices.new()
         images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], voices: [], feeder, files: [], pads: [], saves, saves_path
         script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
-        pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], frame: 0, shown: true, said
+        pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], frame: 0, first: 1, losses: [], shown: true, said
     })
 }
 
 priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs { Plain } {
     std.sync.Shared.release_mutex_with(move held) { move s =>
-        let Session { platform, window, gpu, speaker, reader, model_reader, how, renderer, .. } = move s
+        let Session { platform, window, gpu, surface, speaker, reader, model_reader, renderer, .. } = move s
         // The thread finishes what it has to write before it stops.
         close_reader(move reader)
         close_reader(move model_reader)
@@ -257,7 +258,7 @@ priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs
             .Some(open) => open.close()
             .None => {}
         }
-        if !how.hidden { detach(gpu, window) }
+        give_window_back(gpu, window, surface)
         gpu.close()
         window.close()
         stop(move platform)
@@ -476,17 +477,33 @@ priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Plai
         say_all(mut s)
         return
     }
+    sound(mut s, out, audio)
+    for r in out.rumbles { for id in s.pads { let _ = s.platform.rumble(id, r.low, r.high, (std.num.clamp(r.seconds, 0.0, 10.0) * 1000.0).to_u32()) } }
+    if !out.saves.is_empty() { keep_saves(mut s, out.saves) }
+
+    let drawn = try draw_picture(mut s, out.scene)
+    if drawn is .Err(e) {
+        if !s.gpu.lost() { fail e.clone() }
+        recover(mut s, e)?
+        if out.last && s.how.png != "" { fail Error { what: "save the last picture", why: "the graphics card stopped answering while it was drawn. Run it again" } }
+    }
+    if s.how.gpu.debug {
+        let wrong = s.platform.complaints()
+        if !wrong.is_empty() { fail Error { what: "draw without mistakes", why: wrong[0].clone() } }
+    }
+    say_all(mut s)
+    if out.last { finish(mut s, out)? }
+}
+
+/// Draws the scene and shows it in the window.
+priv fn draw_picture(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs } fails { gpu.Error } {
     let (width, height) = s.window.pixels()
     if width > 0 && height > 0 && (width != s.canvas.width || height != s.canvas.height) {
         s.gpu.release_texture(s.canvas)
         s.canvas = make_canvas(mut s.gpu, width, height)?
     }
-    sound(mut s, out, audio)
-    for r in out.rumbles { for id in s.pads { let _ = s.platform.rumble(id, r.low, r.high, (std.num.clamp(r.seconds, 0.0, 10.0) * 1000.0).to_u32()) } }
-    if !out.saves.is_empty() { keep_saves(mut s, out.saves) }
-
     let c = s.gpu.commands()?
-    let drawn = try draw_canvas(mut s, out.scene, mut c)
+    let drawn = try draw_canvas(mut s, scene, mut c)
     if s.how.report { s.works.push(s.platform.now_ns() - s.given_ns) }
     if s.surface is .Some(window) {
         let screen = c.next_picture(window)
@@ -495,12 +512,6 @@ priv fn show(mut s: Session, out: sack.FrameOut, audio: sack.Audio) needs { Plai
     }
     c.submit()?
     if drawn is .Err(e) { fail e.clone() }
-    if s.how.gpu.debug {
-        let wrong = s.platform.complaints()
-        if !wrong.is_empty() { fail Error { what: "draw without mistakes", why: wrong[0].clone() } }
-    }
-    say_all(mut s)
-    if out.last { finish(mut s, out)? }
 }
 
 priv fn say_all(mut s: Session) needs { std.sys.Stdio } { for line in move std.mem.take(mut s.said) { std.sys.Stdio.eprintln("sack: $line") } }
@@ -567,12 +578,12 @@ priv fn find_all(mut s: Session, scene: sack.Scene) needs { Plain, std.sys.Fs } 
     for x in scene.models { find_model(mut s, x.path) }
     unpack(mut s)?
     let until = s.platform.now_ns() + FIRST_WAIT_NS
-    while s.frame <= 1 && is_waiting(s, scene) && s.platform.now_ns() < until {
+    while s.frame <= s.first && is_waiting(s, scene) && s.platform.now_ns() < until {
         s.platform.sleep_ns(200_000)
         unpack(mut s)?
     }
     // A run that must repeat exactly shows everything at once, and so does the first picture.
-    s.renderer.copy_per_frame = if s.frame <= 1 || is_exact(s.how) { MOST_AT_ONCE } else { COPY_PER_FRAME }
+    s.renderer.copy_per_frame = if s.frame <= s.first || is_exact(s.how) { MOST_AT_ONCE } else { COPY_PER_FRAME }
 }
 
 /// Whether one of these images is still with a reader.
@@ -617,7 +628,7 @@ priv fn draw_canvas(mut s: Session, scene: sack.Scene, mut c: gpu.Commands) need
     for path in wanted { find_image(mut s, path)? }
     // The first pictures and a run that must repeat exactly have them in the very next frame.
     let until = s.platform.now_ns() + FIRST_WAIT_NS
-    while (s.frame <= 1 || is_exact(s.how)) && is_coming(s, wanted) && s.platform.now_ns() < until {
+    while (s.frame <= s.first || is_exact(s.how)) && is_coming(s, wanted) && s.platform.now_ns() < until {
         s.platform.sleep_ns(200_000)
         unpack(mut s)?
     }

@@ -1,0 +1,279 @@
+/// Pretending that the card is lost, to test what comes after. A real loss would take the card away from every
+/// program on the computer.
+namespace gpu
+
+/// When a device is lost: right after `submits` lists of work went out and `calls` more calls were made. So `calls`
+/// puts the loss into the middle of a frame.
+@derive(Copy)
+pub struct Loss {
+    pub submits: u64
+    pub calls: u64 = 0
+    /// Only the words of a failed call tell of it, and `lost` goes on saying no. SDL's Vulkan backend can be so.
+    pub quiet: bool = false
+}
+
+/// What `Losing` saw.
+pub service Losses {
+    /// How many devices were lost so far.
+    fn count() -> u64;
+    /// Calls on a lost device that may crash a driver, one line each. A backend that takes care makes none.
+    fn problems() -> Vec<str>;
+}
+
+priv struct Doomed {
+    device: u64
+    submits: u64 = 0
+    calls: u64 = 0
+    lost: bool = false
+    /// Somebody was told, by a call that failed or by `lost`.
+    told: bool = false
+}
+
+priv struct Fates {
+    plan: Vec<Loss>
+    devices: Vec<Doomed> = []
+    /// The device of each open list and pass.
+    owners: Map<u64, u64> = Map.new()
+    problems: Vec<str> = []
+}
+
+priv fn start_fates(plan: Vec<Loss>) -> std.sync.Shared<std.sync.Mutex<Fates>> { std.sync.Shared.new_mutex(Fates { plan: plan.clone() }) }
+priv fn end_fates(move held: std.sync.Shared<std.sync.Mutex<Fates>>) { std.sync.Shared.release_mutex(move held) }
+
+/// The place of a device. The first call on a new one gives it the next loss of the plan.
+priv fn Fates.place(mut f: Fates, device: u64) -> u64 {
+    for i in 0..f.devices.len() { if f.devices[i].device == device { return i } }
+    f.devices.push(Doomed { device })
+    f.strike(f.devices.len() - 1)
+    f.devices.len() - 1
+}
+
+/// Takes the device away when its time has come. That is between two calls, never inside one.
+priv fn Fates.strike(mut f: Fates, i: u64) {
+    if i < f.plan.len() && f.devices[i].submits >= f.plan[i].submits && f.devices[i].calls >= f.plan[i].calls { f.devices[i].lost = true }
+}
+
+/// Counts a call. True when the device is lost, and then the driver below must not see it.
+priv fn Fates.lost(mut f: Fates, device: u64, call: str) -> bool {
+    let i = f.place(device)
+    if !f.devices[i].lost {
+        if i < f.plan.len() && f.devices[i].submits >= f.plan[i].submits { f.devices[i].calls += 1 }
+        f.strike(i)
+        return false
+    }
+    if f.devices[i].told { f.blame("`$call` came after the loss was known") }
+    true
+}
+
+/// The same for a call on a list or a pass.
+priv fn Fates.lost_in(mut f: Fates, id: u64, call: str) -> bool {
+    let owner = if f.owners.get_view(id) is .Some(d) { d.to_owned() } else { return false }
+    f.lost(owner, call)
+}
+
+priv fn Fates.quiet_in(f: Fates, id: u64) -> bool {
+    let owner = if f.owners.get_view(id) is .Some(d) { d.to_owned() } else { return false }
+    for i in 0..f.devices.len() { if f.devices[i].device == owner { return f.plan[i].quiet } }
+    false
+}
+
+priv fn Fates.blame(mut f: Fates, line: str) { if f.problems.len() < 32 && !f.problems.contains(line) { f.problems.push(line.clone()) } }
+
+/// The words of SDL's backends, so whoever looks for them finds them.
+priv fn Fates.fault(mut f: Fates, device: u64, what: str) -> Error {
+    let i = f.place(device)
+    f.devices[i].told = true
+    Error { what: what.clone(), why: if f.plan[i].quiet { "a pretended loss: VK_ERROR_DEVICE_LOST" } else { "a pretended loss! Error Code: The GPU will not respond to more commands (0x887A0006)" } }
+}
+
+/// Lets the first device go after `plan[0]`, the second after `plan[1]`, and so on. Later ones stay.
+///
+/// ```
+/// provide { platform.Native, gpu.Losing([gpu.Loss { submits: 300 }]), platform.Desktop(options) } { sack.run<MyGame>()? }
+/// ```
+///
+/// The game goes on, and a test looks at what is left of it. The devices below are fine, and whoever closes a lost
+/// one closes the real one with it.
+///
+/// It is as rough as a real driver: a call that cannot fail is swallowed without a word, `is_read` stays false for
+/// ever, and uniform data for a lost device is a problem even when nobody was told, because SDL 3.4.22 crashes there.
+pub layer Losing(plan: Vec<Loss>): Driver, Losses needs { Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<Fates>> = start_fates(plan);
+    defer end_fates(move held);
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(held) { mut f =>
+            let n: u64 = 0
+            for d in f.devices { if d.lost { n += 1 } }
+            n
+        }
+    }
+    fn problems() -> Vec<str> { std.sync.Shared.with_mutex(held) { mut f => f.problems.clone() } }
+
+    fn caps(device: u64) -> Caps { Driver.caps(device) }
+    fn supports(device: u64, format: Format, uses: TextureUse) -> bool { Driver.supports(device, format, uses) }
+    fn now_ns() -> u64 { Driver.now_ns() }
+    fn wait(device: u64) { if !gone(held, device, "wait") { Driver.wait(device) } }
+    fn close(device: u64) { Driver.close(device) }
+    fn lost(device: u64) -> bool {
+        std.sync.Shared.with_mutex(held) { mut f =>
+            let i = f.place(device)
+            let seen = f.devices[i].lost && !f.plan[i].quiet
+            if seen { f.devices[i].told = true }
+            seen
+        } || Driver.lost(device)
+    }
+
+    fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } {
+        stop(held, device, "make_buffer")?
+        Driver.make_buffer(device, bytes, uses)?
+    }
+    fn make_texture(device: u64, spec: TextureSpec) -> u64 fails { Error } {
+        stop(held, device, "make_texture")?
+        Driver.make_texture(device, spec)?
+    }
+    fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error } {
+        stop(held, device, "make_sampler")?
+        Driver.make_sampler(device, spec)?
+    }
+    fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error } {
+        stop(held, device, "make_pipeline")?
+        Driver.make_pipeline(device, spec)?
+    }
+    fn make_compute(device: u64, shader: Shader) -> u64 fails { Error } {
+        stop(held, device, "make_compute")?
+        Driver.make_compute(device, shader)?
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { Error } {
+        stop(held, device, "make_staging")?
+        Driver.make_staging(device, bytes)?
+    }
+    fn label(device: u64, kind: Kind, id: u64, name: str) { if !gone(held, device, "label") { Driver.label(device, kind, id, name) } }
+    fn drop(device: u64, kind: Kind, id: u64) { Driver.drop(device, kind, id) }
+
+    fn map(device: u64, staging: u64) -> u64 fails { Error } {
+        stop(held, device, "map")?
+        Driver.map(device, staging)?
+    }
+    fn put_bytes(at: u64, data: [u8]) { Driver.put_bytes(at, data) }
+    fn put_f32(at: u64, data: [f32]) { Driver.put_f32(at, data) }
+    fn put_u32(at: u64, data: [u32]) { Driver.put_u32(at, data) }
+    fn unmap(device: u64, staging: u64) { if !gone(held, device, "unmap") { Driver.unmap(device, staging) } }
+
+    fn read_buffer(device: u64, b: Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { Error } {
+        stop(held, device, "read_buffer")?
+        Driver.read_buffer(device, b, offset, bytes)?
+    }
+    fn read_texture(device: u64, t: Texture, mip: u32, layer: u32) -> Vec<u8> fails { Error } {
+        stop(held, device, "read_texture")?
+        Driver.read_texture(device, t, mip, layer)?
+    }
+    fn start_read(device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading fails { Error } {
+        stop(held, device, "start_read")?
+        Driver.start_read(device, b, offset, bytes)?
+    }
+    fn is_read(device: u64, r: Reading) -> bool { !gone(held, device, "is_read") && Driver.is_read(device, r) }
+    fn finish_read(device: u64, r: Reading, bytes: u32) -> Vec<u8> fails { Error } {
+        let refused = try stop(held, device, "finish_read")
+        // The memory of a download is given back all the same.
+        let got = try Driver.finish_read(device, r, bytes)
+        refused?
+        got?
+    }
+
+    fn begin(device: u64) -> u64 fails { Error } {
+        stop(held, device, "begin")?
+        let c = Driver.begin(device)?
+        own(held, c, device)
+        c
+    }
+    fn submit(device: u64, c: u64, wait: bool) fails { Error } {
+        let refused = try stop(held, device, "submit")
+        disown(held, c)
+        // SDL takes a list also when it refuses it.
+        let sent = try Driver.submit(device, c, wait)
+        refused?
+        sent?
+        std.sync.Shared.with_mutex(held) { mut f =>
+            let i = f.place(device)
+            f.devices[i].submits += 1
+            f.strike(i)
+        }
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<Lent> fails { Error } {
+        let owner = owner_of(held, c)
+        stop(held, owner, "lend_picture")?
+        Driver.lend_picture(c, surface)?
+    }
+    fn copy_in(c: u64, staging: u64, buffers: [BufferCopy], textures: [TextureCopy]) { if !gone_in(held, c, "copy_in") { Driver.copy_in(c, staging, buffers, textures) } }
+    fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) { if !gone_in(held, c, "copy_buffer") { Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) } }
+    fn make_mips(c: u64, t: Texture) { if !gone_in(held, c, "make_mips") { Driver.make_mips(c, t) } }
+    fn blit(c: u64, from_: Texture, to: Texture) { if !gone_in(held, c, "blit") { Driver.blit(c, from_, to) } }
+    fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]) { if !crashes(held, c) { Driver.uniform_f32(c, stage, slot, data) } }
+    fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) { if !crashes(held, c) { Driver.uniform_u32(c, stage, slot, data) } }
+    fn group(c: u64, name: str) { if !gone_in(held, c, "group") { Driver.group(c, name) } }
+    fn end_group(c: u64) { if !gone_in(held, c, "end_group") { Driver.end_group(c) } }
+
+    fn begin_render(c: u64, colors: [ColorTarget], depth: Option<DepthTarget>) -> u64 {
+        if gone_in(held, c, "begin_render") { return 0 }
+        let p = Driver.begin_render(c, colors, depth)
+        own(held, p, owner_of(held, c))
+        p
+    }
+    fn bind(p: u64, x: Pipeline) { if !gone_in(held, p, "bind") { Driver.bind(p, x) } }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { if !gone_in(held, p, "viewport") { Driver.viewport(p, x, y, w, h) } }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { if !gone_in(held, p, "scissor") { Driver.scissor(p, x, y, w, h) } }
+    fn bind_vertices(p: u64, xs: [Buffer]) { if !gone_in(held, p, "bind_vertices") { Driver.bind_vertices(p, xs) } }
+    fn bind_indices(p: u64, b: Buffer, wide: bool) { if !gone_in(held, p, "bind_indices") { Driver.bind_indices(p, b, wide) } }
+    fn bind_textures(p: u64, stage: Stage, xs: [Sampled]) { if !gone_in(held, p, "bind_textures") { Driver.bind_textures(p, stage, xs) } }
+    fn bind_storage_textures(p: u64, stage: Stage, xs: [Texture]) { if !gone_in(held, p, "bind_storage_textures") { Driver.bind_storage_textures(p, stage, xs) } }
+    fn bind_buffers(p: u64, stage: Stage, xs: [Buffer]) { if !gone_in(held, p, "bind_buffers") { Driver.bind_buffers(p, stage, xs) } }
+    fn draw(p: u64, vertices: u32, how: Draw) { if !gone_in(held, p, "draw") { Driver.draw(p, vertices, how) } }
+    fn draw_indexed(p: u64, indices: u32, how: DrawIndexed) { if !gone_in(held, p, "draw_indexed") { Driver.draw_indexed(p, indices, how) } }
+    fn draw_indirect(p: u64, args: Buffer, indexed: bool, count: u32, offset: u32) { if !gone_in(held, p, "draw_indirect") { Driver.draw_indirect(p, args, indexed, count, offset) } }
+    fn end_render(p: u64) {
+        let _ = gone_in(held, p, "end_render")
+        // The device below is fine and wants its passes ended.
+        if p != 0 { Driver.end_render(p) }
+        disown(held, p)
+    }
+
+    fn begin_compute(c: u64, textures: [TextureWrite], buffers: [Buffer]) -> u64 {
+        if gone_in(held, c, "begin_compute") { return 0 }
+        let p = Driver.begin_compute(c, textures, buffers)
+        own(held, p, owner_of(held, c))
+        p
+    }
+    fn bind_compute(p: u64, x: ComputePipeline) { if !gone_in(held, p, "bind_compute") { Driver.bind_compute(p, x) } }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { if !gone_in(held, p, "dispatch") { Driver.dispatch(p, x, y, z) } }
+    fn dispatch_indirect(p: u64, args: Buffer, offset: u32) { if !gone_in(held, p, "dispatch_indirect") { Driver.dispatch_indirect(p, args, offset) } }
+    fn end_compute(p: u64) {
+        let _ = gone_in(held, p, "end_compute")
+        if p != 0 { Driver.end_compute(p) }
+        disown(held, p)
+    }
+}
+
+priv fn gone(held: std.sync.Shared<std.sync.Mutex<Fates>>, device: u64, call: str) -> bool { std.sync.Shared.with_mutex(held) { mut f => f.lost(device, call) } }
+priv fn gone_in(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64, call: str) -> bool { std.sync.Shared.with_mutex(held) { mut f => f.lost_in(id, call) } }
+
+/// Fails for a lost device, as a driver does.
+priv fn stop(held: std.sync.Shared<std.sync.Mutex<Fates>>, device: u64, call: str) fails { Error } {
+    let e: Option<Error> = std.sync.Shared.with_mutex(held) { mut f => if f.lost(device, call) { .Some(f.fault(device, call)) } else { .None } }
+    if e is .Some(x) { fail x.clone() }
+}
+
+/// Uniform data on a lost device, told or not.
+priv fn crashes(held: std.sync.Shared<std.sync.Mutex<Fates>>, c: u64) -> bool {
+    std.sync.Shared.with_mutex(held) { mut f =>
+        let is_gone = f.lost_in(c, "uniform")
+        // Nobody can know of a quiet loss before a call has failed.
+        if is_gone && !f.quiet_in(c) { f.blame("uniform data went to a lost device, where SDL 3.4.22 crashes") }
+        is_gone
+    }
+}
+
+/// Remembers whose a list or a pass is. 0 is a pass that never started.
+priv fn own(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64, device: u64) { if id != 0 { std.sync.Shared.with_mutex(held) { mut f => { let _ = f.owners.put(id, device) } } } }
+priv fn disown(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64) { std.sync.Shared.with_mutex(held) { mut f => { let _ = f.owners.remove(id) } } }
+priv fn owner_of(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64) -> u64 { std.sync.Shared.with_mutex(held) { mut f => if f.owners.get_view(id) is .Some(d) { d.to_owned() } else { 0 } } }

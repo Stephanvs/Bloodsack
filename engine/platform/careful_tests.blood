@@ -1,0 +1,109 @@
+/// The layer that keeps calls off a lost card, over cards in memory.
+namespace platform
+
+/// Every card has the same address, as SDL's may have once the last one is closed.
+priv layer OneAddress: Cards {
+    fn open(_how: GpuOptions) -> OpenCard { OpenCard { device: 7, proof: 0 } }
+    fn answers(_device: u64, _proof: u64) -> bool { true }
+    fn attach(_device: u64, window: u64, _vsync: bool) -> gpu.Surface { gpu.Surface.adopt(window, .Bgra8) }
+    fn detach(_device: u64, _window: u64) {}
+    fn let_go(_device: u64, _proof: u64, _lists: [u64], _reads: [gpu.Reading]) {}
+}
+
+fn card() -> gpu.Gpu needs { Cards } fails { Error } { gpu.Gpu.adopt(Cards.open(GpuOptions {})?.device) }
+
+test "a card gets a number of its own, also at the address of the last one" {
+    provide { gpu.Memory, OneAddress, Careful } {
+        let a = card()?
+        let first = a.id()
+        a.close()
+        let b = card()?
+        assert b.id() != first && b.id() & ADDRESS == 7
+        // A pass that still has the first number asks a card that is not there.
+        assert !b.lost() && gpu.Driver.lost(first)
+        b.close()
+    }
+}
+
+/// One frame with everything open that a frame can have open. The loss may come at any call of it.
+fn cut_frame(waits: bool) needs { gpu.Driver, Cards, gpu.Losses } fails { Error, gpu.Error } {
+    let g = card()?
+    defer g.close()
+    let kept = g.buffer(64, vertex: true, storage: true)?
+    let c = g.commands()?
+    c.submit()?
+    // Everything a frame leaves open when it is cut off.
+    let staging = try g.staging(256)
+    let read = try g.download(kept, 0, 16)
+    match try g.commands() {
+        .Ok(c) => {
+            c.vertex_uniform(0, [1.0, 2.0])
+            let t = try g.texture(gpu.TextureSpec { width: 4, height: 4, uses: gpu.TextureUse { target: true } })
+            if t is .Ok(to) {
+                let pass = c.render([gpu.ColorTarget { texture: to, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+                pass.vertices([kept])
+                pass.draw(3)
+                c.fragment_uniform(0, [3.0])
+                pass.end()
+            }
+            if waits { let _ = try c.submit_and_wait(g) } else { let _ = try c.submit() }
+        }
+        .Err(e) => { assert e.why.starts_with(gpu.LOST) }
+    }
+    match move read {
+        .Ok(d) => {
+            let gone = g.lost()
+            if gone { assert d.ready(g) }
+            let bytes = try d.take(g)
+            if gone { assert bytes.is_err() }
+        }
+        .Err(_) => {}
+    }
+    if gpu.Losses.count() == 1 {
+        // A quiet loss shows at the next call that can fail.
+        let _ = try g.buffer(8, vertex: true)
+        assert g.lost() && !g.supports(.Rgba8, gpu.TextureUse { sampled: true })
+        assert (try g.buffer(4, vertex: true)).err() == .Some(gpu.Error { what: "make a buffer of 4 bytes", why: gpu.LOST })
+        match try g.commands() { .Ok(c) => { let _ = try c.submit(); assert false }, .Err(e) => { assert e.why == gpu.LOST } }
+        g.wait()
+        // The words for a log are still there.
+        assert g.caps().card == "memory"
+    }
+    // Nobody releases the staging memory, like a pass that kept it for the lost card.
+}
+
+test "after a loss every call that can fail says so, no other one reaches the driver, and all of it is given back" {
+    let lost: u64 = 0
+    for quiet in [false, true] {
+        for calls in 0..24u64 {
+            provide { gpu.Memory, DryCard([]), gpu.Losing([gpu.Loss { submits: 1, calls, quiet }]), Careful } {
+                cut_frame(calls % 2 == 1)?
+                // The card in memory complains when anything of the last one is left.
+                let next = card()?
+                let fine = !next.lost()
+                next.close()
+                assert fine && Seen.faults() == [] && gpu.Losses.problems() == []
+                lost += gpu.Losses.count()
+            }
+        }
+    }
+    // The plans past the end of the frame lose nothing. More than ten places in it did, each in both ways.
+    assert lost > 20
+}
+
+test "an ordinary failure is no loss, and keeps its words" {
+    provide { gpu.Memory, DryCard([]), Careful } {
+        let g = card()?
+        defer g.close()
+        assert (try g.buffer(3, vertex: true)).err() == .Some(gpu.Error { what: "make a buffer of 3 bytes", why: "Failed to create buffer! Error Code: Not enough memory (0x8007000E)" })
+        assert !g.lost()
+        let _ = g.buffer(4, vertex: true)?
+    }
+}
+
+test "the words of both of SDL's backends are known" {
+    assert says_lost("Failed to enqueue fence signal! Error Code: The GPU device instance has been suspended. (0x887A0005)")
+    assert says_lost("vkQueueSubmit VK_ERROR_DEVICE_LOST")
+    // DXGI_ERROR_INVALID_CALL is a mistake of the caller.
+    assert !says_lost("Could not acquire swapchain! Error Code: The application made a call that is invalid. (0x887A0001)")
+}

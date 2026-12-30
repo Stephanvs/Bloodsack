@@ -1,0 +1,126 @@
+/// Going on after the graphics card was lost.
+///
+/// The game keeps its world in the computer's memory, so nothing of it is lost with the card. The host closes the lost
+/// card, opens it again, builds the renderer anew and asks for the images and models of the next scene as if it had
+/// never seen them. The player sees the picture stand still for one to three seconds, which Direct3D 12 takes to open
+/// a card after a loss. The picture of the frame that noticed the loss is skipped, because what `play_with` lent for it
+/// is used up.
+namespace platform
+
+/// What a run does when the graphics card stopped answering and everything on it is gone. In a window the game always
+/// goes on.
+@derive(Copy)
+pub struct AfterLoss {
+    /// Goes on in a hidden run too, for a test with `gpu.Losing`. Such a run then shows its pictures in the hidden
+    /// window as well, so all of the way back is tried. Without it a hidden run ends, because a test must not take what
+    /// is left for a good result.
+    pub go_on: bool = false
+    /// Seconds that the card may take to come back. Right after a reset the driver refuses for a while.
+    pub patience: f32 = 10.0
+}
+
+const BETWEEN_TRIES_NS: u64 = 250_000_000
+/// So many losses within a minute are bad luck. One more, and the game itself is the likely cause.
+const MOST_LOSSES: u64 = 5
+const MINUTE_NS: u64 = 60_000_000_000
+
+/// What a host has on a card: the card itself, the window's surface, the picture and the renderer.
+priv linear struct Stage {
+    gpu: gpu.Gpu
+    surface: Option<gpu.Surface>
+    canvas: gpu.Texture
+    renderer: render.Renderer
+}
+
+/// Whether the run draws into its window.
+priv fn DesktopOptions.is_seen(how: DesktopOptions) -> bool { !how.hidden || how.after_loss.go_on }
+
+/// Whether the run outlives its graphics card. With `debug` the developer wants to hear of it at once.
+priv fn DesktopOptions.goes_on(how: DesktopOptions) -> bool { how.is_seen() && !how.gpu.debug }
+
+/// Opens the card and builds everything that a run needs on it.
+priv fn open_stage(p: Platform, window: Window, how: DesktopOptions) -> Stage needs { Plain } fails { Error } {
+    build_stage(p, window, how) catch { gpu.Error { what, why } => fail Error { what, why }, e => fail e }
+}
+
+/// `open_stage` for the start of a game. A card that is lost while the game starts gets its time as later. Any other
+/// failure, such as a computer without a usable card, is told at once.
+priv fn open_first_stage(p: Platform, window: Window, how: DesktopOptions) -> Stage needs { Plain } fails { Error } {
+    match move try open_stage(p, window, how) {
+        .Ok(stage) => move stage
+        .Err(e) => {
+            if !how.goes_on() || !e.why.starts_with(gpu.LOST) { fail e }
+            wait_for_stage(p, window, how, p.now_ns(), "while the game started")?
+        }
+    }
+}
+
+/// Tries until a lost card is open again. `began` is when it was lost, and `when_` says it in words.
+priv fn wait_for_stage(p: Platform, window: Window, how: DesktopOptions, began: u64, when_: str) -> Stage needs { Plain } fails { Error } {
+    while true {
+        let last = match move try open_stage(p, window, how) {
+            .Ok(stage) => return move stage
+            .Err(x) => "${x.what}: ${x.why}"
+        }
+        if (p.now_ns() - began).to_f64() > how.after_loss.patience.to_f64() * 1.0e9 { fail Error { what: "open the graphics card again", why: "it stopped answering $when_ and did not come back within ${short(how.after_loss.patience.to_f64())} seconds. Start the game again. The last try could not $last" } }
+        // The window stays alive meanwhile, and what the player does is not lost.
+        Sdl.pump_events()
+        p.sleep_ns(BETWEEN_TRIES_NS)
+    }
+    fail Error { what: "open the graphics card again", why: "it did not come back" }
+}
+
+priv fn build_stage(p: Platform, window: Window, how: DesktopOptions) -> Stage needs { Plain } fails { Error, gpu.Error } {
+    let g = open_gpu(p, how.gpu)?
+    errdefer g.close()
+    let surface: Option<gpu.Surface> = if how.is_seen() { .Some(attach(g, window)?) } else { .None }
+    errdefer give_window_back(g, window, surface)
+    let (width, height) = window.pixels()
+    let canvas = make_canvas(mut g, width, height)?
+    let renderer = render.Renderer.open(mut g)?
+    for m in how.models { renderer.add_model(mut g, m.path, m.model)? }
+    Stage { gpu: move g, surface, canvas, renderer: move renderer }
+}
+
+priv fn give_window_back(g: gpu.Gpu, window: Window, surface: Option<gpu.Surface>) needs { Cards } { if surface is .Some(_) { detach(g, window) } }
+
+/// Replaces a lost card. `e` is what the failed call said. It fails when the run must not go on, or when the card
+/// does not come back.
+priv fn recover(mut s: Session, e: gpu.Error) needs { Plain } fails { Error } {
+    let began = s.platform.now_ns()
+    let what = "draw frame ${s.frame}"
+    if !s.how.goes_on() { fail Error { what, why: "${gpu.LOST}. A hidden run, or one with `debug`, ends here, so that nobody mistakes what is left for a good result. Run it again. If it happens again, look for a shader that runs for seconds. The call said: ${e.what}: ${e.why}" } }
+    s.losses.retain { at => began - at < MINUTE_NS }
+    s.losses.push(began)
+    if s.losses.len() > MOST_LOSSES { fail Error { what, why: "the graphics card stopped answering ${s.losses.len()} times within a minute. Look for a shader that runs for seconds, or for a graphics driver that needs an update" } }
+
+    let card = s.gpu.caps().card
+    // What a reader still works on comes by itself. Everything else is asked for again.
+    let images: Vec<str> = []
+    let models: Vec<str> = []
+    for x in s.images { if s.renderer.awaits(x) { images.push(x.clone()) } }
+    for x in s.models { if s.renderer.awaits(x) { models.push(x.clone()) } }
+    // All of the old one goes first: Direct3D 12 opens no second one for the same card while anything of a
+    // lost one is left.
+    give_window_back(s.gpu, s.window, s.surface)
+    s.surface = .None
+    let old = std.mem.replace(mut s.gpu, gpu.Gpu.none())
+    old.close()
+
+    let Stage { gpu: g, surface, canvas, renderer } = wait_for_stage(s.platform, s.window, s.how, began, "in frame ${s.frame}")?
+    let none = std.mem.replace(mut s.gpu, move g)
+    none.close()
+    s.surface = surface
+    s.canvas = canvas
+    s.renderer = move renderer
+    for x in images { s.renderer.expect_image(x) }
+    for x in models { s.renderer.expect_model(x) }
+    s.images = images
+    s.models = models
+    // The next picture waits for what it shows, like the first one of the game.
+    s.first = s.frame + 1
+    // The game does not run faster to catch up.
+    let now = s.platform.now_ns()
+    s.last_ns = now
+    s.said.push("the graphics card ($card) stopped answering in frame ${s.frame}. It is open again after ${short((now - began).to_f64() / 1.0e9)} seconds, and the game goes on")
+}

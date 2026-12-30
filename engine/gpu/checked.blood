@@ -37,6 +37,7 @@ priv struct KnownPipeline {
 
 priv struct List {
     id: u64
+    device: u64
     failed: Option<Error> = .None
     /// The pass that is open. 0 when none is.
     open: u64 = 0
@@ -64,6 +65,8 @@ priv struct Ledger {
     buffers: Map<u64, KnownBuffer> = Map.new()
     textures: Map<u64, KnownTexture> = Map.new()
     pipelines: Map<u64, KnownPipeline> = Map.new()
+    /// The GPU that each buffer, texture, sampler and pipeline was made on.
+    owners: Map<u64, u64> = Map.new()
     lists: Vec<List> = []
     passes: Vec<Open> = []
 }
@@ -85,6 +88,15 @@ priv fn stage_call(s: Stage, kind: u64) -> str {
 priv fn uniform_call(stage: u64) -> str { if stage == 0 { "vertex_uniform" } else if stage == 1 { "fragment_uniform" } else { "compute_uniform" } }
 
 priv fn called(name: str, id: u64, kind: str) -> str { if name.is_empty() { "$kind $id" } else { "$kind `$name`" } }
+
+/// Whether something of another GPU is about to be used. A driver would take its number for one of its own and crash.
+priv fn Ledger.foreign(mut s: Ledger, list: u64, id: u64, what: str, name: str) -> bool {
+    let owner = if s.owners.get_view(id) is .Some(d) { d.to_owned() } else { return false }
+    for l in s.lists {
+        if l.id == list && l.device != owner { return !s.bad(list, what, "$name belongs to another GPU that this program opened. Make it on the GPU whose commands use it") }
+    }
+    false
+}
 
 /// Remembers the first mistake of a list. It gives false, so a check can end with it.
 priv fn Ledger.bad(mut s: Ledger, list: u64, what: str, why: str) -> bool {
@@ -120,6 +132,7 @@ priv fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: 
         u = k.uses
         written = k.written
     } else { return s.bad(list, what, "$name does not belong to this GPU") }
+    if s.foreign(list, b.raw, what, name) { return false }
     let (has, field) = match need {
         .Vertex => (u.vertex, "vertex")
         .Index => (u.index, "index")
@@ -147,6 +160,7 @@ priv fn Ledger.texture_ok(mut s: Ledger, list: u64, t: Texture, look: Look, what
         u = k.spec.uses
         written = k.written
     } else { return s.bad(list, what, "$name does not belong to this GPU. A window's picture is gone after `submit`") }
+    if s.foreign(list, t.raw, what, name) { return false }
     let (has, field) = match look {
         .Sampled => (u.sampled, "sampled")
         .Target => (u.target, "target")
@@ -237,6 +251,7 @@ priv fn Ledger.bind(mut s: Ledger, pass: u64, x: Pipeline) -> bool {
         else if k.depth != s.passes[at].depth { why = "it tests depth in ${depth_name(k.depth)}, and the pass has ${depth_name(s.passes[at].depth)}. Make `depth` and the pass's depth target agree" }
         else if k.samples != s.passes[at].samples { why = "it draws ${k.samples} samples a pixel, and the pass has ${s.passes[at].samples}" }
     } else { why = "it does not belong to this GPU" }
+    if s.foreign(list, x.raw, what, "it") { return false }
     if !why.is_empty() { return s.bad(list, what, why) }
     s.passes[at].pipeline = x.raw
     true
@@ -339,7 +354,7 @@ priv fn Ledger.bind_textures(mut s: Ledger, pass: u64, stage: Stage, xs: [Sample
     let what = "bind textures"
     let .Some(at) = s.pass_at(pass) else { return false }
     let list = s.passes[at].list
-    for x in xs { if !s.texture_ok(list, x.texture, .Sampled, what) || !s.not_written_here(at, x.texture.raw, true, what) { return false } }
+    for x in xs { if !s.texture_ok(list, x.texture, .Sampled, what) || !s.not_written_here(at, x.texture.raw, true, what) || s.foreign(list, x.sampler.raw, what, "a sampler") { return false } }
     s.passes[at].bound[stage_at(stage)][0] = xs.len().to_u32()
     true
 }
@@ -459,13 +474,17 @@ pub layer Checked: Driver needs { Driver } {
     fn now_ns() -> u64 { Driver.now_ns() }
     fn wait(device: u64) { Driver.wait(device) }
     fn close(device: u64) { Driver.close(device) }
+    fn lost(device: u64) -> bool { Driver.lost(device) }
 
     fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } {
         let what = "make a buffer"
         if bytes == 0 { fail Error { what, why: "it has 0 bytes" } }
         if !(uses.vertex || uses.index || uses.indirect || uses.storage || uses.compute_read || uses.compute_write) { fail Error { what, why: "it has no use. Name one, such as `vertex: true`" } }
         let id = Driver.make_buffer(device, bytes, uses)?
-        std.sync.Shared.with_mutex(held) { mut s => s.buffers.insert(id, KnownBuffer { bytes, uses }) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.buffers.insert(id, KnownBuffer { bytes, uses })
+            s.owners.insert(id, device)
+        }
         id
     }
     fn make_texture(device: u64, spec: TextureSpec) -> u64 fails { Error } {
@@ -477,10 +496,17 @@ pub layer Checked: Driver needs { Driver } {
         if spec.layers > 1 && spec.shape == .Flat { fail Error { what, why: "it has ${spec.layers} layers. Set `shape` to `.Array`, `.Volume` or `.Cube`" } }
         if !Driver.supports(device, spec.format, spec.uses) { fail Error { what, why: "this card cannot use the format in all the ways that `uses` names. Ask `Gpu.supports` and fall back to another" } }
         let id = Driver.make_texture(device, spec)?
-        std.sync.Shared.with_mutex(held) { mut s => s.textures.insert(id, KnownTexture { spec }) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.textures.insert(id, KnownTexture { spec })
+            s.owners.insert(id, device)
+        }
         id
     }
-    fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error } { Driver.make_sampler(device, spec)? }
+    fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error } {
+        let id = Driver.make_sampler(device, spec)?
+        std.sync.Shared.with_mutex(held) { mut s => s.owners.insert(id, device) }
+        id
+    }
     fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error } {
         let name = "${spec.vertex.name} and ${spec.fragment.name}"
         if spec.vertex.stage != .Vertex || spec.fragment.stage != .Fragment { fail Error { what: "build the pipeline of $name", why: "they are a ${spec.vertex.stage} and a ${spec.fragment.stage} shader. `vertex` and `fragment` may be swapped" } }
@@ -494,14 +520,20 @@ pub layer Checked: Driver needs { Driver } {
             slots: [(x.pitch(), x.per_instance) for x in spec.slots], outputs: [x.format for x in spec.outputs]
             depth: if spec.depth is .Some(d) { .Some(d.format) } else { .None }, samples: spec.samples
         }
-        std.sync.Shared.with_mutex(held) { mut s => s.pipelines.insert(id, known.clone()) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.pipelines.insert(id, known.clone())
+            s.owners.insert(id, device)
+        }
         id
     }
     fn make_compute(device: u64, shader: Shader) -> u64 fails { Error } {
         if too_many(shader) is .Some(e) { fail e.clone() }
         let id = Driver.make_compute(device, shader)?
         let known = KnownPipeline { name: shader.name.clone(), wants: [[0; 4], [0; 4], wants_of(shader)], write_textures: shader.write_textures, write_buffers: shader.write_buffers }
-        std.sync.Shared.with_mutex(held) { mut s => s.pipelines.insert(id, known.clone()) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.pipelines.insert(id, known.clone())
+            s.owners.insert(id, device)
+        }
         id
     }
     fn make_staging(device: u64, bytes: u32) -> u64 fails { Error } { Driver.make_staging(device, bytes)? }
@@ -567,7 +599,7 @@ pub layer Checked: Driver needs { Driver } {
 
     fn begin(device: u64) -> u64 fails { Error } {
         let id = Driver.begin(device)?
-        std.sync.Shared.with_mutex(held) { mut s => s.lists.push(List { id }) }
+        std.sync.Shared.with_mutex(held) { mut s => s.lists.push(List { id, device }) }
         id
     }
     fn submit(device: u64, c: u64, wait: bool) fails { Error } {
@@ -636,8 +668,13 @@ pub layer Checked: Driver needs { Driver } {
         id
     }
     fn bind_compute(p: u64, x: ComputePipeline) {
-        std.sync.Shared.with_mutex(held) { mut s => if s.pass_at(p) is .Some(at) { s.passes[at].pipeline = x.raw } }
-        if p != 0 { Driver.bind_compute(p, x) }
+        let ok = std.sync.Shared.with_mutex(held) { mut s =>
+            if s.pass_at(p) is .Some(at) && !s.foreign(s.passes[at].list, x.raw, "bind a compute pipeline", "it") {
+                s.passes[at].pipeline = x.raw
+                true
+            } else { false }
+        }
+        if ok { Driver.bind_compute(p, x) }
     }
     fn dispatch(p: u64, x: u32, y: u32, z: u32) {
         let ok = std.sync.Shared.with_mutex(held) { mut s => if s.pass_at(p) is .Some(at) { s.ready(at, "dispatch $x by $y by $z groups") } else { false } }
