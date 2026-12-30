@@ -2081,6 +2081,9 @@ pub struct Draw3 {
     pub rotation: math.Quat
     pub scale: f32
     pub color: Color
+    /// How much wider, higher and deeper than `scale` says, along the model's own axes. A number below 0 mirrors it, so
+    /// that a left shoe becomes a right one, and 0 makes it flat.
+    pub stretch: math.Vec3 = math.Vec3.ONE
     /// The same number each frame for the same thing, so a renderer knows where it was. `Id.key` gives
     /// one. 0 means that nobody knows, and then it counts as standing still.
     pub key: u64 = 0

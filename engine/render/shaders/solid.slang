@@ -9,7 +9,7 @@ struct Instance
     float4 last[3];    // the same one frame ago
     float4 ball;       // a sphere around it in the world
     uint4 ids;         // model, material override, and the key in two halves
-    uint4 more;        // first joint row now, first joint row last frame, flags, generation
+    uint4 more;        // first joint row now, first joint row last frame, flags (2: mirrored), generation
     float4 tint;
 };
 
@@ -31,6 +31,23 @@ struct Bend { float3 pos; float3 normal; float3 tangent; };
 
 float3 move(float4 rows[3], float3 p) { return float3(dot(rows[0], float4(p, 1)), dot(rows[1], float4(p, 1)), dot(rows[2], float4(p, 1))); }
 float3 turn(float4 rows[3], float3 v) { return float3(dot(rows[0].xyz, v), dot(rows[1].xyz, v), dot(rows[2].xyz, v)); }
+
+// The same for a normal. A flattened ball has steeper sides than its normals say, so an axis counts by the area that the
+// two others span. That holds for a thing without any thickness too. `hand` is -1 for a mirrored thing, and 1 otherwise.
+float3 turn_normal(float4 rows[3], float3 n, float hand)
+{
+    float3 a = float3(rows[0].x, rows[1].x, rows[2].x), b = float3(rows[0].y, rows[1].y, rows[2].y), c = float3(rows[0].z, rows[1].z, rows[2].z);
+    float longest = max(dot(a, a), max(dot(b, b), dot(c, c)));
+    float whole = 1 / sqrt(max(longest, 1e-30));
+    a *= whole;
+    b *= whole;
+    c *= whole;
+    float3 bc = cross(b, c), ca = cross(c, a), ab = cross(a, b);
+    float3 o = bc * n.x + ca * n.y + ab * n.z;
+    // The rim of a ball that is as flat as a sheet of paper has no side of its own. It gets the side of the sheet.
+    if (dot(o, o) < 1e-20) o = bc + ca + ab;
+    return o * (hand / sqrt(max(dot(o, o), 1e-30)));
+}
 
 void blend_joints(uint first, uint4 which, float4 weights, out float4 rows[3])
 {
@@ -68,8 +85,9 @@ Seen see(Instance x, Corner c, float3 here, float3 before, float3 normal, float3
     float3 at = move(x.now, here);
     o.pos = mul(vframe.to_clip, float4(at, 1));
     o.at = float4(at, o.pos.w);
-    o.normal = turn(x.now, normal);
-    o.tangent = float4(turn(x.now, tangent), c.tangent.w < 0 ? -1 : 1);
+    float hand = (x.more.z & 2) != 0 ? -1 : 1;
+    o.normal = turn_normal(x.now, normal, hand);
+    o.tangent = float4(turn(x.now, tangent), c.tangent.w < 0 ? -hand : hand);
     o.uv = c.uv;
     o.now = mul(vframe.to_clip_now, float4(at, 1)).xyw;
     o.last = mul(vframe.to_clip_last, float4(move(x.last, before), 1)).xyw;

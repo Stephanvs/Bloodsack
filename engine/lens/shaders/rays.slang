@@ -16,6 +16,8 @@ COMPUTE_WRITE(RWTexture2D<float4>, rays, 0);    // light times trust, and the tr
 static const float ROUGHEST = 0.7;
 static const int STEPS = 40;
 
+// Two calls with a fixed shift between them give nearly the same number twice, and rays that scatter along a few lines.
+// Independent numbers come from the axes the other way round, or from one of them mirrored.
 float noise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 
 float3 facet(float3 v, float alpha, float2 u)
@@ -49,7 +51,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     float alpha = max(s.z * s.z, 0.0005);
     float3 x = normalize(cross(abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), n)), y = cross(n, x);
     float turn = frame.expose.z;
-    float2 u = frac(float2(noise(id.xy), noise(id.xy + 37.3)) + turn * float2(0.75487767, 0.56984029));
+    float2 u = frac(float2(noise(id.xy), noise(float2(id.yx) + 47.5)) + turn * float2(0.75487767, 0.56984029));
     // The far tail of the lobe is rare and noisy, so it is left to the sky's light.
     u.x *= 0.85;
     float3 v = float3(dot(view, x), dot(view, y), max(dot(view, n), 0.001));
@@ -85,7 +87,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
 
     // Short steps near the start, where contact shows, and longer ones farther out.
     float first = 1.5 / pixels;
-    float offset = noise(id.xy + 11.7 + frac(turn * 0.618034) * 61);
+    float offset = noise(float2(id.x, -float(id.y)) + frac(turn * 0.618034) * 61);
     float before = 0, t = 0;
     bool hit = false;
     for (int i = 0; i < STEPS && !hit; i++) {

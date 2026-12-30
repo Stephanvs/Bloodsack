@@ -26,26 +26,47 @@ COMPUTE_READ(StructuredBuffer<float4>, meter, 7);
 COMPUTE_WRITE(RWTexture2D<float4>, steady, 0);      // light, and how many samples are in it
 COMPUTE_WRITE(RWTexture2D<float4>, past_now, 1);    // depth, key, lock and zone, and the depth of the thin thing they are for
 
-// The light of last frame between texels, with the sharp filter of Catmull and Rom in five reads.
-// Jimenez, "Filmic SMAA", 2016.
+// The weights of six points for a place `f` after the third of them: the polynomial through all six (Lagrange). A frame
+// that moves reads the past between its pixels, and each such read loses some detail. Halfway between two pixels a ripple
+// four pixels wide loses 5% here, and 12% with the usual four points of Catmull and Rom. No ripple ever grows, so the
+// picture stays stable.
+void six(float f, out float a, out float b, out float2 c, out float d, out float e)
+{
+    float p2 = f + 2, p1 = f + 1, m1 = f - 1, m2 = f - 2, m3 = f - 3;
+    a = -p1 * f * m1 * m2 * m3 / 120;
+    b = p2 * f * m1 * m2 * m3 / 24;
+    c = float2(-p2 * p1 * m1 * m2 * m3, p2 * p1 * f * m2 * m3) / 12;
+    d = -p2 * p1 * f * m1 * m3 / 24;
+    e = p2 * p1 * f * m1 * m2 / 120;
+}
+
+// The light of last frame between texels, in 13 reads. The two points in the middle of each side take one read, as in
+// Jimenez, "Filmic SMAA", 2016, and the corners that weigh less than a thousandth take none.
 float4 history(float2 uv, float2 size)
 {
     float2 at = uv * size;
     float2 mid = floor(at - 0.5) + 0.5;
     float2 f = at - mid;
-    float2 w0 = f * (-0.5 + f * (1 - 0.5 * f));
-    float2 w1 = 1 + f * f * (-2.5 + 1.5 * f);
-    float2 w2 = f * (0.5 + f * (2 - 1.5 * f));
-    float2 w3 = f * f * (-0.5 + 0.5 * f);
-    float2 w12 = w1 + w2;
-    float2 p0 = (mid - 1) / size, p12 = (mid + w2 / w12) / size, p3 = (mid + 2) / size;
-    float4 c = last.SampleLevel(float2(p12.x, p12.y), 0) * w12.x * w12.y;
-    c += last.SampleLevel(float2(p12.x, p0.y), 0) * w12.x * w0.y;
-    c += last.SampleLevel(float2(p0.x, p12.y), 0) * w0.x * w12.y;
-    c += last.SampleLevel(float2(p3.x, p12.y), 0) * w3.x * w12.y;
-    c += last.SampleLevel(float2(p12.x, p3.y), 0) * w12.x * w3.y;
-    float all = w12.x * w12.y + w12.x * w0.y + w0.x * w12.y + w3.x * w12.y + w12.x * w3.y;
-    return max(c / all, 0);
+    float2 a, b, d, e, cx, cy;
+    six(f.x, a.x, b.x, cx, d.x, e.x);
+    six(f.y, a.y, b.y, cy, d.y, e.y);
+    float2 c = float2(cx.x + cx.y, cy.x + cy.y);
+    float2 pa = (mid - 2) / size, pb = (mid - 1) / size, pc = (mid + float2(cx.y, cy.y) / c) / size, pd = (mid + 2) / size, pe = (mid + 3) / size;
+    float4 sum = last.SampleLevel(pc, 0) * c.x * c.y;
+    sum += last.SampleLevel(float2(pa.x, pc.y), 0) * a.x * c.y;
+    sum += last.SampleLevel(float2(pb.x, pc.y), 0) * b.x * c.y;
+    sum += last.SampleLevel(float2(pd.x, pc.y), 0) * d.x * c.y;
+    sum += last.SampleLevel(float2(pe.x, pc.y), 0) * e.x * c.y;
+    sum += last.SampleLevel(float2(pc.x, pa.y), 0) * c.x * a.y;
+    sum += last.SampleLevel(float2(pc.x, pb.y), 0) * c.x * b.y;
+    sum += last.SampleLevel(float2(pc.x, pd.y), 0) * c.x * d.y;
+    sum += last.SampleLevel(float2(pc.x, pe.y), 0) * c.x * e.y;
+    sum += last.SampleLevel(float2(pb.x, pb.y), 0) * b.x * b.y;
+    sum += last.SampleLevel(float2(pd.x, pb.y), 0) * d.x * b.y;
+    sum += last.SampleLevel(float2(pb.x, pd.y), 0) * b.x * d.y;
+    sum += last.SampleLevel(float2(pd.x, pd.y), 0) * d.x * d.y;
+    float all = (a.x + b.x + c.x + d.x + e.x) * c.y + (a.y + b.y + d.y + e.y) * c.x + (b.x + d.x) * (b.y + d.y);
+    return max(sum / all, 0);
 }
 
 // Moves `c` toward the middle of a box until it is inside.
@@ -66,7 +87,8 @@ float3 into_box(float3 c, float3 middle, float3 reach)
 // together with the faint dips that it makes beside it. Without those, a line lags a third of a pixel behind. Beside
 // something very bright the dips would show as a dark rim, so they have a limit. The sign of the number tells which side
 // the dips are on: it is negative for a thing that is darker than what is around it.
-static const float LOCKS = 31, ZONES = 63, ZONE_STEP = 21, DEEPEST_DIP = 0.1;
+static const float BLUR_OF_A_READ = 0.1;
+static const float LOCKS = 31, ZONES = 63, ZONE_STEP = 21, DEEPEST_DIP = 0.1, CLUTTER = 0.3;
 float packed(float lock, float zone, float side) { return (round(saturate(lock) * LOCKS) * (ZONES + 1) + clamp(round(zone), 0, ZONES)) * side; }
 float lock_of(float x) { return floor(abs(x) / (ZONES + 1)) / LOCKS; }
 float zone_of(float x) { return abs(x) - floor(abs(x) / (ZONES + 1)) * (ZONES + 1); }
@@ -165,6 +187,7 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     float3 samples[9];
     float depths[9];
     float3 low = 1e9, high = -1e9, m1 = 0, m2 = 0;
+    float3 darkest = 1e9, lightest = 0;     // in red, green and blue
     float nearest = -1, farthest = 1e9;
     int2 at_nearest = near;
     float reactive = 0;
@@ -174,6 +197,8 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         float3 s = TEXEL(solid, p, frame.size.zw).rgb;
         reactive = max(reactive, luminance(abs(c - s)) / (luminance(max(c, s)) + 0.05 / k));
         c = squeeze(c, k);
+        darkest = min(darkest, c);
+        lightest = max(lightest, c);
         if (!boxed_in_rgb) c = to_ycc(c);
         samples[i] = c;
         low = min(low, c);
@@ -186,6 +211,7 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         if (d > nearest) { nearest = d; at_nearest = p; }
     }
     m1 /= 9;
+    bool rims = farthest < nearest * 0.98;     // things at more than one distance
     float3 spread = sqrt(max(m2 / 9 - m1 * m1, 0));
 
     // Where it was a frame ago. The nearest neighbour decides, so an edge moves with the thing in front.
@@ -207,7 +233,7 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     float slope = min(abs(depths[1] - depths[4]), abs(depths[7] - depths[4])) + min(abs(depths[3] - depths[4]), abs(depths[5] - depths[4]));
     float slack = (alone > 0.1 ? 0.15 : 0.04) * expected + min(slope * 2, 0.5 * expected) + 1e-5;
     float lock = 0, zone = 0, thin = 0, far_thin = 0, side = 1;
-    bool same = false;
+    bool same = false, met = false;
     if (usable) {
         float2 half_texel = 0.5 / out_size;
         float4 d0 = past.GatherRed(before - half_texel), d1 = past.GatherRed(before + half_texel);
@@ -229,7 +255,8 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
                 speed = length((before - uv) * out_size);
                 lock = lock_at(before, out_size, far_thin, 0.04 * far_thin);
                 same = true;
-                if (nearest < thin * 0.98 && lock > 0.02) { nearest = thin; key = held_key; }
+                met = nearest >= thin * 0.98;
+                if (!met && lock > 0.02) { nearest = thin; key = held_key; }
             } else {
                 zone = 0;
                 thin = 0;
@@ -240,7 +267,12 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
 
     // The new light: the samples around, each by how near it lies to the middle of this pixel.
     float4 old = usable ? history(before, out_size) : 0;
-    float n = same ? min(old.a, lerp(mine.keep.x, mine.keep.y, saturate(speed * 0.5))) : 0;
+    // Each read between the pixels of the past blurs it, most halfway between two. So the farther between them it falls,
+    // the fewer frames are kept. After Yang and others, "Amortized Supersampling", 2009.
+    float2 between = frac(before * out_size - 0.5);
+    between = 4 * between * (1 - between);
+    float most = min(lerp(mine.keep.x, mine.keep.y, saturate(speed * 0.5)), 1 / (BLUR_OF_A_READ * (between.x + between.y) + 1e-4));
+    float n = same ? min(old.a, most) : 0;
     // Until there is a past, a wider filter hides the steps.
     float sharp = lerp(1.1, 6, saturate(n / 8));
     float3 fresh = 0;
@@ -290,9 +322,19 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         if (!boxed_in_rgb) was = to_ycc(was);
         float3 a = max(low, m1 - spread * mine.keep.z), b = min(high, m1 + spread * mine.keep.z);
         float3 fit = into_box(was, (a + b) * 0.5, (b - a) * 0.5);
-        float3 dip = side > 0 ? max(was, low * (1 - DEEPEST_DIP)) : min(was, high * (1 + DEEPEST_DIP));
+        // Where this frame has met the thin thing, its own colour is among the neighbours and is a limit too. So are they
+        // where they hold dark and light at once, as leaves with gaps of sky do: what lies beyond both is the filter's.
+        // A wall of light and dark tiles holds both at one distance, and a wire before it would get gaps from this limit.
+        // And the filter adds nothing where the past was read right at its pixels, as it is at rest.
+        met = met || (rims && between.x + between.y > 0.01 && high.x - low.x > CLUTTER * high.x);
+        float3 dip = was;
+        if (side > 0 || met) dip = max(dip, low * (1 - DEEPEST_DIP));
+        if (side < 0 || met) dip = min(dip, high * (1 + DEEPEST_DIP));
         was = boxed_in_rgb ? dip : float3(dip.x, was.yz);
         fit = lerp(fit, was, kept * (1 - reactive));
+        // The corners of a box of brightness and colour hold colours that none of the neighbours comes near, such as a
+        // dark green without any blue. They are cut off, but where a thin thing may have been missed.
+        if (!boxed_in_rgb && (kept == 0 || met)) fit = to_ycc(clamp(from_ycc(fit), darkest * (1 - DEEPEST_DIP * kept), lightest * (1 + DEEPEST_DIP * kept)));
         n *= 1 - 0.7 * saturate(reactive * 2);
         result = lerp(fit, fresh, closest / (n + closest));
     }

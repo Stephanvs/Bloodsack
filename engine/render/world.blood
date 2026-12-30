@@ -57,9 +57,13 @@ fn Cover.numbers(c: Cover) -> (u32, f32) {
 @derive(Copy)
 priv struct Loaded { first: u64, count: u64, middle: math.Vec3, radius: f32, bends: bool, box: math.Aabb = math.Aabb.EMPTY }
 
-/// A run in the list of visible instances.
+/// A run in the list of visible instances. The last `mirrored` of them are mirrored, so what the camera sees of them has to
+/// be drawn with `gpu.GraphicsSpec.mirrored`. The runs of the shadow maps do not tell, because those show both sides.
 @derive(Copy)
-pub struct Run { pub first: u32 = 0, pub count: u32 = 0 }
+pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
+
+/// The bit of a mirrored copy in word 34 of an instance.
+const MIRRORED: u32 = 2
 
 /// What the GPU knows of the scene. Later passes read the buffers.
 pub struct World {
@@ -93,6 +97,8 @@ pub struct World {
     /// Instances and lights in this frame.
     pub count: u64 = 0
     pub light_count: u64 = 0
+    /// How many of the instances are mirrored: those with an odd number of axes along which their size is below 0.
+    pub mirrored: u64 = 0
 
     /// The first one has no parts. It stands in for a model that is still on its way.
     priv models: Vec<Loaded> = [Loaded { first: 0, count: 0, middle: math.Vec3.ZERO, radius: 0.0, bends: false }]
@@ -122,6 +128,8 @@ pub struct World {
     priv asked: u64 = 0
     priv asked_for: u32 = 0
     priv shown: Vec<u32> = []
+    /// See `World.mirrored_last`.
+    priv aside: Vec<u32> = []
     priv runs: Vec<Run> = []
     priv starts: Vec<u64> = []
     /// What `lights` holds, 16 words each.
@@ -278,6 +286,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     }
     let n = scene.draws3.len()
     w.count = n
+    w.mirrored = 0
     w.starts.clear()
     for _ in 0..w.models.len() + 1 { w.starts.push(0) }
     for d in scene.draws3 { w.starts[ids[d.model.to_u64()] + 1] += 1 }
@@ -303,7 +312,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         next[id] += 1
         let m = w.models[id]
         let at = slot * INSTANCE_WORDS
-        let rows = rows_of(d.pos, d.rotation, d.scale)
+        let rows = rows_of(d.pos, d.rotation, d.stretch.scale(d.scale))
         let out: [u32] = w.words.items.slice_mut(at, at + INSTANCE_WORDS)
         for k in 0..12u64 { out[k] = rows[k].to_bits() }
         // Last frame it was most likely in the same slot.
@@ -325,7 +334,7 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         out[24] = x.to_bits()
         out[25] = y.to_bits()
         out[26] = z.to_bits()
-        let radius = m.radius * d.scale.abs()
+        let radius = m.radius * d.scale.abs() * std.num.max(d.stretch.x.abs(), std.num.max(d.stretch.y.abs(), d.stretch.z.abs()))
         out[27] = radius.to_bits()
         w.balls[slot] = math.Vec4 { x, y, z, w: radius }
         out[28] = id.to_u32()
@@ -336,7 +345,11 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         let first = if bent { (REST * 3).to_u32() + d.first_joint } else { 0 }
         out[32] = first
         out[33] = if bent && before is .Some(b) && w.last_firsts[b] != 0 { now_rows + w.last_firsts[b] } else { first }
-        out[34] = 0
+        // Each axis along which the size is below 0 turns its corners around once more.
+        let size = d.stretch.scale(d.scale)
+        let mirrored = ((size.x < 0.0) != (size.y < 0.0)) != (size.z < 0.0)
+        out[34] = if mirrored { MIRRORED } else { 0 }
+        if mirrored { w.mirrored += 1 }
         out[35] = (d.key >> 32).to_u32()
         out[36] = w.tones.light(d.color.r).to_bits()
         out[37] = w.tones.light(d.color.g).to_bits()
@@ -353,17 +366,17 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     }
 }
 
-/// The top three rows of the matrix that turns, scales and moves.
+/// The top three rows of the matrix that turns, scales along the model's own axes, and moves.
 @inline
-priv fn rows_of(p: math.Vec3, q: math.Quat, s: f32) -> [f32; 12] {
+priv fn rows_of(p: math.Vec3, q: math.Quat, s: math.Vec3) -> [f32; 12] {
     let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z)
     let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2)
     let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2)
     let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2)
     [
-        (1.0 - yy - zz) * s, (xy - wz) * s, (xz + wy) * s, p.x,
-        (xy + wz) * s, (1.0 - xx - zz) * s, (yz - wx) * s, p.y,
-        (xz - wy) * s, (yz + wx) * s, (1.0 - xx - yy) * s, p.z,
+        (1.0 - yy - zz) * s.x, (xy - wz) * s.y, (xz + wy) * s.z, p.x,
+        (xy + wz) * s.x, (1.0 - xx - zz) * s.y, (yz - wx) * s.z, p.y,
+        (xz - wy) * s.x, (yz + wx) * s.y, (1.0 - xx - yy) * s.z, p.z,
     ]
 }
 
@@ -481,7 +494,8 @@ priv fn World.choose(mut w: World, view: View) {
                 let balls: [math.Vec4] = w.balls.view_of()[from_..to]
                 for i in 0..balls.len() { if planes.touch(balls[i].truncate(), balls[i].w) { w.shown.push((from_ + i).to_u32()) } }
             }
-            w.runs.push(Run { first: first.to_u32(), count: (w.shown.len() - first).to_u32() })
+            let mirrored = if v == 0 && w.mirrored > 0 { w.mirrored_last(first) } else { 0 }
+            w.runs.push(Run { first: first.to_u32(), count: (w.shown.len() - first).to_u32(), mirrored })
         }
     }
     // Glass is drawn one by one, so each gets a place of its own at the end of the list.
@@ -498,6 +512,24 @@ priv fn World.choose(mut w: World, view: View) {
     }
     w.glass.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
 }
+
+/// Moves the mirrored ones behind the others in the list from `first` on, and says how many they are.
+priv fn World.mirrored_last(mut w: World, first: u64) -> u32 {
+    w.aside.clear()
+    let to = first
+    for i in first..w.shown.len() {
+        let x = w.shown[i]
+        if w.is_mirrored(x) { w.aside.push(x) } else {
+            w.shown[to] = x
+            to += 1
+        }
+    }
+    for k in 0..w.aside.len() { w.shown[to + k] = w.aside[k] }
+    w.aside.len().to_u32()
+}
+
+/// Whether the instance at this place is mirrored.
+fn World.is_mirrored(w: World, i: u32) -> bool { w.words[i.to_u64() * INSTANCE_WORDS + 34] & MIRRORED != 0 }
 
 /// Makes sure that `staging` takes `bytes` before its next `flush`. Each upload may begin with a gap of 512 bytes.
 pub fn World.make_room(mut w: World, mut g: gpu.Gpu, bytes: u64) needs { gpu.Driver } fails { gpu.Error } {
