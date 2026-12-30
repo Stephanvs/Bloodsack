@@ -58,7 +58,8 @@ void bounce_draw_cs(uint3 id : SV_DispatchThreadID)
     float3 way = x * r * cos(turn) + y * r * sin(turn) + n * sqrt(max(1 - a, 0));
     float distance;
     bool back;
-    float3 light = light_along(p + n * (0.002 + 0.0005 * d), way, false, seed, distance, back);
+    float3 facing;
+    float3 light = light_along(p + n * (0.002 + 0.0005 * d), way, false, seed, distance, back, facing);
     Held now;
     now.at = p + way * (distance >= 1000 ? 100000 : distance);
     now.normal = fold_bits(-way);

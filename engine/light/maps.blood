@@ -63,8 +63,17 @@ priv fn budget(t: Tier) -> u64 { match t { .High => 6, .Medium => 3, .Low => 1 }
 /// shadow that is late. Larger blocks belong to lamps that show more.
 priv fn head_start(b: Block, serves: bool) -> u32 { (if serves { 0 } else { 6 }) + (if b.side >= 512 { 4 } else if b.side >= 256 { 2 } else { 0 }) }
 
-/// The most frames that a block can wait for its map: one round of all blocks, and the largest head start of others.
-fn longest_wait(t: Tier, blocks: u64) -> u64 { (blocks + budget(t) - 1) / budget(t) + 10 }
+/// How many of the maps of a frame go to lamps that have none, when there are such. The flash of a gun is over before its turn
+/// would come. In `.Low`, with one map a frame, it is every second frame.
+priv fn kept_for_missing(t: Tier, frame: u64) -> u64 { if t == .Low { frame % 2 } else { 1 } }
+
+/// The most frames that a block can wait for its map: the largest head start of others, and one round of all blocks with what
+/// is left of the budget.
+fn longest_wait(t: Tier, blocks: u64) -> u64 {
+    if t == .Low { return 2 * (blocks + 10) }
+    let each = budget(t) - 1
+    (blocks + each - 1) / each + 10
+}
 
 /// Gives blocks to lamps, and picks those to draw: the ones that have waited longest, with a small head start for what matters
 /// more. A head start is worth some frames and no more, so everything gets its turn.
@@ -79,10 +88,13 @@ fn State.choose_maps(mut s: State, w: render.World, eye: math.Vec3, fresh: bool)
     }
     wants.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
     // Lamps of a lower rank than this keep no block.
-    let ranked = std.num.min(wants.len(), s.atlas.blocks.len() * 4 / 3 + 1)
+    let ranked = std.num.min(wants.len(), kept_until(s.atlas.blocks.len()))
     s.atlas.follow([stand_of(w, x.0) for x in wants[0..ranked]])
     s.atlas.give(wants)
     let todo: Vec<(u32, u32, u64)> = []
+    let missing: Vec<(u32, u64)> = []
+    // Whose map is still used by the lamp of another block, and of which.
+    let users: Map<u64, u64> = Map.new()
     for b in 0..s.atlas.blocks.len() {
         let x = s.atlas.blocks[b]
         if x.drawn && !x.touched && s.watch.moved.any({ m => near(x.at, x.range, m) }) { x.touched = true }
@@ -90,20 +102,43 @@ fn State.choose_maps(mut s: State, w: render.World, eye: math.Vec3, fresh: bool)
             x.had = stand_of(w, i)
             if x.is_right(x.had) { x.waits = 0 } else {
                 x.waits += 1
-                todo.push((x.waits + head_start(x, x.serves(x.had)), x.waits, b))
+                let serves = x.serves(x.had) && x.has_sides(x.had)
+                if !serves { if s.atlas.left_behind(x.had) is .Some(k) { let _ = users.put(k, b) } else { missing.push((x.waits, b)) } }
+                todo.push((x.waits + head_start(x, serves), x.waits, b))
             }
         }
         s.atlas.blocks[b] = x
     }
     // Between equals the one that has really waited longer goes first, or a head start would be worth a frame more.
     todo.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } }
-    if !fresh && todo.len() > budget(s.how.tier) { todo.truncate(budget(s.how.tier)) }
+    let most = budget(s.how.tier)
+    if !fresh && todo.len() > most {
+        // Those that have no map at all, the longest wait first, go before the rest of the queue.
+        missing.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+        missing.truncate(kept_for_missing(s.how.tier, s.frames))
+        let picked: Vec<u64> = []
+        for m in missing { s.pick(m.1, users, missing.len(), mut picked) }
+        for x in todo { if picked.len() < most && !picked.contains(x.2) { s.pick(x.2, users, most, mut picked) } }
+        todo = [(0u32, 0u32, b) for b in picked]
+    }
     s.maps_drawn = todo.len()
     s.jobs.clear()
     for t in todo {
         let had = s.atlas.blocks[t.2].had
         s.atlas.blocks[t.2] = Block { drawn: true, followed: true, at: had.at, range: had.range * SPARE, faces: had.faces, touched: false, waits: 0, ..s.atlas.blocks[t.2] }
         for face in 0..6u64 { s.jobs.push(MapDraw { block: t.2, face, model: had.lamp.to_u64(), first: 0, count: 0, wipe: true }) }
+    }
+}
+
+/// Picks a block to draw. When the map in it is still used by a lamp that has got another block, that one is drawn as well,
+/// or in its place when there is no room for both. So no lamp loses its map to another before it has a new one.
+priv fn State.pick(s: State, b: u64, users: Map<u64, u64>, most: u64, mut picked: Vec<u64>) {
+    let chain: Vec<u64> = [b]
+    while users.lookup(chain[chain.len() - 1]) is .Some(k) && !chain.contains(k) && !picked.contains(k) { chain.push(k) }
+    // The last one hurts nobody. The others follow while there is room.
+    while chain.len() > 0 && picked.len() < most {
+        picked.push(chain[chain.len() - 1])
+        chain.truncate(chain.len() - 1)
     }
 }
 
@@ -149,13 +184,10 @@ fn State.name_cubes(mut s: State) -> Vec<f32> {
     for i in 0..s.atlas.blocks.len() {
         let b = s.atlas.blocks[i]
         let .Some(l) = b.lamp else { continue }
-        // `had` is that lamp as it stands now. When it has just got a larger block, nothing is drawn there yet. Until then a map
-        // that it left behind at this very place does as well.
-        if !b.serves(b.had) {
-            let left = for x in s.atlas.blocks { if x.lamp is .None && x.drawn && x.at == b.had.at && b.had.range <= x.range && b.had.faces & (x.faces ^ 63) == 0 { break Option.Some(x) } } else { Option.None }
-            let .Some(x) = left else { continue }
-            b = x
-        }
+        // `had` is that lamp as it stands now. When it has just got another block, nothing is drawn there yet. Until then a map
+        // that was drawn at this very place does as well, in whatever block it still is.
+        if !(b.serves(b.had) && b.has_sides(b.had)) && s.atlas.left_behind(b.had) is .Some(k) { b = s.atlas.blocks[k] }
+        if !b.serves(s.atlas.blocks[i].had) { continue }
         let _ = cube_of.put(l, (out.len() / 8).to_u32())
         for x in [b.at.x, b.at.y, b.at.z, std.num.max(b.range, LAMP_NEAR * 2.0), b.x.to_f32(), b.y.to_f32(), b.side.to_f32(), 1.0 / s.atlas.side.to_f32()] { out.push(x) }
     }
@@ -245,7 +277,7 @@ fn draw_maps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Fr
             p.viewport(x.to_f32(), y.to_f32(), b.side.to_f32(), b.side.to_f32())
             p.scissor(x.to_i32(), y.to_i32(), b.side.to_i32(), b.side.to_i32())
             p.bind(wipe)
-            p.draw(3)
+            p.draw(3, instances: if b.faces >> j.face.to_u32() & 1 != 0 { 1 } else { 2 })
             c.vertex_uniform(1, gpu.matrix(side_matrix(b.at, j.face, b.range)))
             continue
         }

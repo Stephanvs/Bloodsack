@@ -31,6 +31,7 @@ void bounce_rays_cs(uint3 id : SV_DispatchThreadID)
     uint seed = scramble(pixel.x + pixel.y * 4099 + frame_no * 104729);
     float distance;
     bool back;
-    float3 light = light_along(p + n * (0.002 + 0.0005 * d), way, false, seed, distance, back);
+    float3 facing;
+    float3 light = light_along(p + n * (0.002 + 0.0005 * d), way, false, seed, distance, back, facing);
     bounce[id.xy] = float4(min(light * frame.expose.x, 1000), distance);
 }

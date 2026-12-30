@@ -65,7 +65,8 @@ float4 around_fs(Cover i) : SV_Target
     even = rays ? light / whole : 0;
     if (ours < 1) {
         float4 there = field_answer(field, field_map, reach_map, environment, at, n, normalize(n + bent * 0.5), view);
-        even = lerp(even, there.rgb * min(free, g.w) * frame.expose.x, rays ? (1 - ours) * smoothstep(0.25, 0.6, there.a) : 1);
+        // The points know the walls near them already. What they miss is small, so only a part of the shade counts.
+        even = lerp(even, there.rgb * sqrt(min(free, g.w)) * frame.expose.x, rays ? (1 - ours) * smoothstep(0.25, 0.6, there.a) : 1);
     }
     if (mine.numbers.y == 1) return float4(even, 1);
     if (mine.numbers.y == 2) return float4(free, free, free, 1);

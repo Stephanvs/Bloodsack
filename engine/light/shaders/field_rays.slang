@@ -2,8 +2,8 @@
 #include "found.slangh"
 
 FOUND_BUFFERS(2, 3, 4, 5, 6, 7)
-COMPUTE_READ(StructuredBuffer<float4>, found_last, 8);
-COMPUTE_WRITE(RWStructuredBuffer<float4>, found, 0);
+COMPUTE_READ(StructuredBuffer<uint4>, found_last, 8);
+COMPUTE_WRITE(RWStructuredBuffer<uint4>, found, 0);
 
 // Even directions over the whole sphere, turned as one from frame to frame.
 float3 spiral(uint i, uint n, float3 axis, float turn)
@@ -28,7 +28,7 @@ void field_rays_cs(uint3 id : SV_DispatchThreadID)
     uint frame_no = uint(field.more.y);
     uint slot = point_ * rays + id.x;
     if (!takes_turn(field, level)) {
-        found[slot] = id.x < WATCH ? found_last[slot] : float4(0, 0, 0, -1);
+        found[slot] = id.x < WATCH ? found_last[slot] : pack_found(0, -1, float3(0, 1, 0));
         return;
     }
     uint k = point_ % count;
@@ -44,7 +44,8 @@ void field_rays_cs(uint3 id : SV_DispatchThreadID)
     uint seed = scramble(slot * 31 + (watches ? 0 : frame_no * 104729));
     float distance;
     bool back;
-    float3 light = light_along(at, way, watches, seed, distance, back);
+    float3 normal;
+    float3 light = light_along(at, way, watches, seed, distance, back, normal);
     // The back of a surface: the point is inside something, and what it sees there is no light.
-    found[slot] = back ? float4(0, 0, 0, -2 - distance) : float4(light, distance);
+    found[slot] = back ? pack_found(0, -2 - distance, normal) : pack_found(light, distance, normal);
 }

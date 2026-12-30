@@ -50,9 +50,9 @@ RTX 3090 shared with other work, Direct3D 12. Vulkan gives the same means to fou
 | | High | Medium | Low | Noise of the truth |
 |---|---|---|---|---|
 | Direct light, mean FLIP of 13 scenes | 0.074 | 0.074 | 0.079 | 0.034 |
-| Bounced light, mean FLIP of 7 scenes | 0.116 | 0.115 | 0.236 | 0.058 |
+| Bounced light, mean FLIP of 7 scenes | 0.091 | 0.088 | 0.182 | 0.058 |
 | How open surfaces are, mean FLIP of 7 scenes | 0.123 | 0.135 | 0.204 | 0.016 |
-| Whole picture, mean FLIP of 7 scenes | 0.123 | 0.121 | 0.197 | 0.047 |
+| Whole picture, mean FLIP of 7 scenes | 0.103 | 0.100 | 0.165 | 0.047 |
 | All light passes, `street` with 1,000 lamps, ms | 9.2 | 6.4 | 4.9 | |
 | All light passes, `doorway`, ms | 6.2 | 4.2 | 3.1 | |
 | Frames until the next room has 90 % of a new lamp's light | 28 | 22 | 28 | |
@@ -83,13 +83,37 @@ In a still picture `medium` is as good as `high`. The difference is noise in har
 
 | Of `high` | Value |
 |---|---|
-| `quality`, mean FLIP of all layers, with `tube` and `panel` | 0.109 |
+| `quality`, mean FLIP of all layers, with `tube` and `panel` | 0.098 |
 | Edges of the sun's shadows, mean distance from a straight line | 0.08 pixels |
-| Flicker under a moving lamp, and in a moving view against a standing one | 0.0021, and 0.0148 against 0.0153 |
-| Trails under a moving lamp | 0.0001 |
+| Flicker under a moving lamp, and in a moving view against a standing one | 0.0022, and 0.0118 against 0.0122 |
+| Trails under a moving lamp | 0.017 |
 | Light through walls of 50 mm, and of 100 mm | 0.0001 %, and less than 0.0001 % |
-| The same in the `low` tier | 0.34 %, and 0.14 % |
+| The same in the `low` tier | 0.43 %, and 0.18 % |
 | `blood bench engine/light`: 1,000 lamps sorted, 1,000 instances in a tree | 0.17 ms, 1.8 ms |
+
+## Light that bounces more than once
+
+A ray from a pixel lands on a wall, and asks a point of the light field what light falls there. The point stands up to half a metre in front of the wall, where it is brighter: a room's walls are lit from inside, and the point is farther inside. In a closed room that made each bounce after the first about 7 % too bright.
+
+So the point works out what falls on the wall behind it. Its own rays tell it how far away the wall is, and each ray counts as the wall would see what it met. The wall itself is left out, or it would light itself a little more with each bounce.
+
+`engine/light/furnace_tests.blood` works this out on the processor for simple rooms, with the true light beside it:
+
+| Room | One bounce through the field, before | After |
+|---|---|---|
+| Closed, a lamp in the middle | 1.06 | 1.01 |
+| Closed, a tube | 1.06 | 1.01 |
+| The box of Cornell | 1.10 | 1.05 |
+| Thin columns, a lamp 35 centimetres from one | 1.25 | 1.23 |
+
+| Mean FLIP | Before | After |
+|---|---|---|
+| Bounced light, 7 scenes | 0.116 | 0.091 |
+| Whole picture, `high`, `medium`, `low` | 0.123, 0.121, 0.197 | 0.103, 0.100, 0.165 |
+
+A part of this comes from `panel`. The path tracer's panels are black boards, and the scene now has such a board for the engine too.
+
+What did not help: twice as many directions for each point, and rounding fairly where the running mean is stored. That one gives back light that 16-bit floats lose, and makes the whole picture 0.105.
 
 ## 4,096 lamps
 
@@ -103,7 +127,7 @@ Scene `crowded`, `high`, 2560 by 1440, Direct3D 12, medians of runs in which not
 | Rays of the light field and of `light around` share their ways | 7.7 | 2.7 |
 | While nothing changes, the work is done in turns | 5.9 | 2.75 |
 
-While the world changes the passes take 7.6 ms. Steps 1 and 3 gave the same pictures to the last bit. Step 2 is 0.0007 away in FLIP, and the picture at rest 0.0197. Two pictures 200 frames apart differ by 0.0212 without any of this.
+While the world changes the passes take 7.8 ms. Steps 1 and 3 gave the same pictures to the last bit. Step 2 is 0.0007 away in FLIP, and the picture at rest 0.0197. Two pictures 200 frames apart differ by 0.0212 without any of this.
 
 What is left is the light itself: 24 lamps on each of 3.7 million pixels are 88 million shadings a frame.
 
@@ -123,9 +147,9 @@ The layer turns about 1,000 triangles a frame into trees. A tree over 20,000 at 
 
 - Smooth surfaces do not show what glows near them: the road in `street` should mirror the shop windows.
 - The shadow in the narrow corner behind the tall block of `cornell` is too light, and the floor there has faint stripes.
-- Light that has bounced more than once is too bright. Mean light over the true one: `mover` 1.01, `columns` 1.02, `cornell` 1.04, `tube` 1.06, `doorway` 1.10, `panel` 1.22, and `street` 0.89. The first bounce alone is right: `panel` 0.99, `tube` 1.01, `cornell` 1.02. With exactly two, the second is 1.27, 1.09 and 1.09 times the true one. It does not go away with more directions in the light field.
+- Bounced light is not exact. Mean light over the true one: `panel` 1.00, `mover` 1.01, `tube` 1.02, `columns` 1.03, `cornell` 1.04, `doorway` 1.06, and `street` 0.92. See the next chapter.
 - The shadow under a panel that is larger than what throws it is too dark, because its map is drawn from the panel's middle.
 - `openness` differs most where something thin stands before a far wall.
 - Edges of boxes show a faint light line, one pixel wide and about 15 of 255 brighter.
 - With a lamp very near a surface, bounced light shows soft blotches that move slowly.
-- A camera that moves through a still world sees a little more noise in bounced light than before the work was done in turns: 14 % off, and 11 % then. A frame drawn from a standstill is 13 % off.
+- A camera that moves through a still world sees a little more noise in bounced light than before the work was done in turns: 12 % off, and 11 % then. A frame drawn from a standstill is 11 % off.

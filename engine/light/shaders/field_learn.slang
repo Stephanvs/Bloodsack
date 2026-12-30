@@ -6,8 +6,8 @@ COMPUTE_UNIFORM(Field, field, 1);
 struct Mine { float4 numbers; };   // the first row to work on
 COMPUTE_UNIFORM(Mine, mine, 2);
 COMPUTE_SAMPLED(Sampler2D, last, 0);
-COMPUTE_READ(StructuredBuffer<float4>, found, 1);
-COMPUTE_READ(StructuredBuffer<float4>, found_last, 2);
+COMPUTE_READ(StructuredBuffer<uint4>, found, 1);
+COMPUTE_READ(StructuredBuffer<uint4>, found_last, 2);
 COMPUTE_WRITE(RWTexture2D<float4>, now, 0);
 
 float3 spiral(uint i, uint n, float3 axis, float turn)
@@ -23,6 +23,9 @@ float3 spiral(uint i, uint n, float3 axis, float turn)
 // The ways of a frame's rays, which all points share. Each group works them out once.
 static const uint MOST_RAYS = 64;
 groupshared float3 ways[MOST_RAYS];
+
+// How far a ray went. A negative number says that it met the back of a surface.
+float length_of(float w) { return w < 0 ? max(-2 - w, 0) : w; }
 
 void learn(uint2 id, uint index, float side, float2 size, bool light)
 {
@@ -48,20 +51,49 @@ void learn(uint2 id, uint index, float side, float2 size, bool light)
     uint rays = uint(field.more.x);
     uint k = c.x + GRID.x * (c.y + GRID.y * c.z) + level * GRID.x * GRID.y * GRID.z;
     uint first = k * (rays + WATCH) + WATCH;
-    if (found[first].w == -1) { now[id] = fresh ? float4(0, 0, 0, 0) : old; return; }
+    if (found_reach(found[first]) == -1) { now[id] = fresh ? float4(0, 0, 0, 0) : old; return; }
     float3 way = texel_way(id % uint(side), side);
     float space = field.level[level].w;
     float3 sum = 0;
     float whole = 0, backs = 0;
+    // A wall asks the point for the light that falls on the wall, and the point stands in front of it, on average half
+    // a step of the grid. There it is brighter: about 7 % in a closed room, and again with each bounce. So the point works out
+    // what falls on the wall behind it. How far away that is, its own rays say.
+    float behind = 0;
+    if (light) {
+        float near = 0, asked = 0;
+        [loop] for (uint i = 0; i < rays; i++) {
+            float c = -dot(way, ways[i]);
+            float t = length_of(found_reach(found[first + i])) * c;
+            // No wall that is farther away asks this point.
+            if (c <= 0 || t > 1.8 * space) continue;
+            float w = pow(c, 32);
+            near += t * w;
+            asked += w;
+        }
+        behind = asked > 0.01 ? near / asked : 0;
+    }
     [loop] for (uint i = 0; i < rays; i++) {
-        float4 f = found[first + i];
+        uint4 record = found[first + i];
+        float far = found_reach(record);
         float cosine = dot(way, ways[i]);
-        if (f.w < 0) backs += 1;
-        float w = light ? max(cosine, 0) : pow(max(cosine, 0), 48);
+        if (far < 0) backs += 1;
+        float w;
+        if (light) {
+            // The same piece of wall seen from there: at another angle, and larger or smaller. The wall itself is left out.
+            // The directions of the texels lean against its normal, so half of it would seem to stand in front and light
+            // it, more with each bounce.
+            float t = length_of(far);
+            float3 to = ways[i] * t + way * behind;
+            float r2 = max(dot(to, to), 1e-6);
+            float3 m = found_normal(record);
+            if (dot(m, way) > 0.6 && abs(dot(m, to)) < 0.16 * space) continue;
+            w = max(dot(to, way) / sqrt(r2) - 0.03 * saturate(behind / (0.1 * space)), 0) * min(t * t / r2, 8);
+        } else w = pow(max(cosine, 0), 48);
         if (w <= 0) continue;
         // The back of a wall is near, so nothing past it is seen.
-        float d = min(f.w < 0 ? max(-2 - f.w, 0) * 0.2 : f.w, space * 2.6);
-        sum += (light ? f.rgb : float3(d, d * d, 0)) * w;
+        float d = min(far < 0 ? length_of(far) * 0.2 : far, space * 2.6);
+        sum += (light ? found_light(record) : float3(d, d * d, 0)) * w;
         whole += w;
     }
     float3 mean = whole > 1e-4 ? sum / whole * (light ? field.more3.y : 1) : (fresh ? 0 : old.rgb);
@@ -73,8 +105,8 @@ void learn(uint2 id, uint index, float side, float2 size, bool light)
     if (light) {
         float now_all = 0, before = 0;
         [loop] for (uint i = 0; i < WATCH; i++) {
-            now_all += luminance(found[first - WATCH + i].rgb);
-            before += luminance(found_last[first - WATCH + i].rgb);
+            now_all += luminance(found_light(found[first - WATCH + i]));
+            before += luminance(found_light(found_last[first - WATCH + i]));
         }
         float change = clamp((now_all - before) / max(max(now_all, before), 1e-6), -0.9, 0.9);
         // It rises at once, and fades over some frames, because light goes on bouncing after the lamp has changed.
