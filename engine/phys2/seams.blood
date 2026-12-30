@@ -1,0 +1,157 @@
+/// Seams: floors and walls that are made of several colliders side by side.
+///
+/// Where two boxes of a floor meet, each has a side that nothing can reach, because the other one is
+/// there. A body that slides over the seam, a hair deeper than the surface, would still be pushed by such
+/// a side, and hop or stop dead. So every edge of a fixed polygon knows where a neighbour covers it, and
+/// a push from a covered place is given back to the edge that is open there.
+namespace phys2
+
+/// Works out which edges of a fixed collider are covered near their two ends: bit `2 i` for the start of
+/// edge `i` and `2 i + 1` for its end. `found` and `walk` are scratch.
+priv fn seams_of(s: Space, k: u32, mut walk: Vec<u32>, mut found: Vec<u32>) -> u32 {
+    let c = s.colliders[k.to_u64()]
+    let shape = s.shapes[k.to_u64()]
+    if c.leaf == NONE || c.sensor || c.one_way || shape.chained || shape.count < 3 || shape.radius > 0.0 || !(s.bodies[c.body.to_u64()].kind is .Fixed) { return 0 }
+    found.clear()
+    tree_query(s.still, s.fats[k.to_u64()], mut walk, mut found)
+    if found.len() < 2 { return 0 }
+    let pose = s.bodies[c.body.to_u64()].pose
+    let near = 2.0 * slop_of(s.config)
+    let bits: u32 = 0
+    let n = shape.count.to_u64()
+    for i in 0..n {
+        let a = shape.corners[i]
+        let b = shape.corners[if i + 1 < n { i + 1 } else { 0 }]
+        let along_edge = unit_or(b.sub(a), math.Vec2.X).scale(near)
+        let out = shape.normals[i].scale(near)
+        if covered(s, k, found, pose.to_world(a.add(along_edge).add(out))) { bits = bits | (1u32 << (2 * i).to_u32()) }
+        if covered(s, k, found, pose.to_world(b.sub(along_edge).add(out))) { bits = bits | (2u32 << (2 * i).to_u32()) }
+    }
+    bits
+}
+
+/// Whether a place just outside collider `k` is inside a fixed neighbour that everything meets that meets
+/// `k`.
+priv fn covered(s: Space, k: u32, others: [u32], p: math.Vec2) -> bool {
+    let c = s.colliders[k.to_u64()]
+    for other in others {
+        if other == k { continue }
+        let o = s.colliders[other.to_u64()]
+        if o.sensor || o.one_way || (o.layer & c.layer) != c.layer || (o.mask & c.mask) != c.mask { continue }
+        let b = s.bodies[o.body.to_u64()]
+        if b.kind is .Fixed && s.shapes[other.to_u64()].contains(b.pose.to_local(p)) { return true }
+    }
+    false
+}
+
+/// `covered` for one place, found through the tree.
+priv fn covered_at(s: Space, k: u32, p: math.Vec2) -> bool {
+    let nodes: [Node] = s.still.nodes
+    let ask = Bounds { lo: p, hi: p }
+    let leaf = first_leaf(nodes, s.still.root, ask)
+    while leaf != NONE {
+        if covered(s, k, [nodes[leaf.to_u64()].two], p) { return true }
+        leaf = next_leaf(nodes, leaf, ask)
+    }
+    false
+}
+
+/// Asks the neighbours of a fixed collider to look again, because it came, went or changed.
+priv fn stir_seams(mut s: Space, k: u32) {
+    let walk: Vec<u32> = []
+    let found: Vec<u32> = []
+    tree_query(s.still, s.fats[k.to_u64()], mut walk, mut found)
+    for other in found {
+        if s.colliders[other.to_u64()].leaf != NONE && s.bodies[s.colliders[other.to_u64()].body.to_u64()].kind is .Fixed { list_moved(mut s, other) }
+    }
+}
+
+/// The direction in which a fixed polygon may push at a corner or an edge.
+@derive(Copy)
+priv enum Way {
+    /// The direction is open.
+    Open
+    /// It is covered, and this edge is the open one beside it.
+    Edge(u64)
+    /// All around is covered.
+    Shut
+}
+
+/// What becomes of a push along `n` at the place `p` of collider `k`, both in its own frame.
+priv fn way_out(s: Space, k: u32, seams: u32, n: math.Vec2, p: math.Vec2) -> Way {
+    let shape = s.shapes[k.to_u64()]
+    let count = shape.count.to_u64()
+    // The edge that faces most along the push.
+    let i: u64 = 0
+    let most = shape.normals[0].dot(n)
+    for j in 1..count {
+        if shape.normals[j].dot(n) > most {
+            most = shape.normals[j].dot(n)
+            i = j
+        }
+    }
+    let a = shape.corners[i]
+    let b = shape.corners[if i + 1 < count { i + 1 } else { 0 }]
+    let before = if i > 0 { i - 1 } else { count - 1 }
+    let after = if i + 1 < count { i + 1 } else { 0 }
+    let at_start = p.distance_sq(a) < p.distance_sq(b)
+    if most > 0.9999 {
+        let next = if at_start { before } else { after }
+        let end = if at_start { 2 * before + 1 } else { 2 * after }
+        let next_shut = (seams >> end.to_u32()) & 1 != 0
+        // Straight out of an edge. Its ends know whether it is worth a look.
+        if (seams >> (2 * i).to_u32()) & 3 == 0 {
+            // A push that leans towards a covered edge by a hair is made straight.
+            return if next_shut && most < 0.9999999 { .Edge(i) } else { .Open }
+        }
+        // A place at the very end of the edge says nothing, so look a little way in.
+        let near = 2.0 * slop_of(s.config)
+        let inward = unit_or(if at_start { b.sub(a) } else { a.sub(b) }, math.Vec2.ZERO)
+        let pose = s.bodies[s.colliders[k.to_u64()].body.to_u64()].pose
+        if !covered_at(s, k, pose.to_world(along(along(p, shape.normals[i], near), inward, near))) { return .Open }
+        return if next_shut { .Shut } else { .Edge(next) }
+    }
+    // Between two edges, at a corner: `one` ends there and `two` begins.
+    let one = if at_start { before } else { i }
+    let two = if at_start { i } else { after }
+    let one_shut = (seams >> (2 * one + 1).to_u32()) & 1 != 0
+    let two_shut = (seams >> (2 * two).to_u32()) & 1 != 0
+    if !one_shut && !two_shut { .Open } else if one_shut && two_shut { .Shut } else if one_shut { .Edge(two) } else { .Edge(one) }
+}
+
+/// Looks at a contact with a fixed polygon that has neighbours, and turns it when it pushes from a covered
+/// place. `m` is in the frame of the first shape, and `fixed_first` says which of the two is the polygon.
+priv fn mend_seam(s: Space, ca: u32, cb: u32, at: Pose, m: Manifold, fixed_first: bool, seams: u32, skin: f32) -> Manifold {
+    let k = if fixed_first { ca } else { cb }
+    let n = if fixed_first { m.normal } else { at.rot.turn_back(m.normal).neg() }
+    let edge: u64 = MAX_CORNERS
+    for i in 0..m.count.to_u64() {
+        let p = if fixed_first { m.points[i].arm_a } else { at.to_local(m.points[i].arm_a) }
+        match way_out(s, k, seams, n, p) {
+            // One open point is enough: this is a wall or a step, and not a seam.
+            .Open => { return m }
+            .Edge(e) => { edge = e }
+            .Shut => {}
+        }
+    }
+    if edge == MAX_CORNERS { return Manifold {} }
+    let polygon = s.shapes[k.to_u64()]
+    let other = s.shapes[(if fixed_first { cb } else { ca }).to_u64()]
+    let there = if fixed_first { at } else { seen_from(at, Pose {}) }
+    let out = on_edge(polygon, edge, other, there, skin)
+    if fixed_first { return out }
+    out.normal = at.rot.turn(out.normal).neg()
+    for i in 0..out.count.to_u64() { out.points[i].arm_a = at.to_world(out.points[i].arm_a) }
+    out
+}
+
+/// Where a shape touches one edge of a polygon, whatever else is nearer.
+priv fn on_edge(polygon: Shape, edge: u64, other: Shape, at: Pose, skin: f32) -> Manifold {
+    let n = polygon.normals[edge]
+    if other.count > 1 { return clip(polygon, other, at, edge, facing_edge(other, at.rot.turn_back(n)), false, skin) }
+    let p = at.to_world(other.corners[0])
+    let apart = p.sub(polygon.corners[edge]).dot(n)
+    let gap = apart - polygon.radius - other.radius
+    if gap > skin { return Manifold {} }
+    one_point(n, along(p, n, -apart), along(p, n, -other.radius), gap, 1)
+}

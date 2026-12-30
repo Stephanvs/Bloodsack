@@ -1,227 +1,276 @@
-// Kernel: solve_wide solves eight contacts at once with SIMD, one colour after the other.
+// Kernel: solve_packs solves eight contacts at once with SIMD, one colour after the other.
 // Reference: engine/phys2/solve.blood#solve_row
 // Test: engine/phys2/wide_tests.blood#eight contacts at once give what one after the other gives
 /// Contacts in packs of eight. No two contacts of one colour move the same body, so a pack can work on
 /// all its bodies together (graph colouring, as in Box2D v3, Erin Catto, MIT licence).
+///
+/// The narrow phase writes each contact into its pack while the contact is still in the cache.
 namespace phys2
 
-/// One contact point of eight contacts.
+/// How a body moves while it is being solved. 32 bytes, so a row never lies across two cache lines.
+@align(32)
 @derive(Copy)
-priv struct WidePoint {
-    priv rax: simd<f32, 8>
-    priv ray: simd<f32, 8>
-    priv rbx: simd<f32, 8>
-    priv rby: simd<f32, 8>
-    priv gap: simd<f32, 8>
-    priv push: simd<f32, 8>
-    priv drag: simd<f32, 8>
-    priv peak: simd<f32, 8>
-    priv mass: simd<f32, 8>
-    priv drag_mass: simd<f32, 8>
+priv struct Motion {
+    priv v: math.Vec2 = math.Vec2.ZERO
+    priv w: f32 = 0.0
+    priv spare: f32 = 0.0
+    /// How far it moved in this step.
+    priv dp: math.Vec2 = math.Vec2.ZERO
+    /// How far it turned in this step.
+    priv dq: Rot = Rot.IDENTITY
 }
 
-/// Eight contacts with their first points.
+/// How heavy a body is, inverted. 0 does not move.
+@derive(Copy)
+priv struct Weight {
+    priv inv_mass: f32 = 0.0
+    priv inv_inertia: f32 = 0.0
+}
+
+@inline(always)
+priv fn live_of(moves: [Motion], weights: [Weight], i: u64) -> Live {
+    let m = moves[i]
+    let w = weights[i]
+    Live { v: m.v, w: m.w, dp: m.dp, dq: m.dq, inv_mass: w.inv_mass, inv_inertia: w.inv_inertia }
+}
+
+/// Gives a body the velocity it was solved to.
+@inline(always)
+priv fn keep_live(mut moves: [Motion], i: u64, l: Live) {
+    moves[i].v = l.v
+    moves[i].w = l.w
+}
+
+/// One contact point of eight contacts, one number of each side by side.
+@align(32)
+@derive(Copy)
+priv struct WidePoint {
+    priv rax: [f32; 8] = [0.0; 8]
+    priv ray: [f32; 8] = [0.0; 8]
+    priv rbx: [f32; 8] = [0.0; 8]
+    priv rby: [f32; 8] = [0.0; 8]
+    priv gap: [f32; 8] = [0.0; 8]
+    priv push: [f32; 8] = [0.0; 8]
+    priv drag: [f32; 8] = [0.0; 8]
+    priv peak: [f32; 8] = [0.0; 8]
+    priv mass: [f32; 8] = [0.0; 8]
+    priv drag_mass: [f32; 8] = [0.0; 8]
+}
+
+/// Eight contacts with their first points. An empty place has body 0, mass 0 and contact `NONE`.
+@align(32)
 @derive(Copy)
 priv struct Wide {
-    priv row: [u32; 8]
-    priv a: [u32; 8]
-    priv b: [u32; 8]
-    priv nx: simd<f32, 8>
-    priv ny: simd<f32, 8>
-    priv friction: simd<f32, 8>
-    priv rate: simd<f32, 8>
-    priv share: simd<f32, 8>
-    priv keep: simd<f32, 8>
-    priv ma: simd<f32, 8>
-    priv ia: simd<f32, 8>
-    priv mb: simd<f32, 8>
-    priv ib: simd<f32, 8>
-    priv one: WidePoint
+    priv a: [u32; 8] = [0; 8]
+    priv b: [u32; 8] = [0; 8]
+    priv contact: [u32; 8] = [NONE; 8]
+    priv nx: [f32; 8] = [0.0; 8]
+    priv ny: [f32; 8] = [0.0; 8]
+    priv friction: [f32; 8] = [0.0; 8]
+    priv ma: [f32; 8] = [0.0; 8]
+    priv ia: [f32; 8] = [0.0; 8]
+    priv mb: [f32; 8] = [0.0; 8]
+    priv ib: [f32; 8] = [0.0; 8]
+    priv one: WidePoint = WidePoint {}
 }
 
 /// Eight contacts of two points each.
 @derive(Copy)
 priv struct WidePair {
-    priv base: Wide
-    priv two: WidePoint
+    priv base: Wide = Wide {}
+    priv two: WidePoint = WidePoint {}
 }
 
 /// The contacts of one colour.
 priv struct Color {
     priv singles: Vec<Wide> = []
     priv pairs: Vec<WidePair> = []
-    /// Rows that wait until eight have come together.
-    priv wait_one: Vec<u32> = []
-    priv wait_two: Vec<u32> = []
+    /// How many places of the last pack are taken.
+    priv last_single: u64 = 8
+    priv last_pair: u64 = 8
 }
 
-/// Every contact of a step: the colours, and the rows that found none.
+/// Every contact of a step: the colours, and the contacts that found none.
 priv struct Packs {
     priv colors: Vec<Color> = []
-    priv left: Vec<u32> = []
-    /// The colours each body already has, one bit each.
-    priv used: Vec<u32> = []
+    priv left: Vec<Row> = []
+    /// The contacts that may bounce. The packs hold them too.
+    priv lively: Vec<Lively> = []
+}
+
+/// Where the packs hold a contact.
+@derive(Copy)
+priv struct Place {
+    /// `NONE` when it is in `Packs.left`.
+    priv color: u32
+    /// The place in the colour, or in `left`.
+    priv at: u64
+}
+
+/// What a contact pushed and its hardest push, for both of its points.
+priv fn pushed_at(p: Packs, place: Place, count: u32) -> (f32, f32, f32, f32) {
+    if place.color == NONE {
+        let r = p.left[place.at]
+        return (r.one.push, r.one.peak, r.two.push, r.two.peak)
+    }
+    let c = place.color.to_u64()
+    let k = place.at / 8
+    let i = place.at % 8
+    if count > 1 {
+        let w = p.colors[c].pairs[k]
+        return (w.base.one.push[i], w.base.one.peak[i], w.two.push[i], w.two.peak[i])
+    }
+    let w = p.colors[c].singles[k]
+    (w.one.push[i], w.one.peak[i], 0.0, 0.0)
 }
 
 const COLORS: u64 = 24
-/// Colours from here on are for contacts with what does not move. They come last, so the ground has the
-/// last word.
+/// Colours for two bodies that both give way.
+const LOOSE_COLORS: u32 = 0x0000_0fff
+/// Colours for a contact with something that moves and does not give way, such as a lift.
+const LIFT_COLORS: u32 = 0x0000_f000
+/// Colours for contacts with what does not move at all. They come last, so the ground has the last word.
 const GROUND_COLORS: u32 = 0x00ff_0000
+const FIRST_LIFT: u64 = 12
+const FIRST_GROUND: u64 = 16
 
-/// Sorts rows into colours and packs.
-priv fn pack(mut p: Packs, rows: [Row], live: [Live]) {
+/// Empties the packs. They keep their memory.
+priv fn clear_packs(mut p: Packs) {
     while p.colors.len() < COLORS { p.colors.push(Color {}) }
     for c in mut p.colors {
         c.singles.clear()
         c.pairs.clear()
-        c.wait_one.clear()
-        c.wait_two.clear()
+        c.last_single = 8
+        c.last_pair = 8
     }
     p.left.clear()
-    p.used.clear()
-    for _ in 0..live.len() { p.used.push(0) }
-    for k in 0..rows.len() {
-        let a = rows[k].a.to_u64()
-        let b = rows[k].b.to_u64()
-        let still = live[a].inv_mass == 0.0 || live[b].inv_mass == 0.0
-        // A body that does not move can be in a pack many times, because nothing changes it.
-        let taken = (if live[a].inv_mass == 0.0 { 0 } else { p.used[a] }) | (if live[b].inv_mass == 0.0 { 0 } else { p.used[b] })
-        let open = (if still { GROUND_COLORS } else { 0x0000_ffff }) & (taken ^ 0xffff_ffff)
-        if open == 0 {
-            p.left.push(k.to_u32())
-            continue
+    p.lively.clear()
+}
+
+/// Puts a contact into the pack of the first colour that neither body has. `ua` and `ub` are the
+/// colours they have, one bit each.
+priv fn add_row(mut p: Packs, r: Row, ua: u32, ub: u32, a: Weight, b: Weight) -> Place {
+    // A body that does not give way can be in a pack many times, because nothing changes it.
+    let taken = (if a.inv_mass == 0.0 { 0 } else { ua }) | (if b.inv_mass == 0.0 { 0 } else { ub })
+    let kind = if r.a == 0 || r.b == 0 { GROUND_COLORS } else if a.inv_mass == 0.0 || b.inv_mass == 0.0 { LIFT_COLORS } else { LOOSE_COLORS }
+    let open = kind & (taken ^ 0xffff_ffff)
+    if open == 0 {
+        p.left.push(r)
+        return Place { color: NONE, at: p.left.len() - 1 }
+    }
+    let first = std.u32.trailing_zeros(open)
+    let c = first.to_u64()
+    // What does not move stands first in its packs.
+    let row = if r.b == 0 { turned_row(r) } else { r }
+    let (wa, wb) = if r.b == 0 { (b, a) } else { (a, b) }
+    if r.count > 1 {
+        if p.colors[c].last_pair == 8 {
+            p.colors[c].pairs.push(WidePair {})
+            p.colors[c].last_pair = 0
         }
-        let first = std.u32.trailing_zeros(open)
-        let c = first.to_u64()
-        p.used[a] = p.used[a] | (1u32 << first)
-        p.used[b] = p.used[b] | (1u32 << first)
-        if rows[k].count > 1 {
-            p.colors[c].wait_two.push(k.to_u32())
-            if p.colors[c].wait_two.len() == 8 { gather_two(mut p.colors[c], rows, live) }
-        } else {
-            p.colors[c].wait_one.push(k.to_u32())
-            if p.colors[c].wait_one.len() == 8 { gather_one(mut p.colors[c], rows, live) }
+        let i = p.colors[c].last_pair
+        p.colors[c].last_pair = i + 1
+        let last = p.colors[c].pairs.len() - 1
+        put_row(mut p.colors[c].pairs[last].base, i, row, wa, wb)
+        // Both points are solved together, which takes the masses the other way up.
+        p.colors[c].pairs[last].base.one.mass[i] = 1.0 / row.one.mass
+        put_point(mut p.colors[c].pairs[last].two, i, row.two, row.normal, row.a == 0)
+        p.colors[c].pairs[last].two.mass[i] = 1.0 / row.two.mass
+        Place { color: first, at: 8 * last + i }
+    } else {
+        if p.colors[c].last_single == 8 {
+            p.colors[c].singles.push(Wide {})
+            p.colors[c].last_single = 0
         }
-    }
-    for c in mut p.colors {
-        if !c.wait_one.is_empty() { gather_one(mut c, rows, live) }
-        if !c.wait_two.is_empty() { gather_two(mut c, rows, live) }
-    }
-}
-
-priv fn gather_one(mut c: Color, rows: [Row], live: [Live]) {
-    c.singles.push(widen(c.wait_one, rows, live))
-    c.wait_one.clear()
-}
-
-priv fn gather_two(mut c: Color, rows: [Row], live: [Live]) {
-    let base = widen(c.wait_two, rows, live)
-    let points = [Point {}; 8]
-    for i in 0..c.wait_two.len() { points[i] = rows[c.wait_two[i].to_u64()].two }
-    c.pairs.push(WidePair { base, two: widen_points(points) })
-    c.wait_two.clear()
-}
-
-/// Up to eight rows side by side. Places without a row stand for a contact between nothing and nothing.
-priv fn widen(which: [u32], rows: [Row], live: [Live]) -> Wide {
-    let r = [Row {}; 8]
-    let row = [NONE; 8]
-    let a = [0u32; 8]
-    let b = [0u32; 8]
-    let la = [Live {}; 8]
-    let lb = [Live {}; 8]
-    let points = [Point {}; 8]
-    for i in 0..which.len() {
-        let one = rows[which[i].to_u64()]
-        r[i] = one
-        row[i] = which[i]
-        a[i] = one.a
-        b[i] = one.b
-        la[i] = live[one.a.to_u64()]
-        lb[i] = live[one.b.to_u64()]
-        points[i] = one.one
-    }
-    Wide {
-        row, a, b
-        nx: across(r) { x => x.normal.x }
-        ny: across(r) { x => x.normal.y }
-        friction: across(r) { x => x.friction }
-        rate: across(r) { x => x.soft.rate }
-        share: across(r) { x => x.soft.mass }
-        keep: across(r) { x => x.soft.push }
-        ma: across(la) { x => x.inv_mass }
-        ia: across(la) { x => x.inv_inertia }
-        mb: across(lb) { x => x.inv_mass }
-        ib: across(lb) { x => x.inv_inertia }
-        one: widen_points(points)
+        let i = p.colors[c].last_single
+        p.colors[c].last_single = i + 1
+        let last = p.colors[c].singles.len() - 1
+        put_row(mut p.colors[c].singles[last], i, row, wa, wb)
+        Place { color: first, at: 8 * last + i }
     }
 }
 
-priv fn widen_points(p: [Point; 8]) -> WidePoint {
-    WidePoint {
-        rax: across(p) { x => x.ra.x }
-        ray: across(p) { x => x.ra.y }
-        rbx: across(p) { x => x.rb.x }
-        rby: across(p) { x => x.rb.y }
-        gap: across(p) { x => x.gap }
-        push: across(p) { x => x.push }
-        drag: across(p) { x => x.drag }
-        peak: across(p) { x => x.peak }
-        mass: across(p) { x => x.mass }
-        drag_mass: across(p) { x => x.drag_mass }
+/// The same contact seen from the other body.
+priv fn turned_row(r: Row) -> Row {
+    Row {
+        a: r.b, b: r.a, normal: r.normal.neg()
+        one: Point { ra: r.one.rb, rb: r.one.ra, ..r.one }
+        two: Point { ra: r.two.rb, rb: r.two.ra, ..r.two }
+        ..r
     }
 }
 
-/// One number of each of eight things.
-@inline(always)
-priv fn across<T>(xs: [T; 8], f: T -> f32) -> simd<f32, 8> {
-    let out = [0.0f32; 8]
-    for i in 0..8 { out[i] = f(xs[i]) }
-    std.simd.f32x8.from_array(out)
+@inline
+priv fn put_row(mut w: Wide, i: u64, r: Row, a: Weight, b: Weight) {
+    w.a[i] = r.a
+    w.b[i] = r.b
+    w.contact[i] = r.contact
+    w.nx[i] = r.normal.x
+    w.ny[i] = r.normal.y
+    w.friction[i] = r.friction
+    w.ma[i] = a.inv_mass
+    w.ia[i] = a.inv_inertia
+    w.mb[i] = b.inv_mass
+    w.ib[i] = b.inv_inertia
+    put_point(mut w.one, i, r.one, r.normal, r.a == 0)
 }
 
-/// Writes what the packs pushed back to the rows.
-priv fn unpack(p: Packs, mut rows: Vec<Row>) {
+@inline
+priv fn put_point(mut w: WidePoint, i: u64, p: Point, n: math.Vec2, on_ground: bool) {
+    w.rax[i] = p.ra.x
+    w.ray[i] = p.ra.y
+    w.rbx[i] = p.rb.x
+    w.rby[i] = p.rb.y
+    // The ground's arm never turns, so it goes into the gap.
+    w.gap[i] = if on_ground { p.gap - p.ra.dot(n) } else { p.gap }
+    w.push[i] = p.push
+    w.drag[i] = p.drag
+    w.peak[i] = 0.0
+    w.mass[i] = p.mass
+    w.drag_mass[i] = p.drag_mass
+}
+
+/// Writes what the packs pushed back to the contacts.
+priv fn unpack(p: Packs, mut contacts: [Contact]) {
     for c in p.colors {
-        for w in c.singles {
-            let push = std.simd.f32x8.to_array(w.one.push)
-            let drag = std.simd.f32x8.to_array(w.one.drag)
-            let peak = std.simd.f32x8.to_array(w.one.peak)
-            for i in 0..8 {
-                if w.row[i] == NONE { break }
-                let k = w.row[i].to_u64()
-                rows[k].one.push = push[i]
-                rows[k].one.drag = drag[i]
-                rows[k].one.peak = peak[i]
+        for k in 0..c.singles.len() {
+            let n = if k + 1 == c.singles.len() { c.last_single } else { 8 }
+            for i in 0..n {
+                let at = c.singles[k].contact[i].to_u64()
+                contacts[at].push[0] = c.singles[k].one.push[i]
+                contacts[at].drag[0] = c.singles[k].one.drag[i]
             }
         }
-        for w in c.pairs {
-            let push = std.simd.f32x8.to_array(w.base.one.push)
-            let drag = std.simd.f32x8.to_array(w.base.one.drag)
-            let peak = std.simd.f32x8.to_array(w.base.one.peak)
-            let push2 = std.simd.f32x8.to_array(w.two.push)
-            let drag2 = std.simd.f32x8.to_array(w.two.drag)
-            let peak2 = std.simd.f32x8.to_array(w.two.peak)
-            for i in 0..8 {
-                if w.base.row[i] == NONE { break }
-                let k = w.base.row[i].to_u64()
-                rows[k].one.push = push[i]
-                rows[k].one.drag = drag[i]
-                rows[k].one.peak = peak[i]
-                rows[k].two.push = push2[i]
-                rows[k].two.drag = drag2[i]
-                rows[k].two.peak = peak2[i]
+        for k in 0..c.pairs.len() {
+            let n = if k + 1 == c.pairs.len() { c.last_pair } else { 8 }
+            for i in 0..n {
+                let at = c.pairs[k].base.contact[i].to_u64()
+                contacts[at].push[0] = c.pairs[k].base.one.push[i]
+                contacts[at].drag[0] = c.pairs[k].base.one.drag[i]
+                contacts[at].push[1] = c.pairs[k].two.push[i]
+                contacts[at].drag[1] = c.pairs[k].two.drag[i]
             }
         }
     }
+    for r in p.left {
+        contacts[r.contact.to_u64()].push[0] = r.one.push
+        contacts[r.contact.to_u64()].drag[0] = r.one.drag
+        contacts[r.contact.to_u64()].push[1] = r.two.push
+        contacts[r.contact.to_u64()].drag[1] = r.two.drag
+    }
 }
 
-/// Eight bodies side by side.
+/// Eight velocities side by side.
 @derive(Copy)
-priv struct WideLive {
+priv struct WideSpeed {
     priv vx: simd<f32, 8>
     priv vy: simd<f32, 8>
     priv w: simd<f32, 8>
+}
+
+/// Eight motions of a step side by side.
+@derive(Copy)
+priv struct WideWay {
     priv px: simd<f32, 8>
     priv py: simd<f32, 8>
     priv c: simd<f32, 8>
@@ -229,37 +278,56 @@ priv struct WideLive {
 }
 
 @inline(always)
-priv fn fetch(live: [Live], at: [u32; 8]) -> WideLive {
-    let l0 = live[at[0].to_u64()]
-    let l1 = live[at[1].to_u64()]
-    let l2 = live[at[2].to_u64()]
-    let l3 = live[at[3].to_u64()]
-    let l4 = live[at[4].to_u64()]
-    let l5 = live[at[5].to_u64()]
-    let l6 = live[at[6].to_u64()]
-    let l7 = live[at[7].to_u64()]
-    WideLive {
-        vx: std.simd.f32x8.from_array([l0.v.x, l1.v.x, l2.v.x, l3.v.x, l4.v.x, l5.v.x, l6.v.x, l7.v.x])
-        vy: std.simd.f32x8.from_array([l0.v.y, l1.v.y, l2.v.y, l3.v.y, l4.v.y, l5.v.y, l6.v.y, l7.v.y])
-        w: std.simd.f32x8.from_array([l0.w, l1.w, l2.w, l3.w, l4.w, l5.w, l6.w, l7.w])
-        px: std.simd.f32x8.from_array([l0.dp.x, l1.dp.x, l2.dp.x, l3.dp.x, l4.dp.x, l5.dp.x, l6.dp.x, l7.dp.x])
-        py: std.simd.f32x8.from_array([l0.dp.y, l1.dp.y, l2.dp.y, l3.dp.y, l4.dp.y, l5.dp.y, l6.dp.y, l7.dp.y])
-        c: std.simd.f32x8.from_array([l0.dq.c, l1.dq.c, l2.dq.c, l3.dq.c, l4.dq.c, l5.dq.c, l6.dq.c, l7.dq.c])
-        s: std.simd.f32x8.from_array([l0.dq.s, l1.dq.s, l2.dq.s, l3.dq.s, l4.dq.s, l5.dq.s, l6.dq.s, l7.dq.s])
+priv fn eight(xs: [f32; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array(xs) }
+@inline(always)
+priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn fetch(m: [Motion], at: [u32; 8]) -> WideSpeed {
+    let l0 = m[at[0].to_u64()]
+    let l1 = m[at[1].to_u64()]
+    let l2 = m[at[2].to_u64()]
+    let l3 = m[at[3].to_u64()]
+    let l4 = m[at[4].to_u64()]
+    let l5 = m[at[5].to_u64()]
+    let l6 = m[at[6].to_u64()]
+    let l7 = m[at[7].to_u64()]
+    WideSpeed {
+        vx: eight([l0.v.x, l1.v.x, l2.v.x, l3.v.x, l4.v.x, l5.v.x, l6.v.x, l7.v.x])
+        vy: eight([l0.v.y, l1.v.y, l2.v.y, l3.v.y, l4.v.y, l5.v.y, l6.v.y, l7.v.y])
+        w: eight([l0.w, l1.w, l2.w, l3.w, l4.w, l5.w, l6.w, l7.w])
     }
 }
 
-/// Writes eight velocities back. Place 0 stands for everything that does not move.
 @inline(always)
-priv fn store(mut live: Vec<Live>, at: [u32; 8], l: WideLive) {
+priv fn fetch_way(m: [Motion], at: [u32; 8]) -> WideWay {
+    let l0 = m[at[0].to_u64()]
+    let l1 = m[at[1].to_u64()]
+    let l2 = m[at[2].to_u64()]
+    let l3 = m[at[3].to_u64()]
+    let l4 = m[at[4].to_u64()]
+    let l5 = m[at[5].to_u64()]
+    let l6 = m[at[6].to_u64()]
+    let l7 = m[at[7].to_u64()]
+    WideWay {
+        px: eight([l0.dp.x, l1.dp.x, l2.dp.x, l3.dp.x, l4.dp.x, l5.dp.x, l6.dp.x, l7.dp.x])
+        py: eight([l0.dp.y, l1.dp.y, l2.dp.y, l3.dp.y, l4.dp.y, l5.dp.y, l6.dp.y, l7.dp.y])
+        c: eight([l0.dq.c, l1.dq.c, l2.dq.c, l3.dq.c, l4.dq.c, l5.dq.c, l6.dq.c, l7.dq.c])
+        s: eight([l0.dq.s, l1.dq.s, l2.dq.s, l3.dq.s, l4.dq.s, l5.dq.s, l6.dq.s, l7.dq.s])
+    }
+}
+
+/// Writes eight velocities back. Through a slice, because every write to a `Vec` checks who owns it.
+@inline(always)
+priv fn store(mut m: [Motion], at: [u32; 8], l: WideSpeed) {
     let vx = std.simd.f32x8.to_array(l.vx)
     let vy = std.simd.f32x8.to_array(l.vy)
     let w = std.simd.f32x8.to_array(l.w)
     for i in 0..8 {
         let k = at[i].to_u64()
-        live[k].v.x = vx[i]
-        live[k].v.y = vy[i]
-        live[k].w = w[i]
+        m[k].v.x = vx[i]
+        m[k].v.y = vy[i]
+        m[k].w = w[i]
     }
 }
 
@@ -268,136 +336,301 @@ priv fn wide_max(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f3
 @inline(always)
 priv fn wide_min(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
 @inline(always)
-priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+priv fn pick(m: simd<bool, 8>, yes: simd<f32, 8>, no: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, yes, no) }
+
+/// Pushes the first bodies away from `x, y`.
+@inline(always)
+priv fn shove_a(w: Wide, p: WidePoint, mut a: WideSpeed, x: simd<f32, 8>, y: simd<f32, 8>) {
+    a.vx = a.vx - eight(w.ma) * x
+    a.vy = a.vy - eight(w.ma) * y
+    a.w = a.w - eight(w.ia) * (eight(p.rax) * y - eight(p.ray) * x)
+}
+
+/// Pushes the second bodies along `x, y`.
+@inline(always)
+priv fn shove_b(w: Wide, p: WidePoint, mut b: WideSpeed, x: simd<f32, 8>, y: simd<f32, 8>) {
+    b.vx = b.vx + eight(w.mb) * x
+    b.vy = b.vy + eight(w.mb) * y
+    b.w = b.w + eight(w.ib) * (eight(p.rbx) * y - eight(p.rby) * x)
+}
+
+/// How fast the points of the second bodies move along `x, y`.
+@inline(always)
+priv fn speed_b(p: WidePoint, b: WideSpeed, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    (b.vx - b.w * eight(p.rby)) * x + (b.vy + b.w * eight(p.rbx)) * y
+}
 
 @inline(always)
-priv fn wide_apply(w: Wide, p: WidePoint, mut a: WideLive, mut b: WideLive, x: simd<f32, 8>, y: simd<f32, 8>) {
-    a.vx = a.vx - w.ma * x
-    a.vy = a.vy - w.ma * y
-    a.w = a.w - w.ia * (p.rax * y - p.ray * x)
-    b.vx = b.vx + w.mb * x
-    b.vy = b.vy + w.mb * y
-    b.w = b.w + w.ib * (p.rbx * y - p.rby * x)
+priv fn speed_a(p: WidePoint, a: WideSpeed, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    (a.vx - a.w * eight(p.ray)) * x + (a.vy + a.w * eight(p.rax)) * y
 }
 
-/// How fast the surfaces part along `x, y`.
+/// Where the points of the second bodies went along the normal.
 @inline(always)
-priv fn wide_speed(p: WidePoint, a: WideLive, b: WideLive, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
-    (b.vx - b.w * p.rby - a.vx + a.w * p.ray) * x + (b.vy + b.w * p.rbx - a.vy - a.w * p.rax) * y
+priv fn way_b(p: WidePoint, b: WideWay, nx: simd<f32, 8>, ny: simd<f32, 8>) -> simd<f32, 8> {
+    let rx = eight(p.rbx)
+    let ry = eight(p.rby)
+    (b.px + b.c * rx - b.s * ry) * nx + (b.py + b.s * rx + b.c * ry) * ny
 }
 
 @inline(always)
-priv fn wide_gap(p: WidePoint, a: WideLive, b: WideLive, w: Wide) -> simd<f32, 8> {
-    let x = b.px - a.px + (b.c * p.rbx - b.s * p.rby) - (a.c * p.rax - a.s * p.ray)
-    let y = b.py - a.py + (b.s * p.rbx + b.c * p.rby) - (a.s * p.rax + a.c * p.ray)
-    x * w.nx + y * w.ny + p.gap
+priv fn way_a(p: WidePoint, a: WideWay, nx: simd<f32, 8>, ny: simd<f32, 8>) -> simd<f32, 8> {
+    let rx = eight(p.rax)
+    let ry = eight(p.ray)
+    (a.px + a.c * rx - a.s * ry) * nx + (a.py + a.s * rx + a.c * ry) * ny
+}
+
+/// The next friction of a point whose surfaces slide at `speed`.
+@inline(always)
+priv fn next_drag(w: Wide, p: WidePoint, speed: simd<f32, 8>) -> simd<f32, 8> {
+    let most = eight(w.friction) * eight(p.push)
+    wide_max(wide_min(eight(p.drag) - eight(p.drag_mass) * speed, most), all(0.0) - most)
+}
+
+/// What a pass does: how soft, how fast it may push out, and whether it closes the gap at all.
+@derive(Copy)
+priv struct Pass {
+    priv soft: Soft
+    priv inv_h: f32
+    priv push_out: f32
+    priv pull: bool
+}
+
+/// The next push of one point alone.
+@inline(always)
+priv fn next_push(p: WidePoint, gap: simd<f32, 8>, speed: simd<f32, 8>, how: Pass) -> simd<f32, 8> {
+    let old = eight(p.push)
+    let mass = eight(p.mass)
+    let apart = gap > all(0.0)
+    let ahead = gap * all(how.inv_h)
+    if how.pull {
+        let bias = pick(apart, ahead, wide_max(all(how.soft.rate) * gap, all(-how.push_out)))
+        let share = pick(apart, all(1.0), all(how.soft.mass))
+        let keep = pick(apart, all(0.0), all(how.soft.push))
+        return wide_max(old - mass * share * (speed + bias) - keep * old, all(0.0))
+    }
+    wide_max(old - mass * (speed + pick(apart, ahead, all(0.0))), all(0.0))
+}
+
+/// The next pushes of both points of a contact, which know of each other. `k12` is how much a push at
+/// one is felt at the other. See `push_both` for the three cases.
+@inline(always)
+priv fn next_pushes(
+    p: WidePoint, q: WidePoint, k12: simd<f32, 8>, gp: simd<f32, 8>, gq: simd<f32, 8>, sp: simd<f32, 8>, sq: simd<f32, 8>, how: Pass,
+) -> (simd<f32, 8>, simd<f32, 8>) {
+    let zero = all(0.0)
+    let unit = all(1.0)
+    let deep = if how.pull { all(how.soft.rate) } else { zero }
+    let limit = all(-how.push_out)
+    let vp = sp + pick(gp > zero, gp * all(how.inv_h), wide_max(deep * gp, limit))
+    let vq = sq + pick(gq > zero, gq * all(how.inv_h), wide_max(deep * gq, limit))
+    let kp = eight(p.mass)
+    let kq = eight(q.mass)
+    let give = all(if how.pull { how.soft.push / how.soft.mass } else { 0.0 })
+    let real = kp > zero
+    // An empty place has no mass, and 1 there keeps the division clean.
+    let dp = pick(real, kp + kp * pick(gp > zero, zero, give), unit)
+    let dq = pick(real, kq + kq * pick(gq > zero, zero, give), unit)
+    let op = eight(p.push)
+    let oq = eight(q.push)
+    let cp = kp * op + k12 * oq - vp
+    let cq = k12 * op + kq * oq - vq
+    let det = dp * dq - k12 * k12
+    let sound = det > all(0.001) * dp * dq
+    let over = unit / pick(sound, det, unit)
+    let xp = pick(sound, (dq * cp - k12 * cq) * over, all(-1.0))
+    let xq = pick(sound, (dp * cq - k12 * cp) * over, all(-1.0))
+    let alone = wide_max(cp / dp, zero)
+    let other = wide_max(cq / dq, zero)
+    let rest = wide_max((cp - k12 * other) / dp, zero)
+    let first_holds = k12 * alone >= cq
+    let both = wide_min(xp, xq) >= zero
+    (
+        pick(real, pick(both, xp, pick(first_holds, alone, rest)), zero),
+        pick(real, pick(both, xq, pick(first_holds, zero, other)), zero),
+    )
 }
 
 @inline(always)
-priv fn wide_drag(w: Wide, mut p: WidePoint, mut a: WideLive, mut b: WideLive) {
-    let tx = w.ny
-    let ty = all(0.0) - w.nx
-    let most = w.friction * p.push
-    let next = wide_max(wide_min(p.drag - p.drag_mass * wide_speed(p, a, b, tx, ty), most), all(0.0) - most)
-    let l = next - p.drag
-    p.drag = next
-    wide_apply(w, p, mut a, mut b, l * tx, l * ty)
-}
+priv fn lever(rx: [f32; 8], ry: [f32; 8], nx: simd<f32, 8>, ny: simd<f32, 8>) -> simd<f32, 8> { eight(rx) * ny - eight(ry) * nx }
 
-/// Gives eight pairs of bodies again what their contacts pushed before.
-@inline
-priv fn warm_wide(w: Wide, two: Option<WidePoint>, mut live: Vec<Live>) {
-    let a = fetch(live, w.a)
-    let b = fetch(live, w.b)
-    let p = w.one
-    wide_apply(w, p, mut a, mut b, p.push * w.nx + p.drag * w.ny, p.push * w.ny - p.drag * w.nx)
-    if two is .Some(q) { wide_apply(w, q, mut a, mut b, q.push * w.nx + q.drag * w.ny, q.push * w.ny - q.drag * w.nx) }
-    store(mut live, w.a, a)
-    store(mut live, w.b, b)
-}
-
-/// One pass over all contacts.
-priv fn solve_packs(mut p: Packs, mut rows: Vec<Row>, mut live: Vec<Live>, inv_h: f32, push_out: f32, pull: bool) {
-    for k in p.left { solve_row(mut rows[k.to_u64()], mut live, inv_h, push_out, pull) }
-    for c in mut p.colors {
-        for w in mut c.singles { solve_wide(mut w, mut live, inv_h, push_out, pull) }
-        for w in mut c.pairs { solve_wide_pair(mut w, mut live, inv_h, push_out, pull) }
+/// Gives every body again what its contacts pushed before.
+priv fn warm_packs(p: Packs, weights: [Weight], mut m: [Motion]) {
+    for r in p.left { warm_row(r, weights, mut m) }
+    for c in 0..COLORS {
+        let ground = c >= FIRST_GROUND
+        for w in p.colors[c].singles { warm_wide(w, w.one, mut m, ground) }
+        for w in p.colors[c].pairs { warm_wide_pair(w, mut m, ground) }
     }
 }
 
-/// `push_point` for eight contacts, after `drag_point`.
-@inline
-priv fn solve_wide(mut w: Wide, mut live: Vec<Live>, inv_h: f32, push_out: f32, pull: bool) {
-    let a = fetch(live, w.a)
-    let b = fetch(live, w.b)
-    let p = w.one
-    wide_drag(w, mut p, mut a, mut b)
-    let gap = wide_gap(p, a, b, w)
-    let apart = gap > all(0.0)
-    let bias = std.simd.f32x8.select(apart, gap * all(inv_h), if pull { wide_max(w.rate * gap, all(-push_out)) } else { all(0.0) })
-    let m = if pull { std.simd.f32x8.select(apart, all(1.0), w.share) } else { all(1.0) }
-    let keep = if pull { std.simd.f32x8.select(apart, all(0.0), w.keep) } else { all(0.0) }
-    let next = wide_max(p.push - p.mass * m * (wide_speed(p, a, b, w.nx, w.ny) + bias) - keep * p.push, all(0.0))
-    let l = next - p.push
-    p.push = next
-    p.peak = wide_max(p.peak, next)
-    wide_apply(w, p, mut a, mut b, l * w.nx, l * w.ny)
-    w.one = p
-    store(mut live, w.a, a)
-    store(mut live, w.b, b)
+@inline(always)
+priv fn warm_wide(w: Wide, p: WidePoint, mut m: [Motion], ground: bool) {
+    let nx = eight(w.nx)
+    let ny = eight(w.ny)
+    let x = eight(p.push) * nx + eight(p.drag) * ny
+    let y = eight(p.push) * ny - eight(p.drag) * nx
+    let b = fetch(m, w.b)
+    shove_b(w, p, mut b, x, y)
+    store(mut m, w.b, b)
+    if ground { return }
+    let a = fetch(m, w.a)
+    shove_a(w, p, mut a, x, y)
+    store(mut m, w.a, a)
 }
 
-/// `push_both` for eight contacts, after `drag_point` on each point.
+@inline(always)
+priv fn warm_wide_pair(w: WidePair, mut m: [Motion], ground: bool) {
+    let nx = eight(w.base.nx)
+    let ny = eight(w.base.ny)
+    let x1 = eight(w.base.one.push) * nx + eight(w.base.one.drag) * ny
+    let y1 = eight(w.base.one.push) * ny - eight(w.base.one.drag) * nx
+    let x2 = eight(w.two.push) * nx + eight(w.two.drag) * ny
+    let y2 = eight(w.two.push) * ny - eight(w.two.drag) * nx
+    let b = fetch(m, w.base.b)
+    shove_b(w.base, w.base.one, mut b, x1, y1)
+    shove_b(w.base, w.two, mut b, x2, y2)
+    store(mut m, w.base.b, b)
+    if ground { return }
+    let a = fetch(m, w.base.a)
+    shove_a(w.base, w.base.one, mut a, x1, y1)
+    shove_a(w.base, w.two, mut a, x2, y2)
+    store(mut m, w.base.a, a)
+}
+
+/// One pass over all contacts. `loose` is how soft two bodies are that both give way, and `firm` how
+/// soft a contact is with what does not.
+priv fn solve_packs(mut p: Packs, weights: [Weight], mut m: [Motion], loose: Pass, firm: Pass) {
+    for r in mut p.left { solve_row(mut r, weights, mut m, loose, firm) }
+    for c in 0..COLORS {
+        if c >= FIRST_GROUND {
+            for w in mut p.colors[c].singles { ground_wide(mut w, mut m, firm) }
+            for w in mut p.colors[c].pairs { ground_wide_pair(mut w, mut m, firm) }
+        } else {
+            let how = if c >= FIRST_LIFT { firm } else { loose }
+            for w in mut p.colors[c].singles { solve_wide(mut w, mut m, how) }
+            for w in mut p.colors[c].pairs { solve_wide_pair(mut w, mut m, how) }
+        }
+    }
+}
+
+/// `drag_point` and `push_point` for eight contacts.
 @inline
-priv fn solve_wide_pair(mut pair: WidePair, mut live: Vec<Live>, inv_h: f32, push_out: f32, pull: bool) {
-    let w = pair.base
-    let a = fetch(live, w.a)
-    let b = fetch(live, w.b)
-    let p = w.one
-    let q = pair.two
-    let zero = all(0.0)
-    let unit = all(1.0)
-    wide_drag(w, mut p, mut a, mut b)
-    wide_drag(w, mut q, mut a, mut b)
-    let gp = wide_gap(p, a, b, w)
-    let gq = wide_gap(q, a, b, w)
-    let sp = wide_speed(p, a, b, w.nx, w.ny) + std.simd.f32x8.select(gp > zero, gp * all(inv_h), if pull { wide_max(w.rate * gp, all(-push_out)) } else { zero })
-    let sq = wide_speed(q, a, b, w.nx, w.ny) + std.simd.f32x8.select(gq > zero, gq * all(inv_h), if pull { wide_max(w.rate * gq, all(-push_out)) } else { zero })
-    // An empty place has mass 0, and 1 there keeps the division clean.
-    let kp = unit / std.simd.f32x8.select(p.mass > zero, p.mass, unit)
-    let kq = unit / std.simd.f32x8.select(q.mass > zero, q.mass, unit)
-    let k12 = w.ma + w.mb + w.ia * (p.rax * w.ny - p.ray * w.nx) * (q.rax * w.ny - q.ray * w.nx) + w.ib * (p.rbx * w.ny - p.rby * w.nx) * (q.rbx * w.ny - q.rby * w.nx)
-    let give = if pull { w.keep / std.simd.f32x8.select(w.share > zero, w.share, unit) } else { zero }
-    let dp = kp + kp * std.simd.f32x8.select(gp > zero, zero, give)
-    let dq = kq + kq * std.simd.f32x8.select(gq > zero, zero, give)
-    let cp = kp * p.push + k12 * q.push - sp
-    let cq = k12 * p.push + kq * q.push - sq
-    let det = dp * dq - k12 * k12
-    let sound = det > all(0.001) * dp * dq
-    let over = unit / std.simd.f32x8.select(sound, det, unit)
-    let xp = std.simd.f32x8.select(sound, (dq * cp - k12 * cq) * over, all(-1.0))
-    let xq = std.simd.f32x8.select(sound, (dp * cq - k12 * cp) * over, all(-1.0))
-    // The same three cases as in `push_both`: both hold, the first alone, the second with the rest.
-    let alone = wide_max(cp / dp, zero)
-    let other = wide_max(cq / dq, zero)
-    let rest = std.simd.f32x8.select(k12 * other < cp, wide_max((cp - k12 * other) / dp, zero), zero)
-    let first_holds = k12 * alone >= cq
-    let one_p = std.simd.f32x8.select(first_holds, alone, rest)
-    let one_q = std.simd.f32x8.select(first_holds, zero, other)
-    let least = wide_min(xp, xq)
-    let real = p.mass > zero
-    let np = std.simd.f32x8.select(real, std.simd.f32x8.select(least >= zero, xp, one_p), zero)
-    let nq = std.simd.f32x8.select(real, std.simd.f32x8.select(least >= zero, xq, one_q), zero)
-    let lp = np - p.push
-    let lq = nq - q.push
-    p.push = np
-    q.push = nq
-    p.peak = wide_max(p.peak, np)
-    q.peak = wide_max(q.peak, nq)
-    wide_apply(w, p, mut a, mut b, lp * w.nx, lp * w.ny)
-    wide_apply(w, q, mut a, mut b, lq * w.nx, lq * w.ny)
-    pair.base.one = p
-    pair.two = q
-    store(mut live, w.a, a)
-    store(mut live, w.b, b)
+priv fn solve_wide(mut w: Wide, mut m: [Motion], how: Pass) {
+    let nx = eight(w.nx)
+    let ny = eight(w.ny)
+    let tx = ny
+    let ty = all(0.0) - nx
+    let a = fetch(m, w.a)
+    let b = fetch(m, w.b)
+    let gap = way_b(w.one, fetch_way(m, w.b), nx, ny) - way_a(w.one, fetch_way(m, w.a), nx, ny) + eight(w.one.gap)
+    let drag = next_drag(w, w.one, speed_b(w.one, b, tx, ty) - speed_a(w.one, a, tx, ty))
+    let d = drag - eight(w.one.drag)
+    w.one.drag = std.simd.f32x8.to_array(drag)
+    shove_a(w, w.one, mut a, d * tx, d * ty)
+    shove_b(w, w.one, mut b, d * tx, d * ty)
+    let push = next_push(w.one, gap, speed_b(w.one, b, nx, ny) - speed_a(w.one, a, nx, ny), how)
+    let l = push - eight(w.one.push)
+    w.one.push = std.simd.f32x8.to_array(push)
+    w.one.peak = std.simd.f32x8.to_array(wide_max(eight(w.one.peak), push))
+    shove_a(w, w.one, mut a, l * nx, l * ny)
+    shove_b(w, w.one, mut b, l * nx, l * ny)
+    store(mut m, w.a, a)
+    store(mut m, w.b, b)
+}
+
+/// `solve_wide` where the first bodies do not move.
+@inline
+priv fn ground_wide(mut w: Wide, mut m: [Motion], how: Pass) {
+    let nx = eight(w.nx)
+    let ny = eight(w.ny)
+    let tx = ny
+    let ty = all(0.0) - nx
+    let b = fetch(m, w.b)
+    let gap = way_b(w.one, fetch_way(m, w.b), nx, ny) + eight(w.one.gap)
+    let drag = next_drag(w, w.one, speed_b(w.one, b, tx, ty))
+    let d = drag - eight(w.one.drag)
+    w.one.drag = std.simd.f32x8.to_array(drag)
+    shove_b(w, w.one, mut b, d * tx, d * ty)
+    let push = next_push(w.one, gap, speed_b(w.one, b, nx, ny), how)
+    let l = push - eight(w.one.push)
+    w.one.push = std.simd.f32x8.to_array(push)
+    w.one.peak = std.simd.f32x8.to_array(wide_max(eight(w.one.peak), push))
+    shove_b(w, w.one, mut b, l * nx, l * ny)
+    store(mut m, w.b, b)
+}
+
+/// `drag_point` on each point and `push_both`, for eight contacts.
+@inline
+priv fn solve_wide_pair(mut w: WidePair, mut m: [Motion], how: Pass) {
+    let nx = eight(w.base.nx)
+    let ny = eight(w.base.ny)
+    let tx = ny
+    let ty = all(0.0) - nx
+    let a = fetch(m, w.base.a)
+    let b = fetch(m, w.base.b)
+    let wa = fetch_way(m, w.base.a)
+    let wb = fetch_way(m, w.base.b)
+    let gp = way_b(w.base.one, wb, nx, ny) - way_a(w.base.one, wa, nx, ny) + eight(w.base.one.gap)
+    let gq = way_b(w.two, wb, nx, ny) - way_a(w.two, wa, nx, ny) + eight(w.two.gap)
+    let drag1 = next_drag(w.base, w.base.one, speed_b(w.base.one, b, tx, ty) - speed_a(w.base.one, a, tx, ty))
+    let d1 = drag1 - eight(w.base.one.drag)
+    w.base.one.drag = std.simd.f32x8.to_array(drag1)
+    shove_a(w.base, w.base.one, mut a, d1 * tx, d1 * ty)
+    shove_b(w.base, w.base.one, mut b, d1 * tx, d1 * ty)
+    let drag2 = next_drag(w.base, w.two, speed_b(w.two, b, tx, ty) - speed_a(w.two, a, tx, ty))
+    let d2 = drag2 - eight(w.two.drag)
+    w.two.drag = std.simd.f32x8.to_array(drag2)
+    shove_a(w.base, w.two, mut a, d2 * tx, d2 * ty)
+    shove_b(w.base, w.two, mut b, d2 * tx, d2 * ty)
+    let sp = speed_b(w.base.one, b, nx, ny) - speed_a(w.base.one, a, nx, ny)
+    let sq = speed_b(w.two, b, nx, ny) - speed_a(w.two, a, nx, ny)
+    let k12 = eight(w.base.ma) + eight(w.base.mb)
+        + eight(w.base.ia) * lever(w.base.one.rax, w.base.one.ray, nx, ny) * lever(w.two.rax, w.two.ray, nx, ny)
+        + eight(w.base.ib) * lever(w.base.one.rbx, w.base.one.rby, nx, ny) * lever(w.two.rbx, w.two.rby, nx, ny)
+    let (np, nq) = next_pushes(w.base.one, w.two, k12, gp, gq, sp, sq, how)
+    let lp = np - eight(w.base.one.push)
+    let lq = nq - eight(w.two.push)
+    w.base.one.push = std.simd.f32x8.to_array(np)
+    w.two.push = std.simd.f32x8.to_array(nq)
+    w.base.one.peak = std.simd.f32x8.to_array(wide_max(eight(w.base.one.peak), np))
+    w.two.peak = std.simd.f32x8.to_array(wide_max(eight(w.two.peak), nq))
+    shove_a(w.base, w.base.one, mut a, lp * nx, lp * ny)
+    shove_b(w.base, w.base.one, mut b, lp * nx, lp * ny)
+    shove_a(w.base, w.two, mut a, lq * nx, lq * ny)
+    shove_b(w.base, w.two, mut b, lq * nx, lq * ny)
+    store(mut m, w.base.a, a)
+    store(mut m, w.base.b, b)
+}
+
+/// `solve_wide_pair` where the first bodies do not move.
+@inline
+priv fn ground_wide_pair(mut w: WidePair, mut m: [Motion], how: Pass) {
+    let nx = eight(w.base.nx)
+    let ny = eight(w.base.ny)
+    let tx = ny
+    let ty = all(0.0) - nx
+    let b = fetch(m, w.base.b)
+    let wb = fetch_way(m, w.base.b)
+    let gp = way_b(w.base.one, wb, nx, ny) + eight(w.base.one.gap)
+    let gq = way_b(w.two, wb, nx, ny) + eight(w.two.gap)
+    let drag1 = next_drag(w.base, w.base.one, speed_b(w.base.one, b, tx, ty))
+    let d1 = drag1 - eight(w.base.one.drag)
+    w.base.one.drag = std.simd.f32x8.to_array(drag1)
+    shove_b(w.base, w.base.one, mut b, d1 * tx, d1 * ty)
+    let drag2 = next_drag(w.base, w.two, speed_b(w.two, b, tx, ty))
+    let d2 = drag2 - eight(w.two.drag)
+    w.two.drag = std.simd.f32x8.to_array(drag2)
+    shove_b(w.base, w.two, mut b, d2 * tx, d2 * ty)
+    let k12 = eight(w.base.mb) + eight(w.base.ib) * lever(w.base.one.rbx, w.base.one.rby, nx, ny) * lever(w.two.rbx, w.two.rby, nx, ny)
+    let (np, nq) = next_pushes(w.base.one, w.two, k12, gp, gq, speed_b(w.base.one, b, nx, ny), speed_b(w.two, b, nx, ny), how)
+    let lp = np - eight(w.base.one.push)
+    let lq = nq - eight(w.two.push)
+    w.base.one.push = std.simd.f32x8.to_array(np)
+    w.two.push = std.simd.f32x8.to_array(nq)
+    w.base.one.peak = std.simd.f32x8.to_array(wide_max(eight(w.base.one.peak), np))
+    w.two.peak = std.simd.f32x8.to_array(wide_max(eight(w.two.peak), nq))
+    shove_b(w.base, w.base.one, mut b, lp * nx, lp * ny)
+    shove_b(w.base, w.two, mut b, lq * nx, lq * ny)
+    store(mut m, w.base.b, b)
 }

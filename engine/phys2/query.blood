@@ -37,9 +37,13 @@ pub struct Close {
 
 priv fn sees(s: Space, f: Filter, c: ColliderRow) -> bool {
     if (f.mask & c.layer) == 0 || (c.mask & f.layer) == 0 || (c.sensor && !f.sensors) { return false }
-    if f.except is .Some(id) && id.slot == c.body && s.has(id) { return false }
+    if f.except is .Some(id) && find_row(s, id) == c.body { return false }
     true
 }
+
+/// Where a query begins in a tree: nowhere when it holds no layer that the filter sees.
+@inline
+priv fn root_for(t: Tree, f: Filter) -> u32 { if (t.layers & f.mask) == 0 { NONE } else { t.root } }
 
 /// The colliders whose box meets the way of a box from `from` by `way`.
 priv fn on_way(s: Space, from: math.Vec2, half: math.Vec2, way: math.Vec2) -> Vec<u32> {
@@ -105,23 +109,42 @@ priv fn ray_at(s: Space, k: u32, from: math.Vec2, way: math.Vec2) -> Option<Hit>
     .Some(Hit { body: id_of(s, c.body), collider: collider_id(s, k), point: along(from, way, e.0), normal: pose.rot.turn(e.1), fraction: e.0 })
 }
 
-/// The first thing on the line between two points. It does not see what it starts inside of, nor the
-/// back of a chain.
+/// The first thing on the line between two points: what an eye sees, or a laser. It does not see what it
+/// starts inside of, nor the back of a chain.
+///
+/// For something that flies through a step use `sweep`. A ray from where a shot was to where it is misses
+/// what moved over the shot in the meantime, and what the shot is already inside of.
 pub fn Space.ray(s: Space, from: math.Vec2, to: math.Vec2, filter: Filter) -> Option<Hit> {
     let best: Option<Hit> = .None
-    let least: f32 = 2.0
+    if !from.is_finite() || !to.is_finite() { return best }
+    let least: f32 = 1.0
     let way = to.sub(from)
-    for k in on_way(s, from, math.Vec2.ZERO, way) {
-        if !sees(s, filter, s.colliders[k.to_u64()]) { continue }
-        if ray_at(s, k, from, way) is .Some(h) && h.fraction < least {
-            least = h.fraction
-            best = .Some(h)
+    for side in 0..2 {
+        let nodes: [Node] = if side == 0 { s.still.nodes } else { s.moving.nodes }
+        let k = if side == 0 { root_for(s.still, filter) } else { root_for(s.moving, filter) }
+        while k != NONE {
+            let n = nodes[k.to_u64()]
+            // What lies behind the best hit so far cannot be nearer.
+            if !line_meets(n.bounds, from, way, least) {
+                k = past(nodes, k)
+                continue
+            }
+            if n.one != NONE {
+                k = n.one
+                continue
+            }
+            if sees(s, filter, s.colliders[n.two.to_u64()]) && ray_at(s, n.two, from, way) is .Some(h) && (h.fraction < least || best.is_none()) {
+                least = h.fraction
+                best = .Some(h)
+            }
+            k = past(nodes, k)
         }
     }
     best
 }
 
-/// Everything on the line between two points, nearest first.
+/// Everything on the line between two points, nearest first. Like `ray` it leaves out what the line starts
+/// inside of, and it is not for shots: use `sweep`, which has both.
 pub fn Space.ray_all(s: Space, from: math.Vec2, to: math.Vec2, filter: Filter) -> Vec<Hit> {
     let out: Vec<Hit> = []
     let way = to.sub(from)
@@ -205,4 +228,234 @@ pub fn Space.closest(s: Space, p: math.Vec2, reach: f32, filter: Filter) -> Opti
         best = .Some(Close { body: id_of(s, c.body), collider: collider_id(s, k), point: if near.distance <= 0.0 { p } else { pose.to_world(near.on_a) }, distance: near.distance })
     }
     best
+}
+
+/// Something that a shot met on its way through a step.
+@derive(Copy)
+pub struct Strike {
+    pub body: BodyId
+    pub collider: ColliderId
+    /// Where the shot was when it met it, in the world.
+    pub point: math.Vec2
+    /// Out of what was met, at length 1. Against the way of the shot when it began inside.
+    pub normal: math.Vec2
+    /// How far along the way, from 0 to 1. 0 when it began inside.
+    pub fraction: f32
+    /// The shot was already inside at the start of its way. A foe who touches the shooter is met so, and
+    /// so is the shooter: leave them out with `Filter.except` or a mask.
+    pub inside: bool
+}
+
+/// Everything that a shot meets on its way through one step, in the order in which it meets it. For
+/// whatever flies: bullets, arrows, sparks.
+///
+/// Give the way of this step, from where the shot was to where it is going, and its size. Do it once in
+/// every step, after `step`:
+///
+/// `for hit in space.sweep(from, from.add(velocity.scale(time.dt)), 0.1, phys2.Filter { mask: FOES }) { .. }`
+///
+/// Between the two places everything else moved too, and the sweep takes that into account. So a foe that
+/// steps over a shot is hit wherever the steps fall, which a `ray` misses. What the shot begins inside of
+/// comes first and is marked, which a `ray` leaves out. The back of a chain and of a one-way platform
+/// lets it through.
+pub fn Space.sweep(s: Space, from: math.Vec2, to: math.Vec2, radius: f32, filter: Filter) -> Vec<Strike> {
+    let out: Vec<Strike> = []
+    if !from.is_finite() || !to.is_finite() || !(radius >= 0.0) { return out }
+    let way = to.sub(from)
+    // Boxes in the trees are where things are now. Slow ones were no further away than this, and the few
+    // that went further are looked at one by one.
+    let half = math.Vec2.splat(radius + RACE * s.config.unit)
+    for k in on_way(s, from, half, way) {
+        let row = s.colliders[k.to_u64()].body
+        if !raced(s, row) { strike(s, k, from, to, radius, filter, mut out) }
+    }
+    for row in s.racers {
+        if !raced(s, row) { continue }
+        let k = s.more[row.to_u64()].colliders
+        while k != NONE {
+            strike(s, k, from, to, radius, filter, mut out)
+            k = s.colliders[k.to_u64()].next
+        }
+    }
+    out.sort_by { a, b => if a.fraction < b.fraction { Ordering.Less } else if a.fraction > b.fraction { Ordering.Greater } else { a.collider.slot.cmp(b.collider.slot) } }
+    out
+}
+
+/// Whether a row is in `Space.racers` and still means the body it was put there for.
+@inline
+priv fn raced(s: Space, row: u32) -> bool {
+    let i = row.to_u64()
+    if !s.bodies[i].live || s.bodies[i].off || s.more[i].came_at != s.steps || s.steps == 0 { return false }
+    norm(s.more[i].came) + fabs(s.more[i].came_round.s) * s.bodies[i].reach > s.config.unit * RACE
+}
+
+/// Adds where a shot meets one collider, if it does. Seen from the collider the shot goes a bent way when
+/// the collider turns, so a turning one is met in pieces.
+priv fn strike(s: Space, k: u32, from: math.Vec2, to: math.Vec2, radius: f32, filter: Filter, mut out: Vec<Strike>) {
+    let c = s.colliders[k.to_u64()]
+    if c.leaf == NONE || !sees(s, filter, c) { return }
+    let i = c.body.to_u64()
+    let b = s.bodies[i]
+    let moved = s.more[i].came_at == s.steps && s.steps > 0
+    let came = if moved { s.more[i].came } else { math.Vec2.ZERO }
+    let turn = if moved { s.more[i].came_round.angle() } else { 0.0 }
+    let outline = s.shapes[k.to_u64()]
+    let fat = Shape { radius: outline.radius + radius, ..outline }
+    // A straight piece strays from the bent way by a quarter of its turn times its length. This keeps that
+    // under a thousandth of a metre.
+    let length = norm(to.sub(from)) + norm(came) + 2.0 * b.reach
+    let pieces = std.num.min(1 + std.f32.sqrt(fabs(turn) * length / (0.004 * s.config.unit)).to_u64(), 64)
+    let share = 1.0 / pieces.to_f32()
+    let here = seen_at(b, came, turn, s.more[i].local, 0.0, from)
+    for n in 0..pieces {
+        let t = (n + 1).to_f32() * share
+        let next = seen_at(b, came, turn, s.more[i].local, t, between(from, to, t))
+        let d = next.sub(here)
+        if n == 0 && fat.contains(here) && !c.one_way {
+            let away = nearest(outline, Shape.circle_at(here, 0.0), Pose {}).normal
+            let normal = if away == math.Vec2.ZERO { unit_or(from.sub(to), math.Vec2.Y) } else { pose_then(b, came, turn, s.more[i].local, 0.0).rot.turn(away) }
+            out.push(Strike { body: id_of(s, c.body), collider: collider_id(s, k), point: from, normal, fraction: 0.0, inside: true })
+            return
+        }
+        if enter(fat, here, d) is .Some(e) && !(c.one_way && e.1.y < 0.7) && !(outline.chained && e.1.dot(outline.normals[0]) < 0.0) {
+            let fraction = (n.to_f32() + e.0) * share
+            let rot = pose_then(b, came, turn, s.more[i].local, fraction).rot
+            out.push(Strike { body: id_of(s, c.body), collider: collider_id(s, k), point: between(from, to, fraction), normal: rot.turn(e.1), fraction, inside: false })
+            return
+        }
+        here = next
+    }
+}
+
+/// Where a body was at the share `t` of the last step.
+priv fn pose_then(b: BodyRow, came: math.Vec2, turn: f32, local: math.Vec2, t: f32) -> Pose {
+    let rot = if turn == 0.0 { b.pose.rot } else { b.pose.rot.and_then(Rot.of(turn * (t - 1.0))) }
+    let center = along(b.center, came, t - 1.0)
+    Pose { pos: center.sub(rot.turn(local)), rot }
+}
+
+priv fn seen_at(b: BodyRow, came: math.Vec2, turn: f32, local: math.Vec2, t: f32, p: math.Vec2) -> math.Vec2 { pose_then(b, came, turn, local, t).to_local(p) }
+
+/// A body near a place.
+@derive(Copy)
+pub struct Near {
+    pub body: BodyId
+    /// From the place to the surface of the body. 0 inside.
+    pub distance: f32
+    /// Where the body's centre is.
+    pub center: math.Vec2
+    /// The body's own number, see `Space.set_tag`.
+    pub tag: u64
+}
+
+/// Calls `f` for every body whose surface is within `reach` of `at`, in no useful order. This is the quick
+/// way to ask who is near: it makes no list, and a round body costs a few operations.
+///
+/// `space.near(at, 3.0, phys2.Filter { mask: FOES }) { n => heal(n.body) }`
+///
+/// A body with several colliders is met once for each that is near.
+pub fn Space.near(s: Space, at: math.Vec2, reach: f32, filter: Filter, f: (Near) -> ()) {
+    near_rows(s, at, reach, filter) { row, far => f(near_of(s, row, far)) }
+}
+
+/// `near` with the rows of the colliders, for whoever needs less than a `Near`.
+priv fn near_rows(s: Space, at: math.Vec2, reach: f32, filter: Filter, f: (u32, f32) -> ()) {
+    if !at.is_finite() || !(reach >= 0.0) { return }
+    let ask = Bounds { lo: at, hi: at }.grown(reach)
+    for side in 0..2 {
+        let nodes: [Node] = if side == 0 { s.moving.nodes } else { s.still.nodes }
+        let k = first_leaf(nodes, if side == 0 { root_for(s.moving, filter) } else { root_for(s.still, filter) }, ask)
+        while k != NONE {
+            let row = nodes[k.to_u64()].two
+            k = next_leaf(nodes, k, ask)
+            let far = distance_to(s, row, at, reach, filter)
+            if far <= reach { f(row, far) }
+        }
+    }
+}
+
+/// The nearest body within `reach` of `at` for which `ok` answers true. It looks near `at` first and
+/// stops when nothing nearer can come, so it stays quick in a crowd and with a long reach.
+///
+/// `space.nearest(at, 50.0, phys2.Filter { mask: FOES }) { b => !struck.contains(b) }`
+pub fn Space.nearest(s: Space, at: math.Vec2, reach: f32, filter: Filter, ok: BodyId -> bool) -> Option<Near> {
+    nearest_row(s, at, reach, filter) { row => ok(id_of(s, s.colliders[row.to_u64()].body)) }
+}
+
+/// `nearest` that asks about rows of colliders.
+priv fn nearest_row(s: Space, at: math.Vec2, reach: f32, filter: Filter, ok: u32 -> bool) -> Option<Near> {
+    let best: Option<Near> = .None
+    if !at.is_finite() || !(reach >= 0.0) { return best }
+    let least = reach
+    // Branches still to look at. The nearer child goes first, so a good bound comes early. The array is
+    // deep enough for any level, and what does not fit goes into a list.
+    let waits: [u32; 64] = [NONE; 64]
+    let spill: Vec<u32> = []
+    for side in 0..2 {
+        let nodes: [Node] = if side == 0 { s.moving.nodes } else { s.still.nodes }
+        let k = if side == 0 { root_for(s.moving, filter) } else { root_for(s.still, filter) }
+        let count: u64 = 0
+        while k != NONE {
+            let n = nodes[k.to_u64()]
+            k = NONE
+            if n.one != NONE {
+                let one = apart_square(nodes[n.one.to_u64()].bounds, at)
+                let two = apart_square(nodes[n.two.to_u64()].bounds, at)
+                let far = if one <= two { n.two } else { n.one }
+                if fmax(one, two) <= least * least {
+                    if count < 64 {
+                        waits[count] = far
+                        count += 1
+                    } else { spill.push(far) }
+                }
+                if fmin(one, two) <= least * least { k = if one <= two { n.one } else { n.two } }
+            } else {
+                let here = distance_to(s, n.two, at, least, filter)
+                let nearer = here < least || (here == least && best.is_none())
+                if nearer && ok(n.two) {
+                    least = here
+                    best = .Some(near_of(s, n.two, here))
+                }
+            }
+            // A branch that waited can be too far by now.
+            while k == NONE && (count > 0 || !spill.is_empty()) {
+                if spill.is_empty() {
+                    count -= 1
+                    k = waits[count]
+                } else {
+                    k = spill[spill.len() - 1]
+                    spill.truncate(spill.len() - 1)
+                }
+                if apart_square(nodes[k.to_u64()].bounds, at) > least * least { k = NONE }
+            }
+        }
+    }
+    best
+}
+
+priv fn near_of(s: Space, row: u32, distance: f32) -> Near {
+    let body = s.colliders[row.to_u64()].body
+    Near { body: id_of(s, body), distance, center: s.bodies[body.to_u64()].center, tag: s.colliders[row.to_u64()].user }
+}
+
+/// From `at` to the surface of a collider, or something more than `reach` when it is further, or when the
+/// filter hides it.
+@inline
+priv fn distance_to(s: Space, row: u32, at: math.Vec2, reach: f32, filter: Filter) -> f32 {
+    let c = s.colliders[row.to_u64()]
+    let hidden = reach + 1000000000.0
+    if !sees(s, filter, c) { return hidden }
+    let b = s.bodies[c.body.to_u64()]
+    let middle = norm(at.sub(b.center))
+    if b.ball { return fmax(middle - b.reach, 0.0) }
+    if middle > reach + b.reach { return hidden }
+    nearest(s.shapes[row.to_u64()], Shape.circle_at(b.pose.to_local(at), 0.0), Pose {}).distance
+}
+
+/// The square of the distance from a point to a box.
+@inline(always)
+priv fn apart_square(b: Bounds, p: math.Vec2) -> f32 {
+    let x = fmax(fmax(b.lo.x - p.x, p.x - b.hi.x), 0.0)
+    let y = fmax(fmax(b.lo.y - p.y, p.y - b.hi.y), 0.0)
+    x * x + y * y
 }

@@ -1,0 +1,265 @@
+/// Chains of revolute joints, solved all at once.
+///
+/// Going joint by joint, a pull at the end of a chain needs one pass for every link to reach the other
+/// end, and a heavy load on light links never settles. But the joints of a chain only touch their
+/// neighbours, so all of them can be solved together with one pass there and one back (a block
+/// tridiagonal system, as in Baraff, "Linear-time dynamics using Lagrange multipliers", 1996). The answer
+/// is exact, whatever the weights are.
+///
+/// Every substep factors once, where the bodies are after their move, and solves three times: for the
+/// velocities before a move, for the places after it, because a link that turns leaves the circle it
+/// should be on, and for the velocities there. What corrects the places also corrects the velocities, so
+/// a pendulum keeps its energy (Ryckaert, Ciccotti and Berendsen, 1977, and Andersen, 1983).
+namespace phys2
+
+/// A joint in its chain.
+@derive(Copy)
+priv struct Knot {
+    priv joint: u32 = 0
+    /// The first of its chain.
+    priv first: bool = false
+    /// The body it shares with the one before is its `b`.
+    priv back: bool = false
+    priv ra: math.Vec2 = math.Vec2.ZERO
+    priv rb: math.Vec2 = math.Vec2.ZERO
+    // In double precision, because the way there takes nearly equal numbers from each other when the end
+    // is much heavier than the links. It costs the same.
+    /// The inverse of what is left of its own block.
+    priv i11: f64 = 0.0
+    priv i12: f64 = 0.0
+    priv i22: f64 = 0.0
+    /// The inverse of the block before, times the block that couples the two.
+    priv p11: f64 = 0.0
+    priv p12: f64 = 0.0
+    priv p21: f64 = 0.0
+    priv p22: f64 = 0.0
+    priv x: f64 = 0.0
+    priv y: f64 = 0.0
+}
+
+/// Strings the awake revolute joints on chains, so that neighbours in a chain share a body. A body with
+/// more than two joints is in the middle of one chain and at the end of others, and a ring of joints is
+/// a chain and one joint more. `on` says which chain a body is on, by its place among the awake.
+priv fn string_up(mut s: Space, mut knots: Vec<Knot>, mut on: Vec<u32>) {
+    knots.clear()
+    on.clear()
+    for _ in 0..s.awake.len() { on.push(0) }
+    for k in 0..s.awake_joints.len() { s.joints[s.awake_joints[k].to_u64()].strung = false }
+    let chain: u32 = 0
+    for k in 0..s.awake_joints.len() {
+        let at = s.awake_joints[k]
+        if s.joints[at.to_u64()].strung || !(s.joints[at.to_u64()].spec.kind is .Revolute) { continue }
+        // Go to one end first, over the first body of each joint. In a ring there is none, and any will do.
+        let start = at
+        let body = s.joints[at.to_u64()].a
+        for _ in 0..s.awake_joints.len() {
+            let next = other_joint(s, body, at)
+            if next == NONE || next == start { break }
+            at = next
+            body = across(s, at, body)
+        }
+        // Then along the chain to the other end. `body` is the one that the chain leaves behind.
+        chain += 1
+        let first = true
+        while at != NONE {
+            let i = at.to_u64()
+            s.joints[i].strung = true
+            knots.push(Knot { joint: at, first, back: s.joints[i].b == body })
+            first = false
+            let left_at = s.bodies[body.to_u64()].awake_at
+            if left_at != NONE { on[left_at.to_u64()] = chain }
+            body = across(s, at, body)
+            let here = s.bodies[body.to_u64()].awake_at
+            if here != NONE && on[here.to_u64()] == chain { break }
+            at = other_joint(s, body, at)
+        }
+    }
+}
+
+/// The body at the other end of a joint.
+@inline
+priv fn across(s: Space, joint: u32, body: u32) -> u32 { if s.joints[joint.to_u64()].a == body { s.joints[joint.to_u64()].b } else { s.joints[joint.to_u64()].a } }
+
+/// Another awake revolute joint of a body that gives way, which no chain has yet, or `NONE`.
+priv fn other_joint(s: Space, body: u32, but: u32) -> u32 {
+    if !(s.bodies[body.to_u64()].kind is .Dynamic) { return NONE }
+    let link = s.more[body.to_u64()].joints
+    while link != NONE {
+        let j = link / 2
+        let i = j.to_u64()
+        if j != but && s.joints[i].awake_at != NONE && !s.joints[i].strung && s.joints[i].spec.kind is .Revolute { return j }
+        link = s.joints[i].next[(link % 2).to_u64()]
+    }
+    NONE
+}
+
+const GIVE: f64 = 0.001
+
+/// Works out how every chain answers a pull, where its bodies are now.
+priv fn factor_chains(mut knots: [Knot], joints: [JointRow], weights: [Weight], m: [Motion]) {
+    let c11: f64 = 0.0
+    let c12: f64 = 0.0
+    let c21: f64 = 0.0
+    let c22: f64 = 0.0
+    for k in 0..knots.len() {
+        let knot = knots[k]
+        let j = joints[knot.joint.to_u64()]
+        let wa = weights[j.la]
+        let wb = weights[j.lb]
+        knot.ra = m[j.la].dq.turn(j.ra)
+        knot.rb = m[j.lb].dq.turn(j.rb)
+        // A trace of give. A bridge that lies straight between two posts can be pulled tight without end, and
+        // this bounds the pull.
+        let both = (wa.inv_mass.to_f64() + wb.inv_mass.to_f64()) * (1.0 + GIVE)
+        let ia = wa.inv_inertia.to_f64()
+        let ib = wb.inv_inertia.to_f64()
+        let (ax, ay, bx, by) = (knot.ra.x.to_f64(), knot.ra.y.to_f64(), knot.rb.x.to_f64(), knot.rb.y.to_f64())
+        // How far a pull at the joint moves it.
+        let k11 = both + ia * ay * ay + ib * by * by
+        let k12 = -ia * ax * ay - ib * bx * by
+        let k22 = both + ia * ax * ax + ib * bx * bx
+        if !knot.first {
+            let last = knots[k - 1]
+            // The body that this joint shares with the one before, and the arms of both to it.
+            let (here_x, here_y) = if knot.back { (bx, by) } else { (ax, ay) }
+            let before = if last.back { last.ra } else { last.rb }
+            let (before_x, before_y) = (before.x.to_f64(), before.y.to_f64())
+            let inv_mass = (if knot.back { wb.inv_mass } else { wa.inv_mass }).to_f64()
+            let inv_inertia = if knot.back { ib } else { ia }
+            // A pull goes one way at `a` and the other way at `b`. The one before came in over `back` and so
+            // holds the shared body with its other end.
+            let same: f64 = if !last.back == knot.back { 1.0 } else { -1.0 }
+            c11 = same * (inv_mass + inv_inertia * before_y * here_y)
+            c12 = same * (-inv_inertia * before_y * here_x)
+            c21 = same * (-inv_inertia * before_x * here_y)
+            c22 = same * (inv_mass + inv_inertia * before_x * here_x)
+            knot.p11 = last.i11 * c11 + last.i12 * c21
+            knot.p12 = last.i11 * c12 + last.i12 * c22
+            knot.p21 = last.i12 * c11 + last.i22 * c21
+            knot.p22 = last.i12 * c12 + last.i22 * c22
+            k11 -= c11 * knot.p11 + c21 * knot.p21
+            k12 -= c11 * knot.p12 + c21 * knot.p22
+            k22 -= c12 * knot.p12 + c22 * knot.p22
+        }
+        let det = k11 * k22 - k12 * k12
+        // Two ends that cannot move leave nothing to solve.
+        let over = if k11 > 0.0 && det > 0.000000000001 * k11 * k22 { 1.0 / det } else { 0.0 }
+        knot.i11 = k22 * over
+        knot.i12 = -k12 * over
+        knot.i22 = k11 * over
+        knots[k] = knot
+    }
+}
+
+/// Turns what is wrong at each joint, in `x` and `y`, into the pulls that put it right.
+priv fn solve_knots(mut knots: [Knot]) {
+    for k in 1..knots.len() {
+        if knots[k].first { continue }
+        let c = knots[k]
+        let last_x = knots[k - 1].x
+        let last_y = knots[k - 1].y
+        knots[k].x = c.x - c.p11 * last_x - c.p21 * last_y
+        knots[k].y = c.y - c.p12 * last_x - c.p22 * last_y
+    }
+    let k = knots.len()
+    while k > 0 {
+        k -= 1
+        let c = knots[k]
+        let x = c.i11 * c.x + c.i12 * c.y
+        let y = c.i12 * c.x + c.i22 * c.y
+        if k + 1 < knots.len() && !knots[k + 1].first {
+            let next = knots[k + 1]
+            x -= next.p11 * next.x + next.p12 * next.y
+            y -= next.p21 * next.x + next.p22 * next.y
+        }
+        knots[k].x = x
+        knots[k].y = y
+    }
+}
+
+/// Stops the ends of every joint from parting or closing in.
+priv fn still_chains(mut knots: [Knot], mut joints: [JointRow], weights: [Weight], mut m: [Motion]) {
+    if knots.is_empty() { return }
+    for knot in mut knots {
+        let j = joints[knot.joint.to_u64()]
+        let a = m[j.la]
+        let b = m[j.lb]
+        let v = b.v.add(spun(b.w, knot.rb)).sub(a.v).sub(spun(a.w, knot.ra))
+        knot.x = -v.x.to_f64()
+        knot.y = -v.y.to_f64()
+    }
+    solve_knots(mut knots)
+    for knot in knots {
+        let i = knot.joint.to_u64()
+        let la = joints[i].la
+        let lb = joints[i].lb
+        let pull = math.Vec2 { x: knot.x.to_f32(), y: knot.y.to_f32() }
+        joints[i].push = joints[i].push.add(pull)
+        if la != 0 {
+            m[la].v = along(m[la].v, pull, -weights[la].inv_mass)
+            m[la].w -= weights[la].inv_inertia * cross(knot.ra, pull)
+        }
+        if lb != 0 {
+            m[lb].v = along(m[lb].v, pull, weights[lb].inv_mass)
+            m[lb].w += weights[lb].inv_inertia * cross(knot.rb, pull)
+        }
+    }
+}
+
+/// Puts the ends of every joint back together after a move, along the way the joints stood at the last
+/// `factor_chains`. With `inv_h` the way a body is moved is also given to it as speed, which keeps the
+/// energy of what swings. With 0 it is only moved.
+priv fn close_chains(mut knots: [Knot], joints: [JointRow], weights: [Weight], mut m: [Motion], furthest: f32, inv_h: f32) {
+    if knots.is_empty() { return }
+    for knot in mut knots {
+        let j = joints[knot.joint.to_u64()]
+        let apart = m[j.lb].dp.sub(m[j.la].dp).add(j.apart).add(m[j.lb].dq.turn(j.rb)).sub(m[j.la].dq.turn(j.ra))
+        // Far too wide to be drift: something was teleported. That comes back over a few steps.
+        let size = norm(apart)
+        let share = if size > furthest { -furthest / size } else { -1.0 }
+        knot.x = (apart.x * share).to_f64()
+        knot.y = (apart.y * share).to_f64()
+    }
+    solve_knots(mut knots)
+    for knot in knots {
+        let la = joints[knot.joint.to_u64()].la
+        let lb = joints[knot.joint.to_u64()].lb
+        let pull = math.Vec2 { x: knot.x.to_f32(), y: knot.y.to_f32() }
+        if la != 0 { tug(mut m[la], weights[la], knot.ra, pull.neg(), inv_h) }
+        if lb != 0 { tug(mut m[lb], weights[lb], knot.rb, pull, inv_h) }
+    }
+}
+
+@inline
+priv fn tug(mut m: Motion, w: Weight, arm: math.Vec2, pull: math.Vec2, inv_h: f32) {
+    let turn = w.inv_inertia * cross(arm, pull)
+    m.dp = along(m.dp, pull, w.inv_mass)
+    m.dq = advance(m.dq, turn)
+    m.v = along(m.v, pull, w.inv_mass * inv_h)
+    m.w += turn * inv_h
+}
+
+/// Leaves the chains to the soft solver that are held at both ends. Such a chain can be pulled tight
+/// without end, and with a load on it the exact answer and the contacts take turns undoing each other: a
+/// loaded bridge would shiver for ever.
+priv fn free_chains(mut s: Space, mut knots: Vec<Knot>) {
+    let kept: u64 = 0
+    let from: u64 = 0
+    while from < knots.len() {
+        let to = from + 1
+        while to < knots.len() && !knots[to].first { to += 1 }
+        let one = s.joints[knots[from].joint.to_u64()]
+        let two = s.joints[knots[to - 1].joint.to_u64()]
+        let start = if knots[from].back { one.b } else { one.a }
+        let end = if knots[to - 1].back { two.a } else { two.b }
+        let held = !(s.bodies[start.to_u64()].kind is .Dynamic) && !(s.bodies[end.to_u64()].kind is .Dynamic)
+        for k in from..to {
+            if held { s.joints[knots[k].joint.to_u64()].strung = false } else {
+                knots[kept] = knots[k]
+                kept += 1
+            }
+        }
+        from = to
+    }
+    knots.truncate(kept)
+}

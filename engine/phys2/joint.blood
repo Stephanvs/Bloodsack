@@ -22,22 +22,22 @@ pub enum JointKind {
 }
 
 /// How far a joint may move: radians for a revolute joint, units for the others.
-@derive(Copy, Eq, sack.Dump)
+@derive(Copy, Eq, sack.Dump, Keep, std.Default)
 pub struct Limit { pub lo: f32, pub hi: f32 }
 
 /// Drives a joint at `speed` with at most `strength`: radians a second and torque for a revolute or
 /// wheel joint, units a second and force for the others.
-@derive(Copy, Eq, sack.Dump)
+@derive(Copy, Eq, sack.Dump, Keep, std.Default)
 pub struct Motor { pub speed: f32, pub strength: f32 }
 
 /// Makes a joint give. `hertz` is how often it swings in a second, and `damping` 1 stops it without
 /// swinging.
-@derive(Copy, Eq, sack.Dump)
+@derive(Copy, Eq, sack.Dump, Keep, std.Default)
 pub struct Spring { pub hertz: f32, pub damping: f32 }
 
 /// A joint, before it is put between two bodies with `Space.join`. The anchors are in each body's own
 /// frame.
-@derive(Copy, Eq, sack.Dump)
+@derive(Copy, Eq, sack.Dump, Keep, std.Default)
 pub struct Joint {
     pub kind: JointKind
     pub anchor_a: math.Vec2 = math.Vec2.ZERO
@@ -82,9 +82,10 @@ pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint { Joint { moto
 /// The same joint with some give.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint { Joint { spring: .Some(Spring { hertz, damping }), ..j } }
 
-@derive(Copy)
+@derive(Copy, Keep, std.Default)
 priv struct JointRow {
     priv gen: u32 = 0
+    priv mark: u32 = 0
     priv live: bool = false
     priv a: u32 = NONE
     priv b: u32 = NONE
@@ -100,27 +101,48 @@ priv struct JointRow {
     priv low_push: f32 = 0.0
     priv high_push: f32 = 0.0
     // Worked out at the start of a step.
+    /// It is solved with its whole chain, see `string_up`.
+    priv strung: bool = false
     priv la: u64 = 0
     priv lb: u64 = 0
     priv ra: math.Vec2 = math.Vec2.ZERO
     priv rb: math.Vec2 = math.Vec2.ZERO
     priv apart: math.Vec2 = math.Vec2.ZERO
     priv turned: f32 = 0.0
+    /// The angle with all whole turns in it, kept from step to step.
+    priv wound: f32 = 0.0
     priv axis: math.Vec2 = math.Vec2.X
     priv soft: Soft = Soft {}
     priv give: Soft = Soft {}
 }
 
 /// Ties `b` to `a`. A mouse joint does not use `a`, which can then be any body.
+///
+/// It ties nothing, the id names nothing, and `mistakes` says why, when an id is stale, when both are the
+/// same body, when neither can move, or when a number in `spec` is out of range.
 pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> JointId {
-    let sa = row_of(s, a)
-    let sb = row_of(s, b)
+    let nothing = JointId { slot: NONE, gen: 0, mark: 0 }
+    let sa = row_for_change(mut s, a, "join")
+    let sb = row_for_change(mut s, b, "join")
+    if sa == NONE || sb == NONE { return nothing }
+    let why = joint_problem(spec)
+    if why.is_empty() && sa == sb { why = "both ends are ${a.label()}. A joint ties two bodies. To hold a body in place, join it to a body of kind `.Fixed`" }
+    if why.is_empty() && !(s.bodies[sa.to_u64()].kind is .Dynamic) && !(s.bodies[sb.to_u64()].kind is .Dynamic) { why = "neither ${a.label()} nor ${b.label()} is dynamic, so a joint could move neither" }
+    if !why.is_empty() {
+        note(mut s, "`join` tied nothing: $why.")
+        return nothing
+    }
     let row = JointRow { live: true, a: sa, b: sb, spec }
-    row.next[0] = s.bodies[sa.to_u64()].joints
+    row.wound = Rot.between(s.bodies[sa.to_u64()].pose.rot, s.bodies[sb.to_u64()].pose.rot).angle() - spec.angle
+    if row.wound > PI { row.wound -= 2.0 * PI }
+    if row.wound < -PI { row.wound += 2.0 * PI }
+    s.mark = mark_with(mark_with(s.mark, sa), sb)
+    row.mark = s.mark
+    row.next[0] = s.more[sa.to_u64()].joints
     let at = NONE
     if s.free_joints.is_empty() {
         at = s.joints.len().to_u32()
-        row.gen = 1
+        row.gen = s.number | 1
         s.joints.push(row)
     } else {
         at = s.free_joints[s.free_joints.len() - 1]
@@ -130,28 +152,28 @@ pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> JointId {
     }
     for side in 0..2 {
         let body = (if side == 0 { sa } else { sb }).to_u64()
-        let next = s.bodies[body].joints
+        let next = s.more[body].joints
         s.joints[at.to_u64()].next[side] = next
         if next != NONE { s.joints[(next / 2).to_u64()].prev[(next % 2).to_u64()] = at * 2 + side.to_u32() }
-        s.bodies[body].joints = at * 2 + side.to_u32()
+        s.more[body].joints = at * 2 + side.to_u32()
     }
     if !spec.collide { part(mut s, sa, sb) }
     wake(mut s, sa)
     wake(mut s, sb)
-    if s.joints[at.to_u64()].awake_at == NONE {
+    if s.joints[at.to_u64()].awake_at == NONE && !s.bodies[sa.to_u64()].off && !s.bodies[sb.to_u64()].off {
         s.joints[at.to_u64()].awake_at = s.awake_joints.len().to_u32()
         s.awake_joints.push(at)
     }
-    JointId { slot: at, gen: row.gen }
+    JointId { slot: at, gen: row.gen, mark: row.mark }
 }
 
 /// Drops the contacts between two bodies.
 priv fn part(mut s: Space, a: u32, b: u32) {
-    let edge = s.bodies[a.to_u64()].contacts
+    let edge = s.more[a.to_u64()].contacts
     while edge != NONE {
         let c = s.contacts[(edge / 2).to_u64()]
         let at = edge / 2
-        edge = c.next[(edge % 2).to_u64()]
+        edge = s.links[at.to_u64()].next[(edge % 2).to_u64()]
         if c.ba == b || c.bb == b { drop_contact(mut s, at, true) }
     }
 }
@@ -174,7 +196,7 @@ pub fn Space.glue(mut s: Space, a: BodyId, b: BodyId) -> JointId {
 /// Whether `id` still names a joint. It ends when either body is removed.
 pub fn Space.has_joint(s: Space, id: JointId) -> bool {
     let at = id.slot.to_u64()
-    at < s.joints.len() && s.joints[at].live && s.joints[at].gen == id.gen
+    at < s.joints.len() && s.joints[at].live && s.joints[at].gen == id.gen && s.joints[at].mark == id.mark
 }
 
 /// Takes a joint out. Does nothing when it is already gone.
@@ -187,12 +209,9 @@ pub fn Space.unjoin(mut s: Space, id: JointId) {
     drop_joint(mut s, id.slot)
     // Boxes that already overlap get a contact only when one of them moves in the tree.
     for body in [a, b] {
-        let c = s.bodies[body.to_u64()].colliders
+        let c = s.more[body.to_u64()].colliders
         while c != NONE {
-            if !s.colliders[c.to_u64()].listed {
-                s.colliders[c.to_u64()].listed = true
-                s.moved.push(c)
-            }
+            if s.colliders[c.to_u64()].leaf != NONE { list_moved(mut s, c) }
             c = s.colliders[c.to_u64()].next
         }
     }
@@ -204,7 +223,7 @@ priv fn drop_joint(mut s: Space, at: u32) {
         let prev = j.prev[side]
         let next = j.next[side]
         let body = (if side == 0 { j.a } else { j.b }).to_u64()
-        if prev != NONE { s.joints[(prev / 2).to_u64()].next[(prev % 2).to_u64()] = next } else { s.bodies[body].joints = next }
+        if prev != NONE { s.joints[(prev / 2).to_u64()].next[(prev % 2).to_u64()] = next } else { s.more[body].joints = next }
         if next != NONE { s.joints[(next / 2).to_u64()].prev[(next % 2).to_u64()] = prev }
     }
     unlist_joint(mut s, at)
@@ -224,10 +243,18 @@ priv fn unlist_joint(mut s: Space, at: u32) {
 
 /// Changes a joint: `space.retune(id) { mut j => j.motor = .Some(phys2.Motor { speed: 3.0, strength: 50.0 }) }`.
 pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ()) {
-    assert s.has_joint(id)
+    if !s.has_joint(id) {
+        note(mut s, "`retune` changed nothing: that joint is gone. A joint ends when either of its bodies is removed. Ask `has_joint(id)` first.")
+        return
+    }
     let i = id.slot.to_u64()
     let spec = s.joints[i].spec
     change(mut spec)
+    let why = joint_problem(spec)
+    if !why.is_empty() {
+        note(mut s, "`retune` left the joint as it was: $why.")
+        return
+    }
     s.joints[i].spec = spec
     let a = s.joints[i].a
     let b = s.joints[i].b
@@ -236,15 +263,17 @@ pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ()) {
 }
 
 /// How far a joint has moved: the angle of a revolute joint, the distance along the line of a
-/// prismatic or wheel joint, the length of a distance joint.
+/// prismatic or wheel joint, the length of a distance joint. The angle counts whole turns, so a wheel that
+/// went round twice reads 12.57. 0 when the joint is gone.
 pub fn Space.joint_reads(s: Space, id: JointId) -> f32 {
-    assert s.has_joint(id)
+    if !s.has_joint(id) { return 0.0 }
     let j = s.joints[id.slot.to_u64()]
     let pa = s.bodies[j.a.to_u64()].pose
     let pb = s.bodies[j.b.to_u64()].pose
     let d = pb.to_world(j.spec.anchor_b).sub(pa.to_world(j.spec.anchor_a))
     match j.spec.kind {
-        .Revolute | .Weld => Rot.between(pa.rot.and_then(Rot.of(j.spec.angle)), pb.rot).angle()
+        .Revolute => whole_turns(j.wound, Rot.between(pa.rot, pb.rot).angle() - j.spec.angle)
+        .Weld => Rot.between(pa.rot.and_then(Rot.of(j.spec.angle)), pb.rot).angle()
         .Prismatic | .Wheel => d.dot(pa.rot.turn(j.spec.axis))
         .Distance => norm(d)
         .Mouse => norm(j.spec.target.sub(pb.to_world(j.spec.anchor_b)))
@@ -253,7 +282,7 @@ pub fn Space.joint_reads(s: Space, id: JointId) -> f32 {
 
 /// How far a joint is from where it should be, in units. 0 for a mouse joint and for a spring.
 pub fn Space.joint_error(s: Space, id: JointId) -> f32 {
-    assert s.has_joint(id)
+    if !s.has_joint(id) { return 0.0 }
     let j = s.joints[id.slot.to_u64()]
     let pa = s.bodies[j.a.to_u64()].pose
     let pb = s.bodies[j.b.to_u64()].pose
@@ -268,16 +297,33 @@ pub fn Space.joint_error(s: Space, id: JointId) -> f32 {
     }
 }
 
+/// `angle` with as many whole turns as bring it nearest to `near`.
+priv fn whole_turns(near: f32, angle: f32) -> f32 { angle + 2.0 * PI * std.f32.round((near - angle) / (2.0 * PI)) }
+
+/// Keeps the angle of a revolute joint over whole turns. Within a step a wheel can turn by more than half
+/// a turn, so its speed says which way it went.
+priv fn count_turns(bodies: [BodyRow], mut j: JointRow, dt: f32) {
+    if !(j.spec.kind is .Revolute) { return }
+    let a = bodies[j.a.to_u64()]
+    let b = bodies[j.b.to_u64()]
+    j.wound = whole_turns(j.turned + (b.w * b.time - a.w * a.time) * dt, Rot.between(a.pose.rot, b.pose.rot).angle() - j.spec.angle)
+}
+
 /// Gets a joint ready for a step. The bodies' places in the solver are `la` and `lb`.
-priv fn ready_joint(mut j: JointRow, a: BodyRow, b: BodyRow, la: u64, lb: u64, h: f32, soft: Soft) {
+priv fn ready_joint(mut j: JointRow, a: BodyRow, b: BodyRow, local_a: math.Vec2, local_b: math.Vec2, la: u64, lb: u64, h: f32, soft: Soft) {
     j.la = la
     j.lb = lb
-    j.ra = a.pose.rot.turn(j.spec.anchor_a.sub(a.local))
-    j.rb = b.pose.rot.turn(j.spec.anchor_b.sub(b.local))
+    j.ra = a.pose.rot.turn(j.spec.anchor_a.sub(local_a))
+    j.rb = b.pose.rot.turn(j.spec.anchor_b.sub(local_b))
     j.apart = b.center.sub(a.center)
     j.turned = Rot.between(a.pose.rot, b.pose.rot).angle() - j.spec.angle
-    if j.turned > PI { j.turned -= 2.0 * PI }
-    if j.turned < -PI { j.turned += 2.0 * PI }
+    if j.spec.kind is .Revolute {
+        j.turned = whole_turns(j.wound, j.turned)
+        j.wound = j.turned
+    } else {
+        if j.turned > PI { j.turned -= 2.0 * PI }
+        if j.turned < -PI { j.turned += 2.0 * PI }
+    }
     j.axis = a.pose.rot.turn(j.spec.axis)
     j.soft = soft
     j.give = if j.spec.spring is .Some(k) { soften(k.hertz, k.damping, h) } else { soft }
@@ -329,7 +375,7 @@ priv fn warm_joint(j: JointRow, mut a: Live, mut b: Live) {
             apply(mut a, mut b, ra, rb, axis.scale(j.push.x + j.spring_push + j.low_push - j.high_push + j.motor_push))
         }
         .Revolute => {
-            apply(mut a, mut b, ra, rb, j.push)
+            if !j.strung { apply(mut a, mut b, ra, rb, j.push) }
             twist(mut a, mut b, j.spring_push + j.motor_push + j.low_push - j.high_push)
         }
         .Weld => {
@@ -463,7 +509,7 @@ priv fn solve_joint(mut j: JointRow, mut a: Live, mut b: Live, h: f32, inv_h: f3
                 let p = hold_limit(mut j, l, reads, b.w - a.w, mass, inv_h, pull)
                 twist(mut a, mut b, p)
             }
-            pin(mut j, mut a, mut b, ra, rb, d, j.soft, pull)
+            if !j.strung { pin(mut j, mut a, mut b, ra, rb, d, j.soft, pull) }
         }
         .Weld => {
             // Without a spring a weld is as stiff as any joint. A spring always pulls.
