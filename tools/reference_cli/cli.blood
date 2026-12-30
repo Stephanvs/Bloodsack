@@ -1,0 +1,307 @@
+/// The command line: `blood run --release reference.cli.main -- render all`.
+namespace reference.cli
+
+/// What to do.
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Lists the scenes and what each is for")
+    List
+    @cli.Command(help: "Takes a picture of one scene, or of all")
+    Render {
+        @cli.Command(positional: true, help: "The scene's name, or all")
+        scene: str,
+        @cli.Command(help: "The folder to write into", default: "out")
+        out: str,
+        @cli.Command(help: "Pixels across", default: "192")
+        width: u64,
+        @cli.Command(help: "Pixels down", default: "128")
+        height: u64,
+        @cli.Command(help: "Paths for each pixel", default: "64")
+        samples: u64,
+        @cli.Command(help: "The random seed", default: "1")
+        seed: u64,
+        @cli.Command(help: "The frame of its sequence", default: "0")
+        frame: u32,
+        @cli.Command(help: "Write this many frames for sequence instead, into SCENE/full and SCENE/motion")
+        frames: Option<u32>,
+        @cli.Command(help: "Threads to use", default: "4")
+        threads: u64,
+        @cli.Command(help: "The plain glTF formula, without energy compensation")
+        plain: bool,
+        @cli.Command(help: "Also write every layer, the guides and ambient occlusion")
+        layers: bool,
+        @cli.Command(help: "The reach of ambient occlusion in metres", default: "1.0")
+        radius: f64,
+    }
+    @cli.Command(help: "Scores a picture against its reference. A .pfm is any range of light, and a .png is what a display shows")
+    Compare {
+        @cli.Command(positional: true, help: "The reference")
+        reference: str,
+        @cli.Command(positional: true, help: "The picture to score")
+        candidate: str,
+        @cli.Command(help: "Write the error as colours to this .png")
+        heat: Option<str>,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Scores a sequence against its reference: two folders with the same file names, one .pfm a frame")
+    Sequence {
+        @cli.Command(positional: true, help: "The reference's folder")
+        reference: str,
+        @cli.Command(positional: true, help: "The folder to score")
+        candidate: str,
+        @cli.Command(help: "A folder with the motion of each frame, as render --layers writes it")
+        motion: Option<str>,
+        @cli.Command(help: "What luminance is multiplied by before it is clipped to 1", default: "1.0")
+        exposure: f64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Writes every scene as JSON")
+    Export {
+        @cli.Command(help: "The folder to write into", default: "out/scenes")
+        out: str,
+    }
+    @cli.Command(help: "Measures the noise of every scene at 16 samples, and the light the furnace loses")
+    Quality {
+        @cli.Command(help: "Threads to use", default: "4")
+        threads: u64,
+    }
+    @cli.Command(help: "Measures rays per second")
+    Speed {
+        @cli.Command(help: "Threads to use", default: "4")
+        threads: u64,
+    }
+    @cli.Command(help: "Prints the source of energy_table.blood")
+    Table
+}
+
+/// Why a command stopped. The text is for the person who typed it.
+@derive(Show)
+pub struct Stopped {
+    pub why: str
+}
+
+/// Runs one command. The status is 0 when it worked, 1 when it did not, and 2 when the command
+/// line makes no sense.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        cli.run_as<Command>("reference", "0.1.0") { c =>
+            try {
+                obey(c)?
+                0
+            } catch {
+                Stopped { why } => {
+                    std.sys.Stdio.eprintln("reference: $why")
+                    1
+                },
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("reference: $path: $kind")
+                    1
+                },
+            }
+        }
+    }
+}
+
+priv fn obey(c: Command) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    match c {
+        .List => {
+            for s in reference.SUBJECTS { say("${s.name()}: ${s.scene(0).about}")? }
+        },
+        .Render { scene, out, width, height, samples, seed, frame, frames, threads, plain, layers, radius } => {
+            if width == 0 || height == 0 || samples == 0 || threads == 0 { fail Stopped { why: "width, height, samples and threads must be above 0" } }
+            let o = reference.Options { width, height, samples, seed, compensate: !plain }
+            std.sys.Fs.make_dir_all(out)?
+            let chosen: Vec<reference.Subject> = if scene == "all" { [s for s in reference.SUBJECTS] } else {
+                let .Some(s) = reference.Subject.from_name(scene) else { fail Stopped { why: "no scene is called $scene. Try list." } }
+                [s]
+            }
+            for s in chosen {
+                if frames is .Some(n) { write_frames(s, frame, n, o, threads, out)? } else { take_and_write(s, frame, o, threads, out, layers, radius)? }
+            }
+        },
+        .Compare { reference: r, candidate, heat, json } => {
+            let a = read_picture(r)?
+            let b = read_picture(candidate)?
+            let viewing = if r.ends_with(".pfm") || candidate.ends_with(".pfm") { reference.Viewing.High } else { reference.Viewing.Standard }
+            let score = try { reference.compare(a, b, viewing)? } catch { reference.Mismatch { reference: x, candidate: y } => fail Stopped { why: "the sizes differ: ${x.0} by ${x.1} and ${y.0} by ${y.1}" } }
+            if heat is .Some(path) {
+                let map = reference.error_map(a, b, viewing) catch { reference.Mismatch { .. } => fail Stopped { why: "the sizes differ" } }
+                write_png(path, map.heat(), 1.0)?
+            }
+            if json { say(std.json.encode(score))? } else {
+                say("flip             ${fixed(score.flip, 6)}")?
+                say("flip p95         ${fixed(score.flip_p95, 6)}")?
+                say("flip worst tile  ${fixed(score.flip_worst_tile, 6)}")?
+                say("mean squared     ${score.mean_squared}")?
+                say("luminance error  ${fixed(score.luminance, 6)}")?
+            }
+        },
+        .Sequence { reference: r, candidate, motion, exposure, json } => {
+            let names = frames_in(r)?
+            let a = [read_picture(std.path.join(r, n))? for n in names]
+            let b = [read_picture(std.path.join(candidate, n))? for n in names]
+            let m: Vec<reference.Picture> = []
+            if motion is .Some(folder) { for n in frames_in(folder)? { m.push(read_picture(std.path.join(folder, n))?) } }
+            let score = try { reference.compare_sequence(a, b, m, exposure)? } catch { reference.BadSequence { frame } => fail Stopped { why: "the sequences do not match at frame $frame" } }
+            if json { say(std.json.encode(score))? } else {
+                say("flicker  ${fixed(score.flicker, 6)}")?
+                say("ghost    ${fixed(score.ghost, 6)}")?
+            }
+        },
+        .Export { out } => {
+            std.sys.Fs.make_dir_all(out)?
+            for s in reference.SUBJECTS {
+                let path = std.path.join(out, "${s.name()}.json")
+                std.sys.write_text(path, s.scene(0).to_text())?
+                say(path)?
+            }
+        },
+        .Quality { threads } => measure_quality(threads)?,
+        .Speed { threads } => measure_speed(threads)?,
+        .Table => std.sys.Stdio.write_out(reference.energy_source())?,
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// Takes the picture on up to `threads` threads.
+pub fn take(w: reference.World, o: reference.Options, threads: u64) -> reference.Film needs { std.tasks.Tasks } requires threads > 0 {
+    reference.Film.assemble(o, std.tasks.for_n_bounded(o.tiles(), threads) { i => w.render_tile(o, i) })
+}
+
+priv fn build(s: reference.Scene) -> reference.World fails { Stopped } {
+    reference.World.build(s) catch { e => fail Stopped { why: "${s.name}: $e" } }
+}
+
+priv fn take_and_write(s: reference.Subject, frame: u32, o: reference.Options, threads: u64, out: str, layers: bool, radius: f64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    let scene = s.scene(frame)
+    let w = build(scene)?
+    let started = std.perf.now_ns()
+    let film = take(w, o, threads)
+    let seconds = (std.perf.now_ns() - started).to_f64() / 1e9
+    let base = std.path.join(out, if frame == 0 { s.name() } else { "${s.name()}_$frame" })
+    let full = film.picture(.Full)
+    std.sys.Fs.write("$base.pfm", full.to_pfm())?
+    write_png("$base.png", full, scene.exposure)?
+    say("$base.png  ${fixed(seconds, 2)} s  ${fixed(film.rays.to_f64() / seconds / 1e6, 2)} M rays/s")?
+    if !layers { return }
+    for (layer, name) in [
+        (reference.Layer.Emission, "emission"), (.Direct, "direct"), (.DirectDiffuse, "direct_diffuse"), (.DirectSpecular, "direct_specular"),
+        (.IndirectDiffuse, "indirect_diffuse"), (.IndirectSpecular, "indirect_specular"), (.IndirectIrradiance, "irradiance"), (.Air, "air"),
+    ] { write_both("$base.$name", film.picture(layer), scene.exposure)? }
+    write_both("$base.transmittance", film.picture(.Transmittance), 1.0)?
+    write_both("$base.openness", w.openness(o, radius), 1.0)?
+    let g = w.guides(o.width, o.height)
+    std.sys.Fs.write("$base.depth.pfm", g.depth.to_pfm())?
+    std.sys.Fs.write("$base.motion.pfm", g.motion.to_pfm())?
+    write_both("$base.base_color", g.base_color, 1.0)?
+    std.sys.Fs.write("$base.normal.pfm", g.normal.to_pfm())?
+    // For looking at: normals from -1 to 1 become display values from 0 to 1.
+    let shown = reference.Picture { width: o.width, height: o.height, pixels: [
+        math.Vec3 { x: half_up(n.x), y: half_up(n.y), z: half_up(n.z) } for n in g.normal.pixels
+    ] }
+    write_png("$base.normal.png", shown, 1.0)?
+}
+
+/// Writes `count` frames from `first` on, with their motion. Each frame has its own seed, as the
+/// noise of a real renderer changes from frame to frame.
+priv fn write_frames(s: reference.Subject, first: u32, count: u32, o: reference.Options, threads: u64, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    let full = std.path.join(std.path.join(out, s.name()), "full")
+    let motion = std.path.join(std.path.join(out, s.name()), "motion")
+    std.sys.Fs.make_dir_all(full)?
+    std.sys.Fs.make_dir_all(motion)?
+    for i in 0..count {
+        let w = build(s.scene(first + i))?
+        let number = "${10000 + i}"
+        let film = take(w, reference.Options { seed: o.seed + i.to_u64() * 1000, ..o }, threads)
+        std.sys.Fs.write(std.path.join(full, "${number[1..5]}.pfm"), film.picture(.Full).to_pfm())?
+        std.sys.Fs.write(std.path.join(motion, "${number[1..5]}.pfm"), w.guides(o.width, o.height).motion.to_pfm())?
+    }
+    say("$count frames in ${std.path.join(out, s.name())}")?
+}
+
+priv fn half_up(v: f32) -> f32 { reference.linear_from_srgb(v.to_f64() * 0.5 + 0.5).to_f32() }
+
+priv fn write_both(base: str, p: reference.Picture, exposure: f64) needs { std.sys.Fs } fails { Stopped, std.sys.IoError } {
+    std.sys.Fs.write("$base.pfm", p.to_pfm())?
+    write_png("$base.png", p, exposure)?
+}
+
+priv fn write_png(path: str, p: reference.Picture, exposure: f64) needs { std.sys.Fs } fails { Stopped, std.sys.IoError } {
+    let bytes = p.to_png(exposure) catch { e => fail Stopped { why: "$path: $e" } }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn read_picture(path: str) -> reference.Picture needs { std.sys.Fs } fails { Stopped, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    if path.ends_with(".pfm") { reference.Picture.from_pfm(bytes) catch { e => fail Stopped { why: "$path: $e" } } } else {
+        reference.Picture.from_image(bytes) catch { e => fail Stopped { why: "$path: $e" } }
+    }
+}
+
+/// The names of the .pfm files in a folder, in order.
+priv fn frames_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.ends_with(".pfm")]
+    names.sort()
+    names
+}
+
+/// A number with `places` decimals.
+priv fn fixed(v: f64, places: u64) -> str {
+    if !(v.abs() < 1e12) { return "$v" }
+    let one: u64 = 1
+    for _ in 0..places { one *= 10 }
+    let n = (v.abs() * one.to_f64()).round().to_u64()
+    let digits = "${one + n % one}"
+    let sign = if v < 0.0 && n > 0 { "-" } else { "" }
+    "$sign${n / one}.${digits[1..places + 1]}"
+}
+
+priv fn measure_quality(threads: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    say("noise at 96 by 64 pixels and 16 samples")?
+    say("scene       flip      relative")?
+    let sum = 0.0
+    for s in reference.SUBJECTS {
+        let w = build(s.scene(0))?
+        let o = reference.Options { width: 96, height: 64, samples: 16 }
+        let a = take(w, o, threads).picture(.Full)
+        let b = take(w, reference.Options { seed: 2, ..o }, threads).picture(.Full)
+        let n = reference.noise_of(a, b) catch { reference.Mismatch { .. } => fail Stopped { why: "two pictures of one size differ in size" } }
+        sum += n.flip
+        let name = s.name().clone()
+        while name.len() < 10 { name.push(" ") }
+        say("$name  ${fixed(n.flip, 5)}   ${fixed(n.relative, 4)}")?
+    }
+    say("mean noise flip     ${fixed(sum / reference.SUBJECTS.len().to_f64(), 5)}")?
+    for compensate in [true, false] {
+        let worst = 0.0
+        for (metallic, roughness) in reference.FURNACE_BALLS {
+            let w = build(reference.furnace(metallic, roughness))?
+            let e = reference.furnace_error(take(w, reference.Options { width: 48, height: 48, samples: 256, compensate }, threads))
+            if e.abs() > worst.abs() { worst = e }
+        }
+        say("worst furnace error ${fixed(worst, 5)}  ${if compensate { "with energy compensation" } else { "with the plain glTF formula" }}")?
+    }
+}
+
+priv fn measure_speed(threads: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    say("median of 5 runs, in million rays per second")?
+    for s in [reference.Subject.Cornell, .Dense, .Shaft, .SkyHigh] {
+        let w = build(s.scene(0))?
+        let o = reference.Options { width: 96, height: 96, samples: 8 }
+        let line = s.name().clone()
+        for n in [1u64, threads] {
+            let rates: Vec<f64> = []
+            for _ in 0..5 {
+                let started = std.perf.now_ns()
+                let film = take(w, o, n)
+                rates.push(film.rays.to_f64() / (std.perf.now_ns() - started).to_f64() * 1e3)
+            }
+            rates.sort_by { (x: f64, y: f64) -> Ordering => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal } }
+            line.push("  $n thread${if n == 1 { "" } else { "s" }} ${fixed(rates[2], 3)}")
+        }
+        say(line)?
+    }
+}

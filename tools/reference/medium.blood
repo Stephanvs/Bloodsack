@@ -1,0 +1,341 @@
+/// Fog and air: what light meets between surfaces.
+///
+/// Collisions are found by delta tracking (Woodcock and others, 1965): fly as if the medium were
+/// as thick as its thickest part, and at each stop go on with the chance that the thinner truth
+/// allows. Transmittance does not need chance. Fog has a closed form, and air is integrated
+/// between shells where it is smooth.
+namespace reference
+
+/// The marks along one ray where the bound on the density changes, nearest first.
+priv const MARKS: u64 = 80
+
+@derive(Copy)
+priv struct Marks {
+    at: [f64; 80]
+    count: u64
+}
+
+@derive(Copy)
+priv struct Shell {
+    /// Its outer radius.
+    radius: f64
+    /// The most extinction anywhere inside it.
+    most: V3
+}
+
+priv struct Medium {
+    fog: Option<Fog>
+    air: Option<Air>
+    /// The planet's centre.
+    center: V3
+    shells: Vec<Shell>
+}
+
+/// What scatters and absorbs at one point, in 1 / metre.
+@derive(Copy)
+priv struct Matter {
+    fog: V3
+    rayleigh: V3
+    mie: f64
+    /// All extinction.
+    total: V3
+}
+
+/// Fog layers in which the density falls to a quarter. Above the last there is none, which drops
+/// less than a billionth of the fog.
+priv const FOG_LAYERS: u64 = 16
+
+priv fn medium_of(fog: Option<Fog>, air: Option<Air>) -> Medium {
+    let shells: Vec<Shell> = []
+    let center = V3.ZERO
+    if air is .Some(a) {
+        center = v3(0.0, -(a.ground_radius + a.altitude), 0.0)
+        let top = a.top_radius - a.ground_radius
+        let heights: Vec<f64> = [0.0, top]
+        for k in [0.5f64, 1.0, 1.75, 2.75, 4.5] { heights.push(a.mie_height * k) }
+        for k in [1.0f64, 1.6, 2.4, 3.5, 5.0, 7.5] { heights.push(a.rayleigh_height * k) }
+        for k in [-1.0f64, 0.0, 1.0] { heights.push(a.ozone_center + a.ozone_width * k) }
+        heights.sort_by { (x: f64, y: f64) -> Ordering => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal } }
+        let below = 0.0
+        for h in heights {
+            if h <= below + 1.0 || h > top { continue }
+            let low = air_at(a, below)
+            // Ozone may rise or fall inside a shell, but its peak is always on a border.
+            let ozone = std.f64.max(ozone_part(a, below), ozone_part(a, h))
+            let most = low.rayleigh.add(V3.splat(low.mie * (a.mie_scattering + a.mie_absorption) / a.mie_scattering)).along(a.ozone, ozone)
+            shells.push(Shell { radius: a.ground_radius + h, most })
+            below = h
+        }
+    }
+    Medium { fog, air, center, shells }
+}
+
+priv fn has_medium(m: Medium) -> bool { m.fog.is_some() || m.air.is_some() }
+
+/// The distance at which the ray meets the planet's ground.
+@inline
+priv fn ground_ahead(m: Medium, ray: Ray, limit: f64) -> Option<f64> {
+    let .Some(a) = m.air else { return .None }
+    let (near, _) = sphere_roots(ray.from.sub(m.center), ray.way, a.ground_radius) ?? return .None
+    if near > 0.0 && near < limit { .Some(near) } else { .None }
+}
+
+priv fn up_at(m: Medium, p: V3) -> V3 { p.sub(m.center).unit() }
+
+priv fn ground_color(m: Medium) -> V3 { if m.air is .Some(a) { a.ground_color } else { V3.ZERO } }
+
+/// Where a line from `from`, seen from a sphere's centre, crosses the sphere. Written so that a
+/// point a metre above a planet does not lose its metre.
+priv fn sphere_roots(from: V3, way: V3, radius: f64) -> Option<(f64, f64)> {
+    let b = from.dot(way)
+    let r = from.length()
+    let c = (r - radius) * (r + radius)
+    let off = from.along(way, -b)
+    let inside = radius * radius - off.dot(off)
+    if inside < 0.0 { return .None }
+    let half = inside.sqrt()
+    let q = if b > 0.0 { -b - half } else { -b + half }
+    if q == 0.0 { return .Some((0.0, 0.0)) }
+    let other = c / q
+    .Some(if q < other { (q, other) } else { (other, q) })
+}
+
+@inline
+priv fn ozone_part(a: Air, height: f64) -> f64 { std.f64.max(0.0, 1.0 - (height - a.ozone_center).abs() / a.ozone_width) }
+
+/// The air at a height above the ground.
+@inline
+priv fn air_at(a: Air, height: f64) -> Matter {
+    let h = std.f64.max(height, 0.0)
+    let rayleigh = a.rayleigh.scale((-h / a.rayleigh_height).exp())
+    let haze = (-h / a.mie_height).exp()
+    Matter {
+        fog: V3.ZERO,
+        rayleigh,
+        mie: a.mie_scattering * haze,
+        total: rayleigh.add(V3.splat((a.mie_scattering + a.mie_absorption) * haze)).along(a.ozone, ozone_part(a, h)),
+    }
+}
+
+/// The fog's extinction at `p`.
+priv fn fog_at(f: Fog, p: V3) -> f64 {
+    if f.inside is .Some(b) {
+        if p.x < b.low.x || p.y < b.low.y || p.z < b.low.z || p.x > b.high.x || p.y > b.high.y || p.z > b.high.z { return 0.0 }
+    }
+    let up = (p.y - f.base) * f.falloff
+    if up <= 0.0 { f.density } else if up >= FOG_LAYERS.to_f64() * QUARTER { 0.0 } else { f.density * (-up).exp() }
+}
+
+/// The natural logarithm of 4.
+priv const QUARTER: f64 = 1.3862943611198906
+
+priv fn matter_at(m: Medium, p: V3) -> Matter {
+    let here = Matter { fog: V3.ZERO, rayleigh: V3.ZERO, mie: 0.0, total: V3.ZERO }
+    if m.air is .Some(a) {
+        let r = p.sub(m.center).length()
+        if r <= a.top_radius { here = air_at(a, r - a.ground_radius) }
+    }
+    if m.fog is .Some(f) {
+        let s = fog_at(f, p)
+        here.fog = f.color.scale(s)
+        here.total = here.total.add(V3.splat(s))
+    }
+    here
+}
+
+priv fn Marks.add(mut m: Marks, t: f64, limit: f64) {
+    if !(t > 0.0 && t < limit) || m.count == MARKS { return }
+    let i = m.count
+    while i > 0 && m.at[i - 1] > t {
+        m.at[i] = m.at[i - 1]
+        i -= 1
+    }
+    m.at[i] = t
+    m.count += 1
+}
+
+priv fn Medium.add_shells(m: Medium, mut marks: Marks, ray: Ray, limit: f64) {
+    let from = ray.from.sub(m.center)
+    for s in m.shells {
+        if sphere_roots(from, ray.way, s.radius) is .Some(r) {
+            marks.add(r.0, limit)
+            marks.add(r.1, limit)
+        }
+    }
+}
+
+/// The part of the ray inside the fog's box, or `.None` when it misses.
+priv fn fog_span(f: Fog, ray: Ray, limit: f64) -> Option<(f64, f64)> {
+    let .Some(b) = f.inside else { return .Some((0.0, limit)) }
+    let near = 0.0
+    let far = limit
+    for axis in [0u32, 1, 2] {
+        let i = inverse_of(ray.way.at(axis))
+        let s = (b.low.at(axis) - ray.from.at(axis)) * i
+        let e = (b.high.at(axis) - ray.from.at(axis)) * i
+        near = std.f64.max(near, std.f64.min(s, e))
+        far = std.f64.min(far, std.f64.max(s, e))
+    }
+    if near < far { .Some((near, far)) } else { .None }
+}
+
+/// The optical depth of the fog from the ray's start to `limit`, in closed form.
+priv fn fog_depth(f: Fog, ray: Ray, limit: f64) -> f64 {
+    let .Some((near, far)) = fog_span(f, ray, limit) else { return 0.0 }
+    if f.density <= 0.0 { return 0.0 }
+    if f.falloff <= 0.0 { return f.density * (far - near) }
+    let from = ray.from.y + ray.way.y * near - f.base
+    if (ray.way.y * (far - near) * f.falloff).abs() < 1e-5 {
+        // Almost level. The difference below would lose its digits.
+        let mid = from + ray.way.y * (far - near) * 0.5
+        return f.density * (-std.f64.max(0.0, mid) * f.falloff).exp() * (far - near)
+    }
+    if ray.way.y == 0.0 { return f.density * (-std.f64.max(0.0, from) * f.falloff).exp() * (far - near) }
+    f.density * (fog_below(f, from + ray.way.y * (far - near)) - fog_below(f, from)) / ray.way.y
+}
+
+/// The fog between the height `base` and `up` above it, for a density of 1.
+@inline
+priv fn fog_below(f: Fog, up: f64) -> f64 { if up <= 0.0 { up } else { -(-up * f.falloff).expm1() / f.falloff } }
+
+/// The optical depth from the ray's start to `limit`, which may be infinite.
+priv fn depth_of(m: Medium, ray: Ray, limit: f64) -> V3 {
+    let sum = V3.ZERO
+    if m.fog is .Some(f) { sum = V3.splat(fog_depth(f, ray, limit)) }
+    let .Some(a) = m.air else { return sum }
+    let marks = Marks { at: [0.0; 80], count: 0 }
+    m.add_shells(mut marks, ray, limit)
+    let from = ray.from.sub(m.center)
+    let start = 0.0
+    for i in 0..marks.count + 1 {
+        let end = if i < marks.count { marks.at[i] } else { limit }
+        if end == std.f64.INFINITY { break }
+        let half = (end - start) * 0.5
+        let mid = start + half
+        start = end
+        if half <= 0.0 || from.along(ray.way, mid).length() > a.top_radius { continue }
+        // Gauss-Legendre with six points, exact for polynomials up to degree 11.
+        for (x, w) in [(0.2386191860831969f64, 0.4679139345726910f64), (0.6612093864662645, 0.3607615730481386), (0.9324695142031521, 0.1713244923791704)] {
+            let up = air_at(a, from.along(ray.way, mid + half * x).length() - a.ground_radius).total
+            let down = air_at(a, from.along(ray.way, mid - half * x).length() - a.ground_radius).total
+            sum = sum.along(up.add(down), w * half)
+        }
+    }
+    sum
+}
+
+/// The share of light that passes from the ray's start to `limit`.
+priv fn passed_light(m: Medium, ray: Ray, limit: f64) -> V3 {
+    if !has_medium(m) { return V3.ONE }
+    let d = depth_of(m, ray, limit)
+    v3((-d.x).exp(), (-d.y).exp(), (-d.z).exp())
+}
+
+/// A bound on the extinction of colour channel `hero` between two marks, from a point between
+/// them.
+priv fn Medium.most(m: Medium, p: V3, hero: u32) -> f64 {
+    let sum = 0.0
+    if m.air is .Some(_) {
+        let r = p.sub(m.center).length()
+        for s in m.shells {
+            if r <= s.radius {
+                sum = s.most.at(hero)
+                break
+            }
+        }
+    }
+    if m.fog is .Some(f) {
+        if fog_at(f, p) > 0.0 {
+            let layer = std.f64.max(0.0, ((p.y - f.base) * f.falloff / QUARTER).floor())
+            sum += f.density * (-layer * QUARTER).exp()
+        }
+    }
+    sum * 1.000001
+}
+
+/// The distance to the next collision in channel `hero`, or infinity when the ray reaches `limit`
+/// first.
+priv fn fly(m: Medium, ray: Ray, limit: f64, hero: u32, mut draws: Draws) -> f64 {
+    let marks = Marks { at: [0.0; 80], count: 0 }
+    if m.air.is_some() { m.add_shells(mut marks, ray, limit) }
+    if m.fog is .Some(f) {
+        if fog_span(f, ray, limit) is .Some(s) {
+            marks.add(s.0, limit)
+            marks.add(s.1, limit)
+        }
+        if f.falloff > 0.0 && ray.way.y != 0.0 {
+            for k in 0..FOG_LAYERS + 1 { marks.add((f.base + k.to_f64() * QUARTER / f.falloff - ray.from.y) / ray.way.y, limit) }
+        }
+    }
+    let t = 0.0
+    for i in 0..marks.count + 1 {
+        let end = if i < marks.count { marks.at[i] } else { limit }
+        if end <= t { continue }
+        let inside = if end == std.f64.INFINITY { t + 1.0 } else { (t + end) * 0.5 }
+        let most = m.most(ray.from.along(ray.way, inside), hero)
+        if most <= 0.0 {
+            t = end
+            continue
+        }
+        while true {
+            t -= draws.next().ln() / most
+            if t >= end { break }
+            if draws.next() * most < matter_at(m, ray.from.along(ray.way, t)).total.at(hero) { return t }
+        }
+        t = end
+    }
+    std.f64.INFINITY
+}
+
+/// Henyey and Greenstein's phase function. `c` is the cosine between the old and the new way.
+@inline
+priv fn even_phase(g: f64, c: f64) -> f64 {
+    let b = 1.0 + g * g - 2.0 * g * c
+    0.25 * std.f64.INV_PI * (1.0 - g * g) / (b * b.sqrt())
+}
+
+/// The phase function of air molecules.
+@inline
+priv fn rayleigh_phase(c: f64) -> f64 { 3.0 / 16.0 * std.f64.INV_PI * (1.0 + c * c) }
+
+/// Cornette and Shanks's phase function, for haze.
+@inline
+priv fn haze_phase(g: f64, c: f64) -> f64 { even_phase(g, c) * 1.5 * (1.0 + c * c) / (2.0 + g * g) }
+
+/// The phase function of the mixture in each channel, and the density `phase_draw` has.
+priv fn phase_of(m: Medium, here: Matter, c: f64) -> (V3, V3) {
+    let fog = if m.fog is .Some(f) { even_phase(f.g, c) } else { 0.0 }
+    let g = if m.air is .Some(a) { a.mie_g } else { 0.0 }
+    let haze = haze_phase(g, c)
+    let drawn = even_phase(g, c)
+    let clear = rayleigh_phase(c)
+    let all = here.fog.add(here.rayleigh).add(V3.splat(here.mie))
+    let share = v3(if all.x > 0.0 { 1.0 / all.x } else { 0.0 }, if all.y > 0.0 { 1.0 / all.y } else { 0.0 }, if all.z > 0.0 { 1.0 / all.z } else { 0.0 })
+    let both = here.fog.scale(fog).along(here.rayleigh, clear)
+    (both.add(V3.splat(here.mie * haze)).mul(share), both.add(V3.splat(here.mie * drawn)).mul(share))
+}
+
+/// A new way after a collision, for channel `hero`.
+priv fn phase_draw(m: Medium, here: Matter, way: V3, hero: u32, mut draws: Draws) -> V3 {
+    let fog = here.fog.at(hero)
+    let clear = here.rayleigh.at(hero)
+    let pick = draws.next() * (fog + clear + here.mie)
+    let u = draws.next()
+    let c = 0.0
+    if pick >= fog && pick < fog + clear {
+        // The cosine solves c^3 + 3 c = 8 u - 4. This is its one real root.
+        let q = 4.0 * u - 2.0
+        let r = (q + (q * q + 1.0).sqrt()).cbrt()
+        c = r - 1.0 / r
+    } else {
+        let g = if pick < fog { if m.fog is .Some(f) { f.g } else { 0.0 } } else if m.air is .Some(a) { a.mie_g } else { 0.0 }
+        if g.abs() < 1e-4 { c = 1.0 - 2.0 * u } else {
+            let s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u)
+            c = (1.0 + g * g - s * s) / (2.0 * g)
+        }
+    }
+    c = std.f64.clamp(c, -1.0, 1.0)
+    let r = (1.0 - c * c).sqrt()
+    let (sin, cos) = (draws.next() * std.f64.TAU).sin_cos()
+    Basis.around(way).out(v3(r * cos, r * sin, c))
+}

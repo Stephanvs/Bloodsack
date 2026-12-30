@@ -39,6 +39,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
+| `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
 | `website/` | The public site (after the first playable milestone) |

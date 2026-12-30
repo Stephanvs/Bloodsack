@@ -1,0 +1,314 @@
+/// FLIP: how different two pictures look when they are shown in turn at the same place on a
+/// screen. 0 is no visible difference and 1 is the largest there is.
+///
+/// Built from Andersson, Nilsson, Akenine-Moller, Oskarsson, Astrom and Fairchild, "FLIP: A
+/// Difference Evaluator for Alternating Images", 2020, and Andersson, Nilsson, Shirley and
+/// Akenine-Moller, "Visualizing Errors in Rendered High Dynamic Range Images", 2021. Constants
+/// and edge cases follow the authors' reference implementation, https://github.com/NVlabs/flip,
+/// Copyright (c) 2020-2025 NVIDIA CORPORATION & AFFILIATES, under the BSD 3-Clause licence.
+namespace reference
+
+/// Pixels in one degree of view for someone 0.7 m from a screen 0.7 m and 3840 pixels wide.
+pub const PIXELS_PER_DEGREE: f64 = 67.020643276582
+
+/// The error of each pixel, left to right and top to bottom.
+pub struct ErrorMap {
+    pub width: u64
+    pub height: u64
+    pub values: Vec<f64>
+}
+
+/// Which range of exposures the high dynamic range comparison looks through, in stops.
+@derive(Copy, Eq, Show)
+pub struct Exposures {
+    pub start: f64
+    pub stop: f64
+    pub count: u64
+}
+
+/// The two pictures cannot be compared: their sizes differ, or one is empty.
+@derive(Copy, Eq, Show)
+pub struct Mismatch {
+    pub reference: (u64, u64)
+    pub candidate: (u64, u64)
+}
+
+/// FLIP for pictures that already fit a display: linear light from 0 to 1, clipped outside it.
+pub fn flip_standard(reference: Picture, candidate: Picture, pixels_per_degree: f64) -> ErrorMap fails { Mismatch } {
+    must_match(reference, candidate)?
+    let a = [opponent_from_linear(clipped(V3.from_single(c))) for c in reference.pixels]
+    let b = [opponent_from_linear(clipped(V3.from_single(c))) for c in candidate.pixels]
+    ErrorMap { width: reference.width, height: reference.height, values: flip_opponent(a, b, reference.width, reference.height, pixels_per_degree) }
+}
+
+/// FLIP for pictures with any range of light. Both are shown at a series of exposures through one
+/// film curve, and each pixel keeps its largest error. The exposures come from the reference when
+/// `exposures` is `.None`.
+pub fn flip_high(reference: Picture, candidate: Picture, pixels_per_degree: f64, exposures: Option<Exposures>) -> ErrorMap fails { Mismatch } {
+    must_match(reference, candidate)?
+    let range = exposures ?? Exposures.of(reference)
+    let worst: Vec<f64> = Vec.filled(reference.pixels.len(), 0.0)
+    for i in 0..range.count {
+        let stops = range.start + i.to_f64() * (range.stop - range.start) / (range.count - 1).to_f64()
+        let gain = stops.exp2()
+        let a = [opponent_from_linear(filmed(V3.from_single(c), gain)) for c in reference.pixels]
+        let b = [opponent_from_linear(filmed(V3.from_single(c), gain)) for c in candidate.pixels]
+        let errors = flip_opponent(a, b, reference.width, reference.height, pixels_per_degree)
+        for j in 0..worst.len() { worst[j] = std.f64.max(worst[j], errors[j]) }
+    }
+    ErrorMap { width: reference.width, height: reference.height, values: worst }
+}
+
+priv fn must_match(a: Picture, b: Picture) fails { Mismatch } {
+    if !a.same_size(b) || a.pixels.is_empty() { fail Mismatch { reference: (a.width, a.height), candidate: (b.width, b.height) } }
+}
+
+priv const CURVE_A: f64 = 0.6 * 0.6 * 2.51
+priv const CURVE_B: f64 = 0.6 * 0.03
+priv const CURVE_C: f64 = 0.6 * 0.6 * 2.43
+priv const CURVE_D: f64 = 0.6 * 0.59
+priv const CURVE_E: f64 = 0.14
+
+/// The exposures that show `reference` from its highlights, at the start, to its middle, at the
+/// stop. Each end puts that luminance where the film curve reaches 0.85.
+pub fn Exposures.of(reference: Picture) -> Exposures {
+    let a = CURVE_A - 0.85 * CURVE_C
+    let b = CURVE_B - 0.85 * CURVE_D
+    let c = -0.85 * CURVE_E
+    let half = -0.5 * b / a
+    let bright = half + (half * half - c / a).sqrt()
+    let lights = [flip_luminance(V3.from_single(p)) for p in reference.pixels]
+    lights.sort_by { (x: f64, y: f64) -> Ordering => if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal } }
+    let floor = std.f32.EPSILON.to_f64()
+    let top = std.f64.max(lights[lights.len() - 1], floor)
+    let middle = std.f64.max(lights[lights.len() / 2], floor)
+    let start = (bright / top).log2()
+    let stop = (bright / middle).log2()
+    Exposures { start, stop, count: std.f64.max(2.0, (stop - start).ceil()).to_u64() }
+}
+
+priv fn filmed(c: V3, gain: f64) -> V3 {
+    clipped(v3(film_curve(c.x * gain), film_curve(c.y * gain), film_curve(c.z * gain)))
+}
+
+priv fn film_curve(v: f64) -> f64 { (v * v * CURVE_A + v * CURVE_B) / (v * v * CURVE_C + v * CURVE_D + CURVE_E) }
+
+priv fn clipped(c: V3) -> V3 {
+    v3(std.f64.clamp(c.x, 0.0, 1.0), std.f64.clamp(c.y, 0.0, 1.0), std.f64.clamp(c.z, 0.0, 1.0))
+}
+
+priv const WHITE_X: f64 = 0.950428545
+priv const WHITE_Z: f64 = 1.088900371
+
+priv fn flip_luminance(c: V3) -> f64 { (2613072.0 * c.x + 8788810.0 * c.y + 887015.0 * c.z) / 12288897.0 }
+
+/// Linear Rec.709 to CIE XYZ, each divided by that of D65 white.
+priv fn relative_xyz(c: V3) -> V3 {
+    v3(
+        (10135552.0 * c.x + 8788810.0 * c.y + 4435075.0 * c.z) / 24577794.0 / WHITE_X,
+        flip_luminance(c),
+        (1425312.0 * c.x + 8788810.0 * c.y + 70074185.0 * c.z) / 73733382.0 / WHITE_Z,
+    )
+}
+
+/// The space the eye's blur is applied in: brightness, red against green, blue against yellow.
+priv fn opponent_from_linear(c: V3) -> V3 {
+    let w = relative_xyz(c)
+    v3(116.0 * w.y - 16.0, 500.0 * (w.x - w.y), 200.0 * (w.y - w.z))
+}
+
+priv fn linear_from_opponent(o: V3) -> V3 {
+    let y = (o.x + 16.0) / 116.0
+    let x = (y + o.y / 500.0) * WHITE_X
+    let z = (y - o.z / 200.0) * WHITE_Z
+    v3(
+        3.241003275 * x - 1.537398934 * y - 0.498615861 * z,
+        -0.969224334 * x + 1.875930071 * y + 0.041554224 * z,
+        0.055639423 * x - 0.204011202 * y + 1.057148933 * z,
+    )
+}
+
+/// CIE Lab, with both colour axes scaled by lightness because dim colours look less colourful.
+priv fn hunt_lab(c: V3) -> V3 {
+    let w = relative_xyz(c)
+    let y = lab_curve(w.y)
+    let l = 116.0 * y - 16.0
+    v3(l, 0.01 * l * 500.0 * (lab_curve(w.x) - y), 0.01 * l * 200.0 * (y - lab_curve(w.z)))
+}
+
+priv fn lab_curve(t: f64) -> f64 {
+    let d = 6.0 / 29.0
+    if t > d * d * d { t.cbrt() } else { t / (3.0 * d * d) + 4.0 / 29.0 }
+}
+
+priv fn colour_distance(a: V3, b: V3) -> f64 {
+    ((a.x - b.x).abs() + ((a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)).sqrt()).pow(0.7)
+}
+
+/// The largest colour distance between two display colours, spread so that most errors use most
+/// of the scale.
+priv fn spread(distance: f64, largest: f64) -> f64 {
+    let knee = 0.4 * largest
+    if distance < knee { distance * 0.95 / knee } else { 0.95 + (distance - knee) / (largest - knee) * 0.05 }
+}
+
+/// One-sided weights: entry `i` belongs to the pixels `i` to the left and to the right.
+priv fn eye_blur(narrow: f64, radius: u64, pixels_per_degree: f64) -> Vec<f64> {
+    [((i.to_f64() / pixels_per_degree) * (i.to_f64() / pixels_per_degree) * -std.f64.PI * std.f64.PI / narrow).exp() for i in 0..radius + 1]
+}
+
+priv fn both_sides(w: Vec<f64>) -> f64 {
+    let sum = w[0]
+    for i in 1..w.len() { sum += 2.0 * w[i] }
+    sum
+}
+
+priv fn flip_opponent(reference: Vec<V3>, candidate: Vec<V3>, width: u64, height: u64, pixels_per_degree: f64) -> Vec<f64> {
+    let radius = (3.0 * (0.04 / (2.0 * std.f64.PI * std.f64.PI)).sqrt() * pixels_per_degree).ceil().to_u64()
+    let bright = eye_blur(0.0047, radius, pixels_per_degree)
+    let red_green = eye_blur(0.0053, radius, pixels_per_degree)
+    let wide = eye_blur(0.04, radius, pixels_per_degree)
+    let tight = eye_blur(0.025, radius, pixels_per_degree)
+    // Blue against yellow is a sum of two Gaussians. Each separates into rows and columns alone.
+    let wide_gain = 34.1 * (std.f64.PI / 0.04).sqrt()
+    let tight_gain = 13.5 * (std.f64.PI / 0.025).sqrt()
+    let wide_sum = both_sides(wide)
+    let tight_sum = both_sides(tight)
+    let whole = wide_gain * wide_sum * wide_sum + tight_gain * tight_sum * tight_sum
+    let bright_sum = both_sides(bright)
+    let red_green_sum = both_sides(red_green)
+    let blur = Blur {
+        bright: [w / bright_sum for w in bright],
+        red_green: [w / red_green_sum for w in red_green],
+        wide: [w * (wide_gain / whole).sqrt() for w in wide],
+        tight: [w * (tight_gain / whole).sqrt() for w in tight],
+    }
+
+    let a = blur.seen(reference, width, height)
+    let b = blur.seen(candidate, width, height)
+    let largest = colour_distance(hunt_lab(v3(0.0, 1.0, 0.0)), hunt_lab(v3(0.0, 0.0, 1.0)))
+
+    let edges = Edges.at(pixels_per_degree)
+    let shapes_a = edges.strengths(reference, width, height)
+    let shapes_b = edges.strengths(candidate, width, height)
+
+    let out: Vec<f64> = Vec.with_capacity(reference.len())
+    for i in 0..reference.len() {
+        let colour = spread(colour_distance(a[i], b[i]), largest)
+        let edge = (shapes_a[i].0 - shapes_b[i].0).abs()
+        let point = (shapes_a[i].1 - shapes_b[i].1).abs()
+        let feature = (std.f64.max(edge, point) * 0.5f64.sqrt()).sqrt()
+        out.push(if colour > 0.0 { colour.pow(1.0 - feature) } else if feature >= 1.0 { 1.0 } else { 0.0 })
+    }
+    out
+}
+
+/// The blur of the eye at this viewing distance, one kernel for each kind of contrast.
+priv struct Blur {
+    bright: Vec<f64>
+    red_green: Vec<f64>
+    wide: Vec<f64>
+    tight: Vec<f64>
+}
+
+@derive(Copy)
+priv struct Four { a: f64, b: f64, c: f64, d: f64 }
+
+/// The picture as the eye resolves it, in lightness-scaled Lab.
+priv fn Blur.seen(k: Blur, source: Vec<V3>, width: u64, height: u64) -> Vec<V3> {
+    let rows: Vec<Four> = Vec.with_capacity(source.len())
+    let radius = k.bright.len() - 1
+    for y in 0..height {
+        for x in 0..width {
+            let sum = Four { a: 0.0, b: 0.0, c: 0.0, d: 0.0 }
+            for i in 0..2 * radius + 1 {
+                let c = source[y * width + clamped(x + i, radius, width)]
+                let w = if i < radius { radius - i } else { i - radius }
+                sum = Four { a: sum.a + k.bright[w] * c.x, b: sum.b + k.red_green[w] * c.y, c: sum.c + k.wide[w] * c.z, d: sum.d + k.tight[w] * c.z }
+            }
+            rows.push(sum)
+        }
+    }
+    let out: Vec<V3> = Vec.with_capacity(source.len())
+    for y in 0..height {
+        for x in 0..width {
+            let sum = Four { a: 0.0, b: 0.0, c: 0.0, d: 0.0 }
+            for i in 0..2 * radius + 1 {
+                let r = rows[clamped(y + i, radius, height) * width + x]
+                let w = if i < radius { radius - i } else { i - radius }
+                sum = Four { a: sum.a + k.bright[w] * r.a, b: sum.b + k.red_green[w] * r.b, c: sum.c + k.wide[w] * r.c, d: sum.d + k.tight[w] * r.d }
+            }
+            out.push(hunt_lab(clipped(linear_from_opponent(v3(sum.a, sum.b, sum.c + sum.d)))))
+        }
+    }
+    out
+}
+
+/// `shifted - radius`, held inside `0..size`: outside the picture its border repeats.
+@inline
+priv fn clamped(shifted: u64, radius: u64, size: u64) -> u64 {
+    if shifted < radius { 0 } else if shifted - radius >= size { size - 1 } else { shifted - radius }
+}
+
+/// The kernels that find edges and thin lines as wide as the eye notices.
+priv struct Edges {
+    radius: u64
+    gauss: Vec<f64>
+    slope: Vec<f64>
+    curve: Vec<f64>
+}
+
+priv fn Edges.at(pixels_per_degree: f64) -> Edges {
+    let sd = 0.5 * 0.082 * pixels_per_degree
+    let radius = (3.0 * sd).ceil().to_u64()
+    let gauss: Vec<f64> = []
+    let slope: Vec<f64> = []
+    let curve: Vec<f64> = []
+    for i in 0..2 * radius + 1 {
+        let x = i.to_f64() - radius.to_f64()
+        let g = (-x * x / (2.0 * sd * sd)).exp()
+        gauss.push(g)
+        slope.push(-x * g)
+        curve.push((x * x / (sd * sd) - 1.0) * g)
+    }
+    let whole = 0.0
+    for g in gauss { whole += g }
+    Edges { radius, gauss: [g / whole for g in gauss], slope: balanced(slope), curve: balanced(curve) }
+}
+
+/// The weights scaled so that the positive ones add up to 1 and the negative ones to -1.
+priv fn balanced(w: Vec<f64>) -> Vec<f64> {
+    let up = 0.0
+    let down = 0.0
+    for v in w { if v > 0.0 { up += v } else { down -= v } }
+    [if v > 0.0 { v / up } else { v / down } for v in w]
+}
+
+/// How strong an edge and how strong a line or dot each pixel sits on.
+priv fn Edges.strengths(k: Edges, source: Vec<V3>, width: u64, height: u64) -> Vec<(f64, f64)> {
+    let rows: Vec<V3> = Vec.with_capacity(source.len())
+    for y in 0..height {
+        for x in 0..width {
+            let sum = V3.ZERO
+            for i in 0..2 * k.radius + 1 {
+                let v = (source[y * width + clamped(x + i, k.radius, width)].x + 16.0) / 116.0
+                sum = v3(sum.x + k.slope[i] * v, sum.y + k.curve[i] * v, sum.z + k.gauss[i] * v)
+            }
+            rows.push(sum)
+        }
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(source.len())
+    for y in 0..height {
+        for x in 0..width {
+            let across = V3.ZERO
+            let down = V3.ZERO
+            for i in 0..2 * k.radius + 1 {
+                let r = rows[clamped(y + i, k.radius, height) * width + x]
+                across = v3(across.x + k.gauss[i] * r.x, across.y + k.gauss[i] * r.y, 0.0)
+                down = v3(down.x + k.slope[i] * r.z, down.y + k.curve[i] * r.z, 0.0)
+            }
+            out.push(((across.x * across.x + down.x * down.x).sqrt(), (across.y * across.y + down.y * down.y).sqrt()))
+        }
+    }
+    out
+}

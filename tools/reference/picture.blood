@@ -1,0 +1,155 @@
+/// Pictures in linear light, and the files they are kept in.
+namespace reference
+
+/// A picture in linear Rec.709, one `math.Vec3` a pixel, left to right and top to bottom.
+/// A radiance picture holds nits per channel. A guide such as depth repeats one number three times.
+pub struct Picture {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<math.Vec3>
+}
+
+/// Why a file is not a picture.
+@derive(Copy, Eq, Show)
+pub enum BadPicture { NotPfm, Truncated, TooLarge }
+
+/// A picture of one colour.
+pub fn Picture.filled(width: u64, height: u64, colour: math.Vec3) -> Picture {
+    Picture { width, height, pixels: Vec.filled(width * height, colour) }
+}
+
+/// The pixel at column `x` from the left and row `y` from the top.
+@inline
+pub fn Picture.at(p: Picture, x: u64, y: u64) -> math.Vec3 { p.pixels[y * p.width + x] }
+
+/// Whether the two pictures have the same width and height.
+pub fn Picture.same_size(a: Picture, b: Picture) -> bool { a.width == b.width && a.height == b.height }
+
+@inline
+priv fn luminance_of(c: math.Vec3) -> f64 { V3.from_single(c).luminance() }
+
+/// The double precision copy of a `math.Vec3`.
+@inline
+pub fn V3.from_single(v: math.Vec3) -> V3 { V3 { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+
+/// The nearest `math.Vec3`.
+@inline
+pub fn V3.to_single(v: V3) -> math.Vec3 { math.Vec3 { x: v.x.to_f32(), y: v.y.to_f32(), z: v.z.to_f32() } }
+
+/// Linear light to the sRGB transfer function, both from 0 to 1 (IEC 61966-2-1).
+pub fn srgb_from_linear(v: f64) -> f64 {
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+}
+
+/// The sRGB transfer function back to linear light.
+pub fn linear_from_srgb(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+}
+
+/// The picture as a portable float map: a short text header, then three 32-bit little-endian
+/// floats a pixel, bottom row first. It is lossless, and common image tools open it.
+pub fn Picture.to_pfm(p: Picture) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + p.pixels.len() * 12)
+    out.push_str("PF\n${p.width} ${p.height}\n-1.0\n")
+    for up in 0..p.height {
+        let row = p.height - 1 - up
+        for x in 0..p.width {
+            let c = p.at(x, row)
+            out.push_u32_le(c.x.to_bits())
+            out.push_u32_le(c.y.to_bits())
+            out.push_u32_le(c.z.to_bits())
+        }
+    }
+    out.into_vec()
+}
+
+/// Reads a portable float map: three channels or one, in either byte order.
+pub fn Picture.from_pfm(bytes: [u8]) -> Picture fails { BadPicture } {
+    let at: u64 = 0
+    let kind = word(bytes, mut at)?
+    if kind != "PF" && kind != "Pf" { fail .NotPfm }
+    let channels: u64 = if kind == "PF" { 3 } else { 1 }
+    let width = whole(word(bytes, mut at)?)?
+    let height = whole(word(bytes, mut at)?)?
+    let order = try { std.num.parse_f64(word(bytes, mut at)?)? } catch {
+        std.Malformed { .. } => fail .NotPfm,
+        e => fail e,
+    }
+    if width == 0 || height == 0 || width > 65536 || height > 65536 { fail .TooLarge }
+    if width * height > 268_435_456 { fail .TooLarge }
+    if bytes.len() - at < width * height * channels * 4 { fail .Truncated }
+    let pixels: Vec<math.Vec3> = Vec.filled(width * height, math.Vec3.ZERO)
+    for up in 0..height {
+        for x in 0..width {
+            let from = at + (up * width + x) * channels * 4
+            let r = float_at(bytes, from, order < 0.0)
+            pixels[(height - 1 - up) * width + x] = if channels == 1 {
+                math.Vec3 { x: r, y: r, z: r }
+            } else {
+                math.Vec3 { x: r, y: float_at(bytes, from + 4, order < 0.0), z: float_at(bytes, from + 8, order < 0.0) }
+            }
+        }
+    }
+    Picture { width, height, pixels }
+}
+
+/// The next word of a header, leaving `at` on the byte after the one space that ends it.
+priv fn word(bytes: [u8], mut at: u64) -> str fails { BadPicture } {
+    let start = at
+    while at < bytes.len() && bytes[at] > 32 {
+        if at - start > 32 { fail .NotPfm }
+        at += 1
+    }
+    if at == start || at >= bytes.len() { fail .NotPfm }
+    let text = std.text.from_utf8_lossy(bytes[start..at])
+    at += 1
+    text
+}
+
+priv fn whole(text: str) -> u64 fails { BadPicture } {
+    try { std.num.parse_u64(text)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail .NotPfm }
+}
+
+priv fn float_at(bytes: [u8], at: u64, little: bool) -> f32 {
+    let a = bytes[at].to_u32()
+    let b = bytes[at + 1].to_u32()
+    let c = bytes[at + 2].to_u32()
+    let d = bytes[at + 3].to_u32()
+    std.f32.from_bits(if little { a | b << 8 | c << 16 | d << 24 } else { d | c << 8 | b << 16 | a << 24 })
+}
+
+/// The picture as an 8-bit sRGB PNG. Values are multiplied by `exposure`, clipped to 0 and 1,
+/// encoded, and rounded. Nothing else touches them, so there is no tone mapping.
+pub fn Picture.to_png(p: Picture, exposure: f64) -> Vec<u8> fails { image.Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(p.pixels.len() * 4)
+    for c in p.pixels {
+        bytes.push(display_byte(c.x, exposure))
+        bytes.push(display_byte(c.y, exposure))
+        bytes.push(display_byte(c.z, exposure))
+        bytes.push(255)
+    }
+    image.png_encode(image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: bytes })?
+}
+
+priv fn display_byte(v: f32, exposure: f64) -> u8 {
+    let lit = v.to_f64() * exposure
+    if !(lit > 0.0) { return 0 }
+    (srgb_from_linear(std.f64.min(lit, 1.0)) * 255.0 + 0.5).floor().to_u8()
+}
+
+/// Reads an 8-bit sRGB PNG (or any other format Blood's `image` package decodes) into linear
+/// light from 0 to 1. Transparency is ignored.
+pub fn Picture.from_image(bytes: [u8]) -> Picture fails { image.Error } {
+    let source = image.decode(bytes, image.Caps.default())?
+    let table = [linear_from_srgb(i.to_f64() / 255.0).to_f32() for i in 0..256]
+    let count = source.w.to_u64() * source.h.to_u64()
+    let pixels: Vec<math.Vec3> = Vec.with_capacity(count)
+    for i in 0..count {
+        pixels.push(math.Vec3 {
+            x: table[source.pixels[i * 4].to_u64()],
+            y: table[source.pixels[i * 4 + 1].to_u64()],
+            z: table[source.pixels[i * 4 + 2].to_u64()],
+        })
+    }
+    Picture { width: source.w.to_u64(), height: source.h.to_u64(), pixels }
+}

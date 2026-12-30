@@ -1,0 +1,346 @@
+/// The lights, and how to pick one worth looking at.
+namespace reference
+
+@derive(Copy, Eq)
+priv enum LampKind { Point, Spot, Sun, Rect, Ball, Triangle, Sky }
+
+/// A light ready to sample. `power` is the intensity in candela for points and spots, the
+/// illuminance in lux for a sun, and the radiance in nits for the rest.
+@derive(Copy)
+priv struct Lamp {
+    kind: LampKind
+    /// Whether it is in the scene's light list, so that its light counts as direct.
+    listed: bool
+    pos: V3
+    /// Two half sides of a rectangle or two edges of a triangle. A sphere's radius is `a.x`.
+    a: V3
+    b: V3
+    /// The way it shines, or its normal.
+    toward: V3
+    power: V3
+    area: f64
+    /// Cosines of a spot's half angles. A sun keeps the cosine of its disk in `outer`.
+    inner: f64
+    outer: f64
+    range: f64
+    visible: bool
+}
+
+/// One look toward a light.
+@derive(Copy)
+priv struct Glimpse {
+    way: V3
+    distance: f64
+    /// Radiance, or for a light without size its illuminance facing it.
+    light: V3
+    /// The chance density per steradian, or 1 for a light without size.
+    chance: f64
+    /// Whether a ray can only find this light by looking for it.
+    sizeless: bool
+}
+
+priv fn sky_lamp(mean: V3) -> Lamp {
+    Lamp {
+        kind: .Sky, listed: false, pos: V3.ZERO, a: V3.ZERO, b: V3.ZERO, toward: V3.ZERO,
+        power: mean, area: 0.0, inner: 0.0, outer: 0.0, range: 0.0, visible: true,
+    }
+}
+
+priv fn add_light(mut prims: Vec<Prim>, mut lamps: Vec<Lamp>, light: Light) {
+    let id = lamps.len().to_u32()
+    let blank = Lamp { listed: true, ..sky_lamp(V3.ZERO) }
+    let shapeless = Prim { a: V3.ZERO, b: V3.ZERO, c: V3.ZERO, kind: .Ball, masked: false, shape: NONE, corner: 0, light: id }
+    match light {
+        .Point(l) => lamps.push(Lamp { kind: .Point, pos: l.pos, power: l.color.scale(l.candela), range: l.range, ..blank }),
+        .Spot(l) => lamps.push(Lamp {
+            kind: .Spot, pos: l.pos, toward: l.toward.unit(), power: l.color.scale(l.candela), range: l.range,
+            inner: (l.inner * std.f64.PI / 180.0).cos(), outer: (l.outer * std.f64.PI / 180.0).cos(), ..blank
+        }),
+        .Sun(l) => lamps.push(Lamp {
+            kind: .Sun, toward: l.toward.unit(), power: l.color.scale(l.lux), a: v3((l.radius * std.f64.PI / 180.0).sin(), 0.0, 0.0),
+            outer: (l.radius * std.f64.PI / 180.0).cos(), visible: l.visible, ..blank
+        }),
+        .Rect(l) => {
+            let side = l.right.cross(l.up)
+            lamps.push(Lamp { kind: .Rect, pos: l.pos, a: l.right, b: l.up, toward: side.unit(), power: l.color.scale(l.nits), area: 4.0 * side.length(), ..blank })
+            prims.push(Prim { a: l.pos, b: l.right, c: l.up, kind: .Rect, ..shapeless })
+        },
+        .Ball(l) => {
+            lamps.push(Lamp { kind: .Ball, pos: l.pos, a: v3(l.radius, 0.0, 0.0), power: l.color.scale(l.nits), ..blank })
+            prims.push(Prim { a: l.pos, b: v3(l.radius, 0.0, 0.0), ..shapeless })
+        },
+    }
+}
+
+/// `clamp(1 - (d / range)^4, 0, 1)^2`, or 1 for a light that never ends.
+@inline
+priv fn window(squared: f64, range: f64) -> f64 {
+    if range <= 0.0 { return 1.0 }
+    let q = squared / (range * range)
+    let w = std.f64.clamp(1.0 - q * q, 0.0, 1.0)
+    w * w
+}
+
+/// What a spot keeps of its intensity at the cosine `c` from its axis.
+@inline
+priv fn cone(l: Lamp, c: f64) -> f64 {
+    let w = std.f64.clamp((c - l.outer) / std.f64.max(l.inner - l.outer, 1e-6), 0.0, 1.0)
+    w * w
+}
+
+/// About how much light this lamp brings to `p` when nothing is in the way. It decides how often
+/// the lamp is picked, so it may be wrong, but it must not be 0 where the lamp does reach `p`.
+priv fn pull_of(l: Lamp, p: V3) -> f64 {
+    let bright = l.power.luminance() + 1e-3 * l.power.largest()
+    match l.kind {
+        .Sun => bright,
+        .Sky => bright * std.f64.PI,
+        .Point => {
+            let to = l.pos.sub(p)
+            let d2 = to.dot(to)
+            bright * window(d2, l.range) / std.f64.max(d2, 1e-12)
+        },
+        .Spot => {
+            let to = l.pos.sub(p)
+            let d2 = std.f64.max(to.dot(to), 1e-12)
+            bright * window(d2, l.range) * cone(l, -to.dot(l.toward) / d2.sqrt()) / d2
+        },
+        .Ball => {
+            let to = l.pos.sub(p)
+            let r2 = l.a.x * l.a.x
+            bright * std.f64.PI * r2 / std.f64.max(to.dot(to), r2)
+        },
+        .Rect => {
+            let to = p.sub(l.pos)
+            if to.dot(l.toward) <= 0.0 { 0.0 } else { bright * l.area / (to.dot(to) + l.area) }
+        },
+        .Triangle => {
+            let to = l.pos.along(l.a, 1.0 / 3.0).along(l.b, 1.0 / 3.0).sub(p)
+            bright * l.area / (to.dot(to) + l.area)
+        },
+    }
+}
+
+/// Picks one lamp in proportion to its pull on `p`. Gives its index and the sum of all pulls.
+priv fn pick_lamp(w: World, p: V3, random: f64) -> (u64, f64) {
+    let sum = 0.0
+    let kept: u64 = 0
+    let u = random
+    for i in 0..w.lamps.len() {
+        let pull = pull_of(w.lamps[i], p)
+        if pull <= 0.0 { continue }
+        sum += pull
+        let part = pull / sum
+        // Each lamp replaces the kept one with the right chance, and the number is stretched
+        // back to 0 to 1 so that it can be used again.
+        if u < part {
+            kept = i
+            u /= part
+        } else { u = (u - part) / (1.0 - part) }
+    }
+    (kept, sum)
+}
+
+/// Looks from `p` toward a random place on lamp `i`.
+priv fn glimpse(w: World, i: u64, p: V3, a: f64, b: f64) -> Option<Glimpse> {
+    let l = w.lamps[i]
+    match l.kind {
+        .Point | .Spot => {
+            let to = l.pos.sub(p)
+            let d2 = to.dot(to)
+            if d2 <= 0.0 { return .None }
+            let d = d2.sqrt()
+            let way = to.scale(1.0 / d)
+            let shape = window(d2, l.range) * (if l.kind == .Spot { cone(l, -way.dot(l.toward)) } else { 1.0 })
+            .Some(Glimpse { way, distance: d, light: l.power.scale(shape / d2), chance: 1.0, sizeless: true })
+        },
+        .Sun => {
+            let to = l.toward.neg()
+            if l.a.x <= 0.0 { return .Some(Glimpse { way: to, distance: std.f64.INFINITY, light: l.power, chance: 1.0, sizeless: true }) }
+            let way = cap_draw(to, l.a.x * l.a.x / (1.0 + l.outer), a, b)
+            .Some(Glimpse { way, distance: std.f64.INFINITY, light: disk_light(l), chance: 1.0 / disk_angle(l), sizeless: false })
+        },
+        .Ball => {
+            let to = l.pos.sub(p)
+            let d2 = to.dot(to)
+            let r2 = l.a.x * l.a.x
+            if d2 <= r2 { return .None }
+            let s2 = r2 / d2
+            let short = s2 / (1.0 + (1.0 - s2).sqrt())
+            let way = cap_draw(to.scale(1.0 / d2.sqrt()), short, a, b)
+            let near = to.dot(way)
+            let distance = near - std.f64.max(0.0, r2 - (d2 - near * near)).sqrt()
+            .Some(Glimpse { way, distance, light: l.power, chance: 1.0 / (std.f64.TAU * short), sizeless: false })
+        },
+        .Rect => {
+            let on = l.pos.along(l.a, a * 2.0 - 1.0).along(l.b, b * 2.0 - 1.0)
+            let to = on.sub(p)
+            let d2 = to.dot(to)
+            let d = d2.sqrt()
+            let facing = -to.dot(l.toward) / d
+            if !(facing > 0.0) { return .None }
+            .Some(Glimpse { way: to.scale(1.0 / d), distance: d, light: l.power, chance: d2 / (facing * l.area), sizeless: false })
+        },
+        .Triangle => {
+            let r = a.sqrt()
+            let to = l.pos.along(l.a, r * (1.0 - b)).along(l.b, r * b).sub(p)
+            let d2 = to.dot(to)
+            let d = d2.sqrt()
+            let facing = (to.dot(l.toward) / d).abs()
+            if !(facing > 0.0) { return .None }
+            .Some(Glimpse { way: to.scale(1.0 / d), distance: d, light: l.power, chance: d2 / (facing * l.area), sizeless: false })
+        },
+        .Sky => {
+            let (way, chance) = w.sky.draw(a, b)
+            .Some(Glimpse { way, distance: std.f64.INFINITY, light: sky_toward(w.sky, way), chance, sizeless: false })
+        },
+    }
+}
+
+/// The chance density with which `glimpse` looks from `p` along `way` at lamp `i`, where the ray
+/// meets it after `distance` at the cosine `facing`.
+priv fn glimpse_chance(w: World, i: u64, p: V3, way: V3, distance: f64, facing: f64) -> f64 {
+    let l = w.lamps[i]
+    match l.kind {
+        .Point | .Spot => 0.0,
+        .Sun => 1.0 / disk_angle(l),
+        .Ball => {
+            let to = l.pos.sub(p)
+            let s2 = l.a.x * l.a.x / to.dot(to)
+            if s2 >= 1.0 { 0.0 } else { (1.0 + (1.0 - s2).sqrt()) / (std.f64.TAU * s2) }
+        },
+        .Rect | .Triangle => distance * distance / (std.f64.max(facing.abs(), 1e-12) * l.area),
+        .Sky => sky_chance(w.sky, way),
+    }
+}
+
+/// The solid angle of a sun's disk.
+priv fn disk_angle(l: Lamp) -> f64 { std.f64.TAU * l.a.x * l.a.x / (1.0 + l.outer) }
+
+/// The radiance of a sun's disk: its illuminance over the disk's projected solid angle.
+priv fn disk_light(l: Lamp) -> V3 { l.power.scale(1.0 / (std.f64.PI * l.a.x * l.a.x)) }
+
+/// An even draw from the cap around `middle` that is `short` high: 1 minus its cosine.
+@inline
+priv fn cap_draw(middle: V3, short: f64, a: f64, b: f64) -> V3 {
+    let down = short * a
+    let (s, c) = (b * std.f64.TAU).sin_cos()
+    let r = (down * (2.0 - down)).sqrt()
+    Basis.around(middle).out(v3(r * c, r * s, 1.0 - down))
+}
+
+/// The light from beyond the scene, with what it takes to look at its bright parts more often.
+priv struct SkyLight {
+    /// 0 by 0 for an even sky.
+    width: u64
+    height: u64
+    even: V3
+    rgb: Vec<V3>
+    /// Running sums of the chance of each row, and of each texel in its row.
+    rows: Vec<f64>
+    cells: Vec<f64>
+    whole: f64
+    /// The mean radiance over all directions.
+    average: V3
+}
+
+priv fn SkyLight.plain(c: V3) -> SkyLight {
+    SkyLight { width: 0, height: 0, even: c, rgb: [], rows: [], cells: [], whole: 0.0, average: c }
+}
+
+priv fn sky_light_of(sky: Sky) -> SkyLight {
+    match sky {
+        .Dark => SkyLight.plain(V3.ZERO),
+        .Even { color, nits } => SkyLight.plain(color.scale(nits)),
+        .Map(m) => {
+            let width = m.width.to_u64()
+            let height = m.height.to_u64()
+            let rgb = [triple(m.rgb, i) for i in 0..width * height]
+            let rows: Vec<f64> = []
+            let cells: Vec<f64> = []
+            let whole = 0.0
+            let average = V3.ZERO
+            for y in 0..height {
+                let band = band_of(y, height)
+                let row = 0.0
+                for x in 0..width {
+                    let c = rgb[y * width + x]
+                    // A small floor keeps black texels possible, which costs little.
+                    row += (c.luminance() + 1e-3 * c.largest() + 1e-9) * band
+                    cells.push(row)
+                    average = average.along(c, band / (2.0 * width.to_f64()))
+                }
+                whole += row
+                rows.push(whole)
+            }
+            SkyLight { width, height, even: V3.ZERO, rgb, rows, cells, whole, average }
+        },
+    }
+}
+
+/// The height of row `y` on the unit sphere. Its solid angle is this times its share of a turn.
+@inline
+priv fn band_of(y: u64, height: u64) -> f64 {
+    (y.to_f64() * std.f64.PI / height.to_f64()).cos() - ((y + 1).to_f64() * std.f64.PI / height.to_f64()).cos()
+}
+
+@inline
+priv fn SkyLight.texel(s: SkyLight, way: V3) -> (u64, u64) {
+    let u = std.f64.atan2(way.x, -way.z) / std.f64.TAU + 0.5
+    let v = std.f64.clamp(way.y, -1.0, 1.0).acos() / std.f64.PI
+    (std.num.min((u * s.width.to_f64()).to_u64(), s.width - 1), std.num.min((v * s.height.to_f64()).to_u64(), s.height - 1))
+}
+
+/// The radiance that arrives from the direction `way` points to.
+priv fn sky_toward(s: SkyLight, way: V3) -> V3 {
+    if s.width == 0 { return s.even }
+    let (x, y) = s.texel(way)
+    s.rgb[y * s.width + x]
+}
+
+/// The first entry above `target`.
+priv fn above(sums: Vec<f64>, first: u64, count: u64, target: f64) -> u64 {
+    let low = first
+    let high = first + count - 1
+    while low < high {
+        let mid = (low + high) / 2
+        if sums[mid] > target { high = mid } else { low = mid + 1 }
+    }
+    low
+}
+
+priv fn SkyLight.draw(s: SkyLight, a: f64, b: f64) -> (V3, f64) {
+    if s.width == 0 {
+        let z = 1.0 - 2.0 * a
+        let r = std.f64.max(0.0, 1.0 - z * z).sqrt()
+        let (sin, cos) = (b * std.f64.TAU).sin_cos()
+        return (v3(r * cos, r * sin, z), 0.25 * std.f64.INV_PI)
+    }
+    let target = a * s.whole
+    let y = above(s.rows, 0, s.height, target)
+    let before = if y == 0 { 0.0 } else { s.rows[y - 1] }
+    let row = s.rows[y] - before
+    // The leftover of each choice is an even number again. It places the point inside the texel.
+    let down = std.f64.clamp((target - before) / row, 0.0, 1.0)
+    let first = y * s.width
+    let aim = b * s.cells[first + s.width - 1]
+    let i = above(s.cells, first, s.width, aim)
+    let left = if i == first { 0.0 } else { s.cells[i - 1] }
+    let across = std.f64.clamp((aim - left) / (s.cells[i] - left), 0.0, 1.0)
+    let top = (y.to_f64() * std.f64.PI / s.height.to_f64()).cos()
+    let up = std.f64.clamp(top - down * band_of(y, s.height), -1.0, 1.0)
+    let turn = ((i - first).to_f64() + across) / s.width.to_f64() * std.f64.TAU - std.f64.PI
+    let flat = std.f64.max(0.0, 1.0 - up * up).sqrt()
+    let way = v3(flat * turn.sin(), up, -flat * turn.cos())
+    (way, sky_chance(s, way))
+}
+
+/// The chance density per steradian that `draw` gives `way`.
+priv fn sky_chance(s: SkyLight, way: V3) -> f64 {
+    if s.width == 0 { return 0.25 * std.f64.INV_PI }
+    let (x, y) = s.texel(way)
+    let i = y * s.width + x
+    let left = if x == 0 { 0.0 } else { s.cells[i - 1] }
+    let part = (s.cells[i] - left) / s.whole
+    part * s.width.to_f64() / (std.f64.TAU * band_of(y, s.height))
+}

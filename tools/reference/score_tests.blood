@@ -1,0 +1,125 @@
+/// The numbers around FLIP, on cases small enough to work out by hand.
+namespace reference
+
+priv fn grey(v: f64) -> math.Vec3 { V3.splat(v).to_single() }
+
+@tag("compare")
+test "mean squared error and luminance error by hand" {
+    let a = Picture { width: 2, height: 1, pixels: [grey(0.5), grey(0.25)] }
+    let b = Picture { width: 2, height: 1, pixels: [grey(0.75), grey(0.25)] }
+    // One pixel of two is off by a quarter: 1/16 over two. Luminance: 0.25 of 0.75.
+    assert near(mean_squared(a, b)?, 0.03125, 1e-12)
+    assert near(luminance_error(a, b)?, 1.0 / 3.0, 1e-7)
+}
+
+@tag("compare")
+test "a small missing object shows in the worst tile" {
+    let map = ErrorMap { width: 64, height: 32, values: Vec.filled(2048, 0.0) }
+    for y in 16..32 { for x in 32..48 { map.values[y * 64 + x] = 0.8 } }
+    assert near(map.mean(), 0.1, 1e-12)
+    assert near(map.worst_tile(16), 0.8, 1e-12)
+    assert map.percentile(0.5) == 0.0
+    assert map.percentile(1.0) == 0.8
+}
+
+@tag("compare")
+test "normals a right angle apart" {
+    let up = Picture.filled(2, 2, math.Vec3.Y)
+    let side = Picture.filled(2, 2, math.Vec3.X)
+    side.pixels[0] = math.Vec3.Y
+    assert near(normal_error(up, side)?, 67.5, 1e-9)
+    side.pixels[1] = math.Vec3.ZERO
+    assert near(normal_error(up, side)?, 60.0, 1e-9)
+}
+
+/// A history that keeps the share `w` of the shown frame, fed a step from 0.2 to 0.8.
+priv fn blended(w: f64, frames: u64) -> (Vec<Picture>, Vec<Picture>) {
+    let truth: Vec<Picture> = []
+    let blend: Vec<Picture> = []
+    let held = 0.2
+    for f in 0..frames {
+        let v = if f < 2 { 0.2 } else { 0.8 }
+        held = held * w + v * (1.0 - w)
+        truth.push(Picture.filled(4, 4, grey(v)))
+        blend.push(Picture.filled(4, 4, grey(held)))
+    }
+    (truth, blend)
+}
+
+@tag("compare")
+test "a history's weight is its ghost score" {
+    let (truth, blend) = blended(0.9, 40)
+    assert near(compare_sequence(truth, blend, [], 1.0)?.ghost, 0.9, 1e-5)
+    // What is left after n more frames is 0.9^(n + 1). That passes 0.1 at n = 21.
+    assert settle_frames(truth, blend, 2, 0.1, 1.0)? == .Some(21)
+    assert settle_frames(truth, truth, 2, 0.1, 1.0)? == .Some(0)
+    let (short_truth, short_blend) = blended(0.9, 10)
+    assert settle_frames(short_truth, short_blend, 2, 0.1, 1.0)? == .None
+}
+
+/// A bright bar that slides over a dark ground, with noise in both sequences. The candidate keeps
+/// the share `w` of its last frame.
+priv fn noisy_slide(w: f64) -> (Vec<Picture>, Vec<Picture>) {
+    let truth: Vec<Picture> = []
+    let shown_frames: Vec<Picture> = []
+    let held: Vec<f64> = Vec.filled(64 * 16, 0.0)
+    for f in 0..12 {
+        let a = Picture.filled(64, 16, math.Vec3.ZERO)
+        let b = Picture.filled(64, 16, math.Vec3.ZERO)
+        for i in 0..64 * 16 {
+            let d = Draws.at(5, 9, i, f)
+            let x = i % 64
+            let clean = if x >= 4 + f * 3 && x < 16 + f * 3 { 0.7 } else { 0.3 }
+            let fresh = clean + 0.16 * (d.next() - 0.5)
+            held[i] = if f == 0 { fresh } else { held[i] * w + fresh * (1.0 - w) }
+            a.pixels[i] = grey(clean + 0.16 * (d.next() - 0.5))
+            b.pixels[i] = grey(held[i])
+        }
+        truth.push(a)
+        shown_frames.push(b)
+    }
+    (truth, shown_frames)
+}
+
+@tag("compare")
+test "noise is no ghost, and a ghost shows through noise" {
+    for w in [0.0f64, 0.5, 0.8] {
+        let (truth, candidate) = noisy_slide(w)
+        assert near(compare_sequence(truth, candidate, [], 1.0)?.ghost, w, 0.03)
+    }
+}
+
+@tag("compare")
+test "flicker counts change and not a steady error" {
+    let still: Vec<Picture> = [Picture.filled(4, 4, grey(0.5)) for _ in 0..6]
+    let steady: Vec<Picture> = [Picture.filled(4, 4, grey(0.6)) for _ in 0..6]
+    let shimmer: Vec<Picture> = [Picture.filled(4, 4, grey(if i % 2 == 0 { 0.4 } else { 0.6 })) for i in 0..6]
+    assert near(compare_sequence(still, steady, [], 1.0)?.flicker, 0.0, 1e-7)
+    assert near(compare_sequence(still, shimmer, [], 1.0)?.flicker, 0.2, 1e-6)
+    assert compare_sequence(still, still, [], 1.0)? == TemporalScore { flicker: 0.0, ghost: 0.0 }
+}
+
+/// A pattern that slides one pixel right a frame. Its error slides along, so nothing flickers
+/// for someone who follows the motion.
+@tag("compare")
+test "flicker follows the motion" {
+    let truth: Vec<Picture> = []
+    let off: Vec<Picture> = []
+    let motion: Vec<Picture> = []
+    for f in 0..4 {
+        let a = Picture.filled(8, 2, math.Vec3.ZERO)
+        let b = Picture.filled(8, 2, math.Vec3.ZERO)
+        for y in 0..2 {
+            for x in 0..8 {
+                let phase = (x + 8 - f) % 8
+                a.pixels[y * 8 + x] = grey(phase.to_f64() / 10.0)
+                b.pixels[y * 8 + x] = grey(phase.to_f64() / 10.0 + (if phase % 2 == 0 { 0.1 } else { 0.0 }))
+            }
+        }
+        truth.push(a)
+        off.push(b)
+        motion.push(Picture.filled(8, 2, v3(-1.0 / 8.0, 0.0, 0.0).to_single()))
+    }
+    assert near(compare_sequence(truth, off, motion, 1.0)?.flicker, 0.0, 1e-6)
+    assert compare_sequence(truth, off, [], 1.0)?.flicker > 0.09
+}

@@ -31,7 +31,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones, adaptive music, WAV and FLAC | A device to play it on, OGG, songs that stream |
 | 13 | Physics | Circle and box overlap in the core. `engine/phys2` with rigid bodies, joints, queries, sensors and a character mover in 2D | 3D, soft bodies, cloth |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
-| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script | Picture comparison, CI |
+| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures | Scoring the real renderer, CI |
 | 16 | Tools | The design tool, which lists a game's components, entity types and systems | A command-line front door, asset tools |
 | 17 | Performance | One benchmark. A frame of Swarm with 10,000 enemies takes about 2.1 ms on one thread (measured) | Faster joins, systems on several threads |
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |

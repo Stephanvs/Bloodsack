@@ -1,0 +1,401 @@
+/// The path tracer. It follows light backwards from the camera, one random path a sample, and
+/// sorts what it finds into the layers the renderer's passes make.
+///
+/// Every estimate is unbiased except for `Options.bounces`. Light is looked for in two ways at
+/// each stop, toward a lamp and along the surface's own reflection, and the balance heuristic of
+/// Veach, 1997, weighs them. Colour channels that a medium treats differently are weighed the same
+/// way: Miller, Georgiev and Jarosz, "A null-scattering path integral formulation of light
+/// transport", 2019. Paths end by Russian roulette.
+namespace reference
+
+/// How to take a picture.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub width: u64 = 96
+    pub height: u64 = 64
+    /// Paths for each pixel.
+    pub samples: u64 = 64
+    /// Equal seeds give equal pictures.
+    pub seed: u64 = 1
+    /// Energy compensation, as `material.blood` describes it.
+    pub compensate: bool = true
+    /// The most surfaces and collisions on one path. 1 is direct light alone.
+    pub bounces: u64 = 256
+}
+
+/// One part of the picture. The first six add up to `.Full`.
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    /// Glowing surfaces, lamps and sky that the camera sees directly.
+    Emission
+    /// Light from the scene's light list, reflected once towards the camera by the diffuse part.
+    DirectDiffuse
+    /// The same, reflected by the mirror part.
+    DirectSpecular
+    /// Everything else the diffuse part reflects: bounced light, glowing surfaces, and the sky.
+    IndirectDiffuse
+    /// Everything else the mirror part reflects.
+    IndirectSpecular
+    /// Light that fog or air scatters before the first surface.
+    Air
+    /// All light.
+    Full
+    /// `.DirectDiffuse` and `.DirectSpecular` together: the renderer's direct pass.
+    Direct
+    /// Indirect light that arrives at the first surface, as irradiance divided by pi: the
+    /// renderer's diffuse GI pass, before any surface colour. Black where nothing is diffuse.
+    IndirectIrradiance
+    /// The share of light that passes from the first surface, or the sky, to the camera.
+    Transmittance
+}
+
+@derive(Copy)
+priv struct Pixel {
+    emission: V3
+    direct_diffuse: V3
+    direct_specular: V3
+    indirect_diffuse: V3
+    indirect_specular: V3
+    air: V3
+    irradiance: V3
+    passed: V3
+    rays: u64
+}
+
+priv const Pixel.EMPTY: Pixel = Pixel {
+    emission: V3.ZERO, direct_diffuse: V3.ZERO, direct_specular: V3.ZERO, indirect_diffuse: V3.ZERO,
+    indirect_specular: V3.ZERO, air: V3.ZERO, irradiance: V3.ZERO, passed: V3.ZERO, rays: 0,
+}
+
+/// A finished picture with all its layers.
+pub struct Film {
+    pub width: u64
+    pub height: u64
+    pub samples: u64
+    /// Rays traced for it, counting those that look for a lamp.
+    pub rays: u64
+    priv pixels: Vec<Pixel>
+}
+
+/// Pixels along one side of a tile.
+pub const TILE: u64 = 16
+
+/// One finished tile.
+pub struct Tile {
+    priv index: u64
+    priv pixels: Vec<Pixel>
+}
+
+/// How many tiles a picture of this size has.
+pub fn Options.tiles(o: Options) -> u64 { ((o.width + TILE - 1) / TILE) * ((o.height + TILE - 1) / TILE) }
+
+/// Takes the picture on this thread.
+pub fn render(w: World, o: Options) -> Film { Film.assemble(o, [w.render_tile(o, i) for i in 0..o.tiles()]) }
+
+/// Takes tile `index` alone. Tiles may run in any order and on any thread: a pixel depends on the
+/// world, the options and its own place, and on nothing else.
+pub fn World.render_tile(w: World, o: Options, index: u64) -> Tile {
+    let pixels: Vec<Pixel> = []
+    let across = (o.width + TILE - 1) / TILE
+    let left = index % across * TILE
+    let top = index / across * TILE
+    let view = view_of(w.camera, o.width, o.height)
+    for y in top..std.num.min(top + TILE, o.height) {
+        for x in left..std.num.min(left + TILE, o.width) {
+            let sum = Pixel.EMPTY
+            for s in 0..o.samples { w.follow(o, view, x, y, s, mut sum) }
+            pixels.push(sum)
+        }
+    }
+    Tile { index, pixels }
+}
+
+/// Puts the tiles of one picture together. They may come in any order, but all must be there.
+pub fn Film.assemble(o: Options, tiles: Vec<Tile>) -> Film requires tiles.len() == o.tiles() {
+    let pixels: Vec<Pixel> = Vec.filled(o.width * o.height, Pixel.EMPTY)
+    let across = (o.width + TILE - 1) / TILE
+    let rays: u64 = 0
+    for t in tiles {
+        let left = t.index % across * TILE
+        let top = t.index / across * TILE
+        let i: u64 = 0
+        for y in top..std.num.min(top + TILE, o.height) {
+            for x in left..std.num.min(left + TILE, o.width) {
+                pixels[y * o.width + x] = t.pixels[i]
+                rays += t.pixels[i].rays
+                i += 1
+            }
+        }
+    }
+    Film { width: o.width, height: o.height, samples: o.samples, rays, pixels }
+}
+
+/// One layer as a picture. Radiance is in nits.
+pub fn Film.picture(f: Film, layer: Layer) -> Picture {
+    let share = 1.0 / f.samples.to_f64()
+    Picture { width: f.width, height: f.height, pixels: [p.layer(layer).scale(share).to_single() for p in f.pixels] }
+}
+
+priv fn Pixel.layer(p: Pixel, layer: Layer) -> V3 {
+    match layer {
+        .Emission => p.emission,
+        .DirectDiffuse => p.direct_diffuse,
+        .DirectSpecular => p.direct_specular,
+        .IndirectDiffuse => p.indirect_diffuse,
+        .IndirectSpecular => p.indirect_specular,
+        .Air => p.air,
+        .Full => p.emission.add(p.direct_diffuse).add(p.direct_specular).add(p.indirect_diffuse).add(p.indirect_specular).add(p.air),
+        .Direct => p.direct_diffuse.add(p.direct_specular),
+        .IndirectIrradiance => p.irradiance,
+        .Transmittance => p.passed,
+    }
+}
+
+/// A camera ready to make rays for one size of picture.
+@derive(Copy)
+priv struct View {
+    from: V3
+    /// Right and down across the whole picture at the distance 1, and the way forward.
+    right: V3
+    down: V3
+    forward: V3
+    width: f64
+    height: f64
+}
+
+priv fn view_of(c: Camera, width: u64, height: u64) -> View {
+    let forward = c.target.sub(c.pos).unit()
+    let right = forward.cross(c.up).unit()
+    let up = right.cross(forward)
+    let tall = 2.0 * (c.fov * std.f64.PI / 360.0).tan()
+    View {
+        from: c.pos, right: right.scale(tall * width.to_f64() / height.to_f64()), down: up.scale(-tall), forward,
+        width: width.to_f64(), height: height.to_f64(),
+    }
+}
+
+/// The ray through a place on the picture, in pixels from the top left corner.
+priv fn view_ray(v: View, x: f64, y: f64) -> Ray {
+    Ray { from: v.from, way: v.forward.along(v.right, x / v.width - 0.5).along(v.down, y / v.height - 0.5).unit() }
+}
+
+/// Where the camera sees the direction or offset `to`: 0 to 1 from the left and from the top.
+/// `.None` when it lies behind the camera.
+priv fn view_place(v: View, to: V3) -> Option<(f64, f64)> {
+    let z = to.dot(v.forward)
+    if z <= 0.0 { return .None }
+    .Some((to.dot(v.right) / (v.right.dot(v.right) * z) + 0.5, to.dot(v.down) / (v.down.dot(v.down) * z) + 0.5))
+}
+
+/// Which layers a path's light belongs to.
+@derive(Copy, Eq)
+priv enum Lane { Seen, Surface, Air }
+
+/// How the first surface sends a path's light on to the camera.
+@derive(Copy)
+priv struct FirstTouch {
+    diffuse: V3
+    specular: V3
+    /// The same without the surface's colour.
+    plain: V3
+}
+
+priv fn Pixel.add(mut p: Pixel, lane: Lane, first: FirstTouch, light: V3, is_direct: bool) {
+    match lane {
+        .Seen => p.emission = p.emission.add(light),
+        .Air => p.air = p.air.add(light),
+        .Surface => {
+            let d = light.mul(first.diffuse)
+            let s = light.mul(first.specular)
+            if is_direct {
+                p.direct_diffuse = p.direct_diffuse.add(d)
+                p.direct_specular = p.direct_specular.add(s)
+            } else {
+                p.indirect_diffuse = p.indirect_diffuse.add(d)
+                p.indirect_specular = p.indirect_specular.add(s)
+                p.irradiance = p.irradiance.add(light.mul(first.plain))
+            }
+        },
+    }
+}
+
+/// Follows one path and adds its light to `sum`.
+priv fn World.follow(w: World, o: Options, view: View, x: u64, y: u64, sample: u64, mut sum: Pixel) {
+    let draws = Draws.at(o.seed, 0, y * o.width + x, sample)
+    let jx = draws.next()
+    let ray = view_ray(view, x.to_f64() + jx, y.to_f64() + draws.next())
+    let foggy = has_medium(w.medium)
+    // The channel whose density decides how far the path flies.
+    let hero: u32 = if w.medium.air.is_some() { std.num.min((draws.next() * 3.0).to_u32(), 2) } else { 0 }
+    let lane = Lane.Seen
+    let first = FirstTouch { diffuse: V3.ONE, specular: V3.ZERO, plain: V3.ZERO }
+    // The light a unit of radiance found now would add, over the chance of this path for the hero.
+    let weight = V3.ONE
+    // The chance of this path for each channel, over the chance for the hero.
+    let chance = V3.ONE
+    // The same chance up to the last stop, over the chance of the last turn.
+    let before = V3.ZERO
+    let pulls = 0.0
+    let stops: u64 = 0
+    while true {
+        let hit = nearest_hit(w, ray, std.f64.INFINITY)
+        sum.rays += 1
+        if foggy {
+            let t = fly(w.medium, ray, hit.t, hero, mut draws)
+            let stop = std.f64.min(t, hit.t)
+            let passed = passed_light(w.medium, ray, stop)
+            if stops == 0 { sum.passed = sum.passed.add(if t < hit.t { passed_light(w.medium, ray, hit.t) } else { passed }) }
+            let own = passed.at(hero)
+            if t < hit.t {
+                if stops == o.bounces { return }
+                stops += 1
+                let pos = ray.from.along(ray.way, t)
+                let here = matter_at(w.medium, pos)
+                let scattered = here.fog.add(here.rayleigh).add(V3.splat(here.mie))
+                let share = 1.0 / (own * here.total.at(hero))
+                weight = weight.mul(passed).mul(scattered).scale(share)
+                chance = chance.mul(passed).mul(here.total).scale(share)
+                if weight.largest() <= 0.0 || scattered.at(hero) <= 0.0 { return }
+                if lane == .Seen { lane = .Air }
+                pulls = w.look_from_air(mut draws, pos, ray.way, here, weight, chance, mut sum, lane, first)
+                let way = phase_draw(w.medium, here, ray.way, hero, mut draws)
+                let (value, density) = phase_of(w.medium, here, ray.way.dot(way))
+                let turn = 1.0 / density.at(hero)
+                before = chance.scale(turn)
+                weight = weight.mul(value).scale(turn)
+                chance = chance.mul(density).scale(turn)
+                ray = Ray { from: pos, way }
+                if !survives(mut draws, stops, mut weight, chance) { return }
+                continue
+            }
+            weight = weight.mul(passed).scale(1.0 / own)
+            chance = chance.mul(passed).scale(1.0 / own)
+            before = before.scale(1.0 / own)
+        } else if stops == 0 { sum.passed = sum.passed.add(V3.ONE) }
+
+        if hit.t == std.f64.INFINITY {
+            w.add_beyond(ray, weight, chance, before, pulls, stops, lane, first, mut sum)
+            return
+        }
+        let s = surface_at(w, ray, hit)
+        if s.light != NONE {
+            let l = w.lamps[s.light.to_u64()]
+            let looked = if stops == 0 { V3.ZERO } else {
+                before.scale(pull_of(l, ray.from) / pulls * glimpse_chance(w, s.light.to_u64(), ray.from, ray.way, hit.t, ray.way.dot(s.face)))
+            }
+            // Textured glow has no lamp, so what a lamp gives off is the same all over.
+            sum.add(lane, first, weight.mul(l.power).scale(1.0 / chance.add(looked).mean()), l.listed && stops == 1)
+        } else if s.material.emissive.largest() > 0.0 {
+            sum.add(lane, first, weight.mul(s.material.emissive).scale(1.0 / chance.mean()), false)
+        }
+        if s.is_lamp || stops == o.bounces { return }
+        stops += 1
+        let toward = s.basis.into(ray.way.neg())
+        let lobes = lobes_of(s.material, toward, o.compensate)
+        pulls = w.look_from_surface(mut draws, s, lobes, weight, chance, mut sum, lane, first, stops)
+
+        let a = draws.next()
+        let b = draws.next()
+        let local = draw_lobes(lobes, a, b, draws.next())
+        let (value, density) = reflect_lobes(lobes, local)
+        if !(density > 0.0) { return }
+        let way = s.basis.out(local)
+        // Light cannot come through the surface, whatever the bent normal says.
+        if way.dot(s.face) <= 0.0 { return }
+        let turn = local.z / density
+        if lane == .Seen {
+            lane = .Surface
+            first = FirstTouch {
+                diffuse: value.diffuse.mul(weight).scale(turn),
+                specular: value.specular.mul(weight).scale(turn),
+                plain: if value.diffuse.largest() > 0.0 { weight.scale(turn * std.f64.INV_PI) } else { V3.ZERO },
+            }
+            weight = V3.ONE
+            if first.diffuse.add(first.specular).largest() <= 0.0 { return }
+        } else {
+            weight = weight.mul(value.diffuse.add(value.specular)).scale(turn)
+        }
+        before = chance.scale(1.0 / density)
+        ray = Ray { from: outside(s, way), way }
+        if !survives(mut draws, stops, mut weight, chance) { return }
+    }
+}
+
+/// Russian roulette: a dim path ends early, and one that goes on carries the light of those that
+/// did not.
+@inline
+priv fn survives(mut draws: Draws, stops: u64, mut weight: V3, chance: V3) -> bool {
+    let bright = weight.largest() / chance.mean()
+    if !(bright > 0.0) { return false }
+    if stops < 4 || bright >= 0.95 { return true }
+    if draws.next() >= bright { return false }
+    weight = weight.scale(1.0 / bright)
+    true
+}
+
+/// Adds the sky and the suns that a ray to infinity sees.
+priv fn World.add_beyond(w: World, ray: Ray, weight: V3, chance: V3, before: V3, pulls: f64, stops: u64, lane: Lane, first: FirstTouch, mut sum: Pixel) {
+    for i in 0..w.lamps.len() {
+        let l = w.lamps[i]
+        if l.kind == .Sun {
+            if l.a.x <= 0.0 || -ray.way.dot(l.toward) < l.outer || (stops == 0 && !l.visible) { continue }
+            let looked = if stops == 0 { V3.ZERO } else { before.scale(pull_of(l, ray.from) / pulls / disk_angle(l)) }
+            sum.add(lane, first, weight.mul(disk_light(l)).scale(1.0 / chance.add(looked).mean()), stops == 1)
+        } else if l.kind == .Sky {
+            let looked = if stops == 0 { V3.ZERO } else { before.scale(pull_of(l, ray.from) / pulls * sky_chance(w.sky, ray.way)) }
+            sum.add(lane, first, weight.mul(sky_toward(w.sky, ray.way)).scale(1.0 / chance.add(looked).mean()), false)
+        }
+    }
+}
+
+/// Looks for one lamp from a surface. Gives the sum of the lamps' pulls there.
+priv fn World.look_from_surface(w: World, mut draws: Draws, s: Surface, lobes: Lobes, weight: V3, chance: V3, mut sum: Pixel, lane: Lane, first: FirstTouch, stops: u64) -> f64 {
+    let pick = draws.next()
+    let a = draws.next()
+    let b = draws.next()
+    if w.lamps.is_empty() { return 1.0 }
+    let (i, pulls) = pick_lamp(w, s.pos, pick)
+    if pulls <= 0.0 { return 1.0 }
+    let .Some(g) = glimpse(w, i, s.pos, a, b) else { return pulls }
+    let local = s.basis.into(g.way)
+    if local.z <= 0.0 || g.way.dot(s.face) <= 0.0 { return pulls }
+    let (value, density) = reflect_lobes(lobes, local)
+    let l = w.lamps[i]
+    let picked = pull_of(l, s.pos) / pulls * g.chance
+    let ray = Ray { from: outside(s, g.way), way: g.way }
+    sum.rays += 1
+    if is_blocked(w, ray, g.distance * (1.0 - 1e-9), i.to_u32()) { return pulls }
+    let passed = passed_light(w.medium, ray, g.distance)
+    let rival = if g.sizeless { V3.ZERO } else { passed.scale(density / picked) }
+    let share = local.z / (picked * chance.add(chance.mul(rival)).mean())
+    let light = weight.mul(passed).mul(g.light).scale(share)
+    if lane == .Seen {
+        let here = FirstTouch {
+            diffuse: value.diffuse, specular: value.specular,
+            plain: if value.diffuse.largest() > 0.0 { V3.splat(std.f64.INV_PI) } else { V3.ZERO },
+        }
+        sum.add(.Surface, here, light, l.listed && stops == 1)
+    } else { sum.add(lane, first, light.mul(value.diffuse.add(value.specular)), false) }
+    pulls
+}
+
+/// Looks for one lamp from inside a medium. Gives the sum of the lamps' pulls there.
+priv fn World.look_from_air(w: World, mut draws: Draws, pos: V3, came: V3, here: Matter, weight: V3, chance: V3, mut sum: Pixel, lane: Lane, first: FirstTouch) -> f64 {
+    let pick = draws.next()
+    let a = draws.next()
+    let b = draws.next()
+    if w.lamps.is_empty() { return 1.0 }
+    let (i, pulls) = pick_lamp(w, pos, pick)
+    if pulls <= 0.0 { return 1.0 }
+    let .Some(g) = glimpse(w, i, pos, a, b) else { return pulls }
+    let (value, density) = phase_of(w.medium, here, came.dot(g.way))
+    let picked = pull_of(w.lamps[i], pos) / pulls * g.chance
+    let ray = Ray { from: pos, way: g.way }
+    sum.rays += 1
+    if is_blocked(w, ray, g.distance * (1.0 - 1e-9), i.to_u32()) { return pulls }
+    let passed = passed_light(w.medium, ray, g.distance)
+    let rival = if g.sizeless { V3.ZERO } else { passed.mul(density).scale(1.0 / picked) }
+    let share = 1.0 / (picked * chance.add(chance.mul(rival)).mean())
+    sum.add(lane, first, weight.mul(value).mul(passed).mul(g.light).scale(share), false)
+    pulls
+}

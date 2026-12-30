@@ -1,0 +1,655 @@
+/// A scene made ready for rays: every triangle in world space, in a tree of boxes.
+namespace reference
+
+/// No triangle, sphere, light or material.
+priv const NONE: u32 = 0xffff_ffff
+
+/// The owner of the planet's ground, which is no shape.
+priv const GROUND: u32 = 0xffff_fffe
+
+/// A ray from `from` along the unit vector `way`.
+@derive(Copy)
+pub struct Ray {
+    pub from: V3
+    pub way: V3
+}
+
+@derive(Copy)
+priv struct Node {
+    low: V3
+    high: V3
+    /// The first primitive of a leaf, or the second child. The first child is the next node.
+    next: u32
+    /// Primitives in a leaf. 0 is an inner node.
+    count: u32
+    axis: u32
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Triangle, Ball, Rect }
+
+/// One thing a ray can hit. A triangle is a corner and two edges, a sphere is a centre and its
+/// radius in `b.x`, a rectangle light is a centre and two half sides.
+@derive(Copy)
+priv struct Prim {
+    a: V3
+    b: V3
+    c: V3
+    kind: Kind
+    /// Whether hits need the alpha test.
+    masked: bool
+    shape: u32
+    /// The first of three entries in `corners`.
+    corner: u32
+    light: u32
+}
+
+/// One vertex of a triangle, in world space.
+@derive(Copy)
+priv struct Corner {
+    normal: V3
+    tangent: V3
+    side: f64
+    u: f64
+    v: f64
+}
+
+@derive(Copy)
+priv struct Flat {
+    at: V3
+    normal: V3
+    shape: u32
+}
+
+/// A texture in linear light.
+priv struct Texels {
+    width: u64
+    height: u64
+    rgb: Vec<math.Vec3>
+    alpha: Vec<f32>
+}
+
+/// A scene ready to trace. Build it once and share it between threads.
+pub struct World {
+    pub camera: Camera
+    pub camera_before: Camera
+    priv nodes: Vec<Node>
+    priv prims: Vec<Prim>
+    priv corners: Vec<Corner>
+    priv flats: Vec<Flat>
+    priv shapes: Vec<Shape>
+    priv materials: Vec<Material>
+    priv textures: Vec<Texels>
+    priv lamps: Vec<Lamp>
+    priv sky: SkyLight
+    priv medium: Medium
+}
+
+/// The nearest thing along a ray.
+@derive(Copy)
+priv struct Hit {
+    t: f64
+    prim: u32
+    /// Set instead of `prim` for an endless plane.
+    flat: u32
+    u: f64
+    v: f64
+}
+
+/// Makes `s` ready to trace.
+pub fn World.build(s: Scene) -> World fails { BadScene } {
+    s.check()?
+    let prims: Vec<Prim> = []
+    let corners: Vec<Corner> = []
+    let flats: Vec<Flat> = []
+    let lamps: Vec<Lamp> = []
+    for i in 0..s.shapes.len() {
+        let shape = s.shapes[i]
+        let m = s.materials[shape.material.to_u64()]
+        let glows = m.emissive.largest() > 0.0
+        let masked = m.alpha_cutoff.is_some()
+        match shape.form {
+            .Plane => flats.push(Flat { at: shape.pose.pos, normal: shape.pose.turn.of(V3.Y), shape: i.to_u32() }),
+            .Ball => {
+                prims.push(Prim {
+                    a: shape.pose.pos, b: v3(shape.pose.scale, 0.0, 0.0), c: V3.ZERO,
+                    kind: .Ball, masked, shape: i.to_u32(), corner: 0, light: NONE,
+                })
+            },
+            .Mesh(n) => {
+                let mesh = s.meshes[n.to_u64()]
+                for t in 0..mesh.indices.len() / 3 {
+                    let k = [mesh.indices[t * 3].to_u64(), mesh.indices[t * 3 + 1].to_u64(), mesh.indices[t * 3 + 2].to_u64()]
+                    let a = shape.pose.out(triple(mesh.positions, k[0]))
+                    let b = shape.pose.out(triple(mesh.positions, k[1])).sub(a)
+                    let c = shape.pose.out(triple(mesh.positions, k[2])).sub(a)
+                    let face = b.cross(c)
+                    if face.length() == 0.0 { continue }
+                    let corner = corners.len().to_u32()
+                    for j in 0..3 {
+                        let bent = !mesh.tangents.is_empty()
+                        corners.push(Corner {
+                            normal: if mesh.normals.is_empty() { face.unit() } else { shape.pose.turn.of(triple(mesh.normals, k[j])).unit() },
+                            tangent: if bent {
+                                shape.pose.turn.of(v3(mesh.tangents[k[j] * 4].to_f64(), mesh.tangents[k[j] * 4 + 1].to_f64(), mesh.tangents[k[j] * 4 + 2].to_f64()))
+                            } else { V3.ZERO },
+                            side: if bent { mesh.tangents[k[j] * 4 + 3].to_f64() } else { 1.0 },
+                            u: if mesh.uvs.is_empty() { 0.0 } else { mesh.uvs[k[j] * 2].to_f64() },
+                            v: if mesh.uvs.is_empty() { 0.0 } else { mesh.uvs[k[j] * 2 + 1].to_f64() },
+                        })
+                    }
+                    let light = NONE
+                    if glows && m.emissive_texture.is_none() {
+                        light = lamps.len().to_u32()
+                        lamps.push(Lamp {
+                            kind: .Triangle, listed: false, pos: a, a: b, b: c, toward: face.unit(),
+                            power: m.emissive, area: face.length() * 0.5, inner: 0.0, outer: 0.0, range: 0.0, visible: true,
+                        })
+                    }
+                    prims.push(Prim { a, b, c, kind: .Triangle, masked, shape: i.to_u32(), corner, light })
+                }
+            },
+        }
+    }
+    for l in s.lights { add_light(mut prims, mut lamps, l) }
+    let sky = sky_light_of(s.sky)
+    if sky.average.largest() > 0.0 { lamps.push(sky_lamp(sky.average)) }
+    let order = sort_into_tree(prims)
+    World {
+        camera: s.camera,
+        camera_before: s.camera_before,
+        nodes: order.nodes,
+        prims: [prims[i.to_u64()] for i in order.prims],
+        corners,
+        flats,
+        shapes: s.shapes.clone(),
+        materials: s.materials.clone(),
+        textures: [Texels.build(t) for t in s.textures],
+        lamps,
+        sky,
+        medium: medium_of(s.fog, s.air),
+    }
+}
+
+/// How many triangles, spheres and rectangle lights the world holds.
+pub fn World.size(w: World) -> u64 { w.prims.len() }
+
+priv fn triple(v: Vec<f32>, i: u64) -> V3 { v3(v[i * 3].to_f64(), v[i * 3 + 1].to_f64(), v[i * 3 + 2].to_f64()) }
+
+priv fn Texels.build(t: Texture) -> Texels {
+    let n = t.width.to_u64() * t.height.to_u64()
+    let table = [(if t.srgb { linear_from_srgb(i.to_f64() / 255.0) } else { i.to_f64() / 255.0 }).to_f32() for i in 0..256]
+    Texels {
+        width: t.width.to_u64(),
+        height: t.height.to_u64(),
+        rgb: [math.Vec3 { x: table[t.rgba[i * 4].to_u64()], y: table[t.rgba[i * 4 + 1].to_u64()], z: table[t.rgba[i * 4 + 2].to_u64()] } for i in 0..n],
+        alpha: [t.rgba[i * 4 + 3].to_f32() / 255.0 for i in 0..n],
+    }
+}
+
+/// Colour and alpha at `u`, `v`, blended from the four nearest texels.
+priv fn Texels.at(t: Texels, u: f64, v: f64) -> (V3, f64) {
+    let x = (u - u.floor()) * t.width.to_f64() - 0.5
+    let y = (v - v.floor()) * t.height.to_f64() - 0.5
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let x0 = wrapped(x.floor(), t.width)
+    let y0 = wrapped(y.floor(), t.height)
+    let x1 = if x0 + 1 == t.width { 0 } else { x0 + 1 }
+    let y1 = if y0 + 1 == t.height { 0 } else { y0 + 1 }
+    let sum = V3.ZERO
+    let alpha = 0.0
+    for (i, w) in [(y0 * t.width + x0, (1.0 - fx) * (1.0 - fy)), (y0 * t.width + x1, fx * (1.0 - fy)), (y1 * t.width + x0, (1.0 - fx) * fy), (y1 * t.width + x1, fx * fy)] {
+        sum = sum.along(V3.from_single(t.rgb[i]), w)
+        alpha += t.alpha[i].to_f64() * w
+    }
+    (sum, alpha)
+}
+
+/// A texel index that may be one before the first.
+priv fn wrapped(i: f64, size: u64) -> u64 { if i < 0.0 { size - 1 } else { std.num.min(i.to_u64(), size - 1) } }
+
+priv struct Tree {
+    nodes: Vec<Node>
+    prims: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Boxed {
+    low: V3
+    high: V3
+}
+
+priv const Boxed.EMPTY: Boxed = Boxed {
+    low: V3 { x: 1e300, y: 1e300, z: 1e300 },
+    high: V3 { x: -1e300, y: -1e300, z: -1e300 },
+}
+
+@inline
+priv fn lower(a: V3, b: V3) -> V3 { v3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z)) }
+
+@inline
+priv fn upper(a: V3, b: V3) -> V3 { v3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z)) }
+
+@inline
+priv fn Boxed.with(a: Boxed, b: Boxed) -> Boxed { Boxed { low: lower(a.low, b.low), high: upper(a.high, b.high) } }
+
+/// Half the surface of the box, or 0 when it is empty.
+priv fn Boxed.half_area(b: Boxed) -> f64 {
+    let d = b.high.sub(b.low)
+    if d.x < 0.0 { 0.0 } else { d.x * d.y + d.y * d.z + d.z * d.x }
+}
+
+priv fn Prim.bounds(p: Prim) -> Boxed {
+    match p.kind {
+        .Triangle => {
+            let b = p.a.add(p.b)
+            let c = p.a.add(p.c)
+            Boxed { low: lower(p.a, lower(b, c)), high: upper(p.a, upper(b, c)) }
+        },
+        .Ball => Boxed { low: p.a.sub(V3.splat(p.b.x)), high: p.a.add(V3.splat(p.b.x)) },
+        .Rect => {
+            let reach = v3(p.b.x.abs() + p.c.x.abs(), p.b.y.abs() + p.c.y.abs(), p.b.z.abs() + p.c.z.abs())
+            Boxed { low: p.a.sub(reach), high: p.a.add(reach) }
+        },
+    }
+}
+
+priv const BINS: u64 = 16
+
+@derive(Copy)
+priv struct Work {
+    first: u64
+    count: u64
+    /// The inner node whose second child this is, or `NONE`.
+    parent: u32
+}
+
+/// Sorts the primitives into a tree of boxes. Each split is the cheapest of 16 along the widest
+/// axis by the surface area rule.
+priv fn sort_into_tree(prims: Vec<Prim>) -> Tree {
+    let boxes = [p.bounds() for p in prims]
+    let ids: Vec<u32> = [i.to_u32() for i in 0..prims.len()]
+    let nodes: Vec<Node> = []
+    if prims.is_empty() { return Tree { nodes, prims: ids } }
+    let todo: Vec<Work> = [Work { first: 0, count: prims.len(), parent: NONE }]
+    while !todo.is_empty() {
+        let job = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let here = nodes.len().to_u32()
+        if job.parent != NONE { nodes[job.parent.to_u64()].next = here }
+        let whole = Boxed.EMPTY
+        let middles = Boxed.EMPTY
+        for i in job.first..job.first + job.count {
+            let b = boxes[ids[i].to_u64()]
+            let mid = b.low.add(b.high).scale(0.5)
+            whole = whole.with(b)
+            middles = middles.with(Boxed { low: mid, high: mid })
+        }
+        let extent = middles.high.sub(middles.low)
+        let axis: u32 = if extent.x >= extent.y && extent.x >= extent.z { 0 } else if extent.y >= extent.z { 1 } else { 2 }
+        let from = middles.low.at(axis)
+        let span = extent.at(axis)
+        let split: Option<u64> = if job.count > 1 && span > 0.0 { best_split(boxes, ids, job, axis, from, span, whole.half_area()) } else { .None }
+        let .Some(bin) = split else {
+            // Primitives with one middle cannot be split by place. Halve them when they are many.
+            if job.count > 4 {
+                nodes.push(Node { low: whole.low, high: whole.high, next: 0, count: 0, axis })
+                let half = job.count / 2
+                todo.push(Work { first: job.first + half, count: job.count - half, parent: here })
+                todo.push(Work { first: job.first, count: half, parent: NONE })
+            } else {
+                nodes.push(Node { low: whole.low, high: whole.high, next: job.first.to_u32(), count: job.count.to_u32(), axis })
+            }
+            continue
+        }
+        nodes.push(Node { low: whole.low, high: whole.high, next: 0, count: 0, axis })
+        let left = job.first
+        let right = job.first + job.count
+        while left < right {
+            if bin_of(boxes[ids[left].to_u64()], axis, from, span) <= bin { left += 1 } else {
+                right -= 1
+                let held = ids[left]
+                ids[left] = ids[right]
+                ids[right] = held
+            }
+        }
+        todo.push(Work { first: left, count: job.first + job.count - left, parent: here })
+        todo.push(Work { first: job.first, count: left - job.first, parent: NONE })
+    }
+    Tree { nodes, prims: ids }
+}
+
+@inline
+priv fn bin_of(b: Boxed, axis: u32, from: f64, span: f64) -> u64 {
+    let mid = (b.low.at(axis) + b.high.at(axis)) * 0.5
+    std.num.min(((mid - from) / span * BINS.to_f64()).to_u64(), BINS - 1)
+}
+
+/// The last bin of the left side of the cheapest split, or `.None` when a leaf is cheaper.
+priv fn best_split(boxes: Vec<Boxed>, ids: Vec<u32>, job: Work, axis: u32, from: f64, span: f64, area: f64) -> Option<u64> {
+    let bins: Vec<Boxed> = Vec.filled(BINS, Boxed.EMPTY)
+    let counts: Vec<u64> = Vec.filled(BINS, 0)
+    for i in job.first..job.first + job.count {
+        let b = boxes[ids[i].to_u64()]
+        let at = bin_of(b, axis, from, span)
+        bins[at] = bins[at].with(b)
+        counts[at] += 1
+    }
+    let right_cost: Vec<f64> = Vec.filled(BINS, 0.0)
+    let grown = Boxed.EMPTY
+    let count: u64 = 0
+    for back in 1..BINS {
+        let i = BINS - back
+        grown = grown.with(bins[i])
+        count += counts[i]
+        right_cost[i - 1] = grown.half_area() * count.to_f64()
+    }
+    let best: Option<u64> = .None
+    // A leaf costs one test for each primitive. A split costs about one more box test.
+    let cheapest = if job.count <= 4 { (job.count.to_f64() - 1.0) * area } else { 1e300 }
+    grown = Boxed.EMPTY
+    count = 0
+    for i in 0..BINS - 1 {
+        grown = grown.with(bins[i])
+        count += counts[i]
+        if count == 0 || count == job.count { continue }
+        let cost = grown.half_area() * count.to_f64() + right_cost[i]
+        if cost < cheapest {
+            cheapest = cost
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The distances along a ray at which it enters and leaves a box, or an entry past the exit.
+@inline
+priv fn Node.reach(n: Node, from: V3, inverse: V3, limit: f64) -> f64 {
+    let ax = (n.low.x - from.x) * inverse.x
+    let bx = (n.high.x - from.x) * inverse.x
+    let ay = (n.low.y - from.y) * inverse.y
+    let by = (n.high.y - from.y) * inverse.y
+    let az = (n.low.z - from.z) * inverse.z
+    let bz = (n.high.z - from.z) * inverse.z
+    let enter = std.f64.max(std.f64.max(std.f64.min(ax, bx), std.f64.min(ay, by)), std.f64.max(std.f64.min(az, bz), 0.0))
+    let leave = std.f64.min(std.f64.min(std.f64.max(ax, bx), std.f64.max(ay, by)), std.f64.min(std.f64.max(az, bz), limit))
+    // Rounding must not make a flat box disappear.
+    if enter <= leave * 1.0000000000001 { enter } else { std.f64.INFINITY }
+}
+
+@inline
+priv fn inverse_of(v: f64) -> f64 { if v.abs() < 1e-200 { 1e200 } else { 1.0 / v } }
+
+/// The hit of `ray` on `p` nearer than `limit`: distance and two surface coordinates.
+@inline
+priv fn meet_prim(p: Prim, ray: Ray, limit: f64) -> Option<(f64, f64, f64)> {
+    if p.kind == .Ball {
+        let to = p.a.sub(ray.from)
+        let near = to.dot(ray.way)
+        // The distance from the centre to the line, squared, without subtracting large squares.
+        let off = to.along(ray.way, -near)
+        let inside = p.b.x * p.b.x - off.dot(off)
+        if inside < 0.0 { return .None }
+        let half = inside.sqrt()
+        let t = if near - half > 0.0 { near - half } else { near + half }
+        return if t > 0.0 && t < limit { .Some((t, 0.0, 0.0)) } else { .None }
+    }
+    let h = ray.way.cross(p.c)
+    let det = p.b.dot(h)
+    if det == 0.0 { return .None }
+    let inverse = 1.0 / det
+    let s = ray.from.sub(p.a)
+    let u = s.dot(h) * inverse
+    let q = s.cross(p.b)
+    let v = ray.way.dot(q) * inverse
+    let inside = if p.kind == .Triangle { u >= 0.0 && v >= 0.0 && u + v <= 1.0 } else { u.abs() <= 1.0 && v.abs() <= 1.0 }
+    if !inside { return .None }
+    let t = p.c.dot(q) * inverse
+    if t > 0.0 && t < limit { .Some((t, u, v)) } else { .None }
+}
+
+/// The nearest hit closer than `limit`. Its `t` is infinite when there is none.
+priv fn nearest_hit(w: World, ray: Ray, limit: f64) -> Hit {
+    let best = Hit { t: std.f64.INFINITY, prim: NONE, flat: NONE, u: 0.0, v: 0.0 }
+    let reach = limit
+    for i in 0..w.flats.len() {
+        let f = w.flats[i]
+        let down = ray.way.dot(f.normal)
+        if down == 0.0 { continue }
+        let t = f.at.sub(ray.from).dot(f.normal) / down
+        if t > 0.0 && t < reach {
+            reach = t
+            best = Hit { t, prim: NONE, flat: i.to_u32(), u: 0.0, v: 0.0 }
+        }
+    }
+    if ground_ahead(w.medium, ray, reach) is .Some(t) {
+        reach = t
+        best = Hit { t, prim: NONE, flat: GROUND, u: 0.0, v: 0.0 }
+    }
+    if w.nodes.is_empty() { return best }
+    let inverse = v3(inverse_of(ray.way.x), inverse_of(ray.way.y), inverse_of(ray.way.z))
+    let stack: [u32; 64] = [0; 64]
+    let depth: u64 = 0
+    let here: u64 = 0
+    if w.nodes[0].reach(ray.from, inverse, reach) == std.f64.INFINITY { return best }
+    while true {
+        let n = w.nodes[here]
+        if n.count > 0 {
+            for i in n.next.to_u64()..(n.next + n.count).to_u64() {
+                if meet_prim(w.prims[i], ray, reach) is .Some(m) {
+                    if w.prims[i].masked && !w.is_there(i, m.1, m.2) { continue }
+                    reach = m.0
+                    best = Hit { t: m.0, prim: i.to_u32(), flat: NONE, u: m.1, v: m.2 }
+                }
+            }
+        } else {
+            let a = here + 1
+            let b = n.next.to_u64()
+            let to_a = w.nodes[a].reach(ray.from, inverse, reach)
+            let to_b = w.nodes[b].reach(ray.from, inverse, reach)
+            if to_a < std.f64.INFINITY || to_b < std.f64.INFINITY {
+                if to_a <= to_b {
+                    if to_b < std.f64.INFINITY {
+                        stack[depth] = b.to_u32()
+                        depth += 1
+                    }
+                    here = a
+                } else {
+                    if to_a < std.f64.INFINITY {
+                        stack[depth] = a.to_u32()
+                        depth += 1
+                    }
+                    here = b
+                }
+                continue
+            }
+        }
+        // A stacked box may lie behind what was found since.
+        let found = false
+        while depth > 0 && !found {
+            depth -= 1
+            here = stack[depth].to_u64()
+            found = w.nodes[here].reach(ray.from, inverse, reach) < std.f64.INFINITY
+        }
+        if !found { return best }
+    }
+    best
+}
+
+/// Whether anything but the lamp `aim` lies on the ray before `limit`. The lamp a ray is aimed at
+/// must not count: near its edge, rounding can find it a little before `limit`.
+priv fn is_blocked(w: World, ray: Ray, limit: f64, aim: u32) -> bool {
+    for f in w.flats {
+        let down = ray.way.dot(f.normal)
+        if down == 0.0 { continue }
+        let t = f.at.sub(ray.from).dot(f.normal) / down
+        if t > 0.0 && t < limit { return true }
+    }
+    if ground_ahead(w.medium, ray, limit).is_some() { return true }
+    if w.nodes.is_empty() { return false }
+    let inverse = v3(inverse_of(ray.way.x), inverse_of(ray.way.y), inverse_of(ray.way.z))
+    let stack: [u32; 64] = [0; 64]
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        let here = stack[depth].to_u64()
+        let n = w.nodes[here]
+        if n.reach(ray.from, inverse, limit) == std.f64.INFINITY { continue }
+        if n.count > 0 {
+            for i in n.next.to_u64()..(n.next + n.count).to_u64() {
+                if aim != NONE && w.prims[i].light == aim { continue }
+                if meet_prim(w.prims[i], ray, limit) is .Some(m) {
+                    if !w.prims[i].masked || w.is_there(i, m.1, m.2) { return true }
+                }
+            }
+        } else {
+            stack[depth] = n.next
+            stack[depth + 1] = here.to_u32() + 1
+            depth += 2
+        }
+    }
+    false
+}
+
+/// The alpha test of a masked triangle or sphere.
+priv fn World.is_there(w: World, prim: u64, u: f64, v: f64) -> bool {
+    let p = w.prims[prim]
+    let m = w.materials[w.shapes[p.shape.to_u64()].material.to_u64()]
+    let .Some(cutoff) = m.alpha_cutoff else { return true }
+    let alpha = m.alpha
+    if m.base_color_texture is .Some(t) {
+        if p.kind == .Triangle {
+            let at = w.coordinates(p, u, v)
+            alpha *= w.textures[t.to_u64()].at(at.0, at.1).1
+        }
+    }
+    alpha >= cutoff
+}
+
+@inline
+priv fn World.coordinates(w: World, p: Prim, u: f64, v: f64) -> (f64, f64) {
+    let a = w.corners[p.corner.to_u64()]
+    let b = w.corners[p.corner.to_u64() + 1]
+    let c = w.corners[p.corner.to_u64() + 2]
+    let s = 1.0 - u - v
+    (a.u * s + b.u * u + c.u * v, a.v * s + b.v * u + c.v * v)
+}
+
+/// What a ray found, ready for shading.
+@derive(Copy)
+priv struct Surface {
+    pos: V3
+    /// The true normal of the geometry, on the side the ray came from.
+    face: V3
+    /// The shading normal and its tangents.
+    basis: Basis
+    material: Material
+    shape: u32
+    /// The light this belongs to, or `NONE`.
+    light: u32
+    /// Whether the surface is a light and nothing else.
+    is_lamp: bool
+}
+
+/// Where a ray leaves a surface so that rounding does not make it hit the same place.
+@inline
+priv fn outside(s: Surface, way: V3) -> V3 {
+    let far = std.f64.max(1.0, std.f64.max(s.pos.x.abs(), std.f64.max(s.pos.y.abs(), s.pos.z.abs())))
+    let step = (if s.shape == GROUND { 1e-3 } else { 1e-9 }) * far
+    s.pos.along(s.face, if way.dot(s.face) >= 0.0 { step } else { -step })
+}
+
+priv fn surface_at(w: World, ray: Ray, hit: Hit) -> Surface {
+    let pos = ray.from.along(ray.way, hit.t)
+    if hit.flat == GROUND {
+        let up = up_at(w.medium, pos)
+        let m = Material { base_color: ground_color(w.medium), specular: 0.0 }
+        return Surface { pos, face: up, basis: Basis.around(up), material: m, shape: GROUND, light: NONE, is_lamp: false }
+    }
+    if hit.flat != NONE {
+        let f = w.flats[hit.flat.to_u64()]
+        let shape = w.shapes[f.shape.to_u64()]
+        let at = shape.pose.into(pos)
+        let frame = Basis { x: shape.pose.turn.of(V3.X), y: shape.pose.turn.of(V3.Z.neg()), z: f.normal }
+        return w.dressed(ray, pos, f.normal, frame, at.x, at.z, f.shape)
+    }
+    let p = w.prims[hit.prim.to_u64()]
+    match p.kind {
+        .Rect => {
+            let face = p.b.cross(p.c).unit()
+            let lit = ray.way.dot(face) < 0.0
+            Surface {
+                pos, face: if lit { face } else { face.neg() }, basis: Basis.around(face), material: Material { base_color: V3.ZERO, specular: 0.0 },
+                shape: NONE, light: if lit { p.light } else { NONE }, is_lamp: true,
+            }
+        },
+        .Ball => {
+            let out = pos.sub(p.a).unit()
+            let on = p.a.along(out, p.b.x)
+            if p.light != NONE {
+                return Surface { pos: on, face: out, basis: Basis.around(out), material: Material { base_color: V3.ZERO, specular: 0.0 }, shape: NONE, light: p.light, is_lamp: true }
+            }
+            let turn = w.shapes[p.shape.to_u64()].pose.turn
+            let local = turn.back().of(out)
+            let around = std.f64.atan2(local.x, local.z)
+            let u = around / std.f64.TAU + 0.5
+            let v = std.f64.clamp(local.y, -1.0, 1.0).acos() / std.f64.PI
+            // `u` grows along this tangent, and `v` grows downwards against the bitangent.
+            let t = v3(around.cos(), 0.0, -around.sin())
+            let east = turn.of(t)
+            w.dressed(ray, on, out, Basis { x: east, y: out.cross(east), z: out }, u, v, p.shape)
+        },
+        .Triangle => {
+            let face = p.b.cross(p.c).unit()
+            let a = w.corners[p.corner.to_u64()]
+            let b = w.corners[p.corner.to_u64() + 1]
+            let c = w.corners[p.corner.to_u64() + 2]
+            let s = 1.0 - hit.u - hit.v
+            let at = w.coordinates(p, hit.u, hit.v)
+            let normal = a.normal.scale(s).along(b.normal, hit.u).along(c.normal, hit.v).unit()
+            let along = a.tangent.scale(s).along(b.tangent, hit.u).along(c.tangent, hit.v)
+            let flat = along.along(normal, -along.dot(normal))
+            let frame = if flat.dot(flat) > 0.0 {
+                let x = flat.unit()
+                Basis { x, y: normal.cross(x).scale(a.side), z: normal }
+            } else { Basis.around(normal) }
+            let on = p.a.along(p.b, hit.u).along(p.c, hit.v)
+            let found = w.dressed(ray, on, face, frame, at.0, at.1, p.shape)
+            found.light = p.light
+            found
+        },
+    }
+}
+
+/// Reads the textures and settles the normals. `frame` is the untextured shading frame.
+priv fn World.dressed(w: World, ray: Ray, pos: V3, face: V3, frame: Basis, u: f64, v: f64, shape: u32) -> Surface {
+    let m = w.materials[w.shapes[shape.to_u64()].material.to_u64()]
+    if m.base_color_texture is .Some(t) { m.base_color = m.base_color.mul(w.textures[t.to_u64()].at(u, v).0) }
+    if m.metallic_roughness_texture is .Some(t) {
+        let c = w.textures[t.to_u64()].at(u, v).0
+        m.roughness *= c.y
+        m.metallic *= c.z
+    }
+    if m.emissive_texture is .Some(t) { m.emissive = m.emissive.mul(w.textures[t.to_u64()].at(u, v).0) }
+    let normal = frame.z
+    if m.normal_texture is .Some(t) {
+        let c = w.textures[t.to_u64()].at(u, v).0
+        let bent = v3((c.x * 2.0 - 1.0) * m.normal_scale, (c.y * 2.0 - 1.0) * m.normal_scale, c.z * 2.0 - 1.0)
+        normal = frame.out(bent).unit()
+    }
+    // Both sides of a surface are shaded, each with the normal on the viewer's side.
+    let front = ray.way.dot(face) < 0.0
+    let shown = if front { face } else { face.neg() }
+    if !front { normal = normal.neg() }
+    // A bent normal can face away from the viewer. Turn it back until it just does not.
+    let toward = ray.way.neg()
+    let seen = normal.dot(toward)
+    if seen < 0.001 { normal = normal.along(toward, 0.001 - seen).unit() }
+    let x = frame.x.along(normal, -frame.x.dot(normal))
+    let basis = if x.dot(x) > 1e-12 {
+        let e = x.unit()
+        Basis { x: e, y: normal.cross(e), z: normal }
+    } else { Basis.around(normal) }
+    Surface { pos, face: shown, basis, material: m, shape, light: NONE, is_lamp: false }
+}

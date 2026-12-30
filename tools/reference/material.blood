@@ -1,0 +1,224 @@
+/// The surface formula. The real renderer must use this one, term for term.
+///
+/// It is the metallic-roughness material of the glTF 2.0 specification, appendix B. All vectors
+/// are unit length, `N` is the shading normal, `V` points to the viewer, `L` to the light, and
+/// `H = normalize(V + L)`.
+///
+/// ```text
+/// alpha  = max(roughness, 0.045)^2          a2 = alpha^2
+/// w      = (1 - V.H)^5
+/// D      = a2 / (pi * ((N.H)^2 * (a2 - 1) + 1)^2)
+/// Vis    = 0.5 / (N.V * sqrt(a2 + (1 - a2) * (N.L)^2) + N.L * sqrt(a2 + (1 - a2) * (N.V)^2))
+/// Fd     = specular * (0.04 + 0.96 * w)
+/// Fm     = base + (1 - base) * w
+///
+/// diffuse  = (1 - metallic) * (base / pi) * (1 - Fd)
+/// specular = D * Vis * ((1 - metallic) * Fd + metallic * Fm)
+/// ```
+///
+/// Outgoing radiance is `(diffuse + specular) * N.L * incoming radiance`, and 0 when `N.L <= 0`.
+/// `specular` is 1 unless a scene sets it.
+///
+/// That formula loses light on rough metals, because GGX ignores light that bounces twice between
+/// microfacets, and gains light on smooth non-metals at grazing angles. With energy compensation
+/// on, three factors repair it. `A` and `B` come from `energy(N.V, roughness)`, the table every
+/// split-sum image light needs anyway:
+///
+/// ```text
+/// E      = A + B                                  what a white mirror of this roughness returns
+/// Kd     = 1 + specular * 0.04 * (1 / E - 1)
+/// Km     = 1 + base * (1 / E - 1)
+/// Ed     = specular * (0.04 * A + B) * Kd         what the coat of a non-metal returns
+///
+/// diffuse  = (1 - metallic) * (base / pi) * (1 - Ed)
+/// specular = D * Vis * ((1 - metallic) * Fd * Kd + metallic * Fm * Km)
+/// ```
+///
+/// Sources: `K` is Turquin, "Practical multiple scattering compensation for microfacet models",
+/// 2019. `1 - Ed` is the albedo scaling of Kulla and Conty, 2017, for the view side alone. The
+/// result returns exactly the light it receives from a white surface. It is not reciprocal.
+namespace reference
+
+/// Roughness is never lower than this. A true mirror has no finite brightness to compare.
+pub const ROUGHNESS_FLOOR: f64 = 0.045
+
+/// Everything about one surface point that does not depend on the light.
+@derive(Copy)
+priv struct Lobes {
+    view: V3
+    base: V3
+    metallic: f64
+    specular: f64
+    alpha: f64
+    a2: f64
+    /// `sqrt(a2 + (1 - a2) * (N.V)^2)`.
+    root: f64
+    /// The factors of the two mirrors, and what the coat leaves for diffuse. All 1 without
+    /// compensation, where `coat` decides.
+    gain_coat: f64
+    gain_metal: V3
+    kept: f64
+    compensate: bool
+    /// The share of samples that follow the mirrors.
+    pick: f64
+}
+
+/// Light leaving a surface, split the way the renderer splits it. The cosine is not included.
+@derive(Copy, Eq, Show)
+pub struct Reflected {
+    pub diffuse: V3
+    pub specular: V3
+}
+
+/// The formula at the top of this file, for directions in shading space, where the normal is Z.
+pub fn reflect(m: Material, view: V3, light: V3, compensate: bool) -> Reflected {
+    if view.z <= 0.0 { return Reflected { diffuse: V3.ZERO, specular: V3.ZERO } }
+    reflect_lobes(lobes_of(m, view, compensate), light).0
+}
+
+priv fn lobes_of(m: Material, view: V3, compensate: bool) -> Lobes {
+    let roughness = std.f64.clamp(m.roughness, ROUGHNESS_FLOOR, 1.0)
+    let alpha = roughness * roughness
+    let a2 = alpha * alpha
+    let (a, b) = energy(view.z, roughness)
+    let missing = 1.0 / (a + b) - 1.0
+    let gain_coat = if compensate { 1.0 + 0.04 * m.specular * missing } else { 1.0 }
+    let gain_metal = if compensate { V3.ONE.along(m.base_color, missing) } else { V3.ONE }
+    let coat = m.specular * (0.04 * a + b) * gain_coat
+    let metal = m.base_color.scale(a).add(V3.splat(b)).mul(gain_metal)
+    let mirrored = (1.0 - m.metallic) * coat + m.metallic * metal.luminance()
+    let spread = (1.0 - m.metallic) * m.base_color.luminance() * (1.0 - std.f64.min(coat, 1.0))
+    let pick = if mirrored <= 0.0 { 0.0 } else if spread <= 0.0 { 1.0 } else { std.f64.clamp(mirrored / (mirrored + spread), 0.1, 0.9) }
+    Lobes {
+        view, base: m.base_color, metallic: m.metallic, specular: m.specular, alpha, a2,
+        root: (a2 + (1.0 - a2) * view.z * view.z).sqrt(),
+        gain_coat, gain_metal, kept: 1.0 - coat, compensate, pick,
+    }
+}
+
+/// What reaches the viewer from `light`, and the chance density per steradian that `draw` picks
+/// it.
+priv fn reflect_lobes(s: Lobes, light: V3) -> (Reflected, f64) {
+    let none = Reflected { diffuse: V3.ZERO, specular: V3.ZERO }
+    if light.z <= 0.0 { return (none, 0.0) }
+    let half = s.view.add(light).unit()
+    let vh = std.f64.min(1.0, s.view.dot(half).abs())
+    let q = 1.0 - vh
+    let w = q * q * q * q * q
+    // The same as (N.H)^2 * (a2 - 1) + 1, but exact when H is close to N.
+    let bottom = half.x * half.x + half.y * half.y + s.a2 * half.z * half.z
+    let d = s.a2 * std.f64.INV_PI / (bottom * bottom)
+    let vis = 0.5 / (s.view.z * (s.a2 + (1.0 - s.a2) * light.z * light.z).sqrt() + light.z * s.root)
+    let coat = s.specular * (0.04 + 0.96 * w)
+    let kept = if s.compensate { s.kept } else { 1.0 - coat }
+    let metal = s.base.scale(1.0 - w).add(V3.splat(w)).mul(s.gain_metal)
+    let mirror = metal.scale(s.metallic).add(V3.splat((1.0 - s.metallic) * coat * s.gain_coat)).scale(d * vis)
+    let chance = s.pick * d / (2.0 * (s.view.z + s.root)) + (1.0 - s.pick) * light.z * std.f64.INV_PI
+    (Reflected { diffuse: s.base.scale((1.0 - s.metallic) * kept * std.f64.INV_PI), specular: mirror }, chance)
+}
+
+/// A direction to look for light in. It may point below the surface, where nothing is reflected.
+priv fn draw_lobes(s: Lobes, a: f64, b: f64, c: f64) -> V3 {
+    if a >= s.pick { return cosine_draw(b, c) }
+    let h = facet_draw(s.view, s.alpha, b, c)
+    h.scale(2.0 * s.view.dot(h)).sub(s.view)
+}
+
+/// A direction around Z with a density of cosine over pi.
+@inline
+priv fn cosine_draw(a: f64, b: f64) -> V3 {
+    let r = a.sqrt()
+    let (s, c) = (b * std.f64.TAU).sin_cos()
+    v3(r * c, r * s, std.f64.max(0.0, 1.0 - a).sqrt())
+}
+
+/// A microfacet the viewer can see. Method: Heitz, "Sampling the GGX Distribution of Visible
+/// Normals", 2018.
+priv fn facet_draw(view: V3, alpha: f64, a: f64, b: f64) -> V3 {
+    let v = v3(alpha * view.x, alpha * view.y, view.z).unit()
+    let flat = v.x * v.x + v.y * v.y
+    let t1 = if flat > 1e-24 { v3(-v.y, v.x, 0.0).scale(1.0 / flat.sqrt()) } else { V3.X }
+    let t2 = v.cross(t1)
+    let r = a.sqrt()
+    let (sin, cos) = (b * std.f64.TAU).sin_cos()
+    let x = r * cos
+    let s = 0.5 * (1.0 + v.z)
+    let y = (1.0 - s) * std.f64.max(0.0, 1.0 - x * x).sqrt() + s * r * sin
+    let n = t1.scale(x).along(t2, y).along(v, std.f64.max(0.0, 1.0 - x * x - y * y).sqrt())
+    v3(alpha * n.x, alpha * n.y, std.f64.max(1e-12, n.z)).unit()
+}
+
+/// The two parts of what a mirror of this roughness returns under even white light. A mirror with
+/// the reflectance `f0` at its normal returns `f0 * A + B`. Reads the table: the first axis is
+/// `sqrt(N.V)`, the second is `(roughness - 0.045) / 0.955`, and both run from the first entry at
+/// 0 to the last at 1, blending the four nearest. `A + B` is within 0.003 of the integral nearly
+/// everywhere, and within 0.015 where a smooth mirror is seen from under one degree.
+pub fn energy(cosine: f64, roughness: f64) -> (f64, f64) {
+    let last = ENERGY_SIDE - 1
+    let x = std.f64.clamp(cosine, 0.0, 1.0).sqrt() * last.to_f64()
+    let y = std.f64.clamp((roughness - ROUGHNESS_FLOOR) / (1.0 - ROUGHNESS_FLOOR), 0.0, 1.0) * last.to_f64()
+    let i = std.num.min(x.to_u64(), last - 1)
+    let j = std.num.min(y.to_u64(), last - 1)
+    let fx = x - i.to_f64()
+    let fy = y - j.to_f64()
+    let at = (j * ENERGY_SIDE + i) * 2
+    let up = at + ENERGY_SIDE * 2
+    let mix = (1.0 - fx) * (1.0 - fy)
+    let a = ENERGY[at].to_f64() * mix + ENERGY[at + 2].to_f64() * fx * (1.0 - fy) + ENERGY[up].to_f64() * (1.0 - fx) * fy + ENERGY[up + 2].to_f64() * fx * fy
+    let b = ENERGY[at + 1].to_f64() * mix + ENERGY[at + 3].to_f64() * fx * (1.0 - fy) + ENERGY[up + 1].to_f64() * (1.0 - fx) * fy + ENERGY[up + 3].to_f64() * fx * fy
+    (a, b)
+}
+
+/// The same two numbers from the integral itself, with `side * side` steps.
+pub fn measure_energy(cosine: f64, roughness: f64, side: u64) -> (f64, f64) requires side > 0 {
+    let r = std.f64.max(roughness, ROUGHNESS_FLOOR)
+    let alpha = r * r
+    let a2 = alpha * alpha
+    let nv = std.f64.clamp(cosine, 0.0001, 1.0)
+    let view = v3((1.0 - nv * nv).sqrt(), 0.0, nv)
+    let root = (a2 + (1.0 - a2) * nv * nv).sqrt()
+    let a = 0.0
+    let b = 0.0
+    let whole = 0.0
+    for i in 0..side {
+        // On a smooth mirror all that is lost is lost in a thin ring at the end of this axis.
+        // Cubing the distance to that end puts most steps there.
+        let q = 1.0 - (i.to_f64() + 0.5) / side.to_f64()
+        let step = 3.0 * q * q
+        for j in 0..side {
+            whole += step
+            let h = facet_draw(view, alpha, 1.0 - q * q * q, (j.to_f64() + 0.5) / side.to_f64())
+            let vh = view.dot(h)
+            let nl = 2.0 * vh * h.z - nv
+            if nl <= 0.0 { continue }
+            let share = step * nl * (nv + root) / (nv * (a2 + (1.0 - a2) * nl * nl).sqrt() + nl * root)
+            let w = (1.0 - std.f64.clamp(vh, 0.0, 1.0)).pow(5.0)
+            a += share * (1.0 - w)
+            b += share * w
+        }
+    }
+    (a / whole, b / whole)
+}
+
+/// The source of `energy_table.blood`: the integral at every entry.
+pub fn energy_source() -> str {
+    let out = "/// What a GGX mirror returns, for `energy`. Written by `blood run reference.cli.main -- table`.\nnamespace reference\n\n/// Entries along each axis.\npub const ENERGY_SIDE: u64 = 32\n\n/// `A` and `B` for each cosine, then for each roughness.\npub const ENERGY: [f32; 2048] = [\n"
+    for j in 0..32 {
+        out.push("   ")
+        for i in 0..32 {
+            let x = i.to_f64() / 31.0
+            let (a, b) = measure_energy(x * x, ROUGHNESS_FLOOR + (1.0 - ROUGHNESS_FLOOR) * j.to_f64() / 31.0, 64)
+            out.push(" ${rounded(a)}, ${rounded(b)},")
+        }
+        out.push("\n")
+    }
+    out.push("]\n")
+    out
+}
+
+/// Six decimals, always with a point.
+priv fn rounded(v: f64) -> str {
+    let n = (v * 1000000.0).round().to_u64()
+    let digits = "${1000000 + n % 1000000}"
+    "${n / 1000000}.${digits[1..7]}"
+}
