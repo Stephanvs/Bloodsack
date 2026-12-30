@@ -574,7 +574,7 @@ It has costs.
 - **`system.blood` grew from 125 to 299 lines.** The implementer counted 111 lines of new derive code, all against `std.meta`.
 - **Frame time did not change measurably.** Three alternating benchmark runs gave 2.28, 2.17, and 2.21 ms before and 2.12, 2.32, and 2.18 ms after.
 
-The research also named later candidates. None is built, and each is an inference from code that exists. The world derive could call the engine's draw systems itself. A `sack.State<S>` field could give screens enter and exit steps. A `sack.Events<T>` field could carry buffered events. One built-in `sack.ChildOf` component could link parts to a parent.
+The research also named later candidates. Two are built since, and [a later section](#what-systems-hand-each-other) describes them: a `sack.State<S>` field gives screens enter and exit steps, and a `sack.Events<T>` field carries buffered events. Two are not built. The world derive could call the engine's draw systems itself. One built-in `sack.ChildOf` component could link parts to a parent.
 
 ### One derive per concept, and modules as parts
 
@@ -584,9 +584,9 @@ The owner wanted every concept in a game to carry one derive that says what it i
 |---|---|---|
 | Data that an entity carries | `@derive(sack.Component)` | The state dump and the marker `sack.Component` |
 | A kind of entity | `@derive(sack.Entity)` | The state dump and the marker `sack.Entity` |
-| A module's storage | `@derive(sack.Part)` | The marker `sack.Part` |
-| A resource | `@derive(sack.Dump)` | The state dump |
-| The world | `@derive(sack.World)` | What the engine does with every store, queue, and resource |
+| A module's storage | `@derive(sack.Part)` | The marker `sack.Part`, after it has checked every field |
+| A resource, an event or a game state | `@derive(sack.Dump)` | The state dump |
+| The world | `@derive(sack.World)` | What the engine does with every store, queue, event, state, and resource |
 | A system of a game or a module | `@derive(System)`, a trait of its own package | A twin that takes the world or the part, and the context |
 | A system that no world is named for | `@derive(sack.Unbound)` | A twin that takes the schedule and the system's own parameters |
 
@@ -605,7 +605,7 @@ pub struct Player {
 ```
 <!-- /include -->
 
-A module is a library package that owns its storage. It puts its stores, its queues, and its resources in one struct.
+A module is a library package that owns its storage. It puts its stores, its queues, its events, and its resources in one struct.
 
 <!-- include: examples/moving/moving.blood item="@derive(sack.Part)" -->
 ```blood
@@ -679,12 +679,16 @@ The hook calls a module's system with the module's part.
 fn fixed_update(mut w: Rocks, mut cx: sack.Ctx) {
     moving.System_for_drift(mut w.moving, mut cx)
     System_for_burn(mut w, mut cx)
-    harm.step(mut w.harm, mut w.ids, mut cx.run)
+    harm.System_for_apply(mut w.harm, mut cx)
 }
 ```
 <!-- /include -->
 
-`harm.step` shows what a part does not cover. The module's one system kills entities, so it needs the world's `sack.Entities`, which no part has. The system is unbound, and `step` hands it its arguments.
+The world alone has the `sack.Entities`. A module that kills asks through `cx.kills` instead, which [the next section](#what-systems-hand-each-other) describes.
+
+**A type is known by its full path.** Two modules may each have a component named `Health`. The state dump and the design table write the short name while it is unique in the world, and `harm.Health` and `shield.Health` when it is not. One function decides the names for both, so they agree. Systems get the same treatment. Two modules may each have a system named `step`, and the table then lists `harm.step` and `shield.step`.
+
+**A part checks itself.** The derive refuses a store of something that is not a component, a queue of something that is not a kind of entity, and an event or a state that cannot be dumped. The compiler refuses a resource that cannot be dumped, at the part. A module's author sees all of that without a game.
 
 The compiler refuses these mix-ups. Each one is a case under [`engine/refusals/`](../../engine/refusals/).
 
@@ -699,14 +703,27 @@ The compiler refuses these mix-ups. Each one is a case under [`engine/refusals/`
 | A part with a private field | "the world's derive reaches into a part, so `speed` must be `pub`" |
 | A part with a `sack.Entities` field | "the world has the entities, so a part has no `sack.Entities` field" |
 | A part that holds a part | "a part holds no other part, so put `Moving` in the world itself" |
+| A store in a part, of a type that is not a component | "a store holds a component, and `refusal.Speed` is not one: add `@derive(sack.Component)` to `Speed`" |
+| A queue in a part, of a type that is not a kind of entity | "a queue holds a kind of entity, and `refusal.Car` is not one: add `@derive(sack.Entity)` to `Car`" |
+| A resource in a part that cannot be dumped | "no impl of `sack.Dump` for `refusal.Tally`" |
+| Two stores of one type in a part | "a world has one store per component type, and `speed` already stores `refusal.Speed`" |
+| A part of resources with a name of its own | "a part that holds only resources must be named `Part`, because a world tells it from a resource by that name: rename `Sky`" |
+| A store of a number | "a store holds a component, and `u64` is not one: put it in a struct with `@derive(sack.Component)`" |
+| A component enum with a payload | "`sack.Component` derives only for enums without payloads" |
+| A kind with a component of the wrong module | "the world has no `sack.Store<refusal.right.Health>`" |
+| A system that asks for a component of the wrong module | "The nearest is `w.left.health`, a `sack.Store<refusal.left.Health>`" |
+| A parameter that two parts could mean | "the parameter's name must be the name of exactly one of them, or its path, such as `left_total` or `right_total`" |
+| A store or events inside a `Vec` | "no impl of `sack.Dump` for `sack.Store<refusal.Speed>`" |
 
 It has limits.
 
 - **A derive labels and checks. It cannot register.** `@derive(sack.Component)` does not give the world a store. A deriver reaches only the definitions that its own target names (`std/meta.blood`, lines 5 and 6), so it cannot add a field to another struct. The author of a module adds each new component to the part by hand.
 - **Each package declares `System` once.** A derive takes no type argument, so a package cannot say `@derive(sack.System<Rocks>)`. The trait is where it names its world or its part.
 - **Parts nest one level.** The world's derive and the lookup for wired systems both look one level into the world. The rule against a part in a part keeps the two in agreement.
-- **A part needs a store or a queue.** The world's derive tells a part by its fields. A part that holds only resources counts as a resource, and the compiler refuses it with "no impl of `sack.Dump`".
-- **Two components cannot share a short name, also when they come from two modules.** The world's derive refuses the second store with "a world has one store per component type". The state dump and the design table use the short name as the key.
+- **A part that holds only resources must be named `Part`.** The world's derive cannot see which derives a type carries. It tells a part by its stores, queues, events and states, and else by that name. A resource named `Part` is therefore taken for a part, and the compiler refuses it with "no impl of `sack.Part`".
+- **A world's own stores and an entity's fields get the compiler's words.** They still say "no impl of `sack.Component` for `refusal.Speed`", with a hint to write the impl by hand. The right fix is `@derive(sack.Component)`. A derive can ask whether a type implements a trait only for the trait it derives (`std.meta.has_impl`). The part's derive asks through `impl<T: Component> Part for Store<T>`. The same trick on the world would make every store pass as a world, so `sack.despawn(mut w.enemy, e)` would compile. On an entity it would need an impl for every type, which overlaps with the derived ones.
+- **A dump key changes when a clash arrives.** A game that adds a second `Health` finds the first one under `harm.Health` in its dumps from then on. A test that compares dump text has to follow.
+- **The table does not see into a whole part.** A system that takes `mut w: Part` is listed as writing `Part`, and not each component in it.
 
 | | With wired systems | With markers and parts |
 |---|---|---|
@@ -716,7 +733,106 @@ It has limits.
 | Lines of `marks.blood` | not there yet | 91 |
 | Lines of Swarm | 322 | 322 |
 
-The design tool prints the same 7,494 bytes for Swarm as before the change. Nobody measured the frame time again. The checks for the markers run in `World.layout`, which the design tool calls and a frame does not.
+The table above dates from when parts arrived. The design tool prints the same 7,494 bytes for Swarm as before the change. The checks for the markers run in `World.layout`, which the design tool calls and a frame does not.
+
+### What systems hand each other
+
+A game of many modules needs three things that a store does not give. A module must be able to kill. It must be able to say that something happened, without knowing who cares. And the game must be able to say what runs in the menu and what runs in play. All three follow one rule, which queued spawns already followed.
+
+> What a system queues takes effect when the running hook returns.
+
+**Kills.** `harm` used to be an unbound system behind a function `step` that took the world's `sack.Entities`, because no part has them. Now its system takes `mut kills: sack.Kills`.
+
+<!-- include: examples/harm/harm.blood item="fn apply" -->
+```blood
+pub fn apply(
+    mut health: sack.Store<Health>, mut damage: sack.Store<Damage>,
+    mut kills: sack.Kills, mut died: sack.Events<Died>,
+) {
+    sack.both(mut health, mut damage) { e, mut h, mut d =>
+        h.left = if d.amount >= h.left { 0 } else { h.left - d.amount }
+        d.amount = 0
+        if h.left == 0 {
+            kills.add(e)
+            died.send(Died { who: e })
+        }
+    }
+}
+```
+<!-- /include -->
+
+Three designs were compared.
+
+| Design | For | Against |
+|---|---|---|
+| A. One queue in the context, `cx.kills`, which the engine drains through `World.kill` | A module declares nothing. There is one queue, so a parameter of type `sack.Kills` always means one value. The world stays the one owner of the ids | An entity stays alive until the hook returns. A test that calls `World.flush` by hand does not drain it |
+| B. A queue in each part that kills, which the world's derive drains at the flush | It works without a context | Each module repeats the field. With two such modules every field has the same type, so a system of the game that kills has to spell a path |
+| C. The world's `sack.Entities` reachable from the context | A kill is seen at once | The ids need two owners, or they move out of the world around each hook. Then `w.ids.spawn()` in a hook finds nothing |
+
+Option A is built. It is the smallest, and it keeps one owner of the ids. A system that must know at once who is dead still takes `mut ids: sack.Entities`, as `shots_hit_enemies` in Swarm does. A system called from `draw` that adds to `cx.kills` stops the run, because a picture must not change the game.
+
+**Events.** A module declares what it announces as a field of its part, and nothing is registered. `harm` has `pub died: sack.Events<Died>`. A system that takes the events by `mut` sends, and one that takes them without `mut` listens. This rule of a game listens to `harm`.
+
+<!-- include: examples/rounds/rounds.blood item="fn count_broken" -->
+```blood
+fn count_broken(died: sack.Events<harm.Died>, mut score: Score, mut screen: sack.State<Screen>) {
+    score.broken += died.read().len()
+    if score.broken == ROCKS { screen.set(.Result) }
+}
+```
+<!-- /include -->
+
+An event can be read once the hook that sent it has returned. Every hook then sees it in exactly one run, its next one. A listener never misses an event and never sees it twice, however many fixed steps a frame has and whichever system the hook names first. When all four hooks have had their run, the event is gone. The design tool shows a table of events with who sends and who reads each one.
+
+**Game states.** `pub screen: sack.State<Screen> = sack.State.new(.Menu)` is a field like any other, and `Screen` is an enum. A system asks for a change with `screen.set(.Round)`. The hook stays the list of what runs, and three gates read the state.
+
+<!-- include: examples/rounds/rounds.blood item="fn fixed_update" -->
+```blood
+fn fixed_update(mut w: Rounds, mut cx: sack.Ctx) {
+    if cx.run.on_enter(w.screen, .Round) { System_for_drop_rocks(mut w, mut cx) }
+    if cx.run.while_in(w.screen, .Round) {
+        moving.System_for_drift(mut w.moving, mut cx)
+        System_for_burn(mut w, mut cx)
+        harm.System_for_apply(mut w.harm, mut cx)
+        System_for_count_broken(mut w, mut cx)
+    }
+}
+```
+<!-- /include -->
+
+`on_enter` is true in the first run of the hook in that state. `on_exit` is true in its first run after it. Each hook compares with its own last run, so `fixed_update` enters a state once also when a frame had no fixed step, or had five. The systems behind a gate stay in the design table, as with `cx.run.when`.
+
+| Mix-up | What the compiler says |
+|---|---|
+| An event in a part that cannot be dumped | "an event can be dumped, and `refusal.Died` cannot: add `@derive(sack.Dump)` to `Died`" |
+| A state in a part that cannot be copied or compared | "a state can be copied, compared and dumped, and `refusal.Screen` cannot: add `@derive(Copy, Eq, sack.Dump)` to `Screen`" |
+| A listener that sends, or a reader that changes the state | "cannot_mutate_immutable_borrow" |
+| Events in a struct that is not a part | "no impl of `sack.Part` for `refusal.Harm`" |
+
+It has limits.
+
+- **An event is heard one hook late.** `fixed_update` hears what `fixed_update` sent one step later, which is 1/60 s. In return the order of the systems does not matter.
+- **An event can outlive its entity.** `Died` arrives after the flush, so the dead entity's components are gone. An event carries what a listener needs to know.
+- **Events wait while the game is paused.** `fixed_update` does not run then, so what `update` sends in a long pause piles up until the game resumes.
+- **A closed gate misses events.** A listener behind `while_in` does not see what its hook was shown in a run where the gate was closed.
+- **A state that comes and goes between two runs of a hook is not entered there.** That can happen to `fixed_update` on a display faster than 60 Hz.
+- **The table does not say behind which gate a system runs.** The hook does.
+- **A kill in `draw` is found at run time.** The compiler cannot see which hook a system runs in.
+
+| | With markers and parts | With kills, events and states |
+|---|---|---|
+| Passing tests | 51 | 67 |
+| Must-fail cases | 32 | 50 |
+| Lines of `harm.blood` | 35 | 44 |
+| Lines of `world.blood` | 326 | 459 |
+| Lines of `system.blood` | 307 | 364 |
+| Lines of `marks.blood` | 91 | 151 |
+| Lines of `events.blood` and `state.blood` | not there yet | 157 |
+| One frame with 10,000 enemies | 2.40 ms | 2.64 ms |
+
+`harm` also gained its `Died` event in that count. The design tool prints the same 7,494 bytes for Swarm.
+
+**The frame costs 1 to 3 % more, and no added line explains it.** The frame times are medians of seven alternating benchmark runs on a machine that other work kept busy. The runs ranged from 2.05 to 3.57 ms before and from 2.42 to 4.22 ms after, so they settle little. CPU cycles are steadier. A program that runs 200 of these frames took a median of 4.45 million cycles a frame before and 4.54 million after, over 12 alternating runs of each. Three variants that each left out one added step (the kill queue, the call before each hook, and the check after `draw`) took 4.58 to 4.67 million. Leaving work out did not make the frame faster, so the difference is most likely how the compiler lays out the program (inferred).
 
 ## 3. How game code reaches the engine
 
@@ -1011,9 +1127,9 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 51 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 67 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
-| What the engine's shape forbids | `sh engine/refusals.sh` | All 32 cases are refused as expected |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 50 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |
@@ -1026,11 +1142,12 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | A derive with a type argument | `@derive(System<World>)` on a function | Refused: "`@derive` arguments must be trait paths" |
 | Wired systems change nothing a player or a tool sees | `blood run design.main -- 30 0` at commit `f84011e` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 | Markers and parts change nothing the design tool prints for Swarm | The same command at commit `fee1c12` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
-| A part that holds only resources | A probe with one resource in a `sack.Part` in a world | Refused: "no impl of `sack.Dump` for `refusal.Only`" |
-| Two components with one short name | A probe with `sack.Transform2` in the world and another `Transform2` in a part | Refused: "a world has one store per component type, and `Transform2` already has one" |
+| Kills, events and states change nothing the design tool prints for Swarm | The same command at commit `97584e7` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
+| A declared output that a derive leaves out | A probe with `outputs: ["default", "impl sack.Dump for {T}"]` on `sack.Part` | Refused: "missing declared @deriver output" |
+| A kill in `draw` | A probe with a hook that adds to `cx.kills` in `draw` | The run stops: "assertion_failed in sack:sack.advance" |
 
 One frame of Swarm with 10,000 enemies took 2.09 ms median in the `ecs` sketch and 1.64 ms in the `rebuilt-scene` sketch. Each number is one `blood bench -k ten_thousand` run, optimized, on one thread, with no GPU work.
 
-Run [`verify.sh`](verify.sh) to repeat every check that lives in this repository. Nine of the refusals above are fixtures under [`sketches/refusals/`](sketches/refusals/), and the script checks that the compiler still refuses each one. The two pool probes, the two probes on parts, and the hot-reload builds were run in scratch copies and are not in the repository.
+Run [`verify.sh`](verify.sh) to repeat every check that lives in this repository. Nine of the refusals above are fixtures under [`sketches/refusals/`](sketches/refusals/), and the script checks that the compiler still refuses each one. The two pool probes, the probes on declared outputs and on a kill in `draw`, and the hot-reload builds were run in scratch copies and are not in the repository.
 
 Sources read for the platform options are the [SDL3 platform list](https://wiki.libsdl.org/SDL3/README-platforms) and the [`SDL_gpu.h` header](https://github.com/libsdl-org/SDL/blob/main/include/SDL3/SDL_gpu.h). Blood facts come from the [Blood repository](https://github.com/anomalyco/blood) at commit `a272ce95` and from `blood guide` on the installed compiler. Bevy facts come from the [Bevy repository](https://github.com/bevyengine/bevy) at tag `v0.20.1`.

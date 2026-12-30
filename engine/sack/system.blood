@@ -17,7 +17,10 @@ pub fn Stage.name(s: Stage) -> str {
 
 /// One system, as its signature declares it.
 pub struct SystemInfo {
+    /// The function's name: `chase`, or `foes.chase` when another module's `chase` runs too.
     pub name: str
+    /// The function with its namespace: `foes.chase`.
+    pub path: str
     /// The function's doc comment.
     pub doc: str
     pub stage: Stage
@@ -27,6 +30,8 @@ pub struct SystemInfo {
     pub writes: Vec<str>
     /// The kinds of entity it can spawn: those whose `sack.Spawns` queue it takes by `mut`.
     pub spawns: Vec<str>
+    /// The types of event it can send: those whose `sack.Events` it takes by `mut`.
+    pub sends: Vec<str> = []
 }
 
 /// Runs the systems a hook names, in the order the hook names them. The design tool switches it
@@ -44,10 +49,12 @@ pub fn Schedule.listing(s: Schedule) -> bool { s.listing }
 /// gate stay in the design table.
 pub fn Schedule.when(s: Schedule, cond: bool) -> bool { s.listing || cond }
 
-/// Called by derived code: records one system. `reads`, `writes` and `spawns` are comma-separated type names.
+/// Called by derived code: records one system. `name` is the function with its namespace. `reads`,
+/// `writes` and `spawns` are comma-separated types with their namespaces.
 pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str) {
     s.systems.push(SystemInfo {
-        name: name.clone(),
+        name: short_name(name),
+        path: name.clone(),
         doc: doc.clone(),
         stage: s.stage,
         reads: split_names(reads),
@@ -56,7 +63,29 @@ pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: s
     })
 }
 
-priv fn split_names(list: str) -> Vec<str> { if list.is_empty() { [] } else { list.split(",") } }
+/// Called by derived code: adds to the system noted last the events it sends, comma-separated.
+pub fn Schedule.note_sends(mut s: Schedule, sends: str) {
+    if s.systems.len() > 0 { s.systems[s.systems.len() - 1].sends = split_names(sends) }
+}
+
+/// Splits at each comma that is not inside a type's angle brackets.
+priv fn split_names(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if list.is_empty() { return out }
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..list.len() {
+        let c = list.byte(i)
+        if c == '<' { depth += 1 }
+        if c == '>' { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(list[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(list[start..list.len()].clone())
+    out
+}
 
 /// A function with `@derive(sack.Unbound)` gains a twin, `Unbound_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
@@ -64,14 +93,14 @@ priv fn split_names(list: str) -> Vec<str> { if list.is_empty() { [] } else { li
 /// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
 ///
 /// This is for a system that no world is named for: the engine's own, or one in a library that takes
-/// something only the game's world has, such as `sack.Entities`. A game's systems and most of a
-/// module's use a trait of their own, and then a hook does not repeat their parameters: see
-/// `sack.derive_wired`.
+/// something only the game's world has, such as `sack.Entities`. To kill, a library needs only
+/// `mut kills: sack.Kills`. A game's systems and most of a module's use a trait of their own, and then
+/// a hook does not repeat their parameters: see `sack.derive_wired`.
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
-/// runs it, in which order, and what it reads, writes and spawns. A `sack.Spawns` queue taken by
-/// `mut` is a spawn, any other parameter taken by `mut` is a write, and the rest are reads, so the
-/// table states what the compiler enforces.
+/// runs it, in which order, and what it reads, writes, spawns and sends. A `sack.Spawns` queue taken
+/// by `mut` is a spawn, `sack.Events` taken by `mut` are sent, any other parameter taken by `mut` is a
+/// write, and the rest are reads, so the table states what the compiler enforces.
 @deriver(sack.derive_unbound, uses: [sack.Schedule])
 pub trait Unbound {
     fn system(probe: Option<Self>)
@@ -83,13 +112,12 @@ priv fn push_name(mut list: str, name: str) {
     list.push(name)
 }
 
-/// The type a parameter stands for in the table: `C` for a `sack.Store<C>`, `K` for a
-/// `sack.Spawns<K>`, else the type's own name.
+/// The type a parameter stands for in the table, with its namespace: `C` for a `sack.Store<C>`, and
+/// likewise for a queue, events and a state. Else the type itself.
 priv fn param_subject(s: std.meta.Schema, t: std.meta.Ty) -> str {
-    if store_item(s, t) is .Some(item) { return std.meta.def_info(s, item).name.clone() }
-    if spawns_item(s, t) is .Some(kind) { return std.meta.def_info(s, kind).name.clone() }
+    if is_holder(s, t) { return item_key(s, t) }
     match std.meta.ty_node(s, t) {
-        .Named { def, args: _ } => std.meta.def_info(s, def).name.clone()
+        .Named { def, args: _ } => type_key(s, t) ?? std.meta.def_info(s, def).path.clone()
         _ => ""
     }
 }
@@ -123,16 +151,20 @@ priv fn twin(
     let reads = ""
     let writes = ""
     let spawns = ""
+    let sends = ""
     for p in system.sig.params {
         let subject = param_subject(s, p.ty)
         if p.convention is .Read { push_name(mut reads, subject) }
-            else if spawns_item(s, p.ty).is_some() { push_name(mut spawns, subject) }
+            else if owner_path(s, p.ty) == "sack.Spawns" { push_name(mut spawns, subject) }
+            else if owner_path(s, p.ty) == "sack.Events" { push_name(mut sends, subject) }
             else { push_name(mut writes, subject) }
     }
-    let name = system.sig.name.clone()
+    let name = std.meta.def_info(s, s.target).path.clone()
     let doc = system.doc.clone()
+    let notes: Vec<std.meta.Expr> = [quote { sack.Schedule.note(mut $run, $name, $doc, $reads, $writes, $spawns) }]
+    if !sends.is_empty() { notes.push(quote { sack.Schedule.note_sends(mut $run, $sends) }) }
     let body = quote {
-        if sack.Schedule.listing($run) { sack.Schedule.note(mut $run, $name, $doc, $reads, $writes, $spawns) } else { $(s.target)(..$args) }
+        if sack.Schedule.listing($run) { ..$notes; } else { $(s.target)(..$args) }
     }
     std.meta.define(b, params, std.meta.push_ty(mut b, std.meta.TyNode.Unit), body)
 }
@@ -236,13 +268,36 @@ priv fn place_of(s: std.meta.Schema, world: std.meta.Ty, ctx: std.meta.Ty, p: st
         }
     }
     if found.is_empty() {
-        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world or its parts, of `sack.Ctx` or of `cx.scene` has the type `$key`" }
+        let near = near_miss(s, world, key)
+        fail std.meta.Refused { field: p.name.clone(), reason: "no field of the world or its parts, of `sack.Ctx` or of `cx.scene` has the type `$key`$near" }
     }
     if found.len() == 1 { return found[0].clone() }
     let named = found.filter { x => x.path.len() > 0 && x.path[x.path.len() - 1] == p.name }
     if named.len() == 1 { return named[0].clone() }
+    let spelled = found.filter { x => std.text.join(x.path, "_") == p.name }
+    if spelled.len() == 1 { return spelled[0].clone() }
     let all = std.text.join(found.map { x => x.text() }, ", ")
-    fail std.meta.Refused { field: p.name.clone(), reason: "`$key` is the type of several fields ($all): the parameter's name must be the name of exactly one of them" }
+    let fix = if named.len() > 1 { path_names(named) } else { "" }
+    fail std.meta.Refused { field: p.name.clone(), reason: "`$key` is the type of several fields ($all): the parameter's name must be the name of exactly one of them$fix" }
+}
+
+/// What to call a parameter when two parts have a field of the same type and name. Empty when their
+/// paths do not tell them apart either.
+priv fn path_names(places: Vec<Place>) -> str {
+    let names = places.map { x => std.text.join(x.path, "_") }
+    for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { return "" } } }
+    ", or its path, such as `${std.text.join(names, "` or `")}`"
+}
+
+/// Names a field whose type differs from `key` in its namespace only, which is how a mix-up of two
+/// modules' types looks. Empty when there is none.
+priv fn near_miss(s: std.meta.Schema, world: std.meta.Ty, key: str) -> str {
+    let wanted = bare_type(key)
+    for f in slots_of(s, fields_of(s, world)) {
+        let .Some(have) = type_key(s, f.ty) else { continue }
+        if bare_type(have) == wanted { return ". The nearest is `w.${f.path}`, a `$have`" }
+    }
+    ""
 }
 
 /// The world's type and the context's, as the game's trait names them.
@@ -266,7 +321,9 @@ priv fn wired_types(s: std.meta.Schema) -> (std.meta.Ty, std.meta.Ty) fails { st
 ///
 /// Each parameter is the field of the world, of a part in it or of `sack.Ctx` that has its type. When
 /// none has it, it is the field of `cx.scene` that does, such as `sack.Ui`. When several fields have
-/// the type, the parameter's name says which. A parameter of the world's own type is the whole world.
+/// the type, the parameter's name says which. When two parts use one name for them, the parameter
+/// spells the path: `harm_total` is `w.harm.total`. A parameter of the world's own type is the whole
+/// world.
 ///
 /// The twin takes the world by `mut` only when the system changes something in it. A system that only
 /// reads the world is called with a plain `w`, also from `draw`.

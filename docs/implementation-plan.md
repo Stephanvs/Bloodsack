@@ -17,7 +17,7 @@ Everything below runs headless today. Nothing opens a window yet.
 
 | # | Feature area | Exists today | Missing |
 |---|---|---|---|
-| 1 | Game structure | Entities, components in stores, systems as plain functions, entity types with spawn queues, one world struct per game | Modules, events, game states, parent and child links |
+| 1 | Game structure | Entities, components in stores, systems as plain functions, entity types with spawn queues, one world struct per game, modules, events, game states | Parent and child links |
 | 2 | Frame loop | `advance`, one function with no outside access. Fixed steps, then update, then draw | A real clock behind it |
 | 3 | Platform host | The `sack.Host` service with a stub that fails | A window, a display loop, any real backend |
 | 4 | Input | Keyboard, pointer and gamepad as polled state, scriptable in tests | Events from a real device, action mapping, rumble |
@@ -36,7 +36,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 17 | Performance | One benchmark. A frame of Swarm with 10,000 enemies takes about 2.1 ms on one thread (measured) | Faster joins, systems on several threads |
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |
 | 19 | Platforms and packaging | Windows as the development machine | Linux, macOS, the web, a shippable folder |
-| 20 | Docs and examples | The design document, the generated API listing, two example games | A guide for people and agents, more examples, the website |
+| 20 | Docs and examples | The design document, the generated API listing, four example games | A guide for people and agents, more examples, the website |
 | 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs | Drawing it, foot locking, GPU skinning |
 | 22 | Particles and effects | `engine/fx`, on the CPU. Effects as data, a simulator, ribbons, fog puffs, 15 finished effects | Drawing them, GPU simulation |
 | 23 | Virtual geometry | `engine/clusters`, on the CPU. The hierarchy builder, the selection, culling and the GPU layout | GPU culling and selection, a visibility buffer, streaming |
@@ -133,7 +133,7 @@ Two risks sit outside any experiment. Blood promises no stable language before 1
 **Builds.**
 
 - The game itself, under `examples/`. It has a menu, play and pause, several enemy types, pickups and levels.
-- Only the engine features this game turns out to need. Candidates are events, game states with enter and exit steps, and parent and child links.
+- Only the engine features this game turns out to need. Events and game states with enter and exit steps exist already. Parent and child links are a candidate.
 - Fixes for the known defects in the table below.
 - A decision on running systems on several threads, with a measurement behind it.
 
@@ -196,8 +196,8 @@ Each area lists its steps in order, with the milestone that holds the step.
 ### 1. Game structure
 
 - **M0.** One derive per concept, modules as parts, `sack.Id`.
-- **M3.** Two components with the same short name in different packages. Today the world refuses them.
-- **M3.** Events, game states and parent links, each only if the larger game needs it.
+- **Done.** Two components with the same short name in different packages. Events. Game states. A kill queue that any module reaches.
+- **M3.** Parent links, only if the larger game needs them.
 - **M3.** The engine's own 2D and 3D components grouped into parts, if that reads better in the larger game.
 
 ### 2. Frame loop
@@ -279,7 +279,7 @@ Each area lists its steps in order, with the milestone that holds the step.
 
 ### 16. Tools
 
-- **M3.** The design tool shows full paths, so two modules can each own a type named `Velocity`.
+- **Done.** The design tool shows full paths where short names clash, so two modules can each own a type named `Velocity`.
 - **M6.** Asset tools.
 - **Later.** The command-line tool.
 
@@ -363,8 +363,8 @@ The owner asked for it on 2026-12-30.
 | Defect | Seen how | Fixed in |
 |---|---|---|
 | A struct of stores inside a world leaked the components of killed entities | A test that asserted the leak passed | M0 |
-| Two components with the same short name are refused | The compiler refused the world | M3 |
-| The design table shows type names without their package | Read from its output | M3 |
+| Two components with the same short name are refused | The compiler refused the world | Done |
+| The design table shows type names without their package | Read from its output | Done, where two names clash |
 | A join over two stores looks up each entity twice | Benchmark | M3 |
 | No system can run on a second thread | The compiler refused each attempt | M3 |
 | The 3D picture has no materials | Read from the code | M2 |

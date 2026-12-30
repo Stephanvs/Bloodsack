@@ -5,7 +5,7 @@ Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org).
 
 ## Status
 
-The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, three example games, two example modules, and a tool that prints a game's design. No platform backend exists yet, so nothing opens a window.
+The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, four example games, two example modules, and a tool that prints a game's design. No platform backend exists yet, so nothing opens a window.
 
 The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
 
@@ -28,6 +28,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/moving/` | A module for things that move. A module is a library package that owns its component storage |
 | `examples/harm/` | A second module, for health and damage |
 | `examples/rocks/` | A small game composed of those two modules, with its tests |
+| `examples/rounds/` | The same modules in a game with a menu, rounds and a result. It shows game states and events |
 | `examples/anim_check/` | A headless character and a sprite that exercise `engine/anim`. Its `main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
 | `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check |

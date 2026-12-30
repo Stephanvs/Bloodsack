@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 65 types and 142 functions. Platform backends are stubs.
+namespace `sack`. The package has 68 types and 163 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
@@ -13,6 +13,8 @@ namespace `sack`. The package has 65 types and 142 functions. Platform backends 
 | `entity` | Entities |
 | `store` | Component storage and joins |
 | `spawns` | Kinds of entity and their queues |
+| `events` | Events between systems and modules |
+| `state` | Game states and the gates that run systems by state |
 | `system` | Systems |
 | `components` | Components and systems the engine brings |
 | `collide` | Shapes and collision queries |
@@ -45,16 +47,28 @@ pub trait Entity {
     fn component_count(e: Self) -> u64
 }
 
-/// A module's storage: `@derive(sack.Part)` on a struct of `sack.Store` fields, `sack.Spawns` fields
-/// and resources. A library declares one for what it stores, and a game puts it in its world:
+/// A module's storage: `@derive(sack.Part)` on a struct of `sack.Store`, `sack.Spawns`, `sack.Events`
+/// and `sack.State` fields and resources. A library declares one for what it stores, and a game puts
+/// it in its world:
 ///
 /// `pub moving: moving.Part = moving.Part {}`
 ///
 /// The world's derive and the game's systems reach what is inside as if the world held it. The
 /// fields are public for that reason. The world alone has the `sack.Entities`, and a part holds no
 /// other part.
+///
+/// The derive checks the part where it is written, so a module's author sees a mistake without a
+/// game: a store holds a component, a queue holds a kind of entity, and an event, a state and a
+/// resource derive `sack.Dump`.
+///
+/// A world tells a part from a resource by its stores, queues, events and states. A part that has none
+/// of them must be named `Part`, and the derive refuses another name.
 @deriver(sack.derive_part)
-pub trait Part {}
+pub trait Part {
+    /// Nothing calls it. Its derived body names every resource, so the compiler refuses a part with a
+    /// resource that has no `sack.Dump`.
+    fn check(p: Self) {}
+}
 
 /// Called by derived code, so the compiler refuses a kind with a field that is not a component.
 pub fn one_component<T: Component>(_x: T) -> u64
@@ -65,7 +79,11 @@ pub fn Store.holds_components<T: Component>(_s: Store<T>)
 /// Called by derived code, so the compiler refuses a queue of something that is not a kind of entity.
 pub fn Spawns.holds_entities<K: Entity>(_q: Spawns<K>)
 
-/// Called by derived code, so the compiler refuses a struct of stores that is not a part.
+/// Called by derived code, so the compiler refuses a part with a resource that has no `sack.Dump`.
+pub fn holds_resource<T: Dump>(_x: T)
+
+/// Called by derived code, so the compiler refuses a struct that holds stores, queues, events or
+/// states and is not a part.
 pub fn holds_stores<P: Part>(_p: P)
 pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
 pub fn derive_entity(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
@@ -79,11 +97,13 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 ///
 /// A game never implements this by hand. It writes `@derive(sack.World)` on a struct that has
 /// one `sack.Entities` field, one `sack.Store<C>` field per component type, one `sack.Spawns<K>`
-/// field per kind of entity that systems spawn, one `sack.Part` per module it uses, and any other
+/// field per kind of entity that systems spawn, one `sack.Events<T>` field per type of event, a
+/// `sack.State<S>` field if it has game states, one `sack.Part` per module it uses, and any other
 /// field as a resource, which is a single value every system can be handed.
 ///
-/// `C` derives `sack.Component`, `K` derives `sack.Entity`, and a resource derives `sack.Dump`. What
-/// a part holds counts as the world's own, so a world has one store per component type in all.
+/// `C` derives `sack.Component`, `K` derives `sack.Entity`, and `T`, `S` and a resource derive
+/// `sack.Dump`. What a part holds counts as the world's own, so a world has one store per component
+/// type in all. Two modules may each have a component named `Health`: the namespace tells them apart.
 @deriver(sack.derive_world, uses: [sack.Id])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
@@ -91,6 +111,9 @@ pub trait World {
     /// Creates the entities that wait in every `sack.Spawns` queue. Then drops the components of
     /// every killed entity from every store. The engine calls it after each hook.
     fn flush(mut w: Self)
+    /// The engine calls it before each hook. It sets out the events the hook has not seen, and begins
+    /// the states that systems asked for.
+    fn begin(mut w: Self, stage: Stage) {}
     /// Every living entity.
     fn live(w: Self) -> Vec<Id>
     /// The names of the components `e` has, in the order the world declares them.
@@ -99,14 +122,17 @@ pub trait World {
     fn dump_entity(w: Self, e: Id, mut out: str)
     /// Writes the resources as JSON members.
     fn dump_resources(w: Self, mut out: str)
-    /// Lists the component types, the kinds and the resources, with their docs and fields.
+    /// Lists the component types, the kinds, the events and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
 }
 
-/// One component type or one resource, as the world declares it.
+/// One component type, one type of event or one resource, as the world declares it.
 pub struct ComponentInfo {
-    /// The type's name: `Enemy`.
+    /// The name the dump and the design table use: `Enemy`, or `foes.Enemy` when the world has
+    /// another component named `Enemy`.
     pub name: str
+    /// The type with its namespace, which is what tells two types apart: `foes.Enemy`.
+    pub path: str
     /// The world's field that holds it, `enemy`, or its path when a part does, `harm.health`.
     pub field: str
     /// The type's doc comment.
@@ -117,8 +143,10 @@ pub struct ComponentInfo {
 
 /// One kind of entity, as the world declares it.
 pub struct KindInfo {
-    /// The type's name: `EnemyKind`.
+    /// The type's name: `EnemyKind`, or with its namespace when the world has another such name.
     pub name: str
+    /// The type with its namespace: `swarm.EnemyKind`.
+    pub path: str
     /// The world's queue for it, `new_enemies`, or its path when a part has it.
     pub field: str
     /// The type's doc comment.
@@ -134,19 +162,26 @@ pub struct Layout {
     pub world: str = ""
     pub components: Vec<ComponentInfo> = []
     pub kinds: Vec<KindInfo> = []
+    pub events: Vec<ComponentInfo> = []
     pub resources: Vec<ComponentInfo> = []
+    // private state
 }
 
-/// Called by derived code.
+/// Called by derived code. `name` is the type with its namespace.
 pub fn Layout.component(mut l: Layout, name: str, field: str, doc: str, fields: str)
 
-/// Called by derived code. `components` and `given` are comma-separated type names.
+/// Called by derived code. `name` is the type with its namespace. So are the comma-separated types
+/// in `components` and `given`.
 pub fn Layout.kind(mut l: Layout, name: str, field: str, doc: str, components: str, given: str)
 
-/// Called by derived code. The doc on the world's field wins over the doc on the type.
+/// Called by derived code. `name` is the event's type with its namespace.
+pub fn Layout.event(mut l: Layout, name: str, field: str, doc: str, fields: str)
+
+/// Called by derived code. `name` is the type with its namespace. The doc on the world's field wins
+/// over the doc on the type.
 pub fn Layout.resource(mut l: Layout, name: str, field: str, doc: str, type_doc: str, fields: str)
 
-/// Called by derived code.
+/// Called by derived code. `world` is the type with its namespace.
 pub fn Layout.named(mut l: Layout, world: str)
 
 /// Removes an entity and all its components now. It flushes the world, so queued entities arrive
@@ -199,6 +234,24 @@ pub fn Entities.len(es: Entities) -> u64
 /// Kills `e`. `alive` says no at once, and collision queries skip it. Its components stay until
 /// the running hook returns, because a system may be in the middle of a join over them.
 pub fn Entities.kill(mut es: Entities, e: Id)
+
+/// Entities that systems have asked to kill. There is one, `cx.kills`, so a system of any module is
+/// handed it by its type:
+///
+/// `fn apply(health: sack.Store<Health>, mut kills: sack.Kills)`, and in it `kills.add(e)`
+///
+/// They die when the running hook returns. Until then `Entities.alive` still says yes, so a later
+/// system of the same hook can meet them. A system that must know at once who is dead takes the
+/// world's `mut ids: sack.Entities` and calls `Entities.kill`.
+pub struct Kills {
+    // private state
+}
+
+/// Asks to kill `e`. Asking twice, or for an entity that is already dead, does nothing more.
+pub fn Kills.add(mut k: Kills, e: Id)
+
+/// How many requests are waiting.
+pub fn Kills.len(k: Kills) -> u64
 
 /// Every living entity, oldest slot first.
 pub fn Entities.all(es: Entities) -> Vec<Id>
@@ -324,6 +377,109 @@ pub fn Spawns.land<K: Storable>(mut q: Spawns<K>, mut ids: Entities) -> Vec<(Id,
 pub fn Spawns.about<K: Dump>(_q: Spawns<K>) -> str
 ```
 
+## `events.blood`: Events between systems and modules
+
+```blood
+/// Messages of one type. A module or a game declares them as a field of its part or its world, and
+/// nothing has to be registered:
+///
+/// `pub died: sack.Events<Died> = sack.Events.new()`
+///
+/// A system that sends takes them by `mut` and calls `died.send(Died { who: e })`. A system that
+/// listens takes them without `mut` and loops: `for d in died.read() { .. }`. The design table shows
+/// both. `T` derives `sack.Dump`, as a resource does.
+///
+/// **How long an event lives.** It can be read once the hook that sent it has returned. Every hook
+/// then sees it in exactly one run, its next one. So a listener never misses an event and never sees
+/// it twice, however many fixed steps a frame has and whichever system the hook names first. When all
+/// four hooks have had their run, it is gone.
+///
+/// `fixed_update` does not run while the game is paused, so events wait for it until it resumes. A
+/// listener behind a closed gate, such as `while_in`, misses what that run of the hook would show it.
+///
+/// An event about an entity can outlive the entity, so it carries what a listener needs to know.
+pub struct Events<T> {
+    // private state
+}
+
+pub fn Events.new<T>() -> Events<T>
+
+/// Sends one event. Listeners see it once the running hook has returned.
+pub fn Events.send<T>(mut q: Events<T>, move event: T)
+
+/// The events that this run of the hook sees, oldest first.
+///
+/// Between two frames, as in a test after `Sim.step`, it is what `draw` last saw: everything sent
+/// since the picture before.
+pub fn Events.read<T>(q: Events<T>) -> [T]
+
+/// Called by derived code before the hook `stage` runs: sets out what the hook has not seen yet, and
+/// drops what every hook has.
+pub fn Events.begin<T>(mut q: Events<T>, stage: Stage)
+
+/// Called by derived code: writes the events that some hook has yet to see, as a list.
+///
+/// `Events` has no `sack.Dump` of its own. If it had one, a world would accept it inside a `Vec`,
+/// where no hook would ever set the events out.
+pub fn Events.dump_waiting<T: Dump>(q: Events<T>, key: str, mut out: str)
+
+/// Called by derived code: the event type's doc comment.
+pub fn Events.about<T: Dump>(_q: Events<T>) -> str
+```
+
+## `state.blood`: Game states and the gates that run systems by state
+
+```blood
+/// Which of a few situations the game is in. `S` is an enum with `@derive(Copy, Eq, sack.Dump)`, and
+/// the world or a part holds the state as a field:
+///
+/// `pub screen: sack.State<Screen> = sack.State.new(.Menu)`
+///
+/// A system changes it with `screen.set(.Playing)`. The change takes effect when the running hook
+/// returns, so all systems of one run of a hook agree on the state.
+///
+/// A hook stays the list of what runs. It puts systems behind a state with three gates, and the
+/// systems behind them stay in the design table:
+///
+/// - `if cx.run.on_enter(w.screen, .Playing) { .. }`
+/// - `if cx.run.while_in(w.screen, .Playing) { .. }`
+/// - `if cx.run.on_exit(w.screen, .Playing) { .. }`
+pub struct State<S> {
+    // private state
+}
+
+/// A state that begins as `first`. Every hook enters `first` in its first run.
+pub fn State.new<S: std.Copy>(first: S) -> State<S>
+
+/// The state the game is in.
+pub fn State.now<S: std.Copy>(s: State<S>) -> S
+
+/// Asks for the state `to`. It begins when the running hook returns. When systems of one hook ask for
+/// different states, the last one wins. Asking for the state the game is already in changes nothing.
+pub fn State.set<S: std.Copy>(mut s: State<S>, to: S)
+
+/// Called by derived code before the hook `stage` runs: begins the state that was asked for.
+pub fn State.begin<S: std.Copy>(mut s: State<S>, stage: Stage)
+
+/// Called by derived code: writes the state the game is in. `State` has no `sack.Dump` of its own, for
+/// the reason that `Events.dump_waiting` gives.
+pub fn State.dump_now<S: Dump>(s: State<S>, key: str, mut out: str)
+
+/// True in the first run of the hook that is in the state `x`. Always true while the design tool is
+/// listing, as `when` is.
+///
+/// Each hook compares with its own last run, so each hook that asks enters once. A state that begins
+/// and ends between two runs of a hook is one that the hook never enters.
+pub fn Schedule.on_enter<S: std.Copy + Eq>(s: Schedule, state: State<S>, x: S) -> bool
+
+/// True in every run of the hook that is in the state `x`. Always true while the design tool is listing.
+pub fn Schedule.while_in<S: std.Copy + Eq>(s: Schedule, state: State<S>, x: S) -> bool
+
+/// True in the first run of the hook after the state `x` has ended. Always true while the design tool
+/// is listing.
+pub fn Schedule.on_exit<S: std.Copy + Eq>(s: Schedule, state: State<S>, x: S) -> bool
+```
+
 ## `system.blood`: Systems
 
 ```blood
@@ -336,7 +492,10 @@ pub fn Stage.name(s: Stage) -> str
 
 /// One system, as its signature declares it.
 pub struct SystemInfo {
+    /// The function's name: `chase`, or `foes.chase` when another module's `chase` runs too.
     pub name: str
+    /// The function with its namespace: `foes.chase`.
+    pub path: str
     /// The function's doc comment.
     pub doc: str
     pub stage: Stage
@@ -346,6 +505,8 @@ pub struct SystemInfo {
     pub writes: Vec<str>
     /// The kinds of entity it can spawn: those whose `sack.Spawns` queue it takes by `mut`.
     pub spawns: Vec<str>
+    /// The types of event it can send: those whose `sack.Events` it takes by `mut`.
+    pub sends: Vec<str> = []
 }
 
 /// Runs the systems a hook names, in the order the hook names them. The design tool switches it
@@ -361,8 +522,12 @@ pub fn Schedule.listing(s: Schedule) -> bool
 /// gate stay in the design table.
 pub fn Schedule.when(s: Schedule, cond: bool) -> bool
 
-/// Called by derived code: records one system. `reads`, `writes` and `spawns` are comma-separated type names.
+/// Called by derived code: records one system. `name` is the function with its namespace. `reads`,
+/// `writes` and `spawns` are comma-separated types with their namespaces.
 pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: str, spawns: str)
+
+/// Called by derived code: adds to the system noted last the events it sends, comma-separated.
+pub fn Schedule.note_sends(mut s: Schedule, sends: str)
 
 /// A function with `@derive(sack.Unbound)` gains a twin, `Unbound_for_<name>`, that takes a
 /// `mut sack.Schedule` and then the function's own parameters. A hook calls the twin:
@@ -370,14 +535,14 @@ pub fn Schedule.note(mut s: Schedule, name: str, doc: str, reads: str, writes: s
 /// `sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)`
 ///
 /// This is for a system that no world is named for: the engine's own, or one in a library that takes
-/// something only the game's world has, such as `sack.Entities`. A game's systems and most of a
-/// module's use a trait of their own, and then a hook does not repeat their parameters: see
-/// `sack.derive_wired`.
+/// something only the game's world has, such as `sack.Entities`. To kill, a library needs only
+/// `mut kills: sack.Kills`. A game's systems and most of a module's use a trait of their own, and then
+/// a hook does not repeat their parameters: see `sack.derive_wired`.
 ///
 /// The twin runs the system. It is also how the design table learns the system exists, which hook
-/// runs it, in which order, and what it reads, writes and spawns. A `sack.Spawns` queue taken by
-/// `mut` is a spawn, any other parameter taken by `mut` is a write, and the rest are reads, so the
-/// table states what the compiler enforces.
+/// runs it, in which order, and what it reads, writes, spawns and sends. A `sack.Spawns` queue taken
+/// by `mut` is a spawn, `sack.Events` taken by `mut` are sent, any other parameter taken by `mut` is a
+/// write, and the rest are reads, so the table states what the compiler enforces.
 @deriver(sack.derive_unbound, uses: [sack.Schedule])
 pub trait Unbound {
     fn system(probe: Option<Self>)
@@ -395,7 +560,9 @@ pub fn derive_unbound(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
 ///
 /// Each parameter is the field of the world, of a part in it or of `sack.Ctx` that has its type. When
 /// none has it, it is the field of `cx.scene` that does, such as `sack.Ui`. When several fields have
-/// the type, the parameter's name says which. A parameter of the world's own type is the whole world.
+/// the type, the parameter's name says which. When two parts use one name for them, the parameter
+/// spells the path: `harm_total` is `w.harm.total`. A parameter of the world's own type is the whole
+/// world.
 ///
 /// The twin takes the world by `mut` only when the system changes something in it. A system that only
 /// reads the world is called with a plain `w`, also from `draw`.
@@ -548,7 +715,8 @@ pub trait Game {
     /// Once a frame, after the engine has moved the camera.
     fn late_update(mut w: Self, mut cx: Ctx) {}
 
-    /// Fills `cx.scene`. It gets the world read-only, so drawing cannot change the game.
+    /// Fills `cx.scene`. It gets the world read-only, so drawing cannot change the game. A system here
+    /// that adds to `cx.kills` stops the run.
     fn draw(w: Self, mut cx: Ctx) {}
 }
 
@@ -561,6 +729,9 @@ pub struct Ctx {
     pub window: Window = Window {}
     pub camera: Camera2 = Camera2 {}
     pub rng: Rng = Rng {}
+    /// What dies when the running hook returns. A module kills through it, because the world alone
+    /// has the `sack.Entities`.
+    pub kills: Kills = Kills {}
     /// The picture of this frame. Systems in `draw` fill it.
     pub scene: Scene = Scene {}
     /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
@@ -588,9 +759,11 @@ pub struct FrameOut {
     pub snapshot: Option<str>
 }
 
-/// Runs one frame: input, fixed steps, update, the camera, late update, draw. After each hook the
-/// world is flushed: queued entities arrive and the components of killed ones are dropped. Whatever
-/// a test queued between two frames arrives before the first hook.
+/// Runs one frame: input, fixed steps, update, the camera, late update, draw.
+///
+/// What a system queues takes effect when the running hook returns. Entities it spawned arrive, the
+/// ones it killed lose their components, its events can be read, and the state it asked for begins.
+/// Whatever a test queued between two frames takes effect before the first hook.
 pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut
 
 /// The live state dump: every entity with its component values, the resources, and the engine
@@ -601,19 +774,21 @@ pub fn dump<G: World>(world: G, cx: Ctx) -> str
 ## `design.blood`: The design tool
 
 ```blood
-/// A game's design: its components, its kinds, its resources, and its systems in the order they run.
+/// A game's design: its components, its kinds, its events, its resources, and its systems in the order
+/// they run.
 pub struct Design {
     /// The world type's name. A system that lists it reads or writes every component.
     pub world: str
     pub components: Vec<ComponentInfo>
     pub kinds: Vec<KindInfo>
+    pub events: Vec<ComponentInfo>
     pub resources: Vec<ComponentInfo>
     pub systems: Vec<SystemInfo>
 }
 
 /// Reads the design from the code: `sack.design<Swarm>()`.
 ///
-/// The components, kinds and resources come from the world's derive. The systems come from calling each
+/// The components, kinds, events and resources come from the world's derive. The systems come from calling each
 /// hook once on a fresh world with the schedule set to listing, so every call to a system's
 /// twin records the system and runs nothing. Nothing in the result is written by hand, so it cannot
 /// drift from the code. A system a hook does not reach on a fresh world is not listed, so a hook
@@ -629,6 +804,9 @@ pub fn Design.writes(d: Design, system: str) -> Vec<str>
 /// The kinds of entity the named system can spawn. Empty when no hook calls it.
 pub fn Design.spawns(d: Design, system: str) -> Vec<str>
 
+/// The types of event the named system can send. Empty when no hook calls it.
+pub fn Design.sends(d: Design, system: str) -> Vec<str>
+
 /// The systems one hook runs, in order.
 pub fn Design.order(d: Design, stage: Stage) -> Vec<str>
 
@@ -641,8 +819,12 @@ pub fn Design.readers(d: Design, component: str) -> Vec<str>
 /// The systems that can spawn this kind, in the order they run.
 pub fn Design.spawners(d: Design, kind: str) -> Vec<str>
 
+/// The systems that can send this event, in the order they run. `Design.readers` says who listens.
+pub fn Design.senders(d: Design, event: str) -> Vec<str>
+
 /// The design table as Markdown: every component, every kind with what it starts with, every
-/// resource, and every system with what it reads, writes and spawns, in the order the systems run.
+/// resource, and every system with what it reads, writes and spawns, in the order the systems run. A
+/// game with events also has a table of them, and a column with what each system sends.
 pub fn Design.table(d: Design) -> str
 
 /// One entity: its components and the systems that touch them.

@@ -28,6 +28,8 @@ MODULES = {
         ("entity", "Entities"),
         ("store", "Component storage and joins"),
         ("spawns", "Kinds of entity and their queues"),
+        ("events", "Events between systems and modules"),
+        ("state", "Game states and the gates that run systems by state"),
         ("system", "Systems"),
         ("components", "Components and systems the engine brings"),
         ("collide", "Shapes and collision queries"),
