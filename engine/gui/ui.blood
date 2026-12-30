@@ -45,6 +45,12 @@ pub struct Ui {
     priv typed_here: bool
     /// Whether the UI has asked the window for typed text.
     priv typing: bool
+    /// What the player changed on the page `v.controls` in this frame.
+    priv rebinds: Vec<Rebind>
+    /// The saved buttons have been read.
+    priv keys_read: bool
+    /// `show` said which step the game is at. Without it every frame counts as one.
+    priv ticked: bool
 }
 
 /// A UI with the built-in fonts, the theme `night` and no languages.
@@ -53,7 +59,7 @@ pub fn Ui.new() -> Ui {
     w.fonts = Fonts.new()
     let core = new_core(move w)
     Ui {
-        wrong: [], typed_here: false, typing: false
+        wrong: [], typed_here: false, typing: false, rebinds: [], keys_read: false, ticked: false
         theme: Theme.night(), options: Options {}, texts: Texts {}, picture: Picture {}, clipboard: "", density: 1.0, safe: Edges {}
         core, waiting: [], has_text: false, shown_at: 0, measured: (Theme { size: 0.0, ..Theme.night() }, 0)
     }
@@ -61,7 +67,8 @@ pub fn Ui.new() -> Ui {
 
 /// Shows the screen that `body` builds, for this frame of a game. Call it once in the hook `update`:
 /// `w.ui.show(mut cx) { mut v => menu(d, mut v) }`. Returns what the player asked for, in the order it
-/// happened. While a text field is open, `cx.window.typing` is on.
+/// happened. While a text field is open, `cx.window.typing` is on. The first call gives the player the buttons
+/// back that they chose on the page `v.controls` in an earlier run.
 pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, body: (mut View<Msg>) -> ()) -> Vec<Msg> {
     let from = u.waiting.len()
     u.read_input(cx.input)
@@ -75,7 +82,11 @@ pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, body:
     let dt = if cx.time.dt > 0.0 { cx.time.dt } else { 1.0 / 60.0 }
     let again = u.shown_at == cx.time.frame && cx.time.frame > 0
     u.shown_at = cx.time.frame
+    read_keys(mut u, mut cx)
+    u.core.tick = cx.time.tick
+    u.ticked = true
     let sent = u.frame(screen, events, dt, body)
+    apply_keys(mut u, mut cx)
     let typing = if u.core.state.edit is .Some(e) { !e.by_pad } else { false }
     if typing != u.typing {
         u.typing = typing
@@ -100,12 +111,20 @@ pub fn Ui.frame<Msg: std.Storable + std.Clone>(mut u: Ui, screen: Screen, events
         if f.act < 0 || f.act.to_u64() >= acts.len() { continue }
         let act = acts[f.act.to_u64()]
         match move f.what {
-            .Press => if act is .Send(msg) { out.push(msg.clone()) }
+            .Press => match act {
+                .Send(msg) => out.push(msg.clone())
+                .Usual(list) => u.rebinds.push(.Usual(list.clone()))
+                _ => {}
+            }
             .Flag(x) => if act is .Flag(make) { out.push(make(x)) }
             .Number(x) => if act is .Number(make) { out.push(make(x)) }
             .Index(x) => if act is .Index(make) { out.push(make(x)) }
             .Text(x) => if act is .Text(make) { out.push(make(move x)) }
-            .Button(x) => if act is .Button(make) { out.push(make(x)) }
+            .Button(x) => match act {
+                .Button(make) => out.push(make(x))
+                .Rebind(a) => u.rebinds.push(.One(a.clone(), x))
+                _ => {}
+            }
             .Move(x) => if act is .Move(make) { out.push(make(move x)) }
         }
     }
@@ -121,6 +140,7 @@ priv fn Ui.begin(mut u: Ui, screen: Screen, dt: f32) -> Core {
     }
     let scale = if u.options.scale.is_finite() { std.num.clamp(u.options.scale, 0.5, 3.0) } else { 1.0 }
     c.unit = c.screen.unit() * scale
+    if u.ticked { u.ticked = false } else { c.tick += 1 }
     c.dt = if dt.is_finite() { std.num.clamp(dt, 0.0, 0.25) } else { 0.0 }
     c.theme = u.theme.with_options(u.options)
     c.options = u.options
@@ -156,6 +176,7 @@ priv fn Ui.finish(mut u: Ui, move built: Core, events: Vec<Event>) -> Vec<Fired>
     forget_unseen(mut c)
     c.state.modal = top != 0
     c.state.keys = c.stops.len() > 0
+    c.state.tabs = c.items.any { x => x.role == Role.Tab }
     if u.wrong.len() < MOST_PROBLEMS {
         layout_problems(mut c)
         for t in c.problems { complain(mut u, t) }
@@ -200,14 +221,31 @@ pub fn Ui.caret(u: Ui) -> Option<Rect> { u.core.caret }
 /// used stays taken until it is let go. The answer comes from the last screen that was shown, so the steps of
 /// the frame in which a menu opens do not know it yet. A game that knows its page can ask that instead.
 pub fn Ui.takes(u: Ui, b: sack.Button) -> bool {
+    if u.used(b) { return true }
     let s = u.core.state
-    for h in s.down { if h.button.b == b && h.used { return true } }
     if s.waiting != 0 || s.modal { return true }
     if is_mouse(b) { return s.over }
     if s.edit is .Some(_) { return b < sack.Button.PadSouth }
     if !s.keys { return false }
-    way_of(b, false) is .Some(_) || b == sack.Button.Enter || b == sack.Button.Space || b == sack.Button.PadSouth
-        || b == sack.Button.Escape || b == sack.Button.PadEast || b == sack.Button.Tab
+    works_menus(b) || turns_tabs(s, b)
+}
+
+/// Whether a widget made use of this button: of a press that the game has not seen yet, or of one that is still
+/// held. An open dialog takes every button from the game, and uses only a few.
+pub fn Ui.used(u: Ui, b: sack.Button) -> bool {
+    let s = u.core.state
+    for h in s.down { if h.button.b == b && h.used { return true } }
+    for h in s.used_now { if h.button.b == b { return true } }
+    false
+}
+
+/// `FULL_SCREEN.pressed(cx.input)` on every page, also while a dialog is open, unless a widget made use of the button
+/// that did it: a press on a button, or the choice of a new key. For what works everywhere, such as the full
+/// screen, or the button that opens a pause and closes it.
+pub fn Ui.action_anywhere(u: Ui, input: sack.Input, a: sack.Action) -> bool {
+    if !a.pressed(input) { return false }
+    for b in input.buttons_for(a) { if (input.held(b) || input.pressed(b)) && u.used(b) { return false } }
+    true
 }
 
 /// `cx.input.pressed(b)`, unless the UI has use for the button. Ask this in `fixed_update` and `update`.

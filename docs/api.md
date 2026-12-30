@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 113 types and 348 functions. `engine/platform` runs a
+namespace `sack`. The package has 113 types and 350 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -1853,6 +1853,13 @@ pub fn Input.buttons_for(i: Input, a: Action) -> view Vec<Button> from
 
 /// Lets `buttons` do `a` from now on. An empty list turns the action off.
 pub fn Input.rebind(mut i: Input, a: Action, buttons: Vec<Button>)
+
+/// Lets `button` do `a` in place of those on the same device:
+/// a key or a mouse button leaves the pad button as it is, and the other way round.
+pub fn Input.rebind_one(mut i: Input, a: Action, button: Button)
+
+/// Whether it is on a gamepad.
+pub fn Button.is_pad(b: Button) -> bool
 
 /// Goes back to the buttons that `a` starts with.
 pub fn Input.reset_binding(mut i: Input, a: Action)

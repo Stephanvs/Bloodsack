@@ -6,7 +6,7 @@ A small harbour game that is mostly screens. It shows how a game uses `engine/gu
 |---|---|
 | `first.blood` | The smallest game with a screen. Start from this one |
 | `menu.blood` | The whole main menu, with a question before leaving |
-| `pages.blood` | Settings with tabs, an inventory with a crate, and a score display |
+| `pages.blood` | Settings with tabs, the page on which players choose their buttons, an inventory with a crate, and a score display |
 | `game.blood` | The world, the messages, and what each one does |
 | `words.blood` | The texts in English, German, Greek, Russian and Hebrew |
 | `labels.blood` | Names and health bars over boats, with the health of the module `harm` |
