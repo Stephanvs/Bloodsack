@@ -1,0 +1,168 @@
+/// A GPU that draws nothing. It keeps what is uploaded to buffers, so a test can read it back.
+namespace gpu
+
+/// The simulator: a GPU in memory, with every call checked. A test writes `provide { gpu.Sim }`.
+pub bundle Sim = { Memory, Checked }
+
+/// The device of the simulator.
+pub fn simulated() -> Gpu { Gpu.adopt(1) }
+
+/// Where the simulator's window shows its pictures.
+pub fn simulated_surface(format: Format = Format.Bgra8Srgb) -> Surface { Surface.adopt(1, format) }
+
+priv struct Heap {
+    next: u64 = 1
+    buffers: Map<u64, Vec<u8>> = Map.new()
+    staging: Map<u64, Vec<u8>> = Map.new()
+    clock: u64 = 0
+    /// Lists submitted so far.
+    submits: u64 = 0
+    /// Downloads by number: the bytes, and how many lists had been submitted.
+    reads: Map<u64, (Vec<u8>, u64)> = Map.new()
+}
+
+priv fn Heap.id(mut h: Heap) -> u64 {
+    h.next += 1
+    h.next
+}
+
+priv fn drop_heap(move held: std.sync.Shared<std.sync.Mutex<Heap>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Staging memory `id` is at address `id << 32`, so an address says which one it is in.
+priv fn Heap.put(mut h: Heap, at: u64, data: [u8]) {
+    let id = at >> 32
+    let from_ = at & 0xFFFF_FFFF
+    let _ = h.staging.modify(id) { mut room => for i in 0..data.len() { room[from_ + i] = data[i] } }
+}
+
+priv fn Heap.upload(mut h: Heap, staging: u64, b: BufferCopy) {
+    let data = if h.staging.get_view(staging) is .Some(from_) { from_.view_of()[b.from_.to_u64()..(b.from_ + b.bytes).to_u64()].to_vec() } else { return }
+    h.write(b.to.raw, b.offset.to_u64(), data)
+}
+
+priv fn Heap.write(mut h: Heap, id: u64, at: u64, data: [u8]) {
+    let _ = h.buffers.modify(id) { mut to => for i in 0..data.len() { if at + i < to.len() { to[at + i] = data[i] } } }
+}
+
+priv fn words(data: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 4)
+    for x in data { out.push_u32_le(x) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `Driver` in memory. Shaders do not run: a texture reads back as zeros, and a buffer as what was
+/// uploaded or copied to it. The clock moves a microsecond each time it is read. A download is ready once
+/// another list of work was submitted, so a test can see it on its way. Use it through `Sim`.
+pub layer Memory: Driver {
+    let held: std.sync.Shared<std.sync.Mutex<Heap>> = std.sync.Shared.new_mutex(Heap {});
+    defer drop_heap(move held);
+
+    fn caps(_device: u64) -> Caps { Caps { driver: "sim", card: "memory" } }
+    fn supports(_device: u64, format: Format, uses: TextureUse) -> bool { !(format.is_depth() && (uses.compute_write || uses.compute_read_write)) }
+    fn now_ns() -> u64 {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            h.clock += 1000
+            h.clock
+        }
+    }
+    fn wait(_device: u64) {}
+    fn close(_device: u64) {}
+
+    fn make_buffer(_device: u64, bytes: u32, _uses: BufferUse) -> u64 {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            let id = h.id()
+            h.buffers.insert(id, Vec.filled(bytes.to_u64(), 0))
+            id
+        }
+    }
+    fn make_texture(_device: u64, _spec: TextureSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn make_sampler(_device: u64, _spec: SamplerSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn make_pipeline(_device: u64, _spec: GraphicsSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn make_compute(_device: u64, _shader: Shader) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn make_staging(_device: u64, bytes: u32) -> u64 {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            let id = h.id()
+            h.staging.insert(id, Vec.filled(bytes.to_u64(), 0))
+            id
+        }
+    }
+    fn label(_device: u64, _kind: Kind, _id: u64, _name: str) {}
+    fn drop(_device: u64, kind: Kind, id: u64) {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            if kind == .Buffer { let _ = h.buffers.remove(id) }
+            if kind == .Staging { let _ = h.staging.remove(id) }
+        }
+    }
+
+    fn map(_device: u64, staging: u64) -> u64 { staging << 32 }
+    fn put_bytes(at: u64, data: [u8]) { std.sync.Shared.with_mutex(held) { mut h => h.put(at, data) } }
+    fn put_f32(at: u64, data: [f32]) {
+        let raw: Vec<u32> = Vec.with_capacity(data.len())
+        for x in data { raw.push(x.to_bits()) }
+        std.sync.Shared.with_mutex(held) { mut h => h.put(at, words(raw)) }
+    }
+    fn put_u32(at: u64, data: [u32]) { std.sync.Shared.with_mutex(held) { mut h => h.put(at, words(data)) } }
+    fn unmap(_device: u64, _staging: u64) {}
+
+    fn read_buffer(_device: u64, b: Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { Error } {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            if h.buffers.get_view(b.raw) is .Some(all) { all.view_of()[offset.to_u64()..(offset + bytes).to_u64()].to_vec() } else { Vec.filled(bytes.to_u64(), 0) }
+        }
+    }
+    fn read_texture(_device: u64, t: Texture, mip: u32, _layer: u32) -> Vec<u8> { Vec.filled(mip_bytes(t, mip), 0) }
+
+    fn start_read(_device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            let id = h.id()
+            let data = if h.buffers.get_view(b.raw) is .Some(all) { all.view_of()[offset.to_u64()..(offset + bytes).to_u64()].to_vec() } else { Vec.filled(bytes.to_u64(), 0) }
+            let at = h.submits
+            h.reads.insert(id, (data, at))
+            Reading { memory: id, fence: id }
+        }
+    }
+    fn is_read(_device: u64, r: Reading) -> bool {
+        std.sync.Shared.with_mutex(held) { mut h => if h.reads.get_view(r.fence) is .Some(x) { h.submits > x.1 } else { false } }
+    }
+    fn finish_read(_device: u64, r: Reading, _bytes: u32) -> Vec<u8> fails { Error } {
+        std.sync.Shared.with_mutex(held) { mut h => if h.reads.remove(r.fence) is .Some(x) { x.0.clone() } else { [] } }
+    }
+
+    fn begin(_device: u64) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn submit(_device: u64, _c: u64, _wait: bool) { std.sync.Shared.with_mutex(held) { mut h => h.submits += 1 } }
+    fn lend_picture(_c: u64, _surface: u64) -> Option<Lent> { .Some(Lent { texture: std.sync.Shared.with_mutex(held) { mut h => h.id() }, width: 1280, height: 720 }) }
+    fn copy_in(_c: u64, staging: u64, buffers: [BufferCopy], _textures: [TextureCopy]) {
+        std.sync.Shared.with_mutex(held) { mut h => for b in buffers { h.upload(staging, b) } }
+    }
+    fn copy_buffer(_c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            let data = if h.buffers.get_view(from_.raw) is .Some(all) { all.view_of()[from_at.to_u64()..(from_at + bytes).to_u64()].to_vec() } else { [] }
+            h.write(to.raw, to_at.to_u64(), data)
+        }
+    }
+    fn make_mips(_c: u64, _t: Texture) {}
+    fn blit(_c: u64, _from: Texture, _to: Texture) {}
+    fn uniform_f32(_c: u64, _stage: Stage, _slot: u32, _data: [f32]) {}
+    fn uniform_u32(_c: u64, _stage: Stage, _slot: u32, _data: [u32]) {}
+    fn group(_c: u64, _name: str) {}
+    fn end_group(_c: u64) {}
+
+    fn begin_render(_c: u64, _colors: [ColorTarget], _depth: Option<DepthTarget>) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn bind(_p: u64, _x: Pipeline) {}
+    fn viewport(_p: u64, _x: f32, _y: f32, _w: f32, _h: f32) {}
+    fn scissor(_p: u64, _x: i32, _y: i32, _w: i32, _h: i32) {}
+    fn bind_vertices(_p: u64, _xs: [Buffer]) {}
+    fn bind_indices(_p: u64, _b: Buffer, _wide: bool) {}
+    fn bind_textures(_p: u64, _stage: Stage, _xs: [Sampled]) {}
+    fn bind_storage_textures(_p: u64, _stage: Stage, _xs: [Texture]) {}
+    fn bind_buffers(_p: u64, _stage: Stage, _xs: [Buffer]) {}
+    fn draw(_p: u64, _vertices: u32, _how: Draw) {}
+    fn draw_indexed(_p: u64, _indices: u32, _how: DrawIndexed) {}
+    fn draw_indirect(_p: u64, _args: Buffer, _indexed: bool, _count: u32, _offset: u32) {}
+    fn end_render(_p: u64) {}
+
+    fn begin_compute(_c: u64, _textures: [TextureWrite], _buffers: [Buffer]) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn bind_compute(_p: u64, _x: ComputePipeline) {}
+    fn dispatch(_p: u64, _x: u32, _y: u32, _z: u32) {}
+    fn dispatch_indirect(_p: u64, _args: Buffer, _offset: u32) {}
+    fn end_compute(_p: u64) {}
+}

@@ -1,0 +1,120 @@
+/// Models from the asset folder, for `cx.scene.model(..)` and the component `sack.Mesh`. The thread of
+/// the host does everything here: it reads the file or its baked form, decodes the pictures in it, and
+/// makes the numbers that the graphics card wants.
+namespace platform
+
+/// More work than any file has, so one call finishes what is there.
+const WHOLE: u64 = 1 << 60
+
+/// A model of the asset folder with everything it needs, ready for the graphics card.
+priv fn load_model(root: str, path: str) -> render.Packed needs { std.sys.Fs } fails { Error } {
+    let store = assets.Assets.new()
+    let handle = store.load<assets.Model>(path)
+    while store.waiting() > 0 {
+        for want in store.take_wants() {
+            let file = read_inside(root, sack.FileWant { path: want.path.clone(), baked: want.baked.clone() })
+            if file.ok() { store.supply(want, file.bytes) } else { store.refuse(want, file.why) }
+        }
+        let _ = store.work(WHOLE)
+    }
+    let model = model_from(store, handle)?
+    model.pack(path) catch { e => fail Error { what: "load $path", why: "`$path` cannot be shown. ${e.why}" } }
+}
+
+/// A model out of the bytes of one file, for tools and tests: a GLB with its pictures inside, or a baked
+/// one. `path` names it in messages.
+pub fn read_model(path: str, move bytes: Vec<u8>) -> render.Model fails { Error } {
+    let store = assets.Assets.new()
+    let handle = store.load<assets.Model>(path)
+    for want in store.take_wants() { store.supply(want, bytes.clone()) }
+    while store.waiting() > 0 {
+        for want in store.take_wants() { store.refuse(want, "only one file was given. Put the pictures inside a GLB") }
+        let _ = store.work(WHOLE)
+    }
+    model_from(store, handle)?
+}
+
+/// A loaded model as the renderer takes it. Every node that holds a mesh becomes parts, in the place it
+/// has at rest. The store must have loaded it, with the pictures it needs.
+pub fn model_from(store: assets.Assets, handle: assets.Handle<assets.Model>) -> render.Model fails { Error } {
+    let path = store.path(handle)
+    let what = "load $path"
+    let .Some(m) = store.get(handle) else {
+        let why = if store.state(handle) is .Failed { why } { why.clone() } else { "`$path` is not loaded yet" }
+        // The store leaves out the name of the file it was asked for, unless the file is missing.
+        if !why.starts_with("`$path`") { why = "`$path`${if why.starts_with("needs ") || why.starts_with("is ") { "" } else { ":" }} $why" }
+        fail Error { what, why }
+    }
+    let out = render.Model {}
+    let places = m.world_matrices()
+    for i in 0..m.nodes.len() {
+        let .Some(mesh) = m.nodes[i].mesh else { continue }
+        let bends = m.nodes[i].skin is .Some(_)
+        // A mesh that bends is placed by its joints alone.
+        let place = if bends { math.Mat4.IDENTITY } else { places[i] }
+        for s in m.meshes[mesh.to_u64()].surfaces {
+            if s.topology != .Triangles || s.indices.is_empty() { continue }
+            out.parts.push(render.Part {
+                positions: [place.transform_point3(p) for p in s.positions]
+                normals: [place.transform_vector3(n).normalize_or_zero() for n in s.normals]
+                tangents: [place.transform_vector3(t.truncate()).normalize_or_zero().extend(t.w) for t in s.tangents]
+                uvs: s.uv0.clone(), indices: s.indices.clone(), material: s.material ?? m.materials.len().to_u32()
+                joints: if bends { s.joints.clone() } else { [] }, weights: if bends { s.weights.clone() } else { [] }
+            })
+        }
+    }
+    if out.parts.is_empty() { fail Error { what, why: "`$path` has no triangles in its scene, so there is nothing to show" } }
+    let pictures = Pictures { images: [], made: [] }
+    for x in m.materials {
+        let color_map = pictures.color(store, handle, x.base_color_map)
+        let kind_map = pictures.data(store, handle, x.metallic_roughness_map)
+        let normal_map = pictures.data(store, handle, x.normal_map)
+        let occlusion_map = pictures.data(store, handle, x.occlusion_map)
+        let glow_map = pictures.color(store, handle, x.emissive_map)
+        out.materials.push(render.Material {
+            color: sack.Color { r: x.base_color.x, g: x.base_color.y, b: x.base_color.z, a: x.base_color.w }, color_map
+            metallic: x.metallic, roughness: x.roughness, kind_map, normal_map, normal_scale: x.normal_scale
+            occlusion_map, occlusion: x.occlusion_strength
+            glow: sack.Color { r: x.emissive.x, g: x.emissive.y, b: x.emissive.z, a: 1.0 }, glow_map
+            cover: match x.alpha { .Opaque => .Solid, .Mask { cutoff } => .Cut { from_: cutoff }, .Blend => .Glass }
+            two_sided: x.double_sided, flat: x.unlit
+        })
+    }
+    // A part without a material gets this one. glTF's own default is bare metal, which is black without
+    // something to mirror, so plain grey stands in for it.
+    out.materials.push(render.Material { color: sack.Color { r: 0.6, g: 0.6, b: 0.6, a: 1.0 } })
+    out.pictures = move pictures.made
+    out
+}
+
+/// The pictures of a model as they are found, each once.
+priv struct Pictures { images: Vec<u32>, made: Vec<render.Picture> }
+
+/// The number of the picture that a slot of colours shows.
+priv fn Pictures.color(mut p: Pictures, store: assets.Assets, model: assets.Handle<assets.Model>, slot: Option<assets.Slot<assets.ColorTexture>>) -> Option<u32> {
+    let .Some(x) = slot else { return .None }
+    if p.find(x.image) is .Some(i) { return .Some(i) }
+    let .Some(t) = store.texture(model, x) else { return .None }
+    let .Some(all) = store.get(t) else { return .None }
+    p.add(x.image, all.mips[0])
+}
+
+/// The same for a slot of numbers, such as a normal map.
+priv fn Pictures.data(mut p: Pictures, store: assets.Assets, model: assets.Handle<assets.Model>, slot: Option<assets.Slot<assets.DataTexture>>) -> Option<u32> {
+    let .Some(x) = slot else { return .None }
+    if p.find(x.image) is .Some(i) { return .Some(i) }
+    let .Some(t) = store.texture(model, x) else { return .None }
+    let .Some(all) = store.get(t) else { return .None }
+    p.add(x.image, all.mips[0])
+}
+
+priv fn Pictures.find(p: Pictures, image: u32) -> Option<u32> {
+    for i in 0..p.images.len() { if p.images[i] == image { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn Pictures.add(mut p: Pictures, image: u32, level: assets.Mip) -> Option<u32> {
+    p.images.push(image)
+    p.made.push(render.Picture { width: level.w, height: level.h, rgba: level.rgba.clone() })
+    .Some((p.made.len() - 1).to_u32())
+}

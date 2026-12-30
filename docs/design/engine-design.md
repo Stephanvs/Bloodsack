@@ -913,6 +913,27 @@ Four choices are worth making now. The rest can wait for the first working rende
 
 **Decision, 2026-12-28.** The engine owns its GPU contract (option A in the contract table). Shaders are written in Slang, with HLSL as the fallback if Slang does not fit a target. Slang is a shading language hosted by Khronos. Its site lists Direct3D 12, Vulkan, Metal, and WebGPU as targets, names DXIL, SPIR-V, and MSL as outputs, and says it compiles most existing HLSL as is ([shader-slang.org](https://shader-slang.org)). Whether Slang's output feeds SDL's GPU API directly or through SDL_shadercross is for the first platform program to find out. The first milestone covers 2D and 3D together, so the contract needs a depth attachment from the start.
 
+**Built, 2026-12-30.** The contract is the package `engine/gpu`, and the renderer is `engine/render`. `engine/platform` supplies the contract through SDL, for Direct3D 12 and Vulkan on Windows. A test draws every scene of `examples/gallery` on both and compares each with the same stored picture.
+
+A port can be as small as this decision hoped. It supplies one service, `gpu.Driver`, and a window. SDL's side of that service is about 600 lines of Blood, above the bindings.
+
+What was built differs from the text above in these points.
+
+| The text above says | What exists | Why |
+|---|---|---|
+| Bind groups | Numbered slots for each shader stage | SDL's GPU API binds by slot |
+| The engine reuses the bookkeeping of Blood's `gpu` | It uses none of it | Its handles cannot be built outside that package. SDL already frees a thing only after the GPU is done with it |
+| A simulator in the style of `Gpu.Sim` | Two layers. `gpu.Memory` keeps the bytes of buffers and draws nothing. `gpu.Checked` finds mistakes and says what to do | The checker also works over a real GPU, with `provide { platform.Native, gpu.Checked }` |
+| HLSL as the fallback | Slang alone | Its compiler writes DXIL and SPIR-V, and SDL takes both. SDL_shadercross is not needed |
+| Shaders compiled per backend | `tools/shaders` does it ahead of time, and writes the result into each package as constants | Building a game needs no shader compiler |
+| One renderer | One renderer that runs a list of passes. Each pass is a layer of the service `render.Passes` | A game or another package adds, replaces or drops a pass without a change to the engine |
+
+**What a pass can rely on.** A pass names what it reads, writes and makes, and a place in the frame such as `.Opaque` or `.Lens`. The renderer orders the passes and owns the textures. Solid things fill five targets: `hdr`, `ambient`, `surface`, `albedo` and `motion`. Light from the surroundings stays apart in `ambient` until the place `.Combine`, so that occlusion can dim it alone. Depth is 0.05 metres divided by the distance. It is 1 close to the camera and 0 where nothing is, and it has no far end. 2D things and text are drawn on the finished picture.
+
+**What SDL's GPU API leaves out.** It has no GPU clocks, so a pass is timed by repeating it between two waits. It has no mesh shaders, ray tracing, 64-bit atomics or one large table of textures. A shader stage gets 8 storage buffers, 8 storage textures and 16 samplers. A shader cannot read one level of a texture while it writes the next, and cannot sample a texture of whole numbers. `gpu.Caps` lists what a backend can do, so a later one can offer more.
+
+**What is missing.** Virtual geometry, air and GPU effects use the contract, but not yet the list of passes. Only the sun casts shadows. Every lamp is computed for every pixel. Edges are not smoothed.
+
 ## 7. Where physics comes from
 
 Three other decisions constrain this one. A hook cannot declare `needs` (decision 3), so a hook cannot call a solver that sits behind a service. The frame is one function with no `needs`, which is what lets a test run with nothing to provide (decision 11). And all state must live in the one value that a snapshot carries (decision 10).

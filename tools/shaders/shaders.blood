@@ -112,20 +112,13 @@ priv fn build(folder: str, slangc: str, dxc: str) -> str needs { std.sys.Fs, std
     files.sort()
 
     let jobs: Vec<Job> = []
-    let inputs = std.bytes.Bytes.new()
-    inputs.push_bytes(std.sys.Fs.read("$HERE/shaders.blood")?)
-    inputs.push_bytes(std.sys.Fs.read("$HERE/include/sdl.slangh")?)
     for file in files {
-        let path = "$folder/shaders/$file"
-        let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Failed { why: "$path is not UTF-8" }, _ => ? }
-        inputs.push_str(file)
-        inputs.push_str(text)
-        for entry in entries(text) {
+        for entry in entries(read_source("$folder/shaders/$file")?) {
             let out = "$HERE/slang/out/$space.${entry.name}"
             jobs.push(Job { entry: entry.clone(), file: file.clone(), out })
         }
     }
-    let stamp = "// Made from ${hex(std.hash.blake3(inputs))}"
+    let stamp = stamp_of(folder, files)?
     let tested = jobs.any({ j => j.file.ends_with("_tests.slang") })
     let shipped = jobs.any({ j => !j.file.ends_with("_tests.slang") })
     if (!shipped || has_stamp("$folder/shaders.blood", stamp)?) && (!tested || has_stamp("$folder/shaders_tests.blood", stamp)?) {
@@ -142,12 +135,57 @@ priv fn build(folder: str, slangc: str, dxc: str) -> str needs { std.sys.Fs, std
         if !(results[i].status is .Code { code: 0 }) {
             fail Failed { why: "slangc refused ${jobs[i].entry.name} in $folder/shaders/${jobs[i].file}\n${results[i].stderr}${results[i].stdout}" }
         }
-        let made = "\n/// `${jobs[i].entry.name}` of `shaders/${jobs[i].file}`.\n${source(jobs[i])?}"
+        let made = "\n${source(jobs[i])?}"
         if jobs[i].file.ends_with("_tests.slang") { tests.push(made) } else { plain.push(made) }
     }
     save("$folder/shaders.blood", space, stamp, plain)?
     save("$folder/shaders_tests.blood", space, stamp, tests)?
     "$folder: ${jobs.len()} entry points, ${plain.len() + tests.len()} bytes of source\n"
+}
+
+/// What a package's generated files are made from, as one line: this tool, its shaders, and every file they
+/// include, also from other packages. It differs when any of them does.
+priv fn stamp_of(folder: str, files: Vec<str>) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let inputs = std.bytes.Bytes.new()
+    inputs.push_bytes(std.sys.Fs.read("$HERE/shaders.blood")?)
+    let seen: Vec<str> = []
+    for f in files { follow(mut inputs, mut seen, "$folder/shaders/$f")? }
+    "// Made from ${hex(std.hash.blake3(inputs))}"
+}
+
+/// Adds a file and everything it includes, each once.
+priv fn follow(mut inputs: std.bytes.Bytes, mut seen: Vec<str>, path: str) needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    if seen.contains(path) { return }
+    seen.push(path.clone())
+    let text = read_source(path)?
+    inputs.push_str(path)
+    inputs.push_str(text)
+    for name in includes(text) {
+        // slangc looks beside the file first, and then in the folder it was given.
+        let beside = std.path.normalize("${path[0..last_slash(path)]}/$name")
+        let shared = "$HERE/include/$name"
+        if std.sys.Fs.exists(beside)? { follow(mut inputs, mut seen, beside)? }
+        else if std.sys.Fs.exists(shared)? { follow(mut inputs, mut seen, shared)? }
+        else { fail Failed { why: "$path includes \"$name\", which is neither $beside nor $shared" } }
+    }
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Failed { why: "$path is not UTF-8" }, _ => ? }
+}
+
+/// The files that a shader names in `#include "..."` lines.
+pub fn includes(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in source.lines() {
+        let l = line.trim()
+        if !l.starts_with("#include") { continue }
+        let open = l.find("\"") ?? l.len()
+        if open == l.len() { continue }
+        let close = l.find_from("\"", open + 1) ?? l.len()
+        out.push(l[(open + 1)..close].clone())
+    }
+    out
 }
 
 /// Whether a generated file exists and came from these inputs.
@@ -225,15 +263,20 @@ priv fn source(j: Job) -> str needs { std.sys.Fs } fails { Failed, std.sys.IoErr
     let t = threads(facts)
     let spirv = std.sys.Fs.read("${j.out}.spv")?
     if j.entry.stage == "fragment" && does_nothing(spirv) {
-        fail Failed { why: "${j.entry.name} is an empty fragment shader, and some Vulkan drivers crash on one. Use platform.depth_fs()" }
+        fail Failed { why: "${j.entry.name} is an empty fragment shader, and some Vulkan drivers crash on one. Use gpu.depth_fs()" }
     }
     let stage = match j.entry.stage { "vertex" => "Vertex", "fragment" => "Fragment", _ => "Compute" }
-    let s = "pub fn ${j.entry.name}() -> platform.Shader {\n    platform.Shader {\n        name: \"${j.entry.name}\", stage: .$stage\n"
+    let dxil = std.sys.Fs.read("${j.out}.dxil")?
+    let name = j.entry.name.clone()
+    // A constant array is one block of data to the compiler. A `Vec<u8>` literal is a store for each byte,
+    // and a release build of a few of them takes many minutes.
+    let s = "priv const ${name}_dxil: [u8; ${dxil.len()}] = ${literal(dxil)}\npriv const ${name}_spirv: [u8; ${spirv.len()}] = ${literal(spirv)}\n"
+    s.push("\n/// `$name` of `shaders/${j.file}`.\n")
+    s.push("pub fn $name() -> gpu.Shader {\n    gpu.Shader {\n        name: \"$name\", stage: .$stage\n")
     s.push("        samplers: ${c.samplers}, textures: ${c.textures}, buffers: ${c.buffers}\n")
     s.push("        write_textures: ${c.write_textures}, write_buffers: ${c.write_buffers}, uniforms: ${c.uniforms}\n")
     s.push("        threads: [${t[0]}, ${t[1]}, ${t[2]}]\n")
-    s.push("        dxil: ${literal(std.sys.Fs.read("${j.out}.dxil")?)}\n")
-    s.push("        spirv: ${literal(spirv)}\n    }\n}\n")
+    s.push("        dxil: ${name}_dxil.to_vec(), spirv: ${name}_spirv.to_vec()\n    }\n}\n")
     s
 }
 

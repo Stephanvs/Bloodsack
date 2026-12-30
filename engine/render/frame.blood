@@ -1,0 +1,322 @@
+/// The frame while it is drawn: what a pass may use, and short ways to do what most passes do.
+namespace render
+
+/// The passes of the renderer. Each layer adds its own to the plan, draws the ones it knows, and hands
+/// the others to the layer below it. `package.blood` shows a complete one.
+pub service Passes {
+    /// Adds this layer's passes to the plan, and lets the layers below add theirs.
+    fn list(mut plan: Plan);
+    /// Records the pass that `f.name` names.
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error };
+}
+
+/// The bottom layer. A pass that arrives here was handed down by every layer.
+pub layer NoMore: Passes {
+    fn list(mut _plan: Plan) {}
+    fn run(mut _g: gpu.Gpu, mut _c: gpu.Commands, mut f: Frame) {
+        f.refuse("no layer draws it. The layer that lists `${f.name}` must also draw it in `run`, where `f.name` is that name")
+    }
+}
+
+/// The engine's own passes. `platform.Native` holds it. Name your layers after it.
+pub bundle Engine = { NoMore, Standard }
+
+/// What holds one need of the plan.
+@derive(Copy)
+priv struct Held {
+    texture: Option<gpu.Texture> = .None
+    /// Last frame's, for what is kept. The two change places every frame.
+    other: Option<gpu.Texture> = .None
+    buffer: Option<gpu.Buffer> = .None
+    other_buffer: Option<gpu.Buffer> = .None
+}
+
+/// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
+pub struct Frame {
+    /// The pass that is drawn now.
+    pub name: str = ""
+    pub view: View = View {}
+    /// Models, instances, materials and lights in GPU buffers.
+    pub world: World
+    /// Reads between texels and holds the edge.
+    pub smooth: gpu.Sampler
+    /// Reads whole texels and holds the edge.
+    pub sharp: gpu.Sampler
+    /// Reads between texels and repeats.
+    pub tiled: gpu.Sampler
+    /// Compares a depth with a shadow map.
+    pub compare: gpu.Sampler
+    pub flat: Flat
+    pub cards: Cards
+
+    /// What a 2D picture shows where nothing is.
+    pub background: sack.Color = sack.Color.BLACK
+
+    priv order: Order = Order { passes: [], needs: [] }
+    priv slots: Vec<u64> = []
+    /// One for each slot.
+    priv held: Vec<Held> = []
+    priv picture: gpu.Texture
+    priv blank: gpu.Texture
+    /// One pixel that covers nothing.
+    priv clear: gpu.Texture
+    priv at: u64 = 0
+    priv keys: Map<str, u64> = Map.new()
+    priv pipelines: Map<str, gpu.Pipeline> = Map.new()
+    priv computes: Map<str, gpu.ComputePipeline> = Map.new()
+    priv said: Option<gpu.Error> = .None
+    priv images: Map<str, gpu.Texture> = Map.new()
+    /// The images whose texture this package made and has to release.
+    priv made: Vec<str> = []
+}
+
+/// Reports a mistake of the pass that runs now. The first one of a frame is what `draw` fails with.
+pub fn Frame.refuse(mut f: Frame, why: str) { if f.said is .None { f.said = .Some(gpu.Error { what: "draw the pass `${f.name}`", why: why.clone() }) } }
+
+/// Makes the textures and buffers of a plan. Nothing happens while the plan and the size stay the same.
+fn Frame.prepare(mut f: Frame, mut g: gpu.Gpu, order: Order, resized: bool) needs { gpu.Driver } fails { gpu.Error } {
+    let same = !resized && f.order.needs == order.needs
+    f.order = order.clone()
+    if same { return }
+    f.release(mut g)
+    f.keys.clear()
+    f.slots = f.order.slots()
+    let count: u64 = 0
+    for s in f.slots { count = std.num.max(count, s + 1) }
+    f.held = Vec.filled(count, Held {})
+    for slot in 0..count {
+        let make: Option<Make> = .None
+        let names = ""
+        let uses = gpu.TextureUse {}
+        for i in 0..f.order.needs.len() {
+            if f.slots[i] != slot { continue }
+            let n = f.order.needs[i]
+            if make is .None { make = .Some(n.make.clone()) }
+            names.push(if names.is_empty() { n.make.name } else { ", ${n.make.name}" })
+            uses.sampled = true
+            uses.target = uses.target || n.target
+            uses.compute_write = uses.compute_write || n.written
+        }
+        let .Some(m) = make else { continue }
+        if m.bytes > 0 {
+            let all = gpu.BufferUse { vertex: true, index: true, indirect: true, storage: true, compute_read: true, compute_write: true }
+            f.held[slot].buffer = .Some(named(mut g, m.bytes, all, names)?)
+            if m.keep { f.held[slot].other_buffer = .Some(named(mut g, m.bytes, all, "$names, last frame's")?) }
+            continue
+        }
+        let (width, height) = m.size.pixels(f.view.width, f.view.height)
+        let spec = gpu.TextureSpec { width, height, format: m.format, uses, shape: m.shape, layers: m.layers, mips: m.mips }
+        let t = g.texture(spec)?
+        g.name_texture(t, names)
+        f.held[slot].texture = .Some(t)
+        if m.keep {
+            let u = g.texture(spec)?
+            g.name_texture(u, "$names, last frame's")
+            f.held[slot].other = .Some(u)
+            // It is read before it was ever drawn, so it starts black.
+            if uses.target && !m.format.is_depth() {
+                let c = g.commands()?
+                for layer in 0..m.layers { c.render([gpu.ColorTarget { texture: u, clear: .Some([0.0, 0.0, 0.0, 0.0]), layer }]).end() }
+                c.submit()?
+            }
+        }
+    }
+    f.view.steady = false
+}
+
+priv fn Frame.release(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for h in f.held {
+        if h.texture is .Some(t) { g.release_texture(t) }
+        if h.other is .Some(t) { g.release_texture(t) }
+        if h.buffer is .Some(b) { g.release_buffer(b) }
+        if h.other_buffer is .Some(b) { g.release_buffer(b) }
+    }
+    f.held.clear()
+}
+
+/// This frame's becomes last frame's.
+fn Frame.turn(mut f: Frame) {
+    for h in mut f.held {
+        if h.other is .Some(u) {
+            h.other = h.texture
+            h.texture = .Some(u)
+        }
+        if h.other_buffer is .Some(u) {
+            h.other_buffer = h.buffer
+            h.buffer = .Some(u)
+        }
+    }
+}
+
+/// Finds a name that the running pass has declared.
+priv fn Frame.find(mut f: Frame, name: str) -> Option<Held> {
+    let p = f.order.passes[f.at]
+    let said = p.reads.contains(name) || p.writes.contains(name) || p.makes.any { m => m.name == name }
+    if !said {
+        f.refuse("it uses `$name`, which it does not declare. Add `$name` to `reads`, `writes` or `makes` in `list`")
+        return .None
+    }
+    let base = base_name(name)
+    for i in 0..f.order.needs.len() { if f.order.needs[i].make.name == base { return .Some(f.held[f.slots[i]]) } }
+    .None
+}
+
+/// A texture by its name. `NAME.last` is what it held one frame ago, which is of use when
+/// `f.view.steady`.
+pub fn Frame.texture(mut f: Frame, name: str) -> gpu.Texture {
+    if name == PICTURE { return f.picture }
+    let .Some(h) = f.find(name) else { return f.blank }
+    let t = if name.ends_with(".last") { h.other } else { h.texture }
+    if t is .None { f.refuse("`$name` is a buffer. Ask for it with `f.buffer`") }
+    t ?? f.blank
+}
+
+/// A buffer by its name.
+pub fn Frame.buffer(mut f: Frame, name: str) -> gpu.Buffer {
+    let found: Option<gpu.Buffer> = .None
+    if f.find(name) is .Some(h) {
+        found = if name.ends_with(".last") { h.other_buffer } else { h.buffer }
+        if found is .None { f.refuse("`$name` is a texture. Ask for it with `f.texture`") }
+    }
+    found ?? f.world.lights
+}
+
+/// A texture to read between texels, or whole texels when it holds depth.
+pub fn Frame.sampled(mut f: Frame, name: str) -> gpu.Sampled {
+    let t = f.texture(name)
+    gpu.Sampled { texture: t, sampler: if t.format.is_depth() { f.sharp } else { f.smooth } }
+}
+
+/// A texture to read whole texels of, for numbers that must not blend, such as normals.
+pub fn Frame.whole(mut f: Frame, name: str) -> gpu.Sampled { gpu.Sampled { texture: f.texture(name), sampler: f.sharp } }
+
+/// How `Frame.render` starts.
+@derive(Copy)
+pub struct Start {
+    /// What fills a texture that this pass makes.
+    pub clear: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub clear_depth: f32 = 0.0
+    pub layer: u32 = 0
+}
+
+/// Starts drawing into textures by name. The ones this pass makes are cleared, and the others keep what
+/// they show. `depth` may be empty.
+pub fn Frame.render(mut f: Frame, mut c: gpu.Commands, names: [str], depth: str, how: Start = Start {}) -> gpu.RenderPass needs { gpu.Driver } {
+    let colors: Vec<gpu.ColorTarget> = []
+    for n in names {
+        let made = f.makes(n)
+        colors.push(gpu.ColorTarget { texture: f.texture(n), clear: if made { .Some(how.clear) } else { .None }, layer: how.layer })
+    }
+    if depth.is_empty() { return c.render(colors) }
+    let made = f.makes(depth)
+    let target = gpu.DepthTarget { texture: f.texture(depth), clear: if made { .Some(how.clear_depth) } else { .None }, keep: true, layer: how.layer.to_u8() }
+    c.render(colors, .Some(target))
+}
+
+priv fn Frame.makes(f: Frame, name: str) -> bool { f.order.passes[f.at].makes.any { m => m.name == name } }
+
+/// A pipeline that is built the first time and kept under `name`.
+pub fn Frame.pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.GraphicsSpec) -> gpu.Pipeline needs { gpu.Driver } fails { gpu.Error } {
+    if f.pipelines.get_view(name) is .Some(x) { return x.to_owned() }
+    let x = g.pipeline(build())?
+    f.pipelines.insert(name.clone(), x)
+    x
+}
+
+/// A compute pipeline that is built the first time and kept under `name`.
+pub fn Frame.compute_pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.Shader) -> gpu.ComputePipeline needs { gpu.Driver } fails { gpu.Error } {
+    if f.computes.get_view(name) is .Some(x) { return x.to_owned() }
+    let x = g.compute(build())?
+    f.computes.insert(name.clone(), x)
+    x
+}
+
+/// How `Frame.cover` draws.
+pub struct CoverSpec {
+    pub blend: gpu.Blend = gpu.Blend.Opaque
+    /// The pass's own numbers, four at a time: uniform 1 of its shader.
+    pub numbers: Vec<f32> = []
+    /// Draws only where nothing solid is. The pass lists `depth` under `writes`.
+    pub behind: bool = false
+}
+
+/// Draws the whole picture with a fragment shader, which is all that most passes do. What the pass reads
+/// is bound in the order it is listed, from slot 0, textures before buffers. It draws into everything
+/// the pass writes and makes, but `depth`.
+///
+/// ```
+/// f.cover(mut g, mut c, blend: .Multiply, numbers: [0.4, 0.0, 0.0, 0.0]) { vignette_fs() }?
+/// ```
+pub fn Frame.cover(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: CoverSpec, shader: () -> gpu.Shader) needs { gpu.Driver } fails { gpu.Error } {
+    let names: Vec<str> = []
+    for m in f.order.passes[f.at].makes { if m.bytes == 0 && !m.format.is_depth() { names.push(m.name.clone()) } }
+    for w in f.order.passes[f.at].writes { if w != "depth" { names.push(w.clone()) } }
+    let outputs: Vec<gpu.Output> = []
+    for n in names { outputs.push(gpu.Output { format: f.texture(n).format, blend: how.blend }) }
+    let key = f.name.clone()
+    let x = f.pipeline(mut g, key) { =>
+        gpu.GraphicsSpec {
+            vertex: cover_vs(), fragment: shader(), outputs: outputs.clone()
+            depth: if how.behind { .Some(gpu.DepthTest { pass: .GreaterEqual, write: false }) } else { .None }
+        }
+    }?
+    let (textures, buffers) = f.inputs()
+    if !how.numbers.is_empty() { c.fragment_uniform(1, how.numbers) }
+    let p = f.render(mut c, names, if how.behind { "depth" } else { "" })
+    p.bind(x)
+    if !textures.is_empty() { p.textures(textures) }
+    if !buffers.is_empty() { p.buffers(buffers) }
+    p.draw(3)
+    p.end()
+}
+
+/// What the pass reads, in the order it is listed.
+priv fn Frame.inputs(mut f: Frame) -> (Vec<gpu.Sampled>, Vec<gpu.Buffer>) {
+    let textures: Vec<gpu.Sampled> = []
+    let buffers: Vec<gpu.Buffer> = []
+    for n in f.order.passes[f.at].reads.clone() {
+        if f.is_buffer(n) { buffers.push(f.buffer(n)) } else { textures.push(f.sampled(n)) }
+    }
+    (textures, buffers)
+}
+
+priv fn Frame.is_buffer(f: Frame, name: str) -> bool {
+    let base = base_name(name)
+    f.order.needs.any { n => n.make.name == base && n.make.bytes > 0 }
+}
+
+/// How `Frame.compute` runs.
+pub struct ComputeSpec {
+    /// The pass's own numbers, four at a time: uniform 1 of its shader.
+    pub numbers: Vec<f32> = []
+    /// Workgroups to run. Without them there are as many as cover the first texture that is written.
+    pub groups: [u32; 3] = [0, 0, 0]
+}
+
+/// Runs one compute shader over what the pass writes. Reads are bound as in `cover`. What the pass makes
+/// and then what it writes are bound in the order they are listed, textures before buffers.
+pub fn Frame.compute(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: ComputeSpec, shader: () -> gpu.Shader) needs { gpu.Driver } fails { gpu.Error } {
+    let key = f.name.clone()
+    let x = f.compute_pipeline(mut g, key) { => shader() }?
+    let names: Vec<str> = [m.name.clone() for m in f.order.passes[f.at].makes]
+    for w in f.order.passes[f.at].writes { names.push(w.clone()) }
+    let textures: Vec<gpu.TextureWrite> = []
+    let buffers: Vec<gpu.Buffer> = []
+    for n in names { if f.is_buffer(n) { buffers.push(f.buffer(n)) } else { textures.push(gpu.TextureWrite { texture: f.texture(n) }) } }
+    let (read, tables) = f.inputs()
+    let n = how.groups
+    if n[0] == 0 && !textures.is_empty() {
+        let t = textures[0].texture
+        n = [(t.width + x.threads[0] - 1) / x.threads[0], (t.height + x.threads[1] - 1) / x.threads[1], (t.layers + x.threads[2] - 1) / x.threads[2]]
+    }
+    if !how.numbers.is_empty() { c.compute_floats(1, how.numbers) }
+    let p = c.compute(textures, buffers)
+    p.bind(x)
+    if !read.is_empty() { p.textures(read) }
+    if !tables.is_empty() { p.buffers(tables) }
+    p.dispatch(std.num.max(n[0], 1), std.num.max(n[1], 1), std.num.max(n[2], 1))
+    p.end()
+}
+
+/// The numbers of the sun's shadow maps, for a shader that includes `shadow.slangh`.
+pub fn Frame.shadow_numbers(f: Frame) -> Vec<f32> { f.world.shadows.numbers() }

@@ -1,0 +1,234 @@
+/// Models as plain data. Whoever loads a file fills one in, and `Renderer.add_model` takes it.
+namespace render
+
+/// A model: parts that each have one material. Space is right-handed with `+Y` up, in metres. The front
+/// of a triangle runs anticlockwise.
+pub struct Model {
+    pub parts: Vec<Part> = []
+    /// Parts index it. Without any, every part looks like `Material {}`.
+    pub materials: Vec<Material> = []
+    /// Materials index it.
+    pub pictures: Vec<Picture> = []
+}
+
+/// Triangles with one material. Every array but `indices` has one entry for each vertex, or is empty.
+pub struct Part {
+    pub positions: Vec<math.Vec3>
+    /// Empty makes smooth ones.
+    pub normals: Vec<math.Vec3> = []
+    /// Along `+U` of the texture. `cross(normal, tangent) * w` points up the picture, against `+V`, as in
+    /// glTF. So `w` is 1 unless the picture is mirrored. Normal maps need them.
+    pub tangents: Vec<math.Vec4> = []
+    /// `(0, 0)` is the top left corner of a picture.
+    pub uvs: Vec<math.Vec2> = []
+    /// Four joints that move each vertex, and how much each one counts. At most 256 joints.
+    pub joints: Vec<[u16; 4]> = []
+    pub weights: Vec<math.Vec4> = []
+    /// Three for each triangle.
+    pub indices: Vec<u32>
+    pub material: u32 = 0
+}
+
+/// Pixels of four bytes, the top row first.
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// How a surface covers what is behind it.
+@derive(Copy, Eq, Show)
+pub enum Cover {
+    Solid
+    /// There where alpha is at least this, and not there elsewhere. For leaves and fences.
+    Cut { from_: f32 }
+    /// Lets through what alpha leaves.
+    Glass
+}
+
+/// How a surface reflects light: metallic and roughness, as in glTF. Colours are linear. A map
+/// multiplies its number, and names a place in `Model.pictures`.
+@derive(Copy)
+pub struct Material {
+    pub color: sack.Color = sack.Color.WHITE
+    pub color_map: Option<u32> = .None
+    /// 0 for everything but bare metal, which is 1.
+    pub metallic: f32 = 0.0
+    /// 0 is a mirror and 1 is chalk.
+    pub roughness: f32 = 0.6
+    /// Roughness in green and metallic in blue.
+    pub kind_map: Option<u32> = .None
+    pub normal_map: Option<u32> = .None
+    pub normal_scale: f32 = 1.0
+    /// Corners that light from all around does not reach, in red.
+    pub occlusion_map: Option<u32> = .None
+    pub occlusion: f32 = 1.0
+    /// Light it gives off by itself.
+    pub glow: sack.Color = sack.Color.BLACK
+    pub glow_map: Option<u32> = .None
+    pub cover: Cover = Cover.Solid
+    /// Shows both sides of its triangles.
+    pub two_sided: bool = false
+    /// Shows its colour and ignores light.
+    pub flat: bool = false
+    /// Places in a picture become `uv * scale + offset`.
+    pub scale: math.Vec2 = math.Vec2.ONE
+    pub offset: math.Vec2 = math.Vec2.ZERO
+}
+
+priv fn spoiled(name: str, why: str) -> gpu.Error { gpu.Error { what: "add the model $name", why: why.clone() } }
+
+/// Says what is wrong with a model before a GPU reads past its end.
+pub fn Model.check(m: Model, name: str) fails { gpu.Error } {
+    if m.parts.is_empty() { fail spoiled(name, "it has no parts") }
+    for i in 0..m.parts.len() {
+        let p = m.parts[i]
+        let n = p.positions.len()
+        if n == 0 || p.indices.is_empty() || p.indices.len() % 3 != 0 { fail spoiled(name, "part $i has $n positions and ${p.indices.len()} indices. It needs three indices for each triangle") }
+        let rows: [(u64, str); 5] = [(p.normals.len(), "normals"), (p.tangents.len(), "tangents"), (p.uvs.len(), "uvs"), (p.joints.len(), "joints"), (p.weights.len(), "weights")]
+        for r in rows { if r.0 != 0 && r.0 != n { fail spoiled(name, "part $i has $n positions and ${r.0} ${r.1}. Give one for each vertex, or none") } }
+        if p.joints.is_empty() != p.weights.is_empty() { fail spoiled(name, "part $i has joints without weights, or weights without joints") }
+        for x in p.indices { if x.to_u64() >= n { fail spoiled(name, "part $i has the index $x, and only $n vertices") } }
+        for j in p.joints { for k in j { if k > 255 { fail spoiled(name, "part $i uses joint $k. A model bends with at most 256") } } }
+        if m.materials.len() > 0 && p.material.to_u64() >= m.materials.len() { fail spoiled(name, "part $i has material ${p.material}, and there are ${m.materials.len()}") }
+    }
+    for i in 0..m.materials.len() {
+        let x = m.materials[i]
+        for map in [x.color_map, x.kind_map, x.normal_map, x.occlusion_map, x.glow_map] {
+            if map is .Some(k) && k.to_u64() >= m.pictures.len() { fail spoiled(name, "material $i shows picture $k, and there are ${m.pictures.len()}") }
+        }
+    }
+    for i in 0..m.pictures.len() {
+        let x = m.pictures[i]
+        let want = x.width.to_u64() * x.height.to_u64() * 4
+        if want == 0 || x.rgba.len() != want { fail spoiled(name, "picture $i is ${x.width} by ${x.height} and has ${x.rgba.len()} bytes instead of $want") }
+    }
+}
+
+/// Smooth normals: at each vertex the mean of its triangles, larger ones counting more.
+priv fn smooth_normals(p: Part) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = Vec.filled(p.positions.len(), math.Vec3.ZERO)
+    for t in 0..p.indices.len() / 3 {
+        let (a, b, c) = (p.indices[t * 3].to_u64(), p.indices[t * 3 + 1].to_u64(), p.indices[t * 3 + 2].to_u64())
+        let n = p.positions[b].sub(p.positions[a]).cross(p.positions[c].sub(p.positions[a]))
+        for i in [a, b, c] { out[i] = out[i].add(n) }
+    }
+    [n.normalize_or_zero() for n in out]
+}
+
+/// A direction as two numbers from -1 to 1, as `fold` in `pass.slangh` makes them.
+pub fn fold(n: math.Vec3) -> math.Vec2 {
+    let sum = n.x.abs() + n.y.abs() + n.z.abs()
+    if sum < 1e-12 { return math.Vec2.ZERO }
+    let (x, y) = (n.x / sum, n.y / sum)
+    if n.z >= 0.0 { return math.Vec2.new(x, y) }
+    math.Vec2.new((1.0 - y.abs()) * (if x >= 0.0 { 1.0 } else { -1.0 }), (1.0 - x.abs()) * (if y >= 0.0 { 1.0 } else { -1.0 }))
+}
+
+/// Two numbers from -1 to 1 in one word.
+priv fn snorm2(x: f32, y: f32) -> u32 { snorm(x) | (snorm(y) << 16) }
+priv fn snorm(x: f32) -> u32 { std.f32.round(std.num.clamp(x, -1.0, 1.0) * 32767.0).to_i32().to_u32() & 0xFFFF }
+
+/// Words in one vertex: position 3, texture place 2, folded normal 1, tangent 2.
+pub const VERTEX_WORDS: u64 = 8
+
+/// The vertices as the GPU reads them.
+fn Part.pack(p: Part, mut out: Vec<u32>) {
+    let normals = if p.normals.is_empty() { smooth_normals(p) } else { p.normals.clone() }
+    for i in 0..p.positions.len() {
+        let at = p.positions[i]
+        let uv = if p.uvs.is_empty() { math.Vec2.ZERO } else { p.uvs[i] }
+        let n = fold(normals[i])
+        let t = if p.tangents.is_empty() { math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } } else { p.tangents[i] }
+        for w in [at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), uv.x.to_bits(), uv.y.to_bits(), snorm2(n.x, n.y), snorm2(t.x, t.y), snorm2(t.z, t.w)] { out.push(w) }
+    }
+}
+
+/// Joints and weights, a byte each. The weights of a vertex add up to 255.
+fn Part.pack_joints(p: Part, mut out: Vec<u32>) {
+    for i in 0..p.positions.len() {
+        if p.joints.is_empty() {
+            out.push(0)
+            out.push(255)
+            continue
+        }
+        let j = p.joints[i]
+        out.push(j[0].to_u32() | (j[1].to_u32() << 8) | (j[2].to_u32() << 16) | (j[3].to_u32() << 24))
+        let w = p.weights[i]
+        let parts: [f32; 4] = [w.x, w.y, w.z, w.w]
+        let bytes: [u32; 4] = [0; 4]
+        let sum = std.num.max(w.x + w.y + w.z + w.w, 0.00001)
+        for k in 0..4u64 { bytes[k] = std.f32.round(std.num.max(parts[k], 0.0) / sum * 255.0).to_u32() }
+        out.push(bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24))
+    }
+}
+
+/// A sphere around every vertex: its middle and its radius.
+fn Model.ball(m: Model) -> (math.Vec3, f32) {
+    let box = math.Aabb.EMPTY
+    for p in m.parts { for v in p.positions { box = box.expand(v) } }
+    let middle = box.center()
+    let far: f32 = 0.0
+    for p in m.parts { for v in p.positions { far = std.num.max(far, v.distance_sq(middle)) } }
+    (middle, std.f32.sqrt(far))
+}
+
+/// A box of these sides around the origin.
+pub fn Model.box(sides: math.Vec3 = math.Vec3.ONE, material: Material = Material {}) -> Model {
+    let p = Part { positions: [], indices: [] }
+    for n in [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z] {
+        let up = if n.y != 0.0 { math.Vec3.Z.scale(-n.y) } else { math.Vec3.Y }
+        p.add_square(n.scale(0.5).mul(sides), up.cross(n).scale(0.5).mul(sides), up.scale(0.5).mul(sides), n)
+    }
+    Model { parts: [p], materials: [material] }
+}
+
+/// A flat square that faces up.
+pub fn Model.ground(side: f32 = 200.0, material: Material = Material { color: sack.Color { r: 0.42, g: 0.42, b: 0.4, a: 1.0 }, roughness: 0.92 }) -> Model {
+    let p = Part { positions: [], indices: [] }
+    p.add_square(math.Vec3.ZERO, math.Vec3.X.scale(side * 0.5), math.Vec3.NEG_Z.scale(side * 0.5), math.Vec3.Y)
+    Model { parts: [p], materials: [material] }
+}
+
+priv fn Part.add_square(mut p: Part, middle: math.Vec3, right: math.Vec3, up: math.Vec3, n: math.Vec3) {
+    let first = p.positions.len().to_u32()
+    let along = right.normalize_or_zero()
+    let corners: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+    for k in corners {
+        p.positions.push(middle.add(right.scale(k.0)).add(up.scale(k.1)))
+        p.normals.push(n)
+        p.tangents.push(along.extend(1.0))
+        p.uvs.push(math.Vec2.new(k.0 * 0.5 + 0.5, 0.5 - k.1 * 0.5))
+    }
+    for i in [0u32, 1, 2, 0, 2, 3] { p.indices.push(first + i) }
+}
+
+/// A ball around the origin, with `rows` bands from pole to pole and twice as many around. It has
+/// `4 * rows * (rows - 1)` triangles. The middle of a picture lies on the side of `+Z`.
+pub fn Model.ball_of(radius: f32 = 0.5, rows: u32 = 24, material: Material = Material {}) -> Model requires rows >= 2 {
+    let p = Part { positions: [], indices: [] }
+    let around = rows * 2
+    for y in 0..rows + 1 {
+        let v = y.to_f32() / rows.to_f32()
+        let (sy, cy) = (std.f32.sin(v * std.f32.PI), std.f32.cos(v * std.f32.PI))
+        for x in 0..around + 1 {
+            let u = x.to_f32() / around.to_f32()
+            let (sx, cx) = (std.f32.sin((u - 0.5) * std.f32.TAU), std.f32.cos((u - 0.5) * std.f32.TAU))
+            let n = math.Vec3.new(sy * sx, cy, sy * cx)
+            p.positions.push(n.scale(radius))
+            p.normals.push(n)
+            p.tangents.push(math.Vec4 { x: cx, y: 0.0, z: -sx, w: 1.0 })
+            p.uvs.push(math.Vec2.new(u, v))
+        }
+    }
+    for y in 0..rows {
+        for x in 0..around {
+            let a = y * (around + 1) + x
+            let b = a + around + 1
+            // The poles have one triangle where the others have two.
+            if y > 0 { for i in [a, b, a + 1] { p.indices.push(i) } }
+            if y + 1 < rows { for i in [a + 1, b, b + 1] { p.indices.push(i) } }
+        }
+    }
+    Model { parts: [p], materials: [material] }
+}

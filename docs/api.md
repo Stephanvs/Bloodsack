@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 84 types and 203 functions. Platform backends are stubs.
+namespace `sack`. The package has 94 types and 213 functions. Platform backends are stubs.
 
 | Module | What it holds |
 |---|---|
@@ -613,6 +613,12 @@ pub struct Sprite {
     pub color: Color = Color.WHITE
     /// Higher draws on top.
     pub layer: i32 = 0
+    /// The part of the image that shows, such as one frame of a sheet.
+    pub area: Area = Area {}
+    /// 1 is one pixel a world unit. A negative number mirrors it.
+    pub scale: math.Vec2 = math.Vec2.ONE
+    /// Adds its light instead of covering what is behind it.
+    pub adds: bool = false
 }
 
 /// Where a 3D thing is, how it is turned and how big it is.
@@ -623,20 +629,36 @@ pub struct Transform3 {
     pub scale: f32 = 1.0
 }
 
+/// Models that every game has, 1 metre large and with their middle at the origin. `GROUND` is a square
+/// of 200 metres that faces up. They need no file.
+pub const BOX: Model = Model { path: "sack/box" }
+pub const BALL: Model = Model { path: "sack/ball" }
+pub const GROUND: Model = Model { path: "sack/ground" }
+
+/// The joints that bend a model: three rows for each. A game copies them from what animates it.
+pub struct Joints { pub rows: Vec<math.Vec4> = [] }
+
 /// The model a 3D thing is drawn with.
 @derive(Component)
 pub struct Mesh {
     pub model: Model
     pub color: Color = Color.WHITE
+    /// Empty shows a model with joints in its rest pose.
+    pub joints: Joints = Joints {}
 }
 
 /// A light. With `range` 0 it is a sun that shines along its transform's `-Z`. With a range it
-/// is a point light at its transform.
+/// is a point light at its transform, and with a `cone` too it is a spot light that shines along `-Z`.
+///
+/// A white wall that faces a sun of intensity 3 looks almost white. A lamp of intensity 3 does the same
+/// from 1 metre away, and a quarter of it from 2.
 @derive(Copy, Component)
 pub struct Light {
     pub color: Color = Color.WHITE
     pub intensity: f32 = 1.0
     pub range: f32 = 0.0
+    /// How wide a spot light opens, in degrees. 0 shines all around.
+    pub cone: f32 = 0.0
 }
 
 /// A perspective camera. The picture is seen from its entity's transform, looking at `target`.
@@ -646,6 +668,9 @@ pub struct Camera3 {
     /// Vertical field of view in degrees.
     pub fov: f32 = 60.0
 }
+
+/// A number that names this entity and no later one, for `Draw3.key`.
+pub fn Id.key(e: Id) -> u64
 
 /// Moves everything that has a velocity by one step.
 pub fn motion(mut transform: Store<Transform2>, velocity: Store<Velocity2>, time: Time)
@@ -1130,11 +1155,26 @@ pub struct ShapeStyle {
 @derive(Copy, Eq)
 pub enum Look2 { Image(u32), Shape(Shape2), Text(u32) }
 
+/// A part of an image, in its pixels from the top left. With `w` and `h` 0 it is the whole image.
+@derive(Copy, Eq, Show, Dump)
+pub struct Area {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
 /// One 2D draw, ready for an instance buffer.
 pub struct Draw2 {
     pub look: Look2
     pub pos: math.Vec2 = math.Vec2.ZERO
     pub rotation: f32 = 0.0
+    /// 1 draws a pixel of the image one world unit large. A negative number mirrors it.
+    pub scale: math.Vec2 = math.Vec2.ONE
+    /// The part of the image that shows.
+    pub area: Area = Area {}
+    /// Adds its light instead of covering what is behind it.
+    pub adds: bool = false
     pub color: Color = Color.WHITE
     /// Higher draws on top. Equal layers draw in the order they were added.
     pub layer: i32 = 0
@@ -1147,6 +1187,83 @@ pub struct Draw3 {
     pub rotation: math.Quat
     pub scale: f32
     pub color: Color
+    /// The same number each frame for the same thing, so a renderer knows where it was. `Id.key` gives
+    /// one. 0 means that nobody knows, and then it counts as standing still.
+    pub key: u64 = 0
+    /// Its joints in `Scene.joints`: the first row, and how many rows. None shows the rest pose.
+    pub first_joint: u32 = 0
+    pub joint_rows: u32 = 0
+}
+
+/// One line of text in the world.
+pub struct WorldText {
+    pub text: str
+    /// Its height in world units.
+    pub size: f32
+}
+
+/// The sky of a 3D picture: what is behind everything, and the light it sheds on it.
+@derive(Copy, Eq, Show, Dump)
+pub struct Sky {
+    /// Straight up.
+    pub top: Color = Color { r: 0.46, g: 0.6, b: 0.82, a: 1.0 }
+    /// At the horizon.
+    pub side: Color = Color { r: 0.8, g: 0.87, b: 0.94, a: 1.0 }
+    /// The colour of the land below the horizon. The sun and the sky light it, and it sends light back up.
+    pub ground: Color = Color { r: 0.55, g: 0.53, b: 0.5, a: 1.0 }
+    /// How bright the sky is. A night has little, such as 0.02.
+    pub light: f32 = 0.7
+}
+
+/// What a card shows.
+@derive(Copy, Eq)
+pub enum CardLook {
+    /// A round glow with no edge.
+    Soft
+    /// An image, by its place in the scene's table.
+    Image(u32)
+}
+
+/// A flat picture in 3D space, for effects: sparks, smoke, leaves. It faces the camera.
+@derive(Copy)
+pub struct Card {
+    pub pos: math.Vec3
+    pub size: f32 = 1.0
+    pub look: CardLook = CardLook.Soft
+    pub area: Area = Area {}
+    /// Its colour as linear light, which may be above 1, and how much it covers in `a`.
+    pub color: Color = Color.WHITE
+    /// Adds its light instead of covering what is behind it.
+    pub adds: bool = false
+    /// Its angle in radians, anticlockwise.
+    pub angle: f32 = 0.0
+    /// Draws it out along this path, as a streak.
+    pub along: math.Vec3 = math.Vec3.ZERO
+    /// The way it faces when it lies in the scene instead of facing the camera.
+    pub facing: math.Vec3 = math.Vec3.ZERO
+}
+
+/// One point of a band that faces the camera: ribbons and trails.
+@derive(Copy)
+pub struct BandPoint {
+    pub pos: math.Vec3
+    pub width: f32
+    /// Linear light, as in `Card`.
+    pub color: Color = Color.WHITE
+    /// Whether it continues the band from the point before it.
+    pub joins: bool = true
+    pub adds: bool = false
+}
+
+/// A soft ball of fog.
+@derive(Copy)
+pub struct Puff {
+    pub pos: math.Vec3
+    pub radius: f32
+    /// How much light it stops in one metre, in its middle.
+    pub density: f32 = 1.0
+    /// The light it sends back, linear.
+    pub color: Color = Color.WHITE
 }
 
 /// One light in the picture.
@@ -1179,11 +1296,65 @@ pub struct Scene {
     pub lights: Vec<Lamp> = []
     pub images: Vec<Image> = []
     pub models: Vec<Model> = []
+    /// Text that `Look2.Text` shows.
+    pub texts: Vec<WorldText> = []
+    pub sky: Sky = Sky {}
+    /// Multiplies all light in the 3D picture. 2 is one stop brighter.
+    pub exposure: f32 = 1.0
+    /// Three rows for each joint of every bent model.
+    pub joints: Vec<math.Vec4> = []
+    pub cards: Vec<Card> = []
+    pub bands: Vec<BandPoint> = []
+    pub puffs: Vec<Puff> = []
     // private state
 }
 
+/// An empty picture, for a tool or a test that draws without a game.
+pub fn Scene.new() -> Scene
+
 /// A filled shape: debug views, and art before there is art.
 pub fn Scene.shape(mut s: Scene, shape: Shape2, how: ShapeStyle = ShapeStyle {})
+
+@derive(Copy)
+pub struct TextStyle {
+    /// Its height in world units.
+    pub size: f32 = 20.0
+    pub color: Color = Color.WHITE
+    pub layer: i32 = 0
+    pub rotation: f32 = 0.0
+}
+
+/// Writes a line of text into the 2D world, with its middle at `pos`.
+pub fn Scene.text(mut s: Scene, text: str, pos: math.Vec2, how: TextStyle = TextStyle {})
+
+/// How a model is drawn.
+@derive(Copy)
+pub struct ModelStyle {
+    pub color: Color = Color.WHITE
+    /// See `Draw3.key`.
+    pub key: u64 = 0
+}
+
+/// Draws a model: `scene.model(FOX, sack.Transform3 {})`.
+pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyle = ModelStyle {})
+
+/// Bends the model that was drawn last: three rows for each of its joints, as `anim` makes them.
+pub fn Scene.bend(mut s: Scene, rows: [math.Vec4])
+
+/// Adds a light at a place. A sun shines along the place's `-Z`.
+pub fn Scene.light(mut s: Scene, light: Light, place: Transform3)
+
+/// Adds a sun that shines this way: `scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))`. The first one casts shadows.
+pub fn Scene.sun(mut s: Scene, toward: math.Vec3, light: Light = Light { intensity: 3.0 })
+
+/// Puts the 3D camera at `from_`, looking at `target`.
+pub fn Scene.look(mut s: Scene, from_: math.Vec3, target: math.Vec3)
+
+/// The place of `image` in the scene's table, for a `Card`.
+pub fn Scene.image(mut s: Scene, image: Image) -> u32
+
+/// Whether anything shows in 3D. A 2D game's picture then skips all of that work.
+pub fn Scene.has_space(s: Scene) -> bool
 
 /// How many times `image` is drawn.
 pub fn Scene.count(s: Scene, image: Image) -> u64

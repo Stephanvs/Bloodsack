@@ -1,0 +1,134 @@
+/// The stored pictures are 480 by 270, drawn on Direct3D 12 by `blood run gallery.main -- FOLDER --golden`.
+/// A backend matches when at most one pixel in a thousand differs by more than 6 of 255 in any channel.
+namespace gallery
+
+const NEAR: u8 = 6
+const MISSES: u64 = 1
+
+priv fn far_off(want: image.Image, got: image.Image) -> u64 fails { image.Error } { image.diff(want, got, image.DiffOptions.within(NEAR))?.mismatched }
+
+priv fn all_match(got: Vec<image.Image>) -> str needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let wrong = ""
+    for i in 0..NAMES.len() {
+        let want = image.decode(std.sys.Fs.read("examples/gallery/golden/${NAMES[i]}.png")?, image.Caps.default())?
+        let off = far_off(want, got[i])?
+        if off * 1000 > want.w.to_u64() * want.h.to_u64() * MISSES { wrong.push("${NAMES[i]}: $off pixels are off. ") }
+    }
+    wrong
+}
+
+priv fn every() -> Vec<sack.Scene> {
+    let out: Vec<sack.Scene> = []
+    for n in NAMES { if scene(n) is .Some(s) { out.push(s) } }
+    out
+}
+
+test "every scene matches its stored picture on Direct3D 12, with the validation layer and the checker silent" {
+    provide { platform.Native, gpu.Checked, std.sys.Host } { assert all_match(shoot(every(), backend: .Direct3d12, debug: true)?)? == "" }
+}
+
+test "every scene matches its stored picture on Vulkan, with the checker silent" {
+    provide { platform.Native, gpu.Checked, std.sys.Host } { assert all_match(shoot(every(), backend: .Vulkan)?)? == "" }
+}
+
+/// The comparison must be able to fail: a box that moved by a hand's width is another picture.
+test "a picture with one thing moved does not match" {
+    provide { platform.Native, std.sys.Host } {
+        let s = solids()
+        s.draws3[1].pos.x += 0.1
+        let want = image.decode(std.sys.Fs.read("examples/gallery/golden/solids.png")?, image.Caps.default())?
+        assert far_off(want, shoot([s], backend: .Direct3d12)?[0])? * 1000 > 480 * 270 * MISSES
+    }
+}
+
+/// `examples/gallery/golden/play_GAME.png` is what `blood run gallery.main -- play GAME --frames N --png PATH`
+/// saved.
+@timeout(ms: 180000)
+test "the example games draw their stored pictures: a first scene, a walking skinned hero, and the viewer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let folder = std.r#test.TempDir.with_prefix("gallery")?
+        defer folder.close()?
+        for x in [("first", 2u64), ("walk", 100u64), ("viewer", 40u64)] {
+            let png = folder.join("${x.0}.png")?
+            let options = options_for(x.0, frames: x.1, png: png.clone(), backend: .Direct3d12, debug: true)?
+            provide { platform.Native, platform.Desktop(options) } { play(x.0)? }
+            let got = image.decode(std.sys.Fs.read(png)?, image.Caps.default())?
+            let want = image.decode(std.sys.Fs.read("examples/gallery/golden/play_${x.0}.png")?, image.Caps.default())?
+            assert far_off(want, got)? * 1000 <= want.w.to_u64() * want.h.to_u64() * MISSES
+        }
+    }
+}
+
+test "the hero loads through the asset loader with his skin, his picture and 25 joints" {
+    let m = assets.read_gltf("hero", hero_glb()?, [])?
+    assert m.skins[0].joints.len() == 25 && m.images.len() == 1
+    let r = platform.read_model("hero.glb", hero_glb()?)?
+    assert r.parts.len() == 1 && r.pictures[0].width == 640 && !r.parts[0].joints.is_empty()
+    r.check("hero")?
+    // Every triangle faces the way its corners' normals point, so nothing shows its inside.
+    let p = r.parts[0]
+    let inward: u64 = 0
+    for i in 0..p.indices.len() / 3 {
+        let (a, b, c) = (p.indices[i * 3].to_u64(), p.indices[i * 3 + 1].to_u64(), p.indices[i * 3 + 2].to_u64())
+        let n = p.positions[b].sub(p.positions[a]).cross(p.positions[c].sub(p.positions[a]))
+        if n.dot(p.normals[a].add(p.normals[b]).add(p.normals[c])) < 0.0 { inward += 1 }
+    }
+    assert inward == 0
+}
+
+test "the energy table made on the GPU is the path tracer's" {
+    provide { platform.Native } {
+        assert energy_error(.Direct3d12)? < 0.01
+        assert energy_error(.Vulkan)? < 0.01
+    }
+}
+
+@timeout(ms: 180000)
+test "direct light follows the path tracer's formula at every pixel of thirty materials" {
+    provide { platform.Native } {
+        for b in [platform.Backend.Direct3d12, .Vulkan] {
+            let (mean, worst) = formula_error(b)?
+            assert mean < 0.003 && worst < 0.03
+        }
+    }
+}
+
+/// At this size the path tracer's own noise is large, so the measure is its distance to itself.
+test "a picture of direct light is no farther from the path tracer's than another run of the path tracer" {
+    provide { platform.Native } {
+        let .Some(s) = subject("spheres") else { return }
+        let mine = direct_light(s, 96, 64, 4, .Direct3d12)?
+        let world = reference.World.build(s)?
+        let how = reference.Options { width: 96, height: 64, samples: 64, bounces: 1 }
+        let truth = reference.render(world, how).picture(.Direct)
+        let again = reference.render(world, reference.Options { seed: 2, ..how }).picture(.Direct)
+        assert reference.compare(truth, mine, .High)?.flip < reference.compare(truth, again, .High)?.flip
+    }
+}
+
+@timeout(ms: 180000)
+test "the pass of the package doc makes the corners dark and leaves the middle, on both backends" {
+    for b in [platform.Backend.Direct3d12, .Vulkan] {
+        let plain = provide { platform.Native, gpu.Checked } { shoot([solids()], backend: b)?[0].clone() }
+        let dark = provide { platform.Native, gpu.Checked, Vignette } { shoot([solids()], backend: b)?[0].clone() }
+        let (corner, middle): (u64, u64) = ((5 * 480 + 5) * 4, (100 * 480 + 240) * 4)
+        assert dark.pixels[corner].to_u32() + 10 < plain.pixels[corner].to_u32()
+        // A tenth of a tenth of the way out, the pass takes less than one part in a hundred.
+        assert plain.pixels[middle].to_u32() - dark.pixels[middle].to_u32() <= 3
+    }
+}
+
+/// One ball drawn twice: as a model, and by a pass that has no mesh. The light on it, the shadow it casts,
+/// the shadow it receives and where a box cuts into it must all be the same.
+@timeout(ms: 180000)
+test "a surface that another pass draws is lit, shadowed and covered like the engine's own" {
+    for b in [platform.Backend.Direct3d12, .Vulkan] {
+        let model = provide { platform.Native, gpu.Checked } { shoot([around_the_orb(true)], backend: b)?[0].clone() }
+        let orb = provide { platform.Native, gpu.Checked, Orb } { shoot([around_the_orb(false)], backend: b)?[0].clone() }
+        let empty = provide { platform.Native, gpu.Checked } { shoot([around_the_orb(false)], backend: b)?[0].clone() }
+        // Without the ball almost four thousand pixels differ, so this can fail.
+        assert far_off(model, empty)? > 3000
+        // The model's outline has corners where the other is round.
+        assert far_off(model, orb)? < 130
+    }
+}

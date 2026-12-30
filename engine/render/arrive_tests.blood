@@ -1,0 +1,149 @@
+/// Models and images that arrive a part in each frame.
+namespace render
+
+/// `n` squares in a row, each with four corners of its own, and a picture of `side` by `side` pixels.
+priv fn quilt(n: u64, side: u32) -> Model {
+    let p = Part { positions: [], indices: [], normals: [], uvs: [] }
+    for i in 0..n {
+        let x = i.to_f32()
+        let first = p.positions.len().to_u32()
+        for k in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            p.positions.push(math.Vec3.new(x + k.0, k.1, 0.0))
+            p.normals.push(math.Vec3.Z)
+            p.uvs.push(math.Vec2.new(k.0, 1.0 - k.1))
+        }
+        for k in [0u32, 1, 2, 0, 2, 3] { p.indices.push(first + k) }
+    }
+    Model { parts: [p], materials: [Material { color_map: .Some(0) }], pictures: [Picture { width: side, height: side, rgba: Vec.filled((side * side * 4).to_u64(), 200) }] }
+}
+
+const QUILT: sack.Model = sack.Model { path: "quilt.glb" }
+
+priv fn hall() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.model(sack.GROUND, sack.Transform3 {})
+    s.model(QUILT, sack.Transform3 {})
+    s
+}
+
+/// The words of a model in the shared buffers, from its first vertex and its first index on.
+priv fn words_of(r: Renderer, g: gpu.Gpu, path: str, vertices: u32, indices: u32) -> Vec<u32> needs { gpu.Driver } fails { gpu.Error } {
+    let w = r.frame.world
+    let .Some(id) = w.names.get_view(path) else { return [] }
+    let piece = w.pieces[w.models[id.to_owned()].first]
+    let out = g.read_u32(w.vertices, piece.base_vertex.to_u32() * 8, vertices * 8)?
+    out.append_move(g.read_u32(w.bends, piece.base_vertex.to_u32() * 2, vertices * 2)?)
+    out.append_move(g.read_u32(w.indices, piece.first_index, indices)?)
+    out
+}
+
+priv fn draw_once(mut r: Renderer, mut g: gpu.Gpu, s: sack.Scene, t: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, s, t)
+    c.submit()?
+    if drawn is .Err(e) { fail e.clone() }
+}
+
+test "a large model arrives over many frames, shows nothing until it is whole, and is then the same as one added at once" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        // 160,000 vertices of 40 bytes, 240,000 indices, and a picture of 4 MB: 11.6 million bytes.
+        let big = quilt(40_000, 1024)
+        r.copy_per_frame = 1 << 20
+        r.expect_model(QUILT.path)
+        assert r.awaits(QUILT.path)
+        draw_once(mut r, mut g, hall(), t)?
+        assert r.missing().is_empty() && !r.has_model(QUILT.path)
+        r.bring_model(QUILT.path, big.pack(QUILT.path)?)
+        // A second one waits behind it and does not lose its place.
+        r.bring_model("small.glb", quilt(3, 4).pack("small.glb")?)
+        assert !r.awaits(QUILT.path) && r.arriving() == 2
+        let frames: u64 = 0
+        while r.arriving() > 0 {
+            assert !r.has_model(QUILT.path) || r.arriving() == 1
+            draw_once(mut r, mut g, hall(), t)?
+            assert r.missing().is_empty()
+            frames += 1
+        }
+        // Twelve frames of 1 MB, and one that only makes the large buffer for the vertices.
+        assert frames == 13
+        assert r.has_model(QUILT.path) && r.has_model("small.glb")
+
+        let other = Renderer.open(mut g)?
+        other.add_model(mut g, QUILT.path, big)?
+        other.add_model(mut g, "small.glb", quilt(3, 4))?
+        assert words_of(r, g, QUILT.path, 160_000, 240_000)? == words_of(other, g, QUILT.path, 160_000, 240_000)?
+        let small = words_of(r, g, "small.glb", 12, 18)?
+        assert small == words_of(other, g, "small.glb", 12, 18)?
+        // The second corner of the third square, one to the right and with its texture place.
+        assert small[9 * 8] == 3.0f32.to_bits() && small[9 * 8 + 3] == 1.0f32.to_bits()
+        other.close(g)
+        r.close(g)
+    }
+}
+
+test "a model that will not come is a pink box, and one that comes after all takes its place" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        r.expect_model(QUILT.path)
+        r.give_up_model(QUILT.path)
+        draw_once(mut r, mut g, hall(), t)?
+        assert r.missing() == [QUILT.path] && !r.awaits(QUILT.path)
+        r.bring_model(QUILT.path, quilt(1, 4).pack(QUILT.path)?)
+        draw_once(mut r, mut g, hall(), t)?
+        assert r.missing().is_empty()
+        r.close(g)
+    }
+}
+
+test "a model that is added at once while another one arrives leaves both whole" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let big = quilt(60_000, 4)
+        r.copy_per_frame = 1 << 20
+        r.bring_model(QUILT.path, big.pack(QUILT.path)?)
+        // One frame makes room for the vertices. Then another model of the same size takes that room.
+        draw_once(mut r, mut g, hall(), t)?
+        r.add_model(mut g, "other.glb", big)?
+        while r.arriving() > 0 { draw_once(mut r, mut g, hall(), t)? }
+        assert r.take_spent().len() == 1 && r.take_spent().is_empty()
+        let first = words_of(r, g, QUILT.path, 240_000, 360_000)?
+        assert first.len() == 240_000 * 10 + 360_000 && first == words_of(r, g, "other.glb", 240_000, 360_000)?
+        r.close(g)
+    }
+}
+
+test "an image arrives by rows, a second one of the name replaces it, and one of the wrong size is refused" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let s = sack.Scene.new()
+        let _ = s.image(sack.Image { path: "map.png" })
+        r.copy_per_frame = 1 << 20
+        r.expect_image("map.png")
+        for side in [1024u32, 512] {
+            r.bring_image("map.png", side, side, Vec.filled((side * side * 4).to_u64(), 9))?
+            let frames: u64 = 0
+            while r.arriving() > 0 {
+                draw_once(mut r, mut g, s, t)?
+                frames += 1
+            }
+            assert frames == (side * side * 4).to_u64() / (1 << 20)
+            let .Some(now) = r.frame.images.get_view("map.png") else { assert false; return }
+            assert now.width == side
+        }
+        assert (try r.bring_image("map.png", 2, 2, [1, 2, 3])).err() == .Some(gpu.Error { what: "add the image map.png", why: "it is 2 by 2 and has 3 bytes instead of 16" })
+        r.close(g)
+    }
+}

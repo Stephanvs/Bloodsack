@@ -1,0 +1,316 @@
+/// The simulator: a correct program passes, and each mistake is told in words that say what to do.
+namespace gpu
+
+priv fn vs(uniforms: u32 = 0, buffers: u32 = 0) -> Shader { Shader { name: "shape_vs", stage: .Vertex, dxil: [], spirv: [], uniforms, buffers } }
+priv fn fs(samplers: u32 = 0) -> Shader { Shader { name: "shape_fs", stage: .Fragment, dxil: [], spirv: [], samplers } }
+priv fn cs() -> Shader { Shader { name: "count_cs", stage: .Compute, dxil: [], spirv: [], write_buffers: 1 } }
+
+priv fn canvas(mut g: Gpu, side: u32 = 64) -> Texture needs { Driver } fails { Error } {
+    let t = g.texture(TextureSpec { width: side, height: side, uses: TextureUse { sampled: true, target: true } })?
+    g.name_texture(t, "canvas")
+    t
+}
+
+priv fn shape(mut g: Gpu, uniforms: u32 = 0, samplers: u32 = 0) -> Pipeline needs { Driver } fails { Error } {
+    g.pipeline(GraphicsSpec { vertex: vs(uniforms), fragment: fs(samplers), slots: [VertexSlot { attributes: [.F32x3] }], outputs: [Output { format: .Rgba8Srgb }] })?
+}
+
+/// A buffer with three corners in it.
+priv fn corners(mut g: Gpu, uses: BufferUse = BufferUse { vertex: true }) -> Buffer needs { Driver } fails { Error } {
+    let b = g.buffer(36, uses)?
+    g.name_buffer(b, "corners")
+    let staging = g.staging(1024)?
+    let c = g.commands()?
+    staging.f32s(g, b, 0, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    staging.flush(g, mut c)
+    c.submit()?
+    g.release_staging(move staging)
+    b
+}
+
+const CLEAR: Option<[f32; 4]> = .Some([0.0, 0.0, 0.0, 1.0])
+
+/// Draws one triangle with one thing wrong, and gives what `submit` said.
+priv fn draw_with(mut g: Gpu, b: Buffer, x: Pipeline, target: Texture, vertices: u32) -> Option<Error> needs { Driver } fails { Error } {
+    let c = g.commands()?
+    let pass = c.render([ColorTarget { texture: target, clear: CLEAR }])
+    pass.bind(x)
+    pass.vertices([b])
+    pass.draw(vertices)
+    pass.end()
+    (try c.submit()).err()
+}
+
+test "a triangle draws, and the buffer reads back what was uploaded" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        assert g.caps().driver == "sim"
+        let b = corners(mut g)?
+        let t = canvas(mut g)?
+        let x = shape(mut g)?
+        assert draw_with(mut g, b, x, t, 3)? is .None
+        assert g.read_f32(b, 3, 3)? == [1.0, 0.0, 0.0]
+        assert g.read_texture(t)?.len() == 64 * 64 * 4
+    }
+}
+
+test "a draw past the end of its vertices says how far it reads" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        let t = canvas(mut g)?
+        let x = shape(mut g)?
+        assert draw_with(mut g, b, x, t, 6)? == .Some(Error { what: "draw 6 vertices", why: "it reads 72 bytes of vertex buffer 0, which holds 36" })
+        // The mistake is told once, and the next list starts clean.
+        assert draw_with(mut g, b, x, t, 3)? is .None
+    }
+}
+
+test "a buffer that was released, never filled or made for something else is refused by name" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let t = canvas(mut g)?
+        let x = shape(mut g)?
+        let empty = g.buffer(36, vertex: true)?
+        g.name_buffer(empty, "empty")
+        assert draw_with(mut g, empty, x, t, 3)? == .Some(Error { what: "bind vertex buffers", why: "buffer `empty` has nothing in it yet. Upload to it, or run the pass that writes it, before this" })
+        let other = corners(mut g, storage: true)?
+        assert draw_with(mut g, other, x, t, 3)? == .Some(Error { what: "bind vertex buffers", why: "buffer `corners` was made without `vertex: true`. Add it where the buffer is made" })
+        let b = corners(mut g)?
+        g.release_buffer(b)
+        assert draw_with(mut g, b, x, t, 3)? == .Some(Error { what: "bind vertex buffers", why: "buffer `corners` was released. Release it after the last frame that uses it" })
+        // Twice is harmless.
+        g.release_buffer(b)
+    }
+}
+
+test "a draw without its uniform or its texture names the call that is missing" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        let t = canvas(mut g)?
+        let lit = shape(mut g, 1, 0)?
+        assert draw_with(mut g, b, lit, t, 3)? == .Some(Error { what: "draw 3 vertices", why: "shape_vs and shape_fs reads uniform 0, and nothing was put there. Call `c.vertex_uniform(0, ..)` before this" })
+        let painted = shape(mut g, 0, 2)?
+        assert draw_with(mut g, b, painted, t, 3)? == .Some(Error { what: "draw 3 vertices", why: "shape_vs and shape_fs uses 2 textures, and 0 are bound. Call `pass.textures` with all of them" })
+    }
+}
+
+test "a texture cannot be read before it is drawn, nor in the pass that draws it" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let t = canvas(mut g)?
+        let from_ = canvas(mut g)?
+        let s = g.sampler()?
+        let c = g.commands()?
+        let pass = c.render([ColorTarget { texture: t, clear: CLEAR }])
+        pass.textures([Sampled { texture: from_, sampler: s }])
+        pass.end()
+        assert (try c.submit()).err() == .Some(Error { what: "bind textures", why: "texture `canvas` has nothing in it yet. Upload to it, or run the pass that draws it, before this" })
+        let c = g.commands()?
+        c.render([ColorTarget { texture: t, clear: CLEAR }]).end()
+        let pass = c.render([ColorTarget { texture: t }])
+        pass.textures([Sampled { texture: t, sampler: s }])
+        pass.end()
+        assert (try c.submit()).err() == .Some(Error { what: "bind textures", why: "this pass writes the same texture it reads. End the pass and read it in the next one, or read a copy" })
+    }
+}
+
+test "a pipeline and a pass that disagree about their targets are told apart" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        let x = shape(mut g)?
+        let hdr = g.texture(TextureSpec { width: 8, height: 8, format: .Rgba16Float, uses: TextureUse { target: true } })?
+        let said = draw_with(mut g, b, x, hdr, 3)?
+        assert said == .Some(Error { what: "bind the pipeline of shape_vs and shape_fs", why: "it draws into Format.Rgba8Srgb, and the pass has Format.Rgba16Float. Make `outputs` and the pass's targets agree" })
+    }
+}
+
+test "passes do not nest, and an open one stops a submit" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let t = canvas(mut g)?
+        let words = g.buffer(16, compute_write: true)?
+        let c = g.commands()?
+        let pass = c.render([ColorTarget { texture: t, clear: CLEAR }])
+        let inner = c.compute([], [words])
+        inner.end()
+        pass.end()
+        assert (try c.submit()).err() == .Some(Error { what: "start a compute pass", why: "a pass is still open in these commands. Call `end` on it first" })
+    }
+}
+
+test "a compute pass writes exactly what its shader writes, and a later read may follow" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let words = g.buffer(16, compute_write: true, compute_read: true)?
+        let more = g.buffer(16, compute_write: true)?
+        let x = g.compute(cs())?
+        let c = g.commands()?
+        let pass = c.compute([], [words, more])
+        pass.bind(x)
+        pass.dispatch(1)
+        pass.end()
+        assert (try c.submit()).err() == .Some(Error { what: "dispatch 1 by 1 by 1 groups", why: "count_cs writes 0 textures and 1 buffers, and the pass was started with 0 and 2. Give `c.compute` exactly the ones it writes" })
+        let c = g.commands()?
+        let pass = c.compute([], [words])
+        pass.bind(x)
+        pass.dispatch(1)
+        pass.end()
+        let next = c.compute([], [more])
+        next.buffers([words])
+        next.end()
+        c.submit()?
+    }
+}
+
+test "swapped shaders, a flat array and a pipeline that is too large fail where they are made" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let swapped = try g.pipeline(GraphicsSpec { vertex: fs(), fragment: vs(), outputs: [Output { format: .Rgba8 }] })
+        assert swapped.err() == .Some(Error { what: "build the pipeline of shape_fs and shape_vs", why: "they are a Stage.Fragment and a Stage.Vertex shader. `vertex` and `fragment` may be swapped" })
+        let flat = try g.texture(TextureSpec { width: 8, height: 8, layers: 4 })
+        assert flat.err() == .Some(Error { what: "make a 8 by 8 Format.Rgba8Srgb texture", why: "it has 4 layers. Set `shape` to `.Array`, `.Volume` or `.Cube`" })
+        let large = try g.pipeline(GraphicsSpec { vertex: vs(0, 9), fragment: fs(), outputs: [Output { format: .Rgba8 }] })
+        assert large.err() == .Some(Error { what: "build the pipeline of shape_vs", why: "it uses 9 storage buffers, and every card allows 8. Split the pass, or put things together in one buffer" })
+        let mips = try g.texture(TextureSpec { width: 8, height: 8, mips: 5 })
+        assert mips.is_err()
+        assert g.texture(TextureSpec { width: 8, height: 8, mips: 4 })?.mips == 4
+    }
+}
+
+test "the window's picture can be drawn into until submit" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let from_ = canvas(mut g)?
+        let c = g.commands()?
+        c.render([ColorTarget { texture: from_, clear: CLEAR }]).end()
+        let screen = c.next_picture(simulated_surface()) ?? from_
+        assert screen != from_ && screen.format == .Bgra8Srgb
+        c.blit(from_, screen)
+        c.submit()?
+        let c = g.commands()?
+        c.blit(from_, screen)
+        assert (try c.submit()).is_err()
+    }
+}
+
+test "copies between buffers keep to both, and move the bytes" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        let to = g.buffer(64, vertex: true)?
+        let c = g.commands()?
+        c.copy_buffer(b, to, 8, from_at: 12, to_at: 4)
+        c.submit()?
+        assert g.read_f32(to, 0, 3)? == [0.0, 1.0, 0.0]
+        let c = g.commands()?
+        c.copy_buffer(b, to, 32, from_at: 12)
+        assert (try c.submit()).err() == .Some(Error { what: "copy 32 bytes between buffers", why: "the source holds 36 bytes" })
+    }
+}
+
+/// Puts 9 where the second corner's `x` was.
+priv fn overwrite(g: Gpu, b: Buffer) needs { Driver } fails { Error } {
+    let staging = g.staging(1024)?
+    let done = try put(g, mut staging, b)
+    g.release_staging(move staging)
+    done?
+}
+
+priv fn put(g: Gpu, mut staging: Staging, b: Buffer) needs { Driver } fails { Error } {
+    let c = g.commands()?
+    staging.f32s(g, b, 12, [9.0])
+    staging.flush(g, mut c)
+    c.submit()?
+}
+
+test "a download is on its way until more work was submitted, and keeps what the buffer held then" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        let d = g.download(b, 12, 4)?
+        let early = d.ready(g)
+        let changed = try overwrite(g, b)
+        let late = d.ready(g)
+        // 1.0, as it was when the download began.
+        assert d.take(g)? == [0, 0, 128, 63]
+        assert !early && late && changed.is_ok()
+        assert g.read_f32(b, 3, 1)? == [9.0]
+    }
+}
+
+test "a download past the end, from an empty buffer or from a released one is refused" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        match try g.download(b, 32, 8) {
+            .Ok(d) => { let _ = d.take(g)? }
+            .Err(e) => { assert e == Error { what: "download 8 bytes at 32", why: "the buffer holds 36 bytes" } }
+        }
+        let empty = g.buffer(16, compute_write: true)?
+        g.name_buffer(empty, "counters")
+        match try g.download(empty, 0, 16) {
+            .Ok(d) => { let _ = d.take(g)? }
+            .Err(e) => { assert e.why == "buffer `counters` has nothing in it yet. Submit the work that writes it first" }
+        }
+        g.release_buffer(b)
+        match try g.download(b, 0, 4) {
+            .Ok(d) => { let _ = d.take(g)? }
+            .Err(e) => { assert e.why == "buffer `corners` was released. Release it after the last download from it" }
+        }
+    }
+}
+
+test "a readback answers once, after more work was submitted, with what the buffer held when it was asked" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let b = corners(mut g)?
+        let r = Readback.new()
+        assert r.take(g)? is .None
+        r.ask(g, b, 3, 1)?
+        assert r.take(g)? is .None
+        overwrite(g, b)?
+        // An answer is on its way, so this asks for nothing.
+        r.ask(g, b, 0, 9)?
+        // The bits of 1.0, and not of the 9.0 that came later.
+        assert r.take(g)? == .Some([0x3f800000])
+        assert r.take(g)? is .None
+        r.ask(g, b, 3, 1)?
+        r.close(g)
+    }
+}
+
+test "rows of a texture must be whole and inside it" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        let t = g.texture(TextureSpec { width: 4, height: 4, format: .Rgba8 })?
+        let staging = g.staging(4096)?
+        let whole: Vec<u8> = Vec.filled(32, 1)
+        for (top, bytes, ok) in [(0u32, 32u64, true), (2, 32, true), (3, 32, false), (0, 20, false)] {
+            let c = g.commands()?
+            staging.rows(g, t, top, whole.view_of()[0..bytes])
+            staging.flush(g, mut c)
+            let sent = try c.submit()
+            assert sent.is_ok() == ok
+            if sent is .Err(e) { assert e.what == "upload rows of a 4 by 4 Format.Rgba8 image" && e.why == "$bytes bytes from row $top on are not whole rows inside it. A row has 16 bytes" }
+        }
+        g.release_staging(move staging)
+    }
+}

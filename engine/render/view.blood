@@ -1,0 +1,256 @@
+/// Where the picture is seen from, and the parts of the view that the sun's shadow maps cover.
+namespace render
+
+/// Metres to the nearest thing a picture shows. There is no farthest one: depth is `NEAR / distance`, so
+/// anything that draws with the same rule can share the engine's depth, such as `engine/vgeo`.
+pub const NEAR: f32 = 0.05
+
+/// The camera and light of one frame. Every shader reads it as `frame`, which `pass.slangh` describes.
+@derive(Copy)
+pub struct View {
+    pub to_clip: math.Mat4 = math.Mat4.IDENTITY
+    /// Without jitter. Last frame's never has any.
+    pub to_clip_now: math.Mat4 = math.Mat4.IDENTITY
+    pub to_clip_last: math.Mat4 = math.Mat4.IDENTITY
+    pub from_clip: math.Mat4 = math.Mat4.IDENTITY
+    pub to_view: math.Mat4 = math.Mat4.IDENTITY
+    pub eye: math.Vec3 = math.Vec3.ZERO
+    pub eye_last: math.Vec3 = math.Vec3.ZERO
+    pub fov: f32 = 1.0
+    pub width: u32 = 1
+    pub height: u32 = 1
+    /// How far this frame's picture is shifted, as a share of the picture. An antialiasing pass sets it.
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    pub time: f32 = 0.0
+    pub dt: f32 = 0.0
+    pub sun: Option<Sun> = .None
+    pub sky: sack.Sky = sack.Sky {}
+    /// What `hdr` is multiplied by, now and one frame ago.
+    pub exposure: f32 = 1.0
+    pub exposure_last: f32 = 1.0
+    pub frame: u32 = 0
+    /// False on the first frame and after a cut or a new size: what was kept is then of no use.
+    pub steady: bool = false
+    pub lights: u32 = 0
+}
+
+/// Light from very far away.
+@derive(Copy)
+pub struct Sun {
+    /// The way it shines.
+    pub toward: math.Vec3
+    /// Linear, on a surface that faces it.
+    pub light: math.Vec3
+    pub shadow: bool = true
+}
+
+/// A perspective view whose depth is `near / distance`: 1 at the near plane, and 0 infinitely far away.
+pub fn perspective(fov: f32, aspect: f32, near: f32) -> math.Mat4 {
+    let f = 1.0 / std.f32.tan(fov * 0.5)
+    math.Mat4.from_cols(
+        math.Vec4 { x: f / aspect, y: 0.0, z: 0.0, w: 0.0 }, math.Vec4 { x: 0.0, y: f, z: 0.0, w: 0.0 },
+        math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: -1.0 }, math.Vec4 { x: 0.0, y: 0.0, z: near, w: 0.0 },
+    )
+}
+
+/// A direction that is not along `v`, to turn a camera or a light about.
+priv fn up_for(v: math.Vec3) -> math.Vec3 { if v.y.abs() > 0.999 { math.Vec3.Z } else { math.Vec3.Y } }
+
+/// The view of a scene, following `last`.
+pub fn View.of(scene: sack.Scene, width: u32, height: u32, last: View, now: Moment) -> View {
+    let e = scene.eye
+    let toward = e.target.sub(e.pos).try_normalize() ?? math.Vec3.NEG_Z
+    let to_view = math.Mat4.look_to_rh(e.pos, toward, up_for(toward))
+    let fov = std.num.clamp(e.fov, 1.0, 170.0) * std.f32.PI / 180.0
+    let plain = perspective(fov, width.to_f32() / height.to_f32(), NEAR)
+    let shifted = plain
+    shifted.z_axis.x -= now.jitter.x * 2.0
+    shifted.z_axis.y += now.jitter.y * 2.0
+    let to_clip = shifted.mul(to_view)
+    let to_clip_now = plain.mul(to_view)
+    let steady = last.frame > 0 && last.width == width && last.height == height && !now.cut
+    View {
+        to_clip, to_clip_now, to_clip_last: if steady { last.to_clip_now } else { to_clip_now }
+        from_clip: to_clip.try_inverse() ?? math.Mat4.IDENTITY, to_view
+        eye: e.pos, eye_last: if steady { last.eye } else { e.pos }, fov, width, height, jitter: now.jitter
+        time: now.time, dt: now.time - last.time
+        sun: sun_of(scene), sky: scene.sky
+        exposure: scene.exposure, exposure_last: if steady { last.exposure } else { scene.exposure }
+        frame: last.frame + 1, steady, lights: 0
+    }
+}
+
+/// What a frame knows besides its scene.
+@derive(Copy)
+pub struct Moment {
+    /// Seconds since the start.
+    pub time: f32 = 0.0
+    /// The camera jumped, so last frame's textures are of no use.
+    pub cut: bool = false
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+}
+
+/// The brightest lamp without a range. It gets the shadow maps.
+priv fn sun_of(scene: sack.Scene) -> Option<Sun> {
+    let .Some(i) = sun_index(scene) else { return .None }
+    let l = scene.lights[i]
+    .Some(Sun { toward: l.toward.try_normalize() ?? math.Vec3.NEG_Y, light: light_of(l.light) })
+}
+
+priv fn sun_index(scene: sack.Scene) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..scene.lights.len() {
+        if scene.lights[i].light.range > 0.0 || scene.lights[i].light.intensity <= 0.0 { continue }
+        if best is .Some(k) && scene.lights[k].light.intensity >= scene.lights[i].light.intensity { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// A lamp's colour as linear light.
+priv fn light_of(l: sack.Light) -> math.Vec3 { math.Vec3.new(linear(l.color.r), linear(l.color.g), linear(l.color.b)).scale(l.intensity) }
+
+priv fn push_matrix(mut out: Vec<f32>, m: math.Mat4) { for x in gpu.matrix(m) { out.push(x) } }
+
+priv fn push4(mut out: Vec<f32>, v: math.Vec3, w: f32) { for x in [v.x, v.y, v.z, w] { out.push(x) } }
+
+priv fn sky_color(c: sack.Color, light: f32) -> math.Vec3 { math.Vec3.new(linear(c.r), linear(c.g), linear(c.b)).scale(light) }
+
+/// What the land below the horizon sends back of the light that falls on it.
+priv fn View.ground_light(v: View) -> math.Vec3 {
+    let sky = sky_color(v.sky.top, v.sky.light).lerp(sky_color(v.sky.side, v.sky.light), 0.4)
+    let sun = if v.sun is .Some(s) { s.light.scale(std.num.max(-s.toward.y, 0.0) / std.f32.PI) } else { math.Vec3.ZERO }
+    sky_color(v.sky.ground, 1.0).mul(sky.add(sun))
+}
+
+/// Differs whenever the light from all around does.
+@overflow(wrap)
+fn View.sky_key(v: View) -> u64 {
+    let g = v.ground_light()
+    let h: u64 = 14695981039346656037
+    for x in [v.sky.top.r, v.sky.top.g, v.sky.top.b, v.sky.side.r, v.sky.side.g, v.sky.side.b, g.x, g.y, g.z, v.sky.light] { h = (h ^ x.to_bits().to_u64()) * 1099511628211 }
+    h | 1
+}
+
+/// The numbers of `Frame` in `pass.slangh`, in its order.
+pub fn View.numbers(v: View) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(124)
+    for m in [v.to_clip, v.to_clip_now, v.to_clip_last, v.from_clip, v.to_view] { push_matrix(mut out, m) }
+    push4(mut out, v.eye, v.time)
+    push4(mut out, v.eye_last, v.dt)
+    for x in [v.width.to_f32(), v.height.to_f32(), 1.0 / v.width.to_f32(), 1.0 / v.height.to_f32()] { out.push(x) }
+    for x in [NEAR, 0.0, v.jitter.x, v.jitter.y] { out.push(x) }
+    let sun = v.sun ?? Sun { toward: math.Vec3.NEG_Y, light: math.Vec3.ZERO, shadow: false }
+    push4(mut out, sun.toward, if v.sun is .Some(_) { 1.0 } else { 0.0 })
+    push4(mut out, sun.light, if sun.shadow { 1.0 } else { 0.0 })
+    push4(mut out, sky_color(v.sky.top, v.sky.light), 0.0)
+    push4(mut out, sky_color(v.sky.side, v.sky.light), 0.0)
+    push4(mut out, v.ground_light(), 0.0)
+    for x in [v.exposure, v.exposure_last, v.frame.to_f32(), if v.steady { 1.0 } else { 0.0 }] { out.push(x) }
+    for x in [v.lights.to_f32(), 0.0, 0.0, 0.0] { out.push(x) }
+    out
+}
+
+/// The planes around what a matrix shows. A point is inside when `dot(n, p) + d >= 0` for all.
+@derive(Copy)
+pub struct Planes { pub all: [math.Vec4; 6] }
+
+priv fn row(m: math.Mat4, i: u64) -> math.Vec4 {
+    match i {
+        0 => math.Vec4 { x: m.x_axis.x, y: m.y_axis.x, z: m.z_axis.x, w: m.w_axis.x }
+        1 => math.Vec4 { x: m.x_axis.y, y: m.y_axis.y, z: m.z_axis.y, w: m.w_axis.y }
+        2 => math.Vec4 { x: m.x_axis.z, y: m.y_axis.z, z: m.z_axis.z, w: m.w_axis.z }
+        _ => math.Vec4 { x: m.x_axis.w, y: m.y_axis.w, z: m.z_axis.w, w: m.w_axis.w }
+    }
+}
+
+pub fn Planes.of(m: math.Mat4) -> Planes {
+    let (x, y, z, w) = (row(m, 0), row(m, 1), row(m, 2), row(m, 3))
+    let out = Planes { all: [w.add(x), w.sub(x), w.add(y), w.sub(y), z, w.sub(z)] }
+    for i in 0..6u64 {
+        let p = out.all[i]
+        let n = std.f32.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
+        // A view without a far plane has nothing here, which lets everything through.
+        out.all[i] = if n > 1e-9 { p.scale(1.0 / n) } else { math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1e30 } }
+    }
+    out
+}
+
+/// Whether any of a ball may be inside.
+@inline
+pub fn Planes.touch(p: Planes, at: math.Vec3, radius: f32) -> bool {
+    for q in p.all { if q.x * at.x + q.y * at.y + q.z * at.z + q.w < -radius { return false } }
+    true
+}
+
+/// How many parts of the view have a shadow map of their own.
+pub const PARTS: u64 = 4
+/// Texels along one side of a shadow map.
+pub const MAP_SIDE: u32 = 2048
+/// Metres from the camera to where shadows end.
+pub const SHADOW_REACH: f32 = 80.0
+/// The share of each part that blends into the next.
+const FADE: f32 = 0.1
+/// Metres toward the sun in which everything casts a shadow into the view.
+const CASTERS: f32 = 500.0
+
+/// The sun's shadow maps for one view.
+@derive(Copy)
+pub struct Shadows {
+    /// World to the clip space of each map. Depth is ordinary here: 0 near the sun.
+    pub to_clip: [math.Mat4; 4] = [math.Mat4.IDENTITY; 4]
+    pub ends: [f32; 4] = [0.0; 4]
+    /// The size of one texel in metres.
+    pub texels: [f32; 4] = [1.0; 4]
+}
+
+/// Fits the maps to the view. `nearest` and `farthest` are how far the scene reaches along the light,
+/// measured from the origin, so that a thing behind the camera still casts its shadow.
+///
+/// Each part is a ball around its piece of the view, so its size does not change when the camera turns,
+/// and it moves in whole texels. The edges of shadows therefore stand still.
+pub fn Shadows.fit(v: View, sun: Sun, nearest: f32) -> Shadows {
+    let out = Shadows {}
+    let across = std.f32.tan(v.fov * 0.5)
+    let wide = across * v.width.to_f32() / v.height.to_f32()
+    let slant = across * across + wide * wide
+    let back = math.Vec3.new(v.to_view.x_axis.z, v.to_view.y_axis.z, v.to_view.z_axis.z)
+    let from_: f32 = NEAR
+    for i in 0..PARTS {
+        let t = (i + 1).to_f32() / PARTS.to_f32()
+        let end = NEAR * std.f32.pow(SHADOW_REACH / NEAR, t) * 0.7 + (NEAR + (SHADOW_REACH - NEAR) * t) * 0.3
+        // The smallest ball around a slice of a pyramid has its middle on the axis.
+        let start = if i == 0 { from_ } else { from_ * (1.0 - FADE) }
+        let middle = std.num.min((start + end) * 0.5 * (1.0 + slant), end)
+        let radius = std.f32.ceil(std.f32.sqrt((end - middle) * (end - middle) + end * end * slant) * 16.0) / 16.0
+        let texel = radius * 2.0 / MAP_SIDE.to_f32()
+        let turn = math.Mat4.look_to_rh(math.Vec3.ZERO, sun.toward, up_for(sun.toward))
+        let at = turn.transform_point3(v.eye.sub(back.scale(middle)))
+        let x = std.f32.floor(at.x / texel) * texel
+        let y = std.f32.floor(at.y / texel) * texel
+        // The view looks along its -Z, so depth along the light is -z.
+        let deep = -at.z
+        // Things that other passes draw cast shadows too, and nobody asks how high they reach. Half a
+        // kilometre of room costs nothing: depth is still exact to a tenth of a millimetre.
+        let near = std.num.min(nearest, deep - radius - CASTERS)
+        out.to_clip[i] = math.Mat4.orthographic_rh_zo(x - radius, x + radius, y - radius, y + radius, near, deep + radius).mul(turn)
+        out.ends[i] = end
+        out.texels[i] = texel
+        from_ = end
+    }
+    out
+}
+
+/// The numbers of `Shadows` in `shadow.slangh`, in its order.
+pub fn Shadows.numbers(s: Shadows) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(76)
+    let to_place = math.Mat4.from_cols(
+        math.Vec4 { x: 0.5, y: 0.0, z: 0.0, w: 0.0 }, math.Vec4 { x: 0.0, y: -0.5, z: 0.0, w: 0.0 },
+        math.Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }, math.Vec4 { x: 0.5, y: 0.5, z: 0.0, w: 1.0 },
+    )
+    for m in s.to_clip { push_matrix(mut out, to_place.mul(m)) }
+    for x in s.ends { out.push(x) }
+    for x in s.texels { out.push(x) }
+    for x in [PARTS.to_f32(), MAP_SIDE.to_f32(), FADE, 0.0] { out.push(x) }
+    out
+}

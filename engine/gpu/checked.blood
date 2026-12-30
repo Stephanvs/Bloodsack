@@ -1,0 +1,654 @@
+/// Finding mistakes before the driver does, in words that say what to do.
+///
+/// `Checked` lies over any driver. It follows every resource, command list and pass. A wrong call never
+/// reaches the driver below. The first one is remembered, and `submit` fails with it.
+namespace gpu
+
+priv struct KnownBuffer {
+    name: str = ""
+    bytes: u32
+    uses: BufferUse
+    alive: bool = true
+    written: bool = false
+}
+
+priv struct KnownTexture {
+    name: str = ""
+    spec: TextureSpec
+    alive: bool = true
+    written: bool = false
+    /// A window's picture, which can only be drawn into.
+    lent: bool = false
+}
+
+/// What the draws with a pipeline must bring.
+priv struct KnownPipeline {
+    name: str
+    /// Samplers, storage textures, storage buffers and uniforms of the vertex, fragment and compute stage.
+    wants: [[u32; 4]; 3]
+    /// Bytes per step of each vertex slot, and whether it steps per instance.
+    slots: Vec<(u32, bool)> = []
+    outputs: Vec<Format> = []
+    depth: Option<Format> = .None
+    samples: u32 = 1
+    write_textures: u32 = 0
+    write_buffers: u32 = 0
+}
+
+priv struct List {
+    id: u64
+    failed: Option<Error> = .None
+    /// The pass that is open. 0 when none is.
+    open: u64 = 0
+    /// One bit per uniform slot that has data, for each stage.
+    pushed: [u32; 3] = [0, 0, 0]
+}
+
+priv struct Open {
+    id: u64
+    list: u64
+    compute: bool
+    /// What it writes, which nothing in it may read.
+    textures: Vec<u64> = []
+    buffers: Vec<u64> = []
+    outputs: Vec<Format> = []
+    depth: Option<Format> = .None
+    samples: u32 = 1
+    pipeline: u64 = 0
+    vertices: Vec<Buffer> = []
+    indices: Option<(Buffer, bool)> = .None
+    bound: [[u32; 3]; 3] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+}
+
+priv struct Ledger {
+    buffers: Map<u64, KnownBuffer> = Map.new()
+    textures: Map<u64, KnownTexture> = Map.new()
+    pipelines: Map<u64, KnownPipeline> = Map.new()
+    lists: Vec<List> = []
+    passes: Vec<Open> = []
+}
+
+priv fn drop_ledger(move held: std.sync.Shared<std.sync.Mutex<Ledger>>) { std.sync.Shared.release_mutex(move held) }
+
+priv fn stage_at(s: Stage) -> u64 { match s { .Vertex => 0, .Fragment => 1, .Compute => 2 } }
+
+priv fn stage_call(s: Stage, kind: u64) -> str {
+    match (s, kind) {
+        (.Vertex, 0) => "pass.vertex_textures"
+        (.Vertex, 2) => "pass.vertex_buffers"
+        (_, 0) => "pass.textures"
+        (_, 1) => "pass.storage_textures"
+        _ => "pass.buffers"
+    }
+}
+
+priv fn uniform_call(stage: u64) -> str { if stage == 0 { "vertex_uniform" } else if stage == 1 { "fragment_uniform" } else { "compute_uniform" } }
+
+priv fn called(name: str, id: u64, kind: str) -> str { if name.is_empty() { "$kind $id" } else { "$kind `$name`" } }
+
+/// Remembers the first mistake of a list. It gives false, so a check can end with it.
+priv fn Ledger.bad(mut s: Ledger, list: u64, what: str, why: str) -> bool {
+    for l in mut s.lists { if l.id == list && l.failed is .None { l.failed = .Some(Error { what: what.clone(), why: why.clone() }) } }
+    false
+}
+
+priv fn Ledger.list_of(s: Ledger, pass: u64) -> u64 {
+    for p in s.passes { if p.id == pass { return p.list } }
+    0
+}
+
+priv fn Ledger.pass_at(s: Ledger, pass: u64) -> Option<u64> { s.passes.find_index { p => p.id == pass } }
+
+/// Whether work may start on the list itself: no pass is open in it.
+priv fn Ledger.between(mut s: Ledger, list: u64, what: str) -> bool {
+    for l in s.lists {
+        if l.id == list && l.open != 0 { return s.bad(list, what, "a pass is still open in these commands. Call `end` on it first") }
+    }
+    true
+}
+
+/// How a buffer is about to be used.
+priv enum Need { Vertex, Index, Indirect, Storage, ComputeRead, ComputeWrite, Any }
+
+priv fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: str) -> bool {
+    let name = "buffer ${b.raw}"
+    let u = BufferUse {}
+    let written = false
+    if s.buffers.get_view(b.raw) is .Some(k) {
+        name = called(k.name, b.raw, "buffer")
+        if !k.alive { return s.bad(list, what, "$name was released. Release it after the last frame that uses it") }
+        u = k.uses
+        written = k.written
+    } else { return s.bad(list, what, "$name does not belong to this GPU") }
+    let (has, field) = match need {
+        .Vertex => (u.vertex, "vertex")
+        .Index => (u.index, "index")
+        .Indirect => (u.indirect, "indirect")
+        .Storage => (u.storage, "storage")
+        .ComputeRead => (u.compute_read, "compute_read")
+        .ComputeWrite => (u.compute_write, "compute_write")
+        .Any => (true, "")
+    }
+    if !has { return s.bad(list, what, "$name was made without `$field: true`. Add it where the buffer is made") }
+    if !written && !(need is .ComputeWrite) { return s.bad(list, what, "$name has nothing in it yet. Upload to it, or run the pass that writes it, before this") }
+    true
+}
+
+/// How a texture is about to be used.
+priv enum Look { Sampled, Target, Storage, ComputeRead, ComputeWrite }
+
+priv fn Ledger.texture_ok(mut s: Ledger, list: u64, t: Texture, look: Look, what: str) -> bool {
+    let name = "texture ${t.raw}"
+    let u = TextureUse {}
+    let written = false
+    if s.textures.get_view(t.raw) is .Some(k) {
+        name = called(k.name, t.raw, "texture")
+        if !k.alive { return s.bad(list, what, "$name was released. Release it after the last frame that uses it") }
+        u = k.spec.uses
+        written = k.written
+    } else { return s.bad(list, what, "$name does not belong to this GPU. A window's picture is gone after `submit`") }
+    let (has, field) = match look {
+        .Sampled => (u.sampled, "sampled")
+        .Target => (u.target, "target")
+        .Storage => (u.storage, "storage")
+        .ComputeRead => (u.compute_read, "compute_read")
+        .ComputeWrite => (u.compute_write || u.compute_read_write, "compute_write")
+    }
+    if !has { return s.bad(list, what, "$name was made without `$field: true`. Add it to `uses` where the texture is made") }
+    if !written && look is .Sampled | .Storage | .ComputeRead { return s.bad(list, what, "$name has nothing in it yet. Upload to it, or run the pass that draws it, before this") }
+    true
+}
+
+priv fn Ledger.mark_buffer(mut s: Ledger, id: u64) { let _ = s.buffers.modify(id) { mut k => k.written = true } }
+priv fn Ledger.mark_texture(mut s: Ledger, id: u64) { let _ = s.textures.modify(id) { mut k => k.written = true } }
+
+/// Nothing in a pass may read what the pass writes.
+priv fn Ledger.not_written_here(mut s: Ledger, at: u64, id: u64, texture: bool, what: str) -> bool {
+    let list = s.passes[at].list
+    let clash = if texture { s.passes[at].textures.contains(id) } else { s.passes[at].buffers.contains(id) }
+    if !clash { return true }
+    s.bad(list, what, "this pass writes the same ${if texture { "texture" } else { "buffer" }} it reads. End the pass and read it in the next one, or read a copy")
+}
+
+priv fn Ledger.begin_render(mut s: Ledger, list: u64, colors: [ColorTarget], depth: Option<DepthTarget>) -> bool {
+    let what = "start drawing"
+    if !s.between(list, what) { return false }
+    if colors.is_empty() && depth is .None { return s.bad(list, what, "there is nothing to draw into. Give it a colour target or a depth target") }
+    let size: Option<(u32, u32)> = .None
+    for t in colors {
+        if !s.texture_ok(list, t.texture, .Target, what) { return false }
+        if t.texture.format.is_depth() { return s.bad(list, what, "a ${t.texture.format} texture is a depth target. Pass it as `depth`") }
+        if t.mip >= t.texture.mips || t.layer >= t.texture.layers { return s.bad(list, what, "mip ${t.mip} of layer ${t.layer} does not exist. The texture has ${t.texture.mips} mips and ${t.texture.layers} layers") }
+        let here = (std.num.max(t.texture.width >> t.mip, 1), std.num.max(t.texture.height >> t.mip, 1))
+        if size is .Some(other) && other != here { return s.bad(list, what, "the targets differ in size: ${other.0} by ${other.1}, and ${here.0} by ${here.1}") }
+        size = .Some(here)
+        if t.resolve is .Some(r) && !s.texture_ok(list, r, .Target, what) { return false }
+    }
+    if depth is .Some(d) {
+        if !s.texture_ok(list, d.texture, .Target, what) { return false }
+        if !d.texture.format.is_depth() { return s.bad(list, what, "a ${d.texture.format} texture holds no depth. Use `Depth32`") }
+        if d.layer.to_u32() >= d.texture.layers { return s.bad(list, what, "layer ${d.layer} does not exist. The texture has ${d.texture.layers}") }
+        if size is .Some(other) && other != (d.texture.width, d.texture.height) { return s.bad(list, what, "the depth target is ${d.texture.width} by ${d.texture.height}, and the colour is ${other.0} by ${other.1}") }
+    }
+    true
+}
+
+priv fn Ledger.started(mut s: Ledger, move p: Open) {
+    for l in mut s.lists { if l.id == p.list { l.open = p.id } }
+    s.passes.push(p)
+}
+
+priv fn Ledger.opened_render(mut s: Ledger, id: u64, list: u64, colors: [ColorTarget], depth: Option<DepthTarget>) {
+    if id == 0 { return }
+    let p = Open { id, list, compute: false }
+    for t in colors {
+        p.textures.push(t.texture.raw)
+        p.outputs.push(t.texture.format)
+        if s.textures.get_view(t.texture.raw) is .Some(k) { p.samples = k.spec.samples }
+        if t.resolve is .Some(r) { p.textures.push(r.raw) }
+    }
+    if depth is .Some(d) {
+        p.textures.push(d.texture.raw)
+        p.depth = .Some(d.texture.format)
+        if s.textures.get_view(d.texture.raw) is .Some(k) { p.samples = k.spec.samples }
+    }
+    s.started(move p)
+}
+
+priv fn Ledger.ended(mut s: Ledger, pass: u64) {
+    let .Some(at) = s.pass_at(pass) else { return }
+    let list = s.passes[at].list
+    let textures = s.passes[at].textures.clone()
+    let buffers = s.passes[at].buffers.clone()
+    for id in textures { s.mark_texture(id) }
+    for id in buffers { s.mark_buffer(id) }
+    for l in mut s.lists { if l.id == list { l.open = 0 } }
+    s.passes.retain { p => p.id != pass }
+}
+
+priv fn Ledger.bind(mut s: Ledger, pass: u64, x: Pipeline) -> bool {
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    let why = ""
+    let what = "bind a pipeline"
+    if s.pipelines.get_view(x.raw) is .Some(k) {
+        what = "bind the pipeline of ${k.name}"
+        if k.outputs != s.passes[at].outputs { why = "it draws into ${formats(k.outputs)}, and the pass has ${formats(s.passes[at].outputs)}. Make `outputs` and the pass's targets agree" }
+        else if k.depth != s.passes[at].depth { why = "it tests depth in ${depth_name(k.depth)}, and the pass has ${depth_name(s.passes[at].depth)}. Make `depth` and the pass's depth target agree" }
+        else if k.samples != s.passes[at].samples { why = "it draws ${k.samples} samples a pixel, and the pass has ${s.passes[at].samples}" }
+    } else { why = "it does not belong to this GPU" }
+    if !why.is_empty() { return s.bad(list, what, why) }
+    s.passes[at].pipeline = x.raw
+    true
+}
+
+priv fn depth_name(f: Option<Format>) -> str { if f is .Some(d) { "$d" } else { "no depth target" } }
+
+priv fn formats(xs: Vec<Format>) -> str {
+    if xs.is_empty() { return "no colour" }
+    let all: Vec<str> = ["$f" for f in xs]
+    std.text.join(all, ", ")
+}
+
+/// Everything a draw or a dispatch must have: a pipeline, and as many resources as its shaders use.
+priv fn Ledger.ready(mut s: Ledger, at: u64, what: str) -> bool {
+    let list = s.passes[at].list
+    let id = s.passes[at].pipeline
+    if id == 0 { return s.bad(list, what, "no pipeline is bound. Call `pass.bind` first") }
+    let name = ""
+    let wants: [[u32; 4]; 3] = [[0; 4]; 3]
+    let writes: (u32, u32) = (0, 0)
+    if s.pipelines.get_view(id) is .Some(k) {
+        name = k.name.clone()
+        wants = k.wants
+        writes = (k.write_textures, k.write_buffers)
+    }
+    let kinds: [str; 3] = ["textures", "storage textures", "storage buffers"]
+    let stages: [Stage; 3] = [.Vertex, .Fragment, .Compute]
+    for stage in 0..3u64 {
+        for kind in 0..3u64 {
+            let (want, got) = (wants[stage][kind], s.passes[at].bound[stage][kind])
+            if got < want { return s.bad(list, what, "$name uses $want ${kinds[kind]}, and $got are bound. Call `${stage_call(stages[stage], kind)}` with all of them") }
+        }
+        let pushed: u32 = 0
+        for l in s.lists { if l.id == list { pushed = l.pushed[stage] } }
+        for slot in 0..wants[stage][3] {
+            if pushed & (1 << slot) == 0 { return s.bad(list, what, "$name reads uniform $slot, and nothing was put there. Call `c.${uniform_call(stage)}($slot, ..)` before this") }
+        }
+    }
+    if s.passes[at].compute {
+        let got = (s.passes[at].textures.len().to_u32(), s.passes[at].buffers.len().to_u32())
+        if got != writes { return s.bad(list, what, "$name writes ${writes.0} textures and ${writes.1} buffers, and the pass was started with ${got.0} and ${got.1}. Give `c.compute` exactly the ones it writes") }
+    }
+    true
+}
+
+/// Whether the vertex buffers reach far enough for a draw. `vertices` is `.None` when indices choose.
+priv fn Ledger.reaches(mut s: Ledger, at: u64, vertices: Option<u64>, instances: u64, what: str) -> bool {
+    let list = s.passes[at].list
+    let slots: Vec<(u32, bool)> = if s.pipelines.get_view(s.passes[at].pipeline) is .Some(k) { k.slots.clone() } else { [] }
+    if s.passes[at].vertices.len() < slots.len() { return s.bad(list, what, "the pipeline has ${slots.len()} vertex slots, and ${s.passes[at].vertices.len()} buffers are bound. Call `pass.vertices` with one for each") }
+    for i in 0..slots.len() {
+        let steps: Option<u64> = if slots[i].1 { .Some(instances) } else { vertices }
+        let .Some(n) = steps else { continue }
+        let want = n * slots[i].0.to_u64()
+        let have = s.passes[at].vertices[i].bytes.to_u64()
+        if want > have { return s.bad(list, what, "it reads $want bytes of vertex buffer $i, which holds $have") }
+    }
+    true
+}
+
+priv fn Ledger.draw(mut s: Ledger, pass: u64, vertices: u32, how: Draw) -> bool {
+    let what = "draw $vertices vertices"
+    let .Some(at) = s.pass_at(pass) else { return false }
+    s.ready(at, what) && s.reaches(at, .Some((how.first_vertex + vertices).to_u64()), (how.first_instance + how.instances).to_u64(), what)
+}
+
+priv fn Ledger.draw_indexed(mut s: Ledger, pass: u64, indices: u32, how: DrawIndexed) -> bool {
+    let what = "draw $indices indices"
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    if !s.ready(at, what) || !s.reaches(at, .None, (how.first_instance + how.instances).to_u64(), what) { return false }
+    let .Some(found) = s.passes[at].indices else { return s.bad(list, what, "no index buffer is bound. Call `pass.indices` first") }
+    let want = (how.first_index + indices).to_u64() * (if found.1 { 4 } else { 2 })
+    if want > found.0.bytes.to_u64() { return s.bad(list, what, "it reads $want bytes of the index buffer, which holds ${found.0.bytes}") }
+    true
+}
+
+priv fn Ledger.indirect(mut s: Ledger, pass: u64, args: Buffer, step: u32, count: u32, offset: u32, indexed: bool, what: str) -> bool {
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    if !s.ready(at, what) || !s.buffer_ok(list, args, .Indirect, what) || !s.not_written_here(at, args.raw, false, what) { return false }
+    if indexed && s.passes[at].indices is .None { return s.bad(list, what, "no index buffer is bound. Call `pass.indices` first") }
+    if offset % 4 != 0 { return s.bad(list, what, "the offset $offset is not a multiple of 4") }
+    let want = offset.to_u64() + count.to_u64() * step.to_u64()
+    if want > args.bytes.to_u64() { return s.bad(list, what, "it reads $want bytes of arguments, and the buffer holds ${args.bytes}") }
+    true
+}
+
+priv fn Ledger.bind_buffers(mut s: Ledger, pass: u64, stage: Stage, xs: [Buffer]) -> bool {
+    let what = "bind storage buffers"
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    for x in xs { if !s.buffer_ok(list, x, if stage == .Compute { .ComputeRead } else { .Storage }, what) || !s.not_written_here(at, x.raw, false, what) { return false } }
+    s.passes[at].bound[stage_at(stage)][2] = xs.len().to_u32()
+    true
+}
+
+priv fn Ledger.bind_textures(mut s: Ledger, pass: u64, stage: Stage, xs: [Sampled]) -> bool {
+    let what = "bind textures"
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    for x in xs { if !s.texture_ok(list, x.texture, .Sampled, what) || !s.not_written_here(at, x.texture.raw, true, what) { return false } }
+    s.passes[at].bound[stage_at(stage)][0] = xs.len().to_u32()
+    true
+}
+
+priv fn Ledger.bind_storage(mut s: Ledger, pass: u64, stage: Stage, xs: [Texture]) -> bool {
+    let what = "bind storage textures"
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    for x in xs { if !s.texture_ok(list, x, if stage == .Compute { .ComputeRead } else { .Storage }, what) || !s.not_written_here(at, x.raw, true, what) { return false } }
+    s.passes[at].bound[stage_at(stage)][1] = xs.len().to_u32()
+    true
+}
+
+priv fn Ledger.bind_vertices(mut s: Ledger, pass: u64, xs: [Buffer]) -> bool {
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    for x in xs { if !s.buffer_ok(list, x, .Vertex, "bind vertex buffers") { return false } }
+    s.passes[at].vertices = xs.to_vec()
+    true
+}
+
+priv fn Ledger.bind_indices(mut s: Ledger, pass: u64, b: Buffer, wide: bool) -> bool {
+    let .Some(at) = s.pass_at(pass) else { return false }
+    let list = s.passes[at].list
+    if !s.buffer_ok(list, b, .Index, "bind the index buffer") { return false }
+    s.passes[at].indices = .Some((b, wide))
+    true
+}
+
+priv fn Ledger.push_uniform(mut s: Ledger, list: u64, stage: Stage, slot: u32, numbers: u64) -> bool {
+    let what = "set a uniform"
+    if slot > 3 { return s.bad(list, what, "slot $slot does not exist. There are four, from 0 to 3") }
+    if numbers == 0 || numbers % 4 != 0 { return s.bad(list, what, "it has $numbers numbers. Give it four at a time, and fill up with zeros") }
+    for l in mut s.lists { if l.id == list { l.pushed[stage_at(stage)] |= 1 << slot } }
+    true
+}
+
+priv fn Ledger.begin_compute(mut s: Ledger, list: u64, textures: [TextureWrite], buffers: [Buffer]) -> bool {
+    let what = "start a compute pass"
+    if !s.between(list, what) { return false }
+    if textures.is_empty() && buffers.is_empty() { return s.bad(list, what, "it writes nothing. Give it the textures and buffers its shaders write") }
+    for t in textures {
+        if !s.texture_ok(list, t.texture, .ComputeWrite, what) { return false }
+        if t.mip >= t.texture.mips || t.layer >= t.texture.layers { return s.bad(list, what, "mip ${t.mip} of layer ${t.layer} does not exist. The texture has ${t.texture.mips} mips and ${t.texture.layers} layers") }
+    }
+    for b in buffers { if !s.buffer_ok(list, b, .ComputeWrite, what) { return false } }
+    true
+}
+
+priv fn Ledger.copy_in(mut s: Ledger, list: u64, buffers: [BufferCopy], textures: [TextureCopy]) -> bool {
+    let what = "copy uploads to the GPU"
+    if !s.between(list, what) { return false }
+    for b in buffers {
+        if s.buffers.get_view(b.to.raw) is .Some(k) && k.alive { s.mark_buffer(b.to.raw) } else { return s.bad(list, what, "a buffer was released before its upload was flushed") }
+    }
+    for t in textures {
+        if t.mip >= t.to.mips || t.layer >= t.to.layers { return s.bad(list, what, "mip ${t.mip} of layer ${t.layer} does not exist. The texture has ${t.to.mips} mips and ${t.to.layers} layers") }
+        if s.textures.get_view(t.to.raw) is .Some(k) && k.alive { s.mark_texture(t.to.raw) } else { return s.bad(list, what, "a texture was released before its upload was flushed") }
+    }
+    true
+}
+
+priv fn Ledger.copy_buffer(mut s: Ledger, list: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) -> bool {
+    let what = "copy $bytes bytes between buffers"
+    if !s.between(list, what) || !s.buffer_ok(list, from_, .Any, what) { return false }
+    if from_at.to_u64() + bytes.to_u64() > from_.bytes.to_u64() { return s.bad(list, what, "the source holds ${from_.bytes} bytes") }
+    if to_at.to_u64() + bytes.to_u64() > to.bytes.to_u64() { return s.bad(list, what, "the destination holds ${to.bytes} bytes") }
+    if from_.raw == to.raw { return s.bad(list, what, "it copies a buffer onto itself") }
+    s.mark_buffer(to.raw)
+    true
+}
+
+priv fn Ledger.make_mips(mut s: Ledger, list: u64, t: Texture) -> bool {
+    let what = "make the mips of a texture"
+    s.between(list, what) && s.texture_ok(list, t, .Sampled, what) && s.texture_ok(list, t, .Target, what)
+}
+
+priv fn Ledger.blit(mut s: Ledger, list: u64, from_: Texture, to: Texture) -> bool {
+    let what = "copy a picture"
+    if !s.between(list, what) || !s.texture_ok(list, from_, .Sampled, what) || !s.texture_ok(list, to, .Target, what) { return false }
+    if from_.raw == to.raw { return s.bad(list, what, "it copies a texture onto itself") }
+    s.mark_texture(to.raw)
+    true
+}
+
+/// Takes the list off the books and gives its first mistake.
+priv fn Ledger.submit(mut s: Ledger, list: u64) -> Option<Error> {
+    let _ = s.between(list, "submit")
+    let found: Option<Error> = .None
+    for l in s.lists { if l.id == list { found = l.failed.clone() } }
+    s.lists.retain { l => l.id != list }
+    s.passes.retain { p => p.list != list }
+    // The window takes its picture back.
+    for id in s.textures.keys_view().to_vec() { if s.textures.get_view(id) is .Some(k) && k.lent { let _ = s.textures.remove(id) } }
+    found
+}
+
+priv fn too_many(shader: Shader) -> Option<Error> {
+    let rows: [(u32, u32, str); 4] = [
+        (shader.samplers, 16, "sampled textures"), (shader.textures + shader.write_textures, 8, "storage textures"),
+        (shader.buffers + shader.write_buffers, 8, "storage buffers"), (shader.uniforms, 4, "uniforms"),
+    ]
+    for r in rows { if r.0 > r.1 { return .Some(Error { what: "build the pipeline of ${shader.name}", why: "it uses ${r.0} ${r.2}, and every card allows ${r.1}. Split the pass, or put things together in one buffer" }) } }
+    .None
+}
+
+priv fn wants_of(x: Shader) -> [u32; 4] { [x.samplers, x.textures, x.buffers, x.uniforms] }
+
+/// Checks every call on its way to the driver below it. `Sim` holds it, and it works over a real GPU
+/// too: `provide { platform.Native, gpu.Checked }`.
+pub layer Checked: Driver needs { Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<Ledger>> = std.sync.Shared.new_mutex(Ledger {});
+    defer drop_ledger(move held);
+
+    fn caps(device: u64) -> Caps { Driver.caps(device) }
+    fn supports(device: u64, format: Format, uses: TextureUse) -> bool { Driver.supports(device, format, uses) }
+    fn now_ns() -> u64 { Driver.now_ns() }
+    fn wait(device: u64) { Driver.wait(device) }
+    fn close(device: u64) { Driver.close(device) }
+
+    fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } {
+        let what = "make a buffer"
+        if bytes == 0 { fail Error { what, why: "it has 0 bytes" } }
+        if !(uses.vertex || uses.index || uses.indirect || uses.storage || uses.compute_read || uses.compute_write) { fail Error { what, why: "it has no use. Name one, such as `vertex: true`" } }
+        let id = Driver.make_buffer(device, bytes, uses)?
+        std.sync.Shared.with_mutex(held) { mut s => s.buffers.insert(id, KnownBuffer { bytes, uses }) }
+        id
+    }
+    fn make_texture(device: u64, spec: TextureSpec) -> u64 fails { Error } {
+        let what = "make a ${spec.width} by ${spec.height} ${spec.format} texture"
+        if spec.width == 0 || spec.height == 0 || spec.layers == 0 || spec.mips == 0 { fail Error { what, why: "its size, `layers` and `mips` must be at least 1" } }
+        if spec.width > 16384 || spec.height > 16384 { fail Error { what, why: "the largest side is 16384" } }
+        if spec.mips > 32 - std.num.max(spec.width, spec.height).leading_zeros() { fail Error { what, why: "it cannot have ${spec.mips} mips, because each is half as large as the one before" } }
+        if spec.shape == .Cube && (spec.layers != 6 || spec.width != spec.height) { fail Error { what, why: "a cube has 6 square layers" } }
+        if spec.layers > 1 && spec.shape == .Flat { fail Error { what, why: "it has ${spec.layers} layers. Set `shape` to `.Array`, `.Volume` or `.Cube`" } }
+        if !Driver.supports(device, spec.format, spec.uses) { fail Error { what, why: "this card cannot use the format in all the ways that `uses` names. Ask `Gpu.supports` and fall back to another" } }
+        let id = Driver.make_texture(device, spec)?
+        std.sync.Shared.with_mutex(held) { mut s => s.textures.insert(id, KnownTexture { spec }) }
+        id
+    }
+    fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error } { Driver.make_sampler(device, spec)? }
+    fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error } {
+        let name = "${spec.vertex.name} and ${spec.fragment.name}"
+        if spec.vertex.stage != .Vertex || spec.fragment.stage != .Fragment { fail Error { what: "build the pipeline of $name", why: "they are a ${spec.vertex.stage} and a ${spec.fragment.stage} shader. `vertex` and `fragment` may be swapped" } }
+        if spec.outputs.is_empty() && spec.depth is .None { fail Error { what: "build the pipeline of $name", why: "it draws into nothing. Set `outputs` or `depth`" } }
+        if spec.outputs.len() > 8 { fail Error { what: "build the pipeline of $name", why: "it has ${spec.outputs.len()} outputs, and every card allows 8" } }
+        if too_many(spec.vertex) is .Some(e) { fail e.clone() }
+        if too_many(spec.fragment) is .Some(e) { fail e.clone() }
+        let id = Driver.make_pipeline(device, spec)?
+        let known = KnownPipeline {
+            name, wants: [wants_of(spec.vertex), wants_of(spec.fragment), [0; 4]]
+            slots: [(x.pitch(), x.per_instance) for x in spec.slots], outputs: [x.format for x in spec.outputs]
+            depth: if spec.depth is .Some(d) { .Some(d.format) } else { .None }, samples: spec.samples
+        }
+        std.sync.Shared.with_mutex(held) { mut s => s.pipelines.insert(id, known.clone()) }
+        id
+    }
+    fn make_compute(device: u64, shader: Shader) -> u64 fails { Error } {
+        if too_many(shader) is .Some(e) { fail e.clone() }
+        let id = Driver.make_compute(device, shader)?
+        let known = KnownPipeline { name: shader.name.clone(), wants: [[0; 4], [0; 4], wants_of(shader)], write_textures: shader.write_textures, write_buffers: shader.write_buffers }
+        std.sync.Shared.with_mutex(held) { mut s => s.pipelines.insert(id, known.clone()) }
+        id
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { Error } { Driver.make_staging(device, bytes)? }
+    fn label(device: u64, kind: Kind, id: u64, name: str) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if kind == .Buffer { let _ = s.buffers.modify(id) { mut k => k.name = name.clone() } }
+            if kind == .Texture { let _ = s.textures.modify(id) { mut k => k.name = name.clone() } }
+        }
+        Driver.label(device, kind, id, name)
+    }
+    fn drop(device: u64, kind: Kind, id: u64) {
+        let first = std.sync.Shared.with_mutex(held) { mut s =>
+            let was = true
+            if kind == .Buffer {
+                let _ = s.buffers.modify(id) { mut k =>
+                    was = k.alive
+                    k.alive = false
+                }
+            }
+            if kind == .Texture {
+                let _ = s.textures.modify(id) { mut k =>
+                    was = k.alive
+                    k.alive = false
+                }
+            }
+            was
+        }
+        // Freeing something twice would crash some drivers.
+        if first { Driver.drop(device, kind, id) }
+    }
+
+    fn map(device: u64, staging: u64) -> u64 fails { Error } { Driver.map(device, staging)? }
+    fn put_bytes(at: u64, data: [u8]) { Driver.put_bytes(at, data) }
+    fn put_f32(at: u64, data: [f32]) { Driver.put_f32(at, data) }
+    fn put_u32(at: u64, data: [u32]) { Driver.put_u32(at, data) }
+    fn unmap(device: u64, staging: u64) { Driver.unmap(device, staging) }
+
+    fn read_buffer(device: u64, b: Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { Error } {
+        if offset.to_u64() + bytes.to_u64() > b.bytes.to_u64() { fail Error { what: "read $bytes bytes at $offset", why: "the buffer holds ${b.bytes} bytes" } }
+        Driver.read_buffer(device, b, offset, bytes)?
+    }
+    fn read_texture(device: u64, t: Texture, mip: u32, layer: u32) -> Vec<u8> fails { Error } {
+        if mip >= t.mips || layer >= t.layers { fail Error { what: "read a texture", why: "mip $mip of layer $layer does not exist. The texture has ${t.mips} mips and ${t.layers} layers" } }
+        Driver.read_texture(device, t, mip, layer)?
+    }
+
+    fn start_read(device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading fails { Error } {
+        let what = "download $bytes bytes at $offset"
+        if bytes == 0 || offset.to_u64() + bytes.to_u64() > b.bytes.to_u64() { fail Error { what, why: "the buffer holds ${b.bytes} bytes" } }
+        let why = std.sync.Shared.with_mutex(held) { mut s =>
+            if s.buffers.get_view(b.raw) is .Some(k) {
+                let name = called(k.name, b.raw, "buffer")
+                if !k.alive { "$name was released. Release it after the last download from it" }
+                else if !k.written { "$name has nothing in it yet. Submit the work that writes it first" }
+                else { "" }
+            } else { "the buffer does not belong to this GPU" }
+        }
+        if !why.is_empty() { fail Error { what, why } }
+        Driver.start_read(device, b, offset, bytes)?
+    }
+    fn is_read(device: u64, r: Reading) -> bool { Driver.is_read(device, r) }
+    fn finish_read(device: u64, r: Reading, bytes: u32) -> Vec<u8> fails { Error } { Driver.finish_read(device, r, bytes)? }
+
+    fn begin(device: u64) -> u64 fails { Error } {
+        let id = Driver.begin(device)?
+        std.sync.Shared.with_mutex(held) { mut s => s.lists.push(List { id }) }
+        id
+    }
+    fn submit(device: u64, c: u64, wait: bool) fails { Error } {
+        let found = std.sync.Shared.with_mutex(held) { mut s => s.submit(c) }
+        let sent = try Driver.submit(device, c, wait)
+        if found is .Some(e) { fail e.clone() }
+        sent?
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<Lent> fails { Error } {
+        let got = Driver.lend_picture(c, surface)?
+        if got is .Some(x) {
+            let spec = TextureSpec { width: x.width, height: x.height, uses: TextureUse { target: true } }
+            std.sync.Shared.with_mutex(held) { mut s => s.textures.insert(x.texture, KnownTexture { spec, lent: true, name: "the window's picture" }) }
+        }
+        got
+    }
+    fn copy_in(c: u64, staging: u64, buffers: [BufferCopy], textures: [TextureCopy]) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.copy_in(c, buffers, textures) }) { Driver.copy_in(c, staging, buffers, textures) }
+    }
+    fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.copy_buffer(c, from_, from_at, to, to_at, bytes) }) { Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
+    }
+    fn make_mips(c: u64, t: Texture) { if (std.sync.Shared.with_mutex(held) { mut s => s.make_mips(c, t) }) { Driver.make_mips(c, t) } }
+    fn blit(c: u64, from_: Texture, to: Texture) { if (std.sync.Shared.with_mutex(held) { mut s => s.blit(c, from_, to) }) { Driver.blit(c, from_, to) } }
+    fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.push_uniform(c, stage, slot, data.len()) }) { Driver.uniform_f32(c, stage, slot, data) }
+    }
+    fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.push_uniform(c, stage, slot, data.len()) }) { Driver.uniform_u32(c, stage, slot, data) }
+    }
+    fn group(c: u64, name: str) { Driver.group(c, name) }
+    fn end_group(c: u64) { Driver.end_group(c) }
+
+    fn begin_render(c: u64, colors: [ColorTarget], depth: Option<DepthTarget>) -> u64 {
+        if !(std.sync.Shared.with_mutex(held) { mut s => s.begin_render(c, colors, depth) }) { return 0 }
+        let id = Driver.begin_render(c, colors, depth)
+        std.sync.Shared.with_mutex(held) { mut s => s.opened_render(id, c, colors, depth) }
+        id
+    }
+    fn bind(p: u64, x: Pipeline) { if (std.sync.Shared.with_mutex(held) { mut s => s.bind(p, x) }) { Driver.bind(p, x) } }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { if p != 0 { Driver.viewport(p, x, y, w, h) } }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { if p != 0 { Driver.scissor(p, x, y, w, h) } }
+    fn bind_vertices(p: u64, xs: [Buffer]) { if (std.sync.Shared.with_mutex(held) { mut s => s.bind_vertices(p, xs) }) { Driver.bind_vertices(p, xs) } }
+    fn bind_indices(p: u64, b: Buffer, wide: bool) { if (std.sync.Shared.with_mutex(held) { mut s => s.bind_indices(p, b, wide) }) { Driver.bind_indices(p, b, wide) } }
+    fn bind_textures(p: u64, stage: Stage, xs: [Sampled]) { if (std.sync.Shared.with_mutex(held) { mut s => s.bind_textures(p, stage, xs) }) { Driver.bind_textures(p, stage, xs) } }
+    fn bind_storage_textures(p: u64, stage: Stage, xs: [Texture]) { if (std.sync.Shared.with_mutex(held) { mut s => s.bind_storage(p, stage, xs) }) { Driver.bind_storage_textures(p, stage, xs) } }
+    fn bind_buffers(p: u64, stage: Stage, xs: [Buffer]) { if (std.sync.Shared.with_mutex(held) { mut s => s.bind_buffers(p, stage, xs) }) { Driver.bind_buffers(p, stage, xs) } }
+    fn draw(p: u64, vertices: u32, how: Draw) { if (std.sync.Shared.with_mutex(held) { mut s => s.draw(p, vertices, how) }) { Driver.draw(p, vertices, how) } }
+    fn draw_indexed(p: u64, indices: u32, how: DrawIndexed) { if (std.sync.Shared.with_mutex(held) { mut s => s.draw_indexed(p, indices, how) }) { Driver.draw_indexed(p, indices, how) } }
+    fn draw_indirect(p: u64, args: Buffer, indexed: bool, count: u32, offset: u32) {
+        let ok = std.sync.Shared.with_mutex(held) { mut s => s.indirect(p, args, if indexed { 20 } else { 16 }, count, offset, indexed, "run $count draws from a buffer") }
+        if ok { Driver.draw_indirect(p, args, indexed, count, offset) }
+    }
+    fn end_render(p: u64) {
+        if p == 0 { return }
+        Driver.end_render(p)
+        std.sync.Shared.with_mutex(held) { mut s => s.ended(p) }
+    }
+
+    fn begin_compute(c: u64, textures: [TextureWrite], buffers: [Buffer]) -> u64 {
+        if !(std.sync.Shared.with_mutex(held) { mut s => s.begin_compute(c, textures, buffers) }) { return 0 }
+        let id = Driver.begin_compute(c, textures, buffers)
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if id != 0 { s.started(Open { id, list: c, compute: true, textures: [t.texture.raw for t in textures], buffers: [b.raw for b in buffers] }) }
+        }
+        id
+    }
+    fn bind_compute(p: u64, x: ComputePipeline) {
+        std.sync.Shared.with_mutex(held) { mut s => if s.pass_at(p) is .Some(at) { s.passes[at].pipeline = x.raw } }
+        if p != 0 { Driver.bind_compute(p, x) }
+    }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) {
+        let ok = std.sync.Shared.with_mutex(held) { mut s => if s.pass_at(p) is .Some(at) { s.ready(at, "dispatch $x by $y by $z groups") } else { false } }
+        if ok { Driver.dispatch(p, x, y, z) }
+    }
+    fn dispatch_indirect(p: u64, args: Buffer, offset: u32) {
+        if (std.sync.Shared.with_mutex(held) { mut s => s.indirect(p, args, 12, 1, offset, false, "dispatch from a buffer") }) { Driver.dispatch_indirect(p, args, offset) }
+    }
+    fn end_compute(p: u64) {
+        if p == 0 { return }
+        Driver.end_compute(p)
+        std.sync.Shared.with_mutex(held) { mut s => s.ended(p) }
+    }
+}

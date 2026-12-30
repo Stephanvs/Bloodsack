@@ -5,7 +5,7 @@ Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org).
 
 ## Status
 
-The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, four example games, two example modules, and a tool that prints a game's design. The package `platform` opens a window on Windows and draws 2D games in it. The renderer for 3D is being built.
+The engine's core exists. It is an entity component system in the package `sack`, with a headless runner, four example games, two example modules, and a tool that prints a game's design. The package `platform` opens a window on Windows. The package `render` draws what is in it: 2D games, and 3D scenes with materials, lamps, a sun with shadows, and a sky. Virtual geometry, air and GPU effects run on the same GPU contract. They do not share one frame with the renderer yet.
 
 The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
 
@@ -25,6 +25,8 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/phys2/` | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
 | `engine/nav/` | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
 | `engine/phys3/` | 3D rigid bodies: a solver, joints, triangle worlds, queries, and a character mover. A module in the namespace `phys3` |
+| `engine/gpu/` | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
+| `engine/render/` | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
 | `engine/platform/` | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
 | `engine/cine/` | Cameras for 2D and 3D, blends, shake, and cutscenes written as text. A module in the namespace `cine` |
 | `engine/replay/` | Records a run, plays it again exactly, and compares two runs. Namespace `replay` |
@@ -36,6 +38,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/vorbis/` | Decodes OGG Vorbis in pure Blood. Namespace `vorbis` |
 | `engine/gui/` | Menus and displays: layout, widgets, text in many scripts, gamepad focus, themes and translations. It carries the fonts Inter and Noto Sans Hebrew (OFL 1.1). Namespace `gui` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
+| `engine/render-refusals/` | The same for code that uses the GPU contract and the renderer, checked by `engine/render-refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
 | `examples/moving/` | A module for things that move. A module is a library package that owns its component storage |
@@ -50,15 +53,16 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
+| `examples/gallery/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
 | `examples/first_light/` | A small program that draws with the GPU, and Swarm in a window |
-| `tools/shaders/` | Compiles the Slang shaders of every package. Building a game does not need it |
+| `tools/shaders/` | Compiles the Slang shaders of every package for Direct3D 12 and Vulkan, and writes them into the package. Building a game does not need it |
 | `examples/cine_check/` | Camera rides and a cutscene, drawn as picture strips and measured |
 | `examples/worlds_check/` | Draws and measures terrain, tile maps, a dungeon and a streamed world made with `engine/worlds` |
 | `examples/vgeo_check/` | Flies through a canyon of 842 million triangles, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png) shows it |
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
 | `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
-| `examples/harbour/` | A small scene with a model, pictures, music, sounds, actions and a save, all loaded from files |
+| `examples/harbour/` | A harbour at night in 3D: models with shadows, lamps, music, sounds, actions and a save, all loaded from files |
 | `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |
 | `examples/saltglass_fight/`, `examples/saltglass_level/`, `examples/saltglass_play/` | Its damage module, its levels, and a program that lets a bot play it |
 | `examples/walkers/` | An imported character that walks over ground, slopes and stairs with its feet planted |

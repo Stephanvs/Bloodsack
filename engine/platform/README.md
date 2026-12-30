@@ -40,6 +40,17 @@ A moment holds the input of the whole run, because a run can only be built from 
 - A name must have the same capitals as the file. Windows would find it anyway, and Linux would not.
 - Every file that cannot be read is named once on the error stream, with what to do.
 
+## Pictures and models
+
+- A game names a picture or a model, and the host loads the file: `cx.scene.model(sack.Model { path: "models/fox.glb" }, ..)`, a `sack.Mesh` or a `sack.Sprite`. Nothing has to be loaded first.
+- Models are glTF 2.0, `.glb` or `.gltf`, with their pictures inside or beside them. `sack bake` and `sack pack` write a baked form, and the host reads that one when it is there.
+- A second thread reads and decodes models, so a large one holds up neither music nor levels. The renderer then copies 8 MB to the graphics card in each frame. Until a model is whole nothing is drawn for it.
+- The first picture waits up to two seconds for what it shows, so a game does not begin with holes.
+- A pink box stands for a model that cannot be shown, and pink and black squares for a picture. The error stream says why.
+- `DesktopOptions.models` and `.pictures` take what a game makes in code. `platform.read_model` reads a model for a tool or a test.
+
+`render.Renderer` draws the picture. To add a pass of your own, name its layer between the two: `provide { platform.Native, Vignette, platform.Desktop(..) }`. The package doc of `engine/render` shows one.
+
 ## Sound
 
 - `cx.audio.play(HIT)` loads and plays a WAV or FLAC file.
@@ -53,28 +64,35 @@ A moment holds the input of the whole run, because a run can only be built from 
 
 ## Draw with the GPU
 
+The calls belong to `engine/gpu`, the engine's own contract. This package opens the device and implements the contract's service, `gpu.Driver`, with SDL. `platform.Native` holds that layer, and no SDL type leaves this package.
+
 ```blood
-let gpu = platform.Gpu.open(p, debug: true)?
-let buffer = gpu.buffer(4096, vertex: true, compute_write: true)?
-let c = gpu.commands()?
-let pass = c.render([platform.ColorTarget { texture, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+let g = platform.open_gpu(p, debug: true)?
+let buffer = g.buffer(4096, vertex: true, compute_write: true)?
+let c = g.commands()?
+let pass = c.render([gpu.ColorTarget { texture, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
 pass.bind(pipeline)
 pass.draw(3)
 pass.end()
 c.submit()?
 ```
 
+- Call the device `g`. A variable called `gpu` hides the package of that name.
+- `sh engine/gpu/from_platform.sh FILE...` moves a pass that was written against the old `platform.Gpu`.
+
 - The compiler refuses a pass without `end` and commands without `submit`.
 - Recording never fails on the spot. `submit` reports the first thing that went wrong.
 - `Gpu.close` releases every resource.
 - With `debug: true`, `Platform.complaints` lists what SDL and the validation layer found. A test asserts that it is empty.
+- `provide { platform.Native, gpu.Checked }` checks every call and says what to do about a mistake. `gpu.Sim` does the same without a GPU.
 
 ## Shaders
 
 `tools/shaders` compiles Slang and writes a function per entry point into `shaders.blood`. That function carries the code for both backends and the resource counts, so nobody counts bindings.
 
 - Take instance data from a per-instance vertex attribute, not from `SV_InstanceID`.
-- Pass `depth_fs()` as the fragment shader of a depth-only pass. NVIDIA's Vulkan driver 621.47 crashes on an empty one.
+- Pass `gpu.depth_fs()` as the fragment shader of a depth-only pass. NVIDIA's Vulkan driver 621.47 crashes on an empty one.
+- Do not open a window on Vulkan in a process that has opened Direct3D 12 with `debug: true`. NVIDIA's Vulkan driver 621.47 shows windows through Direct3D, and the debug layer then stops the program.
 - Anisotropic filtering differs between backends. Turn it off in pictures that a test compares.
 
 ## What SDL's GPU API cannot do

@@ -1,0 +1,284 @@
+/// The renderer: it turns a `sack.Scene` into a picture.
+namespace render
+
+/// Everything the renderer keeps between frames.
+///
+/// ```
+/// let r = render.Renderer.open(mut g)?
+/// r.add_model(mut g, "models/fox.glb", fox)?
+/// r.draw(mut g, mut c, scene, picture)?
+/// ```
+pub struct Renderer {
+    pub frame: Frame
+    /// The name of a texture to show instead of the finished picture, such as `depth`. Empty shows the
+    /// picture.
+    pub show: str = ""
+    /// Seconds since the start, for passes that move by themselves. Whoever draws sets it.
+    pub time: f32 = 0.0
+    /// The camera has jumped: this frame uses nothing of the last one. It is false again after `draw`.
+    pub cut: bool = false
+    /// Shows 2D images in whole pixels, for pixel art.
+    pub pixel_art: bool = false
+    /// Shifts the picture by a part of a pixel, for an antialiasing pass. As a share of the picture.
+    pub jitter: math.Vec2 = math.Vec2.ZERO
+    /// Bytes of models and images that one frame copies to the GPU, of what `bring_model` and
+    /// `bring_image` took in. 8 MB, unless whoever draws changes it.
+    pub copy_per_frame: u64 = 8388608
+    priv queue: Vec<Arrival> = []
+    priv spent: Vec<Packed> = []
+    /// What was promised and is not in the queue yet.
+    priv awaited: Vec<str> = []
+    /// Staging memory for the queue, while there is one.
+    priv dock: Option<gpu.Staging> = .None
+}
+
+/// Builds what every frame needs. Pipelines are built by the first frame that uses them.
+pub fn Renderer.open(mut g: gpu.Gpu) -> Renderer needs { gpu.Driver } fails { gpu.Error } {
+    let blank = g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Rgba8 })?
+    let clear = g.texture(gpu.TextureSpec { width: 1, height: 1 })?
+    let staging = g.staging(1024)?
+    let c = g.commands()?
+    staging.image(g, blank, [255, 255, 255, 255])
+    staging.image(g, clear, [0, 0, 0, 0])
+    staging.flush(g, mut c)
+    let sent = try c.submit()
+    g.release_staging(move staging)
+    sent?
+    let r = Renderer { frame: Frame {
+        world: World.open(mut g)?, smooth: g.sampler()?, sharp: g.sampler(smooth: false)?, tiled: g.sampler(repeat: true, anisotropy: 1.0)?
+        compare: g.sampler(compare: .Some(.LessEqual))?, flat: Flat.open(mut g, .Rgba8Srgb)?, cards: Cards.open(mut g)?, picture: blank, blank, clear
+    } }
+    r.add_model(mut g, sack.BOX.path, Model.box())?
+    r.add_model(mut g, sack.BALL.path, Model.ball_of())?
+    r.add_model(mut g, sack.GROUND.path, Model.ground())?
+    r
+}
+
+/// Releases what the GPU does not own.
+pub fn Renderer.close(move r: Renderer, g: gpu.Gpu) needs { gpu.Driver } {
+    let Renderer { frame, dock, .. } = move r
+    if dock is .Some(open) { g.release_staging(open) }
+    let Frame { world, flat, cards, .. } = move frame
+    world.close(g)
+    flat.close(g)
+    cards.close(g)
+}
+
+/// Shows a texture of the caller's wherever the scene names `path`. The caller keeps it alive.
+pub fn Renderer.use_image(mut r: Renderer, path: str, t: gpu.Texture) {
+    r.frame.made.retain { x => x != path }
+    let _ = r.frame.images.put(path.clone(), t)
+}
+
+pub fn Renderer.has_image(r: Renderer, path: str) -> bool { r.frame.images.contains(path) }
+pub fn Renderer.has_model(r: Renderer, path: str) -> bool { r.frame.world.has(path) }
+
+/// A texture of the last frame by its name, to read back in a test or a tool. Set `show` to the name
+/// first, or a later pass may have used its memory again.
+pub fn Renderer.texture(r: Renderer, name: str) -> Option<gpu.Texture> {
+    for i in 0..r.frame.order.needs.len() {
+        if r.frame.order.needs[i].make.name != name { continue }
+        let h = r.frame.held[r.frame.slots[i]]
+        return if h.other is .Some(_) { h.other } else { h.texture }
+    }
+    .None
+}
+
+/// Models that the last scene drew and nobody has added. Pink boxes stand in for them.
+pub fn Renderer.missing(r: Renderer) -> Vec<str> { r.frame.world.missing.clone() }
+
+/// The passes of the last frame in their order, as text.
+pub fn Renderer.plan(r: Renderer) -> str { r.frame.order.text() }
+
+/// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
+pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    r.begin(mut g, mut c, scene, picture)?
+    for i in 0..r.frame.order.passes.len() {
+        if !r.frame.due(i) { continue }
+        r.frame.record(mut g, mut c, i)?
+    }
+    r.finish(mut g, mut c)?
+}
+
+/// What comes before the passes: the plan, its textures, and this frame's numbers.
+priv fn Renderer.begin(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    if picture.format != .Rgba8Srgb { fail gpu.Error { what: "draw a scene", why: "the picture is ${picture.format}. Make it `.Rgba8Srgb` with `sampled` and `target`, and copy it to a window with `c.blit`" } }
+    let last = r.frame.view
+    r.frame.picture = picture
+    r.frame.background = scene.background
+    r.frame.view = View.of(scene, picture.width, picture.height, last, time: r.time, cut: r.cut, jitter: r.jitter)
+    r.cut = false
+    let plan = Plan { space: scene.has_space(), width: picture.width, height: picture.height, sky_key: r.frame.view.sky_key() }
+    Passes.list(mut plan)
+    if !plan.passes.any({ p => p.writes.contains(PICTURE) }) {
+        fail wrong("no pass writes `picture`. A layer's `list` must end with `render.Passes.list(mut plan)`, so that the engine's own passes are there too")
+    }
+    let order = plan.order()?
+    if !r.show.is_empty() {
+        let found = false
+        for n in mut order.needs {
+            if n.make.name != r.show { continue }
+            found = true
+            n.stays = true
+            n.sampled = true
+        }
+        if !found { fail wrong("there is no texture `${r.show}` to show. The frame has: ${names_of(order)}") }
+    }
+    r.frame.prepare(mut g, order, last.width != picture.width || last.height != picture.height)?
+
+    r.take_in(mut g, mut c)?
+    let images: Vec<gpu.Texture> = []
+    for x in scene.images { images.push(if r.frame.images.get_view(x.path) is .Some(t) { t.to_owned() } else { r.frame.blank }) }
+    if plan.space {
+        r.frame.world.gather(mut g, mut c, scene, mut r.frame.view)?
+        r.frame.cards.gather(scene, images, r.frame.view)
+        r.frame.cards.send(mut g, mut c)?
+    }
+    r.frame.flat.blocky = r.pixel_art
+    r.frame.flat.lay_out(scene, images, math.Vec2.new(picture.width.to_f32(), picture.height.to_f32()))
+    r.frame.flat.upload(mut g, mut c)?
+    let numbers = r.frame.view.numbers()
+    c.vertex_uniform(0, numbers)
+    c.fragment_uniform(0, numbers)
+    c.compute_floats(0, numbers)
+}
+
+/// What comes after the passes: a texture to look at, and the change to the next frame.
+priv fn Renderer.finish(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if !r.show.is_empty() { r.frame.show(mut g, mut c, r.show)? }
+    r.frame.turn()
+}
+
+priv fn names_of(o: Order) -> str {
+    let all: Vec<str> = [n.make.name.clone() for n in o.needs if n.make.bytes == 0]
+    std.text.join(all, ", ")
+}
+
+/// Whether a pass runs in this frame. A pass with a `key` runs when the key is new.
+priv fn Frame.due(mut f: Frame, i: u64) -> bool {
+    let p = f.order.passes[i]
+    if p.key == 0 { return true }
+    let same = if f.keys.get_view(p.name) is .Some(k) { k.to_owned() == p.key } else { false }
+    if !same { let _ = f.keys.put(p.name.clone(), p.key) }
+    !same
+}
+
+/// Records one pass.
+priv fn Frame.record(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, i: u64) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    f.at = i
+    f.name = f.order.passes[i].name.clone()
+    c.group(f.name)
+    let done = try Passes.run(mut g, mut c, mut f)
+    c.end_group()
+    done?
+    if std.mem.take(mut f.said) is .Some(e) { fail e.clone() }
+}
+
+/// Draws one texture of the frame over the picture.
+priv fn Frame.show(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, name: str) needs { gpu.Driver } fails { gpu.Error } {
+    let found: Option<gpu.Texture> = .None
+    let layers: u32 = 1
+    for i in 0..f.order.needs.len() {
+        if f.order.needs[i].make.name == name {
+            found = f.held[f.slots[i]].texture
+            layers = f.order.needs[i].make.layers
+        }
+    }
+    let .Some(t) = found else { fail gpu.Error { what: "show `$name`", why: "it is a buffer, not a texture" } }
+    let one: Vec<gpu.Output> = [gpu.Output { format: .Rgba8Srgb }]
+    let x = if layers > 1 { f.pipeline(mut g, "show layers") { => gpu.GraphicsSpec { vertex: cover_vs(), fragment: show_layers_fs(), outputs: one.clone() } }? } else { f.pipeline(mut g, "show") { => gpu.GraphicsSpec { vertex: cover_vs(), fragment: show_fs(), outputs: one.clone() } }? }
+    let kind: f32 = if name == "depth" { 1.0 } else if name == "surface" { 2.0 } else if name == "motion" { 3.0 } else if name == "albedo" { 4.0 } else { 0.0 }
+    c.fragment_uniform(1, [kind, 0.0, 0.0, 0.0])
+    let p = c.render([gpu.ColorTarget { texture: f.picture, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+    p.bind(x)
+    p.textures([gpu.Sampled { texture: t, sampler: f.sharp }])
+    p.draw(3)
+    p.end()
+}
+
+/// Draws a scene into a new picture and reads it back: rows from the top, four sRGB bytes a pixel. It
+/// waits for the GPU, so it is for tests and tools.
+pub fn Renderer.snapshot(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, width: u32, height: u32) -> Vec<u8> needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let t = g.texture(gpu.TextureSpec { width, height, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, scene, t)
+    let sent = try c.submit()
+    let pixels = try { if drawn is .Err(e) { fail e.clone() }; sent?; g.read_texture(t)? }
+    g.release_texture(t)
+    pixels?
+}
+
+/// What one pass costs.
+pub struct PassTime {
+    pub name: str
+    /// Recording it, in milliseconds.
+    pub cpu_ms: f32
+    /// Running it on the GPU, in milliseconds.
+    pub gpu_ms: f32
+}
+
+/// Measures every pass of a scene. SDL reads no GPU clocks, so each pass runs alone: once, and then
+/// `repeats` more times in one list. The difference, divided by `repeats`, is the pass without the cost
+/// of handing it over. The result is the median of five such pairs. Other programs that use the GPU add
+/// to it.
+///
+/// Three rows are not passes. `(gather)` is the CPU's work before them. `(all)` is every pass of one frame
+/// after another, measured the same way, so it should be near the sum of the others. `(empty)` is how long
+/// the program waits for a list with nothing in it, which is what the subtraction takes out.
+pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 8) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let out: Vec<PassTime> = []
+    let c = g.commands()?
+    let start = g.now_ns()
+    let ready = try r.begin(mut g, mut c, scene, picture)
+    let gathered = g.now_ns() - start
+    let sent = try c.submit_and_wait(g)
+    ready?
+    sent?
+    out.push(PassTime { name: "(gather)", cpu_ms: ms(gathered), gpu_ms: 0.0 })
+    let count = r.frame.order.passes.len()
+    for i in 0..count { out.push(r.frame.measured(mut g, i, i + 1, r.frame.order.passes[i].name.clone(), repeats)?) }
+    // The tables with a key are not part of every frame.
+    let first: u64 = 0
+    while first < count && r.frame.order.passes[first].key != 0 { first += 1 }
+    out.push(r.frame.measured(mut g, first, count, "(all)", std.num.max(repeats / 4, 2))?)
+    let empty: Vec<u64> = []
+    for _ in 0..9 { empty.push(r.frame.timed(mut g, 0, 0, 0)?.1) }
+    empty.sort()
+    out.push(PassTime { name: "(empty)", cpu_ms: 0.0, gpu_ms: ms(empty[4]) })
+    r.frame.turn()
+    out
+}
+
+priv fn ms(ns: u64) -> f32 { (ns.to_f64() / 1000000.0).to_f32() }
+
+/// The passes from `from_` up to `to`, measured as `Renderer.measure` describes.
+priv fn Frame.measured(mut f: Frame, mut g: gpu.Gpu, from_: u64, to: u64, name: str, repeats: u32) -> PassTime needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let gpu_ns: Vec<u64> = []
+    let cpu_ns: Vec<u64> = []
+    for _ in 0..5 {
+        let one = f.timed(mut g, from_, to, 1)?
+        let many = f.timed(mut g, from_, to, 1 + repeats)?
+        cpu_ns.push(one.0)
+        gpu_ns.push((many.1 - std.num.min(one.1, many.1)) / repeats.to_u64())
+    }
+    cpu_ns.sort()
+    gpu_ns.sort()
+    PassTime { name: name.clone(), cpu_ms: ms(cpu_ns[2]), gpu_ms: ms(gpu_ns[2]) }
+}
+
+/// Nanoseconds to record some passes `times` times, and from handing the work over until it is done.
+priv fn Frame.timed(mut f: Frame, mut g: gpu.Gpu, from_: u64, to: u64, times: u32) -> (u64, u64) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let numbers = f.view.numbers()
+    c.vertex_uniform(0, numbers)
+    c.fragment_uniform(0, numbers)
+    c.compute_floats(0, numbers)
+    let start = g.now_ns()
+    let done = try { for _ in 0..times { for i in from_..to { f.record(mut g, mut c, i)? } } }
+    let recorded = g.now_ns()
+    let sent = try c.submit_and_wait(g)
+    let finished = g.now_ns()
+    if done is .Err(e) { fail e.clone() }
+    sent?
+    (recorded - start, finished - recorded)
+}

@@ -1,0 +1,282 @@
+/// The renderer without a GPU: every call it makes is checked, and the records it uploads are read back.
+namespace render
+
+/// Turns the corners of the picture dark. It is the example of the package doc.
+pub layer Vignette: Passes needs { Passes, gpu.Driver } {
+    fn list(mut plan: Plan) {
+        if plan.space { plan.pass("vignette", at: .Lens, writes: ["hdr"]) }
+        Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } {
+        if f.name != "vignette" { return Passes.run(mut g, mut c, mut f)? }
+        f.cover(mut g, mut c, blend: .Multiply, numbers: [0.4, 0.0, 0.0, 0.0]) { combine_like() }?
+    }
+}
+
+priv fn combine_like() -> gpu.Shader { gpu.Shader { name: "vignette_fs", stage: .Fragment, dxil: [], spirv: [], uniforms: 2 } }
+
+/// Lists a pass that reads something nobody makes.
+priv layer Lost: Passes needs { Passes } {
+    fn list(mut plan: Plan) {
+        plan.pass("glow", at: .Lens, reads: ["bright"], writes: ["hdr"])
+        Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } { Passes.run(mut g, mut c, mut f)? }
+}
+
+/// Lists a pass and forgets to draw it.
+priv layer Idle: Passes needs { Passes } {
+    fn list(mut plan: Plan) {
+        plan.pass("idle", at: .Lens, writes: ["hdr"])
+        Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } { Passes.run(mut g, mut c, mut f)? }
+}
+
+/// Forgets to hand `list` on, so the engine's passes are gone.
+priv layer Greedy: Passes needs { Passes } {
+    fn list(mut plan: Plan) { plan.pass("greedy", at: .Lens) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } { Passes.run(mut g, mut c, mut f)? }
+}
+
+/// Uses a texture that it did not list.
+priv layer Sly: Passes needs { Passes, gpu.Driver } {
+    fn list(mut plan: Plan) {
+        plan.pass("sly", at: .Lens, writes: ["hdr"])
+        Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } {
+        if f.name != "sly" { return Passes.run(mut g, mut c, mut f)? }
+        let _ = f.texture("depth")
+    }
+}
+
+/// Keeps what it makes, and reads last frame's.
+priv layer Steady: Passes needs { Passes, gpu.Driver } {
+    fn list(mut plan: Plan) {
+        plan.pass("steady", at: .Lens, reads: ["hdr", "steady.last"], makes: [Make { name: "steady", keep: true }])
+        Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } {
+        if f.name != "steady" { return Passes.run(mut g, mut c, mut f)? }
+        assert f.texture("steady") != f.texture("steady.last")
+        f.cover(mut g, mut c, .{}) { gpu.Shader { name: "steady_fs", stage: .Fragment, dxil: [], spirv: [], samplers: 2, uniforms: 1 } }?
+    }
+}
+
+priv fn world(n: u64 = 3) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.model(sack.GROUND, sack.Transform3 {})
+    for i in 0..n { s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 2.0 - 2.0, 0.5, 0.0) }, key: i + 1) }
+    s.light(sack.Light { intensity: 3.0 }, sack.Transform3 { rotation: math.Quat.from_rotation_x(-1.0) })
+    s
+}
+
+priv fn target(mut g: gpu.Gpu, width: u32 = 320, height: u32 = 180) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    g.texture(gpu.TextureSpec { width, height, uses: gpu.TextureUse { sampled: true, target: true } })?
+}
+
+/// Draws a scene once in the simulator, and gives the first mistake.
+priv fn try_draw(mut r: Renderer, mut g: gpu.Gpu, s: sack.Scene, t: gpu.Texture) -> Option<str> needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, s, t)
+    let sent = try c.submit()
+    if drawn is .Err(e) { return .Some("${e.what}: ${e.why}") }
+    if sent is .Err(e) { return .Some("${e.what}: ${e.why}") }
+    .None
+}
+
+test "a 3D scene draws through the engine's passes without a mistake, frame after frame" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        for _ in 0..3 { assert try_draw(mut r, mut g, world(), t)? is .None }
+        assert r.plan().starts_with("Prepare: energy: nothing -> +energy\nPrepare: environment: nothing -> +environment\nShadow: shadow: nothing -> +shadow\n")
+        assert r.plan().contains("Tone: tone: hdr -> picture\nOverlay: overlay: nothing -> picture\n")
+        // A new size makes new textures, and the frame after it is whole again.
+        let small = target(mut g, 200, 100)?
+        assert try_draw(mut r, mut g, world(), small)? is .None
+        assert !r.frame.view.steady
+        assert try_draw(mut r, mut g, world(), small)? is .None
+        assert r.frame.view.steady
+        r.close(g)
+    }
+}
+
+test "a 2D scene skips everything 3D" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = sack.Scene.new()
+        s.shape(sack.Shape2.circle(math.Vec2.ZERO, 10.0))
+        assert try_draw(mut r, mut g, s, t)? is .None
+        assert r.plan() == "Tone: clear: nothing -> picture\nOverlay: overlay: nothing -> picture\n"
+        r.close(g)
+    }
+}
+
+test "a pass from outside takes its place by its name alone" {
+    provide { gpu.Sim, Engine, Vignette } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        assert try_draw(mut r, mut g, world(), t)? is .None
+        assert r.plan().contains("Lens: vignette: nothing -> hdr\nTone: tone: hdr -> picture\n")
+        r.close(g)
+    }
+}
+
+test "last frame's texture is there from the first frame on" {
+    provide { gpu.Sim, Engine, Steady } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        for _ in 0..3 { assert try_draw(mut r, mut g, world(), t)? is .None }
+        r.close(g)
+    }
+}
+
+test "each mistake in a pass is told by its name with what to do" {
+    provide { gpu.Sim, Engine, Lost } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        assert try_draw(mut r, mut g, world(), t)? == .Some("plan the frame: pass `glow` reads `bright`, and no pass makes it. Add the pass that does, or leave `bright` out")
+        r.close(g)
+    }
+    provide { gpu.Sim, Engine, Idle } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        assert try_draw(mut r, mut g, world(), t)? == .Some("draw the pass `idle`: no layer draws it. The layer that lists `idle` must also draw it in `run`, where `f.name` is that name")
+        r.close(g)
+    }
+    provide { gpu.Sim, Engine, Greedy } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        assert try_draw(mut r, mut g, world(), t)? == .Some("plan the frame: no pass writes `picture`. A layer's `list` must end with `render.Passes.list(mut plan)`, so that the engine's own passes are there too")
+        r.close(g)
+    }
+    provide { gpu.Sim, Engine, Sly } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        assert try_draw(mut r, mut g, world(), t)? == .Some("draw the pass `sly`: it uses `depth`, which it does not declare. Add `depth` to `reads`, `writes` or `makes` in `list`")
+        r.close(g)
+    }
+}
+
+test "an instance on the GPU holds where it is, where it was, its ball, key and colour" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = sack.Scene.new()
+        s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(1.0, 2.0, 3.0), scale: 2.0 }, key: (7 << 32) | 5, color: sack.Color.rgb(1.0, 0.0, 0.0))
+        assert try_draw(mut r, mut g, s, t)? is .None
+        s.draws3[0].pos.x = 1.5
+        assert try_draw(mut r, mut g, s, t)? is .None
+        let f = g.read_f32(r.frame.world.instances, 0, 40)?
+        assert f[0..12].to_vec() == [2.0, 0.0, 0.0, 1.5, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0]
+        assert f[12..24].to_vec() == [2.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0]
+        // Half the diagonal of a cube of side 2.
+        assert f[24..27].to_vec() == [1.5, 2.0, 3.0] && (f[27] - 1.7320508).abs() < 0.0001
+        assert g.read_u32(r.frame.world.instances, 30, 2)? == [5, 7]
+        assert f[36..40].to_vec() == [1.0, 0.0, 0.0, 1.0]
+        r.close(g)
+    }
+}
+
+test "things keep their past when others appear before them" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        let one = sack.Scene.new()
+        one.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(4.0, 0.0, 0.0) }, key: 9)
+        assert try_draw(mut r, mut g, one, t)? is .None
+        let two = sack.Scene.new()
+        two.model(sack.BOX, sack.Transform3 {}, key: 3)
+        two.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(5.0, 0.0, 0.0) }, key: 9)
+        assert try_draw(mut r, mut g, two, t)? is .None
+        assert g.read_f32(r.frame.world.instances, 40 + 3, 1)? == [5.0]
+        assert g.read_f32(r.frame.world.instances, 40 + 15, 1)? == [4.0]
+        // One that is new was where it is.
+        assert g.read_f32(r.frame.world.instances, 15, 1)? == [0.0]
+        r.close(g)
+    }
+}
+
+test "what lies behind the camera is not drawn, and still casts its shadow" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = sack.Scene.new()
+        s.look(math.Vec3.new(0.0, 1.0, 5.0), math.Vec3.new(0.0, 1.0, 0.0))
+        s.model(sack.BOX, sack.Transform3 {})
+        s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 7.0) })
+        // The sun shines from behind the camera along the view.
+        s.light(sack.Light { intensity: 1.0 }, sack.Transform3 {})
+        assert try_draw(mut r, mut g, s, t)? is .None
+        assert r.frame.world.shown_in(0) == 1
+        assert r.frame.world.shown_in(1) == 2
+        r.close(g)
+    }
+}
+
+test "a damaged model is refused with the part and the reason" {
+    let m = Model.box()
+    m.parts[0].indices[4] = 99
+    assert (try m.check("crate")).err() == .Some(gpu.Error { what: "add the model crate", why: "part 0 has the index 99, and only 24 vertices" })
+    let m = Model.box()
+    m.materials[0].color_map = .Some(0)
+    assert (try m.check("crate")).err() == .Some(gpu.Error { what: "add the model crate", why: "material 0 shows picture 0, and there are 0" })
+}
+
+test "built-in shapes face outward and have the triangles they promise" {
+    for m in [Model.box(), Model.ball_of(0.5, 8), Model.ground(4.0)] {
+        for p in m.parts {
+            for i in 0..p.indices.len() / 3 {
+                let (a, b, c) = (p.indices[i * 3].to_u64(), p.indices[i * 3 + 1].to_u64(), p.indices[i * 3 + 2].to_u64())
+                let n = p.positions[b].sub(p.positions[a]).cross(p.positions[c].sub(p.positions[a]))
+                assert n.dot(p.normals[a].add(p.normals[b]).add(p.normals[c])) > 0.0
+            }
+        }
+    }
+    assert Model.ball_of(0.5, 8).parts[0].indices.len() == 4 * 8 * 7 * 3
+}
+
+/// The rule of glTF, and of the path tracer the renderer is measured with. With the wrong sign, bumps are
+/// lit from below.
+test "on built-in shapes the tangent runs along U, and the second axis up the picture" {
+    for m in [Model.box(), Model.ball_of(0.5, 12), Model.ground(4.0)] {
+        let p = m.parts[0]
+        for i in 0..p.indices.len() / 3 {
+            let (a, b, c) = (p.indices[i * 3].to_u64(), p.indices[i * 3 + 1].to_u64(), p.indices[i * 3 + 2].to_u64())
+            let (e, f) = (p.positions[b].sub(p.positions[a]), p.positions[c].sub(p.positions[a]))
+            let (s, t) = (p.uvs[b].sub(p.uvs[a]), p.uvs[c].sub(p.uvs[a]))
+            let area = s.x * t.y - t.x * s.y
+            // The triangle's own directions of growing U and V.
+            let along_u = e.scale(t.y).sub(f.scale(s.y)).scale(1.0 / area)
+            let along_v = f.scale(s.x).sub(e.scale(t.x)).scale(1.0 / area)
+            let tangent = p.tangents[a].truncate()
+            assert tangent.dot(along_u) > 0.0
+            assert p.normals[a].cross(tangent).scale(p.tangents[a].w).dot(along_v) < 0.0
+        }
+    }
+}

@@ -1,0 +1,126 @@
+/// How a frame feels when a large model arrives: `blood run --release gallery.main -- arrive`.
+///
+/// A game runs by the real clock, unseen. After one second it names a model of a million triangles with a
+/// picture of 4096 by 4096 pixels, as a file in its asset folder. The host reads and decodes it on a
+/// thread and copies it a part at a time. The report shows the longest frame. The same run with a model of
+/// 24 triangles comes first, to compare with.
+namespace gallery.arrive
+
+const STATUE: sack.Model = sack.Model { path: "models/statue.glb" }
+
+@derive(sack.World)
+pub struct Square {
+    pub ids: sack.Entities = sack.Entities.new()
+}
+
+/// The step in which the game names the model first.
+const FROM: u64 = 60
+
+impl sack.Game for Square {
+    fn start(mut cx: sack.Ctx) -> Square { Square {} }
+
+    fn draw(w: Square, mut cx: sack.Ctx) {
+        let turn = cx.time.now.to_f32() * 0.4
+        cx.scene.look(math.Vec3.new(std.f32.sin(turn) * 4.0, 2.2, std.f32.cos(turn) * 4.0), math.Vec3.new(0.0, 1.0, 0.0))
+        cx.scene.sun(math.Vec3.new(-0.6, -1.0, -0.4))
+        cx.scene.model(sack.GROUND, sack.Transform3 {})
+        if cx.time.tick >= FROM { cx.scene.model(STATUE, sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 0.0) }) }
+    }
+}
+
+priv fn png(x: image.Image) -> Vec<u8> { image.png_encode(x) catch { _ => [] } }
+
+/// A ball with ridges: `rows` by twice as many squares, and a picture of `side` pixels.
+priv fn statue(rows: u32, side: u32) -> Vec<u8> {
+    let ball = render.Model.ball_of(1.0, rows)
+    let points: Vec<f32> = []
+    let places: Vec<f32> = []
+    for p in ball.parts[0].positions {
+        let ridge = 1.0 + 0.03 * std.f32.sin(p.y * 40.0) * std.f32.cos(std.f32.atan2(p.z, p.x) * 24.0)
+        for v in [p.x * ridge, p.y * ridge, p.z * ridge] { points.push(v) }
+    }
+    for t in ball.parts[0].uvs { for v in [t.x, t.y] { places.push(v) } }
+    let pixels: Vec<u8> = Vec.with_capacity((side * side * 4).to_u64())
+    for y in 0..side { for x in 0..side { for v in [(x >> 4).to_u8() ^ (y >> 4).to_u8(), 160u8, (y >> 5).to_u8(), 255] { pixels.push(v) } } }
+    let w = assets.GltfWriter.new()
+    let p = w.floats("VEC3", points)
+    let u = w.floats("VEC2", places)
+    let i = w.words("SCALAR", ball.parts[0].indices)
+    let view = w.view(png(image.Image { w: side, h: side, pixels }))
+    w.add("\"images\":[{\"bufferView\":$view,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0}}]")
+    w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$p,\"TEXCOORD_0\":$u},\"indices\":$i,\"material\":0}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0")
+    w.glb()
+}
+
+/// The rounds that `copies` takes the median of, for each frame.
+const ROUNDS: u64 = 7
+
+/// In milliseconds, to a hundredth.
+priv fn median(all: Vec<u64>) -> f64 {
+    let xs = all.clone()
+    xs.sort()
+    std.f64.floor(xs[xs.len() / 2].to_f64() / 1.0e4) / 100.0
+}
+
+/// What the main thread does for the large model: the time to record each frame while the model is copied,
+/// and of frames before and after. A run by the clock on a busy computer shows other programs too. This
+/// takes the median of the same frame in seven rounds.
+pub fn copies(dir: str, p: platform.Platform, mut g: gpu.Gpu) -> str needs { platform.Native, std.sys.Fs } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let model = platform.read_model(STATUE.path, std.sys.Fs.read("$dir/large/${STATUE.path}")?)?
+    let picture = g.texture(gpu.TextureSpec { width: 1280, height: 720, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let times: Vec<Vec<u64>> = []
+    let first: u64 = 10
+    let packing: Vec<u64> = []
+    for _ in 0..ROUNDS {
+        let r = render.Renderer.open(mut g)?
+        let start = p.now_ns()
+        let ready = model.pack(STATUE.path)?
+        packing.push(p.now_ns() - start)
+        let scene = sack.Scene.new()
+        scene.look(math.Vec3.new(0.0, 2.2, 4.0), math.Vec3.Y)
+        scene.sun(math.Vec3.new(-0.6, -1.0, -0.4))
+        scene.model(sack.GROUND, sack.Transform3 {})
+        r.expect_model(STATUE.path)
+        scene.model(STATUE, sack.Transform3 { pos: math.Vec3.Y })
+        let coming: Option<render.Packed> = .Some(move ready)
+        let i: u64 = 0
+        while i < first + 30 {
+            if i == first && std.mem.take(mut coming) is .Some(x) { r.bring_model(STATUE.path, move x) }
+            let start = p.now_ns()
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, scene, picture)
+            c.submit()?
+            let took = p.now_ns() - start
+            if drawn is .Err(e) { fail e.clone() }
+            // A window would wait for the display here.
+            g.wait()
+            // The host has its thread free these.
+            let _ = r.take_spent()
+            if times.len() <= i { times.push([]) }
+            times[i].push(took)
+            i += 1
+        }
+        r.close(g)
+    }
+    let before: Vec<u64> = []
+    for k in 3..first { before.append_copy(times[k]) }
+    let out = "packing it takes ${median(packing)} ms on a thread\nms to record a frame before: ${median(before)}\nwhile it is copied and after:"
+    for k in first..first + 30 { out.push(" ${median(times[k])}") }
+    out.push("\n")
+    out
+}
+
+/// The two runs with their asset folders below `dir`, which it fills. The host prints a report for each,
+/// and the second one saves its last frame.
+pub fn runs(dir: str, backend: platform.Backend) -> Vec<(str, platform.DesktopOptions)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, platform.DesktopOptions)> = []
+    for (name, rows, side) in [("small", 3u32, 4u32), ("large", 500, 4096)] {
+        let folder = "$dir/$name"
+        std.sys.Fs.make_dir_all("$folder/models")?
+        if !std.sys.Fs.exists("$folder/${STATUE.path}")? { std.sys.Fs.write("$folder/${STATUE.path}", statue(rows, side))? }
+        out.push((name.clone(), platform.DesktopOptions {
+            assets: folder, hidden: true, real_time: true, silent: true, report: true, frames: 900, png: "$dir/$name.png", gpu: platform.GpuOptions { backend }
+        }))
+    }
+    out
+}

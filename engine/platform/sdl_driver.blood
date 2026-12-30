@@ -1,0 +1,494 @@
+/// SDL's GPU API as the engine's GPU contract.
+namespace platform
+
+/// The shader formats this package can hand over: SPIR-V and DXIL.
+const SPIRV: u32 = 2
+const DXIL: u32 = 8
+
+/// Opens the GPU. Without a `backend`, SDL picks one that takes the shaders this package ships.
+pub fn open_gpu(_p: Platform, how: GpuOptions = GpuOptions {}) -> gpu.Gpu needs { Sdl, SdlGpu } fails { Error } {
+    let name: Option<std.ffi.CStr> = match how.backend {
+        .Any => .None
+        .Direct3d12 => .Some(c"direct3d12")
+        .Vulkan => .Some(c"vulkan")
+    }
+    let .Some(raw) = SdlGpu.create_device(SPIRV | DXIL, how.debug, name) else { fail refused("open the GPU") }
+    gpu.Gpu.adopt(raw.raw)
+}
+
+/// Gives the GPU a window to draw in. The picture takes linear light where the system allows it, like
+/// every `Srgb` texture. With `vsync` a frame waits for the display.
+pub fn attach(g: gpu.Gpu, w: Window, vsync: bool = true) -> gpu.Surface needs { Sdl, SdlGpu } fails { Error } {
+    let d = RawDevice { raw: g.id() }
+    if !SdlGpu.claim_window(d, w.raw) { fail refused("draw in the window") }
+    // SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR, or plain SDR, which every system has.
+    let composition: u32 = if SdlGpu.supports_composition(d, w.raw, 1) { 1 } else { 0 }
+    // SDL_GPU_PRESENTMODE_IMMEDIATE, or MAILBOX where immediate is missing, or VSYNC.
+    let mode: u32 = if vsync { 0 } else if SdlGpu.supports_present(d, w.raw, 1) { 1 } else if SdlGpu.supports_present(d, w.raw, 2) { 2 } else { 0 }
+    if !SdlGpu.set_swapchain(d, w.raw, composition, mode) { fail refused("set up the window's picture") }
+    gpu.Surface.adopt(w.raw.raw, match SdlGpu.swapchain_format(d, w.raw) {
+        4 => .Rgba8
+        52 => .Rgba8Srgb
+        53 => .Bgra8Srgb
+        _ => .Bgra8
+    })
+}
+
+/// Takes the window back. Do it before the window closes.
+pub fn detach(g: gpu.Gpu, w: Window) needs { SdlGpu } {
+    let d = RawDevice { raw: g.id() }
+    let _ = SdlGpu.wait_idle(d)
+    SdlGpu.release_window(d, w.raw)
+}
+
+/// `gpu.Driver` through SDL. `platform.Native` holds it.
+pub layer SdlDriver: gpu.Driver needs { Sdl, SdlGpu } {
+    fn caps(device: u64) -> gpu.Caps {
+        let d = RawDevice { raw: device }
+        let name = if SdlGpu.device_driver(d) is .Some(n) { n.to_str() ?? "unknown" } else { "unknown" }
+        gpu.Caps { driver: name, card: Sdl.text_property(SdlGpu.device_properties(d), c"SDL.gpu.device.name", c"unknown").to_str() ?? "unknown" }
+    }
+    fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool {
+        SdlGpu.supports_format(RawDevice { raw: device }, format_code(format), 0, texture_flags(uses, format))
+    }
+    fn now_ns() -> u64 { Sdl.ticks_ns() }
+    fn wait(device: u64) { let _ = SdlGpu.wait_idle(RawDevice { raw: device }) }
+    fn close(device: u64) { SdlGpu.destroy_device(RawDevice { raw: device }) }
+
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } {
+        let .Some(x) = SdlGpu.create_buffer(RawDevice { raw: device }, RawBufferSpec { usage: buffer_flags(uses), size: bytes, props: 0 }) else { fail no("make a buffer of $bytes bytes") }
+        x.raw
+    }
+    fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } {
+        let raw = RawTextureSpec {
+            kind: match spec.shape { .Flat => 0, .Array => 1, .Volume => 2, .Cube => 3 }
+            format: format_code(spec.format)
+            usage: texture_flags(spec.uses, spec.format)
+            w: spec.width, h: spec.height, layers: spec.layers, mips: spec.mips
+            samples: sample_code(spec.samples)
+            props: 0
+        }
+        let .Some(x) = SdlGpu.create_texture(RawDevice { raw: device }, raw) else { fail no("make a ${spec.width} by ${spec.height} ${spec.format} texture") }
+        x.raw
+    }
+    fn make_sampler(device: u64, spec: gpu.SamplerSpec) -> u64 fails { gpu.Error } {
+        let smooth: u32 = if spec.smooth { 1 } else { 0 }
+        let wrap: u32 = if spec.repeat { 0 } else { 2 }
+        let raw = RawSamplerSpec {
+            min: smooth, mag: smooth, mip: smooth, wrap_u: wrap, wrap_v: wrap, wrap_w: wrap
+            lod_bias: 0.0, max_anisotropy: spec.anisotropy
+            compare: if spec.compare is .Some(c) { compare_code(c) } else { 0 }
+            min_lod: 0.0, max_lod: 1000.0
+            anisotropic: spec.anisotropy > 1.0, comparing: spec.compare is .Some(_)
+            padding: [0; 2], props: 0
+        }
+        let .Some(x) = SdlGpu.create_sampler(RawDevice { raw: device }, raw) else { fail no("make a sampler") }
+        x.raw
+    }
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } { make_graphics(RawDevice { raw: device }, spec)? }
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
+        let d = RawDevice { raw: device }
+        let code: [u8] = if takes_dxil(d) { shader.dxil } else { shader.spirv }
+        let lent = lend_code(code)?
+        defer Sdl.free(lent)
+        let entry = lend_code(b"main")?
+        defer Sdl.free(entry)
+        let spec = RawComputeSpec {
+            code_size: std.ffi.CSize.from_u64(code.len()), code: lent, entry
+            format: if takes_dxil(d) { DXIL } else { SPIRV }
+            samplers: shader.samplers, read_textures: shader.textures, read_buffers: shader.buffers
+            write_textures: shader.write_textures, write_buffers: shader.write_buffers, uniforms: shader.uniforms
+            threads_x: shader.threads[0], threads_y: shader.threads[1], threads_z: shader.threads[2]
+            props: 0
+        }
+        let .Some(x) = SdlGpu.create_compute(d, spec) else { fail no("build the compute pipeline of ${shader.name}") }
+        x.raw
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
+        let .Some(x) = SdlGpu.create_transfer(RawDevice { raw: device }, RawBufferSpec { usage: 0, size: bytes, props: 0 }) else { fail no("make $bytes bytes of staging memory") }
+        x.raw
+    }
+    fn label(device: u64, kind: gpu.Kind, id: u64, name: str) {
+        provide { std.mem.Arena } {
+            let text = std.ffi.CStr.from_str(name) ?? c"unnamed"
+            match kind {
+                .Buffer => SdlGpu.name_buffer(RawDevice { raw: device }, RawBuffer { raw: id }, text)
+                .Texture => SdlGpu.name_texture(RawDevice { raw: device }, RawTexture { raw: id }, text)
+                _ => {}
+            }
+        }
+    }
+    fn drop(device: u64, kind: gpu.Kind, id: u64) {
+        let d = RawDevice { raw: device }
+        match kind {
+            .Buffer => SdlGpu.release_buffer(d, RawBuffer { raw: id })
+            .Texture => SdlGpu.release_texture(d, RawTexture { raw: id })
+            .Sampler => SdlGpu.release_sampler(d, RawSampler { raw: id })
+            .Pipeline => SdlGpu.release_graphics(d, RawGraphics { raw: id })
+            .Compute => SdlGpu.release_compute(d, RawCompute { raw: id })
+            .Staging => SdlGpu.release_transfer(d, RawTransfer { raw: id })
+        }
+    }
+
+    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } {
+        let .Some(at) = SdlGpu.map(RawDevice { raw: device }, RawTransfer { raw: staging }, true) else { fail no("map staging memory") }
+        at.raw
+    }
+    fn put_bytes(at: u64, data: [u8]) { let _ = Sdl.put_bytes(Address { raw: at }, data, std.ffi.CSize.from_u64(data.len())) }
+    fn put_f32(at: u64, data: [f32]) { let _ = Sdl.put_f32(Address { raw: at }, data, std.ffi.CSize.from_u64(data.len() * 4)) }
+    fn put_u32(at: u64, data: [u32]) { let _ = Sdl.put_u32(Address { raw: at }, data, std.ffi.CSize.from_u64(data.len() * 4)) }
+    fn unmap(device: u64, staging: u64) { SdlGpu.unmap(RawDevice { raw: device }, RawTransfer { raw: staging }) }
+
+    fn read_buffer(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        let d = RawDevice { raw: device }
+        let at = begin_read(d, bytes)?
+        defer SdlGpu.release_transfer(d, at)
+        let c = acquire(d)?
+        let .Some(p) = SdlGpu.begin_copy(c) else { fail no("read a buffer") }
+        SdlGpu.download_buffer(p, RawBufferRegion { buffer: RawBuffer { raw: b.id() }, offset, size: bytes }, RawTransferPlace { transfer: at, offset: 0 })
+        SdlGpu.end_copy(p)
+        finish_read(d, c, at, bytes)?
+    }
+    fn read_texture(device: u64, t: gpu.Texture, mip: u32, layer: u32) -> Vec<u8> fails { gpu.Error } {
+        let d = RawDevice { raw: device }
+        let bytes = gpu.mip_bytes(t, mip).to_u32()
+        let at = begin_read(d, bytes)?
+        defer SdlGpu.release_transfer(d, at)
+        let c = acquire(d)?
+        let .Some(p) = SdlGpu.begin_copy(c) else { fail no("read a texture") }
+        SdlGpu.download_texture(p,
+            RawTextureRegion { texture: RawTexture { raw: t.id() }, mip, layer, x: 0, y: 0, z: 0, w: std.num.max(t.width >> mip, 1), h: std.num.max(t.height >> mip, 1), d: 1 },
+            RawTextureTransfer { transfer: at, offset: 0, pixels_per_row: 0, rows_per_layer: 0 })
+        SdlGpu.end_copy(p)
+        finish_read(d, c, at, bytes)?
+    }
+
+    fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        let d = RawDevice { raw: device }
+        let at = begin_read(d, bytes)?
+        errdefer SdlGpu.release_transfer(d, at)
+        let c = acquire(d)?
+        let .Some(p) = SdlGpu.begin_copy(c) else { fail no("download a buffer") }
+        SdlGpu.download_buffer(p, RawBufferRegion { buffer: RawBuffer { raw: b.id() }, offset, size: bytes }, RawTransferPlace { transfer: at, offset: 0 })
+        SdlGpu.end_copy(p)
+        let .Some(fence) = SdlGpu.submit_fenced(c) else { fail no("submit a download") }
+        gpu.Reading { memory: at.raw, fence: fence.raw }
+    }
+    fn is_read(device: u64, r: gpu.Reading) -> bool { SdlGpu.query_fence(RawDevice { raw: device }, RawFence { raw: r.fence }) }
+    fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        let d = RawDevice { raw: device }
+        let at = RawTransfer { raw: r.memory }
+        defer SdlGpu.release_transfer(d, at)
+        take_read(d, RawFence { raw: r.fence }, at, bytes)?
+    }
+
+    fn begin(device: u64) -> u64 fails { gpu.Error } { acquire(RawDevice { raw: device })?.raw }
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } {
+        if !wait {
+            if !SdlGpu.submit(RawCommands { raw: c }) { fail no("submit work") }
+            return
+        }
+        let .Some(fence) = SdlGpu.submit_fenced(RawCommands { raw: c }) else { fail no("submit work") }
+        let fences: [RawFence; 1] = [fence]
+        let done = SdlGpu.wait_fences(RawDevice { raw: device }, true, fences, 1)
+        SdlGpu.release_fence(RawDevice { raw: device }, fence)
+        if !done { fail no("wait for the GPU") }
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
+        let raw: Option<RawTexture> = .None
+        let width: u32 = 0
+        let height: u32 = 0
+        if !SdlGpu.wait_swapchain(RawCommands { raw: c }, RawWindow { raw: surface }, mut raw, mut width, mut height) { fail no("get the window's next picture") }
+        if raw is .Some(t) { .Some(gpu.Lent { texture: t.raw, width, height }) } else { .None }
+    }
+    fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) {
+        let .Some(pass) = SdlGpu.begin_copy(RawCommands { raw: c }) else { return }
+        let transfer = RawTransfer { raw: staging }
+        for b in buffers { SdlGpu.upload_buffer(pass, RawTransferPlace { transfer, offset: b.from_ }, RawBufferRegion { buffer: RawBuffer { raw: b.to.id() }, offset: b.offset, size: b.bytes }, false) }
+        for t in textures {
+            SdlGpu.upload_texture(pass,
+                RawTextureTransfer { transfer, offset: t.from_, pixels_per_row: 0, rows_per_layer: 0 },
+                RawTextureRegion { texture: RawTexture { raw: t.to.id() }, mip: t.mip, layer: t.layer, x: 0, y: t.top, z: 0, w: std.num.max(t.to.width >> t.mip, 1), h: t.rows, d: 1 }, false)
+        }
+        SdlGpu.end_copy(pass)
+    }
+    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) {
+        let .Some(pass) = SdlGpu.begin_copy(RawCommands { raw: c }) else { return }
+        SdlGpu.copy_buffer(pass, RawBufferPlace { buffer: RawBuffer { raw: from_.id() }, offset: from_at }, RawBufferPlace { buffer: RawBuffer { raw: to.id() }, offset: to_at }, bytes, false)
+        SdlGpu.end_copy(pass)
+    }
+    fn make_mips(c: u64, t: gpu.Texture) { SdlGpu.mipmaps(RawCommands { raw: c }, RawTexture { raw: t.id() }) }
+    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) {
+        SdlGpu.blit(RawCommands { raw: c }, RawBlit {
+            from_: RawBlitRegion { texture: RawTexture { raw: from_.id() }, mip: 0, layer: 0, x: 0, y: 0, w: from_.width, h: from_.height }
+            to: RawBlitRegion { texture: RawTexture { raw: to.id() }, mip: 0, layer: 0, x: 0, y: 0, w: to.width, h: to.height }
+            load: 2, clear: [0.0, 0.0, 0.0, 0.0], flip: 0, filter: 1, cycle: false, padding: [0; 3]
+        })
+    }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        let bytes = (data.len() * 4).to_u32()
+        match stage {
+            .Vertex => SdlGpu.push_vertex(RawCommands { raw: c }, slot, data, bytes)
+            .Fragment => SdlGpu.push_fragment(RawCommands { raw: c }, slot, data, bytes)
+            .Compute => SdlGpu.push_compute_f32(RawCommands { raw: c }, slot, data, bytes)
+        }
+    }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) {
+        let bytes = (data.len() * 4).to_u32()
+        match stage {
+            .Vertex => SdlGpu.push_vertex_u32(RawCommands { raw: c }, slot, data, bytes)
+            .Fragment => SdlGpu.push_fragment_u32(RawCommands { raw: c }, slot, data, bytes)
+            .Compute => SdlGpu.push_compute(RawCommands { raw: c }, slot, data, bytes)
+        }
+    }
+    fn group(c: u64, name: str) { provide { std.mem.Arena } { SdlGpu.push_group(RawCommands { raw: c }, std.ffi.CStr.from_str(name) ?? c"group") } }
+    fn end_group(c: u64) { SdlGpu.pop_group(RawCommands { raw: c }) }
+
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        let raw: Vec<RawColorTarget> = Vec.with_capacity(colors.len())
+        for t in colors {
+            raw.push(RawColorTarget {
+                texture: RawTexture { raw: t.texture.id() }, mip: t.mip, layer: t.layer
+                clear: t.clear ?? [0.0, 0.0, 0.0, 0.0]
+                load: if t.clear is .Some(_) { 1 } else { 0 }
+                store: if t.resolve is .Some(_) { 2 } else { 0 }
+                resolve: MaybeAddress { raw: if t.resolve is .Some(r) { r.id() } else { 0 } }, resolve_mip: 0, resolve_layer: 0
+                cycle: t.fresh, cycle_resolve: t.fresh && t.resolve is .Some(_), padding: [0; 2]
+            })
+        }
+        let started = if depth is .Some(d) {
+            let store: u32 = if d.keep { 0 } else { 1 }
+            let one: [RawDepthTarget; 1] = [RawDepthTarget {
+                texture: RawTexture { raw: d.texture.id() }, clear: d.clear ?? 1.0
+                load: if d.clear is .Some(_) { 1 } else { 0 }, store, stencil_load: 2, stencil_store: 1
+                cycle: d.fresh, clear_stencil: 0, mip: 0, layer: d.layer
+            }]
+            SdlGpu.begin_render(RawCommands { raw: c }, raw, raw.len().to_u32(), .Some(one))
+        } else {
+            SdlGpu.begin_render(RawCommands { raw: c }, raw, raw.len().to_u32(), .None)
+        }
+        if started is .Some(p) { p.raw } else { 0 }
+    }
+    fn bind(p: u64, x: gpu.Pipeline) { SdlGpu.bind_graphics(drawing(p), RawGraphics { raw: x.id() }) }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { SdlGpu.set_viewport(drawing(p), RawViewport { x, y, w, h, near: 0.0, far: 1.0 }) }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { SdlGpu.set_scissor(drawing(p), RawRect { x, y, w, h }) }
+    fn bind_vertices(p: u64, xs: [gpu.Buffer]) {
+        let raw: [RawBufferPlace; 16] = [RawBufferPlace { buffer: RawBuffer { raw: 0 }, offset: 0 }; 16]
+        for i in 0..xs.len() { raw[i] = RawBufferPlace { buffer: RawBuffer { raw: xs[i].id() }, offset: 0 } }
+        SdlGpu.bind_vertices(drawing(p), 0, raw[0..xs.len()], xs.len().to_u32())
+    }
+    fn bind_indices(p: u64, b: gpu.Buffer, wide: bool) { SdlGpu.bind_indices(drawing(p), RawBufferPlace { buffer: RawBuffer { raw: b.id() }, offset: 0 }, if wide { 1 } else { 0 }) }
+    fn bind_textures(p: u64, stage: gpu.Stage, xs: [gpu.Sampled]) {
+        let raw: [RawTextureSampler; 16] = [RawTextureSampler { texture: RawTexture { raw: 0 }, sampler: RawSampler { raw: 0 } }; 16]
+        let n = xs.len()
+        for i in 0..n { raw[i] = RawTextureSampler { texture: RawTexture { raw: xs[i].texture.id() }, sampler: RawSampler { raw: xs[i].sampler.id() } } }
+        match stage {
+            .Vertex => SdlGpu.bind_vertex_samplers(drawing(p), 0, raw[0..n], n.to_u32())
+            .Fragment => SdlGpu.bind_fragment_samplers(drawing(p), 0, raw[0..n], n.to_u32())
+            .Compute => SdlGpu.bind_compute_samplers(computing(p), 0, raw[0..n], n.to_u32())
+        }
+    }
+    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) {
+        let raw: [RawTexture; 16] = [RawTexture { raw: 0 }; 16]
+        let n = xs.len()
+        for i in 0..n { raw[i] = RawTexture { raw: xs[i].id() } }
+        match stage {
+            .Vertex => SdlGpu.bind_vertex_textures(drawing(p), 0, raw[0..n], n.to_u32())
+            .Fragment => SdlGpu.bind_fragment_textures(drawing(p), 0, raw[0..n], n.to_u32())
+            .Compute => SdlGpu.bind_compute_textures(computing(p), 0, raw[0..n], n.to_u32())
+        }
+    }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) {
+        let raw: [RawBuffer; 16] = [RawBuffer { raw: 0 }; 16]
+        let n = xs.len()
+        for i in 0..n { raw[i] = RawBuffer { raw: xs[i].id() } }
+        match stage {
+            .Vertex => SdlGpu.bind_vertex_buffers(drawing(p), 0, raw[0..n], n.to_u32())
+            .Fragment => SdlGpu.bind_fragment_buffers(drawing(p), 0, raw[0..n], n.to_u32())
+            .Compute => SdlGpu.bind_compute_buffers(computing(p), 0, raw[0..n], n.to_u32())
+        }
+    }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) { SdlGpu.draw(drawing(p), vertices, how.instances, how.first_vertex, how.first_instance) }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) { SdlGpu.draw_indexed(drawing(p), indices, how.instances, how.first_index, how.base_vertex, how.first_instance) }
+    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) {
+        let b = RawBuffer { raw: args.id() }
+        if indexed { SdlGpu.draw_indexed_indirect(drawing(p), b, offset, count) } else { SdlGpu.draw_indirect(drawing(p), b, offset, count) }
+    }
+    fn end_render(p: u64) { SdlGpu.end_render(drawing(p)) }
+
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 {
+        let raw_t: Vec<RawTextureWrite> = Vec.with_capacity(textures.len())
+        for t in textures { raw_t.push(RawTextureWrite { texture: RawTexture { raw: t.texture.id() }, mip: t.mip, layer: t.layer, cycle: false, padding: [0; 3] }) }
+        let raw_b: Vec<RawBufferWrite> = Vec.with_capacity(buffers.len())
+        for b in buffers { raw_b.push(RawBufferWrite { buffer: RawBuffer { raw: b.id() }, cycle: false, padding: [0; 3] }) }
+        if SdlGpu.begin_compute(RawCommands { raw: c }, raw_t, raw_t.len().to_u32(), raw_b, raw_b.len().to_u32()) is .Some(p) { p.raw } else { 0 }
+    }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) { SdlGpu.bind_compute(computing(p), RawCompute { raw: x.id() }) }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { SdlGpu.dispatch(computing(p), x, y, z) }
+    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) { SdlGpu.dispatch_indirect(computing(p), RawBuffer { raw: args.id() }, offset) }
+    fn end_compute(p: u64) { SdlGpu.end_compute(computing(p)) }
+}
+
+priv fn drawing(p: u64) -> Option<RawRenderPass> { if p == 0 { .None } else { .Some(RawRenderPass { raw: p }) } }
+priv fn computing(p: u64) -> Option<RawComputePass> { if p == 0 { .None } else { .Some(RawComputePass { raw: p }) } }
+
+/// The contract's error with SDL's own message.
+priv fn no(what: str) -> gpu.Error needs { Sdl } { gpu.Error { what: what.clone(), why: Sdl.error().to_str() ?? "(not UTF-8)" } }
+
+priv fn takes_dxil(d: RawDevice) -> bool needs { SdlGpu } { SdlGpu.device_formats(d) & DXIL != 0 }
+
+priv fn lend_code(data: [u8]) -> Address needs { Sdl } fails { gpu.Error } { lend(data) catch { Error { what, why } => fail gpu.Error { what, why } } }
+
+priv fn begin_read(d: RawDevice, bytes: u32) -> RawTransfer needs { Sdl, SdlGpu } fails { gpu.Error } {
+    let .Some(at) = SdlGpu.create_transfer(d, RawBufferSpec { usage: 1, size: bytes, props: 0 }) else { fail no("make room to read $bytes bytes") }
+    at
+}
+
+priv fn finish_read(d: RawDevice, c: RawCommands, at: RawTransfer, bytes: u32) -> Vec<u8> needs { Sdl, SdlGpu } fails { gpu.Error } {
+    let .Some(fence) = SdlGpu.submit_fenced(c) else { fail no("submit a read") }
+    take_read(d, fence, at, bytes)?
+}
+
+/// Waits for a fence, frees it, and copies the bytes out.
+priv fn take_read(d: RawDevice, fence: RawFence, at: RawTransfer, bytes: u32) -> Vec<u8> needs { Sdl, SdlGpu } fails { gpu.Error } {
+    let fences: [RawFence; 1] = [fence]
+    let done = SdlGpu.wait_fences(d, true, fences, 1)
+    SdlGpu.release_fence(d, fence)
+    if !done { fail no("wait for a read") }
+    let .Some(from_) = SdlGpu.map(d, at, false) else { fail no("read back") }
+    let out: Vec<u8> = Vec.filled(bytes.to_u64(), 0)
+    let _ = Sdl.get_bytes(mut out, from_, std.ffi.CSize.from_u64(bytes.to_u64()))
+    SdlGpu.unmap(d, at)
+    out
+}
+
+priv fn acquire(d: RawDevice) -> RawCommands needs { Sdl, SdlGpu } fails { gpu.Error } {
+    let .Some(c) = SdlGpu.acquire(d) else { fail no("start a command list") }
+    c
+}
+
+priv fn make_graphics(d: RawDevice, spec: gpu.GraphicsSpec) -> u64 needs { Sdl, SdlGpu } fails { gpu.Error } {
+    let vertex = load_shader(d, spec.vertex)?
+    defer SdlGpu.release_shader(d, vertex)
+    let fragment = load_shader(d, spec.fragment)?
+    defer SdlGpu.release_shader(d, fragment)
+
+    let slots: Vec<RawVertexSlot> = []
+    let attributes: Vec<RawVertexAttribute> = []
+    for i in 0..spec.slots.len() {
+        let slot = i.to_u32()
+        slots.push(RawVertexSlot { slot, pitch: spec.slots[i].pitch(), rate: if spec.slots[i].per_instance { 1 } else { 0 }, step: 0 })
+        let offset: u32 = 0
+        for a in spec.slots[i].attributes {
+            attributes.push(RawVertexAttribute { location: attributes.len().to_u32(), slot, format: attribute_code(a), offset })
+            offset += a.bytes()
+        }
+    }
+    let targets: Vec<RawColorTargetSpec> = []
+    for o in spec.outputs { targets.push(RawColorTargetSpec { format: format_code(o.format), blend: blend_state(o.blend) }) }
+
+    let lent_slots = lend_slots(slots)?
+    defer Sdl.free(lent_slots)
+    let lent_attributes = lend_attributes(attributes)?
+    defer Sdl.free(lent_attributes)
+    let lent_targets = lend_targets(targets)?
+    defer Sdl.free(lent_targets)
+
+    let still = RawStencil { fail_op: 0, pass_op: 0, depth_fail_op: 0, compare: 0 }
+    let depth = spec.depth ?? gpu.DepthTest { pass: .Always, write: false }
+    let has_depth = spec.depth is .Some(_)
+    let raw_spec = RawGraphicsSpec {
+        vertex, fragment
+        input: RawVertexInput {
+            slots: MaybeAddress { raw: lent_slots.raw }, slot_count: slots.len().to_u32()
+            attributes: MaybeAddress { raw: lent_attributes.raw }, attribute_count: attributes.len().to_u32()
+        }
+        primitive: match spec.primitive { .Triangles => 0, .TriangleStrip => 1, .Lines => 2, .LineStrip => 3, .Points => 4 }
+        raster: RawRaster {
+            fill: if spec.wireframe { 1 } else { 0 }
+            cull: match spec.cull { .None => 0, .Front => 1, .Back => 2 }
+            front: 0
+            bias_constant: spec.bias, bias_clamp: 0.0, bias_slope: spec.slope_bias
+            biased: spec.bias != 0.0 || spec.slope_bias != 0.0, clipped: true, padding: [0; 2]
+        }
+        multisample: RawMultisample { samples: sample_code(spec.samples), mask: 0, masked: false, alpha_to_coverage: false, padding: [0; 2] }
+        depth: RawDepthState {
+            compare: compare_code(depth.pass), back: still, front: still, compare_mask: 0, write_mask: 0
+            enabled: has_depth, write: has_depth && depth.write, stencil: false, padding: [0; 3]
+        }
+        targets: RawTargets {
+            colors: MaybeAddress { raw: lent_targets.raw }, count: targets.len().to_u32()
+            depth_format: if has_depth { format_code(depth.format) } else { 0 }, has_depth, padding: [0; 3]
+        }
+        props: 0
+    }
+    let .Some(raw) = SdlGpu.create_graphics(d, raw_spec) else {
+        fail no("build the pipeline of ${spec.vertex.name} and ${spec.fragment.name}")
+    }
+    raw.raw
+}
+
+priv fn load_shader(d: RawDevice, s: gpu.Shader) -> RawShader needs { Sdl, SdlGpu } fails { gpu.Error } {
+    if s.stage == gpu.Stage.Compute { fail gpu.Error { what: "load ${s.name}", why: "a compute shader cannot draw" } }
+    let code: [u8] = if takes_dxil(d) { s.dxil } else { s.spirv }
+    let lent = lend_code(code)?
+    defer Sdl.free(lent)
+    // slangc names every SPIR-V entry point `main`. Direct3D 12 ignores the name.
+    let entry = lend_code(b"main")?
+    defer Sdl.free(entry)
+    let spec = RawShaderSpec {
+        code_size: std.ffi.CSize.from_u64(code.len()), code: lent, entry
+        format: if takes_dxil(d) { DXIL } else { SPIRV }
+        stage: if s.stage == gpu.Stage.Vertex { 0 } else { 1 }
+        samplers: s.samplers, storage_textures: s.textures, storage_buffers: s.buffers, uniforms: s.uniforms
+        props: 0
+    }
+    let .Some(raw) = SdlGpu.create_shader(d, spec) else { fail no("load ${s.name}") }
+    raw
+}
+
+priv fn sample_code(samples: u32) -> u32 {
+    match samples {
+        2 => 1
+        4 => 2
+        8 => 3
+        _ => 0
+    }
+}
+
+/// `SDL_GPUColorTargetBlendState`, from SDL's blend factors: 1 zero, 2 one, 3 source colour, 7 source alpha,
+/// 8 one minus source alpha. The only blend operation is 1, add.
+priv fn blend_state(b: gpu.Blend) -> RawBlend {
+    let factors: [u32; 4] = match b {
+        .Opaque => [2, 1, 2, 1]
+        .Alpha => [7, 8, 2, 8]
+        .Premultiplied => [2, 8, 2, 8]
+        .Add => [7, 2, 1, 2]
+        .Multiply => [1, 3, 1, 2]
+    }
+    RawBlend {
+        src_color: factors[0], dst_color: factors[1], color_op: 1, src_alpha: factors[2], dst_alpha: factors[3], alpha_op: 1
+        write_mask: 0, enabled: b != gpu.Blend.Opaque, masked: false, padding: [0; 2]
+    }
+}
+
+priv fn lend_slots(xs: [RawVertexSlot]) -> Address needs { Sdl } fails { gpu.Error } {
+    let bytes = std.ffi.CSize.from_u64(xs.len() * 16)
+    let .Some(at) = Sdl.malloc(bytes) else { fail no("allocate") }
+    if xs.len() > 0 { let _ = Sdl.put_slots(at, xs, bytes) }
+    at
+}
+
+priv fn lend_attributes(xs: [RawVertexAttribute]) -> Address needs { Sdl } fails { gpu.Error } {
+    let bytes = std.ffi.CSize.from_u64(xs.len() * 16)
+    let .Some(at) = Sdl.malloc(bytes) else { fail no("allocate") }
+    if xs.len() > 0 { let _ = Sdl.put_attributes(at, xs, bytes) }
+    at
+}
+
+priv fn lend_targets(xs: [RawColorTargetSpec]) -> Address needs { Sdl } fails { gpu.Error } {
+    let bytes = std.ffi.CSize.from_u64(xs.len() * 36)
+    let .Some(at) = Sdl.malloc(bytes) else { fail no("allocate") }
+    if xs.len() > 0 { let _ = Sdl.put_targets(at, xs, bytes) }
+    at
+}

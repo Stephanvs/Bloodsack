@@ -11,7 +11,7 @@ pub struct Options {
     /// Bytes of pages that one frame may copy.
     pub page_bytes_per_frame: u32 = 16777216
     /// When the scene is larger than the pool, every so many frames `draw` reads which pages are
-    /// missing. That waits for the GPU. 0 leaves it to the game, which then calls `read_requests`.
+    /// missing, and loads them once the answer is there. 0 leaves it to the game, which then calls `read_requests`.
     pub read_every: u32 = 8
     pub capacity: Capacity = Capacity {}
 }
@@ -24,9 +24,9 @@ pub struct Renderer {
     pub kernels: Kernels
     pub lists: Lists
     /// The visibility buffer. A pixel holds `(entry + 1) * 128 + triangle`, and 0 where nothing is.
-    pub ids: platform.Texture
+    pub ids: gpu.Texture
     /// Reversed depth: `near / distance`, and 0 where nothing is.
-    pub depth: platform.Texture
+    pub depth: gpu.Texture
     pub surface: Surface
     /// The textures of the materials. Replace them before a material names a layer.
     pub textures: Textures
@@ -41,50 +41,56 @@ pub struct Renderer {
     priv requests: Vec<u32> = []
     priv missing: u64 = 0
     priv read_every: u32
+    priv answers: gpu.Readback
     priv frames: u64 = 0
 }
 
 /// Opens a renderer.
-pub fn Renderer.open(mut gpu: platform.Gpu, how: Options = Options {}) -> Renderer needs { platform.Native } fails { platform.Error } {
-    let lists = Lists.open(mut gpu, how.width, how.height, how.capacity)?
+pub fn Renderer.open(mut g: gpu.Gpu, how: Options = Options {}) -> Renderer needs { gpu.Driver } fails { gpu.Error } {
+    let lists = Lists.open(mut g, how.width, how.height, how.capacity)?
     // SDL does not sample whole numbers, so compute shaders read the ids as a storage texture.
-    let ids = platform.TextureUse { target: true, compute_read_write: true }
-    let uses = platform.TextureUse { sampled: true, target: true }
+    let ids = gpu.TextureUse { target: true, compute_read_write: true }
+    let uses = gpu.TextureUse { sampled: true, target: true }
     Renderer {
-        scene: Scene {}, geometry: Geometry.open(mut gpu, how.pool_bytes, how.page_bytes_per_frame)?, kernels: Kernels.open(mut gpu)?, lists: move lists
-        ids: gpu.texture(platform.TextureSpec { width: how.width, height: how.height, format: .R32Uint, uses: ids })?
-        depth: gpu.texture(platform.TextureSpec { width: how.width, height: how.height, format: .Depth32, uses })?
-        surface: Surface.open(mut gpu, how.width, how.height)?
+        scene: Scene {}, geometry: Geometry.open(mut g, how.pool_bytes, how.page_bytes_per_frame)?, kernels: Kernels.open(mut g)?, lists: move lists
+        ids: g.texture(gpu.TextureSpec { width: how.width, height: how.height, format: .R32Uint, uses: ids })?
+        depth: g.texture(gpu.TextureSpec { width: how.width, height: how.height, format: .Depth32, uses })?
+        surface: Surface.open(mut g, how.width, how.height)?
         read_every: how.read_every
-        textures: Textures.none(mut gpu)?
+        answers: gpu.Readback.new()
+        textures: Textures.none(mut g)?
     }
 }
 
 /// Frees what `Gpu.close` does not.
-pub fn Renderer.close(move r: Renderer, gpu: platform.Gpu) needs { platform.Native } {
-    let Renderer { geometry, .. } = move r
-    geometry.close(gpu)
+pub fn Renderer.close(move r: Renderer, g: gpu.Gpu) needs { gpu.Driver } {
+    let Renderer { geometry, answers, .. } = move r
+    geometry.close(g)
+    answers.close(g)
 }
 
 /// Fills `ids`, `depth` and `surface` with the scene as `camera` sees it. Light `surface` afterwards.
-pub fn Renderer.draw(mut r: Renderer, mut gpu: platform.Gpu, mut c: platform.Commands, camera: Camera) -> Frame needs { platform.Native } fails { platform.Error } {
+pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, camera: Camera) -> Frame needs { gpu.Driver } fails { gpu.Error } {
     if camera.depth is .Forward { .. } { fail cannot("draw the scene", "its camera has the depth of a shadow map. Use Camera.looking here, and draw_shadow for Camera.sun") }
     r.frames += 1
-    if r.read_every > 0 && r.frames % r.read_every.to_u64() == 0 && !r.geometry.holds_all(r.scene) { r.read_requests(gpu)? }
+    if r.read_every > 0 && r.frames % r.read_every.to_u64() == 0 && !r.geometry.holds_all(r.scene) && r.lists.tally.bytes > 1024 {
+        r.answers.ask(g, r.lists.tally, REQUESTS, r.lists.tally.bytes / 4 - REQUESTS)?
+    }
+    if r.answers.take(g)? is .Some(words) { r.hear(words) }
     let requests = std.mem.replace(mut r.requests, [])
-    r.geometry.update(mut gpu, mut c, mut r.scene, requests)?
+    r.geometry.update(mut g, mut c, mut r.scene, requests)?
     let open = r.draw_hidden || r.choose_for is .Some(_)
     let history = r.pyramid_holds_last && !open
-    let f = r.lists.frame(mut gpu, mut c, mut r.geometry, r.scene, camera, before: r.before, history: history, choose_for: r.choose_for, clear_requests: requests.len() > 0, count_work: r.count_work)?
+    let f = r.lists.frame(mut g, mut c, mut r.geometry, r.scene, camera, before: r.before, history: history, choose_for: r.choose_for, clear_requests: requests.len() > 0, count_work: r.count_work)?
     begin(r.kernels, r.lists, r.geometry, f, mut c)
     select(r.kernels, r.lists, r.geometry, f, mut c, .Early)
-    let pass = c.render([platform.ColorTarget { texture: r.ids, clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .Some(platform.DepthTarget { texture: r.depth, clear: .Some(0.0), keep: true }))
+    let pass = c.render([gpu.ColorTarget { texture: r.ids, clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .Some(gpu.DepthTarget { texture: r.depth, clear: .Some(0.0), keep: true }))
     draw(r.kernels, r.lists, r.geometry, mut pass, .Early)
     pass.end()
     if !open { build_pyramid(r.kernels, r.lists, f, mut c, r.depth) }
     if history {
         select(r.kernels, r.lists, r.geometry, f, mut c, .Late)
-        let pass = c.render([platform.ColorTarget { texture: r.ids }], .Some(platform.DepthTarget { texture: r.depth, clear: .None, keep: true }))
+        let pass = c.render([gpu.ColorTarget { texture: r.ids }], .Some(gpu.DepthTarget { texture: r.depth, clear: .None, keep: true }))
         draw(r.kernels, r.lists, r.geometry, mut pass, .Late)
         pass.end()
         build_pyramid(r.kernels, r.lists, f, mut c, r.depth)
@@ -96,36 +102,36 @@ pub fn Renderer.draw(mut r: Renderer, mut gpu: platform.Gpu, mut c: platform.Com
 }
 
 /// Draws a debug picture of the frame that `draw` returned.
-pub fn Renderer.paint(r: Renderer, mut c: platform.Commands, f: Frame, by: Colors, to: platform.Texture) needs { platform.Native } {
+pub fn Renderer.paint(r: Renderer, mut c: gpu.Commands, f: Frame, by: Colors, to: gpu.Texture) needs { gpu.Driver } {
     paint(r.kernels, r.lists, r.geometry, f, mut c, r.ids, r.surface, by, to)
 }
 
 /// A square shadow map and the lists of its view.
 pub struct ShadowMap {
     /// 0 at the near side and 1 at the far side.
-    pub depth: platform.Texture
+    pub depth: gpu.Texture
     pub lists: Lists
 }
 
 /// Makes a shadow map of `size` by `size` texels. Its list has room for a quarter of the clusters of
 /// a camera, unless `capacity` says otherwise.
-pub fn ShadowMap.open(mut gpu: platform.Gpu, size: u32, capacity: Capacity = Capacity { clusters: 65536, chunks: 65536, ranges: 65536 }) -> ShadowMap needs { platform.Native } fails { platform.Error } {
-    let uses = platform.TextureUse { sampled: true, target: true }
+pub fn ShadowMap.open(mut g: gpu.Gpu, size: u32, capacity: Capacity = Capacity { clusters: 65536, chunks: 65536, ranges: 65536 }) -> ShadowMap needs { gpu.Driver } fails { gpu.Error } {
+    let uses = gpu.TextureUse { sampled: true, target: true }
     ShadowMap {
-        depth: gpu.texture(platform.TextureSpec { width: size, height: size, format: .Depth32, uses })?
-        lists: Lists.open(mut gpu, size, size, capacity)?
+        depth: g.texture(gpu.TextureSpec { width: size, height: size, format: .Depth32, uses })?
+        lists: Lists.open(mut g, size, size, capacity)?
     }
 }
 
 /// Draws the scene into a shadow map, with the detail that the map can show. `sun` can be any
 /// camera with a forward depth, such as `Camera.sun`. Call it after `draw`, which loads the scene.
-pub fn Renderer.draw_shadow(mut r: Renderer, mut gpu: platform.Gpu, mut c: platform.Commands, mut map: ShadowMap, sun: Camera) needs { platform.Native } fails { platform.Error } {
+pub fn Renderer.draw_shadow(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, mut map: ShadowMap, sun: Camera) needs { gpu.Driver } fails { gpu.Error } {
     if sun.depth is .Reversed { fail cannot("draw a shadow map", "its camera has reversed depth. Use Camera.sun, or set Camera.depth to .Forward with a near and a far side") }
-    if r.geometry.is_behind(r.scene) { r.geometry.update(mut gpu, mut c, mut r.scene, [])? }
-    let f = map.lists.frame(mut gpu, mut c, mut r.geometry, r.scene, sun)?
+    if r.geometry.is_behind(r.scene) { r.geometry.update(mut g, mut c, mut r.scene, [])? }
+    let f = map.lists.frame(mut g, mut c, mut r.geometry, r.scene, sun)?
     begin(r.kernels, map.lists, r.geometry, f, mut c)
     select(r.kernels, map.lists, r.geometry, f, mut c, .Early)
-    let pass = c.render([], .Some(platform.DepthTarget { texture: map.depth, clear: .Some(1.0), keep: true }))
+    let pass = c.render([], .Some(gpu.DepthTarget { texture: map.depth, clear: .Some(1.0), keep: true }))
     draw_shadow(r.kernels, map.lists, r.geometry, mut pass)
     pass.end()
 }
@@ -134,10 +140,15 @@ pub fn Renderer.draw_shadow(mut r: Renderer, mut gpu: platform.Gpu, mut c: platf
 pub fn Renderer.is_sound(r: Renderer) -> bool { r.geometry.residency.is_sound(r.scene.needs) }
 
 /// Reads which pages the last frames asked for. The next `draw` loads them. It waits for the GPU, so
-/// call it every few frames and not in each. `draw` does it by itself unless `Options.read_every` is 0.
-pub fn Renderer.read_requests(mut r: Renderer, gpu: platform.Gpu) needs { platform.Native } fails { platform.Error } {
+/// games leave it to `draw`, which asks without waiting unless `Options.read_every` is 0.
+pub fn Renderer.read_requests(mut r: Renderer, g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
     if r.lists.tally.bytes <= 1024 { return }
-    r.requests = gpu.read_u32(r.lists.tally, REQUESTS, r.lists.tally.bytes / 4 - REQUESTS)?
+    r.hear(g.read_u32(r.lists.tally, REQUESTS, r.lists.tally.bytes / 4 - REQUESTS)?)
+}
+
+/// Keeps the requests for the next `draw`, and counts the pages that are missing.
+priv fn Renderer.hear(mut r: Renderer, move requests: Vec<u32>) {
+    r.requests = move requests
     r.missing = 0
     for i in 0..std.num.min(r.requests.len(), r.geometry.residency.slot_of.len()) {
         // 1 marks a page that was drawn. More than that is how much a missing one is needed.
@@ -149,9 +160,9 @@ pub fn Renderer.read_requests(mut r: Renderer, gpu: platform.Gpu) needs { platfo
 pub fn Renderer.missing_pages(r: Renderer) -> u64 { r.missing }
 
 /// Loads every page that fits, at once. Tools and tests use it.
-pub fn Renderer.load_everything(mut r: Renderer, mut gpu: platform.Gpu) needs { platform.Native } fails { platform.Error } {
-    let c = gpu.commands()?
-    let done = try r.geometry.load_everything(mut gpu, mut c, mut r.scene)
+pub fn Renderer.load_everything(mut r: Renderer, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    let c = g.commands()?
+    let done = try r.geometry.load_everything(mut g, mut c, mut r.scene)
     c.submit()?
     if done is .Err(e) { fail e.clone() }
 }

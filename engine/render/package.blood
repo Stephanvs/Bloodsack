@@ -1,0 +1,117 @@
+/// The engine's renderer. It turns a `sack.Scene` into a picture. Namespace `render`.
+///
+/// # Draw something
+///
+/// A game never calls this package. It fills `cx.scene`, and the desktop host draws it. A tool draws by
+/// itself:
+///
+/// ```
+/// provide { platform.Native } {
+///     let p = platform.start(video: true)?
+///     let g = platform.open_gpu(p)?
+///     let r = render.Renderer.open(mut g)?
+///     r.add_model(mut g, "crate", render.Model.box())?
+///     let s = sack.Scene.new()
+///     s.look(math.Vec3.new(2.0, 2.0, 3.0), math.Vec3.ZERO)
+///     s.model(sack.Model { path: "crate" }, sack.Transform3 {})
+///     s.sun(math.Vec3.new(-0.5, -1.0, -0.4))
+///     let rgba = r.snapshot(mut g, s, 640, 360)?
+/// }
+/// ```
+///
+/// The desktop host loads models by itself. Another host makes a model ready on a thread with `Model.pack`
+/// and hands it over with `Renderer.bring_model`. The renderer then copies `copy_per_frame` bytes of it in
+/// each frame, so none hangs, and draws the model once it is whole. `blood run --release gallery.main --
+/// arrive FOLDER` measures that.
+///
+/// # Add a pass
+///
+/// A pass is a layer of the service `render.Passes`. It says what it reads and writes in `list`, draws in
+/// `run`, and hands on what is not its own. This one makes the corners of the picture dark. It is whole:
+///
+/// ```
+/// pub layer Vignette: render.Passes needs { render.Passes, gpu.Driver } {
+///     fn list(mut plan: render.Plan) {
+///         if plan.space { plan.pass("vignette", at: .Lens, writes: ["hdr"]) }
+///         render.Passes.list(mut plan)
+///     }
+///     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+///         if f.name != "vignette" { return render.Passes.run(mut g, mut c, mut f)? }
+///         f.cover(mut g, mut c, blend: .Multiply, numbers: [0.4, 0.0, 0.0, 0.0]) { vignette_fs() }?
+///     }
+/// }
+/// ```
+///
+/// Its shader, in `shaders/vignette.slang` of the same package:
+///
+/// ```
+/// #include "pass.slangh"
+/// FRAGMENT_FRAME;
+/// struct Mine { float4 strength; };
+/// FRAGMENT_UNIFORM(Mine, mine, 1);
+/// [shader("fragment")]
+/// float4 vignette_fs(Cover i) : SV_Target { float2 d = i.uv - 0.5; return 1 - mine.strength.x * 2 * dot(d, d); }
+/// ```
+///
+/// Name the layer where the game starts, after `platform.Native`, and it is part of every frame:
+/// `provide { platform.Native, Vignette, platform.Desktop(options) } { sack.run<MyGame>()? }`. A pass
+/// that every game should have goes into the bundle `render.Engine`. Nothing else changes in either case.
+///
+/// - **Names.** `makes` creates a texture or a buffer, `writes` changes one that another pass made, and
+///   `reads` samples it. The renderer creates, resizes, shares and frees them. Reading what nobody makes
+///   fails with both names and a suggestion.
+/// - **Place.** `at` is a point in the frame, such as `.Ambient` or `.Lens`. `At` explains each.
+/// - **The past.** `Make { name: "steady", keep: true }` keeps last frame's. Read it as `steady.last`, and
+///   only when `f.view.steady`.
+/// - **Tables.** A pass with a `key` runs again only when the key changes.
+/// - **More than one draw.** `f.render` and `c.compute` start passes by hand. `f.pipeline` builds a pipeline
+///   once. `f.texture`, `f.buffer` and `f.sampled` find things by name. `f.world` has the models,
+///   instances, materials and lights in GPU buffers.
+/// - **To replace a pass** of the engine, draw its name in your own `run` and do not hand it on. To take one
+///   out, call `plan.drop` after `render.Passes.list`.
+///
+/// # Bring your own surfaces
+///
+/// Solid things need not be the engine's models. A pass at `.Surface` that makes `depth`, `surface`,
+/// `albedo`, `glow` and `motion` puts its own in the picture. The engine lights them with the same lamps and
+/// shadows as its models, and draws its models over the same depth. A pass at `.Shadow` that writes `shadow`
+/// adds what casts a shadow: draw into each of its `PARTS` layers with `f.world.shadows.to_clip`. Add both
+/// before `render.Passes.list(mut plan)`. `examples/gallery/orb.blood` does it with a ball that has no mesh.
+///
+/// Depth is `NEAR / distance`, with `NEAR` 0.05 metres and no far plane. An empty pixel has depth 0.
+///
+/// # Look inside
+///
+/// - `r.show = "depth"` shows a texture of the frame instead of the picture.
+/// - `r.plan()` lists the passes in order with what they read and write.
+/// - `r.measure(..)` gives CPU and GPU milliseconds for each pass.
+/// - `provide { platform.Native, gpu.Checked }` checks every GPU call, and `gpu.Sim` needs no GPU at all.
+///
+/// # What later passes can rely on
+///
+/// | Name | Format | Holds |
+/// |---|---|---|
+/// | `hdr` | `Rgba16Float` | Direct light and glow, times `view.exposure`. From `.Combine` on, all light |
+/// | `ambient` | `Rgba16Float` | Light from the surroundings, on its own until `.Combine` |
+/// | `surface` | `Rgba16Float` | Folded world normal, roughness, and the material's own occlusion |
+/// | `albedo` | `Rgba8` | Linear base colour and metallic |
+/// | `motion` | `Rg16Float` | Last place minus this one, in texture places, without jitter |
+/// | `depth` | `Depth32` | `NEAR / distance`: 1 near, 0 far away. `view_distance` turns it into metres |
+/// | `glow` | `Rgba16Float` | Light given off, before the exposure. Only where a pass at `.Surface` made it |
+/// | `shadow` | `Depth32`, 4 layers | The sun's maps, 0 near the sun. `shadow.slangh` reads them |
+/// | `environment` | `Rgba16Float` | The sky's light by direction, for seven roughnesses and for diffuse |
+/// | `energy` | `Rgba16Float` | The energy table of the surface formula |
+/// | `picture` | `Rgba8Srgb` | The finished picture |
+///
+/// # Sources
+///
+/// The code is original. The surface formula is that of glTF 2.0 with the energy compensation of Turquin,
+/// 2019, and Kulla and Conty, 2017, as `tools/reference/material.blood` writes it. Sky light uses the split
+/// sum of Karis, "Real Shading in Unreal Engine 4", SIGGRAPH 2013 course notes. Folded normals follow
+/// Cigolle and others, 2014. Shadow maps are cascades that move in whole texels.
+Package {
+    name: "render"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "sack" }, Dep { name: "gpu" }, Dep { name: "math", source: .Blood }]
+}

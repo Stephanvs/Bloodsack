@@ -1,0 +1,255 @@
+/// The engine's own passes.
+///
+/// | Pass | Where | Makes |
+/// |---|---|---|
+/// | `energy` | `.Prepare`, once | `energy`: what a mirror returns under even light |
+/// | `environment` | `.Prepare`, when the sky changes | `environment`: light from the sky by direction and roughness |
+/// | `shadow` | `.Shadow` | `shadow`: four depth maps of the sun |
+/// | `given` | `.Opaque`, when a pass at `.Surface` made `depth` | lights what that pass drew |
+/// | `opaque` | `.Opaque` | `hdr`, `ambient`, `surface`, `albedo`, `motion`, `depth`, or draws over them |
+/// | `combine` | `.Combine` | adds `ambient` to `hdr` |
+/// | `sky` | `.Combine` | fills `hdr` where nothing solid is |
+/// | `through` | `.Through` | fog, glass, cards and bands, over `hdr` |
+/// | `tone` | `.Tone` | `hdr` to `picture` |
+/// | `clear` | `.Tone`, in 2D | the background of `picture` |
+/// | `overlay` | `.Overlay` | 2D things and text, on `picture` |
+namespace render
+
+pub layer Standard: Passes needs { Passes, gpu.Driver } {
+    fn list(mut plan: Plan) {
+        if plan.space {
+            plan.pass("energy", at: .Prepare, by: .Compute, key: 1, makes: [Make { name: "energy", size: .Fixed { width: 32, height: 32 } }])
+            plan.pass("environment", at: .Prepare, by: .Compute, key: plan.sky_key, makes: [Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
+            plan.pass("shadow", at: .Shadow, makes: [Make { name: "shadow", format: .Depth32, size: .Fixed { width: MAP_SIDE, height: MAP_SIDE }, shape: .Array, layers: PARTS.to_u32() }])
+            if plan.has("depth") {
+                plan.pass("given", at: .Opaque, reads: ["shadow", "environment", "energy", "depth", "surface", "albedo", "glow"], makes: [Make { name: "hdr" }, Make { name: "ambient" }])
+                plan.pass("opaque", at: .Opaque, reads: ["shadow", "environment", "energy"], writes: ["hdr", "ambient", "surface", "albedo", "motion", "depth"])
+            } else {
+                plan.pass("opaque", at: .Opaque, reads: ["shadow", "environment", "energy"], makes: [
+                    Make { name: "hdr" }, Make { name: "ambient" }, Make { name: "surface" }
+                    Make { name: "albedo", format: .Rgba8 }, Make { name: "motion", format: .Rg16Float }, Make { name: "depth", format: .Depth32 }
+                ])
+            }
+            plan.pass("combine", at: .Combine, reads: ["ambient"], writes: ["hdr"])
+            plan.pass("sky", at: .Combine, writes: ["hdr", "depth"])
+            plan.pass("through", at: .Through, reads: ["shadow", "environment", "energy", "depth"], writes: ["hdr"])
+            plan.pass("tone", at: .Tone, reads: ["hdr"], writes: ["picture"])
+        } else {
+            plan.pass("clear", at: .Tone, writes: ["picture"])
+        }
+        plan.pass("overlay", at: .Overlay, writes: ["picture"])
+        Passes.list(mut plan)
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) fails { gpu.Error } {
+        match f.name {
+            "energy" => f.compute(mut g, mut c, .{}) { energy_cs() }?
+            "environment" => f.compute(mut g, mut c, .{}) { environment_cs() }?
+            "shadow" => shadow(mut g, mut c, mut f)?
+            "given" => given(mut g, mut c, mut f)?
+            "opaque" => opaque(mut g, mut c, mut f)?
+            "combine" => f.cover(mut g, mut c, blend: .Add) { combine_fs() }?
+            "sky" => f.cover(mut g, mut c, behind: true) { sky_fs() }?
+            "through" => through(mut g, mut c, mut f)?
+            "tone" => f.cover(mut g, mut c, .{}) { tone_fs() }?
+            "clear" => f.fill(mut c)
+            "overlay" => overlay(mut c, mut f)
+            _ => Passes.run(mut g, mut c, mut f)?
+        }
+    }
+}
+
+priv fn Frame.fill(mut f: Frame, mut c: gpu.Commands) needs { gpu.Driver } {
+    let b = f.background
+    c.render([gpu.ColorTarget { texture: f.picture, clear: .Some([linear(b.r), linear(b.g), linear(b.b), 1.0]), fresh: true }]).end()
+}
+
+priv fn overlay(mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } {
+    let p = f.render(mut c, ["picture"], "")
+    f.flat.draw(mut c, mut p)
+    p.end()
+}
+
+/// Where a draw's numbers come from: a vertex, its joints if it bends, and which instance it is.
+priv fn slots_of(bends: bool) -> Vec<gpu.VertexSlot> {
+    let out: Vec<gpu.VertexSlot> = [gpu.VertexSlot { attributes: [.F32x3, .F32x2, .Snorm16x2, .Snorm16x4] }]
+    if bends { out.push(gpu.VertexSlot { attributes: [.U8x4, .Unorm8x4] }) }
+    out.push(gpu.VertexSlot { attributes: [.U32], per_instance: true })
+    out
+}
+
+/// Binds the buffers that every draw of models shares.
+priv fn bind_geometry(mut p: gpu.RenderPass, w: World, bends: bool) needs { gpu.Driver } {
+    if bends { p.vertices([w.vertices, w.bends, w.visible]) } else { p.vertices([w.vertices, w.visible]) }
+    p.indices(w.indices, true)
+    p.vertex_buffers([w.instances, w.joints])
+}
+
+priv fn shadow(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let plain = f.pipeline(mut g, "shadow") { => shadow_spec(false, false) }?
+    let bent = f.pipeline(mut g, "shadow, bent") { => shadow_spec(true, false) }?
+    let cut = f.pipeline(mut g, "shadow, cut") { => shadow_spec(false, true) }?
+    let bent_cut = f.pipeline(mut g, "shadow, bent and cut") { => shadow_spec(true, true) }?
+    for i in 0..PARTS {
+        let p = f.render(mut c, [], "shadow", clear_depth: 1.0, layer: i.to_u32())
+        c.vertex_uniform(1, gpu.matrix(f.world.shadows.to_clip[i]))
+        let bound: Option<gpu.Pipeline> = .None
+        for m in 0..f.world.models() {
+            let r = f.world.run_of(i + 1, m)
+            if r.count == 0 { continue }
+            let (first, count) = f.world.pieces_of(m)
+            for k in first..first + count {
+                let x = f.world.pieces[k]
+                if x.mode == 2 { continue }
+                let want = if x.mode == 1 { if x.bends { bent_cut } else { cut } } else if x.bends { bent } else { plain }
+                if bound != .Some(want) {
+                    p.bind(want)
+                    bind_geometry(mut p, f.world, x.bends)
+                    bound = .Some(want)
+                }
+                if x.mode == 1 {
+                    c.fragment_uniform(0, [x.scale.x, x.scale.y, x.offset.x, x.offset.y, 1.0, 1.0, 1.0, x.alpha, x.cutoff, 0.0, 0.0, 0.0])
+                    p.textures([gpu.Sampled { texture: x.maps[0], sampler: f.tiled }])
+                }
+                p.draw_indexed(x.indices, instances: r.count, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: r.first)
+            }
+        }
+        p.end()
+    }
+    // The cut-out shader kept its own numbers in slot 0. The frame's go back.
+    c.fragment_uniform(0, f.view.numbers())
+}
+
+/// The depth in the maps has nothing added to it. `shadow.slangh` knows the plane of what it shades, so
+/// surfaces do not shade themselves without it either.
+priv fn shadow_spec(bends: bool, cut: bool) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: if bends { bent_shadow_vs() } else { rigid_shadow_vs() }, fragment: if cut { cut_shadow_fs() } else { gpu.depth_fs() }
+        slots: slots_of(bends), depth: .Some(gpu.DepthTest { pass: .LessEqual })
+    }
+}
+
+/// The formats of `hdr`, `ambient`, `surface`, `albedo` and `motion`.
+const SURFACES: [gpu.Format; 5] = [.Rgba16Float, .Rgba16Float, .Rgba16Float, .Rgba8, .Rg16Float]
+
+priv fn solid_spec(bends: bool, cut: bool, two_sided: bool) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: if cut { cut_fs() } else { solid_fs() }
+        slots: slots_of(bends), outputs: [gpu.Output { format: x } for x in SURFACES], depth: .Some(gpu.DepthTest { pass: .GreaterEqual })
+        cull: if two_sided { .None } else { .Back }
+    }
+}
+
+priv fn glass_spec(bends: bool) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: if bends { bent_vs() } else { rigid_vs() }, fragment: glass_fs()
+        slots: slots_of(bends), outputs: [gpu.Output { format: .Rgba16Float, blend: .Alpha }], depth: .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
+    }
+}
+
+/// Binds the textures and tables that light a piece.
+priv fn bind_material(mut c: gpu.Commands, mut p: gpu.RenderPass, f: Frame, x: Piece, light: [gpu.Sampled; 3]) needs { gpu.Driver } {
+    let all: [gpu.Sampled; 8] = [light[0]; 8]
+    for i in 0..5u64 { all[i] = gpu.Sampled { texture: x.maps[i], sampler: f.tiled } }
+    for i in 0..3u64 { all[5 + i] = light[i] }
+    p.textures(all)
+    c.fragment_uniform(2, [std.f32.from_bits(x.material), 0.0, 0.0, 0.0])
+}
+
+/// The shadow maps, the sky's light and the energy table, as `solid_light.slang` wants them.
+priv fn light_textures(mut f: Frame) -> [gpu.Sampled; 3] {
+    [gpu.Sampled { texture: f.texture("shadow"), sampler: f.compare }, f.sampled("environment"), f.sampled("energy")]
+}
+
+priv fn opaque(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let light = light_textures(mut f)
+    let kinds: Vec<gpu.Pipeline> = []
+    for i in 0..8u64 {
+        let (bends, cut, two) = (i & 1 != 0, i & 2 != 0, i & 4 != 0)
+        kinds.push(f.pipeline(mut g, "opaque $i") { => solid_spec(bends, cut, two) }?)
+    }
+    c.fragment_uniform(1, f.shadow_numbers())
+    let p = f.render(mut c, ["hdr", "ambient", "surface", "albedo", "motion"], "depth")
+    let bound: Option<u64> = .None
+    for m in 0..f.world.models() {
+        let r = f.world.run_of(0, m)
+        if r.count == 0 { continue }
+        let (first, count) = f.world.pieces_of(m)
+        for k in first..first + count {
+            let x = f.world.pieces[k]
+            if x.mode == 2 { continue }
+            let kind = (if x.bends { 1 } else { 0 }) + (if x.mode == 1 { 2 } else { 0 }) + (if x.two_sided { 4 } else { 0 })
+            if bound != .Some(kind) {
+                p.bind(kinds[kind])
+                bind_geometry(mut p, f.world, x.bends)
+                p.buffers([f.world.materials, f.world.lights])
+                bound = .Some(kind)
+            }
+            bind_material(mut c, mut p, f, x, light)
+            p.draw_indexed(x.indices, instances: r.count, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: r.first)
+        }
+    }
+    p.end()
+}
+
+/// Lights the surfaces of a pass at `.Surface`, over the whole picture.
+priv fn given(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let light = light_textures(mut f)
+    let x = f.pipeline(mut g, "given") { => gpu.GraphicsSpec { vertex: cover_vs(), fragment: given_fs(), outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba16Float }] } }?
+    let all: [gpu.Sampled; 7] = [light[0], light[1], light[2], f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.whole("glow")]
+    c.fragment_uniform(1, f.shadow_numbers())
+    let p = f.render(mut c, ["hdr", "ambient"], "")
+    p.bind(x)
+    p.textures(all)
+    p.buffers([f.world.lights])
+    p.draw(3)
+    p.end()
+}
+
+/// See-through things: fog first, then glass from far to near, cards and bands.
+priv fn through(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let light = light_textures(mut f)
+    let depth = f.sampled("depth")
+    let blended: Vec<gpu.Output> = [gpu.Output { format: .Rgba16Float, blend: .Premultiplied }]
+    let behind: Option<gpu.DepthTest> = .Some(gpu.DepthTest { pass: .GreaterEqual, write: false })
+    if f.cards.puff_count() > 0 {
+        let x = f.pipeline(mut g, "puffs") { => gpu.GraphicsSpec { vertex: puff_vs(), fragment: puff_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4], per_instance: true }], outputs: blended.clone() } }?
+        let p = f.render(mut c, ["hdr"], "")
+        p.bind(x)
+        p.vertices([f.cards.puffs])
+        p.textures([depth])
+        p.draw(6, instances: f.cards.puff_count())
+        p.end()
+    }
+    if f.world.glass.is_empty() && f.cards.runs.is_empty() && f.cards.band_corners() == 0 { return }
+    let glass = f.pipeline(mut g, "glass") { => glass_spec(false) }?
+    let bent = f.pipeline(mut g, "glass, bent") { => glass_spec(true) }?
+    let card = f.pipeline(mut g, "cards") { => gpu.GraphicsSpec { vertex: card_vs(), fragment: card_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }], outputs: blended.clone(), depth: behind } }?
+    let band = f.pipeline(mut g, "bands") { => gpu.GraphicsSpec { vertex: band_vs(), fragment: card_fs(), slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4] }], outputs: blended.clone(), depth: behind } }?
+    c.fragment_uniform(1, f.shadow_numbers())
+    let p = f.render(mut c, ["hdr"], "depth")
+    for i in 0..f.world.glass.len() {
+        let (_, piece, place) = f.world.glass[i]
+        let x = f.world.pieces[piece]
+        p.bind(if x.bends { bent } else { glass })
+        bind_geometry(mut p, f.world, x.bends)
+        p.buffers([f.world.materials, f.world.lights])
+        bind_material(mut c, mut p, f, x, light)
+        p.draw_indexed(x.indices, first_index: x.first_index, base_vertex: x.base_vertex, first_instance: place)
+    }
+    if !f.cards.runs.is_empty() {
+        p.bind(card)
+        p.vertices([f.cards.cards])
+        for r in f.cards.runs {
+            p.textures([gpu.Sampled { texture: r.image ?? f.blank, sampler: f.smooth }])
+            p.draw(6, instances: r.count, first_instance: r.first)
+        }
+    }
+    if f.cards.band_corners() > 0 {
+        p.bind(band)
+        p.vertices([f.cards.bands])
+        p.textures([gpu.Sampled { texture: f.blank, sampler: f.smooth }])
+        p.draw(f.cards.band_corners())
+    }
+    p.end()
+}

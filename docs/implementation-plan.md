@@ -13,25 +13,25 @@ This plan lists every feature area of the engine, what exists in each, what gets
 
 ## Where the engine stands
 
-Everything below runs headless today. 2D games also run in a window on Windows.
+Everything below runs headless today. Games in 2D and 3D also run in a window on Windows.
 
 | # | Feature area | Exists today | Missing |
 |---|---|---|---|
 | 1 | Game structure | Entities, components in stores, systems as plain functions, entity types with spawn queues, one world struct per game, modules, events, game states | Parent and child links |
 | 2 | Frame loop | `advance`, one function with no outside access, behind a real clock with even frame times and a pause without focus | A test in a visible window with vsync |
-| 3 | Platform host | `engine/platform` for Windows, with a window, files read on a thread, sound output, saves and recordings | Linux and macOS |
+| 3 | Platform host | `engine/platform` for Windows, with a window, files, pictures and models read on threads, sound output, saves and recordings | Linux and macOS |
 | 4 | Input | Keyboard, pointer, touch, typed text and gamepad as polled state, named actions the player can rebind, rumble | More than one gamepad, a test with real devices |
-| 5 | GPU | Buffers, textures, pipelines, compute and indirect draws on Direct3D 12 and Vulkan, in `engine/platform` | The engine's own GPU contract, a simulator for tests |
-| 6 | Shaders | `tools/shaders` compiles Slang for Direct3D 12 and Vulkan | Metal |
-| 7 | 2D rendering | A simple renderer for sprites, shapes and text | Batching by atlas, blending modes, effects |
-| 8 | 3D rendering | Mesh, light and camera components, and 3D entries in the picture without materials | Materials, a renderer, a glTF loader |
+| 5 | GPU | `engine/gpu`, the engine's own contract, with a simulator for tests and a checker that explains each mistake. `engine/platform` supplies it through SDL, on Direct3D 12 and Vulkan | GPU clocks, which SDL does not offer. A backend for the web |
+| 6 | Shaders | `tools/shaders` compiles Slang for Direct3D 12 and Vulkan into constants of each package. It notices a change in any file that a shader includes | Metal |
+| 7 | 2D rendering | In `engine/render`. Sprites, shapes and text in the order they were added, with one draw for up to eight images. 10,000 sprites take 1.1 to 1.9 ms on the CPU and 0.1 to 0.2 ms on an RTX 3090 (measured) | Atlases, blending modes, effects |
+| 8 | 3D rendering | `engine/render`. glTF materials, instances, skinned models, cut-outs and see-through things. A frame is a list of passes, and a game adds one with a layer. The host loads models by their paths and copies them a part at a time. The longest frame was 13 ms while a model of a million triangles with a 4K picture arrived (measured). 10,000 copies of a model with 1,088 triangles take 1.7 to 2.2 ms on the CPU and 2.8 to 4.9 ms on an RTX 3090 (measured) | One frame with `engine/vgeo`, `engine/air` and `engine/vfx` |
 | 9 | Text | One built-in stroke font in the renderer. `engine/gui` reads TrueType and OpenType fonts, breaks lines by the Unicode rules and makes distance fields | The fonts of `engine/gui` in the renderer |
 | 10 | In-game UI | `engine/gui`. Layout, widgets, focus with a gamepad, themes, translations, typing, labels over things in the world | A place in the renderer, joined Arabic letters, a screen reader |
 | 11 | Assets | `engine/assets`. glTF 2.0, PNG, JPEG, WebP, WAV, FLAC and sprite sheets, typed handles, a loading budget, reload, a baked format | The engine passing file requests to the host, compressed textures, OGG |
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones with up and down, adaptive music, and WAV, FLAC and OGG files that play while they load. The desktop host plays it | A test with real speakers |
 | 13 | Physics | Circle and box overlap in the core. `engine/phys2` and `engine/phys3` with rigid bodies, joints, queries, sensors and a character mover | Characters that push bodies, soft bodies, cloth |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
-| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures | Scoring the real renderer, CI |
+| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures. `gallery.main -- truth` scores the renderer with them | CI |
 | 16 | Tools | The design tool, and `sack`, which makes, runs, tests, bakes and packs a game | Packing for Linux and macOS |
 | 17 | Performance | One benchmark. A frame of Swarm with 10,000 enemies takes about 2.1 ms on one thread (measured) | Faster joins, systems on several threads |
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |
@@ -40,9 +40,9 @@ Everything below runs headless today. 2D games also run in a window on Windows.
 | 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, planted feet, 2D sprites and rigs, characters imported from glTF. A state that restores exactly | Choosing clips by motion matching, morph targets |
 | 22 | Particles and effects | `engine/fx` describes and simulates 15 finished effects, and `engine/vfx` runs and draws them on the GPU with the same bits. A million particles take about 1.9 ms on an RTX 3090 at 2560 by 1440 (measured by its worker) | Smoke in the fog of `engine/air`, a place in the renderer |
 | 23 | Virtual geometry | `engine/clusters` prepares meshes, and `engine/vgeo` culls, selects, draws and resolves them on the GPU, with streaming. A canyon of 842 million triangles takes about 1.2 ms on an RTX 3090 at 2560 by 1440, without lighting (measured) | Less popping, cut-out and moving meshes, a place in the renderer |
-| 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |
+| 24 | Light and shadow | In `engine/render`. Point lamps, spot lamps and a sun with four shadow maps, and light from the sky. Direct light is within FLIP 0.08 of the path tracer in four scenes (measured) | Shadows of lamps, sorting lamps by place, indirect light, reflections |
 | 25 | Sky and air | `engine/air`. Atmosphere from the ground to space, sun, moon and stars, haze, volumetric fog with shafts and lamps, clouds, weather presets. About 1.3 ms on an RTX 3090 at 2560 by 1440 (measured by its worker) | Shadows of lamps in fog, sharper clouds, a warmer sunset, a place in the renderer |
-| 26 | Image quality | Nothing | Exposure, tone mapping, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |
+| 26 | Image quality | Tone mapping, with an exposure that the game sets | Exposure that adapts, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |
 | 27 | Navigation and game AI | `engine/nav`. Grids, navigation meshes, crowds, steering, behaviour trees, a utility scorer, senses | Rebuilding part of a mesh, detailed heights |
 | 28 | Worlds and levels | `engine/worlds`. Levels as text, prefabs, tile maps with Tiled import, terrain with detail levels, erosion, generated layouts, entities that stream | Terrain and tiles that stream in pieces |
 | 29 | Developer tools in the running game | `engine/replay` records, repeats and compares runs, and keeps the last 30 seconds | A frame profiler, debug drawing, a live inspector, writing a clip to a video file |
@@ -369,7 +369,7 @@ The owner asked for it on 2026-12-30.
 | The design table shows type names without their package | Read from its output | Done, where two names clash |
 | A join over two stores looks up each entity twice | Benchmark | M3 |
 | No system can run on a second thread | The compiler refused each attempt | M3 |
-| The 3D picture has no materials | Read from the code | M2 |
+| The 3D picture has no materials | Read from the code | Done |
 
 ## Open choices for the owner
 

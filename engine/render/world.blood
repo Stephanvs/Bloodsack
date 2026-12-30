@@ -1,0 +1,402 @@
+/// The models, materials and lights of a frame in GPU buffers, and which of them each view shows.
+namespace render
+
+/// Views that choose what they draw: the camera first, then the sun's shadow maps.
+pub const VIEWS: u64 = 5
+/// Words in one instance. `solid.slang` describes them.
+pub const INSTANCE_WORDS: u64 = 40
+/// Joints of the rest pose at the start of the joint buffer.
+const REST: u64 = 256
+
+/// One part of a model in the shared buffers, with all that a draw needs.
+@derive(Copy)
+pub struct Piece {
+    pub first_index: u32
+    pub indices: u32
+    pub base_vertex: i32
+    /// Its row in the material buffer.
+    pub material: u32
+    pub bends: bool
+    pub two_sided: bool
+    /// 0 solid, 1 cut out, 2 see-through.
+    pub mode: u32
+    pub cutoff: f32
+    pub alpha: f32
+    pub scale: math.Vec2
+    pub offset: math.Vec2
+    /// Colour, roughness and metallic, normal, glow and occlusion.
+    pub maps: [gpu.Texture; 5]
+}
+
+/// A model that is on the GPU.
+@derive(Copy)
+priv struct Loaded { first: u64, count: u64, middle: math.Vec3, radius: f32, bends: bool }
+
+/// A run in the list of visible instances.
+@derive(Copy)
+pub struct Run { pub first: u32 = 0, pub count: u32 = 0 }
+
+/// What the GPU knows of the scene. Later passes read the buffers.
+pub struct World {
+    /// 32 bytes a vertex: position, texture place, folded normal, tangent.
+    pub vertices: gpu.Buffer
+    /// 8 bytes a vertex, at the same places: four joints and four weights.
+    pub bends: gpu.Buffer
+    /// `u32`, from each piece's own first vertex.
+    pub indices: gpu.Buffer
+    /// 96 bytes a material.
+    pub materials: gpu.Buffer
+    /// 160 bytes an instance, those of one model side by side.
+    pub instances: gpu.Buffer
+    /// The visible instances of every view, one `u32` each. `run_of` says where each model's are.
+    pub visible: gpu.Buffer
+    /// Three rows a joint: the rest pose, then this frame's, then last frame's.
+    pub joints: gpu.Buffer
+    /// 64 bytes a light. The sun with the shadow is not among them.
+    pub lights: gpu.Buffer
+    pub pieces: Vec<Piece> = []
+    pub shadows: Shadows = Shadows {}
+    /// Instances and lights in this frame.
+    pub count: u64 = 0
+    pub light_count: u64 = 0
+
+    /// The first one has no parts. It stands in for a model that is still on its way.
+    priv models: Vec<Loaded> = [Loaded { first: 0, count: 0, middle: math.Vec3.ZERO, radius: 0.0, bends: false }]
+    priv names: Map<str, u64> = Map.new()
+    priv used_vertices: u32 = 0
+    priv used_indices: u32 = 0
+    priv material_words: Vec<u32> = []
+    priv white: gpu.Texture
+    priv level: gpu.Texture
+    priv staging: gpu.Staging
+
+    // One frame's numbers. They stay between frames, so no frame allocates.
+    priv words: Vec<u32> = []
+    priv keys: Vec<u64> = []
+    priv firsts: Vec<u32> = []
+    priv last_words: Vec<u32> = []
+    priv last_keys: Vec<u64> = []
+    priv last_firsts: Vec<u32> = []
+    priv rows: Vec<f32> = []
+    priv last_rows: Vec<f32> = []
+    priv shown: Vec<u32> = []
+    priv runs: Vec<Run> = []
+    priv starts: Vec<u64> = []
+    priv light_words: Vec<u32> = []
+    /// See-through draws, the farthest first: the piece and the instance.
+    priv glass: Vec<(f32, u64, u32)> = []
+    /// Models that a scene asked for and nobody added.
+    priv missing: Vec<str> = []
+    /// Models that somebody promised and that are not whole yet.
+    priv coming: Vec<str> = []
+    /// The ball around each instance: its middle, and its radius in `w`.
+    priv balls: Vec<math.Vec4> = []
+    priv tones: Tones
+}
+
+const GEOMETRY: gpu.BufferUse = gpu.BufferUse { vertex: true, storage: true, compute_read: true }
+const TABLE: gpu.BufferUse = gpu.BufferUse { storage: true, compute_read: true }
+
+pub fn World.open(mut g: gpu.Gpu) -> World needs { gpu.Driver } fails { gpu.Error } {
+    let vertices = named(mut g, 1 << 20, GEOMETRY, "vertices")?
+    let bends = named(mut g, 1 << 18, GEOMETRY, "bends")?
+    let indices = named(mut g, 1 << 19, gpu.BufferUse { index: true, storage: true, compute_read: true }, "indices")?
+    let materials = named(mut g, 96 * 64, TABLE, "materials")?
+    let instances = named(mut g, 160 * 256, TABLE, "instances")?
+    let visible = named(mut g, 4096, GEOMETRY, "visible instances")?
+    let joints = named(mut g, 48 * 1024, TABLE, "joints")?
+    let lights = named(mut g, 64 * 64, TABLE, "lights")?
+    let white = g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Rgba8 })?
+    let level = g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Rgba8 })?
+    let staging = g.staging(1 << 20)?
+    let c = g.commands()?
+    staging.image(g, white, [255, 255, 255, 255])
+    staging.image(g, level, [128, 128, 255, 255])
+    // Every buffer that a shader may read has something in it from the start.
+    staging.u32s(g, materials, 0, Vec.filled<u32>(24, 0))
+    staging.u32s(g, lights, 0, Vec.filled<u32>(16, 0))
+    staging.u32s(g, bends, 0, [0, 0])
+    staging.f32s(g, joints, 0, rest_rows())
+    staging.flush(g, mut c)
+    c.submit()?
+    World { vertices, bends, indices, materials, instances, visible, joints, lights, white, level, staging, tones: Tones.new() }
+}
+
+/// Releases what the GPU does not own.
+pub fn World.close(move w: World, g: gpu.Gpu) needs { gpu.Driver } {
+    let World { staging, .. } = move w
+    g.release_staging(move staging)
+}
+
+priv fn named(mut g: gpu.Gpu, bytes: u32, uses: gpu.BufferUse, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    let b = g.buffer(bytes, uses)?
+    g.name_buffer(b, name)
+    b
+}
+
+priv fn rest_rows() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(REST * 12)
+    for _ in 0..REST { for x in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] { out.push(x) } }
+    out
+}
+
+/// A larger buffer with the old one's first `used` bytes in it, when `need` bytes do not fit.
+priv fn grow(mut g: gpu.Gpu, mut c: gpu.Commands, b: gpu.Buffer, used: u32, need: u64, uses: gpu.BufferUse, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    if need <= b.bytes.to_u64() { return b }
+    // Room for what comes next, but not much for a large model: making a buffer takes time too.
+    let room = need + std.num.min(need / 2, 8 << 20)
+    if room > 0xF000_0000 { fail gpu.Error { what: "make room for $name", why: "$need bytes are more than one buffer holds. Load fewer or smaller models" } }
+    let larger = named(mut g, room.to_u32() / 16 * 16 + 16, uses, name)?
+    if used > 0 { c.copy_buffer(b, larger, used) }
+    g.release_buffer(b)
+    larger
+}
+
+/// Whether a model of this name is on the GPU.
+pub fn World.has(w: World, name: str) -> bool { w.names.contains(name) }
+
+priv fn push_material(mut out: Vec<u32>, x: Material) {
+    // The flat stand-in for a missing map holds 128, which is not quite 0. A scale of 0 makes it so.
+    let bumps = if x.normal_map is .Some(_) { x.normal_scale } else { 0.0 }
+    for v in [x.color.r, x.color.g, x.color.b, x.color.a, x.glow.r, x.glow.g, x.glow.b, 1.0, x.metallic, x.roughness, bumps, x.occlusion] { out.push(v.to_bits()) }
+    for _ in 0..4 { out.push(0) }
+    for v in [x.scale.x, x.scale.y, x.offset.x, x.offset.y] { out.push(v.to_bits()) }
+    let (mode, cutoff): (u32, f32) = match x.cover { .Solid => (0, 0.0), .Cut { from_ } => (1, from_), .Glass => (2, 0.0) }
+    for v in [cutoff.to_bits(), mode, if x.flat { 1 } else { 0 }, 0] { out.push(v) }
+}
+
+/// Where the visible instances of a model are, in the list of one view.
+pub fn World.run_of(w: World, view: u64, model: u64) -> Run { w.runs[view * w.models.len() + model] }
+
+/// How many models are on the GPU.
+pub fn World.models(w: World) -> u64 { w.models.len() }
+
+/// The pieces of a model: the first, and how many.
+pub fn World.pieces_of(w: World, model: u64) -> (u64, u64) { (w.models[model].first, w.models[model].count) }
+
+/// Instances that a view shows.
+pub fn World.shown_in(w: World, view: u64) -> u64 {
+    let n: u64 = 0
+    for m in 0..w.models.len() { n += w.run_of(view, m).count.to_u64() }
+    n
+}
+
+/// Works out this frame's instances, lights, shadow maps and visible lists, and sends them to the GPU.
+pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View) needs { gpu.Driver } fails { gpu.Error } {
+    w.place(scene, view)
+    let nearest = w.lights_and_reach(scene, mut view)
+    if view.sun is .Some(sun) { w.shadows = Shadows.fit(view, sun, nearest) }
+    w.choose(view)
+    w.send(mut g, mut c)?
+}
+
+/// Fills in the instances, those of one model side by side.
+priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
+    w.last_words = std.mem.replace(mut w.words, std.mem.take(mut w.last_words))
+    w.last_keys = std.mem.replace(mut w.keys, std.mem.take(mut w.last_keys))
+    w.last_firsts = std.mem.replace(mut w.firsts, std.mem.take(mut w.last_firsts))
+    w.last_rows = std.mem.replace(mut w.rows, std.mem.take(mut w.last_rows))
+    w.missing.clear()
+
+    // The scene numbers its models by first use, and the renderer by when they were added.
+    let ids: Vec<u64> = []
+    let lost: Vec<bool> = []
+    for m in scene.models {
+        if w.names.get_view(m.path) is .Some(i) {
+            ids.push(i.to_owned())
+            lost.push(false)
+        } else if w.coming.contains(m.path) {
+            ids.push(0)
+            lost.push(false)
+        } else {
+            w.missing.push(m.path.clone())
+            ids.push(1)
+            lost.push(true)
+        }
+    }
+    let n = scene.draws3.len()
+    w.count = n
+    w.starts.clear()
+    for _ in 0..w.models.len() + 1 { w.starts.push(0) }
+    for d in scene.draws3 { w.starts[ids[d.model.to_u64()] + 1] += 1 }
+    for i in 0..w.models.len() { w.starts[i + 1] += w.starts[i] }
+    let next = w.starts.clone()
+
+    fit(mut w.words, n * INSTANCE_WORDS)
+    fit64(mut w.keys, n)
+    fit(mut w.firsts, n)
+    if w.balls.len() > n { w.balls.truncate(n) }
+    if w.balls.len() < n {
+        w.balls.reserve(n - w.balls.len())
+        while w.balls.len() < n { w.balls.push(math.Vec4.ZERO) }
+    }
+    w.rows.clear()
+    for r in scene.joints { for x in [r.x, r.y, r.z, r.w] { w.rows.push(x) } }
+    let now_rows = (w.rows.len() / 4).to_u32()
+
+    let far_back: Option<Map<u64, u64>> = .None
+    for d in scene.draws3 {
+        let id = ids[d.model.to_u64()]
+        let slot = next[id]
+        next[id] += 1
+        let m = w.models[id]
+        let at = slot * INSTANCE_WORDS
+        let rows = rows_of(d.pos, d.rotation, d.scale)
+        let out: [u32] = w.words.items.slice_mut(at, at + INSTANCE_WORDS)
+        for k in 0..12u64 { out[k] = rows[k].to_bits() }
+        // Last frame it was most likely in the same slot.
+        let before: Option<u64> = .None
+        if d.key != 0 && view.steady {
+            if slot < w.last_keys.len() && w.last_keys[slot] == d.key { before = .Some(slot) } else {
+                if far_back is .None {
+                    let all: Map<u64, u64> = Map.new()
+                    for i in 0..w.last_keys.len() { if w.last_keys[i] != 0 { let _ = all.put(w.last_keys[i], i) } }
+                    far_back = .Some(move all)
+                }
+                if far_back is .Some(all) && all.get_view(d.key) is .Some(i) { before = .Some(i.to_owned()) }
+            }
+        }
+        if before is .Some(b) { for k in 0..12u64 { out[12 + k] = w.last_words[b * INSTANCE_WORDS + k] } } else { for k in 0..12u64 { out[12 + k] = out[k] } }
+        let x = rows[0] * m.middle.x + rows[1] * m.middle.y + rows[2] * m.middle.z + rows[3]
+        let y = rows[4] * m.middle.x + rows[5] * m.middle.y + rows[6] * m.middle.z + rows[7]
+        let z = rows[8] * m.middle.x + rows[9] * m.middle.y + rows[10] * m.middle.z + rows[11]
+        out[24] = x.to_bits()
+        out[25] = y.to_bits()
+        out[26] = z.to_bits()
+        let radius = m.radius * d.scale.abs()
+        out[27] = radius.to_bits()
+        w.balls[slot] = math.Vec4 { x, y, z, w: radius }
+        out[28] = id.to_u32()
+        out[29] = 0xFFFF_FFFF
+        out[30] = (d.key & 0xFFFF_FFFF).to_u32()
+        out[31] = (d.key >> 32).to_u32()
+        let bent = m.bends && d.joint_rows > 0
+        let first = if bent { (REST * 3).to_u32() + d.first_joint } else { 0 }
+        out[32] = first
+        out[33] = if bent && before is .Some(b) && w.last_firsts[b] != 0 { now_rows + w.last_firsts[b] } else { first }
+        out[34] = 0
+        out[35] = (d.key >> 32).to_u32()
+        out[36] = w.tones.light(d.color.r).to_bits()
+        out[37] = w.tones.light(d.color.g).to_bits()
+        out[38] = w.tones.light(d.color.b).to_bits()
+        out[39] = d.color.a.to_bits()
+        // A model that nobody added is a pink box, so it is seen to be missing.
+        if lost[d.model.to_u64()] {
+            out[36] = 1.0f32.to_bits()
+            out[37] = 0
+            out[38] = 1.0f32.to_bits()
+        }
+        w.keys[slot] = d.key
+        w.firsts[slot] = first
+    }
+}
+
+/// The top three rows of the matrix that turns, scales and moves.
+@inline
+priv fn rows_of(p: math.Vec3, q: math.Quat, s: f32) -> [f32; 12] {
+    let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z)
+    let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2)
+    let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2)
+    let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2)
+    [
+        (1.0 - yy - zz) * s, (xy - wz) * s, (xz + wy) * s, p.x,
+        (xy + wz) * s, (1.0 - xx - zz) * s, (yz - wx) * s, p.y,
+        (xz - wy) * s, (yz + wx) * s, (1.0 - xx - yy) * s, p.z,
+    ]
+}
+
+/// Makes `v` exactly `n` long and keeps its memory. What is new is 0.
+priv fn fit(mut v: Vec<u32>, n: u64) {
+    if v.len() > n { v.truncate(n) }
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0) }
+    }
+}
+
+priv fn fit64(mut v: Vec<u64>, n: u64) {
+    if v.len() > n { v.truncate(n) }
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0) }
+    }
+}
+
+/// Fills in the lights, and gives how near to the sun the scene reaches.
+priv fn World.lights_and_reach(mut w: World, scene: sack.Scene, mut view: View) -> f32 {
+    w.light_words.clear()
+    let sun = sun_index(scene)
+    for i in 0..scene.lights.len() {
+        if sun is .Some(k) && k == i { continue }
+        let l = scene.lights[i]
+        if l.light.intensity <= 0.0 { continue }
+        let c = light_of(l.light)
+        let t = l.toward.try_normalize() ?? math.Vec3.NEG_Y
+        let half = std.num.clamp(l.light.cone, 0.0, 179.0) * std.f32.PI / 360.0
+        let kind: u32 = if l.light.range <= 0.0 { 0 } else if l.light.cone > 0.0 { 2 } else { 1 }
+        for x in [l.pos.x, l.pos.y, l.pos.z, l.light.range, c.x, c.y, c.z, l.light.intensity, t.x, t.y, t.z, std.f32.cos(half)] { w.light_words.push(x.to_bits()) }
+        // The cone starts to fade at four fifths of its width.
+        for x in [kind, 0xFFFF_FFFF, std.f32.cos(half * 0.8).to_bits(), 0] { w.light_words.push(x) }
+    }
+    w.light_count = w.light_words.len() / 16
+    view.lights = w.light_count.to_u32()
+    let .Some(s) = view.sun else { return 0.0 }
+    let nearest: f32 = 1e9
+    for b in w.balls { nearest = std.num.min(nearest, b.x * s.toward.x + b.y * s.toward.y + b.z * s.toward.z - b.w) }
+    if w.count == 0 { 0.0 } else { nearest }
+}
+
+/// Lists the instances that each view may show.
+priv fn World.choose(mut w: World, view: View) {
+    w.shown.clear()
+    w.runs.clear()
+    w.glass.clear()
+    let forward = math.Vec3.new(-view.to_view.x_axis.z, -view.to_view.y_axis.z, -view.to_view.z_axis.z)
+    for v in 0..VIEWS {
+        let on = v == 0 || view.sun is .Some(_)
+        let planes = Planes.of(if v == 0 { view.to_clip_now } else { w.shadows.to_clip[v - 1] })
+        for m in 0..w.models.len() {
+            let first = w.shown.len()
+            if on {
+                let (from_, to) = (w.starts[m], w.starts[m + 1])
+                let balls: [math.Vec4] = w.balls.view_of()[from_..to]
+                for i in 0..balls.len() { if planes.touch(balls[i].truncate(), balls[i].w) { w.shown.push((from_ + i).to_u32()) } }
+            }
+            w.runs.push(Run { first: first.to_u32(), count: (w.shown.len() - first).to_u32() })
+        }
+    }
+    // Glass is drawn one by one, so each gets a place of its own at the end of the list.
+    for m in 0..w.models.len() {
+        let model = w.models[m]
+        let r = w.runs[m]
+        for p in model.first..model.first + model.count {
+            if w.pieces[p].mode != 2 { continue }
+            for k in r.first..r.first + r.count {
+                let i = w.shown[k.to_u64()]
+                w.glass.push((w.balls[i.to_u64()].truncate().sub(view.eye).dot(forward), p, k))
+            }
+        }
+    }
+    w.glass.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+}
+
+priv fn World.send(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    let head = REST * 48
+    let rows = w.rows.len() * 4
+    let old_rows = w.last_rows.len() * 4
+    let total = w.words.len() * 4 + w.shown.len() * 4 + rows + old_rows + w.light_words.len() * 4 + 8 * 512
+    if total > w.staging.bytes {
+        let larger = g.staging((total + total / 2).to_u32())?
+        g.release_staging(std.mem.replace(mut w.staging, move larger))
+    }
+    w.instances = grow(mut g, mut c, w.instances, 0, w.words.len() * 4, TABLE, "instances")?
+    w.visible = grow(mut g, mut c, w.visible, 0, w.shown.len() * 4, GEOMETRY, "visible instances")?
+    w.lights = grow(mut g, mut c, w.lights, 0, w.light_words.len() * 4, TABLE, "lights")?
+    w.joints = grow(mut g, mut c, w.joints, head.to_u32(), head + rows + old_rows, TABLE, "joints")?
+    w.staging.u32s(g, w.instances, 0, w.words)
+    w.staging.u32s(g, w.visible, 0, w.shown)
+    w.staging.f32s(g, w.joints, head.to_u32(), w.rows)
+    w.staging.f32s(g, w.joints, (head + rows).to_u32(), w.last_rows)
+    w.staging.u32s(g, w.lights, 0, if w.light_words.is_empty() { Vec.filled<u32>(16, 0) } else { w.light_words.clone() })
+    w.staging.flush(g, mut c)
+}

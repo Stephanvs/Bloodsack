@@ -9,6 +9,6 @@
 
 ## How to write a shader
 
-Include `sdl.slangh` and declare each resource with one of its macros. The macro puts the resource where SDL's GPU API looks for it on Direct3D 12 and on Vulkan. The tool counts the resources and refuses a wrong order. A vertex and a fragment shader can share a file. A compute shader needs its own, because its slots overlap with theirs.
+Include `pass.slangh` for a pass of the renderer. It brings the frame's camera, sun, sky and size, and helpers for depth and normals. `surface.slangh` adds the surface formula, and `shadow.slangh` the sun's shadow. A shader that needs none of that includes `sdl.slangh`. Declare each resource with one of its macros. The macro puts the resource where SDL's GPU API looks for it on Direct3D 12 and on Vulkan. The tool counts the resources and refuses a wrong order. A vertex and a fragment shader can share a file. A compute shader needs its own, because its slots overlap with theirs.
 
 Put shaders that only tests use in a file named `*_tests.slang`. They go to `shaders_tests.blood`, which builds leave out.

@@ -1,0 +1,85 @@
+// Flat pictures, bands and balls of fog in the 3D scene.
+#include "pass.slangh"
+
+VERTEX_FRAME;
+
+struct CardIn
+{
+    float4 at : TEXCOORD0;      // position and size
+    float4 along : TEXCOORD1;   // the path it is drawn out along, and its angle
+    float4 facing : TEXCOORD2;  // the way it faces, and 1 when it shows an image
+    float4 color : TEXCOORD3;   // light not multiplied by the cover, and the cover
+    float4 uv : TEXCOORD4;      // the part of the image, or for a glow -1 when it adds light
+};
+
+struct CardOut
+{
+    float4 pos : SV_Position;
+    float4 color : TEXCOORD0;
+    float4 uv : TEXCOORD1;                    // place in the image, and from -1 to 1 across the card
+    nointerpolation float2 kind : TEXCOORD2;  // whether it shows an image, and whether it adds
+};
+
+float2 corner_of(uint id) { return float2(id == 1 || id == 2 || id == 4 ? 1 : -1, id == 2 || id == 4 || id == 5 ? 1 : -1); }
+
+[shader("vertex")]
+CardOut card_vs(CardIn q, uint id : SV_VertexID)
+{
+    float2 k = corner_of(id);
+    float3 toward = normalize(vframe.eye.xyz - q.at.xyz);
+    bool lies = dot(q.facing.xyz, q.facing.xyz) > 0;
+    float3 face = lies ? normalize(q.facing.xyz) : toward;
+    float3 right = normalize(cross(abs(face.y) > 0.999 ? float3(0, 0, 1) : float3(0, 1, 0), face));
+    float3 up = cross(face, right);
+    float half = abs(q.at.w) * 0.5;
+    float s, c;
+    sincos(q.along.w, s, c);
+    float3 x = (right * c + up * s) * half;
+    float3 y = (up * c - right * s) * half;
+    float reach = length(q.along.xyz);
+    if (reach > 1e-6) {
+        // A streak runs along its path and turns its width to the camera.
+        float3 way = q.along.xyz / reach;
+        float3 wide = cross(way, toward);
+        x = (dot(wide, wide) > 1e-8 ? normalize(wide) : right) * half;
+        y = way * (half + reach * 0.5);
+    }
+    CardOut o;
+    o.pos = mul(vframe.to_clip, float4(q.at.xyz + x * k.x + y * k.y, 1));
+    o.color = q.color;
+    o.uv = float4(lerp(q.uv.x, q.uv.z, k.x * 0.5 + 0.5), lerp(q.uv.w, q.uv.y, k.y * 0.5 + 0.5), k);
+    o.kind = float2(q.facing.w, q.at.w < 0 ? 1 : 0);
+    return o;
+}
+
+struct BandIn { float4 at : TEXCOORD0; float4 color : TEXCOORD1; };
+
+// A band's corners come ready from the CPU. Its shader is the one of a card.
+[shader("vertex")]
+CardOut band_vs(BandIn q)
+{
+    CardOut o;
+    o.pos = mul(vframe.to_clip, float4(q.at.xyz, 1));
+    o.color = float4(q.color.rgb, abs(q.color.a));
+    o.uv = float4(0, 0, frac(abs(q.at.w)) > 0.4 ? sign(q.at.w) : 0, 0);
+    o.kind = float2(2, q.color.a < 0 ? 1 : 0);
+    return o;
+}
+
+FRAGMENT_FRAME;
+FRAGMENT_SAMPLED(Sampler2D, image, 0);
+
+[shader("fragment")]
+float4 card_fs(CardOut i) : SV_Target
+{
+    float4 color = i.color;
+    if (i.kind.x == 1) color *= image.Sample(i.uv.xy);
+    else {
+        // A glow without an edge: 1 in the middle, and 0 with no slope at its rim.
+        float r2 = i.kind.x == 2 ? i.uv.z * i.uv.z : dot(i.uv.zw, i.uv.zw);
+        float e = saturate(1 - r2);
+        color.a *= i.kind.x == 2 ? e : e * e * e;
+    }
+    float3 light = color.rgb * color.a * frame.expose.x;
+    return float4(min(light, 60000), i.kind.y > 0 ? 0 : color.a);
+}

@@ -1,0 +1,358 @@
+/// Models and images on their way to the GPU. A few megabytes move in each frame, so no frame waits for
+/// a large one.
+namespace render
+
+/// A model made ready for the GPU. That is the slow part of adding one and it needs no GPU, so a host does
+/// it on another thread and hands the result to `Renderer.bring_model`.
+///
+/// ```
+/// let ready = fox.pack("models/fox.glb")?      // anywhere
+/// r.bring_model("models/fox.glb", move ready)  // where the renderer is
+/// ```
+pub struct Packed {
+    priv vertices: Vec<u32>
+    priv bends: Vec<u32>
+    priv indices: Vec<u32>
+    priv cuts: Vec<Cut>
+    priv materials: Vec<Material>
+    priv pictures: Vec<Picture>
+    /// The pictures that materials show: each once as colours (`true`) and once as numbers.
+    priv uses: Vec<(u32, bool)>
+    priv middle: math.Vec3
+    priv radius: f32
+}
+
+/// A part of a packed model, counted from the model's own first vertex, index and material.
+@derive(Copy)
+priv struct Cut { first_index: u32, indices: u32, first_vertex: u32, material: u32, bends: bool }
+
+/// Something that waits for its turn: a model or an image.
+priv struct Arrival {
+    name: str
+    model: Option<Packed> = .None
+    image: Option<Picture> = .None
+    at: Progress = Progress {}
+}
+
+/// How far an arrival is: which of its arrays moves now, and how many words or rows of that have moved.
+priv struct Progress {
+    part: u64 = 0
+    done: u64 = 0
+    first_vertex: u32 = 0
+    first_index: u32 = 0
+    textures: Vec<gpu.Texture> = []
+}
+
+/// The least that moves in a frame. A row of the widest texture is 65,536 bytes.
+const LEAST_COPY: u64 = 1 << 20
+/// Making a buffer or a texture larger than this takes a millisecond or more, so nothing else happens in
+/// that frame.
+const LARGE: u64 = 4 << 20
+const MOST_COPY: u64 = 1 << 30
+
+/// The five pictures of a material: colour, roughness and metallic, normal, glow, occlusion. `true` marks
+/// colours, which are sRGB.
+priv fn maps_of(x: Material) -> [(Option<u32>, bool); 5] {
+    [(x.color_map, true), (x.kind_map, false), (x.normal_map, false), (x.glow_map, true), (x.occlusion_map, false)]
+}
+
+/// Makes a model ready for the GPU, or says what is wrong with it. `name` is only for the message.
+pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
+    m.check(name)?
+    let (middle, radius) = m.ball()
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], middle, radius }
+    if out.materials.is_empty() { out.materials.push(Material {}) }
+    for p in m.parts {
+        out.cuts.push(Cut {
+            first_index: out.indices.len().to_u32(), indices: p.indices.len().to_u32(), first_vertex: (out.vertices.len() / VERTEX_WORDS).to_u32()
+            material: if m.materials.is_empty() { 0 } else { p.material }, bends: !p.joints.is_empty()
+        })
+        // A bent model leaves its rest pose. Half again as large holds arms and tails that swing out.
+        if !p.joints.is_empty() { out.radius = radius * 1.5 }
+        p.pack(mut out.vertices)
+        p.pack_joints(mut out.bends)
+        for i in p.indices { out.indices.push(i) }
+    }
+    for x in m.pictures { out.pictures.push(Picture { width: x.width, height: x.height, rgba: x.rgba.clone() }) }
+    for x in out.materials { for slot in maps_of(x) { if slot.0 is .Some(k) && !out.uses.contains((k, slot.1)) { out.uses.push((k, slot.1)) } } }
+    out
+}
+
+/// Bytes to copy, and the gaps between them.
+priv fn Arrival.bytes(a: Arrival) -> u64 {
+    let n: u64 = 4096
+    if a.model is .Some(p) {
+        n += (p.vertices.len() + p.bends.len() + p.indices.len()) * 4 + p.materials.len() * 96
+        for u in p.uses { n += p.pictures[u.0.to_u64()].rgba.len() + 1024 }
+    }
+    if a.image is .Some(x) { n += x.rgba.len() }
+    n
+}
+
+/// Copies as much of the queue as `budget` allows. What is whole is drawn from this frame on.
+priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut queue: Vec<Arrival>, mut spent: Vec<Packed>, budget: u64) needs { gpu.Driver } fails { gpu.Error } {
+    let left = budget
+    let whole: Vec<gpu.Texture> = []
+    let known = f.world.material_words.len()
+    for next in move std.mem.take(mut queue) {
+        if left == 0 {
+            queue.push(next)
+            continue
+        }
+        let Arrival { name, model, image: picture, at } = move next
+        let there = false
+        if model is .Some(p) { there = f.world.move_model(mut g, mut c, mut staging, p, mut at, mut left, mut whole, name)? }
+        if picture is .Some(x) {
+            there = move_picture(mut g, mut staging, x, .Image, 1, mut at, mut left, mut whole, name)?
+            if there {
+                f.forget_image(mut g, name)
+                let _ = f.images.put(name.clone(), at.textures[0])
+                f.made.push(name.clone())
+            }
+        }
+        if !there {
+            queue.push(Arrival { name, model, image: picture, at })
+            left = 0
+        } else if model is .Some(p) {
+            spent.push(p)
+        }
+    }
+    if f.world.material_words.len() != known {
+        f.world.materials = grow_after(mut g, mut c, mut staging, f.world.materials, 0, f.world.material_words.len() * 4, TABLE, "materials")?
+        staging.u32s(g, f.world.materials, 0, f.world.material_words)
+    }
+    staging.flush(g, mut c)
+    for t in whole { c.make_mips(t) }
+}
+
+/// Releases the texture that this package made for an image, before another takes its place.
+priv fn Frame.forget_image(mut f: Frame, mut g: gpu.Gpu, name: str) needs { gpu.Driver } {
+    if !f.made.contains(name) { return }
+    f.made.retain { x => x != name }
+    if f.images.get_view(name) is .Some(old) { g.release_texture(old.to_owned()) }
+}
+
+/// `grow`, after what is queued for the old buffer has been copied.
+priv fn grow_after(mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, b: gpu.Buffer, used: u32, need: u64, uses: gpu.BufferUse, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    if need <= b.bytes.to_u64() { return b }
+    staging.flush(g, mut c)
+    grow(mut g, mut c, b, used, need, uses, name)?
+}
+
+/// Moves a part of a model. True once all of it has moved.
+priv fn World.move_model(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, p: Packed, mut at: Progress, mut left: u64, mut whole: Vec<gpu.Texture>, name: str) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    // Room for all of it first, because the next model goes behind it.
+    let vertices = w.used_vertices.to_u64() + p.vertices.len() / VERTEX_WORDS
+    let indices = w.used_indices.to_u64() + p.indices.len()
+    let spread = left < MOST_COPY
+    while at.part == 0 {
+        let step = at.done
+        let before = [w.vertices, w.bends, w.indices][step]
+        let after = match step {
+            0 => grow_after(mut g, mut c, mut staging, before, w.used_vertices * 32, vertices * 32, GEOMETRY, "vertices")?
+            1 => grow_after(mut g, mut c, mut staging, before, std.num.max(w.used_vertices, 1) * 8, vertices * 8, GEOMETRY, "bends")?
+            _ => grow_after(mut g, mut c, mut staging, before, w.used_indices * 4, indices * 4, gpu.BufferUse { index: true, storage: true, compute_read: true }, "indices")?
+        }
+        match step { 0 => { w.vertices = after }, 1 => { w.bends = after }, _ => { w.indices = after } }
+        at.done += 1
+        // A model that was added at once since the first step may have taken the room.
+        if at.done == 3 && (w.vertices.bytes.to_u64() < vertices * 32 || w.bends.bytes.to_u64() < vertices * 8) { at.done = 0 }
+        if at.done == 3 {
+            at.first_vertex = w.used_vertices
+            at.first_index = w.used_indices
+            w.used_vertices = vertices.to_u32()
+            w.used_indices = indices.to_u32()
+            at.part = 1
+            at.done = 0
+        }
+        if spread && after != before && after.bytes.to_u64() > LARGE { return false }
+    }
+    if at.part == 1 && !move_words(g, mut staging, p.vertices, w.vertices, at.first_vertex.to_u64() * VERTEX_WORDS, mut at, mut left) { return false }
+    if at.part == 2 && !move_words(g, mut staging, p.bends, w.bends, at.first_vertex.to_u64() * 2, mut at, mut left) { return false }
+    if at.part == 3 && !move_words(g, mut staging, p.indices, w.indices, at.first_index.to_u64(), mut at, mut left) { return false }
+    while at.part - 4 < p.uses.len() {
+        let u = p.uses[at.part - 4]
+        if !move_picture(mut g, mut staging, p.pictures[u.0.to_u64()], if u.1 { .Colors } else { .Numbers }, at.part - 3, mut at, mut left, mut whole, name)? { return false }
+    }
+    w.settle(p, at, name)
+    true
+}
+
+/// Moves words of one array. True once the whole array has moved.
+priv fn move_words(g: gpu.Gpu, mut staging: gpu.Staging, words: [u32], to: gpu.Buffer, first: u64, mut at: Progress, mut left: u64) -> bool needs { gpu.Driver } {
+    let count = std.num.min(words.len() - at.done, left / 4)
+    staging.u32s(g, to, ((first + at.done) * 4).to_u32(), words[at.done..at.done + count])
+    at.done += count
+    left -= count * 4
+    if at.done < words.len() { return false }
+    at.part += 1
+    at.done = 0
+    true
+}
+
+/// What a picture is for.
+@derive(Copy, Eq)
+priv enum Use {
+    Colors
+    Numbers
+    /// A picture of the game's own, which may be a sheet. It has one size only, because in smaller ones the
+    /// parts of a sheet would run into each other.
+    Image
+}
+
+/// Moves rows of a picture into texture number `nth`, counted from 1, and makes it first when it is new.
+priv fn move_picture(mut g: gpu.Gpu, mut staging: gpu.Staging, x: Picture, kind: Use, nth: u64, mut at: Progress, mut left: u64, mut whole: Vec<gpu.Texture>, name: str) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    if at.textures.len() < nth {
+        let mips = if kind == .Image { 1 } else { 32 - std.num.max(x.width, x.height).leading_zeros() }
+        let t = g.texture(gpu.TextureSpec { width: x.width, height: x.height, format: if kind == .Numbers { .Rgba8 } else { .Rgba8Srgb }, uses: gpu.TextureUse { sampled: true, target: kind != .Image }, mips })?
+        g.name_texture(t, if nth == 1 { name.clone() } else { "picture $nth of $name" })
+        at.textures.push(t)
+        if left < MOST_COPY && x.rgba.len() > LARGE {
+            left = 0
+            return false
+        }
+    }
+    let t = at.textures[nth - 1]
+    let row = x.width.to_u64() * 4
+    let count = std.num.min(x.height.to_u64() - at.done, left / row)
+    staging.rows(g, t, at.done.to_u32(), x.rgba.view_of()[at.done * row..(at.done + count) * row])
+    at.done += count
+    // Less than a row is left over at the end of a frame, and that ends the frame's share.
+    left = if at.done < x.height.to_u64() { 0 } else { left - count * row }
+    if at.done < x.height.to_u64() { return false }
+    if kind != .Image { whole.push(t) }
+    at.part += 1
+    at.done = 0
+    true
+}
+
+/// Lists a model that is whole, so scenes can draw it.
+priv fn World.settle(mut w: World, p: Packed, at: Progress, name: str) {
+    let first = w.pieces.len()
+    let first_material = (w.material_words.len() / 24).to_u32()
+    let bent = false
+    for x in p.materials { push_material(mut w.material_words, x) }
+    for cut in p.cuts {
+        let x = p.materials[cut.material.to_u64()]
+        let (mode, cutoff): (u32, f32) = match x.cover { .Solid => (0, 0.0), .Cut { from_ } => (1, from_), .Glass => (2, 0.0) }
+        let maps: [gpu.Texture; 5] = [w.white, w.white, w.level, w.white, w.white]
+        let wanted = maps_of(x)
+        for slot in 0..5u64 {
+            let .Some(k) = wanted[slot].0 else { continue }
+            for u in 0..p.uses.len() { if p.uses[u] == (k, wanted[slot].1) { maps[slot] = at.textures[u] } }
+        }
+        w.pieces.push(Piece {
+            first_index: at.first_index + cut.first_index, indices: cut.indices, base_vertex: (at.first_vertex + cut.first_vertex).to_i32()
+            material: first_material + cut.material, bends: cut.bends, two_sided: x.two_sided, mode, cutoff, alpha: x.color.a
+            scale: x.scale, offset: x.offset, maps
+        })
+        bent = bent || cut.bends
+    }
+    w.models.push(Loaded { first, count: p.cuts.len(), middle: p.middle, radius: p.radius, bends: bent })
+    let _ = w.names.put(name.clone(), w.models.len() - 1)
+    w.coming.retain { x => x != name }
+}
+
+/// Copies a model to the GPU at once. `path` is what `sack.Model.path` says. The same path again replaces
+/// it. A large model takes longer than a frame: `bring_model` spreads the work.
+pub fn Renderer.add_model(mut r: Renderer, mut g: gpu.Gpu, path: str, m: Model) needs { gpu.Driver } fails { gpu.Error } {
+    r.add_now(mut g, Arrival { name: path.clone(), model: .Some(m.pack(path)?) })?
+}
+
+/// Copies an image to the GPU at once: four bytes a pixel, the top row first. `path` is what
+/// `sack.Image.path` says.
+pub fn Renderer.add_image(mut r: Renderer, mut g: gpu.Gpu, path: str, width: u32, height: u32, rgba: [u8]) needs { gpu.Driver } fails { gpu.Error } {
+    check_image(path, width, height, rgba)?
+    r.add_now(mut g, Arrival { name: path.clone(), image: .Some(Picture { width, height, rgba: rgba.to_vec() }) })?
+}
+
+priv fn check_image(path: str, width: u32, height: u32, rgba: [u8]) fails { gpu.Error } {
+    let want = width.to_u64() * height.to_u64() * 4
+    if want == 0 || rgba.len() != want { fail gpu.Error { what: "add the image $path", why: "it is $width by $height and has ${rgba.len()} bytes instead of $want" } }
+}
+
+priv fn Renderer.add_now(mut r: Renderer, mut g: gpu.Gpu, move a: Arrival) needs { gpu.Driver } fails { gpu.Error } {
+    let bytes = a.bytes() + r.frame.world.material_words.len() * 4
+    if bytes > MOST_COPY { fail gpu.Error { what: "add ${a.name}", why: "it has $bytes bytes, and $MOST_COPY can move at once. Use `bring_model` or `bring_image`, which take several frames" } }
+    let staging = g.staging(bytes.to_u32())?
+    let queue: Vec<Arrival> = [move a]
+    let spent: Vec<Packed> = []
+    let done = try {
+        let c = g.commands()?
+        let moved = try r.frame.unload(mut g, mut c, mut staging, mut queue, mut spent, MOST_COPY)
+        c.submit()?
+        if moved is .Err(e) { fail e.clone() }
+    }
+    g.release_staging(move staging)
+    if done is .Err(e) { fail e.clone() }
+}
+
+/// Says that a model is on its way. Until it is there nothing is drawn for it, in place of a pink box.
+pub fn Renderer.expect_model(mut r: Renderer, path: str) {
+    if !r.frame.world.coming.contains(path) { r.frame.world.coming.push(path.clone()) }
+    if !r.awaited.contains(path) { r.awaited.push(path.clone()) }
+}
+
+/// Says that an image is on its way. Until it is there nothing is drawn for it.
+pub fn Renderer.expect_image(mut r: Renderer, path: str) {
+    let _ = r.frame.images.put(path.clone(), r.frame.clear)
+    if !r.awaited.contains(path) { r.awaited.push(path.clone()) }
+}
+
+/// Says that an expected model will not come. From now on pink boxes stand in for it.
+pub fn Renderer.give_up_model(mut r: Renderer, path: str) {
+    r.frame.world.coming.retain { x => x != path }
+    r.awaited.retain { x => x != path }
+}
+
+/// Whether it is expected, and nobody has brought it or given up on it.
+pub fn Renderer.awaits(r: Renderer, path: str) -> bool { r.awaited.contains(path) }
+
+/// Takes in a model that was made ready elsewhere. The next frames copy it, `copy_per_frame` bytes in
+/// each, and it is drawn once it is whole.
+pub fn Renderer.bring_model(mut r: Renderer, path: str, move p: Packed) {
+    r.expect_model(path)
+    r.awaited.retain { x => x != path }
+    r.queue.push(Arrival { name: path.clone(), model: .Some(move p) })
+}
+
+/// Takes in an image in the same way: four bytes a pixel, the top row first.
+pub fn Renderer.bring_image(mut r: Renderer, path: str, width: u32, height: u32, move rgba: Vec<u8>) fails { gpu.Error } {
+    check_image(path, width, height, rgba)?
+    r.awaited.retain { x => x != path }
+    r.queue.push(Arrival { name: path.clone(), image: .Some(Picture { width, height, rgba: move rgba }) })
+}
+
+/// The models that have been copied since the last call, now of no use. Freeing a large one takes longer
+/// than a frame may, so a host lets another thread drop them. Without that they stay in memory.
+pub fn Renderer.take_spent(mut r: Renderer) -> Vec<Packed> { std.mem.take(mut r.spent) }
+
+/// How many models and images are still being copied.
+pub fn Renderer.arriving(r: Renderer) -> u64 { r.queue.len() }
+
+/// This frame's share of the copies.
+fn Renderer.take_in(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
+    if r.queue.is_empty() {
+        if std.mem.take(mut r.dock) is .Some(old) { g.release_staging(move old) }
+        return
+    }
+    let total: u64 = 0
+    let gaps = r.frame.world.material_words.len() * 4
+    for a in r.queue {
+        total += a.bytes()
+        gaps += 8192 + (if a.model is .Some(p) { p.uses.len() * 1024 + p.materials.len() * 96 } else { 0 })
+    }
+    let share = std.num.min(total, std.num.clamp(r.copy_per_frame, LEAST_COPY, MOST_COPY))
+    let dock = match std.mem.take(mut r.dock) {
+        .Some(old) => {
+            if old.bytes >= share + gaps { move old } else {
+                g.release_staging(move old)
+                g.staging((share + gaps).to_u32())?
+            }
+        }
+        .None => g.staging((share + gaps).to_u32())?
+    }
+    let done = try r.frame.unload(mut g, mut c, mut dock, mut r.queue, mut r.spent, if share == total { MOST_COPY } else { share })
+    r.dock = .Some(move dock)
+    done?
+}

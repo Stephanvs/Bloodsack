@@ -1,0 +1,259 @@
+/// The renderer beside the path tracer of `tools/reference`, for the light that both work out the same
+/// way: direct light from suns, points and spots.
+namespace gallery
+
+/// Leaves only direct light in `hdr`: no light from the sky and nothing drawn over it.
+pub layer DirectOnly: render.Passes needs { render.Passes } {
+    fn list(mut plan: render.Plan) {
+        render.Passes.list(mut plan)
+        for name in ["combine", "sky", "through"] { plan.drop(name) }
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+/// A scene of the path tracer, and the models it takes, as the renderer wants them.
+pub struct Adopted {
+    pub scene: sack.Scene
+    pub models: Vec<platform.NamedModel>
+}
+
+priv fn single(v: reference.V3) -> math.Vec3 { math.Vec3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()) }
+
+/// A lamp's linear colour and strength as a light of the engine, whose colours are the ones people pick.
+priv fn lamp(color: reference.V3, strength: f64) -> sack.Light {
+    let most = std.num.max(std.num.max(color.x, color.y), std.num.max(color.z, 0.000001))
+    sack.Light { color: sack.Color.rgb(picked(color.x / most), picked(color.y / most), picked(color.z / most)), intensity: (strength * most).to_f32() }
+}
+
+priv fn picked(x: f64) -> f32 { reference.srgb_from_linear(x).to_f32() }
+
+/// What the renderer cannot show of a scene.
+@derive(Eq, Show)
+pub struct Unfit { pub why: str }
+
+/// Reads a scene of the path tracer. The renderer has no lamps with a surface yet, so it refuses those.
+pub fn adopt(s: reference.Scene) -> Adopted fails { Unfit } {
+    let out = Adopted { scene: sack.Scene.new(), models: [] }
+    out.scene.eye = sack.Eye3 { pos: single(s.camera.pos), target: single(s.camera.target), fov: s.camera.fov.to_f32() }
+    out.scene.exposure = s.exposure.to_f32()
+    for l in s.lights {
+        match l {
+            .Sun { light } => out.scene.lights.push(sack.Lamp { pos: math.Vec3.ZERO, toward: single(light.toward), light: lamp(light.color, light.lux) })
+            .Point { light } => out.scene.lights.push(sack.Lamp { pos: single(light.pos), toward: math.Vec3.NEG_Y, light: sack.Light { range: if light.range > 0.0 { light.range.to_f32() } else { 100000.0 }, ..lamp(light.color, light.candela) } })
+            _ => fail Unfit { why: "the renderer has no lamp of this kind yet" }
+        }
+    }
+    let pictures: Vec<render.Picture> = [render.Picture { width: t.width, height: t.height, rgba: t.rgba.clone() } for t in s.textures]
+    for i in 0..s.shapes.len() {
+        let x = s.shapes[i]
+        let k = s.materials[x.material.to_u64()]
+        let m = render.Material {
+            color: sack.Color { r: k.base_color.x.to_f32(), g: k.base_color.y.to_f32(), b: k.base_color.z.to_f32(), a: k.alpha.to_f32() }
+            metallic: k.metallic.to_f32(), roughness: k.roughness.to_f32(), color_map: k.base_color_texture, kind_map: k.metallic_roughness_texture
+            normal_map: k.normal_texture, normal_scale: k.normal_scale.to_f32(), two_sided: true
+            cover: if k.alpha_cutoff is .Some(a) { .Cut { from_: a.to_f32() } } else { .Solid }
+        }
+        let model = match x.form {
+            .Ball => render.Model.ball_of(1.0, 96, m)
+            .Plane => render.Model.ground(10000.0, m)
+            .Mesh { mesh } => {
+                let q = s.meshes[mesh.to_u64()]
+                render.Model { materials: [m], parts: [render.Part {
+                    positions: threes(q.positions), normals: threes(q.normals), indices: q.indices.clone()
+                    tangents: [math.Vec4 { x: q.tangents[t * 4], y: q.tangents[t * 4 + 1], z: q.tangents[t * 4 + 2], w: q.tangents[t * 4 + 3] } for t in 0..q.tangents.len() / 4]
+                    uvs: [math.Vec2.new(q.uvs[t * 2], q.uvs[t * 2 + 1]) for t in 0..q.uvs.len() / 2]
+                }] }
+            }
+        }
+        model.pictures = pictures.clone()
+        let path = "truth/${s.name}/$i"
+        let r = x.pose.turn
+        out.scene.model(sack.Model { path: path.clone() }, sack.Transform3 { pos: single(x.pose.pos), rotation: math.Quat.from_xyzw(r.x.to_f32(), r.y.to_f32(), r.z.to_f32(), r.w.to_f32()), scale: x.pose.scale.to_f32() })
+        out.models.push(platform.NamedModel { path, model })
+    }
+    out
+}
+
+priv fn threes(v: Vec<f32>) -> Vec<math.Vec3> { [math.Vec3.new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]) for i in 0..v.len() / 3] }
+
+/// The scene `name` of the path tracer, with its glowing rectangle replaced, because the renderer has no
+/// lamps with a surface yet. `spheres` gets a point that gives the same light from far away, and the others
+/// a sun from the same side, which also casts a shadow in both. Both renderers then draw the same thing.
+pub fn subject(name: str) -> Option<reference.Scene> {
+    let .Some(k) = reference.Subject.from_name(name) else { return .None }
+    let s = k.scene(0)
+    for i in 0..s.lights.len() {
+        if s.lights[i] is .Rect(l) {
+            let side = l.right.cross(l.up)
+            let candela = l.nits * 4.0 * side.dot(side).sqrt()
+            let toward = s.camera.target.sub(l.pos)
+            s.lights[i] = if name == "spheres" {
+                .Point(reference.PointLight { pos: l.pos, color: l.color, candela })
+            } else {
+                .Sun(reference.SunLight { toward: toward.unit(), color: l.color, lux: candela / toward.dot(toward) })
+            }
+        }
+    }
+    .Some(s)
+}
+
+/// Direct light as the renderer works it out, in nits. Each pixel is the mean of `fine * fine` samples,
+/// because the path tracer covers the whole of a pixel and the renderer reads its middle.
+pub fn direct_light(s: reference.Scene, width: u32, height: u32, fine: u32, backend: platform.Backend) -> reference.Picture needs { platform.Native } fails { platform.Error, gpu.Error } {
+    let a = adopt(s) catch { Unfit { why } => fail platform.Error { what: "read the scene ${s.name}", why } }
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let raw = try { provide { DirectOnly } { read_hdr(mut g, mut r, a, width * fine, height * fine)? } }
+    r.close(g)
+    let bytes = raw?
+    let out = reference.Picture.filled(width.to_u64(), height.to_u64(), math.Vec3.ZERO)
+    let share = 1.0 / (fine * fine).to_f32() / a.scene.exposure
+    for y in 0..(height * fine).to_u64() {
+        for x in 0..(width * fine).to_u64() {
+            let at = (y * (width * fine).to_u64() + x) * 8
+            let v = math.Vec3.new(half(bytes, at), half(bytes, at + 2), half(bytes, at + 4))
+            let to = y / fine.to_u64() * width.to_u64() + x / fine.to_u64()
+            out.pixels[to] = out.pixels[to].add(v.scale(share))
+        }
+    }
+    out
+}
+
+priv fn read_hdr(mut g: gpu.Gpu, mut r: render.Renderer, a: Adopted, width: u32, height: u32) -> Vec<u8> needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    for m in a.models { r.add_model(mut g, m.path, m.model)? }
+    r.show = "hdr"
+    let _ = r.snapshot(mut g, a.scene, width, height)?
+    let .Some(t) = r.texture("hdr") else { fail gpu.Error { what: "read direct light", why: "there is no `hdr`" } }
+    g.read_texture(t)?
+}
+
+/// A 16-bit float.
+priv fn half(b: [u8], at: u64) -> f32 {
+    let x = b[at].to_u32() | (b[at + 1].to_u32() << 8)
+    let e = (x >> 10) & 31
+    let m = (x & 1023).to_f32()
+    let v = if e == 0 { m / 16777216.0 } else { (1.0 + m / 1024.0) * std.f32.pow(2.0, e.to_f32() - 15.0) }
+    if x & 0x8000 != 0 { -v } else { v }
+}
+
+/// The scenes whose lamps the renderer has. `spheres` tests the surface formula, `fence` the shadow of a
+/// cut-out, `relief` a normal map, and `dense` many small triangles.
+pub const COMPARED: [str; 4] = ["spheres", "fence", "relief", "dense"]
+
+/// One line for each scene: how far the renderer's direct light is from the path tracer's, by FLIP, where
+/// lower is better. `noise` is how far two runs of the tracer are from each other, and a score near it
+/// cannot get better. `small` takes a quarter of the pixels and of the samples, for a quick look.
+pub fn quality(backend: platform.Backend, folder: str, small: bool) -> str needs { platform.Native, std.sys.Fs } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let out = "scene     FLIP    noise   worst tile  luminance\n"
+    let (width, height, samples): (u32, u32, u64) = if small { (96, 64, 64) } else { (144, 96, 256) }
+    for name in COMPARED {
+        let .Some(s) = subject(name) else { continue }
+        let mine = direct_light(s, width, height, 8, backend) catch {
+            platform.Error { why, .. } => {
+                out.push("$name: $why\n")
+                continue
+            }
+            e => fail e
+        }
+        let line = try {
+            let world = reference.World.build(s)?
+            let how = reference.Options { width: width.to_u64(), height: height.to_u64(), samples, bounces: 1 }
+            let truth = reference.render(world, how).picture(.Direct)
+            let again = reference.render(world, reference.Options { seed: 2, ..how }).picture(.Direct)
+            let score = reference.compare(truth, mine, .High)?
+            let floor = reference.compare(truth, again, .High)?
+            if folder != "" {
+                std.sys.Fs.write("$folder/${name}_truth.png", truth.to_png(s.exposure)?)?
+                std.sys.Fs.write("$folder/${name}_mine.png", mine.to_png(s.exposure)?)?
+                std.sys.Fs.write("$folder/${name}_error.png", reference.error_map(truth, mine, .High)?.heat().to_png(1.0)?)?
+            }
+            "$name  ${score.flip}  ${floor.flip}  ${score.flip_worst_tile}  ${score.luminance}\n"
+        } catch { std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }, _ => "$name: the comparison failed\n" }
+        out.push(line)
+    }
+    out
+}
+
+/// The largest difference between the energy table that the renderer makes on the GPU and the path tracer's.
+pub fn energy_error(backend: platform.Backend) -> f64 needs { platform.Native } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let raw = try read_energy(mut g, mut r)
+    r.close(g)
+    let bytes = raw?
+    let worst = 0.0f64
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            // The first column looks along the surface, where the two take different limits.
+            if x == 0 { continue }
+            let c = x.to_f64() / 31.0
+            let (a, b) = reference.energy(c * c, 0.045 + 0.955 * y.to_f64() / 31.0)
+            let at = (y * 32 + x) * 8
+            worst = std.num.max(worst, std.num.max((half(bytes, at).to_f64() - a).abs(), (half(bytes, at + 2).to_f64() - b).abs()))
+        }
+    }
+    worst
+}
+
+priv fn read_energy(mut g: gpu.Gpu, mut r: render.Renderer) -> Vec<u8> needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    r.show = "energy"
+    let _ = r.snapshot(mut g, solids(), 64, 64)?
+    let .Some(t) = r.texture("energy") else { fail gpu.Error { what: "read the energy table", why: "there is no `energy`" } }
+    g.read_texture(t)?
+}
+
+/// How far the light on forty balls is from the path tracer's formula, without any noise: for each pixel
+/// whose middle sees a ball, the formula is worked out for that very point. The result is the mean and the
+/// largest relative error. Left out are rims, where the GPU's ball has flat edges, and roughness below
+/// 0.3, where a highlight is smaller than a pixel.
+pub fn formula_error(backend: platform.Backend) -> (f64, f64) needs { platform.Native } fails { platform.Error, gpu.Error } {
+    let none = (1.0f64, 1.0f64)
+    let .Some(s) = subject("spheres") else { return none }
+    let (w, h): (u64, u64) = (240, 160)
+    let mine = direct_light(s, w.to_u32(), h.to_u32(), 1, backend)?
+    let .Point { light } = s.lights[0] else { return none }
+    let tall = 2.0 * (s.camera.fov * std.f64.PI / 360.0).tan()
+    let sum = 0.0f64
+    let worst = 0.0f64
+    let count = 0.0f64
+    for y in 0..h {
+        for x in 0..w {
+            // The camera looks along negative Z.
+            let way = reference.V3 { x: ((x.to_f64() + 0.5) / w.to_f64() - 0.5) * tall * w.to_f64() / h.to_f64(), y: (0.5 - (y.to_f64() + 0.5) / h.to_f64()) * tall, z: -1.0 }.unit()
+            for k in s.shapes {
+                let m = s.materials[k.material.to_u64()]
+                if m.roughness < 0.3 { continue }
+                let to = k.pose.pos.sub(s.camera.pos)
+                let along = to.dot(way)
+                let inside = k.pose.scale * k.pose.scale - (to.dot(to) - along * along)
+                if inside <= 0.0 { continue }
+                let p = s.camera.pos.add(way.scale(along - inside.sqrt()))
+                let n = p.sub(k.pose.pos).unit()
+                if n.dot(way) > -0.35 { continue }
+                let l = light.pos.sub(p)
+                let d2 = l.dot(l)
+                let nl = n.dot(l.unit())
+                if nl < 0.1 { continue }
+                // Shading space: the normal is Z, and the view lies in the plane of X.
+                let view = way.scale(-1.0)
+                let ax = view.sub(n.scale(view.dot(n))).unit()
+                let ay = n.cross(ax)
+                let turn_v = reference.V3 { x: view.dot(ax), y: 0.0, z: view.dot(n) }
+                let turn_l = reference.V3 { x: l.unit().dot(ax), y: l.unit().dot(ay), z: nl }
+                let r = reference.reflect(m, turn_v, turn_l, true)
+                let want = r.diffuse.add(r.specular).scale(nl * light.candela / d2).x
+                let error = (mine.at(x, y).x.to_f64() - want).abs() / want
+                sum += error
+                count += 1.0
+                worst = std.num.max(worst, error)
+            }
+        }
+    }
+    if count < 1000.0 { none } else { (sum / count, worst) }
+}

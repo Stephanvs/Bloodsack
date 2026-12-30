@@ -1,0 +1,141 @@
+/// Moving data to the GPU.
+namespace gpu
+
+/// Collects the uploads of one frame in memory the GPU can read, then copies them in one go.
+///
+/// ```
+/// staging.f32s(g, instances, 0, numbers)
+/// staging.image(g, texture, pixels)
+/// staging.flush(g, mut commands)
+/// ```
+///
+/// An upload that does not fit is not made. `flush` passes the error on, and `submit` reports it.
+pub struct Staging {
+    priv raw: u64
+    pub bytes: u64
+    priv used: u64 = 0
+    priv failed: Option<Error> = .None
+    priv at: Option<u64> = .None
+    priv to_buffers: Vec<BufferCopy> = []
+    priv to_textures: Vec<TextureCopy> = []
+}
+
+/// Direct3D 12 copies a texture straight from staging memory when it starts at a multiple of 512.
+const ALIGN: u64 = 512
+
+/// Makes room for `bytes` of uploads per frame. Release it with `Gpu.release_staging`.
+pub fn Gpu.staging(g: Gpu, bytes: u32) -> Staging needs { Driver } fails { Error } { Staging { raw: Driver.make_staging(g.id(), bytes)?, bytes: bytes.to_u64() } }
+
+pub fn Gpu.release_staging(g: Gpu, move s: Staging) needs { Driver } {
+    if s.at is .Some(_) { Driver.unmap(g.id(), s.raw) }
+    Driver.drop(g.id(), .Staging, s.raw)
+}
+
+/// Bytes that still fit before the next `flush`, not counting the gaps between uploads.
+pub fn Staging.free(s: Staging) -> u64 { s.bytes - std.num.min((s.used + ALIGN - 1) / ALIGN * ALIGN, s.bytes) }
+
+/// Queues bytes for a buffer, `offset` bytes from its start.
+pub fn Staging.bytes(mut s: Staging, g: Gpu, to: Buffer, offset: u32, data: [u8]) needs { Driver } {
+    if s.reserve(g, to, offset, data.len()) is .Some(at) { Driver.put_bytes(at, data) }
+}
+
+/// Queues floats for a buffer, `offset` bytes from its start.
+pub fn Staging.f32s(mut s: Staging, g: Gpu, to: Buffer, offset: u32, data: [f32]) needs { Driver } {
+    if s.reserve(g, to, offset, data.len() * 4) is .Some(at) { Driver.put_f32(at, data) }
+}
+
+/// Queues `u32`s for a buffer, `offset` bytes from its start.
+pub fn Staging.u32s(mut s: Staging, g: Gpu, to: Buffer, offset: u32, data: [u32]) needs { Driver } {
+    if s.reserve(g, to, offset, data.len() * 4) is .Some(at) { Driver.put_u32(at, data) }
+}
+
+/// Which part of a texture an image fills.
+@derive(Copy)
+pub struct Slice {
+    pub mip: u32 = 0
+    /// The slice of an array, cube or volume.
+    pub layer: u32 = 0
+}
+
+/// Queues a whole mip of a texture: rows from top to bottom with no gaps.
+pub fn Staging.image(mut s: Staging, g: Gpu, to: Texture, pixels: [u8], where_: Slice = Slice {}) needs { Driver } {
+    let w = std.num.max(to.width >> where_.mip, 1)
+    let h = std.num.max(to.height >> where_.mip, 1)
+    let want = mip_bytes(to, where_.mip)
+    if pixels.len() != want {
+        return s.refuse(Error { what: "upload a $w by $h ${to.format} image", why: "it has ${pixels.len()} bytes instead of $want" })
+    }
+    let .Some(found) = s.room(g, want) else { return }
+    Driver.put_bytes(found.0, pixels)
+    s.to_textures.push(TextureCopy { from_: found.1.to_u32(), to, mip: where_.mip, layer: where_.layer, top: 0, rows: h })
+}
+
+/// Queues some rows of a texture's largest mip, from row `top` on, so a large image can arrive over
+/// several frames.
+pub fn Staging.rows(mut s: Staging, g: Gpu, to: Texture, top: u32, pixels: [u8]) needs { Driver } {
+    if pixels.is_empty() { return }
+    let row = (to.width * to.format.bytes()).to_u64()
+    let count = pixels.len() / row
+    if to.format.block() != 1 || pixels.len() % row != 0 || top.to_u64() + count > to.height.to_u64() {
+        return s.refuse(Error { what: "upload rows of a ${to.width} by ${to.height} ${to.format} image", why: "${pixels.len()} bytes from row $top on are not whole rows inside it. A row has $row bytes" })
+    }
+    let .Some(found) = s.room(g, pixels.len()) else { return }
+    Driver.put_bytes(found.0, pixels)
+    s.to_textures.push(TextureCopy { from_: found.1.to_u32(), to, mip: 0, layer: 0, top, rows: count.to_u32() })
+}
+
+/// Bytes in one mip of one slice.
+pub fn mip_bytes(t: Texture, mip: u32) -> u64 {
+    let block = t.format.block()
+    let w = std.num.max(t.width >> mip, 1)
+    let h = std.num.max(t.height >> mip, 1)
+    ((w + block - 1) / block * ((h + block - 1) / block) * t.format.bytes()).to_u64()
+}
+
+/// Records the copies. Draws and dispatches recorded later see the new data. Afterwards the staging
+/// memory is empty again, also when the GPU still reads the last frame's.
+pub fn Staging.flush(mut s: Staging, g: Gpu, mut c: Commands) needs { Driver } {
+    if s.failed is .Some(e) { c.refuse(e) }
+    s.failed = .None
+    if s.at is .None { return }
+    Driver.unmap(g.id(), s.raw)
+    s.at = .None
+    s.used = 0
+    Driver.copy_in(c.id(), s.raw, s.to_buffers, s.to_textures)
+    s.to_buffers.clear()
+    s.to_textures.clear()
+}
+
+priv fn Staging.refuse(mut s: Staging, e: Error) { if s.failed is .None { s.failed = .Some(e.clone()) } }
+
+/// Room for a buffer upload that `flush` will copy. `.None` when there is nothing to do or no room.
+priv fn Staging.reserve(mut s: Staging, g: Gpu, to: Buffer, offset: u32, bytes: u64) -> Option<u64> needs { Driver } {
+    if bytes == 0 { return .None }
+    if offset.to_u64() + bytes > to.bytes.to_u64() {
+        s.refuse(Error { what: "upload $bytes bytes at $offset", why: "the buffer holds ${to.bytes} bytes" })
+        return .None
+    }
+    let .Some(found) = s.room(g, bytes) else { return .None }
+    s.to_buffers.push(BufferCopy { from_: found.1.to_u32(), to, offset, bytes: bytes.to_u32() })
+    .Some(found.0)
+}
+
+/// The next free, aligned `bytes` of staging memory, as an address and as an offset.
+priv fn Staging.room(mut s: Staging, g: Gpu, bytes: u64) -> Option<(u64, u64)> needs { Driver } {
+    let start = (s.used + ALIGN - 1) / ALIGN * ALIGN
+    if start + bytes > s.bytes {
+        s.refuse(Error { what: "upload $bytes bytes", why: "staging memory holds ${s.bytes} bytes and ${s.used} are taken" })
+        return .None
+    }
+    if s.at is .None {
+        match try Driver.map(g.id(), s.raw) {
+            .Ok(at) => { s.at = .Some(at) }
+            .Err(e) => {
+                s.refuse(e)
+                return .None
+            }
+        }
+    }
+    s.used = start + bytes
+    .Some(((s.at ?? 0) + start, start))
+}

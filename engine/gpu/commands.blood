@@ -1,0 +1,242 @@
+/// Recording work for the GPU: uploads, compute passes and render passes.
+///
+/// `Commands` and each pass are linear, so the compiler refuses a program that forgets to end a pass
+/// or to submit. Recording never fails on the spot. The first thing that goes wrong is remembered,
+/// the calls after it do nothing, and `submit` reports it. Nothing runs before `submit`.
+namespace gpu
+
+/// A list of work. Finish it with `submit`.
+pub linear struct Commands {
+    priv device: u64
+    priv raw: u64
+    priv failed: Option<Error> = .None
+}
+
+/// Drawing into one set of targets. Finish it with `end`.
+pub linear struct RenderPass { priv raw: u64 }
+
+/// Running compute shaders. Finish it with `end`.
+pub linear struct ComputePass { priv raw: u64 }
+
+/// A colour texture to draw into.
+@derive(Copy)
+pub struct ColorTarget {
+    pub texture: Texture
+    /// Fills the target first. `.None` keeps what is there.
+    pub clear: Option<[f32; 4]> = .None
+    pub mip: u32 = 0
+    /// The slice of an array, cube or volume.
+    pub layer: u32 = 0
+    /// Where the samples of a multisampled `texture` are averaged into.
+    pub resolve: Option<Texture> = .None
+    /// The whole texture starts over, so this frame need not wait for the last one to be done with
+    /// it. Every other slice and mip becomes undefined.
+    pub fresh: bool = false
+}
+
+/// A depth texture to test against.
+@derive(Copy)
+pub struct DepthTarget {
+    pub texture: Texture
+    /// Fills it first. `.None` keeps what is there.
+    pub clear: Option<f32> = .Some(1.0)
+    /// Keeps the depth after the pass, for a later pass or a shadow map.
+    pub keep: bool = false
+    pub layer: u8 = 0
+    pub fresh: bool = false
+}
+
+/// A texture and how to read it.
+@derive(Copy)
+pub struct Sampled {
+    pub texture: Texture
+    pub sampler: Sampler
+}
+
+/// A texture a compute pass writes.
+@derive(Copy)
+pub struct TextureWrite {
+    pub texture: Texture
+    pub mip: u32 = 0
+    pub layer: u32 = 0
+}
+
+/// The backend's number for it. Only a backend needs one.
+pub fn Commands.id(c: Commands) -> u64 { c.raw }
+
+/// Hands the work to the GPU and returns at once. Fails with the first thing that went wrong since
+/// the commands were started.
+pub fn Commands.submit(move c: Commands) needs { Driver } fails { Error } {
+    let Commands { device, raw, failed } = move c
+    // The backend wants every command list back, also one that failed.
+    let sent = try Driver.submit(device, raw, false)
+    if failed is .Some(e) { fail e.clone() }
+    sent?
+}
+
+/// Hands the work to the GPU and waits until it is done.
+pub fn Commands.submit_and_wait(move c: Commands, _g: Gpu) needs { Driver } fails { Error } {
+    let Commands { device, raw, failed } = move c
+    let sent = try Driver.submit(device, raw, true)
+    if failed is .Some(e) { fail e.clone() }
+    sent?
+}
+
+/// Makes `submit` fail with this, unless something went wrong before it. A helper that records work
+/// reports through it, so its caller need not check every step.
+pub fn Commands.refuse(mut c: Commands, e: Error) { if c.failed is .None { c.failed = .Some(e.clone()) } }
+
+/// The first thing that went wrong so far, in what the backend was not asked about.
+pub fn Commands.problem(c: Commands) -> Option<Error> { c.failed.clone() }
+
+/// The picture a window shows next, once the display is ready for one. `.None` while the window is
+/// minimised. It is gone after `submit`.
+pub fn Commands.next_picture(mut c: Commands, s: Surface) -> Option<Texture> needs { Driver } {
+    match try Driver.lend_picture(c.raw, s.raw) {
+        .Ok(.Some(x)) => .Some(Texture { raw: x.texture, width: x.width, height: x.height, format: s.format, layers: 1, mips: 1 })
+        .Ok(.None) => .None
+        .Err(e) => {
+            c.refuse(e)
+            .None
+        }
+    }
+}
+
+/// Four floats at a time for `uniform` slots 0 to 3 of the vertex shader. They stay until replaced,
+/// across passes.
+pub fn Commands.vertex_uniform(mut c: Commands, slot: u32, data: [f32]) needs { Driver } { Driver.uniform_f32(c.raw, .Vertex, slot, data) }
+
+pub fn Commands.fragment_uniform(mut c: Commands, slot: u32, data: [f32]) needs { Driver } { Driver.uniform_f32(c.raw, .Fragment, slot, data) }
+
+/// Compute uniforms are mostly counts, so they are `u32`. Pass a float as `x.to_bits()`, or use
+/// `compute_floats`.
+pub fn Commands.compute_uniform(mut c: Commands, slot: u32, data: [u32]) needs { Driver } { Driver.uniform_u32(c.raw, .Compute, slot, data) }
+
+/// `compute_uniform` for a block of floats, such as the frame's.
+pub fn Commands.compute_floats(mut c: Commands, slot: u32, data: [f32]) needs { Driver } { Driver.uniform_f32(c.raw, .Compute, slot, data) }
+
+/// Names the work that follows, for a frame debugger such as RenderDoc. Close it with `end_group`.
+pub fn Commands.group(mut c: Commands, name: str) needs { Driver } { Driver.group(c.raw, name) }
+pub fn Commands.end_group(mut c: Commands) needs { Driver } { Driver.end_group(c.raw) }
+
+/// Fills the smaller mips of a texture from its largest. The texture needs `sampled` and `target`.
+pub fn Commands.make_mips(mut c: Commands, t: Texture) needs { Driver } { Driver.make_mips(c.raw, t) }
+
+/// Copies one texture over another and scales it to fit. It converts between formats, so a picture
+/// drawn offscreen can go to the window. `from_` needs `sampled`, and `to` needs `target`.
+pub fn Commands.blit(mut c: Commands, from_: Texture, to: Texture) needs { Driver } { Driver.blit(c.raw, from_, to) }
+
+/// Which bytes `Commands.copy_buffer` reads and where it puts them.
+@derive(Copy)
+pub struct CopyPlace {
+    pub from_at: u32 = 0
+    pub to_at: u32 = 0
+}
+
+/// Copies part of one buffer to another on the GPU: `c.copy_buffer(a, b, 256, to_at: 1024)`.
+pub fn Commands.copy_buffer(mut c: Commands, from_: Buffer, to: Buffer, bytes: u32, at: CopyPlace = CopyPlace {}) needs { Driver } {
+    Driver.copy_buffer(c.raw, from_, at.from_at, to, at.to_at, bytes)
+}
+
+/// Starts drawing. With no `depth` there is no depth test.
+pub fn Commands.render(mut c: Commands, colors: [ColorTarget], depth: Option<DepthTarget> = .None) -> RenderPass needs { Driver } {
+    RenderPass { raw: Driver.begin_render(c.raw, colors, depth) }
+}
+
+pub fn RenderPass.end(move p: RenderPass) needs { Driver } {
+    let RenderPass { raw } = move p
+    Driver.end_render(raw)
+}
+
+/// Chooses the shaders and state of the draws that follow.
+pub fn RenderPass.bind(mut p: RenderPass, x: Pipeline) needs { Driver } { Driver.bind(p.raw, x) }
+
+/// Draws into part of the target, in pixels from its top left corner.
+pub fn RenderPass.viewport(mut p: RenderPass, x: f32, y: f32, w: f32, h: f32) needs { Driver } { Driver.viewport(p.raw, x, y, w, h) }
+
+/// Drops every pixel outside a box, in pixels.
+pub fn RenderPass.scissor(mut p: RenderPass, x: i32, y: i32, w: i32, h: i32) needs { Driver } { Driver.scissor(p.raw, x, y, w, h) }
+
+/// The vertex buffers, one per `VertexSlot` of the pipeline. All calls that bind take at most 16.
+pub fn RenderPass.vertices(mut p: RenderPass, buffers: [Buffer]) needs { Driver } requires buffers.len() <= 16 { Driver.bind_vertices(p.raw, buffers) }
+
+/// The index buffer. `wide` indices are `u32`, others `u16`.
+pub fn RenderPass.indices(mut p: RenderPass, b: Buffer, wide: bool = false) needs { Driver } { Driver.bind_indices(p.raw, b, wide) }
+
+/// Textures with samplers for the vertex shader, from slot 0.
+pub fn RenderPass.vertex_textures(mut p: RenderPass, xs: [Sampled]) needs { Driver } requires xs.len() <= 16 { Driver.bind_textures(p.raw, .Vertex, xs) }
+
+/// Storage buffers for the vertex shader, from slot 0.
+pub fn RenderPass.vertex_buffers(mut p: RenderPass, xs: [Buffer]) needs { Driver } requires xs.len() <= 16 { Driver.bind_buffers(p.raw, .Vertex, xs) }
+
+/// Textures with samplers for the fragment shader, from slot 0.
+pub fn RenderPass.textures(mut p: RenderPass, xs: [Sampled]) needs { Driver } requires xs.len() <= 16 { Driver.bind_textures(p.raw, .Fragment, xs) }
+
+/// Storage textures for the fragment shader, from slot 0.
+pub fn RenderPass.storage_textures(mut p: RenderPass, xs: [Texture]) needs { Driver } requires xs.len() <= 16 { Driver.bind_storage_textures(p.raw, .Fragment, xs) }
+
+/// Storage buffers for the fragment shader, from slot 0.
+pub fn RenderPass.buffers(mut p: RenderPass, xs: [Buffer]) needs { Driver } requires xs.len() <= 16 { Driver.bind_buffers(p.raw, .Fragment, xs) }
+
+/// What to draw without an index buffer.
+@derive(Copy)
+pub struct Draw {
+    pub instances: u32 = 1
+    pub first_vertex: u32 = 0
+    pub first_instance: u32 = 0
+}
+
+/// `pass.draw(6, instances: 100)`.
+pub fn RenderPass.draw(mut p: RenderPass, vertices: u32, how: Draw = Draw {}) needs { Driver } { Driver.draw(p.raw, vertices, how) }
+
+/// What to draw through the index buffer.
+@derive(Copy)
+pub struct DrawIndexed {
+    pub instances: u32 = 1
+    pub first_index: u32 = 0
+    /// Added to every index.
+    pub base_vertex: i32 = 0
+    pub first_instance: u32 = 0
+}
+
+pub fn RenderPass.draw_indexed(mut p: RenderPass, indices: u32, how: DrawIndexed = DrawIndexed {}) needs { Driver } { Driver.draw_indexed(p.raw, indices, how) }
+
+/// Runs `count` draws whose arguments the GPU reads from `args`: four `u32`s each, in the order
+/// vertices, instances, first vertex, first instance.
+pub fn RenderPass.draw_indirect(mut p: RenderPass, args: Buffer, count: u32, offset: u32 = 0) needs { Driver } {
+    Driver.draw_indirect(p.raw, args, false, count, offset)
+}
+
+/// Like `draw_indirect` with five words each: indices, instances, first index, base vertex, first
+/// instance.
+pub fn RenderPass.draw_indexed_indirect(mut p: RenderPass, args: Buffer, count: u32, offset: u32 = 0) needs { Driver } {
+    Driver.draw_indirect(p.raw, args, true, count, offset)
+}
+
+/// Starts a compute pass that may write these textures and buffers and no others. Writes of one
+/// dispatch are not visible to the next in the same pass, so start a new pass between them.
+pub fn Commands.compute(mut c: Commands, textures: [TextureWrite], buffers: [Buffer]) -> ComputePass needs { Driver } {
+    ComputePass { raw: Driver.begin_compute(c.raw, textures, buffers) }
+}
+
+pub fn ComputePass.end(move p: ComputePass) needs { Driver } {
+    let ComputePass { raw } = move p
+    Driver.end_compute(raw)
+}
+
+pub fn ComputePass.bind(mut p: ComputePass, x: ComputePipeline) needs { Driver } { Driver.bind_compute(p.raw, x) }
+
+/// Textures with samplers, from slot 0.
+pub fn ComputePass.textures(mut p: ComputePass, xs: [Sampled]) needs { Driver } requires xs.len() <= 16 { Driver.bind_textures(p.raw, .Compute, xs) }
+
+/// Read-only storage textures, from slot 0.
+pub fn ComputePass.storage_textures(mut p: ComputePass, xs: [Texture]) needs { Driver } requires xs.len() <= 16 { Driver.bind_storage_textures(p.raw, .Compute, xs) }
+
+/// Read-only storage buffers, from slot 0.
+pub fn ComputePass.buffers(mut p: ComputePass, xs: [Buffer]) needs { Driver } requires xs.len() <= 16 { Driver.bind_buffers(p.raw, .Compute, xs) }
+
+/// Runs `x * y * z` workgroups.
+pub fn ComputePass.dispatch(mut p: ComputePass, x: u32, y: u32 = 1, z: u32 = 1) needs { Driver } { Driver.dispatch(p.raw, x, y, z) }
+
+/// Runs as many workgroups as the three `u32`s at `offset` in `args` say.
+pub fn ComputePass.dispatch_indirect(mut p: ComputePass, args: Buffer, offset: u32 = 0) needs { Driver } { Driver.dispatch_indirect(p.raw, args, offset) }

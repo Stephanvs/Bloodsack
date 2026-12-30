@@ -1,0 +1,112 @@
+/// What a frame costs: `blood run --release gallery.main -- bench [vulkan]`. It takes about a minute.
+///
+/// `blood bench` refuses functions that call C, so this is a program. CPU time runs from the scene to
+/// the submitted commands, and the wait for the GPU is left out. GPU time is `Renderer.measure`: each
+/// pass alone between two fences, minus an empty run. All numbers are medians. The GPU is shared, so run it
+/// again when a number looks odd. Frames in a row are the check: they hold the uploads too, and no
+/// subtraction.
+namespace gallery.bench
+
+const FRAMES: u64 = 60
+const WIDTH: u32 = 1920
+const HEIGHT: u32 = 1080
+
+/// 10,000 sprites of four images, each with its own place, turn, size, colour and layer.
+pub fn sprites(frame: u64) -> sack.Scene {
+    let s = sack.Scene.new()
+    let id = s.image(gallery.SHEET)
+    for i in 0..10000u64 {
+        let k = i.to_u32() % 4
+        let at = math.Vec2.new((i % 125).to_f32() * 15.0 - 930.0, (i / 125).to_f32() * 13.0 - 510.0)
+        s.draws2.push(sack.Draw2 { look: .Image(id), pos: at, rotation: (i + frame).to_f32() * 0.01, area: sack.Area { x: k * 32, y: 0, w: 32, h: 32 }, color: sack.Color.rgb(1.0, 0.8, 0.6), adds: i % 7 == 0, layer: (i / 2500).to_i32() })
+    }
+    s
+}
+
+pub const DETAILED: sack.Model = sack.Model { path: "bench/ball" }
+
+/// 10,000 balls of 1,088 triangles that all move, on a ground, with one shadowed sun.
+pub fn crowd(frame: u64) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.eye = sack.Eye3 { pos: math.Vec3.new(0.0, 22.0, 46.0), target: math.Vec3.new(0.0, 0.0, 4.0), fov: 60.0 }
+    s.model(sack.GROUND, sack.Transform3 {})
+    for i in 0..10000u64 {
+        let (x, z) = ((i % 100).to_f32() * 0.7 - 35.0, (i / 100).to_f32() * 0.7 - 35.0)
+        s.model(DETAILED, sack.Transform3 { pos: math.Vec3.new(x, 0.3 + 0.1 * std.f32.sin(x + z + frame.to_f32() * 0.1), z), scale: 0.5 }, key: i + 1, color: sack.Color.rgb(0.5 + (i % 5).to_f32() * 0.1, 0.6, 0.8 - (i % 3).to_f32() * 0.2))
+    }
+    s.sun(math.Vec3.new(-0.5, -1.0, -0.4))
+    s
+}
+
+/// Draws both scenes and gives the table.
+pub fn run(b: platform.Backend) -> str needs { platform.Native } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: b)?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let line = try both(mut g, mut r)
+    r.close(g)
+    line?
+}
+
+priv fn both(mut g: gpu.Gpu, mut r: render.Renderer) -> str needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let page = gallery.sheet()
+    r.add_image(mut g, gallery.SHEET.path, page.w, page.h, page.pixels)?
+    r.add_model(mut g, DETAILED.path, render.Model.ball_of(0.5, 17))?
+    let t = g.texture(gpu.TextureSpec { width: WIDTH, height: HEIGHT, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let out = "${g.caps().driver} on ${g.caps().card}, $WIDTH by $HEIGHT, medians of $FRAMES frames\n"
+    for which in ["10,000 sprites", "10,000 instances of 1,088 triangles, one shadowed sun"] {
+        let flat = which.starts_with("10,000 sprites")
+        let cpu: Vec<u64> = []
+        for i in 0..FRAMES + 10 {
+            let s = if flat { sprites(i) } else { crowd(i) }
+            r.time = i.to_f32() / 60.0
+            let start = g.now_ns()
+            let c = g.commands()?
+            let done = try r.draw(mut g, mut c, s, t)
+            let sent = try c.submit()
+            let took = g.now_ns() - start
+            done?
+            sent?
+            g.wait()
+            if i >= 10 { cpu.push(took) }
+        }
+        cpu.sort()
+        // Whole frames without a pause between them, as a game draws them. The slower of the CPU and the GPU
+        // decides, and the uploads are in it, so it checks the two numbers before it. The first round only
+        // makes the memory that the second one uses again.
+        let scenes: Vec<sack.Scene> = [if flat { sprites(i) } else { crowd(i) } for i in 0..FRAMES]
+        let rounds: Vec<u64> = []
+        for _ in 0..4 {
+            let begun = g.now_ns()
+            for s in scenes {
+                let c = g.commands()?
+                let done = try r.draw(mut g, mut c, s, t)
+                let sent = try c.submit()
+                done?
+                sent?
+            }
+            g.wait()
+            rounds.push((g.now_ns() - begun) / FRAMES)
+        }
+        let steady = std.num.min(std.num.min(rounds[1], rounds[2]), rounds[3])
+        let rows = r.measure(mut g, if flat { sprites(0) } else { crowd(0) }, t, 32)?
+        let whole: f32 = 0.0
+        for x in rows { if x.name == "(all)" { whole = x.gpu_ms } }
+        out.push("\n$which\n  CPU ${us(cpu[FRAMES / 2])} us, GPU ${two(whole)} ms\n  $FRAMES frames in a row: ${us(steady)} us each, the best of three rounds\n")
+        if flat { out.push("  ${r.frame.flat.count()} quads in ${r.frame.flat.batches()} draws\n") } else {
+            out.push("  instances in the view ${r.frame.world.shown_in(0)}, in the shadow maps ${r.frame.world.shown_in(1)}, ${r.frame.world.shown_in(2)}, ${r.frame.world.shown_in(3)}, ${r.frame.world.shown_in(4)}\n")
+        }
+        for x in rows { out.push("    ${x.name}: CPU ${two(x.cpu_ms)} ms, GPU ${two(x.gpu_ms)} ms\n") }
+    }
+    out
+}
+
+priv fn us(ns: u64) -> str { "${ns / 1000}" }
+
+/// A number with two digits after the point.
+priv fn two(x: f32) -> str {
+    let n = std.f32.round(std.num.max(x, 0.0) * 100.0).to_u64()
+    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+}

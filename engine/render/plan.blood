@@ -1,0 +1,329 @@
+/// The plan of a frame: which passes run, in which order, and what each one reads and writes.
+/// Everything here is plain data, so a plan is checked and tested without a GPU.
+namespace render
+
+/// The place of a pass in the frame. Passes run in this order. Those at the same place run in the
+/// order they were added, except that a pass waits for the ones that make what it uses.
+@derive(Copy, Eq, Show)
+pub enum At {
+    /// Tables, simulation and culling, before anything is drawn.
+    Prepare
+    /// Solid things that a pass of your own draws, such as virtual geometry. Make `depth`, `surface`,
+    /// `albedo`, `glow` and `motion` here, before you hand `list` on. The engine then lights them and
+    /// draws its own models over the same depth.
+    Surface
+    /// Depth as the lights see it. Write `shadow` to add things that cast one.
+    Shadow
+    /// Solid things. The engine's pass here makes `hdr`, `ambient`, `surface`, `motion` and `depth`.
+    Opaque
+    /// What changes light from the surroundings: occlusion, bounced light, reflections. Write `ambient`.
+    Ambient
+    /// `ambient` joins `hdr`, and the sky fills what is empty.
+    Combine
+    /// Fog and clouds, over everything solid.
+    Air
+    /// See-through things and particles.
+    Through
+    /// Work on the whole of `hdr`: antialiasing, bloom, lens effects.
+    Lens
+    /// `hdr` becomes `picture`.
+    Tone
+    /// 2D things and text, on `picture`.
+    Overlay
+}
+
+/// How large a texture is, beside the picture.
+@derive(Copy, Eq, Show)
+pub enum Size {
+    Full
+    Half
+    Quarter
+    Fixed { width: u32, height: u32 }
+}
+
+/// How a pass writes, which decides what its textures must allow.
+@derive(Copy, Eq, Show)
+pub enum By { Draw, Compute, Both }
+
+/// Something a pass makes: a texture, or a buffer when `bytes` is above 0. The renderer creates it,
+/// sizes it again with the window and frees it.
+@derive(Eq)
+pub struct Make {
+    pub name: str
+    pub format: gpu.Format = .Rgba16Float
+    pub size: Size = .Full
+    pub shape: gpu.Shape = .Flat
+    /// Slices of an array, or the depth of a volume.
+    pub layers: u32 = 1
+    pub mips: u32 = 1
+    /// Keeps last frame's too. A pass reads that as `NAME.last`.
+    pub keep: bool = false
+    pub bytes: u32 = 0
+}
+
+/// What a pass says about itself.
+@derive(Eq)
+pub struct Pass {
+    pub name: str
+    pub at: At = .Lens
+    /// Names of what it reads. `NAME.last` is what a kept thing held one frame ago.
+    pub reads: Vec<str> = []
+    /// Names of what it changes and another pass has made.
+    pub writes: Vec<str> = []
+    /// What it creates.
+    pub makes: Vec<Make> = []
+    pub by: By = .Draw
+    /// For work that rarely changes, such as a table. The pass runs again only when this number
+    /// differs from the last time, and what it makes stays until then. 0 runs it every frame.
+    pub key: u64 = 0
+}
+
+/// How to add a pass: everything about it but the name.
+pub struct PassSpec {
+    pub at: At = .Lens
+    pub reads: Vec<str> = []
+    pub writes: Vec<str> = []
+    pub makes: Vec<Make> = []
+    pub by: By = .Draw
+    pub key: u64 = 0
+}
+
+/// The passes of one frame. A layer of `render.Passes` adds to it in `list`.
+pub struct Plan {
+    /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
+    pub space: bool = true
+    /// The size of the picture in pixels.
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    /// Differs whenever the light of the sky or the ground does. Passes that make tables of it use it as `key`.
+    pub sky_key: u64 = 1
+    pub passes: Vec<Pass> = []
+}
+
+/// Adds a pass: `plan.pass("vignette", at: .Lens, writes: ["hdr"])`.
+pub fn Plan.pass(mut p: Plan, name: str, move how: PassSpec = PassSpec {}) {
+    let PassSpec { at, reads, writes, makes, by, key } = move how
+    p.passes.push(Pass { name: name.clone(), at, reads, writes, makes, by, key })
+}
+
+/// Takes a pass out, for a layer that does its work another way.
+pub fn Plan.drop(mut p: Plan, name: str) { p.passes.retain { x => x.name != name } }
+
+/// Whether some pass makes this.
+pub fn Plan.has(p: Plan, name: str) -> bool { p.passes.any { x => x.makes.any { m => m.name == name } } }
+
+/// The texture that holds the finished picture. It comes from outside, so no pass makes it.
+pub const PICTURE: str = "picture"
+
+/// One texture or buffer of the frame, and where in the order it is alive.
+@derive(Eq)
+pub struct Need {
+    pub make: Make
+    pub maker: u64
+    /// The last pass that touches it, by its place in the order.
+    pub last: u64
+    pub sampled: bool = false
+    pub target: bool = false
+    pub written: bool = false
+    /// It outlives the frame: kept for the next one, or made by a pass that does not run each time.
+    pub stays: bool = false
+}
+
+/// A plan in the order it runs, with every name resolved.
+pub struct Order {
+    pub passes: Vec<Pass>
+    pub needs: Vec<Need>
+}
+
+/// `NAME` of `NAME.last`.
+priv fn base_name(name: str) -> view str { if name.ends_with(".last") { name[0..name.len() - 5] } else { name[0..name.len()] } }
+
+priv fn wrong(why: str) -> gpu.Error { gpu.Error { what: "plan the frame", why: why.clone() } }
+
+/// Puts the passes in order and checks that each one finds what it reads. The message names the pass
+/// that asks and, where there is one, the pass that could help.
+pub fn Plan.order(p: Plan) -> Order fails { gpu.Error } {
+    let passes = p.passes.clone()
+    passes.sort_by { a, b => a.at.rank().cmp(b.at.rank()) }
+    settle(mut passes)
+    let needs: Vec<Need> = []
+    for i in 0..passes.len() {
+        let x = passes[i]
+        for k in 0..i { if passes[k].name == x.name { fail wrong("two passes are called `${x.name}`. Give one another name, or take the first out with `plan.drop(\"${x.name}\")`") } }
+        for m in x.makes {
+            if m.name == PICTURE { fail wrong("pass `${x.name}` makes `picture`, which comes from outside. List it under `writes`") }
+            for n in needs {
+                if n.make.name == m.name && m.name == "depth" && passes[n.maker].at == .Surface { fail wrong("pass `${passes[n.maker].name}` makes `depth` at `.Surface`, and `${x.name}` makes it again. Add `${passes[n.maker].name}` before `render.Passes.list(mut plan)`, and the engine draws over it") }
+                if n.make.name == m.name { fail wrong("passes `${passes[n.maker].name}` and `${x.name}` both make `${m.name}`. Let `${x.name}` list it under `writes`, or give it another name") }
+            }
+            needs.push(Need { make: m.clone(), maker: i, last: i, target: x.by != .Compute && m.bytes == 0, written: x.by != .Draw, stays: m.keep || x.key != 0 })
+        }
+        for name in x.reads {
+            let at = find(p, passes, needs, i, name, "reads")?
+            if x.writes.contains(name) || x.makes.any({ m => m.name == name }) {
+                fail wrong("pass `${x.name}` reads and writes `$name` at once. Make a new one under another name, or keep it and read `$name.last`")
+            }
+            let .Some(at) = at else { continue }
+            needs[at].sampled = true
+            needs[at].last = i
+            if name.ends_with(".last") {
+                if !needs[at].make.keep { fail wrong("pass `${x.name}` reads `$name`, and `${passes[needs[at].maker].name}` does not keep it. Add `keep: true` where it is made") }
+                needs[at].last = passes.len()
+            }
+        }
+        for name in x.writes {
+            if name.ends_with(".last") { fail wrong("pass `${x.name}` writes `$name`, which is last frame's. Write `${base_name(name)}`") }
+            let .Some(at) = find(p, passes, needs, i, name, "writes")? else { continue }
+            if x.by != .Compute { needs[at].target = needs[at].make.bytes == 0 }
+            if x.by != .Draw { needs[at].written = true }
+            needs[at].last = i
+        }
+    }
+    for x in passes {
+        for name in x.reads {
+            if !name.ends_with(".last") { continue }
+            let base = base_name(name)
+            for n in mut needs { if n.make.name == base { n.sampled = true } }
+        }
+    }
+    Order { passes, needs }
+}
+
+/// Within a place, moves each pass behind the ones that make what it uses. Everything else stays in order.
+priv fn settle(mut passes: Vec<Pass>) {
+    for i in 0..passes.len() {
+        // The first pass that waits for nobody comes next. Where all wait for each other the order stays,
+        // and `order` says what is wrong.
+        for k in i..passes.len() {
+            if passes[k].at != passes[i].at { break }
+            let waits = false
+            for other in i..passes.len() {
+                if other != k && passes[other].at == passes[k].at && uses(passes[k], passes[other]) { waits = true }
+            }
+            if waits { continue }
+            let next = passes[k].clone()
+            let j = k
+            while j > i {
+                let before = passes[j - 1].clone()
+                passes[j] = before
+                j -= 1
+            }
+            passes[i] = next
+            break
+        }
+    }
+}
+
+/// Whether `x` reads or writes something that `maker` makes this frame.
+priv fn uses(x: Pass, maker: Pass) -> bool { maker.makes.any { m => x.reads.contains(m.name) || x.writes.contains(m.name) } }
+
+/// The earlier maker of `name`, or the reason why there is none. `.None` is the picture.
+priv fn find(p: Plan, passes: Vec<Pass>, needs: Vec<Need>, i: u64, name: str, does: str) -> Option<u64> fails { gpu.Error } {
+    if name == PICTURE { return .None }
+    let base = base_name(name)
+    for k in 0..needs.len() { if needs[k].make.name == base { return .Some(k) } }
+    let me = "pass `${passes[i].name}` $does `$name`"
+    for later in passes {
+        if later.makes.any({ m => m.name == base }) {
+            // Last frame's exists before its maker runs, but the resource must be known by then.
+            if name.ends_with(".last") { fail wrong("$me, and `${later.name}` makes it later in the frame. Put `${passes[i].name}` after it, or let one pass do both") }
+            fail wrong("$me, and `${later.name}` makes it later, at `.${place(later.at)}`. Put `${passes[i].name}` after it, or keep it and read `$name.last`")
+        }
+    }
+    let near = closest(p, base)
+    fail wrong(if near.is_empty() { "$me, and no pass makes it. Add the pass that does, or leave `$name` out" } else { "$me, and no pass makes it. Did you mean `$near`?" })
+}
+
+/// The name that differs in the fewest letters, or empty when none is close.
+priv fn closest(p: Plan, name: str) -> str {
+    let best = ""
+    let least: u64 = name.len() / 2 + 2
+    for x in p.passes {
+        for m in x.makes {
+            let d = distance(m.name, name)
+            if d < least {
+                least = d
+                best = m.name.clone()
+            }
+        }
+    }
+    if distance(PICTURE, name) < least { PICTURE.clone() } else { best }
+}
+
+/// How many letters to add, drop or change to turn `a` into `b`.
+priv fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = [i for i in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let up = row[j + 1]
+            row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, corner + (if a.byte(i) == b.byte(j) { 0 } else { 1 }))
+            corner = up
+        }
+    }
+    row[b.len()]
+}
+
+pub fn At.rank(a: At) -> u64 {
+    match a { .Prepare => 0, .Surface => 1, .Shadow => 2, .Opaque => 3, .Ambient => 4, .Combine => 5, .Air => 6, .Through => 7, .Lens => 8, .Tone => 9, .Overlay => 10 }
+}
+
+priv fn place(a: At) -> str {
+    let shown = "$a"
+    shown[3..shown.len()].clone()
+}
+
+/// The pixels of a texture beside a picture of `width` by `height`.
+pub fn Size.pixels(s: Size, width: u32, height: u32) -> (u32, u32) {
+    match s {
+        .Full => (width, height)
+        .Half => ((width + 1) / 2, (height + 1) / 2)
+        .Quarter => ((width + 3) / 4, (height + 3) / 4)
+        .Fixed { width, height } => (width, height)
+    }
+}
+
+/// The order as text, one pass a line: what it reads, then what it writes and makes.
+pub fn Order.text(o: Order) -> str {
+    let out = ""
+    for x in o.passes {
+        let made: Vec<str> = [if m.keep { "+${m.name} (kept)" } else { "+${m.name}" } for m in x.makes]
+        for w in x.writes { made.push(w.clone()) }
+        out.push("${place(x.at)}: ${x.name}: ${if x.reads.is_empty() { "nothing" } else { std.text.join(x.reads, " ") }} -> ${std.text.join(made, " ")}\n")
+    }
+    out
+}
+
+/// Which needs may share one texture: for each, the number of its slot. Two share when they look the
+/// same and the first is finished before the second begins.
+pub fn Order.slots(o: Order) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    // The last pass that uses each slot, and the need that created it.
+    let busy: Vec<(u64, u64)> = []
+    for i in 0..o.needs.len() {
+        let n = o.needs[i]
+        let found: Option<u64> = .None
+        if !n.stays && n.make.bytes == 0 {
+            for k in 0..busy.len() {
+                let other = o.needs[busy[k].1]
+                if busy[k].0 < n.maker && !other.stays && alike(other, n) {
+                    found = .Some(k)
+                    break
+                }
+            }
+        }
+        if found is .Some(k) {
+            busy[k] = (n.last, busy[k].1)
+            slots.push(k)
+        } else {
+            busy.push((n.last, i))
+            slots.push(busy.len() - 1)
+        }
+    }
+    slots
+}
+
+priv fn alike(a: Need, b: Need) -> bool {
+    a.make.bytes == 0 && a.make.format == b.make.format && a.make.size == b.make.size && a.make.shape == b.make.shape && a.make.layers == b.make.layers && a.make.mips == b.make.mips
+}
