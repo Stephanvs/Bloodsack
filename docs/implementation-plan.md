@@ -27,7 +27,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 8 | 3D rendering | Mesh, light and camera components, and 3D entries in the picture without materials | Materials, a renderer, a glTF loader |
 | 9 | Text | Text entries in the picture | Glyphs, layout |
 | 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
-| 11 | Assets | Typed handles that hold a path | Loading, decoding, baking, reload |
+| 11 | Assets | `engine/assets`. glTF 2.0, PNG, JPEG, WebP, WAV, FLAC and sprite sheets, typed handles, a loading budget, reload, a baked format | The engine passing file requests to the host, compressed textures, OGG |
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones, adaptive music, WAV and FLAC | A device to play it on, OGG, songs that stream |
 | 13 | Physics | Circle and box overlap, a grid that finds touching pairs | Rigid bodies, a solver, queries, 3D |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
@@ -38,14 +38,16 @@ Everything below runs headless today. Nothing opens a window yet.
 | 19 | Platforms and packaging | Windows as the development machine | Linux, macOS, the web, a shippable folder |
 | 20 | Docs and examples | The design document, the generated API listing, two example games | A guide for people and agents, more examples, the website |
 | 21 | Animation | `engine/anim`, on the CPU. Clips, skeletons, blending, state machines, inverse kinematics, 2D sprites and rigs | Drawing it, foot locking, GPU skinning |
-| 22 | Particles and effects | Nothing | Effect descriptions, a CPU reference, GPU simulation, ribbons, volumetric particles |
-| 23 | Virtual geometry | Nothing | A cluster hierarchy builder, GPU culling and selection, a visibility buffer, streaming |
+| 22 | Particles and effects | `engine/fx`, on the CPU. Effects as data, a simulator, ribbons, fog puffs, 15 finished effects | Drawing them, GPU simulation |
+| 23 | Virtual geometry | `engine/clusters`, on the CPU. The hierarchy builder, the selection, culling and the GPU layout | GPU culling and selection, a visibility buffer, streaming |
 | 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |
 | 25 | Sky and air | Nothing | Atmospheric scattering, distance haze, volumetric fog, clouds |
 | 26 | Image quality | Nothing | Exposure, tone mapping, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |
 | 27 | Navigation and game AI | Nothing | Pathfinding, navigation meshes, steering, behaviour descriptions |
 | 28 | Worlds and levels | Nothing | A level format, terrain, tile maps, streaming of large worlds |
-| 29 | Developer tools in the running game | Nothing | A frame profiler, debug drawing, a live inspector |
+| 29 | Developer tools in the running game | Nothing | A frame profiler, debug drawing, a live inspector, recording of gameplay clips |
+| 30 | Multiplayer | The core is deterministic, which a networked game builds on | A session model, prediction and rollback, replication, transport, a server that runs without a window |
+| 31 | Cameras | A 2D camera and a 3D camera component | Follow, orbit and rail cameras, shakes, cuts and blends, cutscene timelines |
 
 ## How the wide work runs
 
@@ -56,7 +58,7 @@ The milestones give the order for a playable engine. Areas that need no window a
 | 1 | `platform`, `assets`, `anim`, `phys2`, `phys3`, `sound`, `clusters`, `fx`, and a renderer architecture study | Nothing |
 | 2 | The GPU contract and render graph, 2D and 3D rendering, the desktop host | `platform` and the architecture study |
 | 3 | GPU virtual geometry, lights and shadows, sky and air, GPU particles, image quality | The render graph |
-| 4 | Navigation, worlds and levels, UI kit, developer tools, soft physics, the larger game | Milestone 0. The UI kit, the developer tools and the larger game also want a window. Soft physics waits for `phys3` and the GPU contract |
+| 4 | Navigation, worlds and levels, UI kit, developer tools, soft physics, multiplayer, cameras, the larger game | Milestone 0. The UI kit, the developer tools and the larger game also want a window. Soft physics waits for `phys3` and the GPU contract |
 
 Every area ships one benchmark and one quality measure. After an area works, it is hillclimbed. One change is made and measured at a time, and it stays only when the number improves and every test passes.
 
@@ -185,7 +187,7 @@ Two risks sit outside any experiment. Blood promises no stable language before 1
 
 ### Not planned
 
-An editor, visual scripting, and multiplayer.
+An editor and visual scripting.
 
 ## Feature areas in detail
 
@@ -342,6 +344,19 @@ Each area lists its steps in order, with the milestone that holds the step.
 ### 29. Developer tools in the running game
 
 - **Wave 4.** Debug drawing and a frame profiler, then a live inspector.
+- **Wave 4.** Recording a clip of a run, from its input or from its pictures.
+
+### 30. Multiplayer
+
+The owner asked for it on 2026-12-30.
+
+- **Wave 4.** A server that owns the truth, with prediction and correction on each client. Rollback for small fast games. Both use the fixed step and the state that the core already has.
+- **Wave 4.** Replication that a component opts into with its derive, so the compiler knows what crosses the network.
+- **Wave 4.** A simulated network with delay, loss and reordering, so every test runs without sockets. The real transport belongs to the platform package.
+
+### 31. Cameras
+
+- **Wave 4.** Follow, orbit and rail cameras, shakes, cuts and blends. Then cutscene timelines that also start animations, sounds and effects.
 
 ## Known defects
 

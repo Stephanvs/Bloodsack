@@ -45,7 +45,7 @@ Four findings moved the starting assumptions.
 - Mistakes fail at compile time where Blood can express the rule.
 - Windows, Linux (including SteamOS), and macOS work first.
 
-These are not goals for the first milestones: an editor, visual scripting, multiplayer, and console builds.
+These are not goals for the first milestones: an editor, visual scripting, and console builds. Multiplayer was on this list until 2026-12-30, when the owner asked for it.
 
 ## What Blood gives the engine and what it does not
 

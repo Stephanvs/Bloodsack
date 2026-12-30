@@ -19,6 +19,9 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/sack/` | The engine package, in the namespace `sack` |
 | `engine/anim/` | Animation for 2D and 3D: clips, skeletons, blending, state machines, inverse kinematics, sprites. A module in the namespace `anim` |
 | `engine/sound/` | Sound mixed in Blood: voices, buses, effects, sound in space, music. A module in the namespace `sound` |
+| `engine/assets/` | Loads glTF models, images, sounds and sprite sheets over many frames, and bakes them. Namespace `assets` |
+| `engine/clusters/` | Virtual geometry on the CPU: cuts a mesh into a hierarchy of clusters and picks the ones a view needs. Namespace `clusters` |
+| `engine/fx/` | Particle effects described as data, with a simulator and a library of 15 effects. A module in the namespace `fx` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
@@ -27,6 +30,9 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/rocks/` | A small game composed of those two modules, with its tests |
 | `examples/anim_check/` | A headless character and a sprite that exercise `engine/anim`. Its `main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
+| `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check |
+| `examples/clusters_check/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
+| `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |
