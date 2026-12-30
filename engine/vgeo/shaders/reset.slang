@@ -7,6 +7,7 @@ COMPUTE_WRITE(RWStructuredBuffer<uint>, tally, 0);
 void reset_cs(uint3 id : SV_DispatchThreadID)
 {
     if (id.x == PRESSURE || id.x == COARSE_FRAMES) return;
-    // The second and third word of a dispatch are 1.
-    tally[id.x] = id.x < DRAWS * 4 && (id.x % 4 == 1 || id.x % 4 == 2) ? 1 : 0;
+    // The dispatches over lists are rows of `SIDE` groups, and those over instances are one row.
+    uint3 none = id.x < ROOTS * 4 ? uint3(SIDE, 0, 1) : uint3(0, 1, 1);
+    tally[id.x] = id.x < DRAWS * 4 && id.x % 4 != 3 ? none[id.x % 4] : 0;
 }

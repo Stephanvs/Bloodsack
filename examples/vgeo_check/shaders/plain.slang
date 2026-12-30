@@ -7,18 +7,20 @@ struct Copy
     float4x4 to_clip; float4x4 before_clip; // jittered and not
     float4x4 to_world;                      // axes of length one
     float4 tint;
+    float4 stretch; float4 unstretch;
     float4 picture;                         // width, height, jitter
-    uint4 who;                              // key low, key high, generation, first material
+    uint4 who;                              // texture set, 1 for cut-out materials, unused, first material
 };
 VERTEX_UNIFORM(Copy, copy, 0);
 
-struct Vertex { float3 at : TEXCOORD0; float3 normal : TEXCOORD1; float2 uv : TEXCOORD2; uint material : TEXCOORD3; };
+struct Vertex { float3 at : TEXCOORD0; float3 normal : TEXCOORD1; float2 uv : TEXCOORD2; uint material : TEXCOORD3; float3 was : TEXCOORD4; };
 struct Out
 {
     float4 pos : SV_Position;
     float3 normal : TEXCOORD0;
     float2 uv : TEXCOORD1;
     float3 before : TEXCOORD2;
+    float3 at : TEXCOORD4;
     nointerpolation uint material : TEXCOORD3;
 };
 
@@ -27,8 +29,9 @@ Out plain_vs(Vertex v)
 {
     Out o;
     o.pos = mul(copy.to_clip, float4(v.at, 1));
-    o.before = mul(copy.before_clip, float4(v.at, 1)).xyw;
-    o.normal = mul(copy.to_world, float4(v.normal, 0)).xyz;
+    o.before = mul(copy.before_clip, float4(v.was, 1)).xyw;
+    o.normal = mul(copy.to_world, float4(v.normal * copy.unstretch.xyz, 0)).xyz;
+    o.at = mul(copy.to_world, float4(v.at * copy.stretch.xyz, 0)).xyz;
     o.uv = v.uv;
     o.material = v.material;
     return o;
@@ -46,7 +49,7 @@ struct Surface { float4 g0 : SV_Target0; float4 g1 : SV_Target1; float4 g2 : SV_
 static const uint NONE = 0xFFFFFFFF;
 
 [shader("fragment")]
-Surface plain_fs(Out i)
+Surface plain_fs(Out i, bool front : SV_IsFrontFace)
 {
     uint m = (mine.who.w + i.material) * 6;
     float4 color = materials[m] * mine.tint;
@@ -56,14 +59,32 @@ Surface plain_fs(Out i)
     float4 turn = materials[m + 4];
     float2 uv = i.uv * turn.xy + turn.zw;
     float occlusion = 1;
+    float3 go_right = ddx(i.at), go_down = ddy(i.at);
+    float2 uv_right = ddx(uv), uv_down = ddy(uv);
     // Every texture is read, so that no derivative is taken inside a branch.
     float4 a = colors.Sample(float3(uv, layers.x == NONE ? 0 : layers.x));
     float4 b = mixes.Sample(float3(uv, layers.z == NONE ? 0 : layers.z));
     float4 c = glows.Sample(float3(uv, layers.w == NONE ? 0 : layers.w));
+    float4 d = normals.Sample(float3(uv, layers.y == NONE ? 0 : layers.y));
+    // Each draw keeps the materials of one texture set, with holes or without.
+    uint4 last = asuint(materials[m + 5]);
+    if (last.w != mine.who.x || last.y != mine.who.y) discard;
+    if (last.y != 0 && layers.x != NONE && a.a < asfloat(last.x)) discard;
     if (layers.x != NONE) color *= a;
     if (layers.z != NONE) { occlusion = lerp(1, b.r, rough.w); rough.y *= b.g; rough.x *= b.b; }
     if (layers.w != NONE) glow.rgb *= c.rgb;
     float3 n = normalize(i.normal);
+    if (last.y != 0 && last.z != 0 && !front) n = -n;
+    if (layers.y != NONE) {
+        float3 across = cross(go_down, n), along = cross(n, go_right);
+        float side = dot(go_right, across) < 0 ? -1 : 1;
+        float3 tangent = (across * uv_right.x + along * uv_down.x) * side;
+        float3 bitangent = (across * uv_right.y + along * uv_down.y) * side;
+        float longest = max(dot(tangent, tangent), dot(bitangent, bitangent));
+        float3 t = d.xyz * 2 - 1;
+        t.xy *= rough.z;
+        if (longest > 0) n = normalize((tangent * t.x + bitangent * t.y) / sqrt(longest) + n * t.z);
+    }
     float2 p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
     if (n.z < 0) p = float2((1 - abs(p.y)) * (p.x >= 0 ? 1 : -1), (1 - abs(p.x)) * (p.y >= 0 ? 1 : -1));
     Surface o;

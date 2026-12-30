@@ -38,10 +38,11 @@ void colors_cs(uint3 pixel : SV_DispatchThreadID)
     }
     uint4 entry = visible[(id >> 7) - 1];
     float3 color;
-    if (step.what == 0) color = hue(entry.y * 7919 + entry.x);
-    else if (step.what == 1) color = warmth(records[entry.y * RECORD_WORDS + 14] >> 24);
+    if (step.what == 0) color = hue(entry.y * 7919 + instance_in(entry.x));
+    else if (step.what == 1) color = warmth((records[entry.y * RECORD_WORDS + 14] >> 24) & 31);
     else if (step.what == 2) color = hue(id * 31 + entry.y);
-    else color = hue(entry.x + 1);
+    else if (step.what == 3) color = hue(instance_in(entry.x) + 1);
+    else color = lerp(float3(0.15, 0.25, 0.6), float3(1, 0.55, 0.1), blend_in(entry.x)); // how far it has blended
     float3 n = unfold(g1.SampleLevel((float2(pixel.xy) + 0.5) / size, 0).xy);
     float light = 0.45 + 0.55 * saturate(dot(n, normalize(float3(0.4, 0.8, 0.45))));
     picture[pixel.xy] = float4(color * light, 1);

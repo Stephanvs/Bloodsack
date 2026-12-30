@@ -34,7 +34,8 @@ pub fn Surface.open(mut device: gpu.Gpu, width: u32, height: u32) -> Surface nee
     }
 }
 
-/// The textures of all materials, as arrays. A layer number in a `MaterialSpec` counts in these.
+/// The textures of a set of materials, as arrays. A layer number in a `MaterialSpec` counts in these.
+/// Materials with textures of another size go in another set.
 @derive(Copy)
 pub struct Textures {
     pub colors: gpu.Texture
@@ -58,22 +59,45 @@ pub fn Textures.none(mut device: gpu.Gpu) -> Textures needs { gpu.Driver } fails
     Textures { colors: one, normals: one, mixes: one, glows: one, sampler: device.sampler(repeat: true)? }
 }
 
-/// Fills the surface buffers from `ids`. One dispatch covers the picture. It ends in the state in
-/// which other passes sample the buffers.
-pub fn resolve(k: Kernels, l: Lists, g: Geometry, f: Frame, mut c: gpu.Commands, ids: gpu.Texture, t: Textures, to: Surface) needs { gpu.Driver } {
+/// The most texture sets.
+pub const MAX_SETS: u32 = 32
+
+/// Fills the surface buffers from `ids`. With one texture set, one dispatch covers the picture. With
+/// more, the tiles are sorted first, and each set gets a dispatch over the tiles that show it.
+pub fn resolve(k: Kernels, l: Lists, g: Geometry, f: Frame, mut c: gpu.Commands, ids: gpu.Texture, sets: [Textures], to: Surface) needs { gpu.Driver } {
     c.compute_uniform(0, f.words)
+    let across = (l.width + 7) / 8
+    let down = (l.height + 7) / 8
+    if g.sets > 1 {
+        let pass = c.compute([], [l.tiles])
+        pass.bind(k.sort_clear)
+        pass.dispatch(2)
+        pass.end()
+        c.compute_uniform(1, [across * down, across, 0, 0])
+        let pass = c.compute([gpu.TextureWrite { texture: ids }], [l.tiles])
+        pass.bind(k.sort)
+        pass.buffers([l.visible, g.instances, g.models, g.pages, g.materials])
+        pass.dispatch(across, down)
+        pass.end()
+        c.copy_buffer(l.tiles, l.tile_args, 512)
+    }
     let pass = c.compute([
         gpu.TextureWrite { texture: ids }, gpu.TextureWrite { texture: to.g0 }, gpu.TextureWrite { texture: to.g1 }
         gpu.TextureWrite { texture: to.g2 }, gpu.TextureWrite { texture: to.motion }, gpu.TextureWrite { texture: to.reactive }
         gpu.TextureWrite { texture: to.key }
     ], [])
-    pass.bind(k.resolve)
-    pass.textures([
-        gpu.Sampled { texture: t.colors, sampler: t.sampler }, gpu.Sampled { texture: t.normals, sampler: t.sampler }
-        gpu.Sampled { texture: t.mixes, sampler: t.sampler }, gpu.Sampled { texture: t.glows, sampler: t.sampler }
-    ])
-    pass.buffers([l.visible, l.inside, g.instances, g.models, g.pages, g.materials])
-    pass.dispatch((l.width + 7) / 8, (l.height + 7) / 8)
+    pass.bind(if g.bends { k.resolve_bent } else { k.resolve })
+    pass.buffers([l.visible, l.inside, g.instances, g.models, g.pages, g.materials, l.tiles, g.joints])
+    for i in 0..g.sets {
+        let t = sets[i.to_u64()]
+        pass.textures([
+            gpu.Sampled { texture: t.colors, sampler: t.sampler }, gpu.Sampled { texture: t.normals, sampler: t.sampler }
+            gpu.Sampled { texture: t.mixes, sampler: t.sampler }, gpu.Sampled { texture: t.glows, sampler: t.sampler }
+        ])
+        c.compute_uniform(1, [i, if g.sets > 1 { 1 } else { 0 }, across * down, across])
+        // The dispatches write different pixels, so none waits for another.
+        if g.sets > 1 { pass.dispatch_indirect(l.tile_args, i * 16) } else { pass.dispatch(across, down) }
+    }
     pass.end()
 }
 
@@ -86,12 +110,14 @@ pub enum Colors {
     Levels
     Triangles
     Copies
+    /// Blue for clusters as they are, and orange for those that have almost become a coarser level.
+    Blend
 }
 
 /// Draws a debug picture into an `Rgba8` texture that a compute shader may write.
 pub fn paint(k: Kernels, l: Lists, g: Geometry, f: Frame, mut c: gpu.Commands, ids: gpu.Texture, from_: Surface, by: Colors, to: gpu.Texture) needs { gpu.Driver } {
     c.compute_uniform(0, f.words)
-    c.compute_uniform(1, [match by { .Clusters => 0, .Levels => 1, .Triangles => 2, .Copies => 3 }, 0, 0, 0])
+    c.compute_uniform(1, [match by { .Clusters => 0, .Levels => 1, .Triangles => 2, .Copies => 3, .Blend => 4 }, 0, 0, 0])
     let pass = c.compute([gpu.TextureWrite { texture: ids }, gpu.TextureWrite { texture: to }], [])
     pass.bind(k.colors)
     pass.textures([gpu.Sampled { texture: from_.g1, sampler: k.point }])

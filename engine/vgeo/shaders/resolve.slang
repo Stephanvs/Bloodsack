@@ -1,7 +1,9 @@
 // Rebuilds the surface under every pixel from the visibility buffer: the triangle, where the pixel is
 // in it, its attributes and how they change from pixel to pixel, its material and its motion.
 #include "common.slang"
+struct Bin { uint set; uint sorted; uint tiles; uint across; };
 COMPUTE_UNIFORM(Frame, frame, 0);
+COMPUTE_UNIFORM(Bin, bin, 1);
 COMPUTE_SAMPLED(Sampler2DArray<float4>, colors, 0);
 COMPUTE_SAMPLED(Sampler2DArray<float4>, normals, 1);
 COMPUTE_SAMPLED(Sampler2DArray<float4>, mixes, 2);
@@ -12,6 +14,8 @@ COMPUTE_READ(StructuredBuffer<float4>, instances, 6);
 COMPUTE_READ(StructuredBuffer<uint>, models, 7);
 COMPUTE_READ(StructuredBuffer<uint>, pages, 8);
 COMPUTE_READ(StructuredBuffer<float4>, materials, 9);
+COMPUTE_READ(StructuredBuffer<uint>, tiles, 10);
+COMPUTE_READ(StructuredBuffer<float4>, joints, 11);
 [[vk::image_format("r32ui")]] COMPUTE_WRITE(RWTexture2D<uint>, ids, 0);
 [[vk::image_format("rgba8")]] COMPUTE_WRITE(RWTexture2D<float4>, g0, 1);
 [[vk::image_format("rgba16f")]] COMPUTE_WRITE(RWTexture2D<float4>, g1, 2);
@@ -39,10 +43,13 @@ float2 sky_motion(float2 here)
     return uv_of(float2(dot(d, frame.before.right.xyz) / frame.before.right.w, dot(d, frame.before.up.xyz) / frame.before.up.w), z) - here;
 }
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void resolve_cs(uint3 pixel : SV_DispatchThreadID)
+void rebuild(uint3 pixel, uint3 group, uint3 lane, bool bends)
 {
+    // With several texture sets, `sort.slang` lists the tiles that show this one.
+    if (bin.sorted != 0) {
+        uint tile = tiles[128 + bin.set * bin.tiles + group.x];
+        pixel = uint3(tile % bin.across * 8 + lane.x, tile / bin.across * 8 + lane.y, 0);
+    }
     float2 size = frame.now.picture.xy;
     if (any(float2(pixel.xy) >= size)) return;
     float2 uv_here = (float2(pixel.xy) + 0.5) / size;
@@ -50,6 +57,7 @@ void resolve_cs(uint3 pixel : SV_DispatchThreadID)
     float2 steady = uv_here - frame.now.picture.zw / size;
     uint id = ids[pixel.xy];
     if (id == 0) {
+        if (bin.set != 0) return;
         g0[pixel.xy] = 0;
         g1[pixel.xy] = 0;
         g2[pixel.xy] = 0;
@@ -61,13 +69,21 @@ void resolve_cs(uint3 pixel : SV_DispatchThreadID)
     uint4 entry = visible[(id >> 7) - 1];
     uint tri = id & 127;
     uint at = entry.z;
-    uint head = pages[at + 3];
+    uint instance = instance_in(entry.x);
+    uint material = material_of(instances, models, pages, at, instance, tri);
+    uint m = material * 6;
+    uint4 last = asuint(materials[m + 5]); // cutoff, 1 when it has one, 1 to turn the normals of backs, texture set
+    if (bin.sorted != 0 && last.w != bin.set) return;
+    Source source = open_cluster(pages, at, blend_in(entry.x), bends);
     uint3 corner = corners_of(pages, at, tri);
-    float3x3 place = float3x3(steps_of(pages, at, head, corner.x), steps_of(pages, at, head, corner.y), steps_of(pages, at, head, corner.z));
+    uint seen = instance * INSIDE_ROWS;
+    float step = inside[seen + 16].y;
+    uint pose = asuint(inside[seen + 18].w);
+    float3x3 place = float3x3(steps_of(pages, joints, source, corner.x, pose, step), steps_of(pages, joints, source, corner.y, pose, step), steps_of(pages, joints, source, corner.z, pose, step));
 
     // Barycentric coordinates in homogeneous space, seen from the middle of the pixel. They hold for
     // triangles that reach behind the eye too.
-    uint rows = entry.x * INSIDE_ROWS + 8;
+    uint rows = instance * INSIDE_ROWS + 8;
     float3 x, y, w;
     for (uint i = 0; i < 3; i++) {
         float4 p = float4(place[i], 1);
@@ -92,25 +108,36 @@ void resolve_cs(uint3 pixel : SV_DispatchThreadID)
         share_down = (b_down - share * (b_down.x + b_down.y + b_down.z)) / sum;
     }
 
-    uint attributes = at + 8 + ((head >> 8) & 255);
     uint uv_word = pages[at + 7];
     float uv_step = asfloat((((uv_word >> 16) & 255) - 1) << 23);
     int2 uv_origin = int2(pages[at + 4], pages[at + 5]);
     float3 n = 0;
     float3x2 uvs;
     for (uint k = 0; k < 3; k++) {
-        n += unpack_direction(pages[attributes + corner[k] * 2], 16) * share[k];
-        uint packed = pages[attributes + corner[k] * 2 + 1];
-        uvs[k] = float2(uv_origin + int2(packed & 0xFFFF, packed >> 16)) * uv_step;
+        uint word = source.attributes + corner[k] * source.stride;
+        float3 direction = normal_at(pages, joints, source, corner[k], pose);
+        uint packed = pages[word + 1];
+        float2 steps = float2(packed & 0xFFFF, packed >> 16);
+        if (source.blend > 0) {
+            uint end = end_of(pages, source, corner[k]);
+            uint to = source.attributes + end * source.stride;
+            uint far = pages[to + 1];
+            direction = lerp(direction, normal_at(pages, joints, source, end, pose), source.blend);
+            steps = lerp(steps, float2(far & 0xFFFF, far >> 16), source.blend);
+        }
+        n += direction * share[k];
+        uvs[k] = (float2(uv_origin) + steps) * uv_step;
     }
 
-    uint row = entry.x * INSTANCE_ROWS;
+    uint row = instance * INSTANCE_ROWS;
     float3 axis_x = instances[row].xyz, axis_y = instances[row + 1].xyz, axis_z = instances[row + 2].xyz;
+    // A stretched surface turns its normal the other way.
+    n *= inside[seen + 19].xyz;
     n = normalize(axis_x * n.x + axis_y * n.y + axis_z * n.z);
+    // The back of a cut-out surface is lit like a front.
+    if (last.y != 0 && last.z != 0 && sum < 0) n = -n;
     uint4 who = asuint(instances[row + 7]);
     uint4 more = asuint(instances[row + 8]);
-    uint material = who.y != NONE ? who.y : models[who.x * MODEL_WORDS + 3] + (pages[at + 8 + tri] >> 21);
-    uint m = material * 6;
     float4 color = materials[m] * instances[row + 9];
     float4 glow = materials[m + 1];
     float4 rough = materials[m + 2]; // metallic, roughness, normal scale, occlusion strength
@@ -131,7 +158,8 @@ void resolve_cs(uint3 pixel : SV_DispatchThreadID)
     float3 bent = n;
     if (layers.y != NONE) {
         // The directions in which u and v grow, from how the position and the texture coordinate change.
-        float3 go_right = mul(share_right, place), go_down = mul(share_down, place);
+        float3 longer = inside[seen + 18].xyz;
+        float3 go_right = mul(share_right, place) * longer, go_down = mul(share_down, place) * longer;
         go_right = axis_x * go_right.x + axis_y * go_right.y + axis_z * go_right.z;
         go_down = axis_x * go_down.x + axis_y * go_down.y + axis_z * go_down.z;
         float3 across = cross(go_down, n), along = cross(n, go_right);
@@ -147,7 +175,12 @@ void resolve_cs(uint3 pixel : SV_DispatchThreadID)
     }
 
     float4 p = float4(mul(share, place), 1);
-    uint old = entry.x * INSIDE_ROWS + 12;
+    if (source.stride == 4) {
+        // Where the joints of the last frame had this point.
+        uint then = asuint(inside[seen + 19].w);
+        p.xyz = steps_of(pages, joints, source, corner.x, then, step) * share.x + steps_of(pages, joints, source, corner.y, then, step) * share.y + steps_of(pages, joints, source, corner.z, then, step) * share.z;
+    }
+    uint old = instance * INSIDE_ROWS + 12;
     float before_w = dot(inside[old + 3], p);
     float2 before = float2(dot(inside[old], p), dot(inside[old + 1], p));
     g0[pixel.xy] = float4(color.rgb, rough.x);
@@ -158,3 +191,12 @@ void resolve_cs(uint3 pixel : SV_DispatchThreadID)
     // The triangle is left out, because it changes with the detail while the surface stays.
     key[pixel.xy] = max(mix_key(mix_key(mix_key(mix_key(17, who.z), who.w), more.z), material), 1);
 }
+
+// For scenes without joints.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void resolve_cs(uint3 pixel : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) { rebuild(pixel, group, lane, false); }
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void resolve_bent_cs(uint3 pixel : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) { rebuild(pixel, group, lane, true); }

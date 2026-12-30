@@ -28,6 +28,13 @@ pub struct View {
     pub extent_y: f32 = 0.0
     /// Things look equally large at every distance.
     pub parallel: bool = false
+    /// A cluster begins to blend into the coarser level when the error of that level is this many
+    /// times the threshold. 1 turns blending off, and the detail then changes in jumps.
+    pub blend: f32 = 1.5
+    /// Seen from inside a stretched copy: what each axis of the mesh is multiplied by, 1 at most, and
+    /// one over it. The tests multiply spheres with it.
+    pub stretch: math.Vec3 = math.Vec3.ONE
+    pub unstretch: math.Vec3 = math.Vec3.ONE
 }
 
 /// The picture a view is for.
@@ -38,8 +45,8 @@ pub struct Lens {
     pub width: f32 = 1920.0
     pub height: f32 = 1080.0
     pub near: f32 = 0.1
-    /// The most pixels that a drawn surface may be off.
-    pub threshold: f32 = 1.0
+    /// The most pixels that a drawn surface may be off. A little below one, no change of detail shows.
+    pub threshold: f32 = 0.9
 }
 
 /// A camera at `eye` that looks at `target`, with `Y` up. Straight up or down, `Z` takes its place.
@@ -82,13 +89,23 @@ pub fn View.parallel_to(eye: math.Vec3, toward: math.Vec3, slab: Slab = Slab {})
     }
 }
 
-/// Where a copy of a mesh stands. The scale is the same along every axis, because a stretched copy
-/// would need its error measured along each axis.
+/// Where a copy of a mesh stands, and how large it is.
 @derive(Copy, sack.Dump)
 pub struct Placement {
     pub pos: math.Vec3 = math.Vec3.ZERO
     pub rotation: math.Quat = math.Quat.IDENTITY
     pub scale: f32 = 1.0
+    /// Makes the copy longer or shorter along each axis of the mesh. A stretched copy gets the detail
+    /// that its longest axis needs.
+    pub stretch: math.Vec3 = math.Vec3.ONE
+}
+
+/// The same place with a `stretch` whose largest part is 1. A sphere then stays large enough, and an
+/// error counts at least as much as it should.
+pub fn Placement.even(at: Placement) -> Placement {
+    let most = largest(at.stretch)
+    if most == 1.0 { return at }
+    Placement { scale: at.scale * most, stretch: at.stretch.scale(1.0 / most), ..at }
 }
 
 /// The axes of a placed mesh in the world, each of length one. `Placement.scale` is apart.
@@ -98,7 +115,8 @@ pub fn Placement.axes(at: Placement) -> [math.Vec3; 3] {
 
 /// The same view in the space of a placed mesh. The mesh then needs no transform to be tested, and
 /// pixels stay pixels, because the error and the distance scale alike.
-pub fn View.from_inside(v: View, at: Placement) -> View {
+pub fn View.from_inside(v: View, place: Placement) -> View {
+    let at = place.even()
     let axes = at.axes()
     let k = 1.0 / at.scale
     let d = v.eye.sub(at.pos)
@@ -106,6 +124,7 @@ pub fn View.from_inside(v: View, at: Placement) -> View {
         eye: onto(axes, d).scale(k)
         right: onto(axes, v.right), up: onto(axes, v.up), forward: onto(axes, v.forward)
         near: v.near * k, floor: v.floor * k, extent_x: v.extent_x * k, extent_y: v.extent_y * k
+        stretch: at.stretch, unstretch: math.Vec3.new(1.0 / at.stretch.x, 1.0 / at.stretch.y, 1.0 / at.stretch.z)
         ..v
     }
 }
@@ -121,7 +140,7 @@ priv fn onto(axes: [math.Vec3; 3], d: math.Vec3) -> math.Vec3 { math.Vec3.new(ax
 /// less angle, and at 60 degrees and 16:9 the same error covers up to 2.4 times as many.
 @inline
 pub fn View.pixels_of(v: View, s: Sphere, error: f32) -> f32 {
-    let distance = if v.parallel { 0.0 } else { s.center.sub(v.eye).length() - s.radius }
+    let distance = if v.parallel { 0.0 } else { s.center.mul(v.stretch).sub(v.eye).length() - s.radius }
     error * v.scale / std.f32.max(distance, v.floor)
 }
 
@@ -133,7 +152,7 @@ pub fn View.fits(v: View, s: Sphere, error: f32) -> bool {
     let far = error * (v.scale / v.threshold)
     if far <= v.floor { return true }
     if v.parallel { return false }
-    let d = s.center.sub(v.eye)
+    let d = s.center.mul(v.stretch).sub(v.eye)
     let reach = far + s.radius
     reach * reach <= d.dot(d)
 }
@@ -146,7 +165,7 @@ pub fn View.accepts(v: View, g: Group) -> bool { v.fits(g.sphere, g.error) }
 
 /// Whether any of a sphere can be inside the picture. It may say yes for a sphere just outside a corner.
 pub fn View.frames(v: View, s: Sphere) -> bool {
-    let d = s.center.sub(v.eye)
+    let d = s.center.mul(v.stretch).sub(v.eye)
     let z = d.dot(v.forward)
     if z + s.radius < v.near { return false }
     // The distance to a side plane, times the length of that plane's normal.
@@ -159,8 +178,14 @@ pub fn View.frames(v: View, s: Sphere) -> bool {
 /// vertices.
 pub fn View.behind(v: View, bounds: Sphere, cone: Cone) -> bool {
     if cone.cutoff >= 1.0 { return false }
-    if v.parallel { return v.forward.dot(cone.axis) >= cone.cutoff }
-    let d = bounds.center.sub(v.eye)
+    // Stretching a triangle and the eye together does not turn its back, so this looks at the mesh as
+    // it is, and stretches the eye back.
+    if v.parallel {
+        let f = v.forward.mul(v.unstretch)
+        let toward = f.dot(cone.axis)
+        return toward >= 0.0 && toward * toward >= cone.cutoff * cone.cutoff * f.dot(f)
+    }
+    let d = bounds.center.sub(v.eye.mul(v.unstretch))
     // `along >= cutoff * length(d) + radius`, squared.
     let along = d.dot(cone.axis) - bounds.radius
     along >= 0.0 && along * along >= cone.cutoff * cone.cutoff * d.dot(d)
@@ -216,7 +241,7 @@ priv const OUTLINE_SLACK: f32 = 0.0625
 /// (Mara and McGuire, "2D polyhedral bounds of a clipped, perspective-projected 3D sphere", 2013).
 /// A `parallel` view has no answer, so nothing is hidden in one.
 pub fn DepthPyramid.hides(p: DepthPyramid, v: View, s: Sphere) -> bool {
-    let d = s.center.sub(v.eye)
+    let d = s.center.mul(v.stretch).sub(v.eye)
     let z = d.dot(v.forward)
     // A sphere that reaches the near plane has no outline.
     if v.parallel || z - s.radius <= v.near { return false }

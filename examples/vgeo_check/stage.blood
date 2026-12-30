@@ -1,8 +1,18 @@
-/// The canyon on the GPU, ready to be drawn, lit and measured.
+/// A scene on the GPU, ready to be drawn, lit and measured.
 namespace vgeo_check
 
+/// The scenes of this package.
+@derive(Copy, Eq, Show)
+pub enum Place { Canyon, Forest, Crowd }
+
+pub fn Place.mesh_count(p: Place) -> u64 { match p { .Canyon => CANYON_MESHES, .Forest => FOREST_MESHES, .Crowd => CROWD_MESHES } }
+
+pub fn Place.mesh(p: Place, which: u64, fine: f32) -> clusters.Mesh {
+    match p { .Canyon => canyon_mesh(which, fine), .Forest => forest_mesh(which, fine), .Crowd => crowd_mesh(which, fine) }
+}
+
 /// Everything that the programs of this package need.
-pub struct Stage {
+pub linear struct Stage {
     pub r: vgeo.Renderer
     pub light: Light
     pub shadow: vgeo.ShadowMap
@@ -11,7 +21,18 @@ pub struct Stage {
     pub width: u32
     pub height: u32
     pub threshold: f32
+    pub blend: f32
+    /// How long the parts of a frame took, for the stress run.
+    pub phases: Vec<Times>
+    pub place: Place
+    pub copies: Vec<vgeo.Instance>
+    /// How the figures of the crowd walk. They are the last of the copies.
+    strolls: Vec<Stroll>
+    walker: Option<Walker>
 }
+
+/// Lists for every cluster, hidden or not. The first frame of a scene has nothing yet to hide them with.
+pub const ROOM: vgeo.Capacity = vgeo.Capacity { clusters: 1 << 20, cutouts: 1 << 22, chunks: 1 << 20, ranges: 1 << 20 }
 
 /// How to set the stage.
 @derive(Copy)
@@ -23,35 +44,132 @@ pub struct Setting {
     pub pool_bytes: u32 = 402653184
     pub capacity: vgeo.Capacity = vgeo.Capacity {}
     /// The most pixels that a drawn surface may be off.
-    pub threshold: f32 = 1.0
+    pub threshold: f32 = 0.9
+    /// See `clusters.View.blend`.
+    pub blend: f32 = 1.5
+    pub cook: clusters.Options = clusters.Options {}
+    /// Texture sets that the materials are spread over. More than one makes the resolve sort tiles.
+    pub sets: u32 = 1
+    /// See `vgeo.Options`.
+    pub by_hand: bool = true
+    pub look_ahead: u32 = 60
+    pub place: Place = Place.Canyon
+    /// Trees in the forest, or people in the crowd.
+    pub many: u32 = 0
 }
 
-pub fn Stage.open(mut g: gpu.Gpu, how: Setting = Setting {}) -> Stage needs { gpu.Driver, std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { gpu.Error } {
-    let r = vgeo.Renderer.open(mut g, width: how.width, height: how.height, pool_bytes: how.pool_bytes, capacity: how.capacity, read_every: 0)?
-    let looks = [
-        r.scene.material(color: math.Vec3.new(0.52, 0.36, 0.24), roughness: 0.95), r.scene.material(color: math.Vec3.new(0.44, 0.33, 0.25), roughness: 0.85)
-        r.scene.material(color: math.Vec3.new(0.36, 0.30, 0.26), roughness: 0.8), r.scene.material(color: math.Vec3.new(0.66, 0.60, 0.50), roughness: 0.6)
-        r.scene.material(color: math.Vec3.new(0.38, 0.42, 0.40), roughness: 0.45)
-    ]
+pub fn Stage.open(mut g: gpu.Gpu, how: Setting = Setting {}) -> Stage needs { platform.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { gpu.Error } {
+    let r = vgeo.Renderer.open(mut g, width: how.width, height: how.height, pool_bytes: how.pool_bytes, capacity: how.capacity, by_hand: how.by_hand, look_ahead: how.look_ahead)?
+    errdefer r.close(g)
+    for _ in 1..how.sets { let _ = r.add_textures(r.sets[0])? }
+    // The materials of each mesh, one after the other.
+    let looks: Vec<Vec<vgeo.Material>> = match how.place {
+        .Canyon => [
+            [r.scene.material(color: math.Vec3.new(0.52, 0.36, 0.24), roughness: 0.95)]
+            [r.scene.material(color: math.Vec3.new(0.44, 0.33, 0.25), roughness: 0.85, set: 1 % how.sets)]
+            [r.scene.material(color: math.Vec3.new(0.36, 0.30, 0.26), roughness: 0.8, set: 2 % how.sets)]
+            [r.scene.material(color: math.Vec3.new(0.66, 0.60, 0.50), roughness: 0.6, set: 3 % how.sets)]
+            [r.scene.material(color: math.Vec3.new(0.38, 0.42, 0.40), roughness: 0.45, set: 4 % how.sets)]
+        ]
+        .Forest => {
+            let set = r.add_textures(leaf_textures(mut g, r.sets[0])?)?
+            let bark = r.scene.material(color: math.Vec3.new(0.17, 0.14, 0.11), roughness: 0.95)
+            let leaves = r.scene.material(color: math.Vec3.ONE, roughness: 0.75, set: set, color_layer: .Some(0), cutoff: .Some(0.5), turn_backs: false)
+            let blades = r.scene.material(color: math.Vec3.ONE, roughness: 0.85, set: set, color_layer: .Some(1), cutoff: .Some(0.5), turn_backs: false)
+            [[r.scene.material(color: math.Vec3.new(0.25, 0.21, 0.11), roughness: 1.0)], [bark, leaves], [bark, leaves], [bark, leaves], [blades]]
+        }
+        .Crowd => [
+            [
+                r.scene.material(color: math.Vec3.new(0.58, 0.36, 0.25), roughness: 0.55), r.scene.material(color: math.Vec3.new(0.55, 0.50, 0.46), roughness: 0.9)
+                r.scene.material(color: math.Vec3.new(0.16, 0.19, 0.28), roughness: 0.9), r.scene.material(color: math.Vec3.new(0.06, 0.045, 0.035), roughness: 0.6)
+            ]
+            [r.scene.material(color: math.Vec3.new(0.40, 0.37, 0.33), roughness: 0.9)], [r.scene.material(color: math.Vec3.new(0.66, 0.60, 0.50), roughness: 0.6)]
+        ]
+    }
     let models: Vec<vgeo.Model> = []
-    for i in 0..CANYON_MESHES { models.push(r.scene.add(cooked(i, how.fine)?, [looks[i]])?) }
-    let stones = canyon(how.boulders)
-    for s in stones { let _ = r.scene.place(models[s.mesh], s.at, tint: s.tint)? }
+    for i in 0..how.place.mesh_count() { models.push(r.scene.add(cooked(how.place, i, how.fine, how.cook)?, looks[i])?) }
+    let strolls: Vec<Stroll> = []
+    let stones = match how.place {
+        .Canyon => canyon(how.boulders)
+        .Forest => forest(if how.many > 0 { how.many } else { 2600 })
+        .Crowd => {
+            let (all, walks) = crowd(if how.many > 0 { how.many } else { 1000 })
+            strolls = walks.clone()
+            all.clone()
+        }
+    }
+    let copies = [r.scene.place(models[s.mesh], s.at, tint: s.tint)? for s in stones]
+    let walker: Option<Walker> = if how.place == .Crowd { .Some(Walker.new() catch { anim.Error { why } => fail gpu.Error { what: "build the walk", why } }) } else { .None }
     Stage {
         r: move r, light: Light.open(mut g, how.width, how.height)?, shadow: vgeo.ShadowMap.open(mut g, 4096)?
-        colors: canvas(mut g, how.width, how.height)?, stones, width: how.width, height: how.height, threshold: how.threshold
+        colors: canvas(mut g, how.width, how.height)?, stones, width: how.width, height: how.height, threshold: how.threshold, blend: how.blend, phases: [Times {} for _ in 0..3]
+        place: how.place, copies, strolls, walker: move walker
     }
 }
 
-pub fn Stage.close(move s: Stage, g: gpu.Gpu) needs { gpu.Driver } {
+pub fn Stage.close(move s: Stage, g: gpu.Gpu) needs { platform.Native } {
     let Stage { r, .. } = move s
     r.close(g)
 }
 
 /// The camera of the flight at `t`, for this stage's picture.
 pub fn Stage.camera(s: Stage, t: f32) -> vgeo.Camera {
-    let c = flight(t, s.width, s.height)
-    vgeo.Camera { view: clusters.View { threshold: s.threshold, ..c.view }, ..c }
+    let c = match s.place { .Canyon => flight(t, s.width, s.height), .Forest => forest_walk(t, s.width, s.height), .Crowd => crowd_walk(t, s.width, s.height) }
+    vgeo.Camera { view: clusters.View { threshold: s.threshold, blend: s.blend, ..c.view }, ..c }
+}
+
+/// Moves the figures of the crowd to where they are after some seconds.
+pub fn Stage.tick(mut s: Stage, seconds: f32) fails { gpu.Error } {
+    let first = s.copies.len() - s.strolls.len()
+    let joints: Vec<clusters.Joint> = []
+    for i in 0..s.strolls.len() {
+        let walk = s.strolls[i]
+        s.r.scene.move_to(s.copies[first + i], walk.place(seconds, s.stones[first + i].at))?
+        if s.walker is .Some(_) {
+            let .Some(w) = std.mem.replace(mut s.walker, .None) else { continue }
+            w.joints((seconds * walk.speed + walk.phase) % 1.0, mut joints)
+            s.walker = .Some(move w)
+            s.r.scene.pose(s.copies[first + i], joints)?
+        }
+    }
+}
+
+/// The leaves and the grass as one texture set.
+priv fn leaf_textures(mut g: gpu.Gpu, plain: vgeo.Textures) -> vgeo.Textures needs { platform.Native } fails { gpu.Error } {
+    let side: u32 = 256
+    let t = g.texture(gpu.TextureSpec { width: side, height: side, format: .Rgba8Srgb, shape: .Array, layers: 2, mips: 9 })?
+    let staging = g.staging(4 << 20)?
+    let c = g.commands()?
+    for layer in 0..2u32 {
+        let chain = vgeo.mips_with_holes(leaf_picture(side, layer), side, 0.5)
+        for mip in 0..chain.len() { staging.image(g, t, chain[mip], mip: mip.to_u32(), layer: layer) }
+    }
+    staging.flush(g, mut c)
+    let sent = try c.submit()
+    g.release_staging(move staging)
+    if sent is .Err(e) { fail e.clone() }
+    vgeo.Textures { colors: t, sampler: g.sampler(anisotropy: 4.0)?, ..plain }
+}
+
+/// The setting that the words from `i` on ask for: threshold, blend, then what cooking counts of
+/// normals and of textures, and how much the error grows from level to level. The words `forest` and
+/// `crowd` anywhere choose another scene, `keep`, `drop`, `random` and `grow` say what happens to loose
+/// parts, and `size=0.5` is `clusters.Options.loose_size`. With `far=4` the picture is four times
+/// smaller, so that everything looks four times as far away.
+pub fn asked(args: Vec<str>, i: u64) -> Setting {
+    let plain = clusters.Options {}
+    let far: f32 = 1.0
+    for a in args {
+        if a.starts_with("far=") { far = std.f32.max(number(a[4..a.len()].clone(), 1.0), 1.0) }
+        if a.starts_with("size=") { plain.loose_size = number(a[5..a.len()].clone(), 0.5) }
+        match a { "keep" => { plain.loose = .Keep }, "drop" => { plain.loose = .Drop }, "random" => { plain.loose = .GrowRandom }, _ => {} }
+    }
+    Setting {
+        width: (2560.0 / far).to_u32() / 4 * 4, height: (1440.0 / far).to_u32() / 4 * 4
+        threshold: number(word(args, i), 0.9), blend: number(word(args, i + 1), 1.5)
+        cook: clusters.Options { shading: clusters.Shading { normal: number(word(args, i + 2), plain.shading.normal), slide: number(word(args, i + 3), plain.shading.slide) }, growth: number(word(args, i + 4), plain.growth), ..plain }
+        place: if args.contains("forest") { .Forest } else if args.contains("crowd") { .Crowd } else { .Canyon }
+    }
 }
 
 /// The sun's camera for what `camera` looks at.
@@ -66,7 +184,7 @@ pub fn Stage.lit(s: Stage) -> Lit {
 }
 
 /// Draws the camera's view, its shadows and its light, or a debug picture instead of the light.
-pub fn Stage.show(mut s: Stage, mut g: gpu.Gpu, camera: vgeo.Camera, by: Option<vgeo.Colors> = .None) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+pub fn Stage.show(mut s: Stage, mut g: gpu.Gpu, camera: vgeo.Camera, by: Option<vgeo.Colors> = .None) -> gpu.Texture needs { platform.Native } fails { gpu.Error } {
     // Two frames, so that the second one has a last frame to hide things with.
     for _ in 0..2 {
         let c = g.commands()?

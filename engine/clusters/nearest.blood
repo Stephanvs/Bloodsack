@@ -2,11 +2,8 @@
 /// from the source, and a test can use it to check the result.
 namespace clusters
 
-/// A box in the search tree.
-@derive(Copy)
-priv struct Box3 { lo: math.Vec3, hi: math.Vec3 }
-
-/// Triangles sorted along a space-filling curve, under a tree of boxes with `FAN` children each.
+/// Triangles sorted along a space-filling curve, under a tree of boxes with `FAN` children each. A
+/// search looks at `FAN` boxes or triangles at once.
 pub struct Nearest {
     /// Three corners per triangle, in tree order.
     priv corners: Vec<math.Vec3>
@@ -14,10 +11,15 @@ pub struct Nearest {
     priv names: Vec<u32>
     /// Where each of the caller's triangles is in tree order.
     priv slots: Vec<u32>
-    /// The boxes of all levels, leaves first.
-    priv boxes: Vec<Box3>
-    /// Where each level starts in `boxes`, leaves first, and then the end.
+    /// The same corners in blocks of `FAN` triangles: all x of the first corners, then all y.
+    priv wide: Vec<f32>
+    /// The boxes of all levels, leaves first, in blocks of `FAN`: the lowest x, y and z, then the
+    /// highest. A block that is not full ends in boxes that nothing is near.
+    priv boxes: Vec<f32>
+    /// The first block of each level, leaves first. The last level has one block.
     priv levels: Vec<u32>
+    /// More than eight distances at once can differ from one by itself.
+    priv slack: f32
 }
 
 /// What a search found.
@@ -31,7 +33,10 @@ pub struct Hit {
     pub slot: u32
 }
 
-priv const FAN: u64 = 4
+priv const FAN: u64 = 8
+/// Numbers in a block of boxes, and in one of triangles.
+priv const BOXES: u64 = 48
+priv const CORNERS: u64 = 72
 
 @overflow(wrap)
 priv fn spread(x: u32) -> u64 {
@@ -58,36 +63,52 @@ pub fn Nearest.new(corner: Vec<u32>, at: Vec<math.Vec3>) -> Nearest {
         keys.push((code << 32) | i)
     }
     std.slice.sort_u64(mut keys)
-    let t = Nearest { corners: Vec.with_capacity(n * 3), names: Vec.with_capacity(n), slots: Vec.filled(n, 0u32), boxes: [], levels: [0] }
+    let t = Nearest { corners: Vec.with_capacity(n * 3), names: Vec.with_capacity(n), slots: Vec.filled(n, 0u32), wide: Vec.filled((n + FAN - 1) / FAN * CORNERS, 0.0), boxes: [], levels: [], slack: size.length() * 0.000001 }
     for key in keys {
         let i = key & 0xFFFF_FFFF
-        t.slots[i] = t.names.len().to_u32()
+        let slot = t.names.len()
+        t.slots[i] = slot.to_u32()
         t.names.push(i.to_u32())
-        for k in 0..3 { t.corners.push(at[corner[i * 3 + k].to_u64()]) }
+        for k in 0..3 {
+            let p = at[corner[i * 3 + k].to_u64()]
+            t.corners.push(p)
+            let first = slot / FAN * CORNERS + k * FAN * 3 + slot % FAN
+            t.wide[first] = p.x
+            t.wide[first + FAN] = p.y
+            t.wide[first + FAN * 2] = p.z
+        }
     }
     if n == 0 { return t }
-    let first: u64 = 0
-    while first < n {
-        let end = std.num.min(first + FAN, n)
-        let b = Box3 { lo: t.corners[first * 3], hi: t.corners[first * 3] }
-        for i in first * 3..end * 3 { b = Box3 { lo: b.lo.min(t.corners[i]), hi: b.hi.max(t.corners[i]) } }
-        t.boxes.push(b)
-        first = end
+    // The boxes of one level, and then those of the next one around them.
+    let some: Vec<math.Aabb> = []
+    for first in 0..(n + FAN - 1) / FAN {
+        let b = math.Aabb.EMPTY
+        for i in first * FAN * 3..std.num.min((first + 1) * FAN, n) * 3 { b = b.expand(t.corners[i]) }
+        some.push(b)
     }
-    let from: u64 = 0
-    while t.boxes.len() - from > 1 {
-        let to = t.boxes.len()
-        t.levels.push(to.to_u32())
-        let i = from
-        while i < to {
-            let b = t.boxes[i]
-            for j in i + 1..std.num.min(i + FAN, to) { b = Box3 { lo: b.lo.min(t.boxes[j].lo), hi: b.hi.max(t.boxes[j].hi) } }
-            t.boxes.push(b)
-            i += FAN
+    while true {
+        let first = t.boxes.len()
+        t.levels.push((first / BOXES).to_u32())
+        let next: Vec<math.Aabb> = []
+        for i in 0..(some.len() + FAN - 1) / FAN {
+            let all = math.Aabb.EMPTY
+            for k in 0..FAN {
+                if i * FAN + k < some.len() { all = all.expand(some[i * FAN + k].min).expand(some[i * FAN + k].max) }
+            }
+            next.push(all)
+            for side in 0..6u64 {
+                for k in 0..FAN {
+                    let there = i * FAN + k < some.len()
+                    t.boxes.push(if !there { if side < 3 { std.f32.INFINITY } else { -std.f32.INFINITY } } else {
+                        let v = if side < 3 { some[i * FAN + k].min } else { some[i * FAN + k].max }
+                        [v.x, v.y, v.z][side % 3]
+                    })
+                }
+            }
         }
-        from = to
+        if next.len() == 1 { break }
+        some = next
     }
-    t.levels.push(t.boxes.len().to_u32())
     t
 }
 
@@ -95,12 +116,60 @@ priv fn middle(corner: Vec<u32>, at: Vec<math.Vec3>, i: u64) -> math.Vec3 {
     at[corner[i * 3].to_u64()].add(at[corner[i * 3 + 1].to_u64()]).add(at[corner[i * 3 + 2].to_u64()]).scale(1.0 / 3.0)
 }
 
+/// The squares of the distances from a point to the boxes of a block.
 @inline
-priv fn Box3.distance_sq(b: Box3, p: math.Vec3) -> f32 {
-    let x = std.f32.max(std.f32.max(b.lo.x - p.x, p.x - b.hi.x), 0.0)
-    let y = std.f32.max(std.f32.max(b.lo.y - p.y, p.y - b.hi.y), 0.0)
-    let z = std.f32.max(std.f32.max(b.lo.z - p.z, p.z - b.hi.z), 0.0)
-    x * x + y * y + z * z
+priv fn box_distances(b: [f32], x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> {
+    let none = std.simd.f32x8.splat(0.0)
+    let dx = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.load_slice(b, 0) - x, x - std.simd.f32x8.load_slice(b, 24)), none)
+    let dy = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.load_slice(b, 8) - y, y - std.simd.f32x8.load_slice(b, 32)), none)
+    let dz = std.simd.f32x8.max(std.simd.f32x8.max(std.simd.f32x8.load_slice(b, 16) - z, z - std.simd.f32x8.load_slice(b, 40)), none)
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Eight points or directions.
+@derive(Copy)
+priv struct Wide { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+@inline(always)
+priv fn Wide.at(b: [f32], first: u64) -> Wide { Wide { x: std.simd.f32x8.load_slice(b, first), y: std.simd.f32x8.load_slice(b, first + 8), z: std.simd.f32x8.load_slice(b, first + 16) } }
+@inline(always)
+priv fn Wide.sub(a: Wide, b: Wide) -> Wide { Wide { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+priv fn Wide.dot(a: Wide, b: Wide) -> simd<f32, 8> { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always)
+priv fn Wide.cross(a: Wide, b: Wide) -> Wide { Wide { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+/// The squares of the distances from `from_`, which points from the start of each edge to the point,
+/// to the edges `along`. An edge without a length counts as its start.
+@inline(always)
+priv fn edge_distances(along: Wide, from_: Wide) -> simd<f32, 8> {
+    let share = along.dot(from_) / along.dot(along)
+    // Comparing with not a number is false, so 0 comes out.
+    let k = std.simd.f32x8.min(std.simd.f32x8.max(share, std.simd.f32x8.splat(0.0)), std.simd.f32x8.splat(1.0))
+    let off = Wide { x: along.x * k - from_.x, y: along.y * k - from_.y, z: along.z * k - from_.z }
+    off.dot(off)
+}
+
+/// The squares of the distances from a point to the triangles of a block. They round in another way
+/// than `point_triangle_sq`, so a search only leaves out triangles by them. Above the inside of a
+/// triangle its plane is the nearest, and elsewhere one of its edges is.
+@inline
+priv fn triangle_distances(b: [f32], p: Wide) -> simd<f32, 8> {
+    let a = Wide.at(b, 0)
+    let c = Wide.at(b, 24)
+    let d = Wide.at(b, 48)
+    let ac = c.sub(a)
+    let cd = d.sub(c)
+    let da = a.sub(d)
+    let pa = p.sub(a)
+    let pc = p.sub(c)
+    let pd = p.sub(d)
+    let n = ac.cross(cd)
+    let none = std.simd.f32x8.splat(0.0)
+    let edges = std.simd.f32x8.min(edge_distances(ac, pa), std.simd.f32x8.min(edge_distances(cd, pc), edge_distances(da, pd)))
+    let lowest = std.simd.f32x8.min(n.cross(ac).dot(pa), std.simd.f32x8.min(n.cross(cd).dot(pc), n.cross(da).dot(pd)))
+    let up = n.dot(pa)
+    std.simd.f32x8.select(lowest > none, up * up / n.dot(n), edges)
 }
 
 /// The square of the distance from `p` to the triangle `a`, `b`, `c`. The seven cases are the
@@ -145,41 +214,51 @@ pub fn Nearest.find(t: Nearest, p: math.Vec3, hint: u32) -> Hit {
     let start = if hint == NONE { 0 } else { hint }
     let s = start.to_u64()
     best = Hit { triangle: t.names[s], distance_sq: point_triangle_sq(p, t.corners[s * 3], t.corners[s * 3 + 1], t.corners[s * 3 + 2]), slot: start }
-    let stack: [u64; 64] = [0; 64]
-    let near: [f32; 64] = [0.0; 64]
-    let top = t.levels.len() - 2
-    stack[0] = top << 32
-    near[0] = t.boxes[t.boxes.len() - 1].distance_sq(p)
+    let here = Wide { x: std.simd.f32x8.splat(p.x), y: std.simd.f32x8.splat(p.y), z: std.simd.f32x8.splat(p.z) }
+    // What is left to look at: the distance in the upper half, then the level in 4 bits, and the block
+    // in that level. Distances are not negative, so their bits are in the order of their size. A
+    // level above the leaves is one higher than its number in `levels`, and level 0 is triangles.
+    let stack: [u64; 96] = [0; 96]
+    let limit = square(best.distance_sq.sqrt() + t.slack)
+    stack[0] = t.levels.len() << 28
     let depth: u64 = 1
     while depth > 0 {
         depth -= 1
-        if near[depth] >= best.distance_sq { continue }
-        let level = stack[depth] >> 32
-        let i = stack[depth] & 0xFFFF_FFFF
+        let far = std.f32.from_bits((stack[depth] >> 32).to_u32())
+        if far >= best.distance_sq { continue }
+        let level = (stack[depth] >> 28) & 15
+        let block = stack[depth] & 0xFFF_FFFF
         if level == 0 {
-            for j in i * FAN..std.num.min(i * FAN + FAN, t.names.len()) {
-                let d = point_triangle_sq(p, t.corners[j * 3], t.corners[j * 3 + 1], t.corners[j * 3 + 2])
-                if d < best.distance_sq { best = Hit { triangle: t.names[j], distance_sq: d, slot: j.to_u32() } }
+            let all = std.simd.f32x8.to_array(triangle_distances(t.wide.view_of()[block * CORNERS..(block + 1) * CORNERS], here))
+            for k in 0..std.num.min(t.names.len() - block * FAN, FAN) {
+                if !(all[k] <= limit) { continue }
+                let i = block * FAN + k
+                let d = point_triangle_sq(p, t.corners[i * 3], t.corners[i * 3 + 1], t.corners[i * 3 + 2])
+                if d < best.distance_sq {
+                    best = Hit { triangle: t.names[i], distance_sq: d, slot: i.to_u32() }
+                    limit = square(d.sqrt() + t.slack)
+                }
             }
             continue
         }
-        let base = t.levels[level - 1].to_u64()
-        let end = t.levels[level].to_u64() - base
+        let first = (t.levels[level - 1].to_u64() + block) * BOXES
+        let all = std.simd.f32x8.to_array(box_distances(t.boxes.view_of()[first..first + BOXES], here.x, here.y, here.z))
         let from = depth
-        for j in i * FAN..std.num.min(i * FAN + FAN, end) {
-            let d = t.boxes[base + j].distance_sq(p)
-            if d >= best.distance_sq { continue }
+        for k in 0..FAN {
+            if !(all[k] < best.distance_sq) { continue }
+            let key = (all[k].to_bits().to_u64() << 32) | ((level - 1) << 28) | (block * FAN + k)
             // The nearest child goes on top.
-            let k = depth
-            while k > from && near[k - 1] < d {
-                near[k] = near[k - 1]
-                stack[k] = stack[k - 1]
-                k -= 1
+            let i = depth
+            while i > from && stack[i - 1] < key {
+                stack[i] = stack[i - 1]
+                i -= 1
             }
-            near[k] = d
-            stack[k] = ((level - 1) << 32) | j
+            stack[i] = key
             depth += 1
         }
     }
     best
 }
+
+@inline
+priv fn square(x: f32) -> f32 { x * x }

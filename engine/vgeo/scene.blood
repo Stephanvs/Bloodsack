@@ -2,7 +2,7 @@
 /// `Geometry` keeps the GPU's copy up to date.
 namespace vgeo
 
-/// An error of this package. It has the shape of the platform's, so one `catch` handles both.
+/// An error of this package. It has the shape of `gpu.Error`, so one `catch` handles both.
 priv fn cannot(what: str, why: str) -> gpu.Error { gpu.Error { what: what.clone(), why: why.clone() } }
 
 /// A mesh that `Scene.add` took in.
@@ -33,6 +33,14 @@ pub struct MaterialSpec {
     pub normal_scale: f32 = 1.0
     pub uv_scale: math.Vec2 = math.Vec2.ONE
     pub uv_offset: math.Vec2 = math.Vec2.ZERO
+    /// The texture set that the layers count in, see `Renderer.add_textures`.
+    pub set: u32 = 0
+    /// Makes holes where the alpha of the colour texture is below this, for leaves and fences. Such a
+    /// surface shows both sides. 0.5 is a good start.
+    pub cutoff: Option<f32> = .None
+    /// Turns the normal around where the back of a cut-out surface shows, as a fence needs. Leaves
+    /// whose normals point out of the tree look softer without it.
+    pub turn_backs: bool = true
 }
 
 /// How a copy differs from its model.
@@ -60,6 +68,9 @@ priv struct Placed {
     step: f32
     /// Around the whole model.
     bounds: clusters.Sphere
+    /// How many joints bend it, and the first of their spheres in `Scene.spheres`.
+    joints: u32
+    first_sphere: u32
 }
 
 priv struct Copy_ {
@@ -70,6 +81,9 @@ priv struct Copy_ {
     generation: u32
     shown: bool
     first_root: u32
+    /// The first of its rows in `Scene.rows`, and how many joints it has.
+    first_row: u32
+    joints: u32
     /// `before` still differs from `now`, so one more upload is due.
     moving: bool
 }
@@ -81,6 +95,8 @@ pub struct Scene {
     priv nodes: Vec<u32> = []
     /// For each cluster, the page with the finer clusters it was made from, or `NONE`.
     priv finer: Vec<u32> = []
+    /// For each cluster, `clusters.Packed.still`.
+    priv still: Vec<u32> = []
     priv pages: Vec<u32> = []
     /// For each page, the pages that must be loaded before it.
     priv needs: Vec<Vec<u32>> = []
@@ -89,6 +105,17 @@ pub struct Scene {
     priv copies: Vec<Copy_> = []
     priv free: Vec<u32> = []
     priv changed: Vec<u32> = []
+    /// For each cluster, whether one of its materials has holes.
+    priv cut: Vec<bool> = []
+    /// For each cluster, `clusters.Packed.limbs`.
+    priv limbs: Vec<u32> = []
+    /// For each joint of each model, `clusters.Packed.joints`.
+    priv spheres: Vec<clusters.Sphere> = []
+    /// The joints of all copies as the GPU reads them: for each copy three rows of four floats with
+    /// the stretch of its pose, then three per joint.
+    priv rows: Vec<u32> = []
+    /// Some copy has a new pose.
+    priv posed: bool = false
     priv materials: Vec<MaterialSpec> = []
     /// Material `i` of a mesh is `materials[first_material + i]` of the scene for its model.
     priv first_material: Vec<u32> = []
@@ -111,7 +138,7 @@ priv const PAGE: u64 = 32768
 priv const MOST_LEVELS: u32 = 15
 
 /// Adds a material.
-pub fn Scene.material(mut s: Scene, spec: MaterialSpec) -> Material {
+pub fn Scene.material(mut s: Scene, spec: MaterialSpec = MaterialSpec {}) -> Material {
     s.version += 1
     s.materials.push(spec)
     Material { index: (s.materials.len() - 1).to_u32() }
@@ -138,10 +165,24 @@ pub fn Scene.add(mut s: Scene, move p: clusters.Packed, materials: [Material] = 
         s.materials.push(if i.to_u64() < materials.len() { s.materials[materials[i.to_u64()].index.to_u64()] } else { MaterialSpec {} })
     }
 
+    for i in 0..count {
+        let start_ = p.start(i)
+        let one = p.pages[start_ + 7]
+        let holes = s.materials[(first_material + (one & 2047)).to_u64()].cutoff is .Some(_)
+        if (one >> 11) & 1 == 1 {
+            for t in 0..p.sizes(i).0 { if s.materials[(first_material + (p.pages[start_ + 8 + t] >> 21)).to_u64()].cutoff is .Some(_) { holes = true } }
+        }
+        s.cut.push(holes)
+    }
+
     let first_root = count
     while first_root > 0 && p.records[(first_root - 1) * RECORD + 13] == INFINITE_BITS { first_root -= 1 }
     s.records.append_copy(p.records)
     s.finer.reserve(count)
+    s.still.append_copy(p.still)
+    if p.limbs.is_empty() { for _ in 0..count * 2 { s.limbs.push(0xFFFF_FFFF) } } else { s.limbs.append_copy(p.limbs) }
+    let first_sphere = s.spheres.len().to_u32()
+    for x in p.joints { s.spheres.push(x) }
     for i in 0..count {
         // A page counts from the start of the scene and no longer from the start of the model.
         let at = (first_record.to_u64() + i) * RECORD + 15
@@ -163,7 +204,7 @@ pub fn Scene.add(mut s: Scene, move p: clusters.Packed, materials: [Material] = 
     let root = p.node(0)
     s.models.push(Placed {
         first_record, records: count.to_u32(), first_node, first_page, pages: p.page_count().to_u32()
-        first_root: first_record + first_root.to_u32(), roots: (count - first_root).to_u32(), step: p.position_step, bounds: root.bounds
+        first_root: first_record + first_root.to_u32(), roots: (count - first_root).to_u32(), step: p.position_step, bounds: root.bounds, joints: p.joints.len().to_u32(), first_sphere
     })
     s.first_material.push(first_material)
     let clusters.Packed { pages, .. } = move p
@@ -209,31 +250,84 @@ pub fn Scene.place(mut s: Scene, m: Model, at: clusters.Placement, look: Look = 
     if look.material is .Some(x) && x.index.to_u64() >= s.materials.len() { fail cannot("place a model", "its material was made by another scene") }
     let key = if look.key != 0 { look.key } else { s.next_key }
     s.next_key += 1
-    let fresh = Copy_ { model: m.index, now: at, before: at, look: Look { key, ..look }, generation: 0, shown: true, first_root: 0, moving: false }
+    let fresh = Copy_ { model: m.index, now: at, before: at, look: Look { key, ..look }, generation: 0, shown: true, first_root: 0, first_row: 0, joints: s.models[m.index.to_u64()].joints, moving: false }
     s.roots += s.models[m.index.to_u64()].roots
     // A freed place is used again only when it has room for as many root clusters.
     for i in 0..s.free.len() {
         let index = s.free[i]
         let old = s.copies[index.to_u64()]
-        if s.models[old.model.to_u64()].roots != s.models[m.index.to_u64()].roots { continue }
+        if s.models[old.model.to_u64()].roots != s.models[m.index.to_u64()].roots || old.joints != fresh.joints { continue }
         let generation = old.generation + 1
         let first_root = old.first_root
+        let first_row = old.first_row
         s.roots -= s.models[m.index.to_u64()].roots
         s.free[i] = s.free[s.free.len() - 1]
         s.free.truncate(s.free.len() - 1)
-        s.copies[index.to_u64()] = Copy_ { generation, first_root, ..fresh }
+        s.copies[index.to_u64()] = Copy_ { generation, first_root, first_row, ..fresh }
+        s.rest(index)
         s.changed.push(index)
         return Instance { index, generation }
     }
     fresh.first_root = s.roots - s.models[m.index.to_u64()].roots
+    fresh.first_row = (s.rows.len() / 4).to_u32()
+    if fresh.joints > 0 { for _ in 0..(fresh.joints + 1) * 12 { s.rows.push(0) } }
     s.copies.push(fresh)
     let index = (s.copies.len() - 1).to_u32()
     s.changed.push(index)
+    s.rest(index)
     Instance { index, generation: 0 }
+}
+
+/// Puts a copy into the pose that its mesh was made in.
+priv fn Scene.rest(mut s: Scene, index: u32) {
+    let n = s.copies[index.to_u64()].joints
+    if n > 0 { s.write_pose(index, Vec.filled(n.to_u64(), clusters.Joint {})) }
+}
+
+/// Bends a copy: one matrix per joint of its mesh, each from the mesh at rest to the pose. The
+/// picture then holds how far each of its pixels moved. A copy keeps its pose until the next call.
+pub fn Scene.pose(mut s: Scene, i: Instance, joints: [clusters.Joint]) fails { gpu.Error } {
+    s.find("pose a copy", i)?
+    let n = s.copies[i.index.to_u64()].joints.to_u64()
+    if n == 0 { fail cannot("pose a copy", "its mesh has no joints. Bind its vertices with clusters.Mesh.bind before clusters.prepare") }
+    if joints.len() != n { fail cannot("pose a copy", "it got ${joints.len()} joints, and its mesh has $n") }
+    for j in joints { if !j.x.is_finite() || !j.y.is_finite() || !j.z.is_finite() { fail cannot("pose a copy", "one of its joints is not a number") } }
+    s.write_pose(i.index, joints)
+}
+
+priv fn Scene.write_pose(mut s: Scene, index: u32, joints: [clusters.Joint]) {
+    let at = s.copies[index.to_u64()].first_row.to_u64() * 4
+    s.rows[at] = clusters.stretch_of(joints).to_bits()
+    let k = at + 12
+    for j in joints {
+        for r in [j.x, j.y, j.z] {
+            s.rows[k] = r.x.to_bits()
+            s.rows[k + 1] = r.y.to_bits()
+            s.rows[k + 2] = r.z.to_bits()
+            s.rows[k + 3] = r.w.to_bits()
+            k += 4
+        }
+    }
+    s.posed = true
+}
+
+/// The pose of a copy, as `pose` got it.
+priv fn Scene.joints_of(s: Scene, c: Copy_) -> Vec<clusters.Joint> {
+    let out: Vec<clusters.Joint> = []
+    let at = c.first_row.to_u64() * 4 + 12
+    for i in 0..c.joints.to_u64() {
+        out.push(clusters.Joint { x: s.row_at(at + i * 12), y: s.row_at(at + i * 12 + 4), z: s.row_at(at + i * 12 + 8) })
+    }
+    out
+}
+
+priv fn Scene.row_at(s: Scene, k: u64) -> math.Vec4 {
+    math.Vec4.new(std.f32.from_bits(s.rows[k]), std.f32.from_bits(s.rows[k + 1]), std.f32.from_bits(s.rows[k + 2]), std.f32.from_bits(s.rows[k + 3]))
 }
 
 priv fn check_placement(what: str, at: clusters.Placement) fails { gpu.Error } {
     if !at.pos.is_finite() { fail cannot(what, "its position is not a number") }
+    if !(at.stretch.x > 0.0) || !(at.stretch.y > 0.0) || !(at.stretch.z > 0.0) || !at.stretch.is_finite() { fail cannot(what, "its stretch is ${at.stretch.x}, ${at.stretch.y}, ${at.stretch.z}. Each part must be above 0. Turn a copy around instead of mirroring it") }
     if !(at.scale > 0.0) || !std.f32.is_finite(at.scale) { fail cannot(what, "its scale is ${at.scale}. It must be above 0") }
 }
 
@@ -287,7 +381,7 @@ pub fn Scene.census(s: Scene) -> Census {
         let sum: u64 = 0
         for c in m.first_record..m.first_record + m.records {
             // Level 0 is the source.
-            if s.records[c.to_u64() * RECORD + 14] >> 24 == 0 { sum += s.sizes(c).0 }
+            if (s.records[c.to_u64() * RECORD + 14] >> 24) & 31 == 0 { sum += s.sizes(c).0 }
         }
         of_model.push(sum)
     }
@@ -317,7 +411,12 @@ pub fn Scene.sizes(s: Scene, cluster: u32) -> (u64, u64) {
 
 /// One cluster of one copy, as a pass lists it.
 @derive(Copy, Eq, Show)
-pub struct Chosen { pub copy: u32, pub cluster: u32 }
+pub struct Chosen {
+    pub copy: u32
+    pub cluster: u32
+    /// How far it has blended into the coarser level, from 0 to 255.
+    pub blend: u32 = 0
+}
 
 /// The clusters a view needs of the whole scene, chosen on the CPU: the reference for the GPU. It
 /// asks every cluster in turn. `loaded` says which pages are in memory.
@@ -328,12 +427,24 @@ pub fn Scene.choose(s: Scene, v: clusters.View, loaded: Vec<bool>) -> Vec<Chosen
         if !c.shown { continue }
         let m = s.models[c.model.to_u64()]
         let inside = v.from_inside(c.now)
-        if !inside.frames(m.bounds) { continue }
+        let own: Option<bool> = if c.look.material is .Some(x) { .Some(s.materials[x.index.to_u64()].cutoff is .Some(_)) } else { .None }
+        let joints = s.joints_of(c)
+        let stretch = if c.joints > 0 { std.f32.from_bits(s.rows[c.first_row.to_u64() * 4]) } else { 1.0 }
+        let pose = Bent { joints, stretch, ball: if c.joints > 0 { clusters.posed_ball(joints, s.spheres.view_of()[m.first_sphere.to_u64()..(m.first_sphere + m.joints).to_u64()], stretch) } else { m.bounds } }
+        if !inside.frames(pose.ball) { continue }
         for k in m.first_record..m.first_record + m.records {
-            if s.in_cut(inside, k, loaded) && s.is_visible(inside, k) { out.push(Chosen { copy: i.to_u32(), cluster: k }) }
+            if s.in_cut(inside, k, loaded, pose) && s.is_visible(inside, k, own ?? s.cut[k.to_u64()], pose) { out.push(Chosen { copy: i.to_u32(), cluster: k, blend: s.blend_of(inside, k, pose) }) }
         }
     }
     out
+}
+
+/// A copy in its pose. A mesh that bends has one distance for all its clusters.
+priv struct Bent { joints: Vec<clusters.Joint>, stretch: f32, ball: clusters.Sphere }
+
+/// The sphere and the error that a group is judged by: its own, or those of the whole bent mesh.
+priv fn Bent.group(b: Bent, s: clusters.Sphere, error: f32) -> (clusters.Sphere, f32) {
+    if b.joints.is_empty() { (s, error) } else { (b.ball, error * b.stretch) }
 }
 
 priv fn Scene.ball(s: Scene, cluster: u32, word: u64) -> clusters.Sphere {
@@ -345,17 +456,42 @@ priv fn Scene.ball(s: Scene, cluster: u32, word: u64) -> clusters.Sphere {
 }
 
 /// `clusters.Packed.in_cut`, for a cluster of the scene.
-priv fn Scene.in_cut(s: Scene, v: clusters.View, cluster: u32, loaded: Vec<bool>) -> bool {
+priv fn Scene.in_cut(s: Scene, v: clusters.View, cluster: u32, loaded: Vec<bool>, pose: Bent) -> bool {
     let at = cluster.to_u64() * RECORD
     if !loaded[(s.records[at + 15] >> 13).to_u64()] { return false }
     let finer = s.finer[cluster.to_u64()]
-    let fine_enough = finer == clusters.NONE || !loaded[finer.to_u64()] || v.fits(s.ball(cluster, 4), std.f32.from_bits(s.records[at + 12]))
-    fine_enough && !(s.records[at + 13] != INFINITE_BITS && v.fits(s.ball(cluster, 8), std.f32.from_bits(s.records[at + 13])))
+    let made = pose.group(s.ball(cluster, 4), std.f32.from_bits(s.records[at + 12]))
+    let above = pose.group(s.ball(cluster, 8), std.f32.from_bits(s.records[at + 13]))
+    let fine_enough = finer == clusters.NONE || !loaded[finer.to_u64()] || v.fits(made.0, made.1)
+    fine_enough && !(s.records[at + 13] != INFINITE_BITS && v.fits(above.0, above.1))
 }
 
-priv fn Scene.is_visible(s: Scene, v: clusters.View, cluster: u32) -> bool {
+/// `clusters.Packed.blend`, for a cluster of the scene.
+priv fn Scene.blend_of(s: Scene, v: clusters.View, cluster: u32, pose: Bent) -> u32 {
+    let at = cluster.to_u64() * RECORD
+    if s.records[at + 13] == INFINITE_BITS { return 0 }
+    let start_ = std.f32.min(clusters.BLEND_STARTS[(s.records[at + 14] >> 29).to_u64()], v.blend)
+    if !s.is_blending(v, cluster, pose) { return 0 }
+    let above = pose.group(s.ball(cluster, 8), std.f32.from_bits(s.records[at + 13]))
+    let over = v.pixels_of(above.0, above.1) / v.threshold
+    (std.num.clamp((start_ - over) / (start_ - 1.0), 0.0, 1.0) * 255.0 + 0.5).to_u32()
+}
+
+/// A surface with holes shows both sides, so its cone does not count.
+priv fn Scene.is_visible(s: Scene, v: clusters.View, cluster: u32, holes: bool, pose: Bent) -> bool {
     let bounds = s.ball(cluster, 0)
-    v.frames(bounds) && !v.behind(bounds, clusters.unpack_cone(s.records[cluster.to_u64() * RECORD + 14]))
+    if pose.joints.len() > 0 {
+        let k = cluster.to_u64() * 2
+        return v.frames(clusters.limb_ball(pose.joints, [s.limbs[k], s.limbs[k + 1]], bounds, pose.ball, pose.stretch))
+    }
+    let cone = if s.is_blending(v, cluster, pose) { s.records[cluster.to_u64() * RECORD + 14] } else { s.still[cluster.to_u64()] }
+    v.frames(bounds) && (holes || !v.behind(bounds, clusters.unpack_cone(cone)))
+}
+
+priv fn Scene.is_blending(s: Scene, v: clusters.View, cluster: u32, pose: Bent) -> bool {
+    let at = cluster.to_u64() * RECORD
+    let above = pose.group(s.ball(cluster, 8), std.f32.from_bits(s.records[at + 13]))
+    s.records[at + 13] != INFINITE_BITS && v.is_blending(above.0, above.1, s.records[at + 14] >> 29)
 }
 
 /// The number of a model's first cluster in `Chosen.cluster`.

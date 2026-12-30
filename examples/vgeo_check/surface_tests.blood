@@ -105,8 +105,9 @@ priv fn compare_surfaces(b: platform.Backend) needs { platform.Native, std.tasks
     let g = open_gpu(p, how(b))?
     defer g.close()
     let r = vgeo.Renderer.open(mut g, width: W, height: H)?
+    defer r.close(g)
     let plain = Plain.open(mut g, W, H)?
-    r.textures = vgeo.Textures { colors: checks(mut g)?, ..r.textures }
+    r.sets[0] = vgeo.Textures { colors: checks(mut g)?, ..r.sets[0] }
     let red = r.scene.material(color: math.Vec3.new(0.9, 0.3, 0.2), color_layer: .Some(0), metallic: 0.25, roughness: 0.4)
     let blue = r.scene.material(color: math.Vec3.new(0.2, 0.4, 0.9), color_layer: .Some(1), uv_scale: math.Vec2.new(3.0, 2.0), emissive: math.Vec3.new(0.5, 0.25, 0.0))
     let packed = [cook(clusters_check.crate_box(16))?, cook(clusters_check.knot(160, 14))?]
@@ -133,7 +134,7 @@ priv fn compare_surfaces(b: platform.Backend) needs { platform.Native, std.tasks
     let chosen = r.lists.chosen(g)?
     for i in 0..2u64 {
         let first = r.scene.first_cluster(models[i])
-        let mine = [x.cluster - first for x in chosen if x.copy.to_u64() == i]
+        let mine = [(x.cluster - first, x.blend) for x in chosen if x.copy.to_u64() == i]
         assert mine.len() > 20
         list.push(PlainCopy {
             mesh: plain.add_clusters(mut g, packed[i], mine)?, now: now[i], before: before[i]
@@ -141,7 +142,7 @@ priv fn compare_surfaces(b: platform.Backend) needs { platform.Native, std.tasks
         })
     }
     let c = g.commands()?
-    plain.draw(mut c, list, camera, old, r.geometry.materials, r.textures)
+    plain.draw(mut c, list, camera, old, r.geometry.materials, r.sets)
     c.submit()?
     let o = differ(g, r, plain)?
     assert o.covered > 20000
@@ -150,7 +151,6 @@ priv fn compare_surfaces(b: platform.Backend) needs { platform.Native, std.tasks
     // The card moves vertices to a 256th of a pixel, which shows in triangles about as small as one.
     assert o.normal < 0.01 && o.bent * 1000 <= o.covered && o.normal_mean < 0.0002
     assert o.rough < 0.002 && o.glow < 0.002 && o.motion < 0.05
-    r.close(g)
     let wrong = p.complaints()
     if wrong.len() > 0 { dbg(wrong[0].clone()) }
     assert wrong.is_empty()
@@ -173,11 +173,11 @@ priv fn yard_picture(b: platform.Backend, models: Vec<clusters.Packed>) -> [Plan
     let g = open_gpu(p, how(b))?
     defer g.close()
     let r = vgeo.Renderer.open(mut g, width: W, height: H)?
+    defer r.close(g)
     let _ = yard(mut r.scene, models, 60)?
     r.load_everything(mut g)?
     for i in 0..2 { frame(mut r, mut g, vgeo.Camera.looking(math.Vec3.new(i.to_f32() * 0.2, 5.0, 11.0), math.Vec3.new(0.0, 0.0, -8.0), width: W.to_f32(), height: H.to_f32()))? }
     let out = [read_plane(g, r.depth)?, read_plane(g, r.surface.g0)?, read_plane(g, r.surface.g1)?, read_plane(g, r.surface.motion)?]
-    r.close(g)
     out
 }
 
@@ -203,4 +203,191 @@ priv fn compare_backends() needs { platform.Native, std.tasks.Tasks } fails { gp
 @timeout(ms: 120000)
 test "Direct3D 12 and Vulkan give the same surface" {
     provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_backends()) }
+}
+
+/// What one texel of a test texture holds.
+@derive(Copy)
+priv enum Paint { Checks, Bumps, Mix, Glow, Leaves }
+
+/// An array of two layers with every mip. Each mip is a plain mean, or for leaves one that keeps the
+/// share of the surface that is covered.
+priv fn painted(mut g: gpu.Gpu, side: u32, what: Paint) -> gpu.Texture needs { platform.Native } fails { gpu.Error } {
+    let mips: u32 = 1
+    while side >> mips > 0 { mips += 1 }
+    let t = g.texture(gpu.TextureSpec { width: side, height: side, format: .Rgba8, shape: .Array, layers: 2, mips })?
+    let staging = g.staging(8 << 20)?
+    let c = g.commands()?
+    for layer in 0..2u32 {
+        let pixels: Vec<u8> = []
+        for y in 0..side {
+            for x in 0..side {
+                let u = (x.to_f32() + 0.5) / side.to_f32() * std.f32.TAU
+                let v = (y.to_f32() + 0.5) / side.to_f32() * std.f32.TAU
+                let k = (layer + 1).to_f32()
+                let one: [f32; 4] = match what {
+                    .Checks => [if (u * 2.0 * k).sin() * (v * 2.0).sin() > 0.0 { 0.9 } else { 0.35 }, 0.3 + 0.3 * k, 0.8 - 0.3 * k, 1.0]
+                    .Bumps => {
+                        let n = math.Vec3.new((u * 3.0 * k).cos() * 0.6, (v * 3.0).cos() * 0.6, 1.0).normalize_or_zero()
+                        [n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5, 1.0]
+                    }
+                    .Mix => [0.75 + 0.25 * (u * k).sin(), 0.5 + 0.4 * (v * 2.0).cos(), 0.5 + 0.5 * (u * 2.0).cos(), 1.0]
+                    .Glow => [0.5 + 0.5 * (u * k).cos(), 0.25, 0.5 + 0.5 * v.sin(), 1.0]
+                    .Leaves => [0.3, 0.7, 0.2, if u.sin() * v.sin() > 0.1 { 1.0 } else { 0.0 }]
+                }
+                for q in one { pixels.push((std.num.clamp(q, 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+            }
+        }
+        let chain = if what is .Leaves { vgeo.mips_with_holes(pixels, side, 0.5) } else { vgeo.mips(pixels, side) }
+        for mip in 0..chain.len() { staging.image(g, t, chain[mip], mip: mip.to_u32(), layer: layer) }
+    }
+    staging.flush(g, mut c)
+    let sent = try c.submit()
+    g.release_staging(move staging)
+    if sent is .Err(e) { fail e.clone() }
+    t
+}
+
+/// A crate whose sides use two texture sets of different size, with every kind of texture. One side has
+/// holes, so some clusters have triangles with and without. A sheet
+/// that shows the back of a cut-out sheet beside it, and all of that against ordinary drawing.
+priv fn compare_materials(b: platform.Backend) needs { platform.Native, std.tasks.Tasks } fails { gpu.Error } {
+    let p = start_sdl(video: true)?
+    defer platform.stop(move p)
+    let g = open_gpu(p, how(b))?
+    defer g.close()
+    let r = vgeo.Renderer.open(mut g, width: W, height: H)?
+    defer r.close(g)
+    let plain = Plain.open(mut g, W, H)?
+    let sampler = g.sampler(repeat: true)?
+    let large = r.add_textures(vgeo.Textures {
+        colors: painted(mut g, 256, .Checks)?, normals: painted(mut g, 256, .Bumps)?, mixes: painted(mut g, 256, .Mix)?, glows: painted(mut g, 256, .Glow)?, sampler
+    })?
+    let small = r.add_textures(vgeo.Textures {
+        colors: painted(mut g, 64, .Leaves)?, normals: painted(mut g, 64, .Bumps)?, mixes: painted(mut g, 64, .Mix)?, glows: painted(mut g, 64, .Glow)?, sampler
+    })?
+    let carved = r.scene.material(set: large, color_layer: .Some(0), normal_layer: .Some(1), packed_layer: .Some(0), emissive_layer: .Some(1), emissive: math.Vec3.new(0.5, 1.0, 0.8), metallic: 1.0, roughness: 1.0, normal_scale: 0.8)
+    let dull = r.scene.material(set: small, normal_layer: .Some(0), packed_layer: .Some(1), metallic: 0.5, roughness: 0.9, uv_scale: math.Vec2.new(2.0, 3.0))
+    let leaves = r.scene.material(set: small, color_layer: .Some(0), normal_layer: .Some(0), cutoff: .Some(0.5), uv_scale: math.Vec2.splat(5.0))
+    let white = r.scene.material()
+    let packed = [cook(clusters_check.crate_box(16))?, cook(clusters_check.sheet(30))?, cook(clusters_check.sphere(12))?]
+    let models = [
+        r.scene.add(packed[0].clone(), [carved, leaves, dull, carved, carved, dull, leaves, carved, dull, dull, white, leaves])?
+        r.scene.add(packed[1].clone(), [leaves])?, r.scene.add(packed[2].clone(), [white])?
+    ]
+    let at = [
+        clusters.Placement { pos: math.Vec3.new(-1.3, 0.0, 0.0), rotation: math.Quat.from_axis_angle(math.Vec3.new(0.6, 0.0, 0.8), 0.7) }
+        // The sheet stands, and the camera sees its back.
+        clusters.Placement { pos: math.Vec3.new(1.5, 0.1, 0.3), rotation: math.Quat.from_axis_angle(math.Vec3.X, -1.3), scale: 0.7 }
+        clusters.Placement { pos: math.Vec3.new(1.6, 0.0, -1.5) }
+    ]
+    for i in 0..3 { let _ = r.scene.place(models[i], at[i])? }
+    r.load_everything(mut g)?
+    let camera = vgeo.Camera.looking(math.Vec3.new(0.0, 1.3, 4.6), math.Vec3.new(0.1, 0.0, 0.0), width: W.to_f32(), height: H.to_f32())
+    for _ in 0..2 { frame(mut r, mut g, camera)? }
+    let list: Vec<PlainCopy> = []
+    let chosen = r.lists.chosen(g)?
+    for i in 0..3u64 {
+        let first = r.scene.first_cluster(models[i])
+        let mine = [(x.cluster - first, x.blend) for x in chosen if x.copy.to_u64() == i]
+        list.push(PlainCopy { mesh: plain.add_clusters(mut g, packed[i], mine)?, now: at[i], before: at[i], first_material: r.scene.first_material_of(models[i]) })
+    }
+    let with_holes: Vec<u32> = [1, 6, 11]
+    let mixed: u64 = 0
+    for x in chosen {
+        if x.copy != 0 { continue }
+        let one = (x.cluster - r.scene.first_cluster(models[0])).to_u64()
+        let kinds = [with_holes.contains(packed[0].pull(one, t * 3).material) for t in 0..packed[0].sizes(one).0]
+        if kinds.contains(true) && kinds.contains(false) { mixed += 1 }
+    }
+    assert mixed > 0
+    let c = g.commands()?
+    plain.draw(mut c, list, camera, camera, r.geometry.materials, r.sets, true)
+    c.submit()?
+    let o = differ(g, r, plain)?
+    if o.edges > 0 || o.normal_mean > 0.002 { dbg(o) }
+    assert o.covered > 20000
+    assert o.edges * 1000 <= o.covered && o.colored * 200 <= o.covered
+    // A normal map bends with the mip that is read, and the card chooses one for four pixels at once.
+    assert o.normal_mean < 0.004
+    assert o.rough < 0.05 && o.glow < 0.1
+    assert r.lists.report(g)?.cutouts > 0
+    let wrong = p.complaints()
+    if wrong.len() > 0 { dbg(wrong[0].clone()) }
+    assert wrong.is_empty()
+}
+
+@timeout(ms: 120000)
+test "on Direct3D 12 normal, roughness, emissive and cut-out textures of two sets match ordinary drawing" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_materials(.Direct3d12)) }
+}
+
+@timeout(ms: 120000)
+test "on Vulkan normal, roughness, emissive and cut-out textures of two sets match ordinary drawing" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_materials(.Vulkan)) }
+}
+
+/// An arm that moves its joints, and a stretched crate, against ordinary drawing. The arm is bent on
+/// the CPU for that, in the pose of this frame and in that of the last one.
+priv fn compare_bent(b: platform.Backend) needs { platform.Native, std.tasks.Tasks } fails { gpu.Error } {
+    let p = start_sdl(video: true)?
+    defer platform.stop(move p)
+    let g = open_gpu(p, how(b))?
+    defer g.close()
+    let r = vgeo.Renderer.open(mut g, width: W, height: H)?
+    defer r.close(g)
+    let plain = Plain.open(mut g, W, H)?
+    r.sets[0] = vgeo.Textures { colors: checks(mut g)?, ..r.sets[0] }
+    let red = r.scene.material(color: math.Vec3.new(0.9, 0.4, 0.3), color_layer: .Some(0), roughness: 0.4)
+    let packed = [cook(clusters_check.arm(140, 28, 8))?, cook(clusters_check.crate_box(14))?]
+    let models = [r.scene.add(packed[0].clone(), [red])?, r.scene.add(packed[1].clone())?]
+    let at = [
+        clusters.Placement { pos: math.Vec3.new(-1.2, -1.6, 0.0), scale: 0.9 }
+        clusters.Placement { pos: math.Vec3.new(1.6, 0.0, 0.0), rotation: math.Quat.from_axis_angle(math.Vec3.new(0.6, 0.0, 0.8), 0.7), scale: 0.6, stretch: math.Vec3.new(0.5, 2.0, 1.1) }
+    ]
+    let copies = [r.scene.place(models[0], at[0])?, r.scene.place(models[1], at[1])?]
+    r.load_everything(mut g)?
+    let camera = vgeo.Camera.looking(math.Vec3.new(0.2, 1.0, 4.8), math.Vec3.new(0.1, 0.0, 0.0), width: W.to_f32(), height: H.to_f32())
+    let before = clusters_check.arm_pose(8, 0.8, 0.16)
+    let now = clusters_check.arm_pose(8, 0.9, 0.2)
+    r.scene.pose(copies[0], before)?
+    frame(mut r, mut g, camera)?
+    r.scene.pose(copies[0], now)?
+    frame(mut r, mut g, camera)?
+    let chosen = r.lists.chosen(g)?
+    let arm = [(x.cluster - r.scene.first_cluster(models[0]), x.blend) for x in chosen if x.copy == 0]
+    let crate_ = [(x.cluster - r.scene.first_cluster(models[1]), x.blend) for x in chosen if x.copy == 1]
+    let list = [
+        PlainCopy { mesh: plain.add_posed(mut g, packed[0], arm, now, before)?, now: at[0], before: at[0], first_material: r.scene.first_material_of(models[0]) }
+        PlainCopy { mesh: plain.add_clusters(mut g, packed[1], crate_)?, now: at[1], before: at[1], first_material: r.scene.first_material_of(models[1]) }
+    ].to_vec()
+    let c = g.commands()?
+    plain.draw(mut c, list, camera, camera, r.geometry.materials, r.sets)
+    c.submit()?
+    let o = differ(g, r, plain)?
+    if o.edges > 0 || o.motion > 0.05 { dbg(o) }
+    assert o.covered > 10000
+    // Joints put a vertex a few millionths of a unit elsewhere than the CPU does.
+    assert o.edges * 1000 <= o.covered && o.colored * 200 <= o.covered
+    assert o.normal < 0.02 && o.normal_mean < 0.0003 && o.motion < 0.06
+    // The tip moved by many pixels, so the motion was worth looking at.
+    let motion = read_plane(g, r.surface.motion)?
+    let fastest: f32 = 0.0
+    for x in motion.values { fastest = std.f32.max(fastest, x.abs() * W.to_f32()) }
+    assert fastest > 5.0
+    // One frame later the arm stands still, and so does the picture.
+    frame(mut r, mut g, camera)?
+    for x in read_plane(g, r.surface.motion)?.values { assert x.abs() * W.to_f32() < 0.05 }
+    let wrong = p.complaints()
+    if wrong.len() > 0 { dbg(wrong[0].clone()) }
+    assert wrong.is_empty()
+}
+
+@timeout(ms: 120000)
+test "on Direct3D 12 a bent arm and a stretched crate match ordinary drawing" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_bent(.Direct3d12)) }
+}
+
+@timeout(ms: 120000)
+test "on Vulkan a bent arm and a stretched crate match ordinary drawing" {
+    provide { platform.Native, std.tasks.PoolTasks } { assert passed(try compare_bent(.Vulkan)) }
 }

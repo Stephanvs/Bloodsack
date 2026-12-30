@@ -16,7 +16,10 @@ groupshared float3 held[128];
 float3 steps_of(uint at, uint head, uint vertex)
 {
     uint3 bits = uint3(head >> 16, head >> 21, head >> 26) & 31;
-    uint stream = at + 8 + ((head >> 8) & 255) + (head & 255) * 2;
+    // It leaves the blending out, and steps over its words.
+    uint own = head & 255;
+    uint more = (head >> 31) != 0 ? pages[at + 7] >> 24 : 0;
+    uint stream = at + 8 + ((head >> 8) & 255) + ((head >> 31) != 0 ? (own + 3) / 4 : 0) + (own + more) * 2;
     uint bit = vertex * (bits.x + bits.y + bits.z);
     int3 place;
     for (uint k = 0; k < 3; k++) {
@@ -38,7 +41,7 @@ void small_cs(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint head = pages[entry.z + 3];
     if (lane < (head & 255)) {
         float4 p = float4(steps_of(entry.z, head, lane), 1);
-        uint at = entry.x * 17 + 8;
+        uint at = (entry.x & 0xFFFFFF) * 20 + 8;
         float w = dot(inside[at + 3], p);
         // Behind the eye a vertex gets no place, and its triangles are left out.
         held[lane] = w <= 0 ? float3(0, 0, -1) : float3(

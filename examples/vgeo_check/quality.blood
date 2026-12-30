@@ -51,29 +51,72 @@ priv fn bare(mut s: Stage, mut g: gpu.Gpu, camera: vgeo.Camera) needs { platform
     if f is .Err(e) { fail e.clone() }
 }
 
+/// The same camera with a little more room at the sides. Clusters that the last camera did not see
+/// because they were outside its picture are no change of detail.
+priv fn wider(c: vgeo.Camera) -> vgeo.Camera {
+    vgeo.Camera { view: clusters.View { slope_x: c.view.slope_x * 1.1, slope_y: c.view.slope_y * 1.1, ..c.view }, ..c }
+}
+
+/// How many pixels of a box changed by more than 24 of 255. With one sample per pixel, an outline
+/// that moves by a hundredth of a pixel can turn a whole pixel over.
+priv fn changed_pixels(a: Vec<u8>, b: Vec<u8>, w: u64, left: u64, top: u64) -> u64 {
+    let n: u64 = 0
+    for y in top..top + BOX {
+        for x in left..left + BOX {
+            let at = (y * w + x) * 4
+            let off: u8 = 0
+            for k in 0..3u64 { off = std.num.max(off, std.num.max(a[at + k], b[at + k]) - std.num.min(a[at + k], b[at + k])) }
+            if off > 24 { n += 1 }
+        }
+    }
+    n
+}
+
+/// Whether the depth jumps inside a box or right beside it.
+priv fn is_outline(d: Plane, left: u64, top: u64) -> bool {
+    let low: f32 = std.f32.INFINITY
+    let high: f32 = 0.0
+    for y in (if top == 0 { 0 } else { top - 1 })..std.num.min(top + BOX + 1, d.height) {
+        for x in (if left == 0 { 0 } else { left - 1 })..std.num.min(left + BOX + 1, d.width) {
+            low = std.f32.min(low, d.values[y * d.width + x])
+            high = std.f32.max(high, d.values[y * d.width + x])
+        }
+    }
+    high > low * 1.03
+}
+
 priv fn judge(args: Vec<str>) -> str needs { platform.Native, std.tasks.Tasks, std.sys.Fs, std.sys.Env } fails { gpu.Error } {
     let p = start_sdl(video: true)?
     defer platform.stop(move p)
     let g = open_gpu(p, backend: backend_of(word(args, 1)))?
     defer g.close()
-    let s = Stage.open(mut g, threshold: number(word(args, 2), 1.0))?
+    // A short list would make the clusters coarser, and that would count as popping.
+    let s = Stage.open(mut g, Setting { capacity: ROOM, ..asked(args, 2) })?
+    defer s.close(g)
     s.r.load_everything(mut g)?
     let plain = Plain.open(mut g, s.width, s.height)?
     let other = Light.open(mut g, s.width, s.height)?
-    let which: Vec<u64> = [i for i in 0..CANYON_MESHES]
-    let meshes = std.tasks.par_map_dynamic(which, 1) { i => clusters.prepare(canyon_mesh(i, 1.0)) }
+    let which: Vec<u64> = [i for i in 0..s.place.mesh_count()]
+    let place = s.place
+    let meshes = std.tasks.par_map_dynamic(which, 1) { i => clusters.prepare(place.mesh(i, 1.0)) }
     for m in meshes { let _ = plain.add(mut g, m)? }
+    if s.place == .Crowd { fail gpu.Error { what: "judge the crowd", why: "the plain picture has no joints. The tests compare bent meshes" } }
     let materials = s.r.scene.materials_by_model()
     let copies = [PlainCopy { mesh: x.mesh, now: x.at, before: x.at, tint: x.tint, first_material: materials[x.mesh] } for x in s.stones]
+    // With `list` as the last word, every box that jumps is named.
+    let list = word(args, 7) == "list"
     let w = s.width.to_u64()
     let h = s.height.to_u64()
-    let out = "quality on ${g.caps().driver}, ${s.width} by ${s.height}, against ${s.r.scene.census().source_triangles} triangles drawn plainly, errors up to ${two(s.threshold.to_f64())} pixels\n"
+    let out = "quality on ${g.caps().driver}, ${s.width} by ${s.height}, against ${s.r.scene.census().source_triangles} triangles drawn plainly, errors up to ${two(s.threshold.to_f64())} pixels, blending from ${two(s.blend.to_f64())}\n"
     let wrong: u64 = 0
     let pixels: u64 = 0
     let off_sum: f64 = 0.0
+    let lighter: f64 = 0.0
     let pop_sum: f64 = 0.0
     let pop_boxes: u64 = 0
     let pop_worst: f32 = 0.0
+    let pop_outline: u64 = 0
+    let pop_single: u64 = 0
     let box_count: u64 = 0
     let triangles: u64 = 0
     for t in [0.03f32, 0.2, 0.33, 0.52, 0.71] {
@@ -83,16 +126,20 @@ priv fn judge(args: Vec<str>) -> str needs { platform.Native, std.tasks.Tasks, s
         let sun = sun_for(camera)
         for _ in 0..2 { bare(mut s, mut g, camera)? }
         let c = g.commands()?
-        plain.draw(mut c, copies, camera, camera, s.r.geometry.materials, s.r.textures)
+        plain.draw(mut c, copies, camera, camera, s.r.geometry.materials, s.r.sets, s.place == .Forest)
         other.draw(mut c, Lit { g0: plain.g0, g1: plain.g1, g2: plain.g2, depth: plain.depth, shadows: 0.0, ..s.lit() }, camera, sun)
         c.submit_and_wait(g)?
         let a = boxes(g.read_texture(s.light.picture)?, w, h)
         let b = boxes(g.read_texture(other.picture)?, w, h)
         bad = wrong_pixels(read_plane(g, s.r.depth)?, read_plane(g, plain.depth)?)
         triangles += drawn_triangles(s.r, g)?
+        let seen = s.r.lists.report(g)?
         pixels += w * h
         wrong += bad
-        for i in 0..a.len() { here += (a[i] - b[i]).abs().to_f64() }
+        for i in 0..a.len() {
+            here += (a[i] - b[i]).abs().to_f64()
+            lighter += (a[i] - b[i]).to_f64() / a.len().to_f64()
+        }
         here = here / a.len().to_f64()
         off_sum += here
 
@@ -102,28 +149,50 @@ priv fn judge(args: Vec<str>) -> str needs { platform.Native, std.tasks.Tasks, s
         for step in 1..7 {
             let last = s.camera(t + (step - 1).to_f32() * 0.000085)
             let next = s.camera(t + step.to_f32() * 0.000085)
+            s.r.choose_for = .Some(wider(next))
             bare(mut s, mut g, next)?
-            let fresh = boxes(g.read_texture(s.light.picture)?, w, h)
-            s.r.choose_for = .Some(last)
+            let fresh_raw = g.read_texture(s.light.picture)?
+            let fresh = boxes(fresh_raw, w, h)
+            s.r.choose_for = .Some(wider(last))
             bare(mut s, mut g, next)?
             s.r.choose_for = .None
-            let stale = boxes(g.read_texture(s.light.picture)?, w, h)
+            let stale_raw = g.read_texture(s.light.picture)?
+            let stale = boxes(stale_raw, w, h)
+            let all = s.r.lists.report(g)?
+            if all.pressure > 1.0 || all.coarse { fail gpu.Error { what: "measure the popping", why: "a list was too short: ${all.wanted}" } }
+            let depth = read_plane(g, s.r.depth)?
+            let listed: Vec<u8> = if list { g.read_texture(s.r.ids)? } else { [] }
+            let drawn: Vec<vgeo.Chosen> = if list { s.r.lists.chosen(g)? } else { [] }
             for i in 0..fresh.len() / 3 {
                 let worst: f32 = 0.0
                 for k in 0..3u64 { worst = std.f32.max(worst, (fresh[i * 3 + k] - stale[i * 3 + k]).abs()) }
                 pop_sum += worst.to_f64()
-                if worst > 8.0 { pop_boxes += 1 }
+                if worst > 8.0 {
+                    pop_boxes += 1
+                    if list {
+                        let x = (i % (w / BOX)) * BOX + 1
+                        let y = (i / (w / BOX)) * BOX + 1
+                        let at = (y * w + x) * 4
+                        let id = listed[at].to_u32() | (listed[at + 1].to_u32() << 8) | (listed[at + 2].to_u32() << 16) | (listed[at + 3].to_u32() << 24)
+                        let what = if id == 0 { "sky" } else {
+                            let c = drawn[(id >> 7).to_u64() - 1]
+                            "copy ${c.copy} mesh ${s.stones[c.copy.to_u64()].mesh} cluster ${c.cluster} blend ${c.blend}"
+                        }
+                        out.push("    at ${two(t.to_f64())} step $step, pixel $x $y, distance ${two((0.08 / depth.values[y * w + x]).to_f64())}, jump ${two(worst.to_f64())}: $what\n")
+                    }
+                    if changed_pixels(fresh_raw, stale_raw, w, (i % (w / BOX)) * BOX, (i / (w / BOX)) * BOX) <= 1 { pop_single += 1 }
+                    if is_outline(depth, (i % (w / BOX)) * BOX, (i / (w / BOX)) * BOX) { pop_outline += 1 }
+                }
                 pop_worst = std.f32.max(pop_worst, worst)
                 box_count += 1
             }
         }
         s.r.draw_hidden = false
-        out.push("  at ${two(t.to_f64())}: ${two(bad.to_f64() * 1000000.0 / (w * h).to_f64())} wrong pixels in a million, colour off by ${two(here)} of 255\n")
+        out.push("  at ${two(t.to_f64())}: ${two(bad.to_f64() * 1000000.0 / (w * h).to_f64())} wrong pixels in a million, colour off by ${two(here)} of 255, ${seen.clusters} clusters of which ${seen.cutouts} have holes, pressure ${two(seen.pressure.to_f64())}\n")
     }
     out.push("  wrong pixels: ${two(wrong.to_f64() * 1000000.0 / pixels.to_f64())} in a million\n")
-    out.push("  colour: off by ${two(off_sum / 5.0)} of 255 in the mean box of 4 by 4 pixels\n")
-    out.push("  popping: ${two(pop_sum / box_count.to_f64())} of 255 per box and frame of a slow walk. ${two(pop_boxes.to_f64() * 1000000.0 / box_count.to_f64())} boxes in a million jump by more than 8, and the worst by ${two(pop_worst.to_f64())}\n")
+    out.push("  colour: off by ${two(off_sum / 5.0)} of 255 in the mean box of 4 by 4 pixels, and the whole picture is ${if lighter < 0.0 { "darker" } else { "lighter" }} by ${two(lighter.abs() / 5.0)}\n")
+    out.push("  popping: ${two(pop_sum / box_count.to_f64())} of 255 per box and frame of a slow walk. ${two(pop_boxes.to_f64() * 1000000.0 / box_count.to_f64())} boxes in a million jump by more than 8, and the worst by ${two(pop_worst.to_f64())}. $pop_outline of these $pop_boxes lie on an outline, and in $pop_single only one pixel changed\n")
     out.push("  triangles: ${two(triangles.to_f64() / pixels.to_f64())} per pixel\n")
-    s.close(g)
     out
 }

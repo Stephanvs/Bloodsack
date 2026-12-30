@@ -6,10 +6,17 @@ pub struct Geometry {
     pub records: gpu.Buffer
     pub nodes: gpu.Buffer
     pub models: gpu.Buffer
-    /// The slot of each page, then for each cluster the page with its finer clusters.
+    /// The slot of each page, then for each cluster the page with its finer clusters and whether it has
+    /// holes, then for each
+    /// cluster the cone that holds until it blends.
     pub paging: gpu.Buffer
     pub instances: gpu.Buffer
     pub materials: gpu.Buffer
+    /// The joints of all copies, twice: those of this frame and those of the last one.
+    pub joints: gpu.Buffer
+    /// The first row of either.
+    priv joints_now: u32
+    priv joints_before: u32
     /// The pool of pages.
     pub pages: gpu.Buffer
     pub residency: Residency
@@ -18,11 +25,16 @@ pub struct Geometry {
     priv version: u64
     /// Copies that moved in the last frame. They stand still in this one unless they move again.
     priv settling: Vec<u32>
+    /// How many texture sets the materials name, and those with cut-out materials.
+    pub sets: u32
+    pub cut_sets: Vec<u32>
+    /// Whether joints bend some mesh of the scene.
+    pub bends: bool
     /// Bytes of pages that one frame may copy.
     priv page_bytes_per_frame: u64
 }
 
-priv const INSTANCE_WORDS: u64 = 40
+priv const INSTANCE_WORDS: u64 = 48
 priv const MATERIAL_WORDS: u64 = 24
 priv const PAGE_SIZE: u64 = 131072
 priv const STAGING_BYTES: u64 = 8 << 20
@@ -30,13 +42,13 @@ priv const STAGING_BYTES: u64 = 8 << 20
 /// Makes the pool. The other buffers follow when there is a scene.
 pub fn Geometry.open(mut device: gpu.Gpu, pool_bytes: u32, page_bytes_per_frame: u32) -> Geometry needs { gpu.Driver } fails { gpu.Error } {
     if pool_bytes.to_u64() < PAGE_SIZE { fail cannot("open the geometry pool", "it has $pool_bytes bytes. One page takes 131072, and 268435456 is a good start") }
-    let none = device.buffer(16, compute_read: true)?
+    let none = device.buffer(16, compute_read: true, storage: true)?
     Geometry {
-        records: none, nodes: none, models: none, paging: none, instances: none, materials: none
+        records: none, nodes: none, models: none, paging: none, instances: none, materials: none, joints: none, joints_now: 0, joints_before: 0
         pages: device.buffer(pool_bytes / 131072 * 131072, compute_read: true, storage: true)?
         residency: Residency.new(0, pool_bytes.to_u64() / PAGE_SIZE, [])?
         staging: device.staging(STAGING_BYTES.to_u32())?
-        queued: 0, version: 0, settling: [], page_bytes_per_frame: page_bytes_per_frame.to_u64()
+        queued: 0, version: 0, settling: [], sets: 1, cut_sets: [], bends: false, page_bytes_per_frame: page_bytes_per_frame.to_u64()
     }
 }
 
@@ -85,6 +97,7 @@ pub fn Geometry.update(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands
         send(mut g, device, mut c, g.paging, 0, table)
     }
     g.send_copies(mut device, mut c, mut s)?
+    g.send_joints(mut device, mut c, mut s)?
     flush(mut g, device, mut c)
 }
 
@@ -98,7 +111,7 @@ priv fn flush(mut g: Geometry, device: gpu.Gpu, mut c: gpu.Commands) needs { gpu
 pub fn Geometry.holds_all(g: Geometry, s: Scene) -> bool { s.needs.len() * PAGE_SIZE <= g.pages.bytes.to_u64() }
 
 /// Whether the scene has changed since the last `update`.
-pub fn Geometry.is_behind(g: Geometry, s: Scene) -> bool { g.version != s.version || s.changed.len() > 0 }
+pub fn Geometry.is_behind(g: Geometry, s: Scene) -> bool { g.version != s.version || s.changed.len() > 0 || s.posed }
 
 /// Copies every page that fits into the pool now, whatever is asked for. Tools and tests use it.
 pub fn Geometry.load_everything(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
@@ -116,8 +129,9 @@ priv fn Geometry.rebuild(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Comman
     let models: Vec<u32> = []
     for i in 0..s.models.len() {
         let m = s.models[i]
-        for w in [m.first_record, m.records, m.first_node, s.first_material[i], m.first_root, m.roots, m.step.to_bits(), m.pages] { models.push(w) }
+        for w in [m.first_record, m.records, m.first_node, s.first_material[i], m.first_root, m.roots, m.step.to_bits(), (s.models.len() * 8).to_u32() + m.first_sphere * 4] { models.push(w) }
     }
+    for x in s.spheres { for w in [x.center.x, x.center.y, x.center.z, x.radius] { models.push(w.to_bits()) } }
     let materials: Vec<u32> = []
     for m in s.materials { m.words(mut materials) }
     for old in [g.records, g.nodes, g.models, g.paging, g.materials] { if old.bytes > 16 { device.release_buffer(old) } }
@@ -125,12 +139,22 @@ priv fn Geometry.rebuild(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Comman
     g.nodes = device.buffer(bytes_of(s.nodes.len())?, compute_read: true)?
     g.models = device.buffer(bytes_of(models.len())?, compute_read: true)?
     g.materials = device.buffer(bytes_of(materials.len())?, compute_read: true)?
-    g.paging = device.buffer(bytes_of(s.needs.len() + s.finer.len())?, compute_read: true)?
+    g.paging = device.buffer(bytes_of(s.needs.len() + s.finer.len() * 4)?, compute_read: true)?
     send(mut g, device, mut c, g.records, 0, s.records)
     send(mut g, device, mut c, g.nodes, 0, s.nodes)
     send(mut g, device, mut c, g.models, 0, models)
     send(mut g, device, mut c, g.materials, 0, materials)
-    send(mut g, device, mut c, g.paging, s.needs.len(), s.finer)
+    let finer: Vec<u32> = [(s.finer[i] & 0x7FFFF) | (if s.cut[i] { 1u32 << 19 } else { 0 }) for i in 0..s.finer.len()]
+    send(mut g, device, mut c, g.paging, s.needs.len(), finer)
+    g.sets = 1
+    g.cut_sets = []
+    g.bends = s.spheres.len() > 0
+    for m in s.materials {
+        g.sets = std.num.max(g.sets, m.set + 1)
+        if m.cutoff is .Some(_) && !g.cut_sets.contains(m.set) { g.cut_sets.push(m.set) }
+    }
+    send(mut g, device, mut c, g.paging, s.needs.len() + s.finer.len(), s.still)
+    send(mut g, device, mut c, g.paging, s.needs.len() + s.finer.len() * 2, s.limbs)
 }
 
 /// The size of a buffer of `words`, which may not pass 2 GB.
@@ -145,7 +169,7 @@ priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Co
     for i in g.settling { dirty.push(i) }
     if g.instances.bytes < want {
         if g.instances.bytes > 16 { device.release_buffer(g.instances) }
-        g.instances = device.buffer(want + want / 2 / 160 * 160, compute_read: true)?
+        g.instances = device.buffer(want + want / 2 / 192 * 192, compute_read: true)?
         dirty = [i.to_u32() for i in 0..s.copies.len()]
     }
     dirty.sort()
@@ -171,7 +195,29 @@ priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Co
     if words.len() > 0 { send(mut g, device, mut c, g.instances, first * INSTANCE_WORDS, words) }
 }
 
-/// One instance, `INSTANCE_WORDS` (40 words, 160 bytes).
+/// Copies the poses when one has changed. The last ones stay where they are, for motion.
+priv fn Geometry.send_joints(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
+    if !s.posed {
+        g.joints_before = g.joints_now
+        return
+    }
+    s.posed = false
+    let want = bytes_of(s.rows.len() * 2)?
+    if g.joints.bytes < want {
+        if g.joints.bytes > 16 { device.release_buffer(g.joints) }
+        g.joints = device.buffer(want, compute_read: true, storage: true)?
+        // Nothing is known of the last frame, so nothing has moved.
+        send(mut g, device, mut c, g.joints, 0, s.rows)
+        g.joints_now = 0
+    }
+    // Two halves take turns. A row has 16 bytes.
+    let half = g.joints.bytes / 32
+    g.joints_before = g.joints_now
+    g.joints_now = if g.joints_now == 0 { half } else { 0 }
+    send(mut g, device, mut c, g.joints, g.joints_now.to_u64() * 4, s.rows)
+}
+
+/// One instance, `INSTANCE_WORDS` (48 words, 192 bytes).
 ///
 /// | Offset | Type | What |
 /// |---|---|---|
@@ -179,25 +225,34 @@ priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Co
 /// | 48 | 3 rows of 4 f32 | the same in the last frame |
 /// | 96 | 4 f32 | scale, last scale, and one over each |
 /// | 112 | 4 u32 | model, material or `NONE` for the mesh's own, stable key low and high |
-/// | 128 | f32, 3 u32 | position step, 1 when shown, generation, first root cluster in the reserve |
+/// | 128 | f32, 3 u32 | position step, flags, generation, first root cluster in the reserve |
 /// | 144 | 4 f32 | tint |
+/// | 160 | 3 f32, u32 | what each axis is stretched by, 1 at most, and the first row of its joints |
+/// | 176 | 3 f32, u32 | one over the stretch, and how many joints it has |
 priv fn instance_words(s: Scene, i: u64, mut out: Vec<u32>) {
     let c = s.copies[i]
+    let now = c.now.even()
+    let before = c.before.even()
     for at in [c.now, c.before] {
         let axes = at.axes()
         let pos: [f32; 3] = [at.pos.x, at.pos.y, at.pos.z]
         for k in 0..3 { for x in [axes[k].x, axes[k].y, axes[k].z, pos[k]] { out.push(x.to_bits()) } }
     }
-    for x in [c.now.scale, c.before.scale, 1.0 / c.now.scale, 1.0 / c.before.scale] { out.push(x.to_bits()) }
+    for x in [now.scale, before.scale, 1.0 / now.scale, 1.0 / before.scale] { out.push(x.to_bits()) }
     out.push(c.model)
     out.push(if c.look.material is .Some(m) { m.index } else { clusters.NONE })
     out.push(c.look.key.to_u32())
     out.push((c.look.key >> 32).to_u32())
     out.push(s.models[c.model.to_u64()].step.to_bits())
-    out.push(if c.shown { 1 } else { 0 })
+    let own: u32 = if c.look.material is .Some(m) { if s.materials[m.index.to_u64()].cutoff is .Some(_) { 4 } else { 2 } } else { 0 }
+    out.push(if c.shown { 1 | own | (if c.joints > 0 { 8 } else { 0 }) } else { 0 })
     out.push(c.generation)
     out.push(c.first_root)
     for x in [c.look.tint.x, c.look.tint.y, c.look.tint.z, 1.0f32] { out.push(x.to_bits()) }
+    for x in [now.stretch.x, now.stretch.y, now.stretch.z] { out.push(x.to_bits()) }
+    out.push(c.first_row)
+    for x in [now.stretch.x, now.stretch.y, now.stretch.z] { out.push((1.0 / x).to_bits()) }
+    out.push(c.joints)
 }
 
 /// One material, `MATERIAL_WORDS` (24 words, 96 bytes): the record of the architecture document.
@@ -210,5 +265,8 @@ priv fn MaterialSpec.words(m: MaterialSpec, mut out: Vec<u32>) {
     for x in rows { out.push(x.to_bits()) }
     for layer in [m.color_layer, m.normal_layer, m.packed_layer, m.emissive_layer] { out.push(layer ?? clusters.NONE) }
     for x in [m.uv_scale.x, m.uv_scale.y, m.uv_offset.x, m.uv_offset.y] { out.push(x.to_bits()) }
-    for _ in 0..4 { out.push(0) }
+    out.push((m.cutoff ?? 0.0).to_bits())
+    out.push(if m.cutoff is .Some(_) { 1 } else { 0 })
+    out.push(if m.turn_backs { 1 } else { 0 })
+    out.push(m.set)
 }

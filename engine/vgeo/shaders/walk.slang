@@ -11,7 +11,8 @@ COMPUTE_UNIFORM(Frame, frame, 0);
 COMPUTE_UNIFORM(Step, step, 1);
 COMPUTE_READ(StructuredBuffer<float4>, inside, 0);
 COMPUTE_READ(StructuredBuffer<uint>, nodes, 1);
-COMPUTE_READ(StructuredBuffer<float>, pyramid, 2);
+COMPUTE_READ(StructuredBuffer<float4>, joints, 2);
+COMPUTE_READ(StructuredBuffer<float>, pyramid, 3);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, lists, 0);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, tally, 1);
 
@@ -25,7 +26,7 @@ bool claim(uint counter, uint capacity, uint per_group, out uint slot)
         InterlockedOr(tally[OVERFLOW], 1u << (counter / 8));
         return false;
     }
-    InterlockedMax(tally[counter * 4], slot / per_group + 1);
+    InterlockedMax(tally[counter * 4 + 1], slot / (per_group * SIDE) + 1);
     return true;
 }
 
@@ -54,9 +55,18 @@ bool visit(uint instance, uint node)
     Inside v = inside_of(inside, instance, 0);
     float reach = reach_and_step(inside, instance).x;
     if (has(frame, COUNT_WORK)) InterlockedAdd(tally[WORK], 1);
-    // When even the largest error below is small enough, coarser clusters elsewhere do the job.
-    if (fits(v, reach, frame.choice.reach.y != 0, ball_at(nodes, at), asfloat(nodes[at + 8]))) return false;
+    // A mesh that bends is looked at as a whole: one distance for all of it, in every pose.
     Ball bounds = ball_at(nodes, at + 4);
+    Ball far = ball_at(nodes, at);
+    precise float error = asfloat(nodes[at + 8]);
+    if ((flags_of(inside, instance) & SKINNED) != 0) {
+        bounds = whole_ball(inside, instance);
+        far = bounds;
+        error = error * pose_stretch(joints, inside, instance);
+    }
+    // When even the largest error below is small enough, coarser clusters elsewhere do the job.
+    if (fits(v, reach, frame.choice.reach.y != 0, stretched(inside, instance, far), error)) return false;
+    bounds = stretched(inside, instance, bounds);
     if (!frames(v, frame.choice, bounds)) return false;
     if (step.late != 0) {
         if (hides(pyramid, frame, v, frame.choice, bounds)) return false;
@@ -82,7 +92,7 @@ bool visit(uint instance, uint node)
 [numthreads(64, 1, 1)]
 void walk_cs(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
-    uint entry = group.x * 8 + lane / 8;
+    uint entry = (group.y * SIDE + group.x) * 8 + lane / 8;
     uint bit = lane % 8;
     if (bit == 0) later[lane / 8] = 0;
     GroupMemoryBarrierWithGroupSync();

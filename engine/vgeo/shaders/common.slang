@@ -11,10 +11,12 @@ static const uint NONE = 0xFFFFFFFF;
 static const uint PAGE_WORDS = 32768;
 static const uint RECORD_WORDS = 16;
 static const uint NODE_WORDS = 12;
-static const uint INSTANCE_ROWS = 10;
-static const uint INSIDE_ROWS = 17;
+static const uint INSTANCE_ROWS = 12;
+static const uint INSIDE_ROWS = 20;
 static const uint MODEL_WORDS = 8;
 static const float INFINITE = asfloat(0x7F800000);
+static const float BLEND_STARTS[8] = { 1.0, 1.04, 1.1, 1.2, 1.3, 1.4, 1.5, 2.0 };
+static const float BLEND_SHARES[8] = { 1.0, 0.96153843, 0.9090909, 0.8333333, 0.7692308, 0.71428573, 0.6666667, 0.5 };
 
 // A camera in the world.
 struct Eye
@@ -26,7 +28,7 @@ struct Eye
     float4 shape;   // extent x and y, then the lengths of the normals of the side planes
     float4 depth;   // clip z is x * distance + y, and clip w is z * distance + w
     float4 picture; // width and height in pixels, then the jitter in pixels, right and down
-    float4 reach;   // scale / threshold, then 1 when parallel
+    float4 reach;   // scale / threshold, 1 when parallel, where blending starts, one over that
 };
 
 struct Frame
@@ -37,6 +39,8 @@ struct Frame
     uint4 count;     // instances, flags, pages, root clusters of all instances
     uint4 capacity;  // visible clusters, chunks, ranges, levels of the pyramid
     uint4 levels[4]; // where each level of the pyramid starts
+    uint4 more;      // clusters in the scene, visible cut-out clusters that have room, then the first row
+                     // of the joints of this frame and of the last one
 };
 
 static const uint HAS_HISTORY = 1;    // the pyramid holds the last frame
@@ -48,20 +52,35 @@ bool has(Frame frame, uint flag) { return (frame.count.y & flag) != 0; }
 
 // Counters. Each takes four words of `tally`: three for a dispatch, then how many there are.
 static const uint LATE_LEVELS = 16;
+static const uint SIDE = 16; // these dispatches are 16 groups wide and as many high as they need
 static const uint CHUNKS = 32;
 static const uint LATE_CHUNKS = 33;
 static const uint ROOTS = 34;
 static const uint LATE_ROOTS = 35;
 static const uint DRAWS = 36;   // four draws: selected and roots, then both again for the late pass
 static const uint VISIBLE = 40;
+static const uint CUT_DRAWS = 48; // the same four draws for clusters with cut-out materials
+static const uint CUT_VISIBLE = 52;
 // Single words of `tally`.
 static const uint OVERFLOW = 176;       // one bit per list that was too short in this half of the frame
 static const uint OVERFLOW_FRAME = 177; // the same for the whole frame
 static const uint PRESSURE = 178;       // a float: how much coarser than asked the clusters are
 static const uint DRAWN_EARLY = 179;
 static const uint COARSE_FRAMES = 180;  // frames that fell back to root clusters, since the start
+static const uint CUT_DRAWN_EARLY = 181;
 static const uint WORK = 184;           // nodes, clusters, outside, turned, hidden
 static const uint REQUESTS = 256;       // one word per page
+
+// The words about finer clusters in `paging`: a page in the low 19 bits, and one flag.
+static const uint NO_PAGE = 0x7FFFF;
+static const uint IS_CUT = 0x80000;
+// What is known of an instance. Its own material wins over those of the mesh.
+static const uint SHOWN = 1;
+static const uint ALL_SOLID = 2;
+static const uint ALL_CUT = 4;
+static const uint SKINNED = 8;
+
+bool is_cut(uint finer_word, uint flags) { return (flags & ALL_CUT) != 0 || ((flags & ALL_SOLID) == 0 && (finer_word & IS_CUT) != 0); }
 
 // How one instance sees the camera. The rows of the `inside` buffer.
 struct Inside
@@ -73,6 +92,14 @@ struct Inside
 };
 
 struct Ball { float3 center; float radius; };
+
+// Puts a ball of the mesh into the stretched space that `Inside` is in.
+Ball stretched(StructuredBuffer<float4> rows, uint instance, Ball s)
+{
+    precise float3 center = s.center * rows[instance * INSIDE_ROWS + 18].xyz;
+    s.center = center;
+    return s;
+}
 
 // `dot` may add in any order and fuse. These sums round like the CPU's.
 float sum3(float3 a, float3 b)
@@ -135,14 +162,23 @@ float3 unpack_direction(uint code, uint bits)
 }
 
 // `View.behind`.
-bool behind(Inside v, bool parallel, Ball s, uint cone)
+//
+// `s` is the ball in the mesh as it is, and `unstretch` takes the eye there.
+bool behind(Inside v, bool parallel, Ball s, uint cone, float3 unstretch)
 {
     uint packed = (cone >> 16) & 255;
     if (packed == 255) return false;
     float cutoff = packed / 255.0;
     float3 axis = unpack_direction(cone & 0xFFFF, 8);
-    if (parallel) return sum3(v.forward.xyz, axis) >= cutoff;
-    precise float3 d = s.center - v.eye.xyz;
+    if (parallel) {
+        precise float3 f = v.forward.xyz * unstretch;
+        precise float toward = sum3(f, axis);
+        precise float left = toward * toward;
+        precise float right = cutoff * cutoff * sum3(f, f);
+        return toward >= 0 && left >= right;
+    }
+    precise float3 eye = v.eye.xyz * unstretch;
+    precise float3 d = s.center - eye;
     precise float along = sum3(d, axis) - s.radius;
     precise float square = along * along;
     precise float least = cutoff * cutoff * sum3(d, d);
@@ -192,7 +228,11 @@ Inside inside_of(StructuredBuffer<float4> rows, uint instance, uint which)
     return v;
 }
 
-// The last row of an instance: its reach, and the distance between two values of a position.
+// Row 16 of an instance: its reach, the distance between two values of a position, its flags. Row 17 is
+// the ball around it when joints bend it. Row 18 has what each axis is stretched by and the first row
+// of its joints, and row 19 one over the stretch and the joints of the last frame.
+uint flags_of(StructuredBuffer<float4> rows, uint instance) { return asuint(rows[instance * INSIDE_ROWS + 16].z); }
+
 float2 reach_and_step(StructuredBuffer<float4> rows, uint instance) { return rows[instance * INSIDE_ROWS + 16].xy; }
 
 Ball ball_at(StructuredBuffer<uint> words, uint at)
@@ -210,11 +250,43 @@ uint3 corners_of(StructuredBuffer<uint> pages, uint at, uint tri)
     return uint3(word & 127, (word >> 7) & 127, (word >> 14) & 127);
 }
 
-// The position of a vertex in steps, as whole numbers. `head` is word 3 of the cluster.
-float3 steps_of(StructuredBuffer<uint> pages, uint at, uint head, uint vertex)
+// An entry of the list of clusters holds its instance in the low 24 bits, and above them how far the
+// cluster has blended into the coarser level.
+uint instance_in(uint packed) { return packed & 0xFFFFFF; }
+float blend_in(uint packed) { return (packed >> 24) / 255.0; }
+
+// A cluster that is being read. `head` is its word 3.
+struct Source { uint at; uint head; uint attributes; uint stride; uint stream; float blend; };
+
+// `bends` is false in the shaders for scenes without joints. The compiler then leaves out all code for
+// them, which these pay for even when nothing bends.
+Source open_cluster(StructuredBuffer<uint> pages, uint at, float blend, bool bends)
 {
-    uint3 bits = uint3(head >> 16, head >> 21, head >> 26) & 31;
-    uint stream = at + 8 + ((head >> 8) & 255) + (head & 255) * 2;
+    Source s;
+    s.at = at;
+    s.head = pages[at + 3];
+    bool blends = (s.head >> 31) != 0;
+    uint own = s.head & 255;
+    s.attributes = at + 8 + ((s.head >> 8) & 255) + (blends ? (own + 3) / 4 : 0);
+    uint word = pages[at + 7];
+    s.stride = bends && ((word >> 12) & 1) != 0 ? 4 : 2;
+    s.stream = s.attributes + (own + (blends ? word >> 24 : 0)) * s.stride;
+    s.blend = blends ? blend : 0;
+    return s;
+}
+
+// The vertex or the extra place that a vertex becomes in the coarser level.
+uint end_of(StructuredBuffer<uint> pages, Source s, uint vertex)
+{
+    return (pages[s.at + 8 + ((s.head >> 8) & 255) + vertex / 4] >> ((vertex % 4) * 8)) & 255;
+}
+
+// The position of a vertex in steps, before it blends. These are whole numbers.
+float3 own_steps(StructuredBuffer<uint> pages, Source s, uint vertex)
+{
+    uint3 bits = uint3(s.head >> 16, s.head >> 21, s.head >> 26) & 31;
+    uint stream = s.stream;
+    uint at = s.at;
     uint bit = vertex * (bits.x + bits.y + bits.z);
     int3 place;
     for (uint k = 0; k < 3; k++) {
@@ -227,3 +299,138 @@ float3 steps_of(StructuredBuffer<uint> pages, uint at, uint head, uint vertex)
     }
     return float3(place);
 }
+
+float3 turned(StructuredBuffer<float4> joints, uint row, float3 d)
+{
+    return float3(dot(joints[row].xyz, d), dot(joints[row + 1].xyz, d), dot(joints[row + 2].xyz, d));
+}
+
+// Three rows come before the joints of an instance. The first has the stretch of its pose.
+uint joint_row(uint rows, uint joint) { return rows + 3 + joint * 3; }
+
+// `own_steps`, moved by the joints when the cluster bends.
+float3 bent_steps(StructuredBuffer<uint> pages, StructuredBuffer<float4> joints, Source s, uint vertex, uint rows, float step)
+{
+    float3 p = own_steps(pages, s, vertex);
+    if (s.stride == 2) return p;
+    uint names = pages[s.attributes + vertex * 4 + 2];
+    uint weights = pages[s.attributes + vertex * 4 + 3];
+    p *= step;
+    float3 to = 0;
+    for (uint k = 0; k < 4; k++) {
+        uint w = (weights >> (k * 8)) & 255;
+        if (w == 0) continue;
+        uint row = joint_row(rows, (names >> (k * 8)) & 255);
+        to += (turned(joints, row, p) + float3(joints[row].w, joints[row + 1].w, joints[row + 2].w)) * (w / 255.0);
+    }
+    return to / step;
+}
+
+// The normal of a vertex, before it blends.
+float3 normal_at(StructuredBuffer<uint> pages, StructuredBuffer<float4> joints, Source s, uint vertex, uint rows)
+{
+    float3 n = unpack_direction(pages[s.attributes + vertex * s.stride], 16);
+    if (s.stride == 2) return n;
+    uint names = pages[s.attributes + vertex * 4 + 2];
+    uint weights = pages[s.attributes + vertex * 4 + 3];
+    float3 to = 0;
+    for (uint k = 0; k < 4; k++) {
+        uint w = (weights >> (k * 8)) & 255;
+        if (w != 0) to += turned(joints, joint_row(rows, (names >> (k * 8)) & 255), n) * (w / 255.0);
+    }
+    return normalize(to);
+}
+
+// A box that grows around balls, and the ball around it: `Hull` in `engine/clusters/skin.blood`.
+struct Hull { float3 lo; float3 hi; };
+
+Hull no_hull()
+{
+    Hull h;
+    h.lo = 1.0e30;
+    h.hi = -1.0e30;
+    return h;
+}
+
+void grow(inout Hull h, StructuredBuffer<float4> joints, uint row, Ball rest, float stretch)
+{
+    precise float radius = rest.radius * stretch;
+    precise float3 at = float3(sum3(joints[row].xyz, rest.center), sum3(joints[row + 1].xyz, rest.center), sum3(joints[row + 2].xyz, rest.center));
+    precise float3 to = at + float3(joints[row].w, joints[row + 1].w, joints[row + 2].w);
+    precise float3 low = to - radius;
+    precise float3 high = to + radius;
+    h.lo = min(h.lo, low);
+    h.hi = max(h.hi, high);
+}
+
+Ball ball_of(Hull h)
+{
+    precise float3 half_ = (h.hi - h.lo) * 0.5;
+    precise float flat = max(half_.x, half_.y) + 0.41421357 * min(half_.x, half_.y);
+    precise float all = max(flat, half_.z) + 0.41421357 * min(flat, half_.z);
+    precise float3 center = (h.lo + h.hi) * 0.5;
+    precise float radius = all * 1.00001;
+    Ball s;
+    s.center = center;
+    s.radius = radius;
+    return s;
+}
+
+// `limb_ball`.
+Ball limb_ball(StructuredBuffer<float4> joints, uint rows, uint2 limbs, Ball rest, Ball whole)
+{
+    if (limbs.x == NONE) return whole;
+    float stretch = joints[rows].x;
+    Hull h = no_hull();
+    for (uint k = 0; k < 8; k++) {
+        uint j = (limbs[k / 4] >> ((k % 4) * 8)) & 255;
+        if (j != 255) grow(h, joints, joint_row(rows, j), rest, stretch);
+    }
+    return ball_of(h);
+}
+
+// The position of a vertex in steps. All clusters that share a vertex blend it alike, or not at all,
+// so no crack opens.
+//
+// `rows` is where the joints of the instance start, and `step` is the size of a step. Joints first take
+// both ends of a blend to where the pose puts them, so the coarser level fits in every pose.
+float3 steps_of(StructuredBuffer<uint> pages, StructuredBuffer<float4> joints, Source s, uint vertex, uint rows, float step)
+{
+    float3 here = bent_steps(pages, joints, s, vertex, rows, step);
+    if (s.blend == 0) return here;
+    uint end = end_of(pages, s, vertex);
+    if (end == vertex) return here; // it stays in the coarser level
+    return here + (bent_steps(pages, joints, s, end, rows, step) - here) * s.blend;
+}
+
+// The texture coordinate of a vertex, blended like its position.
+float2 uv_at(StructuredBuffer<uint> pages, Source s, uint vertex)
+{
+    uint word = pages[s.at + 7];
+    float step = asfloat((((word >> 16) & 255) - 1) << 23);
+    uint packed = pages[s.attributes + vertex * s.stride + 1];
+    float2 steps = float2(packed & 0xFFFF, packed >> 16);
+    if (s.blend > 0) {
+        uint far = pages[s.attributes + end_of(pages, s, vertex) * s.stride + 1];
+        steps = lerp(steps, float2(far & 0xFFFF, far >> 16), s.blend);
+    }
+    return (float2(int2(pages[s.at + 4], pages[s.at + 5])) + steps) * step;
+}
+
+// The material of a triangle: the instance's own one, or that of the mesh.
+uint material_of(StructuredBuffer<float4> instances, StructuredBuffer<uint> models, StructuredBuffer<uint> pages, uint at, uint instance, uint tri)
+{
+    uint4 who = asuint(instances[instance * INSTANCE_ROWS + 7]);
+    return who.y != NONE ? who.y : models[who.x * MODEL_WORDS + 3] + (pages[at + 8 + tri] >> 21);
+}
+
+Ball whole_ball(StructuredBuffer<float4> rows, uint instance)
+{
+    float4 r = rows[instance * INSIDE_ROWS + 17];
+    Ball s;
+    s.center = r.xyz;
+    s.radius = r.w;
+    return s;
+}
+
+float pose_stretch(StructuredBuffer<float4> joints, StructuredBuffer<float4> rows, uint instance) { return joints[asuint(rows[instance * INSIDE_ROWS + 18].w)].x; }

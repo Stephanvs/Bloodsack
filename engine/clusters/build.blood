@@ -13,8 +13,14 @@ pub struct Cluster {
     pub triangle_count: u32
     /// 0 for the source, and one more for each round of simplification.
     pub level: u32
+    /// Around its vertices.
     pub bounds: Sphere
+    /// Around its vertices also while they blend into the coarser level. Culling needs this one.
+    pub swept: Sphere
+    /// Holds the normals while the cluster blends into the coarser level.
     pub cone: Cone
+    /// Holds the normals before it starts to. This one is narrower.
+    pub still: Cone
     /// The group whose simplification made this cluster. `NONE` at level 0.
     pub made_by: u32
     /// The group that replaces this cluster by coarser ones. `NONE` when nothing coarser exists.
@@ -31,6 +37,8 @@ pub struct Group {
     /// How far the coarser surface is from the source at most, in the mesh's own units. It is larger
     /// than the error of every group that made one of the clusters.
     pub error: f32
+    /// The largest error of the groups that made its clusters. 0 when they are the source.
+    pub inner: f32
     pub level: u32
     /// The clusters it replaces are `Hierarchy.clusters[first..first + count]`.
     pub first: u32
@@ -39,13 +47,16 @@ pub struct Group {
 
 /// A mesh at every level of detail.
 pub struct Hierarchy {
-    /// The vertices of every level. No level adds one.
+    /// The vertices of every level. Coarser levels add some only where loose parts grow, see `Loose`.
     pub mesh: Mesh
     /// Clusters that share a `group` are neighbours in this list. The ones without come last.
     pub clusters: Vec<Cluster>
     pub groups: Vec<Group>
     /// The mesh vertices of each cluster.
     pub vertices: Vec<u32>
+    /// For each entry of `vertices`, the mesh vertex that it becomes in the coarser level. When all
+    /// vertices of a group have moved there, its clusters look exactly like the ones that replace them.
+    pub targets: Vec<u32>
     /// One word per triangle, see `Triangle.of_word`.
     pub triangles: Vec<u32>
     /// The search tree over the groups that `select` walks.
@@ -69,6 +80,16 @@ pub fn Triangle.of_word(w: u32) -> Triangle {
 @derive(Copy)
 pub struct Options {
     pub care: Care = Care {}
+    pub shading: Shading = Shading {}
+    /// The least ratio between the error of a group and those of the groups below it. A cluster needs
+    /// room to blend into the coarser level before that one replaces it. 1 leaves no room where a
+    /// level adds little error, and there the detail changes in jumps.
+    pub growth: f32 = 1.25
+    /// What happens to leaves, grass and other parts that hang on nothing.
+    pub loose: Loose = Loose.Grow
+    /// How large a loose part may look when it goes or grows, as a share of the threshold: at 0.5 a
+    /// leaf goes when it is two thresholds wide.
+    pub loose_size: f32 = 0.5
     /// The most clusters in a group. A larger group has less locked border inside it, and a smaller
     /// one lets the detail change in finer steps. More than 48 would not always fit a page.
     pub group_size: u64 = 20
@@ -78,6 +99,8 @@ pub struct Options {
 priv struct Draft {
     vertices: Vec<u32>
     triangles: Vec<u32>
+    ball: Sphere
+    cone: Cone
     /// Source vertices that are gone and lie nearest to this cluster. They witness its error.
     witnesses: Vec<math.Vec3>
 }
@@ -86,8 +109,19 @@ priv struct Draft {
 priv struct Coarser {
     drafts: Vec<Draft>
     error: f32
+    inner: f32
     sphere: Sphere
+    /// How the clusters that it replaces turn into it, one after the other.
+    slides: Vec<Slide>
+    /// Vertices that the mesh does not have yet: grown parts. Their numbers count on from the last
+    /// vertex that it had in this round, and `places` has the first of them at the same place.
+    fresh: Mesh
+    places: Vec<u32>
 }
+
+/// How one cluster turns into the coarser level: where its vertices go, and bounds that hold on the
+/// whole way.
+priv struct Slide { targets: Vec<u32>, swept: Sphere, cone: Cone }
 
 /// The hierarchy while it grows, and everything the simplification of one group reads.
 priv struct Shop {
@@ -101,16 +135,24 @@ priv struct Shop {
     options: Options
     /// The error that rounding can hide.
     rounding: f32
+    /// The size of the mesh.
+    extent: f32
     /// The clusters that nothing replaces yet. Together they are the whole surface.
     pending: Vec<u32>
     level: u32
-    /// The surfaces of the last three rounds, oldest first. A round measures against the oldest. A
-    /// nearer one would add up more error than there is, and a farther one takes longer to search.
+    /// The surfaces of earlier rounds, oldest first. A round measures against the oldest, which is the
+    /// one before the last two rounds. A nearer one would add up more error than there is, and a
+    /// farther one takes longer to search.
     past: Vec<Reference>
 }
 
 /// One group to simplify: its number in this round, and its clusters.
 priv struct Job { number: u32, members: Vec<u32> }
+
+/// The work of a round. The surface that the last round left is searched two rounds later, so it is
+/// made beside the groups.
+priv enum Task { Surface, Group(Job) }
+priv enum Done { Surface(Reference), Group(Option<Coarser>) }
 
 priv const SHARED: u32 = 0xFFFF_FFFE
 
@@ -125,7 +167,7 @@ pub fn build(move mesh: Mesh, options: Options = Options {}) -> Hierarchy fails 
     s.stock(move source)
     let jobs = s.start_round()
     while jobs.len() > 0 {
-        let made: Vec<Option<Coarser>> = [s.coarsen(j) for j in jobs]
+        let made: Vec<Done> = [s.work(j) for j in jobs]
         s.end_round(jobs, move made)
         jobs = s.start_round()
     }
@@ -140,7 +182,7 @@ pub fn build_parallel(move mesh: Mesh, options: Options = Options {}) -> Hierarc
     s.stock(std.tasks.par_map_dynamic(chunks, 1) { c => s.cut_chunk(c) })
     let jobs = s.start_round()
     while jobs.len() > 0 {
-        let made = std.tasks.par_map_dynamic(jobs, 1) { j => s.coarsen(j) }
+        let made = std.tasks.par_map_dynamic(jobs, 1) { j => s.work(j) }
         s.end_round(jobs, move made)
         jobs = s.start_round()
     }
@@ -154,8 +196,8 @@ priv fn open_shop(move mesh: Mesh, options: Options) -> Shop fails { MeshError }
     let box = mesh.bounds()
     let extent = if box.is_empty() { 0.0 } else { box.min.abs().max(box.max.abs()).length() }
     Shop {
-        h: Hierarchy { mesh: move mesh, clusters: [], groups: [], vertices: [], triangles: [], tree: [] }
-        place, owner: [], witnesses: [], options, rounding: extent * 0.0000005, pending: [], level: 0, past: []
+        h: Hierarchy { mesh: move mesh, clusters: [], groups: [], vertices: [], targets: [], triangles: [], tree: [] }
+        place, owner: [], witnesses: [], options, rounding: extent * 0.0000005, extent: if box.is_empty() { 0.0 } else { box.max.sub(box.min).length() }, pending: [], level: 0, past: []
     }
 }
 
@@ -188,7 +230,7 @@ priv fn Shop.cut_chunk(s: Shop, chunk: Vec<u32>) -> Vec<Draft> {
         points.push(p)
     }
     let parts = cluster_parts(corners, triangle_graph(corners, materials, points, n.to_u64(), s.h.mesh.positions))
-    [draft(corners, materials, parts.nodes(i)) for i in 0..parts.len()]
+    [draft(corners, materials, parts.nodes(i), s.h.mesh.positions) for i in 0..parts.len()]
 }
 
 /// Puts the clusters of level 0 in the hierarchy.
@@ -203,33 +245,71 @@ priv fn Shop.stock(mut s: Shop, move source: Vec<Vec<Draft>>) {
 }
 
 /// Groups the pending clusters. Gives no jobs when there is nothing left to join.
-priv fn Shop.start_round(mut s: Shop) -> Vec<Job> {
+priv fn Shop.start_round(mut s: Shop) -> Vec<Task> {
     if s.pending.len() <= 1 { return [] }
     let groups = s.group(s.pending)
     s.claim(groups)
-    [Job { number: i.to_u32(), members: [s.pending[c.to_u64()] for c in groups.nodes(i)] } for i in 0..groups.len()]
+    let tasks: Vec<Task> = []
+    // The first round measures against the source, which is there. The surface takes longest, so it
+    // comes first.
+    if s.level > 0 { tasks.push(Task.Surface) }
+    for i in 0..groups.len() { tasks.push(Task.Group(Job { number: i.to_u32(), members: [s.pending[c.to_u64()] for c in groups.nodes(i)] })) }
+    tasks
 }
 
-/// Puts what the jobs made in the hierarchy.
-priv fn Shop.end_round(mut s: Shop, jobs: Vec<Job>, move made: Vec<Option<Coarser>>) {
+priv fn Shop.work(s: Shop, task: Task) -> Done {
+    match task {
+        .Surface => Done.Surface(s.reference(s.pending))
+        .Group(job) => Done.Group(s.coarsen(job))
+    }
+}
+
+/// Puts what the tasks made in the hierarchy.
+priv fn Shop.end_round(mut s: Shop, tasks: Vec<Task>, move made: Vec<Done>) {
     s.level += 1
     let before = s.pending.len()
     s.pending.clear()
     let i: u64 = 0
+    // Every job counted its new vertices from here.
+    let base = s.h.mesh.positions.len().to_u32()
     for m in move made {
-        let members = jobs[i].members
         i += 1
-        let .Some(better) = move m else {
+        let found = match move m {
+            .Surface(r) => {
+                s.past.push(r)
+                if s.past.len() > 2 { let _ = s.past.try_remove(0) }
+                continue
+            }
+            .Group(g) => g
+        }
+        let .Group(job) = tasks[i - 1] else { continue }
+        let members = job.members
+        let .Some(better) = move found else {
             for c in members { s.pending.push(c) }
             continue
         }
+        let shift = s.h.mesh.positions.len().to_u32() - base
+        for v in 0..better.fresh.positions.len() {
+            let _ = s.h.mesh.vertex(better.fresh.positions[v], better.fresh.normals[v], better.fresh.uvs[v])
+            if better.fresh.joints.len() > 0 {
+                s.h.mesh.joints.push(better.fresh.joints[v])
+                s.h.mesh.weights.push(better.fresh.weights[v])
+            }
+            s.place.push(better.places[v] + shift)
+        }
         let id = s.h.groups.len().to_u32()
-        s.h.groups.push(Group { sphere: better.sphere, error: better.error, level: s.level, first: 0, count: 0 })
-        for c in members {
-            s.h.clusters[c.to_u64()].group = id
-            s.witnesses[c.to_u64()] = []
+        s.h.groups.push(Group { sphere: better.sphere, error: better.error, inner: better.inner, level: s.level, first: 0, count: 0 })
+        for k in 0..members.len() {
+            let c = members[k].to_u64()
+            s.h.clusters[c].group = id
+            s.h.clusters[c].swept = better.slides[k].swept
+            s.h.clusters[c].cone = better.slides[k].cone
+            let first = s.h.clusters[c].first_vertex.to_u64()
+            for i in 0..better.slides[k].targets.len() { s.h.targets[first + i] = shifted(better.slides[k].targets[i], base, shift) }
+            s.witnesses[c] = []
         }
         for d in move better.drafts {
+            for v in mut d.vertices { v = shifted(v, base, shift) }
             s.pending.push(s.add(d, s.level, id))
             s.witnesses.push(d.witnesses.clone())
         }
@@ -237,23 +317,24 @@ priv fn Shop.end_round(mut s: Shop, jobs: Vec<Job>, move made: Vec<Option<Coarse
     if s.pending.len() == before {
         // Nothing got coarser, and trying again would give the same.
         s.pending.clear()
-        return
     }
-    s.past.push(s.reference(s.pending))
-    if s.past.len() > 3 { let _ = s.past.try_remove(0) }
 }
+
+/// The number of a vertex in the mesh: old ones keep theirs, and new ones move up.
+@inline
+priv fn shifted(v: u32, base: u32, shift: u32) -> u32 { if v >= base { v + shift } else { v } }
 
 /// Orders the clusters and grows the search tree.
 priv fn Shop.finish(mut s: Shop) -> Hierarchy {
-    let h = std.mem.replace(mut s.h, Hierarchy { mesh: Mesh {}, clusters: [], groups: [], vertices: [], triangles: [], tree: [] })
+    let h = std.mem.replace(mut s.h, Hierarchy { mesh: Mesh {}, clusters: [], groups: [], vertices: [], targets: [], triangles: [], tree: [] })
     h.sort_by_group()
     h.tree = grow_tree(h)
     h
 }
 
-/// Puts the triangles `chosen` of a patch in a cluster. `names` gives each patch vertex its mesh vertex.
-priv fn draft(corners: Vec<u32>, materials: Vec<u32>, chosen: [u32]) -> Draft {
-    let d = Draft { vertices: [], triangles: [], witnesses: [] }
+/// Puts the triangles `chosen` of a patch in a cluster. `at` has the positions of its vertices.
+priv fn draft(corners: Vec<u32>, materials: Vec<u32>, chosen: [u32], at: Vec<math.Vec3>) -> Draft {
+    let d = Draft { vertices: [], triangles: [], ball: Sphere {}, cone: Cone { axis: math.Vec3.Y, cutoff: 1.0 }, witnesses: [] }
     let local = renumber(chosen.len() * 3)
     let sorted = chosen.to_vec()
     // Triangles of one material stay together, in the order of the source.
@@ -267,31 +348,34 @@ priv fn draft(corners: Vec<u32>, materials: Vec<u32>, chosen: [u32]) -> Draft {
         }
         d.triangles.push(Triangle { a: k[0], b: k[1], c: k[2], material: materials[t.to_u64()] }.word())
     }
+    let points: Vec<Sphere> = [Sphere { center: at[v.to_u64()] } for v in d.vertices]
+    let ends: Vec<math.Vec3> = []
+    for w in d.triangles {
+        let t = Triangle.of_word(w)
+        for k in [t.a, t.b, t.c] { ends.push(points[k.to_u64()].center) }
+    }
+    d.ball = Sphere.around(points)
+    d.cone = Cone.around(ends)
     d
 }
 
 /// Appends a cluster and returns its number.
 priv fn Shop.add(mut s: Shop, d: Draft, level: u32, made_by: u32) -> u32 {
-    let points: Vec<Sphere> = [Sphere { center: s.h.mesh.positions[v.to_u64()] } for v in d.vertices]
-    let corners: Vec<math.Vec3> = []
-    for w in d.triangles {
-        let t = Triangle.of_word(w)
-        corners.push(points[t.a.to_u64()].center)
-        corners.push(points[t.b.to_u64()].center)
-        corners.push(points[t.c.to_u64()].center)
-    }
     s.h.clusters.push(Cluster {
         first_vertex: s.h.vertices.len().to_u32()
         vertex_count: d.vertices.len().to_u32()
         first_triangle: s.h.triangles.len().to_u32()
         triangle_count: d.triangles.len().to_u32()
         level
-        bounds: Sphere.around(points)
-        cone: Cone.around(corners)
+        bounds: d.ball
+        swept: d.ball
+        cone: d.cone
+        still: d.cone
         made_by
         group: NONE
     })
     s.h.vertices.append_copy(d.vertices)
+    s.h.targets.append_copy(d.vertices)
     s.h.triangles.append_copy(d.triangles)
     (s.h.clusters.len() - 1).to_u32()
 }
@@ -447,56 +531,136 @@ priv fn Shop.coarsen(s: Shop, job: Job) -> Option<Coarser> {
     let aim = MAX_TRIANGLES - 4
     let goal = std.num.max((before + aim) / (2 * aim), 1) * aim
     let p = Patch.new(corners, materials, s.place, s.owner, job.number)
-    simplify(mut p, s.h.mesh, goal, s.options.care)
+    // From here on vertices have the numbers of the patch, because some of them may be new.
+    let local = s.local_mesh(p)
+    let fine = p.corners.clone()
+    // Leaves wait for `thin`. The branch beside them gives up its own share and not theirs too, or
+    // nothing would be left of it.
+    let waiting: u64 = 0
+    if s.options.loose != .Keep {
+        p.held = small_parts(p)
+        for t in 0..before { if p.held[p.point[p.corners[t * 3].to_u64()].to_u64()] { waiting += 1 } }
+    }
+    simplify(mut p, s.h.mesh, waiting + (before - waiting) * goal / before, s.options.care)
+    let base = s.h.mesh.positions.len().to_u32()
+    let old_vertices = p.vertices.len()
+    let thinned = thin(mut p, mut local, goal, s.options.loose, base)
     let after = p.materials.len()
     if after * 100 > before * 85 && !(members.len() > 1 && after <= MAX_TRIANGLES) { return .None }
 
-    let mesh_corners: Vec<u32> = [p.vertices[v.to_u64()] for v in p.corners]
     let points: Vec<u32> = [p.point[v.to_u64()] for v in p.corners]
-    let parts = cluster_parts(mesh_corners, triangle_graph(mesh_corners, p.materials, points, p.places.len(), s.h.mesh.positions))
+    let parts = cluster_parts(p.corners, triangle_graph(p.corners, p.materials, points, p.places.len(), local.positions))
     if parts.len() >= members.len() { return .None }
     let drafts: Vec<Draft> = []
     let part_of = Vec.filled(after, 0u32)
     for i in 0..parts.len() {
         for t in parts.nodes(i) { part_of[t.to_u64()] = i.to_u32() }
-        drafts.push(draft(mesh_corners, p.materials, parts.nodes(i)))
+        let d = draft(p.corners, p.materials, parts.nodes(i), local.positions)
+        for v in mut d.vertices { v = p.vertices[v.to_u64()] }
+        drafts.push(d)
     }
 
-    // From the coarser surface to the source.
-    let worst = inner
-    let meter = Meter { todo: [], cut_off: [], hint: NONE }
-    for t in 0..after {
-        if !p.moved[t] { continue }
-        let a = s.h.mesh.positions[mesh_corners[t * 3].to_u64()]
-        let b = s.h.mesh.positions[mesh_corners[t * 3 + 1].to_u64()]
-        let c = s.h.mesh.positions[mesh_corners[t * 3 + 2].to_u64()]
-        raise_error(mut meter, s.past[0], a, b, c, mut worst)
-    }
+    let slides: Vec<Slide> = [s.slide(c, p, local) for c in members]
+
+    // The error is never below this, so nothing smaller has to be measured.
+    let worst = std.f32.max(inner * std.f32.max(s.options.growth, 1.00001), thinned.size * s.options.loose_size)
     // From the source vertices that are gone to the coarser surface.
     for u in p.removed { witnesses.push(s.h.mesh.positions[p.places[u.to_u64()].to_u64()]) }
-    let near = Nearest.new(mesh_corners, s.h.mesh.positions)
+    let piece = parts_of(p.corners, p.point, p.places.len())
+    let sheets = sheets_of(p, local, fine, piece)
+    // A leaf beside a branch is no place where the branch could be.
+    let is_leaf = loose_parts(p, local, piece)
+    let solid: Vec<u32> = [t for t in 0u32..after.to_u32() if !is_leaf[piece[p.point[p.corners[t.to_u64() * 3].to_u64()].to_u64()].to_u64()]]
+    if solid.is_empty() { solid = [t for t in 0u32..after.to_u32()] }
+    // Most patches are one sheet, and then there is one search tree.
+    let alone = sheets.corners.len() == 1 && sheets.corners[0].len() == solid.len() * 3
+    let all = Nearest.new(if alone { [] } else { [p.corners[(i % 3) + solid[i / 3].to_u64() * 3] for i in 0..solid.len() * 3] }, local.positions)
     let found: Vec<(f32, u32, u32)> = []
     let hint = NONE
     for i in 0..witnesses.len() {
-        let hit = near.find(witnesses[i], hint)
+        let hit = if alone { sheets.near[0].find(witnesses[i], hint) } else { all.find(witnesses[i], hint) }
         hint = hit.slot
-        found.push((hit.distance_sq, part_of[hit.triangle.to_u64()], i.to_u32()))
+        found.push((hit.distance_sq, part_of[solid[hit.triangle.to_u64()].to_u64()], i.to_u32()))
         worst = std.f32.max(worst, hit.distance_sq.sqrt())
     }
     if found.len() > MAX_WITNESSES {
         found.sort_unstable_by { a, b => b.0.to_bits().cmp(a.0.to_bits()).then(a.2.cmp(b.2)) }
         found.truncate(MAX_WITNESSES)
     }
+    // Loose parts have no surface that could be compared. Their size speaks for them.
+    let firm: Vec<u32> = []
+    for t in 0..fine.len() / 3 { if !thinned.loose[fine[t * 3].to_u64()] { for k in 0..3 { firm.push(fine[t * 3 + k]) } } }
+    worst = shading_error(local, firm, p, piece, sheets, s.options.shading, worst, s.extent)
+    // From the coarser surface to the source. It is the slowest measure, and it stops early where the
+    // error stays below what the others found, so it comes last.
+    let meter = Meter { todo: [], cut_off: [], hint: NONE }
+    for t in 0..after {
+        if !p.moved[t] { continue }
+        let a = local.positions[p.corners[t * 3].to_u64()]
+        let b = local.positions[p.corners[t * 3 + 1].to_u64()]
+        let c = local.positions[p.corners[t * 3 + 2].to_u64()]
+        raise_error(mut meter, s.past[0], a, b, c, mut worst)
+    }
     for f in found { drafts[f.1.to_u64()].witnesses.push(witnesses[f.2.to_u64()]) }
 
     // The error and the sphere are strictly larger than those inside, by more than the rounding in
     // `View.pixels_of`. So no group is replaced before the groups that made its clusters.
+    let fresh = Mesh {}
+    for v in old_vertices..local.positions.len() {
+        let _ = fresh.vertex(local.positions[v], local.normals[v], local.uvs[v])
+        if local.joints.len() > 0 {
+            fresh.joints.push(local.joints[v])
+            fresh.weights.push(local.weights[v])
+        }
+    }
+    if fresh.positions.len() > 0 {
+        let grown: Vec<Sphere> = [Sphere { center: x } for x in fresh.positions]
+        spheres.push(Sphere.around(grown))
+    }
+    let places: Vec<u32> = [p.places[p.point[v].to_u64()] for v in old_vertices..p.vertices.len()]
     let sphere = Sphere.around(spheres)
     .Some(Coarser {
-        drafts
-        error: std.f32.max(worst + s.rounding, inner * 1.00001)
+        drafts, inner, slides: move slides, fresh, places
+        error: worst + s.rounding
         sphere: Sphere { center: sphere.center, radius: sphere.radius * 1.00001 + s.rounding }
     })
+}
+
+/// The vertices of a patch as a mesh without triangles.
+priv fn Shop.local_mesh(s: Shop, p: Patch) -> Mesh {
+    let m = s.h.mesh
+    let bends = m.joints.len() > 0
+    Mesh {
+        positions: [m.positions[v.to_u64()] for v in p.vertices], normals: [m.normals[v.to_u64()] for v in p.vertices], uvs: [m.uvs[v.to_u64()] for v in p.vertices]
+        joints: if bends { [m.joints[v.to_u64()] for v in p.vertices] } else { [] }, weights: if bends { [m.weights[v.to_u64()] for v in p.vertices] } else { [] }
+    }
+}
+
+/// How a cluster turns into what the simplified patch made of it.
+priv fn Shop.slide(s: Shop, cluster: u32, p: Patch, local: Mesh) -> Slide {
+    let c = s.h.clusters[cluster.to_u64()]
+    let at = renumber(p.vertices.len())
+    for i in 0..p.vertices.len() { let _ = number_of(mut at, p.vertices[i], i.to_u32()) }
+    let first = c.first_vertex.to_u64()
+    let targets: Vec<u32> = []
+    let points: Vec<Sphere> = []
+    for i in first..first + c.vertex_count.to_u64() {
+        let v = s.h.vertices[i]
+        let end = p.became[number_of(mut at, v, 0).to_u64()].to_u64()
+        targets.push(p.vertices[end])
+        points.push(Sphere { center: s.h.mesh.positions[v.to_u64()] })
+        points.push(Sphere { center: local.positions[end] })
+    }
+    let from_: Vec<math.Vec3> = []
+    let to: Vec<math.Vec3> = []
+    for i in c.first_triangle.to_u64()..(c.first_triangle + c.triangle_count).to_u64() {
+        let t = Triangle.of_word(s.h.triangles[i])
+        for k in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] {
+            from_.push(points[k * 2].center)
+            to.push(points[k * 2 + 1].center)
+        }
+    }
+    Slide { targets, swept: Sphere.around(points), cone: Cone.around_slide(from_, to) }
 }
 
 /// Moves the clusters of each group next to each other.

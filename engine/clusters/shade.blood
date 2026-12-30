@@ -1,0 +1,180 @@
+/// How much a coarser surface changes what light and textures show, as a distance.
+///
+/// A change of shading is seen only when it fills some pixels. Bumps that a coarser level loses are
+/// invisible once several of them share a pixel, and a slope that turns as a whole is visible from
+/// far away. So this does not take the largest difference of two normals. It finds the size of a
+/// pixel from which on the mean over a few pixels stays below a limit, everywhere on the patch.
+namespace clusters
+
+/// What the error of a coarser level counts beside the distance between the surfaces.
+@derive(Copy)
+pub struct Shading {
+    /// The most that the mean normal of a box of 4 by 4 pixels may change, as a length between unit
+    /// vectors. 0 does not count normals.
+    pub normal: f32 = 0.2
+    /// How many pixels a texture may slide over the surface. 0 does not count textures.
+    pub slide: f32 = 2.0
+    /// For a mesh that bends: how far two joints carry a point apart, as a share of the mesh's size. A
+    /// coarser level that mixes joints in another way is off by its share of that. A pose that bends
+    /// more than usual needs more.
+    pub bend: f32 = 0.05
+}
+
+/// One look at the finer surface: where, how much area it stands for, and how the normal differs.
+@derive(Copy)
+priv struct Look { at: math.Vec3, area: f32, change: math.Vec3 }
+
+/// Pixels along the side of the box that a mean is taken over.
+priv const BOX_PIXELS: f32 = 4.0
+
+/// The error that shading adds: at least `least`. `fine` holds three vertices per triangle of the
+/// finer surface, `p` says what became of them, and `sheets` has the coarser one. `part` names the
+/// part of each point.
+priv fn shading_error(m: Mesh, fine: Vec<u32>, p: Patch, part: Vec<u32>, sheets: Sheets, how: Shading, least: f32, size: f32) -> f32 {
+    let bends = m.joints.len() > 0 && how.bend > 0.0
+    if how.normal <= 0.0 && how.slide <= 0.0 && !bends { return least }
+    let torn: f32 = 0.0
+    let looks: Vec<Look> = Vec.with_capacity(fine.len() / 3)
+    let slides: Vec<(f32, f32)> = []
+    let hint = NONE
+    let last = NONE
+    let whole: f32 = 0.0
+    for t in 0..fine.len() / 3 {
+        let v = [fine[t * 3].to_u64(), fine[t * 3 + 1].to_u64(), fine[t * 3 + 2].to_u64()]
+        let a = m.positions[v[0]]
+        let side = m.positions[v[1]].sub(a)
+        let other = m.positions[v[2]].sub(a)
+        let area = side.cross(other).length() * 0.5
+        if !(area > 0.0) { continue }
+        let at = a.add(side.scale(1.0 / 3.0)).add(other.scale(1.0 / 3.0))
+        let ends = [p.became[v[0]].to_u64(), p.became[v[1]].to_u64(), p.became[v[2]].to_u64()]
+        if ends == v {
+            // The triangle is still there.
+            looks.push(Look { at, area, change: math.Vec3.ZERO })
+            whole += area
+            if how.slide > 0.0 { slides.push((0.0, area)) }
+            continue
+        }
+        let moved = if ends[0] != v[0] { ends[0] } else if ends[1] != v[1] { ends[1] } else { ends[2] }
+        let sheet = sheets.index[part[p.point[moved].to_u64()].to_u64()]
+        // A part without a triangle left has nothing to compare. Its vertices witness that it is gone.
+        if sheet == NONE || sheets.corners[sheet.to_u64()].is_empty() { continue }
+        let coarse = sheets.corners[sheet.to_u64()].view_of()
+        let hit = sheets.near[sheet.to_u64()].find(at, if sheet == last { hint } else { NONE })
+        hint = hit.slot
+        last = sheet
+        let c = hit.triangle.to_u64() * 3
+        let k = [coarse[c].to_u64(), coarse[c + 1].to_u64(), coarse[c + 2].to_u64()]
+        let share = shares_of(at, m.positions[k[0]], m.positions[k[1]], m.positions[k[2]])
+        let old = m.normals[v[0]].add(m.normals[v[1]]).add(m.normals[v[2]]).normalize_or_zero()
+        let new = m.normals[k[0]].scale(share[0]).add(m.normals[k[1]].scale(share[1])).add(m.normals[k[2]].scale(share[2])).normalize_or_zero()
+        looks.push(Look { at, area, change: new.sub(old) })
+        whole += area
+        if bends {
+            let was = no_binding()
+            let is_ = no_binding()
+            for i in 0..3 {
+                add_binding(mut was, m.joints[v[i]], m.weights[v[i]], 1.0 / 3.0)
+                add_binding(mut is_, m.joints[k[i]], m.weights[k[i]], share[i])
+            }
+            torn = std.f32.max(torn, between_bindings(was, is_))
+        }
+        if how.slide <= 0.0 { continue }
+        let ua = m.uvs[v[0]]
+        let ub = m.uvs[v[1]].sub(ua)
+        let uc = m.uvs[v[2]].sub(ua)
+        let fastest = texture_speed(side, other, ub, uc)
+        if !(fastest > 0.0) { continue }
+        let was = ua.add(ub.scale(1.0 / 3.0)).add(uc.scale(1.0 / 3.0))
+        let is_ = m.uvs[k[0]].scale(share[0]).add(m.uvs[k[1]].scale(share[1])).add(m.uvs[k[2]].scale(share[2]))
+        slides.push((is_.distance(was) / fastest, area))
+    }
+    let error = std.f32.max(least, torn * how.bend * size)
+    if how.slide > 0.0 && slides.len() > 0 {
+        // Beside a seam the nearest coarse triangle can belong to another part of the texture. Those
+        // few looks say nothing, so the largest fiftieth of the area does not count.
+        slides.sort_by { x, y => x.0.to_bits().cmp(y.0.to_bits()) }
+        let room = whole * 0.98
+        for s in slides {
+            room -= s.1
+            if room < 0.0 { break }
+            error = std.f32.max(error, s.0 / how.slide)
+        }
+    }
+    if how.normal <= 0.0 || looks.is_empty() { return error }
+    // Ever larger pixels, until the change is gone in the mean. A patch has a few thousand looks, so
+    // boxes as large as the patch are the end.
+    let start = std.f32.max(error, 1.0e-20)
+    if worst_mean(looks, start * BOX_PIXELS) <= how.normal { return error }
+    let pixel = std.f32.max(start * 1.25, whole.sqrt() * 0.002)
+    for _ in 0..23 {
+        if worst_mean(looks, pixel * BOX_PIXELS) <= how.normal { break }
+        pixel *= 1.25
+    }
+    pixel
+}
+
+/// How much a texture coordinate changes at most per unit of the surface, over all directions. Where a
+/// texture is stretched thin, the direction in which it is not is the one that shows a slide.
+priv fn texture_speed(a: math.Vec3, b: math.Vec3, ua: math.Vec2, ub: math.Vec2) -> f32 {
+    let n = a.cross(b)
+    let square = n.dot(n)
+    if !(square > 0.0) { return 0.0 }
+    let g1 = b.cross(n).scale(1.0 / square)
+    let g2 = n.cross(a).scale(1.0 / square)
+    let u = g1.scale(ua.x).add(g2.scale(ub.x))
+    let v = g1.scale(ua.y).add(g2.scale(ub.y))
+    // The larger eigenvalue of the two by two matrix of their products.
+    let p = u.dot(u)
+    let q = v.dot(v)
+    let r = u.dot(v)
+    ((p + q) * 0.5 + ((p - q) * (p - q) * 0.25 + r * r).sqrt()).sqrt()
+}
+
+/// The largest mean change over boxes of the given side. A box that the patch covers in part counts
+/// as if the rest did not change. A second grid, half a box off, sees what the first one cuts.
+priv fn worst_mean(looks: Vec<Look>, side: f32) -> f32 {
+    let mask = table_mask(looks.len())
+    let used = Vec.filled(mask + 1, false)
+    let cells: Vec<[i32; 3]> = Vec.filled(mask + 1, [0, 0, 0])
+    let sum: Vec<math.Vec3> = Vec.filled(mask + 1, math.Vec3.ZERO)
+    let area: Vec<f32> = Vec.filled(mask + 1, 0.0)
+    let worst: f32 = 0.0
+    for shift in [0.0f32, 0.5] {
+        for x in mut used { x = false }
+        for i in 0..looks.len() {
+            let cell = cell_of(looks[i].at, side, shift)
+            let slot = mix(mix(mix(5, cell[0].to_u32()), cell[1].to_u32()), cell[2].to_u32()).to_u64() & mask
+            while used[slot] && cells[slot] != cell { slot = (slot + 1) & mask }
+            if !used[slot] {
+                used[slot] = true
+                cells[slot] = cell
+                sum[slot] = math.Vec3.ZERO
+                area[slot] = 0.0
+            }
+            sum[slot] = sum[slot].add(looks[i].change.scale(looks[i].area))
+            area[slot] += looks[i].area
+        }
+        for k in 0..used.len() {
+            if used[k] { worst = std.f32.max(worst, sum[k].length() / std.f32.max(area[k], side * side)) }
+        }
+    }
+    worst
+}
+
+@inline
+priv fn cell_of(p: math.Vec3, side: f32, shift: f32) -> [i32; 3] {
+    [(p.x / side + shift).floor().to_i32(), (p.y / side + shift).floor().to_i32(), (p.z / side + shift).floor().to_i32()]
+}
+
+/// The barycentric coordinates of the point of a triangle's plane nearest to `p`, kept inside.
+priv fn shares_of(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> [f32; 3] {
+    let n = b.sub(a).cross(c.sub(a))
+    let square = n.dot(n)
+    if !(square > 0.0) { return [1.0, 0.0, 0.0] }
+    let u = c.sub(b).cross(p.sub(b)).dot(n) / square
+    let v = a.sub(c).cross(p.sub(c)).dot(n) / square
+    let x = std.num.clamp(u, 0.0, 1.0)
+    let y = std.num.clamp(v, 0.0, 1.0 - x)
+    [x, y, 1.0 - x - y]
+}

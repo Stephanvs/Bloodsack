@@ -21,6 +21,9 @@ pub struct Care {
     pub uv: f32 = 0.25
     /// The price of a border, a seam or a material line that moves, relative to a surface that does.
     pub line: f32 = 4.0
+    /// The price of a vertex that moves onto one with other joints, as a share of the patch's mean
+    /// edge. Such a collapse looks right at rest and tears when the mesh bends.
+    pub joint: f32 = 0.5
 }
 
 /// A piece of surface with its own vertex numbers.
@@ -33,6 +36,8 @@ pub struct Patch {
     pub places: Vec<u32> = []
     /// Whether another patch uses the point too.
     pub shared: Vec<bool> = []
+    /// Points that `simplify` leaves alone although no other patch uses them. Empty for none.
+    pub held: Vec<bool> = []
     /// Three vertices per triangle.
     pub corners: Vec<u32> = []
     pub materials: Vec<u32> = []
@@ -40,6 +45,9 @@ pub struct Patch {
     pub moved: Vec<bool> = []
     /// The points that `simplify` removed.
     pub removed: Vec<u32> = []
+    /// For each vertex, the one that `simplify` moved it onto in the end, or itself. When all
+    /// vertices are at those places, the old triangles form exactly the new surface.
+    pub became: Vec<u32> = []
 }
 
 /// A small map from one `u32` to another, for renumbering.
@@ -120,13 +128,21 @@ priv struct Simplifier {
     at: Vec<Point>
     values: Vec<[f64; 5]>
     normal: Vec<Point>
+    /// The joints and weights of each vertex, or nothing.
+    joints: Vec<(u32, u32)>
+    joint_scale: f64
     point: Vec<u32>
     corners: Vec<u32>
     materials: Vec<u32>
     shared: Vec<bool>
+    held: Vec<bool>
     dead: Vec<bool>
     moved: Vec<bool>
     gone: Vec<bool>
+    /// The vertex that each vertex was moved onto last, and a vertex at the place that each point
+    /// was moved to.
+    became: Vec<u32>
+    left_for: Vec<u32>
     role: Vec<Role>
     /// The corners at each point, as linked lists.
     head: Vec<u32>
@@ -179,6 +195,18 @@ pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
     p.corners = corners
     p.materials = materials
     for u in 0..s.gone.len() { if s.gone[u] { p.removed.push(u.to_u32()) } }
+    p.became = [s.end_of(v.to_u32()) for v in 0..s.point.len()]
+}
+
+/// Follows a vertex through every collapse.
+priv fn Simplifier.end_of(s: Simplifier, vertex: u32) -> u32 {
+    let v = vertex
+    while s.gone[s.point[v.to_u64()].to_u64()] {
+        // A vertex whose triangles were gone before its point moved has no place of its own. Any
+        // vertex at the new place will do, because its triangles have no area there.
+        v = if s.became[v.to_u64()] != v { s.became[v.to_u64()] } else { s.left_for[s.point[v.to_u64()].to_u64()] }
+    }
+    v
 }
 
 priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
@@ -190,13 +218,18 @@ priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
         at: Vec.filled(points, Point { x: 0.0, y: 0.0, z: 0.0 })
         values: Vec.with_capacity(p.vertices.len())
         normal: [Point.of(m.normals[v.to_u64()]) for v in p.vertices]
+        joints: if m.joints.is_empty() { [] } else { [(m.joints[v.to_u64()], m.weights[v.to_u64()]) for v in p.vertices] }
+        joint_scale: 0.0
         point: p.point.clone()
         corners: p.corners.clone()
         materials: p.materials.clone()
         shared: p.shared.clone()
+        held: p.held.clone()
         dead: Vec.filled(p.materials.len(), false)
         moved: Vec.filled(p.materials.len(), false)
         gone: Vec.filled(points, false)
+        became: [v.to_u32() for v in 0..p.vertices.len()]
+        left_for: Vec.filled(points, NONE)
         role: Vec.filled(points, Role.Free)
         head: Vec.filled(points, NONE)
         tail: Vec.filled(points, NONE)
@@ -237,6 +270,7 @@ priv fn Simplifier.weigh(mut s: Simplifier, p: Patch, m: Mesh, care: Care) {
         slide += m.uvs[p.vertices[a].to_u64()].distance(m.uvs[p.vertices[b].to_u64()]).to_f64()
     }
     let normal_scale = care.normal.to_f64() * length / std.num.max(p.corners.len(), 1).to_f64()
+    s.joint_scale = care.joint.to_f64() * length / std.num.max(p.corners.len(), 1).to_f64()
     let uv_scale = if slide > 0.0 { care.uv.to_f64() * length / slide } else { 0.0 }
     for v in p.vertices {
         let n = m.normals[v.to_u64()]
@@ -279,7 +313,7 @@ priv fn Simplifier.weigh(mut s: Simplifier, p: Patch, m: Mesh, care: Care) {
 priv fn Simplifier.role_of(mut s: Simplifier, u: u32, care: Care) -> Role {
     s.load(u)
     let lines: u32 = 0
-    let fixed = s.shared[u.to_u64()]
+    let fixed = s.shared[u.to_u64()] || (s.held.len() > 0 && s.held[u.to_u64()])
     for k in s.spokes {
         if k.triangles > 2 { fixed = true }
         if !k.is_line() { continue }
@@ -424,6 +458,12 @@ priv fn Simplifier.price(s: Simplifier, u: u32, e: Spoke) -> f32 {
     let fit = s.fit[e.near_a.to_u64()].at(p, s.values[e.far_a.to_u64()])
     if e.near_b != e.near_a { fit += s.fit[e.near_b.to_u64()].at(p, s.values[e.far_b.to_u64()]) }
     let cost = (a.at(p) + b.at(p) + fit) / (a.area + b.area) + s.sag(e)
+    if s.joints.len() > 0 {
+        let from_ = s.joints[e.near_a.to_u64()]
+        let to = s.joints[e.far_a.to_u64()]
+        let change = binding_change(from_.0, from_.1, to.0, to.1).to_f64() * s.joint_scale
+        cost += change * change
+    }
     std.f64.max(cost, 0.0).to_f32()
 }
 
@@ -524,6 +564,9 @@ priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
             s.corners[c.to_u64()] = if s.corners[c.to_u64()] == e.near_a { e.far_a } else { e.far_b }
         }
     }
+    s.became[e.near_a.to_u64()] = e.far_a
+    if e.near_b != e.near_a { s.became[e.near_b.to_u64()] = e.far_b }
+    s.left_for[i] = e.far_a
     let moved = s.surface[i]
     s.surface[j].add(moved)
     let fit = s.fit[e.near_a.to_u64()]

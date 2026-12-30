@@ -15,7 +15,7 @@ void clear_cs(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID)
     if (id.x == PRESSURE) {
         float pressure = max(asfloat(tally[PRESSURE]), 1);
         float full = max(
-            tally[VISIBLE * 4 + 3] / float(frame.capacity.x),
+            max(tally[VISIBLE * 4 + 3] / float(frame.capacity.x), tally[CUT_VISIBLE * 4 + 3] / float(frame.more.y)),
             max(tally[CHUNKS * 4 + 3], tally[LATE_CHUNKS * 4 + 3]) / float(frame.capacity.y));
         if (tally[OVERFLOW_FRAME] != 0) {
             pressure *= 2;

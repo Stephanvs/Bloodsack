@@ -25,6 +25,11 @@ priv fn check_round_trip(m: clusters.Mesh) fails { clusters.MeshError, clusters.
             least = least.min(h.mesh.uvs[v.to_u64()])
             most = most.max(h.mesh.uvs[v.to_u64()])
         }
+        // The places that vertices blend to share the cluster's steps.
+        for j in c.first_vertex..c.first_vertex + c.vertex_count {
+            least = least.min(h.mesh.uvs[h.targets[j.to_u64()].to_u64()])
+            most = most.max(h.mesh.uvs[h.targets[j.to_u64()].to_u64()])
+        }
         // Two 65534ths, because the step rounds up to a power of two. Half a step is the error.
         let uv_bound = std.f32.max(std.f32.max(most.x - least.x, most.y - least.y) / 65534.0, 0.000002) * 1.01
         for k in 0..corners.len() {
@@ -147,4 +152,100 @@ test "a walk over the packed tree reaches every cluster once" {
     }
     assert walked == h.tree.len()
     for m in met { assert m == 1 }
+}
+
+/// The triangles of some clusters by the places of their corners, without those that have no area.
+/// Each starts at its lowest corner, and the list is sorted.
+priv fn solid(p: clusters.Packed, chosen: Vec<u64>, blend: u32) -> Vec<[u32; 9]> {
+    let out: Vec<[u32; 9]> = []
+    for i in chosen {
+        for t in 0..p.sizes(i).0 {
+            let k = [key_of(p.pull(i, t * 3, blend).position), key_of(p.pull(i, t * 3 + 1, blend).position), key_of(p.pull(i, t * 3 + 2, blend).position)]
+            if k[0] == k[1] || k[1] == k[2] || k[2] == k[0] { continue }
+            let first: u64 = if k[0] < k[1] && k[0] < k[2] { 0 } else if k[1] < k[2] { 1 } else { 2 }
+            let a = k[first]
+            let b = k[(first + 1) % 3]
+            let c = k[(first + 2) % 3]
+            out.push([a.0, a.1, a.2, b.0, b.1, b.2, c.0, c.1, c.2])
+        }
+    }
+    out.sort_by { a, b => order_of(a, b) }
+    out
+}
+
+priv fn order_of(a: [u32; 9], b: [u32; 9]) -> std.Ordering {
+    for i in 0..9 { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    .Equal
+}
+
+/// A place as whole numbers that sort. No mesh here reaches farther than 1000 units.
+priv fn key_of(p: math.Vec3) -> (u32, u32, u32) {
+    (whole(p.x), whole(p.y), whole(p.z))
+}
+
+priv fn whole(x: f32) -> u32 { ((x.to_f64() + 1000.0) * 1048576.0).round().to_u32() }
+
+/// Blended all the way, a group is triangle for triangle what replaces it. On the way there it stays
+/// inside its bounds, and no triangle leaves the cone.
+priv fn check_blend(m: clusters.Mesh) fails { clusters.MeshError, clusters.PackError } {
+    let h = hierarchy(m)?
+    let p = clusters.pack(h)?
+    let made: Vec<Vec<u64>> = [[] for _ in h.groups]
+    for i in 0..h.clusters.len() { if h.clusters[i].made_by != clusters.NONE { made[h.clusters[i].made_by.to_u64()].push(i) } }
+    let cones: u64 = 0
+    for g in 0..h.groups.len() {
+        let old: Vec<u64> = [i.to_u64() for i in h.groups[g].first..h.groups[g].first + h.groups[g].count]
+        assert solid(p, old, 255) == solid(p, made[g], 0)
+        assert h.groups[g].inner < h.groups[g].error
+    }
+    for i in 0..h.clusters.len() {
+        let c = h.clusters[i]
+        if c.cone.cutoff < 1.0 { cones += 1 }
+        for blend in [0u32, 64, 128, 200, 255] {
+            for t in 0..p.sizes(i).0 {
+                let a = p.pull(i, t * 3, blend).position
+                let b = p.pull(i, t * 3 + 1, blend).position
+                let d = p.pull(i, t * 3 + 2, blend).position
+                for x in [a, b, d] { assert x.distance(c.swept.center) <= c.swept.radius + p.position_step }
+                let n = b.sub(a).cross(d.sub(a))
+                // A sliver's direction is lost in the rounding of its corners.
+                if c.cone.cutoff >= 1.0 || n.length() <= p.position_step * 200.0 * (b.distance(a) + d.distance(a)) { continue }
+                let room = n.normalize_or_zero().dot(c.cone.axis) - (1.0 - c.cone.cutoff * c.cone.cutoff).sqrt()
+                assert room >= -0.02
+            }
+        }
+    }
+    // Cards face every way, so a crown has none.
+    assert cones >= 3 || h.mesh.triangle_count() % 2 == 0
+}
+
+test "a blended knot becomes the coarser level" { check_blend(knot(200, 16))? }
+test "a blended crate with seams and materials becomes the coarser level" { check_blend(crate_box(20))? }
+test "a blended sheet with holes becomes the coarser level" { check_blend(sheet(60))? }
+
+test "a cluster starts unblended and is fully blended when it leaves" {
+    let h = hierarchy(terrain(60, 4))?
+    let p = clusters.pack(h)?
+    let box = h.mesh.bounds()
+    let met: u64 = 0
+    // Walk away in steps of a five hundredth of the way.
+    let last: Map<u64, u32> = Map.new()
+    for step in 0..900 {
+        let away = 2.0 * std.f32.exp2(step.to_f32() / 100.0)
+        let v = clusters.View.looking(box.center().add(math.Vec3.new(0.3, 0.9, 0.3).scale(away)), box.center())
+        let now: Map<u64, u32> = Map.new()
+        for c in h.cut(v) {
+            let blend = p.blend(v, c.to_u64())
+            now.insert(c.to_u64(), blend)
+            if step > 0 && last.lookup(c.to_u64()) is .None {
+                assert blend <= 12
+                met += 1
+            }
+        }
+        if step > 0 {
+            for c in last.keys_view() { if now.lookup(c) is .None { assert (last.lookup(c) ?? 0) >= 230 } }
+        }
+        last = now
+    }
+    assert met > 20
 }

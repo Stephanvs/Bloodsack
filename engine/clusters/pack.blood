@@ -8,12 +8,12 @@
 ///
 /// | Offset | Type | What |
 /// |---|---|---|
-/// | 0 | 3 f32, f32 | centre and radius of the sphere around the vertices |
+/// | 0 | 3 f32, f32 | centre and radius of a sphere around the vertices, also while they blend |
 /// | 16 | 3 f32, f32 | sphere of the group that made the cluster. Zero at level 0 |
 /// | 32 | 3 f32, f32 | sphere of the group that replaces it. Zero when there is none |
 /// | 48 | f32 | error of the group that made it. 0 at level 0 |
 /// | 52 | f32 | error of the group that replaces it. Infinity when there is none |
-/// | 56 | u32 | cone. Bits 0 to 7 and 8 to 15: octahedral axis. Bits 16 to 23: cutoff times 255, and 255 means never cull. Bits 24 to 31: level |
+/// | 56 | u32 | cone. Bits 0 to 7 and 8 to 15: octahedral axis. Bits 16 to 23: cutoff times 255, and 255 means never cull. Bits 24 to 28: level. Bits 29 to 31: how early it may blend, see `BLEND_STARTS` |
 /// | 60 | u32 | place. Bits 0 to 12: offset in the page, in units of 16 bytes. Bits 13 to 31: page |
 ///
 /// **Node**, `NODE_BYTES` (48) per node of `Hierarchy.tree`.
@@ -28,19 +28,22 @@
 /// | 44 | u32 | 1 in a leaf, else 0 |
 ///
 /// **Page**, `PAGE_BYTES` (131072) each. A page is the unit of streaming. It holds clusters, each
-/// at a multiple of 16 bytes, and the clusters of one group are always in one page. A cluster with
-/// T triangles and V vertices is laid out like this.
+/// at a multiple of 16 bytes, and the clusters of one group are always in one page. A cluster has T
+/// triangles, V vertices of its own, and X more places that some of its vertices move to when it
+/// blends into the coarser level. It has B words of blending: a quarter of V rounded up, or none in
+/// a cluster that nothing replaces.
 ///
 /// | Offset | Type | What |
 /// |---|---|---|
 /// | 0 | 3 i32 | origin of the positions, in steps of `position_step` |
-/// | 12 | u32 | bits 0 to 7: V. Bits 8 to 15: T. Bits 16 to 20, 21 to 25 and 26 to 30: bits per x, y and z |
+/// | 12 | u32 | bits 0 to 7: V. Bits 8 to 15: T. Bits 16 to 20, 21 to 25 and 26 to 30: bits per x, y and z. Bit 31: 1 when it can blend |
 /// | 16 | 2 i32 | origin of the texture coordinates, in steps of 2^e |
 /// | 24 | u32 | the cluster's record |
-/// | 28 | u32 | bits 0 to 10: material of the first triangle. Bit 11: 1 when there are others. Bits 16 to 23: e + 128 |
+/// | 28 | u32 | bits 0 to 10: material of the first triangle. Bit 11: 1 when there are others. Bit 12: 1 when joints bend it. Bits 16 to 23: e + 128. Bits 24 to 31: X |
 /// | 32 | T u32 | triangles. Bits 0 to 6, 7 to 13 and 14 to 20: vertices. Bits 21 to 31: material |
-/// | 32 + 4 T | V times 2 u32 | octahedral normal, then texture coordinate. Each is two 16-bit halves, the first one low |
-/// | 32 + 4 T + 8 V | bits | positions. Vertex i starts at bit i * (x bits + y bits + z bits), and holds x, y and z from the lowest bit up |
+/// | 32 + 4 T | B u32 | one byte per vertex, lowest first: the vertex or the extra place that it becomes |
+/// | 32 + 4 (T + B) | V + X times S u32 | octahedral normal, then texture coordinate. Each is two 16-bit halves, the first one low. When joints bend the cluster, S is 4 and not 2, and its four joints and their weights follow, a byte each |
+/// | 32 + 4 (T + B + S (V + X)) | bits | positions. Vertex i starts at bit i * (x bits + y bits + z bits), and holds x, y and z from the lowest bit up |
 ///
 /// One unused word follows the positions, so a reader may always load the word after the one that a
 /// field starts in. A field has 21 bits at most, so two words always hold it.
@@ -51,6 +54,23 @@ namespace clusters
 
 pub const RECORD_BYTES: u64 = 64
 pub const NODE_BYTES: u64 = 48
+
+/// How many times over the threshold the error of the coarser level still is when a cluster starts
+/// to blend into it. A cluster has the largest of these that is below the ratio of that error to the
+/// one before it, so a cluster never appears half blended.
+pub const BLEND_STARTS: [f32; 8] = [1.0, 1.04, 1.1, 1.2, 1.3, 1.4, 1.5, 2.0]
+
+/// One over each of `BLEND_STARTS`. They are written out, because a GPU may round a division in
+/// another way.
+priv const BLEND_SHARES: [f32; 8] = [1.0, 0.96153843, 0.9090909, 0.8333333, 0.7692308, 0.71428573, 0.6666667, 0.5]
+
+/// Whether the error of the coarser level is so near the threshold that a cluster blends. `code` is
+/// the cluster's place in `BLEND_STARTS`. It multiplies and compares only, so a shader agrees to the
+/// last bit.
+pub fn View.is_blending(v: View, s: Sphere, error: f32, code: u32) -> bool {
+    let share = std.f32.max(BLEND_SHARES[code.to_u64()], 1.0 / v.blend)
+    share < 1.0 && v.fits(s, error * share)
+}
 pub const PAGE_BYTES: u64 = 131072
 priv const RECORD_WORDS: u64 = 16
 priv const NODE_WORDS: u64 = 12
@@ -67,6 +87,14 @@ pub struct Packed {
     pub position_step: f32
     /// For each cluster, the page with the finer clusters it was made from, or `NONE` at level 0.
     pub finer: Vec<u32>
+    /// For each cluster, the cone that holds until it starts to blend, packed like the one in its record.
+    pub still: Vec<u32>
+    /// For each cluster of a mesh that bends, up to `MAX_LIMBS` joints in two words, a byte each, and
+    /// `NO_JOINT` for none. Two full words mean that it has more. Empty for other meshes.
+    pub limbs: Vec<u32>
+    /// For each joint, a sphere around the vertices that it moves, at rest. The radius is below 0 when
+    /// it moves none. Empty for meshes that do not bend.
+    pub joints: Vec<Sphere>
     /// For each page, the pages that must be loaded before it. The first page needs none.
     pub needs: Vec<Vec<u32>>
 }
@@ -100,7 +128,8 @@ pub fn pack(h: Hierarchy, precision: f32 = 0.0) -> Packed fails { PackError } {
     let wanted = if precision > 0.0 { power_above(precision * 0.5000001) } else { power_above(longest / 65536.0) }
     // Whole numbers of steps up to 2^24 are exact in 32 bits.
     let step = std.f32.max(wanted, power_above(farthest / 8388608.0))
-    let p = Packed { records: Vec.filled(h.clusters.len() * RECORD_WORDS, 0u32), nodes: [], pages: [], position_step: step, finer: Vec.filled(h.clusters.len(), NONE), needs: [] }
+    let p = Packed { records: Vec.filled(h.clusters.len() * RECORD_WORDS, 0u32), nodes: [], pages: [], position_step: step, finer: Vec.filled(h.clusters.len(), NONE), still: [pack_cone(c.still) for c in h.clusters], limbs: [], joints: joint_spheres(h.mesh, step), needs: [] }
+    if h.mesh.joints.len() > 0 { for c in h.clusters { for w in limbs_of(h, c) { p.limbs.push(w) } } }
 
     // The coarsest clusters come first, so that the first page alone draws the whole mesh.
     let at: u64 = 0
@@ -179,13 +208,22 @@ priv fn Packed.write_record(mut p: Packed, h: Hierarchy, i: u64) {
     let c = h.clusters[i]
     let words: Vec<u32> = []
     // The packed vertices are up to 0.87 steps from where the sphere was measured.
-    push_sphere(mut words, Sphere { center: c.bounds.center, radius: c.bounds.radius + p.position_step })
+    push_sphere(mut words, Sphere { center: c.swept.center, radius: c.swept.radius + p.position_step })
     push_sphere(mut words, if c.made_by == NONE { Sphere {} } else { h.groups[c.made_by.to_u64()].sphere })
     push_sphere(mut words, if c.group == NONE { Sphere {} } else { h.groups[c.group.to_u64()].sphere })
     words.push(h.error_of(i.to_u32()).to_bits())
     words.push((if c.group == NONE { std.f32.INFINITY } else { h.groups[c.group.to_u64()].error }).to_bits())
-    words.push(pack_cone(c.cone) | (c.level << 24))
+    words.push(pack_cone(c.cone) | (c.level << 24) | (blend_start(h, c) << 29))
     for k in 0..words.len() { p.records[i * RECORD_WORDS + k] = words[k] }
+}
+
+/// The place in `BLEND_STARTS` for a cluster.
+priv fn blend_start(h: Hierarchy, c: Cluster) -> u32 {
+    if c.group == NONE { return 0 }
+    let g = h.groups[c.group.to_u64()]
+    let k: u32 = 7
+    while k > 0 && BLEND_STARTS[k.to_u64()] * g.inner > g.error { k -= 1 }
+    k
 }
 
 @inline
@@ -268,7 +306,20 @@ priv fn bits_for(range: u32) -> u32 {
 /// Writes one cluster the way the page table above says.
 priv fn pack_cluster(h: Hierarchy, cluster: u64, step: f32, mut out: Vec<u32>) fails { PackError } {
     let c = h.clusters[cluster]
-    let vertices = h.vertices.view_of()[c.first_vertex.to_u64()..(c.first_vertex + c.vertex_count).to_u64()]
+    let vertices = h.vertices.view_of()[c.first_vertex.to_u64()..(c.first_vertex + c.vertex_count).to_u64()].to_vec()
+    let blends = c.group != NONE
+    let becomes: Vec<u32> = []
+    if blends {
+        let at = renumber(vertices.len() * 2)
+        for i in 0..vertices.len() { let _ = number_of(mut at, vertices[i], i.to_u32()) }
+        for i in 0..c.vertex_count.to_u64() {
+            let to = h.targets[c.first_vertex.to_u64() + i]
+            let k = number_of(mut at, to, vertices.len().to_u32())
+            if k.to_u64() == vertices.len() { vertices.push(to) }
+            becomes.push(k)
+        }
+    }
+    let more = vertices.len().to_u32() - c.vertex_count
     let lo: [i32; 3] = [std.i32.MAX; 3]
     let hi: [i32; 3] = [std.i32.MIN; 3]
     let uv_lo = math.Vec2.splat(std.f32.INFINITY)
@@ -302,18 +353,27 @@ priv fn pack_cluster(h: Hierarchy, cluster: u64, step: f32, mut out: Vec<u32>) f
     let mixed = false
     for w in words { if w >> 21 != material { mixed = true } }
     for k in 0..3 { out.push(lo[k].to_u32()) }
-    out.push(c.vertex_count | (c.triangle_count << 8) | (bits[0] << 16) | (bits[1] << 21) | (bits[2] << 26))
+    out.push(c.vertex_count | (c.triangle_count << 8) | (bits[0] << 16) | (bits[1] << 21) | (bits[2] << 26) | (if blends { 1u32 << 31 } else { 0 }))
     out.push(uv_x.to_u32())
     out.push(uv_y.to_u32())
     out.push(cluster.to_u32())
-    out.push(material | (if mixed { 1u32 << 11 } else { 0 }) | ((exponent + 128).to_u32() << 16))
+    out.push(material | (if mixed { 1u32 << 11 } else { 0 }) | (if h.mesh.joints.len() > 0 { 1u32 << 12 } else { 0 }) | ((exponent + 128).to_u32() << 16) | (more << 24))
     for w in words { out.push(w) }
+    for i in 0..(becomes.len() + 3) / 4 {
+        let four: u32 = 0
+        for k in 0..std.num.min(becomes.len() - i * 4, 4) { four = four | (becomes[i * 4 + k] << (k * 8).to_u32()) }
+        out.push(four)
+    }
     for v in vertices {
         let uv = h.mesh.uvs[v.to_u64()]
         out.push(pack_direction(h.mesh.normals[v.to_u64()], 16))
         let x = std.num.clamp(steps(uv.x, uv_step) - uv_x, 0, 65535).to_u32()
         let y = std.num.clamp(steps(uv.y, uv_step) - uv_y, 0, 65535).to_u32()
         out.push(x | (y << 16))
+        if h.mesh.joints.len() > 0 {
+            out.push(h.mesh.joints[v.to_u64()])
+            out.push(h.mesh.weights[v.to_u64()])
+        }
     }
     let held: u64 = 0
     let count: u32 = 0
@@ -342,6 +402,9 @@ pub struct Corner {
     pub normal: math.Vec3
     pub uv: math.Vec2
     pub material: u32
+    /// See `Mesh.joints`. 0 in a mesh that does not bend.
+    pub joints: u32 = 0
+    pub weights: u32 = 0
 }
 
 /// Where the words of a cluster start in `pages`.
@@ -357,16 +420,34 @@ pub fn Packed.sizes(p: Packed, cluster: u64) -> (u64, u64) {
 }
 
 /// What a vertex shader does for vertex `index` of a draw of `cluster`. It reads words and does
-/// nothing that a shader cannot.
-pub fn Packed.pull(p: Packed, cluster: u64, index: u64) -> Corner {
+/// nothing that a shader cannot. `blend` runs from 0 for the cluster itself to 255 for the coarser
+/// level that replaces it, see `Packed.blend`.
+pub fn Packed.pull(p: Packed, cluster: u64, index: u64, blend: u32 = 0) -> Corner {
     let at = p.start(cluster)
     let counts = p.pages[at + 3]
-    let triangles = ((counts >> 8) & 255).to_u64()
     let word = p.pages[at + HEAD_WORDS + index / 3]
     let vertex = ((word >> ((index % 3) * 7).to_u32()) & 127).to_u64()
-    let attributes = at + HEAD_WORDS + triangles + vertex * 2
+    let here = p.read_vertex(at, vertex)
+    let material = word >> 21
+    if blend == 0 || counts >> 31 == 0 { return Corner { material, ..here } }
+    let four = p.pages[at + HEAD_WORDS + ((counts >> 8) & 255).to_u64() + vertex / 4]
+    let there = p.read_vertex(at, ((four >> ((vertex % 4) * 8).to_u32()) & 255).to_u64())
+    let k = blend.to_f32() / 255.0
+    Corner {
+        position: here.position.add(there.position.sub(here.position).scale(k))
+        normal: here.normal.add(there.normal.sub(here.normal).scale(k))
+        uv: here.uv.add(there.uv.sub(here.uv).scale(k)), material
+    }
+}
+
+/// Reads one of a cluster's own vertices, or one of the places behind them.
+priv fn Packed.read_vertex(p: Packed, at: u64, vertex: u64) -> Corner {
+    let counts = p.pages[at + 3]
+    let first = at + HEAD_WORDS + ((counts >> 8) & 255).to_u64() + (if counts >> 31 == 1 { ((counts & 255) + 3) / 4 } else { 0 }).to_u64()
+    let size: u64 = if (p.pages[at + 7] >> 12) & 1 == 1 { 4 } else { 2 }
+    let attributes = first + vertex * size
     let bits = [(counts >> 16) & 31, (counts >> 21) & 31, (counts >> 26) & 31]
-    let stream = at + HEAD_WORDS + triangles + (counts & 255).to_u64() * 2
+    let stream = first + ((counts & 255) + (p.pages[at + 7] >> 24)).to_u64() * size
     let bit = vertex.to_u32() * (bits[0] + bits[1] + bits[2])
     let place: [f32; 3] = [0.0; 3]
     for k in 0..3 {
@@ -387,8 +468,80 @@ pub fn Packed.pull(p: Packed, cluster: u64, index: u64) -> Corner {
             (p.pages[at + 4].to_i32() + (uv & 0xFFFF).to_i32()).to_f32() * uv_step,
             (p.pages[at + 5].to_i32() + (uv >> 16).to_i32()).to_f32() * uv_step
         )
-        material: word >> 21
+        material: 0, joints: if size == 4 { p.pages[attributes + 2] } else { 0 }, weights: if size == 4 { p.pages[attributes + 3] } else { 0 }
     }
+}
+
+/// `pull` for a mesh that bends, in a pose. A blending vertex goes from where the pose takes it to
+/// where the pose takes the vertex that it becomes, so the coarser level fits in every pose.
+pub fn Packed.pull_posed(p: Packed, cluster: u64, index: u64, blend: u32, joints: [Joint]) -> Corner {
+    let at = p.start(cluster)
+    let counts = p.pages[at + 3]
+    let word = p.pages[at + HEAD_WORDS + index / 3]
+    let vertex = ((word >> ((index % 3) * 7).to_u32()) & 127).to_u64()
+    let here = posed_corner(p.read_vertex(at, vertex), joints)
+    let material = word >> 21
+    if blend == 0 || counts >> 31 == 0 { return Corner { material, ..here } }
+    let four = p.pages[at + HEAD_WORDS + ((counts >> 8) & 255).to_u64() + vertex / 4]
+    let there = posed_corner(p.read_vertex(at, ((four >> ((vertex % 4) * 8).to_u32()) & 255).to_u64()), joints)
+    let k = blend.to_f32() / 255.0
+    Corner {
+        position: here.position.add(there.position.sub(here.position).scale(k))
+        normal: here.normal.add(there.normal.sub(here.normal).scale(k))
+        uv: here.uv.add(there.uv.sub(here.uv).scale(k)), material
+    }
+}
+
+priv fn posed_corner(c: Corner, joints: [Joint]) -> Corner {
+    Corner { position: bend(joints, c.joints, c.weights, c.position), normal: bend_direction(joints, c.joints, c.weights, c.normal).normalize_or_zero(), ..c }
+}
+
+/// See `Packed.limbs`.
+priv fn limbs_of(h: Hierarchy, c: Cluster) -> [u32; 2] {
+    let found: Vec<u32> = []
+    for i in c.first_vertex..c.first_vertex + c.vertex_count {
+        for v in [h.vertices[i.to_u64()], h.targets[i.to_u64()]] {
+            for k in 0u32..4u32 {
+                let j = (h.mesh.joints[v.to_u64()] >> (k * 8)) & 255
+                if (h.mesh.weights[v.to_u64()] >> (k * 8)) & 255 > 0 && !found.contains(j) { found.push(j) }
+            }
+        }
+    }
+    if found.len() > MAX_LIMBS { return [0xFFFF_FFFF, 0xFFFF_FFFF] }
+    found.sort()
+    let out: [u32; 2] = [0, 0]
+    for k in 0..MAX_LIMBS { out[k / 4] = out[k / 4] | ((if k < found.len() { found[k] } else { NO_JOINT }) << ((k % 4) * 8).to_u32()) }
+    out
+}
+
+/// See `Packed.joints`. The packed vertices are up to 0.87 steps away.
+priv fn joint_spheres(m: Mesh, step: f32) -> Vec<Sphere> {
+    let points: Vec<Vec<Sphere>> = []
+    for v in 0..m.joints.len() {
+        for k in 0u32..4u32 {
+            if (m.weights[v] >> (k * 8)) & 255 == 0 { continue }
+            let j = ((m.joints[v] >> (k * 8)) & 255).to_u64()
+            while points.len() <= j { points.push([]) }
+            points[j].push(Sphere { center: m.positions[v] })
+        }
+    }
+    let out: Vec<Sphere> = []
+    for p in points {
+        let s = Sphere.around(p)
+        out.push(if p.is_empty() { Sphere { radius: -1.0 } } else { Sphere { center: s.center, radius: s.radius + step } })
+    }
+    out
+}
+
+/// How far a cluster of the cut has blended into the coarser level, from 0 to 255. It is 255 when
+/// that level is about to replace it. All clusters of a group ask with the same numbers.
+pub fn Packed.blend(p: Packed, v: View, cluster: u64) -> u32 {
+    let above = std.f32.from_bits(p.record_word(cluster, 13))
+    if !(above < std.f32.INFINITY) { return 0 }
+    let start_ = std.f32.min(BLEND_STARTS[(p.record_word(cluster, 14) >> 29).to_u64()], v.blend)
+    if !v.is_blending(p.sphere(cluster, 8), above, p.record_word(cluster, 14) >> 29) { return 0 }
+    let over = v.pixels_of(p.sphere(cluster, 8), above) / v.threshold
+    (std.num.clamp((start_ - over) / (start_ - 1.0), 0.0, 1.0) * 255.0 + 0.5).to_u32()
 }
 
 priv fn Packed.sphere(p: Packed, cluster: u64, word: u64) -> Sphere { sphere_at(p.records, cluster * RECORD_WORDS + word) }
@@ -425,5 +578,8 @@ pub fn Packed.in_cut(p: Packed, v: View, cluster: u64, loaded: Vec<bool>) -> boo
 /// Whether a cluster of the cut can be seen, from its record alone.
 pub fn Packed.is_visible(p: Packed, v: View, cluster: u64) -> bool {
     let bounds = p.sphere(cluster, 0)
-    v.frames(bounds) && !v.behind(bounds, unpack_cone(p.record_word(cluster, 14)))
+    if !v.frames(bounds) { return false }
+    let above = std.f32.from_bits(p.record_word(cluster, 13))
+    let blends = above < std.f32.INFINITY && v.is_blending(p.sphere(cluster, 8), above, p.record_word(cluster, 14) >> 29)
+    !v.behind(bounds, unpack_cone(if blends { p.record_word(cluster, 14) } else { p.still[cluster] }))
 }

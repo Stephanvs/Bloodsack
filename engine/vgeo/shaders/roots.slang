@@ -1,4 +1,5 @@
-// Lists the root clusters of every instance, each at a place of its own behind the selected ones.
+// Lists the root clusters of every instance, each at a place of its own behind the selected ones: once
+// among those without cut-outs and once among those with. The wrong one of the two stays empty.
 #include "common.slang"
 COMPUTE_UNIFORM(Frame, frame, 0);
 COMPUTE_READ(StructuredBuffer<float4>, instances, 0);
@@ -19,8 +20,13 @@ void roots_cs(uint3 id : SV_DispatchThreadID)
     uint count = models[model + 5];
     for (uint k = 0; k < count; k++) {
         uint place = records[(first + k) * RECORD_WORDS + 15];
-        uint index = frame.capacity.x + more.w + k;
+        uint words = paging[place >> 13] * PAGE_WORDS + (place & 0x1FFF) * 4;
+        bool cut = is_cut(paging[frame.count.z + first + k], more.y);
         // A hidden instance has no matrices, so its clusters point at an empty one.
-        visible[index] = uint4(more.y == 0 ? NONE : id.x, first + k, paging[place >> 13] * PAGE_WORDS + (place & 0x1FFF) * 4, index);
+        bool shown = (more.y & SHOWN) != 0;
+        uint solid_at = frame.capacity.x + more.w + k;
+        uint cut_at = solid_at + frame.count.w + frame.more.y;
+        visible[solid_at] = uint4(shown && !cut ? id.x : NONE, first + k, words, solid_at);
+        visible[cut_at] = uint4(shown && cut ? id.x : NONE, first + k, words, cut_at);
     }
 }

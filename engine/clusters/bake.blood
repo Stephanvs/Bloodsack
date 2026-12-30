@@ -1,0 +1,395 @@
+/// A packed model as bytes, for a file. Building takes seconds and reading takes milliseconds, so a
+/// game builds once and ships the bytes. Each page is squeezed by itself, so that a reader can take
+/// one page out of a file without the others.
+///
+/// All numbers are little endian. The file has these parts, one after the other.
+///
+/// 1. Ten `u32`s: `"BSCL"`, the version, then how many clusters, nodes, pages and joints there are,
+///    the bits of `position_step`, 1 when the mesh bends, and how many words the tables have and how
+///    many bytes they take in the file.
+/// 2. The tables: `records`, `nodes`, `finer`, `still`, then `limbs` and four floats per joint when it
+///    bends. For each page, how many pages it needs, and which. For each page, its clusters, its
+///    bytes, and its bytes in the file.
+/// 3. The pages. See `Columns`.
+/// 4. The Adler-32 sum of everything before it.
+///
+/// Tables and pages are deflated. Before that, all lowest bytes of a list are put together, then all
+/// second bytes, and so on, because neighbours are alike that way.
+namespace clusters
+
+/// Why some bytes are not a packed model.
+@derive(Copy, Eq, Show)
+pub enum BakeError {
+    /// The file is something else.
+    NotAModel
+    /// Another version of this package wrote it. Bake the mesh again.
+    Version { found: u32, wanted: u32 }
+    /// The file was cut short or changed.
+    Damaged
+}
+
+priv const MAGIC: u32 = 0x4C43_5342
+/// Goes up when the layout of this file or of `pack.blood` changes.
+pub const BAKE_VERSION: u32 = 3
+
+/// The clusters of a page, sorted by what the numbers mean. Next to its own kind a number is almost
+/// that of its neighbour, so most lists hold the difference to the last one.
+priv struct Columns {
+    /// The first words of the clusters: all first words, then all second words. Differences.
+    heads: Vec<u32> = []
+    /// For each corner, how far its vertex is behind the first one that no corner had yet.
+    corners: Vec<u32> = []
+    /// Materials of triangles. Differences.
+    materials: Vec<u32> = []
+    /// What a vertex becomes, less the vertex.
+    becomes: Vec<u32> = []
+    /// The two halves of the normals, then those of the texture coordinates. Differences, folded.
+    halves: Vec<u32> = []
+    /// Joints, then weights.
+    joints: Vec<u32> = []
+    /// All x of a cluster, all y, then all z. Differences, folded.
+    places: Vec<u32> = []
+}
+
+/// The difference between two numbers of `bits` bits, with small ones near 0: 0, -1, 1, -2, 2.
+priv fn folded(x: u32, last: u32, bits: u32) -> u32 {
+    let d = (x + (1 << bits) - last) & ((1 << bits) - 1)
+    if d < 1 << (bits - 1) { d * 2 } else { ((1 << bits) - d) * 2 - 1 }
+}
+
+/// The number whose difference to `last` was folded to `d`.
+priv fn unfolded(d: u32, last: u32, bits: u32) -> u32 {
+    (last + (if d & 1 == 0 { d >> 1 } else { (1 << bits) - (d >> 1) - 1 })) & ((1 << bits) - 1)
+}
+
+priv const HALF: u32 = 16
+/// A position has at most 21 bits.
+priv const PLACE: u32 = 22
+
+/// What the first words of a cluster say about the size of its parts.
+@derive(Copy)
+priv struct Sizes {
+    triangles: u64
+    /// Its own vertices, and those with the extra places behind them.
+    own: u64
+    vertices: u64
+    blends: bool
+    bends: bool
+    bits: [u32; 3]
+}
+
+priv fn parts_in(head: [u32]) -> Sizes {
+    let own = (head[3] & 255).to_u64()
+    Sizes {
+        triangles: ((head[3] >> 8) & 255).to_u64(), own, vertices: own + (head[7] >> 24).to_u64()
+        blends: head[3] >> 31 == 1, bends: (head[7] >> 12) & 1 == 1, bits: [(head[3] >> 16) & 31, (head[3] >> 21) & 31, (head[3] >> 26) & 31]
+    }
+}
+
+/// How many words the cluster takes, with the unused one and the gap behind it. See `pack.blood`.
+priv fn Sizes.words(p: Sizes) -> u64 {
+    let stream = (p.vertices * (p.bits[0] + p.bits[1] + p.bits[2]).to_u64() + 31) / 32
+    let all = HEAD_WORDS + p.triangles + (if p.blends { (p.own + 3) / 4 } else { 0 }) + p.vertices * (if p.bends { 4 } else { 2 }) + stream + 1
+    (all + 3) / 4 * 4
+}
+
+/// Sorts a page. It also says how many clusters the page has.
+priv fn sort_page(page: [u32]) -> (Columns, u64) {
+    let c = Columns {}
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at + HEAD_WORDS < page.len() && (page[at + 3] >> 8) & 255 > 0 {
+        starts.push(at)
+        let p = parts_in(page[at..at + HEAD_WORDS])
+        let from_ = at + HEAD_WORDS
+        let fresh: u32 = 0
+        let material: u32 = 0
+        for w in page[from_..from_ + p.triangles] {
+            for k in 0u32..3u32 {
+                let v = (w >> (k * 7)) & 127
+                c.corners.push((fresh + 256 - v) & 255)
+                if v >= fresh { fresh = v + 1 }
+            }
+            c.materials.push(((w >> 21) + 2048 - material) & 2047)
+            material = w >> 21
+        }
+        from_ += p.triangles
+        if p.blends {
+            for v in 0..p.own { c.becomes.push((((page[from_ + v / 4] >> ((v % 4) * 8).to_u32()) & 255) + 256 - v.to_u32()) & 255) }
+            from_ += (p.own + 3) / 4
+        }
+        let size: u64 = if p.bends { 4 } else { 2 }
+        for k in 0..4u64 {
+            let last: u32 = 0
+            for v in 0..p.vertices {
+                let x = (page[from_ + v * size + k / 2] >> ((k % 2) * 16).to_u32()) & 0xFFFF
+                c.halves.push(folded(x, last, HALF))
+                last = x
+            }
+        }
+        if p.bends { for k in 2..4u64 { for v in 0..p.vertices { c.joints.push(page[from_ + v * size + k]) } } }
+        from_ += p.vertices * size
+        let first: u64 = 0
+        let each = (p.bits[0] + p.bits[1] + p.bits[2]).to_u64()
+        for k in 0..3u64 {
+            let last: u32 = 0
+            for v in 0..p.vertices {
+                let bit = first + v * each
+                let two = page[from_ + bit / 32].to_u64() | (page[from_ + bit / 32 + 1].to_u64() << 32)
+                let x = (two >> (bit % 32).to_u32()).to_u32() & ((1u32 << p.bits[k]) - 1)
+                c.places.push(folded(x, last, PLACE))
+                last = x
+            }
+            first += p.bits[k].to_u64()
+        }
+        at += p.words()
+    }
+    for k in 0..HEAD_WORDS {
+        let last: u32 = 0
+        for s in starts {
+            c.heads.push(less(page[s + k], last))
+            last = page[s + k]
+        }
+    }
+    (c, starts.len())
+}
+
+priv fn less(a: u32, b: u32) -> u32 { ((a.to_u64() + (1u64 << 32) - b.to_u64()) & 0xFFFF_FFFF).to_u32() }
+priv fn plus(a: u32, b: u32) -> u32 { ((a.to_u64() + b.to_u64()) & 0xFFFF_FFFF).to_u32() }
+
+/// Puts a sorted page together again, word for word as it was.
+priv fn join_page(bytes: [u8], count: u64, mut page: Vec<u32>, at: u64) fails { BakeError } {
+    let r = Planes { bytes: bytes.to_vec() }
+    if count > PAGE_WORDS / HEAD_WORDS { fail BakeError.Damaged }
+    let heads = r.take(count * HEAD_WORDS, 4)?
+    for k in 0..HEAD_WORDS { for i in 1..count { heads[k * count + i] = plus(heads[k * count + i], heads[k * count + i - 1]) } }
+    let parts: Vec<Sizes> = []
+    let sums: [u64; 6] = [0; 6]
+    for i in 0..count {
+        let head = [heads[k * count + i] for k in 0..HEAD_WORDS]
+        let p = parts_in(head)
+        for b in p.bits { if b > 21 { fail BakeError.Damaged } }
+        sums[0] += p.triangles
+        if p.blends { sums[1] += p.own }
+        sums[2] += p.vertices
+        if p.bends { sums[3] += p.vertices }
+        sums[4] += p.words()
+        parts.push(p)
+    }
+    if sums[4] > PAGE_WORDS { fail BakeError.Damaged }
+    let corners = r.take(sums[0] * 3, 1)?
+    let materials = r.take(sums[0], 2)?
+    let becomes = r.take(sums[1], 1)?
+    let halves = r.take(sums[2] * 4, 2)?
+    let joints = r.take(sums[3] * 2, 4)?
+    let places = r.take(sums[2] * 3, 3)?
+    if r.at != r.bytes.len() { fail BakeError.Damaged }
+    let start = at
+    // How far each list has been read.
+    let t: u64 = 0
+    let b: u64 = 0
+    let n: u64 = 0
+    let j: u64 = 0
+    for i in 0..count {
+        let p = parts[i]
+        for k in 0..HEAD_WORDS { page[start + k] = heads[k * count + i] }
+        let to = start + HEAD_WORDS
+        let fresh: u32 = 0
+        let material: u32 = 0
+        for _ in 0..p.triangles {
+            let w: u32 = 0
+            for k in 0u32..3u32 {
+                let v = (fresh + 256 - corners[t * 3 + k.to_u64()]) & 127
+                w = w | (v << (k * 7))
+                if v >= fresh { fresh = v + 1 }
+            }
+            material = (material + materials[t]) & 2047
+            page[to] = w | (material << 21)
+            to += 1
+            t += 1
+        }
+        if p.blends {
+            for v in 0..p.own {
+                page[to + v / 4] = page[to + v / 4] | (((becomes[b] + v.to_u32()) & 255) << ((v % 4) * 8).to_u32())
+                b += 1
+            }
+            to += (p.own + 3) / 4
+        }
+        let size: u64 = if p.bends { 4 } else { 2 }
+        for k in 0..4u64 {
+            let last: u32 = 0
+            for v in 0..p.vertices {
+                last = unfolded(halves[n * 4 + k * p.vertices + v] & 0xFFFF, last, HALF)
+                page[to + v * size + k / 2] = page[to + v * size + k / 2] | (last << ((k % 2) * 16).to_u32())
+            }
+        }
+        if p.bends {
+            for k in 0..2u64 { for v in 0..p.vertices { page[to + v * size + 2 + k] = joints[j * 2 + k * p.vertices + v] } }
+            j += p.vertices
+        }
+        to += p.vertices * size
+        let first: u64 = 0
+        let each = (p.bits[0] + p.bits[1] + p.bits[2]).to_u64()
+        for k in 0..3u64 {
+            let last: u32 = 0
+            for v in 0..p.vertices {
+                last = unfolded(places[n * 3 + k * p.vertices + v] & ((1 << PLACE) - 1), last, PLACE)
+                let bit = first + v * each
+                let two = (last & ((1u32 << p.bits[k]) - 1)).to_u64() << (bit % 32).to_u32()
+                page[to + bit / 32] = page[to + bit / 32] | (two & 0xFFFF_FFFF).to_u32()
+                page[to + bit / 32 + 1] = page[to + bit / 32 + 1] | (two >> 32).to_u32()
+            }
+            first += p.bits[k].to_u64()
+        }
+        n += p.vertices
+        start += p.words()
+    }
+}
+
+/// Adds the lowest bytes of all numbers, then the second ones, and so on.
+priv fn push_planes(mut out: Vec<u8>, list: [u32], size: u32) {
+    for k in 0..size { for w in list { out.push(((w >> (k * 8)) & 255).to_u8()) } }
+}
+
+/// Reads lists that `push_planes` wrote.
+priv struct Planes {
+    bytes: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn Planes.take(mut r: Planes, count: u64, size: u64) -> Vec<u32> fails { BakeError } {
+    if count * size > r.bytes.len() - r.at { fail BakeError.Damaged }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let w: u32 = 0
+        for k in 0..size { w = w | (r.bytes[r.at + k * count + i].to_u32() << (k * 8).to_u32()) }
+        out.push(w)
+    }
+    r.at += count * size
+    out
+}
+
+/// Writes a packed model as bytes. `unbake` reads them.
+pub fn Packed.bake(p: Packed) -> Vec<u8> {
+    let bends = p.joints.len() > 0
+    let tables: Vec<u32> = Vec.with_capacity(p.records.len() + p.nodes.len() + p.finer.len() * 2)
+    for list in [p.records.view_of(), p.nodes.view_of(), p.finer.view_of(), p.still.view_of()] { for w in list { tables.push(w) } }
+    if bends {
+        for w in p.limbs { tables.push(w) }
+        for s in p.joints { push_sphere(mut tables, s) }
+    }
+    for n in p.needs {
+        tables.push(n.len().to_u32())
+        for w in n { tables.push(w) }
+    }
+    let squeezed: Vec<Vec<u8>> = []
+    for i in 0..p.needs.len() {
+        let (c, count) = sort_page(p.pages.view_of()[i * PAGE_WORDS..(i + 1) * PAGE_WORDS])
+        let bytes: Vec<u8> = []
+        push_planes(mut bytes, c.heads, 4)
+        push_planes(mut bytes, c.corners, 1)
+        push_planes(mut bytes, c.materials, 2)
+        push_planes(mut bytes, c.becomes, 1)
+        push_planes(mut bytes, c.halves, 2)
+        push_planes(mut bytes, c.joints, 4)
+        push_planes(mut bytes, c.places, 3)
+        let small = std.compress.deflate.deflate(bytes)
+        for w in [count, bytes.len(), small.len()] { tables.push(w.to_u32()) }
+        squeezed.push(small)
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(tables.len() * 4)
+    push_planes(mut bytes, tables, 4)
+    let small = std.compress.deflate.deflate(bytes)
+    let out = std.bytes.Bytes.with_capacity(44 + small.len())
+    for w in [
+        MAGIC, BAKE_VERSION, p.finer.len().to_u32(), (p.nodes.len() / NODE_WORDS).to_u32(), p.needs.len().to_u32(), p.joints.len().to_u32()
+        p.position_step.to_bits(), if bends { 1 } else { 0 }, tables.len().to_u32(), small.len().to_u32()
+    ] { out.push_u32_le(w) }
+    out.push_bytes(small)
+    for s in squeezed { out.push_bytes(s) }
+    out.push_u32_le(std.compress.deflate.adler32(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Undoes deflate. There must be exactly `size` bytes.
+priv fn inflated(small: [u8], size: u64) -> Vec<u8> fails { BakeError } {
+    let out = std.compress.deflate.inflate_raw(small, size) catch { _ => fail BakeError.Damaged }
+    if out.len() != size { fail BakeError.Damaged }
+    out
+}
+
+/// Reads what `Packed.bake` wrote. Bytes from anywhere else are refused and never crash it.
+pub fn unbake(bytes: [u8]) -> Packed fails { BakeError } {
+    if bytes.len() < 8 { fail BakeError.NotAModel }
+    let r = std.bytes.Reader.new(bytes)
+    if (r.u32_le() ?? 0) != MAGIC { fail BakeError.NotAModel }
+    let version = r.u32_le() ?? 0
+    if version != BAKE_VERSION { fail BakeError.Version { found: version, wanted: BAKE_VERSION } }
+    if bytes.len() < 44 { fail BakeError.Damaged }
+    let end = bytes.len() - 4
+    let tail = std.bytes.Reader.new(bytes[end..bytes.len()])
+    let sum = tail.u32_le() ?? 0
+    if std.compress.deflate.adler32(bytes[0..end]) != sum { fail BakeError.Damaged }
+    let head = [(r.u32_le() ?? 0).to_u64() for _ in 0..8]
+    let count = head[0]
+    let page_count = head[2]
+    let .Some(small) = r.take(head[7]) else { fail BakeError.Damaged }
+    let t = Planes { bytes: inflated(small, head[6] * 4)? }
+    // One list after the other, so the words are put together once.
+    let words = Lines { words: t.take(head[6], 4)? }
+    let records = words.take(count * RECORD_WORDS)?
+    let nodes = words.take(head[1] * NODE_WORDS)?
+    let finer = words.take(count)?
+    let still = words.take(count)?
+    let limbs = if head[5] == 1 { words.take(count * 2)? } else { [] }
+    let joints: Vec<Sphere> = []
+    let raw = words.take(head[3] * 4)?
+    for i in 0..raw.len() / 4 { joints.push(sphere_at(raw, i * 4)) }
+    let needs: Vec<Vec<u32>> = []
+    for _ in 0..page_count {
+        let n = words.take(1)?[0].to_u64()
+        needs.push(words.take(n)?)
+    }
+    let sizes = words.take(page_count * 3)?
+    if page_count * PAGE_WORDS > std.u32.MAX.to_u64() { fail BakeError.Damaged }
+    let pages: Vec<u32> = Vec.filled(page_count * PAGE_WORDS, 0)
+    for i in 0..page_count {
+        let .Some(small) = r.take(sizes[i * 3 + 2].to_u64()) else { fail BakeError.Damaged }
+        if sizes[i * 3 + 1].to_u64() > PAGE_BYTES * 4 { fail BakeError.Damaged }
+        join_page(inflated(small, sizes[i * 3 + 1].to_u64())?, sizes[i * 3].to_u64(), mut pages, i * PAGE_WORDS)?
+    }
+    let p = Packed { records, nodes, pages, position_step: std.f32.from_bits(head[4].to_u32()), finer, still, limbs, joints, needs }
+    if !p.is_whole() { fail BakeError.Damaged }
+    p
+}
+
+/// Words that are read one list after the other.
+priv struct Lines {
+    words: Vec<u32>
+    at: u64 = 0
+}
+
+priv fn Lines.take(mut l: Lines, count: u64) -> Vec<u32> fails { BakeError } {
+    if count > l.words.len() - l.at { fail BakeError.Damaged }
+    l.at += count
+    l.words.view_of()[l.at - count..l.at].to_vec()
+}
+
+/// Whether every number that names a page, a cluster or a node names one that is there.
+priv fn Packed.is_whole(p: Packed) -> bool {
+    let pages = p.needs.len().to_u32()
+    let count = p.finer.len()
+    for i in 0..count {
+        if p.records[i * RECORD_WORDS + 15] >> 13 >= pages || (p.finer[i] != NONE && p.finer[i] >= pages) { return false }
+        if p.start(i) + HEAD_WORDS + 1 >= p.pages.len() { return false }
+    }
+    for n in p.needs { for x in n { if x >= pages { return false } } }
+    let nodes = p.nodes.len() / NODE_WORDS
+    for i in 0..nodes {
+        let n = p.node(i)
+        if (n.first + n.count).to_u64() > (if n.leaf { count } else { nodes }) { return false }
+        // Children come after their parent, so a walk ends.
+        if !n.leaf && n.first.to_u64() <= i { return false }
+    }
+    true
+}
