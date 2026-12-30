@@ -1,176 +1,242 @@
-/// A character: a capsule that walks, climbs steps, slides along walls and rides on platforms.
-///
-/// It is not a body. The game says how fast it wants to go, and the mover finds where that ends.
-/// `Space.walk` also gives the world its share: the character pushes what it runs into, its weight
-/// presses on what it stands on, and it knows which sensors it is in. `Space.move_character` only
-/// moves, for a space that must not change.
+/// A character that a player steers. It is not a rigid body: it goes where it is told, slides along
+/// what is in the way, and stays on the ground.
 namespace phys3
 
-/// A character's shape, its rules and its state.
+/// A walking character. Set `velocity` and call `Space.walk` once after each step. The game also adds
+/// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
+///
+/// It stands upright and does not turn. What falls on it lands on it, sensors and rays notice it, and other
+/// movers walk into it. It pushes bodies with at most `strength`, and nothing pushes it.
+@derive(Copy, sack.Component)
 pub struct Mover {
-    /// From the ground to the top.
-    pub height: f32 = 1.8
-    pub radius: f32 = 0.3
-    /// It walks up steps this high.
-    pub step: f32 = 0.35
-    /// It stands on slopes up to this angle, in radians, and slides down steeper ones.
-    pub slope: f32 = 0.85
-    /// What it collides with.
-    pub filter: Filter = Filter {}
-    /// The middle of the capsule.
-    pub pos: math.Vec3 = math.Vec3.ZERO
-    /// How fast it really went in the last move, without the platform it stands on.
+    /// A capsule or a ball.
+    pub shape: Shape = Shape.capsule(height: 1.8, radius: 0.3)
+    /// Where it wants to go, in metres a second. The walk takes away what a wall or a floor stopped.
     pub velocity: math.Vec3 = math.Vec3.ZERO
-    /// True while it stands on ground that is not too steep.
-    pub grounded: bool = false
-    /// What it stands on, and which way that ground faces.
-    pub ground: Option<ColliderId> = .None
-    pub ground_normal: math.Vec3 = math.Vec3.Y
-    /// What it ran into in the last move.
-    pub touched: Vec<CastHit> = []
-    /// Kilograms. What it stands on carries this weight. Only `Space.walk` uses it and the next two.
-    pub mass: f32 = 80.0
-    /// The hardest it pushes, in newtons. A person manages about 500, which slides a crate of 80 kg on
-    /// wood. 0 pushes nothing.
+    /// The steepest slope it can walk up and stand on, in radians.
+    pub steepest: f32 = 0.85
+    /// The highest step it climbs without a jump.
+    pub step_up: f32 = 0.35
+    /// How far it follows the ground down, so it does not hop off slopes and steps.
+    pub follow_down: f32 = 0.35
+    /// The most force it puts on a dynamic body in its way, in newtons. A person manages about 500, which
+    /// slides a crate of 80 kg on wood.
     pub strength: f32 = 500.0
-    /// The sensors it is in, after `Space.walk`.
-    pub sensors: Vec<ColliderId> = []
+    /// Kilograms. The body it stands on carries this weight.
+    pub mass: f32 = 80.0
+    pub layer: u32 = 1
+    pub mask: u32 = 0xffff_ffff
+    /// Bodies, sensors and other movers see it. Off, it is a ghost that still walks on the ground.
+    pub solid: bool = true
+    /// Written by the walk: it stands on something it can walk on.
+    pub grounded: bool = false
+    /// Written by the walk: out of the ground it stands on, or zero.
+    pub ground: math.Vec3 = math.Vec3.ZERO
+    /// Written by the walk: out of the wall it ran into, or zero.
+    pub wall: math.Vec3 = math.Vec3.ZERO
+    /// Written by the walk: it hit its head.
+    pub ceiling: bool = false
+    /// Written by the walk: the body it stands on, which carries it along.
+    pub stands_on: Option<BodyId> = Option.None
+    /// Written by the walk: the kinematic body that others see in its place, while it is `solid`. Remove it
+    /// from the space together with the mover. In a world that happens by itself.
+    pub stand_in: Option<BodyId> = Option.None
 }
+
+/// A character with this outline.
+pub fn Mover.of(shape: Shape) -> Mover { Mover { shape } }
 
 /// The gap a mover keeps to everything, so that it never starts inside a wall.
 priv const SKIN: f32 = 0.01
 
-priv fn Mover.probe(m: Mover) -> Probe {
-    let half = upper(m.height * 0.5 - m.radius, 0.0)
-    Probe {
-        core: [math.Vec3.new(0.0, -half, 0.0), math.Vec3.new(0.0, half, 0.0)]
-        solid: Solid { kind: .Capsule, half: math.Vec3.new(0.0, half, 0.0), radius: m.radius }
+/// The half length and the radius of a mover's capsule.
+priv fn rod_of(shape: Shape) -> Option<(f32, f32)> {
+    match shape {
+        .Ball { radius } => .Some((0.0, radius))
+        .Capsule { half, radius } => .Some((half, radius))
+        _ => .None
     }
 }
 
-/// Puts a mover with its feet at `at`.
-pub fn Mover.stand_at(mut m: Mover, at: math.Vec3) { m.pos = at.add(math.Vec3.new(0.0, m.height * 0.5 + SKIN, 0.0)) }
-
-/// Where its feet are.
-pub fn Mover.feet(m: Mover) -> math.Vec3 { m.pos.sub(math.Vec3.new(0.0, m.height * 0.5 + SKIN, 0.0)) }
-
-/// Moves a character for `dt` seconds. `wish` is the velocity it wants, with gravity and jumps in its
-/// `Y`. On the ground a `Y` of 0 or less keeps the character on it, down steps and slopes. Read what came of it from
-/// `mover.velocity` and `mover.grounded`.
-pub fn Space.move_character(s: Space, mut m: Mover, wish: math.Vec3, dt: f32) {
-    if dt <= 0.0 { return }
-    let p = m.probe()
-    m.touched.clear()
-    // The platform carries it first.
-    if m.grounded && m.ground is .Some(c) && s.body_of(c) is .Some(b) {
-        let carried = s.velocity_at(b, m.feet()).scale(dt)
-        if carried != math.Vec3.ZERO { m.pos = m.pos.add(free_way(s, p, m.pos, carried, m.filter)) }
+/// Moves a character that stands at `pos` by one step and answers where it is then. `pos` is the middle of
+/// its shape, and up is `+Y`.
+///
+/// It rides on what it stands on, slides along walls, climbs steps up to `step_up`, and pushes dynamic
+/// bodies out of its way. A mover that rises, because the game made it jump, leaves the ground.
+///
+/// While it is `solid`, a kinematic body of the space stands where it stands, so that others see it.
+pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec3, dt: f32) -> math.Vec3 {
+    let why = if !pos.is_finite() || !m.velocity.is_finite() { "its place or velocity is not a number" }
+        else if !(dt >= 0.0) || !dt.is_finite() { "the seconds are not 0 or more" }
+        else if rod_of(m.shape).is_none() { "its shape is not a capsule or a ball. Build it with `Shape.capsule`" }
+        else { collider_problem(s, Collider { shape: m.shape }) }
+    if !why.is_empty() {
+        note(mut s, "`walk` left the mover where it was: $why.")
+        return pos
     }
-    m.pos = pushed_out(s, p, m.pos, m.filter)
-    let start = m.pos
+    // It must not run into its own stand-in.
+    let mask = hide(mut s, m.stand_in, 0)
+    let end = if dt > 0.0 { walk_free(mut s, mut m, pos, dt) } else { pos }
+    let _ = hide(mut s, m.stand_in, mask)
+    show(mut s, mut m, end)
+    end
+}
+
+/// Makes a mover lower or taller, with its feet where they are: 1.1 to crouch, 1.8 to stand up. Answers
+/// where it is then. Without room above it nothing changes, and `m.shape` stays as it was.
+///
+/// `t.pos = space.set_height(mut m, t.pos, 1.1)`
+pub fn Space.set_height(s: Space, mut m: Mover, pos: math.Vec3, height: f32) -> math.Vec3 {
+    let .Some((half, radius)) = rod_of(m.shape) else { return pos }
+    if !(height > 0.0 && height.is_finite()) { return pos }
+    let old = 2.0 * (half + radius)
+    let tall = upper(height, 2.0 * radius)
+    if tall > old {
+        // The top rises from where it is to where it will be.
+        let from = pos.add(math.Vec3.new(0.0, half, 0.0))
+        let ball = Probe { core: [math.Vec3.ZERO], solid: Solid { kind: .Ball, radius } }
+        let filter = Filter { layer: m.layer, mask: m.mask, except: m.stand_in }
+        if cast_probe(s, ball, Pose.at(from), math.Vec3.new(0.0, tall - old + SKIN, 0.0), filter).is_some() { return pos }
+    }
+    m.shape = Shape.capsule(height: tall, radius: radius)
+    pos.add(math.Vec3.new(0.0, 0.5 * (tall - old), 0.0))
+}
+
+/// Gives the first collider of a body another mask and answers the old one. With 0 no query sees it.
+priv fn hide(mut s: Space, who: Option<BodyId>, mask: u32) -> u32 {
+    let .Some(id) = who else { return 0 }
+    let .Some(b) = find_body(s, id) else { return 0 }
+    if s.bodies[b].first == NONE { return 0 }
+    let at = s.bodies[b].first.to_u64()
+    let was = s.colliders[at].mask
+    s.colliders[at].mask = mask
+    was
+}
+
+/// Puts the stand-in of a mover where the mover is, and makes or removes it as `solid` says.
+priv fn show(mut s: Space, mut m: Mover, pos: math.Vec3) {
+    let there: Option<BodyId> = if m.stand_in is .Some(id) && s.has(id) { m.stand_in } else { .None }
+    if !m.solid {
+        if there is .Some(id) { s.remove(id) }
+        m.stand_in = .None
+        return
+    }
+    let outline = Collider { shape: m.shape, layer: m.layer, mask: m.mask }
+    let .Some(id) = there else {
+        m.stand_in = .Some(s.put(Body { kind: .Kinematic, upright: true }, outline, Pose { pos }))
+        return
+    }
+    let list = s.colliders_of(id)
+    if list.len() == 1 && !(s.collider(list[0]) is .Some(c) && c == outline) { s.change_collider(list[0], outline) }
+    if s.pose(id).pos != pos { s.teleport(id, Pose { pos }) }
+}
+
+/// One move of a character, while it works out where it ends.
+priv struct Stroll {
+    priv p: Probe
+    /// Its half length and radius together: from the middle to the feet.
+    priv low: f32
+    priv step: f32
+    priv follow: f32
+    /// The cosine of the steepest slope.
+    priv flat: f32
+    priv filter: Filter
+    priv touched: Vec<Hit>
+}
+
+priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32) -> math.Vec3 {
+    let (half, radius) = rod_of(m.shape) ?? (0.0, 0.0)
+    let w = Stroll {
+        p: Probe { core: [math.Vec3.new(0.0, -half, 0.0), math.Vec3.new(0.0, half, 0.0)], solid: Solid { kind: .Capsule, half: math.Vec3.new(0.0, half, 0.0), radius } }
+        low: half + radius, step: m.step_up, follow: m.follow_down, flat: std.f32.cos(m.steepest), filter: Filter { layer: m.layer, mask: m.mask }, touched: []
+    }
+    let wish = m.velocity
+    let here = from
+    // The ground moved in the step before this walk, so catch up with it.
+    if m.grounded && m.stands_on is .Some(b) && s.has(b) {
+        let carried = s.velocity_at(b, here.sub(math.Vec3.new(0.0, w.low + SKIN, 0.0))).scale(dt)
+        if carried != math.Vec3.ZERO { here = here.add(free_way(s, w.p, here, carried, w.filter)) }
+    }
+    here = pushed_out(s, w.p, here, w.filter)
+    let start = here
     let jumps = wish.y > 0.0
     let walking = m.grounded && !jumps
     let across = math.Vec3.new(wish.x, 0.0, wish.z).scale(dt)
     if walking {
         // Along the ground, so that a slope does not slow it down or throw it off.
-        let along = plus(across, math.Vec3.Y, -across.dot(m.ground_normal) / upper(m.ground_normal.y, 0.1))
-        let plain = slide(s, p, start, along, mut m, true)
+        let along = plus(across, math.Vec3.Y, -across.dot(m.ground) / upper(m.ground.y, 0.1))
+        let plain = slide(s, mut w, start, along, true)
         let gone = level_size(plain.sub(start))
         if gone < level_size(across) - 0.0005 && level_size(across) > 0.0 {
             // Something is in the way. Up, forward and down again gets over a step.
-            let touched = std.mem.replace(mut m.touched, [])
-            let up = free_way(s, p, start, math.Vec3.new(0.0, m.step, 0.0), m.filter)
-            let over = slide(s, p, start.add(up), across, mut m, true)
+            let touched = std.mem.replace(mut w.touched, [])
+            let up = free_way(s, w.p, start, math.Vec3.new(0.0, w.step, 0.0), w.filter)
+            let over = slide(s, mut w, start.add(up), across, true)
             let down = math.Vec3.new(0.0, -(up.y + SKIN * 2.0), 0.0)
-            let landing = cast_probe(s, p, Pose.at(over), down, m.filter)
+            let landing = cast_probe(s, w.p, Pose.at(over), down, w.filter)
             let better = level_size(over.sub(start)) > gone + 0.0005
             // The round foot could climb the corner of a ledge that is higher than a step.
-            let highest = start.y - m.height * 0.5 + m.step
-            if better && landing is .Some(hit) && hit.at.y <= highest && footing(s, m, over, hit).is_some() {
-                m.pos = plus(over, math.Vec3.Y, -upper(hit.distance - SKIN, 0.0))
+            let highest = start.y - w.low + w.step
+            if better && landing is .Some(hit) && hit.point.y <= highest && footing(s, w, over, hit).is_some() {
+                here = plus(over, math.Vec3.Y, -upper(hit.distance - SKIN, 0.0))
             } else {
-                m.touched = move touched
-                m.pos = plain
+                w.touched = move touched
+                here = plain
             }
         } else {
-            m.pos = plain
+            here = plain
         }
     } else {
-        m.pos = slide(s, p, start, wish.scale(dt), mut m, false)
+        here = slide(s, mut w, start, wish.scale(dt), false)
     }
     // Look for ground below. A walker follows it down a step, a faller has to reach it.
+    let stood_on = m.stands_on
     m.grounded = false
-    m.ground = .None
-    let moved = m.pos.sub(start)
+    m.stands_on = .None
+    m.ground = math.Vec3.ZERO
+    let moved = here.sub(start)
     if !jumps {
-        let below = if walking { m.step + SKIN } else { SKIN * 2.0 }
-        if cast_probe(s, p, Pose.at(m.pos), math.Vec3.new(0.0, -below, 0.0), m.filter) is .Some(hit) {
-            if footing(s, m, m.pos, hit) is .Some(normal) {
-                m.pos = plus(m.pos, math.Vec3.Y, SKIN - hit.distance)
+        let below = if walking { w.follow + SKIN } else { SKIN * 2.0 }
+        if cast_probe(s, w.p, Pose.at(here), math.Vec3.new(0.0, -below, 0.0), w.filter) is .Some(hit) {
+            if footing(s, w, here, hit) is .Some(normal) {
+                here = plus(here, math.Vec3.Y, SKIN - hit.distance)
                 m.grounded = true
-                m.ground = .Some(hit.collider)
-                m.ground_normal = normal
+                m.stands_on = .Some(hit.body)
+                m.ground = normal
             }
         }
     }
     m.velocity = if m.grounded { math.Vec3.new(moved.x / dt, 0.0, moved.z / dt) } else { moved.scale(1.0 / dt) }
-}
-
-/// Moves a character as `move_character` does, and lets the world feel it. It pushes the bodies it runs
-/// into with up to `strength`, its weight presses on the body it stands on, and `sensors` says which
-/// sensors it is in now.
-pub fn Space.walk(mut s: Space, mut m: Mover, wish: math.Vec3, dt: f32) {
-    if !(dt > 0.0) { return }
-    let stood_on = m.ground
-    s.move_character(mut m, wish, dt)
-    for hit in m.touched {
-        let .Some(b) = find_body(s, hit.body) else { continue }
-        if s.bodies[b].kind != .Dynamic { continue }
-        // Pushing goes along the ground. Its weight is what presses down.
-        let way = math.Vec3.new(-hit.normal.x, 0.0, -hit.normal.z)
-        let level = size(way)
-        if level < 0.1 { continue }
-        way = way.scale(1.0 / level)
-        let behind = wish.dot(way) - s.velocity_at(hit.body, hit.at).dot(way)
-        if behind <= 0.0 { continue }
-        // No more than brings the body to the character's own speed.
-        let arm = hit.at.sub(s.bodies[b].center)
-        let turns = s.bodies[b].inv_inertia.turned(turn_matrix(s.bodies[b].pose.rotation)).apply(arm.cross(way)).cross(arm).dot(way)
-        let answer = s.bodies[b].inv_mass + turns
-        if answer > 0.0 { s.kick(hit.body, way.scale(lower(behind / answer, m.strength * dt)), hit.at) }
+    m.wall = math.Vec3.ZERO
+    m.ceiling = false
+    for hit in w.touched {
+        if hit.normal.y <= -w.flat { m.ceiling = true } else if hit.normal.y < w.flat { m.wall = hit.normal }
+        lean(mut s, m, hit, wish, dt)
     }
-    if m.grounded && m.ground is .Some(c) && s.body_of(c) is .Some(on) && find_body(s, on) is .Some(b) {
+    if m.stands_on is .Some(on) && find_body(s, on) is .Some(b) {
         // A body that fell asleep under the character has found its rest. It wakes when somebody new comes.
-        let new = if stood_on is .Some(x) { x != c } else { true }
-        if s.bodies[b].kind == .Dynamic && (new || s.bodies[b].group == NONE) { s.kick(on, s.gravity.scale(m.mass * dt), m.feet()) }
+        let new = if stood_on is .Some(x) { x != on } else { true }
+        if s.bodies[b].kind == .Dynamic && (new || s.bodies[b].group == NONE) { s.kick_at(on, s.gravity.scale(m.mass * dt), here.sub(math.Vec3.new(0.0, w.low + SKIN, 0.0))) }
     }
-    m.sensors.clear()
-    let p = m.probe()
-    let f = Pose.at(m.pos).frame()
-    let bounds = probe_bounds(p, f)
-    for side in 0..2 {
-        (if side == 0 { s.level } else { s.movers }).overlapping(bounds) { i =>
-            let c = s.colliders[i.to_u64()]
-            if c.sensor && c.layers & m.filter.layers != 0 && reaches(s.lib, c, p, f, bounds) { m.sensors.push(collider_id(s, i)) }
-        }
-    }
+    here
 }
 
-/// Makes a character lower or taller, with its feet where they are: 1.1 to crouch, 1.8 to stand up.
-/// Returns false and changes nothing when there is no room above it.
-pub fn Space.set_height(s: Space, mut m: Mover, height: f32) -> bool {
-    if !(height > 0.0 && height.is_finite()) { return false }
-    let tall = upper(height, m.radius * 2.0)
-    if tall > m.height {
-        // The top half-ball rises from where it is to where it will be.
-        let from = m.feet().add(math.Vec3.new(0.0, SKIN + m.height - m.radius, 0.0))
-        let ball = Probe { core: [math.Vec3.ZERO], solid: Solid { kind: .Ball, radius: m.radius } }
-        if cast_probe(s, ball, Pose.at(from), math.Vec3.new(0.0, tall - m.height + SKIN, 0.0), m.filter).is_some() { return false }
-    }
-    let feet = m.feet()
-    m.height = tall
-    m.stand_at(feet)
-    true
+/// Leans on a dynamic body.
+priv fn lean(mut s: Space, m: Mover, hit: Hit, wish: math.Vec3, dt: f32) {
+    let .Some(b) = find_body(s, hit.body) else { return }
+    if s.bodies[b].kind != .Dynamic || !(m.strength > 0.0) { return }
+    // Pushing goes along the ground. Its weight is what presses down.
+    let way = math.Vec3.new(-hit.normal.x, 0.0, -hit.normal.z)
+    let level = size(way)
+    if level < 0.1 { return }
+    way = way.scale(1.0 / level)
+    let behind = wish.dot(way) - s.velocity_at(hit.body, hit.point).dot(way)
+    if behind <= 0.0 { return }
+    // No more than brings the body to the character's own speed.
+    let arm = hit.point.sub(s.bodies[b].center)
+    let turns = s.bodies[b].inv_inertia.turned(turn_matrix(s.bodies[b].pose.rotation)).apply(arm.cross(way)).cross(arm).dot(way)
+    let answer = s.bodies[b].inv_mass + turns
+    if answer > 0.0 { s.kick_at(hit.body, way.scale(lower(behind / answer, m.strength * dt)), hit.point) }
 }
 
 @inline
@@ -178,12 +244,12 @@ priv fn level_size(v: math.Vec3) -> f32 { std.f32.sqrt(v.x * v.x + v.z * v.z) }
 
 /// Which way the ground faces that a cast from `from` hit, when the character can stand on it. The
 /// round foot meets the corner of a step at a slant, so a slanted hit asks a ray what lies on top.
-priv fn footing(s: Space, m: Mover, from: math.Vec3, hit: CastHit) -> Option<math.Vec3> {
-    let least = std.f32.cos(m.slope)
+priv fn footing(s: Space, w: Stroll, from: math.Vec3, hit: Hit) -> Option<math.Vec3> {
+    let least = w.flat
     if hit.normal.y >= least { return .Some(hit.normal) }
-    let toward = math.Vec3.new(hit.at.x - from.x, 0.0, hit.at.z - from.z)
-    let over = hit.at.add(unit_or(toward, math.Vec3.ZERO).scale(0.01)).add(math.Vec3.new(0.0, 0.05, 0.0))
-    let .Some(top) = s.cast_ray(over, math.Vec3.new(0.0, -0.1, 0.0), m.filter) else { return .None }
+    let toward = math.Vec3.new(hit.point.x - from.x, 0.0, hit.point.z - from.z)
+    let over = hit.point.add(unit_or(toward, math.Vec3.ZERO).scale(0.01)).add(math.Vec3.new(0.0, 0.05, 0.0))
+    let .Some(top) = ray_first(s, over, math.Vec3.new(0.0, -0.1, 0.0), w.filter, true) else { return .None }
     if top.normal.y >= least { .Some(top.normal) } else { .None }
 }
 
@@ -198,17 +264,17 @@ priv fn free_way(s: Space, p: Probe, from: math.Vec3, way: math.Vec3, filter: Fi
 
 /// Goes along `way` and slides along what is there. `walking` turns steep ground into a wall, so a
 /// character does not run up a cliff.
-priv fn slide(s: Space, p: Probe, from: math.Vec3, way: math.Vec3, mut m: Mover, walking: bool) -> math.Vec3 {
+priv fn slide(s: Space, mut w: Stroll, from: math.Vec3, way: math.Vec3, walking: bool) -> math.Vec3 {
     let at = from
     let left = way
     let walls: [math.Vec3; 5] = [math.Vec3.ZERO; 5]
     let count: u64 = 0
-    let least = std.f32.cos(m.slope)
+    let least = w.flat
     for _ in 0..5 {
         let length = size(left)
         if length < 1.0e-6 { break }
         let dir = left.scale(1.0 / length)
-        let hit = match cast_probe(s, p, Pose.at(at), plus(left, dir, SKIN * 2.0), m.filter) {
+        let hit = match cast_probe(s, w.p, Pose.at(at), plus(left, dir, SKIN * 2.0), w.filter) {
             .Some(h) => h
             .None => return at.add(left)
         }
@@ -219,7 +285,7 @@ priv fn slide(s: Space, p: Probe, from: math.Vec3, way: math.Vec3, mut m: Mover,
         if go >= length { break }
         left = plus(left, dir, -go)
         let n = hit.normal
-        m.touched.push(hit)
+        w.touched.push(hit)
         if walking && n.y > 0.0 && n.y < least { n = unit_or(math.Vec3.new(n.x, 0.0, n.z), n) }
         walls[count] = n
         count += 1
@@ -283,11 +349,11 @@ priv fn rod_touches(lib: Library, c: ColliderData, p: Probe, f: Frame, mut out: 
     match c.solid.kind {
         .Ball => {
             let start = out.len()
-            let (q0, q1) = (place.point(p.core[0]), place.point(p.core[1]))
+            let (q0, q1) = (place.to_world(p.core[0]), place.to_world(p.core[1]))
             rod_ball(q0, q1, p.solid.radius, math.Vec3.ZERO, c.solid.radius, SKIN, mut out)
             for i in start..out.len() { out[i].normal = out[i].normal.neg() }
         }
-        .Capsule => rod_rod(c.solid.half, c.solid.radius, place.point(p.core[0]), place.point(p.core[1]), p.solid.radius, SKIN, mut out)
+        .Capsule => rod_rod(c.solid.half, c.solid.radius, place.to_world(p.core[0]), place.to_world(p.core[1]), p.solid.radius, SKIN, mut out)
         .Cuboid | .Hull => hull_rod(lib.hulls[c.solid.at.to_u64()], p.core, place, p.solid.radius, SKIN, mut out)
         _ => ground_against(lib, c.solid, p.solid, p.core, place, SKIN, mut out)
     }

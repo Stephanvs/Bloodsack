@@ -45,6 +45,7 @@ priv struct Name {
 /// What a step reads of a body once, or not at all.
 @derive(Copy, Keep, std.Default)
 priv struct BodyMore {
+    priv given: Option<f32> = Option.None
     priv upright: bool = false
     priv bullet: bool = false
     priv may_sleep: bool = true
@@ -220,6 +221,8 @@ pub struct Space {
     /// Touches that ended between two steps.
     priv late: Vec<Touch> = []
     priv steps: u64 = 0
+    /// The seconds of a substep in the last step.
+    priv last_h: f32 = 0.0
     /// The space's number, where an id has it.
     priv number: u32 = 0
     priv mark: u32 = 0
@@ -272,6 +275,13 @@ pub fn Space.numbered(number: u8) -> Space { Space { number: number.to_u32() << 
 /// How many bodies there are.
 pub fn Space.len(s: Space) -> u64 { s.body_count }
 
+/// Every body, in the order of their places. A new body can take the place of one that is gone.
+pub fn Space.bodies(s: Space) -> Vec<BodyId> {
+    let out: Vec<BodyId> = []
+    for i in 0..s.bodies.len() { if s.bodies[i].live { out.push(id_of(s, i.to_u32())) } }
+    out
+}
+
 /// How many bodies the next step works on.
 pub fn Space.awake_len(s: Space) -> u64 { s.awake.len() }
 
@@ -292,6 +302,7 @@ pub struct Counts {
     pub bytes: u64
 }
 
+/// Counts what a space holds.
 pub fn Space.counts(s: Space) -> Counts {
     let bodies = s.bodies.len() * 64 + s.more.len() * 144 + s.names.len() * 12
     let colliders = s.colliders.len() * 72 + s.shapes.len() * 148 + s.fats.len() * 16 + s.collider_names.len() * 12 + (s.moving.nodes.len() + s.still.nodes.len()) * 36
@@ -314,10 +325,10 @@ pub fn Space.touching_len(s: Space) -> u64 {
 
 /// Adds a body at `at`. Give it an outline with `attach`.
 ///
-/// When a number in `body` or `at` is not one, nothing is added, the id names nobody, and `mistakes` says
+/// When a number in `body` or `at` is not one, nothing is added, the id names nobody, and `problems()` says
 /// why.
 pub fn Space.add(mut s: Space, body: Body, at: Pose) -> BodyId {
-    let why = if at.pos.is_finite() && at.rot.c.is_finite() && at.rot.s.is_finite() { body_problem(body) } else { "its place is not a number" }
+    let why = if at.pos.is_finite() && at.rotation.c.is_finite() && at.rotation.s.is_finite() { body_problem(body) } else { "its place is not a number" }
     if !why.is_empty() {
         note(mut s, "`add` made no body: $why.")
         return BodyId { slot: NONE, gen: 0, mark: 0 }
@@ -328,7 +339,7 @@ pub fn Space.add(mut s: Space, body: Body, at: Pose) -> BodyId {
         row.w = 0.0
     }
     let more = BodyMore {
-        upright: body.upright, bullet: body.bullet, may_sleep: body.may_sleep
+        given: body.mass, upright: body.upright, bullet: body.bullet, may_sleep: body.may_sleep
         gravity: body.gravity, drag: body.drag, spin_drag: body.spin_drag
     }
     let slot = NONE
@@ -379,7 +390,7 @@ priv fn drop_name(mut names: Vec<Name>, mut free: Vec<u32>, name: u32) {
 /// Gives a body an outline. Its mass follows from all it carries.
 ///
 /// A shape that encloses nothing, or a density, friction or bounce out of range, is refused. The body
-/// then stays as it was, the id names nothing, and `mistakes` says why.
+/// then stays as it was, the id names nothing, and `problems()` says why.
 pub fn Space.attach(mut s: Space, body: BodyId, c: Collider) -> ColliderId {
     let nothing = ColliderId { slot: NONE, gen: 0, mark: 0 }
     let slot = row_for_change(mut s, body, "attach")
@@ -407,7 +418,11 @@ pub fn Space.put(mut s: Space, body: Body, c: Collider, at: Pose) -> BodyId {
     id
 }
 
+/// The same collider with its place on the body worked into its shape.
+priv fn settled(c: Collider) -> Collider { if c.at == (Pose {}) { c } else { Collider { shape: placed(c.shape, c.at), at: Pose {}, ..c } } }
+
 priv fn attach_quietly(mut s: Space, slot: u32, c: Collider) -> ColliderId {
+    let c = settled(c)
     let b = s.bodies[slot.to_u64()]
     let margin = if b.kind is .Fixed { 0.0 } else { fmin(0.1 * s.config.unit, 0.2 * reach_from(c.shape, c.shape.center)) }
     let fat = c.shape.bounds(b.pose).grown(skin_of(s.config) + margin)
@@ -562,6 +577,7 @@ pub fn Space.change_collider(mut s: Space, id: ColliderId, c: Collider) {
         note(mut s, "`change_collider` changed nothing: $why.")
         return
     }
+    let c = settled(c)
     let i = at.to_u64()
     let slot = s.colliders[i].body
     let b = s.bodies[slot.to_u64()]
@@ -635,7 +651,7 @@ priv fn free_collider(mut s: Space, at: u32) {
 }
 
 /// Takes a body out, with its colliders, contacts and joints. What it touched wakes up. Does nothing
-/// when it is already gone. An id of another space is a mistake, see `mistakes`.
+/// when it is already gone. An id of another space is a mistake, see `problems()`.
 pub fn Space.remove(mut s: Space, id: BodyId) {
     let slot = find_row(s, id)
     if slot == NONE {
@@ -752,6 +768,7 @@ pub fn Space.change(mut s: Space, id: BodyId, body: Body) {
             at = s.colliders[k].next
         }
     }
+    s.more[i].given = body.mass
     s.more[i].upright = body.upright
     s.more[i].bullet = body.bullet
     s.more[i].may_sleep = body.may_sleep
@@ -789,6 +806,10 @@ priv fn weigh(mut s: Space, slot: u32) {
     // A dynamic body without an outline still has to move.
     let whole = if mass > 0.0 { mass } else { 1.0 }
     let about = if mass > 0.0 { inertia - mass * local.dot(local) } else { 0.0 }
+    if s.more[i].given is .Some(m) {
+        about = about * (m / whole)
+        whole = m
+    }
     let thin: f32 = 1000000000.0
     let thin_sensor = thin
     let reach: f32 = 0.0
@@ -885,6 +906,7 @@ pub fn Space.tag(s: Space, id: BodyId) -> u64 {
     if row == NONE { 0 } else { s.more[row.to_u64()].user }
 }
 
+/// Gives a body a number of the game's own.
 pub fn Space.set_tag(mut s: Space, id: BodyId, tag: u64) {
     let row = row_for_change(mut s, id, "set_tag")
     if row == NONE { return }
@@ -917,7 +939,7 @@ pub fn Space.set_spin(mut s: Space, id: BodyId, w: f32) {
 /// stands on it.
 pub fn Space.teleport(mut s: Space, id: BodyId, to: Pose) {
     let slot = row_for_change(mut s, id, "teleport")
-    if slot == NONE || !sane(mut s, to.pos.is_finite() && to.rot.c.is_finite() && to.rot.s.is_finite(), id, "teleport", "place") { return }
+    if slot == NONE || !sane(mut s, to.pos.is_finite() && to.rotation.c.is_finite() && to.rotation.s.is_finite(), id, "teleport", "place") { return }
     let i = slot.to_u64()
     wake(mut s, slot)
     wake_neighbours(mut s, slot)
@@ -932,6 +954,20 @@ pub fn Space.teleport(mut s: Space, id: BodyId, to: Pose) {
     }
 }
 
+/// Moves a kinematic body so that it is at `to` after `seconds`, and carries what stands on it: a lift that
+/// follows a path of the game's own. Call it before every step. A body with another kind gets the speed too.
+pub fn Space.drive_to(mut s: Space, id: BodyId, to: Pose, seconds: f32) {
+    let slot = row_for_change(mut s, id, "drive_to")
+    if slot == NONE { return }
+    if !(seconds > 0.0) || !seconds.is_finite() || !to.pos.is_finite() {
+        note(mut s, "`drive_to` changed nothing: the place or the seconds for ${id.label()} are not numbers above 0.")
+        return
+    }
+    let b = s.bodies[slot.to_u64()]
+    s.set_velocity(id, to.to_world(s.more[slot.to_u64()].local).sub(b.center).scale(1.0 / seconds))
+    s.set_spin(id, Rot.between(b.pose.rotation, to.rotation).angle() / seconds)
+}
+
 /// Pushes on a body at its centre of mass during the next step, in mass times units a second each
 /// second. Call it before every step for a steady push.
 pub fn Space.add_force(mut s: Space, id: BodyId, force: math.Vec2) {
@@ -939,6 +975,17 @@ pub fn Space.add_force(mut s: Space, id: BodyId, force: math.Vec2) {
     if slot == NONE || !sane(mut s, force.is_finite(), id, "add_force", "force") { return }
     s.more[slot.to_u64()].force = s.more[slot.to_u64()].force.add(force)
     wake(mut s, slot)
+}
+
+/// `add_force` at a point in the world, so that it turns the body too.
+pub fn Space.add_force_at(mut s: Space, id: BodyId, force: math.Vec2, at: math.Vec2) {
+    if !at.is_finite() {
+        note(mut s, "`add_force_at` changed nothing: the point for ${id.label()} is not a number. Look for a division by zero before the call.")
+        return
+    }
+    let slot = find_row(s, id)
+    s.add_force(id, force)
+    if slot != NONE && force.is_finite() { s.add_torque(id, cross(at.sub(s.bodies[slot.to_u64()].center), force)) }
 }
 
 /// Turns a body during the next step.
@@ -970,8 +1017,8 @@ pub fn Space.kick_at(mut s: Space, id: BodyId, impulse: math.Vec2, at: math.Vec2
 }
 
 /// Wakes a body and all that it sleeps with.
-pub fn Space.wake_up(mut s: Space, id: BodyId) {
-    let slot = row_for_change(mut s, id, "wake_up")
+pub fn Space.wake(mut s: Space, id: BodyId) {
+    let slot = row_for_change(mut s, id, "wake")
     if slot != NONE { wake(mut s, slot) }
 }
 
@@ -1017,7 +1064,7 @@ priv fn manifold_of(s: Space, k: u64) -> Manifold {
 @inline
 priv fn in_world(seen: Manifold, a: BodyRow, b: BodyRow) -> Manifold {
     let m = seen
-    m.normal = a.pose.rot.turn(m.normal)
+    m.normal = a.pose.rotation.turn(m.normal)
     for p in 0..m.count.to_u64() {
         let world = a.pose.to_world(m.points[p].arm_a)
         m.points[p].arm_a = world.sub(a.center)
@@ -1049,6 +1096,9 @@ pub fn Space.stands(s: Space, id: BodyId, up: math.Vec2, steepest: f32) -> bool 
 /// can read them, and the next step replaces them.
 pub fn Space.touches(s: Space) -> [Touch] { s.touches }
 
+/// The other body, when `id` is one of the two.
+pub fn Touch.other(t: Touch, id: BodyId) -> Option<BodyId> { if t.a == id { .Some(t.b) } else if t.b == id { .Some(t.a) } else { .None } }
+
 /// Takes the touches out, so that nobody handles one twice. The next step drops the ones nobody took.
 pub fn Space.take_touches(mut s: Space) -> Vec<Touch> { std.mem.take(mut s.touches) }
 
@@ -1059,14 +1109,14 @@ priv fn place(mut s: Space, at: u32, pose: Pose, ahead: math.Vec2, now: bool, ma
     let i = at.to_u64()
     let body = s.colliders[i].body.to_u64()
     // A round body needs no look at its shape.
-    let bare = if s.bodies[body].ball { Bounds { lo: s.bodies[body].center, hi: s.bodies[body].center }.grown(s.bodies[body].reach) } else { s.shapes[i].bounds(pose) }
+    let bare = if s.bodies[body].ball { Bounds { min: s.bodies[body].center, max: s.bodies[body].center }.grown(s.bodies[body].reach) } else { s.shapes[i].bounds(pose) }
     let tight = bare.grown(skin_of(s.config))
-    if !now && s.fats[i].holds(tight) { return }
+    if !now && s.fats[i].contains(tight) { return }
     let moves = s.colliders[i].moves
     let near = tight.grown(s.colliders[i].margin)
     let fat = Bounds {
-        lo: math.Vec2 { x: near.lo.x + fmin(ahead.x, 0.0), y: near.lo.y + fmin(ahead.y, 0.0) }
-        hi: math.Vec2 { x: near.hi.x + fmax(ahead.x, 0.0), y: near.hi.y + fmax(ahead.y, 0.0) }
+        min: math.Vec2 { x: near.min.x + fmin(ahead.x, 0.0), y: near.min.y + fmin(ahead.y, 0.0) }
+        max: math.Vec2 { x: near.max.x + fmax(ahead.x, 0.0), y: near.max.y + fmax(ahead.y, 0.0) }
     }
     s.fats[i] = fat
     let leaf = s.colliders[i].leaf
@@ -1269,7 +1319,7 @@ pub fn Space.digest(s: Space) -> u64 {
         if n.row == NONE { continue }
         let i = n.row.to_u64()
         let b = s.bodies[i]
-        for x in [b.pose.pos.x, b.pose.pos.y, b.pose.rot.c, b.pose.rot.s, b.v.x, b.v.y, b.w, s.more[i].rest] {
+        for x in [b.pose.pos.x, b.pose.pos.y, b.pose.rotation.c, b.pose.rotation.s, b.v.x, b.v.y, b.w, s.more[i].rest] {
             h = (h ^ x.to_bits().to_u64()) * 0x0000_0100_0000_01b3
             h = h ^ (h >> 29)
         }

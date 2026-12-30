@@ -1,4 +1,4 @@
-/// One step of a space, from the forces to the events.
+/// One step of a space, from the forces to the touches.
 namespace phys3
 
 /// No body moves faster than this, in metres a second.
@@ -10,7 +10,7 @@ priv const MAX_TURN: f32 = 1.5707964
 
 /// The parts of a step, in the order they run.
 @derive(Copy, Eq, Show)
-pub enum Stage {
+enum Stage {
     /// Finding which colliders came near each other.
     Pairs
     /// Finding where near colliders touch.
@@ -28,7 +28,7 @@ pub enum Stage {
 pub fn Space.step(mut s: Space, dt: f32) { s.step_watched(dt) { _ => () } }
 
 /// `step`, calling `done` at the end of each stage. A program that has a clock can time them.
-pub fn Space.step_watched(mut s: Space, dt: f32, done: (Stage) -> ()) {
+fn Space.step_watched(mut s: Space, dt: f32, done: (Stage) -> ()) {
     step_with(mut s, dt, { space, order, drivers, mut workers, job =>
         for i in 0..workers.len() { run_job(space, order, drivers, mut workers[i], job) }
     }, { stage => done(stage) })
@@ -42,7 +42,7 @@ pub fn Space.step_watched(mut s: Space, dt: f32, done: (Stage) -> ()) {
 pub fn Space.step_on_threads(mut s: Space, dt: f32) needs { std.tasks.Tasks } { s.step_on_threads_watched(dt) { _ => () } }
 
 /// `step_on_threads`, calling `done` at the end of each stage.
-pub fn Space.step_on_threads_watched(mut s: Space, dt: f32, done: (Stage) -> ()) needs { std.tasks.Tasks } {
+fn Space.step_on_threads_watched(mut s: Space, dt: f32, done: (Stage) -> ()) needs { std.tasks.Tasks } {
     step_with(mut s, dt, { space, order, drivers, mut workers, job =>
         std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut one => run_job(space, order, drivers, mut one[0], job) }
     }, { stage => done(stage) })
@@ -50,31 +50,30 @@ pub fn Space.step_on_threads_watched(mut s: Space, dt: f32, done: (Stage) -> ())
 
 /// One step. `run` does the same job on each of the workers it is given, in any order or all at once.
 priv fn step_with(mut s: Space, dt: f32, run: (Space, Vec<Whereabouts>, Vec<u32>, mut [Worker], Job) -> (), done: (Stage) -> ()) {
-    s.events.began.clear()
-    s.events.ended.clear()
-    s.events.entered.clear()
-    s.events.left.clear()
-    s.events.hits.clear()
-    if dt == 0.0 { return }
-    if !(dt > 0.0) {
-        complain(mut s, "step", "the step is $dt seconds long", "Give seconds above 0, such as 1.0 / 60.0. Nothing moved")
+    let why = step_problem(s, dt)
+    if !why.is_empty() {
+        note(mut s, "`step` did nothing: $why.")
         return
     }
-    let asked = dt
-    let dt = lower(asked, LONGEST)
-    if asked > LONGEST { complain(mut s, "step", "a step of $asked seconds is too long to be sound", "Take several short steps. $LONGEST seconds were taken") }
-    let substeps = std.num.max(s.tuning.substeps, 1)
+    s.touches.clear()
+    // What ended between the steps comes first.
+    for t in s.late { s.touches.push(t) }
+    s.late.clear()
+    s.slept.clear()
+    s.asked = 0
+    if dt == 0.0 { return }
+    let substeps = std.num.max(s.config.substeps, 1)
     let h = dt / substeps.to_f32()
     let job = Job {
-        what: .Look, dt, h, soft: soften(lower(s.tuning.contact_hertz, 0.2071 / h), s.tuning.contact_damping, h)
-        push_out: s.tuning.push_out, bounce_from: s.tuning.bounce_from, go: false
+        what: .Look, dt, h, soft: soften(lower(s.config.contact_hertz, 0.2071 / h), s.config.contact_damping, h)
+        push_out: s.config.push_out, bounce_from: s.config.bounce_above, go: false
     }
     let work = std.mem.replace(mut s.work, Work {})
 
     wake_on_movers(mut s)
     let jobs = share_out(mut work, 0, s.moved.len(), 64)
     run(s, work.order, work.drivers, mut work.workers.slice_mut(0, jobs), job)
-    for j in 0..jobs { for n in work.workers[j].near { consider_pair(mut s, n.0, n.1) } }
+    for j in 0..jobs { for n in work.workers[j].near { s.asked += 1; consider_pair(mut s, n.0, n.1) } }
     s.moved.clear()
     done(.Pairs)
 
@@ -157,7 +156,7 @@ priv fn step_with(mut s: Space, dt: f32, run: (Space, Vec<Whereabouts>, Vec<u32>
 
     s.work = move work
     fall_asleep(mut s, dt)
-    for l in s.late { if l.1 { s.events.left.push(l.0) } else { s.events.ended.push(l.0) } }
+    for t in s.late { s.touches.push(t) }
     s.late.clear()
     s.last_dt = dt
     s.steps += 1
@@ -168,9 +167,6 @@ priv fn step_with(mut s: Space, dt: f32, run: (Space, Vec<Whereabouts>, Vec<u32>
 priv const MOST_TURNS: u64 = 8
 /// And only while a joint would open by more than this in the substep, in metres.
 priv const SLACK: f32 = 0.00001
-
-/// The longest step in seconds. In a longer one things would fall through each other.
-pub const LONGEST: f32 = 0.25
 
 /// One pass over the joints and over the contacts between blocks.
 priv fn solve_seam(mut s: Space, mut work: Work, job: Job, lean: bool, first: bool) {
@@ -206,7 +202,7 @@ priv fn find_all_contacts(mut s: Space, mut work: Work, job: Job, run: (Space, V
     work.spare = std.mem.replace(mut s.shelves, move fresh)
 }
 
-/// Notes which contacts began, ended or came in fast.
+/// Notes which contacts began and which ended.
 priv fn report(mut s: Space) {
     for i in 0..s.pairs.len() {
         let p = s.pairs[i]
@@ -225,15 +221,15 @@ priv fn report(mut s: Space) {
             }
         }
         let touching = pushed || least <= TOUCH_GAP
-        if touching && !p.touching { s.events.began.push(touch_of(s, p)) }
+        if touching && !p.touching {
+            // Where it came in fastest, or else where it is deepest.
+            let m = s.shelves[shelf_of(if fast < 0.0 { at } else { p.first })][place_on(if fast < 0.0 { at } else { p.first })]
+            let from = s.bodies[s.colliders[p.a.to_u64()].body.to_u64()].center
+            let q = if fast < 0.0 { m.fast_point.to_u64() } else { 0 }
+            s.touches.push(Touch { point: from.add(m.points[q].ra), normal: m.normal, speed: -fast, ..touch_of(s, p, .Began) })
+        }
         if !touching { end_touch(mut s, p) }
         s.pairs[i].touching = touching
-        if fast < -s.tuning.bounce_from {
-            let from = s.bodies[s.colliders[p.a.to_u64()].body.to_u64()].center
-            let m = s.shelves[shelf_of(at)][place_on(at)]
-            let hit = Hit { touch: touch_of(s, p), at: from.add(m.points[m.fast_point.to_u64()].ra), normal: m.normal, speed: -fast }
-            s.events.hits.push(hit)
-        }
     }
 }
 
@@ -268,7 +264,7 @@ priv fn land_block(s: Space, mut w: Worker, dt: f32, first: u64) {
     w.placings.clear()
     for k in first..w.motions.len() {
         let i = w.hefts[k].body.to_u64()
-        let l = landing_of(s.tuning.continuous, s.bodies[i], w.hefts[k].body, w.motions[k], w.hefts[k].held, dt)
+        let l = landing_of(s.config.continuous, s.bodies[i], w.hefts[k].body, w.motions[k], w.hefts[k].held, dt)
         // What hangs on joints is stopped with everything it hangs on, in `land_trees`.
         if l.rushed && s.bodies[i].jointed == 0 {
             let from = Pose { pos: s.bodies[i].center, rotation: s.bodies[i].pose.rotation }
@@ -340,7 +336,7 @@ priv fn placing_of(s: Space, c: ColliderData, i: u32, fixed: bool, pos: math.Vec
     let tight = s.lib.bounds(c.solid, frame)
     let next = Bounds { min: tight.min.add(ahead), max: tight.max.add(ahead) }
     let fat: Option<Bounds> = .None
-    if !c.fat.contains(tight.join(next).grown(s.tuning.margin)) {
+    if !c.fat.contains(tight.join(next).grown(s.config.margin)) {
         // Twice as long in the direction it moves, so a falling body does not enter the tree each step.
         let far = Bounds { min: next.min.add(ahead), max: next.max.add(ahead) }
         fat = .Some(if fixed { tight } else { tight.join(far).grown(FAT) })
@@ -395,7 +391,7 @@ priv fn land_all(mut s: Space, mut work: Work, dt: f32) {
 /// Stops trees of joined bodies at what a fast one of them would pass through. All of them stop at the
 /// same share of their way, because stopping one alone would tear it off.
 priv fn land_trees(mut s: Space, mut work: Work, dt: f32) {
-    if !s.tuning.continuous { return }
+    if !s.config.continuous { return }
     let from: u64 = 0
     while from < work.trees.limbs.len() {
         let to = tree_end(work.trees, from)

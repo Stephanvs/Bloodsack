@@ -11,8 +11,9 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 | U1 | Three whole programs: a pile, a walk over a step into a crate, a car | `guide_tests.blood`, `--tag guide`, and the package doc |
 | U2 | A game made of `sack` and `phys3`, with one call for the physics. `blood run phys3_check.main -- yard` prints its systems in their order | `yard.blood`, `--tag game` |
 | U3 | Stale and foreign ids, a mass of 0, places that are not finite, flat hulls, steps that cannot be. Each leaves the state as it was | `engine/phys3/climb_tests.blood`, `--tag misuse` |
-| U4 | Every message names the body or value, the cause and the way out | The same test, and "the five mistakes of a newcomer" in `guide_tests.blood` |
-| U5 | The guide's programs run as tests. Units, ownership, errors and limits are in "Good to know" | `engine/phys3/package.blood`, `docs/api.md` |
+| U4 | Every message names the body or value, the cause and the way out | The same test, and "guide: the five mistakes say what to do" in `guide_tests.blood` |
+| U5 | The guide's programs run as tests. Units, ownership, mistakes and limits have a heading each | `engine/phys3/package.blood`, `docs/api.md` |
+| Vocabulary | The same small program for `phys2` and `phys3`, compared line by line. Every public name and argument is shared or has a reason | `--tag vocabulary` |
 | F1 | Normals and gaps of all kinds of shape against formulas, within 0.1 mm | `-k F1` |
 | F2 | Twenty boxes for a minute with 8 substeps, and a free rotor | `-k F2` |
 | F3 | 13,334 sweeps against still and moving panes of 2 cm for each seed, and bodies at 60 to 200 m/s | `-k F3` |

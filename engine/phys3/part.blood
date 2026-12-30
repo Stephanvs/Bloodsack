@@ -1,0 +1,487 @@
+/// Physics as a module of a game: components, storage and the systems that run it.
+///
+/// A game puts a `phys3.Part` in its world beside its `sack.Store<sack.Transform3>`, gives entities a
+/// `phys3.Body` and a `phys3.Collider`, and calls `phys3.step` in `fixed_update`:
+///
+/// `phys3.step(mut w.phys, mut w.transform, mut cx)`
+///
+/// The step reads what the game changed in a transform, a body or a collider, moves everything, and
+/// writes transforms and velocities back.
+namespace phys3
+
+/// More colliders for the body of an entity, beside its `phys3.Collider` or without one: a hammer of a
+/// head and a handle, a ship with a sensor around it.
+@derive(sack.Component)
+pub struct Colliders { pub list: Vec<Collider> = [] }
+
+/// Ties the bodies of two entities together. It can sit on either of them or on an entity of its own.
+/// The joint goes when this component or either body goes.
+@derive(Copy, Eq, sack.Component)
+pub struct Tie {
+    pub a: sack.Id
+    pub b: sack.Id
+    pub joint: Joint
+}
+
+/// Two entities started or stopped touching in the last step.
+@derive(Copy)
+pub struct Bump {
+    pub phase: Phase
+    pub a: sack.Id
+    pub b: sack.Id
+    /// One of the two is a sensor.
+    pub sensor: bool
+    /// Where, in the world. Zero for `Ended` and for a sensor.
+    pub point: math.Vec3
+    /// From `a` to `b`. Zero for `Ended` and for a sensor.
+    pub normal: math.Vec3
+    /// How fast they closed in.
+    pub speed: f32
+}
+
+/// The other entity, when `e` is one of the two.
+pub fn Bump.other(b: Bump, e: sack.Id) -> Option<sack.Id> { if b.a == e { .Some(b.b) } else if b.b == e { .Some(b.a) } else { .None } }
+
+/// What touched and what parted in the last step, for any system to read. The next step replaces it.
+pub struct Bumps {
+    pub list: Vec<Bump> = []
+}
+
+/// What the step knows about one entity: its body, and what it last wrote, so that it sees what the
+/// game changed.
+@derive(Copy)
+priv struct Known {
+    priv entity: sack.Id
+    priv body: BodyId
+    priv at: sack.Transform3
+    priv said: Body
+    priv outline: Option<Collider>
+    /// A number that stands for its `Colliders`. 0 without them.
+    priv rest: u64
+    /// The step that last saw it.
+    priv seen: u64
+    /// The game moved the transform of a kinematic body before the last step.
+    priv driven: bool = false
+}
+
+priv struct KnownTie {
+    priv entity: sack.Id
+    priv joint: JointId
+    priv said: Tie
+    priv seen: u64
+}
+
+/// The stand-in of a mover, see `Mover.stand_in`.
+@derive(Copy)
+priv struct Walker {
+    priv entity: sack.Id
+    priv body: BodyId
+    priv seen: u64
+}
+
+/// Tags above this one are places in `Owners.rows`, and above the next one in `Owners.walkers`. A game's
+/// own tags are smaller.
+const ROWS: u64 = 0x1_0000_0000
+const WALKERS: u64 = 0x2_0000_0000
+
+/// Which entity has which body.
+pub struct Owners {
+    priv rows: Vec<Known> = []
+    /// The entity of each row once more, side by side, because queries ask for nothing else.
+    priv entities: Vec<sack.Id> = []
+    priv walkers: Vec<Walker> = []
+    /// Bodies whose entity is gone since the last step, so that the end of their touches still finds it.
+    priv gone: Vec<Walker> = []
+    priv noted: Vec<str> = []
+    /// By entity index: 0 for none, else the place in `rows` plus one.
+    priv places: Vec<u32> = []
+    priv ties: Vec<KnownTie> = []
+    priv step: u64 = 0
+}
+
+/// Everything this module stores. A game puts one in its world.
+@derive(sack.Part)
+pub struct Part {
+    pub body: sack.Store<Body> = sack.Store.new()
+    pub collider: sack.Store<Collider> = sack.Store.new()
+    pub colliders: sack.Store<Colliders> = sack.Store.new()
+    pub tie: sack.Store<Tie> = sack.Store.new()
+    pub mover: sack.Store<Mover> = sack.Store.new()
+    /// Gravity, the solver's settings, and every query.
+    pub space: Space = Space {}
+    /// What touched in the last step.
+    pub bumps: Bumps = Bumps {}
+    pub owners: Owners = Owners {}
+}
+
+/// The body of an entity in `Part.space`, for queries, kicks and forces. It exists after the first
+/// step that saw the entity.
+pub fn Part.body_of(p: Part, e: sack.Id) -> Option<BodyId> { p.owners.body_of(e) }
+
+/// The entity a body in `Part.space` belongs to.
+pub fn Part.entity_of(p: Part, b: BodyId) -> Option<sack.Id> { p.owners.entity_of(p.space, b) }
+
+/// The body of an entity.
+pub fn Owners.body_of(o: Owners, e: sack.Id) -> Option<BodyId> {
+    if row_for(o, e) is .Some(k) { .Some(o.rows[k].body) } else { .None }
+}
+
+/// The entity a body belongs to, for a system that was handed the space and the owners. The stand-in of a
+/// mover belongs to the mover's entity.
+pub fn Owners.entity_of(o: Owners, s: Space, b: BodyId) -> Option<sack.Id> { entity_for(o, s.tag(b)) }
+
+/// The entity that a tag stands for.
+@inline
+priv fn entity_for(o: Owners, tag: u64) -> Option<sack.Id> {
+    if tag > WALKERS {
+        let k = tag - WALKERS - 1
+        return if k < o.walkers.len() { .Some(o.walkers[k].entity) } else { .None }
+    }
+    if tag > ROWS && tag - ROWS - 1 < o.entities.len() { .Some(o.entities[tag - ROWS - 1]) } else { .None }
+}
+
+/// Calls `f` with every entity whose surface is within `reach` of `at`, and its distance. See `Space.near`.
+///
+/// `owners.near(space, t.pos, 3.0, phys3.Filter { mask: FOES }) { e, distance => health.edit(e) { mut h => h.left += 1.0 } }`
+pub fn Owners.near(o: Owners, s: Space, at: math.Vec3, reach: f32, filter: Filter = Filter {}, f: (sack.Id, f32) -> ()) {
+    s.near(at, reach, filter) { n => if entity_for(o, n.tag) is .Some(e) { f(e, n.distance) } }
+}
+
+/// The nearest entity within `reach` of `at` for which `ok` answers true, and its distance. Ask for a mark
+/// by its store: `owners.nearest(space, t.pos, 20.0, phys3.Filter {}) { e => keeper.has(e) }`.
+///
+/// A layer in the filter is quicker than a store in `ok`, because a hidden body is not looked at.
+pub fn Owners.nearest(o: Owners, s: Space, at: math.Vec3, reach: f32, filter: Filter = Filter {}, ok: sack.Id -> bool) -> Option<(sack.Id, f32)> {
+    let found = s.nearest(at, reach, filter) { b => if entity_for(o, s.tag(b)) is .Some(e) { ok(e) } else { false } }
+    if found is .Some(n) && entity_for(o, n.tag) is .Some(e) { .Some((e, n.distance)) } else { .None }
+}
+
+priv fn row_for(o: Owners, e: sack.Id) -> Option<u64> {
+    let i = e.index()
+    if i >= o.places.len() || o.places[i] == 0 { return .None }
+    let k = o.places[i].to_u64() - 1
+    if o.rows[k].entity == e { .Some(k) } else { .None }
+}
+
+/// Runs this module's systems in order: the bodies, then the movers. A game calls it once from
+/// `fixed_update`.
+pub fn step(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    let seconds = cx.time.dt
+    step_for(mut p, mut transform, mut cx, seconds)
+}
+
+/// `step` with seconds of the game's own: half of `cx.time.dt` for slow motion, 0 to hold the picture. To
+/// slow everything but one, give the others `phys3.Body { time: 0.3 }` and leave the one alone.
+pub fn step_for(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
+    Unbound_for_simulate(mut cx.run, mut p.space, mut p.owners, mut p.bumps, mut transform, mut p.body, p.collider, p.colliders, p.tie, seconds)
+    Unbound_for_walk(mut cx.run, mut p.space, mut p.owners, mut p.mover, mut transform, p.body, seconds)
+}
+
+/// Moves every body by one step and writes transforms and velocities back.
+@derive(sack.Unbound)
+pub fn simulate(
+    mut space: Space, mut owners: Owners, mut bumps: Bumps, mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<Body>,
+    collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, tie: sack.Store<Tie>, seconds: f32,
+) {
+    owners.step += 1
+    take_changes(mut space, mut owners, transform, body, collider, colliders, seconds)
+    forget_gone(mut space, mut owners)
+    take_ties(mut space, mut owners, tie)
+    space.step(seconds)
+    for k in 0..space.awake.len() { write_back(space, space.awake[k], mut owners, mut transform, mut body) }
+    for k in 0..space.slept.len() { write_back(space, space.slept[k], mut owners, mut transform, mut body) }
+    bumps.list.clear()
+    for t in space.touches {
+        let a = was_entity(owners, space, t.a)
+        let b = was_entity(owners, space, t.b)
+        if a is .Some(ea) && b is .Some(eb) { bumps.list.push(Bump { phase: t.phase, a: ea, b: eb, sensor: t.sensor, point: t.point, normal: t.normal, speed: t.speed }) }
+    }
+    owners.gone.clear()
+}
+
+/// The entity of a body, also when both are gone since the last step.
+priv fn was_entity(o: Owners, s: Space, b: BodyId) -> Option<sack.Id> {
+    if o.entity_of(s, b) is .Some(e) { return .Some(e) }
+    for g in o.gone { if g.body == b { return .Some(g.entity) } }
+    .None
+}
+
+/// Moves every character. It runs after the bodies, so a mover rides on what just moved.
+@derive(sack.Unbound)
+pub fn walk(mut space: Space, mut owners: Owners, mut mover: sack.Store<Mover>, mut transform: sack.Store<sack.Transform3>, body: sack.Store<Body>, seconds: f32) {
+    sack.both(mut mover, mut transform) { e, mut m, mut t =>
+        if body.has(e) {
+            // The game gave it a body of its own. Others see that one, and the walk looks past it.
+            m.solid = false
+            m.stand_in = .None
+            let own = owners.body_of(e)
+            let mask = hide(mut space, own, 0)
+            t.pos = space.walk(mut m, t.pos, seconds)
+            let _ = hide(mut space, own, mask)
+            return
+        }
+        t.pos = space.walk(mut m, t.pos, seconds)
+        if m.stand_in is .Some(id) { keep_walker(mut space, mut owners, e, id) }
+    }
+    let k: u64 = 0
+    while k < owners.walkers.len() {
+        let w = owners.walkers[k]
+        if w.seen == owners.step {
+            k += 1
+            continue
+        }
+        // Its mover is gone, or is a ghost now.
+        owners.gone.push(w)
+        space.remove(w.body)
+        let last = owners.walkers[owners.walkers.len() - 1]
+        owners.walkers[k] = last
+        owners.walkers.truncate(owners.walkers.len() - 1)
+        if k < owners.walkers.len() { space.set_tag(last.body, WALKERS + k + 1) }
+    }
+}
+
+priv fn keep_walker(mut space: Space, mut owners: Owners, e: sack.Id, id: BodyId) {
+    let tag = space.tag(id)
+    if tag > WALKERS && tag - WALKERS - 1 < owners.walkers.len() && owners.walkers[tag - WALKERS - 1].body == id {
+        owners.walkers[tag - WALKERS - 1].seen = owners.step
+        return
+    }
+    owners.walkers.push(Walker { entity: e, body: id, seen: owners.step })
+    space.set_tag(id, WALKERS + owners.walkers.len())
+}
+
+/// Brings the space in line with what the game added and changed.
+priv fn take_changes(
+    mut space: Space, mut owners: Owners, transform: sack.Store<sack.Transform3>, body: sack.Store<Body>,
+    collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, seconds: f32,
+) {
+    let extra = !colliders.is_empty()
+    let count: u64 = 0
+    let outlined: u64 = 0
+    sack.read2(body, transform) { e, b, t =>
+        count += 1
+        let outline = outline_of(collider, e)
+        if outline.is_some() { outlined += 1 }
+        let rest: u64 = if extra { mark_of(colliders, e) } else { 0 }
+        if row_for(owners, e) is .Some(k) {
+            owners.rows[k].seen = owners.step
+            let was = owners.rows[k]
+            if was.said != b || was.driven || !same_place(was.at, t) || was.outline != outline || was.rest != rest {
+                change(mut space, mut owners, k, b, t, outline, rest, colliders, seconds)
+            }
+        } else {
+            let id = space.add(b, Pose.at(t.pos, t.rotation))
+            dress(mut space, e, id, outline, colliders)
+            if b.kind is .Dynamic && outline.is_none() && rest == 0 {
+                note_in(mut owners.noted, "entity ${e.label()} has a dynamic `phys3.Body` and no outline, so it falls through everything. Give it a `phys3.Collider` too.")
+            }
+            owners.rows.push(Known { entity: e, body: id, at: t, said: b, outline, rest, seen: owners.step })
+            while owners.places.len() <= e.index() { owners.places.push(0) }
+            owners.places[e.index()] = owners.rows.len().to_u32()
+            owners.entities.push(e)
+            if space.has(id) { space.set_tag(id, ROWS + owners.rows.len()) }
+        }
+    }
+    if count != body.len() {
+        sack.read(body) { e, _ => if !transform.has(e) { note_in(mut owners.noted, "entity ${e.label()} has a `phys3.Body` and no `sack.Transform3`, so it is nowhere. Give it a transform too.") } }
+    }
+    if outlined != collider.len() {
+        sack.read(collider) { e, _ => if !body.has(e) { note_in(mut owners.noted, "entity ${e.label()} has a `phys3.Collider` and no `phys3.Body`, so nothing meets it. For something that stands still, give it `phys3.Body.fixed()`.") } }
+    }
+}
+
+priv fn outline_of(collider: sack.Store<Collider>, e: sack.Id) -> Option<Collider> {
+    if collider.get(e) is .Some(c) { .Some(c.to_owned()) } else { .None }
+}
+
+priv fn same_place(a: sack.Transform3, b: sack.Transform3) -> bool { a.pos == b.pos && a.rotation == b.rotation }
+
+/// Gives a body everything that its entity says about its outline.
+priv fn dress(mut space: Space, e: sack.Id, id: BodyId, outline: Option<Collider>, colliders: sack.Store<Colliders>) {
+    if !space.has(id) { return }
+    if outline is .Some(c) { let _ = space.attach(id, c) }
+    if colliders.get(e) is .Some(more) { for c in more.list { let _ = space.attach(id, c) } }
+}
+
+/// A number that changes when the `Colliders` of an entity do.
+@overflow(wrap)
+priv fn mark_of(colliders: sack.Store<Colliders>, e: sack.Id) -> u64 {
+    let h: u64 = 0
+    if colliders.get(e) is .Some(more) {
+        h = h ^ 0x9e37_79b9_7f4a_7c15
+        for c in more.list {
+            h = stir(stir(stir(stir(stir(h, c.density), c.friction), c.bounce), c.rolling), c.torsion)
+            let q = c.at.rotation
+            let numbers: [f32; 7] = [c.at.pos.x, c.at.pos.y, c.at.pos.z, q.x, q.y, q.z, q.w]
+            for x in numbers { h = stir(h, x) }
+            let (kind, a, b, d): (u64, f32, f32, f32) = match c.shape {
+                .Ball { radius } => (1, radius, 0.0, 0.0)
+                .Capsule { half, radius } => (2, half, radius, 0.0)
+                .Cuboid { half } => (3, half.x, half.y, half.z)
+                .Hull { id } => (4 + (id.index.to_u64() << 3), 0.0, 0.0, 0.0)
+                .Mesh { id } => (5 + (id.index.to_u64() << 3), 0.0, 0.0, 0.0)
+                .Field { id } => (6 + (id.index.to_u64() << 3), 0.0, 0.0, 0.0)
+            }
+            h = stir(stir(stir(h ^ kind, a), b), d)
+            h = (h ^ (c.layer.to_u64() << 32) ^ c.mask.to_u64() ^ (if c.sensor { 1 } else { 0 })) * 0x100_0000_01b3
+        }
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn stir(h: u64, x: f32) -> u64 {
+    let k = (h ^ x.to_bits().to_u64()) * 0x100_0000_01b3
+    k ^ (k >> 29)
+}
+
+/// Takes over what a game wrote into the components of one entity. The body, its touches and its joints
+/// go on as far as they can.
+priv fn change(
+    mut space: Space, mut owners: Owners, k: u64, b: Body, t: sack.Transform3, outline: Option<Collider>, rest: u64,
+    colliders: sack.Store<Colliders>, seconds: f32,
+) {
+    let was = owners.rows[k]
+    let id = was.body
+    if !space.has(id) {
+        // It was refused before. Perhaps it is right now.
+        id = space.add(b, Pose.at(t.pos, t.rotation))
+        dress(mut space, was.entity, id, outline, colliders)
+        if space.has(id) { space.set_tag(id, ROWS + k + 1) }
+        owners.rows[k].body = id
+    } else {
+        // A lift that the game moves by its transform carries what stands on it.
+        let driven = b.kind is .Kinematic && !same_place(was.at, t) && seconds > 0.0
+        if !driven && !same_place(was.at, t) { space.teleport(id, Pose.at(t.pos, t.rotation)) }
+        let moved_only = Body { velocity: b.velocity, spin: b.spin, ..was.said }
+        if moved_only != b { space.change(id, b) } else {
+            if was.said.velocity != b.velocity { space.set_velocity(id, b.velocity) }
+            if was.said.spin != b.spin { space.set_spin(id, b.spin) }
+        }
+        if driven { space.drive_to(id, Pose.at(t.pos, t.rotation), seconds) } else if was.driven && was.said.velocity == b.velocity {
+            // The game left it where it is, so it stops.
+            space.set_velocity(id, math.Vec3.ZERO)
+            space.set_spin(id, math.Vec3.ZERO)
+        }
+        owners.rows[k].driven = driven
+        if was.outline != outline || was.rest != rest {
+            let list = space.colliders_of(id)
+            if was.rest == rest && rest == 0 && outline is .Some(c) && list.len() == 1 { space.change_collider(list[0], c) } else {
+                for c in list { space.detach(c) }
+                dress(mut space, was.entity, id, outline, colliders)
+            }
+        }
+    }
+    owners.rows[k].at = t
+    owners.rows[k].said = b
+    owners.rows[k].outline = outline
+    owners.rows[k].rest = rest
+}
+
+/// Removes the bodies of entities that died or lost their body or transform.
+priv fn forget_gone(mut space: Space, mut owners: Owners) {
+    let k: u64 = 0
+    while k < owners.rows.len() {
+        let row = owners.rows[k]
+        if row.seen == owners.step {
+            k += 1
+            continue
+        }
+        owners.gone.push(Walker { entity: row.entity, body: row.body, seen: 0 })
+        space.remove(row.body)
+        if owners.places[row.entity.index()].to_u64() == k + 1 { owners.places[row.entity.index()] = 0 }
+        let last = owners.rows.len() - 1
+        if k != last {
+            let moved = owners.rows[last]
+            owners.rows[k] = moved
+            owners.places[moved.entity.index()] = (k + 1).to_u32()
+            if space.has(moved.body) { space.set_tag(moved.body, ROWS + k + 1) }
+            owners.entities[k] = moved.entity
+        }
+        owners.rows.truncate(last)
+        owners.entities.truncate(last)
+    }
+}
+
+/// Makes the joints that are new or changed and drops the ones that are gone.
+priv fn take_ties(mut space: Space, mut owners: Owners, tie: sack.Store<Tie>) {
+    sack.read(tie) { e, t =>
+        let found = false
+        for k in 0..owners.ties.len() {
+            if owners.ties[k].entity != e { continue }
+            // `seen` is 0 after one of its bodies was made again.
+            if owners.ties[k].seen + 1 != owners.step || !space.has_joint(owners.ties[k].joint) { continue }
+            found = true
+            owners.ties[k].seen = owners.step
+            if owners.ties[k].said.a != t.a || owners.ties[k].said.b != t.b { owners.ties[k].seen = 0 } else if owners.ties[k].said != t {
+                let spec = t.joint
+                space.retune(owners.ties[k].joint) { mut j => j = spec }
+                owners.ties[k].said = t
+            }
+            if owners.ties[k].seen == 0 { found = false }
+        }
+        if !found && owners.body_of(t.a) is .Some(a) && owners.body_of(t.b) is .Some(b) {
+            owners.ties.push(KnownTie { entity: e, joint: space.join(a, b, t.joint), said: t, seen: owners.step })
+        }
+    }
+    let k: u64 = 0
+    while k < owners.ties.len() {
+        if owners.ties[k].seen == owners.step {
+            k += 1
+            continue
+        }
+        space.unjoin(owners.ties[k].joint)
+        let _ = try owners.ties.remove(k)
+    }
+}
+
+priv fn write_back(space: Space, slot: u32, mut owners: Owners, mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<Body>) {
+    let b = space.bodies[slot.to_u64()]
+    // A body the game put into the space by itself has no entity.
+    if b.tag <= ROWS || b.tag - ROWS > owners.rows.len() { return }
+    let k = b.tag - ROWS - 1
+    let e = owners.rows[k].entity
+    let (velocity, spin) = (own_velocity(b), own_spin(b))
+    transform.edit(e) { mut x =>
+        x.pos = b.pose.pos
+        x.rotation = b.pose.rotation
+    }
+    body.edit(e) { mut x =>
+        x.velocity = velocity
+        x.spin = spin
+    }
+    owners.rows[k].at.pos = b.pose.pos
+    owners.rows[k].at.rotation = b.pose.rotation
+    owners.rows[k].said.velocity = velocity
+    owners.rows[k].said.spin = spin
+}
+
+impl sack.Dump for BodyId { fn dump(x: BodyId, mut out: str) { out.push("\"b${x.index}v${x.gen}\"") } }
+impl sack.Dump for ColliderId { fn dump(x: ColliderId, mut out: str) { out.push("\"c${x.index}v${x.gen}\"") } }
+
+impl sack.Dump for Shape {
+    fn dump(x: Shape, mut out: str) {
+        match x {
+            .Ball { radius } => out.push("{\"ball\":$radius}")
+            .Capsule { half, radius } => out.push("{\"capsule\":[$half,$radius]}")
+            .Cuboid { half } => out.push("{\"box\":[${half.x},${half.y},${half.z}]}")
+            .Hull { id } => out.push("{\"hull\":${id.index}}")
+            .Mesh { id } => out.push("{\"mesh\":${id.index}}")
+            .Field { id } => out.push("{\"field\":${id.index}}")
+        }
+    }
+}
+
+impl sack.Dump for Space {
+    fn dump(s: Space, mut out: str) {
+        sack.dump_member(mut out, "{\"gravity\":", s.gravity)
+        sack.dump_member(mut out, ",\"bodies\":", s.len())
+        sack.dump_member(mut out, ",\"awake\":", s.awake_len())
+        // Text, because JSON readers round large numbers.
+        out.push(",\"digest\":\"${s.digest()}\"}")
+    }
+}
+
+impl sack.Dump for Bumps { fn dump(b: Bumps, mut out: str) { out.push_u64(b.list.len()) } }
+impl sack.Dump for Owners { fn dump(o: Owners, mut out: str) { out.push_u64(o.rows.len()) } }

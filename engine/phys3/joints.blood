@@ -1,62 +1,78 @@
-/// Joints: what holds two bodies together and what may still move.
+/// Joints: what ties two bodies together.
+///
+/// Joints that form no loop are solved exactly, a whole chain or person at once, see `SOLVER.md`.
 namespace phys3
 
-/// Names a joint. It goes stale when the joint or one of its bodies is removed.
-@derive(Copy, Eq, Show)
-pub struct JointId { priv index: u32, priv gen: u32, priv owner: u32 }
-
-/// What a joint leaves free.
+/// What a joint allows.
 @derive(Copy, Eq, Show, sack.Dump)
 pub enum JointKind {
-    /// Turns freely around one point.
+    /// Pins two points together and lets the bodies turn in every way.
     Ball
-    /// Turns around an axis, like a door.
+    /// Pins two points together and lets the bodies turn around one axis. A door, a wheel.
     Hinge
-    /// Slides along an axis and does not turn.
+    /// Lets the second body slide along a line of the first, without turning. A lift, a piston.
     Slider
-    /// Leaves nothing free.
-    Fixed
+    /// Holds the two bodies together.
+    Weld
     /// Swings inside a cone around the axis, and twists around it between limits. For ragdolls.
     Cone
 }
 
-/// What a joint's motor does: it aims for a speed with a limited strength.
-@derive(Copy, Eq)
-pub struct Motor {
-    /// Radians a second around a hinge's axis, or metres a second along a slider's.
-    pub speed: f32
-    /// Newton metres for a hinge, newtons for a slider.
-    pub strength: f32
-}
+/// How far a joint may move: radians for a hinge and for the twist of a cone, metres for a slider.
+@derive(Copy, Eq, sack.Dump)
+pub struct Limit { pub lo: f32, pub hi: f32 }
 
-/// A joint to add. The two bodies are joined as they stand when it is added.
-@derive(Copy)
-pub struct JointDesc {
-    pub kind: JointKind = JointKind.Ball
-    /// Where the joint is, in the world.
-    pub at: math.Vec3 = math.Vec3.ZERO
-    /// The axis of a hinge, a slider or a cone, in the world. Body `b` turns or slides along it as seen
-    /// from body `a`.
+/// Drives a joint at `speed` with at most `strength`: radians a second and newton metres for a hinge,
+/// metres a second and newtons for a slider.
+@derive(Copy, Eq, sack.Dump)
+pub struct Motor { pub speed: f32, pub strength: f32 }
+
+/// A joint, before it is put between two bodies with `Space.join`. The anchors are in each body's own
+/// frame. `Space.join_at` works them out from a point in the world.
+@derive(Copy, Eq, sack.Dump)
+pub struct Joint {
+    pub kind: JointKind
+    pub anchor_a: math.Vec3 = math.Vec3.ZERO
+    pub anchor_b: math.Vec3 = math.Vec3.ZERO
+    /// The line of a hinge, a slider or a cone, in the frame of the first body.
     pub axis: math.Vec3 = math.Vec3.Y
-    /// How far it may turn or slide from where it starts: radians or metres, lowest and highest. For
-    /// a cone, the twist. `None` leaves it free.
-    pub limits: Option<(f32, f32)> = .None
+    /// How the second body is turned against the first when the joint reads 0.
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub limit: Option<Limit> = Option.None
     /// The half angle of a cone, in radians.
     pub swing: f32 = 0.5
-    pub motor: Option<Motor> = .None
+    pub motor: Option<Motor> = Option.None
     /// How hard the joint rubs: newton metres against turning, newtons against sliding. A ragdoll needs
     /// some, or its limbs swing for ever.
     pub friction: f32 = 0.0
-    /// True lets the two bodies collide with each other.
+    /// Whether the two bodies still collide with each other.
     pub collide: bool = false
 }
 
+/// A point that holds and lets the bodies turn in every way.
+pub fn Joint.ball(anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Ball, anchor_a, anchor_b } }
+/// A hinge that pins two points together and turns around `axis` of the first body.
+pub fn Joint.hinge(axis: math.Vec3, anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Hinge, anchor_a, anchor_b, axis } }
+/// A slide along `axis` of the first body.
+pub fn Joint.slider(axis: math.Vec3, anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Slider, anchor_a, anchor_b, axis } }
+/// Glue.
+pub fn Joint.weld(anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Weld, anchor_a, anchor_b } }
+/// A shoulder: it swings up to `swing` radians away from `axis` of the first body.
+pub fn Joint.cone(axis: math.Vec3, swing: f32, anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Cone, anchor_a, anchor_b, axis, swing } }
+
+/// The same joint that moves only between `lo` and `hi`.
+pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint { Joint { limit: .Some(Limit { lo, hi }), ..j } }
+/// The same joint with a motor.
+pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint { Joint { motor: .Some(Motor { speed, strength }), ..j } }
+
 @derive(Copy)
-priv struct Joint {
+priv struct JointData {
     priv gen: u32
     priv owner: u32
     priv alive: bool
     priv kind: JointKind
+    /// What the game asked for.
+    priv spec: Joint
     priv a: u32
     priv b: u32
     /// The joint on each body, from its centre of mass. The axis is the frame's `X`.
@@ -81,38 +97,103 @@ priv struct Joint {
     priv rub: math.Vec3
 }
 
-/// Joins two bodies. `None` when one of them is gone or both are the same.
-pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, desc: JointDesc) -> Option<JointId> {
+/// Ties `b` to `a`.
+///
+/// It ties nothing, the id names nothing, and `problems()` says why, when an id is stale, when both are the
+/// same body, when neither can move, or when a number in `spec` is out of range.
+pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> JointId {
+    let .Some((ia, ib)) = pair_for(mut s, a, b, spec) else { return NO_JOINT }
+    let (ba, bb) = (s.bodies[ia], s.bodies[ib])
+    let frame = math.Quat.from_rotation_arc(math.Vec3.X, unit_or(spec.axis, math.Vec3.Y))
+    tie_up(mut s, ia, ib, spec, spec.anchor_a.sub(ba.local_center), spec.anchor_b.sub(bb.local_center), frame, spec.rotation.conjugate().mul(frame))
+}
+
+/// Ties `b` to `a` at the point `at` in the world, the way the two stand now. The anchors, the axis and the
+/// rotation of `spec` are worked out: its `axis` is read as a direction in the world.
+///
+/// `space.join_at(post, door, at, phys3.Joint.hinge(math.Vec3.Y).limited(0.0, 1.6))`
+pub fn Space.join_at(mut s: Space, a: BodyId, b: BodyId, at: math.Vec3, spec: Joint) -> JointId {
+    let (pa, pb) = (s.pose(a), s.pose(b))
+    let local = Joint {
+        anchor_a: pa.to_local(at), anchor_b: pb.to_local(at), axis: turn_back(pa.rotation, spec.axis), rotation: pa.rotation.conjugate().mul(pb.rotation), ..spec
+    }
+    let .Some((ia, ib)) = pair_for(mut s, a, b, local) else { return NO_JOINT }
+    let (ba, bb) = (s.bodies[ia], s.bodies[ib])
+    let frame = math.Quat.from_rotation_arc(math.Vec3.X, unit_or(spec.axis, math.Vec3.Y))
+    tie_up(
+        mut s, ia, ib, local, turn_back(ba.pose.rotation, at.sub(ba.center)), turn_back(bb.pose.rotation, at.sub(bb.center))
+        ba.pose.rotation.conjugate().mul(frame), bb.pose.rotation.conjugate().mul(frame)
+    )
+}
+
+/// The places of the two bodies that `spec` can tie, or `None` with a note.
+priv fn pair_for(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> Option<(u64, u64)> {
     let .Some(ia) = body_for(mut s, a, "join") else { return .None }
     let .Some(ib) = body_for(mut s, b, "join") else { return .None }
-    if ia == ib {
-        complain(mut s, "join", "both bodies are ${a.index}v${a.gen}", "Join two different bodies. To hang one on the world, join it to a `.Fixed` body")
+    let why = joint_problem(spec)
+    if why.is_empty() && ia == ib { why = "both ends are ${a.label()}. A joint ties two bodies. To hold a body in place, join it to a body of kind `.Fixed`" }
+    if why.is_empty() && s.bodies[ia].kind != .Dynamic && s.bodies[ib].kind != .Dynamic { why = "neither ${a.label()} nor ${b.label()} is dynamic, so a joint could move neither" }
+    if !why.is_empty() {
+        note(mut s, "`join` tied nothing: $why.")
         return .None
     }
-    if !desc.at.is_finite() || !desc.axis.is_finite() || size(desc.axis) < 1.0e-6 {
-        complain(mut s, "join", "the joint is at ${say(desc.at)} with the axis ${say(desc.axis)}", "`at` is a point in the world, and `axis` a direction that is not zero")
-        return .None
-    }
+    .Some((ia, ib))
+}
+
+/// Makes a joint. The points are seen from each centre of mass, and the frames have the axis as their `X`.
+priv fn tie_up(mut s: Space, ia: u64, ib: u64, spec: Joint, pa: math.Vec3, pb: math.Vec3, qa: math.Quat, qb: math.Quat) -> JointId {
     wake_body(mut s, ia.to_u32())
     wake_body(mut s, ib.to_u32())
-    let (ba, bb) = (s.bodies[ia], s.bodies[ib])
-    let frame = math.Quat.from_rotation_arc(math.Vec3.X, unit_or(desc.axis, math.Vec3.Y))
+    let owner = s.bodies[ia].owner
     let index = s.free_joints.pop() ?? s.joints.len().to_u32()
     let gen = if index.to_u64() < s.joints.len() { s.joints[index.to_u64()].gen + 1 } else { 1 }
-    let (lo, hi) = desc.limits ?? (0.0, 0.0)
-    let joint = Joint {
-        gen, owner: ba.owner, alive: true, kind: desc.kind, a: ia.to_u32(), b: ib.to_u32()
-        pa: turn_back(ba.pose.rotation, desc.at.sub(ba.center)), pb: turn_back(bb.pose.rotation, desc.at.sub(bb.center))
-        qa: ba.pose.rotation.conjugate().mul(frame), qb: bb.pose.rotation.conjugate().mul(frame)
-        limited: desc.limits.is_some(), lo: lower(lo, hi), hi: upper(lo, hi), swing: desc.swing, motor: desc.motor, friction: upper(desc.friction, 0.0), collide: desc.collide
+    let joint = JointData {
+        gen, owner, alive: true, kind: spec.kind, spec, a: ia.to_u32(), b: ib.to_u32(), pa, pb, qa, qb
+        limited: false, lo: 0.0, hi: 0.0, swing: 0.0, motor: .None, friction: 0.0, collide: spec.collide
         line: math.Vec3.ZERO, turn: math.Vec3.ZERO, low: 0.0, high: 0.0, cone: 0.0, drive: 0.0, rub: math.Vec3.ZERO
     }
+    joint.follow(spec)
     if index.to_u64() < s.joints.len() { s.joints[index.to_u64()] = joint } else { s.joints.push(joint) }
     s.bodies[ia].jointed += 1
     s.bodies[ib].jointed += 1
-    if !desc.collide { hush(mut s, ia.to_u32(), ib.to_u32()) }
-    .Some(JointId { index, gen, owner: ba.owner })
+    if !spec.collide { hush(mut s, ia.to_u32(), ib.to_u32()) }
+    JointId { index, gen, owner }
 }
+
+/// Takes over what may change while a joint exists.
+priv fn JointData.follow(mut j: JointData, spec: Joint) {
+    j.spec = spec
+    j.limited = spec.limit.is_some()
+    if spec.limit is .Some(l) {
+        j.lo = l.lo
+        j.hi = l.hi
+    }
+    j.swing = spec.swing
+    j.motor = spec.motor
+    j.friction = spec.friction
+}
+
+/// A hinge at the point `at` in the world, around `axis` in the world, where both bodies are now.
+pub fn Space.hinge(mut s: Space, a: BodyId, b: BodyId, at: math.Vec3, axis: math.Vec3) -> JointId { s.join_at(a, b, at, Joint.hinge(axis)) }
+
+/// Lets `b` slide against `a` along `axis`, a direction in the world, from where both are now.
+pub fn Space.slide(mut s: Space, a: BodyId, b: BodyId, at: math.Vec3, axis: math.Vec3) -> JointId { s.join_at(a, b, at, Joint.slider(axis)) }
+
+/// Holds two bodies together the way they stand now.
+pub fn Space.glue(mut s: Space, a: BodyId, b: BodyId) -> JointId {
+    let at = s.pose(b).pos
+    s.join_at(a, b, at, Joint.weld())
+}
+
+/// Every joint there is, in the order of their places.
+pub fn Space.joints(s: Space) -> Vec<JointId> {
+    let out: Vec<JointId> = []
+    for i in 0..s.joints.len() { if s.joints[i].alive { out.push(JointId { index: i.to_u32(), gen: s.joints[i].gen, owner: s.joints[i].owner }) } }
+    out
+}
+
+/// Whether `id` still names a joint. It ends when either body is removed.
+pub fn Space.has_joint(s: Space, id: JointId) -> bool { find_joint(s, id).is_some() }
 
 /// Stops two bodies from colliding, also where they touch now.
 priv fn hush(mut s: Space, a: u32, b: u32) {
@@ -156,64 +237,47 @@ priv fn find_joint(s: Space, id: JointId) -> Option<u64> {
     if i < s.joints.len() && s.joints[i].alive && s.joints[i].gen == id.gen && s.joints[i].owner == id.owner { .Some(i) } else { .None }
 }
 
-/// The place of a joint, or a note about why there is none.
-priv fn joint_for(mut s: Space, id: JointId, call: str) -> Option<u64> {
-    if find_joint(s, id) is .Some(j) { return .Some(j) }
-    complain(mut s, call, "joint ${id.index}v${id.gen} is gone or belongs to another space", "A joint goes with either of its bodies. Drop the id when you remove one, or look with `space.joint(id)`")
-    .None
-}
-
-/// Takes a joint away. Does nothing when it is gone.
+/// Takes a joint out. Does nothing when it is already gone.
 pub fn Space.unjoin(mut s: Space, id: JointId) {
-    let .Some(j) = joint_for(mut s, id, "unjoin") else { return }
+    let .Some(j) = find_joint(s, id) else { return }
     wake_body(mut s, s.joints[j].a)
     wake_body(mut s, s.joints[j].b)
     drop_joint(mut s, j)
 }
 
-/// Changes a joint's motor. `None` lets it swing free.
-pub fn Space.set_motor(mut s: Space, id: JointId, motor: Option<Motor>) {
-    let .Some(j) = joint_for(mut s, id, "set_motor") else { return }
-    if s.joints[j].motor != motor {
-        wake_body(mut s, s.joints[j].a)
-        wake_body(mut s, s.joints[j].b)
+/// Changes a joint: `space.retune(id) { mut j => j.motor = .Some(phys3.Motor { speed: 3.0, strength: 50.0 }) }`.
+pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ()) {
+    let .Some(i) = find_joint(s, id) else {
+        note(mut s, "`retune` changed nothing: that joint is gone. A joint ends when either of its bodies is removed. Ask `has_joint(id)` first.")
+        return
     }
-    s.joints[j].motor = motor
+    let was = s.joints[i].spec
+    let spec = was
+    change(mut spec)
+    let why = joint_problem(spec)
+    if !why.is_empty() {
+        note(mut s, "`retune` left the joint as it was: $why.")
+        return
+    }
+    if spec == was { return }
+    if spec.anchor_a != was.anchor_a || spec.anchor_b != was.anchor_b || spec.axis != was.axis || spec.rotation != was.rotation || spec.kind != was.kind {
+        let frame = math.Quat.from_rotation_arc(math.Vec3.X, unit_or(spec.axis, math.Vec3.Y))
+        s.joints[i].kind = spec.kind
+        s.joints[i].pa = spec.anchor_a.sub(s.bodies[s.joints[i].a.to_u64()].local_center)
+        s.joints[i].pb = spec.anchor_b.sub(s.bodies[s.joints[i].b.to_u64()].local_center)
+        s.joints[i].qa = frame
+        s.joints[i].qb = spec.rotation.conjugate().mul(frame)
+    }
+    s.joints[i].follow(spec)
+    wake_body(mut s, s.joints[i].a)
+    wake_body(mut s, s.joints[i].b)
 }
 
-/// How a joint stands now.
+/// How the parts of a joint stand to each other now.
 @derive(Copy)
-pub struct JointState {
-    /// How far a hinge or a cone has turned around its axis, or how far a slider has slid.
-    pub position: f32
-    /// How far a cone's axis leans.
-    pub lean: f32
-    /// The distance between the two points that should be one.
-    pub error: f32
-    /// How hard the joint had to hold in the last step, in newtons. For joints that break.
-    pub load: f32
-    /// How far `position` is outside its limits, and `lean` outside its cone, in radians or metres.
-    pub beyond: f32
-}
+priv struct JointStand { priv position: f32, priv lean: f32, priv error: f32 }
 
-priv fn past_limits(j: Joint, position: f32, lean: f32) -> f32 {
-    let far: f32 = 0.0
-    if j.limited && j.kind != .Ball && j.kind != .Fixed { far = upper(j.lo - position, position - j.hi) }
-    if j.kind == .Cone { far = upper(far, lean - j.swing) }
-    upper(far, 0.0)
-}
-
-/// Every joint there is, in the order of their places.
-pub fn Space.all_joints(s: Space) -> Vec<JointId> {
-    let out: Vec<JointId> = []
-    for i in 0..s.joints.len() { if s.joints[i].alive { out.push(JointId { index: i.to_u32(), gen: s.joints[i].gen, owner: s.joints[i].owner }) } }
-    out
-}
-
-/// Looks at a joint. `None` when it is gone.
-pub fn Space.joint(s: Space, id: JointId) -> Option<JointState> {
-    let .Some(i) = find_joint(s, id) else { return .None }
-    let j = s.joints[i]
+priv fn stand_of(s: Space, j: JointData) -> JointStand {
     let (a, b) = (s.bodies[j.a.to_u64()], s.bodies[j.b.to_u64()])
     let fa = a.pose.rotation.mul(j.qa)
     let fb = b.pose.rotation.mul(j.qb)
@@ -221,14 +285,40 @@ pub fn Space.joint(s: Space, id: JointId) -> Option<JointState> {
     let u = turn(fa, math.Vec3.X)
     let v = turn(fb, math.Vec3.X)
     let along = d.dot(u)
-    let sub_dt = s.last_dt / s.tuning.substeps.to_f32()
-    .Some(JointState {
+    JointStand {
         position: if j.kind == .Slider { along } else { twist_of(fa, fb) }
-        lean: std.f32.atan2(size(u.cross(v)), u.dot(v))
-        error: if j.kind == .Slider { size(plus(d, u, -along)) } else { size(d) }
-        beyond: past_limits(j, if j.kind == .Slider { along } else { twist_of(fa, fb) }, std.f32.atan2(size(u.cross(v)), u.dot(v)))
-        load: if sub_dt > 0.0 { size(j.line) / sub_dt } else { 0.0 }
-    })
+        lean: std.f32.atan2(size(u.cross(v)), u.dot(v)), error: if j.kind == .Slider { size(plus(d, u, -along)) } else { size(d) }
+    }
+}
+
+/// How far a joint has moved: the angle of a hinge, the distance along the line of a slider, the twist of a
+/// cone. An angle is between minus and plus half a turn. 0 when the joint is gone.
+pub fn Space.joint_position(s: Space, id: JointId) -> f32 { if find_joint(s, id) is .Some(i) { stand_of(s, s.joints[i]).position } else { 0.0 } }
+
+/// How far a cone's axis leans, in radians. 0 when the joint is gone.
+pub fn Space.joint_lean(s: Space, id: JointId) -> f32 { if find_joint(s, id) is .Some(i) { stand_of(s, s.joints[i]).lean } else { 0.0 } }
+
+/// How far a joint is from where it should be, in metres.
+pub fn Space.joint_error(s: Space, id: JointId) -> f32 { if find_joint(s, id) is .Some(i) { stand_of(s, s.joints[i]).error } else { 0.0 } }
+
+/// How hard a joint had to hold in the last step, as a force. For joints that break: `if s.joint_load(j) >
+/// 500.0 { s.unjoin(j) }`.
+pub fn Space.joint_load(s: Space, id: JointId) -> f32 {
+    let .Some(i) = find_joint(s, id) else { return 0.0 }
+    let sub_dt = s.last_dt / s.config.substeps.to_f32()
+    if sub_dt > 0.0 { size(s.joints[i].line) / sub_dt } else { 0.0 }
+}
+
+/// How far a joint is outside its limit, in the units of `joint_position`, or a cone's axis outside its
+/// swing. 0 without a limit.
+pub fn Space.joint_beyond(s: Space, id: JointId) -> f32 {
+    let .Some(i) = find_joint(s, id) else { return 0.0 }
+    let j = s.joints[i]
+    let x = stand_of(s, j)
+    let far: f32 = 0.0
+    if j.limited && j.kind != .Ball && j.kind != .Weld { far = upper(j.lo - x.position, x.position - j.hi) }
+    if j.kind == .Cone { far = upper(far, x.lean - j.swing) }
+    upper(far, 0.0)
 }
 
 /// How far frame `b` is turned around the `X` axis of frame `a`.
@@ -341,7 +431,7 @@ priv fn ready_joints(mut s: Space, live: Vec<u32>, keep: f32) {
 /// One pass over the live joints, whose bodies are all in the seam. `warm` applies the impulses of the
 /// last substep instead of solving. Joints in `trees` only get their motors and friction here.
 priv fn solve_joints(mut s: Space, live: Vec<u32>, trees: Trees, mut work: Worker, h: f32, warm: bool, lean: bool) {
-    let soft = if lean { soften(lower(s.tuning.joint_hertz, 0.25 / h), s.tuning.joint_damping, h) } else { RIGID }
+    let soft = if lean { soften(lower(s.config.joint_hertz, 0.25 / h), s.config.joint_damping, h) } else { RIGID }
     for q in 0..live.len() {
         let i = live[q].to_u64()
         // A joint of a tree is solved with its tree, and so is its motor. Only friction is left for here.
@@ -356,7 +446,7 @@ priv fn solve_joints(mut s: Space, live: Vec<u32>, trees: Trees, mut work: Worke
     }
 }
 
-priv fn solve_joint(mut j: Joint, mut e: Ends, ba: BodyData, bb: BodyData, h: f32, soft: Soft, warm: bool, lean: bool, whole: bool) {
+priv fn solve_joint(mut j: JointData, mut e: Ends, ba: BodyData, bb: BodyData, h: f32, soft: Soft, warm: bool, lean: bool, whole: bool) {
     let inv_h = 1.0 / h
     // Where the joint is on each body now.
     let (qa, qb) = (spin_by(ba.pose.rotation, e.a.da), spin_by(bb.pose.rotation, e.b.da))
@@ -432,7 +522,7 @@ priv fn solve_joint(mut j: Joint, mut e: Ends, ba: BodyData, bb: BodyData, h: f3
             j.cone = 0.0
         }
     }
-    if j.kind == .Fixed || j.kind == .Slider {
+    if j.kind == .Weld || j.kind == .Slider {
         let error = if lean { turn_vector(fb.mul(fa.conjugate())) } else { math.Vec3.ZERO }
         let want = e.b.w.sub(e.a.w).add(error.scale(soft.rate)).scale(soft.mass)
         let p = ia.add(ib).inverse().apply(want).neg().sub(j.turn.scale(soft.impulse))

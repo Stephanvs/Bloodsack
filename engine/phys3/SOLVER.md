@@ -43,9 +43,9 @@ AVBD was built for joints and compared there, see below. For contacts it was com
 
 A contact gives way by `load / (mass * omega^2)`, where `omega` is its frequency in radians. Ten boxes on each other add up to `100 * g / omega^2`. That is 10.8 mm at 48 Hz, and the experiment measured 10.781 mm.
 
-Stiffer is better up to a limit. When the frequency of a contact goes above a third of the substep rate, stacks of four and five boxes start to rock by themselves and never stop. `Tuning.contact_hertz` is therefore capped at 0.2071 of the substep rate, which is 49.7 Hz with 4 substeps. The table above was measured at 48 Hz.
+Stiffer is better up to a limit. When the frequency of a contact goes above a third of the substep rate, stacks of four and five boxes start to rock by themselves and never stop. `Config.contact_hertz` is therefore capped at 0.2071 of the substep rate, which is 49.7 Hz with 4 substeps. The table above was measured at 48 Hz.
 
-A tower of twenty boxes is near the point where such springs let it buckle. With 4 substeps its top sways by up to 26 cm and does not come to rest within a minute. With 8 substeps it stands, overlaps by 1 mm, and is back in its place to a millimetre after a minute. Use `space.tuning.substeps = 8` for more than a dozen heavy things on each other. Contacts that become stiffer under load were tried as well. They made towers fall, because a contact that gives way no further also stops pushing a leaning tower back.
+A tower of twenty boxes is near the point where such springs let it buckle. With 4 substeps its top sways by up to 26 cm and does not come to rest within a minute. With 8 substeps it stands, overlaps by 1 mm, and is back in its place to a millimetre after a minute. Use `space.config.substeps = 8` for more than a dozen heavy things on each other. Contacts that become stiffer under load were tried as well. They made towers fall, because a contact that gives way no further also stops pushing a leaning tower back.
 
 ## Joints
 
@@ -75,6 +75,7 @@ Three things came with it.
 - **Closing gaps.** A body that turns takes its joints round on an arc, and the solver moves them along a line. The same tree solve then moves the bodies until the gaps are closed, without touching their speeds.
 - **Energy and turning momentum.** That move would slow a pendulum by 13 percent in ten seconds. A tree that hangs on the world and touches nothing gets back the energy that it lost there, and a tree that hangs on nothing gets back its turning momentum. A pendulum now loses 0.49 percent of a swing in ten seconds.
 - **Contacts and joints in turns.** A contact stops one limb, and the joints then pull on it. The two go on in turns, at most eight times in a substep. The joints have the last word, because a gap would otherwise be closed by pushing a limb into the ground.
+- **Factors that are kept.** The expensive part of the tree solve depends on where the bodies are and on which limits push, and not on their speeds. In the turns above no body moves, so a limb is factored again only when one of its limits starts or stops to push. The answers are the same to the last bit. For three ragdolls and 100 other bodies that fall into a bowl, the solver takes 2.0 s instead of 2.5 s for 780 steps in a release build.
 
 A joint that closes a loop is solved on its own, with a spring, before the trees. A light limb under a heavy rock is still the weak spot: the contact is as soft as the limb is light, and a rock of 300 kg sinks into an arm by one or two centimetres.
 
@@ -86,7 +87,7 @@ Three defects were found by asking why a pile would not fall asleep. Each looked
 - **Three names for one contact.** On rolling ground the triangle's face, the box's face and a pair of edges are nearly equally good. When the box leans less than 25 degrees from the triangle, the contact is now always the triangle's face.
 - **Impulses at two places.** The solver holds contact arms still during a step while the bodies move on. Each impulse between two moving bodies now gets the arm it really has, which keeps the pair's angular momentum to about 0.01 percent in hard collisions.
 
-A fourth cause lies in no single part. Pushing out an overlap lifts a box a little, and on a bump that feeds a rocking of a few millimetres at 6 to 9 cm a second, forever. A body therefore also counts as still when it stays within 8 mm of one place and moves slower than three times `Tuning.still_speed`.
+A fourth cause lies in no single part. Pushing out an overlap lifts a box a little, and on a bump that feeds a rocking of a few millimetres at 6 to 9 cm a second, forever. A body therefore also counts as still when it stays within 8 mm of one place and moves slower than three times `Config.sleep_below`.
 
 ## What chance does to these numbers
 
