@@ -30,6 +30,10 @@ pub struct Renderer {
     priv awaited: Vec<str> = []
     /// Staging memory for the queue, while there is one.
     priv dock: Option<gpu.Staging> = .None
+    /// How many samples a pixel the card has for edges.
+    priv counts: Vec<u32> = []
+    /// The most pixels that the scene may have. It gets smaller when the card has no memory for more.
+    priv room: u64 = 0xFFFF_FFFF_FFFF
 }
 
 /// Builds what every frame needs. Pipelines are built by the first frame that uses them.
@@ -48,6 +52,7 @@ pub fn Renderer.open(mut g: gpu.Gpu) -> Renderer needs { gpu.Driver } fails { gp
         world: World.open(mut g)?, smooth: g.sampler()?, sharp: g.sampler(smooth: false)?, tiled: g.sampler(repeat: true)?
         compare: g.sampler(compare: .Some(.LessEqual))?, flat: Flat.open(mut g, .Rgba8Srgb)?, cards: Cards.open(mut g)?, picture: blank, blank, clear
     } }
+    for n in [2u32, 4, 8] { if g.takes_samples(.Rgba16Float, n) && g.takes_samples(.Depth32, n) { r.counts.push(n) } }
     r.add_model(mut g, sack.BOX.path, Model.box())?
     r.add_model(mut g, sack.BALL.path, Model.ball_of())?
     r.add_model(mut g, sack.GROUND.path, Model.ground())?
@@ -91,12 +96,30 @@ pub fn Renderer.texture(r: Renderer, name: str) -> Option<gpu.Texture> {
 /// Models that the last scene drew and nobody has added. Pink boxes stand in for them.
 pub fn Renderer.missing(r: Renderer) -> Vec<str> { r.frame.world.missing.clone() }
 
-/// What is wrong with the scenes drawn so far, oldest first, each line once, at most 32: lights that light nothing, and more
-/// lamps than can shine. A game without mistakes has none, so a test can say `assert r.problems().is_empty()`.
+/// What is wrong with the scenes drawn so far, oldest first, each line once, at most 32: lights that light nothing, more
+/// lamps than can shine, and settings that do not fit this card or this picture. A game without mistakes has none, so a
+/// test can say `assert r.problems().is_empty()`.
 pub fn Renderer.problems(r: Renderer) -> Vec<str> { r.frame.world.problems.clone() }
 
 /// Forgets the problems, for a tool that has shown them.
 pub fn Renderer.clear_problems(mut r: Renderer) { r.frame.world.problems.clear() }
+
+/// Bytes on the card for the textures and buffers of the frame's passes. Models, images and shadow maps of layers are not
+/// among them.
+pub fn Renderer.memory(r: Renderer) -> u64 {
+    let sum: u64 = 0
+    for slot in 0..r.frame.held.len() {
+        let h = r.frame.held[slot]
+        let samples: u32 = 1
+        for i in 0..r.frame.order.needs.len() { if r.frame.slots[i] == slot { samples = r.frame.order.needs[i].make.samples } }
+        for t in [h.texture, h.other] {
+            let .Some(x) = t else { continue }
+            sum += x.width.to_u64() * x.height.to_u64() * x.format.bytes().to_u64() * x.layers.to_u64() * samples.to_u64()
+        }
+        for b in [h.buffer, h.other_buffer] { if b is .Some(x) { sum += x.bytes.to_u64() } }
+    }
+    sum
+}
 
 /// The passes of the last frame in their order, as text.
 pub fn Renderer.plan(r: Renderer) -> str { r.frame.order.text() }
@@ -112,9 +135,11 @@ pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene
         r.finish(mut g, mut c)?
     }
     if done is .Err(e) {
-        // A frame that failed leaves no past, and tables that it did not finish are made again.
+        // A frame that failed leaves no past, and tables that it did not finish are made again. Its textures may have
+        // another size than its numbers say, or not be there, so the next frame makes all of them again too.
         r.cut = true
         r.frame.keys.clear()
+        r.frame.order = Order { passes: [], needs: [] }
         fail e.clone()
     }
 }
@@ -126,33 +151,31 @@ priv fn Renderer.begin(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, sce
     r.frame.picture = picture
     r.frame.background = scene.background
     let sky_key = View.of(scene, picture.width, picture.height, last, .{}).sky_key()
-    let plan = Plan { space: scene.has_space(), width: picture.width, height: picture.height, sky_key, frame: last.frame + 1 }
+    let plan = Plan { space: scene.has_space(), width: picture.width, height: picture.height, sky_key, frame: last.frame + 1, limits: r.limits(picture) }
     Passes.list(mut plan)
     if plan.samples > 1 && plan.space { plan.multisample() }
     if plan.refused is .Some(why) { fail wrong(why) }
-    // The passes have said how large the scene is drawn and how far it is shifted.
-    let (width, height) = drawn_size(plan)
-    plan.size_buffers(width, height)
-    let jitter = r.jitter.add(math.Vec2.new(plan.jitter.x / width.to_f32(), plan.jitter.y / height.to_f32()))
-    r.frame.view = View.of(scene, width, height, last, time: r.time, cut: r.cut, jitter: jitter, picture_width: picture.width, picture_height: picture.height, mip_bias: plan.mip_bias, gathers: plan.gathers)
-    r.cut = false
+    for x in plan.notes { r.frame.world.note_line(x) }
     if !plan.passes.any({ p => p.writes.contains(PICTURE) }) {
         fail wrong("no pass writes `picture`. A layer's `list` must end with `render.Passes.list(mut plan)`, so that the engine's own passes are there too")
     }
     r.frame.samples = plan.samples
-    let order = plan.order()?
     r.frame.space = plan.space
-    if !r.show.is_empty() {
-        let found = false
-        for n in mut order.needs {
-            if n.make.name != r.show { continue }
-            found = true
-            n.stays = true
-            n.sampled = true
-        }
-        if !found { fail wrong("there is no texture `${r.show}` to show. The frame has: ${names_of(order)}") }
+    let made = try r.make_room(mut g, mut c, mut plan, scene, picture, last)
+    // A card that has no memory for so large a scene draws it smaller, down to the size of the picture.
+    let first = ""
+    while made is .Err(e) {
+        let (width, height) = drawn_size(plan)
+        if plan.scale <= 1.0 || g.lost() || e.what == PLANNING { fail e.clone() }
+        if first.is_empty() { first = "The card could not make the textures for a scene of $width by $height pixels (${e.what}: ${e.why})" }
+        r.room = width.to_u64() * height.to_u64() / 2
+        r.frame.order = Order { passes: [], needs: [] }
+        plan.limits = r.limits(picture)
+        plan.scale = std.num.max(plan.limits.scale, 1.0)
+        made = try r.make_room(mut g, mut c, mut plan, scene, picture, last)
     }
-    if r.frame.fits(order, last) { r.frame.rescale(mut g, mut c, order, last)? } else { r.frame.prepare(mut g, order, last.picture_width != picture.width || last.picture_height != picture.height)? }
+    if !first.is_empty() { r.frame.world.note_line("$first. From now on it is drawn ${r.frame.view.width} by ${r.frame.view.height}") }
+    r.cut = false
 
     r.take_in(mut g, mut c)?
     let images: Vec<gpu.Texture> = []
@@ -169,6 +192,42 @@ priv fn Renderer.begin(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, sce
     c.vertex_uniform(0, numbers)
     c.fragment_uniform(0, numbers)
     c.compute_floats(0, numbers)
+}
+
+/// The view and the textures of a frame, once the passes have said how large the scene is drawn and how far it is shifted.
+priv fn Renderer.make_room(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, mut plan: Plan, scene: sack.Scene, picture: gpu.Texture, last: View) needs { gpu.Driver } fails { gpu.Error } {
+    let (width, height) = drawn_size(plan)
+    plan.size_buffers(width, height)
+    let jitter = r.jitter.add(math.Vec2.new(plan.jitter.x / width.to_f32(), plan.jitter.y / height.to_f32()))
+    r.frame.view = View.of(scene, width, height, last, time: r.time, cut: r.cut, jitter: jitter, picture_width: picture.width, picture_height: picture.height, mip_bias: plan.mip_bias, gathers: plan.gathers)
+    let order = plan.order()?
+    if !r.show.is_empty() {
+        let found = false
+        for n in mut order.needs {
+            if n.make.name != r.show { continue }
+            found = true
+            n.stays = true
+            n.sampled = true
+        }
+        if !found { fail wrong("there is no texture `${r.show}` to show. The frame has: ${names_of(order)}") }
+    }
+    if r.frame.fits(order, last) { r.frame.rescale(mut g, mut c, order, last)? } else { r.frame.prepare(mut g, order, last.picture_width != picture.width || last.picture_height != picture.height)? }
+}
+
+/// What this card can draw for a picture of this size.
+priv fn Renderer.limits(r: Renderer, picture: gpu.Texture) -> Limits {
+    let out = Limits { samples: r.counts.clone() }
+    let side = gpu.LARGEST_SIDE.to_f32() / std.num.max(picture.width, picture.height).to_f32()
+    if side < out.scale {
+        out.scale = side
+        out.why = "a picture of ${picture.width} by ${picture.height} would need a texture wider than ${gpu.LARGEST_SIDE} pixels"
+    }
+    let room = std.f32.sqrt(r.room.to_f32() / (picture.width.to_f32() * picture.height.to_f32()))
+    if room < out.scale {
+        out.scale = room
+        out.why = "the card had no memory for more"
+    }
+    out
 }
 
 /// What comes after the passes: a texture to look at, and the change to the next frame.
@@ -188,7 +247,7 @@ fn drawn_size(p: Plan) -> (u32, u32) {
     (drawn_side(p.width, s), drawn_side(p.height, s))
 }
 
-priv fn drawn_side(n: u32, s: f32) -> u32 { std.num.max(std.f32.round(n.to_f32() * s).to_u32(), std.num.min(n, 16)) }
+priv fn drawn_side(n: u32, s: f32) -> u32 { std.num.min(std.num.max(std.f32.round(n.to_f32() * s).to_u32(), std.num.min(n, 16)), std.num.max(n, gpu.LARGEST_SIDE)) }
 
 priv fn names_of(o: Order) -> str {
     let all: Vec<str> = [n.make.name.clone() for n in o.needs if n.make.bytes == 0]

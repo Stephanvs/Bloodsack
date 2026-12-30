@@ -2,7 +2,8 @@
 #include "sdl.slangh"
 #include "taps.slangh"
 #include "thin.slangh"
-// The numbers of `Piece.cut_numbers`. `cutoff` holds the number that alpha is tested against, and the size of the picture.
+// The numbers of `Piece.cut_numbers`. `cutoff` holds the number that alpha is tested against, the size
+// of the picture, and `Thin.dots`.
 // A pass that leaves out the size and what follows gets the plain test.
 struct Cutoff { float4 place; float4 base; float4 cutoff; uint4 thin; };
 FRAGMENT_UNIFORM(Cutoff, cut, 0);
@@ -19,7 +20,7 @@ float4 cut_shadow_fs(Dark i) : SV_Target
         return 0;
     }
     Taps taps = taps_of(ddx(uv), ddy(uv));
-    float least = cut_at(cut.cutoff.x, cut.thin, level_of(taps, cut.cutoff.yz), longest_of(taps, cut.cutoff.yz), i.pos.xy, false, 0);
-    if (read(base_map, uv, taps).a * cut.base.a < least) discard;
+    float whole = cut.cutoff.x / max(cut.base.a, 1e-6);
+    if (!drawn_at(read(base_map, uv, taps).a, whole, cut.thin, cut.cutoff.w, level_of(taps, cut.cutoff.yz), longest_of(taps, cut.cutoff.yz), i.pos.xy, false, 0)) discard;
     return 0;
 }
