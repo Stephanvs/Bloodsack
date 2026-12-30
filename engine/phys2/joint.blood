@@ -1,0 +1,562 @@
+/// Joints: what ties two bodies together.
+///
+/// Every joint is a soft constraint, as in Box2D v3 (Erin Catto, MIT licence): it is pulled back like
+/// a stiff, damped spring and then relaxed, so an error that a hard hit left does not turn into speed.
+namespace phys2
+
+/// What a joint allows.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum JointKind {
+    /// Keeps two points `length` apart. A rod, or a spring, or a rope with a limit.
+    Distance
+    /// Pins two points together and lets the bodies turn. A hinge, a wheel without suspension.
+    Revolute
+    /// Lets the second body slide along a line of the first, without turning. A lift, a piston.
+    Prismatic
+    /// Holds the two bodies together.
+    Weld
+    /// Lets the second body spin freely and move along a line of the first. A car's wheel.
+    Wheel
+    /// Pulls a point of the second body to a place in the world. For dragging with a pointer.
+    Mouse
+}
+
+/// How far a joint may move: radians for a revolute joint, units for the others.
+@derive(Copy, Eq, sack.Dump)
+pub struct Limit { pub lo: f32, pub hi: f32 }
+
+/// Drives a joint at `speed` with at most `strength`: radians a second and torque for a revolute or
+/// wheel joint, units a second and force for the others.
+@derive(Copy, Eq, sack.Dump)
+pub struct Motor { pub speed: f32, pub strength: f32 }
+
+/// Makes a joint give. `hertz` is how often it swings in a second, and `damping` 1 stops it without
+/// swinging.
+@derive(Copy, Eq, sack.Dump)
+pub struct Spring { pub hertz: f32, pub damping: f32 }
+
+/// A joint, before it is put between two bodies with `Space.join`. The anchors are in each body's own
+/// frame.
+@derive(Copy, Eq, sack.Dump)
+pub struct Joint {
+    pub kind: JointKind
+    pub anchor_a: math.Vec2 = math.Vec2.ZERO
+    pub anchor_b: math.Vec2 = math.Vec2.ZERO
+    /// The line of a prismatic or wheel joint, in the frame of the first body.
+    pub axis: math.Vec2 = math.Vec2.X
+    /// How the second body is turned against the first when the joint reads 0.
+    pub angle: f32 = 0.0
+    pub length: f32 = 1.0
+    pub limit: Option<Limit> = Option.None
+    pub motor: Option<Motor> = Option.None
+    pub spring: Option<Spring> = Option.None
+    /// Where a mouse joint pulls to, in the world.
+    pub target: math.Vec2 = math.Vec2.ZERO
+    /// The most force a mouse joint uses.
+    pub strength: f32 = 1000.0
+    /// Whether the two bodies still collide with each other.
+    pub collide: bool = false
+}
+
+/// A rod of `length` between two points.
+pub fn Joint.distance(anchor_a: math.Vec2, anchor_b: math.Vec2, length: f32) -> Joint { Joint { kind: .Distance, anchor_a, anchor_b, length } }
+/// A hinge that pins two points together.
+pub fn Joint.revolute(anchor_a: math.Vec2, anchor_b: math.Vec2) -> Joint { Joint { kind: .Revolute, anchor_a, anchor_b } }
+/// A slide along `axis` of the first body.
+pub fn Joint.prismatic(anchor_a: math.Vec2, anchor_b: math.Vec2, axis: math.Vec2) -> Joint { Joint { kind: .Prismatic, anchor_a, anchor_b, axis: unit_or(axis, math.Vec2.X) } }
+/// Glue.
+pub fn Joint.weld(anchor_a: math.Vec2, anchor_b: math.Vec2) -> Joint { Joint { kind: .Weld, anchor_a, anchor_b } }
+/// A wheel on a suspension along `axis` of the first body.
+pub fn Joint.wheel(anchor_a: math.Vec2, anchor_b: math.Vec2, axis: math.Vec2, spring: Spring) -> Joint {
+    Joint { kind: .Wheel, anchor_a, anchor_b, axis: unit_or(axis, math.Vec2.Y), spring: .Some(spring) }
+}
+/// A pull on `anchor_b` of the second body towards `target`, with at most `strength`.
+pub fn Joint.mouse(anchor_b: math.Vec2, target: math.Vec2, strength: f32) -> Joint {
+    Joint { kind: .Mouse, anchor_b, target, strength, spring: .Some(Spring { hertz: 4.0, damping: 1.0 }), collide: true }
+}
+
+/// The same joint that moves only between `lo` and `hi`.
+pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint { Joint { limit: .Some(Limit { lo, hi }), ..j } }
+/// The same joint with a motor.
+pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint { Joint { motor: .Some(Motor { speed, strength }), ..j } }
+/// The same joint with some give.
+pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint { Joint { spring: .Some(Spring { hertz, damping }), ..j } }
+
+@derive(Copy)
+priv struct JointRow {
+    priv gen: u32 = 0
+    priv live: bool = false
+    priv a: u32 = NONE
+    priv b: u32 = NONE
+    priv prev: [u32; 2] = [NONE; 2]
+    priv next: [u32; 2] = [NONE; 2]
+    priv awake_at: u32 = NONE
+    priv spec: Joint = Joint { kind: .Weld }
+    // What it pushed, kept from step to step.
+    priv push: math.Vec2 = math.Vec2.ZERO
+    priv turn: f32 = 0.0
+    priv spring_push: f32 = 0.0
+    priv motor_push: f32 = 0.0
+    priv low_push: f32 = 0.0
+    priv high_push: f32 = 0.0
+    // Worked out at the start of a step.
+    priv la: u64 = 0
+    priv lb: u64 = 0
+    priv ra: math.Vec2 = math.Vec2.ZERO
+    priv rb: math.Vec2 = math.Vec2.ZERO
+    priv apart: math.Vec2 = math.Vec2.ZERO
+    priv turned: f32 = 0.0
+    priv axis: math.Vec2 = math.Vec2.X
+    priv soft: Soft = Soft {}
+    priv give: Soft = Soft {}
+}
+
+/// Ties `b` to `a`. A mouse joint does not use `a`, which can then be any body.
+pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> JointId {
+    let sa = row_of(s, a)
+    let sb = row_of(s, b)
+    let row = JointRow { live: true, a: sa, b: sb, spec }
+    row.next[0] = s.bodies[sa.to_u64()].joints
+    let at = NONE
+    if s.free_joints.is_empty() {
+        at = s.joints.len().to_u32()
+        row.gen = 1
+        s.joints.push(row)
+    } else {
+        at = s.free_joints[s.free_joints.len() - 1]
+        s.free_joints.truncate(s.free_joints.len() - 1)
+        row.gen = s.joints[at.to_u64()].gen
+        s.joints[at.to_u64()] = row
+    }
+    for side in 0..2 {
+        let body = (if side == 0 { sa } else { sb }).to_u64()
+        let next = s.bodies[body].joints
+        s.joints[at.to_u64()].next[side] = next
+        if next != NONE { s.joints[(next / 2).to_u64()].prev[(next % 2).to_u64()] = at * 2 + side.to_u32() }
+        s.bodies[body].joints = at * 2 + side.to_u32()
+    }
+    if !spec.collide { part(mut s, sa, sb) }
+    wake(mut s, sa)
+    wake(mut s, sb)
+    if s.joints[at.to_u64()].awake_at == NONE {
+        s.joints[at.to_u64()].awake_at = s.awake_joints.len().to_u32()
+        s.awake_joints.push(at)
+    }
+    JointId { slot: at, gen: row.gen }
+}
+
+/// Drops the contacts between two bodies.
+priv fn part(mut s: Space, a: u32, b: u32) {
+    let edge = s.bodies[a.to_u64()].contacts
+    while edge != NONE {
+        let c = s.contacts[(edge / 2).to_u64()]
+        let at = edge / 2
+        edge = c.next[(edge % 2).to_u64()]
+        if c.ba == b || c.bb == b { drop_contact(mut s, at, true) }
+    }
+}
+
+/// A hinge at the point `at` in the world, where both bodies are now.
+pub fn Space.hinge(mut s: Space, a: BodyId, b: BodyId, at: math.Vec2) -> JointId {
+    let pa = s.pose(a)
+    let pb = s.pose(b)
+    s.join(a, b, Joint { angle: Rot.between(pa.rot, pb.rot).angle(), ..Joint.revolute(pa.to_local(at), pb.to_local(at)) })
+}
+
+/// Holds two bodies together the way they stand now.
+pub fn Space.glue(mut s: Space, a: BodyId, b: BodyId) -> JointId {
+    let pa = s.pose(a)
+    let pb = s.pose(b)
+    let at = pb.pos
+    s.join(a, b, Joint { angle: Rot.between(pa.rot, pb.rot).angle(), ..Joint.weld(pa.to_local(at), math.Vec2.ZERO) })
+}
+
+/// Whether `id` still names a joint. It ends when either body is removed.
+pub fn Space.has_joint(s: Space, id: JointId) -> bool {
+    let at = id.slot.to_u64()
+    at < s.joints.len() && s.joints[at].live && s.joints[at].gen == id.gen
+}
+
+/// Takes a joint out. Does nothing when it is already gone.
+pub fn Space.unjoin(mut s: Space, id: JointId) {
+    if !s.has_joint(id) { return }
+    let a = s.joints[id.slot.to_u64()].a
+    let b = s.joints[id.slot.to_u64()].b
+    wake(mut s, a)
+    wake(mut s, b)
+    drop_joint(mut s, id.slot)
+    // Boxes that already overlap get a contact only when one of them moves in the tree.
+    for body in [a, b] {
+        let c = s.bodies[body.to_u64()].colliders
+        while c != NONE {
+            if !s.colliders[c.to_u64()].listed {
+                s.colliders[c.to_u64()].listed = true
+                s.moved.push(c)
+            }
+            c = s.colliders[c.to_u64()].next
+        }
+    }
+}
+
+priv fn drop_joint(mut s: Space, at: u32) {
+    let j = s.joints[at.to_u64()]
+    for side in 0..2 {
+        let prev = j.prev[side]
+        let next = j.next[side]
+        let body = (if side == 0 { j.a } else { j.b }).to_u64()
+        if prev != NONE { s.joints[(prev / 2).to_u64()].next[(prev % 2).to_u64()] = next } else { s.bodies[body].joints = next }
+        if next != NONE { s.joints[(next / 2).to_u64()].prev[(next % 2).to_u64()] = prev }
+    }
+    unlist_joint(mut s, at)
+    s.joints[at.to_u64()] = JointRow { gen: j.gen + 1 }
+    s.free_joints.push(at)
+}
+
+priv fn unlist_joint(mut s: Space, at: u32) {
+    let place = s.joints[at.to_u64()].awake_at
+    if place == NONE { return }
+    let last = s.awake_joints[s.awake_joints.len() - 1]
+    s.awake_joints[place.to_u64()] = last
+    s.joints[last.to_u64()].awake_at = place
+    s.awake_joints.truncate(s.awake_joints.len() - 1)
+    s.joints[at.to_u64()].awake_at = NONE
+}
+
+/// Changes a joint: `space.retune(id) { mut j => j.motor = .Some(phys2.Motor { speed: 3.0, strength: 50.0 }) }`.
+pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ()) {
+    assert s.has_joint(id)
+    let i = id.slot.to_u64()
+    let spec = s.joints[i].spec
+    change(mut spec)
+    s.joints[i].spec = spec
+    let a = s.joints[i].a
+    let b = s.joints[i].b
+    wake(mut s, a)
+    wake(mut s, b)
+}
+
+/// How far a joint has moved: the angle of a revolute joint, the distance along the line of a
+/// prismatic or wheel joint, the length of a distance joint.
+pub fn Space.joint_reads(s: Space, id: JointId) -> f32 {
+    assert s.has_joint(id)
+    let j = s.joints[id.slot.to_u64()]
+    let pa = s.bodies[j.a.to_u64()].pose
+    let pb = s.bodies[j.b.to_u64()].pose
+    let d = pb.to_world(j.spec.anchor_b).sub(pa.to_world(j.spec.anchor_a))
+    match j.spec.kind {
+        .Revolute | .Weld => Rot.between(pa.rot.and_then(Rot.of(j.spec.angle)), pb.rot).angle()
+        .Prismatic | .Wheel => d.dot(pa.rot.turn(j.spec.axis))
+        .Distance => norm(d)
+        .Mouse => norm(j.spec.target.sub(pb.to_world(j.spec.anchor_b)))
+    }
+}
+
+/// How far a joint is from where it should be, in units. 0 for a mouse joint and for a spring.
+pub fn Space.joint_error(s: Space, id: JointId) -> f32 {
+    assert s.has_joint(id)
+    let j = s.joints[id.slot.to_u64()]
+    let pa = s.bodies[j.a.to_u64()].pose
+    let pb = s.bodies[j.b.to_u64()].pose
+    let d = pb.to_world(j.spec.anchor_b).sub(pa.to_world(j.spec.anchor_a))
+    match j.spec.kind {
+        .Revolute | .Weld => norm(d)
+        .Prismatic | .Wheel => fabs(d.dot(left(pa.rot.turn(j.spec.axis))))
+        .Distance => {
+            if j.spec.limit is .Some(l) { fmax(fmax(l.lo - norm(d), norm(d) - l.hi), 0.0) } else if j.spec.spring.is_some() { 0.0 } else { fabs(norm(d) - j.spec.length) }
+        }
+        .Mouse => 0.0
+    }
+}
+
+/// Gets a joint ready for a step. The bodies' places in the solver are `la` and `lb`.
+priv fn ready_joint(mut j: JointRow, a: BodyRow, b: BodyRow, la: u64, lb: u64, h: f32, soft: Soft) {
+    j.la = la
+    j.lb = lb
+    j.ra = a.pose.rot.turn(j.spec.anchor_a.sub(a.local))
+    j.rb = b.pose.rot.turn(j.spec.anchor_b.sub(b.local))
+    j.apart = b.center.sub(a.center)
+    j.turned = Rot.between(a.pose.rot, b.pose.rot).angle() - j.spec.angle
+    if j.turned > PI { j.turned -= 2.0 * PI }
+    if j.turned < -PI { j.turned += 2.0 * PI }
+    j.axis = a.pose.rot.turn(j.spec.axis)
+    j.soft = soft
+    j.give = if j.spec.spring is .Some(k) { soften(k.hertz, k.damping, h) } else { soft }
+    if j.spec.kind is .Mouse {
+        j.ra = math.Vec2.ZERO
+        j.apart = b.center.sub(j.spec.target)
+        j.turned = 0.0
+    }
+    if j.spec.limit.is_none() {
+        j.low_push = 0.0
+        j.high_push = 0.0
+    }
+    if j.spec.motor.is_none() { j.motor_push = 0.0 }
+    if j.spec.spring.is_none() { j.spring_push = 0.0 }
+}
+
+/// Pushes `a` and `b` apart by `p` at the arms `ra` and `rb`.
+@inline
+priv fn apply(mut a: Live, mut b: Live, ra: math.Vec2, rb: math.Vec2, p: math.Vec2) {
+    a.v = along(a.v, p, -a.inv_mass)
+    a.w -= a.inv_inertia * cross(ra, p)
+    b.v = along(b.v, p, b.inv_mass)
+    b.w += b.inv_inertia * cross(rb, p)
+}
+
+@inline
+priv fn twist(mut a: Live, mut b: Live, l: f32) {
+    a.w -= a.inv_inertia * l
+    b.w += b.inv_inertia * l
+}
+
+/// Pushes along `axis` with levers `s1` and `s2`.
+@inline
+priv fn slide(mut a: Live, mut b: Live, axis: math.Vec2, s1: f32, s2: f32, l: f32) {
+    a.v = along(a.v, axis, -a.inv_mass * l)
+    a.w -= a.inv_inertia * s1 * l
+    b.v = along(b.v, axis, b.inv_mass * l)
+    b.w += b.inv_inertia * s2 * l
+}
+
+/// Gives the bodies again what the joint pushed before.
+priv fn warm_joint(j: JointRow, mut a: Live, mut b: Live) {
+    let ra = a.dq.turn(j.ra)
+    let rb = b.dq.turn(j.rb)
+    let d = b.dp.sub(a.dp).add(j.apart).add(rb).sub(ra)
+    match j.spec.kind {
+        .Distance => {
+            let axis = unit_or(d, math.Vec2.X)
+            apply(mut a, mut b, ra, rb, axis.scale(j.push.x + j.spring_push + j.low_push - j.high_push + j.motor_push))
+        }
+        .Revolute => {
+            apply(mut a, mut b, ra, rb, j.push)
+            twist(mut a, mut b, j.spring_push + j.motor_push + j.low_push - j.high_push)
+        }
+        .Weld => {
+            apply(mut a, mut b, ra, rb, j.push)
+            twist(mut a, mut b, j.turn)
+        }
+        .Prismatic | .Wheel => {
+            let axis = a.dq.turn(j.axis)
+            let perp = left(axis)
+            let lever = d.add(ra)
+            let l = j.spring_push + j.low_push - j.high_push + (if j.spec.kind is .Prismatic { j.motor_push } else { 0.0 })
+            slide(mut a, mut b, axis, cross(lever, axis), cross(rb, axis), l)
+            slide(mut a, mut b, perp, cross(lever, perp), cross(rb, perp), j.push.x)
+            twist(mut a, mut b, if j.spec.kind is .Prismatic { j.turn } else { j.motor_push })
+        }
+        .Mouse => {
+            b.v = along(b.v, j.push, b.inv_mass)
+            b.w += b.inv_inertia * cross(rb, j.push)
+        }
+    }
+}
+
+/// One limit, or both ends of one. `reads` is where the joint is, `rate` how fast it moves and `mass`
+/// how heavy it is. Answers what to push now.
+@inline
+priv fn hold_limit(mut j: JointRow, l: Limit, reads: f32, rate: f32, mass: f32, inv_h: f32, pull: bool) -> f32 {
+    let (b1, m1, p1) = bias_of(j.soft, reads - l.lo, inv_h, pull)
+    let low = fmax(j.low_push - mass * m1 * (rate + b1) - p1 * j.low_push, 0.0)
+    let up = low - j.low_push
+    j.low_push = low
+    let (b2, m2, p2) = bias_of(j.soft, l.hi - reads, inv_h, pull)
+    // The low end's push already changed the rate.
+    let now = rate + up / (if mass > 0.0 { mass } else { 1.0 })
+    let high = fmax(j.high_push - mass * m2 * (b2 - now) - p2 * j.high_push, 0.0)
+    let down = high - j.high_push
+    j.high_push = high
+    up - down
+}
+
+@inline
+priv fn bias_of(soft: Soft, room: f32, inv_h: f32, pull: bool) -> (f32, f32, f32) {
+    if room > 0.0 { (room * inv_h, 1.0, 0.0) } else if pull { (soft.rate * room, soft.mass, soft.push) } else { (0.0, 1.0, 0.0) }
+}
+
+@inline
+priv fn inverse(x: f32) -> f32 { if x > 0.0 { 1.0 / x } else { 0.0 } }
+
+/// Pins two points together. `target` is how far apart they are now.
+@inline
+priv fn pin(mut j: JointRow, mut a: Live, mut b: Live, ra: math.Vec2, rb: math.Vec2, d: math.Vec2, soft: Soft, pull: bool) {
+    let dv = b.v.add(spun(b.w, rb)).sub(a.v).sub(spun(a.w, ra))
+    let bias = if pull { d.scale(soft.rate) } else { math.Vec2.ZERO }
+    let k11 = a.inv_mass + b.inv_mass + ra.y * ra.y * a.inv_inertia + rb.y * rb.y * b.inv_inertia
+    let k12 = -ra.y * ra.x * a.inv_inertia - rb.y * rb.x * b.inv_inertia
+    let k22 = a.inv_mass + b.inv_mass + ra.x * ra.x * a.inv_inertia + rb.x * rb.x * b.inv_inertia
+    let both = a.inv_mass + b.inv_mass
+    let turned = cross(ra, rb)
+    let whole = both * (both + a.inv_inertia * ra.dot(ra) + b.inv_inertia * rb.dot(rb)) + a.inv_inertia * b.inv_inertia * turned * turned
+    let x = solve2(k11, k12, k22, whole, dv.add(bias))
+    let m = if pull { soft.mass } else { 1.0 }
+    let keep = if pull { soft.push } else { 0.0 }
+    let p = math.Vec2 { x: -m * x.x - keep * j.push.x, y: -m * x.y - keep * j.push.y }
+    j.push = j.push.add(p)
+    apply(mut a, mut b, ra, rb, p)
+}
+
+/// The `x` for which the symmetric matrix `[k11 k12; k12 k22]` gives `b`.
+///
+/// `whole` is its determinant. The caller adds it up from parts that are never negative, because
+/// `k11 * k22 - k12 * k12` loses every digit when an arm is long.
+@inline
+priv fn solve2(k11: f32, k12: f32, k22: f32, whole: f32, b: math.Vec2) -> math.Vec2 {
+    let det = inverse(whole)
+    math.Vec2 { x: det * (k22 * b.x - k12 * b.y), y: det * (k11 * b.y - k12 * b.x) }
+}
+
+/// One pass over a joint. `pull` closes the error, and without it the pass takes away the speed that
+/// closing it added.
+priv fn solve_joint(mut j: JointRow, mut a: Live, mut b: Live, h: f32, inv_h: f32, pull: bool) {
+    let ra = a.dq.turn(j.ra)
+    let rb = b.dq.turn(j.rb)
+    let d = b.dp.sub(a.dp).add(j.apart).add(rb).sub(ra)
+    match j.spec.kind {
+        .Distance => {
+            let axis = unit_or(d, math.Vec2.X)
+            let length = norm(d)
+            let ca = cross(ra, axis)
+            let cb = cross(rb, axis)
+            let mass = inverse(a.inv_mass + b.inv_mass + a.inv_inertia * ca * ca + b.inv_inertia * cb * cb)
+            let rate = b.v.sub(a.v).dot(axis) + b.w * cb - a.w * ca
+            if j.spec.spring.is_some() {
+                let g = j.give
+                let l = -g.mass * mass * (rate + g.rate * (length - j.spec.length)) - g.push * j.spring_push
+                j.spring_push += l
+                slide(mut a, mut b, axis, ca, cb, l)
+            } else if j.spec.limit.is_none() && j.spec.motor.is_none() {
+                let s = j.soft
+                let l = if pull { -s.mass * mass * (rate + s.rate * (length - j.spec.length)) - s.push * j.push.x } else { -mass * rate }
+                j.push.x += l
+                slide(mut a, mut b, axis, ca, cb, l)
+            }
+            if j.spec.motor is .Some(m) {
+                let now = b.v.sub(a.v).dot(axis) + b.w * cb - a.w * ca
+                let most = h * m.strength
+                let next = fclamp(j.motor_push - mass * (now - m.speed), -most, most)
+                slide(mut a, mut b, axis, ca, cb, next - j.motor_push)
+                j.motor_push = next
+            }
+            if j.spec.limit is .Some(l) {
+                let now = b.v.sub(a.v).dot(axis) + b.w * cb - a.w * ca
+                let p = hold_limit(mut j, l, length, now, mass, inv_h, pull)
+                slide(mut a, mut b, axis, ca, cb, p)
+            }
+        }
+        .Revolute => {
+            let mass = inverse(a.inv_inertia + b.inv_inertia)
+            let reads = if j.spec.spring.is_some() || j.spec.limit.is_some() { j.turned + Rot.between(a.dq, b.dq).angle() } else { 0.0 }
+            if j.spec.spring.is_some() {
+                let g = j.give
+                let l = -g.mass * mass * (b.w - a.w + g.rate * reads) - g.push * j.spring_push
+                j.spring_push += l
+                twist(mut a, mut b, l)
+            }
+            if j.spec.motor is .Some(m) {
+                let most = h * m.strength
+                let next = fclamp(j.motor_push - mass * (b.w - a.w - m.speed), -most, most)
+                twist(mut a, mut b, next - j.motor_push)
+                j.motor_push = next
+            }
+            if j.spec.limit is .Some(l) {
+                let p = hold_limit(mut j, l, reads, b.w - a.w, mass, inv_h, pull)
+                twist(mut a, mut b, p)
+            }
+            pin(mut j, mut a, mut b, ra, rb, d, j.soft, pull)
+        }
+        .Weld => {
+            // Without a spring a weld is as stiff as any joint. A spring always pulls.
+            let sprung = j.spec.spring.is_some()
+            let g = j.give
+            let on = pull || sprung
+            let mass = inverse(a.inv_inertia + b.inv_inertia)
+            let reads = j.turned + Rot.between(a.dq, b.dq).angle()
+            let l = if on { -g.mass * mass * (b.w - a.w + g.rate * reads) - g.push * j.turn } else { -mass * (b.w - a.w) }
+            j.turn += l
+            twist(mut a, mut b, l)
+            pin(mut j, mut a, mut b, ra, rb, d, g, on)
+        }
+        .Prismatic | .Wheel => {
+            let slides = j.spec.kind is .Prismatic
+            let axis = a.dq.turn(j.axis)
+            let perp = left(axis)
+            let lever = d.add(ra)
+            let a1 = cross(lever, axis)
+            let a2 = cross(rb, axis)
+            let mass = inverse(a.inv_mass + b.inv_mass + a.inv_inertia * a1 * a1 + b.inv_inertia * a2 * a2)
+            let reads = d.dot(axis)
+            if j.spec.spring.is_some() {
+                let g = j.give
+                let rate = b.v.sub(a.v).dot(axis) + a2 * b.w - a1 * a.w
+                let l = -g.mass * mass * (rate + g.rate * reads) - g.push * j.spring_push
+                j.spring_push += l
+                slide(mut a, mut b, axis, a1, a2, l)
+            }
+            if j.spec.motor is .Some(m) {
+                let most = h * m.strength
+                if slides {
+                    let rate = b.v.sub(a.v).dot(axis) + a2 * b.w - a1 * a.w
+                    let next = fclamp(j.motor_push - mass * (rate - m.speed), -most, most)
+                    slide(mut a, mut b, axis, a1, a2, next - j.motor_push)
+                    j.motor_push = next
+                } else {
+                    let turning = inverse(a.inv_inertia + b.inv_inertia)
+                    let next = fclamp(j.motor_push - turning * (b.w - a.w - m.speed), -most, most)
+                    twist(mut a, mut b, next - j.motor_push)
+                    j.motor_push = next
+                }
+            }
+            if j.spec.limit is .Some(l) {
+                let rate = b.v.sub(a.v).dot(axis) + a2 * b.w - a1 * a.w
+                let p = hold_limit(mut j, l, reads, rate, mass, inv_h, pull)
+                slide(mut a, mut b, axis, a1, a2, p)
+            }
+            let s1 = cross(lever, perp)
+            let s2 = cross(rb, perp)
+            let s = j.soft
+            let m = if pull { s.mass } else { 1.0 }
+            let keep = if pull { s.push } else { 0.0 }
+            let off = if pull { s.rate * d.dot(perp) } else { 0.0 }
+            let rate = b.v.sub(a.v).dot(perp) + s2 * b.w - s1 * a.w
+            let k11 = a.inv_mass + b.inv_mass + a.inv_inertia * s1 * s1 + b.inv_inertia * s2 * s2
+            if slides {
+                let askew = if pull { s.rate * (j.turned + Rot.between(a.dq, b.dq).angle()) } else { 0.0 }
+                let k12 = a.inv_inertia * s1 + b.inv_inertia * s2
+                let k22 = a.inv_inertia + b.inv_inertia
+                let both = a.inv_mass + b.inv_mass
+                // Two bodies that cannot turn leave the line only.
+                let whole = if k22 == 0.0 { k11 } else { both * k22 + a.inv_inertia * b.inv_inertia * (s1 - s2) * (s1 - s2) }
+                let x = solve2(k11, k12, if k22 == 0.0 { 1.0 } else { k22 }, whole, math.Vec2 { x: rate + off, y: b.w - a.w + askew })
+                let px = -m * x.x - keep * j.push.x
+                let turn = -m * x.y - keep * j.turn
+                j.push.x += px
+                j.turn += turn
+                slide(mut a, mut b, perp, s1, s2, px)
+                twist(mut a, mut b, turn)
+            } else {
+                let px = -m * inverse(k11) * (rate + off) - keep * j.push.x
+                j.push.x += px
+                slide(mut a, mut b, perp, s1, s2, px)
+            }
+        }
+        .Mouse => {
+            // `apart` runs from the target to the centre, so `d` is what is left to go.
+            let left_to_go = b.dp.add(j.apart).add(rb)
+            let g = j.give
+            let dv = b.v.add(spun(b.w, rb))
+            let k11 = b.inv_mass + rb.y * rb.y * b.inv_inertia
+            let k12 = -rb.y * rb.x * b.inv_inertia
+            let k22 = b.inv_mass + rb.x * rb.x * b.inv_inertia
+            let x = solve2(k11, k12, k22, b.inv_mass * (b.inv_mass + b.inv_inertia * rb.dot(rb)), along(dv, left_to_go, g.rate))
+            let next = math.Vec2 { x: j.push.x - g.mass * x.x - g.push * j.push.x, y: j.push.y - g.mass * x.y - g.push * j.push.y }
+            let most = h * j.spec.strength
+            let size = norm(next)
+            if size > most { next = next.scale(most / size) }
+            let p = next.sub(j.push)
+            j.push = next
+            b.v = along(b.v, p, b.inv_mass)
+            b.w += b.inv_inertia * cross(rb, p)
+        }
+    }
+}

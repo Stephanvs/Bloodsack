@@ -1,0 +1,126 @@
+/// Continuous collision: bodies that move far in one step stop at what they would have passed.
+namespace phys2
+
+/// Follows every fast body along its way and stops it at the first thing in it. What is left of the
+/// way continues along the surface, so a body that lands at speed does not hang for a step.
+priv fn catch_fast(mut s: Space) {
+    let live = std.mem.take(mut s.work.live)
+    let fast = std.mem.take(mut s.work.fast)
+    let walk = std.mem.take(mut s.work.walk)
+    let found = std.mem.take(mut s.work.found)
+    // Slow bodies come first in `finish`, so everything stands where it ends the step.
+    for k in fast {
+        let slot = s.awake[k.to_u64()]
+        let l = live[k.to_u64() + 1]
+        // The next one that comes along finds this one standing where it was stopped.
+        if follow(mut s, slot, l, live, mut walk, mut found) { live[k.to_u64() + 1].dp = math.Vec2.ZERO }
+        place_all(mut s, slot, l.dp)
+    }
+    s.work.live = move live
+    s.work.fast = move fast
+    s.work.walk = move walk
+    s.work.found = move found
+}
+
+/// Moves one body along its way, and answers whether something stopped it.
+priv fn follow(mut s: Space, slot: u32, l: Live, live: Vec<Live>, mut walk: Vec<u32>, mut found: Vec<u32>) -> bool {
+    let i = slot.to_u64()
+    let b = s.bodies[i]
+    let from = b.center.sub(l.dp)
+    let turn = l.dq.angle()
+    let start = b.pose.rot.and_then(Rot { c: l.dq.c, s: -l.dq.s })
+    let path = Sweep { local: b.local, from, to: b.center, rot: start, angle: turn }
+    let half = math.Vec2.splat(b.reach)
+    let stopped = false
+    for _ in 0..3 {
+        found.clear()
+        let way = path.to.sub(path.from)
+        tree_sweep(s.still, path.from, half, way, mut walk, mut found)
+        if b.bullet { tree_sweep(s.moving, path.from, half, way, mut walk, mut found) }
+        let first = Impact {}
+        for other in found {
+            if touch_on_way(s, slot, b, other.to_u64(), path, live) is .Some(hit) && hit.fraction < first.fraction { first = hit }
+        }
+        if first.fraction >= 1.0 { break }
+        stopped = true
+        let here = path.from.lerp(path.to, first.fraction)
+        let left_over = path.to.sub(here)
+        let into = fmin(left_over.dot(first.normal), 0.0)
+        let rot = path.rot.and_then(Rot.of(path.angle * first.fraction))
+        // Without a direction there is no surface to go on along.
+        if first.normal == math.Vec2.ZERO { left_over = math.Vec2.ZERO }
+        path = Sweep { local: b.local, from: here, to: here.add(along(left_over, first.normal, -into)), rot, angle: 0.0 }
+        if norm(path.to.sub(here)) < slop_of(s.config) { path.to = here }
+    }
+    if !stopped { return false }
+    let end = pose_along(path, 1.0)
+    s.bodies[i].center = path.to
+    s.bodies[i].pose = end
+    true
+}
+
+/// Where a fast body first meets one collider on its way.
+priv fn touch_on_way(s: Space, slot: u32, b: BodyRow, other: u64, path: Sweep, live: Vec<Live>) -> Option<Impact> {
+    let o = s.colliders[other]
+    if o.body == slot || o.sensor { return .None }
+    let outline = s.shapes[other]
+    let owner = s.bodies[o.body.to_u64()]
+    // Seen from the other body, which moved too, the way starts elsewhere.
+    let drift = live[live_at(owner.awake_at)].dp
+    let seen = Sweep {
+        local: path.local, from: owner.pose.to_local(path.from.add(drift)), to: owner.pose.to_local(path.to)
+        rot: Rot.between(owner.pose.rot, path.rot), angle: path.angle
+    }
+    let slop = slop_of(s.config)
+    let way = seen.to.sub(seen.from)
+    let best: Option<Impact> = .None
+    let at = b.colliders
+    while at != NONE {
+        let c = s.colliders[at.to_u64()]
+        let shape = s.shapes[at.to_u64()]
+        at = c.next
+        if c.sensor || !may_meet(s, c, o) { continue }
+        if outline.chained {
+            // The back of a chain lets everything through.
+            let middle = pose_along(seen, 0.0).to_world(shape.center)
+            if outline.normals[0].dot(middle.sub(outline.corners[0])) < 0.0 || way.dot(outline.normals[0]) >= 0.0 { continue }
+        }
+        if (o.one_way && way.y >= 0.0) || c.one_way { continue }
+        let hit = first_touch(outline, shape, seen, slop)
+        if hit is .Some(h) && h.fraction <= 0.0 {
+            // It already touches. Sliding along is fine and passing through is not. A circle in the middle
+            // of the body tells the two apart, and it goes no deeper than it is.
+            let core = Shape.circle_at(shape.center, 0.5 * thinness(shape))
+            hit = first_touch(outline, core, seen, slop)
+            if hit is .Some(again) && again.fraction <= 0.0 && again.normal == math.Vec2.ZERO { hit = .None }
+        }
+        let .Some(h) = hit else { continue }
+        if outline.chained && h.normal != math.Vec2.ZERO {
+            // The same rule as for a contact, or a body that slides would hop at every joint.
+            match say(outline, h.normal) {
+                .Skip => { continue }
+                .Keep => {}
+                .Snap => { h.normal = outline.normals[0] }
+            }
+            if way.dot(h.normal) >= -slop { continue }
+        }
+        if h.fraction > 0.0 && settles(outline, shape, seen, h.normal, slop) { continue }
+        if o.one_way && h.normal.y < 0.7 { continue }
+        if best is .Some(so_far) && so_far.fraction <= h.fraction { continue }
+        best = .Some(Impact { fraction: h.fraction, point: owner.pose.to_world(h.point), normal: owner.pose.rot.turn(h.normal) })
+    }
+    best
+}
+
+/// Whether a shape that goes all the way ends in a shallow overlap that the next step pushes out the same
+/// way it came. Then there is no need to stop it, and a body that slides over a seam goes on.
+priv fn settles(other: Shape, shape: Shape, path: Sweep, normal: math.Vec2, slop: f32) -> bool {
+    let end = pose_along(path, 1.0)
+    let first = rank(other) >= rank(shape)
+    let m = if first { touch(other, shape, end, 0.0, slop) } else { touch(shape, other, seen_from(end, Pose {}), 0.0, slop) }
+    if m.count == 0 { return false }
+    let out = if first { m.normal } else { end.rot.turn(m.normal).neg() }
+    let deepest: f32 = 0.0
+    for i in 0..m.count.to_u64() { deepest = fmin(deepest, m.points[i].gap) }
+    out.dot(normal) > 0.7 && deepest > -0.25 * thinness(shape)
+}

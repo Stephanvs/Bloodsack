@@ -1,0 +1,746 @@
+/// The space that bodies live in: adding, removing, reading and writing them.
+///
+/// It is one plain value with no outside access. Two spaces that were built and stepped the same way
+/// hold the same bits.
+namespace phys2
+
+/// The fields that every step reads for every contact come first, so that they share a cache line.
+@derive(Copy)
+priv struct BodyRow {
+    priv pose: Pose = Pose {}
+    /// The centre of mass in the world.
+    priv center: math.Vec2 = math.Vec2.ZERO
+    priv v: math.Vec2 = math.Vec2.ZERO
+    priv w: f32 = 0.0
+    /// From the centre of mass to the furthest corner.
+    priv reach: f32 = 0.0
+    /// Its place in `Space.awake`, or `NONE`.
+    priv awake_at: u32 = NONE
+    /// How long it has been at rest.
+    priv rest: f32 = 0.0
+    priv kind: Kind = Kind.Dynamic
+    /// Its only collider is a solid circle, so `center` and `reach` say all about its outline.
+    priv ball: bool = false
+    priv live: bool = false
+    priv upright: bool = false
+    priv bullet: bool = false
+    priv may_sleep: bool = true
+    priv inv_mass: f32 = 0.0
+    priv inv_inertia: f32 = 0.0
+    priv colliders: u32 = NONE
+    /// The first of its contacts, as contact times two plus side.
+    priv contacts: u32 = NONE
+    /// The first of its joints, as joint times two plus side.
+    priv joints: u32 = NONE
+    /// The next body of the group it sleeps with. The group is a ring.
+    priv sleeps_with: u32 = NONE
+    /// The centre of mass in the body's frame.
+    priv local: math.Vec2 = math.Vec2.ZERO
+    priv force: math.Vec2 = math.Vec2.ZERO
+    priv torque: f32 = 0.0
+    priv gravity: f32 = 1.0
+    priv drag: f32 = 0.0
+    priv spin_drag: f32 = 0.0
+    /// From the centre of mass to the nearest side of the thinnest collider.
+    priv thin: f32 = 0.0
+    priv mass: f32 = 0.0
+    priv inertia: f32 = 0.0
+    priv gen: u32 = 0
+    priv user: u64 = 0
+}
+
+@derive(Copy)
+priv struct ColliderRow {
+    priv gen: u32 = 0
+    priv live: bool = false
+    priv sensor: bool = false
+    priv one_way: bool = false
+    /// It is in the tree of dynamic bodies.
+    priv moves: bool = false
+    /// It waits in `Space.moved`.
+    priv listed: bool = false
+    priv body: u32 = NONE
+    priv leaf: u32 = NONE
+    priv next: u32 = NONE
+    priv layer: u32 = 1
+    priv mask: u32 = 0xffff_ffff
+    priv friction: f32 = 0.6
+    priv bounce: f32 = 0.0
+    priv density: f32 = 1.0
+    /// How much larger than the shape its box in the tree is.
+    priv margin: f32 = 0.0
+    /// The box the tree has for it.
+    priv fat: Bounds = Bounds {}
+}
+
+/// Two colliders whose boxes overlap.
+@derive(Copy)
+priv struct Contact {
+    priv live: bool = false
+    priv touching: bool = false
+    priv sensor: bool = false
+    /// A one-way platform lets the other body through until the two part.
+    priv passing: bool = false
+    priv ca: u32 = NONE
+    priv cb: u32 = NONE
+    priv ba: u32 = NONE
+    priv bb: u32 = NONE
+    /// Links in the lists of the two bodies.
+    priv prev: [u32; 2] = [NONE; 2]
+    priv next: [u32; 2] = [NONE; 2]
+    /// Its place in `Space.awake_contacts`, or `NONE`.
+    priv awake_at: u32 = NONE
+    priv friction: f32 = 0.0
+    priv bounce: f32 = 0.0
+}
+
+/// Whether two colliders started to touch or stopped.
+@derive(Copy, Eq, Show)
+pub enum Phase { Began, Ended }
+
+/// Two colliders started or stopped touching. Take them with `Space.take_touches` after a step.
+@derive(Copy)
+pub struct Touch {
+    pub phase: Phase
+    pub a: BodyId
+    pub b: BodyId
+    pub collider_a: ColliderId
+    pub collider_b: ColliderId
+    /// One of the two is a sensor.
+    pub sensor: bool
+    /// Where, in the world. Zero for `Ended` and for a sensor.
+    pub point: math.Vec2 = math.Vec2.ZERO
+    /// From `a` to `b`. Zero for `Ended` and for a sensor.
+    pub normal: math.Vec2 = math.Vec2.ZERO
+    /// How fast they closed in, for the volume of a sound.
+    pub speed: f32 = 0.0
+}
+
+/// One body pushing on another right now.
+@derive(Copy)
+pub struct Push {
+    pub other: BodyId
+    pub point: math.Vec2
+    /// Towards the body that was asked about.
+    pub normal: math.Vec2
+    /// The push over the last step, as mass times speed. 0 when the two only stand close.
+    pub impulse: f32
+}
+
+/// Bodies, their colliders and joints, and all that the solver remembers about them.
+pub struct Space {
+    /// Units a second, each second.
+    pub gravity: math.Vec2 = math.Vec2 { x: 0.0, y: -10.0 }
+    pub config: Config = Config {}
+    priv bodies: Vec<BodyRow> = []
+    priv free_bodies: Vec<u32> = []
+    priv body_count: u64 = 0
+    priv colliders: Vec<ColliderRow> = []
+    /// The outline of each collider.
+    priv shapes: Vec<Shape> = []
+    priv free_colliders: Vec<u32> = []
+    priv contacts: Vec<Contact> = []
+    /// Where each contact touches.
+    priv meets: Vec<Manifold> = []
+    priv pairs: Pairs = Pairs {}
+    priv free_contacts: Vec<u32> = []
+    priv joints: Vec<JointRow> = []
+    priv free_joints: Vec<u32> = []
+    /// The bodies a step works on. Bodies that sleep and fixed ones are not in it.
+    priv awake: Vec<u32> = []
+    priv awake_contacts: Vec<u32> = []
+    priv awake_joints: Vec<u32> = []
+    /// Fixed and kinematic bodies.
+    priv still: Tree = Tree {}
+    /// Dynamic bodies.
+    priv moving: Tree = Tree {}
+    /// Colliders whose box in the tree changed, so they may have new neighbours.
+    priv moved: Vec<u32> = []
+    /// The bodies that fell asleep in the last step.
+    priv slept: Vec<u32> = []
+    priv touches: Vec<Touch> = []
+    /// Touches that ended between two steps.
+    priv late: Vec<Touch> = []
+    priv steps: u64 = 0
+    priv work: Work = Work {}
+}
+
+/// Buffers a step fills and empties. They hold nothing between steps.
+priv struct Work {
+    priv live: Vec<Live> = []
+    priv drive: Vec<Drive> = []
+    priv rows: Vec<Row> = []
+    priv bounces: Vec<Bounce> = []
+    priv walk: Vec<u32> = []
+    priv found: Vec<u32> = []
+    priv fast: Vec<u32> = []
+    priv group: Vec<u32> = []
+    priv rest: Vec<f32> = []
+    priv last: Vec<u32> = []
+    priv packs: Packs = Packs {}
+}
+
+/// An empty space. `phys2.Space.new()` has gravity of 10 downwards.
+pub fn Space.new() -> Space { Space {} }
+
+/// An empty space without gravity, for a game seen from above.
+pub fn Space.top_down() -> Space { Space { gravity: math.Vec2.ZERO } }
+
+/// How many bodies there are.
+pub fn Space.len(s: Space) -> u64 { s.body_count }
+
+/// How many bodies the next step works on.
+pub fn Space.awake_len(s: Space) -> u64 { s.awake.len() }
+
+/// How many pairs of colliders touch, sleeping ones too.
+pub fn Space.touching_len(s: Space) -> u64 {
+    let n: u64 = 0
+    for c in s.contacts { if c.live && c.touching { n += 1 } }
+    n
+}
+
+/// Adds a body at `at`. Give it an outline with `attach`.
+pub fn Space.add(mut s: Space, body: Body, at: Pose) -> BodyId {
+    let row = BodyRow {
+        live: true, kind: body.kind, upright: body.upright, bullet: body.bullet, may_sleep: body.may_sleep
+        pose: at, center: at.pos, v: body.velocity, w: body.spin
+        gravity: body.gravity, drag: body.drag, spin_drag: body.spin_drag
+    }
+    if body.kind is .Fixed {
+        row.v = math.Vec2.ZERO
+        row.w = 0.0
+    }
+    let slot = NONE
+    if s.free_bodies.is_empty() {
+        slot = s.bodies.len().to_u32()
+        row.gen = 1
+        s.bodies.push(row)
+    } else {
+        slot = s.free_bodies[s.free_bodies.len() - 1]
+        s.free_bodies.truncate(s.free_bodies.len() - 1)
+        row.gen = s.bodies[slot.to_u64()].gen
+        s.bodies[slot.to_u64()] = row
+    }
+    s.body_count += 1
+    weigh(mut s, slot)
+    wake_one(mut s, slot)
+    BodyId { slot, gen: row.gen }
+}
+
+/// Gives a body an outline. Its mass follows from all it carries.
+pub fn Space.attach(mut s: Space, body: BodyId, c: Collider) -> ColliderId {
+    let slot = row_of(s, body)
+    let id = attach_quietly(mut s, slot, c)
+    weigh(mut s, slot)
+    wake(mut s, slot)
+    id
+}
+
+/// Adds a body with one collider. The common case.
+pub fn Space.put(mut s: Space, body: Body, c: Collider, at: Pose) -> BodyId {
+    let id = s.add(body, at)
+    let _ = s.attach(id, c)
+    id
+}
+
+priv fn attach_quietly(mut s: Space, slot: u32, c: Collider) -> ColliderId {
+    let b = s.bodies[slot.to_u64()]
+    let moves = b.kind is .Dynamic
+    let tight = c.shape.bounds(b.pose).grown(skin_of(s.config))
+    let margin = if b.kind is .Fixed { 0.0 } else { fmin(0.1 * s.config.unit, 0.2 * reach_from(c.shape, c.shape.center)) }
+    let fat = tight.grown(margin)
+    let row = ColliderRow {
+        live: true, sensor: c.sensor, one_way: c.one_way, moves, listed: true, body: slot, next: b.colliders
+        layer: c.layer, mask: c.mask, friction: c.friction, bounce: c.bounce, density: c.density, margin, fat
+    }
+    let at = NONE
+    if s.free_colliders.is_empty() {
+        at = s.colliders.len().to_u32()
+        row.gen = 1
+        s.colliders.push(row)
+        s.shapes.push(c.shape)
+    } else {
+        at = s.free_colliders[s.free_colliders.len() - 1]
+        s.free_colliders.truncate(s.free_colliders.len() - 1)
+        row.gen = s.colliders[at.to_u64()].gen
+        s.colliders[at.to_u64()] = row
+        s.shapes[at.to_u64()] = c.shape
+    }
+    let leaf = if moves { tree_add(mut s.moving, fat, at) } else { tree_add(mut s.still, fat, at) }
+    s.colliders[at.to_u64()].leaf = leaf
+    s.bodies[slot.to_u64()].colliders = at
+    s.moved.push(at)
+    ColliderId { slot: at, gen: row.gen }
+}
+
+/// Gives a body a line of joined edges, for ground. The surface faces left on the way from the first
+/// point to the last, so a floor listed from left to right faces up. Things slide over the joints
+/// without catching, and pass through from behind. With `closed` the last point joins the first.
+/// `like` says what it is made of, and its shape is not used.
+pub fn Space.add_chain(mut s: Space, body: BodyId, points: [math.Vec2], closed: bool, like: Collider) {
+    let slot = row_of(s, body)
+    let n = points.len()
+    if n < 2 { return }
+    let edges = if closed { n } else { n - 1 }
+    for i in 0..edges {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        // An open end is a corner that turns down, so things can roll off it.
+        let before = if closed || i > 0 { points[(i + n - 1) % n] } else { a.add(right(b.sub(a))) }
+        let after = if closed || i + 2 < n { points[(i + 2) % n] } else { b.add(right(b.sub(a))) }
+        let _ = attach_quietly(mut s, slot, Collider { shape: chain_edge(before, a, b, after), ..like })
+    }
+    weigh(mut s, slot)
+    wake(mut s, slot)
+}
+
+/// Whether `id` still names a body.
+pub fn Space.has(s: Space, id: BodyId) -> bool {
+    let at = id.slot.to_u64()
+    at < s.bodies.len() && s.bodies[at].live && s.bodies[at].gen == id.gen
+}
+
+/// The row of a body that must exist. A stale id is a bug in the caller, so it stops the program.
+priv fn row_of(s: Space, id: BodyId) -> u32 {
+    assert s.has(id)
+    id.slot
+}
+
+priv fn id_of(s: Space, slot: u32) -> BodyId { BodyId { slot, gen: s.bodies[slot.to_u64()].gen } }
+priv fn collider_id(s: Space, slot: u32) -> ColliderId { ColliderId { slot, gen: s.colliders[slot.to_u64()].gen } }
+
+/// Takes a body out, with its colliders, contacts and joints. What it touched wakes up. Does nothing
+/// when it is already gone.
+pub fn Space.remove(mut s: Space, id: BodyId) {
+    if !s.has(id) { return }
+    let slot = id.slot
+    let i = slot.to_u64()
+    wake(mut s, slot)
+    while s.bodies[i].contacts != NONE {
+        let c = s.bodies[i].contacts / 2
+        let other = if s.contacts[c.to_u64()].ba == slot { s.contacts[c.to_u64()].bb } else { s.contacts[c.to_u64()].ba }
+        if s.contacts[c.to_u64()].touching { wake(mut s, other) }
+        drop_contact(mut s, c, true)
+    }
+    while s.bodies[i].joints != NONE {
+        let j = s.bodies[i].joints / 2
+        drop_joint(mut s, j)
+    }
+    let c = s.bodies[i].colliders
+    while c != NONE {
+        let row = s.colliders[c.to_u64()]
+        if row.moves { tree_remove(mut s.moving, row.leaf) } else { tree_remove(mut s.still, row.leaf) }
+        s.colliders[c.to_u64()].live = false
+        s.colliders[c.to_u64()].gen += 1
+        s.free_colliders.push(c)
+        c = row.next
+    }
+    unlist_awake(mut s, slot)
+    s.bodies[i].live = false
+    s.bodies[i].gen += 1
+    s.free_bodies.push(slot)
+    s.body_count -= 1
+}
+
+/// Works out the mass, the centre of mass and the size of a body from its colliders.
+priv fn weigh(mut s: Space, slot: u32) {
+    let i = slot.to_u64()
+    let b = s.bodies[i]
+    let mass: f32 = 0.0
+    let first = math.Vec2.ZERO
+    let inertia: f32 = 0.0
+    let at = b.colliders
+    while at != NONE {
+        let c = s.colliders[at.to_u64()]
+        let shape = s.shapes[at.to_u64()]
+        at = c.next
+        if c.sensor { continue }
+        let m = shape.mass(c.density)
+        mass += m.mass
+        first = along(first, m.center, m.mass)
+        inertia += m.inertia + m.mass * m.center.dot(m.center)
+    }
+    let local = if mass > 0.0 { first.scale(1.0 / mass) } else { math.Vec2.ZERO }
+    let dynamic = b.kind is .Dynamic
+    // A dynamic body without an outline still has to move.
+    let whole = if mass > 0.0 { mass } else { 1.0 }
+    let about = if mass > 0.0 { inertia - mass * local.dot(local) } else { 0.0 }
+    let thin: f32 = 1000000000.0
+    let reach: f32 = 0.0
+    at = b.colliders
+    while at != NONE {
+        let shape = s.shapes[at.to_u64()]
+        if !s.colliders[at.to_u64()].sensor { thin = fmin(thin, thinness(shape)) }
+        reach = fmax(reach, reach_from(shape, local))
+        at = s.colliders[at.to_u64()].next
+    }
+    let was = b.center
+    let center = b.pose.to_world(local)
+    s.bodies[i].local = local
+    s.bodies[i].center = center
+    s.bodies[i].v = b.v.add(spun(b.w, center.sub(was)))
+    s.bodies[i].mass = if dynamic { whole } else { 0.0 }
+    s.bodies[i].inertia = if dynamic { about } else { 0.0 }
+    s.bodies[i].inv_mass = if dynamic { 1.0 / whole } else { 0.0 }
+    s.bodies[i].inv_inertia = if dynamic && !b.upright && about > 0.0 { 1.0 / about } else { 0.0 }
+    s.bodies[i].thin = if b.colliders == NONE { 0.0 } else { thin }
+    s.bodies[i].reach = reach
+    s.bodies[i].ball = b.colliders != NONE && s.colliders[b.colliders.to_u64()].next == NONE && !s.colliders[b.colliders.to_u64()].sensor && s.shapes[b.colliders.to_u64()].count == 1 && mass > 0.0
+}
+
+/// Where a body is.
+pub fn Space.pose(s: Space, id: BodyId) -> Pose { s.bodies[row_of(s, id).to_u64()].pose }
+
+/// Where a body's centre of mass is.
+pub fn Space.center(s: Space, id: BodyId) -> math.Vec2 { s.bodies[row_of(s, id).to_u64()].center }
+
+/// How fast a body's centre of mass moves.
+pub fn Space.velocity(s: Space, id: BodyId) -> math.Vec2 { s.bodies[row_of(s, id).to_u64()].v }
+
+/// How fast a body turns, in radians a second.
+pub fn Space.spin(s: Space, id: BodyId) -> f32 { s.bodies[row_of(s, id).to_u64()].w }
+
+/// How fast the point `at` in the world moves when it is fixed to the body.
+pub fn Space.velocity_at(s: Space, id: BodyId, at: math.Vec2) -> math.Vec2 {
+    let b = s.bodies[row_of(s, id).to_u64()]
+    b.v.add(spun(b.w, at.sub(b.center)))
+}
+
+/// The mass of a dynamic body. 0 for the other kinds.
+pub fn Space.mass(s: Space, id: BodyId) -> f32 { s.bodies[row_of(s, id).to_u64()].mass }
+
+/// How hard a dynamic body is to turn. 0 for the other kinds.
+pub fn Space.inertia(s: Space, id: BodyId) -> f32 { s.bodies[row_of(s, id).to_u64()].inertia }
+
+/// Whether a body is asleep. It wakes when something touches it or changes it.
+pub fn Space.asleep(s: Space, id: BodyId) -> bool {
+    let b = s.bodies[row_of(s, id).to_u64()]
+    b.awake_at == NONE && !(b.kind is .Fixed)
+}
+
+/// A number of the game's own on a body, such as an index. 0 at first.
+pub fn Space.tag(s: Space, id: BodyId) -> u64 { s.bodies[row_of(s, id).to_u64()].user }
+pub fn Space.set_tag(mut s: Space, id: BodyId, tag: u64) {
+    let i = row_of(s, id).to_u64()
+    s.bodies[i].user = tag
+}
+
+/// Sets how fast a body moves and wakes it. A fixed body stays where it is.
+pub fn Space.set_velocity(mut s: Space, id: BodyId, v: math.Vec2) {
+    let slot = row_of(s, id)
+    if s.bodies[slot.to_u64()].kind is .Fixed { return }
+    s.bodies[slot.to_u64()].v = v
+    wake(mut s, slot)
+}
+
+/// Sets how fast a body turns and wakes it.
+pub fn Space.set_spin(mut s: Space, id: BodyId, w: f32) {
+    let slot = row_of(s, id)
+    if s.bodies[slot.to_u64()].kind is .Fixed { return }
+    s.bodies[slot.to_u64()].w = w
+    wake(mut s, slot)
+}
+
+/// Puts a body somewhere else at once. It does not sweep the way between, so it can land inside
+/// something, which then pushes it out.
+pub fn Space.teleport(mut s: Space, id: BodyId, to: Pose) {
+    let slot = row_of(s, id)
+    let i = slot.to_u64()
+    wake(mut s, slot)
+    wake_neighbours(mut s, slot)
+    s.bodies[i].pose = to
+    s.bodies[i].center = to.to_world(s.bodies[i].local)
+    let at = s.bodies[i].colliders
+    while at != NONE {
+        place(mut s, at, to, math.Vec2.ZERO, true)
+        at = s.colliders[at.to_u64()].next
+    }
+}
+
+/// Pushes on a body at its centre of mass during the next step, in mass times units a second each
+/// second.
+pub fn Space.add_force(mut s: Space, id: BodyId, force: math.Vec2) {
+    let slot = row_of(s, id)
+    s.bodies[slot.to_u64()].force = s.bodies[slot.to_u64()].force.add(force)
+    wake(mut s, slot)
+}
+
+/// Turns a body during the next step.
+pub fn Space.add_torque(mut s: Space, id: BodyId, torque: f32) {
+    let slot = row_of(s, id)
+    s.bodies[slot.to_u64()].torque += torque
+    wake(mut s, slot)
+}
+
+/// Changes a body's velocity at once by `impulse` over its mass: a jump, a kick.
+pub fn Space.kick(mut s: Space, id: BodyId, impulse: math.Vec2) {
+    let slot = row_of(s, id)
+    let i = slot.to_u64()
+    s.bodies[i].v = along(s.bodies[i].v, impulse, s.bodies[i].inv_mass)
+    wake(mut s, slot)
+}
+
+/// `kick` at a point in the world, so that it turns the body too.
+pub fn Space.kick_at(mut s: Space, id: BodyId, impulse: math.Vec2, at: math.Vec2) {
+    let slot = row_of(s, id)
+    let i = slot.to_u64()
+    let b = s.bodies[i]
+    s.bodies[i].v = along(b.v, impulse, b.inv_mass)
+    s.bodies[i].w = b.w + b.inv_inertia * cross(at.sub(b.center), impulse)
+    wake(mut s, slot)
+}
+
+/// Wakes a body and all that it sleeps with.
+pub fn Space.wake_up(mut s: Space, id: BodyId) { wake(mut s, row_of(s, id)) }
+
+/// What pushes on a body now.
+pub fn Space.pushes(s: Space, id: BodyId) -> Vec<Push> {
+    let slot = row_of(s, id)
+    let out: Vec<Push> = []
+    let edge = s.bodies[slot.to_u64()].contacts
+    while edge != NONE {
+        let at = (edge / 2).to_u64()
+        let c = s.contacts[at]
+        let side = (edge % 2).to_u64()
+        edge = c.next[side]
+        if !c.touching || c.sensor || c.passing { continue }
+        let center = s.bodies[c.ba.to_u64()].center
+        let m = s.meets[at]
+        for i in 0..m.count.to_u64() {
+            let p = m.points[i]
+            out.push(Push {
+                other: id_of(s, if side == 0 { c.bb } else { c.ba })
+                point: center.add(p.arm_a)
+                normal: if side == 0 { m.normal.neg() } else { m.normal }
+                impulse: p.push
+            })
+        }
+    }
+    out
+}
+
+/// The deepest overlap of any two bodies as the last step found it, in units. 0 when nothing overlaps.
+/// A measure of how well the solver keeps up.
+pub fn Space.deepest(s: Space) -> f32 {
+    let least: f32 = 0.0
+    for k in 0..s.contacts.len() {
+        let c = s.contacts[k]
+        if !c.live || !c.touching || c.sensor || c.passing { continue }
+        for i in 0..s.meets[k].count.to_u64() { least = fmin(least, s.meets[k].points[i].gap) }
+    }
+    -least
+}
+
+/// Whether something holds the body up: a push that points at most `steepest` radians away from `up`.
+pub fn Space.stands(s: Space, id: BodyId, up: math.Vec2, steepest: f32) -> bool {
+    let least = std.f32.cos(steepest)
+    for p in s.pushes(id) { if p.impulse > 0.0 && p.normal.dot(up) >= least { return true } }
+    false
+}
+
+/// The touches that began or ended since the last step began, oldest first. The next step drops the
+/// ones nobody took.
+pub fn Space.take_touches(mut s: Space) -> Vec<Touch> { std.mem.take(mut s.touches) }
+
+/// Gives a collider's box in the tree the place its body has. `now` does it even when the old box
+/// still holds the shape. The new box reaches further along `ahead`, the way the body is going.
+priv fn place(mut s: Space, at: u32, pose: Pose, ahead: math.Vec2, now: bool) {
+    let i = at.to_u64()
+    let tight = s.shapes[i].bounds(pose).grown(skin_of(s.config))
+    if !now && s.colliders[i].fat.holds(tight) { return }
+    let moves = s.colliders[i].moves
+    let near = tight.grown(s.colliders[i].margin)
+    let fat = Bounds {
+        lo: math.Vec2 { x: near.lo.x + fmin(ahead.x, 0.0), y: near.lo.y + fmin(ahead.y, 0.0) }
+        hi: math.Vec2 { x: near.hi.x + fmax(ahead.x, 0.0), y: near.hi.y + fmax(ahead.y, 0.0) }
+    }
+    s.colliders[i].fat = fat
+    if moves { tree_grow(mut s.moving, s.colliders[i].leaf, fat) } else { tree_grow(mut s.still, s.colliders[i].leaf, fat) }
+    if !s.colliders[i].listed {
+        s.colliders[i].listed = true
+        s.moved.push(at)
+    }
+}
+
+/// The overlap that contacts leave in place, so that they do not flicker.
+@inline
+priv fn slop_of(c: Config) -> f32 { 0.005 * c.unit }
+
+/// How far apart two shapes may be and still get a contact. The solver lets them close the gap and no
+/// more.
+@inline
+priv fn skin_of(c: Config) -> f32 { 0.02 * c.unit }
+
+priv fn wake_one(mut s: Space, slot: u32) {
+    let i = slot.to_u64()
+    if s.bodies[i].awake_at != NONE || s.bodies[i].kind is .Fixed { return }
+    s.bodies[i].awake_at = s.awake.len().to_u32()
+    s.awake.push(slot)
+    let edge = s.bodies[i].contacts
+    while edge != NONE {
+        let c = (edge / 2).to_u64()
+        if s.contacts[c].awake_at == NONE {
+            s.contacts[c].awake_at = s.awake_contacts.len().to_u32()
+            s.awake_contacts.push(edge / 2)
+        }
+        edge = s.contacts[c].next[(edge % 2).to_u64()]
+    }
+    let link = s.bodies[i].joints
+    while link != NONE {
+        let j = (link / 2).to_u64()
+        if s.joints[j].awake_at == NONE {
+            s.joints[j].awake_at = s.awake_joints.len().to_u32()
+            s.awake_joints.push(link / 2)
+        }
+        link = s.joints[j].next[(link % 2).to_u64()]
+    }
+}
+
+/// Wakes a body and its whole sleeping group.
+priv fn wake(mut s: Space, slot: u32) {
+    s.bodies[slot.to_u64()].rest = 0.0
+    if s.bodies[slot.to_u64()].kind is .Fixed {
+        wake_neighbours(mut s, slot)
+        return
+    }
+    if s.bodies[slot.to_u64()].awake_at != NONE { return }
+    let at = slot
+    while true {
+        let next = s.bodies[at.to_u64()].sleeps_with
+        s.bodies[at.to_u64()].sleeps_with = NONE
+        s.bodies[at.to_u64()].rest = 0.0
+        wake_one(mut s, at)
+        if next == NONE || next == slot { break }
+        at = next
+    }
+}
+
+/// Wakes what touches a body.
+priv fn wake_neighbours(mut s: Space, slot: u32) {
+    let edge = s.bodies[slot.to_u64()].contacts
+    while edge != NONE {
+        let c = s.contacts[(edge / 2).to_u64()]
+        let side = (edge % 2).to_u64()
+        let other = if side == 0 { c.bb } else { c.ba }
+        if c.touching && s.bodies[other.to_u64()].awake_at == NONE && !(s.bodies[other.to_u64()].kind is .Fixed) { wake(mut s, other) }
+        edge = c.next[side]
+    }
+}
+
+priv fn unlist_awake(mut s: Space, slot: u32) {
+    let at = s.bodies[slot.to_u64()].awake_at
+    if at == NONE { return }
+    let last = s.awake[s.awake.len() - 1]
+    s.awake[at.to_u64()] = last
+    s.bodies[last.to_u64()].awake_at = at
+    s.awake.truncate(s.awake.len() - 1)
+    s.bodies[slot.to_u64()].awake_at = NONE
+}
+
+priv fn unlist_contact(mut s: Space, c: u32) {
+    let at = s.contacts[c.to_u64()].awake_at
+    if at == NONE { return }
+    let last = s.awake_contacts[s.awake_contacts.len() - 1]
+    s.awake_contacts[at.to_u64()] = last
+    s.contacts[last.to_u64()].awake_at = at
+    s.awake_contacts.truncate(s.awake_contacts.len() - 1)
+    s.contacts[c.to_u64()].awake_at = NONE
+}
+
+/// Whether two colliders may meet at all.
+priv fn may_meet(s: Space, a: ColliderRow, b: ColliderRow) -> bool {
+    if a.body == b.body || (a.mask & b.layer) == 0 || (b.mask & a.layer) == 0 || (a.sensor && b.sensor) { return false }
+    let ra = s.bodies[a.body.to_u64()]
+    let rb = s.bodies[b.body.to_u64()]
+    if !(ra.kind is .Dynamic) && !(rb.kind is .Dynamic) && !(a.sensor || b.sensor) { return false }
+    // A joint can say that its two bodies pass through each other.
+    let (few, other) = if ra.joints == NONE { (ra.joints, b.body) } else { (rb.joints, a.body) }
+    let link = few
+    while link != NONE {
+        let j = s.joints[(link / 2).to_u64()]
+        let side = (link % 2).to_u64()
+        let across = if side == 0 { j.b } else { j.a }
+        if across == other && !j.spec.collide { return false }
+        link = j.next[side]
+    }
+    true
+}
+
+/// How early a shape comes in a pair: a chain's edge, then the one with more corners.
+@inline
+priv fn rank(s: Shape) -> u32 { if s.chained { 100 } else { s.count } }
+
+priv fn make_contact(mut s: Space, x: u32, y: u32) {
+    let first = rank(s.shapes[x.to_u64()]) >= rank(s.shapes[y.to_u64()])
+    let ca = if first { x } else { y }
+    let cb = if first { y } else { x }
+    let a = s.colliders[ca.to_u64()]
+    let b = s.colliders[cb.to_u64()]
+    let row = Contact {
+        live: true, sensor: a.sensor || b.sensor, ca, cb, ba: a.body, bb: b.body
+        friction: std.f32.sqrt(a.friction * b.friction), bounce: fmax(a.bounce, b.bounce)
+    }
+    row.next[0] = s.bodies[a.body.to_u64()].contacts
+    row.next[1] = s.bodies[b.body.to_u64()].contacts
+    let at = NONE
+    if s.free_contacts.is_empty() {
+        at = s.contacts.len().to_u32()
+        s.contacts.push(row)
+        s.meets.push(Manifold {})
+    } else {
+        at = s.free_contacts[s.free_contacts.len() - 1]
+        s.free_contacts.truncate(s.free_contacts.len() - 1)
+        s.contacts[at.to_u64()] = row
+        s.meets[at.to_u64()] = Manifold {}
+    }
+    pairs_add(mut s.pairs, pair_key(ca, cb))
+    for side in 0..2 {
+        let next = row.next[side]
+        if next != NONE { s.contacts[(next / 2).to_u64()].prev[(next % 2).to_u64()] = at * 2 + side.to_u32() }
+        let body = (if side == 0 { a.body } else { b.body }).to_u64()
+        s.bodies[body].contacts = at * 2 + side.to_u32()
+    }
+    if s.bodies[a.body.to_u64()].awake_at != NONE || s.bodies[b.body.to_u64()].awake_at != NONE {
+        s.contacts[at.to_u64()].awake_at = s.awake_contacts.len().to_u32()
+        s.awake_contacts.push(at)
+    }
+}
+
+/// Takes a contact out. `between` says that no step is running, so the end of a touch waits for the
+/// next one.
+priv fn drop_contact(mut s: Space, at: u32, between: bool) {
+    let c = s.contacts[at.to_u64()]
+    if c.touching {
+        let end = Touch {
+            phase: .Ended, a: id_of(s, c.ba), b: id_of(s, c.bb), collider_a: collider_id(s, c.ca), collider_b: collider_id(s, c.cb), sensor: c.sensor
+        }
+        if between { s.late.push(end) } else { s.touches.push(end) }
+    }
+    for side in 0..2 {
+        let prev = c.prev[side]
+        let next = c.next[side]
+        let body = (if side == 0 { c.ba } else { c.bb }).to_u64()
+        if prev != NONE { s.contacts[(prev / 2).to_u64()].next[(prev % 2).to_u64()] = next } else { s.bodies[body].contacts = next }
+        if next != NONE { s.contacts[(next / 2).to_u64()].prev[(next % 2).to_u64()] = prev }
+    }
+    unlist_contact(mut s, at)
+    pairs_remove(mut s.pairs, pair_key(c.ca, c.cb))
+    s.contacts[at.to_u64()] = Contact {}
+    s.free_contacts.push(at)
+}
+
+/// A number that depends on every bit of the state of every body. Two runs that agree give the same
+/// one.
+@overflow(wrap)
+pub fn Space.digest(s: Space) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in s.bodies {
+        if !b.live { continue }
+        for x in [b.pose.pos.x, b.pose.pos.y, b.pose.rot.c, b.pose.rot.s, b.v.x, b.v.y, b.w, b.rest] {
+            h = (h ^ x.to_bits().to_u64()) * 0x0000_0100_0000_01b3
+            h = h ^ (h >> 29)
+        }
+        h = (h ^ (if b.awake_at == NONE { 1u64 } else { 2u64 })) * 0x0000_0100_0000_01b3
+    }
+    h
+}

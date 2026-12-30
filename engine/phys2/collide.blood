@@ -1,0 +1,341 @@
+/// The narrow phase: where two shapes touch.
+///
+/// Everything is computed in the frame of the first shape. Each contact point carries an id built
+/// from the corners that made it, so the solver finds the push it gave the same point a step ago.
+/// The polygon case follows the clipping scheme of Box2D v3 (Erin Catto, MIT licence).
+namespace phys2
+
+/// One point where two bodies push on each other.
+@derive(Copy)
+priv struct Touching {
+    /// From the first body's centre of mass, in world axes.
+    priv arm_a: math.Vec2 = math.Vec2.ZERO
+    /// From the second body's centre of mass, in world axes.
+    priv arm_b: math.Vec2 = math.Vec2.ZERO
+    /// The gap between the surfaces. Negative when they overlap.
+    priv gap: f32 = 0.0
+    /// What the solver pushed along the normal, kept from step to step.
+    priv push: f32 = 0.0
+    /// What friction pushed along the surface, kept from step to step.
+    priv drag: f32 = 0.0
+    priv id: u32 = 0
+}
+
+/// Where two shapes touch: up to two points and the direction from the first shape to the second.
+@derive(Copy)
+priv struct Manifold {
+    priv normal: math.Vec2 = math.Vec2.ZERO
+    priv points: [Touching; 2] = [Touching {}; 2]
+    priv count: u32 = 0
+}
+
+/// One point, halfway between the two surfaces.
+priv fn one_point(normal: math.Vec2, on_a: math.Vec2, on_b: math.Vec2, gap: f32, id: u32) -> Manifold {
+    let m = Manifold { normal, count: 1 }
+    m.points[0] = Touching { arm_a: on_a.lerp(on_b, 0.5), gap, id }
+    m
+}
+
+/// Where `a` and `b` touch, with `b` at `at` in the frame of `a`. Points further apart than `skin`
+/// are left out. The points are in `arm_a`, in the frame of `a`. The shape with more corners comes
+/// first, and a chain's edge before all.
+priv fn touch(a: Shape, b: Shape, at: Pose, skin: f32, slop: f32) -> Manifold {
+    if b.count == 1 { return touch_round(a, b, at, skin) }
+    if a.chained { return touch_edge(a, b, at, skin, slop) }
+    if a.count == 2 && b.count == 2 { return touch_capsules(a, b, at, skin, slop) }
+    let (ea, sa) = parting_edge(a, b, at)
+    let radii = a.radius + b.radius
+    if sa > skin + radii { return Manifold {} }
+    let back = Pose { pos: at.rot.turn_back(at.pos.neg()), rot: Rot { c: at.rot.c, s: -at.rot.s } }
+    let (eb, sb) = parting_edge(b, a, back)
+    if sb > skin + radii { return Manifold {} }
+    let from_b = sb > sa + 0.1 * slop
+    let gap = if from_b { sb } else { sa }
+    let (ia, ib) = if from_b { (facing_edge(a, at.rot.turn(b.normals[eb])), eb) } else { (ea, facing_edge(b, at.rot.turn_back(a.normals[ea]))) }
+    if gap > 0.1 * slop {
+        let near = corner_gap(a, b, at, ia, ib)
+        if near.is_corner {
+            if near.gap > skin + radii { return Manifold {} }
+            return one_point(near.normal, along(near.a, near.normal, a.radius), along(near.b, near.normal, -b.radius), near.gap - radii, near.id)
+        }
+    }
+    clip(a, b, at, ia, ib, from_b, skin)
+}
+
+/// The edge of `a` that lies furthest from `b`, and how far.
+@inline
+priv fn parting_edge(a: Shape, b: Shape, at: Pose) -> (u64, f32) {
+    let best: u64 = 0
+    let most: f32 = -1000000000.0
+    let nb = b.count.to_u64()
+    for i in 0..a.count.to_u64() {
+        let n = at.rot.turn_back(a.normals[i])
+        let base = a.normals[i].dot(a.corners[i].sub(at.pos))
+        let least: f32 = 1000000000.0
+        for j in 0..nb { least = fmin(least, b.corners[j].dot(n)) }
+        if least - base > most {
+            most = least - base
+            best = i
+        }
+    }
+    (best, most)
+}
+
+/// The edge of `s` that faces most against `n`.
+@inline
+priv fn facing_edge(s: Shape, n: math.Vec2) -> u64 {
+    let best: u64 = 0
+    let least = s.normals[0].dot(n)
+    for i in 1..s.count.to_u64() {
+        let here = s.normals[i].dot(n)
+        if here < least {
+            least = here
+            best = i
+        }
+    }
+    best
+}
+
+/// The corners two edges are nearest at, when that is where they are nearest.
+@derive(Copy)
+priv struct CornerGap {
+    priv is_corner: bool = false
+    priv a: math.Vec2 = math.Vec2.ZERO
+    priv b: math.Vec2 = math.Vec2.ZERO
+    priv normal: math.Vec2 = math.Vec2.ZERO
+    priv gap: f32 = 0.0
+    priv id: u32 = 0
+}
+
+/// Where along the lines `p + s d` and `q + t e` they are nearest, each from 0 to 1.
+priv fn nearest_on_lines(p: math.Vec2, d: math.Vec2, q: math.Vec2, e: math.Vec2) -> (f32, f32) {
+    let r = p.sub(q)
+    let dd = d.dot(d)
+    let ee = e.dot(e)
+    let rd = r.dot(d)
+    let re = r.dot(e)
+    let de = d.dot(e)
+    let denominator = dd * ee - de * de
+    let s = if denominator > 0.000001 * dd * ee { fclamp((de * re - rd * ee) / denominator, 0.0, 1.0) } else { 0.0 }
+    let t = (de * s + re) / ee
+    if t < 0.0 { return (fclamp(-rd / dd, 0.0, 1.0), 0.0) }
+    if t > 1.0 { return (fclamp((de - rd) / dd, 0.0, 1.0), 1.0) }
+    (s, t)
+}
+
+priv fn corner_gap(a: Shape, b: Shape, at: Pose, ia: u64, ib: u64) -> CornerGap {
+    let ja = if ia + 1 < a.count.to_u64() { ia + 1 } else { 0 }
+    let jb = if ib + 1 < b.count.to_u64() { ib + 1 } else { 0 }
+    let p = a.corners[ia]
+    let q = at.to_world(b.corners[ib])
+    let d = a.corners[ja].sub(p)
+    let e = at.to_world(b.corners[jb]).sub(q)
+    let (s, t) = nearest_on_lines(p, d, q, e)
+    if (s > 0.0 && s < 1.0) || (t > 0.0 && t < 1.0) { return CornerGap {} }
+    let ca = along(p, d, s)
+    let cb = along(q, e, t)
+    let gap = norm(cb.sub(ca))
+    if gap < 0.0000001 { return CornerGap {} }
+    CornerGap {
+        is_corner: true
+        a: ca
+        b: cb
+        normal: cb.sub(ca).scale(1.0 / gap)
+        gap
+        id: corner_id(if s == 0.0 { ia } else { ja }, if t == 0.0 { ib } else { jb })
+    }
+}
+
+@inline
+priv fn corner_id(i: u64, j: u64) -> u32 { (i * 256 + j + 1).to_u32() }
+
+/// Cuts one edge off at the ends of the other one. Edge `ia` of `a` gives the direction, or edge `ib`
+/// of `b` when `from_b`.
+priv fn clip(a: Shape, b: Shape, at: Pose, ia: u64, ib: u64, from_b: bool, skin: f32) -> Manifold {
+    let ja = if ia + 1 < a.count.to_u64() { ia + 1 } else { 0 }
+    let jb = if ib + 1 < b.count.to_u64() { ib + 1 } else { 0 }
+    let a1 = a.corners[ia]
+    let a2 = a.corners[ja]
+    let b1 = at.to_world(b.corners[ib])
+    let b2 = at.to_world(b.corners[jb])
+    // `r` is the edge that gives the direction, and `c` the one that is cut.
+    let normal = if from_b { at.rot.turn(b.normals[ib]) } else { a.normals[ia] }
+    let r1 = if from_b { b1 } else { a1 }
+    let r2 = if from_b { b2 } else { a2 }
+    let c1 = if from_b { a1 } else { b1 }
+    let c2 = if from_b { a2 } else { b2 }
+    let rr = if from_b { b.radius } else { a.radius }
+    let cr = if from_b { a.radius } else { b.radius }
+    let tangent = left(normal)
+    let end = r2.sub(r1).dot(tangent)
+    // The cut edge runs the other way.
+    let high = c1.sub(r1).dot(tangent)
+    let low = c2.sub(r1).dot(tangent)
+    if high < 0.0 || low > end { return Manifold {} }
+    let span = high - low
+    let at_low = if low < 0.0 && span > 0.0000001 { c2.lerp(c1, (0.0 - low) / span) } else { c2 }
+    let at_high = if high > end && span > 0.0000001 { c2.lerp(c1, (end - low) / span) } else { c1 }
+    let gap_low = at_low.sub(r1).dot(normal)
+    let gap_high = at_high.sub(r1).dot(normal)
+    let on_low = along(at_low, normal, 0.5 * (rr - cr - gap_low))
+    let on_high = along(at_high, normal, 0.5 * (rr - cr - gap_high))
+    let radii = rr + cr
+    let m = Manifold { normal: if from_b { normal.neg() } else { normal } }
+    let first = Touching { arm_a: on_low, gap: gap_low - radii, id: if from_b { corner_id(ja, ib) } else { corner_id(ia, jb) } }
+    let second = Touching { arm_a: on_high, gap: gap_high - radii, id: if from_b { corner_id(ia, jb) } else { corner_id(ja, ib) } }
+    if first.gap <= skin {
+        m.points[0] = first
+        m.count = 1
+    }
+    if second.gap <= skin {
+        m.points[m.count.to_u64()] = second
+        m.count += 1
+    }
+    m
+}
+
+/// Anything against a circle.
+priv fn touch_round(a: Shape, b: Shape, at: Pose, skin: f32) -> Manifold {
+    let p = at.to_world(b.corners[0])
+    let radii = a.radius + b.radius
+    if a.count == 1 {
+        let d = p.sub(a.corners[0])
+        let apart = norm(d)
+        if apart > radii + skin { return Manifold {} }
+        let normal = unit_or(d, math.Vec2.Y)
+        return one_point(normal, along(a.corners[0], normal, a.radius), along(p, normal, -b.radius), apart - radii, 1)
+    }
+    if a.count == 2 {
+        let c0 = a.corners[0]
+        let c1 = a.corners[1]
+        let e = c1.sub(c0)
+        let t = p.sub(c0).dot(e) / e.dot(e)
+        if a.chained {
+            // The back is not solid, and past an end the next edge has its say first.
+            if a.normals[0].dot(p.sub(c0)) < 0.0 { return Manifold {} }
+            if t < 0.0 && c0.sub(a.corners[2 + 1]).dot(p.sub(c0)) <= 0.0 { return Manifold {} }
+            if t > 1.0 && a.corners[2].sub(c1).dot(p.sub(c1)) > 0.0 { return Manifold {} }
+        }
+        let on = along(c0, e, fclamp(t, 0.0, 1.0))
+        let d = p.sub(on)
+        let apart = norm(d)
+        if apart > radii + skin { return Manifold {} }
+        let normal = unit_or(d, a.normals[0])
+        return one_point(normal, along(on, normal, a.radius), along(p, normal, -b.radius), apart - radii, 1)
+    }
+    let n = a.count.to_u64()
+    let best: u64 = 0
+    let most: f32 = -1000000000.0
+    for i in 0..n {
+        let s = a.normals[i].dot(p.sub(a.corners[i]))
+        if s > most {
+            most = s
+            best = i
+        }
+    }
+    if most > radii + skin { return Manifold {} }
+    let v1 = a.corners[best]
+    let v2 = a.corners[if best + 1 < n { best + 1 } else { 0 }]
+    let u1 = p.sub(v1).dot(v2.sub(v1))
+    let u2 = p.sub(v2).dot(v1.sub(v2))
+    if most > 0.0000001 && (u1 < 0.0 || u2 < 0.0) {
+        let corner = if u1 < 0.0 { v1 } else { v2 }
+        let d = p.sub(corner)
+        let apart = norm(d)
+        if apart > radii + skin { return Manifold {} }
+        let normal = unit_or(d, a.normals[best])
+        return one_point(normal, along(corner, normal, a.radius), along(p, normal, -b.radius), apart - radii, 1)
+    }
+    let normal = a.normals[best]
+    let foot = along(p, normal, -most)
+    one_point(normal, along(foot, normal, a.radius), along(p, normal, -b.radius), most - radii, 1)
+}
+
+/// Two capsules. Side by side they touch at two points, else at one.
+priv fn touch_capsules(a: Shape, b: Shape, at: Pose, skin: f32, slop: f32) -> Manifold {
+    let p = a.corners[0]
+    let d = a.corners[1].sub(p)
+    let q = at.to_world(b.corners[0])
+    let e = at.to_world(b.corners[1]).sub(q)
+    let (s, t) = nearest_on_lines(p, d, q, e)
+    let ca = along(p, d, s)
+    let cb = along(q, e, t)
+    let radii = a.radius + b.radius
+    let apart = norm(cb.sub(ca))
+    if apart > radii + skin { return Manifold {} }
+    let crossed = apart < 0.1 * slop
+    let normal = if crossed { a.normals[0] } else { cb.sub(ca).scale(1.0 / apart) }
+    let lined_up = fabs(cross(d, e)) < 0.05 * norm(d) * norm(e)
+    if crossed || (lined_up && fabs(normal.dot(a.normals[0])) > 0.99) {
+        let ia = if normal.dot(a.normals[0]) >= 0.0 { 0u64 } else { 1u64 }
+        let m = clip(a, b, at, ia, facing_edge(b, at.rot.turn_back(a.normals[ia])), false, skin)
+        if m.count > 0 { return m }
+    }
+    one_point(normal, along(ca, normal, a.radius), along(cb, normal, -b.radius), apart - radii, 1)
+}
+
+/// What a chain's edge does with a contact direction.
+@derive(Copy, Eq)
+priv enum Say {
+    /// The direction is its own to give.
+    Keep
+    /// The direction would catch on an inner corner, so the edge's own normal is used.
+    Snap
+    /// The next edge owns that direction.
+    Skip
+}
+
+/// Whether an edge of a chain may push along `n`. This is what lets a box slide over the joints of a
+/// flat floor without catching on them.
+priv fn say(edge: Shape, n: math.Vec2) -> Say {
+    let c0 = edge.corners[0]
+    let c1 = edge.corners[1]
+    let dir = unit_or(c1.sub(c0), math.Vec2.X)
+    let lean = dir.dot(n)
+    if fabs(lean) < 0.0001 { return .Keep }
+    let next = if lean > 0.0 { unit_or(edge.corners[2].sub(c1), dir) } else { unit_or(c0.sub(edge.corners[3]), dir) }
+    let bend = if lean > 0.0 { cross(dir, next) } else { cross(next, dir) }
+    if bend < 0.01 { return .Snap }
+    let limit = right(next)
+    let past = if lean > 0.0 { cross(limit, n) } else { cross(n, limit) }
+    if past > 0.01 { .Skip } else { .Keep }
+}
+
+/// An edge of a chain against a capsule or a polygon.
+priv fn touch_edge(a: Shape, b: Shape, at: Pose, skin: f32, slop: f32) -> Manifold {
+    let front = a.normals[0]
+    let c0 = a.corners[0]
+    if front.dot(at.to_world(b.center).sub(c0)) < 0.0 { return Manifold {} }
+    let inward = at.rot.turn_back(front)
+    let sa: f32 = 1000000000.0
+    for j in 0..b.count.to_u64() { sa = fmin(sa, b.corners[j].dot(inward)) }
+    sa -= front.dot(c0.sub(at.pos))
+    if sa > skin + b.radius { return Manifold {} }
+    let back = Pose { pos: at.rot.turn_back(at.pos.neg()), rot: Rot { c: at.rot.c, s: -at.rot.s } }
+    let (eb, sb) = parting_edge(b, a, back)
+    if sb > skin + b.radius { return Manifold {} }
+    let from_b = sb > sa + 0.1 * slop
+    let gap = if from_b { sb } else { sa }
+    let flat = facing_edge(b, inward)
+    let ib = if from_b { eb } else { flat }
+    if gap > 0.1 * slop {
+        let near = corner_gap(a, b, at, 0, ib)
+        if near.is_corner {
+            if near.gap > skin + b.radius { return Manifold {} }
+            match say(a, near.normal) {
+                .Skip => { return Manifold {} }
+                .Keep => { return one_point(near.normal, near.a, along(near.b, near.normal, -b.radius), near.gap - b.radius, near.id) }
+                .Snap => {}
+            }
+            return clip(a, b, at, 0, flat, false, skin)
+        }
+    }
+    if from_b {
+        match say(a, at.rot.turn(b.normals[eb]).neg()) {
+            .Skip => { return Manifold {} }
+            .Keep => { return clip(a, b, at, 0, ib, true, skin) }
+            .Snap => {}
+        }
+    }
+    clip(a, b, at, 0, flat, false, skin)
+}

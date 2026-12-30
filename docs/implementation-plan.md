@@ -29,7 +29,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 10 | In-game UI | Labels | Layout, widgets, focus with a gamepad |
 | 11 | Assets | `engine/assets`. glTF 2.0, PNG, JPEG, WebP, WAV, FLAC and sprite sheets, typed handles, a loading budget, reload, a baked format | The engine passing file requests to the host, compressed textures, OGG |
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones, adaptive music, WAV and FLAC | A device to play it on, OGG, songs that stream |
-| 13 | Physics | Circle and box overlap, a grid that finds touching pairs | Rigid bodies, a solver, queries, 3D |
+| 13 | Physics | Circle and box overlap in the core. `engine/phys2` with rigid bodies, joints, queries, sensors and a character mover in 2D | 3D, soft bodies, cloth |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
 | 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script | Picture comparison, CI |
 | 16 | Tools | The design tool, which lists a game's components, entity types and systems | A command-line front door, asset tools |

@@ -1,0 +1,715 @@
+/// One step: find pairs, touch, solve, move, and put what rests to sleep.
+///
+/// The solver is the soft step solver of Erin Catto's "Solver2D" study and of Box2D v3 (MIT licence),
+/// written again in Blood. A step is cut into substeps. Each one adds gravity, gives the contacts the
+/// push they needed before, pushes softly against overlap, moves the bodies, and then relaxes, which
+/// takes back the speed that pushing against overlap added. Bounce is added once at the end.
+namespace phys2
+
+/// How a soft constraint pulls back: the share of the error it closes per second, and how much of the
+/// push and of the old push it uses.
+@derive(Copy)
+priv struct Soft {
+    priv rate: f32 = 0.0
+    priv mass: f32 = 1.0
+    priv push: f32 = 0.0
+}
+
+priv fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
+    if hertz <= 0.0 { return Soft {} }
+    let omega = 2.0 * PI * hertz
+    let a1 = 2.0 * damping + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Soft { rate: omega / a1, mass: a2 * a3, push: a3 }
+}
+
+/// A body while it is being solved. The first one stands for everything that does not move.
+@derive(Copy)
+priv struct Live {
+    priv v: math.Vec2 = math.Vec2.ZERO
+    priv w: f32 = 0.0
+    priv inv_mass: f32 = 0.0
+    /// How far it moved in this step.
+    priv dp: math.Vec2 = math.Vec2.ZERO
+    /// How far it turned in this step.
+    priv dq: Rot = Rot.IDENTITY
+    priv inv_inertia: f32 = 0.0
+}
+
+/// What a substep adds to a body's velocity, and the share of it that drag leaves.
+@derive(Copy)
+priv struct Drive {
+    priv dv: math.Vec2 = math.Vec2.ZERO
+    priv dw: f32 = 0.0
+    priv keep: f32 = 1.0
+    priv spin_keep: f32 = 1.0
+}
+
+/// One contact point while it is being solved.
+@derive(Copy)
+priv struct Point {
+    priv ra: math.Vec2 = math.Vec2.ZERO
+    priv rb: math.Vec2 = math.Vec2.ZERO
+    /// The gap, less what the arms add to it.
+    priv gap: f32 = 0.0
+    priv push: f32 = 0.0
+    priv drag: f32 = 0.0
+    /// The hardest push of any substep. The push itself starts over in each.
+    priv peak: f32 = 0.0
+    priv mass: f32 = 0.0
+    priv drag_mass: f32 = 0.0
+}
+
+/// What only the bounce at the end of a step needs of a contact.
+@derive(Copy)
+priv struct Bounce {
+    priv row: u32 = 0
+    priv share: f32 = 0.0
+    /// How fast the surfaces parted when the step began. Negative when they closed in.
+    priv one: f32 = 0.0
+    priv two: f32 = 0.0
+}
+
+/// One contact while it is being solved.
+@derive(Copy)
+priv struct Row {
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv contact: u32 = 0
+    priv count: u32 = 0
+    priv normal: math.Vec2 = math.Vec2.ZERO
+    priv friction: f32 = 0.0
+    priv soft: Soft = Soft {}
+    priv one: Point = Point {}
+    priv two: Point = Point {}
+}
+
+/// Moves everything on by `dt` seconds. Call it with the same `dt` every time, such as
+/// `sack.Time.dt` in a fixed step.
+pub fn Space.step(mut s: Space, dt: f32) {
+    s.steps += 1
+    s.touches = std.mem.take(mut s.late)
+    s.slept.clear()
+    if dt <= 0.0 { return }
+    find_pairs(mut s)
+    touch_all(mut s, dt)
+    if s.awake.is_empty() { return }
+    solve(mut s, dt)
+    finish(mut s, dt)
+    if s.config.sleeping { rest(mut s, dt) }
+}
+
+/// Makes a contact for every new pair of boxes that overlap.
+priv fn find_pairs(mut s: Space) {
+    if s.moved.is_empty() { return }
+    tree_refresh(mut s.moving)
+    tree_refresh(mut s.still)
+    let moved = std.mem.take(mut s.moved)
+    let walk = std.mem.take(mut s.work.walk)
+    let found = std.mem.take(mut s.work.found)
+    for at in moved {
+        let c = s.colliders[at.to_u64()]
+        if !c.live { continue }
+        found.clear()
+        tree_query(s.moving, c.fat, mut walk, mut found)
+        tree_query(s.still, c.fat, mut walk, mut found)
+        for other in found {
+            if other == at { continue }
+            let o = s.colliders[other.to_u64()]
+            // When both moved, the one with the lower number makes the pair.
+            if o.listed && o.moves == c.moves && other < at { continue }
+            if o.listed && !c.moves && o.moves { continue }
+            if pairs_has(s.pairs, pair_key(at, other)) || !may_meet(s, c, o) { continue }
+            make_contact(mut s, at, other)
+        }
+    }
+    for at in moved { s.colliders[at.to_u64()].listed = false }
+    moved.clear()
+    s.moved = move moved
+    s.work.walk = move walk
+    s.work.found = move found
+}
+
+/// Works out where every awake pair touches.
+priv fn touch_all(mut s: Space, dt: f32) {
+    let slop = slop_of(s.config)
+    let skin = skin_of(s.config)
+    let moving_at = s.config.sleep_below * s.config.unit
+    let i: u64 = 0
+    while i < s.awake_contacts.len() {
+        let at = s.awake_contacts[i]
+        let k = at.to_u64()
+        let ba = s.contacts[k].ba
+        let bb = s.contacts[k].bb
+        let had = s.contacts[k].touching
+        let sensor = s.contacts[k].sensor
+        let xa = s.bodies[ba.to_u64()].center
+        let xb = s.bodies[bb.to_u64()].center
+        let d = xb.sub(xa)
+        let radii = s.bodies[ba.to_u64()].reach + s.bodies[bb.to_u64()].reach
+        let is_near = d.dot(d) <= (radii + skin) * (radii + skin)
+        if had && is_near && s.bodies[ba.to_u64()].ball && s.bodies[bb.to_u64()].ball {
+            // Two circles that go on touching: the point keeps its id, so it is moved in place.
+            let apart = norm(d)
+            let n = unit_or(d, math.Vec2.Y)
+            let gap = apart - radii
+            let arm = s.bodies[ba.to_u64()].reach + 0.5 * gap
+            s.meets[k].normal = n
+            s.meets[k].points[0].arm_a = n.scale(arm)
+            s.meets[k].points[0].arm_b = n.scale(arm - apart)
+            s.meets[k].points[0].gap = gap
+            keep_awake(mut s, ba, bb, moving_at)
+            keep_awake(mut s, bb, ba, moving_at)
+            i += 1
+            continue
+        }
+        let ca = s.contacts[k].ca.to_u64()
+        let cb = s.contacts[k].cb.to_u64()
+        if !s.colliders[ca].fat.overlaps(s.colliders[cb].fat) {
+            // The last one takes its place in the list, so `i` stays.
+            drop_contact(mut s, at, false)
+            continue
+        }
+        i += 1
+        // Two bodies whose outer circles are apart cannot touch.
+        if !had && !is_near { continue }
+        let pa = s.bodies[ba.to_u64()].pose
+        let seen = seen_from(pa, s.bodies[bb.to_u64()].pose)
+        let m = touch(s.shapes[ca], s.shapes[cb], seen, if sensor { 0.0 } else { skin }, slop)
+        if m.count == 0 && !had { continue }
+        let was = s.meets[k]
+        m.normal = pa.rot.turn(m.normal)
+        for p in 0..m.count.to_u64() {
+            let world = pa.to_world(m.points[p].arm_a)
+            m.points[p].arm_a = world.sub(xa)
+            m.points[p].arm_b = world.sub(xb)
+            for q in 0..was.count.to_u64() {
+                if was.points[q].id == m.points[p].id {
+                    m.points[p].push = was.points[q].push
+                    m.points[p].drag = was.points[q].drag
+                }
+            }
+        }
+        let has = m.count > 0
+        s.meets[k] = m
+        s.contacts[k].touching = has
+        if has && !had && !sensor && (s.colliders[ca].one_way || s.colliders[cb].one_way) {
+            s.contacts[k].passing = !lands(s, k, dt)
+        }
+        if !has { s.contacts[k].passing = false }
+        if has != had { report(mut s, k, has) }
+        if has && !sensor && !s.contacts[k].passing {
+            keep_awake(mut s, ba, bb, moving_at)
+            keep_awake(mut s, bb, ba, moving_at)
+        }
+    }
+}
+
+/// Wakes `a` when `b` is awake and is dynamic, or moves by itself.
+@inline
+priv fn keep_awake(mut s: Space, a: u32, b: u32, moving_at: f32) {
+    let ka = s.bodies[a.to_u64()].kind
+    if !(ka is .Dynamic) { return }
+    let kb = s.bodies[b.to_u64()].kind
+    if kb is .Fixed || s.bodies[b.to_u64()].awake_at == NONE { return }
+    if kb is .Kinematic {
+        if norm(s.bodies[b.to_u64()].v) + fabs(s.bodies[b.to_u64()].w) * s.bodies[b.to_u64()].reach <= moving_at { return }
+        s.bodies[a.to_u64()].rest = 0.0
+    }
+    if s.bodies[a.to_u64()].awake_at == NONE { wake(mut s, a) }
+}
+
+/// Whether a new touch with a one-way platform counts: the other body comes from above.
+priv fn lands(s: Space, k: u64, dt: f32) -> bool {
+    let c = s.contacts[k]
+    let m = s.meets[k]
+    let a_is = s.colliders[c.ca.to_u64()].one_way
+    let platform = s.bodies[(if a_is { c.ba } else { c.bb }).to_u64()]
+    let other = s.bodies[(if a_is { c.bb } else { c.ba }).to_u64()]
+    let up = platform.pose.rot.turn(math.Vec2.Y)
+    let out = if a_is { m.normal } else { m.normal.neg() }
+    if out.dot(up) < 0.7 { return false }
+    let rising = other.v.sub(platform.v).dot(up)
+    if rising > 0.5 * s.config.unit { return false }
+    let deepest: f32 = 0.0
+    for p in 0..m.count.to_u64() { deepest = fmin(deepest, m.points[p].gap) }
+    // It may have fallen a little way in during the step that brought it here.
+    deepest > -(2.0 * slop_of(s.config) + fmax(-rising, 0.0) * dt)
+}
+
+priv fn report(mut s: Space, k: u64, began: bool) {
+    let c = s.contacts[k]
+    let t = Touch {
+        phase: if began { .Began } else { .Ended }, a: id_of(s, c.ba), b: id_of(s, c.bb)
+        collider_a: collider_id(s, c.ca), collider_b: collider_id(s, c.cb), sensor: c.sensor
+    }
+    if began && !c.sensor {
+        let a = s.bodies[c.ba.to_u64()]
+        let b = s.bodies[c.bb.to_u64()]
+        let m = s.meets[k]
+        let p = m.points[0]
+        t.point = a.center.add(p.arm_a)
+        t.normal = m.normal
+        t.speed = fmax(0.0, a.v.add(spun(a.w, p.arm_a)).sub(b.v).sub(spun(b.w, p.arm_b)).dot(m.normal))
+    }
+    s.touches.push(t)
+}
+
+/// The place of a body in the solver's list. 0 for one that does not move.
+@inline
+priv fn live_at(awake_at: u32) -> u64 { if awake_at == NONE { 0 } else { awake_at.to_u64() + 1 } }
+
+priv fn solve(mut s: Space, dt: f32) {
+    let substeps = std.num.max(s.config.substeps, 1)
+    let h = dt / substeps.to_f32()
+    let inv_h = 1.0 / h
+    let live = std.mem.take(mut s.work.live)
+    let drive = std.mem.take(mut s.work.drive)
+    let rows = std.mem.take(mut s.work.rows)
+    let bounces = std.mem.take(mut s.work.bounces)
+    bounces.clear()
+    live.clear()
+    drive.clear()
+    rows.clear()
+    live.push(Live {})
+    drive.push(Drive {})
+    for at in s.awake {
+        let b = s.bodies[at.to_u64()]
+        live.push(Live { v: b.v, w: b.w, inv_mass: b.inv_mass, inv_inertia: b.inv_inertia })
+        let pulled = if b.kind is .Dynamic { s.gravity.scale(h * b.gravity) } else { math.Vec2.ZERO }
+        drive.push(Drive {
+            dv: along(pulled, b.force, h * b.inv_mass), dw: h * b.inv_inertia * b.torque
+            keep: 1.0 / (1.0 + h * b.drag), spin_keep: 1.0 / (1.0 + h * b.spin_drag)
+        })
+    }
+    ready_contacts(s, live, mut rows, mut bounces, h)
+    let packs = std.mem.replace(mut s.work.packs, Packs {})
+    pack(mut packs, rows, live)
+    let joint_soft = soften(fmin(s.config.joint_hertz, 0.5 * inv_h), s.config.joint_damping, h)
+    for k in 0..s.awake_joints.len() {
+        let at = s.awake_joints[k].to_u64()
+        let a = s.bodies[s.joints[at].a.to_u64()]
+        let b = s.bodies[s.joints[at].b.to_u64()]
+        ready_joint(mut s.joints[at], a, b, live_at(a.awake_at), live_at(b.awake_at), h, joint_soft)
+    }
+    let push_out = s.config.push_out * s.config.unit
+    // An eighth of a turn in a substep. Past that the arm of a joint points nowhere useful, and pulling
+    // on it feeds the spin.
+    let top = Top { speed: 400.0 * s.config.unit, spin: 0.25 * PI * inv_h }
+    for _ in 0..substeps {
+        for i in 1..live.len() {
+            let d = drive[i]
+            live[i].v = math.Vec2 { x: (live[i].v.x + d.dv.x) * d.keep, y: (live[i].v.y + d.dv.y) * d.keep }
+            live[i].w = (live[i].w + d.dw) * d.spin_keep
+        }
+        for k in s.awake_joints { with_bodies(mut s.joints[k.to_u64()], mut live, top) { mut j, mut a, mut b => warm_joint(j, mut a, mut b) } }
+        for k in packs.left { warm_row(rows[k.to_u64()], mut live) }
+        for color in packs.colors {
+            for w in color.singles { warm_wide(w, .None, mut live) }
+            for w in color.pairs { warm_wide(w.base, .Some(w.two), mut live) }
+        }
+        solve_joints(mut s, mut live, h, inv_h, top, true)
+        solve_packs(mut packs, mut rows, mut live, inv_h, push_out, true)
+        for i in 1..live.len() {
+            hold_back(mut live[i], top)
+            live[i].dp = along(live[i].dp, live[i].v, h)
+            live[i].dq = advance(live[i].dq, h * live[i].w)
+        }
+        solve_joints(mut s, mut live, h, inv_h, top, false)
+        solve_packs(mut packs, mut rows, mut live, inv_h, push_out, false)
+    }
+    // Several passes, so that three bodies that meet at once share the bounce.
+    unpack(packs, mut rows)
+    s.work.packs = move packs
+    let above = s.config.bounce_above * s.config.unit
+    for _ in 0..4 { bounce_all(bounces, mut rows, mut live, above) }
+    for r in rows {
+        let k = r.contact.to_u64()
+        s.meets[k].points[0].push = r.one.push
+        s.meets[k].points[0].drag = r.one.drag
+        if r.count > 1 {
+            s.meets[k].points[1].push = r.two.push
+            s.meets[k].points[1].drag = r.two.drag
+        }
+    }
+    s.work.live = move live
+    s.work.drive = move drive
+    s.work.rows = move rows
+    s.work.bounces = move bounces
+}
+
+/// Goes over all joints a few times, each time from the other end, so that a pull travels both ways
+/// along a chain.
+priv fn solve_joints(mut s: Space, mut live: Vec<Live>, h: f32, inv_h: f32, top: Top, pull: bool) {
+    let n = s.awake_joints.len()
+    for pass in 0..s.config.joint_passes {
+        for i in 0..n {
+            let k = s.awake_joints[if (pass % 2 == 0) == pull { n - 1 - i } else { i }].to_u64()
+            with_bodies(mut s.joints[k], mut live, top) { mut j, mut a, mut b => solve_joint(mut j, mut a, mut b, h, inv_h, pull) }
+        }
+    }
+}
+
+/// The most speed and spin a body may have.
+@derive(Copy)
+priv struct Top {
+    priv speed: f32
+    priv spin: f32
+}
+
+@inline
+priv fn hold_back(mut l: Live, top: Top) {
+    let square = l.v.dot(l.v)
+    if square > top.speed * top.speed { l.v = l.v.scale(top.speed / std.f32.sqrt(square)) }
+    if fabs(l.w) > top.spin { l.w = fclamp(l.w, -top.spin, top.spin) }
+}
+
+/// Hands a joint its two bodies and puts them back, no faster than anything may go. Without that, joints
+/// with arms hundreds of times as long as their bodies grow without end from rounding alone.
+@inline
+priv fn with_bodies(mut j: JointRow, mut live: Vec<Live>, top: Top, f: (mut JointRow, mut Live, mut Live) -> ()) {
+    let la = j.la
+    let lb = j.lb
+    let a = live[la]
+    let b = live[lb]
+    f(mut j, mut a, mut b)
+    hold_back(mut a, top)
+    hold_back(mut b, top)
+    if la != 0 { live[la] = a }
+    if lb != 0 { live[lb] = b }
+}
+
+priv fn ready_contacts(s: Space, live: Vec<Live>, mut rows: Vec<Row>, mut bounces: Vec<Bounce>, h: f32) {
+    let above = s.config.bounce_above * s.config.unit
+    let between = soften(fmin(s.config.contact_hertz, 0.25 / h), s.config.contact_damping, h)
+    let ground = soften(fmin(s.config.ground_hertz, 0.5 / h), s.config.contact_damping, h)
+    for at in s.awake_contacts {
+        let c = s.contacts[at.to_u64()]
+        if !c.touching || c.sensor || c.passing { continue }
+        let m = s.meets[at.to_u64()]
+        let la = live_at(s.bodies[c.ba.to_u64()].awake_at)
+        let lb = live_at(s.bodies[c.bb.to_u64()].awake_at)
+        let a = live[la]
+        let b = live[lb]
+        if a.inv_mass + b.inv_mass == 0.0 { continue }
+        let row = Row {
+            a: la.to_u32(), b: lb.to_u32(), contact: at, count: m.count, normal: m.normal, friction: c.friction
+            soft: if a.inv_mass == 0.0 || b.inv_mass == 0.0 { ground } else { between }
+            one: ready_point(m.points[0], m.normal, a, b)
+        }
+        if m.count > 1 { row.two = ready_point(m.points[1], m.normal, a, b) }
+        if c.bounce > 0.0 {
+            let one = parting(row.one, m.normal, a, b)
+            let two = if m.count > 1 { parting(row.two, m.normal, a, b) } else { 0.0 }
+            if fmin(one, two) < -above { bounces.push(Bounce { row: rows.len().to_u32(), share: c.bounce, one, two }) }
+        }
+        rows.push(row)
+    }
+}
+
+@inline
+priv fn ready_point(p: Touching, n: math.Vec2, a: Live, b: Live) -> Point {
+    let t = right(n)
+    let rna = cross(p.arm_a, n)
+    let rnb = cross(p.arm_b, n)
+    let rta = cross(p.arm_a, t)
+    let rtb = cross(p.arm_b, t)
+    let both = a.inv_mass + b.inv_mass
+    Point {
+        ra: p.arm_a, rb: p.arm_b, gap: p.gap - p.arm_b.sub(p.arm_a).dot(n), push: p.push, drag: p.drag
+        mass: 1.0 / (both + a.inv_inertia * rna * rna + b.inv_inertia * rnb * rnb)
+        drag_mass: 1.0 / (both + a.inv_inertia * rta * rta + b.inv_inertia * rtb * rtb)
+    }
+}
+
+@inline
+priv fn warm_row(r: Row, mut live: Vec<Live>) {
+    let a = live[r.a.to_u64()]
+    let b = live[r.b.to_u64()]
+    let t = right(r.normal)
+    warm_point(r.one, r.normal, t, mut a, mut b)
+    if r.count > 1 { warm_point(r.two, r.normal, t, mut a, mut b) }
+    live[r.a.to_u64()] = a
+    live[r.b.to_u64()] = b
+}
+
+@inline(always)
+priv fn warm_point(p: Point, n: math.Vec2, t: math.Vec2, mut a: Live, mut b: Live) {
+    apply(mut a, mut b, p.ra, p.rb, math.Vec2 { x: p.push * n.x + p.drag * t.x, y: p.push * n.y + p.drag * t.y })
+}
+
+/// One pass over one contact. `solve_wide` does the same for eight at a time.
+priv fn solve_row(mut r: Row, mut live: Vec<Live>, inv_h: f32, push_out: f32, pull: bool) {
+    let ia = r.a.to_u64()
+    let ib = r.b.to_u64()
+    let a = live[ia]
+    let b = live[ib]
+    let n = r.normal
+    let t = right(n)
+    let soft = r.soft
+    let friction = r.friction
+    // Friction first and the push last, because not sinking in matters more than not sliding.
+    drag_point(mut r.one, t, friction, mut a, mut b)
+    if r.count > 1 {
+        drag_point(mut r.two, t, friction, mut a, mut b)
+        let p = r.one
+        let q = r.two
+        push_both(mut p, mut q, n, soft, mut a, mut b, inv_h, push_out, pull)
+        r.one = p
+        r.two = q
+    } else { push_point(mut r.one, n, soft, mut a, mut b, inv_h, push_out, pull) }
+    live[ia] = a
+    live[ib] = b
+}
+
+@inline(always)
+priv fn push_point(mut p: Point, n: math.Vec2, soft: Soft, mut a: Live, mut b: Live, inv_h: f32, push_out: f32, pull: bool) {
+    let d = b.dp.add(b.dq.turn(p.rb)).sub(a.dp).sub(a.dq.turn(p.ra))
+    let gap = d.dot(n) + p.gap
+    let bias: f32 = 0.0
+    let m: f32 = 1.0
+    let keep: f32 = 0.0
+    if gap > 0.0 { bias = gap * inv_h } else if pull {
+        bias = fmax(soft.rate * gap, -push_out)
+        m = soft.mass
+        keep = soft.push
+    }
+    let dv = b.v.add(spun(b.w, p.rb)).sub(a.v).sub(spun(a.w, p.ra))
+    let next = fmax(p.push - p.mass * m * (dv.dot(n) + bias) - keep * p.push, 0.0)
+    let l = next - p.push
+    p.push = next
+    p.peak = fmax(p.peak, next)
+    apply(mut a, mut b, p.ra, p.rb, n.scale(l))
+}
+
+/// What a point asks of its pair: the speed to add, the share of the push to use and the share of the old
+/// push to give back.
+@inline(always)
+priv fn wish(p: Point, n: math.Vec2, soft: Soft, a: Live, b: Live, inv_h: f32, push_out: f32, pull: bool) -> (f32, f32, f32) {
+    let gap = b.dp.add(b.dq.turn(p.rb)).sub(a.dp).sub(a.dq.turn(p.ra)).dot(n) + p.gap
+    if gap > 0.0 { (gap * inv_h, 1.0, 0.0) } else if pull { (fmax(soft.rate * gap, -push_out), soft.mass, soft.push) } else { (0.0, 1.0, 0.0) }
+}
+
+/// The push at both points of a contact at once. One after the other, the first point turns the bodies
+/// and the second turns them back, and a tall pile feels that as a shake.
+@inline
+priv fn push_both(mut p: Point, mut q: Point, n: math.Vec2, soft: Soft, mut a: Live, mut b: Live, inv_h: f32, push_out: f32, pull: bool) {
+    let (b1, m1, k1) = wish(p, n, soft, a, b, inv_h, push_out, pull)
+    let (b2, m2, k2) = wish(q, n, soft, a, b, inv_h, push_out, pull)
+    let both = a.inv_mass + b.inv_mass
+    let rpa = cross(p.ra, n)
+    let rpb = cross(p.rb, n)
+    let rqa = cross(q.ra, n)
+    let rqb = cross(q.rb, n)
+    // A soft push `x` solves `(k / m) x + (keep k / m) old = -(speed + bias)` with `x` new less old.
+    let k11 = 1.0 / p.mass
+    let k22 = 1.0 / q.mass
+    let k12 = both + a.inv_inertia * rpa * rqa + b.inv_inertia * rpb * rqb
+    let g1 = k11 * k1 / m1
+    let g2 = k22 * k2 / m2
+    let s1 = b.v.add(spun(b.w, p.rb)).sub(a.v).sub(spun(a.w, p.ra)).dot(n) + b1
+    let s2 = b.v.add(spun(b.w, q.rb)).sub(a.v).sub(spun(a.w, q.ra)).dot(n) + b2
+    // In terms of the whole push: `K x = c`, with the give on the diagonal.
+    let c1 = k11 * p.push + k12 * q.push - s1
+    let c2 = k12 * p.push + k22 * q.push - s2
+    let d1 = k11 + g1
+    let d2 = k22 + g2
+    let det = d1 * d2 - k12 * k12
+    let x1: f32 = -1.0
+    let x2: f32 = -1.0
+    if det > 0.001 * d1 * d2 {
+        x1 = (d2 * c1 - k12 * c2) / det
+        x2 = (d1 * c2 - k12 * c1) / det
+    }
+    if x1 < 0.0 || x2 < 0.0 {
+        // One of the two lets go. The other then holds alone, if that leaves the first one parting.
+        x1 = fmax(c1 / d1, 0.0)
+        x2 = 0.0
+        if k12 * x1 < c2 {
+            x2 = fmax(c2 / d2, 0.0)
+            x1 = 0.0
+            if k12 * x2 < c1 { x1 = fmax((c1 - k12 * x2) / d1, 0.0) }
+        }
+    }
+    let l1 = x1 - p.push
+    let l2 = x2 - q.push
+    p.push = x1
+    q.push = x2
+    p.peak = fmax(p.peak, x1)
+    q.peak = fmax(q.peak, x2)
+    apply(mut a, mut b, p.ra, p.rb, n.scale(l1))
+    apply(mut a, mut b, q.ra, q.rb, n.scale(l2))
+}
+
+@inline(always)
+priv fn drag_point(mut p: Point, t: math.Vec2, friction: f32, mut a: Live, mut b: Live) {
+    let dv = b.v.add(spun(b.w, p.rb)).sub(a.v).sub(spun(a.w, p.ra))
+    let most = friction * p.push
+    let next = fclamp(p.drag - p.drag_mass * dv.dot(t), -most, most)
+    let l = next - p.drag
+    p.drag = next
+    apply(mut a, mut b, p.ra, p.rb, t.scale(l))
+}
+
+@inline
+priv fn parting(p: Point, n: math.Vec2, a: Live, b: Live) -> f32 { b.v.add(spun(b.w, p.rb)).sub(a.v).sub(spun(a.w, p.ra)).dot(n) }
+
+/// Sends bodies back that hit something hard enough.
+priv fn bounce_all(bounces: [Bounce], mut rows: Vec<Row>, mut live: Vec<Live>, above: f32) {
+    for k in bounces {
+        let i = k.row.to_u64()
+        let ia = rows[i].a.to_u64()
+        let ib = rows[i].b.to_u64()
+        let a = live[ia]
+        let b = live[ib]
+        let n = rows[i].normal
+        if k.one < -above { bounce_point(mut rows[i].one, n, k.share * k.one, mut a, mut b) }
+        if k.two < -above { bounce_point(mut rows[i].two, n, k.share * k.two, mut a, mut b) }
+        live[ia] = a
+        live[ib] = b
+    }
+}
+
+/// Gives a point the speed `-back`, away from what it hit. A point that never pushed did not hit.
+@inline
+priv fn bounce_point(mut p: Point, n: math.Vec2, back: f32, mut a: Live, mut b: Live) {
+    if p.peak == 0.0 { return }
+    let next = fmax(p.push - p.mass * (parting(p, n, a, b) + back), 0.0)
+    let l = next - p.push
+    p.push = next
+    apply(mut a, mut b, p.ra, p.rb, n.scale(l))
+}
+
+/// Writes the solved motion back to the bodies, and stops the fast ones at what they would pass.
+priv fn finish(mut s: Space, dt: f32) {
+    let live = std.mem.take(mut s.work.live)
+    s.work.fast.clear()
+    for k in 0..s.awake.len() {
+        let slot = s.awake[k]
+        let i = slot.to_u64()
+        let l = live[k + 1]
+        let b = s.bodies[i]
+        let turned = b.pose.rot.and_then(l.dq)
+        // Rounding must not let the length drift over many steps.
+        let m = 1.0 / std.f32.sqrt(turned.c * turned.c + turned.s * turned.s)
+        let rot = Rot { c: turned.c * m, s: turned.s * m }
+        let center = b.center.add(l.dp)
+        let speed = fmax(norm(l.v) + fabs(l.w) * b.reach, 0.5 * (norm(l.dp) + fabs(l.dq.s) * b.reach) / dt)
+        let resting = b.may_sleep && speed <= s.config.sleep_below * s.config.unit
+        s.bodies[i].v = l.v
+        s.bodies[i].w = l.w
+        s.bodies[i].force = math.Vec2.ZERO
+        s.bodies[i].torque = 0.0
+        s.bodies[i].center = center
+        s.bodies[i].pose = Pose { pos: center.sub(rot.turn(b.local)), rot }
+        s.bodies[i].rest = if resting { b.rest + dt } else { 0.0 }
+        if b.kind is .Dynamic && s.config.continuous && norm(l.dp) + fabs(l.dq.s) * b.reach > 0.5 * b.thin {
+            s.work.fast.push(k.to_u32())
+            continue
+        }
+        place_all(mut s, slot, l.dp)
+    }
+    s.work.live = move live
+    if !s.work.fast.is_empty() { catch_fast(mut s) }
+}
+
+priv fn place_all(mut s: Space, slot: u32, moved: math.Vec2) {
+    let pose = s.bodies[slot.to_u64()].pose
+    let at = s.bodies[slot.to_u64()].colliders
+    while at != NONE {
+        place(mut s, at, pose, moved, false)
+        at = s.colliders[at.to_u64()].next
+    }
+}
+
+/// Puts bodies that rest together to sleep. A group is what touches or is joined, and it sleeps when
+/// its liveliest body has rested long enough.
+priv fn rest(mut s: Space, dt: f32) {
+    let long = s.config.sleep_after
+    let any = false
+    for slot in s.awake { if s.bodies[slot.to_u64()].rest >= long { any = true } }
+    if !any { return }
+    let n = s.awake.len()
+    let group = std.mem.take(mut s.work.group)
+    let least = std.mem.take(mut s.work.rest)
+    let last = std.mem.take(mut s.work.last)
+    group.clear()
+    least.clear()
+    last.clear()
+    for k in 0..n { group.push(k.to_u32()) }
+    for at in s.awake_contacts {
+        let c = at.to_u64()
+        if !s.contacts[c].touching || s.contacts[c].sensor || s.contacts[c].passing { continue }
+        link(s, mut group, s.contacts[c].ba, s.contacts[c].bb)
+    }
+    for at in s.awake_joints { link(s, mut group, s.joints[at.to_u64()].a, s.joints[at.to_u64()].b) }
+    for k in 0..n {
+        least.push(1000000000.0)
+        last.push(NONE)
+    }
+    for k in 0..n {
+        let g = head(mut group, k.to_u32()).to_u64()
+        least[g] = fmin(least[g], s.bodies[s.awake[k].to_u64()].rest)
+    }
+    // Every group becomes a ring, so that waking one body finds the others.
+    for k in 0..n {
+        let g = head(mut group, k.to_u32()).to_u64()
+        if least[g] < long { continue }
+        let slot = s.awake[k]
+        s.bodies[slot.to_u64()].sleeps_with = if last[g] == NONE { slot } else { s.bodies[last[g].to_u64()].sleeps_with }
+        if last[g] != NONE { s.bodies[last[g].to_u64()].sleeps_with = slot }
+        last[g] = slot
+    }
+    let k: u64 = 0
+    while k < s.awake.len() {
+        let slot = s.awake[k]
+        if s.bodies[slot.to_u64()].sleeps_with == NONE {
+            k += 1
+            continue
+        }
+        s.bodies[slot.to_u64()].v = math.Vec2.ZERO
+        s.bodies[slot.to_u64()].w = 0.0
+        s.slept.push(slot)
+        unlist_awake(mut s, slot)
+    }
+    let c: u64 = 0
+    while c < s.awake_contacts.len() {
+        let at = s.awake_contacts[c]
+        let a = s.bodies[s.contacts[at.to_u64()].ba.to_u64()].awake_at
+        let b = s.bodies[s.contacts[at.to_u64()].bb.to_u64()].awake_at
+        if a == NONE && b == NONE { unlist_contact(mut s, at) } else { c += 1 }
+    }
+    let j: u64 = 0
+    while j < s.awake_joints.len() {
+        let at = s.awake_joints[j]
+        let a = s.bodies[s.joints[at.to_u64()].a.to_u64()].awake_at
+        let b = s.bodies[s.joints[at.to_u64()].b.to_u64()].awake_at
+        if a == NONE && b == NONE { unlist_joint(mut s, at) } else { j += 1 }
+    }
+    s.work.group = move group
+    s.work.rest = move least
+    s.work.last = move last
+}
+
+/// Puts two bodies in one group. Only dynamic bodies tie others together.
+@inline
+priv fn link(s: Space, mut group: Vec<u32>, a: u32, b: u32) {
+    let ra = s.bodies[a.to_u64()].awake_at
+    let rb = s.bodies[b.to_u64()].awake_at
+    if ra == NONE || rb == NONE || !(s.bodies[a.to_u64()].kind is .Dynamic) || !(s.bodies[b.to_u64()].kind is .Dynamic) { return }
+    let ga = head(mut group, ra)
+    let gb = head(mut group, rb)
+    if ga < gb { group[gb.to_u64()] = ga } else { group[ga.to_u64()] = gb }
+}
+
+@inline
+priv fn head(mut group: Vec<u32>, at: u32) -> u32 {
+    let k = at
+    while group[k.to_u64()] != k {
+        let up = group[group[k.to_u64()].to_u64()]
+        group[k.to_u64()] = up
+        k = up
+    }
+    k
+}

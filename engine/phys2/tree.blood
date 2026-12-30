@@ -1,0 +1,320 @@
+/// The broad phase: a tree of boxes that finds which shapes are near each other.
+///
+/// A leaf holds a box a little larger than its shape, so most steps do not touch the tree. A leaf
+/// that outgrew its box grows in place, and `Tree.refresh` then rebuilds only the parts of the tree
+/// above such leaves. The scheme is the one Box2D v3 describes (Erin Catto, MIT licence).
+namespace phys2
+
+const NONE: u32 = 0xffff_ffff
+
+@derive(Copy)
+priv struct Node {
+    priv bounds: Bounds = Bounds {}
+    priv parent: u32 = NONE
+    /// `NONE` for a leaf.
+    priv one: u32 = NONE
+    /// For a leaf, what it stands for.
+    priv two: u32 = NONE
+    /// It grew since the last `refresh`.
+    priv grown: bool = false
+}
+
+/// Boxes, each with a number that says what it stands for.
+pub struct Tree {
+    priv nodes: Vec<Node> = []
+    priv free: Vec<u32> = []
+    priv root: u32 = NONE
+    priv leaves: u64 = 0
+    /// Scratch for `refresh`.
+    priv items: Vec<u32> = []
+    priv walk: Vec<u32> = []
+}
+
+/// How many boxes it holds.
+pub fn Tree.len(t: Tree) -> u64 { t.leaves }
+
+priv fn Tree.take_node(mut t: Tree, n: Node) -> u32 {
+    if t.free.is_empty() {
+        t.nodes.push(n)
+        return (t.nodes.len() - 1).to_u32()
+    }
+    let at = t.free[t.free.len() - 1]
+    t.free.truncate(t.free.len() - 1)
+    t.nodes[at.to_u64()] = n
+    at
+}
+
+/// Adds a box and answers its leaf.
+priv fn tree_add(mut t: Tree, bounds: Bounds, stands_for: u32) -> u32 {
+    let leaf = t.take_node(Node { bounds, two: stands_for })
+    t.leaves += 1
+    if t.root == NONE {
+        t.root = leaf
+        return leaf
+    }
+    // Walk down to the sibling that adds the least perimeter.
+    let at = t.root
+    while t.nodes[at.to_u64()].one != NONE {
+        let n = t.nodes[at.to_u64()]
+        let joined = perimeter(n.bounds.around(bounds))
+        let here = 2.0 * joined
+        let below = 2.0 * (joined - perimeter(n.bounds))
+        let c1 = child_cost(t, n.one, bounds) + below
+        let c2 = child_cost(t, n.two, bounds) + below
+        if here < c1 && here < c2 { break }
+        at = if c1 < c2 { n.one } else { n.two }
+    }
+    let above = t.nodes[at.to_u64()].parent
+    let joined = t.nodes[at.to_u64()].bounds.around(bounds)
+    let branch = t.take_node(Node { bounds: joined, parent: above, one: at, two: leaf })
+    t.nodes[at.to_u64()].parent = branch
+    t.nodes[leaf.to_u64()].parent = branch
+    if above == NONE { t.root = branch } else { swap_child(mut t, above, at, branch) }
+    let up = above
+    while up != NONE {
+        let i = up.to_u64()
+        let one = t.nodes[i].one
+        let two = t.nodes[i].two
+        t.nodes[i].bounds = t.nodes[one.to_u64()].bounds.around(t.nodes[two.to_u64()].bounds)
+        rotate(mut t, up)
+        up = t.nodes[i].parent
+    }
+    leaf
+}
+
+priv fn child_cost(t: Tree, child: u32, bounds: Bounds) -> f32 {
+    let n = t.nodes[child.to_u64()]
+    let joined = perimeter(n.bounds.around(bounds))
+    if n.one == NONE { joined } else { joined - perimeter(n.bounds) }
+}
+
+priv fn swap_child(mut t: Tree, parent: u32, old: u32, new: u32) {
+    let i = parent.to_u64()
+    if t.nodes[i].one == old { t.nodes[i].one = new } else { t.nodes[i].two = new }
+}
+
+/// Swaps a child with a grandchild on the other side when that makes the tree tighter.
+priv fn rotate(mut t: Tree, at: u32) {
+    let n = t.nodes[at.to_u64()]
+    let best: f32 = -0.0001
+    let up = NONE
+    let down = NONE
+    for side in 0..2 {
+        let low = if side == 0 { n.one } else { n.two }
+        let high = if side == 0 { n.two } else { n.one }
+        let h = t.nodes[high.to_u64()]
+        if h.one == NONE { continue }
+        let lb = t.nodes[low.to_u64()].bounds
+        let was = perimeter(h.bounds)
+        // `low` trades places with one child of `high`, and `high` keeps the other.
+        let gain1 = perimeter(lb.around(t.nodes[h.two.to_u64()].bounds)) - was
+        let gain2 = perimeter(lb.around(t.nodes[h.one.to_u64()].bounds)) - was
+        if gain1 < best {
+            best = gain1
+            down = low
+            up = h.one
+        }
+        if gain2 < best {
+            best = gain2
+            down = low
+            up = h.two
+        }
+    }
+    if up == NONE { return }
+    let high = t.nodes[up.to_u64()].parent
+    swap_child(mut t, at, down, up)
+    swap_child(mut t, high, up, down)
+    t.nodes[up.to_u64()].parent = at
+    t.nodes[down.to_u64()].parent = high
+    let one = t.nodes[high.to_u64()].one
+    let two = t.nodes[high.to_u64()].two
+    t.nodes[high.to_u64()].bounds = t.nodes[one.to_u64()].bounds.around(t.nodes[two.to_u64()].bounds)
+    t.nodes[high.to_u64()].grown = t.nodes[one.to_u64()].grown || t.nodes[two.to_u64()].grown
+}
+
+/// Takes a leaf out.
+priv fn tree_remove(mut t: Tree, leaf: u32) {
+    t.leaves -= 1
+    let parent = t.nodes[leaf.to_u64()].parent
+    t.free.push(leaf)
+    if parent == NONE {
+        t.root = NONE
+        return
+    }
+    let p = t.nodes[parent.to_u64()]
+    let other = if p.one == leaf { p.two } else { p.one }
+    t.nodes[other.to_u64()].parent = p.parent
+    t.free.push(parent)
+    if p.parent == NONE {
+        t.root = other
+        return
+    }
+    swap_child(mut t, p.parent, parent, other)
+    let up = p.parent
+    while up != NONE {
+        let i = up.to_u64()
+        let one = t.nodes[i].one
+        let two = t.nodes[i].two
+        t.nodes[i].bounds = t.nodes[one.to_u64()].bounds.around(t.nodes[two.to_u64()].bounds)
+        up = t.nodes[i].parent
+    }
+}
+
+/// Gives a leaf a new box in place, and grows what is above it.
+priv fn tree_grow(mut t: Tree, leaf: u32, bounds: Bounds) {
+    t.nodes[leaf.to_u64()].bounds = bounds
+    t.nodes[leaf.to_u64()].grown = true
+    let up = t.nodes[leaf.to_u64()].parent
+    while up != NONE {
+        let i = up.to_u64()
+        let was = t.nodes[i].bounds
+        if t.nodes[i].grown && was.holds(bounds) { break }
+        t.nodes[i].bounds = was.around(bounds)
+        t.nodes[i].grown = true
+        up = t.nodes[i].parent
+    }
+}
+
+/// Rebuilds the parts of the tree that grew. Whole branches that did not are kept as they are.
+priv fn tree_refresh(mut t: Tree) {
+    if t.root == NONE || !t.nodes[t.root.to_u64()].grown { return }
+    t.items.clear()
+    t.walk.clear()
+    t.walk.push(t.root)
+    while !t.walk.is_empty() {
+        let at = t.walk[t.walk.len() - 1]
+        t.walk.truncate(t.walk.len() - 1)
+        let n = t.nodes[at.to_u64()]
+        if n.one == NONE || !n.grown {
+            t.nodes[at.to_u64()].grown = false
+            t.items.push(at)
+            continue
+        }
+        t.free.push(at)
+        t.walk.push(n.two)
+        t.walk.push(n.one)
+    }
+    let end = t.items.len()
+    t.root = build(mut t, 0, end)
+    t.nodes[t.root.to_u64()].parent = NONE
+}
+
+/// Makes one branch out of `items[from..to]`, split at the middle of the longer side.
+priv fn build(mut t: Tree, from: u64, to: u64) -> u32 {
+    if to - from == 1 { return t.items[from] }
+    let mid = from + 1
+    if to - from > 2 {
+        let first = t.nodes[t.items[from].to_u64()].bounds
+        let lo = first.center()
+        let hi = lo
+        for k in from + 1..to {
+            let c = t.nodes[t.items[k].to_u64()].bounds.center()
+            lo = math.Vec2 { x: fmin(lo.x, c.x), y: fmin(lo.y, c.y) }
+            hi = math.Vec2 { x: fmax(hi.x, c.x), y: fmax(hi.y, c.y) }
+        }
+        let wide = hi.x - lo.x > hi.y - lo.y
+        let cut = if wide { 0.5 * (lo.x + hi.x) } else { 0.5 * (lo.y + hi.y) }
+        let i = from
+        let j = to
+        while i < j {
+            let item = t.items[i]
+            let c = t.nodes[item.to_u64()].bounds.center()
+            if (if wide { c.x } else { c.y }) < cut { i += 1 } else {
+                j -= 1
+                t.items[i] = t.items[j]
+                t.items[j] = item
+            }
+        }
+        mid = if i == from || i == to { (from + to) / 2 } else { i }
+    }
+    let one = build(mut t, from, mid)
+    let two = build(mut t, mid, to)
+    let bounds = t.nodes[one.to_u64()].bounds.around(t.nodes[two.to_u64()].bounds)
+    let at = t.take_node(Node { bounds, one, two })
+    t.nodes[one.to_u64()].parent = at
+    t.nodes[two.to_u64()].parent = at
+    at
+}
+
+/// Adds what every leaf that overlaps `bounds` stands for to `out`. `walk` is scratch.
+priv fn tree_query(t: Tree, bounds: Bounds, mut walk: Vec<u32>, mut out: Vec<u32>) {
+    if t.root == NONE { return }
+    let nodes: [Node] = t.nodes
+    walk.clear()
+    let at = t.root
+    while true {
+        let n = nodes[at.to_u64()]
+        if n.bounds.overlaps(bounds) {
+            if n.one != NONE {
+                walk.push(n.two)
+                at = n.one
+                continue
+            }
+            out.push(n.two)
+        }
+        if walk.is_empty() { break }
+        at = walk[walk.len() - 1]
+        walk.truncate(walk.len() - 1)
+    }
+}
+
+/// Whether the line from `from` along `d` meets `b` within `reach` of its length. A box grown by the
+/// size of a moving shape answers for that shape too.
+@inline
+priv fn line_meets(b: Bounds, from: math.Vec2, d: math.Vec2, reach: f32) -> bool {
+    let c = b.center()
+    let half = math.Vec2 { x: 0.5 * (b.hi.x - b.lo.x), y: 0.5 * (b.hi.y - b.lo.y) }
+    let mid = along(from, d, 0.5 * reach).sub(c)
+    let hx = fabs(0.5 * reach * d.x)
+    let hy = fabs(0.5 * reach * d.y)
+    if fabs(mid.x) > half.x + hx || fabs(mid.y) > half.y + hy { return false }
+    fabs(cross(d, from.sub(c))) <= half.x * fabs(d.y) + half.y * fabs(d.x)
+}
+
+/// Adds what every leaf near the path of a box stands for to `out`. The box is centred on `from`,
+/// reaches `half` to each side and moves by `d`.
+priv fn tree_sweep(t: Tree, from: math.Vec2, half: math.Vec2, d: math.Vec2, mut walk: Vec<u32>, mut out: Vec<u32>) {
+    if t.root == NONE { return }
+    let nodes: [Node] = t.nodes
+    walk.clear()
+    let at = t.root
+    while true {
+        let n = nodes[at.to_u64()]
+        let b = Bounds { lo: n.bounds.lo.sub(half), hi: n.bounds.hi.add(half) }
+        if line_meets(b, from, d, 1.0) {
+            if n.one != NONE {
+                walk.push(n.two)
+                at = n.one
+                continue
+            }
+            out.push(n.two)
+        }
+        if walk.is_empty() { break }
+        at = walk[walk.len() - 1]
+        walk.truncate(walk.len() - 1)
+    }
+}
+
+/// Whether every branch holds its children and links back to them, for tests.
+priv fn tree_sound(t: Tree) -> bool {
+    if t.root == NONE { return t.leaves == 0 }
+    if t.nodes[t.root.to_u64()].parent != NONE { return false }
+    let walk = Vec.new<u32>()
+    walk.push(t.root)
+    let leaves: u64 = 0
+    while !walk.is_empty() {
+        let at = walk[walk.len() - 1]
+        walk.truncate(walk.len() - 1)
+        let n = t.nodes[at.to_u64()]
+        if n.one == NONE {
+            leaves += 1
+            continue
+        }
+        let one = t.nodes[n.one.to_u64()]
+        let two = t.nodes[n.two.to_u64()]
+        if one.parent != at || two.parent != at || !n.bounds.holds(one.bounds) || !n.bounds.holds(two.bounds) { return false }
+        walk.push(n.one)
+        walk.push(n.two)
+    }
+    leaves == t.leaves
+}

@@ -1,0 +1,209 @@
+/// A character that a player steers. It is not a rigid body: it goes where it is told, slides along
+/// what is in the way, and stays on the ground.
+namespace phys2
+
+/// A walking character. Set `velocity` and call `Space.walk` once after each step. The game also adds
+/// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
+///
+/// It stands upright and does not turn. Bodies do not see it. A game that wants boxes to bump into it
+/// gives its entity a kinematic body as well.
+@derive(Copy, sack.Component)
+pub struct Mover {
+    pub shape: Shape = Shape.pill(0.3, 1.8)
+    /// Where it wants to go, in units a second. The walk takes away what a wall or a floor stopped.
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    /// The steepest slope it can walk up and stand on, in radians.
+    pub steepest: f32 = 0.87
+    /// The highest step it climbs without a jump.
+    pub step_up: f32 = 0.3
+    /// How far it follows the ground down, so it does not hop off slopes and steps.
+    pub follow_down: f32 = 0.3
+    /// The most force it puts on a dynamic body in its way.
+    pub strength: f32 = 20.0
+    pub layer: u32 = 1
+    pub mask: u32 = 0xffff_ffff
+    /// It falls through one-way platforms. Set it while the player holds down.
+    pub drop: bool = false
+    /// Written by the walk: it stands on something it can walk on.
+    pub grounded: bool = false
+    /// Written by the walk: out of the ground it stands on, or zero.
+    pub ground: math.Vec2 = math.Vec2.ZERO
+    /// Written by the walk: out of the wall it ran into, or zero.
+    pub wall: math.Vec2 = math.Vec2.ZERO
+    /// Written by the walk: it hit its head.
+    pub ceiling: bool = false
+    /// Written by the walk: the body it stands on, which carries it along.
+    pub stands_on: Option<BodyId> = Option.None
+}
+
+/// A character with this outline.
+pub fn Mover.of(shape: Shape) -> Mover { Mover { shape } }
+
+/// Moves a character that stands at `pos` by one step and answers where it is then. Up is against
+/// gravity, or `+Y` when there is none.
+///
+/// It rides on what it stands on, slides along walls, climbs steps up to `step_up`, and pushes dynamic
+/// bodies out of its way. A mover that rises, because the game made it jump, leaves the ground.
+pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.Vec2 {
+    let up = unit_or(s.gravity.neg(), math.Vec2.Y)
+    let filter = Filter { layer: m.layer, mask: m.mask }
+    let flat = std.f32.cos(m.steepest)
+    let here = pos
+    let was_grounded = m.grounded
+    m.wall = math.Vec2.ZERO
+    m.ceiling = false
+
+    // The ground moved in the step before this walk, so catch up with it.
+    let ride = math.Vec2.ZERO
+    if was_grounded && m.stands_on is .Some(id) && s.has(id) {
+        let moved = s.velocity_at(id, along(here, up, -0.5)).scale(dt)
+        ride = moved
+        // It cannot push the mover through a wall.
+        here = free_way(s, m, here, ride, filter)
+    }
+    here = push_free(s, m, here, filter)
+
+    let rising = m.velocity.dot(up) > 0.01 * s.config.unit
+    let walks = was_grounded && !rising
+    if walks {
+        // Along the ground, at the same speed on a slope as on the flat.
+        let side = right(up)
+        let speed = m.velocity.dot(side)
+        m.velocity = right(m.ground).scale(speed)
+    }
+    let left_over = m.velocity.scale(dt)
+    let met: [math.Vec2; 4] = [math.Vec2.ZERO; 4]
+    let count: u64 = 0
+    for _ in 0..4 {
+        if left_over.length_sq() < 0.0000000001 { break }
+        let hit = cast_with(s, m.shape, Pose { pos: here }, left_over, filter, !m.drop)
+        let .Some(h) = hit else {
+            here = here.add(left_over)
+            break
+        }
+        here = along(here, left_over, h.fraction)
+        left_over = left_over.scale(1.0 - h.fraction)
+        push_body(mut s, m, h, dt)
+        let n = h.normal
+        let level = n.dot(up)
+        if level < flat && walks {
+            if climb(s, m, here, left_over, up, flat, filter) is .Some(top) {
+                here = top
+                left_over = math.Vec2.ZERO
+                break
+            }
+        }
+        if level < flat && level > -flat {
+            m.wall = n
+            // A slope too steep to stand on is a wall to someone who walks.
+            if walks && level > 0.0 { n = unit_or(along(n, up, -level), n) }
+        }
+        if level <= -flat { m.ceiling = true }
+        met[count] = n
+        count += 1
+        left_over = clipped(left_over, met, count)
+        m.velocity = clipped(m.velocity, met, count)
+    }
+
+    m.grounded = false
+    m.ground = math.Vec2.ZERO
+    m.stands_on = .None
+    if !rising {
+        let slop = slop_of(s.config)
+        let reach = if was_grounded { m.follow_down + slop } else { 3.0 * slop }
+        if cast_with(s, m.shape, Pose { pos: here }, up.scale(-reach), filter, !m.drop) is .Some(h) && h.normal.dot(up) >= flat {
+            here = along(here, up, -reach * h.fraction)
+            m.grounded = true
+            m.ground = h.normal
+            m.stands_on = .Some(h.body)
+            let into = m.velocity.dot(h.normal)
+            if into < 0.0 { m.velocity = along(m.velocity, h.normal, -into) }
+        }
+    }
+    here
+}
+
+/// Takes away the parts of `v` that go into any of the first `count` directions.
+priv fn clipped(v: math.Vec2, met: [math.Vec2; 4], count: u64) -> math.Vec2 {
+    let out = v
+    let last = met[count - 1]
+    let into = out.dot(last)
+    if into < 0.0 { out = along(out, last, -into) }
+    // Between two walls there is no way left.
+    for i in 0..count - 1 { if out.dot(met[i]) < -0.0001 * norm(v) { return math.Vec2.ZERO } }
+    out
+}
+
+/// How far `here` gets along `way`.
+priv fn free_way(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, filter: Filter) -> math.Vec2 {
+    if way.length_sq() == 0.0 { return here }
+    let but = Filter { except: m.stands_on, ..filter }
+    if cast_with(s, m.shape, Pose { pos: here }, way, but, false) is .Some(h) { along(here, way, h.fraction) } else { here.add(way) }
+}
+
+/// Moves a mover out of what overlaps it.
+priv fn push_free(s: Space, m: Mover, pos: math.Vec2, filter: Filter) -> math.Vec2 {
+    let here = pos
+    let slop = slop_of(s.config)
+    for _ in 0..4 {
+        let worst: f32 = 0.0
+        let out = math.Vec2.ZERO
+        for k in in_bounds(s, m.shape.bounds(Pose { pos: here })) {
+            let c = s.colliders[k.to_u64()]
+            if !sees(s, filter, c) || c.one_way { continue }
+            let pose = s.bodies[c.body.to_u64()].pose
+            let (n, gap) = apart(s.shapes[k.to_u64()], pose, m.shape, Pose { pos: here }, slop)
+            if gap < worst {
+                worst = gap
+                out = n
+            }
+        }
+        if worst > -0.2 * slop { break }
+        here = along(here, out, slop - worst)
+    }
+    here
+}
+
+/// The direction out of `a` towards `b` and the gap between them, negative when they overlap. A gap
+/// of 0 stands for "not close".
+priv fn apart(a: Shape, pa: Pose, b: Shape, pb: Pose, slop: f32) -> (math.Vec2, f32) {
+    let first = rank(a) >= rank(b)
+    let m = if first { touch(a, b, seen_from(pa, pb), 0.0, slop) } else { touch(b, a, seen_from(pb, pa), 0.0, slop) }
+    let least: f32 = 0.0
+    for i in 0..m.count.to_u64() { least = fmin(least, m.points[i].gap) }
+    (if first { pa.rot.turn(m.normal) } else { pb.rot.turn(m.normal).neg() }, least)
+}
+
+/// Tries to get over what is in the way: up, forward and down again.
+priv fn climb(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, up: math.Vec2, flat: f32, filter: Filter) -> Option<math.Vec2> {
+    if m.step_up <= 0.0 { return .None }
+    let side = right(up)
+    let ahead = way.dot(side)
+    let slop = slop_of(s.config)
+    // At least far enough that the foot stands on the step and not on its corner.
+    let least = 0.1 * m.shape.radius + 2.0 * slop
+    let forward = side.scale(if ahead >= 0.0 { fmax(ahead, least) } else { fmin(ahead, -least) })
+    let rise = up.scale(m.step_up)
+    let high = if cast_with(s, m.shape, Pose { pos: here }, rise, filter, false) is .Some(h) { along(here, rise, h.fraction) } else { here.add(rise) }
+    if cast_with(s, m.shape, Pose { pos: high }, forward, filter, false).is_some() { return .None }
+    let over = high.add(forward)
+    let .Some(h) = cast_with(s, m.shape, Pose { pos: over }, rise.neg(), filter, false) else { return .None }
+    let top = along(over, rise, -h.fraction)
+    // The corner of a step leans back, so look at the floor right behind it.
+    if h.normal.dot(up) < flat {
+        let foot = along(h.point, side, if ahead >= 0.0 { 2.0 * slop } else { -2.0 * slop })
+        let .Some(floor) = s.ray(along(foot, up, 0.5 * m.step_up), along(foot, up, -0.5 * m.step_up), filter) else { return .None }
+        if floor.normal.dot(up) < flat { return .None }
+    }
+    if top.sub(here).dot(up) <= slop { return .None }
+    .Some(top)
+}
+
+/// Leans on a dynamic body.
+priv fn push_body(mut s: Space, m: Mover, h: Hit, dt: f32) {
+    let b = s.bodies[h.body.slot.to_u64()]
+    if !(b.kind is .Dynamic) || m.strength <= 0.0 { return }
+    let closing = b.v.sub(m.velocity).dot(h.normal)
+    if closing <= 0.0 { return }
+    s.kick_at(h.body, h.normal.scale(-fmin(m.strength * dt, closing * b.mass)), h.point)
+}
