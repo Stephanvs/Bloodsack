@@ -1,5 +1,11 @@
-# Bloodsack
-An easy way to write 2D and 3D games in Blood.
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: no-preference)" srcset="art/mascot/readme.webp">
+    <img src="art/mascot/readme.png" width="840" alt="Bloodsack">
+  </picture>
+</h1>
+
+<p align="center">An easy way to write 2D and 3D games in Blood.</p>
 
 Bloodsack is a 2D and 3D game engine written in [Blood](https://blood-lang.org). Games are Blood source and assets, with no editor.
 
