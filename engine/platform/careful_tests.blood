@@ -38,8 +38,10 @@ fn cut_frame(waits: bool) needs { gpu.Driver, Cards, gpu.Losses } fails { Error,
     match try g.commands() {
         .Ok(c) => {
             c.vertex_uniform(0, [1.0, 2.0])
-            let t = try g.texture(gpu.TextureSpec { width: 4, height: 4, uses: gpu.TextureUse { target: true } })
+            let t = try g.texture(gpu.TextureSpec { width: 4, height: 4, mips: 2, uses: gpu.TextureUse { sampled: true, target: true } })
             if t is .Ok(to) {
+                c.make_mips(to)
+                c.blit(to, to)
                 let pass = c.render([gpu.ColorTarget { texture: to, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
                 pass.vertices([kept])
                 pass.draw(3)
@@ -89,6 +91,152 @@ test "after a loss every call that can fail says so, no other one reaches the dr
     }
     // The plans past the end of the frame lose nothing. More than ten places in it did, each in both ways.
     assert lost > 20
+}
+
+/// The card may go after the list got the picture of the window. SDL still looks at the window when it takes such a list
+/// back, so the window goes last.
+test "a window is given back after the lists that hold its picture" {
+    let cut: u64 = 0
+    for calls in 0..8u64 {
+        provide { gpu.Memory, DryCard([]), gpu.Losing([gpu.Loss { submits: 1, calls }]), Careful } {
+            let g = card()?
+            defer g.close()
+            let t = g.texture(gpu.TextureSpec { width: 4, height: 4, uses: gpu.TextureUse { sampled: true, target: true } })?
+            let surface = Cards.attach(g.id(), 77, true)?
+            let c = g.commands()?
+            c.submit()?
+            if (move try g.commands()) is .Ok(c) {
+                let screen = c.next_picture(surface)
+                if screen is .Some(to) { c.blit(t, to) }
+                if (try c.submit()).is_err() && screen is .Some(_) { cut += 1 }
+            }
+            Cards.detach(g.id(), 77)
+            assert Seen.faults() == [] && gpu.Losses.problems() == []
+        }
+    }
+    assert cut > 1
+}
+
+/// Loses the card and opens the next one, like the host. The card of these tests never refuses.
+fn next_card(move g: gpu.Gpu) -> gpu.Gpu needs { gpu.Driver, Cards } {
+    for _ in 0..100 { if !g.lost() { match move try g.commands() { .Ok(c) => { let _ = try c.submit() }, .Err(_) => {} } } }
+    assert g.lost()
+    g.close()
+    while true { if (move try card()) is .Ok(next) { return move next } }
+    gpu.Gpu.none()
+}
+
+/// What a layer may keep between two frames.
+linear struct Kept { buffer: gpu.Buffer, texture: gpu.Texture, sampler: gpu.Sampler, staging: gpu.Staging, read: gpu.Download, late: gpu.Download }
+
+fn keep(mut g: gpu.Gpu) -> Kept needs { gpu.Driver } fails { gpu.Error } {
+    let buffer = g.buffer(64, vertex: true, index: true, indirect: true, storage: true, compute_write: true)?
+    let (texture, sampler) = (g.texture(PICTURE)?, g.sampler()?)
+    let staging = g.staging(1024)?
+    errdefer g.release_staging(move staging)
+    // The card goes between an upload and its `flush`.
+    staging.bytes(g, buffer, 0, [1, 2, 3, 4])
+    let read = g.download(buffer, 0, 16)?
+    errdefer { let _ = try read.take(g) }
+    Kept { buffer, texture, sampler, staging: move staging, read: move read, late: g.download(buffer, 0, 16)? }
+}
+
+/// A card, what was kept from the one that was lost before it.
+fn after_a_loss() -> (gpu.Gpu, Kept) needs { gpu.Driver, Cards } fails { Error, gpu.Error } {
+    let g = card()?
+    match move try keep(mut g) {
+        .Ok(kept) => (next_card(move g), move kept)
+        .Err(e) => { g.close(); fail e }
+    }
+}
+
+const PICTURE: gpu.TextureSpec = gpu.TextureSpec { width: 4, height: 4, uses: gpu.TextureUse { sampled: true, target: true } }
+
+/// A layer that keeps things between frames has only the new GPU to give the old ones back to.
+test "what was kept across a loss is given back to the next card without harm" {
+    provide { gpu.Memory, DryCard([]), gpu.Losing([gpu.Loss { submits: 1 }]), Careful } {
+        let (next, kept) = after_a_loss()?
+        defer next.close()
+        let Kept { buffer: b, texture: t, staging, read, late, .. } = move kept
+        next.release_staging(move staging)
+        // Whoever waits for the numbers gets to know that they never come.
+        assert read.ready(next)
+        assert (try read.take(next)).err() == .Some(gpu.Error { what: "read back 16 bytes", why: gpu.LOST })
+        assert (try late.take(next)).is_err()
+        assert (try next.read_buffer(b, 0, 16)).err() == .Some(gpu.Error { what: "read back a buffer", why: gpu.CLOSED })
+        assert (try next.read_texture(t)).err() == .Some(gpu.Error { what: "read back a texture", why: gpu.CLOSED })
+        next.release_buffer(b)
+        next.release_texture(t)
+        // The new card's own work is not touched by any of it.
+        let own = next.buffer(64, vertex: true, storage: true)?
+        let read = next.download(own, 0, 16)?
+        assert read.take(next)?.len() == 16
+        next.release_buffer(own)
+        assert Seen.faults() == [] && gpu.Losses.problems() == []
+    }
+}
+
+test "a `vgeo.Renderer` that a game kept across a loss closes on the next card" {
+    provide { gpu.Memory, DryCard([]), gpu.Losing([gpu.Loss { submits: 40 }]), Careful } {
+        let g = card()?
+        let r = move try vgeo.Renderer.open(mut g, width: 64, height: 64, pool_bytes: 1048576, page_bytes_per_frame: 262144)
+        let next = next_card(move g)
+        defer next.close()
+        move r?.close(next)
+        move vgeo.Renderer.open(mut next, width: 64, height: 64, pool_bytes: 1048576, page_bytes_per_frame: 262144)?.close(next)
+        assert Seen.faults() == [] && gpu.Losses.problems() == []
+    }
+}
+
+/// Without `gpu.Checked`, as in a player's game. SDL would take the old address for one of its own.
+test "a list that uses something of the lost card is refused with words, and the one after it works" {
+    provide { gpu.Memory, DryCard([]), gpu.Losing([gpu.Loss { submits: 1 }]), Careful } {
+        let (next, kept) = after_a_loss()?
+        defer next.close()
+        let Kept { buffer: b, texture: t, sampler: s, staging, read, late } = move kept
+        let _ = try read.take(next)
+        let _ = try late.take(next)
+        errdefer next.release_staging(move staging)
+        let to = next.texture(PICTURE)?
+        let clear = gpu.ColorTarget { texture: to, clear: .Some([0.0, 0.0, 0.0, 1.0]) }
+        let words = ["copy a picture", "copy a picture", "make mips", "start drawing", "bind textures", "bind textures", "bind vertex buffers", "bind an index buffer", "bind buffers", "draw from a buffer", "start a compute pass", "copy a buffer"]
+        for k in 0..words.len() {
+            let c = next.commands()?
+            match k {
+                0 => c.blit(t, to)
+                1 => c.blit(to, t)
+                2 => c.make_mips(t)
+                3 => c.render([gpu.ColorTarget { texture: t }]).end()
+                10 => c.compute([], [b]).end()
+                11 => c.copy_buffer(b, b, 16)
+                _ => {
+                    let pass = c.render([clear])
+                    match k {
+                        4 => pass.textures([gpu.Sampled { texture: t, sampler: s }])
+                        5 => pass.textures([gpu.Sampled { texture: to, sampler: s }])
+                        6 => pass.vertices([b])
+                        7 => pass.indices(b)
+                        8 => pass.buffers([b])
+                        _ => pass.draw_indirect(b, 1)
+                    }
+                    pass.draw(3)
+                    pass.end()
+                }
+            }
+            // The rest of the list is recorded into nothing.
+            c.render([clear]).end()
+            assert (try c.submit()).err() == .Some(gpu.Error { what: words[k].clone(), why: gpu.CLOSED })
+            let c = next.commands()?
+            c.render([clear]).end()
+            c.submit()?
+        }
+        let c = next.commands()?
+        staging.bytes(next, b, 0, [5, 6, 7, 8])
+        staging.flush(next, mut c)
+        assert (try c.submit()).err() == .Some(gpu.Error { what: "map staging memory", why: gpu.CLOSED })
+        next.release_staging(move staging)
+        assert !next.lost() && Seen.faults() == [] && gpu.Losses.problems() == []
+    }
 }
 
 test "an ordinary failure is no loss, and keeps its words" {

@@ -15,6 +15,31 @@ pub fn attach(g: gpu.Gpu, w: Window, vsync: bool = true) -> gpu.Surface needs { 
 /// Takes the window back. Do it before the window closes.
 pub fn detach(g: gpu.Gpu, w: Window) needs { Cards } { Cards.detach(g.id(), w.raw.raw) }
 
+/// Where two fences lie that nobody uses while the card answers. SDL needs one for each list and one more to wait and
+/// to clean up, and a lost card makes no new ones. Without a free one, SDL would keep the last lists of a lost card, and
+/// Direct3D 12 never opens the card again while anything of the lost one is left.
+const SPARES: [std.ffi.CStr; 2] = [c"bloodsack.fence.1", c"bloodsack.fence.2"]
+
+/// Lays the two fences by. An empty list brings each.
+priv fn lay_by(d: RawDevice) needs { Sdl, SdlGpu } {
+    for name in SPARES {
+        let .Some(c) = SdlGpu.acquire(d) else { return }
+        let .Some(f) = SdlGpu.submit_fenced(c) else { return }
+        let _ = Sdl.set_pointer_property(SdlGpu.device_properties(d), name, .Some(Address { raw: f.raw }))
+    }
+}
+
+/// Gives SDL the two fences to use. The second time there are none, and nothing happens.
+priv fn use_spares(d: RawDevice) needs { Sdl, SdlGpu } {
+    let props = SdlGpu.device_properties(d)
+    for name in SPARES {
+        if Sdl.pointer_property(props, name, .None) is .Some(f) {
+            SdlGpu.release_fence(d, RawFence { raw: f.raw })
+            let _ = Sdl.set_pointer_property(props, name, .None)
+        }
+    }
+}
+
 /// `gpu.Driver` through SDL. `platform.Native` holds it, with `Careful` over it.
 pub layer SdlDriver: gpu.Driver, Cards needs { Sdl, SdlGpu } {
     fn open(how: GpuOptions) -> OpenCard fails { Error } {
@@ -28,10 +53,12 @@ pub layer SdlDriver: gpu.Driver, Cards needs { Sdl, SdlGpu } {
         let .Some(d) = SdlGpu.create_device(SPIRV | DXIL, how.debug, name) else { fail refused("open the GPU") }
         // Memory that the card writes and the processor reads: `answers` asks it.
         let proof = SdlGpu.create_transfer(d, RawBufferSpec { usage: 1, size: 16, props: 0 })
+        lay_by(d)
         if proof is .Some(x) && says_yes(d, x) { return OpenCard { device: d.raw, proof: x.raw } }
         // It opened and gives no memory. So it was lost right then.
         let why = Sdl.error().to_str() ?? "(not UTF-8)"
         if proof is .Some(x) { SdlGpu.release_transfer(d, x) }
+        use_spares(d)
         SdlGpu.destroy_device(d)
         fail Error { what: "open the GPU", why: "${gpu.LOST} ($why)" }
     }
@@ -58,12 +85,18 @@ pub layer SdlDriver: gpu.Driver, Cards needs { Sdl, SdlGpu } {
         let d = RawDevice { raw: device }
         // A lost card does nothing with them, and SDL gives back all they hold. `SDL_CancelGPUCommandBuffer` forgets the
         // window's picture, on a healthy card too, and then Direct3D 12 never opens the card again.
-        for c in lists { let _ = SdlGpu.submit(RawCommands { raw: c }) }
+        // Submitting takes a fence and waiting takes another one, which also brings back those of finished work.
+        use_spares(d)
+        for c in lists {
+            let _ = SdlGpu.wait_idle(d)
+            let _ = SdlGpu.submit(RawCommands { raw: c })
+            let _ = SdlGpu.wait_idle(d)
+        }
         for r in reads {
             SdlGpu.release_fence(d, RawFence { raw: r.fence })
             SdlGpu.release_transfer(d, RawTransfer { raw: r.memory })
         }
-        SdlGpu.release_transfer(d, RawTransfer { raw: proof })
+        if proof != 0 { SdlGpu.release_transfer(d, RawTransfer { raw: proof }) }
     }
 
     /// `Careful` finds out and remembers.

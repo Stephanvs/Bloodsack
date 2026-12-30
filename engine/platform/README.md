@@ -93,10 +93,12 @@ Windows starts the graphics driver again when a shader runs for about two second
 - A hidden run, or one with `--debug`, ends with a message instead. A test must not take what is left for a good result.
 - A sixth loss within a minute ends the game, because then the game itself is the likely cause.
 - `Gpu.lost` tells a tool that draws without `play`. Close the GPU and open it again, in that order: Direct3D 12 opens no second device while anything of the lost one is left.
-- A pass that keeps something on the card between frames compares `g.id()` with the number it saw last. No two GPUs of a program have the same one.
+- A player who closes the window does not wait for the card. After a loss in the last frame the game just ends, and it says so when `--png` asked for that picture.
+- A pass that keeps something on the card between frames compares `g.id()` with the number it saw last, and makes it again when that is another one. No two GPUs of a program have the same number. What has to be released, such as `gpu.Staging`, a `gpu.Download` or a `vgeo.Renderer`, is released with the new `g`. That does nothing to the new card. Work that still uses something of the lost card fails in `submit`, with words that say so.
 - `provide { platform.Native, gpu.Losing([gpu.Loss { submits: 300 }]), platform.Desktop(options) }` pretends a loss after 300 lists of work. The real card notices nothing. In a hidden run, set `after_loss: platform.AfterLoss { go_on: true }` in the options.
+- `sh engine/platform/lose/lose.sh` really takes the card away from a test, a few times. Read [its page](lose/README.md) first.
 
-SDL 3.4.22 crashes when uniform data goes to a lost device. The layer `Careful` asks the card before each such call and keeps the call away. `careful.blood` says what is left of the gap. One more is SDL's own: a device that is lost while `SDL_CreateGPUDevice` still runs ends the program, because SDL then reads memory that it has just freed.
+SDL 3.4.22 crashes when uniform data goes to a lost device, and `make_mips` and `blit` send some of their own. The layer `Careful` asks the card before each such call and keeps the call away. `careful.blood` says what is left of the gap. One more is SDL's own: a device that is lost while `SDL_CreateGPUDevice` still runs ends the program, because SDL then reads memory that it has just freed.
 
 ## Shaders
 

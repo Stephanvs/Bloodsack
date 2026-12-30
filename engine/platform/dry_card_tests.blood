@@ -1,6 +1,8 @@
 /// A graphics card in memory for the tests of the host, with the two manners of a real one that matter after a loss:
 /// it opens no second time while anything of the first is left, and a window belongs to one device at a time.
 ///
+/// It also notices when something is used that was not made on this card, or is gone. SDL would crash.
+///
 /// It lies over `gpu.Memory` and also remembers what the last list of work drew, by content: the names of the shaders
 /// and a number for the bytes of every buffer and texture they saw.
 namespace platform
@@ -41,20 +43,37 @@ struct Bench {
     staging: Map<u64, Vec<u8>> = Map.new()
     /// A number for what was copied into each texture.
     texels: Map<u64, u64> = Map.new()
+    /// The device of each list and pass.
     owners: Map<u64, u64> = Map.new()
+    /// The device of everything that was made and not dropped yet.
+    whose: Map<u64, u64> = Map.new()
     drawings: Vec<Drawing> = []
     last: Vec<str> = []
     submits: u64 = 0
+    /// Lists that hold the picture of their window, and are not submitted yet.
+    lent: Vec<u64> = []
+    /// Passes that were started and not ended.
+    passes: u64 = 0
     faults: Vec<str> = []
+    /// The first sampler of the first device.
+    freed: u64 = 0
 }
 
 fn open_bench(refusals: Vec<u64>) -> std.sync.Shared<std.sync.Mutex<Bench>> { std.sync.Shared.new_mutex(Bench { refusals: refusals.clone() }) }
 fn close_bench(move held: std.sync.Shared<std.sync.Mutex<Bench>>) { std.sync.Shared.release_mutex(move held) }
 
 fn Bench.at(b: Bench, device: u64) -> u64 { for i in 0..b.devices.len() { if b.devices[i].id == device { return i } } else { 0 } }
-fn Bench.made(mut b: Bench, device: u64) {
+fn Bench.made(mut b: Bench, device: u64, id: u64) {
     let i = b.at(device)
     b.devices[i].things += 1
+    let _ = b.whose.put(id, device)
+}
+/// Something is about to be used on a device.
+fn Bench.touch(mut b: Bench, device: u64, id: u64, call: str) { if b.whose.lookup(id) != .Some(device) { b.faults.push("`$call` was given something that is not on this card") } }
+/// The same in a list or a pass.
+fn Bench.use_in(mut b: Bench, list: u64, ids: Vec<u64>, call: str) {
+    let device = b.owners.lookup(list) ?? 0
+    for id in ids { b.touch(device, id, call) }
 }
 fn Bench.owned(mut b: Bench, id: u64, device: u64) { let _ = b.owners.put(id, device) }
 fn Bench.draw(mut b: Bench, draws: str) { if !b.drawings.is_empty() { b.drawings.push(Drawing { shader: "", draws: draws.clone() }) } }
@@ -112,11 +131,13 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         std.sync.Shared.with_mutex(held) { mut b =>
             let i = b.at(device)
             b.devices[i].window = 0
+            if !b.lent.is_empty() { b.faults.push("the window was taken back while a list held its picture") }
         }
     }
     fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) {
         std.sync.Shared.with_mutex(held) { mut b =>
             let i = b.at(device)
+            b.lent.retain { c => !lists.any({ x => x == c }) }
             b.devices[i].loose -= lists.len() + reads.len() + (if proof != 0 { 1 } else { 0 })
         }
     }
@@ -130,6 +151,8 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
             let i = b.at(device)
             if !b.devices[i].open { b.faults.push("a card was closed twice") }
             b.devices[i].open = false
+            b.passes = 0
+            for id in b.whose.keys() { if b.whose.lookup(id) == .Some(device) { let _ = b.whose.remove(id) } }
         }
     }
     fn lost(_device: u64) -> bool { false }
@@ -137,25 +160,30 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     /// One of 3 bytes fails for a reason that has nothing to do with a loss.
     fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } {
         if bytes == 3 { fail gpu.Error { what: "make a buffer of 3 bytes", why: "Failed to create buffer! Error Code: Not enough memory (0x8007000E)" } }
-        std.sync.Shared.with_mutex(held) { mut b => b.made(device) }
-        gpu.Driver.make_buffer(device, bytes, uses)?
+        let id = gpu.Driver.make_buffer(device, bytes, uses)?
+        std.sync.Shared.with_mutex(held) { mut b => b.made(device, id) }
+        id
     }
     fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } {
         let id = gpu.Driver.make_texture(device, spec)?
         std.sync.Shared.with_mutex(held) { mut b =>
-            b.made(device)
+            b.made(device, id)
             let _ = b.names.put(id, "${spec.format}")
         }
         id
     }
     fn make_sampler(device: u64, spec: gpu.SamplerSpec) -> u64 fails { gpu.Error } {
-        std.sync.Shared.with_mutex(held) { mut b => b.made(device) }
-        gpu.Driver.make_sampler(device, spec)?
+        let id = gpu.Driver.make_sampler(device, spec)?
+        std.sync.Shared.with_mutex(held) { mut b =>
+            b.made(device, id)
+            if b.freed == 0 { b.freed = id }
+        }
+        id
     }
     fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
         let id = gpu.Driver.make_pipeline(device, spec)?
         std.sync.Shared.with_mutex(held) { mut b =>
-            b.made(device)
+            b.made(device, id)
             let _ = b.names.put(id, "${spec.vertex.name} ${spec.fragment.name}")
         }
         id
@@ -163,7 +191,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
         let id = gpu.Driver.make_compute(device, shader)?
         std.sync.Shared.with_mutex(held) { mut b =>
-            b.made(device)
+            b.made(device, id)
             let _ = b.names.put(id, shader.name.clone())
         }
         id
@@ -171,7 +199,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
         let id = gpu.Driver.make_staging(device, bytes)?
         std.sync.Shared.with_mutex(held) { mut b =>
-            b.made(device)
+            b.made(device, id)
             let _ = b.staging.put(id, Vec.filled(bytes.to_u64(), 0))
         }
         id
@@ -180,24 +208,38 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     fn drop(device: u64, kind: gpu.Kind, id: u64) {
         std.sync.Shared.with_mutex(held) { mut b =>
             let i = b.at(device)
+            b.touch(device, id, "drop")
+            let _ = b.whose.remove(id)
             if b.devices[i].things == 0 { b.faults.push("something was dropped twice") } else { b.devices[i].things -= 1 }
         }
         gpu.Driver.drop(device, kind, id)
     }
 
-    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } { gpu.Driver.map(device, staging)? }
+    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } {
+        std.sync.Shared.with_mutex(held) { mut b => b.touch(device, staging, "map") }
+        gpu.Driver.map(device, staging)?
+    }
     fn put_bytes(at: u64, data: [u8]) {
         std.sync.Shared.with_mutex(held) { mut b => b.store(at, data) }
         gpu.Driver.put_bytes(at, data)
     }
     fn put_f32(at: u64, data: [f32]) { gpu.Driver.put_f32(at, data) }
     fn put_u32(at: u64, data: [u32]) { gpu.Driver.put_u32(at, data) }
-    fn unmap(device: u64, staging: u64) { gpu.Driver.unmap(device, staging) }
+    fn unmap(device: u64, staging: u64) {
+        std.sync.Shared.with_mutex(held) { mut b => b.touch(device, staging, "unmap") }
+        gpu.Driver.unmap(device, staging)
+    }
 
-    fn read_buffer(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } { gpu.Driver.read_buffer(device, b, offset, bytes)? }
+    fn read_buffer(device: u64, x: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        std.sync.Shared.with_mutex(held) { mut b => b.touch(device, x.id(), "read_buffer") }
+        gpu.Driver.read_buffer(device, x, offset, bytes)?
+    }
     /// The host reads its picture back at the end of a run. That is when the last list is written down.
     fn read_texture(device: u64, t: gpu.Texture, mip: u32, layer: u32) -> Vec<u8> fails { gpu.Error } {
-        let drawings = std.sync.Shared.with_mutex(held) { mut b => std.mem.take(mut b.drawings) }
+        let drawings = std.sync.Shared.with_mutex(held) { mut b =>
+            b.touch(device, t.id(), "read_texture")
+            std.mem.take(mut b.drawings)
+        }
         let lines: Vec<str> = []
         let known: Map<u64, u64> = Map.new()
         for d in drawings {
@@ -216,17 +258,25 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         gpu.Driver.read_texture(device, t, mip, layer)?
     }
     fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        let r = gpu.Driver.start_read(device, b, offset, bytes)?
         std.sync.Shared.with_mutex(held) { mut s =>
+            s.touch(device, b.id(), "start_read")
             let i = s.at(device)
             s.devices[i].loose += 1
+            let _ = s.whose.put(r.memory, device)
         }
-        gpu.Driver.start_read(device, b, offset, bytes)?
+        r
     }
-    fn is_read(device: u64, r: gpu.Reading) -> bool { gpu.Driver.is_read(device, r) }
+    fn is_read(device: u64, r: gpu.Reading) -> bool {
+        std.sync.Shared.with_mutex(held) { mut b => b.touch(device, r.memory, "is_read") }
+        gpu.Driver.is_read(device, r)
+    }
     fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } {
         std.sync.Shared.with_mutex(held) { mut s =>
+            s.touch(device, r.memory, "finish_read")
+            let _ = s.whose.remove(r.memory)
             let i = s.at(device)
-            s.devices[i].loose -= 1
+            if s.devices[i].loose > 0 { s.devices[i].loose -= 1 }
         }
         gpu.Driver.finish_read(device, r, bytes)?
     }
@@ -246,12 +296,28 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
             let i = b.at(device)
             b.devices[i].loose -= 1
             b.submits += 1
+            b.lent.retain { x => x != c }
+            if b.passes > 0 { b.faults.push("work was submitted with a pass still open") }
         }
         gpu.Driver.submit(device, c, wait)?
     }
-    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } { gpu.Driver.lend_picture(c, surface)? }
+    /// On a later device the window's picture lies where a sampler of the first one lay, because freed memory is used
+    /// again.
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
+        let .Some(x) = gpu.Driver.lend_picture(c, surface)? else { return .None }
+        let texture = std.sync.Shared.with_mutex(held) { mut b =>
+            let id = if b.devices.len() > 1 && b.freed != 0 { b.freed } else { x.texture }
+            let _ = b.whose.put(id, b.owners.lookup(c) ?? 0)
+            b.lent.push(c)
+            id
+        }
+        .Some(gpu.Lent { texture, width: x.width, height: x.height })
+    }
     fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) {
         std.sync.Shared.with_mutex(held) { mut b =>
+            b.use_in(c, [staging], "copy_in")
+            b.use_in(c, [x.to.id() for x in buffers], "copy_in")
+            b.use_in(c, [x.to.id() for x in textures], "copy_in")
             for t in textures {
                 // Row by row, because an image may come in other portions the second time.
                 let row = gpu.mip_bytes(t.to, t.mip) / std.num.max(t.to.height >> t.mip, 1).to_u64()
@@ -267,9 +333,18 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         }
         gpu.Driver.copy_in(c, staging, buffers, textures)
     }
-    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) { gpu.Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
-    fn make_mips(c: u64, t: gpu.Texture) { gpu.Driver.make_mips(c, t) }
-    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) { gpu.Driver.blit(c, from_, to) }
+    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(c, [from_.id(), to.id()], "copy_buffer") }
+        gpu.Driver.copy_buffer(c, from_, from_at, to, to_at, bytes)
+    }
+    fn make_mips(c: u64, t: gpu.Texture) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(c, [t.id()], "make_mips") }
+        gpu.Driver.make_mips(c, t)
+    }
+    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(c, [from_.id(), to.id()], "blit") }
+        gpu.Driver.blit(c, from_, to)
+    }
     fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) { gpu.Driver.uniform_f32(c, stage, slot, data) }
     fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) { gpu.Driver.uniform_u32(c, stage, slot, data) }
     fn group(c: u64, name: str) {
@@ -283,9 +358,19 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     }
     fn end_group(c: u64) { gpu.Driver.end_group(c) }
 
-    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 { gpu.Driver.begin_render(c, colors, depth) }
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        let p = gpu.Driver.begin_render(c, colors, depth)
+        std.sync.Shared.with_mutex(held) { mut b =>
+            b.use_in(c, [x.texture.id() for x in colors], "begin_render")
+            if depth is .Some(d) { b.use_in(c, [d.texture.id()], "begin_render") }
+            b.owned(p, b.owners.lookup(c) ?? 0)
+            b.passes += 1
+        }
+        p
+    }
     fn bind(p: u64, x: gpu.Pipeline) {
         std.sync.Shared.with_mutex(held) { mut b =>
+            b.use_in(p, [x.id()], "bind")
             let shader = if b.names.get_view(x.id()) is .Some(n) { n.to_owned() } else { "?" }
             b.drawings.push(Drawing { shader, draws: "" })
         }
@@ -293,22 +378,59 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     }
     fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { gpu.Driver.viewport(p, x, y, w, h) }
     fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { gpu.Driver.scissor(p, x, y, w, h) }
-    fn bind_vertices(p: u64, xs: [gpu.Buffer]) { note_buffers(held, xs) }
-    fn bind_indices(p: u64, b: gpu.Buffer, _wide: bool) { note_buffers(held, [b]) }
-    fn bind_textures(p: u64, _stage: gpu.Stage, xs: [gpu.Sampled]) { std.sync.Shared.with_mutex(held) { mut b => b.drawings.push(Drawing { shader: "", draws: "textures", textures: [x.texture.id() for x in xs] }) } }
-    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) { gpu.Driver.bind_storage_textures(p, stage, xs) }
-    fn bind_buffers(p: u64, _stage: gpu.Stage, xs: [gpu.Buffer]) { note_buffers(held, xs) }
+    fn bind_vertices(p: u64, xs: [gpu.Buffer]) { note_buffers(held, p, xs) }
+    fn bind_indices(p: u64, b: gpu.Buffer, _wide: bool) { note_buffers(held, p, [b]) }
+    fn bind_textures(p: u64, _stage: gpu.Stage, xs: [gpu.Sampled]) {
+        std.sync.Shared.with_mutex(held) { mut b =>
+            for x in xs { b.use_in(p, [x.texture.id(), x.sampler.id()], "bind_textures") }
+            b.drawings.push(Drawing { shader: "", draws: "textures", textures: [x.texture.id() for x in xs] })
+        }
+    }
+    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(p, [x.id() for x in xs], "bind_storage_textures") }
+        gpu.Driver.bind_storage_textures(p, stage, xs)
+    }
+    fn bind_buffers(p: u64, _stage: gpu.Stage, xs: [gpu.Buffer]) { note_buffers(held, p, xs) }
     fn draw(p: u64, vertices: u32, how: gpu.Draw) { std.sync.Shared.with_mutex(held) { mut b => b.draw("draw $vertices ${how.instances} ${how.first_vertex} ${how.first_instance}") } }
     fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) { std.sync.Shared.with_mutex(held) { mut b => b.draw("draw $indices ${how.instances} ${how.first_index} ${how.base_vertex} ${how.first_instance}") } }
-    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) { gpu.Driver.draw_indirect(p, args, indexed, count, offset) }
-    fn end_render(p: u64) { gpu.Driver.end_render(p) }
+    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(p, [args.id()], "draw_indirect") }
+        gpu.Driver.draw_indirect(p, args, indexed, count, offset)
+    }
+    fn end_render(p: u64) {
+        std.sync.Shared.with_mutex(held) { mut b => b.passes -= 1 }
+        gpu.Driver.end_render(p)
+    }
 
-    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 { gpu.Driver.begin_compute(c, textures, buffers) }
-    fn bind_compute(p: u64, x: gpu.ComputePipeline) { gpu.Driver.bind_compute(p, x) }
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 {
+        let p = gpu.Driver.begin_compute(c, textures, buffers)
+        std.sync.Shared.with_mutex(held) { mut b =>
+            b.use_in(c, [x.texture.id() for x in textures], "begin_compute")
+            b.use_in(c, [x.id() for x in buffers], "begin_compute")
+            b.owned(p, b.owners.lookup(c) ?? 0)
+            b.passes += 1
+        }
+        p
+    }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(p, [x.id()], "bind_compute") }
+        gpu.Driver.bind_compute(p, x)
+    }
     fn dispatch(p: u64, x: u32, y: u32, z: u32) { gpu.Driver.dispatch(p, x, y, z) }
-    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) { gpu.Driver.dispatch_indirect(p, args, offset) }
-    fn end_compute(p: u64) { gpu.Driver.end_compute(p) }
+    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) {
+        std.sync.Shared.with_mutex(held) { mut b => b.use_in(p, [args.id()], "dispatch_indirect") }
+        gpu.Driver.dispatch_indirect(p, args, offset)
+    }
+    fn end_compute(p: u64) {
+        std.sync.Shared.with_mutex(held) { mut b => b.passes -= 1 }
+        gpu.Driver.end_compute(p)
+    }
 }
 
 fn opened_now(held: std.sync.Shared<std.sync.Mutex<Bench>>) -> u64 { std.sync.Shared.with_mutex(held) { mut b => b.devices.len() } }
-fn note_buffers(held: std.sync.Shared<std.sync.Mutex<Bench>>, xs: [gpu.Buffer]) { std.sync.Shared.with_mutex(held) { mut b => b.drawings.push(Drawing { shader: "", draws: "buffers", buffers: xs.to_vec() }) } }
+fn note_buffers(held: std.sync.Shared<std.sync.Mutex<Bench>>, p: u64, xs: [gpu.Buffer]) {
+    std.sync.Shared.with_mutex(held) { mut b =>
+        b.use_in(p, [x.id() for x in xs], "a pass")
+        b.drawings.push(Drawing { shader: "", draws: "buffers", buffers: xs.to_vec() })
+    }
+}

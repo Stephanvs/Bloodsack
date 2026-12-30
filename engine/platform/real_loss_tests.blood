@@ -1,0 +1,134 @@
+/// Losses of the real card, where the other tests pretend. `sh engine/platform/lose/lose.sh` runs them, and
+/// `lose/README.md` says what that does. Without the script they do nothing.
+namespace platform
+
+/// Whether `lose.sh` runs this.
+fn is_real() -> bool needs { std.sys.Env } { std.sys.Env.var("LOSE_DLL") is .Some(_) }
+
+/// Has SDL call a function of `lose.c`, because Blood calls no address, and gives the number that it wrote.
+fn ask_library(name: std.ffi.CStr) -> i32 needs { Sdl, SdlParts, std.sys.Env } {
+    let answer = provide { std.mem.Arena } {
+        let library = SdlParts.load(std.ffi.CStr.from_str(std.sys.Env.var("LOSE_DLL") ?? "") ?? c"")
+        let call: Option<Address> = if library is .Some(l) { SdlParts.find(l, name) } else { .None }
+        let told = number(77)
+        if call is .Some(f) && told is .Some(at) && SdlParts.run(f, at, true) { Sdl.atomic_get(at) } else { 99 }
+    }
+    answer
+}
+
+/// Takes the card away from this process.
+fn lose_now() needs { Sdl, SdlParts, std.sys.Env } { assert ask_library(c"lose_now") == 1 }
+
+/// Nothing of the lost device may be left, or Direct3D 12 never opens the card again.
+fn all_is_back() needs { Sdl, SdlParts, std.sys.Env } { assert ask_library(c"count_left") == 0 }
+
+/// The driver refuses for a while after a loss.
+fn open_again(p: Platform) -> gpu.Gpu needs { Sdl, Cards } fails { Error } {
+    for _ in 0..40 {
+        if (move try open_gpu(p, GpuOptions { backend: .Direct3d12 })) is .Ok(g) { return move g }
+        p.sleep_ns(250_000_000)
+    }
+    open_gpu(p, GpuOptions { backend: .Direct3d12 })?
+}
+
+/// The three kinds of calls that end the program when they reach a lost device.
+@timeout(ms: 120000)
+test "a card that is really lost sees no uniform data, no mips and no blit" {
+    provide { std.sys.Host, Loader, Sdl, SdlGpu, SdlParts, SdlDriver, Careful, render.Engine } {
+        let p = start(video: true)?
+        defer stop(move p)
+        if !is_real() { return }
+        for k in 0..3u32 {
+            let g = open_again(p)?
+            defer {
+                g.close()
+                all_is_back()
+            }
+            let spec = gpu.TextureSpec { width: 64, height: 64, mips: 3, uses: gpu.TextureUse { sampled: true, target: true } }
+            let (from_, to) = (g.texture(spec)?, g.texture(spec)?)
+            // SDL makes its pipeline for a format with the first blit or mip of it, and without one it would only fail.
+            let c = g.commands()?
+            c.make_mips(from_)
+            c.blit(from_, to)
+            c.submit_and_wait(g)?
+            let c = g.commands()?
+            lose_now()
+            if k == 0 { c.vertex_uniform(0, [1.0, 2.0, 3.0, 4.0]) }
+            if k == 1 { c.make_mips(from_) }
+            if k == 2 { c.blit(from_, to) }
+            let sent = (try c.submit()).err()
+            assert sent is .Some(e) && e.why.starts_with(gpu.LOST) && g.lost()
+        }
+    }
+}
+
+struct Turns { asked: u64 = 0, plan: Vec<u64> }
+fn open_turns(plan: Vec<u64>) -> std.sync.Shared<std.sync.Mutex<Turns>> { std.sync.Shared.new_mutex(Turns { plan: plan.clone() }) }
+fn close_turns(move held: std.sync.Shared<std.sync.Mutex<Turns>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Takes the card away right before the questions with these numbers, counted over the whole run. `Careful` asks before
+/// every list, uniform, mip and blit.
+layer Really(plan: Vec<u64>): Cards needs { Cards, Sdl, SdlParts, std.sys.Env } {
+    let held: std.sync.Shared<std.sync.Mutex<Turns>> = open_turns(plan);
+    defer close_turns(move held);
+
+    fn open(how: GpuOptions) -> OpenCard fails { Error } {
+        all_is_back()
+        Cards.open(how)?
+    }
+    fn answers(device: u64, proof: u64) -> bool {
+        let now = std.sync.Shared.with_mutex(held) { mut t =>
+            t.asked += 1
+            t.plan.contains(t.asked)
+        }
+        if now { lose_now() }
+        Cards.answers(device, proof)
+    }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { Error } { Cards.attach(device, window, vsync)? }
+    fn detach(device: u64, window: u64) { Cards.detach(device, window) }
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) { Cards.let_go(device, proof, lists, reads) }
+}
+
+/// Questions before the first frame.
+const STARTING: u64 = 12
+
+/// A run that loses nothing, and then three losses in one run, or a run for each number of `FROM..TO`.
+fn turns(range: str) -> Vec<Vec<u64>> {
+    let parts = range.split("..")
+    if parts.len() != 2 { return [[], [25, 70, 110]] }
+    let all: Vec<Vec<u64>> = [[]]
+    for n in (std.num.parse_u64(parts[0]) ?? 0)..(std.num.parse_u64(parts[1]) ?? 0) { all.push([n]) }
+    all
+}
+
+/// The game of `recover_tests.blood`: a box, an image, a model and a window that grows. Without the camera of
+/// `engine/lens`, whose picture gathers over many frames and so depends on where the loss was.
+@timeout(ms: 600000)
+test "a game whose card is really lost ends with the same picture" {
+    provide { std.sys.Host, std.sys.Threads.Live, Loader, Sdl, SdlGpu, SdlParts } {
+        if !is_real() { return }
+        let dir = std.r#test.TempDir.with_prefix("lost")?
+        defer dir.close()?
+        let folder = dir.join("game")?
+        put_files(folder)?
+        let pictures: Vec<Vec<u8>> = []
+        for plan in turns(std.sys.Env.var("LOSE_AT") ?? "") {
+            provide { std.sys.Stdio.Capture, SdlDriver, Really(plan), Careful, render.Engine } {
+                let error = try {
+                    provide { Desktop(DesktopOptions { gpu: GpuOptions { backend: .Direct3d12 }, ..asked(folder) }) } { sack.run<Yard>()? }
+                    ""
+                } catch {
+                    Error { what, why } => "could not $what: $why"
+                    sack.HostError { why } => why.clone()
+                }
+                assert error == ""
+                // A loss while the game starts has no line of its own.
+                let log = std.sys.Stdio.CaptureControl.stderr_text() ?? "not text"
+                assert log.lines().len() == plan.len() || (plan.len() == 1 && plan[0] <= STARTING && log == "")
+            }
+            pictures.push(std.sys.Fs.read("$folder/end.png")?)
+        }
+        assert pictures[0].len() > 1000
+        for i in 1..pictures.len() { if pictures[i] != pictures[0] { assert "run $i" == "the same picture" } }
+    }
+}

@@ -32,8 +32,9 @@ priv struct Doomed {
 priv struct Fates {
     plan: Vec<Loss>
     devices: Vec<Doomed> = []
-    /// The device of each open list and pass.
-    owners: Map<u64, u64> = Map.new()
+    /// The device of each open list, and of each open pass. A backend may give a pass the number of its list.
+    lists: Map<u64, u64> = Map.new()
+    passes: Map<u64, u64> = Map.new()
     problems: Vec<str> = []
 }
 
@@ -65,14 +66,17 @@ priv fn Fates.lost(mut f: Fates, device: u64, call: str) -> bool {
     true
 }
 
+/// The device of an open list or pass, or 0.
+priv fn Fates.owner(f: Fates, id: u64) -> u64 { f.lists.lookup(id) ?? f.passes.lookup(id) ?? 0 }
+
 /// The same for a call on a list or a pass.
 priv fn Fates.lost_in(mut f: Fates, id: u64, call: str) -> bool {
-    let owner = if f.owners.lookup(id) is .Some(d) { d } else { return false }
-    f.lost(owner, call)
+    let owner = f.owner(id)
+    owner != 0 && f.lost(owner, call)
 }
 
 priv fn Fates.quiet_in(f: Fates, id: u64) -> bool {
-    let owner = if f.owners.lookup(id) is .Some(d) { d } else { return false }
+    let owner = f.owner(id)
     for i in 0..f.devices.len() { if f.devices[i].device == owner { return f.plan[i].quiet } }
     false
 }
@@ -96,7 +100,7 @@ priv fn Fates.fault(mut f: Fates, device: u64, what: str) -> Error {
 /// one closes the real one with it.
 ///
 /// It is as rough as a real driver: a call that cannot fail is swallowed without a word, `is_read` stays false for
-/// ever, and uniform data for a lost device is a problem even when nobody was told, because SDL 3.4.22 crashes there.
+/// ever, and uniform data, mips and blits for a lost device are a problem even when nobody was told, because SDL 3.4.22 crashes there.
 pub layer Losing(plan: Vec<Loss>): Driver, Losses needs { Driver } {
     let held: std.sync.Shared<std.sync.Mutex<Fates>> = start_fates(plan);
     defer end_fates(move held);
@@ -184,12 +188,12 @@ pub layer Losing(plan: Vec<Loss>): Driver, Losses needs { Driver } {
     fn begin(device: u64) -> u64 fails { Error } {
         stop(held, device, "begin")?
         let c = Driver.begin(device)?
-        own(held, c, device)
+        std.sync.Shared.with_mutex(held) { mut f => { let _ = f.lists.put(c, device) } }
         c
     }
     fn submit(device: u64, c: u64, wait: bool) fails { Error } {
         let refused = try stop(held, device, "submit")
-        disown(held, c)
+        std.sync.Shared.with_mutex(held) { mut f => { let _ = f.lists.remove(c) } }
         // SDL takes a list also when it refuses it.
         let sent = try Driver.submit(device, c, wait)
         refused?
@@ -207,10 +211,10 @@ pub layer Losing(plan: Vec<Loss>): Driver, Losses needs { Driver } {
     }
     fn copy_in(c: u64, staging: u64, buffers: [BufferCopy], textures: [TextureCopy]) { if !gone_in(held, c, "copy_in") { Driver.copy_in(c, staging, buffers, textures) } }
     fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) { if !gone_in(held, c, "copy_buffer") { Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) } }
-    fn make_mips(c: u64, t: Texture) { if !gone_in(held, c, "make_mips") { Driver.make_mips(c, t) } }
-    fn blit(c: u64, from_: Texture, to: Texture) { if !gone_in(held, c, "blit") { Driver.blit(c, from_, to) } }
-    fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]) { if !crashes(held, c) { Driver.uniform_f32(c, stage, slot, data) } }
-    fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) { if !crashes(held, c) { Driver.uniform_u32(c, stage, slot, data) } }
+    fn make_mips(c: u64, t: Texture) { if !crashes(held, c, "make_mips") { Driver.make_mips(c, t) } }
+    fn blit(c: u64, from_: Texture, to: Texture) { if !crashes(held, c, "blit") { Driver.blit(c, from_, to) } }
+    fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]) { if !crashes(held, c, "uniform data") { Driver.uniform_f32(c, stage, slot, data) } }
+    fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) { if !crashes(held, c, "uniform data") { Driver.uniform_u32(c, stage, slot, data) } }
     fn group(c: u64, name: str) { if !gone_in(held, c, "group") { Driver.group(c, name) } }
     fn end_group(c: u64) { if !gone_in(held, c, "end_group") { Driver.end_group(c) } }
 
@@ -263,17 +267,18 @@ priv fn stop(held: std.sync.Shared<std.sync.Mutex<Fates>>, device: u64, call: st
     if e is .Some(x) { fail x.clone() }
 }
 
-/// Uniform data on a lost device, told or not.
-priv fn crashes(held: std.sync.Shared<std.sync.Mutex<Fates>>, c: u64) -> bool {
+/// The calls that end the program on a lost device, told or not: uniform data, and what SDL draws with uniform data of
+/// its own.
+priv fn crashes(held: std.sync.Shared<std.sync.Mutex<Fates>>, c: u64, call: str) -> bool {
     std.sync.Shared.with_mutex(held) { mut f =>
-        let is_gone = f.lost_in(c, "uniform")
+        let is_gone = f.lost_in(c, call)
         // Nobody can know of a quiet loss before a call has failed.
-        if is_gone && !f.quiet_in(c) { f.blame("uniform data went to a lost device, where SDL 3.4.22 crashes") }
+        if is_gone && !f.quiet_in(c) { f.blame("$call went to a lost device, where SDL 3.4.22 crashes") }
         is_gone
     }
 }
 
-/// Remembers whose a list or a pass is. 0 is a pass that never started.
-priv fn own(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64, device: u64) { if id != 0 { std.sync.Shared.with_mutex(held) { mut f => { let _ = f.owners.put(id, device) } } } }
-priv fn disown(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64) { std.sync.Shared.with_mutex(held) { mut f => { let _ = f.owners.remove(id) } } }
-priv fn owner_of(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64) -> u64 { std.sync.Shared.with_mutex(held) { mut f => if f.owners.lookup(id) is .Some(d) { d } else { 0 } } }
+/// Remembers whose a pass is. 0 is a pass that never started.
+priv fn own(held: std.sync.Shared<std.sync.Mutex<Fates>>, p: u64, device: u64) { if p != 0 { std.sync.Shared.with_mutex(held) { mut f => { let _ = f.passes.put(p, device) } } } }
+priv fn disown(held: std.sync.Shared<std.sync.Mutex<Fates>>, p: u64) { std.sync.Shared.with_mutex(held) { mut f => { let _ = f.passes.remove(p) } } }
+priv fn owner_of(held: std.sync.Shared<std.sync.Mutex<Fates>>, id: u64) -> u64 { std.sync.Shared.with_mutex(held) { mut f => f.owner(id) } }

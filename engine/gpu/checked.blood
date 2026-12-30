@@ -67,6 +67,8 @@ priv struct Ledger {
     pipelines: Map<u64, KnownPipeline> = Map.new()
     /// The GPU that each buffer, texture, sampler and pipeline was made on.
     owners: Map<u64, u64> = Map.new()
+    /// GPUs that were closed. What was made on them may still be in somebody's hands.
+    closed: Vec<u64> = []
     lists: Vec<List> = []
     passes: Vec<Open> = []
 }
@@ -93,7 +95,7 @@ priv fn called(name: str, id: u64, kind: str) -> str { if name.is_empty() { "$ki
 priv fn Ledger.foreign(mut s: Ledger, list: u64, id: u64, what: str, name: str) -> bool {
     let owner = if s.owners.lookup(id) is .Some(d) { d } else { return false }
     for l in s.lists {
-        if l.id == list && l.device != owner { return !s.bad(list, what, "$name belongs to another GPU that this program opened. Make it on the GPU whose commands use it") }
+        if l.id == list && l.device != owner { return !s.bad(list, what, if s.closed.contains(owner) { "$name can not be used: $CLOSED" } else { "$name belongs to another GPU that this program opened. Make it on the GPU whose commands use it" }) }
     }
     false
 }
@@ -128,11 +130,12 @@ priv fn Ledger.buffer_ok(mut s: Ledger, list: u64, b: Buffer, need: Need, what: 
     let written = false
     if s.buffers.get_view(b.raw) is .Some(k) {
         name = called(k.name, b.raw, "buffer")
+        // Closing a GPU releases everything, so this case comes first.
+        if s.foreign(list, b.raw, what, name) { return false }
         if !k.alive { return s.bad(list, what, "$name was released. Release it after the last frame that uses it") }
         u = k.uses
         written = k.written
     } else { return s.bad(list, what, "$name does not belong to this GPU") }
-    if s.foreign(list, b.raw, what, name) { return false }
     let (has, field) = match need {
         .Vertex => (u.vertex, "vertex")
         .Index => (u.index, "index")
@@ -156,11 +159,11 @@ priv fn Ledger.texture_ok(mut s: Ledger, list: u64, t: Texture, look: Look, what
     let written = false
     if s.textures.get_view(t.raw) is .Some(k) {
         name = called(k.name, t.raw, "texture")
+        if s.foreign(list, t.raw, what, name) { return false }
         if !k.alive { return s.bad(list, what, "$name was released. Release it after the last frame that uses it") }
         u = k.spec.uses
         written = k.written
     } else { return s.bad(list, what, "$name does not belong to this GPU. A window's picture is gone after `submit`") }
-    if s.foreign(list, t.raw, what, name) { return false }
     let (has, field) = match look {
         .Sampled => (u.sampled, "sampled")
         .Target => (u.target, "target")
@@ -473,7 +476,10 @@ pub layer Checked: Driver needs { Driver } {
     fn supports(device: u64, format: Format, uses: TextureUse) -> bool { Driver.supports(device, format, uses) }
     fn now_ns() -> u64 { Driver.now_ns() }
     fn wait(device: u64) { Driver.wait(device) }
-    fn close(device: u64) { Driver.close(device) }
+    fn close(device: u64) {
+        Driver.close(device)
+        std.sync.Shared.with_mutex(held) { mut s => s.closed.push(device) }
+    }
     fn lost(device: u64) -> bool { Driver.lost(device) }
 
     fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } {
@@ -612,7 +618,11 @@ pub layer Checked: Driver needs { Driver } {
         let got = Driver.lend_picture(c, surface)?
         if got is .Some(x) {
             let spec = TextureSpec { width: x.width, height: x.height, uses: TextureUse { target: true } }
-            std.sync.Shared.with_mutex(held) { mut s => s.textures.insert(x.texture, KnownTexture { spec, lent: true, name: "the window's picture" }) }
+            std.sync.Shared.with_mutex(held) { mut s =>
+                s.textures.insert(x.texture, KnownTexture { spec, lent: true, name: "the window's picture" })
+                // It may lie where something of a GPU before this one lay.
+                for l in s.lists { if l.id == c { s.owners.insert(x.texture, l.device) } }
+            }
         }
         got
     }
