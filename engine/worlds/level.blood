@@ -1,0 +1,281 @@
+/// A level as data: named placements, prefabs, groups and settings, read from text or built by code.
+///
+/// ```text
+/// level harbour
+///
+/// settings {
+///     tide: { height: 1.5 }
+/// }
+///
+/// prefab lamp {
+///     Post post { at: [0, 0] }
+///     Glow bulb { at: [0, 3], light: { range: 12 } }
+/// }
+///
+/// Door gate { at: [10, 2], tags: [exit] }
+/// Lever { at: [8, 2], opens: { door: @gate } }
+/// lamp west { at: [3, 3], bulb.light.range: 20 }
+/// ```
+///
+/// A placement is a type, a name if it needs one, and what differs from the type's defaults. The type
+/// is one of the game's `sack.Entity` structs or a prefab, and the keys are its fields.
+namespace worlds
+
+/// What a node of a level is.
+@derive(Copy, Eq)
+priv enum Kind {
+    Number, Text, Word, Link, List, Record
+    /// A word with values after it: `Walk { speed: 3 }` or `Wait(3)`.
+    Call
+    /// Statements.
+    Place, Group, Prefab, Settings
+}
+
+/// One value or one statement. Children hang in a list from `first` through `next`. Node 0 is the
+/// file, so 0 also means "none".
+@derive(Copy)
+priv struct Node {
+    priv kind: Kind
+    /// The key in a record, or the type of a placement: a place in `Tree.names`.
+    priv key: u32 = 0
+    /// The text of a value, or the name of a placement.
+    priv name: u32 = 0
+    priv number: f64 = 0.0
+    priv first: u32 = 0
+    priv last: u32 = 0
+    priv next: u32 = 0
+    priv line: u32 = 0
+    priv column: u32 = 0
+    /// The comment lines above it and the comment behind it.
+    priv above: u32 = 0
+    priv beside: u32 = 0
+    /// An empty line comes before it.
+    priv gap: bool = false
+}
+
+/// The nodes of a level. `names[0]` is the empty text.
+priv struct Tree {
+    priv nodes: Vec<Node> = []
+    priv names: Vec<str> = []
+}
+
+priv fn new_tree() -> Tree { Tree { nodes: [Node { kind: .Group }], names: [""] } }
+
+priv fn text_id(mut t: Tree, text: str) -> u32 {
+    if text.is_empty() { return 0 }
+    t.names.push(text.clone())
+    (t.names.len() - 1).to_u32()
+}
+
+/// A node outside of any list.
+priv fn new_node(mut t: Tree, node: Node) -> u32 {
+    t.nodes.push(node)
+    (t.nodes.len() - 1).to_u32()
+}
+
+/// Hangs `child` behind the other children of `parent`.
+priv fn hang(mut t: Tree, parent: u32, child: u32) {
+    let p = parent.to_u64()
+    let last = t.nodes[p].last
+    if last == 0 { t.nodes[p].first = child } else { t.nodes[last.to_u64()].next = child }
+    t.nodes[p].last = child
+}
+
+priv fn node_at(t: Tree, i: u32) -> Node { t.nodes[i.to_u64()] }
+priv fn key_of(t: Tree, i: u32) -> view str { t.names[t.nodes[i.to_u64()].key.to_u64()] }
+priv fn name_of(t: Tree, i: u32) -> view str { t.names[t.nodes[i.to_u64()].name.to_u64()] }
+
+/// Whether the node is a statement and not a value.
+priv fn is_statement(k: Kind) -> bool { k == Kind.Place || k == Kind.Group || k == Kind.Prefab || k == Kind.Settings }
+
+/// The value under `key` in a record, or 0.
+priv fn entry(t: Tree, record: u32, key: str) -> u32 {
+    let at = t.nodes[record.to_u64()].first
+    while at != 0 {
+        let n = t.nodes[at.to_u64()]
+        if !is_statement(n.kind) && t.names[n.key.to_u64()] == key { return at }
+        at = n.next
+    }
+    0
+}
+
+priv fn child_count(t: Tree, i: u32) -> u64 {
+    let n: u64 = 0
+    let at = t.nodes[i.to_u64()].first
+    while at != 0 {
+        n += 1
+        at = t.nodes[at.to_u64()].next
+    }
+    n
+}
+
+/// A copy of `i` and everything in it, outside of any list.
+priv fn copy_node(mut t: Tree, i: u32) -> u32 {
+    let old = node_at(t, i)
+    let made = new_node(mut t, Node { first: 0, last: 0, next: 0, ..old })
+    let at = old.first
+    while at != 0 {
+        let next = node_at(t, at).next
+        let child = copy_node(mut t, at)
+        hang(mut t, made, child)
+        at = next
+    }
+    made
+}
+
+/// A level. `worlds.parse` reads one from text, `worlds.Level.new` starts an empty one, and
+/// `level.text()` writes it.
+pub struct Level {
+    pub name: str = ""
+    /// The file it came from, for messages.
+    pub file: str = ""
+    priv tree: Tree
+    priv source: str = ""
+    /// The comment above the header.
+    priv above: str = ""
+}
+
+/// An empty level to fill from code.
+pub fn Level.new(name: str) -> Level { Level { name: name.clone(), tree: new_tree() } }
+
+/// A value for `Level.set`, as the text format has them.
+pub enum Value {
+    Number(f64)
+    Text(str)
+    /// `true`, `false`, `none`, or a variant of an enum.
+    Word(str)
+    /// Another placement, by name: `@gate`.
+    Link(str)
+    List(Vec<Value>)
+}
+
+/// Names one placement of a level that code builds.
+@derive(Copy, Eq)
+pub struct Spot { priv node: u32 }
+
+/// Adds a placement: `level.place("Rock", "boulder")`. `kind` is an entity type of the game or a
+/// prefab, and an empty name means none. Nothing is checked before the level is loaded.
+pub fn Level.place(mut l: Level, kind: str, name: str = "") -> Spot { l.add(0, kind, name) }
+
+/// Adds a placement inside another one, whose place it moves with.
+pub fn Level.place_in(mut l: Level, parent: Spot, kind: str, name: str = "") -> Spot { l.add(parent.node, kind, name) }
+
+priv fn Level.add(mut l: Level, parent: u32, kind: str, name: str) -> Spot {
+    let key = text_id(mut l.tree, kind)
+    let called = text_id(mut l.tree, name)
+    let made = new_node(mut l.tree, Node { kind: .Place, key, name: called })
+    hang(mut l.tree, parent, made)
+    Spot { node: made }
+}
+
+/// Starts a prefab. Fill it with `place_in`, then place it by its name.
+pub fn Level.prefab(mut l: Level, name: str) -> Spot {
+    let called = text_id(mut l.tree, name)
+    let made = new_node(mut l.tree, Node { kind: .Prefab, name: called })
+    hang(mut l.tree, 0, made)
+    Spot { node: made }
+}
+
+/// Puts a placement at a place in 2D.
+pub fn Level.at2(mut l: Level, s: Spot, at: math.Vec2) { l.set(s, "at", .List([.Number(plain(at.x)), .Number(plain(at.y))])) }
+
+/// Puts a placement at a place in 3D.
+pub fn Level.at3(mut l: Level, s: Spot, at: math.Vec3) { l.set(s, "at", .List([.Number(plain(at.x)), .Number(plain(at.y)), .Number(plain(at.z))])) }
+
+/// Sets one value of a placement: `level.set(rock, "velocity.x", .Number(60.0))`. It replaces the value
+/// that has this key.
+pub fn Level.set(mut l: Level, s: Spot, key: str, value: Value) {
+    let made = value_node(mut l.tree, value)
+    l.tree.nodes[made.to_u64()].key = text_id(mut l.tree, key)
+    replace_entry(mut l.tree, s.node, key, made)
+}
+
+/// Hangs `made` in the place of the entry `key`, or behind the others.
+priv fn replace_entry(mut t: Tree, record: u32, key: str, made: u32) {
+    let old = entry(t, record, key)
+    if old == 0 {
+        hang(mut t, record, made)
+        return
+    }
+    let was = node_at(t, old)
+    let new = node_at(t, made)
+    t.nodes[old.to_u64()] = Node { next: was.next, key: was.key, ..new }
+}
+
+priv fn value_node(mut t: Tree, v: Value) -> u32 {
+    match v {
+        .Number(x) => new_node(mut t, Node { kind: .Number, number: x })
+        .Text(s) => {
+            let name = text_id(mut t, s)
+            new_node(mut t, Node { kind: .Text, name })
+        }
+        .Word(s) => {
+            let name = text_id(mut t, s)
+            new_node(mut t, Node { kind: .Word, name })
+        }
+        .Link(s) => {
+            let name = text_id(mut t, s)
+            new_node(mut t, Node { kind: .Link, name })
+        }
+        .List(xs) => {
+            let made = new_node(mut t, Node { kind: .List })
+            for x in xs {
+                let child = value_node(mut t, x)
+                hang(mut t, made, child)
+            }
+            made
+        }
+    }
+}
+
+/// The `f64` that is written with the digits of `x`, so 0.1 stays 0.1.
+priv fn plain(x: f32) -> f64 {
+    if x == std.f32.floor(x) { return x.to_f64() }
+    std.num.parse_f64("$x") ?? x.to_f64()
+}
+
+/// Takes the prefabs of another level, such as a file of parts that many levels share. A prefab this
+/// level already has stays as it is.
+pub fn Level.take_prefabs(mut l: Level, from: Level) {
+    let mine = prefab_names(l.tree)
+    let at = node_at(from.tree, 0).first
+    while at != 0 {
+        let n = node_at(from.tree, at)
+        if n.kind == Kind.Prefab && !mine.contains(name_of(from.tree, at).to_owned()) {
+            let made = import_node(mut l.tree, from.tree, at)
+            hang(mut l.tree, 0, made)
+        }
+        at = n.next
+    }
+}
+
+priv fn import_node(mut t: Tree, from: Tree, i: u32) -> u32 {
+    let old = node_at(from, i)
+    let key = text_id(mut t, key_of(from, i).to_owned())
+    let name = text_id(mut t, name_of(from, i).to_owned())
+    let made = new_node(mut t, Node { kind: old.kind, key, name, number: old.number })
+    let at = old.first
+    while at != 0 {
+        let child = import_node(mut t, from, at)
+        hang(mut t, made, child)
+        at = node_at(from, at).next
+    }
+    made
+}
+
+priv fn prefab_names(t: Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = node_at(t, 0).first
+    while at != 0 {
+        if node_at(t, at).kind == Kind.Prefab { out.push(name_of(t, at).to_owned()) }
+        at = node_at(t, at).next
+    }
+    out
+}
+
+/// How many placements the file itself has, without what prefabs unfold to.
+pub fn Level.len(l: Level) -> u64 {
+    let n: u64 = 0
+    for x in l.tree.nodes { if x.kind == Kind.Place { n += 1 } }
+    n
+}

@@ -1,0 +1,319 @@
+/// Reads maps of the Tiled map editor in its open JSON format (`.tmj` and `.tsj`).
+///
+/// The format is documented at doc.mapeditor.org. The reader was written from that description. It takes
+/// orthogonal, isometric, staggered hexagonal and infinite maps, tile data as numbers or as base64 with
+/// zlib or gzip, tile sets inside the map or beside it, animations, tile properties, collision shapes and
+/// object layers.
+///
+/// Tiled counts rows downwards. Here `+Y` is up, so row `r` of the file is the row `-1 - r`, and the upper left
+/// corner of the map is at `(0, 0)`.
+namespace worlds
+
+/// A Tiled map as the types of this package.
+pub struct Tiled {
+    pub map: TileMap = TileMap {}
+    /// The objects of all object layers.
+    pub objects: Vec<TiledObject> = []
+    pub properties: Vec<Property> = []
+    /// The picture of each tile set, with the number of its first tile. All sets become one.
+    pub pictures: Vec<TiledPicture> = []
+}
+
+/// One tile set of a file, in the one set of the map.
+pub struct TiledPicture {
+    pub name: str
+    pub image: str
+    /// The number of its first tile in `TileMap.set`.
+    pub first: u32
+    pub columns: u32
+    pub count: u32
+}
+
+/// An object of an object layer, such as a spawn point.
+pub struct TiledObject {
+    pub name: str = ""
+    /// Its class, which older versions of Tiled call its type. `Tiled.level` places an entity of this type.
+    pub class: str = ""
+    pub layer: str = ""
+    /// Its lower left corner, or its point, in world units.
+    pub at: math.Vec2 = math.Vec2.ZERO
+    pub size: math.Vec2 = math.Vec2.ZERO
+    /// Anticlockwise, in degrees.
+    pub turn: f32 = 0.0
+    /// The corners of a polygon or a line, from `at`.
+    pub points: Vec<math.Vec2> = []
+    /// The tile it shows.
+    pub tile: Cell = Cell.EMPTY
+    pub properties: Vec<Property> = []
+}
+
+/// The largest map this reader takes, in cells, so a damaged size cannot fill the memory.
+priv const MOST_CELLS: u64 = 67108864
+
+priv fn bad_file(place: str, what: str, fix: str) -> Bad { Bad { problems: [Problem { what: if place.is_empty() { what.clone() } else { "`$place` $what" }, fix: fix.clone() }] } }
+
+priv fn json_of(text: str, name: str) -> std.json.Doc fails { Bad } {
+    let doc = try { std.json.Doc.parse(text)? } catch { e => { fail bad_file(name, "is not valid JSON: ${e.format_in(std.bytes.of_str(text))}", "Save the map from Tiled as JSON (`.tmj`).") } }
+    if !doc.root().is_object() { fail bad_file(name, "is not a JSON object", "Save the map from Tiled as JSON (`.tmj`).") }
+    doc
+}
+
+priv fn number_in(n: std.json.DocNode, key: str, other: f64) -> f64 {
+    if n.get(key) is .Some(v) && v.as_f64() is .Some(x) && x.is_finite() && x.abs() < 1000000000000.0 { x } else { other }
+}
+
+priv fn text_in(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// A size or a count, which must be from `lo` to `hi`.
+priv fn count_in(n: std.json.DocNode, key: str, place: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let x = number_in(n, key, -1.0)
+    if x < lo.to_f64() || x > hi.to_f64() || x != std.f64.floor(x) { fail bad_file("$place$key", "is not a whole number from $lo to $hi", "Save the map again from Tiled.") }
+    x.to_u64()
+}
+
+priv fn properties_in(n: std.json.DocNode) -> Vec<Property> {
+    let out: Vec<Property> = []
+    let .Some(list) = n.get("properties") else { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(p) {
+        let name = text_in(p, "name")
+        let .Some(v) = p.get("value") else { continue }
+        let value = if v.as_bool() is .Some(b) { PropertyValue.Flag(b) } else if v.as_f64() is .Some(x) { PropertyValue.Number(x) } else { PropertyValue.Text(v.as_str() ?? "") }
+        out.push(Property { name, value })
+    }
+    out
+}
+
+/// Reads a map. `beside` has the text of each tile set file that the map names, by the name in the map.
+pub fn read_tiled(text: str, beside: [(str, str)] = []) -> Tiled fails { Bad } {
+    let doc = json_of(text, "")?
+    let root = doc.root()
+    let kind = text_in(root, "orientation")
+    let w = count_in(root, "tilewidth", "", 1, 65536)?.to_f32()
+    let h = count_in(root, "tileheight", "", 1, 65536)?.to_f32()
+    let cell = math.Vec2.new(w, h)
+    let out = Tiled {}
+    out.properties = properties_in(root)
+    match kind {
+        "orthogonal" => out.map.grid = Grid { cell }
+        "isometric" => out.map.grid = Grid { kind: .Isometric, cell }
+        "hexagonal" => {
+            // The rows are counted from the other end here, so an odd row of the file has an even number. The same
+            // holds for the direction in which a column is shifted.
+            let odd = text_in(root, "staggerindex") != "even"
+            let rows = text_in(root, "staggeraxis") != "x"
+            out.map.grid = Grid { kind: if rows { GridKind.HexPointy } else { GridKind.HexFlat }, cell, even: odd }
+        }
+        _ => fail bad_file("orientation", "is \"$kind\", which this reader does not have", "Use an orthogonal, isometric or hexagonal map.")
+    }
+    // The first number of each set in the file, with the number of its first tile here.
+    let firsts: Vec<(u64, u32, u32)> = []
+    if root.get("tilesets") is .Some(sets) {
+        let it = sets.elems()
+        while it.next(sets) is .Some(s) {
+            let gid = count_in(s, "firstgid", "tilesets.", 1, 268435455)?
+            let source = text_in(s, "source")
+            let first = out.map.set.tiles.len().to_u32()
+            if source.is_empty() {
+                read_set(mut out, s, h)?
+            } else {
+                let found = false
+                for b in beside {
+                    if b.0 != source || found { continue }
+                    let other = json_of(b.1, source)?
+                    read_set(mut out, other.root(), h)?
+                    found = true
+                }
+                if !found { fail bad_file("tilesets", "names the file \"$source\", which was not given", "Pass its text: `worlds.read_tiled(map, [(\"$source\", text)])`.") }
+            }
+            firsts.push((gid, first, out.map.set.tiles.len().to_u32() - first))
+        }
+    }
+    if root.get("layers") is .Some(layers) { read_layers(mut out, layers, firsts, math.Vec2.ZERO, 0)? }
+    out
+}
+
+priv fn read_set(mut out: Tiled, s: std.json.DocNode, map_height: f32) fails { Bad } {
+    let count = count_in(s, "tilecount", "tilesets.", 0, 1048576)?
+    let first = out.map.set.tiles.len()
+    let columns = std.num.max(number_in(s, "columns", 1.0), 1.0).to_u32()
+    out.pictures.push(TiledPicture { name: text_in(s, "name"), image: text_in(s, "image"), first: first.to_u32(), columns, count: count.to_u32() })
+    if first == 0 {
+        out.map.set.name = text_in(s, "name")
+        out.map.set.image = text_in(s, "image")
+        out.map.set.columns = columns
+    }
+    for _ in 0..count { out.map.set.tiles.push(Tile {}) }
+    let .Some(tiles) = s.get("tiles") else { return }
+    let w = std.num.max(number_in(s, "tilewidth", 1.0), 1.0).to_f32()
+    let h = std.num.max(number_in(s, "tileheight", map_height.to_f64()), 1.0).to_f32()
+    let it = tiles.elems()
+    while it.next(tiles) is .Some(t) {
+        let id = count_in(t, "id", "tilesets.tiles.", 0, 1048576)?
+        if id >= count { fail bad_file("tilesets.tiles.id", "is $id, and the set has $count tiles", "Save the tile set again from Tiled.") }
+        let at = first + id
+        out.map.set.tiles[at].name = if text_in(t, "class").is_empty() { text_in(t, "type") } else { text_in(t, "class") }
+        out.map.set.tiles[at].properties = properties_in(t)
+        for p in out.map.set.tiles[at].properties { if p.name == "solid" && p.value == PropertyValue.Flag(true) { out.map.set.tiles[at].solid = .Full } }
+        if t.get("animation") is .Some(frames) {
+            let f = frames.elems()
+            while f.next(frames) is .Some(x) {
+                let tile = count_in(x, "tileid", "animation.", 0, 1048576)?
+                if tile < count { out.map.set.tiles[at].frames.push(TileFrame { tile: (first + tile).to_u32(), seconds: (std.num.max(number_in(x, "duration", 0.0), 0.0) / 1000.0).to_f32() }) }
+            }
+        }
+        if t.get("objectgroup") is .Some(group) && group.get("objects") is .Some(list) && list.at(0) is .Some(o) { if solid_of(o, w, h) is .Some(shape) { out.map.set.tiles[at].solid = shape } }
+    }
+}
+
+/// The first collision shape that was drawn on a tile.
+priv fn solid_of(o: std.json.DocNode, w: f32, h: f32) -> Option<Solid> {
+    let x = number_in(o, "x", 0.0).to_f32()
+    let y = number_in(o, "y", 0.0).to_f32()
+    let points: Vec<math.Vec2> = []
+    if o.get("polygon") is .Some(list) {
+        let it = list.elems()
+        while it.next(list) is .Some(p) { points.push(math.Vec2.new((x + number_in(p, "x", 0.0).to_f32()) / w, 1.0 - (y + number_in(p, "y", 0.0).to_f32()) / h)) }
+    } else {
+        let a = number_in(o, "width", 0.0).to_f32()
+        let b = number_in(o, "height", 0.0).to_f32()
+        if a <= 0.0 || b <= 0.0 { return .None }
+        if x == 0.0 && y == 0.0 && a == w && b == h { return .Some(Solid.Full) }
+        points = [math.Vec2.new(x / w, 1.0 - (y + b) / h), math.Vec2.new((x + a) / w, 1.0 - (y + b) / h), math.Vec2.new((x + a) / w, 1.0 - y / h), math.Vec2.new(x / w, 1.0 - y / h)]
+    }
+    if points.len() < 3 { return .None }
+    let area = 0.0f32
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        area += a.x * b.y - b.x * a.y
+    }
+    if area < 0.0 { points.reverse() }
+    .Some(Solid.Shape(points))
+}
+
+priv fn read_layers(mut out: Tiled, layers: std.json.DocNode, firsts: Vec<(u64, u32, u32)>, offset: math.Vec2, depth: u64) fails { Bad } {
+    if depth > 16 { fail bad_file("layers", "nest more than 16 deep", "Use fewer groups.") }
+    let it = layers.elems()
+    while it.next(layers) is .Some(l) {
+        let name = text_in(l, "name")
+        let moved = offset.add(math.Vec2.new(number_in(l, "offsetx", 0.0).to_f32(), -number_in(l, "offsety", 0.0).to_f32()))
+        match text_in(l, "type") {
+            "group" => if l.get("layers") is .Some(inner) { read_layers(mut out, inner, firsts, moved, depth + 1)? }
+            "tilelayer" => {
+                let layer = Layer {
+                    name: name.clone(), offset: moved, opacity: number_in(l, "opacity", 1.0).to_f32()
+                    visible: if l.get("visible") is .Some(v) { v.as_bool() ?? true } else { true }
+                    parallax: math.Vec2.new(number_in(l, "parallaxx", 1.0).to_f32(), number_in(l, "parallaxy", 1.0).to_f32())
+                    properties: properties_in(l)
+                }
+                if l.get("chunks") is .Some(chunks) {
+                    let c = chunks.elems()
+                    while c.next(chunks) is .Some(x) { read_cells(mut layer, x, l, firsts, number_in(x, "x", 0.0), number_in(x, "y", 0.0), name)? }
+                } else { read_cells(mut layer, l, l, firsts, 0.0, 0.0, name)? }
+                out.map.layers.push(move layer)
+            }
+            "objectgroup" => read_objects(mut out, l, firsts, name, moved)
+            _ => {}
+        }
+    }
+}
+
+/// The cells of a layer, or of one chunk of an infinite map.
+priv fn read_cells(mut layer: Layer, part: std.json.DocNode, l: std.json.DocNode, firsts: Vec<(u64, u32, u32)>, x0: f64, y0: f64, name: str) fails { Bad } {
+    let w = count_in(part, "width", "layers.", 0, 1048576)?
+    let h = count_in(part, "height", "layers.", 0, 1048576)?
+    if w * h > MOST_CELLS || x0.abs() > 1000000000.0 || y0.abs() > 1000000000.0 { fail bad_file("layers.$name", "has $w by $h cells, and this reader takes at most $MOST_CELLS", "Split the map.") }
+    let .Some(data) = part.get("data") else { return }
+    let bytes: Vec<u8> = []
+    let packed = data.is_str()
+    if packed { bytes = unpack(data.as_str() ?? "", text_in(l, "compression"), w * h * 4, name)? }
+    let have = if packed { bytes.len() / 4 } else { data.len() }
+    if have != w * h { fail bad_file("layers.$name", "has $have cells of data, and its size says ${w * h}", "Save the map again from Tiled.") }
+    let it = data.elems()
+    for i in 0..w * h {
+        let gid: u64 = 0
+        if packed { gid = std.bytes.load_u32_le(bytes, i * 4).to_u64() } else if it.next(data) is .Some(v) { gid = v.as_u64() ?? 0 }
+        let cell = cell_of(gid, firsts)
+        if !cell.is_empty() { layer_set(mut layer, x0.to_i32() + (i % w).to_i32(), -1 - y0.to_i32() - (i / w).to_i32(), cell) }
+    }
+}
+
+/// A tile number of the file. The upper three bits mirror and turn. A number of no set is an empty cell.
+priv fn cell_of(gid: u64, firsts: Vec<(u64, u32, u32)>) -> Cell {
+    let flags = (gid & 0xe000_0000).to_u32()
+    let id = gid & 0x0fff_ffff
+    let best = Cell.EMPTY
+    for f in firsts { if id >= f.0 && id - f.0 < f.2.to_u64() { best = Cell { bits: Cell.of(f.1 + (id - f.0).to_u32()).bits | flags } } }
+    best
+}
+
+priv fn unpack(text: str, how: str, size: u64, name: str) -> Vec<u8> fails { Bad } {
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(text.trim()), .Standard)? } catch { _ => { fail bad_file("layers.$name", "has data that is not base64", "Save the map again from Tiled.") } }
+    let limits = std.compress.deflate.Options { max_out: size }
+    match how {
+        "" => raw
+        "zlib" => try { std.compress.deflate.inflate_zlib(raw, limits)? } catch { _ => { fail bad_file("layers.$name", "has zlib data that is damaged", "Save the map again from Tiled.") } }
+        "gzip" => {
+            // Ten bytes of header without a name, then raw deflate, then eight bytes of sums.
+            if raw.len() < 18 || raw[0] != 31 || raw[1] != 139 || raw[3] != 0 { fail bad_file("layers.$name", "has gzip data that is damaged", "Save the map again from Tiled.") }
+            try { std.compress.deflate.inflate(raw[10..raw.len() - 8], limits)? } catch { _ => { fail bad_file("layers.$name", "has gzip data that is damaged", "Save the map again from Tiled.") } }
+        }
+        _ => fail bad_file("layers.$name", "is compressed with \"$how\", which this reader does not have", "Choose \"Base64 (zlib compressed)\" or \"CSV\" as the tile layer format of the map.")
+    }
+}
+
+priv fn read_objects(mut out: Tiled, l: std.json.DocNode, firsts: Vec<(u64, u32, u32)>, layer: str, offset: math.Vec2) {
+    let .Some(list) = l.get("objects") else { return }
+    let it = list.elems()
+    while it.next(list) is .Some(o) {
+        let size = math.Vec2.new(number_in(o, "width", 0.0).to_f32(), number_in(o, "height", 0.0).to_f32())
+        let tile = cell_of(number_in(o, "gid", 0.0).to_u64(), firsts)
+        // A tile object is placed by its lower left corner, and a box by its upper left one.
+        let drop = if tile.is_empty() { size.y } else { 0.0 }
+        let at = math.Vec2.new(number_in(o, "x", 0.0).to_f32(), -number_in(o, "y", 0.0).to_f32() - drop).add(offset)
+        let points: Vec<math.Vec2> = []
+        for key in ["polygon", "polyline"] {
+            if o.get(key) is .Some(ps) {
+                let p = ps.elems()
+                while p.next(ps) is .Some(x) { points.push(math.Vec2.new(number_in(x, "x", 0.0).to_f32(), -number_in(x, "y", 0.0).to_f32())) }
+            }
+        }
+        out.objects.push(TiledObject {
+            name: text_in(o, "name"), class: if text_in(o, "class").is_empty() { text_in(o, "type") } else { text_in(o, "class") }
+            layer: layer.clone(), at, size, turn: -number_in(o, "rotation", 0.0).to_f32(), points, tile, properties: properties_in(o)
+        })
+    }
+}
+
+/// The objects that have a class as a level: the class is the entity type or the prefab, and each property is a
+/// key, so a Tiled property `weight.kilos` sets that field. A text property that starts with `@` is a link.
+pub fn Tiled.level(t: Tiled, name: str) -> Level {
+    let l = Level.new(name)
+    for o in t.objects {
+        if o.class.is_empty() { continue }
+        let s = l.place(o.class, bare_name(o.name))
+        l.at2(s, o.at)
+        if o.turn != 0.0 { l.set(s, "turn", .Number(plain(o.turn))) }
+        for p in o.properties {
+            let value = match p.value {
+                .Flag(b) => Value.Word(if b { "true" } else { "false" })
+                .Number(x) => Value.Number(x)
+                .Text(s) => if s.starts_with("@") { Value.Link(bare_name(s[1..].clone())) } else { Value.Text(s.clone()) }
+            }
+            l.set(s, p.name, value)
+        }
+    }
+    l
+}
+
+/// A name that a level can have: letters, digits and `_`.
+priv fn bare_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    for c in b {
+        if out.is_empty() && is_digit(c) { out.push_byte('_') }
+        out.push_byte(if is_letter(c) || is_digit(c) { c } else { '_' })
+    }
+    out.to_str() ?? ""
+}

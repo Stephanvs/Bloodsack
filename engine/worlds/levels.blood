@@ -1,0 +1,570 @@
+/// The derive that lets a world take levels.
+namespace worlds
+
+/// A world that levels can be loaded into: `@derive(sack.World, worlds.Levels)`.
+///
+/// The derive reads what the world already says. Every `sack.Spawns<K>` queue in it, also in a part, names
+/// an entity type `K` that a level may place. The fields of `K`, of its components and of what is in them
+/// are the keys a level may set. A resource of the world is what `settings` may set. There is nothing to
+/// register, and a wrong name in a level is found by comparing it with these names.
+///
+/// The world holds a `worlds.Part`. A world that streams holds a `worlds.Attic` of its own type too:
+///
+/// ```blood
+/// @derive(sack.World, worlds.Levels)
+/// pub struct Harbour {
+///     pub ids: sack.Entities = sack.Entities.new()
+///     pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+///     pub worlds: worlds.Part = worlds.Part {}
+///     pub asleep: worlds.Attic<Harbour> = worlds.Attic.new()
+///     pub new_gates: sack.Spawns<Gate> = sack.Spawns.new()
+/// }
+/// ```
+///
+/// These types can stand in a level: numbers, `bool`, `str`, `math.Vec2`, `math.Vec3`, `math.Quat`,
+/// `sack.Color`, `sack.Id` as `@name`, enums, structs, and `Option` and `Vec` of any of them. A field of
+/// another type, and a struct whose fields are private, such as `sack.Timer`, keeps its default.
+@deriver(worlds.derive_levels, uses: [sack.Id, worlds.Pass, std.Option])
+pub trait Levels {
+    /// The names of the entity types, with commas.
+    fn kinds(probe: Option<Self>) -> str
+    /// Walks over one entity of the type `kind`, and gives it its components when the walk is ready.
+    fn place(mut w: Self, kind: u64, e: sack.Id, mut p: Pass)
+    /// Walks over the resource `name`. False when there is none.
+    fn setting(mut w: Self, name: str, mut p: Pass) -> bool
+    /// The names of the resources that settings can change, with commas.
+    fn setting_names(probe: Option<Self>) -> str
+    /// Which of the entity types has the components of `e`, or `std.u64.MAX`.
+    fn kind_of(w: Self, e: sack.Id) -> u64
+    /// A new entity.
+    fn spawn(mut w: Self) -> sack.Id
+    /// Whether an entity lives.
+    fn alive(w: Self, e: sack.Id) -> bool
+    /// Exchanges the world's `worlds.Part`.
+    fn swap_part(mut w: Self, mut part: Part)
+    /// Exchanges the world's `worlds.Attic`. False when it has none.
+    fn swap_attic(mut w: Self, mut attic: Attic<Self>) -> bool
+    /// Moves every component of `e` to the other world.
+    fn carry(mut w: Self, mut to: Self, e: sack.Id)
+    /// Moves every transform by `by`.
+    fn shift_origin(mut w: Self, by: math.Vec3)
+    /// Where `e` is, when it has a transform.
+    fn where_is(w: Self, e: sack.Id) -> Option<math.Vec3>
+    /// An empty world of this type.
+    fn blank(probe: Option<Self>) -> Self
+}
+
+/// One store, queue or resource of a world, with the path that reaches it.
+priv struct Home {
+    priv path: str
+    priv ty: std.meta.Ty
+    /// `C` of a `sack.Store<C>` or `K` of a `sack.Spawns<K>`.
+    priv item: Option<std.meta.Def>
+    priv queue: bool
+}
+
+priv fn item_of(s: std.meta.Schema, t: std.meta.Ty, owner: str) -> Option<std.meta.Def> {
+    let .Named { def, args } = std.meta.ty_node(s, t) else { return .None }
+    if std.meta.def_info(s, def).path != owner || args.len() != 1 { return .None }
+    let .Named { def: item, args: _ } = std.meta.ty_node(s, args[0]) else { return .None }
+    .Some(item)
+}
+
+priv fn path_of(s: std.meta.Schema, t: std.meta.Ty) -> str {
+    if std.meta.ty_node(s, t) is .Named { def, args: _ } { std.meta.def_info(s, def).path.clone() } else { "" }
+}
+
+priv fn struct_fields(s: std.meta.Schema, t: std.meta.Ty) -> Vec<std.meta.Field> {
+    let .Named { def, args: _ } = std.meta.ty_node(s, t) else { return [] }
+    let .Struct { linear: _, fields } = std.meta.def_info(s, def).shape else { return [] }
+    fields.clone()
+}
+
+priv fn home(s: std.meta.Schema, path: str, t: std.meta.Ty) -> Home {
+    let kind = item_of(s, t, "sack.Spawns")
+    let queue = kind.is_some()
+    let item = if queue { kind } else { item_of(s, t, "sack.Store") }
+    Home { path: path.clone(), ty: t, item, queue }
+}
+
+/// The fields of a world, with those of each part in the part's place.
+priv fn homes_of(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> Vec<Home> {
+    let out: Vec<Home> = []
+    for f in fields {
+        let inner = struct_fields(s, f.ty)
+        let part = false
+        for x in inner { if home(s, "", x.ty).item.is_some() { part = true } }
+        if !part {
+            out.push(home(s, f.name, f.ty))
+            continue
+        }
+        for x in inner {
+            let h = home(s, "${f.name}.${x.name}", x.ty)
+            if h.item.is_some() { out.push(h) }
+        }
+    }
+    out
+}
+
+priv fn reach_path(mut b: std.meta.Builder, root: std.meta.Expr, path: str) -> std.meta.Expr {
+    let value = root
+    for step in path.split(".") {
+        let field = step.clone()
+        value = quote { $value.$field }
+    }
+    value
+}
+
+/// Types nest at most this deep in a component. A type that holds a list of itself ends here.
+priv const DEEPEST_TYPE: u64 = 6
+
+/// How a level treats a type.
+@derive(Copy, Eq)
+priv enum Shape { Value, Maybe, Many, Group, Choice, Opaque }
+
+priv fn shape_of(s: std.meta.Schema, t: std.meta.Ty, depth: u64) -> Shape {
+    if depth > DEEPEST_TYPE { return .Opaque }
+    match std.meta.ty_node(s, t) {
+        .Scalar { kind } => if kind == std.meta.Scalar.F16 { Shape.Opaque } else { Shape.Value }
+        .Bool | .Str => .Value
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            let path = info.path.clone()
+            if path == "sack.Id" || path == "sack.Color" || path == "math.Vec2" || path == "math.Vec3" || path == "math.Quat" { return .Value }
+            if path == "std.Option" { return if shape_of(s, args[0], depth + 1) == Shape.Opaque { Shape.Opaque } else { Shape.Maybe } }
+            if path == "std.Vec" { return if shape_of(s, args[0], depth + 1) == Shape.Opaque { Shape.Opaque } else { Shape.Many } }
+            if args.len() > 0 { return .Opaque }
+            match info.shape {
+                .Struct { linear, fields } => {
+                    if linear { return .Opaque }
+                    // A struct of private fields cannot be written outside of its own package.
+                    if fields.len() > 0 && open_fields(fields).is_empty() { return .Opaque }
+                    for f in fields { if f.private && f.default is .Required { return .Opaque } }
+                    .Group
+                }
+                .Enum { linear, variants } => {
+                    if linear { return .Opaque }
+                    for v in variants { for f in v.fields { if shape_of(s, f.ty, depth + 1) == Shape.Opaque { return .Opaque } } }
+                    .Choice
+                }
+                _ => .Opaque
+            }
+        }
+        _ => .Opaque
+    }
+}
+
+priv fn open_fields(fields: Vec<std.meta.Field>) -> Vec<std.meta.Field> { fields.filter { f => !f.private } }
+
+/// How a value of this type is written in a level, for the guide: `{ item, chance }`, `[x, y]` or `@name`.
+priv fn spelled(s: std.meta.Schema, t: std.meta.Ty, depth: u64) -> str {
+    match std.meta.ty_node(s, t) {
+        .Scalar { kind } => if kind == std.meta.Scalar.Bool { "true or false" } else { "a number" }
+        .Bool => "true or false"
+        .Str => "\"text\""
+        .Named { def, args } => match std.meta.def_info(s, def).path {
+            "sack.Id" => "@name"
+            "sack.Color" => "[r, g, b]"
+            "math.Vec2" => "[x, y]"
+            "math.Vec3" => "[x, y, z]"
+            "math.Quat" => "[x, y, z, w]"
+            "std.Vec" => "[${spelled(s, args[0], depth + 1)}, ...]"
+            "std.Option" => "${spelled(s, args[0], depth + 1)} or none"
+            _ => match std.meta.def_info(s, def).shape {
+                .Struct { linear: _, fields } => "{ ${std.text.join(split_list(field_names(s, fields, depth)), ", ")} }"
+                .Enum { linear: _, variants } => std.text.join([ spelled_variant(s, v, depth) for v in variants ], ", ")
+                _ => "a value"
+            }
+        }
+        _ => "a value"
+    }
+}
+
+/// `Rest`, `Walk { to, speed }` or `Wait(a number)`.
+priv fn spelled_variant(s: std.meta.Schema, v: std.meta.Variant, depth: u64) -> str {
+    if v.fields.is_empty() { return v.name.clone() }
+    if v.positional { return "${v.name}(${std.text.join([ spelled(s, f.ty, depth + 1) for f in v.fields ], ", ")})" }
+    "${v.name} { ${std.text.join([ f.name.clone() for f in v.fields ], ", ")} }"
+}
+
+/// The names of the fields that a level can set.
+priv fn field_names(s: std.meta.Schema, fields: Vec<std.meta.Field>, depth: u64) -> str {
+    let names: Vec<str> = []
+    for f in fields { if !f.private && shape_of(s, f.ty, depth + 1) != Shape.Opaque { names.push(f.name.clone()) } }
+    std.text.join(names, ",")
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// A value to start from: the defaults where there are some, and nothing or zero elsewhere.
+priv fn blank_of(mut b: std.meta.Builder, s: std.meta.Schema, t: std.meta.Ty, what: str) -> std.meta.Expr fails { std.meta.Refused } {
+    match std.meta.ty_node(s, t) {
+        .Scalar { kind } => match kind {
+            .F16 | .F32 | .F64 => quote { 0.0 }
+            .Bool => quote { false }
+            .U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32 | .I64 => std.meta.uint_lit(mut b, 0)
+        }
+        .Bool => quote { false }
+        .Str => quote { "" }
+        .Named { def, args: _ } => {
+            let path = std.meta.def_info(s, def).path.clone()
+            if path == "sack.Id" { return quote { worlds.nobody() } }
+            if path == "std.Option" { return quote { std.Option.None } }
+            if path == "std.Vec" { return quote { [] } }
+            blank_def(mut b, s, def, what)?
+        }
+        _ => fail refuse(what, "a level cannot give `$what` a value, because its type is neither a number, text, a list nor a named type: give it a default")
+    }
+}
+
+priv fn blank_def(mut b: std.meta.Builder, s: std.meta.Schema, def: std.meta.Def, what: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, def)
+    match info.shape {
+        .Struct { linear: _, fields } => {
+            let inits: Vec<std.meta.FieldInit> = []
+            for f in fields {
+                if !(f.default is .Required) { continue }
+                if f.private || shape_of(s, f.ty, 0) == Shape.Opaque {
+                    fail refuse(what, "a level cannot build `${info.name}`: its field `${f.name}` has no default, and a level cannot set it, because its type or its own fields are private or unknown to levels. Give `${info.name}.${f.name}` a default")
+                }
+                inits.push(std.meta.FieldInit { name: f.name.clone(), value: blank_of(mut b, s, f.ty, "$what.${f.name}")? })
+            }
+            quote { $def { ..$inits } }
+        }
+        .Enum { linear: _, variants } => blank_variant(mut b, s, def, variants[0], what)?
+        _ => fail refuse(what, "a level cannot build `${info.name}`: give the field a default")
+    }
+}
+
+priv fn blank_variant(mut b: std.meta.Builder, s: std.meta.Schema, def: std.meta.Def, v: std.meta.Variant, what: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in v.fields { inits.push(std.meta.FieldInit { name: f.name.clone(), value: blank_of(mut b, s, f.ty, "$what.${f.name}")? }) }
+    make_variant(mut b, def, v, inits)
+}
+
+priv fn make_variant(mut b: std.meta.Builder, def: std.meta.Def, v: std.meta.Variant, inits: Vec<std.meta.FieldInit>) -> std.meta.Expr {
+    if v.fields.is_empty() { return std.meta.enum_unit(mut b, def, v.name) }
+    if v.positional { return std.meta.positional_variant(mut b, def, v.name, inits) }
+    std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: def, type_args: [], variant: v.name.clone(), fields: inits.clone() })
+}
+
+/// Adds the walk over the value at `at`. `fresh` says that it starts from `blank_of` and not from a
+/// default that the author chose, and `need` that nothing but the level can give it.
+priv fn walk(
+    mut b: std.meta.Builder, s: std.meta.Schema, p: std.meta.Expr, at: std.meta.Expr, t: std.meta.Ty,
+    name: str, fresh: bool, need: bool, depth: u64, mut out: Vec<std.meta.Expr>,
+) fails { std.meta.Refused } {
+    match shape_of(s, t, depth) {
+        .Opaque => {}
+        .Value => out.push(quote { worlds.leaf(mut $at, mut $p, $name, $need) })
+        .Group => {
+            let fields = struct_fields(s, t)
+            let names = field_names(s, fields, depth)
+            out.push(quote { worlds.Pass.open(mut $p, $name, $names, $fresh, $need) })
+            for f in fields {
+                if f.private { continue }
+                let field = f.name.clone()
+                let needed = f.default is .Required
+                walk(mut b, s, p, quote { $at.$field }, f.ty, f.name, fresh && needed, needed, depth + 1, mut out)?
+            }
+            out.push(quote { worlds.Pass.close(mut $p, $names) })
+        }
+        .Many => {
+            let .Named { def: _, args } = std.meta.ty_node(s, t) else { return }
+            let start = blank_of(mut b, s, args[0], name)?
+            let item = std.meta.local(mut b, "item_$depth")
+            let list = std.meta.local(mut b, "list_$depth")
+            let i = std.meta.local(mut b, "at_$depth")
+            let inner: Vec<std.meta.Expr> = [quote { worlds.Pass.item(mut $p, $i) }]
+            walk(mut b, s, p, item, args[0], "", true, true, depth + 1, mut inner)?
+            inner.push(quote { std.Vec.push(mut $list, move $item) })
+            let body = quote { ..$inner; }
+            let old = std.meta.copy_expr(mut b, std.meta.push_expr(mut b, std.meta.ExprNode.Index { base: at, index: i }))
+            let first = quote { if worlds.Pass.keeps($p) { $old } else { $start } }
+            let step = std.meta.let_expr(mut b, "item_$depth", args[0], first, body)
+            let binder = std.meta.bind_pat(mut b, "at_$depth")
+            let each = std.meta.push_expr(mut b, std.meta.ExprNode.For { each: std.meta.ForExpr {
+                ty: std.meta.u64_ty(mut b)
+                source: std.meta.ForSource.Range { start: quote { 0u64 }, end: quote { worlds.Pass.count(mut $p, std.Vec.len($at)) } }
+                else_body: .None, binder, body: step
+            } })
+            let done = quote {
+                $each
+                worlds.Pass.end(mut $p)
+                $at = move $list
+            }
+            let run = std.meta.let_expr(mut b, "list_$depth", t, quote { [] }, done)
+            let note = "a list: ${spelled(s, t, depth)}"
+            out.push(quote { if worlds.Pass.list(mut $p, $name, std.Vec.len($at), $need, $note) { $run } })
+        }
+        .Maybe => {
+            let .Named { def, args } = std.meta.ty_node(s, t) else { return }
+            let start = blank_of(mut b, s, args[0], name)?
+            let item = std.meta.local(mut b, "item_$depth")
+            let said = std.meta.local(mut b, "said_$depth")
+            let note = spelled(s, t, depth)
+            let inner: Vec<std.meta.Expr> = []
+            walk(mut b, s, p, item, args[0], name, true, true, depth + 1, mut inner)?
+            inner.push(quote { $at = worlds.some(move $item) })
+            let body = quote { ..$inner; }
+            let old = std.meta.copy_expr(mut b, std.meta.local(mut b, "old"))
+            let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: "Some", fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, "old") }] })
+            let first = std.meta.match_expr(mut b, at, [std.meta.arm(mut b, some, old), std.meta.arm(mut b, std.meta.wild_pat(mut b), start)])
+            let step = std.meta.let_expr(mut b, "item_$depth", args[0], first, body)
+            let act = quote {
+                if $said == 2u64 { $step }
+                if $said == 1u64 { $at = std.Option.None }
+            }
+            out.push(std.meta.let_expr(mut b, "said_$depth", std.meta.u64_ty(mut b), quote { worlds.Pass.option(mut $p, $name, std.Option.is_some($at), $note) }, act))
+        }
+        .Choice => {
+            let .Named { def, args: _ } = std.meta.ty_node(s, t) else { return }
+            let variants = std.meta.def_info(s, def).shape
+            let .Enum { linear: _, variants: all } = variants else { return }
+            let names = std.text.join([ v.name.clone() for v in all ], ",")
+            let said = std.meta.local(mut b, "said_$depth")
+            let now: Vec<std.meta.MatchArm> = []
+            let each: Vec<std.meta.Expr> = []
+            for v in all {
+                let vname = v.name.clone()
+                let blanks: Vec<std.meta.PatField> = [ std.meta.PatField { name: f.name.clone(), pat: std.meta.wild_pat(mut b) } for f in v.fields ]
+                now.push(std.meta.arm(mut b, std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: vname.clone(), fields: blanks }), quote { $vname }))
+                each.push(walk_variant(mut b, s, p, at, def, v, said, depth)?)
+            }
+            let current = std.meta.match_expr(mut b, at, now)
+            let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+            let note = "one of ${spelled(s, t, depth)}"
+            let ask = quote { worlds.Pass.variant(mut $p, $name, $current, $names, $need, $note) }
+            out.push(std.meta.let_expr(mut b, "said_$depth", str_ty, ask, quote { ..$each; }))
+        }
+    }
+}
+
+/// `if said == "Walk" { .. }`: walks over what the variant carries, starting from what the field has when it
+/// already is this variant, and builds it.
+priv fn walk_variant(
+    mut b: std.meta.Builder, s: std.meta.Schema, p: std.meta.Expr, at: std.meta.Expr, def: std.meta.Def, v: std.meta.Variant, said: std.meta.Expr, depth: u64,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let vname = v.name.clone()
+    let inner: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..v.fields.len() {
+        let f = v.fields[i]
+        let local = std.meta.local(mut b, "part_${depth}_$i")
+        walk(mut b, s, p, local, f.ty, f.name, true, true, depth + 1, mut inner)?
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "part_${depth}_$i") })
+    }
+    let carried = std.text.join([ f.name.clone() for f in v.fields ], ",")
+    inner.push(quote { worlds.Pass.end_variant(mut $p, $carried) })
+    let made = make_variant(mut b, def, v, inits)
+    inner.push(quote { $at = $made })
+    let body = quote { ..$inner; }
+    for k in 0..v.fields.len() {
+        let i = v.fields.len() - 1 - k
+        let f = v.fields[i]
+        let binds: Vec<std.meta.PatField> = []
+        for j in 0..v.fields.len() {
+            binds.push(std.meta.PatField { name: v.fields[j].name.clone(), pat: if i == j { std.meta.bind_pat(mut b, "old") } else { std.meta.wild_pat(mut b) } })
+        }
+        let old = std.meta.copy_expr(mut b, std.meta.local(mut b, "old"))
+        let hit = std.meta.arm(mut b, std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: vname.clone(), fields: binds }), old)
+        let miss = std.meta.arm(mut b, std.meta.wild_pat(mut b), blank_of(mut b, s, f.ty, f.name)?)
+        let first = std.meta.match_expr(mut b, at, [hit, miss])
+        body = std.meta.let_expr(mut b, "part_${depth}_$i", f.ty, first, body)
+    }
+    quote { if $said == $vname { $body } }
+}
+
+priv fn written(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: std.meta.OverflowMode.Default, body }
+}
+
+@budget(max_steps: 60000000)
+pub fn derive_levels(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: _, fields } = std.meta.def_info(s, s.target).shape else { fail refuse("", "`worlds.Levels` derives for a world, which is a struct") }
+    let homes = homes_of(s, fields)
+    let ids = ""
+    let part = ""
+    let attic = ""
+    for f in fields {
+        let path = path_of(s, f.ty)
+        if path == "sack.Entities" { ids = f.name.clone() }
+        if path == "worlds.Part" { part = f.name.clone() }
+        if path == "worlds.Attic" {
+            attic = f.name.clone()
+            let me = std.meta.def_info(s, s.target).name.clone()
+            if item_of(s, f.ty, "worlds.Attic") is .Some(w) && w.id != s.target.id { fail refuse(f.name, "the attic holds sleeping entities of this world, so its type is `worlds.Attic<$me>`") }
+        }
+    }
+    if ids.is_empty() { fail refuse("", "`worlds.Levels` stands beside `sack.World`, on a struct with a `sack.Entities` field") }
+    if part.is_empty() { fail refuse("", "a world that loads levels keeps their names in a part: add `pub worlds: worlds.Part = worlds.Part {}`") }
+
+    let b = std.meta.builder(s)
+    let w = std.meta.param(mut b, 0)
+    let second = std.meta.param(mut b, 1)
+    let third = std.meta.param(mut b, 2)
+    let fourth = std.meta.param(mut b, 3)
+
+    let kind_names: Vec<str> = []
+    let place: Vec<std.meta.Expr> = []
+    let kind_of: Vec<std.meta.Expr> = []
+    for q in homes {
+        if !q.queue { continue }
+        let .Some(kind) = q.item else { continue }
+        let info = std.meta.def_info(s, kind)
+        let name = info.name.clone()
+        if kind_names.contains(name) { fail refuse(q.path, "two entity types are named `$name`, and a level names a type by its short name: rename one of them") }
+        let number = kind_names.len()
+        kind_names.push(name.clone())
+        let .Struct { linear: _, fields: comps } = info.shape else { fail refuse(q.path, "`$name` is not a struct") }
+        place.push(place_kind(mut b, s, homes, kind, name, number, comps, q.path)?)
+        let has = quote { true }
+        let count: u64 = 0
+        for c in comps {
+            let .Some(h) = store_for(s, homes, c.ty) else { continue }
+            let store = reach_path(mut b, w, h)
+            has = quote { $has && sack.Store.has($store, $second) }
+            count += 1
+        }
+        kind_of.push(quote { if $has && $count > $(std.meta.local(mut b, "best")) {
+            $(std.meta.local(mut b, "best")) = $count
+            $(std.meta.local(mut b, "found")) = $number
+        } })
+    }
+    let found = std.meta.local(mut b, "found")
+    let nat = std.meta.u64_ty(mut b)
+    kind_of.push(found)
+    let last = kind_of.pop() ?? found
+    let search = std.meta.block_tail(mut b, kind_of, last)
+    let with_best = std.meta.let_expr(mut b, "best", nat, quote { 0u64 }, search)
+    let search_all = std.meta.let_expr(mut b, "found", nat, quote { 18446744073709551615u64 }, with_best)
+
+    let settings: Vec<std.meta.Expr> = []
+    let setting_names: Vec<str> = []
+    for f in fields {
+        let path = path_of(s, f.ty)
+        if f.private || path == "sack.Entities" || path.starts_with("worlds.") || shape_of(s, f.ty, 0) != Shape.Group { continue }
+        let own = false
+        for h in homes { if h.path.starts_with("${f.name}.") || h.path == f.name && h.item.is_some() { own = true } }
+        if own { continue }
+        let field = f.name.clone()
+        setting_names.push(field.clone())
+        let made = std.meta.local(mut b, "made")
+        let inner: Vec<std.meta.Expr> = []
+        walk(mut b, s, third, made, f.ty, field, false, false, 0, mut inner)?
+        inner.push(quote { if worlds.Pass.ready($third) { $w.$field = move $made } })
+        let old = std.meta.copy_expr(mut b, quote { $w.$field })
+        let run = std.meta.let_expr(mut b, "made", f.ty, old, quote { ..$inner; })
+        settings.push(quote { if $second == $field {
+            $run
+            return true
+        } })
+    }
+    let no = quote { false }
+    let setting = std.meta.block_tail(mut b, settings, no)
+
+    let carry: Vec<std.meta.Expr> = []
+    let moved: Vec<std.meta.Expr> = []
+    let standing = quote { std.Option.None }
+    for h in homes {
+        let .Some(c) = h.item else { continue }
+        if h.queue { continue }
+        let mine = reach_path(mut b, w, h.path)
+        let theirs = reach_path(mut b, second, h.path)
+        carry.push(quote { worlds.shift(mut $mine, mut $theirs, $third) })
+        let path = std.meta.def_info(s, c).path.clone()
+        if path == "sack.Transform2" {
+            moved.push(quote { worlds.shift2(mut $mine, $second) })
+            standing = quote { worlds.either(worlds.stands2($mine, $second), $standing) }
+        }
+        if path == "sack.Transform3" {
+            moved.push(quote { worlds.shift3(mut $mine, $second) })
+            standing = quote { worlds.either(worlds.stands3($mine, $second), $standing) }
+        }
+    }
+    let kinds = std.text.join(kind_names, ",")
+    let knobs = std.text.join(setting_names, ",")
+    let here = quote { $w.$part }
+    let swap_attic = if attic.is_empty() { quote { false } } else {
+        let room = quote { $w.$attic }
+        quote {
+            worlds.swap(mut $room, mut $second)
+            true
+        }
+    }
+    let blank = blank_def(mut b, s, s.target, "")?
+    let _ = fourth
+    std.meta.emit(b, [
+        written("kinds", quote { $kinds }),
+        written("place", quote { ..$place; }),
+        written("setting", setting),
+        written("setting_names", quote { $knobs }),
+        written("kind_of", search_all),
+        written("spawn", quote { sack.Entities.spawn(mut $w.$ids) }),
+        written("alive", quote { sack.Entities.alive($w.$ids, $second) }),
+        written("swap_part", quote { worlds.swap(mut $here, mut $second) }),
+        written("swap_attic", swap_attic),
+        written("carry", quote { ..$carry; }),
+        written("shift_origin", quote { ..$moved; }),
+        written("where_is", standing),
+        written("blank", blank),
+    ])
+}
+
+/// The path of the store for components of the type `t`.
+priv fn store_for(s: std.meta.Schema, homes: Vec<Home>, t: std.meta.Ty) -> Option<str> {
+    let want = path_of(s, t)
+    for h in homes { if !h.queue && h.item is .Some(c) && std.meta.def_info(s, c).path == want { return .Some(h.path.clone()) } }
+    .None
+}
+
+/// `if kind == 3 { .. }`: builds an entity of one type, walks over it, and gives it to the world.
+priv fn place_kind(
+    mut b: std.meta.Builder, s: std.meta.Schema, homes: Vec<Home>, kind: std.meta.Def, name: str, number: u64, comps: Vec<std.meta.Field>, queue: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let w = std.meta.param(mut b, 0)
+    let which = std.meta.param(mut b, 1)
+    let e = std.meta.param(mut b, 2)
+    let p = std.meta.param(mut b, 3)
+    let made = std.meta.local(mut b, "made")
+    let names = field_names(s, comps, 0)
+    let option = std.meta.declared_use(s, "std.Option")?
+    let inner: Vec<std.meta.Expr> = [quote { worlds.Pass.kind(mut $p, $name, $names) }]
+    let gets: Vec<std.meta.Expr> = []
+    let adds: Vec<std.meta.Expr> = []
+    for c in comps {
+        let .Some(path) = store_for(s, homes, c.ty) else { fail refuse(queue, "the world has no store for `$name.${c.name}`") }
+        let store = reach_path(mut b, w, path)
+        let field = c.name.clone()
+        let have = std.meta.local(mut b, "have")
+        let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: std.meta.bind_pat(mut b, "have") }] })
+        let copy = std.meta.arm(mut b, some, quote { $made.$field = worlds.own($have) })
+        let skip = std.meta.arm(mut b, std.meta.wild_pat(mut b), quote { () })
+        gets.push(std.meta.match_expr(mut b, quote { sack.Store.get($store, $e) }, [copy, skip]))
+        adds.push(quote { sack.Store.add(mut $store, $e, move $made.$field) })
+    }
+    inner.push(quote { if worlds.Pass.from_world($p) { ..$gets; } })
+    let stands = false
+    for c in comps {
+        let path = path_of(s, c.ty)
+        let field = c.name.clone()
+        let needed = c.default is .Required && path != "sack.Transform2" && path != "sack.Transform3"
+        walk(mut b, s, p, quote { $made.$field }, c.ty, c.name, c.default is .Required, needed, 0, mut inner)?
+        if path == "sack.Transform2" {
+            stands = true
+            inner.push(quote { worlds.Pass.stand2(mut $p, $field, mut $made.$field) })
+        }
+        if path == "sack.Transform3" {
+            stands = true
+            inner.push(quote { worlds.Pass.stand3(mut $p, $field, mut $made.$field) })
+        }
+    }
+    if !stands { inner.push(quote { worlds.Pass.stand_nowhere(mut $p) }) }
+    inner.push(quote { worlds.Pass.finish(mut $p) })
+    inner.push(quote { if worlds.Pass.ready($p) { ..$adds; } })
+    let kind_ty = std.meta.named_ty(mut b, kind)
+    let start = blank_def(mut b, s, kind, name)?
+    let body = quote { ..$inner; }
+    let run = std.meta.let_expr(mut b, "made", kind_ty, start, body)
+    quote { if $which == $number { $run } }
+}

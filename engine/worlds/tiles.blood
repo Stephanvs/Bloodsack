@@ -1,0 +1,325 @@
+/// Tile sets and tile maps: layers of cells in chunks, animated tiles, and changes while the game runs.
+///
+/// ```blood
+/// let set = worlds.TileSet { name: "cave", tiles: [
+///     worlds.Tile { name: "floor" }
+///     worlds.Tile { name: "wall", solid: .Full }
+/// ] }
+/// let map = worlds.TileMap.new(worlds.Grid.square(16.0), set)
+/// map.draw_rows(0, [("#", "wall"), (".", "floor")], ["#####", "#...#", "#####"])
+/// for b in map.boxes(0) { /* give the box to the physics */ }
+/// ```
+namespace worlds
+
+/// How a tile stops things.
+@derive(Eq)
+pub enum Solid {
+    No
+    /// All of its cell.
+    Full
+    /// A convex shape in the cell, anticlockwise, from `(0, 0)` at the lower left to `(1, 1)`.
+    Shape(Vec<math.Vec2>)
+}
+
+/// One picture of an animated tile.
+@derive(Copy, Eq)
+pub struct TileFrame { pub tile: u32, pub seconds: f32 }
+
+/// A value that a tile, a layer or an object carries for the game.
+@derive(Eq)
+pub struct Property { pub name: str, pub value: PropertyValue }
+
+/// What a property can be.
+@derive(Eq)
+pub enum PropertyValue { Flag(bool), Number(f64), Text(str) }
+
+/// One tile of a set.
+@derive(Eq)
+pub struct Tile {
+    pub name: str = ""
+    pub solid: Solid = Solid.No
+    /// The pictures it goes through, or none for a tile that stands still.
+    pub frames: Vec<TileFrame> = []
+    pub properties: Vec<Property> = []
+}
+
+/// The property with this name.
+pub fn Tile.property(t: Tile, name: str) -> Option<view PropertyValue> {
+    for p in t.properties { if p.name == name { return .Some(p.value) } }
+    .None
+}
+
+/// Tiles that belong together, with the picture they are cut from and the rules that choose among them.
+@derive(Eq)
+pub struct TileSet {
+    pub name: str = ""
+    pub image: str = ""
+    /// Tiles in one row of the picture. Tile 0 is its upper left one.
+    pub columns: u32 = 1
+    pub tiles: Vec<Tile> = []
+    pub autos: Vec<Auto> = []
+}
+
+/// The number of the tile with this name.
+pub fn TileSet.find(s: TileSet, name: str) -> Option<u32> {
+    for i in 0..s.tiles.len() { if s.tiles[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Which tile's picture to show for `tile` at the time `now`, in seconds. `cx.time.now` is such a time.
+pub fn TileSet.shown(s: TileSet, tile: u32, now: f64) -> u32 {
+    if tile.to_u64() >= s.tiles.len() || s.tiles[tile.to_u64()].frames.is_empty() { return tile }
+    let frames: [TileFrame] = s.tiles[tile.to_u64()].frames
+    let whole = 0.0f64
+    for f in frames { whole += std.num.max(f.seconds, 0.0).to_f64() }
+    if whole <= 0.0 { return frames[0].tile }
+    let t = now - std.f64.floor(now / whole) * whole
+    for f in frames {
+        t -= std.num.max(f.seconds, 0.0).to_f64()
+        if t < 0.0 { return f.tile }
+    }
+    frames[frames.len() - 1].tile
+}
+
+/// What one cell of a layer holds: a tile that can be mirrored and turned, or nothing.
+@derive(Copy, Eq, Hash)
+pub struct Cell { priv bits: u32 = 0 }
+
+pub const Cell.EMPTY: Cell = Cell { bits: 0 }
+
+priv const FLIP_X: u32 = 0x8000_0000
+priv const FLIP_Y: u32 = 0x4000_0000
+priv const TRANSPOSE: u32 = 0x2000_0000
+priv const TILE_BITS: u32 = 0x1fff_ffff
+
+pub fn Cell.of(tile: u32) -> Cell { Cell { bits: (tile + 1) & TILE_BITS } }
+pub fn Cell.is_empty(c: Cell) -> bool { c.bits & TILE_BITS == 0 }
+
+/// The number of its tile in the set.
+pub fn Cell.tile(c: Cell) -> Option<u32> { if c.is_empty() { .None } else { .Some((c.bits & TILE_BITS) - 1) } }
+
+/// The same cell, mirrored left to right.
+pub fn Cell.flip_x(c: Cell) -> Cell { Cell { bits: c.bits ^ FLIP_X } }
+/// The same cell, mirrored top to bottom.
+pub fn Cell.flip_y(c: Cell) -> Cell { Cell { bits: c.bits ^ FLIP_Y } }
+
+/// The same cell, turned a quarter anticlockwise.
+pub fn Cell.turned(c: Cell) -> Cell {
+    // A quarter turn is the transpose and then the mirror top to bottom. Moving the transpose in front of the
+    // mirrors that the cell has already swaps those two.
+    let x = c.bits & FLIP_X != 0
+    let y = c.bits & FLIP_Y != 0
+    let bits = (c.bits ^ TRANSPOSE) & (TRANSPOSE | TILE_BITS)
+    if y { bits = bits | FLIP_X }
+    if !x { bits = bits | FLIP_Y }
+    Cell { bits }
+}
+
+/// Whether the picture is mirrored left to right and top to bottom, after `transposed` swapped its axes.
+pub fn Cell.flips(c: Cell) -> (bool, bool, bool) { (c.bits & FLIP_X != 0, c.bits & FLIP_Y != 0, c.bits & TRANSPOSE != 0) }
+
+/// Where the point `p` of the tile, from `(0, 0)` to `(1, 1)`, is in the cell after its mirrors and turns.
+pub fn Cell.carry(c: Cell, p: math.Vec2) -> math.Vec2 {
+    let (x, y, swap) = c.flips()
+    // The swap is along the diagonal from the upper left to the lower right, as in Tiled.
+    let q = if swap { math.Vec2.new(1.0 - p.y, 1.0 - p.x) } else { p }
+    math.Vec2.new(if x { 1.0 - q.x } else { q.x }, if y { 1.0 - q.y } else { q.y })
+}
+
+/// Cells on each side of a chunk.
+pub const CHUNK: i32 = 32
+
+/// A square of cells of one layer.
+pub struct Chunk {
+    /// Its place, in chunks.
+    pub x: i32
+    pub y: i32
+    priv cells: Vec<Cell>
+    priv filled: u32 = 0
+    /// Counts the changes, so a renderer or a physics engine knows when to look again.
+    pub version: u64 = 1
+}
+
+/// One layer of a map.
+pub struct Layer {
+    pub name: str = ""
+    pub visible: bool = true
+    pub opacity: f32 = 1.0
+    /// Moves the picture of the layer, in world units.
+    pub offset: math.Vec2 = math.Vec2.ZERO
+    /// How much it moves with the camera: 1 with the world, less for a layer far away.
+    pub parallax: math.Vec2 = math.Vec2.ONE
+    pub properties: Vec<Property> = []
+    priv chunks: Vec<Chunk> = []
+    priv index: Map<(i32, i32), u32> = Map.new()
+}
+
+/// The chunks that hold something, or once did, in the order they were made.
+pub fn Layer.chunks(l: Layer) -> [Chunk] { l.chunks }
+
+/// A map of tiles. It has no edges: a cell that nobody set is empty.
+pub struct TileMap {
+    pub grid: Grid = Grid {}
+    pub set: TileSet = TileSet {}
+    pub layers: Vec<Layer> = []
+}
+
+/// A map with one layer.
+pub fn TileMap.new(grid: Grid, move set: TileSet) -> TileMap { TileMap { grid, set, layers: [Layer {}] } }
+
+/// Adds a layer on top and returns its number.
+pub fn TileMap.add_layer(mut m: TileMap, name: str) -> u64 {
+    m.layers.push(Layer { name: name.clone() })
+    m.layers.len() - 1
+}
+
+/// The number of the layer with this name.
+pub fn TileMap.layer(m: TileMap, name: str) -> Option<u64> { m.layers.find_index { l => l.name == name } }
+
+priv fn chunk_of(x: i32) -> i32 { x >> 5 }
+priv fn place_in(x: i32, y: i32) -> u64 { ((y & 31) * CHUNK + (x & 31)).to_u64() }
+
+/// What a cell holds. A layer that is not there is empty.
+pub fn TileMap.get(m: TileMap, layer: u64, x: i32, y: i32) -> Cell { if layer < m.layers.len() { layer_get(m.layers[layer], x, y) } else { Cell.EMPTY } }
+
+priv fn layer_get(l: Layer, x: i32, y: i32) -> Cell {
+    let .Some(i) = l.index.lookup((chunk_of(x), chunk_of(y))) else { return Cell.EMPTY }
+    l.chunks[i.to_u64()].cells[place_in(x, y)]
+}
+
+/// Changes a cell. The version of its chunk goes up when the cell was different. `layer` must be there.
+pub fn TileMap.set(mut m: TileMap, layer: u64, x: i32, y: i32, cell: Cell) { layer_set(mut m.layers[layer], x, y, cell) }
+
+priv fn layer_set(mut l: Layer, x: i32, y: i32, cell: Cell) {
+    let key = (chunk_of(x), chunk_of(y))
+    let i = l.index.lookup(key) ?? std.u32.MAX
+    if i == std.u32.MAX {
+        if cell.is_empty() { return }
+        i = l.chunks.len().to_u32()
+        l.chunks.push(Chunk { x: key.0, y: key.1, cells: Vec.filled(1024, Cell.EMPTY), version: 0 })
+        l.index.insert(key, i)
+    }
+    let c = i.to_u64()
+    let at = place_in(x, y)
+    let old = l.chunks[c].cells[at]
+    if old == cell { return }
+    if old.is_empty() { l.chunks[c].filled += 1 }
+    if cell.is_empty() { l.chunks[c].filled -= 1 }
+    l.chunks[c].cells[at] = cell
+    l.chunks[c].version += 1
+}
+
+/// Fills the cells from `(x0, y0)` to `(x1, y1)`, both included.
+pub fn TileMap.fill(mut m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i32, cell: Cell) { for y in y0..y1 + 1 { for x in x0..x1 + 1 { m.set(layer, x, y, cell) } } }
+
+/// Draws rows of signs, the top row first, with its lower left cell at `(0, 0)`. `legend` says which tile a
+/// sign is, by the tile's name. Returns the signs that the legend does not have, or whose tile the set does
+/// not have, so a map with a typing mistake shows itself.
+pub fn TileMap.draw_rows(mut m: TileMap, layer: u64, legend: [(str, str)], rows: [str]) -> Vec<str> {
+    let wrong: Vec<str> = []
+    for r in 0..rows.len() {
+        let y = (rows.len() - 1 - r).to_i32()
+        let x: i32 = 0
+        for c in rows[r].chars() {
+            let sign = ""
+            sign.push_char(c)
+            let tile: Option<u32> = .None
+            for l in legend { if l.0 == sign { tile = m.set.find(l.1) } }
+            if tile is .Some(t) { m.set(layer, x, y, Cell.of(t)) } else if sign != " " && !wrong.contains(sign) { wrong.push(sign) }
+            x += 1
+        }
+    }
+    wrong
+}
+
+/// The smallest and the largest cell that is not empty, or `.None` for an empty layer.
+pub fn TileMap.bounds(m: TileMap, layer: u64) -> Option<(i32, i32, i32, i32)> {
+    let lo = (std.i32.MAX, std.i32.MAX)
+    let hi = (std.i32.MIN, std.i32.MIN)
+    each_cell(m, layer) { x, y, _ =>
+        lo = (std.num.min(lo.0, x), std.num.min(lo.1, y))
+        hi = (std.num.max(hi.0, x), std.num.max(hi.1, y))
+    }
+    if lo.0 > hi.0 { .None } else { .Some((lo.0, lo.1, hi.0, hi.1)) }
+}
+
+/// Every cell of a layer that is not empty, chunk by chunk.
+pub fn each_cell(m: TileMap, layer: u64, f: (i32, i32, Cell) -> ()) {
+    if layer >= m.layers.len() { return }
+    for c in m.layers[layer].chunks {
+        if c.filled == 0 { continue }
+        for i in 0..1024 {
+            let cell = c.cells[i]
+            if !cell.is_empty() { f(c.x * CHUNK + (i % 32).to_i32(), c.y * CHUNK + (i / 32).to_i32(), cell) }
+        }
+    }
+}
+
+/// Whether the tile in a cell fills all of it.
+priv fn is_full(set: TileSet, c: Cell) -> bool {
+    let .Some(t) = c.tile() else { return false }
+    t.to_u64() < set.tiles.len() && set.tiles[t.to_u64()].solid == Solid.Full
+}
+
+/// Whether the place `p` is in something solid.
+pub fn TileMap.is_solid(m: TileMap, layer: u64, p: math.Vec2) -> bool {
+    let (x, y) = m.grid.cell_at(p)
+    let c = m.get(layer, x, y)
+    let .Some(t) = c.tile() else { return false }
+    if t.to_u64() >= m.set.tiles.len() { return false }
+    match m.set.tiles[t.to_u64()].solid {
+        .No => false
+        .Full => true
+        .Shape(points) => {
+            let shape = shape_in(m.grid, x, y, c, points)
+            for i in 0..shape.len() {
+                let a = shape[i]
+                let b = shape[(i + 1) % shape.len()]
+                if (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) < 0.0 { return false }
+            }
+            true
+        }
+    }
+}
+
+/// The shape of a tile in the world, anticlockwise.
+priv fn shape_in(g: Grid, x: i32, y: i32, c: Cell, points: [math.Vec2]) -> Vec<math.Vec2> {
+    let middle = g.center(x, y)
+    let out: Vec<math.Vec2> = []
+    for p in points {
+        let q = c.carry(p).sub(math.Vec2.splat(0.5))
+        out.push(if g.kind == GridKind.Isometric { math.Vec2.new(middle.x + (q.x + q.y) * 0.5 * g.cell.x, middle.y + (q.y - q.x) * 0.5 * g.cell.y) } else { math.Vec2.new(middle.x + q.x * g.cell.x, middle.y + q.y * g.cell.y) })
+    }
+    let (fx, fy, swap) = c.flips()
+    // One mirror turns the shape inside out.
+    if (fx != fy) != swap { out.reverse() }
+    out
+}
+
+impl sack.Dump for TileMap {
+    fn dump(m: TileMap, mut out: str) {
+        // The cells of a map are many, so the dump has a sum that changes with any of them.
+        let sum: u64 = 17
+        let count: u64 = 0
+        for l in 0..m.layers.len() {
+            each_cell(m, l) { x, y, c =>
+                sum = sum.wrapping_add(cell_hash(x, y, c.bits.to_u64() + l * 7919))
+                count += 1
+            }
+        }
+        out.push("{\"layers\":${m.layers.len()},\"cells\":$count,\"sum\":$sum}")
+    }
+    fn about(probe: Option<TileMap>) -> str { "A tile map: its set, its grid and its layers of cells." }
+}
+
+/// A number for a cell that looks random and is the same in every run.
+@overflow(wrap)
+priv fn cell_hash(x: i32, y: i32, seed: u64) -> u64 {
+    let z = (x.to_u32().to_u64() | y.to_u32().to_u64() << 32) ^ seed * 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// `cell_hash` as a number from 0 up to 1.
+priv fn cell_unit(x: i32, y: i32, seed: u64) -> f32 { (cell_hash(x, y, seed) >> 40).to_f32() / 16777216.0 }

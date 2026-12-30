@@ -1,0 +1,251 @@
+/// The baked form of a level: one block of bytes that loads without reading text or comparing names.
+///
+/// Baking checks the level and unfolds it. The bytes hold a table of the placements and the finished
+/// components of each. They fit only the entity types they were baked for. A game that changed its types
+/// bakes again, and `load_baked` says so instead of reading nonsense.
+namespace worlds
+
+priv const MAGIC: u64 = 0x31_44_4c_52_4f_57_4b_53
+priv const VERSION: u64 = 1
+
+/// One placement of a baked level.
+priv struct Entry {
+    priv kind: u64
+    priv parent: u32
+    priv name: str
+    priv tags: Vec<str>
+    priv local: Local
+    priv world: Local
+    priv far: (f64, f64, f64)
+    /// Where its components start and end in the bytes.
+    priv from: u64
+    priv to: u64
+}
+
+/// A baked level in memory, checked and ready to load. `worlds.stream` reads placements from one too.
+pub struct Baked {
+    pub name: str = ""
+    priv cells: Vec<Entry> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv names: Map<str, u32> = Map.new()
+    /// The resources it sets, with where the values start and end.
+    priv settings: Vec<(str, u64, u64)> = []
+    /// 2 or 3, or 0 for a level that places nothing.
+    priv dims: u32 = 0
+}
+
+/// How many entities it makes.
+pub fn Baked.len(b: Baked) -> u64 { b.cells.len() }
+
+/// A number that changes when the entity types of `W` change in a way that changes the bytes.
+priv fn shape_mark<W: Levels>() -> u64 {
+    let text = guide<W>()
+    let p = new_pass(.Save)
+    let trial: W = Levels.blank<W>(.None)
+    let nobody = nobody()
+    for i in 0..split_list(Levels.kinds<W>(.None)).len() {
+        Levels.place(mut trial, i, nobody, mut p)
+        put_count(mut p, p.bytes.len())
+    }
+    let h = check_sum(text, 0xcbf2_9ce4_8422_2325)
+    check_sum(p.bytes.view_of(), h)
+}
+
+/// FNV-1a over eight bytes at a time, which is enough to find damage.
+@overflow(wrap)
+priv fn check_sum(b: [u8], seed: u64) -> u64 {
+    let h = seed
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * 0x0000_0100_0000_01b3
+        h = h ^ (h >> 29)
+        i += 8
+    }
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()) * 0x0000_0100_0000_01b3
+        i += 1
+    }
+    h ^ b.len()
+}
+
+priv fn put_text(mut p: Pass, s: str) {
+    put_count(mut p, s.len())
+    p.bytes.push_str(s)
+}
+
+priv fn put_local(mut p: Pass, l: Local) {
+    for v in [l.at.x, l.at.y, l.at.z, l.turn.x, l.turn.y, l.turn.z, l.turn.w, l.scale] { put(mut p, v.to_bits().to_u64(), 4) }
+}
+
+/// Bakes a level for the world `W`.
+pub fn bake<W: Levels + sack.World>(level: Level) -> Vec<u8> fails { Bad } {
+    let ready = plan<W>(level)?
+    let w: W = Levels.blank<W>(.None)
+    let made = commit(mut w, ready.u, ready.kinds, false)
+    let p = new_pass(.Save)
+    p.from_world = true
+    for i in 0..made.ids.len() { if made.ids[i] is .Some(e) { p.spot_of.insert(e.index(), i.to_u32()) } }
+    put(mut p, MAGIC, 8)
+    put(mut p, VERSION, 4)
+    put(mut p, shape_mark<W>(), 8)
+    // The sum of everything behind it goes here.
+    put(mut p, 0, 8)
+    put_text(mut p, level.name)
+    put(mut p, ready.u.dims.to_u64(), 1)
+    let names: Vec<str> = []
+    for block in ready.u.settings {
+        let at = node_at(ready.u.tree, block).first
+        while at != 0 {
+            let key = key_of(ready.u.tree, at).to_owned()
+            if !key.is_empty() && !names.contains(key) { names.push(key) }
+            at = node_at(ready.u.tree, at).next
+        }
+    }
+    put_count(mut p, names.len())
+    for name in names {
+        put_text(mut p, name)
+        let hole = p.bytes.len()
+        put_count(mut p, 0)
+        let _ = Levels.setting(mut w, name, mut p)
+        let size = p.bytes.len() - hole - 4
+        p.bytes.put_u32_le(hole, size.to_u32())
+    }
+    put_count(mut p, ready.u.items.len())
+    for i in 0..ready.u.items.len() {
+        let x = ready.u.items[i]
+        put(mut p, ready.kinds[i], 2)
+        put(mut p, x.parent.to_u64(), 4)
+        put_text(mut p, x.name)
+        put(mut p, x.tags.len(), 1)
+        for t in x.tags { put_text(mut p, t) }
+        put(mut p, if x.far == NO_SHIFT { 0 } else { 1 }, 1)
+        if x.far != NO_SHIFT { for v in [x.far.0, x.far.1, x.far.2] { put(mut p, v.to_bits(), 8) } }
+        put_local(mut p, x.local)
+        put_local(mut p, x.world)
+        let hole = p.bytes.len()
+        put_count(mut p, 0)
+        if made.ids[i] is .Some(e) { Levels.place(mut w, ready.kinds[i], e, mut p) }
+        let size = p.bytes.len() - hole - 4
+        p.bytes.put_u32_le(hole, size.to_u32())
+    }
+    let sum = check_sum(p.bytes.view_of()[28..], 0)
+    p.bytes.put_u64_le(20, sum)
+    std.bytes.Bytes.into_vec(move p.bytes)
+}
+
+priv fn damaged(what: str, fix: str) -> Bad { Bad { problems: [Problem { what: what.clone(), fix: fix.clone() }] } }
+
+priv fn take_text(mut p: Pass) -> str {
+    let out = ""
+    Leaf.walk(mut out, mut p, "", false)
+    out
+}
+
+priv fn take_float(mut p: Pass) -> f32 {
+    let v = std.f32.from_bits(take(mut p, 4).to_u32())
+    if !v.is_finite() { p.broken = true }
+    v
+}
+
+priv fn take_local(mut p: Pass) -> Local {
+    let at = math.Vec3.new(take_float(mut p), take_float(mut p), take_float(mut p))
+    let turn = math.Quat.from_xyzw(take_float(mut p), take_float(mut p), take_float(mut p), take_float(mut p))
+    Local { at, turn, scale: take_float(mut p) }
+}
+
+/// Reads the bytes of `bake`. It fails for bytes that are damaged, and for bytes that were baked for other
+/// entity types than those of `W`.
+pub fn unbake<W: Levels>(bytes: [u8]) -> Baked fails { Bad } {
+    let p = new_pass(.Restore)
+    p.bytes.push_bytes(bytes)
+    if take(mut p, 8) != MAGIC { fail damaged("these bytes are not a baked level", "Bake the level with `worlds.bake`.") }
+    let version = take(mut p, 4)
+    if version != VERSION { fail damaged("this level was baked in version $version of the format, and this is version $VERSION", "Bake the level again.") }
+    if take(mut p, 8) != shape_mark<W>() { fail damaged("this level was baked for other entity types than the game has now", "Bake the level again.") }
+    let sum = take(mut p, 8)
+    if p.broken || check_sum(bytes[28..], 0) != sum { fail damaged("the bytes of this level are damaged", "Bake the level again, or copy the file again.") }
+    let out = Baked { name: take_text(mut p) }
+    out.dims = take(mut p, 1).to_u32()
+    let kinds = split_list(Levels.kinds<W>(.None)).len()
+    for _ in 0..take(mut p, 4) {
+        let name = take_text(mut p)
+        let size = take(mut p, 4)
+        if p.broken || size > p.bytes.len() - p.at { break }
+        out.settings.push((name, p.at, p.at + size))
+        p.at += size
+    }
+    let count = take(mut p, 4)
+    if count > p.bytes.len() / 70 + 1 { p.broken = true }
+    let i: u64 = 0
+    while i < count && !p.broken {
+        let kind = take(mut p, 2)
+        let parent = take(mut p, 4).to_u32()
+        let name = take_text(mut p)
+        let tags: Vec<str> = []
+        for _ in 0..take(mut p, 1) { if !p.broken { tags.push(take_text(mut p)) } }
+        let far = NO_SHIFT
+        if take(mut p, 1) == 1 {
+            far = (std.f64.from_bits(take(mut p, 8)), std.f64.from_bits(take(mut p, 8)), std.f64.from_bits(take(mut p, 8)))
+            if !far.0.is_finite() || !far.1.is_finite() || !far.2.is_finite() { p.broken = true }
+        }
+        let local = take_local(mut p)
+        let world = take_local(mut p)
+        let size = take(mut p, 4)
+        if p.broken || size > p.bytes.len() - p.at || kind >= kinds || parent.to_u64() > i {
+            p.broken = true
+            break
+        }
+        if !name.is_empty() { out.names.insert(name.clone(), (i + 1).to_u32()) }
+        out.cells.push(Entry { kind, parent, name, tags, local, world, far, from: p.at, to: p.at + size })
+        p.at += size
+        i += 1
+    }
+    if p.broken { fail damaged("the table of this level does not fit its bytes", "Bake the level again.") }
+    out.bytes = move p.bytes
+    out
+}
+
+/// Loads a level from the bytes of `bake`. With damaged bytes, nothing is loaded.
+pub fn load_baked<W: Levels + sack.World>(mut w: W, bytes: [u8]) fails { Bad } {
+    let b = unbake<W>(bytes)?
+    let p = new_pass(.Restore)
+    std.mem.swap(mut p.bytes, mut b.bytes)
+    for _ in 0..b.cells.len() { p.ids.push(.Some(Levels.spawn(mut w))) }
+    // A first walk without the world, because the sum says that the bytes are whole and not that they are right.
+    for commit in [false, true] {
+        p.commit = commit
+        for i in 0..b.cells.len() {
+            p.at = b.cells[i].from
+            p.drift = narrow(b.cells[i].far)
+            Levels.place(mut w, b.cells[i].kind, p.ids[i] ?? nobody(), mut p)
+            if p.at != b.cells[i].to { p.broken = true }
+        }
+        for x in b.settings {
+            p.at = x.1
+            if !Levels.setting(mut w, x.0, mut p) || p.at != x.2 { p.broken = true }
+        }
+        if p.broken {
+            for id in p.ids { if id is .Some(e) { sack.World.kill(mut w, e) } }
+            fail damaged("a placement of this level does not fit its bytes", "Bake the level again.")
+        }
+    }
+    settle_cells(mut w, b, p.ids)
+}
+
+/// `settle`, for baked placements.
+priv fn settle_cells<W: Levels>(mut w: W, b: Baked, ids: Vec<Option<sack.Id>>) {
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.level = b.name.clone()
+    for i in 0..b.cells.len() { settle_cell(mut part, b.cells[i], i, ids) }
+    Levels.swap_part(mut w, mut part)
+}
+
+priv fn settle_cell(mut part: Part, x: Entry, i: u64, ids: Vec<Option<sack.Id>>) {
+    let .Some(e) = ids[i] else { return }
+    part.placed.add(e, Placed { name: x.name.clone(), tags: x.tags.clone(), spot: i.to_u32() })
+    if !x.name.is_empty() { part.stage.names.insert(x.name.clone(), e) }
+    if x.parent > 0 && ids[x.parent.to_u64() - 1] is .Some(parent) {
+        part.child_of.add(e, ChildOf { parent, at: x.local.at, turn: x.local.turn, scale: x.local.scale })
+    }
+}

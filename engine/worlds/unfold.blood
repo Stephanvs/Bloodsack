@@ -1,0 +1,482 @@
+/// Unfolds a level: every prefab is replaced by what it holds, every override lands where its path
+/// points, and every placement knows its parent and its place.
+namespace worlds
+
+/// A level unfolds to at most this many placements, so prefabs that hold prefabs cannot fill the memory.
+pub const MOST_PLACEMENTS: u64 = 1000000
+
+/// Prefabs hold prefabs at most this deep.
+priv const DEEPEST_PREFAB: u64 = 32
+
+/// Where a placement is inside its parent, or in the level. In 2D `turn` is about `Z`.
+@derive(Copy, Eq)
+pub struct Local {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub scale: f32 = 1.0
+}
+
+/// `inner`, seen from outside of `outer`.
+pub fn Local.then(outer: Local, inner: Local) -> Local {
+    Local {
+        at: outer.at.add(outer.turn.mul_vec3(inner.at.scale(outer.scale)))
+        turn: if outer.turn == math.Quat.IDENTITY { inner.turn } else { outer.turn.mul(inner.turn).normalize_or_identity() }
+        scale: outer.scale * inner.scale
+    }
+}
+
+/// The angle about `Z`, for 2D.
+priv fn angle_z(q: math.Quat) -> f32 { 2.0 * std.f32.atan2(q.z, q.w) }
+
+/// One entity to make.
+priv struct Item {
+    /// The entity type, by name.
+    priv kind: str
+    /// The full name: `west.bulb`, or empty.
+    priv name: str
+    /// The prefab placement around it, as the start of a name: `west.`, or empty.
+    priv scope: str = ""
+    /// The record of its values, a node of the unfolded tree.
+    priv body: u32
+    /// The placement it is a child of, plus one, or 0.
+    priv parent: u32 = 0
+    /// Its place inside the parent.
+    priv local: Local = Local {}
+    /// Its place in the level, from `far`.
+    priv world: Local = Local {}
+    /// Where a large world is measured from here, so `world` keeps its digits. All 0 near the middle of a level.
+    priv far: (f64, f64, f64) = NO_SHIFT
+    /// It says itself where it is, or something around it does.
+    priv placed: bool = false
+    /// It has a `turn` or a `scale` of its own or around it.
+    priv scaled: bool = false
+    priv tags: Vec<str> = []
+    priv line: u32 = 0
+    priv column: u32 = 0
+}
+
+/// What a level unfolds to.
+priv struct Unfolded {
+    priv tree: Tree
+    priv items: Vec<Item> = []
+    /// The place in `items` of every name, plus one. 0 marks a name that stands for several placements.
+    priv names: Map<str, u32>
+    /// 2 or 3 numbers in every `at`, or 0 when there is none.
+    priv dims: u32 = 0
+    priv dims_line: u32 = 0
+    priv settings: Vec<u32> = []
+    priv problems: Vec<Problem> = []
+    /// The first statement of each prefab, by name.
+    priv prefabs: Map<str, u32>
+    /// How many prefabs without a name were unfolded, to give each a name of its own.
+    priv nameless: u32 = 0
+}
+
+/// A value for something inside a prefab: `bulb.light.range: 20`.
+@derive(Copy)
+priv struct Override {
+    /// Where the rest of the key starts, in bytes.
+    priv from: u32
+    priv node: u32
+}
+
+/// What a block is unfolded in.
+priv struct Around {
+    /// `west.` inside the prefab placement `west`.
+    priv scope: str = ""
+    priv parent: u32 = 0
+    /// From the parent to here, through groups and prefabs.
+    priv local: Local = Local {}
+    /// From the level to here.
+    priv world: Local = Local {}
+    priv far: (f64, f64, f64) = NO_SHIFT
+    priv placed: bool = false
+    priv scaled: bool = false
+    priv tags: Vec<str> = []
+    priv overrides: Vec<Override> = []
+    /// The prefabs around this block, outermost first.
+    priv inside: Vec<str> = []
+    /// Nothing is around it, so an `at` counts from the origin of the level.
+    priv top: bool = false
+}
+
+priv fn unfold(l: Level) -> Unfolded {
+    let u = Unfolded { tree: l.tree.clone(), names: Map.new(), prefabs: Map.new() }
+    let at = node_at(u.tree, 0).first
+    while at != 0 {
+        let n = node_at(u.tree, at)
+        if n.kind == Kind.Prefab {
+            let name = name_of(u.tree, at).to_owned()
+            if u.prefabs.lookup(name) is .Some(other) {
+                let line = node_at(u.tree, other).line
+                complain(mut u, at, "there are two prefabs named `$name`, and the first is in line $line", "Give one of them another name.")
+            } else { u.prefabs.insert(name, at) }
+        }
+        if n.kind == Kind.Settings {
+            let block = merged(mut u, at, [], true)
+            u.settings.push(block)
+        }
+        at = n.next
+    }
+    let _ = unfold_block(mut u, 0, Around { top: true })
+    u
+}
+
+priv fn complain(mut u: Unfolded, node: u32, what: str, fix: str) {
+    if u.problems.len() >= MOST_PROBLEMS { return }
+    let n = node_at(u.tree, node)
+    u.problems.push(Problem { line: n.line, column: n.column, what: what.clone(), fix: fix.clone() })
+}
+
+/// The names of the placements that stand directly in a prefab, also under groups and parents.
+priv fn names_in(t: Tree, block: u32, mut out: Vec<str>) {
+    let at = node_at(t, block).first
+    while at != 0 {
+        let n = node_at(t, at)
+        if n.kind == Kind.Place || n.kind == Kind.Group {
+            if n.name != 0 { out.push(name_of(t, at).to_owned()) }
+            names_in(t, at, mut out)
+        }
+        at = n.next
+    }
+}
+
+priv fn count_places(t: Tree, block: u32) -> u64 {
+    let n: u64 = 0
+    let at = node_at(t, block).first
+    while at != 0 {
+        if node_at(t, at).kind == Kind.Place || node_at(t, at).kind == Kind.Group { n += 1 }
+        at = node_at(t, at).next
+    }
+    n
+}
+
+/// Unfolds the statements of a block. Answers with the first placement it made, plus one.
+priv fn unfold_block(mut u: Unfolded, block: u32, around: Around) -> u32 {
+    let first: u32 = 0
+    let at = node_at(u.tree, block).first
+    while at != 0 {
+        let n = node_at(u.tree, at)
+        if n.kind == Kind.Place || n.kind == Kind.Group {
+            let made = unfold_one(mut u, at, around)
+            if first == 0 { first = made }
+        }
+        at = n.next
+        if u.items.len() >= MOST_PLACEMENTS { return first }
+    }
+    first
+}
+
+/// The rest of the overrides that name `name`: `light.range` of `bulb.light.range`.
+priv fn overrides_for(t: Tree, list: Vec<Override>, name: str) -> Vec<Override> {
+    let out: Vec<Override> = []
+    for o in list {
+        let key = key_of(t, o.node)
+        let from = o.from.to_u64()
+        if key.len() > from + name.len() && key.byte(from + name.len()) == '.' && key[from..from + name.len()] == name {
+            out.push(Override { from: (from + name.len() + 1).to_u32(), node: o.node })
+        }
+    }
+    out
+}
+
+priv fn unfold_one(mut u: Unfolded, node: u32, around: Around) -> u32 {
+    let n = node_at(u.tree, node)
+    let name = name_of(u.tree, node).to_owned()
+    let kind = key_of(u.tree, node).to_owned()
+    let mine = if name.is_empty() || around.overrides.is_empty() { [] } else { overrides_for(u.tree, around.overrides, name) }
+    if around.inside.len() == 0 { } else if node_is_root(u, node, around) {
+        // A key that names no placement goes to the only one at the top of the prefab.
+        for o in around.overrides { if !names_a_child(u, o, around) { mine.push(o) } }
+    }
+    let prefab = if n.kind == Kind.Place { u.prefabs.lookup(kind) ?? 0 } else { 0 }
+    let full = if name.is_empty() { "" } else { "${around.scope}$name" }
+    if !full.is_empty() && u.names.lookup(full) is .Some(other) {
+        let line = if other == 0 { 0 } else { u.items[other.to_u64() - 1].line }
+        complain(mut u, node, if line == 0 { "two placements are named `$name`" } else { "two placements are named `$name`, and the first is in line $line" }, "Give one of them another name.")
+        return 0
+    }
+    let body = merged(mut u, node, mine, prefab == 0 && n.kind == Kind.Place)
+    let local = around.local.then(read_place(mut u, body, node))
+    let placed = around.placed || entry(u.tree, body, "at") != 0
+    let scaled = around.scaled || entry(u.tree, body, "turn") != 0 || entry(u.tree, body, "scale") != 0
+    let tags = around.tags.clone()
+    read_tags(mut u, body, mut tags)
+    let own = read_place_quietly(u, body)
+    let far = around.far
+    if around.top {
+        // A place far out is cut into whole blocks in 64 bits and a rest in 32.
+        far = far_part(u.tree, entry(u.tree, body, "at"))
+        if far != NO_SHIFT { own.at = rest_of(u.tree, entry(u.tree, body, "at"), far) }
+    }
+    let world = around.world.then(own)
+    if prefab == 0 && n.kind == Kind.Place {
+        u.items.push(Item { kind, name: full.clone(), scope: around.scope.clone(), body, parent: around.parent, local, world, far, placed, scaled, tags: tags.clone(), line: n.line, column: n.column })
+        let me = u.items.len().to_u32()
+        if !full.is_empty() { u.names.insert(full, me) }
+        if u.items.len() >= MOST_PLACEMENTS {
+            complain(mut u, node, "the level unfolds to more than $MOST_PLACEMENTS placements", "Look for a prefab that holds many others, or split the level.")
+            return me
+        }
+        if count_places(u.tree, node) > 0 {
+            let inner = Around { scope: around.scope.clone(), parent: me, world, far, placed, scaled, tags, overrides: around.overrides.clone(), inside: around.inside.clone() }
+            let _ = unfold_block(mut u, node, inner)
+        }
+        return me
+    }
+    if n.kind == Kind.Group {
+        leftover(mut u, body, node, "a group")
+        if !full.is_empty() { u.names.insert(full, 0) }
+        let inner = Around { scope: around.scope.clone(), parent: around.parent, local, world, far, placed, scaled, tags, overrides: around.overrides.clone(), inside: around.inside.clone() }
+        return unfold_block(mut u, node, inner)
+    }
+    if around.inside.contains(kind) || around.inside.len() >= DEEPEST_PREFAB {
+        let chain = around.inside.clone()
+        chain.push(kind.clone())
+        complain(mut u, node, "the prefab `$kind` holds itself: ${std.text.join(chain, " > ")}", "Take `$kind` out of one of them.")
+        return 0
+    }
+    // Everything but the place and the tags is for what the prefab holds.
+    let overrides: Vec<Override> = []
+    let at = node_at(u.tree, body).first
+    let inside_names: Vec<str> = []
+    names_in(u.tree, prefab, mut inside_names)
+    let roots = count_places(u.tree, prefab)
+    while at != 0 {
+        let e = node_at(u.tree, at)
+        let key = key_of(u.tree, at).to_owned()
+        if !is_statement(e.kind) && key != "at" && key != "turn" && key != "scale" && key != "tags" && e.key != 0 {
+            let head = key.split(".")[0].clone()
+            if inside_names.contains(head) || roots == 1 { overrides.push(Override { from: 0, node: at }) } else {
+                let list = std.text.join(inside_names, ",")
+                complain(mut u, at, "the prefab `$kind` has nothing named `$head`", if inside_names.is_empty() { "Name the placements in the prefab, then write `name.$key: value`." } else { suggest(head, list, "placements in it") })
+            }
+        }
+        at = e.next
+    }
+    let scope = if name.is_empty() {
+        u.nameless += 1
+        "${around.scope}$kind#${u.nameless}."
+    } else { "$full." }
+    let inside = around.inside.clone()
+    inside.push(kind.clone())
+    if roots == 0 { complain(mut u, node, "the prefab `$kind` is empty", "Put a placement in `prefab $kind { ... }`.") }
+    let inner = Around { scope, parent: around.parent, local, world, far, placed, scaled, tags, overrides, inside }
+    let first = unfold_block(mut u, prefab, inner)
+    if !full.is_empty() { u.names.insert(full, if roots == 1 { first } else { 0 }) }
+    if count_places(u.tree, node) > 0 {
+        let under = Around { scope: around.scope.clone(), parent: if roots == 1 { first } else { around.parent }, local: if roots == 1 { Local {} } else { local }, world: if roots == 1 && first > 0 { u.items[first.to_u64() - 1].world } else { world }, far, placed, scaled, tags: around.tags.clone(), overrides: around.overrides.clone(), inside: around.inside.clone() }
+        let _ = unfold_block(mut u, node, under)
+    }
+    first
+}
+
+/// Whether `node` is the only placement at the top of the prefab that is being unfolded.
+priv fn node_is_root(u: Unfolded, node: u32, around: Around) -> bool {
+    let .Some(block) = u.prefabs.lookup(around.inside[around.inside.len() - 1]) else { return false }
+    if count_places(u.tree, block) != 1 { return false }
+    let at = node_at(u.tree, block).first
+    while at != 0 {
+        if at == node { return true }
+        at = node_at(u.tree, at).next
+    }
+    false
+}
+
+priv fn names_a_child(u: Unfolded, o: Override, around: Around) -> bool {
+    let .Some(block) = u.prefabs.lookup(around.inside[around.inside.len() - 1]) else { return false }
+    let names: Vec<str> = []
+    names_in(u.tree, block, mut names)
+    let key = key_of(u.tree, o.node)[o.from.to_u64()..].clone()
+    names.contains(key.split(".")[0])
+}
+
+/// The values of a placement with its overrides in place. Without any, it is the placement's own block.
+priv fn merged(mut u: Unfolded, node: u32, overrides: Vec<Override>, entity: bool) -> u32 {
+    if overrides.is_empty() && !(entity && has_paths(u.tree, node)) { return node }
+    let old = node_at(u.tree, node)
+    let made = new_node(mut u.tree, Node { kind: .Record, line: old.line, column: old.column })
+    let at = old.first
+    while at != 0 {
+        let n = node_at(u.tree, at)
+        if !is_statement(n.kind) && n.key != 0 { put_path(mut u, made, at, 0, entity) }
+        at = n.next
+    }
+    for o in overrides { put_path(mut u, made, o.node, o.from.to_u64(), entity) }
+    made
+}
+
+/// Whether a block has a key with dots.
+priv fn has_paths(t: Tree, block: u32) -> bool {
+    let at = node_at(t, block).first
+    while at != 0 {
+        let n = node_at(t, at)
+        if !is_statement(n.kind) && key_of(t, at).contains(".") { return true }
+        at = n.next
+    }
+    false
+}
+
+/// Puts the value `node` into `record` under its own key, from the byte `from` on. A key with dots walks
+/// into the records on its way when `split` is set. Records blend, and anything else is replaced.
+priv fn put_path(mut u: Unfolded, record: u32, node: u32, from: u64, split: bool) {
+    let key = key_of(u.tree, node)[from..].clone()
+    let steps: Vec<str> = if split { key.split(".") } else { Vec.filled(1, key.clone()) }
+    let into = record
+    let source = node_at(u.tree, node)
+    for i in 0..steps.len() - 1 {
+        let next = entry(u.tree, into, steps[i])
+        if next == 0 || node_at(u.tree, next).kind != Kind.Record {
+            let id = text_id(mut u.tree, steps[i])
+            let fresh = new_node(mut u.tree, Node { kind: .Record, key: id, line: source.line, column: source.column })
+            replace_entry(mut u.tree, into, steps[i], fresh)
+            next = entry(u.tree, into, steps[i])
+        }
+        into = next
+    }
+    blend(mut u, into, node, steps[steps.len() - 1])
+}
+
+priv fn blend(mut u: Unfolded, record: u32, node: u32, key: str) {
+    let old = entry(u.tree, record, key)
+    if old != 0 && node_at(u.tree, old).kind == Kind.Record && node_at(u.tree, node).kind == Kind.Record {
+        let at = node_at(u.tree, node).first
+        while at != 0 {
+            put_path(mut u, old, at, 0, true)
+            at = node_at(u.tree, at).next
+        }
+        return
+    }
+    let made = copy_node(mut u.tree, node)
+    u.tree.nodes[made.to_u64()].key = text_id(mut u.tree, key)
+    replace_entry(mut u.tree, record, key, made)
+}
+
+/// Complains about every key that is not a place or a list of tags.
+priv fn leftover(mut u: Unfolded, body: u32, node: u32, what: str) {
+    let at = node_at(u.tree, body).first
+    while at != 0 {
+        let n = node_at(u.tree, at)
+        let key = key_of(u.tree, at).to_owned()
+        if !is_statement(n.kind) && n.key != 0 && key != "at" && key != "turn" && key != "scale" && key != "tags" {
+            complain(mut u, at, "$what has no `$key`", suggest(key, "at,turn,scale,tags", "keys"))
+        }
+        at = n.next
+    }
+    let _ = node
+}
+
+priv fn read_tags(mut u: Unfolded, body: u32, mut tags: Vec<str>) {
+    let list = entry(u.tree, body, "tags")
+    if list == 0 { return }
+    let at = if node_at(u.tree, list).kind == Kind.List { node_at(u.tree, list).first } else { list }
+    while at != 0 {
+        let n = node_at(u.tree, at)
+        if n.kind != Kind.Word && n.kind != Kind.Text {
+            complain(mut u, at, "a tag is a word", "Write `tags: [exit, locked]`.")
+            return
+        }
+        let tag = name_of(u.tree, at).to_owned()
+        if !tags.contains(tag) { tags.push(tag) }
+        at = if at == list { 0 } else { n.next }
+    }
+}
+
+/// The numbers of a list, or `.None` when something else is in it.
+priv fn numbers(t: Tree, list: u32) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    if node_at(t, list).kind != Kind.List { return .None }
+    let at = node_at(t, list).first
+    while at != 0 {
+        let n = node_at(t, at)
+        if n.kind != Kind.Number { return .None }
+        out.push(n.number.to_f32())
+        at = n.next
+    }
+    .Some(out)
+}
+
+/// Degrees to radians, rounded once.
+priv fn radians(degrees: f64) -> f32 { (degrees * 0.017453292519943295).to_f32() }
+
+/// The shortest degrees that `radians` turns back into `angle`.
+priv fn degrees(angle: f32) -> f64 {
+    let exact = angle.to_f64() / 0.017453292519943295
+    let step = 1.0f64
+    for _ in 0..10 {
+        let near = std.f64.floor(exact * step + 0.5) / step
+        if radians(near) == angle { return near }
+        step *= 10.0
+    }
+    exact
+}
+
+/// Places nearer than this are kept in 32 bits alone, which give a sixteenth of a millimetre at the end.
+priv const NEAR_ENOUGH: f64 = 8192.0
+
+/// Number `i` of the list `at`, or 0.
+priv fn number_of(t: Tree, at: u32, i: u64) -> f64 {
+    let n = if at == 0 { 0 } else { nth(t, at, "$i") }
+    if n == 0 { 0.0 } else { node_at(t, n).number }
+}
+
+priv fn far_part(t: Tree, at: u32) -> (f64, f64, f64) {
+    let v = [number_of(t, at, 0), number_of(t, at, 1), number_of(t, at, 2)]
+    for x in mut v { x = if x.abs() < NEAR_ENOUGH { 0.0 } else { std.f64.floor(x / 1024.0) * 1024.0 } }
+    (v[0], v[1], v[2])
+}
+
+priv fn rest_of(t: Tree, at: u32, far: (f64, f64, f64)) -> math.Vec3 {
+    math.Vec3.new((number_of(t, at, 0) - far.0).to_f32(), (number_of(t, at, 1) - far.1).to_f32(), (number_of(t, at, 2) - far.2).to_f32())
+}
+
+/// The place that `at`, `turn` and `scale` give. A turn is in degrees: one number turns about `Z` in 2D
+/// and about `Y` in 3D, and three numbers are the turns about `X`, `Y` and `Z`.
+priv fn read_place_quietly(u: Unfolded, body: u32) -> Local {
+    let out = Local {}
+    let at = entry(u.tree, body, "at")
+    if at != 0 && numbers(u.tree, at) is .Some(v) {
+        if v.len() == 2 { out.at = math.Vec3.new(v[0], v[1], 0.0) }
+        if v.len() == 3 { out.at = math.Vec3.new(v[0], v[1], v[2]) }
+    }
+    let turn = entry(u.tree, body, "turn")
+    if turn != 0 {
+        let n = node_at(u.tree, turn)
+        if n.kind == Kind.Number {
+            let a = radians(n.number)
+            out.turn = if u.dims == 3 { math.Quat.from_rotation_y(a) } else { math.Quat.from_rotation_z(a) }
+        } else if numbers(u.tree, turn) is .Some(v) && v.len() == 3 {
+            out.turn = math.Quat.from_euler(.Yxz, radians(v[1].to_f64()), radians(v[0].to_f64()), radians(v[2].to_f64()))
+        }
+    }
+    let scale = entry(u.tree, body, "scale")
+    if scale != 0 && node_at(u.tree, scale).kind == Kind.Number { out.scale = node_at(u.tree, scale).number.to_f32() }
+    out
+}
+
+/// `read_place_quietly`, with complaints about what cannot be read.
+priv fn read_place(mut u: Unfolded, body: u32, node: u32) -> Local {
+    let at = entry(u.tree, body, "at")
+    if at != 0 {
+        let count = if numbers(u.tree, at) is .Some(v) { v.len() } else { 0 }
+        if count != 2 && count != 3 {
+            complain(mut u, at, "`at` is a place", "Write two numbers in 2D, `at: [4, 0]`, or three in 3D, `at: [4, 0, 2]`.")
+        } else if u.dims == 0 {
+            u.dims = count.to_u32()
+            u.dims_line = node_at(u.tree, at).line
+        } else if u.dims != count.to_u32() {
+            complain(mut u, at, "`at` has $count numbers, and the level is ${u.dims}D since line ${u.dims_line}", "Write ${u.dims} numbers.")
+        }
+    }
+    let turn = entry(u.tree, body, "turn")
+    if turn != 0 && node_at(u.tree, turn).kind != Kind.Number {
+        let count = if numbers(u.tree, turn) is .Some(v) { v.len() } else { 0 }
+        if count != 3 || u.dims == 2 { complain(mut u, turn, "`turn` is an angle in degrees", if u.dims == 2 { "Write `turn: 90`." } else { "Write `turn: 90`, or the turns about X, Y and Z: `turn: [0, 90, 0]`." }) }
+    }
+    let scale = entry(u.tree, body, "scale")
+    if scale != 0 && !(node_at(u.tree, scale).kind == Kind.Number && node_at(u.tree, scale).number > 0.0) {
+        complain(mut u, scale, "`scale` is one number above 0", "Write `scale: 2`.")
+    }
+    let _ = node
+    read_place_quietly(u, body)
+}

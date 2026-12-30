@@ -28,6 +28,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/platform/` | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
 | `engine/cine/` | Cameras for 2D and 3D, blends, shake, and cutscenes written as text. A module in the namespace `cine` |
 | `engine/replay/` | Records a run, plays it again exactly, and compares two runs. Namespace `replay` |
+| `engine/worlds/` | Levels as text, tile maps, terrain, generated layouts and streaming. A module in the namespace `worlds` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
@@ -46,6 +47,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/first_light/` | A small program that draws with the GPU, and Swarm in a window |
 | `tools/shaders/` | Compiles the Slang shaders of every package. Building a game does not need it |
 | `examples/cine_check/` | Camera rides and a cutscene, drawn as picture strips and measured |
+| `examples/worlds_check/` | Draws and measures terrain, tile maps, a dungeon and a streamed world made with `engine/worlds` |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `docs/api.md` | Every public signature of the engine, generated from its source |

@@ -1,0 +1,191 @@
+/// Levels of detail for ground, without cracks.
+///
+/// This is CDLOD (Filip Strugar, "Continuous Distance-Dependent Level of Detail for Rendering Heightmaps",
+/// 2010): a quadtree of patches that all have the same mesh. Near the far end of its range, a patch moves every
+/// second vertex onto its neighbour, until it has the shape of the next level.
+///
+/// It was chosen over geometry clipmaps (Losasso and Hoppe, 2004). The patches of a quadtree are fixed parts of
+/// the ground, so holes, edits, streaming and culling work per patch. Clipmaps move with the viewer and fill
+/// their rings again each time, and they close their seams with thin strips of triangles. The price is one more
+/// draw per patch.
+///
+/// Why there is no crack: how far a vertex has moved depends only on where the vertex is, not on its patch, so
+/// two patches of one level agree on their border. A patch of the next level begins where the distance is above
+/// the range of this one, and there every vertex of this level has moved all the way. The next level has not
+/// begun to move there, because `Detail.near` is at least four patches wide.
+namespace worlds
+
+/// How ground is divided.
+@derive(Copy)
+pub struct Detail {
+    /// Cells on a side of the smallest patch: 8, 16 or 32.
+    pub patch: u32 = 16
+    /// The distance up to which the ground has all its detail. It is raised to four patches when it is less.
+    pub near: f32 = 0.0
+}
+
+/// A part of the ground to draw: `cells` by `cells` quads that are `step` heights wide, from height `(x, z)` on.
+@derive(Copy, Eq)
+pub struct Patch {
+    /// The first height it covers.
+    pub x: u32
+    pub z: u32
+    /// Heights between two of its vertices: 1, 2, 4 and so on.
+    pub step: u32
+    /// Quads on a side.
+    pub cells: u32
+    pub level: u32
+    /// Between these distances its vertices move to the next level.
+    pub morph_from: f32
+    pub morph_to: f32
+}
+
+/// Triangles as three indices each, for upload or for a file.
+pub struct GroundMesh {
+    pub positions: Vec<math.Vec3> = []
+    pub normals: Vec<math.Vec3> = []
+    pub indices: Vec<u32> = []
+}
+
+priv fn near_of(t: Terrain, d: Detail) -> f32 { std.num.max(d.near, patch_cells(d).to_f32() * t.spacing * 4.0) }
+priv fn patch_cells(d: Detail) -> u32 { if d.patch <= 8 { 8 } else if d.patch <= 16 { 16 } else { 32 } }
+
+/// The viewer as the levels see it: its place on the map, and how far it is above the ground.
+@derive(Copy)
+priv struct Watcher { priv x: f32, priv z: f32, priv above: f32 }
+
+priv fn watcher(t: Terrain, eye: math.Vec3) -> Watcher {
+    Watcher { x: eye.x, z: eye.z, above: std.num.max(eye.y - smooth_height(t, eye.x / t.spacing, eye.z / t.spacing), 0.0) }
+}
+
+/// The distance that decides about detail. It has to be the same for a vertex in every patch, so the height of
+/// the vertex itself does not count.
+priv fn far_from(w: Watcher, x: f32, z: f32) -> f32 {
+    let dx = x - w.x
+    let dz = z - w.z
+    std.num.max(std.f32.sqrt(dx * dx + dz * dz), w.above)
+}
+
+/// The smallest `far_from` in a square of ground.
+priv fn far_from_box(w: Watcher, x: f32, z: f32, size: f32) -> f32 { far_from(w, std.num.clamp(w.x, x, x + size), std.num.clamp(w.z, z, z + size)) }
+
+/// The patches to draw for a viewer at `eye`. They cover all of the ground once.
+pub fn Terrain.patches(t: Terrain, eye: math.Vec3, d: Detail = Detail {}) -> Vec<Patch> {
+    let cells = patch_cells(d)
+    let levels: u32 = 0
+    while cells << (levels + 1) <= t.size { levels += 1 }
+    let out: Vec<Patch> = []
+    let w = watcher(t, eye)
+    let near = near_of(t, d)
+    let last = cells << levels
+    for z in 0..t.size / last {
+        for x in 0..t.size / last {
+            if !divide(t, w, near, cells, x * last, z * last, levels, mut out) { push_patch(near, x * last, z * last, levels, cells, 1, mut out) }
+        }
+    }
+    out
+}
+
+/// The range of a level doubles with each level, like the size of its patches.
+priv fn range_of(near: f32, level: u32) -> f32 { near * (1u32 << level).to_f32() }
+
+/// Adds the patches of a square. False when it is out of the range of its level, and the level above draws it.
+priv fn divide(t: Terrain, w: Watcher, near: f32, cells: u32, x: u32, z: u32, level: u32, mut out: Vec<Patch>) -> bool {
+    let size = cells << level
+    let s = t.spacing
+    if far_from_box(w, x.to_f32() * s, z.to_f32() * s, size.to_f32() * s) > range_of(near, level) { return false }
+    if level == 0 {
+        push_patch(near, x, z, 0, cells, 1, mut out)
+        return true
+    }
+    let half = size / 2
+    for part in [(0u32, 0u32), (half, 0), (0, half), (half, half)] {
+        // A quarter that is too far for the finer level is drawn with half a patch of this one.
+        if !divide(t, w, near, cells, x + part.0, z + part.1, level - 1, mut out) { push_patch(near, x + part.0, z + part.1, level, cells, 2, mut out) }
+    }
+    true
+}
+
+priv fn push_patch(near: f32, x: u32, z: u32, level: u32, cells: u32, part: u32, mut out: Vec<Patch>) {
+    let to = range_of(near, level)
+    out.push(Patch { x, z, step: 1 << level, cells: cells / part, level, morph_from: to * 0.88, morph_to: to })
+}
+
+/// How far a vertex of a patch has moved to the next level: 0 not at all, 1 all the way.
+pub fn Patch.morph(p: Patch, distance: f32) -> f32 { std.num.clamp((distance - p.morph_from) / (p.morph_to - p.morph_from), 0.0, 1.0) }
+
+/// Where the vertex `(i, j)` of a patch is, for a viewer at `eye`. A vertex shader does the same.
+pub fn Terrain.vertex(t: Terrain, p: Patch, i: u32, j: u32, eye: math.Vec3) -> math.Vec3 { moved_vertex(t, p, i, j, watcher(t, eye), t.size / GROUND_TILE) }
+
+priv fn moved_vertex(t: Terrain, p: Patch, i: u32, j: u32, w: Watcher, _tiles: u32) -> math.Vec3 {
+    let u = p.x + i * p.step
+    let v = p.z + j * p.step
+    let k = p.morph(far_from(w, u.to_f32() * t.spacing, v.to_f32() * t.spacing))
+    // Counted over the whole ground, so both patches at a border see the same odd vertices.
+    let odd_u = (u / p.step & 1).to_f32() * p.step.to_f32() * k
+    let odd_v = (v / p.step & 1).to_f32() * p.step.to_f32() * k
+    let mu = u.to_f32() - odd_u
+    let mv = v.to_f32() - odd_v
+    math.Vec3.new(mu * t.spacing, coarse_height(t, mu, mv, p.step, k), mv * t.spacing)
+}
+
+/// The height of a moving vertex. It slides on the straight line between its start and its end, and not over
+/// the bumps between them, so a change of level never adds a bump.
+priv fn coarse_height(t: Terrain, u: f32, v: f32, step: u32, k: f32) -> f32 {
+    if k <= 0.0 || step == 0 { return smooth_height(t, u, v) }
+    let s = step.to_f32()
+    let a = std.f32.floor(u / s) * s
+    let b = std.f32.floor(v / s) * s
+    let fu = (u - a) / s
+    let fv = (v - b) / s
+    if fu == 0.0 && fv == 0.0 { return smooth_height(t, u, v) }
+    let h00 = smooth_height(t, a, b)
+    let h11 = smooth_height(t, a + s, b + s)
+    if fu >= fv {
+        let h10 = smooth_height(t, a + s, b)
+        h00 + (h10 - h00) * fu + (h11 - h10) * fv
+    } else {
+        let h01 = smooth_height(t, a, b + s)
+        h00 + (h01 - h00) * fv + (h11 - h01) * fu
+    }
+}
+
+/// Whether a quad of a patch is open: when at least half of its cells are.
+priv fn quad_open(t: Terrain, x: u32, z: u32, step: u32) -> bool {
+    let n: u32 = 0
+    for j in 0..step { for i in 0..step { if t.holes[(z + j).to_u64() * t.size.to_u64() + (x + i).to_u64()] != 0 { n += 1 } } }
+    n * 2 >= step * step && n > 0
+}
+
+/// The mesh of the ground for a viewer at `eye`, as one list of triangles that face up. A renderer draws the
+/// patches itself. This is for tests, for files and for a renderer without shaders of its own.
+pub fn Terrain.mesh(t: Terrain, patches: [Patch], eye: math.Vec3) -> GroundMesh {
+    let out = GroundMesh {}
+    let w = watcher(t, eye)
+    for p in patches {
+        let first = out.positions.len().to_u32()
+        let side = p.cells + 1
+        for j in 0..side {
+            for i in 0..side {
+                let at = moved_vertex(t, p, i, j, w, 0)
+                out.positions.push(at)
+                out.normals.push(t.normal(at.x, at.z))
+            }
+        }
+        for j in 0..p.cells {
+            for i in 0..p.cells {
+                if quad_open(t, p.x + i * p.step, p.z + j * p.step, p.step) { continue }
+                let a = first + j * side + i
+                for k in [a, a + side + 1, a + 1, a, a + side, a + side + 1] { out.indices.push(k) }
+            }
+        }
+    }
+    out
+}
+
+/// How many triangles the patches have, holes included.
+pub fn triangle_count(patches: [Patch]) -> u64 {
+    let n: u64 = 0
+    for p in patches { n += p.cells.to_u64() * p.cells.to_u64() * 2 }
+    n
+}

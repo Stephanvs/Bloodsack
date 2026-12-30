@@ -1,0 +1,939 @@
+/// One walk over the fields of an entity type, which reads them from text, writes them as text, or does
+/// the same with bytes.
+///
+/// `@derive(worlds.Levels)` writes the walk: it names every public field once and hands over its place.
+/// What happens to the field is decided here, so the four directions cannot disagree about a type.
+namespace worlds
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// From the values of a placement into the fields.
+    Read
+    /// From the fields into the values of a placement.
+    Write
+    /// From the fields into bytes.
+    Save
+    /// From bytes into the fields.
+    Restore
+}
+
+/// The record, list or variant that the walk is in.
+@derive(Copy)
+priv struct Frame {
+    /// Its node, or 0 when the text does not have it.
+    priv node: u32
+    /// How many of its entries were asked for.
+    priv hits: u32 = 0
+    /// The field starts from nothing, so a value without a default must be in the text.
+    priv strict: bool = false
+    /// The node is the value of the only field of a struct: `image: "rock.png"`.
+    priv alone: bool = false
+    /// The running item of a list.
+    priv item: u32 = 0
+    priv items: bool = false
+}
+
+/// A walk in progress. Derived code calls its methods, and a game has no use for it.
+pub struct Pass {
+    priv mode: Mode = Mode.Read
+    priv tree: Tree
+    priv frames: Vec<Frame> = []
+    priv path: Vec<str> = []
+    /// The names of the fields of each struct that the walk is in.
+    priv fields: Vec<str> = []
+    priv problems: Vec<Problem> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    /// Set when the bytes end too early or hold what cannot be.
+    priv broken: bool = false
+    /// Adds the components to the world after the walk.
+    priv commit: bool = false
+    /// Starts from the components the entity has.
+    priv from_world: bool = false
+    /// The entity type's name, for messages.
+    priv kind: str = ""
+    priv line: u32 = 0
+    priv column: u32 = 0
+    /// The place of the entity, when the level gives one.
+    priv place: Option<Local> = .None
+    /// `at` has two numbers in this level (2), or three (3), or never stands (0).
+    priv dims: u32 = 0
+    priv scaled: bool = false
+    /// Added to the place, for a level whose origin is not that of the world.
+    priv drift: math.Vec3 = math.Vec3.ZERO
+    /// Every placement by its full name, plus one. 0 stands for several.
+    priv names: Map<str, u32>
+    /// The entity of each placement, by its place in the level.
+    priv ids: Vec<Option<sack.Id>> = []
+    /// `west.` for a placement inside `west`, so a link looks near itself first.
+    priv scope: str = ""
+    /// The placement of each entity, by the entity's index, for writing links.
+    priv spot_of: Map<u64, u32>
+    /// The names to write links with.
+    priv labels: Vec<str> = []
+    /// Names that a type has twice or that stand for no single entity.
+    priv kinds: str = ""
+    /// Writes every field with a note, for a guide to the types.
+    priv guide: bool = false
+}
+
+priv fn new_pass(mode: Mode) -> Pass { Pass { mode, tree: new_tree(), names: Map.new(), spot_of: Map.new() } }
+
+/// Called by derived code: whether the walk starts from the components the entity has.
+pub fn Pass.from_world(p: Pass) -> bool { p.from_world }
+
+/// Called by derived code: whether the components go into the world.
+pub fn Pass.ready(p: Pass) -> bool { p.commit && !p.broken && p.problems.is_empty() }
+
+priv fn top(p: Pass) -> Frame { p.frames[p.frames.len() - 1] }
+
+/// Where the walk is, for a message: `opens.door`.
+priv fn where_is(p: Pass, name: str) -> str {
+    let steps = p.path.filter { x => !x.is_empty() }
+    if !name.is_empty() { steps.push(name.clone()) }
+    std.text.join(steps, ".")
+}
+
+priv fn wrong(mut p: Pass, node: u32, what: str, fix: str) {
+    if p.problems.len() >= MOST_PROBLEMS { return }
+    let line = p.line
+    let column = p.column
+    if node != 0 && node_at(p.tree, node).line > 0 {
+        line = node_at(p.tree, node).line
+        column = node_at(p.tree, node).column
+    }
+    p.problems.push(Problem { line, column, what: what.clone(), fix: fix.clone() })
+}
+
+/// The node of the field `name` in the running frame, or 0.
+priv fn find(mut p: Pass, name: str) -> u32 {
+    let f = top(p)
+    if f.items { return f.item }
+    if f.node == 0 { return 0 }
+    if f.alone { return f.node }
+    let found = if node_at(p.tree, f.node).kind == Kind.Call && node_at(p.tree, f.node).first != 0 && node_at(p.tree, node_at(p.tree, f.node).first).key == 0 { nth(p.tree, f.node, name) } else { entry(p.tree, f.node, name) }
+    if found != 0 { p.frames[p.frames.len() - 1].hits += 1 }
+    found
+}
+
+/// The value at the place `name`, a number, in a word with values: `Wait(3)`.
+priv fn nth(t: Tree, call: u32, name: str) -> u32 {
+    let i = std.num.parse_u64(name) ?? { return 0 }
+    let at = node_at(t, call).first
+    while at != 0 && i > 0 {
+        i -= 1
+        at = node_at(t, at).next
+    }
+    at
+}
+
+/// Whether the running record has a key that no field has and that is close to `name`. Then the complaint
+/// about that key says enough.
+priv fn misspelled(p: Pass, name: str) -> bool {
+    let f = top(p)
+    if f.items || f.alone { return false }
+    let known = split_list(if p.frames.len() == 1 { p.kinds } else { p.fields[p.fields.len() - 1] })
+    let at = node_at(p.tree, f.node).first
+    while at != 0 {
+        let key = key_of(p.tree, at).to_owned()
+        if !key.is_empty() && !known.contains(key) && nearest(key, name).is_some() { return true }
+        at = node_at(p.tree, at).next
+    }
+    false
+}
+
+/// `find`, with a complaint when the field has no default and nothing gives it.
+priv fn need_node(mut p: Pass, name: str, need: bool, example: str) -> u32 {
+    let node = find(mut p, name)
+    if node == 0 && need && top(p).strict && top(p).node != 0 && !misspelled(p, name) {
+        let place = where_is(p, name)
+        let near = if top(p).items { 0 } else { top(p).node }
+        wrong(mut p, near, "`${p.kind}` needs `$place`, which has no default", "Add `$place: $example`.")
+    }
+    node
+}
+
+/// Called by derived code: starts the walk over one entity. `fields` are the names of its components.
+pub fn Pass.kind(mut p: Pass, name: str, fields: str) {
+    p.kind = name.clone()
+    p.kinds = fields.clone()
+}
+
+/// Called by derived code: ends the walk over one entity.
+pub fn Pass.finish(mut p: Pass) {
+    if p.mode != Mode.Read || p.frames.is_empty() { return }
+    let f = top(p)
+    if f.node == 0 { return }
+    let have: u32 = 0
+    let at = node_at(p.tree, f.node).first
+    while at != 0 {
+        let n = node_at(p.tree, at)
+        if !is_statement(n.kind) && n.key != 0 {
+            let key = key_of(p.tree, at)
+            if key != "at" && key != "turn" && key != "scale" && key != "tags" { have += 1 }
+        }
+        at = n.next
+    }
+    if have != f.hits { unknown_keys(mut p, f.node, p.kinds.clone(), true) }
+}
+
+/// Complains about each key of `record` that is not in `fields`.
+priv fn unknown_keys(mut p: Pass, record: u32, fields: str, whole: bool) {
+    let known = split_list(fields)
+    let at = node_at(p.tree, record).first
+    while at != 0 {
+        let n = node_at(p.tree, at)
+        let key = key_of(p.tree, at).to_owned()
+        let place = whole && (key == "at" || key == "turn" || key == "scale" || key == "tags")
+        if !is_statement(n.kind) && n.key != 0 && !place && !known.contains(key) {
+            let owner = where_is(p, "")
+            if whole {
+                wrong(mut p, at, "`${p.kind}` has no component `$key`", suggest(key, if fields.is_empty() { "at,turn,tags" } else { "$fields,at,turn,tags" }, "keys"))
+            } else { wrong(mut p, at, "`$owner` of `${p.kind}` has no field `$key`", suggest(key, fields, "fields")) }
+        }
+        at = n.next
+    }
+}
+
+/// Called by derived code: goes into a struct. `fields` are its public fields. `fresh` says that it starts
+/// from nothing. `need` says that the field has no default.
+pub fn Pass.open(mut p: Pass, name: str, fields: str, fresh: bool, need: bool) {
+    p.path.push(name.clone())
+    match p.mode {
+        .Read => {
+            let node = need_struct(mut p, name, fields, need)
+            let kind = if node == 0 { Kind.Record } else { node_at(p.tree, node).kind }
+            let alone = node != 0 && kind != Kind.Record && !fields.contains(",") && !fields.is_empty()
+            if node != 0 && kind != Kind.Record && !alone {
+                let first = split_list(fields)
+                wrong(mut p, node, "`${where_is(p, "")}` of `${p.kind}` is a group of fields", if first.is_empty() { "Write `{}`." } else { "Write `{ ${first[0]}: ... }`. ${suggest("", fields, "fields")}" })
+                node = 0
+            }
+            p.frames.push(Frame { node, strict: fresh, alone })
+            p.fields.push(fields.clone())
+        }
+        .Write => {
+            let node = new_node(mut p.tree, Node { kind: .Record })
+            write_node(mut p, name, node)
+            mark(mut p, need)
+            p.frames.push(Frame { node, strict: fresh })
+        }
+        .Save | .Restore => {}
+    }
+}
+
+priv fn need_struct(mut p: Pass, name: str, fields: str, need: bool) -> u32 {
+    let there = find(mut p, name)
+    if there != 0 || !need { return there }
+    let before = p.path.pop() ?? ""
+    let first = split_list(fields)
+    let node = need_node(mut p, name, need, if first.is_empty() { "{}" } else { "{ ${first[0]}: ... }" })
+    p.path.push(before)
+    node
+}
+
+/// Called by derived code: leaves a struct.
+pub fn Pass.close(mut p: Pass, fields: str) {
+    if p.mode == Mode.Read {
+        let f = top(p)
+        if f.node != 0 && !f.alone && child_count(p.tree, f.node) != f.hits.to_u64() { unknown_keys(mut p, f.node, fields, false) }
+        p.fields.truncate(p.fields.len() - 1)
+    }
+    if p.mode == Mode.Read || p.mode == Mode.Write { p.frames.truncate(p.frames.len() - 1) }
+    p.path.truncate(p.path.len() - 1)
+}
+
+/// Hangs a value into the running record or list.
+priv fn write_node(mut p: Pass, name: str, node: u32) {
+    let f = top(p)
+    if !f.items && !name.is_empty() && !is_digit(name.byte(0)) { p.tree.nodes[node.to_u64()].key = text_id(mut p.tree, name) }
+    hang(mut p.tree, f.node, node)
+}
+
+/// Whether the comma-separated `names` have `name`, without building a list.
+priv fn has_name(names: str, name: str) -> bool {
+    let all: [u8] = names
+    let want: [u8] = name
+    let from: u64 = 0
+    for i in 0..all.len() + 1 {
+        if i < all.len() && all[i] != ',' { continue }
+        if all[from..i] == want { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// Called by derived code: the variant to have after the walk, by name. `now` is the one the field has,
+/// `all` are the names of the enum's variants, and `note` spells them for the guide.
+pub fn Pass.variant(mut p: Pass, name: str, now: str, all: str, need: bool, note: str) -> str {
+    p.path.push(name.clone())
+    match p.mode {
+        .Read => {
+            let node = find(mut p, name)
+            if node == 0 && need {
+                let before = p.path.pop() ?? ""
+                node = need_node(mut p, name, need, split_list(all)[0])
+                p.path.push(before)
+            }
+            if node == 0 {
+                p.frames.push(Frame { node: 0 })
+                return now.clone()
+            }
+            let n = node_at(p.tree, node)
+            let said = name_of(p.tree, node).to_owned()
+            if n.kind != Kind.Word && n.kind != Kind.Call {
+                wrong(mut p, node, "`${where_is(p, "")}` is one of a few words", if n.kind == Kind.Text && has_name(all, said) { "Write `$said` without quotes." } else { suggest(said, all, "choices") })
+                p.frames.push(Frame { node: 0 })
+                return now.clone()
+            }
+            if !has_name(all, said) {
+                wrong(mut p, node, "`${where_is(p, "")}` cannot be `$said`", suggest(said, all, "choices"))
+                p.frames.push(Frame { node: 0 })
+                return now.clone()
+            }
+            p.frames.push(Frame { node, strict: said != now || top(p).strict })
+            said
+        }
+        .Write => {
+            let id = text_id(mut p.tree, now)
+            let node = new_node(mut p.tree, Node { kind: .Word, name: id })
+            write_node(mut p, name, node)
+            mark(mut p, need)
+            tell(mut p, node, note)
+            p.frames.push(Frame { node, strict: true })
+            now.clone()
+        }
+        .Save => {
+            let list = split_list(all)
+            for i in 0..list.len() { if list[i] == now { p.bytes.push_byte(i.to_u8()) } }
+            now.clone()
+        }
+        .Restore => {
+            let list = split_list(all)
+            let i = take(mut p, 1)
+            if i < list.len() { return list[i].clone() }
+            p.broken = true
+            now.clone()
+        }
+    }
+}
+
+/// Called by derived code: leaves a variant. `fields` are the names of what it carries.
+pub fn Pass.end_variant(mut p: Pass, fields: str) {
+    if p.mode == Mode.Read {
+        let f = top(p)
+        if f.node != 0 {
+            let said = name_of(p.tree, f.node).to_owned()
+            let have = child_count(p.tree, f.node)
+            if fields.is_empty() && node_at(p.tree, f.node).kind == Kind.Call { wrong(mut p, f.node, "`$said` carries no values", "Write `$said` alone.") }
+                else if have != f.hits.to_u64() {
+                    if node_at(p.tree, node_at(p.tree, f.node).first).key == 0 { wrong(mut p, f.node, "`$said` carries ${split_list(fields).len()} values, and here are $have", "Remove the ones too many.") } else { unknown_keys(mut p, f.node, fields, false) }
+                }
+        }
+    }
+    if p.mode == Mode.Write {
+        let i = top(p).node.to_u64()
+        if p.tree.nodes[i].first != 0 { p.tree.nodes[i].kind = .Call }
+    }
+    if p.mode == Mode.Read || p.mode == Mode.Write { p.frames.truncate(p.frames.len() - 1) }
+    p.path.truncate(p.path.len() - 1)
+}
+
+/// Called by derived code: goes into a list of `now` items. False when the field keeps the list it has.
+pub fn Pass.list(mut p: Pass, name: str, now: u64, need: bool, note: str) -> bool {
+    match p.mode {
+        .Read => {
+            let node = need_node(mut p, name, need, "[]")
+            if node == 0 { return false }
+            if node_at(p.tree, node).kind != Kind.List {
+                wrong(mut p, node, "`${where_is(p, name)}` is a list", "Write `$name: [ ... ]`.")
+                return false
+            }
+            p.path.push(name.clone())
+            p.frames.push(Frame { node, strict: true, items: true, item: 0 })
+        }
+        .Write => {
+            let node = new_node(mut p.tree, Node { kind: .List })
+            write_node(mut p, name, node)
+            mark(mut p, need)
+            tell(mut p, node, note)
+            p.path.push(name.clone())
+            p.frames.push(Frame { node, items: true })
+        }
+        .Save => put_count(mut p, now)
+        .Restore => {}
+    }
+    true
+}
+
+/// Called by derived code: how many items the list has after the walk.
+pub fn Pass.count(mut p: Pass, now: u64) -> u64 {
+    match p.mode {
+        .Read => child_count(p.tree, top(p).node)
+        .Write | .Save => now
+        .Restore => {
+            let n = take(mut p, 4)
+            // An item has at least one byte, so a count above what is left is damage.
+            if n > p.bytes.len() - std.num.min(p.at, p.bytes.len()) {
+                p.broken = true
+                return 0
+            }
+            n
+        }
+    }
+}
+
+/// Called by derived code: whether an item starts from the one the list has.
+pub fn Pass.keeps(p: Pass) -> bool { p.mode == Mode.Write || p.mode == Mode.Save }
+
+/// Called by derived code: goes to the item `i`. Items come in order.
+pub fn Pass.item(mut p: Pass, i: u64) {
+    if p.mode != Mode.Read { return }
+    let last = p.frames.len() - 1
+    let f = p.frames[last]
+    p.frames[last].item = if i == 0 { node_at(p.tree, f.node).first } else { node_at(p.tree, f.item).next }
+}
+
+/// Called by derived code: leaves a list.
+pub fn Pass.end(mut p: Pass) {
+    if p.mode == Mode.Read || p.mode == Mode.Write {
+        p.frames.truncate(p.frames.len() - 1)
+        p.path.truncate(p.path.len() - 1)
+    }
+}
+
+/// Called by derived code: what to do with an optional field. 0 leaves it, 1 clears it, 2 fills it.
+pub fn Pass.option(mut p: Pass, name: str, has: bool, note: str) -> u64 {
+    match p.mode {
+        .Read => {
+            let f = top(p)
+            let node = if f.items { f.item } else if f.node == 0 { 0 } else if f.alone { f.node } else { entry(p.tree, f.node, name) }
+            if node == 0 { return 0 }
+            if node_at(p.tree, node).kind == Kind.Word && name_of(p.tree, node) == "none" {
+                let _ = find(mut p, name)
+                return 1
+            }
+            2
+        }
+        .Write => {
+            if has { return 2 }
+            let id = text_id(mut p.tree, "none")
+            let node = new_node(mut p.tree, Node { kind: .Word, name: id })
+            write_node(mut p, name, node)
+            tell(mut p, node, note)
+            1
+        }
+        .Save => {
+            p.bytes.push_byte(if has { 1 } else { 0 })
+            if has { 2 } else { 1 }
+        }
+        .Restore => if take(mut p, 1) == 1 { 2 } else { 1 }
+    }
+}
+
+priv fn put_count(mut p: Pass, n: u64) { p.bytes.push_u32_le(n.to_u32()) }
+
+/// The next `n` bytes as a number, the low byte first. 0 when the bytes end.
+priv fn take(mut p: Pass, n: u64) -> u64 {
+    if p.at + n > p.bytes.len() {
+        p.broken = true
+        p.at = p.bytes.len()
+        return 0
+    }
+    let v = p.bytes.view_of()
+    let out: u64 = 0
+    for i in 0..n { out = out | v[p.at + i].to_u64() << (8 * i) }
+    p.at += n
+    out
+}
+
+priv fn put(mut p: Pass, x: u64, n: u64) { for i in 0..n { p.bytes.push_byte((x >> (8 * i) & 255).to_u8()) } }
+
+/// A type that is one value in a level. The numbers, `bool`, `str`, the vectors of `math`, `sack.Color` and
+/// `sack.Id` have it.
+pub trait Leaf {
+    fn walk(mut x: Self, mut p: Pass, name: str, need: bool)
+}
+
+/// Called by derived code: one value.
+pub fn leaf<T: Leaf>(mut x: T, mut p: Pass, name: str, need: bool) {
+    Leaf.walk(mut x, mut p, name, need)
+    if p.mode == Mode.Write { mark(mut p, need) }
+}
+
+/// Writes a note behind a value of the guide, after "needed" when that is there.
+priv fn tell(mut p: Pass, node: u32, note: str) {
+    if !p.guide || top(p).items { return }
+    let i = node.to_u64()
+    p.tree.nodes[i].beside = text_id(mut p.tree, if p.tree.nodes[i].beside == 0 { note } else { "needed, $note" })
+}
+
+/// Marks the node that was written last when a level must give it.
+priv fn mark(mut p: Pass, need: bool) {
+    let f = top(p)
+    if !need || !f.strict || f.items { return }
+    let last = node_at(p.tree, f.node).last.to_u64()
+    p.tree.nodes[last].gap = true
+    if p.guide { p.tree.nodes[last].beside = text_id(mut p.tree, "needed") }
+}
+
+/// Called by derived code: `x` in an `Option`.
+pub fn some<T>(move x: T) -> Option<T> { .Some(move x) }
+
+/// Called by derived code: a copy of a component in a store.
+pub fn own<T: std.Clone>(x: T) -> T { x.clone() }
+
+/// Called by derived code: moves the component of `e` to another world of the same type.
+pub fn shift<T>(mut from: sack.Store<T>, mut to: sack.Store<T>, e: sack.Id) { if from.take(e) is .Some(x) { to.add(e, move x) } }
+
+/// Called by derived code: an id to start from, in a component that must name an entity.
+pub fn nobody() -> sack.Id {
+    let es = sack.Entities.new()
+    es.spawn()
+}
+
+/// A whole number between `lo` and `hi`. Returns `.None` when the field stays as it is.
+priv fn whole(mut p: Pass, name: str, need: bool, lo: i64, hi: u64) -> Option<u64> {
+    let node = need_node(mut p, name, need, "0")
+    if node == 0 { return .None }
+    let n = node_at(p.tree, node)
+    if n.kind != Kind.Number {
+        wrong(mut p, node, "`${where_is(p, name)}` is a whole number, and here is ${kind_text(n.kind)}", "Write `$name: 3`.")
+        return .None
+    }
+    let bad = n.number != std.f64.floor(n.number)
+    let out: u64 = 0
+    if !bad && n.name != 0 {
+        let text = name_of(p.tree, node)
+        if text.starts_with("-") {
+            let v = std.num.parse_i64(text) ?? std.i64.MIN
+            bad = v < lo || v == std.i64.MIN && lo != std.i64.MIN
+            out = v.to_u64()
+        } else {
+            let v: Option<u64> = (try std.num.parse_u64(text)).ok()
+            out = v ?? 0
+            bad = v.is_none() || out > hi
+        }
+    } else if !bad {
+        bad = n.number < lo.to_f64() || n.number > hi.to_f64()
+        out = if n.number < 0.0 { n.number.to_i64().to_u64() } else { n.number.to_u64() }
+    }
+    if bad {
+        wrong(mut p, node, "`${where_is(p, name)}` is a whole number from $lo to $hi", "Write a number in that range, without a point.")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn kind_text(k: Kind) -> str {
+    match k {
+        .Number => "a number"
+        .Text => "text"
+        .Word => "a word"
+        .Link => "the name of a placement"
+        .List => "a list"
+        .Record => "a group of fields"
+        .Call | .Place | .Group | .Prefab | .Settings => "something else"
+    }
+}
+
+priv fn write_number(mut p: Pass, name: str, x: f64, text: str) {
+    let id = text_id(mut p.tree, text)
+    let node = new_node(mut p.tree, Node { kind: .Number, number: x, name: id })
+    write_node(mut p, name, node)
+}
+
+priv fn walk_whole(mut x: u64, mut p: Pass, name: str, need: bool, lo: i64, hi: u64, bytes: u64, signed: bool) {
+    match p.mode {
+        .Read => if whole(mut p, name, need, lo, hi) is .Some(v) { x = v }
+        .Write => {
+            let number = if signed { x.to_i64().to_f64() } else { x.to_f64() }
+            write_number(mut p, name, number, if number.abs() > 999999999999999.0 { if signed { "${x.to_i64()}" } else { "$x" } } else { "" })
+        }
+        .Save => put(mut p, x, bytes)
+        .Restore => x = take(mut p, bytes)
+    }
+}
+
+impl Leaf for u8 {
+    fn walk(mut x: u8, mut p: Pass, name: str, need: bool) {
+        let v = x.to_u64()
+        walk_whole(mut v, mut p, name, need, 0, 255, 1, false)
+        x = v.to_u8()
+    }
+}
+impl Leaf for u16 {
+    fn walk(mut x: u16, mut p: Pass, name: str, need: bool) {
+        let v = x.to_u64()
+        walk_whole(mut v, mut p, name, need, 0, 65535, 2, false)
+        x = v.to_u16()
+    }
+}
+impl Leaf for u32 {
+    fn walk(mut x: u32, mut p: Pass, name: str, need: bool) {
+        let v = x.to_u64()
+        walk_whole(mut v, mut p, name, need, 0, 4294967295, 4, false)
+        x = v.to_u32()
+    }
+}
+impl Leaf for u64 {
+    fn walk(mut x: u64, mut p: Pass, name: str, need: bool) {
+        let v = x
+        walk_whole(mut v, mut p, name, need, 0, std.u64.MAX, 8, false)
+        x = v
+    }
+}
+impl Leaf for i8 {
+    fn walk(mut x: i8, mut p: Pass, name: str, need: bool) {
+        let v = x.to_i64().to_u64()
+        walk_whole(mut v, mut p, name, need, -128, 127, 1, true)
+        x = v.to_i8()
+    }
+}
+impl Leaf for i16 {
+    fn walk(mut x: i16, mut p: Pass, name: str, need: bool) {
+        let v = x.to_i64().to_u64()
+        walk_whole(mut v, mut p, name, need, -32768, 32767, 2, true)
+        x = v.to_i16()
+    }
+}
+impl Leaf for i32 {
+    fn walk(mut x: i32, mut p: Pass, name: str, need: bool) {
+        let v = x.to_i64().to_u64()
+        walk_whole(mut v, mut p, name, need, -2147483648, 2147483647, 4, true)
+        x = v.to_i32()
+    }
+}
+impl Leaf for i64 {
+    fn walk(mut x: i64, mut p: Pass, name: str, need: bool) {
+        let v = x.to_u64()
+        walk_whole(mut v, mut p, name, need, std.i64.MIN, 9223372036854775807, 8, true)
+        x = v.to_i64()
+    }
+}
+
+impl Leaf for f32 {
+    fn walk(mut x: f32, mut p: Pass, name: str, need: bool) {
+        match p.mode {
+            .Read => {
+                let node = need_node(mut p, name, need, "1.5")
+                if node == 0 { return }
+                let n = node_at(p.tree, node)
+                if n.kind != Kind.Number {
+                    wrong(mut p, node, "`${where_is(p, name)}` is a number, and here is ${kind_text(n.kind)}", "Write `$name: 1.5`.")
+                    return
+                }
+                let v = n.number.to_f32()
+                if !v.is_finite() {
+                    wrong(mut p, node, "`${where_is(p, name)}` is too large for a 32-bit number", "Write a smaller number.")
+                    return
+                }
+                x = v
+            }
+            .Write => write_number(mut p, name, if x.is_finite() { plain(x) } else { 0.0 }, "")
+            .Save => put(mut p, x.to_bits().to_u64(), 4)
+            .Restore => x = std.f32.from_bits(take(mut p, 4).to_u32())
+        }
+    }
+}
+impl Leaf for f64 {
+    fn walk(mut x: f64, mut p: Pass, name: str, need: bool) {
+        match p.mode {
+            .Read => {
+                let node = need_node(mut p, name, need, "1.5")
+                if node == 0 { return }
+                let n = node_at(p.tree, node)
+                if n.kind != Kind.Number {
+                    wrong(mut p, node, "`${where_is(p, name)}` is a number, and here is ${kind_text(n.kind)}", "Write `$name: 1.5`.")
+                    return
+                }
+                x = n.number
+            }
+            .Write => write_number(mut p, name, if x.is_finite() { x } else { 0.0 }, "")
+            .Save => put(mut p, x.to_bits(), 8)
+            .Restore => x = std.f64.from_bits(take(mut p, 8))
+        }
+    }
+}
+
+impl Leaf for bool {
+    fn walk(mut x: bool, mut p: Pass, name: str, need: bool) {
+        match p.mode {
+            .Read => {
+                let node = need_node(mut p, name, need, "true")
+                if node == 0 { return }
+                let said = if node_at(p.tree, node).kind == Kind.Word { name_of(p.tree, node).to_owned() } else { "" }
+                if said != "true" && said != "false" {
+                    wrong(mut p, node, "`${where_is(p, name)}` is either true or false", "Write `$name: true` or `$name: false`.")
+                    return
+                }
+                x = said == "true"
+            }
+            .Write => {
+                let id = text_id(mut p.tree, if x { "true" } else { "false" })
+                let node = new_node(mut p.tree, Node { kind: .Word, name: id })
+                write_node(mut p, name, node)
+            }
+            .Save => p.bytes.push_byte(if x { 1 } else { 0 })
+            .Restore => x = take(mut p, 1) == 1
+        }
+    }
+}
+
+impl Leaf for str {
+    fn walk(mut x: str, mut p: Pass, name: str, need: bool) {
+        match p.mode {
+            .Read => {
+                let node = need_node(mut p, name, need, "\"text\"")
+                if node == 0 { return }
+                let n = node_at(p.tree, node)
+                if n.kind != Kind.Text {
+                    let said = if n.kind == Kind.Word { name_of(p.tree, node).to_owned() } else { "text" }
+                    wrong(mut p, node, "`${where_is(p, name)}` is text, and text stands in quotes", "Write `$name: \"$said\"`.")
+                    return
+                }
+                x = name_of(p.tree, node).to_owned()
+            }
+            .Write => {
+                let id = text_id(mut p.tree, x)
+                let node = new_node(mut p.tree, Node { kind: .Text, name: id })
+                write_node(mut p, name, node)
+            }
+            .Save => {
+                put_count(mut p, x.len())
+                p.bytes.push_str(x)
+            }
+            .Restore => {
+                let n = take(mut p, 4)
+                if p.broken || n > p.bytes.len() - p.at {
+                    p.broken = true
+                    return
+                }
+                let from = p.at
+                p.at += n
+                let made: Option<str> = (try std.text.from_utf8_slice(p.bytes.view_of()[from..from + n])).ok()
+                if made is .Some(s) { x = s.clone() } else { p.broken = true }
+            }
+        }
+    }
+}
+
+/// The numbers of a list, or those that a group names, as in `{ x: 1, y: 2 }`. What it does not name stays.
+priv fn named_floats(mut p: Pass, node: u32, name: str, fields: str, now: [f32]) -> Vec<f32> {
+    if node_at(p.tree, node).kind != Kind.Record { return numbers(p.tree, node) ?? [] }
+    let out = now.to_vec()
+    let known = split_list(fields)
+    let at = node_at(p.tree, node).first
+    while at != 0 {
+        let n = node_at(p.tree, at)
+        let key = key_of(p.tree, at).to_owned()
+        let i = known.find_index { k => k == key } ?? std.u64.MAX
+        if i == std.u64.MAX { wrong(mut p, at, "`${where_is(p, name)}` has no field `$key`", suggest(key, fields, "fields")) }
+            else if n.kind != Kind.Number { wrong(mut p, at, "`${where_is(p, name)}.$key` is a number, and here is ${kind_text(n.kind)}", "Write `$key: 1.5`.") }
+            else { out[i] = n.number.to_f32() }
+        at = n.next
+    }
+    out
+}
+
+/// A fixed list of numbers: a vector or a colour. `fields` are their names.
+priv fn walk_floats(mut x: [f32], mut p: Pass, name: str, need: bool, example: str, fields: str) {
+    match p.mode {
+        .Read => {
+            let node = need_node(mut p, name, need, example)
+            if node == 0 { return }
+            let v = named_floats(mut p, node, name, fields, x)
+            if v.len() != x.len() {
+                let have = if node_at(p.tree, node).kind == Kind.List { "${child_count(p.tree, node)} values" } else { kind_text(node_at(p.tree, node).kind) }
+                wrong(mut p, node, "`${where_is(p, name)}` is a list of ${x.len()} numbers, and here is $have", "Write `$name: $example`.")
+                return
+            }
+            for i in 0..x.len() {
+                if !v[i].is_finite() {
+                    wrong(mut p, node, "`${where_is(p, name)}` has a number that is too large", "Write a smaller number.")
+                    return
+                }
+            }
+            for i in 0..x.len() { x[i] = v[i] }
+        }
+        .Write => {
+            let list = new_node(mut p.tree, Node { kind: .List })
+            for v in x {
+                let item = new_node(mut p.tree, Node { kind: .Number, number: if v.is_finite() { plain(v) } else { 0.0 } })
+                hang(mut p.tree, list, item)
+            }
+            write_node(mut p, name, list)
+        }
+        .Save => for v in x { put(mut p, v.to_bits().to_u64(), 4) }
+        .Restore => for i in 0..x.len() { x[i] = std.f32.from_bits(take(mut p, 4).to_u32()) }
+    }
+}
+
+impl Leaf for math.Vec2 {
+    fn walk(mut x: math.Vec2, mut p: Pass, name: str, need: bool) {
+        let v = [x.x, x.y]
+        walk_floats(mut v, mut p, name, need, "[1, 2]", "x,y")
+        x = math.Vec2.new(v[0], v[1])
+    }
+}
+impl Leaf for math.Vec3 {
+    fn walk(mut x: math.Vec3, mut p: Pass, name: str, need: bool) {
+        let v = [x.x, x.y, x.z]
+        walk_floats(mut v, mut p, name, need, "[1, 2, 3]", "x,y,z")
+        x = math.Vec3.new(v[0], v[1], v[2])
+    }
+}
+impl Leaf for math.Quat {
+    fn walk(mut x: math.Quat, mut p: Pass, name: str, need: bool) {
+        let v = [x.x, x.y, x.z, x.w]
+        walk_floats(mut v, mut p, name, need, "[0, 0, 0, 1]", "x,y,z,w")
+        x = math.Quat.from_xyzw(v[0], v[1], v[2], v[3])
+    }
+}
+
+impl Leaf for sack.Color {
+    fn walk(mut x: sack.Color, mut p: Pass, name: str, need: bool) {
+        if p.mode == Mode.Read {
+            let node = need_node(mut p, name, need, "[1, 0.5, 0]")
+            if node == 0 { return }
+            if node_at(p.tree, node).kind == Kind.Text && hex_color(name_of(p.tree, node)) is .Some(c) {
+                x = c
+                return
+            }
+            let v = named_floats(mut p, node, name, "r,g,b,a", [x.r, x.g, x.b, x.a])
+            if v.len() != 3 && v.len() != 4 {
+                wrong(mut p, node, "`${where_is(p, name)}` is a colour", "Write red, green and blue from 0 to 1, `$name: [1, 0.5, 0]`, or `$name: \"#ff8000\"`.")
+                return
+            }
+            x = sack.Color { r: v[0], g: v[1], b: v[2], a: if v.len() == 4 { v[3] } else { 1.0 } }
+            return
+        }
+        let v = [x.r, x.g, x.b, x.a]
+        walk_floats(mut v, mut p, name, need, "[1, 0.5, 0, 1]", "r,g,b,a")
+        x = sack.Color { r: v[0], g: v[1], b: v[2], a: v[3] }
+    }
+}
+
+/// `#rrggbb` or `#rrggbbaa`.
+priv fn hex_color(s: str) -> Option<sack.Color> {
+    if s.len() != 7 && s.len() != 9 || s.byte(0) != '#' { return .None }
+    let v: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        let k = (i - 1) / 2
+        v[k] = if i % 2 == 1 { d.to_f32() * 16.0 } else { (v[k] + d.to_f32()) / 255.0 }
+    }
+    .Some(sack.Color { r: v[0], g: v[1], b: v[2], a: v[3] })
+}
+
+/// The placement that `@name` means inside `scope`, plus one. The nearest prefab around it is asked first.
+priv fn resolve(names: Map<str, u32>, scope: str, name: str) -> Option<u32> {
+    let near = scope.clone()
+    while true {
+        if names.lookup("$near$name") is .Some(i) { return .Some(i) }
+        if near.is_empty() { return .None }
+        let cut: u64 = 0
+        for i in 0..near.len() - 1 { if near.byte(i) == '.' { cut = i + 1 } }
+        near = near[0..cut].clone()
+    }
+    .None
+}
+
+impl Leaf for sack.Id {
+    fn walk(mut x: sack.Id, mut p: Pass, name: str, need: bool) {
+        match p.mode {
+            .Read => {
+                let node = need_node(mut p, name, need, "@name")
+                if node == 0 { return }
+                let said = name_of(p.tree, node).to_owned()
+                if node_at(p.tree, node).kind != Kind.Link {
+                    wrong(mut p, node, "`${where_is(p, name)}` names another placement", if said.is_empty() { "Write `$name: @gate`." } else { "Write `$name: @$said`." })
+                    return
+                }
+                let .Some(i) = resolve(p.names, p.scope, said) else {
+                    let all: Vec<str> = []
+                    for k in p.names.keys_view() { all.push(k.clone()) }
+                    wrong(mut p, node, "nothing is named `$said`", suggest(said, std.text.join(all, ","), "names"))
+                    return
+                }
+                if i == 0 {
+                    wrong(mut p, node, "`@$said` stands for several placements", "Name one of them, as in `@$said.bulb`.")
+                    return
+                }
+                let at = i.to_u64() - 1
+                if at < p.ids.len() && p.ids[at] is .Some(id) { x = id }
+            }
+            .Write => {
+                let label = if p.guide { "name" } else if p.spot_of.lookup(x.index()) is .Some(i) { p.labels[i.to_u64()].clone() } else { "" }
+                let id = text_id(mut p.tree, if label.is_empty() { "none" } else { label })
+                let node = new_node(mut p.tree, Node { kind: if label.is_empty() { Kind.Word } else { Kind.Link }, name: id })
+                write_node(mut p, name, node)
+            }
+            .Save => put_count(mut p, (p.spot_of.lookup(x.index()) ?? std.u32.MAX).to_u64())
+            .Restore => {
+                let at = take(mut p, 4)
+                if at < p.ids.len() && p.ids[at] is .Some(id) { x = id } else { p.broken = true }
+            }
+        }
+    }
+}
+
+/// Called by derived code: gives a 2D entity its place.
+pub fn Pass.stand2(mut p: Pass, name: str, mut t: sack.Transform2) {
+    if p.mode == Mode.Write {
+        let _ = write_at(mut p, name, [t.pos.x, t.pos.y])
+        let record = entry(p.tree, top(p).node, name)
+        let turn = entry(p.tree, record, "rotation")
+        p.tree.nodes[turn.to_u64()].number = 0.0
+        if t.rotation != 0.0 {
+            let key = text_id(mut p.tree, "turn")
+            let node = new_node(mut p.tree, Node { kind: .Number, number: degrees(t.rotation), key })
+            hang(mut p.tree, top(p).node, node)
+        }
+        return
+    }
+    if p.mode == Mode.Restore { t.pos = t.pos.add(p.drift.truncate()) }
+    let .Some(l) = p.place else { return }
+    if p.dims == 3 { wrong(mut p, 0, "`${p.kind}` is a 2D entity, and the level is 3D", "Give it a `sack.Transform3`, or write two numbers in every `at`.") }
+    t.pos = t.pos.add(l.at.truncate()).add(p.drift.truncate())
+    t.rotation += angle_z(l.turn)
+}
+
+/// Called by derived code: gives a 3D entity its place.
+pub fn Pass.stand3(mut p: Pass, name: str, mut t: sack.Transform3) {
+    if p.mode == Mode.Write {
+        let _ = write_at(mut p, name, [t.pos.x, t.pos.y, t.pos.z])
+        return
+    }
+    if p.mode == Mode.Restore { t.pos = t.pos.add(p.drift) }
+    let .Some(l) = p.place else { return }
+    if p.dims == 2 { wrong(mut p, 0, "`${p.kind}` is a 3D entity, and the level is 2D", "Write three numbers in every `at`.") }
+    t.pos = l.at.add(l.turn.mul_vec3(t.pos.scale(l.scale))).add(p.drift)
+    t.rotation = l.turn.mul(t.rotation)
+    t.scale *= l.scale
+}
+
+/// Moves the place that was written with the transform to an `at` of the placement.
+priv fn write_at(mut p: Pass, name: str, at: [f32]) -> u32 {
+    let record = entry(p.tree, top(p).node, name)
+    let pos = entry(p.tree, record, "pos")
+    let key = text_id(mut p.tree, "at")
+    let list = new_node(mut p.tree, Node { kind: .List, key })
+    for v in at {
+        let item = new_node(mut p.tree, Node { kind: .Number, number: if v.is_finite() { plain(v) } else { 0.0 } })
+        hang(mut p.tree, list, item)
+    }
+    let zero = node_at(p.tree, pos).first
+    while zero != 0 {
+        p.tree.nodes[zero.to_u64()].number = 0.0
+        zero = node_at(p.tree, zero).next
+    }
+    hang(mut p.tree, top(p).node, list)
+    list
+}
+
+/// Called by derived code, for an entity type without a transform.
+pub fn Pass.stand_nowhere(mut p: Pass) {
+    if p.place.is_some() && p.mode == Mode.Read { wrong(mut p, 0, "`${p.kind}` has no transform, so it cannot be placed", "Remove `at`, or add a `sack.Transform2` or a `sack.Transform3` to `${p.kind}`.") }
+}

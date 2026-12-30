@@ -1,0 +1,496 @@
+/// The reader of the text format. It never traps, and it goes on after a mistake to find the next one.
+namespace worlds
+
+/// Values nest at most this deep.
+priv const DEEPEST: u32 = 32
+
+priv struct Reader {
+    priv at: u64 = 0
+    priv line: u32 = 1
+    /// Where the running line starts.
+    priv begin: u64 = 0
+    priv tree: Tree
+    priv problems: Vec<Problem> = []
+    /// Set by a mistake, until the reader has found the next statement.
+    priv lost: bool = false
+    /// Comment lines that wait for what they stand above.
+    priv above: str = ""
+    priv gap: bool = false
+    /// The last node that ended on the running line, for a comment behind it.
+    priv ended: u32 = 0
+    priv ended_line: u32 = 0
+}
+
+/// Reads a level. The text is not compared with a game here. `worlds.load` and `worlds.check` do that.
+pub fn parse(text: str, file: str = "") -> Level fails { Bad } {
+    let r = Reader { tree: new_tree() }
+    let src: [u8] = text
+    if src.len() >= 268435456 {
+        fail Bad { file: file.clone(), problems: [Problem { what: "the file has ${src.len()} bytes, and a level has at most 268435455", fix: "Split it into several levels." }] }
+    }
+    let name = ""
+    skip(mut r, src)
+    let above = ""
+    if word_ahead(r, src) == "level" {
+        above = std.mem.replace(mut r.above, "")
+        name = header(mut r, src)
+        skip(mut r, src)
+        r.gap = false
+    }
+    while r.at < src.len() && r.problems.len() < MOST_PROBLEMS {
+        statement(mut r, src, 0, 0)
+        if r.lost { recover(mut r, src) }
+        skip(mut r, src)
+    }
+    close_comments(mut r, 0)
+    if !r.problems.is_empty() { fail bad_of(file, text, move r.problems) }
+    Level { name, file: file.clone(), tree: move r.tree, source: text.clone(), above }
+}
+
+/// `level NAME`, when it is the header and not a placement of a type named `level`.
+priv fn header(mut r: Reader, src: [u8]) -> str {
+    let _ = take_word(mut r, src)
+    blanks(mut r, src)
+    let name = if peek(r, src) == '"' { quoted(mut r, src) } else { take_word(mut r, src) }
+    if name.is_empty() && !r.lost { mistake(mut r, "`level` needs a name", "Write `level harbour`.") }
+    if r.lost { recover(mut r, src) }
+    name
+}
+
+priv fn peek(r: Reader, src: [u8]) -> u8 { if r.at < src.len() { src[r.at] } else { 0 } }
+priv fn column(r: Reader) -> u32 { (r.at - r.begin + 1).to_u32() }
+
+priv fn mistake(mut r: Reader, what: str, fix: str) {
+    let c = column(r)
+    mistake_at(mut r, r.line, c, what, fix)
+}
+
+priv fn mistake_at(mut r: Reader, line: u32, column: u32, what: str, fix: str) {
+    if r.lost { return }
+    r.lost = true
+    r.problems.push(Problem { line, column, what: what.clone(), fix: fix.clone() })
+}
+
+/// Goes to the next line that starts at the left edge, which is where statements of a file start.
+priv fn recover(mut r: Reader, src: [u8]) {
+    r.lost = false
+    while r.at < src.len() {
+        if src[r.at] == '\n' {
+            r.at += 1
+            r.line += 1
+            r.begin = r.at
+            if is_letter(peek(r, src)) { return }
+        } else { r.at += 1 }
+    }
+}
+
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Spaces on the running line.
+priv fn blanks(mut r: Reader, src: [u8]) { while peek(r, src) == ' ' || peek(r, src) == '\t' || peek(r, src) == '\r' { r.at += 1 } }
+
+/// Spaces, commas, line ends and comments. Comments are kept for the node they belong to.
+priv fn skip(mut r: Reader, src: [u8]) {
+    while r.at < src.len() {
+        let c = src[r.at]
+        if c == '\n' {
+            if r.begin <= r.at && only_blanks(src, r.begin, r.at) && r.line > 1 { r.gap = true }
+            r.at += 1
+            r.line += 1
+            r.begin = r.at
+        } else if c == ' ' || c == '\t' || c == '\r' || c == ',' {
+            r.at += 1
+        } else if c == '/' && r.at + 1 < src.len() && src[r.at + 1] == '/' {
+            let from = r.at + 2
+            let end = from
+            while end < src.len() && src[end] != '\n' { end += 1 }
+            let said = std.text.from_utf8_lossy(src[from..end]).trim()
+            if r.ended != 0 && r.ended_line == r.line {
+                r.tree.nodes[r.ended.to_u64()].beside = text_id(mut r.tree, said)
+                r.ended = 0
+            } else {
+                if !r.above.is_empty() { r.above.push("\n") }
+                r.above.push(if said.is_empty() { " " } else { said })
+            }
+            r.at = end
+        } else { break }
+    }
+}
+
+priv fn only_blanks(src: [u8], from: u64, to: u64) -> bool {
+    for i in from..to { if src[i] != ' ' && src[i] != '\t' && src[i] != '\r' { return false } }
+    true
+}
+
+/// Gives the waiting comments to `node`.
+priv fn adopt_comments(mut r: Reader, node: u32) {
+    let said = std.mem.replace(mut r.above, "")
+    let i = node.to_u64()
+    r.tree.nodes[i].above = text_id(mut r.tree, said)
+    r.tree.nodes[i].gap = r.gap
+    r.gap = false
+}
+
+/// Comments at the end of a block, with nothing below them, hang from an empty word.
+priv fn close_comments(mut r: Reader, block: u32) {
+    if r.above.is_empty() { return }
+    let made = new_node(mut r.tree, Node { kind: .Word })
+    adopt_comments(mut r, made)
+    hang(mut r.tree, block, made)
+}
+
+/// The word at the reader, without moving.
+priv fn word_ahead(r: Reader, src: [u8]) -> str {
+    if !is_letter(peek(r, src)) { return "" }
+    let end = word_end(src, r.at)
+    std.text.from_utf8_lossy(src[r.at..end])
+}
+
+/// The end of a word with dots in it: `bulb.light.range`.
+priv fn word_end(src: [u8], from: u64) -> u64 {
+    let end = from
+    while end < src.len() {
+        let c = src[end]
+        if is_letter(c) || is_digit(c) && end > from || c == '#' && end > from { end += 1 }
+            else if c == '.' && end > from && end + 1 < src.len() && (is_letter(src[end + 1]) || is_digit(src[end + 1])) { end += 1 }
+            else { break }
+    }
+    end
+}
+
+priv fn take_word(mut r: Reader, src: [u8]) -> str {
+    let w = word_ahead(r, src)
+    r.at += w.len()
+    w
+}
+
+priv fn shown(c: u8) -> str {
+    if c == 0 { return "the end of the file" }
+    if c == '\n' { return "the end of the line" }
+    if c < 32 || c > 126 { return "a character that is not part of the format" }
+    let s = ""
+    s.push_byte(c)
+    "`$s`"
+}
+
+/// One entry or one statement in the block of `parent`. At the top of a file there are no entries.
+priv fn statement(mut r: Reader, src: [u8], parent: u32, depth: u32) {
+    let line = r.line
+    let col = column(r)
+    let top = parent == 0
+    if !is_letter(peek(r, src)) {
+        let c = peek(r, src)
+        if c == '}' { mistake(mut r, "this `}` closes nothing", "Remove it, or add the `{` that it belongs to.") }
+            else if c == '"' { mistake(mut r, "a statement starts with a type or a key, and not with text", "Write the key without quotes: `image: \"rock.png\"`.") }
+            else if c == '#' { mistake(mut r, "a comment starts with `//`", "Write `// ` in the place of `#`.") }
+            else { mistake(mut r, "${shown(c)} cannot start a statement", "A statement is `Type name { key: value }`.") }
+        return
+    }
+    let word = take_word(mut r, src)
+    blanks(mut r, src)
+    let c = peek(r, src)
+    if c == ':' || c == '=' {
+        if c == '=' {
+            mistake(mut r, "`$word =` is not how a value is set", "Use a colon: `$word: ...`.")
+            return
+        }
+        if top {
+            mistake_at(mut r, line, col, "`$word:` stands outside of any block", "Put settings in `settings { $word: ... }`, and other values in a placement: `Type { $word: ... }`.")
+            return
+        }
+        r.at += 1
+        if entry(r.tree, parent, word) != 0 {
+            let first = node_at(r.tree, entry(r.tree, parent, word)).line
+            mistake_at(mut r, line, col, "`$word` is set twice in one block, first in line $first", "Keep one of the two.")
+            return
+        }
+        let node = value(mut r, src, depth + 1)
+        if r.lost { return }
+        let i = node.to_u64()
+        r.tree.nodes[i].key = text_id(mut r.tree, word)
+        r.tree.nodes[i].line = line
+        r.tree.nodes[i].column = col
+        adopt_comments(mut r, node)
+        hang(mut r.tree, parent, node)
+        separator(mut r, src, word)
+        return
+    }
+    if depth >= DEEPEST {
+        mistake_at(mut r, line, col, "blocks nest more than $DEEPEST deep", "Use fewer levels of children.")
+        return
+    }
+    let kind = if word == "prefab" { Kind.Prefab } else if word == "group" { Kind.Group } else if word == "settings" { Kind.Settings } else { Kind.Place }
+    let name = ""
+    if is_letter(c) {
+        let name_line = r.line
+        let name_col = column(r)
+        name = take_word(mut r, src)
+        if name.contains(".") {
+            mistake_at(mut r, name_line, name_col, "a name has no dots, and `$name` has one", "Dots reach into a prefab, as in `@lamp.bulb`. Use `_`.")
+            return
+        }
+        blanks(mut r, src)
+    } else if c == '"' {
+        mistake(mut r, "a name is written without quotes", "Write `$word my_name { ... }`.")
+        return
+    }
+    if (kind == Kind.Prefab || kind == Kind.Settings) && !top {
+        mistake_at(mut r, line, col, "`$word` stands inside another block", "Move it to the top of the file.")
+        return
+    }
+    if kind == Kind.Prefab && name.is_empty() {
+        mistake_at(mut r, line, col, "a prefab needs a name", "Write `prefab lamp { ... }`.")
+        return
+    }
+    if word.contains(".") {
+        mistake_at(mut r, line, col, "`$word` looks like a key, and no `:` follows it", "Write `$word: value`.")
+        return
+    }
+    let key = text_id(mut r.tree, word)
+    let called = text_id(mut r.tree, name)
+    let made = new_node(mut r.tree, Node { kind, key, name: called, line, column: col })
+    adopt_comments(mut r, made)
+    let open = peek(r, src)
+    if open == '{' {
+        r.at += 1
+        block(mut r, src, made, depth + 1, line, col, word)
+        if r.lost { return }
+    } else if kind != Kind.Place {
+        mistake(mut r, "`$word` needs a block", "Write `$word${if name.is_empty() { "" } else { " $name" }} { ... }`.")
+        return
+    } else if open != 0 && open != '\n' && open != ',' && open != '}' && open != '/' {
+        mistake(mut r, "${shown(open)} cannot follow `$word`", if open == '(' { "Values stand in braces: `$word { key: value }`." } else { "Write `$word { key: value }`, or `key: value` for a value." })
+        return
+    }
+    hang(mut r.tree, parent, made)
+    r.ended = made
+    r.ended_line = r.line
+    separator(mut r, src, word)
+}
+
+/// After a statement comes a comma, a line end or the end of the block.
+priv fn separator(mut r: Reader, src: [u8], word: str) {
+    blanks(mut r, src)
+    let c = peek(r, src)
+    if c == 0 || c == '\n' || c == ',' || c == '}' || c == '/' && r.at + 1 < src.len() && src[r.at + 1] == '/' { return }
+    mistake(mut r, "${shown(c)} follows `$word` without a comma or a new line", "Put a comma between two values.")
+}
+
+/// Statements up to the `}` that ends the block.
+priv fn block(mut r: Reader, src: [u8], node: u32, depth: u32, line: u32, col: u32, word: str) {
+    r.ended = 0
+    while true {
+        skip(mut r, src)
+        let c = peek(r, src)
+        if c == '}' {
+            r.at += 1
+            r.gap = false
+            close_comments(mut r, node)
+            return
+        }
+        if r.at >= src.len() {
+            mistake_at(mut r, line, col, "the block of `$word` never ends", "Add the `}` that is missing.")
+            return
+        }
+        // A statement that starts at the left edge of a deeper block is most often the next one of the file.
+        if r.at == r.begin && depth > 0 && is_letter(c) && r.line > line && !unindented(src, node_at(r.tree, node).column) {
+            mistake_at(mut r, line, col, "the block of `$word` never ends", "Add the `}` that is missing before line ${r.line}.")
+            r.at = r.begin
+            if r.at > 0 {
+                r.at -= 1
+                r.line -= 1
+            }
+            return
+        }
+        statement(mut r, src, node, depth)
+        if r.lost { return }
+    }
+}
+
+/// Whether nothing in the file is indented, so the left edge says nothing.
+priv fn unindented(src: [u8], _column: u32) -> bool {
+    for i in 1..src.len() { if src[i - 1] == '\n' && (src[i] == ' ' || src[i] == '\t') { return false } }
+    true
+}
+
+priv fn value(mut r: Reader, src: [u8], depth: u32) -> u32 {
+    blanks(mut r, src)
+    let line = r.line
+    let col = column(r)
+    if depth > DEEPEST {
+        mistake(mut r, "values nest more than $DEEPEST deep", "Use fewer levels.")
+        return 0
+    }
+    let c = peek(r, src)
+    let made: u32 = 0
+    if c == '[' {
+        r.at += 1
+        made = new_node(mut r.tree, Node { kind: .List, line, column: col })
+        items(mut r, src, made, depth, ']', line, col)
+    } else if c == '{' {
+        r.at += 1
+        made = new_node(mut r.tree, Node { kind: .Record, line, column: col })
+        fields(mut r, src, made, depth, line, col)
+    } else if c == '"' {
+        let said = quoted(mut r, src)
+        let name = text_id(mut r.tree, said)
+        made = new_node(mut r.tree, Node { kind: .Text, name, line, column: col })
+    } else if c == '@' {
+        r.at += 1
+        let target = take_word(mut r, src)
+        if target.is_empty() { mistake(mut r, "`@` needs the name of a placement", "Write `@gate`.") }
+        let name = text_id(mut r.tree, target)
+        made = new_node(mut r.tree, Node { kind: .Link, name, line, column: col })
+    } else if is_digit(c) || c == '-' || c == '+' || c == '.' {
+        made = number(mut r, src)
+    } else if is_letter(c) {
+        let word = take_word(mut r, src)
+        if word.contains(".") {
+            mistake_at(mut r, line, col, "`$word` is text without quotes", "Write `\"$word\"`.")
+            return 0
+        }
+        let name = text_id(mut r.tree, word)
+        if peek(r, src) == '(' {
+            r.at += 1
+            made = new_node(mut r.tree, Node { kind: .Call, name, line, column: col })
+            items(mut r, src, made, depth, ')', line, col)
+        } else {
+            let back = r.at
+            blanks(mut r, src)
+            if peek(r, src) == '{' {
+                r.at += 1
+                made = new_node(mut r.tree, Node { kind: .Call, name, line, column: col })
+                fields(mut r, src, made, depth, line, col)
+            } else {
+                r.at = back
+                made = new_node(mut r.tree, Node { kind: .Word, name, line, column: col })
+            }
+        }
+    } else if c == '\n' || c == ',' || c == '}' || c == 0 {
+        mistake(mut r, "a value is missing after the `:`", "Write a number, `\"text\"`, a word, `@name`, `[a, b]` or `{ key: value }`.")
+    } else if c == '\'' {
+        mistake(mut r, "text stands in double quotes", "Write `\"text\"`.")
+    } else { mistake(mut r, "${shown(c)} cannot start a value", "Write a number, `\"text\"`, a word, `@name`, `[a, b]` or `{ key: value }`.") }
+    if !r.lost {
+        r.ended = made
+        r.ended_line = r.line
+    }
+    made
+}
+
+/// The values of a list or of a word with values, up to `end`.
+priv fn items(mut r: Reader, src: [u8], list: u32, depth: u32, end: u8, line: u32, col: u32) {
+    let close = if end == ']' { "]" } else { ")" }
+    while true {
+        skip(mut r, src)
+        let c = peek(r, src)
+        if c == end {
+            r.at += 1
+            // A list has no place for comments of its own, so they go to what follows it.
+            return
+        }
+        if c == 0 && r.at >= src.len() || c == '}' || c == ':' {
+            mistake_at(mut r, line, col, "this list never ends", "Add the `$close` that is missing.")
+            return
+        }
+        let node = value(mut r, src, depth + 1)
+        if r.lost { return }
+        hang(mut r.tree, list, node)
+        blanks(mut r, src)
+        let d = peek(r, src)
+        if d != ',' && d != end && d != '\n' && d != '/' {
+            mistake(mut r, "${shown(d)} cannot stand between two values of a list", "Put a comma between them.")
+            return
+        }
+    }
+}
+
+/// The entries of a record, up to the `}`.
+priv fn fields(mut r: Reader, src: [u8], record: u32, depth: u32, line: u32, col: u32) {
+    while true {
+        skip(mut r, src)
+        if peek(r, src) == '}' {
+            r.at += 1
+            return
+        }
+        if r.at >= src.len() {
+            mistake_at(mut r, line, col, "this `{` is never closed", "Add the `}` that is missing.")
+            return
+        }
+        let start = r.line
+        let start_col = column(r)
+        let word = word_ahead(r, src)
+        if word.is_empty() {
+            mistake(mut r, "${shown(peek(r, src))} cannot start a key", "Write `key: value`.")
+            return
+        }
+        let probe = r.at + word.len()
+        while probe < src.len() && src[probe] == ' ' { probe += 1 }
+        if probe >= src.len() || src[probe] != ':' {
+            mistake_at(mut r, start, start_col, "`$word` has no value", "Write `$word: value`.")
+            return
+        }
+        statement(mut r, src, record, depth)
+        if r.lost { return }
+    }
+}
+
+priv fn number(mut r: Reader, src: [u8]) -> u32 {
+    let line = r.line
+    let col = column(r)
+    let from = r.at
+    let end = from
+    while end < src.len() {
+        let c = src[end]
+        if is_digit(c) || c == '.' || c == '_' || c == '-' || c == '+' || is_letter(c) { end += 1 } else { break }
+    }
+    let said = std.text.from_utf8_lossy(src[from..end]).replace("_", "")
+    let text = if said.starts_with("+") { said[1..].clone() } else { said }
+    let digits = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(is_digit(c) || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { digits = false }
+    }
+    let read = if digits && !text.is_empty() { std.num.parse_f64(if text.starts_with(".") { "0$text" } else { text }) ?? std.f64.NAN } else { std.f64.NAN }
+    if !read.is_finite() {
+        mistake(mut r, "`$said` is not a number", "Write digits, as in `12`, `-0.5` or `1e6`.")
+        return 0
+    }
+    r.at = end
+    // A whole number above 2^53 loses digits as an `f64`, so its text is kept.
+    let long = text.len() > 15 && !text.contains(".") && !text.contains("e") && !text.contains("E")
+    let name = if long { text_id(mut r.tree, text) } else { 0 }
+    new_node(mut r.tree, Node { kind: .Number, number: read, name, line, column: col })
+}
+
+/// Text in double quotes, with `\"`, `\\`, `\n` and `\t`.
+priv fn quoted(mut r: Reader, src: [u8]) -> str {
+    let line = r.line
+    let col = column(r)
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    while true {
+        let c = peek(r, src)
+        if r.at >= src.len() || c == '\n' {
+            mistake_at(mut r, line, col, "this text has no end", "Add the `\"` that is missing.")
+            return ""
+        }
+        r.at += 1
+        if c == '"' { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        let e = peek(r, src)
+        r.at += 1
+        if e == 'n' { out.push_byte(10) }
+            else if e == 't' { out.push_byte(9) }
+            else if e == '"' || e == '\\' { out.push_byte(e) }
+            else {
+                mistake_at(mut r, line, col, "text has an escape that the format does not know", "The escapes are `\\n`, `\\t`, `\\\"` and `\\\\`. Write a path with `/`.")
+                return ""
+            }
+    }
+    std.text.from_utf8_lossy(out)
+}

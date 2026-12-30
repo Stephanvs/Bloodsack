@@ -1,0 +1,312 @@
+/// Loading a level into a world, and writing a world as a level.
+///
+/// ```blood
+/// fn start(mut cx: sack.Ctx) -> Rocks {
+///     let w = Rocks {}
+///     worlds.open(mut w, LEVEL)
+///     w
+/// }
+/// ```
+namespace worlds
+
+/// A level that fits the world `W`: every type, key, value and link in it was checked.
+priv struct Plan {
+    priv u: Unfolded
+    /// The number of each placement's entity type.
+    priv kinds: Vec<u64>
+}
+
+/// Reads `text` and loads it into the world: every placement becomes an entity with its components.
+///
+/// With a mistake in the text, nothing is loaded and `w.worlds.stage.problem` says what to change.
+/// `worlds.System_for_show_problem` puts that on the screen. Use `worlds.load` to handle it in code.
+pub fn open<W: Levels + sack.World>(mut w: W, text: str, file: str = "") {
+    let said = try {
+        load(mut w, parse(text, file)?)?
+        ""
+    } catch { e => e.text() }
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.problem = said
+    Levels.swap_part(mut w, mut part)
+}
+
+/// What is wrong with `text` as a level of the world `W`, or an empty text. A test of a game's level is one line:
+///
+/// `assert worlds.report<Rocks>(LEVEL) == ""`
+pub fn report<W: Levels + sack.World>(text: str, file: str = "") -> str {
+    try {
+        check<W>(parse(text, file)?)?
+        ""
+    } catch { e => e.text() }
+}
+
+/// Compares a level with the types of the world `W`, without loading it.
+pub fn check<W: Levels + sack.World>(level: Level) fails { Bad } { let _ = plan<W>(level)? }
+
+/// Loads a level into the world. It is checked first, so a level with a mistake changes nothing. The
+/// entities are there at once, and `w.worlds.find("gate")` gives them by name.
+///
+/// Two levels can be loaded into one world. A name that both have means the entity of the later one.
+pub fn load<W: Levels + sack.World>(mut w: W, level: Level) fails { Bad } {
+    let ready = plan<W>(level)?
+    let p = commit(mut w, ready.u, ready.kinds, true)
+    settle(mut w, level.name, ready.u.items, p.ids)
+}
+
+priv fn narrow(far: (f64, f64, f64)) -> math.Vec3 { math.Vec3.new(far.0.to_f32(), far.1.to_f32(), far.2.to_f32()) }
+
+/// Sets the walk to one placement.
+priv fn aim(mut p: Pass, x: Item) {
+    p.frames.clear()
+    p.path.clear()
+    p.fields.clear()
+    p.frames.push(Frame { node: x.body, strict: true })
+    p.line = x.line
+    p.column = x.column
+    p.place = if x.placed || x.scaled { .Some(x.world) } else { .None }
+    p.scaled = x.scaled
+    p.drift = narrow(x.far)
+    p.scope = x.scope.clone()
+}
+
+priv fn plan<W: Levels + sack.World>(level: Level) -> Plan fails { Bad } {
+    let u = unfold(level)
+    let names = Levels.kinds<W>(.None)
+    let list = split_list(names)
+    let number: Map<str, u64> = Map.new()
+    for i in 0..list.len() { number.insert(list[i].clone(), i) }
+    for name in list {
+        if u.prefabs.lookup(name) is .Some(node) { complain(mut u, node, "the prefab `$name` has the name of an entity type", "Give it another name.") }
+    }
+    let kinds: Vec<u64> = Vec.with_capacity(u.items.len())
+    let p = new_pass(.Read)
+    std.mem.swap(mut p.tree, mut u.tree)
+    std.mem.swap(mut p.names, mut u.names)
+    std.mem.swap(mut p.problems, mut u.problems)
+    p.dims = u.dims
+    let trial: W = Levels.blank<W>(.None)
+    let nobody = nobody()
+    for x in u.items {
+        if p.problems.len() >= MOST_PROBLEMS { break }
+        aim(mut p, x)
+        if number.lookup(x.kind) is .Some(k) {
+            kinds.push(k)
+            Levels.place(mut trial, k, nobody, mut p)
+        } else {
+            let all = list.clone()
+            for name in u.prefabs.keys_view() { all.push(name.clone()) }
+            p.kind = x.kind.clone()
+            wrong(mut p, 0, "there is no entity type or prefab named `${x.kind}`", suggest(x.kind, std.text.join(all, ","), "types"))
+        }
+    }
+    for block in u.settings { settings(mut trial, mut p, block) }
+    std.mem.swap(mut p.tree, mut u.tree)
+    std.mem.swap(mut p.names, mut u.names)
+    if !p.problems.is_empty() { fail bad_of(level.file, level.source, move p.problems) }
+    Plan { u: move u, kinds: move kinds }
+}
+
+/// Walks over the settings of one block.
+priv fn settings<W: Levels>(mut w: W, mut p: Pass, block: u32) {
+    let at = node_at(p.tree, block).first
+    while at != 0 {
+        let n = node_at(p.tree, at)
+        let key = key_of(p.tree, at).to_owned()
+        p.frames.clear()
+        p.path.clear()
+        p.kind = "settings"
+        p.line = n.line
+        p.column = n.column
+        p.frames.push(Frame { node: block, strict: false })
+        if is_statement(n.kind) {
+            wrong(mut p, at, "`settings` holds values, and `$key` is a placement", "Move it out of the block.")
+        } else if n.key != 0 && !Levels.setting(mut w, key, mut p) {
+            wrong(mut p, at, "the world has no resource `$key`", suggest(key, Levels.setting_names<W>(.None), "settings"))
+        }
+        at = n.next
+    }
+}
+
+/// Makes the entities of a checked level. Without `far`, a place far out counts from its anchor. The walk it returns has the id of each.
+priv fn commit<W: Levels + sack.World>(mut w: W, u: Unfolded, kinds: Vec<u64>, far: bool) -> Pass {
+    let p = new_pass(.Read)
+    p.tree = u.tree.clone()
+    p.names = u.names.clone()
+    p.dims = u.dims
+    p.commit = true
+    for _ in 0..u.items.len() { p.ids.push(.Some(Levels.spawn(mut w))) }
+    for i in 0..u.items.len() {
+        aim(mut p, u.items[i])
+        if !far { p.drift = math.Vec3.ZERO }
+        let e = p.ids[i] ?? nobody()
+        Levels.place(mut w, kinds[i], e, mut p)
+    }
+    for block in u.settings { settings(mut w, mut p, block) }
+    p
+}
+
+/// Gives every entity its name, its tags and its parent.
+priv fn settle<W: Levels>(mut w: W, name: str, items: Vec<Item>, ids: Vec<Option<sack.Id>>) {
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.level = name.clone()
+    for i in 0..items.len() {
+        let x = items[i]
+        let .Some(e) = ids[i] else { continue }
+        part.placed.add(e, Placed { name: x.name.clone(), tags: x.tags.clone(), spot: i.to_u32() })
+        if !x.name.is_empty() { part.stage.names.insert(x.name.clone(), e) }
+        if x.parent > 0 && ids[x.parent.to_u64() - 1] is .Some(parent) {
+            part.child_of.add(e, ChildOf { parent, at: x.local.at, turn: x.local.turn, scale: x.local.scale })
+        }
+    }
+    Levels.swap_part(mut w, mut part)
+}
+
+/// The world as a level: every entity that has the components of an entity type becomes a placement, with
+/// what differs from the type's defaults. So a level can start as code that spawns, and go on as text:
+///
+/// `let text = worlds.capture(mut w, "cave").text()`
+///
+/// An entity that fits no type of the world is left out. A child is written where it stands, without its
+/// parent. A component that was added while the game ran is not written, because no entity type has it.
+/// The world stays as it is.
+pub fn capture<W: Levels + sack.World>(mut w: W, name: str) -> Level {
+    let list = split_list(Levels.kinds<W>(.None))
+    let all = sack.World.live(w)
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    let p = new_pass(.Write)
+    let kinds: Vec<u64> = []
+    let named: Vec<bool> = []
+    let used: Map<str, u64> = Map.new()
+    let who: Vec<sack.Id> = []
+    for e in all {
+        let k = Levels.kind_of(w, e)
+        if k >= list.len() { continue }
+        let given = if part.placed.get(e) is .Some(x) { x.name.replace(".", "_").replace("#", "_") } else { "" }
+        let label = if given.is_empty() || used.contains(given) { "${lower(list[k])}_${who.len() + 1}" } else { given.clone() }
+        used.insert(label.clone(), 0)
+        p.spot_of.insert(e.index(), who.len().to_u32())
+        named.push(label == given)
+        p.labels.push(label)
+        kinds.push(k)
+        who.push(e)
+    }
+    let plain_kinds = defaults<W>(false)
+    Levels.swap_part(mut w, mut part)
+    let places: Vec<u32> = []
+    for i in 0..who.len() {
+        let key = text_id(mut p.tree, list[kinds[i]])
+        let node = new_node(mut p.tree, Node { kind: .Place, key })
+        hang(mut p.tree, 0, node)
+        places.push(node)
+        p.frames.clear()
+        p.path.clear()
+        p.frames.push(Frame { node, strict: true })
+        p.from_world = true
+        Levels.place(mut w, kinds[i], who[i], mut p)
+    }
+    let linked: Map<str, u64> = Map.new()
+    for n in p.tree.nodes { if n.kind == Kind.Link { linked.insert(p.tree.names[n.name.to_u64()].clone(), 0) } }
+    for i in 0..places.len() {
+        prune(mut p.tree, places[i], plain_kinds.tree, plain_kinds.roots[kinds[i]])
+        place_first(mut p.tree, places[i])
+        if named[i] || linked.contains(p.labels[i]) { p.tree.nodes[places[i].to_u64()].name = text_id(mut p.tree, p.labels[i].clone()) }
+    }
+    Level { name: name.clone(), tree: move p.tree }
+}
+
+/// Puts `at` and `turn` before the other values.
+priv fn place_first(mut t: Tree, record: u32) {
+    let first: Vec<u32> = []
+    let rest: Vec<u32> = []
+    let at = node_at(t, record).first
+    while at != 0 {
+        let key = key_of(t, at)
+        if key == "at" || key == "turn" { first.push(at) } else { rest.push(at) }
+        at = node_at(t, at).next
+    }
+    first.append_copy(rest)
+    rehang(mut t, record, first)
+}
+
+priv fn rehang(mut t: Tree, record: u32, children: Vec<u32>) {
+    t.nodes[record.to_u64()].first = 0
+    t.nodes[record.to_u64()].last = 0
+    for c in children {
+        t.nodes[c.to_u64()].next = 0
+        hang(mut t, record, c)
+    }
+}
+
+/// Every entity type with its default values, as placements of one tree.
+priv struct Defaults {
+    priv tree: Tree
+    priv roots: Vec<u32> = []
+}
+
+priv fn defaults<W: Levels>(guide: bool) -> Defaults {
+    let p = new_pass(.Write)
+    p.guide = guide
+    let trial: W = Levels.blank<W>(.None)
+    let roots: Vec<u32> = []
+    let list = split_list(Levels.kinds<W>(.None))
+    let nobody = nobody()
+    for i in 0..list.len() {
+        let key = text_id(mut p.tree, list[i])
+        let node = new_node(mut p.tree, Node { kind: .Place, key })
+        hang(mut p.tree, 0, node)
+        roots.push(node)
+        p.frames.clear()
+        p.path.clear()
+        p.frames.push(Frame { node, strict: true })
+        Levels.place(mut trial, i, nobody, mut p)
+        if guide { place_first(mut p.tree, node) }
+    }
+    Defaults { tree: move p.tree, roots }
+}
+
+priv fn same_value(t: Tree, a: u32, other: Tree, b: u32) -> bool {
+    let x = node_at(t, a)
+    let y = node_at(other, b)
+    if x.kind != y.kind || x.number != y.number || name_of(t, a) != name_of(other, b) { return false }
+    let i = x.first
+    let j = y.first
+    while i != 0 && j != 0 {
+        if key_of(t, i) != key_of(other, j) || !same_value(t, i, other, j) { return false }
+        i = node_at(t, i).next
+        j = node_at(other, j).next
+    }
+    i == 0 && j == 0
+}
+
+/// Takes every value out of `record` that the defaults have too.
+priv fn prune(mut t: Tree, record: u32, other: Tree, plain: u32) {
+    let keep: Vec<u32> = []
+    let at = node_at(t, record).first
+    while at != 0 {
+        let next = node_at(t, at).next
+        let key = key_of(t, at).to_owned()
+        let default = entry(other, plain, key)
+        let needed = default != 0 && node_at(other, default).gap
+        t.nodes[at.to_u64()].gap = false
+        if key == "at" || default == 0 { keep.push(at) } else if node_at(t, at).kind == Kind.Record && node_at(other, default).kind == Kind.Record {
+            prune(mut t, at, other, default)
+            if needed || node_at(t, at).first != 0 { keep.push(at) }
+        } else if needed || !same_value(t, at, other, default) { keep.push(at) }
+        at = next
+    }
+    rehang(mut t, record, keep)
+}
+
+/// The entity types a level of the world `W` can place, with every key and its default value, in the format
+/// of a level. Give it to whoever writes the level, a person or an agent.
+pub fn guide<W: Levels>() -> str {
+    let d = defaults<W>(true)
+    let out = "// The entity types of this game, with every key and its default. A placement needs a key that is marked\n// as needed, and names only what differs. Every placement can have `at`, `turn`, `scale` and `tags`.\n\n"
+    out.push(Level { tree: d.tree.clone() }.text())
+    let settings = Levels.setting_names<W>(.None)
+    if !settings.is_empty() { out.push("\n// `settings { ... }` can hold ${std.text.join(split_list(settings), ", ")}.\n") }
+    out
+}

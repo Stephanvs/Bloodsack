@@ -1,0 +1,408 @@
+/// Streaming: only the part of a level near the viewers is awake, so a world can be larger than a frame allows.
+///
+/// ```blood
+/// fn start(mut cx: sack.Ctx) -> Harbour {
+///     let w = Harbour {}
+///     worlds.open_stream(mut w, LEVEL, worlds.StreamPlan { cell: 64.0, load: 160.0, unload: 200.0 })
+///     w
+/// }
+/// fn fixed_update(mut w: Harbour, mut cx: sack.Ctx) {
+///     worlds.stream(mut w, [place_of_the_player])
+/// }
+/// ```
+///
+/// The level is cut into square cells. A cell wakes when a viewer comes within `load`, and sleeps when all
+/// viewers are farther than `unload`. When a cell sleeps, its entities keep their ids and every component moves
+/// to the `worlds.Attic` of the world. When it wakes, they move back. So a crate that was pushed is where it was
+/// left, an entity that was killed stays dead, and a link to a sleeping entity stays right:
+/// `Store.get` finds nothing until it wakes. A sleeping entity stands still, because no system sees it.
+namespace worlds
+
+/// Typed storage for the entities that sleep: a second world of the same type.
+pub struct Attic<W> { priv shelf: Vec<W> }
+
+/// An empty attic, for the field of a world: `pub asleep: worlds.Attic<Harbour> = worlds.Attic.new()`.
+pub fn Attic.new<W>() -> Attic<W> { Attic { shelf: [] } }
+
+impl<W> sack.Dump for Attic<W> {
+    fn dump(x: Attic<W>, mut out: str) { out.push(if x.shelf.is_empty() { "false" } else { "true" }) }
+    fn about(probe: Option<Attic<W>>) -> str { "The components of entities that sleep, because no viewer is near." }
+}
+
+/// How a level is streamed.
+@derive(Copy, Eq)
+pub struct StreamPlan {
+    /// The width of a cell.
+    pub cell: f32 = 64.0
+    /// A cell wakes when a viewer is this near to it.
+    pub load: f32 = 160.0
+    /// A cell sleeps when every viewer is farther than this. It is above `load`, so a viewer who walks to and fro
+    /// at a border does not wake it again and again.
+    pub unload: f32 = 200.0
+    /// How many entities wake in one step, about, and how many may fall asleep in it. A family of a parent and its
+    /// children is never cut. The two are counted apart, so a fast viewer cannot keep the way behind it awake.
+    pub budget: u32 = 64
+    /// The origin moves to the first viewer when it is farther away than this, which keeps 32-bit places exact in
+    /// a large world. 0 never moves it.
+    pub shift: f32 = 0.0
+}
+
+/// What a cell of the world is doing.
+@derive(Copy, Eq, Show)
+pub enum CellState { Asleep, Waking, Awake }
+
+/// One square of the level.
+priv struct StreamCell {
+    priv x: i32
+    priv z: i32
+    priv state: CellState = CellState.Asleep
+    /// The families that belong here, by their first placement. The first `awake` of them are awake.
+    priv families: Vec<u32> = []
+    priv awake: u32 = 0
+}
+
+/// A streamed level, and what of it is awake.
+pub struct Stream {
+    priv on: bool = false
+    /// At least one step was made.
+    priv ran: bool = false
+    priv plan: StreamPlan = StreamPlan {}
+    priv level: Baked = Baked {}
+    priv cells: Vec<StreamCell> = []
+    priv index: Map<(i32, i32), u32> = Map.new()
+    /// The entity of each placement. All have their ids from the start, so a link can name one that never woke.
+    priv ids: Vec<Option<sack.Id>> = []
+    /// Placements that were awake before, so their components are in the attic and not in the level.
+    priv met: Vec<bool> = []
+    /// Each family, by its first placement: all its placements.
+    priv members: Map<u32, Vec<u32>> = Map.new()
+    /// The origin of the world, in units of the level.
+    priv origin: (f64, f64, f64) = NO_SHIFT
+    /// How far the origin moved in the last step.
+    priv moved: math.Vec3 = math.Vec3.ZERO
+    /// How many entities woke in the last step, and how many fell asleep.
+    priv woke: u32 = 0
+    priv slept: u32 = 0
+    /// How many entities near a viewer still wait for the budget.
+    priv behind: u32 = 0
+    priv flat: bool = true
+}
+
+priv const NO_SHIFT: (f64, f64, f64) = (0.0, 0.0, 0.0)
+
+impl sack.Dump for Stream {
+    fn dump(x: Stream, mut out: str) {
+        let awake: u64 = 0
+        for c in x.cells { if c.state != CellState.Asleep { awake += 1 } }
+        out.push("{\"cells\":${x.cells.len()},\"awake\":$awake}")
+    }
+}
+
+/// Every cell of a streamed level with its state, for a debug view: its place in cells, and what it does.
+pub fn Part.stream_cells(p: Part) -> Vec<(i32, i32, CellState)> { [ (c.x, c.z, c.state) for c in p.stage.stream.cells ] }
+
+/// How many entities woke in the last `worlds.stream`, and how many fell asleep.
+pub fn Part.stream_work(p: Part) -> (u32, u32) { (p.stage.stream.woke, p.stage.stream.slept) }
+
+/// How many entities within the load distance are not awake yet. When it stays above 0 while a viewer moves, the
+/// budget of the plan is too small for that speed, or the load distance is too short.
+pub fn Part.stream_behind(p: Part) -> u32 { p.stage.stream.behind }
+
+/// Whether all that should be awake is awake, so a loading screen can end. False before the first `worlds.stream`.
+pub fn Part.stream_ready(p: Part) -> bool { p.stage.stream.on && p.stage.stream.ran && p.stage.stream.behind == 0 }
+
+/// How far the origin moved in the last `worlds.stream`. Transforms have moved already. Add it to whatever
+/// else holds places, such as a camera or the bodies of a physics engine.
+pub fn Part.origin_moved(p: Part) -> math.Vec3 { p.stage.stream.moved }
+
+/// The place in the level, in 64 bits, of a place in the world. They differ after the origin moved.
+pub fn Part.level_place(p: Part, at: math.Vec3) -> (f64, f64, f64) {
+    let o = p.stage.stream.origin
+    (o.0 + at.x.to_f64(), o.1 + at.y.to_f64(), o.2 + at.z.to_f64())
+}
+
+/// Reads `text` and streams it. With a mistake in the text, nothing happens and `w.worlds.stage.problem` says
+/// what to change.
+pub fn open_stream<W: Levels + sack.World>(mut w: W, text: str, plan: StreamPlan = StreamPlan {}) {
+    let said = try {
+        load_stream(mut w, parse(text)?, plan)?
+        ""
+    } catch { e => e.text() }
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.problem = said
+    Levels.swap_part(mut w, mut part)
+}
+
+/// Starts to stream a level. Nothing wakes before the first `worlds.stream`. A level that was streamed before is
+/// dropped, with its entities.
+pub fn load_stream<W: Levels + sack.World>(mut w: W, level: Level, plan: StreamPlan = StreamPlan {}) fails { Bad } {
+    let b = unbake<W>(bake<W>(level)?)?
+    stream_baked(mut w, move b, plan)?
+}
+
+/// `load_stream`, for a level from `worlds.unbake`.
+pub fn stream_baked<W: Levels + sack.World>(mut w: W, move level: Baked, plan: StreamPlan = StreamPlan {}) fails { Bad } {
+    if !(plan.cell > 0.0) || !(plan.load >= 0.0) || plan.unload < plan.load || plan.budget == 0 {
+        fail damaged("the stream plan does not work: cell ${plan.cell}, load ${plan.load}, unload ${plan.unload}, budget ${plan.budget}", "Use a cell above 0, an unload distance that is not below the load distance, and a budget above 0.")
+    }
+    let attic: Attic<W> = Attic.new()
+    if !Levels.swap_attic(mut w, mut attic) {
+        fail damaged("this world cannot stream, because it has no place for entities that sleep", "Add the field `pub asleep: worlds.Attic<MyWorld> = worlds.Attic.new()`, with the world's own type.")
+    }
+    attic.shelf = [Levels.blank<W>(.None)]
+    let _ = Levels.swap_attic(mut w, mut attic)
+    let old = take_stream(mut w)
+    for i in old.ids { if i is .Some(e) { sack.World.kill(mut w, e) } }
+    let n = level.cells.len()
+    let s = Stream { on: true, plan, flat: level.dims != 3, met: Vec.filled(n, false) }
+    for _ in 0..n { s.ids.push(.Some(Levels.spawn(mut w))) }
+    // A family lives in the cell of its first placement, so a parent and its children wake together.
+    let root: Vec<u32> = []
+    for i in 0..n {
+        let c = level.cells[i]
+        if c.parent == 0 {
+            root.push(i.to_u32())
+            s.members.insert(i.to_u32(), [i.to_u32()])
+            let key = cell_key(s, (c.far.0 + c.world.at.x.to_f64(), c.far.1 + c.world.at.y.to_f64(), c.far.2 + c.world.at.z.to_f64()))
+            join_cell(mut s, key, i.to_u32(), false)
+        } else {
+            let r = root[c.parent.to_u64() - 1]
+            root.push(r)
+            let list = s.members.remove(r) ?? []
+            list.push(i.to_u32())
+            s.members.insert(r, move list)
+        }
+    }
+    // Settings hold everywhere, so they are set at once. Names too, so `find` knows who sleeps.
+    let p = new_pass(.Restore)
+    std.mem.swap(mut p.bytes, mut level.bytes)
+    p.commit = true
+    p.ids = s.ids.clone()
+    for x in level.settings {
+        p.at = x.1
+        let _ = Levels.setting(mut w, x.0, mut p)
+    }
+    std.mem.swap(mut p.bytes, mut level.bytes)
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.level = level.name.clone()
+    for i in 0..n { if !level.cells[i].name.is_empty() && s.ids[i] is .Some(e) { part.stage.names.insert(level.cells[i].name.clone(), e) } }
+    s.level = move level
+    part.stage.stream = move s
+    Levels.swap_part(mut w, mut part)
+}
+
+/// Takes the stream out of the world, and leaves an empty one.
+priv fn take_stream<W: Levels>(mut w: W) -> Stream {
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    let s = std.mem.replace(mut part.stage.stream, Stream {})
+    Levels.swap_part(mut w, mut part)
+    s
+}
+
+priv fn give_back<W: Levels>(mut w: W, move s: Stream) {
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    part.stage.stream = move s
+    Levels.swap_part(mut w, mut part)
+}
+
+/// The cell of a place in the level.
+priv fn cell_key(s: Stream, at: (f64, f64, f64)) -> (i32, i32) {
+    let wide = s.plan.cell.to_f64()
+    (std.f64.floor(at.0 / wide).to_i32(), std.f64.floor((if s.flat { at.1 } else { at.2 }) / wide).to_i32())
+}
+
+/// Puts a family into a cell, which is made when it is not there.
+priv fn join_cell(mut s: Stream, key: (i32, i32), family: u32, awake: bool) {
+    let i = (s.index.lookup(key) ?? std.u32.MAX).to_u64()
+    if i == std.u32.MAX.to_u64() {
+        i = s.cells.len()
+        s.cells.push(StreamCell { x: key.0, z: key.1 })
+        s.index.insert(key, i.to_u32())
+    }
+    s.cells[i].families.push(family)
+    if awake {
+        // Those that are awake stand first.
+        let last = s.cells[i].families.len() - 1
+        let at = s.cells[i].awake.to_u64()
+        s.cells[i].families[last] = s.cells[i].families[at]
+        s.cells[i].families[at] = family
+        s.cells[i].awake += 1
+    }
+    fix_state(mut s, i)
+}
+
+priv fn fix_state(mut s: Stream, i: u64) {
+    let awake = s.cells[i].awake.to_u64()
+    s.cells[i].state = if awake == s.cells[i].families.len() && awake > 0 { CellState.Awake } else if awake == 0 { CellState.Asleep } else { CellState.Waking }
+}
+
+/// How far a cell is from a viewer, both in units of the level.
+priv fn cell_far(plan: StreamPlan, c: StreamCell, v: (f64, f64)) -> f32 {
+    let wide = plan.cell.to_f64()
+    let x0 = c.x.to_f64() * wide
+    let z0 = c.z.to_f64() * wide
+    let dx = std.num.max(std.num.max(x0 - v.0, v.0 - x0 - wide), 0.0)
+    let dz = std.num.max(std.num.max(z0 - v.1, v.1 - z0 - wide), 0.0)
+    std.f64.sqrt(dx * dx + dz * dz).to_f32()
+}
+
+/// Wakes what is near the viewers and lets the rest sleep, up to the budget. Call it once in `fixed_update`,
+/// with the place of each viewer in the world: `worlds.stream(mut w, [at.extend(0.0)])` in 2D.
+pub fn stream<W: Levels + sack.World>(mut w: W, viewers: [math.Vec3]) {
+    let s = take_stream(mut w)
+    s.woke = 0
+    s.slept = 0
+    s.behind = 0
+    s.ran = true
+    s.moved = math.Vec3.ZERO
+    if s.on {
+        let plan = s.plan
+        run_stream(mut w, mut s, viewers, plan)
+    }
+    give_back(mut w, move s)
+}
+
+/// Wakes the whole level at once, for a save game or for comparing two worlds.
+pub fn wake_all<W: Levels + sack.World>(mut w: W) {
+    let s = take_stream(mut w)
+    if s.on {
+        let plan = StreamPlan { load: std.f32.MAX, unload: std.f32.MAX, budget: std.u32.MAX, shift: 0.0, ..s.plan }
+        run_stream(mut w, mut s, [math.Vec3.ZERO], plan)
+    }
+    give_back(mut w, move s)
+}
+
+/// Gives an entity that the game spawned to the stream, so it sleeps and wakes like one of the level. Without
+/// this it stays awake everywhere.
+pub fn adopt<W: Levels + sack.World>(mut w: W, e: sack.Id) {
+    let s = take_stream(mut w)
+    if s.on && Levels.where_is(w, e) is .Some(at) && !s.ids.contains(Option.Some(e)) {
+        let i = s.ids.len().to_u32()
+        s.ids.push(.Some(e))
+        s.met.push(true)
+        s.members.insert(i, [i])
+        let key = cell_key(s, from_world(s, at))
+        join_cell(mut s, key, i, true)
+    }
+    give_back(mut w, move s)
+}
+
+priv fn from_world(s: Stream, at: math.Vec3) -> (f64, f64, f64) { (s.origin.0 + at.x.to_f64(), s.origin.1 + at.y.to_f64(), s.origin.2 + at.z.to_f64()) }
+
+priv fn run_stream<W: Levels + sack.World>(mut w: W, mut s: Stream, viewers: [math.Vec3], plan: StreamPlan) {
+    let seen: Vec<(f64, f64)> = []
+    for v in viewers {
+        let at = from_world(s, v)
+        seen.push((at.0, if s.flat { at.1 } else { at.2 }))
+    }
+    // The nearest cells wake first, so a budget that is too small still shows what is close. The farthest ones
+    // sleep first.
+    let order: Vec<(f32, u32, bool)> = []
+    for i in 0..s.cells.len() {
+        let far = std.f32.MAX
+        for v in seen { far = std.num.min(far, cell_far(plan, s.cells[i], v)) }
+        if far <= plan.load && s.cells[i].awake.to_u64() < s.cells[i].families.len() { order.push((far, i.to_u32(), true)) }
+        if far > plan.unload && s.cells[i].awake > 0 { order.push((-far, i.to_u32(), false)) }
+    }
+    order.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    let attic: Attic<W> = Attic.new()
+    let _ = Levels.swap_attic(mut w, mut attic)
+    let p = new_pass(.Restore)
+    p.commit = true
+    std.mem.swap(mut p.bytes, mut s.level.bytes)
+    std.mem.swap(mut p.ids, mut s.ids)
+    let fresh: Vec<u32> = []
+    for o in order {
+        let i = o.1.to_u64()
+        if o.2 {
+            while s.woke < plan.budget && s.cells[i].awake.to_u64() < s.cells[i].families.len() {
+                let family = s.cells[i].families[s.cells[i].awake.to_u64()]
+                wake_family(mut w, mut attic.shelf[0], mut s, mut p, family, mut fresh)
+                s.cells[i].awake += 1
+            }
+            for k in s.cells[i].awake.to_u64()..s.cells[i].families.len() {
+                if s.members.get_view(s.cells[i].families[k]) is .Some(list) { s.behind += list.len().to_u32() }
+            }
+        } else {
+            while s.slept < plan.budget && s.cells[i].awake > 0 {
+                let at = s.cells[i].awake.to_u64() - 1
+                let family = s.cells[i].families[at]
+                s.cells[i].awake -= 1
+                sleep_family(mut w, mut attic.shelf[0], mut s, p.ids, plan, seen, i, at, family)
+            }
+        }
+        fix_state(mut s, i)
+    }
+    std.mem.swap(mut p.bytes, mut s.level.bytes)
+    std.mem.swap(mut p.ids, mut s.ids)
+    if plan.shift > 0.0 && viewers.len() > 0 { move_origin(mut w, mut attic.shelf[0], mut s, viewers[0], plan) }
+    let _ = Levels.swap_attic(mut w, mut attic)
+    if fresh.is_empty() { return }
+    let part = Part {}
+    Levels.swap_part(mut w, mut part)
+    for i in fresh { settle_cell(mut part, s.level.cells[i.to_u64()], i.to_u64(), s.ids) }
+    Levels.swap_part(mut w, mut part)
+}
+
+/// Brings back every entity of a family, from the attic or, the first time, from the level.
+priv fn wake_family<W: Levels + sack.World>(mut w: W, mut shelf: W, mut s: Stream, mut p: Pass, family: u32, mut fresh: Vec<u32>) {
+    for m in s.members.lookup(family) ?? [] {
+        let i = m.to_u64()
+        let .Some(e) = p.ids[i] else { continue }
+        s.woke += 1
+        if !Levels.alive(w, e) {
+            // It was killed, awake or asleep. What the attic has of it goes.
+            let bin: W = Levels.blank<W>(.None)
+            Levels.carry(mut shelf, mut bin, e)
+            p.ids[i] = .None
+            continue
+        }
+        if s.met[i] {
+            Levels.carry(mut shelf, mut w, e)
+            continue
+        }
+        s.met[i] = true
+        let c = s.level.cells[i]
+        p.at = c.from
+        p.drift = math.Vec3.new((c.far.0 - s.origin.0).to_f32(), (c.far.1 - s.origin.1).to_f32(), (c.far.2 - s.origin.2).to_f32())
+        Levels.place(mut w, c.kind, e, mut p)
+        fresh.push(m)
+    }
+}
+
+/// Takes every entity of a family out of the world. A family that walked away from its cell moves to the cell
+/// where it is, and stays awake when that one is near a viewer.
+priv fn sleep_family<W: Levels + sack.World>(mut w: W, mut shelf: W, mut s: Stream, ids: Vec<Option<sack.Id>>, plan: StreamPlan, seen: Vec<(f64, f64)>, cell: u64, at: u64, family: u32) {
+    let list = s.members.lookup(family) ?? []
+    let here = (s.cells[cell].x, s.cells[cell].z)
+    let now = here
+    if ids[family.to_u64()] is .Some(e) && Levels.where_is(w, e) is .Some(place) { now = cell_key(s, from_world(s, place)) }
+    if now != here {
+        let _ = s.cells[cell].families.swap_remove(at) ?? family
+        let there = StreamCell { x: now.0, z: now.1 }
+        let near = false
+        for v in seen { if cell_far(plan, there, v) <= plan.unload { near = true } }
+        join_cell(mut s, now, family, near)
+        if near { return }
+    }
+    for m in list {
+        s.slept += 1
+        if ids[m.to_u64()] is .Some(e) { Levels.carry(mut w, mut shelf, e) }
+    }
+}
+
+/// Moves the origin to the viewer when it is too far away, by whole cells.
+priv fn move_origin<W: Levels>(mut w: W, mut shelf: W, mut s: Stream, viewer: math.Vec3, plan: StreamPlan) {
+    let far = std.num.max(std.num.max(viewer.x.abs(), viewer.z.abs()), if s.flat { viewer.y.abs() } else { 0.0 })
+    if far <= plan.shift { return }
+    let wide = plan.cell
+    let by = math.Vec3.new(std.f32.floor(viewer.x / wide) * wide, if s.flat { std.f32.floor(viewer.y / wide) * wide } else { 0.0 }, if s.flat { 0.0 } else { std.f32.floor(viewer.z / wide) * wide })
+    s.origin = from_world(s, by)
+    s.moved = by.scale(-1.0)
+    Levels.shift_origin(mut w, s.moved)
+    Levels.shift_origin(mut shelf, s.moved)
+}

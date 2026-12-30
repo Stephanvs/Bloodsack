@@ -1,0 +1,473 @@
+/// Ground as a field of heights: changes while the game runs, holes, rays, normals and materials.
+///
+/// A terrain is a square of `size + 1` by `size + 1` heights, `spacing` apart. `+Y` is up, and height `(i, j)`
+/// stands at `x = i * spacing`, `z = j * spacing`. Each cell is two triangles that meet on the diagonal from
+/// `(i, j)` to `(i + 1, j + 1)`. Heights, rays, the finest mesh and the shape a physics engine gets are all
+/// those same triangles.
+///
+/// ```blood
+/// let t = worlds.Terrain.new(256, 2.0)
+/// t.shape(worlds.Hills { seed: 7, height: 60.0 })
+/// t.rain(worlds.Rain { drops: 60000 })
+/// let y = t.height(40.0, 12.5)
+/// ```
+namespace worlds
+
+/// Cells on each side of a tile of ground, the part that is drawn, streamed and rebuilt as one.
+pub const GROUND_TILE: u32 = 32
+
+/// Ground. The heights are private, so every change also keeps the bounds of the tiles right.
+pub struct Terrain {
+    priv size: u32
+    priv spacing: f32
+    priv heights: Vec<f32>
+    /// One bit of life for each cell: 1 where the ground is open, as for a cave mouth.
+    priv holes: Vec<u8>
+    /// Paint of the author on top of the rules: 0 for none, else a material plus one.
+    priv paint: Vec<u8>
+    /// The lowest and highest height of each tile, and how often it changed.
+    priv low: Vec<f32>
+    priv high: Vec<f32>
+    priv versions: Vec<u64>
+    /// Which materials the ground has, from its slope and height.
+    pub materials: Vec<Material> = []
+}
+
+/// A material and where the rules put it. The weight fades over the `soft` range beyond each limit.
+@derive(Eq)
+pub struct Material {
+    pub name: str
+    /// Heights where it lies.
+    pub from: f32 = -1000000.0
+    pub to: f32 = 1000000.0
+    /// The fade beyond `from` and `to`, in units of height.
+    pub soft: f32 = 4.0
+    /// Slopes where it lies, in degrees: 0 is flat and 90 is a wall.
+    pub flat: f32 = 0.0
+    pub steep: f32 = 90.0
+    /// The fade beyond `flat` and `steep`, in degrees.
+    pub soft_slope: f32 = 6.0
+    /// How strongly it holds against the others.
+    pub weight: f32 = 1.0
+}
+
+/// Flat ground at height 0. `size` is the number of cells on a side. It is raised to the next power of two
+/// from 32 to 8192, which the levels of detail need.
+pub fn Terrain.new(size: u32, spacing: f32) -> Terrain {
+    let n = GROUND_TILE
+    while n < size && n < 8192 { n = n * 2 }
+    let side = (n + 1).to_u64()
+    let tiles = (n / GROUND_TILE).to_u64()
+    Terrain {
+        size: n, spacing: if spacing > 0.0 { spacing } else { 1.0 }
+        heights: Vec.filled(side * side, 0.0), holes: Vec.filled(n.to_u64() * n.to_u64(), 0), paint: Vec.filled(n.to_u64() * n.to_u64(), 0)
+        low: Vec.filled(tiles * tiles, 0.0), high: Vec.filled(tiles * tiles, 0.0), versions: Vec.filled(tiles * tiles, 1)
+    }
+}
+
+/// Cells on a side.
+pub fn Terrain.size(t: Terrain) -> u32 { t.size }
+/// Units between two heights.
+pub fn Terrain.spacing(t: Terrain) -> f32 { t.spacing }
+/// Units on a side.
+pub fn Terrain.width(t: Terrain) -> f32 { t.size.to_f32() * t.spacing }
+
+/// All heights, row by row along `X`. A physics engine takes them as a height field, with `is_open` for holes.
+pub fn Terrain.heights(t: Terrain) -> [f32] { t.heights }
+
+/// Height `(i, j)`. Places outside of the ground have the height of its edge.
+pub fn Terrain.at(t: Terrain, i: i32, j: i32) -> f32 { t.heights[spot(t, i, j)] }
+
+priv fn spot(t: Terrain, i: i32, j: i32) -> u64 {
+    let n = t.size.to_i32()
+    std.num.clamp(j, 0, n).to_u64() * (n + 1).to_u64() + std.num.clamp(i, 0, n).to_u64()
+}
+
+/// Whether the ground is open in the cell `(i, j)`. Outside of the ground everything is open.
+pub fn Terrain.is_open(t: Terrain, i: i32, j: i32) -> bool {
+    let n = t.size.to_i32()
+    if i < 0 || j < 0 || i >= n || j >= n { return true }
+    t.holes[j.to_u64() * n.to_u64() + i.to_u64()] != 0
+}
+
+/// The height of the ground at a place, on its triangles. Outside, and in a hole, it is `.None`.
+pub fn Terrain.height(t: Terrain, x: f32, z: f32) -> Option<f32> {
+    let u = x / t.spacing
+    let v = z / t.spacing
+    let n = t.size.to_f32()
+    if !(u >= 0.0 && v >= 0.0 && u <= n && v <= n) { return .None }
+    let i = std.num.min(u.to_i32(), t.size.to_i32() - 1)
+    let j = std.num.min(v.to_i32(), t.size.to_i32() - 1)
+    if t.is_open(i, j) { return .None }
+    .Some(on_cell(t, i, j, u - i.to_f32(), v - j.to_f32()))
+}
+
+/// The height inside a cell, from 0 to 1 along each side.
+priv fn on_cell(t: Terrain, i: i32, j: i32, u: f32, v: f32) -> f32 {
+    let a = t.at(i, j)
+    let d = t.at(i + 1, j + 1)
+    if u >= v {
+        let b = t.at(i + 1, j)
+        a + (b - a) * u + (d - b) * v
+    } else {
+        let c = t.at(i, j + 1)
+        a + (c - a) * v + (d - c) * u
+    }
+}
+
+/// `height` without holes and edges, for drawing between two heights.
+priv fn smooth_height(t: Terrain, u: f32, v: f32) -> f32 {
+    let n = t.size.to_f32()
+    let x = std.num.clamp(u, 0.0, n)
+    let z = std.num.clamp(v, 0.0, n)
+    let i = std.num.min(x.to_i32(), t.size.to_i32() - 1)
+    let j = std.num.min(z.to_i32(), t.size.to_i32() - 1)
+    on_cell(t, i, j, x - i.to_f32(), z - j.to_f32())
+}
+
+/// The direction the ground faces at height `(i, j)`, from the heights around it.
+pub fn Terrain.normal_at(t: Terrain, i: i32, j: i32) -> math.Vec3 {
+    let n = t.size.to_i32()
+    let west = std.num.max(i - 1, 0)
+    let east = std.num.min(i + 1, n)
+    let north = std.num.max(j - 1, 0)
+    let south = std.num.min(j + 1, n)
+    let dx = (t.at(east, j) - t.at(west, j)) / ((east - west).to_f32() * t.spacing)
+    let dz = (t.at(i, south) - t.at(i, north)) / ((south - north).to_f32() * t.spacing)
+    math.Vec3.new(-dx, 1.0, -dz).normalize_or_zero()
+}
+
+/// The direction the ground faces at a place, blended between the four heights around it.
+pub fn Terrain.normal(t: Terrain, x: f32, z: f32) -> math.Vec3 {
+    let u = std.num.clamp(x / t.spacing, 0.0, t.size.to_f32())
+    let v = std.num.clamp(z / t.spacing, 0.0, t.size.to_f32())
+    let i = std.num.min(u.to_i32(), t.size.to_i32() - 1)
+    let j = std.num.min(v.to_i32(), t.size.to_i32() - 1)
+    let fu = u - i.to_f32()
+    let fv = v - j.to_f32()
+    let top = t.normal_at(i, j).scale(1.0 - fu).add(t.normal_at(i + 1, j).scale(fu))
+    let low = t.normal_at(i, j + 1).scale(1.0 - fu).add(t.normal_at(i + 1, j + 1).scale(fu))
+    top.scale(1.0 - fv).add(low.scale(fv)).normalize_or_zero()
+}
+
+/// The slope at a place in degrees: 0 is flat.
+pub fn Terrain.slope(t: Terrain, x: f32, z: f32) -> f32 { slope_of(t.normal(x, z)) }
+
+priv fn slope_of(n: math.Vec3) -> f32 { std.f32.acos(std.num.clamp(n.y, -1.0, 1.0)) * 57.29578 }
+
+/// How much of each material lies at a place. The weights add up to 1. With painted ground, the paint covers the
+/// rules. Without materials the list is empty.
+pub fn Terrain.weights(t: Terrain, x: f32, z: f32) -> Vec<f32> {
+    if t.materials.is_empty() { return [] }
+    let i = std.num.clamp((x / t.spacing).to_i32(), 0, t.size.to_i32() - 1)
+    let j = std.num.clamp((z / t.spacing).to_i32(), 0, t.size.to_i32() - 1)
+    let painted = t.paint[j.to_u64() * t.size.to_u64() + i.to_u64()].to_u64()
+    if painted > 0 && painted <= t.materials.len() { return [ if k + 1 == painted { 1.0 } else { 0.0 } for k in 0..t.materials.len() ] }
+    material_weights(t.materials, smooth_height(t, x / t.spacing, z / t.spacing), t.slope(x, z))
+}
+
+/// The weights of `materials` for ground at a height, with a slope in degrees.
+pub fn material_weights(materials: [Material], height: f32, slope: f32) -> Vec<f32> {
+    let sum = 0.0f32
+    let out: Vec<f32> = []
+    for m in materials {
+        let w = m.weight * inside(height, m.from, m.to, m.soft) * inside(slope, m.flat, m.steep, m.soft_slope)
+        out.push(w)
+        sum += w
+    }
+    if sum <= 0.0 {
+        // No rule covers this place, so the first material does.
+        for k in 0..out.len() { out[k] = if k == 0 { 1.0 } else { 0.0 } }
+        return out
+    }
+    for w in mut out { w = w / sum }
+    out
+}
+
+/// 1 between `lo` and `hi`, down to 0 over `soft` beyond them.
+priv fn inside(x: f32, lo: f32, hi: f32, soft: f32) -> f32 {
+    let out = std.num.max(lo - x, x - hi)
+    if out <= 0.0 { return 1.0 }
+    if soft <= 0.0 || out >= soft { return 0.0 }
+    let k = 1.0 - out / soft
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// Where a ray meets the ground.
+@derive(Copy)
+pub struct GroundHit {
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    /// Along the ray, in units.
+    pub distance: f32
+}
+
+/// The first place where a ray from above meets the ground, within `reach` units. It passes through holes.
+pub fn Terrain.ray(t: Terrain, from: math.Vec3, toward: math.Vec3, reach: f32) -> Option<GroundHit> {
+    let d = toward.normalize_or_zero()
+    if d == math.Vec3.ZERO || !(reach > 0.0) { return .None }
+    let w = t.width()
+    // The part of the ray above the square of ground.
+    let start = 0.0f32
+    let end = reach
+    for axis in [(from.x, d.x), (from.z, d.z)] {
+        if axis.1.abs() < 0.0000001 {
+            if axis.0 < 0.0 || axis.0 > w { return .None }
+            continue
+        }
+        let a = (0.0 - axis.0) / axis.1
+        let b = (w - axis.0) / axis.1
+        start = std.num.max(start, std.num.min(a, b))
+        end = std.num.min(end, std.num.max(a, b))
+    }
+    if start > end { return .None }
+    // Walk over the tiles, and over the cells of those that the ray can touch.
+    let tile = GROUND_TILE.to_f32() * t.spacing
+    walk_grid(from, d, start, end, tile, (t.size / GROUND_TILE).to_i32()) { ti, tj, a, b =>
+        let k = (tj * (t.size / GROUND_TILE).to_i32() + ti).to_u64()
+        let y0 = from.y + d.y * a
+        let y1 = from.y + d.y * b
+        if std.num.min(y0, y1) > t.high[k] + 0.001 || std.num.max(y0, y1) < t.low[k] - 0.001 { return .None }
+        walk_grid(from, d, a, b, t.spacing, t.size.to_i32()) { i, j, c, e =>
+            if t.is_open(i, j) { return .None }
+            ray_cell(t, from, d, i, j, c, e)
+        }
+    }
+}
+
+/// Goes through the squares under a ray in order, and stops at the first answer.
+priv fn walk_grid(from: math.Vec3, d: math.Vec3, start: f32, end: f32, size: f32, count: i32, visit: (i32, i32, f32, f32) -> Option<GroundHit>) -> Option<GroundHit> {
+    let i = std.num.clamp(floor_i32((from.x + d.x * start) / size), 0, count - 1)
+    let j = std.num.clamp(floor_i32((from.z + d.z * start) / size), 0, count - 1)
+    let at = start
+    for _ in 0..(count * 2 + 4).to_u64() {
+        let next_x = if d.x > 0.0 { ((i + 1).to_f32() * size - from.x) / d.x } else if d.x < 0.0 { (i.to_f32() * size - from.x) / d.x } else { std.f32.MAX }
+        let next_z = if d.z > 0.0 { ((j + 1).to_f32() * size - from.z) / d.z } else if d.z < 0.0 { (j.to_f32() * size - from.z) / d.z } else { std.f32.MAX }
+        let next = std.num.min(std.num.min(next_x, next_z), end)
+        if visit(i, j, at, std.num.max(next, at)) is .Some(hit) { return .Some(hit) }
+        if next >= end { return .None }
+        if next_x <= next_z { i += if d.x > 0.0 { 1 } else { -1 } } else { j += if d.z > 0.0 { 1 } else { -1 } }
+        if i < 0 || j < 0 || i >= count || j >= count { return .None }
+        at = std.num.max(next, at)
+    }
+    .None
+}
+
+/// Where the ray meets one of the two triangles of a cell, between the distances `a` and `b`.
+priv fn ray_cell(t: Terrain, from: math.Vec3, d: math.Vec3, i: i32, j: i32, a: f32, b: f32) -> Option<GroundHit> {
+    let slack = 0.0001 * t.spacing
+    let best: Option<GroundHit> = .None
+    let x0 = i.to_f32() * t.spacing
+    let z0 = j.to_f32() * t.spacing
+    let h00 = t.at(i, j)
+    let h10 = t.at(i + 1, j)
+    let h01 = t.at(i, j + 1)
+    let h11 = t.at(i + 1, j + 1)
+    for side in 0..2 {
+        // Each triangle is the plane y = h00 + gx * (x - x0) + gz * (z - z0) over its half of the cell.
+        let gx = (if side == 0 { h10 - h00 } else { h11 - h01 }) / t.spacing
+        let gz = (if side == 0 { h11 - h10 } else { h01 - h00 }) / t.spacing
+        let fall = d.y - gx * d.x - gz * d.z
+        if fall.abs() < 0.0000001 { continue }
+        let s = (h00 + gx * (from.x - x0) + gz * (from.z - z0) - from.y) / fall
+        if s < a - slack || s > b + slack || s < 0.0 { continue }
+        let at = from.add(d.scale(s))
+        let u = at.x - x0
+        let v = at.z - z0
+        if side == 0 && u < v - slack || side == 1 && u > v + slack { continue }
+        if best is .Some(hit) && hit.distance <= s { continue }
+        best = .Some(GroundHit { at, normal: math.Vec3.new(-gx, 1.0, -gz).normalize_or_zero(), distance: s })
+    }
+    best
+}
+
+/// How a brush changes the ground.
+@derive(Copy, Eq)
+pub enum Brush {
+    /// Adds this much height in the middle. Below 0 it digs.
+    Raise(f32)
+    /// Pulls the ground to this height.
+    Level(f32)
+    /// Takes out bumps.
+    Smooth
+}
+
+/// Changes the ground around a place, with a soft edge. `strength` from 0 to 1 is how far it goes at once.
+pub fn Terrain.edit(mut t: Terrain, x: f32, z: f32, radius: f32, brush: Brush, strength: f32 = 1.0) {
+    if !(radius > 0.0) { return }
+    let r = radius / t.spacing
+    let cu = x / t.spacing
+    let cv = z / t.spacing
+    let n = t.size.to_i32()
+    let i0 = std.num.clamp(floor_i32(cu - r), 0, n)
+    let i1 = std.num.clamp(floor_i32(cu + r) + 1, 0, n)
+    let j0 = std.num.clamp(floor_i32(cv - r), 0, n)
+    let j1 = std.num.clamp(floor_i32(cv + r) + 1, 0, n)
+    let changed: Vec<(u64, f32)> = []
+    for j in j0..j1 + 1 {
+        for i in i0..i1 + 1 {
+            let du = i.to_f32() - cu
+            let dv = j.to_f32() - cv
+            let far = std.f32.sqrt(du * du + dv * dv) / r
+            if far >= 1.0 { continue }
+            let k = (1.0 - far * far) * (1.0 - far * far) * std.num.clamp(strength, 0.0, 1.0)
+            let old = t.at(i, j)
+            let new = match brush {
+                .Raise(by) => old + by * k
+                .Level(to) => old + (to - old) * k
+                .Smooth => old + ((t.at(i - 1, j) + t.at(i + 1, j) + t.at(i, j - 1) + t.at(i, j + 1)) * 0.25 - old) * k
+            }
+            changed.push((spot(t, i, j), new))
+        }
+    }
+    for c in changed { if c.1.is_finite() { t.heights[c.0] = c.1 } }
+    touch(mut t, i0, j0, i1, j1)
+}
+
+/// Opens or closes the ground in every cell whose middle is within `radius` of a place.
+pub fn Terrain.dig_hole(mut t: Terrain, x: f32, z: f32, radius: f32, open: bool = true) {
+    let holes = std.mem.take(mut t.holes)
+    mark_cells(mut t, mut holes, x, z, radius, if open { 1 } else { 0 })
+    t.holes = move holes
+}
+
+/// Paints a material over the rules, by its place in `materials`. `.None` gives the ground back to the rules.
+pub fn Terrain.paint(mut t: Terrain, x: f32, z: f32, radius: f32, material: Option<u32>) {
+    let paint = std.mem.take(mut t.paint)
+    mark_cells(mut t, mut paint, x, z, radius, if material is .Some(m) { (std.num.min(m, 254) + 1).to_u8() } else { 0 })
+    t.paint = move paint
+}
+
+priv fn mark_cells(mut t: Terrain, mut marks: Vec<u8>, x: f32, z: f32, radius: f32, value: u8) {
+    let n = t.size.to_i32()
+    let i0 = std.num.clamp(floor_i32((x - radius) / t.spacing), 0, n - 1)
+    let i1 = std.num.clamp(floor_i32((x + radius) / t.spacing), 0, n - 1)
+    let j0 = std.num.clamp(floor_i32((z - radius) / t.spacing), 0, n - 1)
+    let j1 = std.num.clamp(floor_i32((z + radius) / t.spacing), 0, n - 1)
+    for j in j0..j1 + 1 {
+        for i in i0..i1 + 1 {
+            let dx = (i.to_f32() + 0.5) * t.spacing - x
+            let dz = (j.to_f32() + 0.5) * t.spacing - z
+            if dx * dx + dz * dz <= radius * radius { marks[j.to_u64() * n.to_u64() + i.to_u64()] = value }
+        }
+    }
+    touch(mut t, i0, j0, i1, j1)
+}
+
+/// Finds the bounds of every tile again that has one of these heights, and counts the change.
+priv fn touch(mut t: Terrain, i0: i32, j0: i32, i1: i32, j1: i32) {
+    let g = GROUND_TILE.to_i32()
+    let tiles = t.size.to_i32() / g
+    for b in std.num.max((j0 - 1) / g, 0)..std.num.min(j1 / g, tiles - 1) + 1 {
+        for a in std.num.max((i0 - 1) / g, 0)..std.num.min(i1 / g, tiles - 1) + 1 {
+            let lo = std.f32.MAX
+            let hi = -std.f32.MAX
+            for j in b * g..b * g + g + 1 {
+                let row = j.to_u64() * (t.size + 1).to_u64()
+                for i in a * g..a * g + g + 1 {
+                    let h = t.heights[row + i.to_u64()]
+                    if h < lo { lo = h }
+                    if h > hi { hi = h }
+                }
+            }
+            let k = (b * tiles + a).to_u64()
+            t.low[k] = lo
+            t.high[k] = hi
+            t.versions[k] += 1
+        }
+    }
+}
+
+/// Finds all bounds again, after a change to all heights.
+priv fn touch_all(mut t: Terrain) {
+    let n = t.size.to_i32()
+    touch(mut t, 0, 0, n, n)
+}
+
+/// How often a tile of ground changed, so whatever was built from it knows when to build again. A tile has
+/// `GROUND_TILE` cells on a side.
+pub fn Terrain.version(t: Terrain, tile_x: u32, tile_z: u32) -> u64 {
+    let tiles = t.size / GROUND_TILE
+    if tile_x >= tiles || tile_z >= tiles { return 0 }
+    t.versions[(tile_z * tiles + tile_x).to_u64()]
+}
+
+/// The lowest and the highest place of the ground.
+pub fn Terrain.range(t: Terrain) -> (f32, f32) {
+    let lo = std.f32.MAX
+    let hi = -std.f32.MAX
+    for k in 0..t.low.len() {
+        lo = std.num.min(lo, t.low[k])
+        hi = std.num.max(hi, t.high[k])
+    }
+    (lo, hi)
+}
+
+/// Sets every height from its place in the world. A height that is not a number becomes 0.
+pub fn Terrain.fill(mut t: Terrain, height: (f32, f32) -> f32) {
+    let side = (t.size + 1).to_u64()
+    for j in 0..side {
+        for i in 0..side {
+            let h = height(i.to_f32() * t.spacing, j.to_f32() * t.spacing)
+            t.heights[j * side + i] = if h.is_finite() { h } else { 0.0 }
+        }
+    }
+    touch_all(mut t)
+}
+
+/// Hills and mountains from noise.
+@derive(Copy)
+pub struct Hills {
+    pub seed: u32 = 1
+    /// The height of the highest place. The lowest is 0.
+    pub height: f32 = 60.0
+    /// The width of the largest hills.
+    pub wide: f32 = 260.0
+    /// How sharp the ridges are, from 0 for round hills to 1 for alps.
+    pub ridges: f32 = 0.6
+    /// How far noise bends the hills, so they do not look like noise.
+    pub bend: f32 = 0.5
+}
+
+/// Shapes the ground from noise.
+pub fn Terrain.shape(mut t: Terrain, h: Hills = Hills {}) {
+    let n = noise.Noise { seed: h.seed }
+    let wide = std.num.max(h.wide, 0.001)
+    let round = noise.Fractal { octaves: 7 }
+    let sharp = noise.Fractal { octaves: 7, kind: .Ridged }
+    t.fill { x, z =>
+        let u = x / wide
+        let v = z / wide
+        let du = n.fractal2(u * 0.7 + 31.7, v * 0.7 - 12.3, noise.Fractal { octaves: 3 }).value * h.bend
+        let dv = n.fractal2(u * 0.7 - 47.1, v * 0.7 + 8.9, noise.Fractal { octaves: 3 }).value * h.bend
+        let soft = n.fractal2(u + du, v + dv, round).value * 0.5 + 0.5
+        let ridge = n.fractal2(u + du + 91.0, v + dv - 17.0, sharp).value * 0.5 + 0.3
+        // Ridges stand on high ground only, so valleys stay soft.
+        let k = std.num.clamp(soft * 1.6 - 0.35, 0.0, 1.0) * h.ridges
+        soft * (1.0 - k) + ridge * k
+    }
+    let (lo, hi) = t.range()
+    let tall = std.num.max(hi - lo, 0.000001)
+    for y in mut t.heights { y = (y - lo) / tall * h.height }
+    touch_all(mut t)
+}
+
+/// The middle of the materials that suit hills of a height: sand, grass, rock and snow.
+pub fn plain_materials(height: f32) -> Vec<Material> {
+    [
+        Material { name: "sand", to: height * 0.16, soft: height * 0.05, steep: 24.0 }
+        Material { name: "grass", from: height * 0.16, to: height * 0.66, soft: height * 0.08, steep: 30.0 }
+        Material { name: "rock", flat: 34.0, soft_slope: 8.0, weight: 1.4 }
+        Material { name: "snow", from: height * 0.72, soft: height * 0.08, steep: 40.0 }
+    ]
+}
+
+impl sack.Dump for Terrain {
+    fn dump(t: Terrain, mut out: str) {
+        let sum: u64 = 0
+        for k in 0..t.heights.len() { sum = sum.wrapping_mul(1099511628211).wrapping_add(t.heights[k].to_bits().to_u64()) }
+        for k in 0..t.holes.len() { sum = sum.wrapping_mul(1099511628211).wrapping_add(t.holes[k].to_u64() * 256 + t.paint[k].to_u64()) }
+        out.push("{\"size\":${t.size},\"spacing\":${t.spacing},\"sum\":$sum}")
+    }
+    fn about(probe: Option<Terrain>) -> str { "Ground as a field of heights." }
+}
