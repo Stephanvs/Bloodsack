@@ -66,6 +66,8 @@ BREAKS = [
     ("an echo takes a time that its ring does not hold", "sound/reverb.blood", "d.faded == 0 && (silent || ring_holds(d.since, d.head, want))", "d.faded == 0", "effects"),
     ("a room takes a size that its lines do not hold", "sound/reverb.blood", "ring_holds(r.lines_since, r.head, line_len(LINES - 1, size) + 1)", "true", "effects"),
     ("an echo that is silent keeps its old time", "sound/reverb.blood", "let silent = d.loud <= d.since || d.head - d.loud >= want", "let silent = false", "effects"),
+    ("a file that took the place of another is not found", "files.blood", "    if at != last { f.places.insert(", "    if false { f.places.insert(", "files"),
+    ("a forgotten file leaves the others in the wrong places", "files.blood", "    if f.places.len() != f.slots.len() {\n", "    if f.places.is_empty() {\n", "files"),
     ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
     ("a grandchild is carried before its parent", "links.blood", "{ moved.push(l.order[i]) }", "{}", "links"),
     ("a field inside of a field takes its place", "snapshot.blood", "    if out.depth > 0 { return }\n", "", "garage"),
