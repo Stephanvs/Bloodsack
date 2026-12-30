@@ -68,7 +68,7 @@ priv fn consider_pair(mut s: Space, c: u32, o: u32) {
     let (a, b) = if c_first { (c, o) } else { (o, c) }
     s.pairs.push(Pair {
         a, b, body_a: if c_first { x.body } else { y.body }, body_b: if c_first { y.body } else { x.body }, first: 0, count: 0, touching: false
-        sensor: x.sensor || y.sensor, round: (if c_first { y.solid.radius } else { x.solid.radius }) > 0.0, room: 0.0
+        sensor: x.sensor || y.sensor, round: (if c_first { y.solid.radius } else { x.solid.radius }) > 0.0, stale: false, room: 0.0
     })
 }
 
@@ -92,6 +92,10 @@ priv struct Looked {
     priv room: f32
     /// True when the two are so close that a sleeping one wakes.
     priv wakes: bool
+    /// `Pair.stale` for the next step.
+    priv stale: bool
+    /// `closing_of`, when somebody in the space sleeps.
+    priv closing: Closing
 }
 
 /// How many pairs `find_contacts` looks over at a time.
@@ -111,6 +115,7 @@ priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
     w.manifolds.reserve(2 * s.work.job_room)
     w.spots.reserve(64)
     let keep = if s.last_dt > 0.0 { dt / s.last_dt } else { 0.0 }
+    let sleepers = s.groups.len() > s.free_groups.len()
     let rooms: [f32; 32] = [0.0; 32]
     let parted: [bool; 32] = [false; 32]
     let start = w.from
@@ -129,23 +134,60 @@ priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
         for k in 0..n {
             let p = s.pairs[start + k]
             let first = (w.shelf << SHELF_BITS) + w.manifolds.len().to_u32()
-            let none = Looked { gone: false, first, count: 0, inside: false, room: 0.0, wakes: false }
-            if rooms[k] > 0.0 {
-                // Hardly anything happened here. The old contacts are right, once they follow the bodies.
-                if p.count > 0 {
-                    let (a, b) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
-                    for q in p.first..p.first + p.count { w.manifolds.push(carried(s.shelves[shelf_of(q)][place_on(q)], a, b, p.round, keep)) }
-                }
-                w.found.push(Looked { count: p.count, room: rooms[k], ..none })
-            } else if parted[k] {
+            let none = Looked { gone: false, first, count: 0, inside: false, room: 0.0, wakes: false, stale: false, closing: NO_CLOSING }
+            if parted[k] {
                 w.found.push(Looked { gone: true, ..none })
-            } else {
-                let looked = look_at(s, mut w, p, none, dt, keep)
-                w.found.push(looked)
+                continue
             }
+            let looked = Looked { count: p.count, room: rooms[k], ..none }
+            if rooms[k] <= 0.0 {
+                looked = look_at(s, mut w, p, none, dt, keep)
+            } else if p.count > 0 {
+                // Hardly anything happened here. The old contacts are right, once they follow the bodies.
+                let (a, b) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
+                for q in p.first..p.first + p.count { w.manifolds.push(carried(s.shelves[shelf_of(q)][place_on(q)], a, b, p.round, if p.stale { 0.0 } else { keep })) }
+                looked.stale = p.stale && (sleeps_now(s, a, p.body_a) || sleeps_now(s, b, p.body_b))
+            }
+            if sleepers && looked.count > 0 {
+                looked.closing = closing_of(s, w, p, first)
+                // For the solver a sleeper is a wall. It would stop a car dead. So what is hit in this step wakes.
+                let closing = looked.closing.a - looked.closing.b
+                if looked.stale && closing > 0.0 && meets(s, w, first, closing, dt) {
+                    looked.wakes = true
+                    looked.stale = false
+                }
+            }
+            w.found.push(looked)
         }
         start += n
     }
+}
+
+/// Where the two of a pair close in the fastest, at the contacts from number `first` on.
+priv fn closing_of(s: Space, w: Worker, p: Pair, first: u32) -> Closing {
+    let least = least_blow(s.config)
+    let (ta, tb) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
+    // Most pairs rest, and that is known without a look at the contacts.
+    if size(ta.velocity.sub(tb.velocity)) + ta.whirl + tb.whirl <= least { return NO_CLOSING }
+    let (a, b) = (s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()])
+    let out = NO_CLOSING
+    let from = place_on(first)
+    for k in from..w.manifolds.len() {
+        let m = w.manifolds[k]
+        for i in 0..m.count.to_u64() {
+            let ra = m.points[i].ra
+            let (va, vb) = (m.normal.dot(a.velocity.add(a.spin.cross32(ra))), m.normal.dot(b.velocity.add(b.spin.cross32(ra.add(m.apart)))))
+            if va - vb > upper(least, out.a - out.b) { out = Closing { at: first + (k - from).to_u32(), a: va, b: vb } }
+        }
+    }
+    out
+}
+
+/// Whether the two meet in this step at that speed.
+priv fn meets(s: Space, w: Worker, first: u32, speed: f32, dt: f32) -> bool {
+    let gap = std.f32.INFINITY
+    for k in place_on(first)..w.manifolds.len() { for i in 0..w.manifolds[k].count.to_u64() { gap = lower(gap, w.manifolds[k].points[i].gap) } }
+    arrives(gap, speed, size(s.gravity) * dt, sight(s.config, dt))
 }
 
 /// Finds the contact points of one pair.
@@ -180,11 +222,14 @@ priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f
     }
     let before = w.manifolds.len()
     let near = gather(mut w.spots, !s.colliders[a].solid.kind.is_ground(), s.colliders[a].frame, ta.center, tb.center, s, p, mut w.manifolds)
-    for k in before..w.manifolds.len() { remember(mut w.manifolds[k], s, p, keep) }
+    if !p.stale { for k in before..w.manifolds.len() { remember(mut w.manifolds[k], s, p, keep) } }
     let count = (w.manifolds.len() - before).to_u32()
+    if count == 0 { return none }
+    if !sleeps_now(s, ta, p.body_a) && !sleeps_now(s, tb, p.body_b) { return Looked { count, room: CARRY, ..none } }
     // What wakes a body also joins its island. If not, two groups could wake each other for ever.
-    let wakes = count > 0 && near <= TOUCH_GAP && (sleeps_now(s, ta, p.body_a) || sleeps_now(s, tb, p.body_b))
-    Looked { count, room: if count > 0 { CARRY } else { 0.0 }, wakes, ..none }
+    let wakes = near <= TOUCH_GAP
+    // A sleeper is left alone until the gap may be used up, and no longer.
+    Looked { count, wakes, stale: !wakes, room: std.f32.clamp(near - TOUCH_GAP, 0.0, CARRY), ..none }
 }
 
 @inline
@@ -192,7 +237,7 @@ priv fn sleeps_now(s: Space, t: Went, body: u32) -> bool { !t.awake && s.bodies[
 
 /// Takes in what the workers found about the pairs from `start` on. Pairs that ended leave the list, and
 /// the others keep their order. Returns the bodies to wake in `wake`.
-priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64, mut wake: Vec<u32>) {
+priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64, mut wake: Vec<u32>, mut edge: Vec<u32>, mut blows: Vec<Blow>) {
     let to = start
     for j in 0..jobs {
         for k in 0..workers[j].found.len() {
@@ -208,7 +253,10 @@ priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64,
                 if !f.inside { end_touch(mut s, p) }
                 s.pairs[to] = Pair { touching: f.inside, ..p }
             } else {
-                s.pairs[to] = Pair { first: f.first, count: f.count, room: f.room, ..p }
+                s.pairs[to] = Pair { first: f.first, count: f.count, room: f.room, stale: f.stale, ..p }
+                // One of the two sleeps, and stays asleep so far.
+                if f.stale { edge.push(to.to_u32()) }
+                if f.closing.a > f.closing.b { blows.push(Blow { pair: to.to_u32(), hit: f.closing }) }
                 if f.wakes {
                     wake.push(p.body_a)
                     wake.push(p.body_b)

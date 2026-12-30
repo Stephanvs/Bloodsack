@@ -58,6 +58,8 @@ priv struct BodyData {
     /// It is out of the space for now.
     priv off: bool
     priv alive: bool
+    /// It has not been in a step yet. Until then its velocity is what the game gave it.
+    priv fresh: bool
     priv gen: u32
     /// The mark of the space when the body came. It tells ids of other spaces apart.
     priv owner: u32
@@ -107,6 +109,9 @@ priv struct Pair {
     priv sensor: bool
     /// The second is a ball or a capsule, whose contact point does not turn with it.
     priv round: bool
+    /// The impulses of its contacts are of no use any more: they pushed against a body that slept, or that had
+    /// another mass. The next step starts from none.
+    priv stale: bool
     /// How far the two may still move against each other before their shapes have to be looked at again,
     /// in metres.
     priv room: f32
@@ -299,7 +304,7 @@ pub fn Space.add(mut s: Space, body: Body, at: Pose) -> BodyId {
         inertia: Sym3.ZERO, inv_inertia: Sym3.ZERO, round: true, cornered: false, gravity: body.gravity, drag: body.drag
         spin_drag: body.spin_drag, given_mass: body.mass, tag: 0, off: !body.enabled, turns: !body.upright, bullet: body.bullet, sleeps: body.may_sleep, jointed: 0
         first: NONE, group: NONE, still: 0.0, still_at: Pose { pos, rotation }, reach: 0.0, thickness: 0.0, force: math.Vec3.ZERO, torque: math.Vec3.ZERO
-        moved: math.Vec3.ZERO, turned: math.Vec3.ZERO
+        moved: math.Vec3.ZERO, turned: math.Vec3.ZERO, fresh: true
     }
     if index.to_u64() < s.bodies.len() { s.bodies[index.to_u64()] = data } else { s.bodies.push(data) }
     weigh(mut s, index)
@@ -331,6 +336,10 @@ pub fn Space.attach(mut s: Space, body: BodyId, c: Collider) -> ColliderId {
         note(mut s, "`attach` gave ${body.label()} no collider: $why.")
         return NO_COLLIDER
     }
+    let fixed = s.bodies[b].kind == .Fixed
+    let first = s.bodies[b].first == NONE
+    // Before it weighs something else, so that the contacts it sleeps on are at hand.
+    if !fixed && !s.bodies[b].off { wake_body(mut s, b.to_u32()) }
     let owner = s.bodies[b].owner
     let index = s.free_colliders.pop() ?? s.colliders.len().to_u32()
     let gen = if index.to_u64() < s.colliders.len() { s.colliders[index.to_u64()].gen + 1 } else { 1 }
@@ -338,7 +347,6 @@ pub fn Space.attach(mut s: Space, body: BodyId, c: Collider) -> ColliderId {
     let local = Pose { pos: c.at.pos, rotation: c.at.rotation.normalize_or_identity() }
     let frame = s.bodies[b].pose.then(local).frame()
     let tight = s.lib.bounds(solid, frame)
-    let fixed = s.bodies[b].kind == .Fixed
     let fat = if fixed { tight } else { tight.grown(FAT) }
     let data = ColliderData {
         gen, owner, alive: true, body: b.to_u32(), next: s.bodies[b].first, solid, local, frame, tight, fat, leaf: NONE
@@ -347,11 +355,11 @@ pub fn Space.attach(mut s: Space, body: BodyId, c: Collider) -> ColliderId {
     if index.to_u64() < s.colliders.len() { s.colliders[index.to_u64()] = data } else { s.colliders.push(data) }
     s.bodies[b].first = index
     if !s.bodies[b].off { hang(mut s, index) }
-    weigh(mut s, b.to_u32())
+    weigh_again(mut s, b.to_u32(), !first)
     if s.bodies[b].kind == .Dynamic && s.bodies[b].mass == 0.0 && !c.sensor {
         note(mut s, "`attach` made ${body.label()} a dynamic body of a mesh or a density of 0, which weighs nothing, so nothing can move it. Give the body a `mass` or the kind `.Fixed`, or cut the mesh with `cut_convex`.")
     }
-    if s.bodies[b].off { } else if fixed { wake_near(mut s, fat) } else { wake_body(mut s, b.to_u32()) }
+    if fixed && !s.bodies[b].off { wake_near(mut s, fat) }
     ColliderId { index, gen, owner }
 }
 
@@ -461,6 +469,29 @@ priv fn weigh(mut s: Space, b: u32) {
     }
 }
 
+/// Weighs a body that is awake, after its shapes changed or its time or its mass. With `touches` it may have
+/// contacts. When its mass or the centre of it is another one now, they are looked at afresh. The arms of the old
+/// ones start at the old centre, and their impulses held another weight.
+priv fn weigh_again(mut s: Space, b: u32, touches: bool = true) {
+    let was = s.bodies[b.to_u64()]
+    weigh(mut s, b)
+    let now = s.bodies[b.to_u64()]
+    // The velocity is that of the centre, and a new centre is another point of the same motion. But the velocity of a
+    // body that is still being built, and of a kinematic one, is the word of the game.
+    if now.kind == .Dynamic && !now.fresh {
+        let shift = now.center.sub(was.center)
+        s.bodies[b.to_u64()].velocity = now.velocity.add(now.spin.cross32(shift))
+        s.bodies[b.to_u64()].held_velocity = now.held_velocity.add(now.held_spin.cross32(shift))
+    }
+    if !touches || now.kind == .Fixed || (now.local_center == was.local_center && now.inv_mass == was.inv_mass && now.inv_inertia == was.inv_inertia) { return }
+    for k in 0..s.pairs.len() {
+        if s.pairs[k].body_a == b || s.pairs[k].body_b == b {
+            s.pairs[k].room = 0.0
+            s.pairs[k].stale = true
+        }
+    }
+}
+
 /// Removes a body with its colliders and joints, and ends what it touches. Does nothing when it is already
 /// gone. An id of another space is a mistake, see `problems()`.
 pub fn Space.remove(mut s: Space, id: BodyId) {
@@ -500,7 +531,7 @@ pub fn Space.detach(mut s: Space, id: ColliderId) {
         s.colliders[i.to_u64()].next = next
     }
     drop_collider(mut s, c.to_u32())
-    weigh(mut s, b)
+    weigh_again(mut s, b)
 }
 
 /// Ends the pairs of a collider and frees its place. Its body must be awake or fixed.
@@ -574,7 +605,7 @@ pub fn Space.change_collider(mut s: Space, id: ColliderId, c: Collider) {
         s.moved.push(i.to_u32())
         for k in 0..s.pairs.len() { if s.pairs[k].a.to_u64() == i || s.pairs[k].b.to_u64() == i { s.pairs[k].room = 0.0 } }
     }
-    weigh(mut s, b)
+    weigh_again(mut s, b)
     if out && s.bodies[b.to_u64()].kind == .Fixed { wake_near(mut s, fat.join(was.fat)) }
 }
 
@@ -670,7 +701,7 @@ pub fn Space.change(mut s: Space, id: BodyId, body: Body) {
     s.bodies[i].velocity = s.bodies[i].held_velocity.scale(body.time)
     s.bodies[i].spin = s.bodies[i].held_spin.scale(body.time)
     s.fastest = upper(s.fastest, size(s.bodies[i].velocity))
-    weigh(mut s, i.to_u32())
+    weigh_again(mut s, i.to_u32())
 }
 
 /// Where a body is. Reads with an id that names nobody answer zero, here and below, and `explain(id)`
@@ -836,7 +867,7 @@ pub fn Space.set_time(mut s: Space, id: BodyId, share: f32) {
     s.bodies[i].velocity = s.bodies[i].held_velocity.scale(share)
     s.bodies[i].spin = s.bodies[i].held_spin.scale(share)
     s.fastest = upper(s.fastest, size(s.bodies[i].velocity))
-    weigh(mut s, i.to_u32())
+    weigh_again(mut s, i.to_u32())
 }
 
 /// How fast time runs for a body. 0 when the id names nobody.

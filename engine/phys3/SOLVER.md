@@ -89,6 +89,24 @@ Three defects were found by asking why a pile would not fall asleep. Each looked
 
 A fourth cause lies in no single part. Pushing out an overlap lifts a box a little, and on a bump that feeds a rocking of a few millimetres at 6 to 9 cm a second, forever. A body therefore also counts as still when it stays within 8 mm of one place and moves slower than three times `Config.sleep_below`.
 
+## What has to hold whatever happens
+
+A space remembers much from step to step: impulses, contacts, who sleeps. All of that only saves work. So a step has to end almost the same in a space that has forgotten everything. `laws_tests.blood` holds the code to that and to four more laws, in chance scenes where things are thrown, frozen, taken apart and made heavier. Each of these faults broke one of them:
+
+| Fault | What a player saw |
+|---|---|
+| For the solver a sleeping body was a wall, until something touched it | A ball of 1,500 kg bounced off a sleeping crate of 24 kg, and the crate left with nine times the speed of the ball |
+| Impulses stayed when a body got another mass | Two tons that became two kilograms jumped up at 8.6 m/s |
+| A new shape moved the velocity of a body that was still being built | A fan of two blades fell 2 m in a second |
+| Contacts kept the old centre of mass after `attach` | A crate with a heavy block at its side did not tip over |
+| A frozen body kept its number in a neighbouring block | Crates sank into frozen ones, and strangers were pushed. Only with more than 320 awake bodies |
+| When the cut of two faces left nothing, the shapes counted as 3 cm apart | Two boxes sank into each other for some steps, corner to corner. Of rocks that overlapped by a few millimetres, one pair in 120 had no contact |
+| Some rocks were not closed | One hull in 20,000 had a corner a metre outside one of its faces |
+
+- **A blow wakes in time.** What will be hit within a step wakes before the solver starts. It then meets its neighbours in the same step, and the blow goes on, also through joints. What is hit moves on together with what hit it, with the momentum that the two had and in the same direction. So the speed falls with the mass that moves, and each gap takes its time. In a row of crates a centimetre apart, one that comes with 3 m/s wakes the first three, and one with 12 m/s the first six. A bullet, a pebble and a football that hit a stack of four in a level of 256 crates wake 4, 4 and 8 of them. A blow is followed through at most eight bodies that were awake already. Something beyond the margin of 2 cm is not seen in that step, whether it sleeps or not.
+- **The exact distance has the last word.** When the cut of two faces leaves nothing, the distance by Gilbert, Johnson and Keerthi decides. Two shapes without a contact are further apart than the margin.
+- **Energy is no such law.** When two tons run into a light crate at 12 m/s, four substeps make up to a tenth more of it in one step. That hides every fault. With 16 substeps the sum of it is ten times smaller.
+
 ## What chance does to these numbers
 
 A pile is chaos. A change in the last digit of the stiffness gives another pile, and one run says little. So `phys3_check.main` measures 24 of each. Forty runs with tiny changes, for the solver before and after the direct joints:

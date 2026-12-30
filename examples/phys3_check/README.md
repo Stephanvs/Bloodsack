@@ -28,8 +28,8 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 ## Measures
 
 - `blood run --release phys3_check.main` prints the quality table, with the median and the worst of 24 runs where chance has a part.
-- `blood run --release phys3_check.speed.main -- rain` times 5,000 awake boxes, on one thread and on all.
-- `python examples/phys3_check/measure.py [fall|stand|rain|rest] [--threads]` times four workloads and counts CPU cycles. Windows only.
+- `blood run --release phys3_check.speed.main -- rain` times 5,000 awake boxes, on one thread and on all. `tipped` in the place of `rain` is 4,000 boxes tipped out among 400 crates that sleep, and `rolling` is 20 balls that roll over 5,000 crates that sleep.
+- `python examples/phys3_check/measure.py [fall|stand|rain|rest|tipped|rolling] [--threads]` times fixed workloads and counts CPU cycles. Windows only.
 - `blood run --release phys3_check.lab.main -- chain` compares ways to solve joints. `-- 10` compares solvers on a stack.
 - `blood bench examples/phys3_check` times a pile of a thousand boxes.
 

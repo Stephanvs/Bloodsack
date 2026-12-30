@@ -24,6 +24,244 @@ priv fn wake_body(mut s: Space, b: u32) {
     }
 }
 
+/// A contact whose two bodies close in on each other faster than anything that is about to fall asleep.
+@derive(Copy)
+priv struct Blow {
+    priv pair: u32
+    priv hit: Closing
+}
+
+/// Where the two of a pair close in the fastest: the number of the manifold, and how fast each of them goes there
+/// along its normal, from the first to the second. When `a` is not above `b` there is no blow.
+@derive(Copy)
+priv struct Closing { priv at: u32, priv a: f32, priv b: f32 }
+
+priv const NO_CLOSING: Closing = Closing { at: 0, a: 0.0, b: 0.0 }
+
+/// A body is shoved within this step.
+@derive(Copy)
+priv struct Shove {
+    priv body: u32
+    /// Who gave it.
+    priv from: u32
+    /// Where to and how fast it goes then, and one over the mass that goes with it.
+    priv velocity: math.Vec3
+    priv inv_mass: f32
+    /// After how many seconds, and through how many bodies the blow came.
+    priv after: f32
+    priv hops: u32
+}
+
+/// The strongest shove that a body got so far, and how many it got.
+@derive(Copy)
+priv struct Shoved { priv velocity: math.Vec3, priv count: u32 }
+
+priv const NOT_SHOVED: Shoved = Shoved { velocity: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, count: 0 }
+/// More shoves in one step from different sides than this do not count.
+priv const MOST_SHOVES: u32 = 8
+
+/// Memory for `pass_on`. The lists have a place for every body of the space, but a step only touches those of bodies
+/// that are awake or beside one, and leaves the lists as it found them.
+priv struct Net {
+    /// For every body the last of its lines, or `NONE`, and for every line the one before it. Two lines belong to each
+    /// pair of the space, one for either body, and after them two to each joint.
+    priv last: Vec<u32> = []
+    priv before: Vec<u32> = []
+    /// For every body how it was shoved, and whether contacts lead from it to a sleeper within `FAR` bodies.
+    priv shoved: Vec<Shoved> = []
+    priv close: Vec<bool> = []
+    /// The bodies that are close to a sleeper.
+    priv found: Vec<u32> = []
+    /// All shoves. Each is passed on to the neighbours in its turn.
+    priv queue: Vec<Shove> = []
+}
+
+/// How long a step looks ahead: its last pass looks one substep further.
+priv fn sight(c: Config, dt: f32) -> f32 { dt + dt / std.num.max(c.substeps, 1).to_f32() }
+
+/// Only what is faster than anything that is about to fall asleep wakes others from afar. If not, two groups could
+/// wake each other for ever.
+priv fn least_blow(c: Config) -> f32 { 3.0 * c.sleep_below }
+
+/// Whether something at this speed closes a gap in `time` seconds. Gravity makes it faster by `falls`.
+@inline
+priv fn arrives(gap: f32, speed: f32, falls: f32, time: f32) -> bool { gap <= (speed + falls) * time + TOUCH_GAP }
+
+/// Wakes the sleepers that a blow reaches through others, once all contacts are known, and says whether there were
+/// any. For the solver a sleeping body is a wall. Pressed against it, a crate that is hit would go through it, and
+/// the push would then throw the sleeper away.
+///
+/// A blow goes on from body to body within a step: what is hit moves on together with what hit it, with the momentum
+/// that the two had, and in the same direction. So the speed falls with the mass that moves, and each gap takes its
+/// time. In a row of crates a centimetre apart, one that comes with 3 m/s wakes the first three, and one with 12 m/s
+/// the first six. A bullet wakes the crate that it hits.
+priv fn pass_on(mut s: Space, mut work: Work) -> bool {
+    let least = least_blow(s.config)
+    let (time, falls) = (sight(s.config, work.job.dt), size(s.gravity) * work.job.dt)
+    let net = std.mem.replace(mut work.net, Net {})
+    work.wake.clear()
+    if map_net(s, work.edge, mut net) {
+        for x in work.blows {
+            let p = s.pairs[x.pair.to_u64()]
+            let (ia, ib) = (s.bodies[p.body_a.to_u64()].inv_mass, s.bodies[p.body_b.to_u64()].inv_mass)
+            // They go on together, and only the one in front may run into somebody else.
+            let speed = (x.hit.a * ib + x.hit.b * ia) / (ia + ib)
+            let (from, body) = if speed > 0.0 { (p.body_a, p.body_b) } else { (p.body_b, p.body_a) }
+            let normal = work.fresh[shelf_of(x.hit.at)][place_on(x.hit.at)].normal
+            shove(s, mut net, Shove { body, from, velocity: normal.scale(speed), inv_mass: ia * ib / (ia + ib), after: 0.0, hops: 1 }, least)
+        }
+        let next: u64 = 0
+        while next < net.queue.len() {
+            let x = net.queue[next]
+            next += 1
+            if x.hops >= MOST_HOPS { continue }
+            let line = net.last[x.body.to_u64()]
+            while line != NONE {
+                let k = line
+                line = net.before[line.to_u64()]
+                let other = far_end(s, k)
+                let asleep = s.bodies[other.to_u64()].group != NONE
+                if other == x.from || (!asleep && !net.close[other.to_u64()]) { continue }
+                let (gap, toward) = way_along(s, work, k, x.velocity)
+                let speed = size(toward)
+                if speed <= least || !arrives(gap, speed, falls, time - x.after) { continue }
+                if asleep {
+                    work.wake.push(other)
+                    continue
+                }
+                let own = s.bodies[other.to_u64()].inv_mass
+                if own == 0.0 { continue }
+                let together = x.inv_mass + own
+                shove(s, mut net, Shove { body: other, from: x.body, velocity: toward.scale(own / together), inv_mass: x.inv_mass * own / together, after: x.after + upper(gap, 0.0) / speed, hops: x.hops + 1 }, least)
+            }
+        }
+    }
+    fold_net(s, mut net)
+    work.net = move net
+    for b in work.wake { wake_body(mut s, b) }
+    !work.wake.is_empty()
+}
+
+/// Shoves a body, unless it goes that way as fast already.
+priv fn shove(s: Space, mut net: Net, x: Shove, least: f32) {
+    let i = x.body.to_u64()
+    let (was, speed) = (net.shoved[i], size(x.velocity))
+    if !net.close[i] || s.bodies[i].inv_mass == 0.0 || speed <= least || was.count >= MOST_SHOVES || 1.01 * was.velocity.dot(x.velocity) >= speed * speed { return }
+    net.shoved[i] = Shoved { velocity: if speed > size(was.velocity) { x.velocity } else { was.velocity }, count: was.count + 1 }
+    net.queue.push(x)
+}
+
+/// The two bodies of line `k` of the net: of a pair of the space, or of a joint.
+priv fn ends_of_line(s: Space, k: u32) -> (u32, u32) {
+    let i = (k / 2).to_u64()
+    if i < s.pairs.len() { (s.pairs[i].body_a, s.pairs[i].body_b) } else { (s.joints[i - s.pairs.len()].a, s.joints[i - s.pairs.len()].b) }
+}
+
+/// The body at the other end of line `k`.
+priv fn far_end(s: Space, k: u32) -> u32 {
+    let (a, b) = ends_of_line(s, k)
+    if k % 2 == 0 { b } else { a }
+}
+
+/// How far apart the two of line `k` are, and what of `velocity` goes from this end towards the other. A contact takes
+/// what goes along its normal. A joint takes all of it, and leaves nothing between the two.
+priv fn way_along(s: Space, work: Work, k: u32, velocity: math.Vec3) -> (f32, math.Vec3) {
+    let i = (k / 2).to_u64()
+    if i >= s.pairs.len() { return (0.0, velocity) }
+    let (gap, toward, most) = (std.f32.INFINITY, math.Vec3.ZERO, 0.0f32)
+    for q in s.pairs[i].first..s.pairs[i].first + s.pairs[i].count {
+        let m = work.fresh[shelf_of(q)][place_on(q)]
+        for at in 0..m.count.to_u64() { gap = lower(gap, m.points[at].gap) }
+        let along = if k % 2 == 0 { m.normal.dot(velocity) } else { -m.normal.dot(velocity) }
+        if along > most {
+            most = along
+            toward = m.normal.scale(if k % 2 == 0 { along } else { -along })
+        }
+    }
+    (gap, toward)
+}
+
+/// Whether line `k` joins two bodies in this step.
+priv fn holds_line(s: Space, k: u64) -> bool {
+    if k < s.pairs.len() { return s.pairs[k].count > 0 }
+    let j = s.joints[k - s.pairs.len()]
+    j.alive && !s.bodies[j.a.to_u64()].off && !s.bodies[j.b.to_u64()].off
+}
+
+/// Finds out which contacts and joints each body has, and which bodies are at most `FAR` others away from a sleeper.
+/// It says no when nobody of `edge` sleeps any more. `fold_net` puts everything back.
+priv fn map_net(s: Space, edge: Vec<u32>, mut net: Net) -> bool {
+    while net.close.len() < s.bodies.len() {
+        net.close.push(false)
+        net.shoved.push(NOT_SHOVED)
+        net.last.push(NONE)
+    }
+    net.queue.clear()
+    net.found.clear()
+    net.before.clear()
+    for k in edge {
+        let p = s.pairs[k.to_u64()]
+        if s.bodies[p.body_a.to_u64()].group == NONE && s.bodies[p.body_b.to_u64()].group == NONE { continue }
+        for b in [p.body_a, p.body_b] { near_sleeper(s, mut net, b) }
+    }
+    if net.found.is_empty() { return false }
+    // A space without joints that hold has none to look at.
+    let lines = s.pairs.len() + if s.joints.len() > s.free_joints.len() { s.joints.len() } else { 0 }
+    net.before.reserve(2 * lines)
+    for k in 0..lines {
+        let holds = holds_line(s, k)
+        for side in 0..2 {
+            let line = (2 * k + side).to_u32()
+            if !holds {
+                net.before.push(NONE)
+                continue
+            }
+            let (a, b) = ends_of_line(s, line)
+            let body = (if side == 0 { a } else { b }).to_u64()
+            net.before.push(net.last[body])
+            net.last[body] = line
+        }
+    }
+    let from: u64 = 0
+    for _ in 0..FAR {
+        let to = net.found.len()
+        for q in from..to {
+            let line = net.last[net.found[q].to_u64()]
+            while line != NONE {
+                near_sleeper(s, mut net, far_end(s, line))
+                line = net.before[line.to_u64()]
+            }
+        }
+        if net.found.len() == to { break }
+        from = to
+    }
+    true
+}
+
+/// Empties the lists of the net for the next step, at the places that this one used.
+priv fn fold_net(s: Space, mut net: Net) {
+    for b in net.found {
+        net.close[b.to_u64()] = false
+        net.shoved[b.to_u64()] = NOT_SHOVED
+    }
+    for k in 0..net.before.len() / 2 {
+        let (a, b) = ends_of_line(s, (2 * k).to_u32())
+        net.last[a.to_u64()] = NONE
+        net.last[b.to_u64()] = NONE
+    }
+}
+
+/// Notes, once, that a body can pass a blow on to a sleeper.
+priv fn near_sleeper(s: Space, mut net: Net, b: u32) {
+    if net.close[b.to_u64()] || !moves(s.bodies[b.to_u64()]) { return }
+    net.close[b.to_u64()] = true
+    net.found.push(b)
+}
+
+/// A blow that has to go through more bodies than this is too weak to matter, whatever they weigh.
+priv const FAR: u64 = 8
+priv const MOST_HOPS: u32 = 64
+
 /// Wakes the groups that touch body `b`.
 priv fn wake_touching(mut s: Space, b: u32) {
     for g in 0..s.groups.len() {
@@ -195,7 +433,8 @@ priv fn store_pairs(mut s: Space) {
         let kept = g == NONE || (a.kind == .Dynamic && a.group == NONE) || (b.kind == .Dynamic && b.group == NONE)
         let beside_mover = !p.touching && (a.kind == .Kinematic || b.kind == .Kinematic)
         if kept || beside_mover {
-            s.pairs.push(p)
+            // One that sleeps is looked at in every step, so that it wakes in time.
+            s.pairs.push(Pair { room: if g != NONE && p.count > 0 { 0.0 } else { p.room }, ..p })
         } else if p.touching {
             let first = s.groups[g.to_u64()].manifolds.len().to_u32()
             for k in p.first..p.first + p.count { s.groups[g.to_u64()].manifolds.push(s.shelves[shelf_of(k)][place_on(k)]) }
