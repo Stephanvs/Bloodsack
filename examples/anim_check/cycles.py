@@ -2,7 +2,7 @@
 
 Usage: python examples/anim_check/cycles.py SPEED_EXE [OTHER_EXE] [--runs N]
 
-SPEED_EXE is `blood build anim_check.speed.main -o SPEED_EXE`. Cycles come from
+SPEED_EXE is `blood build anim_check.cli.speed.main -o SPEED_EXE`. Cycles come from
 QueryProcessCycleTime, which counts only while the process runs, so other programs disturb it far
 less than they disturb a clock. A run without measured steps is subtracted. With two programs, the
 runs take turns and the ratio of the medians is printed.

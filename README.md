@@ -50,17 +50,17 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/harm/` | A second module, for health and damage |
 | `examples/rocks/` | A small game composed of those two modules, with its tests |
 | `examples/rounds/` | The same modules in a game with a menu, rounds and a result. It shows game states and events |
-| `examples/anim_check/` | A headless character and a sprite that exercise `engine/anim`. Its `main` prints the quality measures |
+| `examples/anim_check/`, `examples/anim_check_cli/` | A headless character and a sprite that exercise `engine/anim`. `anim_check.cli.main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
 | `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check. The comment in [`engine/assets/package.blood`](engine/assets/package.blood) shows how a game loads and ships its files |
-| `examples/clusters_check/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
+| `examples/clusters_check/`, `examples/clusters_check_cli/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
 | `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
-| `examples/gallery/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
-| `examples/first_light/` | A small program that draws with the GPU, and Swarm in a window |
+| `examples/gallery/`, `examples/gallery_cli/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
+| `examples/first_light/`, `examples/first_light_cli/` | A small program that draws with the GPU, and Swarm in a window |
 | `tools/shaders/` | Compiles the Slang shaders of every package for Direct3D 12 and Vulkan, and writes them into the package. Building a game does not need it |
 | `examples/cine_check/` | Camera rides and a cutscene, drawn as picture strips and measured |
 | `examples/worlds_check/` | Draws and measures terrain, tile maps, a dungeon and a streamed world made with `engine/worlds` |
@@ -104,7 +104,7 @@ This prints Swarm's design, the view of entity 0, and the state at fixed step 30
 ## Play the example game
 
 ```sh
-blood run first_light.swarm.main
+blood run first_light.cli.swarm.main
 ```
 
 This opens Swarm in a window, on Windows.

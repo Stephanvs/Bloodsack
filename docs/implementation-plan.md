@@ -31,7 +31,7 @@ Everything below runs headless today. Games in 2D and 3D also run in a window on
 | 12 | Audio | `engine/sound`. A mixer with buses, effects, sound in 2D and 3D space, headphones with up and down, adaptive music, and WAV, FLAC and OGG files that play while they load. The desktop host plays it | A test with real speakers |
 | 13 | Physics | `engine/phys2` and `engine/phys3` with rigid bodies, joints, queries, sensors and a character that pushes, and cars in 3D. Both have one vocabulary. `engine/soft` with cloth, ropes and soft bodies, on the processor | More than one processor core in a game. Cloth that keeps off itself in good time, soft bodies on the graphics card, fluids |
 | 14 | Save data and dumps | Save slots as JSON, the whole world as JSON | Versioned snapshots, restore |
-| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures. `gallery.main -- truth` scores the renderer with them | CI |
+| 15 | Testing | Headless runs, scripted input, a property test, must-fail cases, one gate script, a path tracer and the FLIP measure to score pictures. `gallery.cli.main -- truth` scores the renderer with them | CI |
 | 16 | Tools | The design tool, and `sack`, which makes, runs, tests, bakes and packs a game | Packing for Linux and macOS |
 | 17 | Performance | One benchmark. A frame of Swarm with 10,000 enemies takes about 2.1 ms on one thread (measured) | Faster joins, systems on several threads |
 | 18 | Hot reload | Nothing, by decision 10 | Restore from a dump, later |

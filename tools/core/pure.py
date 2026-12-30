@@ -49,6 +49,7 @@ READ = {
     "image.image_try_write_out_u8": "It looks whether its buffer has room for the picture, and takes a new one if not. The picture is the same",
     "image.png_decode_frame_into": "It looks whether its buffer has room, and unpacks in place or in a new one. The picture is the same",
     "image.png.inflate_rows_into": "It looks how much room its buffer has before it asks for more. The bytes are the same",
+    "image.tiff_check_chain": "It sorts the places of the pages to see whether two overlap. Two equal places overlap in any order",
 }
 
 
@@ -92,7 +93,8 @@ def culprits(db, cwd, spoiled):
             if at not in reach:
                 reach.add(at)
                 todo += [c[0] for c in above.get(at, [])]
-        if file.startswith(".blood/"):
+        # Blood 0.0.27 gives the whole path of a package that was fetched.
+        if file.startswith(".blood/") or os.path.isabs(file):
             inside.append((name, leak, {"/".join(places[n].split("/")[:2]) for n in reach}))
             continue
         tests = sorted(reach & spoiled)
@@ -134,11 +136,15 @@ def check(db, cwd, folders):
             name = game.split("`")[1]
             wrong.append(f"{game}: no test runs it, so nothing is known about it. Add: "
                          f'test "{name} holds together" {{ assert sack.try_game<{name}>() == "" }}')
-    answer = blood(db, "test", "--list", *folders, cwd=cwd)
+    # Runs the tests, or takes their results from before. `--list` does not say from Blood 0.0.26 on whether a test is pure.
+    answer = blood(db, "test", *folders, cwd=cwd)
+    told = {c["name"] for c in answer.get("choices", []) if c["tier"]}
     for r in answer.get("refusals", []):
-        wrong.append(f"{r['name']}: {r['why']}")
+        # A server cannot link a test that opens a window. The compiler still says whether that test is pure.
+        if r["name"] not in told:
+            wrong.append(f"{r['name']}: {r['why']}")
     if "choices" not in answer:
-        wrong.append(f"blood test --list failed: {str(answer)[:1000]}")
+        wrong.append(f"blood test failed: {str(answer)[:1000]}")
         return wrong, len(runs), []
     tier = {c["name"]: c["tier"] for c in answer["choices"]}
     # One pure test proves its game. A second test may measure memory or read a file.

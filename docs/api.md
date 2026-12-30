@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 106 types and 319 functions. `engine/platform` runs a
+namespace `sack`. The package has 106 types and 322 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -120,7 +120,7 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 /// `C` derives `sack.Component`, `K` derives `sack.Entity`, and `T`, `S` and a resource derive
 /// `sack.Dump`. What a part holds counts as the world's own, so a world has one store per component
 /// type in all. Two modules may each have a component named `Health`: the namespace tells them apart.
-@deriver(sack.derive_world, uses: [sack.Id])
+@deriver(sack.derive_world, uses: [sack.Id, sack.Sim])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
     fn kill(mut w: Self, e: Id)
@@ -152,6 +152,15 @@ pub trait World {
     fn load(mut w: Self, mut from: Loader) fails { BadSnapshot } { fail unsaved() }
     /// Describes every field and the types in it.
     fn shape(w: Self, mut out: Shapes) {}
+    /// Makes a run with `make`, lets `body` change it, and gives it back. Whatever starts a game for a type
+    /// that it does not know, such as `sack.run`, does it in here.
+    ///
+    /// Blood refuses to change a value of an unknown type in the function that made it, because the value
+    /// could be read-only. Here the type is known, so the compiler can see that it is not.
+    fn hold(how: Headless, make: fn(Headless) -> Sim<Self>, body: (mut Sim<Self>) -> ()) -> Sim<Self>
+    /// Reads what `save` wrote into a copy of this world. `rest` reads what comes after it. The copy takes
+    /// the place of this world when `rest` says yes, and otherwise nothing changes.
+    fn reload(mut w: Self, mut from: Loader, rest: (mut Loader) -> bool) fails { BadSnapshot } { fail unsaved() }
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -211,6 +220,11 @@ pub fn Layout.resource(mut l: Layout, name: str, field: str, doc: str, type_doc:
 
 /// Called by derived code. `world` is the type with its namespace.
 pub fn Layout.named(mut l: Layout, world: str)
+
+/// Called by derived code: the three things that `hold` and `reload` are given to call.
+pub fn made<W>(how: Headless, make: fn(Headless) -> Sim<W>) -> Sim<W>
+pub fn lend<W>(mut run: Sim<W>, body: (mut Sim<W>) -> ())
+pub fn reads(mut from: Loader, rest: (mut Loader) -> bool) -> bool
 
 /// Removes an entity and all its components now. It flushes the world, so queued entities arrive
 /// too. Needs the whole world, so a system that calls it takes the whole world by `mut` and shows up
