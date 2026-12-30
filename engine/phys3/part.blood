@@ -63,6 +63,8 @@ priv struct Known {
     priv seen: u64
     /// The game moved the transform of a kinematic body before the last step.
     priv driven: bool = false
+    /// It came as a dynamic body without an outline, and nobody has said so yet.
+    priv bare: bool = false
 }
 
 @derive(sack.Saved)
@@ -96,10 +98,15 @@ pub struct Owners {
     /// Bodies whose entity is gone since the last step, so that the end of their touches still finds it.
     priv gone: Vec<Walker> = []
     priv noted: Vec<str> = []
+    /// What entities lacked in the last step.
+    priv absent: sack.Missing = sack.Missing.new()
     /// By entity index: 0 for none, else the place in `rows` plus one.
     priv places: Vec<u32> = []
     priv ties: Vec<KnownTie> = []
     priv step: u64 = 0
+    /// The seconds of the step that `begin_step` began.
+    @sack.Saved(skip: "no step is on its way between two hooks")
+    priv ahead: f32 = 0.0
 }
 
 /// Everything this module stores. A game puts one in its world.
@@ -115,6 +122,26 @@ pub struct Part {
     /// What touched in the last step.
     pub bumps: Bumps = Bumps {}
     pub owners: Owners = Owners {}
+    /// Lets a game share the step out over threads: see `begin_step`.
+    pub crew: sack.Crew = sack.Crew.new()
+}
+
+/// With fewer bodies awake than this, one thread does the step alone.
+priv const FEW: u64 = 1000
+
+/// Blocks of bodies are the pieces, and a desk has room for one.
+impl sack.Heavy for Part {
+    fn crew(p: Part) -> sack.Crew { p.crew }
+    fn share(mut p: Part) -> u64 {
+        // Waking the other threads takes longer than a small step.
+        if p.space.awake_len() < FEW {
+            p.space.finish { _ => () }
+            return 0
+        }
+        p.space.go_on { _ => () }
+    }
+    fn trade(mut p: Part, mut desk: Part, at: u64) { std.mem.swap(mut p.space.work.workers[at], mut desk.space.work.hand) }
+    fn work(p: Part, mut desk: Part) { run_job(p.space, mut desk.space.work.hand) }
 }
 
 /// The body of an entity in `Part.space`, for queries, kicks and forces. It exists after the first
@@ -171,14 +198,69 @@ priv fn row_for(o: Owners, e: sack.Id) -> Option<u64> {
 ///
 /// What the space refused goes to `cx.problems`, so the terminal and a test show it without being asked.
 pub fn step(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    p.crew.step("phys3", mut cx)
     let seconds = cx.time.dt
-    step_for(mut p, mut transform, mut cx, seconds)
+    move_on(mut p, mut transform, mut cx, seconds)
 }
 
 /// `step` with seconds of the game's own: half of `cx.time.dt` for slow motion, 0 to hold the picture. To
 /// slow everything but one, give the others `phys3.Body { time: 0.3 }` and leave the one alone.
 pub fn step_for(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
+    p.crew.step("phys3", mut cx, .Some(seconds))
+    move_on(mut p, mut transform, mut cx, seconds)
+}
+
+priv fn move_on(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
+    p.owners.absent.look(cx)
     Unbound_for_simulate(mut cx.run, mut p.space, mut p.owners, mut p.bumps, mut transform, mut p.body, p.collider, p.colliders, p.tie, seconds)
+    Unbound_for_walk(mut cx.run, mut p.space, mut p.owners, mut p.mover, mut transform, p.body, seconds)
+    cx.problems.pass_on("phys3", p.problems())
+}
+
+/// The first half of `step`, for a game with a thousand bodies or more. All threads do the work between the
+/// two halves:
+///
+/// ```blood
+/// fn heavy_update(mut w: Town, mut cx: sack.Ctx, heavy: (mut Town) -> ()) {
+///     phys3.begin_step(mut w.phys, w.transform, mut cx)
+///     heavy(mut w)
+///     phys3.end_step(mut w.phys, mut w.transform, mut cx)
+/// }
+/// ```
+///
+/// The bodies end up where `step` puts them, to the last bit, on any number of threads. Without
+/// `heavy(mut w)` it all happens on one, in `end_step`. A game calls `step` or the two halves, and
+/// `cx.problems` says so when it does both.
+///
+/// A system may stand between the two halves too. After `heavy(mut w)` it sees every body where the step put it with
+/// `w.phys.space`, and every transform still where it was before the step. What it writes into a transform or a
+/// `phys3.Body` counts, as if it had written it after `end_step`.
+pub fn begin_step(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    p.crew.begin_step("phys3", mut cx)
+    let seconds = cx.time.dt
+    begin_with(mut p, transform, mut cx, seconds)
+}
+
+/// `begin_step` with seconds of the game's own, as in `step_for`.
+pub fn begin_step_for(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
+    p.crew.begin_step("phys3", mut cx, .Some(seconds))
+    begin_with(mut p, transform, mut cx, seconds)
+}
+
+priv fn begin_with(mut p: Part, transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx, seconds: f32) {
+    p.owners.ahead = seconds
+    p.owners.absent.look(cx)
+    Unbound_for_take_in(mut cx.run, mut p.space, mut p.owners, transform, p.body, p.collider, p.colliders, p.tie, seconds)
+    p.space.begin(seconds)
+}
+
+/// The second half of `step`: does what is left of the work, writes back where everything is, and moves the
+/// movers.
+pub fn end_step(mut p: Part, mut transform: sack.Store<sack.Transform3>, mut cx: sack.Ctx) {
+    if !p.crew.end_step("phys3", mut cx) { return }
+    let seconds = p.owners.ahead
+    Unbound_for_solve(mut cx.run, mut p.space)
+    Unbound_for_give_back(mut cx.run, p.space, mut p.owners, mut p.bumps, mut transform, mut p.body)
     Unbound_for_walk(mut cx.run, mut p.space, mut p.owners, mut p.mover, mut transform, p.body, seconds)
     cx.problems.pass_on("phys3", p.problems())
 }
@@ -189,11 +271,30 @@ pub fn simulate(
     mut space: Space, mut owners: Owners, mut bumps: Bumps, mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<Body>,
     collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, tie: sack.Store<Tie>, seconds: f32,
 ) {
+    take_in(mut space, mut owners, transform, body, collider, colliders, tie, seconds)
+    space.step(seconds)
+    give_back(space, mut owners, mut bumps, mut transform, mut body)
+}
+
+/// Brings into the space what the game added and changed.
+@derive(sack.Unbound)
+pub fn take_in(
+    mut space: Space, mut owners: Owners, transform: sack.Store<sack.Transform3>, body: sack.Store<Body>,
+    collider: sack.Store<Collider>, colliders: sack.Store<Colliders>, tie: sack.Store<Tie>, seconds: f32,
+) {
     owners.step += 1
     take_changes(mut space, mut owners, transform, body, collider, colliders, seconds)
     forget_gone(mut space, mut owners)
     take_ties(mut space, mut owners, tie)
-    space.step(seconds)
+}
+
+/// Does what is left of the step. That is nothing after `heavy(mut w)`, and all of it without.
+@derive(sack.Unbound)
+pub fn solve(mut space: Space) { space.finish { _ => () } }
+
+/// Writes back where everything is and what touched.
+@derive(sack.Unbound)
+pub fn give_back(space: Space, mut owners: Owners, mut bumps: Bumps, mut transform: sack.Store<sack.Transform3>, mut body: sack.Store<Body>) {
     for k in 0..space.awake.len() { write_back(space, space.awake[k], mut owners, mut transform, mut body) }
     for k in 0..space.slept.len() { write_back(space, space.slept[k], mut owners, mut transform, mut body) }
     bumps.list.clear()
@@ -272,16 +373,16 @@ priv fn take_changes(
         if row_for(owners, e) is .Some(k) {
             owners.rows[k].seen = owners.step
             let was = owners.rows[k]
+            if was.bare { owners.rows[k].bare = still_bare(mut owners, e, b.kind is .Dynamic && outline.is_none() && rest == 0) }
             if was.said != b || was.driven || !same_place(was.at, t) || was.outline != outline || was.rest != rest {
                 change(mut space, mut owners, k, b, t, outline, rest, colliders, seconds)
             }
         } else {
             let id = space.add(b, Pose.at(t.pos, t.rotation))
             dress(mut space, e, id, outline, colliders)
-            if b.kind is .Dynamic && outline.is_none() && rest == 0 {
-                note_in(mut owners.noted, "entity ${e.label()} has a dynamic `phys3.Body` and no outline, so it falls through everything. Give it a `phys3.Collider` too.")
-            }
-            owners.rows.push(Known { entity: e, body: id, at: t, said: b, outline, rest, seen: owners.step })
+            let bare = b.kind is .Dynamic && outline.is_none() && rest == 0
+            if bare { let _ = owners.absent.still(no_outline(e)) }
+            owners.rows.push(Known { entity: e, body: id, at: t, said: b, outline, rest, seen: owners.step, bare })
             while owners.places.len() <= e.index() { owners.places.push(0) }
             owners.places[e.index()] = owners.rows.len().to_u32()
             owners.entities.push(e)
@@ -289,11 +390,26 @@ priv fn take_changes(
         }
     }
     if count != body.len() {
-        sack.read(body) { e, _ => if !transform.has(e) { note_in(mut owners.noted, "entity ${e.label()} has a `phys3.Body` and no `sack.Transform3`, so it is nowhere. Give it a transform too.") } }
+        sack.read(body) { e, _ => if !transform.has(e) { note_missing(mut owners, "entity ${e.label()} has a `phys3.Body` and no `sack.Transform3`, so it is nowhere. Give it a transform too.") } }
     }
     if outlined != collider.len() {
-        sack.read(collider) { e, _ => if !body.has(e) { note_in(mut owners.noted, "entity ${e.label()} has a `phys3.Collider` and no `phys3.Body`, so nothing meets it. For something that stands still, give it `phys3.Body.fixed()`.") } }
+        sack.read(collider) { e, _ => if !body.has(e) { note_missing(mut owners, "entity ${e.label()} has a `phys3.Collider` and no `phys3.Body`, so nothing meets it. For something that stands still, give it `phys3.Body.fixed()`.") } }
     }
+}
+
+/// Notes a line about something that an entity lacks, once it has lacked it for two steps.
+priv fn note_missing(mut owners: Owners, line: str) { if owners.absent.still(line) { note_in(mut owners.noted, line) } }
+
+priv fn no_outline(e: sack.Id) -> str { "entity ${e.label()} has a dynamic `phys3.Body` and no outline, so it falls through everything. Give it a `phys3.Collider` too." }
+
+/// Whether a body that came without an outline still has none, and nobody has said so yet. A game may take the
+/// outline of a body away later, for example to let it sink into the ground, and that is no mistake.
+priv fn still_bare(mut owners: Owners, e: sack.Id, bare: bool) -> bool {
+    if !bare { return false }
+    let line = no_outline(e)
+    if !owners.absent.still(line) { return true }
+    note_in(mut owners.noted, line)
+    false
 }
 
 priv fn outline_of(collider: sack.Store<Collider>, e: sack.Id) -> Option<Collider> {
@@ -450,19 +566,27 @@ priv fn write_back(space: Space, slot: u32, mut owners: Owners, mut transform: s
     let k = b.tag - ROWS - 1
     let e = owners.rows[k].entity
     let (velocity, spin) = (own_velocity(b), own_spin(b))
+    // What a system wrote since `take_in` counts. It stays, and the next step finds it beside what is kept below.
+    let was = owners.rows[k]
     transform.edit(e) { mut x =>
-        x.pos = b.pose.pos
-        x.rotation = b.pose.rotation
+        if same_vec(x.pos, was.at.pos) { x.pos = b.pose.pos }
+        if same_turn(x.rotation, was.at.rotation) { x.rotation = b.pose.rotation }
     }
     body.edit(e) { mut x =>
-        x.velocity = velocity
-        x.spin = spin
+        if same_vec(x.velocity, was.said.velocity) { x.velocity = velocity }
+        if same_vec(x.spin, was.said.spin) { x.spin = spin }
     }
     owners.rows[k].at.pos = b.pose.pos
     owners.rows[k].at.rotation = b.pose.rotation
     owners.rows[k].said.velocity = velocity
     owners.rows[k].said.spin = spin
 }
+
+/// Whether nobody wrote between two readings. A number that is none equals itself here, or it would stay for ever.
+@inline
+priv fn same_vec(a: math.Vec3, b: math.Vec3) -> bool { a == b || (a != a && b != b) }
+@inline
+priv fn same_turn(a: math.Quat, b: math.Quat) -> bool { a == b || (a != a && b != b) }
 
 impl sack.Dump for BodyId {
     fn dump(x: BodyId, mut out: str) { out.push("\"b${x.index}v${x.gen}\"") }

@@ -16,8 +16,32 @@ pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
 
-    /// Gameplay. Runs 0 or more times a frame, always covering 1/60 s. Skipped while paused.
+    /// Gameplay. Runs 0 or more times a frame, always covering 1/60 s. Skipped while paused. Use it for
+    /// everything that `heavy_update` is not for.
     fn fixed_update(mut w: Self, mut cx: Ctx) {}
+
+    /// The rest of the same step, right after `fixed_update`. Use it for physics with a thousand bodies or more,
+    /// and for what has to come after that physics in the same step:
+    ///
+    /// ```blood
+    /// fn heavy_update(mut w: Town, mut cx: sack.Ctx, heavy: (mut Town) -> ()) {
+    ///     phys3.begin_step(mut w.phys, w.transform, mut cx)
+    ///     heavy(mut w)
+    ///     phys3.end_step(mut w.phys, mut w.transform, mut cx)
+    /// }
+    /// ```
+    ///
+    /// The two are one hook in two parts. What the first queues, such as a spawn or an event, takes effect
+    /// after the second. `phys3.step` goes out of `fixed_update` then, or everything moves twice.
+    ///
+    /// All the work is done when `heavy(mut w)` returns, so what comes after it can ask the space for a ray or
+    /// give a body a kick. What a system writes into a component there counts too, as if it came after `end_step`.
+    /// In a window all threads do the work together. In a test and in a network session one thread does it. The
+    /// hook cannot tell which, and both end in the same state: `sack.same_on_threads` tests that.
+    ///
+    /// Each thread works on an empty world of its own. So give every field a default value, and a small one.
+    /// Large things, such as a map, belong in `start`.
+    fn heavy_update(mut w: Self, mut cx: Ctx, heavy: (mut Self) -> ()) {}
 
     /// Once a frame, also while paused: menus and pause.
     fn update(mut w: Self, mut cx: Ctx) {}
@@ -159,18 +183,23 @@ priv fn settle<G: World>(mut world: G, mut cx: Ctx) {
     cx.problems.pass_on("sack", World.problems(world))
 }
 
-/// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` runs,
-/// and what it queued takes effect. `advance` calls it for each step of a frame. A network session
+/// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` and
+/// `heavy_update` run, and what they queued takes effect. `advance` calls it for each step of a frame. A network session
 /// calls it to run a step again.
-pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) {
+pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) { fixed_step_with(mut world, mut cx, tick) { mut w => World.work_alone(mut w) } }
+
+/// `fixed_step`, in which `heavy` is what `Game.heavy_update` gets.
+fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy: (mut G) -> ()) {
     cx.time.dt = TICK
     cx.time.tick = tick
     cx.problems.tick = tick
     set_now(mut cx.time, 0)
     input_begin_tick(mut cx.input)
     cx.run.stage = Stage.FixedUpdate
+    cx.run.hooks += 1
     World.begin(mut world, .FixedUpdate)
     Game.fixed_update(mut world, mut cx)
+    Game.heavy_update(mut world, mut cx) { mut w => heavy(mut w) }
     settle(mut world, mut cx)
 }
 
@@ -179,7 +208,22 @@ pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) {
 /// What a system queues takes effect when the running hook returns. Entities it spawned arrive, the
 /// ones it killed lose their components, its events can be read, and the state it asked for begins.
 /// Whatever a test queued between two frames takes effect before the first hook.
-pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut {
+pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut { advance_with(mut world, mut cx, input) { mut w => World.work_alone(mut w) } }
+
+/// `advance`, with the heavy work of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
+/// for the next frame. It ends in the same state as `advance`.
+pub fn advance_together<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, input: FrameIn, mut desks: Vec<G>) -> FrameOut needs { std.tasks.Tasks } {
+    let field = ""
+    let out = advance_with(mut world, mut cx, input) { mut w => field = work_together(mut w, mut desks) }
+    if !field.is_empty() {
+        cx.problems.note("sack", "the heavy work of this game runs on one thread, because `$field` in its world has no default value. Give it one, so that each thread can have an empty world to work on.")
+        out.problems.append_move(fresh_problems(mut cx.problems))
+    }
+    out
+}
+
+/// `advance`, in which `heavy` is what `Game.heavy_update` gets.
+fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heavy: (mut G) -> ()) -> FrameOut {
     cx.camera.view = input.view
     cx.window.scale = input.scale
     if input.resized is .Some(size) { cx.window.size = size }
@@ -197,7 +241,7 @@ pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> Fr
     while cx.time.behind_ns >= TICK_NS && !cx.time.paused && !away {
         cx.time.behind_ns -= TICK_NS
         let next = cx.time.tick + 1
-        fixed_step(mut world, mut cx, next)
+        fixed_step_with(mut world, mut cx, next) { mut w => heavy(mut w) }
     }
     if cx.time.paused || away { input_drop_tick(mut cx.input) }
 
@@ -207,11 +251,13 @@ pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> Fr
     set_now(mut cx.time, past)
     input_begin_frame(mut cx.input)
     cx.run.stage = Stage.Update
+    cx.run.hooks += 1
     World.begin(mut world, .Update)
     Game.update(mut world, mut cx)
     settle(mut world, mut cx)
     step_camera(mut cx.camera, cx.time.dt)
     cx.run.stage = Stage.LateUpdate
+    cx.run.hooks += 1
     World.begin(mut world, .LateUpdate)
     Game.late_update(mut world, mut cx)
     settle(mut world, mut cx)
@@ -226,6 +272,7 @@ pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> Fr
     }
     cx.scene = fresh_scene(mut cx, lag)
     cx.run.stage = Stage.Draw
+    cx.run.hooks += 1
     World.begin(mut world, .Draw)
     Game.draw(world, mut cx)
     // `draw` has no world to change, and a kill would reach it one frame later through `cx`.

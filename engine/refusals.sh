@@ -4,7 +4,8 @@
 # Checks that the compiler refuses each case under engine/refusals/. A case is one Blood file. Its
 # first line is `// expect: TEXT`, and the refusal must contain TEXT. Each case is checked as a
 # package named `refusal` beside a copy of `engine/sack`, in a scratch workspace outside the
-# repository. Needs `blood` on PATH. `docs/design/verify.sh` runs this script. With names it checks
+# repository. The package has no capabilities, unless the second line is `// caps: [.Scheduler]`. A file
+# `NAME.far` beside a case is the source of a second package, `far`. Needs `blood` on PATH. `docs/design/verify.sh` runs this script. With names it checks
 # only those cases, such as `sh engine/refusals.sh part_in_a_part`.
 #
 # It works in three lanes side by side, or in as many as JOBS says. A lane keeps its workspace and
@@ -30,7 +31,16 @@ check_case() {
 	ws=$2
 	case="$here/refusals/$name.blood"
 	want=$(sed -n '1s|^// expect: ||p' "$case")
+	caps=$(sed -n '2s|^// caps: ||p' "$case")
+	printf 'Package {\n    name: "refusal"\n    caps: %s\n    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]\n}\n' "${caps:-[]}" > "$ws/case/package.blood"
 	cp "$case" "$ws/case/case.blood"
+	# A case may bring a second package, `far`, in a file beside it.
+	if [ -e "$here/refusals/$name.far" ]; then
+		cp "$here/refusals/$name.far" "$ws/far/far.blood"
+		sed -i 's/deps: \[/deps: [Dep { name: "far" }, /' "$ws/case/package.blood"
+	else
+		echo 'namespace far' > "$ws/far/far.blood"
+	fi
 	if out=$(cd "$ws" && blood check 2>&1); then
 		echo "refusals: $name passed blood check, but the compiler must refuse it"
 	elif [ -n "$want" ] && printf '%s' "$out" | grep -qF -- "$want"; then
@@ -46,11 +56,11 @@ run_lane() {
 	lane=$1
 	shift
 	ws="$tmp/lane$lane"
-	mkdir -p "$ws/case"
+	mkdir -p "$ws/case" "$ws/far"
+	printf 'Package {\n    name: "far"\n    caps: []\n    deps: [Dep { name: "sack" }]\n}\n' > "$ws/far/package.blood"
 	cp -r "$here/sack" "$ws/engine"
 	cp "$root/package.lock" "$ws/"
-	printf 'Workspace {\n    toolchain: "%s"\n    members: ["engine", "case"]\n}\n' "$pin" > "$ws/workspace.blood"
-	printf 'Package {\n    name: "refusal"\n    caps: []\n    deps: [Dep { name: "sack" }, Dep { name: "math", source: .Blood }]\n}\n' > "$ws/case/package.blood"
+	printf 'Workspace {\n    toolchain: "%s"\n    members: ["engine", "case", "far"]\n}\n' "$pin" > "$ws/workspace.blood"
 	at=0
 	for name in "$@"; do
 		if [ $((at % jobs)) -eq "$lane" ]; then

@@ -101,6 +101,7 @@ pub fn Walker.fault(w: Walker, ground: Ground) -> Option<str>
 pub fn Walker.why(w: Walker, ground: Ground) -> str
 
 /// The mesh, the costs and the level for one more kind of body.
+@derive(sack.Saved)
 pub struct Layer {
     pub mesh: Mesh = Mesh.new()
     pub terrain: Terrain = Terrain {}
@@ -112,6 +113,7 @@ pub struct Layer {
 /// `w.nav.ground = nav.Ground.of(soup, nav.Body { radius: 0.4 })` keeps the level with its mesh. Then `add_box` and
 /// `remove` change it while the game runs, and `nav.step` builds the touched tiles again, `Traffic.tiles` in each step.
 /// A game with a mesh of its own writes to `ground.mesh`, and that mesh stays as it is.
+@derive(sack.Saved)
 pub struct Ground {
     pub mesh: Mesh = Mesh.new()
     pub terrain: Terrain = Terrain {}
@@ -157,6 +159,7 @@ pub fn Ground.patch(mut g: Ground, tiles: u64) -> u64
 pub fn Ground.problems(g: Ground) -> Vec<str>
 
 /// How requests for a way are served.
+@derive(sack.Saved)
 pub struct Traffic {
     /// How many nodes of the mesh the searches of one step may visit. A longer search goes on in the next step.
     pub budget: u64 = 2000
@@ -168,6 +171,7 @@ pub struct Traffic {
     pub spent: u64 = 0
     /// How many walkers still wait.
     pub queue: u64 = 0
+    @sack.Saved(skip: "working memory of one step")
     // private state
 }
 
@@ -223,7 +227,7 @@ pub fn Grid.to_ground(g: Grid, cell: f32) -> Ground
 
 ```blood
 /// Names an obstacle of one level.
-@derive(Copy, Eq, Show, sack.Dump)
+@derive(Copy, Eq, Show, sack.Dump, sack.Saved)
 pub struct ObstacleId {
     // private state
 }
@@ -240,6 +244,7 @@ pub struct ObstacleId {
 /// ```
 ///
 /// In a world, `Ground.of` keeps a level with its mesh, and `nav.step` patches it.
+@derive(sack.Saved)
 pub struct Level {
     // private state
 }
@@ -378,6 +383,7 @@ pub struct Spot {
 /// Polygons have numbers from 0 to `len`. When `Level.patch` replaces a part of the mesh, numbers become free
 /// and are given out again, and every polygon that gets one has a stamp of its own. So a `Spot` from before
 /// the change, or from another mesh, is refused and never means the wrong polygon.
+@derive(sack.Saved)
 pub struct Mesh {
     // private state
 }
@@ -526,7 +532,24 @@ pub enum Answer {
 ///
 /// `find` does it all at once. To spread a long search over frames, `begin` it, `advance` it by some nodes in every
 /// frame until the answer is not `Searching`, and `take` the way. Both give the same way.
+@derive(sack.Saved)
 pub struct MeshSearch {
+    /// By node of the weighted search. First come the places on shared edges, then the hops, and then the goal.
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    /// Whether the weighted search looks at every place of an edge.
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    /// By polygon, for the nearest place that can be reached.
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "working memory: the turns of the search are played again")
+    @sack.Saved(skip: "after reading, the working memory is empty")
     /// How the search stands.
     pub answer: Answer = Answer.Idle
     /// How many nodes the last search visited.

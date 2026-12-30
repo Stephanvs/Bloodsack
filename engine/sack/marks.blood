@@ -171,6 +171,9 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let checks: Vec<std.meta.Expr> = []
     let stored: Map<str, str> = Map.new()
     let plain = true
+    let crew = ""
+    let required = ""
+    let seen: Map<str, bool> = Map.new()
     for f in fields {
         if f.private {
             fail std.meta.Refused { field: f.name.clone(), reason: "the world's derive reaches into a part, so `${f.name}` must be `pub`" }
@@ -181,8 +184,17 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         if is_part(s, f.ty) {
             fail std.meta.Refused { field: f.name.clone(), reason: "a part holds no other part, so put `${type_text(s, f.ty)}` in the world itself" }
         }
+        only_data(s, f, mut seen)?
         let field = f.name.clone()
         let owner = owner_path(s, f.ty)
+        if f.default is .Required { required = field.clone() }
+        if owner == "sack.Crew" {
+            if !crew.is_empty() {
+                fail std.meta.Refused { field, reason: "a part has one `sack.Crew`, because `sack.Heavy` is implemented once for it, and `$crew` is already it: drop this one, and let `share` hand out both kinds of work" }
+            }
+            crew = field.clone()
+            continue
+        }
         if !is_holder(s, f.ty) {
             checks.push(quote { sack.holds_resource($p.$field) })
             continue
@@ -198,6 +210,9 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         }
         stored.insert(item, field)
     }
+    if !crew.is_empty() && !required.is_empty() {
+        fail std.meta.Refused { field: required, reason: "a part with a `sack.Crew` needs a default value for every field, because each thread works on an empty one: give this field a default" }
+    }
     let name = std.meta.def_info(s, s.target).name.clone()
     if plain && name != "Part" {
         fail std.meta.Refused { field: "", reason: "a part that holds only resources must be named `Part`, because a world tells it from a resource by that name: rename `$name`" }
@@ -205,6 +220,85 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let me = std.meta.named_ty(mut b, s.target)
     let check = resource_check(mut b, s, checks)
     std.meta.items(b, [std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns: [] }, check])
+}
+
+/// Where a value holds a function.
+priv struct Hidden {
+    /// The way there, field by field. Empty when the value is the function.
+    priv at: str = ""
+    /// The type whose field it is, and the first type on the way that is of another package.
+    priv holder: str = ""
+    priv foreign: str = ""
+}
+
+/// Where a value of the type `t` holds a function. `None` when it holds none. `seen` has the types that were looked
+/// at, because many hold each other.
+priv fn function_in(s: std.meta.Schema, t: std.meta.Ty, mut seen: Map<str, bool>) -> Option<Hidden> {
+    match std.meta.ty_node(s, t) {
+        .Fn { ty: _ } => .Some(Hidden {})
+        .Closure { ty: _ } => .Some(Hidden {})
+        .ClosureFrom { ty: _, from: _ } => .Some(Hidden {})
+        .Array { len: _, elem } => function_in(s, elem, mut seen)
+        .Slice { elem } => function_in(s, elem, mut seen)
+        .Buf { elem } => function_in(s, elem, mut seen)
+        .View { elem } => function_in(s, elem, mut seen)
+        .Mut { elem } => function_in(s, elem, mut seen)
+        .Tuple { items } => {
+            for x in items { if function_in(s, x, mut seen) is .Some(found) { return .Some(found) } }
+            .None
+        }
+        .Variant { target, variant: _ } => function_inside(s, target, mut seen)
+        .Named { def, args } => {
+            for a in args { if function_in(s, a, mut seen) is .Some(found) { return .Some(found) } }
+            function_inside(s, def, mut seen)
+        }
+        _ => .None
+    }
+}
+
+/// Where the fields of a definition hold a function.
+priv fn function_inside(s: std.meta.Schema, def: std.meta.Def, mut seen: Map<str, bool>) -> Option<Hidden> {
+    let info = std.meta.def_info(s, def)
+    // What comes with Blood holds only what it is given.
+    if info.path.starts_with("std.") || seen.contains(info.path) { return .None }
+    seen.insert(info.path.clone(), true)
+    match info.shape {
+        .Struct { linear: _, fields } => { for f in fields { if function_in(s, f.ty, mut seen) is .Some(found) { return .Some(held_by(s, info.path, f.name, found)) } } }
+        .Enum { linear: _, variants } => { for v in variants { for f in v.fields { if function_in(s, f.ty, mut seen) is .Some(found) { return .Some(held_by(s, info.path, v.name, found)) } } } }
+        .Refined { refined } => return function_in(s, refined.base, mut seen)
+        _ => {}
+    }
+    .None
+}
+
+/// `found`, seen from the type at `path`, in whose field `name` it is.
+priv fn held_by(s: std.meta.Schema, path: str, name: str, found: Hidden) -> Hidden {
+    let home = package_of(std.meta.def_info(s, s.target).path)
+    Hidden {
+        at: if found.at.is_empty() { name.clone() } else { "$name.${found.at}" }
+        holder: if found.holder.is_empty() { path.clone() } else { found.holder.clone() }
+        foreign: if package_of(path) == home { found.foreign.clone() } else { path.clone() }
+    }
+}
+
+/// A package has one name, and all its namespaces begin with it.
+priv fn package_of(path: str) -> str {
+    for first in path.split(".") { return first.clone() }
+    ""
+}
+
+/// Refuses a field of a world or a part that holds a function.
+priv fn only_data(s: std.meta.Schema, f: std.meta.Field, mut seen: Map<str, bool>) fails { std.meta.Refused } {
+    let .Some(found) = function_in(s, f.ty, mut seen) else { return }
+    let place = if found.at.is_empty() { "this field" } else { "`${f.name}.${found.at}`" }
+    let why = "A world holds data, so that it can be saved, replayed and shared by threads."
+    // Nobody can change a type of somebody else's package, so that advice would lead nowhere.
+    let reason = if package_of(found.holder) != package_of(std.meta.def_info(s, s.target).path) && !found.holder.is_empty() {
+        "$place is a function, in `${found.holder}` of the package `${package_of(found.holder)}`. $why So a `${found.foreign}` cannot be in one. Keep what you need of it as data of your own, and make the value where you use it"
+    } else {
+        "$place is a function. $why Give each choice a name in an enum, keep that name here, and let one function answer it with a `match`"
+    }
+    fail std.meta.Refused { field: f.name.clone(), reason }
 }
 
 /// The path of the type `t` is an instance of: `sack.Store` for a `sack.Store<Health>`.

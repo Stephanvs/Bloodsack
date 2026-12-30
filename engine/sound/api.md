@@ -47,7 +47,7 @@ pub struct Clip {
 }
 
 /// Names a clip or a file that a mixer holds. Another mixer refuses it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct ClipId {
     // private state
 }
@@ -121,7 +121,7 @@ pub fn File.seconds(f: File) -> f32
 
 ```blood
 /// What the listener wears.
-@derive(Copy, Eq, Show, sack.Dump)
+@derive(Copy, Eq, Show, sack.Dump, sack.Saved)
 pub enum Output {
     /// Two loudspeakers. A side is a difference in volume.
     Speakers
@@ -131,12 +131,19 @@ pub enum Output {
 
 /// Clips, voices and buses, and the samples they make together: see the top of this file. A copy goes on
 /// exactly like the original.
+@derive(sack.Saved)
 pub struct Mixer {
-    /// Speakers or headphones. A change fades over within a few milliseconds.
+    /// Speakers or headphones. A change fades over within a few milliseconds. It is the player's choice, so an
+    /// older run that goes on leaves it as it is.
     pub output: Output = Output.Speakers
     /// How many voices are heard at once. Beyond it, looping voices run on unheard and come back
     /// when there is room. Other voices end.
     pub limit: u64 = 96
+    @sack.Saved(skip: "an asset")
+    @sack.Saved(skip: "an asset")
+    @sack.Saved(skip: "an asset")
+    /// It has gone back, so a host may still answer for voices that this run does not have.
+    @sack.Saved(skip: "about the host, and not about the sound")
     // private state
 }
 
@@ -238,13 +245,14 @@ pub fn Mixer.add_bus(mut m: Mixer, name: str, parent: Bus = Bus.MASTER) -> Bus
 /// The bus with this name.
 pub fn Mixer.bus(m: Mixer, name: str) -> Option<Bus>
 
-/// Turns a whole bus up or down: 1 is as it comes. For a volume slider in a menu.
+/// Turns a whole bus up or down: 1 is as it comes. For a volume slider in a menu. It is the player's choice, so an
+/// older run that goes on leaves it as it is.
 pub fn Mixer.set_bus_volume(mut m: Mixer, b: Bus, volume: f32)
 
 /// The volume that was set. A bus of another mixer has 0.
 pub fn Mixer.bus_volume(m: Mixer, b: Bus) -> f32
 
-/// Silences a bus, or lets it sound again.
+/// Silences a bus, or lets it sound again. An older run that goes on leaves this as it is, like the volume.
 pub fn Mixer.mute(mut m: Mixer, b: Bus, on: bool)
 
 /// While any bus is solo, only solo buses are heard, with what flows into them and the reverb.
@@ -285,14 +293,14 @@ pub fn Mixer.take(mut m: Mixer, frames: u64) -> Vec<f32>
 ```blood
 /// Names a sound that plays. It goes stale when the sound ends, and never names a later one or one of
 /// another mixer. Commands for a voice that has ended do nothing.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct Voice {
     // private state
 }
 
 /// A stretch that plays again and again, in frames of the clip. It works for files too, so a song can have
 /// a beginning that is heard once.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct Loop {
     pub from: u64 = 0
     /// The frame after the last one. 0 is the end of the clip.
@@ -300,7 +308,7 @@ pub struct Loop {
 }
 
 /// How to play a sound. `mixer.play(HIT, volume: 0.5, pitch: 1.2)` names only what differs.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Play {
     pub bus: Bus = Bus.EFFECTS
     /// 1 is as recorded.
@@ -332,11 +340,16 @@ pub struct Play {
 /// A sound that is decoded while it plays. `Mixer.play_stream` takes it.
 ///
 /// A song that plays more than once, or belongs to a `Song`, is better off as a `File`.
+@derive(sack.Saved)
 pub struct Stream {
     pub rate: u32
     pub stereo: bool
     /// Starts again at the end of the file.
     pub looped: bool = false
+    @sack.Saved(skip: "made again from the header of the file")
+    @sack.Saved(skip: "made again from the headers of the file, and sent to its place by a mark")
+    @sack.Saved(skip: "room for one block")
+    @sack.Saved(skip: "written by the decoder: see `save_decoders`")
     // private state
 }
 
@@ -362,7 +375,6 @@ pub struct Want {
     /// The first byte, counted from the start of the file.
     pub from: u64
     pub count: u64
-    // private state
 }
 
 /// A stream over the bytes of a WAV file.
@@ -399,7 +411,8 @@ pub fn Mixer.state(m: Mixer, v: Voice) -> State
 pub fn Mixer.take_wants(mut m: Mixer) -> Vec<Want>
 
 /// Answers a want with the bytes of the file. Fewer bytes than were asked for mean that the file ends
-/// there. An answer for a voice that is over is passed over.
+/// there. An answer for a voice that is over is passed over, and so is one that does not begin where the bytes of
+/// the stream end. That is a late answer to an older question, for example from before a run was taken back.
 pub fn Mixer.supply(mut m: Mixer, w: Want, bytes: [u8])
 
 /// Says that a want cannot be answered, for example because the file is gone. The voice plays what it has
@@ -429,7 +442,7 @@ pub fn Clip.check(c: Clip) fails { BadSound }
 ```blood
 /// Names a bus of a mixer. Every mixer has the five below. `Mixer.add_bus` makes more, and those belong to
 /// the mixer that made them.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct Bus {
     // private state
 }
@@ -450,7 +463,7 @@ pub const Bus.EFFECTS: Bus = Bus { at: 3 }
 pub const Bus.SPEECH: Bus = Bus { at: 4 }
 
 /// The effects on a bus, in the order the sound passes them. Each one is off until it is set.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Effects {
     /// Takes away what lies below this many hertz. 0 is off.
     pub low_cut: f32 = 0.0
@@ -462,7 +475,7 @@ pub struct Effects {
 }
 
 /// Turns one bus down while another one sounds, such as music under speech.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Duck {
     pub bus: Bus = Bus.MUSIC
     /// The bus that must be heard.
@@ -483,7 +496,7 @@ pub struct Duck {
 
 ```blood
 /// Makes loud parts quieter, so quiet parts can be turned up.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct Compress {
     /// Levels above this get squeezed.
     pub above_db: f32 = -18.0
@@ -510,6 +523,7 @@ pub const LIMITER_DELAY: u64 = 127
 /// For each frame it finds the gain that frame needs. It takes the smallest gain of the last 128
 /// frames, lets it rise slowly, and averages it over 128 frames. Every value in that average is at
 /// or below what the frame leaving the delay needs, so the average is too.
+@derive(sack.Saved)
 pub struct Limiter {
     pub ceiling: f32
     // private state
@@ -529,7 +543,7 @@ pub fn Limiter.run(mut l: Limiter, mut left: [f32], mut right: [f32])
 
 ```blood
 /// How a room sounds.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct Room {
     /// Seconds until the sound has dropped by 60 dB.
     pub decay: f32 = 1.4
@@ -544,7 +558,7 @@ pub struct Room {
 }
 
 /// Repeats the sound after a while, again and again.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct Echo {
     /// Seconds between repeats, up to 2.7.
     pub time: f32 = 0.375
@@ -563,7 +577,7 @@ pub struct Echo {
 
 ```blood
 /// One filter for one channel: 12 dB for each octave past its cutoff.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Filter {
     // private state
 }
@@ -588,7 +602,7 @@ pub const SOUND_SPEED: f32 = 343.0
 pub const HEAD_RADIUS: f32 = 0.0875
 
 /// Who hears. A game has one.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Listener {
     pub pos: math.Vec3 = math.Vec3.ZERO
     pub velocity: math.Vec3 = math.Vec3.ZERO
@@ -600,7 +614,7 @@ pub struct Listener {
 pub fn Listener.flat(pos: math.Vec2, depth: f32) -> Listener
 
 /// How a sound gets quieter between its `near` and its `far` distance.
-@derive(Copy, Eq, Show, sack.Dump)
+@derive(Copy, Eq, Show, sack.Dump, sack.Saved)
 pub enum Falloff {
     /// Half as loud at twice the distance, as in the open air. It reaches silence at `far`.
     Natural
@@ -613,7 +627,7 @@ pub enum Falloff {
 }
 
 /// Where a sound comes from and how it travels.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Place {
     pub pos: math.Vec3 = math.Vec3.ZERO
     pub velocity: math.Vec3 = math.Vec3.ZERO
@@ -637,7 +651,7 @@ pub struct Place {
 }
 
 /// What one ear gets.
-@derive(Copy, Show)
+@derive(Copy, Show, sack.Saved)
 pub struct Ear {
     /// Seconds later than the earliest that any direction gives.
     pub delay: f32
@@ -647,7 +661,7 @@ pub struct Ear {
 }
 
 /// What a listener gets from a place.
-@derive(Copy, Show)
+@derive(Copy, Show, sack.Saved)
 pub struct Heard {
     pub gain: f32
     /// How much faster it plays because of movement.
@@ -709,6 +723,7 @@ pub fn notch_depths(rise: f32) -> (f32, f32)
 
 ```blood
 /// A sound that a game asks for by what happens, such as a footstep.
+@derive(sack.Saved)
 pub struct Event {
     /// Recordings of the same thing. Each is played once before any comes again, and the same one
     /// never plays twice in a row.
@@ -726,12 +741,13 @@ pub struct Event {
 }
 
 /// Names an event of one `Events`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct EventId {
     // private state
 }
 
 /// Every event of a game, and the chance that varies them. The same seed gives the same choices.
+@derive(sack.Saved)
 pub struct Events {
     // private state
 }
@@ -743,7 +759,7 @@ pub fn Events.new(seed: u64) -> Events
 pub fn Events.add(mut e: Events, move event: Event) -> EventId
 
 /// What a caller changes about one use of an event.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Use {
     /// Where it happens. Without it the event's own `how.place` counts.
     pub place: Option<Place> = Option.None
@@ -766,7 +782,7 @@ pub fn Events.play(mut e: Events, mut m: Mixer, id: EventId, use_as: Use = Use {
 ```blood
 /// One layer of a song, such as the drums. All layers start together and stay together, also when one of
 /// them has to wait for its file.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Stem {
     /// A clip, or a file of `Mixer.add_file`, which is decoded while it plays.
     pub clip: ClipId
@@ -781,6 +797,7 @@ pub struct Stem {
 pub fn Stem.volume_at(s: Stem, intensity: f32) -> f32
 
 /// Layers that play together, with the tempo that changes wait for.
+@derive(sack.Saved)
 pub struct Song {
     pub stems: Vec<Stem>
     /// Beats in a minute.
@@ -792,17 +809,17 @@ pub struct Song {
 }
 
 /// Names a song that one `Music` knows.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub struct SongId {
     // private state
 }
 
 /// Where in the song that plays now a change may fall.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub enum When { Now, Beat, Bar, End }
 
 /// How one song gives way to another.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Change {
     pub when: When = When.Bar
     /// Seconds in which the old song fades, from the moment of the change on.
@@ -812,6 +829,7 @@ pub struct Change {
 }
 
 /// Which song plays, which come after it, and how intense the game is.
+@derive(sack.Saved)
 pub struct Music {
     // private state
 }
@@ -858,7 +876,7 @@ pub fn Music.boundary(music: Music, m: Mixer, when: When) -> u64
 
 ```blood
 /// One thing that a step wants to be heard.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Wish {
     /// What makes the sound, such as `id.index()`. Two enemies that are hit in one step make two sounds.
     pub who: u64 = 0
@@ -870,6 +888,7 @@ pub struct Wish {
 }
 
 /// What the running step wants to be heard. It lives in the world, and copying it costs next to nothing.
+@derive(sack.Saved)
 pub struct Asks {
     // private state
 }
@@ -965,6 +984,7 @@ pub struct Hearing {
 }
 
 /// The samples of the last step, for the platform to play: interleaved stereo at 48000 frames a second.
+@derive(sack.Saved)
 pub struct Block {
     pub samples: Vec<f32> = []
     /// Frames made since the start.
@@ -1032,7 +1052,7 @@ pub fn gain_of(db: f32) -> f32
 pub fn db_of(gain: f32) -> f32
 
 /// How a `Ramp` moves between its ends.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub enum Shape {
     /// In equal steps. For volumes a game sets.
     Straight
@@ -1043,7 +1063,7 @@ pub enum Shape {
 }
 
 /// A value that moves from one level to another over a stretch of frames.
-@derive(Copy)
+@derive(Copy, sack.Saved)
 pub struct Ramp {
     pub from: f32
     pub to: f32

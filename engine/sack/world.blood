@@ -12,6 +12,9 @@ namespace sack
 /// `C` derives `sack.Component`, `K` derives `sack.Entity`, and `T`, `S` and a resource derive
 /// `sack.Dump`. What a part holds counts as the world's own, so a world has one store per component
 /// type in all. Two modules may each have a component named `Health`: the namespace tells them apart.
+///
+/// A world holds data and no functions, so that it can be saved, compared, replayed, shown and shared by threads.
+/// The derive refuses a field with a `fn` in it. A choice has a name in an enum, and one function answers it.
 @deriver(sack.derive_world, outputs: ["default", "fn {T}_resources_need_derive_sack_Dump"], uses: [sack.Id, sack.Sim])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
@@ -53,6 +56,19 @@ pub trait World {
     /// Reads what `save` wrote into a copy of this world. `rest` reads what comes after it. The copy takes
     /// the place of this world when `rest` says yes, and otherwise nothing changes.
     fn reload(mut w: Self, mut from: Loader, rest: (mut Loader) -> bool) fails { BadSnapshot } { fail unsaved() }
+    /// `Heavy.share` of every part with a `sack.Crew`: how many pieces of work there are now.
+    fn share(mut w: Self) -> u64 { 0 }
+    /// `Heavy.trade` of the part that piece `at` belongs to.
+    fn trade(mut w: Self, mut desk: Self, at: u64) {}
+    /// `Heavy.work` of the part that piece `at` belongs to.
+    fn work(w: Self, mut desk: Self, at: u64) {}
+    /// All the work that waits in the parts with a `sack.Crew`, on this thread.
+    fn work_alone(mut w: Self) {}
+    /// An empty world for a thread to work on.
+    fn desk() -> Self from {} fails { NoDesk } { fail NoDesk {} }
+    /// The first field without a default value, because of which nobody can make an empty world. Empty when
+    /// there is none, and in a world without work to share.
+    fn no_default() -> str { "" }
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -438,11 +454,11 @@ priv fn reach(mut b: std.meta.Builder, root: std.meta.Expr, path: str) -> std.me
     value
 }
 
-// The derive takes about 5,300 steps for each store and 2,200 for each field of a kind, measured on worlds
-// with 59 to 150 stores. Blood's own message about a budget tells a game's author nothing they could do,
+// The derive takes about 10,700 steps for each store and 2,900 for each field of a kind, measured on worlds
+// with 75 to 150 stores. Blood's own message about a budget tells a game's author nothing they could do,
 // so a world that would not fit is refused before.
-priv const STORE_STEPS: u64 = 5300
-priv const FIELD_STEPS: u64 = 2200
+priv const STORE_STEPS: u64 = 10700
+priv const FIELD_STEPS: u64 = 2900
 priv const WORLD_STEPS: u64 = 60000000
 
 /// Why a world of this size cannot be derived. `None` when it can.
@@ -457,6 +473,8 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let .Struct { linear: _, fields } = target.shape else {
         return std.meta.DerivePlan.Refuse { field: "", reason: "a world is a struct with one field per store: put `@derive(sack.World)` on a struct" }
     }
+    let seen: Map<str, bool> = Map.new()
+    for f in fields { only_data(s, f, mut seen)? }
     let slots = slots_of(s, fields)
     let stores: u64 = 0
     let kind_fields: u64 = 0
@@ -507,14 +525,39 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
     let save: Vec<std.meta.Expr> = [quote { sack.Entities.save($w.$ids, mut $second) }]
     let load: Vec<std.meta.Expr> = [quote { $w.$ids = sack.Entities.load(mut $second)? }]
     let layout: Vec<std.meta.Expr> = [quote { sack.Layout.named(mut $second, $world) }]
+    let u64_type = std.meta.u64_ty(mut b)
+    // The pieces of the first part with a `sack.Crew` come first, then those of the next.
+    let share: Vec<std.meta.Expr> = []
+    let before = quote { 0 }
+    let trade = quote { () }
+    let work = quote { () }
+    let alone: Vec<std.meta.Expr> = []
     for f in fields {
         if !is_part(s, f.ty) { continue }
         let part = f.name.clone()
         layout.push(quote { sack.holds_stores($w.$part) })
+        for inner in fields_of(s, f.ty) {
+            if owner_path(s, inner.ty) != "sack.Crew" { continue }
+            let crew = inner.name.clone()
+            let found = std.meta.local(mut b, "pieces")
+            let keep = quote { sack.Crew.take(mut $w.$part.$crew, $found) }
+            share.push(std.meta.let_expr(mut b, "pieces", u64_type, quote { sack.share_part(mut $w.$part) }, keep))
+            trade = quote { if $third >= $before { sack.trade_part(mut $w.$part, mut $second.$part, $third - $before) } else { $trade } }
+            work = quote { if $third >= $before { sack.work_part($w.$part, mut $second.$part) } else { $work } }
+            before = quote { $before + sack.pieces_of($w.$part) }
+            let desk = std.meta.local(mut b, "desk")
+            let .Named { def, args: _ } = std.meta.ty_node(s, f.ty) else { continue }
+            let nothing = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: def, type_args: [], fields: [] })
+            alone.push(std.meta.let_expr(mut b, "desk", f.ty, nothing, quote { sack.part_alone(mut $w.$part, mut $desk) }))
+        }
     }
     for f in slots {
         if is_entities(s, f.ty) { continue }
         let field = f.path.clone()
+        if owner_path(s, f.ty) == "sack.Crew" {
+            if field.contains(".") { continue }
+            return std.meta.DerivePlan.Refuse { field, reason: "a `sack.Crew` shares out the work of a module, so it belongs in the module's `sack.Part`, beside an `impl sack.Heavy` for that part: move it there" }
+        }
         let at = reach(mut b, w, field)
         let owner = owner_path(s, f.ty)
         if owner == "sack.Store" && store_item(s, f.ty).is_none() {
@@ -629,6 +672,17 @@ pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
         derived("hold", hold),
         derived("reload", reload),
     ]
+    if !share.is_empty() {
+        let field = ""
+        for f in fields { if field.is_empty() && f.default is .Required { field = f.name.clone() } }
+        let empty = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: [] })
+        fns.push(derived("share", quote { ..$share; $before }))
+        fns.push(derived("trade", trade))
+        fns.push(derived("work", work))
+        fns.push(derived("work_alone", quote { ..$alone; }))
+        fns.push(derived("desk", if field.is_empty() { empty } else { quote { sack.no_desk()? } }))
+        fns.push(derived("no_default", quote { $field }))
+    }
     let check = resource_check(mut b, s, checks)
     std.meta.items(b, [std.meta.Item.Impl { trait_def: s.trait_def, self_type: me, fns }, check])
 }

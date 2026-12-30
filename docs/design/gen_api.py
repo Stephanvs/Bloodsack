@@ -52,6 +52,7 @@ MODULES = {
         ("sim", "Headless runs"),
         ("record", "Recordings of a run, as text"),
         ("host", "The platform boundary"),
+        ("heavy", "Work that several threads share"),
         ("vec", "Colour and vector helpers"),
     ],
     "retained-scene": [

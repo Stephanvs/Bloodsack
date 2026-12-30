@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 109 types and 328 functions. `engine/platform` runs a
+namespace `sack`. The package has 113 types and 346 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -38,6 +38,7 @@ game in a window on Windows.
 | `sim` | Headless runs |
 | `record` | Recordings of a run, as text |
 | `host` | The platform boundary |
+| `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
 
 ## `marks.blood`: The derives that say what a type is
@@ -114,6 +115,9 @@ pub fn derive_part(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 /// `C` derives `sack.Component`, `K` derives `sack.Entity`, and `T`, `S` and a resource derive
 /// `sack.Dump`. What a part holds counts as the world's own, so a world has one store per component
 /// type in all. Two modules may each have a component named `Health`: the namespace tells them apart.
+///
+/// A world holds data and no functions, so that it can be saved, compared, replayed, shown and shared by threads.
+/// The derive refuses a field with a `fn` in it. A choice has a name in an enum, and one function answers it.
 @deriver(sack.derive_world, outputs: ["default", "fn {T}_resources_need_derive_sack_Dump"], uses: [sack.Id, sack.Sim])
 pub trait World {
     /// Marks `e` dead. `flush` drops its components.
@@ -155,6 +159,19 @@ pub trait World {
     /// Reads what `save` wrote into a copy of this world. `rest` reads what comes after it. The copy takes
     /// the place of this world when `rest` says yes, and otherwise nothing changes.
     fn reload(mut w: Self, mut from: Loader, rest: (mut Loader) -> bool) fails { BadSnapshot } { fail unsaved() }
+    /// `Heavy.share` of every part with a `sack.Crew`: how many pieces of work there are now.
+    fn share(mut w: Self) -> u64 { 0 }
+    /// `Heavy.trade` of the part that piece `at` belongs to.
+    fn trade(mut w: Self, mut desk: Self, at: u64) {}
+    /// `Heavy.work` of the part that piece `at` belongs to.
+    fn work(w: Self, mut desk: Self, at: u64) {}
+    /// All the work that waits in the parts with a `sack.Crew`, on this thread.
+    fn work_alone(mut w: Self) {}
+    /// An empty world for a thread to work on.
+    fn desk() -> Self from {} fails { NoDesk } { fail NoDesk {} }
+    /// The first field without a default value, because of which nobody can make an empty world. Empty when
+    /// there is none, and in a world without work to share.
+    fn no_default() -> str { "" }
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -998,8 +1015,32 @@ pub trait Game {
     /// Builds the world once.
     fn start(mut cx: Ctx) -> Self
 
-    /// Gameplay. Runs 0 or more times a frame, always covering 1/60 s. Skipped while paused.
+    /// Gameplay. Runs 0 or more times a frame, always covering 1/60 s. Skipped while paused. Use it for
+    /// everything that `heavy_update` is not for.
     fn fixed_update(mut w: Self, mut cx: Ctx) {}
+
+    /// The rest of the same step, right after `fixed_update`. Use it for physics with a thousand bodies or more,
+    /// and for what has to come after that physics in the same step:
+    ///
+    /// ```blood
+    /// fn heavy_update(mut w: Town, mut cx: sack.Ctx, heavy: (mut Town) -> ()) {
+    ///     phys3.begin_step(mut w.phys, w.transform, mut cx)
+    ///     heavy(mut w)
+    ///     phys3.end_step(mut w.phys, mut w.transform, mut cx)
+    /// }
+    /// ```
+    ///
+    /// The two are one hook in two parts. What the first queues, such as a spawn or an event, takes effect
+    /// after the second. `phys3.step` goes out of `fixed_update` then, or everything moves twice.
+    ///
+    /// All the work is done when `heavy(mut w)` returns, so what comes after it can ask the space for a ray or
+    /// give a body a kick. What a system writes into a component there counts too, as if it came after `end_step`.
+    /// In a window all threads do the work together. In a test and in a network session one thread does it. The
+    /// hook cannot tell which, and both end in the same state: `sack.same_on_threads` tests that.
+    ///
+    /// Each thread works on an empty world of its own. So give every field a default value, and a small one.
+    /// Large things, such as a map, belong in `start`.
+    fn heavy_update(mut w: Self, mut cx: Ctx, heavy: (mut Self) -> ()) {}
 
     /// Once a frame, also while paused: menus and pause.
     fn update(mut w: Self, mut cx: Ctx) {}
@@ -1087,8 +1128,8 @@ pub struct FrameOut {
     pub last: bool = false
 }
 
-/// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` runs,
-/// and what it queued takes effect. `advance` calls it for each step of a frame. A network session
+/// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` and
+/// `heavy_update` run, and what they queued takes effect. `advance` calls it for each step of a frame. A network session
 /// calls it to run a step again.
 pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64)
 
@@ -1098,6 +1139,10 @@ pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64)
 /// ones it killed lose their components, its events can be read, and the state it asked for begins.
 /// Whatever a test queued between two frames takes effect before the first hook.
 pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut
+
+/// `advance`, with the heavy work of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
+/// for the next frame. It ends in the same state as `advance`.
+pub fn advance_together<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, input: FrameIn, mut desks: Vec<G>) -> FrameOut needs { std.tasks.Tasks }
 
 /// The live state dump: every entity with its component values, the resources, and the engine
 /// state a replay depends on.
@@ -1496,6 +1541,35 @@ pub fn Problems.new() -> Problems
 /// cause, and the first lines name it. One more line then says that there is more.
 pub fn Problems.note(mut p: Problems, from: str, line: str)
 
+/// What was missing the last time that a package looked, such as the transform of a body.
+///
+/// What a hook spawns exists only when the hook has returned, and one system may give an entity a component that a
+/// later one completes. So something that is missing is no mistake yet. It is one when it is still missing after the
+/// hook:
+///
+/// ```blood
+/// p.owners.absent.look(cx)
+/// ..
+/// if owners.absent.still(line) { note(mut owners.noted, line) }
+/// ```
+@derive(Saved)
+pub struct Missing {
+    // Without a limit, because a later system may complete any number of entities.
+    /// The hook in which the package looked last.
+    @Saved(skip: "it counts the hooks of this run alone")
+    // private state
+}
+
+/// The default value of the field.
+pub fn Missing.new() -> Missing
+
+/// Begins to look. A package calls it once, before it asks `still`. A second time in one hook changes nothing.
+pub fn Missing.look(mut m: Missing, cx: Ctx)
+
+/// Remembers that something is missing now, and says whether it already was the last time. `line` tells what it is,
+/// and so it is what a package notes.
+pub fn Missing.still(mut m: Missing, line: str) -> bool
+
 /// Notes every line of a package's own list. Lines that are known already cost a comparison and change
 /// nothing, so a step function passes on the whole list each time.
 pub fn Problems.pass_on(mut p: Problems, from: str, lines: [str])
@@ -1536,6 +1610,16 @@ pub struct Trial {
 /// `tools/core/pure.py` proves the first for every path, and names the line. It needs a test that runs the
 /// game, and this is one.
 pub fn try_game<G: Game + World>(how: Trial = Trial {}) -> str
+
+/// Plays the game twice with the same random input, once on one thread and once on every thread that
+/// `std.tasks.Tasks` gives, and says where the two differ. It says nothing when they do not. It is the test
+/// of a game with `heavy_update`:
+///
+/// `test "Town is the same on threads" { provide { std.tasks.PoolTasks } { assert sack.same_on_threads<Town>() == "" } }`
+///
+/// The test starts threads, so its package needs `.Scheduler` in `caps`, as a game from `sack new` has it, or
+/// `test_caps: [.Scheduler]` beside `caps: []`. The hooks of the game still cannot start one.
+pub fn same_on_threads<G: Game + World + std.Portable + std.Shareable + std.Storable>(how: Trial = Trial {}) -> str needs { std.tasks.Tasks }
 
 /// Plays the game with random input and says how long each system takes in a frame, the costliest first:
 ///
@@ -2252,6 +2336,10 @@ pub struct Files {
     // private state
 }
 
+/// Whether there is an asset folder at all. False in a test that gave `sack.headless` no files. A file that is
+/// missing there is no mistake of the game, so a package that loads files keeps it out of `cx.problems`.
+pub fn Files.has_folder(f: Files) -> bool
+
 /// The file at `path`, or `.None` while it is on its way. The first call asks for it. It stays here
 /// until `forget`, so later calls read nothing again.
 pub fn Files.read(mut f: Files, path: str) -> Option<view File> from
@@ -2470,12 +2558,87 @@ pub service Host default Host.Desktop {
 pub layer Host.Desktop: Host
 
 /// Runs a game until the player closes it. This is a game's whole `main`.
-pub fn run<G: Game + World>() needs { Host } fails { HostError }
+pub fn run<G: Game + World + std.Portable + std.Shareable + std.Storable>() needs { Host, std.tasks.Tasks } fails { HostError }
 
 /// `run`, and lends the world to `each` before every picture is drawn. There a game hands what the engine's
 /// scene cannot hold, such as its menus or its effects, to the package that draws it. `each` reads the world and
 /// cannot change it, so a run stays a function of its seed and its input.
-pub fn run_with<G: Game + World>(each: (G) -> ()) needs { Host } fails { HostError }
+pub fn run_with<G: Game + World + std.Portable + std.Shareable + std.Storable>(each: (G) -> ()) needs { Host, std.tasks.Tasks } fails { HostError }
+```
+
+## `heavy.blood`: Work that several threads share
+
+```blood
+/// Marks the part of a module that has work to share: `pub crew: sack.Crew = sack.Crew.new()`. The module
+/// implements `sack.Heavy` for that part. A dump and a snapshot leave it out, because no work is on its
+/// way between two hooks.
+@derive(Copy)
+pub struct Crew {
+    // private state
+}
+
+/// The default value of the field.
+pub fn Crew.new() -> Crew
+
+/// A module calls these three at the start of its `step`, `begin_step` and `end_step`. `module` is its
+/// namespace. They notice when a game does a step twice, or one half without the other, and tell
+/// `cx.problems` what to do.
+///
+/// A function that takes the seconds from the game, such as `step_for`, passes them on as `seconds`. Then a game may
+/// call it as often as it wants to.
+pub fn Crew.step(mut c: Crew, module: str, mut cx: Ctx, seconds: Option<f32> = .None)
+
+/// See `Crew.step`.
+pub fn Crew.begin_step(mut c: Crew, module: str, mut cx: Ctx, seconds: Option<f32> = .None)
+
+/// See `Crew.step`. False when there was no first half. Then the module leaves the second half out.
+pub fn Crew.end_step(mut c: Crew, module: str, mut cx: Ctx) -> bool
+
+/// Called by derived code, with what `Heavy.share` returned.
+pub fn Crew.take(mut c: Crew, pieces: u64)
+
+/// What a module with work to share implements for its part. Nobody else calls these.
+pub trait Heavy {
+    /// The part's `sack.Crew`: `p.crew`. By that field the engine finds the part.
+    fn crew(p: Self) -> Crew
+    /// Goes on with the work until there are pieces to hand out, and returns how many. 0 when the work is
+    /// done, or when there is none.
+    fn share(mut p: Self) -> u64
+    /// Swaps piece `at` with what lies on the desk, which is an empty part. It is called before the piece
+    /// is done and once more after it.
+    fn trade(mut p: Self, mut desk: Self, at: u64)
+    /// Does the piece on the desk. Others are done at the same time, so it can only read the part.
+    fn work(p: Self, mut desk: Self)
+}
+
+/// Called by derived code: how many pieces of this round belong to the part.
+pub fn pieces_of<P: Heavy>(p: P) -> u64
+
+/// Called by derived code: `Heavy.share`.
+pub fn share_part<P: Heavy>(mut p: P) -> u64
+
+/// Called by derived code: `Heavy.trade`.
+pub fn trade_part<P: Heavy>(mut p: P, mut desk: P, at: u64)
+
+/// Called by derived code: `Heavy.work`.
+pub fn work_part<P: Heavy>(p: P, mut desk: P)
+
+/// Called by derived code: all the work that waits in one part, on this thread. The rounds and the pieces are
+/// the same as on many.
+pub fn part_alone<P: Heavy>(mut p: P, mut desk: P)
+
+/// Nobody can make an empty world: see `World.no_default`.
+pub struct NoDesk {}
+
+/// Called by derived code.
+pub fn no_desk<W>() -> W fails { NoDesk }
+
+/// Does the work that waits in the world, on every thread that `std.tasks.Tasks` gives. `desks` is memory
+/// for the next time, one for each thread that can work at once. `sack.run` calls it where a game says
+/// `heavy(mut w)`.
+///
+/// Without desks it does the work on this thread, and returns the field that is the reason.
+pub fn work_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) -> str needs { std.tasks.Tasks }
 ```
 
 ## `vec.blood`: Colour and vector helpers

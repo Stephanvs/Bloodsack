@@ -26,7 +26,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from ask import GAME, blood, callers, games_in, scratch, sources
+from ask import blood, callers, games_in, games_of, scratch, sources
 
 # What a function without a `needs` row can call that is not a function of its arguments, and what to
 # use in a game. This list only finds the line. The compiler decides whether a test is pure.
@@ -108,8 +108,8 @@ def check_packages(db, cwd, folders):
                 at, text = line_of(cwd, file, start, leak)
                 wrong.append(f"{file}:{at}: `{name}` calls `{leak}`, which {why}. A game that uses this package would no longer be a "
                              f"function of its input. {instead}\n    {text}")
-    texts = {name: body for folder in folders for name, body in tests_of(sources(os.path.join(cwd, folder)))}
-    home = {name: folder for folder in folders for name, _ in tests_of(sources(os.path.join(cwd, folder)))}
+    texts = {name: body for folder in folders for name, _, body in tests_of(sources(os.path.join(cwd, folder)))}
+    home = {name: folder for folder in folders for name, _, _ in tests_of(sources(os.path.join(cwd, folder)))}
     answer = blood(db, "test", "--list", *folders, cwd=cwd)
     tier = {c["name"]: c["tier"] for c in answer.get("choices", [])}
     if not tier:
@@ -117,7 +117,7 @@ def check_packages(db, cwd, folders):
     # A test that provides files or a computer may read them.
     odd = {t for t, kind in tier.items() if kind == "RunDependent" or kind == "HostEffectful" and "provide" not in texts.get(t, "provide")}
     # One that prints for its author reaches the system by that, also from a helper beside it.
-    odd -= {name for folder in folders for path, text in sources(os.path.join(cwd, folder)) if "dbg(" in text for name, _ in tests_of([(path, text)])}
+    odd -= {name for folder in folders for path, text in sources(os.path.join(cwd, folder)) if "dbg(" in text for name, _, _ in tests_of([(path, text)])}
     # A test that measures memory or time says so itself, or in a helper beside it.
     leaks, inside = culprits(db, cwd, odd) if odd else ([], [])
     known = {t for *_, tests in leaks for t in tests}
@@ -177,7 +177,7 @@ def culprits(db, cwd, spoiled):
 
 
 def tests_of(files):
-    """The tests of a package: (name with its namespace, the text of the test)."""
+    """The tests of a package: (name with its namespace, the namespace, the text of the test)."""
     for path, text in files:
         if not path.endswith("_tests.blood"):
             continue
@@ -187,25 +187,26 @@ def tests_of(files):
                 namespace = part.split()[1]
             elif part.startswith('test "'):
                 name = re.match(r'test "((?:[^"\\]|\\.)*)"', part).group(1)
-                yield f"{namespace}.{name}", part
+                yield f"{namespace}.{name}", namespace, part
 
 
 def check(db, cwd, folders):
     """The complaints about the games in `folders`, how many games there are, and which are not proven."""
     wrong, runs = [], {}
     for folder in folders:
-        files = list(sources(os.path.join(cwd, folder)))
-        tests = list(tests_of(files))
-        for path, text in files:
-            for game in GAME.findall("" if path.endswith(("_tests.blood", "_bench.blood")) else text):
-                # Also inside another one, as in `try_game<net.Solo<Garden>>`.
-                named = re.compile(r"(headless|try_game)<((\w+\.)*\w+<)?(\w+\.)*" + game + ">")
-                runs[f"{folder}: `{game}`"] = [name for name, body in tests if named.search(body)]
+        by_game = {game: [] for game in games_of(os.path.join(cwd, folder))}
+        for test, space, body in tests_of(sources(os.path.join(cwd, folder))):
+            # Also inside another one, as in `try_game<net.Solo<Garden>>`. Two games of a package may have one name,
+            # so a short name means the game in the namespace of the test.
+            for name in set(re.findall(r"(?:headless|try_game)<(?:[\w.]+<)?([\w.]+)>", body)):
+                for game in {name, f"{space}.{name}"} & set(by_game):
+                    by_game[game].append(test)
+        runs.update({f"{folder}: `{game}`": tests for game, tests in by_game.items()})
     for game, tests in runs.items():
         if not tests:
             name = game.split("`")[1]
             wrong.append(f"{game}: no test runs it, so nothing is known about it. Add: "
-                         f'test "{name} holds together" {{ assert sack.try_game<{name}>() == "" }}')
+                         f'test "{name.split(".")[-1]} holds together" {{ assert sack.try_game<{name}>() == "" }}')
     # Runs the tests, or takes their results from before. `--list` does not say from Blood 0.0.26 on whether a test is pure.
     answer = blood(db, "test", *folders, cwd=cwd)
     told = {c["name"] for c in answer.get("choices", []) if c["tier"]}

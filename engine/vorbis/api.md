@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python examples/sound_check/make_api.py` to write it again.
 
-It lists all 20 public names, in the namespace `vorbis`. The guide, with three programs to start from, is the
+It lists all 22 public names, in the namespace `vorbis`. The guide, with three programs to start from, is the
 doc of `engine/vorbis/package.blood`.
 
 | Module | What it holds |
@@ -71,6 +71,13 @@ pub fn Decoder.mark_to(d: Decoder, mut m: Mark)
 
 /// Goes back to a mark of the same file. It asks for no memory.
 pub fn Decoder.back_to(mut d: Decoder, m: Mark)
+
+/// Writes a mark down, for a game that is saved in the middle of a song. `Decoder.read_mark` reads it.
+pub fn Mark.to_bytes(m: Mark) -> Vec<u8>
+
+/// Reads what `Mark.to_bytes` wrote. The decoder has read the headers of the same file. Bytes that are cut
+/// off, or are from a file with another number of channels, are refused.
+pub fn Decoder.read_mark(d: Decoder, bytes: [u8]) -> Mark fails { Bad }
 
 /// Decodes the next packet that makes sound. `input` is the file from byte `d.at()` on, as far as it is
 /// there, and `last` says that nothing comes after it. `PAGE_MOST` bytes are always enough.

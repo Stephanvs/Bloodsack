@@ -1,0 +1,163 @@
+/// Work that several threads do together, such as a step of physics with a thousand bodies.
+///
+/// A hook starts no thread, and does not need to. A module does its work in rounds: what has to happen in
+/// order, then pieces that can be done in any order, and again. `sack.run` hands the pieces out to all
+/// threads. A test and a network session do them one after the other. All of it is done when `heavy(mut w)`
+/// returns, and both ways end in the same state, because a piece only reads the world and writes on a desk of
+/// its own.
+///
+/// A game says where in its step the work belongs, with `heavy` in `Game.heavy_update`. A module says what
+/// the pieces are, with a `sack.Crew` in its part and `sack.Heavy`. The world's derive connects the two.
+namespace sack
+
+/// Marks the part of a module that has work to share: `pub crew: sack.Crew = sack.Crew.new()`. The module
+/// implements `sack.Heavy` for that part. A dump and a snapshot leave it out, because no work is on its
+/// way between two hooks.
+@derive(Copy)
+pub struct Crew {
+    priv pieces: u64 = 0
+    /// The first half ran, and the second did not yet.
+    priv open: bool = false
+    /// The hook in which the module moved last, and the seconds that it moved on in it.
+    priv hook: u64 = 0
+    priv moved: f32 = 0.0
+    /// One of those moves was a whole step, and the last one was in two halves.
+    priv whole: bool = false
+    priv halves: bool = false
+}
+/// The default value of the field.
+pub fn Crew.new() -> Crew { Crew {} }
+
+/// A module calls these three at the start of its `step`, `begin_step` and `end_step`. `module` is its
+/// namespace. They notice when a game does a step twice, or one half without the other, and tell
+/// `cx.problems` what to do.
+///
+/// A function that takes the seconds from the game, such as `step_for`, passes them on as `seconds`. Then a game may
+/// call it as often as it wants to.
+pub fn Crew.step(mut c: Crew, module: str, mut cx: Ctx, seconds: Option<f32> = .None) {
+    c.must_be_closed(module, mut cx)
+    c.moves(module, mut cx, seconds, false)
+}
+
+/// See `Crew.step`.
+pub fn Crew.begin_step(mut c: Crew, module: str, mut cx: Ctx, seconds: Option<f32> = .None) {
+    c.must_be_closed(module, mut cx)
+    c.open = true
+    c.moves(module, mut cx, seconds, true)
+}
+
+/// See `Crew.step`. False when there was no first half. Then the module leaves the second half out.
+pub fn Crew.end_step(mut c: Crew, module: str, mut cx: Ctx) -> bool {
+    let was_open = c.open
+    c.open = false
+    if !was_open {
+        cx.problems.note(module, "`$module.end_step` did nothing, because no `$module.begin_step` came before it. Call that before `heavy(mut w)` in `heavy_update`.")
+    }
+    was_open
+}
+
+priv fn Crew.must_be_closed(mut c: Crew, module: str, mut cx: Ctx) {
+    if !c.open { return }
+    c.open = false
+    cx.problems.note(module, "`$module.begin_step` has no `$module.end_step` after it, so what moved was never written back. Call that after `heavy(mut w)` in `heavy_update`.")
+}
+
+/// Adds up what the module moves on in one hook. A whole step and anything beside it is more than the time that
+/// passed. A step of no time moves nothing, and is a fair way to bring a space up to date in a pause.
+priv fn Crew.moves(mut c: Crew, module: str, mut cx: Ctx, seconds: Option<f32>, halves: bool) {
+    let by = seconds ?? cx.time.dt
+    if !(by > 0.0) || cx.run.hooks == 0 { return }
+    if c.hook != cx.run.hooks {
+        c.hook = cx.run.hooks
+        c.moved = 0.0
+        c.whole = false
+        c.halves = halves
+    }
+    c.moved += by
+    c.whole = c.whole || seconds.is_none()
+    if c.whole && c.moved > cx.time.dt * 1.001 {
+        cx.problems.note(module, if c.halves != halves {
+            "`$module.step` and `$module.begin_step` both ran in one step, so everything moved twice. Keep `$module.step` in `fixed_update`, or the two halves in `heavy_update`, and take the other out."
+        } else {
+            "`$module.${if halves { "begin_step" } else { "step" }}` ran more than once in one step, so everything moved twice. Take one out, or give each its part of the time with `$module.${if halves { "begin_step_for" } else { "step_for" }}`."
+        })
+    }
+    c.halves = halves
+}
+
+/// Called by derived code, with what `Heavy.share` returned.
+pub fn Crew.take(mut c: Crew, pieces: u64) { c.pieces = pieces }
+
+/// What a module with work to share implements for its part. Nobody else calls these.
+pub trait Heavy {
+    /// The part's `sack.Crew`: `p.crew`. By that field the engine finds the part.
+    fn crew(p: Self) -> Crew
+    /// Goes on with the work until there are pieces to hand out, and returns how many. 0 when the work is
+    /// done, or when there is none.
+    fn share(mut p: Self) -> u64
+    /// Swaps piece `at` with what lies on the desk, which is an empty part. It is called before the piece
+    /// is done and once more after it.
+    fn trade(mut p: Self, mut desk: Self, at: u64)
+    /// Does the piece on the desk. Others are done at the same time, so it can only read the part.
+    fn work(p: Self, mut desk: Self)
+}
+
+/// Called by derived code: how many pieces of this round belong to the part.
+pub fn pieces_of<P: Heavy>(p: P) -> u64 { Heavy.crew(p).pieces }
+/// Called by derived code: `Heavy.share`.
+pub fn share_part<P: Heavy>(mut p: P) -> u64 { Heavy.share(mut p) }
+/// Called by derived code: `Heavy.trade`.
+pub fn trade_part<P: Heavy>(mut p: P, mut desk: P, at: u64) { Heavy.trade(mut p, mut desk, at) }
+/// Called by derived code: `Heavy.work`.
+pub fn work_part<P: Heavy>(p: P, mut desk: P) { Heavy.work(p, mut desk) }
+
+/// Called by derived code: all the work that waits in one part, on this thread. The rounds and the pieces are
+/// the same as on many.
+pub fn part_alone<P: Heavy>(mut p: P, mut desk: P) {
+    loop {
+        let pieces = Heavy.share(mut p)
+        if pieces == 0 { return }
+        for i in 0..pieces {
+            Heavy.trade(mut p, mut desk, i)
+            Heavy.work(p, mut desk)
+            Heavy.trade(mut p, mut desk, i)
+        }
+    }
+}
+
+/// Nobody can make an empty world: see `World.no_default`.
+pub struct NoDesk {}
+
+/// Called by derived code.
+pub fn no_desk<W>() -> W fails { NoDesk } { fail NoDesk {} }
+
+/// Does the work that waits in the world, on every thread that `std.tasks.Tasks` gives. `desks` is memory
+/// for the next time, one for each thread that can work at once. `sack.run` calls it where a game says
+/// `heavy(mut w)`.
+///
+/// Without desks it does the work on this thread, and returns the field that is the reason.
+pub fn work_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) -> str needs { std.tasks.Tasks } {
+    let field = World.no_default<G>()
+    if !field.is_empty() {
+        World.work_alone(mut w)
+        return field
+    }
+    let at_once = std.num.max(std.tasks.Tasks.width(), 1)
+    loop {
+        let pieces = World.share(mut w)
+        if pieces == 0 { return "" }
+        let from: u64 = 0
+        while from < pieces {
+            let now = std.num.min(at_once, pieces - from)
+            while desks.len() < now {
+                let .Ok(more) = try World.desk<G>() else { return "" }
+                desks.push(move more)
+            }
+            for i in 0..now { World.trade(mut w, mut desks[i], from + i) }
+            let first = from
+            std.tasks.par_for_chunks_mut(mut desks.slice_mut(0, now), 1) { i, mut desk => World.work(w, mut desk[0], first + i) }
+            for i in 0..now { World.trade(mut w, mut desks[i], from + i) }
+            from += now
+        }
+    }
+}

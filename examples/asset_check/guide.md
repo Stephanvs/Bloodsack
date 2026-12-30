@@ -22,7 +22,7 @@ A file whose name ends in `.list.json` names what belongs together. The list is 
 
 `store.problems()` says what is wrong and what to do. Show it on the screen while you build a game. A test can say `assert store.problems() == []`.
 
-1. **Nothing ever appears.** The game never calls `exchange`. "1 file is asked for, and nobody has read one yet. Call `exchange(mut cx.files)` on the store once in each `fixed_update`"
+1. **Nothing ever appears.** The game never calls `exchange`. "1 file is asked for, and nobody has read one yet. Call `exchange(mut cx.files, mut cx.problems)` on the store once in each `fixed_update`"
 2. **It works here and not on another computer.** The name has other capital letters than the file. "`art/hero.png` cannot be read: there is no `art/hero.png` in the asset folder. There is a `art/Hero.png`, so write that or rename the file"
 3. **The type does not fit the file.** "is a PNG picture, and it was loaded as `Sound`. Write `load<assets.ColorTexture>("art/Hero.png")`"
 4. **The path is one of this computer.** "`C:/art/Hero.png` is not inside the asset folder. Move the file into the folder and write the path from there"

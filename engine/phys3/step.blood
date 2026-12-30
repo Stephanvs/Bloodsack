@@ -29,9 +29,19 @@ pub fn Space.step(mut s: Space, dt: f32) { s.step_watched(dt) { _ => () } }
 
 /// `step`, calling `done` at the end of each stage. A program that has a clock can time them.
 fn Space.step_watched(mut s: Space, dt: f32, done: (Stage) -> ()) {
-    step_with(mut s, dt, { space, order, drivers, mut workers, job =>
-        for i in 0..workers.len() { run_job(space, order, drivers, mut workers[i], job) }
-    }, { stage => done(stage) })
+    s.begin(dt)
+    s.finish { stage => done(stage) }
+}
+
+/// Does what is left of a step that `begin` started.
+fn Space.finish(mut s: Space, done: (Stage) -> ()) {
+    loop {
+        let jobs = s.go_on { stage => done(stage) }
+        if jobs == 0 { return }
+        let workers = std.mem.replace(mut s.work.workers, [])
+        for i in 0..jobs { run_job(s, mut workers[i]) }
+        s.work.workers = move workers
+    }
 }
 
 /// `step` on every thread that `std.tasks.Tasks` gives. It ends in the same state as `step`, to the last
@@ -43,13 +53,25 @@ pub fn Space.step_on_threads(mut s: Space, dt: f32) needs { std.tasks.Tasks } { 
 
 /// `step_on_threads`, calling `done` at the end of each stage.
 fn Space.step_on_threads_watched(mut s: Space, dt: f32, done: (Stage) -> ()) needs { std.tasks.Tasks } {
-    step_with(mut s, dt, { space, order, drivers, mut workers, job =>
-        std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut one => run_job(space, order, drivers, mut one[0], job) }
-    }, { stage => done(stage) })
+    s.begin(dt)
+    loop {
+        let jobs = s.go_on { stage => done(stage) }
+        if jobs == 0 { return }
+        let workers = std.mem.replace(mut s.work.workers, [])
+        all_at_once(s, mut workers.slice_mut(0, jobs))
+        s.work.workers = move workers
+    }
 }
 
-/// One step. `run` does the same job on each of the workers it is given, in any order or all at once.
-priv fn step_with(mut s: Space, dt: f32, run: (Space, Vec<Whereabouts>, Vec<u32>, mut [Worker], Job) -> (), done: (Stage) -> ()) {
+priv fn all_at_once(s: Space, mut workers: [Worker]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, mut one => run_job(s, mut one[0]) }
+}
+
+/// Starts a step. `Space.go_on` does the rest of it.
+fn Space.begin(mut s: Space, dt: f32) {
+    // One that was begun before and never finished is forgotten.
+    s.work.next = .Nothing
+    s.work.job.what = .Look
     let why = step_problem(s, dt)
     if !why.is_empty() {
         note(mut s, "`step` did nothing: $why.")
@@ -64,104 +86,177 @@ priv fn step_with(mut s: Space, dt: f32, run: (Space, Vec<Whereabouts>, Vec<u32>
     if dt == 0.0 { return }
     let substeps = std.num.max(s.config.substeps, 1)
     let h = dt / substeps.to_f32()
-    let job = Job {
+    s.work.left = substeps.to_u64()
+    s.work.job = Job {
         what: .Look, dt, h, soft: soften(lower(s.config.contact_hertz, 0.2071 / h), s.config.contact_damping, h)
         push_out: s.config.push_out, bounce_from: s.config.bounce_above, go: false
     }
-    let work = std.mem.replace(mut s.work, Work {})
-
-    wake_on_movers(mut s)
-    let jobs = share_out(mut work, 0, s.moved.len(), 64)
-    run(s, work.order, work.drivers, mut work.workers.slice_mut(0, jobs), job)
-    for j in 0..jobs { for n in work.workers[j].near { s.asked += 1; consider_pair(mut s, n.0, n.1) } }
-    s.moved.clear()
-    done(.Pairs)
-
-    find_all_contacts(mut s, mut work, Job { what: .Touch, ..job }, run)
-    done(.Collide)
-
-    split_bodies(mut s, mut work)
-    share_pairs(mut s, mut work)
-    for b in 0..work.blocks {
-        work.workers[b].from = work.starts[b]
-        work.workers[b].to = work.starts[b + 1]
-    }
-    run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Load, ..job })
-    let joined = !work.ties.is_empty() || !work.joints.is_empty()
-    if joined { load_seam(s, mut work) }
-    grow_trees(s, work.joints, work.seam, mut work.trees)
-    if !work.joints.is_empty() { mark_touched(s, mut work) }
-    ready_joints(mut s, work.joints, if s.last_dt > 0.0 { dt / s.last_dt } else { 0.0 })
-    done(.Prepare)
-
-    let limbs = !work.joints.is_empty()
-    for _ in 0..substeps {
-        run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Speed, ..job })
-        if joined {
-            pull(mut work)
-            if limbs { solve_joints(mut s, work.joints, work.trees, mut work.seam, h, true, true) }
-            solve_seam(mut s, mut work, job, true, true)
-            push_back(mut work)
-        }
-        run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Lean, go: !limbs, ..job })
-        if limbs {
-            // A limb that hit something hard was stopped after its joints were solved. The two go on in
-            // turns until the joints hold, which is at once in any quiet moment.
-            pull(mut work)
-            for _ in 0..MOST_TURNS {
-                if limb_slack(work.trees, work.seam) * h < SLACK { break }
-                solve_seam(mut s, mut work, job, true, false)
-                push_back(mut work)
-                run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Lean, ..job })
-                pull(mut work)
-            }
-            // The joints have the last word. A gap would be closed by moving a limb into what it touches,
-            // which would push it out again, and nothing would come to rest.
-            if limb_slack(work.trees, work.seam) * h > 1.0e-6 {
-                solve_limbs(mut s, mut work.trees, mut work.seam, h, false)
-                push_back(mut work)
-            }
-            run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Go, ..job })
-            pull(mut work)
-            mend_limbs(s, mut work.trees, mut work.seam)
-            push_places(mut work)
-        }
-        if joined {
-            pull(mut work)
-            solve_seam(mut s, mut work, job, false, false)
-            push_back(mut work)
-        }
-        run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Relax, ..job })
-        if limbs {
-            // Without this the next substep would start with joints that the contacts pulled open.
-            pull(mut work)
-            if limb_slack(work.trees, work.seam) * h > 1.0e-7 { solve_limbs(mut s, mut work.trees, mut work.seam, h, false) }
-            push_back(mut work)
-        }
-    }
-    if joined {
-        pull(mut work)
-        bounce(mut work.seam, job.bounce_from)
-        push_back(mut work)
-    }
-    run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Bounce, ..job })
-    for b in 0..work.blocks { store_bunches(mut s, work.workers[b]) }
-    if joined { store_bunches(mut s, work.seam) }
-    done(.Solve)
-
-    report(mut s)
-    run(s, work.order, work.drivers, mut work.workers.slice_mut(0, work.blocks), Job { what: .Land, ..job })
-    land_all(mut s, mut work, dt)
-    done(.Move)
-
-    s.work = move work
-    fall_asleep(mut s, dt)
-    for t in s.late { s.touches.push(t) }
-    s.late.clear()
-    s.last_dt = dt
-    s.steps += 1
-    done(.Rest)
+    s.work.next = .Look
 }
+
+/// Does everything that has to happen in order, up to the next job that the workers can do side by side.
+/// It returns how many workers have to do `run_job` before the next call, from the first one on, in any
+/// order or all at once. 0 when the step is over.
+fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
+    // On its own it can be changed while the space is.
+    let work = std.mem.replace(mut s.work, Work {})
+    let jobs: u64 = 0
+    while jobs == 0 && work.next != .Nothing {
+        jobs = match work.next {
+            .Nothing => 0
+            .Look => {
+                wake_on_movers(mut s)
+                work.jobs = share_out(mut work, 0, s.moved.len(), 64)
+                hand_out(mut work, .Look, .Pair)
+            }
+            .Pair => {
+                for j in 0..work.jobs { for n in work.workers[j].near { s.asked += 1; consider_pair(mut s, n.0, n.1) } }
+                s.moved.clear()
+                done(.Pairs)
+                clear_shelves(mut work)
+                work.next = .Touch
+                0
+            }
+            .Touch => if work.start < s.pairs.len() {
+                work.jobs = share_out(mut work, work.start, s.pairs.len(), 128)
+                for j in 0..work.jobs { work.workers[j].shelf = (work.used + j).to_u32() }
+                hand_out(mut work, .Touch, .Keep)
+            } else {
+                // A step with fewer shelves than one before it leaves none of the old contacts behind.
+                for j in work.used..work.fresh.len() { work.fresh[j].clear() }
+                work.spare = std.mem.replace(mut s.shelves, std.mem.replace(mut work.fresh, []))
+                done(.Collide)
+                work.next = .Load
+                0
+            }
+            .Keep => {
+                keep_contacts(mut s, mut work)
+                work.next = .Touch
+                0
+            }
+            .Load => {
+                split_bodies(mut s, mut work)
+                share_pairs(mut s, mut work)
+                work.jobs = work.blocks
+                for b in 0..work.blocks {
+                    work.workers[b].from = work.starts[b]
+                    work.workers[b].to = work.starts[b + 1]
+                }
+                hand_out(mut work, .Load, .Join)
+            }
+            .Join => {
+                if has_seam(work) { load_seam(s, mut work) }
+                grow_trees(s, work.joints, work.seam, mut work.trees)
+                if has_limbs(work) { mark_touched(s, mut work) }
+                ready_joints(mut s, work.joints, if s.last_dt > 0.0 { work.job.dt / s.last_dt } else { 0.0 })
+                done(.Prepare)
+                work.next = .Speed
+                0
+            }
+            .Speed => if work.left > 0 {
+                work.left -= 1
+                hand_out(mut work, .Speed, .Lean)
+            } else {
+                if has_seam(work) {
+                    pull(mut work)
+                    bounce(mut work.seam, work.job.bounce_from)
+                    push_back(mut work)
+                }
+                hand_out(mut work, .Bounce, .Store)
+            }
+            .Lean => {
+                if has_seam(work) {
+                    pull(mut work)
+                    if has_limbs(work) { solve_joints(mut s, work.joints, work.trees, mut work.seam, work.job.h, true, true) }
+                    solve_seam(mut s, mut work, true, true)
+                    push_back(mut work)
+                }
+                work.turns = 0
+                work.job.go = !has_limbs(work)
+                hand_out(mut work, .Lean, if has_limbs(work) { .Again } else { .Relax })
+            }
+            .Again => {
+                // A limb that hit something hard was stopped after its joints were solved. The two go on in
+                // turns until the joints hold, which is at once in any quiet moment.
+                pull(mut work)
+                if work.turns < MOST_TURNS && !(limb_slack(work.trees, work.seam) * work.job.h < SLACK) {
+                    work.turns += 1
+                    solve_seam(mut s, mut work, true, false)
+                    push_back(mut work)
+                    hand_out(mut work, .Lean, .Again)
+                } else {
+                    // The joints have the last word. A gap would be closed by moving a limb into what it
+                    // touches, which would push it out again, and nothing would come to rest.
+                    if limb_slack(work.trees, work.seam) * work.job.h > 1.0e-6 {
+                        solve_limbs(mut s, mut work.trees, mut work.seam, work.job.h, false)
+                        push_back(mut work)
+                    }
+                    hand_out(mut work, .Go, .Mend)
+                }
+            }
+            .Mend => {
+                pull(mut work)
+                mend_limbs(s, mut work.trees, mut work.seam)
+                push_places(mut work)
+                work.next = .Relax
+                0
+            }
+            .Relax => {
+                if has_seam(work) {
+                    pull(mut work)
+                    solve_seam(mut s, mut work, false, false)
+                    push_back(mut work)
+                }
+                hand_out(mut work, .Relax, if has_limbs(work) { .Close } else { .Speed })
+            }
+            .Close => {
+                // Without this the next substep would start with joints that the contacts pulled open.
+                pull(mut work)
+                if limb_slack(work.trees, work.seam) * work.job.h > 1.0e-7 { solve_limbs(mut s, mut work.trees, mut work.seam, work.job.h, false) }
+                push_back(mut work)
+                work.next = .Speed
+                0
+            }
+            .Store => {
+                for b in 0..work.blocks { store_bunches(mut s, work.workers[b]) }
+                if has_seam(work) { store_bunches(mut s, work.seam) }
+                done(.Solve)
+                report(mut s)
+                hand_out(mut work, .Land, .Rest)
+            }
+            .Rest => {
+                land_all(mut s, mut work, work.job.dt)
+                done(.Move)
+                work.next = .Nothing
+                0
+            }
+        }
+    }
+    let over = jobs == 0 && work.job.what == .Land
+    let dt = work.job.dt
+    s.work = move work
+    if over {
+        s.work.job.what = .Look
+        fall_asleep(mut s, dt)
+        for t in s.late { s.touches.push(t) }
+        s.late.clear()
+        s.last_dt = dt
+        s.steps += 1
+        done(.Rest)
+    }
+    jobs
+}
+
+/// Gives the workers a job, and says what follows it. Returns how many of them have to do it.
+priv fn hand_out(mut work: Work, what: Kernel, next: Next) -> u64 {
+    work.job.what = what
+    work.next = next
+    work.jobs
+}
+
+/// Whether anything is solved in the seam.
+priv fn has_seam(w: Work) -> bool { !w.ties.is_empty() || !w.joints.is_empty() }
+priv fn has_limbs(w: Work) -> bool { !w.joints.is_empty() }
 
 /// Joints and contacts go on in turns at most this often in a substep.
 priv const MOST_TURNS: u64 = 8
@@ -169,7 +264,8 @@ priv const MOST_TURNS: u64 = 8
 priv const SLACK: f32 = 0.00001
 
 /// One pass over the joints and over the contacts between blocks.
-priv fn solve_seam(mut s: Space, mut work: Work, job: Job, lean: bool, first: bool) {
+priv fn solve_seam(mut s: Space, mut work: Work, lean: bool, first: bool) {
+    let job = work.job
     if !work.joints.is_empty() {
         solve_joints(mut s, work.joints, work.trees, mut work.seam, job.h, false, lean)
         if lean { solve_limbs(mut s, mut work.trees, mut work.seam, job.h, first) } else { turn_limbs(mut s, mut work.trees, mut work.seam, job.h) }
@@ -178,30 +274,27 @@ priv fn solve_seam(mut s: Space, mut work: Work, job: Job, lean: bool, first: bo
     solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, lean)
 }
 
-/// Finds the contacts of every pair. When that wakes a group, the pairs it brings are looked at as well.
-priv fn find_all_contacts(mut s: Space, mut work: Work, job: Job, run: (Space, Vec<Whereabouts>, Vec<u32>, mut [Worker], Job) -> ()) {
-    // Shelf 0 stays for what wakes. The jobs fill the ones after it.
-    let fresh = std.mem.replace(mut work.spare, [])
-    if fresh.is_empty() { fresh.push([]) }
-    fresh[0].clear()
-    let used: u64 = 1
-    let start: u64 = 0
-    while start < s.pairs.len() {
-        let jobs = share_out(mut work, start, s.pairs.len(), 128)
-        for j in 0..jobs { work.workers[j].shelf = (used + j).to_u32() }
-        run(s, work.order, work.drivers, mut work.workers.slice_mut(0, jobs), job)
-        work.wake.clear()
-        take_contacts(mut s, work.workers, jobs, start, mut work.wake)
-        while fresh.len() < used + jobs { fresh.push([]) }
-        for j in 0..jobs { fresh[used + j] = std.mem.replace(mut work.workers[j].manifolds, std.mem.replace(mut fresh[used + j], [])) }
-        used += jobs
-        start = s.pairs.len()
-        // Waking puts the group's pairs at the end of the list, and its old contacts on shelf 0.
-        for b in work.wake { wake_body(mut s, b) }
+/// Makes room for the contacts of every pair. Shelf 0 stays for what wakes. The jobs fill the ones after it.
+priv fn clear_shelves(mut work: Work) {
+    work.fresh = std.mem.replace(mut work.spare, [])
+    if work.fresh.is_empty() { work.fresh.push([]) }
+    work.fresh[0].clear()
+    work.used = 1
+    work.start = 0
+}
+
+/// Takes the contacts that the workers found. When that wakes a group, the pairs it brings are next.
+priv fn keep_contacts(mut s: Space, mut work: Work) {
+    work.wake.clear()
+    take_contacts(mut s, work.workers, work.jobs, work.start, mut work.wake)
+    while work.fresh.len() < work.used + work.jobs { work.fresh.push([]) }
+    for j in 0..work.jobs {
+        std.mem.swap(mut work.workers[j].manifolds, mut work.fresh[work.used + j])
     }
-    // A step with fewer shelves than one before it leaves none of the old contacts behind.
-    for j in used..fresh.len() { fresh[j].clear() }
-    work.spare = std.mem.replace(mut s.shelves, move fresh)
+    work.used += work.jobs
+    work.start = s.pairs.len()
+    // Waking puts the group's pairs at the end of the list, and its old contacts on shelf 0.
+    for b in work.wake { wake_body(mut s, b) }
 }
 
 /// Notes which contacts began and which ended.

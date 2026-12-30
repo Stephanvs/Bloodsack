@@ -31,6 +31,8 @@ Six rules of Blood are enough to begin.
 
 A game is one struct, the world. Each kind of data that things carry is a component, and the world has one `sack.Store` for each. A system is a function. Its parameters say which stores it reads and which it changes.
 
+A world holds data and no functions. That is what lets the engine save it, replay it, show it and share it between threads. If your game has to pick one of several functions, keep the choice in the world as an enum, and let one function answer it with a `match`. The compiler then tells you when a case has no answer.
+
 <!-- program: first -->
 ```blood
 namespace guide.first
@@ -432,6 +434,16 @@ test "Bay holds together" { assert sack.try_game<Bay>() == "" }
 A value that the system only reads is passed without `mut`, as `w.wind` is here. A module may also give the game one function that runs all its systems, as `phys2.step(mut w.phys, mut w.transform, mut cx)` does.
 
 `sack.design<Kitchen>().table()` prints every component and every system with what it reads and writes. `blood run design.main -- 30 0` does it for Swarm.
+
+Most games need no thought about threads. One with a thousand bodies or more moves its physics out of `fixed_update` into `heavy_update`, which runs right after it in the same step. There it says with `heavy(mut w)` where the large work of its modules belongs: between `phys3.begin_step` and `phys3.end_step`. What has to come after the physics in the same step goes behind `end_step`. In a window all threads then do the work together, and `main` stays the same. A test does it on one thread and ends in the same state. The doc comment of `sack.Game.heavy_update` shows the three lines. This test checks that the threads change nothing:
+
+```
+test "MyGame is the same on threads" {
+    provide { std.tasks.PoolTasks } { assert sack.same_on_threads<MyGame>() == "" }
+}
+```
+
+It starts threads, so `package.blood` has to allow that for tests, with the line `test_caps: [.Scheduler]`. A game that `sack new` made allows it already.
 
 ## 7. Say that something happened, and change the screen
 

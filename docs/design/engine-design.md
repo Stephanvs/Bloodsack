@@ -64,7 +64,7 @@ Every workspace pins Blood 0.0.27. The research was done with 0.0.25. The source
 | Stored function pointers cannot use `needs` | A list of systems cannot call engine services. | `blood guide language` |
 | Views cannot outlive their lender | A game cannot keep a reference into engine storage. It keeps a handle. | `blood guide ownership` |
 | One type cannot implement a generic trait twice | The world cannot answer for any component type, so a system cannot be generic over the world. | The compiler refused it. The fixture is `generic_trait_twice` |
-| Generic code cannot change a value that it made, unless the type is `std.Storable`, and that refuses a type that holds a function | Whatever starts a game for a type that it does not know does so inside `World.hold`, which the derive writes for the type. A world may hold functions, as `anim.Graph` does. | The compiler refuses it since 0.0.26 or 0.0.27. `hold_tests.blood` shows what still works |
+| Generic code cannot change a value that it made, unless the type is `std.Storable`, and that refuses a type that holds a function | Whatever starts a game for a type that it does not know does so inside `World.hold`, which the derive writes for the type. So a test asks nothing of a game. `sack.run` does ask for `std.Storable`, because of its threads, and a world meets that because it holds no functions. | The compiler refuses it since 0.0.26 or 0.0.27. `hold_tests.blood` shows what still works |
 | A package that another member depends on is no program | A program that others take code from is two packages, such as `anim_check` and `anim_check.cli`. `blood check` refuses a `main` with a `provide`, and misses one that only has `needs`. | `blood run` refused both |
 | A derive takes no type argument | A game cannot name its world where it declares a system. It declares one trait that names the world. | The compiler refused it. The fixture is `derive_with_type_argument` |
 
@@ -859,11 +859,25 @@ A package of the engine has no game, and a new function in it may have no test. 
 
 What is not promised: the same floating point results on another kind of processor, or from another version of the compiler.
 
+**A world holds data and no functions.** Data can be saved, compared, replayed, shown and given to threads. A function can do none of that: Blood cannot write it down, and it does not let a value with one cross to a thread, because a function may reach a service. So the derive refuses a function in a component, in a part and in a world, wherever it hides. It reads the types down to their private fields, through lists, buffers and types with a rule, also in another package, and names the way there, such as `minds.plan.steps`. When the type belongs to another package, the author of the game cannot change it, so the message names that package and says what to keep in its place. A game that has to pick a function keeps an enum in its world and answers it in one function with a `match`, which the compiler checks for completeness.
+
+The state machines of `engine/anim` broke this rule at first. Each way out of a state held a function that said whether it was open. Such a game compiled and all its tests passed, but it could not be saved, and `sack.run` refused it as soon as threads came in. Now a way out names questions from an enum of the game, and the game answers them:
+
+```blood
+let _ = graph.step(mut machine, mut animator.player, time.dt) { ask =>
+    match ask { .Jumps => input.pressed(.Space), .Walks => speed > 0.1, .Stops => speed <= 0.1 }
+}
+```
+
+A comparison such as "speed above 0.1" is not data of its own, because the game would then have two ways to say one thing. A dump and a message name the question. A snapshot leaves the graph out, because `start` builds it from the same code. It keeps the names of the states, and it is refused when the game's graph lacks one of them.
+
+**A game that cannot be started is found.** `sack.headless` asks less of a game than `sack.run`, `platform.play` and `replay.film` do, so a game can pass all its tests and still not start. `python3 tools/core/starts.py` finds every `impl sack.Game` under `examples/` by itself. It runs five pictures of each with `sack.run` and a host without a window, and compiles the other two. It does the same for the games of the engine that hold a game, such as `net.Solo<G>`. `--prove` gives it three games that cannot be started, and it must name each.
+
 **Ids.** `Entities.new()` is a pure function, so two calls give two equal values, and their ids are equal too. No engine code can tell them apart. Blood 0.0.25 does not let a function see where it was called from either (`std.dbg_site` is refused outside `dbg`). This is also what one wants for a clone, a restored snapshot, a replay, or a client beside its server, which must agree on what an id names. A program with two different worlds gives them numbers, `sack.Entities.numbered(1)`. The number is in the id, in 8 bits that the generation does not need, so it costs nothing. An id of another number is never alive, and no store has it. A slot whose 16,777,215 generations are used up is not used again.
 
 **Mistakes are safe, and they are named.** A component given to an entity that is not alive is dropped when the running hook returns. `Entities.problems` says what was given to whom and why it was dropped. An entity that dies in the same hook is no mistake.
 
-**One place collects what every package refused.** `cx.problems` keeps each line once, with the package that says so and the step in which it came up first. The engine puts its own lines there: something given to an entity that is not alive, a parent that is gone or that would close a circle, and a kill in `draw`. A package passes on its list at the end of its step function, with one call, and the game writes nothing. The desktop host prints a new line once. A packed game is silent, because its player can do nothing about it, unless it is started with `--problems`. Nothing in a game can read the lines, so no game depends on them. They are in no snapshot, and a run that goes back in time does not say them again. A network client that runs a step again notes what is new in it, because the first run had not seen the input of the other players yet.
+**One place collects what every package refused.** `cx.problems` keeps each line once, with the package that says so and the step in which it came up first. The engine puts its own lines there: something given to an entity that is not alive, a parent that is gone or that would close a circle, and a kill in `draw`. A package passes on its list at the end of its step function, with one call, and the game writes nothing. Something that is missing is no mistake at once, because what a hook spawns exists only when the hook has returned. A cutscene may spawn the camera that its first shot shows. So a package keeps a `sack.Missing`, and says so only when the thing is still missing the next time it looks, in a later hook. The physics, the cloth, the cameras and the animation do. The other packages name nothing that can still come: their numbers are answers of an `add` that has happened. A test that gave no files has no asset folder, so there a missing file is no mistake: `cx.files.has_folder()` says so. The desktop host prints a new line once. A packed game is silent, because its player can do nothing about it, unless it is started with `--problems`. Nothing in a game can read the lines, so no game depends on them. They are in no snapshot, and a run that goes back in time does not say them again. A network client that runs a step again notes what is new in it, because the first run had not seen the input of the other players yet.
 
 **`sack.try_game<Game>()` is the one test that every game has.** It plays random input twice, and once more from a snapshot in the middle, and answers with text that is empty when all is well. A failing test prints the start of that text, and nothing of a list. So the gravest line comes first, and the lines are short. Now and then the window loses the focus for five frames. A game that waits meanwhile, as every game of `sack new` does, is still played to the end. It has a verb for a name because it plays. In every package, `x.problems()` is a list that is there already.
 
@@ -922,16 +936,51 @@ Six ways to join three stores were measured in a lab copy, in cycles for each en
 
 The last two are built together. A join visits the same entities in the same order as before, and the design tool prints the same bytes for Swarm. Stores that are kept in one order would be faster still, but every add and remove would need all of them. Most of the gain came from somewhere else. `sack.touching` sorted all cells and every answer. It now counts the shapes into buckets, and `sack.TouchFinder` keeps the memory. `Ctx.recycle` takes the last picture back, so that the next one is drawn into its memory.
 
-**Threads.** A join over 100,000 entities was split into 16 parts on Blood's task pool in a lab program, with the same sum as on one thread.
+**Heavy work goes to all threads, and a hook does not know.** Blood lets only `main` and a test provide threads, and a hook has no `needs`. `engine/refusals/hook_provides_threads.blood` and `hook_needs_threads.blood` try both. So the engine calls the module, and not the other way round. A module cuts its work into rounds: what has to happen in order, then pieces that can be done in any order. Its part has a `sack.Crew`, and it implements the pure functions of `sack.Heavy`. `share` goes on to the next round and says how many pieces there are, `trade` puts a piece on a desk, and `work` does it. A desk is an empty world, because that is the one type that both the engine and the game's derive know. `sack.run` hands the desks to the threads, and makes no more of them than can work at once. Without threads the same rounds run one piece after the other, on one empty part. So all the work is done when `heavy(mut w)` returns, and both ways end in the same bits.
+
+```blood
+fn heavy_update(mut w: Town, mut cx: sack.Ctx, heavy: (mut Town) -> ()) {
+    phys3.begin_step(mut w.phys, w.transform, mut cx)
+    heavy(mut w)
+    phys3.end_step(mut w.phys, mut w.transform, mut cx)
+}
+```
+
+`heavy_update` runs right after `fixed_update` in every step, and the two are one hook in two parts: the events and states are set out once before both, and what they queued takes effect once after both. At first `heavy_update` stood in the place of `fixed_update`. A game that had one and added the other would have lost the first without a word. When a step runs twice in one hook, in one call or in two halves, or one half runs without the other, `cx.problems` says so. `sack.Crew` does that for every module. It adds up the seconds that a module moved on in one hook, so parts of a step, a step of no time in a pause and a game that runs three times as fast on purpose are no mistakes.
+
+What a system writes into a transform or a body between the two halves counts, as if it had written it after `end_step`. The first half has read the components by then, so `end_step` compares each with what was read, and leaves alone what is no longer the same. At first it wrote over them. A push was then lost without a word for a body that was awake, and worked for one that slept.
+
+Nothing else changes in a game. Its `main` is the same, because `platform.Native` brings the threads. A test and a network session do the work on one thread. `sack.same_on_threads<Town>()` plays a game both ways and compares the states, and says so when nothing was shared out. At first `heavy` did nothing in a test, and `end_step` did the work. A ray between the two then saw another world in a test than in a window, and a recording ended differently from the run it was made of.
+
+| Design | For | Against |
+|---|---|---|
+| A. The engine calls pure functions of the module, on empty worlds | `main` names no thread, and nothing can be forgotten that changes the result | The step of a module must be able to stop at each round. A world needs a small default for every field, or its work stays on one thread, and `cx.problems` says so |
+| B. A service of the engine that takes the piece as a closure | A module would write a loop | Refused: `worker_violation`. A closure that came in as an argument does not cross to a thread, and a service cannot say that it may (`fn_type_from`) |
+| C. A service with a generic function | One service for all modules | Refused in 0.0.25 and in 0.0.27: `not_built_yet` |
+| D. A trait with the type of the worker as a parameter | No empty worlds | `play<Town>("town")` would have to name that type too |
+| E. `main` hands the work of each module to `play` | Built first, about 70 lines | A second way to start a game, and `main` names every module with heavy work |
+| F. Each worker behind a lock in the world | Pieces stay where they are | A lock is linear, so the world would be too |
+
+| Boxes that rain on a floor | One thread | 32 threads |
+|---|---|---|
+| 300 | 0.30 ms | 0.33 ms |
+| 600 | 0.82 ms | 0.93 ms |
+| 1,000 | 1.75 ms | 1.67 ms |
+| 1,500 | 3.36 ms | 2.52 ms |
+| 3,000 | 9.55 ms | 5.37 ms |
+
+These are whole frames of `phys3_check.crowd`, the medians of three runs. They were taken with the work shared out from 600 bodies on. `phys3` now does that from 1,000 awake bodies on, where it begins to pay, so a small game pays nothing.
+
+**Threads inside a join.** A join over 100,000 entities was split into 16 parts on Blood's task pool in a lab program, with the same sum as on one thread.
 
 | Work for each entity | One thread | 16 parts |
 |---|---|---|
 | Two additions | 65 µs | 21 µs |
 | An angle, a sine, a cosine and a root | 3,461 µs | 571 µs |
 
-It is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
+Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 26 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 35 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -944,7 +993,7 @@ Saltglass is a game of 2,909 lines with 59 stores and 67 systems, written to fin
 | 53 | 17 | 11 to 12 million | not measured |
 | 59 | 11 | 6 to 7 million | 0.6 million |
 | 75 | 30 | not measured | 1.2 million |
-| 150 | 60 | not measured | 2.4 million |
+| 150 | 60 | not measured | 2.4 million, and 3.0 million since the threads and the search for functions |
 
 The first two rows of the column "before" are from the game's author, and the other numbers are from generated worlds. The budget is 60 million. A world that would not fit is refused before the derive begins, with its number of stores and three things that a game's author can do.
 
@@ -1285,9 +1334,9 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,857 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 1,928 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
-| What the engine's shape forbids | `sh engine/refusals.sh` | All 62 cases are refused as expected |
+| What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
 | The `retained-scene` sketch | `blood check` and `blood test` in [`sketches/retained-scene/`](sketches/retained-scene/) | Check passes. 15 tests pass |
 | A hook that reads the clock | A `Game` impl whose `update` calls `std.sys.Clock.now()` | Refused: `service_wiring` |
@@ -1303,12 +1352,14 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Kills, events and states change nothing the design tool prints for Swarm | The same command at commit `97584e7` and after the change, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 | A declared output that a derive leaves out | A probe with `outputs: ["default", "impl sack.Dump for {T}"]` on `sack.Part` | Refused: "missing declared @deriver output" |
 | A kill in `draw` | An engine test with a hook that adds to `cx.kills` in `draw` | Nothing dies, and `Kills.problems` names the entity and the hooks that may kill |
-| The example games depend on their input only | `python3 tools/core/pure.py` | 30 games in 20 packages are pure. The harbour cannot be proven, because Blood's image decoder looks at the capacity of its buffer |
+| The example games depend on their input only | `python3 tools/core/pure.py` | 36 games in 22 packages are pure. The harbour and the three games of the guide in `examples/asset_check` cannot be proven, because Blood's image decoder looks at the capacity of its buffer |
 | The purity check finds what it should | `python3 tools/core/pure.py --prove` | Six games that leak are caught at their marked lines, and a seventh is not |
-| Every system is called | `python3 tools/core/systems.py` | Hooks reach all 164 systems of 20 packages |
+| Every system is called | `python3 tools/core/systems.py` | Hooks reach all 168 systems of 22 packages |
 | A forgotten system is found | `python3 tools/core/systems.py --prove` | One of three systems is named, at its line |
-| The guide's programs work | `python3 docs/guide.py` | 10 programs pass with 17 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 26 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| Every example game can be started | `python3 tools/core/starts.py` | 40 games in 22 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
+| A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
+| The guide's programs work | `python3 docs/guide.py` | 11 programs pass with 19 tests, and 5 mistakes are refused with the text on the page |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 35 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

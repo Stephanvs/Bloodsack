@@ -65,7 +65,7 @@ pub struct Want {
 }
 
 /// What went wrong, and what to do about it.
-@derive(Eq, Show)
+@derive(Eq, Show, sack.Saved)
 pub struct Problem {
     /// The asset's path, or the name of the call that was refused.
     pub path: str
@@ -74,14 +74,30 @@ pub struct Problem {
 
 /// Every asset of a game. It is a resource: put `pub assets: assets.Assets = assets.Assets.new()` in
 /// the world.
+///
+/// A snapshot has the list of assets and how far each was, and not what is in them. When a run goes on, its
+/// handles are right, and what this store has loaded already stays. The rest is read again: what had been
+/// loaded then and is not here, and what was on its way.
+@derive(sack.Saved)
 pub struct Assets {
+    /// Entries that have work to do, in the order they get it.
+    @sack.Saved(skip: "a restore asks for the files again")
+    @sack.Saved(skip: "a restore asks for the files again")
+    /// How many requests there were.
+    @sack.Saved(skip: "the store that runs goes on counting")
+    /// Requests that went to `sack.Files` and have no answer yet.
+    @sack.Saved(skip: "a restore asks for the files again")
+    /// Files whose hash was taken lately, so that ten images of one model read it once.
+    @sack.Saved(skip: "what is on the disk now")
     /// Uses a baked file without comparing it with its source. Set it in a game that is released. Without
     /// it the store reads the source of every baked file once, takes its hash, and loads the source when
     /// it is newer. Where there is no source, as in a player's copy, the baked file is used as it is.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub trust_baked: bool = false
     /// Looks for files that changed while the game runs, and loads them again. For development. `exchange`
     /// reads the files of the loaded assets in turn, two in each step, and compares hashes. So a folder of
     /// 100 files is looked through in a second, and a change shows up without any help from the system.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub watch: bool = false
     /// The most memory the assets may take, in bytes, with the files that are being read. 0 is no limit.
     ///
@@ -89,18 +105,26 @@ pub struct Assets {
     /// the last `in_flight` frames, nor what such an asset needs, nor what is being loaded. When only those
     /// are left, new assets wait, and `problems` says so. An asset that was never touched goes first. So with
     /// a limit, touch in each frame what the frame shows, also while it is still on its way.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub limit: u64 = 0
     /// How many frames the graphics card may be behind. What a frame used stays until it is done with it.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub in_flight: u64 = 3
     /// Hands packed pictures over in blocks, as the graphics card takes them. `format` of the texture then says
     /// which kind. Without it the store unpacks them to plain pixels, so that code which knows nothing of
     /// blocks goes on working. Set it before the first `load`.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub blocks: bool = false
     /// Lists loaded pictures and shapes for `take_uploads`. Set it when a renderer takes them from there.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub track_uploads: bool = false
     /// Hands the vertices of models over in their small form, which takes less than half the memory of the card.
     /// `Grid` says what a shader does with it.
+    @sack.Saved(skip: "a setting of the store that runs")
     pub small_uploads: bool = false
+    @sack.Saved(skip: "for the graphics card, which goes on")
+    /// Requests up to this turn are from before a run was taken back.
+    @sack.Saved(skip: "a restore gives a newer one, see `go_back`")
     // private state
 }
 
@@ -175,11 +199,14 @@ pub struct Exchange {
 
 /// A game's whole part in loading. It sends what the store wants to the host, takes in the files that came,
 /// and does a slice of the work. Call it once a step, before the systems that use the assets:
-/// `w.assets.exchange(mut cx.files)`.
+/// `w.assets.exchange(mut cx.files, mut cx.problems)`.
+///
+/// What `problems` of the store says goes to `cx.problems` too, so the terminal and a test show it. A test
+/// without files, such as `sack.try_game`, does not hear of the files that are missing.
 ///
 /// The host reads the files on a thread of its own, so nothing here waits for a disk. Files arrive as part
 /// of a frame, so a run that is played back gets the same answers in the same steps.
-pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, how: Exchange = Exchange {})
+pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.Problems, how: Exchange = Exchange {})
 
 /// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame, or let
 /// `exchange` do it.
@@ -846,7 +873,7 @@ pub fn Assets.upload_bytes(a: Assets, u: Upload) -> Vec<u8>
 pub const BAKE_VERSION: u32 = 2
 
 /// What kind of asset a file or a handle is.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, sack.Saved)
 pub enum Kind { Model, Color, Data, Sound, Sheet, Light, Material, List, Text, Bytes }
 
 /// Where the baked form of a file goes: `hero.png` as a `ColorTexture` is `hero.png.color.baked`.
@@ -882,7 +909,7 @@ pub struct BakedInfo {
 }
 
 /// A file that an asset was made from, and the `xxh64` of its bytes with seed 0.
-@derive(Eq, Show)
+@derive(Eq, Show, sack.Saved)
 pub struct SourceFile { pub path: str, pub hash: u64 }
 
 /// How to bake.

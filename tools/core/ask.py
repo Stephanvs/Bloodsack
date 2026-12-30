@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-GAME = re.compile(r"^impl sack\.Game for (\w+)", re.M)
+GAME = re.compile(r"^(?:namespace ([\w.]+)|impl sack\.Game for (\w+) )", re.M)
 
 
 def blood(db, *args, cwd="."):
@@ -32,6 +32,21 @@ def sources(folder):
                 yield path.replace("\\", "/"), f.read()
 
 
+def games_of(folder):
+    """The games of a package outside of its tests, each with its namespace."""
+    out = []
+    for path, text in sources(folder):
+        if path.endswith(("_tests.blood", "_bench.blood")):
+            continue
+        space = ""
+        for m in GAME.finditer(text):
+            if m.group(1):
+                space = m.group(1)
+            else:
+                out.append(f"{space}.{m.group(2)}")
+    return out
+
+
 ASKED = {}
 
 
@@ -53,7 +68,7 @@ def games_in(folder):
     out = []
     for name in sorted(os.listdir(folder)):
         path = f"{folder}/{name}"
-        if os.path.isdir(path) and any(GAME.search(text) for file, text in sources(path) if not file.endswith(("_tests.blood", "_bench.blood"))):
+        if os.path.isdir(path) and games_of(path):
             out.append(path)
     return out
 

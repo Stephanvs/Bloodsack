@@ -18,8 +18,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Name, file, what is there, what is there instead, the test file that must notice.
+# Name, file, what is there, what is there instead, the test file that must notice. A file without a folder is in
+# engine/sack. With one, such as `phys3/part.blood`, it is in that package, and so are its tests.
 BREAKS = [
+    ("a piece of physics is not done", "phys3/part.blood", "{ run_job(p.space, mut desk.space.work.hand) }", "{}", "heavy"),
+    ("the first hook is lost", "game.blood", "    Game.fixed_update(mut world, mut cx)\n", "", "heavy"),
+    ("work is left for the end of the step", "game.blood", "{ fixed_step_with(mut world, mut cx, tick) { mut w => World.work_alone(mut w) } }", "{ fixed_step_with(mut world, mut cx, tick) { mut _w => () } }", "heavy"),
+    ("the second module does the pieces of the first", "world.blood", "$third - $before) } else { $trade }", "$third) } else { $trade }", "heavy"),
     ("alive ignores the generation", "entity.blood", "es.live[at] && es.gens[at] == e.gen", "es.live[at]", "ids"),
     ("the numbers of worlds are dropped", "entity.blood", "Entities { world: world.to_u32() << GEN_BITS }", "Entities {}", "ids"),
     ("a dead entity keeps what it was given", "store.blood", "        if !es.alive(e) { s.remove(e) }\n", "", "ids"),
@@ -44,6 +49,11 @@ BREAKS = [
     ("the trial never comes back to the window", "trial.blood", "[.FocusGained]", "[]", "trial"),
     ("a gate that is asked early hides a system", "design.blood", "FEW_GATES: u64 = 10", "FEW_GATES: u64 = 0", "design"),
     ("a store takes the first id for one of its world", "store.blood", "{ gen >> GEN_BITS == 0 } else", "{ false } else", "ids"),
+    ("a push between the halves of a step is lost", "phys3/part.blood", "if same_vec(x.velocity, was.said.velocity) { x.velocity = velocity }", "x.velocity = velocity", "heavy"),
+    ("what is missing is a mistake at once", "problems.blood", "    m.before.contains(line)\n", "    true\n", "problems"),
+    ("a second look in one hook counts", "problems.blood", "    if hook == m.hook && hook > 0 { return }\n", "", "problems"),
+    ("a step that runs twice is no mistake", "heavy.blood", "if c.whole && c.moved > cx.time.dt * 1.001 {", "if false {", "heavy"),
+    ("a restore counts the hooks anew", "snapshot.blood", "    cx.run.hooks = hooks\n", "", "heavy"),
     ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
     ("a grandchild is carried before its parent", "links.blood", "{ moved.push(l.order[i]) }", "{}", "links"),
 ]
@@ -64,15 +74,23 @@ def blood(folder, *args):
     return run.returncode, run.stdout
 
 
-def workspace(folder):
-    """A workspace with nothing but the engine's core."""
+def split(file):
+    """The package and the file in it: `phys3/part.blood`, and `world.blood` for the core."""
+    package, _, name = file.rpartition("/")
+    return package or "sack", name
+
+
+def workspace(folder, packages=("sack",)):
+    """A workspace with nothing but the engine's core, and these packages on top of it."""
     os.makedirs(folder)
-    shutil.copytree(f"{ROOT}/engine/sack", f"{folder}/sack")
+    members = sorted({"sack", *packages})
+    for package in members:
+        shutil.copytree(f"{ROOT}/engine/{package}", f"{folder}/{package}")
     shutil.copy(f"{ROOT}/package.lock", folder)
     with open(f"{ROOT}/workspace.blood", encoding="utf-8") as f:
         pin = re.search(r'toolchain: "(.*?)"', f.read()).group(1)
     with open(f"{folder}/workspace.blood", "w") as f:
-        f.write(f'Workspace {{\n    toolchain: "{pin}"\n    members: ["sack"]\n}}\n')
+        f.write(f'Workspace {{\n    toolchain: "{pin}"\n    members: [{", ".join(f'"{m}"' for m in members)}]\n}}\n')
 
 
 def refused(folder, changes):
@@ -100,14 +118,15 @@ def refused(folder, changes):
 
 def lane(folder, breaks):
     """What went unnoticed among `breaks`, each tried in the workspace `folder`."""
-    workspace(folder)
+    workspace(folder, {split(b[1])[0] for b in breaks})
     wrong = []
-    for tests in sorted({b[4] for b in breaks}):
-        code, out = blood(folder, "test", f"sack/{tests}_tests.blood")
+    for package, tests in sorted({(split(b[1])[0], b[4]) for b in breaks}):
+        code, out = blood(folder, "test", f"{package}/{tests}_tests.blood")
         if code != 0:
-            return [f"{tests}_tests.blood fails without any break, so nothing can be learned from it:\n{out[:1200]}"]
+            return [f"{package}/{tests}_tests.blood fails without any break, so nothing can be learned from it:\n{out[:1200]}"]
     for name, file, old, new, tests in breaks:
-        path = f"{folder}/sack/{file}"
+        package, inside = split(file)
+        path = f"{folder}/{package}/{inside}"
         with open(path, encoding="utf-8") as f:
             whole = f.read()
         if whole.count(old) != 1:
@@ -115,7 +134,7 @@ def lane(folder, breaks):
             continue
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(whole.replace(old, new))
-        _code, out = blood(folder, "test", f"sack/{tests}_tests.blood")
+        _code, out = blood(folder, "test", f"{package}/{tests}_tests.blood")
         failed = re.search(r"failed=(\d+) skipped=\d+ refused=(\d+)", out)
         if not failed or failed.group(2) != "0":
             wrong.append(f"{name}: the broken engine does not compile, so this proves nothing:\n{out[:1200]}")
@@ -140,7 +159,7 @@ def main():
     jobs = min(int(os.environ.get("JOBS", "3")), max(len(breaks), 1))
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(jobs) as pool:
         # Breaks with the same test file go to one lane, so that each lane compiles as little as it can.
-        breaks.sort(key=lambda b: b[4])
+        breaks.sort(key=lambda b: (split(b[1])[0], b[4]))
         size = max(-(-len(breaks) // jobs), 1)
         runs = [pool.submit(refused, f"{tmp}/refused", changes)] if changes else []
         runs += [pool.submit(lane, f"{tmp}/lane{n}", breaks[n * size:(n + 1) * size]) for n in range(jobs) if breaks]
