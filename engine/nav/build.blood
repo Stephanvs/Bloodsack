@@ -1,0 +1,363 @@
+/// Turns floors into a mesh: regions, their outlines, triangles, and then convex polygons. The order of
+/// the steps and the row-by-row regions follow Recast by Mikko Mononen (zlib licence).
+namespace nav
+
+/// A corner of a region's outline, in voxels.
+@derive(Copy, Eq)
+priv struct Knot {
+    priv x: i64
+    priv z: i64
+    priv y: i64
+    /// The region behind the edge that starts here, or 0 for a wall.
+    priv beyond: u32
+}
+
+/// Builds a mesh for characters with this body: `soup.build(nav.Body { radius: 0.5 }, cell: 0.25)`. The
+/// mesh covers only ground where the whole body fits.
+pub fn Soup.build(s: Soup, body: Body, detail: Detail = Detail {}) -> Mesh { mesh_floors(voxelize(s, body, detail), detail, (body.step / detail.rise).to_i64()) }
+
+/// The mesh over the floors. Corners at the same place are one point when their heights differ by at most
+/// `step` voxels.
+priv fn mesh_floors(f: Floors, detail: Detail, step: i64) -> Mesh {
+    let zone = regions(f, std.num.max(detail.chunk, 1).to_u64())
+    let points: Vec<math.Vec3> = []
+    let heights: Vec<i64> = []
+    let known: Map<(i64, i64), Vec<u32>> = Map.new()
+    let polygons: Vec<Vec<u32>> = []
+    let areas: Vec<u32> = []
+    let walls: Vec<(u32, u32)> = []
+    let done: Set<u32> = Set.new()
+    for i in 0..f.y.len() {
+        if zone[i] == 0 || done.contains(zone[i]) { continue }
+        let .Some(side) = edge_side(f, zone, i) else { continue }
+        let _ = done.insert(zone[i])
+        let raw = outline(f, zone, i, side)
+        let ring = simplify(raw, detail)
+        let triangles = triangulate(ring)
+        if triangles is .None {
+            // A strip so thin that its straightened walls would cross. Its voxel outline never does.
+            ring = straight_runs(raw)
+            triangles = triangulate(ring)
+        }
+        let .Some(pieces) = triangles else { continue }
+        let ids: Vec<u32> = []
+        for k in ring {
+            let here = known.get((k.x, k.z)) ?? []
+            let id = NONE
+            for h in here { if (heights[h.to_u64()] - k.y).abs() <= step { id = h } }
+            if id == NONE {
+                id = points.len().to_u32()
+                points.push(f.min.add(math.Vec3.new(k.x.to_f32() * detail.cell, k.y.to_f32() * detail.rise, k.z.to_f32() * detail.cell)))
+                heights.push(k.y)
+                here.push(id)
+                known.insert((k.x, k.z), move here)
+            }
+            ids.push(id)
+        }
+        for k in 0..ring.len() { if ring[k].beyond == 0 { walls.push((ids[k], ids[(k + 1) % ids.len()])) } }
+        for p in merge(ring, pieces) {
+            polygons.push([ids[c.to_u64()] for c in p])
+            areas.push(f.area[i])
+        }
+    }
+    join_polygons(points, polygons, areas, walls)
+}
+
+/// The floor behind one side, when it belongs to the walkable part.
+priv fn walk_to(f: Floors, i: u64, side: u64) -> Option<u64> {
+    let j = f.link[4 * i + side]
+    if j == NONE || !f.keep[j.to_u64()] { .None } else { .Some(j.to_u64()) }
+}
+
+/// One stretch of linked voxels in a row, while the row is being read.
+@derive(Copy)
+priv struct Run {
+    priv above: u32 = 0
+    priv touches: u32 = 0
+    priv mixed: bool = false
+    priv id: u32 = 0
+}
+
+/// Numbers the floors from 1 so that a region has one run of voxels per row. Such a region has no
+/// holes, so it has one outline. Regions end at chunk borders, which keeps polygons compact.
+priv fn regions(f: Floors, chunk: u64) -> Vec<u32> {
+    let out = Vec.filled<u32>(f.y.len(), 0)
+    let run_of = Vec.filled<u32>(f.y.len(), 0)
+    let touched: Vec<u32> = [0]
+    for z in 0..f.depth {
+        let runs: Vec<Run> = []
+        let lo = f.first[z * f.width].to_u64()
+        let hi = f.first[(z + 1) * f.width].to_u64()
+        for i in lo..hi {
+            if !f.keep[i] { continue }
+            let x = f.column[i].to_u64() % f.width
+            let joined = false
+            if x % chunk != 0 && walk_to(f, i, 2) is .Some(j) && f.area[j] == f.area[i] {
+                run_of[i] = run_of[j]
+                joined = true
+            }
+            if !joined {
+                run_of[i] = runs.len().to_u32()
+                runs.push(Run {})
+            }
+            if z % chunk != 0 && walk_to(f, i, 3) is .Some(j) && f.area[j] == f.area[i] {
+                let r = run_of[i].to_u64()
+                if runs[r].touches > 0 && runs[r].above != out[j] { runs[r].mixed = true }
+                runs[r].above = out[j]
+                runs[r].touches += 1
+                touched[out[j].to_u64()] += 1
+            }
+        }
+        for r in 0..runs.len() {
+            let own = runs[r].touches > 0 && !runs[r].mixed && touched[runs[r].above.to_u64()] == runs[r].touches
+            runs[r].id = if own { runs[r].above } else { touched.len().to_u32() }
+            if !own { touched.push(0) }
+        }
+        for t in 0..touched.len() { touched[t] = 0 }
+        for i in lo..hi { if f.keep[i] { out[i] = runs[run_of[i].to_u64()].id } }
+    }
+    out
+}
+
+/// The region behind one side of a voxel, 0 for a wall.
+priv fn beyond(f: Floors, zone: Vec<u32>, i: u64, side: u64) -> u32 { if walk_to(f, i, side) is .Some(j) { zone[j] } else { 0 } }
+
+priv fn edge_side(f: Floors, zone: Vec<u32>, i: u64) -> Option<u64> {
+    for side in 0..4 { if beyond(f, zone, i, side) != zone[i] { return .Some(side) } }
+    .None
+}
+
+/// Walks around a region with the region on the left, one knot per voxel side.
+priv fn outline(f: Floors, zone: Vec<u32>, start: u64, start_side: u64) -> Vec<Knot> {
+    let out: Vec<Knot> = []
+    let i = start
+    let side = start_side
+    while true {
+        let x = (f.column[i].to_u64() % f.width).to_i64()
+        let z = (f.column[i].to_u64() / f.width).to_i64()
+        out.push(Knot {
+            x: x + (if side < 2 { 1 } else { 0 })
+            z: z + (if side == 1 || side == 2 { 1 } else { 0 })
+            y: corner_height(f, i, side)
+            beyond: beyond(f, zone, i, side)
+        })
+        side = (side + 1) % 4
+        while beyond(f, zone, i, side) == zone[i] {
+            i = f.link[4 * i + side].to_u64()
+            side = (side + 3) % 4
+        }
+        if i == start && side == start_side { return out }
+    }
+    out
+}
+
+/// The highest of the floors that meet at the corner where a side starts.
+priv fn corner_height(f: Floors, i: u64, side: u64) -> i64 {
+    let back = (side + 3) % 4
+    let y = f.y[i]
+    for (a, b) in [(side, back), (back, side)] {
+        let j = f.link[4 * i + a]
+        if j == NONE { continue }
+        y = std.num.max(y, f.y[j.to_u64()])
+        let k = f.link[4 * j.to_u64() + b]
+        if k != NONE { y = std.num.max(y, f.y[k.to_u64()]) }
+    }
+    y.to_i64()
+}
+
+priv fn turn(a: Knot, b: Knot, c: Knot) -> i64 { (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x) }
+
+priv fn sign(x: i64) -> i64 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+/// The knots where an outline turns or where the region behind it changes.
+priv fn straight_runs(raw: Vec<Knot>) -> Vec<Knot> {
+    let n = raw.len()
+    [raw[i] for i in 0..n if must_stay(raw, i)]
+}
+
+priv fn must_stay(raw: Vec<Knot>, i: u64) -> bool {
+    let n = raw.len()
+    let before = raw[(i + n - 1) % n]
+    before.beyond != raw[i].beyond || turn(before, raw[i], raw[(i + 1) % n]) != 0
+}
+
+/// Straightens walls, and keeps a knot where the ground bends. A shared edge keeps every turn, so the
+/// regions on both sides agree on it. A wall is only ever moved inwards.
+priv fn simplify(raw: Vec<Knot>, d: Detail) -> Vec<Knot> {
+    let n = raw.len()
+    let fixed: Vec<u64> = []
+    for i in 0..n {
+        let before = raw[(i + n - 1) % n]
+        if before.beyond != raw[i].beyond || (raw[i].beyond != 0 && must_stay(raw, i)) { fixed.push(i) }
+    }
+    if fixed.is_empty() {
+        let lo: u64 = 0
+        let hi: u64 = 0
+        for i in 0..n {
+            if (raw[i].x, raw[i].z) < (raw[lo].x, raw[lo].z) { lo = i }
+            if (raw[i].x, raw[i].z) > (raw[hi].x, raw[hi].z) { hi = i }
+        }
+        fixed = [std.num.min(lo, hi), std.num.max(lo, hi)]
+    }
+    let out: Vec<Knot> = []
+    for k in 0..fixed.len() {
+        let from = fixed[k]
+        let to = if k + 1 < fixed.len() { fixed[k + 1] } else { fixed[0] + n }
+        out.push(raw[from])
+        straighten(raw, from, to, d, mut out)
+    }
+    out
+}
+
+/// Adds the knots between `from` and `to` that a straight edge would miss by too much.
+priv fn straighten(raw: Vec<Knot>, from: u64, to: u64, d: Detail, mut out: Vec<Knot>) {
+    if to < from + 2 { return }
+    let n = raw.len()
+    let a = raw[from % n]
+    let b = raw[to % n]
+    let dx = (b.x - a.x).to_f64()
+    let dz = (b.z - a.z).to_f64()
+    let length = (dx * dx + dz * dz).sqrt()
+    // Both regions of a shared edge must choose the same knot, so ties go by position, not by order.
+    let forward = (a.x, a.z) < (b.x, b.z)
+    let worst: f64 = 0.0
+    let at: Option<u64> = .None
+    for s in 1..to - from {
+        let i = if forward { from + s } else { to - s }
+        let p = raw[i % n]
+        let left = if length > 0.0 { turn(a, b, p).to_f64() / length } else { 1000.0 }
+        let along = if length > 0.0 { ((p.x - a.x).to_f64() * dx + (p.z - a.z).to_f64() * dz) / (length * length) } else { 0.0 }
+        let sag = (p.y.to_f64() - (a.y.to_f64() + (b.y - a.y).to_f64() * along)).abs() * d.rise.to_f64()
+        let miss: f64 = 0.0
+        if a.beyond == 0 && (left > 0.0 || -left > d.cut.to_f64()) { miss = left.abs() }
+        if sag > d.bend.to_f64() { miss = std.f64.max(miss, sag / d.cell.to_f64()) }
+        if miss > worst + 0.000001 {
+            worst = miss
+            at = .Some(i)
+        }
+    }
+    let .Some(i) = at else { return }
+    straighten(raw, from, i, d, mut out)
+    out.push(raw[i % n])
+    straighten(raw, i, to, d, mut out)
+}
+
+/// Cuts an outline into triangles, shortest cut first. `None` when the outline crosses itself.
+priv fn triangulate(ring: Vec<Knot>) -> Option<Vec<Vec<u32>>> {
+    if ring.len() < 3 || crosses_itself(ring) { return .None }
+    let left: Vec<u32> = [i.to_u32() for i in 0..ring.len()]
+    let out: Vec<Vec<u32>> = []
+    while left.len() > 3 {
+        let n = left.len()
+        let best: Option<u64> = .None
+        let least = std.i64.MAX
+        for i in 0..n {
+            let a = ring[left[(i + n - 1) % n].to_u64()]
+            let c = ring[left[(i + 1) % n].to_u64()]
+            let length = (c.x - a.x) * (c.x - a.x) + (c.z - a.z) * (c.z - a.z)
+            if length < least && is_ear(ring, left, i) {
+                least = length
+                best = .Some(i)
+            }
+        }
+        let .Some(i) = best else { return .None }
+        out.push([left[(i + n - 1) % n], left[i], left[(i + 1) % n]])
+        let rest: Vec<u32> = [left[k] for k in 0..n if k != i]
+        left = rest
+    }
+    if turn(ring[left[0].to_u64()], ring[left[1].to_u64()], ring[left[2].to_u64()]) <= 0 { return .None }
+    out.push(left)
+    .Some(out)
+}
+
+priv fn is_ear(ring: Vec<Knot>, left: Vec<u32>, i: u64) -> bool {
+    let n = left.len()
+    let a = ring[left[(i + n - 1) % n].to_u64()]
+    let b = ring[left[i].to_u64()]
+    let c = ring[left[(i + 1) % n].to_u64()]
+    if turn(a, b, c) <= 0 { return false }
+    for k in 2..n - 1 {
+        let p = ring[left[(i + k) % n].to_u64()]
+        if turn(a, b, p) >= 0 && turn(b, c, p) >= 0 && turn(c, a, p) >= 0 { return false }
+    }
+    true
+}
+
+/// True when two edges of the outline touch anywhere but at a corner they share.
+priv fn crosses_itself(ring: Vec<Knot>) -> bool {
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        for j in i + 1..n {
+            let c = ring[j]
+            let d = ring[(j + 1) % n]
+            if j == i + 1 || (j + 1) % n == i {
+                let (p, q, r) = if j == i + 1 { (a, b, d) } else { (c, a, b) }
+                // Neighbouring edges cross only when the second folds back over the first.
+                if turn(p, q, r) == 0 && (q.x - p.x) * (r.x - q.x) + (q.z - p.z) * (r.z - q.z) < 0 { return true }
+                continue
+            }
+            if std.num.max(a.x, b.x) < std.num.min(c.x, d.x) || std.num.max(c.x, d.x) < std.num.min(a.x, b.x) { continue }
+            if std.num.max(a.z, b.z) < std.num.min(c.z, d.z) || std.num.max(c.z, d.z) < std.num.min(a.z, b.z) { continue }
+            let one = sign(turn(a, b, c)) * sign(turn(a, b, d))
+            let two = sign(turn(c, d, a)) * sign(turn(c, d, b))
+            if one <= 0 && two <= 0 { return true }
+        }
+    }
+    false
+}
+
+/// Joins triangles into convex polygons by taking out the longest cuts first.
+priv fn merge(ring: Vec<Knot>, triangles: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    let polys = triangles.clone()
+    let cuts: Vec<(i64, u32, u32)> = []
+    let n = ring.len().to_u32()
+    for t in triangles {
+        for k in 0..3 {
+            let a = t[k]
+            let b = t[(k + 1) % 3]
+            if a > b || b == a + 1 || (a == 0 && b == n - 1) { continue }
+            let p = ring[a.to_u64()]
+            let q = ring[b.to_u64()]
+            cuts.push((-((p.x - q.x) * (p.x - q.x) + (p.z - q.z) * (p.z - q.z)), a, b))
+        }
+    }
+    cuts.sort()
+    for (_, a, b) in cuts {
+        let .Some(p) = with_edge(polys, a, b) else { continue }
+        let .Some(q) = with_edge(polys, b, a) else { continue }
+        let joined: Vec<u32> = []
+        push_from(polys[p], b, mut joined)
+        push_from(polys[q], a, mut joined)
+        if !is_convex(ring, joined) { continue }
+        polys[p] = joined
+        polys[q] = []
+    }
+    polys.retain { p => p.len() > 0 }
+    polys
+}
+
+priv fn with_edge(polys: Vec<Vec<u32>>, a: u32, b: u32) -> Option<u64> {
+    for p in 0..polys.len() {
+        let n = polys[p].len()
+        for i in 0..n { if polys[p][i] == a && polys[p][(i + 1) % n] == b { return .Some(p) } }
+    }
+    .None
+}
+
+/// Appends a polygon's corners from `start` on, without the last one.
+priv fn push_from(poly: Vec<u32>, start: u32, mut out: Vec<u32>) {
+    let n = poly.len()
+    let at: u64 = 0
+    for i in 0..n { if poly[i] == start { at = i } }
+    for i in 0..n - 1 { out.push(poly[(at + i) % n]) }
+}
+
+priv fn is_convex(ring: Vec<Knot>, poly: Vec<u32>) -> bool {
+    let n = poly.len()
+    for i in 0..n {
+        if turn(ring[poly[i].to_u64()], ring[poly[(i + 1) % n].to_u64()], ring[poly[(i + 2) % n].to_u64()]) < 0 { return false }
+    }
+    true
+}

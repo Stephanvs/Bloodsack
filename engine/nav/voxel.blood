@@ -1,0 +1,342 @@
+/// Turns triangles into the floors a character can stand on. The steps, solid slabs per column, then
+/// floors with headroom, then links between neighbours, follow the design of Recast by Mikko Mononen
+/// (zlib licence). The code and the erosion by true distance are this package's own.
+namespace nav
+
+/// Triangles in no order: the level as the builder sees it. A triangle that is anticlockwise from
+/// above faces up and can be walked on.
+@derive(sack.Dump)
+pub struct Soup {
+    pub points: Vec<math.Vec3> = []
+    /// Three places in `points` per triangle.
+    pub triangles: Vec<u32> = []
+    /// The area number of each triangle.
+    pub areas: Vec<u32> = []
+    /// Which closed solid each triangle belongs to. 0, or a missing entry, is an open surface.
+    pub solids: Vec<u32> = []
+}
+
+/// Adds a triangle of an open surface.
+pub fn Soup.add_triangle(mut s: Soup, a: math.Vec3, b: math.Vec3, c: math.Vec3, area: u32) { push_triangle(mut s, [a, b, c], area, 0) }
+
+priv fn push_triangle(mut s: Soup, corners: Vec<math.Vec3>, area: u32, solid: u32) {
+    for p in corners {
+        s.triangles.push(s.points.len().to_u32())
+        s.points.push(p)
+    }
+    while s.solids.len() < s.areas.len() { s.solids.push(0) }
+    s.areas.push(area)
+    s.solids.push(solid)
+}
+
+/// Adds a closed shape, such as a rock or a wall. No floor is found inside it. `triangles` holds three
+/// places in `points` each, anticlockwise from outside.
+pub fn Soup.add_solid(mut s: Soup, points: Vec<math.Vec3>, triangles: Vec<u32>, area: u32) {
+    let solid: u32 = 1
+    for n in s.solids { solid = std.num.max(solid, n + 1) }
+    for t in 0..triangles.len() / 3 {
+        push_triangle(mut s, [points[triangles[3 * t + k].to_u64()] for k in 0..3], area, solid)
+    }
+}
+
+/// Adds a flat or sloped four-sided floor. Its corners are anticlockwise from above.
+pub fn Soup.add_quad(mut s: Soup, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, area: u32) {
+    s.add_triangle(a, b, c, area)
+    s.add_triangle(a, c, d, area)
+}
+
+priv fn point(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Adds a solid box. Its top can be walked on.
+pub fn Soup.add_box(mut s: Soup, lo: math.Vec3, hi: math.Vec3, area: u32) {
+    let corners: Vec<math.Vec3> = [
+        point(lo.x, lo.y, lo.z), point(hi.x, lo.y, lo.z), point(hi.x, lo.y, hi.z), point(lo.x, lo.y, hi.z),
+        point(lo.x, hi.y, lo.z), point(hi.x, hi.y, lo.z), point(hi.x, hi.y, hi.z), point(lo.x, hi.y, hi.z),
+    ]
+    s.add_solid(corners, [
+        0, 1, 2, 0, 2, 3, 4, 7, 6, 4, 6, 5,
+        0, 4, 5, 0, 5, 1, 1, 5, 6, 1, 6, 2,
+        2, 6, 7, 2, 7, 3, 3, 7, 4, 3, 4, 0,
+    ], area)
+}
+
+/// The size of the characters that will use a mesh.
+@derive(Copy, Eq, sack.Dump)
+pub struct Body {
+    /// How far the mesh keeps from walls and ledges.
+    pub radius: f32 = 0.4
+    /// The headroom a floor needs.
+    pub height: f32 = 1.8
+    /// The highest step it climbs without a jump.
+    pub step: f32 = 0.4
+    /// The steepest ground it walks on, in radians.
+    pub slope: f32 = 0.8
+}
+
+/// How finely a mesh is built.
+@derive(Copy, Eq, sack.Dump)
+pub struct Detail {
+    /// The side of a voxel in plan. Half the radius is a good start.
+    pub cell: f32 = 0.2
+    /// The height of a voxel.
+    pub rise: f32 = 0.1
+    /// How many voxels of walkable ground a straight wall may cut off.
+    pub cut: f32 = 1.5
+    /// How far a polygon's edge may leave the ground, in units.
+    pub bend: f32 = 0.2
+    /// Polygons end at multiples of this many voxels.
+    pub chunk: u32 = 32
+}
+
+/// The four sides of a column, anticlockwise in plan: +x, +z, -x, -z.
+priv const SIDE_X: [i64; 4] = [1, 0, -1, 0]
+priv const SIDE_Z: [i64; 4] = [0, 1, 0, -1]
+
+/// Every place in a level where a character can stand, one voxel each.
+priv struct Floors {
+    priv width: u64
+    priv depth: u64
+    priv min: math.Vec3
+    /// Column `c` has the floors `first[c]..first[c + 1]`, lowest first.
+    priv first: Vec<u32>
+    priv column: Vec<u32>
+    priv y: Vec<u32>
+    priv top: Vec<u32>
+    priv area: Vec<u32>
+    /// Four per floor: the floor one step away on each side, or `NONE`.
+    priv link: Vec<u32>
+    /// False where the character's body would touch a wall or hang over a ledge.
+    priv keep: Vec<bool>
+}
+
+/// A solid piece of one column, in voxels.
+@derive(Copy, Eq, Ord)
+priv struct Slab {
+    priv column: u32
+    /// The closed solid it is a face of, or 0. Cleared once the solids are filled.
+    priv solid: u32
+    priv lo: u32
+    priv hi: u32
+    /// The area plus one, or 0 when its top cannot be walked on.
+    priv top: u32
+    /// True for a face that looks down, so the inside of its solid is above it.
+    priv down: bool
+}
+
+/// Fills closed solids: between a face that looks down and the next face above it.
+priv fn fill_solids(mut slabs: Vec<Slab>) {
+    slabs.sort()
+    for i in 0..slabs.len() {
+        let s = slabs[i]
+        if s.solid != 0 && s.down && i + 1 < slabs.len() && slabs[i + 1].column == s.column && slabs[i + 1].solid == s.solid {
+            let above = slabs[i + 1]
+            slabs[i].hi = std.num.max(s.hi, above.hi)
+            slabs[i].top = above.top
+        }
+    }
+    for s in mut slabs { s.solid = 0 }
+}
+
+priv fn voxelize(s: Soup, body: Body, d: Detail) -> Floors {
+    let box = math.Aabb.EMPTY
+    for i in s.triangles { box = box.expand(s.points[i.to_u64()]) }
+    let empty = s.triangles.is_empty()
+    let min = if empty { math.Vec3.ZERO } else { box.min }
+    let width = if empty { 1 } else { std.num.max(std.f32.ceil((box.max.x - min.x) / d.cell - 0.001).to_u64(), 1) }
+    let depth = if empty { 1 } else { std.num.max(std.f32.ceil((box.max.z - min.z) / d.cell - 0.001).to_u64(), 1) }
+    let step = std.f32.floor(body.step / d.rise + 0.001).to_u32()
+    let height = std.f32.ceil(body.height / d.rise - 0.001).to_u32()
+
+    let slabs: Vec<Slab> = []
+    let steepest = std.f32.cos(body.slope)
+    for t in 0..s.areas.len() {
+        let a = s.points[s.triangles[3 * t].to_u64()].sub(min)
+        let b = s.points[s.triangles[3 * t + 1].to_u64()].sub(min)
+        let c = s.points[s.triangles[3 * t + 2].to_u64()].sub(min)
+        let normal = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+        let up = normal.y
+        let face = Slab { column: 0, solid: if t < s.solids.len() { s.solids[t] } else { 0 }, lo: 0, hi: 0, top: if up >= steepest { s.areas[t] + 1 } else { 0 }, down: up < 0.0 }
+        // A face on the border of two voxels belongs to the one behind it.
+        let inwards = point(normal.x, 0.0, normal.z).scale(-0.01 * d.cell)
+        slab_triangle(mut slabs, [a.add(inwards), b.add(inwards), c.add(inwards)], width, depth, d, face)
+    }
+    fill_solids(mut slabs)
+    slabs.sort()
+
+    let f = Floors { width, depth, min, first: [0], column: [], y: [], top: [], area: [], link: [], keep: [] }
+    let i: u64 = 0
+    for column in 0..width * depth {
+        let solid: Option<Slab> = .None
+        while i < slabs.len() && slabs[i].column.to_u64() == column {
+            let n = slabs[i]
+            i += 1
+            let .Some(below) = solid else {
+                solid = .Some(n)
+                continue
+            }
+            if n.lo > below.hi {
+                push_floor(mut f, below, n.lo, height)
+                solid = .Some(n)
+                continue
+            }
+            // A riser and the tread it leads to share a voxel. Within one step, the walkable one wins.
+            let close = std.num.max(n.hi, below.hi) - std.num.min(n.hi, below.hi) <= step
+            let top = if close { std.num.max(n.top, below.top) } else if n.hi > below.hi { n.top } else { below.top }
+            solid = .Some(Slab { hi: std.num.max(n.hi, below.hi), top, ..below })
+        }
+        if solid is .Some(last) { push_floor(mut f, last, NONE, height) }
+        f.first.push(f.y.len().to_u32())
+    }
+    link_floors(mut f, step, height)
+    erode(mut f, body.radius / d.cell)
+    f
+}
+
+priv fn push_floor(mut f: Floors, s: Slab, ceiling: u32, height: u32) {
+    if s.top == 0 || ceiling - s.hi < height { return }
+    f.column.push(s.column)
+    f.y.push(s.hi)
+    f.top.push(ceiling)
+    f.area.push(s.top - 1)
+}
+
+/// Adds one slab for every column the triangle touches.
+priv fn slab_triangle(mut out: Vec<Slab>, corners: Vec<math.Vec3>, width: u64, depth: u64, d: Detail, face: Slab) {
+    let (z0, z1) = voxel_span(corners, { p => p.z }, d.cell, depth)
+    for z in z0..=z1 {
+        let row = clip(clip(corners, { p => p.z - z.to_f32() * d.cell }), { p => (z + 1).to_f32() * d.cell - p.z })
+        if row.is_empty() { continue }
+        let (x0, x1) = voxel_span(row, { p => p.x }, d.cell, width)
+        for x in x0..=x1 {
+            let piece = clip(clip(row, { p => p.x - x.to_f32() * d.cell }), { p => (x + 1).to_f32() * d.cell - p.x })
+            if piece.is_empty() { continue }
+            let lo = std.f32.INFINITY
+            let hi: f32 = 0.0
+            for p in piece {
+                lo = std.f32.min(lo, p.y)
+                hi = std.f32.max(hi, p.y)
+            }
+            let from = std.f32.floor(lo / d.rise + 0.001).to_u32()
+            let to = std.f32.ceil(hi / d.rise - 0.001).to_u32()
+            out.push(Slab { column: (z * width + x).to_u32(), lo: from, hi: std.num.max(to, from), ..face })
+        }
+    }
+}
+
+/// The first and the last voxel that points cover on one axis. A shape that only touches the edge of
+/// a voxel does not cover it, and a flat one covers one voxel.
+priv fn voxel_span(points: Vec<math.Vec3>, along: math.Vec3 -> f32, cell: f32, count: u64) -> (u64, u64) {
+    let lo = std.f32.INFINITY
+    let hi: f32 = 0.0
+    for p in points {
+        lo = std.f32.min(lo, along(p))
+        hi = std.f32.max(hi, along(p))
+    }
+    let a = std.num.min(std.f32.floor(lo / cell + 0.001).to_u64(), count - 1)
+    let b = std.num.min(std.f32.ceil(hi / cell - 0.001).to_u64(), count)
+    (a, if b > a { b - 1 } else { a })
+}
+
+/// The part of a convex polygon where `inside` is not negative.
+priv fn clip(points: Vec<math.Vec3>, inside: math.Vec3 -> f32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for i in 0..points.len() {
+        let a = points[i]
+        let b = points[if i + 1 == points.len() { 0 } else { i + 1 }]
+        let da = inside(a)
+        let db = inside(b)
+        if da >= 0.0 { out.push(a) }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) { out.push(a.lerp(b, da / (da - db))) }
+    }
+    out
+}
+
+/// Links floors in neighbouring columns when the step between them is small and the headroom they
+/// share is enough. A link always goes both ways.
+priv fn link_floors(mut f: Floors, step: u32, height: u32) {
+    let n = f.y.len()
+    f.link = Vec.filled<u32>(4 * n, NONE)
+    f.keep = Vec.filled<bool>(n, true)
+    for i in 0..n {
+        for side in 0..4 {
+            let .Some(column) = beside(f, f.column[i].to_u64(), side) else { continue }
+            let least = NONE
+            for j in f.first[column].to_u64()..f.first[column + 1].to_u64() {
+                let gap = std.num.max(f.y[i], f.y[j]) - std.num.min(f.y[i], f.y[j])
+                let floor = std.num.max(f.y[i], f.y[j])
+                let ceiling = std.num.min(f.top[i], f.top[j])
+                if gap > step || ceiling < floor || ceiling - floor < height || gap >= least { continue }
+                least = gap
+                f.link[4 * i + side] = j.to_u32()
+            }
+        }
+    }
+    for i in 0..n {
+        for side in 0..4 {
+            let j = f.link[4 * i + side]
+            if j != NONE && f.link[4 * j.to_u64() + (side + 2) % 4] != i.to_u32() { f.link[4 * i + side] = NONE }
+        }
+    }
+}
+
+priv fn beside(f: Floors, column: u64, side: u64) -> Option<u64> {
+    let x = (column % f.width).to_i64() + SIDE_X[side]
+    let z = (column / f.width).to_i64() + SIDE_Z[side]
+    if x < 0 || z < 0 || x >= f.width.to_i64() || z >= f.depth.to_i64() { return .None }
+    .Some(z.to_u64() * f.width + x.to_u64())
+}
+
+/// Drops every floor voxel that has a point closer than `radius` voxels to a wall or a ledge. Each floor
+/// carries the offset to the nearest blocked voxel, and four sweeps pass the offsets on.
+priv fn erode(mut f: Floors, radius: f32) {
+    let n = f.y.len()
+    let far: i32 = 30000
+    let off: Vec<(i32, i32)> = Vec.filled<(i32, i32)>(n, (far, far))
+    for i in 0..n {
+        for side in 0..4 {
+            if f.link[4 * i + side] == NONE { closer(mut off, i, (SIDE_X[side].to_i32(), SIDE_Z[side].to_i32())) }
+        }
+    }
+    for _ in 0..2 {
+        for i in 0..n { pass_on(f, mut off, i, 2, 3) }
+        for k in 0..n { pass_on(f, mut off, n - 1 - k, 0, 1) }
+    }
+    let limit = (radius - 0.001).to_f64()
+    for i in 0..n {
+        let x = std.num.max(off[i].0.abs() - 1, 0).to_f64()
+        let z = std.num.max(off[i].1.abs() - 1, 0).to_f64()
+        f.keep[i] = (x * x + z * z).sqrt() >= limit
+    }
+}
+
+/// Takes offsets from the neighbour on the side `along` in x, and from the three on the side `across` in z.
+priv fn pass_on(f: Floors, mut off: Vec<(i32, i32)>, i: u64, along: u64, across: u64) {
+    take_from(f, mut off, i, i, along, .None)
+    take_from(f, mut off, i, i, across, .None)
+    for turn in [0u64, 2] { take_from(f, mut off, i, i, across, .Some(turn)) }
+}
+
+priv fn take_from(f: Floors, mut off: Vec<(i32, i32)>, i: u64, at: u64, side: u64, turn: Option<u64>) {
+    let j = f.link[4 * at + side]
+    if j == NONE { return }
+    let dx = SIDE_X[side].to_i32()
+    let dz = SIDE_Z[side].to_i32()
+    if turn is .Some(t) {
+        j = f.link[4 * j.to_u64() + t]
+        if j == NONE { return }
+        dx += SIDE_X[t].to_i32()
+        dz += SIDE_Z[t].to_i32()
+    }
+    let o = off[j.to_u64()]
+    closer(mut off, i, (o.0 + dx, o.1 + dz))
+}
+
+priv fn closer(mut off: Vec<(i32, i32)>, i: u64, o: (i32, i32)) {
+    if gap_of(o) < gap_of(off[i]) { off[i] = o }
+}
+
+priv fn gap_of(o: (i32, i32)) -> i64 {
+    let x = o.0.to_i64()
+    let z = o.1.to_i64()
+    x * x + z * z
+}

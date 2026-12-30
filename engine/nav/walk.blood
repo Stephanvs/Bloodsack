@@ -1,0 +1,341 @@
+/// Characters that find their own way: the components, the systems and the storage of this package. A game
+/// calls `go` on a walker and `step` from its fixed update.
+namespace nav
+
+/// The number of no polygon.
+pub const NOWHERE: u32 = 4_294_967_295
+
+/// What a walker is doing.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum Travel {
+    /// It has nowhere to go.
+    Idle
+    /// It is on its way.
+    Walking
+    /// It is crossing a link, off the mesh.
+    Jumping
+    /// It reached its goal, or came as close as the others there let it.
+    Arrived
+    /// There is no way to its goal, or it is not on the mesh.
+    Lost
+}
+
+/// Something that walks the mesh.
+@derive(Eq, sack.Component)
+pub struct Walker {
+    pub pos: math.Vec3
+    pub speed: f32 = 3.0
+    pub radius: f32 = 0.4
+    /// How fast it moves, in plan. `step` writes it.
+    pub velocity: math.Vec2 = math.Vec2.ZERO
+    pub travel: Travel = Travel.Idle
+    /// True while the game moves it, for example by physics. `step` then writes `velocity` and leaves `pos` alone.
+    pub driven: bool = false
+    /// The polygon under it, or `NOWHERE` before the first step.
+    pub poly: u32 = NOWHERE
+    pub goal: math.Vec3 = math.Vec3.ZERO
+    /// True while it waits for a way. It keeps to its old one meanwhile.
+    pub waiting: bool = false
+    /// Its place in the queue, or 0 when it has none yet.
+    pub ticket: u64 = 0
+    pub route: Route = Route {}
+    /// The point of the route it walks to.
+    pub next: u32 = 0
+    /// The closest it has come to that point.
+    pub closest: f32 = std.f32.INFINITY
+    /// How many steps ago that was.
+    pub stalled: u32 = 0
+    /// How often it has given up a spot since it was sent.
+    pub tries: u32 = 0
+}
+
+/// A walker that comes no closer for this many steps gives up on the spot, one second.
+priv const PATIENCE: u32 = 60
+/// Near its goal it gives up sooner.
+priv const PATIENCE_NEAR: u32 = 20
+/// How near that is, in radii. It grows by as much with every try, because others may fill the place around the goal.
+priv const CROWDED: f32 = 8.0
+
+/// How near a corner a walker may cut it, in radii.
+priv const CORNER: f32 = 10.0
+
+/// Whether a walker is so near its goal that whoever is in the way is probably there to stay.
+priv fn near_goal(w: Walker) -> bool {
+    w.travel == Travel.Walking && w.next.to_u64() + 1 == w.route.points.len()
+        && plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= w.radius * CROWDED * (w.tries + 1).to_f32()
+}
+
+/// Sends a walker somewhere. The way is found in one of the next steps. It keeps its place in the queue when
+/// it is sent somewhere else while it waits.
+pub fn Walker.go(mut w: Walker, goal: math.Vec3) {
+    if goal != w.goal { w.tries = 0 }
+    w.goal = goal
+    w.waiting = true
+}
+
+/// Stops a walker where it is.
+pub fn Walker.halt(mut w: Walker) {
+    w.waiting = false
+    w.ticket = 0
+    w.route = Route {}
+    w.velocity = math.Vec2.ZERO
+    if w.travel != Travel.Jumping { w.travel = .Idle }
+}
+
+/// What the walkers walk on.
+pub struct Ground {
+    pub mesh: Mesh = Mesh.new()
+    pub terrain: Terrain = Terrain {}
+}
+
+/// A dump names the mesh by its size and its checksum.
+impl sack.Dump for Ground {
+    fn dump(g: Ground, mut out: str) {
+        out.push("{\"polygons\":${g.mesh.len()},\"checksum\":${g.mesh.checksum()}")
+        sack.dump_member(mut out, ",\"cost\":", g.terrain.cost)
+        out.push("}")
+    }
+    fn about(_probe: Option<Ground>) -> str { "What the walkers walk on." }
+}
+
+/// How requests for a way are served.
+pub struct Traffic {
+    /// How many nodes of the mesh the searches of one step may visit. A search that has begun is finished, so
+    /// a step can go over by one search.
+    pub budget: u64 = 2000
+    /// How walkers avoid each other.
+    pub manners: Manners = Manners {}
+    /// How many nodes the last step visited.
+    pub spent: u64 = 0
+    /// How many walkers still wait.
+    pub queue: u64 = 0
+    priv tickets: u64 = 0
+    priv search: MeshSearch = MeshSearch.new()
+}
+
+/// A dump leaves out the working memory of the search.
+impl sack.Dump for Traffic {
+    fn dump(t: Traffic, mut out: str) {
+        out.push("{\"budget\":${t.budget},\"spent\":${t.spent},\"queue\":${t.queue},\"tickets\":${t.tickets}")
+        sack.dump_member(mut out, ",\"manners\":", t.manners)
+        out.push("}")
+    }
+    fn about(_probe: Option<Traffic>) -> str { "How requests for a way are served." }
+}
+
+/// Everything this package stores. A game puts one in its world.
+@derive(sack.Part)
+pub struct Part {
+    pub walker: sack.Store<Walker> = sack.Store.new()
+    pub brain: sack.Store<Brain> = sack.Store.new()
+    pub senses: sack.Store<Senses> = sack.Store.new()
+    pub memory: sack.Store<Memory> = sack.Store.new()
+    pub ground: Ground = Ground {}
+    pub traffic: Traffic = Traffic {}
+}
+
+/// This package's systems. `step` runs them all.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Part, mut cx: sack.Ctx)
+}
+
+/// Finds ways for the walkers that wait, first come first served, until the budget of this step is spent.
+@derive(System)
+pub fn find_ways(mut walker: sack.Store<Walker>, mut traffic: Traffic, ground: Ground) {
+    let line: Vec<(u64, sack.Id)> = []
+    sack.each(mut walker) { id, mut w =>
+        if w.waiting && w.travel != Travel.Jumping {
+            if w.ticket == 0 {
+                traffic.tickets += 1
+                w.ticket = traffic.tickets
+            }
+            line.push((w.ticket, id))
+        }
+    }
+    line.sort_by { a, b => a.0.cmp(b.0) }
+    traffic.spent = 0
+    traffic.queue = line.len()
+    for (_, id) in line {
+        if traffic.spent >= traffic.budget { return }
+        walker.edit(id) { mut w =>
+            w.waiting = false
+            w.ticket = 0
+            aim_at(mut w, 1)
+            w.route = Route {}
+            w.travel = .Lost
+            if ground.mesh.locate(w.pos, 2.0) is .Some(from) && ground.mesh.locate(w.goal, 2.0) is .Some(to) {
+                w.poly = from.poly
+                if traffic.search.find(ground.mesh, from, to, ground.terrain) is .Some(r) {
+                    w.route = r
+                    w.travel = .Walking
+                }
+                traffic.spent += traffic.search.visited
+            }
+            traffic.spent += 1
+        }
+        traffic.queue -= 1
+    }
+}
+
+/// Points every walker along its way, and then lets all of them make room for each other.
+@derive(System)
+pub fn choose_velocities(mut walker: sack.Store<Walker>, ground: Ground, traffic: Traffic, time: sack.Time) {
+    if time.dt <= 0.0 { return }
+    let movers: Vec<Mover> = []
+    let fences: Vec<Fence> = []
+    let walls: Vec<(math.Vec3, math.Vec3)> = []
+    sack.each(mut walker) { id, mut w =>
+        if w.travel != Travel.Jumping {
+            if w.poly != NOWHERE {
+                walls.clear()
+                ground.mesh.walls_near(Spot { poly: w.poly, pos: w.pos }, w.speed * WALL_AHEAD, mut walls)
+                for e in walls { fences.push(Fence { who: movers.len().to_u32(), a: plan(e.0), b: plan(e.1) }) }
+            }
+            let wish = wish_of(mut w, ground, time, time.tick + id.index())
+            movers.push(Mover { pos: plan(w.pos), velocity: w.velocity, wish, radius: w.radius, speed: w.speed, calm: near_goal(w) })
+        }
+    }
+    let chosen = avoid_fenced(movers, fences, time.dt, traffic.manners)
+    let k: u64 = 0
+    sack.each(mut walker) { _, mut w =>
+        if w.travel != Travel.Jumping {
+            w.velocity = chosen[k]
+            k += 1
+        }
+    }
+}
+
+/// Makes a point of the route the next one.
+priv fn aim_at(mut w: Walker, next: u32) {
+    w.next = next
+    w.closest = std.f32.INFINITY
+    w.stalled = 0
+}
+
+/// Where a walker would go if it were alone. `turn` counts steps, and says on which of them the walker looks around.
+priv fn wish_of(mut w: Walker, ground: Ground, time: sack.Time, turn: u64) -> math.Vec2 {
+    if w.travel != Travel.Walking || w.route.points.is_empty() { return math.Vec2.ZERO }
+    let last = (w.route.points.len() - 1).to_u32()
+    let reach = std.f32.max(w.radius * 0.25, w.speed * time.dt)
+    while plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= reach {
+        if w.route.jumps.contains(w.next) {
+            w.travel = .Jumping
+            aim_at(mut w, w.next + 1)
+            return math.Vec2.ZERO
+        }
+        if w.next == last {
+            w.travel = .Arrived
+            return math.Vec2.ZERO
+        }
+        aim_at(mut w, w.next + 1)
+    }
+    // A corner need not be touched. Once what comes after it is in sight, the walker cuts it, and a crowd does not
+    // queue for one point.
+    if turn % 4 == 0 && w.next < last && !w.route.jumps.contains(w.next) && w.poly != NOWHERE {
+        let near = plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos)) <= w.radius * CORNER
+        if near && !ground.mesh.ray(Spot { poly: w.poly, pos: w.pos }, w.route.points[w.next.to_u64() + 1]).blocked { aim_at(mut w, w.next + 1) }
+    }
+    let gap = plan(w.route.points[w.next.to_u64()]).distance(plan(w.pos))
+    if gap < w.closest - w.speed * time.dt * 0.1 {
+        w.closest = gap
+        w.stalled = 0
+    } else { w.stalled += 1 }
+    if near_goal(w) && w.stalled >= PATIENCE_NEAR {
+        w.travel = .Arrived
+        return math.Vec2.ZERO
+    }
+    if w.stalled >= PATIENCE {
+        aim_at(mut w, w.next)
+        w.tries += 1
+        w.waiting = true
+    }
+    if turn % 20 == 0 && w.poly != NOWHERE && !w.waiting {
+        // Others may have pushed it round a corner. Then the way it had no longer fits.
+        let r = ground.mesh.ray(Spot { poly: w.poly, pos: w.pos }, w.route.points[w.next.to_u64()])
+        if r.blocked && r.end.pos.distance(w.route.points[w.next.to_u64()]) > w.radius { w.waiting = true }
+    }
+    let target = plan(w.route.points[w.next.to_u64()])
+    if w.next == last { arrive(plan(w.pos), target, w.speed, w.speed * 0.25) } else { seek(plan(w.pos), target, w.speed) }
+}
+
+/// Moves every walker by its velocity. It slides along walls and never leaves the mesh, apart from a link.
+@derive(System)
+pub fn move_walkers(mut walker: sack.Store<Walker>, ground: Ground, time: sack.Time) {
+    if time.dt <= 0.0 { return }
+    sack.each(mut walker) { _, mut w =>
+        if w.travel == Travel.Jumping {
+            let to = w.route.points[w.next.to_u64()]
+            let gap = to.distance(w.pos)
+            let stride = w.speed * time.dt
+            w.velocity = seek(plan(w.pos), plan(to), w.speed)
+            if gap <= stride {
+                w.pos = to
+                w.poly = NOWHERE
+                w.travel = if w.next.to_u64() + 1 < w.route.points.len() { .Walking } else { .Arrived }
+                if w.travel == Travel.Walking { aim_at(mut w, w.next + 1) }
+            } else { w.pos = w.pos.lerp(to, stride / gap) }
+        } else if !w.driven {
+            if w.poly == NOWHERE && ground.mesh.locate(w.pos, 2.0) is .Some(s) {
+                w.poly = s.poly
+                w.pos = s.pos
+            }
+            if w.poly != NOWHERE && w.velocity != math.Vec2.ZERO {
+                let to = w.pos.add(math.Vec3.new(w.velocity.x * time.dt, 0.0, w.velocity.y * time.dt))
+                let s = ground.mesh.slide(Spot { poly: w.poly, pos: w.pos }, to)
+                // The others must see how it really moves, also when a wall held it.
+                w.velocity = plan(s.pos).sub(plan(w.pos)).scale(1.0 / time.dt)
+                w.poly = s.poly
+                w.pos = s.pos
+            }
+        } else { w.poly = NOWHERE }
+    }
+}
+
+/// Runs this package's systems in order: `nav.step(mut w.nav, mut cx)` in a fixed update.
+pub fn step(mut part: Part, mut cx: sack.Ctx) {
+    System_for_find_ways(mut part, mut cx)
+    System_for_choose_velocities(mut part, mut cx)
+    System_for_move_walkers(mut part, mut cx)
+}
+
+/// Copies where the walkers are to the engine's 2D transforms, and turns them the way they walk.
+@derive(sack.Unbound)
+pub fn place_flat(mut transform: sack.Store<sack.Transform2>, walker: sack.Store<Walker>) {
+    sack.each2(mut transform, walker) { _, mut t, w =>
+        t.pos = plan(w.pos)
+        if w.velocity != math.Vec2.ZERO { t.rotation = sack.angle_of(w.velocity) }
+    }
+}
+
+/// Copies where the walkers are to the engine's 3D transforms, and turns their `-Z` the way they walk.
+@derive(sack.Unbound)
+pub fn place_solid(mut transform: sack.Store<sack.Transform3>, walker: sack.Store<Walker>) {
+    sack.each2(mut transform, walker) { _, mut t, w =>
+        t.pos = w.pos
+        if w.velocity != math.Vec2.ZERO { t.rotation = math.Quat.from_rotation_y(std.f32.atan2(-w.velocity.x, -w.velocity.y)) }
+    }
+}
+
+/// The ground a grid describes, for characters that walk straight lines and not from cell to cell. Cell
+/// `(x, y)` covers `x` to `x + 1` and `y` to `y + 1`, times `cell`, on the mesh's `x` and `z`.
+pub fn Grid.to_ground(g: Grid, cell: f32) -> Ground {
+    let costs: Vec<u32> = []
+    for c in g.cost { if c > 0 && !costs.contains(c) { costs.push(c) } }
+    costs.sort()
+    let f = Floors {
+        width: std.num.max(g.width, 1).to_u64(), depth: g.height.to_u64(), min: math.Vec3.ZERO
+        first: [0], column: [], y: [], top: [], area: [], link: [], keep: []
+    }
+    for i in 0..g.cost.len() {
+        if g.cost[i] > 0 {
+            f.column.push(i.to_u32())
+            f.y.push(0)
+            f.top.push(1)
+            f.area.push((costs.find_index { c => c == g.cost[i] } ?? 0).to_u32())
+        }
+        f.first.push(f.y.len().to_u32())
+    }
+    link_floors(mut f, 0, 1)
+    Ground { mesh: mesh_floors(f, Detail { cell, cut: 0.0 }, 0), terrain: Terrain { cost: [c.to_f32() for c in costs] } }
+}

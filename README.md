@@ -23,6 +23,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/clusters/` | Virtual geometry on the CPU: cuts a mesh into a hierarchy of clusters and picks the ones a view needs. Namespace `clusters` |
 | `engine/fx/` | Particle effects described as data, with a simulator and a library of 15 effects. A module in the namespace `fx` |
 | `engine/phys2/` | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
+| `engine/nav/` | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
 | `engine/refusals/` | Game code the compiler must refuse, checked by `engine/refusals.sh` |
 | `examples/swarm/` | Swarm, the 2D reference game, with its tests and a benchmark |
 | `examples/viewer/` | A 3D viewer with a model, a light, and a moving camera |
@@ -36,6 +37,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/clusters_check/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
+| `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `docs/api.md` | Every public signature of the engine, generated from its source |
 | `docs/design/` | Design documents, the earlier API sketches, and research notes |

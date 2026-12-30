@@ -1,0 +1,259 @@
+namespace nav
+
+/// A random mesh and the raw polygons it came from.
+priv struct Sample {
+    priv points: Vec<math.Vec3>
+    priv polygons: Vec<Vec<u32>>
+    priv areas: Vec<u32>
+}
+
+/// A sheet of bent quads and triangles with holes in it. Corners move by less than a quarter of a
+/// cell, so every quad stays convex.
+priv fn random_sheet(mut rng: sack.Rng, across: u32, down: u32, holes: u64) -> Sample {
+    let out = Sample { points: [], polygons: [], areas: [] }
+    for z in 0..=down {
+        for x in 0..=across {
+            out.points.push(math.Vec3.new(x.to_f32() + rng.range(-0.24, 0.24), rng.range(0.0, 0.3), z.to_f32() + rng.range(-0.24, 0.24)))
+        }
+    }
+    let row = across + 1
+    for z in 0..down {
+        for x in 0..across {
+            if rng.below(100) < holes { continue }
+            let a = z * row + x
+            let quad: Vec<u32> = [a, a + 1, a + row + 1, a + row]
+            let area = rng.below(3).to_u32()
+            match rng.below(3) {
+                0 => {
+                    out.polygons.push([quad[0], quad[1], quad[2]])
+                    out.polygons.push([quad[0], quad[2], quad[3]])
+                    out.areas.push(area)
+                }
+                1 => {
+                    out.polygons.push([quad[1], quad[2], quad[3]])
+                    out.polygons.push([quad[1], quad[3], quad[0]])
+                    out.areas.push(area)
+                }
+                _ => out.polygons.push(quad)
+            }
+            out.areas.push(area)
+        }
+    }
+    out
+}
+
+priv fn middle(s: Sample, p: u64) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for c in s.polygons[p] { sum = sum.add(s.points[c.to_u64()]) }
+    sum.scale(1.0 / s.polygons[p].len().to_f32())
+}
+
+priv fn node_id(n: u64) -> graph.NodeId { graph.NodeId.from_u32(n.to_u32()) }
+
+/// The cost of the best way through a few points of every shared edge, from Blood's `graph` package. Shared edges
+/// are found by comparing every pair of polygons, not with the mesh's own table. The points are the middle of an
+/// edge, and with `ends` also each end that lies on an edge with only one polygon.
+priv fn reference_cost(s: Sample, from: Spot, to: Spot, t: Terrain, ends: bool) -> Option<f64> fails { graph.Error } {
+    let sides: Map<(u32, u32), u64> = Map.new()
+    for ring in s.polygons {
+        for i in 0..ring.len() {
+            let key = ordered(ring[i], ring[(i + 1) % ring.len()])
+            sides.insert(key, (sides.get(key) ?? 0) + 1)
+        }
+    }
+    let on_wall = Vec.filled<bool>(s.points.len(), false)
+    for (key, count) in sides.entries() {
+        if count == 1 {
+            on_wall[key.0.to_u64()] = true
+            on_wall[key.1.to_u64()] = true
+        }
+    }
+    let doors: Vec<(u64, u64, math.Vec3)> = []
+    for p in 0..s.polygons.len() {
+        for q in p + 1..s.polygons.len() {
+            let shared: Vec<u32> = [c for c in s.polygons[p] if s.polygons[q].contains(c)]
+            if shared.len() != 2 { continue }
+            doors.push((p, q, s.points[shared[0].to_u64()].lerp(s.points[shared[1].to_u64()], 0.5)))
+            for c in shared { if ends && on_wall[c.to_u64()] { doors.push((p, q, s.points[c.to_u64()])) } }
+        }
+    }
+    let start = doors.len()
+    let goal = start + 1
+    let edges: Vec<(graph.NodeId, graph.NodeId, f64)> = []
+    for p in 0..s.polygons.len() {
+        let rate = t.cost[s.areas[p].to_u64()].to_f64()
+        let here: Vec<(u64, math.Vec3)> = []
+        for d in 0..doors.len() { if doors[d].0 == p || doors[d].1 == p { here.push((d, doors[d].2)) } }
+        if from.poly.to_u64() == p { here.push((start, from.pos)) }
+        if to.poly.to_u64() == p { here.push((goal, to.pos)) }
+        for i in 0..here.len() {
+            for j in i + 1..here.len() { edges.push((node_id(here[i].0), node_id(here[j].0), apart(here[i].1, here[j].1) * rate)) }
+        }
+    }
+    let g = graph.CsrUnGraph.from_weighted_edges(goal + 1, edges)?
+    g.dijkstra_distances_f64(node_id(start))?.distance(node_id(goal))
+}
+
+/// How far a place in plan is outside the nearest of the raw polygons. 0 is inside.
+priv fn outside_by(s: Sample, at: math.Vec3) -> f64 {
+    let best = std.f64.INFINITY
+    for ring in s.polygons {
+        let worst: f64 = 0.0
+        for i in 0..ring.len() {
+            let a = s.points[ring[i].to_u64()]
+            let b = s.points[ring[(i + 1) % ring.len()].to_u64()]
+            let length = math.Vec2.new(b.x - a.x, b.z - a.z).length().to_f64()
+            worst = std.f64.max(worst, -side(a, b, at) / length)
+        }
+        best = std.f64.min(best, worst)
+    }
+    best
+}
+
+priv fn plan_length(points: Vec<math.Vec3>) -> f64 {
+    let sum: f64 = 0.0
+    for i in 1..points.len() { sum += apart(math.Vec3.new(points[i].x, 0.0, points[i].z), math.Vec3.new(points[i - 1].x, 0.0, points[i - 1].z)) }
+    sum
+}
+
+@tag("mesh")
+test "the cost of a mesh path equals a Dijkstra reference on 520 random meshes" {
+    let rng = sack.Rng.seeded(21)
+    let search = MeshSearch.new()
+    let found: u64 = 0
+    let blocked: u64 = 0
+    for n in 0..520 {
+        let s = random_sheet(mut rng, 3 + rng.below(4).to_u32(), 3 + rng.below(4).to_u32(), 25)
+        if s.polygons.len() < 2 { continue }
+        let m = Mesh.from_polygons(s.points, s.polygons, s.areas)
+        let terrain = Terrain { cost: if n % 2 == 0 { [1.0, 1.0, 1.0] } else { [1.0, 3.0, 0.5] } }
+        let p = rng.below(s.polygons.len())
+        let q = rng.below(s.polygons.len())
+        let from = Spot { poly: p.to_u32(), pos: middle(s, p) }
+        let to = Spot { poly: q.to_u32(), pos: middle(s, q) }
+        let want = reference_cost(s, from, to, terrain, true)?
+        let got = search.cheapest(m, from, to, terrain)
+        assert got.is_some() == want.is_some()
+        if got is .Some(r) && want is .Some(w) {
+            found += 1
+            assert (search.best[search.best.len() - 1] - w).abs() <= 0.000001 * (1.0 + w)
+            assert r.cost.to_f64() <= w * 1.000001
+        } else { blocked += 1 }
+    }
+    assert found > 300 && blocked > 30
+}
+
+@tag("mesh")
+test "a route stays on the mesh and is never longer than the way through edge midpoints" {
+    let rng = sack.Rng.seeded(22)
+    let search = MeshSearch.new()
+    let shorter: u64 = 0
+    let found: u64 = 0
+    for _ in 0..300 {
+        let s = random_sheet(mut rng, 8, 8, 25)
+        // Lengths are compared in plan, so the ground is level here.
+        for p in mut s.points { p.y = 0.0 }
+        let m = Mesh.from_polygons(s.points, s.polygons, s.areas)
+        let p = rng.below(s.polygons.len())
+        let q = rng.below(s.polygons.len())
+        let from = Spot { poly: p.to_u32(), pos: middle(s, p) }
+        let to = Spot { poly: q.to_u32(), pos: middle(s, q) }
+        let .Some(r) = search.cheapest(m, from, to, Terrain {}) else { continue }
+        found += 1
+        assert r.points[0] == from.pos && r.points[r.points.len() - 1] == to.pos
+        let .Some(through) = reference_cost(s, from, to, Terrain { cost: [1.0, 1.0, 1.0] }, false)? else { fail std.Malformed { at: found } }
+        assert plan_length(r.points) <= through + 0.0001
+        if plan_length(r.points) < through - 0.01 { shorter += 1 }
+        for i in 1..r.points.len() {
+            for k in 0..=20 { assert outside_by(s, r.points[i - 1].lerp(r.points[i], k.to_f32() / 20.0)) < 0.0001 }
+        }
+    }
+    assert found > 200 && shorter > 100
+}
+
+/// A floor of unit squares from a drawing, where `.` is floor. The drawing's rows run along `z`.
+priv fn floor_of(rows: Vec<str>, y: f32) -> Sample {
+    let out = Sample { points: [], polygons: [], areas: [] }
+    let across = rows[0].len()
+    for z in 0..=rows.len() { for x in 0..=across { out.points.push(math.Vec3.new(x.to_f32(), y, z.to_f32())) } }
+    let row = (across + 1).to_u32()
+    for z in 0..rows.len() {
+        for x in 0..across {
+            if rows[z].byte(x) != '.' { continue }
+            let a = z.to_u32() * row + x.to_u32()
+            out.polygons.push([a, a + 1, a + row + 1, a + row])
+            out.areas.push(0)
+        }
+    }
+    out
+}
+
+@tag("mesh")
+test "a route bends at the corners of a wall and nowhere else" {
+    let s = floor_of([".....", "..#..", "..#..", "..#.."], 0.0)
+    let m = Mesh.from_polygons(s.points, s.polygons)
+    let .Some(from) = m.locate(math.Vec3.new(0.5, 0.0, 3.5), 1.0) else { fail std.Malformed { at: 0 } }
+    let .Some(to) = m.locate(math.Vec3.new(4.5, 0.0, 3.5), 1.0) else { fail std.Malformed { at: 0 } }
+    let search = MeshSearch.new()
+    let .Some(r) = search.find(m, from, to) else { fail std.Malformed { at: 0 } }
+    assert r.points == [math.Vec3.new(0.5, 0.0, 3.5), math.Vec3.new(2.0, 0.0, 1.0), math.Vec3.new(3.0, 0.0, 1.0), math.Vec3.new(4.5, 0.0, 3.5)]
+}
+
+@tag("mesh")
+test "a ray stops at the wall and reports how far it came" {
+    let s = floor_of([".....", "..#..", "....."], 0.0)
+    let m = Mesh.from_polygons(s.points, s.polygons)
+    let .Some(from) = m.locate(math.Vec3.new(0.5, 0.0, 1.5), 1.0) else { fail std.Malformed { at: 0 } }
+    let hit = m.ray(from, math.Vec3.new(4.5, 0.0, 1.5))
+    assert hit.blocked && hit.end.pos == math.Vec3.new(2.0, 0.0, 1.5) && (hit.share - 0.375).abs() < 0.000001
+    let clear = m.ray(from, math.Vec3.new(4.5, 0.0, 0.0))
+    assert clear.blocked == false && clear.end.pos == math.Vec3.new(4.5, 0.0, 0.0)
+    let off = m.ray(from, math.Vec3.new(-3.5, 0.0, 1.5))
+    assert off.blocked && off.end.pos == math.Vec3.new(0.0, 0.0, 1.5)
+}
+
+@tag("mesh")
+test "a link joins two islands, one way or both" {
+    let s = floor_of(["..#..", "..#.."], 0.0)
+    let m = Mesh.from_polygons(s.points, s.polygons)
+    let a = Spot { poly: 0, pos: math.Vec3.new(0.5, 0.0, 0.5) }
+    let .Some(b) = m.locate(math.Vec3.new(4.5, 0.0, 0.5), 0.5) else { fail std.Malformed { at: 0 } }
+    let search = MeshSearch.new()
+    assert search.find(m, a, b).is_none()
+    assert m.add_link(from: math.Vec3.new(1.5, 0.0, 0.5), to: math.Vec3.new(3.5, 0.0, 0.5), cost: 2.0)
+    assert !m.add_link(from: math.Vec3.new(1.5, 0.0, 0.5), to: math.Vec3.new(30.0, 0.0, 0.5), cost: 2.0)
+    let .Some(r) = search.find(m, a, b) else { fail std.Malformed { at: 0 } }
+    assert r.points == [a.pos, math.Vec3.new(1.5, 0.0, 0.5), math.Vec3.new(3.5, 0.0, 0.5), b.pos]
+    assert r.jumps == [1] && (r.cost - 4.0).abs() < 0.0001
+    assert search.find(m, b, a).is_none()
+    assert m.add_link(from: math.Vec3.new(3.5, 0.0, 1.5), to: math.Vec3.new(1.5, 0.0, 1.5), cost: 2.0, both_ways: true)
+    assert search.find(m, b, a).is_some()
+}
+
+@tag("mesh")
+test "an area cost of 0 shuts a door" {
+    let s = floor_of(["...", "#.#", "..."], 0.0)
+    let m = Mesh.from_polygons(s.points, s.polygons)
+    let a = Spot { poly: 0, pos: math.Vec3.new(0.5, 0.0, 0.5) }
+    let .Some(door) = m.locate(math.Vec3.new(1.5, 0.0, 1.5), 0.1) else { fail std.Malformed { at: 0 } }
+    let .Some(b) = m.locate(math.Vec3.new(0.5, 0.0, 2.5), 0.1) else { fail std.Malformed { at: 0 } }
+    let search = MeshSearch.new()
+    m.set_area(door.poly, 1)
+    assert search.find(m, a, b, cost: [1.0, 4.0]).is_some()
+    assert search.find(m, a, b, cost: [1.0, 0.0]).is_none()
+}
+
+@tag("mesh")
+test "a place is found on the nearer of two floors" {
+    let low = floor_of(["..", ".."], 0.0)
+    let high = floor_of(["..", ".."], 3.0)
+    let points = low.points.clone()
+    let polygons = low.polygons.clone()
+    let shift = points.len().to_u32()
+    for p in high.points { points.push(p) }
+    for ring in high.polygons { polygons.push([c + shift for c in ring]) }
+    let m = Mesh.from_polygons(points, polygons)
+    assert m.locate(math.Vec3.new(0.5, 0.4, 0.5), 2.0) is .Some(s) && s.pos.y == 0.0
+    assert m.locate(math.Vec3.new(0.5, 2.9, 0.5), 2.0) is .Some(s) && s.pos.y == 3.0
+    assert m.locate(math.Vec3.new(9.0, 0.0, 0.5), 2.0).is_none()
+}

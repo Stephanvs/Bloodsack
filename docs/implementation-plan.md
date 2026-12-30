@@ -43,7 +43,7 @@ Everything below runs headless today. Nothing opens a window yet.
 | 24 | Light and shadow | One light component | Many dynamic lights, shadow maps, indirect light, reflections |
 | 25 | Sky and air | Nothing | Atmospheric scattering, distance haze, volumetric fog, clouds |
 | 26 | Image quality | Nothing | Exposure, tone mapping, temporal antialiasing, ambient occlusion, bloom, depth of field, motion blur |
-| 27 | Navigation and game AI | Nothing | Pathfinding, navigation meshes, steering, behaviour descriptions |
+| 27 | Navigation and game AI | `engine/nav`. Grids, navigation meshes, crowds, steering, behaviour trees, a utility scorer, senses | Rebuilding part of a mesh, detailed heights |
 | 28 | Worlds and levels | Nothing | A level format, terrain, tile maps, streaming of large worlds |
 | 29 | Developer tools in the running game | Nothing | A frame profiler, debug drawing, a live inspector, recording of gameplay clips |
 | 30 | Multiplayer | The core is deterministic, which a networked game builds on | A session model, prediction and rollback, replication, transport, a server that runs without a window |
