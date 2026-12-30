@@ -561,7 +561,7 @@ A game rarely calls the two itself. A system with `mut save: sack.Save` does it 
 | `save.has_run("slot 1")` | Says whether a menu shows "continue" |
 | `save.run_trouble()` | Says why the last of these did not work, or nothing |
 
-What outlives a run, such as a record, belongs in the save data and not in the world. The world goes back to what it was. So do the files that `cx.files.read` brought, and one that was still on its way is asked for again. What the player chose for this computer stays as it is now: the keys in `input.bindings`, `audio.volume`, `window.fullscreen`, the options and the language of a `gui.Ui`, and the output and the bus volumes of a `sound.Mixer`.
+What outlives a run, such as a record, belongs in the save data and not in the world. The world goes back to what it was. Read a record where you show it, with `save.read<Profile>("profile") ?? Profile {}`. A copy in the world would go back with the run, and the title would forget a win. `draw_title` in [`examples/saltglass/shell.blood`](../examples/saltglass/shell.blood) reads it that way. So do the files that `cx.files.read` brought, and one that was still on its way is asked for again. What the player chose for this computer stays as it is now: the keys in `input.bindings`, `audio.volume`, `window.fullscreen`, the options and the language of a `gui.Ui`, and the output and the bus volumes of a `sound.Mixer`.
 
 The clips of a mixer, the assets of the package `assets`, and rigs are not in a snapshot. They stay as the running game loaded them, so load them before you go on with a run.
 
