@@ -175,3 +175,192 @@ priv fn average_area(d: [u8], row: u64, u: Cover, v: Cover, srgb: bool, t: SrgbT
     for c in 0..3 { out.push(if srgb { to_srgb(t, if a > 0.0 { seen[c] / a } else { plain[c] }) } else { (plain[c] + 0.5).to_u8() }) }
     out.push((a + 0.5).to_u8())
 }
+
+/// Bytes of one row of a mip: a row of pixels, or a row of blocks.
+priv fn row_bytes(f: PixelFormat, w: u32) -> u64 {
+    match f {
+        .Rgba8 => w.to_u64() * 4
+        .Rgba16Float => w.to_u64() * 8
+        .Bc7 | .Bc5 | .Bc6hFloat => (w.to_u64() + 3) / 4 * 16
+        .Bc4 => (w.to_u64() + 3) / 4 * 8
+    }
+}
+
+/// How many of those rows a mip has.
+priv fn row_count(f: PixelFormat, h: u32) -> u64 { if is_packed(f) { (h.to_u64() + 3) / 4 } else { h.to_u64() } }
+
+priv fn is_packed(f: PixelFormat) -> bool { f != .Rgba8 && f != .Rgba16Float }
+
+/// Which channels of a `DataTexture` a game reads. It decides how the texture is packed.
+@derive(Copy, Eq, Show)
+pub enum Channels {
+    /// Any of the four. Packed as BC7.
+    All
+    /// A normal map: `x` in red and `y` in green. Packed as BC5, which has the least error in both.
+    Normal
+    /// Red alone, such as a mask. Packed as BC4, in half the memory of the others.
+    Red
+}
+
+/// Packs all mips of an `Rgba8` or `Rgba16Float` texture in blocks.
+priv fn pack_blocks(mips: Vec<Mip>, from: PixelFormat, channels: Channels, effort: bc.Effort) -> (Vec<Mip>, PixelFormat) {
+    if is_packed(from) { return (mips.clone(), from) }
+    let to: PixelFormat = if from == .Rgba16Float { .Bc6hFloat } else { match channels { .All => .Bc7, .Normal => .Bc5, .Red => .Bc4 } }
+    let out: Vec<Mip> = []
+    for m in mips {
+        let blocks = match to {
+            .Bc7 => bc.encode_bc7(m.rgba, m.w, m.h, effort)
+            .Bc5 => bc.encode_bc5(m.rgba, m.w, m.h)
+            .Bc4 => bc.encode_bc4(m.rgba, m.w, m.h)
+            _ => bc.encode_bc6h(floats_of(m.rgba), m.w, m.h)
+        }
+        out.push(Mip { w: m.w, h: m.h, rgba: blocks })
+    }
+    (out, to)
+}
+
+/// Red, green and blue of `Rgba16Float` pixels as floats.
+priv fn floats_of(d: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(d.len() / 8 * 3)
+    for i in 0..(d.len() / 8) { for c in 0..3 { out.push(std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(d, i * 8 + c * 2)))) } }
+    out
+}
+
+/// The same the other way. Alpha is 1.
+priv fn halves_of(rgb: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rgb.len() / 3 * 8)
+    for i in 0..(rgb.len() / 3) {
+        for c in 0..3 { out.push_u16_le(half_of(rgb[i * 3 + c])) }
+        out.push_u16_le(0x3C00)
+    }
+    out
+}
+
+/// The nearest 16-bit float that is light: from 0 to 65504.
+@inline
+priv fn half_of(x: f32) -> u16 { std.f16.to_bits(std.f32.to_f16(if x > 0.0 { std.num.min(x, 65504.0) } else { 0.0 })) }
+
+/// Unpacks some rows of blocks of a mip. `out` has the size of the whole mip.
+priv fn unpack_rows(f: PixelFormat, m: Mip, from: u32, to: u32, mut out: Vec<u8>) fails { Error } {
+    let kind: bc.Kind = match f { .Bc5 => .Bc5, .Bc4 => .Bc4, _ => .Bc7 }
+    if f == .Bc6hFloat {
+        out = halves_of(bc.decode_bc6h(m.rgba, m.w, m.h) catch { bc.Error { why } => { fail bad("", why) } })
+        return
+    }
+    bc.decode_rows(kind, m.rgba, m.w, m.h, from, to, mut out) catch { bc.Error { why } => { fail bad("", why) } }
+}
+
+/// The picture with plain pixels, for code that reads or draws them itself. One that is plain already comes
+/// back as it is.
+pub fn ColorTexture.unpacked(t: ColorTexture) -> ColorTexture fails { Error } { ColorTexture { mips: unpack_all(t.mips, t.format)? } }
+
+/// The same for numbers.
+pub fn DataTexture.unpacked(t: DataTexture) -> DataTexture fails { Error } { DataTexture { mips: unpack_all(t.mips, t.format)? } }
+
+priv fn unpack_all(mips: Vec<Mip>, f: PixelFormat) -> Vec<Mip> fails { Error } {
+    if !is_packed(f) { return mips.clone() }
+    let out: Vec<Mip> = []
+    for m in mips {
+        let rgba = Vec.zeroed_u8(m.w.to_u64() * m.h.to_u64() * 4)
+        unpack_rows(f, m, 0, (m.h + 3) / 4, mut rgba)?
+        out.push(Mip { w: m.w, h: m.h, rgba })
+    }
+    out
+}
+
+/// Decodes a Radiance `.hdr` file as light, with all its mips.
+pub fn read_light_texture(bytes: [u8]) -> LightTexture fails { Error } { LightTexture { mips: light_chain(read_hdr(bytes)?) } }
+
+/// The pixels of a Radiance file: a few lines of text, then rows of a colour with a shared exponent.
+priv fn read_hdr(d: [u8]) -> Mip fails { Error } {
+    if !std.bytes.starts_with(d, b"#?") { fail bad("", "is no picture of light. Save it as a Radiance `.hdr` file") }
+    let at: u64 = 0
+    let known = false
+    while true {
+        if at >= d.len() { fail bad("", "is a `.hdr` file without a picture") }
+        let from = at
+        let line = d[from..std.bytes.next_line(d, mut at)]
+        if line.is_empty() { break }
+        if std.bytes.starts_with(line, b"FORMAT=") { known = std.bytes.eq(std.bytes.trim_ascii(line[7..]), b"32-bit_rle_rgbe") }
+    }
+    if !known { fail bad("", "is a `.hdr` file of a kind that is not supported. Save it as 32-bit RGBE") }
+    if at >= d.len() { fail bad("", "is a `.hdr` file without a picture") }
+    let from = at
+    let size = d[from..std.bytes.next_line(d, mut at)]
+    // `-Y height +X width`: rows from the top, each from the left.
+    let words = (std.bytes.to_str(size) ?? "").split(" ")
+    if words.len() != 4 || words[0] != "-Y" || words[2] != "+X" { fail bad("", "stores its rows turned or mirrored. Save it again the usual way up") }
+    let (h, w) = (std.num.parse_u64(words[1]) ?? 0, std.num.parse_u64(words[3]) ?? 0)
+    if w == 0 || h == 0 || w > 32767 || h > 32767 || w * h > MAX_PIXELS / 2 { fail bad("", "is $w by $h pixels, which is not a size that can be read") }
+    if d.len() - at < h * 4 { fail bad("", "was cut off") }
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 8)
+    let row = Vec.zeroed_u8(w * 4)
+    for _ in 0..h {
+        read_hdr_row(d, mut at, w, mut row)?
+        for x in 0..w {
+            let scale = if row[x + w * 3] == 0 { 0.0 } else { std.f32.exp2(row[x + w * 3].to_f32() - 136.0) }
+            for c in 0..3 { rgba.push_u16_le(half_of((row[x + w * c].to_f32() + 0.5) * scale)) }
+            rgba.push_u16_le(0x3C00)
+        }
+    }
+    Mip { w: w.to_u32(), h: h.to_u32(), rgba }
+}
+
+/// One row: all its red, then green, blue and the exponents. Either packed, with runs, or four bytes a pixel.
+priv fn read_hdr_row(d: [u8], mut at: u64, w: u64, mut row: Vec<u8>) fails { Error } {
+    let cut = bad("", "was cut off")
+    if at + 4 > d.len() { fail cut }
+    if w < 8 || d[at] != 2 || d[at + 1] != 2 || d[at + 2].to_u64() * 256 + d[at + 3].to_u64() != w {
+        if at + w * 4 > d.len() { fail cut }
+        for x in 0..w { for c in 0..4 { row[x + w * c] = d[at + x * 4 + c] } }
+        at += w * 4
+        return
+    }
+    at += 4
+    for c in 0..4 {
+        let x: u64 = 0
+        while x < w {
+            if at + 2 > d.len() { fail cut }
+            let n = d[at].to_u64()
+            let run = n > 128
+            let count = if run { n - 128 } else { n }
+            if count == 0 || x + count > w { fail bad("", "is a damaged `.hdr` file") }
+            if !run && at + 1 + count > d.len() { fail cut }
+            for k in 0..count { row[x + k + w * c] = d[at + 1 + (if run { 0 } else { k })] }
+            at += 1 + (if run { 1 } else { count })
+            x += count
+        }
+    }
+}
+
+/// The smaller sizes of a picture of light.
+priv fn light_chain(move first: Mip) -> Vec<Mip> {
+    let out: Vec<Mip> = [move first]
+    while has_smaller(out[out.len() - 1]) {
+        let next = half_light(out[out.len() - 1])
+        out.push(move next)
+    }
+    out
+}
+
+priv fn half_light(m: Mip) -> Mip {
+    let across = covers(m.w)
+    let down = covers(m.h)
+    let out: Vec<u8> = Vec.with_capacity(across.len() * down.len() * 8)
+    for v in down {
+        for u in across {
+            for c in 0..3 {
+                let sum: f32 = 0.0
+                for y in 0..v.count {
+                    for x in 0..u.count {
+                        let at = ((v.from + y) * m.w.to_u64() + u.from + x) * 8 + c * 2
+                        sum += std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(m.rgba, at))) * v.weight[y] * u.weight[x]
+                    }
+                }
+                out.push_u16_le(half_of(sum))
+            }
+            out.push_u16_le(0x3C00)
+        }
+    }
+    Mip { w: across.len().to_u32(), h: down.len().to_u32(), rgba: out }
+}

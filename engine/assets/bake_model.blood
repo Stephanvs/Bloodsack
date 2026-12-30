@@ -71,8 +71,9 @@ priv fn pack_model(m: Model, mut p: Packer) {
         put_u32(mut p, x.surfaces.len().to_u32())
     }
     for x in m.meshes {
+        let step = if p.small { mesh_step(x) } else { 0.0 }
         for s in x.surfaces {
-            pack_surface(mut p, s)
+            pack_surface(mut p, s, step)
             p.owner += 1
         }
     }
@@ -156,26 +157,24 @@ priv fn pack_light(mut p: Packer, l: Light) {
     put_option(mut p, l.range)
 }
 
-priv fn pack_surface(mut p: Packer, s: Surface) {
+priv fn pack_surface(mut p: Packer, s: Surface, step: f32) {
+    let f = if p.small { small_form(s, step) } else { Form {} }
     put_u32(mut p, match s.topology { .Triangles => 0, .Lines => 1, .Points => 2 })
     put_place(mut p, s.material)
-    put_vec3(mut p, s.bounds.min)
-    put_vec3(mut p, s.bounds.max)
-    blob_vec3(mut p, .Positions, s.positions)
-    blob_vec3(mut p, .Normals, s.normals)
-    blob_vec4(mut p, .Tangents, s.tangents)
-    blob_vec2(mut p, .Uv0, s.uv0)
-    blob_vec2(mut p, .Uv1, s.uv1)
-    blob_vec4(mut p, .Colors, s.colors)
-    blob_joints(mut p, s.joints)
-    blob_vec4(mut p, .Weights, s.weights)
-    blob_u32(mut p, .Indices, s.indices)
+    // A surface made in code may have no box yet.
+    let box = if s.bounds.min.is_finite() && s.bounds.max.is_finite() { s.bounds } else { box_around(s.positions) }
+    put_vec3(mut p, box.min)
+    put_vec3(mut p, box.max)
+    for g in [f.positions, f.uv0, f.uv1] { put_grid(mut p, g) }
     put_u32(mut p, s.morphs.len().to_u32())
+    put_floats(mut p, [l.error for l in s.levels])
+    for r in SURFACE_ROLES { put_array(mut p, s, f, r, 0, count_of(s, r)) }
     for m in s.morphs {
         blob_vec3(mut p, .MorphPositions, m.positions)
         blob_vec3(mut p, .MorphNormals, m.normals)
         blob_vec3(mut p, .MorphTangents, m.tangents)
     }
+    for l in s.levels { blob_indices(mut p, .LevelIndices, l.indices, f.indices) }
 }
 
 /// Everything but the surfaces, and how many surfaces each mesh has.
@@ -306,36 +305,42 @@ priv fn unpack_light(d: [u8], mut u: Unpacker) -> Light fails { Error } {
     Light { name, shape, color, intensity, range: unpack_option(d, mut u)? }
 }
 
-/// Reads one array of a surface. `part` counts from 0. Says whether the surface has more.
-priv fn unpack_surface_part(d: [u8], mut u: Unpacker, part: u64, mut s: Surface) -> bool fails { Error } {
+/// Reads the next part of a surface: first what is not an array, and then its arrays, a slice of one at a time.
+/// `part` counts from 0 and moves on with the last slice. Says whether the surface has more.
+priv fn unpack_surface_part(d: [u8], mut u: Unpacker, mut part: u64, mut s: Surface) -> bool fails { Error } {
+    let at = u.at
+    let morphs = s.morphs.len()
     match part {
         0 => {
             s.topology = match get_u32(d, mut u)? { 0 => .Triangles, 1 => .Lines, 2 => .Points, x => { fail unknown("topology", x) } }
             s.material = get_place(d, mut u)?
             s.bounds.min = unpack_vec3(d, mut u)?
             s.bounds.max = unpack_vec3(d, mut u)?
-            s.positions = unpack_vec3s(d, mut u, .Positions)?
+            u.positions = get_grid(d, mut u)?
+            u.uv0 = get_grid(d, mut u)?
+            u.uv1 = get_grid(d, mut u)?
+            for _ in 0..unpack_count(d, mut u, 12)? { s.morphs.push(Morph {}) }
+            for error in unpack_floats(d, mut u)? { s.levels.push(Level { error }) }
+            morphs = s.morphs.len()
         },
-        1 => { s.normals = unpack_vec3s(d, mut u, .Normals)? },
-        2 => { s.tangents = unpack_vec4s(d, mut u, .Tangents)? },
-        3 => { s.uv0 = unpack_vec2s(d, mut u, .Uv0)? },
-        4 => { s.uv1 = unpack_vec2s(d, mut u, .Uv1)? },
-        5 => { s.colors = unpack_vec4s(d, mut u, .Colors)? },
-        6 => { s.joints = unpack_joints(d, mut u)? },
-        7 => { s.weights = unpack_vec4s(d, mut u, .Weights)? },
-        8 => {
-            s.indices = unpack_u32s(d, mut u, .Indices)?
-            let morphs = unpack_count(d, mut u, 12)?
-            for _ in 0..morphs { s.morphs.push(Morph {}) }
-        },
-        _ => {
-            let m = (part - 9) / 3
-            match (part - 9) % 3 {
-                0 => { s.morphs[m].positions = unpack_vec3s(d, mut u, .MorphPositions)? },
-                1 => { s.morphs[m].normals = unpack_vec3s(d, mut u, .MorphNormals)? },
-                _ => { s.morphs[m].tangents = unpack_vec3s(d, mut u, .MorphTangents)? },
+        1 => next_points(d, mut u, mut s.positions)?,
+        2 => next_normals(d, mut u, mut s.normals)?,
+        3 => next_tangents(d, mut u, mut s.tangents)?,
+        4 => next_uvs(d, mut u, .Uv0, mut s.uv0)?,
+        5 => next_uvs(d, mut u, .Uv1, mut s.uv1)?,
+        6 => next_vec4s(d, mut u, .Colors, 8, mut s.colors)?,
+        7 => next_joints(d, mut u, mut s.joints)?,
+        8 => next_vec4s(d, mut u, .Weights, 8, mut s.weights)?,
+        9 => next_indices(d, mut u, .Indices, mut s.indices)?,
+        _ => if part - 10 < morphs * 3 {
+            let m = (part - 10) / 3
+            match (part - 10) % 3 {
+                0 => next_vec3s(d, mut u, .MorphPositions, mut s.morphs[m].positions)?,
+                1 => next_vec3s(d, mut u, .MorphNormals, mut s.morphs[m].normals)?,
+                _ => next_vec3s(d, mut u, .MorphTangents, mut s.morphs[m].tangents)?,
             }
-        },
+        } else { next_indices(d, mut u, .LevelIndices, mut s.levels[part - 10 - morphs * 3].indices)? },
     }
-    part + 1 < 9 + s.morphs.len() * 3
+    if u.at != at { part += 1 }
+    part < 10 + morphs * 3 + s.levels.len()
 }

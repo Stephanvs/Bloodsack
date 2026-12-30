@@ -1,0 +1,124 @@
+/// Baking twice, baking again what changed, and a released folder with something wrong in it.
+namespace assets
+
+/// Loads everything of the disk that `small_disk` has, and bakes it.
+priv fn bake_all(d: Disk, blocks: bool) -> (Vec<File>, str) {
+    let a = Assets.new()
+    let _ = a.load<Model>("m/a.glb")
+    let _ = a.load<Sheet>("hero.json")
+    let _ = a.load<Sound>("hop.wav")
+    let _ = d.settle(mut a, PLENTY)
+    let files = a.baked_files(blocks: blocks, effort: .Fast)
+    let text = a.manifest(files).text()
+    (files, text)
+}
+
+/// The sources as they are on the disk now.
+priv fn sources_of(d: Disk) -> Vec<SourceFile> { [SourceFile { path: f.path.clone(), hash: std.hash.xxh64(f.bytes, 0) } for f in d.files] }
+
+/// The baked files that must be made again, by path.
+priv fn old_ones(files: Vec<File>, d: Disk, blocks: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        // The options of a baked picture depend on its use, so they are read from the file for this test.
+        let o = BakeOptions { blocks: blocks && (f.path.contains(".color.") || f.path.contains(".data.")), effort: .Fast }
+        if f.path.contains("image0.data") || f.path.contains("bark") { continue }
+        if needs_baking(f.bytes, sources_of(d), o).is_some() { out.push(f.path.clone()) }
+    }
+    out.sort()
+    out
+}
+
+test "two clean bakes give the same bytes and the same manifest" {
+    let (one, first) = bake_all(small_disk(), true)
+    let (two, second) = bake_all(small_disk(), true)
+    assert one.len() == 7 && one.len() == two.len() && first == second
+    for i in 0..one.len() { assert one[i].path == two[i].path && one[i].bytes == two[i].bytes }
+}
+
+test "a change of a source, of an option or of the version makes just the files old that depend on it" {
+    let d = small_disk()
+    let (files, _) = bake_all(d, false)
+    assert old_ones(files, d, false) == []
+    // The picture of the sheet.
+    d.put("hero.png", picture_png(33))
+    assert old_ones(files, d, false) == ["hero.png.color.baked"]
+    assert needs_baking(files[files.len() - 1].bytes, []) is .Some(why) && why.contains("which is gone")
+    // The model, and with it the picture inside.
+    let d = small_disk()
+    let w = everything()
+    w.add("\"extras\":1")
+    d.put("m/a.glb", w.glb())
+    assert old_ones(files, d, false) == ["m/a.glb.image0.color.baked", "m/a.glb.model.baked"]
+    // Packing pictures in blocks concerns the pictures alone.
+    let d = small_disk()
+    assert old_ones(files, d, true) == ["hero.png.color.baked", "m/a.glb.image0.color.baked"]
+    // Another version concerns them all.
+    for f in files {
+        let old = f.bytes.clone()
+        old.put_u32_le(4, BAKE_VERSION + 1)
+        assert needs_baking(old, sources_of(d)) is .Some(why) && why.contains("is baked format")
+    }
+}
+
+test "a manifest names what is missing or damaged, and who needs it" {
+    let (files, text) = bake_all(small_disk(), false)
+    let m = Manifest.parse(text)?
+    let there = [Present { path: f.path.clone(), bytes: f.bytes.len(), hash: std.hash.xxh64(f.bytes, 0) } for f in files]
+    assert m.check(there) == []
+    // The picture that the model needs is gone, one has another content, and one was cut off.
+    let less = [Present { path: t.path.clone(), bytes: if t.path == "hop.wav.sound.baked" { 10 } else { t.bytes }, hash: if t.path == "hero.png.color.baked" { 1 } else { t.hash } } for t in there if t.path != "m/bark.png.data.baked"]
+    let said = m.check(less)
+    assert said.len() == 3
+    assert said[0] == Problem { path: "hero.png.color.baked", why: "is damaged or was changed. `hero.json` needs it. Install the game again" }
+    assert said[1].path == "hop.wav.sound.baked" && said[1].why.starts_with("was cut off: 10 of ")
+    assert said[2] == Problem { path: "m/bark.png.data.baked", why: "is missing. `m/a.glb` needs it. Install the game again" }
+    assert why(try Manifest.parse("{")) == "manifest: is damaged. Pack the game again"
+}
+
+test "a picture in an atlas looks as it does alone, in every mip that is promised" {
+    // Pictures of odd sizes in strong colours, each with a pattern of its own.
+    let parts: Vec<AtlasPart> = []
+    for i in 0..9 {
+        let (w, h) = ((7 + i * 5).to_u32(), (11 + i * 3 % 13).to_u32())
+        let rgba: Vec<u8> = []
+        for y in 0..h.to_u64() { for x in 0..w.to_u64() { for c in [if i % 3 == 0 { 255 } else { x * 9 }, if i % 3 == 1 { 255 } else { y * 11 }, if i % 3 == 2 { 255 } else { 0 }, 255] { rgba.push((c & 255).to_u8()) } } }
+        parts.push(AtlasPart { name: "p$i", w, h, rgba })
+    }
+    let a = make_atlas("all.png", parts, levels: 4)?
+    let side = a.texture.mips[0].w
+    assert side == 256 && a.sheet.frames.len() == 9 && a.levels == 4
+    for i in 0..9 {
+        let (p, f) = (parts[i].clone(), a.sheet.frame("p$i") ?? { fail bad("", "is not in the sheet") })
+        // The picture alone, with its edge repeated all around for 32 pixels.
+        let (w, h) = ((p.w + 64 + 7) / 8 * 8, (p.h + 64 + 7) / 8 * 8)
+        let alone: Vec<u8> = []
+        for y in 0..h {
+            for x in 0..w {
+                let at = (std.num.min(std.num.max(y, 32) - 32, p.h - 1) * p.w + std.num.min(std.num.max(x, 32) - 32, p.w - 1)).to_u64() * 4
+                alone.push_bytes(p.rgba[at..(at + 4)])
+            }
+        }
+        let mine = mip_chain(Mip { w, h, rgba: alone }, true)
+        for level in 0..4 {
+            let step = 1u32 << level.to_u32()
+            // Every pixel of the mip that touches the picture, and one more on each side for a soft edge.
+            for y in ((f.y / step) - 1)..((f.y + f.h + step - 1) / step + 1) {
+                for x in ((f.x / step) - 1)..((f.x + f.w + step - 1) / step + 1) {
+                    let to = (y * (side / step) + x).to_u64() * 4
+                    let from = ((y + 32 / step - f.y / step) * (w / step) + x + 32 / step - f.x / step).to_u64() * 4
+                    assert a.texture.mips[level].rgba[to..(to + 4)].to_vec() == mine[level].rgba[from..(from + 4)].to_vec()
+                }
+            }
+        }
+    }
+    // The sheet that a tool writes is the sheet that a game reads.
+    assert read_sheet("all.sheet.json", std.bytes.of_str(a.sheet.to_json("all.png")))? == a.sheet
+}
+
+test "an atlas that cannot be made says why" {
+    assert why(try make_atlas("a.png", [])) == "an atlas needs a picture"
+    assert why(try make_atlas("a.png", [AtlasPart { name: "big", w: 3, h: 3, rgba: [0] }])).starts_with("big: has 1 bytes")
+    let one: Vec<u8> = Vec.filled(400, 1)
+    assert why(try make_atlas("a.png", [AtlasPart { name: "x", w: 10, h: 10, rgba: one }], most: 16)).contains("does not fit in an atlas of 16")
+}

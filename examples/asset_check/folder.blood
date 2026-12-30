@@ -1,0 +1,356 @@
+/// Looks through the asset folder of a project and says what to fix:
+/// `blood run --release asset_check.folder.main -- ASSETS SOURCES`.
+///
+/// It reads the program in `SOURCES` for texts that name files, loads what they name, and follows what those
+/// files need. So it finds files that are missing, damaged, unused, too large or slow to load, and baked files
+/// that are out of date. It changes nothing.
+///
+/// Tests are left out, because they name files that do not exist. A name that starts with a part that the
+/// program fills in, such as `"$folder/hero.png"`, counts as a use but never as missing.
+namespace asset_check.folder
+
+/// What is wrong with a file.
+@derive(Copy, Eq, Show)
+pub enum About { Missing, Damaged, Outdated, Name, Large, Slow, Unused }
+
+/// One thing to fix.
+@derive(Eq, Show)
+pub struct Finding { pub about: About, pub path: str, pub text: str }
+
+/// When a file counts as large or slow.
+@derive(Copy)
+pub struct Limits {
+    /// The most memory that one picture may take on the card.
+    pub picture: u64 = 16_777_216
+    /// The most memory that one sound may take when it is loaded.
+    pub sound: u64 = 16_777_216
+    /// The most triangles in one model without simpler levels.
+    pub triangles: u64 = 50_000
+    /// The longest that a file may take to load, in milliseconds.
+    pub load: u64 = 50
+}
+
+/// Prints the findings. Exits with 1 when a file is missing or damaged, because then the game is broken, and with 0 otherwise.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: asset_check.folder.main -- ASSETS SOURCES...\nASSETS is the folder with models, pictures and sounds. SOURCES are the folders with the program.\n")?
+        return 2
+    }
+    let files: Vec<assets.File> = []
+    for path in below(args[0])? { files.push(assets.File { path: path.clone(), bytes: std.sys.Fs.read("${args[0]}/$path")? }) }
+    let program: Vec<assets.File> = []
+    for i in 1..args.len() {
+        for path in below(args[i])? { if path.ends_with(".blood") && !path.ends_with("_tests.blood") { program.push(assets.File { path: "${args[i]}/$path", bytes: std.sys.Fs.read("${args[i]}/$path")? }) } }
+    }
+    // A program may also name files that are outside the folder, such as pictures that it writes.
+    let all = [f.clone() for f in look(files, program) if f.about != .Missing || !(std.sys.Fs.exists(f.path) ?? false)]
+    std.sys.Stdio.write_out(report(files, all))?
+    for f in all { if f.about == .Missing || f.about == .Damaged { return 1 } }
+    0
+}
+
+/// Every file below a folder, sorted, as paths from there.
+pub fn below(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while folders.try_pop() is .Some(at) {
+        for x in std.sys.Fs.list("$root/$at")? {
+            if x.name.starts_with(".") { continue }
+            match x.kind {
+                .Dir => folders.push("$at${x.name}/")
+                .File => out.push("$at${x.name}")
+                _ => {}
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The findings as text, the worst first.
+pub fn report(files: Vec<assets.File>, all: Vec<Finding>) -> str {
+    let total: u64 = 0
+    for f in files { total += f.bytes.len() }
+    let out = "${files.len()} files, ${size_text(total)}\n"
+    if all.is_empty() { out.push("Nothing to fix.\n") }
+    for (about, title) in [
+        (About.Missing, "Missing. The game asks for these and will not find them"), (About.Damaged, "Damaged. These cannot be loaded")
+        (About.Outdated, "Out of date. The game uses the source in their place, which is slower"), (About.Name, "Names that fail on another computer")
+        (About.Large, "Large"), (About.Slow, "Slow to load"), (About.Unused, "Unused. Nothing names these, so players would download them for nothing")
+    ] {
+        let some = [f.clone() for f in all if f.about == about]
+        if some.is_empty() { continue }
+        out.push("\n$title: ${some.len()}\n")
+        for f in some { out.push("  ${f.path}: ${f.text}\n") }
+    }
+    out
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { "$bytes bytes" } else if bytes < 1_048_576 { "${bytes / 1024} KB" } else { "${bytes / 1_048_576}.${bytes % 1_048_576 * 10 / 1_048_576} MB" }
+}
+
+/// Looks through a folder. `files` is all that is in it, and `program` are the sources of the game.
+pub fn look(files: Vec<assets.File>, program: Vec<assets.File>, limits: Limits = Limits {}) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let at: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..files.len() {
+        at.insert(files[i].path.clone(), i)
+        names.push(files[i].path.clone())
+    }
+    let used = Vec.filled(files.len(), false)
+    let open: Vec<u64> = []
+    for source in program {
+        for text in texts_in(source.bytes) {
+            if !text.contains("*") && at.get_cloned_str(text) is .Some(i) {
+                use_file(i, mut used, mut open)
+                continue
+            }
+            if !looks_like_a_file(text) { continue }
+            let found = false
+            for i in 0..names.len() {
+                // The program may name the asset folder too, or fill it in.
+                if text.ends_with("/${names[i]}") || (text.contains("*") && (fits(text, names[i]) || fits(text, "*/${names[i]}"))) {
+                    use_file(i, mut used, mut open)
+                    found = true
+                }
+            }
+            if found || text.starts_with("*") { continue }
+            let why = if text.contains("*") { "${source.path} puts this name together, and no file fits it" } else { "${source.path} names it. ${capital(sack.missing_file(text, names))}" }
+            add(mut out, .Missing, text, why)
+        }
+    }
+    // What the used files need is used too.
+    while open.try_pop() is .Some(i) {
+        for need in needs_of(files[i], files, at) {
+            if at.get_cloned_str(need) is .Some(k) { use_file(k, mut used, mut open) }
+            else { add(mut out, .Missing, need, "${files[i].path} needs it. ${capital(sack.missing_file(need, names))}") }
+        }
+    }
+    for i in 0..files.len() {
+        let f = files[i]
+        if check_name(f.path, names) is .Some(why) { add(mut out, .Name, f.path, why) }
+        if f.path.ends_with(".baked") {
+            if outdated(f, files, at) is .Some(why) { add(mut out, .Outdated, f.path, why) }
+            continue
+        }
+        if !used[i] && !is_note(f.path) { add(mut out, .Unused, f.path, size_text(f.bytes.len())) }
+        weigh(f, files, at, limits, mut out)
+    }
+    out
+}
+
+priv fn add(mut out: Vec<Finding>, about: About, path: str, text: str) {
+    for f in out { if f.about == about && f.path == path { return } }
+    out.push(Finding { about, path: path.clone(), text: text.clone() })
+}
+
+priv fn use_file(i: u64, mut used: Vec<bool>, mut open: Vec<u64>) {
+    if used[i] { return }
+    used[i] = true
+    open.push(i)
+}
+
+priv fn capital(text: str) -> str { if text.starts_with("there") { "T${text[1..text.len()]}" } else { text.clone() } }
+
+/// Licences and notes about where a file is from belong in the folder, and no program names them.
+priv fn is_note(path: str) -> bool {
+    let parts = path.split("/")
+    let upper = std.text.upper(parts[parts.len() - 1])
+    upper.ends_with(".MD") || upper.starts_with("LICENSE") || upper.starts_with("LICENCE") || upper.starts_with("CREDITS")
+}
+
+/// The texts between quotation marks in a program. What a program fills in, such as `$name`, becomes `*`.
+pub fn texts_in(source: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < source.len() {
+        if source[i] == '/' && i + 1 < source.len() && source[i + 1] == '/' {
+            while i < source.len() && source[i] != '\n' { i += 1 }
+            continue
+        }
+        if source[i] != '"' {
+            i += 1
+            continue
+        }
+        i += 1
+        let text = std.bytes.Bytes.new()
+        while i < source.len() && source[i] != '"' && source[i] != '\n' {
+            if source[i] == '\\' {
+                i += 2
+                continue
+            }
+            if source[i] != '$' {
+                text.push_byte(source[i])
+                i += 1
+                continue
+            }
+            if i + 1 < source.len() && source[i + 1] == '$' {
+                text.push_byte('$')
+                i += 2
+                continue
+            }
+            text.push_byte('*')
+            i += 1
+            if i < source.len() && source[i] == '{' {
+                let depth: u64 = 1
+                i += 1
+                while i < source.len() && depth > 0 {
+                    if source[i] == '{' { depth += 1 } else if source[i] == '}' { depth -= 1 }
+                    i += 1
+                }
+            } else { while i < source.len() && is_word(source[i]) { i += 1 } }
+        }
+        i += 1
+        let t = text.to_str() ?? ""
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Whether a text is meant as the path of an asset: it has the ending of one, a name before that, and no spaces.
+priv fn looks_like_a_file(text: str) -> bool {
+    if text.contains(" ") || text.contains("\n") || text.contains("://") || text.starts_with(".") || text.starts_with("*.") { return false }
+    match assets.kind_of(text) { .Bytes | .Text => false, _ => true }
+}
+
+/// Whether `path` fits a text in which each `*` stands for any letters.
+pub fn fits(pattern: str, path: str) -> bool {
+    let parts = pattern.split("*")
+    let first = parts[0].clone()
+    let last = parts[parts.len() - 1].clone()
+    if path.len() < first.len() + last.len() || !path.starts_with(first) || !path.ends_with(last) { return false }
+    let rest = "${path[first.len()..(path.len() - last.len())]}"
+    for i in 1..(parts.len() - 1) {
+        let at = rest.find(parts[i]) catch { std.NotFound { .. } => return false }
+        rest = "${rest[(at + parts[i].len())..rest.len()]}"
+    }
+    true
+}
+
+/// Loads one file as a game does and lists every other file that it asks for. A text file needs what it names.
+priv fn needs_of(f: assets.File, files: Vec<assets.File>, at: Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let kind = assets.kind_of(f.path)
+    if kind == .Text || kind == .Bytes {
+        if kind == .Text { for t in texts_in(f.bytes) { if at.get_cloned_str(t).is_some() { out.push(t.clone()) } } }
+        return out
+    }
+    let store = assets.Assets.new()
+    match kind {
+        .Model => { let _ = store.load<assets.Model>(f.path) }
+        .Sheet => { let _ = store.load<assets.Sheet>(f.path) }
+        .Material => { let _ = store.load<assets.MaterialFile>(f.path) }
+        .List => { let _ = store.load<assets.AssetList>(f.path) }
+        _ => return out
+    }
+    while store.waiting() > 0 {
+        for w in store.take_wants() {
+            if w.path != f.path { out.push(w.path.clone()) }
+            // A file of its own is looked at in its own turn. A buffer belongs to the model that names it.
+            let mine = w.path == f.path || assets.kind_of(w.path) == .Bytes
+            match at.get_cloned_str(w.path) {
+                .Some(i) => if mine { store.supply(w, files[i].bytes.clone()) } else { store.refuse(w, "not now") }
+                .None => store.refuse(w, "not there")
+            }
+        }
+        let _ = store.work(1_000_000_000)
+    }
+    out
+}
+
+priv fn check_name(path: str, names: Vec<str>) -> Option<str> {
+    if sack.path_fault(path) is .Some(why) { return .Some(why) }
+    let small = std.text.lower(path)
+    for n in names { if n < path && std.text.lower(n) == small { return .Some("differs from `$n` only in capital letters. On Windows and macOS one of them replaces the other. Rename one") } }
+    .None
+}
+
+/// Why a baked file is of no use, or `.None` when it is right.
+priv fn outdated(f: assets.File, files: Vec<assets.File>, at: Map<str, u64>) -> Option<str> {
+    let sources = match try assets.baked_sources(f.bytes) { .Ok(list) => move list, .Err(e) => return .Some(e.text()) }
+    for s in sources {
+        let .Some(i) = at.get_cloned_str(s.path) else { return .Some("was made from `${s.path}`, which is gone. Delete it, or put the source back") }
+        if std.hash.xxh64(files[i].bytes, 0) != s.hash { return .Some("`${s.path}` has changed since. Bake again") }
+    }
+    .None
+}
+
+/// Loads a file, and says what is too much about it.
+priv fn weigh(f: assets.File, files: Vec<assets.File>, at: Map<str, u64>, limits: Limits, mut out: Vec<Finding>) {
+    let kind = assets.kind_of(f.path)
+    if kind == .Bytes || kind == .Text { return }
+    match kind {
+        .Model => weigh_as<assets.Model>(f, files, at, limits, mut out)
+        .Color => weigh_as<assets.ColorTexture>(f, files, at, limits, mut out)
+        .Light => weigh_as<assets.LightTexture>(f, files, at, limits, mut out)
+        .Sound => weigh_as<assets.Sound>(f, files, at, limits, mut out)
+        .Sheet => weigh_as<assets.Sheet>(f, files, at, limits, mut out)
+        .Material => weigh_as<assets.MaterialFile>(f, files, at, limits, mut out)
+        _ => weigh_as<assets.AssetList>(f, files, at, limits, mut out)
+    }
+}
+
+priv fn weigh_as<T: assets.Asset>(f: assets.File, files: Vec<assets.File>, at: Map<str, u64>, limits: Limits, mut out: Vec<Finding>) {
+    match try read_all<T>(f, files, at) {
+        .Err(e) => if !e.text().is_empty() { add(mut out, .Damaged, f.path, e.text()) }
+        .Ok((l, cost)) => {
+            let whole = l
+            let size = whole.size_now()
+            let .Some(x) = assets.Asset.take<T>(mut whole) else { return }
+            say_large(f, assets.Asset.kind<T>(), x, size, limits, mut out)
+            if cost < limits.load * 1_000_000 { return }
+            // The same file baked, to say what baking would gain.
+            let baked = assets.File { path: f.path.clone(), bytes: assets.bake(x, 0) }
+            let after = match try read_all<T>(baked, [], at) { .Ok((_, ns)) => ns, .Err(_) => cost }
+            add(mut out, .Slow, f.path, "takes about ${cost / 1_000_000} ms to load. Baked, it takes about ${std.num.max(after / 1_000_000, 1)} ms. Run `sack bake`")
+        }
+    }
+}
+
+/// Loads a file in steps. Answers the loader when it is done and what it cost, in nanoseconds by its own estimate.
+priv fn read_all<T: assets.Asset>(f: assets.File, files: Vec<assets.File>, at: Map<str, u64>) -> (assets.Loader, u64) fails { assets.Error } {
+    let l = assets.Loader.new(assets.Asset.kind<T>(), f.path, f.bytes.clone())?
+    let cost: u64 = 0
+    while true {
+        for m in l.missing() {
+            // A buffer that is not there is already in the list of missing files.
+            let .Some(i) = at.get_cloned_str(m) else { fail assets.Error { place: "", why: "" } }
+            l.give(m, files[i].bytes.clone())?
+        }
+        cost += l.next_cost()
+        if !l.step()? { break }
+    }
+    (l, cost)
+}
+
+priv fn say_large<T: assets.Asset>(f: assets.File, kind: assets.Kind, x: T, size: u64, limits: Limits, mut out: Vec<Finding>) {
+    let blobs = assets.baked_blobs(assets.bake(x, 0)) ?? []
+    match kind {
+        .Color | .Light => if size > limits.picture {
+            add(mut out, .Large, f.path, "takes ${size_text(size)} on the graphics card. At half the width and height it takes ${size_text(size / 4)}, and baked in blocks also ${size_text(size / 4)}")
+        }
+        .Sound => if size > limits.sound {
+            add(mut out, .Large, f.path, "takes ${size_text(size)} in memory while it is loaded. Stream it when it is music, or cut it when it is an effect")
+        }
+        .Model => {
+            let vertices: u64 = 0
+            let corners: u64 = 0
+            let levels: u64 = 0
+            for b in blobs {
+                if b.role == .Positions { vertices += b.len / b.stride.to_u64() }
+                if b.role == .Indices { corners += b.len / b.stride.to_u64() }
+                if b.role == .LevelIndices { levels += 1 }
+            }
+            if corners / 3 > limits.triangles && levels == 0 {
+                let loose = if vertices == corners { " Each triangle has its own three vertices. Export it with shared vertices, which takes about a sixth of them." } else { "" }
+                add(mut out, .Large, f.path, "has ${corners / 3} triangles and no simpler version for when it is far away.$loose `asset_check.meshes.improve` adds them when it is baked")
+            }
+        }
+        _ => {}
+    }
+}

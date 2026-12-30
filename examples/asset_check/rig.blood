@@ -1,0 +1,226 @@
+/// Shows assets on the graphics card, offscreen, with everything taken from a store through its uploads. The
+/// programs that need a real device share it.
+namespace asset_check.rig
+
+/// The most bytes one frame copies to the card.
+pub const BUDGET: u64 = 4_194_304
+priv const SIDE: u32 = 256
+
+/// A picture on the card, and the one that is replacing it.
+priv struct Shown {
+    path: str
+    version: u64
+    texture: gpu.Texture
+    /// The mips of a newer version as they arrive.
+    coming: Option<gpu.Texture>
+    coming_version: u64
+}
+
+/// The first surface of a model on the card.
+priv struct Shape { path: str, version: u64, parts: [gpu.Buffer; 4], count: u32, coming: Option<[gpu.Buffer; 4]>, coming_version: u64, coming_count: u32 }
+
+/// The system that draws, by the arguments of a program: `vulkan`, or `direct3d12`, or what fits the computer.
+pub fn backend_of(args: Vec<str>) -> platform.Backend { if args.contains("vulkan") { .Vulkan } else if args.contains("direct3d12") { .Direct3d12 } else { .Any } }
+
+/// The textures and buffers of a small renderer that takes its data from a store.
+pub struct Rig {
+    pub picture: gpu.Texture
+    priv depth: gpu.Texture
+    priv solid: gpu.Pipeline
+    priv sampler: gpu.Sampler
+    priv staging: gpu.Staging
+    priv shown: Vec<Shown>
+    priv shapes: Vec<Shape>
+    /// Stands in the place of an array that has not come yet.
+    priv nothing: gpu.Buffer
+    /// Textures and buffers that were given back to the card.
+    pub released: u64
+}
+
+/// One thing to draw: a shape with a picture, its colour, and where it is on the screen from -1 to 1.
+pub struct Item { pub shape: str, pub picture: str, pub color: [f32; 3] = [1.0, 1.0, 1.0], pub at: math.Vec2 = math.Vec2.ZERO, pub size: f32 = 1.0 }
+
+/// `room` is the staging memory of one frame: its budget and one large mip.
+pub fn Rig.open(mut g: gpu.Gpu, room: u64 = 8_388_608) -> Rig needs { gpu.Driver } fails { gpu.Error } {
+    let format = gpu.Format.Rgba8Srgb
+    Rig {
+        picture: g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, format, uses: gpu.TextureUse { sampled: true, target: true } })?
+        depth: g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, format: .Depth32, uses: gpu.TextureUse { target: true } })?
+        solid: g.pipeline(gpu.GraphicsSpec {
+            vertex: first_light.solid_vs(), fragment: first_light.solid_fs()
+            slots: [gpu.VertexSlot { attributes: [.F32x3] }, gpu.VertexSlot { attributes: [.F32x3] }, gpu.VertexSlot { attributes: [.F32x2] }]
+            outputs: [gpu.Output { format }], depth: .Some(gpu.DepthTest {})
+        })?
+        sampler: g.sampler()?
+        staging: g.staging(room.to_u32())?
+        shown: [], shapes: [], nothing: g.buffer(16, vertex: true)?, released: 0
+    }
+}
+
+/// Gives everything back to the card.
+pub fn Rig.close(move r: Rig, g: gpu.Gpu) needs { gpu.Driver } {
+    let Rig { staging, .. } = move r
+    g.release_staging(move staging)
+}
+
+priv fn format_of(u: assets.Upload) -> gpu.Format {
+    match u.format {
+        .Rgba8 => if u.kind == .Color { .Rgba8Srgb } else { .Rgba8 }
+        .Bc7 => if u.kind == .Color { .Bc7Srgb } else { .Bc7 }
+        .Bc5 => .Bc5
+        .Bc4 => .Bc4
+        .Bc6hFloat => .Bc6hFloat
+        .Rgba16Float => .Rgba16Float
+    }
+}
+
+/// Puts what the store has ready in memory that the card reads, within the budget of one frame. What it
+/// replaces stays in use until the new version is complete.
+pub fn Rig.take(mut r: Rig, mut g: gpu.Gpu, mut store: assets.Assets, budget: u64 = BUDGET) needs { gpu.Driver } fails { gpu.Error } {
+    let left = budget
+    while left > 0 {
+        // One piece at a time, because the first of a picture or shape costs more than its bytes.
+        let piece = store.take_uploads(left, 1)
+        if piece.is_empty() { return }
+        let u = piece[0]
+        let made = if u.role == .Pixels { r.take_pixels(mut g, u, store)? } else { r.take_shape(mut g, u, store.upload_bytes(u))? }
+        left -= std.num.min(left, u.len + made * MAKING)
+    }
+}
+
+/// Making a texture or a buffer takes the driver as long as copying this many bytes.
+priv const MAKING: u64 = 1_500_000
+
+/// Records the copies of what `take` put there. Call it before `draw`.
+pub fn Rig.send(mut r: Rig, g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } { r.staging.flush(g, mut c) }
+
+/// Says how many textures it made.
+priv fn Rig.take_pixels(mut r: Rig, mut g: gpu.Gpu, u: assets.Upload, store: assets.Assets) -> u64 needs { gpu.Driver } fails { gpu.Error } {
+    let at = r.shown.len()
+    for i in 0..r.shown.len() { if r.shown[i].path == u.path { at = i } }
+    let begun = at < r.shown.len() && r.shown[at].coming.is_some() && r.shown[at].coming_version == u.version
+    if !begun {
+        // The first piece is the smallest mip, so its level tells how many there are and how large the first is.
+        let texture = g.texture(gpu.TextureSpec { width: u.full_w, height: u.full_h, format: format_of(u), uses: gpu.TextureUse { sampled: true }, mips: u.owner + 1 })?
+        if at == r.shown.len() { r.shown.push(Shown { path: u.path.clone(), version: 0, texture, coming: .None, coming_version: 0 }) }
+        if r.shown[at].coming is .Some(old) { r.give_back(mut g, old) }
+        r.shown[at].coming = .Some(texture)
+        r.shown[at].coming_version = u.version
+    }
+    let made: u64 = if begun { 0 } else { 1 }
+    let .Some(texture) = r.shown[at].coming else { return made }
+    if u.from + u.len == u.total && store.upload_mip(u) is .Some(m) { r.staging.image(g, texture, m.rgba, mip: u.owner) }
+    if !u.last { return made }
+    if r.shown[at].version > 0 {
+        let old = r.shown[at].texture
+        r.give_back(mut g, old)
+    }
+    r.shown[at].texture = texture
+    r.shown[at].version = u.version
+    r.shown[at].coming = .None
+    made
+}
+
+/// The card frees a texture once no frame that was sent to it reads it any more.
+priv fn Rig.give_back(mut r: Rig, mut g: gpu.Gpu, t: gpu.Texture) needs { gpu.Driver } {
+    g.release_texture(t)
+    r.released += 1
+}
+
+/// Says how many buffers it made.
+priv fn Rig.take_shape(mut r: Rig, mut g: gpu.Gpu, u: assets.Upload, bytes: Vec<u8>) -> u64 needs { gpu.Driver } fails { gpu.Error } {
+    let slot: u64 = match u.role { .Positions => 0, .Normals => 1, .Uv0 => 2, .Indices => 3, _ => 4 }
+    let at = r.shapes.len()
+    for i in 0..r.shapes.len() { if r.shapes[i].path == u.path { at = i } }
+    if u.role == .Positions && u.from == 0 && u.owner == 0 {
+        // All four arrays get their size when their first piece comes. The positions come first.
+        let made: [gpu.Buffer; 4] = [r.nothing; 4]
+        if at == r.shapes.len() { r.shapes.push(Shape { path: u.path.clone(), version: 0, parts: made, count: 0, coming: .None, coming_version: 0, coming_count: 0 }) }
+        r.shapes[at].coming = .Some(made)
+        r.shapes[at].coming_version = u.version
+    }
+    let count: u64 = 0
+    if at == r.shapes.len() || r.shapes[at].coming_version != u.version { return 0 }
+    let .Some(made) = r.shapes[at].coming else { return 0 }
+    if slot < 4 && u.owner == 0 {
+        if u.from == 0 {
+            made[slot] = g.buffer(u.total.to_u32(), vertex: slot < 3, index: slot == 3)?
+            count = 1
+        }
+        r.staging.bytes(g, made[slot], u.from.to_u32(), bytes)
+        if slot == 3 { r.shapes[at].coming_count = (u.total / 4).to_u32() }
+        r.shapes[at].coming = .Some(made)
+    }
+    if !u.last { return count }
+    if r.shapes[at].version > 0 {
+        for b in r.shapes[at].parts { g.release_buffer(b) }
+        r.released += 4
+    }
+    r.shapes[at].parts = made
+    r.shapes[at].count = r.shapes[at].coming_count
+    r.shapes[at].version = u.version
+    r.shapes[at].coming = .None
+    count
+}
+
+/// Gives the card's memory back for everything the store has evicted.
+pub fn Rig.forget(mut r: Rig, mut g: gpu.Gpu, path: str) needs { gpu.Driver } {
+    let i: u64 = 0
+    while i < r.shown.len() {
+        if r.shown[i].path != path {
+            i += 1
+            continue
+        }
+        let (texture, coming, version) = (r.shown[i].texture, r.shown[i].coming, r.shown[i].version)
+        if version > 0 { r.give_back(mut g, texture) }
+        if coming is .Some(t) { r.give_back(mut g, t) }
+        let _ = try r.shown.swap_remove(i)
+    }
+}
+
+/// Whether the picture is on the card in some version.
+pub fn Rig.has(r: Rig, path: str) -> bool {
+    for s in r.shown { if s.path == path && s.version > 0 { return true } }
+    for s in r.shapes { if s.path == path && s.version > 0 { return true } }
+    false
+}
+
+/// The version of a picture or shape that the next frame shows, or 0.
+pub fn Rig.version(r: Rig, path: str) -> u64 {
+    for s in r.shown { if s.path == path { return s.version } }
+    for s in r.shapes { if s.path == path { return s.version } }
+    0
+}
+
+/// Draws the items over a dark ground, seen straight on.
+pub fn Rig.draw(mut r: Rig, mut c: gpu.Commands, items: Vec<Item>) needs { gpu.Driver } {
+    let pass = c.render([gpu.ColorTarget { texture: r.picture, clear: .Some([0.01, 0.01, 0.01, 1.0]), fresh: true }], .Some(gpu.DepthTarget { texture: r.depth, fresh: true }))
+    pass.bind(r.solid)
+    for x in items {
+        for s in r.shapes {
+            if s.path != x.shape || s.version == 0 { continue }
+            for p in r.shown {
+                if p.path != x.picture || p.version == 0 { continue }
+                let place = math.Mat4.from_scale_rotation_translation(math.Vec3.new(x.size, x.size, 0.1), math.Quat.IDENTITY, math.Vec3.new(x.at.x, x.at.y, 0.5))
+                let numbers: Vec<f32> = []
+                for v in gpu.matrix(place) { numbers.push(v) }
+                for v in gpu.matrix(math.Mat4.IDENTITY) { numbers.push(v) }
+                c.vertex_uniform(0, numbers)
+                // The light comes from the front, and its colour is the colour of the material.
+                c.fragment_uniform(0, [0.0, 0.0, -1.0, 0.0, x.color[0], x.color[1], x.color[2], 0.0, 0.0, 0.0, 0.0, 0.0])
+                pass.vertices([s.parts[0], s.parts[1], s.parts[2]])
+                pass.indices(s.parts[3], true)
+                pass.textures([gpu.Sampled { texture: p.texture, sampler: r.sampler }])
+                pass.draw_indexed(s.count)
+            }
+        }
+    }
+    pass.end()
+}
+
+/// The mean colour of a square of the last picture, in pixels.
+pub fn mean(pixels: [u8], x: u64, y: u64, size: u64) -> [u64; 3] {
+    let sum: [u64; 3] = [0; 3]
+    for j in y..(y + size) { for i in x..(x + size) { for c in 0..3 { sum[c] += pixels[(j * SIDE.to_u64() + i) * 4 + c].to_u64() } } }
+    [sum[0] / (size * size), sum[1] / (size * size), sum[2] / (size * size)]
+}

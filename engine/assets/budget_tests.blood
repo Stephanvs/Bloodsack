@@ -1,0 +1,205 @@
+/// Budgets for memory and for uploads.
+namespace assets
+
+/// The baked file of a grey picture of 256 by 256 with its mips: 349,524 bytes of pixels.
+priv fn baked_picture(value: u8) -> Vec<u8> {
+    let first = Mip { w: 256, h: 256, rgba: Vec.filled(262144, value) }
+    bake(ColorTexture { mips: mip_chain(move first, true) }, 0)
+}
+
+priv const PICTURE: u64 = 349_524
+
+/// Answers every request with the picture whose grey is the number in its path.
+priv fn answer_pictures(mut a: Assets, files: Vec<Vec<u8>>) {
+    for w in a.take_wants() {
+        let n = std.num.parse_u64(w.path[1..w.path.len() - 4]) ?? 0
+        a.supply(w, files[n % files.len()].clone())
+    }
+}
+
+test "a flight past sixty pictures stays under the limit the whole time" {
+    let files = [baked_picture((i * 20).to_u8()) for i in 0..8]
+    let a = Assets.new()
+    a.limit = 12 * PICTURE
+    let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..60]
+    let shown: u64 = 0
+    for frame in 0..360 {
+        answer_pictures(mut a, files)
+        let _ = a.work(400_000)
+        // Four pictures are in view, and the view moves on by one every six frames.
+        let first = frame / 6
+        for k in first..std.num.min(first + 4, 60) {
+            a.touch(all[k])
+            if a.get(all[k]) is .Some(t) && t.mips[0].rgba[0] == (k % 8 * 20).to_u8() { shown += 1 }
+        }
+        assert a.memory().loaded + a.memory().loading <= a.limit
+    }
+    assert a.memory().most <= a.limit && a.memory().most > 6 * PICTURE
+    // The view asks for 1,404 pictures in all. Each of the 60 comes into view once and is read then, so it is
+    // missing in one frame at most on average.
+    assert shown >= 1404 - 60 && a.problems() == []
+}
+
+test "what a frame used stays until the graphics card is done with it" {
+    let a = Assets.new()
+    let one = a.load<ColorTexture>("p1.png")
+    let two = a.load<ColorTexture>("p2.png")
+    answer_pictures(mut a, [baked_picture(9)])
+    let _ = a.work(PLENTY)
+    a.touch(one)
+    a.touch(two)
+    // Three frames may still be on the way to the screen.
+    for _ in 0..2 {
+        let _ = a.work(PLENTY)
+        a.touch(two)
+        assert a.trim(0) == 0 && a.state(one) == .Ready
+    }
+    let _ = a.work(PLENTY)
+    assert a.trim(0) == PICTURE && a.state(one) == .Evicted && a.state(two) == .Ready
+}
+
+test "an asset that was never touched goes before one that was" {
+    let a = Assets.new()
+    let one = a.load<ColorTexture>("p1.png")
+    let two = a.load<ColorTexture>("p2.png")
+    answer_pictures(mut a, [baked_picture(9)])
+    let _ = a.work(PLENTY)
+    a.touch(two)
+    assert a.trim(PICTURE) == PICTURE && a.state(one) == .Evicted && a.state(two) == .Ready
+}
+
+test "a limit that is full of assets in use says so, and loads on when there is room" {
+    let a = Assets.new()
+    // One picture that is loaded, and the file and the pixels of another.
+    a.limit = 3 * PICTURE + 4096
+    let one = a.load<ColorTexture>("p1.png")
+    answer_pictures(mut a, [baked_picture(9)])
+    let _ = a.work(PLENTY)
+    let two = a.load<ColorTexture>("p2.png")
+    for _ in 0..6 {
+        a.touch(one)
+        answer_pictures(mut a, [baked_picture(9)])
+        let _ = a.work(PLENTY)
+    }
+    assert a.state(two) == .Ready
+    // Two are in use now, and a third would need room for its file and its pixels.
+    let three = a.load<ColorTexture>("p3.png")
+    for _ in 0..6 {
+        for h in [one, two, three] { a.touch(h) }
+        answer_pictures(mut a, [baked_picture(9)])
+        let _ = a.work(PLENTY)
+    }
+    assert a.state(three) == .Waiting && a.state(one) == .Ready && a.state(two) == .Ready
+    assert says(a, ["p3.png", "`limit`", "in use", "Raise `limit`"])
+    // The first one is no longer shown, so it makes room.
+    for _ in 0..8 {
+        a.touch(two)
+        a.touch(three)
+        answer_pictures(mut a, [baked_picture(9)])
+        let _ = a.work(PLENTY)
+    }
+    assert a.state(one) == .Evicted && a.state(three) == .Ready
+}
+
+test "uploads keep to their budget, bring small mips first, and add up to the asset" {
+    let a = Assets.new()
+    a.track_uploads = true
+    let p = a.load<ColorTexture>("p1.png")
+    let m = a.load<Model>("m.glb")
+    for w in a.take_wants() { if w.path == "m.glb" { a.supply(w, wavy_glb(60, 60, false)) } else { a.supply(w, picture_png(300)) } }
+    let _ = a.work(PLENTY)
+    let mips: Vec<Vec<u8>> = [[] for _ in 0..9]
+    let shape: Vec<u8> = []
+    let done: Vec<str> = []
+    let order: Vec<u32> = []
+    let waiting = a.uploads_waiting()
+    while waiting > 0 {
+        let sum: u64 = 0
+        for u in a.take_uploads(300_000) {
+            let bytes = a.upload_bytes(u)
+            assert bytes.len() == u.len && u.len > 0
+            sum += u.len
+            if u.kind == .Color {
+                assert mips[u.owner.to_u64()].len() == u.from && u.from % (u.w.to_u64() * 4) == 0
+                mips[u.owner.to_u64()].push_bytes(bytes)
+                order.push(u.owner)
+            } else if u.role == .Positions { shape.push_bytes(bytes) }
+            if u.last { done.push(u.path.clone()) }
+        }
+        assert sum > 0 && sum <= 300_000 && a.uploads_waiting() == waiting - sum
+        waiting -= sum
+    }
+    assert done == ["p1.png", "m.glb"] && order[0] == 8 && order[order.len() - 1] == 0
+    assert a.get(p) is .Some(t) && [x.rgba.clone() for x in t.mips] == mips
+    assert a.get(m) is .Some(x) && std.f32.from_bits(std.bytes.load_u32_le(shape, 5 * 12 + 8)) == x.meshes[0].surfaces[0].positions[5].z
+    // A picture that is loaded again leaves no pieces of the old one.
+    let _ = a.reload("p1.png")
+    for w in a.take_wants() { a.supply(w, picture_png(2)) }
+    let _ = a.work(PLENTY)
+    a.evict(m)
+    assert a.uploads_waiting() == 20 && a.take_uploads(1000).len() == 2
+}
+
+test "a piece larger than the budget is cut at whole rows, and a row alone may go over it" {
+    let a = Assets.new()
+    a.track_uploads = true
+    let _ = a.load<ColorTexture>("p.png")
+    for w in a.take_wants() { a.supply(w, picture_png(300)) }
+    let _ = a.work(PLENTY)
+    // The nine mips of 300 by 300 pixels hold 119,920 pixels of 4 bytes.
+    assert a.uploads_waiting() == 119_920 * 4
+    let sum: u64 = 0
+    let ends: u64 = 0
+    while a.uploads_waiting() > 0 {
+        let u = a.take_uploads(1000)
+        for x in u {
+            assert x.from % (x.w.to_u64() * 4) == 0 && x.len % (x.w.to_u64() * 4) == 0
+            assert x.len <= 1000 || (u.len() == 1 && x.len == x.w.to_u64() * 4)
+            sum += x.len
+            if x.last { ends += 1 }
+        }
+    }
+    assert sum == 119_920 * 4 && ends == 1
+}
+
+test "a loading screen ends when the limit is full of what was read ahead" {
+    let a = Assets.new()
+    a.limit = 6 * PICTURE
+    let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..20]
+    assert a.waiting() == 20
+    let frames: u64 = 0
+    while a.waiting() > 0 && frames < 100 {
+        answer_pictures(mut a, [baked_picture(9)])
+        let _ = a.work(PLENTY)
+        frames += 1
+    }
+    assert frames < 100 && a.state(all[0]) == .Ready && a.state(all[19]) == .Waiting && a.memory().most <= a.limit
+    // One that is parked comes as soon as it is needed.
+    for _ in 0..3 {
+        a.touch(all[19])
+        answer_pictures(mut a, [baked_picture(9)])
+        let _ = a.work(PLENTY)
+    }
+    assert a.state(all[19]) == .Ready
+}
+
+test "files larger than anyone expected do not break the limit" {
+    // Each file takes 5.6 MB, above what the store expects of a first one, and 40 are in view at once.
+    let first = Mip { w: 1024, h: 1024, rgba: Vec.filled(4194304, 77) }
+    let file = bake(ColorTexture { mips: mip_chain(move first, true) }, 0)
+    let a = Assets.new()
+    a.limit = 64_000_000
+    let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..40]
+    let shown: u64 = 0
+    for frame in 0..60 {
+        for w in a.take_wants() { a.supply(w, file.clone()) }
+        let _ = a.work(8_000_000)
+        for k in 0..6 {
+            let h = all[std.num.min(frame / 2, 34) + k]
+            a.touch(h)
+            if a.get(h).is_some() { shown += 1 }
+        }
+        assert a.memory().loaded + a.memory().loading <= a.limit
+    }
+    assert a.memory().most <= a.limit && a.problems() == [] && shown > 200
+}

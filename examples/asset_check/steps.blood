@@ -2,56 +2,90 @@
 /// `blood run asset_check.steps.main`.
 namespace asset_check.steps
 
-/// Loads `bytes` step by step and adds a table row. `runs` loads happen, and each number is the
-/// middle one of them, because a busy computer makes single ones long.
-priv fn time_steps(name: str, kind: assets.Kind, bytes: Vec<u8>, mut out: str) fails { assets.Error } {
-    let totals: Vec<u64> = []
-    let longests: Vec<u64> = []
-    let steps: u64 = 0
+/// Loads `bytes` step by step and adds a table row. Each step does the same work in every run, so its fastest
+/// run is what it takes when no other program gets in between.
+priv fn time_steps(name: str, kind: assets.Kind, bytes: Vec<u8>, blocks: bool, mut out: str) fails { assets.Error } {
+    let best: Vec<u64> = []
     let guesses: u64 = 0
-    for _ in 0..RUNS {
+    for run in 0..RUNS {
         let l = assets.Loader.new(kind, "a", bytes.clone())?
-        let total: u64 = 0
-        let longest: u64 = 0
-        steps = 0
-        guesses = 0
+        l.blocks = blocks
+        let k: u64 = 0
         let more = true
         while more {
-            guesses += l.next_cost()
+            if run == 0 { guesses += l.next_cost() }
             let from = std.perf.now_ns()
             more = l.step()?
             let took = std.perf.now_ns() - from
-            total += took
-            longest = std.num.max(longest, took)
-            steps += 1
+            if run == 0 { best.push(took) } else { best[k] = std.num.min(best[k], took) }
+            k += 1
         }
-        totals.push(total)
-        longests.push(longest)
     }
-    totals.sort()
-    longests.sort()
-    out.push("| $name | $steps | ${guesses / 1000} | ${totals[RUNS / 2] / 1000} | ${longests[RUNS / 2] / 1000} |\n")
+    let total: u64 = 0
+    let longest: u64 = 0
+    for x in best {
+        total += x
+        longest = std.num.max(longest, x)
+    }
+    out.push("| $name | ${best.len()} | ${guesses / 1000} | ${total / 1000} | ${longest / 1000} |\n")
 }
 
-priv const RUNS: u64 = 9
-
-/// A picture with a slow gradient and some detail.
-priv fn picture(size: u32) -> Vec<u8> fails { image.Error } {
-    let pixels: Vec<u8> = []
-    for y in 0..size {
-        for x in 0..size { for c in [x * 255 / size, y * 255 / size, (x * 7 ^ y * 13) & 63, 255] { pixels.push(c.to_u8()) } }
-    }
-    image.png_encode(image.Image { w: size, h: size, pixels })?
-}
+priv const RUNS: u64 = 7
 
 /// Prints the table for a mesh and a texture, each from its source and baked.
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, assets.Error, image.Error } {
     let out = "| Asset | Steps | Estimate in us | Measured in us | Longest step in us |\n|---|---|---|---|---|\n"
     let mesh = assets.wavy_glb(250, 200, false)
-    let png = picture(1024)?
-    time_steps("Mesh, 100,000 triangles, GLB", .Model, mesh, mut out)?
-    time_steps("Mesh, 100,000 triangles, baked", .Model, assets.bake(assets.read_gltf("a", mesh.clone(), [])?, 0), mut out)?
-    time_steps("Texture, 1024 by 1024, PNG", .Color, png, mut out)?
-    time_steps("Texture, 1024 by 1024, baked", .Color, assets.bake(assets.read_color_texture(png)?, 0), mut out)?
+    let pixels = asset_check.pictures.ground(2048)
+    let png = image.png_encode(image.Image { w: 2048, h: 2048, pixels: pixels.clone() })?
+    let jpeg = image.jpeg_encode_420(image.Image { w: 2048, h: 2048, pixels }, 90)?
+    time_steps("Mesh, 100,000 triangles, GLB", .Model, mesh, false, mut out)?
+    time_steps("Mesh, 100,000 triangles, baked", .Model, assets.bake(assets.read_gltf("a", mesh.clone(), [])?, 0), false, mut out)?
+    time_steps("Picture, 2,048 square, PNG", .Color, png, false, mut out)?
+    time_steps("Picture, 2,048 square, JPEG", .Color, jpeg, false, mut out)?
+    let picture = assets.read_color_texture(png)?
+    time_steps("Picture, 2,048 square, baked", .Color, assets.bake(picture, 0), false, mut out)?
+    time_steps("Picture, 2,048 square, baked in blocks and unpacked", .Color, assets.bake(picture, 0, blocks: true, effort: .Fast), false, mut out)?
+    time_steps("Picture, 2,048 square, baked in blocks and kept", .Color, assets.bake(picture, 0, blocks: true, effort: .Fast), true, mut out)?
+    out.push("\n| Baked file, and how it is trusted | Files read | KB read | Rounds of asking | Work in us |\n|---|---|---|---|---|\n")
+    for (name, source, baked) in [
+        ("Picture, 2,048 square", png.clone(), assets.bake(picture, 0, files: [assets.SourceFile { path: "a", hash: std.hash.xxh64(png, 0) }]))
+        ("Mesh, 100,000 triangles", mesh.clone(), assets.bake(assets.read_gltf("a", mesh.clone(), [])?, 0, files: [assets.SourceFile { path: "a", hash: std.hash.xxh64(mesh, 0) }]))
+    ] {
+        for trust in [false, true] { out.push(freshness(name, source, baked, trust)) }
+    }
     std.sys.Stdio.write_out(out)?
+}
+
+/// Loads a baked file through a store, with and without the comparison with its source.
+priv fn freshness(name: str, source: Vec<u8>, baked: Vec<u8>, trust: bool) -> str {
+    let least: u64 = std.u64.MAX
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let rounds: u64 = 0
+    for _ in 0..RUNS {
+        let a = assets.Assets.new()
+        a.trust_baked = trust
+        if name.starts_with("Mesh") { let _ = a.load<assets.Model>("a") } else { let _ = a.load<assets.ColorTexture>("a") }
+        let took: u64 = 0
+        files = 0
+        bytes = 0
+        rounds = 0
+        while a.waiting() > 0 {
+            rounds += 1
+            for w in a.take_wants() {
+                let file = if w.baked.is_empty() { source.clone() } else { baked.clone() }
+                files += 1
+                bytes += file.len()
+                let from = std.perf.now_ns()
+                a.supply(w, move file)
+                took += std.perf.now_ns() - from
+            }
+            let from = std.perf.now_ns()
+            let _ = a.work(1_000_000_000)
+            took += std.perf.now_ns() - from
+        }
+        least = std.num.min(least, took)
+    }
+    "| $name, ${if trust { "`trust_baked`" } else { "compared with its source" }} | $files | ${bytes / 1024} | $rounds | ${least / 1000} |\n"
 }

@@ -1,0 +1,132 @@
+/// Loads 100 baked pictures and 10 baked meshes from the disk onto a real graphics card, three times:
+/// `blood run --release asset_check.many.main`.
+///
+/// The pictures have 1,024 by 1,024 pixels in blocks with their mips, and the meshes 100,000 triangles each. The
+/// frames follow each other without a pause. Reading the files is part of the time, as is the first use of
+/// each. A game leaves the reading to the host's thread, so it does not count for the frame.
+namespace asset_check.many
+
+/// One run: seconds until everything is on the card, and how long the uploads of a frame took.
+pub struct Load { pub seconds: f32, pub waited: f32, pub frames: Vec<f32>, pub bytes: u64 }
+
+/// The frame in place `part` of 100 when they are sorted by time.
+priv fn frame_at(frames: Vec<f32>, part: u64) -> f32 {
+    let sorted = frames.clone()
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    sorted[std.num.min(sorted.len() * part / 100, sorted.len() - 1)]
+}
+
+/// Prints how long loading took. Exits with 1 when it is over a second, or an upload over 2 ms.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let (text, code) = provide { platform.Native } {
+        try {
+            let runs = measure(5)?
+            let out = "| Run | Seconds | Frames | MB | Upload in a frame, median ms | p95 ms | Longest ms |\n|---|---|---|---|---|---|---|\n"
+            for i in 0..runs.len() {
+                let r = runs[i]
+                out.push("| ${i + 1} | ${asset_check.blocks.two(r.seconds)} | ${r.frames.len()} | ${r.bytes / 1_048_576} | ${asset_check.blocks.two(frame_at(r.frames, 50))} | ${asset_check.blocks.two(frame_at(r.frames, 95))} | ${asset_check.blocks.two(frame_at(r.frames, 100))} |\n")
+            }
+            // Every run does the same in its frames, so the fastest of a frame's runs is what it takes when no
+            // other program gets in between.
+            let best = runs[0].frames.clone()
+            for r in runs { for k in 0..std.num.min(best.len(), r.frames.len()) { best[k] = std.num.min(best[k], r.frames[k]) } }
+            let (seconds, tail) = (frame_at([r.seconds for r in runs], 50), frame_at([frame_at(r.frames, 95) for r in runs], 50))
+            out.push("\nMedian of the runs: ${asset_check.blocks.two(seconds)} s, and p95 of the uploads ${asset_check.blocks.two(tail)} ms. Without interruptions p95 is ${asset_check.blocks.two(frame_at(best, 95))} ms\n")
+            (out, if seconds <= 1.0 && tail <= 2.0 { 0u8 } else { 1 })
+        } catch {
+            platform.Error { what, why } | gpu.Error { what, why } => ("could not $what: $why\n", 1u8)
+            std.sys.IoError { path, kind } => ("could not use $path: $kind\n", 1u8)
+            assets.Error { place, why } => ("$place $why\n", 1u8)
+        }
+    }
+    std.sys.Stdio.write_out(text)?
+    code
+}
+
+/// Loads everything `runs` times, each time into a new store and a new set of textures.
+pub fn measure(runs: u64) -> Vec<Load> needs { platform.Native, std.sys.Fs, std.sys.Env } fails { platform.Error, gpu.Error, std.sys.IoError, assets.Error } {
+    let dir = std.r#test.TempDir.with_prefix("bloodsack-many")?
+    let folder = dir.path().clone()
+    defer dir.close()?
+    // Four different pictures, and each file with a number of its own in it.
+    for k in 0..4 {
+        let pixels = asset_check.pictures.ground(1024)
+        for i in 0..(pixels.len() / 4) { pixels[i * 4 + k % 3] = (255 - pixels[i * 4 + k % 3].to_u32() / (k + 1).to_u32()).to_u8() }
+        let packed = assets.bake(assets.ColorTexture { mips: mips_of(pixels) }, 0, blocks: true, effort: .Fast)
+        let t = assets.read_blocks(packed)?
+        for i in 0..25 { std.sys.Fs.write("$folder/p${k * 25 + i}.png.color.baked", assets.bake(t, k * 25 + i))? }
+    }
+    let mesh = assets.read_gltf("m.glb", assets.wavy_glb(250, 200, false), [])?
+    for i in 0..10 { std.sys.Fs.write("$folder/m$i.glb.model.baked", assets.bake(mesh, i))? }
+
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p)?
+    defer g.close()
+    [one_run(mut g, folder)? for _ in 0..runs]
+}
+
+/// All sizes of a picture, made by the package's own reader.
+priv fn mips_of(rgba: Vec<u8>) -> Vec<assets.Mip> {
+    let png = image.png_encode(image.Image { w: 1024, h: 1024, pixels: rgba.clone() }) ?? []
+    match try assets.read_color_texture(png) { .Ok(t) => t.mips.clone(), .Err(_) => [] }
+}
+
+/// The bytes that one frame copies.
+priv const FRAME: u64 = 2_500_000
+
+priv fn one_run(mut g: gpu.Gpu, folder: str) -> Load needs { platform.Native, std.sys.Fs } fails { platform.Error, gpu.Error } {
+    let rig = asset_check.rig.Rig.open(mut g)?
+    let store = assets.Assets.new()
+    store.blocks = true
+    store.track_uploads = true
+    let from = std.perf.now_ns()
+    for i in 0..100 { let _ = store.load<assets.ColorTexture>("p$i.png") }
+    for i in 0..10 { let _ = store.load<assets.Model>("m$i.glb") }
+    let took: Vec<u64> = []
+    let waited: u64 = 0
+    let bytes: u64 = 0
+    let wants: Vec<assets.Want> = []
+    while (store.waiting() > 0 || store.uploads_waiting() > 0) && took.len() < 5000 {
+        wants.append_move(store.take_wants())
+        // The disk gives a few files in the time of a frame.
+        let still: Vec<assets.Want> = []
+        let read: u64 = 0
+        for w in move std.mem.take(mut wants) {
+            if read >= 4 {
+                still.push(w)
+                continue
+            }
+            read += 1
+            let name = if w.baked.is_empty() { w.path.clone() } else { w.baked.clone() }
+            match try std.sys.Fs.read("$folder/$name") {
+                .Ok(b) => {
+                    bytes += b.len()
+                    store.supply(w, move b)
+                },
+                .Err(e) => store.refuse(w, "$e"),
+            }
+        }
+        wants = still
+        let _ = store.work(4_000_000)
+        let start = std.perf.now_ns()
+        rig.take(mut g, mut store, FRAME)?
+        let c = g.commands()?
+        rig.send(g, mut c)
+        // A game has a few frames in flight and then waits for the screen. The wait is no part of the upload.
+        if took.len() % 3 == 2 {
+            let fence = std.perf.now_ns()
+            c.submit_and_wait(g)?
+            waited += std.perf.now_ns() - fence
+            took.push(fence - start)
+        } else {
+            c.submit()?
+            took.push(std.perf.now_ns() - start)
+        }
+    }
+    g.wait()
+    let seconds = (std.perf.now_ns() - from).to_f32() / 1.0e9
+    for i in 0..100 { rig.forget(mut g, "p$i.png") }
+    rig.close(g)
+    Load { seconds, waited: waited.to_f32() / 1.0e9, frames: [x.to_f32() / 1.0e6 for x in took], bytes }
+}

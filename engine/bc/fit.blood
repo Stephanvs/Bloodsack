@@ -1,0 +1,286 @@
+/// Fitting a line of colours to some texels of a block, eight texels at a time.
+namespace bc
+
+/// Sixteen numbers, one per texel.
+@derive(Copy)
+priv struct Lanes { a: simd<f32, 8>, b: simd<f32, 8> }
+
+/// The texels of a block by channel.
+@derive(Copy)
+priv struct Texels { v: [Lanes; 4] }
+
+@inline(always)
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn sum(x: Lanes) -> f32 { std.simd.f32x8.reduce_add(x.a + x.b) }
+
+/// The texels of a block, from 64 bytes.
+priv fn texels_of(b: [u8; 64]) -> Texels {
+    let zero = Lanes { a: all8(0.0), b: all8(0.0) }
+    let out = Texels { v: [zero; 4] }
+    for c in 0..4 {
+        let low: [f32; 8] = [0.0; 8]
+        let high: [f32; 8] = [0.0; 8]
+        for i in 0..8 {
+            low[i] = b[i * 4 + c].to_f32()
+            high[i] = b[i * 4 + 32 + c].to_f32()
+        }
+        out.v[c] = Lanes { a: std.simd.f32x8.from_array(low), b: std.simd.f32x8.from_array(high) }
+    }
+    out
+}
+
+/// 1 for the texels of the mask and 0 for the others.
+priv fn lanes_of(mask: u32) -> Lanes {
+    let low: [f32; 8] = [0.0; 8]
+    let high: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        low[i] = (mask >> i.to_u32() & 1).to_f32()
+        high[i] = (mask >> (i.to_u32() + 8) & 1).to_f32()
+    }
+    Lanes { a: std.simd.f32x8.from_array(low), b: std.simd.f32x8.from_array(high) }
+}
+
+/// Two ends, the index of each texel, and the sum of the squared differences.
+@derive(Copy)
+priv struct Fit {
+    /// The codes as they are stored, without the extra low bit.
+    codes: [[u32; 4]; 2]
+    p: [u32; 2]
+    index: Lanes
+    error: f32
+}
+
+/// How the ends of a line are stored, and how many steps lie between them.
+@derive(Copy)
+priv struct Grid {
+    channels: u64
+    /// Bits of a colour channel and of alpha, with the extra low bit.
+    bits: u32
+    alpha_bits: u32
+    /// 0 for no extra bit, 1 for one per end, 2 for one that both ends share.
+    extra: u32
+    index_bits: u32
+}
+
+/// Sums from which the best line through some texels can be told: four sums of a channel and four products
+/// in `a`, the other six products and the count in `b`.
+@derive(Copy)
+priv struct Sums { a: simd<f32, 8>, b: simd<f32, 8> }
+
+/// The best line through some texels: a point on it and its direction. `off` is how far the texels lie from
+/// it, squared, and `along` how far they spread on it, squared. No packed form of the texels has an error
+/// smaller than `off`.
+@derive(Copy)
+priv struct Line { mean: [f32; 4], axis: [f32; 4], off: f32, along: f32 }
+
+priv fn line_of(s: Sums) -> Line {
+    let a = std.simd.f32x8.to_array(s.a)
+    let b = std.simd.f32x8.to_array(s.b)
+    let one = 1.0 / std.num.max(b[6], 1.0)
+    let mean: [f32; 4] = [a[0] * one, a[1] * one, a[2] * one, a[3] * one]
+    let out = Line { mean, axis: [0.0; 4], off: 0.0, along: 0.0 }
+    let (xx, xy, xz, xw) = (a[4] - a[0] * mean[0], a[5] - a[0] * mean[1], a[6] - a[0] * mean[2], a[7] - a[0] * mean[3])
+    let (yy, yz, yw) = (b[0] - a[1] * mean[1], b[1] - a[1] * mean[2], b[2] - a[1] * mean[3])
+    let (zz, zw, ww) = (b[3] - a[2] * mean[2], b[4] - a[2] * mean[3], b[5] - a[3] * mean[3])
+    let all = xx + yy + zz + ww
+    if b[6] < 1.5 || all < 0.01 { return out }
+    // Multiplying a vector with the matrix again and again turns it to the largest spread. The row with the
+    // largest diagonal is a start that is never at a right angle to the answer.
+    let (x, y, z, w) = if xx >= yy && xx >= zz && xx >= ww { (xx, xy, xz, xw) } else if yy >= zz && yy >= ww { (xy, yy, yz, yw) }
+        else if zz >= ww { (xz, yz, zz, zw) } else { (xw, yw, zw, ww) }
+    for _ in 0..4 {
+        let size = x * x + y * y + z * z + w * w
+        if size < 0.0001 { break }
+        let (p, q, r, s) = (xx * x + xy * y + xz * z + xw * w, xy * x + yy * y + yz * z + yw * w, xz * x + yz * y + zz * z + zw * w, xw * x + yw * y + zw * z + ww * w)
+        out.along = (p * x + q * y + r * z + s * w) / size
+        let scale = 1.0 / std.num.max(out.along, 0.0001)
+        x = p * scale
+        y = q * scale
+        z = r * scale
+        w = s * scale
+    }
+    out.axis = [x, y, z, w]
+    out.off = std.num.max(all - out.along, 0.0)
+    out
+}
+
+/// Where the line through the texels of `mask` starts and ends.
+priv fn ends_of(t: Texels, mask: Lanes, line: Line, channels: u64) -> [[f32; 4]; 2] {
+    let out: [[f32; 4]; 2] = [line.mean, line.mean]
+    let size: f32 = 0.0
+    for c in 0..channels { size += line.axis[c] * line.axis[c] }
+    if size < 0.0001 { return out }
+    let x = Lanes { a: all8(0.0), b: all8(0.0) }
+    for c in 0..channels {
+        x.a = x.a + (t.v[c].a - all8(line.mean[c])) * all8(line.axis[c])
+        x.b = x.b + (t.v[c].b - all8(line.mean[c])) * all8(line.axis[c])
+    }
+    // The mean lies between the ends, so 0 for the other texels changes neither.
+    x.a = x.a * mask.a
+    x.b = x.b * mask.b
+    let low = std.simd.f32x8.reduce_min(std.simd.f32x8.min(x.a, x.b)) / size
+    let high = std.simd.f32x8.reduce_max(std.simd.f32x8.max(x.a, x.b)) / size
+    for c in 0..channels {
+        out[0][c] = line.mean[c] + line.axis[c] * low
+        out[1][c] = line.mean[c] + line.axis[c] * high
+    }
+    out
+}
+
+/// The nearest code of `bits` bits whose lowest bit is `p` when `has_p`, and what it stands for.
+@inline
+priv fn nearest_code(x: f32, bits: u32, has_p: bool, p: u32) -> (u32, u32) {
+    let most = (1u32 << bits) - 1
+    let y = std.num.clamp(x, 0.0, 255.0) * most.to_f32() / 255.0
+    let code = if has_p { std.num.min(((y - p.to_f32()) * 0.5 + 0.5).to_u32() * 2 + p, most - 1 + p) } else { (y + 0.5).to_u32() }
+    (code, widen(code, bits))
+}
+
+/// Stores the ends, picks the best index for each texel, and measures the result.
+priv fn try_ends(t: Texels, mask: Lanes, g: Grid, ends: [[f32; 4]; 2]) -> Fit {
+    let best = Fit { codes: [[0; 4]; 2], p: [0; 2], index: Lanes { a: all8(0.0), b: all8(0.0) }, error: 1.0e30 }
+    let whole: [[u32; 4]; 2] = [[255; 4]; 2]
+    if g.extra == 2 {
+        // Both ends share the bit, so both are tried together.
+        let least: f32 = 1.0e30
+        for p in 0..2 {
+            let off: f32 = 0.0
+            let codes: [[u32; 4]; 2] = [[0; 4]; 2]
+            let made: [[u32; 4]; 2] = [[255; 4]; 2]
+            for e in 0..2 {
+                for c in 0..g.channels {
+                    let got = nearest_code(ends[e][c], g.bits, true, p.to_u32())
+                    codes[e][c] = got.0 >> 1
+                    made[e][c] = got.1
+                    off += (got.1.to_f32() - ends[e][c]) * (got.1.to_f32() - ends[e][c])
+                }
+            }
+            if off < least {
+                least = off
+                best.codes = codes
+                best.p = [p.to_u32(); 2]
+                whole = made
+            }
+        }
+    } else {
+        for e in 0..2 {
+            let least: f32 = 1.0e30
+            let tries: u64 = if g.extra == 1 { 2 } else { 1 }
+            for p in 0..tries {
+                let off: f32 = 0.0
+                let codes: [u32; 4] = [0; 4]
+                let made: [u32; 4] = [255; 4]
+                for c in 0..g.channels {
+                    let got = nearest_code(ends[e][c], if c == 3 { g.alpha_bits } else { g.bits }, g.extra == 1, p.to_u32())
+                    codes[c] = if g.extra == 1 { got.0 >> 1 } else { got.0 }
+                    made[c] = got.1
+                    off += (got.1.to_f32() - ends[e][c]) * (got.1.to_f32() - ends[e][c])
+                }
+                if off < least {
+                    least = off
+                    best.codes[e] = codes
+                    best.p[e] = p.to_u32()
+                    whole[e] = made
+                }
+            }
+        }
+    }
+    let error = pick_indices(t, mask, g, whole, mut best.index)
+    best.error = error
+    best
+}
+
+/// Adding and taking away 2^23 leaves the nearest whole number.
+priv const ROUND: f32 = 8388608.0
+
+@inline(always)
+priv fn nearest(x: simd<f32, 8>) -> simd<f32, 8> { (x + all8(ROUND)) - all8(ROUND) }
+
+/// The best index of each texel between two ends, and the squared error of those in the mask.
+priv fn pick_indices(t: Texels, mask: Lanes, g: Grid, ends: [[u32; 4]; 2], mut index: Lanes) -> f32 {
+    let last = ((1u32 << g.index_bits) - 1).to_f32()
+    let length: f32 = 0.0
+    let along: [f32; 4] = [0.0; 4]
+    for c in 0..g.channels {
+        along[c] = ends[1][c].to_f32() - ends[0][c].to_f32()
+        length += along[c] * along[c]
+    }
+    let scale = if length > 0.0 { last / length } else { 0.0 }
+    let xa = all8(0.0)
+    let xb = all8(0.0)
+    for c in 0..g.channels {
+        let (from, by) = (all8(ends[0][c].to_f32()), all8(along[c] * scale))
+        xa = xa + (t.v[c].a - from) * by
+        xb = xb + (t.v[c].b - from) * by
+    }
+    let ka = nearest(std.simd.f32x8.clamp(xa, 0.0, last))
+    let kb = nearest(std.simd.f32x8.clamp(xb, 0.0, last))
+    index = Lanes { a: ka, b: kb }
+    // The steps of the format are the nearest 64ths: `k * 64 / last`.
+    let part = all8(64.0 / last)
+    let (sa, sb) = (nearest(ka * part), nearest(kb * part))
+    let (ea, eb) = (all8(0.0), all8(0.0))
+    for c in 0..g.channels {
+        // `(a * (64 - s) + b * s + 32) >> 6`. In 64ths, taking away a little less than one half and rounding
+        // to the nearest gives the whole part.
+        let (from, by) = (all8(ends[0][c].to_f32() + 0.5 - 0.498), all8(along[c] / 64.0))
+        let da = t.v[c].a - nearest(from + sa * by)
+        let db = t.v[c].b - nearest(from + sb * by)
+        ea = ea + da * da
+        eb = eb + db * db
+    }
+    sum(Lanes { a: ea * mask.a, b: eb * mask.b })
+}
+
+/// The ends that fit the texels best when each keeps its index: least squares in two unknowns per channel.
+priv fn best_ends(t: Texels, mask: Lanes, g: Grid, index: Lanes, old: [[f32; 4]; 2]) -> [[f32; 4]; 2] {
+    let part = all8(1.0 / ((1u32 << g.index_bits) - 1).to_f32())
+    let (ba, bb) = (index.a * part * mask.a, index.b * part * mask.b)
+    let (aa, ab) = (mask.a - ba, mask.b - bb)
+    let one = sum(Lanes { a: aa * aa, b: ab * ab })
+    let mix = sum(Lanes { a: aa * ba, b: ab * bb })
+    let two = sum(Lanes { a: ba * ba, b: bb * bb })
+    let det = one * two - mix * mix
+    if det < 0.0001 { return old }
+    let out = old
+    for c in 0..g.channels {
+        let x = sum(Lanes { a: aa * t.v[c].a, b: ab * t.v[c].b })
+        let y = sum(Lanes { a: ba * t.v[c].a, b: bb * t.v[c].b })
+        out[0][c] = (x * two - y * mix) / det
+        out[1][c] = (y * one - x * mix) / det
+    }
+    out
+}
+
+/// The best line for the texels of the mask, with up to `rounds` rounds of better ends.
+priv fn fit(t: Texels, mask: Lanes, line: Line, g: Grid, rounds: u64) -> Fit {
+    let ends = ends_of(t, mask, line, g.channels)
+    let best = try_ends(t, mask, g, ends)
+    for _ in 0..rounds {
+        if best.error == 0.0 { break }
+        ends = best_ends(t, mask, g, best.index, ends)
+        let next = try_ends(t, mask, g, ends)
+        if next.error >= best.error { break }
+        best = next
+    }
+    best
+}
+
+/// The indices as they are stored. When the one at `anchor` has its highest bit set the ends swap, because
+/// that bit is not stored.
+priv fn settle(mut f: Fit, anchor: u64, index_bits: u32) -> [u32; 16] {
+    let a = std.simd.f32x8.to_array(f.index.a)
+    let b = std.simd.f32x8.to_array(f.index.b)
+    let out: [u32; 16] = [0; 16]
+    for i in 0..8 {
+        out[i] = a[i].to_u32()
+        out[i + 8] = b[i].to_u32()
+    }
+    if out[anchor] >> (index_bits - 1) == 0 { return out }
+    f.codes = [f.codes[1], f.codes[0]]
+    f.p = [f.p[1], f.p[0]]
+    let last = (1u32 << index_bits) - 1
+    for i in 0..16 { out[i] = last - out[i] }
+    out
+}

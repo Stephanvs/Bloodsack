@@ -1,0 +1,145 @@
+/// Flies past one gibibyte of pictures with 256 MB for assets, on a real graphics card:
+/// `blood run --release asset_check.stream.main`.
+///
+/// 192 pictures of 2,048 by 2,048 lie side by side, packed in blocks with their mips. Twelve are in view, and
+/// the view moves on by one every three frames. Every frame is drawn, and nobody waits for the card except to
+/// keep three frames in flight. Each picture has a colour of its own, so a picture that was taken away too
+/// early, or a wrong one, shows in what is read back.
+namespace asset_check.stream
+
+priv const PICTURES: u64 = 192
+priv const IN_VIEW: u64 = 12
+priv const LIMIT: u64 = 268_435_456
+
+/// What a flight over the ground measured.
+pub struct Flight {
+    /// Bytes that came from the files.
+    pub read: u64
+    /// The most that the store held at once, of loaded assets and of files on their way.
+    pub most: u64
+    /// Pictures in view that were on the card, of all that were in view.
+    pub shown: u64
+    pub asked: u64
+    /// Places that were read back, and those with a wrong colour.
+    pub looked: u64
+    pub wrong: u64
+    pub evicted: u64
+    pub complaints: Vec<str>
+    pub problems: Vec<assets.Problem>
+}
+
+/// Flies, and prints what was measured. Exits with 1 when the limit broke or a colour was wrong.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let backend = asset_check.rig.backend_of(std.os.args())
+    let (text, code) = provide { platform.Native } {
+        try {
+            let f = fly(backend)?
+            let good = f.wrong == 0 && f.most <= LIMIT && f.read >= 1_073_741_824 && f.complaints.is_empty() && f.problems.is_empty()
+            ("${f.read / 1_048_576} MB came from files. The store held at most ${f.most / 1_048_576} MB of its ${LIMIT / 1_048_576}, and evicted ${f.evicted} pictures.\n${f.shown} of ${f.asked} pictures in view were on the card. ${f.looked} places were read back, and ${f.wrong} had a wrong colour.\n${f.complaints.len()} complaints of the card's checks, ${f.problems.len()} problems of the store\n", if good { 0u8 } else { 1 })
+        } catch { platform.Error { what, why } | gpu.Error { what, why } => ("could not $what: $why\n", 1u8) }
+    }
+    std.sys.Stdio.write_out(text)?
+    code
+}
+
+/// The colour of a picture: eight that are easy to tell apart.
+priv fn color_of(i: u64) -> [u8; 3] { [if i & 1 == 1 { 220 } else { 40 }, if i & 2 == 2 { 220 } else { 40 }, if i & 4 == 4 { 220 } else { 40 }] }
+
+/// The baked file of a picture of one colour, in blocks.
+priv fn baked(i: u64) -> Vec<u8> {
+    let c = color_of(i)
+    let mips: Vec<assets.Mip> = []
+    let side: u32 = 2048
+    // A block of one colour is the same everywhere, so one is packed and repeated.
+    let tile: Vec<u8> = []
+    for _ in 0..16 { for x in [c[0], c[1], c[2], 255] { tile.push(x) } }
+    let block = bc.encode_bc7(tile, 4, 4)
+    while true {
+        let blocks: Vec<u8> = Vec.with_capacity(bc.packed_size(side, side, 16))
+        for _ in 0..bc.block_count(side, side) { blocks.push_bytes(block) }
+        mips.push(assets.Mip { w: side, h: side, rgba: blocks })
+        if side == 1 { break }
+        side = side / 2
+    }
+    assets.bake(assets.ColorTexture { mips, format: .Bc7 }, i)
+}
+
+/// Flies over a ground of 1 GB of pictures with a limit of 256 MB.
+pub fn fly(backend: platform.Backend) -> Flight needs { platform.Native } fails { platform.Error, gpu.Error } {
+    let files = [baked(i) for i in 0..8]
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: true)?
+    defer g.close()
+    let rig = asset_check.rig.Rig.open(mut g, 20_000_000)?
+    let store = assets.Assets.new()
+    store.limit = LIMIT
+    store.blocks = true
+    store.track_uploads = true
+    let panel = store.load<assets.Model>("panel.glb")
+    let all: Vec<assets.Handle<assets.ColorTexture>> = [store.load("p$i.png") for i in 0..PICTURES]
+    let f = Flight { read: 0, most: 0, shown: 0, asked: 0, looked: 0, wrong: 0, evicted: 0, complaints: [], problems: [] }
+    let held: Vec<bool> = Vec.filled(PICTURES, false)
+    for frame in 0..(PICTURES * 3) {
+        for w in store.take_wants() {
+            let bytes = if w.path == "panel.glb" { square() } else { files[(std.num.parse_u64(w.path[1..(w.path.len() - 4)]) ?? 0) % 8].clone() }
+            f.read += bytes.len()
+            store.supply(w, bytes)
+        }
+        let _ = store.work(4_000_000)
+        store.touch(panel)
+        let first = std.num.min(frame / 3, PICTURES - IN_VIEW)
+        let items: Vec<asset_check.rig.Item> = []
+        for k in 0..IN_VIEW {
+            let i = first + k
+            store.touch(all[i])
+            let path = "p$i.png"
+            f.asked += 1
+            if store.get(all[i]).is_none() || !rig.has(path) { continue }
+            f.shown += 1
+            held[i] = true
+            let at = math.Vec2.new((k % 4).to_f32() * 0.5 - 0.75, (k / 4).to_f32() * 0.5 - 0.5)
+            items.push(asset_check.rig.Item { shape: "panel.glb", picture: path, at, size: 0.2 })
+        }
+        // What the store evicted leaves the card too. Frames that were sent may still be reading it.
+        for i in 0..PICTURES {
+            if held[i] && store.state(all[i]) == .Evicted {
+                rig.forget(mut g, "p$i.png")
+                held[i] = false
+                f.evicted += 1
+            }
+        }
+        rig.take(mut g, mut store, 8_388_608)?
+        let c = g.commands()?
+        rig.send(g, mut c)
+        rig.draw(mut c, items)
+        if frame % 3 == 2 { c.submit_and_wait(g)? } else { c.submit()? }
+        if frame % 16 != 15 { continue }
+        let pixels = g.read_texture(rig.picture)?
+        for x in items {
+            let i = std.num.parse_u64(x.picture[1..(x.picture.len() - 4)]) ?? 0
+            let (px, py) = (((x.at.x + 1.0) * 128.0).to_u64() - 8, ((1.0 - x.at.y) * 128.0).to_u64() - 8)
+            let got = asset_check.rig.mean(pixels, px, py, 16)
+            let want = color_of(i % 8)
+            f.looked += 1
+            for c in 0..3 { if (got[c] > 130) != (want[c] > 130) { f.wrong += 1 } }
+        }
+    }
+    g.wait()
+    f.most = store.memory().most
+    f.problems = store.problems()
+    f.complaints = p.complaints()
+    rig.close(g)
+    f
+}
+
+/// A square from -1 to 1 that faces the viewer.
+pub fn square() -> Vec<u8> {
+    let w = assets.GltfWriter.new()
+    let p = w.floats("VEC3", [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0])
+    let n = w.floats("VEC3", [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    let t = w.floats("VEC2", [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    let i = w.shorts("SCALAR", [0, 1, 2, 0, 2, 3], false)
+    w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$p,\"NORMAL\":$n,\"TEXCOORD_0\":$t},\"indices\":$i}]}],\"nodes\":[{\"mesh\":0}]")
+    w.glb()
+}

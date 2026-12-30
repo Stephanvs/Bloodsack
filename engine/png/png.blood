@@ -1,0 +1,315 @@
+/// The PNG reader, from the specification (W3C, PNG, third edition).
+namespace png
+
+/// Why a file is no picture. `why` says what is wrong with it.
+@derive(Eq, Show)
+pub struct Error { pub why: str }
+
+priv fn no(why: str) -> Error { Error { why: why.clone() } }
+
+/// A picture on its way. Open it, call `step` until it says there is no more, then take the pixels.
+pub struct Reader {
+    priv file: Vec<u8>
+    pub w: u32
+    pub h: u32
+    /// The kind of colour as the file counts it: 0 grey, 2 colour, 3 palette, 4 grey with alpha, 6 colour
+    /// with alpha.
+    priv color: u8
+    priv depth: u8
+    /// 256 colours of four bytes, when there is a palette.
+    priv palette: Vec<u8>
+    priv colors: u64
+    /// The grey or the colour that is clear, as the file writes it.
+    priv clear: Option<[u8; 3]>
+    /// The stretches of the file that hold pixels, and how far they are read.
+    priv parts: Vec<(u64, u64)>
+    priv ends: Vec<(u64, u64)>
+    priv part: u64
+    priv inflate: std.compress.gzip.Decoder
+    /// Rows that are unpacked and not looked at, each with its filter in front. `used` bytes are done.
+    priv raw: Vec<u8>
+    priv used: u64
+    /// The last row, and a row of zeros before the first one.
+    priv above: Vec<u8>
+    priv adler: u32
+    priv rows: u64
+    priv rgba: Vec<u8>
+}
+
+/// 8192 by 8192.
+priv const MOST_PIXELS: u64 = 67_108_864
+
+/// Two bytes stand in front of the packed data, and a checksum of four behind it.
+priv const FRONT: u64 = 2
+
+/// Samples of each kind of colour.
+priv fn samples(color: u8) -> u64 { match color { 0 | 3 => 1, 4 => 2, 2 => 3, _ => 4 } }
+
+/// Bytes of one row, and the distance to the pixel on the left.
+priv fn Reader.row_bytes(r: Reader) -> u64 { (r.w.to_u64() * samples(r.color) * r.depth.to_u64() + 7) / 8 }
+priv fn Reader.step_left(r: Reader) -> u64 { std.num.max(samples(r.color) * r.depth.to_u64() / 8, 1) }
+
+/// Whether this package reads the file. It says no to anything that is not a PNG picture, to interlaced ones,
+/// and to 16-bit ones with a transparent colour.
+pub fn Reader.reads(d: [u8]) -> bool {
+    if d.len() < 33 || !std.bytes.eq(d[0..8], b"\x89PNG\r\n\x1A\n") || !std.bytes.eq(d[12..16], b"IHDR") || d[28] != 0 { return false }
+    if d[24] < 16 { return true }
+    // The transparent colour stands before the pixels.
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let name = d[(at + 4)..(at + 8)]
+        if std.bytes.eq(name, b"tRNS") { return false }
+        if std.bytes.eq(name, b"IDAT") { return true }
+        at += 12 + std.bytes.load_u32_be(d, at).to_u64()
+    }
+    true
+}
+
+/// Reads the structure of a file, without its pixels.
+pub fn Reader.open(move file: Vec<u8>) -> Reader fails { Error } {
+    let r = Reader.plan(file)?
+    r.give(move file)
+    r
+}
+
+/// Hands over the file that `plan` looked at.
+pub fn Reader.give(mut r: Reader, move file: Vec<u8>) { r.file = move file }
+
+/// `open` for a caller who still needs the file when it fails. Hand the file over with `give` afterwards.
+pub fn Reader.plan(file: [u8]) -> Reader fails { Error } {
+    if !Reader.reads(file) { fail no("is no PNG picture that can be read in steps") }
+    let r = Reader {
+        w: std.bytes.load_u32_be(file, 16), h: std.bytes.load_u32_be(file, 20), depth: file[24], color: file[25], file: [],
+        palette: [], colors: 0, clear: .None, parts: [], ends: [], part: 0, inflate: std.compress.gzip.Decoder.with_options(.{ max_out: std.u64.MAX }),
+        raw: [], used: 0, above: [], adler: 1, rows: 0, rgba: [],
+    }
+    if r.w == 0 || r.h == 0 || r.w.to_u64() * r.h.to_u64() > MOST_PIXELS { fail no("is a picture of ${r.w} by ${r.h}, which cannot be read") }
+    let fits = match r.color { 0 => r.depth == 1 || r.depth == 2 || r.depth == 4 || r.depth == 8 || r.depth == 16, 3 => r.depth == 1 || r.depth == 2 || r.depth == 4 || r.depth == 8, 2 | 4 | 6 => r.depth == 8 || r.depth == 16, _ => false }
+    if !fits || file[26] != 0 || file[27] != 0 { fail no("is a damaged picture, because its header makes no sense") }
+    let at: u64 = 8
+    while true {
+        if at + 12 > file.len() { fail no("is a picture that was cut off") }
+        let len = std.bytes.load_u32_be(file, at).to_u64()
+        let from = at + 8
+        if from + len + 4 > file.len() { fail no("is a picture that was cut off") }
+        let name = file[(at + 4)..from]
+        let body = file[from..(from + len)]
+        let end = std.bytes.eq(name, b"IEND")
+        if std.bytes.eq(name, b"IDAT") {
+            if len > 0 { r.parts.push((from, from + len)) }
+        } else {
+            // The pixels have a checksum of their own.
+            if std.hash.crc32(file[(at + 4)..(from + len)]) != std.bytes.load_u32_be(file, from + len) { fail no("is a damaged picture, because a checksum does not match") }
+            if std.bytes.eq(name, b"PLTE") { r.read_palette(body)? }
+            if std.bytes.eq(name, b"tRNS") { r.read_clear(body)? }
+        }
+        if end { break }
+        at = from + len + 4
+    }
+    if r.parts.is_empty() || (r.color == 3 && r.colors == 0) { fail no("is a picture without pixels") }
+    r.ends = r.parts.clone()
+    // The data is what a gzip file holds, in another wrapper. So a gzip reader takes it after a header that is
+    // made up, and this package compares the checksum.
+    let nothing: Vec<u8> = []
+    let _ = r.inflate.push_bounded(b"\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\xFF", 0, mut nothing) catch { _ => { fail no("is a damaged picture") } }
+    r.above = Vec.zeroed_u8(r.row_bytes())
+    r.rgba = Vec.with_capacity(r.w.to_u64() * r.h.to_u64() * 4)
+    r
+}
+
+priv fn Reader.read_palette(mut r: Reader, d: [u8]) fails { Error } {
+    if d.len() % 3 != 0 || d.len() == 0 || d.len() > 768 { fail no("is a damaged picture, because its palette has ${d.len()} bytes") }
+    r.colors = d.len() / 3
+    // A colour that is not in the palette is black.
+    r.palette = Vec.zeroed_u8(1024)
+    for i in 0..256 { r.palette[i * 4 + 3] = 255 }
+    for i in 0..r.colors { for c in 0..3 { r.palette[i * 4 + c] = d[i * 3 + c] } }
+}
+
+priv fn Reader.read_clear(mut r: Reader, d: [u8]) fails { Error } {
+    match r.color {
+        3 => {
+            if d.len() > r.colors || r.colors == 0 { fail no("is a damaged picture, because its palette has fewer colours than alphas") }
+            for i in 0..d.len() { r.palette[i * 4 + 3] = d[i] }
+        }
+        0 => {
+            if d.len() != 2 { fail no("is a damaged picture") }
+            r.clear = .Some([d[1], d[1], d[1]])
+        }
+        2 => {
+            if d.len() != 6 { fail no("is a damaged picture") }
+            r.clear = .Some([d[1], d[3], d[5]])
+        }
+        _ => fail no("is a damaged picture, because it has alpha twice")
+    }
+}
+
+/// The most bytes of the file that one step takes in.
+priv const FEED: u64 = 65536
+
+/// Decodes until about `pixels` more pixels are there. Says whether there is more.
+pub fn Reader.step(mut r: Reader, pixels: u64) -> bool fails { Error } {
+    let row = r.row_bytes() + 1
+    let total = row * r.h.to_u64()
+    if r.rows == r.h.to_u64() { return false }
+    let goal = std.num.min(r.rows + pixels / r.w.to_u64() + 1, r.h.to_u64())
+    let fed: u64 = 0
+    while r.rows < goal {
+        // Whole rows first, then more data for the next ones.
+        if r.raw.len() - r.used >= row {
+            r.take_row()?
+            continue
+        }
+        r.compact()
+        let want = std.num.min((goal - r.rows) * row, total - r.rows * row) - r.raw.len()
+        let before = r.raw.len()
+        let _ = r.inflate.push_bounded([], want, mut r.raw) catch { _ => { fail no("is a damaged picture, because its pixels cannot be unpacked") } }
+        if r.raw.len() > before { continue }
+        if fed >= FEED * 8 { return true }
+        let (from, to) = r.next_part()?
+        fed += to - from
+        let _ = r.inflate.push_bounded(r.file[from..to], want, mut r.raw) catch { _ => { fail no("is a damaged picture, because its pixels cannot be unpacked") } }
+    }
+    if r.rows < r.h.to_u64() { return true }
+    r.check_sum()?
+    r.file = []
+    r.raw = []
+    false
+}
+
+/// The next stretch of packed data, without the bytes in front of the first one.
+priv fn Reader.next_part(mut r: Reader) -> (u64, u64) fails { Error } {
+    while r.part < r.parts.len() {
+        let (from, to) = r.parts[r.part]
+        if from == r.ends[0].0 {
+            if to - from < FRONT || r.file[from] & 15 != 8 || r.file[from + 1] & 32 != 0 { fail no("is a damaged picture, because its pixels are not packed as they should be") }
+            from += FRONT
+        }
+        let end = std.num.min(from + FEED, to)
+        if end == to { r.part += 1 } else { r.parts[r.part] = (end, to) }
+        if end > from { return (from, end) }
+    }
+    fail no("is a picture that was cut off")
+}
+
+/// Drops the rows that are done from the front of `raw`.
+priv fn Reader.compact(mut r: Reader) {
+    if r.used == 0 { return }
+    let left = r.raw.slice(r.used, r.raw.len())
+    r.raw.clear()
+    r.raw.push_bytes(left)
+    r.used = 0
+}
+
+/// The checksum stands in the last four bytes of the packed data, which may be spread over stretches.
+priv fn Reader.check_sum(r: Reader) fails { Error } {
+    let sum: u32 = 0
+    let have: u32 = 0
+    let k = r.parts.len()
+    while k > 0 && have < 32 {
+        k -= 1
+        let (from, to) = r.ends[k]
+        let at = to
+        while at > from && have < 32 {
+            at -= 1
+            sum = sum | r.file[at].to_u32() << have
+            have += 8
+        }
+    }
+    if sum != r.adler { fail no("is a damaged picture, because the checksum of its pixels does not match") }
+}
+
+/// Undoes the filter of the next row and turns it into pixels.
+priv fn Reader.take_row(mut r: Reader) fails { Error } {
+    let bytes = r.row_bytes()
+    let from = r.used + 1
+    r.adler = std.compress.deflate.adler32_from(r.adler, r.raw[r.used..(from + bytes)])
+    undo_filter(r.raw[r.used], mut r.raw, from, bytes, r.step_left(), r.above)?
+    r.above.clear()
+    r.above.push_bytes(r.raw[from..(from + bytes)])
+    r.used = from + bytes
+    r.rows += 1
+    r.put_pixels()
+}
+
+priv fn undo_filter(filter: u8, mut raw: Vec<u8>, from: u64, len: u64, left: u64, above: [u8]) fails { Error } {
+    let row = raw.slice_mut(from, from + len)
+    match filter {
+        0 => {}
+        1 => for i in left..len { row[i] = row[i].wrapping_add(row[i - left]) }
+        2 => for i in 0..len { row[i] = row[i].wrapping_add(above[i]) }
+        3 => for i in 0..len {
+            let a = if i < left { 0 } else { row[i - left].to_u32() }
+            row[i] = row[i].wrapping_add(((a + above[i].to_u32()) / 2).to_u8())
+        }
+        4 => {
+            for i in 0..std.num.min(left, len) { row[i] = row[i].wrapping_add(above[i]) }
+            for i in left..len {
+                let (a, b, c) = (row[i - left].to_i32(), above[i].to_i32(), above[i - left].to_i32())
+                let (pa, pb, pc) = ((b - c).abs(), (a - c).abs(), (a + b - c - c).abs())
+                let near = if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                row[i] = row[i].wrapping_add(near.to_u8())
+            }
+        }
+        _ => fail no("is a damaged picture, because a row has the unknown filter $filter")
+    }
+}
+
+/// Adds the pixels of the row in `above` to the picture.
+priv fn Reader.put_pixels(mut r: Reader) {
+    let d: [u8] = r.above
+    let wide = r.w.to_u64()
+    if r.depth < 8 {
+        let depth = r.depth.to_u64()
+        let most = (1u64 << depth) - 1
+        for x in 0..wide {
+            let v = (d[x * depth / 8].to_u64() >> (8 - depth - x * depth % 8)) & most
+            if r.color == 3 { r.rgba.push_bytes(r.palette[(v * 4)..(v * 4 + 4)]) } else {
+                let grey = (v * 255 / most).to_u8()
+                let alpha: u8 = if r.clear is .Some(k) && k[0].to_u64() == v { 0 } else { 255 }
+                for c in [grey, grey, grey, alpha] { r.rgba.push(c) }
+            }
+        }
+        return
+    }
+    // Of a 16-bit sample the first byte is the high one.
+    let size = r.depth.to_u64() / 8
+    let clear = r.clear
+    match r.color {
+        6 => if size == 1 { r.rgba.push_bytes(d) } else { for x in 0..(wide * 4) { r.rgba.push(d[x * 2]) } }
+        2 => for x in 0..wide {
+            let at = x * 3 * size
+            let (red, green, blue) = (d[at], d[at + size], d[at + size * 2])
+            let alpha: u8 = if clear is .Some(k) && k[0] == red && k[1] == green && k[2] == blue { 0 } else { 255 }
+            r.rgba.push_u32_le(red.to_u32() | green.to_u32() << 8 | blue.to_u32() << 16 | alpha.to_u32() << 24)
+        }
+        3 => for x in 0..wide {
+            let v = d[x].to_u64() * 4
+            r.rgba.push_bytes(r.palette[v..(v + 4)])
+        }
+        _ => for x in 0..wide {
+            let at = x * samples(r.color) * size
+            let grey = d[at]
+            let alpha: u8 = if r.color == 4 { d[at + size] } else if clear is .Some(k) && k[0] == grey { 0 } else { 255 }
+            for c in [grey, grey, grey, alpha] { r.rgba.push(c) }
+        }
+    }
+}
+
+/// How many rows are done.
+pub fn Reader.done(r: Reader) -> u64 { r.rows }
+
+/// The memory it takes now.
+pub fn Reader.size(r: Reader) -> u64 { r.file.len() + r.raw.len() + r.rgba.len() }
+
+/// The pixels: four bytes each, the top row first. Complete once `step` has said there is no more.
+pub fn Reader.into_rgba(move r: Reader) -> Vec<u8> {
+    let Reader { rgba, .. } = move r
+    rgba
+}
+
+/// The file as it came, for another reader. Empty once the picture is complete.
+pub fn Reader.into_file(move r: Reader) -> Vec<u8> {
+    let Reader { file, .. } = move r
+    file
+}

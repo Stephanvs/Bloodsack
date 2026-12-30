@@ -1,0 +1,124 @@
+/// Makes the folder that a player gets, and starts from it:
+/// `blood run --release asset_check.ship.main -- ASSETS OUT`.
+///
+/// `OUT` holds the baked form of every model and picture, the files that stay as they are, and `manifest.json`,
+/// which lists them all. No source of a baked file is in it. A second run bakes only what has changed.
+namespace asset_check.ship
+
+/// What an export did.
+@derive(Eq, Show)
+pub struct Shipment {
+    /// The files that were baked now, and how many were still right.
+    pub baked: Vec<str> = []
+    pub kept: u64 = 0
+    /// What is wrong with the sources.
+    pub problems: Vec<str> = []
+}
+
+/// Exports a folder, and then loads all of it from the export alone. Exits with 1 when something is wrong.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.write_out("usage: asset_check.ship.main -- ASSETS OUT\nASSETS is the folder with the sources. OUT is made, and holds what a player needs.\n")?
+        return 2
+    }
+    let (from, to) = (args[0].clone(), args[1].clone())
+    let sources: Map<str, Vec<u8>> = Map.new()
+    for path in asset_check.folder.below(from)? { sources.insert(path.clone(), std.sys.Fs.read("$from/$path")?) }
+    let there: Map<str, Vec<u8>> = Map.new()
+    if std.sys.Fs.exists(to)? { for path in asset_check.folder.below(to)? { there.insert(path.clone(), std.sys.Fs.read("$to/$path")?) } }
+    let made = export(sources, mut there)
+    for (path, bytes) in there.entries() {
+        let parts = "$to/$path".split("/")
+        let _ = parts.try_pop()
+        std.sys.Fs.make_dir_all(std.text.join(parts, "/"))?
+        std.sys.Fs.write_atomic("$to/$path", bytes)?
+    }
+    for p in made.problems { std.sys.Stdio.write_out("$p\n")? }
+    std.sys.Stdio.write_out("${made.baked.len()} files baked, ${made.kept} were still right\n")?
+    let found = start(there)
+    for p in found.problems { std.sys.Stdio.write_out("$p\n")? }
+    std.sys.Stdio.write_out("Started from `$to` alone: ${found.ready} assets ready, ${found.problems.len()} problems\n")?
+    if made.problems.is_empty() && found.problems.is_empty() { 0 } else { 1 }
+}
+
+/// Which files stay as they are: sounds, because their baked form is many times larger, and small text files.
+priv fn stays(path: str) -> bool { match assets.kind_of(path) { .Sound | .Material | .List | .Text | .Bytes => true, _ => false } }
+
+/// Brings `out` up to date with `sources`. Both map a path to the bytes of a file.
+pub fn export(sources: Map<str, Vec<u8>>, mut out: Map<str, Vec<u8>>) -> Shipment {
+    let done = Shipment {}
+    let hashes: Vec<assets.SourceFile> = [assets.SourceFile { path: f.0.clone(), hash: std.hash.xxh64(f.1, 0) } for f in sources.entries()]
+    let store = assets.Assets.new()
+    for path in sources.keys() {
+        if stays(path) {
+            // The buffers of a glTF file go into its baked form.
+            if !path.ends_with(".bin") { out.insert(path.clone(), sources.get_cloned_str(path) ?? []) }
+            continue
+        }
+        match assets.kind_of(path) {
+            .Model => { let _ = store.load<assets.Model>(path) }
+            .Light => { let _ = store.load<assets.LightTexture>(path) }
+            .Sheet => { let _ = store.load<assets.Sheet>(path) }
+            _ => { let _ = store.load<assets.ColorTexture>(path) }
+        }
+    }
+    // A baked file that is still right is loaded in place of its source. That is quick, and it also tells which
+    // pictures a model needs.
+    while store.waiting() > 0 {
+        for w in store.take_wants() {
+            if out.get_cloned_str(w.baked) is .Some(bytes) && assets.needs_baking(bytes, hashes) is .None {
+                store.supply(w, bytes)
+            } else {
+                match sources.get_cloned_str(w.path) { .Some(bytes) => store.supply(w, bytes), .None => store.refuse(w, "it is not in the asset folder") }
+            }
+        }
+        let _ = store.work(1_000_000_000)
+    }
+    for p in store.problems() { done.problems.push("${p.path}: ${p.why}") }
+    let all = store.baked_files()
+    for f in all {
+        if out.get_cloned_str(f.path) is .Some(old) && old == f.bytes { done.kept += 1 } else { done.baked.push(f.path.clone()) }
+        out.insert(f.path.clone(), f.bytes.clone())
+    }
+    let text = store.manifest(all).text()
+    out.insert("manifest.json", std.bytes.of_str(text))
+    done
+}
+
+/// What a start from an export found.
+@derive(Eq, Show)
+pub struct Started { pub ready: u64 = 0, pub problems: Vec<str> = [] }
+
+/// Checks an export against its manifest, and loads everything in it as a player's copy of a game does.
+pub fn start(files: Map<str, Vec<u8>>) -> Started {
+    let out = Started {}
+    let text = std.bytes.to_str(files.get_cloned_str("manifest.json") ?? []) ?? ""
+    let list = match try assets.Manifest.parse(text) {
+        .Ok(m) => m
+        .Err(e) => {
+            out.problems.push(e.text())
+            return out
+        }
+    }
+    let there: Vec<assets.Present> = [assets.Present { path: f.0.clone(), bytes: f.1.len(), hash: std.hash.xxh64(f.1, 0) } for f in files.entries()]
+    for p in list.check(there) { out.problems.push("${p.path}: ${p.why}") }
+    if !out.problems.is_empty() { return out }
+    let store = assets.Assets.new()
+    // The sources are not there, and nobody changes the files of a finished game.
+    store.trust_baked = true
+    for f in list.files {
+        if f.path.ends_with(".model.baked") { let _ = store.load<assets.Model>(f.asset) }
+        else if f.path.ends_with(".color.baked") { let _ = store.load<assets.ColorTexture>(f.asset) }
+        else if f.path.ends_with(".data.baked") { let _ = store.load<assets.DataTexture>(f.asset) }
+        else if f.path.ends_with(".light.baked") { let _ = store.load<assets.LightTexture>(f.asset) }
+        else if f.path.ends_with(".sheet.baked") { let _ = store.load<assets.Sheet>(f.asset) }
+    }
+    while store.waiting() > 0 {
+        for w in store.take_wants() { match files.get_cloned_str(w.baked) { .Some(bytes) => store.supply(w, bytes), .None => store.refuse(w, "its baked file is not there") } }
+        let _ = store.work(1_000_000_000)
+    }
+    for p in store.problems() { out.problems.push("${p.path}: ${p.why}") }
+    out.ready = store.progress().ready
+    out
+}

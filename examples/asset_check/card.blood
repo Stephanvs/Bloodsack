@@ -1,0 +1,115 @@
+/// Lets the graphics card unpack blocks and compares that with `bc`: `blood run --release asset_check.card.main`.
+namespace asset_check.card
+
+/// Compares what the card reads with what the decoder gives. Exits with 1 when they differ.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let backend = asset_check.rig.backend_of(std.os.args())
+    let (text, code) = provide { platform.Native } {
+        try {
+            let (text, bad) = compare_all(backend)?
+            (text, if bad { 1u8 } else { 0 })
+        } catch {
+            platform.Error { what, why } | gpu.Error { what, why } => ("could not $what: $why\n", 1u8)
+            bc.Error { why } => ("$why\n", 1u8)
+        }
+    }
+    std.sys.Stdio.write_out(text)?
+    code
+}
+
+priv const SIDE: u32 = 1024
+
+@overflow(wrap)
+priv fn random_blocks(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count * 16)
+    let state: u64 = 12345
+    for _ in 0..(count * 2) {
+        state += 0x9E3779B97F4A7C15
+        let z = (state ^ (state >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+        out.push_u64_le(z ^ (z >> 31))
+    }
+    out
+}
+
+/// The table, and whether anything differs that must not.
+pub fn compare_all(backend: platform.Backend) -> (str, bool) needs { platform.Native } fails { platform.Error, gpu.Error, bc.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: true)?
+    defer g.close()
+    let out = "| Blocks | Format | Largest difference of a channel, of 255 |\n|---|---|---|\n"
+    let bad = false
+    let random = random_blocks((SIDE / 4 * (SIDE / 4)).to_u64())
+    let light: Vec<f32> = []
+    for b in asset_check.pictures.ground(SIDE) { light.push(std.f32.exp2(b.to_f32() / 16.0 - 8.0)) }
+    let rgb: Vec<f32> = []
+    for i in 0..light.len() { if i % 4 < 3 { rgb.push(light[i]) } }
+    let ground = asset_check.pictures.ground(SIDE)
+
+    let shown = unpack(mut g, .Bc7, .Rgba8, random)?
+    let q = bc.compare(shown, bc.decode_bc7(random, SIDE, SIDE)?, 4)
+    bad = bad || q.worst > 0
+    out.push("| 65,536 random ones, of all modes | BC7 | ${q.worst} |\n")
+
+    let packed = bc.encode_bc7(ground, SIDE, SIDE, .Fast)
+    q = bc.compare(unpack(mut g, .Bc7, .Rgba8, packed)?, bc.decode_bc7(packed, SIDE, SIDE)?, 4)
+    bad = bad || q.worst > 0
+    out.push("| a packed picture | BC7 | ${q.worst} |\n")
+
+    let half = random.slice(0, random.len() / 2)
+    let seen = unpack(mut g, .Bc4, .Rgba8, half)?
+    let exact = bc.compare(seen, bc.decode_bc4(half, SIDE, SIDE)?, 1).worst
+    let rough = bc.compare(seen, in_64ths(half), 1).worst
+    // A card may be a little off here. The one this was measured on, an RTX 3090, takes the steps of a line
+    // from a table of 64ths, so 2/5 becomes 24/64.
+    bad = bad || std.num.min(exact, rough) > 1
+    out.push("| 65,536 random ones | BC4, by the formula | $exact |\n| the same | BC4, with steps in 64ths | $rough |\n")
+
+    let lit = bc.encode_bc6h(rgb, SIDE, SIDE)
+    let halves = unpack(mut g, .Bc6hFloat, .Rgba16Float, lit)?
+    let mine = bc.decode_bc6h(lit, SIDE, SIDE)?
+    let differ: u64 = 0
+    for i in 0..(SIDE.to_u64() * SIDE.to_u64()) {
+        for c in 0..3 { if std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(halves, (i * 4 + c) * 2))) != mine[i * 3 + c] { differ += 1 } }
+    }
+    bad = bad || differ > 0
+    out.push("| a packed picture of light | BC6H | $differ numbers differ |\n")
+    let said = p.complaints()
+    out.push("\n${g.caps().card} through ${g.caps().driver}, ${said.len()} complaints of its checks\n")
+    (out, bad || said.len() > 0)
+}
+
+/// A BC4 picture as a card unpacks it that keeps the steps between the ends in 64ths.
+priv fn in_64ths(blocks: [u8]) -> Vec<u8> {
+    let seven: [f32; 8] = [0.0, 64.0, 9.0, 18.0, 28.0, 36.0, 46.0, 55.0]
+    let five: [f32; 6] = [0.0, 64.0, 12.0, 24.0, 40.0, 52.0]
+    let out = Vec.zeroed_u8((SIDE * SIDE * 4).to_u64())
+    let side = SIDE.to_u64()
+    for i in 0..(side * side) {
+        let (x, y) = (i % side, i / side)
+        let bits = std.bytes.load_u64_le(blocks, (y / 4 * (side / 4) + x / 4) * 8)
+        let (a, b) = ((bits & 255).to_f32(), (bits >> 8 & 255).to_f32())
+        let k = bits >> (16 + (y % 4 * 4 + x % 4) * 3) & 7
+        let v = if a > b { a + (b - a) * seven[k] / 64.0 } else if k == 6 { 0.0 } else if k == 7 { 255.0 } else { a + (b - a) * five[k] / 64.0 }
+        out[i * 4] = (v + 0.5).to_u8()
+    }
+    out
+}
+
+/// Copies a packed texture over a plain one on the card and reads that back.
+priv fn unpack(mut g: gpu.Gpu, packed: gpu.Format, plain: gpu.Format, blocks: Vec<u8>) -> Vec<u8> needs { platform.Native } fails { platform.Error, gpu.Error } {
+    let from = g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, format: packed, uses: gpu.TextureUse { sampled: true } })?
+    let to = g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, format: plain, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let staging = g.staging(blocks.len().to_u32())?
+    let c = g.commands()?
+    staging.image(g, from, blocks)
+    staging.flush(g, mut c)
+    c.blit(from, to)
+    c.submit()?
+    let out = g.read_texture(to)?
+    g.release_staging(move staging)
+    g.release_texture(from)
+    g.release_texture(to)
+    out
+}

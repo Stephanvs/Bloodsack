@@ -1,0 +1,280 @@
+/// Packing BC7. A block is packed in several ways, and the one with the smallest squared error is kept.
+///
+/// - Mode 6: one line of colours through the block, with fine steps. Best for soft pictures.
+/// - Modes 1 and 3: two parts with a line each. Best where two colours meet.
+/// - Modes 0 and 2: three parts. For corners where three colours meet.
+/// - Modes 4 and 5: one channel, mostly alpha, goes its own way. Mode 7: two parts with alpha.
+///
+/// Which of the 64 ways to split a block is best is guessed first, from how far the texels of each part lie
+/// from the best line through them. Only the most promising splits are packed.
+namespace bc
+
+/// How much time packing may take.
+@derive(Copy, Eq, Show)
+pub enum Effort {
+    /// One line per block. For a quick look while a picture is worked on.
+    Fast
+    /// Everything. For the files that players get.
+    Best
+}
+
+priv const ALL: u32 = 0xFFFF
+priv const GRID6: Grid = Grid { channels: 4, bits: 8, alpha_bits: 8, extra: 1, index_bits: 4 }
+priv const GRID1: Grid = Grid { channels: 3, bits: 7, alpha_bits: 0, extra: 2, index_bits: 3 }
+priv const GRID3: Grid = Grid { channels: 3, bits: 8, alpha_bits: 0, extra: 1, index_bits: 2 }
+priv const GRID7: Grid = Grid { channels: 4, bits: 6, alpha_bits: 6, extra: 1, index_bits: 2 }
+priv const GRID0: Grid = Grid { channels: 3, bits: 5, alpha_bits: 0, extra: 1, index_bits: 3 }
+priv const GRID2: Grid = Grid { channels: 3, bits: 5, alpha_bits: 0, extra: 0, index_bits: 2 }
+/// The colours of modes 5 and 4, and the channel that goes its own way.
+priv const GRID5: Grid = Grid { channels: 3, bits: 7, alpha_bits: 0, extra: 0, index_bits: 2 }
+priv const GRID5_OWN: Grid = Grid { channels: 1, bits: 8, alpha_bits: 0, extra: 0, index_bits: 2 }
+priv const GRID4_2: Grid = Grid { channels: 3, bits: 5, alpha_bits: 0, extra: 0, index_bits: 2 }
+priv const GRID4_3: Grid = Grid { channels: 3, bits: 5, alpha_bits: 0, extra: 0, index_bits: 3 }
+priv const GRID4_OWN2: Grid = Grid { channels: 1, bits: 6, alpha_bits: 0, extra: 0, index_bits: 2 }
+priv const GRID4_OWN3: Grid = Grid { channels: 1, bits: 6, alpha_bits: 0, extra: 0, index_bits: 3 }
+
+/// A squared error per block below which nobody sees a difference, so no other way is tried. It is that of a
+/// picture at 48 dB.
+priv const GOOD: f32 = 48.0
+
+/// Packs a picture of four channels of eight bits, the top row first.
+pub fn encode_bc7(rgba: [u8], w: u32, h: u32, effort: Effort = Effort.Best) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(packed_size(w, h, 16))
+    encode_bc7_rows(rgba, w, h, 0, (h + 3) / 4, effort, mut out)
+    out
+}
+
+/// Packs the rows of blocks from `from` to `to` and adds them to `out`, so the work can be spread.
+pub fn encode_bc7_rows(rgba: [u8], w: u32, h: u32, from: u32, to: u32, effort: Effort, mut out: Vec<u8>) {
+    for by in from..to {
+        for bx in 0..((w + 3) / 4) {
+            let b = encode_bc7_block(read_block(rgba, w.to_u64(), h.to_u64(), bx.to_u64(), by.to_u64()), effort)
+            out.push_u64_le(b.low)
+            out.push_u64_le(b.high)
+        }
+    }
+}
+
+/// The best way found so far.
+@derive(Copy)
+priv struct Best { bits: Bits, error: f32 }
+
+priv fn encode_bc7_block(bytes: [u8; 64], effort: Effort) -> Bits {
+    let t = texels_of(bytes)
+    let least: u8 = 255
+    for i in 0..16 { least = std.num.min(least, bytes[i * 4 + 3]) }
+    let alpha = least < 255
+    let rows = row_sums(bytes, alpha)
+    let sums = sums_of(rows, ALL)
+    let every = lanes_of(ALL)
+    let line = line_of(sums)
+    // The sums leave alpha out when it is 255 throughout.
+    if !alpha { line.mean[3] = 255.0 }
+    let f = fit(t, every, line, GRID6, 2)
+    let best = Best { bits: write_mode6(f), error: f.error }
+    if effort == .Fast || best.error < GOOD { return best.bits }
+    let ways = guess_ways(rows, sums, alpha, best.error)
+    for w in ways.best { if w.guess < best.error { try_split(t, rows, w, mut best) } }
+    if !alpha && best.error > GOOD {
+        let three = guess_three(rows, sums, best.error)
+        for w in three.best { if w.guess < best.error { try_split(t, rows, w, mut best) } }
+    }
+    if best.error > GOOD { for turn in 0..4 { try_apart(bytes, turn, mut best) } }
+    best.bits
+}
+
+@inline
+priv fn plus(x: Sums, y: Sums) -> Sums { Sums { a: x.a + y.a, b: x.b + y.b } }
+@inline
+priv fn minus(x: Sums, y: Sums) -> Sums { Sums { a: x.a - y.a, b: x.b - y.b } }
+
+/// For each row of four texels, the sums of all 16 choices of its texels. The sums of any part of a block
+/// are then four of these.
+priv struct RowSums { rows: [[Sums; 16]; 4] }
+
+priv fn row_sums(p: [u8; 64], alpha: bool) -> RowSums {
+    let zero = Sums { a: all8(0.0), b: all8(0.0) }
+    let out = RowSums { rows: [[zero; 16]; 4] }
+    for r in 0..4 {
+        for i in 0..4 {
+            let at = (r * 4 + i) * 4
+            let (x, y, z) = (p[at].to_f32(), p[at + 1].to_f32(), p[at + 2].to_f32())
+            let w = if alpha { p[at + 3].to_f32() } else { 0.0 }
+            let one = Sums {
+                a: std.simd.f32x8.from_array([x, y, z, w, x * x, x * y, x * z, x * w])
+                b: std.simd.f32x8.from_array([y * y, y * z, y * w, z * z, z * w, w * w, 1.0, 0.0])
+            }
+            let bit = 1u64 << i
+            for k in 0..bit { out.rows[r][bit + k] = plus(out.rows[r][k], one) }
+        }
+    }
+    out
+}
+
+@inline
+priv fn sums_of(s: RowSums, mask: u32) -> Sums {
+    plus(plus(s.rows[0][(mask & 15).to_u64()], s.rows[1][(mask >> 4 & 15).to_u64()]), plus(s.rows[2][(mask >> 8 & 15).to_u64()], s.rows[3][(mask >> 12 & 15).to_u64()]))
+}
+
+/// One way to split a block, and the error it promises.
+@derive(Copy)
+priv struct Way { mode: u32, split: u64, guess: f32 }
+
+/// The most promising ways, the best one first.
+priv struct Ways { best: [Way; 8] }
+
+@inline
+priv fn rank(mut w: Ways, mode: u32, split: u64, guess: f32) {
+    if guess >= w.best[7].guess { return }
+    let k: u64 = 7
+    while k > 0 && guess < w.best[k - 1].guess {
+        w.best[k] = w.best[k - 1]
+        k -= 1
+    }
+    w.best[k] = Way { mode, split, guess }
+}
+
+/// Guesses every way to split the block, by how far its texels lie from the best lines. The number of steps on
+/// a line hardly matters for the choice, because the ends are moved to where the steps fit best.
+priv fn guess_ways(s: RowSums, whole: Sums, alpha: bool, least: f32) -> Ways {
+    let out = Ways { best: [Way { mode: 9, split: 0, guess: least }; 8] }
+    for split in 0..64 {
+        let one = sums_of(s, SPLIT2[split])
+        let (a, b) = (line_of(one), line_of(minus(whole, one)))
+        let off = a.off + b.off
+        if off >= least { continue }
+        if alpha { rank(mut out, 7, split, off) } else {
+            rank(mut out, 1, split, off)
+            rank(mut out, 3, split, off)
+        }
+    }
+    out
+}
+
+/// The same for splits into three parts.
+priv fn guess_three(s: RowSums, whole: Sums, least: f32) -> Ways {
+    let out = Ways { best: [Way { mode: 9, split: 0, guess: least }; 8] }
+    for split in 0..64 {
+        let (one, two) = (sums_of(s, SPLIT3_1[split]), sums_of(s, SPLIT3_2[split]))
+        let (a, b) = (line_of(one), line_of(two))
+        if a.off + b.off >= least { continue }
+        let c = line_of(minus(whole, plus(one, two)))
+        let off = a.off + b.off + c.off
+        if split < 16 { rank(mut out, 0, split, off) }
+        rank(mut out, 2, split, off)
+    }
+    out
+}
+
+priv fn grid_of(mode: u32) -> Grid { match mode { 0 => GRID0, 1 => GRID1, 2 => GRID2, 3 => GRID3, _ => GRID7 } }
+
+/// The texels of each part of a split.
+priv fn masks_of(parts: u32, split: u64) -> [u32; 3] {
+    if parts == 2 { [ALL ^ SPLIT2[split], SPLIT2[split], 0] } else { [ALL ^ SPLIT3_1[split] ^ SPLIT3_2[split], SPLIT3_1[split], SPLIT3_2[split]] }
+}
+
+/// Packs the block in one of the modes that split it, and keeps it when it is better.
+priv fn try_split(t: Texels, rows: RowSums, way: Way, mut best: Best) {
+    let m = MODES7[way.mode.to_u64()]
+    let g = grid_of(way.mode)
+    let parts = m.parts.to_u64()
+    let masks = masks_of(m.parts, way.split)
+    let nothing = Fit { codes: [[0; 4]; 2], p: [0; 2], index: Lanes { a: all8(0.0), b: all8(0.0) }, error: 0.0 }
+    let f: [Fit; 3] = [nothing; 3]
+    let error: f32 = 0.0
+    for k in 0..parts {
+        f[k] = fit(t, lanes_of(masks[k]), line_of(sums_of(rows, masks[k])), g, 2)
+        error += f[k].error
+        if error >= best.error { return }
+    }
+    let index: [[u32; 16]; 3] = [[0; 16]; 3]
+    for k in 0..parts {
+        let anchor: u64 = if k == 0 { 0 } else if parts == 2 { ANCHOR2[way.split].to_u64() } else if k == 1 { ANCHOR3_1[way.split].to_u64() } else { ANCHOR3_2[way.split].to_u64() }
+        index[k] = settle(mut f[k], anchor, g.index_bits)
+    }
+    let b = Bits { low: 0, high: 0, at: 0 }
+    put_bits(mut b, 1u32 << way.mode, way.mode + 1)
+    put_bits(mut b, way.split.to_u32(), m.split_bits)
+    for c in 0..g.channels { for k in 0..parts { for e in 0..2 { put_bits(mut b, f[k].codes[e][c], m.color_bits) } } }
+    if m.own_p { for k in 0..parts { for e in 0..2 { put_bits(mut b, f[k].p[e], 1) } } }
+    if m.shared_p { for k in 0..parts { put_bits(mut b, f[k].p[0], 1) } }
+    for i in 0..16 { put_bits(mut b, index[part_of(m.parts, way.split, i)][i], if is_anchor(m.parts, way.split, i) { g.index_bits - 1 } else { g.index_bits }) }
+    best.bits = b
+    best.error = error
+}
+
+/// Packs the block with one channel apart from the other three. `turn` 0 takes alpha apart, and 1 to 3 take
+/// red, green and blue.
+priv fn try_apart(bytes: [u8; 64], turn: u64, mut best: Best) {
+    // The channel that is apart changes places with alpha.
+    let turned = bytes
+    if turn > 0 { for i in 0..16 { turned[i * 4 + turn - 1] = bytes[i * 4 + 3]
+        turned[i * 4 + 3] = bytes[i * 4 + turn - 1] } }
+    let line = line_of(sums_of(row_sums(turned, false), ALL))
+    if line.off >= best.error { return }
+    let color = texels_of(turned)
+    let own = color
+    own.v[0] = color.v[3]
+    let first = std.simd.f32x8.reduce_min(std.simd.f32x8.min(own.v[0].a, own.v[0].b))
+    let last = std.simd.f32x8.reduce_max(std.simd.f32x8.max(own.v[0].a, own.v[0].b))
+    // A line along one channel, whose ends are the smallest and the largest value.
+    let own_line = Line { mean: [(first + last) * 0.5, 0.0, 0.0, 0.0], axis: [if last > first { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], off: 0.0, along: 0.0 }
+    let every = lanes_of(ALL)
+    let a5 = fit(color, every, line, GRID5, 2)
+    let o5 = fit(own, every, own_line, GRID5_OWN, 2)
+    if a5.error + o5.error < best.error {
+        best.error = a5.error + o5.error
+        best.bits = write_mode5(a5, o5, turn.to_u32())
+    }
+    for fine in 0..2 {
+        let (cg, og): (Grid, Grid) = if fine == 1 { (GRID4_3, GRID4_OWN2) } else { (GRID4_2, GRID4_OWN3) }
+        let a = fit(color, every, line, cg, 1)
+        if a.error >= best.error { continue }
+        let o = fit(own, every, own_line, og, 1)
+        if a.error + o.error >= best.error { continue }
+        best.error = a.error + o.error
+        best.bits = write_mode4(a, o, turn.to_u32(), fine.to_u32(), cg.index_bits, og.index_bits)
+    }
+}
+
+priv fn write_mode5(color: Fit, own: Fit, turn: u32) -> Bits {
+    let (a, o) = (color, own)
+    let index = settle(mut a, 0, 2)
+    let second = settle(mut o, 0, 2)
+    let b = Bits { low: 0, high: 0, at: 0 }
+    put_bits(mut b, 32, 6)
+    put_bits(mut b, turn, 2)
+    for c in 0..3 { for e in 0..2 { put_bits(mut b, a.codes[e][c], 7) } }
+    for e in 0..2 { put_bits(mut b, o.codes[e][0], 8) }
+    for i in 0..16 { put_bits(mut b, index[i], if i == 0 { 1 } else { 2 }) }
+    for i in 0..16 { put_bits(mut b, second[i], if i == 0 { 1 } else { 2 }) }
+    b
+}
+
+/// With `fine` the colours have the finer steps, and else the channel that is apart.
+priv fn write_mode4(color: Fit, own: Fit, turn: u32, fine: u32, color_bits: u32, own_bits: u32) -> Bits {
+    let (a, o) = (color, own)
+    let index = settle(mut a, 0, color_bits)
+    let second = settle(mut o, 0, own_bits)
+    let b = Bits { low: 0, high: 0, at: 0 }
+    put_bits(mut b, 16, 5)
+    put_bits(mut b, turn, 2)
+    put_bits(mut b, fine, 1)
+    for c in 0..3 { for e in 0..2 { put_bits(mut b, a.codes[e][c], 5) } }
+    for e in 0..2 { put_bits(mut b, o.codes[e][0], 6) }
+    let (two, three) = if fine == 1 { (second, index) } else { (index, second) }
+    for i in 0..16 { put_bits(mut b, two[i], if i == 0 { 1 } else { 2 }) }
+    for i in 0..16 { put_bits(mut b, three[i], if i == 0 { 2 } else { 3 }) }
+    b
+}
+
+priv fn write_mode6(f: Fit) -> Bits {
+    let x = f
+    let index = settle(mut x, 0, 4)
+    let b = Bits { low: 0, high: 0, at: 0 }
+    put_bits(mut b, 64, 7)
+    for c in 0..4 { for e in 0..2 { put_bits(mut b, x.codes[e][c], 7) } }
+    for e in 0..2 { put_bits(mut b, x.p[e], 1) }
+    for i in 0..16 { put_bits(mut b, index[i], if i == 0 { 3 } else { 4 }) }
+    b
+}

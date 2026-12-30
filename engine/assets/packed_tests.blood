@@ -1,0 +1,114 @@
+/// Pictures in blocks, and pictures of light.
+namespace assets
+
+/// A Radiance file of 9 by 3 pixels: a row in runs, a row of single values, and a row without packing. The sun
+/// in the last corner is 32,896 times as bright as white.
+priv fn sky_file() -> Vec<u8> {
+    let d = std.bytes.of_str("#?RADIANCE\nSOFTWARE=made for this test\nFORMAT=32-bit_rle_rgbe\n\n-Y 3 +X 9\n")
+    for x in [2u8, 2, 0, 9] { d.push(x) }
+    for v in [128u8, 64, 32, 129] { for x in [137u8, v] { d.push(x) } }
+    for x in [2u8, 2, 0, 9] { d.push(x) }
+    for v in [128u8, 64, 32, 129] {
+        d.push(9)
+        for i in 0..9 { d.push(if v == 129 { v } else { v + i.to_u8() }) }
+    }
+    for i in 0..9 { for x in (if i == 8 { [128u8, 128, 128, 144] } else { [128u8, 64, 32, 129] }) { d.push(x) } }
+    d
+}
+
+priv fn light_at(m: Mip, i: u64) -> [f32; 3] {
+    let v = floats_of(m.rgba[(i * 8)..(i * 8 + 8)])
+    [v[0], v[1], v[2]]
+}
+
+test "a picture of light keeps values far above white" {
+    let t = read_light_texture(sky_file())?
+    assert t.format == .Rgba16Float && t.mips[0].w == 9 && t.mips[0].h == 3 && t.mips.len() == 4
+    // (128 + 0.5) * 2^(129 - 136), and the same for the others.
+    assert (light_at(t.mips[0], 0)[0] - 1.00390625).abs() < 0.001 && (light_at(t.mips[0], 0)[1] - 0.50390625).abs() < 0.001
+    assert (light_at(t.mips[0], 9 + 8)[0] - 1.06640625).abs() < 0.001
+    assert (light_at(t.mips[0], 26)[0] - 32896.0).abs() < 32.0
+    // The last mip is the mean of everything: 26 pixels near 1 and the sun.
+    let mean = light_at(t.mips[3], 0)[0]
+    assert mean > 1100.0 && mean < 1330.0
+    assert read_baked<LightTexture>(bake(t, 0))? == t
+}
+
+test "a picture of light that cannot be read says why" {
+    assert why(try read_light_texture(b"hello")) == "is no picture of light. Save it as a Radiance `.hdr` file"
+    let d = sky_file()
+    assert why(try read_light_texture(d[0..(d.len() - 1)])) == "was cut off"
+    assert why(try read_light_texture(b"#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n0000")).contains("Save it as 32-bit RGBE")
+}
+
+test "packed pictures take a quarter of the file and come back close" {
+    let t = read_color_texture(picture_png(128))?
+    let plain = bake(t, 0)
+    let packed = bake(t, 0, blocks: true)
+    assert packed.len() * 39 < plain.len() * 10
+    let back = read_baked<ColorTexture>(packed.clone())?
+    // Read like this the pixels are plain again, so code that knows nothing of blocks goes on.
+    assert back.format == .Rgba8 && back.mips.len() == t.mips.len()
+    for i in 0..t.mips.len() {
+        assert back.mips[i].rgba.len() == t.mips[i].rgba.len()
+        assert bc.compare(t.mips[i].rgba, back.mips[i].rgba, 4).psnr > 34.0
+    }
+    // The same input gives the same bytes, and the settings are written in the file.
+    assert bake(t, 0, blocks: true) == packed
+    assert baked_info(packed)?.settings != baked_info(plain)?.settings && baked_info(bake(t, 0, blocks: true, effort: .Fast))?.settings != baked_info(packed)?.settings
+}
+
+test "a store that takes blocks gets them, in the format each use asks for" {
+    let w = everything()
+    let picture = w.view(png(4, 4, Vec.filled(64, 90)))
+    let d = small_disk()
+    // Image 0 is a base colour and a normal map, and image 2 is occlusion alone.
+    let text = w.json("").replace("\"images\":[", "\"images\":[").replace("{\"uri\":\"bark.png\"}]", "{\"uri\":\"bark.png\"},{\"bufferView\":$picture,\"mimeType\":\"image/png\"}]")
+        .replace("\"textures\":[{\"source\":0,\"sampler\":0},{\"source\":1}]", "\"textures\":[{\"source\":0,\"sampler\":0},{\"source\":1},{\"source\":2}]")
+        .replace("\"normalTexture\":", "\"occlusionTexture\":{\"index\":2},\"normalTexture\":")
+        .replace("\"buffers\":[{", "\"buffers\":[{\"uri\":\"a.bin\",")
+    d.put("m/c.gltf", std.bytes.of_str(text))
+    d.put("m/a.bin", w.bin())
+    let a = Assets.new()
+    let m = a.load<Model>("m/c.gltf")
+    let _ = d.settle(mut a, PLENTY)
+    assert a.problems() == [] && a.state(m) == .Ready
+    let baked = Disk { files: a.baked_files(blocks: true, effort: .Fast) }
+
+    let b = Assets.new()
+    b.blocks = true
+    let m2 = b.load<Model>("m/c.gltf")
+    let _ = baked.settle(mut b, PLENTY)
+    assert b.state(m2) == .Ready && b.problems() == []
+    let color: Handle<ColorTexture> = b.load("m/c.gltf.image0")
+    let normal: Handle<DataTexture> = b.load("m/c.gltf.image0")
+    let rough: Handle<DataTexture> = b.load("m/bark.png")
+    let dark: Handle<DataTexture> = b.load("m/c.gltf.image2")
+    assert b.get(color) is .Some(x) && x.format == .Bc7 && x.mips[0].rgba.len() == 16
+    assert b.get(normal) is .Some(x) && x.format == .Bc5 && b.get(rough) is .Some(y) && y.format == .Bc7
+    let .Some(z) = b.get(dark) else { fail bad("", "is not loaded") }
+    assert z.format == .Bc4 && z.mips[0].rgba.len() == 8 && z.unpacked()?.mips[0].rgba[0] == 90
+    // Uploads of blocks come in rows of blocks.
+    b.track_uploads = true
+    let _ = b.reload("m/bark.png")
+    let _ = baked.settle(mut b, PLENTY)
+    let pieces = b.take_uploads(1_000_000)
+    assert pieces.len() == 2 && pieces[1].format == .Bc7 && pieces[1].len == 16 && pieces[1].w == 2
+}
+
+test "a large packed picture is unpacked in slices" {
+    let rgba: Vec<u8> = []
+    for i in 0..(520 * 300) { for x in [i % 520 / 3, i / 520 / 2, 80, 255] { rgba.push(x.to_u8()) } }
+    let t = DataTexture { mips: mip_chain(Mip { w: 520, h: 300, rgba }, false) }
+    let file = bake(t, 0, blocks: true, effort: .Fast)
+    let l = Loader.new(.Data, "a", file.clone())?
+    let steps: u64 = 0
+    while l.step()? { steps += 1 }
+    // One step for the start, one for the hash, and one for each of ten copies. The largest mip has 130 by 75 blocks, which are
+    // three slices, and the nine others are one each. The last step is the check, after which there is no more.
+    assert steps == 1 + 1 + 10 + 3 + 9
+    let back = read_baked<DataTexture>(file)?
+    // Red grows to the right and green downwards by one or two in a block, so a single line of colours is off by
+    // one or two.
+    assert back.mips[0].rgba.len() == 520 * 300 * 4 && bc.compare(t.mips[0].rgba, back.mips[0].rgba, 4).psnr > 46.0
+}

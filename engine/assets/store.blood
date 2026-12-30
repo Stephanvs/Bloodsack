@@ -14,12 +14,21 @@
 /// ```
 namespace assets
 
-/// Names one asset of type `T` in one store. It is a small value to copy around, and it stays right
-/// when the asset is evicted or loaded again.
+/// Names one asset of type `T` in the store that gave it out. It is a small value to copy around, and it
+/// stays right when the asset is evicted or loaded again.
+///
+/// Every other store refuses it: reading finds nothing, and a call that would change something is noted
+/// in `Assets.problems`. Two stores that were asked for the same things in the same order since they were
+/// made are copies of each other, and there a handle means the same in both. Give stores that live side
+/// by side names, as in `Assets.named("menu")`, and they are never copies.
 @derive(Copy)
-pub struct Handle<T> { priv at: u32 }
+pub struct Handle<T> {
+    priv at: u32
+    /// Whose it is. It depends on all that its store was asked for until then.
+    priv mark: u32
+}
 
-impl<T> std.Eq for Handle<T> { fn eq(a: Self, b: Self) -> bool { a.at == b.at } }
+impl<T> std.Eq for Handle<T> { fn eq(a: Self, b: Self) -> bool { a.at == b.at && a.mark == b.mark } }
 impl<T> sack.Dump for Handle<T> { fn dump(x: Self, mut out: str) { out.push("${x.at}") } }
 
 /// Where an asset is on its way.
@@ -42,34 +51,66 @@ pub struct Want {
     pub baked: str
     priv entry: u32
     priv turn: u64
+    /// The mark of its entry, and its number among all requests of its store.
+    priv mark: u32
+    priv id: u64
 }
 
-/// An asset whose file could not be used, and why.
+/// What went wrong, and what to do about it.
 @derive(Eq, Show)
-pub struct Problem { pub path: str, pub why: str }
+pub struct Problem {
+    /// The asset's path, or the name of the call that was refused.
+    pub path: str
+    pub why: str
+}
 
 priv struct Entry {
     path: str
+    mark: u32
     kind: Kind
     model: Option<Model> = .None
     color: Option<ColorTexture> = .None
     data: Option<DataTexture> = .None
+    light: Option<LightTexture> = .None
     sound: Option<Sound> = .None
     sheet: Option<Sheet> = .None
+    material: Option<MaterialFile> = .None
+    list: Option<AssetList> = .None
+    text: Option<Text> = .None
+    raw: Option<Bytes> = .None
+    /// Rises when it or anything it needs was loaded.
+    changes: u64 = 0
     version: u64 = 0
-    /// Memory the value takes.
+    /// Memory the value takes, and memory that loading it takes now.
     size: u64 = 0
-    /// The frame it was last touched in.
+    loading: u64 = 0
+    /// The most that loading it will take.
+    peak: u64 = 0
+    /// The frame it was last touched in, and whether it ever was.
     used: u64 = 0
+    touched: bool = false
     /// Rises with each request, so bytes that answer an older one are ignored.
     turn: u64 = 0
+    /// The requests that have no answer yet, by number.
+    open: Vec<u64> = []
     /// Whether it waits for bytes or for work.
     busy: bool = false
+    /// Whether it was only asked for ahead of time and there is no room to read it.
+    parked: bool = false
     loader: Option<Loader> = .None
     why: Option<str> = .None
     /// The files it was read from, and their `source_hash`.
     files: Vec<str> = []
     source: u64 = 0
+    /// What the value was made from. For a baked file these are the files behind it.
+    sources: Vec<SourceFile> = []
+    /// Whether the value came out of a baked file.
+    baked: bool = false
+    /// A baked file that waits until its sources were compared, and those that still are to come.
+    held: Vec<u8> = []
+    unseen: Vec<SourceFile> = []
+    /// Why the baked file cannot be used, while the source is asked for in its place.
+    fallback: Option<str> = .None
     /// The model whose file holds this image.
     inside: Option<u32> = .None
     /// The assets it needs.
@@ -90,14 +131,114 @@ pub struct Assets {
     priv queue: std.VecDeque<u32>
     priv wants: Vec<Want>
     priv frame: u64
+    /// Depends on all that was asked for so far.
+    priv mark: u32
+    /// How many requests there were.
+    priv asked: u64
+    /// Calls that were refused, at most `MOST_REFUSALS` of them.
+    priv refused: Vec<Problem>
+    /// Requests that went to `sack.Files` and have no answer yet.
+    priv sent: Vec<Want>
+    /// Files whose hash was taken lately, so that ten images of one model read it once.
+    priv seen: Vec<Seen>
+    /// Uses a baked file without comparing it with its source. Set it in a game that is released. Without
+    /// it the store reads the source of every baked file once, takes its hash, and loads the source when
+    /// it is newer. Where there is no source, as in a player's copy, the baked file is used as it is.
+    pub trust_baked: bool = false
+    /// Looks for files that changed while the game runs, and loads them again. For development. `exchange`
+    /// reads the files of the loaded assets in turn, two in each step, and compares hashes. So a folder of
+    /// 100 files is looked through in a second, and a change shows up without any help from the system.
+    pub watch: bool = false
+    /// The most memory the assets may take, in bytes, with the files that are being read. 0 is no limit.
+    ///
+    /// To make room the store evicts what was not touched for longest. It never evicts what `touch` named in
+    /// the last `in_flight` frames, nor what such an asset needs, nor what is being loaded. When only those
+    /// are left, new assets wait, and `problems` says so. An asset that was never touched goes first. So with
+    /// a limit, touch in each frame what the frame shows, also while it is still on its way.
+    pub limit: u64 = 0
+    /// How many frames the graphics card may be behind. What a frame used stays until it is done with it.
+    pub in_flight: u64 = 3
+    /// Hands packed pictures over in blocks, as the graphics card takes them. `format` of the texture then says
+    /// which kind. Without it the store unpacks them to plain pixels, so that code which knows nothing of
+    /// blocks goes on working. Set it before the first `load`.
+    pub blocks: bool = false
+    /// Lists loaded pictures and shapes for `take_uploads`. Set it when a renderer takes them from there.
+    pub track_uploads: bool = false
+    /// Hands the vertices of models over in their small form, which takes less than half the memory of the card.
+    /// `Grid` says what a shader does with it.
+    pub small_uploads: bool = false
+    priv uploads: std.VecDeque<Upload> = std.VecDeque.new()
+    /// The most memory taken so far, and the most that one asset took while it was loaded.
+    priv most: u64 = 0
+    priv largest: u64 = 0
+    /// The files this round still has to look at, and those that were asked for.
+    priv round: Vec<SourceFile> = []
+    priv looks: Vec<SourceFile> = []
 }
 
+/// How many files `watch` asks for in a step.
+priv const LOOKS: u64 = 2
+
+/// The hash of a file, and the frame it was taken in.
+priv struct Seen { file: SourceFile, frame: u64 }
+
+/// How many frames a hash counts. After that the file is read again.
+priv const SEEN_FOR: u64 = 120
+
+priv const MOST_REFUSALS: u64 = 32
+
 /// A store with nothing in it.
-pub fn Assets.new() -> Assets { Assets { entries: [], places: Map.new(), queue: std.VecDeque.new(), wants: [], frame: 0 } }
+pub fn Assets.new() -> Assets {
+    Assets { entries: [], places: Map.new(), queue: std.VecDeque.new(), wants: [], frame: 0, mark: 0, asked: 0, refused: [], sent: [], seen: [] }
+}
+
+/// A store whose handles fit no store of another name, for a program that has several.
+pub fn Assets.named(name: str) -> Assets {
+    let a = Assets.new()
+    a.mark = mark_with(1, name)
+    a
+}
+
+/// Mixes a text into a mark. Two stores with different pasts get different marks, up to one chance in
+/// four thousand million.
+priv fn mark_with(mark: u32, text: str) -> u32 {
+    let h = std.hash.xxh64(text, mark.to_u64())
+    ((h ^ (h >> 32)) & 0xFFFF_FFFF).to_u32()
+}
+
+/// The place of a handle in this store, or `.None` when it is not of this store.
+priv fn Assets.place<T>(a: Assets, h: Handle<T>) -> Option<u64> {
+    let at = h.at.to_u64()
+    if at < a.entries.len() && a.entries[at].mark == h.mark { .Some(at) } else { .None }
+}
+
+/// `place`, for a call that would change something. It notes the mistake.
+priv fn Assets.place_to_change<T>(mut a: Assets, h: Handle<T>, call: str) -> Option<u64> {
+    let at = a.place(h)
+    if at.is_none() { a.note(call, "refused, because ${foreign(h)}") }
+    at
+}
+
+@cold
+priv fn foreign<T>(h: Handle<T>) -> str { "handle ${h.at} belongs to another store. Call `load` on this store and use the handle it answers" }
+
+/// Notes a refused call once, however often a game repeats it.
+@cold
+priv fn Assets.note(mut a: Assets, path: str, why: str) {
+    let p = Problem { path: path.clone(), why: why.clone() }
+    if a.refused.len() < MOST_REFUSALS && !a.refused.contains(p) { a.refused.push(p) }
+}
+
+/// Forgets the calls that were refused, for a tool that has shown them.
+pub fn Assets.clear_problems(mut a: Assets) { a.refused.clear() }
 
 /// Asks for the asset at `path`, and gives its handle at once. Asking again for the same path and
-/// type gives the same handle and loads nothing twice.
-pub fn Assets.load<T: Asset>(mut a: Assets, path: str) -> Handle<T> { Handle { at: a.request(path, Asset.kind<T>()) } }
+/// type gives the same handle and loads nothing twice. A path starts at the asset folder and has `/`
+/// between folders. Any other path is refused, and `state` says why.
+pub fn Assets.load<T: Asset>(mut a: Assets, path: str) -> Handle<T> {
+    let at = a.request(path, Asset.kind<T>())
+    Handle { at, mark: a.entries[at.to_u64()].mark }
+}
 
 priv fn Assets.request(mut a: Assets, path: str, kind: Kind) -> u32 {
     let i = a.entry_for(path, kind)
@@ -109,7 +250,8 @@ priv fn Assets.entry_for(mut a: Assets, path: str, kind: Kind) -> u32 {
     let key = "${kind_name(kind)}:$path"
     if a.places.get_cloned(key) is .Some(i) { return i }
     let i = a.entries.len().to_u32()
-    a.entries.push(Entry { path: path.clone(), kind, used: a.frame })
+    a.mark = mark_with(a.mark, key)
+    a.entries.push(Entry { path: path.clone(), mark: a.mark, kind, used: a.frame })
     a.places.insert(move key, i)
     i
 }
@@ -121,49 +263,167 @@ priv fn Assets.is_idle(a: Assets, i: u32) -> bool {
 }
 
 priv fn has_value(e: Entry) -> bool {
-    e.model.is_some() || e.color.is_some() || e.data.is_some() || e.sound.is_some() || e.sheet.is_some()
+    e.model.is_some() || e.color.is_some() || e.data.is_some() || e.light.is_some() || e.sound.is_some() || e.sheet.is_some()
+        || e.material.is_some() || e.list.is_some() || e.text.is_some() || e.raw.is_some()
 }
 
 /// Starts from the file again. The value it has stays until the new one is there.
 priv fn Assets.ask(mut a: Assets, i: u32) {
     let at = i.to_u64()
     a.entries[at].turn += 1
+    a.entries[at].open.clear()
     a.entries[at].busy = true
+    a.entries[at].parked = false
     a.entries[at].loader = .None
+    a.entries[at].held = []
+    a.entries[at].unseen = []
+    a.entries[at].loading = 0
+    a.entries[at].fallback = .None
+    if sack.path_fault(a.entries[at].path) is .Some(why) { return a.stop(i, why) }
     if a.entries[at].inside is .Some(m) {
         // The model's file holds these bytes, so read that again.
         if !a.entries[m.to_u64()].busy { a.ask(m) }
         return
     }
-    let e = a.entries[at]
-    a.wants.push(Want { path: e.path.clone(), baked: baked_path(e.path, e.kind), entry: i, turn: e.turn })
+    a.want(i, a.entries[at].path.clone(), if gains_by_baking(a.entries[at].kind) { baked_path(a.entries[at].path, a.entries[at].kind) } else { "" })
+}
+
+/// Asks the host for one file.
+priv fn Assets.want(mut a: Assets, i: u32, path: str, baked: str) {
+    let at = i.to_u64()
+    a.asked += 1
+    a.entries[at].open.push(a.asked)
+    a.wants.push(Want { path: path.clone(), baked: baked.clone(), entry: i, turn: a.entries[at].turn, mark: a.entries[at].mark, id: a.asked })
 }
 
 /// The files to read, each once. Hand every one back through `supply` or `refuse`, now or in a
 /// later frame, in any order.
-pub fn Assets.take_wants(mut a: Assets) -> Vec<Want> { std.mem.take(mut a.wants) }
+///
+/// With a `limit` it hands out only as many as there is room for, and the rest later. What `touch` named in
+/// the last frames comes first, and the store evicts for it. What was only asked for with `load` is read
+/// ahead when there is free room, and evicts nothing.
+pub fn Assets.take_wants(mut a: Assets) -> Vec<Want> {
+    if a.limit == 0 { return std.mem.take(mut a.wants) }
+    let begun: Vec<Want> = []
+    let shown: Vec<Want> = []
+    let ahead: Vec<Want> = []
+    // Entries that were asked for and have not arrived, or arrived and are not done.
+    let busy: u64 = 0
+    let coming: u64 = 0
+    for e in a.entries {
+        if e.loading > 0 { busy += 1 } else if !e.open.is_empty() { coming += 1 }
+    }
+    for w in move std.mem.take(mut a.wants) {
+        let at = w.entry.to_u64()
+        // An asset that has begun may finish, or nothing would ever end.
+        if a.entries[at].loading > 0 {
+            begun.push(w)
+            continue
+        }
+        coming -= std.num.min(coming, 1)
+        a.entries[at].parked = false
+        if a.in_use(at) { shown.push(w) } else { ahead.push(w) }
+    }
+    // Before the first file nobody knows how large they are, so it comes alone.
+    let hands: u64 = if a.largest == 0 { 1 } else { IN_HAND }
+    let guess = std.num.min(std.num.max(a.largest, FIRST_GUESS), a.limit / 2)
+    let out = begun
+    let later: Vec<Want> = []
+    for w in move shown {
+        if later.is_empty() && busy + coming < hands && a.make_room((coming + 1) * guess + a.reserved()) {
+            coming += 1
+            out.push(w)
+        } else { later.push(w) }
+    }
+    if later.len() > 0 && busy == 0 && coming == 0 { a.note_full(later[0].path) }
+    for w in move ahead {
+        if later.is_empty() && busy + coming < hands && a.size() + a.loading() + a.reserved() + (coming + 1) * guess <= a.limit {
+            coming += 1
+            out.push(w)
+            continue
+        }
+        // It waits for a free hand, or for free room. Only the second may take forever.
+        a.entries[w.entry.to_u64()].parked = busy + coming == 0
+        later.push(w)
+    }
+    a.wants = later
+    out
+}
 
-/// Hands over the bytes of a file the store wanted. They may be the source file or its baked form.
+/// How many assets are read and decoded at a time under a limit.
+priv const IN_HAND: u64 = 4
+
+/// What the assets that are being loaded will still take on top of what they take now.
+priv fn Assets.reserved(a: Assets) -> u64 {
+    let total: u64 = 0
+    for e in a.entries { if e.loading > 0 && e.peak > e.loading { total += e.peak - e.loading } }
+    total
+}
+
+/// What the store expects of an asset before it has loaded one.
+priv const FIRST_GUESS: u64 = 4_194_304
+
+priv fn Assets.loading(a: Assets) -> u64 {
+    let total: u64 = 0
+    for e in a.entries { total += e.loading }
+    total
+}
+
+/// Evicts what it may until `more` bytes fit under the limit. Says whether they do.
+priv fn Assets.make_room(mut a: Assets, more: u64) -> bool {
+    let taken = a.loading() + more
+    if a.size() + taken <= a.limit { return true }
+    if taken < a.limit { let _ = a.trim(a.limit - taken) }
+    a.size() + taken <= a.limit
+}
+
+@cold
+priv fn Assets.note_full(mut a: Assets, path: str) {
+    a.note(path, "waits, because the ${a.limit / 1_048_576} MB of `limit` are full of assets that are in use. Raise `limit`, touch fewer assets at once, or bake their pictures smaller")
+}
+
+/// Where the memory of a store is, in bytes. It counts files, pictures, vertices and samples, and leaves out
+/// names and lists, which are small.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    /// Loaded assets.
+    pub loaded: u64
+    /// Files that were read, and what is made of them.
+    pub loading: u64
+    /// The most that both took together so far.
+    pub most: u64
+}
+
+/// What the assets take now, what loading takes now, and the most that both took together.
+pub fn Assets.memory(a: Assets) -> Memory { Memory { loaded: a.size(), loading: a.loading(), most: a.most } }
+
+/// Notes how much memory loading an entry takes now.
+priv fn Assets.weigh(mut a: Assets, i: u32, bytes: u64) {
+    a.entries[i.to_u64()].loading = bytes
+    a.entries[i.to_u64()].peak = std.num.max(a.entries[i.to_u64()].peak, bytes)
+    a.largest = std.num.max(a.largest, a.entries[i.to_u64()].peak)
+    a.most = std.num.max(a.most, a.size() + a.loading())
+}
+
+/// Hands over the bytes of a file the store wanted. They may be the source file or its baked form. An
+/// answer that comes after a reload or an eviction is dropped, because a newer request took its place.
+///
+/// After a baked file the store asks for the files it was made from, to see whether it is still right.
+/// Refuse those when they are not there.
 pub fn Assets.supply(mut a: Assets, want: Want, move bytes: Vec<u8>) {
     let at = want.entry.to_u64()
-    if !a.is_current(want.entry, want.turn) { return }
+    if !a.is_open(want) { return }
+    if !a.entries[at].held.is_empty() { return a.compare(want.entry, want.path, .Some(move bytes)) }
     if a.entries[at].loader is .None {
-        a.entries[at].source = match try baked_info(bytes) { .Ok(info) => info.source, .Err(_) => source_hash(bytes, []) }
-        let made = try Loader.new(a.entries[at].kind, a.entries[at].path, move bytes)
-        match move made {
-            .Ok(l) => {
-                a.entries[at].files = [want.path.clone(), want.baked.clone()]
-                a.entries[at].loader = .Some(move l)
-                a.queue.push_back(want.entry)
-            },
-            .Err(e) => a.stop(want.entry, e.text()),
-        }
+        if is_baked(bytes) && !want.baked.is_empty() { a.start_baked(want.entry, move bytes) } else { a.start_source(want.entry, move bytes) }
         return
     }
     let .Some(l) = std.mem.take(mut a.entries[at].loader) else { return }
     a.entries[at].source = a.entries[at].source ^ file_hash(want.path, bytes)
+    a.entries[at].sources.push(SourceFile { path: want.path.clone(), hash: a.see(want.path, bytes) })
     match try l.give(want.path, move bytes) {
         .Ok(()) => {
+            a.weigh(want.entry, l.size_now())
             if l.missing().is_empty() { a.queue.push_back(want.entry) }
             a.entries[at].loader = .Some(move l)
         },
@@ -171,9 +431,154 @@ pub fn Assets.supply(mut a: Assets, want: Want, move bytes: Vec<u8>) {
     }
 }
 
+/// Starts loading the source file from its bytes.
+priv fn Assets.start_source(mut a: Assets, i: u32, move bytes: Vec<u8>) {
+    let at = i.to_u64()
+    let path = a.entries[at].path.clone()
+    if a.entries[at].fallback is .Some(why) { a.note(path, "`$path` was loaded in place of its baked file, which $why") }
+    a.entries[at].fallback = .None
+    a.entries[at].sources = [SourceFile { path: path.clone(), hash: a.see(path, bytes) }]
+    a.entries[at].source = source_hash(bytes, [])
+    a.entries[at].baked = false
+    a.begin(i, move bytes)
+}
+
+/// Compares a baked file with its sources, or starts loading it when there is nothing to compare.
+priv fn Assets.start_baked(mut a: Assets, i: u32, move bytes: Vec<u8>) {
+    let at = i.to_u64()
+    let files = match try baked_sources(bytes) {
+        .Ok(files) => move files,
+        .Err(e) => return a.fall_back(i, "cannot be used: ${e.text()}"),
+    }
+    a.entries[at].source = if (try baked_info(bytes)) is .Ok(info) { info.source } else { 0 }
+    a.entries[at].sources = files.clone()
+    a.entries[at].baked = true
+    if a.trust_baked || files.is_empty() { return a.begin(i, move bytes) }
+    a.weigh(i, bytes.len())
+    a.entries[at].held = move bytes
+    a.entries[at].unseen = files.clone()
+    let known: Vec<SourceFile> = [s.file.clone() for s in a.seen if s.frame + SEEN_FOR > a.frame]
+    for f in files {
+        let old = false
+        for k in known {
+            if k.path != f.path { continue }
+            if k.hash != f.hash { return a.outdated(i, f.path, .None) }
+            old = true
+        }
+        if old { a.entries[at].unseen.retain { u => u.path != f.path } } else { a.want(i, f.path, "") }
+    }
+    if a.entries[at].unseen.is_empty() { a.begin(i, std.mem.take(mut a.entries[at].held)) }
+}
+
+/// Takes in one source of a baked file, or that there is none.
+priv fn Assets.compare(mut a: Assets, i: u32, path: str, move bytes: Option<Vec<u8>>) {
+    let at = i.to_u64()
+    if bytes is .Some(b) {
+        let hash = a.see(path, b)
+        for f in a.entries[at].unseen { if f.path == path && f.hash != hash { return a.outdated(i, path, move bytes) } }
+    }
+    a.entries[at].unseen.retain { f => f.path != path }
+    if a.entries[at].unseen.is_empty() { a.begin(i, std.mem.take(mut a.entries[at].held)) }
+}
+
+/// Loads the source in place of a baked file that is older. `path` is the file that changed, and `bytes`
+/// is what it holds when that is known.
+priv fn Assets.outdated(mut a: Assets, i: u32, path: str, move bytes: Option<Vec<u8>>) {
+    let at = i.to_u64()
+    let why = "is older than `$path`. Bake again with `sack bake`"
+    if path == a.entries[at].path && bytes is .Some(_) {
+        a.entries[at].held = []
+        a.entries[at].turn += 1
+        a.entries[at].open.clear()
+        a.entries[at].fallback = .Some("`${baked_path(path, a.entries[at].kind)}` $why")
+        if move bytes is .Some(b) { a.start_source(i, move b) }
+        return
+    }
+    a.fall_back(i, why)
+}
+
+/// Asks for the source file in place of the baked one, whose fault is `why`.
+priv fn Assets.fall_back(mut a: Assets, i: u32, why: str) {
+    let at = i.to_u64()
+    let path = a.entries[at].path.clone()
+    let kind = a.entries[at].kind
+    let sources = std.mem.take(mut a.entries[at].sources)
+    a.entries[at].turn += 1
+    a.entries[at].open.clear()
+    a.entries[at].held = []
+    a.entries[at].unseen = []
+    a.entries[at].fallback = .Some("`${baked_path(path, kind)}` $why")
+    // An image that lies in a model's file has no file of its own. The model hands it out again.
+    for f in sources {
+        if !path.starts_with("${f.path}.image") { continue }
+        let model = a.entry_for(f.path, .Model)
+        a.entries[at].inside = .Some(model)
+        a.entries[at].busy = true
+        a.note(path, "`$path` was loaded in place of its baked file, which ${a.entries[at].fallback ?? ""}")
+        a.entries[at].fallback = .None
+        a.ask(model)
+        a.wants.retain { w => w.entry != model }
+        a.entries[model.to_u64()].open.clear()
+        a.want(model, f.path, "")
+        return
+    }
+    a.want(i, path, "")
+}
+
+/// Puts the bytes in a loader and the loader in the queue.
+priv fn Assets.begin(mut a: Assets, i: u32, move bytes: Vec<u8>) {
+    let at = i.to_u64()
+    let path = a.entries[at].path.clone()
+    a.entries[at].files = [path.clone(), baked_path(path, a.entries[at].kind)]
+    match try Loader.new(a.entries[at].kind, path, move bytes) {
+        .Ok(l) => {
+            l.blocks = a.blocks
+            a.entries[at].peak = l.peak()
+            a.weigh(i, l.size_now())
+            a.entries[at].loader = .Some(move l)
+            a.queue.push_back(i)
+        },
+        .Err(e) => a.stop(i, e.text()),
+    }
+}
+
+/// Takes the hash of a file and remembers it for a while.
+priv fn Assets.see(mut a: Assets, path: str, bytes: [u8]) -> u64 {
+    let hash = std.hash.xxh64(bytes, 0)
+    a.forget_hash(path)
+    a.seen.push(Seen { file: SourceFile { path: path.clone(), hash }, frame: a.frame })
+    hash
+}
+
+priv fn Assets.forget_hash(mut a: Assets, path: str) {
+    let frame = a.frame
+    a.seen.retain { s => s.file.path != path && s.frame + SEEN_FOR > frame }
+}
+
 /// Says that a wanted file cannot be read, and why.
 pub fn Assets.refuse(mut a: Assets, want: Want, why: str) {
-    if a.is_current(want.entry, want.turn) { a.stop(want.entry, "`${want.path}` cannot be read: $why") }
+    let at = want.entry.to_u64()
+    if !a.is_open(want) { return }
+    // A source that is not there cannot be newer.
+    if !a.entries[at].held.is_empty() { return a.compare(want.entry, want.path, .None) }
+    if a.entries[at].fallback is .Some(old) { return a.stop(want.entry, "$old, and `${want.path}` cannot be read: $why") }
+    a.stop(want.entry, "`${want.path}` cannot be read: $why")
+}
+
+/// Whether the store still waits for this answer. It does not wait for it any more afterwards.
+priv fn Assets.is_open(mut a: Assets, w: Want) -> bool {
+    let at = w.entry.to_u64()
+    if at >= a.entries.len() || a.entries[at].mark != w.mark {
+        a.note(w.path, "an answer was refused, because `${w.path}` was asked for by another store. Hand each file to the store whose `take_wants` asked for it")
+        return false
+    }
+    if a.entries[at].turn != w.turn { return false }
+    if !a.entries[at].open.contains(w.id) {
+        a.note(w.path, "an answer was refused, because `${w.path}` was answered twice. Hand each want back once, through `supply` or through `refuse`")
+        return false
+    }
+    a.entries[at].open.retain { id => id != w.id }
+    true
 }
 
 priv fn Assets.is_current(a: Assets, i: u32, turn: u64) -> bool {
@@ -184,7 +589,11 @@ priv fn Assets.is_current(a: Assets, i: u32, turn: u64) -> bool {
 priv fn Assets.stop(mut a: Assets, i: u32, why: str) {
     let at = i.to_u64()
     a.entries[at].busy = false
+    a.entries[at].open.clear()
+    a.entries[at].held = []
+    a.entries[at].fallback = .None
     a.entries[at].loader = .None
+    a.entries[at].loading = 0
     a.entries[at].why = .Some(why.clone())
     a.stop_images_inside(i, "is in `${a.entries[at].path}`, which failed: $why")
 }
@@ -204,6 +613,7 @@ priv fn Assets.stop_images_inside(mut a: Assets, model: u32, why: str) {
 pub struct Work {
     priv entry: u32
     priv turn: u64
+    priv mark: u32
     priv loader: Loader
     priv more: bool
     priv why: Option<str>
@@ -230,18 +640,31 @@ pub fn Assets.take_work(mut a: Assets) -> Option<Work> {
         // After a reload or an eviction this place in the queue may be an old one. Then there is no
         // loader, or one that waits for a file and has a place of its own once that is there.
         if a.entries[at].loader is .Some(l) && l.missing().len() > 0 { continue }
+        if a.limit > 0 && a.entries[at].loader is .Some(l) {
+            let peak = l.peak()
+            a.entries[at].peak = peak
+            if !a.make_room(peak - std.num.min(peak, a.entries[at].loading)) {
+                a.queue.push_front(i)
+                a.note_full(a.entries[at].path.clone())
+                return .None
+            }
+        }
         let .Some(l) = std.mem.take(mut a.entries[at].loader) else { continue }
-        return .Some(Work { entry: i, turn: a.entries[at].turn, loader: move l, more: true, why: .None })
+        return .Some(Work { entry: i, turn: a.entries[at].turn, mark: a.entries[at].mark, loader: move l, more: true, why: .None })
     }
     .None
 }
 
 /// Puts work back, done or not. Work on an asset that was asked for anew since is dropped.
 pub fn Assets.give_back(mut a: Assets, move w: Work) {
-    let Work { entry, turn, loader, more, why } = move w
+    let Work { entry, turn, mark, loader, more, why } = move w
+    if entry.to_u64() >= a.entries.len() || a.entries[entry.to_u64()].mark != mark {
+        return a.note(loader.path, "`give_back` was refused, because the work on `${loader.path}` was taken from another store. Give it back to the store whose `take_work` gave it out")
+    }
     if !a.is_current(entry, turn) { return }
     if why is .Some(text) {
-        a.stop(entry, text)
+        let was_baked = a.entries[entry.to_u64()].baked && !a.entries[entry.to_u64()].files.is_empty()
+        if was_baked { a.fall_back(entry, "cannot be used: $text") } else { a.stop(entry, text) }
         return
     }
     if !more {
@@ -249,19 +672,79 @@ pub fn Assets.give_back(mut a: Assets, move w: Work) {
         return
     }
     let missing = loader.missing()
+    a.weigh(entry, loader.size_now())
     a.entries[entry.to_u64()].loader = .Some(move loader)
     if missing.is_empty() { a.queue.push_front(entry) }
     for path in move missing {
         a.entries[entry.to_u64()].files.push(path.clone())
-        a.wants.push(Want { path, baked: "", entry, turn })
+        a.want(entry, path, "")
     }
 }
 
-/// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame.
+/// How much one call of `exchange` does.
+@derive(Copy)
+pub struct Exchange {
+    /// Nanoseconds of loading, as `work` counts them. Two milliseconds of a frame's sixteen.
+    pub budget: u64 = 2_000_000
+}
+
+/// A game's whole part in loading. It sends what the store wants to the host, takes in the files that came,
+/// and does a slice of the work. Call it once a step, before the systems that use the assets:
+/// `w.assets.exchange(mut cx.files)`.
+///
+/// The host reads the files on a thread of its own, so nothing here waits for a disk. Files arrive as part
+/// of a frame, so a run that is played back gets the same answers in the same steps.
+pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, how: Exchange = Exchange {}) {
+    a.sent.append_move(a.take_wants())
+    let still: Vec<Want> = []
+    for want in move std.mem.take(mut a.sent) {
+        match files.take(want.path, baked: want.baked.clone()) {
+            .None => still.push(want)
+            .Some(file) => if file.ok() { a.supply(want, file.bytes) } else { a.refuse(want, file.why) }
+        }
+    }
+    a.sent = still
+    if a.watch { a.look_around(mut files) }
+    let _ = a.work(how.budget)
+}
+
+/// Compares some of the files behind the assets with what was loaded from them.
+priv fn Assets.look_around(mut a: Assets, mut files: sack.Files) {
+    let still: Vec<SourceFile> = []
+    for look in move std.mem.take(mut a.looks) {
+        match files.take(look.path) {
+            .None => still.push(look)
+            .Some(file) => if file.ok() && std.hash.xxh64(file.bytes, 0) != look.hash && a.is_behind(look) { let _ = a.reload(look.path) }
+        }
+    }
+    a.looks = still
+    if a.waiting() > 0 { return }
+    if a.round.is_empty() {
+        for e in a.entries {
+            // A file that could not be read may be there now.
+            if e.why.is_some() && e.inside.is_none() && !has_value(e) { a.round.push(SourceFile { path: e.path.clone(), hash: 0 }) }
+            for f in e.sources { if (has_value(e) || e.why.is_some()) && !a.round.contains(f) { a.round.push(f.clone()) } }
+        }
+    }
+    while a.looks.len() < LOOKS && a.round.len() > 0 {
+        let last = a.round.len() - 1
+        a.looks.push(a.round[last].clone())
+        a.round.truncate(last)
+    }
+}
+
+/// Whether an asset still has the state of the file that `look` compares with.
+priv fn Assets.is_behind(a: Assets, look: SourceFile) -> bool {
+    for e in a.entries { if !e.busy && (e.sources.contains(look) || (look.hash == 0 && e.path == look.path && e.why.is_some())) { return true } }
+    false
+}
+
+/// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame, or let
+/// `exchange` do it.
 ///
 /// The nanoseconds are an estimate from the sizes of things, because the store has no clock. That
-/// way a run repeats exactly. At least one step is done, however small the budget. Decoding one
-/// image is one step, so bake large images or load them through `take_work`.
+/// way a run repeats exactly. At least one step is done, however small the budget. On the machine that
+/// `asset_check.steps.main` was measured on, no step took longer than 3 ms.
 pub fn Assets.work(mut a: Assets, budget: u64) -> u64 {
     a.frame += 1
     let spent: u64 = 0
@@ -276,6 +759,7 @@ pub fn Assets.work(mut a: Assets, budget: u64) -> u64 {
             }
             spent += cost
             more = w.step()
+            if a.limit > 0 { a.weigh(w.entry, w.loader.size_now()) }
         }
         a.give_back(move w)
         if !room { break }
@@ -286,12 +770,19 @@ pub fn Assets.work(mut a: Assets, budget: u64) -> u64 {
 /// Stores what a loader made, and asks for what the new asset needs.
 priv fn Assets.finish(mut a: Assets, i: u32, move l: Loader) {
     let at = i.to_u64()
+    a.entries[at].loading = 0
+    a.entries[at].peak = 0
     match a.entries[at].kind {
         .Model => { a.entries[at].model = Asset.take<Model>(mut l) },
         .Color => { a.entries[at].color = Asset.take<ColorTexture>(mut l) },
         .Data => { a.entries[at].data = Asset.take<DataTexture>(mut l) },
+        .Light => { a.entries[at].light = Asset.take<LightTexture>(mut l) },
         .Sound => { a.entries[at].sound = Asset.take<Sound>(mut l) },
         .Sheet => { a.entries[at].sheet = Asset.take<Sheet>(mut l) },
+        .Material => { a.entries[at].material = Asset.take<MaterialFile>(mut l) },
+        .List => { a.entries[at].list = Asset.take<AssetList>(mut l) },
+        .Text => { a.entries[at].text = Asset.take<Text>(mut l) },
+        .Bytes => { a.entries[at].raw = Asset.take<Bytes>(mut l) },
     }
     a.entries[at].busy = false
     a.entries[at].why = .None
@@ -304,9 +795,145 @@ priv fn Assets.finish(mut a: Assets, i: u32, move l: Loader) {
             a.fit_sheets()
         },
         .Color => a.fit_sheets(),
+        .Material => a.link_material(i),
+        .List => {
+            let paths = if a.entries[at].list is .Some(x) { x.needs.clone() } else { [] }
+            a.entries[at].needs = [a.request(p, kind_of(p)) for p in paths]
+        },
         _ => {},
     }
+    if a.circle_from(i) is .Some(way) {
+        a.entries[at].needs = []
+        a.entries[at].material = .None
+        a.entries[at].list = .None
+        a.stop(i, "leads back to itself: $way. Take one of these steps out")
+        a.tell_change(i)
+        return
+    }
+    a.tell_change(i)
     a.entries[at].size = size_of(a.entries[at])
+    a.most = std.num.max(a.most, a.size() + a.loading())
+    if a.track_uploads { list_uploads(mut a, i) }
+}
+
+/// How far a store is with everything it was asked for: `ready` of `all`.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub ready: u64
+    /// Files that could not be used. `Assets.problems` says why.
+    pub failed: u64
+    pub all: u64
+}
+
+/// How much is done, from 0 to 1, for a bar on a loading screen. Failed files count as done, so the bar gets
+/// to its end.
+pub fn Progress.part(p: Progress) -> f32 { if p.all == 0 { 1.0 } else { (p.ready + p.failed).to_f32() / p.all.to_f32() } }
+
+/// Counts the assets by how far they are. A model names its pictures only once it is read, so `all` may still
+/// grow while something is on its way.
+pub fn Assets.progress(a: Assets) -> Progress {
+    let p = Progress { ready: 0, failed: 0, all: 0 }
+    for i in 0..a.entries.len() {
+        if a.entries[i].parked { continue }
+        match a.own_state(i.to_u32()) {
+            .Ready => p.ready += 1
+            .Failed { .. } => p.failed += 1
+            .Waiting => {}
+            .Evicted => continue
+        }
+        p.all += 1
+    }
+    p
+}
+
+/// Every entry that `i` needs, also through others, each once and `i` first.
+priv fn Assets.all_below(a: Assets, i: u32) -> Vec<u32> {
+    let out: Vec<u32> = [i]
+    let seen: Vec<bool> = Vec.filled(a.entries.len(), false)
+    seen[i.to_u64()] = true
+    let at: u64 = 0
+    while at < out.len() {
+        for n in a.entries[out[at].to_u64()].needs {
+            if seen[n.to_u64()] { continue }
+            seen[n.to_u64()] = true
+            out.push(n)
+        }
+        at += 1
+    }
+    out
+}
+
+/// The way from an entry back to itself: `a` needs `b`, `b` needs `a`. `.None` when there is none.
+priv fn Assets.circle_from(a: Assets, i: u32) -> Option<str> {
+    let from: Vec<u32> = Vec.filled(a.entries.len(), NONE)
+    let line: Vec<u32> = [i]
+    let at: u64 = 0
+    while at < line.len() {
+        let here = line[at]
+        for n in a.entries[here.to_u64()].needs {
+            if n == i {
+                // Walk back to where the search began.
+                let steps: Vec<u32> = [i, here]
+                while steps[steps.len() - 1] != i { steps.push(from[steps[steps.len() - 1].to_u64()]) }
+                let out = ""
+                for k in 1..steps.len() {
+                    let (x, y) = (steps[steps.len() - k], steps[steps.len() - k - 1])
+                    out.push("${if k > 1 { ", " } else { "" }}`${a.entries[x.to_u64()].path}` needs `${a.entries[y.to_u64()].path}`")
+                }
+                return .Some(out)
+            }
+            if from[n.to_u64()] == NONE {
+                from[n.to_u64()] = here
+                line.push(n)
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Counts a change for the entry and for every one that needs it, each once, and fills in the materials that
+/// are like a changed one.
+priv fn Assets.tell_change(mut a: Assets, i: u32) {
+    let seen: Vec<bool> = Vec.filled(a.entries.len(), false)
+    seen[i.to_u64()] = true
+    let line: Vec<u32> = [i]
+    let at: u64 = 0
+    while at < line.len() {
+        let here = line[at]
+        a.entries[here.to_u64()].changes += 1
+        if a.entries[here.to_u64()].kind == .Material && at > 0 { a.fill_in(here) }
+        for k in 0..a.entries.len() {
+            if !seen[k] && a.entries[k].needs.contains(here) {
+                seen[k] = true
+                line.push(k.to_u32())
+            }
+        }
+        at += 1
+    }
+}
+
+/// Asks for the pictures of a material file, and for the file it is like.
+priv fn Assets.link_material(mut a: Assets, i: u32) {
+    let at = i.to_u64()
+    let .Some(m) = a.entries[at].material.clone() else { return }
+    let needs: Vec<u32> = if m.like is .Some(path) { [a.request(path, .Material)] } else { [] }
+    let x = m.own
+    for s in [x.base_color_map, x.emissive_map] { if s is .Some(k) { needs.push(a.request(m.own_images[k.image.to_u64()], .Color)) } }
+    for s in [x.metallic_roughness_map, x.normal_map, x.occlusion_map] { if s is .Some(k) { needs.push(a.request(m.own_images[k.image.to_u64()], .Data)) } }
+    a.entries[at].needs = needs
+    a.fill_in(i)
+}
+
+/// Gives a material the fields of the one it is like, as far as that is loaded.
+priv fn Assets.fill_in(mut a: Assets, i: u32) {
+    let at = i.to_u64()
+    let .Some(m) = std.mem.take(mut a.entries[at].material) else { return }
+    if m.like.is_some() && a.entries[at].needs.len() > 0 {
+        let base = a.entries[at].needs[0].to_u64()
+        if a.entries[base].material is .Some(b) { stand_on(mut m, b) }
+    }
+    a.entries[at].material = .Some(move m)
 }
 
 /// Which images a model's materials read as colours, and which as data.
@@ -363,8 +990,15 @@ priv fn Assets.fill(mut a: Assets, path: str, kind: Kind, source: ImageSource, m
     a.entries[at].busy = true
     let bytes: Vec<u8> = match source { .Embedded { bytes } => bytes.clone(), .File { .. } => [] }
     a.entries[at].source = source_hash(bytes, [])
+    a.entries[at].sources = a.entries[model.to_u64()].sources.clone()
+    a.entries[at].baked = false
+    a.entries[at].held = []
+    a.entries[at].fallback = .None
     match try Loader.new(kind, path, move bytes) {
         .Ok(l) => {
+            l.blocks = a.blocks
+            a.entries[at].peak = l.peak()
+            a.weigh(i, l.size_now())
             a.entries[at].loader = .Some(move l)
             a.queue.push_back(i)
         },
@@ -386,24 +1020,32 @@ priv fn Assets.fit_sheets(mut a: Assets) {
     }
 }
 
+priv fn model_size(m: Model) -> u64 {
+    let total = m.nodes.len() * 200
+    for x in m.meshes {
+        for s in x.surfaces {
+            total += (s.positions.len() + s.normals.len()) * 12 + (s.tangents.len() + s.colors.len() + s.weights.len()) * 16
+            total += (s.uv0.len() + s.uv1.len() + s.joints.len()) * 8 + (s.indices.len() + count_of(s, .LevelIndices)) * 4
+            for o in s.morphs { total += (o.positions.len() + o.normals.len() + o.tangents.len()) * 12 }
+        }
+    }
+    for c in m.clips { for t in c.tracks { total += (t.times.len() + t.values.len()) * 4 } }
+    total
+}
+
 /// About how much memory the entry's value takes.
 priv fn size_of(e: Entry) -> u64 {
     let total: u64 = 0
-    if e.model is .Some(m) {
-        for x in m.meshes {
-            for s in x.surfaces {
-                total += (s.positions.len() + s.normals.len()) * 12 + (s.tangents.len() + s.colors.len() + s.weights.len()) * 16
-                total += (s.uv0.len() + s.uv1.len() + s.joints.len()) * 8 + s.indices.len() * 4
-                for o in s.morphs { total += (o.positions.len() + o.normals.len() + o.tangents.len()) * 12 }
-            }
-        }
-        for c in m.clips { for t in c.tracks { total += (t.times.len() + t.values.len()) * 4 } }
-        total += m.nodes.len() * 200
-    }
+    if e.model is .Some(m) { total += model_size(m) }
     if e.color is .Some(t) { for m in t.mips { total += m.rgba.len() } }
     if e.data is .Some(t) { for m in t.mips { total += m.rgba.len() } }
+    if e.light is .Some(t) { for m in t.mips { total += m.rgba.len() } }
     if e.sound is .Some(s) { total += s.samples.len() * 4 }
     if e.sheet is .Some(s) { total += s.frames.len() * 64 }
+    if e.material is .Some(m) { total += m.text.len() + 512 }
+    if e.list is .Some(l) { total += l.text.len() * 2 }
+    if e.text is .Some(t) { total += t.text.len() }
+    if e.raw is .Some(r) { total += r.bytes.len() }
     total
 }
 
@@ -414,18 +1056,20 @@ pub fn Assets.get<T: Asset>(a: Assets, h: Handle<T>) -> Option<view T> from { a 
 
 /// How far the asset is.
 pub fn Assets.state<T: Asset>(a: Assets, h: Handle<T>) -> State {
-    if h.at.to_u64() >= a.entries.len() { return State.Failed { why: "the handle is from another store" } }
+    if a.place(h).is_none() { return State.Failed { why: foreign(h) } }
     let own = a.own_state(h.at)
     if own != .Ready { return own }
+    if a.entries[h.at.to_u64()].needs.is_empty() { return own }
     let waits = false
-    for n in a.entries[h.at.to_u64()].needs {
+    for n in a.all_below(h.at) {
+        if n == h.at { continue }
         match a.own_state(n) {
             .Failed { why } => return State.Failed { why: "needs `${a.entries[n.to_u64()].path}`, which failed: $why" },
             .Ready => {},
             _ => { waits = true },
         }
     }
-    if a.entries[h.at.to_u64()].misfit is .Some(why) { return State.Failed { why: why.clone() } }
+    for n in a.all_below(h.at) { if a.entries[n.to_u64()].misfit is .Some(why) { return State.Failed { why: why.clone() } } }
     if waits { .Waiting } else { .Ready }
 }
 
@@ -440,55 +1084,86 @@ priv fn Assets.own_state(a: Assets, i: u32) -> State {
 /// Rises each time the asset is loaded. A renderer uploads again when it changes. 0 before the
 /// first load.
 pub fn Assets.version<T: Asset>(a: Assets, h: Handle<T>) -> u64 {
-    if h.at.to_u64() < a.entries.len() { a.entries[h.at.to_u64()].version } else { 0 }
+    if a.place(h) is .Some(at) { a.entries[at].version } else { 0 }
 }
+
+/// Whether the value it has now came out of a baked file. It is false for one that was loaded from its
+/// source, also because its baked file was too old.
+pub fn Assets.came_baked<T: Asset>(a: Assets, h: Handle<T>) -> bool {
+    if a.place(h) is .Some(at) { a.entries[at].baked && has_value(a.entries[at]) } else { false }
+}
+
+/// Rises by one each time the asset or anything it needs was loaded, however many ways lead there. Something
+/// that was made of the whole, such as a list of draws, is made anew when it changes.
+pub fn Assets.changes<T: Asset>(a: Assets, h: Handle<T>) -> u64 { if a.place(h) is .Some(at) { a.entries[at].changes } else { 0 } }
 
 /// The path it was asked for by.
 pub fn Assets.path<T: Asset>(a: Assets, h: Handle<T>) -> str {
-    if h.at.to_u64() < a.entries.len() { a.entries[h.at.to_u64()].path.clone() } else { "" }
+    if a.place(h) is .Some(at) { a.entries[at].path.clone() } else { "" }
 }
 
-/// The texture that a slot of this model's materials reads. The slot's type says how to read it.
-pub fn Assets.texture<T: Asset>(a: Assets, model: Handle<Model>, slot: Slot<T>) -> Option<Handle<T>> {
-    if model.at.to_u64() >= a.entries.len() { return .None }
-    let e = a.entries[model.at.to_u64()]
+/// The texture that a slot of a material reads. `owner` is the `Model` or the `MaterialFile` that has the
+/// material. The slot's type says how to read the texture.
+pub fn Assets.texture<T: Asset, O: Asset>(a: Assets, owner: Handle<O>, slot: Slot<T>) -> Option<Handle<T>> {
+    let .Some(place) = a.place(owner) else { return .None }
+    let e = a.entries[place]
     let image = slot.image.to_u64()
+    if e.material is .Some(m) {
+        if image >= m.images.len() { return .None }
+        let .Some(i) = a.places.get_cloned("${kind_name(Asset.kind<T>())}:${m.images[image]}") else { return .None }
+        return .Some(Handle { at: i, mark: a.entries[i.to_u64()].mark })
+    }
     if image >= e.as_color.len() { return .None }
     let at = if Asset.kind<T>() == .Color { e.as_color[image] } else { e.as_data[image] }
-    if at == NONE { .None } else { .Some(Handle { at }) }
+    if at == NONE { .None } else { .Some(Handle { at, mark: a.entries[at.to_u64()].mark }) }
 }
 
 /// The image a sheet cuts up, once the sheet is loaded.
 pub fn Assets.sheet_texture(a: Assets, sheet: Handle<Sheet>) -> Option<Handle<ColorTexture>> {
-    if sheet.at.to_u64() >= a.entries.len() || a.entries[sheet.at.to_u64()].needs.is_empty() { return .None }
-    .Some(Handle { at: a.entries[sheet.at.to_u64()].needs[0] })
+    let .Some(place) = a.place(sheet) else { return .None }
+    if a.entries[place].needs.is_empty() { return .None }
+    let at = a.entries[place].needs[0]
+    .Some(Handle { at, mark: a.entries[at.to_u64()].mark })
 }
 
-/// How many assets are still on their way.
+/// How many assets are still on their way. A loading screen waits for 0. It leaves out those that a full
+/// `limit` keeps from being read ahead, because they come only when `touch` names them.
 pub fn Assets.waiting(a: Assets) -> u64 {
     let n: u64 = 0
-    for e in a.entries { if e.busy { n += 1 } }
+    for e in a.entries { if e.busy && !e.parked { n += 1 } }
     n
 }
 
-/// Every asset whose last load went wrong. After a failed reload the asset is still `Ready` with its
-/// old value, and this is where the reason is.
+/// Everything that went wrong: each asset whose last load failed, and each call that was refused. After a
+/// failed reload the asset is still `Ready` with its old value, and this is where the reason is. A game
+/// without mistakes has none, so a test can say `assert store.problems() == []`.
+///
+/// When nothing else is wrong, it tells that files were asked for and nobody has read one yet, which is how a
+/// game without a call of `exchange` looks. That goes away with the first `exchange` or `take_wants`.
 pub fn Assets.problems(a: Assets) -> Vec<Problem> {
-    let out: Vec<Problem> = []
+    let out: Vec<Problem> = a.refused.clone()
     for e in a.entries {
         if e.why is .Some(why) { out.push(Problem { path: e.path.clone(), why: why.clone() }) }
         if e.misfit is .Some(why) { out.push(Problem { path: e.path.clone(), why: why.clone() }) }
     }
+    if out.is_empty() && a.frame == 0 && a.asked > 0 && a.wants.len() == a.asked {
+        out.push(Problem { path: "exchange", why: "${files_text(a.wants.len())} asked for, and nobody has read one yet. Call `exchange(mut cx.files)` on the store once in each `fixed_update`" })
+    }
     out
 }
+
+priv fn files_text(n: u64) -> str { if n == 1 { "1 file is" } else { "$n files are" } }
 
 /// Says that the file at `path` changed. Every asset that was read from it is loaded again, and
 /// keeps its handle and its old value until the new one is there. Says whether there was one.
 pub fn Assets.reload(mut a: Assets, path: str) -> bool {
     let found = false
+    a.forget_hash(path)
     for i in 0..a.entries.len() {
         if a.entries[i].inside.is_some() || a.is_idle(i.to_u32()) { continue }
-        if a.entries[i].path != path && !a.entries[i].files.contains(path) { continue }
+        let made_from = false
+        for f in a.entries[i].sources { if f.path == path { made_from = true } }
+        if a.entries[i].path != path && !made_from && !a.entries[i].files.contains(path) { continue }
         a.ask(i.to_u32())
         found = true
     }
@@ -498,30 +1173,37 @@ pub fn Assets.reload(mut a: Assets, path: str) -> bool {
 /// Marks the asset and what it needs as used in this frame, so `trim` spares them. Asks again for
 /// what was evicted. Call it for everything on screen.
 pub fn Assets.touch<T: Asset>(mut a: Assets, h: Handle<T>) {
-    if h.at.to_u64() >= a.entries.len() { return }
-    a.mark(h.at)
-    let needs = a.entries[h.at.to_u64()].needs.clone()
-    for n in needs { a.mark(n) }
+    if a.place_to_change(h, "touch").is_none() { return }
+    for n in a.all_below(h.at) { a.mark_used(n) }
 }
 
-priv fn Assets.mark(mut a: Assets, i: u32) {
+priv fn Assets.mark_used(mut a: Assets, i: u32) {
     a.entries[i.to_u64()].used = a.frame
+    a.entries[i.to_u64()].touched = true
     if a.is_idle(i) { a.ask(i) }
 }
 
 /// Drops the asset's value and stops loading it. Its handle stays right.
-pub fn Assets.evict<T: Asset>(mut a: Assets, h: Handle<T>) { if h.at.to_u64() < a.entries.len() { a.drop_value(h.at.to_u64()) } }
+pub fn Assets.evict<T: Asset>(mut a: Assets, h: Handle<T>) { if a.place_to_change(h, "evict") is .Some(at) { a.drop_value(at) } }
 
 priv fn Assets.drop_value(mut a: Assets, at: u64) {
     a.entries[at].turn += 1
+    a.entries[at].open.clear()
     a.entries[at].model = .None
     a.entries[at].color = .None
     a.entries[at].data = .None
+    a.entries[at].light = .None
     a.entries[at].sound = .None
     a.entries[at].sheet = .None
+    a.entries[at].material = .None
+    a.entries[at].list = .None
+    a.entries[at].text = .None
+    a.entries[at].raw = .None
     a.entries[at].loader = .None
     a.entries[at].why = .None
     a.entries[at].busy = false
+    a.entries[at].loading = 0
+    a.entries[at].held = []
     a.entries[at].size = 0
 }
 
@@ -532,15 +1214,16 @@ pub fn Assets.size(a: Assets) -> u64 {
     total
 }
 
-/// Evicts assets until the rest take at most `limit` bytes, those unused for longest first. It
-/// spares what was touched since the last `work`. Says how many bytes it freed.
+/// Evicts assets until the rest take at most `limit` bytes, those unused for longest first. It spares what
+/// was touched in the last `in_flight` frames, because the graphics card may still read it. Says how many
+/// bytes it freed. With `Assets.limit` set the store calls it by itself.
 pub fn Assets.trim(mut a: Assets, limit: u64) -> u64 {
     let total = a.size()
     let before = total
     while total > limit {
         let oldest: Option<u64> = .None
         for i in 0..a.entries.len() {
-            if a.entries[i].size == 0 || a.entries[i].used >= a.frame { continue }
+            if a.entries[i].size == 0 || a.in_use(i) { continue }
             let older = if oldest is .Some(o) { a.entries[i].used < a.entries[o].used } else { true }
             if older { oldest = .Some(i) }
         }
@@ -551,19 +1234,54 @@ pub fn Assets.trim(mut a: Assets, limit: u64) -> u64 {
     before - total
 }
 
+/// Whether a frame that may not be done yet used this entry.
+priv fn Assets.in_use(a: Assets, at: u64) -> bool { a.entries[at].touched && a.entries[at].used + a.in_flight > a.frame }
+
+/// How `Assets.baked_files` bakes.
+@derive(Copy)
+pub struct BakeAll {
+    /// Packs every picture in blocks, each in the format that its use asks for: BC7 for colours, BC5 for what
+    /// materials read as normal maps, BC4 for what they read as occlusion alone.
+    pub blocks: bool = false
+    pub effort: bc.Effort = .Best
+}
+
 /// The baked form of every loaded asset, by the path where the store looks for it. A tool loads
 /// what a game uses, writes these files, and the game then loads them in place of the sources.
-pub fn Assets.baked_files(a: Assets) -> Vec<File> {
+pub fn Assets.baked_files(a: Assets, how: BakeAll = BakeAll {}) -> Vec<File> {
+    let uses = a.data_uses()
     let out: Vec<File> = []
-    for e in a.entries {
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        if !gains_by_baking(e.kind) { continue }
         let path = baked_path(e.path, e.kind)
-        if e.model is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
-        else if e.color is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
-        else if e.data is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
-        else if e.sound is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
-        else if e.sheet is .Some(x) { out.push(File { path, bytes: bake(x, e.source) }) }
+        let o = BakeOptions { files: e.sources.clone(), blocks: how.blocks, channels: uses[i], effort: how.effort }
+        if e.model is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.color is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.data is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.light is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.sound is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.sheet is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
     }
     out
+}
+
+/// By entry: what all loaded materials together read of it.
+priv fn Assets.data_uses(a: Assets) -> Vec<Channels> {
+    // One bit for normal maps, one for occlusion, one for anything else.
+    let seen: Vec<u8> = Vec.filled(a.entries.len(), 0)
+    for e in a.entries {
+        let .Some(m) = e.model else { continue }
+        for x in m.materials {
+            for (slot, bit) in [(x.normal_map, 1u8), (x.occlusion_map, 2), (x.metallic_roughness_map, 4)] {
+                if slot is .Some(s) && s.image.to_u64() < e.as_data.len() && e.as_data[s.image.to_u64()] != NONE {
+                    let at = e.as_data[s.image.to_u64()].to_u64()
+                    seen[at] = seen[at] | bit
+                }
+            }
+        }
+    }
+    [if s == 1 { Channels.Normal } else if s == 2 { Channels.Red } else { Channels.All } for s in seen]
 }
 
 /// The dump lists each asset with its state and how often it was loaded, and leaves out the data.

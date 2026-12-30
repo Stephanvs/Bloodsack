@@ -1,0 +1,138 @@
+/// Unpacking BC7, all eight modes.
+namespace bc
+
+/// What the modes store. A mode has `parts` parts with two ends each.
+@derive(Copy)
+priv struct Mode7 {
+    parts: u32
+    split_bits: u32
+    color_bits: u32
+    alpha_bits: u32
+    /// One extra low bit per end, or one that both ends of a part share.
+    own_p: bool
+    shared_p: bool
+    index_bits: u32
+    /// Bits of a second set of indices, or 0.
+    second_bits: u32
+}
+
+priv const MODES7: [Mode7; 8] = [
+    Mode7 { parts: 3, split_bits: 4, color_bits: 4, alpha_bits: 0, own_p: true, shared_p: false, index_bits: 3, second_bits: 0 },
+    Mode7 { parts: 2, split_bits: 6, color_bits: 6, alpha_bits: 0, own_p: false, shared_p: true, index_bits: 3, second_bits: 0 },
+    Mode7 { parts: 3, split_bits: 6, color_bits: 5, alpha_bits: 0, own_p: false, shared_p: false, index_bits: 2, second_bits: 0 },
+    Mode7 { parts: 2, split_bits: 6, color_bits: 7, alpha_bits: 0, own_p: true, shared_p: false, index_bits: 2, second_bits: 0 },
+    Mode7 { parts: 1, split_bits: 0, color_bits: 5, alpha_bits: 6, own_p: false, shared_p: false, index_bits: 2, second_bits: 3 },
+    Mode7 { parts: 1, split_bits: 0, color_bits: 7, alpha_bits: 8, own_p: false, shared_p: false, index_bits: 2, second_bits: 2 },
+    Mode7 { parts: 1, split_bits: 0, color_bits: 7, alpha_bits: 7, own_p: true, shared_p: false, index_bits: 4, second_bits: 0 },
+    Mode7 { parts: 2, split_bits: 6, color_bits: 5, alpha_bits: 5, own_p: true, shared_p: false, index_bits: 2, second_bits: 0 },
+]
+
+/// Fills a number of `bits` bits up to eight by repeating its high ones.
+@inline
+priv fn widen(x: u32, bits: u32) -> u32 {
+    let y = x << (8 - bits)
+    y | y >> bits
+}
+
+@inline
+priv fn step_of(index: u32, bits: u32) -> u32 {
+    match bits { 2 => STEPS2[index.to_u64()], 3 => STEPS3[index.to_u64()], _ => STEPS4[index.to_u64()] }
+}
+
+/// Which part a texel is in.
+@inline
+priv fn part_of(parts: u32, split: u64, texel: u64) -> u64 {
+    if parts == 1 { 0 }
+    else if parts == 2 { (SPLIT2[split] >> texel.to_u32() & 1).to_u64() }
+    else { (SPLIT3[split] >> (texel * 2).to_u32() & 3).to_u64() }
+}
+
+/// Whether a texel's index is stored with one bit less, because its highest bit is always 0.
+@inline
+priv fn is_anchor(parts: u32, split: u64, texel: u64) -> bool {
+    texel == 0 || (parts == 2 && ANCHOR2[split].to_u64() == texel)
+        || (parts == 3 && (ANCHOR3_1[split].to_u64() == texel || ANCHOR3_2[split].to_u64() == texel))
+}
+
+/// The 16 texels of the block at `at`. A block of no known mode is black and clear, as on the card.
+pub fn decode_bc7_block(d: [u8], at: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let b = Bits { low: std.bytes.load_u64_le(d, at), high: std.bytes.load_u64_le(d, at + 8), at: 0 }
+    let which: u32 = 0
+    while which < 8 && take_bits(mut b, 1) == 0 { which += 1 }
+    if which == 8 { return out }
+    let m = MODES7[which.to_u64()]
+    let split = take_bits(mut b, m.split_bits).to_u64()
+    let turn = if which == 4 || which == 5 { take_bits(mut b, 2) } else { 0 }
+    let swap = which == 4 && take_bits(mut b, 1) == 1
+    let ends = (m.parts * 2).to_u64()
+    let e: [[u32; 4]; 6] = [[0; 4]; 6]
+    for c in 0..3 { for k in 0..ends { e[k][c] = take_bits(mut b, m.color_bits) } }
+    for k in 0..ends { e[k][3] = take_bits(mut b, m.alpha_bits) }
+    let extra: u32 = if m.own_p || m.shared_p { 1 } else { 0 }
+    if m.own_p {
+        for k in 0..ends {
+            let p = take_bits(mut b, 1)
+            for c in 0..4 { e[k][c] = e[k][c] << 1 | p }
+        }
+    } else if m.shared_p {
+        for part in 0..2 {
+            let p = take_bits(mut b, 1)
+            for k in (part * 2)..(part * 2 + 2) { for c in 0..4 { e[k][c] = e[k][c] << 1 | p } }
+        }
+    }
+    for k in 0..ends {
+        for c in 0..3 { e[k][c] = widen(e[k][c], m.color_bits + extra) }
+        e[k][3] = if m.alpha_bits == 0 { 255 } else { widen(e[k][3], m.alpha_bits + extra) }
+    }
+    let first: [u32; 16] = [0; 16]
+    for t in 0..16 { first[t] = take_bits(mut b, if is_anchor(m.parts, split, t) { m.index_bits - 1 } else { m.index_bits }) }
+    for t in 0..16 {
+        let k = part_of(m.parts, split, t) * 2
+        let color = step_of(first[t], m.index_bits)
+        let alpha = color
+        if m.second_bits > 0 {
+            let second = step_of(take_bits(mut b, if t == 0 { m.second_bits - 1 } else { m.second_bits }), m.second_bits)
+            if swap { color = second } else { alpha = second }
+        }
+        let v: [u32; 4] = [0; 4]
+        for c in 0..3 { v[c] = between(e[k][c], e[k + 1][c], color) }
+        v[3] = between(e[k][3], e[k + 1][3], alpha)
+        if turn > 0 {
+            let c = (turn - 1).to_u64()
+            let x = v[c]
+            v[c] = v[3]
+            v[3] = x
+        }
+        for c in 0..4 { out[t * 4 + c] = v[c].to_u8() }
+    }
+    out
+}
+
+/// Unpacks a BC7 picture to four channels of eight bits.
+pub fn decode_bc7(blocks: [u8], w: u32, h: u32) -> Vec<u8> fails { Error } {
+    let out = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    decode_rows(.Bc7, blocks, w, h, 0, (h + 3) / 4, mut out)?
+    out
+}
+
+/// The packed formats that hold eight bits per channel.
+@derive(Copy, Eq, Show)
+pub enum Kind { Bc7, Bc5, Bc4 }
+
+/// Unpacks the rows of blocks from `from` to `to` into `out`, a picture of four channels of eight bits that has
+/// those rows already. So the work can be spread.
+pub fn decode_rows(kind: Kind, blocks: [u8], w: u32, h: u32, from: u32, to: u32, mut out: Vec<u8>) fails { Error } {
+    let size: u64 = if kind == .Bc4 { 8 } else { 16 }
+    check_size(blocks, w, h, size)?
+    let need = std.num.min(to * 4, h).to_u64() * w.to_u64() * 4
+    if out.len() < need { fail Error { why: "${std.num.min(to * 4, h)} rows of $w pixels take $need bytes, and there is room for ${out.len()}" } }
+    let across = (w.to_u64() + 3) / 4
+    for by in from.to_u64()..std.num.min(to, (h + 3) / 4).to_u64() {
+        for bx in 0..across {
+            let at = (by * across + bx) * size
+            let texels = match kind { .Bc7 => decode_bc7_block(blocks, at), .Bc5 => normals_of(blocks, at), .Bc4 => greys_of(blocks, at) }
+            write_block(mut out, w.to_u64(), h.to_u64(), bx, by, texels)
+        }
+    }
+}

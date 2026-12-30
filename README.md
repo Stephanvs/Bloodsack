@@ -20,6 +20,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `engine/anim/` | Animation for 2D and 3D: clips, skeletons, blending, state machines, inverse kinematics, sprites. A module in the namespace `anim` |
 | `engine/sound/` | Sound mixed in Blood: voices, buses, effects, sound in space, music. A module in the namespace `sound` |
 | `engine/assets/` | Loads glTF models, images, sounds and sprite sheets over many frames, and bakes them. Namespace `assets` |
+| `engine/bc/`, `engine/png/`, `engine/jpeg/` | What `assets` stands on: pictures packed for the graphics card, and two readers that stop between rows, so that a large picture does not hold up a frame |
 | `engine/clusters/` | Virtual geometry on the CPU: cuts a mesh into a hierarchy of clusters and picks the ones a view needs. Namespace `clusters` |
 | `engine/fx/` | Particle effects described as data, with a simulator and a library of 15 effects. A module in the namespace `fx` |
 | `engine/phys2/` | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
@@ -48,7 +49,7 @@ This repository is one Blood workspace that also holds the documentation and, la
 | `examples/rounds/` | The same modules in a game with a menu, rounds and a result. It shows game states and events |
 | `examples/anim_check/` | A headless character and a sprite that exercise `engine/anim`. Its `main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
-| `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check |
+| `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check. The comment in [`engine/assets/package.blood`](engine/assets/package.blood) shows how a game loads and ships its files |
 | `examples/clusters_check/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |

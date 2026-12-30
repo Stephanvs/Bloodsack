@@ -1,0 +1,430 @@
+/// Vertices in less than half the memory, for baked files and for the graphics card.
+///
+/// | Array | Full | Small | What a shader does with the small form |
+/// |---|---|---|---|
+/// | Positions | 12 bytes | 8: `u16` times 4 | `from + step * xyz` with the `Grid` of the array |
+/// | Normals | 12 | 4: `i16` times 2 | `unfold(x / 32767, y / 32767)` |
+/// | Tangents | 16 | 4: `i16` times 2 | `unfold(x / 32767, (y >> 1) / 16383)`, and `w` is `1 - 2 * (y & 1)` |
+/// | Texture coordinates | 8 | 4: `u16` times 2 | `from.xy + step * xy` with the `Grid` of the array |
+/// | Colours | 16 | 8: `u16` times 4 | divide by 65,535 |
+/// | Joints | 8 | 4: `u8` times 4 | nothing |
+/// | Weights | 16 | 8: `u16` times 4 | divide by 65,535 |
+/// | Indices | 4 | 2: `u16` | nothing |
+///
+/// `unfold(x, y)` starts with `z = 1 - |x| - |y|`. When `z` is below 0 it moves `x` and `y` towards 0 by `-z`
+/// each, but keeps which side they are on. Then it makes the length 1. That is the octahedral map of Meyer and
+/// others, "On floating-point normal vectors" (2010).
+///
+/// An array stays in its full form when the small one would lose too much: texture coordinates that span more
+/// than 4 repeats, colours above 1, joints above 255, and indices in a surface of 65,535 vertices or more.
+/// Morphs stay full. The stride of a blob or of an upload says which form it has.
+namespace assets
+
+/// Whole numbers from 0 to 65,535 stand for `from + step * n`.
+///
+/// `step` is a power of two and `from` is a multiple of it. All surfaces of a mesh have the same step, so two of
+/// them that touch agree on the border to the last bit, and no crack opens.
+@derive(Copy, Eq)
+pub struct Grid {
+    pub from: math.Vec3 = math.Vec3.ZERO
+    /// 0 when the array is in its full form.
+    pub step: f32 = 0.0
+}
+
+impl std.Show for Grid { fn show(g: Grid, mut out: str) { out.push("Grid from (${g.from.x}, ${g.from.y}, ${g.from.z}) by ${g.step}") } }
+
+/// How each array of a surface is stored.
+@derive(Copy, Eq)
+priv struct Form {
+    small: bool = false
+    positions: Grid = Grid {}
+    uv0: Grid = Grid {}
+    uv1: Grid = Grid {}
+    colors: bool = false
+    joints: bool = false
+    indices: bool = false
+}
+
+priv const TOP: f32 = 65535.0
+/// Texture coordinates get a step of at most this, a sixteenth of a texel in a picture of 2,048.
+priv const UV_STEP: f32 = 0.000_061_035_156_25
+
+/// The smallest power of two that spans `width` in 65,534 steps, which leaves one for rounding `from` down.
+priv fn step_for(width: f32) -> f32 {
+    let step: f32 = 1.0
+    while step * 65534.0 < width { step *= 2.0 }
+    while step > 1.0e-30 && step * 0.5 * 65534.0 >= width { step *= 0.5 }
+    step
+}
+
+priv fn grid_over(box: math.Aabb, step: f32) -> Grid {
+    Grid { from: math.Vec3.new(round_down(box.min.x, step), round_down(box.min.y, step), round_down(box.min.z, step)), step }
+}
+
+priv fn round_down(x: f32, step: f32) -> f32 { (std.f64.floor(x.to_f64() / step.to_f64()) * step.to_f64()).to_f32() }
+
+/// The step that all surfaces of a mesh share.
+priv fn mesh_step(m: Mesh) -> f32 {
+    let widest: f32 = 0.0
+    for s in m.surfaces {
+        let box = box_around(s.positions)
+        let size = box.max.sub(box.min)
+        for x in [size.x, size.y, size.z] { widest = std.f32.max(widest, x) }
+    }
+    step_for(widest)
+}
+
+priv fn box_around(xs: Vec<math.Vec3>) -> math.Aabb {
+    let out = math.Aabb.EMPTY
+    for p in xs { out = out.expand(p) }
+    out
+}
+
+priv fn uv_grid(xs: Vec<math.Vec2>) -> Grid {
+    if xs.is_empty() { return Grid {} }
+    let box = math.Aabb.EMPTY
+    for t in xs { box = box.expand(math.Vec3.new(t.x, t.y, 0.0)) }
+    let step = step_for(std.f32.max(box.max.x - box.min.x, box.max.y - box.min.y))
+    if step > UV_STEP { return Grid {} }
+    grid_over(box, step)
+}
+
+/// The small form of a surface whose mesh has this step.
+priv fn small_form(s: Surface, step: f32) -> Form {
+    let narrow = true
+    for c in s.colors { for x in [c.x, c.y, c.z, c.w] { if !(x >= 0.0 && x <= 1.0) { narrow = false } } }
+    let few = true
+    for j in s.joints { for x in j { if x > 255 { few = false } } }
+    Form { small: true, positions: grid_over(box_around(s.positions), step), uv0: uv_grid(s.uv0), uv1: uv_grid(s.uv1), colors: narrow, joints: few, indices: s.positions.len() < 65535 }
+}
+
+/// Bytes per element of an array in this form.
+priv fn stride_of(f: Form, r: Role) -> u64 {
+    match r {
+        .Positions => if f.small { 8 } else { 12 }
+        .Normals => if f.small { 4 } else { 12 }
+        .Tangents => if f.small { 4 } else { 16 }
+        .Uv0 => if f.uv0.step > 0.0 { 4 } else { 8 }
+        .Uv1 => if f.uv1.step > 0.0 { 4 } else { 8 }
+        .Colors => if f.colors { 8 } else { 16 }
+        .Joints => if f.joints { 4 } else { 8 }
+        .Weights => if f.small { 8 } else { 16 }
+        .Indices | .LevelIndices => if f.indices { 2 } else { 4 }
+        _ => 12
+    }
+}
+
+priv fn grid_of(f: Form, r: Role) -> Grid { match r { .Positions => f.positions, .Uv0 => f.uv0, .Uv1 => f.uv1, _ => Grid {} } }
+
+priv const SURFACE_ROLES: [Role; 9] = [.Positions, .Normals, .Tangents, .Uv0, .Uv1, .Colors, .Joints, .Weights, .Indices]
+
+/// How many elements the array has. The indices of all levels count as one array, one level after another.
+priv fn count_of(s: Surface, r: Role) -> u64 {
+    match r {
+        .Positions => s.positions.len()
+        .Normals => s.normals.len()
+        .Tangents => s.tangents.len()
+        .Uv0 => s.uv0.len()
+        .Uv1 => s.uv1.len()
+        .Colors => s.colors.len()
+        .Joints => s.joints.len()
+        .Weights => s.weights.len()
+        .Indices => s.indices.len()
+        .LevelIndices => {
+            let n: u64 = 0
+            for l in s.levels { n += l.indices.len() }
+            n
+        }
+        _ => 0
+    }
+}
+
+/// Writes a part of one array as a blob, in the form `f`. Nothing when the array is shorter.
+priv fn put_array(mut p: Packer, s: Surface, f: Form, r: Role, from: u64, to: u64) {
+    if to > count_of(s, r) { return }
+    let small = stride_of(f, r) < stride_of(Form {}, r)
+    match r {
+        .Positions => if small { blob_points(mut p, s.positions[from..to], f.positions) } else { blob_vec3(mut p, r, s.positions[from..to]) }
+        .Normals => if small { blob_normals(mut p, s.normals[from..to]) } else { blob_vec3(mut p, r, s.normals[from..to]) }
+        .Tangents => if small { blob_tangents(mut p, s.tangents[from..to]) } else { blob_vec4(mut p, r, s.tangents[from..to]) }
+        .Uv0 => if small { blob_uvs(mut p, r, s.uv0[from..to], f.uv0) } else { blob_vec2(mut p, r, s.uv0[from..to]) }
+        .Uv1 => if small { blob_uvs(mut p, r, s.uv1[from..to], f.uv1) } else { blob_vec2(mut p, r, s.uv1[from..to]) }
+        .Colors => if small { blob_shares(mut p, r, s.colors[from..to], false) } else { blob_vec4(mut p, r, s.colors[from..to]) }
+        .Joints => if small { blob_few_joints(mut p, s.joints[from..to]) } else { blob_joints(mut p, s.joints[from..to]) }
+        .Weights => if small { blob_shares(mut p, r, s.weights[from..to], true) } else { blob_vec4(mut p, r, s.weights[from..to]) }
+        .Indices => blob_indices(mut p, r, s.indices[from..to], small)
+        .LevelIndices => {
+            let part: Vec<u32> = Vec.with_capacity(to - from)
+            let start: u64 = 0
+            for l in s.levels {
+                let a = std.num.max(from, start)
+                let b = std.num.min(to, start + l.indices.len())
+                if a < b { for i in l.indices[(a - start)..(b - start)] { part.push(i) } }
+                start += l.indices.len()
+            }
+            blob_indices(mut p, r, part, small)
+        }
+        _ => {}
+    }
+}
+
+priv fn blob_indices(mut p: Packer, r: Role, xs: [u32], small: bool) {
+    if !small {
+        blob_u32(mut p, r, xs)
+        return
+    }
+    start_blob(mut p, r, 2, xs.len())
+    for x in xs { p.data.push_u16_le(x.to_u16()) }
+}
+
+/// The nearest whole number from 0 to 65,535.
+@inline
+priv fn on_grid(x: f32, from: f32, step: f32) -> u16 {
+    std.f64.clamp(std.f64.round((x.to_f64() - from.to_f64()) / step.to_f64()), 0.0, 65535.0).to_u16()
+}
+
+priv fn blob_points(mut p: Packer, xs: [math.Vec3], g: Grid) {
+    start_blob(mut p, .Positions, 8, xs.len())
+    for v in xs {
+        p.data.push_u16_le(on_grid(v.x, g.from.x, g.step))
+        p.data.push_u16_le(on_grid(v.y, g.from.y, g.step))
+        p.data.push_u16_le(on_grid(v.z, g.from.z, g.step))
+        p.data.push_u16_le(0)
+    }
+}
+
+priv fn blob_uvs(mut p: Packer, r: Role, xs: [math.Vec2], g: Grid) {
+    start_blob(mut p, r, 4, xs.len())
+    for v in xs {
+        p.data.push_u16_le(on_grid(v.x, g.from.x, g.step))
+        p.data.push_u16_le(on_grid(v.y, g.from.y, g.step))
+    }
+}
+
+/// A direction as a point in a square: the octahedral map.
+priv fn fold(v: math.Vec3) -> (f32, f32) {
+    let sum = std.f32.abs(v.x) + std.f32.abs(v.y) + std.f32.abs(v.z)
+    if !(sum > 0.0) { return (0.0, 0.0) }
+    let x = v.x / sum
+    let y = v.y / sum
+    if v.z >= 0.0 { return (x, y) }
+    ((1.0 - std.f32.abs(y)) * (if x >= 0.0 { 1.0 } else { -1.0 }), (1.0 - std.f32.abs(x)) * (if y >= 0.0 { 1.0 } else { -1.0 }))
+}
+
+@inline
+priv fn unfold(x: f32, y: f32) -> math.Vec3 {
+    let z = 1.0 - std.f32.abs(x) - std.f32.abs(y)
+    let back = std.f32.max(0.0 - z, 0.0)
+    let a = if x >= 0.0 { x - back } else { x + back }
+    let b = if y >= 0.0 { y - back } else { y + back }
+    let k = 1.0 / std.f32.sqrt(a * a + b * b + z * z)
+    math.Vec3 { x: a * k, y: b * k, z: z * k }
+}
+
+/// Of the four whole numbers around a folded direction, the pair that unfolds nearest to it.
+priv fn nearest_pair(v: math.Vec3, down: f32) -> (i32, i32) {
+    let (x, y) = fold(v)
+    let left = std.f32.floor(x * TOP_I16)
+    let low = std.f32.floor(y * down)
+    let best = (0i32, 0i32)
+    let least: f32 = 100.0
+    for i in 0..4 {
+        let a = std.f32.clamp(left + (i & 1).to_f32(), 0.0 - TOP_I16, TOP_I16)
+        let b = std.f32.clamp(low + (i >> 1).to_f32(), 0.0 - down, down)
+        let off = unfold(a / TOP_I16, b / down).sub(v).length_sq()
+        if off < least {
+            least = off
+            best = (a.to_i32(), b.to_i32())
+        }
+    }
+    best
+}
+
+priv const TOP_I16: f32 = 32767.0
+priv const TOP_I15: f32 = 16383.0
+
+@inline
+priv fn low_half(x: i32) -> u16 { (x & 0xFFFF).to_u16() }
+@inline
+priv fn signed(x: u16) -> i32 { if x >= 32768 { x.to_i32() - 65536 } else { x.to_i32() } }
+
+priv fn blob_normals(mut p: Packer, xs: [math.Vec3]) {
+    start_blob(mut p, .Normals, 4, xs.len())
+    for v in xs {
+        let (a, b) = nearest_pair(v, TOP_I16)
+        p.data.push_u16_le(low_half(a))
+        p.data.push_u16_le(low_half(b))
+    }
+}
+
+priv fn blob_tangents(mut p: Packer, xs: [math.Vec4]) {
+    start_blob(mut p, .Tangents, 4, xs.len())
+    for v in xs {
+        let (a, b) = nearest_pair(v.truncate(), TOP_I15)
+        p.data.push_u16_le(low_half(a))
+        p.data.push_u16_le(low_half(b * 2 + (if v.w < 0.0 { 1 } else { 0 })))
+    }
+}
+
+/// Four numbers from 0 to 1. With `whole`, they still add up to 1 after rounding.
+priv fn blob_shares(mut p: Packer, r: Role, xs: [math.Vec4], whole: bool) {
+    start_blob(mut p, r, 8, xs.len())
+    for v in xs {
+        let q = [share(v.x), share(v.y), share(v.z), share(v.w)]
+        if whole {
+            let most: u64 = 0
+            for k in 1..4 { if q[k] > q[most] { most = k } }
+            q[most] = std.num.max(q[most] + 65535 - (q[0] + q[1] + q[2] + q[3]), 0)
+        }
+        for x in q { p.data.push_u16_le(low_half(x)) }
+    }
+}
+
+@inline
+priv fn share(x: f32) -> i32 { std.f32.round(std.f32.clamp(x, 0.0, 1.0) * TOP).to_i32() }
+
+priv fn blob_few_joints(mut p: Packer, xs: [[u16; 4]]) {
+    start_blob(mut p, .Joints, 4, xs.len())
+    for v in xs { for x in v { p.data.push_byte(x.to_u8()) } }
+}
+
+// Reading. An array is read a slice at a time, and what is there already says how far it is.
+
+/// The most elements of an array that are read in one step.
+priv const ARRAY_SLICE: u64 = 65536
+
+priv fn put_grid(mut p: Packer, g: Grid) {
+    put_vec3(mut p, g.from)
+    put_f32(mut p, g.step)
+}
+
+priv fn get_grid(d: [u8], mut u: Unpacker) -> Grid fails { Error } {
+    let g = Grid { from: unpack_vec3(d, mut u)?, step: get_f32(d, mut u)? }
+    let far = std.f32.max(std.f32.max(std.f32.abs(g.from.x), std.f32.abs(g.from.y)), std.f32.abs(g.from.z)).to_f64() + g.step.to_f64() * 65536.0
+    if g.step < 0.0 || far > 3.0e38 { fail bad("record", "holds a grid that no number fits. Bake the file again") }
+    g
+}
+
+/// The stride of the array that is next: `full` or `small`.
+priv fn next_stride(d: [u8], u: Unpacker, full: u64, small: u64) -> u64 fails { Error } {
+    if u.at + 4 > d.len() { fail short() }
+    if std.bytes.load_u32_le(d, u.at) == 0 { return full }
+    if u.blob >= u.blobs { fail short() }
+    let stride = read_row(d, u.blob)?.stride.to_u64()
+    if stride != full && stride != small { fail bad("blob ${u.blob}", "has elements of $stride bytes, and they need $full or $small. Bake the file again") }
+    stride
+}
+
+/// The elements that follow the first `done`. With the last of them, `u` moves on to the next array.
+priv fn next_slice(d: [u8], mut u: Unpacker, role: Role, stride: u64, done: u64) -> [u8] from { d } fails { Error } {
+    let v = u
+    let all = next_blob(d, mut v, role, stride)?
+    let to = std.num.min((done + ARRAY_SLICE) * stride, all.len())
+    if to == all.len() { u = v }
+    all[std.num.min(done * stride, to)..to]
+}
+
+/// Room for the whole array, before its first slice goes in.
+priv fn room<T>(mut out: Vec<T>, d: [u8], at: u64) { if out.is_empty() { out.reserve(std.bytes.load_u32_le(d, at).to_u64()) } }
+
+priv fn next_points(d: [u8], mut u: Unpacker, mut out: Vec<math.Vec3>) fails { Error } {
+    let start = u.at
+    let stride = next_stride(d, u, 12, 8)?
+    if stride == 12 { return next_vec3s(d, mut u, .Positions, mut out)? }
+    let b = next_slice(d, mut u, .Positions, 8, out.len())?
+    room(mut out, d, start)
+    let g = u.positions
+    let step = g.step.to_f64()
+    let from = [g.from.x.to_f64(), g.from.y.to_f64(), g.from.z.to_f64()]
+    for i in 0..(b.len() / 8) {
+        let at = i * 8
+        out.push(math.Vec3 {
+            x: (from[0] + std.bytes.load_u16_le(b, at).to_f64() * step).to_f32()
+            y: (from[1] + std.bytes.load_u16_le(b, at + 2).to_f64() * step).to_f32()
+            z: (from[2] + std.bytes.load_u16_le(b, at + 4).to_f64() * step).to_f32()
+        })
+    }
+}
+
+priv fn next_vec3s(d: [u8], mut u: Unpacker, role: Role, mut out: Vec<math.Vec3>) fails { Error } {
+    let start = u.at
+    let b = next_slice(d, mut u, role, 12, out.len())?
+    room(mut out, d, start)
+    for i in 0..(b.len() / 12) {
+        let at = i * 12
+        out.push(math.Vec3 { x: blob_float(b, at), y: blob_float(b, at + 4), z: blob_float(b, at + 8) })
+    }
+}
+
+priv fn next_normals(d: [u8], mut u: Unpacker, mut out: Vec<math.Vec3>) fails { Error } {
+    let start = u.at
+    if next_stride(d, u, 12, 4)? == 12 { return next_vec3s(d, mut u, .Normals, mut out)? }
+    let b = next_slice(d, mut u, .Normals, 4, out.len())?
+    room(mut out, d, start)
+    for i in 0..(b.len() / 4) {
+        let x = signed(std.bytes.load_u16_le(b, i * 4)).to_f32() / TOP_I16
+        out.push(unfold(x, signed(std.bytes.load_u16_le(b, i * 4 + 2)).to_f32() / TOP_I16))
+    }
+}
+
+priv fn next_tangents(d: [u8], mut u: Unpacker, mut out: Vec<math.Vec4>) fails { Error } {
+    let start = u.at
+    if next_stride(d, u, 16, 4)? == 16 { return next_vec4s(d, mut u, .Tangents, 16, mut out)? }
+    let b = next_slice(d, mut u, .Tangents, 4, out.len())?
+    room(mut out, d, start)
+    for i in 0..(b.len() / 4) {
+        let y = signed(std.bytes.load_u16_le(b, i * 4 + 2))
+        let v = unfold(signed(std.bytes.load_u16_le(b, i * 4)).to_f32() / TOP_I16, (y >> 1).to_f32() / TOP_I15)
+        out.push(v.extend(if y & 1 == 1 { -1.0 } else { 1.0 }))
+    }
+}
+
+/// Four numbers of 4 bytes, or of 2 bytes that count from 0 to 1.
+priv fn next_vec4s(d: [u8], mut u: Unpacker, role: Role, small: u64, mut out: Vec<math.Vec4>) fails { Error } {
+    let start = u.at
+    let stride = next_stride(d, u, 16, small)?
+    let b = next_slice(d, mut u, role, stride, out.len())?
+    room(mut out, d, start)
+    for i in 0..(b.len() / stride) {
+        let at = i * stride
+        out.push(if stride == 16 { math.Vec4 { x: blob_float(b, at), y: blob_float(b, at + 4), z: blob_float(b, at + 8), w: blob_float(b, at + 12) } }
+            else { math.Vec4 { x: blob_share(b, at), y: blob_share(b, at + 2), z: blob_share(b, at + 4), w: blob_share(b, at + 6) } })
+    }
+}
+
+@inline
+priv fn blob_share(b: [u8], at: u64) -> f32 { std.bytes.load_u16_le(b, at).to_f32() / TOP }
+
+priv fn next_uvs(d: [u8], mut u: Unpacker, role: Role, mut out: Vec<math.Vec2>) fails { Error } {
+    let start = u.at
+    let g = if role == .Uv0 { u.uv0 } else { u.uv1 }
+    let stride = next_stride(d, u, 8, 4)?
+    let b = next_slice(d, mut u, role, stride, out.len())?
+    room(mut out, d, start)
+    for i in 0..(b.len() / stride) {
+        let at = i * stride
+        out.push(if stride == 8 { math.Vec2 { x: blob_float(b, at), y: blob_float(b, at + 4) } }
+            else { math.Vec2 { x: g.from.x + std.bytes.load_u16_le(b, at).to_f32() * g.step, y: g.from.y + std.bytes.load_u16_le(b, at + 2).to_f32() * g.step } })
+    }
+}
+
+priv fn next_joints(d: [u8], mut u: Unpacker, mut out: Vec<[u16; 4]>) fails { Error } {
+    let start = u.at
+    let stride = next_stride(d, u, 8, 4)?
+    let b = next_slice(d, mut u, .Joints, stride, out.len())?
+    room(mut out, d, start)
+    for i in 0..(b.len() / stride) {
+        let at = i * stride
+        out.push(if stride == 8 { [std.bytes.load_u16_le(b, at), std.bytes.load_u16_le(b, at + 2), std.bytes.load_u16_le(b, at + 4), std.bytes.load_u16_le(b, at + 6)] }
+            else { [b[at].to_u16(), b[at + 1].to_u16(), b[at + 2].to_u16(), b[at + 3].to_u16()] })
+    }
+}
+
+priv fn next_indices(d: [u8], mut u: Unpacker, role: Role, mut out: Vec<u32>) fails { Error } {
+    let start = u.at
+    let stride = next_stride(d, u, 4, 2)?
+    let b = next_slice(d, mut u, role, stride, out.len())?
+    room(mut out, d, start)
+    if stride == 4 { for i in 0..(b.len() / 4) { out.push(std.bytes.load_u32_le(b, i * 4)) } }
+    else { for i in 0..(b.len() / 2) { out.push(std.bytes.load_u16_le(b, i * 2).to_u32()) } }
+}

@@ -1,0 +1,139 @@
+/// BC6H: light, which may be far brighter than 1. The encoder uses one line per block with ends of ten bits.
+namespace bc
+
+priv const GRID_LIGHT: Grid = Grid { channels: 3, bits: 8, alpha_bits: 0, extra: 0, index_bits: 4 }
+
+/// The bits of a number as a 16-bit float without a sign. Below 0 and what is no number become 0, and what is
+/// too bright becomes 65504.
+@inline
+priv fn half_bits(x: f32) -> u32 {
+    if !(x > 0.0) { return 0 }
+    std.f16.to_bits(std.f32.to_f16(std.num.min(x, 65504.0))).to_u32()
+}
+
+@inline
+priv fn from_half(bits: u32) -> f32 { std.f16.from_bits(bits.to_u16()).to_f32() }
+
+/// Packs a picture of light: three numbers per texel, red, green and blue, the top row first.
+pub fn encode_bc6h(rgb: [f32], w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(packed_size(w, h, 16))
+    encode_bc6h_rows(rgb, w, h, 0, (h + 3) / 4, mut out)
+    out
+}
+
+/// Packs the rows of blocks from `from` to `to` and adds them to `out`, so the work can be spread.
+pub fn encode_bc6h_rows(rgb: [f32], w: u32, h: u32, from: u32, to: u32, mut out: Vec<u8>) {
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    for by in from.to_u64()..to.to_u64() {
+        for bx in 0..((wide + 3) / 4) {
+            let v: [[f32; 16]; 3] = [[0.0; 16]; 3]
+            for y in 0..4 {
+                for x in 0..4 {
+                    let at = (std.num.min(by * 4 + y, high - 1) * wide + std.num.min(bx * 4 + x, wide - 1)) * 3
+                    // The card mixes the bits of the floats, so the line is fitted to those. 64/31 undoes the last
+                    // step of its decoder, and 1/257 brings the numbers to the range of a colour.
+                    for c in 0..3 { v[c][y * 4 + x] = half_bits(rgb[at + c]).to_f32() * 64.0 / 31.0 / 257.0 }
+                }
+            }
+            let b = pack_light(v)
+            out.push_u64_le(b.low)
+            out.push_u64_le(b.high)
+        }
+    }
+}
+
+/// An end in ten bits, and what the card makes of it, in the same range as the texels.
+@inline
+priv fn light_code(x: f32) -> (u32, f32) {
+    let code = std.num.clamp((x * 257.0 - 32.0) / 64.0 + 0.5, 0.0, 1023.0).to_u32()
+    (code, wide_code(code).to_f32() / 257.0)
+}
+
+@inline
+priv fn wide_code(code: u32) -> u32 { if code == 0 { 0 } else if code == 1023 { 65535 } else { code * 64 + 32 } }
+
+priv fn pack_light(v: [[f32; 16]; 3]) -> Bits {
+    let zero = Lanes { a: all8(0.0), b: all8(0.0) }
+    let t = Texels { v: [zero; 4] }
+    let s = Sums { a: all8(0.0), b: all8(0.0) }
+    for c in 0..3 { t.v[c] = Lanes { a: std.simd.f32x8.load_slice(v[c], 0), b: std.simd.f32x8.load_slice(v[c], 8) } }
+    for i in 0..16 {
+        let (x, y, z) = (v[0][i], v[1][i], v[2][i])
+        s.a = s.a + std.simd.f32x8.from_array([x, y, z, 0.0, x * x, x * y, x * z, 0.0])
+        s.b = s.b + std.simd.f32x8.from_array([y * y, y * z, 0.0, z * z, 0.0, 0.0, 1.0, 0.0])
+    }
+    let every = lanes_of(ALL)
+    let ends = ends_of(t, every, line_of(s), 3)
+    let (codes, index, error): ([[u32; 3]; 2], Lanes, f32) = ([[0; 3]; 2], zero, 1.0e30)
+    for _ in 0..4 {
+        let (next, made): ([[u32; 3]; 2], [[f32; 4]; 2]) = ([[0; 3]; 2], [[0.0; 4]; 2])
+        for e in 0..2 {
+            for c in 0..3 {
+                let got = light_code(ends[e][c])
+                next[e][c] = got.0
+                made[e][c] = got.1
+            }
+        }
+        let picked = zero
+        let off = pick_light(t, made, mut picked)
+        if off >= error { break }
+        codes = next
+        index = picked
+        error = off
+        ends = best_ends(t, every, GRID_LIGHT, index, ends)
+    }
+    let f = Fit { codes: [[0; 4]; 2], p: [0; 2], index, error }
+    for e in 0..2 { for c in 0..3 { f.codes[e][c] = codes[e][c] } }
+    let order = settle(mut f, 0, 4)
+    let b = Bits { low: 0, high: 0, at: 0 }
+    put_bits(mut b, 3, 5)
+    for e in 0..2 { for c in 0..3 { put_bits(mut b, f.codes[e][c], 10) } }
+    for i in 0..16 { put_bits(mut b, order[i], if i == 0 { 3 } else { 4 }) }
+    b
+}
+
+/// The best index of each texel between two ends, and the squared error.
+priv fn pick_light(t: Texels, ends: [[f32; 4]; 2], mut index: Lanes) -> f32 {
+    let length: f32 = 0.0
+    for c in 0..3 { length += (ends[1][c] - ends[0][c]) * (ends[1][c] - ends[0][c]) }
+    let scale = if length > 0.0 { 15.0 / length } else { 0.0 }
+    let (xa, xb) = (all8(0.0), all8(0.0))
+    for c in 0..3 {
+        let (from, by) = (all8(ends[0][c]), all8((ends[1][c] - ends[0][c]) * scale))
+        xa = xa + (t.v[c].a - from) * by
+        xb = xb + (t.v[c].b - from) * by
+    }
+    index = Lanes { a: nearest(std.simd.f32x8.clamp(xa, 0.0, 15.0)), b: nearest(std.simd.f32x8.clamp(xb, 0.0, 15.0)) }
+    let part = all8(64.0 / 15.0)
+    let (sa, sb) = (nearest(index.a * part), nearest(index.b * part))
+    let off: f32 = 0.0
+    for c in 0..3 {
+        let (from, by) = (all8(ends[0][c]), all8((ends[1][c] - ends[0][c]) / 64.0))
+        let da = t.v[c].a - (from + sa * by)
+        let db = t.v[c].b - (from + sb * by)
+        off += sum(Lanes { a: da * da, b: db * db })
+    }
+    off
+}
+
+/// Unpacks a BC6H picture that this package packed: three numbers per texel. Blocks of the other thirteen
+/// modes are refused.
+pub fn decode_bc6h(blocks: [u8], w: u32, h: u32) -> Vec<f32> fails { Error } {
+    check_size(blocks, w, h, 16)?
+    let (wide, high) = (w.to_u64(), h.to_u64())
+    let out: Vec<f32> = Vec.filled(wide * high * 3, 0.0)
+    let across = (wide + 3) / 4
+    for i in 0..block_count(w, h) {
+        let b = Bits { low: std.bytes.load_u64_le(blocks, i * 16), high: std.bytes.load_u64_le(blocks, i * 16 + 8), at: 0 }
+        if take_bits(mut b, 5) != 3 { fail Error { why: "block $i is of a kind of BC6H that only the graphics card reads" } }
+        let e: [[u32; 3]; 2] = [[0; 3]; 2]
+        for k in 0..2 { for c in 0..3 { e[k][c] = wide_code(take_bits(mut b, 10)) } }
+        for t in 0..16 {
+            let s = STEPS4[take_bits(mut b, if t == 0 { 3 } else { 4 }).to_u64()]
+            let (x, y) = (i % across * 4 + t % 4, i / across * 4 + t / 4)
+            if x >= wide || y >= high { continue }
+            for c in 0..3 { out[(y * wide + x) * 3 + c] = from_half(between(e[0][c], e[1][c], s) * 31 >> 6) }
+        }
+    }
+    out
+}
