@@ -142,6 +142,7 @@ pub struct Mixer {
     @sack.Saved(skip: "an asset")
     @sack.Saved(skip: "an asset")
     @sack.Saved(skip: "an asset")
+    @sack.Saved(skip: "working memory of one block")
     /// It has gone back, so a host may still answer for voices that this run does not have.
     @sack.Saved(skip: "about the host, and not about the sound")
     // private state
@@ -560,7 +561,8 @@ pub struct Room {
 /// Repeats the sound after a while, again and again.
 @derive(Copy, Eq, Show, sack.Saved)
 pub struct Echo {
-    /// Seconds between repeats, up to 2.7.
+    /// Seconds between repeats, up to 2.7. A longer time than the one that sounds comes in once the echo has listened
+    /// for that long, and at once when the echo is silent.
     pub time: f32 = 0.375
     /// How much of each repeat comes back, 0 to 0.95.
     pub feedback: f32 = 0.35
@@ -923,7 +925,9 @@ pub struct Moment {
     // private state
 }
 
-/// Remembers this moment. It takes about 1 MB, however many clips there are.
+/// Remembers this moment, however many clips there are. It takes about 40 KB, and 0.2 MB more for a room of the usual
+/// size while it sounds. An echo takes 0.4 MB for each second of the longest time it has had since it was switched on,
+/// and a stream what it has decoded.
 pub fn Mixer.moment(m: Mixer) -> Moment
 
 /// Goes back to a moment of this mixer. The same commands then give the same samples again.

@@ -4,7 +4,7 @@ This file is generated. Do not edit it. Run `sh docs/design/verify.sh --write` t
 `engine/sack`.
 
 It lists every public type and signature of the engine package. Everything is in the
-namespace `sack`. The package has 113 types and 346 functions. `engine/platform` runs a
+namespace `sack`. The package has 113 types and 348 functions. `engine/platform` runs a
 game in a window on Windows.
 
 | Module | What it holds |
@@ -1267,6 +1267,14 @@ pub trait Dump {
     /// every field, so a mixer may be anywhere in a struct that is a resource, but not in a `Vec` or an `Option`.
     fn load_over(mut x: Self, mut from: Loader) -> bool fails { BadSnapshot } { false }
 
+    /// Writes the items of a list. Only a type of which a game may have a hundred thousand in one list does it in
+    /// another way than one by one. The bytes are the same.
+    fn save_all(xs: [Self], mut out: Saver) fails { BadSnapshot } {
+        for i in 0..xs.len() { Dump.save(xs[i], mut out) catch { e => fail e.within("[$i]") } }
+    }
+    /// Reads `n` items as `save_all` wrote them. `None` says to read them one by one.
+    fn load_all(mut from: Loader, n: u64) -> Option<Vec<Self>> fails { BadSnapshot } { .None }
+
     /// Describes the type, so that a snapshot of another build is refused with the name of what changed. The
     /// `?` of an impl that leaves it out makes `sack.snapshot` refuse the world.
     fn shape(probe: Option<Self>, mut out: Shapes) { out.put("?") }
@@ -1345,6 +1353,11 @@ pub trait Saved {
     fn save(x: Self, mut out: Saver) fails { BadSnapshot }
     fn load(mut from: Loader) -> Self fails { BadSnapshot }
     fn shape(probe: Option<Self>, mut out: Shapes)
+    /// See `sack.Dump.save_all`.
+    fn save_all(xs: [Self], mut out: Saver) fails { BadSnapshot } {
+        for i in 0..xs.len() { Saved.save(xs[i], mut out) catch { e => fail e.within("[$i]") } }
+    }
+    fn load_all(mut from: Loader, n: u64) -> Option<Vec<Self>> fails { BadSnapshot } { .None }
 }
 
 /// Called by derived code: `save` for one field that is `sack.Saved`.
@@ -1426,6 +1439,10 @@ pub fn Saver.u64(mut out: Saver, x: u64)
 
 /// The lowest `count` bytes of `x`.
 pub fn Saver.fixed(mut out: Saver, x: u64, count: u64)
+
+/// Many numbers side by side, each in 4 bytes, as `Dump` writes them one by one. A delay line of a room has
+/// a hundred thousand.
+pub fn Saver.f32s(mut out: Saver, xs: [f32])
 pub fn Saver.text(mut out: Saver, x: str)
 
 /// Bytes of a form that somebody else defines, with their number in front.
@@ -1452,6 +1469,9 @@ pub fn Loader.small(mut from: Loader, most: u64) -> u64 fails { BadSnapshot }
 /// `Saver.bytes`, read back.
 pub fn Loader.bytes(mut from: Loader) -> Vec<u8> fails { BadSnapshot }
 pub fn Loader.fixed(mut from: Loader, count: u64) -> u64 fails { BadSnapshot }
+
+/// `Saver.f32s`, read back: `n` numbers.
+pub fn Loader.f32s(mut from: Loader, n: u64) -> Vec<f32> fails { BadSnapshot }
 
 /// How many things follow. Bad bytes cannot ask for all memory: more than 16,777,216 things are refused
 /// when there are fewer bytes than things.

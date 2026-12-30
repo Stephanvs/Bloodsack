@@ -909,6 +909,20 @@ A game calls `save.keep_run("slot 1")` and `save.resume_run("slot 1")`. What out
 
 Option B is built. The shape of a type with arguments names them, because `Bar<u32>` and `Bar<f32>` have different bytes. A type that writes `sack.Dump` by hand still compiles without `save`, `load` and `shape`, and refuses the snapshot with the path of its field. A missing `shape` alone is refused too. The next version of the game could not tell that the type has changed. The two physics packages write the whole memory of their solver, so a stack of crates goes on without a jolt. `engine/soft` writes the cells of a piece and what one step hands to the next, and works out the rest again, so a cape in a storm goes on bit for bit as well. `save.has_run` says no to a run of another version, because the number of its shape stands in front of it. One machine of a match over a network has no snapshot, because the others would not go back with it. `net.Solo` has one.
 
+**What a snapshot costs is what is in it.** `cx.save.keep_run` was the longest frame of Saltglass. Its world has 43 entities, and its snapshot had 799 KB. 676 KB of those were the delay lines of a room in the mixer, and no sound of the game ever went into that room. Each line had 8,192 places and read back at most 3,881 of them. Now each ring is as long as its delay, grows when a game makes the room larger, and is given back when the room has fallen silent. The sound is the same to the last bit while a room keeps its size. An echo has the same rings. A ring that has grown knows from when on it holds every sound, and until that is enough for the new delay, the old one goes on. At first the new part of a ring was silence: an echo that went from 0.1 to 0.5 seconds while it sounded was silent for 0.3 seconds, and came back with a click. An echo or a room that is switched off gives its memory back.
+
+Four smaller things came after that. A type can write a whole list at once with `save_all`, and `f32` does, eight numbers at a time and with the same bytes. The checksum is `xxh64`, because the one before took 0.7 ms for one byte after the other. This changed the format to 4. The bytes are made in one piece, and the text for the save data too. Building the shape takes 0.1 ms and stayed as it was.
+
+| Saltglass, medians | Before | After | After, while a room sounds |
+|---|---|---|---|
+| Size of the snapshot | 799 KB | 89 KB | 292 KB |
+| `sack.snapshot` | 4.0 ms | 0.5 ms | 0.4 ms |
+| A frame with `keep_run` | 5.0 ms | 0.5 ms | 0.6 ms |
+| `sack.restore` | 4.5 ms | 1.1 ms | not measured |
+| A clone of the world | 0.6 ms | 0.3 ms | not measured |
+
+These are the middle ones of three runs of 150 to 200 each, old and new in turn, on a computer that other work kept busy, so a difference of 0.2 ms says nothing. A rollback and a replay make no snapshots. They clone the world, and nine tenths of the time for that go to the samples of the sound clips, which never change. Blood has no shared memory that a value with `Clone` could hold, so a session that goes back would need a copy that leaves such assets where they are.
+
 **Links.** `sack.Links` holds who hangs on whom, with every child after its parent. One pass in that order moves children and their children, and one pass kills them. `attach` refuses a circle and says so. A child or a parent that is dead or of another world is found at the flush, and named. The world has one `sack.Links`, and the derive refuses a second. A component `ChildOf` was the other design. It would need a second store for the children, and nothing would refuse a circle. A level of `engine/worlds` uses the same links: a placement inside another one hangs on it, and dies with it.
 
 **Speed.** The old benchmark lost enemies while it ran. [`examples/steady`](../../examples/steady/) has the same number of entities in every step, replaces 1 in 100, and joins two, three and four stores. `tools/core/cycles.py` counts the processor cycles of the program, which other work on the computer disturbs less than time.
@@ -948,7 +962,7 @@ fn heavy_update(mut w: Town, mut cx: sack.Ctx, heavy: (mut Town) -> ()) {
 
 `heavy_update` runs right after `fixed_update` in every step, and the two are one hook in two parts: the events and states are set out once before both, and what they queued takes effect once after both. At first `heavy_update` stood in the place of `fixed_update`. A game that had one and added the other would have lost the first without a word. When a step runs twice in one hook, in one call or in two halves, or one half runs without the other, `cx.problems` says so. `sack.Crew` does that for every module. It adds up the seconds that a module moved on in one hook, so parts of a step, a step of no time in a pause and a game that runs three times as fast on purpose are no mistakes.
 
-Between the two halves a game may use the space of the physics and nothing else, because `end_step` writes over the transforms and bodies. `cx.problems` names whoever writes there. For a short time such a write counted: `end_step` compared each value with what the first half had read, and left alone what was no longer the same. That cannot work. A system that adds to `velocity.x` leaves the old `y` beside it, so a box that is steered hangs in the air. One that writes the same place in every step writes what was read in every second one, so a pinned body jumps. Nothing in the values says who wrote them. Only an order without a gap would, in which `heavy` itself writes back, and for that the derive of the world would have to hand the transforms to the module.
+Between the two halves a game may use the space of the physics and nothing else, because `end_step` writes over the transforms and bodies. `cx.problems` names whoever writes there. For a short time such a write counted: `end_step` compared each value with what the first half had read, and left alone what was no longer the same. That cannot work. A system that adds to `velocity.x` leaves the old `y` beside it, so a box that is steered hangs in the air. One that writes the same place in every step writes what was read in every second one, so a pinned body jumps. A write to a body that slept went on counting for a while longer, without a line, because `end_step` looked only at bodies that move. A game that sets back a crate in the wrong place then works in a test, where the crate lies still, and fails in play. So `end_step` compares every body before it writes back, which takes 0.04 ms for 5,000 of them. Nothing in the values says who wrote them. Only an order without a gap would, in which `heavy` itself writes back, and for that the derive of the world would have to hand the transforms to the module.
 
 Nothing else changes in a game. Its `main` is the same, because `platform.Native` brings the threads. A test and a network session do the work on one thread. `sack.same_on_threads<Town>()` plays a game both ways and compares the states, and says so when nothing was shared out. At first `heavy` did nothing in a test, and `end_step` did the work. A ray between the two then saw another world in a test than in a window, and a recording ended differently from the run it was made of.
 
@@ -980,7 +994,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 36 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 41 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1334,7 +1348,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,027 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,070 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1359,7 +1373,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Every example game can be started | `python3 tools/core/starts.py` | 40 games in 22 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 11 programs pass with 19 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 36 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 41 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

@@ -39,7 +39,7 @@ priv fn unread() -> BadSnapshot {
 
 const MAGIC: str = "sack"
 /// Changes when the engine writes snapshots in another way.
-const FORMAT: u64 = 3
+const FORMAT: u64 = 4
 
 /// Everything the game goes on from: the world with its queues, events and states, and of the context what
 /// belongs to the game, such as the time and the random numbers. What belongs to the world around the
@@ -58,20 +58,24 @@ const FORMAT: u64 = 3
 /// It fails when a type in the world writes `sack.Dump` by hand without `save`, `load` and `shape`, and
 /// names the field. `sack.try_game` finds that in a test, before a player does.
 pub fn snapshot<G: World>(world: G, cx: Ctx) -> Vec<u8> fails { BadSnapshot } {
-    let body = Saver {}
-    World.save(world, mut body)?
-    Kept.put(cx, mut body)?
-    save_part(mut body, "down", cx.input.down)?
-    save_part(mut body, "bindings", cx.input.bindings)?
     let shape = shape_of_world(world)
-    if shapeless(shape) is .Some(at) { fail unsaved().within(at) }
     let out = Saver {}
     out.bytes.push_bytes(std.bytes.of_str(MAGIC))
     out.u64(FORMAT)
     out.text(shape)
-    out.fixed(checksum(body.bytes), 8)
-    out.u64(body.bytes.len())
-    out.bytes.push_bytes(body.bytes)
+    // The checksum and the length, once they are known.
+    let front = out.bytes.len()
+    out.fixed(0, 8)
+    out.fixed(0, 8)
+    let body = out.bytes.len()
+    // It names the entity whose component cannot be saved, so it comes before the look at the types.
+    World.save(world, mut out)?
+    if shapeless(shape) is .Some(at) { fail unsaved().within(at) }
+    Kept.put(cx, mut out)?
+    save_part(mut out, "down", cx.input.down)?
+    save_part(mut out, "bindings", cx.input.bindings)?
+    out.bytes.put_u64_le(front, checksum(out.bytes.view_of()[body..]))
+    out.bytes.put_u64_le(front + 8, out.bytes.len() - body)
     std.mem.take(mut out.bytes)
 }
 
@@ -100,7 +104,7 @@ priv fn read_back<G: World>(mut world: G, mut cx: Ctx, saved: [u8], same_player:
     let now = shape_of_world(world)
     if was != now { fail shape_change(was, now) }
     let sum = from.fixed(8)?
-    let length = from.u64()?
+    let length = from.fixed(8)?
     if length != from.bytes.len() - from.at {
         fail BadSnapshot { at: "", why: "the snapshot is cut off: ${from.bytes.len() - from.at} bytes of $length are there" }
     }
@@ -129,12 +133,7 @@ priv fn load_rest(mut cx: Ctx, mut from: Loader) fails { BadSnapshot } {
     if from.at != from.bytes.len() { fail BadSnapshot { at: "", why: "the snapshot has ${from.bytes.len() - from.at} bytes too many" } }
 }
 
-@overflow(wrap)
-priv fn checksum(bytes: [u8]) -> u64 {
-    let h: u64 = 0xcbf2_9ce4_8422_2325
-    for b in bytes { h = (h ^ b.to_u64()) * 0x100_0000_01b3 }
-    h
-}
+priv fn checksum(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
 
 /// Names the first line that two shapes differ in.
 priv fn shape_change(was: str, now: str) -> BadSnapshot {
@@ -166,6 +165,10 @@ pub struct Saver { priv bytes: Vec<u8> = [] }
 
 /// A whole number, in as few bytes as it needs.
 pub fn Saver.u64(mut out: Saver, x: u64) {
+    if x < 128 {
+        out.bytes.push(x.to_u8())
+        return
+    }
     let rest = x
     while rest >= 128 {
         out.bytes.push(((rest & 127) | 128).to_u8())
@@ -175,7 +178,29 @@ pub fn Saver.u64(mut out: Saver, x: u64) {
 }
 
 /// The lowest `count` bytes of `x`.
-pub fn Saver.fixed(mut out: Saver, x: u64, count: u64) { for i in 0..count { out.bytes.push(((x >> (8 * i)) & 255).to_u8()) } }
+pub fn Saver.fixed(mut out: Saver, x: u64, count: u64) {
+    if count == 4 { out.bytes.push_u32_le((x & 0xffff_ffff).to_u32()) } else if count == 8 { out.bytes.push_u64_le(x) } else {
+        for i in 0..count { out.bytes.push(((x >> (8 * i)) & 255).to_u8()) }
+    }
+}
+
+/// Many numbers side by side, each in 4 bytes, as `Dump` writes them one by one. A delay line of a room has
+/// a hundred thousand.
+pub fn Saver.f32s(mut out: Saver, xs: [f32]) {
+    let at = out.bytes.len()
+    out.bytes.resize_u8(at + xs.len() * 4, 0)
+    let wide = xs.len() / 8 * 8
+    copy_eights(xs, wide, mut out.bytes.slice_mut(at, at + wide * 4))
+    for k in wide..xs.len() { out.bytes.put_u32_le(at + k * 4, xs[k].to_bits()) }
+}
+
+priv fn copy_eights(xs: [f32], n: u64, mut to: [u8]) {
+    let i: u64 = 0
+    while i < n {
+        std.simd.f32x8.store(std.simd.f32x8.load_slice(xs, i), mut to, i * 4)
+        i += 8
+    }
+}
 
 pub fn Saver.text(mut out: Saver, x: str) {
     out.u64(x.len())
@@ -252,6 +277,21 @@ pub fn Loader.fixed(mut from: Loader, count: u64) -> u64 fails { BadSnapshot } {
     let out: u64 = 0
     for i in 0..count { out = out | (from.bytes[from.at + i].to_u64() << (8 * i)) }
     from.at += count
+    out
+}
+
+/// `Saver.f32s`, read back: `n` numbers.
+pub fn Loader.f32s(mut from: Loader, n: u64) -> Vec<f32> fails { BadSnapshot } {
+    if n > (from.bytes.len() - from.at) / 4 { fail too_short(from) }
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let wide = n / 8 * 8
+    let i: u64 = 0
+    while i < wide {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(from.bytes, from.at + i * 4), mut out, i)
+        i += 8
+    }
+    from.at += wide * 4
+    for k in wide..n { out[k] = std.f32.from_bits(from.fixed(4)?.to_u32()) }
     out
 }
 

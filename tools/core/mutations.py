@@ -49,12 +49,17 @@ BREAKS = [
     ("the trial never comes back to the window", "trial.blood", "[.FocusGained]", "[]", "trial"),
     ("a gate that is asked early hides a system", "design.blood", "FEW_GATES: u64 = 10", "FEW_GATES: u64 = 0", "design"),
     ("a store takes the first id for one of its world", "store.blood", "{ gen >> GEN_BITS == 0 } else", "{ false } else", "ids"),
-    ("nobody hears of a write between the halves", "phys3/part.blood", "    if pushed { note_written(", "    if false { note_written(", "heavy"),
-    ("a write between the halves counts", "phys3/part.blood", "        x.velocity = velocity\n", "        if !pushed { x.velocity = velocity }\n", "heavy"),
+    ("nobody hears of a write between the halves", "phys3/part.blood", "            note_written(mut owners, e, \"phys3.Body\")\n", "", "heavy"),
+    ("a write between the halves counts", "phys3/part.blood", "    undo_writes(mut p.owners, mut transform, mut p.body)\n", "", "heavy"),
     ("what is missing is a mistake at once", "problems.blood", "    m.before.contains(line)\n", "    true\n", "problems"),
     ("a second look in one hook counts", "problems.blood", "        if hook == m.hook { return }\n", "", "problems"),
     ("a step that runs twice is no mistake", "heavy.blood", "if c.whole && c.moved > cx.time.dt * 1.001 {", "if false {", "heavy"),
     ("a restore counts the hooks anew", "snapshot.blood", "    cx.run.hooks = hooks\n", "", "heavy"),
+    ("the last numbers of a list are lost", "snapshot.blood", "    for k in wide..xs.len() { out.bytes.put_u32_le(at + k * 4, xs[k].to_bits()) }\n", "", "snapshot"),
+    ("a ring that grows forgets what it held", "sound/reverb.blood", "old[base + (head - age) % had] }", "0.0 }", "effects"),
+    ("an echo takes a time that its ring does not hold", "sound/reverb.blood", "d.faded == 0 && (silent || ring_holds(d.since, d.head, want))", "d.faded == 0", "effects"),
+    ("a room takes a size that its lines do not hold", "sound/reverb.blood", "ring_holds(r.lines_since, r.head, line_len(LINES - 1, size) + 1)", "true", "effects"),
+    ("an echo that is silent keeps its old time", "sound/reverb.blood", "let silent = d.loud <= d.since || d.head - d.loud >= want", "let silent = false", "effects"),
     ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
     ("a grandchild is carried before its parent", "links.blood", "{ moved.push(l.order[i]) }", "{}", "links"),
 ]
@@ -81,10 +86,23 @@ def split(file):
     return package or "sack", name
 
 
+def with_needs(packages):
+    """These packages and every package of the engine that they need."""
+    found, open_ones = set(), list(packages)
+    while open_ones:
+        package = open_ones.pop()
+        if package in found or not os.path.isdir(f"{ROOT}/engine/{package}"):
+            continue
+        found.add(package)
+        with open(f"{ROOT}/engine/{package}/package.blood", encoding="utf-8") as f:
+            open_ones += re.findall(r'^[^/]*?Dep \{ name: "(\w+)" \}', f.read(), re.M)
+    return sorted(found)
+
+
 def workspace(folder, packages=("sack",)):
     """A workspace with nothing but the engine's core, and these packages on top of it."""
     os.makedirs(folder)
-    members = sorted({"sack", *packages})
+    members = with_needs({"sack", *packages})
     for package in members:
         shutil.copytree(f"{ROOT}/engine/{package}", f"{folder}/{package}")
     shutil.copy(f"{ROOT}/package.lock", folder)
