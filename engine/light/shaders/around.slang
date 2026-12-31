@@ -18,13 +18,20 @@ FRAGMENT_SAMPLED(Sampler2D, field_map, 8);
 FRAGMENT_SAMPLED(Sampler2D, reach_map, 9);
 FRAGMENT_SAMPLED(Sampler2D, bounce, 10);
 
+struct Out
+{
+    float4 light : SV_Target0;
+    float4 mirrored : SV_Target1;  // `render.World.in_mirrors`
+};
+Out only(float4 light) { Out o = { light, 0 }; return o; }
+
 [shader("fragment")]
-float4 around_fs(Cover i) : SV_Target
+Out around_fs(Cover i)
 {
     float raw = depth.SampleLevel(i.uv, 0).r;
-    if (raw <= 0) return mine.numbers.y == 2 ? 1 : float4(0, 0, 0, 1);
+    if (raw <= 0) return only(mine.numbers.y == 2 ? 1 : float4(0, 0, 0, 1));
     float4 g = surface.SampleLevel(i.uv, 0);
-    if (g.z < 0) return float4(0, 0, 0, 1);
+    if (g.z < 0) return only(float4(0, 0, 0, 1));
     float4 a = albedo.SampleLevel(i.uv, 0);
     float3 at = world_at(frame, i.uv, raw);
     float d = view_distance(frame, raw);
@@ -68,8 +75,8 @@ float4 around_fs(Cover i) : SV_Target
         // The points know the walls near them already. What they miss is small, so only a part of the shade counts.
         even = lerp(even, there.rgb * sqrt(min(free, g.w)) * frame.expose.x, rays ? (1 - ours) * smoothstep(0.25, 0.6, there.a) : 1);
     }
-    if (mine.numbers.y == 1) return float4(even, 1);
-    if (mine.numbers.y == 2) return float4(free, free, free, 1);
+    if (mine.numbers.y == 1) return only(float4(even, 1));
+    if (mine.numbers.y == 2) return only(float4(free, free, free, 1));
 
     // What a mirror sees: the light on the surface, turned by how the light field differs between the two
     // directions. Its own brightness may have come through a wall, and the ratio takes that out again. The sky
@@ -89,5 +96,8 @@ float4 around_fs(Cover i) : SV_Target
     sharp = lerp(even / max(frame.expose.x, 1e-9), sharp, trust);
     float held = min(free, g.w);
     held = saturate(pow(s.nv + held, exp2(-16 * s.roughness - 1)) - 1 + held);
-    return float4(min(reflect_around(s, even, sharp * held * frame.expose.x), 60000), 1);
+    Out o;
+    o.mirrored = float4(min(sharp * held * frame.expose.x, 60000), 1);
+    o.light = float4(min(reflect_around(s, even, o.mirrored.rgb), 60000), 1);
+    return o;
 }

@@ -1127,6 +1127,9 @@ pub struct World {
     pub lists: Option<LampLists> = .None
     /// Light for see-through models, when a layer has better light than the renderer.
     pub glass_light: Option<GlassLight> = .None
+    /// The light that smooth surfaces mirror in `ambient`, before the surface takes its share, when a layer has put something else
+    /// there than the whole sky. Whoever shows real mirror images takes this out, and no more.
+    pub in_mirrors: Option<gpu.Texture> = .None
     /// No other world of this device has the same. A layer that keeps something about the models looks at it, because a
     /// second renderer counts its models from the start again.
     pub number: u64
