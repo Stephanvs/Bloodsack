@@ -27,7 +27,13 @@ pub struct Flat {
     priv placed: Vec<Glyph>
     priv tones: Tones
     priv size: math.Vec2
+    /// The parts that several look at, and last the whole picture. None, when one looks at all of it.
+    priv parts: Vec<FlatPart> = []
 }
+
+/// A part of the picture with a camera of its own: its pixels, and the first batch in it.
+@derive(Copy)
+priv struct FlatPart { area: [u32; 4], first: u64 }
 
 /// Quads next to each other that share at most eight images.
 @derive(Copy)
@@ -104,7 +110,14 @@ pub fn Flat.begin(mut f: Flat, width: f32, height: f32) {
     f.size = math.Vec2.new(width, height)
     f.data.clear()
     f.runs.clear()
+    f.parts.clear()
 }
+
+/// What is drawn from now on lies in this part, in pixels from its own top left corner, and is cut off at its edges.
+priv fn Flat.open_part(mut f: Flat, area: [u32; 4]) { f.parts.push(FlatPart { area, first: f.runs.len() }) }
+
+/// The first batch of the part that is open.
+priv fn Flat.opened(f: Flat) -> u64 { if f.parts.is_empty() { 0 } else { f.parts[f.parts.len() - 1].first } }
 
 /// Draws that the quads take.
 pub fn Flat.batches(f: Flat) -> u64 { f.runs.len() }
@@ -151,7 +164,7 @@ pub fn Flat.text(mut f: Flat, text: str, at: math.Vec2, size: f32, color: sack.C
 }
 
 /// Boxes and letters need no image, so they join whichever batch is open.
-priv fn Flat.open_batch(mut f: Flat) { if f.runs.is_empty() { f.runs.push(Batch { images: [gpu.Sampled { texture: f.blank, sampler: f.sampler }; 8], used: 0, first: 0, count: 0 }) } }
+priv fn Flat.open_batch(mut f: Flat) { if f.runs.len() == f.opened() { f.runs.push(Batch { images: [gpu.Sampled { texture: f.blank, sampler: f.sampler }; 8], used: 0, first: f.count().to_u32(), count: 0 }) } }
 
 /// The place of an image in the open batch. A new batch opens when there is none left.
 priv fn Flat.slot_of(mut f: Flat, image: gpu.Sampled) -> u64 {
@@ -204,8 +217,18 @@ pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass) needs { gp
     if f.runs.is_empty() { return }
     p.bind(f.pipeline)
     p.vertices([f.quads])
-    c.vertex_uniform(1, [f.size.x, f.size.y, 0.0, 0.0])
-    for r in f.runs {
+    if f.parts.is_empty() { return f.draw_runs(mut c, mut p, f.size, 0, f.runs.len()) }
+    for i in 0..f.parts.len() {
+        let a = f.parts[i].area
+        p.viewport(a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32())
+        f.draw_runs(mut c, mut p, math.Vec2.new(a[2].to_f32(), a[3].to_f32()), f.parts[i].first, if i + 1 < f.parts.len() { f.parts[i + 1].first } else { f.runs.len() })
+    }
+}
+
+/// Some batches, whose places are pixels of a canvas of this size.
+priv fn Flat.draw_runs(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, size: math.Vec2, from_: u64, to: u64) needs { gpu.Driver } {
+    c.vertex_uniform(1, [size.x, size.y, 0.0, 0.0])
+    for r in f.runs[from_..to] {
         let all: [gpu.Sampled; 9] = [gpu.Sampled { texture: f.letters, sampler: f.sampler }; 9]
         for i in 0..IMAGES { all[i] = r.images[i] }
         p.textures(all)
@@ -240,12 +263,31 @@ fn Tones.light(t: Tones, channel: f32) -> f32 {
 const MARGIN: f32 = 16.0
 
 /// Turns the 2D half of a scene into quads: draws in their order, then the HUD over them. `images` has a
-/// texture for each of the scene's. What lies outside the view is left out.
+/// texture for each of the scene's. What lies outside the view is left out. With `scene.views` each part has the draws as its camera sees
+/// them, and the HUD lies over all of them.
 pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2) {
     f.begin(view.x, view.y)
-    let camera = scene.camera
+    if scene.views.is_empty() { f.lay_draws(scene, scene.draws2, images, scene.camera, view) } else {
+        let (width, height) = (view.x.to_u32(), view.y.to_u32())
+        for v in scene.views {
+            // The renderer has said already what is wrong with such a part.
+            let .Some(area) = part_in(v, width, height) else { continue }
+            let size = math.Vec2.new(area[2].to_f32(), area[3].to_f32())
+            f.open_part(area)
+            if !scene.has_space() { f.block(size.scale(0.5), size.scale(0.5), 0.0, 0.0, scene.background) }
+            f.lay_draws(scene, scene.draws2, images, v.camera, size)
+            f.lay_draws(scene, v.over, images, v.camera, size)
+        }
+        f.open_part([0, 0, width, height])
+    }
+    f.lay_labels(scene, view)
+}
+
+/// The draws that a camera sees on a canvas of this size.
+priv fn Flat.lay_draws(mut f: Flat, scene: sack.Scene, draws: [sack.Draw2], images: Vec<gpu.Texture>, camera: sack.Camera2, view: math.Vec2) {
+    let camera = camera
     camera.view = view
-    for d in scene.draws2 {
+    for d in draws {
         let at = camera.to_view(d.pos)
         match d.look {
             .Image(i) => {
@@ -269,6 +311,10 @@ pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, vi
             }
         }
     }
+}
+
+/// The words over the picture.
+priv fn Flat.lay_labels(mut f: Flat, scene: sack.Scene, view: math.Vec2) {
     let labels = scene.ui.labels
     for i in 0..labels.len() {
         let how = labels[i].how

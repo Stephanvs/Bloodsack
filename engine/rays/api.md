@@ -328,7 +328,8 @@ pub service Rays {
     fn remove_shape(shape: u64);
     /// Says where such shapes stand, in the place of the last list.
     fn place(list: [Placed]);
-    /// What was wrong with calls so far, oldest first.
+    /// What was wrong with calls so far, oldest first. That rays gave up on the card is heard once in a second, so that line can come so much
+    /// later than the picture with the holes.
     fn problems() -> Vec<str>;
     /// Forgets them, so that the next ones are told again.
     fn clear_problems();

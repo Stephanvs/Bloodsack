@@ -230,7 +230,8 @@ pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass) needs { gp
 pub fn linear(channel: f32) -> f32
 
 /// Turns the 2D half of a scene into quads: draws in their order, then the HUD over them. `images` has a
-/// texture for each of the scene's. What lies outside the view is left out.
+/// texture for each of the scene's. What lies outside the view is left out. With `scene.views` each part has the draws as its camera sees
+/// them, and the HUD lies over all of them.
 pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2)
 ```
 
@@ -813,6 +814,8 @@ pub struct Plan {
     /// `View.number` of the view that this is the plan of. No other view of any renderer has the same. A layer that keeps something from
     /// frame to frame outside of the textures of its passes keeps it for each number, or two views would share one past.
     pub view: u64 = 0
+    /// Texels along one side of this view's shadow maps.
+    pub map_side: u32 = MAP_SIDE
     /// Where this view is seen from.
     pub eye: sack.Eye3 = sack.Eye3 {}
     /// The picture has several views, such as a split screen. Each has a plan of its own. A layer that cannot do that yet says so with
@@ -953,6 +956,8 @@ pub struct Viewer {
     pub eye: sack.Eye3
     /// In pixels: from the left, from the top, width and height.
     pub area: [u32; 4]
+    /// Who it is. What is `hidden_from` them they do not see.
+    pub player: Option<sack.Player> = .None
 }
 
 /// Builds what every frame needs. Pipelines are built by the first frame that uses them.
@@ -999,7 +1004,8 @@ pub fn Renderer.plan(r: Renderer) -> str
 /// What the last picture still lacked and what helps, in words, or nothing. A tool that saves one picture says so.
 pub fn Renderer.unfinished(r: Renderer) -> str
 
-/// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
+/// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards. With `scene.views` it has a part
+/// for each of them.
 pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error }
 
 /// Draws a scene as several see it, each into their part of `picture`, such as two players side by side. The models, their poses and the
@@ -1198,6 +1204,8 @@ pub struct View {
     pub lights: u32 = 0
     /// The maps of the sun that this view has, or had when there was one.
     pub shadows: Shadows = Shadows {}
+    /// One bit for each player who looks. What is `hidden_from` one of them its camera leaves out.
+    pub hides: u32 = 0
     /// The place of its camera in `World.looks`. The maps of its sun follow, one for each of `PARTS`.
     pub look: u32 = 0
 }
@@ -1250,6 +1258,8 @@ pub struct Moment {
     pub outside: Option<Outside> = .None
     /// Another camera than the scene's, for a picture with several.
     pub eye: Option<sack.Eye3> = .None
+    /// See `View.hides`.
+    pub hides: u32 = 0
 }
 
 /// The numbers of `Frame` in `pass.slangh`, in its order.
@@ -1266,7 +1276,7 @@ pub fn Planes.touch(p: Planes, at: math.Vec3, radius: f32) -> bool
 /// How many parts of the view have a shadow map of their own.
 pub const PARTS: u64 = 4
 
-/// Texels along one side of a shadow map.
+/// Texels along one side of a shadow map. A view that has a small part of the picture gets half of it: see `map_side_for`.
 pub const MAP_SIDE: u32 = 2048
 
 /// Metres from the camera to where shadows end.
@@ -1282,6 +1292,8 @@ pub struct Shadows {
     pub texels: [f32; 4] = [1.0; 4]
     /// How deep each map is along the light, in sides of the map.
     pub deep: [f32; 4] = [1.0; 4]
+    /// Texels along one side of each map.
+    pub side: u32 = MAP_SIDE
 }
 
 /// Fits the maps to the view. `nearest` and `farthest` are how far the scene reaches along the light,
@@ -1382,6 +1394,8 @@ pub struct Look {
     pub area: [u32; 4]
     /// It draws nothing in this frame, such as a map of a sun that is not there.
     pub idle: bool = false
+    /// One bit for each player. What is `hidden_from` one of them is not drawn.
+    pub hides: u32 = 0
 
     // private state
 }
