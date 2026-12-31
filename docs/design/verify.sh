@@ -1,5 +1,6 @@
 #!/bin/sh
-# Usage: docs/design/verify.sh [--write]
+# Usage: docs/design/verify.sh [--write | --part NAME]
+# Parts: docs, root, sketches, refusals, tools, starts. With no option all parts run.
 #
 # Checks that code quoted through include markers in docs/design/*.md and
 # docs/design/sketches/*.md still matches its source, and that the lists of public types and functions match every
@@ -38,9 +39,17 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
 fi
 
 mode=check
+part=all
 if [ "${1:-}" = "--write" ]; then
 	mode=write
+elif [ "${1:-}" = "--part" ] && [ "$#" -eq 2 ]; then
+	part=$2
+elif [ "$#" -ne 0 ]; then
+	echo "verify: use --write or --part docs|root|sketches|refusals|tools|starts" >&2
+	exit 2
 fi
+case "$part" in all|docs|root|sketches|refusals|tools|starts) ;; *) echo "verify: unknown part: $part" >&2; exit 2 ;; esac
+selected() { [ "$part" = all ] || [ "$part" = "$1" ]; }
 
 expand() {
 	awk '
@@ -116,6 +125,7 @@ refresh() {
 }
 
 status=0
+if selected docs; then
 tmp=$(mktemp)
 
 pin=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
@@ -140,6 +150,7 @@ for doc in docs/design/*.md docs/design/sketches/*.md; do
 	fi
 done
 rm -f "$tmp"
+fi
 
 # The rest is a list of jobs that do not depend on each other. They run in groups, so that no more than
 # three heavy commands work at once. Each job writes to a file of its own, which is shown when its group
@@ -195,34 +206,48 @@ check_fixtures() {
 	return "$bad"
 }
 
-start root check_root
-start sketches check_sketches
-start fixtures check_fixtures
-finish root sketches fixtures
+if selected root; then
+	start root check_root
+	finish root
+fi
+if selected sketches; then
+	start sketches check_sketches
+	start fixtures check_fixtures
+	finish sketches fixtures
+fi
 
 # These use three lanes of their own.
+if selected refusals; then
 start refusals sh engine/refusals.sh
 finish refusals
 start net-refusals sh engine/net/refusals.sh
 finish net-refusals
 start render-refusals sh engine/render-refusals.sh
 finish render-refusals
+fi
+if selected docs; then
 start shaders blood run tools/shaders/shaders.blood -- check
 finish shaders
 start guide python3 docs/guide.py
 finish guide
+fi
 
 # `sack check` reads what the tests above have compiled, and proves itself in workspaces of its own.
+if selected tools; then
 start sack blood build sack_tool.main --dev -o "$jobs/sack.exe"
 finish sack
 packages=$(for p in engine/* examples/*; do if [ -f "$p/package.blood" ]; then echo "$p"; fi; done)
 # shellcheck disable=SC2086  # One word for each folder.
 start sack-check "$jobs/sack.exe" check --quick $packages
 start sack-proof python3 tools/core/prove.py "$jobs/sack.exe"
+finish sack-check sack-proof
+fi
+if selected starts; then
 start starts-proof python3 tools/core/starts.py --prove
-finish sack-check sack-proof starts-proof
+finish starts-proof
 start starts python3 tools/core/starts.py
 finish starts
+fi
 
 if [ "$status" -eq 0 ]; then
 	echo "verify: ok"
