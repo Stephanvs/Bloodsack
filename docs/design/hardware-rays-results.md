@@ -36,4 +36,4 @@ python engine/vulkan/hardware_paths.py compare .scratch/native-paths --out .scra
 
 For memory, prepare another copy with `--trace`, then run `python engine/vulkan/ray_memory.py .scratch/native-paths-traced --out .scratch/path-memory.json`. This accounts for driver-reported structures, scratch and instance buffers, and peak Vulkan allocations including allocator blocks and host-visible memory. Traced runs are refused for timing.
 
-`light.Dynamic` still has its older scene and ray policy. Its shadow adapter and its own speed and whole-frame gates are a separate step.
+`light.Dynamic` still has its older scene and ray policy. The [separate shadow-scene experiment](hardware-shadows.md) passed its picture checks but failed both speed gates, so it remains on software.
