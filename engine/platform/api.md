@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 51
+The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 27 types and 51
 functions of the package, in the namespace `platform`.
 
 | File | What it holds |
@@ -209,6 +209,8 @@ pub struct OpenCard {
 /// Opens graphics cards and gives them windows. `SdlDriver` does it, and `Careful` lies over it. A test can put cards
 /// in memory in its place.
 pub service Cards {
+    /// Whether these are cards of this computer, and not pretended ones. Then it helps to wake one beforehand.
+    fn are_real() -> bool;
     fn open(how: GpuOptions) -> OpenCard fails { Error };
     /// False once the card is lost. It is asked some hundred times in a frame.
     fn answers(device: u64, proof: u64) -> bool;
@@ -495,11 +497,6 @@ pub struct AfterLoss {
 ## `sdl.blood`: The C surface of SDL3 (zlib licence) for windows, input, time, memory, logging and sound
 
 ```blood
-/// What this package asks of Windows itself: its loader, once, to find `SDL3.dll`, and the end of the program.
-pub extern service Loader {
-    // private state
-}
-
 /// SDL outside its GPU API.
 pub extern service Sdl {
 
