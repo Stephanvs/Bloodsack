@@ -128,6 +128,8 @@ pub fn Commands.next_picture(mut c: Commands, s: Surface) -> Option<Texture> nee
 /// Four floats at a time for `uniform` slots 0 to 3 of the vertex shader. They stay until replaced,
 /// across passes.
 pub fn Commands.vertex_uniform(mut c: Commands, slot: u32, data: [f32]) needs { Driver }
+
+/// Numbers of the fragment shader. Slot 0 also survives internal shaders used by blits and mips.
 pub fn Commands.fragment_uniform(mut c: Commands, slot: u32, data: [f32]) needs { Driver }
 
 /// Compute uniforms are mostly counts, so they are `u32`. Pass a float as `x.to_bits()`, or use
