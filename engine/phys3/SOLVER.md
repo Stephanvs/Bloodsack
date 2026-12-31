@@ -328,6 +328,71 @@ exactly against scalar formulas, including large rotations and groups of one, th
 The final height, drift, joint gaps, overlap and energy summaries match the preceding version in
 both workloads. That version is `83239c82bb4ffd6ee21c1b99c2b857e48499f531ac1841f79a9c4d8da9eae2aa`.
 
+### Remaining distance to Bones
+
+The requested speed targets are not reached. These are repeated measurements on the same Linux
+server: five alternating runs of ours and Bones, the order reversed every other round, with the
+lower quintile of each run's median step reported. The heap and ragdolls run for 240 steps, the
+pyramid for 600. Other jobs were held off during each timing window.
+
+| Scene | Threads | Ours, ms | Bones, ms | Ours / Bones | Target |
+|---|---|---|---|---|---|
+| Mixed heap, 2,000 bodies | 1 | 3.556 | 1.959 | 1.82 | 1.2 |
+| Mixed heap, 5,000 bodies | 8 | 5.541 | 2.621 | 2.11 | 1.2 |
+| Pyramid, 820 boxes | 1 | 0.717 | 0.468 | 1.53 | 1.2 |
+| Pyramid, 820 boxes | 8 | 0.739 | 0.382 | 1.93 | 1.2 |
+| 60 ragdolls | 1 | 1.772 | 0.661 | 2.68 | 2 |
+| 160 ragdolls | 1 | 3.177 | 1.361 | 2.33 | 2 |
+| 160 ragdolls | 8 | 3.278 | 0.918 | 3.57 | 2 |
+
+The first heap row is the instrumented GJK version `d00851c567d666d0df3e92ec756940e93add8bf33629e71f5f74178b1ccc2216`;
+the other heap and pyramid rows are `83239c82bb4ffd6ee21c1b99c2b857e48499f531ac1841f79a9c4d8da9eae2aa`.
+Their heap code is unchanged by the later placement work. The ragdoll rows are
+`45e88efcbdea48af6f212c905dd6ec345338011e410b9f39c7969dc13983e070`.
+
+The heap's phase means, from the selected lower-quintile runs of the first row, show two large
+differences. Means include the early expensive steps and do not add up to the median above.
+
+| Phase | Ours, ms | Bones, ms |
+|---|---|---|
+| Broad phase and pairs | 0.313 | 0.186 |
+| Narrow phase | 1.791 | 0.738 |
+| Preparation | 0.451 | 0.270 |
+| Solver | 1.694 | 0.555 |
+| Movement | 0.322 | 0.052 |
+| Rest and other bookkeeping | 0.007 | 0.078 |
+
+Some bookkeeping sits in another phase in Bones, notably synchronising its broad-phase tree.
+That does not account for the narrow-phase and solver gaps.
+
+- **More solver work for heavy loads.** Of 240 heap steps, 58 take four substeps, 73 take eight,
+  and 109 take sixteen: 10.67 on average, against Bones' four. The connected strained island exceeds
+  1,024 bodies, so the whole space follows. A diagnostic cap of four brings the solver mean to
+  0.603 ms, close to Bones' 0.555. It also leaves 13,655 J of motion at the end against 5,137 J with
+  the default, and changes the heap. This is not a reason to remove the automatic support of heavy loads.
+- **Full collision queries.** Three alternating instrumented runs find about 3,944 full pair
+  refreshes per step and 1,098 hull-kind queries, which cost about 1.21 ms in the least disturbed run.
+  Carrying 2,201 contacts costs 0.066 ms; the check for speculative contacts that miss costs 0.067 ms.
+  Bones' 1,350 collision wrappers cost 0.343 ms. Its 4,333 cached-axis rejects mostly correspond to
+  our roughly 4,200 empty pairs skipped by their movement budget, so that count is not all extra saved work.
+  A saved axis and face-proof prototype gave only about two percent before GJK and was dropped.
+  Packed vertex searches also gave no repeatable worthwhile gain and were dropped.
+- **Exact joints and the serial seam.** In three current 60-ragdoll profiles, exact velocity solves
+  cost about 0.249 ms and position repairs 0.170 ms. Those keep the first four people and all chains
+  precise. All joints and contacts between blocks still meet in the serial seam, which limits the
+  benefit of eight threads for a crowd.
+- **Movement that keeps those joints and thin things safe.** Per 60-ragdoll step, body landing costs
+  about 0.021 ms, collider placement 0.026, writing bodies, colliders and their tree entries 0.047,
+  and the wall sweeps of joined trees 0.068. The tree stops together, so no limb is torn off at a wall.
+  Recomputing a midpoint rotation costs only 0.003 ms of this; keeping another per-body cache for it
+  is not justified. These counters add a little overhead: the whole movement phase is about
+  0.178 ms with them, against 0.164 without them.
+
+All 202 `phys3` tests and all 68 `phys3_check` tests pass on the final implementation. The 16 quality
+rows over 32 starts are identical before and after the last two joint optimisations. The GJK
+quality comparison and its spread between starts are recorded above. No speed target was met by
+reducing the precision of exact joints, skipping wall protection, or disabling heavy-load support.
+
 ## Choices that follow
 
 - **No EPA.** Every core is a point, a segment or a solid with flat faces. For those the separating axis test gives the exact depth, so a search with an expanding polytope would add nothing.
