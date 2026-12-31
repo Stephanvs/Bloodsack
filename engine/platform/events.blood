@@ -7,10 +7,12 @@ namespace platform
 /// while the engine wants whole sticks and buttons.
 @derive(Copy, Eq)
 pub struct Devices {
-    priv left: math.Vec2 = math.Vec2.ZERO
-    priv right: math.Vec2 = math.Vec2.ZERO
-    priv l2: bool = false
-    priv r2: bool = false
+    /// The gamepads that are there.
+    priv pads: [PadNow; 16] = [PadNow {}; 16]
+    /// What each gamepad of this run was known by, from number 1 on: a sum of its name, or 0 where nothing tells it apart. And
+    /// how many numbers have been given.
+    priv names: [u64; 255] = [0; 255]
+    priv given: u64 = 0
     priv shifts: u32 = 0
     /// Text input is on, so Backspace also counts as typed, and repeats.
     priv typing: bool = false
@@ -19,6 +21,65 @@ pub struct Devices {
     /// SDL's ids of the fingers on the screen, plus 1. A finger's place here is its number.
     priv fingers: [u64; 10] = [0; 10]
 }
+
+/// A gamepad by SDL's number, or none with 0, the number that it has for the engine, and its sticks and triggers.
+@derive(Copy, Eq)
+priv struct PadNow { id: u32 = 0, number: u8 = 0, left: math.Vec2 = math.Vec2.ZERO, right: math.Vec2 = math.Vec2.ZERO, l2: bool = false, r2: bool = false }
+
+/// The place of a pad that is there.
+priv fn place_of(d: Devices, id: u32) -> Option<u64> {
+    if id == 0 { return .None }
+    for i in 0..16 { if d.pads[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The place of a pad that is there, or a new one. `.None` for the seventeenth.
+priv fn arrive(mut d: Devices, id: u32, name: str) -> Option<u64> {
+    if place_of(d, id) is .Some(i) { return .Some(i) }
+    for i in 0..16 {
+        if d.pads[i].id != 0 { continue }
+        let number = number_for(mut d, name)
+        d.pads[i] = PadNow { id, number }
+        return .Some(i)
+    }
+    .None
+}
+
+/// The number that the pad with this name had, or one that no other had in this run. So nobody gets the seat of somebody else
+/// because two pads come back in another order. Two that have the same name are not told apart.
+priv fn number_for(mut d: Devices, name: str) -> u8 {
+    let sum = if name.is_empty() { 0u64 } else { std.num.max(std.hash.xxh64(std.bytes.of_str(name), 0), 1) }
+    let had = [n for n in 0..d.given if sum != 0 && d.names[n] == sum]
+    if had.len() == 1 && !in_use(d, had[0].to_u8() + 1) { return had[0].to_u8() + 1 }
+    if d.given < 255 {
+        d.names[d.given] = sum
+        d.given += 1
+        return d.given.to_u8()
+    }
+    // A pad with a loose plug has come back more than 200 times. It still has to work.
+    for n in 1u8..255 { if !in_use(d, n) { d.names[n.to_u64() - 1] = sum; return n } }
+    255
+}
+
+priv fn in_use(d: Devices, number: u8) -> bool {
+    for p in d.pads { if p.id != 0 && p.number == number { return true } }
+    false
+}
+
+/// What tells a pad apart from every other: its serial number, or else where it is plugged in. Some makers give each pad a serial
+/// number of zeros. `XInput#0` and `/dev/input/event5` are places that the next pad gets, whichever it is.
+priv fn name_of(serial: str, path: str) -> str {
+    for c in serial.chars() { if c != 48 && c != 32 { return "serial $serial" } }
+    if path.is_empty() || path.starts_with("XInput#") || path.starts_with("/dev/") { "" } else { "path $path" }
+}
+
+/// SDL's number of the pad that the engine calls `number`.
+fn Devices.pad_id(d: Devices, number: u8) -> Option<u32> {
+    for p in d.pads { if p.id != 0 && p.number == number { return .Some(p.id) } }
+    .None
+}
+
+priv fn pad_at(d: Devices, i: u64) -> sack.Device { .Pad(d.pads[i].number) }
 
 /// Nothing held and every stick at rest.
 pub fn Devices.new() -> Devices { Devices {} }
@@ -45,14 +106,22 @@ pub fn Platform.pump(_p: Platform, mut devices: Devices) -> Pumped needs { Sdl }
     let e = RawEvent {}
     while Sdl.poll_event(mut e) {
         if e.kind == 0x303 { read_text(Address { raw: e.words[2].to_u64() | (e.words[3].to_u64() << 32) }, mut out) }
+        // Only an open pad says its serial number, and its number has to be right from its first event on.
+        if e.kind == 0x653 {
+            let id = e.words[0]
+            let serial: Option<std.ffi.CStr> = if Sdl.open_gamepad(id) is .Some(pad) { Sdl.gamepad_serial(pad) } else { .None }
+            let path = Sdl.gamepad_path(id)
+            let _ = arrive(mut devices, id, name_of(text_of(serial), text_of(path)))
+        }
         translate(mut devices, e, mut out)
     }
-    for id in out.pads_added { let _ = Sdl.open_gamepad(id) }
     for id in out.pads_removed {
         if Sdl.gamepad_from_id(id) is .Some(pad) { Sdl.close_gamepad(pad) }
     }
     out
 }
+
+priv fn text_of(c: Option<std.ffi.CStr>) -> str { if c is .Some(text) { text.to_str() ?? "" } else { "" } }
 
 /// Whether the player asked to close the game since the last `pump`, which will say so too.
 fn Platform.is_leaving(_p: Platform) -> bool needs { Sdl } {
@@ -74,8 +143,11 @@ priv fn read_text(at: Address, mut out: Pumped) needs { Sdl } {
     let count = bytes.len()
     let _ = Sdl.get_bytes(mut bytes[0..count], at, std.ffi.CSize.from_u64(count))
     let text = std.text.from_utf8(bytes) ?? ""
-    for c in text.chars() { if c >= 32 && c != 127 { out.events.push(.Typed(c)) } }
+    for c in text.chars() { if c >= 32 && c != 127 { say(mut out, .Typed(c)) } }
 }
+
+/// Adds an event of the keyboard, the mouse or a finger.
+priv fn say(mut out: Pumped, e: sack.InputEvent) { sack.add_event(mut out.events, .Keys(1), e) }
 
 priv fn motor(share: f32) -> u16 { (std.num.clamp(share, 0.0, 1.0) * 65535.0).to_u32().to_u16() }
 
@@ -85,10 +157,10 @@ priv fn translate(mut d: Devices, e: RawEvent, mut out: Pumped) {
     match e.kind {
         0x100 | 0x210 => { out.closed = true }
         0x206 | 0x207 => { out.resized = true }
-        0x20E => out.events.push(.FocusGained)
-        0x20F => out.events.push(.FocusLost)
+        0x20E => say(mut out, .FocusGained)
+        0x20F => say(mut out, .FocusLost)
         0x300 | 0x301 => {
-            if d.typing && w[2] == 42 && e.kind == 0x300 { out.events.push(.Typed(8)) }
+            if d.typing && w[2] == 42 && e.kind == 0x300 { say(mut out, .Typed(8)) }
             // Byte 1 of word 5 says that the key only repeats.
             if (w[5] >> 8) & 0xFF != 0 { return }
             key_event(mut d, w[2], e.kind == 0x300, mut out)
@@ -96,7 +168,7 @@ priv fn translate(mut d: Devices, e: RawEvent, mut out: Pumped) {
         0x400 => {
             let i = if d.captured { 5u64 } else { 3u64 }
             let at = math.Vec2.new(std.f32.from_bits(w[i]), std.f32.from_bits(w[i + 1]))
-            out.events.push(if d.captured { .Travel(at) } else { .Pointer(at) })
+            say(mut out, if d.captured { .Travel(at) } else { .Pointer(at) })
         }
         0x401 | 0x402 => {
             let button: sack.Button = match w[2] & 0xFF {
@@ -105,23 +177,29 @@ priv fn translate(mut d: Devices, e: RawEvent, mut out: Pumped) {
                 3 => .MouseRight
                 _ => return
             }
-            out.events.push(if e.kind == 0x401 { .Down(button) } else { .Up(button) })
+            say(mut out, if e.kind == 0x401 { .Down(button) } else { .Up(button) })
         }
-        0x403 => out.events.push(.Scroll(std.f32.from_bits(w[3])))
-        0x650 => axis_event(mut d, w[1] & 0xFF, axis_value(w[2]), mut out)
+        0x403 => say(mut out, .Scroll(std.f32.from_bits(w[3])))
+        0x650 => {
+            let Option.Some(i) = arrive(mut d, w[0], "") else { return }
+            let from = pad_at(d, i)
+            axis_event(mut d.pads[i], from, w[1] & 0xFF, axis_value(w[2]), mut out)
+        }
         0x651 | 0x652 => {
+            let Option.Some(i) = arrive(mut d, w[0], "") else { return }
             if pad_button(w[1] & 0xFF) is .Some(button) {
-                out.events.push(if e.kind == 0x651 { .Down(button) } else { .Up(button) })
+                sack.add_event(mut out.events, pad_at(d, i), if e.kind == 0x651 { .Down(button) } else { .Up(button) })
             }
         }
         0x653 => {
             out.pads_added.push(w[0])
-            out.events.push(.PadAdded)
+            if arrive(mut d, w[0], "") is .Some(i) { sack.add_event(mut out.events, pad_at(d, i), .PadAdded) }
         }
         0x654 => {
             out.pads_removed.push(w[0])
-            d = Devices { left: math.Vec2.ZERO, right: math.Vec2.ZERO, l2: false, r2: false, ..d }
-            out.events.push(.PadRemoved)
+            let Option.Some(i) = place_of(d, w[0]) else { return }
+            sack.add_event(mut out.events, pad_at(d, i), .PadRemoved)
+            d.pads[i] = PadNow {}
         }
         0x700 | 0x701 | 0x702 | 0x703 => finger_event(mut d, e, mut out)
         _ => {}
@@ -144,7 +222,7 @@ priv fn finger_event(mut d: Devices, e: RawEvent, mut out: Pumped) {
         _ => .Ended
     }
     d.fingers[i] = if phase == sack.TouchPhase.Ended { 0 } else { id }
-    out.events.push(.Touch { finger: i.to_u32(), phase, at: math.Vec2.new(std.f32.from_bits(w[4]), std.f32.from_bits(w[5])) })
+    say(mut out, .Touch { finger: i.to_u32(), phase, at: math.Vec2.new(std.f32.from_bits(w[4]), std.f32.from_bits(w[5])) })
 }
 
 /// The left and the right key of a pair are one button, held while either is down.
@@ -164,10 +242,10 @@ priv fn key_event(mut d: Devices, scancode: u32, down: bool, mut out: Pumped) {
         let before = d.shifts & both != 0
         d.shifts = if down { d.shifts | bit } else { d.shifts & (0xFFFF_FFFF ^ bit) }
         let after = d.shifts & both != 0
-        if before != after { out.events.push(if after { .Down(button) } else { .Up(button) }) }
+        if before != after { say(mut out, if after { .Down(button) } else { .Up(button) }) }
         return
     }
-    if key(scancode) is .Some(button) { out.events.push(if down { .Down(button) } else { .Up(button) }) }
+    if key(scancode) is .Some(button) { say(mut out, if down { .Down(button) } else { .Up(button) }) }
 }
 
 /// A signed 16-bit axis value as -1 to 1.
@@ -178,27 +256,74 @@ priv fn axis_value(word: u32) -> f32 {
 }
 
 /// Sticks point up for positive Y in the engine and down in SDL.
-priv fn axis_event(mut d: Devices, axis: u32, value: f32, mut out: Pumped) {
+priv fn axis_event(mut p: PadNow, from: sack.Device, axis: u32, value: f32, mut out: Pumped) {
     match axis {
-        0 => { d.left.x = value }
-        1 => { d.left.y = -value }
-        2 => { d.right.x = value }
-        3 => { d.right.y = -value }
-        4 => return trigger(mut d.l2, value, .PadL2, mut out)
-        5 => return trigger(mut d.r2, value, .PadR2, mut out)
+        0 => { p.left.x = value }
+        1 => { p.left.y = -value }
+        2 => { p.right.x = value }
+        3 => { p.right.y = -value }
+        4 => return trigger(mut p.l2, value, from, .PadL2, mut out)
+        5 => return trigger(mut p.r2, value, from, .PadR2, mut out)
         _ => return
     }
-    out.events.push(if axis < 2 { .Stick { side: .Left, value: d.left } } else { .Stick { side: .Right, value: d.right } })
+    sack.add_event(mut out.events, from, if axis < 2 { .Stick { side: .Left, value: p.left } } else { .Stick { side: .Right, value: p.right } })
 }
 
-priv fn trigger(mut held: bool, value: f32, button: sack.Button, mut out: Pumped) {
+priv fn trigger(mut held: bool, value: f32, from: sack.Device, button: sack.Button, mut out: Pumped) {
     if !held && value >= TRIGGER_ON {
         held = true
-        out.events.push(.Down(button))
+        sack.add_event(mut out.events, from, .Down(button))
     } else if held && value <= TRIGGER_OFF {
         held = false
-        out.events.push(.Up(button))
+        sack.add_event(mut out.events, from, .Up(button))
     }
+}
+
+/// Whose turn it is at a keyboard that several players share, one after the other. See `DesktopOptions.players`.
+priv struct Turn {
+    who: u8 = 1
+    held: Vec<sack.Button> = []
+    /// Frames for which the picture still says who has it.
+    said: u32 = 0
+}
+
+/// The button that hands the keyboard and the mouse to the next player, and how long the picture says who has them.
+priv const HAND_OVER: sack.Button = .F7
+priv const SAID: u32 = 90
+
+/// Gives what the keyboard and the mouse do to the player whose turn it is. Whoever hands them over lets go of everything.
+priv fn take_turns(mut t: Turn, players: u64, events: Vec<sack.InputEvent>) -> Vec<sack.InputEvent> {
+    let out: Vec<sack.InputEvent> = []
+    let speaks: Option<sack.Device> = .None
+    if t.said > 0 { t.said -= 1 }
+    for e in events {
+        if e is .From(d) { speaks = .Some(d); continue }
+        let device = speaks ?? e.usual_device()
+        if device is .Pad(_) || e is .FocusLost | .FocusGained {
+            if e is .FocusLost { t.held.clear() }
+            sack.add_event(mut out, device, e)
+            continue
+        }
+        match e {
+            .Up(b) if b == HAND_OVER => continue
+            .Down(b) if b == HAND_OVER => {
+                for x in t.held { sack.add_event(mut out, .Keys(t.who), .Up(x)) }
+                t.held.clear()
+                t.who = if t.who.to_u64() >= players { 1 } else { t.who + 1 }
+                t.said = SAID
+                continue
+            }
+            .Down(b) => t.held.push(b)
+            .Up(b) => {
+                // It was let go already, for the player before.
+                if !t.held.contains(b) { continue }
+                t.held.retain { x => x != b }
+            }
+            _ => {}
+        }
+        sack.add_event(mut out, .Keys(t.who), e)
+    }
+    out
 }
 
 const LETTERS: [sack.Button; 26] = [.A, .B, .C, .D, .E, .F, .G, .H, .I, .J, .K, .L, .M, .N, .O, .P, .Q, .R, .S, .T, .U, .V, .W, .X, .Y, .Z]

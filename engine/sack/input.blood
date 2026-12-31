@@ -1,4 +1,4 @@
-/// Keyboard, pointer, touch, typed text and gamepad, read by polling.
+/// Keyboard, pointer, touch, typed text and gamepad, read by polling. `seats.blood` has what several players need.
 namespace sack
 
 /// Every digital input on every device, so `held`, `pressed` and `released` cover them all.
@@ -46,9 +46,18 @@ pub enum InputEvent {
     FocusGained
     /// A gamepad was plugged in, or was there at the start.
     PadAdded
-    /// A gamepad was unplugged. What was held is let go.
+    /// A gamepad was unplugged. What was held on it is let go.
     PadRemoved
+    /// The events after this one, in the same frame, come from this device. Before the first of these, what a gamepad does
+    /// comes from the first one, and everything else from the first keyboard.
+    From(Device)
 }
+
+/// A button that a device holds down, and the sticks of one.
+@derive(Copy)
+priv struct Hold { device: Device, button: Button }
+@derive(Copy)
+priv struct Sticks { device: Device, left: math.Vec2 = math.Vec2.ZERO, right: math.Vec2 = math.Vec2.ZERO }
 
 /// A finger on the screen.
 @derive(Copy, Eq)
@@ -84,8 +93,20 @@ pub struct Input {
     /// The buttons the player chose for actions. Save this list and assign it back to restore them. A run
     /// that is saved does not have them, so an older one leaves them as they are.
     pub bindings: Vec<Binding> = []
-    /// How many gamepads are connected.
+    /// How many gamepads are connected. `gamepads()` has their numbers.
     pub pads: u64 = 0
+    /// How many players may sit down. While there are fewer, a device that nobody plays on takes a seat with the first button
+    /// that it presses, but not with Escape or one of F1 to F12. 0 is a game for one player, and `players().len()` lets nobody
+    /// else in. See `Input.of`.
+    pub seats: u64 = 0
+    /// The player whose gamepad is gone and for whom a page asks. Another device takes the place with A, Enter or Space. Without
+    /// a page that asks it is `EVERYBODY`, and the seat waits for its own gamepad.
+    pub asks_for: Player = EVERYBODY
+    priv table: Table = Table {}
+    priv holds: Vec<Hold> = []
+    priv sticks: Vec<Sticks> = []
+    /// Whose events come now.
+    priv speaks: Option<Device> = .None
     priv down: Vec<Button> = []
     priv left: math.Vec2 = math.Vec2.ZERO
     priv right: math.Vec2 = math.Vec2.ZERO
@@ -192,13 +213,46 @@ priv fn Input.let_go(mut i: Input, b: Button) {
     i.for_frame.released.push(b)
 }
 
+/// Before the events of a frame.
+priv fn input_begin_events(mut i: Input) {
+    i.speaks = .None
+    i.table.acts.clear()
+    i.table.arrived.clear()
+}
+
 priv fn input_apply(mut i: Input, e: InputEvent) {
+    if e is .From(device) {
+        i.speaks = .Some(device)
+        return
+    }
+    let device = i.speaks ?? e.usual_device()
+    tell_seat(mut i, device, e)
+    input_hear(mut i, device, e)
+}
+
+/// The furthest of all sticks on one side. Of two that are equally far, the first device has it.
+priv fn furthest(sticks: Vec<Sticks>, side: Side) -> math.Vec2 {
+    let best = math.Vec2.ZERO
+    for s in sticks {
+        let v = if side == Side.Left { s.left } else { s.right }
+        if v.length() > best.length() { best = v }
+    }
+    best
+}
+
+/// What a device does, without a look at the seats. A button is down for as long as any device holds it.
+priv fn input_hear(mut i: Input, device: Device, e: InputEvent) {
     match e {
         .Down(b) => {
             i.pad = b >= Button.PadSouth
+            for h in i.holds { if h.device == device && h.button == b { return } }
+            i.holds.push(Hold { device, button: b })
             i.press(b)
         }
-        .Up(b) => i.let_go(b)
+        .Up(b) => {
+            i.holds.retain { h => h.device != device || h.button != b }
+            if !i.holds.any({ h => h.button == b }) { i.let_go(b) }
+        }
         .Pointer(at) => {
             let step = at.sub(i.pointer)
             if step != math.Vec2.ZERO { i.pad = false }
@@ -229,25 +283,32 @@ priv fn input_apply(mut i: Input, e: InputEvent) {
         }
         .Stick { side, value } => {
             if value.length() >= 0.2 { i.pad = true }
-            match side {
-                .Left => { i.left = value }
-                .Right => { i.right = value }
-            }
+            if !i.sticks.any({ s => s.device == device }) { i.sticks.push(Sticks { device }) }
+            for s in mut i.sticks { if s.device == device { if side == Side.Left { s.left = value } else { s.right = value } } }
+            if side == Side.Left { i.left = furthest(i.sticks, side) } else { i.right = furthest(i.sticks, side) }
         }
         .FocusLost => input_let_go_all(mut i)
         .FocusGained => {}
-        .PadAdded => { i.pads += 1 }
+        .PadAdded => {}
         .PadRemoved => {
-            if i.pads > 0 { i.pads -= 1 }
-            input_let_go_all(mut i)
+            let held = [h.button for h in i.holds if h.device == device]
+            i.holds.retain { h => h.device != device }
+            for b in held { if !i.holds.any({ h => h.button == b }) { i.let_go(b) } }
+            if !held.is_empty() { interrupt(mut i) }
+            i.sticks.retain { s => s.device != device }
+            i.left = furthest(i.sticks, .Left)
+            i.right = furthest(i.sticks, .Right)
         }
+        .From(_) => {}
     }
 }
 
 priv fn input_let_go_all(mut i: Input) {
     let held = i.down.clone()
     for b in held { i.let_go(b) }
-    if !held.is_empty() { i.interrupt() }
+    if !held.is_empty() { interrupt(mut i) }
+    i.holds.clear()
+    i.sticks.clear()
     i.left = math.Vec2.ZERO
     i.right = math.Vec2.ZERO
     i.fingers = []
@@ -262,11 +323,11 @@ priv fn let_go_since(mut i: Input, was_down: Vec<Button>, bound: Vec<Binding>) {
         i.for_frame.released.push(b)
         i.for_tick.bound = .Some(bound.clone())
         i.for_frame.bound = .Some(bound.clone())
-        i.interrupt()
+        interrupt(mut i)
     }
 }
 
-priv fn Input.interrupt(mut i: Input) {
+priv fn interrupt(mut i: Input) {
     i.for_tick.interrupted = true
     i.for_frame.interrupted = true
 }
@@ -299,12 +360,22 @@ priv fn take_edges(mut pending: Edges, down: Vec<Button>, mut seen: Vec<Button>)
     now
 }
 
-priv fn input_begin_tick(mut i: Input) { i.now = take_edges(mut i.for_tick, i.down, mut i.seen_down) }
-priv fn input_begin_frame(mut i: Input) { i.now = take_edges(mut i.for_frame, i.down, mut i.seen_frame) }
+priv fn input_begin_tick(mut i: Input) {
+    i.now = take_edges(mut i.for_tick, i.down, mut i.seen_down)
+    for s in mut i.table.list { input_begin_tick(mut s.heard.input) }
+    for o in mut i.table.others { input_begin_tick(mut o.input) }
+}
+priv fn input_begin_frame(mut i: Input) {
+    i.now = take_edges(mut i.for_frame, i.down, mut i.seen_frame)
+    for s in mut i.table.list { input_begin_frame(mut s.heard.input) }
+    for o in mut i.table.others { input_begin_frame(mut o.input) }
+}
 
 /// Presses made while paused must not fire on the first step after it. A button that the last step saw down and
 /// that is up now was let go meanwhile, and the next step has to hear of it, or it would stay held for the game.
 priv fn input_drop_tick(mut i: Input) {
+    for s in mut i.table.list { input_drop_tick(mut s.heard.input) }
+    for o in mut i.table.others { input_drop_tick(mut o.input) }
     let up: Vec<Button> = []
     let all = i.for_tick.owed.clone()
     all.append_copy(i.for_tick.released)

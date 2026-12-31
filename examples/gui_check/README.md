@@ -15,7 +15,7 @@ A small harbour game that is mostly screens. It shows how a game uses `engine/gu
 | `play_tests.blood` | A gamepad that walks through all of it |
 | `fit.blood` | Looks for a text that does not fit, in 5 languages on 6 screens |
 
-[`pictures/screens.png`](pictures/screens.png) shows every screen in the three built-in themes, and [`pictures/pages.png`](pictures/pages.png) the pages of `engine/pages`.
+[`pictures/screens.png`](pictures/screens.png) shows every screen in the three built-in themes, [`pictures/pages.png`](pictures/pages.png) the pages of `engine/pages`, and [`pictures/players.png`](pictures/players.png) those of a game for several.
 
 ## Commands
 

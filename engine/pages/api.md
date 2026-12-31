@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 8 types and 23
+The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 8 types and 25
 functions of the package, in the namespace `pages`.
 
 | File | What it holds |
@@ -49,7 +49,12 @@ pub fn Front.new() -> Front
 /// load of less than 0.4 seconds shows no bar, and a bar stays for 0.6 seconds, so nothing flashes. Whatever loads
 /// stands in `update`, because `fixed_update` stands still.
 /// - **The end page** takes no answer in its first 0.4 seconds, because the player may still be pressing a button of
-/// the game.
+/// the game. Nor does the title in a game without an end page, or the pause that opens because a gamepad is gone.
+/// - **Several players.** With `look.players` above 1 each joins with a button on the page after the title. Whoever pressed
+/// Play is in already. When somebody's gamepad goes away the pause opens and asks for it. The same one has its place again as
+/// soon as it is back, and another one takes it with A, Enter or Space while the page asks. The press with which somebody sits
+/// down does nothing else. Everybody works the pages, also with a keyboard on which nobody plays, and who opened the pause
+/// closes it.
 ///
 /// `Msg` is the type of the messages that the game's own buttons send. A game that only shows texts there writes
 /// `w.front.show<()>(mut cx, look) { mut v => v.text("$taken of 10", at: .TopLeft) }`.
@@ -83,6 +88,10 @@ pub fn Front.quits(f: Front) -> bool
 /// `alive` nobody has to ask, because the time stands still on every page.
 pub fn Front.playing(f: Front) -> bool
 
+/// Who plays in this game, in the order in which they joined: `for p in w.front.players() { .. }` in the function that makes a
+/// new one. In a game for one it is one player, and `cx.input.of(p)` is everybody's input there.
+pub fn Front.players(f: Front) -> Vec<sack.Player>
+
 /// The page that the next `show` builds. Ask it before `show`, because `w` is lent to it: `let page = w.front.page()`.
 pub fn Front.page(f: Front) -> Page
 
@@ -114,6 +123,8 @@ pub enum Page {
     /// Covers the game while its files come.
     Loading
     Title
+    /// Who plays: each presses a button. Between the title and a game for several, see `Look.players`.
+    Join
     /// The game itself, with whatever it shows over its picture.
     Play
     Pause
@@ -139,6 +150,12 @@ pub struct Look {
     pub full_screen: sack.Action = sack.Action { name: "full_screen", buttons: [.F11] }
     /// How far the files are: `pages.progress(w.store)`. Without it nothing has to load.
     pub loading: Loading = Loading {}
+    /// How many can play at one computer, up to 8. With more than 1, each presses a button on a page after the title, and
+    /// `front.players()` says who they are: `JUMP.pressed(cx.input.of(p))`. The settings have the buttons of each. It may be
+    /// another number on another day: `Play` takes the one of its moment.
+    pub players: u64 = 1
+    /// How many have to be there before a game begins.
+    pub least_players: u64 = 1
     /// The settings have a slider for music. The game plays it as loud as `front.settings.music`.
     pub music: bool = false
     /// Off where a program cannot end itself, as on a phone.
@@ -218,6 +235,14 @@ pub struct Seen {
     pub bar: Option<f32>
     /// The player uses a finger, so there is no key for a pause.
     pub touch: bool
+    /// What each player plays on, when several can, and who of them has no gamepad any more.
+    pub hands: Vec<sack.Device>
+    pub away: Vec<sack.Player>
+    /// Who opened the pause, when several play.
+    pub paused_by: Option<sack.Player>
+    /// The one of `away` whose place another device can take now, and whether nobody plays on the keyboard, the mouse or a finger.
+    pub asks: Option<sack.Player>
+    pub idle_keys: bool
 }
 
 /// The ways out of a game in its middle.
@@ -227,8 +252,14 @@ pub enum Loss { Again, Title, Quit }
 /// What a page asks for. `Front.answer` does it.
 @derive(Copy)
 pub enum Ask {
-    /// A new game: Play, Again and Start again.
+    /// Somebody wants to play. It begins a new game. With `players` above 1 it leads to the page on which they join, from every page.
     Play
+    /// Everybody has joined. It does something only on that page, and only when `least_players` are here.
+    Start
+    /// A new game with the same people: `Again` and `Start again`. When too few of them are here, it leads to the page `Join`.
+    Again
+    /// The mouse or a finger plays for somebody whose gamepad is gone.
+    StandIn(sack.Player)
     GoOn
     Open(Page)
     /// Out of the settings, to where they were opened.
@@ -251,6 +282,9 @@ pub enum Ask {
 
 /// The name of the game, and Play.
 pub fn title(s: Seen, mut v: gui.View<Ask>)
+
+/// Who plays. Each presses a button on what they play with. It lies where the title was.
+pub fn join(s: Seen, mut v: gui.View<Ask>)
 
 /// A bar while the files come. When some of them are missing it names them.
 pub fn loading(s: Seen, mut v: gui.View<Ask>)

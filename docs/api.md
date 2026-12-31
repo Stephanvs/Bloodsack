@@ -63,7 +63,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 133 types and 345 functions, in the namespace `sack`.
+Every game has it. These are its 136 types and 360 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -104,6 +104,7 @@ Every game has it. These are its 133 types and 345 functions, in the namespace `
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
+| `seats` | Several players at one computer: who sits where, and the input of each one |
 
 ## `marks.blood`: The derives that say what a type is
 
@@ -1894,8 +1895,11 @@ pub enum InputEvent {
     FocusGained
     /// A gamepad was plugged in, or was there at the start.
     PadAdded
-    /// A gamepad was unplugged. What was held is let go.
+    /// A gamepad was unplugged. What was held on it is let go.
     PadRemoved
+    /// The events after this one, in the same frame, come from this device. Before the first of these, what a gamepad does
+    /// comes from the first one, and everything else from the first keyboard.
+    From(Device)
 }
 
 /// A finger on the screen.
@@ -1916,8 +1920,15 @@ pub struct Input {
     /// The buttons the player chose for actions. Save this list and assign it back to restore them. A run
     /// that is saved does not have them, so an older one leaves them as they are.
     pub bindings: Vec<Binding> = []
-    /// How many gamepads are connected.
+    /// How many gamepads are connected. `gamepads()` has their numbers.
     pub pads: u64 = 0
+    /// How many players may sit down. While there are fewer, a device that nobody plays on takes a seat with the first button
+    /// that it presses, but not with Escape or one of F1 to F12. 0 is a game for one player, and `players().len()` lets nobody
+    /// else in. See `Input.of`.
+    pub seats: u64 = 0
+    /// The player whose gamepad is gone and for whom a page asks. Another device takes the place with A, Enter or Space. Without
+    /// a page that asks it is `EVERYBODY`, and the seat waits for its own gamepad.
+    pub asks_for: Player = EVERYBODY
     // private state
 }
 
@@ -1993,6 +2004,7 @@ pub struct Binding {
 }
 
 /// The buttons that do `a` now: the player's choice, or else the ones it starts with.
+/// When several play, these are the ones that the next player begins with. Each has their own: `input.of(p).buttons_for(a)`.
 pub fn Input.buttons_for(i: Input, a: Action) -> view Vec<Button> from
 
 /// Lets `buttons` do `a` from now on. An empty list turns the action off.
@@ -2008,7 +2020,9 @@ pub fn Input.rebind_one(mut i: Input, a: Action, button: Button)
 /// Goes back to the buttons that `a` starts with.
 pub fn Input.reset_binding(mut i: Input, a: Action)
 
-/// Whether a button for it is down.
+/// Whether a button for it is down. When several play, this and the next two are about anybody, each with their own
+/// buttons, and `JUMP.held(input.of(p))` is about one. A device without a seat counts too, with the buttons of the whole, so
+/// Escape on the keyboard opens the pause while two gamepads play.
 pub fn Action.held(a: Action, i: Input) -> bool
 
 /// Whether it began since this hook last ran. A second button for the same action does not start it
@@ -2518,7 +2532,7 @@ pub fn Audio.play(mut a: Audio, sound: Sound, how: CueHow = CueHow {})
 /// once from `fixed_update`. While the game is paused it is not called, and the sound fades out.
 pub fn Audio.push(mut a: Audio, samples: [f32])
 
-/// Shakes the gamepads.
+/// Shakes the gamepads, or that of one player: `cx.haptics.rumble(high: 0.5, player: p)`.
 @derive(Copy, Eq, Show)
 pub struct Rumble {
     /// The slow, strong motor, 0 to 1.
@@ -2526,6 +2540,10 @@ pub struct Rumble {
     /// The fast, light motor, 0 to 1.
     pub high: f32 = 0.0
     pub seconds: f32 = 0.2
+    /// Whose gamepad. Without a player all of them shake.
+    pub player: Player = EVERYBODY
+    /// The number of that gamepad, which the engine fills in, or 0 for all.
+    pub pad: u8 = 0
 }
 
 /// What the game sends to the player's hands.
@@ -2799,11 +2817,19 @@ pub fn Sim.close<G: Game + World>(mut t: Sim<G>)
 /// `sack.replay<Swarm>(sack.Recording.parse(text)?, files)?.dump()`
 pub fn replay<G: Game + World>(r: Recording, files: Map<str, Vec<u8>> = Map.new()) -> Sim<G> fails { BadRecording }
 
+/// Which made-up device a test plays on: `t.tap(.PadSouth, pad: 2)`. Without it a button of a gamepad is one of the
+/// first pad, and everything else comes from the first keyboard.
+@derive(Copy)
+pub struct Hand {
+    pub pad: u8 = 0
+    pub keys: u8 = 0
+}
+
 /// Input arrives at the start of the next frame.
-pub fn Sim.send<G>(mut t: Sim<G>, e: InputEvent)
-pub fn Sim.hold<G>(mut t: Sim<G>, b: Button)
-pub fn Sim.release<G>(mut t: Sim<G>, b: Button)
-pub fn Sim.tap<G>(mut t: Sim<G>, b: Button)
+pub fn Sim.send<G>(mut t: Sim<G>, e: InputEvent, by: Hand = Hand {})
+pub fn Sim.hold<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
+pub fn Sim.release<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
+pub fn Sim.tap<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
 
 /// Points at a place in the 2D world, as the camera sees it now.
 pub fn Sim.point_at<G>(mut t: Sim<G>, world: math.Vec2)
@@ -3105,4 +3131,78 @@ pub struct Salvage {
 /// list the later one counts. What stands behind the end of the list only fills in what is missing: a shorter file over a
 /// longer one leaves the end of the old one there. The host keeps a copy of such a file before it writes a new one.
 pub fn salvage(bytes: [u8]) -> Salvage
+```
+
+## `seats.blood`: Several players at one computer: who sits where, and the input of each one
+
+```blood
+/// What somebody holds in their hands. Both kinds count from 1.
+@derive(Copy, Eq, Show, Dump)
+pub enum Device {
+    /// A keyboard with its mouse, and the screen for fingers.
+    Keys(u8)
+    /// A gamepad. One that comes back after it was unplugged has its old number, and no other one gets that. Where the computer
+    /// cannot tell two of them apart, each has a new number when it comes back.
+    Pad(u8)
+}
+
+/// One of the people who play at this computer. A component can hold it. The first one has the number 0, so
+/// `COLORS[bird.player.number]` is the colour of each.
+@derive(Copy, Eq, Show, Dump)
+pub struct Player { pub number: u64 = 0 }
+
+/// All players together: `input.of(sack.EVERYBODY)` is `input`. What takes a player as an option begins with it.
+pub const EVERYBODY: Player = Player { number: 0xffff_ffff_ffff_ffff }
+
+/// The most players at one computer.
+pub const MOST_PLAYERS: u64 = 8
+
+/// What one player does, as an `Input` of its own: `JUMP.pressed(input.of(p))`. It has the buttons that this player chose.
+/// For a player who does not sit here it is the input of nobody. While no seat is taken it is everybody's.
+pub fn Input.of(i: Input, p: Player) -> view Input from
+
+/// Who plays, in the order in which they sat down. Empty while no seat is taken.
+pub fn Input.players(i: Input) -> Vec<Player>
+
+/// What a player holds in their hands, or `.None` for one who does not sit here.
+pub fn Input.device(i: Input, p: Player) -> Option<Device>
+
+/// Whether the gamepad of a player is gone. The player keeps the seat.
+pub fn Input.is_away(i: Input, p: Player) -> bool
+
+/// Who sat down in this frame, also on a seat that waited. A page passes over the press with which they did.
+pub fn Input.arrived(i: Input) -> Vec<Player>
+
+/// The devices on which a button went down in this frame, or one of the mouse came up. So a game knows who pressed `Play`.
+pub fn Input.who_pressed(i: Input) -> Vec<Device>
+
+/// The numbers of the gamepads that are there.
+pub fn Input.gamepads(i: Input) -> view Vec<u8> from
+
+/// Changes the input of one player, such as their buttons: `cx.input.edit(p) { mut x => x.rebind(JUMP, [.K]) }`. Says whether
+/// that player sits here.
+pub fn Input.edit(mut i: Input, p: Player, change: (mut Input) -> ()) -> bool
+
+/// Lets a device sit down, as a button on it would: on its own seat, or on a new one while there are fewer than `seats`. Says
+/// whether it sits now. For the one who pressed `Play`: see `who_pressed`.
+pub fn Input.sit_down(mut i: Input, d: Device) -> bool
+
+/// Lets a device without a seat play for somebody whose gamepad is gone. Says whether it does. For a tap on the name of that player.
+pub fn Input.stand_in(mut i: Input, p: Player, d: Device) -> bool
+
+/// Takes a player's seat away. Those who sat down later move up, so do it before the game begins.
+pub fn Input.stand_up(mut i: Input, p: Player)
+
+/// Takes all seats away. The game is one for everybody together again.
+pub fn Input.clear_seats(mut i: Input)
+
+/// Whose events these are when nobody says so.
+pub fn InputEvent.usual_device(e: InputEvent) -> Device
+
+/// Adds an event of a device to those of a frame, with `InputEvent.From` in front of it where it would not be clear whose
+/// it is. For a host, and for a test.
+pub fn add_event(mut events: Vec<InputEvent>, device: Device, e: InputEvent)
+
+/// Adds the events of another frame, each still from its own device.
+pub fn add_events(mut events: Vec<InputEvent>, more: Vec<InputEvent>)
 ```

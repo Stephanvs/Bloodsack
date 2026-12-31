@@ -94,7 +94,7 @@ BREAKS = [
     ("a recording goes on with the keys of who looks", "inspect/run.blood", "    out.exact = given.exact\n", "    out.exact = given.exact\n    for e in given.events { out.events.push(e) }\n    out.events.push(.Down(.W))\n", "chance"),
     ("a file is lost by going back", "inspect/run.blood", "    for f in back.forgotten { for x in f.files { s.inspector.late.files.push(x.clone()) } }\n", "", "chance"),
     ("a file is lost by going back twice", "inspect/run.blood", "    s.inspector.late.files = move files\n", "", "chance"),
-    ("a gamepad is lost by going back", "inspect/run.blood", "{ i.late.events.push(.PadAdded) }", "{}", "chance"),
+    ("a gamepad is lost by going back", "inspect/run.blood", "{ sack.add_event(mut i.late.events, .Pad(n), .PadAdded) }", "{}", "chance"),
     ("the window keeps its old size after going back", "inspect/run.blood", "{ i.late.resized = .Some(size) }\n}", "{}\n}", "chance"),
     ("the host keeps what was saved later", "inspect/run.blood", "    s.saves = s.run.cx.save.instead_of(later)\n", "", "chance"),
     ("a problem comes twice", "inspect/past.blood", "    c.problems = std.mem.replace(mut cx.problems, sack.Problems.new())\n", "", "chance"),

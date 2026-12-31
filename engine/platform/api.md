@@ -285,6 +285,9 @@ pub struct DesktopOptions {
     pub real_time: bool = false
     /// Plays without a sound device that anyone hears.
     pub silent: bool = false
+    /// How many players the keyboard and the mouse play, one after the other: F7 hands them to the next, and the picture
+    /// says who has them. For trying a game for several alone. A gamepad is a player of its own beside them.
+    pub players: u64 = 1
     pub script: Vec<Scripted> = []
     /// Does what happens in this recording as if the player did it, in the same frames. `play` puts it into `script`.
     pub hand: str = ""

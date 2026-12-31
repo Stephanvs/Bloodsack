@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 152
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 154
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -62,12 +62,22 @@ pub fn line_ends(text: str, mut out: Vec<LineEnd>)
 /// Where the player's buttons are in the save data. They are a `Vec<sack.Binding>`.
 pub const SAVED_BUTTONS: str = "gui.buttons"
 
+/// Where the buttons of a player are, when several play. The first one has those of a game for one.
+pub fn saved_buttons_of(p: sack.Player) -> str
+
+/// Whose buttons, when several play: `v.hint(JUMP, player: p)`.
+@derive(Copy)
+pub struct Whose { pub player: sack.Player = sack.EVERYBODY }
+
 /// How `v.controls` judges what the player chooses.
 @derive(Copy)
 pub struct Controls {
     /// The game shows its buttons all the time, as a farm or a card game does. A key that works the menus then
     /// does nothing else, and the page says so.
     pub in_menus: bool = false
+    /// When several play: whose buttons these are. The page has only the column for what they play on, and a row that
+    /// waits for a button hears nobody else.
+    pub player: sack.Player = sack.EVERYBODY
 }
 
 /// Whether the menus use this button: the arrows, W, A, S and D, Enter, Space, Tab and Escape, and on a pad the
@@ -83,7 +93,7 @@ pub fn View.controls<Msg>(mut v: View<Msg>, actions: [sack.Action], how: Control
 
 /// The button that does an action now, on the device in use, to put into a text: `[Space]`, which shows as a key.
 /// Empty when it has none.
-pub fn View.hint<Msg>(v: View<Msg>, a: sack.Action) -> str
+pub fn View.hint<Msg>(v: View<Msg>, a: sack.Action, whose: Whose = Whose {}) -> str
 ```
 
 ## `core.blood`: The part of a UI that knows nothing about a game's messages: the boxes of this frame, and what is kept between frames
@@ -1003,6 +1013,10 @@ pub fn Ui.asked<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, g: G
 /// Adds something the player did, for the next frame. A platform sends typed text, input methods and
 /// touches this way, and a test sends anything.
 pub fn Ui.send(mut u: Ui, move e: Event)
+
+/// The next `show` does not hear what these players press in this frame. For a press that has done something else
+/// already, such as the one with which somebody joins the game.
+pub fn Ui.hush(mut u: Ui, players: [sack.Player])
 
 /// Shows a short message at the bottom of the screen for a while.
 pub fn Ui.toast(mut u: Ui, key: str, seconds: f32 = 3.0)

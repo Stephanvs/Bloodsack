@@ -1,0 +1,341 @@
+/// Several players at one computer: who sits where, and the input of each one.
+///
+/// ```blood
+/// cx.input.seats = 4                             // up to four may sit down. Each presses a button
+///
+/// for p in cx.input.players() { w.new_boats.add(BoatKind { helm: Helm { player: p } }) }
+///
+/// let mine = input.of(helm.player)               // in a system: an `Input` again, so everything works with it
+/// if FIRE.pressed(mine) { shoot() }
+/// velocity.x = SPEED * mine.move_side()
+/// ```
+///
+/// A game for one player needs none of this: `cx.input` is what everybody does together. While nobody has taken a seat,
+/// `input.of(p)` is that too, so a game for two can be tried before it has a page on which the players sit down.
+///
+/// # Whose seat it is
+///
+/// A seat belongs to the device that sat down on it. When that gamepad is unplugged, the seat waits. It is there again with
+/// the first thing that the gamepad does. Another device gets the seat only while a page asks for that player with
+/// `cx.input.asks_for = p`, and only with A, Enter or Space. When the first gamepad comes back later and presses a button, it has
+/// its seat again. `engine/pages` does all of this for a game.
+namespace sack
+
+/// What somebody holds in their hands. Both kinds count from 1.
+@derive(Copy, Eq, Show, Dump)
+pub enum Device {
+    /// A keyboard with its mouse, and the screen for fingers.
+    Keys(u8)
+    /// A gamepad. One that comes back after it was unplugged has its old number, and no other one gets that. Where the computer
+    /// cannot tell two of them apart, each has a new number when it comes back.
+    Pad(u8)
+}
+
+/// One of the people who play at this computer. A component can hold it. The first one has the number 0, so
+/// `COLORS[bird.player.number]` is the colour of each.
+@derive(Copy, Eq, Show, Dump)
+pub struct Player { pub number: u64 = 0 }
+
+/// All players together: `input.of(sack.EVERYBODY)` is `input`. What takes a player as an option begins with it.
+pub const EVERYBODY: Player = Player { number: 0xffff_ffff_ffff_ffff }
+
+/// The most players at one computer.
+pub const MOST_PLAYERS: u64 = 8
+
+/// What some of the devices do. The rest is from a snapshot, until the run goes on: what was down then, and the buttons that
+/// were chosen.
+priv struct Heard { input: Input, was_down: Vec<Button> = [], bound: Vec<Binding> = [] }
+
+/// Where one player sits: the device that sat down, the one that plays now, and what that one does.
+priv struct Chair { owner: Device, device: Device, heard: Heard }
+
+/// A button that went down or came up in this frame.
+@derive(Copy)
+priv struct Act { device: Device, button: Button, down: bool }
+
+/// The seats that are taken, what the devices without a seat do while there are any, the input of nobody, and the gamepads that
+/// are there. The last two are about this frame.
+priv struct Table {
+    list: Vec<Chair> = []
+    others: Vec<Heard> = []
+    blank: Vec<Input> = []
+    plugged: Vec<u8> = []
+    acts: Vec<Act> = []
+    arrived: Vec<Player> = []
+}
+
+/// What one player does, as an `Input` of its own: `JUMP.pressed(input.of(p))`. It has the buttons that this player chose.
+/// For a player who does not sit here it is the input of nobody. While no seat is taken it is everybody's.
+pub fn Input.of(i: Input, p: Player) -> view Input from { i } {
+    if i.table.list.is_empty() || p == EVERYBODY { i } else if p.number < i.table.list.len() { i.table.list[p.number].heard.input } else { i.table.blank[0] }
+}
+
+/// Who plays, in the order in which they sat down. Empty while no seat is taken.
+pub fn Input.players(i: Input) -> Vec<Player> { [Player { number: n } for n in 0..i.table.list.len()] }
+
+/// What a player holds in their hands, or `.None` for one who does not sit here.
+pub fn Input.device(i: Input, p: Player) -> Option<Device> { if p.number < i.table.list.len() { .Some(i.table.list[p.number].device) } else { .None } }
+
+/// Whether the gamepad of a player is gone. The player keeps the seat.
+pub fn Input.is_away(i: Input, p: Player) -> bool { p.number < i.table.list.len() && !is_there(i.table, i.table.list[p.number].device) }
+
+priv fn is_there(t: Table, d: Device) -> bool { if d is .Pad(n) { t.plugged.contains(n) } else { true } }
+
+/// Who sat down in this frame, also on a seat that waited. A page passes over the press with which they did.
+pub fn Input.arrived(i: Input) -> Vec<Player> { i.table.arrived.clone() }
+
+/// The devices on which a button went down in this frame, or one of the mouse came up. So a game knows who pressed `Play`.
+pub fn Input.who_pressed(i: Input) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for a in i.table.acts { if (a.down || a.button >= Button.MouseLeft && a.button <= Button.MouseMiddle) && !out.contains(a.device) { out.push(a.device) } }
+    out
+}
+
+/// The numbers of the gamepads that are there.
+pub fn Input.gamepads(i: Input) -> view Vec<u8> from { i } { i.table.plugged }
+
+/// Changes the input of one player, such as their buttons: `cx.input.edit(p) { mut x => x.rebind(JUMP, [.K]) }`. Says whether
+/// that player sits here.
+pub fn Input.edit(mut i: Input, p: Player, change: (mut Input) -> ()) -> bool {
+    if p.number >= i.table.list.len() { return false }
+    change(mut i.table.list[p.number].heard.input)
+    true
+}
+
+/// Lets a device sit down, as a button on it would: on its own seat, or on a new one while there are fewer than `seats`. Says
+/// whether it sits now. For the one who pressed `Play`: see `who_pressed`.
+pub fn Input.sit_down(mut i: Input, d: Device) -> bool {
+    if has_seat(i, d) { return true }
+    for n in 0..i.table.list.len() {
+        if i.table.list[n].owner != d { continue }
+        seat(mut i, n, d)
+        return true
+    }
+    let n = i.table.list.len()
+    if n >= std.num.min(i.seats, MOST_PLAYERS) { return false }
+    if i.table.blank.is_empty() { i.table.blank.push(Input {}) }
+    // Until now everybody was without a seat.
+    if n == 0 {
+        let table = std.mem.replace(mut i.table, Table {})
+        let all = i.clone()
+        i.table = move table
+        i.table.others = [Heard { input: move all }]
+    }
+    i.table.list.push(Chair { owner: d, device: d, heard: Heard { input: Input { bindings: i.bindings.clone() } } })
+    seat(mut i, n, d)
+    true
+}
+
+/// Lets a device without a seat play for somebody whose gamepad is gone. Says whether it does. For a tap on the name of that player.
+pub fn Input.stand_in(mut i: Input, p: Player, d: Device) -> bool {
+    if !i.is_away(p) || has_seat(i, d) { return false }
+    seat(mut i, p.number, d)
+    true
+}
+
+/// Takes a player's seat away. Those who sat down later move up, so do it before the game begins.
+pub fn Input.stand_up(mut i: Input, p: Player) {
+    if p.number >= i.table.list.len() { return }
+    let _ = i.table.list.remove(p.number) catch { std.NotFound { .. } => return }
+    i.table.arrived.clear()
+    if i.table.list.is_empty() { i.table.others.clear() } else { sort_others(mut i) }
+}
+
+/// Takes all seats away. The game is one for everybody together again.
+pub fn Input.clear_seats(mut i: Input) {
+    i.table.list.clear()
+    i.table.others.clear()
+    i.table.arrived.clear()
+}
+
+/// Whose events these are when nobody says so.
+pub fn InputEvent.usual_device(e: InputEvent) -> Device {
+    match e {
+        .Down(b) | .Up(b) => if b.is_pad() { .Pad(1) } else { .Keys(1) }
+        .Stick { .. } | .PadAdded | .PadRemoved => .Pad(1)
+        _ => .Keys(1)
+    }
+}
+
+/// Adds an event of a device to those of a frame, with `InputEvent.From` in front of it where it would not be clear whose
+/// it is. For a host, and for a test.
+pub fn add_event(mut events: Vec<InputEvent>, device: Device, e: InputEvent) {
+    let speaks: Option<Device> = .None
+    for x in events { if x is .From(d) { speaks = .Some(d) } }
+    if (speaks ?? e.usual_device()) != device || speaks.is_some() && speaks != Option.Some(device) { events.push(.From(device)) }
+    events.push(e)
+}
+
+/// Adds the events of another frame, each still from its own device.
+pub fn add_events(mut events: Vec<InputEvent>, more: Vec<InputEvent>) {
+    let speaks: Option<Device> = .None
+    for e in more { if e is .From(d) { speaks = .Some(d) } else { add_event(mut events, speaks ?? e.usual_device(), e) } }
+}
+
+priv fn has_seat(i: Input, d: Device) -> bool { i.table.list.any { s => s.device == d } }
+
+/// The one way onto a seat. What the device before held is let go, and the seat has what the new one does now.
+priv fn seat(mut i: Input, n: u64, d: Device) {
+    i.table.list[n].device = d
+    i.table.arrived.push(Player { number: n })
+    let now = Does.of(i)
+    let was = i.table.list[n].heard.input.down.clone()
+    now.give(mut i.table.list[n].heard.input, d is .Keys(_)) { x => x == d }
+    let_go_since(mut i.table.list[n].heard.input, was, i.table.list[n].heard.input.bindings.clone())
+    sort_others(mut i)
+}
+
+/// Those without a seat have what their devices do. Nobody lets go of anything because somebody sat down, so no hook may think
+/// later that it was down for the others.
+priv fn sort_others(mut i: Input) {
+    let sit = [s.device for s in i.table.list]
+    let now = Does.of(i)
+    for o in mut i.table.others {
+        let moved = o.input.down.clone()
+        now.give(mut o.input, true) { x => !sit.contains(x) }
+        moved.retain { b => !o.input.down.contains(b) }
+        o.input.seen_down.retain { b => !moved.contains(b) }
+        o.input.seen_frame.retain { b => !moved.contains(b) }
+    }
+}
+
+/// What all devices do at this moment.
+priv struct Does { holds: Vec<Hold>, sticks: Vec<Sticks>, pointer: math.Vec2, fingers: Vec<Finger> }
+
+priv fn Does.of(i: Input) -> Does { Does { holds: i.holds.clone(), sticks: i.sticks.clone(), pointer: i.pointer, fingers: i.fingers.clone() } }
+
+/// Gives `x` what those devices do that `mine` says yes to. With `keys` the mouse and the fingers are among them.
+priv fn Does.give(d: Does, mut x: Input, keys: bool, mine: (Device) -> bool) {
+    x.holds = d.holds.filter { h => mine(h.device) }
+    x.down = []
+    for h in x.holds { if !x.down.contains(h.button) { x.down.push(h.button) } }
+    x.sticks = d.sticks.filter { s => mine(s.device) }
+    x.left = furthest(x.sticks, .Left)
+    x.right = furthest(x.sticks, .Right)
+    x.pad = !keys
+    if keys { x.pointer = d.pointer }
+    x.fingers = if keys { d.fingers.clone() } else { [] }
+}
+
+/// What a press does about the seats, before anybody hears of it.
+priv fn take_seat(mut i: Input, d: Device, b: Button) {
+    if has_seat(i, d) { return }
+    if i.table.list.any({ s => s.owner == d }) {
+        let _ = i.sit_down(d)
+        return
+    }
+    // While a page asks for somebody, nobody sits down beside them.
+    if i.is_away(i.asks_for) {
+        if b == .PadSouth || b == .Enter || b == .Space { let _ = i.stand_in(i.asks_for, d) }
+        return
+    }
+    // These are for the page or the window, and not for whoever wants to play.
+    if b != .Escape && (b < .F1 || b > .F12) { let _ = i.sit_down(d) }
+}
+
+/// Hands an event of a device to whoever sits there, or to those without a seat.
+priv fn tell_seat(mut i: Input, d: Device, e: InputEvent) {
+    // A gamepad that does something is there, whether anybody has said so or not.
+    if d is .Pad(n) {
+        if e is .PadRemoved { i.table.plugged.retain { x => x != n } } else if !i.table.plugged.contains(n) { i.table.plugged.push(n) }
+        i.pads = i.table.plugged.len()
+    }
+    if e is .Down(b) { take_seat(mut i, d, b); i.table.acts.push(Act { device: d, button: b, down: true }) }
+    if e is .Up(b) { i.table.acts.push(Act { device: d, button: b, down: false }) }
+    // A host may let go of the buttons before it says that the gamepad is gone.
+    let cut = e is .PadRemoved && i.table.acts.any({ a => a.device == d && !a.down })
+    if cut { interrupt(mut i) }
+    let sits = has_seat(i, d)
+    for s in mut i.table.list {
+        if s.device != d && e != .FocusLost { continue }
+        input_hear(mut s.heard.input, d, e)
+        if cut { interrupt(mut s.heard.input) }
+    }
+    for o in mut i.table.others {
+        if sits && e != .FocusLost { continue }
+        input_hear(mut o.input, d, e)
+        if cut { interrupt(mut o.input) }
+    }
+}
+
+/// Says which pad each rumble is for. One for a player who has no pad in their hands goes nowhere.
+priv fn rumbles_of(i: Input, all: Vec<Rumble>) -> Vec<Rumble> {
+    let out: Vec<Rumble> = []
+    for r in all {
+        let one = r
+        if r.player != EVERYBODY && !i.table.list.is_empty() {
+            let Option.Some(Device.Pad(n)) = i.device(r.player) else { continue }
+            if i.is_away(r.player) { continue }
+            one.pad = n
+        }
+        out.push(one)
+    }
+    out
+}
+
+/// Whether anybody does `asks`, each with their own buttons. Those without a seat have the ones of the whole.
+priv fn anybody(i: Input, a: Action, asks: (Input, Vec<Button>) -> bool) -> bool {
+    if i.table.list.is_empty() { return asks(i, i.buttons_for(a)) }
+    for s in i.table.list { if asks(s.heard.input, s.heard.input.buttons_for(a)) { return true } }
+    for o in i.table.others { if asks(o.input, i.buttons_for(a)) { return true } }
+    false
+}
+
+priv fn save_heard(h: Heard, mut out: Saver) fails { BadSnapshot } {
+    save_part(mut out, "down", h.input.down)?
+    save_part(mut out, "bindings", h.input.bindings)?
+    put_kept(h.input, mut out)?
+}
+
+/// `now` are the buttons that the player of today has chosen, if the seat is taken today.
+priv fn load_heard(mut from: Loader, now: Option<Vec<Binding>>) -> Heard fails { BadSnapshot } {
+    let was_down: Vec<Button> = load_part(mut from, "down")?
+    let bound: Vec<Binding> = load_part(mut from, "bindings")?
+    let input = Input { bindings: bound.clone() }
+    if now is .Some(own) { input.bindings = own.clone() }
+    take_kept(mut input, mut from)?
+    Heard { input, was_down, bound }
+}
+
+/// Who sits where belongs to the run, with the presses that a step has yet to see. What is held down belongs to the device, and
+/// the chosen buttons to the player at this computer.
+impl Kept for Table {
+    fn put(x: Table, mut out: Saver) fails { BadSnapshot } {
+        save_part(mut out, "seats", [(s.owner, s.device) for s in x.list])?
+        for s in x.list { save_heard(s.heard, mut out)? }
+        for o in x.others { save_heard(o, mut out)? }
+    }
+    fn take(mut x: Table, mut from: Loader) fails { BadSnapshot } {
+        let devices: Vec<(Device, Device)> = load_part(mut from, "seats")?
+        if devices.len() > MOST_PLAYERS { fail BadSnapshot { at: "Input.table", why: "the snapshot has ${devices.len()} players, and there are at most $MOST_PLAYERS" } }
+        let now = std.mem.take(mut x.list)
+        for n in 0..devices.len() {
+            let own: Option<Vec<Binding>> = if n < now.len() && !from.same_player() { .Some(now[n].heard.input.bindings.clone()) } else { .None }
+            let heard = load_heard(mut from, own)?
+            x.list.push(Chair { owner: devices[n].0, device: devices[n].1, heard })
+        }
+        x.others = if devices.is_empty() { [] } else { [load_heard(mut from, .None)?] }
+        if x.blank.is_empty() && !x.list.is_empty() { x.blank.push(Input {}) }
+        x.acts = []
+        x.arrived = []
+    }
+    fn look_around(mut x: Table, other: Table) { x.plugged = other.plugged.clone() }
+    fn form(probe: Option<Table>, mut out: Shapes) { out.put("sack.Table: owners and devices, and for each and for the others the buttons that are down, the chosen ones, and an Input ") }
+}
+
+/// After a snapshot: each seat has what its device does now, and hears of what was let go in between.
+priv fn sit_again(mut i: Input) {
+    let now = Does.of(i)
+    let sit = [s.device for s in i.table.list]
+    for s in mut i.table.list {
+        let d = s.device
+        now.give(mut s.heard.input, d is .Keys(_)) { x => x == d }
+        heard_since(mut s.heard)
+    }
+    for o in mut i.table.others {
+        now.give(mut o.input, true) { x => !sit.contains(x) }
+        heard_since(mut o)
+    }
+}
+
+priv fn heard_since(mut h: Heard) { let_go_since(mut h.input, std.mem.take(mut h.was_down), std.mem.take(mut h.bound)) }
