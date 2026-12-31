@@ -180,7 +180,7 @@ FILES = {
 # Packages whose doc quotes whole programs, and where those are.
 PROGRAMS = {
     "anim": ["examples/walkers/guide_sprite.blood", "examples/walkers/guide_import.blood", "examples/walkers/guide_reach.blood"],
-    "nav": ["examples/nav_check/guide_jump.blood", "examples/nav_check/guide_door.blood", "examples/nav_check/guide_patrol.blood"],
+    "nav": ["examples/nav_check/guide_jump.blood", "examples/nav_check/guide_door.blood", "examples/nav_check/guide_patrol.blood", "examples/nav_check/guide_siege.blood"],
 }
 
 TYPE_START = re.compile(r"pub (linear )?(struct|enum|trait|service)\b|pub extern service\b")

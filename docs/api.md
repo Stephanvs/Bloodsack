@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 157 types and 422 functions, in the namespace `sack`.
+Every game has it. These are its 157 types and 425 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -495,7 +495,7 @@ pub fn each3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, b: Store<B>
 pub fn each4<A: Storable, B: Storable, C: Storable, D: Storable>(mut a: Store<A>, b: Store<B>, c: Store<C>, d: Store<D>, f: (Id, mut A, B, C, D) -> ())
 
 /// Every entity that has an `A` and a `B`. The closure may change both.
-pub fn both<A: Storable, B: Storable>(mut a: Store<A>, mut b: Store<B>, f: (Id, mut A, mut B) -> ())
+pub fn both2<A: Storable, B: Storable>(mut a: Store<A>, mut b: Store<B>, f: (Id, mut A, mut B) -> ())
 
 /// Every entity that has an `A`, a `B` and a `C`. The closure may change the `A` and the `B`.
 pub fn both3<A: Storable, B: Storable, C: Storable>(mut a: Store<A>, mut b: Store<B>, c: Store<C>, f: (Id, mut A, mut B, C) -> ())
@@ -1129,12 +1129,16 @@ pub struct Sprite {
     pub layer: i32 = 0
     /// The part of the image that shows, such as one frame of a sheet.
     pub area: Area = Area {}
-    /// 1 is one pixel a world unit. A negative number mirrors it. In a game in metres it is 1 divided by the pixels
-    /// that make a metre: `math.Vec2.splat(1.0 / 48.0)` shows a picture of 48 pixels one metre wide.
+    /// 1 is one pixel a world unit. A negative number mirrors it. In a game in metres write how many pixels make a metre:
+    /// `scale: sack.pixels(48.0)` shows a picture of 48 pixels one metre wide.
     pub scale: math.Vec2 = math.Vec2.ONE
     /// Adds its light instead of covering what is behind it.
     pub adds: bool = false
 }
+
+/// The `Sprite.scale` with which so many pixels are one metre. It may stand in the default of a field, where a division may
+/// not. With a number that is not above 0 the picture has one pixel a metre.
+pub fn pixels(per_metre: f32) -> math.Vec2
 
 /// Where a 3D thing is, how it is turned and how big it is. `+Y` is up. One that is not turned faces along `+Z`, as a
 /// model from a glTF file and a character of `anim` do.
@@ -1922,8 +1926,9 @@ pub fn Problems.pass_on(mut p: Problems, from: str, lines: [str])
 ```blood
 /// How `sack.try_game` tries a game.
 pub struct Trial {
-    /// How many frames it plays.
-    pub frames: u64 = 240
+    /// How many frames it plays. 3,600 are a minute of the game, less its pauses, so what a game does late is tried too. That
+    /// takes a few seconds at most, but longer with thousands of things that push each other: such a game gives fewer.
+    pub frames: u64 = 3600
     /// The seed of the game and of the input.
     pub seed: u64 = 1
     /// Whether the game must go on from a snapshot. Say no while a module in it cannot be saved.
@@ -2101,7 +2106,8 @@ pub enum InputEvent {
     Up(Button)
     /// Pixels from the top left corner of the view.
     Pointer(math.Vec2)
-    /// Pixels the mouse travelled while the cursor is captured. The pointer stays where it is.
+    /// Pixels the mouse travelled while the cursor is captured. The pointer stays where it is. No window sends it while the cursor
+    /// is free, and neither does a test.
     Travel(math.Vec2)
     /// One character of typed text, or 8 for Backspace. Only while `Window.typing` is on.
     Typed(u32)
@@ -2171,7 +2177,9 @@ pub fn Input.came_up(i: Input, b: Button) -> bool
 /// stays held. A bow that shoots when the button is let go asks this first.
 pub fn Input.interrupted(i: Input) -> bool
 
-/// Pointer travel since this hook last ran. Works while the cursor is locked.
+/// How far the mouse went since this hook last ran, in pixels, for looking around. A cursor that nobody holds stops at the edge
+/// of the window. So hold it: `cursor: .Captured` in the `pages.Look`, or `cx.window.cursor = .Captured`. A test moves the mouse with
+/// `t.send(.Travel(math.Vec2.new(40.0, 0.0)))`.
 pub fn Input.pointer_delta(i: Input) -> math.Vec2
 pub fn Input.scroll(i: Input) -> f32
 
@@ -2731,6 +2739,15 @@ pub struct Sound { pub path: str }
 @derive(Eq, Show, Dump)
 pub struct Model { pub path: str }
 
+/// Any other file, such as a level, a table or a text: `const LEVEL: sack.Asset = sack.Asset { path: "first.level" }`.
+/// `cx.files.read(LEVEL)` brings it, and `sack check` looks whether it is there.
+@derive(Eq, Show, Dump)
+pub struct Asset {
+    pub path: str
+    /// The game can do without it, such as a list of mods. Otherwise `cx.problems` names a file that is not there.
+    pub optional: bool = false
+}
+
 /// One sound a system asked for this frame.
 pub struct Cue {
     pub sound: Sound
@@ -2989,12 +3006,6 @@ pub struct FileHow {
     pub baked: str = ""
 }
 
-/// How a game reads a file.
-pub struct FileRead {
-    /// The game can do without it, such as a list of mods. Otherwise `cx.problems` names a file that is not there.
-    pub optional: bool = false
-}
-
 /// The files a game asked for. Paths use `/` and start at the game's asset folder.
 pub struct Files {
     // private state
@@ -3016,10 +3027,19 @@ pub fn Files.is_watched(f: Files) -> bool
 /// missing there is no mistake of the game, so a package that loads files keeps it out of `cx.problems`.
 pub fn Files.has_folder(f: Files) -> bool
 
-/// The file at `path`, or `.None` while it is on its way. The first call asks for it. It stays here
-/// until `forget`, so later calls read nothing again. One that cannot be read is named in `cx.problems`, unless the game
-/// says that it can do without: `files.read("mods.txt", optional: true)`.
-pub fn Files.read(mut f: Files, path: str, how: FileRead = FileRead {}) -> Option<view File> from
+/// The file that a constant names, or `.None` while it is on its way: `cx.files.read(LEVEL)`. The first call asks for it. It
+/// stays here until `forget`, so later calls read nothing again. One that cannot be read is named in `cx.problems`, unless
+/// it is `optional`. Text and data come this way, because Blood has no `include`.
+pub fn Files.read(mut f: Files, asset: Asset) -> Option<view File> from
+
+/// Says that a file is there and makes no sense, such as a level with a mistake. From then on `read` answers with `why`, as
+/// for one that is not there, `missing` names it, and `cx.problems` says why. When somebody corrects the file, `read` brings
+/// it again.
+pub fn Files.refuse(mut f: Files, asset: Asset, why: str)
+
+/// The files that `read` was asked for and that are of no use: they are not there, or `refuse` was called for them. Those that are
+/// `optional` are not among them. A loading page names them: `pages.progress(w.store).with(cx.files)`.
+pub fn Files.missing(f: Files) -> Vec<str>
 
 /// Like `read`, and hands the file over when it is there. A call after that reads it again. It is for packages that load
 /// files, which say themselves what they lack.
@@ -3030,8 +3050,8 @@ pub fn Files.take(mut f: Files, path: str, how: FileHow = FileHow {}) -> Option<
 /// it when the answer is another one than before.
 pub fn Files.look(mut f: Files, path: str) -> Option<u64>
 
-/// Drops the file at `path`, so the next `read` asks for it again.
-pub fn Files.forget(mut f: Files, path: str)
+/// Drops a file, so the next `read` asks for it again.
+pub fn Files.forget(mut f: Files, asset: Asset)
 
 /// How many files are still on their way. A loading screen waits for 0.
 pub fn Files.waiting(f: Files) -> u64
@@ -3104,7 +3124,7 @@ pub struct Hand {
     pub keys: u8 = 0
 }
 
-/// Input arrives at the start of the next frame.
+/// Input arrives at the start of the next frame. What no window would send now does not arrive, and `t.problems()` says why.
 pub fn Sim.send<G>(mut t: Sim<G>, e: InputEvent, by: Hand = Hand {})
 pub fn Sim.hold<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
 pub fn Sim.release<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})

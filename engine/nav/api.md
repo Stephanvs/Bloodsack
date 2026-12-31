@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Navigation and game AI for 2D and 3D games. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 131
+Navigation and game AI for 2D and 3D games. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 136
 functions of the package, in the namespace `nav`.
 
 | File | What it holds |
@@ -592,6 +592,13 @@ pub struct Cell { pub x: u32, pub y: u32 }
 /// Shorthand for a cell.
 pub fn Cell.at(x: u32, y: u32) -> Cell
 
+/// The cell that a place is in. The grid begins at the origin, and its cells are `size` wide. A place to the left of the grid or
+/// below it is in a cell that no grid has, so `Grid.open` says no.
+pub fn Cell.of(p: math.Vec2, size: f32 = 1.0) -> Cell
+
+/// The middle of a cell.
+pub fn Cell.middle(c: Cell, size: f32 = 1.0) -> math.Vec2
+
 /// How many neighbours a step can reach.
 @derive(Copy, Eq, Show, sack.Dump)
 pub enum Moves { Four, Eight }
@@ -699,6 +706,17 @@ pub fn Flow.next(f: Flow, c: Cell) -> Option<Cell>
 
 /// The unit direction to walk in from here. Zero at a goal and where no goal can be reached.
 pub fn Flow.direction(f: Flow, c: Cell) -> math.Vec2
+
+/// The unit direction to walk in from a place: towards the middle of the next cell on the way, and in the goal's own cell towards its
+/// middle. Zero where no goal can be reached. The cells are `size` wide.
+pub fn Flow.way(f: Flow, p: math.Vec2, size: f32 = 1.0) -> math.Vec2
+
+/// Whether a body that is `2 * half` wide and high has room at a place: every cell that it touches is open.
+pub fn Grid.fits(g: Grid, p: math.Vec2, half: f32, size: f32 = 1.0) -> bool
+
+/// Where a body that is `2 * half` wide and high ends when it goes from a place by a step. It stops at a wall and slides along it,
+/// however long the step is: `t.pos = grid.slide(t.pos, v.scale(time.dt), 0.3)`. One that stands in a wall already walks out.
+pub fn Grid.slide(g: Grid, from: math.Vec2, by: math.Vec2, half: f32, size: f32 = 1.0) -> math.Vec2
 ```
 
 ## `crowd.blood`: Making room for each other
@@ -745,7 +763,7 @@ pub struct Manners {
 
 /// A wall that one mover must not cross. The mover's centre may touch it, so it already keeps the body's radius from
 /// the real wall, as the edge of a mesh does.
-@derive(Copy)
+@derive(Copy, sack.Dump)
 pub struct Fence {
     /// The mover's place in the list of movers.
     pub who: u32
@@ -765,8 +783,10 @@ pub fn avoid(movers: Vec<Mover>, dt: f32, manners: Manners = Manners {}) -> Vec<
 /// `avoid` between walls. `fences` is sorted by mover. Nobody is pushed through a wall, whoever is in the way.
 pub fn avoid_fenced(movers: Vec<Mover>, fences: Vec<Fence>, dt: f32, manners: Manners) -> Vec<math.Vec2>
 
-/// Movers with the memory that avoiding each other needs. `Crowd.new` makes one. In every step: `clear`, `add` each mover,
-/// `choose_all`, and read `chosen`. After the first steps it asks for no more memory.
+/// Movers with the memory that avoiding each other needs, as a field of a world: `pub crowd: nav.Crowd = nav.Crowd.new()`. In
+/// every step: `clear`, `add` each mover, `choose_all`, and read `chosen`. After the first steps it asks for no more memory.
+/// The comment of the package has a whole game with one.
+@derive(sack.Saved)
 pub struct Crowd {
     /// The velocities that `choose_all` found, in the order the movers were added in.
     pub chosen: Vec<math.Vec2> = []

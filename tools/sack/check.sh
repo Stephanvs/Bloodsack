@@ -53,7 +53,7 @@ plays() {
 	stage runs/again Play "${lost}tap Enter\nstep 30\n"
 	[ "$(number runs/again missed)" -eq 0 ] || wrong "Again does not begin anew"
 	stage runs/caught Play "$begin$1"
-	[ "$(number runs/caught best)" -gt 0 ] && grep -q best "$saves" || wrong "a star was caught, and no best score is saved"
+	[ "$(number runs/caught caught)" -gt 0 ] && grep -q best "$saves" || wrong "a star was caught, and no best score is saved"
 }
 
 # Goes through every page with the keyboard, as somebody does who has the game for the first time.

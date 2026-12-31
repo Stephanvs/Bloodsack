@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 121
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 122
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -31,6 +31,7 @@ functions of the package, in the namespace `assets`.
 | `load` | The way of one asset from a wish to a value: its files are asked for, compared, read and decoded |
 | `plan` | What a store plans for the graphics card, and what a renderer really takes from it |
 | `room` | The room under `Assets.limit`: who gets it, and who makes way |
+| `solid` | A loaded model as plain triangles, for whatever has to know where it is solid |
 
 ## `store.blood`: The store: handles, loading, changes, memory
 
@@ -1446,4 +1447,20 @@ pub fn Assets.size(a: Assets) -> u64
 /// longest first. It spares what is in use, because the graphics card may still read it. Says how many
 /// bytes it freed. With `Assets.limit` set the store calls it by itself.
 pub fn Assets.trim(mut a: Assets, limit: u64) -> u64
+```
+
+## `solid.blood`: A loaded model as plain triangles, for whatever has to know where it is solid
+
+```blood
+/// All triangles of a model, each in the place of its node, as the picture shows them: the corners, and three numbers of
+/// corners for each triangle. The physics makes ground of them, which a package that reads files does not know:
+///
+/// ```blood
+/// let (points, corners) = model.triangles()
+/// if space.add_triangles(points, corners) is .Some(shape) { .. phys3.Collider { shape } .. }
+/// ```
+///
+/// Lengths are those of the file, so the entity has a `Transform3.scale` of 1. What bends with a skeleton is left out, and so are
+/// lines and points.
+pub fn Model.triangles(m: Model) -> (Vec<math.Vec3>, Vec<u32>)
 ```

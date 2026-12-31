@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 148
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 151
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -777,7 +777,7 @@ pub fn Ground.sampled(half: f32, side: u32, height: (f32, f32) -> f32) -> Ground
 ## `library.blood`: Finished effects
 
 ```blood
-/// Every effect of the library.
+/// Every effect of the library. Those whose comment begins with `2D.` are flat, and the others fill space.
 pub fn library() -> Vec<Effect>
 
 /// A small wood fire with flames, embers, smoke and the light it casts.
@@ -799,7 +799,7 @@ pub fn snow() -> Effect
 pub fn firework() -> Effect
 
 /// A blast: a flash, a ball of fire that cools to smoke, a ring over the ground, and debris that
-/// drags smoke behind it.
+/// drags smoke behind it. In a flat game, and in one seen from above, take `blast`.
 pub fn explosion() -> Effect
 
 /// A standing gate: motes stream around its rim, spiral inward, and light wells up in the middle.
@@ -826,6 +826,10 @@ pub fn slash_hit() -> Effect
 
 /// 2D. The reward for taking a coin: a ring of stars that spreads, slows and falls, and glitter.
 pub fn pickup() -> Effect
+
+/// 2D. A blast as seen from above, about three units wide: a flash, a ring, fire that cools to smoke, and sparks to all sides. Nothing
+/// falls, because a game seen from above has no down.
+pub fn blast() -> Effect
 ```
 
 ## `orders.blood`: What a stage hands to a graphics card that plays its particles
@@ -1189,6 +1193,9 @@ pub struct Sight {
 /// typical speed.
 pub fn Flat.reach(f: Flat) -> f32
 
+/// Whether it lies in the plane of a 2D game: `Effect.space` is `.Two`.
+pub fn Flat.is_flat(f: Flat) -> bool
+
 /// Whether births never end by themselves, as those of a torch.
 pub fn Flat.is_endless(f: Flat) -> bool
 
@@ -1254,6 +1261,10 @@ pub fn Stage.name(s: Stage, kind: Kind) -> str
 /// Plays an effect once at a place. It is gone when its last particle is. An effect without an end
 /// plays on until `stop_all`.
 pub fn Stage.burst(mut s: Stage, kind: Kind, place: sack.Transform3, params: Params = Params {})
+
+/// `burst` in a 2D game: `stage.burst2(blast, t.pos)`. One that has a direction, such as `slash_hit`, goes to `+X`. Turn it with
+/// `burst` and a `sack.Transform3`.
+pub fn Stage.burst2(mut s: Stage, kind: Kind, pos: math.Vec2, params: Params = Params {})
 
 /// Plays an effect as if it had started `seconds` ago, for a cut in a film or a door that opens on a
 /// fire that burns. It costs no more than the longest life in the effect.

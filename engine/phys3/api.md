@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 45 types and 143
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 45 types and 145
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -723,6 +723,10 @@ pub struct Mover {
 /// A character with this outline.
 pub fn Mover.of(shape: Shape) -> Mover
 
+/// How far the ground is below the place of a mover that stands on it. That place is the middle of its body, and the place of a
+/// character from a file is between its feet: `f.feet = m.feet()` puts a `figure.Figure` on the ground, also when it crouches.
+pub fn Mover.feet(m: Mover) -> f32
+
 /// Moves a character that stands at `pos` by one step and answers where it is then. `pos` is the middle of
 /// its shape, and up is `+Y`.
 ///
@@ -999,6 +1003,11 @@ pub fn Space.numbered(number: u8) -> Space
 
 /// Adds a triangle mesh, to use as `Shape.Mesh { id }`.
 pub fn Space.add_mesh(mut s: Space, move mesh: Mesh) -> MeshId
+
+/// Makes triangles solid in one call, such as those of a loaded model or of ground that the game draws itself: the corners, and three
+/// numbers of corners for each triangle, as `assets.Model.triangles` answers them. The shape is for a `Collider` on a body that is
+/// `Body.fixed()`. `None` when no triangle has an area, and `problems()` says so. Its triangles are solid from their anticlockwise side.
+pub fn Space.add_triangles(mut s: Space, points: [math.Vec3], corners: [u32]) -> Option<Shape>
 
 /// Adds a height field, to use as `Shape.Field { id }`.
 pub fn Space.add_field(mut s: Space, move field: Field) -> FieldId

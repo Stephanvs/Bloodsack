@@ -35,7 +35,7 @@ A moment holds the input of the whole run, because a run can only be built from 
 
 ## Files
 
-- A game asks with `cx.files.read("levels/one.txt")`. A thread of the host reads the file, and the answer is part of a later frame.
+- A game asks with `cx.files.read(LEVEL)`, where `LEVEL` is a `sack.Asset`. A thread of the host reads the file, and the answer is part of a later frame.
 - The asset folder is `assets` beside the program, or else `assets` in the working folder.
 - Nothing outside that folder can be read. A path with `..`, a drive or a leading `/` is refused, and so is a link that leads out.
 - A name must have the same capitals as the file. Windows would find it anyway, and Linux would not.

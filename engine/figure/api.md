@@ -29,6 +29,10 @@ pub struct Figure {
     /// they do not slide, also for a character that `Transform3.scale` makes large or small. Below 0 it walks backwards.
     /// 0 plays the clip at its own speed.
     pub pace: f32 = 0.0
+    /// How far the feet are below the place of the entity, in metres. A character in a file has its place between its feet, and a
+    /// body of `phys3` has it in the middle, so on one entity the character would float: `f.feet = m.feet()`, where `m` is its
+    /// `phys3.Mover`. 0.9 is right for one of 1.8 metres.
+    pub feet: f32 = 0.0
     /// The animation underneath, for what a clip alone cannot do: layers, reaching, marks. `anim` explains it.
     pub animator: anim.Animator = anim.Animator { rig: anim.RigId {} }
     /// What it plays now. `again` and `ended` are the way to it.

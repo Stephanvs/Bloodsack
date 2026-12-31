@@ -97,7 +97,7 @@ fn haunt(mut problems: sack.Problems) {
     for i in 0..5 { problems.note("ghosts", "number $i was refused, because it is not alive. Give it a body, or take it off the list of ghosts") }
 }
 """
-    for old, new in (("rng.range(-320.0, -200.0)", "rng.range(-320.0, -200.0) + (std.perf.now_ns() % 9).to_f32()"),
+    for old, new in (("rng.range(-8.0, -5.0)", "rng.range(-8.0, -5.0) + (std.perf.now_ns() % 9).to_f32()"),
                      ("        System_for_draw_basket(w, mut cx)\n", "        System_for_haunt(w, mut cx)\n"), ("score.caught += 1\n", "score.caught += 2\n")):
         if old not in game:
             wrong.append(f"the new game has no `{old.strip()}` any more, so this script needs another place for its mistake")
@@ -184,9 +184,9 @@ test "five stars can still be caught" {
     if code != 0 or "ok: 5 tests pass" not in out or "ok: all is well" not in out:
         return [f"a game that keeps its run must be in order, and `sack check` ended with {code}:\n{out}"]
     game = read(f"{folder}/game/game.blood")
-    if game.count("abs() < 80.0") != 1:
+    if game.count("abs() < 2.0") != 1:
         return ["the new game catches its stars in another way, so this script needs another place for its fault"]
-    write(f"{folder}/game/game.blood", game.replace("abs() < 80.0", "abs() < 0.0"))
+    write(f"{folder}/game/game.blood", game.replace("abs() < 2.0", "abs() < 0.0"))
     code, out = sack(program, folder, "play", "--steps", "20000", "--seeds", "2")
     if code != 1 or not out.count("The old run does not win any more.") == 1 or "Nobody won in " not in out:
         return [f"without a star to catch `sack play` must say what stopped it. It ended with {code}:\n{out}"]
@@ -528,16 +528,16 @@ fn count_to(n: u64, start: u64) -> u64 {
 }
 
 @derive(System)
-fn brood(mut score: Score) { if count_to(100000, score.caught) == 7 { score.best += 1 } }
+fn brood(mut score: Score) { if count_to(100000, score.caught) == 7 { score.missed += 1 } }
 
 @derive(System)
-fn ponder(mut score: Score) { if count_to(300000, score.caught) == 7 { score.best += 1 } }
+fn ponder(mut score: Score) { if count_to(300000, score.caught) == 7 { score.missed += 1 } }
 
 @derive(System)
 fn hoard(mut score: Score) {
     let all: Vec<Vec<u64>> = Vec.with_capacity(1000)
     for i in 0..1000u64 { all.push([i, i]) }
-    if all.len() == 7 { score.best += 1 }
+    if all.len() == 7 { score.missed += 1 }
 }
 
 @derive(System)

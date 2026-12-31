@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 136
+Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 137
 functions of the package, in the namespace `worlds`.
 
 | File | What it holds |
@@ -211,7 +211,8 @@ pub struct TilePlan {
     pub grid: GridKind = GridKind.Square
     pub cell: math.Vec2 = math.Vec2.ONE
     pub legend: Vec<Sign> = []
-    /// The top row first. The lower left sign is the cell `(0, 0)`.
+    /// The top row first. The lower left sign is the cell `(0, 0)`. A space is an empty cell, and every other sign needs its
+    /// entry in `legend`.
     pub rows: Vec<str> = []
 }
 
@@ -518,7 +519,8 @@ pub fn Level.len(l: Level) -> u64
 ///
 /// These types can stand in a level: numbers, `bool`, `str`, `math.Vec2`, `math.Vec3`, `math.Quat`,
 /// `sack.Color`, `sack.Id` as `@name`, enums, structs, and `Option` and `Vec` of any of them. A field of
-/// another type, and a struct whose fields are private, such as `sack.Timer`, keeps its default.
+/// another type, and a struct whose fields are private, such as `sack.Timer` or `phys2.Shape`, keeps its default. A level that
+/// names one is told so, and `worlds.guide` lists them.
 @deriver(worlds.derive_levels, uses: [sack.Id, sack.World, worlds.Pass, std.Option])
 pub trait Levels {
     /// The names of the entity types, with commas.
@@ -570,6 +572,16 @@ pub fn derive_levels(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
 /// `worlds.System_for_show_problem` puts that on the screen. Use `worlds.load` to handle it in code.
 pub fn open<W: Levels + sack.World>(mut w: W, text: str, file: str = "")
 
+/// Opens a level from the asset folder. Call it in each `update`, which goes on behind a loading page. It asks for the file, and
+/// says `true` once: in the call that has put everything into the world. That is the moment for what the game adds itself:
+///
+/// `if worlds.open_file(mut w, mut cx, LEVEL) { w.score.start = .. }`
+///
+/// A world that is made new opens the level again, from the file as it is then. With a mistake in the file nothing is loaded,
+/// `w.worlds.stage.problem` and `cx.problems` say what to change, and the file counts as one that is missing until
+/// somebody corrects it. A page of `engine/pages` then stays, and names it: `loading: pages.progress(w.store).with(cx.files)`.
+pub fn open_file<W: Levels + sack.World>(mut w: W, mut cx: sack.Ctx, level: sack.Asset) -> bool
+
 /// What `report` may know besides the text of a level.
 pub struct Beside {
     /// The name of the file, for the messages.
@@ -609,7 +621,7 @@ pub fn load<W: Levels + sack.World>(mut w: W, level: Level) fails { Bad }
 pub fn capture<W: Levels + sack.World>(mut w: W, name: str) -> Level
 
 /// The entity types a level of the world `W` can place, with every key and its default value, in the format
-/// of a level. Give it to whoever writes the level, a person or an agent.
+/// of a level, and the fields that no level can write. Give it to whoever writes the level, a person or an agent.
 pub fn guide<W: Levels>() -> str
 ```
 
