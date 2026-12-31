@@ -33,9 +33,7 @@ priv fn take_page(mut d: Decoder, input: [u8], last: bool) -> u64 fails { Bad } 
     let laces = input[26].to_u64()
     let head = 27 + laces
     let sum = std.bytes.load_u32_le(input, 22).to_u64()
-    let zeros: [u8; 4] = [0; 4]
-    let crc = crc_of(input[26..need], crc_of(zeros, crc_of(input[0..22], 0)))
-    if crc != sum || input[4] != 0u8 { fail Bad { why: "the file is damaged between bytes $at and ${at + need}: the checksum of that page is wrong. Copy or export it again", at } }
+    if page_sum(input[0..need]) != sum || input[4] != 0u8 { fail Bad { why: "the file is damaged between bytes $at and ${at + need}: the checksum of that page is wrong. Copy or export it again", at } }
 
     let flags = input[5].to_u64()
     let serial = std.bytes.load_u32_le(input, 14)
@@ -94,10 +92,13 @@ priv fn set_origin(mut d: Decoder) {
     let before: u64 = 0
     let at: u64 = 0
     let begin: u64 = 0
+    // After a jump the page may begin with the rest of a packet that nobody has read.
+    let rest = d.flow.carrying
     for n in d.flow.laces {
         at += n.to_u64()
         if n == 255u8 { continue }
-        let size = block_size(d, d.flow.body, begin, at)
+        let size = if rest { 0 } else { block_size(d, d.flow.body, begin, at) }
+        rest = false
         if size > 0 {
             if before > 0 { made += before / 4 + size / 4 }
             before = size
@@ -114,4 +115,76 @@ priv fn block_size(d: Decoder, data: [u8], begin: u64, end: u64) -> u64 {
     let mode = take(mut b, data, d.setup[0].mode_bits)
     if b.over || mode >= d.setup[0].modes.len() { return 0 }
     if d.setup[0].modes[mode].long { d.setup[0].info.long } else { d.setup[0].info.short }
+}
+
+/// Goes to a place in a whole file from which `frame` can be decoded, and answers which frame comes next. That is `frame` or
+/// one before it, by less than two pages. Pass over the frames in between: what follows is the same to the last bit as without
+/// the jump. The decoder has read the headers. In a file that it cannot find its way in, it goes to the beginning.
+pub fn Decoder.seek(mut d: Decoder, data: [u8], frame: u64) -> u64 {
+    d.rewind()
+    // The number that the file gives to its first frame.
+    let began = (try d.next(data[std.num.min(d.at(), data.len())..], true)).is_ok()
+    let origin = d.flow.origin
+    d.rewind()
+    if !began { return 0 }
+    let place = page_before(d, data, frame + origin)
+    if place == d.sound_at { return 0 }
+    d.flow.at = place
+    d.flow.page = std.bytes.load_u32_le(data, place + 18)
+    d.flow.carrying = data[place + 5] & 1 != 0
+    if (try take_page(mut d, data[place..], true)).is_err() || d.flow.origin < origin {
+        d.rewind()
+        return 0
+    }
+    // The first whole packet makes no sound by itself. It is what the second one is joined to.
+    while d.flow.carrying && d.flow.lace < d.flow.laces.len() {
+        let n = d.flow.laces[d.flow.lace]
+        d.flow.place += n.to_u64()
+        d.flow.lace += 1
+        d.flow.carrying = n == 255u8
+    }
+    d.flow.origin - origin
+}
+
+/// The last page of this song that ends at or before frame `until`, as the file counts, and is not the last one of the song.
+/// Without one it is the first page with sound.
+priv fn page_before(d: Decoder, data: [u8], until: u64) -> u64 {
+    let low = d.sound_at
+    let high = data.len()
+    while high - low > 2 * PAGE_MOST {
+        let middle = low + (high - low) / 2
+        let at = middle
+        while at < high && page_end(d, data, at).is_none() { at += 1 }
+        if at < high && (page_end(d, data, at) ?? 0) <= until { low = at } else { high = middle }
+    }
+    let best = low
+    let at = low
+    loop {
+        let size = page_size(data[at..])
+        if size == 0 || at + size > data.len() { return best }
+        if page_end(d, data, at) is .Some(end) {
+            if end > until || data[at + 5] & 4 != 0 { return best }
+            best = at
+        }
+        at += size
+        continue
+    }
+}
+
+/// The frame at which the page at `at` ends, as the file counts. `.None` when there is no page of this song, or no packet
+/// begins and ends in it: the first whole one after a jump only prepares the next.
+priv fn page_end(d: Decoder, data: [u8], at: u64) -> Option<u64> {
+    if at + 27 > data.len() || !std.bytes.starts_with(data[at..], b"OggS") || std.bytes.load_u32_le(data, at + 14) != d.serial { return .None }
+    let size = page_size(data[at..])
+    if size == 0 || at + size > data.len() || page_sum(data[at..at + size]) != std.bytes.load_u32_le(data, at + 22).to_u64() { return .None }
+    let whole: u64 = 0
+    for n in data[at + 27..at + 27 + data[at + 26].to_u64()] { if n < 255 { whole += 1 } }
+    let end = std.bytes.load_u64_le(data, at + 6)
+    if end < 1u64 << 62 && whole > (data[at + 5] & 1).to_u64() { .Some(end) } else { .None }
+}
+
+/// The checksum of a whole page, taken as if its own place in it were empty.
+priv fn page_sum(page: [u8]) -> u64 {
+    let zeros: [u8; 4] = [0; 4]
+    crc_of(page[26..], crc_of(zeros, crc_of(page[0..22], 0)))
 }

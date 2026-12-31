@@ -774,6 +774,47 @@ Use `cx.run.when(condition)` for any other condition. The design table lists wha
 
 To start over, write `w = fresh(mut cx)` in `update`, where `fresh` is the function that `start` calls too. The menu and the mixer of a game should stay. Take them out of the old world first: `let ui = std.mem.replace(mut w.ui, gui.Ui.new())`, and put them into the new one.
 
+### Music, and sounds from files
+
+A game needs `engine/sound` for more than a short sound now and then: for music, for a sound that repeats, and for one that comes from where something is. `sack add sound` brings it. `mixer.load` names a file, and the name is good at once:
+
+<!-- program: tune -->
+```blood
+namespace guide.tune
+
+const CALM: sack.Sound = sack.Sound { path: "calm.wav" }
+
+@derive(sack.World)
+pub struct Stage {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub sound: sound.Part = sound.Part {}
+}
+
+impl sack.Game for Stage {
+    fn start(mut cx: sack.Ctx) -> Stage {
+        let w = Stage {}
+        // A song repeats until another one takes its place.
+        let calm = w.sound.music.add(sound.Song { stems: [sound.Stem { clip: w.sound.mixer.load(mut cx, CALM) }] })
+        w.sound.music.change(mut w.sound.mixer, calm)
+        w
+    }
+    fn fixed_update(mut w: Stage, mut cx: sack.Ctx) { sound.step2(mut w.sound, w.transform, mut cx) }
+}
+
+test "the music begins when its file is there, and goes on" {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert("calm.wav", sound.encode_wav(48000, sound.sine(220.0, 0.3, 48000, 48000)))
+    let t = sack.headless<Stage>(files: files)
+    t.step(1)
+    assert sound.peak(t.samples) == 0.0
+    t.step(120)
+    assert sound.peak(t.samples) > 0.2 && t.problem_text() == ""
+}
+```
+
+Take WAV, FLAC or OGG, and a song as long as you like: one of more than ten seconds stays as its file and is decoded while it plays. A sound that somebody plays before its file has come waits for it. Only a shot or a step that would come too late is left out. The first page of `engine/sound/package.blood` says more, also about layers that come and go with the danger.
+
 ## 8. Hang one thing on another
 
 `sack.Links` knows which entity hangs on which. The child moves with its parent, and dies with it.

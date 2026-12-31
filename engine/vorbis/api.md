@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Decodes OGG Vorbis files in plain Blood. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 15
+Decodes OGG Vorbis files in plain Blood. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 17
 functions of the package, in the namespace `vorbis`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `vorbis`.
 | `vorbis` | The decoder |
 | `headers` | What a file says about itself |
 | `fixtures` | A small file for tests |
+| `ogg` | The Ogg pages that carry the packets (RFC 3533) |
 
 ## `vorbis.blood`: The decoder
 
@@ -125,4 +126,18 @@ pub struct Info {
 ```blood
 /// A small OGG Vorbis file for tests: 6615 frames of a tone, one channel at 22050 frames a second.
 pub fn sample_file() -> Vec<u8>
+
+/// A longer OGG Vorbis file for tests: ten packets of sound `rounds` times over, two channels at 44100 frames a second. Each
+/// packet makes 1024 frames, but for the first one, which only prepares the second. A page holds `laces` pieces of up to 255
+/// bytes. With few of them a packet goes on in the next page, as in the files of some encoders.
+pub fn long_file(rounds: u64, laces: u64) -> Vec<u8>
+```
+
+## `ogg.blood`: The Ogg pages that carry the packets (RFC 3533)
+
+```blood
+/// Goes to a place in a whole file from which `frame` can be decoded, and answers which frame comes next. That is `frame` or
+/// one before it, by less than two pages. Pass over the frames in between: what follows is the same to the last bit as without
+/// the jump. The decoder has read the headers. In a file that it cannot find its way in, it goes to the beginning.
+pub fn Decoder.seek(mut d: Decoder, data: [u8], frame: u64) -> u64
 ```

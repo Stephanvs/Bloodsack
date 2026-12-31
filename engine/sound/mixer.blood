@@ -35,6 +35,15 @@ pub struct Mixer {
     priv file_of: Vec<u32> = []
     @sack.Saved(skip: "an asset")
     priv files: Vec<File> = []
+    /// By clip: the path of its file for one of `load`, and else an empty text.
+    priv paths: Vec<str> = []
+    @sack.Saved(skip: "an asset")
+    priv loads: Vec<Load> = []
+    /// A voice waits for its sound.
+    priv waits: bool = false
+    /// It has gone back, and the game with it, so files may be on their way that are here already.
+    @sack.Saved(skip: "about the host, and not about the sound")
+    priv tidy: bool = false
     /// Clips that were removed and still fade out.
     priv leaving: Vec<u32> = []
     /// What this mixer has done so far, as one number: see `mark_with`.
@@ -125,6 +134,7 @@ priv fn shelve(mut m: Mixer, move clip: Clip, file: u32, sum: u64) -> ClipId {
     m.clips.push(move clip)
     m.marks.push(m.mark)
     m.file_of.push(file)
+    m.paths.push("")
     ClipId { at: (m.clips.len() - 1).to_u32(), mark: m.mark }
 }
 
@@ -238,8 +248,8 @@ priv fn take_slot(mut m: Mixer, how: Play, source: Feed, clip: u32, rate: u32) -
     v.priority = how.priority
     v.start = std.num.max(how.at, m.clock)
     v.rate = rate.to_f64() / RATE.to_f64()
-    v.begin = (std.f32.max(how.skip, 0.0).to_f64() * rate.to_f64()).to_u64()
-    v.whole = v.begin
+    v.second = std.f32.max(how.skip, 0.0).to_f64()
+    v.again = how.loop_at
     v.volume = Ramp.still(std.f32.max(finite(how.volume), 0.0))
     v.pitch = finite(how.pitch)
     v.pan = within(how.pan, -1.0, 1.0)
@@ -264,26 +274,66 @@ priv fn take_slot(mut m: Mixer, how: Play, source: Feed, clip: u32, rate: u32) -
 pub fn Mixer.play(mut m: Mixer, clip: ClipId, how: Play = Play {}) -> Voice {
     let c = clip_at(m, clip)
     if c == NOWHERE { return refuse(mut m, "`play` was refused: ${clip_missing(m, clip)}") }
+    // One that cannot be read was named when the file came, and not each time that somebody plays it.
+    if is_lost(m, c) { return NOBODY }
     let (frames, rate) = length_of(m, c)
-    let begin = (std.f32.max(finite(how.skip), 0.0).to_f64() * rate.to_f64()).to_u64()
-    if start_fault(m, how, begin, frames, c) is .Some(why) { return refuse(mut m, why) }
+    let begin = frame_at(finite(how.skip).to_f64(), rate)
+    let here = is_here(m, c)
+    if start_fault(m, how, if here { begin } else { 0 }, frames, c) is .Some(why) { return refuse(mut m, why) }
+    if here && begin > 0 && !can_skip(m, c) { return refuse(mut m, NO_SKIP) }
+    let at = take_slot(mut m, how, .Wait, c, rate)
+    if here { begin_voice(mut m, at) } else { m.waits = true }
+    Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }
+}
+
+/// The frame at a second of a sound.
+priv fn frame_at(second: f64, rate: u32) -> u64 { std.f64.round(std.f64.max(second, 0.0) * rate.to_f64()).to_u64() }
+
+/// Whether a voice can begin in the middle of this sound. In a FLAC or OGG file the place has to be searched for, in all of it.
+priv fn can_skip(m: Mixer, c: u32) -> bool {
     let f = m.file_of[c.to_u64()]
-    if f != NOWHERE { return play_file(mut m, f, c, how, begin) }
-    let at = take_slot(mut m, how, .Clip(c), c, rate)
+    f == NOWHERE || !m.files[f.to_u64()].parts || m.files[f.to_u64()].tape == Tape.Wav
+}
+
+priv const NO_SKIP: str = "`skip` was refused: the place in a FLAC or OGG file has to be searched for in the whole file, and only parts of it are here. Use `File.whole`, or save the sound as WAV"
+
+/// Lets a voice begin, or go on, now that its sound is here.
+priv fn begin_voice(mut m: Mixer, at: u64) {
+    let c = m.slots[at].clip
     let i = c.to_u64()
-    let v = m.slots[at]
-    let edge = (EDGE.to_f64() * std.f64.max(1.0, v.rate * v.pitch.to_f64())).to_u64()
-    let gen = v.gen
-    let mark = v.mark
+    let (frames, rate) = length_of(m, c)
+    let fresh = m.slots[at].fresh
+    let begin = frame_at(m.slots[at].second, rate)
+    if m.slots[at].again is .Some(l) {
+        // For one that waited this is the first time that anybody can tell.
+        if loop_fault("`play` of clip $c", l, if fresh { begin } else { l.from }, frames) is .Some(why) {
+            note(mut m, why)
+            return fail_voice(mut m, at, why)
+        }
+        begin = round_loop(begin, !fresh, l.from, if l.to > 0 { l.to } else { frames })
+    }
+    let was = m.slots[at].start
+    m.slots[at].start = start_of(m, m.slots[at])
+    if fresh && !m.slots[at].ending { m.slots[at].fade.at += m.slots[at].start - was }
+    m.slots[at].rate = rate.to_f64() / RATE.to_f64()
+    m.slots[at].sum = sum_here(m, c)
+    m.slots[at].starved = false
+    if m.file_of[i] != NOWHERE { return run_stream(mut m, at, move file_stream(mut m, m.file_of[i]), begin) }
+    m.slots[at].source = .Clip(c)
+    m.slots[at].begin = begin
+    m.slots[at].whole = begin
     m.slots[at].loop_to = frames
-    if how.loop_at is .Some(l) {
+    if m.slots[at].again is .Some(l) {
         m.slots[at].looped = true
         m.slots[at].loop_from = l.from
         if l.to != 0 { m.slots[at].loop_to = l.to }
     }
-    if loud_at(m.clips[i], begin) { m.slots[at].edge_in = edge }
-    if how.loop_at.is_none() && frames > 0 && loud_at(m.clips[i], frames - 1) { m.slots[at].edge_out = edge }
-    Voice { slot: at.to_u32(), gen, mark }
+    // Its place counts from the beginning of the clip.
+    if !fresh { m.slots[at].had -= begin.to_f64() / rate.to_f64() }
+    let v = m.slots[at]
+    let edge = (EDGE.to_f64() * std.f64.max(1.0, v.rate * v.pitch.to_f64())).to_u64()
+    m.slots[at].edge_in = if loud_at(m.clips[i], begin) { edge } else { 0 }
+    m.slots[at].edge_out = if !m.slots[at].looped && frames > 0 && loud_at(m.clips[i], frames - 1) { edge } else { 0 }
 }
 
 @cold
@@ -309,20 +359,22 @@ priv fn loud_at(c: Clip, frame: u64) -> bool {
     frame < c.frames() && (c.left[frame].abs() > 0.001 || (c.is_stereo() && c.right[frame].abs() > 0.001))
 }
 
-/// Plays a stream. `loop_at` repeats a stretch of a file, and `Stream.looped` all of it. `skip` works for
-/// WAV, whose frames can be found without decoding what lies before them.
+/// Plays a stream. `loop_at` repeats a stretch of a file, and `Stream.looped` all of it.
 pub fn Mixer.play_stream(mut m: Mixer, move stream: Stream, how: Play = Play {}) -> Voice {
     let s = stream
-    let begin = (std.f32.max(finite(how.skip), 0.0).to_f64() * s.rate.to_f64()).to_u64()
+    let begin = frame_at(finite(how.skip).to_f64(), s.rate)
     if s.rate == 0 { return refuse(mut m, "`play_stream` was refused: the stream has a rate of 0. Give `Stream.fed` the frames a second you will feed") }
     let frames = s.layout.frames
     if start_fault(m, how, begin, frames, NOWHERE) is .Some(why) { return refuse(mut m, why) }
+    if begin > 0 && s.tape == Tape.Fed { return refuse(mut m, "`play_stream` was refused: `skip` needs a sound that is there, and a stream of `Stream.fed` begins with what you feed first. Leave `skip` out") }
     if s.looped && how.loop_at.is_none() { stream_loop(mut s, Loop {}) }
-    start_stream(mut m, move s, how, begin, NOWHERE)
+    let at = take_slot(mut m, how, .Wait, NOWHERE, s.rate)
+    run_stream(mut m, at, move s, begin)
+    Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }
 }
 
-/// Plays a file of the mixer, which stays there for the next voice.
-priv fn play_file(mut m: Mixer, file: u32, clip: u32, how: Play, begin: u64) -> Voice {
+/// A stream over a file of the mixer, which stays there for the next voice.
+priv fn file_stream(mut m: Mixer, file: u32) -> Stream {
     let i = file.to_u64()
     let s = stream_from(m.files[i])
     s.file = file
@@ -334,7 +386,7 @@ priv fn play_file(mut m: Mixer, file: u32, clip: u32, how: Play, begin: u64) -> 
         s.bytes = Vec.with_capacity(WINDOW)
         s.bytes.push_bytes(m.files[i].bytes[s.next..])
     }
-    start_stream(mut m, move s, how, begin, clip)
+    s
 }
 
 /// An OGG decoder holds the file's codebooks, about 400 KB, so a file has only one. It lends it to the voice
@@ -352,24 +404,26 @@ priv fn lend_decoder(mut m: Mixer, file: u32) -> Vec<vorbis.Decoder> {
     []
 }
 
-priv fn start_stream(mut m: Mixer, move stream: Stream, how: Play, begin: u64, clip: u32) -> Voice {
+/// Gives a voice a stream that begins at frame `begin` of its file.
+priv fn run_stream(mut m: Mixer, at: u64, move stream: Stream, begin: u64) {
     let s = stream
-    if how.loop_at is .Some(l) { if s.tape != Tape.Fed { stream_loop(mut s, l) } }
-    if begin > 0 {
-        if s.tape != Tape.Wav { return refuse(mut m, "a stream was refused: `skip` only works for WAV files and decoded clips, because a FLAC or OGG stream has to begin at its start. Decode the sound with `sound.decode`, or leave `skip` out") }
-        s.pos = std.num.min(begin, s.layout.frames)
-        s.next = s.layout.at + s.pos * s.layout.width * s.layout.channels
-        if s.parts {
-            // Only what is asked for from here on.
-            s.bytes.clear()
-            s.base = s.next
-        }
+    if m.slots[at].again is .Some(l) { if s.tape != Tape.Fed { stream_loop(mut s, l) } }
+    if begin > 0 && s.parts {
+        stream_to(mut s, [], std.num.min(begin, s.layout.frames))
+        s.began = s.pos
+        // Only what is asked for from here on.
+        s.bytes.clear()
+        s.base = s.next
+    } else if begin > 0 {
+        let to = if s.layout.frames > 0 { std.num.min(begin, s.layout.frames) } else { begin }
+        let own = std.mem.replace(mut s.bytes, [])
+        stream_skip(mut s, if s.file == NOWHERE { own.view_of() } else { m.files[s.file.to_u64()].bytes.view_of() }, to)
+        s.bytes = move own
     }
-    let rate = s.rate
     let id = m.free_streams.pop() ?? m.streams.len().to_u32()
     let i = id.to_u64()
     if i == m.streams.len() { m.streams.push(move s) } else { m.streams[i] = move s }
-    let at = take_slot(mut m, how, .Stream(id), clip, rate)
+    m.slots[at].source = .Stream(id)
     m.slots[at].begin = 0
     m.slots[at].whole = 0
     m.slots[at].edge_in = EDGE
@@ -381,12 +435,11 @@ priv fn start_stream(mut m: Mixer, move stream: Stream, how: Play, begin: u64, c
         stream_piece(mut m.streams[i], m.files)
     }
     if !m.streams[i].why.is_empty() { note_failure(mut m, i) }
-    Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }
 }
 
 priv fn stream_of_voice(m: Mixer, v: Voice) -> Option<u64> {
     if !m.playing(v) { return .None }
-    match m.slots[v.slot.to_u64()].source { .Stream(i) => .Some(i.to_u64()), .Clip(_) => .None }
+    if m.slots[v.slot.to_u64()].source is .Stream(i) { .Some(i.to_u64()) } else { .None }
 }
 
 /// Gives samples to a stream made with `Stream.fed`. It takes what fits and answers how many frames
@@ -430,7 +483,8 @@ priv fn fade_away(mut m: Mixer, v: Voice, frame: u64, seconds: f32, shape: Shape
     if !m.playing(v) { return }
     let at = v.slot.to_u64()
     let begin = std.num.max(frame, m.clock)
-    if m.slots[at].fresh && m.slots[at].start >= begin {
+    // Nobody has heard it yet, or its sound is not here. It must not come up for the rest of a fade.
+    if m.slots[at].fresh && m.slots[at].start >= begin || m.slots[at].source == Feed.Wait && begin == m.clock {
         end_voice(mut m, at)
         return
     }
@@ -442,15 +496,31 @@ priv fn fade_away(mut m: Mixer, v: Voice, frame: u64, seconds: f32, shape: Shape
 
 /// Ends a voice now, and frees its stream. A stream that failed is remembered for `state`.
 priv fn end_voice(mut m: Mixer, at: u64) {
+    if m.slots[at].source is .Stream(s) && !m.streams[s.to_u64()].why.is_empty() { remember(mut m, at, m.streams[s.to_u64()].why.clone()) }
     m.slots[at].live = false
+    free_stream(mut m, at)
+}
+
+/// Ends a voice whose sound cannot be used.
+priv fn fail_voice(mut m: Mixer, at: u64, why: str) {
+    remember(mut m, at, why)
+    m.slots[at].live = false
+    m.slots[at].source = .Clip(NOWHERE)
+}
+
+/// Keeps for `state` why a voice stopped.
+priv fn remember(mut m: Mixer, at: u64, why: str) {
+    if m.failed.len() >= PROBLEMS { let _ = m.failed.remove(0) ?? Failure { voice: NOBODY, why: "" } }
+    m.failed.push(Failure { voice: Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }, why: why.clone() })
+}
+
+/// Takes the stream away from a voice, for the next one that needs one.
+priv fn free_stream(mut m: Mixer, at: u64) {
     let .Stream(s) = m.slots[at].source else { return }
     let i = s.to_u64()
-    if !m.streams[i].why.is_empty() {
-        if m.failed.len() >= PROBLEMS { let _ = m.failed.remove(0) ?? Failure { voice: NOBODY, why: "" } }
-        m.failed.push(Failure { voice: Voice { slot: at.to_u32(), gen: m.slots[at].gen, mark: m.slots[at].mark }, why: m.streams[i].why.clone() })
-    }
     let f = m.streams[i].file
-    if f != NOWHERE && f.to_u64() < m.files.len() && !m.streams[i].ogg.is_empty() && m.files[f.to_u64()].ogg.is_empty() {
+    // Its decoder goes back to the file, unless there is another one by now.
+    if f != NOWHERE && f.to_u64() < m.files.len() && !m.streams[i].ogg.is_empty() && m.files[f.to_u64()].ogg.is_empty() && m.slots[at].sum == sum_here(m, m.slots[at].clip) {
         m.streams[i].ogg[0].rewind()
         m.files[f.to_u64()].ogg = std.mem.replace(mut m.streams[i].ogg, [])
     }
@@ -509,9 +579,10 @@ pub fn Mixer.listener(m: Mixer) -> Listener { m.listener }
 /// Seconds of the source that a voice has played. A loop keeps counting.
 pub fn Mixer.played(m: Mixer, v: Voice) -> f32 {
     if !m.playing(v) { return 0.0 }
-    let s = m.slots[v.slot.to_u64()]
-    (s.whole.to_f64() / (s.rate * RATE.to_f64())).to_f32()
+    seconds_played(m.slots[v.slot.to_u64()]).to_f32()
 }
+
+priv fn seconds_played(s: Slot) -> f64 { s.had + s.whole.to_f64() / (s.rate * RATE.to_f64()) }
 
 /// How many voices play, heard or not.
 pub fn Mixer.voices(m: Mixer) -> u64 {
@@ -848,7 +919,7 @@ priv fn choose(mut m: Mixer) {
     let soon = m.clock + BLOCK
     for i in 0..m.slots.len() {
         let v = m.slots[i]
-        if !v.live || v.paused || v.start >= soon { continue }
+        if !v.live || v.paused || v.start >= soon || v.source == Feed.Wait { continue }
         let loud = loudness(v, soon) * path_gain(m, v.bus)
         if loud < FAINT && !(v.fresh || v.fade.to > 0.0 && !v.fade.done(soon)) { continue }
         let held = if v.culled || v.fresh { 0.0 } else { 3.0 }

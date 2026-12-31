@@ -1,0 +1,269 @@
+/// Sounds that the mixer reads itself, by the path of their file.
+///
+/// ```blood
+/// const CALM: sack.Sound = sack.Sound { path: "music/calm.ogg" }
+/// // In `start`:
+/// let calm = w.sound.mixer.load(mut cx, CALM)
+/// ```
+///
+/// The name is good at once, for `play`, for a `Stem` and for an `Event`. The file comes a few steps later, and `step2` or
+/// `step3` takes it in.
+///
+/// **How it is kept.** A sound of up to ten seconds is decoded once and kept as samples, because a step or a shot starts often
+/// and at once. That is at most 3.8 MB in stereo at 48000 frames a second. A longer one stays as its file, WAV, FLAC or OGG
+/// Vorbis, and is decoded while it plays. A song of five minutes takes about 4 MB that way as OGG, and would take 115 MB
+/// as samples. A game that wants it otherwise has `add(sound.decode(bytes)?)` and `add_file(sound.File.whole(bytes)?)`.
+///
+/// **What is played before its file has come waits for it, and begins then, however late that is.** Only a sound of up to two
+/// seconds that plays once is left out when it would be more than a quarter of a second late, because a shot that is heard
+/// long after it was fired is worse than none. What repeats and what belongs to a song is never left out.
+///
+/// The loading page of `engine/pages` does not wait for sounds. A game in which the first moment needs one, such as a game of
+/// rhythm, waits itself until `mixer.loading()` is 0.
+///
+/// **A voice can lose its sound for a while.** When a run goes on from a snapshot in another program, the files are still on
+/// their way. When somebody saves a file anew while the game is watched, there is another sound. Both are the same to a
+/// voice: it waits, and goes on at the same second when the sound is there.
+namespace sound
+
+/// Up to so many seconds a sound is kept as samples.
+priv const SHORT: f32 = 10.0
+/// Frames that a step decodes for all of them together: half a second of sound. That takes about a millisecond.
+priv const A_STEP: u64 = 24000
+/// A sound of up to so many seconds that plays once is a shot or a step. Mixer frames that it may come late.
+priv const SHOT: f32 = 2.0
+priv const LATE: u64 = 12000
+/// Steps until the same file is looked at again.
+priv const LOOK_AGAIN: u64 = 30
+
+/// A sound that comes from a file.
+priv struct Load {
+    /// Its place among the clips, and the one among the files that is kept for it.
+    clip: u32
+    file: u32
+    /// The file was asked for and has not come.
+    asking: bool = true
+    /// The sound can be played.
+    here: bool = false
+    /// The file is of no use.
+    lost: bool = false
+    /// The checksum of what is here, of what was read last, and of what a look has found since.
+    sum: u64 = 0
+    read: u64 = 0
+    found: u64 = 0
+    /// A short one on its way to samples.
+    work: Vec<Work> = []
+}
+
+priv struct Work { s: Stream, left: Vec<f32> = [], right: Vec<f32> = [] }
+
+/// Names a sound of the asset folder, and reads its file: WAV, FLAC or OGG Vorbis. The name is good at once, and what is
+/// played before the file has come waits for it. The same sound again gives the same name. The top of `load.blood` says
+/// how it is kept.
+///
+/// `let calm = w.sound.mixer.load(mut cx, sack.Sound { path: "music/calm.ogg" })`
+///
+/// A file that cannot be used is named in `problems`, and its sound is silent.
+pub fn Mixer.load(mut m: Mixer, mut cx: sack.Ctx, sound: sack.Sound) -> ClipId {
+    if m.small == NOWHERE && sack.SMALL_SOUNDS.any({ s => s == sound }) { add_small(mut m) }
+    if m.find(sound) is .Some(known) { return known }
+    // A run that was taken back may have forgotten the name, and the sound is still here.
+    for l in m.loads {
+        let c = l.clip.to_u64()
+        if m.paths[c] == sound.path && m.marks[c] != 0 { return ClipId { at: l.clip, mark: m.marks[c] } }
+    }
+    let id = add_load(mut m, sound.path)
+    m.name(sound, id)
+    // The host hears of it now, and not only after the first step.
+    take_file(mut m, m.loads.len() - 1, mut cx)
+    id
+}
+
+/// How many sounds of `load` are still on their way. Those that cannot be read are not among them.
+pub fn Mixer.loading(m: Mixer) -> u64 {
+    let n: u64 = 0
+    for l in m.loads { if !l.here && !l.lost && m.marks[l.clip.to_u64()] != 0 { n += 1 } }
+    n
+}
+
+/// Takes in the files that came for `load`. `step2`, `step3`, `hear2` and `hear3` do it. A game that has a mixer and no
+/// `Part` calls it once in each step.
+pub fn Mixer.fetch(mut m: Mixer, mut cx: sack.Ctx) {
+    if m.loads.is_empty() { return }
+    for i in 0..m.loads.len() {
+        if m.loads[i].asking { take_file(mut m, i, mut cx) }
+        // Asked for by the run that was taken up, and here already.
+        else if m.tidy { cx.files.forget(sack.Asset { path: m.paths[m.loads[i].clip.to_u64()].clone() }) }
+        // It was removed before it was all there.
+        if m.marks[m.loads[i].clip.to_u64()] == 0 { m.loads[i].work.clear() }
+    }
+    m.tidy = false
+    let room = A_STEP
+    // What somebody waits for comes first.
+    for first in [true, false] {
+        for i in 0..m.loads.len() { if room > 0 && !m.loads[i].work.is_empty() && is_waited_for(m, m.loads[i].clip) == first { unpack(mut m, i, mut room) } }
+    }
+    if cx.files.is_watched() { look_at_one(mut m, mut cx) }
+    begin_those_here(mut m)
+}
+
+/// A place for a sound whose file comes later.
+priv fn add_load(mut m: Mixer, path: str) -> ClipId {
+    let file = m.files.len().to_u32()
+    m.files.push(no_file())
+    let id = shelve(mut m, Clip { rate: RATE, left: [] }, NOWHERE, sack.sum_of(std.bytes.of_str(path)))
+    m.paths[id.at.to_u64()] = path.clone()
+    m.loads.push(Load { clip: id.at, file })
+    id
+}
+
+priv fn no_file() -> File {
+    let none = Layout { rate: RATE, channels: 1, width: 4, float: true, from_zero: false, at: 0, frames: 0 }
+    File { rate: RATE, stereo: false, frames: 0, tape: .Fed, layout: none, first: 0, size: 0 }
+}
+
+/// The load that a clip comes from.
+priv fn load_of(m: Mixer, clip: u32) -> Option<view Load> {
+    if clip == NOWHERE || m.paths[clip.to_u64()].is_empty() { return .None }
+    for l in m.loads { if l.clip == clip { return .Some(l) } }
+    .None
+}
+
+priv fn is_here(m: Mixer, clip: u32) -> bool { if load_of(m, clip) is .Some(l) { l.here } else { true } }
+priv fn is_lost(m: Mixer, clip: u32) -> bool { if load_of(m, clip) is .Some(l) { l.lost } else { false } }
+priv fn sum_here(m: Mixer, clip: u32) -> u64 { if load_of(m, clip) is .Some(l) { l.sum } else { 0 } }
+priv fn is_waited_for(m: Mixer, clip: u32) -> bool { m.slots.any({ v => v.live && v.clip == clip && v.source == Feed.Wait }) }
+
+/// Whether a voice plays something else than what this mixer has for it now.
+priv fn is_other(m: Mixer, v: Slot) -> bool {
+    if !v.live || v.source == Feed.Wait { return false }
+    let .Some(l) = load_of(m, v.clip) else { return false }
+    !l.here || l.sum != v.sum || (v.source is .Stream(_)) == (m.file_of[v.clip.to_u64()] == NOWHERE)
+}
+
+priv fn take_file(mut m: Mixer, i: u64, mut cx: sack.Ctx) {
+    let c = m.loads[i].clip.to_u64()
+    let .Some(file) = cx.files.take(m.paths[c]) else { return }
+    m.loads[i].asking = false
+    // It was removed in the meantime.
+    if m.marks[c] == 0 { return }
+    if !file.ok() { return lose(mut m, i, "the sound `${m.paths[c]}` cannot be read: ${file.why}", cx.files.has_folder()) }
+    let sum = file.checksum()
+    m.loads[i].read = sum
+    let f = open_file(file.bytes, file.bytes.len()) catch { BadSound { why } => return lose(mut m, i, "the sound `${m.paths[c]}` cannot be played: $why", true) }
+    f.bytes = std.mem.take(mut file.bytes)
+    if f.frames == 0 || f.seconds() > SHORT { return put_in_place(mut m, i, Clip { rate: f.rate, left: [] }, move f) }
+    let s = stream_from(f)
+    s.ogg = std.mem.take(mut f.ogg)
+    s.bytes = std.mem.take(mut f.bytes)
+    m.loads[i].work = [Work { s }]
+}
+
+/// A file is of no use. What was here before it stays.
+priv fn lose(mut m: Mixer, i: u64, why: str, told: bool) {
+    // Without an asset folder no file can be read, and that says nothing about the game.
+    if told { note(mut m, why) }
+    if m.loads[i].here { return }
+    m.loads[i].lost = true
+    for at in 0..m.slots.len() { if m.slots[at].live && m.slots[at].clip == m.loads[i].clip { fail_voice(mut m, at, why) } }
+}
+
+/// Decodes a short sound, as far as there is room in this step.
+priv fn unpack(mut m: Mixer, i: u64, mut room: u64) {
+    let .Some(w) = m.loads[i].work.try_pop() else { return }
+    while !w.s.ended && room > 0 {
+        let from = w.s.written
+        stream_piece(mut w.s, [])
+        for k in from..w.s.written {
+            w.left.push(w.s.left[k & (KEEP - 1)])
+            if w.s.stereo { w.right.push(w.s.right[k & (KEEP - 1)]) }
+        }
+        room -= std.num.min(room, std.num.max(w.s.written - from, 1))
+    }
+    if !w.s.ended {
+        m.loads[i].work.push(move w)
+        return
+    }
+    if !w.s.why.is_empty() { note(mut m, "the sound `${m.paths[m.loads[i].clip.to_u64()]}` stopped early: ${w.s.why}") }
+    put_in_place(mut m, i, Clip { rate: w.s.rate, left: std.mem.take(mut w.left), right: std.mem.take(mut w.right) }, no_file())
+}
+
+/// Puts a sound in its place, as samples or as a file. Whoever plays an older one goes on with it at the same second.
+priv fn put_in_place(mut m: Mixer, i: u64, move clip: Clip, move file: File) {
+    let c = m.loads[i].clip
+    for at in 0..m.slots.len() { if m.slots[at].live && m.slots[at].clip == c { wait_again(mut m, at) } }
+    let own = m.loads[i].file
+    m.file_of[c.to_u64()] = if file.tape == Tape.Fed { NOWHERE } else { own }
+    m.clips[c.to_u64()] = move clip
+    m.files[own.to_u64()] = move file
+    m.files[own.to_u64()].clip = ClipId { at: c, mark: m.marks[c.to_u64()] }
+    m.loads[i].sum = m.loads[i].read
+    m.loads[i].here = true
+    m.loads[i].lost = false
+}
+
+/// Lets a voice wait where it is, with all layers of its song, so that they stay together.
+priv fn wait_again(mut m: Mixer, at: u64) {
+    let band = m.slots[at].band
+    m.waits = true
+    hold_still(mut m, at)
+    if band != 0 { for i in 0..m.slots.len() { if m.slots[i].live && m.slots[i].band == band { hold_still(mut m, i) } } }
+}
+
+/// Takes a voice off its sound. Its stream is free for others.
+priv fn hold_still(mut m: Mixer, at: u64) {
+    let v = m.slots[at]
+    let second = match v.source {
+        .Wait => { return },
+        .Clip(_) => round_loop(v.whole, v.looped, v.loop_from, v.loop_to).to_f64() / (v.rate * RATE.to_f64()),
+        .Stream(i) => stream_frame(m.streams[i.to_u64()], v.whole).to_f64() / (v.rate * RATE.to_f64()),
+    }
+    let had = seconds_played(v)
+    free_stream(mut m, at)
+    m.slots[at].source = .Wait
+    m.slots[at].second = second
+    m.slots[at].had = had
+    m.slots[at].since = m.clock
+    m.slots[at].whole = 0
+    // It comes back as after a pause.
+    m.slots[at].gate = 0.0
+    m.slots[at].cold = m.slots[at].placed
+}
+
+/// The frame at which a voice begins or began. It moves along while the voice waits for its sound.
+priv fn start_of(m: Mixer, v: Slot) -> u64 { if v.source != Feed.Wait { v.start } else if v.fresh { std.num.max(v.start, m.clock) } else { v.start + (m.clock - v.since) } }
+
+/// Lets every voice begin whose sound is here now.
+priv fn begin_those_here(mut m: Mixer) {
+    if !m.waits { return }
+    m.waits = false
+    for at in 0..m.slots.len() {
+        if !m.slots[at].live || m.slots[at].source != Feed.Wait { continue }
+        // A run that goes on may have a file that is not there any more.
+        if is_lost(m, m.slots[at].clip) {
+            fail_voice(mut m, at, "the sound `${m.paths[m.slots[at].clip.to_u64()]}` cannot be read")
+            continue
+        }
+        let fresh = m.slots[at].fresh
+        let band = m.slots[at].band
+        if is_here(m, m.slots[at].clip) && (band == 0 || m.slots.all({ v => !v.live || v.band != band || is_here(m, v.clip) })) {
+            let (frames, rate) = length_of(m, m.slots[at].clip)
+            let shot = band == 0 && m.slots[at].again.is_none() && frames > 0 && frames.to_f32() <= SHOT * rate.to_f32()
+            if fresh && shot && m.clock > m.slots[at].start + LATE { end_voice(mut m, at) } else { begin_voice(mut m, at) }
+            continue
+        }
+        m.waits = true
+    }
+}
+
+/// Looks whether the file of one sound has changed. It is read again when it was the same twice, because somebody may still
+/// be writing it.
+priv fn look_at_one(mut m: Mixer, mut cx: sack.Ctx) {
+    let i = cx.time.tick % std.num.max(m.loads.len(), LOOK_AGAIN)
+    if i >= m.loads.len() || m.loads[i].asking || m.marks[m.loads[i].clip.to_u64()] == 0 { return }
+    let .Some(sum) = cx.files.look(m.paths[m.loads[i].clip.to_u64()]) else { return }
+    if sum != 0 && sum != m.loads[i].read && sum == m.loads[i].found { m.loads[i].asking = true }
+    m.loads[i].found = sum
+    // The next answer is then there in the next round.
+    let _ = cx.files.look(m.paths[m.loads[i].clip.to_u64()])
+}

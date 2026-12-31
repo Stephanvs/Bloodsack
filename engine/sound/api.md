@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 137
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 140
 functions of the package, in the namespace `sound`.
 
 | File | What it holds |
@@ -26,6 +26,7 @@ functions of the package, in the namespace `sound`.
 | `level` | Loudness, time and fades |
 | `resample` | Changing the rate of a clip |
 | `measure` | Measuring sound |
+| `load` | Sounds that the mixer reads itself, by the path of their file |
 | `small` | Small sounds from a few numbers, as clips for a mixer |
 
 ## `clip.blood`: Sounds in memory, and reading files
@@ -181,8 +182,7 @@ pub fn Mixer.now(m: Mixer) -> u64
 /// says why.
 pub fn Mixer.play(mut m: Mixer, clip: ClipId, how: Play = Play {}) -> Voice
 
-/// Plays a stream. `loop_at` repeats a stretch of a file, and `Stream.looped` all of it. `skip` works for
-/// WAV, whose frames can be found without decoding what lies before them.
+/// Plays a stream. `loop_at` repeats a stretch of a file, and `Stream.looped` all of it.
 pub fn Mixer.play_stream(mut m: Mixer, move stream: Stream, how: Play = Play {}) -> Voice
 
 /// Gives samples to a stream made with `Stream.fed`. It takes what fits and answers how many frames
@@ -353,7 +353,8 @@ pub struct Stream {
 pub enum State {
     /// It plays, is paused, waits for its first frame, or runs unheard.
     Playing
-    /// It is silent until more samples or bytes come: `Mixer.feed`, or `Mixer.take_wants` and `supply`.
+    /// It is silent until its sound comes, or more of it: the file of `Mixer.load`, or what `Mixer.feed` or `Mixer.supply`
+    /// brings.
     Waiting
     /// It has played to its end or was stopped.
     Ended
@@ -763,8 +764,8 @@ pub struct Use {
     pub volume: f32 = 1.0
     /// Multiplies the event's pitch.
     pub pitch: f32 = 1.0
-    /// Seconds into the sound to start at, for one that begins late. A file that is decoded while it plays
-    /// starts at its beginning.
+    /// Seconds into the sound to start at, for one that begins late. A FLAC or OGG file of `File.parts` starts at its
+    /// beginning.
     pub skip: f32 = 0.0
 }
 
@@ -780,7 +781,7 @@ pub fn Events.play(mut e: Events, mut m: Mixer, id: EventId, use_as: Use = Use {
 /// them has to wait for its file.
 @derive(Copy, sack.Saved)
 pub struct Stem {
-    /// A clip, or a file of `Mixer.add_file`, which is decoded while it plays.
+    /// A sound of `Mixer.load`, a clip, or a file of `Mixer.add_file`.
     pub clip: ClipId
     pub volume: f32 = 1.0
     /// The intensity at which it starts to be heard. With `full` at 0 it is always heard.
@@ -1127,6 +1128,26 @@ pub fn channel(stereo: [f32], which: u64) -> Vec<f32>
 
 /// A sine that starts at zero, for tests and examples.
 pub fn sine(hz: f64, level: f32, frames: u64, rate: u32) -> Vec<f32>
+```
+
+## `load.blood`: Sounds that the mixer reads itself, by the path of their file
+
+```blood
+/// Names a sound of the asset folder, and reads its file: WAV, FLAC or OGG Vorbis. The name is good at once, and what is
+/// played before the file has come waits for it. The same sound again gives the same name. The top of `load.blood` says
+/// how it is kept.
+///
+/// `let calm = w.sound.mixer.load(mut cx, sack.Sound { path: "music/calm.ogg" })`
+///
+/// A file that cannot be used is named in `problems`, and its sound is silent.
+pub fn Mixer.load(mut m: Mixer, mut cx: sack.Ctx, sound: sack.Sound) -> ClipId
+
+/// How many sounds of `load` are still on their way. Those that cannot be read are not among them.
+pub fn Mixer.loading(m: Mixer) -> u64
+
+/// Takes in the files that came for `load`. `step2`, `step3`, `hear2` and `hear3` do it. A game that has a mixer and no
+/// `Part` calls it once in each step.
+pub fn Mixer.fetch(mut m: Mixer, mut cx: sack.Ctx)
 ```
 
 ## `small.blood`: Small sounds from a few numbers, as clips for a mixer

@@ -4,6 +4,8 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **A FLAC or OGG file can begin in its middle.** `skip` of `play` was refused for it, and `Events.play(skip: ..)` and a `Once` that is late began it at its beginning. Now they begin where they are asked to. **Look at a late sound of a long file in a network game:** it is as far in as it is late.
+- **Music has one line now: `w.sound.mixer.load(mut cx, SONG)`.** Nothing that you have written stops working. If your game loads sounds with `assets` and copies their samples into a `sound.Clip`, take that out: `examples/harbour` shows it. A long song then takes 4 MB and not 115.
 - **A smooth sprite that is a part of a sheet has no line of its neighbour at the edge any more.** Until now half a pixel of the next part was mixed in, which showed as seams between tiles and as thin lines around figures. Cards in 3D had it too. Sprites that are a whole picture are the same as before, and so is pixel art. **If you left a gap between the parts of a sheet for this, or drew their edges twice, you no longer need it.**
 - **`store.exchange(mut cx)` takes the whole `cx`,** in place of `exchange(mut cx.files, mut cx.problems)`. The compiler says so at each call. A system cannot have `cx`, so a store that was fed in a system of its own is fed in `update` now: `w.store.exchange(mut cx)`. What it does is the same as before.
 - **A file that was read has its checksum in `sum` too.** Until now only the answer to `cx.files.look` had one, so `file.sum is .Some` told the two apart. Ask `file.checksum()` for it. It costs nothing, because the thread that read the file took it. **A host of your own** calls `sack.answer_to` on that thread.

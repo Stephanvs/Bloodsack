@@ -132,7 +132,7 @@ A flight over 1,047 MiB of pictures and models stays under 256 MiB in every fram
 - A picture has at most 67,108,864 pixels in all, which is 8,192 by 8,192. Graphics cards take 16,384 on a side.
 - Blocks need a card with BC formats. Every desktop card has them. Without `store.blocks = true` the store unpacks them, and a renderer needs to know nothing.
 - A glTF file may unpack to at most 512 MB.
-- A sound that is loaded with `Sound` is decoded whole. See `sound.File` for music.
+- A sound that is loaded with `Sound` is decoded whole, because the game wants its samples. To play one, write `w.sound.mixer.load(mut cx, SONG)`: `engine/sound` reads the file itself and decodes a long one while it plays.
 
 # Files that hold up a frame
 
@@ -153,7 +153,7 @@ This was measured on a busy server on 2026-12-31. `asset_check.steps.main` measu
 - **KTX2 and Basis.** They hold pictures that are packed for the card. Baking does that here from the PNG that the artist has, and no second tool is needed. A KTX2 file is refused with that advice.
 - **Meshopt and Draco in glTF.** They make downloads smaller. Baked files with `small` do that, and need no unpacking that takes long. A file that needs them is refused, and the message says to export it without.
 - **Fonts.** `gui` reads them from `Bytes`.
-- **OGG.** `sound` decodes it while it plays, which is right for music. Load it as `Bytes`.
+- **OGG.** `engine/sound` plays it: `w.sound.mixer.load(mut cx, SONG)`. For its samples load it as `Bytes`, and `sound.decode` reads them.
 
 # Where it comes from
 

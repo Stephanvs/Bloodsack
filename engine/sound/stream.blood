@@ -65,6 +65,8 @@ pub struct Stream {
     /// The stretch that repeats. `to` is 0 for the end of the file.
     priv from: u64 = 0
     priv to: u64 = 0
+    /// The frame of the file that it began with.
+    priv began: u64 = 0
     /// The last place at or before `from` where decoding can begin.
     priv mark_next: u64 = 0
     priv mark_pos: u64 = 0
@@ -77,7 +79,8 @@ pub struct Stream {
 pub enum State {
     /// It plays, is paused, waits for its first frame, or runs unheard.
     Playing
-    /// It is silent until more samples or bytes come: `Mixer.feed`, or `Mixer.take_wants` and `supply`.
+    /// It is silent until its sound comes, or more of it: the file of `Mixer.load`, or what `Mixer.feed` or `Mixer.supply`
+    /// brings.
     Waiting
     /// It has played to its end or was stopped.
     Ended
@@ -150,6 +153,44 @@ pub fn Stream.seconds(s: Stream) -> f32 { (s.layout.frames.to_f64() / s.rate.to_
 
 /// True when the file was damaged and the sound stopped early. After `play_stream`, ask `Mixer.state`.
 pub fn Stream.is_broken(s: Stream) -> bool { !s.why.is_empty() }
+
+/// Goes to a frame of the file. `data` is the whole file, or any part of a WAV file.
+priv fn stream_to(mut s: Stream, data: [u8], frame: u64) {
+    s.pos = frame
+    match s.tape {
+        .Fed => ()
+        .Wav => { s.next = s.layout.at + frame * s.layout.width * s.layout.channels }
+        .Flac => {
+            let (next, pos) = flac_place(data, s.mark_next, s.mark_pos, frame)
+            s.next = next
+            s.pos = pos
+        }
+        .Ogg => {
+            s.pos = s.ogg[0].seek(data, frame)
+            s.next = s.ogg[0].at()
+        }
+    }
+    s.drop = frame - s.pos
+}
+
+/// Starts a new stream at a later frame of its file. What comes before the stretch that repeats is found again first, because
+/// it goes back there.
+priv fn stream_skip(mut s: Stream, data: [u8], frame: u64) {
+    if s.looped && s.from > 0 && frame > s.from && s.tape != Tape.Wav {
+        stream_to(mut s, data, s.from)
+        s.mark_next = s.next
+        s.mark_pos = s.pos
+        if s.tape == Tape.Ogg { s.ogg[0].mark_to(mut s.marks[0]) }
+    }
+    stream_to(mut s, data, frame)
+    s.began = frame
+}
+
+/// The frame of the file that lies `frames` behind the one where the stream began.
+priv fn stream_frame(s: Stream, frames: u64) -> u64 { round_loop(s.began + frames, s.looped, s.from, if s.to > 0 { s.to } else { s.layout.frames }) }
+
+/// Where a voice is that has gone on from `from` to `to` and back, as often as it takes.
+priv fn round_loop(at: u64, looped: bool, from: u64, to: u64) -> u64 { if looped && to > from && at >= to { from + (at - from) % (to - from) } else { at } }
 
 /// Sets the stretch that repeats. Decoding must begin at or before it when it comes back.
 priv fn stream_loop(mut s: Stream, l: Loop) {
@@ -279,12 +320,47 @@ priv fn frame_starts(data: [u8], at: u64) -> bool {
     let size = data[at + 2].to_u64() >> 4
     let rate = data[at + 2].to_u64() & 15
     let lead = data[at + 4].to_u64()
-    let number: u64 = if lead < 128 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 }
-        else if lead < 248 { 4 } else if lead < 252 { 5 } else if lead < 254 { 6 } else { 7 }
     let more = (if size == 6 { 1u64 } else if size == 7 { 2u64 } else { 0u64 })
         + (if rate == 12 { 1u64 } else if rate == 13 || rate == 14 { 2u64 } else { 0u64 })
-    let end = at + 4 + number + more
+    let end = at + 5 + more_bytes(lead) + more
     end < data.len() && crc8(data[at..end]) == data[end]
+}
+
+/// The place of a FLAC frame that holds sound frame `want` or comes before it, and the first frame in it. Every FLAC frame says
+/// which one it is. `from` is a place that is known, and `at` the first frame there.
+priv fn flac_place(data: [u8], from: u64, at: u64, want: u64) -> (u64, u64) {
+    let (low, first) = (from, at)
+    let high = data.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        let k = middle
+        // By chance other bytes may look like a frame. They hardly ever agree with the first one about the rate and the depth.
+        while k < high && !(frame_starts(data, k) && data[k + 2] & 15 == data[from + 2] & 15 && data[k + 3] & 15 == data[from + 3] & 15) { k += 1 }
+        let there = if k < high { flac_first(data, k) } else { 0 }
+        if k < high && there > first && there <= want {
+            low = k
+            first = there
+        } else { high = middle }
+    }
+    (low, first)
+}
+
+/// The first sound frame of the FLAC frame at `at`: its number is written as UTF-8 writes a letter (RFC 9639, section 9.1.5).
+/// Frames that all have one size count themselves, and others count the sound frames.
+priv fn flac_first(data: [u8], at: u64) -> u64 {
+    let lead = data[at + 4].to_u64()
+    let n = if lead < 128 { lead } else if lead < 224 { lead & 31 } else if lead < 240 { lead & 15 } else if lead < 248 { lead & 7 } else if lead < 252 { lead & 3 } else { lead & 1 }
+    let k = at + 5
+    while k < data.len() && lead >= 192 && data[k] & 192 == 128 && k < at + 5 + more_bytes(lead) {
+        n = (n << 6) | (data[k] & 63).to_u64()
+        k += 1
+    }
+    if data[at + 1] & 1 == 1 { n } else { n * ((data[10].to_u64() << 8) | data[11].to_u64()) }
+}
+
+/// How many bytes follow the first one of such a number.
+priv fn more_bytes(lead: u64) -> u64 {
+    if lead < 128 { 0 } else if lead < 224 { 1 } else if lead < 240 { 2 } else if lead < 248 { 3 } else if lead < 252 { 4 } else if lead < 254 { 5 } else { 6 }
 }
 
 /// Decodes the next FLAC frame. A frame does not say how long it is, so its end is where the next
@@ -404,19 +480,28 @@ priv fn streams_step(mut m: Mixer) {
         stream_piece(mut m.streams[i], m.files)
         if !m.streams[i].why.is_empty() { note_failure(mut m, i) }
     }
-    let hold: u32 = 0
+    let held = false
     for v in mut m.slots {
         if !v.live || v.start >= m.clock + BLOCK { continue }
-        let .Stream(i) = v.source else { continue }
-        let s = m.streams[i.to_u64()]
-        let margin = margin_of(v)
-        // Once dry, it waits for a little more than it needs, so that it does not stutter.
-        let need = if v.starved { std.num.min(margin * 4, READY) } else { margin }
-        v.starved = !s.ended && ahead_of(v, s) < need
-        if v.starved && v.band != 0 { hold = v.band }
+        v.starved = match v.source {
+            .Clip(_) => false
+            .Wait => true
+            .Stream(i) => {
+                let s = m.streams[i.to_u64()]
+                let margin = margin_of(v)
+                // Once dry, it waits for a little more than it needs, so that it does not stutter.
+                let need = if v.starved { std.num.min(margin * 4, READY) } else { margin }
+                !s.ended && ahead_of(v, s) < need
+            }
+        }
+        held = held || v.starved && v.band != 0
     }
-    if hold == 0 { return }
-    for v in mut m.slots { if v.live && v.band == hold { v.starved = true } }
+    if !held { return }
+    for i in 0..m.slots.len() {
+        if !m.slots[i].live || !m.slots[i].starved || m.slots[i].band == 0 { continue }
+        let band = m.slots[i].band
+        for v in mut m.slots { if v.live && v.band == band { v.starved = true } }
+    }
 }
 
 @cold
@@ -433,6 +518,7 @@ pub fn Mixer.state(m: Mixer, v: Voice) -> State {
     if v.slot == NOWHERE { return .Failed { why: "it was never started, and `Mixer.problems` says why" } }
     if m.playing(v) {
         let at = v.slot.to_u64()
+        if m.slots[at].source == Feed.Wait { return .Waiting }
         let .Stream(i) = m.slots[at].source else { return .Playing }
         let s = m.streams[i.to_u64()]
         if !s.why.is_empty() { return .Failed { why: s.why.clone() } }

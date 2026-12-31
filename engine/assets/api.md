@@ -684,7 +684,8 @@ pub struct LightTexture {
     pub format: PixelFormat = .Rgba16Float
 }
 
-/// A decoded sound.
+/// The samples of a sound, for a game that reads them. To play a file, `w.sound.mixer.load(mut cx, SONG)` of `engine/sound` is
+/// enough: it needs no store, and keeps a long song small.
 @derive(Eq)
 pub struct Sound {
     /// Samples a second on each channel.

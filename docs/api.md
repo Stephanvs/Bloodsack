@@ -2883,7 +2883,8 @@ pub struct Audio {
     // private state
 }
 
-/// Plays a WAV or FLAC file of the asset folder once: `cx.audio.play(HIT, volume: 0.5)`. Without a file there are six sounds that every
+/// Plays a short WAV or FLAC file of the asset folder once: `cx.audio.play(HIT, volume: 0.5)`. Music is for `engine/sound`:
+/// `w.sound.mixer.load(mut cx, SONG)`. Without a file there are six sounds that every
 /// game has: `cx.audio.play(sack.COIN)`, and `CLICK`, `JUMP`, `HIT`, `BOOM` and `CHIME`.
 pub fn Audio.play(mut a: Audio, sound: Sound, how: CueHow = CueHow {})
 
