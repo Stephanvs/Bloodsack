@@ -32,7 +32,7 @@ Hold the machine's exclusive GPU timing lock around `compare`. Exit 3 means at l
 
 ## The next useful seam is the shared room
 
-Move `light.Dynamic` onto `rays.Room` before adding more private scenes. Its current field, bounce and openness queries still need the old `Things`, `Tri`, `Thing` and surface tables. Replacing shadows alone leaves that old scene as well as the shared one. Adapting the other light consumers is necessary to remove the duplicate geometry and CPU tree work, and may expose more substantial ray work to hardware.
+Consider moving `light.Dynamic` onto `rays.Room` before adding more private scenes. Its current field and bounce queries still need the old `Things`, `Tri`, `Thing` and surface tables. Openness reads screen depth and needs none of those tables. Replacing shadows alone leaves that old scene as well as the shared one. Adapting the other light consumers is necessary to remove the duplicate geometry and CPU tree work, and may expose more substantial ray work to hardware.
 
 That migration needs explicit decisions about the picture:
 
@@ -43,3 +43,59 @@ That migration needs explicit decisions about the picture:
 - Field and bounce consumers use their own mean coat and glow data, nearest-hit normals and tint-before-hit operations. Their conversion to shared facts needs reference-picture checks as well as traversal tests.
 
 Only then repeat the same shadow and whole-frame gates, including the cost of changed or bent geometry. This experiment stops here; it does not change automatic shadow selection.
+
+## The shared-room measurement
+
+**The profile clears the planning threshold; implementation waits for coordination with the light-state work.** The [one-page migration plan](shared-light-room-plan.md) records the picture policy and the deletion steps. This measurement uses joined `b6d10bd55f9aadc455ef5c31c08c1ebd22a474fa860decd104869e17b2a55203`, without the rejected shadow prototype. All 1,503 tracked engine files in the measured copy are byte-identical to that revision.
+
+| Median milliseconds, 1920 by 1080 | Street, still | Hall + glass, still | Street, moving | Hall + glass, moving |
+|---|---:|---:|---:|---:|
+| Ray-bearing GPU kernels, counted together | 1.795072 | 2.769920 | 1.828352 | 2.988032 |
+| GPU saving estimate, ray time x (1 - 1/2.42) | **1.053307** | **1.625325** | **1.072835** | **1.753308** |
+| Private-scene CPU work | 0.003350 | 0.002550 | 0.180100 | 0.184000 |
+| Whole-frame GPU time, for context | 5.391728 | 19.035344 | 5.424496 | 19.268496 |
+
+Either scene exceeds the 0.8 ms GPU planning threshold. Neither reaches 0.5 ms CPU. CPU and GPU savings are separate resources, so they are not added into a claimed frame-time reduction. The path tracer's 2.42x is an assumption transferred to different shaders. The ray-bearing kernels also evaluate light and samples: charging their whole time to walking deliberately overestimates the eligible work. Actual migration gain must include shared construction, pose updates, compatibility filtering, textures and bindings. No new shared scene or hardware query runs in this profile.
+
+Every dynamic-light pass is below; GPU times are medians, in milliseconds. **R** marks private-scene ray walking. The field kernel is nested inside `light field` and must not be added to that row when summing total light cost. Its picks, reach and learning work is excluded from the saving estimate. Both bounce draw and bounce share trace the private tree. **D** marks screen-depth sampling, which sharing a room cannot accelerate. Other rows contain no private-scene ray walk.
+
+| GPU pass | Walk | Street still | Hall still | Street moving | Hall moving |
+|---|:---:|---:|---:|---:|---:|
+| light lamps | | 0.001280 | 0.001344 | 0.007520 | 0.004720 |
+| light things | | 0.000096 | 0.000096 | 0.002896 | 0.002896 |
+| light lists | | 0.028848 | 0.020016 | 0.026544 | 0.018464 |
+| light field, whole group | part | 0.921600 | 0.885760 | 0.928768 | 0.928256 |
+| field ray kernel, inside that group | R | 0.385536 | 0.330752 | 0.400896 | 0.386048 |
+| light shadows, atlas rasterization | | 0.000000 | 0.000000 | 0.035840 | 0.078848 |
+| light glass, atlas rasterization | | 0.000000 | 0.000000 | 0.000000 | 0.014336 |
+| light depth | | 0.057344 | 0.094208 | 0.057344 | 0.094208 |
+| light shade rays | R | 0.318464 | 0.668672 | 0.315392 | 0.694272 |
+| light shade steady | | 0.106496 | 0.185344 | 0.104448 | 0.182784 |
+| light shade smooth | | 0.388096 | 0.431616 | 0.382976 | 0.427008 |
+| light direct | | 0.869376 | 6.928896 | 0.862208 | 6.876672 |
+| light open | D | 0.191488 | 0.225280 | 0.188416 | 0.222720 |
+| light open steady | | 0.099328 | 0.113664 | 0.098304 | 0.112640 |
+| light bounce draw | R | 0.795648 | 1.435136 | 0.818176 | 1.537024 |
+| light bounce share | R | 0.270848 | 0.329728 | 0.278528 | 0.361472 |
+| light bounce steady | | 0.177152 | 0.206848 | 0.175104 | 0.204800 |
+| light bounce smooth | | 0.312320 | 0.360448 | 0.308224 | 0.358400 |
+| light gloss smooth | | 0.232448 | 0.265728 | 0.228352 | 0.262144 |
+| light around | | 0.321536 | 0.380928 | 0.317440 | 0.371712 |
+| light air | | 0.000000 | 0.000000 | 0.000000 | 0.000000 |
+
+The CPU measurement wraps the actual `light things` pass once per fresh full frame, using `Gpu.now_ns`. It includes `Studies.go_on`, instance selection/tree/table construction, staging writes and recording uploads. No per-pass replay consumes the change before timing it. Still frames have no pending model arrival; startup tree building is outside this steady-frame profile. The moving variants move twelve ordinary objects by alternating +/-1 cm and change the pose of one arm with 1,600 bending triangles plus a 12-triangle base. The legacy scene represents bending in its rest pose and skips bent solids for visibility rays, so no CPU deformation-rebuild saving is claimed. Shared pose work can add cost. The CPU numbers are gross removable-pass bounds; eligibility and material policy may retain some work.
+
+Street is the same `street(1000)` with 110 instances. The indoor scene is the closed `hall()` with 120 candle lamps and 114 instances, including three 4 by 2.4 metre glass panes 0.5, 0.6 and 0.7 metres ahead of the eye, clear 0.9 and RGB (0.8, 0.9, 1). The moving variants add the arm, so have 111 and 115 instances. Models, lights and eye stay otherwise unchanged. The large indoor direct-light and transparent rendering cost is included in whole-frame time, outside the ray estimate.
+
+Five fresh processes per condition each warm 32 full frames and measure 12 more, giving 60 samples per condition. Forward condition order is street still, hall still, street moving, hall moving; odd repetitions reverse it. Native Vulkan timestamps measure the existing pass groups and one nested field kernel. A forwarding layer and CPU pass wrapper live only in the measurement example. `rests: false`, exact rendering, zero jitter, offscreen textures and dummy audio apply throughout. One exclusive card-lock turn covers the repeated run, with no samples discarded or repeated. Ray-time session medians span 1.752-1.862, 2.727-2.797, 1.808-1.852 and 2.930-3.290 ms respectively; even the lowest session estimate exceeds the GPU threshold. Moving CPU session medians span 0.169-0.199 and 0.172-0.201 ms. This is the one RTX 3090, with zero new graphics-driver events; Vulkan validation was not used. No new reference-picture or engine test run was needed for an unchanged engine. CI verification remains pending.
+
+[Raw per-frame timings and medians](hardware-light-profile.json) retain the engine source hash and all repeated samples. The [measurement tool](light-profile.py) prepares a private copy and never edits the engine under test:
+
+```sh
+python docs/design/light-profile.py prepare .scratch/native-light-profile
+# Hold the host's exclusive GPU timing lock around this command:
+python docs/design/light-profile.py measure .scratch/native-light-profile --out .scratch/light-profile-results
+python docs/design/light-profile.py summarize .scratch/native-light-profile .scratch/light-profile-results --out results.json
+```
+
+Use the pinned Blood toolchain and fetch the desktop native libraries first. Preparation refuses a dirty engine or fixture source and records a hash before and after the build. The emitted profiler source is kept in the tool; its only driver change adds timestamps around the existing field ray kernel. The tool reports `plan and wait` when either requested threshold is met. This report does not select a new light backend.
