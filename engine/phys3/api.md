@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 152
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 51 types and 160
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -11,6 +11,7 @@ functions of the package, in the namespace `phys3`.
 | `body` | What a game says about a body and its colliders |
 | `car` | Cars: a body on wheels that are springs |
 | `cut` | Cuts a solid with hollows into convex parts, because only convex things can move |
+| `hold` | Picking up, carrying, dropping and throwing dynamic things with the solver's bounded grab |
 | `joint_break` | Joints break after a step, in id order, so its live solver rows stay valid until it ends |
 | `joints` | Joints: what ties two bodies together |
 | `keep` | A space as bytes: `space.to_bytes()` writes down all of it, and `Space.from_bytes` brings it back |
@@ -422,6 +423,54 @@ pub fn cut_convex(points: [math.Vec3], triangles: [(u32, u32, u32)], rules: CutR
 /// Gives a body one collider for each part, all like `like` but for the shape. Returns how many it could
 /// add. The parts of one body never collide with each other.
 pub fn Space.add_parts(mut s: Space, body: BodyId, parts: [Vec<math.Vec3>], like: Collider) -> u64
+```
+
+## `hold.blood`: Picking up, carrying, dropping and throwing dynamic things with the solver's bounded grab
+
+```blood
+/// Why a held thing was let go. `text` gives words for a test or a game's own message.
+@derive(Copy, Eq, Show, sack.Saved)
+pub enum Release { Dropped, Thrown, Gone, Unavailable, Stuck, NoJoint, Invalid }
+
+/// A short explanation of a release.
+pub fn Release.text(r: Release) -> str
+
+/// One hand. Keep it in the world; the helper owns its fixed hook and grab and saves with the physics part.
+@derive(sack.Saved)
+pub struct Hold {
+    /// Search distance from `from`, in world units, to the thing's surface.
+    pub reach: f32 = 2.3
+    /// The most force the hand can use, in newtons.
+    pub strength: f32 = 1000.0
+    /// A larger gap to the target counts as stuck, after `wait` seconds.
+    pub distance: f32 = 0.75
+    /// Seconds allowed beyond `distance` before releasing a stuck thing.
+    pub wait: f32 = 0.5
+    // private state
+}
+
+/// An empty hand. Set `strength` or its reach and release settings when the defaults do not fit the game.
+pub fn Hold.new() -> Hold
+
+/// The entity held now, or none. `update` notices when a body or its grab is gone.
+pub fn Hold.held(h: Hold) -> Option<sack.Id>
+
+/// The last release since this was asked, once. Picking something up clears an older release.
+pub fn Hold.released(mut h: Hold) -> Option<Release>
+
+/// Picks the nearest enabled dynamic thing in `candidates` for which `ok` accepts its component.
+/// `from` is where to search from and `target` where the hand will carry it. Call while the hand is empty.
+pub fn Hold.pick_nearest<C>(mut h: Hold, mut p: Part, from: math.Vec3, target: math.Vec3, candidates: sack.Store<C>, ok: C -> bool) -> Option<sack.Id>
+
+/// Moves the grab target before physics. A gap above `distance` for `wait` seconds releases a stuck thing.
+/// Missing, disabled or changed bodies, a lost grab and invalid hand data release at once.
+pub fn Hold.update(mut h: Hold, mut p: Part, target: math.Vec3, time: sack.Time)
+
+/// Lets go with gravity and motion intact. Removes the helper's hook as well as the grab.
+pub fn Hold.drop(mut h: Hold, mut p: Part)
+
+/// Lets go, then adds a world impulse in newton seconds. Existing motion stays.
+pub fn Hold.throw(mut h: Hold, mut p: Part, impulse: math.Vec3)
 ```
 
 ## `joint_break.blood`: Joints break after a step, in id order, so its live solver rows stay valid until it ends

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 41 types and 141
+2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 43 types and 149
 functions of the package, in the namespace `phys2`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `phys2`.
 | `part` | Physics as a module of a game: components, storage and the systems that run it |
 | `body` | What a game says about a body and its colliders |
 | `bytes` | A space as bytes, and back |
+| `hold` | Picking up, carrying, dropping and throwing dynamic things with the solver's bounded grab |
 | `joint` | Joints: what ties two bodies together |
 | `joint_break` | Joints break after a step, while their solver rows are no longer in use |
 | `mover` | A character that a player steers |
@@ -341,6 +342,54 @@ pub fn Space.from_bytes(bytes: [u8]) -> Space fails { BadBytes }
 
 /// Writes and reads every field in the order in which the struct has them.
 pub fn derive_keep(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
+```
+
+## `hold.blood`: Picking up, carrying, dropping and throwing dynamic things with the solver's bounded grab
+
+```blood
+/// Why a held thing was let go. `text` gives words for a test or a game's own message.
+@derive(Copy, Eq, Show, sack.Saved)
+pub enum Release { Dropped, Thrown, Gone, Unavailable, Stuck, NoJoint, Invalid }
+
+/// A short explanation of a release.
+pub fn Release.text(r: Release) -> str
+
+/// One hand. Keep it in the world; the helper owns its fixed hook and grab and saves with the physics part.
+@derive(sack.Saved)
+pub struct Hold {
+    /// Search distance from `from`, in world units, to the thing's surface.
+    pub reach: f32 = 2.3
+    /// The most force the hand can use, in newtons.
+    pub strength: f32 = 1000.0
+    /// A larger gap to the target counts as stuck, after `wait` seconds.
+    pub distance: f32 = 0.75
+    /// Seconds allowed beyond `distance` before releasing a stuck thing.
+    pub wait: f32 = 0.5
+    // private state
+}
+
+/// An empty hand. Set `strength` or its reach and release settings when the defaults do not fit the game.
+pub fn Hold.new() -> Hold
+
+/// The entity held now, or none. `update` notices when a body or its grab is gone.
+pub fn Hold.held(h: Hold) -> Option<sack.Id>
+
+/// The last release since this was asked, once. Picking something up clears an older release.
+pub fn Hold.released(mut h: Hold) -> Option<Release>
+
+/// Picks the nearest enabled dynamic thing in `candidates` for which `ok` accepts its component.
+/// `from` is where to search from and `target` where the hand will carry it. Call while the hand is empty.
+pub fn Hold.pick_nearest<C>(mut h: Hold, mut p: Part, from: math.Vec2, target: math.Vec2, candidates: sack.Store<C>, ok: C -> bool) -> Option<sack.Id>
+
+/// Moves the grab target before physics. A gap above `distance` for `wait` seconds releases a stuck thing.
+/// Missing, disabled or changed bodies, a lost grab and invalid hand data release at once.
+pub fn Hold.update(mut h: Hold, mut p: Part, target: math.Vec2, time: sack.Time)
+
+/// Lets go with gravity and motion intact. Removes the helper's hook as well as the grab.
+pub fn Hold.drop(mut h: Hold, mut p: Part)
+
+/// Lets go, then adds a world impulse in newton seconds. Existing motion stays.
+pub fn Hold.throw(mut h: Hold, mut p: Part, impulse: math.Vec2)
 ```
 
 ## `joint.blood`: Joints: what ties two bodies together

@@ -1,0 +1,135 @@
+/// Picking up, carrying, dropping and throwing dynamic things with the solver's bounded grab.
+namespace phys2
+
+/// Why a held thing was let go. `text` gives words for a test or a game's own message.
+@derive(Copy, Eq, Show, sack.Saved)
+pub enum Release { Dropped, Thrown, Gone, Unavailable, Stuck, NoJoint, Invalid }
+
+/// A short explanation of a release.
+pub fn Release.text(r: Release) -> str {
+    match r {
+        .Dropped => "was dropped"
+        .Thrown => "was thrown"
+        .Gone => "the body is gone"
+        .Unavailable => "the body cannot be carried now"
+        .Stuck => "could not reach the hand"
+        .NoJoint => "the grab is gone"
+        .Invalid => "the hand or its settings are invalid"
+    }
+}
+
+/// One hand. Keep it in the world; the helper owns its fixed hook and grab and saves with the physics part.
+@derive(sack.Saved)
+pub struct Hold {
+    /// Search distance from `from`, in world units, to the thing's surface.
+    pub reach: f32 = 2.3
+    /// The most force the hand can use, in newtons.
+    pub strength: f32 = 1000.0
+    /// A larger gap to the target counts as stuck, after `wait` seconds.
+    pub distance: f32 = 0.75
+    /// Seconds allowed beyond `distance` before releasing a stuck thing.
+    pub wait: f32 = 0.5
+    priv item: Option<sack.Id> = .None
+    priv body: Option<BodyId> = .None
+    priv hook: Option<BodyId> = .None
+    priv joint: Option<JointId> = .None
+    priv blocked: f32 = 0.0
+    priv let_go: Option<Release> = .None
+}
+
+/// An empty hand. Set `strength` or its reach and release settings when the defaults do not fit the game.
+pub fn Hold.new() -> Hold { Hold {} }
+
+/// The entity held now, or none. `update` notices when a body or its grab is gone.
+pub fn Hold.held(h: Hold) -> Option<sack.Id> { h.item }
+
+/// The last release since this was asked, once. Picking something up clears an older release.
+pub fn Hold.released(mut h: Hold) -> Option<Release> { std.mem.take(mut h.let_go) }
+
+/// Picks the nearest enabled dynamic thing in `candidates` for which `ok` accepts its component.
+/// `from` is where to search from and `target` where the hand will carry it. Call while the hand is empty.
+pub fn Hold.pick_nearest<C>(mut h: Hold, mut p: Part, from: math.Vec2, target: math.Vec2, candidates: sack.Store<C>, ok: C -> bool) -> Option<sack.Id> {
+    if h.item.is_some() { return .None }
+    if !h.valid() || !from.is_finite() || !target.is_finite() {
+        note_in(mut p.owners.noted, "a hold needs finite hand points, positive reach, strength and distance, and nonnegative wait")
+        return .None
+    }
+    let found = hold_nearest(p.owners, p.space, p.body, candidates, from, h.reach, ok)
+    let .Some(e) = found else { return .None }
+    let .Some(body) = p.body_of(e) else { return .None }
+    let hook = p.space.add(Body.fixed(), Pose.at(math.Vec2.ZERO))
+    let joint = p.space.join(hook, body, Joint.grab(math.Vec2.ZERO, target, h.strength))
+    if !p.space.has_joint(joint) { p.space.remove(hook); return .None }
+    h.item = .Some(e)
+    h.body = .Some(body)
+    h.hook = .Some(hook)
+    h.joint = .Some(joint)
+    h.blocked = 0.0
+    h.let_go = .None
+    .Some(e)
+}
+
+fn hold_nearest<C>(owners: Owners, space: Space, body: sack.Store<Body>, candidates: sack.Store<C>, from: math.Vec2, reach: f32, ok: C -> bool) -> Option<sack.Id> {
+    let found = owners.nearest(space, from, reach) { e =>
+        if body.get(e) is .Some(b) && b.kind == .Dynamic && b.enabled && candidates.get(e) is .Some(c) { ok(c) } else { false }
+    }
+    if found is .Some((e, _)) { .Some(e) } else { .None }
+}
+
+/// Moves the grab target before physics. A gap above `distance` for `wait` seconds releases a stuck thing.
+/// Missing, disabled or changed bodies, a lost grab and invalid hand data release at once.
+pub fn Hold.update(mut h: Hold, mut p: Part, target: math.Vec2, time: sack.Time) {
+    let .Some(e) = h.item else { return }
+    if !h.valid() || !target.is_finite() || !(time.dt >= 0.0 && time.dt.is_finite()) {
+        note_in(mut p.owners.noted, "a hold needs finite hand points, positive reach, strength and distance, and nonnegative wait and seconds")
+        return h.finish(mut p, .Invalid)
+    }
+    let .Some(body) = h.body else { return h.finish(mut p, .Gone) }
+    let .Some(b) = p.body.get(e) else { return h.finish(mut p, .Gone) }
+    if !p.space.has(body) || p.body_of(e) != .Some(body) { return h.finish(mut p, .Gone) }
+    if b.kind != .Dynamic || !b.enabled || !p.space.enabled(body) { return h.finish(mut p, .Unavailable) }
+    let .Some(joint) = h.joint else { return h.finish(mut p, .NoJoint) }
+    if !p.space.has_joint(joint) { return h.finish(mut p, .NoJoint) }
+    h.blocked = if p.space.pose(body).pos.distance(target) > h.distance { h.blocked + time.dt } else { 0.0 }
+    if h.blocked > 0.0 && h.blocked >= h.wait { return h.finish(mut p, .Stuck) }
+    let strength = h.strength
+    p.space.retune(joint) { mut j => j.target = target; j.strength = strength }
+}
+
+/// Lets go with gravity and motion intact. Removes the helper's hook as well as the grab.
+pub fn Hold.drop(mut h: Hold, mut p: Part) { if h.item.is_some() { h.finish(mut p, .Dropped) } }
+
+/// Lets go, then adds a world impulse in newton seconds. Existing motion stays.
+pub fn Hold.throw(mut h: Hold, mut p: Part, impulse: math.Vec2) {
+    if !impulse.is_finite() { note_in(mut p.owners.noted, "a throw needs a finite impulse"); return }
+    let .Some(body) = h.body else { return }
+    h.finish(mut p, .Thrown)
+    if p.space.has(body) { p.space.kick(body, impulse) }
+}
+
+fn Hold.valid(h: Hold) -> bool {
+    h.reach > 0.0 && h.reach.is_finite() && h.strength > 0.0 && h.strength.is_finite() && h.distance > 0.0 && h.distance.is_finite() && h.wait >= 0.0 && h.wait.is_finite()
+}
+
+fn Hold.finish(mut h: Hold, mut p: Part, why: Release) {
+    if h.joint is .Some(joint) && p.space.has_joint(joint) { p.space.unjoin(joint) }
+    if h.hook is .Some(hook) && p.space.has(hook) { p.space.remove(hook) }
+    h.item = .None
+    h.body = .None
+    h.hook = .None
+    h.joint = .None
+    h.blocked = 0.0
+    h.let_go = .Some(why)
+}
+
+impl sack.Dump for Hold {
+    fn dump(h: Hold, mut out: str) {
+        let joint = if h.joint is .Some(j) { "\"j${j.slot}v${j.gen}\"" } else { "null" }
+        let why = if h.let_go is .Some(r) { r.text() } else { "" }
+        let settings: Vec<f32> = [h.reach, h.strength, h.distance, h.wait]
+        out.push("{\"held\":${sack.to_json(h.item)},\"body\":${sack.to_json(h.body)},\"hook\":${sack.to_json(h.hook)},\"joint\":$joint,\"settings\":${sack.to_json(settings)},\"blocked\":${sack.to_json(h.blocked)},\"released\":${sack.to_json(why)}}")
+    }
+    fn save(h: Hold, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(h, mut out)? }
+    fn load(mut from: sack.Loader) -> Hold fails { sack.BadSnapshot } { sack.Saved.load(mut from)? }
+    fn shape(probe: Option<Hold>, mut out: sack.Shapes) { sack.Saved.shape<Hold>(.None, mut out) }
+}

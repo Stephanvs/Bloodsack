@@ -1176,6 +1176,48 @@ The package `platform` opens the window. What `main` may use stands in `package.
 
 A camera that glides, stays out of walls and rides on rails is in `engine/cine`: `cine.Cam3.follow()`. A model from a glTF file takes the place of the ball when you name it: `sack.Model { path: "models/hero.glb" }`. The host loads it when the game first draws it. To stand on it, load it with `assets` too: `let (points, corners) = model.triangles()` has the parts where the file puts them, and `space.add_triangles(points, corners)` answers the shape for a `phys3.Collider`. Ground from your own triangles takes the same call, and `platform.play_with` draws it with `models: [platform.NamedModel { path: "hill", model }]`. `sack.Light` has torches, street lamps and a noon by name.
 
+### Picking up a crate
+
+Keep a `phys3.Hold` in the world and call `hand.update(mut w.phys, target, cx.time)` before `phys3.step`. `target` is a world point for the hand. `pick_nearest` searches the bodies already seen by physics; hand it the game's component store and a test for which things may be carried. `drop` leaves the body's gravity and momentum intact; `throw` adds an impulse. A blocked hand lets go after half a second, and `released()` returns its reason once. Reach, force, allowed gap and wait are settings on the hand. `phys2.Hold` has the same calls with `Vec2`.
+
+<!-- program: carry_body -->
+```blood
+namespace guide.carry_body
+
+@derive(sack.Component)
+pub struct Supply { pub loose: bool = true }
+
+@derive(sack.World)
+pub struct Yard {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub supplies: sack.Store<Supply> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+    pub hand: phys3.Hold = phys3.Hold.new()
+}
+
+test "the hand carries an eligible body and throws it with momentum" {
+    let w = Yard {}
+    let e = w.ids.spawn()
+    w.transform.add(e, sack.Transform3 {})
+    w.supplies.add(e, Supply {})
+    w.phys.body.add(e, phys3.Body { mass: .Some(10.0) })
+    w.phys.collider.add(e, phys3.Collider.of(phys3.Shape.box(math.Vec3.ONE)))
+    let cx = sack.Ctx {}
+    cx.time.dt = sack.TICK
+    phys3.step_for(mut w.phys, mut w.transform, mut cx, 0.0)
+    let target = math.Vec3.new(0.0, 1.5, 0.0)
+    assert w.hand.pick_nearest(mut w.phys, math.Vec3.ZERO, target, w.supplies) { item => item.loose } == .Some(e)
+    for _ in 0..60 {
+        w.hand.update(mut w.phys, target, cx.time)
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+    }
+    assert w.transform.get(e) is .Some(t) && t.pos.y > 1.4
+    w.hand.throw(mut w.phys, math.Vec3.new(100.0, 0.0, 0.0))
+    assert w.hand.held() is .None && w.hand.released() == .Some(.Thrown)
+}
+```
+
 ### Ground from heights
 
 `worlds.Terrain` uses coordinates from zero to `width()` on X and Z. A `phys3.Field` made from the same heights is centred on its body. With the body at zero, draw the model at `(-width / 2, 0, -width / 2)`. There are `size() + 1` heights on each side, because `size()` counts cells.
