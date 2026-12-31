@@ -22,9 +22,38 @@ def module(name, path):
 coverage = module("coverage", "docs/design/test_coverage.py")
 installer = module("installer", ".github/scripts/install_blood.py")
 slang = module("slang_installer", ".github/scripts/install_slang.py")
+layer_state = module("layer_state", "docs/design/layer_state.py")
 
 
 class GateTests(unittest.TestCase):
+    def test_layer_guard_catches_state_but_accepts_method_locals_records_and_shader_text(self):
+        source = '''// layer Comment { let ignored: u64 = 1; }
+const SHADER: str = r#"layer Shader { let ignored: bool = true; }"#
+pub layer Painter(how: Options = Options {}) needs { Device } {
+    let count:
+        u64 = 1;
+    let shown: bool = false;
+    let held: State = State {};
+    fn draw() { let local: u64 = 2; let text: str = "layer Text { let ignored: f32 = 1.0; }" }
+}
+fn barriers() { let area = Area { layer: range.layer, layers: 1 }; let images: u64 = 0 }
+'''
+        self.assertEqual(layer_state.scalar_states(source), [(4, "Painter", "count", "u64"), (6, "Painter", "shown", "bool")])
+
+    def test_layer_guard_fails_and_names_the_source_and_repair(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "engine/refusals").mkdir(parents=True)
+            (root / "engine/bad.blood").write_text("layer Bad { let kept: u32 = 0; }")
+            (root / "engine/refusals/expected.blood").write_text("layer Expected { let kept: bool = false; }")
+            (root / "engine/some_tests.blood").write_text("layer Test { let kept: u8 = 0; }")
+            out = io.StringIO()
+            with patch.object(layer_state, "ROOT", root), contextlib.redirect_stdout(out):
+                self.assertEqual(layer_state.main(), 1)
+            self.assertIn("engine/bad.blood:1", out.getvalue())
+            self.assertIn("private record or Shared state", out.getvalue())
+            self.assertNotIn("Expected", out.getvalue())
+
     def setUp(self):
         summary = patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""})
         summary.start()
