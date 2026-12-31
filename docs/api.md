@@ -60,7 +60,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 124 types and 320 functions, in the namespace `sack`.
+Every game has it. These are its 124 types and 321 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1643,6 +1643,9 @@ pub struct Problems {
 
 /// An empty list.
 pub fn Problems.new() -> Problems
+
+/// The fixed step that runs now, or the last one that ran. A line that is noted now gets this number.
+pub fn Problems.tick(p: Problems) -> u64
 
 /// Keeps a line once, with the step it came up in. A package has room for 32. More than that mostly has one
 /// cause, and the first lines name it. One more line then says that there is more.

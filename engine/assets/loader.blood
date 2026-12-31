@@ -11,6 +11,8 @@ priv enum Stage {
     Rows
     /// In the hands of `Gltf`.
     Gltf
+    /// Taking an image out of the file of a model.
+    Inside
     /// Making the next smaller mip.
     Mips
     /// Copying the surfaces or the mips of a baked file.
@@ -27,6 +29,10 @@ pub struct Loader {
     priv kind: Kind
     priv path: str
     priv bytes: Vec<u8>
+    /// How long the file was.
+    priv file: u64
+    /// `bytes` is the file of a model, and this image in it is meant.
+    priv image: Option<u64>
     priv stage: Stage
     priv gltf: Option<Gltf>
     priv unpack: Unpacker
@@ -66,7 +72,7 @@ pub struct Loader {
 /// Takes the bytes of a source file or of a baked one. The work starts with the first `step`.
 pub fn Loader.new(kind: Kind, path: str, move bytes: Vec<u8>) -> Loader fails { Error } {
     let l = Loader {
-        kind, path: path.clone(), bytes: [], stage: .Start, gltf: .None, unpack: Unpacker { at: 0, blob: 0, blobs: 0 }, counts: [], part: 0, from: 0, to: 0,
+        kind, path: path.clone(), bytes: [], file: bytes.len(), image: .None, stage: .Start, gltf: .None, unpack: Unpacker { at: 0, blob: 0, blobs: 0 }, counts: [], part: 0, from: 0, to: 0,
         table: .None, model: .None, mips: [], hash_at: 32, hash: 0, png: .None, jpeg: .None, size: 0, format: if kind == .Light { .Rgba16Float } else { .Rgba8 }, blocks: false, level: 0, row: 0, plain: [], sound: .None, sheet: .None,
         material: .None, list: .None, text: .None, raw: .None,
     }
@@ -76,7 +82,7 @@ pub fn Loader.new(kind: Kind, path: str, move bytes: Vec<u8>) -> Loader fails { 
     } else if kind == .Color || kind == .Data {
         let (w, h) = image_size(bytes)
         l.size = w.to_u64() * h.to_u64()
-    }
+    } else if kind == .Light { l.size = hdr_pixels(bytes) }
     l.bytes = move bytes
     l
 }
@@ -96,8 +102,10 @@ pub fn Loader.give(mut l: Loader, path: str, move bytes: Vec<u8>) fails { Error 
 pub fn Loader.next_cost(l: Loader) -> u64 {
     match l.stage {
         .Gltf => if l.gltf is .Some(g) { g.next_cost() } else { 0 },
+        .Inside => 1000 + l.file / 4,
         .Start => {
             if is_baked(l.bytes) { return 1000 }
+            if l.image.is_some() { return 100_000 + json_length(l.bytes) * 10 }
             match l.kind {
                 .Color | .Data => 100_000 + (if l.goes_by_rows() { 0 } else { l.size * 6 }),
                 .Sound => 1000 + l.bytes.len() * 4,
@@ -134,26 +142,59 @@ pub fn Loader.next_cost(l: Loader) -> u64 {
     }
 }
 
-/// The most memory it takes until it is done, with the asset it makes. It knows more after the first step.
-pub fn Loader.peak(l: Loader) -> u64 {
-    if l.gltf is .Some(g) { return g.size() + g.unpacked }
-    if l.stage == .Done { return l.size_now() }
-    // The file and a copy of what is in it.
-    // Blocks unpack to four times their size.
-    if l.stage == .Rows { return l.size_now() + l.size * 8 }
-    if is_baked(l.bytes) && l.kind == .Model { return l.bytes.len() + full_size(l.bytes) }
+/// The most memory it takes until it is done, with the asset it makes. Before `is_sized` it is less than that.
+pub fn Loader.peak(l: Loader) -> u64 { std.num.max(l.size_now(), l.promise()) }
+
+/// Whether `peak` is the last word. A model has to be opened first, also for an image inside it.
+fn Loader.is_sized(l: Loader) -> bool { is_baked(l.bytes) || (l.image.is_none() && !(l.kind == .Model && l.stage == .Start)) }
+
+priv fn Loader.promise(l: Loader) -> u64 {
+    if l.gltf is .Some(g) { return g.whole_size() + (if l.image is .Some(k) { g.image_length(k) } else { g.unpacked + g.schema.model.nodes.len() * 200 }) }
+    // The blocks of a picture go as its pixels come.
+    if l.stage == .Unpack { return plain_size(l) + (if l.level < l.mips.len() { (l.size_now() - l.plain.len()) } else { 0 }) }
+    // The file and a copy of what is in it. Blocks unpack to four times their size.
+    if is_baked(l.bytes) && (l.kind == .Model || l.kind == .Sound) { return l.bytes.len() + full_size(l.bytes) }
     if is_baked(l.bytes) { return l.bytes.len() * (if !l.blocks && holds_blocks(l.bytes, l.kind) { 6 } else { 2 }) }
+    if !l.is_sized() || l.stage == .Check || l.stage == .Done { return 0 }
     match l.kind {
-        // The picture, its smaller sizes, and once more while the file is decoded.
-        .Color | .Data => l.bytes.len() + l.size * 10
-        .Light => l.bytes.len() * 5
-        .Sound => l.bytes.len() * 5 + flac_size(l.bytes)
-        .Model => l.bytes.len() * 3
-        .Sheet | .Material | .List | .Text | .Bytes => l.bytes.len() * 2
+        // The picture and a third more for its smaller sizes. A small one is decoded at once, with a copy of its rows.
+        .Color | .Data => l.file + (if l.size > LARGE { l.size * 16 / 3 + ROWS } else { l.size * 8 })
+        // Two bytes for each of four channels, and a third more for the smaller sizes.
+        .Light => l.file + l.size * 11 + 64
+        .Sound => l.file + (if flac_size(l.bytes) > 0 { flac_size(l.bytes) } else { l.file * 32 / wav_bits(l.bytes) })
+        .Model => 0
+        // The bytes of the file are the asset.
+        .Bytes => l.file
+        .Text => l.file * 2
+        .Sheet | .Material | .List => l.file * 3 + 1024
     }
 }
 
-/// What the arrays of a baked model take in their full form, and all else in its file as it is.
+/// The pixels of all mips once they are unpacked.
+priv fn plain_size(l: Loader) -> u64 {
+    let total: u64 = 0
+    for m in l.mips { total += m.w.to_u64() * m.h.to_u64() * (if l.kind == .Light { 8 } else { 4 }) }
+    total
+}
+
+/// About how much memory the asset takes once it is loaded, for the kinds that go to the graphics card.
+priv fn result_of(l: Loader) -> u64 {
+    if l.image.is_some() || !(l.kind is .Model | .Color | .Data | .Light) { return 0 }
+    if l.gltf is .Some(g) { return g.unpacked + g.schema.model.nodes.len() * 200 }
+    if l.stage == .Unpack { return plain_size(l) }
+    if l.stage == .Check || l.stage == .Done { return l.size_now() - l.bytes.len() }
+    if is_baked(l.bytes) {
+        return if l.kind == .Model { full_size(l.bytes) } else { l.bytes.len() * (if !l.blocks && holds_blocks(l.bytes, l.kind) { 4 } else { 1 }) }
+    }
+    match l.kind {
+        // A picture and its smaller sizes are four thirds of its pixels.
+        .Color | .Data => l.size * 16 / 3 + 64
+        .Light => l.size * 11 + 64
+        _ => 0
+    }
+}
+
+/// What the arrays of a baked model or sound take in their full form, and all else in its file as it is.
 priv fn full_size(d: [u8]) -> u64 {
     let total = d.len()
     if d.len() < HEADER { return total }
@@ -161,6 +202,7 @@ priv fn full_size(d: [u8]) -> u64 {
         let b = read_row(d, i) catch { Error { .. } => return total }
         let full = match b.role {
             .Positions | .Normals | .Tangents | .Uv0 | .Uv1 | .Colors | .Joints | .Weights | .Indices | .LevelIndices => stride_of(Form {}, b.role)
+            .Samples => 4
             _ => 0
         }
         let small = b.stride.to_u64()
@@ -182,11 +224,21 @@ pub fn Loader.size_now(l: Loader) -> u64 {
     if l.png is .Some(r) { total += r.size() }
     if l.jpeg is .Some(r) { total += r.size() }
     for m in l.mips { total += m.rgba.len() }
-    if l.gltf is .Some(g) { total += g.size() + model_size(g.schema.model) }
-    if l.model is .Some(m) { total += model_size(m) }
+    if l.gltf is .Some(g) { total += g.size() + model_size(g.schema.model) + pictures_in(g.schema.model) }
+    if l.model is .Some(m) { total += model_size(m) + pictures_in(m) }
     if l.sound is .Some(s) { total += s.samples.len() * 4 }
     total
 }
+
+/// The pictures that were copied out of the file of a model, until each of them is loaded by itself.
+priv fn pictures_in(m: Model) -> u64 {
+    let total: u64 = 0
+    for x in m.images { if x is .Embedded { bytes } { total += bytes.len() } }
+    total
+}
+
+/// What a reader that goes by rows keeps beside the file and the pixels, at most.
+priv const ROWS: u64 = 262_144
 
 /// Pictures with fewer pixels are decoded in one step, which is faster in all.
 priv const LARGE: u64 = 262_144
@@ -210,6 +262,10 @@ pub fn Loader.step(mut l: Loader) -> bool fails { Error } {
                 check_length(l.bytes)?
                 l.hash = std.hash.xxh64(l.bytes[0..24], 0)
                 l.stage = .Hash
+            } else if l.image.is_some() {
+                let bytes = std.mem.take(mut l.bytes)
+                l.gltf = .Some(Gltf.open(if model_of(l.path) is .Some(m) { m.0.clone() } else { l.path.clone() }, move bytes)?)
+                l.stage = .Inside
             } else if mixed_up(l.kind, l.path, l.bytes) is .Some(e) {
                 fail e
             } else if l.goes_by_rows() {
@@ -238,6 +294,14 @@ pub fn Loader.step(mut l: Loader) -> bool fails { Error } {
         .Hash => {
             if !hash_piece(l.bytes, mut l.hash_at, mut l.hash) { l.start_baked()? }
         },
+        .Inside => {
+            let (g, k) = (std.mem.take(mut l.gltf), std.mem.take(mut l.image))
+            if g is .Some(open) && k is .Some(image) { l.bytes = open.image(image)? }
+            let (w, h) = image_size(l.bytes)
+            l.size = w.to_u64() * h.to_u64()
+            l.file = l.bytes.len()
+            l.stage = .Start
+        }
         .Rows => l.next_rows()?,
         .Gltf => {
             let .Some(g) = std.mem.take(mut l.gltf) else { return false }
@@ -340,7 +404,7 @@ priv fn Loader.start_baked(mut l: Loader) fails { Error } {
             let rate = get_u32(l.bytes, mut u)?
             let channels = get_u32(l.bytes, mut u)?
             if rate == 0 || channels == 0 || channels > 8 { fail bad("record", "describes no sound. Bake the file again") }
-            l.sound = .Some(Sound { rate, channels, samples: unpack_f32s(l.bytes, mut u, .Samples)? })
+            l.sound = .Some(Sound { rate, channels, samples: unpack_samples(l.bytes, mut u)? })
             l.stage = .Done
         },
         .Sheet => {

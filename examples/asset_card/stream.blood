@@ -1,0 +1,144 @@
+/// Flies over one gibibyte of baked pictures and models on a real graphics card, with 256 MiB for everything:
+/// `blood run --release asset_card.stream.main -- [FOLDER] [vulkan|direct3d12]`.
+///
+/// It writes the files to a folder of its own and deletes them at the end. The first flight goes through
+/// `stream_check.Metered`, which counts the memory of the card, and through the card's own checks, and reads the
+/// finished picture back: each place has a colour of its own, so a wrong picture, or one that was taken away too early,
+/// shows. Then come three flights with nothing in between, for the time that uploads take of the game's thread.
+namespace asset_card.stream
+
+/// What the flights found.
+pub struct Found {
+    pub text: str
+    /// Whether the memory stayed under the limit and every colour was right, and whether uploads were quick enough.
+    pub right: bool
+    pub quick: bool
+}
+
+/// The longest that an upload may take in 95 of 100 frames, in nanoseconds.
+priv const QUICK: u64 = 2_000_000
+
+/// Prints what it measured. Exits with 1 when a promise was broken.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let backend = asset_card.backend_of(args)
+    let folder = "${std.sys.Env.var("TEMP") ?? "."}/bloodsack-ground"
+    for a in args { if a != "vulkan" && a != "direct3d12" { folder = a.clone() } }
+    if std.sys.Fs.exists(folder)? {
+        std.sys.Stdio.write_out("`$folder` is there already. Name a folder that this program may make and delete\n")?
+        return 2
+    }
+    let ground = stream_check.Ground {}
+    if (try lay_out(folder, ground)) is .Err(e) {
+        // The disk may be full, and then most of it is from here.
+        std.sys.Fs.remove_tree(folder)?
+        std.sys.Stdio.write_out("could not use ${e.path}: ${e.kind}\n")?
+        return 1
+    }
+    let watched = provide { platform.Native, stream_check.Metered } {
+        try { watch(folder, ground, backend)? } catch {
+            platform.Error { what, why } | gpu.Error { what, why } => failed("could not $what: $why")
+            std.sys.IoError { path, kind } => failed("could not use $path: $kind")
+        }
+    }
+    let timed = provide { platform.Native } {
+        try { time(folder, ground, backend)? } catch {
+            platform.Error { what, why } | gpu.Error { what, why } => failed("could not $what: $why")
+            std.sys.IoError { path, kind } => failed("could not use $path: $kind")
+        }
+    }
+    std.sys.Fs.remove_tree(folder)?
+    std.sys.Stdio.write_out("${watched.text}${timed.text}")?
+    if watched.right && timed.right && timed.quick { 0 } else { 1 }
+}
+
+/// Writes the files of the ground.
+priv fn lay_out(folder: str, ground: stream_check.Ground) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for i in 0..ground.places {
+        let f = ground.file(i)
+        std.sys.Fs.write("$folder/${f.path}", f.bytes)?
+    }
+}
+
+priv fn failed(why: str) -> Found { Found { text: "$why\n", right: false, quick: false } }
+
+priv fn feed(mut f: stream_check.Flight, folder: str) needs { std.sys.Fs } {
+    for w in f.store.take_wants() {
+        match try std.sys.Fs.read("$folder/${w.baked}") { .Ok(bytes) => f.store.supply(w, bytes), .Err(e) => f.store.refuse(w, "$e") }
+    }
+}
+
+/// One flight in which every frame is counted and every sixteenth is looked at.
+priv fn watch(folder: str, ground: stream_check.Ground, backend: platform.Backend) -> Found needs { platform.Native, stream_check.Meter, std.sys.Fs } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: true)?
+    defer g.close()
+    let how = stream_check.How {}
+    let f = stream_check.Flight.open(mut g, first_light.solid_vs(), first_light.solid_fs(), ground, how)?
+    let (most, over, looked, wrong) = (0u64, 0u64, 0u64, 0u64)
+    while f.flies() {
+        feed(mut f, folder)
+        f.frame(mut g, { => std.perf.now_ns() })?
+        let all = f.store.held() + stream_check.Meter.seen().now
+        most = std.num.max(most, all)
+        if all > how.limit { over += 1 }
+        if f.at % 16 != 0 { continue }
+        let pixels = g.read_texture(f.rig.picture)?
+        let first = (f.at - 1) / how.rest
+        for x in f.last {
+            let k = x.0 - first
+            let at = math.Vec2.new((k % 4).to_f32() * 0.5 - 0.75, (k / 4).to_f32() * 0.5 - 0.5)
+            let (px, py) = (((at.x + 1.0) * 128.0).to_u64() - 8, ((1.0 - at.y) * 128.0).to_u64() - 8)
+            looked += 1
+            if !is_lit(stream_check.color_of(x.0), stream_check.rig.mean(pixels, px, py, 16)) { wrong += 1 }
+        }
+    }
+    let seen = stream_check.Meter.seen()
+    let problems = f.store.problems()
+    f.close(g)
+    let complaints = p.complaints()
+    let text = "${g.caps().card} through ${g.caps().driver}\n${seen.copied / 1_048_576} MiB were copied to the card. All memory together took at most ${most / 1_048_576} MiB of ${how.limit / 1_048_576}, and in $over frames more than that.\n$looked pictures were read back, and $wrong had a wrong colour. ${seen.early} things were released while a frame still read them.\n${complaints.len()} complaints of the card's checks, ${problems.len()} problems of the store\n"
+    for c in complaints { text.push("complaint: $c\n") }
+    for x in problems { text.push("problem: ${x.path}: ${x.why}\n") }
+    Found { text, right: over == 0 && looked > 400 && wrong == 0 && seen.early == 0 && complaints.is_empty() && problems.is_empty(), quick: true }
+}
+
+/// Whether a square on the screen has a colour as the light makes it. The shader multiplies the light of a texel by
+/// 1.105, 1.125 and 1.19 where a surface faces the viewer: that is one sun of strength 1 and a little sky.
+pub fn is_lit(color: [u8; 3], seen: [u64; 3]) -> bool {
+    let sun: [f64; 3] = [1.105, 1.125, 1.19]
+    for c in 0..3 {
+        let x = color[c].to_f64() / 255.0
+        let light = std.f64.min((if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }) * sun[c], 1.0)
+        let want = 255.0 * (if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 })
+        if (want - seen[c].to_f64()).abs() > 4.0 { return false }
+    }
+    true
+}
+
+/// Three flights with nothing between the game and the card's driver.
+priv fn time(folder: str, ground: stream_check.Ground, backend: platform.Backend) -> Found needs { platform.Native, std.sys.Fs } fails { platform.Error, gpu.Error, std.sys.IoError } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    let out = Found { text: "\nMilliseconds of the game's thread in a frame. The last four are the p95 of the parts.\n| Flight | Upload, p50 | p95 | p99 | Longest | All asset work, p95 | Giving back | Making textures and buffers | Writing the bytes | Recording the copies |\n|---|---|---|---|---|---|---|---|---|---|\n", right: true, quick: true }
+    for n in 1..4 {
+        let f = stream_check.Flight.open(mut g, first_light.solid_vs(), first_light.solid_fs(), ground)?
+        while f.flies() {
+            feed(mut f, folder)
+            f.frame(mut g, { => std.perf.now_ns() })?
+        }
+        // The first frames make the pipeline and the staging memory, and count like all others.
+        let up = [ms(stream_check.part_of(f.uploads, k)) for k in [50u64, 95, 99, 100]]
+        let of = [ms(stream_check.part_of([p[k] for p in f.parts], 95)) for k in 0..4]
+        out.text.push("| $n | ${up[0]} | ${up[1]} | ${up[2]} | ${up[3]} | ${ms(stream_check.part_of(f.works, 95))} | ${of[0]} | ${of[1]} | ${of[2]} | ${of[3]} |\n")
+        out.quick = out.quick && stream_check.part_of(f.uploads, 95) <= QUICK
+        f.close(g)
+    }
+    out
+}
+
+priv fn ms(ns: u64) -> str { asset_card.two(ns.to_f32() / 1.0e6) }

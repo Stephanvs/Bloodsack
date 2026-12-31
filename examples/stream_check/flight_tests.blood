@@ -1,0 +1,118 @@
+namespace stream_check
+
+/// What a flight in memory found.
+priv struct Landed { over: u64, wrong: u64, seen: Seen, most: u64, drawn: u64, asked: u64, problems: Vec<assets.Problem>, read: u64 }
+
+/// Flies over the ground with a card in memory. Every frame is checked: the memory, and that each thing that is
+/// drawn has the bytes of its own file and of no other.
+priv fn fly(ground: Ground, how: How) -> Landed needs { gpu.Driver, Meter } fails { gpu.Error, assets.Error } {
+    let files = [ground.file(i) for i in 0..ground.places]
+    let right = [sum_on_card(files[i], ground.is_model(i))? for i in 0..ground.places]
+    let g = gpu.simulated()
+    defer g.close()
+    let (vertex, fragment) = plain_shaders()
+    let f = Flight.open(mut g, vertex, fragment, ground, how)?
+    let out = Landed { over: 0, wrong: 0, seen: Meter.seen(), most: 0, drawn: 0, asked: 0, problems: [], read: 0 }
+    while f.flies() {
+        for w in f.store.take_wants() {
+            for x in files {
+                if x.path == w.baked {
+                    out.read += x.bytes.len()
+                    f.store.supply(w, x.bytes.clone())
+                    break
+                }
+            }
+        }
+        f.frame(mut g, { => std.perf.now_ns() })?
+        let all = f.store.held() + Meter.seen().now
+        out.most = std.num.max(out.most, all)
+        if all > how.limit { out.over += 1 }
+        for x in f.last {
+            if f.rig.texture(ground.path(x.0)) is .Some(t) && Meter.content(t.id()) == right[x.0] {} else { out.wrong += 1 }
+            if f.rig.parts(ground.path(x.1)) is .Some(b) && Meter.content(b[0].id()) == right[x.1] {} else { out.wrong += 1 }
+        }
+    }
+    out.seen = Meter.seen()
+    out.drawn = f.drawn
+    out.asked = f.asked
+    out.problems = f.store.problems()
+    f.close(g)
+    out
+}
+
+/// A ground of 47 MB, and a limit of 12 MB for all.
+priv fn small() -> (Ground, How) { (Ground { places: 120, side: 512, cells: 100 }, How { limit: 12_582_912, in_view: 6, rest: 6, copy: 262_144, plan: 98_304, room: 500_000, spare: 1_048_576 }) }
+
+test "a flight stays under one limit for all memory, here and on the card, in every frame" {
+    provide { gpu.Sim, Metered } {
+        let (ground, how) = small()
+        let l = fly(ground, how)?
+        assert l.over == 0 && l.wrong == 0 && l.problems == []
+        // Everything was read once, and most of what was in view was there. Each place is a few frames on its way.
+        assert l.read > 46_000_000 && l.most > 6_000_000
+        assert l.drawn * 10 > l.asked * 8
+        // Nothing was released while a frame on its way could read it, so no driver has to wait with anything.
+        assert l.seen.early == 0
+    }
+}
+
+test "the meter notices a release that comes too early, and waits with it" {
+    provide { gpu.Sim, Metered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let canvas = g.texture(gpu.TextureSpec { width: 64, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let c = g.commands()?
+        let pass = c.render([gpu.ColorTarget { texture: canvas, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+        pass.end()
+        c.submit()?
+        assert Meter.seen().assets == 64 * 64 * 4
+        g.release_texture(canvas)
+        assert Meter.seen().early == 1 && Meter.seen().assets == 64 * 64 * 4
+        // Two more frames, and then the third behind it is done with the first.
+        for k in 0..3 {
+            assert Meter.seen().assets == 64 * 64 * 4
+            let c = g.commands()?
+            c.submit()?
+        }
+        assert Meter.seen().assets == 0
+    }
+}
+
+test "the meter tells one content from another" {
+    provide { gpu.Sim, Metered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let s = g.staging(4096)?
+        let made: Vec<gpu.Buffer> = []
+        for data in [[1u8, 2, 3, 4], [1, 2, 3, 4], [4, 3, 2, 1]] {
+            let b = g.buffer(4, vertex: true)?
+            s.bytes(g, b, 0, data)
+            made.push(b)
+        }
+        let c = g.commands()?
+        s.flush(g, mut c)
+        c.submit()?
+        assert Meter.content(made[0].id()) == Meter.content(made[1].id()) && Meter.content(made[0].id()) != Meter.content(made[2].id())
+        assert Meter.content(made[0].id()) != 0 && Meter.seen().copied == 12
+        // The same bytes in two pieces, over what was there, are the same content.
+        let c = g.commands()?
+        s.bytes(g, made[2], 0, [1, 2, 3, 4])
+        s.flush(g, mut c)
+        c.submit()?
+        assert Meter.content(made[2].id()) == Meter.content(made[0].id())
+        assert sum_of(0, [1, 2, 3, 4, 5, 6, 7, 8]) == sum_of(0, [1, 2, 3, 4]).wrapping_add(sum_of(4, [5, 6, 7, 8]))
+        assert sum_of(0, [1, 2, 3, 4, 5, 6, 7, 8]) != sum_of(0, [5, 6, 7, 8, 1, 2, 3, 4])
+        g.release_staging(move s)
+    }
+}
+
+test "no two places have the same colour or the same file" {
+    let ground = Ground { places: 216, side: 8, cells: 2 }
+    let seen: Set<(u8, u8, u8)> = Set.new()
+    for i in 0..216 {
+        let c = color_of(i)
+        assert seen.insert((c[0], c[1], c[2]))
+    }
+    let hashes: Set<u64> = Set.new()
+    for i in 0..216 { assert hashes.insert(std.hash.xxh64(ground.file(i).bytes, 0)) }
+}

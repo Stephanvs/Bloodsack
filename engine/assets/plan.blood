@@ -1,0 +1,180 @@
+/// What a store plans for the graphics card, and what a renderer really takes from it.
+///
+/// What a game loads and evicts under a `limit` depends on its steps and on nothing else. Else a run that is played
+/// back on a slower computer would go another way. So the store never asks how far the renderer is. It has a plan: each
+/// step copies `Assets.copy_step` bytes to the card, in the order in which the assets were loaded, and that decides
+/// what counts as memory and when room is free. A run without a window follows the same plan.
+///
+/// The pixels and vertices themselves lie beside the plan, as parcels for the renderer. A renderer that takes at least
+/// as much in each step as the plan does keeps the real memory under the limit too. A slower one holds more for a
+/// while, and `Assets.held` says how much.
+namespace assets
+
+/// An asset on its way to the card, as planned.
+@derive(Copy)
+priv struct Planned { entry: u32, left: u64 }
+
+/// Puts a version that was just loaded in the plan. `total` is what it takes on the card, and `here` what its arrays
+/// take until they are there.
+priv fn plan_copy(mut a: Assets, at: u64, total: u64, here: u64) {
+    let last = a.frame + a.in_flight
+    // The card may have a part of the version before, because a renderer may be ahead of the plan.
+    let gone = a.entries[at].arriving
+    unplan(mut a, at)
+    a.entries[at].arriving = total
+    a.entries[at].here = here
+    if total > 0 { a.plan.push_back(Planned { entry: at.to_u32(), left: total }) } else {
+        // The new version has nothing for the card, so the old one goes.
+        gone += a.entries[at].card
+        a.entries[at].card = 0
+        say_freed(mut a, at)
+    }
+    if gone > 0 { a.fading.push((gone, last)) }
+    recount(mut a, at)
+}
+
+/// Takes what is on its way of an asset out of the plan.
+priv fn unplan(mut a: Assets, at: u64) {
+    if a.entries[at].arriving == 0 { return }
+    for _ in 0..a.plan.len() { if a.plan.pop_front() is .Some(p) { if p.entry.to_u64() != at { a.plan.push_back(p) } } }
+}
+
+/// One step of the plan.
+priv fn advance_plan(mut a: Assets) {
+    let frame = a.frame
+    a.fading.retain { f => f.1 > frame }
+    let left = a.copy_step
+    while left > 0 && a.plan.pop_front() is .Some(next) {
+        let n = std.num.min(left, next.left)
+        left -= n
+        let at = next.entry.to_u64()
+        a.entries[at].copied = frame
+        if next.left > n { return a.plan.push_front(Planned { left: next.left - n, ..next }) }
+        if a.entries[at].card > 0 { a.fading.push((a.entries[at].card, frame + a.in_flight)) }
+        a.entries[at].card = a.entries[at].arriving
+        a.entries[at].arriving = 0
+        a.entries[at].here = 0
+        recount(mut a, at)
+    }
+}
+
+/// Takes an evicted asset out of the plan. What the card has of it counts until no frame can read it or copy to it any
+/// more, with a frame in each step, and one step longer, in which the renderer gives it back.
+priv fn plan_free(mut a: Assets, at: u64) {
+    let e = a.entries[at]
+    // A renderer may be ahead of the plan and copy to it at this moment.
+    let last = std.num.max(if e.arriving > 0 { a.frame } else { e.copied }, e.touched - std.num.min(e.touched, 1)) + a.in_flight
+    if e.card + e.arriving > 0 { a.fading.push((e.card + e.arriving, std.num.max(last, a.frame) + 1)) }
+    unplan(mut a, at)
+    a.entries[at].card = 0
+    a.entries[at].arriving = 0
+    a.entries[at].here = 0
+    recount(mut a, at)
+    say_freed(mut a, at)
+}
+
+/// Tells the renderer to give back what it has of an asset, once every frame is done that may read it or copy to it. This
+/// goes by what this renderer did, and the game never sees it.
+priv fn say_freed(mut a: Assets, at: u64) {
+    if a.entries[at].given == 0 { return }
+    // The first frame that shows a later step did not read it any more.
+    let read = a.drawn
+    if a.draws.find_index({ d => d.1 + 1 > a.entries[at].touched }) is .Some(k) { read = a.draws[k].0 - 1 }
+    let last = std.num.max(read, a.entries[at].given_in)
+    a.freed.push((Freed { path: a.entries[at].path.clone(), kind: a.entries[at].kind, number: a.entries[at].given }, last + a.in_flight))
+    a.entries[at].given = 0
+}
+
+/// Memory of evicted and replaced assets that is still counted.
+priv fn leaving(a: Assets) -> u64 {
+    let total: u64 = 0
+    for f in a.fading { if f.1 > a.frame { total += f.0 } }
+    total
+}
+
+/// What the card has or is about to get, by the plan.
+priv fn on_card(a: Assets) -> u64 { a.sum.card + leaving(a) }
+
+/// One version of an asset that the renderer has not taken completely, or whose last pieces it still holds.
+priv struct Parcel {
+    number: u64
+    /// `NONE` once the asset has another version or none. Then nobody wants the rest.
+    entry: u32
+    path: str
+    kind: Kind
+    /// What it did not take yet.
+    pieces: std.VecDeque<Upload>
+    /// It holds pieces that it got from the last `take_uploads`.
+    lent: bool = false
+    /// The arrays lie in here, and not in the asset.
+    own: bool = false
+    mips: Vec<Mip> = []
+    /// Counted through the meshes in order, as in `Upload.owner`.
+    surfaces: Vec<Surface> = []
+}
+
+/// Moves the arrays of a loaded asset into its parcel. A game that sets `drop_uploaded` never sees them, however fast its
+/// renderer is.
+priv fn take_arrays(mut a: Assets, at: u64, mut p: Parcel) {
+    p.own = true
+    if std.mem.take(mut a.entries[at].model) is .Some(m) {
+        for x in mut m.meshes { for s in mut x.surfaces { p.surfaces.push(take_surface(mut s)) } }
+        a.entries[at].model = .Some(move m)
+    }
+    if std.mem.take(mut a.entries[at].color) is .Some(t) {
+        p.mips = take_mips(mut t.mips)
+        a.entries[at].color = .Some(move t)
+    }
+    if std.mem.take(mut a.entries[at].data) is .Some(t) {
+        p.mips = take_mips(mut t.mips)
+        a.entries[at].data = .Some(move t)
+    }
+    if std.mem.take(mut a.entries[at].light) is .Some(t) {
+        p.mips = take_mips(mut t.mips)
+        a.entries[at].light = .Some(move t)
+    }
+}
+
+priv fn take_mips(mut mips: Vec<Mip>) -> Vec<Mip> {
+    let out: Vec<Mip> = []
+    for m in mut mips { out.push(Mip { w: m.w, h: m.h, rgba: std.mem.take(mut m.rgba) }) }
+    out
+}
+
+/// The arrays that go to the card. Morphs do not, so they stay.
+priv fn take_surface(mut s: Surface) -> Surface {
+    let out = Surface {
+        topology: s.topology, positions: std.mem.take(mut s.positions), normals: std.mem.take(mut s.normals), tangents: std.mem.take(mut s.tangents)
+        uv0: std.mem.take(mut s.uv0), uv1: std.mem.take(mut s.uv1), colors: std.mem.take(mut s.colors), joints: std.mem.take(mut s.joints)
+        weights: std.mem.take(mut s.weights), indices: std.mem.take(mut s.indices)
+    }
+    for l in mut s.levels { out.levels.push(Level { indices: std.mem.take(mut l.indices), error: l.error }) }
+    out
+}
+
+/// Before the value of an asset goes: the pieces that the renderer holds keep their bytes until it asks for the next
+/// ones, and those that nobody took are forgotten.
+priv fn leave_to_renderer(mut a: Assets, at: u64) {
+    let .Some(k) = a.parcels.find_index({ p => p.entry.to_u64() == at }) else { return }
+    let p = std.mem.replace(mut a.parcels[k], Parcel { number: 0, entry: NONE, path: "", kind: .Bytes, pieces: std.VecDeque.new() })
+    if !p.lent {
+        let _ = try a.parcels.remove(k)
+        return
+    }
+    if !p.own { take_arrays(mut a, at, mut p) }
+    p.entry = NONE
+    p.pieces.clear()
+    a.parcels[k] = move p
+}
+
+/// What the store really holds now, in bytes: loaded assets, files on their way, and the pixels and vertices that the
+/// renderer has not taken yet. It depends on how fast the renderer is, so a game must not decide anything by it.
+/// `Assets.memory` is what the store goes by.
+pub fn Assets.held(a: Assets) -> u64 {
+    let total = a.sum.size + a.sum.takes + strayed(a)
+    for p in a.parcels {
+        for m in p.mips { total += m.rgba.len() }
+        for s in p.surfaces { total += surface_size(s) }
+    }
+    total
+}

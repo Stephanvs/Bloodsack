@@ -1,0 +1,1271 @@
+/// What always holds, tried against many short lives of a store.
+///
+/// A life is some dozens of steps in which everything happens by chance that a game, a disk and a renderer can do to a
+/// store. After each step the rules are checked that hold at any time, and at the end, when all is left alone, the others:
+///
+/// 1. A state follows from facts. A good file is ready without a limit, a bad one has failed, and the disk says which is
+///    which. Under another limit, or with another file, an asset is what it would be in a new store.
+/// 2. What is touched and fits is ready within a bound of steps, whatever else there is. And what waits when all is quiet
+///    waits because there is no room for it.
+/// 3. `waiting` ends, and what is touched and cannot come has its line in `problems`. When all is well there is no line.
+/// 4. A renderer that does what `take_freed` and `take_uploads` say has exactly what the store has.
+/// 5. Nothing is freed that one of the last frames may have read or copied to, its memory counts until then, and nothing
+///    is evicted that was touched in one of them.
+/// 6. The assets never take more than the limit, with the room that is set aside for those on their way. What the store
+///    counts is what the arrays and files really take, and what it needs for a file is about what loading that takes.
+/// 7. The game sees the same with every renderer, and with none.
+/// 8. Nothing goes for nothing: what was evicted was needed, so is every file that is asked for, a file is read once for
+///    each asset in it that has no other to bring it, and touching something keeps what it needs and nothing else.
+///
+/// `life` returns the first rule that was broken, with the number of the life. The same number lives the same life again.
+/// What a life expects comes from the disk (`Drive.holds`) and not from another store, which would have the same faults.
+namespace assets
+
+/// Chance that is the same in every run.
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state + 0x9E37_79B9_7F4A_7C15
+    let x = d.state
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    (x ^ (x >> 31)) % sides
+}
+
+/// No limit, or one between 30 KB and 1 MB, more often a small one.
+priv fn Dice.limit(mut d: Dice) -> u64 {
+    let size = d.roll(6)
+    if size == 0 { 0 } else { (15_000 << size) + d.roll(15_000 << size) }
+}
+
+// The disk
+
+/// Each file has four good forms, and then it may be broken or missing.
+priv struct Forms { forms: Vec<Vec<Vec<u8>>> }
+
+priv const NAMES: [str; 14] = [
+    "p0.png", "p1.png", "p2.png", "p3.png", "m.glb", "b.gltf", "b.bin", "say.txt", "all.list.json", "more.list.json", "hop.wav", "hero.sheet.json", "wood.material.json", "sky.hdr"
+]
+priv const GLTF: u64 = 5
+priv const BIN: u64 = 6
+priv const BROKEN: u64 = 4
+priv const MISSING: u64 = 5
+
+/// A form of each file with which everything is good.
+priv const MENDED: [u64; 14] = [3, 1, 2, 3, 2, 1, 1, 2, 3, 3, 1, 2, 3, 2]
+
+/// How wide the picture of each form is, and which pictures lie in each form of `m.glb`.
+priv const SIDES: [u32; 4] = [4, 24, 64, 120]
+priv fn inside(form: u64) -> Vec<u64> { match form { 1 => [1, 0], 2 => [2, 1, 0], 3 => [3], _ => [] } }
+
+priv fn needs_of(path: str, form: u64) -> Vec<str> {
+    if path == "all.list.json" { return match form { 1 => ["p2.png", "more.list.json"], 2 => ["m.glb", "say.txt"], 3 => ["b.gltf", "p0.png", "more.list.json"], _ => [] } }
+    match form { 0 => ["hop.wav"], 1 => ["all.list.json"], 2 => ["hero.sheet.json", "wood.material.json"], _ => ["p3.png", "sky.hdr"] }
+}
+
+/// A grey picture. Its value says which form it is.
+priv fn grey(form: u64) -> Vec<u8> {
+    let side = SIDES[form]
+    let value = (form * 50 + 30).to_u8()
+    let pixels: Vec<u8> = []
+    for _ in 0..side * side { for x in [value, value, value, 255] { pixels.push(x) } }
+    png(side, side, pixels)
+}
+
+/// A strip of points with a material for each picture. The first form of `m.glb` has neither.
+priv fn painted(form: u64, is_glb: bool) -> GltfWriter {
+    let w = GltfWriter.new()
+    if is_glb && form == 0 {
+        w.add("\"nodes\":[{\"name\":\"empty\"}]")
+        return w
+    }
+    let points: Vec<f32> = []
+    for i in 0..[1u64, 8, 20, 40][form] * 9 { for x in [i.to_f32(), (i % 3).to_f32(), 0.0] { points.push(x) } }
+    let p = w.floats("VEC3", points)
+    let images: Vec<str> = []
+    let own: Vec<u64> = if is_glb { inside(form) } else { [form] }
+    for k in own { images.push("{\"bufferView\":${w.view(grey(k))},\"mimeType\":\"image/png\"}") }
+    if !is_glb { images.push("{\"uri\":\"p1.png\"}") }
+    let textures: Vec<str> = []
+    let materials: Vec<str> = []
+    for k in 0..images.len() {
+        textures.push("{\"source\":$k}")
+        materials.push("{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":$k}}}")
+    }
+    w.add("\"images\":[${std.text.join(images, ",")}],\"textures\":[${std.text.join(textures, ",")}],\"materials\":[${std.text.join(materials, ",")}]")
+    w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$p},\"material\":0}]}],\"nodes\":[{\"mesh\":0}]")
+    w
+}
+
+/// A picture of light whose rows are stored as they are.
+priv fn light_file(form: u64) -> Vec<u8> {
+    let (w, h) = ([2u64, 6, 7, 7][form], [2u64, 8, 40, 200][form])
+    let out = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+    for _ in 0..w * h { for x in [100u8, 90, 80, 128] { out.push(x) } }
+    out
+}
+
+priv fn good_file(name: str, k: u64) -> Vec<u8> {
+    match name {
+        "m.glb" => painted(k, true).glb()
+        "b.gltf" => std.bytes.of_str(painted(k, false).json("b.bin"))
+        "b.bin" => painted(k, false).bin()
+        "say.txt" => Vec.filled([3u64, 2_000, 30_000, 90_000][k], 'a')
+        "hop.wav" => {
+            let data: Vec<u8> = Vec.filled([2u64, 400, 6_000, 40_000][k], 64)
+            wav(1, 1, 16, data)
+        }
+        "hero.sheet.json" => std.bytes.of_str("{\"image\":\"p0.png\",\"frames\":{\"idle\":{\"x\":0,\"y\":0,\"w\":${SIDES[k]},\"h\":${SIDES[k]}}}}")
+        "wood.material.json" => std.bytes.of_str(["{\"roughness\":0.5}", "{\"base_color_map\":\"p2.png\"}", "{\"normal_map\":\"p1.png\"}", "{\"base_color_map\":\"p2.png\",\"normal_map\":\"p1.png\"}"][k])
+        "sky.hdr" => light_file(k)
+        "all.list.json" | "more.list.json" => {
+            let names: Vec<str> = ["\"$n\"" for n in needs_of(name, k)]
+            std.bytes.of_str("{\"needs\":[${std.text.join(names, ",")}]}")
+        }
+        _ => grey(k)
+    }
+}
+
+priv fn all_forms() -> Forms {
+    let f = Forms { forms: [] }
+    for name in NAMES {
+        let forms: Vec<Vec<u8>> = [good_file(name, k) for k in 0..4]
+        forms.push([1, 2, 3])
+        forms.push([])
+        // Any bytes are a text, so a broken one has a byte that no text has.
+        if name == "say.txt" { forms[BROKEN] = [0xFF, 0xFE] }
+        f.forms.push(forms)
+    }
+    f
+}
+
+/// The disk of a life: which form each file has, and the baked files that somebody made of some of them.
+priv struct Drive { now: Vec<u64>, baked: Map<str, Vec<u8>>, trusts: bool = false }
+
+priv fn number_of(path: str) -> Option<u64> {
+    for i in 0..NAMES.len() { if NAMES[i] == path { return .Some(i) } }
+    .None
+}
+
+/// Empty when there is no such file.
+priv fn Drive.read(d: Drive, all: Forms, path: str) -> Vec<u8> {
+    if d.baked.get_cloned_str(path) is .Some(b) { return b }
+    if number_of(path) is .Some(i) { all.forms[i][d.now[i]].clone() } else { [] }
+}
+
+/// The form of a file that lies in its baked file, when a store uses that: its sources are gone or the same, or the game
+/// trusts it.
+priv fn Drive.baked_form(d: Drive, all: Forms, path: str, kind: Kind) -> Option<u64> {
+    let .Some(b) = d.baked.get_cloned_str(baked_path(path, kind)) else { return .None }
+    let sources: Vec<SourceFile> = baked_sources(b) ?? []
+    let form: Option<u64> = .None
+    for s in sources {
+        let bytes = d.read(all, s.path)
+        if !d.trusts && !bytes.is_empty() && std.hash.xxh64(bytes, 0) != s.hash { return .None }
+        if s.path != file_named(path) { continue }
+        if number_of(s.path) is .Some(i) { for k in 0..4 { if std.hash.xxh64(all.forms[i][k], 0) == s.hash { form = .Some(k) } } }
+    }
+    form
+}
+
+priv fn file_named(path: str) -> str { if model_of(path) is .Some(m) { m.0.clone() } else { path.clone() } }
+
+/// The form that a store finds of a file.
+priv fn Drive.form(d: Drive, all: Forms, path: str, kind: Kind) -> u64 {
+    if d.baked_form(all, path, kind) is .Some(k) { return k }
+    if number_of(file_named(path)) is .Some(i) { d.now[i] } else { MISSING }
+}
+
+/// Whether an asset can be loaded from this disk, with everything it needs. `trail` are the lists on the way to it.
+priv fn Drive.holds(d: Drive, all: Forms, path: str, kind: Kind, trail: Vec<str>) -> bool {
+    let baked = d.baked_form(all, path, kind).is_some()
+    let form = d.form(all, path, kind)
+    // Any bytes are a file of this kind.
+    if form >= BROKEN { return kind == .Bytes && form == BROKEN }
+    if model_of(path) is .Some(m) { return baked || (if m.0 == "m.glb" { m.1 < inside(form).len() } else { m.1 == 0 && d.now[BIN] == form }) }
+    match path {
+        "m.glb" => {
+            // From the source its pictures come with it.
+            let good = true
+            if baked { for k in 0..inside(form).len() { good = good && d.holds(all, "m.glb.image$k", .Color, []) } }
+            good
+        }
+        "b.gltf" => (if baked { d.holds(all, "b.gltf.image0", .Color, []) } else { d.now[BIN] == form }) && d.holds(all, "p1.png", .Color, [])
+        "hero.sheet.json" => d.holds(all, "p0.png", .Color, []) && d.form(all, "p0.png", .Color) >= form
+        "wood.material.json" => (form % 2 == 0 || d.holds(all, "p2.png", .Color, [])) && (form < 2 || d.holds(all, "p1.png", .Data, []))
+        "all.list.json" | "more.list.json" => {
+            if trail.contains(path) { return false }
+            let on = trail.clone()
+            on.push(path.clone())
+            let good = true
+            for n in needs_of(path, form) { good = good && d.holds(all, n, kind_of(n), on) }
+            good
+        }
+        _ => true
+    }
+}
+
+/// How wide a picture is that a store loads from this disk.
+priv fn Drive.side(d: Drive, all: Forms, path: str) -> u32 {
+    let form = d.form(all, path, .Color)
+    if model_of(path) is .Some(m) && m.0 == "m.glb" { SIDES[inside(form)[m.1]] } else { SIDES[form] }
+}
+
+/// Bakes a file as it is now, with what it needs, and says which files it wrote. They stay when the source changes later,
+/// and are too old then.
+priv fn Drive.bake(mut d: Drive, all: Forms, path: str) -> Vec<str> {
+    let a = Assets.new()
+    a.load_by_name(path)
+    while a.waiting() > 0 {
+        for w in a.take_wants() {
+            let bytes = d.read(all, w.path)
+            if bytes.is_empty() { a.refuse(w, "it is not there") } else { a.supply(w, bytes) }
+        }
+        let _ = a.work(PLENTY)
+    }
+    let wrote: Vec<str> = []
+    for f in a.baked_files(blocks: d.now[0] % 2 == 0, effort: .Fast) {
+        if !f.path.ends_with(".baked") { continue }
+        d.baked.insert(f.path.clone(), f.bytes.clone())
+        wrote.push(f.path.clone())
+    }
+    wrote
+}
+
+// The renderer
+
+/// What the renderer has by one path and kind.
+priv struct OnShelf { number: u64 = 0, bytes: u64 = 0, coming: u64 = 0, came: u64 = 0, used: u64 = 0 }
+
+/// A renderer that does what the store says and nothing else. It keeps the pieces of the last frame with their first
+/// bytes, because it may copy them only now.
+priv struct Painter { frame: u64 = 0, has: Map<str, OnShelf> = Map.new(), late: Vec<(Upload, u8)> = [] }
+
+@derive(Copy, Eq)
+priv enum Pace { Fast, Slow, Rare, Never }
+
+/// One frame. Says which rule was broken.
+priv fn Painter.draw(mut p: Painter, mut a: Assets, budget: u64, view: Vec<(str, Kind)>) -> str {
+    p.frame += 1
+    for f in a.take_freed() {
+        let key = shelf_key(f.kind, f.path)
+        let .Some(old) = p.has.remove(key) else { return "4: `$key` is freed, and nothing of it is there" }
+        if std.num.max(old.number, old.coming) > f.number { return "4: `$key` is freed up to ${f.number}, and the renderer has ${std.num.max(old.number, old.coming)}" }
+        if old.used + a.in_flight > p.frame { return "5: `$key` is freed in frame ${p.frame}, and frame ${old.used} used it" }
+    }
+    for x in p.late {
+        let bytes = a.upload_bytes(x.0)
+        if bytes.len() != x.0.len || bytes[0] != x.1 { return "4: a piece of `${x.0.path}` was changed before the next ones were taken" }
+    }
+    p.late = []
+    for u in a.take_uploads(budget) {
+        let key = shelf_key(u.kind, u.path)
+        let bytes = a.upload_bytes(u)
+        if bytes.len() != u.len { return "4: a piece of `$key` has ${bytes.len()} bytes and not ${u.len}" }
+        let x = p.has.get_cloned_str(key) ?? OnShelf {}
+        if u.number < std.num.max(x.coming, x.number) { return "4: `$key` goes back from ${std.num.max(x.coming, x.number)} to ${u.number}" }
+        if u.number != x.coming {
+            if u.number == x.number { return "4: `$key` is sent twice" }
+            x.coming = u.number
+            x.came = 0
+        }
+        p.late.push((u.clone(), bytes[0]))
+        x.came += u.len
+        x.used = p.frame
+        if u.last {
+            x.number = u.number
+            x.bytes = x.came
+            x.coming = 0
+            x.came = 0
+        }
+        p.has.insert(key, x)
+    }
+    for v in view {
+        let key = shelf_key(v.1, v.0)
+        if p.has.get_cloned_str(key) is .Some(x) && x.number > 0 {
+            x.used = p.frame
+            p.has.insert(key, x)
+        }
+    }
+    ""
+}
+
+// A life
+
+@derive(sack.World)
+priv struct Den { pub ids: sack.Entities = sack.Entities.new(), pub assets: Assets = Assets.new() }
+
+/// What a game asks for by name.
+priv const ASKED: [(str, Kind); 18] = [
+    ("p0.png", .Color), ("p1.png", .Color), ("p2.png", .Color), ("p3.png", .Color), ("p1.png", .Data), ("m.glb", .Model), ("b.gltf", .Model), ("say.txt", .Text), ("all.list.json", .List)
+    ("more.list.json", .List), ("hop.wav", .Sound), ("hero.sheet.json", .Sheet), ("wood.material.json", .Material), ("sky.hdr", .Light), ("m.glb.image0", .Color), ("m.glb.image1", .Color), ("b.gltf.image0", .Color), ("say.txt", .Bytes)
+]
+
+/// Write the number of a life here to see each of its steps.
+priv const WATCHED: u64 = 0
+
+/// How a life goes on.
+priv struct Life {
+    number: u64
+    dice: Dice
+    drive: Drive
+    den: Den
+    /// Numbers in `ASKED` of what was asked for, and of what is touched in each step.
+    known: Vec<u64> = []
+    view: Vec<u64> = []
+    /// Files on their way, with the step in which they arrive, and how often each file was asked for.
+    mail: Vec<(u64, Want)> = []
+    reads: Map<str, u64> = Map.new()
+    /// A host with threads takes work out and gives it back later, done.
+    threads: bool = false
+    hands: Vec<(u64, Work)> = []
+    step: u64 = 0
+    /// The most that the assets may take, while a limit that was lowered is not reached yet.
+    over: u64 = 0
+    painter: Painter = Painter {}
+    pace: Pace
+    budget: u64
+    seen: str = ""
+    /// What the plan had on the card of each asset when it was looked at last, and the last frame that may have used that.
+    /// Then what left it since, with the frame until which that has to count.
+    card: Vec<(u64, u64)> = []
+    left: Vec<(u64, u64)> = []
+    /// When each asset was touched last, as it was after the last step.
+    touches: Vec<u64> = []
+    /// So many frames there are to a step of the game, and from this frame on it is paused for a while. Then the step that
+    /// it is at, and what that step touched, which the screen shows until the next one.
+    rate: u64 = 1
+    pause: u64 = 1_000_000
+    tick: u64 = 0
+    shown: Vec<u64> = []
+}
+
+/// What the lives came to, so that a test which finds nothing wrong cannot have looked at nothing.
+priv struct Sum { lives: u64 = 0, ready: u64 = 0, failed: u64 = 0, reads: u64 = 0, fits: u64 = 0 }
+
+priv fn total(m: Memory) -> u64 { m.loaded + m.loading + m.on_card }
+
+/// `load`, and `touch` when `touch` is set, by number.
+priv fn call_by_number(mut a: Assets, n: u64, touch: bool) {
+    let (path, kind) = ASKED[n]
+    match kind {
+        .Color => { let h = a.load<ColorTexture>(path); if touch { a.touch(h) } }
+        .Data => { let h = a.load<DataTexture>(path); if touch { a.touch(h) } }
+        .Light => { let h = a.load<LightTexture>(path); if touch { a.touch(h) } }
+        .Model => { let h = a.load<Model>(path); if touch { a.touch(h) } }
+        .Sound => { let h = a.load<Sound>(path); if touch { a.touch(h) } }
+        .Sheet => { let h = a.load<Sheet>(path); if touch { a.touch(h) } }
+        .Material => { let h = a.load<MaterialFile>(path); if touch { a.touch(h) } }
+        .List => { let h = a.load<AssetList>(path); if touch { a.touch(h) } }
+        .Text => { let h = a.load<Text>(path); if touch { a.touch(h) } }
+        .Bytes => { let h = a.load<Bytes>(path); if touch { a.touch(h) } }
+    }
+}
+
+priv fn Life.call(mut l: Life, n: u64, touch: bool) {
+    if !l.known.contains(n) { l.known.push(n) }
+    call_by_number(mut l.den.assets, n, touch)
+}
+
+/// The entry of what a game asks for by this number.
+priv fn entry_by_number(a: Assets, n: u64) -> Option<u64> { if a.places.get_cloned("${kind_name(ASKED[n].1)}:${ASKED[n].0}") is .Some(i) { .Some(i.to_u64()) } else { .None } }
+
+/// `state` by number, without asking for anything.
+priv fn state_of(a: Assets, n: u64) -> State {
+    let .Some(i) = entry_by_number(a, n) else { return .Evicted }
+    let h: Handle<Bytes> = Handle { at: i.to_u32(), mark: a.entries[i].mark }
+    a.state(h)
+}
+priv fn Life.state(l: Life, n: u64) -> State { state_of(l.den.assets, n) }
+
+/// Changes a file and tells the store, as a tool that watches the folder does.
+priv fn Life.change(mut l: Life, all: Forms, file: u64, form: u64) {
+    l.drive.now[file] = form
+    if l.number == WATCHED { let _ = dbg("change ${NAMES[file]} to form $form after step ${l.step}") }
+    let changed: Vec<str> = if l.dice.roll(3) > 0 && NAMES[file] != "b.bin" { l.drive.bake(all, NAMES[file]) } else { [] }
+    changed.push(NAMES[file].clone())
+    for path in changed { let _ = l.den.assets.reload(path) }
+}
+
+/// One step of the game, with the host before it and the renderer after it. Says which rule was broken.
+priv fn Life.live(mut l: Life, all: Forms, draws: bool) -> str {
+    let broken = l.card_counts()
+    if broken != "" { return broken }
+    let high = l.den.assets.most
+    // A step of the game touches what is in view, and then come frames without one.
+    if l.step % l.rate == 0 && (l.step < l.pause || l.step > l.pause + 40) {
+        l.tick += 1
+        l.shown = l.view.clone()
+        for n in l.shown.clone() { l.call(n, true) }
+    }
+    go_on_showing(mut l.den.assets, l.tick)
+    let broken = l.kept_for_nothing()
+    if broken != "" { return broken }
+    let before = [(weight(e), has_value(e), e.job.number) for e in l.den.assets.entries]
+    // After a lowered limit every job begins again.
+    let lowered = taken(l.den.assets) > l.den.assets.limit
+    let wants = l.den.assets.take_wants()
+    let broken = l.nothing_wasted(if lowered { [] } else { before }, wants)
+    if broken != "" { return broken }
+    for w in move wants {
+        l.reads.insert(w.path.clone(), (l.reads.get_cloned_str(w.path) ?? 0) + 1)
+        l.mail.push((l.step + l.dice.roll(6) * l.dice.roll(2), w))
+    }
+    let later: Vec<(u64, Want)> = []
+    for x in move std.mem.take(mut l.mail) {
+        if x.0 > l.step {
+            later.push(x)
+            continue
+        }
+        let baked = if x.1.baked.is_empty() { [] } else { l.drive.read(all, x.1.baked) }
+        let bytes = if baked.is_empty() { l.drive.read(all, x.1.path) } else { baked }
+        if bytes.is_empty() { l.den.assets.refuse(x.1, "it is not there") } else { l.den.assets.supply(x.1, bytes) }
+    }
+    l.mail = later
+    if l.threads {
+        while l.dice.roll(2) == 0 && l.den.assets.take_work() is .Some(w) {
+            // Done at once, and held in the hands for a while.
+            w.run()
+            l.hands.push((l.step + l.dice.roll(4), move w))
+        }
+        let rest: Vec<(u64, Work)> = []
+        for x in move std.mem.take(mut l.hands) {
+            if x.0 > l.step { rest.push(move x) } else {
+                let (_, w) = move x
+                l.den.assets.give_back(move w)
+            }
+        }
+        l.hands = move rest
+    }
+    let _ = l.den.assets.work(l.budget)
+    l.step += 1
+    let a = l.den.assets
+    let m = a.memory()
+    if l.number == WATCHED {
+        let _ = dbg("step ${l.step} frame ${a.frame} in flight ${a.in_flight} limit ${a.limit} $m fading ${a.fading} left ${l.left} view ${l.view}")
+        for e in a.entries { let _ = dbg("  ${e.path} ${kind_name(e.kind)} wanted ${e.wanted} need ${e.need} job ${e.job.number} room ${e.job.room} takes ${e.job.takes} size ${e.size} here ${e.here} card ${e.card} arriving ${e.arriving} used ${e.used} ${e.touched} v${e.version} ${e.why}") }
+    }
+    let broken = honest(a)
+    if broken != "" { return broken }
+    let coming: u64 = 0
+    for p in a.missing() { if p.why.is_empty() { coming += 1 } }
+    if coming > a.waiting() { return "3: $coming are on their way by `missing`, and ${a.waiting()} by `waiting`" }
+    // What the threads have in their hands counts too, also when nobody waits for it any more. A model that was opened a
+    // moment ago has its node besides.
+    for x in l.hands {
+        let room: Option<u64> = if a.entries.find_index({ e => e.job.number == x.1.job }) is .Some(i) { .Some(a.entries[i].job.room) } else if a.strays.find_index({ s => s.job == x.1.job }) is .Some(k) { .Some(a.strays[k].room) } else { .None }
+        if a.limit > 0 && x.1.job > a.before && real_loader(x.1.loader) > (room ?? 0) + 200 { return "6: a thread has ${real_loader(x.1.loader)} bytes of `${x.1.loader.path}` in its hands, and the store counts $room" }
+    }
+    if a.limit > 0 {
+        // Also for a moment, while a piece of the work was done. A model has to be opened to see how large it is, and then
+        // its node is there, which counts 200 bytes.
+        let allowed = std.num.max(a.limit, l.over) + 200
+        if a.most > high && a.most > allowed { return "6: it took ${a.most} for a moment, and the limit is ${a.limit} ($allowed)" }
+        l.over = std.num.max(a.limit, std.num.min(l.over, taken(a)))
+        if taken(a) > l.over || total(m) > taken(a) { return "6: $m, ${taken(a)} with what is set aside, and the limit is ${a.limit} (${l.over})" }
+    }
+    let broken = l.card_counts()
+    if broken != "" { return broken }
+    l.touches = [e.touched for e in a.entries]
+    l.seen = "${std.hash.xxh64("${l.seen}${seen_by_game(a)}", 0)}"
+    if draws && l.pace != .Never && (l.pace != .Rare || l.step % 7 == 0) {
+        // It draws what is ready and has something to draw.
+        let view: Vec<(str, Kind)> = [(e.path.clone(), e.kind) for e in a.entries if e.card + e.arriving > 0 && l.shown.any({ n => ASKED[n].0 == e.path && ASKED[n].1 == e.kind && l.state(n) == .Ready })]
+        return l.painter.draw(mut l.den.assets, if l.pace == .Slow { 9_000 } else { PLENTY }, view)
+    }
+    ""
+}
+
+// The rules that hold after each step
+
+/// The bytes of the arrays of a model, counted here and not by the store.
+priv fn arrays_of(m: Model) -> u64 {
+    let n: u64 = 0
+    for x in m.meshes { for s in x.surfaces { n += s.positions.len() * 12 + s.normals.len() * 12 + s.tangents.len() * 16 + s.uv0.len() * 8 + s.uv1.len() * 8 + s.colors.len() * 16 + s.joints.len() * 8 + s.weights.len() * 16 + s.indices.len() * 4 } }
+    n
+}
+priv fn pixels_of(mips: Vec<Mip>) -> u64 {
+    let n: u64 = 0
+    for m in mips { n += m.rgba.len() }
+    n
+}
+
+/// What the value of an asset really takes.
+priv fn real_value(e: Entry) -> u64 {
+    let n: u64 = 0
+    if e.model is .Some(x) { n += arrays_of(x) }
+    if e.color is .Some(x) { n += pixels_of(x.mips) }
+    if e.data is .Some(x) { n += pixels_of(x.mips) }
+    if e.light is .Some(x) { n += pixels_of(x.mips) }
+    if e.sound is .Some(x) { n += x.samples.len() * 4 }
+    if e.text is .Some(x) { n += x.text.len() }
+    if e.raw is .Some(x) { n += x.bytes.len() }
+    n
+}
+
+priv fn copies_in(m: Model) -> u64 {
+    let n: u64 = 0
+    for x in m.images { match x { .Embedded { bytes } => { n += bytes.len() }, _ => {} } }
+    n
+}
+
+/// What a file that is being loaded really takes, with what is made of it so far.
+priv fn real_loader(l: Loader) -> u64 {
+    let n = l.bytes.len() + l.plain.len() + pixels_of(l.mips)
+    if l.gltf is .Some(g) {
+        for b in g.buffers { n += b.bytes.len() }
+        n += arrays_of(g.schema.model) + copies_in(g.schema.model)
+    }
+    if l.model is .Some(m) { n += arrays_of(m) + copies_in(m) }
+    if l.sound is .Some(s) { n += s.samples.len() * 4 }
+    if l.text is .Some(t) { n += t.text.len() }
+    if l.raw is .Some(r) { n += r.bytes.len() }
+    n
+}
+
+/// Whether the store counts what is really there, and whether its sums are those of its entries.
+priv fn honest(a: Assets) -> str {
+    let sum = Share {}
+    for e in a.entries {
+        let s = share_of(e)
+        sum = Share { size: sum.size + s.size, here: sum.here + s.here, card: sum.card + s.card, room: sum.room + s.room, takes: sum.takes + s.takes }
+        if real_value(e) > e.size { return "6: `${e.path}` takes ${real_value(e)} bytes, and the store counts ${e.size}" }
+        if e.job.loader is .Some(l) && (real_loader(l) > e.job.room || real_loader(l) > e.job.takes) { return "6: loading `${e.path}` takes ${real_loader(l)} bytes, the store counts ${e.job.takes}, and it has room for ${e.job.room}" }
+    }
+    if sum != a.sum { return "6: all entries together take $sum, and the store has ${a.sum}" }
+    ""
+}
+
+/// Whether what left the card, evicted or replaced, is counted for as long as a frame may read it or copy to it.
+priv fn Life.card_counts(mut l: Life) -> str {
+    let a = l.den.assets
+    for i in 0..l.card.len() {
+        let e = a.entries[i]
+        let (had, used) = l.card[i]
+        if e.card + e.arriving >= had { continue }
+        // Another version has taken its place, and the frame before this step was the last to show it. Or it was evicted.
+        let last = if has_value(e) { a.frame - 1 } else { used }
+        l.left.push((had - e.card - e.arriving, last + a.in_flight))
+    }
+    let frame = a.frame
+    l.left.retain { x => x.1 > frame }
+    let due: u64 = 0
+    for x in l.left { due += x.0 }
+    if due > leaving(a) { return "5: $due bytes left the card and may still be read, and it counts ${leaving(a)}" }
+    l.card = [(e.card + e.arriving, std.num.max(if e.arriving > 0 { a.frame } else { e.copied }, e.touched - std.num.min(e.touched, 1))) for e in a.entries]
+    ""
+}
+
+/// The entries of what the screen shows and of what that needs.
+priv fn Life.on_screen(l: Life) -> Vec<u32> {
+    let a = l.den.assets
+    let line: Vec<u32> = []
+    for n in l.shown { if entry_by_number(a, n) is .Some(i) { line.push(i.to_u32()) } }
+    let at: u64 = 0
+    while at < line.len() {
+        let e = a.entries[line[at].to_u64()]
+        if has_value(e) { for n in e.needs { if !line.contains(n) { line.push(n) } } }
+        at += 1
+    }
+    line
+}
+
+/// Whether each asset that was touched since the last step is in view, or needed by something loaded that is. One that was
+/// only loaded is not.
+priv fn Life.kept_for_nothing(l: Life) -> str {
+    let a = l.den.assets
+    let line = l.on_screen()
+    for i in 0..a.entries.len() { if a.entries[i].touched != (if i < l.touches.len() { l.touches[i] } else { 0 }) && !line.contains(i.to_u32()) { return "8: `${a.entries[i].path}` is kept, and nothing in view needs it" } }
+    ""
+}
+
+/// Whether each file that is asked for is needed, and whether it was enough to evict all but one of those that went.
+/// `before` is what each asset took, whether it was loaded, and its job.
+priv fn Life.nothing_wasted(l: Life, before: Vec<(u64, bool, u64)>, wants: Vec<Want>) -> str {
+    let a = l.den.assets
+    for w in wants { if a.entries[w.entry.to_u64()].job.number != w.job { return "8: `${w.path}` is asked for, and nobody needs it" } }
+    let blind: u64 = 0
+    let more = false
+    for i in 0..a.entries.len() {
+        let j = a.entries[i].job
+        if j.number == 0 || a.entries[i].need > 0 { continue }
+        blind += 1
+        more = more || i >= before.len() || before[i].2 != j.number
+    }
+    // One of them may be as large as the limit, and these limits are small.
+    if a.limit > 0 && !before.is_empty() && more && blind > 1 { return "8: $blind files are on their way under a limit of ${a.limit}, and nobody knows how large they are" }
+    // Whatever the store thinks of when it was touched: the screen shows it now.
+    for i in l.on_screen() { if i.to_u64() < before.len() && before[i.to_u64()].1 && !has_value(a.entries[i.to_u64()]) { return "5: `${a.entries[i.to_u64()].path}` is on the screen and is evicted, with a step in every ${l.rate} frames" } }
+    let most: u64 = 0
+    for i in 0..before.len() {
+        let (took, loaded, job) = before[i]
+        let e = a.entries[i]
+        if loaded && !has_value(e) && e.touched > 0 && e.touched + std.num.max(a.in_flight, 1) > a.frame + 1 { return "5: `${e.path}` was touched in frame ${e.touched - 1} and is evicted in frame ${a.frame}" }
+        if loaded && !has_value(e) || job != 0 && e.job.number != job { most = std.num.max(most, took) }
+    }
+    // Those that wait may have it soon.
+    let hope: u64 = 0
+    for i in 0..a.entries.len() { if a.entries[i].wanted && a.entries[i].job.number == 0 && !is_too_large(a, i) { hope += needed(a.entries[i], known_needs(a).0) } }
+    // Without the largest one of them the rest would not have fitted.
+    if most > 0 && taken(a) - comes_free(a) + hope + most <= a.limit { return "8: $most bytes were evicted, and ${a.limit - (taken(a) - comes_free(a))} of ${a.limit} are free now" }
+    ""
+}
+
+/// Lives until `done`, at most `most` steps.
+priv fn Life.rest(mut l: Life, all: Forms, most: u64, done: (Life) -> bool) -> str {
+    for _ in 0..most {
+        let broken = l.live(all, true)
+        if broken != "" { return broken }
+        if done(l) { return "" }
+    }
+    ""
+}
+
+/// The settings that a life has from start to end.
+priv fn settle(mut a: Assets, number: u64) {
+    let d = Dice { state: number * 977 + 5 }
+    a.track_uploads = d.roll(3) > 0
+    a.drop_uploaded = a.track_uploads && d.roll(2) > 0
+    a.small_uploads = d.roll(3) == 0
+    a.blocks = d.roll(3) == 0
+    a.copy_step = [6_000u64, 40_000, 4_000_000][d.roll(3)]
+    a.in_flight = 1 + d.roll(3)
+    a.trust_baked = d.roll(4) == 0
+}
+
+/// One life. The first answer is empty when no rule was broken, and else says which one. The second is what the game saw.
+priv fn life(number: u64, all: Forms, pace: Option<Pace>, mut sum: Sum) -> (str, str) {
+    let l = Life { number, dice: Dice { state: number }, drive: Drive { now: Vec.filled(NAMES.len(), 0), baked: Map.new() }, den: Den {}, pace: .Fast, budget: PLENTY }
+    for i in 0..NAMES.len() { l.drive.now[i] = l.dice.roll(4) }
+    l.drive.now[BIN] = l.drive.now[GLTF]
+    l.pace = [Pace.Fast, .Slow, .Rare, .Never][l.dice.roll(4)]
+    if pace is .Some(p) { l.pace = p }
+    l.budget = [20_000u64, 400_000, PLENTY][l.dice.roll(3)]
+    settle(mut l.den.assets, number)
+    l.drive.trusts = l.den.assets.trust_baked
+    l.threads = number % 3 == 0
+    l.den.assets.limit = l.dice.limit()
+    let cx = sack.Ctx {}
+    let saved: Option<(Vec<u8>, Vec<u64>, Vec<u64>, (u64, Vec<u64>))> = .None
+    let pace_of_game = Dice { state: number * 31 + 7 }
+    l.rate = [1u64, 1, 1, 2, 4, 10][pace_of_game.roll(6)]
+    if pace_of_game.roll(4) == 0 { l.pause = pace_of_game.roll(60) }
+    for _ in 0..40 {
+        for _ in 0..l.dice.roll(3) {
+            // Load, look at or away, look away from all, evict, a new file, a limit, save, restore and trim.
+            let what = "LLLLLVVVVAEFFFFCCSSRRT".byte(l.dice.roll(22))
+            // Models and what lies in them have the most that can go wrong, so they come up more often.
+            let n = [0u64, 1, 2, 3, 4, 5, 5, 5, 5, 6, 6, 6, 7, 8, 8, 9, 9, 10, 11, 12, 13, 14, 14, 15, 16, 17][l.dice.roll(26)]
+            match what {
+                'L' => l.call(n, false)
+                'V' => if l.view.contains(n) { l.view.retain { v => v != n } } else { l.view.push(n) }
+                'A' => { l.view = [] }
+                'E' => if entry_by_number(l.den.assets, n) is .Some(i) {
+                    let h: Handle<Bytes> = Handle { at: i.to_u32(), mark: l.den.assets.entries[i].mark }
+                    l.den.assets.evict(h)
+                }
+                'F' => {
+                    let file = [0u64, 1, 2, 3, 4, 4, 4, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12, 13][l.dice.roll(18)]
+                    let form = [0u64, 1, 2, 3, 0, 1, 2, 3, BROKEN, MISSING][l.dice.roll(10)]
+                    l.change(all, file, form)
+                    // A buffer belongs to its model.
+                    if file == GLTF && form < BROKEN { l.change(all, BIN, form) }
+                }
+                'C' => {
+                    let now = taken(l.den.assets)
+                    l.den.assets.limit = l.dice.limit()
+                    l.over = now
+                }
+                'S' => {
+                    let s = try sack.snapshot(l.den, cx)
+                    if s is .Ok(x) { saved = .Some((x, l.known.clone(), l.view.clone(), (l.tick, l.shown.clone()))) }
+                }
+                'R' => if saved is .Some(x) {
+                    // Into the store that runs, into an empty one, and into an empty one with another limit.
+                    l.card = []
+                    l.left = []
+                    if l.dice.roll(2) > 0 {
+                        let next = Den {}
+                        settle(mut next.assets, number)
+                        next.assets.limit = if l.dice.roll(2) == 0 { l.den.assets.limit } else { l.dice.limit() }
+                        l.den = move next
+                        l.painter = Painter {}
+                        l.mail = []
+                        l.hands = []
+                    }
+                    l.over = taken(l.den.assets)
+                    if (try sack.restore(mut l.den, mut cx, x.0)) is .Err(e) { return ("$number: a restore failed: $e", "") }
+                    l.touches = [e.touched for e in l.den.assets.entries]
+                    l.known = x.1.clone()
+                    l.view = x.2.clone()
+                    // The clock of the game goes back with it.
+                    l.tick = x.3.0
+                    l.shown = x.3.1.clone()
+                }
+                _ => { let _ = l.den.assets.trim(l.dice.limit()) }
+            }
+        }
+        // Several steps may come before a frame.
+        for k in 0..1 + l.dice.roll(3) / 2 {
+            let broken = l.live(all, k == 0)
+            if broken != "" { return ("$number, step ${l.step}: $broken", "") }
+        }
+    }
+    // How long the end takes depends on the renderer, so it does not count for what the game saw.
+    let seen = l.seen.clone()
+    let broken = l.end(all, mut sum)
+    sum.lives += 1
+    for (_, n) in l.reads.entries() { sum.reads += n }
+    (if broken == "" { "" } else { "$number, step ${l.step}: $broken" }, seen)
+}
+
+// The rules that hold once all is left alone
+
+/// More steps than anything may take here: files that need files, each up to five steps late, read twice, and copied
+/// by a slow plan.
+priv const BOUND: u64 = 500
+
+/// Whether anything is on its way: a job, a copy to the card, room that comes free, or a view that has just moved on.
+priv fn is_moving(a: Assets) -> bool {
+    if !a.plan.is_empty() || comes_free(a) > 0 { return true }
+    for i in 0..a.entries.len() { if a.entries[i].job.number > 0 || (in_use(a, i) && a.entries[i].used < a.frame) { return true } }
+    false
+}
+
+priv fn is_quiet(a: Assets) -> bool { a.waiting() == 0 && a.uploads_waiting() == 0 && !is_moving(a) && a.freed.is_empty() && (a.limit == 0 || total(a.memory()) <= a.limit) }
+
+/// Everything is left alone. Then the view is looked at, then all of it without a limit, then it is loaded once more, and
+/// then every file is made good.
+priv fn Life.end(mut l: Life, all: Forms, mut sum: Sum) -> str {
+    // The game goes on. In a pause nobody asks for anything.
+    l.pause = 1_000_000
+    let broken = l.by_turns(all)
+    if broken != "" { return broken }
+    l.view = []
+    let broken = l.rest(all, BOUND, { l => is_quiet(l.den.assets) })
+    if broken != "" { return broken }
+    if l.den.assets.waiting() > 0 { return "3: ${l.den.assets.waiting()} are waiting for ever when nobody asks for anything" }
+    if l.den.assets.limit > 0 && total(l.den.assets.memory()) > l.den.assets.limit { return "6: ${l.den.assets.memory()} for ever, and the limit is ${l.den.assets.limit}" }
+    let broken = l.shelf()
+    if broken != "" { return broken }
+    let broken = l.no_room_left(false)
+    if broken != "" { return broken }
+
+    for _ in 0..1 + l.dice.roll(4) {
+        let n = l.dice.roll(ASKED.len())
+        if !l.view.contains(n) { l.view.push(n) }
+    }
+    let broken = l.look(all, "under a limit", mut sum)
+    if broken != "" { return broken }
+    // More room, and nobody says it to the store but by the number.
+    l.den.assets.limit = 0
+    for n in l.known { if !l.view.contains(n) { l.view.push(n) } }
+    let broken = l.look(all, "without a limit", mut sum)
+    if broken != "" { return broken }
+    let broken = l.shelf()
+    if broken != "" { return broken }
+    // What is reported is asked for by the game, or by something that is there.
+    let a = l.den.assets
+    for p in a.problems() {
+        let asked = l.view.any({ n => ASKED[n].0 == p.path }) || a.entries.any({ x => x.needs.any({ k => a.entries[k.to_u64()].path == p.path }) })
+        if !asked { return "3: `${p.path}` is reported, and nobody asks for it: ${p.why}" }
+    }
+    let broken = l.once_more(all)
+    if broken != "" { return broken }
+    l.repaired(all, mut sum)
+}
+
+/// The view changes in every step of the game. What comes by turns is there at times, or it has its line, and nothing else
+/// than what is on its way counts as waiting.
+priv fn Life.by_turns(mut l: Life, all: Forms) -> str {
+    let two = [l.dice.roll(ASKED.len()), l.dice.roll(ASKED.len())]
+    let always = l.dice.roll(ASKED.len())
+    // What is not in use long enough goes in between, and then it only comes and goes.
+    if l.den.assets.limit == 0 || l.den.assets.in_flight <= l.rate { return "" }
+    let (there, told, rests) = ([false, false], [false, false], false)
+    for k in 0..240 {
+        l.view = [two[k / l.rate % 2], always]
+        let broken = l.live(all, true)
+        if broken != "" { return broken }
+        if k < 200 { continue }
+        let lines = l.den.assets.problems()
+        rests = rests || l.den.assets.waiting() == 0
+        for i in 0..2 {
+            there[i] = there[i] || l.state(two[i]) == .Ready
+            told[i] = told[i] || l.state(two[i]) is .Failed { .. } || !lines.is_empty()
+        }
+    }
+    for i in 0..2 { if !there[i] && !told[i] { return "3: `${ASKED[two[i]].0}` is shown in every second step for ever, is ${l.state(two[i])}, and nothing says why" } }
+    if !rests && !there[0] && !there[1] { return "3: ${l.den.assets.waiting()} are waiting for ever while the view goes to and fro" }
+    ""
+}
+
+/// Touches the view until it is what the disk says.
+priv fn Life.look(mut l: Life, all: Forms, when_: str, mut sum: Sum) -> str {
+    let want = l.expect(all)
+    if want.2 != "" { return want.2.clone() }
+    let broken = l.rest(all, BOUND, { l =>
+        // Nothing is asked for before the first step of the game that shows this view.
+        let same = is_quiet(l.den.assets) && l.shown == l.view
+        for k in 0..l.view.len() { same = same && l.is_as(l.view[k], want.0[k]) }
+        same
+    })
+    if broken != "" { return broken }
+    let a = l.den.assets
+    if a.waiting() > 0 {
+        let names: Vec<str> = [ASKED[n].0.clone() for n in l.view if l.state(n) == .Waiting]
+        return "3: ${a.waiting()} are waiting for ever $when_: $names"
+    }
+    let lines = a.problems()
+    if want.1 && a.limit > 0 { sum.fits += 1 }
+    // `missing` has a line for each one that is not there, or for something that it needs, and none when all is.
+    let gone = a.missing()
+    let failed = l.view.any({ n => l.state(n) is .Failed { .. } })
+    // At first only a few are in view, and something else that the game knows may have failed. Later all of it is.
+    if failed && gone.is_empty() || when_ != "under a limit" && !failed && !gone.is_empty() { return "3: the view is ${[l.state(n) for n in l.view]} $when_, and this is missing: $gone" }
+    for k in 0..l.view.len() {
+        let (path, _) = ASKED[l.view[k]]
+        let is_now = l.state(l.view[k])
+        if is_now == .Ready { sum.ready += 1 } else { sum.failed += 1 }
+        // With room for all of them each one is as the disk says. Without that, one that does not come has its line.
+        if want.1 && !l.is_as(l.view[k], want.0[k]) { return "${if want.0[k] == .Ready { "2" } else { "1" }}: `$path` is $is_now $when_ of ${a.limit}, and it should be ${want.0[k]}. ${a.memory()} $lines" }
+        if is_now is .Failed { why } && why.contains("while it is loaded") && a.limit == 0 { return "1: `$path` is too large without a limit" }
+        // One that was loaded under a higher limit may stay, although it could not be loaded now.
+        let stays = is_now == .Ready && want.0[k] is .Failed { why } && why == "too large"
+        if (is_now != .Ready || want.0[k] != .Ready) && !stays && lines.is_empty() { return "3: `$path` is $is_now $when_, and nothing says why" }
+        if is_now == .Evicted { return "2: `$path` is touched and gone $when_" }
+    }
+    let broken = l.no_room_left(true)
+    if broken != "" { return broken }
+    // What is there is what the disk has now. Without room for the new one the old one stays, and then there is a line.
+    if !want.1 && !lines.is_empty() { return "" }
+    for k in 0..l.view.len() {
+        if l.state(l.view[k]) != .Ready || want.0[k] != .Ready { continue }
+        let broken = l.compare(all, l.view[k])
+        if broken != "" { return broken }
+    }
+    ""
+}
+
+/// Whether everything that still waits has no room. `looked` says that the view was touched until now, and then the store
+/// has found out how large each file is.
+priv fn Life.no_room_left(l: Life, looked: bool) -> str {
+    let a = l.den.assets
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        if !e.wanted || is_too_large(a, i) || brought_by(a, i).is_some() { continue }
+        if e.need == 0 && looked && e.touched >= a.frame && e.touched > 0 { return "2: `${e.path}` waits, and nobody looked how large it is" }
+        if e.need > 0 && taken(a) + e.need <= a.limit { return "2: `${e.path}` waits for ${e.need} bytes, and ${a.limit - taken(a)} are free" }
+    }
+    ""
+}
+
+/// Whether an asset is as it should be. The words of a failure do not count. When the file is bad, an older value may
+/// still be there and need what that needs, and `problems` has the reason.
+priv fn Life.is_as(l: Life, n: u64, want: State) -> bool {
+    let now = l.state(n)
+    if now == want || want is .Failed { .. } && (now == .Ready || now is .Failed { .. }) { return true }
+    want is .Failed { .. } && entry_by_number(l.den.assets, n) is .Some(i) && has_value(l.den.assets.entries[i])
+}
+
+/// What each asset in view should be by what the disk has, and whether there is room for all of them at once: what they
+/// take when they are loaded, and what the largest one needs on its way. A new store without a limit measures that, and
+/// must agree with the disk about everything. The last answer says when it does not.
+priv fn Life.expect(l: Life, all: Forms) -> (Vec<State>, bool, str) {
+    let a = Assets.new()
+    let from = l.den.assets
+    settle(mut a, l.number)
+    for n in l.view { call_by_number(mut a, n, false) }
+    // The most that each file really took on its way.
+    let real: Vec<u64> = []
+    while a.waiting() > 0 {
+        for w in a.take_wants() {
+            let baked = if w.baked.is_empty() { [] } else { l.drive.read(all, w.baked) }
+            let bytes = if baked.is_empty() { l.drive.read(all, w.path) } else { baked }
+            // A baked file that is too old goes again at once. What it is only compared with is not kept.
+            let i = w.entry.to_u64()
+            while real.len() <= i { real.push(0) }
+            if a.entries[i].job.unseen.is_empty() { real[i] = std.num.max(real[i], bytes.len()) }
+            if bytes.is_empty() { a.refuse(w, "it is not there") } else { a.supply(w, bytes) }
+        }
+        // One piece of the work at a time.
+        let _ = a.work(0)
+        while real.len() < a.entries.len() { real.push(0) }
+        for i in 0..real.len() {
+            let e = a.entries[i]
+            real[i] = std.num.max(real[i], std.num.max(if e.job.loader is .Some(x) { real_loader(x) } else { 0 }, e.size + e.here + e.card + e.arriving))
+        }
+    }
+    for _ in 0..1000 { let _ = a.work(1) }
+    let (sum, most) = (0u64, 0u64)
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        sum += e.size + e.card
+        most = std.num.max(most, e.need)
+        // An image that a model brought may have been read by itself before that, which takes the whole file.
+        let brought = e.lies_in is .Some(m) && a.places.get_cloned("model:${m.0}") is .Some(k) && a.entries[k.to_u64()].needs.contains(i.to_u32())
+        if has_value(e) && !brought && e.need < real[i] { return ([], false, "6: `${e.path}` is said to need ${e.need} bytes, and loading it took ${real[i]}") }
+        if has_value(e) && e.need > real[i] * 2 + 4096 { return ([], false, "6: `${e.path}` is said to need ${e.need} bytes, and loading it took ${real[i]}") }
+    }
+    // An older value whose new file is bad, or is still to come, takes its room too.
+    for e in from.entries { if has_value(e) && (e.wanted || e.why.is_some()) { sum += e.size + e.here + e.card + e.arriving } }
+    let states: Vec<State> = []
+    for n in l.view {
+        let (path, kind) = ASKED[n]
+        let holds = l.drive.holds(all, path, kind, [])
+        let is_now = state_of(a, n)
+        if (is_now == .Ready) != holds || (is_now != .Ready && !(is_now is .Failed { .. })) {
+            let disk: Vec<str> = ["${NAMES[i]} ${l.drive.now[i]}" for i in 0..NAMES.len()]
+            return ([], false, "1: `$path` is $is_now in a new store, and the disk ${if holds { "has all of it" } else { "does not have it" }}: $disk ${a.problems()}")
+        }
+        // What was found to need more than the limit fails, and so does what needs that.
+        let large = false
+        if entry_by_number(a, n) is .Some(i) { for k in all_below(a, i.to_u32()) { large = large || (from.limit > 0 && a.entries[k.to_u64()].need > from.limit) } }
+        states.push(if large { State.Failed { why: "too large" } } else { is_now })
+    }
+    (states, from.limit == 0 || sum + most <= from.limit, "")
+}
+
+/// Whether a picture or a text that is ready is the one on the disk.
+priv fn Life.compare(l: Life, all: Forms, n: u64) -> str {
+    let (path, kind) = ASKED[n]
+    let .Some(i) = entry_by_number(l.den.assets, n) else { return "" }
+    let e = l.den.assets.entries[i]
+    if kind == .Text && e.text is .Some(t) && t.text.len() != l.drive.read(all, path).len() { return "1: `$path` has ${t.text.len()} letters, and not those of its file" }
+    if e.color is .Some(t) && t.mips[0].w != l.drive.side(all, path) { return "1: `$path` is ${t.mips[0].w} pixels wide, and its file has ${l.drive.side(all, path)}" }
+    ""
+}
+
+/// Whether the renderer has what the store counts, thing for thing, once it took everything.
+priv fn Life.shelf(l: Life) -> str {
+    let a = l.den.assets
+    if !a.track_uploads || (l.pace != .Fast && l.pace != .Slow) || a.uploads_waiting() > 0 { return "" }
+    for e in a.entries {
+        let key = shelf_key(e.kind, e.path)
+        let has = if l.painter.has.get_cloned_str(key) is .Some(x) { x.bytes } else { 0 }
+        if has != e.card + e.arriving { return "4: the renderer has $has bytes of `$key`, and the store counts ${e.card + e.arriving}" }
+    }
+    for (key, x) in l.painter.has.entries() { if x.coming > 0 { return "4: `$key` was never completed" } }
+    ""
+}
+
+/// How often each file has to be read when all of this is loaded from its sources: once for each kind of asset that it is,
+/// and once for an image that the game asked for by name and that its model does not bring.
+priv fn due_reads(a: Assets) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        if !has_value(e) && !e.wanted && e.why.is_none() { continue }
+        if e.lies_in is .Some(m) && a.places.get_cloned("model:${m.0}") is .Some(k) && (a.entries[k.to_u64()].needs.contains(i.to_u32()) || a.entries[k.to_u64()].why.is_some()) { continue }
+        if e.lies_in.is_some() && !e.named && !a.entries.any({ x => x.needs.contains(i.to_u32()) }) { continue }
+        let file = file_of_entry(e)
+        out.insert(file.clone(), (out.get_cloned_str(file) ?? 0) + 1)
+        if file == "b.gltf" { out.insert("b.bin", (out.get_cloned_str("b.bin") ?? 0) + 1) }
+    }
+    out
+}
+
+/// Loads everything anew without a limit, as after `reload` of every file and as in a new process that goes on with a
+/// saved game, and counts how often each file is read.
+priv fn Life.once_more(mut l: Life, all: Forms) -> str {
+    l.view = []
+    l.drive.baked = Map.new()
+    // Until nothing counts as in use any more, for which a step of the game has to run. An image in use does not wait for a
+    // model that nobody uses.
+    let quiet: u64 = 0
+    while quiet < 5 {
+        quiet = if l.shown.is_empty() { quiet + 1 } else { 0 }
+        let broken = l.live(all, true)
+        if broken != "" { return broken }
+    }
+    for again in [false, true] {
+        let due = due_reads(l.den.assets)
+        l.reads = Map.new()
+        l.card = []
+        l.left = []
+        if again {
+            let cx = sack.Ctx {}
+            let .Ok(saved) = try sack.snapshot(l.den, cx) else { return "a snapshot failed" }
+            let next = Den {}
+            settle(mut next.assets, l.number)
+            l.den = move next
+            l.painter = Painter {}
+            l.mail = []
+            l.hands = []
+            if (try sack.restore(mut l.den, mut cx, saved)) is .Err(e) { return "a restore failed: $e" }
+            l.touches = [e.touched for e in l.den.assets.entries]
+        } else { for name in NAMES { let _ = l.den.assets.reload(name) } }
+        let broken = l.rest(all, BOUND, { l => is_quiet(l.den.assets) })
+        if broken != "" { return broken }
+        for (path, n) in l.reads.entries() {
+            // What was not there before may be asked for by what changed.
+            let old = due.get_cloned_str(path) ?? 0
+            let new = due_reads(l.den.assets).get_cloned_str(path) ?? 0
+            if n > std.num.max(old, new) { return "8: `$path` is read $n times ${if again { "for a saved game" } else { "after `reload`" }}, and ${std.num.max(old, new)} are enough" }
+        }
+    }
+    ""
+}
+
+/// Every file is made good, and then everything is ready and there is nothing to say.
+priv fn Life.repaired(mut l: Life, all: Forms, mut sum: Sum) -> str {
+    for i in 0..NAMES.len() {
+        l.drive.now[i] = MENDED[i]
+        let _ = l.den.assets.reload(NAMES[i])
+    }
+    l.view = l.known.clone()
+    let broken = l.look(all, "with every file good", mut sum)
+    if broken != "" { return broken }
+    for n in l.view { if l.state(n) != .Ready { return "1: `${ASKED[n].0}` is ${l.state(n)} with every file good" } }
+    if l.den.assets.problems() != [] { return "3: every file is good, and there is something to say: ${l.den.assets.problems()}" }
+    ""
+}
+
+/// Lives `count` lives from `first` on, each with a renderer of its own and once more without one.
+priv fn lives(first: u64, count: u64, mut sum: Sum) -> str {
+    let all = all_forms()
+    for n in first..first + count {
+        let (broken, seen) = life(n, all, .None, mut sum)
+        if broken != "" { return broken }
+        let (broken, alone) = life(n, all, .Some(.Never), mut sum)
+        if broken != "" { return "without a renderer: $broken" }
+        if seen != alone { return "$n: 7: the game saw something else with a renderer than without" }
+    }
+    ""
+}
+
+/// The parts run side by side.
+priv const PART: u64 = 50
+
+priv fn all_hold(first: u64) -> bool {
+    let sum = Sum {}
+    let broken = lives(first, PART, mut sum)
+    // Each life looks at its assets three times, and most of them are ready. Many a view fits under its limit.
+    let enough = sum.ready > sum.lives * 8 && sum.failed > sum.lives / 2 && sum.reads > sum.lives * 20 && sum.fits > sum.lives / 4
+    if broken != "" || !enough { let _ = dbg("life $broken: ${sum.lives} lives, ${sum.ready} ready, ${sum.failed} not, ${sum.reads} files read, ${sum.fits} views fit") }
+    broken == "" && enough
+}
+
+// The same with files that change on the disk while a game watches them
+
+/// A game with two stores that look at the same files, one of them under a limit.
+@derive(sack.World)
+priv struct Twins {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub one: Assets = Assets.new()
+    pub two: Assets = Assets.new()
+    pub view: Vec<u64> = []
+}
+
+impl sack.Game for Twins {
+    fn start(mut cx: sack.Ctx) -> Twins { Twins {} }
+    fn fixed_update(mut w: Twins, mut cx: sack.Ctx) {
+        for n in w.view.clone() {
+            call_by_number(mut w.one, n, true)
+            call_by_number(mut w.two, n, true)
+        }
+    }
+    fn update(mut w: Twins, mut cx: sack.Ctx) {
+        w.one.exchange(mut cx.files, mut cx.problems)
+        w.two.exchange(mut cx.files, mut cx.problems)
+    }
+}
+
+/// A game that only calls `exchange`, on a disk where files change and nobody says so.
+priv fn watched_life(number: u64, all: Forms) -> str {
+    let dice = Dice { state: number }
+    let d = Drive { now: Vec.filled(NAMES.len(), 0), baked: Map.new() }
+    let none: Map<str, Vec<u8>> = Map.new()
+    none.insert("nothing.txt", [])
+    let t = sack.headless<Twins>(files: none)
+    t.world.one.watch = true
+    t.world.two.watch = true
+    t.world.two.limit = 200_000 + dice.roll(800_000)
+    for _ in 0..2 + dice.roll(5) {
+        let n = dice.roll(ASKED.len())
+        if !t.world.view.contains(n) { t.world.view.push(n) }
+    }
+    for round in 0..6 {
+        for i in 0..NAMES.len() { if round == 0 || dice.roll(5) == 0 { d.now[i] = [0u64, 1, 2, 3, 0, 1, 2, 3, BROKEN, MISSING][dice.roll(10)] } }
+        if d.now[GLTF] < BROKEN && dice.roll(4) > 0 { d.now[BIN] = d.now[GLTF] }
+        if round % 2 == 1 { let _ = d.bake(all, NAMES[dice.roll(NAMES.len())]) }
+        let files: Map<str, Vec<u8>> = Map.new()
+        for i in 0..NAMES.len() { if d.now[i] != MISSING { files.insert(NAMES[i].clone(), all.forms[i][d.now[i]].clone()) } }
+        for (path, bytes) in d.baked.entries() { files.insert(path.clone(), bytes.clone()) }
+        t.files = move files
+        // Some rounds change the files again before the store has seen all of them. The screen is as fast as the game, four
+        // times as fast, or so slow that a frame has three steps.
+        for _ in 0..(if round == 5 { 400 } else { 5 + dice.roll(60) }) { t.frame([sack.TICK_NS, sack.TICK_NS / 4, sack.TICK_NS * 3][number % 3]) }
+        if number == WATCHED {
+            for e in t.world.two.entries { let _ = dbg("round $round ${e.path} ${kind_name(e.kind)} wanted ${e.wanted} need ${e.need} job ${e.job.number} open ${e.job.open} v${e.version} ${e.why}") }
+        }
+        for broken in [honest(t.world.one), honest(t.world.two)] { if broken != "" { return "$number: $broken" } }
+    }
+    let l = Life { number, dice, drive: d, den: Den { assets: t.world.one.clone() }, pace: .Never, budget: PLENTY, view: t.world.view.clone() }
+    for n in l.view {
+        let (path, kind) = ASKED[n]
+        let want: State = if l.drive.holds(all, path, kind, []) { .Ready } else { .Failed { why: "" } }
+        if !l.is_as(n, want) {
+            let disk: Vec<str> = ["${NAMES[i]} ${l.drive.now[i]}" for i in 0..NAMES.len()]
+            return "$number: 1: `$path` is ${l.state(n)} in a game that watches its files, and it should be $want: $disk ${t.world.one.problems()}"
+        }
+        if want != .Ready { continue }
+        let broken = l.compare(all, n)
+        if broken != "" { return "$number: $broken" }
+    }
+    for a in [t.world.one.clone(), t.world.two.clone()] {
+        let names: Vec<str> = ["${e.path} ${kind_name(e.kind)} job ${e.job.number} open ${e.job.open.len()} unseen ${e.job.unseen.len()} need ${e.need}" for e in a.entries if e.wanted]
+        if a.waiting() > 0 { return "$number: 3: something waits for ever: $names ${a.memory()} of ${a.limit}" }
+    }
+    if taken(t.world.two) > t.world.two.limit { return "$number: 6: ${t.world.two.memory()}, and the limit is ${t.world.two.limit}" }
+    // Somebody puts every file right.
+    let files: Map<str, Vec<u8>> = Map.new()
+    for i in 0..NAMES.len() { files.insert(NAMES[i].clone(), all.forms[i][MENDED[i]].clone()) }
+    t.files = move files
+    for _ in 0..400 { t.frame([sack.TICK_NS, sack.TICK_NS / 4, sack.TICK_NS * 3][number % 3]) }
+    for n in t.world.view { if state_of(t.world.one, n) != .Ready { return "$number: 1: `${ASKED[n].0}` is ${state_of(t.world.one, n)} in a game that watches its files, and all of them are good" } }
+    // It looks at the sources alone, and does not see that an old baked file is gone.
+    let lines: Vec<Problem> = [p for p in move t.world.one.problems() if !p.why.contains("Bake again")]
+    if !lines.is_empty() || t.world.one.waiting() > 0 || t.world.two.waiting() > 0 { return "$number: 3: every file is good, ${t.world.one.waiting()} and ${t.world.two.waiting()} are waiting, and there is something to say: $lines" }
+    ""
+}
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in a game that watches its files" {
+    let all = all_forms()
+    for number in 1..200 {
+        let broken = watched_life(number, all)
+        if broken != "" { let _ = dbg("watched $broken") }
+        assert broken == ""
+    }
+}
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1 to 50" { assert all_hold(1) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 51 to 100" { assert all_hold(51) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 101 to 150" { assert all_hold(101) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 151 to 200" { assert all_hold(151) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 201 to 250" { assert all_hold(201) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 251 to 300" { assert all_hold(251) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 301 to 350" { assert all_hold(301) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 351 to 400" { assert all_hold(351) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 401 to 450" { assert all_hold(401) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 451 to 500" { assert all_hold(451) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 501 to 550" { assert all_hold(501) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 551 to 600" { assert all_hold(551) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 601 to 650" { assert all_hold(601) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 651 to 700" { assert all_hold(651) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 701 to 750" { assert all_hold(701) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 751 to 800" { assert all_hold(751) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 801 to 850" { assert all_hold(801) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 851 to 900" { assert all_hold(851) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 901 to 950" { assert all_hold(901) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 951 to 1000" { assert all_hold(951) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1001 to 1050" { assert all_hold(1001) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1051 to 1100" { assert all_hold(1051) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1101 to 1150" { assert all_hold(1101) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1151 to 1200" { assert all_hold(1151) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1201 to 1250" { assert all_hold(1201) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1251 to 1300" { assert all_hold(1251) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1301 to 1350" { assert all_hold(1301) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1351 to 1400" { assert all_hold(1351) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1401 to 1450" { assert all_hold(1401) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1451 to 1500" { assert all_hold(1451) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1501 to 1550" { assert all_hold(1501) }
+
+@tag("rules")
+@timeout(ms: 60000)
+test "the rules hold in the lives 1551 to 1600" { assert all_hold(1551) }

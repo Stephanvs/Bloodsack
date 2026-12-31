@@ -1,55 +1,151 @@
 /// `sack bake`: a copy of the asset folder in which models and pictures are ready to use.
 namespace sack_tool
 
-/// What a bake did, for the person who asked.
-pub struct Baked { pub text: str, pub problems: u64 }
+/// What a bake did, for the person who asked, and the files that it made in its folder.
+pub struct Baked { pub text: str, pub problems: u64, pub files: Vec<str> = [] }
 
-/// Copies the folder `from` to `to` and adds the baked form of every model and picture. The engine
-/// then loads that form. Sounds stay as they are, because the baked form of one is many times larger.
-pub fn bake_folder(from: str, to: str) -> Baked needs { std.sys.Fs } fails { Stop } {
+/// Copies the folder `from` to `to` and adds the baked form of every model, picture and sheet. The engine then loads
+/// that form. A sound stays as it is, because its baked form may be many times larger. One that a `.list.json` names is
+/// baked beside it as well.
+///
+/// `manifest.json` in `to` lists what a finished game needs, with the hash of each file as it lies there. A model or a
+/// picture that cannot be used is a problem, and so is a file that a list or a material needs. Any other file is copied
+/// as it is, and the text warns when it cannot be read. It also warns of a file that can be used and misses something, such
+/// as a model with glass that the engine cannot show.
+///
+/// A baked file that somebody made with options of their own stays as it is, while its sources are the same. One that is
+/// older than its source is left out. What an earlier bake of the same `game` put in `to` goes, and nothing else does.
+pub fn bake_folder(from: str, to: str, game: str) -> Baked needs { std.sys.Fs } fails { Stop } {
     if !(std.sys.Fs.exists(from) ?? false) { fail Stop { code: FOLDER, why: "there is no folder `$from`, so there is nothing to bake. Make it and put the game's files in it" } }
-    if to == from || to.starts_with("$from/") { fail Stop { code: USAGE, why: "`$to` is inside the asset folder. Name a folder outside it" } }
+    let (source, target) = (real_place(from)?, real_place(to)?)
+    if holds(source, target) { fail Stop { code: USAGE, why: "`$to` is inside the asset folder. Name a folder outside it" } }
+    if holds(target, source) { fail Stop { code: USAGE, why: "`$to` holds the asset folder. Name a folder outside it" } }
+    let old = old_files(to, BAKED, game)?
+    let paths = files_below(from)?
+    for path in paths {
+        if path.lower() != LIST && path.lower() != BAKED { continue }
+        fail Stop { code: FAILED, why: "the asset folder has a file `$path`, and `sack bake` writes a list of that name. When it came with the files of an earlier bake, delete it. When it is yours, rename it, also where the game reads it" }
+    }
+    for path in paths { if sack.path_fault(path) is .Some(why) { fail Stop { code: FAILED, why } } }
+
+    let out = ""
     let store = assets.Assets.new()
-    let copied: u64 = 0
-    let count: u64 = 0
-    for path in files_below(from)? {
-        if sack.path_fault(path) is .Some(why) { fail Stop { code: FAILED, why } }
+    for path in paths { if assets.kind_of(path) != .Sound { store.load_by_name(path) } }
+    load_from(mut store, from, paths)
+    // Baked files that somebody put in the folder, those that are too old left out.
+    let (own, stale): (Map<str, Vec<u8>>, Vec<str>) = (Map.new(), [])
+    for path in paths {
+        if !path.ends_with(".baked") { continue }
         let bytes = get("$from/$path")?
-        count += 1
-        copied += bytes.len()
-        put("$to/$path", bytes)?
-        match assets.kind_of(path) {
-            .Model => { let _ = store.load<assets.Model>(path) }
-            .Color => { let _ = store.load<assets.ColorTexture>(path) }
-            .Light => { let _ = store.load<assets.LightTexture>(path) }
-            .Sheet => { let _ = store.load<assets.Sheet>(path) }
-            _ => {}
+        match fault_of(bytes, from, paths)? {
+            .Some(why) => {
+                out.push("warning: `$path` is left out, because it $why\n")
+                stale.push(path.clone())
+            }
+            .None => { own.insert(path.clone(), bytes) }
         }
     }
+    let files = store.baked_files()
+    let kept: u64 = 0
+    for f in mut files {
+        if own.get_cloned_str(f.path) is .Some(bytes) {
+            f.bytes = bytes
+            kept += 1
+        }
+    }
+    let list = store.manifest(files)
+    let (bad, told): (Vec<str>, Vec<str>) = ([], [])
+    let gone = store.missing()
+    for p in gone {
+        let kind = assets.kind_of(p.path)
+        // Text is read as text only when a list asks for it, and then the game does too.
+        let used = kind is .Model | .Color | .Light | .Sheet | .Text || list.files.any({ f => f.needs.any({ n => is_of(n, p.path) }) })
+        if used && !bad.contains(p.path) { bad.push(p.path.clone()) }
+        told.push(p.path.clone())
+        out.push("${if used { "" } else { UNREADABLE }}${p.path}: ${p.why}\n")
+    }
+    // The rest can be used all the same.
+    for p in store.problems() { if !gone.contains(p) { out.push("warning: ${p.path}: ${p.why}\n") } }
+    // One at a time, because music is large once it is loaded.
+    for path in paths {
+        if assets.kind_of(path) != .Sound || told.contains(path) { continue }
+        let one = assets.Assets.new()
+        one.load_by_name(path)
+        load_from(mut one, from, paths)
+        for p in one.problems() { out.push("$UNREADABLE${p.path}: ${p.why}\n") }
+    }
+
+    let copies: Vec<str> = [p.clone() for p in paths if !stale.contains(p)]
+    let baked: Vec<str> = [f.path.clone() for f in files if f.path.ends_with(".baked")]
+    let new = copies.clone()
+    for path in baked { if !new.contains(path) { new.push(path.clone()) } }
+    new.push(LIST.clone())
+    let all = new.clone()
+    all.push(BAKED.clone())
+    replace_files(to, BAKED, game, old, all)?
+    let copied: u64 = 0
+    for path in copies { copied += copy_file("$from/$path", "$to/$path")? }
+    let size: u64 = 0
+    for f in files {
+        put("$to/${f.path}", f.bytes)?
+        if f.path.ends_with(".baked") { size += f.bytes.len() }
+    }
+    // What the store did not make goes as it was copied: sounds, baked files without a source, and those above.
+    for path in copies {
+        let source = assets.kind_of(path) is .Model | .Color | .Light | .Sheet
+        if source || list.files.any({ f => f.path == path }) { continue }
+        list.add(assets.File { path: path.clone(), bytes: get("$to/$path")? })
+    }
+    put("$to/$LIST", std.bytes.of_str(list.text()))?
+    if kept > 0 { out.push("$kept baked files that lie in $from are used as they are\n") }
+    out.push("${paths.len()} files (${size_text(copied)}) and ${baked.len()} baked forms (${size_text(size)}) in $to\n")
+    if !bad.is_empty() { out.push("${bad.len()} files cannot be used\n") }
+    Baked { text: out, problems: bad.len(), files: new }
+}
+
+const UNREADABLE: str = "warning: it is packed as it is, and the game may fail to load it. "
+
+/// Loads all that a store was asked for. A name counts only as it is written, capitals too, because a game asks for the same.
+priv fn load_from(mut store: assets.Assets, from: str, paths: Vec<str>) needs { std.sys.Fs } {
     while true {
         for w in store.take_wants() {
-            match try std.sys.Fs.read("$from/${w.path}") {
+            // The source when it is there, and else a baked file without one.
+            let path = if paths.contains(w.path) || !paths.contains(w.baked) { w.path.clone() } else { w.baked.clone() }
+            if !paths.contains(path) {
+                store.refuse(w, not_packed(from, path, paths) ?? sack.missing_file(path, paths))
+                continue
+            }
+            match try std.sys.Fs.read("$from/$path") {
                 .Ok(bytes) => store.supply(w, bytes)
-                .Err(_) => store.refuse(w, "it is not in the asset folder")
+                .Err(e) => store.refuse(w, "the disk says ${e.kind}")
             }
         }
-        if store.waiting() == 0 { break }
+        if store.waiting() == 0 { return }
         let _ = store.work(1_000_000_000)
     }
-    let made: u64 = 0
-    let baked: u64 = 0
-    let files = store.baked_files()
-    for f in files {
-        baked += f.bytes.len()
-        made += 1
-        put("$to/${f.path}", f.bytes)?
-    }
-    // Names what a finished game needs, so that it can say which file is missing.
-    put("$to/manifest.json", std.bytes.of_str(store.manifest(files).text()))?
-    let out = ""
-    let problems = store.problems()
-    for p in problems { out.push("${p.path}: ${p.why}\n") }
-    out.push("$count files (${size_text(copied)}) and $made baked forms (${size_text(baked)}) in $to\n")
-    if !problems.is_empty() { out.push("${problems.len()} files cannot be used\n") }
-    Baked { text: out, problems: problems.len() }
 }
+
+/// Why a file is left out that somebody sees in the asset folder. `.None` when it is not there, or only by another spelling.
+priv fn not_packed(from: str, path: str, paths: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$from/$path") ?? false) || paths.any({ p => p.lower() == path.lower() }) { return .None }
+    let at = from.clone()
+    for part in path.split("/") {
+        at.push("/$part")
+        if (try std.sys.Fs.read_link(at)) is .Ok(_) { return .Some("`$at` is a link, and `sack` does not pack what lies behind links. Put a copy of the file in its place") }
+        if part.starts_with(".") { return .Some("`$at` begins with a point, and `sack` does not pack such files. Give it another name") }
+    }
+    .None
+}
+
+/// Why a baked file of the asset folder cannot be used: it is damaged, or older than a source that is there too.
+priv fn fault_of(bytes: Vec<u8>, from: str, paths: Vec<str>) -> Option<str> needs { std.sys.Fs } fails { Stop } {
+    let sources: Vec<assets.SourceFile> = match try assets.baked_sources(bytes) { .Ok(s) => move s, .Err(e) => return .Some("cannot be used: ${e.text()}") }
+    for s in sources { if paths.contains(s.path) && std.hash.xxh64(get("$from/${s.path}")?, 0) != s.hash { return .Some("is older than `${s.path}`") } }
+    .None
+}
+
+/// Whether a file of the list is the asset at `path`: the file itself, or a baked form of it.
+priv fn is_of(shipped: str, path: str) -> bool { shipped == path || shipped.starts_with("$path.") && shipped.ends_with(".baked") }
+
+/// The list of a packed asset folder.
+const LIST: str = "manifest.json"

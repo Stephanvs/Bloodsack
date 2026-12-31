@@ -81,6 +81,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/anim_check/`, `examples/anim_check_cli/` | A headless character and a sprite that exercise `engine/anim`. `anim_check.cli.main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
 | `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check. The comment in [`engine/assets/package.blood`](engine/assets/package.blood) shows how a game loads and ships its files |
+| `examples/asset_card/`, `examples/stream_check/` | Assets on a real graphics card, and a flight over 1 GB of pictures and models with 256 MB for everything: `blood run --release asset_check.stream.main` |
 | `examples/clusters_check/`, `examples/clusters_check_cli/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |

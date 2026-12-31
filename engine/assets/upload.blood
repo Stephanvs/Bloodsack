@@ -8,7 +8,12 @@
 /// ```
 ///
 /// A picture arrives with its smallest mip first, so there is something to show early. An asset is complete
-/// after the piece whose `last` is true. When an asset is evicted or loaded again, its old pieces are gone.
+/// after the piece whose `last` is true, and then it takes the place of what the renderer had by that path and kind.
+/// When an asset is evicted or loaded again, its old pieces are gone.
+///
+/// `take_freed` says what to give back to the card. A renderer that does what these two say has exactly what the store
+/// has. With `drop_uploaded` the arrays belong to the renderer alone, and
+/// a `limit` counts each asset once.
 namespace assets
 
 /// One piece of an asset to copy to the graphics card.
@@ -16,8 +21,9 @@ namespace assets
 pub struct Upload {
     pub path: str
     pub kind: Kind
-    /// `Assets.version` of the asset it belongs to.
-    pub version: u64
+    /// Which loaded version it is a piece of. Each has a number of its own, and a later one a higher number, also after
+    /// the game was taken back to a snapshot.
+    pub number: u64
     /// Which array: `Pixels` of a picture, or one array of a surface.
     pub role: Role
     /// The mip level, or the number of the surface, counted through the meshes in order.
@@ -42,71 +48,115 @@ pub struct Upload {
     pub grid: Grid
     /// Whether the asset is complete with it.
     pub last: bool
-    priv entry: u32
-    priv mark: u32
 }
 
 /// The most bytes of one piece, unless a single row is longer. A mip of 1,024 by 1,024 pixels in blocks is one
 /// piece.
 priv const PIECE: u64 = 1_048_576
 
+/// Something that the renderer has on the graphics card and that the store no longer has.
+@derive(Eq, Show)
+pub struct Freed {
+    pub path: str
+    /// One picture can be there twice, as colours and as numbers.
+    pub kind: Kind
+    /// The highest `Upload.number` that the renderer was given of it.
+    pub number: u64
+}
+
 /// The next pieces to copy, at most `budget` bytes of them in all, and at most `pieces` of them. A piece that is
 /// larger than what is left of the budget is cut at a whole row or element. Only a single row that is longer than
 /// the budget goes over it, and then it comes alone.
+///
+/// `upload_bytes` and `upload_mip` have the bytes of these pieces until the next call of `take_uploads`, whatever
+/// happens in the game until then: more steps, an eviction or a new version.
 pub fn Assets.take_uploads(mut a: Assets, budget: u64, pieces: u64 = 1_000_000) -> Vec<Upload> {
+    // The renderer is done with what it got last.
+    a.parcels.retain { p => !p.pieces.is_empty() }
+    for p in mut a.parcels { p.lent = false }
     let out: Vec<Upload> = []
     let taken: u64 = 0
-    while out.len() < pieces && a.uploads.pop_front() is .Some(u) {
-        let e = a.entries[u.entry.to_u64()]
-        if e.version != u.version || !has_value(e) { continue }
-        let left = budget - std.num.min(taken, budget)
-        if u.len > left {
-            let row = if u.role == .Pixels { row_bytes(u.format, u.w) } else { u.stride.to_u64() }
-            let fits = left / row * row
-            if fits == 0 && !out.is_empty() {
-                a.uploads.push_front(u)
-                break
+    for k in 0..a.parcels.len() {
+        while out.len() < pieces && a.parcels[k].pieces.pop_front() is .Some(u) {
+            let left = budget - std.num.min(taken, budget)
+            let sent = move u
+            let cut = false
+            if sent.len > left {
+                let row = if sent.role == .Pixels { row_bytes(sent.format, sent.w) } else { sent.stride.to_u64() }
+                let fits = left / row * row
+                if fits == 0 && !out.is_empty() {
+                    a.parcels[k].pieces.push_front(sent)
+                    return out
+                }
+                let len = std.num.min(std.num.max(fits, row), sent.len)
+                if len < sent.len {
+                    a.parcels[k].pieces.push_front(Upload { from: sent.from + len, len: sent.len - len, ..sent.clone() })
+                    sent.last = false
+                    sent.len = len
+                }
+                cut = true
             }
-            let len = std.num.min(std.num.max(fits, row), u.len)
-            if len < u.len { a.uploads.push_front(Upload { from: u.from + len, len: u.len - len, ..u.clone() }) }
-            out.push(Upload { len, last: u.last && len == u.len, ..u })
-            break
+            a.parcels[k].lent = true
+            a.entries[a.parcels[k].entry.to_u64()].given = sent.number
+            a.entries[a.parcels[k].entry.to_u64()].given_in = a.drawn
+            taken += sent.len
+            out.push(sent)
+            if cut { return out }
         }
-        taken += u.len
-        out.push(u)
+        if out.len() >= pieces { return out }
     }
+    out
+}
+
+/// Of how many frames the store knows what they drew.
+priv const DRAWS: u64 = 16
+
+/// What the renderer must give back, because the store has evicted it. Ask once in each frame, before `take_uploads`,
+/// and release everything that you have by that path and kind. An asset is in here `in_flight` calls after the last frame
+/// that may have read it or copied to it, so the card is done with it.
+///
+/// A new version of something that is shown is not in here. Release the old one when the piece with `last` comes.
+pub fn Assets.take_freed(mut a: Assets) -> Vec<Freed> {
+    let out: Vec<Freed> = []
+    let later: Vec<(Freed, u64)> = []
+    a.drawn += 1
+    if a.draws.len() >= DRAWS { let _ = try a.draws.remove(0) }
+    a.draws.push((a.drawn, a.looked))
+    for f in move std.mem.take(mut a.freed) { if f.1 <= a.drawn { out.push(f.0) } else { later.push(f) } }
+    a.freed = move later
     out
 }
 
 /// How many bytes wait to be copied.
 pub fn Assets.uploads_waiting(a: Assets) -> u64 {
     let total: u64 = 0
-    for i in 0..a.uploads.len() {
-        let .Some(u) = a.uploads.get(i) else { continue }
-        let e = a.entries[u.entry.to_u64()]
-        if e.version == u.version && has_value(e) { total += u.len }
-    }
+    for p in a.parcels { for i in 0..p.pieces.len() { if p.pieces.get(i) is .Some(u) { total += u.len } } }
     total
 }
 
 /// The whole mip that a piece of a picture is from, without a copy: for a card that takes a mip at a time, once
-/// its last piece is here, which is the one with `from + len == total`. `.None` for a shape, and when the asset
-/// is gone or was loaded again.
+/// its last piece is here, which is the one with `from + len == total`. `.None` for a shape, and when the pieces of
+/// another call are here.
 pub fn Assets.upload_mip(a: Assets, u: Upload) -> Option<view Mip> from { a } {
-    let at = u.entry.to_u64()
-    if at >= a.entries.len() || a.entries[at].mark != u.mark || a.entries[at].version != u.version { return .None }
     let i = u.owner.to_u64()
+    let .Some(k) = a.parcels.find_index({ p => p.number == u.number }) else { return .None }
+    if a.parcels[k].own { return a.parcels[k].mips.get_view(i) }
+    let at = a.parcels[k].entry.to_u64()
     if a.entries[at].color is .Some(t) { return t.mips.get_view(i) }
     if a.entries[at].data is .Some(t) { return t.mips.get_view(i) }
     if a.entries[at].light is .Some(t) { return t.mips.get_view(i) }
     .None
 }
 
-/// The bytes of a piece, as the graphics card takes them. Empty when the asset is gone or was loaded again.
+/// The bytes of a piece, as the graphics card takes them. Empty when the pieces of another call are here.
 pub fn Assets.upload_bytes(a: Assets, u: Upload) -> Vec<u8> {
-    let at = u.entry.to_u64()
-    if at >= a.entries.len() || a.entries[at].mark != u.mark || a.entries[at].version != u.version { return [] }
-    let e = a.entries[at]
+    let .Some(n) = a.parcels.find_index({ p => p.number == u.number }) else { return [] }
+    let p = a.parcels[n]
+    if p.own {
+        if u.role == .Pixels { return mip_piece(p.mips, u) }
+        return if u.owner.to_u64() < p.surfaces.len() { surface_piece(p.surfaces[u.owner.to_u64()], u) } else { [] }
+    }
+    let e = a.entries[p.entry.to_u64()]
     if e.color is .Some(t) { return mip_piece(t.mips, u) }
     if e.data is .Some(t) { return mip_piece(t.mips, u) }
     if e.light is .Some(t) { return mip_piece(t.mips, u) }
@@ -140,11 +190,10 @@ priv fn surface_piece(s: Surface, u: Upload) -> Vec<u8> {
 }
 
 /// Cuts a loaded asset into pieces.
-priv fn list_uploads(mut a: Assets, i: u32) {
-    let at = i.to_u64()
+priv fn list_uploads(mut a: Assets, at: u64) {
     let base = Upload {
-        path: a.entries[at].path.clone(), kind: a.entries[at].kind, version: a.entries[at].version, role: .Pixels, owner: 0,
-        from: 0, len: 0, total: 0, w: 0, h: 0, full_w: 0, full_h: 0, format: .Rgba8, stride: 0, grid: Grid {}, last: false, entry: i, mark: a.entries[at].mark,
+        path: a.entries[at].path.clone(), kind: a.entries[at].kind, number: a.entries[at].number, role: .Pixels, owner: 0,
+        from: 0, len: 0, total: 0, w: 0, h: 0, full_w: 0, full_h: 0, format: .Rgba8, stride: 0, grid: Grid {}, last: false,
     }
     let out: Vec<Upload> = []
     if a.entries[at].color is .Some(t) { cut_mips(t.mips, t.format, base, mut out) }
@@ -165,10 +214,27 @@ priv fn list_uploads(mut a: Assets, i: u32) {
             }
         }
     }
-    if out.is_empty() { return }
+    let total: u64 = 0
+    for u in out { total += u.len }
+    if total == 0 { return plan_copy(mut a, at, 0, 0) }
+    // It was evicted a moment ago, and the renderer did not hear of that yet. It keeps what it has until the new one is
+    // complete, as after a reload.
+    if a.freed.find_index({ f => f.0.kind == base.kind && f.0.path == base.path }) is .Some(k) {
+        a.entries[at].given = a.freed[k].0.number
+        a.entries[at].given_in = std.num.max(a.entries[at].given_in, a.freed[k].1 - std.num.min(a.freed[k].1, a.in_flight))
+        let _ = try a.freed.remove(k)
+    }
     let end = out.len() - 1
     out[end].last = true
-    for u in move out { a.uploads.push_back(u) }
+    let p = Parcel { number: base.number, entry: at.to_u32(), path: base.path.clone(), kind: base.kind, pieces: std.VecDeque.new() }
+    for u in move out { p.pieces.push_back(u) }
+    let whole = a.entries[at].size
+    if a.drop_uploaded {
+        take_arrays(mut a, at, mut p)
+        a.entries[at].size = size_of(a.entries[at])
+    }
+    a.parcels.push(move p)
+    plan_copy(mut a, at, total, whole - a.entries[at].size)
 }
 
 priv fn cut_mips(mips: Vec<Mip>, format: PixelFormat, base: Upload, mut out: Vec<Upload>) {

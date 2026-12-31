@@ -112,6 +112,10 @@ The program built for release, `SDL3.dll` with its licence, and the assets with 
 
 It also writes `sack-pack.txt`, a list of the files that it has put there. The next pack replaces the files on that list and nothing else, so what you add to the folder stays. `pack` refuses a folder that has something in it and no such list, a folder that holds the project, and one that holds or lies in `game`, `assets`, `engine`, `tools` or `build/assets`. A pack from before this list has none, so delete that folder yourself before you pack again.
 
+`sack bake` writes `build/assets`, and does the same with the list `sack-bake.txt` in it. A folder `build/assets` from before that has no list, so delete it once. Both name the game, so two games never share a folder. No file at the top of the asset folder may be called `manifest.json` or `sack-bake.txt`, because `bake` writes these two.
+
+In the asset folder, a name counts as it is written, capitals too, because a game asks for the same. A baked file that you put beside its source stays as it is while the source is the same. When it is older, it is left out and made anew. One without a source goes into the pack as it is. Links, and names that start with a point, are not packed.
+
 `pack` works on Windows only so far. The other systems need this first:
 
 - **Linux.** The engine's own build of `libSDL3.so.0` in `engine/platform/vendor`, and a `linux` link entry in `engine/platform/package.blood`. Blood refuses `$ORIGIN` in link flags, so the folder needs a start script that sets `LD_LIBRARY_PATH`. The program must be built on an old enough system, because it uses the C library of the player's.

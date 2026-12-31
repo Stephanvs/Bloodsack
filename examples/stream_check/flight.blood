@@ -1,0 +1,229 @@
+/// A ground of pictures and models that is much larger than the memory it may take, and a flight over it.
+namespace stream_check
+
+/// What lies on the ground, in a row. Every third place has a model, and the others have a picture.
+@derive(Copy)
+pub struct Ground {
+    /// Places in all.
+    pub places: u64 = 224
+    /// The width and height of each picture.
+    pub side: u32 = 2048
+    /// Each model is a sheet of twice this many triangles across and down.
+    pub cells: u64 = 220
+}
+
+/// Whether a place has a model.
+pub fn Ground.is_model(g: Ground, place: u64) -> bool { place % 3 == 2 }
+
+/// The name by which a game asks for a place.
+pub fn Ground.path(g: Ground, place: u64) -> str { if g.is_model(place) { "m$place.glb" } else { "p$place.png" } }
+
+/// The baked file of a place. No two are the same. The colour of a picture is `color_of` its place.
+pub fn Ground.file(g: Ground, place: u64) -> assets.File {
+    if g.is_model(place) {
+        return assets.File { path: assets.baked_name<assets.Model>(g.path(place)), bytes: assets.bake(sheet(g.cells, place), place) }
+    }
+    // A block of one colour is the same everywhere, so one is packed and repeated.
+    let c = color_of(place)
+    let tile: Vec<u8> = []
+    for _ in 0..16 { for x in [c[0], c[1], c[2], 255] { tile.push(x) } }
+    let block = bc.encode_bc7(tile, 4, 4)
+    let mips: Vec<assets.Mip> = []
+    let side = g.side
+    while true {
+        let blocks: Vec<u8> = Vec.with_capacity(bc.packed_size(side, side, 16))
+        for _ in 0..bc.block_count(side, side) { blocks.push_bytes(block) }
+        mips.push(assets.Mip { w: side, h: side, rgba: blocks })
+        if side == 1 { break }
+        side = side / 2
+    }
+    assets.File { path: assets.baked_name<assets.ColorTexture>(g.path(place)), bytes: assets.bake(assets.ColorTexture { mips, format: .Bc7 }, place) }
+}
+
+/// The colour of a place: six steps of each of red, green and blue, so 216 places in a row all differ.
+pub fn color_of(place: u64) -> [u8; 3] { [(20 + place % 6 * 45).to_u8(), (20 + place / 6 % 6 * 45).to_u8(), (20 + place / 36 % 6 * 45).to_u8()] }
+
+/// A square sheet from -1 to 1 that faces the viewer, with waves that depend on `seed`.
+priv fn sheet(cells: u64, seed: u64) -> assets.Model {
+    let s = assets.Surface { bounds: math.Aabb { min: math.Vec3.new(-1.0, -1.0, -0.01), max: math.Vec3.new(1.0, 1.0, 0.01) } }
+    let n = cells.to_f32()
+    for y in 0..(cells + 1) {
+        for x in 0..(cells + 1) {
+            let (u, v) = (x.to_f32() / n, y.to_f32() / n)
+            s.positions.push(math.Vec3.new(u * 2.0 - 1.0, 1.0 - v * 2.0, 0.01 * std.f32.sin(u * 9.0 + seed.to_f32())))
+            s.normals.push(math.Vec3.Z)
+            s.tangents.push(math.Vec4.new(1.0, 0.0, 0.0, 1.0))
+            s.uv0.push(math.Vec2.new(u, v))
+        }
+    }
+    for y in 0..cells {
+        for x in 0..cells {
+            let a = (y * (cells + 1) + x).to_u32()
+            let b = a + cells.to_u32() + 1
+            for i in [a, b, a + 1, a + 1, b, b + 1] { s.indices.push(i) }
+        }
+    }
+    let m = assets.Model { nodes: [assets.Node { mesh: .Some(0) }], order: [0], scenes: [assets.Scene { roots: [0] }] }
+    m.meshes.push(assets.Mesh { surfaces: [move s] })
+    m
+}
+
+/// How to fly.
+@derive(Copy)
+pub struct How {
+    /// The most memory for everything: assets here, files on their way, and all that the graphics card holds.
+    pub limit: u64 = 268_435_456
+    pub in_view: u64 = 12
+    /// Places in front of the view that are asked for already, so that they are there when they come into it.
+    pub ahead: u64 = 3
+    /// Frames until the view moves on by one place.
+    pub rest: u64 = 5
+    /// The most bytes that one frame copies to the card.
+    pub copy: u64 = 4_194_304
+    /// The bytes that the store plans for one frame, see `assets.Assets.copy_step`. The rig makes one new thing in a
+    /// frame and vertices cost it more than pictures, so it copies less than `copy` in many of them.
+    pub plan: u64 = 1_572_864
+    /// Staging memory of a frame. It holds the largest mip.
+    pub room: u64 = 6_291_456
+    /// Memory for textures and buffers that wait to be used again, at most.
+    pub spare: u64 = 16_777_216
+}
+
+/// A flight on its way. The program around it reads the files, as a host does for a game:
+///
+/// ```blood
+/// while f.flies() {
+///     for w in f.store.take_wants() { f.store.supply(w, read(w.baked)) }
+///     f.frame(mut g, { => std.perf.now_ns() })?
+/// }
+/// ```
+pub struct Flight {
+    pub store: assets.Assets
+    pub rig: stream_check.rig.Rig
+    priv ground: Ground
+    priv how: How
+    priv pictures: Vec<Option<assets.Handle<assets.ColorTexture>>> = []
+    priv models: Vec<Option<assets.Handle<assets.Model>>> = []
+    pub at: u64 = 0
+    /// Nanoseconds of the game's thread in each frame: for uploads, and for all work with assets.
+    pub uploads: Vec<u64> = []
+    pub works: Vec<u64> = []
+    /// Of `uploads`: giving back, making textures and buffers, writing into staging memory, and recording the copies.
+    pub parts: Vec<[u64; 4]> = []
+    /// Places that were in view, and those of them that were drawn.
+    pub asked: u64 = 0
+    pub drawn: u64 = 0
+    /// What the last frame drew: the place of the picture and that of the model.
+    pub last: Vec<(u64, u64)> = []
+}
+
+/// Frames that may be on their way to the card.
+const FRAMES: u64 = 3
+
+/// Takes off. The shaders are those that `Rig.open` wants.
+pub fn Flight.open(mut g: gpu.Gpu, vertex: gpu.Shader, fragment: gpu.Shader, ground: Ground, how: How = How {}) -> Flight needs { gpu.Driver } fails { gpu.Error } {
+    let rig = stream_check.rig.Rig.open(mut g, vertex, fragment, how.room, how.spare)?
+    let store = assets.Assets.new()
+    // The driver keeps staging memory for each frame on its way and the one that is written, and the rig some spare
+    // textures. A megabyte is for the picture that is drawn into and other small things.
+    store.copy_step = how.plan
+    store.limit = how.limit - (FRAMES + 1) * how.room - how.spare - 1_048_576
+    store.blocks = true
+    store.track_uploads = true
+    store.drop_uploaded = true
+    // Nobody changes these files during the flight.
+    store.trust_baked = true
+    let f = Flight { store: move store, rig: move rig, ground, how }
+    for i in 0..ground.places {
+        let path = ground.path(i)
+        if ground.is_model(i) {
+            f.models.push(.Some(f.store.load<assets.Model>(path)))
+            f.pictures.push(.None)
+        } else {
+            f.pictures.push(.Some(f.store.load<assets.ColorTexture>(path)))
+            f.models.push(.None)
+        }
+    }
+    f
+}
+
+/// Whether there is ground ahead.
+pub fn Flight.flies(f: Flight) -> bool { f.at < (f.ground.places - f.how.in_view + 1) * f.how.rest }
+
+/// The first place in view.
+pub fn Flight.first(f: Flight) -> u64 { std.num.min(f.at / f.how.rest, f.ground.places - f.how.in_view) }
+
+/// One frame: loads, copies to the card, and draws each picture in view on the model beside it. `now` is the clock for
+/// what is measured, in nanoseconds.
+pub fn Flight.frame(mut f: Flight, mut g: gpu.Gpu, now: () -> u64) needs { gpu.Driver } fails { gpu.Error } {
+    let start = now()
+    let _ = f.store.work(2_000_000)
+    let first = f.first()
+    f.last = []
+    let items: Vec<stream_check.rig.Item> = []
+    for k in 0..f.how.in_view {
+        let i = first + k
+        if f.models[i] is .Some(h) { f.store.touch(h) }
+        if f.pictures[i] is .Some(h) { f.store.touch(h) }
+        f.asked += 1
+        // The model of a group of three is its last place.
+        let shape = i / 3 * 3 + 2
+        if !f.rig.has(f.ground.path(i)) { continue }
+        f.drawn += 1
+        if i == shape || shape >= first + f.how.in_view || !f.rig.has(f.ground.path(shape)) { continue }
+        let at = math.Vec2.new((k % 4).to_f32() * 0.5 - 0.75, (k / 4).to_f32() * 0.5 - 0.5)
+        items.push(stream_check.rig.Item { shape: f.ground.path(shape), picture: f.ground.path(i), at, size: 0.2 })
+        f.last.push((i, shape))
+    }
+    for i in (first + f.how.in_view)..std.num.min(first + f.how.in_view + f.how.ahead, f.ground.places) {
+        if f.models[i] is .Some(h) { f.store.touch(h) }
+        if f.pictures[i] is .Some(h) { f.store.touch(h) }
+    }
+    let loaded = now()
+    let (making, writing) = (f.rig.making, f.rig.writing)
+    f.rig.free(mut g, mut f.store)
+    let freed = now()
+    f.rig.take(mut g, mut f.store, now, f.how.copy)?
+    let taken = now()
+    let c = g.commands()?
+    f.rig.send(g, mut c)
+    let copied = now()
+    f.parts.push([freed - loaded, f.rig.making - making, f.rig.writing - writing, copied - taken])
+    f.rig.draw(mut c, items)
+    // A window would hold the game back here. Without one nobody would, and the card would fall behind.
+    if f.at % FRAMES == FRAMES - 1 { c.submit_and_wait(g)? } else { c.submit()? }
+    f.uploads.push(copied - loaded)
+    f.works.push(copied - start)
+    f.at += 1
+}
+
+/// Lands, and gives everything back to the card.
+pub fn Flight.close(move f: Flight, g: gpu.Gpu) needs { gpu.Driver } {
+    let Flight { rig, .. } = move f
+    g.wait()
+    rig.close(g)
+}
+
+/// The value that `part` of 100 of these stay at or below.
+pub fn part_of(times: Vec<u64>, part: u64) -> u64 {
+    let sorted = times.clone()
+    std.slice.sort_u64(mut sorted)
+    sorted[std.num.min(sorted.len() * part / 100, sorted.len() - 1)]
+}
+
+/// What `Meter.content` says once the file of a place is on the card: of the texture, or of the positions of the
+/// model.
+@overflow(wrap)
+pub fn sum_on_card(file: assets.File, is_model: bool) -> u64 fails { assets.Error } {
+    let total: u64 = 0
+    for b in assets.baked_blobs(file.bytes)? {
+        if is_model && b.role != .Positions { continue }
+        total += sum_of(if is_model { 0 } else { place_of(b.owner.to_u64(), 0) }, file.bytes[b.from..(b.from + b.len)])
+    }
+    total
+}
+
+/// Shaders for a card that draws nothing, with the inputs that `Rig.open` wants.
+pub fn plain_shaders() -> (gpu.Shader, gpu.Shader) {
+    (gpu.Shader { name: "plain_vs", stage: .Vertex, dxil: [], spirv: [], uniforms: 1 }, gpu.Shader { name: "plain_fs", stage: .Fragment, dxil: [], spirv: [], samplers: 1, uniforms: 1 })
+}

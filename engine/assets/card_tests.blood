@@ -1,0 +1,374 @@
+/// What a store knows about the graphics card: what is there, what has to go, and that nothing is held twice.
+namespace assets
+
+/// A renderer that keeps the bytes of every asset it was given, by kind and path.
+priv struct Shelf { bytes: Map<str, u64> = Map.new(), coming: Map<str, u64> = Map.new() }
+
+priv fn Shelf.total(s: Shelf) -> u64 {
+    let n: u64 = 0
+    for (_, x) in s.bytes.entries() { n += x }
+    for (_, x) in s.coming.entries() { n += x }
+    n
+}
+
+priv fn shelf_key(kind: Kind, path: str) -> str { "${kind_name(kind)} $path" }
+
+/// One frame: gives back what the store names, and takes what is ready.
+priv fn Shelf.frame(mut s: Shelf, mut a: Assets, budget: u64) {
+    for f in a.take_freed() {
+        let _ = s.bytes.remove(shelf_key(f.kind, f.path))
+        let _ = s.coming.remove(shelf_key(f.kind, f.path))
+    }
+    for u in a.take_uploads(budget) {
+        assert a.upload_bytes(u).len() == u.len
+        let key = shelf_key(u.kind, u.path)
+        s.coming.insert(key.clone(), (s.coming.get_cloned_str(key) ?? 0) + u.len)
+        if u.last { s.bytes.insert(key.clone(), s.coming.remove(key) ?? 0) }
+    }
+}
+
+/// A store as a renderer sets it.
+priv fn card_store(limit: u64) -> Assets {
+    let a = Assets.new()
+    a.track_uploads = true
+    a.drop_uploaded = true
+    a.limit = limit
+    a
+}
+
+/// A step of a game that has these files, and the renderer after it.
+priv fn step_with(mut a: Assets, files: Vec<Vec<u8>>) {
+    answer_pictures(mut a, files)
+    let _ = a.work(PLENTY)
+}
+
+/// What a run would compare: the state of every asset, and everything the store goes by.
+priv fn seen_by_game(a: Assets) -> str {
+    let out = ""
+    sack.Dump.dump(a, mut out)
+    "$out ${a.memory()} ${a.waiting()} ${a.progress()} ${a.problems()}"
+}
+
+@tag("card")
+test "the arrays belong to the renderer, and their sizes stay" {
+    let a = card_store(0)
+    let p = a.load<ColorTexture>("p1.png")
+    let m = a.load<Model>("m.glb")
+    for w in a.take_wants() { a.supply(w, if w.path == "m.glb" { wavy_glb(20, 20, false) } else { baked_picture(9) }) }
+    let _ = a.work(PLENTY)
+    // 21 * 21 vertices of 48 bytes, and 2,400 indices of 4. They count here and on the card until the plan has copied them.
+    let all = PICTURE + 441 * 48 + 2400 * 4
+    assert a.memory().on_card == all && a.memory().loaded == all + 200 && a.uploads_waiting() == all && a.held() == all + 200
+    // The game sees the same from the first moment on, whatever the renderer does.
+    assert a.state(p) == .Ready && a.get(p) is .Some(t) && t.mips.len() == 9 && t.mips[0].w == 256 && t.mips[0].rgba.is_empty()
+    assert a.get(m) is .Some(x) && x.meshes[0].surfaces[0].positions.is_empty() && x.meshes[0].surfaces[0].bounds.max.x > 9.9
+    let _ = a.work(PLENTY)
+    // Of the model its one node is left, at 200 bytes. The renderer has not come yet, so the arrays are still held.
+    assert a.memory().loaded == 200 && a.memory().on_card == all && a.held() == all + 200
+    let s = Shelf {}
+    s.frame(mut a, PLENTY)
+    assert s.total() == all
+    s.frame(mut a, PLENTY)
+    assert a.held() == 200 && a.memory().on_card == all
+}
+
+@tag("card")
+test "pieces keep their bytes until the renderer asks for the next ones" {
+    for dropped in [true, false] {
+        let a = card_store(0)
+        a.drop_uploaded = dropped
+        let p = a.load<ColorTexture>("p1.png")
+        step_with(mut a, [baked_picture(9)])
+        let pieces = a.take_uploads(PLENTY)
+        // More steps, a new version and an eviction come before the renderer copies them.
+        for k in 0..3 {
+            if k == 1 { let _ = a.reload("p1.png") }
+            step_with(mut a, [baked_picture(200)])
+            if k == 2 { a.evict(p) }
+            let sum: u64 = 0
+            for u in pieces {
+                let b = a.upload_bytes(u)
+                sum += b.len()
+                assert b.len() == u.len && b[0] == 9 && a.upload_mip(u) is .Some(m) && m.rgba.len() == u.total
+            }
+            assert sum == PICTURE
+        }
+        // The next call ends the loan, and there is nothing left of the picture.
+        assert a.take_uploads(PLENTY) == [] && a.held() == 0 && a.upload_bytes(pieces[0]) == []
+        for _ in 0..2 { assert a.take_freed() == [] }
+        assert a.take_freed() == [Freed { path: "p1.png", kind: .Color, number: pieces[0].number }]
+    }
+}
+
+@tag("card")
+test "a run goes the same way whatever the renderer does" {
+    let seen: Vec<str> = []
+    // In every step, in every fourth, a little at a time, and never, as in a run without a window.
+    for (every, budget) in [(1u64, PLENTY), (4, PLENTY), (1, 50_000), (10_000, 0)] {
+        let a = card_store(24 * PICTURE)
+        // Two steps for a picture, so the plan has always something to do, and a quick renderer is ahead of it.
+        a.copy_step = 200_000
+        let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..60]
+        let s = Shelf {}
+        let line = ""
+        for step in 0..360 {
+            answer_pictures(mut a, [baked_picture(9)])
+            let _ = a.work(400_000)
+            for k in (step / 6)..std.num.min(step / 6 + 4, 60) { a.touch(all[k]) }
+            if step == 200 { let _ = a.reload("p35.png") }
+            if step % every == every - 1 { s.frame(mut a, budget) }
+            line.push(seen_by_game(a))
+        }
+        assert a.state(all[59]) == .Ready && a.problems() == []
+        seen.push("${std.hash.xxh64(line, 0)}")
+    }
+    assert seen[1] == seen[0] && seen[2] == seen[0] && seen[3] == seen[0]
+}
+
+@tag("card")
+test "an evicted asset counts until no frame can read it" {
+    let a = card_store(0)
+    let p = a.load<ColorTexture>("p1.png")
+    step_with(mut a, [baked_picture(9)])
+    let _ = a.work(1)
+    let s = Shelf {}
+    s.frame(mut a, PLENTY)
+    a.touch(p)
+    a.evict(p)
+    assert a.state(p) == .Evicted && a.memory().on_card == PICTURE && a.memory().loaded == 0
+    // The last frame may have read it, and the card is done with that when the third one after it begins.
+    for _ in 0..2 {
+        assert a.take_freed() == []
+        let _ = a.work(1)
+        assert a.memory().on_card == PICTURE
+    }
+    let gone = a.take_freed()
+    assert gone.len() == 1 && gone[0].path == "p1.png" && gone[0].kind == .Color && a.take_freed() == []
+    // The plan takes this step for one that drew it. So it counts a frame more, and then the one that gives it back.
+    for left in [PICTURE, 0] {
+        let _ = a.work(1)
+        assert a.memory().on_card == left
+    }
+}
+
+@tag("card")
+test "a picture that goes while it is being copied counts until the copy is done" {
+    let a = card_store(0)
+    let p = a.load<ColorTexture>("p1.png")
+    step_with(mut a, [baked_picture(9)])
+    // Nobody touched it, so no frame reads it. But the last frame may still write into it.
+    let part = a.take_uploads(100_000)
+    assert part.len() > 0 && !part[part.len() - 1].last
+    a.evict(p)
+    for _ in 0..2 {
+        assert a.memory().on_card == PICTURE && a.take_freed() == []
+        let _ = a.work(1)
+    }
+    assert a.memory().on_card == PICTURE && a.take_freed() == [Freed { path: "p1.png", kind: .Color, number: part[0].number }]
+    // The plan counts one frame more, and the one that gives it back.
+    for left in [PICTURE, 0] {
+        let _ = a.work(1)
+        assert a.memory().on_card == left
+    }
+    assert a.take_uploads(PLENTY) == [] && a.held() == 0
+}
+
+@tag("card")
+test "a new version stands beside the old one until it is complete and the old one is unread" {
+    let a = card_store(0)
+    a.copy_step = 200_000
+    let _ = a.load<ColorTexture>("p1.png")
+    step_with(mut a, [baked_picture(9)])
+    // Two steps copy the 349,524 bytes.
+    for _ in 0..2 { let _ = a.work(1) }
+    assert a.memory().on_card == PICTURE && a.memory().loaded == 0 && a.reload("p1.png")
+    step_with(mut a, [baked_picture(200)])
+    let _ = a.work(1)
+    // The large mip is still to come, so the old picture is what a frame shows.
+    assert a.memory().on_card == 2 * PICTURE && a.memory().loaded == PICTURE
+    // A third version comes before the second is complete. The card has a part of the second.
+    let _ = a.reload("p1.png")
+    step_with(mut a, [baked_picture(100)])
+    assert a.memory().on_card == 3 * PICTURE
+    for _ in 0..5 { let _ = a.work(1) }
+    assert a.memory().on_card == PICTURE && a.memory().loaded == 0 && a.take_freed() == []
+    let left = a.take_uploads(PLENTY)
+    // Only the third one is still there.
+    assert left.len() > 1 && left[left.len() - 1].last && a.upload_bytes(left[0])[0] == 100
+    for u in left { assert u.number == left[0].number }
+}
+
+@tag("card")
+test "a flight past sixty pictures holds pictures here and on the card under one limit" {
+    let files = [baked_picture((i * 20).to_u8()) for i in 0..8]
+    let a = card_store(10 * PICTURE)
+    let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..60]
+    let s = Shelf {}
+    let shown: u64 = 0
+    for step in 0..360 {
+        answer_pictures(mut a, files)
+        let _ = a.work(400_000)
+        let first = step / 6
+        for k in first..std.num.min(first + 4, 60) {
+            a.touch(all[k])
+            if s.bytes.contains_str("color p$k.png") { shown += 1 }
+        }
+        s.frame(mut a, a.copy_step)
+        let m = a.memory()
+        // By the plan, and what is really here and on the shelf.
+        assert m.loaded + m.loading + m.on_card <= a.limit && a.held() + s.total() <= a.limit
+    }
+    // The view asks for 1,404 pictures. Each comes into view once and is on its way to the card for three steps.
+    assert a.memory().most <= a.limit && shown >= 1404 - 60 * 3 && a.problems() == []
+}
+
+@tag("card")
+test "a flight with packed pictures that are unpacked here keeps to the limit too" {
+    let packed = bake(read_baked<ColorTexture>(baked_picture(9))?, 0, blocks: true, effort: .Fast)
+    for limit in [2 * PICTURE + 16384, 5 * PICTURE] {
+        let a = card_store(limit)
+        let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..8]
+        for step in 0..240 {
+            a.touch(all[step / 30])
+            answer_pictures(mut a, [packed.clone()])
+            let _ = a.work(300_000)
+        }
+        assert a.memory().most <= limit && a.state(all[7]) == .Ready && a.problems() == []
+    }
+}
+
+@tag("card")
+test "several steps before the renderer comes evict as much as one" {
+    for steps in [1u64, 2, 3, 5] {
+        let a = card_store(40 * PICTURE)
+        let all: Vec<Handle<ColorTexture>> = [a.load("p$i.png") for i in 0..39]
+        let s = Shelf {}
+        for _ in 0..200 {
+            step_with(mut a, [baked_picture(9)])
+            s.frame(mut a, PLENTY)
+        }
+        let before = a.progress().ready
+        let more = a.load<ColorTexture>("p100.png")
+        for _ in 0..6 {
+            for _ in 0..steps {
+                a.touch(more)
+                step_with(mut a, [baked_picture(9)])
+            }
+            s.frame(mut a, PLENTY)
+        }
+        // While it is loaded it takes two pictures' room, and there was room for one at most.
+        let gone = before + 1 - a.progress().ready
+        assert a.state(more) == .Ready && gone <= 2 && all.len() == 39
+    }
+}
+
+@tag("card")
+test "a model that lost its shapes takes nothing on the card" {
+    let a = card_store(0)
+    let m = a.load<Model>("m.glb")
+    for w in a.take_wants() { a.supply(w, wavy_glb(20, 20, false)) }
+    let _ = a.work(PLENTY)
+    let _ = a.work(PLENTY)
+    let s = Shelf {}
+    s.frame(mut a, PLENTY)
+    assert s.total() > 30_000 && a.memory().on_card == s.total()
+    let _ = a.reload("m.glb")
+    let empty = GltfWriter.new()
+    empty.add("\"nodes\":[{\"name\":\"empty\"}]")
+    for w in a.take_wants() { a.supply(w, empty.glb()) }
+    for _ in 0..5 {
+        let _ = a.work(PLENTY)
+        s.frame(mut a, PLENTY)
+    }
+    assert a.get(m) is .Some(x) && x.meshes.is_empty() && s.total() == 0 && a.memory().on_card == 0
+}
+
+@tag("card")
+test "one picture as colours and as numbers is two things on the card" {
+    let a = card_store(0)
+    let c = a.load<ColorTexture>("p1.png")
+    let d = a.load<DataTexture>("p1.png")
+    for w in a.take_wants() { a.supply(w, picture_png(16)) }
+    let _ = a.work(PLENTY)
+    let s = Shelf {}
+    s.frame(mut a, PLENTY)
+    let both = s.total()
+    a.evict(c)
+    for _ in 0..4 {
+        let _ = a.work(1)
+        s.frame(mut a, PLENTY)
+    }
+    assert s.total() == both / 2 && a.state(d) == .Ready
+}
+
+@tag("card")
+test "the files of a finished game are all there, also those without a baked form" {
+    let d = wood_disk()
+    d.put("level.list.json", std.bytes.of_str(r#"{ "needs": ["mat/oak.material.json", "story.txt", "map.dat", "more.list.json"] }"#))
+    d.put("more.list.json", std.bytes.of_str(r#"{ "needs": ["hop.wav"] }"#))
+    d.put("story.txt", std.bytes.of_str("Once"))
+    d.put("map.dat", [1, 2, 3])
+    d.put("hop.wav", wav(1, 1, 16, [0, 0, 0, 64, 0, 128]))
+    let a = Assets.new()
+    let _ = a.load<AssetList>("level.list.json")
+    let _ = d.settle(mut a, PLENTY)
+    let files = a.baked_files()
+    let list = a.manifest(files)
+    let names = [f.path.clone() for f in list.files]
+    assert names == [
+        "hop.wav.sound.baked", "level.list.json", "map.dat", "mat/all.material.json", "mat/grain.png.data.baked", "mat/oak.material.json"
+        "mat/wood.material.json", "mat/wood.png.color.baked", "more.list.json", "oak.png.color.baked", "story.txt"
+    ]
+    // These files alone start the game. Whoever wrote them did not look at a single name.
+    let out = Disk { files: files.clone() }
+    let player = Assets.new()
+    player.trust_baked = true
+    let level = player.load<AssetList>("level.list.json")
+    let _ = out.settle(mut player, PLENTY)
+    assert player.state(level) == .Ready && player.problems() == [] && player.progress().ready == 11
+    assert player.get(player.load<Text>("story.txt")) is .Some(t) && t.text == "Once"
+    assert player.get(player.load<Bytes>("map.dat")) is .Some(b) && b.bytes == [1, 2, 3]
+    // Without one of them the list says which.
+    let there = [Present { path: f.path.clone(), bytes: f.bytes.len(), hash: std.hash.xxh64(f.bytes, 0) } for f in files if f.path != "mat/wood.material.json"]
+    let wrong = list.check(there)
+    assert wrong.len() == 1 && wrong[0].path == "mat/wood.material.json" && wrong[0].why.contains("`mat/oak.material.json` needs it")
+    // And everything the list names can be asked for by the list.
+    let all = Assets.new()
+    all.trust_baked = true
+    list.load_all(mut all)
+    let _ = out.settle(mut all, PLENTY)
+    assert all.problems() == [] && all.progress().ready == 11
+}
+
+@tag("card")
+test "a baked sound of 16 bits is as small as its samples, and any other one is exact" {
+    let short = read_sound(wav(1, 2, 16, [0, 64, 0, 0, 255, 255, 0, 128]))?
+    assert short.samples == [0.5, 0.0, -0.000030517578125, -1.0]
+    let file = bake(short, 0)
+    assert baked_blobs(file)?[0].stride == 2 && read_baked<Sound>(file)? == short
+    let fine = Sound { rate: 48000, channels: 1, samples: [0.1, -0.7, 1.0] }
+    let file = bake(fine, 0)
+    assert baked_blobs(file)?[0].stride == 4 && read_baked<Sound>(file)? == fine
+}
+
+@tag("card")
+test "a run that is taken back keeps the card and the store alike" {
+    for dropped in [true, false] {
+        let w = Room {}
+        w.assets.track_uploads = true
+        w.assets.drop_uploaded = dropped
+        let cx = sack.Ctx {}
+        // The snapshot is from before the picture was there.
+        let p = w.assets.load<ColorTexture>("p1.png")
+        let saved = sack.snapshot(w, cx)?
+        let s = Shelf {}
+        for round in 0..3 {
+            for _ in 0..10 {
+                let _ = look_at(mut w.assets, p, baked_picture(9), 1)
+                s.frame(mut w.assets, PLENTY)
+            }
+            assert w.assets.state(p) == .Ready && s.total() == PICTURE && w.assets.memory().on_card == PICTURE
+            if round < 2 { sack.restore(mut w, mut cx, saved)? }
+        }
+    }
+}

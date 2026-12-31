@@ -1,0 +1,343 @@
+/// How assets hang together: what a loaded one needs, and what changes with it.
+namespace assets
+
+/// Stores what a loader made, and asks for what the new asset needs.
+priv fn finish(mut a: Assets, at: u64, move l: Loader) {
+    let i = at.to_u32()
+    let (used, touched) = (a.entries[at].used, a.entries[at].touched)
+    leave_to_renderer(mut a, at)
+    a.entries[at].wanted = false
+    match a.entries[at].kind {
+        .Model => { a.entries[at].model = Asset.take<Model>(mut l) },
+        .Color => { a.entries[at].color = Asset.take<ColorTexture>(mut l) },
+        .Data => { a.entries[at].data = Asset.take<DataTexture>(mut l) },
+        .Light => { a.entries[at].light = Asset.take<LightTexture>(mut l) },
+        .Sound => { a.entries[at].sound = Asset.take<Sound>(mut l) },
+        .Sheet => { a.entries[at].sheet = Asset.take<Sheet>(mut l) },
+        .Material => { a.entries[at].material = Asset.take<MaterialFile>(mut l) },
+        .List => { a.entries[at].list = Asset.take<AssetList>(mut l) },
+        .Text => { a.entries[at].text = Asset.take<Text>(mut l) },
+        .Bytes => { a.entries[at].raw = Asset.take<Bytes>(mut l) },
+    }
+    a.entries[at].why = .None
+    a.entries[at].version += 1
+    a.count += 1
+    a.entries[at].number = a.count
+    // What it takes is counted before what it needs asks for room.
+    a.entries[at].size = size_of(a.entries[at])
+    drop_job(mut a, at)
+    if a.track_uploads { list_uploads(mut a, at) }
+    note_most(mut a)
+    match a.entries[at].kind {
+        .Model => link_images(mut a, at),
+        .Sheet => {
+            let path = if a.entries[at].sheet is .Some(s) { s.image.clone() } else { "" }
+            set_needs(mut a, at, [request(mut a, path, .Color, used, touched)])
+            fit_sheets(mut a)
+        },
+        .Color => fit_sheets(mut a),
+        .Material => link_material(mut a, at),
+        .List => {
+            let paths = if a.entries[at].list is .Some(x) { x.needs.clone() } else { [] }
+            set_needs(mut a, at, [request(mut a, p, kind_of(p), used, touched) for p in paths])
+        },
+        _ => {},
+    }
+    tell_change(mut a, i)
+}
+
+/// Sets what the value of an asset needs.
+priv fn set_needs(mut a: Assets, at: u64, needs: Vec<u32>) {
+    let i = at.to_u32()
+    if a.entries[at].needs.is_empty() != needs.is_empty() { if needs.is_empty() { a.holders.retain { h => h != i } } else { a.holders.push(i) } }
+    a.entries[at].needs = needs.clone()
+}
+
+/// Every entry that `i` needs, also through others, each once and `i` first.
+priv fn all_below(a: Assets, i: u32) -> Vec<u32> {
+    let out: Vec<u32> = [i]
+    // Most need nothing, and a game touches all of them in each step.
+    if a.entries[i.to_u64()].needs.is_empty() { return out }
+    let seen: Vec<bool> = Vec.filled(a.entries.len(), false)
+    seen[i.to_u64()] = true
+    let at: u64 = 0
+    while at < out.len() {
+        for n in a.entries[out[at].to_u64()].needs {
+            if seen[n.to_u64()] { continue }
+            seen[n.to_u64()] = true
+            out.push(n)
+        }
+        at += 1
+    }
+    out
+}
+
+/// Why an asset fails that needs itself through others. Of all assets on that way it is the one that was loaded last,
+/// so the others need it, and there is one reason for all of them. When one of them changes, there may be no way any more.
+priv fn circle_at(a: Assets, at: u64) -> Option<str> {
+    if a.entries[at].needs.is_empty() || !(a.entries[at].kind is .Material | .List) { return .None }
+    let steps = way_back(a, at.to_u32())
+    if steps.is_empty() || steps.any({ i => a.entries[i.to_u64()].number > a.entries[at].number }) { return .None }
+    let out: Vec<str> = []
+    for k in 1..steps.len() { out.push("`${a.entries[steps[k - 1].to_u64()].path}` needs `${a.entries[steps[k].to_u64()].path}`") }
+    .Some("leads back to itself: ${std.text.join(out, ", ")}. Take one of these steps out")
+}
+
+/// The shortest way from an entry back to itself, with it at both ends. Empty when there is none.
+priv fn way_back(a: Assets, i: u32) -> Vec<u32> {
+    let from: Vec<u32> = Vec.filled(a.entries.len(), NONE)
+    let line: Vec<u32> = [i]
+    let at: u64 = 0
+    while at < line.len() {
+        let here = line[at]
+        for n in a.entries[here.to_u64()].needs {
+            if n == i {
+                let steps: Vec<u32> = [i, here]
+                while steps[steps.len() - 1] != i { steps.push(from[steps[steps.len() - 1].to_u64()]) }
+                steps.reverse()
+                return steps
+            }
+            if from[n.to_u64()] == NONE {
+                from[n.to_u64()] = here
+                line.push(n)
+            }
+        }
+        at += 1
+    }
+    []
+}
+
+/// Counts a change for the entry and for every one that needs it, each once, and fills in the materials that
+/// are like a changed one.
+priv fn tell_change(mut a: Assets, i: u32) {
+    let seen: Vec<bool> = Vec.filled(a.entries.len(), false)
+    seen[i.to_u64()] = true
+    let line: Vec<u32> = [i]
+    let at: u64 = 0
+    while at < line.len() {
+        let here = line[at]
+        a.entries[here.to_u64()].changes += 1
+        if a.entries[here.to_u64()].kind == .Material && at > 0 { fill_in(mut a, here) }
+        for h in a.holders {
+            let k = h.to_u64()
+            if !seen[k] && a.entries[k].needs.contains(here) {
+                seen[k] = true
+                line.push(h)
+            }
+        }
+        at += 1
+    }
+}
+
+/// Asks for the pictures of a material file, and for the file it is like.
+priv fn link_material(mut a: Assets, at: u64) {
+    let (used, touched) = (a.entries[at].used, a.entries[at].touched)
+    let .Some(m) = a.entries[at].material.clone() else { return }
+    let needs: Vec<u32> = if m.like is .Some(path) { [request(mut a, path, .Material, used, touched)] } else { [] }
+    let x = m.own
+    for s in [x.base_color_map, x.emissive_map] { if s is .Some(k) { needs.push(request(mut a, m.own_images[k.image.to_u64()], .Color, used, touched)) } }
+    for s in [x.metallic_roughness_map, x.normal_map, x.occlusion_map] { if s is .Some(k) { needs.push(request(mut a, m.own_images[k.image.to_u64()], .Data, used, touched)) } }
+    set_needs(mut a, at, needs)
+    fill_in(mut a, at.to_u32())
+}
+
+/// Gives a material the fields of the one it is like, as far as that is loaded.
+priv fn fill_in(mut a: Assets, i: u32) {
+    let at = i.to_u64()
+    let .Some(m) = std.mem.take(mut a.entries[at].material) else { return }
+    if m.like.is_some() && a.entries[at].needs.len() > 0 {
+        let base = a.entries[at].needs[0].to_u64()
+        if a.entries[base].material is .Some(b) { stand_on(mut m, b) }
+    }
+    a.entries[at].material = .Some(move m)
+}
+
+/// Which images a model's materials read as colours, and which as data.
+priv fn image_uses(m: Model) -> (Vec<bool>, Vec<bool>) {
+    let color: Vec<bool> = Vec.filled(m.images.len(), false)
+    let data: Vec<bool> = Vec.filled(m.images.len(), false)
+    for x in m.materials {
+        mark_use(x.base_color_map, mut color)
+        mark_use(x.emissive_map, mut color)
+        mark_use(x.metallic_roughness_map, mut data)
+        mark_use(x.normal_map, mut data)
+        mark_use(x.occlusion_map, mut data)
+    }
+    (color, data)
+}
+
+priv fn mark_use<T>(s: Option<Slot<T>>, mut used: Vec<bool>) { if s is .Some(x) { used[x.image.to_u64()] = true } }
+
+/// The name of an image that is stored inside a model's file.
+priv fn inside_path(model: str, image: u64) -> str { "$model.image$image" }
+
+/// The model and the number of the image, when a path is the name of an image inside a model.
+priv fn model_of(path: str) -> Option<(str, u64)> {
+    for end in [".glb.image", ".gltf.image"] {
+        let parts: Vec<str> = path.split(end)
+        if parts.len() != 2 { continue }
+        let n: Option<u64> = try std.num.parse_u64(parts[1])
+        let .Some(image) = n else { continue }
+        return .Some(("${parts[0]}${end[0..end.len() - ".image".len()]}", image))
+    }
+    .None
+}
+
+/// The file that holds an asset: its own, or that of the model which it lies in.
+priv fn file_of_entry(e: Entry) -> str { if e.lies_in is .Some(m) { m.0.clone() } else { e.path.clone() } }
+
+/// Gives each image of a loaded model its entry. An image stored in the model's file gets its bytes
+/// here, and the model then names it by path like any other.
+priv fn link_images(mut a: Assets, at: u64) {
+    let .Some(m) = std.mem.take(mut a.entries[at].model) else { return }
+    let (used, touched) = (a.entries[at].used, a.entries[at].touched)
+    let (color, data) = image_uses(m)
+    let as_color: Vec<u32> = []
+    let as_data: Vec<u32> = []
+    let needs: Vec<u32> = []
+    for k in 0..m.images.len() {
+        let inside = m.images[k] is .Embedded { .. }
+        let path = match m.images[k] { .File { path } => path.clone(), .Embedded { .. } => inside_path(a.entries[at].path, k) }
+        let c = if !color[k] { NONE } else { request(mut a, path, .Color, used, touched) }
+        let d = if !data[k] { NONE } else { request(mut a, path, .Data, used, touched) }
+        as_color.push(c)
+        as_data.push(d)
+        for n in [c, d] {
+            if n == NONE { continue }
+            needs.push(n)
+            if m.images[k] is .Embedded { bytes } { hand_over(mut a, n.to_u64(), bytes, at) }
+        }
+        if inside { m.images[k] = ImageSource.File { path } }
+    }
+    let lies_here: Vec<bool> = [m.images[k] is .File { path } && path == inside_path(a.entries[at].path, k) for k in 0..m.images.len()]
+    a.entries[at].model = .Some(move m)
+    a.entries[at].as_color = move as_color
+    a.entries[at].as_data = move as_data
+    set_needs(mut a, at, needs)
+    // An image that waited for this model and is not in it any more is needed by nobody. One that the game named, or that
+    // no material shows, reads the file by itself.
+    for i in waits_for_model(a, at) { if !a.entries[i].named && a.entries[i].lies_in is .Some(m) && (m.1 >= lies_here.len() || !lies_here[m.1]) { drop_value(mut a, i) } }
+}
+
+/// The images inside a model that wait for it.
+priv fn waits_for_model(a: Assets, model: u64) -> Vec<u64> {
+    [i for i in 0..a.entries.len() if a.entries[i].wanted && a.entries[i].job.number == 0 && a.entries[i].lies_in is .Some(m) && m.0 == a.entries[model].path]
+}
+
+/// Starts loading an image from the bytes that came with a model. When there is no room for it now, it is read out of
+/// the model's file later, like an asset with a file of its own.
+priv fn hand_over(mut a: Assets, at: u64, bytes: Vec<u8>, model: u64) {
+    // It was read out of this very file already.
+    if has_value(a.entries[at]) && !a.entries[at].wanted && !a.entries[at].baked && a.entries[at].sources == a.entries[model].sources { return }
+    a.entries[at].need = 0
+    ask(mut a, at)
+    a.entries[at].source = a.entries[model].source
+    a.entries[at].sources = a.entries[model].sources.clone()
+    a.count += 1
+    a.entries[at].job = Job { number: a.count }
+    recount(mut a, at)
+    begin(mut a, at, bytes.clone(), false)
+}
+
+/// Checks every loaded sheet against its image, once both are there.
+priv fn fit_sheets(mut a: Assets) {
+    for h in a.holders.clone() {
+        let i = h.to_u64()
+        if a.entries[i].kind != .Sheet { continue }
+        let picture = a.entries[i].needs[0].to_u64()
+        let misfit: Option<str> = .None
+        if a.entries[i].sheet is .Some(s) && a.entries[picture].color is .Some(c) {
+            match try s.check(c.mips[0].w, c.mips[0].h) { .Ok(()) => {}, .Err(e) => { misfit = .Some(e.text()) } }
+        }
+        a.entries[i].misfit = move misfit
+    }
+}
+
+priv fn model_size(m: Model) -> u64 {
+    let total = m.nodes.len() * 200
+    for x in m.meshes { for s in x.surfaces { total += surface_size(s) } }
+    for c in m.clips { for t in c.tracks { total += (t.times.len() + t.values.len()) * 4 } }
+    total
+}
+
+priv fn surface_size(s: Surface) -> u64 {
+    let total = (s.positions.len() + s.normals.len()) * 12 + (s.tangents.len() + s.colors.len() + s.weights.len()) * 16
+    total += (s.uv0.len() + s.uv1.len() + s.joints.len()) * 8 + (s.indices.len() + count_of(s, .LevelIndices)) * 4
+    for o in s.morphs { total += (o.positions.len() + o.normals.len() + o.tangents.len()) * 12 }
+    total
+}
+
+/// About how much memory the entry's value takes.
+priv fn size_of(e: Entry) -> u64 {
+    let total: u64 = 0
+    if e.model is .Some(m) { total += model_size(m) }
+    if e.color is .Some(t) { for m in t.mips { total += m.rgba.len() } }
+    if e.data is .Some(t) { for m in t.mips { total += m.rgba.len() } }
+    if e.light is .Some(t) { for m in t.mips { total += m.rgba.len() } }
+    if e.sound is .Some(s) { total += s.samples.len() * 4 }
+    if e.sheet is .Some(s) { total += s.frames.len() * 64 }
+    if e.material is .Some(m) { total += m.text.len() + 512 }
+    if e.list is .Some(l) { total += l.text.len() * 2 }
+    if e.text is .Some(t) { total += t.text.len() }
+    if e.raw is .Some(r) { total += r.bytes.len() }
+    total
+}
+
+/// How `Assets.baked_files` bakes.
+@derive(Copy)
+pub struct BakeAll {
+    /// Packs every picture in blocks, each in the format that its use asks for: BC7 for colours, BC5 for what
+    /// materials read as normal maps, BC4 for what they read as occlusion alone.
+    pub blocks: bool = false
+    pub effort: bc.Effort = .Best
+}
+
+/// Every loaded asset as the file that a finished game reads. Models, pictures, sounds and sheets come in their
+/// baked form, by the path where the store looks for it. Lists, materials, text and bytes come as they are, by
+/// their own path. A tool loads what a game uses, writes these files, and the game needs no others.
+///
+/// It needs the pixels and vertices, so it does not go with `drop_uploaded`.
+pub fn Assets.baked_files(a: Assets, how: BakeAll = BakeAll {}) -> Vec<File> requires !a.drop_uploaded {
+    let uses = data_uses(a)
+    let out: Vec<File> = []
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        let path = shipped_path(e.path, e.kind)
+        let o = BakeOptions { files: e.sources.clone(), blocks: how.blocks, channels: uses[i], effort: how.effort }
+        if e.model is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.color is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.data is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.light is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.sound is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.sheet is .Some(x) { out.push(File { path, bytes: bake(x, e.source, o) }) }
+        else if e.material is .Some(x) { out.push(File { path, bytes: std.bytes.of_str(x.text) }) }
+        else if e.list is .Some(x) { out.push(File { path, bytes: std.bytes.of_str(x.text) }) }
+        else if e.text is .Some(x) { add_raw(mut out, path, file_of(x)) }
+        else if e.raw is .Some(x) { add_raw(mut out, path, x.bytes.clone()) }
+    }
+    out
+}
+
+/// A file may be there as text and as bytes, and is shipped once.
+priv fn add_raw(mut out: Vec<File>, path: str, move bytes: Vec<u8>) { if !out.any({ f => f.path == path }) { out.push(File { path: path.clone(), bytes }) } }
+
+/// Where a finished game has an asset: its baked file, or the file itself when it has no baked form.
+priv fn shipped_path(path: str, kind: Kind) -> str { if gains_by_baking(kind) { baked_path(path, kind) } else { path.clone() } }
+
+/// By entry: what all loaded materials together read of it.
+priv fn data_uses(a: Assets) -> Vec<Channels> {
+    // One bit for normal maps, one for occlusion, one for anything else.
+    let seen: Vec<u8> = Vec.filled(a.entries.len(), 0)
+    for e in a.entries {
+        let .Some(m) = e.model else { continue }
+        for x in m.materials {
+            for (slot, bit) in [(x.normal_map, 1u8), (x.occlusion_map, 2), (x.metallic_roughness_map, 4)] {
+                if slot is .Some(s) && s.image.to_u64() < e.as_data.len() && e.as_data[s.image.to_u64()] != NONE {
+                    let at = e.as_data[s.image.to_u64()].to_u64()
+                    seen[at] = seen[at] | bit
+                }
+            }
+        }
+    }
+    [if s == 1 { Channels.Normal } else if s == 2 { Channels.Red } else { Channels.All } for s in seen]
+}

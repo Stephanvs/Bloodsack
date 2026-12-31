@@ -1,0 +1,355 @@
+/// The way of one asset from a wish to a value: its files are asked for, compared, read and decoded.
+///
+/// All that is known of one try lies in its `Job`. When the try ends, for whatever reason, the job goes as a whole, and
+/// an answer or a piece of work that comes back later finds another number. An asset stays `wanted` until it is loaded or
+/// its file turns out to be bad. One that is wanted and has no job waits for room, see `room.blood`.
+namespace assets
+
+/// One try of loading an asset. The number is 0 when there is none.
+priv struct Job {
+    number: u64 = 0
+    /// The room under the limit that is set aside for all of it, and what it takes of that now. `sized` says that the
+    /// room was worked out from the file itself. Before that it is a guess.
+    room: u64 = 0
+    takes: u64 = 0
+    sized: bool = false
+    /// The requests that have no answer yet, by number.
+    open: Vec<u64> = []
+    /// Its file, once that is here. A host may have it in its hands, and then it is `out`.
+    loader: Option<Loader> = .None
+    out: bool = false
+    /// Files behind a baked file that still have to be compared with it.
+    unseen: Vec<SourceFile> = []
+    /// Why the baked file cannot be used, while the source is asked for in its place.
+    fallback: Option<str> = .None
+}
+
+/// Starts a job and asks for the first file: the baked form when there is one, else the file itself.
+priv fn start(mut a: Assets, at: u64, room: u64) {
+    a.count += 1
+    a.entries[at].job = Job { number: a.count, room }
+    a.entries[at].refused = 0
+    a.entries[at].stuck = false
+    recount(mut a, at)
+    let (path, kind) = (a.entries[at].path.clone(), a.entries[at].kind)
+    want(mut a, at, file_of_entry(a.entries[at]), if gains_by_baking(kind) { baked_path(path, kind) } else { "" })
+}
+
+/// Goes on with the source file, under a new number, because what was asked for before does not matter any more.
+priv fn start_over(mut a: Assets, at: u64, why: str) {
+    a.count += 1
+    let (path, kind) = (a.entries[at].path.clone(), a.entries[at].kind)
+    a.entries[at].job = Job { number: a.count, room: a.entries[at].job.room, fallback: .Some("`${baked_path(path, kind)}` $why") }
+    recount(mut a, at)
+}
+
+/// Ends a job, for whatever reason. When a host has its file in its hands, that takes room until it comes back.
+priv fn drop_job(mut a: Assets, at: u64) {
+    if a.entries[at].job.out { a.strays.push(Stray { job: a.entries[at].job.number, mark: a.entries[at].mark, room: share_of(a.entries[at]).room }) }
+    a.entries[at].job = Job {}
+    recount(mut a, at)
+}
+
+/// Gives up on the file. An older value stays. The images that waited for a model have failed with it.
+priv fn fail_load(mut a: Assets, at: u64, why: str) {
+    drop_job(mut a, at)
+    if a.entries[at].kind == .Model {
+        for i in waits_for_model(a, at) {
+            a.entries[i].wanted = false
+            a.entries[i].why = .Some("is in `${a.entries[at].path}`, which failed: $why")
+            // It is as far behind that file as the model, and not more.
+            a.entries[i].sources = a.entries[at].sources.clone()
+        }
+    }
+    a.entries[at].wanted = false
+    a.entries[at].why = .Some(why.clone())
+}
+
+/// Asks the host for one file.
+priv fn want(mut a: Assets, at: u64, path: str, baked: str) {
+    a.count += 1
+    a.entries[at].job.open.push(a.count)
+    a.wants.push(Want { path: path.clone(), baked: baked.clone(), entry: at.to_u32(), mark: a.entries[at].mark, job: a.entries[at].job.number, id: a.count })
+}
+
+/// Hands over the bytes of a file the store wanted. They may be the source file or its baked form. An
+/// answer that comes after a reload or an eviction is dropped, because a newer request took its place.
+///
+/// After a baked file the store asks for the files it was made from, to see whether it is still right.
+/// Refuse those when they are not there.
+pub fn Assets.supply(mut a: Assets, want: Want, move bytes: Vec<u8>) {
+    let at = want.entry.to_u64()
+    if !is_open(mut a, want) { return }
+    if !a.entries[at].job.unseen.is_empty() { return compare(mut a, at, want.path, .Some(move bytes)) }
+    let .Some(l) = std.mem.take(mut a.entries[at].job.loader) else {
+        return if is_baked(bytes) && !want.baked.is_empty() { start_baked(mut a, at, move bytes) } else { start_source(mut a, at, move bytes) }
+    }
+    // A buffer beside a glTF file.
+    a.entries[at].source = a.entries[at].source ^ file_hash(want.path, bytes)
+    a.entries[at].sources.push(SourceFile { path: want.path.clone(), hash: see(mut a, want.path, bytes) })
+    match try l.give(want.path, move bytes) {
+        .Ok(()) => keep(mut a, at, move l)
+        .Err(e) => fail_load(mut a, at, e.text())
+    }
+}
+
+/// Says that a wanted file cannot be read, and why.
+pub fn Assets.refuse(mut a: Assets, want: Want, why: str) {
+    let at = want.entry.to_u64()
+    if !is_open(mut a, want) { return }
+    // A source that is not there cannot be newer.
+    if !a.entries[at].job.unseen.is_empty() { return compare(mut a, at, want.path, .None) }
+    // Without its own file nothing else counts. When that is there again it is read, also when it is the same as before.
+    if a.entries[at].job.loader.is_none() {
+        a.entries[at].files = own_files(a.entries[at])
+        a.entries[at].sources = []
+    }
+    let first = if a.entries[at].job.fallback is .Some(old) { "$old, and " } else { "" }
+    fail_load(mut a, at, "$first`${want.path}` cannot be read: $why")
+}
+
+/// Whether the store still waits for this answer. It does not wait for it any more afterwards.
+priv fn is_open(mut a: Assets, w: Want) -> bool {
+    // From before a restore. Another asset may have its place in the list now.
+    if w.id <= a.before { return false }
+    let at = w.entry.to_u64()
+    if at >= a.entries.len() || a.entries[at].mark != w.mark {
+        a.note(w.path, "an answer was refused, because `${w.path}` was asked for by another store. Hand each file to the store whose `take_wants` asked for it")
+        return false
+    }
+    if a.entries[at].job.number != w.job { return false }
+    if !a.entries[at].job.open.contains(w.id) {
+        a.note(w.path, "an answer was refused, because `${w.path}` was answered twice. Hand each want back once, through `supply` or through `refuse`")
+        return false
+    }
+    a.entries[at].job.open.retain { id => id != w.id }
+    a.done += 1
+    true
+}
+
+/// Starts loading the source file from its bytes.
+priv fn start_source(mut a: Assets, at: u64, move bytes: Vec<u8>) {
+    let path = a.entries[at].path.clone()
+    if a.entries[at].job.fallback is .Some(why) { a.entries[at].instead = .Some("`$path` was loaded in place of its baked file, which $why") }
+    let file = file_of_entry(a.entries[at])
+    a.entries[at].sources = [SourceFile { path: file.clone(), hash: see(mut a, file, bytes) }]
+    a.entries[at].source = source_hash(bytes, [])
+    begin(mut a, at, move bytes, true)
+}
+
+/// The files that an asset is read from before it is known to need others.
+priv fn own_files(e: Entry) -> Vec<str> {
+    let out = [e.path.clone(), baked_path(e.path, e.kind)]
+    if e.lies_in is .Some(m) { out.push(m.0.clone()) }
+    out
+}
+
+/// Puts the bytes of a file in a loader. `whole` says that it is the file on the disk, and not an image out of a model
+/// that is loaded already.
+priv fn begin(mut a: Assets, at: u64, move bytes: Vec<u8>, whole: bool) {
+    let (path, kind) = (a.entries[at].path.clone(), a.entries[at].kind)
+    a.entries[at].files = own_files(a.entries[at])
+    a.entries[at].baked = is_baked(bytes)
+    match try Loader.new(kind, path, move bytes) {
+        .Ok(l) => {
+            l.blocks = a.blocks
+            if whole && !a.entries[at].baked && a.entries[at].lies_in is .Some(m) { l.image = .Some(m.1) }
+            keep(mut a, at, move l)
+        }
+        .Err(e) => fail_load(mut a, at, e.text())
+    }
+}
+
+/// Starts with a baked file. The files it was made from are asked for next, to compare.
+priv fn start_baked(mut a: Assets, at: u64, move bytes: Vec<u8>) {
+    let files = match try baked_sources(bytes) {
+        .Ok(files) => move files
+        .Err(e) => return fall_back(mut a, at, "cannot be used: ${e.text()}")
+    }
+    a.entries[at].source = if (try baked_info(bytes)) is .Ok(info) { info.source } else { 0 }
+    a.entries[at].sources = files.clone()
+    if !a.trust_baked { a.entries[at].job.unseen = files.clone() }
+    let job = a.entries[at].job.number
+    begin(mut a, at, move bytes, true)
+    if a.trust_baked || a.entries[at].job.number != job { return }
+    for f in files {
+        // One that differs from what is remembered may have been baked after that.
+        if a.seen.get_cloned(f.path) is .Some(s) && s.frame + SEEN_FOR > a.frame && s.hash == f.hash {
+            a.entries[at].job.unseen.retain { u => u.path != f.path }
+        } else { want(mut a, at, f.path, "") }
+    }
+    compared(mut a, at)
+}
+
+/// Goes on with a baked file once nothing is left to compare it with. Only now it needs more than its own bytes.
+priv fn compared(mut a: Assets, at: u64) { if a.entries[at].job.unseen.is_empty() && std.mem.take(mut a.entries[at].job.loader) is .Some(l) { keep(mut a, at, move l) } }
+
+/// Takes in one source of a baked file, or that there is none.
+priv fn compare(mut a: Assets, at: u64, path: str, move bytes: Option<Vec<u8>>) {
+    if move bytes is .Some(b) {
+        let hash = see(mut a, path, b)
+        if a.entries[at].job.unseen.any({ f => f.path == path && f.hash != hash }) { return outdated(mut a, at, path, move b) }
+    }
+    a.entries[at].job.unseen.retain { f => f.path != path }
+    compared(mut a, at)
+}
+
+/// Loads the source in place of a baked file that is older. `path` is the file that changed, and `bytes` is what it holds.
+priv fn outdated(mut a: Assets, at: u64, path: str, move bytes: Vec<u8>) {
+    let why = "is older than `$path`. Bake again with `sack bake`"
+    if path != file_of_entry(a.entries[at]) { return fall_back(mut a, at, why) }
+    start_over(mut a, at, why)
+    start_source(mut a, at, move bytes)
+}
+
+/// Asks for the source file in place of the baked one, whose fault is `why`.
+priv fn fall_back(mut a: Assets, at: u64, why: str) {
+    start_over(mut a, at, why)
+    want(mut a, at, file_of_entry(a.entries[at]), "")
+}
+
+/// Takes the hash of a file and remembers it for a while.
+priv fn see(mut a: Assets, path: str, bytes: [u8]) -> u64 {
+    let hash = std.hash.xxh64(bytes, 0)
+    a.seen.insert(path.clone(), Seen { hash, frame: a.frame })
+    hash
+}
+
+priv fn forget_hash(mut a: Assets, path: str) { let _ = a.seen.remove(path) }
+
+/// Gives a job its loader, new or back from some work. It may have turned out to need more room than was set aside. When
+/// there is none, the job is dropped, and the asset waits until there is.
+priv fn keep(mut a: Assets, at: u64, move l: Loader) {
+    let waits = !a.entries[at].job.unseen.is_empty()
+    if !set_aside(mut a, at, if waits { l.size_now() } else { peak_of(a, l) }, !waits && l.is_sized()) { return }
+    a.entries[at].job.takes = l.size_now()
+    a.entries[at].job.loader = .Some(move l)
+    a.entries[at].job.out = false
+    recount(mut a, at)
+    note_most(mut a)
+    line_up(mut a, at)
+}
+
+/// The most memory that loading a file takes, and then the asset, which is here and on the card for a while.
+priv fn peak_of(a: Assets, l: Loader) -> u64 { if a.track_uploads { std.num.max(l.peak(), result_of(l) * 2) } else { l.peak() } }
+
+/// Puts a job in the queue when there is nothing left to wait for.
+priv fn line_up(mut a: Assets, at: u64) {
+    if is_ready(a, at) { a.queue.push_back((at.to_u32(), a.entries[at].job.number)) }
+}
+
+/// Whether there is something to do that needs no other file.
+priv fn is_ready(a: Assets, at: u64) -> bool {
+    let j = a.entries[at].job
+    j.unseen.is_empty() && j.loader is .Some(l) && l.missing().is_empty()
+}
+
+/// One asset's work, taken out of the store. It is plain data, so a host can `run` it on another
+/// thread and hand it back with `give_back`.
+pub struct Work {
+    priv entry: u32
+    priv job: u64
+    priv mark: u32
+    priv loader: Loader
+    priv more: bool
+    priv why: Option<str>
+}
+
+/// Does everything that can be done without another file. Work on a model stops once when it is known how much memory the
+/// rest takes. Give it back, and the store hands it out again when there is room.
+pub fn Work.run(mut w: Work) {
+    let known = w.loader.is_sized()
+    while w.step() { if !known && w.loader.is_sized() { return } }
+}
+
+/// Does one step. Says whether another can follow.
+priv fn Work.step(mut w: Work) -> bool {
+    if !w.more || w.why.is_some() { return false }
+    match try w.loader.step() {
+        .Ok(more) => { w.more = more },
+        .Err(e) => { w.why = .Some(e.text()) },
+    }
+    w.more && w.why.is_none() && w.loader.missing().is_empty()
+}
+
+/// Takes the next asset that has work to do. Until it is given back the asset is waiting.
+pub fn Assets.take_work(mut a: Assets) -> Option<Work> {
+    while a.queue.pop_front() is .Some(next) {
+        let at = next.0.to_u64()
+        // A job that was dropped since then has another number, and one that has two places had its work done.
+        if a.entries[at].job.number != next.1 || !is_ready(a, at) { continue }
+        let .Some(l) = std.mem.take(mut a.entries[at].job.loader) else { continue }
+        a.entries[at].job.out = true
+        recount(mut a, at)
+        return .Some(Work { entry: next.0, job: next.1, mark: a.entries[at].mark, loader: move l, more: true, why: .None })
+    }
+    .None
+}
+
+/// Puts work back, done or not. Work on an asset that was asked for anew since is dropped, but give that back too: until then
+/// it counts as memory that is taken.
+pub fn Assets.give_back(mut a: Assets, move w: Work) {
+    let Work { entry, job, mark, loader, more, why } = move w
+    let at = entry.to_u64()
+    a.strays.retain { s => s.job != job || s.mark != mark }
+    if job <= a.before { return }
+    if at >= a.entries.len() || a.entries[at].mark != mark {
+        return a.note(loader.path, "`give_back` was refused, because the work on `${loader.path}` was taken from another store. Give it back to the store whose `take_work` gave it out")
+    }
+    if a.entries[at].job.number != job { return }
+    a.entries[at].job.out = false
+    a.done += 1
+    a.entries[at].job.takes = loader.size_now()
+    recount(mut a, at)
+    note_most(mut a)
+    if why is .Some(text) { return if a.entries[at].baked { fall_back(mut a, at, "cannot be used: $text") } else { fail_load(mut a, at, text) } }
+    if !more {
+        // A host may have done all of it before the store knew how large it is.
+        if set_aside(mut a, at, peak_of(a, loader), true) { finish(mut a, at, move loader) }
+        return
+    }
+    let missing = loader.missing()
+    keep(mut a, at, move loader)
+    if a.entries[at].job.number != job { return }
+    for path in move missing {
+        a.entries[at].files.push(path.clone())
+        want(mut a, at, path, "")
+    }
+}
+
+/// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame, or let
+/// `exchange` do it.
+///
+/// The nanoseconds are an estimate from the sizes of things, because the store has no clock. That
+/// way a run repeats exactly. At least one step is done, however small the budget. On the machine that
+/// `asset_check.steps.main` was measured on, no step took longer than 3 ms.
+pub fn Assets.work(mut a: Assets, budget: u64) -> u64 {
+    a.frame += 1
+    a.touched_now.clear()
+    advance_plan(mut a)
+    let spent: u64 = 0
+    while a.take_work() is .Some(w) {
+        let at = w.entry.to_u64()
+        let fits = true
+        let more = true
+        while more {
+            let cost = w.loader.next_cost()
+            if spent > 0 && spent + cost > budget {
+                fits = false
+                break
+            }
+            spent += cost
+            more = w.step()
+            a.entries[at].job.takes = w.loader.size_now()
+            // The first step of a model tells how large it is, and a step may make more than anybody could know. The
+            // store looks at that before it goes on.
+            if !a.entries[at].job.sized && w.loader.is_sized() || a.entries[at].job.takes > a.entries[at].job.room { break }
+        }
+        let next = w.job
+        a.give_back(move w)
+        // It goes on first in the next step, and at once when only its size had to be noted.
+        if a.entries[at].job.number == next && a.queue.pop_back() is .Some(last) { if last.1 == next { a.queue.push_front(last) } else { a.queue.push_back(last) } }
+        if !fits { break }
+    }
+    spent
+}

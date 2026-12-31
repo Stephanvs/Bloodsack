@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 68 types and 109
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 116
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -27,6 +27,10 @@ functions of the package, in the namespace `assets`.
 | `check` | What a model promises |
 | `error` | Errors |
 | `writer` | Writing small glTF files, for tests |
+| `link` | How assets hang together: what a loaded one needs, and what changes with it |
+| `load` | The way of one asset from a wish to a value: its files are asked for, compared, read and decoded |
+| `plan` | What a store plans for the graphics card, and what a renderer really takes from it |
+| `room` | The room under `Assets.limit`: who gets it, and who makes way |
 
 ## `store.blood`: The store: handles, loading, changes, memory
 
@@ -50,7 +54,8 @@ pub enum State {
     Waiting
     /// Loaded, with everything it needs.
     Ready
-    /// Its file cannot be used. `why` says what to fix, and `reload` tries again.
+    /// Its file cannot be used, or does not fit under `Assets.limit`. `why` says what to fix. `reload` tries again, and one
+    /// that did not fit comes by itself when the limit is raised.
     Failed { why: str }
     /// Dropped to save memory. `touch` or `load` brings it back.
     Evicted
@@ -87,15 +92,19 @@ pub struct Assets {
     pub trust_baked: bool = false
     /// Looks for files that changed while the game runs, and loads them again. For development. `exchange`
     /// reads the files of the loaded assets in turn, two in each step, and compares hashes. So a folder of
-    /// 100 files is looked through in a second, and a change shows up without any help from the system.
+    /// 100 files is looked through in a second, and a change shows up without any help from the system. It looks at the
+    /// sources, and not at baked files. After a bake call `reload` or start the game again.
     @sack.Saved(skip: "a setting of the store that runs")
     pub watch: bool = false
     /// The most memory the assets may take, in bytes, with the files that are being read. 0 is no limit.
     ///
-    /// To make room the store evicts what was not touched for longest. It never evicts what `touch` named in
-    /// the last `in_flight` frames, nor what such an asset needs, nor what is being loaded. When only those
-    /// are left, new assets wait, and `problems` says so. An asset that was never touched goes first. So with
-    /// a limit, touch in each frame what the frame shows, also while it is still on its way.
+    /// What `touch` named in the last `in_flight` frames is in use, and so is what that needs. It stays, and what is
+    /// in use and not here yet comes first. To make room for it the store drops anything else, what was not used for
+    /// longest first. What was only loaded ahead takes free room, and that of assets which were used before it was
+    /// asked for. So with a limit, touch in each step what the game shows, also while it is still on its way.
+    ///
+    /// One that does not fit never holds up one that does. An asset that takes more than the whole limit is `Failed`
+    /// for as long as that is so, and `problems` names it. It also names what is in use and finds no room.
     @sack.Saved(skip: "a setting of the store that runs")
     pub limit: u64 = 0
     /// How many frames the graphics card may be behind. What a frame used stays until it is done with it.
@@ -113,6 +122,16 @@ pub struct Assets {
     /// `Grid` says what a shader does with it.
     @sack.Saved(skip: "a setting of the store that runs")
     pub small_uploads: bool = false
+    /// Gives the pixels and vertices of each asset to the renderer alone, so that nothing is in memory twice. `get` then
+    /// finds everything else: the sizes of the mips, nodes, materials, bounds. The arrays themselves are empty.
+    /// Leave it off for shapes that the game looks into, such as the ground that things collide with. Set it before the
+    /// first `load`.
+    @sack.Saved(skip: "a setting of the store that runs")
+    pub drop_uploaded: bool = false
+    /// How many bytes each step copies to the graphics card, by the plan that a `limit` goes by. Let the renderer take at
+    /// least as much for each step. Then the real memory stays under the limit too.
+    @sack.Saved(skip: "a setting of the store that runs")
+    pub copy_step: u64 = 4_194_304
     // private state
 }
 
@@ -130,105 +149,20 @@ pub fn Assets.clear_problems(mut a: Assets)
 /// between folders. Any other path is refused, and `state` says why.
 pub fn Assets.load<T: Asset>(mut a: Assets, path: str) -> Handle<T>
 
-/// The files to read, each once. Hand every one back through `supply` or `refuse`, now or in a
-/// later frame, in any order.
-///
-/// With a `limit` it hands out only as many as there is room for, and the rest later. What `touch` named in
-/// the last frames comes first, and the store evicts for it. What was only asked for with `load` is read
-/// ahead when there is free room, and evicts nothing.
-pub fn Assets.take_wants(mut a: Assets) -> Vec<Want>
+/// Asks for a file by its name alone, for a tool that has a folder and no program, such as one that bakes. `kind_of`
+/// tells what it is. Text is taken as bytes, because nobody has said that the game reads it as text: a licence may
+/// be in any encoding. A baked file is passed over, because its source brings it.
+pub fn Assets.load_by_name(mut a: Assets, path: str)
 
-/// Where the memory of a store is, in bytes. It counts files, pictures, vertices and samples, and leaves out
-/// names and lists, which are small.
-@derive(Copy, Eq, Show)
-pub struct Memory {
-    /// Loaded assets.
-    pub loaded: u64
-    /// Files that were read, and what is made of them.
-    pub loading: u64
-    /// The most that both took together so far.
-    pub most: u64
-}
-
-/// What the assets take now, what loading takes now, and the most that both took together.
-pub fn Assets.memory(a: Assets) -> Memory
-
-/// Hands over the bytes of a file the store wanted. They may be the source file or its baked form. An
-/// answer that comes after a reload or an eviction is dropped, because a newer request took its place.
-///
-/// After a baked file the store asks for the files it was made from, to see whether it is still right.
-/// Refuse those when they are not there.
-pub fn Assets.supply(mut a: Assets, want: Want, move bytes: Vec<u8>)
-
-/// Says that a wanted file cannot be read, and why.
-pub fn Assets.refuse(mut a: Assets, want: Want, why: str)
-
-/// One asset's work, taken out of the store. It is plain data, so a host can `run` it on another
-/// thread and hand it back with `give_back`.
-pub struct Work {
-    // private state
-}
-
-/// Does everything that can be done without another file.
-pub fn Work.run(mut w: Work)
-
-/// Takes the next asset that has work to do. Until it is given back the asset is waiting.
-pub fn Assets.take_work(mut a: Assets) -> Option<Work>
-
-/// Puts work back, done or not. Work on an asset that was asked for anew since is dropped.
-pub fn Assets.give_back(mut a: Assets, move w: Work)
-
-/// How much one call of `exchange` does.
-@derive(Copy)
-pub struct Exchange {
-    /// Nanoseconds of loading, as `work` counts them. Two milliseconds of a frame's sixteen.
-    pub budget: u64 = 2_000_000
-}
-
-/// A game's whole part in loading. It sends what the store wants to the host, takes in the files that came,
-/// and does a slice of the work. Call it once a step, before the systems that use the assets:
-/// `w.assets.exchange(mut cx.files, mut cx.problems)`.
-///
-/// What `problems` of the store says goes to `cx.problems` too, so the terminal and a test show it. A test
-/// without files, such as `sack.try_game`, does not hear of the files that are missing.
-///
-/// The host reads the files on a thread of its own, so nothing here waits for a disk. Files arrive as part
-/// of a frame, so a run that is played back gets the same answers in the same steps.
-pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.Problems, how: Exchange = Exchange {})
-
-/// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame, or let
-/// `exchange` do it.
-///
-/// The nanoseconds are an estimate from the sizes of things, because the store has no clock. That
-/// way a run repeats exactly. At least one step is done, however small the budget. On the machine that
-/// `asset_check.steps.main` was measured on, no step took longer than 3 ms.
-pub fn Assets.work(mut a: Assets, budget: u64) -> u64
-
-/// How far a store is with everything it was asked for: `ready` of `all`.
-@derive(Copy, Eq, Show)
-pub struct Progress {
-    pub ready: u64
-    /// Files that could not be used. `Assets.problems` says why.
-    pub failed: u64
-    pub all: u64
-}
-
-/// How much is done, from 0 to 1, for a bar on a loading screen. Failed files count as done, so the bar gets
-/// to its end.
-pub fn Progress.part(p: Progress) -> f32
-
-/// Counts the assets by how far they are. A model names its pictures only once it is read, so `all` may still
-/// grow while something is on its way.
-pub fn Assets.progress(a: Assets) -> Progress
-
-/// The asset, once it and everything it needs are loaded.
+/// The asset, once it and everything it needs are loaded. Until then it finds nothing, also when the file of a
+/// model is there and one of its pictures is not.
 pub fn Assets.get<T: Asset>(a: Assets, h: Handle<T>) -> Option<view T> from
 
 /// How far the asset is.
 pub fn Assets.state<T: Asset>(a: Assets, h: Handle<T>) -> State
 
-/// Rises each time the asset is loaded. A renderer uploads again when it changes. 0 before the
-/// first load.
+/// Rises each time the asset is loaded. 0 before the first load. A restore takes it back to what it
+/// was then.
 pub fn Assets.version<T: Asset>(a: Assets, h: Handle<T>) -> u64
 
 /// Whether the value it has now came out of a baked file. It is false for one that was loaded from its
@@ -249,49 +183,82 @@ pub fn Assets.texture<T: Asset, O: Asset>(a: Assets, owner: Handle<O>, slot: Slo
 /// The image a sheet cuts up, once the sheet is loaded.
 pub fn Assets.sheet_texture(a: Assets, sheet: Handle<Sheet>) -> Option<Handle<ColorTexture>>
 
-/// How many assets are still on their way. A loading screen waits for 0. It leaves out those that a full
-/// `limit` keeps from being read ahead, because they come only when `touch` names them.
+/// How far a store is with everything it was asked for: `ready` of `all`.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub ready: u64
+    /// Files that could not be used. `Assets.problems` says why.
+    pub failed: u64
+    pub all: u64
+}
+
+/// How much is done, from 0 to 1, for a bar on a loading screen. Failed files count as done, so the bar gets
+/// to its end.
+pub fn Progress.part(p: Progress) -> f32
+
+/// Counts the assets by how far they are. A model names its pictures only once it is read, so `all` may still
+/// grow while something is on its way. It leaves out what `waiting` leaves out.
+pub fn Assets.progress(a: Assets) -> Progress
+
+/// How many assets are still on their way. A loading screen waits for 0, and gets there: it leaves out what cannot come
+/// as things are, because `limit` is full. That comes later, when there is room, or when `touch` names what was only
+/// loaded ahead.
 pub fn Assets.waiting(a: Assets) -> u64
 
-/// Everything that went wrong: each asset whose last load failed, and each call that was refused. After a
-/// failed reload the asset is still `Ready` with its old value, and this is where the reason is. A game
+/// Everything that is wrong: each asset whose file cannot be used or does not fit, and each call that was refused. After
+/// a failed reload the asset is still `Ready` with its old value, and this is where the reason is. A game
 /// without mistakes has none, so a test can say `assert store.problems() == []`.
 ///
 /// When nothing else is wrong, it tells that files were asked for and nobody has read one yet, which is how a
 /// game without a call of `exchange` looks. That goes away with the first `exchange` or `take_wants`.
 pub fn Assets.problems(a: Assets) -> Vec<Problem>
 
+/// What the game asked for or shows and what that needs, as far as it is not there, in the order in which it was asked for.
+/// `why` is empty for what is on its way, and else says why it cannot be used. A loading page lists these. When `waiting`
+/// is 0, each of them has failed.
+///
+/// It leaves out what is no fault and not on its way either: what waits for room under `limit`, as `waiting` does, and what
+/// was evicted. `problems` names what is in use and finds no room. And of a model that is not there it names the file, and
+/// not the pictures inside.
+pub fn Assets.missing(a: Assets) -> Vec<Problem>
+
+/// Rises with each file that arrives and with each piece of work, also in the middle of a large file. A loading page that
+/// sees it stand still for long while `waiting` is not 0 can say so. It counts work and not time, so it is the same each
+/// time that a recorded run is played back. Only that it rises means something.
+pub fn Assets.done(a: Assets) -> u64
+
 /// Says that the file at `path` changed. Every asset that was read from it is loaded again, and
-/// keeps its handle and its old value until the new one is there. Says whether there was one.
+/// keeps its handle and its old value until the new one is there. What was known of the old file is forgotten, also
+/// that it was damaged or too large. Says whether there was one.
 pub fn Assets.reload(mut a: Assets, path: str) -> bool
 
-/// Marks the asset and what it needs as used in this frame, so `trim` spares them. Asks again for
-/// what was evicted. Call it for everything on screen.
+/// Marks the asset and what it needs as used in this frame, so they stay. Asks again for
+/// what was evicted. Call it for everything on screen, in each `fixed_update` or in each `update`.
+///
+/// What a fixed step touched counts until the next one, because the screen shows it until then: for several frames where
+/// the screen is faster than the game, and for the whole time that the game is paused.
 pub fn Assets.touch<T: Asset>(mut a: Assets, h: Handle<T>)
 
 /// Drops the asset's value and stops loading it. Its handle stays right.
 pub fn Assets.evict<T: Asset>(mut a: Assets, h: Handle<T>)
 
-/// About how many bytes the loaded assets take.
-pub fn Assets.size(a: Assets) -> u64
-
-/// Evicts assets until the rest take at most `limit` bytes, those unused for longest first. It spares what
-/// was touched in the last `in_flight` frames, because the graphics card may still read it. Says how many
-/// bytes it freed. With `Assets.limit` set the store calls it by itself.
-pub fn Assets.trim(mut a: Assets, limit: u64) -> u64
-
-/// How `Assets.baked_files` bakes.
+/// How much one call of `exchange` does.
 @derive(Copy)
-pub struct BakeAll {
-    /// Packs every picture in blocks, each in the format that its use asks for: BC7 for colours, BC5 for what
-    /// materials read as normal maps, BC4 for what they read as occlusion alone.
-    pub blocks: bool = false
-    pub effort: bc.Effort = .Best
+pub struct Exchange {
+    /// Nanoseconds of loading, as `work` counts them. Two milliseconds of a frame's sixteen.
+    pub budget: u64 = 2_000_000
 }
 
-/// The baked form of every loaded asset, by the path where the store looks for it. A tool loads
-/// what a game uses, writes these files, and the game then loads them in place of the sources.
-pub fn Assets.baked_files(a: Assets, how: BakeAll = BakeAll {}) -> Vec<File>
+/// A game's whole part in loading. It sends what the store wants to the host, takes in the files that came,
+/// and does a slice of the work. Call it once a step, before the systems that use the assets:
+/// `w.assets.exchange(mut cx.files, mut cx.problems)`.
+///
+/// What `problems` of the store says goes to `cx.problems` too, so the terminal and a test show it. A test
+/// without files, such as `sack.try_game`, does not hear of the files that are missing.
+///
+/// The host reads the files on a thread of its own, so nothing here waits for a disk. Files arrive as part
+/// of a frame, so a run that is played back gets the same answers in the same steps.
+pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.Problems, how: Exchange = Exchange {})
 ```
 
 ## `asset.blood`: The kinds of asset
@@ -734,7 +701,10 @@ pub fn kind_of(path: str) -> Kind
 
 /// A text file: a dialogue, a table, a level as letters.
 @derive(Eq)
-pub struct Text { pub text: str }
+pub struct Text {
+    pub text: str
+    // private state
+}
 
 /// Reads UTF-8. A mark for the order of bytes in front of the text is dropped.
 pub fn read_text(bytes: [u8]) -> Text fails { Error }
@@ -813,8 +783,9 @@ pub fn add_tangents(mut s: Surface, uv_set: u32)
 pub struct Upload {
     pub path: str
     pub kind: Kind
-    /// `Assets.version` of the asset it belongs to.
-    pub version: u64
+    /// Which loaded version it is a piece of. Each has a number of its own, and a later one a higher number, also after
+    /// the game was taken back to a snapshot.
+    pub number: u64
     /// Which array: `Pixels` of a picture, or one array of a surface.
     pub role: Role
     /// The mip level, or the number of the surface, counted through the meshes in order.
@@ -839,23 +810,42 @@ pub struct Upload {
     pub grid: Grid
     /// Whether the asset is complete with it.
     pub last: bool
-    // private state
+}
+
+/// Something that the renderer has on the graphics card and that the store no longer has.
+@derive(Eq, Show)
+pub struct Freed {
+    pub path: str
+    /// One picture can be there twice, as colours and as numbers.
+    pub kind: Kind
+    /// The highest `Upload.number` that the renderer was given of it.
+    pub number: u64
 }
 
 /// The next pieces to copy, at most `budget` bytes of them in all, and at most `pieces` of them. A piece that is
 /// larger than what is left of the budget is cut at a whole row or element. Only a single row that is longer than
 /// the budget goes over it, and then it comes alone.
+///
+/// `upload_bytes` and `upload_mip` have the bytes of these pieces until the next call of `take_uploads`, whatever
+/// happens in the game until then: more steps, an eviction or a new version.
 pub fn Assets.take_uploads(mut a: Assets, budget: u64, pieces: u64 = 1_000_000) -> Vec<Upload>
+
+/// What the renderer must give back, because the store has evicted it. Ask once in each frame, before `take_uploads`,
+/// and release everything that you have by that path and kind. An asset is in here `in_flight` calls after the last frame
+/// that may have read it or copied to it, so the card is done with it.
+///
+/// A new version of something that is shown is not in here. Release the old one when the piece with `last` comes.
+pub fn Assets.take_freed(mut a: Assets) -> Vec<Freed>
 
 /// How many bytes wait to be copied.
 pub fn Assets.uploads_waiting(a: Assets) -> u64
 
 /// The whole mip that a piece of a picture is from, without a copy: for a card that takes a mip at a time, once
-/// its last piece is here, which is the one with `from + len == total`. `.None` for a shape, and when the asset
-/// is gone or was loaded again.
+/// its last piece is here, which is the one with `from + len == total`. `.None` for a shape, and when the pieces of
+/// another call are here.
 pub fn Assets.upload_mip(a: Assets, u: Upload) -> Option<view Mip> from
 
-/// The bytes of a piece, as the graphics card takes them. Empty when the asset is gone or was loaded again.
+/// The bytes of a piece, as the graphics card takes them. Empty when the pieces of another call are here.
 pub fn Assets.upload_bytes(a: Assets, u: Upload) -> Vec<u8>
 ```
 
@@ -973,14 +963,14 @@ pub fn needs_baking(baked: [u8], files: Vec<SourceFile>, how: BakeOptions = Bake
 /// One file of a released folder.
 @derive(Eq, std.Json)
 pub struct Shipped {
-    /// The baked file, from the asset folder.
+    /// The file, from the asset folder: a baked one, or one that has no baked form.
     pub path: str
     /// The asset it holds, as the game asks for it.
     pub asset: str
     pub bytes: u64
     /// The `xxh64` of its bytes as 16 hex digits.
     pub hash: str
-    /// The baked files that it needs.
+    /// The files that it needs.
     pub needs: Vec<str>
 }
 
@@ -994,6 +984,13 @@ pub struct Manifest {
 /// The manifest of `files`, which `baked_files` of this store made. Sorted by path, so the same folder gives
 /// the same text.
 pub fn Assets.manifest(a: Assets, files: Vec<File>) -> Manifest
+
+/// Adds a file that no store made, such as a sound that a tool leaves as it is, or a baked file whose source is gone.
+pub fn Manifest.add(mut m: Manifest, f: File)
+
+/// Asks a store for everything the manifest names, each as what it was baked as. A test of a finished game
+/// loads all of it, and `Assets.problems` then says what is wrong.
+pub fn Manifest.load_all(m: Manifest, mut a: Assets)
 
 /// The manifest as JSON, which `parse` reads.
 pub fn Manifest.text(m: Manifest) -> str
@@ -1194,7 +1191,7 @@ pub fn Loader.give(mut l: Loader, path: str, move bytes: Vec<u8>) fails { Error 
 /// About how many nanoseconds the next step takes on the machine this was measured on.
 pub fn Loader.next_cost(l: Loader) -> u64
 
-/// The most memory it takes until it is done, with the asset it makes. It knows more after the first step.
+/// The most memory it takes until it is done, with the asset it makes. Before `is_sized` it is less than that.
 pub fn Loader.peak(l: Loader) -> u64
 
 /// The memory it takes now.
@@ -1287,4 +1284,106 @@ pub fn GltfWriter.glb(w: GltfWriter) -> Vec<u8>
 /// Generated geometry for benchmarks and demos: a wavy sheet of `across` by `down` squares as a GLB file, with two triangles per square.
 /// `tangents` stores them in the file. Without them the reader has to work them out.
 pub fn wavy_glb(across: u64, down: u64, tangents: bool) -> Vec<u8>
+```
+
+## `link.blood`: How assets hang together: what a loaded one needs, and what changes with it
+
+```blood
+/// How `Assets.baked_files` bakes.
+@derive(Copy)
+pub struct BakeAll {
+    /// Packs every picture in blocks, each in the format that its use asks for: BC7 for colours, BC5 for what
+    /// materials read as normal maps, BC4 for what they read as occlusion alone.
+    pub blocks: bool = false
+    pub effort: bc.Effort = .Best
+}
+
+/// Every loaded asset as the file that a finished game reads. Models, pictures, sounds and sheets come in their
+/// baked form, by the path where the store looks for it. Lists, materials, text and bytes come as they are, by
+/// their own path. A tool loads what a game uses, writes these files, and the game needs no others.
+///
+/// It needs the pixels and vertices, so it does not go with `drop_uploaded`.
+pub fn Assets.baked_files(a: Assets, how: BakeAll = BakeAll {}) -> Vec<File> requires !a.drop_uploaded
+```
+
+## `load.blood`: The way of one asset from a wish to a value: its files are asked for, compared, read and decoded
+
+```blood
+/// Hands over the bytes of a file the store wanted. They may be the source file or its baked form. An
+/// answer that comes after a reload or an eviction is dropped, because a newer request took its place.
+///
+/// After a baked file the store asks for the files it was made from, to see whether it is still right.
+/// Refuse those when they are not there.
+pub fn Assets.supply(mut a: Assets, want: Want, move bytes: Vec<u8>)
+
+/// Says that a wanted file cannot be read, and why.
+pub fn Assets.refuse(mut a: Assets, want: Want, why: str)
+
+/// One asset's work, taken out of the store. It is plain data, so a host can `run` it on another
+/// thread and hand it back with `give_back`.
+pub struct Work {
+    // private state
+}
+
+/// Does everything that can be done without another file. Work on a model stops once when it is known how much memory the
+/// rest takes. Give it back, and the store hands it out again when there is room.
+pub fn Work.run(mut w: Work)
+
+/// Takes the next asset that has work to do. Until it is given back the asset is waiting.
+pub fn Assets.take_work(mut a: Assets) -> Option<Work>
+
+/// Puts work back, done or not. Work on an asset that was asked for anew since is dropped, but give that back too: until then
+/// it counts as memory that is taken.
+pub fn Assets.give_back(mut a: Assets, move w: Work)
+
+/// Does up to `budget` nanoseconds of loading and says how much it did. Call it once a frame, or let
+/// `exchange` do it.
+///
+/// The nanoseconds are an estimate from the sizes of things, because the store has no clock. That
+/// way a run repeats exactly. At least one step is done, however small the budget. On the machine that
+/// `asset_check.steps.main` was measured on, no step took longer than 3 ms.
+pub fn Assets.work(mut a: Assets, budget: u64) -> u64
+```
+
+## `plan.blood`: What a store plans for the graphics card, and what a renderer really takes from it
+
+```blood
+/// What the store really holds now, in bytes: loaded assets, files on their way, and the pixels and vertices that the
+/// renderer has not taken yet. It depends on how fast the renderer is, so a game must not decide anything by it.
+/// `Assets.memory` is what the store goes by.
+pub fn Assets.held(a: Assets) -> u64
+```
+
+## `room.blood`: The room under `Assets.limit`: who gets it, and who makes way
+
+```blood
+/// The files to read, each once. Hand every one back through `supply` or `refuse`, now or in a
+/// later frame. Under a `limit` it holds back what there is no room for.
+pub fn Assets.take_wants(mut a: Assets) -> Vec<Want>
+
+/// Where the memory of a store is, in bytes. It counts files, pictures, vertices and samples, and leaves out
+/// names and lists, which are small.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    /// Loaded assets.
+    pub loaded: u64
+    /// Files that were read, and what is made of them.
+    pub loading: u64
+    /// What the graphics card has of the assets, by the plan that `Assets.copy_step` describes. Room for an asset counts
+    /// from the moment it is loaded, and until no frame that is on its way can read it any more.
+    pub on_card: u64
+    /// The most that all three took together so far. This is what stays under `limit`.
+    pub most: u64
+}
+
+/// What the assets take now, and the most they took.
+pub fn Assets.memory(a: Assets) -> Memory
+
+/// About how many bytes the loaded assets take here, by the plan.
+pub fn Assets.size(a: Assets) -> u64
+
+/// Evicts assets until the rest take at most `limit` bytes, here and on the graphics card, those unused for
+/// longest first. It spares what is in use, because the graphics card may still read it. Says how many
+/// bytes it freed. With `Assets.limit` set the store calls it by itself.
+pub fn Assets.trim(mut a: Assets, limit: u64) -> u64
 ```

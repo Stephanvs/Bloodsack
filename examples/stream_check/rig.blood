@@ -1,0 +1,328 @@
+/// Shows assets on the graphics card, offscreen, with everything taken from a store through its uploads. The
+/// programs that need a real device share it.
+namespace stream_check.rig
+
+/// The most bytes one frame copies to the card.
+pub const BUDGET: u64 = 4_194_304
+priv const SIDE: u32 = 256
+
+/// A picture on the card, and the one that is replacing it.
+priv struct Shown {
+    path: str
+    /// One picture can be there twice, as colours and as numbers.
+    kind: assets.Kind
+    number: u64
+    texture: gpu.Texture
+    /// The mips of a newer version as they arrive.
+    coming: Option<gpu.Texture>
+    coming_number: u64
+}
+
+/// The first surface of a model on the card.
+priv struct Shape { path: str, number: u64, parts: [gpu.Buffer; 4], count: u32, coming: Option<[gpu.Buffer; 4]>, coming_number: u64, coming_count: u32 }
+
+/// The textures and buffers of a small renderer that takes its data from a store.
+pub struct Rig {
+    pub picture: gpu.Texture
+    priv depth: gpu.Texture
+    priv solid: gpu.Pipeline
+    priv sampler: gpu.Sampler
+    priv staging: gpu.Staging
+    priv shown: Vec<Shown>
+    priv shapes: Vec<Shape>
+    /// Stands in the place of an array that has not come yet.
+    priv nothing: gpu.Buffer
+    /// Textures and buffers of evicted assets that wait for the next one of the same size. Making one takes a driver
+    /// longer than filling it.
+    priv spare_textures: Vec<gpu.Texture> = []
+    priv spare_buffers: Vec<gpu.Buffer> = []
+    /// Textures and buffers that were given back to the card, and those that were used again.
+    pub released: u64
+    pub reused: u64 = 0
+    /// The most memory that the spare ones may take.
+    priv keeps: u64 = 0
+    /// Nanoseconds so far for making textures and buffers, and for writing into staging memory.
+    pub making: u64 = 0
+    pub writing: u64 = 0
+}
+
+/// One thing to draw: a shape with a picture, its colour, and where it is on the screen from -1 to 1.
+pub struct Item { pub shape: str, pub picture: str, pub color: [f32; 3] = [1.0, 1.0, 1.0], pub at: math.Vec2 = math.Vec2.ZERO, pub size: f32 = 1.0 }
+
+/// The shaders come from the caller: they read a position, a normal and a texture coordinate, a matrix for each of
+/// place and view, and a light. `room` is the staging memory of one frame: its budget and one large mip.
+/// `spare` is how many bytes of evicted textures and buffers it may keep, to use them again.
+pub fn Rig.open(mut g: gpu.Gpu, vertex: gpu.Shader, fragment: gpu.Shader, room: u64 = 8_388_608, spare: u64 = 0) -> Rig needs { gpu.Driver } fails { gpu.Error } {
+    let format = gpu.Format.Rgba8Srgb
+    Rig {
+        picture: g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, format, uses: gpu.TextureUse { sampled: true, target: true } })?
+        depth: g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, format: .Depth32, uses: gpu.TextureUse { target: true } })?
+        solid: g.pipeline(gpu.GraphicsSpec {
+            vertex: vertex.clone(), fragment: fragment.clone()
+            slots: [gpu.VertexSlot { attributes: [.F32x3] }, gpu.VertexSlot { attributes: [.F32x3] }, gpu.VertexSlot { attributes: [.F32x2] }]
+            outputs: [gpu.Output { format }], depth: .Some(gpu.DepthTest {})
+        })?
+        sampler: g.sampler()?
+        staging: g.staging(room.to_u32())?
+        shown: [], shapes: [], nothing: g.buffer(16, vertex: true)?, released: 0, keeps: spare
+    }
+}
+
+/// Gives everything back to the card.
+pub fn Rig.close(move r: Rig, g: gpu.Gpu) needs { gpu.Driver } {
+    let Rig { staging, .. } = move r
+    g.release_staging(move staging)
+}
+
+priv fn format_of(u: assets.Upload) -> gpu.Format {
+    match u.format {
+        .Rgba8 => if u.kind == .Color { .Rgba8Srgb } else { .Rgba8 }
+        .Bc7 => if u.kind == .Color { .Bc7Srgb } else { .Bc7 }
+        .Bc5 => .Bc5
+        .Bc4 => .Bc4
+        .Bc6hFloat => .Bc6hFloat
+        .Rgba16Float => .Rgba16Float
+    }
+}
+
+/// Puts what the store has ready in memory that the card reads, within the budget of one frame. What it
+/// replaces stays in use until the new version is complete. `now` is the clock that `making` and `writing` are measured
+/// with, in nanoseconds: this package has none of its own.
+pub fn Rig.take(mut r: Rig, mut g: gpu.Gpu, mut store: assets.Assets, now: () -> u64, budget: u64 = BUDGET) needs { gpu.Driver } fails { gpu.Error } {
+    let left = budget
+    while left > 0 {
+        // One piece at a time, because the first of a picture or shape costs more than its bytes.
+        let piece = store.take_uploads(left, 1)
+        if piece.is_empty() { return }
+        let u = piece[0]
+        let made: u64 = 0
+        let cost = u.len
+        if u.role == .Pixels {
+            made = r.take_pixels(mut g, u, store, now)?
+        } else {
+            let from = now()
+            let bytes = store.upload_bytes(u)
+            r.writing += now() - from
+            made = r.take_shape(mut g, u, bytes, now)?
+            // The store has vertices as numbers and writes them out one by one. A picture is copied as it is.
+            cost = u.len * 4
+        }
+        left -= std.num.min(left, cost + made * MAKING)
+    }
+}
+
+/// Making a texture or a buffer takes the driver as long as copying this many bytes, or longer. So a frame makes one.
+priv const MAKING: u64 = 4_194_304
+
+priv fn Rig.spare(r: Rig) -> u64 {
+    let n: u64 = 0
+    for t in r.spare_textures { n += texture_size(t) }
+    for b in r.spare_buffers { n += b.bytes.to_u64() }
+    n
+}
+
+priv fn texture_size(t: gpu.Texture) -> u64 {
+    let n: u64 = 0
+    for m in 0..t.mips { n += gpu.mip_bytes(t, m) }
+    n
+}
+
+/// A texture for a picture: a spare one of the same shape, or a new one. Says how many it made.
+priv fn Rig.texture_for(mut r: Rig, mut g: gpu.Gpu, u: assets.Upload) -> (gpu.Texture, u64) needs { gpu.Driver } fails { gpu.Error } {
+    let format = format_of(u)
+    if r.spare_textures.find_index({ t => t.width == u.full_w && t.height == u.full_h && t.format == format && t.mips == u.owner + 1 }) is .Some(i) {
+        let t = r.spare_textures[i]
+        let _ = try r.spare_textures.swap_remove(i)
+        r.reused += 1
+        return (t, 0)
+    }
+    (g.texture(gpu.TextureSpec { width: u.full_w, height: u.full_h, format, uses: gpu.TextureUse { sampled: true }, mips: u.owner + 1 })?, 1)
+}
+
+/// A buffer of this size and use, in the same way.
+priv fn Rig.buffer_for(mut r: Rig, mut g: gpu.Gpu, bytes: u32) -> (gpu.Buffer, u64) needs { gpu.Driver } fails { gpu.Error } {
+    // Every spare buffer can hold vertices and indices alike.
+    if r.spare_buffers.find_index({ b => b.bytes == bytes }) is .Some(i) {
+        let b = r.spare_buffers[i]
+        let _ = try r.spare_buffers.swap_remove(i)
+        r.reused += 1
+        return (b, 0)
+    }
+    (g.buffer(bytes, vertex: true, index: true)?, 1)
+}
+
+/// Records the copies of what `take` put there. Call it before `draw`.
+pub fn Rig.send(mut r: Rig, g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } { r.staging.flush(g, mut c) }
+
+/// Says how many textures it made.
+priv fn Rig.take_pixels(mut r: Rig, mut g: gpu.Gpu, u: assets.Upload, store: assets.Assets, now: () -> u64) -> u64 needs { gpu.Driver } fails { gpu.Error } {
+    let at = r.shown.len()
+    for i in 0..r.shown.len() { if r.shown[i].path == u.path && r.shown[i].kind == u.kind { at = i } }
+    let made: u64 = 0
+    let begun = at < r.shown.len() && r.shown[at].coming.is_some() && r.shown[at].coming_number == u.number
+    if !begun {
+        // The first piece is the smallest mip, so its level tells how many there are and how large the first is.
+        let from = now()
+        let (texture, new) = r.texture_for(mut g, u)?
+        made = new
+        r.making += now() - from
+        if at == r.shown.len() { r.shown.push(Shown { path: u.path.clone(), kind: u.kind, number: 0, texture, coming: .None, coming_number: 0 }) }
+        if r.shown[at].coming is .Some(old) { r.give_back(mut g, old) }
+        r.shown[at].coming = .Some(texture)
+        r.shown[at].coming_number = u.number
+    }
+    let .Some(texture) = r.shown[at].coming else { return made }
+    let from = now()
+    if u.from + u.len == u.total && store.upload_mip(u) is .Some(m) { r.staging.image(g, texture, m.rgba, mip: u.owner) }
+    r.writing += now() - from
+    if !u.last { return made }
+    if r.shown[at].number > 0 {
+        let old = r.shown[at].texture
+        r.give_back(mut g, old)
+    }
+    r.shown[at].texture = texture
+    r.shown[at].number = u.number
+    r.shown[at].coming = .None
+    made
+}
+
+/// The card frees a texture once no frame that was sent to it reads it any more.
+priv fn Rig.give_back(mut r: Rig, mut g: gpu.Gpu, t: gpu.Texture) needs { gpu.Driver } {
+    g.release_texture(t)
+    r.released += 1
+}
+
+/// Says how many buffers it made.
+priv fn Rig.take_shape(mut r: Rig, mut g: gpu.Gpu, u: assets.Upload, bytes: Vec<u8>, now: () -> u64) -> u64 needs { gpu.Driver } fails { gpu.Error } {
+    let slot: u64 = match u.role { .Positions => 0, .Normals => 1, .Uv0 => 2, .Indices => 3, _ => 4 }
+    let at = r.shapes.len()
+    for i in 0..r.shapes.len() { if r.shapes[i].path == u.path { at = i } }
+    if u.role == .Positions && u.from == 0 && u.owner == 0 {
+        // All four arrays get their size when their first piece comes. The positions come first.
+        let made: [gpu.Buffer; 4] = [r.nothing; 4]
+        if at == r.shapes.len() { r.shapes.push(Shape { path: u.path.clone(), number: 0, parts: made, count: 0, coming: .None, coming_number: 0, coming_count: 0 }) }
+        if r.shapes[at].coming is .Some(old) { r.give_back_parts(mut g, old) }
+        r.shapes[at].coming = .Some(made)
+        r.shapes[at].coming_number = u.number
+    }
+    let count: u64 = 0
+    if at == r.shapes.len() || r.shapes[at].coming_number != u.number { return 0 }
+    let .Some(made) = r.shapes[at].coming else { return 0 }
+    if slot < 4 && u.owner == 0 {
+        let from = now()
+        if u.from == 0 {
+            let (b, new) = r.buffer_for(mut g, u.total.to_u32())?
+            made[slot] = b
+            count = new
+        }
+        let then = now()
+        r.staging.bytes(g, made[slot], u.from.to_u32(), bytes)
+        r.making += then - from
+        r.writing += now() - then
+        if slot == 3 { r.shapes[at].coming_count = (u.total / 4).to_u32() }
+        r.shapes[at].coming = .Some(made)
+    }
+    if !u.last { return count }
+    if r.shapes[at].number > 0 {
+        let old = r.shapes[at].parts
+        r.give_back_parts(mut g, old)
+    }
+    r.shapes[at].parts = made
+    r.shapes[at].count = r.shapes[at].coming_count
+    r.shapes[at].number = u.number
+    r.shapes[at].coming = .None
+    count
+}
+
+/// Gives back to the card what the store has evicted. Call it in each frame, before `take`.
+pub fn Rig.free(mut r: Rig, mut g: gpu.Gpu, mut store: assets.Assets) needs { gpu.Driver } { for f in store.take_freed() { r.forget(mut g, f.path, f.kind) } }
+
+/// Gives back what the card has of one asset.
+pub fn Rig.forget(mut r: Rig, mut g: gpu.Gpu, path: str, kind: assets.Kind) needs { gpu.Driver } {
+    if r.shown.find_index({ s => s.path == path && s.kind == kind }) is .Some(i) {
+        let (texture, coming, number) = (r.shown[i].texture, r.shown[i].coming, r.shown[i].number)
+        if number > 0 { r.keep_texture(mut g, texture) }
+        if coming is .Some(t) { r.give_back(mut g, t) }
+        let _ = try r.shown.swap_remove(i)
+    }
+    if kind == .Model && r.shapes.find_index({ s => s.path == path }) is .Some(i) {
+        let (parts, coming, number) = (r.shapes[i].parts, r.shapes[i].coming, r.shapes[i].number)
+        if number > 0 { for b in parts { r.keep_buffer(mut g, b) } }
+        if coming is .Some(b) { r.give_back_parts(mut g, b) }
+        let _ = try r.shapes.swap_remove(i)
+    }
+}
+
+/// Keeps a texture for the next picture of its shape while there is room, or gives it back.
+priv fn Rig.keep_texture(mut r: Rig, mut g: gpu.Gpu, t: gpu.Texture) needs { gpu.Driver } {
+    if r.spare() + texture_size(t) <= r.keeps { r.spare_textures.push(t) } else { r.give_back(mut g, t) }
+}
+
+priv fn Rig.keep_buffer(mut r: Rig, mut g: gpu.Gpu, b: gpu.Buffer) needs { gpu.Driver } {
+    if b.id() == r.nothing.id() { return }
+    if r.spare() + b.bytes.to_u64() <= r.keeps { r.spare_buffers.push(b) } else {
+        g.release_buffer(b)
+        r.released += 1
+    }
+}
+
+priv fn Rig.give_back_parts(mut r: Rig, mut g: gpu.Gpu, parts: [gpu.Buffer; 4]) needs { gpu.Driver } {
+    for b in parts {
+        // An array that never came has the stand-in in its place.
+        if b.id() == r.nothing.id() { continue }
+        g.release_buffer(b)
+        r.released += 1
+    }
+}
+
+/// The texture that the next frame shows for a picture.
+pub fn Rig.texture(r: Rig, path: str) -> Option<gpu.Texture> {
+    for s in r.shown { if s.path == path && s.number > 0 { return .Some(s.texture) } }
+    .None
+}
+
+/// The positions, normals, texture coordinates and indices that the next frame shows for a shape.
+pub fn Rig.parts(r: Rig, path: str) -> Option<[gpu.Buffer; 4]> {
+    for s in r.shapes { if s.path == path && s.number > 0 { return .Some(s.parts) } }
+    .None
+}
+
+/// Whether the picture is on the card in some version.
+pub fn Rig.has(r: Rig, path: str) -> bool {
+    for s in r.shown { if s.path == path && s.number > 0 { return true } }
+    for s in r.shapes { if s.path == path && s.number > 0 { return true } }
+    false
+}
+
+/// Draws the items over a dark ground, seen straight on.
+pub fn Rig.draw(mut r: Rig, mut c: gpu.Commands, items: Vec<Item>) needs { gpu.Driver } {
+    let pass = c.render([gpu.ColorTarget { texture: r.picture, clear: .Some([0.01, 0.01, 0.01, 1.0]), fresh: true }], .Some(gpu.DepthTarget { texture: r.depth, fresh: true }))
+    pass.bind(r.solid)
+    for x in items {
+        for s in r.shapes {
+            if s.path != x.shape || s.number == 0 { continue }
+            for p in r.shown {
+                if p.path != x.picture || p.number == 0 { continue }
+                let place = math.Mat4.from_scale_rotation_translation(math.Vec3.new(x.size, x.size, 0.1), math.Quat.IDENTITY, math.Vec3.new(x.at.x, x.at.y, 0.5))
+                let numbers: Vec<f32> = []
+                for v in gpu.matrix(place) { numbers.push(v) }
+                for v in gpu.matrix(math.Mat4.IDENTITY) { numbers.push(v) }
+                c.vertex_uniform(0, numbers)
+                // The light comes from the front, and its colour is the colour of the material.
+                c.fragment_uniform(0, [0.0, 0.0, -1.0, 0.0, x.color[0], x.color[1], x.color[2], 0.0, 0.0, 0.0, 0.0, 0.0])
+                pass.vertices([s.parts[0], s.parts[1], s.parts[2]])
+                pass.indices(s.parts[3], true)
+                pass.textures([gpu.Sampled { texture: p.texture, sampler: r.sampler }])
+                pass.draw_indexed(s.count)
+            }
+        }
+    }
+    pass.end()
+}
+
+/// The mean colour of a square of the last picture, in pixels.
+pub fn mean(pixels: [u8], x: u64, y: u64, size: u64) -> [u64; 3] {
+    let sum: [u64; 3] = [0; 3]
+    for j in y..(y + size) { for i in x..(x + size) { for c in 0..3 { sum[c] += pixels[(j * SIDE.to_u64() + i) * 4 + c].to_u64() } } }
+    [sum[0] / (size * size), sum[1] / (size * size), sum[2] / (size * size)]
+}

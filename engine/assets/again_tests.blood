@@ -1,0 +1,525 @@
+/// Files that change, come back or are read once more: each is read as often as it has to be, and when all is well there
+/// is nothing to say. And what the store says that a file needs is what loading it takes.
+namespace assets
+
+/// A model that shows `count` pictures of 16 by 16 pixels, all of them inside its file.
+priv fn album(count: u64) -> Vec<u8> {
+    let w = GltfWriter.new()
+    let (images, textures, materials): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for k in 0..count {
+        images.push("{\"bufferView\":${w.view(picture_png(16))},\"mimeType\":\"image/png\"}")
+        textures.push("{\"source\":$k}")
+        materials.push("{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":$k}}}")
+    }
+    w.add("\"images\":[${std.text.join(images, ",")}],\"textures\":[${std.text.join(textures, ",")}],\"materials\":[${std.text.join(materials, ",")}]")
+    w.glb()
+}
+
+@tag("queue")
+test "a model with 20 pictures inside is read once, also after a change and for a saved game" {
+    for limit in [0u64, 10_000_000] {
+        let d = Disk { files: [] }
+        d.put("m.glb", album(20))
+        let then = Room {}
+        then.assets.limit = limit
+        let m = then.assets.load<Model>("m.glb")
+        assert d.answer(mut then.assets) == ["m.glb"]
+        let _ = d.settle(mut then.assets, PLENTY)
+        assert then.assets.state(m) == .Ready && then.assets.progress().ready == 21
+        assert then.assets.reload("m.glb") && d.answer(mut then.assets) == ["m.glb"]
+        for _ in 0..5 {
+            let _ = then.assets.work(PLENTY)
+            assert d.answer(mut then.assets).is_empty()
+        }
+        assert then.assets.version(m) == 2 && then.assets.progress().ready == 21 && then.assets.problems() == []
+
+        let cx = sack.Ctx {}
+        let saved = sack.snapshot(then, cx)?
+        let now = Room {}
+        now.assets.limit = limit
+        sack.restore(mut now, mut cx, saved)?
+        assert d.answer(mut now.assets) == ["m.glb"]
+        for _ in 0..5 {
+            let _ = now.assets.work(PLENTY)
+            assert d.answer(mut now.assets).is_empty()
+        }
+        assert now.assets.progress().ready == 21 && now.assets.problems() == [] && now.assets.waiting() == 0
+    }
+}
+
+@tag("queue")
+test "a picture that is taken out of a model is forgotten, and one that comes back is there" {
+    let d = Disk { files: [] }
+    let a = Assets.new()
+    let m = a.load<Model>("m.glb")
+    for count in [2u64, 1, 0, 2, 1] {
+        d.put("m.glb", album(count))
+        let _ = a.reload("m.glb")
+        let _ = d.settle(mut a, PLENTY)
+        assert a.state(m) == .Ready && a.problems() == [] && a.waiting() == 0
+        assert a.get(m) is .Some(x) && x.materials.len() == count
+    }
+    // The game asked for this one by name, so it hears of it.
+    let named = a.load<ColorTexture>("m.glb.image1")
+    let _ = d.settle(mut a, PLENTY)
+    assert a.state(named) is .Failed { why } && why.contains("which has 1 images now") && a.problems().len() == 1
+    d.put("m.glb", album(2))
+    let _ = a.reload("m.glb")
+    let _ = d.settle(mut a, PLENTY)
+    assert a.state(named) == .Ready && a.problems() == []
+}
+
+@tag("queue")
+test "after small files a few large ones are read at a time, and never more than the limit" {
+    let (small, large) = (picture_png(16), baked_picture(9))
+    let a = Assets.new()
+    a.limit = 4_000_000
+    let icons: Vec<Handle<ColorTexture>> = [a.load(for_name("i", k)) for k in 0..8]
+    for _ in 0..10 {
+        for h in icons { a.touch(h) }
+        for w in a.take_wants() { a.supply(w, small.clone()) }
+        let _ = a.work(PLENTY)
+    }
+    assert a.progress().ready == 8
+    let level: Vec<Handle<ColorTexture>> = [a.load(for_name("p", k)) for k in 0..60]
+    let reads: u64 = 0
+    // The host answers only after some steps, so more and more could be on their way.
+    let mail: Vec<Want> = []
+    for step in 0..400 {
+        for h in level { a.touch(h) }
+        mail.append_move(a.take_wants())
+        assert mail.len() * large.len() <= a.limit
+        if step % 3 == 2 {
+            for w in move std.mem.take(mut mail) {
+                reads += 1
+                a.supply(w, large.clone())
+            }
+        }
+        let _ = a.work(PLENTY)
+    }
+    // Each takes 349,524 bytes when it is there and twice as much on its way, so there is room for 10. Of the others each
+    // was read once, to see how large it is.
+    let there: u64 = 0
+    for h in level { if a.state(h) == .Ready { there += 1 } }
+    assert there == 10 && reads <= 60 + there && a.memory().most <= a.limit
+}
+
+@tag("queue")
+test "a file needs what loading it takes, and no more" {
+    // The bytes of a file are the asset, and nobody copies them.
+    let a = Assets.new()
+    a.limit = 10_000_000
+    let music = a.load<Bytes>("music.ogg")
+    let _ = look_at(mut a, music, Vec.filled(4_000_000, 7), 3)
+    assert a.state(music) == .Ready && a.memory() == Memory { loaded: 4_000_000, loading: 0, on_card: 0, most: 4_000_000 }
+
+    // 100,000 points without normals, and nothing else that a corner can have. Each has an index of 4 bytes.
+    let w = GltfWriter.new()
+    let at = w.floats("VEC3", [0.0f32 for _ in 0..300_000])
+    w.add("\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":$at}}]}]")
+    let a = Assets.new()
+    a.limit = 6_600_000
+    let cloud = a.load<Model>("cloud.glb")
+    let _ = look_at(mut a, cloud, w.glb(), 5)
+    assert a.state(cloud) == .Ready && a.problems() == [] && a.memory().loaded == 1_600_000
+
+    // 20,000 samples of 16 bits, which are 80,000 bytes once they are loaded. Baked they have 16 bits too.
+    let data: Vec<u8> = Vec.filled(40_000, 64)
+    let source = wav(1, 1, 16, data)
+    let baked = bake(read_sound(source)?, source_hash(source, []))
+    let files: Vec<(Vec<u8>, u64)> = [(source, 40_044 + 80_000), (baked, baked.len() + 80_000)]
+    for (file, need) in files {
+        let limits: [(u64, bool); 2] = [(need - 1, false), (need + 300, true)]
+        for (limit, ready) in limits {
+            let a = Assets.new()
+            a.limit = limit
+            a.trust_baked = true
+            let hop = a.load<Sound>("hop.wav")
+            let _ = look_at(mut a, hop, file, 5)
+            assert (a.state(hop) == .Ready) == ready && a.memory().most <= limit
+        }
+    }
+}
+
+@tag("queue")
+test "the advice for a file that is too large fits its kind, and the numbers differ" {
+    let files: [(str, Kind, str); 4] = [("p.png", .Color, "halve its width and height"), ("m.glb", .Model, "split the model"), ("a.bin", .Bytes, "split the file"), ("s.txt", .Text, "split the file")]
+    for (path, kind, advice) in files {
+        let a = Assets.new()
+        a.limit = 100_000
+        let at = request(mut a, path, kind, 0, 0).to_u64()
+        for _ in 0..4 {
+            for w in a.take_wants() { a.supply(w, if kind == .Model { album(200) } else if kind == .Color { picture_png(256) } else { Vec.filled(100_100, 'a') }) }
+            let _ = a.work(PLENTY)
+        }
+        a.entries[at].named = true
+        let lines = a.problems()
+        assert lines.len() == 1 && lines[0].path == path && lines[0].why.ends_with(advice) && lines[0].why.contains("while it is loaded, and `limit` is ")
+    }
+    // Both would be 97 KB, and that would say nothing.
+    let a = Assets.new()
+    a.limit = 100_000
+    let raw = a.load<Bytes>("a.bin")
+    let _ = look_at(mut a, raw, Vec.filled(100_100, 7), 3)
+    assert a.state(raw) is .Failed { why } && why == "needs 98 KB while it is loaded, and `limit` is 97 KB. Raise `limit`, or split the file"
+    a.limit = 99_000
+    let _ = a.reload("a.bin")
+    let _ = look_at(mut a, raw, Vec.filled(99_100, 7), 3)
+    assert a.state(raw) is .Failed { why } && why == "needs 97 KB while it is loaded, and `limit` is 96 KB. Raise `limit`, or split the file"
+    a.limit = 2_000_000
+    let _ = a.reload("a.bin")
+    let _ = look_at(mut a, raw, Vec.filled(2_000_001, 7), 3)
+    assert a.state(raw) is .Failed { why } && why.starts_with("needs 2.0 MB while it is loaded, and `limit` is 1.9 MB.")
+}
+
+@tag("queue")
+test "an asset of the level before that is loaded ahead is no mistake" {
+    let a = Assets.new()
+    // Room for three pictures, with the file and the pixels of the last one on its way.
+    a.limit = 4 * PICTURE + 4096
+    let old = a.load<ColorTexture>("p1.png")
+    let _ = look_at(mut a, old, baked_picture(9), 5)
+    assert a.state(old) == .Ready
+    let view: Vec<Handle<ColorTexture>> = [a.load("q$i.png") for i in 0..3]
+    for _ in 0..20 {
+        for h in view { a.touch(h) }
+        answer_mixed(mut a, [], baked_picture(9))
+        let _ = a.work(PLENTY)
+    }
+    assert [a.state(h) for h in view] == [.Ready, .Ready, .Ready] && a.state(old) == .Evicted
+    // Only to have it ready for later. Nobody shows it now.
+    let again = a.load<ColorTexture>("p1.png")
+    for _ in 0..8 {
+        for h in view { a.touch(h) }
+        assert a.problems() == []
+        answer_mixed(mut a, [], baked_picture(9))
+        let _ = a.work(PLENTY)
+        assert a.problems() == [] && [a.state(h) for h in view] == [.Ready, .Ready, .Ready]
+    }
+    assert again == old && a.state(old) != .Ready && a.waiting() == 0
+}
+
+@tag("queue")
+test "a circle ends when any of its files is mended" {
+    for cut in ["a.list.json", "b.list.json", "c.list.json"] {
+        let d = Disk { files: [] }
+        d.put("a.list.json", std.bytes.of_str("{\"needs\":[\"b.list.json\"]}"))
+        d.put("b.list.json", std.bytes.of_str("{\"needs\":[\"c.list.json\"]}"))
+        d.put("c.list.json", std.bytes.of_str("{\"needs\":[\"a.list.json\"]}"))
+        let a = Assets.new()
+        let all: Vec<Handle<AssetList>> = [a.load(p) for p in ["a.list.json", "b.list.json", "c.list.json"]]
+        let _ = d.settle(mut a, PLENTY)
+        // One of them has the reason, and the others need it.
+        for h in all { assert a.state(h) is .Failed { why } && why.contains("leads back to itself") }
+        assert a.problems().len() == 1
+        d.put(cut, std.bytes.of_str("{\"needs\":[]}"))
+        assert a.reload(cut)
+        let _ = d.settle(mut a, PLENTY)
+        assert [a.state(h) for h in all] == [.Ready, .Ready, .Ready] && a.problems() == []
+    }
+}
+
+@tag("queue")
+test "nothing is left to say of an old baked file once it is baked again" {
+    let d = Disk { files: [] }
+    let (old, new) = (picture_png(16), picture_png(32))
+    d.put("p.png", new)
+    d.put("p.png.color.baked", bake(read_color_texture(old)?, source_hash(old, []), files: [SourceFile { path: "p.png", hash: std.hash.xxh64(old, 0) }]))
+    let a = Assets.new()
+    let p = a.load<ColorTexture>("p.png")
+    let _ = d.settle(mut a, PLENTY)
+    assert a.get(p) is .Some(t) && t.mips[0].w == 32 && !a.came_baked(p)
+    assert a.problems().len() == 1 && a.problems()[0].why.contains("Bake again with `sack bake`")
+    d.put("p.png.color.baked", bake(read_color_texture(new)?, source_hash(new, []), files: [SourceFile { path: "p.png", hash: std.hash.xxh64(new, 0) }]))
+    let _ = a.reload("p.png")
+    let _ = d.settle(mut a, PLENTY)
+    assert a.get(p) is .Some(t) && t.mips[0].w == 32 && a.came_baked(p) && a.problems() == []
+}
+
+/// A game that watches its files, with these on the disk.
+priv fn watching(files: Vec<(str, Vec<u8>)>) -> sack.Sim<Twins> {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    for f in files { disk.insert(f.0.clone(), f.1.clone()) }
+    let t = sack.headless<Twins>(files: disk)
+    t.world.one.watch = true
+    t
+}
+
+@tag("queue")
+test "a model whose buffer comes later is loaded when it is there, without a word from anybody" {
+    let w = GltfWriter.new()
+    let at = w.floats("VEC3", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$at}}]}]")
+    let t = watching([("m.gltf", std.bytes.of_str(w.json("m.bin")))])
+    let m = t.world.one.load<Model>("m.gltf")
+    t.step(20)
+    assert t.world.one.state(m) is .Failed { why } && why.contains("m.bin")
+    t.files.insert("m.bin", w.bin())
+    t.step(20)
+    assert t.world.one.state(m) == .Ready && t.world.one.problems() == []
+}
+
+@tag("queue")
+test "a picture inside a model is looked for as long as the game wants it, also when nobody needs the model" {
+    let t = watching([("all.list.json", std.bytes.of_str("{\"needs\":[\"m.glb\"]}"))])
+    let _ = t.world.one.load<AssetList>("all.list.json")
+    let p = t.world.one.load<ColorTexture>("m.glb.image0")
+    t.step(20)
+    assert t.world.one.state(p) is .Failed { .. }
+    t.files.insert("all.list.json", std.bytes.of_str("{\"needs\":[]}"))
+    t.step(20)
+    assert [x.path.clone() for x in t.world.one.problems()] == ["m.glb.image0"]
+    t.files.insert("m.glb", album(1))
+    t.step(20)
+    assert t.world.one.state(p) == .Ready && t.world.one.problems() == []
+}
+
+@tag("queue")
+test "a model whose file is gone waits for that, and not for its buffer" {
+    let w = GltfWriter.new()
+    let at = w.floats("VEC3", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$at}}]}]")
+    let t = watching([("m.gltf", std.bytes.of_str(w.json("m.bin"))), ("m.bin", w.bin())])
+    let m = t.world.one.load<Model>("m.gltf")
+    t.step(20)
+    let bin = w.bin()
+    bin[0] = 1
+    t.files.insert("m.bin", bin)
+    let _ = t.files.remove("m.gltf")
+    t.step(20)
+    let asked = t.world.one.count
+    t.step(100)
+    // The old one is still there, and nothing was asked for in vain.
+    assert t.world.one.state(m) == .Ready && t.world.one.problems().len() == 1 && t.world.one.count == asked
+}
+
+@tag("queue")
+test "a saved game that goes on does not keep an old picture, also when nobody needed it then" {
+    let d = Disk { files: [] }
+    d.put("all.list.json", std.bytes.of_str("{\"needs\":[\"p.png\"]}"))
+    d.put("p.png", picture_png(16))
+    let w = Room {}
+    let _ = w.assets.load<AssetList>("all.list.json")
+    let _ = d.settle(mut w.assets, PLENTY)
+    d.put("all.list.json", std.bytes.of_str("{\"needs\":[]}"))
+    let _ = w.assets.reload("all.list.json")
+    let _ = d.settle(mut w.assets, PLENTY)
+    let cx = sack.Ctx {}
+    let saved = sack.snapshot(w, cx)?
+    // The run goes back while the new picture is on its way.
+    d.put("p.png", picture_png(32))
+    let _ = w.assets.load<ColorTexture>("p.png")
+    let _ = w.assets.reload("p.png")
+    sack.restore(mut w, mut cx, saved)?
+    let p = w.assets.load<ColorTexture>("p.png")
+    let _ = d.settle(mut w.assets, PLENTY)
+    assert w.assets.get(p) is .Some(x) && x.mips[0].w == 32 && w.assets.problems() == []
+}
+
+@tag("queue")
+test "a file that was gone for a moment is fine again when it comes back as it was" {
+    let story = std.bytes.of_str("Once")
+    let t = watching([("say.txt", story.clone()), ("other.txt", story.clone())])
+    let say = t.world.one.load<Text>("say.txt")
+    t.step(20)
+    let _ = t.files.remove("say.txt")
+    let _ = t.world.one.reload("say.txt")
+    t.step(20)
+    // The old text is still there, and so is the reason why there is no new one.
+    assert t.world.one.state(say) == .Ready && t.world.one.problems().len() == 1
+    t.files.insert("say.txt", story)
+    t.step(20)
+    assert t.world.one.state(say) == .Ready && t.world.one.problems() == []
+}
+
+@tag("queue")
+test "a file that was changed and baked again in a moment is not called old" {
+    let d = Disk { files: [] }
+    let (old, new) = (picture_png(16), picture_png(32))
+    d.put("p.png", old)
+    let a = Assets.new()
+    let p = a.load<ColorTexture>("p.png")
+    let _ = d.settle(mut a, PLENTY)
+    a.evict(p)
+    d.put("p.png", new)
+    d.put("p.png.color.baked", bake(read_color_texture(new)?, source_hash(new, []), files: [SourceFile { path: "p.png", hash: std.hash.xxh64(new, 0) }]))
+    a.touch(p)
+    let _ = d.settle(mut a, PLENTY)
+    assert a.get(p) is .Some(t) && t.mips[0].w == 32 && a.came_baked(p) && a.problems() == []
+}
+
+@tag("queue")
+test "what finds no room is named, also while the view goes on changing" {
+    // One is there, and another one has no room beside it while it comes.
+    for by_turns in [true, false] {
+        let a = Assets.new()
+        a.limit = 3 * PICTURE
+        let two: Vec<Handle<ColorTexture>> = [a.load("a.png"), a.load("b.png")]
+        let small: Vec<Handle<ColorTexture>> = [a.load(for_name("s", k)) for k in 0..40]
+        for step in 0..200u64 {
+            if by_turns { a.touch(two[step % 2]) } else {
+                for h in two { a.touch(h) }
+                a.touch(small[step % 40])
+            }
+            for w in a.take_wants() { a.supply(w, if w.path.starts_with("s") { small_png(9) } else { baked_picture(9) }) }
+            let _ = a.work(PLENTY)
+            if step < 150 { continue }
+            assert a.state(two[0]) == .Ready && a.state(two[1]) == .Waiting && a.waiting() == 0
+            assert [p.path.clone() for p in a.problems()] == ["b.png"] && a.problems()[0].why.contains("full of assets that are in use")
+        }
+    }
+}
+
+@tag("queue")
+test "a loading screen does not end while something has room as soon as the rest is done" {
+    // Each takes its room twice while it comes. So five are on their way at once at most, and there is room for nine.
+    let a = Assets.new()
+    a.limit = 10 * PICTURE + 8192
+    let all: Vec<Handle<ColorTexture>> = [a.load(for_name("p", k)) for k in 0..9]
+    let mail: Vec<Want> = []
+    let steps: u64 = 0
+    while a.waiting() > 0 {
+        mail.append_move(a.take_wants())
+        // The disk takes its time.
+        if steps % 12 == 11 { for w in move std.mem.take(mut mail) { a.supply(w, baked_picture(9)) } }
+        let _ = a.work(PLENTY)
+        steps += 1
+        assert steps < 400
+    }
+    for h in all { assert a.state(h) == .Ready }
+}
+
+@tag("queue")
+test "a picture that waits for room is looked at, and comes when somebody has made it smaller" {
+    let t = watching([("big.png.color.baked", baked_picture(9)), ("late.png", picture_png(250))])
+    t.world.one.limit = 2 * PICTURE + 4096
+    let big = t.world.one.load<ColorTexture>("big.png")
+    for _ in 0..20 {
+        t.world.one.touch(big)
+        t.step(1)
+    }
+    let late = t.world.one.load<ColorTexture>("late.png")
+    for k in 0..120 {
+        t.world.one.touch(big)
+        t.world.one.touch(late)
+        if k == 60 {
+            assert t.world.one.state(late) == .Waiting && t.world.one.problems().len() == 1
+            t.files.insert("late.png", picture_png(32))
+        }
+        t.step(1)
+    }
+    assert t.world.one.state(late) == .Ready && t.world.one.state(big) == .Ready && t.world.one.problems() == []
+}
+
+@tag("queue")
+test "small files come many at a time, also beside a large one" {
+    let a = Assets.new()
+    a.limit = 50_000_000
+    let large = a.load<Bytes>("large.bin")
+    let _ = look_at(mut a, large, Vec.filled(40_000_000, 7), 2)
+    let all: Vec<Handle<ColorTexture>> = [a.load(for_name("p", k)) for k in 0..300]
+    let file = small_png(9)
+    let steps: u64 = 0
+    while a.progress().ready < 301 {
+        a.touch(large)
+        for h in all { a.touch(h) }
+        for w in a.take_wants() { a.supply(w, file.clone()) }
+        let _ = a.work(PLENTY)
+        steps += 1
+        // One at a time would be 300.
+        assert steps < 100
+    }
+    assert a.state(large) == .Ready
+}
+
+@tag("queue")
+test "work that a thread still has counts, also when nobody waits for it any more" {
+    for how in ["reload", "evict"] {
+        let a = Assets.new()
+        a.limit = 5 * PICTURE
+        // After a small file the store expects small ones, and does not wait for the thread.
+        let _ = look_at(mut a, a.load<ColorTexture>("icon.png"), small_png(9), 2)
+        let p = a.load<ColorTexture>("p.png")
+        let hands: Vec<Work> = []
+        for _ in 0..8 {
+            a.touch(p)
+            for w in a.take_wants() { a.supply(w, picture_png(256)) }
+            while a.take_work() is .Some(w) {
+                w.run()
+                hands.push(move w)
+            }
+            let _ = a.work(PLENTY)
+            let real: u64 = 0
+            for w in hands { real += real_loader(w.loader) }
+            assert real <= a.memory().loading && a.memory().most <= a.limit
+            if how == "reload" { let _ = a.reload("p.png") } else { a.evict(p) }
+        }
+        // It all comes back, late, and then everything goes on.
+        assert hands.len() >= 2
+        for w in move hands { a.give_back(move w) }
+        let _ = look_at(mut a, p, picture_png(256), 5)
+        assert a.state(p) == .Ready && a.memory().loading == 0 && a.size() == PICTURE + 4 && a.memory().most <= a.limit
+    }
+}
+
+@tag("queue")
+test "a second try has the room that the first one was found to need" {
+    let a = Assets.new()
+    a.limit = 10_000_000
+    let raw = a.load<Bytes>("a.bin")
+    // As a try before this one found, for example with a baked file that was too old.
+    a.entries[0].need = 3_000_000
+    for w in a.take_wants() { a.supply(w, Vec.filled(1_000_000, 7)) }
+    assert a.entries[0].job.room == 3_000_000
+    let _ = a.work(PLENTY)
+    assert a.state(raw) == .Ready && a.memory().loaded == 1_000_000
+}
+
+@tag("queue")
+test "a model that turns out large when it is opened loads where there is room for it once" {
+    // 10,000 nodes take 30 KB in the file, and 200 bytes each when they are read.
+    let w = GltfWriter.new()
+    let nodes: Vec<str> = Vec.filled(10_000, "{}")
+    w.add("\"nodes\":[${std.text.join(nodes, ",")}]")
+    let a = Assets.new()
+    a.limit = 2_500_000
+    // A small file came first, so the store expects a small one and sets little aside.
+    let _ = look_at(mut a, a.load<ColorTexture>("p.png"), small_png(9), 2)
+    let m = a.load<Model>("tree.glb")
+    assert look_at(mut a, m, w.glb(), 5) == 1
+    assert a.get(m) is .Some(x) && x.nodes.len() == 10_000 && a.problems() == []
+}
+
+@tag("queue")
+test "the pictures that are copied out of a model count while it loads" {
+    let a = Assets.new()
+    let m = a.load<Model>("m.glb")
+    let file = album(20)
+    for w in a.take_wants() { a.supply(w, file.clone()) }
+    let most: u64 = 0
+    while a.state(m) != .Ready {
+        let _ = a.work(0)
+        let real: u64 = 0
+        for e in a.entries { real += e.size + (if e.job.loader is .Some(l) { real_loader(l) } else { 0 }) }
+        assert a.held() >= real && a.memory().most >= real
+        most = std.num.max(most, real)
+    }
+    // The file, and all the pictures in it once more.
+    assert most > file.len() + picture_png(16).len() * 20
+}
+
+@tag("queue")
+test "an old picture of a model that failed says so, also when nobody shows the model any more" {
+    let d = Disk { files: [] }
+    d.put("m.glb", album(2))
+    let a = Assets.new()
+    let m = a.load<Model>("m.glb")
+    let p = a.load<ColorTexture>("m.glb.image1")
+    let _ = d.settle(mut a, PLENTY)
+    d.put("m.glb", [1, 2, 3])
+    let _ = a.reload("m.glb")
+    let _ = d.settle(mut a, PLENTY)
+    assert a.state(p) == .Ready && [x.path.clone() for x in a.problems()] == ["m.glb"]
+    a.evict(m)
+    assert a.state(p) == .Ready && [x.path.clone() for x in a.problems()] == ["m.glb.image1"]
+}

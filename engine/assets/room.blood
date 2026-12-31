@@ -1,0 +1,305 @@
+/// The room under `Assets.limit`: who gets it, and who makes way.
+///
+/// Each asset that is loaded takes what it holds, here and by the plan on the graphics card. Each job takes the most that
+/// it will need, from its start on. So a job that has begun can always finish, and no two of them wait for each other.
+///
+/// An asset is in use when `touch` named it, or what needs it, in the last `in_flight` frames. `go_on_showing` touches for
+/// the game while no step of it runs. What is in use gets room first. For it everything goes that is not, what was not
+/// used for longest first. What was only loaded ahead takes free room, and that of assets which were not used for a while
+/// when it was asked for. So two of them never push each other out.
+///
+/// Whether an asset is too large, or finds no room, is never noted anywhere. It follows from its need and the limit.
+namespace assets
+
+/// The files to read, each once. Hand every one back through `supply` or `refuse`, now or in a
+/// later frame. Under a `limit` it holds back what there is no room for.
+pub fn Assets.take_wants(mut a: Assets) -> Vec<Want> {
+    a.served = true
+    let line: Vec<u64> = [i for i in 0..a.entries.len() if a.entries[i].wanted && a.entries[i].job.number == 0 && brought_by(a, i).is_none()]
+    if a.limit == 0 {
+        line.sort_by { x, y => a.entries[x].since.cmp(a.entries[y].since) }
+        for at in line { start(mut a, at, 0) }
+    } else { hand_out_room(mut a, line) }
+    a.ruled = .Some(a.limit)
+    // A job that was dropped since then needs its files no more.
+    [w for w in move std.mem.take(mut a.wants) if a.entries[w.entry.to_u64()].job.number == w.job]
+}
+
+/// Under a limit so many assets are loaded ahead at a time, and at most so many files whose size nobody knows are on their
+/// way.
+priv const AHEAD: u64 = 4
+priv const UNKNOWN: u64 = 64
+
+/// What the store expects of a file before it has seen one, and the most it expects of a small kind of file.
+priv const FIRST_GUESS: u64 = 4_194_304
+priv const SMALL_GUESS: u64 = 65_536
+
+priv fn is_small(kind: Kind) -> bool { kind is .Text | .List | .Material | .Sheet }
+
+/// The room to set aside for an asset: what it needs, or as much as files need on average when nobody knows.
+priv fn needed(e: Entry, guess: u64) -> u64 { if e.need > 0 { e.need } else if is_small(e.kind) { std.num.min(guess, SMALL_GUESS) } else { guess } }
+
+/// The average and the smallest need that is known, of the large kinds of files. One large file does not say that the
+/// next one is as large.
+priv fn known_needs(a: Assets) -> (u64, u64) {
+    let (sum, count, smallest) = (0u64, 0u64, 0u64)
+    for e in a.entries {
+        if e.need == 0 || is_small(e.kind) { continue }
+        sum += e.need
+        count += 1
+        smallest = if smallest == 0 { e.need } else { std.num.min(smallest, e.need) }
+    }
+    (std.num.min(if count > 0 { sum / count } else { FIRST_GUESS }, a.limit), smallest)
+}
+
+/// How many files of unknown size may be on their way. They are not counted before they are here. When all that was
+/// loaded so far is small, the next one may still be large, so this goes by the first guess.
+priv fn unknown_at_once(limit: u64) -> u64 { std.num.clamp(limit / FIRST_GUESS, 1, UNKNOWN) }
+
+/// Starts a job for each asset that there is room for.
+priv fn hand_out_room(mut a: Assets, move line: Vec<u64>) {
+    shrink(mut a)
+    line.retain { i => !is_too_large(a, i) }
+    if line.is_empty() { return }
+    // In use first, then what was used last, then in the order in which they were asked for.
+    line.sort_by { x, y =>
+        let (p, q) = (in_use(a, x), in_use(a, y))
+        if p != q { if p { .Less } else { .Greater } }
+            else if a.entries[x].used != a.entries[y].used { a.entries[y].used.cmp(a.entries[x].used) }
+            else { a.entries[x].since.cmp(a.entries[y].since) }
+    }
+    let (guess, smallest) = known_needs(a)
+    let (ahead, unknown) = (0u64, 0u64)
+    let probes = false
+    for i in 0..a.entries.len() {
+        let j = a.entries[i].job
+        if j.number == 0 { continue }
+        if !in_use(a, i) { ahead += 1 }
+        if a.entries[i].need == 0 { unknown += 1 }
+        probes = probes || (!j.sized && j.room == 0)
+    }
+    // What needs more than `most` finds no room any more, because those behind have no better right to it. `promised` is
+    // on its way to somebody in front.
+    let most = a.limit
+    let promised: u64 = 0
+    let pool: Option<Vec<u64>> = .None
+    for at in line {
+        // It may just have made way for somebody in front of it, with the old value that it had.
+        if !a.entries[at].wanted { continue }
+        let mine = in_use(a, at)
+        if !mine && ahead >= AHEAD { return }
+        if a.entries[at].need == 0 && unknown >= unknown_at_once(a.limit) { continue }
+        let n = needed(a.entries[at], guess)
+        match if n > most { Fits.Never { short: n - most } } else { make_room(mut a, at, n + promised, mut pool) } {
+            .Now => {}
+            .Soon => {
+                promised += n
+                a.entries[at].refused = 0
+                a.entries[at].stuck = false
+                continue
+            }
+            .Never { short } => {
+                most = n - std.num.min(n, short)
+                // Nobody knows how large the file is. It may be small enough, so they are read to see, one at a time. For
+                // one that is not in use this is only done when something has fitted into that room before.
+                let known = a.entries[at].need > 0
+                let full = !mine && taken(a) + smallest > a.limit
+                if known || full {
+                    refuse_room(mut a, at, if known { short } else { taken(a) + smallest - a.limit })
+                    continue
+                }
+                if probes { continue }
+                probes = true
+                n = 0
+            }
+        }
+        start(mut a, at, n)
+        if !mine { ahead += 1 }
+        if a.entries[at].need == 0 { unknown += 1 }
+    }
+}
+
+/// Notes that an asset found no room, and that `short` bytes were missing. It is stuck when that much is not set aside for
+/// others either, which give back a part of it when they are done, and when that goes on for longer than a view that has
+/// just moved on keeps its room. From then on it does not count as on its way, until it gets room.
+priv fn refuse_room(mut a: Assets, at: u64, short: u64) {
+    if a.entries[at].refused == 0 { a.entries[at].refused = a.frame + 1 }
+    a.entries[at].stuck = short > a.sum.room && a.frame + 1 >= a.entries[at].refused + a.in_flight
+}
+
+@derive(Copy, Eq)
+priv enum Fits {
+    Now
+    /// In a few steps, without anything else having to go.
+    Soon
+    /// Not even when everything goes that may. So many bytes are missing then.
+    Never { short: u64 }
+}
+
+/// Makes room for `more` bytes of an asset. What has to go for it goes only when that is enough. `pool` is what may go, once
+/// somebody has looked, for the next one in the same line.
+priv fn make_room(mut a: Assets, at: u64, more: u64, mut pool: Option<Vec<u64>>) -> Fits {
+    let all = taken(a) + more
+    if a.limit == 0 || all <= a.limit { return .Now }
+    let left = all - comes_free(a)
+    if left <= a.limit { return .Soon }
+    let list = std.mem.take(mut pool) ?? may_go(a)
+    let k = list.len()
+    while left > a.limit && k > 0 && goes_for(a, list[k - 1], at) {
+        k -= 1
+        left -= weight(a.entries[list[k]])
+    }
+    if left <= a.limit { while list.len() > k { if list.try_pop() is .Some(i) { make_way(mut a, i) } } }
+    pool = .Some(move list)
+    if left > a.limit { return Fits.Never { short: left - a.limit } }
+    if taken(a) + more <= a.limit { .Now } else { .Soon }
+}
+
+/// The assets that may go, and the one that was not used for longest at the end: nobody uses them, there is something to
+/// gain, and no host has them in its hands.
+priv fn may_go(a: Assets) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..a.entries.len() if !in_use(a, i) && !a.entries[i].job.out && weight(a.entries[i]) > 0]
+    out.sort_by { x, y => if a.entries[x].used != a.entries[y].used { a.entries[y].used.cmp(a.entries[x].used) } else { y.cmp(x) } }
+    out
+}
+
+/// Whether asset `i`, which may go, makes way for asset `at`.
+priv fn goes_for(a: Assets, i: u64, at: u64) -> bool { i != at && (in_use(a, at) || a.entries[i].used + a.in_flight < a.entries[at].used) }
+
+/// Drops the value of an asset, or the job of one that has none yet. That one goes on when there is room.
+priv fn make_way(mut a: Assets, at: u64) { if has_value(a.entries[at]) { drop_value(mut a, at) } else { drop_job(mut a, at) } }
+
+/// After the limit was lowered. Jobs have their room from the time before, so all of them begin again. Then what is not in
+/// use goes, until the rest fits.
+priv fn shrink(mut a: Assets) {
+    if taken(a) <= a.limit { return }
+    for i in 0..a.entries.len() { if a.entries[i].job.number > 0 && !a.entries[i].job.out { drop_job(mut a, i) } }
+    let list = may_go(a)
+    while taken(a) - comes_free(a) > a.limit && list.try_pop() is .Some(i) { make_way(mut a, i) }
+}
+
+/// Sets aside the room that a job turned out to need. `sure` says that this is all of it. When there is no room the job is
+/// dropped. It begins again when there is.
+priv fn set_aside(mut a: Assets, at: u64, n: u64, sure: bool) -> bool {
+    // What is counted for it already.
+    let j = share_of(a.entries[at]).room
+    a.entries[at].need = std.num.max(a.entries[at].need, n)
+    // What it needed in an earlier try it needs again. Else it would never be done where there is room for a part of that.
+    let n = if sure { a.entries[at].need } else { n }
+    // With less room than before under a lower limit, a job that came back from a host may not fit any more either.
+    if a.limit > 0 && (n > a.limit || make_room(mut a, at, n - std.num.min(n, j), mut Option<Vec<u64>>.None) != .Now) {
+        drop_job(mut a, at)
+        return false
+    }
+    if sure {
+        // A guess was too large. From now on it is never less.
+        a.entries[at].job.room = if a.entries[at].job.sized { std.num.max(j, n) } else { n }
+        a.entries[at].job.sized = true
+    } else { a.entries[at].job.room = std.num.max(j, n) }
+    recount(mut a, at)
+    true
+}
+
+/// What an asset gives back when it goes. The arrays that wait for the graphics card come free by themselves.
+priv fn weight(e: Entry) -> u64 { e.size + e.card + e.arriving + e.job.room }
+
+/// What an asset takes, or all of them together.
+@derive(Copy, Eq, Show)
+priv struct Share { size: u64 = 0, here: u64 = 0, card: u64 = 0, room: u64 = 0, takes: u64 = 0 }
+
+/// While a host works on a file, nobody knows how much of its room that takes, so all of it counts.
+priv fn share_of(e: Entry) -> Share {
+    let room = std.num.max(e.job.room, e.job.takes)
+    Share { size: e.size, here: e.here, card: e.card + e.arriving, room, takes: if e.job.out { room } else { e.job.takes } }
+}
+
+/// Brings the sum of all entries up to date after one of them changed, so that nobody has to go through all of them.
+priv fn recount(mut a: Assets, at: u64) {
+    let (was, now, sum) = (a.entries[at].counted, share_of(a.entries[at]), a.sum)
+    a.sum = Share { size: sum.size + now.size - was.size, here: sum.here + now.here - was.here, card: sum.card + now.card - was.card, room: sum.room + now.room - was.room, takes: sum.takes + now.takes - was.takes }
+    a.entries[at].counted = now
+}
+
+/// All that is taken or set aside.
+priv fn taken(a: Assets) -> u64 { a.sum.size + a.sum.here + a.sum.card + a.sum.room + leaving(a) + strayed(a) }
+
+/// What of that comes free by itself.
+priv fn comes_free(a: Assets) -> u64 { a.sum.here + leaving(a) + strayed(a) }
+
+/// The room of work that a host still has in its hands, although nobody waits for it any more.
+priv fn strayed(a: Assets) -> u64 {
+    let total: u64 = 0
+    for s in a.strays { total += s.room }
+    total
+}
+
+/// Whether a frame that may not be done yet shows this entry.
+priv fn in_use(a: Assets, at: u64) -> bool { a.entries[at].touched > 0 && a.entries[at].touched + std.num.max(a.in_flight, 1) > a.frame + 1 }
+
+/// Whether an asset that somebody waits for takes more than the whole limit.
+priv fn is_too_large(a: Assets, at: u64) -> bool { a.limit > 0 && a.entries[at].wanted && a.entries[at].need > a.limit }
+
+priv fn too_large(kind: Kind, need: u64, limit: u64) -> str {
+    let how = match kind {
+        .Color | .Data => "make the file smaller: bake it, or halve its width and height"
+        .Light => "halve the width and height of the picture"
+        .Model => "bake the file, or split the model"
+        _ => "split the file"
+    }
+    // Two numbers that look the same say nothing.
+    let same = amount(need, true) == amount(limit, false)
+    "needs ${if same { "$need bytes" } else { amount(need, true) }} while it is loaded, and `limit` is ${if same { "$limit bytes" } else { amount(limit, false) }}. Raise `limit`, or $how"
+}
+
+priv fn no_room(has_old: bool, limit: u64) -> str {
+    let start = if has_old { "keeps its old version, because the new one has no room beside it, and" } else { "waits, because" }
+    "$start the ${amount(limit, false)} of `limit` are full of assets that are in use. Raise `limit`, touch fewer assets at once, or bake their pictures smaller"
+}
+
+/// `3.5 MB`, or KB for less than one. A need is rounded up, and what there is down.
+priv fn amount(bytes: u64, up: bool) -> str {
+    if bytes < 1_048_576 { return "${(bytes + (if up { 1023 } else { 0 })) / 1024} KB" }
+    let tenths = (bytes * 10 + (if up { 1_048_575 } else { 0 })) / 1_048_576
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// Where the memory of a store is, in bytes. It counts files, pictures, vertices and samples, and leaves out
+/// names and lists, which are small.
+@derive(Copy, Eq, Show)
+pub struct Memory {
+    /// Loaded assets.
+    pub loaded: u64
+    /// Files that were read, and what is made of them.
+    pub loading: u64
+    /// What the graphics card has of the assets, by the plan that `Assets.copy_step` describes. Room for an asset counts
+    /// from the moment it is loaded, and until no frame that is on its way can read it any more.
+    pub on_card: u64
+    /// The most that all three took together so far. This is what stays under `limit`.
+    pub most: u64
+}
+
+/// What the assets take now, and the most they took.
+pub fn Assets.memory(a: Assets) -> Memory { Memory { loaded: a.size(), loading: a.sum.takes + strayed(a), on_card: on_card(a), most: a.most } }
+
+/// About how many bytes the loaded assets take here, by the plan.
+pub fn Assets.size(a: Assets) -> u64 { a.sum.size + a.sum.here }
+
+priv fn note_most(mut a: Assets) { a.most = std.num.max(a.most, a.size() + a.sum.takes + strayed(a) + on_card(a)) }
+
+/// Evicts assets until the rest take at most `limit` bytes, here and on the graphics card, those unused for
+/// longest first. It spares what is in use, because the graphics card may still read it. Says how many
+/// bytes it freed. With `Assets.limit` set the store calls it by itself.
+pub fn Assets.trim(mut a: Assets, limit: u64) -> u64 {
+    let total: u64 = 0
+    for e in a.entries { total += e.size + e.here + e.card + e.arriving }
+    let before = total
+    a.ruled = .None
+    let list = may_go(a)
+    while total > limit && list.try_pop() is .Some(i) {
+        let e = a.entries[i]
+        if !has_value(e) { continue }
+        total -= e.size + e.here + e.card + e.arriving
+        drop_value(mut a, i)
+    }
+    before - total
+}
