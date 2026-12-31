@@ -14,7 +14,7 @@ Pictures that a model names are loaded with it. `texture` finds the one that a s
 
 # A loading screen with a bar
 
-A file whose name ends in `.list.json` names what belongs together. The list is ready when all of it is.
+A file whose name ends in `.list.json` names what belongs together. The list is ready when all of it is. Loading takes 2 milliseconds of a frame when you do not say more, which is right while somebody plays. Behind a bar give it more: with 12, 24 pictures of 1,024 pixels and 4 models were there in 88 frames in place of 562.
 
 {{a loading screen with a bar}}
 
@@ -60,7 +60,7 @@ The store owns the assets. `get` lends one, so keep the `Handle` and ask again i
 
 `reload("hero.png")` loads a file again. The old value stays until the new one is there, and it stays for good when the new file is damaged. `version` rises with each load of an asset. `changes` rises by one when it or anything it needs was loaded.
 
-With `store.watch = true`, `exchange` compares two files in a step with what was loaded from them, and loads again what has changed. That is for the time in which you build the game. It looks at the sources, so after a bake start the game again.
+A program that was started with `--watch` loads the files of every store again when they change, while the game runs. Any other host switches it on for one store with `store.watch = true`. `exchange` then looks at two files in a step. With 100 files loaded it takes about a second until a new one is there. A file that is still being written is left alone until it holds the same for some steps. A text that changes again within two seconds after that was probably read in the middle, and `problems` says so. A run in which a file changed cannot be played back. It looks at the sources, so after a bake start the game again.
 
 # Files that are ready to use
 

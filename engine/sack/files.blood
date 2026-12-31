@@ -22,6 +22,8 @@ pub struct File {
     pub why: str = ""
     /// The baked form the game would rather have. It is part of what names the request.
     pub baked: str = ""
+    /// The answer to `Files.look`: the checksum of the file in place of its bytes, and 0 when it cannot be read.
+    pub sum: Option<u64> = .None
 }
 
 /// Whether the file could be read.
@@ -37,21 +39,37 @@ impl Saved for File {
         out.bytes(x.bytes)
         out.text(x.why)
         out.text(x.baked)
+        out.u64(if x.sum.is_some() { 1 } else { 0 })
+        out.u64(x.sum ?? 0)
     }
     fn load(mut from: Loader) -> File fails { BadSnapshot } {
         let path = from.text()?
         let bytes = from.bytes()?
         let why = from.text()?
-        File { path, bytes, why, baked: from.text()? }
+        let baked = from.text()?
+        let looked = from.u64()? == 1
+        let sum = from.u64()?
+        File { path, bytes, why, baked, sum: if looked { .Some(sum) } else { .None } }
     }
-    fn shape(probe: Option<File>, mut out: Shapes) { out.put("sack.File") }
+    fn shape(probe: Option<File>, mut out: Shapes) { out.put("sack.File, with a sum") }
 }
+
+/// The checksum by which files are compared: XXH64.
+pub fn sum_of(bytes: [u8]) -> u64 { std.hash.xxh64(bytes, 0) }
 
 /// A file the host is to read: `baked` when there is such a file, else `path`.
 @derive(Eq, Show)
 pub struct FileWant {
     pub path: str
     pub baked: str = ""
+    /// Only the checksum is asked for. The host answers with what `answer_to` makes of the file.
+    pub look: bool = false
+}
+
+/// The answer to a request from the file that the host has read for it.
+pub fn answer_to(want: FileWant, move file: File) -> File {
+    if !want.look { return file }
+    File { path: want.path.clone(), sum: .Some(if file.ok() { sum_of(file.bytes) } else { 0 }) }
 }
 
 /// How to ask for a file.
@@ -80,7 +98,13 @@ pub struct Files {
     priv places: Map<str, u64> = Map.new()
     priv wants: Vec<FileWant> = []
     priv no_folder: bool = false
+    /// `FrameIn.watch` of this frame.
+    priv watched: bool = false
 }
+
+/// Whether the program was started to show files in their new form when they change, as `--watch` does. A package that loads
+/// files then looks at them with `look`.
+pub fn Files.is_watched(f: Files) -> bool { f.watched }
 
 /// Whether there is an asset folder at all. False in a test that gave `sack.headless` no files. A file that is
 /// missing there is no mistake of the game, so a package that loads files keeps it out of `cx.problems`.
@@ -103,21 +127,31 @@ pub fn Files.take(mut f: Files, path: str, how: FileHow = FileHow {}) -> Option<
     file
 }
 
+/// What the file at `path` holds now, as `sum_of` its bytes, or `.None` while the host reads it. 0 when it cannot be read.
+/// The next call after an answer looks again. It takes nothing away from `read` and `take`. A recording has a short line for
+/// it when the answer is another one than before.
+pub fn Files.look(mut f: Files, path: str) -> Option<u64> {
+    let at = f.ask(path, "", true, true)
+    let file = std.mem.take(mut f.slots[at].file)
+    if file.is_some() { f.drop_slot(at) }
+    if file is .Some(x) { .Some(x.sum ?? 0) } else { .None }
+}
+
 /// Drops the file at `path`, so the next `read` asks for it again.
 pub fn Files.forget(mut f: Files, path: str) { f.slots.retain { s => s.want.path != path } }
 
 /// How many files are still on their way. A loading screen waits for 0.
 pub fn Files.waiting(f: Files) -> u64 {
     let n: u64 = 0
-    for s in f.slots { if s.file.is_none() { n += 1 } }
+    for s in f.slots { if s.file.is_none() && !s.want.look { n += 1 } }
     n
 }
 
 /// The slot of a request, made now when there is none. A path that no host may read is answered here.
-priv fn Files.ask(mut f: Files, path: str, baked: str, quiet: bool) -> u64 {
-    if f.slot_of(path, baked) is .Some(at) { return at }
-    f.places.insert(slot_key(path, baked), f.slots.len())
-    let want = FileWant { path: path.clone(), baked: baked.clone() }
+priv fn Files.ask(mut f: Files, path: str, baked: str, quiet: bool, look: bool = false) -> u64 {
+    let want = FileWant { path: path.clone(), baked: baked.clone(), look }
+    if f.slot_of(want) is .Some(at) { return at }
+    f.places.insert(slot_key(want), f.slots.len())
     if path_fault(path) is .Some(why) {
         f.slots.push(FileSlot { want, file: .Some(File { path: path.clone(), baked: baked.clone(), why }), quiet })
     } else {
@@ -129,28 +163,28 @@ priv fn Files.ask(mut f: Files, path: str, baked: str, quiet: bool) -> u64 {
 
 /// Puts an answer in its slot. One that nobody waits for any more is dropped.
 priv fn file_arrives(mut f: Files, file: File) {
-    let .Some(at) = f.slot_of(file.path, file.baked) else { return }
+    let .Some(at) = f.slot_of(FileWant { path: file.path.clone(), baked: file.baked.clone(), look: file.sum.is_some() }) else { return }
     if f.slots[at].file.is_none() { f.slots[at].file = .Some(file.clone()) }
 }
 
 /// What names a request. The length says where the path ends and the baked name begins.
-priv fn slot_key(path: str, baked: str) -> str { "${path.len()}:$path$baked" }
+priv fn slot_key(w: FileWant) -> str { "${if w.look { "look " } else { "" }}${w.path.len()}:${w.path}${w.baked}" }
 
 /// The slot of a request. The places are made anew when they do not fit the slots: after `forget`, and in a run that goes
 /// on from a snapshot, which has the slots alone.
-priv fn Files.slot_of(mut f: Files, path: str, baked: str) -> Option<u64> {
+priv fn Files.slot_of(mut f: Files, want: FileWant) -> Option<u64> {
     if f.places.len() != f.slots.len() {
         f.places.clear()
-        for i in 0..f.slots.len() { f.places.insert(slot_key(f.slots[i].want.path, f.slots[i].want.baked), i) }
+        for i in 0..f.slots.len() { f.places.insert(slot_key(f.slots[i].want), i) }
     }
-    f.places.lookup(slot_key(path, baked))
+    f.places.lookup(slot_key(want))
 }
 
 /// Takes a slot out. The last one gets its place, so that no other moves.
 priv fn Files.drop_slot(mut f: Files, at: u64) {
     let last = f.slots.len() - 1
-    let _ = f.places.remove(slot_key(f.slots[at].want.path, f.slots[at].want.baked))
-    if at != last { f.places.insert(slot_key(f.slots[last].want.path, f.slots[last].want.baked), at) }
+    let _ = f.places.remove(slot_key(f.slots[at].want))
+    if at != last { f.places.insert(slot_key(f.slots[last].want), at) }
     let _ = try f.slots.swap_remove(at)
 }
 
@@ -218,5 +252,5 @@ pub fn file_from(files: Map<str, Vec<u8>>, want: FileWant) -> File {
     } else {
         out.why = missing_file(want.path, files.keys_view().to_vec())
     }
-    out
+    answer_to(want, out)
 }

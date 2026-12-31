@@ -23,11 +23,11 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, film colours, focus, blur of motion | The broad sheen of rough floors. In work |
 | Path tracing | A reference that scores the engine's pictures | In a game: while a picture stands still, it gets as good as traced. In work |
 | Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own | A place in the frame of a game, with its light and shadows. Next |
-| Animation | Clips, blending, state machines, feet on the ground, 2D rigs | A character straight from a file. In work. Choosing clips by motion matching, faces |
+| Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file | Choosing clips by motion matching, faces |
 | Physics | Rigid bodies, joints, queries, characters and cars in 2D and 3D. Cloth, ropes and soft bodies | Water. Soft bodies on the graphics card |
 | Effects | 15 finished effects, a million particles on the graphics card | Effects of a game's own, seen while one changes them |
 | Sound | A mixer in 2D and 3D space, effects, adaptive music, six small sounds without a file | A test with real speakers. Walls that muffle |
-| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking | Changed files in the running game. In work |
+| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch` | A loading page that waits for the first picture. In work |
 | Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end | Input methods for Chinese, Japanese and Korean. A screen reader |
 | Cameras | Follow, orbit, first person, rails, framing, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |
@@ -40,7 +40,7 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 
 The order can change. What a player or an author meets first comes first.
 
-1. **What is in work now:** pictures between two steps, characters from files, path tracing, soft light without spots, a shorter way from a button to the screen, and a tool that finds out whether a level can be finished.
+1. **What is in work now:** pictures between two steps, path tracing, soft light without spots, a shorter way from a button to the screen, and a tool that finds out whether a level can be finished.
 2. **Virtual geometry in the frame of a game,** with light, shadows, sky and smooth edges, and best without a word from the author.
 3. **Split screen,** first in 2D and then in 3D.
 4. **Four newcomers write a game each with the guide alone.** The first four stopped 92 times. The places where they stop are the list of what to repair.
@@ -66,4 +66,4 @@ Two risks stay. Blood promises no stable language before 1.0. And it takes no ou
 ## Not planned
 
 - **An editor and visual scripting.** Levels are text, and games are written in Blood.
-- **Changing code while a game runs.** Restarting is quick. Pictures, models and sounds will change without it.
+- **Changing code while a game runs.** Restarting is quick. Pictures, models and sounds change without it.

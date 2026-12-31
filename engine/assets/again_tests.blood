@@ -246,16 +246,275 @@ priv fn watching(files: Vec<(str, Vec<u8>)>) -> sack.Sim<Twins> {
 }
 
 @tag("queue")
+test "a level that is saved is there soon, also among a hundred other files" {
+    let files: Vec<(str, Vec<u8>)> = [("level.txt", std.bytes.of_str("####"))]
+    for i in 0..100 { files.push(("t$i.txt", std.bytes.of_str("$i"))) }
+    let t = watching(files)
+    let level = t.world.one.load<Text>("level.txt")
+    for i in 0..100 { let _ = t.world.one.load<Text>("t$i.txt") }
+    t.step(40)
+    for round in 0..8 {
+        t.step(1 + round * 13 % 50)
+        t.files.insert("level.txt", std.bytes.of_str("#### $round"))
+        // Two files in each step, and then some steps until it counts as written.
+        t.step(75)
+        assert t.world.one.get(level) is .Some(x) && x.text == "#### $round"
+    }
+}
+
+@tag("queue")
+test "a changed file is seen while another one loads for a long time" {
+    let t = watching([("level.txt", std.bytes.of_str("old")), ("p.png", picture_png(64))])
+    let level = t.world.one.load<Text>("level.txt")
+    t.step(20)
+    for k in 0..60 {
+        // Somebody asks for the picture anew in each step, so there is always something on its way.
+        t.world.one.evict(t.world.one.load<ColorTexture>("p.png"))
+        t.world.one.touch(t.world.one.load<ColorTexture>("p.png"))
+        if k == 5 { t.files.insert("level.txt", std.bytes.of_str("new")) }
+        assert t.world.one.waiting() > 0
+        t.step(1)
+    }
+    assert t.world.one.get(level) is .Some(x) && x.text == "new"
+}
+
+/// A game that watches a file which is not there.
+@derive(sack.World)
+priv struct Looks { pub ids: sack.Entities = sack.Entities.new(), pub store: Assets = Assets.new() }
+
+impl sack.Game for Looks {
+    fn start(mut cx: sack.Ctx) -> Looks {
+        let w = Looks {}
+        w.store.watch = true
+        let _ = w.store.load<Model>("hero.gltf")
+        w
+    }
+    fn update(mut w: Looks, mut cx: sack.Ctx) { w.store.exchange(mut cx.files, mut cx.problems) }
+}
+
+@tag("queue")
+test "a store that watches goes on from a snapshot as if nothing had been" { assert sack.try_game<Looks>() == "" }
+
+@tag("queue")
+test "a file that is gone for a moment, as when an editor saves by a new one, is left alone" {
+    let t = watching([("level.txt", std.bytes.of_str("old"))])
+    let level = t.world.one.load<Text>("level.txt")
+    t.step(40)
+    let done = t.world.one.done()
+    let _ = t.files.remove("level.txt")
+    t.step(60)
+    assert t.world.one.get(level) is .Some(x) && x.text == "old" && t.world.one.problems() == [] && t.world.one.done() == done
+    t.files.insert("level.txt", std.bytes.of_str("new"))
+    t.step(40)
+    assert t.world.one.get(level) is .Some(x) && x.text == "new" && t.world.one.version(level) == 2
+}
+
+@tag("queue")
+test "twenty files that change together are there almost as soon as one" {
+    let t = watching([("t$i.txt", std.bytes.of_str("old $i")) for i in 0..20])
+    let all: Vec<Handle<Text>> = [t.world.one.load<Text>("t$i.txt") for i in 0..20]
+    t.step(40)
+    for i in 0..20 { t.files.insert("t$i.txt", std.bytes.of_str("new $i")) }
+    t.step(60)
+    for i in 0..20 { assert t.world.one.get(all[i]) is .Some(x) && x.text == "new $i" }
+}
+
+@tag("queue")
+test "a game never sees half of a file that somebody is still writing" {
+    let t = watching([("level.txt", std.bytes.of_str("old"))])
+    let level = t.world.one.load<Text>("level.txt")
+    t.step(20)
+    let whole = "first row\nsecond row\nthird row\n"
+    // A piece more in every fourth step.
+    for n in 1..13 {
+        t.files.insert("level.txt", std.bytes.of_str(whole[0..whole.len() * n / 12]))
+        for _ in 0..4 {
+            t.step(1)
+            assert t.world.one.get(level) is .Some(x) && x.text == "old"
+        }
+    }
+    t.step(30)
+    assert t.world.one.get(level) is .Some(x) && x.text == whole && t.world.one.version(level) == 2
+}
+
+@tag("queue")
+test "a text that changes again right after it was read is named for a moment" {
+    let t = watching([("level.txt", std.bytes.of_str("old"))])
+    let level = t.world.one.load<Text>("level.txt")
+    t.step(40)
+    // Somebody writes half of it, waits for half a second, and writes the rest.
+    t.files.insert("level.txt", std.bytes.of_str("first row"))
+    t.step(30)
+    assert t.world.one.get(level) is .Some(x) && x.text == "first row" && t.world.one.problems() == []
+    t.files.insert("level.txt", std.bytes.of_str("first row, second row"))
+    t.step(30)
+    assert t.world.one.get(level) is .Some(x) && x.text == "first row, second row"
+    assert t.world.one.problems().len() == 1 && t.world.one.problems()[0].path == "level.txt"
+    assert t.world.one.problems()[0].why.starts_with("changed again right after it was read")
+    t.step(120)
+    assert t.world.one.problems() == []
+    // Somebody who saves twice with a pause in between hears nothing.
+    t.files.insert("level.txt", std.bytes.of_str("third"))
+    t.step(150)
+    t.files.insert("level.txt", std.bytes.of_str("fourth"))
+    t.step(30)
+    assert t.world.one.get(level) is .Some(x) && x.text == "fourth" && t.world.one.problems() == []
+}
+
+/// Runs frames as a program does that was started with `--watch`, or without, and keeps them in a recording.
+priv fn frames_with(mut t: sack.Sim<Twins>, n: u64, watch: bool, mut files: Vec<sack.File>, mut tape: sack.Recording) {
+    for _ in 0..n {
+        let f = sack.FrameIn { files: std.mem.take(mut files), watch }
+        tape.frames.push(f.clone())
+        for want in sack.advance(mut t.world, mut t.cx, f).wants { files.push(sack.file_from(t.files, want)) }
+    }
+}
+
+@tag("queue")
+test "a program that is told to watch does so with every store, and its recording keeps a short line for each look" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    let old: Vec<u8> = Vec.filled(100_000, 'a')
+    for i in 0..20 { disk.insert("t$i.txt", old.clone()) }
+    let before = sack.sum_of(old)
+    for changes in [false, true] {
+        let t = sack.headless<Twins>(files: disk.clone())
+        let all: Vec<Handle<Text>> = [t.world.one.load<Text>("t$i.txt") for i in 0..20]
+        let files: Vec<sack.File> = []
+        let tape = sack.Recording.of(1, [])
+        frames_with(mut t, 60, true, mut files, mut tape)
+        assert !t.world.one.watch && t.world.one.progress().ready == 20
+        if changes { t.files.insert("t7.txt", Vec.filled(100_000, 'b')) }
+        frames_with(mut t, 120, true, mut files, mut tape)
+        let want: u8 = if changes { 'b' } else { 'a' }
+        assert t.world.one.get(all[7]) is .Some(x) && x.text.byte(0) == want
+        let text = tape.text()
+        assert text.len() < 40_000 && text.contains("look \"t7.txt\" $before\n")
+        // Without a change it plays back from the folder, and only the files that were loaded are read for it.
+        let read = sack.Recording.parse(text)?
+        assert read.files_needed().len() == 20
+        match try read.frames_with(t.files) {
+            .Ok(f) => { assert !changes && f.len() == 180 }
+            .Err(e) => { assert changes && e.why.starts_with("`t7.txt` changed while this was recorded, so no folder fits it") }
+        }
+    }
+    // Without the switch nobody looks.
+    let t = sack.headless<Twins>(files: disk)
+    let h = t.world.one.load<Text>("t0.txt")
+    let files: Vec<sack.File> = []
+    let tape = sack.Recording.of(1, [])
+    frames_with(mut t, 60, false, mut files, mut tape)
+    t.files.insert("t0.txt", Vec.filled(100, 'b'))
+    frames_with(mut t, 120, false, mut files, mut tape)
+    assert t.world.one.get(h) is .Some(x) && x.text.byte(0) == old[0] && !tape.text().contains("look ")
+}
+
+@tag("queue")
+test "a run that watches for a minute without a change records as little as one that does not watch" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    for i in 0..20 { disk.insert("t$i.txt", std.bytes.of_str("text $i")) }
+    let sizes: Vec<u64> = []
+    for watch in [false, true] {
+        let t = sack.headless<Twins>(files: disk.clone())
+        for i in 0..20 { let _ = t.world.one.load<Text>("t$i.txt") }
+        let files: Vec<sack.File> = []
+        let tape = sack.Recording.of(1, [])
+        frames_with(mut t, 3600, watch, mut files, mut tape)
+        let text = tape.text()
+        sizes.push(text.len())
+        // Written frame by frame, as a run on the disk is, it is the same text.
+        let w = sack.RecordingWriter.new()
+        let said = ""
+        for f in tape.frames { w.add(f, mut said) }
+        w.flush(mut said)
+        assert text.ends_with(said) && sack.Recording.parse(text)?.text() == text
+    }
+    // One line for each file, and the steps around it.
+    assert sizes[1] < sizes[0] + 20 * 60
+}
+
+@tag("queue")
+test "two stores that watch the same file both see that it changed" {
+    let t = watching([("level.txt", std.bytes.of_str("old"))])
+    t.world.two.watch = true
+    let two = t.world.two.load<Text>("level.txt")
+    t.step(40)
+    // The first store has the new form at once, and goes on looking at the file. The second has to get an answer too.
+    t.files.insert("level.txt", std.bytes.of_str("new"))
+    let one = t.world.one.load<Text>("level.txt")
+    t.step(40)
+    assert t.world.one.get(one) is .Some(x) && x.text == "new"
+    assert t.world.two.get(two) is .Some(x) && x.text == "new"
+}
+
+/// A game that reads a file itself, and has a store that watches the same one.
+@derive(sack.World)
+priv struct Reads {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub store: Assets = Assets.new()
+    /// In how many steps the file was there.
+    pub there: u64 = 0
+}
+
+impl sack.Game for Reads {
+    fn start(mut cx: sack.Ctx) -> Reads { Reads {} }
+    fn fixed_update(mut w: Reads, mut cx: sack.Ctx) {
+        if cx.files.read("level.txt").is_some() { w.there += 1 }
+        w.store.exchange(mut cx.files, mut cx.problems)
+    }
+}
+
+@tag("queue")
+test "a store that watches leaves alone what the game reads itself" {
+    let disk: Map<str, Vec<u8>> = Map.new()
+    disk.insert("level.txt", std.bytes.of_str("####"))
+    let t = sack.headless<Reads>(files: disk)
+    t.world.store.watch = true
+    t.step(20)
+    let _ = t.world.store.load<Text>("level.txt")
+    // It stays there from the first answer on.
+    t.step(20)
+    let before = t.world.there
+    t.step(100)
+    assert t.world.there == before + 100
+}
+
+@tag("queue")
+test "a file is loaded again once, also when another asset made of it has made way" {
+    let t = watching([("p.png", picture_png(16))])
+    let color = t.world.one.load<ColorTexture>("p.png")
+    let data = t.world.one.load<DataTexture>("p.png")
+    t.step(40)
+    assert t.world.one.version(color) == 1 && t.world.one.version(data) == 1
+    t.world.one.evict(data)
+    t.files.insert("p.png", picture_png(32))
+    t.step(200)
+    assert t.world.one.get(color) is .Some(c) && c.mips[0].w == 32 && t.world.one.version(color) == 2
+}
+
+@tag("queue")
+test "a baked file that is trusted is not loaded again because another asset has the new source" {
+    let (old, new) = (picture_png(16), picture_png(32))
+    let baked = bake(read_color_texture(old)?, source_hash(old, []), files: [SourceFile { path: "p.png", hash: std.hash.xxh64(old, 0) }])
+    let t = watching([("p.png", new), ("p.png.color.baked", baked)])
+    t.world.one.trust_baked = true
+    let color = t.world.one.load<ColorTexture>("p.png")
+    let data = t.world.one.load<DataTexture>("p.png")
+    t.step(150)
+    assert t.world.one.get(color) is .Some(c) && c.mips[0].w == 16 && t.world.one.version(color) == 1
+    assert t.world.one.get(data) is .Some(d) && d.mips[0].w == 32 && t.world.one.version(data) == 1
+}
+
+@tag("queue")
 test "a model whose buffer comes later is loaded when it is there, without a word from anybody" {
     let w = GltfWriter.new()
     let at = w.floats("VEC3", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
     w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$at}}]}]")
     let t = watching([("m.gltf", std.bytes.of_str(w.json("m.bin")))])
     let m = t.world.one.load<Model>("m.gltf")
-    t.step(20)
+    t.step(40)
     assert t.world.one.state(m) is .Failed { why } && why.contains("m.bin")
     t.files.insert("m.bin", w.bin())
-    t.step(20)
+    t.step(40)
     assert t.world.one.state(m) == .Ready && t.world.one.problems() == []
 }
 
@@ -264,13 +523,13 @@ test "a picture inside a model is looked for as long as the game wants it, also 
     let t = watching([("all.list.json", std.bytes.of_str("{\"needs\":[\"m.glb\"]}"))])
     let _ = t.world.one.load<AssetList>("all.list.json")
     let p = t.world.one.load<ColorTexture>("m.glb.image0")
-    t.step(20)
+    t.step(40)
     assert t.world.one.state(p) is .Failed { .. }
     t.files.insert("all.list.json", std.bytes.of_str("{\"needs\":[]}"))
-    t.step(20)
+    t.step(40)
     assert [x.path.clone() for x in t.world.one.problems()] == ["m.glb.image0"]
     t.files.insert("m.glb", album(1))
-    t.step(20)
+    t.step(40)
     assert t.world.one.state(p) == .Ready && t.world.one.problems() == []
 }
 
@@ -281,12 +540,12 @@ test "a model whose file is gone waits for that, and not for its buffer" {
     w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$at}}]}]")
     let t = watching([("m.gltf", std.bytes.of_str(w.json("m.bin"))), ("m.bin", w.bin())])
     let m = t.world.one.load<Model>("m.gltf")
-    t.step(20)
+    t.step(40)
     let bin = w.bin()
     bin[0] = 1
     t.files.insert("m.bin", bin)
     let _ = t.files.remove("m.gltf")
-    t.step(20)
+    t.step(40)
     let asked = t.world.one.count
     t.step(100)
     // The old one is still there, and nothing was asked for in vain.
@@ -321,14 +580,14 @@ test "a file that was gone for a moment is fine again when it comes back as it w
     let story = std.bytes.of_str("Once")
     let t = watching([("say.txt", story.clone()), ("other.txt", story.clone())])
     let say = t.world.one.load<Text>("say.txt")
-    t.step(20)
+    t.step(40)
     let _ = t.files.remove("say.txt")
     let _ = t.world.one.reload("say.txt")
-    t.step(20)
+    t.step(40)
     // The old text is still there, and so is the reason why there is no new one.
     assert t.world.one.state(say) == .Ready && t.world.one.problems().len() == 1
     t.files.insert("say.txt", story)
-    t.step(20)
+    t.step(40)
     assert t.world.one.state(say) == .Ready && t.world.one.problems() == []
 }
 
@@ -409,6 +668,29 @@ test "a picture that waits for room is looked at, and comes when somebody has ma
         t.step(1)
     }
     assert t.world.one.state(late) == .Ready && t.world.one.state(big) == .Ready && t.world.one.problems() == []
+}
+
+@tag("queue")
+test "a model that changed and finds no room is read once, with the pictures that lie in it" {
+    let t = watching([("m.glb", painted(1, true).glb())])
+    let m = t.world.one.load<Model>("m.glb")
+    let done: u64 = 0
+    for k in 0..220 {
+        t.world.one.touch(m)
+        if k == 40 {
+            t.world.one.limit = t.world.one.memory().loaded + 100
+            t.files.insert("m.glb", painted(2, true).glb())
+        }
+        // By then the store knows that there is no room, and it does nothing until there is.
+        if k == 100 { done = t.world.one.done() }
+        if k == 200 {
+            assert t.world.one.done() == done && t.world.one.version(m) == 1
+            assert t.world.one.problems().any({ p => p.path == "m.glb" && p.why.starts_with("keeps its old version, because the new one has no room beside it") })
+            t.world.one.limit = 0
+        }
+        t.step(1)
+    }
+    assert t.world.one.version(m) == 2 && t.world.one.problems() == []
 }
 
 @tag("queue")

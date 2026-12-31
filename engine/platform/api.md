@@ -314,6 +314,9 @@ pub struct DesktopOptions {
     /// Saves a picture every so many seconds of the game too, beside `png` and with the time in the name: `walk-0060s.png`. 0
     /// saves none.
     pub png_every: f32 = 0.0
+    /// Shows a picture, a model or a sound in its new form when its file changes, for the time in which you make the
+    /// game. It needs a run by the clock, so not `hidden` alone and no `replay`.
+    pub watch: bool = false
     /// The file that keeps save data, in place of the one that `name` leads to.
     pub saves: str = ""
     /// Prints what the packages of the game refused, also in a packed game. Without it a packed game is

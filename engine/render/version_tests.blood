@@ -1,0 +1,333 @@
+/// Models whose file changes while they are shown: which version a thing shows, how it stands without a pose, and what stays
+/// behind of the versions before.
+namespace render
+
+/// One square for each joint. `skeleton` says which joints these are.
+priv fn jointed(joints: u16, skeleton: u64) -> Model {
+    let m = quilt(joints.to_u64(), 4)
+    m.skeleton = skeleton
+    for i in 0..m.parts[0].positions.len() {
+        m.parts[0].joints.push([(i / 4).to_u16(), 0, 0, 0])
+        m.parts[0].weights.push(math.Vec4.X)
+    }
+    m
+}
+
+/// A pose for so many joints, all of them moved by `x`.
+priv fn moved_pose(joints: u64, x: f32) -> Vec<math.Vec4> {
+    let out: Vec<math.Vec4> = []
+    for _ in 0..joints { for r in [math.Vec4.new(1.0, 0.0, 0.0, x), math.Vec4.Y, math.Vec4.Z] { out.push(r) } }
+    out
+}
+
+/// Two things of one file, side by side, with a pose for `joints` joints of a skeleton. The second is moved by 100 metres.
+priv fn two_things(joints: u64, skeleton: u64) -> sack.Scene {
+    let s = sack.Scene.new()
+    for k in 0..2u64 {
+        s.model(QUILT, sack.Transform3 {}, key: k + 1)
+        s.bend(moved_pose(joints, k.to_f32() * 100.0), skeleton)
+    }
+    s
+}
+
+/// For each thing of the picture: how many squares its model has, and by how many metres its last square is moved.
+priv fn stands_by(r: Renderer, g: gpu.Gpu) -> Vec<(u64, f32)> needs { gpu.Driver } fails { gpu.Error } {
+    let w = r.frame.world
+    let out: Vec<(u64, f32)> = []
+    for i in 0..w.count {
+        let id = w.words[i * INSTANCE_WORDS + 28].to_u64()
+        let piece = w.pieces[w.models[id].first]
+        let squares = piece.indices.to_u64() / 6
+        let last = g.read_u32(w.bends, (piece.base_vertex.to_u32() + (squares.to_u32() - 1) * 4) * 2, 1)?
+        let row = g.read_u32(w.joints, (w.words[i * INSTANCE_WORDS + 32] + (last[0] & 0xFF) * 3) * 4, 4)?
+        out.push((squares, std.f32.from_bits(row[3])))
+    }
+    out
+}
+
+priv fn small_picture(mut g: gpu.Gpu) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } { g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })? }
+
+/// Brings a new version and draws until it has arrived.
+priv fn bring_new(mut r: Renderer, mut g: gpu.Gpu, m: Model, s: sack.Scene, t: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    r.bring_model(QUILT.path, m.pack(QUILT.path)?)
+    while r.arriving() > 0 { draw_once(mut r, mut g, s, t)? }
+}
+
+test "a mesh with other joints waits until its poses are for them, and nobody hangs on the joints of somebody else" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        bring_new(mut r, mut g, jointed(2, 7), two_things(2, 7), t)?
+        draw_once(mut r, mut g, two_things(2, 7), t)?
+        assert stands_by(r, g)? == [(2u64, 0.0f32), (2, 100.0)]
+        // The file has a joint more, and the poses do not know of it yet.
+        bring_new(mut r, mut g, jointed(3, 8), two_things(2, 7), t)?
+        for _ in 0..20 {
+            draw_once(mut r, mut g, two_things(2, 7), t)?
+            assert stands_by(r, g)? == [(2u64, 0.0f32), (2, 100.0)]
+        }
+        assert r.frame.world.replaced.is_empty() && r.problems().is_empty()
+        // Now they do.
+        draw_once(mut r, mut g, two_things(3, 8), t)?
+        assert stands_by(r, g)? == [(3u64, 0.0f32), (3, 100.0)]
+        assert r.frame.world.replaced.len() == 1 && r.frame.world.pieces_of(r.frame.world.replaced[0].model).1 == 0
+        // The same number of joints and other places of them is another skeleton too.
+        bring_new(mut r, mut g, jointed(3, 9), two_things(3, 8), t)?
+        draw_once(mut r, mut g, two_things(3, 8), t)?
+        assert r.frame.world.replaced.len() == 1
+        draw_once(mut r, mut g, two_things(3, 9), t)?
+        assert r.frame.world.replaced.len() == 2 && r.problems().is_empty()
+        r.close(g)
+    }
+}
+
+test "a pose that is ahead of its mesh leaves the thing as it stood" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        bring_new(mut r, mut g, jointed(3, 7), two_things(3, 7), t)?
+        draw_once(mut r, mut g, two_things(3, 7), t)?
+        for _ in 0..20 {
+            // The pose is for two joints of a file that has not arrived.
+            draw_once(mut r, mut g, two_things(2, 8), t)?
+            assert stands_by(r, g)? == [(3u64, 0.0f32), (3, 100.0)]
+        }
+        bring_new(mut r, mut g, jointed(2, 8), two_things(2, 8), t)?
+        draw_once(mut r, mut g, two_things(2, 8), t)?
+        assert stands_by(r, g)? == [(2u64, 0.0f32), (2, 100.0)] && r.problems().is_empty()
+        r.close(g)
+    }
+}
+
+test "a thing that gets another model never stands in the pose of the one before" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        bring_new(mut r, mut g, jointed(2, 7), two_things(2, 7), t)?
+        // Six joints, and nobody has a pose for them yet.
+        r.add_model(mut g, "other.glb", jointed(6, 8))?
+        for _ in 0..3 { draw_once(mut r, mut g, two_things(2, 7), t)? }
+        let s = sack.Scene.new()
+        for k in 0..2u64 {
+            s.model(sack.Model { path: "other.glb" }, sack.Transform3 {}, key: k + 1)
+            s.bend(moved_pose(2, 100.0), 7)
+        }
+        for _ in 0..3 {
+            draw_once(mut r, mut g, s, t)?
+            assert stands_by(r, g)? == [(6u64, 0.0f32), (6, 0.0)]
+        }
+        // With a pose of its own it has moved from nowhere in the first picture, and from the last pose in the next one.
+        let own = two_things(2, 7)
+        for k in 0..3 {
+            draw_once(mut r, mut g, own, t)?
+            let w: [u32] = r.frame.world.words.view_of()[0..INSTANCE_WORDS]
+            assert (w[33] == w[32]) == (k == 0)
+        }
+        r.close(g)
+    }
+}
+
+test "when pose and mesh do not fit for four seconds one line says so, and what to do" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        bring_new(mut r, mut g, jointed(2, 7), two_things(2, 7), t)?
+        bring_new(mut r, mut g, jointed(3, 8), two_things(2, 7), t)?
+        for _ in 0..200 { draw_once(mut r, mut g, two_things(2, 7), t)? }
+        assert r.problems().is_empty()
+        for _ in 0..100 { draw_once(mut r, mut g, two_things(2, 7), t)? }
+        assert r.problems().len() == 1 && r.problems()[0].contains("`quilt.glb` bends by other joints than the pose that it gets") && r.problems()[0].contains("--watch")
+        r.close(g)
+    }
+}
+
+test "without a pose a model stands as its file has it at rest, and does not count as moving" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        // The vertices are in centimetres, as many files have them below an armature that is a hundredth as large.
+        let m = jointed(3, 7)
+        for p in mut m.parts[0].positions { p = p.scale(100.0) }
+        for _ in 0..3 { for row in [math.Vec4.new(0.01, 0.0, 0.0, 0.0), math.Vec4.new(0.0, 0.01, 0.0, 0.0), math.Vec4.new(0.0, 0.0, 0.01, 0.0)] { m.rest.push(row) } }
+        let bare = sack.Scene.new()
+        bare.model(QUILT, sack.Transform3 {})
+        let packed = m.pack(QUILT.path)?
+        for i in 0..6 { assert packed.corner(0, i).x <= 1.001 && packed.corner(0, i).y <= 1.001 }
+        bring_new(mut r, mut g, m, bare, t)?
+        for _ in 0..3 { draw_once(mut r, mut g, bare, t)? }
+        let w = r.frame.world
+        let own: [u32] = w.words.view_of()[0..INSTANCE_WORDS]
+        let first = own[32]
+        let rows = g.read_u32(w.joints, first * 4, 36)?
+        assert first >= (REST * 3).to_u32() && std.f32.from_bits(rows[0]) == 0.01
+        assert std.f32.from_bits(rows[5]) == 0.01 && std.f32.from_bits(rows[10]) == 0.01 && std.f32.from_bits(rows[12]) == 0.01
+        // Three metres wide and one high, and half as much again because it may bend.
+        assert (w.balls[0].w - math.Vec2.new(1.5, 0.5).length() * 1.5).abs() < 0.001
+        assert !is_bent(own)
+        // A pose that is there counts as before.
+        let s = sack.Scene.new()
+        s.model(QUILT, sack.Transform3 {})
+        s.bend(moved_pose(3, 5.0), 7)
+        draw_once(mut r, mut g, s, t)?
+        assert is_bent(r.frame.world.words.view_of()[0..INSTANCE_WORDS])
+        r.close(g)
+    }
+}
+
+test "a model that grows with each save takes no more room than three versions of it" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        bring_new(mut r, mut g, quilt(5000, 8), hall(), t)?
+        let before = r.frame.world.used_vertices
+        for k in 1..200u64 {
+            bring_new(mut r, mut g, quilt(5000 + k, 8), hall(), t)?
+            let _ = r.take_spent()
+            assert r.frame.world.used_vertices < before + 3 * 5200 * 4 && r.frame.world.rooms.len() <= 2
+        }
+        // And one that becomes small gives the end back.
+        for _ in 0..3 { bring_new(mut r, mut g, quilt(1, 8), hall(), t)? }
+        assert r.frame.world.used_vertices < before
+        r.close(g)
+    }
+}
+
+test "free rooms that touch become one, whatever the order in which they are given back" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let w = World.open(mut g)?
+        let start = (w.used_vertices, w.used_indices)
+        for order in [[0u64, 1, 2, 3], [3, 1, 0, 2], [1, 3, 2, 0], [2, 0, 3, 1]] {
+            let rooms: Vec<Room> = []
+            for k in 0..4u64 {
+                rooms.push(Room { first_vertex: w.used_vertices, vertices: 10 + k, first_index: w.used_indices, indices: 30 + k })
+                w.used_vertices += (10 + k).to_u32()
+                w.used_indices += (30 + k).to_u32()
+            }
+            // Somebody behind them holds the end.
+            let last = Room { first_vertex: w.used_vertices, vertices: 5, first_index: w.used_indices, indices: 5 }
+            w.used_vertices += 5
+            w.used_indices += 5
+            for k in order { w.free_room(rooms[k]) }
+            assert w.rooms.len() == 1 && w.rooms[0].vertices == 46 && w.rooms[0].indices == 126 && w.rooms[0].first_vertex == start.0
+            // Two take their places in it, and no vertex belongs to both.
+            let .Some(a) = w.take_room(20, 40) else { assert false; return }
+            let .Some(b) = w.take_room(26, 86) else { assert false; return }
+            assert a.first_vertex == start.0 && b.first_vertex == start.0 + 20 && b.first_index == start.1 + 40 && w.rooms.is_empty()
+            assert w.take_room(1, 1).is_none()
+            w.free_room(b)
+            w.free_room(a)
+            w.free_room(last)
+            assert w.rooms.is_empty() && (w.used_vertices, w.used_indices) == start
+        }
+        w.close(g)
+    }
+}
+
+/// Two parts with so many squares.
+priv fn two_parts(a: u64, b: u64) -> Model {
+    let m = quilt(a, 4)
+    m.parts.push(quilt(b, 4).parts[0].clone())
+    m
+}
+
+test "a version that is gone is read back as nothing, also when its room holds another one" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        for (a, b) in [(1500u64, 10u64), (1500, 10), (1500, 10), (10, 1500)] { bring_new(mut r, mut g, two_parts(a, b), hall(), t)? }
+        let w = r.frame.world
+        let now = w.names.lookup(QUILT.path) ?? 0
+        assert w.replaced.len() == 3 && w.replaced[2].by == now
+        for x in w.replaced { assert w.read_back(g, x.model)?.parts() == 0 }
+        let p = w.read_back(g, now)?
+        assert p.parts() == 2 && p.triangles(0) == 20 && p.triangles(1) == 3000
+        r.close(g)
+    }
+}
+
+test "two forms of one file that become whole in the same frame show the second, and the pictures of the first go" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        for k in 0..10u64 {
+            // In turns at once, and a small one that catches up with a large one.
+            r.copy_per_frame = 1 << 20
+            r.bring_model(QUILT.path, quilt(if k % 2 == 0 { 3 } else { 60_000 }, 64).pack(QUILT.path)?)
+            if k % 2 == 1 { draw_once(mut r, mut g, hall(), t)? }
+            r.bring_model(QUILT.path, quilt(5 + k, 8).pack(QUILT.path)?)
+            while r.arriving() > 0 { draw_once(mut r, mut g, hall(), t)? }
+            draw_once(mut r, mut g, hall(), t)?
+            let w = r.frame.world
+            assert w.pieces[w.models[w.names.lookup(QUILT.path) ?? 0].first].indices == ((5 + k) * 6).to_u32() && w.old_textures.is_empty()
+            let _ = r.take_spent()
+        }
+        // The same for an image.
+        for side in [4u32, 8] { r.bring_image("sign.png", side, side, Vec.filled((side * side * 4).to_u64(), 90))? }
+        let s = hall()
+        let _ = s.image(sack.Image { path: "sign.png" })
+        for _ in 0..3 { draw_once(mut r, mut g, s, t)? }
+        assert r.frame.images.get_view("sign.png") is .Some(x) && x.width == 8
+        r.close(g)
+    }
+}
+
+test "two saves of a skeleton in a row leave the thing as it stood until the last one is whole" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        bring_new(mut r, mut g, jointed(2, 7), two_things(2, 7), t)?
+        draw_once(mut r, mut g, two_things(2, 7), t)?
+        bring_new(mut r, mut g, jointed(3, 8), two_things(2, 7), t)?
+        draw_once(mut r, mut g, two_things(2, 7), t)?
+        // The poses are for the third version already, and its mesh is on its way.
+        for _ in 0..5 {
+            draw_once(mut r, mut g, two_things(4, 9), t)?
+            assert stands_by(r, g)? == [(2u64, 0.0f32), (2, 100.0)]
+        }
+        bring_new(mut r, mut g, jointed(4, 9), two_things(4, 9), t)?
+        draw_once(mut r, mut g, two_things(4, 9), t)?
+        assert stands_by(r, g)? == [(4u64, 0.0f32), (4, 100.0)] && r.frame.world.replaced.len() == 2
+        r.close(g)
+    }
+}
+
+test "a model that nobody has is a pink box, also when the game has a box of its own" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let t = small_picture(mut g)?
+        for n in 1..4u64 {
+            r.add_model(mut g, sack.BOX.path, quilt(n, 4))?
+            let s = sack.Scene.new()
+            s.model(sack.Model { path: "nobody.glb" }, sack.Transform3 {})
+            s.model(sack.BOX, sack.Transform3 {})
+            draw_once(mut r, mut g, s, t)?
+            let w = r.frame.world
+            let (lost, own) = (w.words[28].to_u64(), w.words[INSTANCE_WORDS + 28].to_u64())
+            assert r.missing() == ["nobody.glb"] && w.pieces_of(lost).1 == 1 && w.pieces[w.models[lost].first].indices == 36
+            assert w.pieces[w.models[own].first].indices == (n * 6).to_u32()
+        }
+        r.close(g)
+    }
+}

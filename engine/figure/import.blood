@@ -1,0 +1,124 @@
+/// From a glTF model to a skeleton, its clips and its skin, for a game that animates a character by itself.
+/// `figure.step` uses it too.
+namespace figure
+
+/// A character as it comes from a file. Nothing in it is animated yet: a game says which clips loop, finds
+/// the steps, and makes an `anim.Rig` of it.
+pub struct Import {
+    pub skeleton: anim.Skeleton
+    pub clips: Vec<anim.ClipSource> = []
+    /// Every mesh of the character in one list, in the pose that its skin was made in.
+    pub vertices: Vec<anim.Vertex> = []
+    pub uvs: Vec<math.Vec2> = []
+    /// Three for each triangle.
+    pub indices: Vec<u32> = []
+    /// `assets.Bones.mark` of the skeleton. It goes into `sack.Joints.of`, so that nobody bends another mesh with it.
+    pub mark: u64 = 0
+}
+
+/// Reads the character of a model, over all its skins. Its joints have the numbers of `assets.Model.bones`, so what
+/// `anim` makes for them also bends the model that the renderer shows.
+pub fn import(model: assets.Model) -> Import fails { anim.Error } {
+    let bones = model.bones()
+    let out = read(model, bones)?
+    // The meshes with a skin come first, and the rigid ones after them.
+    for rigid in [false, true] {
+        for i in 0..model.nodes.len() {
+            let .Some(mesh) = model.nodes[i].mesh else { continue }
+            if model.nodes[i].skin.is_none() != rigid { continue }
+            // A rigid mesh outside the skeleton is something else in the file.
+            let follows = bones.of_mesh(i.to_u32())
+            if rigid && follows.is_none() { continue }
+            for s in model.meshes[mesh.to_u64()].surfaces { out.add_surface(s, bones, model.nodes[i].skin, follows) }
+        }
+    }
+    if out.skeleton.mesh_problem(out.vertices) is .Some(why) { fail anim.Error { why } }
+    out
+}
+
+/// `import` without the meshes, which the renderer has.
+fn read(model: assets.Model, bones: assets.Bones) -> Import fails { anim.Error } {
+    if model.skins.is_empty() { fail anim.Error { why: "the model has no skin: export the character with its skeleton" } }
+    // By node, the joint it becomes.
+    let joint_of: Vec<Option<u32>> = Vec.filled(model.nodes.len(), .None)
+    let joints: Vec<anim.Joint> = []
+    for k in 0..bones.all.len() {
+        let b = bones.all[k]
+        let n = model.nodes[b.node.to_u64()]
+        if !b.again { joint_of[b.node.to_u64()] = .Some(k.to_u32()) }
+        let rest = if b.again { anim.Transform.IDENTITY } else { anim.Transform { pos: n.translation, rotation: n.rotation, scale: n.scale } }
+        // What no mesh hangs on needs no way back, and it may have none: a size of 0 hides a weapon.
+        joints.push(anim.Joint { name: free_name(if n.name.is_empty() { "node $k" } else { n.name.clone() }) { x => joints.any({ j => j.name == x }) }, parent: b.parent, rest, inverse_bind: .Some(anim.Matrix.from_mat4(b.inverse_bind ?? math.Mat4.IDENTITY)) })
+    }
+    let out = Import { skeleton: anim.Skeleton.build(joints)?, mark: bones.mark }
+    for k in 0..model.clips.len() {
+        let c = clip_of(model.clips[k], joint_of)
+        c.name = free_name(if c.name.is_empty() { "clip ${k + 1}" } else { c.name.clone() }) { n => out.clips.any({ x => x.name == n }) }
+        out.clips.push(c)
+    }
+    out
+}
+
+/// The clip called `name`. The refusal lists the names that the file has.
+pub fn Import.clip(c: Import, name: str) -> anim.ClipSource fails { anim.Error } {
+    if c.clips.find_index({ x => x.name == name }) is .Some(i) { return c.clips[i].clone() }
+    fail anim.Error { why: "the file has no clip `$name`: it has ${std.text.join([x.name.clone() for x in c.clips], ", ")}" }
+}
+
+/// The clip called `name` as one that loops, or plays once, with the marks and the speed of its steps.
+/// Then it carries the character, and its feet can be held. `root` is the top joint.
+pub fn Import.walk_clip(c: Import, name: str, feet: [anim.Foot], root: u32, loops: bool = true) -> anim.ClipSource fails { anim.Error } {
+    let source = c.clip(name)?
+    source.loops = loops
+    let gait = anim.find_steps(source, c.skeleton, feet)?
+    source.take_gait(gait, c.skeleton, root)?
+    source
+}
+
+/// `name`, or `name (2)` when that is taken, and so on. glTF allows nodes and clips without a name and several with the same.
+priv fn free_name(name: str, taken: (str) -> bool) -> str {
+    if !taken(name) { return name.clone() }
+    let i: u64 = 2
+    while taken("$name ($i)") { i += 1 }
+    "$name ($i)"
+}
+
+/// A clip with the tracks that move a joint of the character. A pose without a length lasts a moment.
+priv fn clip_of(c: assets.Clip, joint_of: [Option<u32>]) -> anim.ClipSource {
+    let out = anim.ClipSource { name: c.name.clone(), seconds: std.f32.max(c.duration, 1.0 / 60.0) }
+    for t in c.tracks {
+        let .Some(joint) = joint_of[t.node.to_u64()] else { continue }
+        let target = match t.property {
+            .Translation => anim.Target.Pos(joint)
+            .Rotation => anim.Target.Rotation(joint)
+            .Scale => anim.Target.Scale(joint)
+            // The meshes of this example do not change their shape.
+            .Weights => continue
+        }
+        let curve = match t.curve { .Step => anim.Curve.Step, .Linear => anim.Curve.Linear, .Cubic => anim.Curve.Cubic }
+        out.tracks.push(anim.Track { target, times: t.times.clone(), values: t.values.clone(), curve })
+    }
+    out
+}
+
+priv fn Import.add_surface(mut out: Import, s: assets.Surface, bones: assets.Bones, skin: Option<u32>, follows: Option<(u32, math.Mat4)>) {
+    if s.topology != .Triangles { return }
+    let first = out.vertices.len().to_u32()
+    for i in 0..s.positions.len() {
+        let v = anim.Vertex { pos: s.positions[i], normal: s.normals[i] }
+        if skin is .Some(k) {
+            if s.joints.len() > i {
+                let w = s.weights[i]
+                for n in 0..4u64 { v.joints[n] = bones.of_joint(k, s.joints[i][n]) }
+                v.weights = [w.x, w.y, w.z, w.w]
+            }
+        } else if follows is .Some((bone, place)) {
+            v.joints = [bone, 0, 0, 0]
+            v.pos = place.transform_point3(s.positions[i])
+            v.normal = place.transform_vector3(s.normals[i]).normalize_or_zero()
+        }
+        out.vertices.push(v)
+        out.uvs.push(if s.uv0.len() > i { s.uv0[i] } else { math.Vec2.ZERO })
+    }
+    for i in s.indices { out.indices.push(first + i) }
+}

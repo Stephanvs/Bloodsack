@@ -7,11 +7,13 @@ one. The right text must be in the file exactly once, so a row that has gone sta
 are those of the packages themselves. They run once without any fault first, and must all pass. The exit code is 1
 when a fault went unnoticed. `--rules` plants only the faults that the lives of `rules_tests.blood` have to find alone.
 """
-import os, re, shutil, subprocess, sys, tempfile
+import glob, os, re, shutil, signal, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 A, P, J, B = "engine/assets/", "engine/png/png.blood", "engine/jpeg/jpeg.blood", "engine/bc/"
 SUITES = ["engine/assets", "engine/bc", "engine/png", "engine/jpeg"]
+# The same without the lives, which take minutes. A fault of FAULTS has to be found by a small test.
+SMALL = [p.replace(os.sep, "/") for p in sorted(glob.glob("engine/assets/*_tests.blood")) if not p.endswith("rules_tests.blood")] + SUITES[1:]
 FAULTS = [
     # Pictures and their smaller sizes
     ("even sRGB mips are half as bright again", A + "texture.blood", "to_srgb(t, light * 0.25)", "to_srgb(t, light * 0.5)"),
@@ -58,7 +60,24 @@ FAULTS = [
     ("a store waits for a later step after it went back", A + "store.blood", "    if tick != a.tick {\n", "    if tick > a.tick {\n"),
     ("what is loaded ahead and has no room is missing", A + "store.blood", ".Waiting => if may_come(a, at) { .Some(\"\") } else { .None }", ".Waiting => if may_come(a, at) { .Some(\"\") } else { .Some(\"has no room\") }"),
     ("a picture is left out for a model that is not in the list", A + "store.blood", "lack_of(a, k.to_u64()).is_some() { continue }", "!has_value(a.entries[k.to_u64()]) { continue }"),
-    ("a file that waits for room is not looked at", A + "store.blood", "(has_value(e) || failed || waits)", "(has_value(e) || failed)"),
+    ("watch: a file that somebody is still writing is loaded at once", A + "store.blood", "        if hash == look.now {\n            note_again", "        if hash != look.now {\n            note_again"),
+    ("watch: a file that goes on changing counts as written", A + "store.blood", "        if hash == look.now {\n            note_again", "        if look.now != 0 {\n            note_again"),
+    ("watch: a file that is being written holds up the others", A + "store.blood", "        if a.looks.count({ l => l.now == 0 }) >= LOOKS * 4 { break }\n", "        if a.looks.len() >= LOOKS { break }\n"),
+    ("watch: a file that cannot be read counts as a changed one", A + "store.blood", "        if hash == 0 || !a.is_behind(look.path, hash) { continue }", "        if !a.is_behind(look.path, hash) { continue }"),
+    ("watch: a store does not hear that its program watches", A + "store.blood", "    if a.watch || files.is_watched() {", "    if a.watch {"),
+    ("the skins of a model are taken for the first one", A + "types.blood", "    let list = b.skins[skin.to_u64()]\n", "    let list = b.skins[0]\n"),
+    ("a joint that was bound in two poses gets one row", A + "types.blood", " && same_place(is, want) { return k.to_u32() }", " { return k.to_u32() }"),
+    ("a hidden mesh is put at its place of no size", A + "types.blood", "place: if back.is_some() { places[i] } else { math.Mat4.IDENTITY }", "place: places[i]"),
+    ("a model without its pictures asks for them", A + "link.blood", "    if a.entries[at].bare {\n", "    if false {\n"),
+    ("a model never gets the pictures that it was loaded without", A + "store.blood", "        if !is_idle(a, at) { ask(mut a, at) }\n    }\n    a.entries[at].used", "    }\n    a.entries[at].used"),
+    ("watch: two stores that watch take the answers from each other", A + "store.blood", "if a.round.is_empty() && a.frame >= a.next_round {", "if a.round.is_empty() {"),
+    ("watch: a file is loaded again for ever because of an asset that made way", A + "store.blood", "has_value(e) || own_state(a, at) is .Failed { .. } || e.wanted && !may_come(a, at)", "true"),
+    ("watch: a picture that waits for room has its model loaded for ever", A + "store.blood", "    a.entries[at].sources = []\n    a.entries[at].why = .None\n    a.entries[at].instead = .None\n    a.entries[at].refused = 0\n", "    a.entries[at].why = .None\n    a.entries[at].instead = .None\n    a.entries[at].refused = 0\n"),
+    ("watch: a text that was read in the middle is not named", A + "store.blood", "        if l.now > 1 && a.frame < l.since + SOON {", "        if l.now > 2 && a.frame < l.since + SOON {"),
+    ("watch: a text that was read in the middle is named for ever", A + "store.blood", "        if l.now > 1 && a.frame < l.since + SOON {", "        if l.now > 1 {"),
+    ("watch: a store that loads does not look", A + "store.blood", "    a.looks = still\n", "    a.looks = still\n    if a.waiting() > 0 { return }\n"),
+    ("watch: a store that trusts baked files loads one again for ever", A + "store.blood", "    if e.job.number != 0 || a.trust_baked && e.baked { return [] }\n", "    if e.job.number != 0 { return [] }\n"),
+    ("watch: a file that waits for room is not looked at", A + "store.blood", "own_state(a, at) is .Failed { .. } || e.wanted && !may_come(a, at) {", "own_state(a, at) is .Failed { .. } {"),
     ("one large file says that all are large", A + "room.blood", "if count > 0 { sum / count }", "if count > 0 { sum }"),
     ("room that is on its way goes to somebody else", A + "room.blood", "make_room(mut a, at, n + promised, mut pool)", "make_room(mut a, at, n, mut pool)"),
     # Readers that work in steps
@@ -101,7 +120,7 @@ RULES = [
     ("each picture in a model reads the file by itself", S, "priv fn brought_by(a: Assets, at: u64) -> Option<u64> {\n", "priv fn brought_by(a: Assets, at: u64) -> Option<u64> {\n    if a.frame < 1_000_000_000 { return .None }\n"),
     ("what nobody asks for is reported", S, "        let told = lines.any({ x => x.is_some() }) && is_told(a, i)\n", "        let told = lines.any({ x => x.is_some() })\n"),
     ("a picture that nobody needs is read again after a change", S, "if is_needed(a, at) { ask(mut a, at) } else { drop_value(mut a, at) }", "ask(mut a, at)"),
-    ("a picture that was taken out of a model goes on being read", A + "link.blood", "(m.1 >= lies_here.len() || !lies_here[m.1]) { drop_value(mut a, i) }", "(m.1 >= lies_here.len() || !lies_here[m.1]) { a.idle_at = .None }"),
+    ("a picture that was taken out of a model goes on being read", A + "link.blood", "(m.1 >= lies_here.len() || !lies_here[m.1]) { drop_value(mut a, i) }", "(m.1 >= lies_here.len() || !lies_here[m.1]) { a.entries[i].since = 0 }"),
     ("all files of unknown size are asked for at once", R, "a.entries[at].need == 0 && unknown >= unknown_at_once(a.limit)", "a.entries[at].need == 0 && unknown >= 1000"),
     ("bytes need three times their size", A + "loader.blood", "        .Bytes => l.file\n", "        .Bytes => l.file * 3 + 1024\n"),
     ("a model needs room for arrays that it does not have", A + "gltf.blood", "let given = 12 + (if p.uv0.is_some() { 8 } else { 0 }) + (if p.uv1.is_some() { 8 } else { 0 }) + (if p.color.is_some() { 16 } else { 0 }) + (if p.joints.len() > 0 { 24 } else { 0 })", "let given = 12 + 8 + 8 + 16 + 24"),
@@ -111,12 +130,11 @@ RULES = [
     ("work on a thread never stops to ask for room", A + "load.blood", "    while w.step() { if !known && w.loader.is_sized() { return } }\n", "    while w.step() { if !known && !w.more { return } }\n"),
     ("the pictures that were copied out of a model do not count", A + "loader.blood", " + model_size(g.schema.model) + pictures_in(g.schema.model) }", " + model_size(g.schema.model) }"),
     ("what a fixed step touched falls out of use before the next one", S, "    for i in a.view.clone() {\n", "    for i in a.touched_now.clone() {\n"),
-    ("what is stuck is known only when nothing moves", R, "short > a.sum.room && a.frame", "a.sum.room == 0 && leaving(a) == 0 && a.frame"),
+    ("what is stuck is known only when nothing moves", R, "short > a.sum.room && a.frame", "!a.entries.any({ e => e.touched > 0 && e.touched + std.num.max(a.in_flight, 1) > a.frame + 1 && e.used < a.frame }) && a.frame"),
     ("room that others will give back counts as gone", R, "short > a.sum.room && a.frame", "a.frame"),
     ("work that a thread has is forgotten when its asset is asked for anew", A + "load.blood", "    if a.entries[at].job.out { a.strays.push(", "    if a.entries[at].job.out && a.limit == 1 { a.strays.push("),
     ("what has just made way is loaded again at once", R, "        if !a.entries[at].wanted { continue }\n", ""),
     ("a circle counts as loaded", S, "return if circle_at(a, at) is .Some(way) { State.Failed { why: way } } else { .Ready } }", "return .Ready }"),
-    ("a game that watches its files loads a broken model for ever", A + "load.blood", "            a.entries[i].sources = a.entries[at].sources.clone()\n", ""),
 ]
 
 
@@ -140,7 +158,7 @@ def run_tests(tree, tests, path="", text=""):
 
 def plant(k, row, base):
     what, path, right, wrong = row
-    tests = ["--tag", "rules", "engine/assets"] if row in RULES else SUITES
+    tests = ["--tag", "rules", "engine/assets"] if row in RULES else SMALL
     text = read(path)
     if text.count(right) != 1:
         return what, "STALE: the right text is there %d times in %s" % (text.count(right), path)
@@ -159,6 +177,10 @@ def main():
     jobs = int(args[args.index("--jobs") + 1]) if "--jobs" in args else 3
     rows = [(k, f) for k, f in enumerate(RULES if "--rules" in args else FAULTS + RULES) if only in f[0]]
     bad = 0
+    # Somebody who stops it does not want to be left with the copies.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), lambda *_: sys.exit(1))
     with tempfile.TemporaryDirectory(prefix="planted-") as base, ThreadPoolExecutor(jobs) as pool:
         code, out = run_tests(os.path.join(base, "right"), SUITES)
         if code != 0:

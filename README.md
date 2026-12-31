@@ -39,6 +39,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `workspace.blood` | The workspace root and the pinned compiler version |
 | [`engine/sack/`](engine/sack/package.blood) ([list](docs/api.md)) | The engine package, in the namespace `sack` |
 | [`engine/anim/`](engine/anim/package.blood) ([list](engine/anim/api.md)) | Animation for 2D and 3D: clips, skeletons, blending, state machines, inverse kinematics, sprites. A module in the namespace `anim` |
+| [`engine/figure/`](engine/figure/package.blood) ([list](engine/figure/api.md)) | Characters from glTF files: a component names the clip, one call loads the files and one plays them. Namespace `figure` |
 | [`engine/sound/`](engine/sound/package.blood) ([list](engine/sound/api.md)) | Sound mixed in Blood: voices, buses, effects, sound in space, music. A module in the namespace `sound` |
 | [`engine/assets/`](engine/assets/package.blood) ([list](engine/assets/api.md)) | Loads glTF models, images, sounds and sprite sheets over many frames, and bakes them. Namespace `assets` |
 | [`engine/bc/`](engine/bc/package.blood) ([list](engine/bc/api.md)), [`engine/png/`](engine/png/package.blood) ([list](engine/png/api.md)), [`engine/jpeg/`](engine/jpeg/package.blood) ([list](engine/jpeg/api.md)) | What `assets` stands on: pictures packed for the graphics card, and two readers that stop between rows, so that a large picture does not hold up a frame |
@@ -81,7 +82,9 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/rounds/` | The same modules in a game with a menu, rounds and a result. It shows game states and events |
 | `examples/anim_check/`, `examples/anim_check_cli/` | A headless character and a sprite that exercise `engine/anim`. `anim_check.cli.main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
+| `examples/stroll/` | The shortest game with a character from a downloaded file. `engine/figure` does the work. `blood run --release stroll.cli.main` opens it |
 | `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check. The comment in [`engine/assets/package.blood`](engine/assets/package.blood) shows how a game loads and ships its files |
+| `examples/swap/` | A character whose picture, material, mesh and clip are replaced on the disk while the game shows it. `blood run --release swap.cli.main` does it and saves a picture before and after each |
 | `examples/asset_card/`, `examples/stream_check/` | Assets on a real graphics card, and a flight over 1 GB of pictures and models with 256 MB for everything: `blood run --release asset_check.stream.main` |
 | `examples/clusters_check/`, `examples/clusters_check_cli/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |

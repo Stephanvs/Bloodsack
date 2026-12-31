@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 69 types and 116
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 120
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -90,10 +90,15 @@ pub struct Assets {
     /// it is newer. Where there is no source, as in a player's copy, the baked file is used as it is.
     @sack.Saved(skip: "a setting of the store that runs")
     pub trust_baked: bool = false
-    /// Looks for files that changed while the game runs, and loads them again. For development. `exchange`
-    /// reads the files of the loaded assets in turn, two in each step, and compares hashes. So a folder of
-    /// 100 files is looked through in a second, and a change shows up without any help from the system. It looks at the
-    /// sources, and not at baked files. After a bake call `reload` or start the game again.
+    /// Looks for files that changed while the game runs, and loads them again. For development. A program that was started
+    /// with `--watch` does so with every store, and needs no `watch`.
+    ///
+    /// `exchange` asks for the checksums of the files behind the loaded assets in turn, two in each step. So a folder of 100
+    /// files is looked through in a second. A file that somebody is still writing is left alone until it holds the same for
+    /// some steps, because half a text is a text too. When one changes again soon after that, `problems` says so for a while.
+    /// It looks at the sources, and not at baked files. After a bake call `reload` or start the game again.
+    ///
+    /// A run in which a file was loaded again cannot be played back, because no folder has both forms of it.
     @sack.Saved(skip: "a setting of the store that runs")
     pub watch: bool = false
     /// The most memory the assets may take, in bytes, with the files that are being read. 0 is no limit.
@@ -145,10 +150,18 @@ pub fn Assets.named(name: str) -> Assets
 /// Forgets the calls that were refused, for a tool that has shown them.
 pub fn Assets.clear_problems(mut a: Assets)
 
+/// What `load` loads with an asset.
+pub struct LoadHow {
+    /// The pictures that a model shows. A game that only takes the joints and the clips of a character leaves them out:
+    /// `store.load<assets.Model>("hero.glb", pictures: false)`. The model is then `Ready` as soon as its own file is read,
+    /// and `texture` finds nothing. When anybody else asks for the same model with its pictures, they come too.
+    pub pictures: bool = true
+}
+
 /// Asks for the asset at `path`, and gives its handle at once. Asking again for the same path and
 /// type gives the same handle and loads nothing twice. A path starts at the asset folder and has `/`
 /// between folders. Any other path is refused, and `state` says why.
-pub fn Assets.load<T: Asset>(mut a: Assets, path: str) -> Handle<T>
+pub fn Assets.load<T: Asset>(mut a: Assets, path: str, how: LoadHow = LoadHow {}) -> Handle<T>
 
 /// Asks for a file by its name alone, for a tool that has a folder and no program, such as one that bakes. `kind_of`
 /// tells what it is. Text is taken as bytes, because nobody has said that the game reads it as text: a licence may
@@ -340,6 +353,47 @@ pub fn Node.matrix(n: Node) -> math.Mat4
 
 /// The world matrix of every node in its rest pose, by node index.
 pub fn Model.world_matrices(m: Model) -> Vec<math.Mat4>
+
+/// One bone of `Bones`: a node of the model, and how a mesh hangs on it.
+@derive(Copy)
+pub struct Bone {
+    pub node: u32
+    /// The place in the list of the bone it hangs on.
+    pub parent: Option<u32> = .None
+    /// It is the same joint as `parent` once more, for a mesh that was bound to it in another pose. It moves with it.
+    pub again: bool = false
+    /// From the mesh to this bone in the pose that the mesh was made in. `.None` for a node that no mesh hangs on.
+    pub inverse_bind: Option<math.Mat4> = .None
+}
+
+/// The one skeleton of a model, over all its skins, with a number for each bone. An animation makes a row for each, and
+/// `of_joint` and `of_mesh` say which of them move a mesh. Whoever bends a model and whoever shows it take the numbers
+/// from here, so they mean the same bones.
+pub struct Bones {
+    pub all: Vec<Bone> = []
+    /// Differs between models whose bones have other names, other parents or other bind matrices. Never 0.
+    pub mark: u64 = 0
+    // private state
+}
+
+/// The bone of joint `joint` of a skin, as `Surface.joints` names it.
+pub fn Bones.of_joint(b: Bones, skin: u32, joint: u16) -> u32
+
+/// The bone that a mesh without weights follows, such as a cape or a sword, and the matrix that puts its vertices where that
+/// bone takes them from. `.None` for a node outside of the skeleton.
+pub fn Bones.of_mesh(b: Bones, node: u32) -> Option<(u32, math.Mat4)>
+
+/// The skeleton of the model. Empty without a skin.
+///
+/// The joints of the skins come first, those of the first skin in its own order. A joint that several skins name is one bone,
+/// and one more for each other bind matrix that it has. After them come the nodes above and between them, and the nodes in
+/// the skeleton that carry a mesh of their own. Such a mesh has no weights. It follows its node, as if every vertex had that
+/// one joint.
+pub fn Model.bones(m: Model) -> Bones
+
+/// The rows that show the model as its file has it at rest, three for each bone: what a renderer takes when nobody bends the
+/// model. Without them a mesh stands in the space that it was bound in, which for many files is a hundred times too large.
+pub fn Bones.at_rest(b: Bones, m: Model) -> Vec<math.Vec4>
 
 /// Geometry that one node draws. Each surface has one material.
 @derive(Eq)

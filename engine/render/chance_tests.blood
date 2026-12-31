@@ -1,0 +1,187 @@
+/// Files that are replaced by chance while a game shows them, a few in each frame. After every picture the buffers on the card
+/// are read back and compared with what the files held.
+namespace render
+
+/// What a file holds: a number that its first vertex carries, squares of each part, its skeleton (0 is a rigid model), and its picture.
+priv struct Saved { mark: u32, squares: Vec<u64>, skeleton: u64 = 0, joints: u16 = 0, side: u32 = 0, rest: bool = false }
+
+priv fn model_of(f: Saved) -> Model {
+    let m = Model { parts: [] }
+    m.skeleton = f.skeleton
+    for k in 0..f.squares.len() {
+        let p = quilt(f.squares[k], 4).parts[0].clone()
+        for v in mut p.positions { v = v.add(math.Vec3.new(0.0, 0.0, f.mark.to_f32() + k.to_f32() * 0.25)) }
+        if f.joints > 0 {
+            for i in 0..p.positions.len() {
+                p.joints.push([(i % f.joints.to_u64()).to_u16(), 0, 0, 0])
+                p.weights.push(math.Vec4.X)
+            }
+        }
+        p.material = k.to_u32()
+        m.parts.push(move p)
+        m.materials.push(if f.side > 0 { Material { color_map: .Some(k.to_u32()) } } else { Material {} })
+        if f.side > 0 { m.pictures.push(Picture { width: f.side, height: f.side, rgba: Vec.filled((f.side * f.side * 4).to_u64(), 200) }) }
+    }
+    if f.rest { for _ in 0..f.joints { for row in [math.Vec4.new(1.0, 0.0, 0.0, 7.0), math.Vec4.Y, math.Vec4.Z] { m.rest.push(row) } } }
+    m
+}
+
+/// Says what is wrong with model `id` when it should hold `f`.
+priv fn fault_in(r: Renderer, g: gpu.Gpu, id: u64, f: Saved) -> str needs { gpu.Driver } fails { gpu.Error } {
+    let w = r.frame.world
+    let (first, count) = w.pieces_of(id)
+    if count != f.squares.len() { return "model $id has $count pieces and not ${f.squares.len()}" }
+    for k in 0..count {
+        let x = w.pieces[first + k]
+        if x.indices.to_u64() != f.squares[k] * 6 { return "piece $k has ${x.indices} indices" }
+        let n = f.squares[k]
+        for q in [0u64, n / 2, n - 1] {
+            let ids = g.read_u32(w.indices, x.first_index + (q * 6).to_u32(), 6)?
+            let b = (q * 4).to_u32()
+            if ids != [b, b + 1, b + 2, b, b + 2, b + 3] { return "piece $k square $q has indices ${ids}" }
+            let v = g.read_f32(w.vertices, (x.base_vertex.to_u32() + b) * 8, 3)?
+            if v[0] != q.to_f32() || v[2] != f.mark.to_f32() + k.to_f32() * 0.25 { return "piece $k square $q is at ${v[0]} ${v[2]} and should have mark ${f.mark}" }
+            if f.joints > 0 {
+                let j = g.read_u32(w.bends, (x.base_vertex.to_u32() + b + 1) * 2, 1)?
+                if j[0] & 0xFF != ((b + 1) % f.joints.to_u32()) { return "piece $k square $q hangs on joint ${j[0] & 0xFF}" }
+            }
+        }
+    }
+    ""
+}
+
+const PATHS: [str; 5] = ["a.glb", "b.glb", "c.glb", "d.glb", "a again.glb"]
+
+@timeout(ms: 300000)
+test "whatever is saved, each thing shows a version that fits its pose, or stands as it stood, and no two models overlap" {
+    let (shown_new, held_old, faults, most_rooms, saves, waits): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    provide { gpu.Sim, Engine } {
+        for seed in 0..16u64 {
+            let rng = sack.Rng.seeded(seed)
+            let g = gpu.simulated()
+            defer g.close()
+            let r = Renderer.open(mut g)?
+            let t = small_picture(mut g)?
+            // Files that are whole on the card, by path, oldest first, and those that wait.
+            let there: Map<u64, Vec<Saved>> = Map.new()
+            let queue: Vec<(u64, Saved)> = []
+            // The skeleton that the poses of each path are for, and how many joints it has.
+            let pose: Vec<(u64, u16)> = Vec.filled(PATHS.len(), (0u64, 0u16))
+            let lag: Vec<u64> = Vec.filled(PATHS.len(), 0)
+            let latest: Vec<(u64, u16)> = Vec.filled(PATHS.len(), (0u64, 0u16))
+            let mark: u32 = 0
+            // What each thing showed in the last picture, and how far its first joint was moved.
+            let stood: Map<u64, (u64, f32)> = Map.new()
+            for step in 0..140u64 {
+                let stands: Map<u64, (u64, f32)> = Map.new()
+                for _ in 0..(if rng.below(3) == 0 { rng.below(3) } else { 0 }) {
+                    let which = rng.below(PATHS.len())
+                    mark += 1
+                    let f = Saved { mark, squares: [] }
+                    for _ in 0..1 + rng.below(3) { f.squares.push(if rng.below(12) == 0 { 1000 + rng.below(30000) } else { 1 + rng.below(60) }) }
+                    if which >= 2 && rng.below(6) != 0 {
+                        f.skeleton = 1 + rng.below(4)
+                        f.joints = (f.skeleton + 1).to_u16()
+                        f.rest = rng.chance(0.5)
+                    }
+                    if rng.chance(0.5) { f.side = [4u32, 8, 64, 1024][rng.below(4)] }
+                    saves += 1
+                    if rng.below(8) == 0 {
+                        r.add_model(mut g, PATHS[which], model_of(f))?
+                        let list = there.remove(which) ?? []
+                        list.push(f.clone())
+                        there.insert(which, move list)
+                    } else {
+                        r.bring_model(PATHS[which], model_of(f).pack(PATHS[which])?)
+                        queue.push((which, f.clone()))
+                    }
+                    latest[which] = (f.skeleton, f.joints)
+                    lag[which] = rng.below(12)
+                }
+                // The store has the file some frames earlier or later than the card.
+                for i in 0..PATHS.len() { if lag[i] > 0 { lag[i] -= 1 } else { pose[i] = latest[i] } }
+                let s = sack.Scene.new()
+                s.model(sack.GROUND, sack.Transform3 {})
+                let draws: Vec<(u64, u64)> = []
+                for i in 0..PATHS.len() {
+                    if step % 40 > 30 && i == 3 { continue }
+                    for k in 0..1 + (seed + i) % 4 {
+                        s.model(sack.Model { path: PATHS[i].clone() }, sack.Transform3 { pos: math.Vec3.new(k.to_f32(), i.to_f32(), 0.0) }, key: 100 * i + k + 1)
+                        if pose[i].0 != 0 { s.bend(moved_pose(pose[i].1.to_u64(), 1000.0 * i.to_f32() + 10.0 * k.to_f32() + pose[i].0.to_f32()), pose[i].0) }
+                        draws.push((100 * i + k + 1, i))
+                    }
+                }
+                if (try draw_once(mut r, mut g, s, t)) is .Err(e) { faults += 1; let _ = dbg("seed $seed step $step: could not ${e.what}: ${e.why}"); break }
+                let done = queue.len() - r.arriving()
+                for _ in 0..done {
+                    let (which, f) = queue.try_remove(0) ?? continue
+                    let list = there.remove(which) ?? []
+                    list.push(f)
+                    there.insert(which, move list)
+                }
+                let w = r.frame.world
+                most_rooms = std.num.max(most_rooms, w.rooms.len())
+                for slot in 0..w.count {
+                    let own: [u32] = w.words.view_of()[slot * INSTANCE_WORDS..(slot + 1) * INSTANCE_WORDS]
+                    let .Some(at) = draws.find_index({ d => d.0 == own[30].to_u64() }) else { continue }
+                    if own[31] != 0 { continue }
+                    let which = draws[at].1
+                    let id = own[28].to_u64()
+                    let moved = if w.models[id].bends && own[32] != 0 { g.read_f32(w.joints, own[32] * 4, 4)?[3] } else { 0.0 }
+                    stands.insert(own[30].to_u64(), (id, moved))
+                    let list = there.lookup(which) ?? []
+                    if list.is_empty() {
+                        if id > 1 { faults += 1; let _ = dbg("seed $seed step $step: ${PATHS[which]} shows model $id and never came") }
+                        continue
+                    }
+                    let newest = list[list.len() - 1].clone()
+                    let bad = fault_in(r, g, id, newest) catch { e => "could not ${e.what}: ${e.why}" }
+                    let p = pose[which]
+                    if newest.skeleton == 0 || p.0 == newest.skeleton || p.0 == 0 {
+                        if !bad.is_empty() { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: ${PATHS[which]} (pose ${p.0}, file ${newest.skeleton}): $bad") } }
+                        shown_new += 1
+                    } else {
+                        // Any version before it that fits the pose.
+                        let fits = bad.is_empty()
+                        for f in list { if f.skeleton == p.0 && (fault_in(r, g, id, f) catch { _ => "unreadable" }).is_empty() { fits = true; held_old += 1 } }
+                        // Or the one that it showed, just as it stood, while pose and mesh are for two other versions.
+                        let held = w.models[w.names.lookup(PATHS[which]) ?? 0].older == .Some(id)
+                        if held && !fits {
+                            waits += 1
+                            fits = if stood.lookup(own[30].to_u64()) is .Some(x) { x.0 != id || x.1 == moved } else { true }
+                        }
+                        if !fits { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: ${PATHS[which]} (pose ${p.0}, file ${newest.skeleton}) shows model $id, which is neither: $bad") } }
+                    }
+                    // The rows that a vertex may read belong to this thing, or are those at rest.
+                    if w.models[id].bends {
+                        let row = g.read_f32(w.joints, own[32] * 4, 4)?
+                        let good = own[32] == 0 || row[3] == 7.0 || (row[3] / 1000.0).to_u64() == which && ((row[3] / 10.0).to_u64() % 100) == own[30].to_u64() % 100 - 1
+                        if !good { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: ${PATHS[which]} thing ${own[30]} stands by a row that moves by ${row[3]}") } }
+                        if own[32] != 0 && own[33] == 0 { faults += 1; let _ = dbg("no last rows") }
+                        if is_bent(own) && w.models[id].skeleton != 0 && row[3] != 7.0 && (row[3] % 10.0).to_u64() != w.models[id].skeleton { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: skeleton ${w.models[id].skeleton} in a pose of ${row[3]}") } }
+                    }
+                }
+                stood = move stands
+                // Every vertex below the end belongs to one model, to one that arrives, or to one free room.
+                let spans: Vec<(u64, u64, u64, u64)> = []
+                for m in w.models { if m.count > 0 && m.room.vertices > 0 { spans.push((m.room.first_vertex.to_u64(), m.room.vertices, m.room.first_index.to_u64(), m.room.indices)) } }
+                for m in w.rooms { spans.push((m.first_vertex.to_u64(), m.vertices, m.first_index.to_u64(), m.indices)) }
+                for a in r.queue { if a.at.part > 0 { spans.push((a.at.room.first_vertex.to_u64(), a.at.room.vertices, a.at.room.first_index.to_u64(), a.at.room.indices)) } }
+                spans.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.2 != b.2 { a.2.cmp(b.2) } else { (a.1 + a.3).cmp(b.1 + b.3) } }
+                let (v, i): (u64, u64) = (0, 0)
+                for x in spans {
+                    if x.0 != v || x.2 != i { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: a gap or an overlap at vertex ${x.0} index ${x.2}, expected $v $i") } }
+                    v = x.0 + x.1
+                    i = x.2 + x.3
+                }
+                if v != w.used_vertices.to_u64() || i != w.used_indices.to_u64() { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: the end is at $v $i, and used says ${w.used_vertices} ${w.used_indices}") } }
+            }
+            let _ = r.take_spent()
+            r.close(g)
+        }
+    }
+    // Each kind of picture came up often.
+    let often = saves > 500 && shown_new > 10_000 && held_old > 500 && waits > 10 && most_rooms < 40
+    if faults > 0 || !often { let _ = dbg("$faults faults, $saves saves, $shown_new newest shown, $held_old older held, $waits as they stood, at most $most_rooms free rooms") }
+    assert faults == 0 && often
+}

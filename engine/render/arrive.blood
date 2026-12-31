@@ -22,6 +22,11 @@ pub struct Packed {
     priv thin: Vec<Thin>
     /// For each material.
     priv means: Vec<Mean>
+    /// `Model.rest`, and empty when that moves nothing.
+    priv rest: Vec<math.Vec4>
+    priv skeleton: u64
+    /// Rows that a pose needs.
+    priv joint_rows: u64
     priv middle: math.Vec3
     priv radius: f32
     priv box: math.Aabb
@@ -43,8 +48,7 @@ priv struct Arrival {
 priv struct Progress {
     part: u64 = 0
     done: u64 = 0
-    first_vertex: u32 = 0
-    first_index: u32 = 0
+    room: Room = Room {}
     textures: Vec<gpu.Texture> = []
 }
 
@@ -66,7 +70,8 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
     m.check(name)?
     let (box, radius) = m.ball()
     let middle = box.center()
-    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], thin: [], means: [], middle, radius, box }
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: 0, middle, radius, box }
+    for i in 0..m.rest.len() { if m.rest[i].distance([math.Vec4.X, math.Vec4.Y, math.Vec4.Z][i % 3]) > 1.0e-5 { out.rest = m.rest.clone(); break } }
     if out.materials.is_empty() { out.materials.push(Material {}) }
     for p in m.parts {
         out.cuts.push(Cut {
@@ -75,6 +80,7 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
         })
         // A bent model leaves its rest pose. Half again as large holds arms and tails that swing out.
         if !p.joints.is_empty() { out.radius = radius * 1.5 }
+        for i in 0..p.joints.len() { for k in p.joints[i] { out.joint_rows = std.num.max(out.joint_rows, k.to_u64() * 3 + 3) } }
         p.pack(mut out.vertices)
         p.pack_joints(mut out.bends)
         for i in p.indices { out.indices.push(i) }
@@ -126,7 +132,7 @@ priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut stag
         if picture is .Some(x) {
             there = move_picture(mut g, mut staging, x, .Image, 1, mut at, mut left, mut whole, name)?
             if there {
-                f.forget_image(mut g, name)
+                f.forget_image(name)
                 let _ = f.images.put(name.clone(), at.textures[0])
                 f.made.push(name.clone())
             }
@@ -144,13 +150,14 @@ priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut stag
     }
     staging.flush(g, mut c)
     for t in whole { c.make_mips(t) }
+    f.world.release_old(mut g)
 }
 
-/// Releases the texture that this package made for an image, before another takes its place.
-priv fn Frame.forget_image(mut f: Frame, mut g: gpu.Gpu, name: str) needs { gpu.Driver } {
+/// Gives up the texture that this package made for an image, before another takes its place.
+priv fn Frame.forget_image(mut f: Frame, name: str) {
     if !f.made.contains(name) { return }
     f.made.retain { x => x != name }
-    if f.images.get_view(name) is .Some(old) { g.release_texture(old.to_owned()) }
+    if f.images.get_view(name) is .Some(old) { f.world.old_textures.push(old.to_owned()) }
 }
 
 /// `grow`, after what is queued for the old buffer has been copied.
@@ -162,6 +169,11 @@ priv fn grow_after(mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging
 
 /// Moves a part of a model. True once all of it has moved.
 priv fn World.move_model(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, p: Packed, mut at: Progress, mut left: u64, mut whole: Vec<gpu.Texture>, name: str) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    // A model that was replaced has left room, which the next version of it mostly fits in.
+    if at.part + at.done == 0 && w.take_room(p.vertices.len() / VERTEX_WORDS, p.indices.len()) is .Some(room) {
+        at.room = room
+        at.part = 1
+    }
     // Room for all of it first, because the next model goes behind it.
     let vertices = w.used_vertices.to_u64() + p.vertices.len() / VERTEX_WORDS
     let indices = w.used_indices.to_u64() + p.indices.len()
@@ -179,8 +191,7 @@ priv fn World.move_model(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut 
         // A model that was added at once since the first step may have taken the room.
         if at.done == 3 && (w.vertices.bytes.to_u64() < vertices * 32 || w.bends.bytes.to_u64() < vertices * 8) { at.done = 0 }
         if at.done == 3 {
-            at.first_vertex = w.used_vertices
-            at.first_index = w.used_indices
+            at.room = Room { first_vertex: w.used_vertices, vertices: p.vertices.len() / VERTEX_WORDS, first_index: w.used_indices, indices: p.indices.len() }
             w.used_vertices = vertices.to_u32()
             w.used_indices = indices.to_u32()
             at.part = 1
@@ -188,14 +199,14 @@ priv fn World.move_model(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut 
         }
         if spread && after != before && after.bytes.to_u64() > LARGE { return false }
     }
-    if at.part == 1 && !move_words(g, mut staging, p.vertices, w.vertices, at.first_vertex.to_u64() * VERTEX_WORDS, mut at, mut left) { return false }
-    if at.part == 2 && !move_words(g, mut staging, p.bends, w.bends, at.first_vertex.to_u64() * 2, mut at, mut left) { return false }
-    if at.part == 3 && !move_words(g, mut staging, p.indices, w.indices, at.first_index.to_u64(), mut at, mut left) { return false }
+    if at.part == 1 && !move_words(g, mut staging, p.vertices, w.vertices, at.room.first_vertex.to_u64() * VERTEX_WORDS, mut at, mut left) { return false }
+    if at.part == 2 && !move_words(g, mut staging, p.bends, w.bends, at.room.first_vertex.to_u64() * 2, mut at, mut left) { return false }
+    if at.part == 3 && !move_words(g, mut staging, p.indices, w.indices, at.room.first_index.to_u64(), mut at, mut left) { return false }
     while at.part - 4 < p.uses.len() {
         let u = p.uses[at.part - 4]
         if !move_picture(mut g, mut staging, p.pictures[u.0.to_u64()], if u.1 { .Colors } else { .Numbers }, at.part - 3, mut at, mut left, mut whole, name)? { return false }
     }
-    w.settle(p, at, name)
+    w.settle(mut g, p, at, name)
     true
 }
 
@@ -273,18 +284,24 @@ pub fn Packed.parts(p: Packed) -> u64 { p.cuts.len() }
 /// Triangles in a part.
 pub fn Packed.triangles(p: Packed, part: u64) -> u64 { p.cuts[part].indices.to_u64() / 3 }
 
-/// Corner `i` of a part, three for each triangle.
+/// Corner `i` of a part at rest, three for each triangle.
 @inline
 pub fn Packed.corner(p: Packed, part: u64, i: u64) -> math.Vec3 {
-    let at = (p.cuts[part].first_vertex + p.indices[p.cuts[part].first_index.to_u64() + i]).to_u64() * VERTEX_WORDS
-    math.Vec3.new(std.f32.from_bits(p.vertices[at]), std.f32.from_bits(p.vertices[at + 1]), std.f32.from_bits(p.vertices[at + 2]))
+    let vertex = (p.cuts[part].first_vertex + p.indices[p.cuts[part].first_index.to_u64() + i]).to_u64()
+    let at = vertex * VERTEX_WORDS
+    let raw = math.Vec3.new(std.f32.from_bits(p.vertices[at]), std.f32.from_bits(p.vertices[at + 1]), std.f32.from_bits(p.vertices[at + 2]))
+    if p.rest.is_empty() || !p.cuts[part].bends { return raw }
+    let (j, w) = (p.bends[vertex * 2], p.bends[vertex * 2 + 1])
+    moved_by(p.rest, [j & 0xFF, (j >> 8) & 0xFF, (j >> 16) & 0xFF, j >> 24], [(w & 0xFF).to_f32(), ((w >> 8) & 0xFF).to_f32(), ((w >> 16) & 0xFF).to_f32(), (w >> 24).to_f32()], raw)
 }
 
 /// Reads a model back from the GPU, for a pass that was not there when it arrived. It waits for the GPU. Only the
 /// triangles come back.
 pub fn World.read_back(w: World, g: gpu.Gpu, model: u64) -> Packed needs { gpu.Driver } fails { gpu.Error } {
     let (first, count) = w.pieces_of(model)
-    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: [], pictures: [], uses: [], thin: [], means: [], middle: w.models[model].middle, radius: w.models[model].radius, box: w.models[model].box }
+    let m = w.models[model]
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: [], pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: m.joint_rows, middle: m.middle, radius: m.radius, box: m.box }
+    for k in 0..m.rest_rows { out.rest.push(math.Vec4.new(w.rests[(m.rest + k) * 4], w.rests[(m.rest + k) * 4 + 1], w.rests[(m.rest + k) * 4 + 2], w.rests[(m.rest + k) * 4 + 3])) }
     for k in first..first + count {
         let x = w.pieces[k]
         let ids = g.read_u32(w.indices, x.first_index, x.indices)?
@@ -292,6 +309,8 @@ pub fn World.read_back(w: World, g: gpu.Gpu, model: u64) -> Packed needs { gpu.D
         for i in ids { most = std.num.max(most, i) }
         out.cuts.push(Cut { first_index: out.indices.len().to_u32(), indices: x.indices, first_vertex: (out.vertices.len() / VERTEX_WORDS).to_u32(), material: 0, bends: x.bends })
         for v in g.read_u32(w.vertices, x.base_vertex.to_u32() * VERTEX_WORDS.to_u32(), (most + 1) * VERTEX_WORDS.to_u32())? { out.vertices.push(v) }
+        // Only a model that stands otherwise than its vertices needs its joints for the place of a corner.
+        if m.rest_rows > 0 { for v in g.read_u32(w.bends, x.base_vertex.to_u32() * 2, (most + 1) * 2)? { out.bends.push(v) } }
         for i in ids { out.indices.push(i) }
     }
     out
@@ -329,7 +348,7 @@ priv fn Packed.mean(p: Packed, picture: Option<u32>, colors: bool) -> [f32; 4] {
 }
 
 /// Lists a model that is whole, so scenes can draw it.
-priv fn World.settle(mut w: World, p: Packed, at: Progress, name: str) {
+priv fn World.settle(mut w: World, mut g: gpu.Gpu, p: Packed, at: Progress, name: str) needs { gpu.Driver } {
     let first = w.pieces.len()
     let first_material = (w.material_words.len() / 24).to_u32()
     let bent = false
@@ -344,15 +363,87 @@ priv fn World.settle(mut w: World, p: Packed, at: Progress, name: str) {
             for u in 0..p.uses.len() { if p.uses[u] == (k, wanted[slot].1) { maps[slot] = at.textures[u] } }
         }
         w.pieces.push(Piece {
-            first_index: at.first_index + cut.first_index, indices: cut.indices, base_vertex: (at.first_vertex + cut.first_vertex).to_i32()
+            first_index: at.room.first_index + cut.first_index, indices: cut.indices, base_vertex: (at.room.first_vertex + cut.first_vertex).to_i32()
             material: first_material + cut.material, bends: cut.bends, two_sided: x.two_sided, mode, cutoff, thin: p.thin[cut.material.to_u64()], alpha: x.color.a
             scale: x.scale, offset: x.offset, maps, mean: p.means[cut.material.to_u64()]
         })
         bent = bent || cut.bends
     }
-    w.models.push(Loaded { first, count: p.cuts.len(), middle: p.middle, radius: p.radius, bends: bent, box: p.box })
-    let _ = w.names.put(name.clone(), w.models.len() - 1)
+    let new = w.models.len()
+    let older: Option<u64> = .None
+    if w.names.lookup(name) is .Some(last) {
+        let m = w.models[last]
+        // Poses for the joints of before are still on their way, so what they fit stays until nobody has one any more.
+        let kept = if m.older is .Some(k) { k } else { last }
+        // The box of the engine stands in for models that are missing, also when a game has another one.
+        let gone = last != MISSING
+        if bent && w.models[kept].bends && w.models[kept].skeleton != 0 && w.models[kept].skeleton != p.skeleton { older = .Some(kept) }
+        if m.older is .Some(k) && older != .Some(k) { w.clear_out(k, new) }
+        if gone && older != .Some(last) { w.clear_out(last, new) }
+    }
+    let rest = w.rests.len() / 4
+    for r in p.rest { for v in [r.x, r.y, r.z, r.w] { w.rests.push(v) } }
+    w.models.push(Loaded { first, count: p.cuts.len(), middle: p.middle, radius: p.radius, bends: bent, box: p.box, room: at.room, skeleton: p.skeleton, joint_rows: p.joint_rows, rest, rest_rows: p.rest.len(), older })
+    let _ = w.names.put(name.clone(), new)
     w.coming.retain { x => x != name }
+}
+
+/// Takes a model away that number `by` has taken the place of. Its pictures go, and the room of its vertices is free for the
+/// next. Whoever keeps something about models learns it from `replaced`.
+fn World.clear_out(mut w: World, model: u64, by: u64) {
+    let old = w.models[model]
+    if old.count == 0 { return }
+    for k in old.first..old.first + old.count { for t in w.pieces[k].maps { if t != w.white && t != w.level && !w.old_textures.contains(t) { w.old_textures.push(t) } } }
+    w.replaced.push(Replaced { model, by, first: old.first, count: old.count })
+    w.models[model].count = 0
+    w.models[model].older = .None
+    w.free_room(old.room)
+}
+
+/// Releases the pictures of what is gone. They may have become whole in this very frame, so what is queued for them has to be
+/// copied first. The card waits for the frames that still read them.
+fn World.release_old(mut w: World, mut g: gpu.Gpu) needs { gpu.Driver } { for t in std.mem.take(mut w.old_textures) { g.release_texture(t) } }
+
+/// A free room for so many vertices and indices: the smallest that holds them. What is left of it stays free.
+fn World.take_room(mut w: World, vertices: u64, indices: u64) -> Option<Room> {
+    let best: Option<u64> = .None
+    for i in 0..w.rooms.len() {
+        if w.rooms[i].vertices < vertices || w.rooms[i].indices < indices { continue }
+        if best is .Some(b) && w.rooms[b].vertices <= w.rooms[i].vertices { continue }
+        best = .Some(i)
+    }
+    let .Some(k) = best else { return .None }
+    let r = w.rooms[k]
+    let _ = try w.rooms.swap_remove(k)
+    let out = Room { first_vertex: r.first_vertex, vertices, first_index: r.first_index, indices }
+    w.free_room(Room { first_vertex: r.first_vertex + vertices.to_u32(), vertices: r.vertices - vertices, first_index: r.first_index + indices.to_u32(), indices: r.indices - indices })
+    .Some(out)
+}
+
+/// Notes that a room is free. It is joined with one that it touches in the vertices and in the indices, and a room at the end
+/// of what is used makes that end earlier.
+fn World.free_room(mut w: World, room: Room) {
+    let r = room
+    let again = true
+    while again {
+        again = false
+        for i in 0..w.rooms.len() {
+            let x = w.rooms[i]
+            let (low, high) = if x.first_vertex <= r.first_vertex && x.first_index <= r.first_index { (x, r) } else { (r, x) }
+            if low.first_vertex.to_u64() + low.vertices != high.first_vertex.to_u64() || low.first_index.to_u64() + low.indices != high.first_index.to_u64() { continue }
+            r = Room { first_vertex: low.first_vertex, vertices: low.vertices + high.vertices, first_index: low.first_index, indices: low.indices + high.indices }
+            let _ = try w.rooms.swap_remove(i)
+            again = true
+            break
+        }
+    }
+    if r.vertices + r.indices == 0 { return }
+    if r.first_vertex.to_u64() + r.vertices == w.used_vertices.to_u64() && r.first_index.to_u64() + r.indices == w.used_indices.to_u64() {
+        w.used_vertices = r.first_vertex
+        w.used_indices = r.first_index
+        return
+    }
+    w.rooms.push(r)
 }
 
 /// Copies a model to the GPU at once. `path` is what `sack.Model.path` says. The same path again replaces

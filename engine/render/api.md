@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 46 types and 142
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 47 types and 143
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -66,7 +66,7 @@ pub fn Packed.parts(p: Packed) -> u64
 /// Triangles in a part.
 pub fn Packed.triangles(p: Packed, part: u64) -> u64
 
-/// Corner `i` of a part, three for each triangle.
+/// Corner `i` of a part at rest, three for each triangle.
 pub fn Packed.corner(p: Packed, part: u64, i: u64) -> math.Vec3
 
 /// Reads a model back from the GPU, for a pass that was not there when it arrived. It waits for the GPU. Only the
@@ -459,6 +459,12 @@ pub struct Model {
     pub materials: Vec<Material> = []
     /// Materials index it.
     pub pictures: Vec<Picture> = []
+    /// How a model with joints stands when nobody bends it: three rows for each joint. Without them it stands in the space
+    /// that its vertices are in.
+    pub rest: Vec<math.Vec4> = []
+    /// For which joints it is made: any number that differs between skeletons. A pose that says the same number in
+    /// `sack.Joints.of` fits, and one with another number is for another version of the file. 0 for a model that does not say.
+    pub skeleton: u64 = 0
 }
 
 /// Triangles with one material. Every array but `indices` has one entry for each vertex, or is empty.
@@ -1186,10 +1192,19 @@ pub fn Piece.cut_numbers(x: Piece) -> Vec<f32>
 /// Whether it is drawn over the solid things, and not among them.
 pub fn Piece.see_through(x: Piece) -> bool
 
+/// A model that is gone, because its file changed and number `by` has taken its place. Its pieces are still in
+/// `World.pieces`, for whoever kept something about them, and their pictures are released.
+@derive(Copy)
+pub struct Replaced { pub model: u64, pub by: u64, pub first: u64, pub count: u64 }
+
 /// A run in the list of visible instances. The last `mirrored` of them are mirrored, so what the camera sees of them has to
 /// be drawn with `gpu.GraphicsSpec.mirrored`. The runs of the shadow maps do not tell, because those show both sides.
 @derive(Copy)
 pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
+
+/// Whether an instance, `INSTANCE_WORDS` of `World.words`, may have another pose in each frame. A model with joints that
+/// nobody bends has rows too, and they never change.
+pub fn is_bent(words: [u32]) -> bool
 
 /// How fog is lit that lies farther away than a layer shows it.
 @derive(Copy)
@@ -1248,6 +1263,9 @@ pub struct World {
     /// How many of the instances are mirrored: those with an odd number of axes along which their size is below 0.
     pub mirrored: u64 = 0
 
+    /// Every model that was replaced so far, in order. A layer that keeps something about models remembers how many of these
+    /// it has seen, and forgets what it knows of the others.
+    pub replaced: Vec<Replaced> = []
     /// Memory for uploads, which stays from frame to frame. A pass that sends something calls `World.make_room`, queues
     /// into this, and ends with `flush`.
     pub staging: gpu.Staging

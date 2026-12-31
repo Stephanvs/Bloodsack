@@ -86,6 +86,8 @@ priv struct Entry {
     lies_in: Option<(str, u64)> = .None
     /// The game asked for it itself, and not only something that needs it.
     named: bool = false
+    /// A model whose pictures nobody has asked for.
+    bare: bool = false
     @sack.Saved(skip: "an asset")
     model: Option<Model> = .None
     @sack.Saved(skip: "an asset")
@@ -232,10 +234,15 @@ pub struct Assets {
     /// it is newer. Where there is no source, as in a player's copy, the baked file is used as it is.
     @sack.Saved(skip: "a setting of the store that runs")
     pub trust_baked: bool = false
-    /// Looks for files that changed while the game runs, and loads them again. For development. `exchange`
-    /// reads the files of the loaded assets in turn, two in each step, and compares hashes. So a folder of
-    /// 100 files is looked through in a second, and a change shows up without any help from the system. It looks at the
-    /// sources, and not at baked files. After a bake call `reload` or start the game again.
+    /// Looks for files that changed while the game runs, and loads them again. For development. A program that was started
+    /// with `--watch` does so with every store, and needs no `watch`.
+    ///
+    /// `exchange` asks for the checksums of the files behind the loaded assets in turn, two in each step. So a folder of 100
+    /// files is looked through in a second. A file that somebody is still writing is left alone until it holds the same for
+    /// some steps, because half a text is a text too. When one changes again soon after that, `problems` says so for a while.
+    /// It looks at the sources, and not at baked files. After a bake call `reload` or start the game again.
+    ///
+    /// A run in which a file was loaded again cannot be played back, because no folder has both forms of it.
     @sack.Saved(skip: "a setting of the store that runs")
     pub watch: bool = false
     /// The most memory the assets may take, in bytes, with the files that are being read. 0 is no limit.
@@ -306,16 +313,30 @@ pub struct Assets {
     /// Rises with the work that is done, see `done`.
     @sack.Saved(skip: "a restore does some of it again")
     priv done: u64 = 0
-    /// The files this round still has to look at, and those that were asked for.
-    priv round: Vec<SourceFile> = []
-    priv looks: Vec<SourceFile> = []
+    /// The files this round still has to look at, those that were asked for, and the frame in which another round may begin.
+    priv round: Vec<str> = []
+    priv looks: Vec<Look> = []
+    priv next_round: u64 = 0
+    /// The texts that were loaded again a moment ago: how many times, and the frame of the last time.
+    priv again: Vec<Look> = []
 }
 
 /// The number of a job, the mark of its asset, and the room that the work takes until it comes back.
 @derive(Copy)
 priv struct Stray { job: u64, mark: u32, room: u64 }
 
-/// How many files `watch` asks for in a step.
+/// A file that `watch` compares with what was loaded from it. When it held something else, `now` is the checksum of that, and
+/// `since` the frame in which it was read.
+@derive(sack.Saved)
+priv struct Look { path: str, now: u64 = 0, since: u64 = 0 }
+
+/// So many steps after it was read a changed file has to hold the same before it counts as written. A round takes no less.
+priv const SETTLED: u64 = 10
+
+/// A text that changes again so many steps after it was read was probably read while somebody still wrote it.
+priv const SOON: u64 = 120
+
+/// How many files `watch` asks for in a step. An answer takes a few steps, so several times as many are on their way.
 priv const LOOKS: u64 = 2
 
 /// The hash of a file, and the frame it was taken in.
@@ -370,11 +391,19 @@ fn Assets.note(mut a: Assets, path: str, why: str) {
 /// Forgets the calls that were refused, for a tool that has shown them.
 pub fn Assets.clear_problems(mut a: Assets) { a.refused.clear() }
 
+/// What `load` loads with an asset.
+pub struct LoadHow {
+    /// The pictures that a model shows. A game that only takes the joints and the clips of a character leaves them out:
+    /// `store.load<assets.Model>("hero.glb", pictures: false)`. The model is then `Ready` as soon as its own file is read,
+    /// and `texture` finds nothing. When anybody else asks for the same model with its pictures, they come too.
+    pub pictures: bool = true
+}
+
 /// Asks for the asset at `path`, and gives its handle at once. Asking again for the same path and
 /// type gives the same handle and loads nothing twice. A path starts at the asset folder and has `/`
 /// between folders. Any other path is refused, and `state` says why.
-pub fn Assets.load<T: Asset>(mut a: Assets, path: str) -> Handle<T> {
-    let at = request(mut a, path, Asset.kind<T>(), a.frame, 0)
+pub fn Assets.load<T: Asset>(mut a: Assets, path: str, how: LoadHow = LoadHow {}) -> Handle<T> {
+    let at = request(mut a, path, Asset.kind<T>(), a.frame, 0, !how.pictures && Asset.kind<T>() == .Model)
     a.entries[at.to_u64()].named = true
     Handle { at, mark: a.entries[at.to_u64()].mark }
 }
@@ -391,9 +420,16 @@ pub fn Assets.load_by_name(mut a: Assets, path: str) {
 
 /// The entry of a file, which is asked for when it is not here. It counts as used in the frame `used`. What an asset
 /// needs was used and touched when that was.
-priv fn request(mut a: Assets, path: str, kind: Kind, used: u64, touched: u64) -> u32 {
+priv fn request(mut a: Assets, path: str, kind: Kind, used: u64, touched: u64, bare: bool = false) -> u32 {
+    let known = a.entries.len()
     let i = entry_for(mut a, path, kind)
     let at = i.to_u64()
+    if at == known { a.entries[at].bare = bare }
+    if a.entries[at].bare && !bare {
+        // The pictures in it were thrown away when it was read.
+        a.entries[at].bare = false
+        if !is_idle(a, at) { ask(mut a, at) }
+    }
     a.entries[at].used = std.num.max(a.entries[at].used, used)
     a.entries[at].touched = std.num.max(a.entries[at].touched, touched)
     if is_idle(a, at) { ask(mut a, at) }
@@ -427,6 +463,8 @@ priv fn ask(mut a: Assets, at: u64) {
     a.entries[at].wanted = true
     a.entries[at].since = a.count
     drop_job(mut a, at)
+    // What it was read from before says nothing about a file that waits to be read.
+    a.entries[at].sources = []
     a.entries[at].why = .None
     a.entries[at].instead = .None
     a.entries[at].refused = 0
@@ -603,6 +641,9 @@ pub fn Assets.problems(a: Assets) -> Vec<Problem> {
         if is_too_large(a, i) { out.push(Problem { path: e.path.clone(), why: too_large(e.kind, e.need, a.limit) }) }
             else if is_seen(a, i) && !may_come(a, i) && brought_by(a, i).is_none() { out.push(Problem { path: e.path.clone(), why: no_room(has_value(e), a.limit) }) }
     }
+    for l in a.again {
+        if l.now > 1 && a.frame < l.since + SOON { out.push(Problem { path: l.path.clone(), why: "changed again right after it was read, so half of it may have been shown for a moment. Write it under another name first, and then rename it" }) }
+    }
     if out.is_empty() && a.frame == 0 && asked > 0 && !a.served {
         out.push(Problem { path: "exchange", why: "${files_text(asked)} asked for, and nobody has read one yet. Call `exchange(mut cx.files, mut cx.problems)` on the store once in each `update`" })
     }
@@ -772,7 +813,7 @@ pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.
         }
     }
     a.sent = still
-    if a.watch { a.look_around(mut files) }
+    if a.watch || files.is_watched() { a.look_around(mut files) }
     let _ = a.work(how.budget)
     // Without an asset folder nothing can be loaded, and that says nothing about the game.
     for p in if files.has_folder() { a.problems() } else { a.refused.clone() } { problems.note("assets", "${p.path}: ${p.why}") }
@@ -780,34 +821,68 @@ pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.
 
 /// Compares some of the files behind the assets with what was loaded from them.
 priv fn Assets.look_around(mut a: Assets, mut files: sack.Files) {
-    let still: Vec<SourceFile> = []
+    let still: Vec<Look> = []
     for look in move std.mem.take(mut a.looks) {
-        match files.take(look.path) {
-            .None => still.push(look)
-            .Some(file) => if file.ok() && std.hash.xxh64(file.bytes, 0) != look.hash && a.is_behind(look) { let _ = a.reload(look.path) }
+        // It held something new, and is read once more when some steps have gone by.
+        if look.now != 0 && a.frame < look.since + SETTLED {
+            still.push(look)
+            continue
         }
+        let .Some(hash) = files.look(look.path) else {
+            still.push(look)
+            continue
+        }
+        // 0 is a file that cannot be read.
+        if hash == 0 || !a.is_behind(look.path, hash) { continue }
+        if hash == look.now {
+            note_again(mut a, look.path)
+            let _ = a.reload(look.path)
+            continue
+        }
+        look.now = hash
+        look.since = a.frame
+        still.push(look)
     }
     a.looks = still
-    if a.waiting() > 0 { return }
-    if a.round.is_empty() {
+    // A pause between two rounds leaves the answers of the host to another store that looks at the same files.
+    if a.round.is_empty() && a.frame >= a.next_round {
+        a.next_round = a.frame + SETTLED
         let known: Set<str> = Set.new()
-        for i in 0..a.entries.len() {
-            let e = a.entries[i]
-            // A baked file that is trusted is never compared with its source, so there is no use in looking at that.
-            if a.trust_baked && e.baked { continue }
-            // One that is too large, or finds no room, may be smaller now.
-            let waits = e.wanted && !may_come(a, i)
-            let failed = own_state(a, i) is .Failed { .. }
-            // A file that could not be read may be there now, also when an older value still is.
-            if e.why.is_some() && is_told(a, i) { for path in move unread(e) { a.round.push(SourceFile { path, hash: 0 }) } }
-            for f in e.sources { if (has_value(e) || failed || waits) && known.insert("${f.hash} ${f.path}") { a.round.push(f.clone()) } }
-        }
+        for i in 0..a.entries.len() { for f in move loaded_from(a, i) { if known.insert(f.path.clone()) { a.round.push(f.path) } } }
     }
-    while a.looks.len() < LOOKS && a.round.len() > 0 {
-        let last = a.round.len() - 1
-        a.looks.push(a.round[last].clone())
-        a.round.truncate(last)
+    for _ in 0..LOOKS {
+        // Those that wait for the second reading hold nobody up.
+        if a.looks.count({ l => l.now == 0 }) >= LOOKS * 4 { break }
+        let .Some(path) = a.round.try_pop() else { break }
+        if a.looks.any({ l => l.path == path }) { continue }
+        let _ = files.look(path)
+        a.looks.push(Look { path })
     }
+}
+
+/// Counts how often a text changes in a short time. A picture or a model of which half is there says so itself, and half
+/// a text is a text.
+priv fn note_again(mut a: Assets, path: str) {
+    let now = a.frame
+    a.again.retain { l => now < l.since + SOON }
+    if !a.entries.any({ e => e.path == path && (e.kind == .Text || e.kind == .Bytes) }) { return }
+    if a.again.find_index({ l => l.path == path }) is .Some(i) {
+        a.again[i].now += 1
+        a.again[i].since = now
+    } else { a.again.push(Look { path: path.clone(), now: 1, since: now }) }
+}
+
+/// The files that an asset is compared with, each with the hash it had. That is 0 for one that could not be read and may be
+/// there now. An asset that is not here and that nobody waits for has none: it is loaded from what is there when it is asked for.
+priv fn loaded_from(a: Assets, at: u64) -> Vec<SourceFile> {
+    let e = a.entries[at]
+    // A baked file that is trusted is never compared with its source.
+    if e.job.number != 0 || a.trust_baked && e.baked { return [] }
+    let out: Vec<SourceFile> = []
+    if e.why.is_some() && is_told(a, at) { for path in move unread(e) { out.push(SourceFile { path, hash: 0 }) } }
+    // One that is too large, or finds no room, may be smaller now.
+    if has_value(e) || own_state(a, at) is .Failed { .. } || e.wanted && !may_come(a, at) { for f in e.sources { out.push(f.clone()) } }
+    out
 }
 
 /// The files that an asset asked for and that could not be read.
@@ -817,9 +892,15 @@ priv fn unread(e: Entry) -> Vec<str> {
     out
 }
 
-/// Whether an asset still has the state of the file that `look` compares with.
-priv fn Assets.is_behind(a: Assets, look: SourceFile) -> bool {
-    a.entries.any({ e => e.job.number == 0 && (e.sources.contains(look) || (look.hash == 0 && e.why.is_some() && unread(e).contains(look.path))) })
+/// Whether an asset was made from something else than what the file at `path` holds now, which has that hash.
+priv fn Assets.is_behind(a: Assets, path: str, hash: u64) -> bool {
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        // Most assets have nothing to do with the file, and that is quickly seen.
+        if e.why.is_none() && !e.sources.any({ s => s.path == path && s.hash != hash }) { continue }
+        if loaded_from(a, i).any({ f => f.path == path && f.hash != hash }) { return true }
+    }
+    false
 }
 
 /// Makes `old`, which came out of a snapshot, the store. `was` says of each asset whether it was loaded then, 1, and

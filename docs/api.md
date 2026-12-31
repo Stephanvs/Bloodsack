@@ -13,6 +13,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`bc`](../engine/bc/package.blood) | Block compression: pictures that a graphics card reads while they are packed | [list](../engine/bc/api.md) |
 | [`cine`](../engine/cine/package.blood) | Cameras and cutscenes for 2D and 3D | [list](../engine/cine/api.md) |
 | [`clusters`](../engine/clusters/package.blood) | Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw | [list](../engine/clusters/api.md) |
+| [`figure`](../engine/figure/package.blood) | Characters from glTF files, in a game | [list](../engine/figure/api.md) |
 | [`fx`](../engine/fx/package.blood) | Particle effects: described as plain data, baked to a flat binary form, and simulated from it | [list](../engine/fx/api.md) |
 | [`gpu`](../engine/gpu/package.blood) | The engine's own GPU contract | [list](../engine/gpu/api.md) |
 | [`gui`](../engine/gui/package.blood) | The UI kit: menus, settings, inventories, score displays, and labels over things in the game | [list](../engine/gui/api.md) |
@@ -63,7 +64,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 142 types and 373 functions, in the namespace `sack`.
+Every game has it. These are its 142 types and 378 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -847,6 +848,10 @@ pub struct Schedule {
     // private state
 }
 
+/// The number of the hook that runs now. `None` outside of one, as in a test that calls a module by hand. Each such
+/// call is a step of its own. A module that must run once in a hook sees by it that it runs a second time.
+pub fn Schedule.hook(s: Schedule) -> Option<u64>
+
 /// True when `cond` is. While the design tool is listing, a gate says yes and, in another run of the
 /// hook, no. So the systems behind it stay in the design table, and so do those behind an `else`.
 pub fn Schedule.when(mut s: Schedule, cond: bool) -> bool
@@ -1007,7 +1012,12 @@ pub const GROUND: Model = Model { path: "sack/ground" }
 
 /// The joints that bend a model: three rows for each. A game copies them from what animates it.
 @derive(Saved)
-pub struct Joints { pub rows: Vec<math.Vec4> = [] }
+pub struct Joints {
+    pub rows: Vec<math.Vec4> = []
+    /// Which skeleton they are for: `assets.Bones.mark`, or any other number that the model has too. A file can change while
+    /// the game runs, and the picture then waits until model and pose are for the same bones. 0 fits every model.
+    pub of: u64 = 0
+}
 
 /// The model a 3D thing is drawn with.
 @derive(Component)
@@ -1270,6 +1280,8 @@ pub struct FrameIn {
     pub exact: bool = false
     /// The packages that show what they know: see `sack.debug_views`. The game hears nothing of it.
     pub show: Vec<str> = []
+    /// The program shows files in their new form when they change: see `Files.is_watched`.
+    pub watch: bool = false
 }
 
 /// What one frame asks of the outside world.
@@ -2103,6 +2115,8 @@ pub struct Draw3 {
     /// Its joints in `Scene.joints`: the first row, and how many rows. None shows the rest pose.
     pub first_joint: u32 = 0
     pub joint_rows: u32 = 0
+    /// `Joints.of` of the pose.
+    pub skeleton: u64 = 0
 }
 
 /// One line of text in the world.
@@ -2260,8 +2274,9 @@ pub struct ModelStyle {
 /// Draws a model: `scene.model(FOX, sack.Transform3 {})`.
 pub fn Scene.model(mut s: Scene, model: Model, place: Transform3, how: ModelStyle = ModelStyle {})
 
-/// Bends the model that was drawn last: three rows for each of its joints, as `anim` makes them.
-pub fn Scene.bend(mut s: Scene, rows: [math.Vec4])
+/// Bends the model that was drawn last: three rows for each of its joints, as `anim` makes them. `of` is what
+/// `Joints.of` says.
+pub fn Scene.bend(mut s: Scene, rows: [math.Vec4], of: u64 = 0)
 
 /// Adds a light at a place. A sun, a spot and a panel shine the way the place faces, so `place.look_at(goal)` aims them.
 pub fn Scene.light(mut s: Scene, light: Light, place: Transform3)
@@ -2732,6 +2747,8 @@ pub struct File {
     pub why: str = ""
     /// The baked form the game would rather have. It is part of what names the request.
     pub baked: str = ""
+    /// The answer to `Files.look`: the checksum of the file in place of its bytes, and 0 when it cannot be read.
+    pub sum: Option<u64> = .None
 }
 
 /// Whether the file could be read.
@@ -2740,12 +2757,20 @@ pub fn File.ok(f: File) -> bool
 /// The contents as text. Empty when the file could not be read or is not UTF-8.
 pub fn File.text(f: File) -> str
 
+/// The checksum by which files are compared: XXH64.
+pub fn sum_of(bytes: [u8]) -> u64
+
 /// A file the host is to read: `baked` when there is such a file, else `path`.
 @derive(Eq, Show)
 pub struct FileWant {
     pub path: str
     pub baked: str = ""
+    /// Only the checksum is asked for. The host answers with what `answer_to` makes of the file.
+    pub look: bool = false
 }
+
+/// The answer to a request from the file that the host has read for it.
+pub fn answer_to(want: FileWant, move file: File) -> File
 
 /// How to ask for a file.
 pub struct FileHow {
@@ -2764,6 +2789,10 @@ pub struct Files {
     // private state
 }
 
+/// Whether the program was started to show files in their new form when they change, as `--watch` does. A package that loads
+/// files then looks at them with `look`.
+pub fn Files.is_watched(f: Files) -> bool
+
 /// Whether there is an asset folder at all. False in a test that gave `sack.headless` no files. A file that is
 /// missing there is no mistake of the game, so a package that loads files keeps it out of `cx.problems`.
 pub fn Files.has_folder(f: Files) -> bool
@@ -2776,6 +2805,11 @@ pub fn Files.read(mut f: Files, path: str, how: FileRead = FileRead {}) -> Optio
 /// Like `read`, and hands the file over when it is there. A call after that reads it again. It is for packages that load
 /// files, which say themselves what they lack.
 pub fn Files.take(mut f: Files, path: str, how: FileHow = FileHow {}) -> Option<File>
+
+/// What the file at `path` holds now, as `sum_of` its bytes, or `.None` while the host reads it. 0 when it cannot be read.
+/// The next call after an answer looks again. It takes nothing away from `read` and `take`. A recording has a short line for
+/// it when the answer is another one than before.
+pub fn Files.look(mut f: Files, path: str) -> Option<u64>
 
 /// Drops the file at `path`, so the next `read` asks for it again.
 pub fn Files.forget(mut f: Files, path: str)

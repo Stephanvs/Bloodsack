@@ -56,15 +56,51 @@ fn Cover.numbers(c: Cover) -> (u32, f32) {
 
 /// A model that is on the GPU.
 @derive(Copy)
-priv struct Loaded { first: u64, count: u64, middle: math.Vec3, radius: f32, bends: bool, box: math.Aabb = math.Aabb.EMPTY }
+priv struct Loaded {
+    first: u64
+    count: u64
+    middle: math.Vec3
+    radius: f32
+    bends: bool
+    box: math.Aabb = math.Aabb.EMPTY
+    room: Room = Room {}
+    /// `Model.skeleton`, the rows that a pose for it has at least, and its rows at rest in `World.rests`.
+    skeleton: u64 = 0
+    joint_rows: u64 = 0
+    rest: u64 = 0
+    rest_rows: u64 = 0
+    /// The version before, as long as poses for its joints come.
+    older: Option<u64> = .None
+    /// For how many frames that was so.
+    waits: u32 = 0
+}
+
+/// A model that is gone, because its file changed and number `by` has taken its place. Its pieces are still in
+/// `World.pieces`, for whoever kept something about them, and their pictures are released.
+@derive(Copy)
+pub struct Replaced { pub model: u64, pub by: u64, pub first: u64, pub count: u64 }
+
+/// The place of a model in the shared buffers.
+@derive(Copy)
+priv struct Room { first_vertex: u32 = 0, vertices: u64 = 0, first_index: u32 = 0, indices: u64 = 0 }
 
 /// A run in the list of visible instances. The last `mirrored` of them are mirrored, so what the camera sees of them has to
 /// be drawn with `gpu.GraphicsSpec.mirrored`. The runs of the shadow maps do not tell, because those show both sides.
 @derive(Copy)
 pub struct Run { pub first: u32 = 0, pub count: u32 = 0, pub mirrored: u32 = 0 }
 
+/// The number of the model that stands in for one that nobody has: the box that `Renderer.open` adds first.
+const MISSING: u64 = 1
+
 /// The bit of a mirrored copy in word 34 of an instance.
 const MIRRORED: u32 = 2
+/// The bit of a copy that has joints and stands at rest, because nobody bends it.
+const AT_REST: u32 = 8
+
+/// Whether an instance, `INSTANCE_WORDS` of `World.words`, may have another pose in each frame. A model with joints that
+/// nobody bends has rows too, and they never change.
+@inline
+pub fn is_bent(words: [u32]) -> bool { words[32] != 0 && words[34] & AT_REST == 0 }
 
 /// How fog is lit that lies farther away than a layer shows it.
 @derive(Copy)
@@ -126,6 +162,17 @@ pub struct World {
     /// The first one has no parts. It stands in for a model that is still on its way.
     priv models: Vec<Loaded> = [Loaded { first: 0, count: 0, middle: math.Vec3.ZERO, radius: 0.0, bends: false }]
     priv names: Map<str, u64> = Map.new()
+    /// Every model that was replaced so far, in order. A layer that keeps something about models remembers how many of these
+    /// it has seen, and forgets what it knows of the others.
+    pub replaced: Vec<Replaced> = []
+    /// The rows of all models at rest, four numbers each.
+    priv rests: Vec<f32> = []
+    /// See `World.versions`.
+    priv leaving: Vec<u64> = []
+    /// See `World.release_old`.
+    priv old_textures: Vec<gpu.Texture> = []
+    /// Free places between the models.
+    priv rooms: Vec<Room> = []
     priv used_vertices: u32 = 0
     priv used_indices: u32 = 0
     priv material_words: Vec<u32> = []
@@ -295,6 +342,10 @@ pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sa
     w.around = .None
     w.wants_around = false
     w.place(scene, view)
+    for id in std.mem.take(mut w.leaving) {
+        if std.mem.take(mut w.models[id].older) is .Some(old) { w.clear_out(old, id) }
+    }
+    w.release_old(mut g)
     let nearest = w.lights_and_reach(scene, mut view, listed)
     if view.sun is .Some(sun) { w.shadows = Shadows.fit(view, sun, nearest) }
     w.choose(view)
@@ -321,17 +372,18 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
             lost.push(false)
         } else {
             w.missing.push(m.path.clone())
-            ids.push(1)
+            ids.push(MISSING)
             lost.push(true)
         }
     }
     let n = scene.draws3.len()
     w.count = n
+    let which = w.versions(scene, ids)
     w.last_starts = std.mem.replace(mut w.starts, std.mem.take(mut w.last_starts))
     w.mirrored = 0
     w.starts.clear()
     for _ in 0..w.models.len() + 1 { w.starts.push(0) }
-    for d in scene.draws3 { w.starts[ids[d.model.to_u64()] + 1] += 1 }
+    for id in which { w.starts[id + 1] += 1 }
     for i in 0..w.models.len() { w.starts[i + 1] += w.starts[i] }
     let next = w.starts.clone()
 
@@ -345,7 +397,9 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     }
     w.rows.clear()
     for r in scene.joints { for x in [r.x, r.y, r.z, r.w] { w.rows.push(x) } }
-    let now_rows = (w.rows.len() / 4).to_u32()
+    // Where the rows at rest of a model are, when something shows it so, and the slots whose last pose has a place.
+    let rests: Vec<Option<u32>> = Vec.filled(w.models.len(), .None)
+    let had: Vec<(u64, u32)> = []
 
     fit(mut w.pasts, n)
     // One search for each model, for its copies without a key.
@@ -355,8 +409,9 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
     for i in 0..w.models.len() { if searches[i].is_empty() { w.named[i] = 0 } }
 
     let far_back: Option<Map<u64, u64>> = .None
-    for d in scene.draws3 {
-        let id = ids[d.model.to_u64()]
+    for nth in 0..n {
+        let d = scene.draws3[nth]
+        let id = which[nth]
         let slot = next[id]
         next[id] += 1
         let m = w.models[id]
@@ -405,15 +460,32 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         out[29] = 0xFFFF_FFFF
         out[30] = (mark & 0xFFFF_FFFF).to_u32()
         out[31] = (mark >> 32).to_u32()
-        let bent = m.bends && d.joint_rows > 0
-        let first = if bent { (REST * 3).to_u32() + d.first_joint } else { 0 }
+        let (first, still): (u32, bool) = (0, false)
+        // Its rows of the last frame. Those of another model have other joints.
+        let old: u32 = if m.bends && before is .Some(b) && w.last_words[b * INSTANCE_WORDS + 28] == id.to_u32() { w.last_firsts[b] } else { 0 }
+        if m.bends {
+            if is_for(m, d) { first = d.first_joint + (REST * 3).to_u32() } else if d.joint_rows > 0 && old != 0 {
+                // The pose is for another version of the file. Until both are there it stands as it stood.
+                first = (REST * 3 + w.rows.len() / 4).to_u32()
+                let from_ = (old.to_u64() - REST * 3) * 4
+                for k in from_..from_ + m.joint_rows * 4 { w.rows.push(w.last_rows[k]) }
+            } else if m.rest_rows > 0 {
+                if rests[id].is_none() {
+                    rests[id] = .Some((REST * 3 + w.rows.len() / 4).to_u32())
+                    for k in m.rest * 4..(m.rest + m.rest_rows) * 4 { w.rows.push(w.rests[k]) }
+                }
+                first = rests[id] ?? 0
+                still = true
+            }
+        }
         out[32] = first
-        out[33] = if bent && before is .Some(b) && w.last_firsts[b] != 0 { now_rows + w.last_firsts[b] } else { first }
+        out[33] = first
+        if first != 0 && old != 0 { had.push((slot, old)) }
         // Each axis along which the size is below 0 turns its corners around once more.
         let size = d.stretch.scale(d.scale)
         let mirrored = ((size.x < 0.0) != (size.y < 0.0)) != (size.z < 0.0)
         if mirrored { w.mirrored += 1 }
-        out[34] = (if before is .Some(_) { 0 } else if view.steady { NEW_HERE | UNKNOWN } else { UNKNOWN }) | (if mirrored { MIRRORED } else { 0 })
+        out[34] = (if before is .Some(_) { 0 } else if view.steady { NEW_HERE | UNKNOWN } else { UNKNOWN }) | (if mirrored { MIRRORED } else { 0 }) | (if still { AT_REST } else { 0 })
         out[35] = out[31]
         out[36] = w.tones.light(d.color.r).to_bits()
         out[37] = w.tones.light(d.color.g).to_bits()
@@ -428,6 +500,46 @@ priv fn World.place(mut w: World, scene: sack.Scene, view: View) {
         w.keys[slot] = d.key
         w.firsts[slot] = first
     }
+    // Last frame's rows stand behind all of this frame's.
+    for x in had { w.words[x.0 * INSTANCE_WORDS + 33] = (w.rows.len() / 4).to_u32() + x.1 }
+}
+
+/// Whether the pose of a drawn thing is for the joints of this model.
+priv fn is_for(m: Loaded, d: sack.Draw3) -> bool {
+    d.joint_rows > 0 && d.joint_rows.to_u64() >= m.joint_rows && (m.skeleton == 0 || d.skeleton == 0 || m.skeleton == d.skeleton)
+}
+
+/// For how many frames the pose and the mesh of a file may differ before somebody is told: four seconds at 60 a second.
+const TOLD_AFTER: u32 = 240
+
+/// Which model each drawn thing shows. After a file has changed that is the version before, for whoever still has a pose
+/// for its joints. `World.leaving` gets the models whose version before nobody shows any more.
+priv fn World.versions(mut w: World, scene: sack.Scene, ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(scene.draws3.len())
+    let odd: Vec<u64> = []
+    let (held, shown): (Vec<u64>, Vec<u64>) = ([], [])
+    for d in scene.draws3 {
+        let id = ids[d.model.to_u64()]
+        out.push(id)
+        if !w.models[id].bends { continue }
+        let m = w.models[id]
+        if m.older.is_none() && (d.joint_rows == 0 || is_for(m, d)) { continue }
+        if d.joint_rows > 0 && !is_for(m, d) {
+            if !odd.contains(id) {
+                odd.push(id)
+                if m.waits == TOLD_AFTER { w.note_line("`${scene.models[d.model.to_u64()].path}` bends by other joints than the pose that it gets, so it stays as it was. Load the file again where the pose comes from. With `--watch` each asset store of the game does that by itself") }
+            }
+            // The version before is what the picture shows until pose and mesh fit, also when the pose is for the next but one.
+            if m.older is .Some(k) {
+                out[out.len() - 1] = k
+                if !held.contains(id) { held.push(id) }
+            }
+        } else if !shown.contains(id) { shown.push(id) }
+    }
+    for id in 0..w.models.len() { if w.models[id].waits > 0 && !odd.contains(id) { w.models[id].waits = 0 } }
+    for id in odd { w.models[id].waits = std.num.min(w.models[id].waits, TOLD_AFTER) + 1 }
+    w.leaving = [id for id in shown if !held.contains(id) && w.models[id].older.is_some()]
+    out
 }
 
 /// The top three rows of the matrix that turns, scales along the model's own axes, and moves.

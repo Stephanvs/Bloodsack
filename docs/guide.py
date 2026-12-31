@@ -6,7 +6,8 @@ a file that must pass `blood check` and `blood test`, and must have a test. A bl
 `<!-- refused: TEXT -->` is a file that `blood check` must refuse with TEXT. Any other block of Blood in
 the guide is an error, because nothing would run it. A block after `<!-- window: NAME -->` is the `main` of
 that program, and must pass `blood check` in a workspace that also has `platform`. The manifest in the guide
-that names `platform` is the one it is checked with. With names it runs only those programs.
+that names `platform` is the one it is checked with. A block after `<!-- file: PATH -->` must be that file, which the
+tests of its own package run. With names it runs only those programs.
 
 The programs are checked together, in one package. Each mistake has a package of its own. Three lanes
 work side by side, or as many as JOBS says. Needs `blood` on PATH.
@@ -20,7 +21,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BLOCK = re.compile(r"(?:<!-- (program|refused|window): (.*?) -->\n)?```blood\n(.*?)```", re.S)
+BLOCK = re.compile(r"(?:<!-- (program|refused|window|file): (.*?) -->\n)?```blood\n(.*?)```", re.S)
 PACKAGE = 'Package {\n    name: "guide"\n    caps: []\n    deps: [DEPS, Dep { name: "math", source: .Blood }]\n}\n'
 
 
@@ -128,6 +129,10 @@ def main():
                 mains[what] = text
         elif kind == "refused":
             cases.append((what, text))
+        elif kind == "file":
+            with open(f"{ROOT}/{what}", encoding="utf-8") as f:
+                if f.read() != text:
+                    wrong.append(f"the page shows {what} as it no longer is. Run python3 examples/stroll/make_guide.py")
         else:
             wrong.append(f"no marker says how to run this block:\n{text[:200]}")
     if only - set(files):

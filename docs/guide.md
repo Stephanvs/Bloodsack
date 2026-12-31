@@ -1115,6 +1115,110 @@ A camera that glides, stays out of walls and rides on rails is in `engine/cine`:
 
 Say the hour in the place of a sun, `scene.day(19.5)`, and the sun, its colour, the sky and all the light from it follow, from sunrise to a night with a moon. `sack add air` brings a real sky for it, with clouds, haze and fog. Its layer goes into `main`: see [`engine/air`](../engine/air/package.blood).
 
+## 12. A character from a file
+
+You have a model of a character from a shop or an artist: a `.glb` or `.gltf` file with pictures, a skeleton and clips. This game shows it, and it walks where the arrow keys point.
+
+1. Put the file in the folder `assets` of your game. Its name there is what `sack.Model` names.
+2. The package `figure` plays its clips. `sack add figure` brings it into a project of the tool, and `package.blood` lists it: `Dep { name: "figure" }`.
+
+<!-- file: examples/stroll/stroll.blood -->
+```blood
+/// A character from a downloaded file walks where the arrow keys point, and strikes with the space bar.
+namespace stroll
+
+@derive(sack.World)
+pub struct Stroll {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub mesh: sack.Store<sack.Mesh> = sack.Store.new()
+    pub people: figure.Part = figure.Part {}
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Stroll, mut cx: sack.Ctx) }
+
+/// Metres a second.
+const SPEED: f32 = 1.0
+
+/// Walks and turns with the arrow keys. The names of the clips are those in the file.
+@derive(System)
+fn walk(mut transform: sack.Store<sack.Transform3>, mut people: sack.Store<figure.Figure>, input: sack.Input, time: sack.Time) {
+    let way = input.move_dir()
+    let goes = way != math.Vec2.ZERO
+    sack.both(mut transform, mut people) { _, mut t, mut f =>
+        if input.pressed(.Space) {
+            f.clip = "1H_Melee_Attack_Chop"
+            f.once = true
+            // From its start, also when the last blow is not over.
+            f.again()
+        }
+        // A blow goes on to its end, and then the character stands or walks again.
+        if !f.once || f.ended() {
+            f.once = false
+            f.clip = if goes { "Walking_A" } else { "Idle" }
+        }
+        // The feet step as fast as the character moves.
+        f.pace = if goes && !f.once { SPEED } else { 0.0 }
+        if goes && !f.once {
+            let to = math.Vec3.new(way.x, 0.0, -way.y)
+            t.look_at(t.pos.add(to))
+            t.pos = t.pos.add(to.scale(SPEED * time.dt))
+        }
+    }
+}
+
+@derive(System)
+fn light_up(mut scene: sack.Scene) {
+    scene.look(math.Vec3.new(0.0, 2.5, 5.0), math.Vec3.new(0.0, 1.0, 0.0))
+    scene.sun(math.Vec3.new(-0.5, -1.0, -0.6))
+    scene.model(sack.GROUND, sack.Transform3 {})
+}
+
+impl sack.Game for Stroll {
+    fn start(mut cx: sack.Ctx) -> Stroll {
+        let w = Stroll {}
+        let hero = w.ids.spawn()
+        w.transform.add(hero, sack.Transform3 {})
+        w.mesh.add(hero, sack.Mesh { model: sack.Model { path: "rogue.glb" } })
+        w.people.figure.add(hero, figure.Figure {})
+        w
+    }
+    fn fixed_update(mut w: Stroll, mut cx: sack.Ctx) {
+        System_for_walk(mut w, mut cx)
+        // Plays the clip and bends the mesh.
+        figure.step(mut w.people, w.transform, mut w.mesh, mut cx)
+    }
+    // Loads the file. This goes on while the game is paused, so whatever loads stands here.
+    fn update(mut w: Stroll, mut cx: sack.Ctx) { w.people.exchange(w.mesh, mut cx) }
+    fn draw(w: Stroll, mut cx: sack.Ctx) {
+        System_for_light_up(w, mut cx)
+        sack.Unbound_for_draw_meshes(mut cx.run, w.transform, w.mesh, mut cx.scene)
+        for line in w.people.problems() { cx.scene.ui.text(line) }
+    }
+}
+```
+
+| Line | What it does |
+|---|---|
+| `sack.Mesh { model: .. }` | Shows the model where the `Transform3` of the entity is. The pictures come along |
+| `figure.Figure {}` | Lets it play clips. `clip` is a name from the file, and `w.people.clips("rogue.glb")` lists them |
+| `f.once`, `f.again()`, `f.ended()` | A blow plays once. `again` starts it over, or the second blow would show nothing. `ended` says that it is over |
+| `f.pace` | How fast the character moves, in metres a second. Then its feet do not slide. Below 0 it walks backwards |
+| `figure.step(..)` | Plays every character on by a step and bends its mesh. It stands in `fixed_update`, after your own systems |
+| `w.people.exchange(..)` | Loads the files that the meshes name. It stands in `update`, which goes on while the game is paused |
+| `scene.look`, `scene.sun` | The camera and the light. The game sets both again for every picture |
+| `sack.Unbound_for_draw_meshes(..)` | Draws every entity with a mesh. In 3D nothing draws itself |
+| `w.people.problems()` | What is wrong: a file that is missing, a clip that is not in it |
+
+A character in a file looks along `+Z`, and up is `+Y`. A unit is a metre.
+
+Whatever loads stands in `update`. On a loading page `fixed_update` stands still, and a character that is loaded there would never come. With [`engine/pages`](../engine/pages/package.blood) the page waits for the characters when you write `loading: pages.progress(w.people.store)` in its `Look`.
+
+While you work on the file, start the game with `--watch`: `blood run stroll.cli.main -- --watch`. The mesh, the pictures and the clips are then new as soon as you save them. A run in which a file changed cannot be played back with `--replay`, because no folder holds both forms of the file.
+
+The model here is `examples/walkers/assets/rogue.glb`, which is in the public domain. A test gives it to the game as bytes, because a test reads no asset folder: `sack.headless<Stroll>(files: files)`, where `files` is a `Map<str, Vec<u8>>`. [`examples/stroll/stroll_tests.blood`](../examples/stroll/stroll_tests.blood) does that. `main` is the one of program 10, in a package of its own: [`examples/stroll_cli`](../examples/stroll_cli/).
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.

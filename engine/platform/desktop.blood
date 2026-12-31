@@ -96,6 +96,9 @@ pub struct DesktopOptions {
     /// Saves a picture every so many seconds of the game too, beside `png` and with the time in the name: `walk-0060s.png`. 0
     /// saves none.
     pub png_every: f32 = 0.0
+    /// Shows a picture, a model or a sound in its new form when its file changes, for the time in which you make the
+    /// game. It needs a run by the clock, so not `hidden` alone and no `replay`.
+    pub watch: bool = false
     /// The file that keeps save data, in place of the one that `name` leads to.
     pub saves: str = ""
     /// Prints what the packages of the game refused, also in a packed game. Without it a packed game is
@@ -154,6 +157,7 @@ priv linear struct Session {
     /// Sounds that are on their way or cannot be read.
     asked: Vec<str>
     waiting: Vec<Waiting>
+    watch: Lookout
     voices: Vec<Voice>
     feeder: Feeder
     /// Files for the next frame.
@@ -245,6 +249,7 @@ priv fn open_session(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
 }
 
 priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Session>> needs { Plain, std.sys.Fs, std.sys.Threads } fails { Error, gpu.Error } {
+    if how.watch && is_exact(how) { fail Error { what: "watch the asset folder", why: "a run without a window and one that is played back must end the same every time. Take `watch` away, or run in a window" } }
     let sounds = !how.hidden || how.real_time
     let p = start(video: true, gamepad: true, audio: sounds, silent: how.silent)?
     errdefer stop(move p)
@@ -284,7 +289,7 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
     std.sync.Shared.new_mutex(Session {
         platform: move p, window: move window, gpu: move g, speaker: move speaker, pretend, reader: move reader, model_reader: move model_reader, how: how.clone()
         surface, canvas, renderer: move renderer, devices: Devices.new()
-        images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], voices: [], feeder, files: [], pads: [], turn: Turn {}, saves, saves_path
+        images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], watch: Lookout { on: how.watch }, voices: [], feeder, files: [], pads: [], turn: Turn {}, saves, saves_path
         script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
         pacer: Pacer.new(picture_ns), picture_ns, last_ns, given_ns: last_ns, works: [], times: [], costs: profile.Profile.new(), costs_shown: true, views_shown: true, shots: if how.png == "" { Shots {} } else { Shots.each(how.png_every) }, frame: 0, first: 1, losses: [], shown: true, told: [], said
         packed: std.sys.Fs.exists("${p.home()}SDL3-LICENSE.txt") ?? false
@@ -376,6 +381,7 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
         if x.event is .From(d) { speaks = .Some(d) } else { sack.add_event(mut out.events, speaks ?? x.event.usual_device(), x.event) }
     }
     if s.how.players > 1 { out.events = take_turns(mut s.turn, std.num.min(s.how.players, sack.MOST_PLAYERS), out.events) }
+    s.watch.look_around(s.platform.now_ns(), mut s.reader)
     unpack(mut s)?
     out.files = std.mem.take(mut s.files)
     if s.script is .Some(r) && !s.how.apart {
@@ -401,6 +407,7 @@ priv fn next(mut s: Session, want: sack.Window) -> sack.FrameIn needs { Plain, s
     }
     if !s.kept.is_empty() { keep_frame(mut s, out) }
     if s.how.profile != "" && out.events.contains(.Down(.F8)) { s.costs_shown = !s.costs_shown }
+    out.watch = s.how.watch
     if !s.how.show.is_empty() {
         if out.events.contains(.Down(.F5)) { s.views_shown = !s.views_shown }
         out.show = if s.views_shown { s.how.show.clone() } else { [] }
@@ -483,7 +490,7 @@ priv fn in_pixels(events: Vec<sack.InputEvent>, scale: f32, view: math.Vec2) -> 
 }
 
 /// Sorts what the reader brought back.
-priv fn unpack(mut s: Session) needs { Plain } fails { gpu.Error } {
+priv fn unpack(mut s: Session) needs { Plain, std.sys.Fs } fails { gpu.Error } {
     let all = collect_done(mut s.reader)
     all.append_move(collect_done(mut s.model_reader))
     for d in move all {
@@ -492,23 +499,30 @@ priv fn unpack(mut s: Session) needs { Plain } fails { gpu.Error } {
                 if !file.ok() { s.said.push(file.why.clone()) }
                 s.files.push(file)
             }
-            .Clip { path, samples, why } => {
-                if why.is_empty() { s.clips.push(Clip { path, samples }) } else { s.said.push(why) }
+            .Clip { path, samples, why, files } => {
+                let _ = s.watch.arrived(.Clip, path, files, why.is_empty(), why, mut s.said)
+                if !why.is_empty() { continue }
+                if s.clips.find_index({ c => c.path == path }) is .Some(i) {
+                    // Whoever plays the old one is somewhere in the middle of it, which the new one may not have.
+                    s.voices.retain { v => v.clip != i }
+                    s.clips[i].samples = samples
+                } else { s.clips.push(Clip { path, samples }) }
             }
-            .Picture { path, image: made, why } => {
-                if !why.is_empty() { s.said.push(why) }
+            .Picture { path, image: made, why, files } => {
+                if s.watch.arrived(.Picture, path, files, made.is_some(), why, mut s.said) && made.is_none() { continue }
                 let picture = made ?? missing_picture()
                 s.renderer.bring_image(path, picture.w, picture.h, picture.pixels)?
             }
-            .Model { path, model, why } => {
-                if !why.is_empty() { s.said.push(why) }
+            .Model { path, model, why, files } => {
+                let again = s.watch.arrived(.Model, path, files, model.is_some(), why, mut s.said)
                 match move model {
                     .Some(ready) => s.renderer.bring_model(path, move ready)
                     // From now on a pink box says that the model cannot be shown.
-                    .None => s.renderer.give_up_model(path)
+                    .None => { if !again { s.renderer.give_up_model(path) } }
                 }
             }
             .Stored { why } => { if !why.is_empty() { s.said.push(why) } }
+            .Changed(all) => s.watch.read_again(all, mut s.reader, mut s.model_reader)
         }
     }
 }
@@ -624,8 +638,8 @@ priv fn finish(mut s: Session, out: sack.FrameOut) needs { Plain, std.sys.Fs, st
     }
 }
 
-/// A card that was lost with the last frame often says so only here, because this is the first time that somebody waits
-/// for it.
+/// Writes what the last frame showed to a PNG file. A card that was lost with that frame often says so only here, because
+/// this is the first time that somebody waits for it.
 priv fn save_picture(mut s: Session, path: str) needs { Plain, std.sys.Fs } fails { Error, gpu.Error } {
     let pixels = s.gpu.read_texture(s.canvas) catch { e => {
         if !s.gpu.lost() { fail e }

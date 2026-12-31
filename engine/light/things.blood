@@ -18,9 +18,21 @@ const STUFF_WORDS: u64 = 8
 @derive(Copy)
 priv struct Shell { root: u32, middle: math.Vec3, half: math.Vec3, solid: bool }
 
+/// A place in one of the three buffers, in words: 0 the nodes, 1 the triangles, 2 the surfaces.
+@derive(Copy)
+struct Place { kind: u64, first: u64, count: u64 }
+
+/// Words for a place that the GPU has already, because a model that lay there is gone.
+priv struct Patch { place: Place, words: Vec<u32> }
+
 /// The trees and what they hold, on both sides.
 pub struct Things {
     priv shells: Vec<Shell> = []
+    /// For each of them the places that it has.
+    priv places: Vec<Vec<Place>> = []
+    /// Places of models that are gone, for the next ones.
+    priv free: Vec<Place> = []
+    priv patches: Vec<Patch> = []
     /// Nodes, triangles and surfaces that the GPU does not have yet. What it has is not kept here. The nodes stand behind
     /// the first `TOP_NODES`.
     priv node_words: Vec<u32> = []
@@ -53,12 +65,18 @@ fn Things.left_behind(t: Things, eye: math.Vec3) -> bool { if t.chosen_at is .So
 pub fn Things.new() -> Things { Things {} }
 
 /// Triangles that rays can meet, each model counted once.
-pub fn Things.triangles(t: Things) -> u64 { (t.sent[1] + t.tri_words.len()) / TRI_WORDS }
+pub fn Things.triangles(t: Things) -> u64 {
+    let n = t.sent[1] + t.tri_words.len()
+    for f in t.free { if f.kind == 1 { n -= f.count } }
+    n / TRI_WORDS
+}
 
 /// Adds a model by its triangles and gives its number. Their `material` is what `add_surface` gave. A model
 /// without triangles is met by no ray.
 pub fn Things.add(mut t: Things, tris: Vec<Tri>) -> u64 {
-    t.shells.push(t.add_tree(tris))
+    let places: Vec<Place> = []
+    t.shells.push(t.add_tree(tris, mut places))
+    t.places.push(move places)
     t.grown = true
     t.new_models = true
     t.shells.len() - 1
@@ -80,36 +98,97 @@ fn coat_of(roughness: f32) -> f32 {
     0.086 - 0.086 * r + 0.021 * r * r
 }
 
-/// Adds the tree of one model behind the others.
-fn Things.add_tree(mut t: Things, tris: Vec<Tri>) -> Shell {
+/// Takes a place for so many words of one kind: a free one that is large enough, or one behind all others.
+fn Things.take(mut t: Things, kind: u64, count: u64) -> Place {
+    for i in 0..t.free.len() {
+        let f = t.free[i]
+        if count == 0 || f.kind != kind || f.count < count { continue }
+        if f.count == count { let _ = try t.free.swap_remove(i) } else { t.free[i] = Place { kind, first: f.first + count, count: f.count - count } }
+        return Place { kind, first: f.first, count }
+    }
+    Place { kind, first: t.sent[kind] + [t.node_words.len(), t.tri_words.len(), t.stuff_words.len()][kind], count }
+}
+
+/// Puts words in a place that `take` gave.
+fn Things.fill(mut t: Things, place: Place, move words: Vec<u32>) {
+    if words.is_empty() { return }
+    t.grown = true
+    if place.first != t.sent[place.kind] + [t.node_words.len(), t.tri_words.len(), t.stuff_words.len()][place.kind] {
+        t.patches.push(Patch { place, words })
+        return
+    }
+    match place.kind {
+        0 => { for x in words { t.node_words.push(x) } }
+        1 => { for x in words { t.tri_words.push(x) } }
+        _ => { for x in words { t.stuff_words.push(std.f32.from_bits(x)) } }
+    }
+}
+
+/// Frees places. Those that touch become one.
+fn Things.give(mut t: Things, places: Vec<Place>) {
+    for p in places {
+        if p.count == 0 { continue }
+        let x = p
+        t.patches.retain { q => q.place.kind != p.kind || q.place.first != p.first }
+        let i: u64 = 0
+        while i < t.free.len() {
+            let f = t.free[i]
+            if f.kind == x.kind && (f.first + f.count == x.first || x.first + x.count == f.first) {
+                x = Place { kind: x.kind, first: std.num.min(f.first, x.first), count: f.count + x.count }
+                let _ = try t.free.swap_remove(i)
+                i = 0
+            } else { i += 1 }
+        }
+        t.free.push(x)
+    }
+}
+
+/// Takes a model out. Its number stays, and no ray meets it any more.
+fn Things.remove(mut t: Things, model: u64) {
+    if model >= t.shells.len() { return }
+    t.give(std.mem.take(mut t.places[model]))
+    t.shells[model].solid = false
+    t.new_models = true
+}
+
+/// Adds the tree of one model, and notes the places that it takes.
+fn Things.add_tree(mut t: Things, tris: Vec<Tri>, mut places: Vec<Place>) -> Shell {
     let boxes = [x.box() for x in tris]
     let all = Box3 {}
     for b in boxes { all = all.join(b) }
     if tris.is_empty() { return Shell { root: 0, middle: math.Vec3.ZERO, half: math.Vec3.ZERO, solid: false } }
     let tree = Tree.over(boxes, 4)
-    let first_node = (TOP_NODES + (t.sent[0] + t.node_words.len()) / NODE_WORDS).to_u32()
-    let first_tri = ((t.sent[1] + t.tri_words.len()) / TRI_WORDS).to_u32()
+    let (nodes, own) = (t.take(0, tree.words.len()), t.take(1, tris.len() * TRI_WORDS))
+    let first_node = (TOP_NODES + nodes.first / NODE_WORDS).to_u32()
+    let first_tri = (own.first / TRI_WORDS).to_u32()
+    let words: Vec<u32> = Vec.with_capacity(tree.words.len())
     for i in 0..tree.words.len() {
         let x = tree.words[i]
         if i % NODE_WORDS >= 12 && i % NODE_WORDS < 14 && x != NOBODY { x += if x & LEAF != 0 { first_tri } else { first_node } }
-        t.node_words.push(x)
+        words.push(x)
     }
+    t.fill(nodes, move words)
+    let corners: Vec<u32> = Vec.with_capacity(own.count)
     for id in tree.order {
         let x = tris[id.to_u64()]
-        for v in [x.at.x, x.at.y, x.at.z] { t.tri_words.push(v.to_bits()) }
-        t.tri_words.push(x.material)
-        for v in [x.a.x, x.a.y, x.a.z] { t.tri_words.push(v.to_bits()) }
-        t.tri_words.push(x.glass)
-        for v in [x.b.x, x.b.y, x.b.z, 0.0] { t.tri_words.push(v.to_bits()) }
+        for v in [x.at.x, x.at.y, x.at.z] { corners.push(v.to_bits()) }
+        corners.push(x.material)
+        for v in [x.a.x, x.a.y, x.a.z] { corners.push(v.to_bits()) }
+        corners.push(x.glass)
+        for v in [x.b.x, x.b.y, x.b.z, 0.0] { corners.push(v.to_bits()) }
     }
+    t.fill(own, move corners)
+    places.push(nodes)
+    places.push(own)
     Shell { root: first_node, middle: all.low.add(all.high).scale(0.5), half: all.high.sub(all.low).scale(0.5), solid: true }
 }
 
 /// Makes a model of runs that have trees of their own: a tree over their boxes, whose leaves are their roots.
-fn Things.crown(mut t: Things, tops: Vec<Box3>, roots: Vec<u32>) {
+fn Things.crown(mut t: Things, tops: Vec<Box3>, roots: Vec<u32>, move places: Vec<Place>) {
     t.new_models = true
     if tops.is_empty() {
         t.shells.push(Shell { root: 0, middle: math.Vec3.ZERO, half: math.Vec3.ZERO, solid: false })
+        t.places.push(move places)
         return
     }
     let all = Box3 {}
@@ -117,15 +196,19 @@ fn Things.crown(mut t: Things, tops: Vec<Box3>, roots: Vec<u32>) {
     let root = roots[0]
     if roots.len() > 1 {
         let tree = Tree.over(tops, 1)
-        root = (TOP_NODES + (t.sent[0] + t.node_words.len()) / NODE_WORDS).to_u32()
+        let nodes = t.take(0, tree.words.len())
+        root = (TOP_NODES + nodes.first / NODE_WORDS).to_u32()
+        let words: Vec<u32> = Vec.with_capacity(tree.words.len())
         for i in 0..tree.words.len() {
             let x = tree.words[i]
             if i % NODE_WORDS >= 12 && i % NODE_WORDS < 14 && x != NOBODY { x = if x & LEAF != 0 { roots[tree.order[(x & 0x0FFF_FFFF).to_u64()].to_u64()] } else { x + root } }
-            t.node_words.push(x)
+            words.push(x)
         }
-        t.grown = true
+        t.fill(nodes, move words)
+        places.push(nodes)
     }
     t.shells.push(Shell { root, middle: all.low.add(all.high).scale(0.5), half: all.high.sub(all.low).scale(0.5), solid: true })
+    t.places.push(move places)
 }
 
 /// One model in the scene.
@@ -250,6 +333,8 @@ priv fn wider(mut g: gpu.Gpu, mut c: gpu.Commands, b: gpu.Buffer, used: u64, nee
 /// Bytes of upload memory that the next `send` needs.
 pub fn Things.waiting(t: Things) -> u64 {
     let new = if t.grown { t.node_words.len() + t.tri_words.len() + t.stuff_words.len() } else { 0 }
+    // Each patch may leave a gap before it.
+    for x in t.patches { new += x.words.len() + 64 }
     // A larger buffer needs the instances again.
     let moved = if t.new_things || t.grown { t.top.len() + t.thing_words.len() } else { 0 }
     if new + moved == 0 { 0 } else { (new + moved) * 4 + 8192 }
@@ -275,6 +360,10 @@ pub fn Things.send(mut t: Things, mut g: gpu.Gpu, mut c: gpu.Commands, mut stagi
         t.node_words.clear()
         t.tri_words.clear()
         t.stuff_words.clear()
+        for x in std.mem.take(mut t.patches) {
+            let (to, at) = match x.place.kind { 0 => (r.nodes, head + x.place.first), 1 => (r.tris, x.place.first), _ => (r.stuff, x.place.first) }
+            staging.u32s(g, to, (at * 4).to_u32(), x.words)
+        }
     }
     if t.new_things {
         staging.u32s(g, r.nodes, 0, t.top)

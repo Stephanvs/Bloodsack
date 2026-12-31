@@ -1,0 +1,129 @@
+/// Models whose file changes while light is bounced off them. The trees of the version before go with it, and the next one
+/// takes their places in the buffers.
+namespace light
+
+const SAVED: sack.Model = sack.Model { path: "saved.glb" }
+
+/// `n` squares in a row, the first at `from_`.
+priv fn square_row(n: u64, from_: f32) -> render.Model {
+    let p = render.Part { positions: [], indices: [] }
+    for i in 0..n {
+        let first = p.positions.len().to_u32()
+        for k in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { p.positions.push(math.Vec3.new(from_ + i.to_f32() + k.0, k.1, 0.0)) }
+        for k in [0u32, 1, 2, 0, 2, 3] { p.indices.push(first + k) }
+    }
+    render.Model { parts: [p] }
+}
+
+/// The corners of all triangles below a node, as the GPU has them: how many triangles, and the sum of the X of their first
+/// corners.
+priv fn tris_below(g: gpu.Gpu, room: Room, root: u32) -> (u64, f32) needs { gpu.Driver } fails { gpu.Error } {
+    let (count, sum): (u64, f32) = (0, 0.0)
+    let todo: Vec<u32> = [root]
+    let steps: u64 = 0
+    while todo.try_pop() is .Some(node) {
+        steps += 1
+        assert steps < 100_000
+        let children = g.read_u32(room.nodes, node * NODE_WORDS.to_u32() + 12, 2)?
+        for c in children {
+            if c == NOBODY { continue }
+            if c & LEAF == 0 {
+                todo.push(c)
+                continue
+            }
+            let n = ((c >> 28) & 7) + 1
+            for i in 0..n {
+                sum += g.read_f32(room.tris, ((c & 0x0FFF_FFFF) + i) * TRI_WORDS.to_u32(), 1)?[0]
+                count += 1
+            }
+        }
+    }
+    (count, sum)
+}
+
+test "a model that is saved thirty times is met in its newest form, and takes the places of the older ones" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+        x.model(SAVED, sack.Transform3 {}, key: 2)
+        let used: [u64; 3] = [0; 3]
+        let others: u64 = 0
+        for k in 0..30u64 {
+            // Large enough for several frames of work, and each a little larger than the last.
+            let n = 700 + k
+            r.bring_model(SAVED.path, square_row(n, k.to_f32()).pack(SAVED.path)?)
+            while r.arriving() > 0 {
+                show(mut r, mut g, x, t)?
+                prepare(mut s, mut r, mut g)?
+            }
+            for _ in 0..8 {
+                show(mut r, mut g, x, t)?
+                prepare(mut s, mut r, mut g)?
+            }
+            assert s.studies.count() == 0
+            let .Some(kit) = s.kit else { assert false; return }
+            let id: u64 = 0
+            for i in 0..r.frame.world.count { if r.frame.world.words[i * render.INSTANCE_WORDS + 30] == 2 { id = r.frame.world.words[i * render.INSTANCE_WORDS + 28].to_u64() } }
+            let shell = s.things.shells[id]
+            assert shell.solid && (shell.half.x - n.to_f32() / 2.0).abs() < 0.01
+            let (count, sum) = tris_below(g, kit.field.room, shell.root)?
+            // Two triangles a square, and both begin at its left corner.
+            let first = k.to_f32()
+            assert count == n * 2 && (sum / (count.to_f32()) - (first + (n - 1).to_f32() / 2.0)).abs() < 0.5
+            if k == 0 { others = s.things.triangles() - n * 2 }
+            assert s.things.triangles() == others + n * 2
+            if k == 4 { used = s.things.sent }
+        }
+        for i in 0..3u64 { assert s.things.sent[i] <= used[i] * 2 }
+        r.close(g)
+    }
+}
+
+test "a model that is replaced while its trees are made leaves nothing behind" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = target(mut g)?
+        let s = State.new(Options {})
+        let x = seen_from(math.Vec3.new(0.0, 2.0, 10.0), math.Vec3.ZERO)
+        x.model(SAVED, sack.Transform3 {}, key: 2)
+        for k in 0..12u64 {
+            // 6,000 triangles take six frames, and the next version comes after two.
+            r.bring_model(SAVED.path, square_row(if k == 11 { 10 } else { 3000 }, 0.0).pack(SAVED.path)?)
+            while r.arriving() > 0 {
+                show(mut r, mut g, x, t)?
+                prepare(mut s, mut r, mut g)?
+            }
+            let frames: u64 = if k == 11 { 30 } else { 2 }
+            for _ in 0..frames {
+                show(mut r, mut g, x, t)?
+                prepare(mut s, mut r, mut g)?
+            }
+        }
+        assert s.studies.count() == 0
+        let standing: u64 = 0
+        for m in 0..r.frame.world.models() { if r.frame.world.pieces_of(m).1 > 0 { standing += triangles_of(r.frame.world.read_back(g, m)?) } }
+        assert s.things.triangles() == standing
+        // And all of the free places together make up what is not in use.
+        for kind in 0..3u64 {
+            let free: u64 = 0
+            for f in s.things.free { if f.kind == kind { free += f.count } }
+            let taken: u64 = 0
+            for list in s.things.places { for p in list { if p.kind == kind { taken += p.count } } }
+            assert free + taken == s.things.sent[kind]
+        }
+        r.close(g)
+    }
+}
+
+/// The triangles of all parts.
+priv fn triangles_of(p: render.Packed) -> u64 {
+    let n: u64 = 0
+    for k in 0..p.parts() { n += p.triangles(k) }
+    n
+}

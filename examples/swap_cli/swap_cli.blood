@@ -1,0 +1,182 @@
+namespace swap.cli
+
+/// Steps of the game in a second, and from one new file to the next: four seconds.
+const SECOND: u64 = 60
+const APART: u64 = 4 * SECOND
+/// The first new file comes after this step, in the middle between two pictures, when the game shows the old ones for a while.
+const FIRST: u64 = 5 * SECOND / 2
+/// A frame takes at least this long, also on a display that shows more, because the run ends after so many frames.
+const FRAME_NS: u64 = 16_000_000
+const FRAMES: u64 = 1200
+
+/// A new file, and the step of the game after which it is written.
+struct Change { what: str, step: u64, path: str, bytes: Vec<u8> }
+
+/// What the layer over the host remembers of the run.
+service Watcher {
+    /// How high the hand is now.
+    fn hand(height: f32);
+    /// All heights, one for each step of the game.
+    fn hands() -> Vec<f32>;
+}
+
+struct Notes { written: u64 = 0, hand: f32 = 0.0, hands: Vec<f32> = [], last_ns: u64 = 0 }
+
+fn open_notes() -> std.sync.Shared<std.sync.Mutex<Notes>> { std.sync.Shared.new_mutex(Notes {}) }
+fn close_notes(move held: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Writes the new files between the frames of the game. The game and its host do not know of it.
+layer Artist(changes: Vec<Change>): sack.Host, Watcher needs { sack.Host, std.sys.Fs, std.sys.Clock } {
+    let held: std.sync.Shared<std.sync.Mutex<Notes>> = open_notes();
+    defer close_notes(move held);
+
+    fn hand(height: f32) { std.sync.Shared.with_mutex(held) { mut n => n.hand = height } }
+    fn hands() -> Vec<f32> { std.sync.Shared.with_mutex(held) { mut n => n.hands.clone() } }
+
+    fn boot() -> sack.Boot fails { sack.HostError } { sack.Host.boot()? }
+    fn next_frame(window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        let last = std.sync.Shared.with_mutex(held) { mut n => n.last_ns }
+        let time = std.perf.now_ns()
+        if time < last + FRAME_NS { std.time.sleep(std.time.nanos(last + FRAME_NS - time)) }
+        let next = std.sync.Shared.with_mutex(held) { mut n =>
+            n.last_ns = std.perf.now_ns()
+            let due = n.written < changes.len() && n.hands.len() > changes[n.written].step
+            if due { n.written += 1 }
+            if due { Option.Some(n.written - 1) } else { Option<u64>.None }
+        }
+        if next is .Some(i) { std.sys.Fs.write(changes[i].path, changes[i].bytes) catch { e => fail sack.HostError { why: "the new ${changes[i].what} could not be written: $e" } } }
+        sack.Host.next_frame(window)?
+    }
+    fn present(out: sack.FrameOut, audio: sack.Audio) fails { sack.HostError } {
+        std.sync.Shared.with_mutex(held) { mut n => while n.hands.len() <= out.tick { n.hands.push(n.hand) } }
+        sack.Host.present(out, audio)?
+    }
+    fn log(line: str) { sack.Host.log(line) }
+}
+
+/// Runs the game, replaces the files and compares the pictures.
+pub fn main() -> u8 needs { platform.Computer, std.sys.Clock } {
+    let (folder, hidden) = ("swap-pictures", false)
+    for a in std.os.args() { if a == "--hidden" { hidden = true } else { folder = a.clone() } }
+    try {
+        let plan = prepare(folder, hidden)?
+        let hands = provide { platform.Native, platform.Desktop(plan.how), Artist(plan.changes) } {
+            sack.run_with<swap.Stand> { w => Watcher.hand(w.hand()) }?
+            Watcher.hands()
+        }
+        judge(folder, plan, hands)?
+    } catch {
+        platform.Error { what, why } => stopped("could not $what: $why")
+        sack.HostError { why } | swap.Damaged { why } => stopped(why)
+        std.sys.IoError { path, kind } => stopped("could not use $path: $kind")
+    }
+}
+
+priv fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("swap: $why")
+    1
+}
+
+/// The new files, and how the game runs.
+struct Plan { changes: Vec<Change>, how: platform.DesktopOptions }
+
+/// The pictures around change `i`: half a second before it, and two and a half seconds after it. The host saves one in each
+/// second of the game.
+fn seconds_of(i: u64) -> (u64, u64) { (2 + 4 * i, 5 + 4 * i) }
+priv fn saved(folder: str, second: u64) -> str { "$folder/run-${if second < 10 { "000" } else { "00" }}${second}s.png" }
+
+/// Writes the old files.
+priv fn prepare(folder: str, hidden: bool) -> Plan needs { std.sys.Fs } fails { platform.Error, swap.Damaged, std.sys.IoError } {
+    if std.sys.Fs.exists(folder)? { fail platform.Error { what: "make `$folder`", why: "it is there already. Name a folder that this program may make" } }
+    let hero = swap.Hero.from_glb(std.sys.Fs.read("examples/walkers/assets/rogue.glb")?)?
+    let assets = "$folder/assets"
+    std.sys.Fs.make_dir_all(assets)?
+    for f in hero.files() { std.sys.Fs.write("$assets/${f.path}", f.bytes)? }
+    let changes: Vec<Change> = [
+        Change { what: "picture", step: FIRST, path: "$assets/hero.png", bytes: hero.other_picture()? }
+        Change { what: "material", step: FIRST + APART, path: "$assets/${swap.HERO}", bytes: std.bytes.of_str(hero.other_material()) }
+        Change { what: "mesh", step: FIRST + 2 * APART, path: "$assets/hero.bin", bytes: hero.other_shape()? }
+        Change { what: "clip", step: FIRST + 3 * APART, path: "$assets/clips.bin", bytes: hero.other_clip()? }
+    ]
+    let how = platform.DesktopOptions { assets, watch: true, png: "$folder/run.png", png_every: 1.0, frames: FRAMES, hidden, real_time: hidden, silent: true }
+    Plan { changes, how }
+}
+
+/// Takes the files of the game away, compares the pictures and says what it found.
+priv fn judge(folder: str, plan: Plan, hands: Vec<f32>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { platform.Error, std.sys.IoError } {
+    let changes = plan.changes.clone()
+    for c in changes { std.sys.Fs.remove(c.path)? }
+    std.sys.Fs.remove("$folder/assets")?
+    // Two pictures of each change stay, under names that say what they show.
+    for i in 0..changes.len() {
+        let (before, after) = seconds_of(i)
+        std.sys.Fs.rename(saved(folder, before), "$folder/${i + 1}-${changes[i].what}-before.png")?
+        std.sys.Fs.rename(saved(folder, after), "$folder/${i + 1}-${changes[i].what}-after.png")?
+    }
+    for n in 1..100 { if std.sys.Fs.exists(saved(folder, n))? { std.sys.Fs.remove(saved(folder, n))? } }
+    std.sys.Fs.remove(plan.how.png)?
+    let out = "| New file | Pixels of the picture that changed | Between two changes | Red less blue | Green less red and blue | Height of the hand, m |\n|---|---|---|---|---|---|\n"
+    let good = hands.len() > FIRST + 3 * APART + 3 * SECOND
+    let last: Option<image.Image> = .None
+    for i in 0..changes.len() {
+        let before = picture("$folder/${i + 1}-${changes[i].what}-before.png")?
+        let after = picture("$folder/${i + 1}-${changes[i].what}-after.png")?
+        let (changed, quiet) = (differing(before, after), if last is .Some(p) { differing(p, before) } else { 0 })
+        let (a, b) = (tones(before, after), tones(after, before))
+        let (low, high) = (at_step(hands, changes[i].step - SECOND / 2), at_step(hands, changes[i].step + 5 * SECOND / 2))
+        out.push("| ${changes[i].what} | $changed | $quiet | ${a.0} to ${b.0} | ${a.1} to ${b.1} | ${cm(low)} to ${cm(high)} |\n")
+        let right = match i {
+            // Red and blue have changed places, so what was more red is more blue.
+            0 => a.0 * b.0 < 0
+            1 => b.1 > a.1 + 10
+            2 => true
+            _ => high > low + 0.5
+        }
+        // Breathing moves some pixels too. A new file moves many more.
+        good = good && right && changed > 2000 && changed > quiet * 2 && (i == 3 || (high - low).abs() < 0.1)
+        last = .Some(after)
+    }
+    std.sys.Stdio.write_out("$out\n${if good { "All four were replaced while the game ran" } else { "Something was not replaced as it should" }}. The pictures are in `$folder`\n")?
+    if good { 0 } else { 1 }
+}
+
+priv fn at_step(hands: Vec<f32>, step: u64) -> f32 { if step < hands.len() { hands[step] } else { 0.0 } }
+
+priv fn picture(path: str) -> image.Image needs { std.sys.Fs } fails { std.sys.IoError, platform.Error } {
+    image.decode(std.sys.Fs.read(path)?, image.Caps.default()) catch { _ => fail platform.Error { what: "read $path", why: "it is no picture" } }
+}
+
+/// Whether a pixel differs so much that a person sees it.
+priv fn differs(a: image.Image, b: image.Image, at: u64) -> bool {
+    for c in 0..3 { if std.num.max(a.pixels[at + c], b.pixels[at + c]) - std.num.min(a.pixels[at + c], b.pixels[at + c]) > 24 { return true } }
+    false
+}
+
+/// How many pixels differ.
+priv fn differing(a: image.Image, b: image.Image) -> u64 {
+    if a.w != b.w || a.h != b.h { return 0 }
+    let n: u64 = 0
+    for i in 0..a.pixels.len() / 4 { if differs(a, b, i * 4) { n += 1 } }
+    n
+}
+
+/// Of the pixels of `a` that differ from `b`: how much more red than blue they are on average, and how much more green
+/// than the mean of the two.
+priv fn tones(a: image.Image, b: image.Image) -> (i64, i64) {
+    if a.w != b.w || a.h != b.h { return (0, 0) }
+    let (n, warm, green) = (0i64, 0i64, 0i64)
+    for i in 0..a.pixels.len() / 4 {
+        if !differs(a, b, i * 4) { continue }
+        let (r, g, u) = (a.pixels[i * 4].to_i64(), a.pixels[i * 4 + 1].to_i64(), a.pixels[i * 4 + 2].to_i64())
+        n += 1
+        warm += r - u
+        green += g - (r + u) / 2
+    }
+    if n == 0 { (0, 0) } else { (warm / n, green / n) }
+}
+
+/// Metres with two digits.
+priv fn cm(x: f32) -> str {
+    let n = (x * 100.0 + 0.5).to_u64()
+    "${n / 100}.${n / 10 % 10}${n % 10}"
+}
