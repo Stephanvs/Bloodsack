@@ -1,6 +1,8 @@
 #!/bin/sh
 # Usage: docs/design/verify.sh [--write | --part NAME]
-# Parts: docs, root, sketches, refusals, tools, starts. With no option all parts run.
+# Parts: docs, root, sketches, refusals, tools, starts. CI also uses tools-check,
+# proof-NAME, refusals-core-0 through refusals-core-5, refusals-net and refusals-render.
+# With no option all parts run.
 #
 # Checks that code quoted through include markers in docs/design/*.md and
 # docs/design/sketches/*.md still matches its source, and that the lists of public types and functions match every
@@ -48,7 +50,11 @@ elif [ "$#" -ne 0 ]; then
 	echo "verify: use --write or --part docs|root|sketches|refusals|tools|starts" >&2
 	exit 2
 fi
-case "$part" in all|docs|root|sketches|refusals|tools|starts) ;; *) echo "verify: unknown part: $part" >&2; exit 2 ;; esac
+case "$part" in
+	all|docs|root|sketches|refusals|tools|starts|tools-check|refusals-core-[0-5]|refusals-net|refusals-render) ;;
+	proof-planted|proof-new_game|proof-in_3d|proof-pictures|proof-second_game|proof-player|proof-split_game|proof-manifests|proof-newcomer|proof-profiler|proof-inspector) ;;
+	*) echo "verify: unknown part: $part" >&2; exit 2 ;;
+esac
 selected() { [ "$part" = all ] || [ "$part" = "$1" ]; }
 
 expand() {
@@ -227,8 +233,22 @@ fi
 if selected refusals; then
 start refusals sh engine/refusals.sh
 finish refusals
+elif [ "${part#refusals-core-}" != "$part" ]; then
+	shard=${part#refusals-core-}
+	set --
+	i=0
+	for case in engine/refusals/*.blood; do
+		if [ $((i % 6)) -eq "$shard" ]; then set -- "$@" "$(basename "$case" .blood)"; fi
+		i=$((i + 1))
+	done
+	start refusals sh engine/refusals.sh "$@"
+	finish refusals
+fi
+if selected refusals || [ "$part" = refusals-net ]; then
 start net-refusals sh engine/net/refusals.sh
 finish net-refusals
+fi
+if selected refusals || [ "$part" = refusals-render ]; then
 start render-refusals sh engine/render-refusals.sh
 finish render-refusals
 fi
@@ -240,14 +260,22 @@ finish guide
 fi
 
 # `sack check` reads what the tests above have compiled, and proves itself in workspaces of its own.
-if selected tools; then
+if selected tools || [ "$part" = tools-check ] || [ "${part#proof-}" != "$part" ]; then
 start sack blood build sack_tool.main --dev -o "$jobs/sack.exe"
 finish sack
+if selected tools || [ "$part" = tools-check ]; then
 packages=$(for p in engine/* examples/*; do if [ -f "$p/package.blood" ]; then echo "$p"; fi; done)
 # shellcheck disable=SC2086  # One word for each folder.
 start sack-check "$jobs/sack.exe" check --quick $packages
+finish sack-check
+fi
+if selected tools; then
 start sack-proof python3 tools/core/prove.py "$jobs/sack.exe"
-finish sack-check sack-proof
+finish sack-proof
+elif [ "${part#proof-}" != "$part" ]; then
+start sack-proof python3 tools/core/prove.py "$jobs/sack.exe" "${part#proof-}"
+finish sack-proof
+fi
 fi
 if selected starts; then
 start starts-proof python3 tools/core/starts.py --prove

@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +24,11 @@ installer = module("installer", ".github/scripts/install_blood.py")
 
 
 class GateTests(unittest.TestCase):
+    def setUp(self):
+        summary = patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""})
+        summary.start()
+        self.addCleanup(summary.stop)
+
     def test_windows_mixed_file_runs_the_cpu_test_and_keeps_failures(self):
         choices = {"choices": [{"name": "mixed.cpu", "path": "mixed_tests.blood"}, {"name": "mixed.picture", "path": "mixed_tests.blood"}]}
         listed = type("Listed", (), {"returncode": 0, "stdout": json.dumps(choices)})()
