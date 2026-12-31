@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 161 types and 444 functions, in the namespace `sack`.
+Every game has it. These are its 161 types and 445 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3087,8 +3087,12 @@ pub fn Files.read(mut f: Files, asset: Asset) -> Option<view File> from
 pub fn Files.refuse(mut f: Files, asset: Asset, why: str)
 
 /// The files that `read` was asked for and that are of no use: they are not there, or `refuse` was called for them. Those that are
-/// `optional` are not among them. A loading page names them: `pages.progress(w.store).with(cx.files)`.
+/// `optional` are not among them. The loading page of `engine/pages` names them.
 pub fn Files.missing(f: Files) -> Vec<str>
+
+/// The files that `read` was asked for and that are still on their way. The loading page of `engine/pages` waits for them. What a
+/// package loads is not among them, because a game may let sounds come while it is played.
+pub fn Files.coming(f: Files) -> Vec<str>
 
 /// Like `read`, and hands the file over when it is there. A call after that reads it again. It is for packages that load
 /// files, which say themselves what they lack.

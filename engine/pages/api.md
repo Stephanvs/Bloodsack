@@ -2,25 +2,15 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 26
+The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 25
 functions of the package, in the namespace `pages`.
 
 | File | What it holds |
 |---|---|
-| `files` | Files that a game reads by itself, such as a level, on the loading page |
 | `front` | Which page is open, and everything that `show` does by itself |
 | `look` | What a game says about its pages, and what the player set |
 | `views` | The pages |
 | `words` | The words on the pages, in the languages that the built-in fonts of `gui` can write |
-
-## `files.blood`: Files that a game reads by itself, such as a level, on the loading page
-
-```blood
-/// Waits for what the game reads with `cx.files.read` too: `loading: pages.progress(w.store).with(cx.files)`. A game without
-/// an asset store writes `pages.Loading {}.with(cx.files)`. The page names what cannot be read, and what `refuse` was called
-/// for, such as a level with a mistake.
-pub fn Loading.with(move l: Loading, files: sack.Files) -> Loading
-```
 
 ## `front.blood`: Which page is open, and everything that `show` does by itself
 
@@ -175,7 +165,7 @@ pub struct Look {
     pub actions: Vec<sack.Action> = []
     pub pause: sack.Action = sack.Action { name: "pause", buttons: [.Escape, .PadStart] }
     pub full_screen: sack.Action = sack.Action { name: "full_screen", buttons: [.F11] }
-    /// How far the files are: `pages.progress(w.store)`. Without it nothing has to load.
+    /// How far the files are: `pages.progress(w.store)`. What the game reads itself with `cx.files.read` counts without a word.
     pub loading: Loading = Loading {}
     /// How many can play at one computer, up to 8. With more than 1, each presses a button on a page after the title, and
     /// `front.players()` says who they are: `JUMP.pressed(cx.input.of(p))`. The settings have the buttons of each. It may be

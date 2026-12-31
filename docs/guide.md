@@ -275,6 +275,8 @@ test "only what has a speed and is not stuck moves" {
 
 You cannot add to a store, or remove from it, inside a join over the same store. Collect the ids in a `Vec` and do it after the join, or use a queue as in program 3.
 
+`for t in sack.touching(ids, transform, collider, coin, basket)` finds the pairs that touch: `t.a` has a `Coin` and `t.b` a `Basket`, and both have a `sack.Collider2`. A picture from a file is a component too, `sack.Sprite`. The 2D game that `sack new` writes has sprites, sounds, a score, a record and an end in one place.
+
 ## 5. Keys, a pause and what is on the screen
 
 `fixed_update` always covers 1/60 of a second, and stops during a pause. `update` runs once for each picture, also during a pause. `draw` gets the world to look at only.
@@ -834,166 +836,7 @@ Nothing is lost for good. Before a game writes over a save that its type does no
 
 A damaged file is another matter, and rare, because the engine writes a second file and renames it when the disk has it. Then all entries that are whole are read, and the file as it was stays beside the new one as `saves.damaged.json`. Your player does not see what `sack run` prints, so tell them on the title page: `let damage = cx.save.damage()` before `show`, and `if damage != "" { v.text(damage) }` in it.
 
-## 10. A small game with all of it
-
-Coins fall, a basket catches them, and three misses end the game.
-
-<!-- program: catch -->
-```blood
-namespace guide.catch
-
-@derive(Copy, Eq, sack.Dump)
-pub enum Screen { Play, Over }
-
-@derive(Copy, sack.Component)
-pub struct Coin {}
-
-@derive(Copy, sack.Component)
-pub struct Basket {}
-
-@derive(sack.Entity)
-pub struct CoinKind {
-    pub transform: sack.Transform2
-    pub velocity: sack.Velocity2 = sack.Velocity2 { linear: math.Vec2.new(0.0, -120.0) }
-    pub collider: sack.Collider2 = sack.Collider2.circle(4.0)
-    pub coin: Coin = Coin {}
-}
-
-@derive(sack.Entity)
-pub struct BasketKind {
-    pub transform: sack.Transform2 = sack.Transform2 {}
-    pub velocity: sack.Velocity2 = sack.Velocity2 {}
-    pub collider: sack.Collider2 = sack.Collider2.rect(40.0, 10.0)
-    pub basket: Basket = Basket {}
-}
-
-@derive(sack.Dump)
-pub struct Score { pub caught: u64 = 0, pub missed: u64 = 0, pub next: sack.Timer = sack.Timer.new() }
-
-@derive(sack.World)
-pub struct Catch {
-    pub ids: sack.Entities = sack.Entities.new()
-    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
-    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
-    pub collider: sack.Store<sack.Collider2> = sack.Store.new()
-    pub coin: sack.Store<Coin> = sack.Store.new()
-    pub basket: sack.Store<Basket> = sack.Store.new()
-    pub new_coins: sack.Spawns<CoinKind> = sack.Spawns.new()
-    pub new_basket: sack.Spawns<BasketKind> = sack.Spawns.new()
-    pub screen: sack.State<Screen> = sack.State.new(.Play)
-    pub score: Score = Score {}
-}
-
-@deriver(sack.derive_wired)
-pub trait System { fn run(mut w: Catch, mut cx: sack.Ctx) }
-
-@derive(System)
-fn rain(mut new_coins: sack.Spawns<CoinKind>, mut score: Score, mut rng: sack.Rng, time: sack.Time) {
-    if score.next.every(time, 1.0) {
-        new_coins.add(CoinKind { transform: sack.Transform2.at(math.Vec2.new(rng.range(-80.0, 80.0), 100.0)) })
-    }
-}
-
-@derive(System)
-fn steer(mut velocity: sack.Store<sack.Velocity2>, basket: sack.Store<Basket>, input: sack.Input) {
-    sack.each2(mut velocity, basket) { _, mut v, _ => v.linear = math.Vec2.new(input.move_side() * 200.0, 0.0) }
-}
-
-/// Whatever touches the basket is caught, and whatever is far below it is missed.
-@derive(System)
-fn collect(
-    ids: sack.Entities, transform: sack.Store<sack.Transform2>, collider: sack.Store<sack.Collider2>,
-    coin: sack.Store<Coin>, basket: sack.Store<Basket>, mut kills: sack.Kills, mut score: Score, mut screen: sack.State<Screen>,
-) {
-    for t in sack.touching(ids, transform, collider, coin, basket) {
-        kills.add(t.a)
-        score.caught += 1
-    }
-    sack.read2(coin, transform) { e, _, t => if t.pos.y < -50.0 {
-        kills.add(e)
-        score.missed += 1
-    } }
-    if score.missed >= 3 { screen.set(.Over) }
-}
-
-@derive(System)
-fn show(mut ui: sack.Ui, score: Score, screen: sack.State<Screen>) {
-    ui.text("Caught ${score.caught}")
-    if screen.now() == Screen.Over { ui.text("Game over", at: .Center) }
-}
-
-/// A picture from a file is a component, `sack.Sprite`. Plain shapes need none.
-@derive(System)
-fn paint(mut scene: sack.Scene, transform: sack.Store<sack.Transform2>, coin: sack.Store<Coin>, basket: sack.Store<Basket>) {
-    sack.read2(coin, transform) { _, _, t => scene.shape(sack.Shape2.circle(t.pos, 4.0), color: sack.Color.rgb(1.0, 0.8, 0.2)) }
-    sack.read2(basket, transform) { _, _, t => scene.shape(sack.Shape2.rect(t.pos, 40.0, 10.0), color: sack.Color.rgb(0.4, 0.7, 1.0)) }
-}
-
-impl sack.Game for Catch {
-    fn start(mut cx: sack.Ctx) -> Catch {
-        cx.camera.zoom = 4.0
-        let w = Catch {}
-        w.new_basket.add(BasketKind {})
-        w
-    }
-    fn fixed_update(mut w: Catch, mut cx: sack.Ctx) {
-        if cx.run.while_in(w.screen, .Play) {
-            System_for_rain(mut w, mut cx)
-            System_for_steer(mut w, mut cx)
-            sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
-            System_for_collect(mut w, mut cx)
-        }
-    }
-    fn draw(w: Catch, mut cx: sack.Ctx) {
-        System_for_paint(w, mut cx)
-        System_for_show(w, mut cx)
-    }
-}
-
-/// Runs towards the lowest coin, as a player would.
-priv fn play(mut t: sack.Sim<Catch>, steps: u64) {
-    for _ in 0..steps {
-        let x: f32 = 0.0
-        let low: f32 = 1000.0
-        let me: f32 = 0.0
-        sack.read2(t.world.coin, t.world.transform) { _, _, at => if at.pos.y < low {
-            low = at.pos.y
-            x = at.pos.x
-        } }
-        sack.read2(t.world.basket, t.world.transform) { _, _, at => me = at.pos.x }
-        t.release(.A)
-        t.release(.D)
-        if x < me - 5.0 { t.hold(.A) }
-        if x > me + 5.0 { t.hold(.D) }
-        t.step(1)
-    }
-}
-
-test "somebody who runs catches the coins, and somebody who sleeps loses" {
-    let awake = sack.headless<Catch>()
-    play(mut awake, 600)
-    assert awake.world.score.caught >= 8 && awake.world.screen.now() == Screen.Play
-
-    let asleep = sack.headless<Catch>()
-    asleep.step(1200)
-    assert asleep.scene.shows("Game over")
-}
-
-test "Catch holds together" { assert sack.try_game<Catch>() == "" }
-```
-
-To see it in a window, put the program in a file without `_tests` in its name, such as `catch.blood`. Blood builds no test files, so a `main` in one cannot be started. The tests of this program may stay in the same file. Then add a `main`:
-
-<!-- window: catch -->
-```blood
-pub fn main() -> u8 needs { platform.Computer } {
-    provide { platform.Native } { platform.play<Catch>("catch") }
-}
-```
-
-The package `platform` opens the window. What `main` may use stands in `package.blood`: take the lines `entry`, `caps` and `Dep { name: "platform", .. }` from a game that `sack new` wrote. `blood run guide.catch.main` starts it. What `caps` allows is for `main` alone. The hooks of the game still cannot read a file or start a thread.
-
-## 11. A small game in 3D
+## 10. A small game in 3D
 
 A yard with a floor, a wall with a door in it, a crate to push, and somebody who walks and jumps. The camera follows, and a lamp hangs over the door. Lengths are metres and `+Y` is up. The camera looks along `-Z`, so W walks that way. A model faces along `+Z`, towards the camera, until something turns it: `t.look_at(goal)`.
 
@@ -1110,13 +953,22 @@ test "the hero jumps and lands" {
 test "Yard holds together" { assert sack.try_game<Yard>() == "" }
 ```
 
-Its `package.blood` has `Dep { name: "phys3" }` beside `sack`. In a project from `sack new`, `sack add phys3` brings the package.
+To see it in a window, put the program in a file without `_tests` in its name, such as `yard.blood`. Blood builds no test files, so a `main` in one cannot be started. The tests of this program may stay in the same file. Then add a `main`:
+
+<!-- window: yard -->
+```blood
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native } { platform.play<Yard>("yard") }
+}
+```
+
+The package `platform` opens the window. What `main` may use stands in `package.blood`: take the lines `entry`, `caps` and `Dep { name: "platform", .. }` from a game that `sack new` wrote, and add `Dep { name: "phys3" }`. `blood run guide.yard.main` starts it. What `caps` allows is for `main` alone. The hooks of the game still cannot read a file or start a thread. In a project from `sack new`, `sack add phys3` brings the package.
 
 A camera that glides, stays out of walls and rides on rails is in `engine/cine`: `cine.Cam3.follow()`. A model from a glTF file takes the place of the ball when you name it: `sack.Model { path: "models/hero.glb" }`. The host loads it when the game first draws it. To stand on it, load it with `assets` too: `let (points, corners) = model.triangles()` has the parts where the file puts them, and `space.add_triangles(points, corners)` answers the shape for a `phys3.Collider`. Ground from your own triangles takes the same call, and `platform.play_with` draws it with `models: [platform.NamedModel { path: "hill", model }]`. `sack.Light` has torches, street lamps and a noon by name.
 
 Say the hour in the place of a sun, `scene.day(19.5)`, and the sun, its colour, the sky and all the light from it follow, from sunrise to a night with a moon. `sack add air` brings a real sky for it, with clouds, haze and fog. Its layer goes into `main`: see [`engine/air`](../engine/air/package.blood).
 
-## 12. A character from a file
+## 11. A character from a file
 
 You have a model of a character from a shop or an artist: a `.glb` or `.gltf` file with pictures, a skeleton and clips. This game shows it, and it walks where the arrow keys point.
 
@@ -1225,7 +1077,7 @@ While you work on the file, start the game with `--watch`: `blood run stroll.cli
 
 The model here is `examples/walkers/assets/rogue.glb`, which is in the public domain. A test gives it to the game as bytes, because a test reads no asset folder: `provide { std.sys.Host } { sack.headless<Stroll>(files: files()?) }`. The helper `files()` is in `game/game_tests.blood` of every game from `sack new`, and reads the folder `assets`. `main` is the one of program 10, in a package of its own: [`examples/stroll_cli`](../examples/stroll_cli/).
 
-## 13. A level from a file
+## 12. A level from a file
 
 Blood has no `include`. Texts and data lie in the folder `assets`, a constant names them, and `cx.files.read` brings them. For a level `worlds.open_file` does that, and puts everything into the world that the level names. `sack add worlds` and `sack add phys2` bring the two packages.
 
@@ -1324,7 +1176,7 @@ test "the level has no mistake" { assert worlds.report<Hop>(FIRST, sets: [cave()
 test "Hop holds together" { assert sack.try_game<Hop>() == "" }
 ```
 
-A mistake in the file is a line in `cx.problems` with its place, and the level opens as soon as you save the file without it. In a game from `sack new` the loading page waits for the level too: `loading: pages.progress(w.store).with(cx.files)` does that. The comment of [`engine/worlds`](../engine/worlds/package.blood) shows a whole level and how it is written, and `worlds.guide<Hop>()` lists what a level of your game can say. [`examples/hopper`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/hopper) is a platformer made this way.
+A mistake in the file is a line in `cx.problems` with its place, and the level opens as soon as you save the file without it. The loading page of a game from `sack new` waits for the level by itself. The comment of [`engine/worlds`](../engine/worlds/package.blood) shows a whole level and how it is written, and `worlds.guide<Hop>()` lists what a level of your game can say. [`examples/hopper`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/hopper) is a platformer made this way.
 
 ## What goes wrong, and what the message means
 

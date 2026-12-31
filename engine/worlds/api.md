@@ -579,7 +579,7 @@ pub fn open<W: Levels + sack.World>(mut w: W, text: str, file: str = "")
 ///
 /// A world that is made new opens the level again, from the file as it is then. With a mistake in the file nothing is loaded,
 /// `w.worlds.stage.problem` and `cx.problems` say what to change, and the file counts as one that is missing until
-/// somebody corrects it. A page of `engine/pages` then stays, and names it: `loading: pages.progress(w.store).with(cx.files)`.
+/// somebody corrects it. The loading page of `engine/pages` waits for it, and names it when something is wrong with it.
 pub fn open_file<W: Levels + sack.World>(mut w: W, mut cx: sack.Ctx, level: sack.Asset) -> bool
 
 /// What `report` may know besides the text of a level.

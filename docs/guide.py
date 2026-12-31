@@ -25,11 +25,12 @@ PACKAGE = 'Package {\n    name: "guide"\n    caps: []\n    deps: [DEPS, Dep { na
 # What `main` needs to open a window, as `sack new` writes it.
 WINDOW = """Package {
     name: "guide"
-    entry: "guide.catch.main"
+    entry: "guide.yard.main"
     caps: [.Fs, .Stdio, .Env, .Scheduler]
     deps: [
         Dep { name: "sack" }
         Dep { name: "platform", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "phys3" }
         Dep { name: "math", source: .Blood }
     ]
 }
@@ -95,7 +96,7 @@ def programs(tmp, files):
 def windows(tmp, files, mains):
     """The programs with their `main` compile."""
     folder = f"{tmp}/windows"
-    workspace(folder, {name: files[name] + "\n" + main for name, main in mains.items()}, WINDOW, with_deps("platform"))
+    workspace(folder, {name: files[name] + "\n" + main for name, main in mains.items()}, WINDOW, sorted({*with_deps("platform"), *with_deps("phys3")}))
     code, out = blood(folder, "check")
     if code != 0:
         return [f"a program with its main does not pass blood check:\n{out[:3000]}"]
