@@ -33,10 +33,14 @@ class GateTests(unittest.TestCase):
     def test_windows_mixed_file_runs_the_cpu_test_and_keeps_failures(self):
         choices = {"choices": [{"name": "mixed.cpu", "path": "mixed/cases_tests.blood"}, {"name": "mixed.picture", "path": "mixed/cases_tests.blood"}, {"name": "caller.card", "path": "caller/gpu_tests.blood"}]}
         listed = type("Listed", (), {"returncode": 0, "stdout": json.dumps(choices)})()
-        policy = {"files": {}, "tests": {"mixed.picture": "needs a card"}, "reason": "hosted runner"}
+        policy = {"files": {"mixed/cases_tests.blood": "needs a card"}, "tests": {}, "allow_tests": ["mixed.cpu"], "reason": "hosted runner"}
         out = io.StringIO()
-        with patch.object(coverage.subprocess, "run", return_value=listed), patch.object(coverage.subprocess, "call", return_value=3) as run, contextlib.redirect_stdout(out):
-            self.assertEqual(coverage.windows(policy, ["mixed"]), 3)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "mixed").mkdir()
+            (root / "mixed/cases_tests.blood").write_text("fixture")
+            with patch.object(coverage, "ROOT", root), patch.object(coverage.subprocess, "run", return_value=listed), patch.object(coverage.subprocess, "call", return_value=3) as run, contextlib.redirect_stdout(out):
+                self.assertEqual(coverage.windows(policy, ["mixed"]), 3)
         self.assertIn("--exact", run.call_args.args[0])
         self.assertIn("mixed.cpu", run.call_args.args[0])
         self.assertNotIn("mixed.picture", run.call_args.args[0])
@@ -73,6 +77,20 @@ class GateTests(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         for package in ("large", "other", "new", "small", "tiny"):
             self.assertEqual(sum(any(test["name"].startswith(package + ".") for test in lane) for lane in lanes), 1)
+
+    def test_tools_report_an_unfetched_native_package_without_passing_it_to_sack(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "docs/design").mkdir(parents=True)
+            (root / "docs/design/coverage.json").write_text(json.dumps({"linux": {"optional_packages": ["engine/wgpu"], "optional_reason": "native library not fetched"}}))
+            (root / "engine/wgpu").mkdir(parents=True)
+            (root / "engine/wgpu/tests.blood").write_text('namespace wgpu\ntest "adapter" {}\n')
+            output, errors = io.StringIO(), io.StringIO()
+            with patch.object(coverage, "ROOT", root), patch.object(coverage, "members", return_value=["engine/wgpu", "engine/gpu", "examples/new", "tools/sack"]), patch("sys.argv", ["coverage", "tools-packages"]), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                self.assertEqual(coverage.main(), 0)
+            self.assertEqual(output.getvalue().split(), ["engine/gpu", "examples/new"])
+            self.assertIn("wgpu.adapter", errors.getvalue())
+            self.assertIn("native library not fetched", errors.getvalue())
 
     def test_corrupted_cached_archive_is_never_executed(self):
         with tempfile.TemporaryDirectory() as folder:

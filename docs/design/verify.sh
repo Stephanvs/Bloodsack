@@ -267,7 +267,7 @@ if selected tools || [ "$part" = tools-check ] || [ "${part#proof-}" != "$part" 
 start sack blood build sack_tool.main --dev -o "$jobs/sack.exe"
 finish sack
 if selected tools || [ "$part" = tools-check ]; then
-packages=$(for p in engine/* examples/*; do if [ -f "$p/package.blood" ]; then echo "$p"; fi; done)
+packages=$(python3 docs/design/test_coverage.py tools-packages)
 # shellcheck disable=SC2086  # One word for each folder.
 start sack-check "$jobs/sack.exe" check --quick $packages
 finish sack-check

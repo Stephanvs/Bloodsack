@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the root tests supported here and name every omitted test. The policy is coverage.json."""
 import glob
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -83,7 +84,7 @@ def filtered(policy, packages, label):
     listing = inventory()
     choices = [test for test in listing["choices"] if in_packages(test, packages)]
     test_names = {test["name"] for test in choices}
-    stale = {path for path in policy["files"] if not (ROOT / path).is_file()} | (set(policy["tests"]) - test_names)
+    stale = {path for path in policy["files"] if not (ROOT / path).is_file()} | ((set(policy["tests"]) | set(policy.get("allow_tests", []))) - test_names)
     if stale:
         raise SystemExit(f"coverage list has tests that no longer exist: {sorted(stale)}")
     selected, omitted = [], []
@@ -98,7 +99,9 @@ def filtered(policy, packages, label):
         except OSError:
             unavailable[name] = "this runner cannot create symbolic links"
     for test in choices:
-        reason = unavailable.get(test["name"]) or policy["tests"].get(test["name"]) or policy["files"].get(test["path"])
+        reason = unavailable.get(test["name"]) or policy["tests"].get(test["name"])
+        if not reason and test["name"] not in policy.get("allow_tests", []):
+            reason = policy["files"].get(test["path"])
         if reason:
             omitted.append(f'{test["name"]} ({test["path"]}): {reason}')
         else:
@@ -135,6 +138,7 @@ def windows_scope(policy, packages, part):
     spaces = [re.search(r'\bname:\s*"([^"]+)"', (ROOT / path / "package.blood").read_text(encoding="utf-8")).group(1) for path in packages]
     policy = {**policy, "files": {path: why for path, why in policy["files"].items() if any(path.startswith(package + "/") for package in packages)},
               "tests": {name: why for name, why in policy["tests"].items() if any(name.startswith(space + ".") for space in spaces)},
+              "allow_tests": [name for name in policy.get("allow_tests", []) if any(name.startswith(space + ".") for space in spaces)],
               "symlink_tests": [name for name in policy.get("symlink_tests", []) if any(name.startswith(space + ".") for space in spaces)]}
     return policy, packages
 
@@ -142,6 +146,14 @@ def windows_scope(policy, packages, part):
 def main():
     host = sys.argv[1]
     policies = json.loads((ROOT / "docs/design/coverage.json").read_text(encoding="utf-8"))
+    if host == "tools-packages":
+        known = members()
+        excluded = set(policies["linux"].get("optional_packages", [])) & set(known)
+        with contextlib.redirect_stdout(sys.stderr):
+            if excluded:
+                report(names(sorted(excluded)), policies["linux"]["optional_reason"])
+        print("\n".join(path for path in known if path.startswith(("engine/", "examples/")) and path not in excluded))
+        return 0
     policy = policies[host]
     if host == "windows":
         policy, packages = windows_scope(policy, policies["linux"]["packages"], sys.argv[2] if len(sys.argv) > 2 else "all")
@@ -152,6 +164,8 @@ def main():
     known = members()
     if missing := excluded - set(known):
         raise SystemExit(f"coverage list has packages that no longer exist: {sorted(missing)}")
+    optional = set(policy.get("optional_packages", [])) & set(known)
+    excluded |= optional
     selected = [path for path in known if path not in excluded]
     if not selected:
         raise SystemExit("no packages selected")
@@ -168,7 +182,8 @@ def main():
     try:
         result = exact([test["name"] for test in tests])
     finally:
-        report(names(sorted(excluded)), policy["reason"])
+        reason = policy["reason"] + (" " + policy["optional_reason"] if optional else "")
+        report(names(sorted(excluded)), reason)
     return result
 
 
