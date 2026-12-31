@@ -29,7 +29,7 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
     float d = near.SampleLevel(at, 0).r;
     if (d > 50000) { held[id.xy] = 0; quick[id.xy] = 0; return; }
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
-    float2 uv = (float2(stands_for(id.xy)) + 0.5) * frame.size.zw;
+    float2 uv = (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw;
     float3 p = world_from(frame, uv, d);
     uint every = uint(mine.numbers.x);
     float2 rays = ceil(size / every);
@@ -44,9 +44,9 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
         float4 b = bounce.SampleLevel((q + 0.5) / rays, 0);
         if (b.a < 0) continue;
         uint frame_no = uint(frame.expose.z);
-        uint2 pixel = uint2(q) * every + (every == 1 ? 0 : uint2(frame_no & 1, (frame_no >> 1) & 1));
+        uint2 pixel = min(shares_with(uint2(q), every, frame_no), uint2(size) - 1);
         float2 there = (pixel + 0.5) / size;
-        float3 o = world_from(frame, (float2(stands_for(pixel)) + 0.5) * frame.size.zw, near.SampleLevel(there, 0).r);
+        float3 o = world_from(frame, (float2(stands_for(pixel, frame.size.xy)) + 0.5) * frame.size.zw, near.SampleLevel(there, 0).r);
         float w = saturate(1 - abs(dot(o - p, n)) / (0.012 * d)) * pow(saturate(dot(n, unfold(half_surface.SampleLevel(there, 0).xy))), 8);
         // Its own ray counts most, so that detail is not lost here.
         w *= x == 0 && y == 0 ? 1 : (every == 1 ? 0.15 : 0.5);
@@ -60,7 +60,7 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
     // A pixel that had no turn waits for its own ray. Its neighbours' alone would blur it. Where the picture stands
     // still, its mean stays as it is, to the last bit.
     float2 moved = motion.SampleLevel(uv, 0).rg;
-    bool waits = every == 1 && bounce.SampleLevel(at, 0).a < 0;
+    bool waits = whole <= 1e-4 || (every == 1 && bounce.SampleLevel(at, 0).a < 0);
     if (waits) {
         whole = 0;
         float4 same = held_last.SampleLevel(at, 0);
@@ -78,7 +78,8 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
     float fit = 0;
     if (frame.expose.w > 0 && frame.expose.y > DARKEST && all(before > 0) && all(before < 1)) {
         float was = mul(frame.to_clip_last, float4(p, 1)).w;
-        float2 g = before * frame.size.xy * 0.5 - 0.5;
+        // Counted from this texel. The place of its full pixel lies a quarter of a texel beside its middle, and would smear a little in each frame.
+        float2 g = float2(id.xy) + moved * frame.size.xy * 0.5;
         int2 b = int2(floor(g));
         float2 t = g - b;
         [loop] for (uint i = 0; i < 4; i++) {
@@ -98,7 +99,7 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
     float count = 1;
     float3 mean = now;
     float4 fast = now_quick;
-    if (fit > 0.01) {
+    if (fit > 0.01 && sound(old) && sound(old_quick)) {
         float scale = frame.expose.x / max(frame.expose.y, 1e-9);
         old /= fit;
         old_quick /= fit;
@@ -106,9 +107,12 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
         old_quick = min(old_quick * float4(scale, scale, scale, scale * scale), float4(BRIGHTEST.xxx, BRIGHTEST * BRIGHTEST));
         fast = old_quick;
         // Where the light field says that light is changing, the past counts for little.
-        float moving = smoothstep(0.03, 0.2, abs(field_trend(field, field_map, p)));
-        float most = lerp(mine.numbers.y, 3, moving);
-        if (whole > 1e-4) fast = lerp(old_quick, now_quick, max(lerp(0.125, 0.4, moving), 1 / (old.a + 1)));
+        float trend = abs(field_trend(field, field_map, p));
+        float moving = smoothstep(0.03, 0.2, trend);
+        // After a flash it counts for nothing.
+        float over = gone(trend);
+        float most = lerp(lerp(mine.numbers.y, 3, moving), 1, over);
+        if (whole > 1e-4) fast = lerp(old_quick, now_quick, max(lerp(lerp(0.125, 0.4, moving), 1, over), 1 / (old.a + 1)));
         count = min(old.a + (whole > 1e-4 ? 1 : 0), most);
         mean = whole > 1e-4 ? lerp(old.rgb, now, 1 / max(count, 1)) : old.rgb;
     }

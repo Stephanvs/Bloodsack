@@ -20,7 +20,7 @@ static const float NOTHING = 60000;
 void depth_cs(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID)
 {
     uint2 size = uint2(frame.size.xy);
-    uint2 at = min(stands_for(id.xy), size - 1);
+    uint2 at = min(stands_for(id.xy, frame.size.xy), size - 1);
     float d = texel(depth, at, frame.size.zw).r;
     d = d > 0 ? view_distance(frame, d) : NOTHING;
     half_surface[id.xy] = d < NOTHING ? texel(surface, at, frame.size.zw) : float4(0, 0, -1, 1);

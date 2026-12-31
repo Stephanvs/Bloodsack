@@ -1,0 +1,229 @@
+/// Shadows for the lamps that have no map: a ray for each half-size pixel at most, and in each frame no more than the tier has.
+/// Without such lamps nothing of this runs.
+namespace light
+
+/// The most rays of one frame, whatever the size of the picture. When there are more half-size pixels, groups of them share a ray.
+fn ray_budget(t: Tier) -> u64 { match t { .High => 1 << 20, .Medium => 1 << 18, .Low => 1 << 17 } }
+
+/// Rays along the side of a piece. Each ray may take 4,096 steps through the trees, so a piece can take 2 to the 28 of them, which
+/// is about 2 milliseconds on an RTX 3090. No other program can use the card before a piece is done.
+const PIECE: u32 = 256
+
+/// How many half-size pixels share a ray, across and down, so that the picture stays within the budget: 1 by 1, 2 by 1, 2 by 2, 3 by 2
+/// and so on.
+fn group_for(width: u32, height: u32, budget: u64) -> (u32, u32) {
+    let (x, y): (u32, u32) = (1, 1)
+    while groups(width, x).to_u64() * groups(height, y).to_u64() > budget { if x == y { x += 1 } else { y += 1 } }
+    (x, y)
+}
+
+priv fn groups(pixels: u32, every: u32) -> u32 { (pixels + every - 1) / every }
+
+/// Cuts so many rays across and down into pieces: the first ray of each, and how many it has across and down.
+fn pieces_of(width: u32, height: u32) -> Vec<[u32; 4]> {
+    let out: Vec<[u32; 4]> = []
+    let y: u32 = 0
+    while y < height {
+        let x: u32 = 0
+        while x < width {
+            out.push([x, y, std.num.min(PIECE, width - x), std.num.min(PIECE, height - y)])
+            x += PIECE
+        }
+        y += PIECE
+    }
+    out
+}
+
+/// Runs of the blur, each twice as wide as the one before.
+const SMOOTHINGS: u32 = 4
+
+/// The most frames whose rays are added up.
+const REMEMBERED: u32 = 24
+
+/// 65,536 cells with eight lamps each: `reached` in `shade_rays.slang`.
+const REACHED_BYTES: u32 = 65536 * 8 * 4
+
+/// Whether this frame casts rays to lamps, and what it remembers of the last ones.
+@derive(Copy)
+priv struct Shades {
+    /// Lamps without a map in this frame.
+    bare: u64 = 0
+    runs: bool = false
+    /// They ran in the last frame too, so what is remembered is of use.
+    ran: bool = false
+    turn: u32 = 0
+    /// Other lamps are without a map than a frame ago, by a sum over their places.
+    others: bool = false
+    names: u64 = 0
+    /// Lamps have come or gone, or got or lost their maps. One that only moves does none of it.
+    swaps: bool = false
+    /// How many of them are fresh.
+    fresh: u64 = 0
+    /// A pass on the graphics card may add lamps, and nobody here knows when.
+    added: bool = false
+}
+
+/// What is known of a lamp of the scene from the last frame.
+@derive(Copy)
+priv struct Seen { at: math.Vec3, owner: u64, mapped: bool, calm: u32, still: u32 }
+
+/// Frames for which rays go to a lamp as if they had reached it before: after it has moved, come, or lost its shadow map. Cells
+/// know a lamp by its place, so without this the room that it lights would be dark until a ray happens to find it.
+const FRESH: u32 = 4
+/// With more new lamps than this in a frame, none of them counts as fresh. They would take the rays from those that matter.
+const FEW: u64 = 8
+/// How far to look for a lamp of the last frame, when some before it in the list have come or gone.
+const SHIFTED: u64 = 8
+
+/// Counts the lamps without a map, and gives a bit for each lamp that is fresh, and then one for each that has just moved or come.
+@overflow(wrap)
+fn State.note_bare(mut s: State, w: render.World) -> Vec<u32> {
+    let count = s.sorted.from_.len()
+    let words = words_for(s.added_first() + render.MOST_ADDED.to_u64())
+    let out: Vec<u32> = Vec.filled(words * 2, 0)
+    // Lamps of passes are new in each frame.
+    for k in s.added_first() / 32..words {
+        out[k] = 0xFFFF_FFFF
+        out[words + k] = 0xFFFF_FFFF
+    }
+    let mapped: Vec<bool> = Vec.filled(count, false)
+    let (bare, names) = (0u64, 0u64)
+    for i in 0..count {
+        let at = s.sorted.from_[i].to_u64()
+        if s.sorted.words[i * LAMP_WORDS + 13] != NOBODY {
+            mapped[at] = true
+            continue
+        }
+        bare += 1
+        let h: u64 = 14695981039346656037
+        for k in 0..3u64 { h = mixed(h, s.sorted.words[i * LAMP_WORDS + k]) }
+        names += h
+    }
+    s.shades.bare = bare
+    s.shades.others = names != s.shades.names
+    s.shades.names = names
+    // The lamps of the scene stand in nearly the same order in each frame, so the two lists are walked side by side.
+    let now: Vec<Seen> = Vec.with_capacity(count)
+    let next: u64 = 0
+    let new: Vec<u64> = []
+    // As many lamps as before: then one that is not known again has moved, and none has come or gone.
+    let swaps = count != s.seen_lamps.len()
+    for i in 0..count {
+        let (at, owner) = (lamp_at(w.light_words, i).at, w.light_owners[i])
+        let (calm, still) = (0u32, 0u32)
+        let found = false
+        for j in next..std.num.min(next + SHIFTED, s.seen_lamps.len()) {
+            let old = s.seen_lamps[j]
+            if old.at != at && (owner == 0 || old.owner != owner) { continue }
+            if old.at == at && !(old.mapped && !mapped[i]) { calm = std.num.min(old.calm + 1, FRESH) }
+            if old.at == at { still = std.num.min(old.still + 1, FRESH) }
+            if old.mapped != mapped[i] { swaps = true }
+            next = j + 1
+            found = true
+            break
+        }
+        if !found { new.push(i) }
+        now.push(Seen { at, owner, mapped: mapped[i], calm, still })
+    }
+    if new.len() > FEW { for i in new {
+        now[i].calm = FRESH
+        now[i].still = FRESH
+    } }
+    s.shades.swaps = swaps
+    // What rays have found is about other lamps now. In the lowest tier the last map is drawn long after the eye has jumped, so the rest begins
+    // to count anew.
+    if swaps || s.shades.others { s.stood = 0 }
+    s.shades.fresh = 0
+    for i in 0..count {
+        let x = now[s.sorted.from_[i].to_u64()]
+        if s.sorted.words[i * LAMP_WORDS + 13] != NOBODY || x.calm >= FRESH { continue }
+        out[i / 32] |= 1u32 << (i % 32).to_u32()
+        if x.still < FRESH { out[words + i / 32] |= 1u32 << (i % 32).to_u32() }
+        s.shades.fresh += 1
+    }
+    s.seen_lamps = move now
+    out
+}
+
+fn add_shade_passes(mut plan: render.Plan) {
+    plan.pass("light shade rays", at: .Ambient, by: .Compute, reads: ["half depth", "half surface", "shade held.last", "shade lamps.last", "albedo", "energy"], makes: [render.Make { name: "shade raw", size: .Half }, render.Make { name: "shade reach", size: .Half }])
+    plan.pass("light shade steady", at: .Ambient, by: .Both, reads: ["half depth", "half surface", "half distance.last", "half surface.last", "motion", "shade raw", "shade reach", "shade held.last", "shade lamps.last", "shade shine.last"], makes: [
+        render.Make { name: "shade held", size: .Half, keep: true }, render.Make { name: "shade lamps", size: .Half, keep: true }, render.Make { name: "shade shine", format: .Rg16Float, size: .Half, keep: true }
+    ])
+    plan.pass("light shade smooth", at: .Ambient, by: .Compute, reads: ["half depth", "half surface", "shade held", "shade lamps", "shade shine"], makes: [
+        render.Make { name: "shade a", size: .Half }, render.Make { name: "shade b", size: .Half }, render.Make { name: "shine a", format: .Rg16Float, size: .Half }, render.Make { name: "shine b", format: .Rg16Float, size: .Half }
+    ])
+}
+
+/// While nothing changes and the camera stands, what is remembered is as good as it gets. It must have stood for as long as the memory
+/// reaches, or what came into view last would keep its first few rays for good. Lamps that a pass adds come and go without a word.
+fn State.shades_rest(s: State) -> bool { s.field.rests && s.stood >= REMEMBERED && s.shades.ran && !s.resized && !s.shades.added }
+
+fn cast_shades(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    s.shades.ran = s.shades.runs && f.view.steady
+    s.shades.runs = s.how.ray_shadows && s.shades.bare > 0
+    s.shades.added = f.writes(render.ADDED_LAMPS)
+    let .Some(k) = s.kit else { return }
+    // Asked for in each frame, also without a lamp for them. Else the first large fight would wait for the driver to build them.
+    let x = f.compute_pipeline(mut g, "light shade rays") { => shade_rays_cs() }?
+    let _ = f.compute_pipeline(mut g, "light shade steady") { => shade_steady_cs() }?
+    let _ = f.compute_pipeline(mut g, "light shade smooth") { => shade_smooth_cs() }?
+    let to = f.texture("shade raw")
+    let every = group_for(to.width, to.height, ray_budget(s.how.tier))
+    let maps = [f.whole("half depth"), f.whole("half surface"), f.whole("shade held.last"), f.whole("shade lamps.last"), f.whole("albedo"), f.sampled("energy"), gpu.Sampled { texture: k.lobes, sampler: f.smooth }]
+    if k.reached.bytes < REACHED_BYTES {
+        // Buffers begin with zeros, which name no lamp.
+        g.release_buffer(k.reached)
+        k.reached = g.buffer(REACHED_BYTES, gpu.BufferUse { compute_read: true, compute_write: true })?
+        g.name_buffer(k.reached, "lamps that rays reached")
+        s.kit = .Some(k)
+        let empty = f.compute_pipeline(mut g, "light forget") { => forget_cs() }?
+        let p = c.compute([], [k.reached])
+        p.bind(empty)
+        p.dispatch(1024, REACHED_BYTES / 16 / 65536 + 1)
+        p.end()
+    }
+    if !s.shades.runs || s.shades_rest() { return }
+    s.shades.turn = (s.shades.turn + 1) % 60480
+    let p = c.compute([gpu.TextureWrite { texture: to }, gpu.TextureWrite { texture: f.texture("shade reach") }], [k.reached])
+    p.bind(x)
+    p.textures(maps)
+    p.buffers([k.field.room.nodes, k.field.room.tris, k.field.room.things, k.lamps, k.near_bits, k.steps])
+    for q in pieces_of(groups(to.width, every.0), groups(to.height, every.1)) {
+        c.compute_uniform(1, [q[0], q[1], q[2], q[3], every.0, every.1, s.shades.turn, 0])
+        p.dispatch((q[2] + 7) / 8, (q[3] + 7) / 8)
+    }
+    p.end()
+}
+
+fn steady_shades(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let to = [f.texture("shade held"), f.texture("shade lamps"), f.texture("shade shine")]
+    if !s.shades.runs {
+        // They are kept for the next frame, and the renderer brings them to its size. So something has to be in them.
+        c.render([gpu.ColorTarget { texture: t, clear: .Some([0.0; 4]), fresh: true } for t in to]).end()
+        return
+    }
+    let x = f.compute_pipeline(mut g, "light shade steady") { => shade_steady_cs() }?
+    let every = group_for(to[0].width, to[0].height, ray_budget(s.how.tier))
+    let maps = [
+        f.whole("half depth"), f.whole("half surface"), f.whole("half distance.last"), f.whole("half surface.last"), f.whole("motion")
+        f.whole("shade raw"), f.whole("shade held.last"), f.whole("shade lamps.last"), f.whole("shade reach"), f.whole("shade shine.last")
+    ]
+    c.compute_uniform(1, [every.0, every.1, s.shades.turn, if s.shades.ran { REMEMBERED } else { 0 }, if s.shades_rest() { 1 } else if s.shades.swaps { 2 } else { 0 }, if s.stands { 1 } else { 0 }, 0, 0])
+    over(mut c, x, to, maps, [], to[0])
+}
+
+fn smooth_shades(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if !s.shades.runs { return }
+    let x = f.compute_pipeline(mut g, "light shade smooth") { => shade_smooth_cs() }?
+    let (near, surface, lamps) = (f.whole("half depth"), f.whole("half surface"), f.whole("shade lamps"))
+    let (a, b) = ((f.whole("shade a"), f.whole("shine a")), (f.whole("shade b"), f.whole("shine b")))
+    let from_ = (f.whole("shade held"), f.whole("shade shine"))
+    // An even number of runs ends in `shade b`.
+    for i in 0..SMOOTHINGS {
+        let to = if i % 2 == 0 { a } else { b }
+        c.compute_floats(1, [(1u32 << i).to_f32(), if i == 0 { 1.0 } else { 0.0 }, if i + 1 == SMOOTHINGS { 1.0 } else { 0.0 }, 0.0])
+        over(mut c, x, [to.0.texture, to.1.texture], [near, surface, from_.0, lamps, from_.1], [], to.0.texture)
+        from_ = to
+    }
+}

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 61
+Light that follows whatever moves. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 65
 functions of the package, in the namespace `light`.
 
 | File | What it holds |
@@ -42,6 +42,8 @@ pub struct Options {
     /// Does less while nothing in the scene changes. A test and a measurement turn it off to see the full work.
     pub rests: bool = true
     pub bounce: Bounce = Bounce.Auto
+    /// Rays give shadows to the lamps that have no shadow map. Without it they shine through walls.
+    pub ray_shadows: bool = true
     /// What to put in the place of light, for tests and tools.
     pub show: Layer = Layer.Light
     /// Metres in which one surface shades another from the light all around, where no rays do it better.
@@ -323,9 +325,6 @@ pub fn around_fs() -> gpu.Shader
 /// `bounce_draw_cs` of `shaders/bounce_draw.slang`.
 pub fn bounce_draw_cs() -> gpu.Shader
 
-/// `bounce_rays_cs` of `shaders/bounce_rays.slang`.
-pub fn bounce_rays_cs() -> gpu.Shader
-
 /// `bounce_share_cs` of `shaders/bounce_share.slang`.
 pub fn bounce_share_cs() -> gpu.Shader
 
@@ -347,17 +346,23 @@ pub fn direct_fs() -> gpu.Shader
 /// `direct_panes_fs` of `shaders/direct_panes.slang`.
 pub fn direct_panes_fs() -> gpu.Shader
 
+/// `direct_rays_fs` of `shaders/direct_rays.slang`.
+pub fn direct_rays_fs() -> gpu.Shader
+
+/// `direct_rays_panes_fs` of `shaders/direct_rays_panes.slang`.
+pub fn direct_rays_panes_fs() -> gpu.Shader
+
 /// `field_back_cs` of `shaders/field_back.slang`.
 pub fn field_back_cs() -> gpu.Shader
 
-/// `field_light_cs` of `shaders/field_learn.slang`.
+/// `field_light_cs` of `shaders/field_light.slang`.
 pub fn field_light_cs() -> gpu.Shader
-
-/// `field_reach_cs` of `shaders/field_learn.slang`.
-pub fn field_reach_cs() -> gpu.Shader
 
 /// `field_rays_cs` of `shaders/field_rays.slang`.
 pub fn field_rays_cs() -> gpu.Shader
+
+/// `field_reach_cs` of `shaders/field_reach.slang`.
+pub fn field_reach_cs() -> gpu.Shader
 
 /// `forget_cs` of `shaders/forget.slang`.
 pub fn forget_cs() -> gpu.Shader
@@ -385,6 +390,15 @@ pub fn pane_sun_fs() -> gpu.Shader
 
 /// `picks_cs` of `shaders/picks.slang`.
 pub fn picks_cs() -> gpu.Shader
+
+/// `shade_rays_cs` of `shaders/shade_rays.slang`.
+pub fn shade_rays_cs() -> gpu.Shader
+
+/// `shade_smooth_cs` of `shaders/shade_smooth.slang`.
+pub fn shade_smooth_cs() -> gpu.Shader
+
+/// `shade_steady_cs` of `shaders/shade_steady.slang`.
+pub fn shade_steady_cs() -> gpu.Shader
 
 /// `steady_open_cs` of `shaders/steady_open.slang`.
 pub fn steady_open_cs() -> gpu.Shader
@@ -429,6 +443,8 @@ pub struct Placed {
     pub rows: [f32; 12]
     /// Multiplies the colour of its surfaces.
     pub tint: [f32; 4] = [1.0; 4]
+    /// Turned inside out, by a scale below 0 along one axis or three. The rows of a thing that is also flat do not say it.
+    pub mirrored: bool = false
 }
 
 /// Puts models into the scene, in the place of those that were there. At most `MOST_THINGS` of them count.
@@ -495,9 +511,14 @@ pub struct Tri {
     pub a: math.Vec3
     pub b: math.Vec3
     pub material: u32 = 0
-    /// Rays pass a triangle of glass and take on its colour. 0 is solid, and `glass_of` makes the rest.
+    /// Rays pass a triangle of glass and take on its colour. 0 is solid, and `glass_of` and `ROUGH` are the rest.
     pub glass: u32 = 0
 }
+
+/// `Tri.glass` for a triangle that rays know only roughly: a picture cuts holes into it, such as leaves and fences, or it bends, and the
+/// tree has its rest pose. Rays that ask for the shadow of a lamp pass it, because no shadow is better than a wrong one. The
+/// others meet it.
+pub const ROUGH: u32 = 1 << 26
 
 /// What light keeps when it passes glass, for `Tri.glass`: the root of each share in 8 bits. Glass with one side counts where a
 /// ray meets its front, so a closed pane counts once.

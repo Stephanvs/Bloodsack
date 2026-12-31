@@ -113,6 +113,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
 | `examples/sky_check/` | The sky in the renderer's frame, and what it costs: [`day.png`](examples/sky_check/pictures/day.png), a [`room.png`](examples/sky_check/pictures/room.png) in the morning and a [`street.png`](examples/sky_check/pictures/street.png) in fog |
+| `examples/light_check/` | Compares the light of `engine/light` with the path tracer. `clouds` finds faint stains on smooth walls, which no mean over a picture shows, in steps of a display with 255 of them, and `crawl` says whether they move |
 | `examples/views_check/` | Several cameras in one picture, such as the parts of two or four players: [`yard.png`](examples/views_check/pictures/yard.png). It holds that each sees what it would see alone, and measures what they cost |
 | `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
 | `examples/whole_check/` | The picture with every layer that a game has, against the path tracer, in nine scenes. It prints where the picture is farthest off and which layer to look at. Run it before you hand over a change to a shader |

@@ -21,6 +21,8 @@ pub struct Options {
     /// Does less while nothing in the scene changes. A test and a measurement turn it off to see the full work.
     pub rests: bool = true
     pub bounce: Bounce = Bounce.Auto
+    /// Rays give shadows to the lamps that have no shadow map. Without it they shine through walls.
+    pub ray_shadows: bool = true
     /// What to put in the place of light, for tests and tools.
     pub show: Layer = Layer.Light
     /// Metres in which one surface shades another from the light all around, where no rays do it better.
@@ -63,6 +65,8 @@ pub struct State {
     /// Where the camera was, the way it looked and how wide, and whether it still does.
     priv seen_from: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
     priv stands: bool = false
+    /// For how many frames it has.
+    priv stood: u32 = 0
     /// The size of the last frame's scene, and of its picture.
     priv size: [u32; 2] = [0; 2]
     priv picture: [u32; 2] = [0; 2]
@@ -72,6 +76,8 @@ pub struct State {
     pub maps_drawn: u64 = 0
     /// The last map that could go to a lamp without one did.
     priv helped: bool = false
+    priv shades: Shades = Shades {}
+    priv seen_lamps: Vec<Seen> = []
 }
 
 /// Textures and buffers that outlive a frame and belong to no plan.
@@ -89,6 +95,8 @@ priv struct Kit {
     atlas: gpu.Texture
     lobes: gpu.Texture
     tints: Tints
+    /// Which lamps rays have reached, from where. It is small until rays are cast to lamps.
+    reached: gpu.Buffer
     field: FieldKit
 }
 
@@ -128,12 +136,14 @@ pub layer Dynamic(how: Options): render.Passes needs { render.Passes, gpu.Driver
             "light glass" => std.sync.Shared.with_mutex(held) { mut s => draw_tints(mut s, mut g, mut c, mut f)? }
             "light depth" => std.sync.Shared.with_mutex(held) { mut s => halve(mut s, mut g, mut c, mut f)? }
             "light lists" => std.sync.Shared.with_mutex(held) { mut s => list_lamps(mut s, mut g, mut c, mut f)? }
+            "light shade rays" => std.sync.Shared.with_mutex(held) { mut s => cast_shades(mut s, mut g, mut c, mut f)? }
+            "light shade steady" => std.sync.Shared.with_mutex(held) { mut s => steady_shades(mut s, mut g, mut c, mut f)? }
+            "light shade smooth" => std.sync.Shared.with_mutex(held) { mut s => smooth_shades(mut s, mut g, mut c, mut f)? }
             "light direct" => std.sync.Shared.with_mutex(held) { mut s => shine_lamps(mut s, mut g, mut c, mut f)? }
             "light things" => std.sync.Shared.with_mutex(held) { mut s => send_things(mut s, mut g, mut c, mut f)? }
             "light field" => std.sync.Shared.with_mutex(held) { mut s => learn_field(mut s, mut g, mut c, mut f)? }
             "light open" => std.sync.Shared.with_mutex(held) { mut s => find_open(mut s, mut g, mut c, mut f)? }
             "light open steady" => steady_open(mut g, mut c, mut f)?
-            "light bounce rays" => std.sync.Shared.with_mutex(held) { mut s => cast_bounce(mut s, mut g, mut c, mut f)? }
             "light bounce draw" => std.sync.Shared.with_mutex(held) { mut s => draw_bounce(mut s, mut g, mut c, mut f)? }
             "light bounce share" => std.sync.Shared.with_mutex(held) { mut s => share_bounce(mut s, mut g, mut c, mut f)? }
             "light bounce steady" => std.sync.Shared.with_mutex(held) { mut s => steady_bounce(mut s, mut g, mut c, mut f)? }
@@ -167,17 +177,19 @@ fn add_passes(how: Options, mut plan: render.Plan) {
         // The first of them for the next frame. The renderer brings what is kept to a new size only without mips.
         render.Make { name: "half distance", format: .R32Float, size: .Half, keep: true }
     ])
-    plan.pass("light direct", at: .Ambient, reads: ["depth", "surface", "albedo", "energy", "shadow", "half depth"], writes: ["hdr"])
+    let direct: Vec<str> = ["depth", "surface", "albedo", "energy", "shadow", "half depth"]
+    if how.ray_shadows {
+        add_shade_passes(mut plan)
+        for x in ["half surface", "shade b"] { direct.push(x.clone()) }
+    }
+    plan.pass("light direct", at: .Ambient, reads: direct, writes: ["hdr"])
     plan.pass("light open", at: .Ambient, by: .Compute, reads: ["half depth", "half surface"], makes: [render.Make { name: "open raw", size: .Half }])
     plan.pass("light open steady", at: .Ambient, by: .Both, reads: ["half depth", "half surface", "half distance.last", "motion", "open raw", "open.last"], makes: [render.Make { name: "open", size: .Half, keep: true }])
     let around: Vec<str> = ["depth", "surface", "albedo", "energy", "environment", "half depth", "half surface", "open"]
     if casts_rays(how) {
-        if apart(how.tier) == 1 {
-            plan.pass("light bounce draw", at: .Ambient, by: .Compute, reads: ["environment", "half depth", "half surface", "half distance.last", "half surface.last", "motion", "bounce samples.last"], makes: [render.Make { name: "bounce samples", size: .Half, per_pixel: 32, keep: true }])
-            plan.pass("light bounce share", at: .Ambient, by: .Compute, reads: ["half depth", "half surface", "bounce samples"], makes: [render.Make { name: "bounce", size: .Half }])
-        } else {
-            plan.pass("light bounce rays", at: .Ambient, by: .Compute, reads: ["environment", "half depth", "half surface"], makes: [render.Make { name: "bounce", size: .Quarter }])
-        }
+        let size: render.Size = if apart(how.tier) == 1 { .Half } else { .Quarter }
+        plan.pass("light bounce draw", at: .Ambient, by: .Compute, reads: ["environment", "half depth", "half surface", "half distance.last", "half surface.last", "motion", "bounce samples.last"], makes: [render.Make { name: "bounce samples", size, per_pixel: 32, keep: true }])
+        plan.pass("light bounce share", at: .Ambient, by: .Compute, reads: ["half depth", "half surface", "bounce samples"], makes: [render.Make { name: "bounce", size }])
         plan.pass("light bounce steady", at: .Ambient, by: .Both, reads: ["half depth", "half surface", "half distance.last", "half surface.last", "motion", "bounce", "bounce held.last", "bounce quick.last"], makes: [
             render.Make { name: "bounce held", size: .Half, keep: true }, render.Make { name: "bounce quick", size: .Half, keep: true }
         ])
@@ -243,6 +255,7 @@ priv fn open_kit(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, world: u64) 
         none: g.buffer(64, BOTH)?
         lobes: g.texture(gpu.TextureSpec { width: LOBES.to_u32(), height: LOBES.to_u32(), format: .Rgba32Float })?
         tints: Tints.open(mut g, mut c, .None)?
+        reached: g.buffer(16, BOTH)?
         field: FieldKit.open(mut g, mut c, s.how.tier)?
     }
     g.name_texture(k.atlas, "lamp shadows")
@@ -287,9 +300,10 @@ fn prepare_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     // Nothing is added yet.
     c.copy_buffer(k.none, f.buffer(render.ADDED_LAMPS), 64)
     // The same lamps, seen from the same place, are sorted already.
-    s.stands = f.view.steady && s.seen_from == [v.eye, forward, math.Vec3.new(v.fov, 0.0, 0.0)]
-    if steady && s.stands && !s.resized && s.jobs.is_empty() { return }
-    s.seen_from = [v.eye, forward, math.Vec3.new(v.fov, 0.0, 0.0)]
+    s.note_eye(v)
+    // What was new about the lamps without a map in the last frame is not new any more.
+    let settled = s.shades.fresh == 0 && !s.shades.others && !s.shades.swaps
+    if steady && s.stands && !s.resized && s.jobs.is_empty() && settled { return }
     s.sorted = Sorted.of(f.world.light_words, v.eye, forward)
     if s.how.every_lamp { for x in mut s.sorted.steps { x = (std.num.max(f.world.light_count, 1).to_u32() - 1) << 16 } }
     let cubes = s.name_cubes()
@@ -301,9 +315,11 @@ fn prepare_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     while s.sorted.words.len() < first * LAMP_WORDS { s.sorted.words.push(0) }
     let (across, down) = (tiles(v.width).to_u64(), tiles(v.height).to_u64())
     for x in [0u64, first, words_for(all), across] { s.sorted.steps.push(x.to_u32()) }
+    s.sorted.steps.append_copy(s.note_bare(f.world))
     k.lamps = room(mut g, k.lamps, all * 64, BOTH, "lamps")?
     k.bits = room(mut g, k.bits, across * down * words_for(all) * 4, BOTH, "lamp bits")?
     k.near_bits = room(mut g, k.near_bits, across * down * words_for(all) * 4, BOTH, "lamp bits of surfaces")?
+    k.steps = room(mut g, k.steps, s.sorted.steps.len() * 4, BOTH, "lamp steps")?
     k.cubes = room(mut g, k.cubes, cubes.len() * 4, READ, "lamp cubes")?
     k.casters = room(mut g, k.casters, casters.len() * 4, gpu.BufferUse { vertex: true }, "shadow casters")?
     s.kit = .Some(k)
@@ -315,6 +331,14 @@ fn prepare_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: rende
     f.world.staging.f32s(g, k.cubes, 0, cubes)
     f.world.staging.u32s(g, k.casters, 0, casters)
     f.world.staging.flush(g, mut c)
+}
+
+/// Counts the frames in which the camera has stood where it was a frame before.
+fn State.note_eye(mut s: State, v: render.View) {
+    let now = [v.eye, math.Vec3.new(-v.to_view.x_axis.z, -v.to_view.y_axis.z, -v.to_view.z_axis.z), math.Vec3.new(v.fov, 0.0, 0.0)]
+    s.stands = v.steady && s.seen_from == [now[0], now[1], now[2]]
+    s.stood = if s.stands { std.num.min(s.stood + 1, 1 << 20) } else { 0 }
+    s.seen_from = [now[0], now[1], now[2]]
 }
 
 /// Counts the frames without a change, and says whether this is one of them.
@@ -395,10 +419,17 @@ fn lamp_taps(t: Tier) -> f32 { match t { .High => 24.0, .Medium => 12.0, .Low =>
 
 fn shine_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
     let .Some(k) = s.kit else { return }
-    let panes = k.tints.there
-    let x = f.pipeline(mut g, if panes { "light direct, panes" } else { "light direct" }) { =>
-        gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: if panes { direct_panes_fs() } else { direct_fs() }, outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] }
+    let (panes, rays) = (k.tints.there, s.shades.runs)
+    let x = f.pipeline(mut g, "light direct, panes $panes, rays $rays") { =>
+        let light = if rays { if panes { direct_rays_panes_fs() } else { direct_rays_fs() } } else if panes { direct_panes_fs() } else { direct_fs() }
+        gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: light, outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] }
     }?
+    if !rays && s.how.ray_shadows {
+        // The first lamp without a map must not wait for its shader.
+        let _ = f.pipeline(mut g, "light direct, panes $panes, rays true") { =>
+            gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: if panes { direct_rays_panes_fs() } else { direct_rays_fs() }, outputs: [gpu.Output { format: .Rgba16Float, blend: .Add }] }
+        }?
+    }
     let (sx, sy) = slopes(f.view)
     let (sun, close): (f32, f32) = match s.how.tier { .High => (32.0, 12.0), .Medium => (20.0, 8.0), .Low => (12.0, 0.0) }
     c.fragment_uniform(1, f.shadow_numbers())
@@ -411,6 +442,7 @@ fn shine_lamps(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.
         gpu.Sampled { texture: k.lobes, sampler: f.smooth }, f.whole("half depth")
     ]
     if panes { for t in [k.tints.sun, k.tints.lamps] { maps.push(gpu.Sampled { texture: t, sampler: f.smooth }) } }
+    if rays { for name in ["half surface", "shade b"] { maps.push(f.whole(name)) } }
     let p = f.render(mut c, ["hdr"], "")
     p.bind(x)
     p.textures(maps)

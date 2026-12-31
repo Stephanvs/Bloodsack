@@ -24,7 +24,7 @@ void bounce_smooth_cs(uint3 id : SV_DispatchThreadID)
     bool first = mine.numbers.y > 0;
     float4 here = source.SampleLevel(at, 0);
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
-    float3 p = world_from(frame, (float2(stands_for(id.xy)) + 0.5) * frame.size.zw, d);
+    float3 p = world_from(frame, (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw, d);
     // How uncertain the brightness is: the spread of the rays around here over the root of their number.
     float spread = here.a;
     if (first) {
@@ -60,7 +60,7 @@ void bounce_smooth_cs(uint3 id : SV_DispatchThreadID)
             float2 there = (q + 0.5) / size;
             float e = near.SampleLevel(there, 0).r;
             if (e > 50000) continue;
-            float3 o = world_from(frame, (float2(stands_for(uint2(q))) + 0.5) * frame.size.zw, e);
+            float3 o = world_from(frame, (float2(stands_for(uint2(q), frame.size.xy)) + 0.5) * frame.size.zw, e);
             float w = (ring == 1 ? (x != 0 && y != 0 ? 0.44 : 0.66) : (x != 0 && y != 0 ? 0.04 : 0.17));
             w *= exp(-abs(dot(o - p, n)) / (0.006 * d + 0.002)) * pow(saturate(dot(n, unfold(half_surface.SampleLevel(there, 0).xy))), 32);
             if (w < 1e-4) continue;

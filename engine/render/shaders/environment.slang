@@ -49,6 +49,8 @@ void environment_cs(uint3 id : SV_DispatchThreadID)
             weight += nl;
         }
     }
+    // Endless light would spread through everything that adds it up, so it ends where a 16-bit float does. What is no number is none.
+    float3 light = sum / max(weight, 0.0001);
     // The share of it that gets to where the camera is.
-    environment[id.xy] = float4(sum / max(weight, 0.0001) * frame.sky_side.w, 1);
+    environment[id.xy] = float4(min(select((asuint(light) & 0x7FFFFFFF) > 0x7F800000, 0, light), 65504) * frame.sky_side.w, 1);
 }

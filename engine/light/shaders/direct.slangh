@@ -1,5 +1,6 @@
 // Light from the sun and from every lamp, once for each pixel. With `PANES` it takes on the colour of the glass that it has
-// passed. That is a shader of its own, because the looks cost a fifth more also where no glass is.
+// passed. That is a shader of its own, because the looks cost a fifth more also where no glass is. With `RAYS` the lamps that
+// have no shadow map shine as far as rays have reached them.
 #include "tint.slangh"
 #include "sun_shadow.slangh"
 
@@ -24,6 +25,22 @@ FRAGMENT_SAMPLED(Sampler2D, near, 9);
 #ifdef PANES
 FRAGMENT_SAMPLED(Sampler2DArray, sun_tints, 10);
 FRAGMENT_SAMPLED(Sampler2D, lamp_tints, 11);
+#ifdef RAYS
+FRAGMENT_SAMPLED(Sampler2D, half_surface, 12);
+FRAGMENT_SAMPLED(Sampler2D, shade, 13);
+FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 14);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 15);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 16);
+FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 17);
+#else
+FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 12);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 13);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 14);
+FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 15);
+#endif
+#elif defined(RAYS)
+FRAGMENT_SAMPLED(Sampler2D, half_surface, 10);
+FRAGMENT_SAMPLED(Sampler2D, shade, 11);
 FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 12);
 FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 13);
 FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 14);
@@ -33,6 +50,34 @@ FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 10);
 FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 11);
 FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 12);
 FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 13);
+#endif
+
+#ifdef RAYS
+// How much of the light of the lamps without a map arrives, from the four half-size pixels around, those on this surface.
+// The alpha is the same for their highlights.
+float4 share_here(float2 pixel, float3 at, float3 n, float d)
+{
+    float2 size = ceil(frame.size.xy * 0.5);
+    float2 h = pixel * 0.5 - 0.5;
+    int2 b = int2(floor(h));
+    float2 t = h - b;
+    float4 sum = 0;
+    float whole = 0;
+    [loop] for (uint k = 0; k < 4; k++) {
+        int2 o = int2(k & 1, k >> 1);
+        int2 q = clamp(b + o, 0, int2(size) - 1);
+        float2 there = (q + 0.5) / size;
+        float e = near.SampleLevel(there, 0).r;
+        if (e > 50000) continue;
+        float3 p = world_from(frame, (float2(stands_for(uint2(q), frame.size.xy)) + 0.5) * frame.size.zw, e);
+        float w = (o.x == 1 ? t.x : 1 - t.x) * (o.y == 1 ? t.y : 1 - t.y) + 0.02;
+        w *= exp(-abs(dot(p - at, n)) / (0.004 * d + 0.001)) * pow(saturate(dot(n, unfold(half_surface.SampleLevel(there, 0).xy))), 16) + 1e-5;
+        sum += shade.SampleLevel(there, 0) * w;
+        whole += w;
+    }
+    // A tip before the sky may have none. All light of lamps behind walls would shine out there.
+    return whole > 0 ? sum / whole : 0;
+}
 #endif
 
 // The most lamps that one pixel shades. No scene of use comes near it. Without a limit, tens of thousands of lamps in one
@@ -84,18 +129,20 @@ float4 direct(Cover i)
     float3 view = normalize(frame.eye.xyz - at);
     float3 seen = normalize(n + view * max(0, 0.001 - dot(n, view)));
     Surface s = surface_of(a.rgb, a.a, g.z, seen, view, energy);
-    // The surface's own normal, without bumps, from the depth around it.
+    // The surface's own normal, without bumps, from the depth around it: on each axis from the nearer neighbour, and never from one
+    // outside of the picture. There the depth repeats and the place does not, so the last row of a floor would face the camera.
     float3 px = beside(i.uv + float2(frame.size.z, 0)) - at;
     float3 mx = at - beside(i.uv - float2(frame.size.z, 0));
     float3 py = beside(i.uv + float2(0, frame.size.w)) - at;
     float3 my = at - beside(i.uv - float2(0, frame.size.w));
-    float3 dx = dot(px, px) < dot(mx, mx) ? px : mx, dy = dot(py, py) < dot(my, my) ? py : my;
+    bool2 first = i.uv < frame.size.zw, last = i.uv > 1 - frame.size.zw;
+    float3 dx = first.x || !last.x && dot(px, px) < dot(mx, mx) ? px : mx, dy = first.y || !last.y && dot(py, py) < dot(my, my) ? py : my;
     float3 flat_n = cross(dy, dx);
     flat_n = dot(flat_n, flat_n) > 0 ? normalize(flat_n) : n;
     if (dot(flat_n, view) < 0) flat_n = -flat_n;
     if (dot(flat_n, n) < 0.2) flat_n = n;
 
-    float3 sum = 0;
+    float3 sum = 0, bare = 0, shine = 0;   // `bare` is the dull light of lamps without a map, and `shine` their highlights
     if (frame.sun_toward.w > 0) {
         float3 sun = -frame.sun_toward.xyz;
         float3 lit = reflect_light(s, sun) * frame.sun_light.rgb * sun_left(frame, at);
@@ -118,20 +165,31 @@ float4 direct(Cover i)
         if (l.kind != 0 && l.at.w > 0 && d2 >= l.at.w * l.at.w) continue;
         looked.y++;
         if (looked.y > MOST_SHADED) break;
-        float3 lit;
-        if (l.kind >= BALL) lit = reflect_shape(s, l, at, lobes) * l.light.rgb * fades(l, d2);
-        else if (dot(flat_n, toward) <= 0) continue;
-        else lit = reflect_light(s, toward) * l.light.rgb * (l.kind == 0 ? 1 : arrives(l, toward, d2));
-        if (!any(lit > 0)) continue;
+        if (l.kind < BALL && dot(flat_n, toward) <= 0) continue;
+        float3 dull, glint, falls;
+        if (!lamp_light(s, l, at, lobes, dull, glint, falls)) continue;
         if (l.shadow != 0xFFFFFFFF) {
             looked.z++;
-            lit *= lamp_shadow(cubes[l.shadow], l, lamp_map, lamp_raw, at, flat_n, uint(mine.taps.y), 0.5);
+            float3 lit = (dull + glint) * lamp_shadow(cubes[l.shadow], l, lamp_map, lamp_raw, at, flat_n, uint(mine.taps.y), 0.5);
 #ifdef PANES
             if (any(lit > 0)) lit *= lamp_tint(cubes[l.shadow], lamp_tints, at);
 #endif
+            sum += lit;
+        } else {
+            bare += dull;
+            shine += glint;
         }
-        sum += lit;
     }
+#ifdef RAYS
+    if (any(bare > 0) || any(shine > 0)) {
+        float4 share = share_here(i.pos.xy, at, n, distance);
+        bare *= share.rgb;
+        // The share of the highlights is a brightness alone. Glass on the way colours them as it does the dull light.
+        float grey = luminance(share.rgb);
+        shine *= grey > 1e-4 ? share.a / grey * share.rgb : share.a;
+    }
+#endif
+    sum += bare + shine;
     if (mine.across.w > 0) return float4(looked, 1);
     return float4(min(sum * frame.expose.x, 60000), 1);
 }

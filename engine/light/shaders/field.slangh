@@ -24,16 +24,15 @@ struct Field
     float4 more3;      // one over the exposure that the stored light was multiplied by, the exposure for what is stored now, and what brings the stored light to it
 };
 
-// The most that a picture of 16-bit floats is given. Past 65,504 some cards store infinity, which no mean gets rid of.
-static const float MOST_STORED = 60000;
-// At an exposure below this nothing is seen, and 16-bit floats would keep nothing either.
-static const float DARKEST = 1e-6;
+
+// Frames that the slow mean of a point holds, and how many times its noise it may stray from the quick one.
+static const float MEMORY = 64, STRAYS = 3;
 
 // What a ray of a point found: the light, how far it went, and the normal of what it met. The light is its largest part as
 // a float and the share of each part in 10 bits, so that a sign at noon fits.
 uint4 pack_found(float3 light, float distance, float3 normal)
 {
-    float most = max(max(light.r, light.g), max(light.b, 1e-20));
+    float most = min(max(max(light.r, light.g), max(light.b, 1e-20)), 1e15);
     uint3 part = uint3(round(saturate(light / most) * 1023));
     int2 n = int2(round(clamp(fold(normal), -1, 1) * 32767));
     return uint4(asuint(most), part.r | (part.g << 10) | (part.b << 20), uint(n.x & 0xFFFF) | (uint(n.y & 0xFFFF) << 16), asuint(distance));
@@ -53,10 +52,33 @@ bool takes_turn(Field f, uint level)
     return level < 2 || level - 2 == frame_no % 3;
 }
 
+// The share that the rays of one turn get while light changes. A far grid has a turn in every third frame, and must forget as much in
+// it as a near one in three, or it would go on feeding the near ones with light that is gone.
+float share_of_change(uint level) { return level < 2 ? 0.6 : 0.936; }
+
 // Walls like to stand on whole metres. A point in the plane of a wall would see both of its sides, so the
 // points stand a little off such places.
 static const float3 ASIDE = float3(0.41, 0.37, 0.43);
 float3 point_place(int3 c, float space) { return (float3(c) + ASIDE) * space; }
+
+// Even directions over the whole sphere, turned as one from frame to frame.
+float3 spiral(uint i, uint n, float3 axis, float turn)
+{
+    float z = 1 - (2 * i + 1.0) / n;
+    float r = sqrt(max(0, 1 - z * z));
+    float a = i * GOLDEN + turn;
+    float3 x, y;
+    across_of(axis, x, y);
+    return x * r * cos(a) + y * r * sin(a) + axis * z;
+}
+
+// How the rays of this frame are turned: their axis, and the angle around it. All points share it.
+float4 turn_now(Field f)
+{
+    uint seed = scramble(uint(f.more.y) * 7919 + 13);
+    float u = chance(seed) * 2 - 1, v = chance(seed) * 2 * PI, w = chance(seed) * 2 * PI;
+    return float4(sqrt(1 - u * u) * cos(v), sqrt(1 - u * u) * sin(v), u, w);
+}
 
 int3 wrapped(int3 c) { return ((c % GRID) + GRID) % GRID; }
 
@@ -85,14 +107,14 @@ struct Two { float3 one; float3 other; float sure; };
 // Light at a surface at `at` that faces `n`: what arrives around the directions `way` and `other`, over pi, and how
 // much of an answer there is. For the normal itself that is the irradiance. How well a point sees the place is the
 // slow part, and it is the same for both.
-Two level_light(Field f, uint level, Sampler2D light, Sampler2D reach, float3 at, float3 n, float3 way, float3 other, bool both, float3 seen_from)
+Two level_light(Field f, uint level, Sampler2D light, Sampler2D reach, float3 at, float3 n, float3 way, float3 other, bool both, float3 lift)
 {
     float space = f.level[level].w;
     float3 place = at / space - ASIDE;
     int3 base = int3(floor(place));
     float3 part = place - base;
     // Off the surface and toward the eye, where the points see it.
-    float3 off = at + (n * 0.25 + seen_from * 0.1) * space;
+    float3 off = at + lift * space;
     float4 sum = 0;
     float3 sum2 = 0;
     float whole = 0;
@@ -160,7 +182,7 @@ float field_trend(Field f, Sampler2D light, float3 at)
 
 // The alpha or `sure` says how well the points see the place, from 0 to 1. Near 0 the answer comes from points that hardly
 // see it, and those may stand on the other side of a wall.
-Two field_both(Field f, Sampler2D light, Sampler2D reach, Sampler2D environment, float3 at, float3 n, float3 way, float3 other, bool both, float3 seen_from)
+Two field_lifted(Field f, Sampler2D light, Sampler2D reach, Sampler2D environment, float3 at, float3 n, float3 way, float3 other, bool both, float3 lift)
 {
     Two sum = (Two)0;
     float left = 1;
@@ -169,7 +191,7 @@ Two field_both(Field f, Sampler2D light, Sampler2D reach, Sampler2D environment,
         float3 room = min(place, float3(GRID - 1) - place);
         float inside = saturate(min(room.x, min(room.y, room.z)));
         if (inside <= 0) continue;
-        Two t = level_light(f, k, light, reach, at, n, way, other, both, seen_from);
+        Two t = level_light(f, k, light, reach, at, n, way, other, both, lift);
         sum.one += t.one * left * inside;
         sum.other += t.other * left * inside;
         sum.sure += t.sure * left * inside;
@@ -179,6 +201,12 @@ Two field_both(Field f, Sampler2D light, Sampler2D reach, Sampler2D environment,
     if (both) sum.other += even_light(environment, other) * left;
     sum.sure += left;
     return sum;
+}
+
+// `seen_from` is the way to the eye.
+Two field_both(Field f, Sampler2D light, Sampler2D reach, Sampler2D environment, float3 at, float3 n, float3 way, float3 other, bool both, float3 seen_from)
+{
+    return field_lifted(f, light, reach, environment, at, n, way, other, both, n * 0.25 + seen_from * 0.1);
 }
 
 float4 field_answer(Field f, Sampler2D light, Sampler2D reach, Sampler2D environment, float3 at, float3 n, float3 way, float3 seen_from)

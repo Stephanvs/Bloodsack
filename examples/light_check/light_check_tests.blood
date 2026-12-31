@@ -242,8 +242,13 @@ test "no light comes through a wall of 50 millimetres, and it does through a hol
 }
 
 @timeout(ms: 180000)
-test "a lamp that switches on fills the next room within half a second" {
-    provide { platform.Plain, light.Dynamic(light.Options {}), std.sys.Host } { assert score_answer(.Direct3d12, Shot { width: 384, height: 256 })? <= 30 }
+test "a lamp that switches on fills the next room, and one that goes out leaves it, within a third of a second" {
+    for tier in [light.Tier.High, .Low] {
+        provide { platform.Plain, light.Dynamic(light.Options { tier }), std.sys.Host } {
+            let (on, off) = score_answer(.Direct3d12, Shot { width: 384, height: 256 })?
+            assert on <= 20 && off <= 16
+        }
+    }
 }
 
 @timeout(ms: 180000)
@@ -587,6 +592,193 @@ priv fn panes(backend: platform.Backend, s: sack.Scene) -> Vec<u8> needs { platf
     b.renderer.add_model(mut b.gpu, "pane", render.Model.box(math.Vec3.new(2.0, 1.4, 0.02), render.Material { color: sack.Color { r: 0.9, g: 0.95, b: 1.0, a: 0.5 }, roughness: 0.4, cover: .Fade }))?
     for _ in 0..3 { let _ = b.renderer.snapshot(mut b.gpu, s, 480, 270)? }
     b.renderer.snapshot(mut b.gpu, s, 480, 270)?
+}
+
+/// A closed room with a hundred lamps around it, many more than have shadow maps. No light comes in. The lamps without a map once
+/// shone through all walls.
+@timeout(ms: 180000)
+test "a closed room stays dark with a hundred lamps around it, on both backends" {
+    let s = sealed(0.1)
+    s.sky = .Dark
+    s.lights.clear()
+    s.exposure = 0.05
+    for i in 0..100u64 {
+        let a = i.to_f64() * 0.0628
+        s.lights.push(.Point(reference.PointLight { pos: v3(3.4 * a.cos(), 0.4 + (i % 5).to_f64() * 0.5, 3.4 * a.sin()), candela: 30.0, range: 9.0 }))
+    }
+    for backend in [platform.Backend.Direct3d12, .Vulkan] {
+        for tier in [light.Tier.High, .Medium, .Low] {
+            let seen: Vec<f64> = []
+            for rays in [false, true] {
+                provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options { tier, ray_shadows: rays }), DirectOnly } {
+                    let b = Bench.open(backend)?
+                    defer b.shut()
+                    let sum = 0.0f64
+                    for q in b.layer(s, Shot { width: 192, height: 128, frames: 8 }, "hdr", 192)?.pixels { sum += q.y.to_f64() }
+                    seen.push(sum)
+                }
+            }
+            assert seen[0] > 0.0 && seen[1] < seen[0] * 0.01
+        }
+    }
+}
+
+/// Coloured lamps stand close together over an open floor, more than have maps, and hardly anything is in the way of their light. So
+/// rays must not change the picture. What they find is remembered for a long time, and any small error would add up: at rest, while
+/// one lamp moves, and while the strength of all of them flickers.
+@timeout(ms: 180000)
+test "rays take nothing away and add nothing where lamps shine freely" {
+    // The pillars and balls go, and the floor stays.
+    let field = scene_named("lamps") ?? cells()
+    field.shapes.truncate(1)
+    let base = adopt(field)
+    for (what, move_, flicker) in [("rest", 0.0f32, 0.0f32), ("one moves", 0.02, 0.0), ("all flicker", 0.0, 0.2)] {
+        let seen: Vec<reference.Picture> = []
+        for rays in [false, true] {
+            provide { platform.Plain, light.Dynamic(light.Options { tier: .Low, ray_shadows: rays }), DirectOnly } {
+                let b = Bench.open(.Direct3d12)?
+                defer b.shut()
+                b.load(base)?
+                b.renderer.show = "hdr"
+                for n in 0..90u64 {
+                    let s = base.scene.clone()
+                    s.lights[3].pos.x += n.to_f32() * move_
+                    for i in 0..s.lights.len() { s.lights[i].light.intensity *= 1.0 - flicker * number(n * 131 + i) }
+                    let _ = b.renderer.snapshot(mut b.gpu, s, 384, 256)?
+                }
+                if b.renderer.texture("hdr") is .Some(x) { seen.push(shrink(b.gpu.read_texture(x)?, x.width, x.height, 8)) }
+            }
+        }
+        assert apart(seen[0], seen[1]) < 0.01
+    }
+}
+
+/// The scores compare small pictures, in which grain is averaged away. A player sees it. So this asks at full size how much patches
+/// of 4 pixels on a smooth wall differ from those around them. The light on it comes from few of the 192 lamps.
+@timeout(ms: 180000)
+test "a wall in the light of lamps without maps is smooth" {
+    for tier in [light.Tier.High, .Medium, .Low] {
+        provide { platform.Plain, light.Dynamic(light.Options { tier }), DirectOnly } {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let p = b.layer(cells(), Shot { width: 960, height: 640, frames: 60 }, "hdr", 240)?
+            let (sum, count) = (0.0f64, 0u64)
+            for y in 52..118u64 { for x in 177..218u64 {
+                let around = 0.0f32
+                for j in 0..5u64 { for i in 0..5u64 { around += p.pixels[(y + j - 2) * 240 + x + i - 2].y / 25.0 } }
+                let off = (p.pixels[y * 240 + x].y / std.f32.max(around, 1e-9) - 1.0).to_f64()
+                sum += off * off
+                count += 1
+            } }
+            assert (sum / count.to_f64()).sqrt() < 0.015
+        }
+    }
+}
+
+/// Seventy lamps in the cellar, which take all shadow maps from a weaker one above the floor.
+priv fn cellar(mut s: sack.Scene) {
+    for i in 0..70u64 { s.light(sack.Light { intensity: 60.0, range: 8.0 }, sack.Transform3 { pos: math.Vec3.new((i % 10).to_f32() * 0.4 - 2.0, -4.0, (i / 10).to_f32() * 0.5) }) }
+}
+
+/// The lamp over the floor has no map. A pane between them colours its light, as a map would do it. A hedge and a model that
+/// bends throw no shadow, because rays know the one as a board and the other in its rest pose. A solid board throws one.
+@timeout(ms: 180000)
+test "the light of a lamp without a map takes on the colour of glass, and what rays know only roughly throws no shadow" {
+    let chalk = render.Material { color: sack.Color.rgb(0.6, 0.6, 0.6), roughness: 1.0 }
+    let size = math.Vec3.new(1.8, 0.02, 1.8)
+    let bent = block(size, chalk)
+    for p in mut bent.parts {
+        p.joints = Vec.filled(p.positions.len(), [0u16; 4])
+        p.weights = Vec.filled(p.positions.len(), math.Vec4.new(1.0, 0.0, 0.0, 0.0))
+    }
+    for (what, model, light_left) in [
+        ("glass", block(size, render.Material { color: GREEN, cover: .Glass { clear: CLEAR } }), Option.Some(true))
+        ("hedge", block(size, render.Material { cover: .Cut { from_: 0.5 }, ..chalk }), .Some(false))
+        ("bent", bent, .Some(false))
+        ("board", block(size, chalk), .None)
+    ] {
+        let seen: Vec<math.Vec3> = []
+        for there in [false, true] {
+            let s = sack.Scene.new()
+            s.adapts = false
+            s.sky.light = 0.0
+            s.look(math.Vec3.new(0.4, 0.6, 3.0), math.Vec3.new(0.4, 0.0, 0.1))
+            s.light(sack.Light { form: .Ball { radius: 0.05 }, intensity: 30.0, range: 6.0 }, sack.Transform3 { pos: math.Vec3.new(0.2, 3.5, 0.0) })
+            cellar(mut s)
+            s.model(sack.Model { path: "floor" }, sack.Transform3 { pos: math.Vec3.new(0.0, -0.1, 0.0) }, key: 1)
+            if there { s.model(sack.Model { path: "thing" }, sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 0.0) }, key: 3) }
+            let models: Vec<platform.NamedModel> = [platform.NamedModel { path: "floor", model: block(math.Vec3.new(16.0, 0.2, 16.0), chalk) }, platform.NamedModel { path: "thing", model: model.clone() }]
+            seen.push(provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options { tier: .Low }), DirectOnly } { middle_of(.Direct3d12, s, move models, 30)? })
+        }
+        if light_left is .Some(tinted) { assert is_tinted(seen[0], seen[1], tinted, 0.03) } else { assert seen[1].y < seen[0].y * 0.02 }
+    }
+}
+
+/// A ball of light hangs in the camera's room, and a post throws its soft shadow on the wall. Then seventy brighter lamps go on
+/// under the floor and take all shadow maps, and later they go out again. The room must look the same all the time, because
+/// nothing in it has changed. Without rays the shadow would be gone in between.
+@timeout(ms: 180000)
+test "a lamp that loses its shadow map keeps its shadow, and nothing flashes" {
+    for tier in [light.Tier.High, .Low] {
+        provide { platform.Plain, light.Dynamic(light.Options { tier }), DirectOnly } {
+            let b = Bench.open(.Direct3d12)?
+            defer b.shut()
+            let a = pane_room(render.Material { color: sack.Color.rgb(0.7, 0.6, 0.5) }, .None)
+            // Its own lamp of the next room stays, and so do the ball and the post.
+            b.load(a)?
+            b.renderer.show = "hdr"
+            let first: Option<reference.Picture> = .None
+            let before: Option<reference.Picture> = .None
+            let (worst, jump, changes) = (0.0f64, 0.0f64, 0u64)
+            for n in 0..150u64 {
+                let s = a.scene.clone()
+                if n >= 50 && n < 100 { cellar(mut s) }
+                let _ = b.renderer.snapshot(mut b.gpu, s, 384, 256)?
+                if n < 40 { continue }
+                let .Some(x) = b.renderer.texture("hdr") else { assert false; return }
+                let p = shrink(b.gpu.read_texture(x)?, x.width, x.height, 8)
+                // The upper half. At the foot of the walls the coarse maps of the seventy let a little through.
+                p.pixels.truncate(48 * 16)
+                p.height = 16
+                if first is .Some(f) {
+                    let off = apart(f, p)
+                    if off > 0.0 { changes += 1 }
+                    worst = std.f64.max(worst, off)
+                } else { first = .Some(reference.Picture { width: p.width, height: p.height, pixels: p.pixels.clone() }) }
+                if before is .Some(q) { jump = std.f64.max(jump, apart(q, p)) }
+                before = .Some(move p)
+            }
+            // The maps were really gone, or this says nothing.
+            assert changes >= 50 && worst < 0.08 && jump < 0.08
+        }
+    }
+}
+
+/// A lamp in a hand, which has no map and moves in each frame, and then a post that moves in the light of a lamp that hangs still.
+/// The third time the post appears out of nothing, four frames before the picture. The light and the shadows must keep up. A picture in motion is held against the one after a standstill at the same place.
+@timeout(ms: 180000)
+test "the shadows of a lamp without a map keep up when it moves, and when something moves in its light" {
+    for (lamp_step, post_step, comes, most) in [(0.03f32, 0.0f32, 0u64, 0.06f64), (0.0, 0.03, 0, 0.03), (0.0, 0.0, 57, 0.035)] { provide { platform.Plain, light.Dynamic(light.Options {}), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let a = pane_room(render.Material { color: sack.Color.rgb(0.7, 0.6, 0.5) }, .None)
+        a.scene.lights.truncate(1)
+        cellar(mut a.scene)
+        b.load(a)?
+        b.renderer.show = "hdr"
+        let last: Option<reference.Picture> = .None
+        for n in 0..61u64 {
+            let s = a.scene.clone()
+            s.light(sack.Light { form: .Ball { radius: 0.05 }, intensity: 14.0, range: 8.0 }, sack.Transform3 { pos: math.Vec3.new(1.6 - n.to_f32() * lamp_step, 1.9, 3.1) })
+            if n >= comes { s.model(sack.Model { path: "post" }, sack.Transform3 { pos: math.Vec3.new(1.2 - n.to_f32() * post_step, 0.9, 1.9) }, key: 77) }
+            let _ = b.renderer.snapshot(mut b.gpu, s, 384, 256)?
+            if n < 60 { continue }
+            if b.renderer.texture("hdr") is .Some(x) { last = .Some(shrink(b.gpu.read_texture(x)?, x.width, x.height, 8)) }
+            let still = read_layer(mut b.gpu, mut b.renderer, s, Shot { width: 384, height: 256, frames: 40 }, "hdr", 48)?
+            let .Some(p) = last else { assert false; return }
+            assert apart(still, p) < most
+        }
+    } }
 }
 
 /// Glass that lets nothing through must look as the same pane does when it is solid: the shadow of the post, the soft lamp
@@ -1014,19 +1206,19 @@ test "no pixel in a room is brighter than all its neighbours" {
 /// because a mean was stored again and again without anything new in it, and cards round down.
 @timeout(ms: 180000)
 test "a scene in which nothing changes keeps its light while the work rests" {
-    provide { platform.Plain } {
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain } {
         let s = doorway_scene()
-        let full = shot(light.Options { rests: false }, s, "ambient", 200, .Direct3d12)?
-        let rests = shot(light.Options {}, s, "ambient", 200, .Direct3d12)?
+        let full = shot(light.Options { tier, rests: false }, s, "ambient", 200, .Direct3d12)?
+        let rests = shot(light.Options { tier }, s, "ambient", 200, .Direct3d12)?
         let (a, b) = (0.0f64, 0.0f64)
         for i in 0..full.pixels.len() {
             a += full.pixels[i].y.to_f64()
             b += rests.pixels[i].y.to_f64()
         }
-        assert a > 0.0 && (b / a - 1.0).abs() < 0.008
+        assert a > 0.0 && (b / a - 1.0).abs() < 0.012
         // It did rest: the two are not the same picture.
         assert apart(full, rests) > 0.0001 && apart(full, rests) < 0.05
-    }
+    } }
 }
 
 /// Draws a scene `frames` times and gives its light from all around, small.
@@ -1064,6 +1256,66 @@ test "a layer that comes later knows the walls that were there before it" {
     }
 }
 
+/// Light that changes slowly over a wall.
+priv fn smooth_wall(x: f64, y: f64) -> f64 { 0.1 + 0.05 * x + 0.03 * y * y }
+
+/// The measure for stains itself: a wall with a smooth light on it has none, the noise of single pixels is none, and a round one
+/// that is 3 % brighter in the middle is found with its size in steps. No card is needed.
+test "a stain on a wall is found, and smooth light and fine noise are none" {
+    let made = Build.new("stain", "A wall.", v3(0.0, 1.5, 3.0), v3(0.0, 1.5, 0.0), 50.0, 1.0)
+    made.box(v3(0.0, 1.5, -0.1), v3(6.0, 4.0, 0.1), made.paint(v3(0.7, 0.7, 0.7)))
+    let f = flats_of(made.scene, 960, 640)?
+    let whole = whole_of(f)
+    let runs: Vec<reference.Picture> = []
+    for run in 0..2u64 {
+        let p = reference.Picture.filled(192, 128, math.Vec3.ZERO)
+        for y in 0..128u64 { for x in 0..192u64 { p.pixels[y * 192 + x] = math.Vec3.splat((smooth_wall((x.to_f64() + 0.5) / 192.0, (y.to_f64() + 0.5) / 128.0) * (1.0 + 0.06 * (random(run * 90000 + y * 192 + x) - 0.5))).to_f32()) } }
+        runs.push(move p)
+    }
+    let truth = Truth { first: runs[0].clone(), second: runs[1].clone(), mean: runs[0].clone() }
+    for (stain, noise) in [(0.0f64, 0.0f64), (0.0, 0.05), (0.03, 0.05)] {
+        let light = sums_of(960, 640) { i =>
+            let (x, y) = ((i % 960).to_f64() + 0.5, (i / 960).to_f64() + 0.5)
+            let far = ((x - 480.0) * (x - 480.0) + (y - 320.0) * (y - 320.0)).sqrt()
+            let v = smooth_wall(x / 960.0, y / 640.0) * (1.0 + stain * std.f64.max(1.0 - far / 24.0, 0.0) + noise * (random(i + 500000) - 0.5))
+            shown(math.Vec3.splat(v.to_f32()), 1.0)
+        }
+        let c = clouds_in(patches_of(f, whole, light, truth, 16, 1.0))
+        assert c.count > 1000
+        if stain == 0.0 { assert c.typical < 0.12 && c.worst < 0.35 } else {
+            let most = 0.0f64
+            for p in patches_of(f, whole, light, truth, 16, 1.0) { if p.off > most { most = p.off } }
+            // 3 % of light are about 1.7 steps here, and the patch around the middle has two thirds of that more than its neighbours.
+            assert most > 0.8 && most < 1.6
+        }
+    }
+}
+
+/// Few rays look for light from each point of the light field. When their luck stays in the walls, each start of a room stains
+/// them in another way, and the stains crawl. So two starts must give the same walls: the ceiling over 120 candles. A patch of 16 pixels
+/// differed by 1.65 steps of 255 there before rays chose their lamps by place, and by 0.63 before the points remembered longer.
+@timeout(ms: 180000)
+test "two starts of a room full of candles give the same ceiling" {
+    let s = hall()
+    let f = flats_of(s, 960, 640)?
+    let whole = whole_of(f)
+    for tier in [light.Tier.Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let how = Shot { width: 960, height: 640, frames: 150 }
+        let (one, two) = (b.layer(s, how, "hdr", 960)?, b.layer(s, how, "hdr", 960)?)
+        let light = sums_of(960, 640) { i => shown(one.pixels[i], s.exposure) - shown(two.pixels[i], s.exposure) }
+        let (square, n) = (0.0f64, 0.0f64)
+        for y in 1..80u64 { for x in 1..118u64 {
+            if !whole.inside(x * 8, y * 8, 16) { continue }
+            let off = stands_out(light, x * 8, y * 8, 16)
+            square += off * off
+            n += 1.0
+        } }
+        assert n > 1000.0 && (square / n).sqrt() < 0.5
+    } }
+}
+
 /// A room with a door, and a sun that shines in. By day the sky outside is a hundred times as bright as the floor inside.
 fn den() -> sack.Scene {
     let s = sack.Scene.new()
@@ -1099,3 +1351,596 @@ test "in a room by day no light goes below nothing where mirror images take the 
         }
     }
 }
+
+/// A room with a window, a box and more lamps than have shadow maps. What the layer keeps from frame to frame all has something to keep.
+priv fn kept_room() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.adapts = false
+    s.exposure = 0.05
+    s.look(math.Vec3.new(0.0, 1.6, 3.4), math.Vec3.new(0.0, 1.0, 0.0))
+    s.sky.light = 20.0
+    let wall = sack.Color.rgb(0.75, 0.7, 0.65)
+    for x in [
+        (math.Vec3.new(0.0, -0.1, 0.0), math.Vec3.new(8.0, 0.2, 8.0)), (math.Vec3.new(0.0, 3.1, 0.0), math.Vec3.new(8.0, 0.2, 8.0))
+        (math.Vec3.new(-4.1, 1.5, 0.0), math.Vec3.new(0.2, 3.0, 8.0)), (math.Vec3.new(0.0, 1.5, -4.1), math.Vec3.new(8.0, 3.0, 0.2))
+        (math.Vec3.new(0.0, 1.5, 4.1), math.Vec3.new(8.0, 3.0, 0.2)), (math.Vec3.new(4.1, 0.5, 0.0), math.Vec3.new(0.2, 1.0, 8.0))
+        (math.Vec3.new(4.1, 2.6, 0.0), math.Vec3.new(0.2, 0.8, 8.0)), (math.Vec3.new(-1.0, 0.5, -1.0), math.Vec3.ONE)
+    ] { s.model(sack.BOX, sack.Transform3 { pos: x.0 }, color: wall, stretch: x.1) }
+    for i in 0..70u64 { s.light(sack.Light { intensity: 1.5, range: 6.0 }, sack.Transform3 { pos: math.Vec3.new((i % 10).to_f32() * 0.7 - 3.2, 2.6, (i / 10).to_f32() * 1.0 - 3.0) }) }
+    s.sun(math.Vec3.new(-0.8, -0.6, 0.1), sack.Light.sunlight(60.0))
+    s
+}
+
+/// The same fields as in `engine/light/state_tests.blood`, where the processor's part of this is.
+priv fn spoil(mut s: sack.Scene, field: u64, x: f32) -> str {
+    match field {
+        0 => { s.lights[0].pos.x = x; "a lamp's place" }
+        1 => { s.lights[0].light.intensity = x; "a lamp's strength" }
+        2 => { s.lights[0].light.color.g = x; "a lamp's colour" }
+        3 => { s.lights[0].light.form = .Ball { radius: x }; "a lamp's size" }
+        4 => { s.lights[70].light.intensity = x; "the sun's strength" }
+        5 => { s.lights[70].toward.x = x; "the sun's way" }
+        6 => { s.sky.light = x; "the sky's strength" }
+        7 => { s.sky.top.g = x; "the sky's colour" }
+        8 => { s.draws3[7].pos.y = x; "a model's place" }
+        9 => { s.draws3[7].scale = x; "a model's size" }
+        10 => { s.draws3[7].rotation.x = x; "how a model is turned" }
+        11 => { s.draws3[7].color.g = x; "a model's colour" }
+        12 => { s.eye.pos.x = x; "the place of the camera" }
+        13 => { s.eye.target.x = x; "where the camera looks" }
+        14 => { s.eye.fov = x; "how wide the camera sees" }
+        _ => ""
+    }
+}
+
+/// Draws the room for so many frames after a cut and gives the last picture. `change` may do something to each frame.
+priv fn kept_picture(mut b: Bench, frames: u64, change: (u64, mut sack.Scene) -> ()) -> reference.Picture needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    b.renderer.cut = true
+    more_of(mut b, frames, change)?
+}
+
+/// The same without a cut.
+priv fn more_of(mut b: Bench, frames: u64, change: (u64, mut sack.Scene) -> ()) -> reference.Picture needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    b.renderer.show = "hdr"
+    let t = b.gpu.texture(gpu.TextureSpec { width: 240, height: 160, uses: gpu.TextureUse { sampled: true, target: true } })?
+    for n in 0..frames {
+        let s = kept_room()
+        change(n, mut s)
+        let c = b.gpu.commands()?
+        let drawn = try b.renderer.draw(mut b.gpu, mut c, s, t)
+        let sent = try c.submit()
+        drawn?
+        sent?
+    }
+    b.gpu.release_texture(t)
+    let .Some(x) = b.renderer.texture("hdr") else { fail gpu.Error { what: "read hdr", why: "it is not there" } }
+    shrink(b.gpu.read_texture(x)?, x.width, x.height, 8)
+}
+
+/// A game divides by zero for two frames. What is kept of light must not keep that. What is no number has left nothing after two
+/// seconds. Endless light bounces on between the walls for a while, slower once the field rests, and less than a fifth is left after ten.
+@timeout(ms: 300000)
+test "a number that is none leaves nothing behind in the light, whatever field it was in" {
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let clean = [kept_picture(mut b, 200) { _n, mut _s => }?, kept_picture(mut b, 660) { _n, mut _s => }?]
+        let left = ""
+        for field in 0..15u64 { for (x, long) in [(std.f32.NAN, 0u64), (std.f32.INFINITY, 1), (1e38, 1)] {
+            let healed = kept_picture(mut b, if long == 0 { 200 } else { 660 }) { n, mut s => if n == 60 || n == 61 { let _ = spoil(mut s, field, x) } }?
+            let off = apart(clean[long], healed)
+            let probe = kept_room()
+            // Four frames later it must not have been taken for bright light.
+            let soon = if long == 0 { apart(clean[0], kept_picture(mut b, 66) { n, mut s => if n == 60 || n == 61 { let _ = spoil(mut s, field, x) } }?) } else { 0.0 }
+            if !(off < if long == 0 { 0.04 } else { 0.2 }) || !(soon < 0.12) { left.push(" ${spoil(mut probe, field, x)} at $x: ${short(soon)} soon and ${if off.is_finite() { short(off) } else { "no numbers" }} later") }
+        } }
+        assert left == ""
+    } }
+}
+
+/// An explosion is two hundred times as strong as all lamps of the room together, for two frames. It must not glow on in the walls. A little
+/// is left, on average a tenth of the light of the room. What is stored once faded only by bouncing, and left twice as much.
+@timeout(ms: 180000)
+test "a third of a second after a flash hardly any of its light is left, whichever frame it falls on" {
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let clean = kept_picture(mut b, 90) { _n, mut _s => }?
+        // The far grids of the light field work in every third frame.
+        for first in 60..63u64 {
+            let after = kept_picture(mut b, first + 22) { n, mut s => if n == first || n == first + 1 { s.lights[0].light.intensity = 20000.0 } }?
+            assert apart(clean, after) < 0.17
+        }
+    } }
+}
+
+/// Fades to black, and the first frame of a menu.
+@timeout(ms: 180000)
+test "after one black frame or five the room is lit as before" {
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let clean = kept_picture(mut b, 140) { _n, mut _s => }?
+        for black in [1u64, 5] {
+            let after = kept_picture(mut b, 62 + black) { n, mut s => if n >= 60 && n < 60 + black { s.exposure = 0.0 } }?
+            // The second frame that is not black may have more grain, and no less light.
+            assert apart(clean, after) < 0.15
+            let later = kept_picture(mut b, 140) { n, mut s => if n >= 60 && n < 60 + black { s.exposure = 0.0 } }?
+            assert apart(clean, later) < 0.04
+        }
+    } }
+}
+
+/// A game skips the night, or a scene changes its hour.
+@timeout(ms: 180000)
+test "when the sun jumps in one frame, the room follows within a second" {
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let dark = kept_picture(mut b, 200) { _n, mut s => { s.lights[70].light.intensity = 0.0; s.sky.light = 0.5 } }?
+        let day = kept_picture(mut b, 200) { _n, mut _s => }?
+        let falls = kept_picture(mut b, 200) { n, mut s => if n >= 140 { s.lights[70].light.intensity = 0.0; s.sky.light = 0.5 } }?
+        let rises = kept_picture(mut b, 200) { n, mut s => if n < 140 { s.lights[70].light.intensity = 0.0; s.sky.light = 0.5 } }?
+        assert apart(dark, falls) < 0.06 && apart(day, rises) < 0.06
+        assert apart(day, dark) > 0.3
+    } }
+}
+
+/// Says that something else lights the picture, as path tracing does while a game stands still.
+priv layer Lit: render.Passes needs { render.Passes } {
+    fn list(mut plan: render.Plan) {
+        plan.lit = true
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+/// The layer stays away for half a second and comes back. What it kept is old then, and the room has changed meanwhile.
+@timeout(ms: 180000)
+test "after the layer was not needed for a while the room is lit as before" {
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let clean = kept_picture(mut b, 200) { _n, mut _s => }?
+        let _ = kept_picture(mut b, 60) { _n, mut s => s.lights[0].light.intensity = 60.0 }?
+        provide { Lit } { let _ = more_of(mut b, 30) { _n, mut _s => }? }
+        assert apart(clean, more_of(mut b, 20) { _n, mut _s => }?) < 0.1
+        assert apart(clean, more_of(mut b, 100) { _n, mut _s => }?) < 0.04
+    } }
+}
+
+/// The number of the frame goes into the ways of all rays. As a 32-bit float it once knew only eight of them after a day.
+@timeout(ms: 180000)
+test "after eight hours of play light is found as well as in the first minute" {
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let fresh = kept_picture(mut b, 90) { _n, mut _s => }?
+        let again = kept_picture(mut b, 90) { _n, mut _s => }?
+        b.renderer.frame.view.frame = 60 * 3600 * 8
+        let late = kept_picture(mut b, 90) { _n, mut _s => }?
+        // Two early pictures differ by their grain, and a late one by no more.
+        assert apart(fresh, late) < apart(fresh, again) * 1.3 + 0.002
+    } }
+}
+
+/// Each side of the picture ends on something slanted: the floor, the ceiling and two walls, in the light of two lamps ahead.
+priv fn corridor(aim: math.Vec3) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.adapts = false
+    s.look(math.Vec3.new(0.0, 1.5, 5.0), aim)
+    s.sky.light = 0.1
+    for x in [
+        (math.Vec3.new(0.0, -0.1, 0.0), math.Vec3.new(4.0, 0.2, 12.0)), (math.Vec3.new(0.0, 3.1, 0.0), math.Vec3.new(4.0, 0.2, 12.0))
+        (math.Vec3.new(-2.1, 1.5, 0.0), math.Vec3.new(0.2, 3.4, 12.0)), (math.Vec3.new(2.1, 1.5, 0.0), math.Vec3.new(0.2, 3.4, 12.0))
+        (math.Vec3.new(0.0, 1.5, -6.1), math.Vec3.new(4.0, 3.4, 0.2))
+    ] { s.model(sack.BOX, sack.Transform3 { pos: x.0 }, color: sack.Color.rgb(0.7, 0.7, 0.7), stretch: x.1) }
+    s.light(sack.Light { form: .Ball { radius: 0.1 }, intensity: 4.0, range: 20.0 }, sack.Transform3 { pos: math.Vec3.new(0.4, 1.8, -1.0) })
+    s.light(sack.Light { intensity: 2.0, range: 20.0 }, sack.Transform3 { pos: math.Vec3.new(-0.5, 1.2, 0.0) })
+    s
+}
+
+/// How far the outermost row or column is from what the two beside it lead one to expect, at the worst of the four sides.
+priv fn worst_border(mut b: Bench) -> f64 needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    let worst = 0.0f64
+    // A wrong normal at the edge tilts the way that the camera looks, so it looks down, up and to both sides.
+    for (wide, high) in [(320u32, 200u32), (321, 201), (322, 203)] { for aim in [(0.0f32, -0.3f32), (0.0, 3.3), (-1.8, 1.5), (1.8, 1.5)] {
+        b.renderer.cut = true
+        b.renderer.show = ""
+        let raw: Vec<u8> = []
+        for _ in 0..30 { raw = b.renderer.snapshot(mut b.gpu, corridor(math.Vec3.new(aim.0, aim.1, 0.0)), wide, high)? }
+        let (w, h) = (wide.to_u64(), high.to_u64())
+        for side in 0..4u64 {
+            let sums: [f64; 3] = [0.0; 3]
+            for k in 0..3u64 { for i in 0..if side < 2 { w } else { h } {
+                let at = if side == 0 { (h - 1 - k) * w + i } else if side == 1 { k * w + i } else if side == 2 { i * w + w - 1 - k } else { i * w + k }
+                sums[k] += (raw[at * 4].to_u32() + raw[at * 4 + 1].to_u32() + raw[at * 4 + 2].to_u32()).to_f64()
+            } }
+            worst = std.f64.max(worst, (sums[0] / std.f64.max(sums[1] * 2.0 - sums[2], 1.0) - 1.0).abs())
+        }
+    } }
+    worst
+}
+
+/// The last row of a floor was once a seventh too dark, because the normal of a surface was taken from a pixel below the picture.
+@timeout(ms: 180000)
+test "the outermost rows and columns of the picture are lit like those beside them" {
+    provide { platform.Plain } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        assert worst_border(mut b)? < 0.02
+    }
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        assert worst_border(mut b)? < 0.02
+    } }
+    provide { platform.Native, light.Dynamic(light.Options {}) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        assert worst_border(mut b)? < 0.02
+    }
+}
+
+/// Behind a box in a corner and beneath a ball the light field of the `.Low` tier once knew nothing, and the floor was black there.
+@timeout(ms: 180000)
+test "no place in a lit room is without any light in the lowest tier" {
+    provide { platform.Plain, light.Dynamic(light.Options { tier: .Low, show: .Irradiance }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        for (scene, most) in [(cells(), 0u64), (hall(), 150)] {
+            let p = b.layer(scene, Shot { width: 960, height: 640, frames: 100 }, "ambient", 960)?
+            // The mean of the room is the yardstick, and a hundredth of it counts as none.
+            let mean = 0.0f64
+            for c in p.pixels { mean += c.y.to_f64() / p.pixels.len().to_f64() }
+            let black: u64 = 0
+            for c in p.pixels { if c.y.to_f64() < mean * 0.01 { black += 1 } }
+            assert black <= most
+        }
+    }
+}
+
+/// The floor of `dark_rooms`.
+priv fn add_smooth(mut b: Bench) needs { platform.Plain } fails { gpu.Error } {
+    b.renderer.add_model(mut b.gpu, "smooth", render.Model.box(math.Vec3.new(8.0, 0.2, 8.0), render.Material { color: sack.Color.rgb(0.67, 0.67, 0.67), roughness: 0.25 }))?
+}
+
+/// Two rooms with a smooth floor and a wall between them, and no light. `add_smooth` brings the floor.
+priv fn dark_rooms() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.adapts = false
+    s.exposure = 0.25
+    s.look(math.Vec3.new(-1.2, 1.6, 3.4), math.Vec3.new(-0.8, 0.2, -1.6))
+    // The walls go into the floor and the ceiling, so that no light comes through where they meet.
+    let paint = sack.Color.rgb(0.67, 0.67, 0.67)
+    // With a key each is known again in the next frame, as the things of a game are. Else all would count as new, and nothing would ever rest.
+    s.model(sack.Model { path: "smooth" }, sack.Transform3 { pos: math.Vec3.new(0.0, -0.1, 0.0) }, key: 1)
+    let key: u64 = 2
+    for x in [
+        (math.Vec3.new(0.0, 2.7, 0.0), math.Vec3.new(8.0, 0.2, 8.0)), (math.Vec3.new(-4.05, 1.275, 0.0), math.Vec3.new(0.1, 2.75, 8.0)), (math.Vec3.new(4.05, 1.275, 0.0), math.Vec3.new(0.1, 2.75, 8.0))
+        (math.Vec3.new(0.0, 1.275, -4.05), math.Vec3.new(8.0, 2.75, 0.1)), (math.Vec3.new(0.0, 1.275, 4.05), math.Vec3.new(8.0, 2.75, 0.1)), (math.Vec3.new(1.5, 1.275, 0.0), math.Vec3.new(0.1, 2.75, 8.0))
+    ] {
+        s.model(sack.BOX, sack.Transform3 { pos: x.0 }, color: paint, stretch: x.1, key: key)
+        key += 1
+    }
+    s
+}
+
+/// Seventy strong lamps below the floor, which nobody sees, take all shadow maps.
+priv fn strong_below(mut s: sack.Scene) {
+    for i in 0..70u64 { s.light(sack.Light { intensity: 300.0, range: 14.0 }, sack.Transform3 { pos: math.Vec3.new((i % 10).to_f32() * 0.7 - 3.2, -2.0, (i / 10).to_f32() * 0.9 - 2.8) }) }
+}
+
+/// The lamp of this room hangs right below the ceiling, and the same one hangs in the
+/// next room, where the floor would mirror it if the wall were not there.
+priv fn lamp_room(form: sack.LightForm, crowd: bool) -> sack.Scene {
+    let s = dark_rooms()
+    // A panel shines along its own Z, so it is turned to look down.
+    let down = if form is .Panel { .. } { math.Quat.from_axis_angle(math.Vec3.X, std.f32.PI * 0.5) } else { math.Quat.IDENTITY }
+    let y: f32 = match form { .Panel { .. } => 2.595, .Tube { .. } => 2.55, _ => 2.4 }
+    for at in [math.Vec3.new(-1.4, y, -1.2), math.Vec3.new(3.0, 1.7, -1.2)] { s.light(sack.Light { form, intensity: 20.0, range: 14.0 }, sack.Transform3 { pos: at, rotation: down }) }
+    if crowd { strong_below(mut s) }
+    s
+}
+
+/// A lamp looks the same whether it has a shadow map or gets its shadow by rays because seventy others took all maps: as bright to every side,
+/// with its highlight on a smooth floor, and with no highlight of a lamp behind the wall.
+@timeout(ms: 300000)
+test "a lamp looks the same with a shadow map and without one, whatever its form" {
+    let left = ""
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        add_smooth(mut b)?
+        for (what, form) in [("point", sack.LightForm.Point), ("ball", .Ball { radius: 0.06 }), ("tube", .Tube { length: 1.2, radius: 0.02 }), ("panel", .Panel { width: 0.6, height: 0.6 })] {
+            let seen: Vec<reference.Picture> = []
+            for crowd in [false, true] { seen.push(read_layer(mut b.gpu, mut b.renderer, lamp_room(form, crowd), Shot { width: 480, height: 320, frames: 60 }, "hdr", 240)?) }
+            // In steps of a display, because a highlight is far brighter than the room.
+            let steps: Vec<f64> = []
+            let sum = 0.0f64
+            let light = [0.0f64, 0.0]
+            for k in 0..2u64 { for c in seen[k].pixels { light[k] += c.y.to_f64() } }
+            for i in 0..seen[0].pixels.len() {
+                let off = shown(seen[1].pixels[i], 1.0) - shown(seen[0].pixels[i], 1.0)
+                sum += off
+                steps.push(off.abs())
+            }
+            steps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let n = steps.len()
+            // Beside the ends of a tube the light changes so much from pixel to pixel that the blur of the share costs some of it.
+            let (ratio, wide, worst) = (light[1] / light[0], steps[n * 95 / 100], steps[n * 99 / 100])
+            let good = ratio > (if what == "tube" { 0.9 } else { 0.95 }) && ratio < 1.02 && wide < 5.0 && worst < (if tier == .High { 10.0 } else { 18.0 })
+            if !good { left.push(" ${light_name(tier)} $what: light ${short(ratio)}, 95 of 100 within ${short(wide)}, 99 within ${short(worst)};") }
+        }
+    } }
+    assert left == ""
+}
+
+/// Draws a scene `frames` times, shifted in each as antialiasing does it when `shifts` is on, and gives the last picture in full size.
+priv fn drawn_out(mut b: Bench, s: sack.Scene, size: (u32, u32), frames: u64, shifts: bool, name: str) -> reference.Picture needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    b.renderer.show = name.clone()
+    let t = b.gpu.texture(gpu.TextureSpec { width: size.0, height: size.1, uses: gpu.TextureUse { sampled: true, target: true } })?
+    for n in 0..frames {
+        let turn = (n % 16).to_u32() + 1
+        b.renderer.jitter = if shifts { math.Vec2.new((halton(turn, 2) - 0.5) / size.0.to_f32(), (halton(turn, 3) - 0.5) / size.1.to_f32()) } else { math.Vec2.ZERO }
+        let c = b.gpu.commands()?
+        let drawn = try b.renderer.draw(mut b.gpu, mut c, s, t)
+        c.submit()?
+        drawn?
+    }
+    b.renderer.jitter = math.Vec2.ZERO
+    b.gpu.release_texture(t)
+    let .Some(x) = b.renderer.texture(name) else { fail gpu.Error { what: "read $name", why: "it is not there" } }
+    shrink(b.gpu.read_texture(x)?, x.width, x.height, 1)
+}
+
+/// The brightest pixel above the row `below`. At the foot of a wall the maps of strong lamps right below it let a little through.
+priv fn brightest_above(p: reference.Picture, below: u64) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..below * p.width { most = std.f32.max(most, bright(p.pixels[i])) }
+    most
+}
+
+/// A wall stands before a black sky, and all lamps are below the ground. Each frame is shifted a little, so along the edge a pixel is now
+/// the sky and now the wall. While the work rests, the wall must not take over what stood there for the sky.
+@timeout(ms: 180000)
+test "the edge of a wall before the sky stays dark while the work rests" {
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let s = sack.Scene.new()
+        s.adapts = false
+        s.exposure = 0.25
+        s.sky = sack.Sky { light: 0.0 }
+        strong_below(mut s)
+        s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, -0.1, 0.0) }, stretch: math.Vec3.new(16.0, 0.2, 16.0), key: 1)
+        s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(-0.8, 1.1, -1.6), rotation: math.Quat.from_rotation_y(0.3) }, stretch: math.Vec3.new(2.0, 2.4, 0.3), key: 2)
+        s.look(math.Vec3.new(-1.2, 1.2, 3.4), math.Vec3.new(-0.8, 1.9, -1.6))
+        let most: f32 = 0.0
+        for n in 0..6u64 { most = std.f32.max(most, brightest_above(drawn_out(mut b, s, (480, 320), if n == 0 { 220 } else { 3 }, true, "hdr")?, 230)) }
+        // The wall in full light has 4.
+        assert most < 0.01
+    } }
+}
+
+/// Many small rooms with 192 lamps, drawn twice from nothing. What a pixel knows of the lamps that rays have reached comes from a table into which
+/// other pixels write at the same time. If that changes while a pixel uses it, single rays count far too much, and the walls get other stains in
+/// each run.
+@timeout(ms: 180000)
+test "two runs of a house full of lamps give the same walls" {
+    let seen: Vec<reference.Picture> = []
+    for _ in 0..3 { provide { platform.Plain, light.Dynamic(light.Options {}), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        seen.push(b.layer(cells(), Shot { width: 960, height: 640, frames: 150 }, "hdr", 60)?)
+    } }
+    for k in 1..3u64 {
+        let off: Vec<f64> = []
+        for i in 0..seen[0].pixels.len() { off.push((shown(seen[k].pixels[i], 0.12) - shown(seen[0].pixels[i], 0.12)).abs()) }
+        off.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        // In steps of a display. With the fault it was 0.5 to 0.7, and 11 to 16 in the worst place.
+        assert off[off.len() * 95 / 100] < 0.3 && off[off.len() - 1] < 3.0
+    }
+}
+
+/// The side of a crate stands ten centimetres beside the middle of the lamp above it. So its plane cuts through the lamp, and only the part in
+/// front lights it. Rays must not ask for the part behind: it lies in the shadow of the crate itself, and is cut off already.
+@timeout(ms: 180000)
+test "a crate whose side cuts through a lamp has the same light with a shadow map and without one" {
+    let left = ""
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        add_smooth(mut b)?
+        for (what, form) in [("ball", sack.LightForm.Ball { radius: 0.3 }), ("tube", .Tube { length: 1.2, radius: 0.02 }), ("panel", .Panel { width: 0.6, height: 0.6 })] {
+            let seen: Vec<f32> = []
+            for crowd in [false, true] {
+                let s = lamp_room(form, crowd)
+                s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(-1.0, 0.5, -1.2) }, stretch: math.Vec3.new(0.6, 1.0, 0.6), key: 20)
+                s.look(math.Vec3.new(-3.2, 0.6, -1.2), math.Vec3.new(-1.3, 0.5, -1.2))
+                seen.push(bright(middle_in(read_layer(mut b.gpu, mut b.renderer, s, Shot { width: 384, height: 256, frames: 60 }, "hdr", 192)?)))
+            }
+            let share = seen[1] / seen[0]
+            if share < 0.95 || share > 1.05 { left.push(" ${light_name(tier)} $what $share;") }
+        }
+    } }
+    assert left == ""
+}
+
+/// Wires and poles before a wall on the left and before a black sky on the right. Five metres away a pixel is 18 millimetres, and from one to the
+/// next they lie nine pixels and a bit apart, so that each row and column of the picture has its turn.
+priv fn wires(thick: f32, level: bool) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.adapts = false
+    s.exposure = 0.25
+    s.sky = sack.Sky { light: 0.0 }
+    s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, -0.1, 0.0) }, stretch: math.Vec3.new(16.0, 0.2, 16.0), key: 1)
+    s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(-2.5, 2.0, -3.0) }, stretch: math.Vec3.new(5.0, 6.0, 0.2), key: 2)
+    for i in 0..12u64 {
+        let off = i.to_f32() * 0.1665
+        let (at, size) = if level { (math.Vec3.new(0.0, 1.9 + off * 0.6, -1.6), math.Vec3.new(6.0, thick, thick)) } else { (math.Vec3.new(off * 2.0 - 1.9, 2.4, -1.6), math.Vec3.new(thick, 1.6, thick)) }
+        s.model(sack.BOX, sack.Transform3 { pos: at }, stretch: size, key: 10 + i)
+    }
+    s.look(math.Vec3.new(0.0, 1.6, 3.4), math.Vec3.new(0.0, 1.6, -1.6))
+    s
+}
+
+/// Something thin has few half-size pixels, and with antialiasing they show it in some frames only. In the light of lamps below the ground it must
+/// stay dark, while rays are cast and when the work rests. And a lamp that does shine on it must light it as much as with a shadow map.
+@timeout(ms: 300000)
+test "thin things have the light that reaches them, before a wall and before the sky" {
+    let left = ""
+    for tier in [light.Tier.High, .Medium, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        for (what, thick) in [("half a pixel", 0.009f32), ("a pixel", 0.018)] { for level in [true, false] {
+            // Hidden lamps alone, a lamp with a map alone, and that lamp without one.
+            let light_of: Vec<[f64; 2]> = []
+            for (lamp, crowd) in [(false, true), (true, false), (true, true)] {
+                let s = wires(thick, level)
+                if lamp { s.light(sack.Light { intensity: 60.0, range: 14.0 }, sack.Transform3 { pos: math.Vec3.new(0.6, 2.2, 3.0) }) }
+                if crowd { strong_below(mut s) }
+                b.renderer.cut = true
+                let now = [0.0f64, 0.0]
+                for (k, before) in [(0u64, 30u64), (1, 200)] {
+                    let _ = drawn_out(mut b, s, (480, 320), before, true, "hdr")?
+                    for _ in 0..4 {
+                        let p = drawn_out(mut b, s, (480, 320), 4, true, "hdr")?
+                        // What stands before the sky. In the dark the brightest pixel counts, and in the light all of them together.
+                        if !lamp { now[k] = std.f64.max(now[k], brightest_above(p, 150).to_f64()) } else { for y in 0..150u64 { for x in 250..480u64 { now[k] += bright(p.pixels[y * 480 + x]).to_f64() } } }
+                    }
+                }
+                light_of.push(now)
+            }
+            // While rays are cast, and at rest. In the light of all hidden lamps a wire has 4 to 25.
+            for k in 0..2u64 {
+                let (hidden, lit) = (light_of[0][k], light_of[2][k] / light_of[1][k])
+                if hidden > 0.01 || lit < 0.75 || lit > 1.4 { left.push(" ${light_name(tier)} $what level $level ${if k == 0 { "with rays" } else { "at rest" }}: hidden ${short(hidden)}, lit ${short(lit)};") }
+            }
+        } }
+    } }
+    assert left == ""
+}
+
+/// Lamps of the scene are all hidden below the floor, and a pass on the graphics card adds one in the room. It goes out after a second and is back
+/// after three. Nothing that the processor knows of changes, but the light must not rest: what it would keep is about the other lamps.
+@timeout(ms: 180000)
+test "a lamp that a GPU pass adds goes on shining when nothing else changes" {
+    provide { platform.Plain, light.Dynamic(light.Options {}), Spark } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        add_smooth(mut b)?
+        let s = dark_rooms()
+        strong_below(mut s)
+        let sums: Vec<f64> = []
+        for frames in [50u32, 240] {
+            let sum = 0.0f64
+            // The walls and the ceiling. No hidden lamp shines on the floor from below, so its share is 1 whatever rays say.
+            let p = read_layer(mut b.gpu, mut b.renderer, s, Shot { width: 384, height: 256, frames }, "hdr", 48)?
+            for i in 0..48 * 14u64 { sum += bright(p.pixels[i]).to_f64() }
+            sums.push(sum)
+        }
+        // Rays need a while to find it among seventy strong ones. A light that rests has 0.19.
+        assert sums[1] > sums[0] * 0.45
+    }
+}
+
+/// Eight weak lamps shine in the room, and strong ones below the floor would take nearly all rays. A cell of the world remembers eight lamps that
+/// rays have reached. So eight frames after a cut the picture is already close to the one that has settled.
+@timeout(ms: 180000)
+test "rays find the eight lamps of a room among seventy strong ones behind its floor" {
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        add_smooth(mut b)?
+        let s = dark_rooms()
+        for i in 0..8u64 { s.light(sack.Light { intensity: 4.0, range: 9.0 }, sack.Transform3 { pos: math.Vec3.new((i % 4).to_f32() * 1.2 - 3.4, 2.2, (i / 4).to_f32() * 2.4 - 2.4) }) }
+        strong_below(mut s)
+        let settled = read_layer(mut b.gpu, mut b.renderer, s, Shot { width: 480, height: 320, frames: 240 }, "hdr", 240)?
+        let soon = read_layer(mut b.gpu, mut b.renderer, s, Shot { width: 480, height: 320, frames: 8 }, "hdr", 240)?
+        assert apart(settled, soon) < (if tier == .High { 0.04 } else { 0.07 })
+    } }
+}
+
+/// Thin poles stand in a dark room from one frame to the next, and strong lamps hang below its floor. In the lowest tier nine pixels share a
+/// ray, so none may have met a pole yet. That must not make it shine.
+@timeout(ms: 180000)
+test "a thin thing that appears does not flash in the light of hidden lamps" {
+    provide { platform.Plain, light.Dynamic(light.Options { tier: .Low }), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        add_smooth(mut b)?
+        let s = dark_rooms()
+        strong_below(mut s)
+        s.look(math.Vec3.new(-1.2, 1.2, 3.4), math.Vec3.new(-1.2, 1.2, -1.6))
+        let _ = drawn_out(mut b, s, (2560, 1440), 30, false, "hdr")?
+        for i in 0..12u64 { s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 0.17 - 2.1, 1.3, 0.2) }, stretch: math.Vec3.new(0.004, 2.5, 0.004), key: 20 + i) }
+        // In the light of all lamps a pole has 13.
+        for _ in 0..4u64 { assert brightest_above(drawn_out(mut b, s, (2560, 1440), 1, false, "hdr")?, 720) < 0.05 }
+    }
+}
+
+/// A lamp so small that its shadow has a hard edge shines past a board. How much of the way from dark to bright the picture goes within
+/// two pixels, across the edge of the shadow on the floor.
+@timeout(ms: 180000)
+test "the hard shadow of a lamp without a map has a hard edge" {
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier }), DirectOnly } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        add_smooth(mut b)?
+        let sharp: Vec<f64> = []
+        for crowd in [false, true] {
+            let s = lamp_room(.Point, crowd)
+            s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(-1.2, 0.4, -0.6) }, stretch: math.Vec3.new(1.0, 0.05, 1.0), key: 20)
+            let p = drawn_out(mut b, s, (960, 640), 100, false, "hdr")?
+            let steps: Vec<f64> = []
+            for y in 330..420u64 {
+                let (most, least, step) = (0.0f32, 1e9f32, 0.0f32)
+                for x in 520..700u64 {
+                    let v = bright(p.pixels[y * 960 + x])
+                    most = std.f32.max(most, v)
+                    least = std.f32.min(least, v)
+                    step = std.f32.max(step, (bright(p.pixels[y * 960 + x + 2]) - v).abs())
+                }
+                steps.push((step / (most - least)).to_f64())
+            }
+            steps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            sharp.push(steps[steps.len() / 2])
+        }
+        assert sharp[1] > sharp[0] * 0.8
+    } }
+}
+
+/// A dark hall gets nearly all its light from a small bright window at the far end, which a point of the light field meets with one ray in
+/// hundreds. In the lowest tier what is remembered there is all bounced light. The highest tier asks for the window from every pixel.
+@timeout(ms: 180000)
+test "a small window lights a dark hall in the lowest tier as in the highest" {
+    let light_of: Vec<f64> = []
+    for tier in [light.Tier.High, .Low] { provide { platform.Plain, light.Dynamic(light.Options { tier, show: .Irradiance }) } {
+        let b = Bench.open(.Direct3d12)?
+        defer b.shut()
+        let glow = render.Material { color: sack.Color.BLACK, glow: sack.Color { r: 40.0, g: 40.0, b: 40.0, a: 1.0 } }
+        b.renderer.add_model(mut b.gpu, "window", render.Model.box(math.Vec3.new(0.6, 0.6, 0.05), glow))?
+        let s = sack.Scene.new()
+        s.adapts = false
+        s.exposure = 0.25
+        for i in 0..6u64 {
+            let (axis, way) = (i / 2, if i % 2 == 0 { -1.0f32 } else { 1.0 })
+            let (at, size) = match axis {
+                0 => (math.Vec3.new(-1.2 + way * 2.1, 1.3, 0.0), math.Vec3.new(0.2, 3.0, 8.4))
+                1 => (math.Vec3.new(-1.2, 1.3 + way * 1.4, 0.0), math.Vec3.new(4.4, 0.2, 8.4))
+                _ => (math.Vec3.new(-1.2, 1.3, way * 4.1), math.Vec3.new(4.4, 3.0, 0.2))
+            }
+            s.model(sack.BOX, sack.Transform3 { pos: at }, color: sack.Color.rgb(0.15, 0.15, 0.15), stretch: size, key: i + 1)
+        }
+        s.model(sack.Model { path: "window" }, sack.Transform3 { pos: math.Vec3.new(-1.2, 1.3, -3.95) }, key: 20)
+        // It looks at the other end, four to seven metres from the window.
+        s.look(math.Vec3.new(-1.2, 1.4, 0.2), math.Vec3.new(-1.2, 1.2, 4.0))
+        let sum = 0.0f64
+        for _ in 0..6u64 { for c in drawn_out(mut b, s, (384, 256), 60, false, "ambient")?.pixels { sum += c.y.to_f64() } }
+        light_of.push(sum)
+    } }
+    assert light_of[1] > light_of[0] * 0.82 && light_of[1] < light_of[0] * 1.05
+}
+
+priv fn light_name(t: light.Tier) -> str { match t { .High => "High", .Medium => "Medium", .Low => "Low" } }

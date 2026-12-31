@@ -26,7 +26,7 @@ void openness_cs(uint3 id : SV_DispatchThreadID)
     if (d > 50000) { open[id.xy] = float4(0, 0, 1, 1); return; }
     // While the camera and the scene stand still, blocks of pixels take turns. An alpha of 0 says that there is nothing new.
     if (mine.across.z > 0 && ((id.x / 8 + id.y / 8 + uint(mine.numbers.w)) & 1) != 0) { open[id.xy] = 0; return; }
-    float2 uv = (float2(stands_for(id.xy)) + 0.5) * frame.size.zw - frame.lens.zw;
+    float2 uv = (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw - frame.lens.zw;
     float3 world_n = unfold(g.xy);
     float3 n = mul(frame.to_view, float4(world_n, 0)).xyz;
     // A little nearer to the eye, so that a flat surface does not hide itself through rounding.

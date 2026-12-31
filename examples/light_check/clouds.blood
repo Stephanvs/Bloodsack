@@ -1,0 +1,496 @@
+/// How much patches of a flat wall stand out where the true light is smooth. The eye finds such clouds long
+/// before a mean over a picture does: they look like damp in the wall.
+///
+/// All numbers are steps of a display with 255 of them, after exposure and film.
+namespace light_check
+
+/// The sides of the patches, in pixels.
+pub const PATCHES: [u64; 4] = [8, 16, 32, 64]
+
+/// How much patches of one size stand out from their neighbours, more than the true light does.
+@derive(Copy)
+pub struct Clouds {
+    /// The root of the mean square over all patches.
+    pub typical: f64 = 0.0
+    /// 99 of 100 patches stand out less than this.
+    pub worst: f64 = 0.0
+    /// How much of `typical` may come from the noise of the path tracer.
+    pub unsure: f64 = 0.0
+    /// The number of patches.
+    pub count: u64 = 0
+}
+
+/// What the film of the renderer makes of light, in steps of 255: `curve` of `tone.slang`, then a display's gamma.
+fn shown(c: math.Vec3, exposure: f64) -> f64 {
+    let peak = std.f64.max(std.f64.max(c.x.to_f64(), std.f64.max(c.y.to_f64(), c.z.to_f64())) * exposure, 0.000001)
+    let (g, w) = (std.f64.pow(0.13, 1.25), std.f64.pow(9.0, 1.25))
+    let s = (g / 0.18 - w) / (g - w)
+    let p = std.f64.pow(peak, 1.25)
+    let film = p / (p * s + w - w * s)
+    let pale = film * film * film * film * 0.65
+    let sum = 0.0f64
+    for (v, share) in [(c.x, 0.2126f64), (c.y, 0.7152), (c.z, 0.0722)] {
+        let ratio = std.f64.max(v.to_f64(), 0.0) * exposure / peak
+        sum += share * 255.0 * std.f64.pow(std.f64.clamp(film * (ratio + (1.0 - ratio) * pale), 0.0, 1.0), 1.0 / 2.2)
+    }
+    sum
+}
+
+/// A flat piece of one colour.
+@derive(Copy)
+struct Plane { normal: math.Vec3, off: f64, color: math.Vec3 }
+
+/// Which plane each pixel shows, counted from 1. Nothing flat is 0.
+struct Flats { width: u64, height: u64, at: Vec<u32>, planes: Vec<Plane> }
+
+/// Where the camera looks through a pixel, as a step of one metre ahead.
+priv fn way(c: reference.Camera, x: f64, y: f64, width: u64, height: u64) -> reference.V3 {
+    let ahead = c.target.sub(c.pos).unit()
+    let right = ahead.cross(c.up).unit()
+    let tall = 2.0 * (c.fov * std.f64.PI / 360.0).tan()
+    ahead.along(right, (x / width.to_f64() - 0.5) * tall * width.to_f64() / height.to_f64()).along(right.cross(ahead), (0.5 - y / height.to_f64()) * tall)
+}
+
+/// The pixel in which the camera sees a place.
+priv fn pixel_of(c: reference.Camera, p: reference.V3, width: u64, height: u64) -> (f64, f64) {
+    let ahead = c.target.sub(c.pos).unit()
+    let right = ahead.cross(c.up).unit()
+    let tall = 2.0 * (c.fov * std.f64.PI / 360.0).tan()
+    let to = p.sub(c.pos)
+    let deep = std.f64.max(to.dot(ahead), 0.0001)
+    ((to.dot(right) / deep / (tall * width.to_f64() / height.to_f64()) + 0.5) * width.to_f64(), (0.5 - to.dot(right.cross(ahead)) / deep / tall) * height.to_f64())
+}
+
+fn flats_of(s: reference.Scene, width: u64, height: u64) -> Flats fails { reference.BadScene } {
+    let g = reference.World.build(s.clone())?.guides(width, height)
+    let out = Flats { width, height, at: Vec.filled(width * height, 0), planes: [] }
+    let last: u64 = 0
+    for y in 0..height { for x in 0..width {
+        let i = y * width + x
+        let deep = g.depth.pixels[i].x.to_f64()
+        if deep <= 0.0 { continue }
+        let n = g.normal.pixels[i]
+        let p = s.camera.pos.along(way(s.camera, x.to_f64() + 0.5, y.to_f64() + 0.5, width, height), deep)
+        let mine = Plane { normal: n, off: p.dot(reference.V3.from_single(n)), color: g.base_color.pixels[i] }
+        if last == 0 || !same_plane(out.planes[last - 1], mine) {
+            last = 0
+            for k in 0..out.planes.len() { if same_plane(out.planes[k], mine) { last = k + 1 } }
+            // Round things have a new plane for each pixel, and no place in the list.
+            if last == 0 && out.planes.len() < 400 {
+                out.planes.push(mine)
+                last = out.planes.len()
+            }
+        }
+        out.at[i] = last.to_u32()
+    } }
+    out
+}
+
+priv fn same_plane(a: Plane, b: Plane) -> bool { a.normal.dot(b.normal) > 0.99999 && (a.off - b.off).abs() < 0.004 && a.color.sub(b.color).length() < 0.002 }
+
+/// Sums over all pixels above and to the left, so that the sum of any box takes four reads.
+struct Sums { width: u64, all: Vec<f64> }
+
+fn sums_of(width: u64, height: u64, of: u64 -> f64) -> Sums {
+    let w = width + 1
+    let all: Vec<f64> = Vec.filled(w * (height + 1), 0.0)
+    for y in 0..height {
+        let row = 0.0
+        for x in 0..width {
+            row += of(y * width + x)
+            all[(y + 1) * w + x + 1] = all[y * w + x + 1] + row
+        }
+    }
+    Sums { width: w, all: move all }
+}
+
+priv fn Sums.box(s: Sums, x: u64, y: u64, side: u64) -> f64 {
+    s.all[(y + side) * s.width + x + side] - s.all[y * s.width + x + side] - s.all[(y + side) * s.width + x] + s.all[y * s.width + x]
+}
+
+/// Whether a box shows one plane only: every pixel then has the number of its corner.
+struct Whole { edges: Sums, width: u64, height: u64 }
+
+fn whole_of(f: Flats) -> Whole {
+    let edges = sums_of(f.width, f.height) { i =>
+        let (x, y) = (i % f.width, i / f.width)
+        let me = f.at[i]
+        if me == 0 || (x > 0 && f.at[i - 1] != me) || (y > 0 && f.at[i - f.width] != me) { 1.0 } else { 0.0 }
+    }
+    Whole { edges, width: f.width, height: f.height }
+}
+
+priv fn Whole.holds(w: Whole, x: i64, y: i64, side: u64) -> bool {
+    if x < 1 || y < 1 || x.to_u64() + side > w.width || y.to_u64() + side > w.height { return false }
+    w.edges.box(x.to_u64(), y.to_u64(), side) == 0.0
+}
+
+/// So far from its edge a wall counts, in pixels. Light in a corner is a matter of its own.
+const MARGIN: u64 = 16
+
+/// Whether a patch and the eight around it lie well inside of one plane.
+fn Whole.inside(w: Whole, x: u64, y: u64, side: u64) -> bool { w.holds(x.to_i64() - (side + MARGIN).to_i64(), y.to_i64() - (side + MARGIN).to_i64(), side * 3 + MARGIN * 2) }
+
+/// How a patch differs from the mean of the eight around it.
+fn stands_out(light: Sums, x: u64, y: u64, side: u64) -> f64 {
+    let mine = light.box(x, y, side)
+    (mine - (light.box(x - side, y - side, side * 3) - mine) / 8.0) / (side * side).to_f64()
+}
+
+/// A smooth surface through some values: 1, x, y, x^2, xy and y^2.
+priv struct Fit { rows: [[f64; 6]; 6], right: [[f64; 6]; 6] }
+
+priv fn powers(x: f64, y: f64) -> [f64; 6] { [1.0, x, y, x * x, x * y, y * y] }
+
+priv fn value(k: [f64; 6], x: f64, y: f64) -> f64 {
+    let p = powers(x, y)
+    k[0] * p[0] + k[1] * p[1] + k[2] * p[2] + k[3] * p[3] + k[4] * p[4] + k[5] * p[5]
+}
+
+/// The six numbers of each of the six sets of values.
+priv fn Fit.solve(f: Fit) -> [[f64; 6]; 6] {
+    let m = f.rows
+    let r = f.right
+    for i in 0..6u64 {
+        let best = i
+        for j in i + 1..6 { if m[j][i].abs() > m[best][i].abs() { best = j } }
+        let row = m[i]
+        m[i] = m[best]
+        m[best] = row
+        for s in 0..6u64 {
+            let t = r[s][i]
+            r[s][i] = r[s][best]
+            r[s][best] = t
+        }
+        let d = if m[i][i].abs() < 1e-12 { 1e-12 } else { m[i][i] }
+        for j in 0..6u64 {
+            if j == i { continue }
+            let by = m[j][i] / d
+            for k in 0..6u64 { m[j][k] -= m[i][k] * by }
+            for s in 0..6u64 { r[s][j] -= r[s][i] * by }
+        }
+    }
+    for i in 0..6u64 { for s in 0..6u64 { r[s][i] = r[s][i] / (if m[i][i].abs() < 1e-12 { 1e-12 } else { m[i][i] }) } }
+    r
+}
+
+/// A smooth surface for each colour of each of the two runs.
+@derive(Copy)
+priv struct Smooth { k: [[f64; 6]; 6], exposure: f64 }
+
+priv fn Smooth.shown_at(s: Smooth, run: u64, x: f64, y: f64) -> f64 {
+    let c = run * 3
+    shown(math.Vec3.new(value(s.k[c], x, y).to_f32(), value(s.k[c + 1], x, y).to_f32(), value(s.k[c + 2], x, y).to_f32()), s.exposure)
+}
+
+/// The mean over a square around a point.
+priv fn Smooth.mean(s: Smooth, run: u64, x: f64, y: f64, side: f64) -> f64 {
+    let sum = 0.0
+    for q in 0..9u64 { sum += s.shown_at(run, x + ((q % 3).to_f64() - 1.0) / 3.0 * side, y + ((q / 3).to_f64() - 1.0) / 3.0 * side) }
+    sum / 9.0
+}
+
+/// What the path tracer says about a patch: how much the smooth true light makes it stand out, for each of the two
+/// runs, or nothing where that light is not smooth.
+priv fn true_patch(f: Flats, whole: Whole, t: Truth, x: u64, y: u64, side: u64, exposure: f64) -> Option<(f64, f64)> {
+    let by = f.width / t.mean.width
+    let me = f.at[y * f.width + x]
+    // Narrow windows would leave the path tracer's noise in the fit.
+    let reach = std.num.max(side, 24)
+    let (mx, my) = (x.to_f64() + side.to_f64() * 0.5, y.to_f64() + side.to_f64() * 0.5)
+    let span = side.to_f64() * 0.5 + reach.to_f64()
+    let (x0, x1) = ((if x > reach { x - reach } else { 0 }) / by, std.num.min((x + side + reach) / by, t.mean.width))
+    let (y0, y1) = ((if y > reach { y - reach } else { 0 }) / by, std.num.min((y + side + reach) / by, t.mean.height))
+    let fit = Fit { rows: [[0.0; 6]; 6], right: [[0.0; 6]; 6] }
+    let spots: Vec<(u64, u64)> = []
+    for ty in y0..y1 { for tx in x0..x1 {
+        if !whole.holds((tx * by).to_i64(), (ty * by).to_i64(), by) || f.at[ty * by * f.width + tx * by] != me { continue }
+        spots.push((tx, ty))
+        let p = powers(((tx * by).to_f64() + by.to_f64() * 0.5 - mx) / span, ((ty * by).to_f64() + by.to_f64() * 0.5 - my) / span)
+        let (a, b) = (t.first.at(tx, ty), t.second.at(tx, ty))
+        let v = [a.x.to_f64(), a.y.to_f64(), a.z.to_f64(), b.x.to_f64(), b.y.to_f64(), b.z.to_f64()]
+        for i in 0..6u64 {
+            for j in 0..6u64 { fit.rows[i][j] += p[i] * p[j] }
+            for s in 0..6u64 { fit.right[s][i] += p[i] * v[s] }
+        }
+    } }
+    if spots.len() < 40 { return .None }
+    let smooth = Smooth { k: fit.solve(), exposure }
+    // Both runs miss the smooth surface in the same way only where the light itself is not smooth. Blocks of three
+    // by three pixels of the path tracer have less noise than single ones.
+    let (together, noise, blocks) = (0.0f64, 0.0f64, 0.0f64)
+    let (last_x, last_y) = (x1, y1)
+    let ty = y0
+    while ty + 3 <= last_y {
+        let tx = x0
+        while tx + 3 <= last_x {
+            let (a, b, n) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32)
+            for j in 0..3u64 { for i in 0..3u64 {
+                if !whole.holds(((tx + i) * by).to_i64(), ((ty + j) * by).to_i64(), by) || f.at[(ty + j) * by * f.width + (tx + i) * by] != me { continue }
+                a = a.add(t.first.at(tx + i, ty + j))
+                b = b.add(t.second.at(tx + i, ty + j))
+                n += 1.0
+            } }
+            if n == 9.0 {
+                let (px, py) = ((((tx * 2 + 3) * by).to_f64() * 0.5 - mx) / span, (((ty * 2 + 3) * by).to_f64() * 0.5 - my) / span)
+                let (off_a, off_b) = (shown(a.scale(1.0 / n), exposure) - smooth.shown_at(0, px, py), shown(b.scale(1.0 / n), exposure) - smooth.shown_at(1, px, py))
+                together += off_a * off_b
+                noise += (off_a - off_b) * (off_a - off_b) * 0.5
+                blocks += 1.0
+            }
+            tx += 3
+        }
+        ty += 3
+    }
+    // Noise alone gives products too. What the runs differ by says how large.
+    if blocks < 4.0 || (together / blocks > 0.3 && together > 2.0 * noise / blocks.sqrt()) { return .None }
+    let out: [f64; 2] = [0.0, 0.0]
+    for run in 0..2u64 {
+        let wide = side.to_f64() / span
+        let sum = 0.0
+        for q in 0..9u64 { if q != 4 { sum += smooth.mean(run, ((q % 3).to_f64() - 1.0) * wide, ((q / 3).to_f64() - 1.0) * wide, wide) } }
+        out[run] = smooth.mean(run, 0.0, 0.0, wide) - sum / 8.0
+    }
+    .Some((out[0], out[1]))
+}
+
+/// A patch of a wall in smooth light.
+@derive(Copy)
+struct Patch { x: u64, y: u64, side: u64, off: f64, unsure: f64 }
+
+/// All patches of one size where the light is smooth.
+fn patches_of(f: Flats, whole: Whole, light: Sums, t: Truth, side: u64, exposure: f64) -> Vec<Patch> {
+    let out: Vec<Patch> = []
+    // Half a patch apart, so that a cloud between two patches counts too.
+    let step = side / 2
+    let y: u64 = 1
+    while y + side <= f.height {
+        let x: u64 = 1
+        while x + side <= f.width {
+            if whole.inside(x, y, side) && true_patch(f, whole, t, x, y, side, exposure) is .Some(real) {
+                out.push(Patch { x, y, side, off: stands_out(light, x, y, side) - (real.0 + real.1) * 0.5, unsure: (real.0 - real.1) * 0.5 })
+            }
+            x += step
+        }
+        y += step
+    }
+    out
+}
+
+fn clouds_in(all: Vec<Patch>) -> Clouds {
+    if all.is_empty() { return Clouds {} }
+    let n = all.len().to_f64()
+    let (square, unsure) = (0.0f64, 0.0f64)
+    let sizes: Vec<f64> = []
+    for p in all {
+        square += p.off * p.off
+        unsure += p.unsure * p.unsure
+        sizes.push(p.off.abs())
+    }
+    sizes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    Clouds { typical: (square / n).sqrt(), worst: sizes[(sizes.len() - 1) * 99 / 100], unsure: (unsure / n).sqrt(), count: all.len() }
+}
+
+/// Pictures for this measure are 960 by 640, five pixels for each one of the path tracer.
+const CLOUDS_WIDE: u32 = 960
+
+/// One line for each scene: how much patches of 8, 16, 32 and 64 pixels stand out, typically and at worst. With a
+/// folder `out` it saves the patches of 16 pixels as a picture, in which one step of 255 is a tenth of the range.
+pub fn score_clouds(backend: platform.Backend, texture: str, layer: str, scenes: Vec<str>, frames: u32, truth: str, out: str) -> [Clouds; 4] needs { platform.Plain, render.Passes, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture, reference.BadScene, image.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    say("clouds       8 px typical and worst    16 px             32 px             64 px             unsure at 16")?
+    let drawn: Vec<Drawn> = []
+    let truths: Vec<Truth> = []
+    let whole: Vec<reference.Scene> = []
+    for name in scenes {
+        let .Some(s) = scene_named(name) else { continue }
+        drawn.push(Drawn { name: name.clone(), exposure: s.exposure, mine: b.layer(s, Shot { width: CLOUDS_WIDE, height: CLOUDS_WIDE * 2 / 3, frames }, texture, CLOUDS_WIDE)? })
+        truths.push(truth_of(truth, name, layer)?)
+        whole.push(move s)
+    }
+    let found = std.tasks.for_n_bounded(drawn.len(), 6) { i =>
+        let all: Vec<Vec<Patch>> = []
+        if (try flats_of(whole[i], CLOUDS_WIDE.to_u64(), (CLOUDS_WIDE * 2 / 3).to_u64())).ok() is .Some(f) {
+            let w = whole_of(f)
+            let light = sums_of(f.width, f.height) { k => shown(drawn[i].mine.pixels[k], drawn[i].exposure) }
+            for side in PATCHES { all.push(patches_of(f, w, light, truths[i], side, drawn[i].exposure)) }
+        }
+        all
+    }
+    let mean: [Clouds; 4] = [Clouds {}; 4]
+    let counted: [f64; 4] = [0.0; 4]
+    for i in 0..drawn.len() {
+        let line = "  ${padded(drawn[i].name, 10)}"
+        for k in 0..found[i].len() {
+            let c = clouds_in(found[i][k])
+            line.push(if c.count == 0 { "  -                " } else { " ${padded(short(c.typical), 7)} ${padded(short(c.worst), 9)}" })
+            if c.count == 0 { continue }
+            counted[k] += 1.0
+            mean[k].typical += c.typical
+            mean[k].worst = std.f64.max(mean[k].worst, c.worst)
+            mean[k].unsure += c.unsure
+            mean[k].count += c.count
+        }
+        say("$line ${if found[i].len() > 1 { short(clouds_in(found[i][1]).unsure) } else { "-" }}")?
+        if out.is_empty() || found[i].len() < 2 { continue }
+        let heat = reference.Picture.filled(CLOUDS_WIDE.to_u64(), (CLOUDS_WIDE * 2 / 3).to_u64(), math.Vec3.ZERO)
+        for p in found[i][1] {
+            let v = std.f64.pow(std.f64.clamp(0.5 + p.off * 0.1, 0.02, 1.0), 2.2).to_f32()
+            for y in p.y + 4..p.y + 12 { for x in p.x + 4..p.x + 12 { heat.pixels[y * heat.width + x] = math.Vec3.new(v, v, v) } }
+        }
+        std.sys.Fs.write("$out/${drawn[i].name}.clouds.png", heat.to_png(1.0)?)?
+    }
+    for k in 0..4u64 {
+        mean[k].typical = mean[k].typical / std.f64.max(counted[k], 1.0)
+        mean[k].unsure = mean[k].unsure / std.f64.max(counted[k], 1.0)
+    }
+    mean
+}
+
+/// How much a patch of a wall changes while one looks at it for two seconds.
+@derive(Copy)
+pub struct Crawl {
+    /// How far a patch strays from its own mean, the root of the mean square over all patches and times.
+    pub typical: f64 = 0.0
+    /// For 99 of 100 patches, the largest and the smallest value lie closer together than this.
+    pub worst: f64 = 0.0
+    /// The number of patches that stay in view.
+    pub count: u64 = 0
+}
+
+/// Frames between two looks at the wall, and the number of looks: two seconds at 60 frames a second.
+const LOOKS_APART: u64 = 6
+const LOOKS: u64 = 21
+
+/// Metres a frame when one walks at 1.4 metres a second.
+const STEP: f64 = 1.4 / 60.0
+
+/// Follows patches of 16 and of 32 pixels on the walls for two seconds. The camera stands, or walks where it looks.
+priv fn score_crawl(mut b: Bench, s: reference.Scene, walks: bool, t: Truth) -> [Crawl; 3] needs { platform.Plain, render.Passes, std.tasks.Tasks } fails { gpu.Error } {
+    let how = Shot { width: CLOUDS_WIDE, height: CLOUDS_WIDE * 2 / 3 }
+    let (w, h) = (how.width.to_u64(), how.height.to_u64())
+    let ahead = s.camera.target.sub(s.camera.pos)
+    ahead.y = 0.0
+    let step = ahead.unit().scale(if walks { STEP } else { 0.0 })
+    b.renderer.cut = true
+    for _ in 0..150 { let _ = b.next(s, how, .None, CLOUDS_WIDE, "hdr")? }
+    let seen: Vec<reference.Picture> = []
+    let scenes: Vec<reference.Scene> = []
+    for f in 0..(LOOKS - 1) * LOOKS_APART + 1 {
+        let by = step.scale(f.to_f64())
+        let now = s.clone()
+        now.camera = reference.Camera { pos: s.camera.pos.add(by), target: s.camera.target.add(by), ..s.camera }
+        let p = b.next(now, how, if f % LOOKS_APART == 0 { .Some("hdr") } else { .None }, CLOUDS_WIDE, "hdr")?
+        if p is .Some(x) {
+            seen.push(reference.Picture { width: x.width, height: x.height, pixels: x.pixels.clone() })
+            scenes.push(move now)
+        }
+    }
+    // One who walks sees every patch change, because it comes nearer. So each view is drawn once more from a standstill, and
+    // only what the two differ by counts.
+    let rested: Vec<reference.Picture> = []
+    if walks { for x in scenes { rested.push(b.layer(x, Shot { frames: 500, ..how }, "hdr", CLOUDS_WIDE)?) } }
+    let looks = std.tasks.for_n_bounded(seen.len(), 6) { i =>
+        let flats = (try flats_of(scenes[i], w, h)).ok() ?? Flats { width: w, height: h, at: Vec.filled(w * h, 0), planes: [] }
+        let whole = whole_of(flats)
+        (move flats, move whole, sums_of(w, h) { k => shown(seen[i].pixels[k], s.exposure) - if walks { shown(rested[i].pixels[k], s.exposure) } else { 0.0 } })
+    }
+    let two = std.tasks.for_n_bounded(3, 3) { i => if i == 2 { jumps_of(looks, scenes, 16) } else { crawl_of(looks, scenes, t, if i == 0 { 16 } else { 32 }, s.exposure) } }
+    [two[0], two[1], two[2]]
+}
+
+priv fn crawl_of(looks: Vec<(Flats, Whole, Sums)>, scenes: Vec<reference.Scene>, t: Truth, side: u64, exposure: f64) -> Crawl {
+    let (w, h) = (looks[0].0.width, looks[0].0.height)
+    let (square, n) = (0.0f64, 0.0f64)
+    let ranges: Vec<f64> = []
+    let y = side + MARGIN + 1
+    while y + side < h {
+        let x = side + MARGIN + 1
+        while x + side < w {
+            let (fx, fy) = (x, y)
+            x += side
+            if !looks[0].1.inside(fx, fy, side) || true_patch(looks[0].0, looks[0].1, t, fx, fy, side, exposure) is .None { continue }
+            let values: Vec<f64> = []
+            for i in 0..looks.len() {
+                if found_again(looks[0], scenes[0].camera, looks[i], scenes[i].camera, fx, fy, side) is .Some(q) { values.push(stands_out(looks[i].2, q.0, q.1, side)) }
+            }
+            if values.len() < LOOKS / 2 { continue }
+            let (mean, low, high) = (0.0f64, values[0], values[0])
+            for v in values {
+                mean += v / values.len().to_f64()
+                low = std.f64.min(low, v)
+                high = std.f64.max(high, v)
+            }
+            for v in values {
+                square += (v - mean) * (v - mean)
+                n += 1.0
+            }
+            ranges.push(high - low)
+        }
+        y += side
+    }
+    if ranges.is_empty() { return Crawl {} }
+    ranges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    Crawl { typical: (square / n).sqrt(), worst: ranges[(ranges.len() - 1) * 99 / 100], count: ranges.len() }
+}
+
+/// Where a pixel of one look is in another, or nothing if it is another surface there or lies too near to an edge.
+priv fn found_again(from_: (Flats, Whole, Sums), a: reference.Camera, to: (Flats, Whole, Sums), b: reference.Camera, x: u64, y: u64, side: u64) -> Option<(u64, u64)> {
+    let (w, h) = (from_.0.width, from_.0.height)
+    let half = side.to_f64() * 0.5
+    let plane = from_.0.planes[(from_.0.at[y * w + x] - 1).to_u64()]
+    let n = reference.V3.from_single(plane.normal)
+    let look = way(a, x.to_f64() + half, y.to_f64() + half, w, h)
+    let (px, py) = pixel_of(b, a.pos.along(look, (plane.off - a.pos.dot(n)) / look.dot(n)), w, h)
+    let (cx, cy) = (px - half, py - half)
+    if cx < 1.0 || cy < 1.0 || cx > w.to_f64() - side.to_f64() || cy > h.to_f64() - side.to_f64() { return .None }
+    let (ux, uy) = (cx.round().to_u64(), cy.round().to_u64())
+    if !to.1.inside(ux, uy, side) || !same_plane(to.0.planes[(to.0.at[uy * w + ux] - 1).to_u64()], plane) { return .None }
+    .Some((ux, uy))
+}
+
+/// How much all patches change from one look to the next, a tenth of a second later.
+priv fn jumps_of(looks: Vec<(Flats, Whole, Sums)>, scenes: Vec<reference.Scene>, side: u64) -> Crawl {
+    let sizes: Vec<f64> = []
+    let square = 0.0f64
+    for i in 1..looks.len() {
+        let y: u64 = side + MARGIN + 1
+        while y + side < looks[0].0.height {
+            let x: u64 = side + MARGIN + 1
+            while x + side < looks[0].0.width {
+                if looks[i - 1].1.inside(x, y, side) && found_again(looks[i - 1], scenes[i - 1].camera, looks[i], scenes[i].camera, x, y, side) is .Some(q) {
+                    let off = stands_out(looks[i].2, q.0, q.1, side) - stands_out(looks[i - 1].2, x, y, side)
+                    square += off * off
+                    sizes.push(off.abs())
+                }
+                x += side
+            }
+            y += side
+        }
+    }
+    if sizes.is_empty() { return Crawl {} }
+    sizes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    Crawl { typical: (square / sizes.len().to_f64()).sqrt(), worst: sizes[(sizes.len() - 1) * 99 / 100], count: sizes.len() }
+}
+
+/// One line for each scene, for one who stands and one who walks: how patches of 16 and of 32 pixels change in two
+/// seconds, and those of 16 in a tenth of a second. Gives the first number for both, each as the mean over all scenes.
+pub fn score_crawls(backend: platform.Backend, scenes: Vec<str>, truth: str) -> [f64; 2] needs { platform.Plain, render.Passes, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { platform.Error, gpu.Error, std.sys.IoError, reference.BadPicture } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    say("change       16 px in 2 s            32 px in 2 s            16 px in 0.1 s")?
+    let sum: [f64; 2] = [0.0; 2]
+    for name in scenes {
+        let .Some(s) = scene_named(name) else { continue }
+        let real = truth_of(truth, name, "full")?
+        for walks in [false, true] {
+            let line = if walks { "     walking " } else { "  ${padded(name, 11)}" }
+            let all = score_crawl(mut b, s, walks, real)?
+            for c in all { line.push(if c.count == 0 { "-                       " } else { padded("${short(c.typical)} ${short(c.worst)} (${c.count})", 24) }) }
+            sum[if walks { 1 } else { 0 }] += all[0].typical / scenes.len().to_f64()
+            say(line)?
+        }
+    }
+    sum
+}

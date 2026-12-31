@@ -38,8 +38,9 @@ void picks_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint ind
     }
     GroupMemoryBarrierWithGroupSync();
     float3 low = field.more2.xyz + float3(id) * side, high = low + side;
-    uint lamp[4] = { 0, 0, 0, 0 };
-    float kept[4] = { 0, 0, 0, 0 };
+    uint lamp[PICKS];
+    float kept[PICKS];
+    { [loop] for (uint i = 0; i < PICKS; i++) { lamp[i] = 0; kept[i] = 0; } }
     int3 stands = int3(round(low / side));
     uint place = scramble(uint(stands.x) + scramble(uint(stands.y) + scramble(uint(stands.z))));
     float sum = 0, best = -1e30;

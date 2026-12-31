@@ -10,12 +10,14 @@ Measures `engine/light` against the path tracer of `tools/reference`, and shows 
 
 ```sh
 blood build --release light_check.main -o light.exe
-./light.exe truth TRUTH cornell doorway mover columns street --frames 384   # minutes, once
-./light.exe quality TRUTH            # every score, one to two minutes
+./light.exe truth TRUTH cornell doorway mover columns street cells hall --frames 384   # minutes, once
+./light.exe quality TRUTH            # every score, three to five minutes
 ./light.exe layers TRUTH OUT         # the same for the still pictures, and saves mine, truth and error side by side
 ./light.exe steady                   # flicker and trails
 ./light.exe leaks
-./light.exe answer                   # frames until a lamp in the next room has lit this one
+./light.exe answer                   # frames until a lamp in the next room has lit this one, and until it has gone
+./light.exe clouds TRUTH OUT         # how much patches of flat walls stand out, in steps of 255
+./light.exe crawl TRUTH              # how such patches change in two seconds, for one who stands and one who walks
 ./light.exe edges                    # how straight the edges of the sun's shadows are
 ./light.exe cost street              # milliseconds of each pass at 2560 by 1440
 ./light.exe cost street 1            # the same behind a pane of glass that fills the view
@@ -42,6 +44,8 @@ Four ways were compared for an RTX 3090 at 2560 by 1440 without hardware ray tra
 ## Reading the numbers
 
 - FLIP is 0 for equal pictures. Compare it with the noise beside it, because the tracer's own pictures differ by that much.
+- `clouds` looks only at flat walls where the true light is smooth. A patch counts by how much it differs from the eight around it, more than the path tracer's does, after exposure and film. One step of 255 is what an eye just finds on a wide smooth wall. `unsure` is the part that the path tracer's own noise can make.
+- `crawl` follows patches over the wall. For one who walks, each view is drawn once more from a standstill, and only what the two differ by counts.
 - `flicker` and `trails` compare a frame in motion with the same moment drawn from a standstill. `standing` has no motion at all, so it is the floor. Where a scene is noisy, `trails` says nothing: it reads above 0 for `standing` too.
 
 ## Baseline, 2026-12-30
@@ -50,14 +54,14 @@ RTX 3090 shared with other work, Direct3D 12. Vulkan gives the same means to fou
 
 | | High | Medium | Low | Noise of the truth |
 |---|---|---|---|---|
-| Direct light, mean FLIP of 13 scenes | 0.074 | 0.074 | 0.079 | 0.034 |
+| Direct light, mean FLIP of 13 scenes | 0.073 | 0.072 | 0.077 | 0.034 |
 | Bounced light, mean FLIP of 7 scenes | 0.091 | 0.088 | 0.182 | 0.058 |
 | How open surfaces are, mean FLIP of 7 scenes | 0.123 | 0.135 | 0.204 | 0.016 |
 | Whole picture, mean FLIP of 7 scenes | 0.103 | 0.100 | 0.165 | 0.047 |
 | All light passes, `street` with 1,000 lamps, ms | 9.2 | 6.4 | 4.9 | |
 | All light passes, `doorway`, ms | 6.2 | 4.2 | 3.1 | |
 | A pane that fills the view, in `doorway`, `street` and `crowded`, ms | 0.8, 1.4, 2.1 | | | |
-| Frames until the next room has 90 % of a new lamp's light | 28 | 22 | 28 | |
+| Frames until the next room has 90 % of a new lamp's light, and until 90 % of it is gone | 15, 11 | 14, 11 | 11, 10 | |
 
 The times and the frames of `medium` and `low` are from a quiet morning, before the last changes to shadows and corners and before the work on 4,096 lamps below, which made every scene with many lamps faster.
 
@@ -85,10 +89,10 @@ In a still picture `medium` is as good as `high`. The difference is noise in har
 
 | Of `high` | Value |
 |---|---|
-| `quality`, mean FLIP of all layers, with `tube` and `panel` | 0.098 |
+| `quality`, mean FLIP of all layers, with `tube` and `panel` | 0.097 |
 | Edges of the sun's shadows, mean distance from a straight line | 0.08 pixels |
-| Flicker under a moving lamp, and in a moving view against a standing one | 0.0022, and 0.0118 against 0.0122 |
-| Trails under a moving lamp | 0.017. It was 0.0001 before the points of the light field worked out the wall behind them |
+| Flicker under a moving lamp, and in a moving view | 0.0018, and 0.0116 |
+| Trails under a moving lamp, as a share of the last frame | 0.053, and 0.12 in the lower tiers. It was 0.017, 0.17 and 0.23 before the points of the light field asked each other whether light is changing |
 | Light through walls of 50 mm, and of 100 mm | 0.0001 %, and less than 0.0001 % |
 | The same in the `low` tier | 0.43 %, and 0.18 % |
 | `blood bench engine/light`: 1,000 lamps sorted, 1,000 instances in a tree | 0.17 ms, 1.8 ms |
@@ -137,6 +141,130 @@ The path tracer knows no glass, so the tests ask for exact shares instead:
 
 A pane that fills the view at 2560 by 1440 takes 0.8 ms in `doorway`, 1.4 ms in `street` and 2.1 ms in `crowded`. Once a game has glass, direct light in `crowded` takes 3.5 ms and no longer 2.9. A game without glass pays nothing.
 
+## More lamps than shadow maps
+
+58 lamps have shadow maps, and in the lower tiers 42 and 28. The others once shone through all walls. Now a ray for each half-size pixel asks for one of them, and what is added up and smoothed is only the share of their light that arrives. The light itself is worked out for each pixel as before.
+
+Direct light, mean FLIP without the rays and with them. The noise is how far two runs of the path tracer are apart:
+
+| Scene | High | Medium | Low | Noise |
+|---|---|---|---|---|
+| `cells`: 49 small rooms with 192 lamps, seen from the one without | 0.607, 0.123 | 0.714, 0.098 | 0.741, 0.105 | 0.092 |
+| `hall`: 120 candles on tables, and nothing between them | 0.219, 0.088 | 0.271, 0.085 | 0.389, 0.083 | 0.040 |
+| `street`: 1,000 lamps, most of them small bulbs | 0.075, 0.063 | 0.077, 0.065 | 0.081, 0.069 | 0.087 |
+| `lamps`: 96 lamps over a floor with a few pillars | 0.025, 0.021 | 0.030, 0.022 | 0.036, 0.025 | 0.028 |
+
+A player sees it in houses, caves and ships with many lit rooms, and in halls with many small lamps. In a street at night one has to look for it.
+
+What it costs at 2560 by 1440, in ms, without the rays and with them. Each value is one run in which nothing else used the card:
+
+| | `crowded`, whole frame | `cells`, whole frame | The passes for the rays |
+|---|---|---|---|
+| High | 9.2, 10.4 | 19.9, 21.6 | 1.7, 2.4 |
+| Medium | 7.4, 8.5 | 14.0, 16.4 | 1.4, 1.6 |
+| Low | 6.2, 7.4 | 11.2, 12.6 | 1.3, 1.4 |
+
+The passes for the rays took 0.2 to 0.7 ms less before highlights got a share of their own. The whole frame did not grow by as much: it is 0.5 ms shorter in `cells` in `high`, the same in `crowded`, and 0.2 to 0.3 longer in the lower tiers.
+
+- **What rays remember has to fit.** A bright cellar under a dark room takes nearly all rays, if lamps are drawn by their brightness alone. So small cells of the world note which lamps were reached from there, and most rays go to those.
+- **A lamp that loses its map** keeps its shadow. In a room under which seventy brighter lamps go on, the upper half of the picture stays within 8 % on average in every frame. Without rays the room becomes 17 times too bright.
+- **A lamp looks the same with a map and without one.** The same lamp hangs in a room twice, once alone and once with seventy strong ones below the floor that take all maps. The table says which part of its light is there without a map, and how far 95 and 99 of 100 places are off at most, in steps of 255:
+
+  | Lamp | High, before | High | Medium | Low |
+  |---|---|---|---|---|
+  | Point | 0.97, 9.1, 57 | 0.98, 2.3, 7.1 | 0.97, 2.7, 7.3 | 0.97, 3.6, 14.5 |
+  | Ball | 0.97, 9.2, 59 | 0.97, 2.4, 8.0 | 0.97, 2.9, 9.0 | 0.97, 3.6, 15.0 |
+  | Tube | 0.55, 19.1, 71 | 0.92, 2.3, 7.4 | 0.91, 2.6, 9.2 | 0.91, 3.2, 15.1 |
+  | Panel | 0.62, 22.7, 36 | 1.00, 1.4, 5.7 | 1.00, 1.5, 5.5 | 1.01, 1.8, 10.8 |
+
+  Three things were wrong. Half of a panel below a ceiling was asked for inside the ceiling. A lamp behind a wall was still mirrored by a smooth floor, because the share of the dull light was used for the highlight as well. And rays took a long tube for a point, so that lamps behind walls seemed to matter more beside its ends. Now the rays and the picture ask the same function, `lamp_light`, how strong a lamp is.
+- **A cell of the world remembers eight lamps.** For a while it was only four, because all names were odd. Eight frames after a cut a room with eight lamps is 3.5 % off with eight places and 4.4 % with four, and in `low` 5.4 and 8.7 %. Each pixel takes a copy of the eight before it begins. Others write there at the same time, and a lamp that is known when it is drawn and unknown when its chance is worked out counts far too much: the walls of `cells` then had other stains in each run, up to 16 steps apart.
+- **A lamp ends at the horizon of the surface.** The side of a crate below a tube may cut through the tube, and only the part in front of that side lights it. The light was cut off there, but rays still asked for all of the tube, and those to the part behind ended in the crate. So what was cut off counted twice: the side had 56 to 82 % of its light, and now it has 98 to 100.
+- **While the camera stands, no ray is cast.** So rays go on for 24 frames after a stop, or what came into view last would keep its stains. Antialiasing shifts each frame a little, and along an edge a pixel is the wall in one frame and the sky in the next. It takes what its neighbours on the wall know.
+- **Wires, railings and poles** of a pixel or less have few half-size pixels, and those show them in some frames only. Four things keep them right:
+  - Every row and every column of the picture has half-size pixels. Before, two rows of four had none, and a level wire there got the full light of all hidden lamps.
+  - A pixel that shows the sky keeps what it knows of the wire until the wire is back.
+  - One that knows nothing takes what its neighbours know, on whatever surface, and nothing at all is dark. Full light would shine out.
+  - While the work rests a guess has to last. A wire half a pixel thick shows its front in one frame and its lower side in the next. The second wiped out what was known of the first, and wires that a lamp did light went down to a fifth of their light as soon as everything stood still.
+
+  In the light of hidden lamps they have 0.0 now, where they had 4 to 25, and in the light of a lamp that does reach them 0.8 to 1.3 of what they have with a shadow map.
+- **Lamps that a pass adds on the graphics card** come and go without a word, so nothing rests while a frame has such a pass. Nor does it before the last lamp has its shadow map, which in `low` can be 27 frames after the eye has jumped.
+- **A lamp that moves without a map** is 4 % off at 2 metres a second and 8 % at 7, against the picture after a standstill. A block that moves in its light is 2.5 % off. When nothing moves it is 1.3 %.
+- **Walls waver while one walks** when lamps change their shadow maps, as they do in `cells` with each step. What is remembered was first corrected by a hint that differs from place to place. Now it goes by the sums of the lamps, which are exact, and wavers half as much.
+- **Fewer maps would do.** With the 18 large maps alone and rays for all others, `cells` was at 0.108, `hall` at 0.067, and direct light in `cells` took 7.3 ms and not 11.9. That has to wait until rays know leaves and models that bend.
+
+## Walls without stains
+
+A mean over a picture says little about a wall with faint clouds on it, and an eye sees them at once. So `clouds` measures them, and `crawl` whether they move. Three suspects were turned off one at a time:
+
+| Suspect | Share in the stains of `hall`, `low` |
+|---|---|
+| Rays that end in one cell of the world share three lamps, drawn for the whole cell and not for their own place | More than half: 12.0 steps become 4.0 |
+| Few rays find a small bright place, such as a lit doorway | The rest. In `doorway` and `cornell` it is all of it |
+| Limits on bright samples | Nothing |
+
+What helps now:
+
+- **Each ray chooses its lamp for its own place**, from seven that its cell offers. Beside a candle the light is a hundred times stronger than on average in the cell, and a lamp drawn for the cell was that much too bright there.
+- **Points of the light field remember 64 frames** and no longer about 11. The eye gets this slow mean. It may differ from the quick one only by three times the noise that the quick one has shown, so it cannot hold on to light that is gone. Light that bounces on goes by the quick one, or each bounce would lag behind the one before.
+- **`medium` keeps samples as `high` does**, one for four half-size pixels.
+- **Means are rounded fairly.** A step of a mean over 64 frames is smaller than a 16-bit float can tell. Cut off each time, it made closed rooms darker.
+- **The noise is judged by the brighter of the two means.** A point that gets its light from a small window misses it in most frames. The quick mean then falls, and took the slow one along, which never came up again. In `low` a dark hall had 0.66 of the light that `high` finds, and now it has 0.89.
+- **The finest grid begins half a metre lower**, so that a floor lies in it for an eye at 1.5 to 2 metres. In `low` the black spots below and behind things on the floor of `cells` are gone: 2,285 pixels, and now none. In `hall` 47 of 211 are left.
+
+The table says how much 99 of 100 patches of 16 pixels stand out at most, in steps of 255, 150 frames after a cut: before, and now. The pictures are 960 by 640. Patches of 32 pixels are in brackets. Each number is one run, and chance moves it: `hall` in `low` gave 1.2 and 1.5.
+
+| Scene | High | Medium | Low |
+|---|---|---|---|
+| `cells` | 0.8, 0.8 (0.5, 0.5) | 0.9, 0.7 (1.2, 0.7) | 1.0, 1.0 (1.3, 0.9) |
+| `hall` | 1.0, 0.9 (1.0, 0.8) | 1.3, 0.9 (1.8, 0.9) | 3.2, 1.2 (3.3, 2.0) |
+| `doorway` | 1.0, 0.9 (1.1, 1.0) | 1.4, 1.1 (1.9, 1.3) | 1.8, 1.6 (2.7, 2.2) |
+| `cornell` | 0.9, 0.9 (0.5, 0.6) | 0.8, 1.0 (0.5, 0.6) | 2.0, 1.8 (1.2, 1.1) |
+| `street` | 1.3, 1.3 (1.1, 1.0) | 2.1, 1.3 (3.3, 0.9) | 1.5, 1.3 (1.3, 0.9) |
+| `columns` | 0.8, 0.8 (0.5, 0.5) | 0.8, 0.8 (0.5, 0.4) | 1.0, 0.8 (0.7, 0.6) |
+| `panel` | 1.2, 1.1 (0.5, 0.6) | 1.4, 1.5 (0.6, 0.6) | 1.5, 1.5 (0.9, 0.8) |
+| `tube` | 0.4, 0.4 (0.7, 0.6) | 0.4, 0.4 (0.6, 0.7) | 0.5, 0.5 (0.9, 0.9) |
+
+How much such a patch changes within two seconds, its largest value less its smallest, for 99 of 100 patches at most, before and now:
+
+| Scene | High | Medium | Low |
+|---|---|---|---|
+| `cells`, standing | 0.2, 0.2 | 1.3, 0.3 | 2.1, 0.2 |
+| `cells`, walking | 1.1, 0.6 | 2.7, 0.9 | 2.0, 1.1 |
+| `hall`, standing | 0.6, 0.2 | 2.7, 0.5 | 8.6, 1.3 |
+| `hall`, walking | 1.8, 0.6 | 3.6, 1.5 | 10.0, 4.6 |
+| `doorway`, standing | 0.4, 0.4 | 3.3, 1.3 | 5.9, 1.1 |
+| `doorway`, walking | 1.1, 1.1 | 6.4, 1.9 | 3.8, 1.6 |
+| `street`, standing | 1.0, 0.5 | 1.6, 0.4 | 1.9, 0.7 |
+| `street`, walking | 2.3, 0.7 | 2.0, 1.1 | 3.4, 1.9 |
+
+For one who walks, the measure has a floor, because two pictures from a standstill differ as well: 0.4 to 1.6 steps in `high`, 0.7 to 2.7 in the lower tiers. Most of the numbers above are no higher. In `cells` only 11 patches stay in view for so long.
+
+Bounced light is as true as before: a mean FLIP of 0.096 over all layers and scenes in `high` where it was 0.098, 0.100 for 0.099 in `medium`, and 0.151 for 0.157 in `low`. All of it costs 0.2 to 0.4 ms at 2560 by 1440 in `high`, 0.4 to 0.5 in `medium` and 0.15 in `low`.
+
+A long memory must not leave trails. So points ask each other whether light is changing. Each has eight rays that never change their way, and they miss a door easily, but a neighbour's do not. A lamp in the next room now has nine tenths of its effect after 11 to 25 frames, and is gone after 10 to 12. Without the neighbours it was 44 and 29. When the light around a point falls below a tenth, after a flash, what is stored falls with it.
+
+What did not help, or not enough:
+
+- Turning the rays of each point by themselves. Points then err each in its own way, and the walls show it more.
+- Lifting a lamp off the surface by the width of a ray. That takes nearly all noise away, but light that belongs on a narrow table falls beside it: bounced light in `hall` went from 0.10 to 0.42 in FLIP.
+- A slow mean that also feeds the next bounce. A lamp that went out in the next room then left 6 % of its light after 50 frames, and not 1 %.
+- Starting the points that come in while one walks with what the next grid knows. No number got better.
+- Storing at most 2,000 times the light of white paper. The ground in the sun outside is brighter than that for the exposure of a room, and the room behind the door went dark.
+
+What is left in `street` and `panel` lies beside the edges of shadows on the ground and not on walls.
+
+## What a game can do to it
+
+What is kept from frame to frame is tested with what games do by accident, in `light_check_tests.blood` and `engine/light/state_tests.blood`:
+
+- **A number that is none** (NaN or infinite) in any field of a scene, for two frames. A lamp with one lights nothing, and `Renderer.problems()` says why. Two seconds later the room looks as if nothing had been. Light without end needs longer: less than a fifth of the room's light is left after ten seconds.
+- **A flash.** A lamp two hundred times as strong as all others together, for two frames, leaves a tenth of the room's light after a third of a second. One of ten times leaves nothing that can be measured.
+- **Black frames**, one or five, and **a sun that jumps**.
+- **Eight hours.** The ways of the rays came from the number of the frame times a fraction, in a 32-bit float. After a day it knew only eight ways. Now it is reckoned in whole numbers.
+- **Sixty sizes and two renderers in turns** on a card with 1 GB.
+- **The edge of the picture.** The last row of a floor was a seventh too dark: the normal of a surface was taken from a pixel below the picture. With an odd height the last half-size pixel also stood for a row that is not there.
+
 ## 4,096 lamps
 
 Scene `crowded`, `high`, 2560 by 1440, Direct3D 12, medians of runs in which nothing else drew. On average 24 lamps reach a pixel.
@@ -152,6 +280,8 @@ Scene `crowded`, `high`, 2560 by 1440, Direct3D 12, medians of runs in which not
 While the world changes the passes take 7.8 ms. Steps 1 and 3 gave the same pictures to the last bit. Step 2 is 0.0007 away in FLIP, and the picture at rest 0.0197. Two pictures 200 frames apart differ by 0.0212 without any of this.
 
 What is left is the light itself: 24 lamps on each of 3.7 million pixels are 88 million shadings a frame.
+
+The outlines of balls, tubes and panels once stood in arrays, for the part of them below the horizon to be cut off. Those arrays slowed the shader down for points as well. Now the cut is worked out edge by edge, with the same result. Direct light in `cells` takes 10.6 ms and not 11.5, and in `crowded` 2.9 and not 3.05.
 
 ## A model that arrives during play
 
@@ -172,6 +302,7 @@ The layer turns about 1,000 triangles a frame into trees. A tree over 20,000 at 
 - Bounced light is not exact. Mean light over the true one: `panel` 1.00, `mover` 1.01, `tube` 1.02, `columns` 1.03, `cornell` 1.04, `doorway` 1.06, and `street` 0.92. See the next chapter.
 - The shadow under a panel that is larger than what throws it is too dark, because its map is drawn from the panel's middle.
 - `openness` differs most where something thin stands before a far wall.
+- At the foot of a wall that stands right above a strong lamp, that lamp's shadow map lets a bright line through, one pixel wide.
 - Edges of boxes show a faint light line, one pixel wide and about 15 of 255 brighter.
 - With a lamp very near a surface, bounced light shows soft blotches that move slowly.
 - A camera that moves through a still world sees a little more noise in bounced light than before the work was done in turns: 12 % off, and 11 % then. A frame drawn from a standstill is 11 % off.

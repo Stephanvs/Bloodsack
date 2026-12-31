@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 164
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 165
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -328,6 +328,10 @@ pub fn Frame.refuse(mut f: Frame, why: str)
 /// A texture by its name. `NAME.last` is what it held one frame ago, which is of use when
 /// `f.view.steady`.
 pub fn Frame.texture(mut f: Frame, name: str) -> gpu.Texture
+
+/// Whether a pass of this frame lists a texture or a buffer under `writes`. A layer that rests while nothing changes asks it about what others may
+/// change on the graphics card, such as `ADDED_LAMPS`.
+pub fn Frame.writes(f: Frame, name: str) -> bool
 
 /// A buffer by its name.
 pub fn Frame.buffer(mut f: Frame, name: str) -> gpu.Buffer

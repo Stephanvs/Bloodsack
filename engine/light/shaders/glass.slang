@@ -39,7 +39,11 @@ float3 from_lamps(Seen i, Lit x)
         Light l = lamps[k];
         float3 lit = 0;
         if (l.kind < BALL) lit = lamp_direct(l, x.s, at, x.flat_n);
-        else lit = reflect_shape(x.s, l, at, lobes) * l.light.rgb * fades(l, d2);
+        else {
+            float3 dull;
+            float falls;
+            lit = reflect_shape(x.s, l, at, lobes, dull, falls) * l.light.rgb * fades(l, d2);
+        }
         // Clear glass shows little more than highlights. What cannot be seen in it needs no look for its shadow.
         if (max(lit.r, max(lit.g, lit.b)) * frame.expose.x < 0.0002) continue;
         shone++;

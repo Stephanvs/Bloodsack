@@ -53,7 +53,7 @@ Out around_fs(Cover i)
         float2 there = (q + 0.5) / size;
         float e = near.SampleLevel(there, 0).r;
         if (e > 50000) continue;
-        float3 p = world_from(frame, (float2(stands_for(uint2(q))) + 0.5) * frame.size.zw, e);
+        float3 p = world_from(frame, (float2(stands_for(uint2(q), frame.size.xy)) + 0.5) * frame.size.zw, e);
         float w = (o.x == 1 ? t.x : 1 - t.x) * (o.y == 1 ? t.y : 1 - t.y) + 0.02;
         w *= exp(-abs(dot(p - at, n)) / (0.004 * d + 0.001)) * pow(saturate(dot(n, unfold(half_surface.SampleLevel(there, 0).xy))), 16) + 1e-5;
         float4 v = open.SampleLevel(there, 0);
@@ -72,6 +72,18 @@ Out around_fs(Cover i)
     even = rays ? light / whole : 0;
     if (ours < 1) {
         float4 there = field_answer(field, field_map, reach_map, environment, at, n, normalize(n + bent * 0.5), view);
+        // Beneath a ball no point sees the place an eighth of a metre above the floor, because it lies inside the ball. But the eye sees the
+        // floor, so the air on the way to it is free, and in the same room.
+        if (there.a < 0.3) {
+            float3 asks = normalize(n + bent * 0.5), lift = n * 0.02 + view * 0.3;
+            // The points before the surface, and those before the eye's way to it, for an edge that turns away. Each counts as far as it sees.
+            Two front = field_lifted(field, field_map, reach_map, environment, at, n, asks, n, false, lift);
+            Two eyes = field_lifted(field, field_map, reach_map, environment, at, view, asks, n, false, lift);
+            Two nearer;
+            nearer.sure = max(front.sure, eyes.sure);
+            nearer.one = (front.one * front.sure + eyes.one * eyes.sure) / max(front.sure + eyes.sure, 1e-6);
+            there = lerp(float4(nearer.one, nearer.sure), there, smoothstep(0.05, 0.3, there.a));
+        }
         // The points know the walls near them already. What they miss is small, so only a part of the shade counts.
         even = lerp(even, there.rgb * sqrt(min(free, g.w)) * frame.expose.x, rays ? (1 - ours) * smoothstep(0.25, 0.6, there.a) : 1);
     }
