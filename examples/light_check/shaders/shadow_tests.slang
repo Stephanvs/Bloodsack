@@ -1,5 +1,7 @@
 // Asks for a lamp's shadow at some places, from a map that a test has filled.
 #include "../../../engine/light/shaders/lamp_shadow.slangh"
+struct Asking { uint4 numbers; };
+COMPUTE_UNIFORM(Asking, asking, 0);
 
 // The place in `at.xyz`, and the lamp's radius in `at.w`. The lamp stands at zero and shines 10 metres far, and so does its map.
 struct Given { float4 at; };
@@ -12,9 +14,7 @@ COMPUTE_WRITE(RWStructuredBuffer<float4>, found, 0);
 [numthreads(64, 1, 1)]
 void shadow_test_cs(uint3 id : SV_DispatchThreadID)
 {
-    uint count, stride;
-    places.GetDimensions(count, stride);
-    if (id.x >= count) return;
+    if (id.x >= asking.numbers.x) return;
     float4 p = places[id.x].at;
     Light l = point_lamp(0, 10, 1);
     if (p.w > 0) { l.kind = BALL; l.toward.w = p.w; l.inner = p.w; }
