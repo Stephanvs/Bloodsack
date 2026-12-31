@@ -183,6 +183,11 @@ def copy_of(root, work, folders):
     os.makedirs(work, exist_ok=True)
     for name in ("engine", *folders):
         shutil.copytree(f"{root}/{name}", f"{work}/{name}", ignore=shutil.ignore_patterns(".blood", "*_tests.blood", "refusals", "render-refusals"))
+        # A package that holds only tests is nothing without them, and Blood refuses a workspace with an empty one.
+        for package in os.listdir(f"{work}/{name}"):
+            folder = f"{work}/{name}/{package}"
+            if os.path.isdir(folder) and not any(f.endswith(".blood") and f != "package.blood" for _, _, files in os.walk(folder) for f in files):
+                shutil.rmtree(folder)
     shutil.copy(f"{root}/package.lock", work)
     with open(f"{root}/workspace.blood", encoding="utf-8") as f:
         pin = re.search(r'toolchain: "(.*?)"', f.read()).group(1)
