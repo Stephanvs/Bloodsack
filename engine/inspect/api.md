@@ -57,7 +57,7 @@ pub fn shown(json: str) -> str
 ```blood
 /// What somebody asks for in the panel.
 pub enum Ask {
-    Hold, Step, Back, Keep, Tab(u64), Pick(u64), Other(u64), Search(str), Clicks(bool)
+    Hold, Step, Back, Side, Keep, Tab(u64), Pick(u64), Other(u64), Search(str), Clicks(bool)
     /// Begins to change a value: the number of the component times `ROWS`, and the number of its field.
     Change(u64)
     Draft(str), Set, Leave
@@ -120,6 +120,8 @@ pub struct Thing {
 /// Everything that the panel shows.
 pub struct Board {
     pub held: bool = false
+    /// The panel is at the left edge of the window. It covers a part of the picture, and on the other side it covers another one.
+    pub left: bool = false
     pub frame: u64 = 0
     pub tick: u64 = 0
     pub tab: u64 = 0
@@ -283,7 +285,7 @@ pub struct How {
 pub struct Inspector {
     pub ui: gui.Ui
     pub board: Board = Board {}
-    /// The panel is on the picture. While it is not, the game gets everything but F1 to F5.
+    /// The panel is on the picture. While it is not, the game gets everything but F1 to F6.
     pub open: bool = true
     /// How large what is drawn is, as far as the renderer has said.
     pub sizes: screen.Sizes = screen.Sizes {}

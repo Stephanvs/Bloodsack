@@ -217,6 +217,7 @@ BREAKS = [
     ("a mirrored model is where it would be without the mirror", "inspect/pick.blood", "if x.abs() < 0.0001 { 0.0001 } else { x }", "if x.abs() < 0.0001 { 0.0001 } else { x.abs() }", "pick"),
     ("two models at one place are one when only their stretch differs", "inspect/whose.blood", "space(real(s, d.scale), d.stretch)", "real(s, d.scale)", "parts"),
     ("the frame is in the first part alone", "inspect/run.blood", "    for n in 0..parts.len() {\n        let .Some((low, high)) = frame_of", "    for n in 0..1u64 {\n        let .Some((low, high)) = frame_of", "parts"),
+    ("the panel stays where it is", "inspect/panel.blood", "at: if b.left { .Left } else { .Right }", "at: .Right", "parts"),
     ("a part has a frame of what is beside it", "inspect/run.blood", "        if high.x <= 0.0 || high.y <= 0.0 || low.x >= view.x || low.y >= view.y { continue }\n", "", "parts"),
     ("every part has the numbers of the profiler", "profile/profile.blood", "size.x * 0.5 - from.x * window.x", "size.x * 0.5", "profile"),
     ("the numbers of the profiler are at the lower edge of the upper parts", "profile/profile.blood", "let window = math.Vec2.new(c.view.x / share.x, c.view.y / share.y)", "let window = c.view", "profile"),

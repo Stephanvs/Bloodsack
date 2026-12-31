@@ -84,6 +84,7 @@ What the engine and the packages said about the entity stands above that. When i
 | F3 | Runs one step |
 | F4 | Goes back a second, and with Shift one step. The inspector remembers the last half minute |
 | F5 | Shows what the packages know, and hides it: see below |
+| F6 | Puts the panel at the other side of the window, where it stays. The panel covers a part of the picture, such as most of the right half when two players share the window |
 
 - Who changed what is known while the game stands still.
 - While it stands still, a number, a text, a vector or a choice can be changed. The change comes with the next step, like a key.
