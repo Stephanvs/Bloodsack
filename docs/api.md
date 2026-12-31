@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 161 types and 441 functions, in the namespace `sack`.
+Every game has it. These are its 161 types and 443 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1507,6 +1507,9 @@ pub struct FrameOut {
     pub marks: Vec<DebugMark> = []
     /// What each system took, in a build that measures. `sack.run_with` fills it in.
     pub costs: Vec<Cost> = []
+    /// How many entities there are. A build that measures counts them once a second and in the last frame, and it is 0 in all
+    /// others.
+    pub things: u64 = 0
     /// How many fixed steps the game has run. Sixty are a second of it, and a pause has none.
     pub tick: u64 = 0
     /// Whether fixed steps can run: the game is neither paused nor away.
@@ -1965,7 +1968,7 @@ pub struct Trial {
 /// - the run from the snapshot does not go on like the first, or a field cannot be saved
 /// - a component was given to an entity that was not alive, an entity was hung on one that hangs on it,
 /// or `draw` asked for a kill, and everything else that a package says in `cx.problems`
-/// - a system ran that the design table does not have, because a plain `if` hides it.
+/// - a system ran that the design table does not have, because a plain `if` or an early `return` hides it.
 ///
 /// It answers with text and not with a list, because a failing `assert` shows nothing of a list.
 ///
@@ -3156,6 +3159,14 @@ pub fn Sim.close<G: Game + World>(mut t: Sim<G>)
 ///
 /// `sack.replay<Swarm>(sack.Recording.parse(text)?, files)?.dump()`
 pub fn replay<G: Game + World>(r: Recording, files: Map<str, Vec<u8>> = Map.new()) -> Sim<G> fails { BadRecording }
+
+/// Writes down from now on what is done in this run, for `recording`. Call it before the first step, because a run can only be
+/// built from its beginning.
+pub fn Sim.record<G>(mut t: Sim<G>)
+
+/// The run so far as the text of a recording: what a bot in a test does, for `sack profile --replay FILE` and `sack run --replay
+/// FILE`. Give the test the files of the game, or the run waits for them where the other one does not. Empty without `record`.
+pub fn Sim.recording<G>(t: Sim<G>) -> str
 
 /// Which made-up device a test plays on: `t.tap(.PadSouth, pad: 2)`. Without it a button of a gamepad is one of the
 /// first pad, and everything else comes from the first keyboard.

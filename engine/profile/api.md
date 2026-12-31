@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Adds up what the systems of a game cost, and shows it. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 8
+Adds up what the systems of a game cost, and shows it. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 10
 functions of the package, in the namespace `profile`.
 
 | File | What it holds |
@@ -40,6 +40,12 @@ pub struct Profile {
     /// The time of the game in all frames: its systems, and what the engine does around them.
     pub whole_ns: u64 = 0
     pub longest_ns: u64 = 0
+    /// Which frame that was, counted from 1, and the hook that took most of it. Empty when the engine itself did.
+    pub longest_frame: u64 = 0
+    pub longest_in: str = ""
+    /// How many entities there were at most, or 0 when nobody has counted them. A run counts them once a second, so a
+    /// shorter peak can be missing.
+    pub things: u64 = 0
     pub lines: Vec<Line> = []
     pub passes: Vec<Pass> = []
     // private state
@@ -50,6 +56,12 @@ pub fn Profile.new() -> Profile
 
 /// Adds one frame: what its systems took, and what the whole frame did.
 pub fn Profile.add(mut p: Profile, costs: [sack.Cost], whole_ns: u64)
+
+/// Notes how many entities the world has now.
+pub fn Profile.saw(mut p: Profile, things: u64)
+
+/// Adds the frames of another run of the same game.
+pub fn Profile.join(mut p: Profile, more: Profile)
 
 /// Adds the time of one pass on the graphics card in one frame.
 pub fn Profile.add_pass(mut p: Profile, name: str, ns: u64)

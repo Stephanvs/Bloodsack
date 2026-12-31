@@ -138,7 +138,19 @@ def in_3d(program, tmp):
     code, out = sack(program, folder, "profile", "--frames", "60")
     if code != 0 or "stars.drop_stars in fixed_update" not in out:
         return [f"`sack profile` must measure the new game in 3D. It ended with {code}:\n{out}"]
-    print("prove: a new game in 3D passes `sack check` and is measured")
+    # A game that calls `phys3.step` has called all there is, and one that has the part and calls nothing hears of it.
+    sack(program, folder, "add", "phys3")
+    game = read(f"{folder}/game/game.blood")
+    field, move = "    pub score: Score = Score {}\n", "        sack.Unbound_for_motion3(mut cx.run, mut w.transform, w.velocity, cx.time)\n"
+    if game.count(field) != 1 or game.count(move) != 1:
+        return ["the new game in 3D has another world, so this script needs another place for its physics"]
+    game = game.replace(field, field + "    pub phys: phys3.Part = phys3.Part {}\n")
+    for text, told in ((game.replace(move, move + "        phys3.step(mut w.phys, mut w.transform, mut cx)\n"), False), (game, True)):
+        write(f"{folder}/game/game.blood", text)
+        code, out = sack(program, folder, "check", "--quick")
+        if code != 0 or ("note: no hook of game calls `phys3." in out) != told:
+            return [f"`sack check` must {'say that no hook calls' if told else 'not speak of'} the systems of phys3 here. It ended with {code}:\n{out}"]
+    print("prove: a new game in 3D passes `sack check` and is measured, and only a forgotten package has a note")
     return []
 
 
@@ -487,6 +499,14 @@ def newcomer(program, tmp):
             wrong.append(f"`sack add {package}` must name it in the manifest. It ended with {code}:\n{out}")
     # Somebody has put a sound there. Its name in the game has another letter.
     write(f"{folder}/assets/catch.wav", "a sound")
+    # Several at once, and none of them when one is misspelled.
+    code, out = sack(program, folder, "add", "nav", "nowhere")
+    if code != 2 or "the engine has no package `nowhere`" not in out or os.path.exists(f"{folder}/engine/nav"):
+        wrong.append(f"`sack add nav nowhere` must copy nothing and say which one is not there. It ended with {code}:\n{out}")
+    code, out = sack(program, folder, "add", "nav", "render", "fx")
+    named = read(f"{folder}/game/package.blood")
+    if code != 0 or "engine/render is already in this project" not in out or any(f'Dep {{ name: "{p}" }}' not in named for p in ("nav", "fx")):
+        wrong.append(f"`sack add nav render fx` must bring what is not there yet. It ended with {code}:\n{out}")
     write(f"{folder}/game/game.blood", POSTER)
     write(f"{folder}/game/game_tests.blood", 'namespace posters\n\ntest "World holds together" { assert sack.try_game<World>() == "" }\n')
     line = 1 + POSTER.split("\n").index('const CLICK: sack.Sound = sack.Sound { path: "Catch.wav" }')

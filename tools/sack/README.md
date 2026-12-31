@@ -44,16 +44,19 @@ On a small game it takes about a second when little has changed, and some second
 `sack profile` plays the game without a window and prints what each system cost, the costliest first. This is a game with two slow systems:
 
 ```
-2000 frames. The game took 74.36 microseconds (us) a frame, and 3096.27 in the longest.
+2000 frames. The game took 74.36 microseconds (us) a frame, and 3096.27 in the longest, frame 1, most of it in `fixed_update`.
 
   us a frame   share  longest frame  runs a frame  allocations  bytes a frame  system
        56.54    75 %        3079.71          0.85         0.00              0  my_game.brood in fixed_update, game/game.blood:159
        16.35    22 %          87.23          0.85       852.35          74938  my_game.hoard in fixed_update, game/game.blood:168
         0.17     0 %                         0.85         0.00              0  `fixed_update` outside of its systems
         0.73     1 %                                                           the engine: input, spawns, kills, events and the camera
+
+Counted once a second, this run had at most 214 entities. `--replay FILE` measures a run of yours, such as one with more of them.
 ```
 
-- Somebody who tries every button plays 600 frames. On a title page they press Play first. `--frames 3000` and `--seed 7` change that, and `--replay run.txt` plays a recording instead.
+- Somebody who tries every button plays 600 frames. On a title page they press Play first. `--frames 3000` and `--seed 7` change that, and `--replay run.txt` plays a recording instead. When they find the button that quits, the game begins again until the frames are full.
+- To measure what the bot of a test plays, such as a late wave with 500 enemies, call `t.record()` right after `sack.headless` and write `t.recording()` into a file at the end. `--replay` takes that file.
 - `sack run --profile` plays the game in a window, shows the last second over the picture, and prints the table at the end. F8 hides the numbers.
 - The table is about frames, so what `start` does is not in it.
 - What `heavy(mut w)` in `heavy_update` took has a row of its own, which says how many threads could work on it. The memory in the table is what the thread of the game asked for, and not the others.

@@ -162,6 +162,8 @@ expect 0 "$sack" pack
 find . -type f -not -path "./.blood/*" -not -path "./build/*" | sort > "$tmp/before.txt"
 cp build/stars.exe stars.exe
 for out in . .. "$PWD" build build/ BUILD build/assets assets ./assets assets/pack game engine/sack; do expect 2 "$sack" pack "$out"; done
+# Windows has a second, short name for a folder with a long one.
+if command -v cygpath > /dev/null; then short=$(cygpath -d "$PWD" | tr '\\' /); for out in "$short" "$short/build" "$short/game"; do expect 2 "$sack" pack "$out"; done; fi
 rm stars.exe
 find . -type f -not -path "./.blood/*" -not -path "./build/*" | sort | cmp - "$tmp/before.txt"
 test -f build/assets/manifest.json

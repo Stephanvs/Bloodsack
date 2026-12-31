@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 6
+Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 6
 functions of the package, in the namespace `headless`.
 
 | File | What it holds |
@@ -48,11 +48,17 @@ pub fn Error.text(e: Error) -> str
 /// arguments are wrong. `name` is how the program calls itself.
 pub fn play<G: sack.Game + sack.World + std.Portable + std.Shareable + std.Storable>(name: str) -> u8 needs { Computer }
 
+/// What a run without a window leaves behind.
+pub struct Left { pub frames: u64 = 0, pub costs: profile.Profile = profile.Profile.new() }
+
+/// Says it, once the run is over.
+pub service After { fn run() -> Left; }
+
 /// The switches, or nothing when they ask for help.
 pub fn read_arguments(args: Vec<str>) -> Option<How> fails { Error }
 
 /// The host: no window, no sound, one fixed step for each frame.
-pub layer NoWindow(how: How): sack.Host needs { std.sys.Fs, std.sys.Stdio } fails { Error }
+pub layer NoWindow(how: How): sack.Host, After needs { std.sys.Fs, std.sys.Stdio } fails { Error }
 
 /// Reads a file of the folder `root`: the baked form when there is one, else the file itself. A path or a link
 /// that leads out of the folder is refused.
