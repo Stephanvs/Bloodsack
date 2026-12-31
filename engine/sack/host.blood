@@ -16,7 +16,7 @@ pub struct Boot {
     pub snapshot_last: bool = false
 }
 
-/// Everything a platform supplies. A port is one layer with these four functions.
+/// Everything a platform supplies. A port is one layer with the first four of these functions.
 pub service Host default Host.Desktop {
     fn boot() -> Boot fails { HostError };
     /// Makes the window match `window`, waits for the display, and reports what happened.
@@ -24,6 +24,10 @@ pub service Host default Host.Desktop {
     /// Draws the scene, starts the sounds, stores the saves and writes the state dump when asked.
     fn present(out: FrameOut, audio: Audio) fails { HostError };
     fn log(line: str);
+    /// The run is over, and a thread is still at work on a job, which nobody can stop. A host with a program of its own stores what it has
+    /// to and ends the program here. `why` is what `HostError.why` says when the run stopped by a fault, and empty otherwise. When this
+    /// returns, the run waits for the job. A host that has no `leave` does nothing here.
+    fn leave(why: str) {}
 }
 
 /// The core has no window of its own, so a `run` without a platform fails with this message.
@@ -53,17 +57,75 @@ pub fn run_with<G: Game + World + std.Portable + std.Shareable + std.Storable>(e
     went?
 }
 
-/// The loop of `run_with`.
+/// The loop of `run_with`, with threads beside it when the game has jobs.
+///
+/// `@inline` because of `each`: Blood does not let a function use a closure that it was lent inside of a `scope`.
+@inline
 priv fn run_frames<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, snapshot_last: bool, each: (G) -> ()) needs { Host, std.tasks.Tasks } fails { HostError } {
-    // The first empty world for the threads is made here, before the game has loaded anything: see `World.desk`.
-    let desks: Vec<G> = []
-    if (try World.desk(world)) is .Ok(first) { desks.push(move first) }
+    // Half of the threads, so that the heavy work of a step has the others.
+    let lanes = if World.has_jobs<G>() { std.tasks.Tasks.width() / 2 } else { 0 }
+    // The first empty world for the threads. It is made before the game has loaded anything: see `World.desk`. The jobs have desks of their
+    // own, because one may lie there for many frames.
+    let desks = first_desk(world)
+    let away: Away<G> = Away { idle: if lanes > 0 { first_desk(world) } else { [] } }
+    let there: std.sync.Channel<Parcel<G>> = std.sync.Channel.new(0)
+    let back: std.sync.Channel<Parcel<G>> = std.sync.Channel.new(0)
+    let here: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    let went: Result<(), HostError> = .Ok(())
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..lanes {
+            threads.push(fork {
+                let _ = here.try_send(i)
+                do_jobs(there, back)
+            })
+        }
+        // One that has not begun could be given to this thread, when it waits for something else. It would never come back from it.
+        for _ in 0..lanes { let _ = try here.recv() }
+        went = try run_loop(mut world, mut cx, snapshot_last, { w => each(w) }) { mut w, mut c =>
+            match c.what {
+                .Heavy => { c.threads = work_together(mut w, mut desks) }
+                .Jobs => mind_jobs(mut w, mut c, mut away, lanes, there, back)
+            }
+        }
+        // Nobody needs a job any more that no thread has begun.
+        let at_work = away.out.len()
+        while there.try_recv() is .Ok(_) { at_work -= 1 }
+        std.sync.Channel.close(there)
+        if !all_back(back, at_work) { Host.leave(if went is .Err(e) { e.why.clone() } else { "" }) }
+        for t in move threads { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+    std.sync.Channel.release(move here)
+    went?
+}
+
+/// Whether the threads are through with the jobs that they have, a quarter of a second after the last picture at the latest.
+priv fn all_back<G: std.Portable + std.Storable>(back: std.sync.Channel<Parcel<G>>, at_work: u64) -> bool {
+    let left = at_work
+    for _ in 0..25 {
+        while left > 0 && back.try_recv() is .Ok(_) { left -= 1 }
+        if left == 0 { return true }
+        if back.recv_timeout(10_000_000) is .Ok(_) { left -= 1 }
+    }
+    left == 0
+}
+
+priv fn first_desk<G: World + std.Storable>(world: G) -> Vec<G> {
+    let out: Vec<G> = []
+    if (try World.desk(world)) is .Ok(first) { out.push(move first) }
+    out
+}
+
+/// One frame after another, until the player or the host ends it.
+priv fn run_loop<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, snapshot_last: bool, each: (G) -> (), call: (mut G, mut Call) -> ()) needs { Host, std.tasks.Tasks } fails { HostError } {
     // The costs are those of frames, and `start` comes before the first one.
     let _ = cx.take_costs()
     loop {
         let input = Host.next_frame(cx.window)?
         files_arrive(mut cx.files, mut input)
-        let out = advance_together(mut world, mut cx, input, mut desks)
+        let out = advance_with(mut world, mut cx, input) { mut w, mut c => call(mut w, mut c) }
         out.last = out.last || input.ends
         if input.snapshot || out.last && snapshot_last { out.snapshot = .Some(dump(world, cx)) }
         let last = out.last

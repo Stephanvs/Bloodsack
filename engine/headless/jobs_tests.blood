@@ -1,0 +1,150 @@
+/// Jobs with real threads beside the loop of a host. What a job is and when it comes back is tested in `engine/sack/jobs_tests.blood`.
+namespace headless.bureau
+
+/// Writes down what the host saw.
+service Diary { fn write(line: str); fn all() -> Vec<str>; }
+
+fn drop_diary(move held: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move held) }
+
+layer Paper: Diary {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([]);
+    defer drop_diary(move held);
+    fn write(line: str) { std.sync.Shared.with_mutex(held) { mut v => v.push(line.clone()) } }
+    fn all() -> Vec<str> { std.sync.Shared.with_mutex(held) { mut v => v.clone() } }
+}
+
+/// Work of about a millisecond or more, so that threads are at it while frames go by.
+@derive(sack.Dump)
+struct Long { pub rounds: u64 = 0, pub at: u64 = 0, pub sum: u64 = 0 }
+impl sack.Job for Long {
+    fn run(mut j: Long) {
+        let x = j.at + 88172645463325252
+        for _ in 0..j.rounds {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+        }
+        j.sum = x
+    }
+}
+
+/// Sends jobs from both hooks, some of which are due long before they can be done, and writes down what comes back and when.
+@derive(sack.World)
+struct Bureau {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub calm: sack.Jobs<Long> = sack.Jobs.new()
+    pub hasty: sack.Jobs<Long> = sack.Jobs.new()
+    pub big: sack.Jobs<Long>
+    pub seen: Lines = Lines {}
+}
+@derive(sack.Dump)
+struct Lines { pub lines: Vec<str> = [] }
+
+impl sack.Game for Bureau {
+    fn start(mut cx: sack.Ctx) -> Bureau { Bureau { big: sack.Jobs.new() } }
+    fn fixed_update(mut w: Bureau, mut cx: sack.Ctx) {
+        let t = cx.time.tick
+        w.calm.send(Long { rounds: 20_000, at: t }, cx.time, seconds: 0.2)
+        if t % 5 == 0 { for i in 0..3u64 { w.hasty.send(Long { rounds: 400_000 * i, at: t + i }, cx.time, seconds: 0.0) } }
+        for j in w.calm.back(cx.time) { w.seen.lines.push("calm $t ${j.at} ${j.sum}") }
+        for j in w.hasty.back(cx.time) { w.seen.lines.push("hasty $t ${j.at} ${j.sum}") }
+    }
+    fn update(mut w: Bureau, mut cx: sack.Ctx) {
+        let f = cx.time.frame
+        if f % 4 == 0 { w.big.send(Long { rounds: 300_000, at: f }, cx.time, seconds: 0.03, saved: false) }
+        for j in move w.big.back(cx.time) {
+            w.seen.lines.push("big $f ${j.at} ${j.sum}")
+            w.big.drop(move j)
+        }
+    }
+    fn draw(w: Bureau, mut cx: sack.Ctx) { cx.scene.ui.text("${w.seen.lines.len()}", at: .TopLeft) }
+}
+
+/// A host that runs so many frames and keeps the last dump.
+layer Frames(count: u64): sack.Host needs { Diary } {
+    fn boot() -> sack.Boot fails { sack.HostError } { sack.Boot { snapshot_last: true } }
+    fn next_frame(_window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        let n = Diary.all().len()
+        sack.FrameIn { elapsed_ns: 12_000_000 + n % 3 * 5_000_000, closed: n + 1 >= count }
+    }
+    fn present(out: sack.FrameOut, _audio: sack.Audio) fails { sack.HostError } { Diary.write(out.snapshot ?? "waited ${out.waited.len()}") }
+    fn log(_line: str) {}
+    fn leave(why: str) { Diary.write("leave$why") }
+}
+
+@tag("threads")
+test "a run with threads beside its loop is the same as one without" {
+    let count: u64 = 90
+    let ends: Vec<str> = []
+    let waits: u64 = 0
+    provide { Paper, Frames(count), std.tasks.PoolTasks } {
+        assert std.tasks.Tasks.width() > 1
+        sack.run<Bureau>()?
+        let all = Diary.all()
+        assert all.len() == count
+        ends.push(all[count - 1].clone())
+        waits = all.count({ x => x == "waited 1" })
+    }
+    provide { Paper, Frames(count), std.tasks.Tasks.Deterministic } {
+        sack.run<Bureau>()?
+        let all = Diary.all()
+        ends.push(all[count - 1].clone())
+        // Alone nobody waits: the job is done where it is due.
+        assert !all.contains("waited 1")
+    }
+    assert ends[0] == ends[1] && ends[0].contains("hasty ") && ends[0].contains("big ") && ends[0].contains("calm ")
+    // Some were due before a thread could be through with them, and the frame says so.
+    assert waits > 0
+}
+
+/// Keeps a thread busy for so long. It looks at the clock, which no job of a game may do: how long some rounds take is another time on
+/// each computer.
+@derive(sack.Dump)
+struct Stay { pub ms: u64 = 0 }
+impl sack.Job for Stay {
+    fn run(mut j: Stay) {
+        let until = std.perf.now_ns() + j.ms * 1_000_000
+        while std.perf.now_ns() < until {}
+    }
+}
+
+/// Sends one job in its first frame, which takes as long as the save says. It wants a long one back in a minute. For one that takes no
+/// time the second frame waits, so nothing is away any more when the run ends.
+@derive(sack.World)
+struct Miner { pub ids: sack.Entities = sack.Entities.new(), pub digs: sack.Jobs<Stay> = sack.Jobs.new() }
+impl sack.Game for Miner {
+    fn start(mut cx: sack.Ctx) -> Miner { Miner {} }
+    fn update(mut w: Miner, mut cx: sack.Ctx) {
+        let ms = cx.save.read<u64>("ms") ?? 0
+        if cx.time.frame == 1 { w.digs.send(Stay { ms }, cx.time, seconds: if ms == 0 { 0.0 } else { 60.0 }) }
+        let _ = w.digs.back(cx.time)
+    }
+}
+
+/// A host that ends the run after three pictures, or stops by a fault. Before the third one it gives a thread time to begin a long job:
+/// one that nobody has begun is dropped at the end, and there is nothing to hear of it.
+layer Short(ms: u64, fault: str): sack.Host needs { Diary, std.tasks.Tasks } {
+    fn boot() -> sack.Boot fails { sack.HostError } { sack.Boot { saves: [sack.SaveEntry { key: "ms", text: "$ms" }] } }
+    fn next_frame(_window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
+        let n = Diary.all().len()
+        if n == 3 { fail sack.HostError { why: fault.clone() } }
+        if n == 2 && ms > 0 { let _ = try std.tasks.sleep(std.time.seconds(1)) }
+        sack.FrameIn { closed: n == 2 && fault.is_empty() }
+    }
+    fn present(_out: sack.FrameOut, _audio: sack.Audio) fails { sack.HostError } { Diary.write("shown") }
+    fn log(_line: str) {}
+    fn leave(why: str) { Diary.write("leave$why") }
+}
+
+@tag("threads")
+test "a host hears that a job is still at work when the run ends, and why it ended" {
+    // After the end the threads get a quarter of a second, which may become a whole one on a busy computer.
+    for (ms, fault, want) in [(0u64, "", ""), (4000, "", "leave"), (0, "no card", ""), (4000, "no card", "leaveno card")] {
+        provide { Paper, Short(ms, fault), std.tasks.PoolTasks } {
+            let went = try sack.run<Miner>()
+            assert (if went is .Err(e) { e.why.clone() } else { "" }) == fault
+            let all = Diary.all()
+            assert all.len() >= 3 && std.text.join(all[3..].to_vec(), " ") == want
+        }
+    }
+}

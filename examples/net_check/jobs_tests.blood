@@ -1,0 +1,96 @@
+/// Jobs in a match. When a step runs a second time, the world goes back with the jobs that were away. So it sends its own again, and both
+/// players have it back in the same step.
+namespace net_check.jobs
+
+@derive(Copy, sack.Dump, net.Shared)
+pub struct Row { pub to: f32 = 0.0 }
+
+@derive(Copy, sack.Component, net.Shared)
+pub struct Boat { pub x: f32 = 0.0 }
+
+/// What the players have found so far. Both must agree on it.
+@derive(Copy, Eq, sack.Dump, net.Shared)
+pub struct Found { pub depth: f32 = 0.0, pub count: u32 = 0 }
+
+/// Sounds the lake below a boat.
+@derive(sack.Dump)
+pub struct Sounding { pub at: f32 = 0.0, pub depth: f32 = 0.0 }
+impl sack.Job for Sounding { fn run(mut s: Sounding) { for i in 0..50u64 { s.depth += (s.at * i.to_f32()).abs() * 0.01 } } }
+
+@derive(sack.World, net.Online)
+pub struct Lake {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub players: net.Players<Row> = net.Players.new(Row {})
+    pub owner: sack.Store<net.Owner> = sack.Store.new()
+    pub boat: sack.Store<Boat> = sack.Store.new()
+    pub found: Found = Found {}
+    pub soundings: sack.Jobs<Sounding> = sack.Jobs.new()
+}
+
+impl net.Interest for Lake {}
+
+impl sack.Game for Lake {
+    fn start(mut cx: sack.Ctx) -> Lake { Lake {} }
+    fn fixed_update(mut w: Lake, mut cx: sack.Ctx) {
+        for p in w.players.joined() {
+            let e = w.ids.spawn()
+            w.boat.add(e, Boat {})
+            w.owner.add(e, net.Owner.of(p))
+        }
+        for (e, o) in [(e, w.owner.get(e)) for e in w.boat.entities()] {
+            let .Some(who) = o else { continue }
+            let to = w.players.input(who.player).to
+            w.boat.edit(e) { mut b => b.x += std.f32.clamp(to - b.x, -1.0, 1.0) }
+            if cx.time.tick % 9 == 0 && w.boat.get(e) is .Some(b) { w.soundings.send(Sounding { at: b.x }, cx.time, seconds: 0.2) }
+        }
+        for s in w.soundings.back(cx.time) {
+            w.found.depth += s.depth
+            w.found.count += 1
+        }
+    }
+}
+
+/// A match of 400 steps over a line like this. They change their minds often, so a guess about the other one is often wrong and steps run
+/// again. With `threads` each frame has every thread of the computer.
+priv fn match_over(weather: net.Weather, threads: bool) -> (u64, u64, Found, u64) needs { std.tasks.Tasks } {
+    let t = net.rehearse_peers<Lake>(clients: 2, weather: weather, seed: 5)
+    let desks: Vec<net.Peer<Lake>> = []
+    for n in 0..400u64 {
+        for i in 0..2u64 { t.peers[i].world.game.players.mine.to = ((n / (5 + i)) * 37 % 60).to_f32() - 30.0 }
+        if !threads {
+            t.step(1)
+            continue
+        }
+        // What `step` does, with `advance_together` in it.
+        t.air.tick()
+        for i in 0..2u64 {
+            for d in move t.air.arrivals(net.seat_addr(i)) { t.peers[i].world.receive(move d) }
+            let _ = sack.advance_together(mut t.peers[i].world, mut t.peers[i].cx, sack.FrameIn { elapsed_ns: sack.TICK_NS }, mut desks)
+            for d in move t.peers[i].world.outgoing() { t.air.send(net.seat_addr(i), move d) }
+        }
+    }
+    assert t.peers[0].world.desync.is_none() && t.peers[1].world.desync.is_none()
+    let sure = std.num.min(t.peers[0].world.sure_steps(), t.peers[1].world.sure_steps())
+    let (one, two) = (t.peers[0].world.sum_at(sure) ?? 0, t.peers[1].world.sum_at(sure) ?? 1)
+    assert sure > 300 && one == two
+    (sure, one, t.peers[0].world.game.found, t.peers[0].world.count.replayed + t.peers[1].world.count.replayed)
+}
+
+test "two players have the same jobs back in the same steps, also when steps run again" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for weather in [net.Weather.perfect(), net.Weather.rough()] {
+            let (_, _, found, again) = match_over(weather, false)
+            assert found.count > 50 && found.depth > 0.0
+            // Over a good line hardly any guess is wrong.
+            assert again > 100 || weather == net.Weather.perfect()
+        }
+    }
+}
+
+@tag("threads")
+test "a match with real threads is the same to the last bit as one without" {
+    provide { std.tasks.PoolTasks } {
+        assert std.tasks.Tasks.width() > 1
+        for weather in [net.Weather.perfect(), net.Weather.rough()] { assert match_over(weather, true) == match_over(weather, false) }
+    }
+}

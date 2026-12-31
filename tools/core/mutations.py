@@ -24,7 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BREAKS = [
     ("a piece of physics is not done", "phys3/part.blood", "{ run_job(p.space, mut desk.space.work.hand) }", "{}", "heavy"),
     ("the first hook is lost", "game.blood", "    Game.fixed_update(mut world, mut cx)\n", "", "heavy"),
-    ("work is left for the end of the step", "game.blood", "{ fixed_step_with(mut world, mut cx, tick) { mut w => on_this_thread(mut w) } }", "{ fixed_step_with(mut world, mut cx, tick) { mut _w => 1 } }", "heavy"),
+    ("work is left for the end of the step", "game.blood", "{ fixed_step_with(mut world, mut cx, tick) { mut w, mut call => on_this_thread(mut w, mut call) } }", "{ fixed_step_with(mut world, mut cx, tick) { mut _w, mut _call => () } }", "heavy"),
     ("a desk begins with the work of the world", "world.blood", "let value = if crew && ", "let value = if false && ", "heavy"),
     ("each desk is a copy of the world", "heavy.blood", "let made = if desks.is_empty() {", "let made = if true {", "heavy"),
     ("the second module does the pieces of the first", "world.blood", "$third - $before) } else { $trade }", "$third) } else { $trade }", "heavy"),
@@ -239,6 +239,19 @@ BREAKS = [
     ("an empty file is taken for a look", "files.blood", "if !file.bytes.is_empty() { file.sum", "if file.ok() { file.sum", "files"),
     ("a recording takes the checksum again", "record.blood", "if !known { hash = file.checksum() }", "if !known { hash = hash_of(file.bytes) }", "files"),
     ("a file is copied on its way into the game", "host.blood", "        files_arrive(mut cx.files, mut input)\n", "", "lend"),
+    ("a job comes back when a thread is done", "jobs.blood", "(s.clock == clock || s.clock == .Either) && now >= s.due && now > s.left", "(s.clock == clock || s.clock == .Either) && (s.done.is_some() || now >= s.due) && now > s.left", "jobs"),
+    ("a job without time comes back in the same step", "jobs.blood", " && now >= s.due && now > s.left", " && now >= s.due", "jobs"),
+    ("a third of a second costs a step", "jobs.blood", "ns - 1000.0 - ns * 0.0000001", "ns", "jobs"),
+    ("jobs stand still in a pause", "game.blood", "    cx.time.awake_ns += elapsed\n", "    if !cx.time.paused { cx.time.awake_ns += elapsed }\n", "jobs"),
+    ("a job that nobody did comes back as it left", "jobs.blood", "            own.run()\n", "", "jobs"),
+    ("a thread takes the only one of a job", "jobs.blood", "let own = if saved { j.sent[i].asked.clone() }", "let own = if false { j.sent[i].asked.clone() }", "jobs"),
+    ("a save has a job that wants none", "jobs.blood", "            if !s.saved { continue }\n", "", "jobs"),
+    ("a saved job forgets when it is due", "jobs.blood", "            out.u64(s.due)\n", "            out.u64(s.left)\n", "jobs"),
+    ("a job of the other hook comes back too", "jobs.blood", "(s.clock == clock || s.clock == .Either) && ", "", "jobs"),
+    ("nobody hears of two hooks", "jobs.blood", "            if j.mixed {\n", "            if false {\n", "jobs"),
+    ("nobody hears of a job that waits", "jobs.blood", "now - s.due > LONG_DUE", "false", "jobs"),
+    ("the first field gets all threads", "jobs.blood", "j.sent.find_index({ s => s.is_new() && r.soonest == .Some(s.time_left(r.time)) })", "j.sent.find_index({ s => s.is_new() })", "job_order"),
+    ("a check with threads is content without a job", "jobs.blood", "            if !next.found { break }\n            add_desks(mut desks, w, n + 1)\n", "            add_desks(mut desks, w, n + 1)\n            if !next.found { break }\n", "jobs"),
 ]
 
 # Name, file, what is there, what is there instead, what the compiler must say. Such a change is no mistake

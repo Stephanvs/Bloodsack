@@ -494,7 +494,7 @@ pub struct AfterLoss {
 ## `sdl.blood`: The C surface of SDL3 (zlib licence) for windows, input, time, memory, logging and sound
 
 ```blood
-/// The Windows loader, used once to find `SDL3.dll`.
+/// What this package asks of Windows itself: its loader, once, to find `SDL3.dll`, and the end of the program.
 pub extern service Loader {
     // private state
 }

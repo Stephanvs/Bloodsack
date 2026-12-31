@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 161 types and 449 functions, in the namespace `sack`.
+Every game has it. These are its 164 types and 455 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -111,6 +111,7 @@ Every game has it. These are its 161 types and 449 functions, in the namespace `
 | `arriving` | How a loading page waits for the first picture of a game |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `framing` | The rules by which a camera shows several at once |
+| `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `on_screen` | What a player reads and presses, for a test |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
@@ -253,6 +254,14 @@ pub trait World {
     /// An empty world for a thread to work on. A field without a default value is a copy of what `w` has there. So `w` is a
     /// world that has just begun, or another desk: a copy of a whole level would take long.
     fn desk(w: Self) -> Self from {} fails { NoDesk } { fail NoDesk {} }
+    /// Whether it has a field with `sack.Jobs`, in itself, in a part or in a resource.
+    fn has_jobs() -> bool { false }
+    /// Hands a job to a desk or takes one back from it: see `sack.Jobs`.
+    fn jobs(mut w: Self, mut desk: Self, mut r: JobRound) {}
+    /// Looks at the jobs of the world alone.
+    fn look_at_jobs(mut w: Self, mut r: JobRound) {}
+    /// Does the job that lies on a desk.
+    fn work_on_jobs(mut desk: Self) {}
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -1500,6 +1509,8 @@ pub struct FrameOut {
     pub snapshot: Option<str>
     /// What went wrong for the first time in this frame.
     pub problems: Vec<Problem> = []
+    /// The fields of the world with a job that this frame had to wait for: see `Jobs`.
+    pub waited: Vec<str> = []
     /// What the systems have drawn with `cx.debug`, and what the packages show for `FrameIn.show`. `sack.draw_marks` puts
     /// them into the picture.
     pub marks: Vec<DebugMark> = []
@@ -1528,8 +1539,9 @@ pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64)
 /// Whatever a test queued between two frames takes effect before the first hook.
 pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut
 
-/// `advance`, with the heavy work of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
-/// for the next frame. It ends in the same state as `advance`.
+/// `advance`, with the heavy work and the new `Jobs` of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
+/// for the next frame. It ends in the same state as `advance`. All of it is done when it returns: only `run` lets a job go on
+/// beside the frames.
 pub fn advance_together<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, input: FrameIn, mut desks: Vec<G>) -> FrameOut needs { std.tasks.Tasks }
 
 /// The live state dump: every entity with its component values, the resources, and the engine
@@ -3358,7 +3370,7 @@ pub struct Boot {
     pub snapshot_last: bool = false
 }
 
-/// Everything a platform supplies. A port is one layer with these four functions.
+/// Everything a platform supplies. A port is one layer with the first four of these functions.
 pub service Host default Host.Desktop {
     fn boot() -> Boot fails { HostError };
     /// Makes the window match `window`, waits for the display, and reports what happened.
@@ -3366,6 +3378,10 @@ pub service Host default Host.Desktop {
     /// Draws the scene, starts the sounds, stores the saves and writes the state dump when asked.
     fn present(out: FrameOut, audio: Audio) fails { HostError };
     fn log(line: str);
+    /// The run is over, and a thread is still at work on a job, which nobody can stop. A host with a program of its own stores what it has
+    /// to and ends the program here. `why` is what `HostError.why` says when the run stopped by a fault, and empty otherwise. When this
+    /// returns, the run waits for the job. A host that has no `leave` does nothing here.
+    fn leave(why: str) {}
 }
 
 /// The core has no window of its own, so a `run` without a platform fails with this message.
@@ -3602,6 +3618,51 @@ pub fn Framing.rest(f: Framing, needs: f32, least: f32, most: f32) -> (f32, f32)
 
 /// The place nearest to `at` from which the picture shows nothing outside of the level. It is the middle of a level that is smaller.
 pub fn Framing.place(f: Framing, at: math.Vec2, tall: f32) -> math.Vec2
+```
+
+## `jobs.blood`: Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture
+
+```blood
+/// What can go on in the background. It gets no world and no `cx`, and cannot ask for a clock, for chance or for a file. So give it all
+/// that it needs, chance as a seed. What it made stays in its own fields.
+pub trait Job {
+    fn run(mut job: Self)
+}
+
+/// The jobs of one kind that are on their way, as a field of the world or of a part. See the top of this file.
+///
+/// Looking for `Thread`, `Task`, `async`, `await` or a background worker? This is it.
+pub struct Jobs<T> {
+    // private state
+}
+
+/// The default value of the field.
+pub fn Jobs.new<T>() -> Jobs<T>
+
+/// How `Jobs.send` sends a job.
+@derive(Copy)
+pub struct JobHow {
+    /// How much later it comes back, at the earliest in the next step or frame.
+    pub seconds: f32 = 1.0
+    /// False for a job that holds so much that nobody wants a second one, such as the bytes of a picture. It is not in a saved game
+    /// then. After loading one nothing is away, and whoever sent it has to send it anew.
+    pub saved: bool = true
+}
+
+/// Sends a job away, and `back` brings it: `digs.send(Dig { seed: 7 }, time, seconds: 0.5)`.
+pub fn Jobs.send<T: Job>(mut j: Jobs<T>, move job: T, time: Time, how: JobHow = JobHow {})
+
+/// The jobs that are due, in the order in which they left. Call it in each step or frame, in the hook that sends.
+pub fn Jobs.back<T: Job + std.Storable>(mut j: Jobs<T>, time: Time) -> Vec<T>
+
+/// How many jobs are away.
+pub fn Jobs.len<T>(j: Jobs<T>) -> u64
+
+/// Whether none is away.
+pub fn Jobs.is_empty<T>(j: Jobs<T>) -> bool
+
+/// Frees a job that came back and that nobody wants any more, on a thread. For one that holds much memory that is worth it.
+pub fn Jobs.drop<T>(mut j: Jobs<T>, move job: T)
 ```
 
 ## `old_saves.blood`: Save data that another version of the game wrote, and save data that is damaged

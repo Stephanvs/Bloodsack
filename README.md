@@ -86,6 +86,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/anim_check/`, `examples/anim_check_cli/` | A headless character and a sprite that exercise `engine/anim`. `anim_check.cli.main` prints the quality measures |
 | `examples/sound_check/` | Writes WAV files of a small harbour scene made with `engine/sound`, and prints the quality measures |
 | `examples/stroll/` | The shortest game with a character from a downloaded file. `engine/figure` does the work. `blood run --release stroll.cli.main` opens it |
+| `examples/caves/` | A bat flies through a cave while the next one is dug in the background, with `sack.Jobs`. `blood run --release caves.cli.main` opens it |
 | `examples/asset_check/` | Lists which glTF features `engine/assets` covers, each with a check. The comment in [`engine/assets/package.blood`](engine/assets/package.blood) shows how a game loads and ships its files |
 | `examples/swap/` | A character whose picture, material, mesh and clip are replaced on the disk while the game shows it. `blood run --release swap.cli.main` does it and saves a picture before and after each |
 | `examples/asset_card/`, `examples/stream_check/` | Assets on a real graphics card, and a flight over 1 GB of pictures and models with 256 MB for everything: `blood run --release asset_check.stream.main` |

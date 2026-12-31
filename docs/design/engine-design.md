@@ -983,6 +983,16 @@ Nothing else changes in a game. Its `main` is the same, because `platform.Native
 
 These are whole frames of `phys3_check.crowd`, the medians of three runs. They were taken with the work shared out from 600 bodies on. `phys3` now does that from 1,000 awake bodies on, where it begins to pay, so a small game pays nothing.
 
+**Work that takes longer than a frame goes beside the frames, and the run says when it is back.** `heavy_update` has to be through within its step. Digging a cave or unpacking a picture does not, and in `update` there were no threads at all: loading 24 pictures took 88 frames of 12 ms. Now a field `sack.Jobs<Dig>` takes a job with a number of seconds, and `back` gives it back that much later on the clock of the run. In a step that clock counts steps, and in `update` it adds up the lengths of the frames, which a recording has anyway. No thread has a say in it. When one is late, the frame waits, and the terminal says so.
+
+The other way was to hand a job over as soon as it is done, and to write that into the recording, as with files. No frame would ever wait. But no step could use such a job, because two players would get it in different steps, and no test could say when it comes.
+
+An entry keeps the job as it left, and a thread has a copy. So a dump, a saved game and the comparison of two runs never see how far a thread is. Whoever has no threads needs nothing else either: `back` does a job that nobody has done. A job of many megabytes, such as a file of the asset store, says `saved: false`. Then there is one of it, and it is not in a saved game.
+
+A job lies on a desk on its way, as a piece of physics does, because the empty world is the one type that both sides know. A field without a default value is copied into the first desk, before the first frame, and the others are copies of that one. `sack.run` gives half of the threads to jobs. In a trial with all but one of them, the physics of a frame waited, and with more jobs away than threads Blood let the main thread do one while it waited for something else.
+
+Nobody can stop a thread that is at a job. So after the last picture no job begins any more, and the threads get a quarter of a second to end theirs. If one does not, the loop calls `Host.leave`. The host of a window writes what is left to write, and ends the program. A trap in a job ends the program like a trap in a system, with the job and the line.
+
 **Threads inside a join.** A join over 100,000 entities was split into 16 parts on Blood's task pool in a lab program, with the same sum as on one thread.
 
 | Work for each entity | One thread | 16 parts |
@@ -992,7 +1002,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 216 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 229 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1490,7 +1500,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,376 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,397 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 78 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1521,7 +1531,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Every example game can be started | `python3 tools/core/starts.py` | 44 games in 25 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 14 programs pass with 26 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 216 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 229 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

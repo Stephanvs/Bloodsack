@@ -198,6 +198,8 @@ pub struct FrameOut {
     pub snapshot: Option<str>
     /// What went wrong for the first time in this frame.
     pub problems: Vec<Problem> = []
+    /// The fields of the world with a job that this frame had to wait for: see `Jobs`.
+    pub waited: Vec<str> = []
     /// What the systems have drawn with `cx.debug`, and what the packages show for `FrameIn.show`. `sack.draw_marks` puts
     /// them into the picture.
     pub marks: Vec<DebugMark> = []
@@ -239,22 +241,55 @@ priv fn settle<G: World>(mut world: G, mut cx: Ctx) {
 /// Runs the fixed step `tick` alone: the events and states of the step are set out, `fixed_update` and
 /// `heavy_update` run, and what they queued takes effect. `advance` calls it for each step of a frame. A network session
 /// calls it to run a step again.
-pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) { fixed_step_with(mut world, mut cx, tick) { mut w => on_this_thread(mut w) } }
+pub fn fixed_step<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64) { fixed_step_with(mut world, mut cx, tick) { mut w, mut call => on_this_thread(mut w, mut call) } }
 
-priv fn on_this_thread<G: World>(mut w: G) -> u64 {
-    World.work_alone(mut w)
-    1
+/// What a step or a frame asks of whoever drives it, who may have threads.
+struct Call {
+    what: Calls
+    time: Time = Time {}
+    /// The answer to `.Heavy`: how many threads could work.
+    threads: u64 = 0
+    /// The answer to `.Jobs`: the fields with a job that the frame had to wait for.
+    waited: Vec<str> = []
 }
 
-/// `fixed_step`, in which `heavy` is what `Game.heavy_update` gets. It returns how many threads could work.
-fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy: (mut G) -> u64) {
+@derive(Copy)
+enum Calls {
+    /// The heavy work of this step, which has to be done now.
+    Heavy
+    /// The jobs beside the frames. Those that the next hook wants have to be there now.
+    Jobs
+}
+
+/// Without threads there is nothing to do for a job here: `Jobs.back` does it when it is due.
+priv fn on_this_thread<G: World>(mut w: G, mut call: Call) {
+    if !(call.what is .Heavy) { return }
+    World.work_alone(mut w)
+    call.threads = 1
+}
+
+/// Has the jobs brought that the next hook wants, and sends the new ones away.
+priv fn call_for_jobs<G: World>(mut w: G, mut cx: Ctx, call: (mut G, mut Call) -> ()) {
+    if !World.has_jobs<G>() { return }
+    let since = read_costs()
+    let c = Call { what: .Jobs, time: cx.time }
+    call(mut w, mut c)
+    if c.waited.is_empty() { return }
+    waiting_spent(mut cx.run, c.waited[0], since)
+    cx.run.waited.append_move(move c.waited)
+}
+
+/// `fixed_step`, in which `call` does the heavy work, and brings and takes jobs.
+fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, call: (mut G, mut Call) -> ()) {
     cx.time.dt = TICK
     cx.time.real_dt = TICK
     cx.time.tick = tick
+    cx.time.in_step = true
     cx.problems.tick = tick
     set_now(mut cx.time, 0)
     input_begin_tick(mut cx.input)
     let around = enter_hook(mut cx.run, .FixedUpdate)
+    call_for_jobs(mut world, mut cx) { mut w, mut c => call(mut w, mut c) }
     debug_begins(mut cx.debug, .FixedUpdate, tick)
     World.begin(mut world, .FixedUpdate)
     let hook = hook_begins(mut cx.run)
@@ -263,14 +298,17 @@ fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy:
     let spent = HeavySpent {}
     Game.heavy_update(mut world, mut cx) { mut w =>
         let since = read_costs()
-        let threads = heavy(mut w)
-        if MEASURES { spent = HeavySpent { cost: spent_between(since, read_costs()), threads } }
+        let c = Call { what: .Heavy }
+        call(mut w, mut c)
+        if MEASURES { spent = HeavySpent { cost: spent_between(since, read_costs()), threads: c.threads } }
     }
     heavy_spent(mut cx.run, spent)
     share_camera(mut cx)
     hook_spent(mut cx.run, hook)
     cx.run.inside = around
     settle(mut world, mut cx)
+    tell_of_jobs(mut world, mut cx)
+    cx.time.in_step = false
 }
 
 /// Runs one frame: input, fixed steps, update, the camera, late update, draw.
@@ -278,16 +316,22 @@ fn fixed_step_with<G: Game + World>(mut world: G, mut cx: Ctx, tick: u64, heavy:
 /// What a system queues takes effect when the running hook returns. Entities it spawned arrive, the
 /// ones it killed lose their components, its events can be read, and the state it asked for begins.
 /// Whatever a test queued between two frames takes effect before the first hook.
-pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut { advance_with(mut world, mut cx, input) { mut w => on_this_thread(mut w) } }
+pub fn advance<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn) -> FrameOut { advance_with(mut world, mut cx, input) { mut w, mut c => on_this_thread(mut w, mut c) } }
 
-/// `advance`, with the heavy work of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
-/// for the next frame. It ends in the same state as `advance`.
+/// `advance`, with the heavy work and the new `Jobs` of the game on every thread that `std.tasks.Tasks` gives. `desks` is memory
+/// for the next frame. It ends in the same state as `advance`. All of it is done when it returns: only `run` lets a job go on
+/// beside the frames.
 pub fn advance_together<G: Game + World + std.Portable + std.Shareable + std.Storable>(mut world: G, mut cx: Ctx, input: FrameIn, mut desks: Vec<G>) -> FrameOut needs { std.tasks.Tasks } {
-    advance_with(mut world, mut cx, input) { mut w => work_together(mut w, mut desks) }
+    advance_with(mut world, mut cx, input) { mut w, mut c =>
+        match c.what {
+            .Heavy => { c.threads = work_together(mut w, mut desks) }
+            .Jobs => jobs_together(mut w, mut desks)
+        }
+    }
 }
 
-/// `advance`, in which `heavy` is what `Game.heavy_update` gets. See `fixed_step_with`.
-fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heavy: (mut G) -> u64) -> FrameOut {
+/// `advance`, in which `call` does the heavy work, and brings and takes jobs. See `fixed_step_with`.
+fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, call: (mut G, mut Call) -> ()) -> FrameOut {
     camera_sees(mut cx.camera, input.view)
     lay_out(mut cx.views, input.view)
     cx.window.scale = input.scale
@@ -322,13 +366,14 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
         if between { before_step(mut world, mut cx) }
         // The last step of a frame is the one that counts, so an earlier one is forgotten when this one is not noted.
         if !between && cx.time.behind_ns < TICK_NS { forget_step(mut world, mut cx) }
-        fixed_step_with(mut world, mut cx, next) { mut w => heavy(mut w) }
+        fixed_step_with(mut world, mut cx, next) { mut w, mut c => call(mut w, mut c) }
         if between { after_step(mut world, mut cx) }
     }
     if cx.time.paused || away { input_drop_tick(mut cx.input) }
     cx.window.closing = last
 
     cx.time.frame += 1
+    cx.time.awake_ns += elapsed
     cx.time.real_dt = (elapsed.to_f64() / 1000000000.0).to_f32()
     cx.time.dt = if cx.time.paused || away { 0.0 } else { cx.time.real_dt }
     let past = cx.time.behind_ns
@@ -339,6 +384,7 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     let share: f32 = if cx.last.known { past.to_f32() / TICK_NS.to_f32() } else { 1.0 }
     show_between(mut world, mut cx, share)
     let around = enter_hook(mut cx.run, .Update)
+    call_for_jobs(mut world, mut cx) { mut w, mut c => call(mut w, mut c) }
     let tick = cx.time.tick
     debug_begins(mut cx.debug, .Update, tick)
     World.begin(mut world, .Update)
@@ -367,6 +413,9 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     cx.run.inside = around
     settle(mut world, mut cx)
     after_hook(mut world, mut cx, "late_update")
+    tell_of_jobs(mut world, mut cx)
+    // What the hooks sent goes on beside the picture. After the last one nobody would take it back.
+    if !last && !input.ends { call_for_jobs(mut world, mut cx) { mut w, mut c => call(mut w, mut c) } }
 
     if shows_anything(cx.scene) {
         cx.problems.note("sack", "something was drawn before `draw` ran, and nobody sees it: every picture starts empty. Call the system that draws it in `draw`.")
@@ -412,7 +461,7 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
         snapshot: .None
         problems: []
         marks: if DEBUGS { cx.debug.list.clone() } else { [] }
-        tick: cx.time.tick, running: !cx.time.paused && !away
+        waited: std.mem.take(mut cx.run.waited), tick: cx.time.tick, running: !cx.time.paused && !away
         last
     }
     name_missing_files(mut cx)

@@ -556,6 +556,156 @@ test "MyGame is the same on threads" {
 
 It starts threads, so `package.blood` has to allow that for tests, with the line `test_caps: [.Scheduler]`. A game that `sack new` made allows it already.
 
+Work that takes longer than a frame goes to the background as a `sack.Job`: digging a cave, finding a long way. The game sends it and says after how many seconds it wants it back. Until then a thread works on it, and the game plays on. It comes back in the same step on every computer, and in a test without threads too.
+
+In `examples/caves` a bat flies through a cave while the next one is dug. Space digs in the background. Enter does the same work in the middle of a step, and there the bat stands still. `blood run --release caves.cli.main` in the repository of the engine opens it.
+
+<!-- file: examples/caves/caves.blood -->
+```blood
+/// A bat flies through a cave, and the next cave is dug while it flies. Space digs in the background. Enter digs the same cave in the
+/// middle of a step, and there the bat stands still.
+///
+/// A winding cave is rare. So a dig tries many caves, and keeps the one with the longest way from the left to the right.
+namespace caves
+
+/// How many cells a cave is wide and high, and how large a cell is.
+pub const WIDE: u64 = 64
+pub const HIGH: u64 = 36
+pub const CELL: f32 = 20.0
+
+/// One dig. It has all that it needs, and sees nothing else: no world and no `cx`. Chance comes along as a seed.
+@derive(sack.Dump)
+pub struct Dig {
+    pub seed: u64
+    pub tries: u64 = 1000
+    /// The best cave so far, row by row, and how many cells its way has.
+    pub rock: Vec<bool> = []
+    pub way: u64 = 0
+}
+
+impl sack.Job for Dig {
+    fn run(mut d: Dig) {
+        let rng = sack.Rng.seeded(d.seed)
+        for _ in 0..d.tries {
+            let rock = some_cave(mut rng)
+            let way = way_through(rock)
+            if way > d.way || d.rock.is_empty() {
+                d.rock = rock
+                d.way = way
+            }
+        }
+    }
+}
+
+/// The cave of now, and the step in which the bat came into it.
+@derive(sack.Dump)
+pub struct Cave { pub rock: Vec<bool> = [], pub way: u64 = 0, pub since: u64 = 0 }
+
+@derive(sack.Dump)
+pub struct Bat { pub pos: math.Vec2 = math.Vec2.ZERO }
+
+@derive(sack.World)
+pub struct Caves {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub digs: sack.Jobs<Dig> = sack.Jobs.new()
+    pub cave: Cave = Cave {}
+    pub bat: Bat = Bat {}
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Caves, mut cx: sack.Ctx) }
+
+@derive(System)
+fn fly(mut bat: Bat, input: sack.Input, time: sack.Time) { bat.pos = bat.pos.add(input.move_dir().scale(300.0 * time.dt)) }
+
+@derive(System)
+fn dig(mut digs: sack.Jobs<Dig>, mut cave: Cave, input: sack.Input, time: sack.Time) {
+    let next = Dig { seed: time.tick }
+    if input.pressed(.Space) { digs.send(next.clone(), time, seconds: 1.0) }
+    if input.pressed(.Enter) {
+        next.run()
+        cave = Cave { rock: next.rock, way: next.way, since: time.tick }
+    }
+    // Call `back` in each step, in the hook that sends.
+    for d in move digs.back(time) { cave = Cave { rock: d.rock, way: d.way, since: time.tick } }
+}
+
+@derive(System)
+fn draw(cave: Cave, bat: Bat, digs: sack.Jobs<Dig>, mut scene: sack.Scene) {
+    let corner = math.Vec2.new(WIDE.to_f32() - 1.0, HIGH.to_f32() - 1.0).scale(CELL * -0.5)
+    for i in 0..cave.rock.len() {
+        if !cave.rock[i] { continue }
+        let at = corner.add(math.Vec2.new((i % WIDE).to_f32(), (i / WIDE).to_f32()).scale(CELL))
+        scene.shape(sack.Shape2.rect(at, CELL, CELL), color: sack.Color.rgb(0.35, 0.3, 0.4))
+    }
+    scene.shape(sack.Shape2.circle(bat.pos, 8.0), color: sack.Color.WHITE)
+    scene.ui.text(if digs.is_empty() { "Space digs in the background, Enter in a step" } else { "digging" }, at: .TopLeft)
+}
+
+impl sack.Game for Caves {
+    fn start(mut cx: sack.Ctx) -> Caves {
+        let first = Dig { seed: 1, tries: 20 }
+        first.run()
+        Caves { cave: Cave { rock: first.rock, way: first.way } }
+    }
+    fn fixed_update(mut w: Caves, mut cx: sack.Ctx) {
+        System_for_fly(mut w, mut cx)
+        System_for_dig(mut w, mut cx)
+    }
+    fn draw(w: Caves, mut cx: sack.Ctx) { System_for_draw(w, mut cx) }
+}
+
+/// A cave by chance. Three times, rock stays or grows where there is much of it around, and goes elsewhere.
+fn some_cave(mut rng: sack.Rng) -> Vec<bool> {
+    let rock = [rng.chance(0.45) for _ in 0..WIDE * HIGH]
+    for _ in 0..3 { rock = [rock_around(rock, i) > 4 for i in 0..WIDE * HIGH] }
+    rock
+}
+
+/// How many of the nine cells around cell `i` are rock. Beyond the edge there is nothing but rock.
+fn rock_around(rock: [bool], i: u64) -> u64 {
+    let (x, y) = (i % WIDE, i / WIDE)
+    let n: u64 = 0
+    for v in y..y + 3 { for u in x..x + 3 {
+        if u == 0 || v == 0 || u > WIDE || v > HIGH || rock[(v - 1) * WIDE + u - 1] { n += 1 }
+    } }
+    n
+}
+
+/// How many cells the shortest way from the left edge to the right one has, or 0 when there is none.
+fn way_through(rock: [bool]) -> u64 {
+    let far = Vec.filled<u64>(rock.len(), 0)
+    let reached: Vec<u64> = [y * WIDE for y in 0..HIGH if !rock[y * WIDE]]
+    for i in reached { far[i] = 1 }
+    let k: u64 = 0
+    while k < reached.len() {
+        let i = reached[k]
+        k += 1
+        if i % WIDE == WIDE - 1 { return far[i] }
+        for to in beside(i) {
+            if rock[to] || far[to] > 0 { continue }
+            far[to] = far[i] + 1
+            reached.push(to)
+        }
+    }
+    0
+}
+
+/// The cells to the left and right of cell `i`, below and above it.
+fn beside(i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if i % WIDE > 0 { out.push(i - 1) }
+    if i % WIDE + 1 < WIDE { out.push(i + 1) }
+    if i >= WIDE { out.push(i - WIDE) }
+    if i + WIDE < WIDE * HIGH { out.push(i + WIDE) }
+    out
+}
+```
+
+A test beside it plays one recording twice, with all threads and with one, and both runs end in the same state.
+
+When the job is not done in time, the frame waits for it, and the terminal says so when that takes long. So ask for twice the time that it needs on your computer. In `update` the seconds go on while the game is paused.
+
 ## 7. Say that something happened, and change the screen
 
 A system sends an event through a `sack.Events` field. Every hook sees each event once, after the hook that sent it. A `sack.State` field says which screen the game is in, and three gates in a hook run systems by it.

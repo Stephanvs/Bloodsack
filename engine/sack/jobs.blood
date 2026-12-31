@@ -1,0 +1,394 @@
+/// Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture. It goes on in the background, on
+/// another thread, while the game plays on.
+///
+/// ```blood
+/// /// One cave. It has all that it needs, and sees nothing else.
+/// @derive(sack.Dump)
+/// pub struct Dig { pub seed: u64, pub walls: Vec<f32> = [] }
+///
+/// impl sack.Job for Dig { fn run(mut d: Dig) { d.walls = walls_of(d.seed) } }
+///
+/// @derive(sack.World)
+/// pub struct Caves { pub ids: sack.Entities = sack.Entities.new(), pub digs: sack.Jobs<Dig> = sack.Jobs.new() }
+///
+/// @derive(System)
+/// fn dig(mut digs: sack.Jobs<Dig>, mut cave: Cave, time: sack.Time) {
+///     if time.tick % 600 == 0 { digs.send(Dig { seed: time.tick }, time, seconds: 0.5) }
+///     for d in move digs.back(time) { cave.walls = d.walls }      // 30 steps later, on every computer
+/// }
+/// ```
+///
+/// **You say when it comes back, and not the thread.** Other engines call this an async task, and hand it over whenever it happens to be
+/// done. Here `seconds` decides, counted on the clock of the run: in `fixed_update` it counts steps, and in `update` the real lengths of the
+/// frames, also while the game is paused. So the run is the same on every computer, in a test and in a recording. When a job is not
+/// done in time, the frame waits for it. Take twice the time that it needs on your computer.
+///
+/// Send and take back in the same hook. A job that `start` sends may come back in either.
+///
+/// In a network session the jobs of a step are part of the game, and need no attribute. One thread does them, in the step in which they
+/// are due, and once more when that step runs again. So keep them small there. The jobs of `update` belong to one machine, as everything
+/// there does: `@net.Online(local: true)`.
+///
+/// A job cannot be stopped. A game that ends does not begin those that wait, and closes without the end of one that is at work.
+///
+/// Work that has to be done in the same step belongs in `Game.heavy_update`.
+namespace sack
+
+/// What can go on in the background. It gets no world and no `cx`, and cannot ask for a clock, for chance or for a file. So give it all
+/// that it needs, chance as a seed. What it made stays in its own fields.
+pub trait Job {
+    fn run(mut job: Self)
+}
+
+/// By which clock a job comes back.
+@derive(Copy, Eq, Saved)
+priv enum Clock {
+    /// `start` sent it, when both stood at 0.
+    Either
+    Steps
+    Pictures
+}
+
+priv struct Sent<T> {
+    clock: Clock
+    /// When it left, and from when on it can be taken back.
+    left: u64
+    due: u64
+    /// The job as it left. `None` while a thread has it and there is no second one.
+    asked: Option<T>
+    /// The job after its work.
+    done: Option<T> = .None
+    /// It is in a saved game, and there are two of it while a thread has one.
+    saved: bool
+    /// Which departure to a thread this was, counted by the loop of the host. 0 is none. Nothing in the run depends on it.
+    ticket: u64 = 0
+}
+
+/// The jobs of one kind that are on their way, as a field of the world or of a part. See the top of this file.
+///
+/// Looking for `Thread`, `Task`, `async`, `await` or a background worker? This is it.
+pub struct Jobs<T> {
+    priv sent: Vec<Sent<T>> = []
+    /// What `drop` was given. A thread frees it.
+    priv spent: Vec<T> = []
+    /// `send` or `back` was called in a hook whose clock is another one.
+    priv mixed: bool = false
+}
+
+/// The default value of the field.
+pub fn Jobs.new<T>() -> Jobs<T> { Jobs { sent: [] } }
+
+/// How `Jobs.send` sends a job.
+@derive(Copy)
+pub struct JobHow {
+    /// How much later it comes back, at the earliest in the next step or frame.
+    pub seconds: f32 = 1.0
+    /// False for a job that holds so much that nobody wants a second one, such as the bytes of a picture. It is not in a saved game
+    /// then. After loading one nothing is away, and whoever sent it has to send it anew.
+    pub saved: bool = true
+}
+
+/// Sends a job away, and `back` brings it: `digs.send(Dig { seed: 7 }, time, seconds: 0.5)`.
+pub fn Jobs.send<T: Job>(mut j: Jobs<T>, move job: T, time: Time, how: JobHow = JobHow {}) {
+    let JobHow { seconds, saved } = how
+    let left = time.clock_ns()
+    let clock = time.clock()
+    if j.sent.any({ s => s.clock != clock && s.clock != .Either }) { j.mixed = true }
+    let ns: f64 = if seconds > 0.0 && seconds.is_finite() { seconds.to_f64() * 1000000000.0 } else { 0.0 }
+    // A number such as 0.3 is a little more than that, and must not cost a step.
+    let way = std.f64.max(ns - 1000.0 - ns * 0.0000001, 0.0).to_u64()
+    j.sent.push(Sent { clock, left, due: left + way, asked: .Some(move job), saved })
+}
+
+/// The jobs that are due, in the order in which they left. Call it in each step or frame, in the hook that sends.
+pub fn Jobs.back<T: Job + std.Storable>(mut j: Jobs<T>, time: Time) -> Vec<T> {
+    j.spent.clear()
+    let clock = time.clock()
+    let now = time.clock_ns()
+    let out: Vec<T> = []
+    if j.sent.is_empty() { return out }
+    if j.sent.any({ s => s.clock != clock && s.clock != .Either }) { j.mixed = true }
+    if !j.sent.any({ s => s.is_due(clock, now) }) { return out }
+    let still: Vec<Sent<T>> = []
+    for s in move std.mem.take(mut j.sent) {
+        if !s.is_due(clock, now) {
+            still.push(move s)
+            continue
+        }
+        let Sent { asked, done, .. } = move s
+        if move done is .Some(d) {
+            out.push(move d)
+        } else if move asked is .Some(own) {
+            // No thread did it: in a test, in a recording and in a network session nobody else does.
+            own.run()
+            out.push(move own)
+        }
+    }
+    j.sent = move still
+    out
+}
+
+/// How many jobs are away.
+pub fn Jobs.len<T>(j: Jobs<T>) -> u64 { j.sent.len() }
+/// Whether none is away.
+pub fn Jobs.is_empty<T>(j: Jobs<T>) -> bool { j.sent.is_empty() }
+
+/// Frees a job that came back and that nobody wants any more, on a thread. For one that holds much memory that is worth it.
+pub fn Jobs.drop<T>(mut j: Jobs<T>, move job: T) { j.spent.push(move job) }
+
+priv fn Sent.is_due<T>(s: Sent<T>, clock: Clock, now: u64) -> bool { (s.clock == clock || s.clock == .Either) && now >= s.due && now > s.left }
+
+/// Whether no thread has had it yet.
+priv fn Sent.is_new<T>(s: Sent<T>) -> bool { s.ticket == 0 && s.done.is_none() && s.asked.is_some() }
+
+/// How long it is until it is due, on its own clock.
+priv fn Sent.time_left<T>(s: Sent<T>, t: Time) -> u64 {
+    let now = if s.clock == .Steps { t.tick * TICK_NS } else { t.awake_ns }
+    if s.due > now { s.due - now } else { 0 }
+}
+
+/// The clock of the hook that runs now.
+fn Time.clock(t: Time) -> Clock { if t.in_step { .Steps } else if t.frame == 0 { .Either } else { .Pictures } }
+fn Time.clock_ns(t: Time) -> u64 { if t.in_step { t.tick * TICK_NS } else { t.awake_ns } }
+
+// --- What the loop of a host does with them ------------------------------------------------------------------------------------
+
+/// What derived code does with every `Jobs` of a world.
+priv enum Asks {
+    /// Finds the job that is due soonest among those that no thread has, in all fields.
+    Next
+    /// Puts that one on a desk, with the ticket. What is spent goes with it.
+    Start
+    /// Takes the job with the ticket back from the desk.
+    End
+    /// Finds the tickets of the jobs that the next hook wants.
+    Due
+    /// Names what the game does wrong.
+    Tell
+}
+
+/// Called by derived code: see `World.jobs`.
+pub struct JobRound {
+    priv asks: Asks
+    priv ticket: u64 = 0
+    priv time: Time = Time {}
+    /// `Next` or `Start` found something to do.
+    priv found: bool = false
+    /// How long the one that `Next` found still has, in nanoseconds.
+    priv soonest: Option<u64> = .None
+    /// The ticket and the field of each.
+    priv due: Vec<(u64, str)> = []
+    priv lines: Vec<str> = []
+}
+
+/// Called by derived code for each field with jobs. `desk` is the same field of an empty world.
+pub fn round_of_jobs<T: Job + std.Clone + std.Storable>(mut j: Jobs<T>, mut desk: Jobs<T>, mut r: JobRound) {
+    match r.asks {
+        .Start => {
+            if r.found { return }
+            let next = j.sent.find_index({ s => s.is_new() && r.soonest == .Some(s.time_left(r.time)) })
+            if next is .None && j.spent.is_empty() { return }
+            r.found = true
+            std.mem.swap(mut j.spent, mut desk.spent)
+            let .Some(i) = next else { return }
+            j.sent[i].ticket = r.ticket
+            let Sent { clock, left, due, saved, .. } = j.sent[i]
+            let own = if saved { j.sent[i].asked.clone() } else { std.mem.take(mut j.sent[i].asked) }
+            desk.sent.push(Sent { clock, left, due, saved, asked: move own, ticket: r.ticket })
+        }
+        .End => for s in move std.mem.take(mut desk.sent) {
+            // Nobody wants it any more when the game went back to an older run.
+            let Sent { done, ticket, .. } = move s
+            if j.sent.find_index({ x => x.ticket == ticket && x.done.is_none() }) is .Some(i) { j.sent[i].done = move done }
+        }
+        _ => {}
+    }
+}
+
+/// Called by derived code for each field with jobs.
+pub fn look_at_jobs<T>(mut j: Jobs<T>, field: str, mut r: JobRound) {
+    match r.asks {
+        .Next => {
+            if !j.spent.is_empty() { r.found = true }
+            for s in j.sent {
+                if !s.is_new() { continue }
+                let left = s.time_left(r.time)
+                r.found = true
+                if r.soonest is .Some(least) && least <= left { continue }
+                r.soonest = .Some(left)
+            }
+        }
+        .Due => {
+            let (clock, now) = (r.time.clock(), r.time.clock_ns())
+            for s in j.sent { if s.ticket != 0 && s.done.is_none() && s.is_due(clock, now) { r.due.push((s.ticket, field.clone())) } }
+        }
+        .Tell => {
+            if j.mixed {
+                j.mixed = false
+                r.lines.push("the jobs in `$field` are used in `fixed_update` and in `update`, which have clocks of their own. A job comes back in the hook that sent it: call `send` and `back` in one of the two.")
+            }
+            let now = r.time.clock_ns()
+            if j.sent.any({ s => s.is_due(r.time.clock(), now) && now - s.due > LONG_DUE }) {
+                r.lines.push("a job in `$field` is done for more than a second, and nobody takes it. Call `$field.back(time)` in the hook that sends it, in each step or frame.")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How long a job may wait for `back` before somebody is told: a second.
+priv const LONG_DUE: u64 = 1_000_000_000
+
+/// Called by derived code, on a thread: does the job that lies on a desk, and frees what is spent.
+pub fn work_on_jobs<T: Job + std.Storable>(mut desk: Jobs<T>) {
+    desk.spent.clear()
+    for s in mut desk.sent {
+        if std.mem.take(mut s.asked) is .Some(job) {
+            job.run()
+            s.done = .Some(move job)
+        }
+    }
+}
+
+/// The jobs of a run that are with threads. The loop of the host has it, and nothing of it is in the run.
+struct Away<G> {
+    /// Empty worlds, one for each job that is away at once. The first one is always here, because the others are made from it.
+    idle: Vec<G>
+    /// The tickets of the jobs that are with a thread now.
+    out: Vec<u64> = []
+    /// How many departures there were.
+    count: u64 = 0
+}
+
+/// A job on its way to a thread or back.
+struct Parcel<G> { ticket: u64, desk: G }
+
+/// The whole life of a thread beside the frames: one job after another, until the loop is over.
+fn do_jobs<G: World + std.Portable + std.Storable>(there: std.sync.Channel<Parcel<G>>, back: std.sync.Channel<Parcel<G>>) {
+    loop {
+        let .Ok(p) = try there.recv() else { return }
+        World.work_on_jobs(mut p.desk)
+        let _ = back.try_send(move p)
+    }
+}
+
+/// Before each hook and after the last one: puts back what is done, waits for what the next hook wants, and sends new jobs away.
+fn mind_jobs<G: World + std.Portable + std.Storable>(mut w: G, mut c: Call, mut a: Away<G>, lanes: u64, there: std.sync.Channel<Parcel<G>>, back: std.sync.Channel<Parcel<G>>) {
+    while back.try_recv() is .Ok(p) { land(mut w, mut a, move p) }
+    loop {
+        let r = JobRound { asks: .Due, time: c.time }
+        World.look_at_jobs(mut w, mut r)
+        // One that no thread has any more is done by `back` itself.
+        r.due.retain { d => a.out.contains(d.0) }
+        if r.due.is_empty() { break }
+        if !c.waited.contains(r.due[0].1) { c.waited.push(r.due[0].1.clone()) }
+        let .Ok(p) = try back.recv() else { break }
+        land(mut w, mut a, move p)
+    }
+    // Each thread has one more waiting, so that it has something to do until the next hook.
+    while a.out.len() < lanes * 2 {
+        let next = next_job(mut w, c.time)
+        if !next.found { return }
+        // The first one stays, so that none is ever made from a world that has loaded a level.
+        add_desks(mut a.idle, w, 2)
+        let .Some(desk) = a.idle.try_pop() else { return }
+        start_job(mut w, mut desk, next, a.count + 1)
+        a.count += 1
+        a.out.push(a.count)
+        let _ = there.try_send(Parcel { ticket: a.count, desk: move desk })
+    }
+}
+
+/// Finds the job that is due soonest. `found` is false when there is none, and nothing to free either.
+fn next_job<G: World>(mut w: G, time: Time) -> JobRound {
+    let r = JobRound { asks: .Next, time }
+    World.look_at_jobs(mut w, mut r)
+    r
+}
+
+/// Puts the job that `next_job` found on a desk.
+fn start_job<G: World>(mut w: G, mut desk: G, next: JobRound, ticket: u64) {
+    let r = JobRound { asks: .Start, ticket, time: next.time, soonest: next.soonest }
+    World.jobs(mut w, mut desk, mut r)
+}
+
+/// Puts a job that is done back into the world.
+priv fn land<G: World + std.Storable>(mut w: G, mut a: Away<G>, move p: Parcel<G>) {
+    let Parcel { ticket, desk } = move p
+    a.out.retain { t => t != ticket }
+    let r = JobRound { asks: .End }
+    World.jobs(mut w, mut desk, mut r)
+    a.idle.push(move desk)
+}
+
+/// Does all new jobs at once, on every thread that `std.tasks.Tasks` gives. For whoever has no loop with threads beside it.
+fn jobs_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) needs { std.tasks.Tasks } {
+    if !World.has_jobs<G>() { return }
+    let at_once = std.num.max(std.tasks.Tasks.width(), 1)
+    loop {
+        let n: u64 = 0
+        while n < at_once {
+            let next = next_job(mut w, Time {})
+            if !next.found { break }
+            add_desks(mut desks, w, n + 1)
+            start_job(mut w, mut desks[n], next, n + 1)
+            n += 1
+        }
+        if n == 0 { return }
+        std.tasks.par_for_chunks_mut(mut desks.slice_mut(0, n), 1) { _, mut desk => World.work_on_jobs(mut desk[0]) }
+        for i in 0..n {
+            let r = JobRound { asks: .End }
+            World.jobs(mut w, mut desks[i], mut r)
+        }
+    }
+}
+
+/// Tells `cx.problems` what the game does wrong with its jobs.
+priv fn tell_of_jobs<G: World>(mut w: G, mut cx: Ctx) {
+    if !World.has_jobs<G>() { return }
+    let r = JobRound { asks: .Tell, time: cx.time }
+    World.look_at_jobs(mut w, mut r)
+    for line in r.lines { cx.problems.note("sack", line) }
+}
+
+// What a thread has is not written: only how the job left counts.
+impl<T: Dump> Dump for Jobs<T> {
+    fn dump(j: Jobs<T>, mut out: str) {
+        out.push("{\"away\":[")
+        for i in 0..j.sent.len() {
+            if i > 0 { out.push(",") }
+            out.push("{\"due\":${j.sent[i].due}")
+            if j.sent[i].saved && j.sent[i].asked is .Some(job) { dump_member(mut out, ",\"job\":", job) }
+            out.push("}")
+        }
+        out.push("]}")
+    }
+    fn about(_probe: Option<Jobs<T>>) -> str { "Work that goes on in the background and comes back when it is due." }
+    fn save(j: Jobs<T>, mut out: Saver) fails { BadSnapshot } {
+        out.u64(j.sent.count({ s => s.saved }))
+        for s in j.sent {
+            if !s.saved { continue }
+            let .Some(job) = s.asked else { continue }
+            save_part(mut out, "clock", s.clock)?
+            out.u64(s.left)
+            out.u64(s.due)
+            save_member(mut out, "job", job)?
+        }
+    }
+    fn load(mut from: Loader) -> Jobs<T> fails { BadSnapshot } {
+        let out: Jobs<T> = Jobs.new()
+        for _ in 0..from.u64()? {
+            let clock: Clock = load_part(mut from, "clock")?
+            let left = from.u64()?
+            let due = from.u64()?
+            let job: T = load_member(mut from, "job")?
+            out.sent.push(Sent { clock, left, due, asked: .Some(move job), saved: true })
+        }
+        out
+    }
+    fn shape(_probe: Option<Jobs<T>>, mut out: Shapes) {
+        out.put("sack.Jobs<")
+        Dump.shape<T>(.None, mut out)
+        out.put(">")
+    }
+}

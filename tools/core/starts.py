@@ -11,8 +11,8 @@ that no player can start or record.
 A package of the engine may have a game around a game, such as `net.Solo<G>`. Each example that derives what such
 a game asks for is started in it too.
 
---prove checks the check: a game that stops in `start`, one with a function in its world, and one with a function in
-the type of a field, must each be named.
+--prove checks the check: a game that stops in `start`, one whose job stops on a thread, one with a function in its world,
+and one with a function in the type of a field, must each be named.
 """
 import json
 import os
@@ -204,6 +204,8 @@ impl sack.Game for Bad {
 BROKEN = [
     ("stops", "", "assert cx.time.tick == 7\n        Bad {}", "bad.Bad was started and stopped"),
     ("function", ", pub rule: Rule", "Bad { rule: Rule { next: half } }", "field `rule`: field `next`: a closure (started.bad.Bad)"),
+    # A thread does the job while the frame waits for it. Without a sentence that frame would wait for ever.
+    ("digs", ", pub digs: sack.Jobs<Dig> = sack.Jobs.new()", "let w = Bad {}\n        w.digs.send(Dig {}, cx.time, seconds: 0.0)\n        w", "bad.sack_Job_for_Dig"),
     ("typed", ", pub deck: Deck<fn(u64) -> u64>", "Bad { deck: Deck { top: half } }", "field `deck`: field `top`: a closure (started.bad.Bad)"),
 ]
 
@@ -219,6 +221,7 @@ def prove(root):
                 f.write('Package {\n    name: "bad"\n    version: "0.1.0"\n    caps: []\n    deps: [Dep { name: "sack" }]\n}\n')
             with open(f"{tmp}/case/folder/bad.blood", "w", encoding="utf-8", newline="\n") as f:
                 f.write("namespace bad\n\npub struct Rule { pub next: fn(u64) -> u64 }\npub struct Deck<T> { pub top: T }\npriv fn half(n: u64) -> u64 { n / 2 }\n\n"
+                        + "@derive(sack.Dump)\npub struct Dig { pub deep: u64 = 0 }\nimpl sack.Job for Dig { fn run(mut d: Dig) { assert d.deep == 7 } }\n\n"
                         + WORLD.replace("FIELD", field).replace("START", start))
             _, _, found, home = packages_in(f"{tmp}/case")[0]
             if derived(home, found[0]) != {"sack.World"}:
