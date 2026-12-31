@@ -45,9 +45,12 @@ pub fn Front.new() -> Front
 /// `gui` keeps the player's buttons in `gui.buttons`. The language counts as soon as the game has it.
 /// - **Cursor.** It is `look.cursor` in the game and shows on every page.
 /// - **Words.** Every language of the game gets the words of the pages that it does not have.
-/// - **Loading.** The loading page opens before the title and before every new game, until `look.loading` is whole. A
-/// load of less than 0.4 seconds shows no bar, and a bar stays for 0.6 seconds, so nothing flashes. Whatever loads
-/// stands in `update`, because `fixed_update` stands still.
+/// - **Loading.** The loading page opens before the title and before every new game, until `look.loading` is whole and the
+/// picture that is drawn behind it then has every model and image that it names. A load of less than 0.4 seconds shows no
+/// bar, and a bar stays for 0.6 seconds, so nothing flashes. Whatever loads stands in `update`, because `fixed_update`
+/// stands still.
+/// - **A file that hangs.** When nothing new has come for 10 seconds, the page goes on without what the picture lacks. For
+/// the game's own files it names them, and the player can go on. `cx.problems` names them in both cases.
 /// - **The end page** takes no answer until nobody has pressed anything for 0.4 seconds, because the players may still be
 /// pressing a button of the game. After 2 seconds it takes any. So do the title in a game without an end page, and the pause
 /// that opens because a gamepad is gone.
@@ -87,6 +90,9 @@ pub fn Front.quits(f: Front) -> bool
 
 /// Whether the game itself is open, and no page. For systems that must not run behind a title that is `alive`. Without
 /// `alive` nobody has to ask, because the time stands still on every page.
+///
+/// A new game loads for a frame or more before it runs, and a press goes nowhere then. A test that presses something right after
+/// Play takes a few steps first, until this is true.
 pub fn Front.playing(f: Front) -> bool
 
 /// Who plays in this game, in the order in which they joined: `for p in w.front.players() { .. }` in the function that makes a
@@ -94,6 +100,9 @@ pub fn Front.playing(f: Front) -> bool
 pub fn Front.players(f: Front) -> Vec<sack.Player>
 
 /// The page that the next `show` builds. Ask it before `show`, because `w` is lent to it: `let page = w.front.page()`.
+///
+/// It says `.Play` as soon as the player sees the game. A new game that loads in less than 0.4 seconds never shows the loading
+/// page, so it never says `.Loading` either. `playing()` says whether the game runs.
 pub fn Front.page(f: Front) -> Page
 
 /// Ends the game that is played, and says how: `if won { w.front.end("Every coin is yours") }`. Call it before
@@ -194,6 +203,9 @@ pub struct Loading {
     /// Why each one failed is for whoever makes the game, so it belongs into `cx.problems`. An asset store sees to
     /// that itself.
     pub missing: Vec<str> = []
+    /// The names of some that are on their way. When nothing has come for 10 seconds, the page shows them like missing ones,
+    /// and offers to go on. Without names the player waits for as long as it takes.
+    pub waits: Vec<str> = []
     /// Rises with each piece of work, as `store.done()` does. When neither this nor `part` changes for 5 seconds,
     /// `cx.problems` says what may be wrong.
     pub done: u64 = 0

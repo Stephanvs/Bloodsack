@@ -46,7 +46,7 @@ A moment holds the input of the whole run, because a run can only be built from 
 - A game names a picture or a model, and the host loads the file: `cx.scene.model(sack.Model { path: "models/fox.glb" }, ..)`, a `sack.Mesh` or a `sack.Sprite`. Nothing has to be loaded first.
 - Models are glTF 2.0, `.glb` or `.gltf`, with their pictures inside or beside them. `sack bake` and `sack pack` write a baked form, and the host reads that one when it is there.
 - A second thread reads and decodes models, so a large one holds up neither music nor levels. The renderer then copies 8 MB to the graphics card in each frame. Until a model is whole nothing is drawn for it.
-- The first picture waits up to two seconds for what it shows, so a game does not begin with holes.
+- The first picture waits up to two seconds for what it shows, so a game does not begin with holes. Under a loading page it does not wait, so the bar moves at once. There the renderer copies 32 MB in each frame, and the page stays until the picture behind it is whole. `cx.files.await_picture` is how a page asks for that, and [`engine/pages`](../pages/package.blood) does it by itself.
 - A pink box stands for a model that cannot be shown, and pink and black squares for a picture. The error stream says why.
 - `DesktopOptions.models` and `.pictures` take what a game makes in code. `platform.read_model` reads a model for a tool or a test.
 

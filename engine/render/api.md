@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 149
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 151
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -95,6 +95,10 @@ pub fn Renderer.give_up_model(mut r: Renderer, path: str)
 
 /// Whether it is expected, and nobody has brought it or given up on it.
 pub fn Renderer.awaits(r: Renderer, path: str) -> bool
+
+/// Whether it is on its way and cannot be shown yet: somebody has promised it, or it is still being copied. False for what
+/// will not come, and while a new version of something takes the place of the one that shows.
+pub fn Renderer.is_coming(r: Renderer, path: str) -> bool
 
 /// Takes in a model that was made ready elsewhere. The next frames copy it, `copy_per_frame` bytes in
 /// each, and it is drawn once it is whole.
@@ -870,6 +874,10 @@ pub fn Renderer.use_image(mut r: Renderer, path: str, t: gpu.Texture)
 /// The images that passes asked for with `f.image` since the last call and nobody has brought. A host loads them
 /// and hands them over with `bring_image`.
 pub fn Renderer.take_wanted(mut r: Renderer) -> Vec<str>
+
+/// The models and images that a scene names, and the images that the passes of the last `draw` could not show yet. A loading
+/// page waits for these: see `sack.Awaited`.
+pub fn Renderer.named(r: Renderer, scene: sack.Scene) -> Vec<str>
 pub fn Renderer.has_image(r: Renderer, path: str) -> bool
 pub fn Renderer.has_model(r: Renderer, path: str) -> bool
 

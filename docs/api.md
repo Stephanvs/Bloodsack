@@ -65,7 +65,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 150 types and 412 functions, in the namespace `sack`.
+Every game has it. These are its 153 types and 418 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -106,6 +106,7 @@ Every game has it. These are its 150 types and 412 functions, in the namespace `
 | `host` | The platform boundary |
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
+| `arriving` | How a loading page waits for the first picture of a game |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
 | `framing` | The rules by which a camera shows several at once |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
@@ -1463,6 +1464,9 @@ pub struct FrameIn {
     pub show: Vec<str> = []
     /// The program shows files in their new form when they change: see `Files.is_watched`.
     pub watch: bool = false
+    /// How far the host is with the picture that a loading page waits for: see `Files.await_picture`. `.None` from a host that
+    /// shows no pictures, or whose runs have to repeat exactly.
+    pub picture: Option<Arriving> = .None
 }
 
 /// What one frame asks of the outside world.
@@ -1475,6 +1479,8 @@ pub struct FrameOut {
     pub saves: Vec<SaveEntry>
     /// Files to read. Each answer goes into a later `FrameIn.files`.
     pub wants: Vec<FileWant>
+    /// What a loading page waits for. `Awaited` is the host's part of that.
+    pub awaits: Awaits = Awaits.Nobody
     pub snapshot: Option<str>
     /// What went wrong for the first time in this frame.
     pub problems: Vec<Problem> = []
@@ -2989,6 +2995,14 @@ pub struct Files {
     // private state
 }
 
+/// For a page that covers the game while it loads. Call it in each `update` in which the page is open: with `.Files` while
+/// the game's own files come, and then with `.Picture`. The host takes note of what the picture of the first such frame names
+/// and brings all of it. The answer says how far it was when this frame began. A page that closes says `.Nobody`.
+///
+/// `.None` from a host that shows no pictures, such as a test. Then there is nothing to wait for. `engine/pages` does all of
+/// this.
+pub fn Files.await_picture(mut f: Files, awaits: Awaits) -> Option<Arriving>
+
 /// Whether the program was started to show files in their new form when they change, as `--watch` does. A package that loads
 /// files then looks at them with `look`.
 pub fn Files.is_watched(f: Files) -> bool
@@ -3344,6 +3358,55 @@ pub const Color.YELLOW: Color = Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 }
 pub const Color.GREEN: Color = Color { r: 0.25, g: 0.75, b: 0.3, a: 1.0 }
 pub const Color.BLUE: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }
 pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color
+```
+
+## `arriving.blood`: How a loading page waits for the first picture of a game
+
+```blood
+/// What a page that covers the game waits for: see `Files.await_picture`.
+@derive(Copy, Eq, Show)
+pub enum Awaits {
+    /// No page is open.
+    Nobody
+    /// The game's own files. The host brings what the pictures name, and holds up no frame for it.
+    Files
+    /// Everything that the picture of the first such frame names.
+    Picture
+}
+
+/// How far the host is with the models and images of the picture that a page waits for.
+@derive(Eq, Show)
+pub struct Arriving {
+    /// The host knows what the picture names. False until a page waits for one and it has been drawn.
+    pub noted: bool = false
+    /// How many models and images it names, and how many of them can be shown. One that cannot be loaded counts too, because
+    /// nobody has to wait for it.
+    pub named: u64 = 0
+    pub there: u64 = 0
+    /// The names of the first few that are on their way.
+    pub waits: Vec<str> = []
+}
+
+/// Whether the picture has everything that it names.
+pub fn Arriving.is_whole(a: Arriving) -> bool
+
+/// What a host remembers of the picture that a page waits for. After each picture:
+/// `if s.awaited.wants(out.awaits) { s.awaited.note(names) }`.
+pub struct Awaited {
+    // private state
+}
+
+/// Waits for no picture.
+pub fn Awaited.new() -> Awaited
+
+/// Whether the names of the picture that was just drawn have to be noted. `awaits` came with it.
+pub fn Awaited.wants(mut a: Awaited, awaits: Awaits) -> bool
+
+/// The models and images that the picture names. One that is there twice counts once.
+pub fn Awaited.note(mut a: Awaited, names: Vec<str>)
+
+/// The answer for `FrameIn.picture`. `is_coming` says whether something is on its way and cannot be shown yet.
+pub fn Awaited.answer(a: Awaited, is_coming: (str) -> bool) -> Arriving
 ```
 
 ## `camera_hold.blood`: One picture for several: the camera shows everybody, and comes as close as that allows

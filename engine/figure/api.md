@@ -69,7 +69,7 @@ pub struct Part {
 ///
 /// `update` goes on while the time of the game stands still, and `fixed_update` does not. So a character also arrives in a
 /// pause and behind a loading page. Such a page asks `w.people.store` how far it is. The pictures of a character are not
-/// among that, because the renderer loads them for itself.
+/// among that, because the renderer loads them for itself. The page of `engine/pages` waits for what the renderer still loads.
 pub fn Part.exchange(mut p: Part, mesh: sack.Store<sack.Mesh>, mut cx: sack.Ctx)
 
 /// Plays every figure on by a step, and bends its mesh. Call it once in each `fixed_update`, after your own systems have

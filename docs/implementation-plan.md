@@ -27,7 +27,7 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Physics | Rigid bodies, joints, queries, characters and cars in 2D and 3D. Cloth, ropes and soft bodies | Water. Soft bodies on the graphics card |
 | Effects | 15 finished effects, a million particles on the graphics card | Effects of a game's own, seen while one changes them |
 | Sound | A mixer in 2D and 3D space, effects, adaptive music, six small sounds without a file | A test with real speakers. Walls that muffle |
-| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch` | A loading page that waits for the first picture. In work |
+| Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Files that are read in parts, for worlds larger than the memory |
 | Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end | Input methods for Chinese, Japanese and Korean. A screen reader |
 | Cameras | Follow, orbit, first person, rails, framing, everybody in one picture, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |

@@ -233,7 +233,7 @@ pub fn Assets.problems(a: Assets) -> Vec<Problem>
 ///
 /// It leaves out what is no fault and not on its way either: what waits for room under `limit`, as `waiting` does, and what
 /// was evicted. `problems` names what is in use and finds no room. And of a model that is not there it names the file, and
-/// not the pictures inside.
+/// not the pictures inside. In a test without files it names nothing that failed, because that says nothing about the game.
 pub fn Assets.missing(a: Assets) -> Vec<Problem>
 
 /// Rises with each file that arrives and with each piece of work, also in the middle of a large file. A loading page that

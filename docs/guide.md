@@ -1226,6 +1226,10 @@ A character in a file looks along `+Z`, and up is `+Y`. A unit is a metre.
 
 Whatever loads stands in `update`. On a loading page `fixed_update` stands still, and a character that is loaded there would never come. With [`engine/pages`](../engine/pages/package.blood) the page waits for the characters when you write `loading: pages.progress(w.people.store)` in its `Look`.
 
+The meshes and the pictures need no line of yours. `draw` goes on behind the page, and the page stays until every model and picture that you draw there is loaded. So draw your game also while a page is open: with `if !w.front.playing() { return }` at the top of `draw` the page has nothing to wait for. It does not know what no picture has named yet, such as an enemy that comes in after a minute.
+
+When a game begins anew, give the new world the files of the old one. In the function that makes it, write `people: figure.Part { figure: sack.Store.new(), ..people }`, where `people` is `std.mem.replace(mut w.people, figure.Part {})`. Otherwise the clips load again, and the hero stands stiff for the first few pictures.
+
 While you work on the file, start the game with `--watch`: `blood run stroll.cli.main -- --watch`. The mesh, the pictures and the clips are then new as soon as you save them. A run in which a file changed cannot be played back with `--replay`, because no folder holds both forms of the file.
 
 The model here is `examples/walkers/assets/rogue.glb`, which is in the public domain. A test gives it to the game as bytes, because a test reads no asset folder: `sack.headless<Stroll>(files: files)`, where `files` is a `Map<str, Vec<u8>>`. [`examples/stroll/stroll_tests.blood`](../examples/stroll/stroll_tests.blood) does that. `main` is the one of program 10, in a package of its own: [`examples/stroll_cli`](../examples/stroll_cli/).
