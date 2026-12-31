@@ -751,6 +751,9 @@ pub struct Plan {
     /// A later pass gathers several frames into one. Leaves far away are then drawn by chance, as often as they cover
     /// a pixel.
     pub gathers: bool = false
+    /// Another layer works out all light of this picture by itself. Passes that only light the scene stay away then:
+    /// `engine/light`, and the mirror images of `engine/lens`. Such a layer sets it before it hands `list` on.
+    pub lit: bool = false
     /// Draws the edges of the engine's own models with this many samples: 1, 2, 4 or 8.
     pub samples: u32 = 1
     pub limits: Limits = Limits {}
