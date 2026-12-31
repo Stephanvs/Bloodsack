@@ -992,7 +992,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 94 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 106 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1084,6 +1084,34 @@ Four agents who had never seen the engine each wrote a game with nothing but the
 - **`sack.try_game` can have the asset folder.** Without it a trial never gets past the loading screen of a game.
 
 A fifth reader then had only `docs/api.md`, wrote five small games in 3D, and noted each name that they guessed and did not find. Where a guess could work as it was written, it does now: `Transform3.at`, `look_at`, `forward`, `right`, `up`, `to_world` and `to_local`, `rng.chance` and `rng.pick`, `Timer.left`, and the usual colours. `Velocity3` with `motion3` moves a thing through 3D as shortly as in 2D, for a game that needs no physics. A `Collider3` does not exist, because `phys3` does that, and `Collider2` says so. Blood has no operators for vectors, so the list begins with the lines that take their place. `forward` is `+Z`, the way a model from a glTF file faces. At first it was `-Z`, as for a camera, and the first character of everybody would have walked backwards. It is the front of everything else that has a transform too: walkers, cars, lamps, ears, voices, and what a camera follows. Six packages had each chosen `-Z` for themselves, so a character with a torch had two fronts, and one with ears heard left and right the wrong way round. No package knows the others, so `examples/front_check` holds them to it: each is told to `look_at` the same goal, and has to face it. `-Z` stays inside of a camera and in the nodes of a glTF file, where the format says so.
+
+### A save outlives the version that wrote it
+
+A player who gets an update still has the save of the version before. Blood's JSON does the greater part already: a new field gets its default, a field that is gone is passed over, a number may have grown, and `alias` reads an old name. What it does not do is lose little. One value that did not fit, such as a variant that is gone, made the whole save unreadable. The usual `read(..) ?? Profile {}` then began anew, and the next `write` deleted the rest without a word.
+
+- **A misfit costs its own field.** `read` leaves the smallest thing out that the type can do without, a field with a default or an entry of a list or a map. It never cuts off or wraps a number. That holds in a variant and behind `flatten` as well.
+- **A field without a default is needed whole.** So a struct whose parts must fit together, such as a grid and its width, leaves the defaults out, and is read whole or not at all. That is the rule that Blood has for a missing field, and there is nothing else to learn. A list with an index into it is safe the same way, because an entry that is left out would move the others.
+- **Nothing is saved over unread.** The first `write` of a run compares what is there with what the type reads. When something is left, a copy goes to `profile/old`, or to the next free number, and leaves the frame together with the new value. `keep_run` does the same when something else is under its key. That covers the field that somebody renamed without `alias` too, which no check could tell from one that is gone on purpose. A `null` in a field with a default has nothing to lose. Blood writes an infinite number like that, so a game with one took its own save for an older one at every start.
+- **At most five copies of one key stay.** A player who goes back and forth between two versions makes one each time. The first copy is from before the first change and stays for ever, and of the others the newest four.
+- **A test finds it first.** `sack.old_save<Profile>(V1_0, "profile")` names every value of an old file that is not read. A test needs the text as a constant, because Blood cannot embed a file.
+- **A damaged file is another case.** The host used to refuse it, and the game did not start. Now it is copied first, and each entry that is whole is read. A key that is there twice gives one entry, or the game would show the one and the disk keep the other. A whole one counts before a broken one. The host never writes a key twice, so this takes a shorter file that lies over a longer one, where the newest stands first, or somebody with an editor. What stands behind the end of the list therefore only fills in what is missing, and in one list the later one counts.
+
+A run that `keep_run` saved stays strict, because half a world is worse than none.
+
+**Reading takes a few times the length of the save, however many values do not fit.** Only the type knows what fits, and Blood reads from the outside in. The first version tried a value behind all that stands before it, so the work was the number of misfits times the length of the text. Lists had a way around that, and maps did not. A building game that keeps its land as a map of 256 pieces, 2.5 MB in all, stood still for 6 to 11 s when one kind of tile was gone. Now a value is tried behind a short text that leads to its place, such as `{"land":{"3,0":[`, and lists, maps and structs are gone through in the same way: in pieces that double while they fit and halve when they do not.
+
+**Such a short text has to be complete.** For the variant of an enum, and for a struct with `flatten`, Blood asks for the fields without a default before it looks at any value. The first version did not know that. There it took "`track` is missing" for a word about its own short text, so one bad value cost the whole quest, and a list without a default lost an entry without the rest of its variant. Now each object on the way also has the fields that it cannot do without, in the shortest form that fits. They stand behind the value that is tried, so that the first misfit that Blood finds is that of the value.
+
+**A test makes saves by chance and knows what has to be left of each.** `old_saves_chance_tests.blood` writes saves of types with variants, tags, `flatten`, `alias`, maps in maps and a type that reads its own text, and puts faults into them. What has to be left, told and copied it works out while it writes, so it never asks the code that it tests. An ordinary run reads 320 saves, and `--seeds 400` reads 16,000 in half a minute. A reader of the first version wrote the first one of these, and it found 214 wrong values in 4,000 saves that 33 tests by hand had not found.
+
+| A save with | Before | Now |
+|---|---|---|
+| that land, and one kind of tile gone: a `read` | 6 to 11 s | 0.21 s |
+| that land, and one field of the tiles gone: the first `write` | 2.7 to 4.8 s | 0.08 s |
+| a map of 4,000 entries, half of them unfit | 2.0 s | 0.004 s |
+| two lists of 4,000, the second with 2,000 misfits | 0.41 s | 0.004 s |
+
+A test counts it in bytes and not in seconds: each byte of a save is given to Blood's reader at most seven times for each level that the values lie deep.
 
 ## 3. How game code reaches the engine
 
@@ -1408,7 +1436,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,637 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,676 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1437,8 +1465,8 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | A game that nobody profiles pays nothing for it | `steady.main` built for release with the engine before and after, compared with `objdump` and `tools/core/cycles.py` | The program has 0.3 % more instructions and none of them in a system. A step took 385 microseconds before and 379 after, which is noise |
 | Every example game can be started | `python3 tools/core/starts.py` | 44 games in 25 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
-| The guide's programs work | `python3 docs/guide.py` | 13 programs pass with 24 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 94 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The guide's programs work | `python3 docs/guide.py` | 14 programs pass with 26 tests, and 5 mistakes are refused with the text on the page |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 106 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

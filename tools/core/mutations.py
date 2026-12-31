@@ -66,6 +66,18 @@ BREAKS = [
     ("an echo takes a time that its ring does not hold", "sound/reverb.blood", "d.faded == 0 && (silent || ring_holds(d.since, d.head, want))", "d.faded == 0", "effects"),
     ("a room takes a size that its lines do not hold", "sound/reverb.blood", "ring_holds(r.lines_since, r.head, line_len(LINES - 1, size) + 1)", "true", "effects"),
     ("an echo that is silent keeps its old time", "sound/reverb.blood", "let silent = d.loud <= d.since || d.head - d.loud >= want", "let silent = false", "effects"),
+    ("a save that is not read whole is saved over", "devices.blood", "        set_aside<T>(mut s, key)\n", "", "old_saves"),
+    ("a second update saves over the copy of the first", "old_saves.blood", "        s.put(names[free], text)\n", "        s.put(names[0], text)\n", "old_saves"),
+    ("a list without a default loses an entry", "old_saves.blood", "                if short {\n", "                if false {\n", "old_saves"),
+    ("a value is tried without the fields that its object needs", "old_saves.blood", "if object { lead.object(need.short()) }", "if object { lead.object([]) }", "old_saves"),
+    ("of two fields with one name the later one counts", "old_saves.blood", "    for i in 0..parts.len() {\n        if n.gone.contains(i)", "    for j in 0..parts.len() {\n        let i = parts.len() - 1 - j\n        if n.gone.contains(i)", "old_saves_chance"),
+    ("what one variant reads counts for all of them", "old_saves.blood", "\"$variant${known.tag_in<T>(lead, text, parts, variant)}\"", "\"$variant\"", "old_saves"),
+    ("a name in a save is taken letter by letter", "old_saves.blood", "    k == name || (k.contains(", "    k == name || false && (k.contains(", "old_saves"),
+    ("a field that needs another one hides what is in it", "old_saves.blood", "lead.object(known.others<T>(inside, needs, name, text[s.value..s.to], inner_variant))", "inside.clone()", "old_saves_chance"),
+    ("one misfit costs the whole save", "devices.blood", "return mend<T>(e.text).value }", "return (try std.json.decode<T>(e.text)).ok() }", "old_saves"),
+    ("each misfit has the rest of the save read again", "old_saves.blood", "            most = std.num.max(most, size) * 2\n", "            most = body.len()\n", "old_saves_work"),
+    ("a run is saved over a profile", "devices.blood", "if !there.is_empty() && !is_run(there) {", "if false {", "old_saves"),
+    ("a key that is twice in a file stays twice", "old_saves.blood", "        let _ = try s.entries.remove(at)\n", "", "old_saves"),
     ("a file that took the place of another is not found", "files.blood", "    if at != last { f.places.insert(", "    if false { f.places.insert(", "files"),
     ("a forgotten file leaves the others in the wrong places", "files.blood", "    if f.places.len() != f.slots.len() {\n", "    if f.places.is_empty() {\n", "files"),
     ("children outlive their parent", "links.blood", "&& !ids.alive(x.parent) { ids.kill", "&& false { ids.kill", "links"),
@@ -212,6 +224,14 @@ def refused(folder, changes):
 
 
 def lane(folder, breaks):
+    """`unnoticed` in a workspace of its own. Each has a cache of some hundred megabytes, so it goes when the lane is through."""
+    try:
+        return unnoticed(folder, breaks)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def unnoticed(folder, breaks):
     """What went unnoticed among `breaks`, each tried in the workspace `folder`."""
     workspace(folder, {split(b[1])[0] for b in breaks})
     wrong = []

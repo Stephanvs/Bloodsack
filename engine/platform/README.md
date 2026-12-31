@@ -60,7 +60,7 @@ A moment holds the input of the whole run, because a run can only be built from 
 
 ## Saves
 
-`cx.save.write` ends in one file in the player's own folder: `%APPDATA%\my_game` on Windows, `~/.local/share/my_game` on Linux, and `~/Library/Application Support/my_game` on macOS. The thread writes a second file, waits for the disk, and renames it over the first. Runs with `--offscreen` or `--replay` do not touch it.
+`cx.save.write` ends in one file in the player's own folder: `%APPDATA%\my_game` on Windows, `~/.local/share/my_game` on Linux, and `~/Library/Application Support/my_game` on macOS. The thread writes a second file, waits for the disk, and renames it over the first. Runs with `--offscreen` or `--replay` do not touch it. A file that is damaged all the same is copied to `saves.damaged.json` first, and what is whole in it is read.
 
 ## Draw with the GPU
 

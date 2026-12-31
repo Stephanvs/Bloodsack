@@ -1,0 +1,1017 @@
+/// Save data that another version of the game wrote, and save data that is damaged.
+///
+/// Blood's JSON gives a field that is missing its default, and passes over one that the type does not have. What is here
+/// begins where that ends: a value that does not fit costs its own field and no more, and nothing is saved over before a
+/// copy of it is kept.
+///
+/// **Only the type knows what fits, and it reads from the outside in.** So a value deep in a save is tried behind a short
+/// text that leads to its place, such as `{"land":{"3,0":[`, and not behind all that stands before it. A list, a map and a
+/// struct are gone through in the same way: the parts that fit in large pieces, and one that does not by itself. Every byte
+/// is read a few times for each level that it lies deep, however many values do not fit.
+///
+/// **Such a text has to be complete.** For the variant of an enum Blood asks for the fields without a default before it
+/// looks at any value. So an object on the way has these fields too, each in the shortest form that fits. They stand behind
+/// the value that is tried, because then its own misfit is the first that Blood finds. That also tells which fields a struct
+/// cannot do without.
+namespace sack
+
+/// A value in a saved text that did not fit, and why.
+priv struct Misfit {
+    /// The outermost value that had to go: `hat`, `bag[2]` or `npcs["ann"]`.
+    place: str
+    cause: str
+    /// It was an entry of a list or a map. Otherwise it has its default now.
+    out: bool
+}
+
+/// What a saved text gives for a type.
+priv struct Mended<T> {
+    value: Option<T>
+    /// The text without what did not fit.
+    text: str
+    misfits: Vec<Misfit>
+    /// It is no JSON at all.
+    damaged: bool
+    /// How many bytes were read for it, all in all.
+    work: u64
+}
+
+priv struct Search {
+    misfits: Vec<Misfit>
+    work: u64
+}
+
+/// A text that leads to one place in a type, and what closes it again: `{"land":{"3,0":[` and `]}}`.
+priv struct Lead {
+    head: str
+    tail: str
+    /// When the place is inside of an object: where in `tail` the members begin that this object needs.
+    needed: Vec<u64>
+}
+
+priv const NO_LEAD: Lead = Lead { head: "", tail: "", needed: [] }
+
+/// The place inside of the value at this place that `open` leads to.
+priv fn Lead.into(l: Lead, open: str, close: str) -> Lead { Lead { head: "${l.head}$open", tail: "$close${l.tail}", needed: [] } }
+
+/// The place for members of the object at this place, in front of those that it needs.
+priv fn Lead.object(l: Lead, needs: Vec<str>) -> Lead {
+    let tail = ""
+    let needed: Vec<u64> = []
+    for n in needs {
+        tail.push(",")
+        needed.push(tail.len())
+        tail.push(n)
+    }
+    Lead { head: "${l.head}{", tail: "$tail}${l.tail}", needed }
+}
+
+/// What becomes of a value that does not fit.
+priv enum Healed {
+    /// The rest of it fits, as this text. `short` says that a list or a map has lost entries on the way, with no struct
+    /// between here and there.
+    Less { text: str, short: bool }
+    /// Nothing of it can stay, and why.
+    Lost { cause: str }
+}
+
+/// Reads a `T`, and leaves out what does not fit until the rest does. A value goes with the smallest thing around it that
+/// can do without it: a field that has a default, an entry of a list or of a map.
+priv fn mend<T: std.Json>(text: str) -> Mended<T> {
+    let s = Search { misfits: [], work: text.len() }
+    let bad = match try std.json.decode<T>(text) {
+        .Ok(x) => return Mended { value: .Some(move x), text: text.clone(), misfits: [], damaged: false, work: s.work }
+        .Err(e) => e
+    }
+    if (try std.json.Value.parse(text)).is_err() { return Mended { value: .None, text: text.clone(), misfits: [], damaged: true, work: s.work } }
+    let left = match heal<T>(NO_LEAD, text, bad, "", mut s) {
+        .Less { text: rest, short: _ } => rest.clone()
+        .Lost { cause } => {
+            s.misfits.push(Misfit { place: "", cause: cause.clone(), out: false })
+            return Mended { value: .None, text: text.clone(), misfits: s.misfits, damaged: false, work: s.work }
+        }
+    }
+    s.work += left.len()
+    match try std.json.decode<T>(left) {
+        .Ok(x) => Mended { value: .Some(move x), text: left, misfits: s.misfits, damaged: false, work: s.work }
+        .Err(e) => {
+            s.misfits = [Misfit { place: "", cause: cause_of(left, "", e), out: false }]
+            Mended { value: .None, text: text.clone(), misfits: s.misfits, damaged: false, work: s.work }
+        }
+    }
+}
+
+/// What does not fit in `body` at the place that `lead` leads to, counted from the start of `body`.
+priv fn misfit_in<T: std.Json>(lead: Lead, body: str, mut s: Search) -> Option<std.json.Bad> {
+    let found = misfit_by<T>(lead, body, mut s)
+    if found is .Some(e) && e.at < body.len() { found } else { .None }
+}
+
+/// The same for a part of something. A type that reads its text by itself may complain only when it is through with it, and
+/// then the place right behind the part is meant.
+priv fn misfit_by<T: std.Json>(lead: Lead, part: str, mut s: Search) -> Option<std.json.Bad> {
+    let whole = "${lead.head}$part${lead.tail}"
+    s.work += whole.len()
+    let .Err(e) = try std.json.decode<T>(whole) else { return .None }
+    let (from, to) = (lead.head.len(), lead.head.len() + part.len())
+    if e.at >= from && e.at <= to { return .Some(std.json.Bad { at: e.at - from, field: e.field, expected: e.expected, found: e.found }) }
+    // All around the part is complete, so what is missing there is missing in it: a variant says so at its bracket. And when
+    // a needed field is there twice, the other one is here.
+    let own = if e.at < from { e.found is .Missing } else { e.expected == TWICE && lead.needed.contains(e.at - to) }
+    if own { .Some(std.json.Bad { at: 0, field: e.field, expected: e.expected, found: e.found }) } else { .None }
+}
+
+/// Leaves out of `body` what does not fit, when `bad` is the first of it.
+priv fn heal<T: std.Json>(lead: Lead, body: str, bad: std.json.Bad, place: str, mut s: Search) -> Healed {
+    let begin = past_space(body, 0)
+    let mark = s.misfits.len()
+    let kind = body.byte(begin)
+    // It is the value itself: of another kind, or without a field that it needs.
+    if bad.at <= begin || (kind != '{' && kind != '[') { return .Lost { cause: cause_of(body, place, bad) } }
+    let done = heal_parts<T>(lead, body, bad, place, mut s)
+    if done is .Lost { .. } { s.misfits.truncate(mark) }
+    done
+}
+
+/// Goes through the parts of a list, a map or a struct. As many as fit are read at once: each time twice as much as before,
+/// and half as much when something in them does not fit, down to one part. Blood does not name the first misfit first, so
+/// nothing else is known about such a piece. Together the tries take a few times the length of all parts, however many of
+/// them do not fit.
+priv fn heal_parts<T: std.Json>(lead: Lead, body: str, bad: std.json.Bad, place: str, mut s: Search) -> Healed {
+    let object = body.byte(past_space(body, 0)) == '{'
+    let parts = parts_at(body, 0)
+    let lost = Healed.Lost { cause: cause_of(body, place, bad) }
+    let need = Need { fields: [], first: "" }
+    if object {
+        if misfit_in<T>(lead, "{}", mut s) is .Some(e) && !(e.found is .Missing) { return heal_variant<T>(lead, body, parts, bad, place, mut s) }
+        if !need.find<T>(lead, body, parts, place, mut s) { return .Lost { cause: need.first } }
+    }
+    let inside = if object { lead.object(need.short()) } else { lead.into("[", "]") }
+    // What stays of each part. Empty for one that goes.
+    let kept: Vec<str> = ["" for _ in parts]
+    for f in need.fields { kept[f.part] = f.text.clone() }
+    let rest: Vec<u64> = [i for i in 0..parts.len() if !need.fields.any({ f => f.part == i }) && !need.gone.contains(i)]
+    let short = false
+    // How many bytes are read at once.
+    let most: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let last = i
+        // Only neighbours are read together.
+        while last + 1 < rest.len() && rest[last + 1] == rest[last] + 1 && parts[rest[last + 1]].to - parts[rest[i]].from <= most { last += 1 }
+        let from = parts[rest[i]].from
+        let size = parts[rest[last]].to - from
+        let found = misfit_by<T>(inside, body[from..parts[rest[last]].to], mut s)
+        let .Some(e) = found else {
+            for k in rest[i..last + 1] { kept[k] = body[parts[k].from..parts[k].to].clone() }
+            most = std.num.max(most, size) * 2
+            i = last + 1
+            continue
+        }
+        if last > i {
+            most = size / 2
+            continue
+        }
+        let at = rest[i]
+        i += 1
+        most = 0
+        match heal_part<T>(inside, body, parts[at], e, object, place, mut s) {
+            .Stays { text, short: less, entry } => {
+                kept[at] = text.clone()
+                if less && entry { short = true }
+            }
+            .Goes { cause, entry } => {
+                need.lose(cause)
+                if entry { short = true }
+            }
+        }
+    }
+    // Whether it holds together again. A type that reads its text by itself may see its parts in another way.
+    if !object {
+        let text = "[${std.text.join([k.clone() for k in kept if !k.is_empty()], ",")}]"
+        return if misfit_in<T>(lead, text, mut s).is_some() { lost } else { .Less { text, short } }
+    }
+    while true {
+        let text = object_of(kept)
+        let found = misfit_in<T>(lead, text, mut s)
+        let .Some(e) = found else { return .Less { text, short } }
+        let left: Vec<u64> = [k for k in 0..kept.len() if !kept[k].is_empty()]
+        let second = parts_at(text, 0).find_index({ p => p.from <= e.at && e.at < p.to }) ?? 0
+        if e.expected != TWICE || second == 0 { break }
+        // Two of one field, each of which would fit. The first one stays. All with the other's name go at once, or a name that
+        // is there a thousand times would take a thousand turns.
+        let name = parts[left[second]].key ?? ""
+        let cause = twice(place, name, e)
+        need.lose(cause)
+        s.misfits.push(Misfit { place: field_of(place, name), cause, out: true })
+        for k in left[second..left.len()] { if parts[k].key == .Some(name.clone()) { kept[k] = "" } }
+    }
+    if need.first.is_empty() { lost } else { .Lost { cause: need.first } }
+}
+
+/// What becomes of one part.
+priv enum PartFate {
+    /// It stays, as this text. `short` is as in `Healed`, and `entry` says whether it is one of a list or a map.
+    Stays { text: str, short: bool, entry: bool }
+    Goes { cause: str, entry: bool }
+}
+
+/// Mends one part of `body` that does not fit, or notes that it goes. `bad` is counted from the start of the part.
+priv fn heal_part<T: std.Json>(inside: Lead, body: str, p: Step, bad: std.json.Bad, object: bool, place: str, mut s: Search) -> PartFate {
+    let name = p.key ?? ""
+    let own = body[p.from..p.to].clone()
+    if object && (bad.expected == TWICE && bad.at < p.value - p.from || bad.at < p.value - p.from && !(bad.found is .Missing)) {
+        // It is about the name: the struct has this field already, or it knows no such field and refuses that.
+        let out = bad.expected == TWICE
+        let cause = if out { twice(place, name, bad) } else { "`${field_of(place, name)}` is no `${bad.expected}`" }
+        s.misfits.push(Misfit { place: field_of(place, name), cause: cause.clone(), out: true })
+        return .Goes { cause, entry: false }
+    }
+    let value = body[p.value..p.to].clone()
+    let front = p.value - p.from
+    let in_value = nearer(bad, front)
+    let entry = !object || is_entry<T>(inside, value, in_value, mut s)
+    let here = if !object { "$place[${p.index}]" } else if entry { "$place[\"$name\"]" } else { field_of(place, name) }
+    let title = if object { "\"$name\":" } else { "" }
+    match heal<T>(Lead { head: "${inside.head}$title", tail: inside.tail.clone(), needed: [] }, value, in_value, here, mut s) {
+        .Less { text, short } => .Stays { text: "$title$text", short, entry }
+        .Lost { cause } => {
+            // A field with `null` had nothing in it, so nothing is lost. Blood writes an infinite number like that too.
+            if entry || value != "null" { s.misfits.push(Misfit { place: here, cause: cause.clone(), out: entry }) }
+            .Goes { cause: cause.clone(), entry }
+        }
+    }
+}
+
+/// The same misfit, counted from `by` bytes further on.
+priv fn nearer(bad: std.json.Bad, by: u64) -> std.json.Bad { std.json.Bad { at: if bad.at > by { bad.at - by } else { 0 }, ..bad.clone() } }
+
+/// Mends `{"Fetch":{..}}`, the variant of an enum without a tag. It has one member.
+priv fn heal_variant<T: std.Json>(lead: Lead, body: str, parts: [Step], bad: std.json.Bad, place: str, mut s: Search) -> Healed {
+    if parts.len() != 1 || bad.at < parts[0].value { return .Lost { cause: cause_of(body, place, bad) } }
+    let p = parts[0]
+    let name = p.key ?? ""
+    let in_value = nearer(bad, p.value)
+    match heal<T>(lead.into("{\"$name\":", "}"), body[p.value..p.to], in_value, field_of(place, name), mut s) {
+        .Less { text, short: _ } => .Less { text: "{\"$name\":$text}", short: false }
+        .Lost { cause } => .Lost { cause: cause.clone() }
+    }
+}
+
+/// A field that an object cannot do without.
+priv struct Needed {
+    /// Which of the parts it is.
+    part: u64
+    /// The member as it stays.
+    text: str
+    /// The shortest member that fits in its place.
+    short: str
+    /// Whether `short` and `text` are known to fit.
+    tried: bool
+    sure: bool
+}
+
+/// The fields that an object cannot do without.
+priv struct Need {
+    fields: Vec<Needed>
+    /// Parts that were taken for one of them and had to go.
+    gone: Vec<u64> = []
+    /// Why the first part had to go.
+    first: str
+}
+
+priv fn Need.short(n: Need) -> Vec<str> { [f.short.clone() for f in n.fields] }
+priv fn Need.lose(mut n: Need, cause: str) { if n.first.is_empty() { n.first = cause.clone() } }
+
+/// The place of the value of field `k`, with the other fields behind it.
+priv fn Need.lead(n: Need, lead: Lead, key: str, k: u64) -> Lead {
+    let others = [n.fields[i].short.clone() for i in 0..n.fields.len() if i != k]
+    let l = lead.object(others)
+    Lead { head: "${l.head}\"$key\":", tail: l.tail, needed: [] }
+}
+
+/// Finds the fields that the object `body` cannot do without, and mends them. `false` when it has to go, and then `first`
+/// says why.
+priv fn Need.find<T: std.Json>(mut n: Need, lead: Lead, body: str, parts: [Step], place: str, mut s: Search) -> bool {
+    // Each turn finds a field, or finds out something about one that is known, so there are a few for each part.
+    for _ in 0..parts.len() * 4 + 4 {
+        let text = object_of(n.short())
+        let found = misfit_in<T>(lead, text, mut s)
+        let .Some(e) = found else {
+            let .Some(k) = n.fields.find_index({ f => !f.sure }) else { return true }
+            if !n.settle<T>(lead, body, parts, place, k, mut s) { return false }
+            continue
+        }
+        if e.found is .Missing && e.at == 0 {
+            if !n.add<T>(lead, body, parts, e.field ?? "", mut s) {
+                n.lose(cause_of(body, place, e))
+                return false
+            }
+            continue
+        }
+        // One of them does not fit in its short form.
+        let at = parts_at(text, 0).find_index({ p => p.from <= e.at && e.at <= p.to })
+        let .Some(k) = at else {
+            n.lose(cause_of(text, place, e))
+            return false
+        }
+        if n.fields[k].tried {
+            n.lose(cause_of(text, place, e))
+            return false
+        }
+        if !n.settle<T>(lead, body, parts, place, k, mut s) { return false }
+    }
+    false
+}
+
+/// Finds the first part that is the field `name`: under that name, or under its `alias`.
+priv fn Need.add<T: std.Json>(mut n: Need, lead: Lead, body: str, parts: [Step], name: str, mut s: Search) -> bool {
+    for i in 0..parts.len() {
+        if n.gone.contains(i) || n.fields.any({ f => f.part == i }) { continue }
+        if parts[i].key == .Some(name.clone()) || n.is_field<T>(lead, body, parts[i], name, mut s) {
+            n.fields.push(needed_from(body, parts, i))
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the member `p` is the field `name` under another name. With a value of a wrong kind Blood says the field's own name.
+priv fn Need.is_field<T: std.Json>(n: Need, lead: Lead, body: str, p: Step, name: str, mut s: Search) -> bool {
+    let first = body.byte(p.value)
+    let all: Vec<str> = ["\"${p.key ?? ""}\":${if first == '{' || first == '[' { "true" } else { "{}" }}"]
+    let end = 1 + all[0].len()
+    for f in n.short() { all.push(f.clone()) }
+    let found = misfit_in<T>(lead, object_of(all), mut s)
+    let .Some(e) = found else { return true }
+    // It is one of those that are found already.
+    if e.expected == TWICE { return false }
+    if e.at > 0 && e.at <= end { return e.field == .Some(name.clone()) }
+    !(e.found is .Missing && e.field == .Some(name.clone()))
+}
+
+/// A field with a guess for its short form: nothing in it, or as it is when it is short anyway.
+priv fn needed_from(body: str, parts: [Step], i: u64) -> Needed {
+    let p = parts[i]
+    let own = body[p.from..p.to].clone()
+    let first = body.byte(p.value)
+    let guess = if first == '[' { "[]" } else if first == '{' { "{}" } else if first == '"' && p.to - p.value > LONGEST { "\"\"" } else { body[p.value..p.to].clone() }
+    Needed { part: i, text: own, short: "\"${p.key ?? ""}\":$guess", tried: false, sure: false }
+}
+
+/// A text with more characters than this is tried without them first.
+const LONGEST: u64 = 100
+
+/// Mends field `k`, and finds a short form of it that fits. `false` when the object has to go.
+priv fn Need.settle<T: std.Json>(mut n: Need, lead: Lead, body: str, parts: [Step], place: str, k: u64, mut s: Search) -> bool {
+    let p = parts[n.fields[k].part]
+    let key = p.key ?? ""
+    let value = body[p.value..p.to].clone()
+    let there = n.lead(lead, key, k)
+    if misfit_by<T>(there, value, mut s) is .Some(bad) {
+        match heal<T>(there, value, bad, field_of(place, key), mut s) {
+            .Less { text, short } => {
+                if short {
+                    // It is needed whole.
+                    n.lose(s.misfits[s.misfits.len() - 1].cause)
+                    return false
+                }
+                value = text.clone()
+            }
+            .Lost { cause } => {
+                if value != "null" { s.misfits.push(Misfit { place: field_of(place, key), cause: cause.clone(), out: false }) }
+                n.lose(cause)
+                n.gone.push(n.fields[k].part)
+                let _ = try n.fields.remove(k)
+                return true
+            }
+        }
+    }
+    let f = n.fields[k].clone()
+    f.text = "\"$key\":$value"
+    f.sure = true
+    let guess = if value.starts_with("[") { "[]" } else if value.starts_with("{") { smallest<T>(there, value, mut s) } else if value.len() > LONGEST { "\"\"" } else { value.clone() }
+    f.short = "\"$key\":${if misfit_by<T>(there, guess, mut s).is_some() { value } else { guess }}"
+    f.tried = true
+    n.fields[k] = f
+    true
+}
+
+/// The shortest object that fits where `value` does, with the fields of `value` that it cannot do without.
+priv fn smallest<T: std.Json>(lead: Lead, value: str, mut s: Search) -> str {
+    let parts = parts_at(value, 0)
+    let found = misfit_in<T>(lead, "{}", mut s)
+    let .Some(e) = found else { return "{}" }
+    if !(e.found is .Missing) {
+        if parts.len() != 1 || value.byte(parts[0].value) != '{' { return value.clone() }
+        let front = "{\"${parts[0].key ?? ""}\":"
+        return "$front${smallest<T>(lead.into(front, "}"), value[parts[0].value..parts[0].to].clone(), mut s)}}"
+    }
+    let n = Need { fields: [], first: "" }
+    if n.find<T>(lead, value, parts, "", mut s) { object_of(n.short()) } else { value.clone() }
+}
+
+/// An object of these members. An empty one is none.
+priv fn object_of(members: Vec<str>) -> str { "{${std.text.join([m.clone() for m in members if !m.is_empty()], ",")}}" }
+
+const TWICE: str = "a unique field"
+
+priv fn twice(place: str, name: str, bad: std.json.Bad) -> str {
+    let field = bad.field ?? name
+    if field == name { "`${field_of(place, name)}` is there twice" } else { "`${field_of(place, field)}` is there under this name too" }
+}
+
+/// A name that no struct has.
+const NOBODY: str = "\"\\u0001\":"
+
+/// Whether a value that does not fit is an entry of a map. Only the type knows whether an object is a map, so this asks it: a
+/// struct passes over a name that it does not have, and a map still wants the value to fit.
+priv fn is_entry<T: std.Json>(inside: Lead, value: str, bad: std.json.Bad, mut s: Search) -> bool {
+    let found = misfit_by<T>(inside, "$NOBODY$value", mut s)
+    if found is .Some(e) { e.at == bad.at + NOBODY.len() && e.expected == bad.expected } else { false }
+}
+
+priv fn field_of(place: str, name: str) -> str { if place.is_empty() { name.clone() } else { "$place.$name" } }
+
+/// What became of it, in words.
+priv fn Misfit.line(m: Misfit) -> str {
+    if m.place.is_empty() { return "nothing of it could be read: ${m.cause}" }
+    "${m.cause}, so `${m.place}` ${if m.out { "is left out" } else { "has its default" }}"
+}
+
+/// Why the value at `bad.at` in `body` did not fit, in words. `place` is where `body` is.
+priv fn cause_of(body: str, place: str, bad: std.json.Bad) -> str {
+    if bad.found is .Missing {
+        let field = bad.field ?? "a field"
+        return if place.is_empty() { "it has no `$field`, and that field has no default" } else { "`$place` has no `$field`, and that field has no default" }
+    }
+    let here = place_in(body, bad.at, place)
+    let shown = short_value(body, if here.1 > bad.at { 0 } else { here.1 })
+    if here.0.is_empty() { "`$shown` is no `${bad.expected}`" } else { "`${here.0}: $shown` is no `${bad.expected}`" }
+}
+
+/// The innermost value of `body` that holds the byte at `at`: its place in words, and where it begins.
+priv fn place_in(body: str, at: u64, place: str) -> (str, u64) {
+    let (name, here) = (place.clone(), past_space(body, 0))
+    while true {
+        let inner: Option<Step> = .None
+        each_part(body, here, at) { s =>
+            let further = s.to != 0 && s.to <= at
+            if s.from <= at && !further { inner = .Some(s.clone()) }
+            further
+        }
+        let .Some(s) = inner else { return (name, here) }
+        // A name that does not fit is about the object that has it.
+        if s.value > at { return (name, here) }
+        name = if s.key is .Some(k) { field_of(name, k) } else { "$name[${s.index}]" }
+        here = s.value
+    }
+    (name, here)
+}
+
+/// The value that begins at `at`, cut short for a message.
+priv fn short_value(text: str, at: u64) -> str {
+    let end = value_end(text, at)
+    let shown = text[at..end].trim().clone()
+    if shown.len() <= 40 { return shown }
+    let cut: u64 = 40
+    while !shown.is_char_boundary(cut) { cut -= 1 }
+    "${shown[0..cut]}.."
+}
+
+// The places in a JSON text. All of these take a text that is known to be JSON.
+
+/// One value inside an object or a list: from its key, or from itself, to its end.
+priv struct Step {
+    /// The name of a member as it stands in the text, without its quotes. `None` in a list.
+    key: Option<str>
+    index: u64
+    from: u64
+    value: u64
+    to: u64
+}
+
+priv fn past_space(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+    i
+}
+
+/// Where the value that begins at `at` ends.
+priv fn value_end(text: str, at: u64) -> u64 { end_before(text, at, std.u64.MAX) ?? text.len() }
+
+/// Where the value that begins at `at` ends, or `.None` when that is behind `limit`. It looks no further than that.
+priv fn end_before(text: str, at: u64, limit: u64) -> Option<u64> {
+    let b: [u8] = text
+    let i = at
+    let depth: u64 = 0
+    while i < b.len() {
+        if i > limit { return .None }
+        let c = b[i]
+        if c == '"' {
+            i += 1
+            while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            i += 1
+        } else if c == '{' || c == '[' {
+            depth += 1
+            i += 1
+        } else if c == '}' || c == ']' {
+            if depth == 0 { return .Some(i) }
+            depth -= 1
+            i += 1
+        } else if depth > 0 {
+            i += 1
+        } else {
+            // A number or a word.
+            while i < b.len() && b[i] != ',' && b[i] != '}' && b[i] != ']' && b[i] > ' ' { i += 1 }
+        }
+        if depth == 0 { return if i > limit { .None } else { .Some(std.num.min(i, b.len())) } }
+    }
+    if limit < b.len() { .None } else { .Some(b.len()) }
+}
+
+/// What the object or list at `at` holds. Nothing for any other value.
+priv fn parts_at(text: str, at: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    each_part(text, at, std.u64.MAX) { s =>
+        out.push(s.clone())
+        true
+    }
+    out
+}
+
+/// Goes through what the object or list at `at` holds, for as long as `look` says so. The first one that ends behind
+/// `limit` has the end 0, because looking for it would take as long as the value is.
+priv fn each_part(text: str, at: u64, limit: u64, look: (Step) -> bool) {
+    let b: [u8] = text
+    let begin = past_space(b, at)
+    if begin >= b.len() || (b[begin] != '{' && b[begin] != '[') { return }
+    let object = b[begin] == '{'
+    let i = begin + 1
+    let index: u64 = 0
+    while true {
+        i = past_space(b, i)
+        if i >= b.len() || b[i] == '}' || b[i] == ']' { return }
+        if b[i] == ',' {
+            i += 1
+            continue
+        }
+        let from = i
+        let key: Option<str> = .None
+        if object {
+            let end = value_end(text, i)
+            key = .Some(text[i + 1..end - 1].clone())
+            // The colon.
+            i = past_space(b, past_space(b, end) + 1)
+        }
+        let to = end_before(text, i, limit) ?? 0
+        if !look(Step { key, index, from, value: i, to }) { return }
+        index += 1
+        i = to
+    }
+}
+
+/// What the type passed over in a text that it can read. `kind` is the place without the numbers and the names of a map,
+/// which is the same for all entries: `npcs[].mood`.
+priv struct Unread { place: str, kind: str, line: str }
+
+/// What a type has said about itself, by the kind of place, so that it is asked once for thousands of entries. Two variants of
+/// an enum are two kinds.
+priv struct Known {
+    /// The member that names the variant of an enum. Empty when there is none.
+    tags: Map<str, str>
+    /// The members that an object of this kind cannot do without, in a short form that fits.
+    needs: Map<str, Vec<str>>
+    /// Which of those a member is itself.
+    twins: Map<str, u64>
+    maps: Map<str, bool>
+    /// The field that a member is. `.None` when the type passes over it.
+    read: Map<str, Option<str>>
+    s: Search
+}
+
+/// The values in `text` that are nowhere in what was read from it: `was` is that, written again. The second answer is how
+/// many bytes were read for it.
+priv fn unread_in<T: std.Json>(text: str, was: str) -> (Vec<Unread>, u64) {
+    let out: Vec<Unread> = []
+    let known = Known { tags: Map.new(), needs: Map.new(), twins: Map.new(), maps: Map.new(), read: Map.new(), s: Search { misfits: [], work: 0 } }
+    look_into<T>(NO_LEAD, text, past_space(text, 0), was, .Some(0), "", "", "", mut known, mut out)
+    (out, known.s.work)
+}
+
+/// `kind` is for people, and `variant` tells the variants of enums on the way apart too.
+priv fn look_into<T: std.Json>(lead: Lead, text: str, at: u64, was: str, there: Option<u64>, place: str, kind: str, variant: str, mut known: Known, mut out: Vec<Unread>) {
+    let same = if there is .Some(i) { parts_at(was, i) } else { [] }
+    let parts = parts_at(text, at)
+    if parts.is_empty() {
+        if there is .Some(i) && changed(text, at, was, i) { out.push(Unread { place: place.clone(), kind: kind.clone(), line: "`$place: ${short_value(text, at)}` is read as ${short_value(was, i)}" }) }
+        return
+    }
+    let object = text.byte(at) == '{'
+    let own = if object { "$variant${known.tag_in<T>(lead, text, parts, variant)}" } else { variant.clone() }
+    let needs: Vec<str> = if object { known.needs_of<T>(lead, text, at, parts, own) } else { [] }
+    let inside = if object { lead.object(needs) } else { lead.into("[", "]") }
+    let map = object && known.is_map<T>(inside, own)
+    let next: u64 = 0
+    for s in parts {
+        let name = s.key ?? ""
+        let (inner, inner_kind, inner_variant) = if !object { ("$place[${s.index}]", "$kind[]", "$own[]") } else if map { ("$place[\"$name\"]", "$kind[]", "$own[]") } else { (field_of(place, name), field_of(kind, name), "$own.$name") }
+        // They are written in the order in which they were read, or in that of the type.
+        let twin: Option<u64> = if next < same.len() && same[next].key == s.key { .Some(next) } else if !object { .None } else { same.find_index { x => is_name(x, name) } }
+        let below = if needs.is_empty() { inside.clone() } else { lead.object(known.others<T>(inside, needs, name, text[s.value..s.to], inner_variant)) }
+        if object { below.head = "${below.head}\"$name\":" }
+        if twin is .Some(n) {
+            next = n + 1
+            if text[s.value..s.to] != was[same[n].value..same[n].to] { look_into<T>(below, text, s.value, was, .Some(same[n].value), inner, inner_kind, inner_variant, mut known, mut out) }
+            continue
+        }
+        // What is empty has nothing to lose, and a type may leave it out when it writes.
+        let field: Option<str> = if object && !is_empty_value(text, s.value) { known.reads<T>(below, text[s.value..s.to], inner_variant) } else { .Some("") }
+        let .Some(own_name) = field else {
+            if !out.any({ u => u.kind == inner_kind }) { out.push(Unread { place: inner.clone(), kind: inner_kind.clone(), line: "`$inner: ${short_value(text, s.value)}` is not read" }) }
+            continue
+        }
+        // It is read under another name.
+        let there: Option<u64> = if same.find_index({ x => is_name(x, own_name) }) is .Some(n) { .Some(same[n].value) } else { .None }
+        look_into<T>(below, text, s.value, was, there, inner, inner_kind, inner_variant, mut known, mut out)
+    }
+}
+
+/// The member of this object that names the variant of an enum. Empty when it is no such enum.
+priv fn Known.tag_in<T: std.Json>(mut k: Known, lead: Lead, text: str, parts: [Step], variant: str) -> str {
+    if k.tags.lookup(variant).is_none() {
+        let name = ""
+        // The name of a variant is not any text, and that of a person is.
+        if misfit_in<T>(lead, "{}", mut k.s) is .Some(e) && e.found is .Missing && e.expected == "str" && e.field is .Some(f) && misfit_in<T>(lead, "{\"$f\":\"\\u0001\"}", mut k.s) is .Some(x) && !(x.found is .Missing) { name = f.clone() }
+        k.tags.insert(variant.clone(), name)
+    }
+    let name = k.tags.lookup(variant) ?? ""
+    let at: Option<u64> = if name.is_empty() { .None } else { parts.find_index({ p => p.key == .Some(name.clone()) }) }
+    if at is .Some(i) { text[parts[i].value..parts[i].to].clone() } else { "" }
+}
+
+/// What an object of this kind cannot do without, taken from the first one of the kind.
+priv fn Known.needs_of<T: std.Json>(mut k: Known, lead: Lead, text: str, at: u64, parts: [Step], variant: str) -> Vec<str> {
+    if k.needs.lookup(variant) is .Some(all) { return all.clone() }
+    let n = Need { fields: [], first: "" }
+    let empty = misfit_in<T>(lead, "{}", mut k.s)
+    if empty is .Some(e) && e.found is .Missing {
+        let own = text[at..value_end(text, at)].clone()
+        if !n.find<T>(lead, own, parts_at(own, 0), "", mut k.s) { n.fields = [] }
+    }
+    k.needs.insert(variant.clone(), n.short())
+    n.short()
+}
+
+/// The members that an object needs beside this one, which may be one of them, under the same name or another.
+priv fn Known.others<T: std.Json>(mut k: Known, inside: Lead, needs: [str], name: str, value: str, variant: str) -> Vec<str> {
+    if k.twins.lookup(variant).is_none() {
+        let at = needs.find_index({ n => n.starts_with("\"$name\":") }) ?? twin_in<T>(inside, "\"$name\":$value", mut k.s) ?? needs.len()
+        k.twins.insert(variant.clone(), at)
+    }
+    let own = k.twins.lookup(variant) ?? needs.len()
+    [needs[i].clone() for i in 0..needs.len() if i != own]
+}
+
+/// Which of the needed members behind it is the same field as `part`.
+priv fn twin_in<T: std.Json>(inside: Lead, part: str, mut s: Search) -> Option<u64> {
+    let whole = "${inside.head}$part${inside.tail}"
+    s.work += whole.len()
+    let .Err(e) = try std.json.decode<T>(whole) else { return .None }
+    let end = inside.head.len() + part.len()
+    if e.expected == TWICE && e.at >= end { inside.needed.find_index({ x => x == e.at - end }) } else { .None }
+}
+
+/// Whether an object is a map: then it wants a value of its own kind under any name.
+priv fn Known.is_map<T: std.Json>(mut k: Known, inside: Lead, variant: str) -> bool {
+    if k.maps.lookup(variant) is .Some(x) { return x }
+    let out = false
+    for value in ["true", "{}"] { if misfit_by<T>(inside, "$NOBODY$value", mut k.s) is .Some(e) && e.at == NOBODY.len() { out = true } }
+    k.maps.insert(variant.clone(), out)
+    out
+}
+
+/// The field that this member is, when the type looks at it: then it refuses a value of a wrong kind in its place. The name is
+/// empty when the type does not say it.
+priv fn Known.reads<T: std.Json>(mut k: Known, below: Lead, value: str, variant: str) -> Option<str> {
+    if k.read.lookup(variant) is .Some(x) { return x.clone() }
+    let bad = misfit_by<T>(below, if value.starts_with("{") { "true" } else { "{}" }, mut k.s)
+    let out: Option<str> = if bad is .Some(e) { .Some(e.field ?? "") } else { .None }
+    k.read.insert(variant.clone(), out.clone())
+    out
+}
+
+/// Whether a member has this name, however the two are written: `\/` is a `/` too.
+priv fn is_name(s: Step, name: str) -> bool {
+    let .Some(k) = s.key else { return false }
+    k == name || (k.contains("\\") || name.contains("\\")) && (try std.json.decode<str>("\"$k\"")).ok() == (try std.json.decode<str>("\"$name\"")).ok()
+}
+
+priv fn is_empty_value(text: str, at: u64) -> bool {
+    let shown: str = text[at..value_end(text, at)].clone()
+    shown == "null" || shown == "\"\"" || shown == "[]" || shown == "{}"
+}
+
+/// Whether another value was read than the one that is there, such as a large whole number as an `f32`. How a value is
+/// written does not count: `-0`, a space in an empty list, or a letter as `\\u00fc`.
+priv fn changed(text: str, at: u64, was: str, there: u64) -> bool {
+    let (a, b): (str, str) = (text[at..value_end(text, at)].trim().clone(), was[there..value_end(was, there)].trim().clone())
+    let kind = a.byte(0)
+    if a == b || kind == '[' && b.starts_with("[") || kind == '{' && b.starts_with("{") { return false }
+    if kind == '"' && b.starts_with("\"") { return (try std.json.decode<str>(a)).ok() != (try std.json.decode<str>(b)).ok() }
+    if kind != '-' && (kind < '0' || kind > '9') { return true }
+    // A number that was no whole one before is rounded in its last digits by any type.
+    if a.contains(".") || a.contains("e") || a.contains("E") { return false }
+    let (x, y) = (std.num.parse_f64(a) ?? 0.0, std.num.parse_f64(b) ?? 0.0)
+    if x != y || x == 0.0 { return x != y }
+    // Two whole numbers that an `f64` cannot tell apart are told apart by their digits.
+    let digits = if b.contains(".") || b.contains("e") || b.contains("E") { if y.abs() < 18000000000000000000.0 { "${if y < 0.0 { "-" } else { "" }}${y.abs().to_u64()}" } else { "" } } else { b }
+    a != digits
+}
+
+// Saves.
+
+/// Before a key is written for the first time: when the type of the new value does not read all that is there, a copy of
+/// it stays under another key. Both go to the host in one piece, so there is no moment with neither.
+priv fn set_aside<T: std.Json>(mut s: Save, key: str) {
+    let was = s.entries.find { e => e.key == key }
+    let .Some(old) = was else { return }
+    // A tool that goes back in time leaves an empty text. A run has rules of its own, see `keep_run`.
+    if old.text.is_empty() || is_run(old.text) { return }
+    let m = mend<T>(old.text)
+    if m.value is .Some(x) {
+        // What the type writes again as it was is not lost, whatever it takes it for.
+        let now = std.json.encode(x)
+        if now == old.text || m.misfits.is_empty() && unread_in<T>(m.text, now).0.is_empty() { return }
+    }
+    let place = s.keep_copy(key, old.text)
+    let end = "What was there is kept as `$place`."
+    if m.damaged { s.notes.push("the save under `$key` is damaged, so nothing of it could be read. $end") }
+    for x in few([x.line() for x in m.misfits]) { s.notes.push("in the save under `$key`, $x. $end") }
+}
+
+/// So many copies of one key stay. A player who goes back and forth between two versions of a game makes one each time.
+const MOST_COPIES: u64 = 5
+
+/// Keeps a copy of what was saved under `key`, and returns its key: `profile/old`, `profile/old2` and so on, the newest one
+/// last. A text that is there already needs no second copy. When there are `MOST_COPIES`, the second one goes. The first
+/// one stays for ever: it is the player's save from before the first change.
+fn Save.keep_copy(mut s: Save, key: str, text: str) -> str {
+    let names: Vec<str> = [if n == 1 { "$key/old" } else { "$key/old$n" } for n in 1..MOST_COPIES + 1]
+    let texts: Vec<str> = [s.text_of(name) for name in names]
+    if texts.find_index({ x => x == text }) is .Some(at) { return names[at].clone() }
+    if texts.find_index({ x => x.is_empty() }) is .Some(free) {
+        s.put(names[free], text)
+        return names[free].clone()
+    }
+    for n in 2..names.len() { s.put(names[n - 1], texts[n]) }
+    let last = names[names.len() - 1].clone()
+    s.put(last, text)
+    last
+}
+
+/// The text of an entry. Empty when there is none.
+fn Save.text_of(s: Save, key: str) -> str {
+    for e in s.entries { if e.key == key { return e.text.clone() } }
+    ""
+}
+
+/// The save data as the text of a `saves.json`: for a test of the next version, see `old_save`.
+pub fn Save.file(s: Save) -> str { std.json.encode([e.clone() for e in s.entries if e.key != AWAY_KEY && e.key != DAMAGE_KEY]) }
+
+/// What `old_save` may pass over.
+pub struct OldSave {
+    /// Fields that the type no longer has on purpose: `gone: ["combo", "bag[].weight"]`. `[]` stands for every entry of a
+    /// list or of a map.
+    pub gone: Vec<str> = []
+}
+
+/// Whether a `saves.json` from an older version of the game can still be read, for a test:
+///
+/// ```
+/// test "a player of 1.0 keeps their progress" { assert sack.old_save<Profile>(V1_0, "profile") == "" }
+/// ```
+///
+/// `V1_0` is the text of the file, as a constant in the tests. It is empty when all of the value under `key` is read.
+/// Otherwise it has a line for each value that does not fit, and for each that the type does not know. So a field that
+/// was renamed is found here, and a player would only see that their progress is gone.
+pub fn old_save<T: std.Json>(saves: str, key: str, how: OldSave = OldSave {}) -> str {
+    let found = salvage(saves)
+    if !found.broken.is_empty() { return "this is no whole `saves.json`: ${std.text.join(found.broken, ", ")}" }
+    let there = found.entries.find { e => e.key == key }
+    let .Some(old) = there else { return "there is nothing under `$key` in it, only under ${std.text.join(["`${e.key}`" for e in found.entries], ", ")}" }
+    let m = mend<T>(old.text)
+    if m.damaged { return "what is under `$key` is damaged" }
+    let lines: Vec<str> = [x.line() for x in m.misfits if x.place.is_empty() || !passed(how.gone, x.place) && !passed(how.gone, kind_of(x.place))]
+    if m.value is .Some(x) {
+        let now = std.json.encode(x)
+        if now == old.text { return "" }
+        for u in unread_in<T>(m.text, now).0 {
+            if passed(how.gone, u.kind) || passed(how.gone, u.place) { continue }
+            let names: Vec<str> = u.kind.split(".")
+            let name = names[names.len() - 1].clone()
+            lines.push(if u.line.ends_with("is not read") { "${u.line}. Give the field that has it now `@std.Json(alias: \"$name\")`, or pass `gone: [\"${u.kind}\"]` when it is of no use any more" } else { u.line.clone() })
+        }
+    } else if lines.is_empty() { lines.push("nothing of it could be read") }
+    std.text.join(few(lines), "\n")
+}
+
+/// `npcs[].mood` for `npcs["ann"].mood` and `bag[].weight` for `bag[2].weight`.
+priv fn kind_of(place: str) -> str {
+    let b: [u8] = place
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '[' {
+            out.push(place[from..i + 1])
+            i = if i + 1 < b.len() && b[i + 1] == '"' { value_end(place, i + 1) } else { place.find_from("]", i) ?? b.len() }
+            from = i
+        }
+        i += 1
+    }
+    out.push(place[from..b.len()])
+    out
+}
+
+/// The first of many lines, and how many more there are.
+priv fn few(lines: Vec<str>) -> Vec<str> {
+    if lines.len() <= 12 { return lines.clone() }
+    let out: Vec<str> = lines[0..10].to_vec()
+    out.push("${lines.len() - 10} more values like these did not fit")
+    out
+}
+
+/// Whether `inner` is the place `outer` or lies in it.
+priv fn within(inner: str, outer: str) -> bool { inner == outer || inner.starts_with("$outer.") || inner.starts_with("$outer[") }
+
+priv fn passed(gone: [str], place: str) -> bool {
+    for g in gone { if within(place, g) { return true } }
+    false
+}
+
+/// The names and kinds of all that a `saves.json` holds, one line for each and in order: `profile.bag[].name: text`. Two
+/// versions of a game that save the same have the same form, whatever the values are.
+pub fn save_form(saves: str) -> str {
+    let out: Vec<str> = []
+    for e in salvage(saves).entries {
+        if is_run(e.text) { out.push("${e.key}: run") } else if (try std.json.Value.parse(e.text)).is_ok() { add_form(e.text, 0, e.key, mut out) }
+    }
+    out.sort()
+    out.dedup()
+    std.text.join(out, "\n")
+}
+
+priv fn add_form(text: str, at: u64, place: str, mut out: Vec<str>) {
+    let c = text.byte(past_space(text, at))
+    let kind = if c == '{' { "object" } else if c == '[' { "list" } else if c == '"' { "text" } else if c == 't' || c == 'f' { "yes or no" } else if c == 'n' { "nothing" } else { "number" }
+    out.push("$place: $kind")
+    for s in parts_at(text, at) { add_form(text, s.value, if s.key is .Some(k) { "$place.$k" } else { "$place[]" }, mut out) }
+}
+
+/// The key under which a host tells that the file with the saves was damaged. `cx.problems` shows it in the first frame.
+pub const DAMAGE_KEY: str = "sack/damage"
+
+/// What could be read of a file with saves.
+pub struct Salvage {
+    pub entries: Vec<SaveEntry> = []
+    /// What is wrong with the rest, in words. Empty when the file is whole.
+    pub broken: Vec<str> = []
+}
+
+/// Reads the bytes of a `saves.json`, for a host. When the file is cut off or has broken characters, each entry that is
+/// whole is still read. One in which only characters are broken is read with `U+FFFD` in their place.
+///
+/// A key that is there twice gives one entry. A whole one counts before one with broken characters. Of two whole ones in one
+/// list the later one counts. What stands behind the end of the list only fills in what is missing: a shorter file over a
+/// longer one leaves the end of the old one there. The host keeps a copy of such a file before it writes a new one.
+pub fn salvage(bytes: [u8]) -> Salvage {
+    // Some editors begin a file with a byte order mark, which says nothing in UTF-8.
+    let own = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { bytes[3..bytes.len()] } else { bytes }
+    let out = Salvage {}
+    let hurt: Vec<str> = []
+    if (try std.json.decode_bytes<Vec<SaveEntry>>(own)) is .Ok(entries) { for e in entries { out.take(e, true, false, mut hurt) } } else { out.search(own) }
+    out
+}
+
+/// Adds an entry, unless one with the same key counts before it. `whole` is whether no character of it was broken, `behind`
+/// whether it stands behind the end of the list, and `hurt` has the keys of those that are there with broken characters.
+priv fn Salvage.take(mut s: Salvage, e: SaveEntry, whole: bool, behind: bool, mut hurt: Vec<str>) {
+    if s.entries.find_index({ x => x.key == e.key }) is .Some(at) {
+        let was_whole = !hurt.contains(e.key)
+        let counts = if whole == was_whole { !behind } else { whole }
+        s.broken.push("`${e.key}` was there twice, and the ${if whole != was_whole { "whole one" } else if counts { "later one" } else { "one in the list" }} counts")
+        if !counts { return }
+        let _ = try s.entries.remove(at)
+        hurt.retain { k => k != e.key }
+    }
+    if !whole { hurt.push(e.key.clone()) }
+    s.entries.push(e.clone())
+}
+
+/// Finds the entries in a file that is no whole JSON, each by its own beginning.
+priv fn Salvage.search(mut s: Salvage, bytes: [u8]) {
+    let at: u64 = 0
+    // Where the last entry ended.
+    let done: u64 = 0
+    let any = false
+    // Whether it could be read, and whether the list has ended before this.
+    let read = false
+    let behind = false
+    let hurt: Vec<str> = []
+    while at < bytes.len() {
+        if !begins_entry(bytes, at) {
+            at += 1
+            continue
+        }
+        let between = bytes[done..at]
+        if read && !only_between(between) { s.broken.push("something between two entries could not be read") }
+        if any && between.find_index({ b => b == ']' }).is_some() { behind = true }
+        any = true
+        let end = entry_end(bytes, at)
+        let own = bytes[at..end]
+        done = end
+        if (try std.json.decode_bytes<SaveEntry>(own)) is .Ok(e) {
+            read = true
+            s.take(e, true, behind, mut hurt)
+        } else if (try std.json.decode<SaveEntry>(cleaned(own))) is .Ok(e) {
+            read = true
+            s.broken.push("`${e.key}` has a broken character")
+            s.take(e, false, behind, mut hurt)
+        } else {
+            s.broken.push("`${key_at(bytes, at)}` could not be read")
+            // A quote of it may be broken, and then the next one begins inside of what looks like this one.
+            read = false
+            done = at + 1
+            at += 1
+            continue
+        }
+        at = end
+    }
+    let last = [b for b in bytes[done..bytes.len()] if b > ' ']
+    if !any { s.broken.push("nothing in it could be read") }
+    if read && last.is_empty() { s.broken.push("its end is missing") }
+    if read && !last.is_empty() && last != [']'] { s.broken.push("something after the last entry could not be read") }
+    // Such as zeros behind the last bracket. All entries are read, and still the file is not as the host wrote it.
+    if s.broken.is_empty() { s.broken.push("something around the entries is no JSON") }
+}
+
+/// Whether an entry begins here: `{"key":"`, with any space in it. Inside of a saved text these quotes have a backslash before
+/// them, so this is nowhere else.
+priv fn begins_entry(b: [u8], at: u64) -> bool { b[at] == '{' && text_begins(b, at) is .Some(_) }
+
+/// Where the key of the entry at `at` begins, behind its quote.
+priv fn text_begins(b: [u8], at: u64) -> Option<u64> {
+    let name = std.bytes.of_str("\"key\"")
+    let i = past_space(b, at + 1)
+    if i + name.len() > b.len() || b[i..i + name.len()] != name { return .None }
+    let colon = past_space(b, i + name.len())
+    if colon >= b.len() || b[colon] != ':' { return .None }
+    let quote = past_space(b, colon + 1)
+    if quote < b.len() && b[quote] == '"' { .Some(quote + 1) } else { .None }
+}
+
+/// Whether only what parts two entries is in here: a comma and space.
+priv fn only_between(b: [u8]) -> bool {
+    let commas: u64 = 0
+    for c in b { if c == ',' { commas += 1 } else if c > ' ' { return false } }
+    commas == 1
+}
+
+/// Where the entry that begins at `at` ends: behind the bracket that closes it, and not at one inside of a text. An entry
+/// holds no other object, so where one begins this one has lost its end.
+priv fn entry_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() {
+        if b[i] == '"' { i = text_end(b, i) } else if b[i] == '}' { return i + 1 } else if b[i] == '{' { return i } else { i += 1 }
+    }
+    b.len()
+}
+
+/// Where the text that begins with the quote at `at` ends, behind its other quote.
+priv fn text_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < b.len() && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, b.len())
+}
+
+/// The text of an entry with `U+FFFD` for each character that no JSON has: broken ones, and control characters inside of a
+/// text. Outside of one they are the line breaks of an editor.
+priv fn cleaned(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let end = if b[i] == '"' { text_end(b, i) } else { i + 1 }
+        for c in b[i..end] { if c < ' ' && end > i + 1 { out.push_bytes(std.bytes.of_str("\u{fffd}")) } else { out.push(c) } }
+        i = end
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The key of an entry that cannot be read, as far as it can.
+priv fn key_at(b: [u8], at: u64) -> str {
+    let begin = text_begins(b, at) ?? at
+    let end = begin
+    while end < b.len() && b[end] != '"' && b[end] >= ' ' { end += 1 }
+    std.text.from_utf8_lossy(b[begin..end])
+}

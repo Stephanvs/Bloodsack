@@ -1,0 +1,539 @@
+/// Random saves with random faults, and what has to be left of each. That is worked out while a save is made, and never by
+/// the code that is tested.
+///
+/// `blood test engine/sack/old_saves_chance_tests.blood --seeds 400` reads 16,000 saves. An ordinary run reads 320.
+namespace sack
+
+// Types with all that Blood's JSON can do.
+
+@derive(Eq, Show, std.Json)
+priv enum Floor { Grass, Sand, Hole { deep: u8 }, Hut { rooms: Vec<u8>, @std.Json(alias: "title") name: str = "" } }
+/// Its width and its cells belong together.
+@derive(Eq, Show, std.Json)
+priv struct Patch { width: u32, cells: Vec<Vec<u8>>, @std.Json(alias: "text") note: str = "" }
+@derive(Eq, Show, std.Json) @std.Json(tag: "type")
+priv enum Sign {
+    Dot { at: Vec<i32>, body: Patch }
+    Line { at: Vec<i32> = [], body: Map<str, u8> = Map.new() }
+    Text { at: str, @std.Json(alias: "corps") body: Floor = Floor.Grass }
+    Gone
+}
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+priv struct Guest { type: str = "none", @std.Json(alias: "oldName") new_name: u16 = 9, kind_of: Floor, @std.Json(alias: "record") best_time: f64 = 0.5 }
+@derive(Eq, Show, std.Json)
+priv struct SoftSpot { px: f32 = 0.0, py: f32 = 0.0, tags: Vec<u8> = [] }
+@derive(Eq, Show, std.Json)
+priv struct OnSoft { @std.Json(flatten) spot: SoftSpot, hp: u8 = 1 }
+@derive(Eq, Show, std.Json)
+priv struct FirmSpot { px: f32, tags: Vec<u8> }
+@derive(Eq, Show, std.Json)
+priv struct OnFirm { @std.Json(flatten) spot: FirmSpot, @std.Json(alias: "life") hp: u8 = 1, @std.Json(alias: "at") soft: OnSoft = OnSoft { spot: SoftSpot {} } }
+@derive(Eq, Show, std.Json) @std.Json(transparent)
+priv struct BareList { cells: Vec<u8> }
+@derive(Eq, Show, std.Json) @std.Json(deny_unknown_fields)
+priv struct Strict { a: u8 = 1, b: u8 = 2, m: Map<str, u8> = Map.new() }
+@derive(Eq, Show, std.Json)
+priv struct Brief { @std.Json(omit_empty) cells: Vec<u8>, @std.Json(omit_empty) name: str, wide: u8 = 3 }
+@derive(Eq, Show, std.Json)
+priv struct Stock { prices: Map<str, Patch>, @std.Json(alias: "olds") news: Map<str, Vec<u8>>, last: Option<Score> }
+/// It reads its text by itself: `[5,"Ada"]`.
+@derive(Eq, Show)
+priv struct Score { points: u32, by: str }
+impl std.Json for Score {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, "[${x.points},${std.json.encode(x.by)}]") }
+    fn from_json(bytes: [u8], mut at: u64) -> Score fails { std.json.Bad } { std.Json.from_json_at<Score>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Score fails { std.json.Bad } {
+        score_sign(bytes, mut at, '[')?
+        let points = std.Json.from_json_at<u32>(bytes, mut at, depth + 1)?
+        score_sign(bytes, mut at, ',')?
+        let by = std.Json.from_json_at<str>(bytes, mut at, depth + 1)?
+        score_sign(bytes, mut at, ']')?
+        Score { points, by }
+    }
+    fn absent() -> Score fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a score", found: .Missing } }
+}
+priv fn score_sign(bytes: [u8], mut at: u64, sign: u8) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len() || bytes[at] != sign { fail std.json.Bad { at, expected: "a score", found: .Other } }
+    at += 1
+}
+@derive(Eq, Show, std.Json)
+priv struct Everything {
+    wins: u32 = 7
+    low: i32 = -7
+    ratio: f64 = 0.25
+    name: str = "me"
+    floor: Floor = Floor.Sand
+    patch: Option<Patch>
+    signs: Map<str, Vec<Sign>> = Map.new()
+    guests: Vec<Map<str, Guest>> = []
+    stock: Option<Stock>
+    soft: OnSoft = OnSoft { spot: SoftSpot {} }
+    firm: Option<OnFirm>
+    bare: BareList = BareList { cells: [] }
+    brief: Option<Brief>
+    scores: Map<str, Score> = Map.new()
+    @std.Json(alias: "grids")
+    patches: Map<str, Vec<Patch>> = Map.new()
+    deep: Map<str, Map<str, Map<str, u8>>> = Map.new()
+    any: Option<std.json.Value>
+}
+
+// The saves.
+
+/// A value of a save while it is made.
+priv struct Made {
+    /// As it stands in the save.
+    text: str
+    /// What has to be left of it. `.None` when it has to go.
+    left: Option<str>
+    /// A list or a map lost entries, with no struct between here and there.
+    short: bool = false
+    /// The places that have to be told of, seen from here: `[2]`, `["ann"]`, `.hat`.
+    told: Vec<str> = []
+    /// The places that may be told of too: they are in a part that goes.
+    perhaps: Vec<str> = []
+    /// The places that the type passes over, without numbers and names: `[].mood`.
+    unread: Vec<str> = []
+    /// The places where the type reads another number than the one that is there.
+    other: Vec<str> = []
+}
+
+priv fn fits(text: str) -> Made { Made { text: text.clone(), left: .Some(text.clone()) } }
+priv fn unfit(text: str) -> Made { Made { text: text.clone(), left: .None } }
+
+/// Takes over what is to be said about a part that stays.
+priv fn Made.with(mut a: Made, part: Made, place: str, kind: str) {
+    for x in part.told { a.told.push("$place$x") }
+    for x in part.perhaps { a.perhaps.push("$place$x") }
+    for x in part.unread { a.unread.push("$kind$x") }
+    for x in part.other { a.other.push("$kind$x") }
+}
+
+/// Values of every kind, to stand where another one belongs.
+priv const JUNK: [str; 32] = [
+    "7", "-1", "300", "2.5", "1e3", "-0", "1.0", "99999999999999999999", "1e39", "1e999", "null", "true", "false", "\"x\"", "\"\"", "\"Hole\""
+    "[]", "[[1]]", "[7,\"a\",7]", "[\"x\"]", "[null]", "[-1,1,-1]", "{}", "{\"a\":1}", "{\"\":{}}", "{\"a\":-1,\"b\":1}", "{\"Hole\":{}}", "{\"Hole\":{\"deep\":-1}}"
+    "{\"type\":\"Line\",\"at\":[1,\"b\",2]}", "{\"at\":[2.5],\"type\":\"Line\"}", "{\"type\":\"Lava\"}", "{\"width\":1,\"cells\":[[1,300]]}"
+]
+priv const TEXTS: [str; 11] = ["\"\"", "\"a\"", "\"rope\"", "\"\\\"q\\\"\"", "\"\\\\\"", "\"é日\"", "\"\\u0001\"", "\"{,[\"", "\"]}\"", "\"type\"", "\"\\u00e9\""]
+/// Names in a map. No two of them are the same name.
+priv const KEYS: [str; 22] = [
+    "a", "b", "3,0", "", "\\u0001", "a\\\"b", "\\\\", "\\\\\\\"", "é", "日本", "\\u00fc", "a.b", "x[2]", "{", "}", ",", "[", ":", "type", "a b", "\\n", "\\/"
+]
+/// Names that some of the types have and others do not.
+priv const EXTRAS: [str; 13] = ["zz", "text", "depth", "olds", "corps", "title", "life", "oldName", "at", "width", "hp", "cells", "deep"]
+
+priv struct Maker {
+    rng: Rng
+    /// How often a value is a wrong one, a field is there twice, and a field is unknown.
+    wrong: f32
+    twice: f32
+    extra: f32
+    /// Whether somebody has put the file in order by hand.
+    spaced: bool
+}
+
+priv fn Maker.gap(mut m: Maker) -> str { if m.spaced && m.rng.chance(0.3) { m.rng.pick([" ", "\n", "\t", "\r\n  "]) } else { "" } }
+
+/// `good`, or now and then something else, which `is_good` may know.
+priv fn Maker.value(mut m: Maker, good: str, is_good: str -> bool) -> Made {
+    if !m.rng.chance(m.wrong) { return fits(good) }
+    let text = m.rng.pick(JUNK)
+    if is_good(text) { fits(text) } else { unfit(text) }
+}
+priv fn is_whole_text(text: str, least: f64, most: f64) -> bool {
+    let digits = if least < 0.0 && text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
+    let b: [u8] = digits
+    for c in b { if c < '0' || c > '9' { return false } }
+    let x = std.num.parse_f64(text) ?? 0.0
+    !b.is_empty() && x >= least && x <= most
+}
+priv fn is_number_text(text: str, most: f64) -> bool { (text.starts_with("-") || text.byte(0) >= '0' && text.byte(0) <= '9') && (std.num.parse_f64(text) ?? 0.0).abs() < most }
+
+priv fn Maker.byte(mut m: Maker) -> Made { let good = "${m.rng.below(256)}"; m.value(good, { t => is_whole_text(t, 0.0, 255.0) }) }
+priv fn Maker.count(mut m: Maker, most: u64) -> Made { let good = "${m.rng.pick([0u64, 1, most, m.rng.below(1000)])}"; m.value(good, { t => is_whole_text(t, 0.0, most.to_f64()) }) }
+priv fn Maker.whole(mut m: Maker) -> Made { let good = m.rng.pick(["-0", "-2147483648", "2147483647", "-5", "8"]); m.value(good, { t => is_whole_text(t, -2147483648.0, 2147483647.0) }) }
+priv fn Maker.words(mut m: Maker) -> Made { let good = m.rng.pick(TEXTS); m.value(good, { t => t.starts_with("\"") }) }
+/// A number with a point, of a type that holds whole numbers up to one behind `edge` in full.
+priv fn Maker.float(mut m: Maker, most: f64, edge: str) -> Made {
+    let good = m.rng.pick(["1e3", "-0", "1.0", "0.1", "-2.5E-3", "3", "1E+2", edge.clone()])
+    let x = m.value(good, { t => is_number_text(t, most) })
+    if x.left.is_some() && (x.text == edge || x.text == "99999999999999999999") { x.other.push("") }
+    x
+}
+priv fn Maker.f32(mut m: Maker) -> Made { m.float(3.4e38, "16777217") }
+priv fn Maker.f64(mut m: Maker) -> Made { m.float(1.7e308, "9007199254740993") }
+priv fn Maker.maybe(mut m: Maker, x: Made) -> Made { if m.rng.chance(0.1) || x.text == "null" { fits("null") } else { x.clone() } }
+priv fn Maker.score(mut m: Maker) -> Made {
+    if m.rng.chance(m.wrong) { return unfit(m.rng.pick(["7", "[5]", "[5,7]", "[\"x\",\"a\"]", "[]", "{}", "null", "[-1,\"a\"]"])) }
+    fits("[${m.gap()}${m.rng.below(99)}${m.gap()},${m.gap()}${m.rng.pick(TEXTS)}${m.gap()}]")
+}
+
+/// How many entries.
+priv fn Maker.size(mut m: Maker) -> u64 { m.rng.below(5) }
+
+priv fn Maker.list(mut m: Maker, parts: Vec<Made>) -> Made {
+    if m.rng.chance(m.wrong) { return unfit(m.rng.pick(["7", "true", "\"x\"", "{}", "{\"a\":1}", "null"])) }
+    let texts: Vec<str> = []
+    let left: Vec<str> = []
+    let out = fits("")
+    for i in 0..parts.len() {
+        texts.push("${m.gap()}${parts[i].text}${m.gap()}")
+        let .Some(x) = parts[i].left else {
+            out.told.push("[$i]")
+            out.short = true
+            continue
+        }
+        left.push(x.clone())
+        out.short = out.short || parts[i].short
+        out.with(parts[i], "[$i]", "[]")
+    }
+    out.text = "[${if parts.is_empty() { m.gap() } else { std.text.join(texts, ",") }}]"
+    out.left = .Some("[${std.text.join(left, ",")}]")
+    out
+}
+
+priv fn Maker.map(mut m: Maker, parts: Vec<Made>) -> Made {
+    if m.rng.chance(m.wrong) { return unfit(m.rng.pick(["7", "true", "\"x\"", "[]", "[1]", "null"])) }
+    let names: Vec<str> = [k.clone() for k in KEYS]
+    for i in 0..parts.len() { names.swap(i, i + m.rng.below(names.len() - i)) }
+    let texts: Vec<str> = []
+    let left: Vec<str> = []
+    let out = fits("")
+    for i in 0..parts.len() {
+        let name = names[i].clone()
+        texts.push(m.member(name, parts[i].text))
+        let .Some(x) = parts[i].left else {
+            out.told.push("[\"$name\"]")
+            out.short = true
+            continue
+        }
+        left.push("\"$name\":$x")
+        out.short = out.short || parts[i].short
+        out.with(parts[i], "[\"$name\"]", "[]")
+    }
+    out.text = "{${if parts.is_empty() { m.gap() } else { std.text.join(texts, ",") }}}"
+    out.left = .Some("{${std.text.join(left, ",")}}")
+    out
+}
+
+priv fn Maker.member(mut m: Maker, name: str, text: str) -> str { "${m.gap()}\"$name\"${m.gap()}:${m.gap()}$text${m.gap()}" }
+
+/// Puts a member between the others, which stay in their order.
+priv fn Maker.slip_in(mut m: Maker, mut texts: Vec<str>, text: str) {
+    let at = m.rng.below(texts.len() + 1)
+    let _ = try texts.insert(at, text.clone())
+}
+
+/// A struct, or what a variant holds, while it is made.
+priv struct SaveBody {
+    fields: Vec<SaveField> = []
+    here: Vec<SaveMember> = []
+}
+priv struct SaveField {
+    name: str
+    alias: str = ""
+    needed: bool = false
+}
+priv struct SaveMember { field: u64, name: str, value: Made }
+
+/// Another field of the type. It gives the names under which the save has it: mostly one, and also none or two.
+priv fn SaveBody.field(mut b: SaveBody, mut m: Maker, f: SaveField) -> Vec<str> {
+    b.fields.push(f.clone())
+    if m.rng.chance(if f.needed { 0.03 } else { 0.25 }) { return [] }
+    let one = [f.name.clone(), if f.alias.is_empty() { f.name.clone() } else { f.alias.clone() }]
+    if m.rng.chance(m.twice) { [m.rng.pick(one), m.rng.pick(one)] } else { [m.rng.pick(one)] }
+}
+/// The value of the field that was added last.
+priv fn SaveBody.put(mut b: SaveBody, name: str, value: Made) { b.here.push(SaveMember { field: b.fields.len() - 1, name: name.clone(), value: value.clone() }) }
+
+/// What kind of object it is.
+priv struct ObjectKind {
+    /// The member that names the variant.
+    tag: str = ""
+    /// The type refuses names that it does not know.
+    strict: bool = false
+}
+/// The object.
+priv fn SaveBody.done(mut b: SaveBody, mut m: Maker, how: ObjectKind = ObjectKind {}) -> Made {
+    for i in 0..b.here.len() { b.here.swap(i, i + m.rng.below(b.here.len() - i)) }
+    let texts: Vec<str> = [m.member(x.name, x.value.text) for x in b.here]
+    let out = fits("")
+    let left: Vec<str> = if how.tag.is_empty() { [] } else { [how.tag.clone()] }
+    let lost = false
+    for i in 0..b.fields.len() {
+        let f = b.fields[i].clone()
+        let found = false
+        for x in b.here {
+            if x.field != i { continue }
+            let place = ".${x.name}"
+            let .Some(rest) = x.value.left else {
+                // Nothing was in a `null`, so nothing is lost.
+                if x.value.text != "null" { out.told.push(place) } else { out.perhaps.push(place) }
+                continue
+            }
+            if found {
+                // It is there already.
+                out.told.push(place.clone())
+                for y in x.value.told { out.perhaps.push("$place$y") }
+                for y in x.value.perhaps { out.perhaps.push("$place$y") }
+                continue
+            }
+            found = true
+            left.push("\"${f.name}\":$rest")
+            out.with(x.value, place, place)
+            // Only the type knows whether it can do with a part of a list, and here it says no.
+            if f.needed && x.value.short { lost = true }
+        }
+        if f.needed && !found { lost = true }
+    }
+    if !how.tag.is_empty() { m.slip_in(mut texts, how.tag) }
+    let used: Vec<str> = []
+    while m.rng.chance(m.extra) {
+        let name = m.rng.pick(EXTRAS)
+        if used.contains(name) || b.fields.any({ f => f.name == name || f.alias == name }) { continue }
+        used.push(name.clone())
+        let text = m.rng.pick(JUNK)
+        let more = m.member(name, text)
+        m.slip_in(mut texts, more)
+        if how.strict { out.told.push(".$name") } else if text != "null" && text != "\"\"" && text != "[]" && text != "{}" { out.unread.push(".$name") }
+    }
+    out.text = "{${if texts.is_empty() { m.gap() } else { std.text.join(texts, ",") }}}"
+    out.left = .Some("{${std.text.join(left, ",")}}")
+    if lost { unfit(out.text) } else { out }
+}
+
+/// Something that is no struct at all.
+priv fn Maker.no_struct(mut m: Maker) -> Option<Made> { if m.rng.chance(m.wrong) { .Some(unfit(m.rng.pick(["7", "true", "\"x\"", "[]", "[1]", "null"]))) } else { .None } }
+
+priv fn Maker.floor(mut m: Maker) -> Made {
+    if m.rng.chance(m.wrong) { return unfit(m.rng.pick(["7", "true", "\"Lava\"", "[]", "{}", "null", "{\"Lava\":{}}", "{\"Lava\":{\"deep\":1}}", "\"Hole\""])) }
+    let kind = m.rng.pick(["Grass", "Sand", "Hole", "Hut"])
+    let b = SaveBody {}
+    match kind {
+        "Hole" => { for n in b.field(mut m, name: "deep", needed: true) { b.put(n, m.byte()) } }
+        "Hut" => {
+            for n in b.field(mut m, name: "rooms", needed: true) { b.put(n, m.bytes()) }
+            for n in b.field(mut m, name: "name", alias: "title") { b.put(n, m.words()) }
+        }
+        _ => return fits("\"$kind\"")
+    }
+    let x = b.done(mut m)
+    let out = fits("{${m.member(kind, x.text)}}")
+    out.with(x, ".$kind", ".$kind")
+    out.left = if x.left is .Some(rest) { .Some("{\"$kind\":$rest}") } else { .None }
+    out
+}
+priv fn Maker.bytes(mut m: Maker) -> Made { let parts = [m.byte() for _ in 0..m.size()]; m.list(parts) }
+priv fn Maker.patch(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for n in b.field(mut m, name: "width", needed: true) { b.put(n, m.count(4294967295)) }
+    for n in b.field(mut m, name: "cells", needed: true) {
+        let rows = [m.bytes() for _ in 0..m.size()]
+        b.put(n, m.list(rows))
+    }
+    for n in b.field(mut m, name: "note", alias: "text") { b.put(n, m.words()) }
+    b.done(mut m)
+}
+priv fn Maker.sign(mut m: Maker) -> Made {
+    if m.rng.chance(m.wrong) {
+        return unfit(m.rng.pick(["7", "\"Line\"", "[]", "{}", "null", "{\"type\":\"Lava\"}", "{\"at\":[1,2.5]}", "{\"at\":[1,2.5],\"type\":7}", "{\"at\":[1,2.5],\"type\":\"Lava\"}"]))
+    }
+    let kind = m.rng.pick(["Dot", "Line", "Text", "Gone"])
+    let b = SaveBody {}
+    match kind {
+        "Dot" => {
+            for n in b.field(mut m, name: "at", needed: true) { b.put(n, m.wholes()) }
+            for n in b.field(mut m, name: "body", needed: true) { b.put(n, m.patch()) }
+        }
+        "Line" => {
+            for n in b.field(mut m, name: "at") { b.put(n, m.wholes()) }
+            for n in b.field(mut m, name: "body") { b.put(n, m.bytes_by_name()) }
+        }
+        "Text" => {
+            for n in b.field(mut m, name: "at", needed: true) { b.put(n, m.words()) }
+            for n in b.field(mut m, name: "body", alias: "corps") { b.put(n, m.floor()) }
+        }
+        _ => {}
+    }
+    b.done(mut m, tag: "\"type\":\"$kind\"")
+}
+priv fn Maker.wholes(mut m: Maker) -> Made { let parts = [m.whole() for _ in 0..m.size()]; m.list(parts) }
+priv fn Maker.bytes_by_name(mut m: Maker) -> Made { let parts = [m.byte() for _ in 0..m.size()]; m.map(parts) }
+priv fn Maker.signs(mut m: Maker) -> Made { let parts = [m.sign() for _ in 0..m.size()]; m.list(parts) }
+priv fn Maker.patches(mut m: Maker) -> Made { let parts = [m.patch() for _ in 0..m.size()]; m.list(parts) }
+priv fn Maker.guest(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for n in b.field(mut m, name: "type") { b.put(n, m.words()) }
+    for n in b.field(mut m, name: "newName", alias: "oldName") { b.put(n, m.count(65535)) }
+    for n in b.field(mut m, name: "kindOf", needed: true) { b.put(n, m.floor()) }
+    for n in b.field(mut m, name: "bestTime", alias: "record") { b.put(n, m.f64()) }
+    b.done(mut m)
+}
+priv fn Maker.guests(mut m: Maker) -> Made { let parts = [m.guest() for _ in 0..m.size()]; m.map(parts) }
+priv fn Maker.on_soft(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for name in ["px", "py"] { for n in b.field(mut m, name: name.clone()) { b.put(n, m.f32()) } }
+    for n in b.field(mut m, name: "tags") { b.put(n, m.bytes()) }
+    for n in b.field(mut m, name: "hp") { b.put(n, m.byte()) }
+    b.done(mut m)
+}
+priv fn Maker.on_firm(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for n in b.field(mut m, name: "px", needed: true) { b.put(n, m.f32()) }
+    for n in b.field(mut m, name: "tags", needed: true) { b.put(n, m.bytes()) }
+    for n in b.field(mut m, name: "hp", alias: "life") { b.put(n, m.byte()) }
+    for n in b.field(mut m, name: "soft", alias: "at") { b.put(n, m.on_soft()) }
+    b.done(mut m)
+}
+priv fn Maker.strict(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for name in ["a", "b"] { for n in b.field(mut m, name: name.clone()) { b.put(n, m.byte()) } }
+    for n in b.field(mut m, name: "m") { b.put(n, m.bytes_by_name()) }
+    b.done(mut m, strict: true)
+}
+priv fn Maker.brief(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for n in b.field(mut m, name: "cells") { b.put(n, m.bytes()) }
+    for n in b.field(mut m, name: "name") { b.put(n, m.words()) }
+    for n in b.field(mut m, name: "wide") { b.put(n, m.byte()) }
+    b.done(mut m)
+}
+priv fn Maker.stock(mut m: Maker) -> Made {
+    if m.no_struct() is .Some(x) { return x }
+    let b = SaveBody {}
+    for n in b.field(mut m, name: "prices", needed: true) {
+        let parts = [m.patch() for _ in 0..m.size()]
+        b.put(n, m.map(parts))
+    }
+    for n in b.field(mut m, name: "news", needed: true, alias: "olds") {
+        let parts = [m.bytes() for _ in 0..m.size()]
+        b.put(n, m.map(parts))
+    }
+    for n in b.field(mut m, name: "last") {
+        let x = m.score()
+        b.put(n, m.maybe(x))
+    }
+    b.done(mut m)
+}
+priv fn Maker.everything(mut m: Maker) -> Made {
+    let b = SaveBody {}
+    for n in b.field(mut m, name: "wins") { b.put(n, m.count(4294967295)) }
+    for n in b.field(mut m, name: "low") { b.put(n, m.whole()) }
+    for n in b.field(mut m, name: "ratio") { b.put(n, m.f64()) }
+    for n in b.field(mut m, name: "name") { b.put(n, m.words()) }
+    for n in b.field(mut m, name: "floor") { b.put(n, m.floor()) }
+    for n in b.field(mut m, name: "patch") {
+        let x = m.patch()
+        b.put(n, m.maybe(x))
+    }
+    for n in b.field(mut m, name: "signs") {
+        let parts = [m.signs() for _ in 0..m.size()]
+        b.put(n, m.map(parts))
+    }
+    for n in b.field(mut m, name: "guests") {
+        let parts = [m.guests() for _ in 0..m.size()]
+        b.put(n, m.list(parts))
+    }
+    for n in b.field(mut m, name: "stock") {
+        let x = m.stock()
+        b.put(n, m.maybe(x))
+    }
+    for n in b.field(mut m, name: "soft") { b.put(n, m.on_soft()) }
+    for n in b.field(mut m, name: "firm") {
+        let x = m.on_firm()
+        b.put(n, m.maybe(x))
+    }
+    for n in b.field(mut m, name: "bare") { b.put(n, m.bytes()) }
+    for n in b.field(mut m, name: "brief") {
+        let x = m.brief()
+        b.put(n, m.maybe(x))
+    }
+    for n in b.field(mut m, name: "scores") {
+        let parts = [m.score() for _ in 0..m.size()]
+        b.put(n, m.map(parts))
+    }
+    for n in b.field(mut m, name: "patches", alias: "grids") {
+        let parts = [m.patches() for _ in 0..m.size()]
+        b.put(n, m.map(parts))
+    }
+    for n in b.field(mut m, name: "deep") {
+        let parts = [m.deep() for _ in 0..m.size()]
+        b.put(n, m.map(parts))
+    }
+    for n in b.field(mut m, name: "any") {
+        let x = fits(m.rng.pick(JUNK))
+        b.put(n, x)
+    }
+    b.done(mut m)
+}
+priv fn Maker.deep(mut m: Maker) -> Made { let parts = [m.bytes_by_name() for _ in 0..m.size()]; m.map(parts) }
+
+// The judge.
+
+/// The different ones, in one order, without a point in front.
+priv fn sorted(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in all {
+        let name = if x.starts_with(".") { x[1..x.len()].clone() } else { x.clone() }
+        if !out.contains(name) { out.push(name) }
+    }
+    out.sort()
+    out
+}
+
+/// What is wrong with the way `made` is read. Empty when nothing is.
+priv fn judge<T: std.Json + std.Eq + std.Show>(made: Made) -> str {
+    let text = made.text.clone()
+    let m = mend<T>(text)
+    let want: Option<T> = .None
+    if made.left is .Some(x) {
+        match try std.json.decode<T>(x) {
+            .Ok(value) => want = .Some(move value)
+            .Err(e) => return "this test is wrong about $text: $x is no such value at ${e.at}"
+        }
+    }
+    let to_tell: Vec<str> = if want.is_some() { sorted(made.told) } else { [""] }
+    let perhaps = sorted(made.perhaps)
+    let told = sorted([x.place.clone() for x in m.misfits if to_tell.contains(x.place) || !perhaps.contains(x.place)])
+    let most = text.len() * levels(text) * EACH_LEVEL + ONCE
+    if m.damaged || m.value != want { return "it gives ${m.value}\nand not $want\nfor $text" }
+    if told != to_tell { return "it tells of $told\nand not of $to_tell\nfor $text" }
+    if m.work > most { return "it reads ${m.work} bytes and not $most\nfor $text" }
+    let .Some(x) = m.value else { return "" }
+    let all = unread_in<T>(m.text, std.json.encode(x)).0
+    let unread = sorted([u.kind.clone() for u in all if u.line.ends_with("is not read")])
+    let other = sorted([u.kind.clone() for u in all if !u.line.ends_with("is not read")])
+    if unread != sorted(made.unread) { return "it does not read $unread\nand not ${sorted(made.unread)}\nfor $text" }
+    if other != sorted(made.other) { return "it reads another number in $other\nand not in ${sorted(made.other)}\nfor $text" }
+    ""
+}
+
+test "of a save with faults anywhere all is left that fits, and all else is told" (seed: u64) {
+    let m = Maker { rng: Rng.seeded(seed), wrong: 0.0, twice: 0.0, extra: 0.0, spaced: false }
+    for _ in 0..5 {
+        m.wrong = m.rng.pick([0.01, 0.03, 0.06, 0.15])
+        m.twice = m.rng.pick([0.0, 0.0, 0.0, 0.1])
+        m.extra = m.rng.pick([0.0, 0.0, 0.1, 0.3])
+        m.spaced = m.rng.chance(0.3)
+        assert judge<Everything>(m.everything()) == ""
+        assert judge<Strict>(m.strict()) == ""
+        assert judge<Vec<Sign>>(m.signs()) == ""
+        assert judge<Map<str, Guest>>(m.guests()) == ""
+        let stocks = [m.stock() for _ in 0..m.size()]
+        assert judge<Map<str, Stock>>(m.map(stocks)) == ""
+        let floors = [m.floor() for _ in 0..m.size()]
+        assert judge<Vec<Floor>>(m.list(floors)) == ""
+        let spots = [m.on_firm() for _ in 0..m.size()]
+        assert judge<Vec<OnFirm>>(m.list(spots)) == ""
+        let patches = [m.patches() for _ in 0..m.size()]
+        assert judge<Map<str, Vec<Patch>>>(m.map(patches)) == ""
+    }
+}

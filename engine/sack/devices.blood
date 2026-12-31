@@ -80,6 +80,10 @@ pub struct SaveEntry {
 pub struct Save {
     priv entries: Vec<SaveEntry> = []
     priv changed: Vec<str> = []
+    /// Keys that this run of the game has written, so what is there is in its own form.
+    priv own: Vec<str> = []
+    /// Lines for `cx.problems`, which a `Save` cannot reach.
+    priv notes: Vec<str> = []
     /// The shape of the world that runs. A saved run has its own in front.
     priv shape: u64 = 0
     priv keeping: Vec<str> = []
@@ -87,15 +91,37 @@ pub struct Save {
     priv trouble: str = ""
 }
 
-/// The saved value, or `.None` when the key is missing or holds something else.
+/// The saved value, or `.None` when the key is missing: `cx.save.read<Profile>("profile") ?? Profile {}`.
+///
+/// A save from an older version of the game is read as far as the type goes. A field that is new gets its default, a
+/// field that is gone is passed over, and a number may have grown. A value that does not fit, such as a variant that is
+/// gone or a number that is too large, costs its own field and no more: that one gets its default, and an entry of a list
+/// or of a map is left out. A field with another name reads the old one with `@std.Json(alias: "wins")`.
+///
+/// A field without a default is needed whole. So leave the defaults out where parts must fit together, as the width and
+/// the cells of a grid do: when one of them does not fit, all of that struct is not read. `.None` comes when the type
+/// itself has such a field.
+///
+/// A menu may read in every frame. A save that fits takes as long as plain JSON, and one that does not a few times as long,
+/// until the game writes it anew.
 pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T> {
-    for e in s.entries {
-        if e.key == key { return (try std.json.decode<T>(e.text)).ok() }
-    }
+    for e in s.entries { if e.key == key { return mend<T>(e.text).value } }
     .None
 }
 
-pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T) { s.put(key, std.json.encode(value)) }
+/// Saves a value. The host stores it after the frame.
+///
+/// When the save that is there has something that `T` does not read, a copy of it stays as `profile/old`, and the next one
+/// as `profile/old2`, up to five. `read` reads them like any other key. The first one stays for ever, and of the others the
+/// newest four. So the names from `profile/old` to `profile/old5` belong to the engine. What did not fit is in
+/// `cx.problems`. `old_save` finds all of it in a test, before a player does.
+pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T) {
+    if !s.own.contains(key) {
+        s.own.push(key.clone())
+        set_aside<T>(mut s, key)
+    }
+    s.put(key, std.json.encode(value))
+}
 
 /// Keeps `text`, which is JSON.
 fn Save.put(mut s: Save, key: str, text: str) {
@@ -115,7 +141,11 @@ pub const AWAY_KEY: str = "sack/away"
 /// Seconds since the save data was last written, as the host found it at the start. 0 in the first run. A game reads no
 /// clock, so this is how an idle game knows what grew while nobody looked. Write something as the window closes, or it
 /// counts from the save before. In a test: `sack.headless(saves: [sack.SaveEntry { key: sack.AWAY_KEY, text: "3600" }])`.
-pub fn Save.away(s: Save) -> f64 { std.f64.max(s.read<f64>(AWAY_KEY) ?? 0.0, 0.0) }
+pub fn Save.away(s: Save) -> f64 { std.f64.max((try std.json.decode<f64>(s.text_of(AWAY_KEY))).ok() ?? 0.0, 0.0) }
+
+/// What was wrong with the file of the saves at this start, in words, and where a copy of it is. Empty when it was whole.
+/// The rest of the file is read all the same. A game that its author does not watch can tell its player.
+pub fn Save.damage(s: Save) -> str { (try std.json.decode<str>(s.text_of(DAMAGE_KEY))).ok() ?? "" }
 
 /// Saves the whole run under `key`, as it is after this frame: `save.keep_run("slot 1")`. The host stores it
 /// with the other save data. When it cannot be saved, `run_trouble` says why. A run that `resume_run` goes on with in
@@ -123,7 +153,7 @@ pub fn Save.away(s: Save) -> f64 { std.f64.max(s.read<f64>(AWAY_KEY) ?? 0.0, 0.0
 ///
 /// It is for going on where the player stopped, and not for progress: a new version of the game with another
 /// component cannot read it. What has to outlive a version goes into `write`, where a field that an old save lacks gets
-/// its default value.
+/// its default value. When something else is saved under `key`, a copy of that stays, as with `write`.
 pub fn Save.keep_run(mut s: Save, key: str) { if !s.keeping.contains(key) { s.keeping.push(key.clone()) } }
 
 /// Goes on with the run that `keep_run` saved under `key`, after this frame: in `start`, or when a menu asks. The save
@@ -140,6 +170,10 @@ pub fn Save.has_run(s: Save, key: str) -> bool {
     for e in s.entries { if e.key == key { return e.text.starts_with("\"$RUN_MARK${s.shape}:") } }
     false
 }
+
+/// Whether there is a run under `key` that another version of the game saved, so that this one cannot go on with it:
+/// `if save.has_old_run("slot 1") { v.text("Your last run is from an older version.") }`.
+pub fn Save.has_old_run(s: Save, key: str) -> bool { s.entries.any({ e => e.key == key && is_run(e.text) }) && !s.has_run(key) }
 
 /// Why the last `keep_run` or `resume_run` did not work, or that there is a run which another version of the game
 /// saved. Empty when all is well.
@@ -180,6 +214,7 @@ priv fn run_as_json(shape: u64, bytes: [u8]) -> str {
 /// anything is saved, and stays as it is. A new timer for an autosave fires in the first step, so without that the run
 /// from yesterday would be gone.
 priv fn save_or_resume<G: World>(mut world: G, mut cx: Ctx) {
+    for line in move std.mem.take(mut cx.save.notes) { cx.problems.note("sack", line) }
     let keys = std.mem.take(mut cx.save.keeping)
     let resuming = std.mem.take(mut cx.save.resuming)
     // Also a run of another version: it cannot go on, and it is not for this frame to delete it.
@@ -203,6 +238,11 @@ priv fn save_runs<G: World>(world: G, mut cx: Ctx, keys: Vec<str>) {
         .Ok(bytes) => {
             let text = run_as_json(cx.save.shape, bytes)
             for key in keys {
+                let there = cx.save.text_of(key)
+                if !there.is_empty() && !is_run(there) {
+                    let place = cx.save.keep_copy(key, there)
+                    cx.problems.note("sack", "`keep_run` has saved a run under `$key`, where something else was saved. What was there is kept as `$place`")
+                }
                 for e in cx.save.entries {
                     if e.key == key && is_run(e.text) && !cx.save.has_run(key) { cx.problems.note("sack", "${foreign_run(key)}, and `keep_run` has saved over it. Ask `save.run_trouble()` first, and keep what has to outlive a version with `save.write`") }
                 }

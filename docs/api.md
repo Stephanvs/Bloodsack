@@ -61,7 +61,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 131 types and 338 functions, in the namespace `sack`.
+Every game has it. These are its 133 types and 344 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -101,6 +101,7 @@ Every game has it. These are its 131 types and 338 functions, in the namespace `
 | `host` | The platform boundary |
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
+| `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 
 ## `marks.blood`: The derives that say what a type is
 
@@ -2531,8 +2532,27 @@ pub struct Save {
     // private state
 }
 
-/// The saved value, or `.None` when the key is missing or holds something else.
+/// The saved value, or `.None` when the key is missing: `cx.save.read<Profile>("profile") ?? Profile {}`.
+///
+/// A save from an older version of the game is read as far as the type goes. A field that is new gets its default, a
+/// field that is gone is passed over, and a number may have grown. A value that does not fit, such as a variant that is
+/// gone or a number that is too large, costs its own field and no more: that one gets its default, and an entry of a list
+/// or of a map is left out. A field with another name reads the old one with `@std.Json(alias: "wins")`.
+///
+/// A field without a default is needed whole. So leave the defaults out where parts must fit together, as the width and
+/// the cells of a grid do: when one of them does not fit, all of that struct is not read. `.None` comes when the type
+/// itself has such a field.
+///
+/// A menu may read in every frame. A save that fits takes as long as plain JSON, and one that does not a few times as long,
+/// until the game writes it anew.
 pub fn Save.read<T: std.Json>(s: Save, key: str) -> Option<T>
+
+/// Saves a value. The host stores it after the frame.
+///
+/// When the save that is there has something that `T` does not read, a copy of it stays as `profile/old`, and the next one
+/// as `profile/old2`, up to five. `read` reads them like any other key. The first one stays for ever, and of the others the
+/// newest four. So the names from `profile/old` to `profile/old5` belong to the engine. What did not fit is in
+/// `cx.problems`. `old_save` finds all of it in a test, before a player does.
 pub fn Save.write<T: std.Json>(mut s: Save, key: str, value: T)
 
 /// The key under which a host tells how long the game was away. It is with the saves, so a recording has it too.
@@ -2543,13 +2563,17 @@ pub const AWAY_KEY: str = "sack/away"
 /// counts from the save before. In a test: `sack.headless(saves: [sack.SaveEntry { key: sack.AWAY_KEY, text: "3600" }])`.
 pub fn Save.away(s: Save) -> f64
 
+/// What was wrong with the file of the saves at this start, in words, and where a copy of it is. Empty when it was whole.
+/// The rest of the file is read all the same. A game that its author does not watch can tell its player.
+pub fn Save.damage(s: Save) -> str
+
 /// Saves the whole run under `key`, as it is after this frame: `save.keep_run("slot 1")`. The host stores it
 /// with the other save data. When it cannot be saved, `run_trouble` says why. A run that `resume_run` goes on with in
 /// the same frame is not saved over.
 ///
 /// It is for going on where the player stopped, and not for progress: a new version of the game with another
 /// component cannot read it. What has to outlive a version goes into `write`, where a field that an old save lacks gets
-/// its default value.
+/// its default value. When something else is saved under `key`, a copy of that stays, as with `write`.
 pub fn Save.keep_run(mut s: Save, key: str)
 
 /// Goes on with the run that `keep_run` saved under `key`, after this frame: in `start`, or when a menu asks. The save
@@ -2561,6 +2585,10 @@ pub fn Save.resume_run(mut s: Save, key: str)
 /// then, and `start` may ask too. A run from before a component was changed does not count. `run_trouble` names it, and
 /// `resume_run` would say what changed.
 pub fn Save.has_run(s: Save, key: str) -> bool
+
+/// Whether there is a run under `key` that another version of the game saved, so that this one cannot go on with it:
+/// `if save.has_old_run("slot 1") { v.text("Your last run is from an older version.") }`.
+pub fn Save.has_old_run(s: Save, key: str) -> bool
 
 /// Why the last `keep_run` or `resume_run` did not work, or that there is a run which another version of the game
 /// saved. Empty when all is well.
@@ -3014,4 +3042,51 @@ pub const Color.YELLOW: Color = Color { r: 0.95, g: 0.85, b: 0.2, a: 1.0 }
 pub const Color.GREEN: Color = Color { r: 0.25, g: 0.75, b: 0.3, a: 1.0 }
 pub const Color.BLUE: Color = Color { r: 0.2, g: 0.4, b: 0.9, a: 1.0 }
 pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color
+```
+
+## `old_saves.blood`: Save data that another version of the game wrote, and save data that is damaged
+
+```blood
+/// The save data as the text of a `saves.json`: for a test of the next version, see `old_save`.
+pub fn Save.file(s: Save) -> str
+
+/// What `old_save` may pass over.
+pub struct OldSave {
+    /// Fields that the type no longer has on purpose: `gone: ["combo", "bag[].weight"]`. `[]` stands for every entry of a
+    /// list or of a map.
+    pub gone: Vec<str> = []
+}
+
+/// Whether a `saves.json` from an older version of the game can still be read, for a test:
+///
+/// ```
+/// test "a player of 1.0 keeps their progress" { assert sack.old_save<Profile>(V1_0, "profile") == "" }
+/// ```
+///
+/// `V1_0` is the text of the file, as a constant in the tests. It is empty when all of the value under `key` is read.
+/// Otherwise it has a line for each value that does not fit, and for each that the type does not know. So a field that
+/// was renamed is found here, and a player would only see that their progress is gone.
+pub fn old_save<T: std.Json>(saves: str, key: str, how: OldSave = OldSave {}) -> str
+
+/// The names and kinds of all that a `saves.json` holds, one line for each and in order: `profile.bag[].name: text`. Two
+/// versions of a game that save the same have the same form, whatever the values are.
+pub fn save_form(saves: str) -> str
+
+/// The key under which a host tells that the file with the saves was damaged. `cx.problems` shows it in the first frame.
+pub const DAMAGE_KEY: str = "sack/damage"
+
+/// What could be read of a file with saves.
+pub struct Salvage {
+    pub entries: Vec<SaveEntry> = []
+    /// What is wrong with the rest, in words. Empty when the file is whole.
+    pub broken: Vec<str> = []
+}
+
+/// Reads the bytes of a `saves.json`, for a host. When the file is cut off or has broken characters, each entry that is
+/// whole is still read. One in which only characters are broken is read with `U+FFFD` in their place.
+///
+/// A key that is there twice gives one entry. A whole one counts before one with broken characters. Of two whole ones in one
+/// list the later one counts. What stands behind the end of the list only fills in what is missing: a shorter file over a
+/// longer one leaves the end of the old one there. The host keeps a copy of such a file before it writes a new one.
+pub fn salvage(bytes: [u8]) -> Salvage
 ```
