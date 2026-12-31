@@ -63,7 +63,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 136 types and 360 functions, in the namespace `sack`.
+Every game has it. These are its 136 types and 363 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1724,6 +1724,9 @@ pub struct Trial {
     /// The asset folder, as in `Headless.files`. With one, the game gets past its loading screen, and a file that it
     /// asks for and that is not there is named.
     pub files: Map<str, Vec<u8>> = Map.new()
+    /// How many people play it: the first at the keyboard, and each other one with a gamepad. For a game for several, as in
+    /// `sack.try_game<Boats>(players: 4)`.
+    pub players: u64 = 1
 }
 
 /// Plays the game with random keys, pointer, sticks and frame times, and says what is wrong, one line
@@ -1840,6 +1843,12 @@ pub fn Rng.below(mut r: Rng, n: u64) -> u64
 /// A number in `[0, 1)`.
 pub fn Rng.unit(mut r: Rng) -> f32
 pub fn Rng.range(mut r: Rng, lo: f32, hi: f32) -> f32
+
+/// A place in a circle around the middle, each as likely as any other: `at.add(rng.in_circle(3.0))`.
+pub fn Rng.in_circle(mut r: Rng, radius: f32) -> math.Vec2
+
+/// `in_circle` for a ball.
+pub fn Rng.in_ball(mut r: Rng, radius: f32) -> math.Vec3
 
 /// True as often as `p` says: `rng.chance(0.3)` in 3 of 10 calls. 0 is never, and 1 is always.
 pub fn Rng.chance(mut r: Rng, p: f32) -> bool
@@ -2686,7 +2695,16 @@ pub struct Camera2 {
     pub pos: math.Vec2 = math.Vec2.ZERO
     /// The view in pixels, kept by the engine.
     pub view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
+    /// What `fit` shows, kept by the engine. Zero for a game that sets `zoom` itself.
+    pub fits: math.Vec2 = math.Vec2.ZERO
 }
+
+/// Shows an area of this size, in units of the world, as large as it can be with all of it in the picture. `target` is in
+/// its middle. Once is enough: when the window gets another size the engine fits it anew, until the game sets `zoom`
+/// itself. A call in each frame does the same. A size that is not above 0 changes nothing.
+///
+/// `cx.camera.fit(math.Vec2.new(32.0, 18.0))`
+pub fn Camera2.fit(mut c: Camera2, size: math.Vec2)
 
 /// From view pixels (`+Y` down) to the world (`+Y` up).
 pub fn Camera2.to_world(c: Camera2, pixel: math.Vec2) -> math.Vec2

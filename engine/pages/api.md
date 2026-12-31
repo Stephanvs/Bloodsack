@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 8 types and 25
+The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 25
 functions of the package, in the namespace `pages`.
 
 | File | What it holds |
@@ -48,8 +48,9 @@ pub fn Front.new() -> Front
 /// - **Loading.** The loading page opens before the title and before every new game, until `look.loading` is whole. A
 /// load of less than 0.4 seconds shows no bar, and a bar stays for 0.6 seconds, so nothing flashes. Whatever loads
 /// stands in `update`, because `fixed_update` stands still.
-/// - **The end page** takes no answer in its first 0.4 seconds, because the player may still be pressing a button of
-/// the game. Nor does the title in a game without an end page, or the pause that opens because a gamepad is gone.
+/// - **The end page** takes no answer until nobody has pressed anything for 0.4 seconds, because the players may still be
+/// pressing a button of the game. After 2 seconds it takes any. So do the title in a game without an end page, and the pause
+/// that opens because a gamepad is gone.
 /// - **Several players.** With `look.players` above 1 each joins with a button on the page after the title. Whoever pressed
 /// Play is in already. When somebody's gamepad goes away the pause opens and asks for it. The same one has its place again as
 /// soon as it is back, and another one takes it with A, Enter or Space while the page asks. The press with which somebody sits
@@ -98,7 +99,9 @@ pub fn Front.page(f: Front) -> Page
 /// Ends the game that is played, and says how: `if won { w.front.end("Every coin is yours") }`. Call it before
 /// `show`, and the time stands still at once. Calling it again while the end page is open changes nothing. When the
 /// player has just opened the pause, the end page comes as soon as they go back. The words may be a key of the texts.
-pub fn Front.end(mut f: Front, words: str)
+///
+/// `w.front.end("Orange wins with 15", note: "Green was 1 short")` puts a line below them, in place of `look.note`.
+pub fn Front.end(mut f: Front, words: str, how: Ending = Ending {})
 
 /// Opens a page, for a button of the game's own. `.Settings` lead back to the page that was open. `.Loading` covers a
 /// game that needs more files for its next level, and leads back to the game. Call it before `show`, and the time stands
@@ -110,7 +113,7 @@ pub fn Front.open(mut f: Front, page: Page)
 pub fn Front.seen(mut f: Front, mut cx: sack.Ctx, look: Look) -> Seen
 
 /// Does what a page asks for. `show` calls it, and so does a game that uses one page by itself or builds one of its
-/// own. In its first 0.4 seconds the end page leads nowhere.
+/// own. The end page leads nowhere while the players still press buttons of the game, for at most 2 seconds.
 pub fn Front.answer(mut f: Front, mut cx: sack.Ctx, a: Ask)
 ```
 
@@ -154,6 +157,9 @@ pub struct Look {
     /// `front.players()` says who they are: `JUMP.pressed(cx.input.of(p))`. The settings have the buttons of each. It may be
     /// another number on another day: `Play` takes the one of its moment.
     pub players: u64 = 1
+    /// The colour of each player in the game, which then marks them on the pages: who plays, whose pause it is, and whose
+    /// buttons.
+    pub colors: Vec<sack.Color> = []
     /// How many have to be there before a game begins.
     pub least_players: u64 = 1
     /// The settings have a slider for music. The game plays it as loud as `front.settings.music`.
@@ -176,6 +182,9 @@ pub struct Look {
     /// before `show` to know which one is open.
     pub own: Vec<Page> = []
 }
+
+/// What the end page says besides its words.
+pub struct Ending { pub note: str = "" }
 
 /// How far the files of a game are.
 pub struct Loading {
@@ -227,6 +236,7 @@ pub struct Seen {
     pub settings: Settings
     /// What `front.end` was given.
     pub words: str
+    pub note: str
     /// The codes of the languages that the game has.
     pub languages: Vec<str>
     /// What the player wants to do and is asked about, when `look.lost` has something to say.

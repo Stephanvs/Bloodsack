@@ -1,0 +1,263 @@
+/// Magpies: two to four birds at one screen carry shiny things to their nests. A peck, and the other one drops
+/// everything.
+///
+/// It is written to be copied. From top to bottom it says what there is, what happens in a step, and what shows.
+/// `input.of(bird.player)` is all that makes it a game for several, and `engine/pages` has the page on which they join.
+/// To try it alone: `blood run magpies.main -- --players 2`. F7 hands the keyboard to the next bird.
+namespace magpies
+
+pub const PECK: sack.Action = sack.Action { name: "peck", buttons: [.Space, .PadSouth] }
+
+/// Seconds in a round, and between two golden things in the middle.
+pub const ROUND: f32 = 100.0
+const GOLDEN: f32 = 22.0
+
+/// Half the size of the meadow, in metres. All of it is always in the picture.
+const HALF: math.Vec2 = math.Vec2 { x: 16.0, y: 9.0 }
+/// Where the clock lies on the ground, so that it hides no bird.
+const CLOCK: math.Vec2 = math.Vec2 { x: 0.0, y: 7.2 }
+
+/// The nest, the colour and the name of each bird, in the order in which the players joined. The colours differ for
+/// colour-blind eyes too.
+const NESTS: [math.Vec2; 4] = [
+    math.Vec2 { x: -13.0, y: -5.5 }, math.Vec2 { x: 13.0, y: 5.5 }, math.Vec2 { x: 13.0, y: -5.5 }, math.Vec2 { x: -13.0, y: 5.5 }
+]
+const COLORS: [sack.Color; 4] = [
+    sack.Color { r: 0.35, g: 0.7, b: 0.95, a: 1.0 }, sack.Color { r: 0.95, g: 0.6, b: 0.1, a: 1.0 }
+    sack.Color { r: 0.1, g: 0.75, b: 0.55, a: 1.0 }, sack.Color { r: 0.95, g: 0.55, b: 0.8, a: 1.0 }
+]
+const NAMES: [str; 4] = ["Blue", "Orange", "Green", "Pink"]
+
+@derive(Copy, sack.Component)
+pub struct Bird {
+    pub player: sack.Player
+    pub nest: math.Vec2
+    /// How much it carries, and how much lies in its nest.
+    pub carries: u64 = 0
+    pub home: u64 = 0
+    /// Where the beak points.
+    pub ahead: math.Vec2 = math.Vec2 { x: 1.0, y: 0.0 }
+    /// It darts forward while the first runs, and cannot do it again before the second has ended.
+    pub darts: sack.Timer = sack.Timer.new()
+    pub rests: sack.Timer = sack.Timer.new()
+    /// It has pecked once, so it needs no hint any more.
+    pub knows: bool = false
+}
+
+/// Something that a magpie wants. A golden one is worth five.
+@derive(Copy, sack.Component)
+pub struct Shiny { pub worth: u64 = 1 }
+
+@derive(sack.Entity)
+pub struct BirdKind { pub transform: sack.Transform2, pub velocity: sack.Velocity2 = sack.Velocity2 {}, pub bird: Bird }
+
+@derive(sack.Entity)
+pub struct ShinyKind { pub transform: sack.Transform2, pub shiny: Shiny = Shiny {} }
+
+@derive(Copy, sack.Dump)
+pub struct Round { pub left: f32 = ROUND, pub golden: u64 = 0, pub next: sack.Timer = sack.Timer.new() }
+
+@derive(sack.World)
+pub struct Magpies {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub velocity: sack.Store<sack.Velocity2> = sack.Store.new()
+    pub bird: sack.Store<Bird> = sack.Store.new()
+    pub shiny: sack.Store<Shiny> = sack.Store.new()
+    pub new_birds: sack.Spawns<BirdKind> = sack.Spawns.new()
+    pub new_shinies: sack.Spawns<ShinyKind> = sack.Spawns.new()
+    pub round: Round = Round {}
+    /// The title, who plays, the pause, the settings and the end.
+    pub front: pages.Front
+}
+
+/// A new round, with a bird for everybody who has joined.
+fn fresh(move front: pages.Front) -> Magpies {
+    let w = Magpies { front }
+    for p in w.front.players() {
+        let nest = NESTS[p.number]
+        w.new_birds.add(BirdKind { transform: sack.Transform2.at(nest), bird: Bird { player: p, nest, ahead: nest.scale(-1.0).normalize_or_zero() } })
+    }
+    w
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Magpies, mut cx: sack.Ctx) }
+
+/// Each bird listens to its own player. The more it carries, the slower it is.
+@derive(System)
+fn fly(mut velocity: sack.Store<sack.Velocity2>, mut bird: sack.Store<Bird>, input: sack.Input, time: sack.Time) {
+    sack.both(mut velocity, mut bird) { _, mut v, mut b =>
+        let mine = input.of(b.player)
+        let way = mine.move_dir()
+        if way != math.Vec2.ZERO { b.ahead = way.normalize_or_zero() }
+        if PECK.pressed(mine) && !b.rests.running(time) {
+            b.darts.start(time, 0.16)
+            b.rests.start(time, 0.7)
+            b.knows = true
+        }
+        v.linear = if b.darts.running(time) { b.ahead.scale(26.0) } else { way.scale(10.0 / (1.0 + 0.1 * b.carries.to_f32())) }
+    }
+}
+
+@derive(System)
+fn stay_in_the_meadow(mut transform: sack.Store<sack.Transform2>, bird: sack.Store<Bird>) {
+    sack.each2(mut transform, bird) { _, mut t, _ => t.pos = inside(t.pos) }
+}
+
+/// Whoever is hit by a bird that darts drops everything, and only that player feels it in their hands.
+@derive(System)
+fn peck(
+    mut bird: sack.Store<Bird>, mut new_shinies: sack.Spawns<ShinyKind>, mut haptics: sack.Haptics, mut rng: sack.Rng
+    transform: sack.Store<sack.Transform2>, time: sack.Time
+) {
+    let beaks: Vec<(sack.Player, math.Vec2)> = []
+    sack.read2(bird, transform) { _, b, t => if b.darts.running(time) { beaks.push((b.player, t.pos)) } }
+    sack.each2(mut bird, transform) { _, mut b, t =>
+        if b.carries == 0 || !beaks.any({ x => x.0 != b.player && x.1.distance(t.pos) < 1.3 }) { return }
+        for _ in 0..b.carries {
+            new_shinies.add(ShinyKind { transform: sack.Transform2.at(inside(t.pos.add(rng.in_circle(3.5)))) })
+        }
+        b.carries = 0
+        haptics.rumble(high: 0.8, seconds: 0.25, player: b.player)
+    }
+}
+
+/// A place in the meadow, for one that may lie outside.
+fn inside(at: math.Vec2) -> math.Vec2 { math.Vec2.new(std.num.clamp(at.x, 1.0 - HALF.x, HALF.x - 1.0), std.num.clamp(at.y, 1.0 - HALF.y, HALF.y - 1.0)) }
+
+/// A bird takes along what it flies over, and lays everything down in its nest.
+@derive(System)
+fn gather(mut bird: sack.Store<Bird>, mut kills: sack.Kills, transform: sack.Store<sack.Transform2>, shiny: sack.Store<Shiny>) {
+    sack.each2(mut bird, transform) { _, mut b, t =>
+        sack.read2(shiny, transform) { e, s, at =>
+            if at.pos.distance(t.pos) < 0.9 && !kills.has(e) {
+                kills.add(e)
+                b.carries += s.worth
+            }
+        }
+        if t.pos.distance(b.nest) < 1.6 {
+            b.home += b.carries
+            b.carries = 0
+        }
+    }
+}
+
+/// The clock runs, and new things fall into the meadow. Now and then a golden one in the middle calls everybody together.
+@derive(System)
+fn rain(mut round: Round, mut new_shinies: sack.Spawns<ShinyKind>, mut rng: sack.Rng, shiny: sack.Store<Shiny>, time: sack.Time) {
+    round.left -= time.dt
+    if round.next.every(time, 0.7) && shiny.len() < 12 {
+        new_shinies.add(ShinyKind { transform: sack.Transform2.at(math.Vec2.new(rng.range(-9.0, 9.0), rng.range(-7.0, 5.0))) })
+    }
+    let due = ((ROUND - round.left) / GOLDEN).to_u64()
+    if due > round.golden {
+        round.golden = due
+        new_shinies.add(ShinyKind { transform: sack.Transform2.at(math.Vec2.ZERO), shiny: Shiny { worth: 5 } })
+    }
+}
+
+/// Who has won, and by how little the next one has not.
+fn result(bird: sack.Store<Bird>) -> (str, str) {
+    let all: Vec<Bird> = []
+    sack.read(bird) { _, b => all.push(b) }
+    if all.len() < 2 { return ("", "") }
+    all.sort_by { a, b => b.home.cmp(a.home) }
+    let (first, second) = (all[0], all[1])
+    let (winner, next) = (NAMES[first.player.number], NAMES[second.player.number])
+    if first.home == second.home { return ("Nobody wins", "$winner and $next have ${first.home} each") }
+    ("$winner wins with ${first.home}", "$next was ${first.home - second.home} short")
+}
+
+/// What stands beside each nest: where that is in the picture, and whether the player still needs the hint.
+struct Beside { player: sack.Player, at: math.Vec2, knows: bool }
+
+fn show(mut w: Magpies, mut cx: sack.Ctx) {
+    if w.round.left <= 0.0 {
+        let (words, close) = result(w.bird)
+        w.front.end(words, note: close)
+    }
+    let beside: Vec<Beside> = []
+    sack.read(w.bird) { _, b => beside.push(Beside { player: b.player, at: cx.camera.to_view(b.nest.sub(math.Vec2.new(0.0, 2.3))), knows: b.knows }) }
+    let look = pages.Look {
+        title: "Magpies", line: "Carry shiny things to your nest. A peck, and the other one drops everything."
+        players: 4, least_players: 2, actions: [PECK], colors: COLORS.to_vec()
+    }
+    let _ = w.front.show<()>(mut cx, look) { mut v =>
+        for b in beside { if !b.knows { v.over(.Some(b.at)) { mut v => v.text("${v.hint(PECK, player: b.player)} peck") } } }
+    }
+    if w.front.begins() { w = fresh(w.front.take()) }
+}
+
+impl sack.Game for Magpies {
+    fn start(mut cx: sack.Ctx) -> Magpies {
+        cx.window.title = "Magpies"
+        cx.window.pause_unfocused = true
+        // All of the meadow is in the picture, whatever size the window has.
+        cx.camera.fit(HALF.scale(2.0))
+        fresh(pages.Front.new())
+    }
+
+    fn fixed_update(mut w: Magpies, mut cx: sack.Ctx) {
+        System_for_fly(mut w, mut cx)
+        sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
+        System_for_stay_in_the_meadow(mut w, mut cx)
+        System_for_peck(mut w, mut cx)
+        System_for_gather(mut w, mut cx)
+        System_for_rain(mut w, mut cx)
+    }
+
+    fn update(mut w: Magpies, mut cx: sack.Ctx) { show(mut w, mut cx) }
+
+    fn draw(w: Magpies, mut cx: sack.Ctx) {
+        System_for_draw_meadow(w, mut cx)
+        System_for_draw_birds(w, mut cx)
+    }
+}
+
+@derive(System)
+fn draw_meadow(mut scene: sack.Scene, bird: sack.Store<Bird>, shiny: sack.Store<Shiny>, transform: sack.Store<sack.Transform2>, round: Round) {
+    scene.background = sack.Color.rgb(0.2, 0.34, 0.22)
+    sack.read(bird) { _, b =>
+        let color = COLORS[b.player.number]
+        scene.shape(sack.Shape2.circle(b.nest, 1.6), color: color)
+        scene.shape(sack.Shape2.circle(b.nest, 1.35), color: sack.Color.rgb(0.25, 0.18, 0.12))
+        scene.text("${b.home}", b.nest, color: color, size: 1.4, layer: 1)
+    }
+    let seconds = std.f32.ceil(std.num.max(round.left, 0.0)).to_u64()
+    scene.shape(sack.Shape2.circle(CLOCK, 1.5), color: sack.Color.rgb(0.1, 0.17, 0.11))
+    scene.text("$seconds", CLOCK, color: if seconds <= 10 { sack.Color.rgb(1.0, 0.45, 0.35) } else { sack.Color.WHITE }, size: 1.4, layer: 1)
+    sack.read2(shiny, transform) { _, s, t =>
+        let size: f32 = if s.worth > 1 { 0.7 } else { 0.3 }
+        scene.shape(sack.Shape2.circle(t.pos, size), color: if s.worth > 1 { sack.Color.rgb(1.0, 0.8, 0.2) } else { sack.Color.rgb(0.85, 0.95, 1.0) }, layer: 2)
+        scene.shape(sack.Shape2.circle(t.pos.add(math.Vec2.new(size * 0.3, size * 0.3)), size * 0.3), layer: 2)
+    }
+}
+
+/// A place on the line that a bird leaves behind it.
+fn behind(b: Bird, at: math.Vec2, far: f32) -> math.Vec2 { at.sub(b.ahead.scale(far)) }
+
+/// A magpie from above: black, with white wings, a long tail, and a ring in the colour of its player. What it carries flies
+/// behind it, for everybody to see.
+@derive(System)
+fn draw_birds(mut scene: sack.Scene, bird: sack.Store<Bird>, transform: sack.Store<sack.Transform2>, input: sack.Input, time: sack.Time) {
+    let black = sack.Color.rgb(0.05, 0.06, 0.1)
+    sack.read2(bird, transform) { _, b, t =>
+        let color = COLORS[b.player.number]
+        // Pale while nobody holds its gamepad.
+        if input.is_away(b.player) { color.a = 0.3 }
+        let side = math.Vec2.new(-b.ahead.y, b.ahead.x).scale(0.62 + 0.14 * std.f64.sin(time.now * 18.0).to_f32())
+        for n in 0..b.carries { scene.shape(sack.Shape2.circle(behind(b, t.pos, 1.75 + 0.45 * n.to_f32()), 0.2), color: sack.Color.rgb(0.85, 0.95, 1.0), layer: 3) }
+        for n in 0..4 { scene.shape(sack.Shape2.circle(behind(b, t.pos, 0.7 + 0.22 * n.to_f32()), 0.26 - 0.03 * n.to_f32()), color: black, layer: 3) }
+        for wing in [side, side.scale(-1.0)] { scene.shape(sack.Shape2.circle(t.pos.add(wing).sub(b.ahead.scale(0.15)), 0.42), layer: 4) }
+        scene.shape(sack.Shape2.circle(t.pos, 0.66), color: color, layer: 5)
+        scene.shape(sack.Shape2.circle(t.pos, 0.5), color: black, layer: 5)
+        scene.shape(sack.Shape2.circle(behind(b, t.pos, -0.68), 0.17), color: sack.Color.rgb(1.0, 0.75, 0.2), layer: 5)
+    }
+}
+
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, screen.Screen } {
+        platform.play_with<Magpies>("magpies", platform.DesktopOptions {}) { w => screen.show(w.front.ui) }
+    }
+}
