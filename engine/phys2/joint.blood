@@ -17,8 +17,8 @@ pub enum JointKind {
     Weld
     /// Lets the second body spin freely and move along a line of the first. A car's wheel.
     Wheel
-    /// Pulls a point of the second body to a place in the world. For dragging with a pointer.
-    Mouse
+    /// Pulls a point of the second body to a place in the world, with bounded force.
+    Grab
 }
 
 /// How far a joint may move: radians for a hinge, units for the others.
@@ -50,10 +50,12 @@ pub struct Joint {
     pub limit: Option<Limit> = Option.None
     pub motor: Option<Motor> = Option.None
     pub spring: Option<Spring> = Option.None
-    /// Where a mouse joint pulls to, in the world.
+    /// Where a grab pulls to, in the world.
     pub target: math.Vec2 = math.Vec2.ZERO
-    /// The most force a mouse joint uses.
+    /// The most force a grab uses, and the most torque when `facing` is set.
     pub strength: f32 = 1000.0
+    /// A grab's wished angle in the world. `None` lets the body turn freely.
+    pub facing: Option<f32> = Option.None
     /// Whether the two bodies still collide with each other.
     pub collide: bool = false
 }
@@ -70,9 +72,9 @@ pub fn Joint.weld(anchor_a: math.Vec2 = math.Vec2.ZERO, anchor_b: math.Vec2 = ma
 pub fn Joint.wheel(anchor_a: math.Vec2, anchor_b: math.Vec2, axis: math.Vec2, spring: Spring) -> Joint {
     Joint { kind: .Wheel, anchor_a, anchor_b, axis: unit_or(axis, math.Vec2.Y), spring: .Some(spring) }
 }
-/// A pull on `anchor_b` of the second body towards `target`, with at most `strength`.
-pub fn Joint.mouse(anchor_b: math.Vec2, target: math.Vec2, strength: f32) -> Joint {
-    Joint { kind: .Mouse, anchor_b, target, strength, spring: .Some(Spring { hertz: 4.0, damping: 1.0 }), collide: true }
+/// Pulls `anchor_b` towards `target`, with at most `strength`. Set `facing` to hold a world angle too.
+pub fn Joint.grab(anchor_b: math.Vec2, target: math.Vec2, strength: f32) -> Joint {
+    Joint { kind: .Grab, anchor_b, target, strength, spring: .Some(Spring { hertz: 4.0, damping: 1.0 }), collide: true }
 }
 
 /// The same joint that moves only between `lo` and `hi`.
@@ -116,7 +118,7 @@ priv struct JointRow {
     priv give: Soft = Soft {}
 }
 
-/// Ties `b` to `a`. A mouse joint does not use `a`, which can then be any body.
+/// Ties `b` to `a`. A grab does not use `a`, which can then be any body.
 ///
 /// It ties nothing, the id names nothing, and `problems()` says why, when an id is stale, when both are the
 /// same body, when neither can move, or when a number in `spec` is out of range.
@@ -126,6 +128,7 @@ pub fn Space.join(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> JointId {
     let sb = row_for_change(mut s, b, "join")
     if sa == NONE || sb == NONE { return nothing }
     let why = joint_problem(spec)
+    if why.is_empty() && spec.kind is .Grab && !(s.bodies[sb.to_u64()].kind is .Dynamic) { why = "a grab pulls the second body, which must be dynamic" }
     if why.is_empty() && sa == sb { why = "both ends are ${a.label()}. A joint ties two bodies. To hold a body in place, join it to a body of kind `.Fixed`" }
     if why.is_empty() && !(s.bodies[sa.to_u64()].kind is .Dynamic) && !(s.bodies[sb.to_u64()].kind is .Dynamic) { why = "neither ${a.label()} nor ${b.label()} is dynamic, so a joint could move neither" }
     if !why.is_empty() {
@@ -266,9 +269,18 @@ pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ()) {
     let spec = s.joints[i].spec
     change(mut spec)
     let why = joint_problem(spec)
+    if why.is_empty() && spec.kind is .Grab && !(s.bodies[s.joints[i].b.to_u64()].kind is .Dynamic) { why = "a grab pulls the second body, which must be dynamic" }
     if !why.is_empty() {
         note(mut s, "`retune` left the joint as it was: $why.")
         return
+    }
+    if spec.kind is .Grab {
+        let was = s.joints[i].spec
+        if spec.spring != was.spring || spec.strength != was.strength || spec.anchor_b != was.anchor_b || spec.kind != was.kind {
+            s.joints[i].push = math.Vec2.ZERO
+            s.joints[i].turn = 0.0
+        }
+        if spec.facing != was.facing { s.joints[i].turn = 0.0 }
     }
     s.joints[i].spec = spec
     let a = s.joints[i].a
@@ -291,11 +303,11 @@ pub fn Space.joint_position(s: Space, id: JointId) -> f32 {
         .Weld => Rot.between(pa.rotation.and_then(Rot.of(j.spec.rotation)), pb.rotation).angle()
         .Slider | .Wheel => d.dot(pa.rotation.turn(j.spec.axis))
         .Distance => norm(d)
-        .Mouse => norm(j.spec.target.sub(pb.to_world(j.spec.anchor_b)))
+        .Grab => norm(j.spec.target.sub(pb.to_world(j.spec.anchor_b)))
     }
 }
 
-/// How far a joint is from where it should be, in units. 0 for a mouse joint and for a spring.
+/// How far a joint is from where it should be, in units. 0 for a grab and for a spring.
 pub fn Space.joint_error(s: Space, id: JointId) -> f32 {
     if !s.has_joint(id) { return 0.0 }
     let j = s.joints[id.slot.to_u64()]
@@ -308,7 +320,7 @@ pub fn Space.joint_error(s: Space, id: JointId) -> f32 {
         .Distance => {
             if j.spec.limit is .Some(l) { fmax(fmax(l.lo - norm(d), norm(d) - l.hi), 0.0) } else if j.spec.spring.is_some() { 0.0 } else { fabs(norm(d) - j.spec.length) }
         }
-        .Mouse => 0.0
+        .Grab => 0.0
     }
 }
 
@@ -356,10 +368,11 @@ priv fn ready_joint(mut j: JointRow, a: BodyRow, b: BodyRow, local_a: math.Vec2,
     j.axis = a.pose.rotation.turn(j.spec.axis)
     j.soft = soft
     j.give = if j.spec.spring is .Some(k) { soften(k.hertz, k.damping, h) } else { soft }
-    if j.spec.kind is .Mouse {
+    if j.spec.kind is .Grab {
         j.ra = math.Vec2.ZERO
         j.apart = b.center.sub(j.spec.target)
-        j.turned = 0.0
+        j.turned = if j.spec.facing is .Some(at) { b.pose.rotation.angle() - at } else { 0.0 }
+        if j.spec.facing.is_none() { j.turn = 0.0 }
     }
     if j.spec.limit.is_none() {
         j.low_push = 0.0
@@ -420,9 +433,9 @@ priv fn warm_joint(j: JointRow, mut a: Live, mut b: Live) {
             slide(mut a, mut b, perp, cross(lever, perp), cross(rb, perp), j.push.x)
             twist(mut a, mut b, if j.spec.kind is .Slider { j.turn } else { j.motor_push })
         }
-        .Mouse => {
+        .Grab => {
             b.v = along(b.v, j.push, b.inv_mass)
-            b.w += b.inv_inertia * cross(rb, j.push)
+            b.w += b.inv_inertia * (cross(rb, j.push) + j.turn)
         }
     }
 }
@@ -615,10 +628,18 @@ priv fn solve_joint(mut j: JointRow, mut a: Live, mut b: Live, h: f32, inv_h: f3
                 slide(mut a, mut b, perp, s1, s2, px)
             }
         }
-        .Mouse => {
+        .Grab => {
             // `apart` runs from the target to the centre, so `d` is what is left to go.
             let left_to_go = b.dp.add(j.apart).add(rb)
             let g = j.give
+            if j.spec.facing.is_some() {
+                let angle = j.turned + b.dq.angle()
+                let error = std.f32.atan2(std.f32.sin(angle), std.f32.cos(angle))
+                let push = -g.mass * inverse(b.inv_inertia) * (b.w + g.rate * error) - g.push * j.turn
+                let next = fclamp(j.turn + push, -h * j.spec.strength, h * j.spec.strength)
+                b.w += b.inv_inertia * (next - j.turn)
+                j.turn = next
+            } else { j.turn = 0.0 }
             let dv = b.v.add(spun(b.w, rb))
             let k11 = b.inv_mass + rb.y * rb.y * b.inv_inertia
             let k12 = -rb.y * rb.x * b.inv_inertia

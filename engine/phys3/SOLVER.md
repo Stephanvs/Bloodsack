@@ -135,6 +135,15 @@ and the same saved bytes after mixed step lengths on one or many threads.
 
 ## What else keeps things still
 
+`Joint.grab` pulls a point of the second body to a world target with a 4 Hz, critically damped
+spring by default. It stays outside the direct tree solver: a hard row would ignore its force cap.
+Its point impulse is capped to `strength * h` in each substep, and optional `facing` has a separately
+capped turning impulse with the same bound in newton metres. The first body receives no force.
+Retuning a target wakes the body; removing `facing` leaves it free to turn. A one-kilogram test crate
+hangs the expected `g / (2 * pi * 4)^2` below its target within 2 mm. Other tests pin the crate while
+pulling far away, check both caps, then release it, and compare saves on different thread counts.
+
+
 Three defects were found by asking why a pile would not fall asleep. Each looked like a weak solver, and none was one.
 
 - **Points that change their identity.** Two turned boxes meet in up to eight points, and a manifold holds four. A fresh choice in every step flips between equals and loses the stored impulses. A manifold now keeps its four points while they still exist and still cover the area.

@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 46 types and 147
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 46 types and 148
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -434,6 +434,8 @@ pub enum JointKind {
     Cone
     /// Keeps two points a length apart, or between limits. With a spring it may give way.
     Distance
+    /// Pulls a point of the second body to a place in the world, with bounded force.
+    Grab
 }
 
 /// How far a joint may move: radians for a hinge and for the twist of a cone, metres for a slider.
@@ -467,6 +469,12 @@ pub struct Joint {
     pub swing: f32 = 0.5
     pub motor: Option<Motor> = Option.None
     pub spring: Option<Spring> = Option.None
+    /// Where a grab pulls to, in the world.
+    pub target: math.Vec3 = math.Vec3.ZERO
+    /// The most force a grab uses, and the most torque when `facing` is set.
+    pub strength: f32 = 1000.0
+    /// A grab's wished rotation in the world. `None` lets the body turn freely.
+    pub facing: Option<math.Quat> = Option.None
     /// How hard the joint rubs: newton metres against turning, newtons against sliding. A ragdoll needs
     /// some, or its limbs swing for ever.
     pub friction: f32 = 0.0
@@ -479,6 +487,9 @@ pub fn Joint.ball(anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = ma
 
 /// A rod between two local anchors. `.limited(0.0, length)` makes a rope that can go slack.
 pub fn Joint.distance(anchor_a: math.Vec3, anchor_b: math.Vec3, length: f32) -> Joint
+
+/// Pulls `anchor_b` towards `target`, with at most `strength`. Set `facing` to hold a world rotation too.
+pub fn Joint.grab(anchor_b: math.Vec3, target: math.Vec3, strength: f32) -> Joint
 
 /// A hinge that pins two points together and turns around `axis` of the first body.
 pub fn Joint.hinge(axis: math.Vec3, anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint
@@ -498,10 +509,10 @@ pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint
 /// The same joint with a motor.
 pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint
 
-/// Gives a distance joint, hinge or slider a spring. The hinge and slider return towards position 0.
+/// Gives a distance joint, hinge, slider or grab a spring. The hinge and slider return towards position 0.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint
 
-/// Ties `b` to `a`.
+/// Ties `b` to `a`. A grab does not use `a`, which can then be any other body.
 ///
 /// It ties nothing, the id names nothing, and `problems()` says why, when an id is stale, when both are the
 /// same body, when neither can move, or when a number in `spec` is out of range.

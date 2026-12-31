@@ -351,8 +351,8 @@ pub enum JointKind {
     Weld
     /// Lets the second body spin freely and move along a line of the first. A car's wheel.
     Wheel
-    /// Pulls a point of the second body to a place in the world. For dragging with a pointer.
-    Mouse
+    /// Pulls a point of the second body to a place in the world, with bounded force.
+    Grab
 }
 
 /// How far a joint may move: radians for a hinge, units for the others.
@@ -384,10 +384,12 @@ pub struct Joint {
     pub limit: Option<Limit> = Option.None
     pub motor: Option<Motor> = Option.None
     pub spring: Option<Spring> = Option.None
-    /// Where a mouse joint pulls to, in the world.
+    /// Where a grab pulls to, in the world.
     pub target: math.Vec2 = math.Vec2.ZERO
-    /// The most force a mouse joint uses.
+    /// The most force a grab uses, and the most torque when `facing` is set.
     pub strength: f32 = 1000.0
+    /// A grab's wished angle in the world. `None` lets the body turn freely.
+    pub facing: Option<f32> = Option.None
     /// Whether the two bodies still collide with each other.
     pub collide: bool = false
 }
@@ -407,8 +409,8 @@ pub fn Joint.weld(anchor_a: math.Vec2 = math.Vec2.ZERO, anchor_b: math.Vec2 = ma
 /// A wheel on a suspension along `axis` of the first body.
 pub fn Joint.wheel(anchor_a: math.Vec2, anchor_b: math.Vec2, axis: math.Vec2, spring: Spring) -> Joint
 
-/// A pull on `anchor_b` of the second body towards `target`, with at most `strength`.
-pub fn Joint.mouse(anchor_b: math.Vec2, target: math.Vec2, strength: f32) -> Joint
+/// Pulls `anchor_b` towards `target`, with at most `strength`. Set `facing` to hold a world angle too.
+pub fn Joint.grab(anchor_b: math.Vec2, target: math.Vec2, strength: f32) -> Joint
 
 /// The same joint that moves only between `lo` and `hi`.
 pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint
@@ -419,7 +421,7 @@ pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint
 /// The same joint with some give.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint
 
-/// Ties `b` to `a`. A mouse joint does not use `a`, which can then be any body.
+/// Ties `b` to `a`. A grab does not use `a`, which can then be any body.
 ///
 /// It ties nothing, the id names nothing, and `problems()` says why, when an id is stale, when both are the
 /// same body, when neither can move, or when a number in `spec` is out of range.
@@ -457,7 +459,7 @@ pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ())
 /// went round twice reads 12.57. 0 when the joint is gone.
 pub fn Space.joint_position(s: Space, id: JointId) -> f32
 
-/// How far a joint is from where it should be, in units. 0 for a mouse joint and for a spring.
+/// How far a joint is from where it should be, in units. 0 for a grab and for a spring.
 pub fn Space.joint_error(s: Space, id: JointId) -> f32
 
 /// How hard a joint had to hold in the last step, as a force. For joints that break: `if s.joint_load(j) >

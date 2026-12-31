@@ -18,6 +18,8 @@ pub enum JointKind {
     Cone
     /// Keeps two points a length apart, or between limits. With a spring it may give way.
     Distance
+    /// Pulls a point of the second body to a place in the world, with bounded force.
+    Grab
 }
 
 /// How far a joint may move: radians for a hinge and for the twist of a cone, metres for a slider.
@@ -51,6 +53,12 @@ pub struct Joint {
     pub swing: f32 = 0.5
     pub motor: Option<Motor> = Option.None
     pub spring: Option<Spring> = Option.None
+    /// Where a grab pulls to, in the world.
+    pub target: math.Vec3 = math.Vec3.ZERO
+    /// The most force a grab uses, and the most torque when `facing` is set.
+    pub strength: f32 = 1000.0
+    /// A grab's wished rotation in the world. `None` lets the body turn freely.
+    pub facing: Option<math.Quat> = Option.None
     /// How hard the joint rubs: newton metres against turning, newtons against sliding. A ragdoll needs
     /// some, or its limbs swing for ever.
     pub friction: f32 = 0.0
@@ -62,6 +70,10 @@ pub struct Joint {
 pub fn Joint.ball(anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Ball, anchor_a, anchor_b } }
 /// A rod between two local anchors. `.limited(0.0, length)` makes a rope that can go slack.
 pub fn Joint.distance(anchor_a: math.Vec3, anchor_b: math.Vec3, length: f32) -> Joint { Joint { kind: .Distance, anchor_a, anchor_b, length } }
+/// Pulls `anchor_b` towards `target`, with at most `strength`. Set `facing` to hold a world rotation too.
+pub fn Joint.grab(anchor_b: math.Vec3, target: math.Vec3, strength: f32) -> Joint {
+    Joint { kind: .Grab, anchor_b, target, strength, spring: .Some(Spring { hertz: 4.0, damping: 1.0 }), collide: true }
+}
 /// A hinge that pins two points together and turns around `axis` of the first body.
 pub fn Joint.hinge(axis: math.Vec3, anchor_a: math.Vec3 = math.Vec3.ZERO, anchor_b: math.Vec3 = math.Vec3.ZERO) -> Joint { Joint { kind: .Hinge, anchor_a, anchor_b, axis } }
 /// A slide along `axis` of the first body.
@@ -75,7 +87,7 @@ pub fn Joint.cone(axis: math.Vec3, swing: f32, anchor_a: math.Vec3 = math.Vec3.Z
 pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint { Joint { limit: .Some(Limit { lo, hi }), ..j } }
 /// The same joint with a motor.
 pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint { Joint { motor: .Some(Motor { speed, strength }), ..j } }
-/// Gives a distance joint, hinge or slider a spring. The hinge and slider return towards position 0.
+/// Gives a distance joint, hinge, slider or grab a spring. The hinge and slider return towards position 0.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint { Joint { spring: .Some(Spring { hertz, damping }), ..j } }
 
 @derive(Copy)
@@ -111,7 +123,7 @@ priv struct JointData {
     priv spring_push: f32
 }
 
-/// Ties `b` to `a`.
+/// Ties `b` to `a`. A grab does not use `a`, which can then be any other body.
 ///
 /// It ties nothing, the id names nothing, and `problems()` says why, when an id is stale, when both are the
 /// same body, when neither can move, or when a number in `spec` is out of range.
@@ -145,6 +157,7 @@ priv fn pair_for(mut s: Space, a: BodyId, b: BodyId, spec: Joint) -> Option<(u64
     let .Some(ia) = body_for(mut s, a, "join") else { return .None }
     let .Some(ib) = body_for(mut s, b, "join") else { return .None }
     let why = joint_problem(spec)
+    if why.is_empty() && spec.kind == .Grab && s.bodies[ib].kind != .Dynamic { why = "a grab pulls the second body, which must be dynamic" }
     if why.is_empty() && ia == ib { why = "both ends are ${a.label()}. A joint ties two bodies. To hold a body in place, join it to a body of kind `.Fixed`" }
     if why.is_empty() && s.bodies[ia].kind != .Dynamic && s.bodies[ib].kind != .Dynamic { why = "neither ${a.label()} nor ${b.label()} is dynamic, so a joint could move neither" }
     if !why.is_empty() {
@@ -185,6 +198,11 @@ priv fn JointData.follow(mut j: JointData, spec: Joint) {
         }
         if spec.motor != j.spec.motor { j.drive = 0.0 }
     }
+    if spec.kind == .Grab && (spec.spring != j.spec.spring || spec.strength != j.spec.strength || spec.anchor_b != j.spec.anchor_b || spec.kind != j.spec.kind) {
+        j.line = math.Vec3.ZERO
+        j.turn = math.Vec3.ZERO
+    }
+    if spec.facing != j.spec.facing { j.turn = math.Vec3.ZERO }
     j.spec = spec
     j.limited = spec.limit.is_some()
     if spec.limit is .Some(l) {
@@ -278,6 +296,7 @@ pub fn Space.retune(mut s: Space, id: JointId, change: (mut Joint) -> ()) {
     let spec = was
     change(mut spec)
     let why = joint_problem(spec)
+    if why.is_empty() && spec.kind == .Grab && s.bodies[s.joints[i].b.to_u64()].kind != .Dynamic { why = "a grab pulls the second body, which must be dynamic" }
     if !why.is_empty() {
         note(mut s, "`retune` left the joint as it was: $why.")
         return
@@ -305,6 +324,7 @@ priv fn stand_of(s: Space, j: JointData) -> JointStand {
     let fa = a.pose.rotation.mul(j.qa)
     let fb = b.pose.rotation.mul(j.qb)
     let d = b.center.add(turn(b.pose.rotation, j.pb)).sub(a.center.add(turn(a.pose.rotation, j.pa)))
+    if j.kind == .Grab { return JointStand { position: size(b.center.add(turn(b.pose.rotation, j.pb)).sub(j.spec.target)), lean: 0.0, error: 0.0 } }
     if j.kind == .Distance {
         let length = size(d)
         let error = if j.spec.limit is .Some(l) { upper(upper(l.lo - length, length - l.hi), 0.0) }
@@ -498,6 +518,10 @@ priv fn solve_joint(mut j: JointData, mut e: Ends, ba: BodyData, bb: BodyData, h
     let ra = turn(qa, j.pa)
     let rb = turn(qb, j.pb)
     let d = bb.center.sub(ba.center).add(e.b.dx.sub(e.a.dx)).add(rb.sub(ra))
+    if j.kind == .Grab {
+        solve_grab(mut j, mut e, bb.center.add(e.b.dx).add(rb).sub(j.spec.target), rb, qb, h, soft, warm)
+        return
+    }
     if j.kind == .Distance {
         solve_distance(mut j, mut e, ra, rb, d, h, soft, warm, lean, whole)
         return
