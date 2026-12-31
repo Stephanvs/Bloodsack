@@ -1,0 +1,356 @@
+/// Several players in one window: who has which part of it, and the camera of each.
+///
+/// ```blood
+/// cx.views.split(cx.input.players())             // from now on each of them has a part of the window
+///
+/// fn follow(mut views: sack.Views, hero: sack.Store<Hero>, transform: sack.Store<sack.Transform2>) {
+///     sack.read2(hero, transform) { _, h, t => views.edit(h.player) { mut c => c.target = t.pos } }
+/// }
+/// let at = views.of(p).to_world(input.of(p).pointer)
+/// ```
+///
+/// **The same code serves one player and four.** While nobody has a part, the camera of each player is `cx.camera`, as `cx.input` is the
+/// input of each while nobody has taken a seat. What `views.edit` changes then is `cx.camera`, and the other way round.
+///
+/// **A part begins with what `cx.camera` is:** its zoom or what it `fit`s, its `smoothing`, the edges of `stay_in`. From then on it goes its
+/// own way. `views.edit(sack.EVERYBODY)` changes all of them.
+///
+/// In 3D each player has a `sack.Camera3 { player: p }`, and `sack.look_through` finds the one of each part. `draw` stays as it is: the world is
+/// drawn once, and several cameras look at it.
+///
+/// `cx.camera` is the camera of the whole window. It shows when nobody has a part, and while `views.whole` is set, as in a cutscene.
+namespace sack
+
+/// The most parts in a game that shows something in 3D. In 2D there are as many as players.
+pub const MOST_VIEWS_3D: u64 = 4
+
+/// Who has which part of the window. See the top of this file.
+pub struct Views {
+    /// Shows the whole window through `cx.camera` and `scene.eye` for a while, as in a cutscene. The parts keep their cameras and are there
+    /// again afterwards.
+    pub whole: bool = false
+    priv rows: bool = false
+    priv panes: Vec<Pane> = []
+    /// `cx.camera` as whoever has the views sees it. Once it was `touched`, or some panes are `fresh`, `was` is what it was before. See
+    /// `share_camera`.
+    priv shared: Camera2 = Camera2 {}
+    priv was: Camera2 = Camera2 {}
+    priv touched: bool = false
+    /// Some panes are new, and `cx.camera` may still change before they begin.
+    priv fresh: bool = false
+    /// For whom `cx.camera` was moved since then.
+    priv moved_for: Option<Player> = .None
+    priv troubles: Vec<str> = []
+    /// A bit for each player about whom there is a line already.
+    priv told: u32 = 0
+}
+
+/// The part of one player.
+struct Pane {
+    priv player: Player
+    /// Two corners as shares of the window.
+    priv from_: math.Vec2 = math.Vec2.ZERO
+    priv to: math.Vec2 = math.Vec2.ONE
+    priv camera: Camera2
+    /// How the camera went in the last step.
+    priv last: AimStep = AimStep {}
+    priv fresh: bool = true
+}
+
+/// How `Views.split` divides the window.
+@derive(Copy)
+pub struct SplitHow {
+    /// Puts two parts one above the other in a wide window too. Each then shows as much from left to right as the whole window would, and
+    /// half as much from top to bottom. For a race, and in 3D with a smaller `fov`.
+    pub rows: bool = false
+}
+
+/// Gives each of these players a part of the window, all of the same size: see `part_of_window`. Those who had one keep their camera. A call
+/// with the same players changes nothing. With fewer than two the window is one picture again.
+///
+/// A part stays when somebody leaves, until the next call. Another number of parts gives each another size, so it belongs between two
+/// rounds and not into the middle of one.
+pub fn Views.split(mut v: Views, players: [Player], how: SplitHow = SplitHow {}) {
+    if v.has_exactly(players) && v.rows == how.rows || players.len() < 2 && v.panes.is_empty() { return }
+    let some: Vec<Player> = []
+    for p in players {
+        if p.number >= MOST_PLAYERS { v.note("`views.split` was asked for a part for ${name_of(p)}. The numbers go from 0 to ${MOST_PLAYERS - 1}: take the players from `cx.input.players()`") } else if !some.contains(p) { some.push(p) }
+    }
+    v.rows = how.rows
+    let old = std.mem.take(mut v.panes)
+    if some.len() < 2 { return }
+    v.remember()
+    for p in some {
+        let pane = Pane { player: p, camera: v.shared }
+        for x in old { if x.player == p { pane = x.clone() } }
+        v.panes.push(pane)
+    }
+    v.fresh = true
+    lay_out(mut v, v.shared.view)
+}
+
+/// Keeps `cx.camera` as it was before anybody changes something.
+priv fn Views.remember(mut v: Views) { if !v.touched && !v.fresh { v.was = v.shared } }
+
+priv fn Views.has_exactly(v: Views, players: [Player]) -> bool {
+    if v.panes.len() != players.len() { return false }
+    for i in 0..players.len() { if v.panes[i].player != players[i] { return false } }
+    true
+}
+
+/// Makes one picture of the window again, through `cx.camera`.
+pub fn Views.join(mut v: Views) { v.panes.clear() }
+
+/// Whether players have parts of their own.
+pub fn Views.is_split(v: Views) -> bool { !v.panes.is_empty() }
+
+/// Who has a part, in the order of the parts. Empty while the window is one picture.
+pub fn Views.players(v: Views) -> Vec<Player> { [p.player for p in v.panes] }
+
+/// The 2D camera of a player: `views.of(p).to_world(input.of(p).pointer)`. `cx.camera` while nobody has a part, for `sack.EVERYBODY`, and for
+/// somebody who has none.
+pub fn Views.of(v: Views, p: Player) -> view Camera2 from { v } {
+    for i in 0..v.panes.len() { if v.panes[i].player == p { return v.panes[i].camera } }
+    v.shared
+}
+
+/// Changes the 2D camera of a player: `views.edit(p) { mut c => c.target = t.pos }`. While nobody has a part it is `cx.camera`, and for
+/// `sack.EVERYBODY` it is that one and those of all parts.
+pub fn Views.edit(mut v: Views, p: Player, change: (mut Camera2) -> ()) {
+    if v.panes.is_empty() || p == EVERYBODY {
+        v.remember()
+        v.touched = true
+        if p != EVERYBODY {
+            if v.moved_for is .Some(other) && other != p && v.is_news(p) {
+                v.note("`views.edit` moved the camera for ${name_of(other)} and for ${name_of(p)}, and nobody has a part of the window, so only the last one counts. Give each a part with `cx.views.split(cx.input.players())`, or show both with `cx.camera.hold`")
+            }
+            v.moved_for = .Some(p)
+        }
+        change(mut v.shared)
+        for x in mut v.panes { change(mut x.camera) }
+        return
+    }
+    for x in mut v.panes {
+        if x.player != p { continue }
+        change(mut x.camera)
+        return
+    }
+    if !v.is_news(p) { return }
+    v.note("`views.edit` was asked for the camera of ${name_of(p)}, who has no part of the window. ${v.who()}. Give everybody a part with `cx.views.split`, or leave out those without one, such as players that the computer plays")
+}
+
+/// Where the part of a player lies in the window, in pixels: left, top, width and height. The whole window for somebody without one.
+pub fn Views.area(v: Views, p: Player) -> [u32; 4] {
+    let c = v.of(p)
+    [c.corner.x.to_u32(), c.corner.y.to_u32(), c.view.x.to_u32(), c.view.y.to_u32()]
+}
+
+/// The part of the window that nobody has, in pixels: left, top, width and height. For a map or the score. With three players it is the lower
+/// right quarter, and with five or seven the last place. `.None` when nothing is free.
+pub fn Views.free_area(v: Views) -> Option<[u32; 4]> {
+    let count = v.panes.len()
+    let window = v.shared.view
+    let (across, down) = grid_for(count, window.x >= window.y, v.rows)
+    if count == 0 || count >= across * down { return .None }
+    // The free one is as large as the others, and lies where the next one would.
+    let one = part_of_window(0, count, window, rows: v.rows).1
+    let from_ = math.Vec2.new((count % across).to_f32() * one.x, (count / across).to_f32() * one.y)
+    .Some(SceneView { from_, to: math.Vec2.ONE }.area(window.x.to_u32(), window.y.to_u32()))
+}
+
+/// In whose part a pixel of the window lies, such as the pointer. `.None` while the window is one picture, and beside all parts.
+pub fn Views.at(v: Views, pixel: math.Vec2) -> Option<Player> {
+    if v.whole { return .None }
+    for p in v.panes {
+        let at = pixel.sub(p.camera.corner)
+        if at.x >= 0.0 && at.y >= 0.0 && at.x < p.camera.view.x && at.y < p.camera.view.y { return .Some(p.player) }
+    }
+    .None
+}
+
+/// Whether there is no line about this player yet. A mistake in a hook comes again in each picture.
+priv fn Views.is_news(mut v: Views, p: Player) -> bool {
+    let bit = p.bit().to_u32()
+    let news = v.told & bit == 0
+    v.told = v.told | bit
+    news
+}
+
+/// How a line names a player. The number is the one that the code has.
+fn name_of(p: Player) -> str { if p == EVERYBODY { "`sack.EVERYBODY`" } else { "player ${p.number}" } }
+
+/// Who has a part, for a line that says so.
+priv fn Views.who(v: Views) -> str { "Those who have one: ${std.text.join([name_of(p.player) for p in v.panes], ", ")}" }
+
+priv fn Views.note(mut v: Views, line: str) { if v.troubles.len() < 32 && !v.troubles.contains(line) { v.troubles.push(line.clone()) } }
+
+/// The bit of a player in `Draw3.hidden_from`.
+fn Player.bit(p: Player) -> u8 { if p.number < MOST_PLAYERS { (1u32 << p.number.to_u32()).to_u8() } else { 0 } }
+
+/// Where part `i` of `count` lies in a window of this size: its upper left corner and its lower right one, as shares of the window.
+///
+/// All parts have the same size. Two lie side by side in a wide window, because `fov` counts from top to bottom: beside each other
+/// both still see enough to the left and right, and one above the other everything at the edges would be pulled apart. In a tall window, or with
+/// `rows`, they lie one above the other. Three and four are two by two. Up to eight lie in two rows, and in a tall window in two columns. What
+/// is left over with three, five or seven is free, for a map or the score.
+pub fn part_of_window(i: u64, count: u64, window: math.Vec2, how: SplitHow = SplitHow {}) -> (math.Vec2, math.Vec2) {
+    let (across, down) = grid_for(count, window.x >= window.y, how.rows)
+    let (column, row) = ((i % across).to_f32(), (i / across).to_f32())
+    // Two neighbours work out their common edge in the same way, so there is no gap between them.
+    (math.Vec2.new(column / across.to_f32(), row / down.to_f32()), math.Vec2.new((column + 1.0) / across.to_f32(), (row + 1.0) / down.to_f32()))
+}
+
+/// How many parts there are from left to right, and from top to bottom.
+priv fn grid_for(count: u64, wide: bool, rows: bool) -> (u64, u64) {
+    if count <= 1 { return (1, 1) }
+    if count == 2 { return if wide && !rows { (2, 1) } else { (1, 2) } }
+    if count <= 4 { return (2, 2) }
+    let long = (count + 1) / 2
+    if wide { (long, 2) } else { (2, long) }
+}
+
+/// The pixels of part `i` of `count` in a window of this size.
+priv fn area_of(i: u64, count: u64, window: math.Vec2, rows: bool) -> [u32; 4] {
+    let (from_, to) = part_of_window(i, count, window, rows: rows)
+    SceneView { from_, to }.area(window.x.to_u32(), window.y.to_u32())
+}
+
+/// A camera of the whole window for these pixels of it. It shows all that it did if it `fit`s something.
+priv fn put_into(c: Camera2, area: [u32; 4]) -> Camera2 {
+    let out = c
+    out.corner = math.Vec2.new(area[0].to_f32(), area[1].to_f32())
+    camera_sees(mut out, math.Vec2.new(area[2].to_f32(), area[3].to_f32()))
+    out
+}
+
+/// Gives each pane its place in a window of this size.
+priv fn lay_out(mut v: Views, window: math.Vec2) {
+    let count = v.panes.len()
+    for i in 0..count {
+        let (from_, to) = part_of_window(i, count, window, rows: v.rows)
+        v.panes[i].from_ = from_
+        v.panes[i].to = to
+        v.panes[i].camera = put_into(v.panes[i].camera, area_of(i, count, window, v.rows))
+    }
+}
+
+/// After a snapshot: the window may have another size today, and each zoom belongs to the size that the part had then.
+priv fn lay_out_again(mut v: Views, camera: Camera2) {
+    v.shared = camera
+    let count = v.panes.len()
+    for i in 0..count {
+        let area = area_of(i, count, camera.view, v.rows)
+        v.panes[i].camera.view = math.Vec2.new(area[2].to_f32(), area[3].to_f32())
+        fit_again(mut v.panes[i].camera)
+    }
+    lay_out(mut v, camera.view)
+}
+
+/// Makes `cx.camera` and what `cx.views` has of it the same. What was changed on either side since the last call stands. The engine calls it
+/// around each hook, and derived code around each system that takes `sack.Views`. So a game needs it only when it changes one of the two in a
+/// hook and reads the other one in the same hook.
+pub fn share_camera(mut cx: Ctx) {
+    if cx.views.touched {
+        cx.camera = changed_since(cx.camera, cx.views.was, cx.views.shared)
+        cx.views.touched = false
+    }
+    if cx.views.fresh {
+        // They began with what the views had of `cx.camera`, and the hook may have changed that one too.
+        let (count, rows, was) = (cx.views.panes.len(), cx.views.rows, cx.views.was)
+        for i in 0..count {
+            if !cx.views.panes[i].fresh { continue }
+            let area = area_of(i, count, cx.camera.view, rows)
+            cx.views.panes[i].camera = changed_since(put_into(cx.camera, area), put_into(was, area), cx.views.panes[i].camera)
+            cx.views.panes[i].fresh = false
+        }
+        cx.views.fresh = false
+    }
+    cx.views.shared = cx.camera
+    cx.views.moved_for = .None
+}
+
+/// `c` with every number that is another one in `now` than in `was`.
+priv fn changed_since(c: Camera2, was: Camera2, now: Camera2) -> Camera2 {
+    let out = c
+    if now.target.x != was.target.x { out.target.x = now.target.x }
+    if now.target.y != was.target.y { out.target.y = now.target.y }
+    if now.smoothing != was.smoothing { out.smoothing = now.smoothing }
+    if now.zoom != was.zoom { out.zoom = now.zoom }
+    if now.pos.x != was.pos.x { out.pos.x = now.pos.x }
+    if now.pos.y != was.pos.y { out.pos.y = now.pos.y }
+    if now.fits != was.fits { out.fits = now.fits }
+    if now.held != was.held { out.held = now.held }
+    out
+}
+
+/// The cameras of a run, to put them back after a step that runs a second time. For a network session.
+pub struct Cameras { priv camera: Camera2, priv views: Views }
+pub fn Ctx.keep_cameras(cx: Ctx) -> Cameras { Cameras { camera: cx.camera, views: cx.views.clone() } }
+pub fn Ctx.put_cameras(mut cx: Ctx, move c: Cameras) {
+    cx.camera = c.camera
+    cx.views = c.views
+}
+
+/// Fills in which parts the next picture has. Nothing for one picture.
+priv fn views_for(mut out: Vec<SceneView>, v: Views) {
+    out.clear()
+    if v.whole { return }
+    for p in v.panes { out.push(SceneView { player: .Some(p.player), from_: p.from_, to: p.to, camera: Camera2 { corner: math.Vec2.ZERO, ..p.camera } }) }
+}
+
+/// `draw` has run. Now it is known who looks from where, and what a game has left out.
+priv fn finish_views(mut cx: Ctx) {
+    let n = cx.scene.views.len()
+    if n == 0 {
+        // Several share this picture, so nobody's head may be missing in it.
+        if cx.scene.hides && cx.input.players().len() > 1 { for d in mut cx.scene.draws3 { d.hidden_from = 0 } }
+        return
+    }
+    let (common, unset) = (cx.scene.eye, Eye3 {})
+    let own: u64 = 0
+    for v in mut cx.scene.views { if v.eye == unset { v.eye = common } else { own += 1 } }
+    if !cx.scene.has_space() { return }
+    if own == 0 {
+        cx.problems.note("sack", "$n players have a part of the window, and all of them look from the same place. Give each a camera with `sack.Camera3 { player: p }` and call `sack.look_through` in `draw`, or use `scene.look_for(p, from, target)`. For a scene that all watch together set `cx.views.whole`")
+    }
+    if n > MOST_VIEWS_3D { cx.problems.note("sack", "$n players have a part of the window, and in 3D at most $MOST_VIEWS_3D can have one. Let the others play in the picture of somebody else, or in the next round") }
+}
+
+/// The cameras of all parts as JSON, for a dump: `[{"player":0,"camera":{..}}]`. Empty while the window is one picture.
+pub fn Views.to_json(v: Views) -> str {
+    if v.panes.is_empty() { return "" }
+    let out = "["
+    for i in 0..v.panes.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"player\":${v.panes[i].player.number},\"camera\":")
+        Dump.dump(v.panes[i].camera, mut out)
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+/// Who has a part and where each camera is belongs to the run. How large the parts are follows from the window.
+impl Kept for Views {
+    fn put(x: Views, mut out: Saver) fails { BadSnapshot } {
+        save_part(mut out, "whole", x.whole)?
+        save_part(mut out, "rows", x.rows)?
+        save_part(mut out, "views", [p.player for p in x.panes])?
+        for p in x.panes {
+            put_kept(p.camera, mut out)?
+            save_part(mut out, "last", p.last)?
+        }
+    }
+    fn take(mut x: Views, mut from: Loader) fails { BadSnapshot } {
+        x = Views { whole: load_part(mut from, "whole")?, rows: load_part(mut from, "rows")? }
+        let players: Vec<Player> = load_part(mut from, "views")?
+        if players.len() > MOST_PLAYERS { fail BadSnapshot { at: "Views", why: "the snapshot has ${players.len()} parts of the window, and there are at most $MOST_PLAYERS" } }
+        for player in players {
+            let camera = Camera2 {}
+            take_kept(mut camera, mut from)?
+            x.panes.push(Pane { player, camera, last: load_part(mut from, "last")?, fresh: false })
+        }
+    }
+    fn look_around(mut x: Views, other: Views) {}
+    fn form(probe: Option<Views>, mut out: Shapes) { out.put("sack.Views: whole, rows and players, and for each a Camera2 and how it went ") }
+}

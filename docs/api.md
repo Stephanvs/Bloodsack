@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 157 types and 425 functions, in the namespace `sack`.
+Every game has it. These are its 161 types and 441 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -116,6 +116,7 @@ Every game has it. These are its 157 types and 425 functions, in the namespace `
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sky` | The sky of the 3D picture, and the time of day |
 | `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
+| `views` | Several players in one window: who has which part of it, and the camera of each |
 
 ## `marks.blood`: The derives that say what a type is
 
@@ -842,7 +843,7 @@ pub fn shift3(mut s: Store<Transform3>, by: math.Vec3)
 /// `shift3` for what every `Camera3` looks at.
 pub fn shift_targets(mut s: Store<Camera3>, by: math.Vec3)
 
-/// `shift2` for `cx.camera`: where it is and where it wants to be.
+/// `shift2` for `cx.camera` and the cameras of `cx.views`: where each is and where it wants to be.
 pub fn shift_camera(mut cx: Ctx, by: math.Vec2)
 
 /// Puts a copy of a run where its last picture shows it. For a tool that draws the picture again, or that draws something
@@ -1206,6 +1207,9 @@ pub struct Mesh {
     /// How often as wide, as high and as deep as the model it is drawn, before `Transform3` turns it. A number below 0
     /// mirrors: `stretch: math.Vec3.new(-1.0, 1.0, 1.0)` makes a right shoe of a left one.
     pub stretch: math.Vec3 = math.Vec3.ONE
+    /// This player does not see it: `hidden_from: .Some(me)` on the head and the body in a game in first person. Their shadow and their mirror
+    /// image stay, and everybody else sees them. In one picture that several players share nothing is hidden.
+    pub hidden_from: Option<Player> = .None
     /// Empty shows a model with joints in its rest pose.
     pub joints: Joints = Joints {}
 }
@@ -1257,6 +1261,8 @@ pub struct Camera3 {
     pub target: math.Vec3 = math.Vec3.ZERO
     /// Vertical field of view in degrees.
     pub fov: f32 = 60.0
+    /// In whose part of the window it shows, once players have parts of their own: see `sack.Views`.
+    pub player: Player = Player {}
 }
 
 /// A number that names this entity and no later one, for `Draw3.key`.
@@ -1277,7 +1283,8 @@ pub fn draw_meshes(transform: Store<Transform3>, mesh: Store<Mesh>, mut scene: S
 /// Puts every light in the picture.
 pub fn draw_lights(transform: Store<Transform3>, light: Store<Light>, mut scene: Scene)
 
-/// Shows the 3D picture through the first camera.
+/// Shows the 3D picture through the first camera. When players have parts of the window, each part shows what the first `Camera3` of its player
+/// sees.
 pub fn look_through(transform: Store<Transform3>, camera: Store<Camera3>, mut scene: Scene)
 ```
 
@@ -1416,6 +1423,8 @@ pub struct Ctx {
     /// Files from the asset folder, read while the game runs.
     pub files: Files = Files {}
     pub camera: Camera2 = Camera2 {}
+    /// Who has a part of the window of their own, and the camera of each. See `views.blood`.
+    pub views: Views = Views {}
     pub rng: Rng = Rng {}
     /// What dies when the running hook returns. A module kills through it, because the world alone
     /// has the `sack.Entities`.
@@ -2316,6 +2325,8 @@ pub struct Draw3 {
     /// one. Most things need none: a renderer finds them again by their order among those of the same model. Give one
     /// to things that a game sorts anew in each frame, or that jump and must still be known.
     pub key: u64 = 0
+    /// One bit for each player who does not see it. Its shadow and its mirror image stay.
+    pub hidden_from: u8 = 0
     /// Its joints in `Scene.joints`: the first row, and how many rows. None shows the rest pose.
     pub first_joint: u32 = 0
     pub joint_rows: u32 = 0
@@ -2411,6 +2422,24 @@ pub struct Eye3 {
     pub fov: f32 = 60.0
 }
 
+/// One part of the picture: who looks, from where, and where it lies.
+pub struct SceneView {
+    /// Who looks. What is `hidden_from` them is not in this part. `.None` hides nothing.
+    pub player: Option<Player> = .None
+    /// Two corners as shares of the picture: `0, 0` is its top left corner and `1, 1` its bottom right one.
+    pub from_: math.Vec2 = math.Vec2.ZERO
+    pub to: math.Vec2 = math.Vec2.ONE
+    /// For the 2D things, and for the 3D ones.
+    pub camera: Camera2 = Camera2 {}
+    pub eye: Eye3 = Eye3 {}
+    /// Lies over this part alone, seen through its `camera`: what `Debug` shows.
+    pub over: Vec<Draw2> = []
+}
+
+/// Its place in a picture of this size, in pixels: left, top, width and height. Two parts that share a corner share an edge, without
+/// a gap between them.
+pub fn SceneView.area(v: SceneView, width: u32, height: u32) -> [u32; 4]
+
 /// Everything one frame shows. Systems write it through the methods. A renderer, a test or a
 /// screenshot tool reads the fields.
 ///
@@ -2422,6 +2451,8 @@ pub struct Scene {
     pub ui: Ui = Ui {}
     pub camera: Camera2 = Camera2 {}
     pub eye: Eye3 = Eye3 {}
+    /// The parts of the picture, for several who look. Empty, `camera` and `eye` have all of it.
+    pub views: Vec<SceneView> = []
     pub draws2: Vec<Draw2> = []
     pub draws3: Vec<Draw3> = []
     pub lights: Vec<Lamp> = []
@@ -2476,6 +2507,8 @@ pub struct ModelStyle {
     pub stretch: math.Vec3 = math.Vec3.ONE
     /// See `Draw3.key`.
     pub key: u64 = 0
+    /// See `Mesh.hidden_from`.
+    pub hidden_from: Option<Player> = .None
 }
 
 /// Draws a model: `scene.model(FOX, sack.Transform3 {})`.
@@ -2493,6 +2526,9 @@ pub fn Scene.sun(mut s: Scene, toward: math.Vec3, light: Light = Light { intensi
 
 /// Puts the 3D camera at `from_`, looking at `target`.
 pub fn Scene.look(mut s: Scene, from_: math.Vec3, target: math.Vec3)
+
+/// `look` for one player: their part of the window, or the whole picture while nobody has one. For a game without a `sack.Camera3`.
+pub fn Scene.look_for(mut s: Scene, p: Player, from_: math.Vec3, target: math.Vec3)
 
 /// The place of `image` in the scene's table, for a `Card`.
 pub fn Scene.image(mut s: Scene, image: Image) -> u32
@@ -2721,7 +2757,7 @@ pub fn Eye3.axes(e: Eye3) -> (math.Vec3, math.Vec3, math.Vec3)
 /// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye.
 pub fn Scene.pixel_of(s: Scene, at: math.Vec3) -> Option<math.Vec2>
 
-/// Draws marks over a picture. `platform` calls it with `FrameOut.marks`.
+/// Draws marks over a picture, and over each part of it for the one who looks there. `platform` calls it with `FrameOut.marks`.
 pub fn draw_marks(marks: [DebugMark], mut scene: Scene)
 ```
 
@@ -2942,8 +2978,11 @@ pub struct Camera2 {
     pub zoom: f32 = 1.0
     /// Where it is now. Assign it to cut instead of glide.
     pub pos: math.Vec2 = math.Vec2.ZERO
-    /// The view in pixels, kept by the engine.
+    /// The view in pixels, kept by the engine. For the camera of a part of the window it is the size of that part.
     pub view: math.Vec2 = math.Vec2 { x: 1280.0, y: 720.0 }
+    /// Where the view begins in the window, kept by the engine: zero, or the upper left corner of a part. So `to_world` takes a pixel of the
+    /// window for every camera.
+    pub corner: math.Vec2 = math.Vec2.ZERO
     /// What `fit` shows, kept by the engine. Zero for a game that sets `zoom` itself.
     pub fits: math.Vec2 = math.Vec2.ZERO
     /// What `hold` and `stay_in` know, kept by the engine.
@@ -2957,8 +2996,10 @@ pub struct Camera2 {
 /// `cx.camera.fit(math.Vec2.new(32.0, 18.0))`
 pub fn Camera2.fit(mut c: Camera2, size: math.Vec2)
 
-/// From view pixels (`+Y` down) to the world (`+Y` up).
+/// From pixels of the window (`+Y` down) to the world (`+Y` up).
 pub fn Camera2.to_world(c: Camera2, pixel: math.Vec2) -> math.Vec2
+
+/// From the world to pixels of the window.
 pub fn Camera2.to_view(c: Camera2, world: math.Vec2) -> math.Vec2
 ```
 
@@ -3854,4 +3895,85 @@ pub fn make_sound(s: Sound, how: SmallHow = SmallHow {}) -> Option<Vec<f32>>
 
 /// The samples of a tone that slides: one channel at `SAMPLE_RATE`. It begins and ends in silence, and is as loud as each of the six.
 pub fn make_slide(how: SlideHow) -> Vec<f32>
+```
+
+## `views.blood`: Several players in one window: who has which part of it, and the camera of each
+
+```blood
+/// The most parts in a game that shows something in 3D. In 2D there are as many as players.
+pub const MOST_VIEWS_3D: u64 = 4
+
+/// Who has which part of the window. See the top of this file.
+pub struct Views {
+    /// Shows the whole window through `cx.camera` and `scene.eye` for a while, as in a cutscene. The parts keep their cameras and are there
+    /// again afterwards.
+    pub whole: bool = false
+    // private state
+}
+
+/// How `Views.split` divides the window.
+@derive(Copy)
+pub struct SplitHow {
+    /// Puts two parts one above the other in a wide window too. Each then shows as much from left to right as the whole window would, and
+    /// half as much from top to bottom. For a race, and in 3D with a smaller `fov`.
+    pub rows: bool = false
+}
+
+/// Gives each of these players a part of the window, all of the same size: see `part_of_window`. Those who had one keep their camera. A call
+/// with the same players changes nothing. With fewer than two the window is one picture again.
+///
+/// A part stays when somebody leaves, until the next call. Another number of parts gives each another size, so it belongs between two
+/// rounds and not into the middle of one.
+pub fn Views.split(mut v: Views, players: [Player], how: SplitHow = SplitHow {})
+
+/// Makes one picture of the window again, through `cx.camera`.
+pub fn Views.join(mut v: Views)
+
+/// Whether players have parts of their own.
+pub fn Views.is_split(v: Views) -> bool
+
+/// Who has a part, in the order of the parts. Empty while the window is one picture.
+pub fn Views.players(v: Views) -> Vec<Player>
+
+/// The 2D camera of a player: `views.of(p).to_world(input.of(p).pointer)`. `cx.camera` while nobody has a part, for `sack.EVERYBODY`, and for
+/// somebody who has none.
+pub fn Views.of(v: Views, p: Player) -> view Camera2 from
+
+/// Changes the 2D camera of a player: `views.edit(p) { mut c => c.target = t.pos }`. While nobody has a part it is `cx.camera`, and for
+/// `sack.EVERYBODY` it is that one and those of all parts.
+pub fn Views.edit(mut v: Views, p: Player, change: (mut Camera2) -> ())
+
+/// Where the part of a player lies in the window, in pixels: left, top, width and height. The whole window for somebody without one.
+pub fn Views.area(v: Views, p: Player) -> [u32; 4]
+
+/// The part of the window that nobody has, in pixels: left, top, width and height. For a map or the score. With three players it is the lower
+/// right quarter, and with five or seven the last place. `.None` when nothing is free.
+pub fn Views.free_area(v: Views) -> Option<[u32; 4]>
+
+/// In whose part a pixel of the window lies, such as the pointer. `.None` while the window is one picture, and beside all parts.
+pub fn Views.at(v: Views, pixel: math.Vec2) -> Option<Player>
+
+/// Where part `i` of `count` lies in a window of this size: its upper left corner and its lower right one, as shares of the window.
+///
+/// All parts have the same size. Two lie side by side in a wide window, because `fov` counts from top to bottom: beside each other
+/// both still see enough to the left and right, and one above the other everything at the edges would be pulled apart. In a tall window, or with
+/// `rows`, they lie one above the other. Three and four are two by two. Up to eight lie in two rows, and in a tall window in two columns. What
+/// is left over with three, five or seven is free, for a map or the score.
+pub fn part_of_window(i: u64, count: u64, window: math.Vec2, how: SplitHow = SplitHow {}) -> (math.Vec2, math.Vec2)
+
+/// Makes `cx.camera` and what `cx.views` has of it the same. What was changed on either side since the last call stands. The engine calls it
+/// around each hook, and derived code around each system that takes `sack.Views`. So a game needs it only when it changes one of the two in a
+/// hook and reads the other one in the same hook.
+pub fn share_camera(mut cx: Ctx)
+
+/// The cameras of a run, to put them back after a step that runs a second time. For a network session.
+pub struct Cameras {
+    // private state
+}
+
+pub fn Ctx.keep_cameras(cx: Ctx) -> Cameras
+pub fn Ctx.put_cameras(mut cx: Ctx, move c: Cameras)
+
+/// The cameras of all parts as JSON, for a dump: `[{"player":0,"camera":{..}}]`. Empty while the window is one picture.
+pub fn Views.to_json(v: Views) -> str
 ```
