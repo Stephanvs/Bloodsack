@@ -128,7 +128,8 @@ pub struct Assets {
     /// first `load`.
     @sack.Saved(skip: "a setting of the store that runs")
     pub drop_uploaded: bool = false
-    /// How many bytes each step copies to the graphics card, by the plan that a `limit` goes by. Let the renderer take at
+    /// How many bytes each step copies to the graphics card, by the plan that a `limit` goes by. A step is one call of
+    /// `exchange`, or of `work`. Let the renderer take at
     /// least as much for each step. Then the real memory stays under the limit too.
     @sack.Saved(skip: "a setting of the store that runs")
     pub copy_step: u64 = 4_194_304
@@ -250,14 +251,15 @@ pub struct Exchange {
 }
 
 /// A game's whole part in loading. It sends what the store wants to the host, takes in the files that came,
-/// and does a slice of the work. Call it once a step, before the systems that use the assets:
-/// `w.assets.exchange(mut cx.files, mut cx.problems)`.
+/// and does a slice of the work. Call it once in each `update`, before the systems that use the assets:
+/// `w.assets.exchange(mut cx.files, mut cx.problems)`. In `fixed_update` it would stand still with a game that is
+/// paused, as behind a loading page. Each call is one step of the store.
 ///
 /// What `problems` of the store says goes to `cx.problems` too, so the terminal and a test show it. A test
 /// without files, such as `sack.try_game`, does not hear of the files that are missing.
 ///
 /// The host reads the files on a thread of its own, so nothing here waits for a disk. Files arrive as part
-/// of a frame, so a run that is played back gets the same answers in the same steps.
+/// of a frame, so a run that is played back gets the same answers in the same frames.
 pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.Problems, how: Exchange = Exchange {})
 ```
 

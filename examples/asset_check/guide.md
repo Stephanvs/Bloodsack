@@ -22,7 +22,7 @@ A file whose name ends in `.list.json` names what belongs together. The list is 
 
 `store.problems()` says what is wrong and what to do. Show it on the screen while you build a game. A test can say `assert store.problems() == []`.
 
-1. **Nothing ever appears.** The game never calls `exchange`. "1 file is asked for, and nobody has read one yet. Call `exchange(mut cx.files, mut cx.problems)` on the store once in each `fixed_update`"
+1. **Nothing ever appears.** The game never calls `exchange`. "1 file is asked for, and nobody has read one yet. Call `exchange(mut cx.files, mut cx.problems)` on the store once in each `update`"
 2. **It works here and not on another computer.** The name has other capital letters than the file. "`art/hero.png` cannot be read: there is no `art/hero.png` in the asset folder. There is a `art/Hero.png`, so write that or rename the file"
 3. **The type does not fit the file.** "is a PNG picture, and it was loaded as `Sound`. Write `load<assets.ColorTexture>("art/Hero.png")`"
 4. **The path is one of this computer.** "`C:/art/Hero.png` is not inside the asset folder. Move the file into the folder and write the path from there"
@@ -123,7 +123,7 @@ It sets `track_uploads` before the first `load`. The smallest mips come first. N
 
 With `drop_uploaded = true` the pixels and vertices belong to the renderer alone, so each asset counts once and not twice. `get` then lends a picture or a model whose arrays are empty, from the first moment on.
 
-**The card is counted by a plan.** What is loaded and evicted follows from the steps of the game and from nothing else, so a recorded run goes the same way on a slow computer, on a fast one and without a window. The store assumes that each step copies `copy_step` bytes to the card, 4 MiB if you say nothing. Set it to what your renderer surely copies in a step. When the renderer is slower than that for a while, the store holds more than `memory()` says, and `held()` is what it really holds. A game must not decide anything by `held()`.
+**The card is counted by a plan.** Each call of `exchange` is one step of it. What is loaded and evicted follows from these steps and from nothing else, so a recorded run goes the same way on a slow computer, on a fast one and without a window. The store assumes that each step copies `copy_step` bytes to the card, 4 MiB if you say nothing. Set it to what your renderer surely copies in a step. When the renderer is slower than that for a while, the store holds more than `memory()` says, and `held()` is what it really holds. A game must not decide anything by `held()`.
 
 A flight over 1,047 MiB of pictures and models stays under 256 MiB in every frame, with all that the card holds. `blood run --release asset_check.stream.main` shows it on any computer, and `asset_card.stream.main` on a graphics card.
 

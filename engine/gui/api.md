@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 64 types and 147
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 65 types and 152
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -369,6 +369,9 @@ pub fn Texts.languages(t: Texts) -> Vec<str>
 
 /// Whether the language in use runs from right to left.
 pub fn Texts.right_to_left(t: Texts) -> bool
+
+/// Whether a language has a text of its own for a key. A package adds only the words that a game left out.
+pub fn Texts.has(t: Texts, code: str, key: str) -> bool
 
 /// The text of a key in the language in use, then in the first language. `.None` when neither has it.
 pub fn Texts.get(t: Texts, key: str) -> Option<view str>
@@ -980,6 +983,10 @@ pub struct Ui {
 /// A UI with the built-in fonts, the theme `night` and no languages.
 pub fn Ui.new() -> Ui
 
+/// A UI without a single font, which costs nothing. It takes the place of one that another world takes over, as in
+/// `std.mem.replace(mut w.ui, gui.Ui.hollow())`, and it cannot show a text.
+pub fn Ui.hollow() -> Ui
+
 /// Shows the screen that `body` builds, for this frame of a game. Call it once in the hook `update`:
 /// `w.ui.show(mut cx) { mut v => menu(d, mut v) }`. Returns what the player asked for, in the order it
 /// happened. While a text field is open, `cx.window.typing` is on. The first call gives the player the buttons
@@ -989,6 +996,9 @@ pub fn Ui.show<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, body:
 /// Shows a screen without an engine around it: for tools, for tests, and for platforms of their own.
 /// `dt` is the time since the last frame in seconds.
 pub fn Ui.frame<Msg: std.Storable + std.Clone>(mut u: Ui, screen: Screen, events: Vec<Event>, dt: f32, body: (mut View<Msg>) -> ()) -> Vec<Msg>
+
+/// What the player asked for in the part of the screen that a guest built: see `gui.Guest`. Call it after `show`.
+pub fn Ui.asked<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, g: Guest<Msg>) -> Vec<Msg>
 
 /// Adds something the player did, for the next frame. A platform sends typed text, input methods and
 /// touches this way, and a test sends anything.
@@ -1050,6 +1060,28 @@ pub fn Ui.pointer_is_free(u: Ui) -> bool
 pub struct View<Msg> {
     // private state
 }
+
+/// A package that builds a part of a game's screen, as `pages` does. Its widgets send messages of its own, and the
+/// game sees nothing of them:
+///
+/// ```blood
+/// let own: gui.Guest<Ask> = gui.Guest.new()
+/// let sent = ui.show(mut cx) { mut v =>
+/// score(mut v)                                            // the game's widgets, with the game's messages
+/// v.guest(mut own) { mut v => v.button("Pause", .Pause) } // the package's
+/// }
+/// for a in ui.asked(mut cx, own) { .. }                       // what the package's widgets sent
+/// ```
+///
+/// A guest is made anew for every frame. It may build several parts, and it can have guests of its own.
+pub struct Guest<Msg> {
+    // private state
+}
+
+pub fn Guest.new<Msg>() -> Guest<Msg>
+
+/// Builds a part of the screen with the messages of a guest.
+pub fn View.guest<Msg, Own>(mut v: View<Msg>, mut g: Guest<Own>, body: (mut View<Own>) -> ())
 
 /// What a box looks like.
 @derive(Copy, Eq)
@@ -1128,7 +1160,8 @@ pub fn View.keyed<Msg>(mut v: View<Msg>, key: u64, body: (mut View<Msg>) -> ())
 pub fn View.dialog<Msg>(mut v: View<Msg>, title: str, move close: Msg, how: Box = Box {}, body: (mut View<Msg>) -> ())
 
 /// Puts a box above a place on the screen, in pixels: a name or a health bar over a thing in the game.
-/// `gui.over2` and `gui.over3` find the place. Nothing is built when it is far outside the screen.
+/// `gui.over2` and `gui.over3` find the place. Nothing is built when it is far outside the screen. Near the other
+/// texts and boxes of the screen it fades out, so a score in a corner stays readable.
 pub fn View.over<Msg>(mut v: View<Msg>, place: Option<math.Vec2>, how: Box = Box {}, body: (mut View<Msg>) -> ())
 
 /// Fills the whole screen behind everything that is built after it.
@@ -1249,6 +1282,9 @@ pub struct Button {
     pub w: Size = Size.Auto
     pub own: Option<Align> = .None
     pub at: sack.Anchor = sack.Anchor.Center
+    /// The mouse and a finger can press it, and keys and pads pass it by. For a button in the corner of a running
+    /// game, where Space and A belong to the game.
+    pub pointer_only: bool = false
 }
 
 /// A button. `msg` is sent when it is pressed.

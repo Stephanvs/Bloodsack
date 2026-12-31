@@ -23,6 +23,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`light`](../engine/light/package.blood) | Light that follows whatever moves | [list](../engine/light/api.md) |
 | [`nav`](../engine/nav/package.blood) | Navigation and game AI for 2D and 3D games | [list](../engine/nav/api.md) |
 | [`net`](../engine/net/package.blood) | Multiplayer: what is shared between machines, a server with prediction and lag compensation, rollback for two to four players, and a simulated network to test on | [list](../engine/net/api.md) |
+| [`pages`](../engine/pages/package.blood) | The pages around a game: loading, title, pause, settings and the end | [list](../engine/pages/api.md) |
 | [`phys2`](../engine/phys2/package.blood) | 2D rigid bodies for platformers, physics puzzles and games seen from above | [list](../engine/phys2/api.md) |
 | [`phys3`](../engine/phys3/package.blood) | 3D rigid bodies: piles, characters, ragdolls, cars and triangle levels | [list](../engine/phys3/api.md) |
 | [`platform`](../engine/platform/package.blood) | The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence) | [list](../engine/platform/api.md) |
@@ -1780,6 +1781,9 @@ pub struct Time {
     /// Seconds this call covers: `TICK` in `fixed_update`, the frame time in `update` and
     /// `late_update`, 0 in `update` while paused.
     pub dt: f32 = 0.0
+    /// Like `dt`, and it goes on while the game is paused or away: the real length of the frame in `update` and
+    /// `late_update`. For menus and whatever else moves over a game that stands still.
+    pub real_dt: f32 = 0.0
     /// Simulated seconds since the start. Stops while paused.
     pub now: f64 = 0.0
     /// Fixed steps so far.

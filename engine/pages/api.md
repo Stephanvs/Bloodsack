@@ -1,0 +1,286 @@
+# API of `pages`
+
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
+
+The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 8 types and 23
+functions of the package, in the namespace `pages`.
+
+| File | What it holds |
+|---|---|
+| `front` | Which page is open, and everything that `show` does by itself |
+| `look` | What a game says about its pages, and what the player set |
+| `views` | The pages |
+| `words` | The words on the pages, in the languages that the built-in fonts of `gui` can write |
+
+## `front.blood`: Which page is open, and everything that `show` does by itself
+
+```blood
+/// The pages of a game, its UI and the player's settings. A world has one, as a resource.
+@derive(sack.Dump)
+pub struct Front {
+    /// The UI that `screen.show` draws in `main`. Its theme and its texts are the game's.
+    pub ui: gui.Ui
+    pub settings: Settings = Settings {}
+    // private state
+}
+
+/// Pages for a new game, with the default theme.
+pub fn Front.new() -> Front
+
+/// Shows the page that is open. Call it once in the hook `update`. `body` builds what the game shows over its own
+/// picture, and the answer is what the player asked for there.
+///
+/// This is all that it does by itself:
+///
+/// - **Time.** `cx.time.paused` is on while a page is open, so `fixed_update` stands still, also while files come. With
+/// `look.alive` the title and the end page let the time go on. A game that sets `cx.time.paused` itself does so
+/// before `show`, and has its own pause back when the page closes. A new game begins without one. Nobody can stop a
+/// match over a network, so there the pages open over the game that goes on.
+/// - **Buttons.** `look.pause` opens the pause and closes it, and `look.full_screen` switches to the full screen and
+/// back. For a player with a finger there is a button in the corner.
+/// - **A game in its middle.** With `look.lost` the pause asks before the player starts again or leaves.
+/// - **Quit** calls `cx.window.close()`. The next frame is the last one, and there `front.quits()` is true.
+/// - **Settings.** They come from `pages.settings` in the save data with the first call, and go there when the
+/// player changes one. It sets `cx.audio.volume`, `cx.window.fullscreen`, `ui.options` and the language.
+/// `gui` keeps the player's buttons in `gui.buttons`. The language counts as soon as the game has it.
+/// - **Cursor.** It is `look.cursor` in the game and shows on every page.
+/// - **Words.** Every language of the game gets the words of the pages that it does not have.
+/// - **Loading.** The loading page opens before the title and before every new game, until `look.loading` is whole. A
+/// load of less than 0.4 seconds shows no bar, and a bar stays for 0.6 seconds, so nothing flashes. Whatever loads
+/// stands in `update`, because `fixed_update` stands still.
+/// - **The end page** takes no answer in its first 0.4 seconds, because the player may still be pressing a button of
+/// the game.
+///
+/// `Msg` is the type of the messages that the game's own buttons send. A game that only shows texts there writes
+/// `w.front.show<()>(mut cx, look) { mut v => v.text("$taken of 10", at: .TopLeft) }`.
+pub fn Front.show<Msg: std.Storable + std.Clone>(mut f: Front, mut cx: sack.Ctx, look: Look, body: (mut gui.View<Msg>) -> ()) -> Vec<Msg>
+
+/// `show` for a game with settings of its own. `rows` builds them above the others:
+/// `w.front.show_more(mut cx, look, { mut v => v.toggle("Tips", tips, Msg.Tips) }) { mut v => .. }`.
+pub fn Front.show_more<Msg: std.Storable + std.Clone>(
+    mut f: Front, mut cx: sack.Ctx, look: Look, rows: (mut gui.View<Msg>) -> (), body: (mut gui.View<Msg>) -> (),
+) -> Vec<Msg>
+
+/// Whether a new game begins now: the player pressed Play, Again or Start again, or a game without a title page has
+/// files to load when it starts. Ask it once after `show`, and make the world new:
+///
+/// ```blood
+/// if w.front.begins() { w = fresh(w.front.take()) }
+/// ```
+///
+/// `fresh` is a function of the game that `start` calls too: `fresh(pages.Front.new())`.
+pub fn Front.begins(mut f: Front) -> bool
+
+/// Hands the pages over to the world of a new game, with the player's settings and the page that is open. What stays
+/// behind is empty and goes away with the old world.
+pub fn Front.take(mut f: Front) -> Front
+
+/// Whether this is the last frame, by the button Quit or by the X of the window. The last moment to save something:
+/// `if w.front.quits() { cx.save.keep_run("run") }`. Ask it after `show`. In `fixed_update` ask `cx.window.is_closing()`.
+pub fn Front.quits(f: Front) -> bool
+
+/// Whether the game itself is open, and no page. For systems that must not run behind a title that is `alive`. Without
+/// `alive` nobody has to ask, because the time stands still on every page.
+pub fn Front.playing(f: Front) -> bool
+
+/// The page that the next `show` builds. Ask it before `show`, because `w` is lent to it: `let page = w.front.page()`.
+pub fn Front.page(f: Front) -> Page
+
+/// Ends the game that is played, and says how: `if won { w.front.end("Every coin is yours") }`. Call it before
+/// `show`, and the time stands still at once. Calling it again while the end page is open changes nothing. When the
+/// player has just opened the pause, the end page comes as soon as they go back. The words may be a key of the texts.
+pub fn Front.end(mut f: Front, words: str)
+
+/// Opens a page, for a button of the game's own. `.Settings` lead back to the page that was open. `.Loading` covers a
+/// game that needs more files for its next level, and leads back to the game. Call it before `show`, and the time stands
+/// still at once.
+pub fn Front.open(mut f: Front, page: Page)
+
+/// What a page needs to know. Only a game that uses one page by itself calls this, once in each frame. The first call
+/// reads the player's settings and puts them to use.
+pub fn Front.seen(mut f: Front, mut cx: sack.Ctx, look: Look) -> Seen
+
+/// Does what a page asks for. `show` calls it, and so does a game that uses one page by itself or builds one of its
+/// own. In its first 0.4 seconds the end page leads nowhere.
+pub fn Front.answer(mut f: Front, mut cx: sack.Ctx, a: Ask)
+```
+
+## `look.blood`: What a game says about its pages, and what the player set
+
+```blood
+/// A page around the game, or the game itself.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum Page {
+    /// Covers the game while its files come.
+    Loading
+    Title
+    /// The game itself, with whatever it shows over its picture.
+    Play
+    Pause
+    Settings
+    /// Won or lost.
+    End
+}
+
+/// What the pages show. A game makes one in every frame, from what it knows then. Only `title` has no default. A
+/// text may be a key of `front.ui.texts`.
+pub struct Look {
+    pub title: str
+    /// Below the title.
+    pub line: str = ""
+    /// At the foot of the title page and on the end page, such as the best score.
+    pub note: str = ""
+    /// What a player loses who leaves a game in the middle: `lost: "The lanterns of this trip are lost."`. The pause
+    /// then asks with this sentence before `Start again` and before `To the title`. Without it nothing asks.
+    pub lost: str = ""
+    /// The player can choose other buttons for these in the settings. `pause` and `full_screen` come with them.
+    pub actions: Vec<sack.Action> = []
+    pub pause: sack.Action = sack.Action { name: "pause", buttons: [.Escape, .PadStart] }
+    pub full_screen: sack.Action = sack.Action { name: "full_screen", buttons: [.F11] }
+    /// How far the files are: `pages.progress(w.store)`. Without it nothing has to load.
+    pub loading: Loading = Loading {}
+    /// The settings have a slider for music. The game plays it as loud as `front.settings.music`.
+    pub music: bool = false
+    /// Off where a program cannot end itself, as on a phone.
+    pub quit: bool = true
+    /// The game goes on behind the title and the end page, for moving water or for music. Its systems ask
+    /// `front.playing()`. Otherwise time stands still there.
+    pub alive: bool = false
+    /// The game shows buttons of its own all the time, as a farm or a card game does. The settings then say which
+    /// keys the menus need.
+    pub in_menus: bool = false
+    /// What the mouse cursor does in the game: `.Captured` for looking around. On every page it shows.
+    pub cursor: sack.Cursor = sack.Cursor.Shown
+    /// Pages that this game does not have. With `[.Title]` it begins at once. With `[.End]` a game that ends leads to
+    /// the title. A game that only wants the settings leaves out `[.Title, .Pause, .End]` and opens them with
+    /// `front.open(.Settings)`.
+    pub without: Vec<Page> = []
+    /// Pages that the game builds itself, in the same block as its score display. Read `let page = w.front.page()`
+    /// before `show` to know which one is open.
+    pub own: Vec<Page> = []
+}
+
+/// How far the files of a game are.
+pub struct Loading {
+    /// From 0 to 1. The game begins at 1.
+    pub part: f32 = 1.0
+    /// The names of the files that could not be loaded. The loading page then stays, shows them, and offers to go on.
+    /// Why each one failed is for whoever makes the game, so it belongs into `cx.problems`. An asset store sees to
+    /// that itself.
+    pub missing: Vec<str> = []
+    /// Rises with each piece of work, as `store.done()` does. When neither this nor `part` changes for 5 seconds,
+    /// `cx.problems` says what may be wrong.
+    pub done: u64 = 0
+}
+
+/// What to say about an asset store: `loading: pages.progress(w.store)`. Its failed files are the missing ones. The
+/// store has to go on while the time stands still, so call `store.exchange` in `update`.
+pub fn progress(store: assets.Assets) -> Loading
+
+/// What the player set. It is saved as `pages.settings`, and the pages apply all of it but `music`. A game may set
+/// other values to begin with in `start`: `w.front.settings.music = 0.5`.
+@derive(Eq, std.Json)
+pub struct Settings {
+    /// How loud everything is: `cx.audio.volume`.
+    pub volume: f32 = 1.0
+    /// For the game's own mixer: `mixer.set_bus_volume(sound.Bus.MUSIC, w.front.settings.music)`.
+    pub music: f32 = 0.8
+    /// `cx.window.fullscreen`.
+    pub full_screen: bool = false
+    /// How large the letters are, `ui.options.text`. 1 is the size that the theme has.
+    pub letters: f32 = 1.0
+    /// `ui.options.high_contrast`.
+    pub contrast: bool = false
+    /// `ui.options.less_motion`. A game with a shaking camera or flashes asks this too.
+    pub less_motion: bool = false
+    /// The code of the language, or empty for the one that the game begins with.
+    pub language: str = ""
+}
+
+/// Where the settings are in the save data. The buttons that the player chose are in `gui.SAVED_BUTTONS`.
+pub const SAVED: str = "pages.settings"
+```
+
+## `views.blood`: The pages
+
+```blood
+/// What a page shows. `Front.seen` makes it.
+pub struct Seen {
+    pub look: Look
+    pub settings: Settings
+    /// What `front.end` was given.
+    pub words: str
+    /// The codes of the languages that the game has.
+    pub languages: Vec<str>
+    /// What the player wants to do and is asked about, when `look.lost` has something to say.
+    pub sure: Option<Loss>
+    /// How full the bar is, or `.None` while loading is too young to tell.
+    pub bar: Option<f32>
+    /// The player uses a finger, so there is no key for a pause.
+    pub touch: bool
+}
+
+/// The ways out of a game in its middle.
+@derive(Copy, Eq, Show, sack.Dump)
+pub enum Loss { Again, Title, Quit }
+
+/// What a page asks for. `Front.answer` does it.
+@derive(Copy)
+pub enum Ask {
+    /// A new game: Play, Again and Start again.
+    Play
+    GoOn
+    Open(Page)
+    /// Out of the settings, to where they were opened.
+    Back
+    /// Ends the program.
+    Quit
+    /// Asks the player whether they are sure, or takes the question back.
+    Sure(Option<Loss>)
+    /// Goes on without the files that are missing.
+    Skip
+    Volume(f32)
+    Music(f32)
+    FullScreen(bool)
+    Letters(f32)
+    Contrast(bool)
+    LessMotion(bool)
+    /// The place of the language in `ui.texts.languages()`.
+    Language(u64)
+}
+
+/// The name of the game, and Play.
+pub fn title(s: Seen, mut v: gui.View<Ask>)
+
+/// A bar while the files come. When some of them are missing it names them.
+pub fn loading(s: Seen, mut v: gui.View<Ask>)
+
+/// Lies over the game while it stands still. A player who would lose something is asked first.
+pub fn pause(s: Seen, mut v: gui.View<Ask>)
+
+/// The question before a game in its middle is lost. Going back is the answer that a quick press gives.
+pub fn sure(s: Seen, loss: Loss, mut v: gui.View<Ask>)
+
+/// Won or lost, in the words that `front.end` was given.
+pub fn end(s: Seen, mut v: gui.View<Ask>)
+
+/// Sound, picture, reading and buttons.
+pub fn settings(s: Seen, mut v: gui.View<Ask>)
+
+/// The settings with rows of the game's own above the others.
+pub fn settings_with(s: Seen, mut v: gui.View<Ask>, rows: (mut gui.View<Ask>) -> ())
+
+/// Over the running game: a button for a pause, for a player without keys.
+pub fn play(s: Seen, mut v: gui.View<Ask>)
+```
+
+## `words.blood`: The words on the pages, in the languages that the built-in fonts of `gui` can write
+
+```blood
+/// The words of a language as lines for `ui.texts.add`, to translate them into another one. Empty for a language
+/// that is not here.
+pub fn words(code: str) -> str
+
+/// How the speakers of a language write its name, or the code of one that is not here.
+pub fn name_of(code: str) -> str
+```

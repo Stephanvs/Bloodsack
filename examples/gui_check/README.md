@@ -10,11 +10,12 @@ A small harbour game that is mostly screens. It shows how a game uses `engine/gu
 | `game.blood` | The world, the messages, and what each one does |
 | `words.blood` | The texts in English, German, Greek, Russian and Hebrew |
 | `labels.blood` | Names and health bars over boats, with the health of the module `harm` |
+| `around.blood` | The pages of `engine/pages` as a game gets them that says nothing about their look |
 | `play.blood` | `main` for playing it in a window |
 | `play_tests.blood` | A gamepad that walks through all of it |
 | `fit.blood` | Looks for a text that does not fit, in 5 languages on 6 screens |
 
-[`pictures/screens.png`](pictures/screens.png) shows every screen in the three built-in themes.
+[`pictures/screens.png`](pictures/screens.png) shows every screen in the three built-in themes, and [`pictures/pages.png`](pictures/pages.png) the pages of `engine/pages`.
 
 ## Commands
 
@@ -25,6 +26,7 @@ blood run gui_check.play.main                        # play it in a window
 blood run --release gui_check.main -- card DIR       # every screen from the graphics card, compared with the CPU
 blood run --release gui_check.main -- load DIR       # what 500 widgets cost, on both backends
 blood run --release gui_check.main -- pictures DIR   # every screen in every theme, as PNG files
+blood run --release gui_check.main -- pages DIR      # the pages of `engine/pages` in every theme, and on a phone
 blood run --release gui_check.main -- quality        # layout, focus, contrast, fit, letters, time
 blood run --release gui_check.main -- frames         # only the time of a frame
 blood bench -k gui.                                  # the same frame as a benchmark

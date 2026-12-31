@@ -1,0 +1,387 @@
+/// Which page is open, and everything that `show` does by itself.
+namespace pages
+
+/// The pages of a game, its UI and the player's settings. A world has one, as a resource.
+@derive(sack.Dump)
+pub struct Front {
+    /// The UI that `screen.show` draws in `main`. Its theme and its texts are the game's.
+    pub ui: gui.Ui
+    pub settings: Settings = Settings {}
+    priv page: Page = Page.Loading
+    /// Where the settings lead back to.
+    priv back: Page = Page.Title
+    /// Where loading leads: to the title in the beginning, and then to the game.
+    priv after: Page = Page.Title
+    /// What the end page says.
+    priv words: str = ""
+    /// The game ended while the player was on another page. The end page waits until they go back.
+    priv ended: bool = false
+    /// The question that the pause asks.
+    priv sure: Option<Loss> = .None
+    /// Seconds since the page opened. They pass during a pause too.
+    priv since: f32 = 0.0
+    /// How far the loading was in the last frame, and for how many seconds it did nothing.
+    priv part: f32 = 0.0
+    priv done: u64 = 0
+    priv stuck: f32 = 0.0
+    /// How full the bar of the loading page is, whether the page covers the game, and for how long it has.
+    priv bar: f32 = 0.0
+    priv covers: bool = false
+    priv covered: f32 = 0.0
+    priv skipped: bool = false
+    /// A new game begins, a `show` has ended since, and it was the game that began it and not the player.
+    priv begun: bool = false
+    priv offered: bool = false
+    priv by_itself: bool = false
+    priv quitting: bool = false
+    /// Whether these pages hold the time, whether the game itself had stopped it, and the last step before.
+    priv still: bool = false
+    priv theirs: bool = false
+    priv tick: u64 = 0
+    priv once: Once = Once {}
+}
+
+/// What belongs to this program and not to the run. A run that goes on does not change it.
+priv struct Once {
+    /// The saved settings have been read.
+    read: bool = false
+    /// `show` has been called.
+    shown: bool = false
+    /// The settings that count now.
+    used: Option<Settings> = .None
+    /// How many languages have their words.
+    worded: u64 = 0
+    cursor: Option<sack.Cursor> = .None
+}
+
+impl sack.Dump for Once {
+    fn dump(x: Once, mut out: str) { out.push("null") }
+    fn save(x: Once, mut out: sack.Saver) fails { sack.BadSnapshot } {}
+    fn load(mut from: sack.Loader) -> Once fails { sack.BadSnapshot } { Once {} }
+    fn load_over(mut x: Once, mut from: sack.Loader) -> bool fails { sack.BadSnapshot } { true }
+    fn shape(probe: Option<Once>, mut out: sack.Shapes) { out.put("pages.Once ") }
+}
+
+/// A load that takes less than this has no bar, and a bar stays at least this long. So nothing flashes.
+priv const PATIENCE: f32 = 0.4
+priv const CALM: f32 = 0.6
+/// So long the end page takes no answer, because the player may still press the button that jumped or fired.
+priv const GUARD: f32 = 0.4
+/// When nothing loads for so long, whoever makes the game hears of it.
+priv const STUCK: f32 = 5.0
+
+/// Pages for a new game, with the default theme.
+pub fn Front.new() -> Front { Front { ui: gui.Ui.new() } }
+
+/// Shows the page that is open. Call it once in the hook `update`. `body` builds what the game shows over its own
+/// picture, and the answer is what the player asked for there.
+///
+/// This is all that it does by itself:
+///
+/// - **Time.** `cx.time.paused` is on while a page is open, so `fixed_update` stands still, also while files come. With
+///   `look.alive` the title and the end page let the time go on. A game that sets `cx.time.paused` itself does so
+///   before `show`, and has its own pause back when the page closes. A new game begins without one. Nobody can stop a
+///   match over a network, so there the pages open over the game that goes on.
+/// - **Buttons.** `look.pause` opens the pause and closes it, and `look.full_screen` switches to the full screen and
+///   back. For a player with a finger there is a button in the corner.
+/// - **A game in its middle.** With `look.lost` the pause asks before the player starts again or leaves.
+/// - **Quit** calls `cx.window.close()`. The next frame is the last one, and there `front.quits()` is true.
+/// - **Settings.** They come from `pages.settings` in the save data with the first call, and go there when the
+///   player changes one. It sets `cx.audio.volume`, `cx.window.fullscreen`, `ui.options` and the language.
+///   `gui` keeps the player's buttons in `gui.buttons`. The language counts as soon as the game has it.
+/// - **Cursor.** It is `look.cursor` in the game and shows on every page.
+/// - **Words.** Every language of the game gets the words of the pages that it does not have.
+/// - **Loading.** The loading page opens before the title and before every new game, until `look.loading` is whole. A
+///   load of less than 0.4 seconds shows no bar, and a bar stays for 0.6 seconds, so nothing flashes. Whatever loads
+///   stands in `update`, because `fixed_update` stands still.
+/// - **The end page** takes no answer in its first 0.4 seconds, because the player may still be pressing a button of
+///   the game.
+///
+/// `Msg` is the type of the messages that the game's own buttons send. A game that only shows texts there writes
+/// `w.front.show<()>(mut cx, look) { mut v => v.text("$taken of 10", at: .TopLeft) }`.
+pub fn Front.show<Msg: std.Storable + std.Clone>(mut f: Front, mut cx: sack.Ctx, look: Look, body: (mut gui.View<Msg>) -> ()) -> Vec<Msg> {
+    f.show_more(mut cx, look, { mut _v => {} }, body)
+}
+
+/// `show` for a game with settings of its own. `rows` builds them above the others:
+/// `w.front.show_more(mut cx, look, { mut v => v.toggle("Tips", tips, Msg.Tips) }) { mut v => .. }`.
+pub fn Front.show_more<Msg: std.Storable + std.Clone>(
+    mut f: Front, mut cx: sack.Ctx, look: Look, rows: (mut gui.View<Msg>) -> (), body: (mut gui.View<Msg>) -> (),
+) -> Vec<Msg> {
+    // Time may stand still for the game. It does not for the pages.
+    let dt = cx.time.real_dt
+    f.quitting = cx.window.is_closing()
+    f.since += dt
+    prepare(mut f, mut cx)
+    if !f.once.shown {
+        f.once.shown = true
+        let titled = !look.without.contains(.Title)
+        // The first picture has a page already. A title of the game's own hears of it first, through `page()`.
+        if !titled || !look.own.contains(.Title) { load(mut f, mut cx, look, 0.0) }
+        // A step has run before the pages could stop the time. After a title the game begins anew, and here it has to.
+        if f.page == Page.Loading && !titled {
+            f.begun = true
+            f.by_itself = true
+        }
+    } else if f.begun && f.offered {
+        f.begun = false
+        if !f.by_itself { cx.problems.note("pages", "the player began a new game, and nobody asked. After `show` write `if w.front.begins() { .. }`, and make the world new there") }
+    }
+    if f.page == Page.End && look.without.contains(.End) {
+        if look.without.contains(.Title) { f.begin() } else { f.open(.Title) }
+    }
+
+    let own: gui.Guest<Ask> = gui.Guest.new()
+    let more: gui.Guest<Msg> = gui.Guest.new()
+    let page = f.page
+    let seen = look_at(f, look)
+    let opening = page == Page.Loading && f.after == Page.Title
+    let theirs = look.own.contains(page)
+    let under = page == Page.Play || page == Page.Pause || page == Page.End || page == Page.Loading && !f.covers && !opening
+    let sent = f.ui.show(mut cx) { mut v =>
+        if under || theirs { body(mut v) }
+        if !theirs {
+            v.guest(mut own) { mut v =>
+                match page {
+                    .Loading => if !under { loading(seen, mut v) }
+                    .Title => title(seen, mut v)
+                    .Play => play(seen, mut v)
+                    .Pause => pause(seen, mut v)
+                    .Settings => settings_with(seen, mut v) { mut v => v.guest(mut more, rows) }
+                    .End => end(seen, mut v)
+                }
+            }
+        }
+    }
+    sent.append_move(f.ui.asked(mut cx, more))
+    let asked = f.ui.asked(mut cx, own)
+    let chose = !asked.is_empty()
+    for a in move asked { f.answer(mut cx, a) }
+
+    if f.ui.action_anywhere(cx.input, look.full_screen) { f.answer(mut cx, .FullScreen(!f.settings.full_screen)) }
+    if !chose && f.ui.action_anywhere(cx.input, look.pause) {
+        if page == .Play && !look.without.contains(.Pause) { f.open(.Pause) }
+        // On a pad the button that paused is not the one that closes a dialog. It takes a question back first.
+        if page == .Pause { if f.sure is .Some(_) { f.sure = .None } else { f.open(.Play) } }
+    }
+
+    // At the end, so that `page()` says what the next picture shows. The files of a game that begins now are not
+    // known before the next frame.
+    if !f.begun { load(mut f, mut cx, look, dt) }
+    f.offered = f.begun
+    hold_time(mut f, mut cx, look)
+    let cursor = if f.page == .Play { look.cursor } else { sack.Cursor.Shown }
+    if f.page != .Play || f.once.cursor != Option.Some(cursor) {
+        f.once.cursor = .Some(cursor)
+        cx.window.cursor = cursor
+    }
+    sent
+}
+
+/// Whether a new game begins now: the player pressed Play, Again or Start again, or a game without a title page has
+/// files to load when it starts. Ask it once after `show`, and make the world new:
+///
+/// ```blood
+/// if w.front.begins() { w = fresh(w.front.take()) }
+/// ```
+///
+/// `fresh` is a function of the game that `start` calls too: `fresh(pages.Front.new())`.
+pub fn Front.begins(mut f: Front) -> bool { std.mem.replace(mut f.begun, false) }
+
+/// Hands the pages over to the world of a new game, with the player's settings and the page that is open. What stays
+/// behind is empty and goes away with the old world.
+pub fn Front.take(mut f: Front) -> Front { std.mem.replace(mut f, Front { ui: gui.Ui.hollow() }) }
+
+/// Whether this is the last frame, by the button Quit or by the X of the window. The last moment to save something:
+/// `if w.front.quits() { cx.save.keep_run("run") }`. Ask it after `show`. In `fixed_update` ask `cx.window.is_closing()`.
+pub fn Front.quits(f: Front) -> bool { f.quitting }
+
+/// Whether the game itself is open, and no page. For systems that must not run behind a title that is `alive`. Without
+/// `alive` nobody has to ask, because the time stands still on every page.
+pub fn Front.playing(f: Front) -> bool { f.page == Page.Play }
+
+/// The page that the next `show` builds. Ask it before `show`, because `w` is lent to it: `let page = w.front.page()`.
+pub fn Front.page(f: Front) -> Page { f.page }
+
+/// Ends the game that is played, and says how: `if won { w.front.end("Every coin is yours") }`. Call it before
+/// `show`, and the time stands still at once. Calling it again while the end page is open changes nothing. When the
+/// player has just opened the pause, the end page comes as soon as they go back. The words may be a key of the texts.
+pub fn Front.end(mut f: Front, words: str) {
+    if f.begun || f.ended { return }
+    let away = f.page == .Pause || f.page == .Settings && (f.back == .Pause || f.back == .Play)
+    if f.page != .Play && !away { return }
+    f.words = words.clone()
+    if away { f.ended = true } else { f.open(.End) }
+}
+
+/// Opens a page, for a button of the game's own. `.Settings` lead back to the page that was open. `.Loading` covers a
+/// game that needs more files for its next level, and leads back to the game. Call it before `show`, and the time stands
+/// still at once.
+pub fn Front.open(mut f: Front, page: Page) {
+    if page == .Settings && f.page != .Settings { f.back = f.page }
+    f.page = if page == .Play && f.ended { Page.End } else { page }
+    if page != .Pause && page != .Settings { f.ended = false }
+    // Whoever leaves for the title leaves their own pause behind too.
+    if page == .Title { f.theirs = false }
+    if page == .Loading {
+        f.after = .Play
+        f.part = 0.0
+        f.stuck = 0.0
+        f.bar = 0.0
+        f.covers = false
+        f.covered = 0.0
+        f.skipped = false
+    }
+    f.sure = .None
+    f.since = 0.0
+}
+
+/// A new game.
+priv fn Front.begin(mut f: Front) {
+    f.begun = true
+    f.offered = false
+    f.by_itself = false
+    f.theirs = false
+    f.open(.Loading)
+}
+
+/// What a page needs to know. Only a game that uses one page by itself calls this, once in each frame. The first call
+/// reads the player's settings and puts them to use.
+pub fn Front.seen(mut f: Front, mut cx: sack.Ctx, look: Look) -> Seen {
+    prepare(mut f, mut cx)
+    f.since += cx.time.real_dt
+    look_at(f, look)
+}
+
+priv fn look_at(f: Front, look: Look) -> Seen {
+    Seen {
+        look: look.clone(), settings: f.settings.clone(), words: f.words.clone(), sure: f.sure, languages: f.ui.texts.languages()
+        bar: if f.covers { .Some(f.bar) } else { .None }, touch: f.ui.state().device == gui.Device.Touch
+    }
+}
+
+/// Does what a page asks for. `show` calls it, and so does a game that uses one page by itself or builds one of its
+/// own. In its first 0.4 seconds the end page leads nowhere.
+pub fn Front.answer(mut f: Front, mut cx: sack.Ctx, a: Ask) {
+    prepare(mut f, mut cx)
+    let leads = match a {
+        .Play | .GoOn | .Open(_) | .Back | .Quit => true
+        _ => false
+    }
+    // Of two answers in one frame a new game is the one that counts.
+    if leads && (f.begun || f.page == .End && f.since < GUARD) { return }
+    match a {
+        .Play => {
+            f.begin()
+            // The new game takes no step before its first page. Without `show` nobody would give the time back.
+            if f.once.shown {
+                f.still = true
+                f.tick = cx.time.tick
+                cx.time.paused = true
+            }
+            return
+        }
+        .GoOn => return f.open(.Play)
+        .Open(page) => return f.open(page)
+        .Back => {
+            let back = f.back
+            return f.open(back)
+        }
+        .Skip => {
+            f.skipped = true
+            return
+        }
+        .Sure(loss) => {
+            f.sure = loss
+            return
+        }
+        .Quit => return cx.window.close()
+        .Volume(x) => f.settings.volume = x
+        .Music(x) => f.settings.music = x
+        .FullScreen(x) => f.settings.full_screen = x
+        .Letters(x) => f.settings.letters = x
+        .Contrast(x) => f.settings.contrast = x
+        .LessMotion(x) => f.settings.less_motion = x
+        .Language(i) => {
+            let all = f.ui.texts.languages()
+            if i < all.len() { f.settings.language = all[i].clone() }
+        }
+    }
+    use_settings(mut f, mut cx)
+    cx.save.write(SAVED, f.settings)
+}
+
+/// Reads the settings once, applies them when they changed, and gives new languages their words.
+priv fn prepare(mut f: Front, mut cx: sack.Ctx) {
+    if !f.once.read {
+        f.once.read = true
+        if cx.save.read<Settings>(SAVED) is .Some(own) { f.settings = own }
+    }
+    let count = f.ui.texts.languages().len()
+    if count == 0 || count != f.once.worded {
+        for code in fill_in(mut f.ui.texts) {
+            cx.problems.note("pages", "the pages have no words in `$code`, so they are English there. Translate the lines of `pages.words(\"en\")` and give them to `front.ui.texts.add(\"$code\", ..)`")
+        }
+        f.once.worded = f.ui.texts.languages().len()
+        // The language that the player chose may have come only now.
+        if !f.settings.language.is_empty() { let _ = f.ui.texts.use_language(f.settings.language) }
+    }
+    if f.once.used is .Some(used) && used == f.settings { return }
+    use_settings(mut f, mut cx)
+}
+
+priv fn use_settings(mut f: Front, mut cx: sack.Ctx) {
+    let s = f.settings.clone()
+    cx.audio.volume = s.volume
+    cx.window.fullscreen = s.full_screen
+    f.ui.options = gui.Options { text: s.letters, high_contrast: s.contrast, less_motion: s.less_motion, ..f.ui.options }
+    if !s.language.is_empty() { let _ = f.ui.texts.use_language(s.language) }
+    f.once.used = .Some(s)
+}
+
+/// Stops the time while a page is open that stops it, and gives back what the game had when it closes.
+priv fn hold_time(mut f: Front, mut cx: sack.Ctx, look: Look) {
+    let still = match f.page {
+        .Play => false
+        .Loading | .Pause => true
+        .Title | .End => !look.alive
+        .Settings => f.back != .Title && f.back != .End || !look.alive
+    }
+    if f.still {
+        // The game wrote into it since the last call, so this is what it wants when the page is gone.
+        if !cx.time.paused {
+            f.theirs = false
+            if cx.time.tick != f.tick {
+                cx.problems.note("pages", "the game ran on behind a page, because it set `cx.time.paused` to false after `show`. Set it before `show`: then the page holds the time, and gives the game its own pause back")
+            }
+        }
+    } else if still { f.theirs = cx.time.paused && !f.begun }
+    if still { cx.time.paused = true } else if f.still { cx.time.paused = f.theirs }
+    f.still = still
+    f.tick = cx.time.tick
+}
+
+/// Decides whether the loading page shows, and when it is over.
+priv fn load(mut f: Front, mut cx: sack.Ctx, look: Look, dt: f32) {
+    if f.page != Page.Loading { return }
+    if f.after == Page.Title && look.without.contains(.Title) { f.after = .Play }
+    // A game that has nothing to load may say `0.0 / 0.0`, and that is whole.
+    let whole = !(look.loading.part < 1.0)
+    f.stuck = if whole || look.loading.part != f.part || look.loading.done != f.done { 0.0 } else { f.stuck + dt }
+    f.part = look.loading.part
+    f.done = look.loading.done
+    if f.stuck >= STUCK {
+        cx.problems.note("pages", "nothing has loaded for 5 seconds on the loading page. Either the disk is that slow, or whatever loads stands in `fixed_update`, and that stands still with the time. Call `w.store.exchange(mut cx.files, mut cx.problems)` in `update`")
+    }
+    let missing = whole && !look.loading.missing.is_empty() && !f.skipped
+    if !look.without.contains(.Loading) && (!whole || missing) || f.covers {
+        // More files may turn up while the first ones come, and the bar must not go back.
+        if look.loading.part >= 0.0 { f.bar = std.f32.max(f.bar, std.f32.min(look.loading.part, 1.0)) }
+        if f.since >= PATIENCE || missing { f.covers = true }
+        if f.covers { f.covered += dt }
+        if !whole || missing || f.covers && f.covered < CALM && !f.skipped { return }
+    }
+    f.covers = false
+    let next = f.after
+    f.open(next)
+}
