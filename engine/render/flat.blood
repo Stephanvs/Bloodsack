@@ -17,6 +17,11 @@ pub struct Flat {
     priv filters: [Option<gpu.Pipeline>; 2]
     /// For quads that lamps light. Made for the first picture that is not as bright as day.
     priv lit: Option<gpu.Pipeline>
+    /// Images with a paint: their numbers, where those are on the card, and a pipeline for each way to blend and one for the light of
+    /// lamps. All are made when the first one comes.
+    painted: Vec<f32> = []
+    priv brushes: Option<gpu.Buffer> = .None
+    priv paints: [Option<gpu.Pipeline>; 4]
     /// Whether what is drawn now is lit, and whether anything of this picture is.
     priv shaded: bool = false
     priv dusky: bool = false
@@ -46,7 +51,7 @@ priv struct FlatPart { area: [u32; 4], first: u64 }
 
 /// Quads next to each other that share at most eight images and one way to blend. What covers and what adds go together.
 @derive(Copy)
-priv struct Batch { images: [gpu.Sampled; 8], used: u64, first: u32, count: u32, way: u64 }
+struct Batch { images: [gpu.Sampled; 8], used: u64, first: u32, count: u32, way: u64 }
 
 /// Images that one draw can choose from.
 const IMAGES: u64 = 8
@@ -87,7 +92,7 @@ const LIT: f32 = 16.0
 priv fn way_of(b: sack.Blend) -> f32 { match b { .Cover => 0.0, .Add => 1.0, .Multiply => 2.0, .Screen => 3.0 } }
 
 /// Which pipeline it takes: 0, or one more than its place in `Flat.filters`.
-priv fn pipe_of(b: sack.Blend) -> u64 { match b { .Cover | .Add => 0, .Multiply => 1, .Screen => 2 } }
+fn pipe_of(b: sack.Blend) -> u64 { match b { .Cover | .Add => 0, .Multiply => 1, .Screen => 2 } }
 
 priv fn flat_spec(output: gpu.Format, samples: u32, blend: gpu.Blend, lit: bool = false) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
@@ -126,7 +131,7 @@ priv fn Flat.with(mut g: gpu.Gpu, output: gpu.Format, samples: u32, move font: F
     let quads = g.buffer(bytes, vertex: true)?
     let staging = g.staging(std.num.max(bytes, font.width * font.height + 4096))?
     Flat {
-        font, pipeline, filters: [.None, .None], lit: .None, output, samples, sampler: g.sampler()?, sharp: g.sampler(smooth: false)?, letters, blank, quads, staging
+        font, pipeline, filters: [.None, .None], lit: .None, paints: [.None, .None, .None, .None], output, samples, sampler: g.sampler()?, sharp: g.sampler(smooth: false)?, letters, blank, quads, staging
         data: [], runs: [], placed: [], tones: Tones.new(), size: math.Vec2.new(1.0, 1.0)
     }
 }
@@ -141,6 +146,7 @@ pub fn Flat.close(move f: Flat, g: gpu.Gpu) needs { gpu.Driver } {
 pub fn Flat.begin(mut f: Flat, width: f32, height: f32) {
     f.size = math.Vec2.new(width, height)
     f.data.clear()
+    f.painted.clear()
     f.runs.clear()
     f.parts.clear()
     f.shaded = false
@@ -157,13 +163,13 @@ priv fn Flat.opened(f: Flat) -> u64 { if f.parts.is_empty() { 0 } else { f.parts
 pub fn Flat.batches(f: Flat) -> u64 { f.runs.len() }
 
 /// Quads added since `begin`.
-pub fn Flat.count(f: Flat) -> u64 { f.data.len() / FLOATS }
+pub fn Flat.count(f: Flat) -> u64 { f.data.len() / FLOATS + f.painted.len() / PAINTED_FLOATS }
 
 /// Draws an image. `at` is its centre in pixels, and `half` is half its size. A negative `half` mirrors it.
 pub fn Flat.image(mut f: Flat, image: gpu.Texture, at: math.Vec2, half: math.Vec2, how: ImageStyle = ImageStyle {}) {
     let p = how.part
     let uv = [if half.x < 0.0 { p[2] } else { p[0] }, if half.y < 0.0 { p[3] } else { p[1] }, if half.x < 0.0 { p[0] } else { p[2] }, if half.y < 0.0 { p[1] } else { p[3] }]
-    f.open_batch(how.blend)
+    f.open_batch(pipe_of(how.blend))
     // Texels of the image for each pixel, along the side where there are more.
     let across = (p[2] - p[0]).abs() * image.width.to_f32() / std.num.max(half.x.abs() * 2.0, 0.001)
     let down = (p[3] - p[1]).abs() * image.height.to_f32() / std.num.max(half.y.abs() * 2.0, 0.001)
@@ -181,14 +187,14 @@ pub fn Flat.image(mut f: Flat, image: gpu.Texture, at: math.Vec2, half: math.Vec
 /// Draws a filled box whose corners are rounded by `radius` pixels. A square with a radius of half
 /// its side is a circle.
 pub fn Flat.block(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, radius: f32, color: sack.Color, blend: sack.Blend = sack.Blend.Cover) {
-    f.open_batch(blend)
+    f.open_batch(pipe_of(blend))
     f.quad(at, half, turn, BOX + way_of(blend) * WAYS, radius, color, [0.0, 0.0, 0.0, 0.0])
 }
 
 /// Draws one line of text from its top left corner, `size` pixels high. `turn` is clockwise around that
 /// corner, in radians.
 pub fn Flat.text(mut f: Flat, text: str, at: math.Vec2, size: f32, color: sack.Color, turn: f32 = 0.0) {
-    f.open_batch(.Cover)
+    f.open_batch(0)
     let placed = std.mem.take(mut f.placed)
     placed.clear()
     f.font.layout(text, size, mut placed)
@@ -200,24 +206,33 @@ pub fn Flat.text(mut f: Flat, text: str, at: math.Vec2, size: f32, color: sack.C
     f.placed = placed
 }
 
-/// Opens a batch for what blends like this, unless the open one does. Boxes and letters need no image, so they join any of them.
-priv fn Flat.open_batch(mut f: Flat, blend: sack.Blend) {
-    let way = pipe_of(blend)
+/// Opens a batch for what takes this pipeline, unless the open one does: see `pipe_of`. Boxes and letters need no image, so they join any of them.
+fn Flat.open_batch(mut f: Flat, way: u64) {
     let last = f.runs.len()
     // Each part of the picture begins with a batch of its own.
     let is_open = last > f.opened()
     if is_open && f.runs[last - 1].way == way { return }
     if is_open && f.runs[last - 1].count == 0 {
         f.runs[last - 1].way = way
+        f.runs[last - 1].first = f.next_of(way)
         return
     }
     let none: [gpu.Sampled; 8] = [gpu.Sampled { texture: f.blank, sampler: f.sampler }; 8]
     // The images of the last one stay, so what comes back to it finds them.
-    f.runs.push(if last > 0 { Batch { first: f.count().to_u32(), count: 0, way, ..f.runs[last - 1] } } else { Batch { images: none, used: 0, first: 0, count: 0, way } })
+    f.runs.push(if last > 0 { Batch { first: f.next_of(way), count: 0, way, ..f.runs[last - 1] } } else { Batch { images: none, used: 0, first: 0, count: 0, way } })
+}
+
+/// The place that the next quad of a pipeline gets. Painted ones are counted apart.
+priv fn Flat.next_of(f: Flat, way: u64) -> u32 { if way >= PAINTED { (f.painted.len() / PAINTED_FLOATS).to_u32() } else { (f.data.len() / FLOATS).to_u32() } }
+
+/// Opens a batch like the last one, without its images.
+fn Flat.next_batch(mut f: Flat) {
+    let way = f.runs[f.runs.len() - 1].way
+    f.runs.push(Batch { images: [gpu.Sampled { texture: f.blank, sampler: f.sampler }; 8], used: 0, first: f.next_of(way), count: 0, way })
 }
 
 /// The place of an image in the open batch. A new batch opens when there is none left.
-priv fn Flat.slot_of(mut f: Flat, image: gpu.Sampled) -> u64 {
+fn Flat.slot_of(mut f: Flat, image: gpu.Sampled) -> u64 {
     let last = f.runs.len() - 1
     // The newest first: a row of the same image finds it at once.
     for i in 0..f.runs[last].used {
@@ -225,7 +240,7 @@ priv fn Flat.slot_of(mut f: Flat, image: gpu.Sampled) -> u64 {
         if f.runs[last].images[k].texture == image.texture && f.runs[last].images[k].sampler == image.sampler { return k }
     }
     if f.runs[last].used == IMAGES {
-        f.runs.push(Batch { images: [gpu.Sampled { texture: f.blank, sampler: f.sampler }; 8], used: 0, first: f.count().to_u32(), count: 0, way: f.runs[last].way })
+        f.next_batch()
         last += 1
     }
     let k = f.runs[last].used
@@ -247,21 +262,26 @@ priv fn Flat.quad(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, kind: 
 
 /// Sends the quads to the GPU. The buffer grows when a frame needs more than any before.
 pub fn Flat.upload(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
-    if f.data.is_empty() { return }
+    if f.runs.is_empty() { return }
     if f.dusky && f.lit is .None { f.lit = .Some(g.pipeline(flat_spec(f.output, f.samples, .Premultiplied, true))?) }
     for (i, blend) in [(0u64, gpu.Blend.Multiply), (1, gpu.Blend.Screen)] {
         if f.filters[i].is_none() && f.runs.any({ r => r.way == i + 1 }) { f.filters[i] = .Some(g.pipeline(flat_spec(f.output, f.samples, blend))?) }
     }
-    let bytes = (f.data.len() * 4).to_u32()
+    let (bytes, more) = ((f.data.len() * 4).to_u32(), (f.painted.len() * 4).to_u32())
     if bytes > f.quads.bytes {
-        let room = bytes + bytes / 2
-        let larger = g.buffer(room, vertex: true)?
+        let larger = g.buffer(bytes + bytes / 2, vertex: true)?
         g.release_buffer(f.quads)
         f.quads = larger
-        let staging = g.staging(room)?
+    }
+    if more > 0 { f.make_brushes(mut g, more)? }
+    // Both go through it, one after the other.
+    let need = (bytes + more).to_u64() + 1024
+    if need > f.staging.bytes {
+        let staging = g.staging((need + need / 2).to_u32())?
         g.release_staging(std.mem.replace(mut f.staging, move staging))
     }
-    f.staging.f32s(g, f.quads, 0, f.data)
+    if bytes > 0 { f.staging.f32s(g, f.quads, 0, f.data) }
+    if f.brushes is .Some(b) && more > 0 { f.staging.f32s(g, b, 0, f.painted) }
     f.staging.flush(g, mut c)
 }
 
@@ -283,8 +303,9 @@ priv fn Flat.draw_runs(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, size
     for r in f.runs[from_..to] {
         if r.count == 0 { continue }
         if bound != .Some(r.way) {
-            p.bind(if r.way == 0 { if light is .Some(_) { f.lit ?? f.pipeline } else { f.pipeline } } else { f.filters[r.way - 1] ?? f.pipeline })
-            p.vertices([f.quads])
+            let is_lit = light is .Some(_)
+            p.bind(match r.way { 0 => if is_lit { f.lit ?? f.pipeline } else { f.pipeline }, 1 | 2 => f.filters[r.way - 1] ?? f.pipeline, _ => f.paints[if r.way == PAINTED && is_lit { 3 } else { r.way - PAINTED }] ?? f.pipeline })
+            p.vertices([if r.way >= PAINTED { f.brushes ?? f.quads } else { f.quads }])
             bound = .Some(r.way)
         }
         let all: [gpu.Sampled; 9] = [gpu.Sampled { texture: f.letters, sampler: f.sampler }; 9]
@@ -294,7 +315,7 @@ priv fn Flat.draw_runs(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, size
             sizes[i * 2] = r.images[i].texture.width.to_f32()
             sizes[i * 2 + 1] = r.images[i].texture.height.to_f32()
         }
-        if r.way == 0 && light is .Some(l) {
+        if (r.way == 0 || r.way == PAINTED) && light is .Some(l) {
             let more: [gpu.Sampled; 10] = [l.map; 10]
             for i in 0..9u64 { more[i] = all[i] }
             p.textures(more)
@@ -389,8 +410,13 @@ priv fn Flat.lay_draws(mut f: Flat, scene: sack.Scene, draws: [sack.Draw2], imag
                 // One texel is one world unit. The engine turns anticlockwise with `+Y` up.
                 let half = math.Vec2.new(w.to_f32() * d.scale.x, h.to_f32() * d.scale.y).scale(camera.zoom * 0.5)
                 let reach = half.x.abs() + half.y.abs()
+                if d.paint != .Plain { reach += paint_room(d.paint) * std.num.max(d.scale.x.abs(), d.scale.y.abs()) * camera.zoom.abs() }
                 if at.x + reach < 0.0 || at.y + reach < 0.0 || at.x - reach > view.x || at.y - reach > view.y { continue }
-                f.image(t, at, half, turn: -d.rotation, color: d.color, part: part_of(d.area, t), blend: d.blend, smooth: !f.blocky)
+                if d.paint == .Plain {
+                    f.image(t, at, half, turn: -d.rotation, color: d.color, part: part_of(d.area, t), blend: d.blend, smooth: !f.blocky)
+                } else {
+                    f.painted_image(t, at, half, ImageStyle { turn: -d.rotation, color: d.color, part: part_of(d.area, t), blend: d.blend, smooth: !f.blocky }, d.paint, images, scene.now)
+                }
             }
             .Shape(shape) => {
                 let half = shape.half.scale(camera.zoom)

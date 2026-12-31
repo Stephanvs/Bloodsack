@@ -278,6 +278,11 @@ You cannot add to a store, or remove from it, inside a join over the same store.
 
 `for t in sack.touching(ids, transform, collider, coin, basket)` finds the pairs that touch: `t.a` has a `Coin` and `t.b` a `Basket`, and both have a `sack.Collider2`. A picture from a file is a component too, `sack.Sprite`. The 2D game that `sack new` writes has sprites, sounds, a score, a record and an end in one place.
 
+A sprite can flash when it is hit: `w.sprite.edit(hero) { mut s => s.paint = .Flash { color: sack.Color.WHITE, much: 1.0 } }`.
+Set `paint = .Plain` when the flash ends. `Outline { color, wide }` marks a pickup, `Dissolve { gone, edge }` takes it away,
+`Wave { high, long, speed }` makes its rows sway, and `Palette { image, row }` chooses a team's colours from a sheet.
+Widths and swings count pixels of the image. Pixel art moves by whole pixels, outlines fit beside a sheet part, and what dissolves stops throwing a shadow.
+
 ## 5. Keys, a pause and what is on the screen
 
 `fixed_update` always covers 1/60 of a second, and stops during a pause. `update` runs once for each picture, also during a pause. `draw` gets the world to look at only.

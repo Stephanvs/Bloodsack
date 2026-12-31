@@ -70,7 +70,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 170 types and 477 functions, in the namespace `sack`.
+Every game has it. These are its 172 types and 478 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -119,6 +119,7 @@ Every game has it. These are its 170 types and 477 functions, in the namespace `
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `on_screen` | What a player reads and presses, for a test |
+| `paint` | Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sky` | The sky of the 3D picture, and the time of day |
 | `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
@@ -1153,6 +1154,8 @@ pub struct Sprite {
     pub casts: bool = false
     /// It shows its own colours in the dark, as a lit window or an eye does. By itself it lights nothing around it.
     pub glows: bool = false
+    /// A flash, an outline, or another effect. See `Paint`.
+    pub paint: Paint = Paint.Plain
 }
 
 /// The `Sprite.scale` with which so many pixels are one metre. It may stand in the default of a field, where a division may
@@ -2364,6 +2367,8 @@ pub struct Draw2 {
     /// See `Sprite.casts` and `Sprite.glows`.
     pub casts: bool = false
     pub glows: bool = false
+    /// See `Sprite.paint`. It is for images alone, and `Scene.painted` makes it.
+    pub paint: Painted = Painted.Plain
 }
 
 /// One 3D draw. `model` is an index into the scene's table.
@@ -3893,6 +3898,46 @@ pub fn Sim.shows<G>(t: Sim<G>, text: str) -> bool
 /// then what is written in the world.
 /// `assert t.outline() == ""` prints it.
 pub fn Sim.outline<G>(t: Sim<G>) -> str
+```
+
+## `paint.blood`: Effects on a sprite that nearly every flat game wants: a flash for a hit, an outline for what can be picked up
+
+```blood
+@derive(Eq, Show, Dump)
+pub enum Paint {
+    Plain
+    /// `much` of the picture has this colour, from 0 to 1.
+    Flash { color: Color, much: f32 }
+    /// A line around what the picture covers, `wide` pixels of the image, at most 4. It lies outside of the picture, also around one part
+    /// of a sheet: its neighbours there are not seen.
+    Outline { color: Color, wide: f32 }
+    /// The picture falls apart, from 0 where all of it is there to 1 where nothing is. What goes next has the colour `edge`.
+    Dissolve { gone: f32, edge: Color }
+    /// Rows of the picture swing to the left and right: `high` pixels far, with `long` pixels from one swing to the next, `speed` times a
+    /// second.
+    Wave { high: f32, long: f32, speed: f32 }
+    /// Takes other colours. The first row of `image` has the colours of the picture, at most 32, and each row below it has those of one
+    /// variant in the same order. `row: 0` changes nothing. It shows whole pixels, as pixel art does.
+    Palette { image: Image, row: u32 }
+}
+
+/// A `Paint` in a `Draw2`, where images are numbers in the table of the scene.
+@derive(Copy, Eq)
+pub enum Painted {
+    Plain
+    Flash { color: Color, much: f32 }
+    Outline { color: Color, wide: f32 }
+    Dissolve { gone: f32, edge: Color }
+    Wave { high: f32, long: f32, speed: f32 }
+    Palette { image: u32, row: u32 }
+}
+
+/// A paint for a `Draw2` of this scene.
+pub fn Scene.painted(mut s: Scene, p: Paint) -> Painted
+
+/// The widest line of an outline and the farthest swing of a wave, in pixels of the image.
+pub const WIDEST_LINE: f32 = 4.0
+pub const FARTHEST_SWING: f32 = 64.0
 ```
 
 ## `seats.blood`: Several players at one computer: who sits where, and the input of each one

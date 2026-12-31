@@ -1,0 +1,124 @@
+/// Sprites with a `sack.Paint`. Plain sprites keep their original pipeline and packing.
+namespace render
+
+/// Numbers of one painted quad: those of any quad, and twelve more.
+const PAINTED_FLOATS: u64 = 28
+/// What is added to the way of a batch when its quads are painted.
+const PAINTED: u64 = 3
+
+/// A paint in the numbers of `paint.slang`: which one and three numbers, a colour, and how many pixels of the image it needs on each
+/// side of it.
+@derive(Copy)
+priv struct Brush { numbers: [f32; 4], ink: [f32; 4], room: math.Vec2 }
+
+/// Draws an image with a paint. `images` are those of the scene, and `now` is its time in seconds.
+fn Flat.painted_image(mut f: Flat, image: gpu.Texture, at: math.Vec2, half: math.Vec2, how: ImageStyle, paint: sack.Painted, images: [gpu.Texture], now: f64) {
+    let whole = !how.smooth
+    let brush = match paint {
+        .Plain => return f.image(image, at, half, how)
+        .Flash { color, much } => Brush { numbers: [1.0, part_from(much), 0.0, 0.0], ink: f.ink_of(color), room: math.Vec2.ZERO }
+        .Outline { color, wide } => {
+            let w = std.num.clamp(or_none(wide), 0.0, sack.WIDEST_LINE)
+            // One pixel more, for its smooth end.
+            Brush { numbers: [2.0, w, 0.0, 0.0], ink: f.ink_of(color), room: math.Vec2.splat(std.f32.ceil(w) + if whole { 0.0 } else { 1.0 }) }
+        }
+        .Dissolve { gone, edge } => Brush { numbers: [3.0, part_from(gone), 0.0, 0.0], ink: f.ink_of(edge), room: math.Vec2.ZERO }
+        .Wave { high, long, speed } => {
+            let h = std.num.clamp(or_none(high), 0.0, sack.FARTHEST_SWING)
+            // Whole swings are left out here, where the time has all its digits.
+            let turns = now * std.num.clamp(or_none(speed), -1000.0, 1000.0).to_f64()
+            let part = (turns - std.f64.floor(turns)).to_f32()
+            Brush { numbers: [4.0, h, std.num.clamp(or_none(long), 1.0, 100000.0), part * 2.0 * std.f32.PI], ink: [0.0; 4], room: math.Vec2.new(std.f32.ceil(h) + 1.0, 0.0) }
+        }
+        .Palette { image: colors, row } => {
+            let t = images[colors.to_u64()]
+            Brush { numbers: [5.0, 0.0, row.to_f32(), 0.0], ink: [t.width.to_f32(), t.height.to_f32(), 0.0, 0.0], room: math.Vec2.ZERO }
+        }
+    }
+    let p = how.part
+    f.open_batch(pipe_of(how.blend) + PAINTED)
+    // The image and its palette must be in one batch.
+    if paint is .Palette { .. } && f.runs[f.runs.len() - 1].used > IMAGES - 2 { f.next_batch() }
+    let slot = f.slot_of(gpu.Sampled { texture: image, sampler: if (how.smooth || f.output == .R8) && !(paint is .Palette { .. }) { f.sampler } else { f.sharp } })
+    if paint is .Palette { image: colors, .. } { brush.numbers[1] = f.slot_of(gpu.Sampled { texture: images[colors.to_u64()], sampler: f.sharp }).to_f32() }
+    if whole { brush.numbers[0] += 8.0 }
+    let (kind, extra) = image_numbers(image, half, how, slot, f.output == .R8)
+    // Pixels of the picture for each pixel of the image.
+    let (across, down) = ((p[2] - p[0]).abs() * image.width.to_f32(), (p[3] - p[1]).abs() * image.height.to_f32())
+    let grown = math.Vec2.new(brush.room.x * half.x.abs() * 2.0 / std.num.max(across, 0.001), brush.room.y * half.y.abs() * 2.0 / std.num.max(down, 0.001))
+    f.runs[f.runs.len() - 1].count += 1
+    for x in f.row(at, math.Vec2.new(half.x.abs(), half.y.abs()), how.turn, kind, extra, how.color, uv_of(half, p)) { f.painted.push(x) }
+    for x in brush.numbers { f.painted.push(x) }
+    for x in brush.ink { f.painted.push(x) }
+    for x in [grown.x, grown.y, image.width.to_f32(), image.height.to_f32()] { f.painted.push(x) }
+}
+
+priv fn Flat.ink_of(f: Flat, c: sack.Color) -> [f32; 4] { [f.tones.light(c.r), f.tones.light(c.g), f.tones.light(c.b), 1.0] }
+
+priv fn or_none(x: f32) -> f32 { if x.is_finite() { x } else { 0.0 } }
+priv fn part_from(x: f32) -> f32 { std.num.clamp(or_none(x), 0.0, 1.0) }
+
+/// How far an image can grow beside itself, in its pixels, before anything is culled.
+@inline
+fn paint_room(p: sack.Painted) -> f32 {
+    match p {
+        .Outline { wide, .. } => std.f32.ceil(std.num.clamp(or_none(wide), 0.0, sack.WIDEST_LINE)) + 1.0
+        .Wave { high, .. } => std.f32.ceil(std.num.clamp(or_none(high), 0.0, sack.FARTHEST_SWING)) + 1.0
+        _ => 0.0
+    }
+}
+
+/// The part of an image from the left upper corner to the right lower one, as it is mirrored.
+fn uv_of(half: math.Vec2, p: [f32; 4]) -> [f32; 4] {
+    [if half.x < 0.0 { p[2] } else { p[0] }, if half.y < 0.0 { p[3] } else { p[1] }, if half.x < 0.0 { p[0] } else { p[2] }, if half.y < 0.0 { p[1] } else { p[3] }]
+}
+
+/// The kind of a quad with an image, and its image slot with the samples that it takes.
+@inline
+fn image_numbers(image: gpu.Texture, half: math.Vec2, how: ImageStyle, slot: u64, mask: bool = false) -> (f32, f32) {
+    let p = how.part
+    // Texels of the image for each pixel, along the side where there are more.
+    let across = (p[2] - p[0]).abs() * image.width.to_f32() / std.num.max(half.x.abs() * 2.0, 0.001)
+    let down = (p[3] - p[1]).abs() * image.height.to_f32() / std.num.max(half.y.abs() * 2.0, 0.001)
+    let samples = std.num.clamp(std.f32.ceil(std.num.max(across, down) - 0.01), 1.0, MOST_SAMPLES)
+    // A mask holds how much of each pixel is covered, so all edges in it are smooth. Whole texels say so with no samples at all.
+    let straight = std.f32.sin(how.turn * 2.0).abs() < 0.0001 && !mask
+    // Whole texels have edges of their own, which show when they are turned.
+    if !how.smooth && !straight { samples = if mask && samples <= 1.0 { 0.0 } else { std.num.max(samples, 4.0) } }
+    let kind = if straight { IMAGE } else { TURNED }
+    (kind + way_of(how.blend) * WAYS, slot.to_f32() + samples * 8.0)
+}
+
+/// The numbers that every quad has.
+@inline
+fn Flat.row(f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, kind: f32, extra: f32, color: sack.Color, uv: [f32; 4]) -> [f32; 16] {
+    [
+        at.x, at.y, half.x, half.y,
+        if turn == 0.0 { 1.0 } else { std.f32.cos(turn) }, if turn == 0.0 { 0.0 } else { std.f32.sin(turn) }, if f.shaded { kind + LIT } else { kind }, extra,
+        f.tones.light(color.r), f.tones.light(color.g), f.tones.light(color.b), color.a,
+        uv[0], uv[1], uv[2], uv[3],
+    ]
+}
+
+/// Makes room for painted quads on the card, and the pipelines that this picture needs.
+fn Flat.make_brushes(mut f: Flat, mut g: gpu.Gpu, bytes: u32) needs { gpu.Driver } fails { gpu.Error } {
+    if f.brushes is .None || (f.brushes is .Some(b) && b.bytes < bytes) {
+        let larger = g.buffer(bytes + bytes / 2, vertex: true)?
+        if f.brushes is .Some(b) { g.release_buffer(b) }
+        f.brushes = .Some(larger)
+    }
+    for (i, blend) in [(0u64, gpu.Blend.Premultiplied), (1, .Multiply), (2, .Screen)] {
+        if f.paints[i] is .None && f.runs.any({ r => r.way == i + PAINTED }) { f.paints[i] = .Some(g.pipeline(paint_spec(f.output, f.samples, blend, false))?) }
+    }
+    if f.dusky && f.paints[3] is .None { f.paints[3] = .Some(g.pipeline(paint_spec(f.output, f.samples, .Premultiplied, true))?) }
+}
+
+/// How `Flat` draws painted quads.
+fn paint_spec(output: gpu.Format, samples: u32, blend: gpu.Blend, lit: bool) -> gpu.GraphicsSpec {
+    gpu.GraphicsSpec {
+        vertex: paint_vs(), fragment: if output == .R8 { paint_mask_fs() } else if lit { paint_lit_fs() } else { paint_fs() }
+        slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }]
+        outputs: [gpu.Output { format: output, blend }]
+        samples
+    }
+}

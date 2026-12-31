@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 173
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 177
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -177,6 +177,9 @@ pub fn Cards.near_puffs(mut x: Cards, eye: math.Vec3, reach: f32) -> Vec<f32>
 /// ```
 pub struct Flat {
     pub font: Font
+    /// Images with a paint: their numbers, where those are on the card, and a pipeline for each way to blend and one for the light of
+    /// lamps. All are made when the first one comes.
+    painted: Vec<f32> = []
     /// Shows whole pixels, for pixel art.
     pub blocky: bool = false
     // private state
@@ -265,6 +268,8 @@ pub struct Dusk {
     /// How many units of the world a pixel of the art is, with `blocky`: see `art_pixel`. Shapes and the background have one light in
     /// each square of that size. With 0 nobody knows it, and light is smooth on them.
     pub pixel: f32 = 0.0
+    /// The scene's time in seconds, by which flags wave.
+    pub now: f64 = 0.0
 }
 
 /// A part of the picture with a camera of its own.
@@ -299,7 +304,7 @@ pub struct LitBy {
 
 /// Draws one thing that throws a shadow, as solid as it is in the picture. The middle of its picture is at `at`, in pixels, and a unit of
 /// the world is `zoom` pixels. `smooth` is that of the picture, or a shadow would have another edge than the thing.
-pub fn Flat.shadow(mut f: Flat, d: sack.Draw2, image: Option<gpu.Texture>, at: math.Vec2, zoom: f32, smooth: bool)
+pub fn Flat.shadow(mut f: Flat, d: sack.Draw2, image: Option<gpu.Texture>, at: math.Vec2, zoom: f32, smooth: bool, now: f64 = 0.0)
 ```
 
 ## `font.blood`: A font drawn with strokes, made for this engine, covering printable ASCII
@@ -1184,6 +1189,18 @@ pub fn given_fs() -> gpu.Shader
 
 /// `glass_fs` of `shaders/glass.slang`.
 pub fn glass_fs() -> gpu.Shader
+
+/// `paint_vs` of `shaders/paint.slang`.
+pub fn paint_vs() -> gpu.Shader
+
+/// `paint_fs` of `shaders/paint.slang`.
+pub fn paint_fs() -> gpu.Shader
+
+/// `paint_mask_fs` of `shaders/paint.slang`.
+pub fn paint_mask_fs() -> gpu.Shader
+
+/// `paint_lit_fs` of `shaders/paint_lit.slang`.
+pub fn paint_lit_fs() -> gpu.Shader
 
 /// `puff_vs` of `shaders/puff.slang`.
 pub fn puff_vs() -> gpu.Shader
