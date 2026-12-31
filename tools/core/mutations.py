@@ -25,6 +25,8 @@ BREAKS = [
     ("a piece of physics is not done", "phys3/part.blood", "{ run_job(p.space, mut desk.space.work.hand) }", "{}", "heavy"),
     ("the first hook is lost", "game.blood", "    Game.fixed_update(mut world, mut cx)\n", "", "heavy"),
     ("work is left for the end of the step", "game.blood", "{ fixed_step_with(mut world, mut cx, tick) { mut w => on_this_thread(mut w) } }", "{ fixed_step_with(mut world, mut cx, tick) { mut _w => 1 } }", "heavy"),
+    ("a desk begins with the work of the world", "world.blood", "let value = if crew && ", "let value = if false && ", "heavy"),
+    ("each desk is a copy of the world", "heavy.blood", "let made = if desks.is_empty() {", "let made = if true {", "heavy"),
     ("the second module does the pieces of the first", "world.blood", "$third - $before) } else { $trade }", "$third) } else { $trade }", "heavy"),
     ("alive ignores the generation", "entity.blood", "es.live[at] && es.gens[at] == e.gen", "es.live[at]", "ids"),
     ("the numbers of worlds are dropped", "entity.blood", "Entities { world: world.to_u32() << GEN_BITS }", "Entities {}", "ids"),

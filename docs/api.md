@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 162 types and 445 functions, in the namespace `sack`.
+Every game has it. These are its 161 types and 445 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -250,11 +250,9 @@ pub trait World {
     fn work(w: Self, mut desk: Self, at: u64) {}
     /// All the work that waits in the parts with a `sack.Crew`, on this thread.
     fn work_alone(mut w: Self) {}
-    /// An empty world for a thread to work on.
-    fn desk() -> Self from {} fails { NoDesk } { fail NoDesk {} }
-    /// The first field without a default value, because of which nobody can make an empty world. Empty when
-    /// there is none, and in a world without work to share.
-    fn no_default() -> str { "" }
+    /// An empty world for a thread to work on. A field without a default value is a copy of what `w` has there. So `w` is a
+    /// world that has just begun, or another desk: a copy of a whole level would take long.
+    fn desk(w: Self) -> Self from {} fails { NoDesk } { fail NoDesk {} }
 }
 
 /// One component type, one type of event or one resource, as the world declares it.
@@ -1387,8 +1385,8 @@ pub trait Game {
     /// In a window all threads do the work together. In a test and in a network session one thread does it. The
     /// hook cannot tell which, and both end in the same state: `sack.same_on_threads` tests that.
     ///
-    /// Each thread works on an empty world of its own. So give every field a default value, and a small one.
-    /// Large things, such as a map, belong in `start`.
+    /// Each thread works on an empty world of its own. That has the default value of each field, and a copy of a field without
+    /// one as `start` left it. So give a large thing, such as a map, a small default, and fill it in `start`.
     fn heavy_update(mut w: Self, mut cx: Ctx, heavy: (mut Self) -> ()) {}
 
     /// Once a frame, also while paused: menus and pause, and what has to answer the player at once, such as a camera that
@@ -3410,23 +3408,15 @@ pub trait Heavy {
     fn work(p: Self, mut desk: Self)
 }
 
-/// Nobody can make an empty world: see `World.no_default`.
+/// A world that is written by hand and has no `World.desk`.
 pub struct NoDesk {}
 
-/// How `work_together` did the work.
-pub struct WorkedHow {
-    /// How many threads could work on it at once. 1 when there was nothing to hand out.
-    pub threads: u64 = 1
-    /// The field because of which it all ran on this thread: see `World.no_default`.
-    pub no_default: str = ""
-}
-
-/// Does the work that waits in the world, on every thread that `std.tasks.Tasks` gives. `desks` is memory
-/// for the next time, one for each thread that can work at once. `sack.run` calls it where a game says
-/// `heavy(mut w)`.
+/// Does the work that waits in the world, on every thread that `std.tasks.Tasks` gives. It returns how many threads could
+/// work on it at once, which is 1 when there was nothing to hand out.
 ///
-/// Without desks it does the work on this thread, and says which field is the reason.
-pub fn work_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) -> WorkedHow needs { std.tasks.Tasks }
+/// `desks` is memory for the next time, one for each thread that can work at once. `sack.run` puts the first one in before the
+/// first frame, and calls this where a game says `heavy(mut w)`.
+pub fn work_together<G: World + std.Portable + std.Shareable + std.Storable>(mut w: G, mut desks: Vec<G>) -> u64 needs { std.tasks.Tasks }
 ```
 
 ## `vec.blood`: Colour and vector helpers
