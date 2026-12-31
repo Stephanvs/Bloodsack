@@ -85,6 +85,8 @@ priv fn end_touch(mut s: Space, p: Pair) { if p.touching { s.late.push(touch_of(
 priv struct Looked {
     /// The boxes of the two parted, so the pair ends.
     priv gone: bool
+    /// They would fly past each other, so there is no contact.
+    priv missed: bool
     priv first: u32
     priv count: u32
     /// For a sensor, whether something is inside.
@@ -136,7 +138,7 @@ priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
         for k in 0..n {
             let p = s.pairs[start + k]
             let first = (w.shelf << SHELF_BITS) + w.manifolds.len().to_u32()
-            let none = Looked { gone: false, first, count: 0, inside: false, room: 0.0, wakes: false, stale: false, closing: NO_CLOSING }
+            let none = Looked { gone: false, missed: false, first, count: 0, inside: false, room: 0.0, wakes: false, stale: false, closing: NO_CLOSING }
             if parted[k] {
                 w.found.push(Looked { gone: true, ..none })
                 continue
@@ -223,12 +225,7 @@ priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f
         }
         w.spots.truncate(kept)
     }
-    if ta.flat || tb.flat {
-        // Thin things see further ahead than others. Out there only what they really meet counts.
-        let near = std.f32.INFINITY
-        for x in w.spots { near = lower(near, x.gap) }
-        if near > usual_margin(s.config.margin, ta, tb, dt) && misses(s, mut w, p, ta, tb, margin, dt) { return none }
-    }
+    if misses(s, mut w, p, ta, tb, margin, dt) { return Looked { missed: true, ..none } }
     let before = w.manifolds.len()
     let near = gather(mut w.spots, !s.colliders[a].solid.kind.is_ground(), s.colliders[a].frame, ta.center, tb.center, s, p, mut w.manifolds)
     if !p.stale { for k in before..w.manifolds.len() { remember(mut w.manifolds[k], s, p, keep) } }
@@ -242,19 +239,25 @@ priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f
 }
 
 /// Whether two that come fast and do not touch yet fly past each other. A contact is a plane through the nearest point,
-/// and what flies past an edge would stop dead at that plane in mid air. It trusts that both go straight on, so it is
-/// only asked where nothing but `Went.flat` looks. See SOLVER.md.
+/// and what flies past an edge would stop dead at that plane in mid air. It trusts that nothing else stops or turns one of
+/// the two in this step. `part_missed` looks after those for whom that was wrong.
 ///
 /// Along a straight way the distance between two convex shapes falls until they are closest, and then it rises. So the
 /// second goes on until the gap should be closed, and looks again. When nothing is there, there is nothing to hit.
 priv fn misses(s: Space, mut w: Worker, p: Pair, ta: Went, tb: Went, margin: f32, dt: f32) -> bool {
+    // Most pairs touch. And a joint bends the way of what hangs on it.
+    for x in w.spots { if x.gap <= TOUCH_GAP { return false } }
+    if ta.jointed || tb.jointed { return false }
     let (a, b) = (p.a.to_u64(), p.b.to_u64())
     let time = sight(s.config, dt)
-    let way = into_local(s.colliders[a].frame.axes, tb.velocity.sub(ta.velocity)).scale(time)
+    let (ba, bb) = (s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()])
+    // Where only one of the two falls, the way is bent. Its end is right then, and between it is off by half a millimetre.
+    let fall = s.gravity.scale(0.5 * time * time * (falls_by(bb) - falls_by(ba)))
+    let way = into_local(s.colliders[a].frame.axes, tb.velocity.sub(ta.velocity).scale(time).add(fall))
     let (gap, first) = arrival(w.spots, way)
-    // An end that whirls may still come around.
-    let touch = TOUCH_GAP + (ta.whirl + tb.whirl) * time
-    // Most pairs touch, or they do not get there as far as the solver looks, and then the plane stops nobody.
+    // An end that whirls may still come around. The surface of a ball goes nowhere when it turns.
+    let touch = TOUCH_GAP + (if ba.cornered { ta.whirl } else { 0.0 } + if bb.cornered { tb.whirl } else { 0.0 }) * time
+    // What does not get there as far as the solver looks is not stopped by the plane.
     if gap <= touch || first >= 1.0 { return false }
     let place = s.colliders[b].frame.of_in(s.colliders[a].frame)
     let gone = first
@@ -274,6 +277,73 @@ priv fn misses(s: Space, mut w: Worker, p: Pair, ta: Went, tb: Went, margin: f32
     false
 }
 
+/// How much of gravity a body feels, in its own time.
+@inline
+priv fn falls_by(b: BodyData) -> f32 { if moves(b) && b.group == NONE { b.gravity * b.time * b.time } else { 0.0 } }
+
+/// Two colliders whose contact was left out, because they would fly past each other.
+@derive(Copy)
+priv struct Missed { priv a: u32, priv b: u32 }
+
+/// Two of them that are inside each other after the step.
+@derive(Copy)
+priv struct Sunk { priv pair: Missed, priv deep: f32 }
+
+/// `misses` knows the way as it is before the step. A wall that throws one of the two back, or a third body, can bend it
+/// after that. So here is looked where they really are, and two that ended inside each other are moved apart. They keep
+/// their speed, and in the next step they meet.
+///
+/// All are looked at before any is moved, and the deepest goes first, so it does not matter in which order the threads
+/// found them. What hangs on a joint stays where it is, or the joint would tear, and what sleeps stays too. The contact of
+/// the next step pushes out the one, and wakes the other.
+priv fn part_missed(mut s: Space, mut work: Work, dt: f32) {
+    if work.missed.is_empty() { return }
+    work.sunk.clear()
+    for k in 0..work.missed.len() {
+        let pair = work.missed[k]
+        let deep = sunk_by(s, pair, mut work.seam.spots).0
+        if deep > TOUCH_GAP { work.sunk.push(Sunk { pair, deep }) }
+    }
+    if work.sunk.len() > 1 { work.sunk.sort_by { x, y => if x.deep > y.deep { .Less } else if x.deep < y.deep { .Greater } else if x.pair.a != y.pair.a { x.pair.a.cmp(y.pair.a) } else { x.pair.b.cmp(y.pair.b) } } }
+    for k in 0..work.sunk.len() {
+        let pair = work.sunk[k].pair
+        // Another one may have been moved out of the way by now, or further in.
+        let (deep, normal) = sunk_by(s, pair, mut work.seam.spots)
+        if deep <= TOUCH_GAP { continue }
+        let (ia, ib) = (s.colliders[pair.a.to_u64()].body, s.colliders[pair.b.to_u64()].body)
+        let (free_a, free_b) = (free_mass(s.bodies[ia.to_u64()]), free_mass(s.bodies[ib.to_u64()]))
+        if free_a + free_b == 0.0 { continue }
+        shift(mut s, mut work, ia, normal.scale(-deep * free_a / (free_a + free_b)), dt)
+        shift(mut s, mut work, ib, normal.scale(deep * free_b / (free_a + free_b)), dt)
+    }
+}
+
+/// One over the mass of what may be moved out of the way.
+priv fn free_mass(b: BodyData) -> f32 { if moves(b) && b.group == NONE && b.jointed == 0 { b.inv_mass } else { 0.0 } }
+
+/// How deep two colliders are inside each other where they are now, and the direction from the first to the second.
+priv fn sunk_by(s: Space, pair: Missed, mut spots: Vec<Spot>) -> (f32, math.Vec3) {
+    let (a, b) = (s.colliders[pair.a.to_u64()], s.colliders[pair.b.to_u64()])
+    spots.clear()
+    if !a.tight.overlaps(b.tight) { return (0.0, math.Vec3.ZERO) }
+    let place = b.frame.of_in(a.frame)
+    if a.solid.kind.is_ground() { collide_ground(s.lib, a.solid, b.solid, place, 0.0, mut spots) } else { collide_convex(s.lib, a.solid, b.solid, place, 0.0, mut spots) }
+    let (deep, normal) = (0.0f32, math.Vec3.ZERO)
+    for x in spots { if -x.gap > deep { deep = -x.gap; normal = x.normal } }
+    (deep, into_world(a.frame.axes, normal))
+}
+
+/// Moves a body and its shapes after they landed.
+priv fn shift(mut s: Space, mut work: Work, body: u32, by: math.Vec3, dt: f32) {
+    if by == math.Vec3.ZERO { return }
+    let b = s.bodies[body.to_u64()]
+    let l = Landing { body, center: b.center.add(by), rotation: b.pose.rotation, velocity: b.velocity, spin: b.spin, moved: b.moved.add(by), turned: b.turned, rushed: false, colliders: 0 }
+    work.seam.placings.clear()
+    place_shapes(s, b, l, dt, mut work.seam.placings)
+    put_body(mut s, l)
+    for p in work.seam.placings { put_collider(mut s, p) }
+}
+
 /// The smallest gap of these spots, and after what share of `way` the first of them is closed.
 priv fn arrival(spots: Vec<Spot>, way: math.Vec3) -> (f32, f32) {
     let (gap, first) = (std.f32.INFINITY, std.f32.INFINITY)
@@ -290,7 +360,7 @@ priv fn sleeps_now(s: Space, t: Went, body: u32) -> bool { !t.awake && s.bodies[
 
 /// Takes in what the workers found about the pairs from `start` on. Pairs that ended leave the list, and
 /// the others keep their order. Returns the bodies to wake in `wake`.
-priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64, mut wake: Vec<u32>, mut edge: Vec<u32>, mut blows: Vec<Blow>) {
+priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64, mut wake: Vec<u32>, mut edge: Vec<u32>, mut blows: Vec<Blow>, mut missed: Vec<Missed>) {
     let to = start
     for j in 0..jobs {
         for k in 0..workers[j].found.len() {
@@ -307,6 +377,7 @@ priv fn take_contacts(mut s: Space, workers: Vec<Worker>, jobs: u64, start: u64,
                 s.pairs[to] = Pair { touching: f.inside, ..p }
             } else {
                 s.pairs[to] = Pair { first: f.first, count: f.count, room: f.room, stale: f.stale, ..p }
+                if f.missed { missed.push(Missed { a: p.a, b: p.b }) }
                 // One of the two sleeps, and stays asleep so far.
                 if f.stale { edge.push(to.to_u32()) }
                 if f.closing.a > f.closing.b { blows.push(Blow { pair: to.to_u32(), hit: f.closing }) }

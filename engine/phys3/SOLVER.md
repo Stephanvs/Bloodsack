@@ -109,9 +109,31 @@ Three defects were found by asking why a pile would not fall asleep. Each looked
 
 A fourth cause lies in no single part. Pushing out an overlap lifts a box a little, and on a bump that feeds a rocking of a few millimetres at 6 to 9 cm a second, forever. A body therefore also counts as still when it stays within 8 mm of one place and moves slower than three times `Config.sleep_below`.
 
+## Bounces
+
+The solver stops things, and that costs energy. If a bounce only comes afterwards, it cannot know what was lost where three things met at once. So what arrives fast enough to bounce is struck before the solver runs, in every substep, one contact after the other, twice. A push then goes through a row of balls as in the toy.
+
+- **How strong.** At each point a hit takes its push times half the sum of the speeds before and after out of the pair. When that sum over all points is nothing, a bounce of 1 keeps the energy to the last bit. That is one equation for a contact, whatever the order of its corners.
+- **Two balls** push each other along the line between their centres, where they are in that substep. Held to the line from the beginning of the step they would push where they no longer touch, begin to turn without friction, and win or lose energy.
+- **Who is struck** is decided once in a substep, by the true speeds. While the solver parts things that overlap they are faster for a moment. A ball in a heap then seemed to arrive, and stayed 19 cm inside its neighbour.
+
+Forty things with a bounce of 1 in a closed room, without friction or gravity, ten seconds. The mean change of their energy:
+
+| | Before | With the bounce after the solver, repaired | Now |
+|---|---|---|---|
+| Balls of 15 to 35 cm radius, 2 to 7 m/s | +251 % | -50 % | 0.0 % |
+| The same, 8 to 14 m/s | +618 % | -74 % | 0.0 % |
+| Boxes of 20 to 45 cm, 2 to 7 m/s | +466 % | +160 % | +24 % |
+| The same, 8 to 14 m/s | +9 % | not measured | -55 % |
+| Boxes of 40 to 90 cm, 2 to 7 m/s, up or down in the median | 115 % | not measured | 2.9 % |
+
+The smaller boxes share so much of the energy as spin that they reach the limit of 94 radians a second, a quarter turn in a step. Two things happen there. A box that turns that far in a step has another inertia at its end than the solver counted with, and that adds energy. And the limit itself takes energy away. At 2 to 7 m/s the first is stronger, at 8 to 14 m/s the second. Before, the energy that came from nothing hid what the limit took. A higher limit is no way out: with one of 360 the fast boxes end with sixteen times their energy. A limit on the energy after each step cured the gain, and cost boxes of a normal size 6 to 10 %, so it is not in.
+
+Contacts that neither bounce nor lie between two balls go through a loop of their own, which does not know of all this.
+
 ## What has to hold whatever happens
 
-A space remembers much from step to step: impulses, contacts, who sleeps. All of that only saves work. So a step has to end almost the same in a space that has forgotten everything. `laws_tests.blood` holds the code to that and to five more laws, in chance scenes where things are thrown, frozen, taken apart and made heavier. Each of these faults broke one of them:
+A space remembers much from step to step: impulses, contacts, who sleeps. All of that only saves work. So a step has to end almost the same in a space that has forgotten everything. `laws_tests.blood` holds the code to that and to seven more laws, in chance scenes where things are thrown, frozen, taken apart and made heavier. Each of these faults broke one of them:
 
 | Fault | What a player saw |
 |---|---|
@@ -122,6 +144,7 @@ A space remembers much from step to step: impulses, contacts, who sleeps. All of
 | A frozen body kept its number in a neighbouring block | Crates sank into frozen ones, and strangers were pushed. Only with more than 320 awake bodies |
 | When the cut of two faces left nothing, the shapes counted as 3 cm apart | Two boxes sank into each other for some steps, corner to corner. Of rocks that overlapped by a few millimetres, one pair in 120 had no contact |
 | Some rocks were not closed | One hull in 20,000 had a corner a metre outside one of its faces |
+| A contact was a plane also for what only flew past | A ball at 10 m/s, 5 mm beside an edge, stopped in mid air |
 | A body did not know what slept on it | `Space.pushes` of a plate was empty, and that of the crate on it was not |
 
 - **A blow wakes in time.** What will be hit within a step wakes before the solver starts. It then meets its neighbours in the same step, and the blow goes on, also through joints. What is hit moves on together with what hit it, with the momentum that the two had and in the same direction. So the speed falls with the mass that moves, and each gap takes its time. In a row of crates a centimetre apart, one that comes with 3 m/s wakes the first three, and one with 12 m/s the first six. A bullet, a pebble and a football that hit a stack of four in a level of 256 crates wake 4, 4 and 8 of them. A blow is followed through at most eight bodies that were awake already. Something beyond the margin of 2 cm is not seen in that step, whether it sleeps or not.
@@ -142,8 +165,10 @@ A space remembers much from step to step: impulses, contacts, who sleeps. All of
 - **Known: a plate that spins fast can gain by a hit.** In free flight at 14 m/s, with both spinning at 30 radians a second, the energy grows by more than 2 percent in 11 of 600 hits of two plates, by 10 percent at worst, and in 22 of 600 of a plate and a box, by 42 percent at worst. Before, it was none, because plates jumped into each other instead. At 10 radians a second there is none.
 - **Known: a long wall that may not sleep rocks.** Two walls of 60 bricks a layer, six layers high, with half a brick hanging over at the ends, move at up to 30 centimetres a second after 20 seconds with four substeps, before and now. When they may sleep, they come to rest. With three layers they lie still.
 - **Known: a row of thin plates can change places.** Six plates 4 to 8 cm thick stand 4 to 22 mm apart, and a ball that is 33 to 67 times as heavy hits the first. In 84 of 240 rows some end behind each other when they are awake, and in 81 when they sleep. It was 56 and 47 before. With 16 substeps it is 42 and 42. So four substeps are too few for such a chain.
-- **Known: what flies past an edge can be stopped.** A contact is a plane through the nearest point, and what passes an edge within 2 to 3 cm crosses that plane without ever touching the thing. A ball at 10 m/s, 5 mm beside the edge, stops there in mid air. A repair that asked whether the two really meet let lively things pass into each other, when something else turned one of them in the same step. It comes back together with the bounce. Only for the part of the way that nothing but thin things see is it in use.
-- **Energy is no such law.** When two tons run into a light crate at 12 m/s, four substeps make up to a tenth more of it in one step. That hides every fault. With 16 substeps the sum of it is ten times smaller.
+- **What flies past something goes on.** A contact is a plane through the nearest point, and what passes an edge within 2 to 3 cm crosses that plane without ever touching the thing. So before two that do not touch yet get a contact, the step follows their straight way, with gravity in it, and looks whether they meet. If they do not, there is no contact. Of 109 flights that pass a block of a metre within 4 to 20 mm, 43 were disturbed before, 9 of them by more than 30 percent of their speed. Now it is none. For what hangs on a joint the way is not known, so there the plane stays.
+
+  Something else can turn one of the two aside within the step, and then they do meet. So after the step the pairs without a contact are looked at again. Those that are inside each other are moved apart, the deepest first, and meet in the next step. In 48 closed rooms with forty lively balls each, 14 pairs were at some time more than a centimetre inside each other, and 16 when every pair had its contact. With balls that are twice as fast it is 127 and 157.
+- **Energy is no such law,** except for things with a bounce of 1 in a closed room, see above. When two tons run into a light crate at 12 m/s, four substeps make up to a tenth more of it in one step. That hides every fault. With 16 substeps the sum of it is ten times smaller.
 
 ## What chance does to these numbers
 

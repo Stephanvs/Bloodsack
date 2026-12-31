@@ -149,6 +149,10 @@ priv struct Bunch {
     /// How many lanes are in use, and how many points the fullest one has.
     priv used: u32
     priv deep: u32
+    /// One bit for each lane: two balls, and what is left to `strike` in this substep. They stand here because there is
+    /// room, and a larger bunch would cost time where nothing bounces.
+    priv balls: u32
+    priv comes: u32
     priv n: Eight3
     priv t1: Eight3
     /// The middle of the patch on each of the two surfaces, from the centre of mass of each. The two are `ahead`
@@ -190,7 +194,7 @@ priv struct Bunch {
 }
 
 priv const NO_BUNCH: Bunch = Bunch {
-    a: [0; 8], b: [0; 8], used: 0, deep: 0
+    a: [0; 8], b: [0; 8], used: 0, deep: 0, balls: 0, comes: 0
     n: Eight3 { x: [0.0; 8], y: [1.0; 8], z: [0.0; 8] }, t1: NO_EIGHT3, ra: NO_EIGHT3, rb: NO_EIGHT3, ahead: [0.0; 8], ia: NO_EIGHT6, ib: NO_EIGHT6
     ma: [0.0; 8], mb: [0.0; 8], m11: [0.0; 8], m12: [0.0; 8], m22: [0.0; 8], rub1: [0.0; 8], rub2: [0.0; 8]
     twist_mass: [0.0; 8], twist: [0.0; 8], friction: [0.0; 8], torsion: [0.0; 8], rate: [0.0; 8], soft_mass: [1.0; 8], soft_impulse: [0.0; 8]
@@ -319,6 +323,7 @@ priv fn make_bunches(s: Space, homes: Vec<Home>, mut work: Worker, substeps: u64
     work.bunches.clear()
     work.notes.clear()
     work.rolls.clear()
+    work.lively = false
     // Eight manifolds to a bunch, and some that do not fill up.
     work.bunch_room = roomy(work.bunch_room, (work.pairs_to - work.pairs_from) / 6 + 8)
     work.bunches.reserve(work.bunch_room)
@@ -341,11 +346,12 @@ priv fn make_bunches(s: Space, homes: Vec<Home>, mut work: Worker, substeps: u64
         let surface = mix(s.colliders[ca].surface, s.colliders[cb].surface)
         let (round_a, round_b) = (s.colliders[ca].solid.radius, s.colliders[cb].solid.radius)
         let radius = if round_b > 0.0 { round_b } else { round_a }
+        let balls = s.colliders[ca].solid.kind == .Ball && s.colliders[cb].solid.kind == .Ball && !s.bodies[p.body_a.to_u64()].cornered && !s.bodies[p.body_b.to_u64()].cornered
         for k in p.first..p.first + p.count {
             let place = seat(mut work, mut open, a, b)
             let at = open.bunch[place].to_u64()
             let lane = work.bunches[at].used.to_u64()
-            let terms = Terms { a: a.to_u32(), b: b.to_u32(), manifold: k, round_a, round_b, friction: surface.friction, torsion: surface.torsion * radius, restitution: surface.restitution, part }
+            let terms = Terms { a: a.to_u32(), b: b.to_u32(), manifold: k, round_a, round_b, friction: surface.friction, torsion: surface.torsion * radius, restitution: surface.restitution, balls, part }
             fill_lane(mut work.bunches[at], mut work.notes[at], mut work.arms[open.arms[place].to_u64()], lane, s.shelves[shelf_of(k)][place_on(k)], terms)
             if surface.rolling > 0.0 {
                 work.rolls.push(Roll {
@@ -353,6 +359,7 @@ priv fn make_bunches(s: Space, homes: Vec<Home>, mut work: Worker, substeps: u64
                     mass: tensor_of(work.hefts[a]).add(tensor_of(work.hefts[b])).inverse(), roll: s.shelves[shelf_of(k)][place_on(k)].roll.scale(part)
                 })
             }
+            if surface.restitution > 0.0 { work.lively = true }
             if lane == 7 { close_bunch(mut work, mut open, place) }
         }
     }
@@ -376,6 +383,8 @@ priv struct Terms {
     priv friction: f32
     priv torsion: f32
     priv restitution: f32
+    /// Whether both are balls that turn around their middle.
+    priv balls: bool
     /// One over the number of substeps.
     priv part: f32
 }
@@ -406,6 +415,7 @@ priv fn fill_lane(mut r: Bunch, mut notes: BunchNotes, mut arms: Arms, lane: u64
     notes.count[lane] = m.count
     notes.load[lane] = m.load
     notes.restitution[lane] = t.restitution
+    if t.balls { r.balls = r.balls | (1u32 << lane.to_u32()) }
     if t.restitution > 0.0 { notes.bouncy = true }
 }
 
@@ -464,6 +474,8 @@ priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, arms: Arms, hefts: [Hef
     // And one that is hit may begin to whirl within the step. So with a slender one each body keeps the arm that it has
     // when the step begins. The pair loses a little angular momentum by that, and nothing is thrown.
     both = choose(slender_a + slender_b > zero, zero, both)
+    // Two balls have their true arms in each substep, see `face`.
+    both = choose(lanes_of(r.balls), zero, both)
     if whirls_a.any() || whirls_b.any() {
         let quarter = all8(0.25 * springs.dt)
         // The rounding of a ball or a capsule does not turn along: the contact stays under it.
@@ -549,11 +561,20 @@ priv fn ready_bunch(mut r: Bunch, mut notes: BunchNotes, arms: Arms, hefts: [Hef
 /// only stop motion, which takes back the speed that the correction added, and note what the bodies are
 /// owed in the next substep.
 priv fn solve_bunches(mut bunches: [Bunch], mut motions: [Moving], inv_h: f32, push_out: f32, lean: bool) {
-    for i in 0..bunches.len() { solve_bunch(mut bunches[i], mut motions, inv_h, push_out, lean) }
+    // The compiler makes one loop body for each of these four. So most contacts, which are neither two balls nor about to
+    // bounce, pay nothing for those that are.
+    for i in 0..bunches.len() {
+        let plain = bunches[i].balls | bunches[i].comes == 0
+        if lean {
+            if plain { solve_bunch(mut bunches[i], mut motions, inv_h, push_out, true, true) } else { solve_bunch(mut bunches[i], mut motions, inv_h, push_out, true, false) }
+        } else {
+            if plain { solve_bunch(mut bunches[i], mut motions, inv_h, push_out, false, true) } else { solve_bunch(mut bunches[i], mut motions, inv_h, push_out, false, false) }
+        }
+    }
 }
 
-@inline
-priv fn solve_bunch(mut r: Bunch, mut motions: [Moving], inv_h: f32, push_out: f32, lean: bool) {
+@inline(always)
+priv fn solve_bunch(mut r: Bunch, mut motions: [Moving], inv_h: f32, push_out: f32, lean: bool, plain: bool) {
     let a = gathered(motions, r.a)
     let b = gathered(motions, r.b)
     let zero = all8(0.0)
@@ -561,6 +582,11 @@ priv fn solve_bunch(mut r: Bunch, mut motions: [Moving], inv_h: f32, push_out: f
     let t1 = wide3(r.t1)
     let t2 = cross3(n, t1)
     let (ra, rb) = (wide3(r.ra), wide3(r.rb))
+    let between = zero
+    if !plain && r.balls != 0 {
+        between = face(r, a, b, mut n, mut t1, mut ra, mut rb)
+        t2 = cross3(n, t1)
+    }
     let (ia, ib) = (wide6(r.ia), wide6(r.ib))
     let (ma, mb) = (wide1(r.ma), wide1(r.mb))
     let deep = r.deep.to_u64()
@@ -612,9 +638,17 @@ priv fn solve_bunch(mut r: Bunch, mut motions: [Moving], inv_h: f32, push_out: f
     for i in 0..deep {
         let (u, w) = (wide1(r.points[i].u), wide1(r.points[i].w))
         let gap = fused(fused(wide1(r.points[i].gap) + way, way_u, u), way_w, w)
+        if !plain { gap = choose(lanes_of(r.balls), between, gap) }
         let apart = gap > zero
         let was = wide1(r.points[i].push)
         let ahead = gap * all8(inv_h)
+        // What comes fast enough to bounce belongs to `strike` alone, also when it touches already. Stopped here it would
+        // lose its energy.
+        if !plain {
+            let comes = lanes_of(r.comes)
+            apart = comes | apart
+            ahead = choose(comes, all8(1.0e9), ahead)
+        }
         let next = zero
         if lean {
             let bias = choose(apart, ahead, greater(gap * wide1(r.rate), all8(-push_out)))
@@ -701,47 +735,185 @@ priv fn owe_roll(r: Roll, hefts: Vec<Heft>, mut motions: Vec<Moving>) {
     motions[b].owed = row(front(motions[b].owed), back(motions[b].owed).add(tensor_of(hefts[b]).apply(r.roll)))
 }
 
-/// Lets fast impacts bounce, once the contacts are solved.
-priv fn bounce(mut work: Worker, from: f32) {
-    for k in 0..work.bunches.len() {
-        if !work.notes[k].bouncy { continue }
-        bounce_bunch(mut work.bunches[k], work.notes[k], mut work.motions, from)
+/// Lets things bounce that arrive in this substep faster than `from`. `falls` is how far they fall in it.
+///
+/// It comes before the solver, one contact after the other. So a push goes on through a row of balls as in the toy, and
+/// nothing is pressed together first, which would cost energy.
+priv fn strike(mut work: Worker, h: f32, from: f32, falls: f32, push_out: f32) {
+    if !work.lively { return }
+    for _ in 0..STRIKES {
+        let any = false
+        for k in 0..work.bunches.len() { if work.notes[k].bouncy && strike_bunch(mut work.bunches[k], work.notes[k], mut work.motions, h, from, falls) { any = true } }
+        if !any { break }
     }
+    for k in 0..work.bunches.len() { if work.notes[k].bouncy { leave_coming(mut work.bunches[k], work.notes[k], work.motions, from, push_out) } }
 }
 
-priv fn bounce_bunch(mut r: Bunch, notes: BunchNotes, mut motions: [Moving], from: f32) {
+/// Notes which contacts the solver leaves alone in this substep: those that will bounce, and two balls that rush past each
+/// other. These part by themselves. The push that parts them would be taken back along another line, because the one
+/// between their centres turns quickly, and that costs speed.
+///
+/// It is decided here, by the speeds that the bodies have. While the solver pushes things apart that overlap, they are
+/// faster for a moment, and a ball in a heap would seem to come.
+priv fn leave_coming(mut r: Bunch, notes: BunchNotes, motions: [Moving], from: f32, push_out: f32) {
     let a = gathered(motions, r.a)
     let b = gathered(motions, r.b)
-    let zero = all8(0.0)
-    let n = wide3(r.n)
-    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
+    let (n, t1, ra, rb) = (wide3(r.n), wide3(r.t1), wide3(r.ra), wide3(r.rb))
+    if r.balls != 0 { let _ = face(r, a, b, mut n, mut t1, mut ra, mut rb) }
+    let t2 = cross3(n, t1)
+    let (zero, one) = (all8(0.0), all8(1.0))
+    let (rush, spin) = (sub3(b.v, a.v), sub3(b.w, a.w))
+    let speed = dot3(n, rush) + dot3(cross3(rb, n), b.w) - dot3(cross3(ra, n), a.w)
+    let (speed_u, speed_w) = (-dot3(t2, spin), dot3(t1, spin))
+    let comes = choose(lanes_of(r.balls), choose(dot3(rush, rush) > all8(push_out * push_out), one, zero), zero)
+    for i in 0..r.deep.to_u64() {
+        let v = fused(fused(speed, speed_u, wide1(r.points[i].u)), speed_w, wide1(r.points[i].w))
+        comes = choose(v < all8(-from), choose(wide1(r.points[i].mass) > zero, one, comes), comes)
+    }
+    r.comes = (choose(wide1(notes.restitution) > zero, comes, zero) > zero).bitmask()
+}
+
+/// Who is struck may arrive at the next one in the same substep. With one round balls sank into each other twice as often as
+/// with two, and eight were no better.
+priv const STRIKES: u64 = 2
+
+/// The lanes whose bits are set.
+@inline
+priv fn lanes_of(bits: u32) -> simd<bool, 8> {
+    let one: [f32; 8] = [0.0; 8]
+    for i in 0..8 { if bits >> i.to_u32() & 1 != 0 { one[i] = 1.0 } }
+    wide1(one) > all8(0.0)
+}
+
+/// Turns the normal, the first tangent and the arms of two balls to where their centres are now, and returns the gap
+/// between them. Balls that pass each other closely in a step have another normal at its end. Held to the one from its
+/// beginning they would push where they do not touch, begin to turn without friction, and win or lose energy.
+@inline
+priv fn face(r: Bunch, a: WideMotion, b: WideMotion, mut n: Wide3, mut t1: Wide3, mut ra: Wide3, mut rb: Wide3) -> simd<f32, 8> {
+    let round = lanes_of(r.balls)
+    let (from_a, from_b) = (wide3(r.ra), wide3(r.rb))
+    // Where they overlapped at the beginning, the arms end halfway into the overlap.
+    let inside = smaller(wide1(r.points[0].gap), all8(0.0)) * all8(0.5)
+    let (radius_a, radius_b) = (dot3(from_a, n) - inside, -dot3(from_b, n) - inside)
+    let far = plus3(sub3(add3(sub3(from_a, from_b), b.dx), a.dx), n, wide1(r.ahead))
+    let length = std.simd.f32x8.sqrt(greater(dot3(far, far), all8(1.0e-12)))
+    let now = scale3(far, all8(1.0) / length)
+    let along = plus3(t1, now, -dot3(t1, now))
+    let across = greater(dot3(along, along), all8(1.0e-6))
+    n = choose3(round, now, n)
+    t1 = choose3(round, scale3(along, all8(1.0) / std.simd.f32x8.sqrt(across)), t1)
+    let gap = length - radius_a - radius_b
+    // Two that can move feel each push in one point, halfway between them. So the pair keeps its angular momentum.
+    let half = choose(wide1(r.ma) * wide1(r.mb) > all8(0.0), all8(0.5) * gap, all8(0.0))
+    ra = choose3(round, scale3(n, radius_a + half), ra)
+    rb = choose3(round, scale3(n, -(radius_b + half)), rb)
+    gap
+}
+
+/// The place in `Bunch.across` for two points.
+priv const ACROSS: [[u64; 4]; 4] = [[0, 0, 1, 2], [0, 0, 3, 4], [1, 3, 0, 5], [2, 4, 5, 0]]
+
+/// The hits of a bunch. It says whether there were any.
+///
+/// The points that arrive push in the proportion that would just stop them. How strong, follows from the energy: at
+/// each point a hit takes its push times half the sum of the speeds before and after out of the pair. When that sum,
+/// over all points, is nothing, a bounce of 1 keeps the energy to the last bit, and with less than 1 it can only fall.
+/// With one point it is the rule that everybody knows: it leaves with that share of the speed at which it came.
+priv fn strike_bunch(mut r: Bunch, notes: BunchNotes, mut motions: [Moving], h: f32, from: f32, falls: f32) -> bool {
+    let (zero, one) = (all8(0.0), all8(1.0))
     let rest = wide1(notes.restitution)
-    let line = zero
+    let a = gathered(motions, r.a)
+    let b = gathered(motions, r.b)
+    let n = wide3(r.n)
     let t1 = wide3(r.t1)
     let t2 = cross3(n, t1)
-    for i in 0..r.deep.to_u64() {
-        let tilt = plus3(scale3(t1, wide1(r.points[i].w)), t2, -wide1(r.points[i].u))
-        let (na, nb) = (plus_cross3(tilt, wide3(r.ra), n), plus_cross3(tilt, wide3(r.rb), n))
-        let vn = dot3(n, sub3(b.v, a.v)) + dot3(nb, b.w) - dot3(na, a.w)
-        let was = wide1(r.points[i].push)
-        let speed = wide1(notes.speed[i])
-        let hit = choose(speed < all8(-from), choose(wide1(r.points[i].most) > zero, rest, zero), zero) > zero
-        let next = choose(hit, greater(was - wide1(r.points[i].mass) * (vn + rest * speed), zero), was)
-        let d = next - was
-        r.points[i].push = tight1(next)
-        r.points[i].most = tight1(greater(wide1(r.points[i].most), next))
-        line = line + d
-        a.v = plus3(a.v, n, -(d * wide1(r.ma)))
-        b.v = plus3(b.v, n, d * wide1(r.mb))
-        a.w = sub3(a.w, apply3(ia, scale3(na, d)))
-        b.w = add3(b.w, apply3(ib, scale3(nb, d)))
+    let (ra, rb) = (wide3(r.ra), wide3(r.rb))
+    // The levers as they are now.
+    let swung_a = scale3(cross3(a.da, ra), wide1(r.corner_a))
+    let swung_b = scale3(cross3(b.da, rb), wide1(r.corner_b))
+    let slid = plus3(sub3(add3(b.dx, swung_b), add3(a.dx, swung_a)), n, wide1(r.ahead))
+    let bent = wide1(r.both)
+    let la = plus3(ra, plus3(swung_a, slid, wide1(r.share)), bent)
+    let lb = plus3(rb, plus3(swung_b, slid, wide1(r.share) - one), bent)
+    let round = lanes_of(r.balls)
+    let between = zero
+    if r.balls != 0 {
+        between = face(r, a, b, mut n, mut t1, mut la, mut lb)
+        t2 = cross3(n, t1)
     }
-    // The same care for the arms as in `solve_bunch`, for bodies that have hardly turned yet.
-    let extra = scale3(cross3(sub3(b.dx, a.dx), n), all8(-0.5) * line * wide1(r.both))
-    a.w = add3(a.w, apply3(ia, extra))
-    b.w = add3(b.w, apply3(ib, extra))
+    let (na, nb) = (cross3(la, n), cross3(lb, n))
+    let (spin, turned) = (sub3(b.w, a.w), sub3(b.da, a.da))
+    let speed = dot3(n, sub3(b.v, a.v)) + dot3(nb, b.w) - dot3(na, a.w)
+    let way = dot3(n, sub3(b.dx, a.dx)) + dot3(cross3(rb, n), b.da) - dot3(cross3(ra, n), a.da)
+    let (speed_u, speed_w) = (-dot3(t2, spin), dot3(t1, spin))
+    let (way_u, way_w) = (-dot3(t2, turned), dot3(t1, turned))
+    let deep = r.deep.to_u64()
+    let came: [simd<f32, 8>; 4] = [zero; 4]
+    let mass: [simd<f32, 8>; 4] = [zero; 4]
+    let struck = zero
+    for i in 0..deep {
+        let (u, w) = (wide1(r.points[i].u), wide1(r.points[i].w))
+        let gap = choose(round, between, fused(fused(wide1(r.points[i].gap) + way, way_u, u), way_w, w))
+        let v = fused(fused(speed, speed_u, u), speed_w, w)
+        came[i] = v
+        // Only those that arrive.
+        mass[i] = choose(gap + v * all8(h) < all8(falls), choose(v < zero, wide1(r.points[i].mass), zero), zero)
+        struck = choose(v < all8(-from), greater(struck, mass[i] * rest), struck)
+    }
+    let hits = struck > zero
+    if !hits.any() { return false }
+    let left = came
+    let pushes: [simd<f32, 8>; 4] = [zero; 4]
+    let rounds: u64 = if deep > 1 { 4 } else { 1 }
+    for _ in 0..rounds {
+        for i in 0..deep {
+            let next = greater(pushes[i] - mass[i] * left[i], zero)
+            let more = next - pushes[i]
+            pushes[i] = next
+            for j in 0..deep { if j != i { left[j] = fused(left[j], wide1(r.across[ACROSS[i][j]]), more) } }
+        }
+    }
+    let (push, push_u, push_w, lost) = (zero, zero, zero, zero)
+    for i in 0..deep {
+        let p = choose(hits, pushes[i], zero)
+        push = push + p
+        push_u = fused(push_u, wide1(r.points[i].u), p)
+        push_w = fused(push_w, wide1(r.points[i].w), p)
+        lost = fused(lost, -p, came[i])
+    }
+    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
+    let (ma, mb) = (wide1(r.ma), wide1(r.mb))
+    let tilt = plus3(scale3(t1, push_w), t2, -push_u)
+    let (turn_a, turn_b) = (plus3(tilt, na, push), plus3(tilt, nb, push))
+    let (wa, wb) = (apply3(ia, turn_a), apply3(ib, turn_b))
+    // The pushes times what they change at their points.
+    let answer = push * push * (ma + mb) + dot3(turn_a, wa) + dot3(turn_b, wb)
+    let much = choose(answer > zero, (one + rest) * lost / choose(answer > zero, answer, one), zero)
+    a.v = plus3(a.v, n, -(much * push * ma))
+    b.v = plus3(b.v, n, much * push * mb)
+    a.w = plus3(a.w, wa, -much)
+    b.w = plus3(b.w, wb, much)
+    // Friction, as strong as the hit allows, and with the same levers.
+    let friction = wide1(r.friction)
+    if (friction > zero).any() {
+        let slip = sub3(plus_cross3(sub3(b.v, a.v), b.w, lb), cross3(a.w, la))
+        let (c1, c2) = (dot3(t1, slip), dot3(t2, slip))
+        let x = -fused(wide1(r.m11) * c1, wide1(r.m12), c2)
+        let y = -fused(wide1(r.m12) * c1, wide1(r.m22), c2)
+        let hold = friction * push * much
+        let n2 = fused(x * x, y, y)
+        let over = n2 > hold * hold
+        let k = choose(over, hold / std.simd.f32x8.sqrt(choose(over, n2, one)), one)
+        let line = choose3(hits, plus3(scale3(t1, x * k), t2, y * k), Wide3 { x: zero, y: zero, z: zero })
+        a.v = plus3(a.v, line, -ma)
+        b.v = plus3(b.v, line, mb)
+        a.w = sub3(a.w, apply3(ia, cross3(la, line)))
+        b.w = add3(b.w, apply3(ib, cross3(lb, line)))
+    }
+    for i in 0..deep { r.points[i].most = tight1(greater(wide1(r.points[i].most), choose(hits, pushes[i] * much, zero))) }
     scatter(mut motions, r.a, a)
     scatter(mut motions, r.b, b)
+    true
 }
 
 /// What a contact carries counts for this many times as much as a step before and a little more, in metres of
