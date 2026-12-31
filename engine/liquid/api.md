@@ -81,8 +81,9 @@ pub fn Card.step(b: Card, mut c: gpu.Commands, seconds: f32, matter: Matter = Ma
 /// Adds volume over a round footprint, at least two cells in radius. No gameplay volume changes.
 pub fn Card.pour(b: Card, mut c: gpu.Commands, x: u32, z: u32, volume: f32, radius: f32 = 0.0) needs { gpu.Driver }
 
-/// A visual splash or wake. It changes face velocities, never the field's volume or gameplay forces.
-pub fn Card.wake(b: Card, mut c: gpu.Commands, x: u32, z: u32, velocity: math.Vec3, radius: f32) needs { gpu.Driver }
+/// Couples face speeds towards a bounded visual wake without changing water volume or gameplay forces.
+/// Use the fixed interval in `seconds`, at most 1/30 second. Repeated motion cannot accumulate momentum.
+pub fn Card.wake(b: Card, mut c: gpu.Commands, x: u32, z: u32, velocity: math.Vec3, radius: f32, seconds: f32 = 0.016666668) needs { gpu.Driver }
 
 /// Gives back this surface's buffers and compute pipelines once submitted work no longer needs them.
 pub fn Card.close(move b: Card, mut g: gpu.Gpu) needs { gpu.Driver }
@@ -101,6 +102,9 @@ pub struct Proof {
     pub mound_height: f32 = 0.0
     pub mound_slope: f32 = 0.0
     pub mound_volume_error: f64 = 0.0
+    pub wake_height: f32 = 0.0
+    pub wake_rest: f32 = 0.0
+    pub wake_volume_error: f64 = 0.0
 }
 
 /// What exceeds the test tolerance. The volume tolerance is two parts in 100,000, heights 0.2 mm,
@@ -108,7 +112,8 @@ pub struct Proof {
 /// must retain their volume, stay at or below their mouth and have slopes below 45 degrees.
 pub fn Proof.problems(p: Proof) -> Vec<str>
 
-/// Runs a calm column, a dam break, a viscous mound, a wake, known free fall and 30-second mud/lava pours. It submits and
+/// Runs a calm column, a dam break, a viscous mound, a wake, known free fall, 30-second mud/lava pours
+/// and 60-second body wakes in a long channel, followed by five seconds at rest. It submits and
 /// reads back, so use it in a test program, with no game world or fixed-update hook.
 pub fn quality(mut g: gpu.Gpu) -> Proof needs { gpu.Driver } fails { gpu.Error }
 ```
@@ -317,8 +322,9 @@ pub fn Surface.volume(s: Surface) -> f64
 /// Returns false without changing heights for a bad input or insufficient room below 100 metres.
 pub fn Surface.pour(mut s: Surface, x: u32, z: u32, volume: f32, radius: f32 = 0.0) -> bool
 
-/// A visual wake for the CPU reference. Only face velocities change, so no water is created.
-pub fn Surface.wake(mut s: Surface, x: u32, z: u32, velocity: math.Vec3, radius: f32) -> bool
+/// Couples face speeds towards a bounded visual wake, without adding water. Repeated body motion
+/// does not accumulate unbounded momentum. `seconds` is the fixed interval, at most 1/30 second.
+pub fn Surface.wake(mut s: Surface, x: u32, z: u32, velocity: math.Vec3, radius: f32, seconds: f32 = 0.016666668) -> bool
 
 /// Advances by up to 1/30 second. The caller chooses fixed inputs; no clocks or threads are read.
 /// Four substeps and an outgoing limiter keep a dry cell from giving away water it does not have.
