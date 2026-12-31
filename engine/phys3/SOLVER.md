@@ -133,8 +133,6 @@ weight to within three percent. Offset anchors keep length to 0.1 mm while a fre
 linear momentum. Other tests cover sleep and wake, retuning, mass changes, extreme finite settings,
 and the same saved bytes after mixed step lengths on one or many threads.
 
-## What else keeps things still
-
 `Joint.grab` pulls a point of the second body to a world target with a 4 Hz, critically damped
 spring by default. It stays outside the direct tree solver: a hard row would ignore its force cap.
 Its point impulse is capped to `strength * h` in each substep, and optional `facing` has a separately
@@ -142,6 +140,17 @@ capped turning impulse with the same bound in newton metres. The first body rece
 Retuning a target wakes the body; removing `facing` leaves it free to turn. A one-kilogram test crate
 hangs the expected `g / (2 * pi * 4)^2` below its target within 2 mm. Other tests pin the crate while
 pulling far away, check both caps, then release it, and compare saves on different thread counts.
+
+`.aimed(at, hertz, damping, strength)` uses a spring impulse capped to `strength * h` on the free
+direction of a hinge or slider. Their hard rows still belong to the exact tree. Limits clamp the
+target first; an unlimited 3D hinge turns by the shorter route, while a limited hinge stays inside
+its angle interval. In 2D the hinge position counts whole turns as before. Trees with explicit
+springs or position motors do not get kinetic energy restored after their directions change:
+their spring energy is intentional, and restoring lost kinetic energy there would add energy.
+Tests cover 2 Hz periods within two percent, vertical sag within 1 mm, caps, retargeting, limits,
+sleep, switches between position and speed motors, and mixed body times on different threads.
+
+## What else keeps things still
 
 
 Three defects were found by asking why a pile would not fall asleep. Each looked like a weak solver, and none was one.

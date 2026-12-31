@@ -35,6 +35,10 @@ pub struct Motor { pub speed: f32, pub strength: f32 }
 @derive(Copy, Eq, sack.Dump)
 pub struct Spring { pub hertz: f32, pub damping: f32 }
 
+/// A bounded motor that returns towards `at`, with the frequency and damping of a spring.
+@derive(Copy, Eq, sack.Dump)
+pub struct Aim { pub at: f32, pub hertz: f32, pub damping: f32, pub strength: f32 }
+
 /// A joint, before it is put between two bodies with `Space.join`. The anchors are in each body's own
 /// frame. `Space.join_at` works them out from a point in the world.
 @derive(Copy, Eq, sack.Dump)
@@ -52,6 +56,7 @@ pub struct Joint {
     /// The half angle of a cone, in radians.
     pub swing: f32 = 0.5
     pub motor: Option<Motor> = Option.None
+    pub aim: Option<Aim> = Option.None
     pub spring: Option<Spring> = Option.None
     /// Where a grab pulls to, in the world.
     pub target: math.Vec3 = math.Vec3.ZERO
@@ -86,7 +91,9 @@ pub fn Joint.cone(axis: math.Vec3, swing: f32, anchor_a: math.Vec3 = math.Vec3.Z
 /// The same joint that moves only between `lo` and `hi`.
 pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint { Joint { limit: .Some(Limit { lo, hi }), ..j } }
 /// The same joint with a motor.
-pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint { Joint { motor: .Some(Motor { speed, strength }), ..j } }
+pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint { Joint { motor: .Some(Motor { speed, strength }), aim: .None, ..j } }
+/// Drives a hinge or slider towards `at`, using at most `strength` newton metres or newtons.
+pub fn Joint.aimed(j: Joint, at: f32, hertz: f32, damping: f32, strength: f32) -> Joint { Joint { aim: .Some(Aim { at, hertz, damping, strength }), motor: .None, ..j } }
 /// Gives a distance joint, hinge, slider or grab a spring. The hinge and slider return towards position 0.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint { Joint { spring: .Some(Spring { hertz, damping }), ..j } }
 
@@ -189,6 +196,7 @@ priv fn tie_up(mut s: Space, ia: u64, ib: u64, spec: Joint, pa: math.Vec3, pb: m
 
 /// Takes over what may change while a joint exists.
 priv fn JointData.follow(mut j: JointData, spec: Joint) {
+    if spec.aim != j.spec.aim { j.drive = 0.0 }
     if spec.spring != j.spec.spring || spec.length != j.spec.length || spec.kind != j.spec.kind { j.spring_push = 0.0 }
     if spec.kind == .Distance && (spec.limit != j.spec.limit || spec.motor != j.spec.motor) {
         j.spring_push = 0.0
@@ -362,9 +370,9 @@ pub fn Space.joint_load(s: Space, id: JointId) -> f32 {
         let b = s.bodies[j.b.to_u64()]
         let d = b.center.add(turn(b.pose.rotation, j.pb)).sub(a.center.add(turn(a.pose.rotation, j.pa)))
         line = plus(line, unit_or(d, math.Vec3.X), j.spring_push + j.drive)
-    } else if j.kind == .Slider && j.spec.spring.is_some() {
+    } else if j.kind == .Slider && (j.spec.spring.is_some() || j.spec.aim.is_some()) {
         let a = s.bodies[j.a.to_u64()]
-        line = plus(line, turn(a.pose.rotation.mul(j.qa), math.Vec3.X), j.spring_push)
+        line = plus(line, turn(a.pose.rotation.mul(j.qa), math.Vec3.X), j.spring_push + if j.spec.aim.is_some() { j.drive } else { 0.0 })
     }
     if sub_dt > 0.0 { size(line) / sub_dt } else { 0.0 }
 }
@@ -500,7 +508,7 @@ priv fn solve_joints(mut s: Space, homes: Vec<Home>, live: Vec<u32>, trees: Tree
         let whole = !trees.taken[q]
         let sprung = s.joints[i].spec.spring.is_some()
         let distance_motor = s.joints[i].kind == .Distance && s.joints[i].motor.is_some()
-        if !whole && !sprung && !distance_motor && (s.joints[i].friction == 0.0 || (s.joints[i].motor.is_some() && (s.joints[i].kind == .Hinge || s.joints[i].kind == .Slider))) { continue }
+        if !whole && !sprung && !distance_motor && s.joints[i].spec.aim.is_none() && (s.joints[i].friction == 0.0 || (s.joints[i].motor.is_some() && (s.joints[i].kind == .Hinge || s.joints[i].kind == .Slider))) { continue }
         let (ba, bb) = (s.bodies[s.joints[i].a.to_u64()], s.bodies[s.joints[i].b.to_u64()])
         let (sa, sb) = (place_in(homes[s.joints[i].a.to_u64()], true), place_in(homes[s.joints[i].b.to_u64()], true))
         let e = Ends { a: motion_of(work.motions[sa]), b: motion_of(work.motions[sb]), ha: work.hefts[sa], hb: work.hefts[sb] }
@@ -537,7 +545,7 @@ priv fn solve_joint(mut j: JointData, mut e: Ends, ba: BodyData, bb: BodyData, h
     if j.spec.spring is .Some(k) {
         solve_spring(mut j, mut e, ra, rb, d, u, fa, fb, k, h, warm)
         // Motors of exact trees are already solved there. Only a separate friction pass can remain.
-        if !whole && (j.friction == 0.0 || j.motor.is_some()) { return }
+        if !whole && j.spec.aim.is_none() && (j.friction == 0.0 || j.motor.is_some()) { return }
     }
     if warm && !whole {
         if j.kind == .Slider { e.shove(u.scale(j.drive), far, rb) } else { e.wring(j.rub.add(u.scale(j.drive))) }
@@ -557,7 +565,9 @@ priv fn solve_joint(mut j: JointData, mut e: Ends, ba: BodyData, bb: BodyData, h
     // Friction on an axis is a motor that aims for rest.
     let motor = j.motor
     if motor.is_none() && j.friction > 0.0 { motor = .Some(Motor { speed: 0.0, strength: j.friction }) }
-    if motor is .Some(m) {
+    if j.spec.aim is .Some(aim) {
+        solve_aim(mut j, mut e, u, far, rb, if j.kind == .Hinge { twist_of(fa, fb) } else { d.dot(u) }, aim, h)
+    } else if motor is .Some(m) {
         if j.kind == .Hinge {
             let k = u.dot(ia.add(ib).apply(u))
             if k > 0.0 {

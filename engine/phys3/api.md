@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 46 types and 148
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 47 types and 149
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -451,6 +451,10 @@ pub struct Motor { pub speed: f32, pub strength: f32 }
 @derive(Copy, Eq, sack.Dump)
 pub struct Spring { pub hertz: f32, pub damping: f32 }
 
+/// A bounded motor that returns towards `at`, with the frequency and damping of a spring.
+@derive(Copy, Eq, sack.Dump)
+pub struct Aim { pub at: f32, pub hertz: f32, pub damping: f32, pub strength: f32 }
+
 /// A joint, before it is put between two bodies with `Space.join`. The anchors are in each body's own
 /// frame. `Space.join_at` works them out from a point in the world.
 @derive(Copy, Eq, sack.Dump)
@@ -468,6 +472,7 @@ pub struct Joint {
     /// The half angle of a cone, in radians.
     pub swing: f32 = 0.5
     pub motor: Option<Motor> = Option.None
+    pub aim: Option<Aim> = Option.None
     pub spring: Option<Spring> = Option.None
     /// Where a grab pulls to, in the world.
     pub target: math.Vec3 = math.Vec3.ZERO
@@ -508,6 +513,9 @@ pub fn Joint.limited(j: Joint, lo: f32, hi: f32) -> Joint
 
 /// The same joint with a motor.
 pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint
+
+/// Drives a hinge or slider towards `at`, using at most `strength` newton metres or newtons.
+pub fn Joint.aimed(j: Joint, at: f32, hertz: f32, damping: f32, strength: f32) -> Joint
 
 /// Gives a distance joint, hinge, slider or grab a spring. The hinge and slider return towards position 0.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint
