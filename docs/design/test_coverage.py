@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,41 +39,104 @@ def report(omitted, reason):
             target.write("<details><summary>Test names</summary>\n\n" + "\n".join(f"- {name}" for name in omitted) + "\n\n</details>\n")
 
 
-def windows(policy, packages):
-    # Ask the compiler for actual test names, including tests in ordinary source files.
-    listed = subprocess.run(["blood", "--json", "test", "--list", "--all-reaching", *packages], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+def inventory():
+    listed = subprocess.run(["blood", "--json", "test", "--list"], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
     if listed.returncode:
-        print(listed.stdout + listed.stderr)
-        return listed.returncode
-    choices = json.loads(listed.stdout)["choices"]
-    paths = {test["path"] for test in choices}
+        raise SystemExit(listed.stdout + listed.stderr)
+    return json.loads(listed.stdout)
+
+
+def in_packages(test, packages):
+    return any(test["path"].startswith(package + "/") for package in packages)
+
+
+def exact(selected):
+    if not selected:
+        raise SystemExit("no tests selected")
+    base = ["blood", "test", "--all-reaching", "--exact"]
+    command = base.copy()
+    result = 0
+    limit = 12000 if os.name == "nt" else 1000000
+    for name in selected:
+        if sum(len(arg) + 3 for arg in command) + len(name) > limit:
+            result = subprocess.call(command, cwd=ROOT) or result
+            command = base.copy()
+        command.extend(["-k", name])
+    return subprocess.call(command, cwd=ROOT) or result
+
+
+def shards(tests, count=4):
+    # Keep packages whole and place larger packages first. New packages join automatically.
+    groups = {}
+    for test in tests:
+        package = "/".join(test["path"].split("/")[:2])
+        groups.setdefault(package, []).append(test)
+    out = [[] for _ in range(count)]
+    for package, group in sorted(groups.items(), key=lambda item: (-len(item[1]), item[0])):
+        lane = min(range(count), key=lambda index: (len(out[index]), index))
+        out[lane].extend(group)
+    return out
+
+
+def filtered(policy, packages, label):
+    # Ask the compiler for actual test names, including tests in ordinary source files.
+    listing = inventory()
+    choices = [test for test in listing["choices"] if in_packages(test, packages)]
     test_names = {test["name"] for test in choices}
-    stale = (set(policy["files"]) - paths) | (set(policy["tests"]) - test_names)
+    stale = {path for path in policy["files"] if not (ROOT / path).is_file()} | (set(policy["tests"]) - test_names)
     if stale:
         raise SystemExit(f"coverage list has tests that no longer exist: {sorted(stale)}")
     selected, omitted = [], []
+    unavailable = {}
+    # A symlink test otherwise returns without an assertion on a restricted Windows account.
+    for name in policy.get("symlink_tests", []):
+        try:
+            with tempfile.TemporaryDirectory(prefix="bloodsack-ci-link-") as folder:
+                path = Path(folder)
+                (path / "target").write_text("probe")
+                (path / "link").symlink_to("target")
+        except OSError:
+            unavailable[name] = "this runner cannot create symbolic links"
     for test in choices:
-        reason = policy["files"].get(test["path"]) or policy["tests"].get(test["name"])
+        reason = unavailable.get(test["name"]) or policy["tests"].get(test["name"]) or policy["files"].get(test["path"])
         if reason:
             omitted.append(f'{test["name"]} ({test["path"]}): {reason}')
         else:
             selected.append(test["name"])
     if not selected:
-        raise SystemExit("no Windows tests selected")
-    print(f"coverage: {len(selected)} Windows test definitions selected", flush=True)
+        raise SystemExit("no tests selected")
+    for excluded in listing.get("exclusions", []):
+        if isinstance(excluded, dict) and excluded.get("name"):
+            omitted.append(f'{excluded["name"]}: {excluded.get("why", excluded.get("reason", "compiler target exclusion"))}')
+    print(f"coverage: {len(selected)} {label} test definitions selected", flush=True)
     result = 0
     try:
-        # Exact filters keep the runnable tests in a mixed file. Limit command length on Windows.
-        command = ["blood", "test", "--all-reaching", "--exact"]
-        for name in selected:
-            if sum(len(arg) + 3 for arg in command) + len(name) > 12000:
-                result = subprocess.call(command, cwd=ROOT) or result
-                command = ["blood", "test", "--all-reaching", "--exact"]
-            command.extend(["-k", name])
-        result = subprocess.call(command, cwd=ROOT) or result
+        result = exact(selected)
     finally:
-        report(omitted, policy["reason"] + " WARP pictures are not covered: SDL 3.4.22 has no option to select the WARP adapter; it selects the highest-performance DXGI adapter.")
+        report(omitted, policy["reason"])
     return result
+
+
+def windows(policy, packages):
+    return filtered(policy, packages, "Windows")
+
+
+def windows_scope(policy, packages, part):
+    if part == "all":
+        return policy, packages
+    if part == "native":
+        packages = [path for path in packages if path.startswith("engine/")]
+    elif part == "phys3":
+        packages = ["examples/phys3_check"]
+    elif part == "games":
+        packages = [path for path in packages if not path.startswith("engine/") and path != "examples/phys3_check"]
+    else:
+        raise SystemExit(f"unknown Windows part: {part}")
+    spaces = [re.search(r'\bname:\s*"([^"]+)"', (ROOT / path / "package.blood").read_text(encoding="utf-8")).group(1) for path in packages]
+    policy = {**policy, "files": {path: why for path, why in policy["files"].items() if any(path.startswith(package + "/") for package in packages)},
+              "tests": {name: why for name, why in policy["tests"].items() if any(name.startswith(space + ".") for space in spaces)},
+              "symlink_tests": [name for name in policy.get("symlink_tests", []) if any(name.startswith(space + ".") for space in spaces)]}
+    return policy, packages
 
 
 def main():
@@ -80,7 +144,10 @@ def main():
     policies = json.loads((ROOT / "docs/design/coverage.json").read_text(encoding="utf-8"))
     policy = policies[host]
     if host == "windows":
-        return windows(policy, policies["linux"]["packages"])
+        policy, packages = windows_scope(policy, policies["linux"]["packages"], sys.argv[2] if len(sys.argv) > 2 else "all")
+        return windows(policy, packages)
+    if host == "linux-native":
+        return filtered(policy, policy["packages"], "Linux SDL")
     excluded = set(policy["packages"])
     known = members()
     if missing := excluded - set(known):
@@ -89,9 +156,17 @@ def main():
     if not selected:
         raise SystemExit("no packages selected")
     print(f"coverage: {len(selected)} packages selected; new packages are included by default", flush=True)
+    listing = inventory()
+    tests = [test for test in listing["choices"] if in_packages(test, selected)]
+    if len(sys.argv) > 2:
+        shard = int(sys.argv[2])
+        if shard not in range(4):
+            raise SystemExit("root shard must be 0, 1, 2 or 3")
+        tests = shards(tests)[shard]
+        print(f"coverage: shard {shard + 1}/4, {len(tests)} exact test definitions", flush=True)
     result = 1
     try:
-        result = subprocess.call(["blood", "test", "--all-reaching", *selected], cwd=ROOT)
+        result = exact([test["name"] for test in tests])
     finally:
         report(names(sorted(excluded)), policy["reason"])
     return result

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: docs/design/verify.sh [--write | --part NAME]
-# Parts: docs, root, sketches, refusals, tools, starts. CI also uses tools-check,
+# Parts: docs, root, sketches, refusals, tools, starts, platform. CI also uses tools-check,
 # proof-NAME, refusals-core-0 through refusals-core-5, refusals-net and refusals-render.
 # With no option all parts run.
 #
@@ -51,7 +51,7 @@ elif [ "$#" -ne 0 ]; then
 	exit 2
 fi
 case "$part" in
-	all|docs|root|sketches|refusals|tools|starts|tools-check|refusals-core-[0-5]|refusals-net|refusals-render) ;;
+	all|docs|root|root-[0-3]|sketches|refusals|tools|starts|platform|tools-check|refusals-core-[0-5]|refusals-net|refusals-render) ;;
 	proof-planted|proof-new_game|proof-in_3d|proof-pictures|proof-second_game|proof-player|proof-split_game|proof-manifests|proof-newcomer|proof-profiler|proof-inspector) ;;
 	*) echo "verify: unknown part: $part" >&2; exit 2 ;;
 esac
@@ -188,7 +188,7 @@ finish() {
 check_root() {
 	blood check || return 1
 	case "$(uname -s)" in
-		Linux) python3 docs/design/test_coverage.py linux ;;
+		Linux) python3 docs/design/test_coverage.py linux ${1:+"$1"} ;;
 		*) blood test ;;
 	esac
 }
@@ -221,6 +221,9 @@ check_fixtures() {
 
 if selected root; then
 	start root check_root
+	finish root
+elif [ "${part#root-}" != "$part" ]; then
+	start root check_root "${part#root-}"
 	finish root
 fi
 if selected sketches; then
@@ -282,6 +285,20 @@ start starts-proof python3 tools/core/starts.py --prove
 finish starts-proof
 start starts python3 tools/core/starts.py
 finish starts
+fi
+
+if selected platform && [ "$(uname -s)" = Linux ]; then
+	if [ -f engine/platform/vendor/sdl3/linux-static/lib/libSDL3.a ] && [ -n "${DISPLAY:-}" ]; then
+		start platform python3 docs/design/test_coverage.py linux-native
+		finish platform
+		start platform-games python3 tools/platform/games.py "$jobs/pictures" --window
+		finish platform-games
+	elif [ "$part" = platform ]; then
+		echo 'verify: platform needs build-sdl.sh and an X11 display (xvfb-run is enough)' >&2
+		status=1
+	else
+		echo 'verify: Linux SDL checks need build-sdl.sh and an X11 display; the portable root lane names the omitted tests'
+	fi
 fi
 
 if [ "$status" -eq 0 ]; then

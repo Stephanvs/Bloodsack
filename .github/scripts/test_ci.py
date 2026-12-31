@@ -30,7 +30,7 @@ class GateTests(unittest.TestCase):
         self.addCleanup(summary.stop)
 
     def test_windows_mixed_file_runs_the_cpu_test_and_keeps_failures(self):
-        choices = {"choices": [{"name": "mixed.cpu", "path": "mixed_tests.blood"}, {"name": "mixed.picture", "path": "mixed_tests.blood"}]}
+        choices = {"choices": [{"name": "mixed.cpu", "path": "mixed/cases_tests.blood"}, {"name": "mixed.picture", "path": "mixed/cases_tests.blood"}, {"name": "caller.card", "path": "caller/gpu_tests.blood"}]}
         listed = type("Listed", (), {"returncode": 0, "stdout": json.dumps(choices)})()
         policy = {"files": {}, "tests": {"mixed.picture": "needs a card"}, "reason": "hosted runner"}
         out = io.StringIO()
@@ -39,6 +39,7 @@ class GateTests(unittest.TestCase):
         self.assertIn("--exact", run.call_args.args[0])
         self.assertIn("mixed.cpu", run.call_args.args[0])
         self.assertNotIn("mixed.picture", run.call_args.args[0])
+        self.assertNotIn("caller.card", run.call_args.args[0])
         self.assertIn("mixed.picture", out.getvalue())
 
     def test_new_package_is_tested_and_failure_is_not_hidden_by_skip_report(self):
@@ -53,12 +54,24 @@ class GateTests(unittest.TestCase):
             (root / "docs/design").mkdir(parents=True)
             (root / "docs/design/coverage.json").write_text(json.dumps({"linux": {"packages": ["engine/old"], "reason": "needs a window"}}))
             out = io.StringIO()
-            with patch.object(coverage, "ROOT", root), patch("sys.argv", ["coverage", "linux"]), patch.object(coverage.subprocess, "call", return_value=7) as run, contextlib.redirect_stdout(out):
+            listing = {"choices": [{"name": "new.works", "path": "engine/new/code.blood"}, {"name": "old.works", "path": "engine/old/code.blood"}]}
+            with patch.object(coverage, "ROOT", root), patch("sys.argv", ["coverage", "linux"]), patch.object(coverage, "inventory", return_value=listing), patch.object(coverage.subprocess, "call", return_value=7) as run, contextlib.redirect_stdout(out):
                 self.assertEqual(coverage.main(), 7)
-            self.assertIn("engine/new", run.call_args.args[0])
-            self.assertNotIn("engine/old", run.call_args.args[0])
+            self.assertIn("--exact", run.call_args.args[0])
+            self.assertIn("new.works", run.call_args.args[0])
+            self.assertNotIn("old.works", run.call_args.args[0])
             self.assertIn("old.works", out.getvalue())
             self.assertIn("not covered here: 1 named tests", out.getvalue())
+
+    def test_root_shards_cover_each_test_once_and_keep_packages_together(self):
+        tests = [{"name": f"{package}.{index}", "path": f"engine/{package}/tests.blood"}
+                 for package, count in [("large", 17), ("other", 8), ("new", 3), ("small", 1), ("tiny", 1)] for index in range(count)]
+        lanes = coverage.shards(tests)
+        names = [test["name"] for lane in lanes for test in lane]
+        self.assertCountEqual(names, [test["name"] for test in tests])
+        self.assertEqual(len(names), len(set(names)))
+        for package in ("large", "other", "new", "small", "tiny"):
+            self.assertEqual(sum(any(test["name"].startswith(package + ".") for test in lane) for lane in lanes), 1)
 
     def test_corrupted_cached_archive_is_never_executed(self):
         with tempfile.TemporaryDirectory() as folder:
