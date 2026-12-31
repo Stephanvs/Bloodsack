@@ -1,0 +1,161 @@
+/// Samples the shadow function itself, so a change cannot hide behind tone mapping or the size of a shaded face.
+namespace far_check
+
+layer SmallMaps: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut p: render.Plan) { p.map_side = render.MAP_SIDE / 2; render.Passes.list(mut p) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+/// The wall of `views_check`'s yard at hour 16.5, alone so no other thing can shade it.
+fn wall() -> sack.Scene {
+    let s = sack.Scene.new()
+    s.look(math.Vec3.new(0.0, 1.7, 9.0), math.Vec3.new(0.0, 2.0, 0.0))
+    s.sun(air.Weather { hour: 16.5 }.heavens().sun.toward)
+    s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(-4.0, 1.5, -2.0) }, stretch: math.Vec3.new(4.4, 3.0, 0.3), key: 1)
+    s
+}
+
+fn wall_is_clear(backend: platform.Backend) needs { platform.Plain, render.Passes } fails { gpu.Error, platform.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    let r = render.Renderer.open(mut g)?
+    let done = try {
+        let s = wall()
+        let n = math.Vec3.Z.scale(if s.lights[0].toward.z < 0.0 { 1.0 } else { -1.0 })
+        let spots: Vec<gallery.still.Spot> = []
+        for y in 0..32u64 { for x in 0..64u64 {
+            spots.push(gallery.still.Spot { at: math.Vec3.new(-6.1 + x.to_f32() * 4.2 / 63.0, 0.1 + y.to_f32() * 2.8 / 31.0, -2.0 + n.z * 0.15), normal: n })
+        } }
+        // Asking between frames must not change which resources the next render pass may read.
+        for _ in 0..2u32 { gallery.still.ask(mut g, mut r, s, mut spots, 320, 180)? }
+        let worst = 1.0f32
+        for x in spots { worst = std.num.min(worst, x.lit) }
+        if worst < 0.99 { let _ = dbg("$backend grazing wall: least light $worst") }
+        assert worst >= 0.99
+        let soft = soft_ask(mut g, mut r, spots)?
+        for x in soft { assert x >= 0.99 }
+    }
+    r.close(g)
+    done?
+}
+
+fn soft_ask(mut g: gpu.Gpu, mut r: render.Renderer, spots: Vec<gallery.still.Spot>) -> Vec<f32> needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(map) = r.texture("shadow") else { fail gpu.Error { what: "ask the soft sun", why: "no shadow map" } }
+    let .Some(sun) = r.frame.view.sun else { fail gpu.Error { what: "ask the soft sun", why: "no sun" } }
+    let v = r.frame.view
+    let words: Vec<f32> = []
+    for s in spots { for x in [s.at.x, s.at.y, s.at.z, s.at.sub(v.eye).dot(gallery.still.forward(v)), s.normal.x, s.normal.y, s.normal.z, 0.0, -sun.toward.x, -sun.toward.y, -sun.toward.z, 0.0] { words.push(x) } }
+    let given = g.buffer((words.len() * 4).to_u32(), compute_read: true)?
+    let found = g.buffer((spots.len() * 4).to_u32(), compute_read: true, compute_write: true)?
+    let x = r.frame.compute_pipeline(mut g, "soft sun at") { => soft_shadow_at_cs() }?
+    let staging = g.staging((words.len() * 4 + 1024).to_u32())?
+    let c = g.commands()?
+    staging.f32s(g, given, 0, words)
+    staging.flush(g, mut c)
+    c.compute_floats(0, r.frame.shadow_numbers())
+    let p = c.compute([], [found])
+    p.bind(x)
+    p.textures([gpu.Sampled { texture: map, sampler: r.frame.compare }, gpu.Sampled { texture: map, sampler: r.frame.sharp }, r.frame.far_shadow()])
+    p.buffers([given])
+    p.dispatch((spots.len().to_u32() + 63) / 64)
+    p.end()
+    let sent = try c.submit()
+    g.release_staging(move staging)
+    sent?
+    let out = g.read_f32(found, 0, spots.len().to_u32())?
+    g.release_buffer(given)
+    g.release_buffer(found)
+    out
+}
+
+@timeout(ms: 120000)
+test "the evening sun leaves no stripes on the yard wall, with full maps and with small ones, on both backends" {
+    for b in [platform.Backend.Direct3d12, .Vulkan] {
+        provide { platform.Plain, gpu.Checked } { wall_is_clear(b)? }
+        provide { platform.Plain, gpu.Checked, SmallMaps } { wall_is_clear(b)? }
+    }
+}
+
+/// A broad cube makes a shadow well inside either map, at points beyond the last near cascade.
+@timeout(ms: 120000)
+test "far shadows reach the ground past 80 and 250 metres and both backends agree" {
+    let answers: Vec<Vec<f32>> = []
+    for b in [platform.Backend.Direct3d12, .Vulkan] { provide { platform.Plain, gpu.Checked } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: b)?
+        defer g.close()
+        p.expect_backend(g, b)?
+        let r = render.Renderer.open(mut g)?
+        let done = try {
+            let s = sack.Scene.new()
+            s.look(math.Vec3.new(0.0, 2.0, 0.0), math.Vec3.new(0.0, 2.0, -10.0))
+            s.sun(math.Vec3.new(-1.0, -1.0, 0.0))
+            for z in [-150.0f32, -400.0] { s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, 10.0, z) }, stretch: math.Vec3.new(20.0, 20.0, 20.0), key: if z == -150.0 { 1 } else { 2 }) }
+            let spots: Vec<gallery.still.Spot> = []
+            for z in [-150.0f32, -400.0] { for x in [-15.0f32, 35.0] { spots.push(gallery.still.Spot { at: math.Vec3.new(x, 0.0, z) }) } }
+            gallery.still.ask(mut g, mut r, s, mut spots, 320, 180)?
+            assert spots[0].lit < 0.01 && spots[1].lit > 0.99 && spots[2].lit < 0.01 && spots[3].lit > 0.99
+            answers.push([x.lit for x in spots])
+        }
+        r.close(g)
+        done?
+    } }
+    for k in 0..4u64 { assert (answers[0][k] - answers[1][k]).abs() < 0.005 }
+}
+
+fn layered(backend: platform.Backend) -> image.Image needs { platform.Plain, render.Passes } fails { gpu.Error, platform.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    let r = render.Renderer.open(mut g)?
+    let done = try {
+        let s = field(0)
+        s.sky.fog = 0.12
+        let pixels: Vec<u8> = []
+        for k in 0..4u32 {
+            r.time = k.to_f32() / 60.0
+            pixels = r.snapshot(mut g, s, 192, 108)?
+        }
+        image.Image { w: 192, h: 108, pixels: move pixels }
+    }
+    r.close(g)
+    done?
+}
+
+@timeout(ms: 120000)
+test "the far maps bind correctly in dynamic light and in the fog grid, on both backends" {
+    provide { platform.Plain, gpu.Checked, light.Dynamic(light.Options {}), air.Outdoors(air.Options {}) } {
+        let a = layered(.Direct3d12)?
+        let b = layered(.Vulkan)?
+        assert image.diff(a, b, image.DiffOptions.within(3))?.mismatched < 20
+    }
+}
+
+@timeout(ms: 120000)
+test "the finer far map does not hide a distant hill's shadow from the larger map" {
+    for b in [platform.Backend.Direct3d12, .Vulkan] { provide { platform.Plain, gpu.Checked } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: b)?
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let done = try {
+            let s = sack.Scene.new()
+            s.look(math.Vec3.new(0.0, 2.0, 0.0), math.Vec3.new(0.0, 2.0, -10.0))
+            s.sun(math.Vec3.new(-1.0, -0.1, 0.0))
+            s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(1500.0, 180.0, -100.0), scale: 100.0 }, key: 1)
+            let spots: Vec<gallery.still.Spot> = [gallery.still.Spot { at: math.Vec3.new(0.0, 0.0, -100.0) }, gallery.still.Spot { at: math.Vec3.new(500.0, 0.0, -100.0) }]
+            gallery.still.ask(mut g, mut r, s, mut spots, 320, 180)?
+            if spots[0].lit >= 0.01 { let _ = dbg("$b hill shadow: ${spots[0].lit}, beside it ${spots[1].lit}") }
+            assert spots[0].lit < 0.01 && spots[1].lit > 0.99
+        }
+        r.close(g)
+        done?
+    } }
+}

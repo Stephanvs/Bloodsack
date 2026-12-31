@@ -24,7 +24,8 @@ FRAGMENT_SAMPLED(Sampler2D, energy, 2);
 FRAGMENT_SAMPLED(Sampler2D, behind, 3);
 FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler3D, air, 5);
-FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 6);
+FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 6);
+FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
 
 struct Seen { float4 pos : SV_Position; float3 at : TEXCOORD0; float3 normal : TEXCOORD1; float distance : TEXCOORD2; float tube : TEXCOORD3; };
 float height(uint x, uint z)
@@ -102,7 +103,7 @@ float4 liquid_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
     n = normalize(n + view * max(0, 0.001 - dot(n, view)));
     bool opaque = material.glow_opaque.w > 0;
     Surface s = surface_of(opaque ? material.color_rough.rgb : 0, 0, material.color_rough.w, n, view, energy);
-    float3 lit = (light_direct(frame, shadows, shadow, lights, s, i.at, n, i.distance) + light_around(environment, s)) * frame.expose.x;
+    float3 lit = (light_direct(frame, shadows, shadow, far_map, lights, s, i.at, n, i.distance) + light_around(environment, s)) * frame.expose.x;
     lit += material.glow_opaque.rgb * glow_shown(frame);
     float2 uv = i.pos.xy * frame.size.zw;
     float4 fog = veil_before(air, uv, i.distance);

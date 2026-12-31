@@ -1,0 +1,465 @@
+/// The sun's shadows from 80 metres on: two more maps, up to 250 and up to 800 metres. They lie still in the world, and all views share
+/// them. A scene without anything beyond 80 metres has none.
+///
+/// **A round.** Each map is there twice. While one of the two shows, the other is drawn behind it: a sixteenth of the things in each of 16
+/// frames. Then the picture glides from the one to the other in 32. When nothing has changed there is no drawing and no gliding, and the
+/// rounds only look.
+///
+/// **Why a round may take 48 frames.** The real sun is half a degree wide, which gives every shadow a soft rim. Until the sun has moved by
+/// its own width no shadow goes further than its own rim, however high the thing and however low the sun. In a day of ten minutes that
+/// takes 0.9 seconds, and 48 frames are 0.8.
+///
+/// **What moves has no shadow here,** because its shadow would lie up to a second behind it. What that means is in `World.look_at_things`.
+///
+/// **The maps follow no camera.** The four near ones show a thing with the level of detail that the camera shows, so that nothing puts a
+/// shadow on itself. These cannot: several cameras share them, and what a camera shows changes while a map is a second old. See `FAR_STEP`.
+namespace render
+
+/// Metres from the middle of all cameras to the edge of each map, and the texels of 0.24 and 0.78 metres that this makes.
+const FAR_REACH: [f32; 2] = [250.0, 800.0]
+const FAR_SIDE: u32 = 2048
+/// Both maps start this far toward the sun. A shorter range in the finer one would hide a hill's shadow that the larger one has.
+const FAR_CASTERS: f32 = FAR_REACH[1] * 1.2 + 2400.0
+
+/// Frames in which a map is drawn, and in which the picture glides to it. The text above says why their sum may be 48 and not much more.
+const SLICES: u32 = 16
+const GLIDE: u32 = 32
+
+/// How far a level of detail may be off in these maps, in texels. **Do not save on this, nor on the whole texel that `far_shadow` in
+/// `shadow.slangh` steps off a surface.** The camera shows another level than the map. It may be off by half a millimetre for each metre of
+/// distance, which is up to 0.8 texels where a map may still be read: see `far_end`. That and this fifth together are the whole texel. With
+/// less, far hills and trees would put stripes of shadow on themselves, and only in some places and at some times.
+const FAR_STEP: f32 = 0.2
+/// Metres from an eye up to which it may read each map: 390 and 1,250. That is where the camera's error has grown to all that `FAR_STEP`
+/// leaves of the texel. One player stands in the middle of the maps and never gets there. Of several who are far apart, one may.
+fn far_end(m: u64) -> f32 { FAR_REACH[m] * 2.0 / FAR_SIDE.to_f32() * (1.0 - FAR_STEP) / STEP_FAR }
+
+/// Things less wide than so many texels are left out: 37 centimetres in the first map, and 1.2 metres in the second.
+const FAR_SMALLEST: f32 = 1.5
+
+/// A thing that goes further than one texel from where a map shows it moves, and leaves the map. It comes back when it has stayed
+/// within a texel for so many frames, 2.4 seconds. So it goes at once and comes slowly, and nothing flickers between the two.
+const FAR_RESTS: u32 = 144
+/// From this share of a texel on, a map is drawn again for something that has moved a little.
+const FAR_AGAIN: f32 = 0.25
+
+/// The pass that draws into them.
+const FAR_PASS: str = "far shadows"
+
+/// No place in a list.
+const NOWHERE: u32 = 0xFFFF_FFFF
+
+/// One of the four layers: a map as it was drawn.
+@derive(Copy)
+struct FarLayer {
+    to_clip: math.Mat4 = math.Mat4.ZERO
+    toward: math.Vec3 = math.Vec3.ZERO
+    /// The middle of all cameras when it was drawn, and the size of a texel in metres.
+    middle: math.Vec3 = math.Vec3.ZERO
+    texel: f32 = 1.0
+    /// How deep it is along the light, in metres.
+    deep: f32 = 1.0
+    drawn: bool = false
+}
+
+/// What the maps know of a thing, for each of the two.
+struct FarThing {
+    /// Where the map shows it, or where it was when it moved last, and since which frame it has stayed there.
+    rows: [[f32; 12]; 2] = [[0.0; 12]; 2]
+    joints: [Vec<f32>; 2] = [[], []]
+    since: [u32; 2] = [0; 2]
+    inside: [bool; 2] = [false; 2]
+    there: bool = true
+}
+
+struct Far {
+    /// The player's own choice. See `lens.Player.far_shadows`.
+    on: bool = true
+    /// The card had no room for them.
+    refused: bool = false
+    texture: Option<gpu.Texture> = .None
+    /// Two of each map: `map * 2 + 0` and `+ 1`.
+    layers: [FarLayer; 4] = [FarLayer {}; 4]
+    /// Which of the two shows, or is glided from.
+    shows: u64 = 0
+    frame: u32 = 0
+    /// The frame of the round, and whether this round draws. One that only looks ends after `SLICES`.
+    at: u32 = 0
+    draws: bool = false
+    /// Something in the maps is no longer as they show it.
+    news: bool = false
+    /// Whether there is anything beyond the near maps, by the frame in which that was seen last.
+    beyond: Option<u32> = .None
+    /// The way in which the sun turns in a frame, as an axis as long as the angle, and where it was in the last one.
+    turn: math.Vec3 = math.Vec3.ZERO
+    sun: Option<math.Vec3> = .None
+    /// Mesh replacements seen so far. A key and a transform can stay the same while the thing's shape changes.
+    replaced: u64 = 0
+    things: Vec<FarThing> = []
+    free: Vec<u32> = []
+    /// For each copy of this frame its thing, and for each thing its copy.
+    of: Vec<u32> = []
+    slots: Vec<u32> = []
+    /// The looks of this frame, by their places in `World.looks`: one for each layer that is drawn into now.
+    looks: Vec<u32> = []
+    /// They begin with empty layers.
+    fresh: bool = false
+    /// What a look draws, before it is put in order.
+    picks: Vec<(u64, u32)> = []
+}
+
+/// How much of the layer behind shows already, from 0 to 1.
+fn Far.share(f: Far) -> f32 {
+    if !f.draws || f.at <= SLICES { return 0.0 }
+    let t = (f.at - SLICES).to_f32() / GLIDE.to_f32()
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Whether there is a map to read.
+fn Far.is_there(f: Far) -> bool { f.layers[0].drawn || f.layers[1].drawn }
+
+/// Appends the far half of `Shadows`, in the shader's order. A layer being drawn has no share until all sixteen slices are done.
+fn Far.numbers(f: Far, mut out: Vec<f32>) {
+    let to_place = math.Mat4.from_cols(
+        math.Vec4.new(0.5, 0.0, 0.0, 0.0), math.Vec4.new(0.0, -0.5, 0.0, 0.0)
+        math.Vec4.new(0.0, 0.0, 1.0, 0.0), math.Vec4.new(0.5, 0.5, 0.0, 1.0)
+    )
+    let order = [f.shows, 1 - f.shows, 2 + f.shows, 3 - f.shows]
+    for k in order { push_matrix(mut out, to_place.mul(f.layers[k].to_clip)) }
+    for x in [FAR_REACH[0] * 2.0 / FAR_SIDE.to_f32(), FAR_REACH[1] * 2.0 / FAR_SIDE.to_f32(), far_end(0), far_end(1)] { out.push(x) }
+    for m in 0..2u64 {
+        let k = m * 2 + f.shows
+        out.push(f.layers[if f.layers[k].drawn { k } else { m * 2 + 1 - f.shows }].deep / (FAR_REACH[m] * 2.0))
+    }
+    out.push(1.0 / FAR_SIDE.to_f32())
+    out.push(f.share())
+    for k in order { out.push(if f.layers[k].drawn { (k + 1).to_f32() } else { 0.0 }) }
+}
+
+/// Forgets everything but the texture and the player's choice.
+fn Far.forget(mut f: Far) {
+    let (texture, refused) = (f.texture, f.refused)
+    f = Far { on: f.on, refused, texture, frame: f.frame }
+}
+
+/// Fits a layer to the middle of all cameras. It moves by whole texels, so a new one shows the same as the last wherever nothing changed.
+fn FarLayer.around(middle: math.Vec3, toward: math.Vec3, map: u64) -> FarLayer {
+    let reach = FAR_REACH[map]
+    let texel = reach * 2.0 / FAR_SIDE.to_f32()
+    let turn = math.Mat4.look_to_rh(math.Vec3.ZERO, toward, sack.upward(toward))
+    let at = turn.transform_point3(middle)
+    let (x, y) = (std.f32.floor(at.x / texel) * texel, std.f32.floor(at.y / texel) * texel)
+    // Nothing that counts lies deeper than a little more than the reach. Depth along the light is -z.
+    let (near, far) = (-at.z - FAR_CASTERS, reach * 1.2 - at.z)
+    FarLayer { to_clip: math.Mat4.orthographic_rh_zo(x - reach, x + reach, y - reach, y + reach, near, far).mul(turn), toward, middle, texel, deep: far - near, drawn: true }
+}
+
+/// Decides what the far maps do in this frame, and adds the looks that draw into them. It comes after the looks of all views.
+fn World.look_far(mut w: World, mut g: gpu.Gpu, views: [View]) needs { gpu.Driver } {
+    w.far.frame += 1
+    w.far.looks.clear()
+    w.far.fresh = false
+    let sun: Option<Sun> = .None
+    for v in views { if sun is .None { sun = v.sun } }
+    let .Some(light) = sun else { return w.drop_far(mut g) }
+    if !light.shadow { return w.drop_far(mut g) }
+    if !w.far.on || w.far.refused || views.is_empty() { return w.drop_far(mut g) }
+    // A cut for everybody. When only some of several jump, the maps go on and the middle moves.
+    let cut = !views.any({ v => v.steady })
+    let middle = math.Vec3.ZERO
+    for v in views { middle = middle.add(v.eye.scale(1.0 / views.len().to_f32())) }
+    if !middle.is_finite() { return }
+    w.look_beyond(views, cut, Planes.of(FarLayer.around(middle, light.toward, 1).to_clip))
+    let .Some(last) = w.far.beyond else { return }
+    // Ten seconds without anything far away.
+    if w.far.frame - last > 600 { return w.drop_far(mut g) }
+    if w.far.texture is .None { match try g.texture(gpu.TextureSpec { width: FAR_SIDE, height: FAR_SIDE, layers: 4, shape: .Array, format: .Depth16, uses: gpu.TextureUse { sampled: true, target: true } }) {
+        .Ok(t) => {
+            g.name_texture(t, "far shadows")
+            w.far.texture = .Some(t)
+        }
+        .Err(e) => {
+            w.far.refused = true
+            return w.note_line("the sun's shadows end 80 metres from the camera, because the graphics card could not ${e.what} for more (${e.why})")
+        }
+    } }
+    let jumped = w.follow_sun(light.toward)
+    if w.far.replaced != w.replaced.len() {
+        w.far.replaced = w.replaced.len()
+        w.far.news = true
+    }
+    w.find_things(cut)
+    let shown = w.far.layers[2 + w.far.shows]
+    // Everything at once, and nothing to glide from: after a cut, a jump of the hour, or when the cameras are out of the larger map.
+    if cut || jumped || (shown.drawn && shown.middle.distance(middle) > FAR_REACH[1] * 0.5) {
+        w.begin_layers(middle, light.toward)
+        for slice in 0..SLICES { w.look_at_things(slice) }
+        w.add_looks()
+        w.far.shows = 1 - w.far.shows
+        w.far.at = 0
+        w.far.draws = false
+        w.far.news = false
+        return
+    }
+    if w.far.at == 0 {
+        let toward = w.sun_soon(light.toward, AHEAD)
+        let near = w.far.layers[w.far.shows]
+        w.far.draws = !near.drawn || w.far.news || near.toward.distance(toward) > 0.0001 || near.middle.distance(middle) > FAR_REACH[0] * 0.125
+        w.far.news = false
+        if w.far.draws { w.begin_layers(middle, toward) }
+    }
+    if w.far.at < SLICES {
+        w.look_at_things(w.far.at)
+        if w.far.draws { w.add_looks() }
+    }
+    w.far.at += 1
+    if !w.far.draws && w.far.at == SLICES { w.far.at = 0 }
+    if w.far.at == SLICES + GLIDE {
+        w.far.at = 0
+        w.far.draws = false
+        w.far.shows = 1 - w.far.shows
+    }
+}
+
+/// Gives the card its memory back.
+priv fn World.drop_far(mut w: World, mut g: gpu.Gpu) needs { gpu.Driver } {
+    if std.mem.take(mut w.far.texture) is .Some(t) { g.release_texture(t) }
+    w.far.forget()
+}
+
+/// Looks for things that throw a shadow beyond the near maps, at a sixteenth of all in each frame, or at `all` of them.
+priv fn World.look_beyond(mut w: World, views: [View], all: bool, reaches: Planes) {
+    let i = if all { 0 } else { (w.far.frame % SLICES).to_u64() }
+    while i < w.balls.len() {
+        let b = w.balls[i]
+        let (near, low) = (std.f32.INFINITY, std.f32.INFINITY)
+        for v in views {
+            near = std.num.min(near, v.eye.distance(b.truncate()))
+            low = std.num.min(low, v.eye.y)
+        }
+        // A hill outside the receiving map can still shade it from far toward a low sun.
+        if (near > SHADOW_REACH || b.w > SHADOW_REACH) && reaches.touch(b.truncate(), b.w) && !(b.y < low && w.is_level(i)) {
+            w.far.beyond = .Some(w.far.frame)
+            return
+        }
+        i += if all { 1 } else { SLICES.to_u64() }
+    }
+}
+
+/// Whether a copy is as flat as a sheet of paper and lies level, as an even ground does. That throws no shadow on anything, while a wall or
+/// a paper tree of one square does.
+priv fn World.is_level(w: World, slot: u64) -> bool {
+    let box = w.models[w.words[slot * INSTANCE_WORDS + 28].to_u64()].box
+    let size = box.max.sub(box.min)
+    let rows = w.rows_at(slot)
+    for (k, thick) in [(0u64, size.x), (1, size.y), (2, size.z)] {
+        let way = math.Vec3.new(rows[k], rows[4 + k], rows[8 + k])
+        if thick * way.length() < 0.001 && way.y.abs() > 0.999 * way.length() { return true }
+    }
+    false
+}
+
+/// Learns how the sun turns, and says whether it has jumped.
+priv fn World.follow_sun(mut w: World, toward: math.Vec3) -> bool {
+    let last = std.mem.replace(mut w.far.sun, .Some(toward))
+    let .Some(before) = last else { return false }
+    let step = before.cross(toward)
+    // More than a degree in a frame, or a day in six seconds.
+    if step.length() > 0.0175 || before.dot(toward) < 0.0 {
+        w.far.turn = math.Vec3.ZERO
+        return true
+    }
+    // A game may move its sun in every second frame only.
+    w.far.turn = w.far.turn.scale(0.9).add(step.scale(0.1))
+    false
+}
+
+/// The frames from the start of a round to the middle of the time in which its map shows: from the middle of one glide to the middle of
+/// the next. A map is drawn for the sun of that moment, which moves evenly. So it is ahead by some frames at first and behind by as many
+/// in the end, and in between two maps the shadow goes on without a step. Drawn for the sun of its own first frame it would always lie
+/// a second behind the near maps, and that would show where the two meet.
+const AHEAD: u32 = SLICES + GLIDE / 2 + (SLICES + GLIDE) / 2
+
+/// Where the sun will be in so many frames.
+priv fn World.sun_soon(w: World, toward: math.Vec3, frames: u32) -> math.Vec3 {
+    if w.far.turn.length() < 1.0e-7 { return toward }
+    toward.add(w.far.turn.cross(toward).scale(frames.to_f32())).try_normalize() ?? toward
+}
+
+/// Finds for each copy of this frame the thing that it was in the last one. After a cut all are new, and in the maps at once.
+priv fn World.find_things(mut w: World, cut: bool) {
+    if cut {
+        w.far.things.clear()
+        w.far.free.clear()
+        w.far.of.clear()
+    }
+    let before = std.mem.take(mut w.far.of)
+    w.far.slots.clear()
+    for _ in 0..w.far.things.len() { w.far.slots.push(NOWHERE) }
+    let now: Vec<u32> = Vec.with_capacity(w.balls.len())
+    for slot in 0..w.balls.len() {
+        let past = w.pasts[slot]
+        let id = if past != NO_PAST && past.to_u64() < before.len() { before[past.to_u64()] } else { NOWHERE }
+        if id == NOWHERE {
+            let new = FarThing { since: [w.far.frame; 2], inside: [cut; 2] }
+            new.rows = [w.rows_at(slot); 2]
+            if (try w.far.free.pop()) is .Ok(k) {
+                id = k
+                w.far.things[k.to_u64()] = move new
+            } else {
+                id = w.far.things.len().to_u32()
+                w.far.things.push(move new)
+                w.far.slots.push(NOWHERE)
+            }
+            w.keep_pose(id.to_u64(), slot, 0)
+            w.keep_pose(id.to_u64(), slot, 1)
+        }
+        w.far.slots[id.to_u64()] = slot.to_u32()
+        now.push(id)
+    }
+    w.far.of = move now
+}
+
+priv fn World.rows_at(w: World, slot: u64) -> [f32; 12] {
+    let out: [f32; 12] = [0.0; 12]
+    for k in 0..12u64 { out[k] = std.f32.from_bits(w.words[slot * INSTANCE_WORDS + k]) }
+    out
+}
+
+/// The rows of the joints of a copy that bends now, or nothing.
+priv fn World.joints_at(w: World, slot: u64) -> [f32] from { w } {
+    let at = slot * INSTANCE_WORDS
+    if !is_bent(w.words.view_of()[at..at + INSTANCE_WORDS]) { return w.rows.view_of()[0..0] }
+    let first = (w.firsts[slot].to_u64() - REST * 3) * 4
+    w.rows.view_of()[first..std.num.min(first + w.models[w.words[at + 28].to_u64()].joint_rows * 4, w.rows.len())]
+}
+
+/// Remembers how the copy at `slot` stands now, as what map `m` shows of its thing.
+priv fn World.keep_pose(mut w: World, id: u64, slot: u64, m: u64) {
+    let rows = w.rows_at(slot)
+    let joints = w.joints_at(slot).to_vec()
+    w.far.things[id].rows[m] = rows
+    w.far.things[id].joints[m] = move joints
+}
+
+/// Metres that a thing has gone from there at most: its middle, and its rim by turning, growing or bending.
+priv fn World.gone(w: World, id: u64, slot: u64, m: u64) -> f32 {
+    let model = w.models[w.words[slot * INSTANCE_WORDS + 28].to_u64()]
+    let now = w.rows_at(slot)
+    let far = gone_between(now, w.far.things[id].rows[m], model.middle, model.radius)
+    let (a, b) = (w.joints_at(slot), w.far.things[id].joints[m].view_of())
+    if a.len() != b.len() { return std.f32.INFINITY }
+    // The joints bend the model in its own space, and then the copy is that much larger or smaller.
+    let larger = w.balls[slot].w / std.num.max(model.radius, 1.0e-30)
+    let most: f32 = 0.0
+    for j in 0..a.len() / 12 {
+        let (p, q): ([f32; 12], [f32; 12]) = ([0.0; 12], [0.0; 12])
+        for k in 0..12u64 {
+            p[k] = a[j * 12 + k]
+            q[k] = b[j * 12 + k]
+        }
+        most = std.num.max(most, gone_between(p, q, model.middle, model.radius))
+    }
+    far + most * larger
+}
+
+/// How far two places of a ball are apart, at the point where they are farthest.
+priv fn gone_between(a: [f32; 12], b: [f32; 12], middle: math.Vec3, radius: f32) -> f32 {
+    let (moved, turned): (f32, f32) = (0.0, 0.0)
+    for r in 0..3u64 {
+        let d = [a[r * 4] - b[r * 4], a[r * 4 + 1] - b[r * 4 + 1], a[r * 4 + 2] - b[r * 4 + 2]]
+        let go = d[0] * middle.x + d[1] * middle.y + d[2] * middle.z + a[r * 4 + 3] - b[r * 4 + 3]
+        moved += go * go
+        turned += d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    }
+    std.f32.sqrt(moved) + std.f32.sqrt(turned) * radius
+}
+
+/// Begins the layers behind with an empty map each, for the sun as it will be.
+priv fn World.begin_layers(mut w: World, middle: math.Vec3, toward: math.Vec3) {
+    let behind = 1 - w.far.shows
+    for m in 0..2u64 { w.far.layers[m * 2 + behind] = FarLayer.around(middle, toward, m) }
+    w.far.fresh = true
+}
+
+/// Looks at a sixteenth of the things, and takes into `picks` what the layers behind draw of them.
+///
+/// **What counts as moving.** A thing that has gone further than a texel from where a map shows it: 24 centimetres in the first map and 78 in
+/// the second. So a tree that sways by less has a shadow, and the shadow glides with it. A thing that moves leaves the map with the next
+/// round. It comes back when it has stood still for 2.4 seconds. After a cut everything stands: see `World.find_things`.
+priv fn World.look_at_things(mut w: World, slice: u32) {
+    let id = slice.to_u64()
+    let behind = 1 - w.far.shows
+    let drawing = w.far.fresh || w.far.draws
+    while id < w.far.things.len() {
+        let slot = w.far.slots[id]
+        if slot == NOWHERE {
+            // It is gone from the scene.
+            if w.far.things[id].there {
+                if w.far.things[id].inside[0] || w.far.things[id].inside[1] { w.far.news = true }
+                w.far.things[id] = FarThing { there: false }
+                w.far.free.push(id.to_u32())
+            }
+        } else {
+            for m in 0..2u64 {
+                let texel = FAR_REACH[m] * 2.0 / FAR_SIDE.to_f32()
+                let gone = w.gone(id, slot.to_u64(), m)
+                let was = w.far.things[id].inside[m]
+                if !(gone <= texel) {
+                    w.keep_pose(id, slot.to_u64(), m)
+                    w.far.things[id].since[m] = w.far.frame
+                    w.far.things[id].inside[m] = false
+                } else if !was && w.far.frame - w.far.things[id].since[m] >= FAR_RESTS { w.far.things[id].inside[m] = true }
+                let inside = w.far.things[id].inside[m]
+                if drawing {
+                    if inside {
+                        w.keep_pose(id, slot.to_u64(), m)
+                        w.pick(slot.to_u64(), m, w.far.layers[m * 2 + behind])
+                    }
+                } else if inside != was || (inside && gone > texel * FAR_AGAIN) { w.far.news = true }
+            }
+        }
+        id += SLICES.to_u64()
+    }
+}
+
+/// Takes a copy into the list of a map, when the map touches it and it is large enough to see.
+priv fn World.pick(mut w: World, slot: u64, m: u64, l: FarLayer) {
+    let ball = w.balls[slot]
+    if !(ball.w * 2.0 >= l.texel * FAR_SMALLEST) || !Planes.of(l.to_clip).touch(ball.truncate(), ball.w) { return }
+    let model = w.words[slot * INSTANCE_WORDS + 28].to_u64()
+    let step = w.step_within(model, ball.w, l.texel * FAR_STEP)
+    w.far.picks.push((m << 40 | model << 8 | step.to_u64(), slot.to_u32()))
+}
+
+/// Adds a look for each of the two maps, with what was picked for it.
+priv fn World.add_looks(mut w: World) {
+    let picks = std.mem.take(mut w.far.picks)
+    picks.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let behind = 1 - w.far.shows
+    let i: u64 = 0
+    for m in 0..2u64 {
+        let layer = m * 2 + behind
+        let x = w.far.layers[layer]
+        let l = Look {
+            to_clip: x.to_clip, planes: Planes.of(x.to_clip), eye: x.middle, toward: x.toward, canvas: if w.far.texture is .Some(t) { .Own(t) } else { .Shadow }
+            layer: layer.to_u32(), area: [0, 0, FAR_SIDE, FAR_SIDE]
+        }
+        l.first = w.drawn.len()
+        while i < picks.len() && picks[i].0 >> 40 == m {
+            let (what, first) = (picks[i].0, w.shown.len())
+            while i < picks.len() && picks[i].0 == what {
+                w.shown.push(picks[i].1)
+                i += 1
+            }
+            let (id, step) = (what >> 8 & 0xFFFF_FFFF, what & 0xFF)
+            let model = w.models[id]
+            w.drawn.push(Drawn { model: id, first_piece: if step == 0 { model.first } else { model.step_at + (step - 1) * model.count }, pieces: model.count, run: Run { first: first.to_u32(), count: (w.shown.len() - first).to_u32() } })
+        }
+        l.count = w.drawn.len() - l.first
+        w.far.looks.push(w.looks.len().to_u32())
+        w.looks.push(l)
+    }
+    picks.clear()
+    w.far.picks = move picks
+}

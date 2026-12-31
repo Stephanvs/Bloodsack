@@ -6,11 +6,12 @@ FRAGMENT_UNIFORM(Shadows, shadows, 1);
 FRAGMENT_SAMPLED(Sampler2DArrayShadow, shadow, 0);
 FRAGMENT_SAMPLED(Sampler2D, environment, 1);
 FRAGMENT_SAMPLED(Sampler2D, energy, 2);
-FRAGMENT_SAMPLED(Sampler2D, depth, 3);
-FRAGMENT_SAMPLED(Sampler2D, surface, 4);
-FRAGMENT_SAMPLED(Sampler2D, albedo, 5);
-FRAGMENT_SAMPLED(Sampler2D, glow, 6);
-FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 7);
+FRAGMENT_SAMPLED(Sampler2DArrayShadow, far_map, 3);
+FRAGMENT_SAMPLED(Sampler2D, depth, 4);
+FRAGMENT_SAMPLED(Sampler2D, surface, 5);
+FRAGMENT_SAMPLED(Sampler2D, albedo, 6);
+FRAGMENT_SAMPLED(Sampler2D, glow, 7);
+FRAGMENT_STORAGE(StructuredBuffer<Light>, lights, 8);
 
 struct Out { float4 hdr : SV_Target0; float4 ambient : SV_Target1; };
 
@@ -29,7 +30,7 @@ Out given_fs(Cover i)
     float3 view = normalize(frame.eye.xyz - at);
     float3 seen = normalize(n + view * max(0, 0.001 - dot(n, view)));
     Surface s = surface_of(a.rgb, a.a, g.z, seen, view, energy);
-    float3 direct = light_direct(frame, shadows, shadow, lights, s, at, n, view_distance(frame, d)) * frame.expose.x + glow.SampleLevel(i.uv, 0).rgb * glow_shown(frame);
+    float3 direct = light_direct(frame, shadows, shadow, far_map, lights, s, at, n, view_distance(frame, d)) * frame.expose.x + glow.SampleLevel(i.uv, 0).rgb * glow_shown(frame);
     o.hdr = float4(min(direct, 60000), 1);
     o.ambient = float4(min(light_around(environment, s) * g.w * frame.expose.x, 60000), 1);
     return o;

@@ -1,9 +1,9 @@
 // What a see-through model sends to the eye, through the air before it.
-#define MAPS 9
-#define OWN_LIGHT 10     // the lamps, behind the materials
+#define MAPS 10
+#define OWN_LIGHT 11     // the lamps, behind the materials
 #include "model.slangh"
 #include "veil.slangh"
-FRAGMENT_SAMPLED(Sampler3D, air, 8);
+FRAGMENT_SAMPLED(Sampler3D, air, 9);
 
 [shader("fragment")]
 float4 glass_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target

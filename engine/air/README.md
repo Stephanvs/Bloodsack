@@ -50,6 +50,8 @@ w.air.show(w.transform, mut cx.scene)                // in `draw`, in the place 
 
 Everything from here on is for tools and for renderers of your own. A game does not need it.
 
+Fog shader variants, including smoke variants, bind the far sun array with a comparison sampler after `solid`: slot 8 with `LISTED`, or slot 6 without it. Their `Shadows` uniform has 156 floats. `air.Outdoors` supplies `Frame.far_shadow()` and `Frame.shadow_numbers()`; a standalone `Air` may leave the far maps absent.
+
 ```blood
 let sky = air.Air.open(mut gpu, 1920, 1080)?
 // Each frame:

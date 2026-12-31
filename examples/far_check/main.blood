@@ -1,0 +1,347 @@
+/// Offscreen checks. Split a minute into six calls of 600 frames, with `first` 0, 600, ... 3000, to share the card.
+namespace far_check
+
+/// Runs temporal checks, full-size pictures, timings or unchanged-scene checks offscreen, on `dx` or `vk`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads } {
+    let a = std.os.args()
+    if a.is_empty() { std.sys.Stdio.eprintln("usage: far_check.main -- walk|day dx|vk [frames] [first]; pictures dx|vk [frame]; costs dx|vk [field|dense|near|no-sun] [repeats]; unchanged dx|vk"); return 2 }
+    let b: platform.Backend = if a.len() > 1 && a[1] == "vk" { .Vulkan } else { .Direct3d12 }
+    let frames = if a.len() > 2 { std.num.parse_u64(a[2]) ?? 600 } else { 600 }
+    let first = if a.len() > 3 { std.num.parse_u64(a[3]) ?? 0 } else { 0 }
+    try {
+        let out = provide { platform.Plain, gpu.Checked } {
+            match a[0] {
+                "walk" => sequence(b, frames, first, false)?
+                "day" => sequence(b, frames, first, true)?
+                "pictures" => pictures(b, frames)?
+                "costs" => costs(b, if a.len() > 2 { a[2] } else { "field" }, if a.len() > 3 { (std.num.parse_u64(a[3]) ?? 8).to_u32() } else { 8 })?
+                "unchanged" => provide { Watch } { unchanged(b)? }
+                _ => "unknown check\n"
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        gpu.Error { what, why } | platform.Error { what, why } => { std.sys.Stdio.eprintln("$what: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("the check failed"); 1 }
+    }
+}
+
+/// A field that reaches past both far maps, with narrow shadows across the walk's direction.
+fn field(frame: u64, day: bool = false) -> sack.Scene {
+    let s = sack.Scene.new()
+    let z = if day { 0.0 } else { -frame.to_f32() * 0.025 }
+    s.look(math.Vec3.new(0.0, 2.0, z), math.Vec3.new(0.0, 1.0, z - 40.0))
+    s.adapts = false
+    let angle = 0.15 + if day { frame.to_f32() / 36000.0 * std.f32.TAU } else { 0.0 }
+    s.sun(math.Vec3.new(-std.f32.cos(angle), -std.f32.sin(angle), -0.08))
+    s.model(sack.GROUND, sack.Transform3 { scale: 8.0 }, color: sack.Color.rgb(0.45, 0.5, 0.35), key: 1)
+    for i in 0..180u64 {
+        // Keep the path free: walking through a box would hide a seam under a large, unrelated change of the whole picture.
+        if i % 9 == 4 { continue }
+        let x = ((i % 9).to_f32() - 4.0) * 17.0
+        let z = -40.0 - (i / 9).to_f32() * 33.0
+        s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(x, 6.0, z) }, stretch: math.Vec3.new(3.0, 12.0, 3.0), key: i + 2)
+    }
+    s
+}
+
+/// Only turns off the shared maps. The renderer's and shaders' other work is identical.
+layer Off: render.Passes needs { render.Passes, gpu.Driver } {
+    fn list(mut p: render.Plan) { p.far_shadows = false; render.Passes.list(mut p) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+fn picture(mut g: gpu.Gpu, mut r: render.Renderer, s: sack.Scene, width: u32 = 192, height: u32 = 108) -> reference.Picture needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let bytes = r.snapshot(mut g, s, width, height)?
+    // `from_image` takes encoded image bytes. The renderer's bytes are already RGBA8.
+    let out = reference.Picture.filled(width.to_u64(), height.to_u64(), math.Vec3.ZERO)
+    for i in 0..width.to_u64() * height.to_u64() {
+        out.pixels[i] = math.Vec3.new(render.linear(bytes[i * 4].to_f32() / 255.0), render.linear(bytes[i * 4 + 1].to_f32() / 255.0), render.linear(bytes[i * 4 + 2].to_f32() / 255.0))
+    }
+    out
+}
+
+/// Two actual 1920 by 1080 frames, with cached maps, freshly drawn maps, and no far maps.
+fn pictures(backend: platform.Backend, first: u64) -> str needs { platform.Plain, render.Passes, std.sys.Fs } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    let r = render.Renderer.open(mut g)?
+    let truth = render.Renderer.open(mut g)?
+    let without = render.Renderer.open(mut g)?
+    let t = g.texture(gpu.TextureSpec { width: 1920, height: 1080, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let done = try {
+        for k in (if first > 96 { first - 96 } else { 0 })..first {
+            r.time = k.to_f32() / 60.0
+            let _ = draw_time(mut g, mut r, field(k), t)?
+        }
+        for k in first..first + 2 {
+            r.time = k.to_f32() / 60.0
+            truth.time = r.time
+            truth.cut = true
+            without.time = r.time
+            let s = field(k)
+            save(".scratch/full-$backend-$k-cached.png", picture(mut g, mut r, s, 1920, 1080)?)?
+            save(".scratch/full-$backend-$k-fresh.png", picture(mut g, mut truth, s, 1920, 1080)?)?
+            save(".scratch/full-$backend-$k-off.png", provide { Off } { picture(mut g, mut without, s, 1920, 1080)? })?
+        }
+    }
+    g.release_texture(t)
+    r.close(g)
+    truth.close(g)
+    without.close(g)
+    done?
+    "$backend: wrote actual 1920x1080 cached, fresh and off pictures for frames $first and ${first + 1}\n"
+}
+
+/// FLIP of every adjacent pair, and against maps redrawn in full for the current sun in every frame.
+fn sequence(backend: platform.Backend, frames: u64, first: u64, day: bool) -> str needs { platform.Plain, render.Passes, std.sys.Fs } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    let r = render.Renderer.open(mut g)?
+    let truth = render.Renderer.open(mut g)?
+    let done = try {
+        let (last, last_truth): (Option<reference.Picture>, Option<reference.Picture>) = (.None, .None)
+        let (sum, worst, ref_sum, ref_worst, off_sum, off_worst): (f64, f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        let pairs = 0u64
+        let kept: Vec<reference.Picture> = []
+        // Warm both up before the interval, without taking pictures. Each segment then has 3599 adjacent pairs in total.
+        let from_ = if first > 96 { first - 96 } else { 0 }
+        let t = g.texture(gpu.TextureSpec { width: 192, height: 108, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for k in from_..first {
+            r.time = k.to_f32() / 60.0
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, field(k, day), t)
+            let sent = try c.submit()
+            drawn?
+            sent?
+        }
+        g.release_texture(t)
+        for k in (if first > 0 { first - 1 } else { 0 })..first + frames {
+            let s = field(k, day)
+            r.time = k.to_f32() / 60.0
+            truth.time = r.time
+            truth.cut = true
+            let (now, full) = (picture(mut g, mut r, s)?, picture(mut g, mut truth, s)?)
+            if k >= first {
+                let off = flip(full, now)?
+                off_sum += off
+                if off > off_worst || kept.is_empty() {
+                    kept = [(last ?? now).clone(), now.clone(), (last_truth ?? full).clone(), full.clone()]
+                    off_worst = off
+                }
+                if last is .Some(before) && last_truth is .Some(was) {
+                    let a = flip(before, now)?
+                    let b = flip(was, full)?
+                    sum += a
+                    ref_sum += b
+                    worst = std.num.max(worst, a)
+                    ref_worst = std.num.max(ref_worst, b)
+                    pairs += 1
+                }
+            }
+            last = .Some(move now)
+            last_truth = .Some(move full)
+        }
+        assert worst <= ref_worst * 1.1 + 0.001 && off_worst < 0.002
+        save(".scratch/${if day { "day" } else { "walk" }}-$backend-$first.png", strip(kept))?
+        "${if day { "day" } else { "walk" }} $backend frames $first..${first + frames}: $pairs adjacent pairs, cached mean ${sum / std.num.max(pairs, 1).to_f64()} max $worst; fresh mean ${ref_sum / std.num.max(pairs, 1).to_f64()} max $ref_worst; cached against fresh mean ${off_sum / std.num.max(frames, 1).to_f64()} max $off_worst\n"
+    }
+    r.close(g)
+    truth.close(g)
+    done?
+}
+
+fn flip(a: reference.Picture, b: reference.Picture) -> f64 fails { gpu.Error } {
+    (reference.compare(a, b, .Standard) catch { _ => fail gpu.Error { what: "compare frames", why: "the pictures have different sizes" } }).flip
+}
+
+/// Repeated whole-frame timings, interleaved off/on; cuts and four views have their own rows.
+fn costs(backend: platform.Backend, scene: str = "field", repeats: u32 = 8) -> str needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    let t = g.texture(gpu.TextureSpec { width: 960, height: 540, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let r = render.Renderer.open(mut g)?
+    let without = render.Renderer.open(mut g)?
+    let out = "960x540, $scene, 96 warm frames and 16 turns off/on; each GPU sample records a frame $repeats times between waits; CPU samples record one frame before submit; lower quartile and largest sample, milliseconds\n"
+    let done = try {
+        for views in [1u64, 4] { for cut in [false, true] {
+            let (on, off): (Vec<f32>, Vec<f32>) = ([], [])
+            let (on_cpu, off_cpu): (Vec<f32>, Vec<f32>) = ([], [])
+            let bytes = [0u64; 2]
+            let owned = [0u64; 2]
+            for warm in 0..96u64 {
+                let s = cost_scene(views, warm, scene)
+                r.time = warm.to_f32() / 60.0
+                without.time = r.time
+                let _ = draw_time(mut g, mut r, s, t)?
+                let _ = provide { Off } { draw_time(mut g, mut without, s, t)? }
+            }
+            for turn in 0..16u64 {
+                for (i, enabled) in [(0u64, false), (1, true)] {
+                    let s = cost_scene(views, 96 + turn * 2, scene)
+                    if enabled {
+                        r.cut = cut
+                        r.time = (96 + turn * 2).to_f32() / 60.0
+                        on_cpu.push(draw_time(mut g, mut r, s, t)?)
+                        r.cut = cut
+                        on.push(r.measure_frame(mut g, s, t, repeats)?)
+                        bytes[i] = r.memory()
+                        owned[i] = world_memory(r)
+                    } else {
+                        without.cut = cut
+                        without.time = (96 + turn * 2).to_f32() / 60.0
+                        off_cpu.push(provide { Off } { draw_time(mut g, mut without, s, t)? })
+                        without.cut = cut
+                        off.push(provide { Off } { without.measure_frame(mut g, s, t, repeats)? })
+                        bytes[i] = without.memory()
+                        owned[i] = world_memory(without)
+                    }
+                }
+            }
+            on.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            off.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            on_cpu.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            off_cpu.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            out.push("$backend $views views, cut $cut: GPU off ${off[4]} max ${off[15]}, on ${on[4]} max ${on[15]}; CPU off ${off_cpu[4]} max ${off_cpu[15]}, on ${on_cpu[4]} max ${on_cpu[15]}; added bytes ${bytes[1] - bytes[0]}; added world buffers and staging ${owned[1] - owned[0]}\n")
+        } }
+    }
+    r.close(g)
+    without.close(g)
+    g.release_texture(t)
+    done?
+    out
+}
+
+fn world_memory(r: render.Renderer) -> u64 {
+    let w = r.frame.world
+    let bytes = w.staging.bytes
+    for b in [w.vertices, w.bends, w.indices, w.materials, w.instances, w.visible, w.joints, w.lights] { bytes += b.bytes.to_u64() }
+    bytes
+}
+
+fn cost_scene(views: u64, k: u64, scene: str) -> sack.Scene {
+    let s = match scene { "dense" => wood(k), "near" => unused_scene(true), "no-sun" => unused_scene(false), _ => field(k, true) }
+    if views == 4 {
+        s.views = [sack.SceneView { eye: sack.Eye3 { pos: s.eye.pos.add(math.Vec3.X.scale(i.to_f32() * 2.0)), ..s.eye }, from_: math.Vec2.new((i % 2).to_f32() * 0.5, (i / 2).to_f32() * 0.5), to: math.Vec2.new((i % 2).to_f32() * 0.5 + 0.5, (i / 2).to_f32() * 0.5 + 0.5) } for i in 0..4u64]
+    }
+    s
+}
+
+fn wood(k: u64) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.look(math.Vec3.new(0.0, 9.0, 0.0), math.Vec3.new(100.0, 5.0, -100.0))
+    s.adapts = false
+    let a = 0.3 + k.to_f32() * 0.000175
+    s.sun(math.Vec3.new(-std.f32.cos(a), -std.f32.sin(a), -0.2))
+    s.model(sack.GROUND, sack.Transform3 { scale: 10.0 }, key: 10001)
+    let rng = sack.Rng.seeded(11)
+    for i in 0..5000u64 {
+        let at = math.Vec3.new(rng.range(-1000.0, 1000.0), 0.0, rng.range(-1000.0, 1000.0))
+        s.model(sack.BOX, sack.Transform3 { pos: at.add(math.Vec3.Y.scale(1.5)) }, key: i * 2 + 1, stretch: math.Vec3.new(0.45, 4.0, 0.45))
+        s.model(sack.BALL, sack.Transform3 { pos: at.add(math.Vec3.Y.scale(6.0)) }, key: i * 2 + 2, stretch: math.Vec3.new(4.6, 7.5, 4.6))
+    }
+    s
+}
+
+fn draw_time(mut g: gpu.Gpu, mut r: render.Renderer, s: sack.Scene, t: gpu.Texture) -> f32 needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let c = g.commands()?
+    let start = g.now_ns()
+    let drawn = try r.draw(mut g, mut c, s, t)
+    let ms = (g.now_ns() - start).to_f32() / 1000000.0
+    let sent = try c.submit()
+    drawn?
+    sent?
+    ms
+}
+
+service FarDraws { fn count() -> u32; }
+fn count_start() -> std.sync.Shared<std.sync.Mutex<u32>> { std.sync.Shared.new_mutex(0u32) }
+fn count_end(move x: std.sync.Shared<std.sync.Mutex<u32>>) { std.sync.Shared.release_mutex(move x) }
+layer Watch: render.Passes, FarDraws needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<u32>> = count_start();
+    defer count_end(move held);
+    fn list(mut p: render.Plan) { render.Passes.list(mut p) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name == "far shadows" { std.sync.Shared.with_mutex(held) { mut n => n += 1 } }
+        render.Passes.run(mut g, mut c, mut f)?
+    }
+    fn count() -> u32 { std.sync.Shared.with_mutex(held) { n => n } }
+}
+
+fn unchanged(backend: platform.Backend) -> str needs { platform.Plain, render.Passes, FarDraws, std.sys.Fs } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    let r = render.Renderer.open(mut g)?
+    let without = render.Renderer.open(mut g)?
+    let out = ""
+    let done = try {
+        for sun in [false, true] {
+            let s = unused_scene(sun)
+            let a = r.snapshot(mut g, s, 192, 108)?
+            let b = provide { Off } { without.snapshot(mut g, s, 192, 108)? }
+            assert a == b && FarDraws.count() == 0
+            save(".scratch/unchanged-${if sun { "near" } else { "no-sun" }}-$backend.png", pixels(a))?
+            out.push("$backend ${if sun { "near" } else { "no sun" }}: identical RGBA bytes, ${FarDraws.count()} far passes, pixel fingerprint ${fingerprint(a)}\n")
+        }
+    }
+    r.close(g)
+    without.close(g)
+    done?
+    out
+}
+
+fn unused_scene(sun: bool) -> sack.Scene {
+    let s = field(0)
+    if sun { s.draws3.retain { d => d.pos.length() < 65.0 } }
+    s.lights.clear()
+    if sun { s.sun(math.Vec3.new(-0.5, -1.0, -0.5)) }
+    s
+}
+
+fn pixels(bytes: [u8]) -> reference.Picture {
+    let out = reference.Picture.filled(192, 108, math.Vec3.ZERO)
+    for i in 0..192 * 108u64 { out.pixels[i] = math.Vec3.new(render.linear(bytes[i * 4].to_f32() / 255.0), render.linear(bytes[i * 4 + 1].to_f32() / 255.0), render.linear(bytes[i * 4 + 2].to_f32() / 255.0)) }
+    out
+}
+
+fn save(path: str, p: reference.Picture) needs { std.sys.Fs } fails { gpu.Error } {
+    let bytes = p.to_png(1.0) catch { _ => fail gpu.Error { what: "write a check picture", why: "the picture is damaged" } }
+    std.sys.Fs.make_dir_all(".scratch") catch { _ => fail gpu.Error { what: "write a check picture", why: "the scratch folder could not be made" } }
+    std.sys.Fs.write(path, bytes) catch { _ => fail gpu.Error { what: "write a check picture", why: "the scratch file could not be written" } }
+}
+
+/// A compact check against the separately built base executable; the enabled/off comparison above checks every byte directly.
+@overflow(wrap)
+fn fingerprint(bytes: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for b in bytes { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+// Top: cached, middle: freshly drawn. Left: previous frame, right: current. Bottom: their absolute differences, 16 times brighter.
+fn strip(p: Vec<reference.Picture>) -> reference.Picture {
+    let out = reference.Picture.filled(384, 324, math.Vec3.ZERO)
+    if p.len() != 4 { return out }
+    for y in 0..108u64 { for x in 0..192u64 {
+        let i = y * 192 + x
+        for k in 0..4u64 { out.pixels[(k / 2 * 108 + y) * 384 + k % 2 * 192 + x] = p[k].pixels[i] }
+        for k in 0..2u64 {
+            let d = p[k].pixels[i].sub(p[k + 2].pixels[i])
+            out.pixels[(216 + y) * 384 + k * 192 + x] = math.Vec3.new(d.x.abs(), d.y.abs(), d.z.abs()).scale(16.0)
+        }
+    } }
+    out
+}

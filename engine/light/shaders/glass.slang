@@ -1,6 +1,6 @@
 // See-through models: the sun, the lamps of the tile with their shadows, and what has bounced. Glass is not in the depth
 // picture, so what is worked out for each pixel of the picture says nothing about it. The points of the light field do.
-#define MAPS 14
+#define MAPS 15
 #include "field.slangh"
 #include "lamp_shadow.slangh"
 #include "../../render/shaders/model.slangh"
@@ -12,16 +12,16 @@ struct Mine
     float4 taps;    // looks at a lamp's shadow map
 };
 FRAGMENT_UNIFORM(Mine, mine, 3);
-FRAGMENT_SAMPLED(Sampler2DShadow, lamp_map, 8);
-FRAGMENT_SAMPLED(Sampler2D, lamp_raw, 9);
-FRAGMENT_SAMPLED(Sampler2D, lobes, 10);
-FRAGMENT_SAMPLED(Sampler2D, field_map, 11);
-FRAGMENT_SAMPLED(Sampler2D, reach_map, 12);
-FRAGMENT_SAMPLED(Sampler3D, air, 13);
-FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 15);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 16);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 17);
-FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 18);
+FRAGMENT_SAMPLED(Sampler2DShadow, lamp_map, 9);
+FRAGMENT_SAMPLED(Sampler2D, lamp_raw, 10);
+FRAGMENT_SAMPLED(Sampler2D, lobes, 11);
+FRAGMENT_SAMPLED(Sampler2D, field_map, 12);
+FRAGMENT_SAMPLED(Sampler2D, reach_map, 13);
+FRAGMENT_SAMPLED(Sampler3D, air, 14);
+FRAGMENT_STORAGE(StructuredBuffer<Light>, lamps, 16);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, bits, 17);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, steps, 18);
+FRAGMENT_STORAGE(StructuredBuffer<Cube>, cubes, 19);
 
 float3 from_lamps(Seen i, Lit x)
 {
@@ -71,7 +71,7 @@ float4 shine_glass_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
     Lit x = look(i, front, false);
     float3 sum = x.direct;
     if (x.s.roughness >= 0) {
-        float3 lit = sun_direct(frame, shadows, shadow, x.s, i.at.xyz, x.flat_n, i.at.w);
+        float3 lit = sun_direct(frame, shadows, shadow, far_map, x.s, i.at.xyz, x.flat_n, i.at.w);
         lit += from_lamps(i, x) + from_around(i.at.xyz, x);
         sum += lit * frame.expose.x;
     }

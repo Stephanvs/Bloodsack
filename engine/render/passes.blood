@@ -23,6 +23,7 @@ pub layer Standard: Passes needs { Passes, gpu.Driver } {
             plan.pass("energy", at: .Prepare, by: .Compute, key: 1, once: true, makes: [Make { name: "energy", size: .Fixed { width: 32, height: 32 } }])
             plan.pass("environment", at: .Prepare, by: .Compute, key: plan.sky_key, once: true, makes: [Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
             plan.pass("shadow", at: .Shadow, makes: [Make { name: "shadow", format: .Depth32, size: .Fixed { width: plan.map_side, height: plan.map_side }, shape: .Array, layers: PARTS.to_u32() }])
+            plan.pass(FAR_PASS, at: .Shadow, once: true)
             if plan.from_above { plan.pass("above", at: .Shadow, makes: [Make { name: "above", format: .Depth32, size: .Fixed { width: ABOVE_SIDE, height: ABOVE_SIDE } }]) }
             if plan.has("depth") {
                 plan.pass("given", at: .Opaque, reads: ["shadow", "environment", "energy", "depth", "surface", "albedo", "glow"], makes: [Make { name: "hdr" }, Make { name: "ambient" }])
@@ -49,6 +50,7 @@ pub layer Standard: Passes needs { Passes, gpu.Driver } {
             "energy" => f.compute(mut g, mut c, .{}) { energy_cs() }?
             "environment" => f.compute(mut g, mut c, .{}) { environment_cs() }?
             "shadow" => shadow(mut g, mut c, mut f)?
+            "far shadows" => far_shadows(mut g, mut c, mut f)?
             "above" => above(mut g, mut c, mut f)?
             "given" => given(mut g, mut c, mut f)?
             "opaque" => opaque(mut g, mut c, mut f)?
@@ -141,6 +143,21 @@ priv fn shadow(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dr
     c.fragment_uniform(0, f.view.numbers())
 }
 
+/// Draws only this frame's share, once for all views. The first share clears the layers, and later shares add depth.
+priv fn far_shadows(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let x = MapDrawing {
+        plain: f.pipeline(mut g, "far shadow") { => shadow_spec(false, false, .Depth16) }?, bent: f.pipeline(mut g, "far shadow, bent") { => shadow_spec(true, false, .Depth16) }?
+        cut: f.pipeline(mut g, "far shadow, cut") { => shadow_spec(false, true, .Depth16) }?, bent_cut: f.pipeline(mut g, "far shadow, bent and cut") { => shadow_spec(true, true, .Depth16) }?
+    }
+    for k in f.world.far.looks.clone() {
+        let l = f.world.looks[k.to_u64()]
+        let .Own(t) = l.canvas else { continue }
+        let p = c.render([], .Some(gpu.DepthTarget { texture: t, clear: if f.world.far.fresh { .Some(1.0) } else { .None }, keep: true, layer: l.layer.to_u8() }))
+        x.draw(mut c, f, move p, k.to_u64(), l.to_clip)
+    }
+    c.fragment_uniform(0, f.view.numbers())
+}
+
 /// What stands around the camera, from straight above.
 priv fn above(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
     let .Some(to_clip) = f.view.above else { return }
@@ -152,10 +169,10 @@ priv fn above(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dri
 
 /// The depth in the maps has nothing added to it. `shadow.slangh` knows the plane of what it shades, so
 /// surfaces do not shade themselves without it either.
-priv fn shadow_spec(bends: bool, cut: bool) -> gpu.GraphicsSpec {
+priv fn shadow_spec(bends: bool, cut: bool, format: gpu.Format = .Depth32) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
         vertex: if bends { bent_shadow_vs() } else { rigid_shadow_vs() }, fragment: if cut { cut_shadow_fs() } else { gpu.depth_fs() }
-        slots: slots_of(bends), depth: .Some(gpu.DepthTest { pass: .LessEqual })
+        slots: slots_of(bends), depth: .Some(gpu.DepthTest { format, pass: .LessEqual })
     }
 }
 
@@ -210,8 +227,8 @@ priv fn bind_material(mut c: gpu.Commands, mut p: gpu.RenderPass, f: Frame, x: P
 }
 
 /// The shadow maps, the sky's light and the energy table, as `solid_light.slang` wants them.
-priv fn light_textures(mut f: Frame) -> [gpu.Sampled; 3] {
-    [gpu.Sampled { texture: f.texture("shadow"), sampler: f.compare }, f.sampled("environment"), f.sampled("energy")]
+priv fn light_textures(mut f: Frame) -> [gpu.Sampled; 4] {
+    [gpu.Sampled { texture: f.texture("shadow"), sampler: f.compare }, f.sampled("environment"), f.sampled("energy"), f.far_shadow()]
 }
 
 priv fn opaque(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
@@ -232,7 +249,7 @@ priv fn opaque(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dr
 priv fn Frame.solid_kinds(f: Frame) -> u64 { if f.world.mirrored > 0 { 16 } else { 8 } }
 
 /// Draws every solid model that the camera sees. `kinds` has a pipeline for each of `solid_kinds`.
-priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, kinds: Vec<gpu.Pipeline>, light: [gpu.Sampled; 3]) needs { gpu.Driver } {
+priv fn Frame.draw_solid(f: Frame, mut c: gpu.Commands, mut p: gpu.RenderPass, kinds: Vec<gpu.Pipeline>, light: [gpu.Sampled; 4]) needs { gpu.Driver } {
     let bound: Option<u64> = .None
     for d in f.world.drawn_by(f.view.look.to_u64()) {
         let r = d.run
@@ -285,7 +302,7 @@ priv fn edges(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Dri
 priv fn given(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: Frame) needs { gpu.Driver } fails { gpu.Error } {
     let light = light_textures(mut f)
     let x = f.pipeline(mut g, "given") { => gpu.GraphicsSpec { vertex: cover_vs(), fragment: given_fs(), outputs: [gpu.Output { format: .Rgba16Float }, gpu.Output { format: .Rgba16Float }] } }?
-    let all: [gpu.Sampled; 7] = [light[0], light[1], light[2], f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.whole("glow")]
+    let all: [gpu.Sampled; 8] = [light[0], light[1], light[2], light[3], f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.whole("glow")]
     c.fragment_uniform(1, f.shadow_numbers())
     let p = f.render(mut c, ["hdr", "ambient"], "")
     p.bind(x)

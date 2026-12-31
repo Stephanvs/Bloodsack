@@ -299,6 +299,8 @@ pub struct Player {
     pub high_contrast: bool = false
     /// The brightest the screen can show, where 1 is the white of paper. 1 is an ordinary screen.
     pub peak: f32 = 1.0
+    /// The sun casts shadows beyond 80 metres. Off saves the shared maps and their work for every view.
+    pub far_shadows: bool = true
 }
 
 /// These settings with what the player wishes everywhere, from the settings page of the game: see `sack.Wishes`. Less motion has no blur

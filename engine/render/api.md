@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 181
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 182
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -467,6 +467,10 @@ pub fn Frame.compute(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: Com
 
 /// The numbers of the sun's shadow maps, for a shader that includes `shadow.slangh`.
 pub fn Frame.shadow_numbers(f: Frame) -> Vec<f32>
+
+/// The shared maps beyond 80 metres, for a shader that includes `shadow.slangh`. With no far maps it binds the near array;
+/// `shadow_numbers` then marks every far layer absent, so the shader never reads that array as a far map.
+pub fn Frame.far_shadow(f: Frame) -> gpu.Sampled
 
 /// The air before see-through things, to bind where a shader calls `veil_before`. It is there in every frame.
 pub fn Frame.veil(f: Frame) -> gpu.Sampled
@@ -959,6 +963,9 @@ pub struct Plan {
     /// took says nothing about how heavy the picture is, and another size would throw that work away: `engine/lens` keeps the
     /// size as it is. Whoever does that work sets it, before it hands `list` on.
     pub unhurried: bool = false
+    /// The sun casts shadows beyond 80 metres when anything stands there. `lens.Player.far_shadows` can turn them off.
+    /// All views share the maps, so turning them off in one view turns them off for everybody.
+    pub far_shadows: bool = true
     pub passes: Vec<Pass> = []
     /// See `note`.
     notes: Vec<str> = []
@@ -1112,8 +1119,8 @@ pub fn Renderer.problems(r: Renderer) -> Vec<str>
 /// Forgets the problems, for a tool that has shown them.
 pub fn Renderer.clear_problems(mut r: Renderer)
 
-/// Bytes on the card for the textures and buffers of the frame's passes, for all views together. Models, images and shadow maps of
-/// layers are not among them.
+/// Bytes on the card for the textures and buffers of the frame's passes, for all views together, including the shared far sun maps.
+/// Models, images and shadow maps of other layers are not among them.
 pub fn Renderer.memory(r: Renderer) -> u64
 
 /// The passes of the last frame in their order, as text.
@@ -1622,6 +1629,8 @@ pub struct World {
     pub light_count: u64 = 0
     /// How many of the instances are mirrored: those with an odd number of axes along which their size is below 0.
     pub mirrored: u64 = 0
+    /// The shadows from 80 metres on, shared by every view.
+    far: Far = Far {}
 
     /// Every model that was replaced so far, in order. A layer that keeps something about models remembers how many of these
     /// it has seen, and forgets what it knows of the others.

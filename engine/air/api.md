@@ -303,6 +303,10 @@ pub struct Frame {
     pub kept: f32
     pub cloudy: bool
     pub shadow: Option<gpu.Texture>
+    /// The renderer's near and far sun maps, in `render.Frame.shadow_numbers` order. Empty uses `shadow` alone.
+    pub sun_shadows: Vec<f32> = []
+    /// The shared maps beyond 80 metres, when the renderer supplies them.
+    pub far_shadow: Option<gpu.Sampled> = .None
     pub smoke: Option<Smoke>
     pub lamp_buffer: Option<gpu.Buffer>
     pub listed: Option<Listed>

@@ -11,6 +11,11 @@ struct Shadows
     float4 texels;       // the size of one texel in metres
     float4 more;         // parts, texels along one side, and the share of a part that blends into the next
     float4 deep;         // the depth of each map in sides of the map
+    // The two maps from 80 metres on, which lie still in the world: `far.blood`. Each is there twice, one behind the other.
+    float4x4 far_map[4]; // map * 2 for the one that shows, and one more for the one that is drawn or glided to
+    float4 far_texels;   // the size of a texel in each map, and the metres from the eye up to which each may be read
+    float4 far_more;     // the depth of each map in its sides, one texel as a share of a side, and how much of the later ones shows
+    float4 far_layer;    // for each of the four its layer of the texture and one more, or 0 when there is nothing in it
 };
 
 // The share of a map, from its border inward, over which it blends into the next one.
@@ -57,46 +62,98 @@ MapPick maps_for(Shadows s, float3 at, float distance, float reach)
     return h;
 }
 
-float shadow_in(Shadows s, Sampler2DArrayShadow map, float3 at, float3 normal, uint part)
+// How much light gets past what one map holds. `texel` is a texel in metres, and `one` is one as a share of the map's side.
+//
+// The surface is a plane under the filter, so its depth at each tap is known. Without this a slanted surface would shade itself, or its
+// shadows would have to be moved away from what casts them. `lift` steps off the surface along its normal, in texels, for what the
+// plane does not know: another level of detail in the map, and the rounding of its depth.
+float tent_in(float4x4 to_map, Sampler2DArrayShadow map, uint layer, float3 at, float3 normal, float texel, float one, float lift)
 {
-    float4 q = mul(s.to_map[part], float4(at + normal * s.texels[part] * 0.5, 1));
+    float3 u = to_map[0].xyz, v = to_map[1].xyz, z = to_map[2].xyz;
+    float deep = length(z), facing = dot(normal, z);
+    // Seen from the sun, no surface that matters falls more than ten texels within one, and the slope is not followed further. A surface
+    // that the sun only grazes, at less than 6 degrees, falls more. There a longer step along the normal takes its place: it is short
+    // beside the way that it saves along the light. Without it walls in the evening have stripes.
+    lift = lerp(3.0, lift, saturate((-facing / deep - 0.1) / 0.05));
+    float4 q = mul(to_map, float4(at + normal * texel * lift, 1));
     if (any(q.xy < 0) || any(q.xy > 1) || q.z >= 1) return 1;
-    // The surface is a plane under the filter, so its depth at each tap is known. Without this a slanted
-    // surface would shade itself, or its shadows would have to be moved away from what casts them.
-    float3 u = s.to_map[part][0].xyz, v = s.to_map[part][1].xyz, z = s.to_map[part][2].xyz;
-    float facing = dot(normal, z);
-    float2 slope = -float2(dot(normal, u) / dot(u, u), dot(normal, v) / dot(v, v)) * dot(z, z) / min(facing, -1e-4 * length(z));
-    float texel = 1 / s.more.y;
-    // Seen from the sun, no surface that matters falls more than ten texels within one.
-    float most = 10 * s.texels[part] * length(z) / texel;
+    float2 slope = -float2(dot(normal, u) / dot(u, u), dot(normal, v) / dot(v, v)) * dot(z, z) / min(facing, -1e-4 * deep);
+    float most = 10 * texel * deep / one;
     slope = clamp(slope, -most, most);
     // One tap blends four texels, which lie up to a texel from its middle.
-    float bias = texel * (abs(slope.x) + abs(slope.y)) * 0.75;
+    float bias = one * (abs(slope.x) + abs(slope.y)) * 0.75;
     // Sixteen taps, each a blend of four texels, are a smooth tent five texels wide.
     float lit = 0;
     for (int y = 0; y < 4; y++) {
         for (int x = 0; x < 4; x++) {
-            float2 off = (float2(x, y) - 1.5) * texel;
-            lit += map.SampleCmpLevelZero(float3(q.xy + off, part), q.z + dot(slope, off) - bias);
+            float2 off = (float2(x, y) - 1.5) * one;
+            lit += map.SampleCmpLevelZero(float3(q.xy + off, layer), q.z + dot(slope, off) - bias);
         }
     }
     return lit / 16;
 }
 
+float shadow_in(Shadows s, Sampler2DArrayShadow map, float3 at, float3 normal, uint part)
+{
+    return tent_in(s.to_map[part], map, part, at, normal, s.texels[part], 1 / s.more.y, 0.5);
+}
+
 // Texels that `shadow_in` reads around a place: its taps, the blend of each, and the step off the surface.
 static const float TENT = 3;
+
+// How well one of the far maps holds a place, from 0 to 1, as `held_by` says it for the near ones.
+float far_held(Shadows s, uint which, float3 at)
+{
+    if (s.far_layer[which] == 0) return 0;
+    float3 q = mul(s.far_map[which], float4(at, 1)).xyz;
+    float room = min(0.5 - max(abs(q.x - 0.5), abs(q.y - 0.5)), (1 - q.z) * s.far_more[which / 2]);
+    return q.z > 0 ? saturate((room - TENT * s.far_more.z) / SEAM) : 0;
+}
+
+// The light that the maps beyond 80 metres let through. The first that holds the place shows it, across its outer tenth the second takes
+// over, and across the outer tenth of that one the shadows end.
+//
+// **A whole texel off the surface, and not half of one as near by.** These maps follow no camera, so they may show another level of
+// detail of a thing than the picture does. `FAR_STEP` in `far.blood` has the numbers. One further depth unit covers the rounding of
+// Depth16, separately from that whole texel of model error. With less, far hills put stripes on themselves.
+float far_shadow(Shadows s, Sampler2DArrayShadow far, float3 at, float3 normal, float distance)
+{
+    if (!any(s.far_layer > 0)) return 1;
+    float light = 0, left = 1, later = s.far_more.w;
+    [unroll] for (uint m = 0; m < 2; m++) {
+        // Farther from the eye the levels of the camera are off by more than the step along the normal covers.
+        float near = saturate((s.far_texels[2 + m] - distance) / (s.far_texels[2 + m] * SEAM));
+        float lift = 1 + s.far_more[m] / (65535 * s.far_more.z);
+        float2 held = 0, lit = 1;
+        [unroll] for (uint k = 0; k < 2; k++) {
+            if (near <= 0 || (k == 0 ? later >= 1 : later <= 0)) continue;
+            held[k] = far_held(s, m * 2 + k, at);
+            if (held[k] > 0) lit[k] = tent_in(s.far_map[m * 2 + k], far, uint(s.far_layer[m * 2 + k]) - 1, at, normal, s.far_texels[m], s.far_more.z, lift);
+        }
+        // A map that does not hold the place leaves it to the other of its pair for as long as they glide.
+        float2 share = float2(1 - later, later) * held;
+        float whole = (share.x + share.y) * near;
+        if (whole > 0) {
+            light += left * whole * dot(share, lit) / (share.x + share.y);
+            left *= 1 - whole;
+        }
+        if (left <= 0) break;
+    }
+    return light + left;
+}
 
 // How much sunlight reaches a point: 0 in full shadow. `normal` is the surface's own, without bumps,
 // `light` points to the sun, and `distance` is metres along the view.
 //
 // Known limit: a coarse mesh with smooth normals shades itself a little where the light grazes it.
-float sun_shadow(Shadows s, Sampler2DArrayShadow map, float3 at, float3 normal, float3 light, float distance)
+float sun_shadow(Shadows s, Sampler2DArrayShadow map, Sampler2DArrayShadow far, float3 at, float3 normal, float3 light, float distance)
 {
     if (dot(normal, light) <= 0) return 0;
     uint parts = uint(s.more.x);
     MapPick h = maps_for(s, at, distance, TENT);
-    float lit = h.first < parts ? shadow_in(s, map, at, normal, h.first) : 1;
+    if (h.first >= parts) return far_shadow(s, far, at, normal, distance);
+    float lit = shadow_in(s, map, at, normal, h.first);
     if (h.blend <= 0) return lit;
-    return lerp(lit, h.second < parts ? shadow_in(s, map, at, normal, h.second) : 1, h.blend);
+    return lerp(lit, h.second < parts ? shadow_in(s, map, at, normal, h.second) : far_shadow(s, far, at, normal, distance), h.blend);
 }
 #endif
