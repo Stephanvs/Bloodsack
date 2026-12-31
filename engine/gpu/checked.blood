@@ -195,11 +195,19 @@ priv fn Ledger.begin_render(mut s: Ledger, list: u64, colors: [ColorTarget], dep
     for t in colors {
         if !s.texture_ok(list, t.texture, .Target, what) { return false }
         if t.texture.format.is_depth() { return s.bad(list, what, "a ${t.texture.format} texture is a depth target. Pass it as `depth`") }
-        if t.mip >= t.texture.mips || t.layer >= t.texture.layers { return s.bad(list, what, "mip ${t.mip} of layer ${t.layer} does not exist. The texture has ${t.texture.mips} mips and ${t.texture.layers} layers") }
+        // A volume gets thinner with each mip.
+        let slices = if t.texture.shape == .Volume { std.num.max(t.texture.layers >> t.mip, 1) } else { t.texture.layers }
+        if t.mip >= t.texture.mips || t.layer >= slices { return s.bad(list, what, "mip ${t.mip} of layer ${t.layer} does not exist. The texture has ${t.texture.mips} mips, and this one has $slices layers") }
         let here = (std.num.max(t.texture.width >> t.mip, 1), std.num.max(t.texture.height >> t.mip, 1))
         if size is .Some(other) && other != here { return s.bad(list, what, "the targets differ in size: ${other.0} by ${other.1}, and ${here.0} by ${here.1}") }
         size = .Some(here)
-        if t.resolve is .Some(r) && !s.texture_ok(list, r, .Target, what) { return false }
+        if t.resolve is .Some(r) {
+            if !s.texture_ok(list, r, .Target, what) { return false }
+            let (from_, to) = (s.samples_of(t.texture), s.samples_of(r))
+            if from_ == 1 || to != 1 { return s.bad(list, what, "`resolve` takes several samples a pixel together into one, and this is from $from_ into $to. Leave it out where `samples` is 1") }
+            if r.format != t.texture.format || (r.width, r.height) != here { return s.bad(list, what, "it resolves ${here.0} by ${here.1} pixels of ${t.texture.format} into ${r.width} by ${r.height} of ${r.format}. Both must be the same") }
+        }
+        if s.samples_of(t.texture) != s.samples_of(colors[0].texture) { return s.bad(list, what, "its targets have ${s.samples_of(colors[0].texture)} and ${s.samples_of(t.texture)} samples a pixel") }
     }
     if depth is .Some(d) {
         if !s.texture_ok(list, d.texture, .Target, what) { return false }
@@ -209,6 +217,8 @@ priv fn Ledger.begin_render(mut s: Ledger, list: u64, colors: [ColorTarget], dep
     }
     true
 }
+
+priv fn Ledger.samples_of(s: Ledger, t: Texture) -> u32 { if s.textures.get_view(t.raw) is .Some(k) { k.spec.samples } else { 1 } }
 
 priv fn Ledger.started(mut s: Ledger, move p: Open) {
     for l in mut s.lists { if l.id == p.list { l.open = p.id } }
@@ -430,15 +440,22 @@ priv fn Ledger.copy_buffer(mut s: Ledger, list: u64, from_: Buffer, from_at: u32
     true
 }
 
+/// Whether pixels of a texture can be mixed, as a copy between two sizes does.
+priv fn Ledger.mixes(mut s: Ledger, list: u64, t: Texture, what: str) -> bool {
+    if t.format.is_depth() || t.format is .R32Uint | .Rg32Uint { return s.bad(list, what, "pixels of ${t.format} cannot be mixed. Draw it with a pass") }
+    s.samples_of(t) == 1 || s.bad(list, what, "it has ${s.samples_of(t)} samples a pixel. Take them together with `resolve` first")
+}
+
 priv fn Ledger.make_mips(mut s: Ledger, list: u64, t: Texture) -> bool {
     let what = "make the mips of a texture"
-    s.between(list, what) && s.texture_ok(list, t, .Sampled, what) && s.texture_ok(list, t, .Target, what)
+    s.between(list, what) && s.mixes(list, t, what) && s.texture_ok(list, t, .Sampled, what) && s.texture_ok(list, t, .Target, what)
 }
 
 priv fn Ledger.blit(mut s: Ledger, list: u64, from_: Texture, to: Texture) -> bool {
     let what = "copy a picture"
     if !s.between(list, what) || !s.texture_ok(list, from_, .Sampled, what) || !s.texture_ok(list, to, .Target, what) { return false }
     if from_.raw == to.raw { return s.bad(list, what, "it copies a texture onto itself") }
+    if !s.mixes(list, from_, what) || !s.mixes(list, to, what) { return false }
     s.mark_texture(to.raw)
     true
 }
@@ -500,6 +517,8 @@ pub layer Checked: Driver needs { Driver } {
         if spec.width > LARGEST_SIDE || spec.height > LARGEST_SIDE { fail Error { what, why: "the largest side is $LARGEST_SIDE" } }
         if spec.mips > 32 - std.num.max(spec.width, spec.height).leading_zeros() { fail Error { what, why: "it cannot have ${spec.mips} mips, because each is half as large as the one before" } }
         if spec.shape == .Cube && (spec.layers != 6 || spec.width != spec.height) { fail Error { what, why: "a cube has 6 square layers" } }
+        let u = spec.uses
+        if !(u.sampled || u.target || u.storage || u.compute_read || u.compute_write || u.compute_read_write) { fail Error { what, why: "it has no use. Name one, such as `sampled: true`" } }
         if spec.layers > 1 && spec.shape == .Flat { fail Error { what, why: "it has ${spec.layers} layers. Set `shape` to `.Array`, `.Volume` or `.Cube`" } }
         if !Driver.supports(device, spec.format, spec.uses) { fail Error { what, why: "this card cannot use the format in all the ways that `uses` names. Ask `Gpu.supports` and fall back to another" } }
         let id = Driver.make_texture(device, spec)?
@@ -641,6 +660,8 @@ pub layer Checked: Driver needs { Driver } {
     fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) {
         if (std.sync.Shared.with_mutex(held) { mut s => s.push_uniform(c, stage, slot, data.len()) }) { Driver.uniform_u32(c, stage, slot, data) }
     }
+    fn time_groups(device: u64, on: bool) { Driver.time_groups(device, on) }
+    fn group_times(device: u64) -> Vec<GroupTime> { Driver.group_times(device) }
     fn group(c: u64, name: str) { Driver.group(c, name) }
     fn end_group(c: u64) { Driver.end_group(c) }
 

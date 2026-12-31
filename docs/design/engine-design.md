@@ -1150,7 +1150,7 @@ Four choices are worth making now. The rest can wait for the first working rende
 
 **Built, 2026-12-30.** The contract is the package `engine/gpu`, and the renderer is `engine/render`. `engine/platform` supplies the contract through SDL, for Direct3D 12 and Vulkan on Windows. A test draws every scene of `examples/gallery` on both and compares each with the same stored picture.
 
-A port can be as small as this decision hoped. It supplies one service, `gpu.Driver`, and a window. SDL's side of that service is about 600 lines of Blood, above the bindings.
+A port can be as small as this decision hoped. It supplies one service, `gpu.Driver`, and a window. SDL's side of that service is about 600 lines of Blood, above the bindings. A second one, `engine/vulkan`, calls Vulkan without SDL. A game adds it as a package and names it in `main`, and `engine/platform` does not know it.
 
 What was built differs from the text above in these points.
 
@@ -1392,7 +1392,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,359 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 2,424 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |

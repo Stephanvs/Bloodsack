@@ -1,0 +1,390 @@
+/// Command lists: recording, submitting, and the memory each one uses while the GPU reads it.
+namespace vulkan
+
+/// Memory for uniforms, and the sets that point at it.
+priv struct Chunk { memory: Memory, sets: Vec<(u64, u64)> }
+
+/// The set last bound in a place, with what it holds. The same resources again cost no new set.
+priv struct Kept { shape: u64 = std.u64.MAX, data: Vec<u64> = [], set: u64 = 0 }
+
+/// A window's picture on its way to the screen.
+@derive(Copy)
+priv struct Showing {
+    /// The place in `Card.screens`.
+    screen: u64
+    index: u32
+    arrived: u64
+    drawn: u64
+    /// The swapchain fits badly, and this is its last picture.
+    late: bool
+    /// Some part of the list has waited for `arrived` already.
+    taken: bool = false
+}
+
+priv enum Inside { Nothing, Render, Compute }
+
+priv struct List {
+    raw: u64
+    pool: u64
+    /// How often it was begun. A number of an earlier use finds nothing.
+    age: u64 = 0
+    open: bool = false
+    born: u64 = 0
+    /// The group that is open, for marks.
+    title: str = ""
+    /// The submission it went out with.
+    serial: u64 = 0
+    failed: Option<gpu.Error> = .None
+
+    out: Vec<Out> = []
+    wet: Vec<Wet> = []
+    /// It copied to memory that the CPU will read.
+    hosted: bool = false
+    /// Staging blocks it reads: the number of the staging, and the block.
+    staged: Vec<(u64, u64)> = []
+
+    set_pools: Vec<u64> = []
+    set_pool: u64 = 0
+    chunks: Vec<Chunk> = []
+    chunk: u64 = 0
+    used: u64 = 0
+    /// Where the data of each uniform slot lies in the chunk, and its length: four slots for each of the
+    /// vertex, fragment and compute stage.
+    uniform_at: [u32; 12] = [0; 12]
+    uniform_bytes: [u32; 12] = [0; 12]
+
+    inside: Inside = Inside.Nothing
+    pipe: Option<Pipe> = .None
+    /// Vertex buffers bound in this pass, and how many indices the index buffer holds.
+    vertex_buffers: u32 = 0
+    indices: u64 = 0
+    /// Three numbers for each bound resource, as an update template reads them, 16 resources for each
+    /// kind (sampled, stored, buffer) of each stage.
+    bound: Vec<u64>
+    counts: [u32; 9] = [0; 9]
+    /// The same for what a compute pass writes: textures, then buffers.
+    writes: Vec<u64> = []
+    write_counts: [u32; 2] = [0; 2]
+    /// One bit for each set that must be bound again before the next draw.
+    stale: u32 = 0
+    kept: Vec<Kept>
+    scratch: Vec<u64> = []
+    /// The readings of the clock, and the groups they belong to.
+    clock_pool: u64 = 0
+    readings: u32 = 0
+    stamps: Vec<Stamp> = []
+    /// What it did last, for a list that is submitted in parts.
+    doing: str = ""
+    /// The pictures of windows that it draws into, one for each window.
+    showing: Vec<Showing> = []
+    /// It recorded something that is gone since. It must not reach the GPU.
+    dead: bool = false
+}
+
+/// Bytes of one chunk of uniforms, and the most one slot may hold.
+const CHUNK: u64 = 0x10_0000
+const UNIFORM: u64 = 4096
+
+/// The place of an open list. `.None` when the number is of a list that was submitted.
+priv fn list_of(c: Card, id: u64) -> Option<u64> {
+    let i = id & PLACE
+    if gpu.same_gpu(id, c.bits) && i < c.lists.len() && c.lists[i].open && c.lists[i].age == (id >> 24) & 0xFF_FFFF { .Some(i) } else { .None }
+}
+
+/// The same for a list that still takes commands. One that is dead only waits for its `submit`.
+priv fn live_list(c: Card, id: u64) -> Option<u64> { if list_of(c, id) is .Some(at) && !c.lists[at].dead { .Some(at) } else { .None } }
+
+/// Remembers the first thing that went wrong. `submit` reports it.
+priv fn spoil(mut l: List, what: str, why: str) { if l.failed is .None { l.failed = .Some(gpu.Error { what: what.clone(), why: why.clone() }) } }
+
+/// Starts a list and gives its place. It takes one that the GPU is done with, or makes one.
+priv fn begin_list(mut c: Card) -> u64 needs { System, Vk } fails { gpu.Error } {
+    let what = "start a command list"
+    alive(c, what)?
+    refresh(mut c)
+    collect(mut c, false)
+    let at = for i in 0..c.lists.len() { if !c.lists[i].open && c.lists[i].serial <= c.done { break i } } else { c.lists.len() }
+    if at == c.lists.len() {
+        let pool: u64 = 0
+        let raw: u64 = 0
+        let made = Vk.create_pool(c.o.device, PoolInfo { flags: 1, family: c.o.family }, 0, mut pool)
+        heed(mut c, made, what)?
+        let got = Vk.allocate_commands(c.o.device, CommandsInfo { pool }, mut raw)
+        if got < 0 { Vk.destroy_pool(c.o.device, pool, 0) }
+        heed(mut c, got, what)?
+        let kept: Vec<Kept> = []
+        for _ in 0..8 { kept.push(Kept {}) }
+        c.lists.push(List { raw, pool, bound: Vec.filled(432, 0), kept })
+    } else {
+        if !c.lists[at].stamps.is_empty() { fetch_clock(mut c, at) }
+        let reset = Vk.reset_pool(c.o.device, c.lists[at].pool, 0)
+        heed(mut c, reset, what)?
+        for p in c.lists[at].set_pools { let _ = Vk.reset_set_pool(c.o.device, p, 0) }
+        for k in mut c.lists[at].kept { k.shape = std.u64.MAX }
+        for k in mut c.lists[at].chunks { k.sets.clear() }
+    }
+    let begun = Vk.begin(c.lists[at].raw, BeginInfo {})
+    heed(mut c, begun, what)?
+    c.clock += 1
+    let l = c.lists[at]
+    c.lists[at].age = l.age % 0xFF_FFFF + 1
+    c.lists[at].open = true
+    c.lists[at].born = c.clock
+    c.lists[at].failed = .None
+    c.lists[at].out.clear()
+    c.lists[at].wet.clear()
+    c.lists[at].hosted = false
+    c.lists[at].staged.clear()
+    c.lists[at].set_pool = 0
+    c.lists[at].chunk = 0
+    // The first bytes of a chunk are zeros, for a slot that nobody filled.
+    c.lists[at].used = UNIFORM
+    c.lists[at].uniform_at = [0; 12]
+    c.lists[at].uniform_bytes = [0; 12]
+    c.lists[at].inside = .Nothing
+    c.lists[at].pipe = .None
+    c.lists[at].showing.clear()
+    c.lists[at].dead = false
+    c.lists[at].title = ""
+    c.lists[at].doing = ""
+    start_clock(mut c, at)
+    at
+}
+
+priv fn list_id(c: Card, at: u64) -> u64 { c.bits | (c.lists[at].age << 24) | at }
+
+/// Records barriers for a plan and for buffers, in one or two calls.
+priv fn record_barriers(mut c: Card, at: u64, plan: Plan, buffers: Option<(Touch, Touch)>) needs { System, Vk } {
+    let memory: u64 = 0
+    pad_reset(mut c.pad)
+    if buffers is .Some(b) {
+        memory = System.put_memory_barrier(room(mut c.pad, 48), MemoryBarrier { from_stage: b.0.stage, from_access: b.0.access, to_stage: b.1.stage, to_access: b.1.access }, size(48)).raw
+    }
+    record_steps(mut c, c.lists[at].raw, plan.first, memory)
+    record_steps(mut c, c.lists[at].raw, plan.second, 0)
+}
+
+priv fn record_steps(mut c: Card, commands: u64, steps: Vec<Step>, memory: u64) needs { System, Vk } {
+    let raw: Vec<ImageBarrier> = Vec.with_capacity(steps.len())
+    // Also for an image that was dropped since: another open list may use it after this one.
+    for s in steps { if last_of(c.images, s.id) is .Some(i) { raw.push(barrier_of(c.images.rows[i].value.facts, s)) } }
+    record_images(mut c, commands, raw, memory)
+}
+
+priv fn barrier_of(f: Facts, s: Step) -> ImageBarrier {
+    // The slices of a volume are not layers.
+    let area = if f.volume { Area { layer: 0, layers: 1, ..s.area } } else { s.area }
+    ImageBarrier {
+        from_stage: s.from_.stage, from_access: s.from_.access, to_stage: s.to.stage, to_access: s.to.access
+        from_layout: s.from_layout, to_layout: s.to_layout, image: f.raw
+        range: Range { aspect: f.aspect, mip: area.mip, mips: area.mips, layer: area.layer, layers: area.layers }
+    }
+}
+
+/// One call for all barriers. `memory` is the address of a `MemoryBarrier`, or 0.
+priv fn record_images(mut c: Card, commands: u64, raw: Vec<ImageBarrier>, memory: u64) needs { System, Vk } {
+    if raw.is_empty() && memory == 0 { return }
+    let images: u64 = 0
+    // Many small textures can arrive at once, more than the pad holds.
+    let lent: Option<Address> = .None
+    let bytes = raw.len() * 96
+    if bytes > PAD / 2 { lent = System.malloc(size(bytes)) }
+    if !raw.is_empty() {
+        let to = lent ?? room(mut c.pad, bytes)
+        images = System.put_image_barriers(to, raw, size(bytes)).raw
+    }
+    Vk.barrier(commands, Dependency { memory_count: yes(memory != 0), memory, image_count: raw.len().to_u32(), images })
+    if lent is .Some(a) { System.free(a) }
+}
+
+/// Brings a list from what it did to what it does next.
+priv fn ready_for(mut c: Card, at: u64, images: [Want], buffers: [Wet]) needs { System, Vk } {
+    let out = std.mem.replace(mut c.lists[at].out, [])
+    let plan = plan_images(mut out, images, false) { id => rest_of_image(c, id) }
+    c.lists[at].out = out
+    let wet = std.mem.replace(mut c.lists[at].wet, [])
+    let memory = plan_buffers(mut wet, buffers) { id => rest_of_buffer(c, id) }
+    c.lists[at].wet = wet
+    record_barriers(mut c, at, plan, memory)
+}
+
+priv fn rest_of_image(c: Card, id: u64) -> Rest { if last_of(c.images, id) is .Some(i) { c.images.rows[i].value.facts.rest } else { Rest { layout: GENERAL, touch: Touch {}, read: false } } }
+priv fn rest_of_buffer(c: Card, id: u64) -> Touch { if last_of(c.buffers, id) is .Some(i) { c.buffers.rows[i].value.rest } else { Touch {} } }
+
+/// Submits a list. Its number is no longer valid afterwards, also when this fails.
+priv fn send_list(mut c: Card, at: u64) needs { System, Vk } fails { gpu.Error } {
+    // It counts as open until the end, so the list for new images cannot be this one.
+    let sent = try send_open(mut c, at)
+    c.lists[at].open = false
+    for x in c.lists[at].staged.clone() {
+        // Another open list may read the same block later.
+        if c.lists.any({ l => l.open && l.staged.contains(x) }) { continue }
+        // Also when this list was refused, because one before it may have read the same block.
+        if row_of(c.stagers, x.0) is .Some(i) { c.stagers.rows[i].value.blocks[x.1].serial = c.sent }
+    }
+    // Its picture will never be shown, and the system still counts it as lent.
+    // Nobody read the clock for it either.
+    if sent is .Err(_) { c.lists[at].stamps.clear() }
+    if sent is .Err(_) { for s in c.lists[at].showing.clone() { c.screens[s.screen].stale = true } }
+    sent?
+}
+
+priv fn send_open(mut c: Card, at: u64) needs { System, Vk } fails { gpu.Error } {
+    let what = "submit work"
+    if c.lists[at].dead { fail c.lists[at].failed.clone() ?? gpu.Error { what, why: "it uses something that is gone" } }
+    rest_all(mut c, at)
+    while c.lists[at].stamps.any({ s => s.to == 0 }) { close_stamp(mut c, at) }
+    send_part(mut c, at, true)?
+}
+
+/// Brings everything back to rest, which is where the other open lists expect it.
+priv fn rest_all(mut c: Card, at: u64) needs { System, Vk } {
+    let out = std.mem.replace(mut c.lists[at].out, [])
+    let plan = plan_images(mut out, [], true) { id => rest_of_image(c, id) }
+    let wet = std.mem.replace(mut c.lists[at].wet, [])
+    let memory = plan_buffers(mut wet, []) { id => rest_of_buffer(c, id) }
+    if c.lists[at].hosted {
+        let host = (Touch { stage: COPY, access: WRITE_TRANSFER }, Touch { stage: HOST, access: READ_HOST })
+        memory = if memory is .Some(m) { .Some((both(m.0, host.0), both(m.1, host.1))) } else { .Some(host) }
+    }
+    record_barriers(mut c, at, plan, memory)
+}
+
+/// Hands what a list has recorded so far to the card. With `last` that is all of it, and a window's picture may show.
+priv fn send_part(mut c: Card, at: u64, last: bool) needs { System, Vk } fails { gpu.Error } {
+    let what = "submit work"
+    let ended = Vk.end(c.lists[at].raw)
+    alive(c, what)?
+    heed(mut c, ended, what)?
+
+    // New images come to rest and new buffers get their zeros in a list of their own that runs first, so it
+    // does not matter which of the open lists uses them.
+    let lists: Vec<CommandSubmit> = []
+    let birth: Option<u64> = .None
+    if !c.births.is_empty() || !c.blanks.is_empty() {
+        let b = begin_list(mut c)?
+        c.lists[b].stamps.clear()
+        let raw = c.lists[b].raw
+        // The whole buffer, in words of 4 bytes.
+        for x in c.blanks { Vk.fill_buffer(raw, x, 0, std.u64.MAX, 0) }
+        pad_reset(mut c.pad)
+        let memory: u64 = 0
+        if !c.blanks.is_empty() {
+            memory = System.put_memory_barrier(room(mut c.pad, 48), MemoryBarrier { from_stage: CLEAR, from_access: WRITE_TRANSFER, to_stage: EVERYTHING, to_access: ANY_ACCESS }, size(48)).raw
+        }
+        let births = c.births.clone()
+        record_images(mut c, raw, births, memory)
+        let ended = Vk.end(raw)
+        c.lists[b].open = false
+        heed(mut c, ended, what)?
+        lists.push(CommandSubmit { commands: raw })
+        birth = .Some(b)
+    }
+    lists.push(CommandSubmit { commands: c.lists[at].raw })
+
+    let serial = c.sent + 1
+    let waits: Vec<SemaphoreSubmit> = []
+    let signals: Vec<SemaphoreSubmit> = [SemaphoreSubmit { semaphore: c.counter, value: serial }]
+    for s in c.lists[at].showing {
+        // The first part since the picture came waits for it, and the last one lets it go.
+        if !s.taken { waits.push(SemaphoreSubmit { semaphore: s.arrived }) }
+        if last { signals.push(SemaphoreSubmit { semaphore: s.drawn }) }
+    }
+    pad_reset(mut c.pad)
+    let commands = System.put_commands(room(mut c.pad, lists.len() * 32), lists, size(lists.len() * 32))
+    let signal = System.put_semaphores(room(mut c.pad, signals.len() * 48), signals, size(signals.len() * 48))
+    let wait: u64 = 0
+    if !waits.is_empty() { wait = System.put_semaphores(room(mut c.pad, waits.len() * 48), waits, size(waits.len() * 48)).raw }
+    let result = Vk.submit(c.o.queue, 1, SubmitInfo {
+        wait_count: waits.len().to_u32(), waits: wait
+        command_count: lists.len().to_u32(), commands: commands.raw
+        signal_count: signals.len().to_u32(), signals: signal.raw
+    }, 0)
+    heed(mut c, result, what)?
+    // Only now. After a failure the next submission has to do it.
+    c.births.clear()
+    c.blanks.clear()
+    c.sent = serial
+    c.lists[at].serial = serial
+    if birth is .Some(b) { c.lists[b].serial = serial }
+    for s in mut c.lists[at].showing { s.taken = true }
+}
+
+/// Submits what a list has recorded, waits for it, and lets the list go on.
+priv fn step_on(mut c: Card, at: u64) needs { System, Vk } {
+    let doing = c.lists[at].doing.clone()
+    let went = try {
+        rest_all(mut c, at)
+        send_part(mut c, at, false)?
+        let last = c.sent
+        if !wait_for(mut c, last) { fail gpu.Error { what: "wait for $doing", why: gpu.LOST } }
+        let reset = Vk.reset_pool(c.o.device, c.lists[at].pool, 0)
+        heed(mut c, reset, "go on with a list")?
+        let begun = Vk.begin(c.lists[at].raw, BeginInfo {})
+        heed(mut c, begun, "go on with a list")?
+    }
+    if went is .Err(e) {
+        if c.lost && c.culprit == "" { c.culprit = doing.clone() }
+        spoil(mut c.lists[at], e.what, e.why)
+        c.lists[at].dead = true
+    }
+}
+
+/// Room for uniform data in the list's memory. It gives the address, and where that is in the chunk.
+priv fn uniform_room(mut c: Card, at: u64, bytes: u64) -> Option<(Address, u32)> needs { System, Vk } {
+    let step = c.o.uniform_align
+    let full = c.lists[at].used + bytes + UNIFORM > CHUNK
+    if c.lists[at].chunks.is_empty() || full {
+        let next = if c.lists[at].chunks.is_empty() { 0 } else { c.lists[at].chunk + 1 }
+        if next == c.lists[at].chunks.len() {
+            let memory = match try make_memory(mut c, CHUNK, 0x10, UPLOAD) {
+                .Ok(m) => m
+                .Err(e) => {
+                    spoil(mut c.lists[at], e.what, e.why)
+                    return .None
+                }
+            }
+            let zeros: Vec<u8> = Vec.filled(UNIFORM, 0)
+            let _ = System.put_bytes(Address { raw: memory.at }, zeros, size(UNIFORM))
+            c.lists[at].chunks.push(Chunk { memory, sets: [] })
+        }
+        // What the slots hold moves along, because one set points at one chunk.
+        let to = c.lists[at].chunks[next].memory.at
+        let used = UNIFORM
+        if next > 0 {
+            let from_ = c.lists[at].chunks[next - 1].memory.at
+            for i in 0..12 {
+                let n = c.lists[at].uniform_bytes[i].to_u64()
+                if n == 0 { continue }
+                let _ = System.copy(Address { raw: to + used }, Address { raw: from_ + c.lists[at].uniform_at[i].to_u64() }, size(n))
+                c.lists[at].uniform_at[i] = used.to_u32()
+                used += (n + step - 1) / step * step
+            }
+        }
+        c.lists[at].chunk = next
+        c.lists[at].used = used
+        c.lists[at].stale = 0xFF
+    }
+    let from_ = c.lists[at].used
+    c.lists[at].used = from_ + (bytes + step - 1) / step * step
+    .Some((Address { raw: c.lists[at].chunks[c.lists[at].chunk].memory.at + from_ }, from_.to_u32()))
+}
+
+/// Room for one uniform slot, whose set is then bound again. The caller writes the data.
+priv fn fill_uniform(mut s: State, id: u64, stage: gpu.Stage, slot: u32, bytes: u64) -> Option<Address> needs { System, Vk } {
+    let i = card_in(id)
+    let .Some(at) = list_of(s.cards[i], id) else { return .None }
+    if bytes > UNIFORM || slot > 3 {
+        spoil(mut s.cards[i].lists[at], "set uniform $slot", "it has $bytes bytes. A slot holds $UNIFORM, and there are slots 0 to 3. Put larger data in a storage buffer")
+        return .None
+    }
+    let .Some(found) = uniform_room(mut s.cards[i], at, bytes) else { return .None }
+    let k = stage_place(stage) * 4 + slot.to_u64()
+    s.cards[i].lists[at].uniform_at[k] = found.1
+    s.cards[i].lists[at].uniform_bytes[k] = bytes.to_u32()
+    // The set of uniforms: 1 for vertices, 3 for fragments, 2 for compute.
+    s.cards[i].lists[at].stale |= match stage { .Vertex => 2, .Fragment => 8, .Compute => 4 }
+    .Some(found.0)
+}
+
+priv fn stage_place(s: gpu.Stage) -> u64 { match s { .Vertex => 0, .Fragment => 1, .Compute => 2 } }

@@ -1,0 +1,108 @@
+/// What a lost card tells, without losing one. Two functions in this file stand in for the driver's, so the calls
+/// through an address, the structs and the words are all tested, and no card is used.
+namespace vulkan
+
+/// Answers like `vkGetDeviceFaultInfoEXT` after a shader read a wrong address. `info` is 0 in the first call,
+/// which an `Address` may not be.
+@c_fn("bloodsack_vk_fake_fault")
+pub fn fake_fault(device: u64, counts: Address, info: u64) -> i32 needs { System } {
+    if device != 77 { return -3 }
+    if info == 0 {
+        // Far more than fits, to see that it is cut.
+        let _ = System.put_u32(past(counts, 16), [1000, 1], size(8))
+        return 0
+    }
+    let f = FaultInfo { addresses: 0, makers: 0 }
+    let _ = System.get_fault(mut f, Address { raw: info }, size(296))
+    let _ = System.put_bytes(Address { raw: info + 16 }, b"a page fault\0", size(13))
+    let _ = System.put_u32(Address { raw: f.addresses }, [1], size(4))
+    let _ = System.put_u64(past(Address { raw: f.addresses }, 8), [0xABC000, 4096], size(16))
+    let _ = System.put_bytes(Address { raw: f.makers }, b"unit 3\0", size(7))
+    let _ = System.put_u64(past(Address { raw: f.makers }, 256), [5, 6], size(16))
+    let _ = System.put_u32(past(counts, 16), [1, 1], size(8))
+    0
+}
+
+/// Answers like `vkGetQueueCheckpointData2NV`: mark 2 was begun, and mark 1 was the last one finished.
+@c_fn("bloodsack_vk_fake_marks")
+pub fn fake_marks(queue: u64, n: Address, out: Address) needs { System } {
+    if queue != 88 { return }
+    let _ = System.put_u32(n, [2], size(4))
+    let _ = System.put_u64(past(out, 16), [1, 2], size(16))
+    let _ = System.put_u64(past(out, 32 + 16), [0x2000, 1], size(16))
+}
+
+/// Answers like `vkCmdSetCheckpointNV`: it writes the number where the "command list" is.
+@c_fn("bloodsack_vk_fake_mark")
+pub fn fake_mark(list: Address, number: u64) needs { System } { let _ = System.put_u64(list, [number], size(8)) }
+
+@derive(Copy) @repr(C) priv struct FaultBox { f: std.ffi.CFn<fn(u64, Address, u64) -> i32> }
+@derive(Copy) @repr(C) priv struct MarksBox { f: std.ffi.CFn<fn(u64, Address, Address) -> ()> }
+@derive(Copy) @repr(C) priv struct MarkBox { f: std.ffi.CFn<fn(Address, u64) -> ()> }
+
+/// The addresses of the functions above.
+priv extern service Fakes {
+    @c_symbol("bloodsack_vk_fake_fault")
+    fn fault() -> std.ffi.CFn<fn(u64, Address, u64) -> i32>;
+    @c_symbol("bloodsack_vk_fake_marks")
+    fn marks() -> std.ffi.CFn<fn(u64, Address, Address) -> ()>;
+    @c_symbol("bloodsack_vk_fake_mark")
+    fn mark() -> std.ffi.CFn<fn(Address, u64) -> ()>;
+    fn keep_fault(@ptr mut to: [u64], from_: FaultBox, n: std.ffi.CSize) -> Address = "memcpy";
+    fn keep_marks(@ptr mut to: [u64], from_: MarksBox, n: std.ffi.CSize) -> Address = "memcpy";
+    fn keep_mark(@ptr mut to: [u64], from_: MarkBox, n: std.ffi.CSize) -> Address = "memcpy";
+}
+
+test "a lost card says once what it read, and which shader it had begun" {
+    provide { System, Guarded, Fakes } {
+        let at: [u64; 3] = [0; 3]
+        let _ = Fakes.keep_fault(mut at[0..1], FaultBox { f: Fakes.fault() }, size(8))
+        let _ = Fakes.keep_marks(mut at[1..2], MarksBox { f: Fakes.marks() }, size(8))
+        let _ = Fakes.keep_mark(mut at[2..3], MarkBox { f: Fakes.mark() }, size(8))
+        let messages = Messages.open()?
+        let c = card_without_a_device(Opened { device: 77, queue: 88, messages: messages.at, fault_info: at[0], read_marks: at[1], set_mark: at[2] })?
+        let list = open_list(mut c)
+        c.lists[0].title = "shadow"
+        mark(mut c, list, "an upload")
+        c.lists[0].title = ""
+        mark(mut c, list, "walk_cs")
+        // The number arrived at the "driver".
+        let seen: [u32; 2] = [0; 2]
+        let _ = System.get_u32(mut seen, Address { raw: c.lists[0].raw }, size(8))
+        assert seen[0] == 2 && c.marked == 2
+
+        tell(mut c)
+        assert messages.mistakes() == []
+        note_loss(mut c, -4)
+        tell(mut c)
+        tell(mut c)
+        assert messages.mistakes() == [
+            "the graphics card was lost (VK_ERROR_DEVICE_LOST)"
+            "the driver says: a page fault"
+            "a shader or a copy read address 0x0000000000abc000, exact to 4096 bytes"
+            "the maker's note: unit 3, code 0x0000000000000005, data 0x0000000000000006"
+            "it had begun `walk_cs`"
+            "it had finished what came before `shadow, an upload`"
+        ]
+    }
+}
+
+test "a card that is only silent is not asked, because Vulkan forbids it" {
+    provide { System, Guarded } {
+        let messages = Messages.open()?
+        // Address 1 would crash if it were called.
+        let c = card_without_a_device(Opened { device: 77, messages: messages.at, fault_info: 1, read_marks: 1 })?
+        c.lost = true
+        tell(mut c)
+        assert messages.mistakes() == ["the graphics card did not finish its work within 20 seconds, so the engine gave it up"]
+    }
+}
+
+test "a mark whose text is gone, and a card that passed none" {
+    let texts: Vec<str> = Vec.filled(MARKS, "old")
+    texts[0] = "new"
+    assert mark_text(Mark { stage: 1, number: MARKS + 1 }, MARKS + 1, texts) == "it had begun `new`"
+    assert mark_text(Mark { stage: 1, number: 1 }, MARKS + 1, texts) == "it had begun something long ago"
+    assert mark_text(Mark { stage: 0x800, number: 0 }, 5, texts) == "stage 0x0000000000000800 had reached nothing yet"
+    assert fault_text(FaultInfo { addresses: 0, makers: 0 }, [FaultAddress {}], []) == ["the driver gives no reason"]
+}

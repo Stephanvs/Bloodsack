@@ -1,0 +1,397 @@
+/// What the backend remembers about each open device. The layer in `driver.blood` keeps it behind a lock.
+namespace vulkan
+
+/// Things by number. The low 24 bits of a number are a place, the next 24 say how often the place was used, and the bits
+/// of `gpu.OWNER` which device it is of. So the number of something that was dropped finds nothing, and neither does one
+/// that a layer kept from a device that is closed.
+priv struct Row<T> { age: u64, alive: bool, value: T }
+priv struct Table<T> { owner: u64, rows: Vec<Row<T>>, free: Vec<u64> }
+
+/// `owner` has the bits of the device.
+priv fn table<T>(owner: u64) -> Table<T> { Table { owner, rows: [], free: [] } }
+
+const PLACE: u64 = 0xFF_FFFF
+
+priv fn add_row<T>(mut t: Table<T>, move value: T) -> u64 {
+    if t.free.is_empty() {
+        assert t.rows.len() <= PLACE
+        t.rows.push(Row { age: 1, alive: true, value: move value })
+        return row_number(t, t.rows.len() - 1)
+    }
+    let i = t.free[t.free.len() - 1]
+    t.free.truncate(t.free.len() - 1)
+    let age = t.rows[i].age % 0xFF_FFFF + 1
+    t.rows[i] = Row { age, alive: true, value: move value }
+    row_number(t, i)
+}
+
+priv fn row_number<T>(t: Table<T>, i: u64) -> u64 { t.owner | (t.rows[i].age << 24) | i }
+
+priv fn row_of<T>(t: Table<T>, id: u64) -> Option<u64> {
+    let i = id & PLACE
+    if gpu.same_gpu(id, t.owner) && i < t.rows.len() && t.rows[i].alive && t.rows[i].age == (id >> 24) & 0xFF_FFFF { .Some(i) } else { .None }
+}
+
+/// Forgets a row and says where its value still lies, for the caller to throw away.
+priv fn drop_row<T>(mut t: Table<T>, id: u64) -> Option<u64> {
+    let .Some(i) = retire_row(mut t, id) else { return .None }
+    t.free.push(i)
+    .Some(i)
+}
+
+/// The same for a thing that open lists may have used. Its number finds nothing any more, but `last_of` still gives its
+/// place, until that is pushed to `free`.
+priv fn retire_row<T>(mut t: Table<T>, id: u64) -> Option<u64> {
+    let .Some(i) = row_of(t, id) else { return .None }
+    t.rows[i].alive = false
+    .Some(i)
+}
+
+/// The place of a thing that is there, or that was dropped and still waits for the card.
+priv fn last_of<T>(t: Table<T>, id: u64) -> Option<u64> {
+    let i = id & PLACE
+    if gpu.same_gpu(id, t.owner) && i < t.rows.len() && t.rows[i].age == (id >> 24) & 0xFF_FFFF { .Some(i) } else { .None }
+}
+
+@derive(Copy)
+priv struct Memory { raw: u64, place: Place, bytes: u64, at: u64 = 0, rest: Touch = Touch {} }
+
+/// What passes and barriers ask about an image.
+@derive(Copy)
+priv struct Facts {
+    raw: u64
+    /// The whole image as shaders read it.
+    view: u64
+    code: u32
+    aspect: u32
+    w: u32, h: u32
+    /// Slices of an array or a volume.
+    layers: u32
+    mips: u32
+    samples: u32
+    volume: bool
+    rest: Rest
+}
+
+priv struct Image {
+    facts: Facts
+    /// `.None` for a window's picture, whose memory is the system's.
+    place: Option<Place>
+    /// One view per slice of each mip, as targets. Mip 0 comes first.
+    targets: Vec<u64>
+    /// The same for compute shaders that write. A volume has one per mip.
+    writes: Vec<u64>
+}
+
+/// The memory of one `gpu.Staging`: as many blocks as the GPU still reads, and one to write.
+priv struct Stager { bytes: u64, blocks: Vec<StageBlock>, now: u64 }
+@derive(Copy)
+priv struct StageBlock {
+    memory: Memory
+    /// The submission that reads it last. `u64.MAX` while its list is still open.
+    serial: u64
+}
+
+/// One set of a pipeline: how many of each resource, and the objects made for that shape.
+@derive(Copy)
+priv struct SetUse {
+    stages: u32 = 0
+    samplers: u32 = 0, textures: u32 = 0, buffers: u32 = 0, uniforms: u32 = 0
+    /// Its place in `Card.shapes`.
+    shape: u64 = 0
+    layout: u64 = 0
+    template: u64 = 0
+    /// Where in C memory `layout` is written, which is how Vulkan wants it.
+    layout_at: u64 = 0
+}
+
+@derive(Copy)
+priv struct Pipe {
+    raw: u64, layout: u64, uses: [SetUse; 4], sets: u64, compute: bool
+    /// Vertex buffers it reads.
+    slots: u32 = 0
+    /// Its place in `Card.names`.
+    name: u64
+}
+
+priv enum Trash {
+    Buffer(Memory)
+    Image { raw: u64, place: Option<Place>, views: Vec<u64> }
+    Sampler(u64)
+    Pipeline(u64)
+}
+
+/// Something dropped that the GPU may still use.
+priv struct Garbage {
+    what: Trash
+    /// When it was dropped, on the clock that also dates lists.
+    born: u64
+    /// The submission after which nothing uses it. `.None` while a list from before the drop is open.
+    after: Option<u64> = .None
+    /// The place in its table that is free again afterwards. Lists that used it end with a barrier for it.
+    row: Option<u64> = .None
+}
+
+priv struct Card {
+    /// The number of the device. 0 once it is closed.
+    key: u64
+    /// The bits of `gpu.OWNER` in all its numbers.
+    bits: u64
+    o: Opened
+    /// The driver gave up on it, or it was silent for too long. Every call fails with `LOST` from then on.
+    lost: bool = false
+    /// The driver itself said so.
+    gone: bool = false
+    /// `tell` has written down why.
+    told: bool = false
+    /// The names of the pipelines' shaders, and the texts of the last marks.
+    names: Vec<str> = []
+    marks: Vec<str> = []
+    marked: u64 = 0
+    blocks: Vec<Block> = []
+    buffers: Table<Memory>
+    images: Table<Image>
+    samplers: Table<u64>
+    pipes: Table<Pipe>
+    stagers: Table<Stager>
+    reads: Table<Memory>
+    shapes: Vec<SetUse> = []
+    /// Pipeline layouts by the shapes of their sets.
+    layouts: Vec<([u64; 4], u64)> = []
+    lists: Vec<List> = []
+    garbage: Vec<Garbage> = []
+    /// New images on their way from no layout to rest, for the next submission. A barrier names its image by
+    /// the driver's number, so it is right for an image that was dropped before that submission too.
+    births: Vec<ImageBarrier> = []
+    /// New buffers that the next submission fills with zeros, by the driver's number.
+    blanks: Vec<u64> = []
+    screens: Vec<Screen> = []
+    /// The windows that it draws into, by the number that `platform.attach` gave, and the surface of each.
+    windows: Vec<(u64, u64)> = []
+    /// Lists time their groups from now on.
+    timing: bool = false
+    /// The times that nobody took yet, and the submission they are of.
+    times: Vec<gpu.GroupTime> = []
+    timed: u64 = 0
+    /// Every pass is submitted by itself and waited for.
+    step: bool = false
+    /// With `step`, the pass after which the card was lost.
+    culprit: str = ""
+    clock: u64 = 0
+    /// The semaphore that counts submissions, the last one made, and the last one known to be done.
+    counter: u64 = 0
+    sent: u64 = 0
+    done: u64 = 0
+    pad: Pad
+}
+
+priv struct State {
+    /// The first one is `nobody`.
+    cards: Vec<Card>
+    /// How many devices each place had.
+    turns: Vec<u64> = [0]
+    /// What was said about all of them. It is there once a card was asked for.
+    messages: Option<Messages> = .None
+}
+
+priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex<State>(State { cards: [nobody()] }) }
+
+/// A device that is still open may send messages, so then their memory stays.
+priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) needs { System } {
+    std.sync.Shared.release_mutex_with(move held) { move s =>
+        if s.messages is .Some(m) && !s.cards.any({ c => c.key != 0 }) { System.free(Address { raw: m.at }) }
+    }
+}
+
+/// Opens a card for the layer.
+priv fn open_card(mut s: State, how: platform.GpuOptions) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+    let messages = if s.messages is .Some(m) { m } else { Messages.open()? }
+    s.messages = .Some(messages)
+    let step = how.debug || how.step
+    welcome(mut s, open(messages, Options { debug: how.debug, trace: step, step })?)?
+}
+
+/// What a number of a closed device finds: a card that is lost and has nothing.
+priv fn nobody() -> Card { Card { key: 0, bits: TAG, o: Opened {}, lost: true, told: true, pad: Pad { at: Address { raw: 0 } }, buffers: table(TAG), images: table(TAG), samplers: table(TAG), pipes: table(TAG), stagers: table(TAG), reads: table(TAG) } }
+
+/// So many devices may be open at once, and each of their places serves so many of them, one after another. Together
+/// with `TAG` that fills the bits of `gpu.OWNER`: 6 for the place and 9 for the turn. A turn above 383 would look like a
+/// surface.
+const PLACES: u64 = 64
+const TURNS: u64 = 383
+
+/// Takes over what `open` made, and gives the number of the device.
+priv fn welcome(mut s: State, opened: u64) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+    let at = for i in 1..s.cards.len() { if s.cards[i].key == 0 && s.turns[i] < TURNS { break i } } else { s.cards.len() }
+    if at == PLACES {
+        let c = adopt(opened, TAG)?
+        close_card(mut c)
+        fail gpu.Error { what: "open the GPU", why: "this program has too many of them open, or has opened too many already. Keep one open instead of opening one each time" }
+    }
+    if at == s.turns.len() { s.turns.push(0) }
+    s.turns[at] += 1
+    let card = adopt(opened, TAG | (s.turns[at] << 54) | (at << 48))?
+    let key = card.key
+    if at < s.cards.len() { s.cards[at] = move card } else { s.cards.push(move card) }
+    key
+}
+
+/// The place of an open device.
+priv fn card_of(s: State, device: u64) -> u64 { if s.cards[card_in(device)].key == device { card_in(device) } else { 0 } }
+
+/// The place of the device that a list, a pass or a resource belongs to.
+priv fn card_in(id: u64) -> u64 { (id >> 48) & (PLACES - 1) }
+
+/// `opened` is what `open` gave, and `owner` the bits for all numbers. When it fails, nothing of `opened` is left.
+priv fn adopt(opened: u64, owner: u64) -> Card needs { System, Vk, Guarded } fails { gpu.Error } {
+    let o = read_opened(opened)
+    let pad = pad_open() catch { gpu.Error { what, why } => {
+        Vk.destroy_device(o.device, 0)
+        close_instance(o)
+        System.free(plain(opened))
+        fail gpu.Error { what, why }
+    } }
+    let c = Card {
+        key: owner | opened, bits: owner, o, pad: move pad, step: o.step != 0
+        buffers: table(owner), images: table(owner), samplers: table(owner), pipes: table(owner), stagers: table(owner), reads: table(owner)
+    }
+    let kind = System.put_semaphore_type(room(mut c.pad, 32), SemaphoreType {}, size(32))
+    let made = Vk.create_semaphore(o.device, SemaphoreInfo { next: kind.raw }, 0, mut c.counter)
+    if made < 0 {
+        c.counter = 0
+        close_card(mut c)
+        check(made, "open the GPU")?
+    }
+    c
+}
+
+/// Notes a result. A lost device stays lost.
+priv fn heed(mut c: Card, result: i32, what: str) fails { gpu.Error } {
+    note_loss(mut c, result)
+    check(result, what)?
+}
+
+priv fn note_loss(mut c: Card, result: i32) {
+    if result == -4 {
+        c.lost = true
+        c.gone = true
+    }
+}
+
+/// Fails when the device is lost, before Vulkan is asked at all.
+priv fn alive(c: Card, what: str) fails { gpu.Error } { if c.lost { fail gpu.Error { what: what.clone(), why: gpu.LOST } } }
+
+/// Why something is not there: it was released, or it is of another device, which a layer has kept.
+priv fn why_gone(c: Card, id: u64, released: str) -> str { if gpu.same_gpu(id, c.bits) { released.clone() } else { gpu.CLOSED.clone() } }
+
+/// Refuses a list because of something that is not there.
+priv fn miss(mut c: Card, at: u64, what: str, id: u64, released: str) {
+    let why = why_gone(c, id, released)
+    spoil(mut c.lists[at], what, why)
+}
+
+priv fn facts_of(c: Card, id: u64) -> Option<Facts> { if row_of(c.images, id) is .Some(i) { .Some(c.images.rows[i].value.facts) } else { .None } }
+priv fn buffer_of(c: Card, id: u64) -> Option<Memory> { if row_of(c.buffers, id) is .Some(i) { .Some(c.buffers.rows[i].value) } else { .None } }
+
+/// Asks how far the GPU has come.
+priv fn refresh(mut c: Card) needs { Vk } {
+    if c.lost { return }
+    let value: u64 = 0
+    let result = Vk.semaphore_value(c.o.device, c.counter, mut value)
+    note_loss(mut c, result)
+    if result >= 0 && value != 0xFFFF_FFFF_FFFF_FFFF { c.done = std.num.max(c.done, value) }
+}
+
+/// Waits for a submission. False when the device was lost, or when the card finished nothing at all for 20
+/// seconds. A long queue of work may take longer than that. A number that was never submitted would never come, so
+/// it counts as the last one that was.
+priv fn wait_for(mut c: Card, serial: u64) -> bool needs { System, Vk } {
+    if c.lost { return false }
+    let last = std.num.min(serial, c.sent)
+    if c.done >= last { return true }
+    pad_reset(mut c.pad)
+    let which = System.put_u64(room(mut c.pad, 8), [c.counter], size(8))
+    let value = System.put_u64(room(mut c.pad, 8), [last], size(8))
+    let silent: u32 = 0
+    while silent < 10 {
+        let result = Vk.wait_semaphores(c.o.device, SemaphoreWait { semaphores: which.raw, values: value.raw }, 2_000_000_000)
+        if result == 0 {
+            c.done = last
+            return true
+        }
+        // 2 says that the time is over. Anything else is a failure.
+        if result != 2 {
+            note_loss(mut c, result)
+            break
+        }
+        let before = c.done
+        refresh(mut c)
+        if c.lost { break }
+        silent = if c.done > before { 0 } else { silent + 1 }
+    }
+    c.lost = true
+    false
+}
+
+/// Puts something away until nothing uses it.
+priv fn discard(mut c: Card, move what: Trash, row: Option<u64> = .None) {
+    c.clock += 1
+    let born = c.clock
+    c.garbage.push(Garbage { what: move what, born, row })
+}
+
+/// Frees what the GPU is done with. With `all`, everything.
+priv fn collect(mut c: Card, all: bool) needs { Vk } {
+    if c.garbage.is_empty() { return }
+    let oldest = std.u64.MAX
+    for l in c.lists { if l.open { oldest = std.num.min(oldest, l.born) } }
+    let left: Vec<Garbage> = []
+    let old = std.mem.replace(mut c.garbage, [])
+    for g in move old {
+        if g.after is .None && g.born < oldest {
+            g.after = .Some(c.sent)
+            // No list can use it any more. What it would still get at its first submission would touch it after this one.
+            forget(mut c, g.what)
+        }
+        let ready = if g.after is .Some(n) { n <= c.done } else { false }
+        if all || ready {
+            if all { forget(mut c, g.what) }
+            if g.row is .Some(i) { if g.what is .Buffer(_) { c.buffers.free.push(i) } else { c.images.free.push(i) } }
+            destroy_trash(mut c.blocks, c.o.device, g.what)
+        } else { left.push(move g) }
+    }
+    c.garbage = left
+}
+
+/// Something that goes before its first submission needs no first barrier and no zeros.
+priv fn forget(mut c: Card, t: Trash) {
+    match t {
+        .Buffer(m) => {
+            let old = std.mem.replace(mut c.blanks, [])
+            for raw in old { if raw != m.raw { c.blanks.push(raw) } }
+        }
+        .Image { raw, .. } => {
+            let old = std.mem.replace(mut c.births, [])
+            for b in old { if b.image != raw { c.births.push(b) } }
+        }
+        _ => {}
+    }
+}
+
+priv fn destroy_trash(mut blocks: Vec<Block>, device: u64, t: Trash) needs { Vk } {
+    match t {
+        .Buffer(m) => {
+            Vk.destroy_buffer(device, m.raw, 0)
+            release(mut blocks, device, m.place)
+        }
+        .Image { raw, place, views } => {
+            for v in views { Vk.destroy_view(device, v, 0) }
+            if place is .Some(p) {
+                Vk.destroy_image(device, raw, 0)
+                release(mut blocks, device, p)
+            }
+        }
+        .Sampler(x) => Vk.destroy_sampler(device, x, 0)
+        .Pipeline(x) => Vk.destroy_pipeline(device, x, 0)
+    }
+}

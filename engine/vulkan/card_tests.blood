@@ -1,0 +1,175 @@
+/// The backend on the real card, through the platform. Like every test on the card, they need `BLOODSACK_GPU=vulkan` in the
+/// environment and do nothing without it. `everywhere.py` runs them one at a time and looks at the driver's log.
+///
+/// Each runs in a process where nothing has turned Direct3D's debug layer on: NVIDIA's Vulkan driver 621.47 shows windows
+/// through a Direct3D device of its own, and that layer would stop the program.
+namespace vulkan
+
+/// Pictures reach the window, which changes its size, is taken back, and is given again.
+test "the native backend shows pictures, follows the window's size, and takes a window twice" {
+    provide { std.sys.Host, platform.Plain, Backend, gpu.Checked } {
+        if !asked() { return }
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let window = platform.Window.open(p, "bloodsack native surface test", 320, 200, hidden: true)?
+        defer window.close()
+        let g = platform.open_gpu(p, backend: .NativeVulkan, debug: true, or_sdl: false)?
+        defer g.close()
+        let devices = platform.Devices.new()
+        let t = g.texture(gpu.TextureSpec { width: 64, height: 64, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for vsync in [true, false] {
+            let surface = platform.attach(g, window, vsync)?
+            for size_ in [(320u32, 200u32), (400, 240)] {
+                window.set_size(size_.0, size_.1)
+                let _ = p.pump(mut devices)
+                let shown: u64 = 0
+                // More than the swapchain has pictures, so every one comes back and is used again.
+                for _ in 0..5 {
+                    let c = g.commands()?
+                    c.render([gpu.ColorTarget { texture: t, clear: .Some([0.2, 0.4, 0.6, 1.0]) }]).end()
+                    if c.next_picture(surface) is .Some(screen) {
+                        assert (screen.width, screen.height) == window.pixels() && screen.format == surface.format
+                        c.blit(t, screen)
+                        shown += 1
+                    }
+                    c.submit()?
+                }
+                assert shown == 5
+            }
+            platform.detach(g, window)
+        }
+        assert p.complaints() == []
+    }
+}
+
+/// A box, an image and a window that grows.
+@derive(sack.World)
+struct Yard {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub frames: u32 = 0
+}
+
+impl sack.Game for Yard {
+    fn start(mut cx: sack.Ctx) -> Yard {
+        cx.window.size = math.Vec2.new(320.0, 200.0)
+        Yard {}
+    }
+    fn update(mut w: Yard, mut cx: sack.Ctx) {
+        w.frames += 1
+        if w.frames == 6 { cx.window.size = math.Vec2.new(400.0, 240.0) }
+    }
+    fn draw(w: Yard, mut cx: sack.Ctx) {
+        cx.scene.look(math.Vec3.new(0.0, 2.0, 5.0), math.Vec3.ZERO)
+        cx.scene.sun(math.Vec3.new(-0.7, -1.0, -0.5))
+        cx.scene.model(sack.BOX, sack.Transform3 {})
+        if w.frames >= 2 { cx.scene.draws2.push(sack.Draw2 { look: .Image(cx.scene.image(sack.Image { path: "poster" })), pos: math.Vec2.new(40.0, 40.0) }) }
+    }
+}
+
+fn poster() -> image.Image { image.Image { w: 64, h: 64, pixels: [(i % 251).to_u8() for i in 0..16384u32] } }
+
+/// Lists of work before the first frame.
+const OPENING: u64 = 6
+
+/// The loss is pretended, because no Vulkan device can be taken away without harm to other programs.
+@timeout(ms: 120000)
+test "a game loses the card three times, and its last picture is the same" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, platform.Loader, platform.Sdl, platform.SdlGpu, Libraries } {
+        if !asked() { return }
+        let dir = std.r#test.TempDir.with_prefix("lost")?
+        defer dir.close()?
+        let png = dir.join("end.png")?
+        let none: Vec<gpu.Loss> = []
+        let pictures: Vec<Vec<u8>> = []
+        for plan in [none, [gpu.Loss { submits: OPENING + 1 }, gpu.Loss { submits: OPENING + 1, calls: 50 }, gpu.Loss { submits: OPENING + 2 }]] {
+            provide { std.sys.Stdio.Capture, platform.SdlDriver, platform.Careful, Beside, gpu.Losing(plan), render.Engine } {
+                let how = platform.DesktopOptions {
+                    frames: 12, hidden: true, after_loss: platform.AfterLoss { go_on: true }, png: png.clone(), pictures: [platform.Picture { path: "poster", image: poster() }]
+                    gpu: platform.GpuOptions { backend: .NativeVulkan, or_sdl: false }
+                }
+                let error = try {
+                    provide { platform.Desktop(how) } { sack.run<Yard>()? }
+                    ""
+                } catch {
+                    platform.Error { what, why } => "could not $what: $why"
+                    sack.HostError { why } => why.clone()
+                }
+                let log = std.sys.Stdio.CaptureControl.stderr_text() ?? "not text"
+                assert error == "" && gpu.Losses.count() == plan.len() && log.lines().len() == plan.len()
+            }
+            pictures.push(std.sys.Fs.read(png)?)
+        }
+        assert pictures[0].len() > 1000 && pictures[0] == pictures[1]
+    }
+}
+
+const PICTURE: gpu.TextureSpec = gpu.TextureSpec { width: 4, height: 4, uses: gpu.TextureUse { sampled: true, target: true } }
+
+/// What a layer may keep between two frames.
+linear struct Stowed { buffer: gpu.Buffer, texture: gpu.Texture, sampler: gpu.Sampler, staging: gpu.Staging, read: gpu.Download, late: gpu.Download }
+
+fn keep(mut g: gpu.Gpu) -> Stowed needs { gpu.Driver } fails { gpu.Error } {
+    let buffer = g.buffer(64, vertex: true, index: true, indirect: true, storage: true, compute_write: true)?
+    let (texture, sampler) = (g.texture(PICTURE)?, g.sampler()?)
+    let staging = g.staging(1024)?
+    errdefer g.release_staging(move staging)
+    // The card goes between an upload and its `flush`.
+    staging.bytes(g, buffer, 0, [1, 2, 3, 4])
+    let read = g.download(buffer, 0, 16)?
+    errdefer { let _ = try read.take(g) }
+    Stowed { buffer, texture, sampler, staging: move staging, read: move read, late: g.download(buffer, 0, 16)? }
+}
+
+@timeout(ms: 60000)
+test "what a layer kept from a lost card does no harm to the next one" {
+    provide { std.sys.Host, platform.Plain, Backend, gpu.Losing([gpu.Loss { submits: 1 }]) } {
+        if !asked() { return }
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)?
+        let kept = move try keep(mut g)
+        for _ in 0..100 { if !g.lost() { match move try g.commands() { .Ok(c) => { let _ = try c.submit() }, .Err(_) => {} } } }
+        let lost = g.lost()
+        g.close()
+        let next = match move try platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false) { .Ok(next) => move next, .Err(_) => gpu.Gpu.none() }
+        defer next.close()
+        let Stowed { buffer: b, texture: t, sampler: s, staging, read, late } = move kept?
+        let ready = read.ready(next) && late.ready(next)
+        let (first, second) = (try read.take(next), try late.take(next))
+        defer next.release_staging(move staging)
+        assert lost && ready && first.err() == .Some(gpu.Error { what: "read back 16 bytes", why: gpu.LOST }) && second.is_err()
+        assert (try next.read_buffer(b, 0, 16)).err() is .Some(e) && e.why == gpu.CLOSED
+        assert (try next.read_texture(t)).err() is .Some(e) && e.why == gpu.CLOSED
+        // Things of the new card in the places where the old ones lay.
+        let own = next.buffer(64, vertex: true, index: true, indirect: true, storage: true, compute_write: true)?
+        let to = next.texture(PICTURE)?
+        let smooth = next.sampler()?
+        next.release_buffer(b)
+        next.release_texture(t)
+        for k in 0..8 {
+            let c = next.commands()?
+            if k == 0 { c.blit(t, to) }
+            if k == 1 { c.make_mips(t) }
+            if k == 2 { c.copy_buffer(b, own, 16) }
+            if k == 3 { c.compute([], [b]).end() }
+            if k > 3 {
+                let pass = c.render([gpu.ColorTarget { texture: to, clear: .Some([0.0, 0.0, 0.0, 1.0]) }])
+                if k == 4 { pass.textures([gpu.Sampled { texture: t, sampler: smooth }]) }
+                if k == 5 { pass.textures([gpu.Sampled { texture: to, sampler: s }]) }
+                if k == 6 { pass.vertices([b]) }
+                if k == 7 { pass.indices(b) }
+                pass.end()
+            }
+            assert (try c.submit()).err() is .Some(e) && e.why == gpu.CLOSED
+        }
+        let c = next.commands()?
+        staging.bytes(next, own, 0, [5, 6, 7, 8])
+        staging.flush(next, mut c)
+        assert (try c.submit()).err() == .Some(gpu.Error { what: "map staging memory", why: gpu.CLOSED })
+        // The new card's own things are all there.
+        let c = next.commands()?
+        c.copy_buffer(own, own, 0)
+        c.submit_and_wait(next)?
+        assert next.read_buffer(own, 0, 16)?.len() == 16 && !next.lost() && p.complaints() == []
+    }
+}

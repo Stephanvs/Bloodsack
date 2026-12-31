@@ -16,7 +16,10 @@ pub const WEAK_CARD: u64 = 0xEAC
 pub fn simulated_surface(format: Format = Format.Bgra8Srgb) -> Surface { Surface.adopt(1, format) }
 
 priv struct Heap {
-    next: u64 = 1
+    /// The last number of each GPU, by its bits of `OWNER`.
+    last: Map<u64, u64> = Map.new()
+    /// The staging memory that an address is in, by the number that `map` counts up.
+    open: Map<u64, u64> = Map.new()
     buffers: Map<u64, Vec<u8>> = Map.new()
     staging: Map<u64, Vec<u8>> = Map.new()
     clock: u64 = 0
@@ -29,18 +32,22 @@ priv struct Heap {
     reads: Map<u64, (Vec<u8>, u64)> = Map.new()
 }
 
-priv fn Heap.id(mut h: Heap) -> u64 {
-    h.next += 1
-    h.next
+/// The next number for something of the GPU that `of` is of. Each GPU counts from the start, as addresses come again
+/// when something is freed. `simulated` and the others without bits of their own share one count.
+priv fn Heap.id(mut h: Heap, of: u64) -> u64 {
+    let n = (h.last.lookup(of & OWNER) ?? 1) + 1
+    let _ = h.last.put(of & OWNER, n)
+    of & OWNER | n
 }
 
 priv fn Heap.give_back(mut h: Heap) { for id in move std.mem.take(mut h.dropped) { let _ = h.textures.remove(id) } }
 
 priv fn drop_heap(move held: std.sync.Shared<std.sync.Mutex<Heap>>) { std.sync.Shared.release_mutex(move held) }
 
-/// Staging memory `id` is at address `id << 32`, so an address says which one it is in.
+/// The `n`th mapping starts at address `n << 32`, so an address says which staging memory it is in, also when two GPUs
+/// are open.
 priv fn Heap.put(mut h: Heap, at: u64, data: [u8]) {
-    let id = at >> 32
+    let id = h.open.lookup(at >> 32) ?? 0
     let from_ = at & 0xFFFF_FFFF
     let _ = h.staging.modify(id) { mut room => for i in 0..data.len() { room[from_ + i] = data[i] } }
 }
@@ -81,16 +88,16 @@ pub layer Memory: Driver {
     /// Memory stays. `Losing` pretends the opposite.
     fn lost(_device: u64) -> bool { false }
 
-    fn make_buffer(_device: u64, bytes: u32, _uses: BufferUse) -> u64 {
+    fn make_buffer(device: u64, bytes: u32, _uses: BufferUse) -> u64 {
         std.sync.Shared.with_mutex(held) { mut h =>
-            let id = h.id()
+            let id = h.id(device)
             h.buffers.insert(id, Vec.filled(bytes.to_u64(), 0))
             id
         }
     }
     fn make_texture(device: u64, spec: TextureSpec) -> u64 fails { Error } {
         let id = std.sync.Shared.with_mutex(held) { mut h =>
-            let id = h.id()
+            let id = h.id(device)
             let used: u64 = 0
             for n in h.textures.values() { used += n }
             let more = spec.width.to_u64() * spec.height.to_u64() * spec.layers.to_u64() * spec.samples.to_u64() * spec.format.bytes().to_u64()
@@ -102,12 +109,12 @@ pub layer Memory: Driver {
         if id == 0 { fail Error { what: "make a ${spec.width} by ${spec.height} ${spec.format} texture", why: "out of memory" } }
         id
     }
-    fn make_sampler(_device: u64, _spec: SamplerSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
-    fn make_pipeline(_device: u64, _spec: GraphicsSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
-    fn make_compute(_device: u64, _shader: Shader) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
-    fn make_staging(_device: u64, bytes: u32) -> u64 {
+    fn make_sampler(device: u64, _spec: SamplerSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id(device) } }
+    fn make_pipeline(device: u64, _spec: GraphicsSpec) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id(device) } }
+    fn make_compute(device: u64, _shader: Shader) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id(device) } }
+    fn make_staging(device: u64, bytes: u32) -> u64 {
         std.sync.Shared.with_mutex(held) { mut h =>
-            let id = h.id()
+            let id = h.id(device)
             h.staging.insert(id, Vec.filled(bytes.to_u64(), 0))
             id
         }
@@ -121,7 +128,13 @@ pub layer Memory: Driver {
         }
     }
 
-    fn map(_device: u64, staging: u64) -> u64 { staging << 32 }
+    fn map(_device: u64, staging: u64) -> u64 {
+        std.sync.Shared.with_mutex(held) { mut h =>
+            let n = h.open.len() + 1
+            let _ = h.open.put(n, staging)
+            n << 32
+        }
+    }
     fn put_bytes(at: u64, data: [u8]) { std.sync.Shared.with_mutex(held) { mut h => h.put(at, data) } }
     fn put_f32(at: u64, data: [f32]) {
         let raw: Vec<u32> = Vec.with_capacity(data.len())
@@ -138,9 +151,9 @@ pub layer Memory: Driver {
     }
     fn read_texture(_device: u64, t: Texture, mip: u32, _layer: u32) -> Vec<u8> { Vec.filled(mip_bytes(t, mip), 0) }
 
-    fn start_read(_device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading {
+    fn start_read(device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading {
         std.sync.Shared.with_mutex(held) { mut h =>
-            let id = h.id()
+            let id = h.id(device)
             let data = if h.buffers.get_view(b.raw) is .Some(all) { all.view_of()[offset.to_u64()..(offset + bytes).to_u64()].to_vec() } else { Vec.filled(bytes.to_u64(), 0) }
             let at = h.submits
             h.reads.insert(id, (data, at))
@@ -154,14 +167,14 @@ pub layer Memory: Driver {
         std.sync.Shared.with_mutex(held) { mut h => if h.reads.remove(r.fence) is .Some(x) { x.0.clone() } else { [] } }
     }
 
-    fn begin(_device: u64) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn begin(device: u64) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id(device) } }
     fn submit(_device: u64, _c: u64, _wait: bool) {
         std.sync.Shared.with_mutex(held) { mut h =>
             h.submits += 1
             h.give_back()
         }
     }
-    fn lend_picture(_c: u64, _surface: u64) -> Option<Lent> { .Some(Lent { texture: std.sync.Shared.with_mutex(held) { mut h => h.id() }, width: 1280, height: 720 }) }
+    fn lend_picture(c: u64, _surface: u64) -> Option<Lent> { .Some(Lent { texture: std.sync.Shared.with_mutex(held) { mut h => h.id(c) }, width: 1280, height: 720 }) }
     fn copy_in(_c: u64, staging: u64, buffers: [BufferCopy], _textures: [TextureCopy]) {
         std.sync.Shared.with_mutex(held) { mut h => for b in buffers { h.upload(staging, b) } }
     }
@@ -175,10 +188,12 @@ pub layer Memory: Driver {
     fn blit(_c: u64, _from: Texture, _to: Texture) {}
     fn uniform_f32(_c: u64, _stage: Stage, _slot: u32, _data: [f32]) {}
     fn uniform_u32(_c: u64, _stage: Stage, _slot: u32, _data: [u32]) {}
+    fn time_groups(_device: u64, _on: bool) {}
+    fn group_times(_device: u64) -> Vec<GroupTime> { [] }
     fn group(_c: u64, _name: str) {}
     fn end_group(_c: u64) {}
 
-    fn begin_render(_c: u64, _colors: [ColorTarget], _depth: Option<DepthTarget>) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn begin_render(c: u64, _colors: [ColorTarget], _depth: Option<DepthTarget>) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id(c) } }
     fn bind(_p: u64, _x: Pipeline) {}
     fn viewport(_p: u64, _x: f32, _y: f32, _w: f32, _h: f32) {}
     fn scissor(_p: u64, _x: i32, _y: i32, _w: i32, _h: i32) {}
@@ -192,7 +207,7 @@ pub layer Memory: Driver {
     fn draw_indirect(_p: u64, _args: Buffer, _indexed: bool, _count: u32, _offset: u32) {}
     fn end_render(_p: u64) {}
 
-    fn begin_compute(_c: u64, _textures: [TextureWrite], _buffers: [Buffer]) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id() } }
+    fn begin_compute(c: u64, _textures: [TextureWrite], _buffers: [Buffer]) -> u64 { std.sync.Shared.with_mutex(held) { mut h => h.id(c) } }
     fn bind_compute(_p: u64, _x: ComputePipeline) {}
     fn dispatch(_p: u64, _x: u32, _y: u32, _z: u32) {}
     fn dispatch_indirect(_p: u64, _args: Buffer, _offset: u32) {}

@@ -1,0 +1,1150 @@
+/// A Vulkan in memory that draws nothing. It stands in for the driver, so the backend can be tried without a card, with
+/// drivers that lack something, and with a card that goes at any moment.
+///
+/// What always holds, and what it writes down when it does not:
+///
+/// - Nothing goes, and no memory goes, while a submission that uses it may still run. Nothing goes twice.
+/// - A submission uses only what is there. Nothing is left when the device closes.
+/// - Commands are recorded only between the beginning and the end of a list, and a list starts over only once it is done.
+///   Draws are inside of a pass, and copies, barriers and dispatches outside.
+/// - A set changes only while no submission uses it. What a draw or a dispatch reads is bound, and bound for a pipeline
+///   that agrees about it. A pipeline agrees with the pass about colours, depth and samples.
+/// - Two things never lie in the same memory. What a list reads from memory that the processor wrote stays as it was
+///   until the card is done with the list.
+/// - Everything is used only for what it was made for, and only as far as it goes. Two copies to one place have a barrier
+///   between them.
+/// - Every part of an image is in the layout that a command or a shader expects, in the order in which work is submitted.
+/// - A semaphore is signalled once and waited for once. A picture of a window is shown after it was lent, and in the
+///   layout for showing.
+/// - The clock is read only where it was reset and taken.
+///
+/// It does not check whether a barrier waits for the right stages and makes the right kind of access visible, except
+/// between two copies. `judge.py` does that for the same games, and by more rules than these.
+namespace vulkan
+
+/// What the computer has.
+struct Machine {
+    api: u32 = 0x403000
+    /// A loader of version 1.0, which has no function for its version.
+    old_loader: bool = false
+    surface: bool = true
+    swapchain: bool = true
+    float16: bool = true
+    /// A feature that is missing: of which version, 10, 11, 12 or 13, and its place in the list.
+    lacks: Option<(u32, u64)> = .None
+    /// The flags of each kind of memory.
+    kinds: Vec<u32> = [1, 6, 14]
+    /// The call that is refused for want of memory, counted from 1. 0 refuses none.
+    refused: u64 = 0
+    /// The next room for clock readings cannot be made.
+    no_clock: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Sort { Plain, Outside, Device, Buffer, Image, View, Sampler, Memory, Pipeline, Set, Commands, Semaphore, Chain }
+
+@derive(Copy, Eq)
+enum Phase { Fresh, Open, Ended, Sent }
+
+/// A change of layout, or a look at an image that must be in one.
+@derive(Copy)
+struct Act { image: u64, range: Range, from_: u32, to: Option<u32> = .None }
+
+/// A set as it is bound, and the pipeline layout that it was bound with.
+@derive(Copy)
+struct Held { set: u64 = 0, layout: u64 = 0 }
+
+struct Thing {
+    sort: Sort
+    alive: bool = true
+    /// The last submission that uses it.
+    used: u64 = 0
+    bytes: u64 = 0
+    memory: u64 = 0
+    at: u64 = 0
+    kind_of_memory: u32 = 0
+    /// What it is made of: the image of a view, what a set holds, what a list uses, the pictures of a swapchain.
+    refs: Vec<u64> = []
+    pool: u64 = 0
+    range: Range = Range {}
+    mips: u32 = 1
+    layouts: Vec<u32> = []
+    shown: bool = false
+    /// A surface that the system took away.
+    gone: bool = false
+    phase: Phase = Phase.Fresh
+    acts: Vec<Act> = []
+    looks: Vec<Watch> = []
+    /// What a list has bound: four sets for drawing and four for compute, and a pipeline for each.
+    held: [Held; 8] = [Held {}; 8]
+    pipes: [u64; 2] = [0; 2]
+    /// The layout of a set or a pipeline. A layout of a pipeline has those of its sets in `refs`, and that of a set has
+    /// the number of its bindings in `bytes`.
+    layout: u64 = 0
+    /// The views in a set, with their layouts.
+    seen: Vec<(u64, u32)> = []
+    signalled: bool = false
+    lent: Vec<bool> = []
+    /// What an image or a buffer was made for, and an image's format, samples and size.
+    usage: u32 = 0
+    format: u32 = 0
+    samples: u32 = 1
+    size: [u32; 3] = [0; 3]
+    /// The kinds of the bindings of a layout, and the formats that a pipeline or an open pass draws into: how many colours,
+    /// that of depth, and the colours.
+    kinds: Vec<u64> = []
+    /// A list with an open pass.
+    inside: bool = false
+    /// Where the copies of a list went since the last barrier: what, which part, from where to where.
+    copied: Vec<(u64, u64, u64, u64)> = []
+    /// What a list does with clocks: which, from where, how many, and whether it resets them. Of a clock itself, each
+    /// reading: 0, reset 1, taken 2.
+    clocks: Vec<(u64, u64, u64, bool)> = []
+    taken: Vec<u8> = []
+}
+
+/// The number of the first thing. Sizes and flags are never as large.
+const BASE: u64 = 1 << 40
+
+/// Bytes that a list reads from memory of the processor, and a sum of what lay there when that was recorded.
+@derive(Copy)
+struct Watch { serial: u64, address: u64, bytes: u64, sum: u64, what: u64 }
+
+/// How much really came to the card.
+@derive(Copy, Show)
+struct Tally { lists: u64 = 0, draws: u64 = 0, copies: u64 = 0, pictures: u64 = 0, dropped: u64 = 0 }
+
+struct World {
+    machine: Machine
+    things: Vec<Thing> = []
+    sent: u64 = 0
+    done: u64 = 0
+    lost: bool = false
+    faults: Vec<str> = []
+    tally: Tally = Tally {}
+    watches: Vec<Watch> = []
+    /// One in so many calls that need memory is refused. 0 refuses none.
+    scarce: u64 = 0
+    asked: u64 = 0
+    /// Both sides of every window.
+    side: u32 = 64
+    chance: u64 = 1
+}
+
+fn open_world(m: Machine) -> std.sync.Shared<std.sync.Mutex<World>> { std.sync.Shared.new_mutex(World { machine: m.clone() }) }
+fn close_world(move held: std.sync.Shared<std.sync.Mutex<World>>) { std.sync.Shared.release_mutex(move held) }
+
+fn World.fault(mut w: World, line: str) { if w.faults.len() < 20 { w.faults.push(line.clone()) } }
+fn World.is_thing(w: World, x: u64) -> bool { x >= BASE && x < BASE + w.things.len() }
+fn World.name(w: World, x: u64) -> str { if w.is_thing(x) { "${w.things[x - BASE].sort} ${x - BASE}" } else { "nothing" } }
+/// 0 to `n - 1`.
+fn World.dice(mut w: World, n: u64) -> u64 {
+    w.chance = next_chance(w.chance)
+    w.chance % n
+}
+fn next_chance(x: u64) -> u64 {
+    let v = x
+    v ^= v << 13
+    v ^= v >> 7
+    v ^= v << 17
+    v
+}
+
+/// Whether the driver refuses a call for want of memory.
+fn World.refuses(mut w: World) -> bool {
+    w.asked += 1
+    w.asked == w.machine.refused || (w.scarce > 0 && !w.lost && w.dice(w.scarce) == 0)
+}
+
+fn World.make(mut w: World, sort: Sort) -> u64 {
+    w.things.push(Thing { sort })
+    BASE + w.things.len() - 1
+}
+
+fn World.destroy(mut w: World, x: u64) {
+    if x == 0 { return }
+    if !w.is_thing(x) { return w.fault("something was destroyed that was never made") }
+    let name = w.name(x)
+    let t = x - BASE
+    if !w.things[t].alive { return w.fault("$name was destroyed twice") }
+    if w.things[t].used > w.done && !w.lost { w.fault("$name was destroyed while submission ${w.things[t].used} uses it, and the card is at ${w.done}") }
+    w.things[t].alive = false
+    if w.sent > w.done && w.things[t].used > 0 { w.tally.dropped += 1 }
+    // Lists and sets go with their pool.
+    for i in 0..w.things.len() {
+        if w.things[i].pool != x || !w.things[i].alive { continue }
+        if w.things[i].used > w.done && !w.lost { w.fault("$name was destroyed while submission ${w.things[i].used} uses ${w.name(i + BASE)}") }
+        w.things[i].alive = false
+    }
+}
+
+fn World.close(mut w: World, device: u64) {
+    w.things[device - BASE].alive = false
+    // It does not know which of several devices a thing belongs to, so the last one answers for all.
+    if w.things.any({ t => t.alive && t.sort == .Device }) { return }
+    for i in 0..w.things.len() { if w.things[i].alive && w.things[i].sort != .Outside { w.fault("${w.name(i + BASE)} is left when the device closes") } }
+}
+
+fn World.bind(mut w: World, x: u64, memory: u64, at: u64) {
+    let end = at + w.things[x - BASE].bytes
+    if end > w.things[memory - BASE].bytes { w.fault("${w.name(x)} does not fit into its memory") }
+    for i in 0..w.things.len() {
+        let t = w.things[i].memory == memory && w.things[i].alive && w.things[i].at < end && at < w.things[i].at + w.things[i].bytes
+        if t { w.fault("${w.name(x)} lies where ${w.name(i + BASE)} is") }
+    }
+    w.things[x - BASE].memory = memory
+    w.things[x - BASE].at = at
+}
+
+/// Whether a list takes commands.
+fn World.records(mut w: World, c: u64, what: str) -> bool {
+    if w.things[c - BASE].phase == .Open { return true }
+    w.fault("$what was recorded into a list that has ended or not begun")
+    false
+}
+
+/// Whether a command is on the right side of a pass.
+fn World.side_of_pass(mut w: World, c: u64, inside: bool, what: str) {
+    if w.things[c - BASE].inside != inside { w.fault("$what was recorded ${if inside { "outside" } else { "inside" }} of a pass") }
+}
+
+/// Whether something was made for a use.
+fn World.made_for(mut w: World, x: u64, usage: u32, what: str) {
+    if w.is_thing(x) && w.things[x - BASE].usage & usage == 0 { w.fault("${w.name(x)} was not made for $what") }
+}
+
+/// The arguments of a draw or a dispatch.
+fn World.arguments(mut w: World, c: u64, x: u64, at: u64, n: u64) {
+    w.uses(c, "arguments", [x])
+    w.made_for(x, 0x100, "arguments")
+    w.fits(x, at, n, "arguments")
+}
+
+/// Whether bytes lie inside of a buffer.
+fn World.fits(mut w: World, x: u64, from_: u64, n: u64, what: str) {
+    if w.is_thing(x) && (n == 0 || from_ + n > w.things[x - BASE].bytes) { w.fault("$what of $n bytes from $from_ on is not inside of ${w.name(x)}, which has ${w.things[x - BASE].bytes}") }
+}
+
+/// A copy to bytes of a buffer or to rows of an image.
+fn World.copies_to(mut w: World, c: u64, to: u64, part: u64, from_: u64, end: u64) {
+    let all = w.things[c - BASE].copied.clone()
+    if all.any({ x => x.0 == to && x.1 == part && from_ < x.3 && end > x.2 }) { w.fault("two copies go to the same place of ${w.name(to)} without a barrier between them") }
+    w.things[c - BASE].copied.push((to, part, from_, end))
+}
+
+/// An upload or a download of a part of an image. The images of these tests have 4 bytes a pixel.
+fn World.piece(mut w: World, buffer: u64, image: u64, how: ImageCopy, what: str) {
+    let i = image - BASE
+    let size = w.things[i].size
+    if w.things[i].samples != 1 { w.fault("$what of an image with ${w.things[i].samples} samples") }
+    let (wide, high, deep) = (std.num.max(size[0] >> how.mip, 1), std.num.max(size[1] >> how.mip, 1), std.num.max(size[2] >> how.mip, 1))
+    if how.at[0].to_u32() + how.w > wide || how.at[1].to_u32() + how.h > high || how.at[2].to_u32() + how.d > deep { w.fault("$what past the edge of ${w.name(image)}") }
+    if how.offset % 4 != 0 { w.fault("$what from byte ${how.offset} on") }
+    w.fits(buffer, how.offset, 4 * how.w.to_u64() * how.h.to_u64() * how.d.to_u64(), what)
+}
+
+/// A target of a pass, or where its samples go.
+fn World.target(mut w: World, view: u64, depth: bool, wide: u32, high: u32) -> Option<u64> {
+    if !w.is_thing(view) {
+        w.fault("a pass has a target without a view")
+        return .None
+    }
+    let (image, mip) = (w.things[view - BASE].refs[0], w.things[view - BASE].range.mip)
+    w.made_for(image, if depth { 0x20 } else { 0x10 }, "drawing into it")
+    let size = w.things[image - BASE].size
+    if wide > std.num.max(size[0] >> mip, 1) || high > std.num.max(size[1] >> mip, 1) { w.fault("a pass is larger than ${w.name(image)}") }
+    .Some(image)
+}
+
+fn World.uses(mut w: World, c: u64, what: str, xs: [u64]) {
+    if !w.records(c, what) { return }
+    for x in xs { if x != 0 { w.things[c - BASE].refs.push(x) } }
+}
+
+fn World.copies(mut w: World, c: u64, what: str, xs: [u64]) {
+    w.tally.copies += 1
+    w.side_of_pass(c, false, what)
+    w.uses(c, what, xs)
+}
+
+fn World.sees(mut w: World, c: u64, image: u64, range: Range, layout: u32) { w.things[c - BASE].acts.push(Act { image, range, from_: layout }) }
+fn World.sees_view(mut w: World, c: u64, view: u64, layout: u32) {
+    if !w.is_thing(view) || w.things[view - BASE].sort != .View { return }
+    let (image, range) = (w.things[view - BASE].refs[0], w.things[view - BASE].range)
+    w.sees(c, image, range, layout)
+}
+
+/// Whether two layouts of pipelines agree about set `k` and all before it.
+fn World.agree(w: World, a: u64, b: u64, k: u64) -> bool {
+    if a == b { return true }
+    for i in 0..k + 1 { if w.things[a - BASE].refs[i] != w.things[b - BASE].refs[i] { return false } }
+    true
+}
+
+/// Binds a set. Others that were bound for a pipeline which does not agree are bound no longer.
+fn World.bind_set(mut w: World, c: u64, point: u64, layout: u64, k: u64, set: u64) {
+    let t = c - BASE
+    let below = true
+    for i in 0..k {
+        let x = w.things[t].held[point * 4 + i]
+        if x.set != 0 && !w.agree(x.layout, layout, i) { below = false }
+    }
+    let was = w.things[t].held[point * 4 + k]
+    let same = was.set != 0 && w.agree(was.layout, layout, k)
+    for i in 0..4 { if (i < k && !below) || (i > k && !(below && same)) { w.things[t].held[point * 4 + i] = Held {} } }
+    w.things[t].held[point * 4 + k] = Held { set, layout }
+}
+
+/// A draw, or a dispatch, which is point 1.
+fn World.runs(mut w: World, c: u64, point: u64) {
+    if !w.records(c, "a draw or a dispatch") { return }
+    w.side_of_pass(c, point == 0, if point == 0 { "a draw" } else { "a dispatch" })
+    w.tally.draws += 1
+    let pipe = w.things[c - BASE].pipes[point]
+    if pipe == 0 { return w.fault("a draw or a dispatch has no pipeline") }
+    let layout = w.things[pipe - BASE].layout
+    if point == 0 {
+        let (of_pipe, of_pass) = (w.things[pipe - BASE].kinds.clone(), w.things[c - BASE].kinds.clone())
+        if of_pipe != of_pass || w.things[pipe - BASE].samples != w.things[c - BASE].samples { w.fault("a pipeline for $of_pipe with ${w.things[pipe - BASE].samples} samples draws into $of_pass with ${w.things[c - BASE].samples}") }
+    }
+    for k in 0..w.things[layout - BASE].refs.len() {
+        let wants = w.things[layout - BASE].refs[k]
+        // The shaders read nothing from it.
+        if w.things[wants - BASE].bytes == 0 { continue }
+        let x = w.things[c - BASE].held[point * 4 + k]
+        if x.set == 0 || !w.agree(x.layout, layout, k) {
+            w.fault("a draw or a dispatch reads set $k, and none is bound for its pipeline")
+            continue
+        }
+        if w.things[x.set - BASE].layout != wants { w.fault("set $k has another layout than its pipeline") }
+        for y in w.things[x.set - BASE].seen.clone() { w.sees_view(c, y.0, y.1) }
+    }
+}
+
+/// Notes that a submission uses something, and everything that it is made of.
+fn World.touch(mut w: World, x: u64, serial: u64) {
+    if !w.is_thing(x) { return }
+    let t = x - BASE
+    if !w.things[t].alive { w.fault("submission $serial uses ${w.name(x)}, which is gone") }
+    w.things[t].used = serial
+    if w.things[t].sort == .Set || w.things[t].sort == .View { for r in w.things[t].refs.clone() { w.touch(r, serial) } }
+}
+
+/// A sum of some bytes.
+fn sum_at(address: u64, bytes: u64) -> u64 needs { System } {
+    let raw: Vec<u8> = Vec.filled(bytes, 0)
+    let _ = System.get_bytes(mut raw, Address { raw: address }, size(bytes))
+    let sum: u64 = 7
+    for x in raw { sum = sum.wrapping_mul(31).wrapping_add(x.to_u64()) }
+    sum
+}
+
+/// Notes what a list reads from a buffer that the processor writes.
+fn World.looks(mut w: World, c: u64, buffer: u64, at: u64, most: u64) needs { System } {
+    let b = buffer - BASE
+    let base = w.things[w.things[b].memory - BASE].at
+    if base == 0 { return }
+    let (address, bytes) = (base + w.things[b].at + at, std.num.min(most, w.things[b].bytes - at))
+    w.things[c - BASE].looks.push(Watch { serial: 0, address, bytes, sum: sum_at(address, bytes), what: buffer })
+}
+
+/// The card is done with everything up to a submission.
+fn World.finish(mut w: World, serial: u64) needs { System } {
+    w.done = std.num.max(w.done, std.num.min(serial, w.sent))
+    for x in w.watches.clone() {
+        if x.serial <= w.done && sum_at(x.address, x.bytes) != x.sum { w.fault("the processor wrote into ${w.name(x.what)} before submission ${x.serial} had read it") }
+    }
+    let done = w.done
+    w.watches.retain { x => x.serial > done }
+}
+
+fn World.send(mut w: World, lists: Vec<u64>, waits: Vec<u64>, signals: Vec<u64>) -> i32 {
+    if w.lost { return -4 }
+    let serial = signals[3]
+    if serial != w.sent + 1 { w.fault("submission $serial came after ${w.sent}") }
+    for k in 0..waits.len() / 6 {
+        let x = waits[k * 6 + 2] - BASE
+        if !w.things[x].signalled { w.fault("submission $serial waits for a semaphore that nobody signals") }
+        w.things[x].signalled = false
+        w.things[x].used = serial
+    }
+    for k in 0..lists.len() / 4 {
+        let c = lists[k * 4 + 2] - BASE
+        if w.things[c].phase != .Ended { w.fault("a list was submitted that has not ended, or a second time") }
+        w.things[c].phase = .Sent
+        w.things[c].used = serial
+        for r in w.things[c].refs.clone() { w.touch(r, serial) }
+        for a in w.things[c].acts.clone() { w.act(a, serial) }
+        for x in w.things[c].clocks.clone() {
+            for q in x.1..x.1 + x.2 {
+                if !x.3 && w.things[x.0 - BASE].taken[q] != 1 { w.fault("submission $serial reads the clock into a place that was not reset") }
+                w.things[x.0 - BASE].taken[q] = if x.3 { 1 } else { 2 }
+            }
+        }
+        for x in w.things[c].looks.clone() { w.watches.push(Watch { serial, ..x }) }
+    }
+    // The first one counts submissions.
+    for k in 1..signals.len() / 6 {
+        let x = signals[k * 6 + 2] - BASE
+        if w.things[x].signalled { w.fault("submission $serial signals a semaphore that is signalled already") }
+        w.things[x].signalled = true
+        w.things[x].used = serial
+    }
+    w.sent = serial
+    w.tally.lists += lists.len() / 4
+    0
+}
+
+fn World.act(mut w: World, a: Act, serial: u64) {
+    let t = a.image - BASE
+    let mips = w.things[t].mips
+    let slices = w.things[t].layouts.len().to_u32() / mips
+    // The slices of a volume are no layers. All of them share one layout.
+    let (first, count) = if slices == 1 { (0u32, 1u32) } else { (a.range.layer, a.range.layers) }
+    for layer in first..first + count {
+        for mip in a.range.mip..a.range.mip + a.range.mips {
+            let i = (layer * mips + mip).to_u64()
+            if i >= w.things[t].layouts.len() {
+                w.fault("submission $serial names mip $mip of layer $layer, which ${w.name(a.image)} lacks")
+                continue
+            }
+            let now = w.things[t].layouts[i]
+            if now != a.from_ && !(a.to is .Some(_) && a.from_ == UNDEFINED) { w.fault("mip $mip of layer $layer of ${w.name(a.image)} is in layout $now in submission $serial, and ${if a.to is .Some(_) { "a barrier" } else { "a command" }} expects ${a.from_}") }
+            if a.to is .Some(to) { w.things[t].layouts[i] = to }
+            for x in [a.from_, a.to ?? a.from_] {
+                let usage: u32 = if x == ATTACHED { 0x30 } else if x == READ_ONLY { 0x24 } else if x == COPY_FROM { 1 } else if x == COPY_TO { 2 } else { 0 }
+                if usage != 0 { w.made_for(a.image, usage, "layout $x") }
+            }
+        }
+    }
+}
+
+/// Whether the system took a surface away. Nobody may ask about one that is not there any more.
+fn World.surface_gone(mut w: World, x: u64) -> bool {
+    if !w.is_thing(x) || !w.things[x - BASE].alive {
+        w.fault("a surface is used that is not there")
+        return true
+    }
+    w.things[x - BASE].gone
+}
+
+fn World.acquire(mut w: World, chain: u64, semaphore: u64, mut index: u32) -> i32 {
+    if w.lost { return -4 }
+    if w.surface_gone(w.things[chain - BASE].layout) { return GONE }
+    let luck = w.dice(16)
+    if luck == 0 { return OUT_OF_DATE }
+    if w.things[semaphore - BASE].signalled { w.fault("a picture was asked for with a semaphore that is still signalled") }
+    let k = chain - BASE
+    for i in 0..3u64 {
+        if w.things[k].lent[i] { continue }
+        w.things[k].lent[i] = true
+        w.things[semaphore - BASE].signalled = true
+        index = i.to_u32()
+        return if luck == 1 { SUBOPTIMAL } else { 0 }
+    }
+    w.fault("no picture of the window is free, so a second passes")
+    2
+}
+
+fn World.present(mut w: World, wait: u64, chain: u64, index: u64) -> i32 {
+    if w.lost { return -4 }
+    let (k, x) = (chain - BASE, wait - BASE)
+    if !w.things[x].signalled { w.fault("a picture is shown after a semaphore that nobody signals") }
+    w.things[x].signalled = false
+    if !w.things[k].lent[index] { w.fault("a picture is shown that was not lent") }
+    w.tally.pictures += 1
+    w.things[k].lent[index] = false
+    let image = w.things[k].refs[index]
+    if w.things[image - BASE].layouts[0] != SHOWN { w.fault("a picture is shown in layout ${w.things[image - BASE].layouts[0]}") }
+    if w.surface_gone(w.things[k].layout) { return GONE }
+    let luck = w.dice(16)
+    if luck == 0 { OUT_OF_DATE } else if luck == 1 { SUBOPTIMAL } else { 0 }
+}
+
+fn named(name: str) -> Extension {
+    let x = Extension {}
+    for i in 0..name.len() { x.name[i] = name.byte(i) }
+    x
+}
+
+/// What a test sees and does behind the backend's back.
+service Behind {
+    fn faults() -> Vec<str>;
+    fn tally() -> Tally;
+    fn sent() -> u64;
+    /// How many calls could have been refused.
+    fn asked() -> u64;
+    /// Lets the card finish up to so many more submissions.
+    fn advance(n: u64);
+    /// The driver gives up on the card.
+    fn lose();
+    fn resize(side: u32);
+    fn shake(chance: u64);
+    fn lose_clock();
+    /// The system takes the surfaces of all windows away. New ones work.
+    fn lose_surfaces();
+    /// From now on one in `n` calls that need memory is refused. 0 refuses none.
+    fn starve(n: u64);
+    /// The `n`th call from now on that needs memory is refused, once. 0 refuses none.
+    fn refuse_after(n: u64);
+    /// What was made and not destroyed.
+    fn left() -> Vec<str>;
+}
+
+layer Pretend(m: Machine): Vk, Behind needs { System } {
+    let held: std.sync.Shared<std.sync.Mutex<World>> = open_world(m);
+    defer close_world(move held);
+
+    fn faults() -> Vec<str> { std.sync.Shared.with_mutex(held) { mut w => w.faults.clone() } }
+    fn tally() -> Tally { std.sync.Shared.with_mutex(held) { mut w => w.tally } }
+    fn asked() -> u64 { std.sync.Shared.with_mutex(held) { mut w => w.asked } }
+    fn sent() -> u64 { std.sync.Shared.with_mutex(held) { mut w => w.sent } }
+    fn advance(n: u64) { std.sync.Shared.with_mutex(held) { mut w => w.finish(w.done + n) } }
+    fn lose() {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.lost = true
+            w.watches.clear()
+        }
+    }
+    fn resize(side: u32) { std.sync.Shared.with_mutex(held) { mut w => { w.side = side } } }
+    fn shake(chance: u64) { std.sync.Shared.with_mutex(held) { mut w => { w.chance = chance | 1 } } }
+    fn lose_surfaces() { std.sync.Shared.with_mutex(held) { mut w => for i in 0..w.things.len() { if w.things[i].sort == .Outside { w.things[i].gone = true } } } }
+    fn lose_clock() { std.sync.Shared.with_mutex(held) { mut w => { w.machine.no_clock = true } } }
+
+    fn starve(n: u64) { std.sync.Shared.with_mutex(held) { mut w => { w.scarce = n } } }
+    fn refuse_after(n: u64) { std.sync.Shared.with_mutex(held) { mut w => { w.machine.refused = if n == 0 { 0 } else { w.asked + n } } } }
+    fn left() -> Vec<str> {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let all: Vec<str> = []
+            for i in 0..w.things.len() { if w.things[i].alive { all.push(w.name(i + BASE)) } }
+            all
+        }
+    }
+
+    fn instance_version(mut out: u32) -> i32 {
+        std.sync.Shared.with_mutex(held) { mut w => if w.machine.old_loader { w.fault("a loader of version 1.0 was asked for its version") } }
+        out = std.sync.Shared.with_mutex(held) { mut w => w.machine.api }
+        0
+    }
+    fn count_layers(mut _n: u32, _none: u64) -> i32 { 0 }
+    fn list_layers(mut _n: u32, mut _out: [LayerProperties]) -> i32 { 0 }
+    fn count_instance_extensions(_layer: u64, mut n: u32, _none: u64) -> i32 {
+        n = 2
+        0
+    }
+    fn list_instance_extensions(_layer: u64, mut _n: u32, mut out: [Extension]) -> i32 {
+        let names: Vec<str> = if (std.sync.Shared.with_mutex(held) { mut w => w.machine.surface }) { ["VK_KHR_surface", "VK_KHR_win32_surface"] } else { ["VK_KHR_surface", "VK_KHR_other"] }
+        for i in 0..2 { out[i] = named(names[i]) }
+        0
+    }
+    fn create_instance(_info: InstanceInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Outside) } }
+        0
+    }
+    fn destroy_instance(x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn instance_address(_instance: u64, name: std.ffi.CStr) -> u64 { if (std.sync.Shared.with_mutex(held) { mut w => w.machine.old_loader }) || (name.to_str() ?? "") != "vkEnumerateInstanceVersion" { 0 } else { 1 } }
+    fn device_address(_device: u64, _name: std.ffi.CStr) -> u64 { 0 }
+    fn list_cards(_instance: u64, mut n: u32, mut out: [u64]) -> i32 {
+        n = 1
+        out[0] = 7
+        0
+    }
+    fn card_properties(_card: u64, mut out: Properties) {
+        let api = std.sync.Shared.with_mutex(held) { mut w => w.machine.api }
+        out = Properties { api, kind: 2 }
+        // The most anisotropy, how fine uniforms may be placed, and how long a tick of the clock is.
+        out.limits[34] = (16.0f32).to_bits().to_u64()
+        out.limits[40] = 256
+        out.limits[53] = (1.0f32).to_bits().to_u64()
+    }
+    fn card_features(_card: u64, mut out: Features2) {
+        let (float16, lacks) = std.sync.Shared.with_mutex(held) { mut w => (w.machine.float16, w.machine.lacks ?? (0, 0)) }
+        for i in 0..55 { out.on[i] = 1 }
+        if lacks.0 == 10 { out.on[lacks.1] = 0 }
+        // The chain of 1.1, 1.2 and 1.3 is filled in where it lies.
+        let on11 = Features11 {}
+        let _ = System.get_features11(mut on11, Address { raw: out.next }, size(64))
+        if on11.kind != 0x31 { return }
+        let on12 = Features12 {}
+        let _ = System.get_features12(mut on12, Address { raw: on11.next }, size(208))
+        let on13 = Features13 {}
+        let _ = System.get_features13(mut on13, Address { raw: on12.next }, size(80))
+        for i in 0..12 { on11.on[i] = 1 }
+        for i in 0..47 { on12.on[i] = 1 }
+        for i in 0..15 { on13.on[i] = 1 }
+        if !float16 { on12.on[7] = 0 }
+        if lacks.0 == 11 { on11.on[lacks.1] = 0 }
+        if lacks.0 == 12 { on12.on[lacks.1] = 0 }
+        if lacks.0 == 13 { on13.on[lacks.1] = 0 }
+        let _ = System.put_features11(Address { raw: out.next }, on11, size(64))
+        let _ = System.put_features12(Address { raw: on11.next }, on12, size(208))
+        let _ = System.put_features13(Address { raw: on12.next }, on13, size(80))
+    }
+    fn card_memory(_card: u64, mut out: MemoryProperties) {
+        out = std.sync.Shared.with_mutex(held) { mut w =>
+            let m = MemoryProperties { type_count: w.machine.kinds.len().to_u32() }
+            for i in 0..w.machine.kinds.len() { m.types[i * 2] = w.machine.kinds[i] }
+            m
+        }
+    }
+    fn card_queues(_card: u64, mut n: u32, mut out: [QueueFamily]) {
+        n = 1
+        out[0] = QueueFamily { flags: 7, count: 1, clock_bits: 64 }
+    }
+    /// No target has 2 samples a pixel, and depth does not have 8 either.
+    fn card_image(_card: u64, format: u32, _shape: u32, _tiling: u32, usage: u32, _flags: u32, mut out: ImageProperties) -> i32 {
+        if usage & 0x30 == 0 { return -11 }
+        out = ImageProperties { w: 16384, h: 16384, d: 1, mips: 15, layers: 2048, samples: if format == format_code(.Depth32) { 5 } else { 13 }, bytes: 1 << 31 }
+        0
+    }
+    fn card_format(_card: u64, _format: u32, mut out: FormatProperties) { out = FormatProperties { optimal: 0xFFFF_FFFF } }
+    fn count_extensions(_card: u64, _layer: u64, mut n: u32, _none: u64) -> i32 {
+        n = 1
+        0
+    }
+    fn list_extensions(_card: u64, _layer: u64, mut _n: u32, mut out: [Extension]) -> i32 {
+        out[0] = named(if (std.sync.Shared.with_mutex(held) { mut w => w.machine.swapchain }) { "VK_KHR_swapchain" } else { "VK_KHR_other" })
+        0
+    }
+    fn create_device(_card: u64, _info: DeviceInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Device) } }
+        0
+    }
+    fn destroy_device(x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.close(x) } }
+    fn get_queue(_device: u64, _family: u32, _index: u32, mut out: u64) { out = 9 }
+    fn wait_idle(_device: u64) -> i32 {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.finish(w.sent)
+            if w.lost { -4 } else { 0 }
+        }
+    }
+    fn create_buffer(_device: u64, info: BufferInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Buffer)
+            let i = out - BASE
+            w.things[i].bytes = info.bytes
+            w.things[i].usage = info.usage
+            if info.bytes == 0 { w.fault("a buffer of 0 bytes was made") }
+        }
+        0
+    }
+    fn destroy_buffer(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn buffer_needs(_device: u64, x: u64, mut out: Requirements) {
+        let bytes = std.sync.Shared.with_mutex(held) { mut w => w.things[x - BASE].bytes }
+        out = Requirements { bytes: (bytes + 255) / 256 * 256, align: 256, types: 0xFFFF_FFFF }
+    }
+    fn bind_buffer_memory(_device: u64, x: u64, memory: u64, offset: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => w.bind(x, memory, offset) }
+        0
+    }
+    fn create_image(_device: u64, info: ImageInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Image)
+            let i = out - BASE
+            w.things[i].bytes = info.w.to_u64() * info.h.to_u64() * info.d.to_u64() * info.layers.to_u64() * 8
+            w.things[i].mips = info.mips
+            w.things[i].usage = info.usage
+            w.things[i].format = info.format
+            w.things[i].samples = info.samples
+            w.things[i].size = [info.w, info.h, info.d]
+            w.things[i].layouts = Vec.filled((info.mips * info.layers).to_u64(), 0)
+        }
+        0
+    }
+    fn destroy_image(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn image_needs(_device: u64, x: u64, mut out: Requirements) {
+        let bytes = std.sync.Shared.with_mutex(held) { mut w => w.things[x - BASE].bytes }
+        out = Requirements { bytes: (bytes + 1023) / 1024 * 1024, align: 1024, types: 0xFFFF_FFFF }
+    }
+    fn bind_image_memory(_device: u64, x: u64, memory: u64, offset: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => w.bind(x, memory, offset) }
+        0
+    }
+    fn create_view(_device: u64, info: ViewInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.View)
+            let i = out - BASE
+            w.things[i].refs = [info.image]
+            w.things[i].range = info.range
+        }
+        0
+    }
+    fn destroy_view(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn create_sampler(_device: u64, _info: SamplerInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Sampler) } }
+        0
+    }
+    fn destroy_sampler(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn allocate(_device: u64, info: MemoryInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Memory)
+            let i = out - BASE
+            w.things[i].bytes = info.bytes
+            w.things[i].kind_of_memory = info.type_
+        }
+        0
+    }
+    fn free_memory(_device: u64, x: u64, _allocator: u64) {
+        let at = std.sync.Shared.with_mutex(held) { mut w =>
+            for i in 0..w.things.len() {
+                if w.things[i].memory == x && w.things[i].alive { w.fault("memory went while ${w.name(i + BASE)} was in it") }
+                if w.things[i].memory == x && w.things[i].used > w.done && !w.lost { w.fault("memory went while submission ${w.things[i].used} used it, and the card is at ${w.done}") }
+            }
+            w.destroy(x)
+            w.things[x - BASE].at
+        }
+        if at != 0 { System.free(Address { raw: at }) }
+    }
+    fn map(_device: u64, memory: u64, _offset: u64, bytes: u64, _flags: u32, mut out: Option<Address>) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        let (bytes, seen) = std.sync.Shared.with_mutex(held) { mut w =>
+            let t = w.things[memory - BASE]
+            (t.bytes, w.machine.kinds[t.kind_of_memory.to_u64()] & 2 != 0)
+        }
+        if !seen { std.sync.Shared.with_mutex(held) { mut w => w.fault("memory was mapped that the processor cannot see") } }
+        out = System.malloc(size(bytes))
+        if out is .Some(a) { std.sync.Shared.with_mutex(held) { mut w => { w.things[memory - BASE].at = a.raw } } }
+        0
+    }
+    fn create_module(_device: u64, _info: ModuleInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Plain) } }
+        0
+    }
+    fn destroy_module(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn create_set_layout(_device: u64, info: SetLayoutInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        let all = words_at(info.bindings, info.count.to_u64() * 3)
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Plain)
+            w.things[out - BASE].bytes = info.count.to_u64()
+            for k in 0..info.count.to_u64() { w.things[out - BASE].kinds.push(all[k * 3] >> 32) }
+        }
+        0
+    }
+    fn destroy_set_layout(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn create_layout(_device: u64, info: LayoutInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        let sets = words_at(info.sets, info.set_count.to_u64())
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Plain)
+            w.things[out - BASE].refs = sets.clone()
+        }
+        0
+    }
+    fn destroy_layout(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn create_template(_device: u64, _info: TemplateInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Plain) } }
+        0
+    }
+    fn destroy_template(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn create_set_pool(_device: u64, _info: SetPoolInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Plain) } }
+        0
+    }
+    fn destroy_set_pool(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn reset_set_pool(_device: u64, x: u64, _flags: u32) -> i32 {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            for i in 0..w.things.len() {
+                if w.things[i].pool != x || !w.things[i].alive { continue }
+                if w.things[i].used > w.done { w.fault("sets were taken back that submission ${w.things[i].used} uses, and the card is at ${w.done}") }
+                w.things[i].alive = false
+            }
+        }
+        0
+    }
+    fn allocate_set(_device: u64, info: SetInfo, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        let layouts = words_at(info.layouts, 1)
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let count: u64 = 0
+            for t in w.things { if t.pool == info.pool && t.alive { count += 1 } }
+            // A pool is full after a few, so that lists need more than one.
+            if count >= 6 { return -1000069000 }
+            out = w.make(.Set)
+            let i = out - BASE
+            w.things[i].pool = info.pool
+            w.things[i].layout = layouts[0]
+            0
+        }
+    }
+    fn update_set(_device: u64, set: u64, _template: u64, data: [u64]) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let i = set - BASE
+            if w.things[i].used > w.done { w.fault("a set was changed that submission ${w.things[i].used} uses, and the card is at ${w.done}") }
+            w.things[i].refs = [x for x in data if w.is_thing(x)]
+            w.things[i].seen = []
+            let kinds = w.things[w.things[i].layout - BASE].kinds.clone()
+            for k in 0..std.num.min(kinds.len(), data.len() / 3) {
+                let (view, layout) = (data[k * 3 + 1], data[k * 3 + 2])
+                if kinds[k] == 1 || kinds[k] == 3 {
+                    if !w.is_thing(view) { w.fault("a set gets no view") } else { w.made_for(w.things[view - BASE].refs[0], if kinds[k] == 1 { 4 } else { 8 }, "a shader that reads it so") }
+                    if kinds[k] == 3 && layout != GENERAL.to_u64() { w.fault("a texture without a sampler is in layout $layout") }
+                } else {
+                    w.made_for(data[k * 3], if kinds[k] == 8 { 0x10 } else { 0x20 }, "this place in a set")
+                    w.fits(data[k * 3], view, layout, "a part for a shader")
+                }
+            }
+            if kinds.len() * 3 != data.len() { w.fault("a set with ${kinds.len()} places gets ${data.len() / 3} things") }
+            for k in 0..data.len() / 3 { if w.is_thing(data[k * 3 + 1]) { w.things[i].seen.push((data[k * 3 + 1], data[k * 3 + 2].to_u32())) } }
+        }
+    }
+    fn create_graphics(_device: u64, _cache: u64, _n: u32, info: GraphicsInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        let (kinds, samples) = (formats_at(info.next), (words_at(info.multisample, 6)[2] >> 32).to_u32())
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Pipeline)
+            w.things[out - BASE].layout = info.layout
+            w.things[out - BASE].kinds = kinds.clone()
+            w.things[out - BASE].samples = samples
+        }
+        0
+    }
+    fn create_compute(_device: u64, _cache: u64, _n: u32, info: ComputeInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Pipeline)
+            w.things[out - BASE].layout = info.layout
+        }
+        0
+    }
+    fn destroy_pipeline(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn create_pool(_device: u64, _info: PoolInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Plain) } }
+        0
+    }
+    fn destroy_pool(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn reset_pool(_device: u64, x: u64, _flags: u32) -> i32 {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            for i in 0..w.things.len() {
+                if w.things[i].pool != x { continue }
+                if w.things[i].used > w.done { w.fault("a list was started over while submission ${w.things[i].used} runs it, and the card is at ${w.done}") }
+                w.things[i].phase = .Fresh
+                w.things[i].refs.clear()
+                w.things[i].acts.clear()
+                w.things[i].looks.clear()
+                w.things[i].copied.clear()
+                w.things[i].clocks.clear()
+                w.things[i].inside = false
+                w.things[i].held = [Held {}; 8]
+                w.things[i].pipes = [0; 2]
+            }
+        }
+        0
+    }
+    fn allocate_commands(_device: u64, info: CommandsInfo, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Commands)
+            let i = out - BASE
+            w.things[i].pool = info.pool
+        }
+        0
+    }
+    fn begin(c: u64, _info: BeginInfo) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            if w.things[c - BASE].phase != .Fresh { w.fault("a list was begun that was not started over") }
+            w.things[c - BASE].phase = .Open
+        }
+        0
+    }
+    fn end(c: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let _ = w.records(c, "the end")
+            w.side_of_pass(c, false, "the end")
+            w.things[c - BASE].phase = .Ended
+        }
+        0
+    }
+    fn create_semaphore(_device: u64, _info: SemaphoreInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Semaphore) } }
+        0
+    }
+    fn destroy_semaphore(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn semaphore_value(_device: u64, _x: u64, mut out: u64) -> i32 {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.done
+            if w.lost { -4 } else { 0 }
+        }
+    }
+    fn wait_semaphores(_device: u64, info: SemaphoreWait, _ns: u64) -> i32 {
+        let value: [u64; 1] = [0]
+        let raw: [u32; 2] = [0; 2]
+        let _ = System.get_u32(mut raw, Address { raw: info.values }, size(8))
+        value[0] = raw[0].to_u64() | (raw[1].to_u64() << 32)
+        std.sync.Shared.with_mutex(held) { mut w =>
+            if w.lost { return -4 }
+            if value[0] > w.sent { w.fault("it waits for submission ${value[0]}, and only ${w.sent} were sent") }
+            w.finish(value[0])
+            0
+        }
+    }
+    fn submit(_queue: u64, _n: u32, info: SubmitInfo, _fence: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        let lists = words_at(info.commands, info.command_count.to_u64() * 4)
+        let waits = words_at(info.waits, info.wait_count.to_u64() * 6)
+        let signals = words_at(info.signals, info.signal_count.to_u64() * 6)
+        std.sync.Shared.with_mutex(held) { mut w => w.send(lists, waits, signals) }
+    }
+    fn create_queries(_device: u64, info: QueryInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            if w.machine.no_clock {
+                w.machine.no_clock = false
+                return -2
+            }
+            out = w.make(.Plain)
+            w.things[out - BASE].taken = Vec.filled(info.count.to_u64(), 0)
+            0
+        }
+    }
+    fn destroy_queries(_device: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn reset_queries(c: u64, pool: u64, first: u32, n: u32) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.side_of_pass(c, false, "a clock that starts over")
+            w.uses(c, "a clock", [pool])
+            w.things[c - BASE].clocks.push((pool, first.to_u64(), n.to_u64(), true))
+        }
+    }
+    fn write_clock(c: u64, _stage: u64, pool: u64, query: u32) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.uses(c, "a clock", [pool])
+            w.things[c - BASE].clocks.push((pool, query.to_u64(), 1, false))
+        }
+    }
+    fn read_queries(_device: u64, pool: u64, first: u32, n: u32, _bytes: std.ffi.CSize, mut out: [u64], _stride: u64, _flags: u32) -> i32 {
+        std.sync.Shared.with_mutex(held) { mut w => for q in first.to_u64()..(first + n).to_u64() { if w.things[pool - BASE].taken[q] != 2 { w.fault("a reading of the clock is fetched that nobody took") } } }
+        for i in 0..out.len() { out[i] = i * 100 }
+        0
+    }
+    fn barrier(c: u64, info: Dependency) {
+        let raw = words_at(info.images, info.image_count.to_u64() * 12)
+        std.sync.Shared.with_mutex(held) { mut w =>
+            if !w.records(c, "a barrier") { return }
+            w.side_of_pass(c, false, "a barrier")
+            w.things[c - BASE].copied.clear()
+            for k in 0..info.image_count.to_u64() {
+                let b = k * 12
+                let area = Range { mip: (raw[b + 9] >> 32).to_u32(), mips: (raw[b + 10] & 0xFFFF_FFFF).to_u32(), layer: (raw[b + 10] >> 32).to_u32(), layers: (raw[b + 11] & 0xFFFF_FFFF).to_u32() }
+                w.uses(c, "a barrier", [raw[b + 8]])
+                w.things[c - BASE].acts.push(Act { image: raw[b + 8], range: area, from_: (raw[b + 6] & 0xFFFF_FFFF).to_u32(), to: .Some((raw[b + 6] >> 32).to_u32()) })
+            }
+        }
+    }
+    fn fill_buffer(c: u64, to: u64, _offset: u64, _bytes: u64, _word: u32) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.uses(c, "zeros", [to])
+            w.side_of_pass(c, false, "zeros")
+            w.made_for(to, 2, "zeros")
+        }
+    }
+    fn copy_buffer(c: u64, from_: u64, to: u64, _n: u32, pieces: [BufferPiece]) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let p = pieces[0]
+            w.copies(c, "a copy", [from_, to])
+            w.made_for(from_, 1, "a copy from it")
+            w.made_for(to, 2, "a copy to it")
+            w.fits(from_, p.from_, p.bytes, "a copy")
+            w.fits(to, p.to, p.bytes, "a copy")
+            w.copies_to(c, to, 0, p.to, p.to + p.bytes)
+            w.looks(c, from_, p.from_, 256)
+        }
+    }
+    fn copy_to_image(c: u64, from_: u64, to: u64, layout: u32, _n: u32, how: ImageCopy) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.copies(c, "an upload", [from_, to])
+            w.made_for(to, 2, "an upload")
+            w.piece(from_, to, how, "an upload")
+            w.copies_to(c, to, (how.mip.to_u64() << 40) | (how.layer.to_u64() << 20) | how.at[2].to_u64(), how.at[1].to_u64(), how.at[1].to_u64() + how.h.to_u64())
+            w.looks(c, from_, how.offset, 64)
+            w.sees(c, to, Range { mip: how.mip, layer: how.layer, layers: how.layers }, layout)
+        }
+    }
+    fn copy_from_image(c: u64, from_: u64, layout: u32, to: u64, _n: u32, how: ImageCopy) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.copies(c, "a download", [from_, to])
+            w.made_for(from_, 1, "a download")
+            w.piece(to, from_, how, "a download")
+            w.sees(c, from_, Range { mip: how.mip, layer: how.layer, layers: how.layers }, layout)
+        }
+    }
+    fn blit(c: u64, from_: u64, from_layout: u32, to: u64, to_layout: u32, _n: u32, how: BlitPiece, filter: u32) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.copies(c, "a blit", [from_, to])
+            w.made_for(from_, 1, "a blit from it")
+            w.made_for(to, 2, "a blit to it")
+            for x in [from_, to] {
+                if w.things[x - BASE].samples != 1 { w.fault("a blit of an image with ${w.things[x - BASE].samples} samples") }
+                if filter != 0 && !mixes(w.things[x - BASE].format) { w.fault("a blit mixes pixels of format ${w.things[x - BASE].format}") }
+            }
+            w.sees(c, from_, Range { mip: how.from_[1], layer: how.from_[2], layers: how.from_[3] }, from_layout)
+            w.sees(c, to, Range { mip: how.to[1], layer: how.to[2], layers: how.to[3] }, to_layout)
+        }
+    }
+    fn begin_rendering(c: u64, info: RenderingInfo) {
+        let colors = words_at(info.colors, info.color_count.to_u64() * 9)
+        let depth = words_at(info.depth, if info.depth == 0 { 0 } else { 9 })
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.side_of_pass(c, false, "a pass")
+            let (kinds, samples): (Vec<u64>, u32) = ([info.color_count.to_u64(), 0], 0)
+            for (all, is_depth) in [(colors, false), (depth, true)] {
+                for k in 0..all.len() / 9 {
+                    let x = all[k * 9..k * 9 + 9].to_vec()
+                    let .Some(image) = w.target(x[2], is_depth, info.w, info.h) else { continue }
+                    w.uses(c, "a pass", [x[2]])
+                    w.sees_view(c, x[2], (x[3] & 0xFFFF_FFFF).to_u32())
+                    let (format, n) = (w.things[image - BASE].format, w.things[image - BASE].samples)
+                    if is_depth { kinds[1] = format.to_u64() } else { kinds.push(format.to_u64()) }
+                    if samples != 0 && samples != n { w.fault("a pass has targets with $samples and with $n samples") }
+                    samples = n
+                    // Where the samples go together.
+                    if x[3] >> 32 == 0 { continue }
+                    let .Some(to) = w.target(x[4], false, info.w, info.h) else { continue }
+                    w.uses(c, "a resolve", [x[4]])
+                    w.sees_view(c, x[4], (x[5] & 0xFFFF_FFFF).to_u32())
+                    if n == 1 || w.things[to - BASE].samples != 1 || w.things[to - BASE].format != format { w.fault("a resolve from $n samples of format $format into ${w.things[to - BASE].samples} of ${w.things[to - BASE].format}") }
+                }
+            }
+            w.things[c - BASE].inside = true
+            w.things[c - BASE].kinds = kinds
+            w.things[c - BASE].samples = samples
+        }
+    }
+    fn end_rendering(c: u64) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            let _ = w.records(c, "the end of a pass")
+            w.side_of_pass(c, true, "the end of a pass")
+            w.things[c - BASE].inside = false
+        }
+    }
+    fn bind_pipeline(c: u64, point: u32, x: u64) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.uses(c, "a pipeline", [x])
+            w.things[c - BASE].pipes[point.to_u64()] = x
+        }
+    }
+    fn bind_sets(c: u64, point: u32, layout: u64, first: u32, _n: u32, sets: [u64], _offset_count: u32, offsets: [u32]) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.uses(c, "a set", sets)
+            // Uniforms are the only things with an offset. The first bytes of each are enough.
+            for x in offsets {
+                if x % 256 != 0 { w.fault("uniforms start at byte $x") }
+                if !w.things[sets[0] - BASE].refs.is_empty() { w.fits(w.things[sets[0] - BASE].refs[0], x.to_u64(), UNIFORM, "a slot of uniforms") }
+            }
+            for x in offsets { if !w.things[sets[0] - BASE].refs.is_empty() { w.looks(c, w.things[sets[0] - BASE].refs[0], x.to_u64(), 32) } }
+            for k in 0..sets.len() { w.bind_set(c, point.to_u64(), layout, first.to_u64() + k, sets[k]) }
+        }
+    }
+    fn bind_vertices(c: u64, _first: u32, _n: u32, buffers: [u64], _offsets: [u64]) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.uses(c, "vertices", buffers)
+            for x in buffers { w.made_for(x, 0x80, "vertices") }
+        }
+    }
+    fn bind_indices(c: u64, buffer: u64, _offset: u64, _type_: u32) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            w.uses(c, "indices", [buffer])
+            w.made_for(buffer, 0x40, "indices")
+        }
+    }
+    fn set_viewport(c: u64, _first: u32, _n: u32, _v: Viewport) { std.sync.Shared.with_mutex(held) { mut w => { let _ = w.records(c, "a viewport") } } }
+    fn set_scissor(c: u64, _first: u32, _n: u32, _r: Rect) { std.sync.Shared.with_mutex(held) { mut w => { let _ = w.records(c, "a scissor") } } }
+    fn draw(c: u64, _vertices: u32, _instances: u32, _first_vertex: u32, _first_instance: u32) { std.sync.Shared.with_mutex(held) { mut w => w.runs(c, 0) } }
+    fn draw_indexed(c: u64, _indices: u32, _instances: u32, _first_index: u32, _base_vertex: i32, _first_instance: u32) { std.sync.Shared.with_mutex(held) { mut w => w.runs(c, 0) } }
+    fn draw_indirect(c: u64, args: u64, offset: u64, n: u32, stride: u32) { std.sync.Shared.with_mutex(held) { mut w => { w.arguments(c, args, offset, n.to_u64() * stride.to_u64()); w.runs(c, 0) } } }
+    fn draw_indexed_indirect(c: u64, args: u64, offset: u64, n: u32, stride: u32) { std.sync.Shared.with_mutex(held) { mut w => { w.arguments(c, args, offset, n.to_u64() * stride.to_u64()); w.runs(c, 0) } } }
+    fn dispatch(c: u64, _x: u32, _y: u32, _z: u32) { std.sync.Shared.with_mutex(held) { mut w => w.runs(c, 1) } }
+    fn dispatch_indirect(c: u64, args: u64, offset: u64) { std.sync.Shared.with_mutex(held) { mut w => { w.arguments(c, args, offset, 12); w.runs(c, 1) } } }
+    fn create_surface(_instance: u64, _info: SurfaceInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w => { out = w.make(.Outside) } }
+        0
+    }
+    fn destroy_surface(_instance: u64, x: u64, _allocator: u64) { std.sync.Shared.with_mutex(held) { mut w => w.destroy(x) } }
+    fn surface_works(_card: u64, _family: u32, surface: u64, mut out: u32) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.surface_gone(surface) }) { return GONE }
+        out = 1
+        0
+    }
+    fn surface_limits(_card: u64, surface: u64, mut out: SurfaceLimits) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.surface_gone(surface) }) { return GONE }
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        out = std.sync.Shared.with_mutex(held) { mut w =>
+            let side = w.side
+            SurfaceLimits { least: 2, most: 8, w: side, h: side, turn: 1, alphas: 1, usage: 0x1F }
+        }
+        0
+    }
+    fn surface_formats(_card: u64, surface: u64, mut n: u32, mut out: [SurfaceFormat]) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.surface_gone(surface) }) { return GONE }
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        n = 1
+        out[0] = SurfaceFormat { format: 50 }
+        0
+    }
+    fn surface_modes(_card: u64, surface: u64, mut n: u32, mut out: [u32]) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.surface_gone(surface) }) { return GONE }
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        n = 1
+        out[0] = 2
+        0
+    }
+    fn create_swapchain(_device: u64, info: SwapchainInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.surface_gone(info.surface) }) { return GONE }
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            out = w.make(.Chain)
+            let i = out - BASE
+            // A swapchain knows its surface.
+            w.things[i].layout = info.surface
+            for _ in 0..3 {
+                let image = w.make(.Image)
+                w.things[image - BASE].layouts = [0]
+                w.things[image - BASE].shown = true
+                w.things[image - BASE].usage = info.usage
+                w.things[image - BASE].format = info.format
+                w.things[image - BASE].size = [info.w, info.h, 1]
+                w.things[i].refs.push(image)
+                w.things[i].lent.push(false)
+            }
+        }
+        0
+    }
+    fn destroy_swapchain(_device: u64, x: u64, _allocator: u64) {
+        std.sync.Shared.with_mutex(held) { mut w =>
+            for image in w.things[x - BASE].refs.clone() { w.destroy(image) }
+            w.destroy(x)
+        }
+    }
+    fn swapchain_images(_device: u64, x: u64, mut n: u32, mut out: [u64]) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
+        std.sync.Shared.with_mutex(held) { mut w =>
+            n = 3
+            for i in 0..3 { out[i] = w.things[x - BASE].refs[i] }
+        }
+        0
+    }
+    fn acquire(_device: u64, x: u64, _ns: u64, semaphore: u64, _fence: u64, mut index: u32) -> i32 { std.sync.Shared.with_mutex(held) { mut w => w.acquire(x, semaphore, mut index) } }
+    fn present(_queue: u64, info: PresentInfo) -> i32 {
+        let wait = words_at(info.waits, 1)
+        let chain = words_at(info.chains, 1)
+        let index: [u32; 1] = [0]
+        let _ = System.get_u32(mut index, Address { raw: info.indices }, size(4))
+        std.sync.Shared.with_mutex(held) { mut w => w.present(wait[0], chain[0], index[0].to_u64()) }
+    }
+}

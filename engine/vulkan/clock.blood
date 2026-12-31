@@ -1,0 +1,91 @@
+/// The card's own clock. A list writes a reading where a group begins and one where it ends, and the readings are
+/// fetched once the list is done.
+///
+/// Both wait for all work before them. So the time of a group is from the moment on that everything before it was
+/// finished, until everything of its own was.
+namespace vulkan
+
+/// Readings that one list may take. Two for each group.
+const READINGS: u32 = 512
+
+/// A group of a list: its place in the readings. `to` is 0 while it is open.
+priv struct Stamp { name: str, depth: u32, from_: u32, to: u32 = 0 }
+
+/// Starts the readings of a list that has just begun, when the clock is on. A card that has no room for them times
+/// nothing, and the list goes on.
+priv fn start_clock(mut c: Card, at: u64) needs { Vk } {
+    c.lists[at].stamps.clear()
+    c.lists[at].readings = 0
+    if !c.timing { return }
+    if c.lists[at].clock_pool == 0 {
+        let pool: u64 = 0
+        let made = Vk.create_queries(c.o.device, QueryInfo { count: READINGS }, 0, mut pool)
+        note_loss(mut c, made)
+        if made < 0 { return }
+        c.lists[at].clock_pool = pool
+    }
+    Vk.reset_queries(c.lists[at].raw, c.lists[at].clock_pool, 0, READINGS)
+    open_stamp(mut c, at, "(all)")
+}
+
+priv fn read_clock_now(mut c: Card, at: u64) -> u32 needs { Vk } {
+    let n = c.lists[at].readings
+    Vk.write_clock(c.lists[at].raw, EVERYTHING, c.lists[at].clock_pool, n)
+    c.lists[at].readings = n + 1
+    n
+}
+
+/// A group begins. One that has no room is left out, and so are those in it.
+priv fn open_stamp(mut c: Card, at: u64, name: str) needs { Vk } {
+    let open: u32 = 0
+    for s in c.lists[at].stamps { if s.to == 0 { open += 1 } }
+    // Every open group and this one still need a reading for their end.
+    if c.lists[at].readings + open + 2 > READINGS { return }
+    let from_ = read_clock_now(mut c, at)
+    c.lists[at].stamps.push(Stamp { name: name.clone(), depth: open, from_ })
+}
+
+/// The newest open group ends.
+priv fn close_stamp(mut c: Card, at: u64) needs { Vk } {
+    let last: Option<u64> = .None
+    for i in 0..c.lists[at].stamps.len() { if c.lists[at].stamps[i].to == 0 { last = .Some(i) } }
+    let .Some(i) = last else { return }
+    let to = read_clock_now(mut c, at)
+    c.lists[at].stamps[i].to = to
+}
+
+/// `Commands.end_group`. It never ends `(all)`, also not when a group had no room.
+priv fn close_group(mut c: Card, at: u64) needs { Vk } {
+    for i in 1..c.lists[at].stamps.len() { if c.lists[at].stamps[i].to == 0 { return close_stamp(mut c, at) } }
+}
+
+/// Fetches the readings of a list that is done, unless it had no groups.
+priv fn fetch_clock(mut c: Card, at: u64) needs { Vk } {
+    let stamps = std.mem.take(mut c.lists[at].stamps)
+    if stamps.len() < 2 || c.lists[at].serial < c.timed { return }
+    let n = c.lists[at].readings
+    let raw: Vec<u64> = Vec.filled(n.to_u64(), 0)
+    // 1 asks for 64 bits. The list is done, so nothing waits.
+    if Vk.read_queries(c.o.device, c.lists[at].clock_pool, 0, n, size(n.to_u64() * 8), mut raw, 8, 1) != 0 { return }
+    c.timed = c.lists[at].serial
+    c.times = times_of(stamps, raw, c.o.clock_bits, c.o.clock_ns)
+}
+
+/// Readings as times. A clock may have fewer than 64 bits, and then it starts over at 0.
+priv fn times_of(stamps: [Stamp], raw: [u64], bits: u32, ns: f32) -> Vec<gpu.GroupTime> {
+    let mask: u64 = if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+    let out: Vec<gpu.GroupTime> = []
+    for s in stamps {
+        if s.to == 0 { continue }
+        let ticks = raw[s.to.to_u64()].wrapping_sub(raw[s.from_.to_u64()]) & mask
+        out.push(gpu.GroupTime { name: s.name.clone(), depth: s.depth, ms: (ticks.to_f64() * ns.to_f64() / 1.0e6).to_f32() })
+    }
+    out
+}
+
+/// The times of the newest list that is done, once.
+priv fn take_times(mut c: Card) -> Vec<gpu.GroupTime> needs { Vk } {
+    refresh(mut c)
+    for i in 0..c.lists.len() { if !c.lists[i].open && c.lists[i].serial <= c.done && !c.lists[i].stamps.is_empty() { fetch_clock(mut c, i) } }
+    std.mem.take(mut c.times)
+}

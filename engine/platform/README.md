@@ -118,3 +118,13 @@ The header of 3.4.22 has no function for these: a draw count read from a buffer,
 - `blood test engine/platform` draws offscreen on Direct3D 12, with its validation layer, and on Vulkan. The layer needs the optional Windows feature "Graphics Tools".
 - `recover_tests.blood` loses the card at many moments of a game, on a card in memory. `LOSE_AT_EVERY_CALL=0..160 blood test engine/platform -k "every single call"` tries each call of the first frame.
 - `layout_tests.blood` compares struct sizes with the ones clang gives for SDL's header.
+
+## Another way to the graphics card
+
+SDL draws with Direct3D 12. A package can bring a backend of its own, as `engine/vulkan` does: a layer that is a `gpu.Driver` and a `platform.Cards`, named after `platform.Native`. `backend.blood` says what such a layer has to do.
+
+- `--gpu vulkan` or `--gpu direct3d12` picks a backend, and so does `platform.GpuOptions { backend: .. }`. `.Vulkan` there is Vulkan through SDL, and `.NativeVulkan` is `engine/vulkan`. The examples' own switches called `vulkan` mean the one through SDL.
+- SDL draws where the other backend cannot open the card, cannot show pictures, or does not come back after a loss. `Platform.gpu_note` says why. `or_sdl: false` makes that an error, and a game that was built without the backend always gets one.
+- `Platform.gpu_remark` has a line for whoever works on the game, such as that `debug` was asked for and no validation layer is installed. While it is there, an empty `Platform.complaints` says nothing about mistakes.
+- A test or a measurement calls `p.expect_backend(g, asked)?` after `open_gpu`. It fails when another backend draws.
+- `BLOODSACK_GPU` in the environment changes what a program asks for, without a change to it. It takes `vulkan`, `vulkan-step` or `direct3d12`, and any other word is an error.

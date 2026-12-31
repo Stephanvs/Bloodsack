@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 48 types and 97
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 100
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -313,6 +313,22 @@ pub fn Gpu.caps(g: Gpu) -> Caps needs { Driver }
 /// and only whoever submits has to ask.
 pub fn Gpu.lost(g: Gpu) -> bool needs { Driver }
 
+/// Turns the card's clock on: from now on it times every group of commands (`Commands.group`). The renderer makes a group
+/// of each pass, so a frame then tells how long each pass took. Only a card with `caps().timestamps` can.
+///
+/// ```
+/// g.time_groups(true)
+/// // In every frame, after `submit`:
+/// for x in g.group_times() { show(x.name, x.ms) }     // a frame or two late, and empty when nothing is new
+/// ```
+pub fn Gpu.time_groups(g: Gpu, on: bool) needs { Driver }
+
+/// The times of the newest list that is done and has groups. It never waits, and tells each list once.
+///
+/// The card may work on several passes at once. A group then ends when all of its work is done, so the times of
+/// passes that overlap add up to more than the whole.
+pub fn Gpu.group_times(g: Gpu) -> Vec<GroupTime> needs { Driver }
+
 /// Whether the card can use `format` in all the ways `uses` names at once.
 pub fn Gpu.supports(g: Gpu, format: Format, uses: TextureUse) -> bool needs { Driver }
 
@@ -411,6 +427,14 @@ pub fn Error.text(e: Error) -> str
 /// Why every call fails once the card is lost.
 pub const LOST: str = "the graphics card stopped answering, and everything on it is gone. Close this GPU, open it again and load again"
 
+/// The bits of a number that say which GPU it is of: a device has them, and so has everything that was made on it, its
+/// lists and its passes. A backend gives each device that it opens other ones. The rest of a number may come again, such
+/// as an address, so these bits are what keeps a thing of a closed GPU apart from the things of the next one.
+pub const OWNER: u64 = 0xFFFF_0000_0000_0000
+
+/// Whether two numbers are of the same GPU.
+pub fn same_gpu(a: u64, b: u64) -> bool
+
 /// Why something that a pass kept can not be used with the GPU that is open now.
 pub const CLOSED: str = "it was made on a GPU that was closed since, for example because the card was lost. Compare `g.id()` with the number you saw last, and make it again when that is another one, as `engine/screen` does"
 
@@ -428,7 +452,7 @@ pub struct Caps {
     pub uniforms: u32 = 4
     pub color_targets: u32 = 8
 
-    /// Reads GPU clocks inside a command list. SDL 3.4.22 cannot.
+    /// Times groups of commands by the card's own clock: `Gpu.time_groups`. SDL 3.4.22 cannot.
     pub timestamps: bool = false
     /// Takes the number of draws from a buffer.
     pub draw_count: bool = false
@@ -440,6 +464,16 @@ pub struct Caps {
     pub ray_tracing: bool = false
     /// Runs compute beside drawing on a queue of its own.
     pub async_compute: bool = false
+}
+
+/// How long the card worked on one group of commands, by the card's own clock.
+@derive(Eq, Show)
+pub struct GroupTime {
+    /// The name that `Commands.group` got. The first of a list is `(all)`, the whole list.
+    pub name: str
+    /// How many groups are around it. 0 for `(all)`.
+    pub depth: u32
+    pub ms: f32
 }
 
 /// The things a GPU owns.
@@ -536,6 +570,11 @@ pub service Driver {
     fn blit(c: u64, from_: Texture, to: Texture);
     fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]);
     fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]);
+    /// Turns the timing of groups on or off, for the lists that begin from now on. Without `Caps.timestamps` it does
+    /// nothing.
+    fn time_groups(device: u64, on: bool);
+    /// The times of the newest list with groups that is done and was not told yet. Empty when there is none.
+    fn group_times(device: u64) -> Vec<GroupTime>;
     fn group(c: u64, name: str);
     fn end_group(c: u64);
 

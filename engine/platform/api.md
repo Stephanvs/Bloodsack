@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 27 types and 44
+The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 50
 functions of the package, in the namespace `platform`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `platform`.
 | `platform` | The desktop platform: SDL3 behind typed Blood values |
 | `play` | A game's whole `main`: a window for the player, and switches for tests, tools and coding agents |
 | `audio` | The sound device |
+| `backend` | Which backend draws, and the seam for a package that brings one of its own |
 | `careful` | Keeping calls away from a graphics card that is lost |
 | `desktop` | `sack.Host` on a desktop: a game that calls `sack.run` gets a window, input, files, pictures, sound and saves |
 | `events` | Turns SDL's events into the engine's input events |
@@ -153,6 +154,45 @@ pub fn Speaker.driver(_s: Speaker) -> str needs { Sdl }
 pub fn Speaker.close(move s: Speaker) needs { Sdl }
 ```
 
+## `backend.blood`: Which backend draws, and the seam for a package that brings one of its own
+
+```blood
+/// Why the native backend does not open in a game that has none.
+pub const WITHOUT_VULKAN: str = "this game was built without `engine/vulkan`. `sack add vulkan` brings it, and `main` names `vulkan.Backend` after `platform.Native`"
+
+/// What `gpu.Caps.driver` says of the engine's own Vulkan backend.
+pub const NATIVE_VULKAN: str = "native vulkan"
+
+/// What a program asks for after `BLOODSACK_GPU` had its say. An explicit `.Direct3d12` stays, so a test can still compare
+/// two backends.
+pub fn GpuOptions.asked(how: GpuOptions) -> GpuOptions needs { Sdl } fails { Error }
+
+/// Opens the GPU. Without a `backend`, SDL picks one that takes the shaders this package ships.
+pub fn open_gpu(_p: Platform, how: GpuOptions = GpuOptions {}) -> gpu.Gpu needs { Cards, Sdl } fails { Error }
+
+/// Why the GPU that was opened last is not the one that was asked for. `.None` when it is.
+pub fn Platform.gpu_note(_p: Platform) -> Option<str> needs { Sdl }
+
+/// Keeps a line for `Platform.gpu_remark`. The layer of a backend calls it in `Cards.open`.
+pub fn remark(line: str) needs { Sdl }
+
+/// What somebody who works on the game should know about the GPU that was opened last, although it draws as asked: that
+/// `debug` was wanted and nothing checks the calls. The host prints it. A test that asserts `complaints() == []` says
+/// nothing about mistakes while this is there.
+pub fn Platform.gpu_remark(_p: Platform) -> Option<str> needs { Sdl }
+
+/// Fails unless `g` draws through the backend that was asked for. For tests and measurements, where a quiet change
+/// to SDL would give a result about the wrong backend. `BLOODSACK_GPU` counts here too.
+pub fn Platform.expect_backend(p: Platform, g: gpu.Gpu, asked: Backend) needs { gpu.Driver, Sdl } fails { Error }
+
+/// A window as Windows knows it: its `HWND` and the `HINSTANCE` of the program.
+@derive(Copy)
+pub struct WindowHandles { pub window: u64, pub program: u64 }
+
+/// The handles of a window that `Cards.attach` got. Only Windows has them.
+pub fn window_handles(window: u64) -> Option<WindowHandles> needs { Sdl }
+```
+
 ## `careful.blood`: Keeping calls away from a graphics card that is lost
 
 ```blood
@@ -177,6 +217,8 @@ pub service Cards {
     /// Gives back what `Gpu` knows nothing of, before the device closes: the proof, lists that were never submitted, and
     /// downloads that nobody took. It must not use the card. A `proof` of 0 is none.
     fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]);
+    /// What a backend of its own was told by its driver or validation layer since the program started.
+    fn mistakes() -> Vec<str>;
 }
 
 /// Lies over a driver and the `Cards` that open it, as the comment above tells. `platform.Plain` holds it.
@@ -319,16 +361,23 @@ pub fn Platform.rumble(_p: Platform, pad: u32, low: f32, high: f32, ms: u32) -> 
 ## `gpu_codes.blood`: How a GPU opens, and SDL's numbers for the contract's enums
 
 ```blood
-/// Which graphics interface to use. `.Any` lets SDL choose.
+/// Which graphics interface to use. `.Any` lets SDL choose. `.Direct3d12` and `.Vulkan` go through SDL.
+/// `.NativeVulkan` is the engine's own backend from `engine/vulkan`.
 @derive(Copy, Eq, Show)
-pub enum Backend { Any, Direct3d12, Vulkan }
+pub enum Backend { Any, Direct3d12, Vulkan, NativeVulkan }
 
 /// How a GPU opens.
 @derive(Copy)
 pub struct GpuOptions {
     pub backend: Backend = Backend.Any
-    /// Checks every call and turns the system's validation layer on. `Platform.complaints` lists what it says.
+    /// Checks every call and turns the system's validation layer on. `Platform.complaints` lists what it says, and
+    /// `Platform.gpu_remark` says when there is none.
     pub debug: bool = false
+    /// Waits for the card after every pass, where the backend can. `debug` does it too. It is slow, and a pass that loses
+    /// the card is then known by its name.
+    pub step: bool = false
+    /// Where `.NativeVulkan` cannot run, SDL draws, and `Platform.gpu_note` says why. Without this, opening fails.
+    pub or_sdl: bool = true
 }
 ```
 
@@ -339,9 +388,9 @@ pub struct GpuOptions {
 /// text of the first 64 in SDL's global properties, so no Blood state is shared between threads.
 pub fn on_log(user: Address, _category: i32, priority: i32, message: std.ffi.CStr) needs { Sdl }
 
-/// Every warning and error since the program started, oldest first, at most 64. A test asserts that
-/// it is empty.
-pub fn Platform.complaints(_p: Platform) -> Vec<str> needs { Sdl }
+/// Every warning and error since the program started, oldest first: at most 64 of SDL's, behind those of a backend of
+/// its own. A test asserts that it is empty.
+pub fn Platform.complaints(_p: Platform) -> Vec<str> needs { Sdl, Cards }
 ```
 
 ## `models.blood`: Models from the asset folder, for `cx.scene.model(..)` and the component `sack.Mesh`
@@ -442,9 +491,6 @@ pub extern service Sdl {
 ## `sdl_driver.blood`: SDL's GPU API as the engine's GPU contract
 
 ```blood
-/// Opens the GPU. Without a `backend`, SDL picks one that takes the shaders this package ships.
-pub fn open_gpu(_p: Platform, how: GpuOptions = GpuOptions {}) -> gpu.Gpu needs { Cards } fails { Error }
-
 /// Gives the GPU a window to draw in. The picture takes linear light where the system allows it, like
 /// every `Srgb` texture. With `vsync` a frame waits for the display.
 pub fn attach(g: gpu.Gpu, w: Window, vsync: bool = true) -> gpu.Surface needs { Cards } fails { Error }

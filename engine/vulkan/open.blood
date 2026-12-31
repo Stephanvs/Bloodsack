@@ -1,0 +1,299 @@
+/// Opening a card: the loader, an instance, the messenger, and a device with one queue.
+namespace vulkan
+
+/// How a card opens.
+@derive(Copy)
+pub struct Options {
+    /// Turns the layer `VK_LAYER_KHRONOS_validation` on when it is installed.
+    pub debug: bool = false
+    /// Marks the work of every list where the card can remember marks, so that a lost card can say which shader it
+    /// was in. `debug` does it too.
+    pub trace: bool = false
+    /// Submits every pass by itself and waits until the card is done with it. It is slow. A pass that hangs or loses the
+    /// card is then known by its name, and a barrier that is missing cannot hide: the picture must be the same with and
+    /// without it.
+    pub step: bool = false
+}
+
+/// Every number this backend gives out has this bit. SDL's numbers are addresses, which never have it.
+const TAG: u64 = 0x8000_0000_0000_0000
+
+/// Whether a number of the contract belongs to this backend.
+pub fn is_ours(id: u64) -> bool { id & TAG != 0 }
+
+/// The layer that checks every call. It comes with the Vulkan SDK.
+const VALIDATION: str = "VK_LAYER_KHRONOS_validation"
+
+/// Vulkan 1.3, as it packs versions.
+const NEEDED: u32 = 0x403000
+
+/// Opens the first card that has Vulkan 1.3 and a queue that draws and computes, best a real graphics
+/// card. `welcome` takes the result, which is an address. The error says why this computer cannot, so a caller
+/// can use SDL instead.
+pub fn open(messages: Messages, how: Options) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+    if System.load(c"vulkan-1.dll") is .None { fail gpu.Error { what: "start Vulkan", why: "this computer has no Vulkan driver" } }
+    // A loader of version 1.0 has no function that gives its version, and calling it would end the program.
+    if instance_address(0, "vkEnumerateInstanceVersion") == 0 { fail gpu.Error { what: "start Vulkan", why: "the driver has version 1.0, and the engine needs 1.3. A newer driver may have it" } }
+    let version: u32 = 0
+    check(Vk.instance_version(mut version), "ask for the version of Vulkan")?
+    if version < NEEDED { fail gpu.Error { what: "start Vulkan", why: "the driver has version ${version_text(version)}, and the engine needs 1.3. A newer driver may have it" } }
+
+    let pad = pad_open()?
+    defer System.free(pad.at)
+    let o = Opened { messages: messages.at, step: yes(how.step) }
+    open_instance(mut o, mut pad, messages, how)?
+    errdefer close_instance(o)
+    open_device(mut o, mut pad, how.debug || how.trace)?
+    errdefer Vk.destroy_device(o.device, 0)
+    let .Some(at) = System.malloc(size(std.mem.size_of<Opened>())) else { fail gpu.Error { what: "allocate", why: "the computer is out of memory" } }
+    let _ = System.put_opened(at, o, size(std.mem.size_of<Opened>()))
+    at.raw
+}
+
+/// What `open` left behind for a device.
+priv fn read_opened(device: u64) -> Opened needs { System } {
+    let o = Opened {}
+    let _ = System.get_opened(mut o, Address { raw: device & 0xFFFF_FFFF_FFFF }, size(std.mem.size_of<Opened>()))
+    o
+}
+
+priv fn open_instance(mut o: Opened, mut pad: Pad, messages: Messages, how: Options) needs { System, Vk, Guarded } fails { gpu.Error } {
+    let layers: Vec<str> = []
+    // `Beside` tells the developer when it is missing.
+    if how.debug && has_layer(VALIDATION) { layers.push(VALIDATION.clone()) }
+    let there = instance_extensions()
+    let extensions: Vec<str> = []
+    if there.contains("VK_EXT_debug_utils") { extensions.push("VK_EXT_debug_utils") }
+    if there.contains("VK_KHR_surface") && there.contains("VK_KHR_win32_surface") {
+        extensions.push("VK_KHR_surface")
+        extensions.push("VK_KHR_win32_surface")
+    } else { fail gpu.Error { what: "start Vulkan", why: "the driver cannot show pictures in a window. A newer driver may" } }
+
+    let hearing = MessengerInfo { severity: 0x1100, types: 7, callback: System.message_sink(), user: messages.at }
+    // Chained as well, so it hears about the instance itself.
+    let chained = System.put_messenger(room(mut pad, 48), hearing, size(48))
+    let application = System.put_application(room(mut pad, 48), ApplicationInfo { engine: pad_text(mut pad, "Bloodsack"), api: NEEDED }, size(48))
+    check(Vk.create_instance(InstanceInfo {
+        next: if there.contains("VK_EXT_debug_utils") { chained.raw } else { 0 }, application: application.raw
+        layer_count: layers.len().to_u32(), layers: pad_texts(mut pad, layers)
+        extension_count: extensions.len().to_u32(), extensions: pad_texts(mut pad, extensions)
+    }, 0, mut o.instance), "start Vulkan")?
+    let create = instance_address(o.instance, "vkCreateDebugUtilsMessengerEXT")
+    o.destroy_messenger = instance_address(o.instance, "vkDestroyDebugUtilsMessengerEXT")
+    if create != 0 && o.destroy_messenger != 0 { let _ = Guarded.create_messenger(create, o.instance, hearing, mut o.messenger) }
+}
+
+priv fn close_instance(o: Opened) needs { Vk, Guarded } {
+    if o.messenger != 0 { Guarded.destroy_messenger(o.destroy_messenger, o.instance, o.messenger) }
+    Vk.destroy_instance(o.instance, 0)
+}
+
+priv fn instance_address(instance: u64, name: str) -> u64 needs { Vk } {
+    provide { std.mem.Arena } { Vk.instance_address(instance, std.ffi.CStr.from_str(name) ?? c"") }
+}
+priv fn device_address(device: u64, name: str) -> u64 needs { Vk } {
+    provide { std.mem.Arena } { Vk.device_address(device, std.ffi.CStr.from_str(name) ?? c"") }
+}
+
+/// The extensions that the loader and the drivers offer an instance.
+priv fn instance_extensions() -> Vec<str> needs { Vk } {
+    let n: u32 = 0
+    if Vk.count_instance_extensions(0, mut n, 0) < 0 || n == 0 { return [] }
+    let all: Vec<Extension> = Vec.filled(n.to_u64(), Extension {})
+    if Vk.list_instance_extensions(0, mut n, mut all) < 0 { return [] }
+    all.map({ x => fixed_text(x.name) })
+}
+
+priv fn has_layer(name: str) -> bool needs { Vk } {
+    let n: u32 = 0
+    if Vk.count_layers(mut n, 0) < 0 || n == 0 { return false }
+    let all: Vec<LayerProperties> = Vec.filled(n.to_u64(), LayerProperties {})
+    if Vk.list_layers(mut n, mut all) < 0 { return false }
+    all.any({ x => fixed_text(x.name) == name })
+}
+
+/// Features of Vulkan 1.0 the engine uses where the card has them, by their place in
+/// `VkPhysicalDeviceFeatures`. The first is `robustBufferAccess`: a shader that reads or writes past the end
+/// of a buffer does no harm. Without it such a read can hang the card, which Windows answers by resetting the
+/// driver for every program on the computer. Then cube arrays, blending per target, sample shading, many
+/// indirect draws, their first instance, depth bias clamp, lines, anisotropy, BC textures, storage writes in
+/// vertex and fragment shaders, more storage formats, storage without a format, and 64 and 16-bit numbers.
+const BASIC: [u64; 17] = [0, 2, 3, 6, 9, 10, 12, 13, 19, 22, 25, 26, 29, 31, 32, 40, 41]
+
+priv fn open_device(mut o: Opened, mut pad: Pad, marks: bool) needs { System, Vk } fails { gpu.Error } {
+    let what = "open a graphics card with Vulkan"
+    let cards: [u64; 16] = [0; 16]
+    let count: u32 = 16
+    check(Vk.list_cards(o.instance, mut count, mut cards), what)?
+    let about = Properties {}
+    let best: u32 = 0
+    for i in 0..count.to_u64() {
+        let p = Properties {}
+        Vk.card_properties(cards[i], mut p)
+        let .Some(family) = work_family(cards[i]) else { continue }
+        if p.api < NEEDED || !device_extensions(cards[i]).contains("VK_KHR_swapchain") { continue }
+        // A graphics card of its own, then one inside the processor, then a virtual one.
+        let rank: u32 = match p.kind { 2 => 4, 1 => 3, 3 => 2, _ => 1 }
+        if rank > best {
+            best = rank
+            about = p
+            o.card = cards[i]
+            o.family = family.0
+            o.clock_bits = family.1
+        }
+    }
+    if best == 0 { fail gpu.Error { what, why: "none of the $count cards has Vulkan 1.3, a queue that draws and computes, and a way to show pictures in a window" } }
+
+    let at13 = System.put_features13(room(mut pad, 80), Features13 {}, size(80))
+    let at12 = System.put_features12(room(mut pad, 208), Features12 { next: at13.raw }, size(208))
+    let at11 = System.put_features11(room(mut pad, 64), Features11 { next: at12.raw }, size(64))
+    let has = Features2 { next: at11.raw }
+    Vk.card_features(o.card, mut has)
+    let has11 = Features11 {}
+    let has12 = Features12 {}
+    let has13 = Features13 {}
+    let _ = System.get_features11(mut has11, at11, size(64))
+    let _ = System.get_features12(mut has12, at12, size(208))
+    let _ = System.get_features13(mut has13, at13, size(80))
+    // Synchronization2, dynamic rendering and timeline semaphores. Vulkan 1.3 promises them.
+    if has13.on[9] == 0 || has13.on[12] == 0 || has12.on[37] == 0 { fail gpu.Error { what, why: "its driver lacks a part of Vulkan 1.3 that the engine needs" } }
+
+    // The renderer's own shaders need all of these, so without one of them the first picture would end the game.
+    if has12.on[7] == 0 || has.on[41] == 0 { fail gpu.Error { what, why: "its driver has no 16-bit numbers in shaders" } }
+    if has.on[31] == 0 || has.on[32] == 0 { fail gpu.Error { what, why: "its shaders cannot read and write textures without naming their format" } }
+    if has11.on[11] == 0 { fail gpu.Error { what, why: "its shaders do not learn the first instance of a draw" } }
+
+    let there = device_extensions(o.card)
+    let extensions: Vec<str> = ["VK_KHR_swapchain"]
+    let more = robust_chain(o.card, mut pad, there, has.on[0] != 0, mut extensions)
+    more = fault_chain(o.card, mut pad, there, more, mut extensions)
+    let marked = marks && there.contains("VK_NV_device_diagnostic_checkpoints")
+    if marked { extensions.push("VK_NV_device_diagnostic_checkpoints") }
+
+    let want13 = Features13 { next: more }
+    // The same promise for images, where the card has it.
+    want13.on[0] = has13.on[0]
+    want13.on[9] = 1
+    want13.on[12] = 1
+    let next13 = System.put_features13(room(mut pad, 80), want13, size(80))
+    let want12 = Features12 { next: next13.raw }
+    want12.on[7] = 1
+    want12.on[37] = 1
+    let next12 = System.put_features12(room(mut pad, 208), want12, size(208))
+    let want11 = Features11 { next: next12.raw }
+    // Shaders that ask for the first instance or the draw's number.
+    want11.on[11] = has11.on[11]
+    let next11 = System.put_features11(room(mut pad, 64), want11, size(64))
+    let want = Features2 { next: next11.raw }
+    for i in BASIC { want.on[i] = has.on[i] }
+
+    let first: f32 = 1.0
+    let priority = System.put_u32(room(mut pad, 4), [first.to_bits()], size(4))
+    let queues = System.put_queue(room(mut pad, 40), QueueInfo { family: o.family, priorities: priority.raw }, size(40))
+    let chain = System.put_features2(room(mut pad, 240), want, size(240))
+    check(Vk.create_device(o.card, DeviceInfo {
+        next: chain.raw, queues: queues.raw
+        extension_count: extensions.len().to_u32(), extensions: pad_texts(mut pad, extensions)
+    }, 0, mut o.device), what)?
+    o.can = abilities(want.on, want11.on, want12.on)
+    Vk.get_queue(o.device, o.family, 0, mut o.queue)
+    Vk.card_memory(o.card, mut o.memory)
+    o.name = about.name
+    o.clock_ns = std.f32.from_bits((about.limits[53] & 0xFFFF_FFFF).to_u32())
+    o.max_anisotropy = if has.on[19] != 0 { std.f32.from_bits((about.limits[34] & 0xFFFF_FFFF).to_u32()) } else { 1.0 }
+    o.uniform_align = std.num.max(about.limits[40], 16)
+    o.granularity = about.limits[6]
+    o.name_object = device_address(o.device, "vkSetDebugUtilsObjectNameEXT")
+    o.begin_label = device_address(o.device, "vkCmdBeginDebugUtilsLabelEXT")
+    o.end_label = device_address(o.device, "vkCmdEndDebugUtilsLabelEXT")
+    if extensions.contains("VK_EXT_device_fault") { o.fault_info = device_address(o.device, "vkGetDeviceFaultInfoEXT") }
+    if marked {
+        o.set_mark = device_address(o.device, "vkCmdSetCheckpointNV")
+        o.read_marks = device_address(o.device, "vkGetQueueCheckpointData2NV")
+    }
+}
+
+/// What a shader may declare that it needs, by its number in SPIR-V, and the feature that must be on for it: the struct,
+/// 10, 11 or 12, and the place in it. A shader that needs anything else is refused, because Vulkan forbids to load it.
+const ABILITIES: [(u32, u32, u64); 12] = [
+    (9, 12, 7), (8, 12, 8), (11, 10, 40), (22, 10, 41), (25, 10, 28), (34, 10, 2), (45, 10, 2), (35, 10, 6), (52, 10, 6), (55, 10, 31), (56, 10, 32), (4427, 11, 11)
+]
+/// Those that every card has: matrices, plain shaders, images and buffers of one dimension, more formats for images that a
+/// shader writes, questions about an image, fine and coarse slopes, and the first of the operations across a group.
+const EVERY_CARD: [u32; 10] = [0, 1, 43, 44, 46, 47, 49, 50, 51, 61]
+
+/// One bit for each of `ABILITIES` that is on.
+priv fn abilities(on10: [u32; 55], on11: [u32; 12], on12: [u32; 47]) -> u32 {
+    let can: u32 = 0
+    for i in 0..ABILITIES.len() {
+        let (_, which, at) = ABILITIES[i]
+        let on = match which { 10 => on10[at], 11 => on11[at], _ => on12[at] }
+        if on != 0 { can |= 1 << i.to_u32() }
+    }
+    can
+}
+
+/// The first thing that a shader needs and that is not on, by its number in SPIR-V.
+priv fn lacking(spirv: [u8], can: u32) -> Option<u32> {
+    let r = std.bytes.Reader.new(spirv)
+    // Five words of header, then what it needs, one instruction of two words each.
+    if r.skip(20) is .None { return .None }
+    while r.u32_le() is .Some(head) && head == 0x0002_0011 {
+        let .Some(need) = r.u32_le() else { return .None }
+        if EVERY_CARD.any({ x => x == need }) { continue }
+        let on = for i in 0..ABILITIES.len() { if ABILITIES[i].0 == need { break can & (1 << i.to_u32()) != 0 } } else { false }
+        if !on { return .Some(need) }
+    }
+    .None
+}
+
+/// Turns `robustBufferAccess2` on where the card has it. Then a read past the end of a buffer gives 0, also one of
+/// an index or a vertex, and a write there does nothing. Direct3D 12 always behaves so, and the engine's shaders
+/// were written against it: a loop that ends at a 0 ends there too. The older promise allows any value of the
+/// buffer. It gives the address of the struct for `pNext`, or 0.
+priv fn robust_chain(card: u64, mut pad: Pad, there: Vec<str>, basic: bool, mut extensions: Vec<str>) -> u64 needs { System, Vk } {
+    if !basic || !there.contains("VK_EXT_robustness2") { return 0 }
+    let at = System.put_robust(room(mut pad, 32), RobustFeatures {}, size(32))
+    let asked = Features2 { next: at.raw }
+    Vk.card_features(card, mut asked)
+    let has = RobustFeatures {}
+    let _ = System.get_robust(mut has, at, size(32))
+    if has.on[0] == 0 { return 0 }
+    extensions.push("VK_EXT_robustness2")
+    System.put_robust(at, RobustFeatures { on: [1, has.on[1], 0] }, size(32)).raw
+}
+
+/// Turns `deviceFault` on where the card has it. `fault.blood` asks it after a loss.
+priv fn fault_chain(card: u64, mut pad: Pad, there: Vec<str>, next: u64, mut extensions: Vec<str>) -> u64 needs { System, Vk } {
+    if !there.contains("VK_EXT_device_fault") { return next }
+    let at = System.put_fault_features(room(mut pad, 24), FaultFeatures {}, size(24))
+    let asked = Features2 { next: at.raw }
+    Vk.card_features(card, mut asked)
+    let has = FaultFeatures {}
+    let _ = System.get_fault_features(mut has, at, size(24))
+    if has.on[0] == 0 { return next }
+    extensions.push("VK_EXT_device_fault")
+    System.put_fault_features(at, FaultFeatures { next, on: [1, 0] }, size(24)).raw
+}
+
+/// A queue family that draws and computes, and how many bits its clock has.
+priv fn work_family(card: u64) -> Option<(u32, u32)> needs { Vk } {
+    let families: [QueueFamily; 32] = [QueueFamily {}; 32]
+    let n: u32 = 32
+    Vk.card_queues(card, mut n, mut families)
+    for i in 0..n { if families[i.to_u64()].flags & 3 == 3 { return .Some((i, families[i.to_u64()].clock_bits)) } }
+    .None
+}
+
+priv fn device_extensions(card: u64) -> Vec<str> needs { Vk } {
+    let n: u32 = 0
+    if Vk.count_extensions(card, 0, mut n, 0) < 0 || n == 0 { return [] }
+    let all: Vec<Extension> = Vec.filled(n.to_u64(), Extension {})
+    if Vk.list_extensions(card, 0, mut n, mut all) < 0 { return [] }
+    all.map({ x => fixed_text(x.name) })
+}
+
+/// Text in an array of fixed length, up to its zero.
+priv fn fixed_text(raw: [u8]) -> str { std.text.from_utf8_lossy(raw[0..std.bytes.find_byte(raw, 0, raw.len(), 0)]) }
+
+priv fn version_text(v: u32) -> str { "${v >> 22}.${(v >> 12) & 0x3FF}" }

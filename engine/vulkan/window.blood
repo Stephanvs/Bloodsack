@@ -1,0 +1,301 @@
+/// Showing pictures in a window.
+///
+/// `make_surface` has none of the backend's state, so what it found lies in C memory like `Opened`. The first
+/// picture that a list asks for makes the swapchain. It is made again when the window has another size, and
+/// rests while the window has none.
+///
+/// Every semaphore here has one signal and one wait, and nothing waits for a signal that may never come:
+///
+/// | Semaphore | Signalled by | Waited for by |
+/// |---|---|---|
+/// | `arrived` | the system, when a picture is free | the list that draws into it |
+/// | `drawn` | that list, when it is done | the system, before it shows the picture |
+///
+/// When a list with a picture cannot be submitted, or a picture cannot be shown, a semaphore stays signalled.
+/// Then the screen is `stale`, and the next picture gets a new swapchain with new semaphores.
+namespace vulkan
+
+/// The number of a surface. Its low bits are the address of its `Attached`. No device has both of these bits, and so
+/// nothing of a device has them.
+const SURFACE: u64 = 0x6000_0000_0000_0000
+
+/// Pictures that may be on their way at once. More would only show old input later.
+const AHEAD: u64 = 2
+
+/// `VK_ERROR_SURFACE_LOST_KHR`: the window is gone, or the system took the surface away while the window lives. It never works
+/// again, so the next picture makes another one.
+const GONE: i32 = -1000000000
+/// `VK_ERROR_OUT_OF_DATE_KHR`: the window changed, and the swapchain does not fit any more.
+const OUT_OF_DATE: i32 = -1000001004
+/// `VK_SUBOPTIMAL_KHR`: it fits badly and still works.
+const SUBOPTIMAL: i32 = 1000001003
+
+/// A window as the backend sees it.
+priv struct Screen {
+    /// The number of the surface. 0 once it was dropped.
+    key: u64
+    a: Attached
+    chain: u64 = 0
+    w: u32 = 0, h: u32 = 0
+    /// The numbers of the swapchain's images, and for each the semaphore that says it is drawn.
+    images: Vec<u64> = []
+    drawn: Vec<u64> = []
+    /// Semaphores that say an image is free to draw into, used in turn.
+    arrived: Vec<u64> = []
+    turn: u64 = 0
+    /// The submissions of the last pictures.
+    sent: [u64; 2] = [0; 2]
+    /// The swapchain must be made again, or was never finished.
+    stale: bool = true
+    /// The system said `GONE`, and the surface was not made again yet.
+    gone: bool = false
+}
+
+/// Whether a number is one that `make_surface` gave.
+priv fn is_surface(id: u64) -> bool { is_ours(id) && id & SURFACE == SURFACE }
+
+/// Makes a surface for a window of Windows and picks the format of its pictures: linear light where the
+/// system offers it. `program` and `window` are its `HINSTANCE` and `HWND`. It gives the number for
+/// `gpu.Surface.adopt`. `drop_screen` takes it back before the window closes.
+priv fn make_surface(o: Opened, program: u64, window: u64, vsync: bool) -> (u64, gpu.Format) needs { System, Vk } fails { gpu.Error } {
+    let a = Attached { program, window, vsync: yes(vsync) }
+    let format = new_surface(o, mut a)?
+    a.format = format_code(format)
+    let bytes = size(std.mem.size_of<Attached>())
+    let .Some(at) = System.malloc(bytes) else {
+        Vk.destroy_surface(o.instance, a.surface, 0)
+        fail gpu.Error { what: DRAWING, why: "the computer is out of memory" }
+    }
+    let _ = System.put_attached(at, a, bytes)
+    (TAG | SURFACE | at.raw, format)
+}
+
+const DRAWING: str = "draw in the window"
+
+/// The surface alone, for the first time or after the system took one away.
+priv fn new_surface(o: Opened, mut a: Attached) -> gpu.Format needs { Vk } fails { gpu.Error } {
+    let raw: u64 = 0
+    check(Vk.create_surface(o.instance, SurfaceInfo { program: a.program, window: a.window }, 0, mut raw), DRAWING)?
+    errdefer Vk.destroy_surface(o.instance, raw, 0)
+    let works: u32 = 0
+    check(Vk.surface_works(o.card, o.family, raw, mut works), DRAWING)?
+    if works == 0 { fail gpu.Error { what: DRAWING, why: "the graphics card cannot show pictures in it" } }
+    let formats: [SurfaceFormat; 64] = [SurfaceFormat {}; 64]
+    let n: u32 = 64
+    check(Vk.surface_formats(o.card, raw, mut n, mut formats), DRAWING)?
+    let .Some(format) = pick_format(formats[0..n.to_u64()]) else { fail gpu.Error { what: DRAWING, why: "it takes none of the picture formats of the engine" } }
+    if a.format != 0 && a.format != format_code(format) { fail gpu.Error { what: DRAWING, why: "it takes another picture format than before" } }
+    a.surface = raw
+    format
+}
+
+/// The best of the formats that a window offers, in the usual colour space, which is number 0.
+priv fn pick_format(offered: [SurfaceFormat]) -> Option<gpu.Format> {
+    for want in [gpu.Format.Bgra8Srgb, .Rgba8Srgb, .Bgra8, .Rgba8] {
+        for x in offered { if x.format == format_code(want) && x.space == 0 { return .Some(want) } }
+    }
+    .None
+}
+
+/// `VkPresentModeKHR`. 2 waits for the display, and every system has it. Without `vsync` 0 shows a picture at
+/// once, and 1 shows the newest of several.
+priv fn pick_mode(offered: [u32], vsync: bool) -> u32 {
+    if vsync { return 2 }
+    if offered.any({ x => x == 0 }) { 0 } else if offered.any({ x => x == 1 }) { 1 } else { 2 }
+}
+
+/// How many pictures a swapchain gets: one more than the system needs, and best three. `most` is 0 where
+/// there is no limit.
+priv fn pick_count(least: u32, most: u32) -> u32 {
+    let n = std.num.max(least + 1, 3)
+    if most == 0 { n } else { std.num.min(n, most) }
+}
+
+/// The place of a surface in `Card.screens`. The first call takes over what `make_surface` made.
+priv fn screen_of(mut c: Card, surface: u64) -> u64 needs { System } {
+    for i in 0..c.screens.len() { if c.screens[i].key == surface { return i } }
+    let a = Attached {}
+    let _ = System.get_attached(mut a, Address { raw: surface & 0xFFFF_FFFF_FFFF }, size(std.mem.size_of<Attached>()))
+    let at = for i in 0..c.screens.len() { if c.screens[i].key == 0 { break i } } else { c.screens.len() }
+    let s = Screen { key: surface, a }
+    if at < c.screens.len() { c.screens[at] = move s } else { c.screens.push(move s) }
+    at
+}
+
+/// The next picture of a window, for one list to draw into. `.None` while the window has no size, and
+/// when the system gives none in time.
+priv fn lend_picture(mut c: Card, id: u64, surface: u64) -> Option<gpu.Lent> needs { System, Vk } fails { gpu.Error } {
+    let what = "get the window's next picture"
+    alive(c, what)?
+    // Its number is an address. Only one that `platform.attach` gave for this card, and that was not taken back, may be read.
+    if !is_surface(surface) || !c.windows.any({ w => w.1 == surface }) { fail gpu.Error { what, why: "this window belongs to another GPU, or it was taken back" } }
+    let .Some(at) = idle_list(mut c, id, what) else { return .None }
+    let k = screen_of(mut c, surface)
+    // Making the swapchain again would pull the picture from under the other list.
+    for l in c.lists { if l.open && l.showing.any({ s => s.screen == k }) { fail gpu.Error { what, why: "a command list has one that was not submitted yet" } } }
+    // Wait until the picture before the last is done, so the CPU never runs far ahead.
+    let turn = c.screens[k].turn
+    let before = c.screens[k].sent[turn % AHEAD]
+    if !wait_for(mut c, before) { fail gpu.Error { what, why: gpu.LOST } }
+
+    // A window that changes at this very moment gets one new swapchain, and one whose surface is gone a new surface.
+    for _ in 0..3 {
+        if c.screens[k].gone { renew_surface(mut c, k)? }
+        let limits = SurfaceLimits {}
+        let asked = Vk.surface_limits(c.o.card, c.screens[k].a.surface, mut limits)
+        if is_gone(mut c, k, asked) { continue }
+        heed(mut c, asked, what)?
+        if limits.w == 0 || limits.h == 0 { return .None }
+        if c.screens[k].stale || c.screens[k].w != limits.w || c.screens[k].h != limits.h {
+            let made = try make_chain(mut c, k, limits)
+            if c.screens[k].gone { continue }
+            made?
+        }
+        let index: u32 = 0
+        let free = c.screens[k].arrived[turn % AHEAD]
+        let result = Vk.acquire(c.o.device, c.screens[k].chain, 1_000_000_000, free, 0, mut index)
+        if result == OUT_OF_DATE {
+            c.screens[k].stale = true
+            continue
+        }
+        if is_gone(mut c, k, result) { continue }
+        // 1 and 2 say that no picture came in time. The semaphore is untouched then.
+        if result == 1 || result == 2 { return .None }
+        heed(mut c, result, what)?
+        // The next picture gets a new swapchain.
+        let late = result == SUBOPTIMAL
+        let image = c.screens[k].images[index.to_u64()]
+        c.lists[at].showing.push(Showing { screen: k, index, arrived: free, drawn: c.screens[k].drawn[index.to_u64()], late })
+        // What it holds is of no use. The list brings it to the layout for showing at its end.
+        c.lists[at].out.push(Out { id: image, area: Area {}, layout: UNDEFINED, touch: Touch { stage: EVERYTHING, access: 0 } })
+        return .Some(gpu.Lent { texture: image, width: c.screens[k].w, height: c.screens[k].h })
+    }
+    // A new surface that is gone at once will not get better.
+    if c.screens[k].gone { check(GONE, what)? }
+    .None
+}
+
+/// Notes that the system took the surface away.
+priv fn is_gone(mut c: Card, k: u64, result: i32) -> bool {
+    if result == GONE { c.screens[k].gone = true }
+    result == GONE
+}
+
+/// Another surface for the same window, in the place of one that is gone.
+priv fn renew_surface(mut c: Card, k: u64) needs { Vk } fails { gpu.Error } {
+    let _ = Vk.wait_idle(c.o.device)
+    drop_images(mut c, k)
+    if c.screens[k].chain != 0 { Vk.destroy_swapchain(c.o.device, c.screens[k].chain, 0) }
+    c.screens[k].chain = 0
+    c.screens[k].stale = true
+    let a = c.screens[k].a
+    Vk.destroy_surface(c.o.instance, a.surface, 0)
+    a.surface = 0
+    let made = try new_surface(c.o, mut a)
+    c.screens[k].a = a
+    made?
+    c.screens[k].gone = false
+}
+
+/// Shows the picture of a list that was just submitted.
+priv fn show_picture(mut c: Card, s: Showing) needs { System, Vk } fails { gpu.Error } {
+    let k = s.screen
+    c.screens[k].sent[c.screens[k].turn % AHEAD] = c.sent
+    c.screens[k].turn += 1
+    pad_reset(mut c.pad)
+    let wait = System.put_u64(room(mut c.pad, 8), [s.drawn], size(8))
+    let chain = System.put_u64(room(mut c.pad, 8), [c.screens[k].chain], size(8))
+    let index = System.put_u32(room(mut c.pad, 4), [s.index], size(4))
+    let result = Vk.present(c.o.queue, PresentInfo { waits: wait.raw, chains: chain.raw, indices: index.raw })
+    if result != 0 || s.late { c.screens[k].stale = true }
+    if result != OUT_OF_DATE && !is_gone(mut c, k, result) { heed(mut c, result, "show a picture")? }
+}
+
+/// Makes the swapchain, or makes it again at the window's size. It stays `stale` until all of it is there.
+priv fn make_chain(mut c: Card, k: u64, limits: SurfaceLimits) needs { System, Vk } fails { gpu.Error } {
+    let what = "make pictures for the window"
+    c.screens[k].stale = true
+    // Nothing may still use the old images.
+    let idle = Vk.wait_idle(c.o.device)
+    heed(mut c, idle, what)?
+    refresh(mut c)
+    drop_images(mut c, k)
+
+    let modes: [u32; 16] = [2; 16]
+    let n: u32 = 16
+    let asked = Vk.surface_modes(c.o.card, c.screens[k].a.surface, mut n, mut modes)
+    let _ = is_gone(mut c, k, asked)
+    heed(mut c, asked, what)?
+    let mode = pick_mode(modes[0..n.to_u64()], c.screens[k].a.vsync != 0)
+    let old = c.screens[k].chain
+    let chain: u64 = 0
+    let made = Vk.create_swapchain(c.o.device, SwapchainInfo {
+        surface: c.screens[k].a.surface, images: pick_count(limits.least, limits.most), format: c.screens[k].a.format, space: 0
+        w: limits.w, h: limits.h
+        // Drawn into, copied to and read back, as far as the system allows.
+        usage: limits.usage & 0x13, turn: limits.turn, alpha: if limits.alphas & 1 != 0 { 1 } else { 8 }, mode, old
+    }, 0, mut chain)
+    if old != 0 { Vk.destroy_swapchain(c.o.device, old, 0) }
+    c.screens[k].chain = 0
+    let _ = is_gone(mut c, k, made)
+    heed(mut c, made, what)?
+    c.screens[k].chain = chain
+    c.screens[k].w = limits.w
+    c.screens[k].h = limits.h
+
+    let raw: [u64; 16] = [0; 16]
+    let n: u32 = 16
+    let listed = Vk.swapchain_images(c.o.device, chain, mut n, mut raw)
+    heed(mut c, listed, what)?
+    for i in 0..n.to_u64() {
+        let view = make_view(mut c, raw[i], c.screens[k].a.format, 1, Range {})?
+        let facts = Facts {
+            raw: raw[i], view: 0, code: c.screens[k].a.format, aspect: 1, w: limits.w, h: limits.h, layers: 1, mips: 1, samples: 1, volume: false
+            rest: Rest { layout: SHOWN, touch: Touch { stage: EVERYTHING, access: 0 }, read: false }
+        }
+        let id = add_row(mut c.images, Image { facts, place: .None, targets: [view], writes: [] })
+        c.screens[k].images.push(id)
+        let drawn = make_semaphore(mut c)?
+        c.screens[k].drawn.push(drawn)
+    }
+    for _ in 0..AHEAD {
+        let free = make_semaphore(mut c)?
+        c.screens[k].arrived.push(free)
+    }
+    c.screens[k].stale = false
+}
+
+priv fn make_semaphore(mut c: Card) -> u64 needs { Vk } fails { gpu.Error } {
+    let x: u64 = 0
+    let made = Vk.create_semaphore(c.o.device, SemaphoreInfo {}, 0, mut x)
+    heed(mut c, made, "make a semaphore")?
+    x
+}
+
+/// Forgets the swapchain's images and frees what belongs to them. The device is idle.
+priv fn drop_images(mut c: Card, k: u64) needs { Vk } {
+    for id in std.mem.replace(mut c.screens[k].images, []) {
+        if drop_row(mut c.images, id) is .Some(i) { for v in c.images.rows[i].value.targets { Vk.destroy_view(c.o.device, v, 0) } }
+    }
+    for x in std.mem.replace(mut c.screens[k].drawn, []) { Vk.destroy_semaphore(c.o.device, x, 0) }
+    for x in std.mem.replace(mut c.screens[k].arrived, []) { Vk.destroy_semaphore(c.o.device, x, 0) }
+}
+
+/// Takes a window back: everything of it goes, and the window may close afterwards. A list that still has
+/// its picture never reaches the GPU.
+priv fn drop_screen(mut c: Card, surface: u64) needs { System, Vk } {
+    let k = screen_of(mut c, surface)
+    for i in 0..c.lists.len() {
+        if c.lists[i].open && c.lists[i].showing.any({ s => s.screen == k }) {
+            spoil(mut c.lists[i], "submit work", "the window it draws into was taken back")
+            c.lists[i].dead = true
+            c.lists[i].showing.retain { s => s.screen != k }
+        }
+    }
+    let _ = Vk.wait_idle(c.o.device)
+    drop_images(mut c, k)
+    if c.screens[k].chain != 0 { Vk.destroy_swapchain(c.o.device, c.screens[k].chain, 0) }
+    Vk.destroy_surface(c.o.instance, c.screens[k].a.surface, 0)
+    System.free(Address { raw: surface & 0xFFFF_FFFF_FFFF })
+    c.screens[k] = Screen { key: 0, a: Attached {} }
+}

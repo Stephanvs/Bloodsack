@@ -8,6 +8,7 @@ priv layer OneAddress: Cards {
     fn attach(_device: u64, window: u64, _vsync: bool) -> gpu.Surface { gpu.Surface.adopt(window, .Bgra8) }
     fn detach(_device: u64, _window: u64) {}
     fn let_go(_device: u64, _proof: u64, _lists: [u64], _reads: [gpu.Reading]) {}
+    fn mistakes() -> Vec<str> { [] }
 }
 
 fn card() -> gpu.Gpu needs { Cards } fails { Error } { gpu.Gpu.adopt(Cards.open(GpuOptions {})?.device) }
@@ -18,7 +19,7 @@ test "a card gets a number of its own, also at the address of the last one" {
         let first = a.id()
         a.close()
         let b = card()?
-        assert b.id() != first && b.id() & ADDRESS == 7
+        assert b.id() != first && b.id() & ~gpu.OWNER == 7
         // A pass that still has the first number asks a card that is not there.
         assert !b.lost() && gpu.Driver.lost(first)
         b.close()
@@ -158,6 +159,9 @@ test "what was kept across a loss is given back to the next card without harm" {
         let (next, kept) = after_a_loss()?
         defer next.close()
         let Kept { buffer: b, texture: t, staging, read, late, .. } = move kept
+        // The next card made things of its own meanwhile, and they lie where the old ones lay.
+        let (mine, other) = (try next.buffer(64, vertex: true, storage: true), try next.texture(PICTURE))
+        let fresh = move try next.staging(1024)
         next.release_staging(move staging)
         // Whoever waits for the numbers gets to know that they never come.
         assert read.ready(next)
@@ -167,7 +171,16 @@ test "what was kept across a loss is given back to the next card without harm" {
         assert (try next.read_texture(t)).err() == .Some(gpu.Error { what: "read back a texture", why: gpu.CLOSED })
         next.release_buffer(b)
         next.release_texture(t)
-        // The new card's own work is not touched by any of it.
+        // The new card's own things are not touched by any of it.
+        let (mine, other) = (mine?, other?)
+        let up = move fresh?
+        let c = next.commands()?
+        up.bytes(next, mine, 0, [9, 8, 7, 6])
+        up.flush(next, mut c)
+        c.blit(other, other)
+        c.submit()?
+        next.release_staging(move up)
+        assert next.read_buffer(mine, 0, 4)? == [9, 8, 7, 6]
         let own = next.buffer(64, vertex: true, storage: true)?
         let read = next.download(own, 0, 16)?
         assert read.take(next)?.len() == 16
@@ -182,8 +195,15 @@ test "a `vgeo.Renderer` that a game kept across a loss closes on the next card" 
         let r = move try vgeo.Renderer.open(mut g, width: 64, height: 64, pool_bytes: 1048576, page_bytes_per_frame: 262144)
         let next = next_card(move g)
         defer next.close()
-        move r?.close(next)
-        move vgeo.Renderer.open(mut next, width: 64, height: 64, pool_bytes: 1048576, page_bytes_per_frame: 262144)?.close(next)
+        let fresh = move try vgeo.Renderer.open(mut next, width: 64, height: 64, pool_bytes: 1048576, page_bytes_per_frame: 262144)
+        // The new one is there before the old one goes, and it still works afterwards.
+        match move r { .Ok(old) => old.close(next), .Err(_) => { assert false } }
+        let fresh = move fresh?
+        defer fresh.close(next)
+        let c = next.commands()?
+        let drawn = try fresh.draw(mut next, mut c, vgeo.Camera.looking(math.Vec3.new(0.0, 2.0, 5.0), math.Vec3.ZERO, width: 64.0, height: 64.0))
+        c.submit()?
+        let _ = drawn?
         assert Seen.faults() == [] && gpu.Losses.problems() == []
     }
 }
@@ -236,6 +256,25 @@ test "a list that uses something of the lost card is refused with words, and the
         assert (try c.submit()).err() == .Some(gpu.Error { what: "map staging memory", why: gpu.CLOSED })
         next.release_staging(move staging)
         assert !next.lost() && Seen.faults() == [] && gpu.Losses.problems() == []
+    }
+}
+
+/// SDL draws when the native backend does not come back after a loss. What a layer kept has numbers of that backend then,
+/// and SDL would take them for addresses.
+test "a thing of the native backend is refused on SDL's card" {
+    provide { gpu.Memory, DryCard([]), Careful } {
+        let g = card()?
+        defer g.close()
+        let old: u64 = 1 << 63 | 5
+        gpu.Driver.drop(g.id(), .Texture, old)
+        gpu.Driver.unmap(g.id(), old)
+        assert (try gpu.Driver.map(g.id(), old)).err() == .Some(gpu.Error { what: "map staging memory", why: gpu.CLOSED })
+        let c = g.commands()?
+        gpu.Driver.copy_in(c.id(), old, [], [])
+        assert (try c.submit()).err() == .Some(gpu.Error { what: "upload from staging memory", why: gpu.CLOSED })
+        let c = g.commands()?
+        c.submit()?
+        assert !g.lost() && Seen.faults() == []
     }
 }
 

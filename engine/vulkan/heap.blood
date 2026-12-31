@@ -1,0 +1,142 @@
+/// Memory of the card, taken in large blocks and handed out in pieces. Vulkan allows only a few
+/// thousand blocks, and each takes long to get.
+namespace vulkan
+
+/// A free piece of a block.
+@derive(Copy, Eq, Show)
+priv struct Gap { at: u64, bytes: u64 }
+
+/// One block. Gaps are in order, never touch each other and are never empty.
+priv struct Block {
+    memory: u64
+    /// Which of the card's kinds of memory it is.
+    kind: u32
+    /// Holds images. Buffers go elsewhere, because some cards want a distance between the two.
+    images: bool
+    bytes: u64
+    /// Its address when the CPU can see it, else 0.
+    mapped: u64
+    gaps: Vec<Gap>
+}
+
+/// Where a resource lies.
+@derive(Copy, Eq, Show)
+priv struct Place { block: u32, at: u64, bytes: u64 }
+
+/// The usual size of a block. A resource of more than half of it gets a block of its own.
+const BLOCK: u64 = 0x400_0000
+
+/// Takes `bytes` that start at a multiple of `align` from the first gap that has room.
+priv fn take_piece(mut gaps: Vec<Gap>, bytes: u64, align: u64) -> Option<u64> {
+    for i in 0..gaps.len() {
+        let g = gaps[i]
+        let at = (g.at + align - 1) / align * align
+        let end = g.at + g.bytes
+        if at + bytes > end { continue }
+        let before = Gap { at: g.at, bytes: at - g.at }
+        let after = Gap { at: at + bytes, bytes: end - at - bytes }
+        if before.bytes > 0 && after.bytes > 0 {
+            gaps[i] = before
+            let _ = try gaps.insert(i + 1, after)
+        } else if before.bytes > 0 {
+            gaps[i] = before
+        } else if after.bytes > 0 {
+            gaps[i] = after
+        } else {
+            let _ = try gaps.remove(i)
+        }
+        return .Some(at)
+    }
+    .None
+}
+
+/// Gives a piece back and joins it with the gaps beside it.
+priv fn give_piece(mut gaps: Vec<Gap>, at: u64, bytes: u64) {
+    let i: u64 = 0
+    while i < gaps.len() && gaps[i].at < at { i += 1 }
+    let joins_before = i > 0 && gaps[i - 1].at + gaps[i - 1].bytes == at
+    let joins_after = i < gaps.len() && at + bytes == gaps[i].at
+    if joins_before && joins_after {
+        gaps[i - 1].bytes += bytes + gaps[i].bytes
+        let _ = try gaps.remove(i)
+    } else if joins_before {
+        gaps[i - 1].bytes += bytes
+    } else if joins_after {
+        gaps[i] = Gap { at, bytes: gaps[i].bytes + bytes }
+    } else {
+        let _ = try gaps.insert(i, Gap { at, bytes })
+    }
+}
+
+/// What a kind of memory must have, what it should have, and what it should rather not have.
+@derive(Copy)
+priv struct Wish { must: u32, best: u32 = 0, not: u32 }
+
+/// On the card, out of the CPU's sight.
+const ON_CARD: Wish = Wish { must: 1, not: 2 }
+/// Written by the CPU and read once by the card.
+const UPLOAD: Wish = Wish { must: 6, not: 9 }
+/// Written by the card and read by the CPU, which wants it cached. Vulkan promises only the rest.
+const DOWNLOAD: Wish = Wish { must: 6, best: 8, not: 1 }
+
+/// The first allowed kind of memory that has all it must and most of what it should.
+priv fn pick_memory(m: MemoryProperties, allowed: u32, w: Wish) -> Option<u32> {
+    let found: Option<u32> = .None
+    let most: u32 = 0
+    for i in 0..m.type_count {
+        let has = m.types[i.to_u64() * 2]
+        if allowed & (1 << i) == 0 || has & w.must != w.must { continue }
+        let fits: u32 = 1 + (if has & w.best == w.best { 2 } else { 0 }) + (if has & w.not == 0 { 1 } else { 0 })
+        if fits > most {
+            most = fits
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Finds or gets room for a resource.
+priv fn claim(mut blocks: Vec<Block>, device: u64, m: MemoryProperties, need: Requirements, w: Wish, images: bool) -> Place needs { Vk } fails { gpu.Error } {
+    let what = "get ${need.bytes} bytes of graphics memory"
+    let .Some(kind) = pick_memory(m, need.types, w) else { fail gpu.Error { what, why: "the card has no memory of the kind it needs" } }
+    let align = std.num.max(need.align, 16)
+    for i in 0..blocks.len() {
+        if blocks[i].memory == 0 || blocks[i].kind != kind || blocks[i].images != images { continue }
+        // One kind may serve both, and only a block for the CPU is mapped.
+        if w.must & 2 != 0 && blocks[i].mapped == 0 { continue }
+        if take_piece(mut blocks[i].gaps, need.bytes, align) is .Some(at) { return Place { block: i.to_u32(), at, bytes: need.bytes } }
+    }
+    let bytes = if need.bytes > BLOCK / 2 { need.bytes } else { BLOCK }
+    let memory: u64 = 0
+    check(Vk.allocate(device, MemoryInfo { bytes, type_: kind }, 0, mut memory), what)?
+    let mapped: Option<Address> = .None
+    if w.must & 2 != 0 {
+        let result = Vk.map(device, memory, 0, bytes, 0, mut mapped)
+        if result < 0 {
+            Vk.free_memory(device, memory, 0)
+            check(result, "map graphics memory")?
+        }
+    }
+    let gaps: Vec<Gap> = []
+    if bytes > need.bytes { gaps.push(Gap { at: need.bytes, bytes: bytes - need.bytes }) }
+    let fresh = Block { memory, kind, images, bytes, mapped: if mapped is .Some(a) { a.raw } else { 0 }, gaps }
+    for i in 0..blocks.len() {
+        if blocks[i].memory == 0 {
+            blocks[i] = fresh
+            return Place { block: i.to_u32(), at: 0, bytes: need.bytes }
+        }
+    }
+    blocks.push(fresh)
+    Place { block: (blocks.len() - 1).to_u32(), at: 0, bytes: need.bytes }
+}
+
+/// Gives a resource's room back. A block of an unusual size goes back to the card once it is empty.
+priv fn release(mut blocks: Vec<Block>, device: u64, p: Place) needs { Vk } {
+    let i = p.block.to_u64()
+    give_piece(mut blocks[i].gaps, p.at, p.bytes)
+    if blocks[i].bytes != BLOCK && blocks[i].gaps.len() == 1 && blocks[i].gaps[0].bytes == blocks[i].bytes {
+        Vk.free_memory(device, blocks[i].memory, 0)
+        blocks[i].memory = 0
+        blocks[i].gaps.clear()
+    }
+}

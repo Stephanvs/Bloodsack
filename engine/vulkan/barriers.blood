@@ -1,0 +1,142 @@
+/// Working out barriers from the use of each resource. Plain functions over plain data.
+///
+/// Every resource has a rest: the layout and the reads that its declared uses allow. Between lists
+/// everything rests, so lists may be recorded beside each other and submitted in any order. A list
+/// remembers only what it has written and not yet brought back to rest. Whoever starts a pass says what
+/// the pass writes. Everything else that a shader could read goes back to rest first, because the pass
+/// may bind it, and a barrier inside a render pass is not allowed.
+namespace vulkan
+
+/// When memory is touched: pipeline stages and kinds of access.
+@derive(Copy, Eq, Show)
+priv struct Touch { stage: u64 = 0, access: u64 = 0 }
+
+priv fn both(a: Touch, b: Touch) -> Touch { Touch { stage: a.stage | b.stage, access: a.access | b.access } }
+
+/// Some mips and layers of an image.
+@derive(Copy, Eq, Show)
+priv struct Area { mip: u32 = 0, mips: u32 = 1, layer: u32 = 0, layers: u32 = 1 }
+
+priv fn overlap(a: Area, b: Area) -> bool {
+    a.mip < b.mip + b.mips && b.mip < a.mip + a.mips && a.layer < b.layer + b.layers && b.layer < a.layer + a.layers
+}
+
+/// How an image lies between lists.
+@derive(Copy, Eq, Show)
+priv struct Rest {
+    layout: u32
+    touch: Touch
+    /// Shaders read it, so it must rest before any pass that might.
+    read: bool
+}
+
+/// A part of an image that a list has taken out of its rest.
+@derive(Copy, Eq, Show)
+priv struct Out { id: u64, area: Area, layout: u32, touch: Touch }
+
+/// What the next work does to a part of an image.
+@derive(Copy)
+priv struct Want { id: u64, area: Area, layout: u32, touch: Touch, discard: bool = false }
+
+/// One change of an image, for one barrier.
+@derive(Copy, Eq, Show)
+priv struct Step { id: u64, area: Area, from_layout: u32, to_layout: u32, from_: Touch, to: Touch }
+
+/// Barriers to record before the work. The second group must come after the first, because it changes
+/// parts of images that the first one brought to rest.
+priv struct Plan { first: Vec<Step> = [], second: Vec<Step> = [] }
+
+/// How an image with these uses rests.
+priv fn image_rest(u: gpu.TextureUse, depth: bool) -> Rest {
+    let t = Touch {}
+    if u.sampled { t = both(t, Touch { stage: VERTEX | FRAGMENT | COMPUTE, access: READ_SAMPLED }) }
+    if u.storage { t = both(t, Touch { stage: VERTEX | FRAGMENT, access: READ_STORAGE }) }
+    if u.compute_read { t = both(t, Touch { stage: COMPUTE, access: READ_STORAGE }) }
+    if t.stage != 0 {
+        // Reads without a sampler want the general layout, and one layout must serve all readers.
+        return Rest { layout: if u.storage || u.compute_read { GENERAL } else { READ_ONLY }, touch: t, read: true }
+    }
+    // Only what is drawn into may lie in the layout for targets. One without any use can still be copied.
+    if u.compute_write || u.compute_read_write || !u.target { return Rest { layout: GENERAL, touch: Touch { stage: COMPUTE, access: READ_STORAGE | WRITE_STORAGE }, read: false } }
+    Rest { layout: ATTACHED, touch: if depth { Touch { stage: DEPTH_TESTS, access: DEPTH_ACCESS } } else { Touch { stage: COLOR_OUTPUT, access: COLOR_ACCESS } }, read: false }
+}
+
+/// Everything that may read a buffer with these uses. Copies may always.
+priv fn buffer_rest(u: gpu.BufferUse) -> Touch {
+    let t = Touch { stage: COPY, access: READ_TRANSFER }
+    if u.vertex { t = both(t, Touch { stage: VERTEX_INPUT, access: READ_VERTEX }) }
+    if u.index { t = both(t, Touch { stage: INDEX_INPUT, access: READ_INDEX }) }
+    if u.indirect { t = both(t, Touch { stage: INDIRECT, access: READ_INDIRECT }) }
+    if u.storage { t = both(t, Touch { stage: VERTEX | FRAGMENT, access: READ_STORAGE }) }
+    if u.compute_read || u.compute_write { t = both(t, Touch { stage: COMPUTE, access: READ_STORAGE }) }
+    t
+}
+
+/// Plans the way from what is `out` of rest to what the next work wants, and updates `out`. With `all`,
+/// everything else goes to rest, also what no shader reads.
+priv fn plan_images(mut out: Vec<Out>, wants: [Want], all: bool, rest_of: u64 -> Rest) -> Plan {
+    let plan = Plan {}
+    let kept: Vec<Out> = []
+    // Wants that start from rest only after the first group.
+    let late: Vec<bool> = Vec.filled(wants.len(), false)
+    for o in out {
+        let exact = false
+        let near = false
+        for i in 0..wants.len() {
+            if wants[i].id != o.id { continue }
+            if wants[i].area == o.area { exact = true } else if overlap(wants[i].area, o.area) {
+                near = true
+                late[i] = true
+            }
+        }
+        if exact && !near { continue }
+        let r = rest_of(o.id)
+        if near || all || r.read {
+            plan.first.push(Step { id: o.id, area: o.area, from_layout: o.layout, to_layout: r.layout, from_: o.touch, to: r.touch })
+        } else {
+            kept.push(o)
+        }
+    }
+    for i in 0..wants.len() {
+        let w = wants[i]
+        let r = rest_of(w.id)
+        let from_layout = r.layout
+        let from_ = r.touch
+        if !late[i] {
+            for o in out {
+                if o.id == w.id && o.area == w.area {
+                    from_layout = o.layout
+                    from_ = o.touch
+                }
+            }
+        }
+        let step = Step { id: w.id, area: w.area, from_layout: if w.discard { UNDEFINED } else { from_layout }, to_layout: w.layout, from_, to: w.touch }
+        if late[i] { plan.second.push(step) } else { plan.first.push(step) }
+        kept.push(Out { id: w.id, area: w.area, layout: w.layout, touch: w.touch })
+    }
+    out = kept
+    plan
+}
+
+/// A buffer that a list has written, and how.
+@derive(Copy)
+priv struct Wet { id: u64, touch: Touch }
+
+/// One barrier for all buffers: what was written becomes visible to every reader, and what is about to
+/// be written waits for every reader. It updates `wet`. `.None` when nothing needs to wait.
+priv fn plan_buffers(mut wet: Vec<Wet>, writes: [Wet], rest_of: u64 -> Touch) -> Option<(Touch, Touch)> {
+    let from_ = Touch {}
+    let to = Touch {}
+    for w in wet {
+        from_ = both(from_, w.touch)
+        to = both(to, rest_of(w.id))
+    }
+    wet.clear()
+    for w in writes {
+        // Waiting for a read needs its stage and no access.
+        from_.stage |= rest_of(w.id).stage
+        to = both(to, w.touch)
+        wet.push(w)
+    }
+    if from_.stage == 0 { .None } else { .Some((from_, to)) }
+}

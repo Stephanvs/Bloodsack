@@ -1,0 +1,171 @@
+/// Pipelines, and the shapes of the sets their shaders read.
+namespace vulkan
+
+/// The objects for one shape of a set. Pipelines with the same shape share them, so a set that is bound
+/// stays bound when only the pipeline changes. Bindings count up: sampled textures, storage textures,
+/// buffers, and uniforms, which have a set of their own.
+priv fn shape_for(mut c: Card, want: SetUse) -> SetUse needs { System, Vk } fails { gpu.Error } {
+    for i in 0..c.shapes.len() {
+        let s = c.shapes[i]
+        if s.stages == want.stages && s.samplers == want.samplers && s.textures == want.textures && s.buffers == want.buffers && s.uniforms == want.uniforms { return s }
+    }
+    let what = "describe what a shader reads"
+    let bindings: Vec<SetBinding> = []
+    let entries: Vec<TemplateEntry> = []
+    for (n, type_) in [(want.samplers, 1u32), (want.textures, 3), (want.buffers, 7), (want.uniforms, 8)] {
+        for _ in 0..n {
+            let slot = bindings.len().to_u32()
+            bindings.push(SetBinding { slot, type_, stages: want.stages })
+            entries.push(TemplateEntry { slot, type_, offset: slot.to_u64() * 24 })
+        }
+    }
+    let n = bindings.len()
+    pad_reset(mut c.pad)
+    let at = if n > 0 { System.put_set_bindings(room(mut c.pad, n * 24), bindings, size(n * 24)).raw } else { 0 }
+    let made = SetUse { shape: c.shapes.len(), ..want }
+    let result = Vk.create_set_layout(c.o.device, SetLayoutInfo { count: n.to_u32(), bindings: at }, 0, mut made.layout)
+    heed(mut c, result, what)?
+    if n > 0 {
+        let list = System.put_template_entries(room(mut c.pad, n * 32), entries, size(n * 32))
+        let result = Vk.create_template(c.o.device, TemplateInfo { count: n.to_u32(), entries: list.raw, set_layout: made.layout }, 0, mut made.template)
+        if result < 0 { Vk.destroy_set_layout(c.o.device, made.layout, 0) }
+        heed(mut c, result, what)?
+    }
+    let .Some(kept) = System.malloc(size(8)) else { fail gpu.Error { what, why: "the computer is out of memory" } }
+    let _ = System.put_u64(kept, [made.layout], size(8))
+    made.layout_at = kept.raw
+    c.shapes.push(made)
+    made
+}
+
+/// The pipeline layout for some shapes.
+priv fn layout_for(mut c: Card, uses: [SetUse; 4], n: u64) -> u64 needs { System, Vk } fails { gpu.Error } {
+    let key: [u64; 4] = [std.u64.MAX; 4]
+    let raw: Vec<u64> = []
+    for i in 0..n {
+        key[i] = uses[i].shape
+        raw.push(uses[i].layout)
+    }
+    for l in c.layouts { if l.0 == key { return l.1 } }
+    pad_reset(mut c.pad)
+    let sets = System.put_u64(room(mut c.pad, n * 8), raw, size(n * 8))
+    let layout: u64 = 0
+    let result = Vk.create_layout(c.o.device, LayoutInfo { set_count: n.to_u32(), sets: sets.raw }, 0, mut layout)
+    heed(mut c, result, "describe what a pipeline reads")?
+    c.layouts.push((key, layout))
+    layout
+}
+
+/// The code of a shader as Vulkan wants it. The module can go once its pipeline is made.
+priv fn make_module(mut c: Card, s: gpu.Shader) -> u64 needs { System, Vk } fails { gpu.Error } {
+    let what = "load the shader ${s.name}"
+    let n = s.spirv.len()
+    if n == 0 || n % 4 != 0 { fail gpu.Error { what, why: "it has no code for Vulkan. Build the shaders again with tools/shaders" } }
+    if lacking(s.spirv, c.o.can) is .Some(need) { fail gpu.Error { what, why: "it needs capability $need of SPIR-V, and this card lacks it or the backend does not turn it on" } }
+    let .Some(code) = System.malloc(size(n)) else { fail gpu.Error { what, why: "the computer is out of memory" } }
+    let _ = System.put_bytes(code, s.spirv, size(n))
+    let module: u64 = 0
+    let result = Vk.create_module(c.o.device, ModuleInfo { bytes: n, code: code.raw }, 0, mut module)
+    System.free(code)
+    heed(mut c, result, what)?
+    module
+}
+
+/// The sets where SDL's order puts them: what the vertex shader reads, its uniforms, and the same for
+/// the fragment shader.
+priv fn make_pipeline(mut c: Card, spec: gpu.GraphicsSpec) -> u64 needs { System, Vk } fails { gpu.Error } {
+    let what = "build the pipeline of ${spec.vertex.name} and ${spec.fragment.name}"
+    alive(c, what)?
+    if spec.vertex.stage != .Vertex || spec.fragment.stage != .Fragment { fail gpu.Error { what, why: "it needs a vertex shader and a fragment shader" } }
+    let v = spec.vertex
+    let f = spec.fragment
+    let uses: [SetUse; 4] = [
+        shape_for(mut c, SetUse { stages: 1, samplers: v.samplers, textures: v.textures, buffers: v.buffers })?
+        shape_for(mut c, SetUse { stages: 1, uniforms: v.uniforms })?
+        shape_for(mut c, SetUse { stages: 0x10, samplers: f.samplers, textures: f.textures, buffers: f.buffers })?
+        shape_for(mut c, SetUse { stages: 0x10, uniforms: f.uniforms })?
+    ]
+    let layout = layout_for(mut c, uses, 4)?
+    let vertex = make_module(mut c, v)?
+    defer Vk.destroy_module(c.o.device, vertex, 0)
+    let fragment = make_module(mut c, f)?
+    defer Vk.destroy_module(c.o.device, fragment, 0)
+
+    let bindings: Vec<VertexBinding> = []
+    let attributes: Vec<VertexAttribute> = []
+    for i in 0..spec.slots.len() {
+        let slot = i.to_u32()
+        bindings.push(VertexBinding { slot, pitch: spec.slots[i].pitch(), rate: yes(spec.slots[i].per_instance) })
+        let offset: u32 = 0
+        for a in spec.slots[i].attributes {
+            attributes.push(VertexAttribute { location: attributes.len().to_u32(), slot, format: attribute_code(a), offset })
+            offset += a.bytes()
+        }
+    }
+    let formats: Vec<u32> = []
+    let blends: Vec<BlendTarget> = []
+    for o in spec.outputs {
+        formats.push(format_code(o.format))
+        blends.push(blend_target(o.blend))
+    }
+
+    pad_reset(mut c.pad)
+    let entry = pad_text(mut c.pad, "main")
+    let stages = System.put_stages(room(mut c.pad, 96), [ShaderStage { stage: 1, module: vertex, entry }, ShaderStage { stage: 0x10, module: fragment, entry }], size(96))
+    let binding_at: u64 = 0
+    if !bindings.is_empty() { binding_at = System.put_vertex_bindings(room(mut c.pad, bindings.len() * 12), bindings, size(bindings.len() * 12)).raw }
+    let attribute_at: u64 = 0
+    if !attributes.is_empty() { attribute_at = System.put_vertex_attributes(room(mut c.pad, attributes.len() * 16), attributes, size(attributes.len() * 16)).raw }
+    let input = System.put_vertex_input(room(mut c.pad, 48), VertexInput { binding_count: bindings.len().to_u32(), bindings: binding_at, attribute_count: attributes.len().to_u32(), attributes: attribute_at }, size(48))
+    let assembly = System.put_assembly(room(mut c.pad, 32), Assembly { topology: topology_code(spec.primitive) }, size(32))
+    let viewport = System.put_viewports(room(mut c.pad, 48), ViewportState {}, size(48))
+    let raster = System.put_raster(room(mut c.pad, 64), Raster {
+        fill: yes(spec.wireframe), cull: match spec.cull { .None => 0, .Front => 1, .Back => 2 }
+        // 0 is counter-clockwise on screen. A thing that is turned inside out runs the other way.
+        front: yes(spec.mirrored)
+        biased: yes(spec.bias != 0.0 || spec.slope_bias != 0.0), bias_constant: spec.bias, bias_slope: spec.slope_bias
+    }, size(64))
+    let multisample = System.put_multisample(room(mut c.pad, 48), Multisample { samples: spec.samples }, size(48))
+    let test_ = spec.depth ?? gpu.DepthTest { pass: .Always, write: false }
+    let has_depth = spec.depth is .Some(_)
+    let depth = System.put_depth_state(room(mut c.pad, 104), DepthState { enabled: yes(has_depth), write: yes(has_depth && test_.write), compare: compare_code(test_.pass) }, size(104))
+    let blend_at: u64 = 0
+    let format_at: u64 = 0
+    if !blends.is_empty() {
+        blend_at = System.put_blend_targets(room(mut c.pad, blends.len() * 32), blends, size(blends.len() * 32)).raw
+        format_at = System.put_u32(room(mut c.pad, formats.len() * 4), formats, size(formats.len() * 4)).raw
+    }
+    let blend = System.put_blend_state(room(mut c.pad, 56), BlendState { count: blends.len().to_u32(), targets: blend_at }, size(56))
+    let states = System.put_u32(room(mut c.pad, 8), [0, 1], size(8))
+    let dynamic = System.put_dynamic_state(room(mut c.pad, 32), DynamicState { count: 2, states: states.raw }, size(32))
+    let rendering = System.put_rendering_formats(room(mut c.pad, 40), RenderingFormats { color_count: formats.len().to_u32(), colors: format_at, depth: if has_depth { format_code(test_.format) } else { 0 } }, size(40))
+    let raw: u64 = 0
+    let result = Vk.create_graphics(c.o.device, 0, 1, GraphicsInfo {
+        next: rendering.raw, stages: stages.raw, input: input.raw, assembly: assembly.raw, viewport: viewport.raw, raster: raster.raw
+        multisample: multisample.raw, depth: depth.raw, blend: blend.raw, dynamic: dynamic.raw, layout
+    }, 0, mut raw)
+    heed(mut c, result, what)?
+    add_row(mut c.pipes, Pipe { raw, layout, uses, sets: 4, compute: false, slots: spec.slots.len().to_u32(), name: name_place(mut c, "${v.name} and ${f.name}") })
+}
+
+/// What a compute shader reads, what it writes, and its uniforms.
+priv fn make_compute(mut c: Card, s: gpu.Shader) -> u64 needs { System, Vk } fails { gpu.Error } {
+    let what = "build the compute pipeline of ${s.name}"
+    alive(c, what)?
+    let none = SetUse {}
+    let uses: [SetUse; 4] = [
+        shape_for(mut c, SetUse { stages: 0x20, samplers: s.samplers, textures: s.textures, buffers: s.buffers })?
+        shape_for(mut c, SetUse { stages: 0x20, textures: s.write_textures, buffers: s.write_buffers })?
+        shape_for(mut c, SetUse { stages: 0x20, uniforms: s.uniforms })?
+        none
+    ]
+    let layout = layout_for(mut c, uses, 3)?
+    let module = make_module(mut c, s)?
+    defer Vk.destroy_module(c.o.device, module, 0)
+    pad_reset(mut c.pad)
+    let entry = pad_text(mut c.pad, "main")
+    let raw: u64 = 0
+    let result = Vk.create_compute(c.o.device, 0, 1, ComputeInfo { stage: ShaderStage { stage: 0x20, module, entry }, layout }, 0, mut raw)
+    heed(mut c, result, what)?
+    add_row(mut c.pipes, Pipe { raw, layout, uses, sets: 3, compute: true, name: name_place(mut c, s.name.clone()) })
+}

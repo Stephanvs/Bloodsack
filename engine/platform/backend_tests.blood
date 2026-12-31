@@ -1,0 +1,169 @@
+/// The choice of a backend, and SDL in the place of one that cannot run. No test here opens a card.
+namespace platform
+
+test "`--gpu` picks a backend, SDL chooses without it, and a wrong name says which there are" {
+    assert read_arguments([], DesktopOptions {})?.how.gpu.backend == .Any
+    assert read_arguments(["--gpu", "vulkan"], DesktopOptions {})?.how.gpu.backend == .NativeVulkan
+    assert read_arguments(["--gpu", "direct3d12", "--debug"], DesktopOptions {})?.how.gpu.backend == .Direct3d12
+    let wrong = try read_arguments(["--gpu", "metal"], DesktopOptions {})
+    assert wrong is .Err(e) && e.why == "`--gpu metal` is unknown. It takes `vulkan` or `direct3d12`"
+}
+
+test "BLOODSACK_GPU changes what a program asks for, and a wrong word is an error" {
+    let ask = GpuOptions {}
+    assert ask.asked_with("")?.backend == .Any && ask.asked_with("vulkan")?.backend == .NativeVulkan && ask.asked_with("direct3d12")?.backend == .Direct3d12
+    assert !ask.asked_with("vulkan")?.step && ask.asked_with("vulkan-step")?.step && ask.asked_with("vulkan-step")?.backend == .NativeVulkan
+    let vulkan = GpuOptions { backend: .Vulkan }
+    assert vulkan.asked_with("vulkan")?.backend == .NativeVulkan && vulkan.asked_with("direct3d12")?.backend == .Vulkan
+    // A test that compares two backends still gets the first one.
+    let direct = GpuOptions { backend: .Direct3d12 }
+    assert direct.asked_with("vulkan")?.backend == .Direct3d12
+    for word in ["Vulkan", "native", "vulkan-steps", " "] {
+        assert (try ask.asked_with(word)).err() == .Some(Error { what: "read BLOODSACK_GPU", why: "`$word` is unknown. It takes `vulkan`, `vulkan-step` or `direct3d12`" })
+    }
+}
+
+/// Why the GPU does not open. Empty when it does.
+fn refusal(p: Platform, how: GpuOptions) -> str needs { Cards, Sdl, gpu.Driver } {
+    match move try open_gpu(p, how) {
+        .Ok(g) => {
+            g.close()
+            ""
+        }
+        .Err(e) => e.why.clone()
+    }
+}
+
+test "a game that was built without the package says so, and SDL does not draw in its place" {
+    provide { Plain } {
+        let p = start(.{})?
+        defer stop(move p)
+        assert refusal(p, backend: .NativeVulkan) == WITHOUT_VULKAN && p.gpu_note() is .None
+    }
+}
+
+/// How the backend of a package behaves.
+@derive(Copy)
+struct Manner {
+    /// It opens after so many tries, and then refuses this often each time after the first.
+    first: u64 = 0
+    later: u64 = 0
+    /// Its card can show pictures in a window.
+    shows: bool = true
+    /// Why it refuses.
+    lost: bool = false
+}
+
+struct Tries { left: u64, opened: Vec<u64> = [] }
+fn open_tries(how: Manner) -> std.sync.Shared<std.sync.Mutex<Tries>> { std.sync.Shared.new_mutex(Tries { left: how.first }) }
+fn close_tries(move held: std.sync.Shared<std.sync.Mutex<Tries>>) { std.sync.Shared.release_mutex(move held) }
+
+/// Stands for `vulkan.Backend`. Its card is another one in memory.
+layer Other(how: Manner): Cards needs { Cards } {
+    let held: std.sync.Shared<std.sync.Mutex<Tries>> = open_tries(how);
+    defer close_tries(move held);
+
+    fn open(want: GpuOptions) -> OpenCard fails { Error } {
+        if want.backend != .NativeVulkan { return Cards.open(want)? }
+        let refuses = std.sync.Shared.with_mutex(held) { mut t =>
+            let no = t.left > 0
+            t.left -= if no { 1 } else { 0 }
+            no
+        }
+        if refuses { fail Error { what: "start Vulkan", why: if how.lost { "${gpu.LOST} (-4)" } else { "this computer has no Vulkan driver" } } }
+        let card = Cards.open(GpuOptions { backend: .Any, ..want })?
+        std.sync.Shared.with_mutex(held) { mut t =>
+            t.left = how.later
+            t.opened.push(card.device)
+        }
+        card
+    }
+    fn answers(device: u64, proof: u64) -> bool { Cards.answers(device, proof) }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { Error } {
+        let mine = std.sync.Shared.with_mutex(held) { mut t => t.opened.contains(device) }
+        if mine && !how.shows { fail Error { what: "draw in the window", why: "the graphics card cannot show pictures in it" } }
+        Cards.attach(device, window, vsync)?
+    }
+    fn detach(device: u64, window: u64) { Cards.detach(device, window) }
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) { Cards.let_go(device, proof, lists, reads) }
+    fn mistakes() -> Vec<str> { ["a mistake of the other one"] }
+}
+
+const NO_DRIVER: str = "the native Vulkan backend is not used: could not start Vulkan: this computer has no Vulkan driver. SDL draws instead"
+
+test "SDL draws where the backend of a package cannot, and a line says why" {
+    provide { Loader, Sdl, SdlGpu, gpu.Memory, DryCard([]), Careful, Other(Manner { first: 2 }), render.Engine, std.tasks.PoolTasks } {
+        let p = start(.{})?
+        defer stop(move p)
+        assert p.complaints() == ["a mistake of the other one"]
+        assert refusal(p, backend: .NativeVulkan, or_sdl: false) == "this computer has no Vulkan driver"
+        assert p.gpu_note() is .None && Seen.opened() == 0
+        let g = open_gpu(p, backend: .NativeVulkan)?
+        g.close()
+        assert p.gpu_note() == .Some(NO_DRIVER) && Seen.opened() == 1
+        // The next one works, and the line is forgotten.
+        let g = open_gpu(p, backend: .NativeVulkan)?
+        g.close()
+        assert p.gpu_note() is .None && Seen.faults() == []
+    }
+}
+
+/// The host waits for it to come back, as for any other.
+test "a card that is lost while it opens is not left to SDL at once" {
+    provide { Loader, Sdl, SdlGpu, gpu.Memory, DryCard([]), Careful, Other(Manner { first: 1, lost: true }), render.Engine, std.tasks.PoolTasks } {
+        let p = start(.{})?
+        defer stop(move p)
+        assert refusal(p, backend: .NativeVulkan).starts_with(gpu.LOST)
+        assert Seen.opened() == 0
+    }
+}
+
+/// Runs the game of `recover_tests.blood` on the backend of a package and gives the log.
+@timeout(ms: 60000)
+test "a game goes on with SDL when the other backend shows nothing or does not come back, and the log says so" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, Loader, Sdl, SdlGpu } {
+        let dir = std.r#test.TempDir.with_prefix("lost")?
+        defer dir.close()?
+        let folder = dir.join("game")?
+        put_files(folder)?
+        let native = GpuOptions { backend: .NativeVulkan }
+        let runs: Vec<Told> = []
+        for (how, plan, patience) in [
+            (Manner {}, whole_and([])[0].clone(), 10.0f32)
+            (Manner { shows: false }, [], 10.0)
+            // It is back at the third try, long before SDL's turn.
+            (Manner { later: 2 }, [after(OPENING + 3)], 30.0)
+            (Manner { later: 100000 }, [after(OPENING + 3)], 1.5)
+        ] {
+            provide { std.sys.Stdio.Capture, gpu.Memory, DryCard([]), gpu.Losing(plan), Careful, Other(how), render.Engine } {
+                let error = try {
+                    provide { Desktop(DesktopOptions { gpu: native, after_loss: AfterLoss { go_on: true, patience }, ..asked(folder) }) } { sack.run<Yard>()? }
+                    ""
+                } catch {
+                    Error { what, why } => "could not $what: $why"
+                    sack.HostError { why } => why.clone()
+                }
+                runs.push(told(folder, error))
+            }
+        }
+        let whole = runs[0].clone()
+        assert whole.log == ""
+        for t in runs[1..runs.len()] { assert same_end(t, whole) == "" }
+        assert runs[1].log == "sack: the native Vulkan backend is not used: could not draw in the window: the graphics card cannot show pictures in it. SDL draws instead\n" && runs[1].opened == 2
+        assert runs[2].log.lines().len() == 1 && runs[2].log.contains("the game goes on")
+        assert runs[3].log.starts_with("sack: $NO_DRIVER\n") && runs[3].log.lines().len() == 2 && runs[3].log.contains("the game goes on")
+    }
+}
+
+/// The simulated GPU calls itself `sim`, so it stands for a backend that nobody asked for.
+test "a backend that nobody asked for is refused" {
+    provide { Plain } {
+        let p = start(.{})?
+        defer stop(move p)
+        provide { gpu.Memory } {
+            let g = gpu.simulated()
+            defer g.close()
+            for want in [Backend.Direct3d12, .Vulkan, .NativeVulkan] { assert (try p.expect_backend(g, want)) is .Err(e) && e.why.starts_with("`sim` draws, and `") }
+        }
+    }
+}

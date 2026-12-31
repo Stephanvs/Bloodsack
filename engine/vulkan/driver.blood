@@ -1,0 +1,572 @@
+/// `gpu.Driver` through Vulkan, beside another driver.
+namespace vulkan
+
+/// What a game names in `main` after `platform.Native`.
+pub bundle Backend = { Libraries, Beside }
+
+/// The C functions of the loader, of C's own library and of Windows.
+pub bundle Libraries = { System, Exports, Loaded, Guarded }
+
+/// Takes every call whose number is of this backend and hands the others to the driver below. So one
+/// program can open the card through Vulkan or through SDL, and no pass knows which.
+pub layer Beside: gpu.Driver, platform.Cards needs { gpu.Driver, platform.Cards, platform.Sdl, System, Vk, Guarded } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = new_state();
+    defer drop_state(move held);
+
+    /// `platform.open_gpu` lets SDL draw where this fails.
+    fn open(how: platform.GpuOptions) -> platform.OpenCard fails { platform.Error } {
+        if how.backend != .NativeVulkan { return platform.Cards.open(how)? }
+        let device = open_in(held, how) catch { gpu.Error { what, why } => fail platform.Error { what, why } }
+        if how.debug && !has_layer(VALIDATION) { platform.remark("the validation layer $VALIDATION is not installed, so nobody checks what the native backend asks of Vulkan. It comes with the Vulkan SDK") }
+        platform.OpenCard { device, proof: 0 }
+    }
+    /// Its own driver tells this backend of a loss, so nobody asks here.
+    fn answers(device: u64, proof: u64) -> bool { is_ours(device) || platform.Cards.answers(device, proof) }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { platform.Error } {
+        if !is_ours(device) { return platform.Cards.attach(device, window, vsync)? }
+        let .Some(handles) = platform.window_handles(window) else { fail platform.Error { what: "draw in the window", why: "the native Vulkan backend knows only the windows of Windows" } }
+        let (surface, format) = show_in(held, device, window, handles, vsync) catch { gpu.Error { what, why } => fail platform.Error { what, why } }
+        gpu.Surface.adopt(surface, format)
+    }
+    fn detach(device: u64, window: u64) {
+        if !is_ours(device) { return platform.Cards.detach(device, window) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            for w in s.cards[i].windows.clone() { if w.0 == window { drop_screen(mut s.cards[i], w.1) } }
+            s.cards[i].windows.retain { w => w.0 != window }
+        }
+    }
+    /// This backend keeps its own books and gives everything back when it closes.
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) { if !is_ours(device) { platform.Cards.let_go(device, proof, lists, reads) } }
+    fn mistakes() -> Vec<str> {
+        let out = std.sync.Shared.with_mutex(held) { mut s => if s.messages is .Some(m) { m.mistakes() } else { [] } }
+        out.append_move(platform.Cards.mistakes())
+        out
+    }
+
+    fn caps(device: u64) -> gpu.Caps {
+        if !is_ours(device) { return gpu.Driver.caps(device) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            gpu.Caps { driver: platform.NATIVE_VULKAN, card: fixed_text(s.cards[i].o.name), timestamps: s.cards[i].o.clock_bits > 0 && !s.cards[i].step }
+        }
+    }
+    fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool {
+        if !is_ours(device) { return gpu.Driver.supports(device, format, uses) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let p = FormatProperties {}
+            Vk.card_format(s.cards[i].o.card, format_code(format), mut p)
+            let want = image_usage(uses, format.is_depth())
+            // Sampled 1, stored 2, colour 0x80, depth 0x200.
+            let need: u32 = (if want & 4 != 0 { 1 } else { 0 }) | (if want & 8 != 0 { 2 } else { 0 }) | (if want & 0x10 != 0 { 0x80 } else { 0 }) | (if want & 0x20 != 0 { 0x200 } else { 0 })
+            p.optimal & need == need
+        }
+    }
+    fn takes_samples(device: u64, format: gpu.Format, samples: u32) -> bool {
+        if !is_ours(device) { return gpu.Driver.takes_samples(device, format, samples) }
+        if samples == 1 { return true }
+        // A bit for each of 2, 4 and 8. The engine asks for no more.
+        if samples != 2 && samples != 4 && samples != 8 { return false }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let p = ImageProperties {}
+            // A flat image as `make_image` makes it.
+            let asked = Vk.card_image(s.cards[i].o.card, format_code(format), 1, 0, image_usage(gpu.TextureUse { target: true }, format.is_depth()), 0, mut p)
+            asked == 0 && p.samples & samples != 0
+        }
+    }
+    fn now_ns() -> u64 { gpu.Driver.now_ns() }
+    fn wait(device: u64) {
+        if !is_ours(device) { return gpu.Driver.wait(device) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let last = s.cards[i].sent
+            let _ = wait_for(mut s.cards[i], last)
+            tell(mut s.cards[i])
+        }
+    }
+    fn close(device: u64) {
+        if !is_ours(device) { return gpu.Driver.close(device) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            close_card(mut s.cards[i])
+        }
+    }
+    /// It asks the driver too, because a loss may have come since the last submission.
+    fn lost(device: u64) -> bool {
+        if !is_ours(device) { return gpu.Driver.lost(device) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            refresh(mut s.cards[i])
+            tell(mut s.cards[i])
+            s.cards[i].lost
+        }
+    }
+
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_buffer(device, bytes, uses)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_buffer(mut s.cards[i], bytes, uses)?
+        }
+    }
+    fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_texture(device, spec)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_image(mut s.cards[i], spec)?
+        }
+    }
+    fn make_sampler(device: u64, spec: gpu.SamplerSpec) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_sampler(device, spec)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_sampler(mut s.cards[i], spec)?
+        }
+    }
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_pipeline(device, spec)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_pipeline(mut s.cards[i], spec)?
+        }
+    }
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_compute(device, shader)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_compute(mut s.cards[i], shader)?
+        }
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.make_staging(device, bytes)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            make_staging(mut s.cards[i], bytes)?
+        }
+    }
+    fn label(device: u64, kind: gpu.Kind, id: u64, name: str) {
+        if !is_ours(device) { return gpu.Driver.label(device, kind, id, name) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            label(mut s.cards[i], kind, id, name)
+        }
+    }
+    fn drop(device: u64, kind: gpu.Kind, id: u64) {
+        if !is_ours(device) { return gpu.Driver.drop(device, kind, id) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            drop_thing(mut s.cards[i], kind, id)
+        }
+    }
+
+    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.map(device, staging)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            map_staging(mut s.cards[i], staging)?
+        }
+    }
+    fn put_bytes(at: u64, data: [u8]) { if is_ours(at) { let _ = System.put_bytes(plain(at), data, size(data.len())) } else { gpu.Driver.put_bytes(at, data) } }
+    fn put_f32(at: u64, data: [f32]) { if is_ours(at) { let _ = System.put_f32(plain(at), data, size(data.len() * 4)) } else { gpu.Driver.put_f32(at, data) } }
+    fn put_u32(at: u64, data: [u32]) { if is_ours(at) { let _ = System.put_u32(plain(at), data, size(data.len() * 4)) } else { gpu.Driver.put_u32(at, data) } }
+    /// Staging memory stays visible, so there is nothing to undo.
+    fn unmap(device: u64, staging: u64) { if !is_ours(device) { gpu.Driver.unmap(device, staging) } }
+
+    fn read_buffer(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.read_buffer(device, b, offset, bytes)? }
+        if bytes == 0 { return [] }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let r = start_copy_out(mut s.cards[i], bytes.to_u64(), .Buffer { id: b.id(), offset: offset.to_u64() })?
+            let got = try finish_copy_out(mut s.cards[i], r, bytes.to_u64())
+            tell(mut s.cards[i])
+            got?
+        }
+    }
+    fn read_texture(device: u64, t: gpu.Texture, mip: u32, layer: u32) -> Vec<u8> fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.read_texture(device, t, mip, layer)? }
+        let bytes = gpu.mip_bytes(t, mip)
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let r = start_copy_out(mut s.cards[i], bytes, .Image { id: t.id(), mip, layer })?
+            let got = try finish_copy_out(mut s.cards[i], r, bytes)
+            tell(mut s.cards[i])
+            got?
+        }
+    }
+    fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.start_read(device, b, offset, bytes)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            start_copy_out(mut s.cards[i], bytes.to_u64(), .Buffer { id: b.id(), offset: offset.to_u64() })?
+        }
+    }
+    /// A lost device counts as ready, so whoever waits comes to `finish_read` and learns of it.
+    fn is_read(device: u64, r: gpu.Reading) -> bool {
+        if !is_ours(device) { return gpu.Driver.is_read(device, r) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            refresh(mut s.cards[i])
+            tell(mut s.cards[i])
+            // A download of another device never comes, so whoever waits learns it from `finish_read` too.
+            s.cards[i].lost || row_of(s.cards[i].reads, r.memory) is .None || s.cards[i].done >= r.fence
+        }
+    }
+    fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.finish_read(device, r, bytes)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let got = try finish_copy_out(mut s.cards[i], r, bytes.to_u64())
+            tell(mut s.cards[i])
+            got?
+        }
+    }
+
+    fn begin(device: u64) -> u64 fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.begin(device)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let at = try begin_list(mut s.cards[i])
+            tell(mut s.cards[i])
+            list_id(s.cards[i], at?)
+        }
+    }
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } {
+        if !is_ours(device) { return gpu.Driver.submit(device, c, wait)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            let sent = try submit(mut s.cards[i], c, wait)
+            tell(mut s.cards[i])
+            sent?
+        }
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
+        if !is_ours(c) { return gpu.Driver.lend_picture(c, surface)? }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let got = try lend_picture(mut s.cards[card_in(c)], c, surface)
+            tell(mut s.cards[card_in(c)])
+            got?
+        }
+    }
+    fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) {
+        if !is_ours(c) { return gpu.Driver.copy_in(c, staging, buffers, textures) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark(mut s.cards[card_in(c)], c, "an upload")
+            copy_in(mut s.cards[card_in(c)], c, staging, buffers, textures)
+        }
+    }
+    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) {
+        if !is_ours(c) { return gpu.Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark(mut s.cards[card_in(c)], c, "a copy of a buffer")
+            copy_buffer(mut s.cards[card_in(c)], c, from_.id(), from_at, to.id(), to_at, bytes)
+        }
+    }
+    fn make_mips(c: u64, t: gpu.Texture) {
+        if !is_ours(c) { return gpu.Driver.make_mips(c, t) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark(mut s.cards[card_in(c)], c, "mips")
+            make_mips(mut s.cards[card_in(c)], c, t.id())
+        }
+    }
+    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) {
+        if !is_ours(c) { return gpu.Driver.blit(c, from_, to) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark(mut s.cards[card_in(c)], c, "a copy of a picture")
+            blit(mut s.cards[card_in(c)], c, from_.id(), to.id())
+        }
+    }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        if !is_ours(c) { return gpu.Driver.uniform_f32(c, stage, slot, data) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if fill_uniform(mut s, c, stage, slot, data.len() * 4) is .Some(to) { let _ = System.put_f32(to, data, size(data.len() * 4)) }
+        }
+    }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) {
+        if !is_ours(c) { return gpu.Driver.uniform_u32(c, stage, slot, data) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if fill_uniform(mut s, c, stage, slot, data.len() * 4) is .Some(to) { let _ = System.put_u32(to, data, size(data.len() * 4)) }
+        }
+    }
+    /// Not while every pass is waited for: the times would hold the waiting too.
+    fn time_groups(device: u64, on: bool) {
+        if !is_ours(device) { return gpu.Driver.time_groups(device, on) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            s.cards[i].timing = on && s.cards[i].o.clock_bits > 0 && !s.cards[i].step
+        }
+    }
+    fn group_times(device: u64) -> Vec<gpu.GroupTime> {
+        if !is_ours(device) { return gpu.Driver.group_times(device) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let i = card_of(s, device)
+            if s.cards[i].lost { [] } else { take_times(mut s.cards[i]) }
+        }
+    }
+    fn group(c: u64, name: str) {
+        if !is_ours(c) { return gpu.Driver.group(c, name) }
+        std.sync.Shared.with_mutex(held) { mut s => group(mut s.cards[card_in(c)], c, name) }
+    }
+    fn end_group(c: u64) {
+        if !is_ours(c) { return gpu.Driver.end_group(c) }
+        std.sync.Shared.with_mutex(held) { mut s => end_group(mut s.cards[card_in(c)], c) }
+    }
+
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        if !is_ours(c) { return gpu.Driver.begin_render(c, colors, depth) }
+        std.sync.Shared.with_mutex(held) { mut s => begin_render(mut s.cards[card_in(c)], c, colors, depth) }
+    }
+    fn bind(p: u64, x: gpu.Pipeline) {
+        if !is_ours(p) { return gpu.Driver.bind(p, x) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark_pipe(mut s.cards[card_in(p)], p, x.id())
+            bind_pipe(mut s.cards[card_in(p)], p, x.id())
+        }
+    }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) {
+        if !is_ours(p) { return gpu.Driver.viewport(p, x, y, w, h) }
+        std.sync.Shared.with_mutex(held) { mut s => if list_of(s.cards[card_in(p)], p) is .Some(at) { set_viewport(s.cards[card_in(p)].lists[at].raw, x, y, w, h) } }
+    }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) {
+        if !is_ours(p) { return gpu.Driver.scissor(p, x, y, w, h) }
+        std.sync.Shared.with_mutex(held) { mut s => if list_of(s.cards[card_in(p)], p) is .Some(at) { set_scissor(s.cards[card_in(p)].lists[at].raw, x, y, w, h) } }
+    }
+    fn bind_vertices(p: u64, xs: [gpu.Buffer]) {
+        if !is_ours(p) { return gpu.Driver.bind_vertices(p, xs) }
+        std.sync.Shared.with_mutex(held) { mut s => bind_vertices(mut s.cards[card_in(p)], p, xs) }
+    }
+    fn bind_indices(p: u64, b: gpu.Buffer, wide: bool) {
+        if !is_ours(p) { return gpu.Driver.bind_indices(p, b, wide) }
+        std.sync.Shared.with_mutex(held) { mut s => bind_indices(mut s.cards[card_in(p)], p, b.id(), wide) }
+    }
+    fn bind_textures(p: u64, stage: gpu.Stage, xs: [gpu.Sampled]) {
+        if !is_ours(p) { return gpu.Driver.bind_textures(p, stage, xs) }
+        std.sync.Shared.with_mutex(held) { mut s => bind_textures(mut s.cards[card_in(p)], p, stage, xs) }
+    }
+    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) {
+        if !is_ours(p) { return gpu.Driver.bind_storage_textures(p, stage, xs) }
+        std.sync.Shared.with_mutex(held) { mut s => bind_storage_textures(mut s.cards[card_in(p)], p, stage, xs) }
+    }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) {
+        if !is_ours(p) { return gpu.Driver.bind_buffers(p, stage, xs) }
+        std.sync.Shared.with_mutex(held) { mut s => bind_buffers(mut s.cards[card_in(p)], p, stage, xs) }
+    }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) {
+        if !is_ours(p) { return gpu.Driver.draw(p, vertices, how) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if ready_to_draw(mut s, p) is .Some(raw) { Vk.draw(raw, vertices, how.instances, how.first_vertex, how.first_instance) }
+        }
+    }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) {
+        if !is_ours(p) { return gpu.Driver.draw_indexed(p, indices, how) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if ready_to_draw(mut s, p) is .Some(raw) && has_indices(mut s, p, how.first_index.to_u64() + indices.to_u64()) { Vk.draw_indexed(raw, indices, how.instances, how.first_index, how.base_vertex, how.first_instance) }
+        }
+    }
+    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) {
+        if !is_ours(p) { return gpu.Driver.draw_indirect(p, args, indexed, count, offset) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let stride: u32 = if indexed { 20 } else { 16 }
+            if ready_to_draw(mut s, p) is .Some(raw) && (!indexed || has_indices(mut s, p, 1)) && records(mut s, p, args.id(), offset, count, stride) is .Some(b) {
+                if indexed { Vk.draw_indexed_indirect(raw, b.raw, offset.to_u64(), count, 20) } else { Vk.draw_indirect(raw, b.raw, offset.to_u64(), count, 16) }
+            }
+        }
+    }
+    fn end_render(p: u64) {
+        if !is_ours(p) { return gpu.Driver.end_render(p) }
+        std.sync.Shared.with_mutex(held) { mut s => end_pass(mut s.cards[card_in(p)], p) }
+    }
+
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 {
+        if !is_ours(c) { return gpu.Driver.begin_compute(c, textures, buffers) }
+        std.sync.Shared.with_mutex(held) { mut s => begin_compute(mut s.cards[card_in(c)], c, textures, buffers) }
+    }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) {
+        if !is_ours(p) { return gpu.Driver.bind_compute(p, x) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            mark_pipe(mut s.cards[card_in(p)], p, x.id())
+            bind_pipe(mut s.cards[card_in(p)], p, x.id())
+        }
+    }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) {
+        if !is_ours(p) { return gpu.Driver.dispatch(p, x, y, z) }
+        std.sync.Shared.with_mutex(held) { mut s => if few_groups(mut s, p, x, y, z) && ready_to_draw(mut s, p) is .Some(raw) { Vk.dispatch(raw, x, y, z) } }
+    }
+    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) {
+        if !is_ours(p) { return gpu.Driver.dispatch_indirect(p, args, offset) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            if ready_to_draw(mut s, p) is .Some(raw) && records(mut s, p, args.id(), offset, 1, 12) is .Some(b) { Vk.dispatch_indirect(raw, b.raw, offset.to_u64()) }
+        }
+    }
+    fn end_compute(p: u64) {
+        if !is_ours(p) { return gpu.Driver.end_compute(p) }
+        std.sync.Shared.with_mutex(held) { mut s => end_pass(mut s.cards[card_in(p)], p) }
+    }
+}
+
+priv fn open_in(held: std.sync.Shared<std.sync.Mutex<State>>, how: platform.GpuOptions) -> u64 needs { System, Vk, Guarded } fails { gpu.Error } {
+    std.sync.Shared.with_mutex(held) { mut s => open_card(mut s, how)? }
+}
+
+/// Makes a surface for a window and remembers it.
+priv fn show_in(held: std.sync.Shared<std.sync.Mutex<State>>, device: u64, window: u64, handles: platform.WindowHandles, vsync: bool) -> (u64, gpu.Format) needs { System, Vk } fails { gpu.Error } {
+    std.sync.Shared.with_mutex(held) { mut s =>
+        let i = card_of(s, device)
+        let made = make_surface(s.cards[i].o, handles.program, handles.window, vsync)?
+        s.cards[i].windows.push((window, made.0))
+        made
+    }
+}
+
+/// The address in a number, without the bits that say what it is.
+priv fn plain(at: u64) -> Address { Address { raw: at & 0xFFFF_FFFF_FFFF } }
+
+/// The command list to record a draw or a dispatch in, once everything it needs is bound.
+priv fn ready_to_draw(mut s: State, p: u64) -> Option<u64> needs { System, Vk } {
+    let i = card_in(p)
+    let .Some(at) = list_of(s.cards[i], p) else { return .None }
+    if settle(mut s.cards[i], at) { .Some(s.cards[i].lists[at].raw) } else { .None }
+}
+
+/// Whether the index buffer holds `end` indices. Only `robustBufferAccess2` makes a read past it harmless, and
+/// not every card has that.
+priv fn has_indices(mut s: State, p: u64, end: u64) -> bool {
+    let i = card_in(p)
+    let .Some(at) = list_of(s.cards[i], p) else { return false }
+    let there = s.cards[i].lists[at].indices
+    if end <= there { return true }
+    spoil(mut s.cards[i].lists[at], "draw", if there == 0 { "no index buffer is bound" } else { "it reads up to index $end, and the index buffer holds $there" })
+    false
+}
+
+/// The most groups in one direction that every card with Vulkan or Direct3D 12 runs.
+const GROUPS: u32 = 65535
+
+priv fn few_groups(mut s: State, p: u64, x: u32, y: u32, z: u32) -> bool {
+    if x <= GROUPS && y <= GROUPS && z <= GROUPS { return true }
+    let i = card_in(p)
+    if list_of(s.cards[i], p) is .Some(at) { spoil(mut s.cards[i].lists[at], "dispatch", "$x by $y by $z groups are too many. Each number may be $GROUPS at most") }
+    false
+}
+
+/// The buffer of indirect arguments, when every record lies inside it, and when what a shader wrote there has
+/// arrived. No feature of Vulkan makes a read past its end harmless, and a stale count can keep a card busy
+/// until Windows resets the driver.
+priv fn records(mut s: State, p: u64, args: u64, offset: u32, count: u32, stride: u32) -> Option<Memory> {
+    let i = card_in(p)
+    let .Some(at) = list_of(s.cards[i], p) else { return .None }
+    let .Some(b) = buffer_of(s.cards[i], args) else {
+        miss(mut s.cards[i], at, "draw from a buffer of arguments", args, "it was released")
+        return .None
+    }
+    // The barrier after a write waits for the readers that the buffer's uses name, so this use must be one.
+    if b.rest.stage & INDIRECT == 0 {
+        spoil(mut s.cards[i].lists[at], "draw from a buffer of arguments", "it lacks the use `indirect`")
+        return .None
+    }
+    // In a compute pass `wet` is what the pass writes. In a render pass it is empty.
+    if s.cards[i].lists[at].wet.any({ w => w.id == args }) {
+        spoil(mut s.cards[i].lists[at], "draw from a buffer of arguments", "this pass writes it too. End the pass and read it in the next")
+        return .None
+    }
+    if offset % 4 == 0 && offset.to_u64() + count.to_u64() * stride.to_u64() <= b.bytes { return .Some(b) }
+    spoil(mut s.cards[i].lists[at], "draw from a buffer of arguments", "$count records of $stride bytes from byte $offset on do not fit in its ${b.bytes} bytes")
+    .None
+}
+
+priv fn submit(mut c: Card, id: u64, wait: bool) needs { System, Vk } fails { gpu.Error } {
+    let .Some(at) = list_of(c, id) else { fail gpu.Error { what: "submit work", why: "this command list was submitted already" } }
+    if !(c.lists[at].inside is .Nothing) {
+        end_pass(mut c, id)
+        spoil(mut c.lists[at], "submit work", "a pass is still open. End it first")
+    }
+    let failed = c.lists[at].failed.clone()
+    let showing = c.lists[at].showing.clone()
+    send_list(mut c, at)?
+    for x in showing {
+        let shown = try show_picture(mut c, x)
+        if failed is .None { failed = shown.err() }
+    }
+    if failed is .Some(e) { fail e.clone() }
+    let last = c.sent
+    if wait && !wait_for(mut c, last) { fail gpu.Error { what: "wait for the GPU", why: gpu.LOST } }
+}
+
+priv fn label(mut c: Card, kind: gpu.Kind, id: u64, name: str) needs { System, Guarded } {
+    if c.o.name_object == 0 { return }
+    // VK_OBJECT_TYPE_BUFFER and VK_OBJECT_TYPE_IMAGE.
+    let (type_, object): (u32, u64) = match kind {
+        .Buffer => if buffer_of(c, id) is .Some(b) { (9, b.raw) } else { return }
+        .Texture => if facts_of(c, id) is .Some(f) { (10, f.raw) } else { return }
+        _ => return
+    }
+    pad_reset(mut c.pad)
+    let text = pad_text(mut c.pad, name)
+    let _ = Guarded.name_object(c.o.name_object, c.o.device, NameInfo { type_, object, name: text })
+}
+
+priv fn group(mut c: Card, id: u64, name: str) needs { System, Vk, Guarded } {
+    let .Some(at) = live_list(c, id) else { return }
+    if c.o.set_mark != 0 || c.step { c.lists[at].title = name.clone() }
+    if !c.lists[at].stamps.is_empty() { open_stamp(mut c, at, name) }
+    if c.o.begin_label == 0 { return }
+    pad_reset(mut c.pad)
+    let text = pad_text(mut c.pad, name)
+    Guarded.begin_label(c.o.begin_label, c.lists[at].raw, LabelInfo { name: text })
+}
+
+priv fn end_group(mut c: Card, id: u64) needs { Vk, Guarded } {
+    let .Some(at) = live_list(c, id) else { return }
+    c.lists[at].title = ""
+    // `(all)` ends with the list.
+    if c.lists[at].stamps.len() > 1 { close_group(mut c, at) }
+    if c.o.end_label != 0 { Guarded.end_label(c.o.end_label, c.lists[at].raw) }
+}
+
+/// Destroys everything of a device. It works on a lost one too.
+priv fn close_card(mut c: Card) needs { System, Vk, Guarded } {
+    let d = c.o.device
+    if d == 0 {
+        // It was closed before.
+        if c.pad.at.raw != 0 { System.free(c.pad.at) }
+        c.key = 0
+        return
+    }
+    let _ = Vk.wait_idle(d)
+    // Also one that never showed a picture.
+    for w in std.mem.take(mut c.windows) { drop_screen(mut c, w.1) }
+    // What the contract's owner did not drop.
+    for i in 0..c.images.rows.len() { if c.images.rows[i].alive { drop_thing(mut c, .Texture, row_number(c.images, i)) } }
+    for i in 0..c.buffers.rows.len() { if c.buffers.rows[i].alive { drop_thing(mut c, .Buffer, row_number(c.buffers, i)) } }
+    for i in 0..c.samplers.rows.len() { if c.samplers.rows[i].alive { drop_thing(mut c, .Sampler, row_number(c.samplers, i)) } }
+    for i in 0..c.pipes.rows.len() { if c.pipes.rows[i].alive { drop_thing(mut c, .Pipeline, row_number(c.pipes, i)) } }
+    for i in 0..c.stagers.rows.len() { if c.stagers.rows[i].alive { drop_thing(mut c, .Staging, row_number(c.stagers, i)) } }
+    for i in 0..c.reads.rows.len() { if c.reads.rows[i].alive { discard(mut c, .Buffer(c.reads.rows[i].value)) } }
+    collect(mut c, true)
+    for l in c.lists {
+        for p in l.set_pools { Vk.destroy_set_pool(d, p, 0) }
+        for k in l.chunks { Vk.destroy_buffer(d, k.memory.raw, 0) }
+        if l.clock_pool != 0 { Vk.destroy_queries(d, l.clock_pool, 0) }
+        Vk.destroy_pool(d, l.pool, 0)
+    }
+    for x in c.shapes {
+        if x.template != 0 { Vk.destroy_template(d, x.template, 0) }
+        Vk.destroy_set_layout(d, x.layout, 0)
+        System.free(Address { raw: x.layout_at })
+    }
+    for l in c.layouts { Vk.destroy_layout(d, l.1, 0) }
+    for b in c.blocks { if b.memory != 0 { Vk.free_memory(d, b.memory, 0) } }
+    if c.counter != 0 { Vk.destroy_semaphore(d, c.counter, 0) }
+    Vk.destroy_device(d, 0)
+    close_instance(c.o)
+    if c.pad.at.raw != 0 { System.free(c.pad.at) }
+    System.free(plain(c.key))
+    c.lists.clear()
+    c.blocks.clear()
+    c.shapes.clear()
+    c.layouts.clear()
+    c.screens.clear()
+    c.key = 0
+}

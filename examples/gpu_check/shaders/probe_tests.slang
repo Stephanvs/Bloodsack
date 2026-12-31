@@ -1,4 +1,4 @@
-// Shaders that ask whether a GPU feature works. `gpu_tests.blood` checks the answers.
+// Shaders that ask whether a GPU feature works. `gpu_check_tests.blood` checks the answers.
 #include "sdl.slangh"
 
 struct Count { uint n; };

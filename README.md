@@ -54,6 +54,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/light/`](engine/light/package.blood) ([list](engine/light/api.md)) | Light that follows whatever moves: many soft lamps, and light that bounces. Namespace `light` |
 | [`engine/lens/`](engine/lens/package.blood) ([list](engine/lens/api.md)) | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
 | [`engine/platform/`](engine/platform/package.blood) ([list](engine/platform/api.md)) | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
+| [`engine/vulkan/`](engine/vulkan/README.md) ([list](engine/vulkan/api.md)) | The engine's own Vulkan backend, for a game that asks for it. It saves time on the processor, and it is not the default, because it has not run under the validation layer yet. Namespace `vulkan` |
 | [`engine/cine/`](engine/cine/package.blood) ([list](engine/cine/api.md)) | Cameras for 2D and 3D, blends, shake, and cutscenes written as text. A module in the namespace `cine` |
 | [`engine/replay/`](engine/replay/package.blood) ([list](engine/replay/api.md)) | Records a run, plays it again exactly, and compares two runs. Namespace `replay` |
 | [`engine/worlds/`](engine/worlds/package.blood) ([list](engine/worlds/api.md)) | Levels as text, tile maps, terrain, generated layouts and streaming. A module in the namespace `worlds` |
@@ -89,12 +90,13 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
 | `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
 | `examples/gallery/`, `examples/gallery_cli/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
+| `examples/gpu_check/` | What every backend of `engine/gpu` must do on a real card: draw, count, copy and read back |
 | `examples/first_light/`, `examples/first_light_cli/` | A small program that draws with the GPU, and Swarm in a window |
 | `tools/shaders/` | Compiles the Slang shaders of every package for Direct3D 12 and Vulkan, and writes them into the package. Building a game does not need it |
 | `examples/cine_check/` | Camera rides and a cutscene, drawn as picture strips and measured |
 | `examples/front_check/` | Holds the engine to one front: characters, walkers, cars, lamps, ears and voices that look at a place all face it |
 | `examples/worlds_check/` | Draws and measures terrain, tile maps, a dungeon and a streamed world made with `engine/worlds` |
-| `examples/vgeo_check/` | Flies through a canyon of 842 million triangles, a forest and a crowd, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png), [`sheets/forest.png`](examples/vgeo_check/sheets/forest.png) and [`sheets/crowd.png`](examples/vgeo_check/sheets/crowd.png) show them |
+| `examples/vgeo_check/`, `examples/vgeo_check_cli/` | Flies through a canyon of 842 million triangles, a forest and a crowd, and measures time and quality. [`sheets/flight.png`](examples/vgeo_check/sheets/flight.png), [`sheets/forest.png`](examples/vgeo_check/sheets/forest.png) and [`sheets/crowd.png`](examples/vgeo_check/sheets/crowd.png) show them |
 | `examples/net_check/` | A small online game played by scripted players, and the measures of `engine/net` |
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
 | `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
@@ -104,6 +106,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/saltglass_fight/`, `examples/saltglass_level/`, `examples/saltglass_play/` | Its damage module, its levels, and a program that lets a bot play it |
 | `examples/walkers/` | An imported character that walks over ground, slopes and stairs with its feet planted |
 | `examples/gui_check/` | A main menu, settings, an inventory and a score display. [`pictures/screens.png`](examples/gui_check/pictures/screens.png) shows them in each theme |
+| `tools/speed/` | Compares the ways to a graphics card, Direct3D 12 and Vulkan through SDL and the engine's own Vulkan backend, scene by scene and in turns |
 | `tools/design/` | Prints Swarm's components, its kinds of entity, its systems with what each reads, writes and spawns, one entity's view, and the state as JSON |
 | `tools/reference/`, `tools/reference_cli/` | A path tracer with test scenes, and a tool that scores a picture against its result. The renderer is measured with it |
 | `tools/sack/` | The command line: makes, runs, checks and packs a game |

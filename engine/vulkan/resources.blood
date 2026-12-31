@@ -1,0 +1,248 @@
+/// Buffers, images, samplers and staging memory.
+namespace vulkan
+
+/// A buffer with memory of its own.
+priv fn make_memory(mut c: Card, bytes: u64, usage: u32, w: Wish) -> Memory needs { Vk } fails { gpu.Error } {
+    let what = "make a buffer of $bytes bytes"
+    alive(c, what)?
+    let raw: u64 = 0
+    let made = Vk.create_buffer(c.o.device, BufferInfo { bytes, usage }, 0, mut raw)
+    heed(mut c, made, what)?
+    errdefer Vk.destroy_buffer(c.o.device, raw, 0)
+    let need = Requirements {}
+    Vk.buffer_needs(c.o.device, raw, mut need)
+    let place = claim(mut c.blocks, c.o.device, c.o.memory, need, w, false)?
+    let block = c.blocks[place.block.to_u64()]
+    let at = if block.mapped != 0 { block.mapped + place.at } else { 0 }
+    let bound = Vk.bind_buffer_memory(c.o.device, raw, block.memory, place.at)
+    if bound < 0 { release(mut c.blocks, c.o.device, place) }
+    heed(mut c, bound, what)?
+    Memory { raw, place, bytes, at }
+}
+
+/// It starts with zeros. The contract promises nothing, but Direct3D 12 through SDL gives zeros as well, and a
+/// shader that takes a count from memory nobody wrote could run until Windows resets the driver.
+priv fn make_buffer(mut c: Card, bytes: u32, u: gpu.BufferUse) -> u64 needs { Vk } fails { gpu.Error } {
+    // Copies in both directions are always allowed.
+    let usage: u32 = 3
+    if u.vertex { usage |= 0x80 }
+    if u.index { usage |= 0x40 }
+    if u.indirect { usage |= 0x100 }
+    if u.storage || u.compute_read || u.compute_write { usage |= 0x20 }
+    let m = make_memory(mut c, bytes.to_u64(), usage, ON_CARD)?
+    m.rest = buffer_rest(u)
+    c.blanks.push(m.raw)
+    add_row(mut c.buffers, m)
+}
+
+priv fn image_usage(u: gpu.TextureUse, depth: bool) -> u32 {
+    let usage: u32 = 3
+    if u.sampled { usage |= 4 }
+    if u.storage || u.compute_read || u.compute_write || u.compute_read_write { usage |= 8 }
+    if u.target { usage |= if depth { 0x20 } else { 0x10 } }
+    usage
+}
+
+priv fn make_image(mut c: Card, spec: gpu.TextureSpec) -> u64 needs { Vk } fails { gpu.Error } {
+    let what = "make a ${spec.width} by ${spec.height} ${spec.format} texture"
+    alive(c, what)?
+    let depth = spec.format.is_depth()
+    let volume = spec.shape == .Volume
+    let usage = image_usage(spec.uses, depth)
+    let code = format_code(spec.format)
+    let flags: u32 = 0
+    if spec.shape == .Cube { flags |= 0x10 }
+    // Drawing into one slice of a volume.
+    if volume && spec.uses.target { flags |= 0x20 }
+    let raw: u64 = 0
+    let made = Vk.create_image(c.o.device, ImageInfo {
+        flags, shape: if volume { 2 } else { 1 }, format: code, w: spec.width, h: spec.height
+        d: if volume { spec.layers } else { 1 }, mips: spec.mips, layers: if volume { 1 } else { spec.layers }
+        samples: spec.samples, usage
+    }, 0, mut raw)
+    heed(mut c, made, what)?
+    errdefer Vk.destroy_image(c.o.device, raw, 0)
+    let need = Requirements {}
+    Vk.image_needs(c.o.device, raw, mut need)
+    let place = claim(mut c.blocks, c.o.device, c.o.memory, need, ON_CARD, true)?
+    let bound = Vk.bind_image_memory(c.o.device, raw, c.blocks[place.block.to_u64()].memory, place.at)
+    if bound < 0 { release(mut c.blocks, c.o.device, place) }
+    heed(mut c, bound, what)?
+
+    let facts = Facts {
+        raw, view: 0, code, aspect: aspect_code(spec.format), w: spec.width, h: spec.height, layers: spec.layers, mips: spec.mips, samples: spec.samples, volume
+        rest: image_rest(spec.uses, depth)
+    }
+    let image = Image { facts, place: .Some(place), targets: [], writes: [] }
+    let viewed = try make_views(mut c, mut image, spec)
+    if viewed is .Err(e) {
+        // No list has seen it. The image itself goes with `errdefer`.
+        for v in views_of(image) { Vk.destroy_view(c.o.device, v, 0) }
+        release(mut c.blocks, c.o.device, place)
+        fail e.clone()
+    }
+    let id = add_row(mut c.images, move image)
+    c.births.push(barrier_of(facts, Step { id, area: Area { mips: spec.mips, layers: if volume { 1 } else { spec.layers } }, from_layout: UNDEFINED, to_layout: facts.rest.layout, from_: Touch {}, to: facts.rest.touch }))
+    id
+}
+
+priv fn make_view(mut c: Card, image: u64, code: u32, shape: u32, range: Range) -> u64 needs { Vk } fails { gpu.Error } {
+    let view: u64 = 0
+    let made = Vk.create_view(c.o.device, ViewInfo { image, shape, format: code, range }, 0, mut view)
+    heed(mut c, made, "look at a texture")?
+    view
+}
+
+/// The views an image needs for what it is used for. They are made once, with the image.
+priv fn make_views(mut c: Card, mut x: Image, spec: gpu.TextureSpec) needs { Vk } fails { gpu.Error } {
+    let f = x.facts
+    let u = spec.uses
+    // A shader reads depth and never stencil.
+    let seen: u32 = if f.aspect == 1 { 1 } else { 2 }
+    let whole: u32 = match spec.shape { .Flat => 1, .Array => 5, .Volume => 2, .Cube => 3 }
+    if u.sampled || u.storage || u.compute_read {
+        x.facts.view = make_view(mut c, f.raw, f.code, whole, Range { aspect: seen, mips: f.mips, layers: if f.volume { 1 } else { f.layers } })?
+    }
+    let writes = u.compute_write || u.compute_read_write
+    if u.target || (writes && !f.volume) {
+        for mip in 0..f.mips {
+            let slices = if f.volume { std.num.max(f.layers >> mip, 1) } else { f.layers }
+            for layer in 0..f.layers {
+                // Every mip has as many places, so a volume's smaller mips leave some empty.
+                let view = if layer < slices { make_view(mut c, f.raw, f.code, 1, Range { aspect: f.aspect, mip, layer })? } else { 0 }
+                if u.target { x.targets.push(view) } else { x.writes.push(view) }
+            }
+        }
+    }
+    if writes && u.target && !f.volume { x.writes = x.targets.clone() }
+    if writes && f.volume {
+        for mip in 0..f.mips { x.writes.push(make_view(mut c, f.raw, f.code, 2, Range { mip })?) }
+    }
+}
+
+/// Every view of an image, each once.
+priv fn views_of(x: Image) -> Vec<u64> {
+    let all: Vec<u64> = []
+    if x.facts.view != 0 { all.push(x.facts.view) }
+    for v in x.targets { if v != 0 { all.push(v) } }
+    for v in x.writes { if v != 0 && !x.targets.contains(v) { all.push(v) } }
+    all
+}
+
+priv fn make_sampler(mut c: Card, spec: gpu.SamplerSpec) -> u64 needs { Vk } fails { gpu.Error } {
+    alive(c, "make a sampler")?
+    let smooth = yes(spec.smooth)
+    let wrap: u32 = if spec.repeat { 0 } else { 2 }
+    let most = std.num.min(spec.anisotropy, c.o.max_anisotropy)
+    let raw: u64 = 0
+    let made = Vk.create_sampler(c.o.device, SamplerInfo {
+        mag: smooth, min: smooth, mip: smooth, wrap_u: wrap, wrap_v: wrap, wrap_w: wrap
+        anisotropic: yes(most > 1.0), max_anisotropy: std.num.max(most, 1.0)
+        comparing: yes(spec.compare is .Some(_)), compare: if spec.compare is .Some(x) { compare_code(x) } else { 0 }
+    }, 0, mut raw)
+    heed(mut c, made, "make a sampler")?
+    add_row(mut c.samplers, raw)
+}
+
+priv fn make_staging(mut c: Card, bytes: u32) -> u64 needs { Vk } fails { gpu.Error } {
+    let memory = make_memory(mut c, bytes.to_u64(), 1, UPLOAD)?
+    add_row(mut c.stagers, Stager { bytes: bytes.to_u64(), blocks: [StageBlock { memory, serial: 0 }], now: 0 })
+}
+
+/// The address of staging memory that the GPU does not read any more. The tag bit marks it as ours, and
+/// `put` takes it off.
+priv fn map_staging(mut c: Card, id: u64) -> u64 needs { Vk } fails { gpu.Error } {
+    let what = "map staging memory"
+    alive(c, what)?
+    let .Some(i) = row_of(c.stagers, id) else { fail gpu.Error { what, why: why_gone(c, id, "it was released") } }
+    refresh(mut c)
+    let blocks = c.stagers.rows[i].value.blocks.len()
+    let free = for k in 0..blocks { if c.stagers.rows[i].value.blocks[k].serial <= c.done { break k } } else { blocks }
+    if free == blocks {
+        let memory = make_memory(mut c, c.stagers.rows[i].value.bytes, 1, UPLOAD)?
+        c.stagers.rows[i].value.blocks.push(StageBlock { memory, serial: 0 })
+    }
+    c.stagers.rows[i].value.now = free
+    TAG | c.stagers.rows[i].value.blocks[free].memory.at
+}
+
+/// Frees something once the GPU is done with it. Dropping it twice does nothing.
+priv fn drop_thing(mut c: Card, kind: gpu.Kind, id: u64) needs { Vk } {
+    match kind {
+        .Buffer => if retire_row(mut c.buffers, id) is .Some(i) { discard(mut c, .Buffer(c.buffers.rows[i].value), .Some(i)) }
+        .Texture => if retire_row(mut c.images, id) is .Some(i) {
+            let x = c.images.rows[i].value.facts
+            let views = views_of(c.images.rows[i].value)
+            let place = c.images.rows[i].value.place
+            discard(mut c, .Image { raw: x.raw, place, views }, .Some(i))
+        }
+        .Sampler => if drop_row(mut c.samplers, id) is .Some(i) { discard(mut c, .Sampler(c.samplers.rows[i].value)) }
+        .Pipeline | .Compute => if drop_row(mut c.pipes, id) is .Some(i) { discard(mut c, .Pipeline(c.pipes.rows[i].value.raw)) }
+        .Staging => if drop_row(mut c.stagers, id) is .Some(i) {
+            let blocks = c.stagers.rows[i].value.blocks.clone()
+            for b in blocks { discard(mut c, .Buffer(b.memory)) }
+        }
+    }
+}
+
+/// Copies a part of a buffer or an image to memory the CPU reads, in a list of its own.
+priv fn start_copy_out(mut c: Card, bytes: u64, from_: CopyOut) -> gpu.Reading needs { System, Vk } fails { gpu.Error } {
+    let what = "read back $bytes bytes"
+    if bytes == 0 { fail gpu.Error { what, why: "there is nothing to read" } }
+    let memory = make_memory(mut c, bytes, 2, DOWNLOAD)?
+    let begun = try begin_list(mut c)
+    if begun is .Err(e) {
+        discard(mut c, .Buffer(memory))
+        fail e.clone()
+    }
+    let at = begun?
+    match from_ {
+        .Buffer { id, offset } => {
+            if buffer_of(c, id) is .Some(b) && offset + bytes > b.bytes {
+                spoil(mut c.lists[at], what, "from byte $offset on they are not all in the buffer, which has ${b.bytes}")
+            } else if buffer_of(c, id) is .Some(b) {
+                Vk.copy_buffer(c.lists[at].raw, b.raw, memory.raw, 1, [BufferPiece { from_: offset, to: 0, bytes }])
+            } else { miss(mut c, at, what, id, "the buffer was released") }
+        }
+        .Image { id, mip, layer } => {
+            if facts_of(c, id) is .Some(f) && (mip >= f.mips || layer >= (if f.volume { std.num.max(f.layers >> mip, 1) } else { f.layers })) {
+                spoil(mut c.lists[at], what, "the texture has no mip $mip or no slice $layer")
+            } else if facts_of(c, id) is .Some(f) && f.samples > 1 {
+                spoil(mut c.lists[at], what, "a texture of ${f.samples} samples a pixel cannot be read. Take them together with `resolve` first")
+            } else if facts_of(c, id) is .Some(f) {
+                let slice = if f.volume { 0 } else { layer }
+                ready_for(mut c, at, [Want { id, area: Area { mip, layer: slice }, layout: COPY_FROM, touch: Touch { stage: COPY, access: READ_TRANSFER } }], [])
+                let how = ImageCopy {
+                    aspect: if f.aspect == 1 { 1 } else { 2 }, mip, layer: slice, at: [0, 0, if f.volume { layer.to_i32() } else { 0 }]
+                    w: std.num.max(f.w >> mip, 1), h: std.num.max(f.h >> mip, 1)
+                }
+                Vk.copy_from_image(c.lists[at].raw, f.raw, COPY_FROM, memory.raw, 1, how)
+            } else { miss(mut c, at, what, id, "the texture was released") }
+        }
+    }
+    c.lists[at].hosted = true
+    let failed = c.lists[at].failed.clone()
+    let sent = try send_list(mut c, at)
+    if failed is .None { failed = sent.err() }
+    if failed is .Some(e) {
+        discard(mut c, .Buffer(memory))
+        fail e.clone()
+    }
+    gpu.Reading { memory: add_row(mut c.reads, memory), fence: c.sent }
+}
+
+priv enum CopyOut { Buffer { id: u64, offset: u64 }, Image { id: u64, mip: u32, layer: u32 } }
+
+/// Waits for a copy, hands over its bytes and frees its memory.
+priv fn finish_copy_out(mut c: Card, r: gpu.Reading, bytes: u64) -> Vec<u8> needs { System, Vk } fails { gpu.Error } {
+    let what = "read back $bytes bytes"
+    // The numbers of a lost device never come.
+    let .Some(i) = drop_row(mut c.reads, r.memory) else { fail gpu.Error { what, why: if gpu.same_gpu(r.memory, c.bits) { "it was read already" } else { gpu.LOST } } }
+    let done = wait_for(mut c, r.fence)
+    let m = c.reads.rows[i].value
+    discard(mut c, .Buffer(m))
+    if !done { fail gpu.Error { what, why: gpu.LOST } }
+    let out: Vec<u8> = Vec.filled(bytes, 0)
+    if bytes > 0 { let _ = System.get_bytes(mut out, Address { raw: m.at }, size(bytes)) }
+    out
+}

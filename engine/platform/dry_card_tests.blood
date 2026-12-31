@@ -1,7 +1,9 @@
 /// A graphics card in memory for the tests of the host, with the two manners of a real one that matter after a loss:
 /// it opens no second time while anything of the first is left, and a window belongs to one device at a time.
 ///
-/// It also notices when something is used that was not made on this card, or is gone. SDL would crash.
+/// It also notices when something is used that was not made on this card, or is gone. SDL would crash. Every device has
+/// the same address, and its things have the numbers of the things before them, always. For SDL they are addresses, and
+/// freed memory is used again.
 ///
 /// It lies over `gpu.Memory` and also remembers what the last list of work drew, by content: the names of the shaders
 /// and a number for the bytes of every buffer and texture they saw.
@@ -41,11 +43,13 @@ struct Bench {
     devices: Vec<DryDevice> = []
     names: Map<u64, str> = Map.new()
     staging: Map<u64, Vec<u8>> = Map.new()
+    /// Which of them an address is in, by its high bits.
+    open: Map<u64, u64> = Map.new()
     /// A number for what was copied into each texture.
     texels: Map<u64, u64> = Map.new()
     /// The device of each list and pass.
     owners: Map<u64, u64> = Map.new()
-    /// The device of everything that was made and not dropped yet.
+    /// The device of everything that was made and not dropped yet. Like SDL it knows nothing of `gpu.OWNER`.
     whose: Map<u64, u64> = Map.new()
     drawings: Vec<Drawing> = []
     last: Vec<str> = []
@@ -55,21 +59,22 @@ struct Bench {
     /// Passes that were started and not ended.
     passes: u64 = 0
     faults: Vec<str> = []
-    /// The first sampler of the first device.
-    freed: u64 = 0
 }
+
+const ONE_ADDRESS: u64 = 100
 
 fn open_bench(refusals: Vec<u64>) -> std.sync.Shared<std.sync.Mutex<Bench>> { std.sync.Shared.new_mutex(Bench { refusals: refusals.clone() }) }
 fn close_bench(move held: std.sync.Shared<std.sync.Mutex<Bench>>) { std.sync.Shared.release_mutex(move held) }
 
-fn Bench.at(b: Bench, device: u64) -> u64 { for i in 0..b.devices.len() { if b.devices[i].id == device { return i } } else { 0 } }
+/// The device that was opened last. All have one address.
+fn Bench.at(b: Bench, _device: u64) -> u64 { b.devices.len() - 1 }
 fn Bench.made(mut b: Bench, device: u64, id: u64) {
     let i = b.at(device)
     b.devices[i].things += 1
-    let _ = b.whose.put(id, device)
+    let _ = b.whose.put(low(id), low(device))
 }
 /// Something is about to be used on a device.
-fn Bench.touch(mut b: Bench, device: u64, id: u64, call: str) { if b.whose.lookup(id) != .Some(device) { b.faults.push("`$call` was given something that is not on this card") } }
+fn Bench.touch(mut b: Bench, device: u64, id: u64, call: str) { if b.whose.lookup(low(id)) != .Some(low(device)) { b.faults.push("`$call` was given something that is not on this card") } }
 /// The same in a list or a pass.
 fn Bench.use_in(mut b: Bench, list: u64, ids: Vec<u64>, call: str) {
     let device = b.owners.lookup(list) ?? 0
@@ -79,7 +84,7 @@ fn Bench.owned(mut b: Bench, id: u64, device: u64) { let _ = b.owners.put(id, de
 fn Bench.draw(mut b: Bench, draws: str) { if !b.drawings.is_empty() { b.drawings.push(Drawing { shader: "", draws: draws.clone() }) } }
 fn Bench.store(mut b: Bench, at: u64, data: [u8]) {
     let from_ = at & 0xFFFF_FFFF
-    let _ = b.staging.modify(at >> 32) { mut room => for i in 0..data.len() { room[from_ + i] = data[i] } }
+    let _ = b.staging.modify(b.open.lookup(at >> 32) ?? 0) { mut room => for i in 0..data.len() { room[from_ + i] = data[i] } }
 }
 
 /// Without the zeros at the end, because a buffer may be larger than what is in it.
@@ -108,13 +113,12 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
                 "Could not create D3D12Device!"
             } else {
                 b.tries = 0
-                b.devices.push(DryDevice { id: n + 100, loose: 1 })
+                b.devices.push(DryDevice { id: ONE_ADDRESS, loose: 1 })
                 ""
             }
         }
         if why != "" { fail Error { what: "open the GPU", why } }
-        let id = opened_now(held) + 99
-        OpenCard { device: id, proof: 5 }
+        OpenCard { device: ONE_ADDRESS, proof: 5 }
     }
     fn answers(_device: u64, _proof: u64) -> bool { true }
     fn attach(device: u64, window: u64, _vsync: bool) -> gpu.Surface fails { Error } {
@@ -134,6 +138,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
             if !b.lent.is_empty() { b.faults.push("the window was taken back while a list held its picture") }
         }
     }
+    fn mistakes() -> Vec<str> { [] }
     fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) {
         std.sync.Shared.with_mutex(held) { mut b =>
             let i = b.at(device)
@@ -153,7 +158,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
             if !b.devices[i].open { b.faults.push("a card was closed twice") }
             b.devices[i].open = false
             b.passes = 0
-            for id in b.whose.keys() { if b.whose.lookup(id) == .Some(device) { let _ = b.whose.remove(id) } }
+            for id in b.whose.keys() { if b.whose.lookup(id) == .Some(low(device)) { let _ = b.whose.remove(id) } }
         }
     }
     fn lost(_device: u64) -> bool { false }
@@ -177,7 +182,6 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         let id = gpu.Driver.make_sampler(device, spec)?
         std.sync.Shared.with_mutex(held) { mut b =>
             b.made(device, id)
-            if b.freed == 0 { b.freed = id }
         }
         id
     }
@@ -201,7 +205,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         let id = gpu.Driver.make_staging(device, bytes)?
         std.sync.Shared.with_mutex(held) { mut b =>
             b.made(device, id)
-            let _ = b.staging.put(id, Vec.filled(bytes.to_u64(), 0))
+            let _ = b.staging.put(low(id), Vec.filled(bytes.to_u64(), 0))
         }
         id
     }
@@ -210,15 +214,19 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         std.sync.Shared.with_mutex(held) { mut b =>
             let i = b.at(device)
             b.touch(device, id, "drop")
-            let _ = b.whose.remove(id)
+            let _ = b.whose.remove(low(id))
             if b.devices[i].things == 0 { b.faults.push("something was dropped twice") } else { b.devices[i].things -= 1 }
         }
         gpu.Driver.drop(device, kind, id)
     }
 
     fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } {
-        std.sync.Shared.with_mutex(held) { mut b => b.touch(device, staging, "map") }
-        gpu.Driver.map(device, staging)?
+        let at = gpu.Driver.map(device, staging)?
+        std.sync.Shared.with_mutex(held) { mut b =>
+            b.touch(device, staging, "map")
+            let _ = b.open.put(at >> 32, low(staging))
+        }
+        at
     }
     fn put_bytes(at: u64, data: [u8]) {
         std.sync.Shared.with_mutex(held) { mut b => b.store(at, data) }
@@ -264,7 +272,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
             s.touch(device, b.id(), "start_read")
             let i = s.at(device)
             s.devices[i].loose += 1
-            let _ = s.whose.put(r.memory, device)
+            let _ = s.whose.put(low(r.memory), low(device))
         }
         r
     }
@@ -275,7 +283,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } {
         std.sync.Shared.with_mutex(held) { mut s =>
             s.touch(device, r.memory, "finish_read")
-            let _ = s.whose.remove(r.memory)
+            let _ = s.whose.remove(low(r.memory))
             let i = s.at(device)
             if s.devices[i].loose > 0 { s.devices[i].loose -= 1 }
         }
@@ -302,17 +310,13 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
         }
         gpu.Driver.submit(device, c, wait)?
     }
-    /// On a later device the window's picture lies where a sampler of the first one lay, because freed memory is used
-    /// again.
     fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
         let .Some(x) = gpu.Driver.lend_picture(c, surface)? else { return .None }
-        let texture = std.sync.Shared.with_mutex(held) { mut b =>
-            let id = if b.devices.len() > 1 && b.freed != 0 { b.freed } else { x.texture }
-            let _ = b.whose.put(id, b.owners.lookup(c) ?? 0)
+        std.sync.Shared.with_mutex(held) { mut b =>
+            let _ = b.whose.put(low(x.texture), low(b.owners.lookup(c) ?? 0))
             b.lent.push(c)
-            id
         }
-        .Some(gpu.Lent { texture, width: x.width, height: x.height })
+        .Some(x)
     }
     fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) {
         std.sync.Shared.with_mutex(held) { mut b =>
@@ -323,7 +327,7 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
                 // Row by row, because an image may come in other portions the second time.
                 let row = gpu.mip_bytes(t.to, t.mip) / std.num.max(t.to.height >> t.mip, 1).to_u64()
                 let sum = if b.texels.lookup(t.to.id()) is .Some(n) { n } else { 0 }
-                if b.staging.get_view(staging) is .Some(room) {
+                if b.staging.get_view(low(staging)) is .Some(room) {
                     for k in 0..t.rows.to_u64() {
                         let at = t.from_.to_u64() + k * row
                         sum ^= std.hash.xxh64(room.view_of()[at..at + row], (t.top.to_u64() + k) | t.mip.to_u64() << 32 | t.layer.to_u64() << 40)
@@ -348,6 +352,8 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     }
     fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) { gpu.Driver.uniform_f32(c, stage, slot, data) }
     fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) { gpu.Driver.uniform_u32(c, stage, slot, data) }
+    fn time_groups(device: u64, on: bool) { gpu.Driver.time_groups(device, on) }
+    fn group_times(device: u64) -> Vec<gpu.GroupTime> { gpu.Driver.group_times(device) }
     fn group(c: u64, name: str) {
         std.sync.Shared.with_mutex(held) { mut b =>
             let i = b.at(if b.owners.lookup(c) is .Some(d) { d } else { 0 })
@@ -428,7 +434,6 @@ layer DryCard(refusals: Vec<u64>): gpu.Driver, Cards, Seen needs { gpu.Driver } 
     }
 }
 
-fn opened_now(held: std.sync.Shared<std.sync.Mutex<Bench>>) -> u64 { std.sync.Shared.with_mutex(held) { mut b => b.devices.len() } }
 fn note_buffers(held: std.sync.Shared<std.sync.Mutex<Bench>>, p: u64, xs: [gpu.Buffer]) {
     std.sync.Shared.with_mutex(held) { mut b =>
         b.use_in(p, [x.id() for x in xs], "a pass")

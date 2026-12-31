@@ -1,0 +1,168 @@
+/// The program: opens the card in three ways and lets them take turns.
+namespace speed
+
+const WAYS: [platform.Backend; 3] = [.Direct3d12, .Vulkan, .NativeVulkan]
+const NAMES: [str; 3] = ["Direct3D 12 through SDL", "Vulkan through SDL", "native Vulkan"]
+const SCENES: [str; 5] = ["10,000 sprites", "10,000 balls of 1,088 triangles, one shadowed sun", "vgeo, the canyon at 0.05", "vgeo, the canyon at 0.3", "vgeo, the canyon at 0.62"]
+
+/// The group that holds a frame, for the card's own clock.
+const FRAME: str = "(frame)"
+const WARM_NS: u64 = 200_000_000
+
+/// One way to the card, with both renderers on it.
+linear struct Way {
+    g: gpu.Gpu
+    r: render.Renderer
+    stage: vgeo_check.Stage
+    to: gpu.Texture
+}
+
+/// What one turn of one way measured, in milliseconds.
+struct Turn { cpu: Vec<f64> = [], row: f64 = 0.0, fences: f64 = 0.0, clock: Vec<f64> = [] }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { platform.Native, vulkan.Backend } {
+        try {
+            let args = std.os.args()
+            let rounds = if args.is_empty() { 9 } else { std.num.parse_u64(args[0]) ?? 9 }
+            let p = vgeo_check.start_sdl(video: true)?
+            defer platform.stop(move p)
+            let a = open_way(p, 0)?
+            defer a.close()
+            let b = open_way(p, 1)?
+            defer b.close()
+            let c = open_way(p, 2)?
+            defer c.close()
+            let scenes: Vec<Vec<sack.Scene>> = [[gallery.bench.sprites(i) for i in 0..24u64], [gallery.bench.crowd(i) for i in 0..24u64]]
+            // First, because a picture gathers light over many frames, and here all ways have drawn equally many.
+            let pictures: Vec<Vec<Vec<u8>>> = []
+            for s in 0..SCENES.len() { pictures.push([a.picture(scenes, s)?, b.picture(scenes, s)?, c.picture(scenes, s)?]) }
+            let all: Vec<Vec<Vec<Turn>>> = [[[] for _ in 0..3] for _ in 0..SCENES.len()]
+            for round in 0..rounds + 1 {
+                for s in 0..SCENES.len() {
+                    // Whoever comes first changes too.
+                    for k in 0..3u64 {
+                        let which = (round + k) % 3
+                        let turn = match which { 0 => a.turn(scenes, s)?, 1 => b.turn(scenes, s)?, _ => c.turn(scenes, s)? }
+                        // The first round fills memory and compiles.
+                        if round > 0 { all[s][which].push(turn) }
+                    }
+                }
+            }
+            for s in 0..SCENES.len() {
+                std.sys.Stdio.write_out(table(SCENES[s], all[s], pictures[s])) catch { _ => {} }
+            }
+            0
+        } catch {
+            gpu.Error { what, why } => {
+                std.sys.Stdio.eprintln("speed: could not $what: $why")
+                1
+            }
+        }
+    }
+}
+
+priv fn open_way(p: platform.Platform, i: u64) -> Way needs { platform.Native, std.sys.Fs, std.sys.Env } fails { gpu.Error } {
+    let g = vgeo_check.open_gpu(p, backend: WAYS[i], or_sdl: false)?
+    errdefer g.close()
+    p.expect_backend(g, WAYS[i]) catch { platform.Error { what, why } => fail gpu.Error { what, why } }
+    let r = render.Renderer.open(mut g)?
+    errdefer r.close(g)
+    let page = gallery.sheet()
+    r.add_image(mut g, gallery.SHEET.path, page.w, page.h, page.pixels)?
+    r.add_model(mut g, gallery.bench.DETAILED.path, render.Model.ball_of(0.5, 17))?
+    let to = g.texture(gpu.TextureSpec { width: 1920, height: 1080, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let stage = vgeo_check.Stage.open(mut g)?
+    errdefer stage.close(g)
+    stage.r.load_everything(mut g)?
+    Way { g: move g, r: move r, stage: move stage, to }
+}
+
+priv fn Way.close(move w: Way) needs { platform.Native } {
+    let Way { g, r, stage, .. } = move w
+    stage.close(g)
+    r.close(g)
+    g.close()
+}
+
+/// Records one frame of a scene.
+priv fn Way.draw(mut w: Way, mut c: gpu.Commands, scenes: Vec<Vec<sack.Scene>>, s: u64, i: u64) needs { platform.Native } fails { gpu.Error } {
+    if s < scenes.len() {
+        w.r.time = i.to_f32() / 60.0
+        return w.r.draw(mut w.g, mut c, scenes[s][i % scenes[s].len()], w.to)?
+    }
+    let camera = w.stage.camera([0.05f32, 0.3, 0.62][s - scenes.len()])
+    let _ = w.stage.r.draw(mut w.g, mut c, camera)?
+}
+
+/// Records some frames into one list, hands it over, and says how long both took, the wait apart.
+priv fn Way.list(mut w: Way, scenes: Vec<Vec<sack.Scene>>, s: u64, frames: u64) -> (f64, f64) needs { platform.Native } fails { gpu.Error } {
+    let begun = w.g.now_ns()
+    let c = w.g.commands()?
+    let done: Result<(), gpu.Error> = .Ok(())
+    c.group(FRAME)
+    for i in 0..frames { if done is .Ok(_) { done = try w.draw(mut c, scenes, s, i) } }
+    c.end_group()
+    let handed = w.g.now_ns()
+    let sent = try c.submit()
+    let cpu = w.g.now_ns() - begun
+    w.g.wait()
+    let over = w.g.now_ns() - handed
+    done?
+    sent?
+    (cpu.to_f64() / 1.0e6, over.to_f64() / 1.0e6)
+}
+
+priv fn Way.turn(mut w: Way, scenes: Vec<Vec<sack.Scene>>, s: u64) -> Turn needs { platform.Native } fails { gpu.Error } {
+    let t = Turn {}
+    // A card that had little to do runs slowly, and takes a moment to run fast.
+    let first = w.g.now_ns()
+    while w.g.now_ns() - first < WARM_NS { let _ = w.list(scenes, s, 9)? }
+    for _ in 0..3 { let _ = w.list(scenes, s, 1)? }
+    let (ones, nines): (Vec<f64>, Vec<f64>) = ([], [])
+    for _ in 0..5 {
+        for _ in 0..3 {
+            let (cpu, over) = w.list(scenes, s, 1)?
+            t.cpu.push(cpu)
+            ones.push(over)
+        }
+        nines.push(w.list(scenes, s, 9)?.1)
+    }
+    t.fences = (median(nines) - median(ones)) / 8.0
+    let begun = w.g.now_ns()
+    for i in 0..24u64 {
+        let c = w.g.commands()?
+        let done = try w.draw(mut c, scenes, s, i)
+        let sent = try c.submit()
+        done?
+        sent?
+    }
+    w.g.wait()
+    t.row = (w.g.now_ns() - begun).to_f64() / 24.0e6
+    if w.g.caps().timestamps {
+        w.g.time_groups(true)
+        for _ in 0..8 {
+            let _ = w.list(scenes, s, 1)?
+            for x in w.g.group_times() { if x.name == FRAME { t.clock.push(x.ms.to_f64()) } }
+        }
+        w.g.time_groups(false)
+    }
+    t
+}
+
+/// The scene's picture after some frames of standing still.
+priv fn Way.picture(mut w: Way, scenes: Vec<Vec<sack.Scene>>, s: u64) -> Vec<u8> needs { platform.Native } fails { gpu.Error } {
+    if s >= scenes.len() {
+        let camera = w.stage.camera([0.05f32, 0.3, 0.62][s - scenes.len()])
+        let shown = w.stage.show(mut w.g, camera)?
+        return w.g.read_texture(shown)?
+    }
+    for _ in 0..16 {
+        let c = w.g.commands()?
+        w.r.time = 0.0
+        let done = try w.r.draw(mut w.g, mut c, scenes[s][0], w.to)
+        c.submit_and_wait(w.g)?
+        done?
+    }
+    w.g.read_texture(w.to)?
+}

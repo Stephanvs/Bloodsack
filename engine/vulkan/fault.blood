@@ -1,0 +1,135 @@
+/// What a lost card was doing, as far as the driver tells.
+///
+/// Two extensions help, and both answer only after the loss. `VK_EXT_device_fault` gives a sentence, the
+/// addresses that were touched wrongly and numbers for the maker of the card. It costs nothing before that.
+/// NVIDIA's `VK_NV_device_diagnostic_checkpoints` remembers the last mark that the card passed, so it names the
+/// shader. A mark costs a little, so only a device opened with `debug` or `trace` writes them.
+///
+/// The lines go where the validation layer's do, so `Platform.complaints` shows them and a test fails with them.
+namespace vulkan
+
+/// How many marks keep their text.
+const MARKS: u64 = 4096
+/// The most answers of one kind to read.
+const ANSWERS: u32 = 32
+
+/// Puts a mark in front of the next work of a list. Without the extension it does nothing.
+priv fn mark(mut c: Card, id: u64, what: str) needs { Guarded } {
+    if c.o.set_mark == 0 { return }
+    let .Some(at) = live_list(c, id) else { return }
+    let title = c.lists[at].title.clone()
+    let text = if title == "" { what.clone() } else { "$title, $what" }
+    let place = c.marked % MARKS
+    if place < c.marks.len() { c.marks[place] = text } else { c.marks.push(text) }
+    // 0 is no mark, so the numbers begin at 1.
+    c.marked += 1
+    Guarded.set_mark(c.o.set_mark, c.lists[at].raw, c.marked)
+}
+
+/// The same for a pipeline, by the names of its shaders.
+priv fn mark_pipe(mut c: Card, id: u64, pipeline: u64) needs { Guarded } {
+    if c.o.set_mark == 0 { return }
+    if row_of(c.pipes, pipeline) is .Some(i) {
+        let name = c.names[c.pipes.rows[i].value.name].clone()
+        mark(mut c, id, name)
+    }
+}
+
+/// The place of a pipeline's name in `Card.names`.
+priv fn name_place(mut c: Card, move name: str) -> u64 {
+    for i in 0..c.names.len() { if c.names[i] == name { return i } }
+    c.names.push(name)
+    c.names.len() - 1
+}
+
+/// Writes down why the device was lost, once. Every operation that can learn of a loss calls it at its end.
+priv fn tell(mut c: Card) needs { System, Guarded } {
+    if !c.lost || c.told { return }
+    c.told = true
+    if c.pad.at.raw == 0 || c.o.messages == 0 { return }
+    let lines: Vec<str> = []
+    if c.gone {
+        lines.push("the graphics card was lost (VK_ERROR_DEVICE_LOST)")
+        if c.o.fault_info != 0 { lines.append_move(read_fault(mut c)) }
+        if c.o.read_marks != 0 { lines.append_move(read_marks(c)) }
+    } else {
+        // The driver answers questions about a loss only once it has declared one.
+        lines.push("the graphics card did not finish its work within 20 seconds, so the engine gave it up")
+    }
+    if c.culprit != "" { lines.push("the card was lost in this pass, or by what stood right before it: ${c.culprit}") }
+    for line in lines {
+        pad_reset(mut c.pad)
+        note_at(Address { raw: c.o.messages }, 'V', Address { raw: pad_text(mut c.pad, line) })
+    }
+}
+
+/// What `VK_EXT_device_fault` says.
+priv fn read_fault(mut c: Card) -> Vec<str> needs { System, Guarded } {
+    pad_reset(mut c.pad)
+    let n = FaultCounts {}
+    let counted = Guarded.fault_info(c.o.fault_info, c.o.device, mut n, 0)
+    if counted < 0 { return ["the driver could not say why: ${result_text(counted)}"] }
+    n.addresses = std.num.min(n.addresses, ANSWERS)
+    n.makers = std.num.min(n.makers, ANSWERS)
+    n.binary = 0
+    let address_at = room(mut c.pad, n.addresses.to_u64() * 24)
+    let maker_at = room(mut c.pad, n.makers.to_u64() * 272)
+    let info_at = System.put_fault(room(mut c.pad, 296), FaultInfo { addresses: address_at.raw, makers: maker_at.raw }, size(296))
+    let asked = Guarded.fault_info(c.o.fault_info, c.o.device, mut n, info_at.raw)
+    if asked < 0 { return ["the driver could not say why: ${result_text(asked)}"] }
+    let info = FaultInfo { addresses: 0, makers: 0 }
+    let (address_count, maker_count) = (std.num.min(n.addresses, ANSWERS).to_u64(), std.num.min(n.makers, ANSWERS).to_u64())
+    let addresses: Vec<FaultAddress> = Vec.filled(address_count, FaultAddress {})
+    let makers: Vec<FaultMaker> = Vec.filled(maker_count, FaultMaker {})
+    let _ = System.get_fault(mut info, info_at, size(296))
+    if address_count > 0 { let _ = System.get_fault_addresses(mut addresses, address_at, size(address_count * 24)) }
+    if maker_count > 0 { let _ = System.get_fault_makers(mut makers, maker_at, size(maker_count * 272)) }
+    fault_text(info, addresses, makers)
+}
+
+/// The driver's answer in words.
+priv fn fault_text(info: FaultInfo, addresses: [FaultAddress], makers: [FaultMaker]) -> Vec<str> {
+    let about = fixed_text(info.about)
+    let out: Vec<str> = []
+    if about != "" { out.push("the driver says: $about") }
+    for a in addresses {
+        let did = match a.kind {
+            0 => continue
+            1 => "a shader or a copy read"
+            2 => "a shader or a copy wrote"
+            3 => "the card tried to run code at"
+            _ => "the shader that failed was near"
+        }
+        // The true address is somewhere in a block of this size.
+        out.push("$did address ${hex_text(a.address)}, exact to ${a.exact} bytes")
+    }
+    for m in makers { out.push("the maker's note: ${fixed_text(m.about)}, code ${hex_text(m.code)}, data ${hex_text(m.data)}") }
+    if out.is_empty() { out.push("the driver gives no reason") }
+    out
+}
+
+/// The last marks that the card passed.
+priv fn read_marks(c: Card) -> Vec<str> needs { Guarded } {
+    let found: [Mark; 32] = [Mark {}; 32]
+    let n: u32 = ANSWERS
+    Guarded.read_marks(c.o.read_marks, c.o.queue, mut n, mut found)
+    let out: Vec<str> = []
+    for m in found[0..std.num.min(n, ANSWERS).to_u64()] { out.push(mark_text(m, c.marked, c.marks)) }
+    out
+}
+
+priv fn mark_text(m: Mark, last: u64, texts: [str]) -> str {
+    let what = if m.number == 0 || m.number > last { "nothing yet" } else if last - m.number >= texts.len() { "something long ago" } else { "`${texts[(m.number - 1) % MARKS]}`" }
+    match m.stage {
+        // The first and the last stage of the card's pipeline.
+        1 => "it had begun $what"
+        0x2000 => "it had finished what came before $what"
+        other => "stage ${hex_text(other)} had reached $what"
+    }
+}
+
+priv fn hex_text(x: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(x, 16, .Lower)
+    "0x${out.to_str() ?? ""}"
+}

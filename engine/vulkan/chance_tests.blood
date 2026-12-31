@@ -1,0 +1,528 @@
+/// Thousands of chance sequences against the pretended card of `pretend_tests.blood`: things are made, used and dropped at
+/// any moment, up to three lists are open at once, windows change their size, and the card finishes its work when it
+/// likes. The rules at the top of that file hold at every step.
+///
+/// It needs windows, hidden ones, and no card.
+///
+/// With `BLOODSACK_VULKAN_TRACE=folder` in the environment each game writes a trace there, and fewer games are played.
+/// `python engine/vulkan/judge.py` does that and then judges them by far more rules than the pretended card has.
+namespace vulkan
+
+/// An open list, and the windows whose pictures it holds.
+linear struct Job {
+    c: gpu.Commands
+    holds: [bool; 2] = [false; 2]
+    /// Its window was taken back, or it asked for a second picture, so `submit` has to fail.
+    broken: bool = false
+}
+
+/// Which of two ways to draw, and into what: the format of the colour, whether there is depth, and how many samples.
+@derive(Copy, Eq)
+struct Look { way: u64, color: Option<gpu.Format>, depth: bool, samples: u32 }
+
+/// What a sequence has made and not dropped yet.
+struct Toys {
+    chance: u64
+    buffers: Vec<gpu.Buffer> = []
+    images: Vec<(gpu.Texture, gpu.TextureUse)> = []
+    samplers: Vec<gpu.Sampler> = []
+    /// Compute shaders that write a texture and a buffer, and those that write a buffer.
+    computes: [Vec<gpu.ComputePipeline>; 2] = [[], []]
+    /// Pipelines, each with what it draws into.
+    draws: Vec<(Look, gpu.Pipeline)> = []
+    /// The textures with several samples a pixel, by number.
+    many: Vec<u64> = []
+    reads: Vec<gpu.Reading> = []
+    stagings: Vec<gpu.Staging> = []
+    /// Staging memory without the engine's own way to use it.
+    shared: u64 = 0
+    windows: [Option<gpu.Surface>; 2] = [.None, .None]
+    lost: bool = false
+    /// The driver refuses some calls, or the checker does.
+    poor: bool = false
+    /// Calls that failed and should not have.
+    wrong: Vec<str> = []
+}
+
+/// Two windows that nobody sees.
+linear struct Panes { a: platform.Window, b: platform.Window }
+fn Panes.at(p: Panes, k: u64) -> view platform.Window { if k == 0 { p.a } else { p.b } }
+fn open_panes(p: platform.Platform) -> Panes needs { platform.Sdl } fails { platform.Error } {
+    let a = platform.Window.open(p, "bloodsack vulkan test", 64, 64, hidden: true)?
+    let b = platform.Window.open(p, "bloodsack vulkan test", 64, 64, hidden: true) catch { e => {
+        a.close()
+        fail e
+    } }
+    Panes { a: move a, b: move b }
+}
+fn Panes.close(move p: Panes) needs { platform.Sdl } {
+    let Panes { a, b } = move p
+    a.close()
+    b.close()
+}
+
+/// 0 to `n - 1`.
+fn Toys.dice(mut t: Toys, n: u64) -> u64 {
+    t.chance = next_chance(t.chance)
+    (t.chance >> 20) % n
+}
+
+/// Only a lost card, or a driver without memory, may refuse something here.
+fn Toys.failed(mut t: Toys, e: gpu.Error) { if !t.poor && !(t.lost && e.why.starts_with(gpu.LOST)) { t.wrong.push("could not ${e.what}: ${e.why}") } }
+
+fn code(name: str, stage: gpu.Stage) -> gpu.Shader { gpu.Shader { name: name.clone(), stage, dxil: [], spirv: Vec.filled(20, 0) } }
+
+const EVERY_USE: gpu.BufferUse = gpu.BufferUse { vertex: true, index: true, indirect: true, storage: true, compute_read: true, compute_write: true }
+
+fn make(mut t: Toys, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    match t.dice(10) {
+        0 | 1 | 2 => {
+            if t.buffers.len() > 10 { return }
+            // Now and then one that is larger than half a block.
+            let bytes: u32 = if t.dice(40) == 0 { 0x300_0000 } else { 256 << t.dice(6).to_u32() }
+            t.buffers.push(g.buffer(bytes, EVERY_USE)?)
+        }
+        3 | 4 | 5 | 6 => {
+            if t.images.len() > 12 { return }
+            let mips = 1 + t.dice(3).to_u32()
+            // Shaders read it, draw into it, and write it.
+            let (seen, drawn, written) = (t.dice(4) != 0, t.dice(4) != 0, t.dice(2) == 0)
+            let uses = gpu.TextureUse { sampled: seen || !(drawn || written), target: drawn, storage: written && seen, compute_read: written && seen, compute_write: written }
+            let (spec, uses) = match t.dice(6) {
+                0 => (gpu.TextureSpec { width: 32, height: 32, shape: .Array, layers: 3, mips }, uses)
+                1 => (gpu.TextureSpec { width: 16, height: 16, shape: .Volume, layers: 8, mips }, uses)
+                2 => (gpu.TextureSpec { width: 16, height: 16, shape: .Cube, layers: 6, mips }, uses)
+                3 => (gpu.TextureSpec { width: 64, height: 64, format: .Depth32 }, gpu.TextureUse { sampled: true, target: true })
+                4 => (gpu.TextureSpec { width: 64, height: 64, samples: 4 }, gpu.TextureUse { target: true })
+                _ => (gpu.TextureSpec { width: 64, height: 64, mips }, uses)
+            }
+            let made = g.texture(gpu.TextureSpec { uses, format: if spec.format.is_depth() { spec.format } else { .Rgba8 }, ..spec })?
+            if spec.samples > 1 { t.many.push(made.id()) }
+            t.images.push((made, uses))
+        }
+        7 => if t.samplers.len() < 4 { t.samplers.push(g.sampler()?) }
+        8 => {
+            let k = t.dice(2)
+            if t.computes[k].len() < 2 { t.computes[k].push(g.compute(if k == 0 { gpu.Shader { samplers: 1, buffers: 1, write_textures: 1, write_buffers: 1, uniforms: 1, ..code("both", .Compute) } } else { gpu.Shader { textures: 1, write_buffers: 1, ..code("one", .Compute) } })?) }
+        }
+        _ => {}
+    }
+}
+
+/// A pipeline for what a pass draws into.
+fn pipeline_for(mut t: Toys, mut g: gpu.Gpu, look: Look) -> gpu.Pipeline needs { gpu.Driver } fails { gpu.Error } {
+    let fits: Vec<gpu.Pipeline> = [x.1 for x in t.draws if x.0 == look]
+    // Now and then a second one that is the same.
+    if !fits.is_empty() && (t.draws.len() > 10 || t.dice(4) != 0) { return fits[t.dice(fits.len())] }
+    let k = look.way.to_u32()
+    let slots: Vec<gpu.VertexSlot> = if k == 0 { [gpu.VertexSlot { attributes: [.F32x4] }] } else { [] }
+    let outputs: Vec<gpu.Output> = if look.color is .Some(format) { [gpu.Output { format }] } else { [] }
+    let p = g.pipeline(gpu.GraphicsSpec {
+        vertex: gpu.Shader { uniforms: 1, buffers: k, ..code("vertices", .Vertex) }
+        fragment: gpu.Shader { samplers: 2 - k, textures: k, uniforms: 1, ..code("colours", .Fragment) }
+        slots, outputs, depth: if look.depth { .Some(gpu.DepthTest {}) } else { .None }, samples: look.samples
+    })?
+    t.draws.push((look, p))
+    p
+}
+
+/// Takes something out of a list by chance.
+fn pull<T>(mut xs: Vec<T>, dice: u64) -> Option<T> { if xs.is_empty() { .None } else { (try xs.swap_remove(dice % xs.len())).ok() } }
+
+fn drop_one(mut t: Toys, mut g: gpu.Gpu) needs { gpu.Driver } {
+    let k = t.dice(1000)
+    match t.dice(9) {
+        0 | 1 | 2 => if pull(mut t.buffers, k) is .Some(x) { g.release_buffer(x) }
+        3 | 4 | 5 => if pull(mut t.images, k) is .Some(x) { g.release_texture(x.0) }
+        6 => if pull(mut t.samplers, k) is .Some(x) { gpu.Driver.drop(g.id(), .Sampler, x.id()) }
+        7 => if pull(mut t.computes[k % 2], k / 2) is .Some(x) { gpu.Driver.drop(g.id(), .Compute, x.id()) }
+        _ => if pull(mut t.draws, k) is .Some(x) { gpu.Driver.drop(g.id(), .Pipeline, x.1.id()) }
+    }
+}
+
+/// A texture that `fits`, and that is none of `not`.
+fn image_for(mut t: Toys, not: [gpu.Texture], fits: (gpu.Texture, gpu.TextureUse) -> bool) -> Option<gpu.Texture> {
+    let all: Vec<gpu.Texture> = []
+    for x in t.images { if fits(x.0, x.1) && !not.any({ n => n.id() == x.0.id() }) { all.push(x.0) } }
+    if all.is_empty() { .None } else { .Some(all[t.dice(all.len())]) }
+}
+
+fn buffer_for(mut t: Toys, not: [gpu.Buffer]) -> Option<gpu.Buffer> {
+    let all: Vec<gpu.Buffer> = []
+    for x in t.buffers { if !not.any({ n => n.id() == x.id() }) { all.push(x) } }
+    if all.is_empty() { .None } else { .Some(all[t.dice(all.len())]) }
+}
+
+/// A mip of a texture, and a slice of it.
+fn part_of(mut t: Toys, x: gpu.Texture) -> (u32, u32) {
+    let mip = t.dice(x.mips.to_u64()).to_u32()
+    let slices = if x.shape == .Volume { std.num.max(x.layers >> mip, 1) } else { x.layers }
+    (mip, t.dice(slices.to_u64()).to_u32())
+}
+
+/// Between two commands of a pass: other things come and go.
+fn meanwhile(mut t: Toys, mut g: gpu.Gpu) needs { gpu.Driver, Behind } fails { gpu.Error } {
+    match t.dice(8) {
+        0 => make(mut t, mut g)?
+        1 => drop_one(mut t, mut g)
+        2 => Behind.advance(t.dice(3))
+        3 => read_some(mut t, g)?
+        _ => {}
+    }
+}
+
+fn read_some(mut t: Toys, g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    if t.reads.len() < 4 && buffer_for(mut t, []) is .Some(b) { t.reads.push(gpu.Driver.start_read(g.id(), b, 16, 64)?) }
+}
+
+fn draw(mut t: Toys, mut g: gpu.Gpu, mut c: gpu.Commands, picture: Option<gpu.Texture>) needs { gpu.Driver, Behind } fails { gpu.Error } {
+    let target = picture
+    if target is .None { target = image_for(mut t, [], { x, u => u.target && !x.format.is_depth() }) }
+    let colors: Vec<gpu.ColorTarget> = []
+    let taken: Vec<gpu.Texture> = []
+    let many = t.many.clone()
+    // How large the pass is, and how many samples it has.
+    let (side, samples) = (0u32, 1u32)
+    if target is .Some(x) && t.dice(8) != 0 {
+        let (mip, layer) = part_of(mut t, x)
+        side = std.num.max(x.width >> mip, 1)
+        if many.contains(x.id()) { samples = 4 }
+        let clear: Option<[f32; 4]> = if t.dice(2) == 0 { .Some([0.0, 0.0, 0.0, 1.0]) } else { .None }
+        colors.push(gpu.ColorTarget { texture: x, clear, mip, layer, fresh: t.dice(4) == 0 })
+        taken.push(x)
+        // Samples are averaged into a plain texture of the same size.
+        if samples > 1 && t.dice(3) != 0 && image_for(mut t, taken, { y, u => u.target && y.shape == .Flat && y.width == side && !y.format.is_depth() && !many.contains(y.id()) }) is .Some(r) {
+            colors[0].resolve = .Some(r)
+            taken.push(r)
+        }
+    }
+    let depth: Option<gpu.DepthTarget> = .None
+    if (side == 0 || (side == 64 && samples == 1 && t.dice(2) == 0)) && image_for(mut t, taken, { x, _ => x.format.is_depth() }) is .Some(x) {
+        depth = .Some(gpu.DepthTarget { texture: x, clear: if t.dice(2) == 0 { .Some(1.0) } else { .None }, keep: t.dice(2) == 0, fresh: t.dice(4) == 0 })
+        taken.push(x)
+    }
+    if taken.is_empty() { return }
+    let pass = c.render(colors, depth)
+    defer pass.end()
+    for _ in 0..1 + t.dice(3) {
+        let k = t.dice(2)
+        if t.samplers.is_empty() { continue }
+        pass.bind(pipeline_for(mut t, mut g, Look { way: k, color: if colors.is_empty() { .None } else { .Some(colors[0].texture.format) }, depth: depth is .Some(_), samples })?)
+        let smooth = t.samplers[t.dice(t.samplers.len())]
+        let (.Some(a), .Some(b), .Some(v)) = (image_for(mut t, taken, { _, u => u.sampled }), image_for(mut t, taken, { _, u => u.sampled }), buffer_for(mut t, [])) else { continue }
+        if k == 0 { pass.textures([gpu.Sampled { texture: a, sampler: smooth }, gpu.Sampled { texture: b, sampler: smooth }]) } else {
+            let .Some(s) = image_for(mut t, taken, { _, u => u.storage }) else { continue }
+            pass.textures([gpu.Sampled { texture: a, sampler: smooth }])
+            pass.storage_textures([s])
+            pass.vertex_buffers([v])
+        }
+        pass.vertices([v])
+        meanwhile(mut t, mut g)?
+        let .Some(args) = buffer_for(mut t, []) else { continue }
+        match t.dice(4) {
+            0 => pass.draw(3)
+            1 => pass.draw_indirect(args, 2)
+            2 => {
+                pass.indices(args)
+                pass.draw_indexed(6)
+            }
+            _ => {
+                pass.indices(args, true)
+                pass.draw_indexed_indirect(args, 1)
+            }
+        }
+    }
+}
+
+fn dispatch(mut t: Toys, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver, Behind } fails { gpu.Error } {
+    let k = t.dice(2)
+    let .Some(into) = buffer_for(mut t, []) else { return }
+    let written: Vec<gpu.TextureWrite> = []
+    let taken: Vec<gpu.Texture> = []
+    if k == 0 {
+        let .Some(x) = image_for(mut t, [], { _, u => u.compute_write }) else { return }
+        let (mip, layer) = part_of(mut t, x)
+        written.push(gpu.TextureWrite { texture: x, mip, layer: if x.shape == .Volume { 0 } else { layer } })
+        taken.push(x)
+    }
+    let pass = c.compute(written, [into])
+    defer pass.end()
+    for _ in 0..1 + t.dice(3) {
+        if t.computes[k].is_empty() || t.samplers.is_empty() { continue }
+        pass.bind(t.computes[k][t.dice(t.computes[k].len())])
+        if k == 0 {
+            let (.Some(a), .Some(b)) = (image_for(mut t, taken, { _, u => u.sampled }), buffer_for(mut t, [into])) else { continue }
+            pass.textures([gpu.Sampled { texture: a, sampler: t.samplers[t.dice(t.samplers.len())] }])
+            pass.buffers([b])
+        } else {
+            let .Some(a) = image_for(mut t, taken, { _, u => u.compute_read }) else { continue }
+            pass.storage_textures([a])
+        }
+        meanwhile(mut t, mut g)?
+        if t.dice(2) == 0 && buffer_for(mut t, [into]) is .Some(args) { pass.dispatch_indirect(args) } else { pass.dispatch(1) }
+    }
+}
+
+fn upload(mut t: Toys, g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } {
+    if t.stagings.is_empty() { return }
+    let k = t.dice(t.stagings.len())
+    for _ in 0..1 + t.dice(3) {
+        if t.dice(2) == 0 {
+            let value = t.dice(250).to_u8()
+            if buffer_for(mut t, []) is .Some(b) { t.stagings[k].bytes(g, b, 0, [value; 64]) }
+        } else if image_for(mut t, [], { x, _ => x.width < 64 }) is .Some(x) {
+            let (mip, layer) = part_of(mut t, x)
+            let pixels: Vec<u8> = Vec.filled(gpu.mip_bytes(x, mip), t.dice(250).to_u8())
+            t.stagings[k].image(g, x, pixels, gpu.Slice { mip, layer })
+        }
+    }
+    t.stagings[k].flush(g, mut c)
+}
+
+/// Copies the same staging memory in one or two open lists, which only a caller of the driver itself can do.
+fn upload_twice(mut t: Toys, g: gpu.Gpu, mut jobs: Vec<Job>) needs { gpu.Driver } fails { gpu.Error } {
+    if t.shared == 0 { t.shared = gpu.Driver.make_staging(g.id(), 1024)? }
+    let .Some(b) = buffer_for(mut t, []) else { return }
+    let at = gpu.Driver.map(g.id(), t.shared)?
+    let value = t.dice(250).to_u8()
+    gpu.Driver.put_bytes(at, [value; 64])
+    gpu.Driver.unmap(g.id(), t.shared)
+    let piece = gpu.BufferCopy { from_: 0, to: b, offset: 0, bytes: 64 }
+    for i in 0..jobs.len() { if t.dice(3) != 0 { gpu.Driver.copy_in(jobs[i].c.id(), t.shared, [piece], []) } }
+}
+
+/// Copies from one place to another in one list.
+fn copy(mut t: Toys, mut c: gpu.Commands) needs { gpu.Driver } {
+    let many = t.many.clone()
+    match t.dice(3) {
+        0 => if buffer_for(mut t, []) is .Some(a) && buffer_for(mut t, [a]) is .Some(b) { c.copy_buffer(a, b, 128) }
+        1 => if image_for(mut t, [], { x, u => x.mips > 1 && u.target && u.sampled && !x.format.is_depth() }) is .Some(x) { c.make_mips(x) }
+        _ => if image_for(mut t, [], { x, u => u.sampled && !x.format.is_depth() }) is .Some(a) && image_for(mut t, [a], { x, u => u.target && !x.format.is_depth() && !many.contains(x.id()) }) is .Some(b) { c.blit(a, b) }
+    }
+}
+
+/// Draws into the next picture of a window. When another open list has one of it, nothing comes.
+fn show(mut t: Toys, mut g: gpu.Gpu, mut jobs: Vec<Job>, at: u64) needs { gpu.Driver, Behind } fails { gpu.Error } {
+    let k = t.dice(2)
+    let held = for i in 0..jobs.len() { if jobs[i].holds[k] { break true } } else { false }
+    if held {
+        if t.windows[k] is .Some(s) && t.dice(4) == 0 {
+            if jobs[at].c.next_picture(s) is .Some(_) { t.wrong.push("a window gave a second picture before the first was submitted") }
+            jobs[at].broken = true
+        }
+        return
+    }
+    if t.windows[k] is .Some(s) && jobs[at].c.next_picture(s) is .Some(x) {
+        jobs[at].holds[k] = true
+        if t.dice(2) == 0 { return draw(mut t, mut g, mut jobs[at].c, .Some(x))? }
+        if image_for(mut t, [], { y, u => u.sampled && !y.format.is_depth() }) is .Some(from_) { jobs[at].c.blit(from_, x) }
+    }
+}
+
+fn send(mut t: Toys, g: gpu.Gpu, move j: Job) needs { gpu.Driver } {
+    let Job { c, broken, .. } = move j
+    let sent = if t.dice(5) == 0 { try c.submit_and_wait(g) } else { try c.submit() }
+    match sent {
+        .Err(e) => if !broken { t.failed(e) }
+        .Ok(_) => if broken { t.wrong.push("a list was submitted that should have been refused") }
+    }
+}
+
+fn give_window(mut t: Toys, g: gpu.Gpu, panes: Panes, k: u64) needs { platform.Cards } fails { gpu.Error } {
+    t.windows[k] = .Some(platform.attach(g, panes.at(k), t.dice(2) == 0) catch { platform.Error { what, why } => fail gpu.Error { what, why } })
+}
+
+/// One step of a sequence.
+fn step(mut t: Toys, mut g: gpu.Gpu, mut jobs: Vec<Job>, panes: Panes) needs { gpu.Driver, platform.Cards, Behind } fails { gpu.Error } {
+    let what = t.dice(36)
+    if what < 5 { return make(mut t, mut g)? }
+    if what < 8 { return drop_one(mut t, mut g) }
+    if what < 11 { return if jobs.len() < 3 { jobs.push_linear(Job { c: g.commands()? }) } }
+    if what < 14 {
+        let i = t.dice(3)
+        if i < jobs.len() { match move try jobs.swap_remove(i) { .Ok(j) => send(mut t, g, move j), .Err(_) => {} } }
+        return
+    }
+    if what < 16 { return Behind.advance(t.dice(4)) }
+    if what == 16 { return read_some(mut t, g)? }
+    if what == 17 {
+        let .Some(r) = pull(mut t.reads, t.dice(8)) else { return }
+        if t.dice(2) == 0 { let _ = gpu.Driver.is_read(g.id(), r) }
+        let _ = gpu.Driver.finish_read(g.id(), r, 64)?
+        return
+    }
+    if what == 18 {
+        if t.dice(2) == 0 { if buffer_for(mut t, []) is .Some(b) { let _ = g.read_buffer(b, 0, 128)? } } else if image_for(mut t, [], { x, _ => x.width < 64 }) is .Some(x) {
+            let (mip, layer) = part_of(mut t, x)
+            let _ = g.read_mip(x, mip, layer)?
+        }
+        return
+    }
+    if what == 19 {
+        if t.stagings.len() < 2 { t.stagings.push(g.staging(0x4000)?) } else if pull(mut t.stagings, t.dice(2)) is .Some(s) { g.release_staging(move s) }
+        return
+    }
+    if what == 20 { return Behind.resize([0u32, 48, 64, 64, 96][t.dice(5)]) }
+    if what == 21 {
+        g.time_groups(t.dice(2) == 0)
+        if t.dice(4) == 0 { Behind.lose_clock() }
+        if t.dice(2) == 0 { Behind.lose_surfaces() }
+        let _ = g.group_times()
+        return
+    }
+    if what == 22 && t.dice(4) == 0 {
+        let k = t.dice(2)
+        if t.windows[k] is .Some(_) {
+            platform.detach(g, panes.at(k))
+            t.windows[k] = .None
+            for i in 0..jobs.len() {
+                if jobs[i].holds[k] { jobs[i].broken = true }
+                jobs[i].holds[k] = false
+            }
+        } else { give_window(mut t, g, panes, k)? }
+        return
+    }
+    if jobs.is_empty() { return }
+    let at = t.dice(jobs.len())
+    match what {
+        23 | 24 => upload(mut t, g, mut jobs[at].c)
+        25 => copy(mut t, mut jobs[at].c)
+        26 | 27 => dispatch(mut t, mut g, mut jobs[at].c)?
+        34 | 35 => upload_twice(mut t, g, mut jobs)?
+        28 | 32 | 33 => show(mut t, mut g, mut jobs, at)?
+        29 => {
+            let (x, y) = (t.dice(1000).to_f32(), t.dice(1000).to_u32())
+            jobs[at].c.vertex_uniform(0, [x, 2.0, 3.0, 4.0])
+            jobs[at].c.fragment_uniform(0, [x; 256])
+            jobs[at].c.compute_uniform(0, [y, 2, 3, 4])
+        }
+        30 => {
+            jobs[at].c.group("some")
+            draw(mut t, mut g, mut jobs[at].c, .None)?
+            jobs[at].c.end_group()
+        }
+        _ => draw(mut t, mut g, mut jobs[at].c, .None)?
+    }
+}
+
+/// How a sequence is played.
+@derive(Copy)
+struct Game {
+    seed: u64
+    steps: u64
+    /// Submits every pass by itself.
+    stepwise: bool = false
+    /// The step at which the card is lost.
+    lose_at: u64 = std.u64.MAX
+    /// The driver has no memory for one in so many calls.
+    scarce: u64 = 0
+    /// `gpu.Checked` is on top. It also refuses to read what nobody wrote, which the backend allows because it holds zeros.
+    checked: bool = false
+}
+
+/// Plays one sequence and gives the first thing that went wrong, or nothing.
+fn play(p: platform.Platform, panes: Panes, how: Game) -> str needs { gpu.Driver, platform.Cards, platform.Sdl, Behind } fails { platform.Error } {
+    let g = platform.open_gpu(p, backend: .NativeVulkan, step: how.stepwise, or_sdl: false)?
+    let t = Toys { chance: how.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 }
+    let jobs = Vec.new_linear<Job>()
+    Behind.shake(how.seed + 77)
+    let bad = ""
+    if how.checked { t.poor = true }
+    if how.scarce > 0 {
+        t.poor = true
+        Behind.starve(how.scarce)
+    }
+    // Something to begin with.
+    for k in 0..2 { match try give_window(mut t, g, panes, k) { .Ok(_) => {}, .Err(e) => t.failed(e) } }
+    for _ in 0..30 { match try make(mut t, mut g) { .Ok(_) => {}, .Err(e) => t.failed(e) } }
+    for i in 0..how.steps {
+        if i == how.lose_at {
+            t.lost = true
+            Behind.lose()
+        }
+        match try step(mut t, mut g, mut jobs, panes) { .Ok(_) => {}, .Err(e) => t.failed(e) }
+        bad = first_of(t.wrong, Behind.faults())
+        if bad != "" {
+            bad = "seed ${how.seed}, step $i: $bad"
+            break
+        }
+    }
+    Vec.drain_with(move jobs) { move j => send(mut t, g, move j) }
+    for k in 0..2 { if t.windows[k] is .Some(_) { platform.detach(g, panes.at(k)) } }
+    for s in move t.stagings { g.release_staging(move s) }
+    if t.shared != 0 { gpu.Driver.drop(g.id(), .Staging, t.shared) }
+    g.close()
+    if bad != "" { return bad }
+    bad = first_of(t.wrong, Behind.faults())
+    if bad == "" { bad = first_of([], Behind.left()) }
+    if bad == "" { "" } else { "seed ${how.seed}, at the end: $bad" }
+}
+
+fn first_of(a: [str], b: [str]) -> str { if !a.is_empty() { a[0].clone() } else if !b.is_empty() { b[0].clone() } else { "" } }
+
+/// The kinds of memory of three cards: the usual ones, a single one for everything, and none that is cached.
+const KINDS: [[u32; 3]; 3] = [[1, 6, 14], [15, 15, 15], [1, 6, 7]]
+
+fn play_one(p: platform.Platform, panes: Panes, how: Game) -> (str, Tally) needs { gpu.Driver, platform.Cards, platform.Sdl, Behind } {
+    let why = if how.checked { provide { gpu.Checked } { play(p, panes, how) catch { platform.Error { what, why } => "could not $what: $why" } } } else { play(p, panes, how) catch { platform.Error { what, why } => "could not $what: $why" } }
+    (why, Behind.tally())
+}
+
+/// So many games of each kind are enough for the judge.
+const JUDGED: u64 = 25
+
+/// Plays `count` sequences from `first` on, and gives what went wrong in each.
+fn play_many(first: u64, count: u64, how: Game) -> str needs { platform.Plain, System, Guarded, std.sys.Env } fails { platform.Error } {
+    let traces = std.sys.Env.var("BLOODSACK_VULKAN_TRACE")
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let panes = open_panes(p)?
+    let bad: Vec<str> = []
+    let all = Tally {}
+    let last = if traces is .Some(_) { std.num.min(count, JUDGED) } else { count }
+    for seed in first..first + last {
+        let machine = Machine { kinds: KINDS[seed % 3].to_vec() }
+        let game = Game { seed, checked: seed % 5 == 4, stepwise: how.stepwise || (how.lose_at < std.u64.MAX && seed % 2 == 0), lose_at: if how.lose_at == std.u64.MAX { how.lose_at } else { how.lose_at + seed * 13 % 100 }, ..how }
+        let (why, n) = if traces is .Some(folder) {
+            provide { Pretend(machine), Traced(folder), Beside } { play_one(p, panes, game) }
+        } else { provide { Pretend(machine), Beside } { play_one(p, panes, game) } }
+        if why != "" { bad.push(why) }
+        all = Tally { lists: all.lists + n.lists, draws: all.draws + n.draws, copies: all.copies + n.copies, pictures: all.pictures + n.pictures, dropped: all.dropped + n.dropped }
+    }
+    panes.close()
+    // A test in which nothing reaches the card would pass too.
+    if bad.is_empty() && traces is .None && (all.lists < last * 10 || all.draws < last * 5 || all.copies < last * 5 || all.pictures < last || (!how.stepwise && all.dropped < last / 4)) { return "too little happened: $all" }
+    if bad.is_empty() { "" } else { "${bad.len()} of $last: ${bad[0]}" }
+}
+
+@timeout(ms: 100000)
+test "chance: nothing goes that a submission still uses, in whatever order things happen" {
+    provide { std.sys.Host, platform.Plain, System, Guarded } {
+        let why = play_many(0, 500, Game { seed: 0, steps: 400 })?
+        assert why == ""
+    }
+}
+
+@timeout(ms: 100000)
+test "chance: the same when every pass is submitted by itself" {
+    provide { std.sys.Host, platform.Plain, System, Guarded } {
+        let why = play_many(1000, 250, Game { seed: 0, steps: 400, stepwise: true })?
+        assert why == ""
+    }
+}
+
+@timeout(ms: 100000)
+test "chance: the same when the card is lost on the way" {
+    provide { std.sys.Host, platform.Plain, System, Guarded } {
+        let why = play_many(2000, 500, Game { seed: 0, steps: 300, lose_at: 100 })?
+        assert why == ""
+    }
+}
+
+@timeout(ms: 100000)
+test "chance: the same when the driver refuses calls for want of memory" {
+    provide { std.sys.Host, platform.Plain, System, Guarded } {
+        let why = play_many(3000, 500, Game { seed: 0, steps: 400, scarce: 25 })?
+        assert why == ""
+    }
+}

@@ -1,0 +1,203 @@
+/// What a pass may ask of `engine/gpu`, down to the calls of Vulkan. Each sequence here once went wrong, or was let
+/// through to a card that must not get it. The card is the pretended one.
+namespace vulkan
+
+/// Why commands were refused. Empty when they were not.
+fn answer(move c: gpu.Commands) -> str needs { gpu.Driver } { match try c.submit() { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+const SEEN_AND_DRAWN: gpu.TextureUse = gpu.TextureUse { sampled: true, target: true }
+
+fn uploads(mut g: gpu.Gpu) needs { gpu.Driver, std.test.Asserts } fails { gpu.Error } {
+    let b = g.buffer(256, vertex: true)?
+    let t = g.texture(gpu.TextureSpec { width: 8, height: 8, format: .Rgba8, uses: SEEN_AND_DRAWN })?
+    let s = g.staging(16384)?
+    defer g.release_staging(move s)
+    let c = g.commands()?
+    // The last one has to win, wherever the first one lies.
+    s.u32s(g, b, 0, [1, 2, 3, 4])
+    s.u32s(g, b, 16, [5, 6, 7, 8])
+    s.u32s(g, b, 12, [9, 10])
+    s.u32s(g, b, 64, [11])
+    s.u32s(g, b, 0, [12])
+    let (all, two): (Vec<u8>, Vec<u8>) = (Vec.filled(256, 1), Vec.filled(64, 2))
+    s.image(g, t, all)
+    s.rows(g, t, 6, two)
+    s.rows(g, t, 0, two)
+    s.flush(g, mut c)
+    let why = answer(move c)
+    assert why == ""
+}
+
+fn targets(mut g: gpu.Gpu) needs { gpu.Driver, std.test.Asserts } fails { gpu.Error } {
+    let one = g.texture(gpu.TextureSpec { width: 16, height: 16, uses: SEEN_AND_DRAWN })?
+    let small = g.texture(gpu.TextureSpec { width: 8, height: 8, uses: SEEN_AND_DRAWN })?
+    let linear_ = g.texture(gpu.TextureSpec { width: 16, height: 16, uses: SEEN_AND_DRAWN, format: .Rgba8 })?
+    let many = g.texture(gpu.TextureSpec { width: 16, height: 16, uses: gpu.TextureUse { target: true }, samples: 4 })?
+    let volume = g.texture(gpu.TextureSpec { width: 16, height: 16, uses: SEEN_AND_DRAWN, shape: .Volume, layers: 8, mips: 2 })?
+    let depth = g.texture(gpu.TextureSpec { width: 16, height: 16, uses: SEEN_AND_DRAWN, format: .Depth32, mips: 2 })?
+    // Only good for copies, and in a layout that its uses allow.
+    let bare = g.texture(gpu.TextureSpec { width: 4, height: 4, uses: gpu.TextureUse {}, format: .Rgba8 })?
+    let no_place = "a colour target is not a texture with the use `target`, or has no mip 1 or slice 5"
+    for (k, part) in [
+        (0u32, ""), (1, "This is from 1 into 1 samples"), (2, "This is from 4 into 4 samples"), (3, "of the same size and format"), (4, "of the same size and format")
+        (5, "different numbers of samples"), (6, no_place), (7, "only colours can be halved"), (8, "between two textures of colours"), (9, "between two textures of colours")
+    ] {
+        let c = g.commands()?
+        match k {
+            0 => c.render([gpu.ColorTarget { texture: many, resolve: .Some(one) }]).end()
+            1 => c.render([gpu.ColorTarget { texture: one, resolve: .Some(small) }]).end()
+            2 => c.render([gpu.ColorTarget { texture: many, resolve: .Some(many) }]).end()
+            3 => c.render([gpu.ColorTarget { texture: many, resolve: .Some(small) }]).end()
+            4 => c.render([gpu.ColorTarget { texture: many, resolve: .Some(linear_) }]).end()
+            5 => c.render([gpu.ColorTarget { texture: many }, gpu.ColorTarget { texture: one }]).end()
+            6 => c.render([gpu.ColorTarget { texture: volume, mip: 1, layer: 5, clear: .Some([0.0, 0.0, 0.0, 0.0]) }]).end()
+            7 => c.make_mips(depth)
+            8 => c.blit(depth, one)
+            _ => c.blit(one, many)
+        }
+        let why = answer(move c)
+        if part == "" { assert why == "" } else { assert (k, why.contains(part)) == (k, true) }
+    }
+    assert g.read_texture(bare)?.len() == 64
+    // Nothing is asked of the card for nothing.
+    let b = g.buffer(64, vertex: true)?
+    assert g.read_buffer(b, 0, 0)?.is_empty()
+    assert (try gpu.Driver.start_read(g.id(), b, 0, 0)).err() is .Some(e) && e.why == "there is nothing to read"
+}
+
+/// Runs one of the sequences on a card of its own, and gives what the card had against it.
+fn sequence(p: platform.Platform, work: u32) -> str needs { gpu.Driver, platform.Cards, platform.Sdl, Behind, std.test.Asserts } fails { platform.Error, gpu.Error } {
+    let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)?
+    let done = if work == 0 { try uploads(mut g) } else { try targets(mut g) }
+    g.close()
+    done?
+    first_of(Behind.faults(), Behind.left())
+}
+
+test "two uploads to one place come one after the other" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let wrong = sequence(p, 0)?
+        assert wrong == ""
+    }
+}
+
+test "targets, samples and copies that Vulkan forbids are refused before it hears of them" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let wrong = sequence(p, 1)?
+        assert wrong == ""
+    }
+}
+
+/// The capabilities that a shader declares, behind the five words of its header.
+fn asking(all: [u32]) -> gpu.Shader {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..5 { b.push_u32_le(0) }
+    for x in all {
+        b.push_u32_le(0x0002_0011)
+        b.push_u32_le(x)
+    }
+    gpu.Shader { write_buffers: 1, spirv: std.bytes.Bytes.into_vec(move b), ..code("asks", .Compute) }
+}
+
+test "a shader may ask for what every card has, and for nothing that is off" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine { lacks: .Some((10, 6)) }), Beside } {
+        let p = platform.start(.{})?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false)?
+        defer g.close()
+        // Fine and coarse slopes, more formats, textures without a format, and 16-bit numbers.
+        assert (try g.compute(asking([1, 51, 49, 55, 56, 9, 22]))).is_ok()
+        // Shading of samples is off, and so is reading at one of them.
+        for x in [35u32, 52] { assert (try g.compute(asking([1, x]))).err() is .Some(e) && e.why.starts_with("it needs capability $x of SPIR-V") }
+    }
+}
+
+fn as_gpu(e: platform.Error) -> gpu.Error { gpu.Error { what: e.what.clone(), why: e.why.clone() } }
+fn attached(g: gpu.Gpu, w: platform.Window) -> gpu.Surface needs { platform.Cards } fails { gpu.Error } { platform.attach(g, w) catch { e => fail as_gpu(e) } }
+
+/// Two windows that nobody sees, one card, and what happens to a surface.
+fn surfaces(mut g: gpu.Gpu, mut other: gpu.Gpu, panes: Panes) needs { gpu.Driver, platform.Cards, Behind, std.test.Asserts } fails { gpu.Error } {
+    let s = attached(g, panes.at(0))?
+    let theirs = attached(other, panes.at(1))?
+    let wrong = "this window belongs to another GPU, or it was taken back"
+    let c = g.commands()?
+    let none = c.next_picture(theirs) is .None
+    let why = answer(move c)
+    assert none && why == wrong
+    // The system takes the surface away while the window lives. The next picture comes all the same.
+    for _ in 0..4 {
+        let shown: u64 = 0
+        for _ in 0..4 {
+            let c = g.commands()?
+            if c.next_picture(s) is .Some(x) {
+                c.render([gpu.ColorTarget { texture: x, clear: .Some([0.0, 0.0, 0.0, 1.0]) }]).end()
+                shown += 1
+            }
+            let why = answer(move c)
+            assert why == ""
+        }
+        assert shown > 0
+        Behind.lose_surfaces()
+    }
+    platform.detach(g, panes.at(0))
+    let c = g.commands()?
+    let none = c.next_picture(s) is .None
+    let why = answer(move c)
+    assert none && why == wrong
+    // Never drawn into and never taken back.
+    let _ = attached(g, panes.at(0))?
+}
+
+test "a surface is asked only while it is there, is made again when the system takes it, and goes with its card" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let panes = open_panes(p)?
+        let done = try two_cards(p, panes)
+        panes.close()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == ""
+        done?
+    }
+}
+
+fn two_cards(p: platform.Platform, panes: Panes) needs { gpu.Driver, platform.Cards, platform.Sdl, Behind, std.test.Asserts } fails { gpu.Error } {
+    let g = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false) catch { e => fail as_gpu(e) }
+    defer g.close()
+    let other = platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false) catch { e => fail as_gpu(e) }
+    defer other.close()
+    surfaces(mut g, mut other, panes)?
+}
+
+fn refused_work(mut g: gpu.Gpu, panes: Panes) needs { gpu.Driver, platform.Cards, Behind, std.test.Asserts } fails { gpu.Error } {
+    let s = attached(g, panes.at(0))?
+    g.time_groups(true)
+    let c = g.commands()?
+    c.group("never")
+    let got = c.next_picture(s)
+    c.end_group()
+    platform.detach(g, panes.at(0))
+    let why = answer(move c)
+    assert got is .Some(_) && why == "the window it draws into was taken back"
+    let times = g.group_times()
+    assert times.is_empty()
+}
+
+test "work that never reached the card has no times" {
+    provide { platform.Plain, System, Guarded, Pretend(Machine {}), Beside } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let panes = open_panes(p)?
+        let g = match move try platform.open_gpu(p, backend: .NativeVulkan, or_sdl: false) { .Ok(g) => move g, .Err(_) => gpu.Gpu.none() }
+        let done = try refused_work(mut g, panes)
+        g.close()
+        panes.close()
+        let wrong = first_of(Behind.faults(), Behind.left())
+        assert wrong == ""
+        done?
+    }
+}

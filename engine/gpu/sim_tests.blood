@@ -447,3 +447,75 @@ test "what was made on a GPU that is closed since is refused with what to do abo
         }
     }
 }
+
+/// Both cards count from the start, so their first staging memories have the same low bits.
+test "two cards that write staging memory in turn do not mix" {
+    provide { Memory } {
+        let a = Gpu.adopt(1 << 48 | 7)
+        defer a.close()
+        let b = Gpu.adopt(2 << 48 | 7)
+        defer b.close()
+        let (ba, bb) = (a.buffer(16, vertex: true)?, b.buffer(16, vertex: true)?)
+        let sa = a.staging(4096)?
+        defer a.release_staging(move sa)
+        let sb = b.staging(4096)?
+        defer b.release_staging(move sb)
+        sa.bytes(a, ba, 0, [1, 1, 1, 1])
+        sb.bytes(b, bb, 0, [2, 2, 2, 2])
+        sa.bytes(a, ba, 4, [3, 3, 3, 3])
+        let c = a.commands()?
+        sa.flush(a, mut c)
+        c.submit()?
+        let c = b.commands()?
+        sb.flush(b, mut c)
+        c.submit()?
+        assert ba.id() & ~OWNER == bb.id() & ~OWNER && a.read_buffer(ba, 0, 8)? == [1, 1, 1, 1, 3, 3, 3, 3] && b.read_buffer(bb, 0, 4)? == [2, 2, 2, 2]
+    }
+}
+
+test "targets, samples and copies that no card takes are refused with what to do" {
+    provide { Sim } {
+        let g = simulated()
+        defer g.close()
+        assert (try g.texture(TextureSpec { width: 4, height: 4, uses: TextureUse {} })).err() is .Some(e) && e.why == "it has no use. Name one, such as `sampled: true`"
+        let both = TextureUse { sampled: true, target: true }
+        let one = g.texture(TextureSpec { width: 16, height: 16, uses: both })?
+        let other = g.texture(TextureSpec { width: 16, height: 16, uses: both })?
+        let small = g.texture(TextureSpec { width: 8, height: 8, uses: both })?
+        let many = g.texture(TextureSpec { width: 16, height: 16, uses: TextureUse { target: true }, samples: 4 })?
+        let volume = g.texture(TextureSpec { width: 16, height: 16, uses: both, shape: .Volume, layers: 8, mips: 2 })?
+        let depth = g.texture(TextureSpec { width: 16, height: 16, uses: both, format: .Depth32, mips: 2 })?
+        let c = g.commands()?
+        c.render([ColorTarget { texture: one }]).end()
+        c.render([], .Some(DepthTarget { texture: depth, keep: true })).end()
+        c.render([ColorTarget { texture: many, resolve: .Some(other) }]).end()
+        c.render([ColorTarget { texture: volume, mip: 1, layer: 3 }]).end()
+        c.submit()?
+        let whys: Vec<str> = []
+        for k in 0..8 {
+            let c = g.commands()?
+            match k {
+                0 => c.render([ColorTarget { texture: one, resolve: .Some(other) }]).end()
+                1 => c.render([ColorTarget { texture: many, resolve: .Some(many) }]).end()
+                2 => c.render([ColorTarget { texture: many, resolve: .Some(small) }]).end()
+                3 => c.render([ColorTarget { texture: many }, ColorTarget { texture: one }]).end()
+                4 => c.render([ColorTarget { texture: volume, mip: 1, layer: 4 }]).end()
+                5 => c.make_mips(depth)
+                6 => c.blit(depth, one)
+                _ => c.blit(one, many)
+            }
+            whys.push(match try c.submit() { .Ok(_) => "", .Err(e) => e.why.clone() })
+        }
+        let want = [
+            "`resolve` takes several samples a pixel together into one, and this is from 1 into 1. Leave it out where `samples` is 1"
+            "`resolve` takes several samples a pixel together into one, and this is from 4 into 4. Leave it out where `samples` is 1"
+            "it resolves 16 by 16 pixels of Format.Rgba8Srgb into 8 by 8 of Format.Rgba8Srgb. Both must be the same"
+            "its targets have 4 and 1 samples a pixel"
+            "mip 1 of layer 4 does not exist. The texture has 2 mips, and this one has 4 layers"
+            "pixels of Format.Depth32 cannot be mixed. Draw it with a pass"
+            "pixels of Format.Depth32 cannot be mixed. Draw it with a pass"
+            "it has 4 samples a pixel. Take them together with `resolve` first"
+        ]
+        for k in 0..8 { assert whys[k] == want[k] }
+    }
+}

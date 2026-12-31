@@ -1,0 +1,538 @@
+/// Copies, render passes and compute passes.
+namespace vulkan
+
+/// The place of the list that `id` names, when no pass is open in it. A pass that is still open is a
+/// mistake of the caller. A list that is dead takes nothing more: its commands have ended.
+priv fn idle_list(mut c: Card, id: u64, what: str) -> Option<u64> {
+    let .Some(at) = live_list(c, id) else { return .None }
+    if c.lists[at].inside is .Nothing { return .Some(at) }
+    spoil(mut c.lists[at], what, "a pass is still open. End it first")
+    .None
+}
+
+priv fn copy_in(mut c: Card, id: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) needs { System, Vk } {
+    let what = "upload"
+    let .Some(at) = idle_list(mut c, id, what) else { return }
+    let .Some(row) = row_of(c.stagers, staging) else { return miss(mut c, at, what, staging, "the staging memory was released") }
+    let there = c.stagers.rows[row].value.bytes
+    for b in buffers {
+        let end = b.from_.to_u64() + b.bytes.to_u64()
+        let .Some(to) = buffer_of(c, b.to.id()) else { return miss(mut c, at, what, b.to.id(), "a buffer was released") }
+        if b.bytes == 0 || end > there || b.offset.to_u64() + b.bytes.to_u64() > to.bytes { return spoil(mut c.lists[at], what, "${b.bytes} bytes for byte ${b.offset} on do not fit in the buffer's ${to.bytes}, or are not in the staging memory") }
+    }
+    for t in textures {
+        let .Some(f) = facts_of(c, t.to.id()) else { return miss(mut c, at, what, t.to.id(), "a texture was released") }
+        let high = std.num.max(f.h >> t.mip, 1)
+        let slices = if f.volume { std.num.max(f.layers >> t.mip, 1) } else { f.layers }
+        if f.samples > 1 { return spoil(mut c.lists[at], what, "a texture of ${f.samples} samples a pixel takes no upload") }
+        let inside = t.mip < f.mips && t.layer < slices && t.rows > 0 && t.top.to_u64() + t.rows.to_u64() <= high.to_u64()
+        if !inside || t.from_.to_u64() + gpu.mip_bytes(t.to, t.mip) * t.rows.to_u64() / high.to_u64() > there {
+            return spoil(mut c.lists[at], what, "${t.rows} rows from row ${t.top} on, in mip ${t.mip} of slice ${t.layer}, are not all inside the texture and the staging memory")
+        }
+    }
+    let now = c.stagers.rows[row].value.now
+    let from_ = c.stagers.rows[row].value.blocks[now].memory.raw
+    c.stagers.rows[row].value.blocks[now].serial = std.u64.MAX
+    c.lists[at].staged.push((staging, now))
+
+    let copying = Touch { stage: COPY, access: WRITE_TRANSFER }
+    let wants: Vec<Want> = []
+    let known: Set<(u64, u32, u32)> = Set.new()
+    for t in textures {
+        let volume = if facts_of(c, t.to.id()) is .Some(f) { f.volume } else { false }
+        let layer = if volume { 0 } else { t.layer }
+        // Several rows of one mip are one change of its layout.
+        if known.insert((t.to.id(), t.mip, layer)) { wants.push(Want { id: t.to.id(), area: Area { mip: t.mip, layer }, layout: COPY_TO, touch: copying }) }
+    }
+    let writes: Vec<Wet> = []
+    for b in buffers {
+        if writes.is_empty() || writes[writes.len() - 1].id != b.to.id() { writes.push(Wet { id: b.to.id(), touch: copying }) }
+    }
+    ready_for(mut c, at, wants, writes)
+    let raw = c.lists[at].raw
+    let done: Vec<Copied> = []
+    for b in buffers {
+        if again(mut done, b.to.id(), 0, b.offset.to_u64(), b.offset.to_u64() + b.bytes.to_u64()) { wait_for_copies(mut c, raw) }
+        if buffer_of(c, b.to.id()) is .Some(to) { Vk.copy_buffer(raw, from_, to.raw, 1, [BufferPiece { from_: b.from_.to_u64(), to: b.offset.to_u64(), bytes: b.bytes.to_u64() }]) }
+    }
+    for t in textures {
+        let part = (t.mip.to_u64() << 32) | t.layer.to_u64()
+        if again(mut done, t.to.id(), part, t.top.to_u64(), t.top.to_u64() + t.rows.to_u64()) { wait_for_copies(mut c, raw) }
+        if facts_of(c, t.to.id()) is .Some(f) {
+            let how = ImageCopy {
+                offset: t.from_.to_u64(), aspect: if f.aspect == 1 { 1 } else { 2 }, mip: t.mip, layer: if f.volume { 0 } else { t.layer }
+                at: [0, t.top.to_i32(), if f.volume { t.layer.to_i32() } else { 0 }], w: std.num.max(f.w >> t.mip, 1), h: t.rows
+            }
+            Vk.copy_to_image(raw, from_, f.raw, COPY_TO, 1, how)
+        }
+    }
+}
+
+/// Where copies went since the last barrier: bytes of a buffer, or rows of a slice of a mip.
+priv struct Copied { id: u64, part: u64, low: u64, high: u64, ranges: Vec<(u64, u64)> }
+
+/// Whether a copy goes where one went before, and notes it. Copies of one list have no order of their own, so the second
+/// one has to wait, or either of them might win.
+priv fn again(mut done: Vec<Copied>, id: u64, part: u64, from_: u64, to: u64) -> bool {
+    for k in 0..done.len() {
+        if done[k].id != id || done[k].part != part { continue }
+        // Most uploads go behind the last one.
+        let clash = from_ < done[k].high && to > done[k].low && done[k].ranges.any({ r => from_ < r.1 && to > r.0 })
+        if clash { break } else {
+            done[k].low = std.num.min(done[k].low, from_)
+            done[k].high = std.num.max(done[k].high, to)
+            done[k].ranges.push((from_, to))
+            return false
+        }
+    } else {
+        done.push(Copied { id, part, low: from_, high: to, ranges: [(from_, to)] })
+        return false
+    }
+    // The barrier is for all of them.
+    done.clear()
+    done.push(Copied { id, part, low: from_, high: to, ranges: [(from_, to)] })
+    true
+}
+
+priv fn wait_for_copies(mut c: Card, raw: u64) needs { System, Vk } {
+    pad_reset(mut c.pad)
+    let memory = System.put_memory_barrier(room(mut c.pad, 48), MemoryBarrier { from_stage: COPY, from_access: WRITE_TRANSFER, to_stage: COPY, to_access: WRITE_TRANSFER }, size(48)).raw
+    record_images(mut c, raw, [], memory)
+}
+
+priv fn copy_buffer(mut c: Card, id: u64, from_: u64, from_at: u32, to: u64, to_at: u32, bytes: u32) needs { System, Vk } {
+    let what = "copy a buffer"
+    let .Some(at) = idle_list(mut c, id, what) else { return }
+    let .Some(a) = buffer_of(c, from_) else { return miss(mut c, at, what, from_, "the source was released") }
+    let .Some(b) = buffer_of(c, to) else { return miss(mut c, at, what, to, "the target was released") }
+    if bytes == 0 { return }
+    if from_at.to_u64() + bytes.to_u64() > a.bytes || to_at.to_u64() + bytes.to_u64() > b.bytes {
+        return spoil(mut c.lists[at], what, "$bytes bytes from byte $from_at on, to byte $to_at, do not fit. The source has ${a.bytes} and the target ${b.bytes}")
+    }
+    ready_for(mut c, at, [], [Wet { id: to, touch: Touch { stage: COPY, access: WRITE_TRANSFER } }])
+    Vk.copy_buffer(c.lists[at].raw, a.raw, b.raw, 1, [BufferPiece { from_: from_at.to_u64(), to: to_at.to_u64(), bytes: bytes.to_u64() }])
+}
+
+/// Halves each mip into the next. All slices of an array go at once.
+priv fn make_mips(mut c: Card, id: u64, texture: u64) needs { System, Vk } {
+    let what = "make mips"
+    let .Some(at) = idle_list(mut c, id, what) else { return }
+    let .Some(f) = facts_of(c, texture) else { return miss(mut c, at, what, texture, "the texture was released") }
+    if f.mips < 2 { return }
+    if !mixes(f.code) { return spoil(mut c.lists[at], what, "only colours can be halved. Draw the smaller mips of a depth texture or of whole numbers") }
+    let slices = if f.volume { 1 } else { f.layers }
+    let area = Area { mips: f.mips, layers: slices }
+    let writing = Touch { stage: BLIT, access: WRITE_TRANSFER }
+    let reading = Touch { stage: BLIT, access: READ_TRANSFER }
+    ready_for(mut c, at, [Want { id: texture, area, layout: COPY_TO, touch: writing }], [])
+    let raw = c.lists[at].raw
+    for mip in 1..f.mips {
+        turn_mip(mut c, raw, texture, mip - 1, slices, writing, reading)
+        let from_box = mip_box(f, mip - 1)
+        let to_box = mip_box(f, mip)
+        Vk.blit(raw, f.raw, COPY_FROM, f.raw, COPY_TO, 1, BlitPiece { from_: [f.aspect, mip - 1, 0, slices], from_box, to: [f.aspect, mip, 0, slices], to_box }, 1)
+    }
+    // The last one too, so the whole image leaves in one state.
+    turn_mip(mut c, raw, texture, f.mips - 1, slices, writing, reading)
+    let last = c.lists[at].out.len() - 1
+    c.lists[at].out[last] = Out { id: texture, area, layout: COPY_FROM, touch: writing }
+}
+
+priv fn turn_mip(mut c: Card, raw: u64, id: u64, mip: u32, layers: u32, from_: Touch, to: Touch) needs { System, Vk } {
+    pad_reset(mut c.pad)
+    record_steps(mut c, raw, [Step { id, area: Area { mip, layers }, from_layout: COPY_TO, to_layout: COPY_FROM, from_, to }], 0)
+}
+
+/// The two corners of a mip.
+priv fn mip_box(f: Facts, mip: u32) -> [i32; 6] {
+    [0, 0, 0, std.num.max(f.w >> mip, 1).to_i32(), std.num.max(f.h >> mip, 1).to_i32(), if f.volume { std.num.max(f.layers >> mip, 1).to_i32() } else { 1 }]
+}
+
+priv fn blit(mut c: Card, id: u64, from_: u64, to: u64) needs { System, Vk } {
+    let what = "copy a picture"
+    let .Some(at) = idle_list(mut c, id, what) else { return }
+    let .Some(a) = facts_of(c, from_) else { return miss(mut c, at, what, from_, "the source was released") }
+    let .Some(b) = facts_of(c, to) else { return miss(mut c, at, what, to, "the target was released") }
+    if !mixes(a.code) || !mixes(b.code) || a.samples > 1 || b.samples > 1 {
+        return spoil(mut c.lists[at], what, "it works between two textures of colours with one sample a pixel. Draw depth and whole numbers with a pass, and take samples together with `resolve`")
+    }
+    ready_for(mut c, at, [
+        Want { id: from_, area: Area {}, layout: COPY_FROM, touch: Touch { stage: BLIT, access: READ_TRANSFER } }
+        Want { id: to, area: Area {}, layout: COPY_TO, touch: Touch { stage: BLIT, access: WRITE_TRANSFER }, discard: true }
+    ], [])
+    Vk.blit(c.lists[at].raw, a.raw, COPY_FROM, b.raw, COPY_TO, 1, BlitPiece { from_: [a.aspect, 0, 0, 1], from_box: mip_box(a, 0), to: [b.aspect, 0, 0, 1], to_box: mip_box(b, 0) }, 1)
+}
+
+/// Whether a copy may mix pixels of this format. It cannot with whole numbers and with depth.
+priv fn mixes(code: u32) -> bool { !(code == 98 || code == 101 || (code >= 124 && code <= 130)) }
+
+/// The view to draw into one slice of one mip. `.None` when there is none, as for a slice that a smaller mip of a volume
+/// lacks.
+priv fn target_view(c: Card, id: u64, mip: u32, layer: u32) -> Option<(Facts, u64)> {
+    let .Some(i) = row_of(c.images, id) else { return .None }
+    let f = c.images.rows[i].value.facts
+    let k = (mip * f.layers + layer).to_u64()
+    if mip >= f.mips || layer >= f.layers || k >= c.images.rows[i].value.targets.len() { return .None }
+    let view = c.images.rows[i].value.targets[k]
+    if view == 0 { .None } else { .Some((f, view)) }
+}
+
+/// Starts drawing. It gives the number of the pass, which is that of its list, or 0.
+priv fn begin_render(mut c: Card, id: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 needs { System, Vk } {
+    let what = "start drawing"
+    let .Some(at) = idle_list(mut c, id, what) else { return 0 }
+    let w: u32 = std.u32.MAX
+    let h: u32 = std.u32.MAX
+    let seen: Vec<(Facts, u64)> = []
+    for t in colors {
+        let .Some(x) = target_view(c, t.texture.id(), t.mip, t.layer) else {
+            spoil(mut c.lists[at], what, "a colour target is not a texture with the use `target`, or has no mip ${t.mip} or slice ${t.layer}")
+            return 0
+        }
+        w = std.num.min(w, std.num.max(x.0.w >> t.mip, 1))
+        h = std.num.min(h, std.num.max(x.0.h >> t.mip, 1))
+        seen.push(x)
+    }
+    let behind: Option<(Facts, u64)> = .None
+    if depth is .Some(d) {
+        behind = target_view(c, d.texture.id(), 0, d.layer.to_u32())
+        let .Some(x) = behind else {
+            spoil(mut c.lists[at], what, "the depth target is not a texture with the use `target`, or has no slice ${d.layer}")
+            return 0
+        }
+        w = std.num.min(w, x.0.w)
+        h = std.num.min(h, x.0.h)
+    }
+    if seen.is_empty() && behind is .None {
+        spoil(mut c.lists[at], what, "there is nothing to draw into")
+        return 0
+    }
+
+    let samples = if behind is .Some(x) { x.0.samples } else { seen[0].0.samples }
+    if seen.any({ x => x.0.samples != samples }) {
+        spoil(mut c.lists[at], what, "its targets have different numbers of samples")
+        return 0
+    }
+
+    let wants: Vec<Want> = []
+    let attached: Vec<Attachment> = []
+    let drawing = Touch { stage: COLOR_OUTPUT, access: COLOR_ACCESS }
+    for i in 0..colors.len() {
+        let t = colors[i]
+        let f = seen[i].0
+        let whole = std.num.max(f.w >> t.mip, 1) == w && std.num.max(f.h >> t.mip, 1) == h
+        let slice = if f.volume { 0 } else { t.layer }
+        wants.push(Want { id: t.texture.id(), area: Area { mip: t.mip, layer: slice }, layout: ATTACHED, touch: drawing, discard: whole && !f.volume && (t.fresh || t.clear is .Some(_)) })
+        let a = Attachment {
+            view: seen[i].1, load: if t.clear is .Some(_) { 1 } else if t.fresh { 2 } else { 0 }
+            store: 0, clear: t.clear ?? [0.0, 0.0, 0.0, 0.0]
+        }
+        if t.resolve is .Some(r) {
+            let .Some(x) = target_view(c, r.id(), 0, 0) else {
+                spoil(mut c.lists[at], what, "a resolve target is not a texture with the use `target`")
+                return 0
+            }
+            if f.samples == 1 || x.0.samples > 1 || x.0.code != f.code || x.0.w != w || x.0.h != h {
+                spoil(mut c.lists[at], what, "`resolve` takes the samples of a texture with several together into one of the same size and format with one. This is from ${f.samples} into ${x.0.samples} samples")
+                return 0
+            }
+            wants.push(Want { id: r.id(), area: Area {}, layout: ATTACHED, touch: drawing, discard: true })
+            // The samples themselves are not kept.
+            a.store = 1
+            a.resolve_mode = 2
+            a.resolve = x.1
+            a.resolve_layout = ATTACHED
+        }
+        attached.push(a)
+    }
+    let depth_at: Vec<Attachment> = []
+    if depth is .Some(d) && behind is .Some(x) {
+        let whole = x.0.w == w && x.0.h == h
+        wants.push(Want { id: d.texture.id(), area: Area { layer: d.layer.to_u32() }, layout: ATTACHED, touch: Touch { stage: DEPTH_TESTS, access: DEPTH_ACCESS }, discard: whole && (d.fresh || d.clear is .Some(_)) })
+        depth_at.push(Attachment { view: x.1, load: if d.clear is .Some(_) { 1 } else if d.fresh { 2 } else { 0 }, store: if d.keep { 0 } else { 1 }, clear: [d.clear ?? 1.0, 0.0, 0.0, 0.0] })
+    }
+    ready_for(mut c, at, wants, [])
+
+    pad_reset(mut c.pad)
+    let color_list: u64 = 0
+    if !attached.is_empty() { color_list = System.put_attachments(room(mut c.pad, attached.len() * 72), attached, size(attached.len() * 72)).raw }
+    let depth_one: u64 = 0
+    if !depth_at.is_empty() { depth_one = System.put_attachments(room(mut c.pad, 72), depth_at, size(72)).raw }
+    let raw = c.lists[at].raw
+    Vk.begin_rendering(raw, RenderingInfo { w, h, color_count: attached.len().to_u32(), colors: color_list, depth: depth_one })
+    set_viewport(raw, 0.0, 0.0, w.to_f32(), h.to_f32())
+    Vk.set_scissor(raw, 0, 1, Rect { x: 0, y: 0, w, h })
+    start_pass(mut c.lists[at], .Render)
+    id
+}
+
+/// Nothing is bound at the start of a pass.
+priv fn start_pass(mut l: List, move inside: Inside) {
+    l.inside = move inside
+    l.pipe = .None
+    l.counts = [0; 9]
+    l.stale = 0xFF
+    l.vertex_buffers = 0
+    l.indices = 0
+}
+
+/// `+Y` points up in the engine and down in Vulkan. A viewport of negative height turns the picture,
+/// and leaves the direction of triangles as it is on screen.
+priv fn set_viewport(raw: u64, x: f32, y: f32, w: f32, h: f32) needs { Vk } { Vk.set_viewport(raw, 0, 1, Viewport { x, y: y + h, w, h: -h }) }
+
+/// A scissor may not start left of or above the target.
+priv fn set_scissor(raw: u64, x: i32, y: i32, w: i32, h: i32) needs { Vk } {
+    let left = std.num.max(x, 0)
+    let top = std.num.max(y, 0)
+    Vk.set_scissor(raw, 0, 1, Rect { x: left, y: top, w: std.num.max(x + w - left, 0).to_u32(), h: std.num.max(y + h - top, 0).to_u32() })
+}
+
+priv fn begin_compute(mut c: Card, id: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 needs { System, Vk } {
+    let what = "start a compute pass"
+    let .Some(at) = idle_list(mut c, id, what) else { return 0 }
+    let writing = Touch { stage: COMPUTE, access: READ_STORAGE | WRITE_STORAGE }
+    let wants: Vec<Want> = []
+    let data: Vec<u64> = []
+    for t in textures {
+        let .Some(i) = row_of(c.images, t.texture.id()) else {
+            miss(mut c, at, what, t.texture.id(), "a texture it writes was released")
+            return 0
+        }
+        let f = c.images.rows[i].value.facts
+        // A volume is written as a whole, every other texture one slice at a time.
+        let k = (if f.volume { t.mip } else { t.mip * f.layers + t.layer }).to_u64()
+        if k >= c.images.rows[i].value.writes.len() {
+            spoil(mut c.lists[at], what, "a texture it writes lacks the use `compute_write`, or has no mip ${t.mip} or slice ${t.layer}")
+            return 0
+        }
+        wants.push(Want { id: t.texture.id(), area: Area { mip: t.mip, layer: if f.volume { 0 } else { t.layer } }, layout: GENERAL, touch: writing })
+        for v in [0u64, c.images.rows[i].value.writes[k], GENERAL.to_u64()] { data.push(v) }
+    }
+    let writes: Vec<Wet> = []
+    for b in buffers {
+        let .Some(m) = buffer_of(c, b.id()) else {
+            miss(mut c, at, what, b.id(), "a buffer it writes was released")
+            return 0
+        }
+        if m.rest.stage & COMPUTE == 0 {
+            spoil(mut c.lists[at], what, "a buffer it writes lacks the use `compute_write`")
+            return 0
+        }
+        writes.push(Wet { id: b.id(), touch: writing })
+        for v in [m.raw, 0, m.bytes] { data.push(v) }
+    }
+    ready_for(mut c, at, wants, writes)
+    start_pass(mut c.lists[at], .Compute)
+    c.lists[at].writes = data
+    c.lists[at].write_counts = [textures.len().to_u32(), buffers.len().to_u32()]
+    id
+}
+
+/// Ends either kind of pass.
+priv fn end_pass(mut c: Card, id: u64) needs { System, Vk } {
+    let .Some(at) = list_of(c, id) else { return }
+    let was_open = !(c.lists[at].inside is .Nothing)
+    if c.lists[at].inside is .Render { Vk.end_rendering(c.lists[at].raw) }
+    c.lists[at].inside = .Nothing
+    if c.step && was_open && c.lists[at].failed is .None { step_on(mut c, at) }
+}
+
+priv fn bind_pipe(mut c: Card, id: u64, pipeline: u64) needs { Vk } {
+    let .Some(at) = list_of(c, id) else { return }
+    let .Some(i) = row_of(c.pipes, pipeline) else { return miss(mut c, at, "bind a pipeline", pipeline, "it was released") }
+    let p = c.pipes.rows[i].value
+    if c.step { c.lists[at].doing = "${c.lists[at].title}, ${c.names[p.name]}" }
+    Vk.bind_pipeline(c.lists[at].raw, yes(p.compute), p.raw)
+    // Sets stay bound up to the first one that has another shape.
+    let same: u64 = 0
+    if c.lists[at].pipe is .Some(old) { while same < p.sets && old.uses[same].shape == p.uses[same].shape { same += 1 } }
+    for k in same..p.sets { c.lists[at].stale |= 1 << k.to_u32() }
+    c.lists[at].pipe = .Some(p)
+}
+
+/// The set that holds what a stage reads.
+priv fn read_set(s: gpu.Stage) -> u32 { match s { .Vertex => 1, .Fragment => 4, .Compute => 1 } }
+
+priv fn bind_textures(mut c: Card, id: u64, stage: gpu.Stage, xs: [gpu.Sampled]) {
+    let .Some(at) = list_of(c, id) else { return }
+    let k = stage_place(stage) * 3
+    for i in 0..xs.len() {
+        let .Some(f) = facts_of(c, xs[i].texture.id()) else { return miss(mut c, at, "bind textures", xs[i].texture.id(), "texture $i was released") }
+        if f.view == 0 { return spoil(mut c.lists[at], "bind textures", "texture $i lacks the use `sampled`") }
+        let .Some(s) = row_of(c.samplers, xs[i].sampler.id()) else { return miss(mut c, at, "bind textures", xs[i].sampler.id(), "sampler $i was released") }
+        let to = (k * 16 + i) * 3
+        c.lists[at].bound[to] = c.samplers.rows[s].value
+        c.lists[at].bound[to + 1] = f.view
+        c.lists[at].bound[to + 2] = f.rest.layout.to_u64()
+    }
+    c.lists[at].counts[k] = xs.len().to_u32()
+    c.lists[at].stale |= read_set(stage)
+}
+
+priv fn bind_storage_textures(mut c: Card, id: u64, stage: gpu.Stage, xs: [gpu.Texture]) {
+    let .Some(at) = list_of(c, id) else { return }
+    let k = stage_place(stage) * 3 + 1
+    for i in 0..xs.len() {
+        let .Some(f) = facts_of(c, xs[i].id()) else { return miss(mut c, at, "bind storage textures", xs[i].id(), "texture $i was released") }
+        if f.view == 0 { return spoil(mut c.lists[at], "bind storage textures", "texture $i lacks the use `storage` or `compute_read`") }
+        let to = (k * 16 + i) * 3
+        c.lists[at].bound[to] = 0
+        c.lists[at].bound[to + 1] = f.view
+        c.lists[at].bound[to + 2] = f.rest.layout.to_u64()
+    }
+    c.lists[at].counts[k] = xs.len().to_u32()
+    c.lists[at].stale |= read_set(stage)
+}
+
+priv fn bind_buffers(mut c: Card, id: u64, stage: gpu.Stage, xs: [gpu.Buffer]) {
+    let .Some(at) = list_of(c, id) else { return }
+    let k = stage_place(stage) * 3 + 2
+    for i in 0..xs.len() {
+        let .Some(m) = buffer_of(c, xs[i].id()) else { return miss(mut c, at, "bind buffers", xs[i].id(), "buffer $i was released") }
+        let readers = if stage == .Compute { COMPUTE } else { VERTEX | FRAGMENT }
+        if m.rest.stage & readers == 0 { return spoil(mut c.lists[at], "bind buffers", "buffer $i lacks the use ${if stage == .Compute { "`compute_read`" } else { "`storage`" }}") }
+        let to = (k * 16 + i) * 3
+        c.lists[at].bound[to] = m.raw
+        c.lists[at].bound[to + 1] = 0
+        c.lists[at].bound[to + 2] = m.bytes
+    }
+    c.lists[at].counts[k] = xs.len().to_u32()
+    c.lists[at].stale |= read_set(stage)
+}
+
+priv fn bind_vertices(mut c: Card, id: u64, xs: [gpu.Buffer]) needs { Vk } {
+    let .Some(at) = list_of(c, id) else { return }
+    if xs.is_empty() { return }
+    let raw: [u64; 16] = [0; 16]
+    let zero: [u64; 16] = [0; 16]
+    for i in 0..xs.len() {
+        let .Some(m) = buffer_of(c, xs[i].id()) else { return miss(mut c, at, "bind vertex buffers", xs[i].id(), "buffer $i was released") }
+        if m.rest.stage & VERTEX_INPUT == 0 { return spoil(mut c.lists[at], "bind vertex buffers", "buffer $i lacks the use `vertex`") }
+        raw[i] = m.raw
+    }
+    c.lists[at].vertex_buffers = xs.len().to_u32()
+    Vk.bind_vertices(c.lists[at].raw, 0, xs.len().to_u32(), raw[0..xs.len()], zero[0..xs.len()])
+}
+
+priv fn bind_indices(mut c: Card, id: u64, b: u64, wide: bool) needs { Vk } {
+    let .Some(at) = list_of(c, id) else { return }
+    let .Some(m) = buffer_of(c, b) else { return miss(mut c, at, "bind an index buffer", b, "it was released") }
+    if m.rest.stage & INDEX_INPUT == 0 { return spoil(mut c.lists[at], "bind an index buffer", "it lacks the use `index`") }
+    c.lists[at].indices = m.bytes / (if wide { 4 } else { 2 })
+    Vk.bind_indices(c.lists[at].raw, m.raw, 0, yes(wide))
+}
+
+/// A new set of a shape, from the pools of the list. They are emptied when the list starts over.
+priv fn new_set(mut c: Card, at: u64, use_: SetUse) -> Option<u64> needs { System, Vk } {
+    // One try for each pool that is there, and one for a new one.
+    let fresh = false
+    while !fresh {
+        if c.lists[at].set_pool == c.lists[at].set_pools.len() {
+            pad_reset(mut c.pad)
+            let sizes = System.put_pool_sizes(room(mut c.pad, 32), [PoolSize { type_: 1, count: 4096 }, PoolSize { type_: 3, count: 1024 }, PoolSize { type_: 7, count: 4096 }, PoolSize { type_: 8, count: 256 }], size(32))
+            let pool: u64 = 0
+            let made = Vk.create_set_pool(c.o.device, SetPoolInfo { sets: 1024, size_count: 4, sizes: sizes.raw }, 0, mut pool)
+            if made < 0 {
+                spoil(mut c.lists[at], "make room for bindings", result_text(made))
+                return .None
+            }
+            c.lists[at].set_pools.push(pool)
+            fresh = true
+        }
+        let set: u64 = 0
+        let got = Vk.allocate_set(c.o.device, SetInfo { pool: c.lists[at].set_pools[c.lists[at].set_pool], layouts: use_.layout_at }, mut set)
+        if got >= 0 { return .Some(set) }
+        // Out of pool memory, or in pieces: the next pool.
+        if got != -1000069000 && got != -12 {
+            spoil(mut c.lists[at], "make room for bindings", result_text(got))
+            return .None
+        }
+        c.lists[at].set_pool += 1
+    }
+    spoil(mut c.lists[at], "make room for bindings", "one set does not even fit in an empty pool")
+    .None
+}
+
+/// Binds every set that changed since the last draw. False when something is missing, and then the draw
+/// does not happen.
+priv fn settle(mut c: Card, at: u64) -> bool needs { System, Vk } {
+    if !(c.lists[at].failed is .None) { return false }
+    let .Some(p) = c.lists[at].pipe else {
+        spoil(mut c.lists[at], "draw", "no pipeline is bound. Call `pass.bind` first")
+        return false
+    }
+    if c.lists[at].vertex_buffers < p.slots {
+        spoil(mut c.lists[at], "draw", "the pipeline reads ${p.slots} vertex buffers, and ${c.lists[at].vertex_buffers} are bound")
+        return false
+    }
+    for i in 0..p.sets {
+        if c.lists[at].stale & (1 << i.to_u32()) == 0 { continue }
+        let u = p.uses[i]
+        if u.uniforms > 0 {
+            if !bind_uniform_set(mut c, at, p, i) { return false }
+        } else if u.samplers + u.textures + u.buffers > 0 {
+            if !bind_resource_set(mut c, at, p, i) { return false }
+        }
+    }
+    c.lists[at].stale = 0
+    true
+}
+
+priv fn bind_resource_set(mut c: Card, at: u64, p: Pipe, i: u64) -> bool needs { System, Vk } {
+    let u = p.uses[i]
+    let data = std.mem.take(mut c.lists[at].scratch)
+    data.clear()
+    if p.compute && i == 1 {
+        let has = c.lists[at].write_counts
+        if has[0] != u.textures || has[1] != u.buffers {
+            spoil(mut c.lists[at], "dispatch", "the shader writes ${u.textures} textures and ${u.buffers} buffers, and the pass was started with ${has[0]} and ${has[1]}")
+            return false
+        }
+        for x in c.lists[at].writes { data.push(x) }
+    } else {
+        let stage: u64 = if p.compute { 2 } else if i == 0 { 0 } else { 1 }
+        for (kind, n, name) in [(0u64, u.samplers, "sampled textures"), (1, u.textures, "storage textures"), (2, u.buffers, "buffers")] {
+            let k = stage * 3 + kind
+            if c.lists[at].counts[k] < n {
+                spoil(mut c.lists[at], "draw", "the shader reads $n $name, and ${c.lists[at].counts[k]} are bound")
+                return false
+            }
+            for x in k * 48..k * 48 + n.to_u64() * 3 { data.push(c.lists[at].bound[x]) }
+        }
+    }
+    let kept = if p.compute { i + 4 } else { i }
+    if c.lists[at].kept[kept].shape == u.shape && c.lists[at].kept[kept].data == data {
+        c.lists[at].scratch = data
+    } else {
+        let .Some(set) = new_set(mut c, at, u) else { return false }
+        Vk.update_set(c.o.device, set, u.template, data)
+        c.lists[at].scratch = std.mem.replace(mut c.lists[at].kept[kept].data, data)
+        c.lists[at].kept[kept].shape = u.shape
+        c.lists[at].kept[kept].set = set
+    }
+    Vk.bind_sets(c.lists[at].raw, yes(p.compute), p.layout, i.to_u32(), 1, [c.lists[at].kept[kept].set], 0, [])
+    true
+}
+
+/// Uniforms change with an offset and not with a new set: one set serves a whole chunk.
+priv fn bind_uniform_set(mut c: Card, at: u64, p: Pipe, i: u64) -> bool needs { System, Vk } {
+    let u = p.uses[i]
+    if c.lists[at].chunks.is_empty() && uniform_room(mut c, at, 16) is .None { return false }
+    let chunk = c.lists[at].chunk
+    let set: u64 = 0
+    for s in c.lists[at].chunks[chunk].sets { if s.0 == u.shape { set = s.1 } }
+    if set == 0 {
+        let .Some(made) = new_set(mut c, at, u) else { return false }
+        set = made
+        let data: Vec<u64> = []
+        for _ in 0..u.uniforms { for v in [c.lists[at].chunks[chunk].memory.raw, 0, UNIFORM] { data.push(v) } }
+        Vk.update_set(c.o.device, set, u.template, data)
+        c.lists[at].chunks[chunk].sets.push((u.shape, set))
+    }
+    let from_: u64 = if p.compute { 8 } else if i == 1 { 0 } else { 4 }
+    let offsets: [u32; 4] = [0; 4]
+    let n = u.uniforms.to_u64()
+    for k in 0..n { offsets[k] = c.lists[at].uniform_at[from_ + k] }
+    Vk.bind_sets(c.lists[at].raw, yes(p.compute), p.layout, i.to_u32(), 1, [set], u.uniforms, offsets[0..n])
+    true
+}
