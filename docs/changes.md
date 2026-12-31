@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **`store.exchange(mut cx)` takes the whole `cx`,** in place of `exchange(mut cx.files, mut cx.problems)`. The compiler says so at each call. A system cannot have `cx`, so a store that was fed in a system of its own is fed in `update` now: `w.store.exchange(mut cx)`. What it does is the same as before.
 - **A file that was read has its checksum in `sum` too.** Until now only the answer to `cx.files.look` had one, so `file.sum is .Some` told the two apart. Ask `file.checksum()` for it. It costs nothing, because the thread that read the file took it. **A host of your own** calls `sack.answer_to` on that thread.
 - **`front.show` waits for what your game reads itself, and names what is gone.** A file that `cx.files.read` was asked for before the first picture now keeps the loading page of `engine/pages` open, and one that is not there is named on the page. Before, the page closed without it. What a package loads, such as sounds, is waited for as before. **Look at a file that you read early and can do without:** with `optional: true` nobody is told when it is gone.
 - **Sparks and fire of `fx.draw_discs` shine.** It drew every particle of a 2D game as if it covered what is behind it, also those that add their light. Now each blends as its effect says. **Look at 2D effects whose colours you chose by eye:** they are brighter now. `blend: .Cover` in the emitter gives the old picture.

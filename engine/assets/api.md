@@ -270,7 +270,7 @@ pub struct Exchange {
 
 /// A game's whole part in loading. It sends what the store wants to the host, takes in the files that came,
 /// and does a slice of the work. Call it once in each `update`, before the systems that use the assets:
-/// `w.assets.exchange(mut cx.files, mut cx.problems)`. In `fixed_update` it would stand still with a game that is
+/// `w.assets.exchange(mut cx)`. In `fixed_update` it would stand still with a game that is
 /// paused, as behind a loading page. Each call is one step of the store.
 ///
 /// What `problems` of the store says goes to `cx.problems` too, so the terminal and a test show it. A test
@@ -278,7 +278,7 @@ pub struct Exchange {
 ///
 /// The host reads the files on a thread of its own, so nothing here waits for a disk. Files arrive as part
 /// of a frame, so a run that is played back gets the same answers in the same frames.
-pub fn Assets.exchange(mut a: Assets, mut files: sack.Files, mut problems: sack.Problems, how: Exchange = Exchange {})
+pub fn Assets.exchange(mut a: Assets, mut cx: sack.Ctx, how: Exchange = Exchange {})
 ```
 
 ## `asset.blood`: The kinds of asset

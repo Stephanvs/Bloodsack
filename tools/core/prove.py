@@ -468,7 +468,7 @@ impl sack.Game for World {
         cx.audio.play(CLICK)
         World { store, picture }
     }
-    fn update(mut w: World, mut cx: sack.Ctx) { w.store.exchange(mut cx.files, mut cx.problems) }
+    fn update(mut w: World, mut cx: sack.Ctx) { w.store.exchange(mut cx) }
     fn draw(w: World, mut cx: sack.Ctx) {
         let .Some(texture) = w.store.get(w.picture) else { return }
         cx.scene.shape(sack.Shape2.rect(math.Vec2.ZERO, texture.mips[0].w.to_f32(), texture.mips[0].h.to_f32()))
