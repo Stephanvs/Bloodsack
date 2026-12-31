@@ -59,3 +59,70 @@ test "the voice worker returns a sentence as samples without any sound device" {
         }
     }
 }
+
+test "sentence boundaries preserve decimals dotted versions and repeated marks" {
+    assert sentences("3.5 GB on v1.2... Ready? Yes!") == ["3.5 GB on v1.2...", "Ready?", "Yes!"]
+    for mark in [".", "!", "?", "。", "．", "！", "？", ";", ";", "׃", "؟", "…"] {
+        assert sentences("First$mark Second$mark") == ["First$mark", "Second$mark"]
+        assert sentences("Inside${mark}word") == ["Inside${mark}word"]
+    }
+    let long = ""
+    for _ in 0..801 { long.push("é") }
+    let parts = sentences(long)
+    assert parts.len() == 3 && parts[0].len() == 800 && parts[1].len() == 800 && parts[2] == "é"
+}
+
+priv linear struct HeldVoice { gate: std.sync.Channel<()>, entered: std.sync.Sink<()> }
+
+priv fn held_voice() -> Option<(VoiceThread, std.sync.Sink<()>)> needs { std.sys.Threads } {
+    let asks: std.sync.Channel<Sentence> = std.sync.Channel.new(0)
+    let to = asks.sink()
+    std.sync.Channel.release(move asks)
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(0)
+    let gate: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let release = gate.sink()
+    let entered: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let tells = entered.sink()
+    let work = HeldVoice { gate: move gate, entered: move tells }
+    let made = std.sys.Thread.spawn(move work, std.sys.Thread.Options {}) { move w =>
+        let _ = w.entered.try_send(())
+        let _ = try w.gate.recv()
+        let HeldVoice { gate, entered } = move w
+        std.sync.Channel.release(move gate)
+        std.sync.Sink.release(move entered)
+    }
+    match move made {
+        .Ok(thread) => {
+            let _ = entered.recv_timeout(2_000_000_000)
+            std.sync.Channel.release(move entered)
+            .Some((VoiceThread { asks: move to, answers: move answers, thread: move thread }, move release))
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let HeldVoice { gate, entered: tells } = move arg
+            std.sync.Channel.release(move gate)
+            std.sync.Sink.release(move tells)
+            std.sync.Channel.release(move entered)
+            std.sync.Channel.release(move answers)
+            std.sync.Sink.release(move to)
+            std.sync.Sink.release(move release)
+            .None
+        }
+    }
+}
+
+test "off focus loss and a new language retire a blocked voice without waiting" {
+    provide { VoiceCalls, std.sys.Threads.Live } {
+        for which in 0..3 {
+            let .Some((worker, release)) = held_voice() else { assert false; return }
+            let v = ReadingVoice { worker: .Some(move worker), language: "en", available: .Some(true) }
+            let _ = ReadingVoice.prepare(mut v, sack.Wishes { aloud: if which == 0 { .Never } else { .Always } }, if which == 1 { "nl" } else { "en" }, which != 2, true)
+            // The thread cannot finish until this test opens its gate, so a join in prepare would deadlock this test.
+            assert v.worker is .None && v.retired.len_linear() == 1
+            assert !v.retired.view_linear()[0].thread.is_finished()
+            let _ = release.try_send(())
+            std.sync.Sink.release(move release)
+            close_reading_voice(move v)
+        }
+    }
+}

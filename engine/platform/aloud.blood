@@ -22,11 +22,13 @@ pub shareable extern service VoiceCalls {
 priv struct Sentence { text: str, language: str, pace: f32, number: u64 }
 priv enum Answer { Language(bool), Samples { number: u64, samples: Vec<f32> } }
 priv linear struct VoiceWork { asks: std.sync.Channel<Sentence>, answers: std.sync.Sink<Answer>, language: str }
+priv linear struct EndingVoice { answers: std.sync.Channel<Answer>, thread: std.sys.Thread<()> }
 priv linear struct VoiceThread { asks: std.sync.Sink<Sentence>, answers: std.sync.Channel<Answer>, thread: std.sys.Thread<()> }
 
 /// Nothing is opened or allocated here. Only a player who asks for a voice gets a thread.
 priv linear struct ReadingVoice {
     worker: Option<VoiceThread> = .None
+    retired: Vec<EndingVoice> = Vec.new_linear()
     reader: sack.Reader = sack.Reader.new()
     language: str = ""
     available: Option<bool> = .None
@@ -47,6 +49,7 @@ priv struct Mouth {
 }
 
 fn ReadingVoice.prepare(mut v: ReadingVoice, w: sack.Wishes, language: str, focused: bool, enabled: bool) -> bool needs { VoiceCalls, std.sys.Threads } {
+    reap_voices(mut v)
     if std.os.target() is .Windows {
         if enabled && (!v.checked || focused && !v.focused) {
             v.screen_reader = VoiceCalls.screen_reader()
@@ -57,7 +60,7 @@ fn ReadingVoice.prepare(mut v: ReadingVoice, w: sack.Wishes, language: str, focu
     let on = enabled && focused && (w.aloud == .Always || w.aloud == .WithScreenReader && v.screen_reader)
     if !on {
         Mouth.stop(mut v.player)
-        close_worker(mut v.worker)
+        retire_voice(mut v)
         v.available = .None
         return false
     }
@@ -65,10 +68,10 @@ fn ReadingVoice.prepare(mut v: ReadingVoice, w: sack.Wishes, language: str, focu
         v.language = language.clone()
         v.available = .None
         Mouth.stop(mut v.player)
-        close_worker(mut v.worker)
+        retire_voice(mut v)
     }
     if std.os.target() is .Windows {
-        if v.worker is .None && v.available is .None {
+        if v.worker is .None && v.available is .None && v.retired.is_empty_linear() {
             close_voice_worker(std.mem.replace(mut v.worker, start_voice(language)))
             if v.worker is .None { v.available = .Some(false) }
         }
@@ -87,7 +90,7 @@ fn ReadingVoice.prepare(mut v: ReadingVoice, w: sack.Wishes, language: str, focu
             }
         }
     }
-    if v.available == .Some(false) { close_worker(mut v.worker) }
+    if v.available == .Some(false) { retire_voice(mut v) }
     v.available == .Some(true)
 }
 
@@ -142,7 +145,32 @@ priv fn read_words(move w: VoiceWork) needs { VoiceCalls } {
     drop_voice_work(move w)
 }
 
-priv fn close_worker(mut worker: Option<VoiceThread>) { close_voice_worker(std.mem.take(mut worker)) }
+/// Closing the input never waits for the sentence that Windows is making. Its reply is discarded.
+priv fn retire_voice(mut v: ReadingVoice) {
+    match move std.mem.take(mut v.worker) {
+        .Some(w) => {
+            let VoiceThread { asks, answers, thread } = move w
+            std.sync.Sink.close(asks)
+            std.sync.Sink.release(move asks)
+            v.retired.push_linear(EndingVoice { answers: move answers, thread: move thread })
+        }
+        .None => {}
+    }
+}
+
+/// The acquire check says that the worker and its cleanup have already ended. Only then may a frame join it.
+priv fn reap_voices(mut v: ReadingVoice) {
+    let old = std.mem.replace(mut v.retired, Vec.new_linear())
+    std.Vec.drain_with(move old) { move w =>
+        if w.thread.is_finished() { finish_voice(move w) } else { v.retired.push_linear(move w) }
+    }
+}
+
+priv fn finish_voice(move w: EndingVoice) {
+    let EndingVoice { answers, thread } = move w
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move answers)
+}
 
 priv fn close_voice_worker(move worker: Option<VoiceThread>) {
     match move worker {
@@ -150,16 +178,16 @@ priv fn close_voice_worker(move worker: Option<VoiceThread>) {
             let VoiceThread { asks, answers, thread } = move w
             std.sync.Sink.close(asks)
             std.sync.Sink.release(move asks)
-            std.sys.Thread.join(move thread)
-            std.sync.Channel.release(move answers)
+            finish_voice(EndingVoice { answers: move answers, thread: move thread })
         }
         .None => {}
     }
 }
 
 priv fn close_reading_voice(move v: ReadingVoice) {
-    let ReadingVoice { worker, .. } = move v
+    let ReadingVoice { worker, retired, .. } = move v
     close_voice_worker(move worker)
+    std.Vec.drain_with(move retired) { move w => finish_voice(move w) }
 }
 
 fn Mouth.stop(mut m: Mouth) {
@@ -188,13 +216,19 @@ fn ReadingVoice.hear(mut v: ReadingVoice, said: sack.Spoken, shown: sack.OnScree
 
 /// Sentences no longer than 400 characters. A pause never splits a UTF-8 character.
 priv fn sentences(text: str) -> Vec<str> {
+    let chars: Vec<std.text.Char> = [c for c in text.chars()]
     let out: Vec<str> = []
     let line = ""
     let count: u64 = 0
-    for c in text.chars() {
+    for i in 0..chars.len() {
+        let c = chars[i]
         std.text.push_char(mut line, c)
         count += 1
-        if c == 46 || c == 33 || c == 63 || count >= 400 && c == 32 {
+        let next = if i + 1 < chars.len() { chars[i + 1] } else { std.text.Char(0) }
+        let mark = c == 46 || c == 33 || c == 63 || c == 0x3002 || c == 0xFF0E || c == 0xFF01 || c == 0xFF1F || c == 0x037E || c == 0x061F || c == 0x2026 || c == 59 || c == 0x05C3
+        let space = next == 32 || next == 9 || next == 10 || next == 13 || next == 0xA0 || next == 0x2003 || next == 0x202F || next == 0x3000
+        // A decimal, a dotted name and a run of punctuation stay whole. Punctuation inside a word is no boundary.
+        if mark && (space || next == 0) || count >= 400 {
             if !line.trim().is_empty() { out.push(line.trim()) }
             line = ""
             count = 0
