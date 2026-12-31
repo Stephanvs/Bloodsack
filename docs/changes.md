@@ -4,6 +4,7 @@ The engine promises no backward compatibility before 1.0. Most changes are refus
 
 ## December 2026
 
+- **A file that was read has its checksum in `sum` too.** Until now only the answer to `cx.files.look` had one, so `file.sum is .Some` told the two apart. Ask `file.checksum()` for it. It costs nothing, because the thread that read the file took it. **A host of your own** calls `sack.answer_to` on that thread.
 - **`sack.try_game` plays a minute and not four seconds.** So it also tries what a game does late: the first harvest, the second wave, the end. A game that passed may now be told of a mistake that it had all along. **Look at tests that take much longer than before,** and give those `frames: 600`.
 - **A mouse that nobody holds does not travel in a test either.** `t.send(.Travel(..))` reaches the game only while `cx.window.cursor` is `.Captured`, as in a window. Otherwise `t.problems()` says so. **A test that looks around with the mouse may fail now:** then the camera would have stopped at the edge of the window too. Write `cursor: .Captured` in the `pages.Look`.
 - **`fx.step2` names effects that have depth.** An effect without `space: .Two` in a flat game is a line in `cx.problems`, so `t.problem_text() == ""` may fail where it passed. Write `space: .Two` into your own, and take `fx.blast()` in place of `fx.explosion()`.

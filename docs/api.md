@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 161 types and 443 functions, in the namespace `sack`.
+Every game has it. These are its 161 types and 444 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -3019,12 +3019,16 @@ pub struct File {
     pub why: str = ""
     /// The baked form the game would rather have. It is part of what names the request.
     pub baked: str = ""
-    /// The answer to `Files.look`: the checksum of the file in place of its bytes, and 0 when it cannot be read.
+    /// `sum_of` the bytes, when whoever read them has taken it: see `checksum`. In the answer to `Files.look` it stands in
+    /// place of the bytes, and is 0 when the file cannot be read.
     pub sum: Option<u64> = .None
 }
 
 /// Whether the file could be read.
 pub fn File.ok(f: File) -> bool
+
+/// `sum_of` the bytes as they were read. The host's thread that read them took it already, so asking costs nothing.
+pub fn File.checksum(f: File) -> u64
 
 /// The contents as text. Empty when the file could not be read or is not UTF-8.
 pub fn File.text(f: File) -> str
@@ -3041,7 +3045,8 @@ pub struct FileWant {
     pub look: bool = false
 }
 
-/// The answer to a request from the file that the host has read for it.
+/// The answer to a request from the file that the host has read for it. It takes the checksum, so call it on the thread that
+/// read the file.
 pub fn answer_to(want: FileWant, move file: File) -> File
 
 /// How to ask for a file.

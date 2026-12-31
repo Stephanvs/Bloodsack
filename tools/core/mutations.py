@@ -217,6 +217,10 @@ BREAKS = [
     ("going back shows the marks of later", "inspect/run.blood", "    s.marks = back.marks.clone()\n", "", "chance"),
     ("a match hides what its packages know", "net/solo.blood", "{ sack.World.debug(w.game, mut d) }", "{}", "edit"),
     ("nobody says that too much ran", "inspect/past.blood", "        out.unknown = true\n", "", "past"),
+    ("nobody takes the checksum with the bytes", "files.blood", "if !file.bytes.is_empty() { file.sum = .Some(sum_of(file.bytes)) }", "", "files"),
+    ("an empty file is taken for a look", "files.blood", "if !file.bytes.is_empty() { file.sum", "if file.ok() { file.sum", "files"),
+    ("a recording takes the checksum again", "record.blood", "if !known { hash = file.checksum() }", "if !known { hash = hash_of(file.bytes) }", "files"),
+    ("a file is copied on its way into the game", "host.blood", "        files_arrive(mut cx.files, mut input)\n", "", "lend"),
 ]
 
 # Name, file, what is there, what is there instead, what the compiler must say. Such a change is no mistake
