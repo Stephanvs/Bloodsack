@@ -54,6 +54,8 @@ pub fn Error.text(e: Error) -> str
 @derive(Copy)
 pub struct Parts {
     pub video: bool = false
+    /// No visible window is wanted. On Linux, video may use SDL's offscreen driver when no display opens.
+    pub hidden: bool = false
     pub audio: bool = false
     /// Sound runs at its real rate and nothing is heard. For tests.
     pub silent: bool = false

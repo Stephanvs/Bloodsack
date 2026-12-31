@@ -657,11 +657,14 @@ fn look(input: sack.Input) {}
     code, out = sack(program, folder, "design")
     if code != 0 or "look" not in out or "Input" not in out:
         wrong.append(f"`sack design` must print the systems on every system. It ended with {code}:\n{out}")
-    if os.name != "nt":
-        for words in (["run"], ["run", "--help"], ["run", "--offscreen", "--frames", "2"]):
-            code, out = sack(program, folder, *words)
-            if code != 4 or "works on Windows only so far" not in out or len(out.splitlines()) != 1:
-                wrong.append(f"`sack {' '.join(words)}` must say in one line that there is no window here. It ended with {code}:\n{out[:1500]}")
+    code, out = sack(program, folder, "run", "--help")
+    if code != 0 or "--offscreen" not in out or "--frames" not in out:
+        wrong.append(f"`sack run --help` must list the switches without starting the game. It ended with {code}:\n{out[:1500]}")
+    if sys.platform.startswith("linux"):
+        code, out = sack(program, folder, "run", "--offscreen", "--frames", "2")
+        has_sdl = os.path.isfile(f"{folder}/engine/platform/vendor/sdl3/linux-static/lib/libSDL3.a")
+        if (has_sdl and code != 0) or (not has_sdl and (code != 4 or "build-sdl.sh" not in out)):
+            wrong.append(f"`sack run --offscreen --frames 2` must run with SDL, or name build-sdl.sh when SDL is missing. It ended with {code}:\n{out[:1500]}")
     if not wrong:
         print("prove: the first steps of a newcomer work, and a file that is not there is named")
     return wrong

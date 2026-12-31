@@ -1,7 +1,9 @@
 #!/bin/sh
 # Run from the workspace root after build-sdl.sh. SDL is linked into the test program.
 set -eu
-export SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy
+# Exercise the automatic fallback, without a display or an externally selected video driver.
+unset DISPLAY WAYLAND_DISPLAY SDL_VIDEO_DRIVER SDL_VIDEODRIVER
+export SDL_AUDIO_DRIVER=dummy
 data=$(mktemp -d "${TMPDIR:-/tmp}/bloodsack-linux.XXXXXX")
 export XDG_DATA_HOME="$data"
 trap 'rmdir "$data/bloodsack_linux_check" "$data" 2>/dev/null || :' EXIT

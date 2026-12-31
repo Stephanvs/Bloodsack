@@ -2,6 +2,7 @@
 import struct
 import tempfile
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -24,6 +25,15 @@ def write_png(path, pixels, filter_kind=0):
 
 
 class Pictures(unittest.TestCase):
+    def test_captures_leave_video_driver_selection_to_the_host_and_the_caller(self):
+        for choices in ({}, {'SDL_VIDEO_DRIVER': 'wayland', 'SDL_VIDEODRIVER': 'x11'}):
+            with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, choices, clear=True):
+                with patch('games.capture_game', return_value={'size': [320, 180], 'fixed_steps': 3}) as run:
+                    capture(Path(folder))
+                for call in run.call_args_list:
+                    env = call.args[-1]
+                    self.assertEqual({key: env[key] for key in ('SDL_VIDEO_DRIVER', 'SDL_VIDEODRIVER') if key in env}, choices)
+
     def test_one_failed_capture_keeps_later_games_and_a_result_for_each(self):
         with tempfile.TemporaryDirectory() as folder:
             def game(output, name, *_):

@@ -145,8 +145,6 @@ def capture(output, against=None, window=False):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, SDL_GPU_DRIVER="metal" if sys.platform == "darwin" else "vulkan", SDL_AUDIO_DRIVER="dummy")
-    if sys.platform.startswith("linux"):
-        env["SDL_VIDEODRIVER"] = "offscreen"
     results = {}
     failed = []
     for name, entry, extra in GAMES:

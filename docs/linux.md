@@ -14,11 +14,14 @@ On Debian 13, `--bootstrap` downloads and unpacks the build tools and headers in
 
 Saves use SDL's data folder: `$XDG_DATA_HOME/GAME` when set, otherwise `~/.local/share/GAME`. Files and assets keep their exact capitals. Sound goes through SDL's available audio driver. Runs with `--offscreen` or `--replay` do not alter the player's saves.
 
-For a machine without a display:
+For a machine without a display, `--offscreen --frames N` automatically uses SDL's offscreen driver when the usual video drivers cannot start. No display environment variables are needed. An explicit `SDL_VIDEO_DRIVER` (or the older `SDL_VIDEODRIVER`) keeps its choice. A visible run without a display says to use `--offscreen`.
+
+To check it:
 
 ```sh
 sh tools/platform/linux-smoke.sh
 python3 tools/platform/games.py /absolute/pictures
+python3 tools/platform/no-display.py /absolute/pictures/cube
 ```
 
 The first command opens a hidden SDL offscreen window and checks every pixel of a Vulkan render. The second runs Swarm, Harbour and the 3D cube for three fixed steps and saves their read-back PNGs. Run it on Windows too, then add `--against /folder/of/windows-pictures` on Linux. It compares RGB separately inside shapes and around edges; it also refuses empty pictures and damaged PNGs. `--window` explicitly adds two presented frames in a 320 by 180 window. X11 or Wayland is needed for presentation; SDL's `offscreen` driver has no presentable Vulkan surface.
