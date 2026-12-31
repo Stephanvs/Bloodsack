@@ -108,6 +108,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/rays_check/` | Compares rays with a search through every triangle and with what the renderer draws, and measures them |
 | `examples/paths_check/` | A small game with path tracing. Compares its light with sums by hand and with the reference path tracer, and measures it |
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
+| `examples/wgpu_check/` | Holds the WebGPU backend to Direct3D 12 with scenes of the other examples |
 | `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
 | `examples/gallery/`, `examples/gallery_cli/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |
 | `examples/gpu_check/` | What every backend of `engine/gpu` must do on a real card: draw, count, copy and read back |
