@@ -1,0 +1,204 @@
+/// Players with opposite wishes in everything play the same game, over a network and from a recording. The games here try hard to find out
+/// what the player wishes.
+namespace net_check.wishes
+
+const QUIET: sack.Wishes = sack.Wishes { letters: 2.0, contrast: true, less_motion: true, volume: 0.0, music: 0.0, effects: 0.1, speech: 0.0, mono: true }
+const LOUD: sack.Wishes = sack.Wishes { letters: 0.75, contrast: false, less_motion: false, volume: 1.0, music: 1.0, effects: 1.0, speech: 1.0, mono: false }
+
+// --- A match -------------------------------------------------------------------------------------------------------
+
+@derive(Copy, sack.Dump, net.Shared)
+pub struct Row { pub to: f32 = 0.0, pub fire: bool = false }
+
+@derive(Copy, sack.Component, net.Shared)
+pub struct Boat { pub x: f32 = 0.0, pub hits: u32 = 0 }
+
+/// What the steps have seen of the wishes. All machines must agree on it.
+@derive(Copy, Eq, sack.Dump, net.Shared)
+pub struct Spied { pub letters: f32 = 0.0, pub loud: f32 = 0.0, pub others: u32 = 0 }
+
+@derive(sack.World, net.Online)
+pub struct Lake {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub players: net.Players<Row> = net.Players.new(Row {})
+    pub owner: sack.Store<net.Owner> = sack.Store.new()
+    pub boat: sack.Store<Boat> = sack.Store.new()
+    pub spied: Spied = Spied {}
+    @net.Online(local: true) pub shake: Shake = Shake {}
+}
+
+@derive(Copy, sack.Dump)
+pub struct Shake { pub left: f32 = 0.0 }
+
+impl net.Interest for Lake {}
+
+impl sack.Game for Lake {
+    fn start(mut cx: sack.Ctx) -> Lake { Lake {} }
+
+    fn fixed_update(mut w: Lake, mut cx: sack.Ctx) {
+        for p in w.players.joined() {
+            let e = w.ids.spawn()
+            w.boat.add(e, Boat {})
+            w.owner.add(e, net.Owner.of(p))
+        }
+        let seen = cx.scene.wishes
+        w.spied.letters += seen.letters
+        w.spied.loud += seen.volume + seen.music + seen.effects + seen.speech
+        if seen.contrast || seen.less_motion || seen.mono { w.spied.others += 1 }
+        for (e, o) in [(e, w.owner.get(e)) for e in w.boat.entities()] {
+            let .Some(who) = o else { continue }
+            let turn = w.players.input(who.player)
+            // Somebody who wishes less motion would like to be slower.
+            let speed = if seen.less_motion { 0.5 } else { 1.0 }
+            w.boat.edit(e) { mut b =>
+                b.x += std.f32.clamp(turn.to - b.x, -1.0, 1.0) * speed
+                if turn.fire { b.hits += 1 }
+            }
+        }
+    }
+
+    fn update(mut w: Lake, mut cx: sack.Ctx) {
+        // The picture shakes, and the player aims with the mouse all the same.
+        cx.camera.zoom = 10.0
+        cx.camera.nudge = sack.Nudge { by: math.Vec2.new(0.05, -0.03), zoom: 1.1 }
+        w.players.mine.to = cx.camera.to_world(cx.input.pointer).x
+        cx.audio.play(sack.HIT)
+    }
+
+    fn draw(w: Lake, mut cx: sack.Ctx) { cx.scene.ui.text("Boats") }
+}
+
+test "two peers with opposite wishes in everything play the same match to the last bit" {
+    for weather in [net.Weather.perfect(), net.Weather.rough()] {
+        let ends: Vec<(u64, u64)> = []
+        for (first, second) in [(QUIET, LOUD), (LOUD, QUIET), (LOUD, LOUD)] {
+            let t = net.rehearse_peers<Lake>(clients: 2, weather: weather, seed: 9)
+            for i in 0..2u64 { t.peers[i].cx.wish(if i == 0 { first } else { second }) }
+            for n in 0..400u64 {
+                for i in 0..2u64 {
+                    t.peers[i].send(.Pointer(math.Vec2.new(200.0 + ((n * (3 + i)) % 900).to_f32(), 300.0)))
+                    t.peers[i].world.game.players.mine.fire = (n + i * 37) % 50 < 5
+                }
+                t.step(1)
+            }
+            assert t.peers[0].world.desync.is_none() && t.peers[1].world.desync.is_none()
+            // Each sees the match as they wish.
+            assert t.peers[0].scene.wishes == first && t.peers[1].scene.wishes == second
+            let sure = std.num.min(t.peers[0].world.sure_steps(), t.peers[1].world.sure_steps())
+            assert sure > 300 && t.peers[0].world.sum_at(sure) == t.peers[1].world.sum_at(sure)
+            let spied = t.peers[0].world.game.spied
+            // They have looked, and saw what everybody sees.
+            assert spied.others == 0 && spied.loud == spied.letters * 4.0 && spied.letters > 300.0
+            if weather == net.Weather.perfect() { ends.push((sure, t.peers[0].world.sum_at(sure) ?? 0)) }
+        }
+        // The same match, whoever wishes what.
+        for e in ends { assert e == ends[0] && e.1 != 0 }
+    }
+}
+
+// --- A recording -----------------------------------------------------------------------------------------------------
+
+@derive(Copy, sack.Component)
+pub struct Hero { pub aimed: math.Vec2 = math.Vec2.ZERO, pub ended: u64 = 0, pub spied: f32 = 0.0 }
+
+@derive(sack.Entity)
+pub struct HeroKind { pub transform: sack.Transform2 = sack.Transform2 {}, pub subject: cine.Subject = cine.Subject {}, pub hero: Hero = Hero {} }
+
+@derive(sack.Entity)
+pub struct CameraKind { pub cam: cine.Cam2 = cine.Cam2 { zoom: 20.0 } }
+
+/// A game that fires, shakes and crowds its mixer. It takes the wishes out of its save data, as the pages do.
+@derive(sack.World)
+pub struct Siege {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub hero: sack.Store<Hero> = sack.Store.new()
+    pub cine: cine.Part = cine.Part {}
+    pub sound: sound.Part = sound.Part {}
+    pub new_heroes: sack.Spawns<HeroKind> = sack.Spawns.new()
+    pub new_cameras: sack.Spawns<CameraKind> = sack.Spawns.new()
+    pub shots: Shots = Shots {}
+}
+
+@derive(sack.Dump)
+pub struct Shots { pub voices: Vec<sound.Voice> = [] }
+
+impl sack.Game for Siege {
+    fn start(mut cx: sack.Ctx) -> Siege {
+        cx.wish(if cx.save.read<bool>("quiet") ?? false { QUIET } else { LOUD })
+        let w = Siege {}
+        w.new_heroes.add(HeroKind {})
+        w.new_cameras.add(CameraKind {})
+        // Few voices, so most of what is played is dropped.
+        w.sound.mixer.limit = 4
+        // The first one brings all six sounds that every game has.
+        let _ = w.sound.mixer.play_cue(sack.Cue { sound: sack.HIT, volume: 0.1, pan: 0.0, pitch: 1.0 })
+        w
+    }
+
+    fn fixed_update(mut w: Siege, mut cx: sack.Ctx) {
+        let step = cx.time.tick
+        if cx.input.pressed(.Space) { w.cine.feel.shake(0.9); w.cine.feel.kick(3.0, 5.0); w.cine.feel.punch(20.0) }
+        if step % 3 == 0 {
+            let bus = [sound.Bus.MUSIC, sound.Bus.EFFECTS, sound.Bus.SPEECH][(step / 3) % 3]
+            let .Some(clip) = w.sound.mixer.find([sack.HIT, sack.BOOM, sack.CHIME][(step / 7) % 3]) else { return }
+            w.shots.voices.push(w.sound.mixer.play(clip, bus: bus, volume: 0.3 + 0.1 * (step % 5).to_f32(), reverb: 0.3))
+        }
+        let ended: u64 = 0
+        for v in w.shots.voices { if !w.sound.mixer.playing(v) { ended += 1 } }
+        w.shots.voices.retain { v => w.sound.mixer.playing(v) }
+        // Where the mouse points, while the picture shakes.
+        let aim = cx.camera.to_world(cx.input.pointer)
+        let seen = cx.scene.wishes
+        let way = cx.input.move_dir()
+        for e in w.hero.entities() {
+            w.hero.edit(e) { mut h => h.aimed = h.aimed.add(aim); h.ended += ended; h.spied += seen.letters + seen.volume + if seen.less_motion { 100.0 } else { 0.0 } }
+            w.transform.edit(e) { mut x => x.pos = x.pos.add(way.scale(0.2)) }
+        }
+        cine.step2(mut w.cine, w.transform, mut cx)
+        sound.step2(mut w.sound, w.transform, mut cx)
+    }
+
+    fn late_update(mut w: Siege, mut cx: sack.Ctx) { cine.System_for_show2(w.cine, mut cx) }
+
+    fn draw(w: Siege, mut cx: sack.Ctx) { cx.scene.shape(sack.Shape2.circle(math.Vec2.ZERO, 1.0), color: sack.Color.WHITE) }
+}
+
+/// Everything that a run was, and what somebody saw and heard of it.
+struct Witness { dump: str, bytes: Vec<u8>, places: Vec<math.Vec2>, loud: f32 }
+
+priv fn watch(r: sack.Recording) -> Witness fails { sack.BadRecording, sack.BadSnapshot } {
+    let t = sack.headless<Siege>(seed: r.seed, saves: r.saves.clone())
+    let out = Witness { dump: "", bytes: [], places: [], loud: 0.0 }
+    let ears = sack.HeardAs.new()
+    for f in r.frames {
+        let o = sack.advance(mut t.world, mut t.cx, f)
+        out.places.push(o.scene.camera.pos)
+        for x in ears.hear(o) { out.loud = std.f32.max(out.loud, x.abs()) }
+    }
+    out.dump = t.dump()
+    out.bytes = sack.snapshot(t.world, t.cx)?
+    out
+}
+
+test "a recording plays back to the last bit for somebody with other wishes, who sees and hears it their way" {
+    let r = sack.Rng.seeded(4)
+    let frames: Vec<sack.FrameIn> = []
+    for i in 0..900u64 {
+        let f = sack.FrameIn { elapsed_ns: [sack.TICK_NS, 6_944_444u64, 33_333_333][i / 300] }
+        if r.below(20) == 0 { f.events.push(.Down(.Space)); f.events.push(.Up(.Space)) }
+        if r.below(4) == 0 { f.events.push(.Pointer(math.Vec2.new(r.range(0.0, 1280.0), r.range(0.0, 720.0)))) }
+        if r.below(30) == 0 { f.events.push([sack.InputEvent.Down(.D), .Up(.D), .Down(.A), .Up(.A)][r.below(4)]) }
+        frames.push(f)
+    }
+    let mine = sack.Recording.of(4, frames.clone())
+    let theirs = sack.Recording.of(4, frames)
+    theirs.saves = [sack.SaveEntry { key: "quiet", text: "true" }]
+    let (a, b) = (watch(mine)?, watch(theirs)?)
+    assert a.dump == b.dump && a.bytes == b.bytes
+    assert a.dump.contains("\"ended\":") && !a.dump.contains("\"ended\":0,")
+    // The two saw another picture, and one of them heard next to nothing.
+    let apart: u64 = 0
+    for i in 0..a.places.len() { if a.places[i].distance(b.places[i]) > 0.05 { apart += 1 } }
+    assert apart > 100 && a.loud > 0.2 && b.loud < a.loud * 0.2
+}

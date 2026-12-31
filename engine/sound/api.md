@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 140
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 141
 functions of the package, in the namespace `sound`.
 
 | File | What it holds |
@@ -26,6 +26,7 @@ functions of the package, in the namespace `sound`.
 | `level` | Loudness, time and fades |
 | `resample` | Changing the rate of a clip |
 | `measure` | Measuring sound |
+| `apart` | What of the mix is music, and what is speech, beside the whole |
 | `load` | Sounds that the mixer reads itself, by the path of their file |
 | `small` | Small sounds from a few numbers, as clips for a mixer |
 
@@ -244,8 +245,8 @@ pub fn Mixer.add_bus(mut m: Mixer, name: str, parent: Bus = Bus.MASTER) -> Bus
 /// The bus with this name.
 pub fn Mixer.bus(m: Mixer, name: str) -> Option<Bus>
 
-/// Turns a whole bus up or down: 1 is as it comes. For a volume slider in a menu. It is the player's choice, so an
-/// older run that goes on leaves it as it is.
+/// Turns a whole bus up or down: 1 is as it comes. This is how the game mixes. How loud the player wishes music, effects and speech goes in
+/// with `cx.wish`, and works after the mixer: see `apart.blood`. An older run that goes on leaves the volume as it is.
 pub fn Mixer.set_bus_volume(mut m: Mixer, b: Bus, volume: f32)
 
 /// The volume that was set. A bus of another mixer has 0.
@@ -1128,6 +1129,16 @@ pub fn channel(stereo: [f32], which: u64) -> Vec<f32>
 
 /// A sine that starts at zero, for tests and examples.
 pub fn sine(hz: f64, level: f32, frames: u64, rate: u32) -> Vec<f32>
+```
+
+## `apart.blood`: What of the mix is music, and what is speech, beside the whole
+
+```blood
+/// Finished sound: interleaved stereo. `music` and `speech` are parts of `all`, as long as it, or empty while there was none so far.
+pub struct Apart { pub all: Vec<f32>, pub music: Vec<f32>, pub speech: Vec<f32> }
+
+/// Finished sound with its music and its speech beside it. `Mixer.take` gives the whole alone.
+pub fn Mixer.take_apart(mut m: Mixer, frames: u64) -> Apart
 ```
 
 ## `load.blood`: Sounds that the mixer reads itself, by the path of their file

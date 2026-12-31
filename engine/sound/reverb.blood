@@ -61,6 +61,10 @@ priv struct Reverb {
     taps: Vec<f32> = []
 }
 
+/// What sounds in a room now, and how long its lines are.
+@derive(Copy)
+priv struct RoomNow { size: f32, wait: u64, wide: f32, room: u64 }
+
 priv fn reverb_new() -> Reverb { Reverb { damp: [0.0; 16] } }
 
 /// Copies `out.len()` samples out of a ring that lies at `base` and holds `cap` samples.
@@ -102,7 +106,10 @@ priv fn line_len(k: u64, size: f32) -> u64 { std.num.max((LENGTHS[k].to_f32() * 
 /// Until then, which is a quarter of a second at most, the room sounds as it was, because a longer line would play
 /// silence. After `quiet` silent blocks it may hold nothing but silence, and then there is nothing to wait for. A room
 /// that slides to another size grows in quarters, and does not shrink before it sleeps.
-priv fn reverb_fit(mut r: Reverb, size: f32, gap: u64, quiet: u64) {
+///
+/// With `lead`, another room in this block, it does not wait by itself, and its lines are as long: see `share_effects`.
+priv fn reverb_fit(mut r: Reverb, want: f32, wait: u64, quiet: u64, lead: Option<RoomNow>) {
+    let (size, gap) = if lead is .Some(x) { (std.f32.max(std.f32.max(want, x.size), x.wide), std.num.max(wait, x.wait)) } else { (want, wait) }
     let silent = quiet * BLOCK > line_len(LINES - 1, r.wide) + r.gap.len() / 2
     if r.blur.is_empty() { r.blur = Vec.filled(8 * 512, 0.0) }
     if r.taps.is_empty() { r.taps = Vec.filled(LINES * BLOCK, 0.0) }
@@ -122,6 +129,7 @@ priv fn reverb_fit(mut r: Reverb, size: f32, gap: u64, quiet: u64) {
     let had = r.gap.len() / 2
     // The last of the early reflections comes this long after the gap.
     let need = gap + (EARLY_LEFT[5].to_f32() * size).to_u64() + BLOCK
+    if lead is .Some(x) { need = x.room }
     if need > had {
         let cap = (need + GAP_STEP - 1) / GAP_STEP * GAP_STEP
         let both: Vec<f32> = []
@@ -132,7 +140,10 @@ priv fn reverb_fit(mut r: Reverb, size: f32, gap: u64, quiet: u64) {
     }
     // The other lines round their lengths down by themselves, so they can need one frame more than the longest.
     let whole = ring_holds(r.lines_since, r.head, line_len(LINES - 1, size) + 1) && ring_holds(r.gap_since, r.head, need)
-    if whole || silent {
+    if lead is .Some(x) {
+        r.size = x.size
+        r.wait = x.wait
+    } else if whole || silent {
         r.size = size
         r.wait = gap
     }
@@ -151,7 +162,7 @@ priv fn blur(mut ring: Vec<f32>, which: u64, head: u64, mut xs: [f32]) {
 }
 
 /// Adds the room's answer to `left` and `right` and takes the dry sound out by the same mix.
-priv fn reverb_run(mut r: Reverb, room: Room, mut left: [f32], mut right: [f32]) {
+priv fn reverb_run(mut r: Reverb, room: Room, mut left: [f32], mut right: [f32], lead: Option<RoomNow> = .None) {
     let loud = std.f32.max(peak(left), peak(right))
     // After the longest line has stayed silent for a while there is nothing left to compute.
     let quiet = r.quiet
@@ -162,7 +173,7 @@ priv fn reverb_run(mut r: Reverb, room: Room, mut left: [f32], mut right: [f32])
 
     let in_l: [f32; 64] = [0.0; 64]
     let in_r: [f32; 64] = [0.0; 64]
-    reverb_fit(mut r, within(room.size, 0.1, 2.0), std.num.min(frames_in(room.gap), 9000), quiet)
+    reverb_fit(mut r, within(room.size, 0.1, 2.0), std.num.min(frames_in(room.gap), 9000), quiet, lead)
     let (size, gap) = (r.size, r.wait)
     let cap = r.gap.len() / 2
     ring_write(mut r.gap, 0, cap, r.head, left)
@@ -276,14 +287,23 @@ priv struct Delay {
     old: u64 = 0
     len: u64 = 0
     faded: u64 = 0
+    /// `faded` as this block began.
+    @sack.Saved(skip: "working memory of one block")
+    began: u64 = 0
     cut_l: Filter = Filter {}
     cut_r: Filter = Filter {}
 }
 
+/// The times that sound in an echo now, and how long its ring is.
+@derive(Copy)
+priv struct EchoNow { old: u64, len: u64, faded: u64, room: u64 }
+
 priv fn echo_new() -> Delay { Delay {} }
 
-priv fn echo_run(mut d: Delay, e: Echo, mut left: [f32], mut right: [f32]) {
+/// With `lead`, another echo in this block, it does not wait by itself, and its ring is as long: see `share_effects`.
+priv fn echo_run(mut d: Delay, e: Echo, mut left: [f32], mut right: [f32], lead: Option<EchoNow> = .None) {
     let want = std.num.clamp(frames_in(e.time), BLOCK, ECHO_MOST - BLOCK)
+    if lead is .Some(x) { want = x.room }
     if d.len == 0 {
         d.old = want
         d.len = want
@@ -299,11 +319,16 @@ priv fn echo_run(mut d: Delay, e: Echo, mut left: [f32], mut right: [f32]) {
     }
     // Nothing keeps the old time when the ring holds only silence, or when all that the new time hears is silence.
     let silent = d.loud <= d.since || d.head - d.loud >= want
-    if want != d.len && d.faded == 0 && (silent || ring_holds(d.since, d.head, want)) {
+    if lead is .Some(x) {
+        d.old = x.old
+        d.len = x.len
+        d.faded = x.faded
+    } else if want != d.len && d.faded == 0 && (silent || ring_holds(d.since, d.head, want)) {
         d.old = d.len
         d.len = want
         d.faded = ECHO_FADE
     }
+    d.began = d.faded
     let cap = d.ring.len() / 2
     let l: [f32; 64] = [0.0; 64]
     let r: [f32; 64] = [0.0; 64]

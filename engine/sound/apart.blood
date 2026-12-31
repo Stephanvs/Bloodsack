@@ -1,0 +1,194 @@
+/// What of the mix is music, and what is speech, beside the whole.
+///
+/// A player may wish quieter effects, or no music. The mixer does not heed that: a quieter bus changes which voices are dropped in a crowd,
+/// and so when a sound ends, and then two players of one match would not play the same game. So the mixer hands out the whole and both parts,
+/// and the host makes each as loud as the player wishes: see `sack.HeardAs`.
+///
+/// A part goes the way of the whole: through the same buses, with the same gains, and through effects of its own that are set as theirs. So
+/// the whole without its music is what would sound if nobody had played any, with the room that it rang in.
+namespace sound
+
+/// The kinds that have a part, as places in `BusState.parts`. A bus is of a kind when it is `Bus.MUSIC` or `Bus.SPEECH` or flows into it.
+priv const KINDS: [Bus; 2] = [Bus.MUSIC, Bus.SPEECH]
+
+/// One kind of sound in a bus that has others too.
+@derive(sack.Saved)
+priv struct Share {
+    @sack.Saved(skip: "working memory of one block")
+    left: Vec<f32> = []
+    @sack.Saved(skip: "working memory of one block")
+    right: Vec<f32> = []
+    low: Slide
+    high: Slide
+    echo: Vec<Delay> = []
+    reverb: Vec<Reverb> = []
+    /// For so many blocks it has been silent.
+    still: u32 = 0
+}
+
+/// A part of the finished mix, on its way through the time that the limiter looks ahead.
+@derive(sack.Saved)
+priv struct Finished { left: Vec<f32>, right: Vec<f32>, ready: Vec<f32> }
+
+/// Finished sound: interleaved stereo. `music` and `speech` are parts of `all`, as long as it, or empty while there was none so far.
+pub struct Apart { pub all: Vec<f32>, pub music: Vec<f32>, pub speech: Vec<f32> }
+
+/// Which kind each bus is, counted from 1, or 0 for none.
+priv fn name_kinds(mut buses: Vec<BusState>) {
+    for i in 0..buses.len() {
+        let kind: u32 = 0
+        let at = i
+        while at != 0 && kind == 0 {
+            for k in 0..KINDS.len() { if KINDS[k].at.to_u64() == at { kind = k.to_u32() + 1 } }
+            at = buses[at].parent.to_u64()
+        }
+        buses[i].kind = kind
+        // All of it is one kind now.
+        if kind != 0 { buses[i].parts = [] }
+    }
+}
+
+/// Makes room for the parts of a bus. They were silent so far, so their filters stand where those of the whole do.
+priv fn need_parts(mut b: BusState) {
+    if !b.parts.is_empty() { return }
+    for _ in KINDS {
+        b.parts.push(Share {
+            left: Vec.filled(BLOCK, 0.0), right: Vec.filled(BLOCK, 0.0)
+            low: Slide { octave: b.low.octave, on: b.low.on }, high: Slide { octave: b.high.octave, on: b.high.on }
+        })
+    }
+}
+
+priv fn silence_parts(mut b: BusState) {
+    for p in mut b.parts {
+        // After a snapshot it is not there.
+        if p.left.len() != BLOCK { p.left = Vec.filled(BLOCK, 0.0); p.right = Vec.filled(BLOCK, 0.0) }
+        for i in 0..BLOCK { p.left[i] = 0.0 }
+        for i in 0..BLOCK { p.right[i] = 0.0 }
+    }
+}
+
+/// Adds to a bus what is of one kind in the sound that it gets, along the same ramp.
+priv fn add_kind(mut b: BusState, kind: u32, left: [f32], right: [f32], g0: f32, g1: f32) {
+    if kind == 0 || b.kind != 0 { return }
+    need_parts(mut b)
+    let k = (kind - 1).to_u64()
+    add_ramped(mut b.parts[k].left[0..BLOCK], left, g0, g1)
+    add_ramped(mut b.parts[k].right[0..BLOCK], right, g0, g1)
+}
+
+/// The effects of a bus for its parts, after they ran for the whole. The compressor hears the whole, so its gains are taken over.
+priv fn part_effects(mut b: BusState) {
+    if b.parts.is_empty() { return }
+    let (e, gains) = (b.effects, b.pressed)
+    let room: Option<RoomNow> = .None
+    for r in b.reverb { room = .Some(RoomNow { size: r.size, wait: r.wait, wide: r.wide, room: r.gap.len() / 2 }) }
+    let echo: Option<EchoNow> = .None
+    for d in b.echo { echo = .Some(EchoNow { old: d.old, len: d.len, faded: d.began, room: d.ring.len() / 2 }) }
+    let still = true
+    // Longer than an echo waits, or than a room holds back.
+    let after: u32 = if e.echo is .Some(_) { 2100 } else if e.room is .Some(_) { 500 } else { 8 }
+    for p in mut b.parts {
+        share_effects(mut p, e, gains, echo, room)
+        p.still = if std.f32.max(peak(p.left), peak(p.right)) > SILENT { 0 } else { p.still + 1 }
+        still = still && p.still > after
+    }
+    // Nothing rings any more. They come again with the next sound.
+    if still { b.parts = [] }
+}
+
+/// An echo and a room take another time or size as soon as they have heard enough. A part was silent before it was there, so it has always heard
+/// enough, and goes with those of the whole: `echo` and `room` are what sounds there in this block. Its memory is as long as theirs, or a time
+/// that they still know would be lost to it.
+priv fn share_effects(mut p: Share, e: Effects, gains: [f32; 9], echo: Option<EchoNow>, room: Option<RoomNow>) {
+    slide_run(mut p.low, false, e.low_cut, mut p.left[0..BLOCK], mut p.right[0..BLOCK])
+    slide_run(mut p.high, true, e.high_cut, mut p.left[0..BLOCK], mut p.right[0..BLOCK])
+    if e.compress is .Some(_) {
+        for i in 0..BLOCK / LOOK {
+            scale_ramped(mut p.left[i * LOOK..(i + 1) * LOOK], gains[i], gains[i + 1])
+            scale_ramped(mut p.right[i * LOOK..(i + 1) * LOOK], gains[i], gains[i + 1])
+        }
+    }
+    if e.echo is .Some(c) {
+        if p.echo.is_empty() { p.echo.push(echo_new()) }
+        echo_run(mut p.echo[0], c, mut p.left[0..BLOCK], mut p.right[0..BLOCK], echo)
+    } else if !p.echo.is_empty() { p.echo = [] }
+    if e.room is .Some(c) {
+        if p.reverb.is_empty() { p.reverb.push(reverb_new()) }
+        reverb_run(mut p.reverb[0], c, mut p.left[0..BLOCK], mut p.right[0..BLOCK], room)
+    } else if !p.reverb.is_empty() { p.reverb = [] }
+}
+
+priv fn scale_parts(mut b: BusState, from: f32, to: f32) {
+    for p in mut b.parts {
+        scale_ramped(mut p.left[0..BLOCK], from, to)
+        scale_ramped(mut p.right[0..BLOCK], from, to)
+    }
+}
+
+/// What flows from one bus into another, by kind.
+priv fn flow_kinds(mut buses: Vec<BusState>, from: u64, to: u64, g0: f32, g1: f32) {
+    if from == to || g0 == 0.0 && g1 == 0.0 || buses[to].kind != 0 { return }
+    let kind = buses[from].kind
+    if kind != 0 {
+        // Silence needs no part.
+        if buses[from].level == 0.0 && buses[to].parts.is_empty() { return }
+        let left = std.mem.replace(mut buses[from].left, [])
+        let right = std.mem.replace(mut buses[from].right, [])
+        add_kind(mut buses[to], kind, left, right, g0, g1)
+        buses[from].left = move left
+        buses[from].right = move right
+        return
+    }
+    if buses[from].parts.is_empty() { return }
+    let parts = std.mem.replace(mut buses[from].parts, [])
+    for k in 0..parts.len() { add_kind(mut buses[to], k.to_u32() + 1, parts[k].left, parts[k].right, g0, g1) }
+    buses[from].parts = move parts
+}
+
+/// Finishes the parts of the master with the gains that the limiter had for the whole. `at` is its frame before this block.
+priv fn finish_parts(mut m: Mixer, at: u64, gains: [f32]) {
+    if m.buses[0].parts.is_empty() {
+        // The parts were silent for longer than the limiter looks ahead.
+        m.finished = []
+        return
+    }
+    while m.finished.len() < KINDS.len() { m.finished.push(Finished { left: Vec.filled(AHEAD, 0.0), right: Vec.filled(AHEAD, 0.0), ready: Vec.filled(2 * BLOCK, 0.0) }) }
+    let mask = AHEAD - 1
+    for k in 0..KINDS.len() {
+        for i in 0..BLOCK {
+            let (slot, old) = ((at + i) & mask, (at + i + 1) & mask)
+            m.finished[k].left[slot] = finite(m.buses[0].parts[k].left[i])
+            m.finished[k].right[slot] = finite(m.buses[0].parts[k].right[i])
+            m.finished[k].ready[2 * i] = m.finished[k].left[old] * gains[i]
+            m.finished[k].ready[2 * i + 1] = m.finished[k].right[old] * gains[i]
+        }
+    }
+}
+
+/// Finished sound with its music and its speech beside it. `Mixer.take` gives the whole alone.
+pub fn Mixer.take_apart(mut m: Mixer, frames: u64) -> Apart {
+    let out = Apart { all: Vec.with_capacity(frames * 2), music: [], speech: [] }
+    while out.all.len() < frames * 2 {
+        if m.taken == m.ready.len() {
+            mix_block(mut m)
+            m.taken = 0
+        }
+        let n = std.num.min(frames * 2 - out.all.len(), m.ready.len() - m.taken)
+        let before = out.all.len()
+        for k in 0..n { out.all.push(m.ready[m.taken + k]) }
+        if !m.finished.is_empty() {
+            // Until now there was none in this piece.
+            while out.music.len() < before { out.music.push(0.0) }
+            while out.speech.len() < before { out.speech.push(0.0) }
+            for k in 0..n { out.music.push(m.finished[0].ready[m.taken + k]) }
+            for k in 0..n { out.speech.push(m.finished[1].ready[m.taken + k]) }
+        }
+        m.taken += n
+    }
+    if out.music.len() > 0 {
+        while out.music.len() < out.all.len() { out.music.push(0.0) }
+        while out.speech.len() < out.all.len() { out.speech.push(0.0) }
+    }
+    out
+}

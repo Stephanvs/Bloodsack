@@ -859,6 +859,8 @@ pub struct Outside {
     pub eye: sack.Eye3 = sack.Eye3 {}
     /// The scene's `now`: simulated seconds, which stand still in a pause. `Plan.time` goes on.
     pub now: f64 = 0.0
+    /// What the player wishes of the picture.
+    pub wishes: sack.Wishes = sack.Wishes {}
 }
 
 /// What a scene says about it.

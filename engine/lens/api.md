@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 41
+The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 42
 functions of the package, in the namespace `lens`.
 
 | File | What it holds |
@@ -80,7 +80,7 @@ pub service Camera {
     fn reading() -> Reading;
 
     // `view` is `render.Plan.view`. Each has a shift, a pace and a sum of its own.
-    fn begin(view: u64, first: bool, frame: u32, now_ns: u64) -> Shot;
+    fn begin(view: u64, first: bool, frame: u32, now_ns: u64, wishes: sack.Wishes) -> Shot;
     fn shot(view: u64) -> Shot;
     /// Makes this frame the first one that `set_truth` adds up.
     fn start_over(view: u64) -> Shot;
@@ -300,6 +300,10 @@ pub struct Player {
     /// The brightest the screen can show, where 1 is the white of paper. 1 is an ordinary screen.
     pub peak: f32 = 1.0
 }
+
+/// These settings with what the player wishes everywhere, from the settings page of the game: see `sack.Wishes`. Less motion has no blur
+/// of motion and no film effects, whose grain flickers. The game does nothing for it.
+pub fn Player.heeding(p: Player, w: sack.Wishes) -> Player
 
 /// The look as this player gets it.
 pub fn Player.over(p: Player, l: Look) -> Look

@@ -76,6 +76,8 @@ pub struct Live2 {
     pub base: View2 = View2 {}
     pub was: View2 = View2 {}
     pub change: Change2 = Change2 {}
+    /// `base` one step ago, or now after a cut.
+    pub calm: View2 = View2 {}
     /// The view on screen, now and one step ago.
     pub shown: View2 = View2 {}
     pub before: View2 = View2 {}
@@ -105,8 +107,9 @@ pub struct Live3 {
     pub boom: Boom = Boom {}
     /// True in a step in which the picture cut.
     pub cut: bool = false
-    /// The view between the walls and without shakes.
+    /// The view between the walls and without shakes, now, and one step ago or now after a cut.
     pub base: View3 = View3 {}
+    pub calm: View3 = View3 {}
     /// The view on screen, now and one step ago.
     pub shown: View3 = View3 {}
     pub before: View3 = View3 {}
@@ -150,10 +153,13 @@ pub fn film3(
 pub fn settle3(mut live3: Live3, mut sight: Sight, mut feel: Feel, time: sack.Time)
 
 /// Hands the live 2D view to the engine. Call it from `late_update`.
+///
+/// Shakes and kicks lie on top of it as `camera.nudge`, so the pointer and the game see a camera that stands still, and somebody who
+/// wishes less motion sees it too.
 pub fn show2(live2: Live2, mut camera: sack.Camera2)
 
-/// Shows the 3D picture through the live view. Call it from `draw`. It takes the place of
-/// `sack.look_through`.
+/// Shows the 3D picture through the live view, without shakes and kicks for somebody who wishes less motion. Call it from `draw`. It
+/// takes the place of `sack.look_through`.
 pub fn show3(live3: Live3, mut scene: sack.Scene)
 
 /// Fades the meshes that stand between the camera and its subject, through the alpha of their colour.
@@ -302,10 +308,10 @@ pub struct Reach {
     pub slide: f32 = 0.03
 }
 
-/// The shake, the kicks and the player's setting. A game has one, in `cine.Part`.
+/// The shake and the kicks. A game has one, in `cine.Part`.
 @derive(Copy, Eq, sack.Dump)
 pub struct Feel {
-    /// The player's setting, from 0 for none to 1 for all of it. Put it in the options menu.
+    /// How much of it the game wants, from 0 for none to 1 for all of it. What the player wishes counts besides.
     pub strength: f32 = 1.0
     /// From 0 to 1. `shake` adds to it.
     pub trauma: f32 = 0.0

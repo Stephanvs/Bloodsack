@@ -68,7 +68,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 165 types and 460 functions, in the namespace `sack`.
+Every game has it. These are its 170 types and 469 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -111,6 +111,7 @@ Every game has it. These are its 165 types and 460 functions, in the namespace `
 | `vec` | Colour and vector helpers |
 | `arriving` | How a loading page waits for the first picture of a game |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
+| `eyes` | Colours for people who do not see all of them |
 | `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
@@ -120,6 +121,7 @@ Every game has it. These are its 165 types and 460 functions, in the namespace `
 | `sky` | The sky of the 3D picture, and the time of day |
 | `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
 | `views` | Several players in one window: who has which part of it, and the camera of each |
+| `wishes` | What a player wishes of the picture and the sound: larger letters, less motion, quieter effects |
 
 ## `marks.blood`: The derives that say what a type is
 
@@ -1454,6 +1456,8 @@ pub struct Ctx {
     pub scene: Scene = Scene {}
     /// What the UIs of this frame show, for a test: see `t.click` and `t.shows`.
     pub on_screen: OnScreen = OnScreen {}
+    /// Goes in with `cx.wish`, and comes out as `cx.scene.wishes` in `draw`.
+    pub wished: Wished = Wished {}
     /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
     pub spare: Spare = Spare {}
     /// What the engine needs for the pictures between two steps.
@@ -1510,6 +1514,9 @@ pub struct FrameOut {
     pub cues: Vec<Cue>
     /// Finished sound: interleaved stereo at `SAMPLE_RATE`.
     pub samples: Vec<f32>
+    /// What of `samples` is music and speech, or empty when there is none. `HeardAs` makes each as loud as the player wishes.
+    pub music: Vec<f32> = []
+    pub speech: Vec<f32> = []
     pub rumbles: Vec<Rumble>
     pub saves: Vec<SaveEntry>
     /// Files to read. Each answer goes into a later `FrameIn.files`.
@@ -2511,6 +2518,8 @@ pub struct Scene {
     pub ui: Ui = Ui {}
     pub camera: Camera2 = Camera2 {}
     pub eye: Eye3 = Eye3 {}
+    /// What the player wishes. It is here in `draw` and nowhere else: see `Wishes`.
+    pub wishes: Wishes = Wishes {}
     /// The parts of the picture, for several who look. Empty, `camera` and `eye` have all of it.
     pub views: Vec<SceneView> = []
     pub draws2: Vec<Draw2> = []
@@ -2878,8 +2887,6 @@ pub const SAMPLE_RATE: u32 = 48000
 /// What the player hears. `play` needs nothing else. A game with a mixer of its own hands over the
 /// samples of each fixed step with `push`, and both are heard together.
 pub struct Audio {
-    /// Master volume, 0 to 1. It is the player's choice, so an older run that goes on leaves it as it is.
-    pub volume: f32 = 1.0
     // private state
 }
 
@@ -2891,6 +2898,10 @@ pub fn Audio.play(mut a: Audio, sound: Sound, how: CueHow = CueHow {})
 /// Adds the finished sound of one fixed step: 800 frames of interleaved stereo, left first. Call it
 /// once from `fixed_update`. While the game is paused it is not called, and the sound fades out.
 pub fn Audio.push(mut a: Audio, samples: [f32])
+
+/// `push`, and what of it is music and speech, so that a player can have each as loud as they wish: `cx.wish(..)`. Both are parts of
+/// `all`, as long as it or empty. The rest are effects. `engine/sound` does it.
+pub fn Audio.push_apart(mut a: Audio, all: [f32], music: [f32], speech: [f32])
 
 /// Shakes the gamepads, or that of one player: `cx.haptics.rumble(high: 0.5, player: p)`.
 @derive(Copy, Eq, Show)
@@ -3057,6 +3068,8 @@ pub struct Camera2 {
     pub fits: math.Vec2 = math.Vec2.ZERO
     /// What `hold` and `stay_in` know, kept by the engine.
     pub held: Held = Held {}
+    /// What lies on top of the next picture alone, such as a shake.
+    pub nudge: Nudge = Nudge {}
 }
 
 /// Shows an area of this size, in units of the world, as large as it can be with all of it in the picture. `target` is in
@@ -3405,7 +3418,7 @@ pub service Host default Host.Desktop {
     /// Makes the window match `window`, waits for the display, and reports what happened.
     fn next_frame(window: Window) -> FrameIn fails { HostError };
     /// Draws the scene, starts the sounds, stores the saves and writes the state dump when asked.
-    fn present(out: FrameOut, audio: Audio) fails { HostError };
+    fn present(out: FrameOut) fails { HostError };
     fn log(line: str);
     /// The run is over, and a thread is still at work on a job, which nobody can stop. A host with a program of its own stores what it has
     /// to and ends the program here. `why` is what `HostError.why` says when the run stopped by a fault, and empty otherwise. When this
@@ -3593,6 +3606,31 @@ pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool
 ///
 /// `cx.camera.stay_in(math.Vec2.ZERO, math.Vec2.new(80.0, 20.0))`
 pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2)
+```
+
+## `eyes.blood`: Colours for people who do not see all of them
+
+```blood
+/// Eight colours for who is who: blue, gold, cyan and red, and then pink, sky blue, olive and pale green. The first four are far apart for
+/// everybody, whichever cones they have, and all eight still well. Each has a contrast of 3 to 1 on a dark ground. A game for fewer takes them
+/// from the front.
+///
+/// **On a middle ground such as grass, put a dark edge around them.** Some of them are as bright as grass is, and to somebody without the cones for
+/// green the red one looks just like it. `examples/geese` draws a dark disc a little larger behind each mark.
+pub const PLAYER_COLORS: [Color; 8]
+
+/// Who sees fewer colours: without the cones for red, for green or for blue.
+@derive(Copy, Eq, Show)
+pub enum Without { Red, Green, Blue }
+
+/// The colour as somebody sees it who lacks one kind of cone, to look at a picture through their eyes.
+pub fn Color.seen(c: Color, who: Without) -> Color
+
+/// For whom two colours look alike, or `.None` when everybody tells them apart.
+pub fn Color.alike_to(a: Color, b: Color) -> Option<Without>
+
+/// Says which players nobody could tell apart by their colour, or nothing. The first two that look alike are enough.
+pub fn colors_that_look_alike(colors: [Color], count: u64) -> str
 ```
 
 ## `flat_light.blood`: Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines
@@ -4134,4 +4172,73 @@ pub fn Ctx.put_cameras(mut cx: Ctx, move c: Cameras)
 
 /// The cameras of all parts as JSON, for a dump: `[{"player":0,"camera":{..}}]`. Empty while the window is one picture.
 pub fn Views.to_json(v: Views) -> str
+```
+
+## `wishes.blood`: What a player wishes of the picture and the sound: larger letters, less motion, quieter effects
+
+```blood
+/// See the top of this file.
+@derive(Copy, Eq, Show)
+pub struct Wishes {
+    /// How large the letters are. 1 is as the game made them, and 2 twice as large.
+    pub letters: f32 = 1.0
+    /// Strong contrast.
+    pub contrast: bool = false
+    /// Nothing shakes, blurs or slides that does not have to.
+    pub less_motion: bool = false
+    /// How loud everything is, from 0 to 1, and how loud each kind of sound is in it.
+    pub volume: f32 = 1.0
+    pub music: f32 = 1.0
+    pub effects: f32 = 1.0
+    pub speech: f32 = 1.0
+    /// The same on both sides, for somebody who hears with one ear.
+    pub mono: bool = false
+}
+
+/// What the player wishes now. Nobody can look into it: it comes out as `cx.scene.wishes`, in `draw`.
+@derive(Copy)
+pub struct Wished {
+    // private state
+}
+
+/// The smallest and the largest letters that a player can ask for.
+pub const LEAST_LETTERS: f32 = 0.75
+pub const MOST_LETTERS: f32 = 2.0
+
+/// Says what the player wishes from now on. Nothing gives it back but `cx.scene.wishes` in `draw`: see the top of `wishes.blood`. A number that is none counts as
+/// the usual one.
+pub fn Ctx.wish(mut cx: Ctx, w: Wishes)
+
+/// What lies on top of a 2D camera for one picture, such as a shake: `cx.camera.nudge = sack.Nudge { by: math.Vec2.new(0.01, 0.0) }`.
+///
+/// Set it in `update` or `late_update`, for each picture anew. In `fixed_update` it is empty, and one that is set there is a line in
+/// `cx.problems`. The game does not see it: `to_world` answers as if it were not there. For a player who wishes less motion it does not show.
+@derive(Copy, Eq, Dump)
+pub struct Nudge {
+    /// How far the picture goes to the right and up, as a share of its height.
+    pub by: math.Vec2 = math.Vec2.ZERO
+    /// How much closer it is.
+    pub zoom: f32 = 1.0
+}
+
+/// Makes the sound of a game as loud as its player wishes, on the way to the device. A host keeps one, and asks three things of it in each
+/// frame, in this order: `hear` for the samples of the game, `effects_at` for the sounds that it mixes itself, and `finish` for all together. The
+/// mixer of a game knows nothing of it: a quieter bus there changes which sounds are dropped in a crowd, and so when they end.
+///
+/// A change glides over one frame, so nothing clicks, and a game begins as loud as the player left it.
+pub struct HeardAs {
+    // private state
+}
+
+/// For a host that begins.
+pub fn HeardAs.new() -> HeardAs
+
+/// The samples of a frame, with each kind of sound as loud as it should be. The volume comes with `finish`.
+pub fn HeardAs.hear(mut h: HeardAs, out: FrameOut) -> Vec<f32>
+
+/// How loud a sound of `cx.audio.play` is at the part `k` of this frame, from 0 to 1.
+pub fn HeardAs.effects_at(h: HeardAs, k: f32) -> f32
+
+/// The last step before the device, for everything together: how loud it is, and on which side.
+pub fn HeardAs.finish(h: HeardAs, mut samples: [f32])
 ```

@@ -1240,7 +1240,8 @@ pub fn View.options<Msg>(v: View<Msg>) -> Options
 @derive(Copy)
 pub struct TextStyle {
     pub tone: Tone = Tone.Text
-    /// The height of the letters in units, or `FROM_THEME`.
+    /// The height of the letters in units, or `FROM_THEME`. A number of your own stays as it is when the player asks for larger letters, as a
+    /// title may. For all that has to be read take the sizes of the theme, such as `size: v.theme().small`, which follow the player.
     pub size: f32 = FROM_THEME
     pub face: Face = Face.Text
     pub along: Along = Along.Start

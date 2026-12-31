@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 25
+The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 26
 functions of the package, in the namespace `pages`.
 
 | File | What it holds |
@@ -16,16 +16,24 @@ functions of the package, in the namespace `pages`.
 
 ```blood
 /// The pages of a game, its UI and the player's settings. A world has one, as a resource.
+///
+/// No hook should know the settings, because the world is the game, and two players with other settings play the same one. So they cannot be read
+/// here. They are in the save data too, under `SAVED`, and a game must not read them there. What a picture
+/// needs of them is in `scene.wishes`, in `draw`. For other values to begin with see `Front.begin_with`.
 @derive(sack.Dump)
 pub struct Front {
     /// The UI that `screen.show` draws in `main`. Its theme and its texts are the game's.
     pub ui: gui.Ui
-    pub settings: Settings = Settings {}
     // private state
 }
 
 /// Pages for a new game, with the default theme.
 pub fn Front.new() -> Front
+
+/// What the settings are for somebody who has not chosen yet. Call it in `start`: `w.front.begin_with(pages.Settings { music: 0.5 })`.
+/// What a player has set in an earlier run counts more. A kind of sound without a slider on the settings page counts as 1, whatever this says: see
+/// `Look.music` and `Look.speech`.
+pub fn Front.begin_with(mut f: Front, s: Settings)
 
 /// Shows the page that is open. Call it once in the hook `update`. `body` builds what the game shows over its own
 /// picture, and the answer is what the player asked for there.
@@ -41,7 +49,7 @@ pub fn Front.new() -> Front
 /// - **A game in its middle.** With `look.lost` the pause asks before the player starts again or leaves.
 /// - **Quit** calls `cx.window.close()`. The next frame is the last one, and there `front.quits()` is true.
 /// - **Settings.** They come from `pages.settings` in the save data with the first call, and go there when the
-/// player changes one. It sets `cx.audio.volume`, `cx.window.fullscreen`, `ui.options` and the language.
+/// player changes one. It sets the player's wishes with `cx.wish`, `cx.window.fullscreen`, `ui.options` and the language.
 /// `gui` keeps the player's buttons in `gui.buttons`. The language counts as soon as the game has it.
 /// - **Cursor.** It is `look.cursor` in the game and shows on every page.
 /// - **Words.** Every language of the game gets the words of the pages that it does not have.
@@ -176,8 +184,10 @@ pub struct Look {
     pub colors: Vec<sack.Color> = []
     /// How many have to be there before a game begins.
     pub least_players: u64 = 1
-    /// The settings have a slider for music. The game plays it as loud as `front.settings.music`.
+    /// The settings have sliders for music and for effects. The engine plays both as loud as the player sets them.
     pub music: bool = false
+    /// They have one for voices. That is what a game plays on `sound.Bus.SPEECH`.
+    pub speech: bool = false
     /// Off where a program cannot end itself, as on a phone.
     pub quit: bool = true
     /// The game goes on behind the title and the end page, for moving water or for music. Its systems ask
@@ -220,21 +230,22 @@ pub struct Loading {
 /// store has to go on while the time stands still, so call `store.exchange` in `update`.
 pub fn progress(store: assets.Assets) -> Loading
 
-/// What the player set. It is saved as `pages.settings`, and the pages apply all of it but `music`. A game may set
-/// other values to begin with in `start`: `w.front.settings.music = 0.5`.
+/// What the player set. It is saved as `pages.settings`, and the engine heeds all of it: see `sack.Wishes`. Other values to begin with go
+/// in with `front.begin_with` in `start`.
 @derive(Eq, std.Json)
 pub struct Settings {
-    /// How loud everything is: `cx.audio.volume`.
+    /// How loud everything is, and how loud the music, the effects and the voices are in it.
     pub volume: f32 = 1.0
-    /// For the game's own mixer: `mixer.set_bus_volume(sound.Bus.MUSIC, w.front.settings.music)`.
     pub music: f32 = 0.8
+    pub effects: f32 = 1.0
+    pub speech: f32 = 1.0
+    /// The same sound on both sides, for somebody who hears with one ear.
+    pub mono: bool = false
     /// `cx.window.fullscreen`.
     pub full_screen: bool = false
-    /// How large the letters are, `ui.options.text`. 1 is the size that the theme has.
+    /// How large the letters are, up to 2. 1 is the size that the theme has.
     pub letters: f32 = 1.0
-    /// `ui.options.high_contrast`.
     pub contrast: bool = false
-    /// `ui.options.less_motion`. A game with a shaking camera or flashes asks this too.
     pub less_motion: bool = false
     /// The code of the language, or empty for the one that the game begins with.
     pub language: str = ""
@@ -304,6 +315,10 @@ pub enum Ask {
     Skip
     Volume(f32)
     Music(f32)
+    Effects(f32)
+    Speech(f32)
+    /// The same sound on both sides.
+    Mono(bool)
     FullScreen(bool)
     Letters(f32)
     Contrast(bool)
