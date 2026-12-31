@@ -53,6 +53,14 @@ native pictures. `--omit-menu` deliberately drops screen draws in the test
 server and must fail the title comparison. `--canvas-png` restores canvas
 decoding and must fail on the star's transparent edge. Neither changes files.
 
+`node tools/web/blocks-prove.mjs DELIVERY` validates light2's WGSL mask shader
+in Edge and compares all 128 block bits of an 8192-pixel sparse mask with the
+CPU definition, including patch boundaries and both 32-bit words. Its WGSL
+workgroup gather avoids the unsupported plain-integer atomic translation;
+native DXIL and SPIR-V bytes stay unchanged. `--omit-upper` deliberately loses
+the second word of each patch and must fail. This is a shader proof, not a
+claim that the browser host draws the complete lighting pass yet.
+
 ```
 node --test tools/web/host.test.mjs
 blood test engine/web
