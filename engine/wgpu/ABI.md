@@ -2,7 +2,9 @@
 
 `host.h` has the native signatures and `host.blood` the Blood declarations.
 Slices lower to pointer plus element count, `size_t` natively, `u32` in wasm.
-IDs are u32, 0 means failure/none, never recycled while the device is open.
+IDs are opaque u32, 0 means failure/none. Released IDs must remain invalid even
+when their storage is reused. Native object IDs use a slot and generation;
+completion tickets use queue serials without allocating object slots.
 `address`, `now` and `error` return u64 (BigInt in JavaScript). Addresses passed
 to `put` are u64. No call waits for the GPU or keeps a borrowed CPU pointer.
 All input words and bytes are consumed/copied before the call returns.

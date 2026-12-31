@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -12,8 +13,20 @@
 #endif
 
 enum { BUFFER = 1, TEXTURE, SAMPLER, SHADER, PIPELINE, COMPUTE, SURFACE, TICKET };
+enum { SLOT_BITS = 16, SLOT_MASK = 0xFFFF, MAX_GENERATION = 0x7FFF };
+#define COMPLETION UINT32_C(0x80000000)
+
+typedef struct ReadSignal {
+    atomic_uint refs;
+    atomic_int state;
+} ReadSignal;
+
+static void release_signal(ReadSignal *signal) {
+    if (signal && atomic_fetch_sub_explicit(&signal->refs, 1, memory_order_acq_rel) == 1)
+        free(signal);
+}
 typedef struct Object {
-    uint32_t kind, n[16];
+    uint32_t kind, refs, n[16];
     WGPUBuffer b;
     WGPUTexture t;
     WGPUTextureView view;
@@ -27,16 +40,30 @@ typedef struct Object {
     struct Object *vs, *fs;
     int state;
     uint32_t size, row, pitch, height;
+    ReadSignal *reading;
 } Object;
+
+typedef struct Slot {
+    Object *value;
+    uint32_t generation, next;
+} Slot;
+
 typedef struct Card {
     WGPUInstance instance;
     WGPUAdapter adapter;
     WGPUDevice device;
     WGPUQueue queue;
     WGPULimits limits;
-    Object **objects;
-    uint32_t count, room, errors;
-    int state, lost;
+    Slot *slots;
+    uint32_t count, room, errors, free_slot, live;
+    uint32_t submitted;
+    atomic_uint completed;
+    uint32_t surfaces[32], surface_count;
+    WGPUShaderModule blit_shader;
+    WGPUSampler blit_sampler;
+    WGPURenderPipeline blit_pipelines[27];
+    WGPUBindGroupLayout blit_layouts[27];
+    int state, lost, closed;
     char error[8192];
 } Card;
 static Card cards[32];
@@ -54,34 +81,63 @@ static void fail(Card *c, const char *s, ...) {
 static Card *card(uint32_t id) {
     return id && id <= opened ? &cards[id] : NULL;
 }
+// Reusing a slot changes its generation. Retire a slot rather than wrap its generation.
+static Object *lookup(Card *c, uint32_t id, uint32_t kind) {
+    uint32_t at = id & SLOT_MASK;
+    if (!c || !at || at > c->count || (id & COMPLETION))
+        return NULL;
+    Slot *slot = &c->slots[at];
+    if (!slot->value || slot->generation != id >> SLOT_BITS || slot->value->kind != kind)
+        return NULL;
+    return slot->value;
+}
+
 static Object *obj(Card *c, uint32_t id, uint32_t kind) {
-    if (!c || !id || id > c->count || !c->objects[id] || c->objects[id]->kind != kind) {
+    Object *value = lookup(c, id, kind);
+    if (!value) {
         if (c)
             fail(c, "invalid or released WebGPU object %u (kind %u)", id, kind);
         return NULL;
     }
-    return c->objects[id];
+    return value;
 }
 static uint32_t keep(Card *c, uint32_t kind) {
-    if (c->count + 1 >= c->room) {
-        uint32_t n = c->room ? c->room * 2 : 128;
-        void *p = realloc(c->objects, n * sizeof *c->objects);
-        if (!p) {
-            fail(c, "out of CPU memory");
+    uint32_t at = c->free_slot;
+    if (!at) {
+        if (c->count == SLOT_MASK) {
+            fail(c, "WebGPU object slots are exhausted");
             return 0;
         }
-        c->objects = p;
-        memset(c->objects + c->room, 0, (n - c->room) * sizeof *c->objects);
-        c->room = n;
+        if (c->count + 1 >= c->room) {
+            uint32_t n = c->room ? c->room * 2 : 128;
+            if (n > SLOT_MASK + 1)
+                n = SLOT_MASK + 1;
+            void *p = realloc(c->slots, n * sizeof *c->slots);
+            if (!p) {
+                fail(c, "out of CPU memory");
+                return 0;
+            }
+            c->slots = p;
+            memset(c->slots + c->room, 0, (n - c->room) * sizeof *c->slots);
+            c->room = n;
+        }
+        at = ++c->count;
+        c->slots[at].generation = 1;
+    } else {
+        c->free_slot = c->slots[at].next;
     }
     Object *o = calloc(1, sizeof *o);
     if (!o) {
+        c->slots[at].next = c->free_slot;
+        c->free_slot = at;
         fail(c, "out of CPU memory");
         return 0;
     }
     o->kind = kind;
-    c->objects[++c->count] = o;
-    return c->count;
+    o->refs = 1;
+    c->slots[at].value = o;
+    c->live++;
+    return c->slots[at].generation << SLOT_BITS | at;
 }
 static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, void *u, void *v) {
     Card *c = u;
@@ -89,11 +145,18 @@ static void on_error(WGPUDevice const *d, WGPUErrorType t, WGPUStringView m, voi
 }
 static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason r, WGPUStringView m, void *u, void *v) {
     Card *c = u;
+    if (c->closed)
+        return;
     c->lost = 1;
     fail(c, "device lost: %.*s", (int)m.length, m.data);
 }
 static void on_device(WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView m, void *u, void *v) {
     Card *c = u;
+    if (c->closed) {
+        if (d)
+            wgpuDeviceRelease(d);
+        return;
+    }
     if (s == WGPURequestDeviceStatus_Success) {
         c->device = d;
         c->queue = wgpuDeviceGetQueue(d);
@@ -106,6 +169,11 @@ static void on_device(WGPURequestDeviceStatus s, WGPUDevice d, WGPUStringView m,
 }
 static void on_adapter(WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView m, void *u, void *v) {
     Card *c = u;
+    if (c->closed) {
+        if (a)
+            wgpuAdapterRelease(a);
+        return;
+    }
     if (s != WGPURequestAdapterStatus_Success) {
         c->state = -1;
         fail(c, "request adapter: %.*s", (int)m.length, m.data);
@@ -280,12 +348,19 @@ static WGPUBlendState blend(uint32_t n) {
 }
 uint32_t sack_wgpu_create(uint32_t id, uint32_t kind, const uint32_t *w, size_t n, const uint8_t *data, size_t bytes) {
     Card *c = card(id);
-    if (!c || c->state != 1 || c->lost)
+    if (!c || c->state != 1 || c->lost) {
+        if (c)
+            fail(c, "the WebGPU device was closed or lost");
         return 0;
+    }
+    if (kind < BUFFER || kind > SURFACE) {
+        fail(c, "unknown WebGPU object kind %u", kind);
+        return 0;
+    }
     uint32_t before = c->errors, key = keep(c, kind);
     if (!key)
         return 0;
-    Object *o = c->objects[key];
+    Object *o = obj(c, key, kind);
     if (kind == BUFFER && n >= 2) {
         WGPUBufferDescriptor d = WGPU_BUFFER_DESCRIPTOR_INIT;
         d.size = (w[0] + 3ull) & ~3ull;
@@ -345,6 +420,7 @@ uint32_t sack_wgpu_create(uint32_t id, uint32_t kind, const uint32_t *w, size_t 
         Object *s = obj(c, w[0], SHADER);
         if (s) {
             o->vs = s;
+            s->refs++;
             WGPUComputePipelineDescriptor d = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
             d.compute.module = s->shader;
             d.compute.entryPoint = text(s->entry);
@@ -355,6 +431,8 @@ uint32_t sack_wgpu_create(uint32_t id, uint32_t kind, const uint32_t *w, size_t 
         if (vs && fs) {
             o->vs = vs;
             o->fs = fs;
+            vs->refs++;
+            fs->refs++;
             WGPUVertexBufferLayout slots[8];
             WGPUVertexAttribute attributes[32];
             size_t at = 14, a = 0, loc = 0;
@@ -434,13 +512,24 @@ uint32_t sack_wgpu_create(uint32_t id, uint32_t kind, const uint32_t *w, size_t 
     } else
         goto invalid;
     if (c->errors != before)
-        return 0;
+        goto failed;
+    if (kind == SURFACE) {
+        if (c->surface_count == 32) {
+            fail(c, "this WebGPU device already has 32 surfaces");
+            goto failed;
+        }
+        c->surfaces[c->surface_count++] = key;
+    }
     return key;
 invalid:
     fail(c, "unsupported or malformed WebGPU descriptor (kind %u)", kind);
+failed:
+    sack_wgpu_drop(id, kind, key);
     return 0;
 }
 static void release(Object *o) {
+    if (!o || --o->refs)
+        return;
     if (o->b)
         wgpuBufferRelease(o->b);
     if (o->view)
@@ -457,6 +546,9 @@ static void release(Object *o) {
         wgpuComputePipelineRelease(o->compute);
     if (o->surface)
         wgpuSurfaceRelease(o->surface);
+    release(o->vs);
+    release(o->fs);
+    release_signal(o->reading);
     free(o->entry);
     free(o);
 }
@@ -465,12 +557,27 @@ void sack_wgpu_drop(uint32_t id, uint32_t kind, uint32_t key) {
     if (!c)
         return;
     if (!kind) {
+        c->closed = 1;
         for (uint32_t i = 1; i <= c->count; i++)
-            if (c->objects[i])
-                release(c->objects[i]);
-        free(c->objects);
-        c->objects = NULL;
-        c->count = c->room = 0;
+            if (c->slots[i].value)
+                release(c->slots[i].value);
+        free(c->slots);
+        c->slots = NULL;
+        c->count = c->room = c->free_slot = c->live = c->surface_count = 0;
+        for (unsigned i = 0; i < 27; i++) {
+            if (c->blit_layouts[i])
+                wgpuBindGroupLayoutRelease(c->blit_layouts[i]);
+            if (c->blit_pipelines[i])
+                wgpuRenderPipelineRelease(c->blit_pipelines[i]);
+            c->blit_layouts[i] = NULL;
+            c->blit_pipelines[i] = NULL;
+        }
+        if (c->blit_sampler)
+            wgpuSamplerRelease(c->blit_sampler);
+        if (c->blit_shader)
+            wgpuShaderModuleRelease(c->blit_shader);
+        c->blit_sampler = NULL;
+        c->blit_shader = NULL;
         if (c->queue)
             wgpuQueueRelease(c->queue);
         if (c->device)
@@ -479,37 +586,76 @@ void sack_wgpu_drop(uint32_t id, uint32_t kind, uint32_t key) {
             wgpuAdapterRelease(c->adapter);
         if (c->instance)
             wgpuInstanceRelease(c->instance);
+        c->queue = NULL;
+        c->device = NULL;
+        c->adapter = NULL;
+        c->instance = NULL;
         c->state = -1;
+        c->lost = 1;
         return;
     }
     Object *o = obj(c, key, kind);
-    if (o) {
-        release(o);
-        c->objects[key] = NULL;
+    if (!o)
+        return;
+    if (kind == SURFACE) {
+        for (unsigned i = 0; i < c->surface_count; i++)
+            if (c->surfaces[i] == key) {
+                c->surfaces[i] = c->surfaces[--c->surface_count];
+                break;
+            }
+    }
+    release(o);
+    Slot *slot = &c->slots[key & SLOT_MASK];
+    slot->value = NULL;
+    c->live--;
+    if (slot->generation < MAX_GENERATION) {
+        slot->generation++;
+        slot->next = c->free_slot;
+        c->free_slot = key & SLOT_MASK;
     }
 }
 // Readback owns mapped staging until a ready ticket is taken.
 static void mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *u, void *v) {
-    Object *t = u;
-    t->state = s == WGPUMapAsyncStatus_Success ? 1 : -1;
+    ReadSignal *signal = u;
+    atomic_store_explicit(&signal->state, s == WGPUMapAsyncStatus_Success ? 1 : -1, memory_order_release);
+    release_signal(signal);
 }
+
+// Completion serials have no object-table entry and need no later collection.
 static void finished(WGPUQueueWorkDoneStatus s, WGPUStringView m, void *u, void *v) {
-    Object *t = u;
-    t->state = s == WGPUQueueWorkDoneStatus_Success ? 1 : -1;
+    Card *c = u;
+    if (s != WGPUQueueWorkDoneStatus_Success) {
+        fail(c, "submitted GPU work failed: %.*s", (int)m.length, m.data);
+        c->lost = 1;
+        return;
+    }
+    uint32_t serial = (uint32_t)(uintptr_t)v;
+    uint32_t before = atomic_load_explicit(&c->completed, memory_order_relaxed);
+    while (before < serial && !atomic_compare_exchange_weak_explicit(&c->completed, &before, serial,
+                                                                     memory_order_release, memory_order_relaxed)) {
+    }
 }
+
+static uint32_t completion(Card *c) {
+    if (c->submitted == COMPLETION - 1) {
+        fail(c, "the WebGPU completion counter is exhausted; reopen the device");
+        return 0;
+    }
+    uint32_t serial = ++c->submitted;
+    wgpuQueueOnSubmittedWorkDone(c->queue, (WGPUQueueWorkDoneCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous,
+                                                                           .callback = finished,
+                                                                           .userdata1 = c,
+                                                                           .userdata2 = (void *)(uintptr_t)serial});
+    return COMPLETION | serial;
+}
+
 static uint32_t submitted(Card *c, WGPUCommandEncoder e) {
     WGPUCommandBuffer b = wgpuCommandEncoderFinish(e, NULL);
     if (!b)
         return 0;
     wgpuQueueSubmit(c->queue, 1, &b);
     wgpuCommandBufferRelease(b);
-    uint32_t id = keep(c, TICKET);
-    if (id)
-        wgpuQueueOnSubmittedWorkDone(c->queue,
-                                     (WGPUQueueWorkDoneCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous,
-                                                                     .callback = finished,
-                                                                     .userdata1 = c->objects[id]});
-    return id;
+    return completion(c);
 }
 uint32_t sack_wgpu_read(uint32_t id, uint32_t kind, uint32_t key, const uint32_t *w, size_t n) {
     Card *c = card(id);
@@ -521,7 +667,15 @@ uint32_t sack_wgpu_read(uint32_t id, uint32_t kind, uint32_t key, const uint32_t
     uint32_t k = keep(c, TICKET);
     if (!k)
         return 0;
-    Object *t = c->objects[k];
+    Object *t = obj(c, k, TICKET);
+    t->reading = calloc(1, sizeof *t->reading);
+    if (!t->reading) {
+        fail(c, "out of CPU memory for a readback");
+        sack_wgpu_drop(id, TICKET, k);
+        return 0;
+    }
+    atomic_init(&t->reading->refs, 1);
+    atomic_init(&t->reading->state, 0);
     WGPUCommandEncoder e = wgpuDeviceCreateCommandEncoder(c->device, NULL);
     if (kind == 1) {
         t->size = w[1];
@@ -556,9 +710,10 @@ uint32_t sack_wgpu_read(uint32_t id, uint32_t kind, uint32_t key, const uint32_t
     wgpuCommandEncoderRelease(e);
     wgpuQueueSubmit(c->queue, 1, &b);
     wgpuCommandBufferRelease(b);
-    wgpuBufferMapAsync(
-        t->b, WGPUMapMode_Read, 0, d.size,
-        (WGPUBufferMapCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous, .callback = mapped, .userdata1 = t});
+    atomic_fetch_add_explicit(&t->reading->refs, 1, memory_order_relaxed);
+    wgpuBufferMapAsync(t->b, WGPUMapMode_Read, 0, d.size,
+                       (WGPUBufferMapCallbackInfo){
+                           .mode = WGPUCallbackMode_AllowSpontaneous, .callback = mapped, .userdata1 = t->reading});
     return k;
 }
 int32_t sack_wgpu_poll(uint32_t id, uint32_t key) {
@@ -568,13 +723,21 @@ int32_t sack_wgpu_poll(uint32_t id, uint32_t key) {
     wgpuDevicePoll(c->device, 0, NULL);
     if (!key)
         return 1;
+    if (key & COMPLETION) {
+        uint32_t serial = key & ~COMPLETION;
+        if (!serial || serial > c->submitted)
+            return -1;
+        return serial <= atomic_load_explicit(&c->completed, memory_order_acquire);
+    }
     Object *t = obj(c, key, TICKET);
-    return t ? t->state : -1;
+    return t && t->reading ? atomic_load_explicit(&t->reading->state, memory_order_acquire) : -1;
 }
 int32_t sack_wgpu_take(uint32_t id, uint32_t key, uint8_t *out, size_t count) {
     Card *c = card(id);
+    if (key & COMPLETION)
+        return sack_wgpu_poll(id, key) == 1 ? 0 : -1;
     Object *t = obj(c, key, TICKET);
-    if (!t || t->state != 1)
+    if (!t || !t->reading || atomic_load_explicit(&t->reading->state, memory_order_acquire) != 1)
         return -1;
     int32_t size = (int32_t)t->size;
     if (t->b) {
@@ -740,28 +903,43 @@ static void stretch(Recording *r, Object *from, Object *to, uint32_t smip, uint3
                        "n:u32)->O{var a=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));var "
                        "o:O;o.p=vec4f(a[n],0,1);o.uv=a[n]*vec2f(0.5,-0.5)+0.5;return o;} @fragment fn "
                        "fs(i:O)->@location(0) vec4f{return textureSampleLevel(t,s,i.uv,0);}";
-    WGPUShaderSourceWGSL source = {.chain.sType = WGPUSType_ShaderSourceWGSL, .code = text(code)};
-    WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    sd.nextInChain = &source.chain;
-    WGPUShaderModule shader = wgpuDeviceCreateShaderModule(r->c->device, &sd);
-    WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-    target.format = fmt(to->n[2]);
-    WGPUFragmentState f = WGPU_FRAGMENT_STATE_INIT;
-    f.module = shader;
-    f.entryPoint = text("fs");
-    f.targetCount = 1;
-    f.targets = &target;
-    WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    pd.vertex.module = shader;
-    pd.vertex.entryPoint = text("vs");
-    pd.fragment = &f;
-    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(r->c->device, &pd);
+    Card *c = r->c;
+    uint32_t target_format = to->n[2];
+    if (target_format >= 27) {
+        fail(c, "invalid blit target format");
+        return;
+    }
+    if (!c->blit_shader) {
+        WGPUShaderSourceWGSL source = {.chain.sType = WGPUSType_ShaderSourceWGSL, .code = text(code)};
+        WGPUShaderModuleDescriptor sd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        sd.nextInChain = &source.chain;
+        c->blit_shader = wgpuDeviceCreateShaderModule(c->device, &sd);
+    }
+    if (!c->blit_sampler) {
+        WGPUSamplerDescriptor ss = WGPU_SAMPLER_DESCRIPTOR_INIT;
+        ss.magFilter = ss.minFilter = WGPUFilterMode_Linear;
+        c->blit_sampler = wgpuDeviceCreateSampler(c->device, &ss);
+    }
+    if (!c->blit_pipelines[target_format]) {
+        WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+        target.format = fmt(target_format);
+        WGPUFragmentState f = WGPU_FRAGMENT_STATE_INIT;
+        f.module = c->blit_shader;
+        f.entryPoint = text("fs");
+        f.targetCount = 1;
+        f.targets = &target;
+        WGPURenderPipelineDescriptor pd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        pd.vertex.module = c->blit_shader;
+        pd.vertex.entryPoint = text("vs");
+        pd.fragment = &f;
+        c->blit_pipelines[target_format] = wgpuDeviceCreateRenderPipeline(c->device, &pd);
+        c->blit_layouts[target_format] = wgpuRenderPipelineGetBindGroupLayout(c->blit_pipelines[target_format], 0);
+    }
+    WGPURenderPipeline pipe = c->blit_pipelines[target_format];
+    WGPUSampler sampler = c->blit_sampler;
     WGPUTextureView a = view(from, smip, 0, 1), b = view(to, dmip, 0, 1);
-    WGPUSamplerDescriptor ss = WGPU_SAMPLER_DESCRIPTOR_INIT;
-    ss.magFilter = ss.minFilter = WGPUFilterMode_Linear;
-    WGPUSampler sampler = wgpuDeviceCreateSampler(r->c->device, &ss);
     WGPUBindGroupEntry entries[2] = {{.binding = 0, .textureView = a}, {.binding = 1, .sampler = sampler}};
-    WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(pipe, 0);
+    WGPUBindGroupLayout layout = c->blit_layouts[target_format];
     WGPUBindGroupDescriptor gd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     gd.layout = layout;
     gd.entryCount = 2;
@@ -781,18 +959,17 @@ static void stretch(Recording *r, Object *from, Object *to, uint32_t smip, uint3
     wgpuRenderPassEncoderEnd(pass);
     wgpuRenderPassEncoderRelease(pass);
     wgpuBindGroupRelease(set);
-    wgpuBindGroupLayoutRelease(layout);
-    wgpuSamplerRelease(sampler);
     wgpuTextureViewRelease(a);
     wgpuTextureViewRelease(b);
-    wgpuRenderPipelineRelease(pipe);
-    wgpuShaderModuleRelease(shader);
 }
 // Decode uploads in order, then retain submitted resources through WebGPU references.
 uint32_t sack_wgpu_submit(uint32_t id, const uint32_t *words, size_t count, const uint8_t *data, size_t bytes) {
     Card *c = card(id);
     if (!c || !c->device || c->lost)
         return 0;
+    wgpuDevicePoll(c->device, 0, NULL);
+    if (!count)
+        return completion(c);
     uint32_t before = c->errors;
     Recording r = {.c = c};
     r.encoder = wgpuDeviceCreateCommandEncoder(c->device, NULL);
@@ -957,12 +1134,14 @@ uint32_t sack_wgpu_submit(uint32_t id, const uint32_t *words, size_t count, cons
             wgpuRenderPassEncoderDrawIndexed(r.render, w[0], w[1], w[2], (int32_t)w[3], w[4]);
         else if (op == 17 && n == 4 && r.render && groups(&r)) {
             Object *b = obj(c, w[0], BUFFER);
-            if (b)
-                for (unsigned i = 0; i < w[2]; i++)
+            if (b) {
+                for (unsigned i = 0; i < w[2]; i++) {
                     if (w[1])
                         wgpuRenderPassEncoderDrawIndexedIndirect(r.render, b->b, w[3] + i * 20);
                     else
                         wgpuRenderPassEncoderDrawIndirect(r.render, b->b, w[3] + i * 16);
+                }
+            }
         } else if (op == 18 && n >= 2 && w[0] <= 16 && w[1] <= 16 && n == 2 + w[0] * 3 + w[1]) {
             for (unsigned i = 0; i < w[0]; i++) {
                 r.writes[i] = w[2 + 3 * i];
@@ -1019,8 +1198,8 @@ uint32_t sack_wgpu_submit(uint32_t id, const uint32_t *words, size_t count, cons
     wgpuCommandEncoderRelease(r.encoder);
     wgpuBufferRelease(r.upload);
     if (ticket)
-        for (unsigned i = 1; i <= c->count; i++) {
-            Object *s = c->objects[i];
+        for (unsigned i = 0; i < c->surface_count; i++) {
+            Object *s = lookup(c, c->surfaces[i], SURFACE);
             if (s && s->surface && s->n[10]) {
                 wgpuSurfacePresent(s->surface);
                 s->n[10] = 0;
@@ -1076,7 +1255,11 @@ uint32_t sack_wgpu_acquire(uint32_t id, uint32_t key, uint32_t *out, size_t coun
         return 0;
     }
     unsigned tid = keep(c, TEXTURE);
-    Object *t = c->objects[tid];
+    if (!tid) {
+        wgpuTextureRelease(next.texture);
+        return 0;
+    }
+    Object *t = obj(c, tid, TEXTURE);
     t->t = next.texture;
     t->n[0] = width;
     t->n[1] = height;

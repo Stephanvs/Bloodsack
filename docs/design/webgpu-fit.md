@@ -169,3 +169,43 @@ shader bytes and options, with generated files restored afterwards.
 
 After rebasing onto the concurrent renderer additions, the registry has 1,725,837 source bytes for 236 entries. The initial seven-package translation table above records the experiment base, before those four new renderer entries.
 Current lookup-key text after the rebase totals 3,868 UTF-8 bytes. Entry counts exclude each registry function's unknown-name fallback.
+
+## Native host lifetime and submission stress
+
+Released object slots are reused with a generation in the handle. A generation
+never wraps: a slot is retired when it reaches 32767, preserving refusal of stale
+handles. Completion-only tickets are monotonic queue serials with no object
+allocation or collection requirement. Present visits at most 32 registered
+surfaces rather than walking every resource slot. Blits retain one shader and
+sampler, with a pipeline and layout per target format. Close clears all native
+pointers; an abandoned asynchronous mapping retains a separate callback signal.
+
+The standalone `engine/wgpu/native_test.py` passed 100000 slot reuses within
+four slots and a capacity of 128, checked stale-handle refusal, verified the last
+mip's pixels, and checked repeated blit cache reuse. It also checked a pipeline
+after releasing its shader handle, an abandoned readback, and repeated queries
+after two closes. Four intentional mutations each failed: ignoring generations,
+rebuilding the blit pipeline, returning black blit pixels, and retaining the
+closed device pointer. The restored source passed. The four Blood wgpu tests
+also passed again, with both 2D comparisons still differing by zero bytes.
+
+Three GPU-scheduled samples each submitted 100000 real command buffers,
+copying four bytes into the same buffer. The first and last 10000 calls were
+timed in each sample, including nonblocking device polling. The table stayed at
+five slots, one live resource and capacity 128. First/last mean times in
+microseconds were 39.459/36.314, 35.527/44.280 and 46.717/57.429. Median times
+were 39.459/44.280 microseconds; the run-to-run variation does not establish a
+small timing difference, but removes the previous growth with submission count.
+These are CPU submission costs, not GPU rendering times or browser measurements.
+Repeating after adding error-count assertions gave 51.411/55.331,
+71.276/56.391 and 55.083/87.377 microseconds, with the same bounded counts.
+Across all six samples the medians are 49.064/55.861 microseconds. The timing
+variation calls for a quieter performance benchmark before claiming a small
+speed difference; the resource bounds are asserted on every sample.
+
+The experimental native host still limits a process to 31 opened device
+lifetimes and a device to 2147483647 completion serials. Slot generations are
+finite and retired slots eventually exhaust the 65535-slot table. These limits
+are explicit failures, not handle wraparound. General concurrent use of the
+host, cross-device ownership checks in the Blood adapter, and Linux window
+surfaces remain follow-up work.

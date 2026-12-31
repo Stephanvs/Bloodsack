@@ -50,3 +50,9 @@ Manual `Shader.wgsl` remains supported. Native DXIL and SPIR-V bytes are unchang
 
 Full verification remains for CI. The experiment's evidence and open gaps are
 in `docs/design/webgpu-fit.md`.
+
+`python engine/wgpu/native_test.py` checks the native host's slot generations,
+readback lifetime, mipmap pixels, blit cache and repeated close. `--stress` adds
+three runs of 100000 actual command-buffer submissions and reports the mean
+CPU submission time for the first and last 10000 of each run. Run timing through
+your team's GPU scheduler; this script does not reserve the GPU itself.
