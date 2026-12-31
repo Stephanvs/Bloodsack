@@ -13,6 +13,8 @@ assert(delivery && state, 'usage: node tools/web/prove.mjs DELIVERY NATIVE_STATE
 const root = resolve(delivery), expected = JSON.parse(readFileSync(state, 'utf8').split('\n')[0]);
 const samples = Number(sampleArg); assert(Number.isInteger(samples) && samples > 0 && samples <= 10);
 const graphicsProof = process.argv.includes('--gpu');
+const executable = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+if (!existsSync(executable)) throw Error('Headless browser not found. Set EDGE to the absolute path of Microsoft Edge or Chrome.');
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 let download = 0;
 const server = createServer((req, res) => {
@@ -69,8 +71,6 @@ const results = [];
 try {
   for (let sample = 0; sample < samples; sample++) {
     const profile = mkdtempSync(join(tmpdir(), 'sack-edge-')), beforeBytes = download;
-    const executable = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-    if (!existsSync(executable)) throw Error('Headless browser not found. Set EDGE to the absolute path of Microsoft Edge or Chrome.');
     const browser = spawn(executable, ['--headless=new', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--mute-audio', '--enable-unsafe-webgpu', ...(process.platform === 'win32' ? ['--use-angle=d3d11'] : []), 'about:blank'], { windowsHide: true, stdio: 'ignore' });
     let cdp, browserCdp;
     try {

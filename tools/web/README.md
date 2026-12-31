@@ -3,11 +3,11 @@
 Build a static page with the installed pinned Blood compiler, clang and wasm-ld:
 
 ```
-node tools/web/build.mjs swarm_web.main build/web/swarm
+blood run sack_tool.main -- build examples/swarm --web
 ```
 
-Serve that folder over HTTP or HTTPS. `examples/swarm_web` contains the small
-export wrapper; `examples/swarm/swarm.blood` is unchanged. The page handles the
+Serve `build/web/swarm` over HTTP or HTTPS. `sack build --web` generates its
+export wrapper in a copied workspace; `examples/swarm/swarm.blood` is unchanged. The page handles the
 frame loop and physical keyboard, mouse, touch and up to eight gamepads. Touch
 drags on the left move, and on the right aim and fire. Saves use a key scoped
 to the page and game. Web Audio starts on the first key or pointer press and

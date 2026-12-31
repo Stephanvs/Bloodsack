@@ -8,11 +8,14 @@ cd my_game
 sack run
 sack check
 sack pack
+sack build --web
 ```
 
 [The guide](../../docs/guide.md#from-nothing-to-a-running-game) says what is in a new game, in 2D and with `--3d`. `new` copies the engine into the project, so the game builds the same next year. It finds the engine in the working folder or above it, above the program, or where `BLOODSACK` says. The project notes that place in the file `.sack`, so `sack add` finds it again. Git ignores the file. On another computer, set `BLOODSACK`. `BLOOD` names the compiler when it is not on the `PATH`.
 
 The commands work on Windows and Linux. [Build SDL once on Linux](../../docs/linux.md); `run` then opens a window and `pack` makes an executable with SDL linked into it. The pack still carries SDL's licence.
+
+`sack build --web` makes `build/web/NAME`, a folder for any static HTTP server. It discovers the game's world and writes the browser exports in a copied workspace. Game source stays unchanged. `sack build examples/swarm --web --out build/site` selects an example and another output folder. Browser support is copied from the engine when needed. The current experimental painter uses shapes and placeholder sprites; see [browser support and its proof](../web/README.md).
 
 ## Is the game in order?
 
