@@ -1,0 +1,195 @@
+// From Bones, Copyright (c) 2026 spacemandev, MIT
+// Browser event, gamepad and gesture-started audio patterns adapted behind sack's frame seam.
+import { Simple2D } from './simple2d.mjs';
+
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const mouse = ['MouseLeft', 'MouseMiddle', 'MouseRight'];
+const padButtons = ['PadSouth', 'PadEast', 'PadWest', 'PadNorth', 'PadL1', 'PadR1', 'PadL2', 'PadR2', 'PadSelect', 'PadStart', 'PadL3', 'PadR3', 'PadUp', 'PadDown', 'PadLeft', 'PadRight'];
+
+export function keyButton(code) {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^(Digit[0-9]|F([1-9]|1[0-2]))$/.test(code)) return code;
+  if (/^(Shift|Control|Alt)(Left|Right)$/.test(code)) return code.replace(/Left|Right/, '');
+  return /^(Space|Enter|Escape|Tab|Backspace|ArrowUp|ArrowDown|ArrowLeft|ArrowRight)$/.test(code) ? code : null;
+}
+
+export function assetURL(path, base) {
+  if (!path || path.includes('\\') || path.startsWith('/') || path.includes(':') || path.includes('?') || path.includes('#')) throw Error('asset path must be relative to assets');
+  const parts = decodeURIComponent(path).split('/');
+  if (parts.some(x => !x || x === '.' || x === '..')) throw Error('asset path leaves assets');
+  const root = new URL('assets/', base), url = new URL(path, root);
+  if (!url.href.startsWith(root.href)) throw Error('asset path leaves assets');
+  return url;
+}
+
+export class Host {
+  constructor(canvas, { name = 'game', renderer = null, muted = false, storage } = {}) {
+    this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
+    this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
+    this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
+    this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
+    try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
+    catch (e) { this.problem(`could not read saves: ${e.message}`); }
+  }
+  problem(text) { this.problems.push(text); console.warn(text); }
+  bytes(p, n) { return new Uint8Array(this.exports.memory.buffer, p >>> 0, n >>> 0); }
+  text(p, n) { return decoder.decode(this.bytes(p, n)); }
+  imports() {
+    return { env: {
+      sack_web_message: (kind, p, n) => {
+        const text = this.text(p, n);
+        if (kind === 1) { this.renderer.draw(JSON.parse(text)); this.frames++; }
+        else if (kind === 2) this.save(JSON.parse(text));
+        else if (kind === 3) void this.fetchFile(JSON.parse(text));
+        else if (kind === 4) this.problem(text);
+        else if (kind === 6) this.snapshot = JSON.parse(text);
+      },
+      sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
+    } };
+  }
+  withBytes(values, fn) {
+    const allocated = [];
+    try {
+      const ranges = values.map(value => {
+        const bytes = typeof value === 'string' ? encoder.encode(value) : value;
+        if (!bytes.length) return [0, 0];
+        const p = this.exports.blood_alloc(bytes.length, 16) >>> 0;
+        if (!p) throw Error('wasm allocation failed');
+        allocated.push([p, bytes.length]); this.bytes(p, bytes.length).set(bytes);
+        return [p, bytes.length];
+      });
+      return fn(...ranges.flat());
+    } finally { if (!this.failed) for (const [p, n] of allocated) this.exports.blood_free(p, n); }
+  }
+  async load(url = './game.wasm', seed = 1n) {
+    this.renderer ||= await Simple2D.open(this.canvas);
+    const response = await fetch(url, { signal: this.abort.signal });
+    if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
+    const bytes = await response.arrayBuffer(); this.wasmBytes = bytes.byteLength;
+    const { instance } = await WebAssembly.instantiate(bytes, this.imports());
+    this.exports = instance.exports; this.exports.__wasm_call_ctors?.();
+    this.id = this.withBytes([JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))], (p, n) => this.exports.sack_web_open(seed, p, n));
+    if (!this.id) throw Error('could not start the game');
+    this.listen(); return this;
+  }
+  save(entries) {
+    for (const { key, text } of entries) this.saved.set(key, text);
+    try { this.storage?.setItem(this.storageKey, JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))); }
+    catch (e) { this.problem(`could not write saves: ${e.message}`); }
+  }
+  async fetchFile(want) {
+    let bytes = new Uint8Array(), why = '';
+    try {
+      let response;
+      if (want.baked) response = await fetch(assetURL(want.baked, location.href), { signal: this.abort.signal });
+      if (!response?.ok) response = await fetch(assetURL(want.path, location.href), { signal: this.abort.signal });
+      if (!response.ok) throw Error(`HTTP ${response.status}`);
+      bytes = new Uint8Array(await response.arrayBuffer());
+    } catch (e) { why = `could not fetch ${want.path}: ${e.message}`; }
+    if (!this.stopped) this.files.push({ ...want, bytes, why });
+  }
+  send(event) {
+    if (this.queue.length >= 4096) { this.queue = [{ kind: 'blur' }]; this.problem('too much input before a frame'); return; }
+    this.queue.push(event); this.inputCount++;
+  }
+  listen() {
+    const options = { signal: this.abort.signal };
+    const on = (target, name, fn, extra = {}) => target.addEventListener(name, fn, { ...options, ...extra });
+    const point = e => { const r = this.canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * this.canvas.width / r.width, y: (e.clientY - r.top) * this.canvas.height / r.height }; };
+    on(this.canvas, 'contextmenu', e => e.preventDefault());
+    on(window, 'keydown', e => {
+      void this.wake(); const button = keyButton(e.code);
+      if (button && !e.repeat && !this.keys.has(e.code)) { this.keys.add(e.code); this.send({ kind: 'down', button }); e.preventDefault(); }
+      if ([...e.key].length === 1 && !e.ctrlKey && !e.metaKey) this.send({ kind: 'typed', number: e.key.codePointAt(0) });
+    });
+    on(window, 'keyup', e => {
+      const button = keyButton(e.code); this.keys.delete(e.code);
+      if (button && ![...this.keys].some(code => keyButton(code) === button)) this.send({ kind: 'up', button });
+    });
+    on(window, 'blur', () => { this.keys.clear(); this.touches.clear(); this.send({ kind: 'blur' }); });
+    on(window, 'focus', () => this.send({ kind: 'focus' }));
+    on(document, 'visibilitychange', () => this.send({ kind: document.hidden ? 'blur' : 'focus' }));
+    on(this.canvas, 'pointerdown', e => {
+      void this.wake(); this.canvas.focus(); this.canvas.setPointerCapture(e.pointerId);
+      if (e.pointerType === 'touch') { const p = point(e); this.touches.set(e.pointerId, { ...p, side: p.x < this.canvas.width / 2 ? 'left' : 'right' }); this.send({ kind: 'touchstart', number: e.pointerId, ...p }); this.touchStick(e, p); }
+      else { this.send({ kind: 'pointer', ...point(e) }); if (mouse[e.button]) this.send({ kind: 'down', button: mouse[e.button] }); }
+    });
+    on(this.canvas, 'pointermove', e => {
+      if (e.pointerType === 'touch') { const p = point(e); this.send({ kind: 'touchmove', number: e.pointerId, ...p }); this.touchStick(e, p); }
+      else if (document.pointerLockElement === this.canvas) this.send({ kind: 'travel', x: e.movementX, y: e.movementY });
+      else this.send({ kind: 'pointer', ...point(e) });
+    });
+    const up = e => {
+      if (e.pointerType === 'touch') { const t = this.touches.get(e.pointerId); this.send({ kind: 'touchend', number: e.pointerId, ...point(e) }); if (t) { this.send({ kind: t.side, pad: 8 }); if (t.side === 'right') this.send({ kind: 'up', button: 'PadR2', pad: 8 }); } this.touches.delete(e.pointerId); }
+      else if (mouse[e.button]) this.send({ kind: 'up', button: mouse[e.button] });
+    };
+    on(this.canvas, 'pointerup', up); on(this.canvas, 'pointercancel', up);
+    on(this.canvas, 'wheel', e => { this.send({ kind: 'scroll', y: -e.deltaY / 100 }); e.preventDefault(); }, { passive: false });
+  }
+  touchStick(e, p) {
+    const t = this.touches.get(e.pointerId); if (!t) return;
+    const dx = (p.x - t.x) / 60, dy = (t.y - p.y) / 60, length = Math.max(1, Math.hypot(dx, dy));
+    this.send({ kind: t.side, x: dx / length, y: dy / length, pad: 8 });
+    if (t.side === 'right') this.send({ kind: 'down', button: 'PadR2', pad: 8 });
+  }
+  pollPads(pads = navigator.getGamepads?.() || []) {
+    const now = new Set();
+    for (const pad of pads) {
+      if (!pad || pad.index >= 8) continue;
+      const number = pad.index + 1; now.add(number);
+      const old = this.pads.get(number);
+      if (!old) this.send({ kind: 'padadded', pad: number });
+      const buttons = padButtons.map((_, i) => !!pad.buttons[i]?.pressed);
+      buttons.forEach((value, i) => { if (value !== (old?.buttons[i] || false)) this.send({ kind: value ? 'down' : 'up', button: padButtons[i], pad: number }); });
+      const axes = [0, 1, 2, 3].map(i => Math.abs(pad.axes[i] || 0) > .15 ? pad.axes[i] : 0);
+      for (const [kind, offset] of [['left', 0], ['right', 2]]) if (!old || axes[offset] !== old.axes[offset] || axes[offset + 1] !== old.axes[offset + 1]) this.send({ kind, x: axes[offset], y: -axes[offset + 1], pad: number });
+      this.pads.set(number, { buttons, axes });
+    }
+    for (const number of this.pads.keys()) if (!now.has(number)) { this.send({ kind: 'padremoved', pad: number }); this.pads.delete(number); }
+  }
+  async wake() {
+    if (!globalThis.AudioContext) return;
+    this.audio ||= new AudioContext({ sampleRate: 48000 });
+    if (!this.gain) { this.gain = this.audio.createGain(); this.gain.gain.value = this.muted ? 0 : 1; this.gain.connect(this.audio.destination); }
+    if (this.audio.state === 'suspended') await this.audio.resume();
+  }
+  samples(values, channels, volume, pan, pitch) {
+    if (this.audio?.state !== 'running' || !values.length) return;
+    if (this.nextAudio > this.audio.currentTime + .25) return;
+    const frames = Math.floor(values.length / channels), buffer = this.audio.createBuffer(channels, frames, 48000);
+    for (let c = 0; c < channels; c++) { const to = buffer.getChannelData(c); for (let i = 0; i < frames; i++) to[i] = values[i * channels + c]; }
+    const source = this.audio.createBufferSource(), gain = this.audio.createGain(), balance = this.audio.createStereoPanner();
+    source.buffer = buffer; source.playbackRate.value = pitch; gain.gain.value = volume; balance.pan.value = pan;
+    source.connect(gain); gain.connect(balance); balance.connect(this.gain);
+    const when = channels === 2 ? Math.max(this.audio.currentTime, this.nextAudio || 0) : this.audio.currentTime;
+    source.start(when); if (channels === 2) this.nextAudio = when + frames / 48000 / pitch;
+    source.onended = () => { source.disconnect(); gain.disconnect(); balance.disconnect(); };
+  }
+  step(ns = 16666667n) {
+    if (this.stopped) return false;
+    try {
+      this.pollPads();
+      for (const f of this.files.splice(0)) this.withBytes([f.path, f.baked || '', f.bytes, f.why], (...args) => this.exports.sack_web_file(this.id, ...args, f.look ? 1 : 0));
+      if (this.queue.length) this.withBytes([JSON.stringify(this.queue.splice(0))], (p, n) => { if (!this.exports.sack_web_events(this.id, p, n)) throw Error('game refused input'); });
+      const code = this.exports.sack_web_frame(this.id, ns, this.canvas.width, this.canvas.height);
+      if (!code) throw Error('game handle is invalid');
+      if (code === 2) this.close();
+      return code === 1;
+    } catch (e) { this.failed = true; this.close(); throw e; }
+  }
+  inspect() { this.exports.sack_web_inspect(this.id); return this.snapshot; }
+  start() {
+    let before;
+    const frame = now => {
+      try { const ns = before === undefined ? 16666667n : BigInt(Math.max(0, Math.round((now - before) * 1e6))); before = now; if (this.step(ns)) this.animation = requestAnimationFrame(frame); }
+      catch (e) { this.problem(e.message); document.querySelector('#status').textContent = e.message; }
+    };
+    this.animation = requestAnimationFrame(frame);
+  }
+  close() {
+    if (this.stopped) return;
+    this.stopped = true; cancelAnimationFrame(this.animation); this.abort.abort();
+    if (!this.failed && this.id) this.exports.sack_web_close(this.id);
+    void this.audio?.close(); this.renderer?.close?.();
+  }
+}

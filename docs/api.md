@@ -46,6 +46,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`vgeo`](../engine/vgeo/package.blood) | Virtualized geometry on the GPU: scenes of hundreds of millions of triangles, drawn with as much detail as the screen can show | [list](../engine/vgeo/api.md) |
 | [`vorbis`](../engine/vorbis/package.blood) | Decodes OGG Vorbis files in plain Blood | [list](../engine/vorbis/api.md) |
 | [`vulkan`](../engine/vulkan/package.blood) | The engine's own Vulkan backend for `engine/gpu` | [list](../engine/vulkan/api.md) |
+| [`web`](../engine/web/package.blood) | A browser host | [list](../engine/web/api.md) |
 | [`worlds`](../engine/worlds/package.blood) | Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming | [list](../engine/worlds/api.md) |
 
 `blood show phys3.Body` prints one type or function with its comment, and `blood map --sig engine/phys3` the

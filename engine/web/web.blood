@@ -1,0 +1,150 @@
+/// The browser drives one frame at a time. No game hook knows which host called it.
+namespace web
+
+/// Answered by host.mjs. Every byte range is borrowed only until the call returns.
+pub extern service Browser {
+    fn message(kind: u32, bytes: [u8]) = "sack_web_message";
+    fn samples(samples: [f32], channels: u32, volume: f32, pan: f32, pitch: f32) = "sack_web_samples";
+}
+
+priv struct Session<G> {
+    game: sack.Sim<G>
+    events: Vec<sack.InputEvent> = []
+    files: Vec<sack.File> = []
+    heard: sack.HeardAs = sack.HeardAs.new()
+}
+
+/// An event from the page. Coordinates are canvas pixels, and pad numbers count from one.
+@derive(std.Json)
+pub struct Event {
+    pub kind: str
+    pub button: Option<sack.Button> = .None
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub number: u32 = 0
+    pub pad: u8 = 0
+}
+
+/// Turns browser messages into the engine's input. Unknown event names are refused.
+pub fn input(events: Vec<Event>) -> Vec<sack.InputEvent> fails { std.Malformed } {
+    let out: Vec<sack.InputEvent> = []
+    if events.len() > 4096 { fail std.Malformed { at: 0 } }
+    for e in events {
+        out.push(.From(if e.pad == 0 { .Keys(1) } else { .Pad(e.pad) }))
+        match e.kind {
+            "down" => { if e.button is .Some(b) { out.push(.Down(b)) } else { fail std.Malformed { at: 0 } } }
+            "up" => { if e.button is .Some(b) { out.push(.Up(b)) } else { fail std.Malformed { at: 0 } } }
+            "pointer" => out.push(.Pointer(math.Vec2.new(e.x, e.y)))
+            "travel" => out.push(.Travel(math.Vec2.new(e.x, e.y)))
+            "scroll" => out.push(.Scroll(e.y))
+            "left" => out.push(.Stick { side: .Left, value: math.Vec2.new(e.x, e.y) })
+            "right" => out.push(.Stick { side: .Right, value: math.Vec2.new(e.x, e.y) })
+            "typed" => out.push(.Typed(e.number))
+            "touchstart" => out.push(.Touch { finger: e.number, phase: .Began, at: math.Vec2.new(e.x, e.y) })
+            "touchmove" => out.push(.Touch { finger: e.number, phase: .Moved, at: math.Vec2.new(e.x, e.y) })
+            "touchend" => out.push(.Touch { finger: e.number, phase: .Ended, at: math.Vec2.new(e.x, e.y) })
+            "blur" => out.push(.FocusLost)
+            "focus" => out.push(.FocusGained)
+            "padadded" => out.push(.PadAdded)
+            "padremoved" => out.push(.PadRemoved)
+            _ => fail std.Malformed { at: 0 }
+        }
+    }
+    out
+}
+
+/// Starts a game with the page's saved entries. The opaque handle belongs to this wasm instance.
+pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8]) -> u64 {
+    let entries = std.json.decode<Vec<sack.SaveEntry>>(std.text.from_utf8_slice(saves) ?? "[]") ?? []
+    let game = sack.headless<G>(seed: seed, saves: entries)
+    match std.hot.try_box_new(Session { game }) { .Ok(id) => id, .Err(_) => 0 }
+}
+
+/// Queues a batch of input for the next frame. 0 refuses the entire batch, 1 accepts it.
+pub fn events<G: sack.Game + sack.World + std.Storable>(id: u64, bytes: [u8]) -> u32 {
+    let text = std.text.from_utf8_slice(bytes) ?? { return 0 }
+    let parsed = std.json.decode<Vec<Event>>(text) ?? { return 0 }
+    let got = input(parsed) ?? { return 0 }
+    let accepted = std.hot.try_with_box_mut<Session<G>, ()>(id) { mut s => s.events.append_move(got.clone()) }
+    if accepted is .Some(_) { 1 } else { 0 }
+}
+
+/// A fetch result, including a failure, arrives as part of the next frame.
+pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked: [u8], bytes: [u8], why: [u8], look: u32) -> u32 {
+    let name = std.text.from_utf8_slice(path) ?? { return 0 }
+    let form = std.text.from_utf8_slice(baked) ?? { return 0 }
+    let reason = std.text.from_utf8_slice(why) ?? { return 0 }
+    let want = sack.FileWant { path: name.clone(), baked: form.clone(), look: look != 0 }
+    let answer = sack.answer_to(want, sack.File { path: name, baked: form, bytes: bytes.to_vec(), why: reason })
+    let accepted = std.hot.try_with_box_mut<Session<G>, ()>(id) { mut s => s.files.push(answer.clone()) }
+    if accepted is .Some(_) { 1 } else { 0 }
+}
+
+/// Advances and presents one frame. 0 is an invalid handle, 1 continues, 2 ends the game.
+pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser } {
+    let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
+    s.game.cx.recycle(mut s.game.scene)
+    let incoming = sack.FrameIn { elapsed_ns: ns, view: math.Vec2.new(width, height), events: std.mem.take(mut s.events), files: std.mem.take(mut s.files) }
+    let out = sack.advance(mut s.game.world, mut s.game.cx, incoming)
+    present(mut s.heard, out)
+    s.game.scene = out.scene
+    let code: u32 = if out.last { 2 } else { 1 }
+    let _ = std.hot.try_box_put(id, move s)
+    code
+}
+
+/// Sends the complete state to the page's inspector, outside the game's hooks.
+pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser } {
+    let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
+    Browser.message(6, std.bytes.of_str(sack.dump(s.game.world, s.game.cx)))
+    let _ = std.hot.try_box_put(id, move s)
+    1
+}
+
+/// Releases this game's world. Call before discarding an instance that has not trapped.
+pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool { std.hot.try_box_drop<Session<G>>(id) }
+
+@derive(std.Json)
+priv struct Want { path: str, baked: str, look: bool }
+
+fn present(mut heard: sack.HeardAs, out: sack.FrameOut) needs { Browser } {
+    Browser.message(1, std.bytes.of_str(picture(out.scene)))
+    if !out.saves.is_empty() { Browser.message(2, std.bytes.of_str(std.json.encode(out.saves))) }
+    for w in out.wants { Browser.message(3, std.bytes.of_str(std.json.encode(Want { path: w.path.clone(), baked: w.baked.clone(), look: w.look }))) }
+    for p in out.problems { Browser.message(4, std.bytes.of_str("$p")) }
+    let samples = heard.hear(out)
+    heard.finish(mut samples)
+    if !samples.is_empty() { Browser.samples(samples, 2, 1.0, 0.0, 1.0) }
+    for cue in out.cues {
+        if sack.make_sound(cue.sound) is .Some(samples) {
+            Browser.samples(samples, 1, cue.volume * heard.effects_at(1.0), cue.pan, cue.pitch)
+        } else {
+            Browser.message(4, std.bytes.of_str("web: sound `${cue.sound.path}` is not loaded"))
+        }
+    }
+}
+
+// The temporary 2D painter has one JSON boundary. Replacing it leaves input, files and game state alone.
+@derive(std.Json)
+priv struct Paint { kind: str, image: str = "", x: f32, y: f32, w: f32, h: f32, angle: f32, color: Vec<f32> }
+@derive(std.Json)
+priv struct Label { text: str, anchor: str, size: f32, color: Vec<f32> }
+@derive(std.Json)
+priv struct Picture { background: Vec<f32>, draws: Vec<Paint>, labels: Vec<Label> }
+
+fn rgba(c: sack.Color) -> Vec<f32> { [c.r, c.g, c.b, c.a] }
+fn picture(scene: sack.Scene) -> str {
+    let draws: Vec<Paint> = []
+    for d in scene.draws2 {
+        let p = scene.camera.to_view(d.pos)
+        let (kind, image, half): (str, str, math.Vec2) = match d.look {
+            .Image(i) => ("image", scene.images[i.to_u64()].path.clone(), math.Vec2.new(16.0, 16.0))
+            .Shape(s) => (if s.round { "circle" } else { "rect" }, "", s.half)
+            .Text(_) => { continue }
+        }
+        draws.push(Paint { kind, image, x: p.x, y: p.y, w: half.x * 2.0 * d.scale.x * scene.camera.zoom, h: half.y * 2.0 * d.scale.y * scene.camera.zoom, angle: 0.0 - d.rotation, color: rgba(d.color) })
+    }
+    let labels: Vec<Label> = []
+    for l in scene.ui.labels { labels.push(Label { text: l.text.clone(), anchor: "${l.how.at}", size: l.how.size, color: rgba(l.how.color) }) }
+    std.json.encode(Picture { background: rgba(scene.background), draws, labels })
+}
