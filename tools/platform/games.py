@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 GAMES = (
     ("swarm", "first_light.cli.swarm.main", []),
     ("harbour", "harbour.main", []),
-    ("cube", "first_light.cli.main", ["--size", "320x180", "--backend", "vulkan"]),
+    ("cube", "first_light.cli.main", ["--size", "320x180"]),
 )
 
 
@@ -122,7 +122,7 @@ def compare(actual, reference):
 def capture(output, against=None, window=False):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, SDL_GPU_DRIVER="vulkan", SDL_AUDIO_DRIVER="dummy")
+    env = dict(os.environ, SDL_GPU_DRIVER="metal" if sys.platform == "darwin" else "vulkan", SDL_AUDIO_DRIVER="dummy")
     if sys.platform.startswith("linux"):
         env["SDL_VIDEODRIVER"] = "offscreen"
     results = {}
@@ -130,6 +130,8 @@ def capture(output, against=None, window=False):
         exe = output / (name + (".exe" if os.name == "nt" else ""))
         subprocess.run(["blood", "build", entry, "-o", str(exe)], cwd=ROOT, check=True, env=env)
         picture = output / f"{name}.png"
+        if name == "cube" and sys.platform != "darwin":
+            extra = [*extra, "--backend", "vulkan"]
         words = [str(exe), "--offscreen", "--frames", "3", "--png", str(picture), *extra]
         subprocess.run(words, cwd=ROOT, check=True, env=env, timeout=60)
         width, height, rgb = png(picture)
@@ -144,9 +146,10 @@ def capture(output, against=None, window=False):
         # A visible run must be explicitly requested. Use the actual display driver, never force one.
         env.pop("SDL_VIDEODRIVER", None)
         cube = output / ("cube.exe" if os.name == "nt" else "cube")
-        subprocess.run([str(cube), "--frames", "2", "--size", "320x180", "--backend", "vulkan"],
+        extra = [] if sys.platform == "darwin" else ["--backend", "vulkan"]
+        subprocess.run([str(cube), "--frames", "2", "--size", "320x180", *extra],
                        cwd=ROOT, check=True, env=env, timeout=20)
-        print("PASS Vulkan presentation: 320x180, 2 frames", flush=True)
+        print("PASS desktop presentation: 320x180, 2 frames", flush=True)
     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
 

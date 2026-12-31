@@ -1,9 +1,10 @@
 /// SDL's GPU API as the engine's GPU contract.
 namespace platform
 
-/// The shader formats this package can hand over: SPIR-V and DXIL.
+/// The shader formats this package can hand over: SPIR-V, DXIL and optional Metal source.
 const SPIRV: u32 = 2
 const DXIL: u32 = 8
+const MSL: u32 = 16
 
 /// Gives the GPU a window to draw in. The picture takes linear light where the system allows it, like
 /// every `Srgb` texture. With `vsync` a frame waits for the display.
@@ -56,7 +57,7 @@ pub layer SdlDriver: gpu.Driver, Cards needs { Sdl, SdlGpu } {
         }
         // The words of an earlier loss must not be taken for a new one.
         let _ = Sdl.clear_error()
-        let .Some(d) = SdlGpu.create_device(SPIRV | DXIL, how.debug, name) else { fail refused("open the GPU") }
+        let .Some(d) = SdlGpu.create_device(SPIRV | DXIL | (if std.os.macos() { MSL } else { 0 }), how.debug, name) else { fail refused("open the GPU") }
         // Memory that the card writes and the processor reads: `answers` asks it.
         let proof = SdlGpu.create_transfer(d, RawBufferSpec { usage: 1, size: 16, props: 0 })
         lay_by(d)
@@ -159,14 +160,15 @@ pub layer SdlDriver: gpu.Driver, Cards needs { Sdl, SdlGpu } {
     fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } { of(device, make_graphics(RawDevice { raw: low(device) }, spec)?) }
     fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } {
         let d = RawDevice { raw: low(device) }
-        let code: [u8] = if takes_dxil(d) { shader.dxil } else { shader.spirv }
+        let format = shader_format(d)
+        let code = shader_bytes(shader, format)?
         let lent = lend_code(code)?
         defer Sdl.free(lent)
-        let entry = lend_code(b"main")?
+        let entry = if format == MSL { lend_code(shader.name)? } else { lend_code(b"main")? }
         defer Sdl.free(entry)
         let spec = RawComputeSpec {
             code_size: std.ffi.CSize.from_u64(code.len()), code: lent, entry
-            format: if takes_dxil(d) { DXIL } else { SPIRV }
+            format
             samplers: shader.samplers, read_textures: shader.textures, read_buffers: shader.buffers
             write_textures: shader.write_textures, write_buffers: shader.write_buffers, uniforms: shader.uniforms
             threads_x: shader.threads[0], threads_y: shader.threads[1], threads_z: shader.threads[2]
@@ -429,7 +431,19 @@ priv fn region_of(t: gpu.Texture, mip: u32, slice: u32, top: u32, rows: u32) -> 
 /// The contract's error with SDL's own message.
 priv fn no(what: str) -> gpu.Error needs { Sdl } { gpu.Error { what: what.clone(), why: Sdl.error().to_str() ?? "(not UTF-8)" } }
 
-priv fn takes_dxil(d: RawDevice) -> bool needs { SdlGpu } { SdlGpu.device_formats(d) & DXIL != 0 }
+priv fn shader_format(d: RawDevice) -> u32 needs { SdlGpu } {
+    let formats = SdlGpu.device_formats(d)
+    if formats & DXIL != 0 { DXIL } else if formats & MSL != 0 { MSL } else { SPIRV }
+}
+
+priv fn shader_bytes(s: gpu.Shader, format: u32) -> [u8] fails { gpu.Error } {
+    if format == DXIL { return s.dxil }
+    if format == MSL {
+        if s.msl.is_empty() { fail gpu.Error { what: "load ${s.name}", why: if s.msl_why.is_empty() { "it has no Metal source. Run `python3 tools/shaders/metal.py --write` before building on a Mac" } else { s.msl_why.clone() } } }
+        return s.msl
+    }
+    s.spirv
+}
 
 priv fn lend_code(data: [u8]) -> Address needs { Sdl } fails { gpu.Error } { lend(data) catch { Error { what, why } => fail gpu.Error { what, why } } }
 
@@ -524,15 +538,16 @@ priv fn make_graphics(d: RawDevice, spec: gpu.GraphicsSpec) -> u64 needs { Sdl, 
 
 priv fn load_shader(d: RawDevice, s: gpu.Shader) -> RawShader needs { Sdl, SdlGpu } fails { gpu.Error } {
     if s.stage == gpu.Stage.Compute { fail gpu.Error { what: "load ${s.name}", why: "a compute shader cannot draw" } }
-    let code: [u8] = if takes_dxil(d) { s.dxil } else { s.spirv }
+    let format = shader_format(d)
+    let code = shader_bytes(s, format)?
     let lent = lend_code(code)?
     defer Sdl.free(lent)
     // slangc names every SPIR-V entry point `main`. Direct3D 12 ignores the name.
-    let entry = lend_code(b"main")?
+    let entry = if format == MSL { lend_code(s.name)? } else { lend_code(b"main")? }
     defer Sdl.free(entry)
     let spec = RawShaderSpec {
         code_size: std.ffi.CSize.from_u64(code.len()), code: lent, entry
-        format: if takes_dxil(d) { DXIL } else { SPIRV }
+        format
         stage: if s.stage == gpu.Stage.Vertex { 0 } else { 1 }
         samplers: s.samplers, storage_textures: s.textures, storage_buffers: s.buffers, uniforms: s.uniforms
         props: 0

@@ -18,3 +18,7 @@ The tool compiles with `-fp-mode precise`, which forbids the driver to regroup a
 A compute shader that casts rays can have a second half for cards that answer rays themselves. When its source, or a file that it includes, names `RAYS_HARDWARE`, the tool compiles it once more with that defined, for Vulkan alone, and `gpu.Shader.rays` holds the result. Both halves declare the same resources in the same slots. Where the first has the buffer with its trees, the second has a `RaytracingAccelerationStructure`. The backend takes the second half when a ray scene is bound there.
 
 Put shaders that only tests use in a file named `*_tests.slang`. They go to `shaders_tests.blood`, which builds leave out.
+
+## Metal preparation
+
+`python3 tools/shaders/metal.py PACKAGE...` optionally emits Slang Metal source into `.scratch/metal`. `--write` updates the generated Blood files before a Mac build, preserving their DXIL, SPIR-V and WGSL. It uses SDL's Metal resource order and keeps each translation refusal in `msl_why`. Normal generation removes these additions, so rerun the step afterwards. No generated Metal data is committed. This path has never run on a Mac; [the preparation page](../../docs/macos.md) lists its limits.
