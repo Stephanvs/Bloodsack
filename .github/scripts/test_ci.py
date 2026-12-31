@@ -1,5 +1,6 @@
 """Small failure-path checks for the CI gate, with no compiler or network needed."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -23,9 +24,48 @@ coverage = module("coverage", "docs/design/test_coverage.py")
 installer = module("installer", ".github/scripts/install_blood.py")
 slang = module("slang_installer", ".github/scripts/install_slang.py")
 layer_state = module("layer_state", "docs/design/layer_state.py")
+windows_tools = module("windows_tools", ".github/scripts/windows_tools.py")
+windows_vulkan = module("windows_vulkan", ".github/scripts/windows_vulkan.py")
 
 
 class GateTests(unittest.TestCase):
+    def test_archive_query_is_not_part_of_the_cached_filename(self):
+        data = b"verified runtime archive fixture"
+        expected = hashlib.sha256(data).hexdigest()
+        def fetched(args, **kwargs):
+            Path(args[args.index("--output") + 1]).write_bytes(data)
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(windows_vulkan, "find_tool", return_value="curl.exe"), patch.object(windows_vulkan.subprocess, "run", side_effect=fetched) as fetch, contextlib.redirect_stdout(io.StringIO()):
+                path = windows_vulkan.download("https://github.com/KhronosGroup/Vulkan-Loader/archive/example.tar.gz?cache=test", expected, Path(folder))
+            self.assertEqual(path.name, "example.tar.gz")
+            self.assertEqual(path.read_bytes(), data)
+            self.assertIn("?cache=test", fetch.call_args.args[0][-1])
+            self.assertNotIn("--user-agent", fetch.call_args.args[0])
+            self.assertNotIn("-A", fetch.call_args.args[0])
+            path.write_bytes(b"corrupt cached archive")
+            with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+                windows_vulkan.download("https://github.com/KhronosGroup/Vulkan-Loader/archive/example.tar.gz?cache=test", expected, Path(folder))
+
+    def test_windows_tool_exports_preserve_drive_letters_and_spaces(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "runner env.txt"
+            with patch.dict(os.environ, {"GITHUB_ENV": str(target)}), patch.object(windows_tools, "find_tool", side_effect=lambda name: f"D:\\a\\Proof tools\\{name}.exe"), patch.object(windows_tools.subprocess, "check_output", return_value="Tool version\n") as run, contextlib.redirect_stdout(io.StringIO()):
+                windows_tools.main()
+            self.assertIn("BLOOD_CC=D:\\a\\Proof tools\\clang.exe\n", target.read_text())
+            self.assertEqual(run.call_args_list[1].args[0], ["D:\\a\\Proof tools\\lld-link.exe", "--version"])
+
+    def test_missing_windows_tool_has_a_named_failure(self):
+        with patch.dict(os.environ, {name: "" for name in windows_tools.ENV.values()}), patch.object(windows_tools.shutil, "which", return_value=None), patch.object(windows_tools.Path, "is_file", return_value=False):
+            with self.assertRaisesRegex(SystemExit, "7z: not found"):
+                windows_tools.find_tool("7z")
+
+    def test_loader_audit_rejects_runtime_imports_and_wrong_architecture(self):
+        reports = [("Machine: IMAGE_FILE_MACHINE_AMD64\n  Name: VCRUNTIME140.dll\n", "optional VC runtime"), ("Machine: IMAGE_FILE_MACHINE_I386\n  Name: KERNEL32.dll\n", "not x86-64")]
+        for report, reason in reports:
+            with patch.object(windows_vulkan, "find_tool", return_value="llvm-readobj.exe"), patch.object(windows_vulkan.subprocess, "check_output", return_value=report):
+                with self.assertRaisesRegex(SystemExit, reason):
+                    windows_vulkan.audit_loader(Path("fixture.dll"))
+
     def test_layer_guard_catches_state_but_accepts_method_locals_records_and_shader_text(self):
         source = '''// layer Comment { let ignored: u64 = 1; }
 const SHADER: str = r#"layer Shader { let ignored: bool = true; }"#

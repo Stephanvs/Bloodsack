@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from windows_tools import find_tool
 
 
 RUNTIMES = ("VCRUNTIME140.dll", "VCRUNTIME140_1.dll")
@@ -21,7 +22,7 @@ def run(args, cwd, env=None, expected=0):
 
 
 def imports(path):
-    text = subprocess.check_output(["llvm-readobj", "--coff-imports", str(path)], text=True)
+    text = subprocess.check_output([find_tool("llvm-readobj"), "--coff-imports", str(path)], text=True)
     return re.findall(r"^\s+Name: (\S+)\s*$", text, re.M)
 
 
@@ -49,10 +50,10 @@ def prove(program, loader, icd, work):
         audit(icd.parent / "vulkan_lvp.dll")
         shutil.copyfile(loader, packed / "vulkan-1.dll")
         (root / "poison.c").write_text("void bloodsack_runtime_blocker(void) {}\n")
-        run([os.environ.get("BLOOD_CC", "clang"), "-c", "poison.c", "-o", "poison.obj"], root)
-        run(["lld-link", "/dll", "/noentry", "/nodefaultlib", "/export:bloodsack_runtime_blocker", "/out:blocker.dll", "poison.obj"], root)
+        run([find_tool("clang"), "-c", "poison.c", "-o", "poison.obj"], root)
+        run([find_tool("lld-link"), "/dll", "/noentry", "/nodefaultlib", "/export:bloodsack_runtime_blocker", "/out:blocker.dll", "poison.obj"], root)
         (root / "control.c").write_text("__declspec(dllimport) void __C_specific_handler(void);\nint main(void) { void (*volatile imported)(void) = __C_specific_handler; return imported ? 0 : 1; }\n")
-        run([os.environ.get("BLOOD_CC", "clang"), "control.c", "-fuse-ld=lld", "-fms-runtime-lib=dll", "-o", "control.exe"], root)
+        run([find_tool("clang"), "control.c", "-fuse-ld=lld", "-fms-runtime-lib=dll", "-o", "control.exe"], root)
         if "VCRUNTIME140.dll" not in imports(root / "control.exe"):
             raise SystemExit("negative control has lost its VC runtime dependency")
         run([root / "control.exe"], root)
