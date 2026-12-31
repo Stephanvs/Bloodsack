@@ -13,26 +13,26 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Game structure | Entities, components in stores, systems as plain functions, modules, events, states, parents and children, one world for each game | Two systems of one game side by side on several threads. A module can do heavy work of its own on them |
 | Frame loop | Steps of a sixtieth of a second, whatever the display does, and pictures between two steps, so that everything moves evenly at 50 pictures a second and at 144. The same input gives the same run on every computer | Nothing that we know of |
 | Saves | A player's progress survives a new version of the game. A whole run is kept and goes on | A run that goes on after the game has changed |
-| Window and input | Windows, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | Linux and macOS windows. A picture for each player in one window. In work |
+| Window and input | Windows, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | Linux and macOS windows |
 | Graphics card | A contract of the engine's own, a simulator for tests, and a checker that explains mistakes. Direct3D 12 and Vulkan through SDL. `engine/vulkan` on its own, with rays that the card answers | `engine/vulkan` under Vulkan's validation layer. Screens with a high range |
-| 2D | Sprites, shapes, text, particles, tile maps, four ways to blend, lamps with soft shadows | Light that bounces in 2D. In work. Shaders of a game's own for sprites |
-| 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. A game adds passes with a layer | Virtual geometry in the same frame |
-| Light | Many lamps with soft shadows, light that bounces, coloured light through glass, nothing baked | Exact light after the first bounce in small rooms. Mirror images of what is not on the screen |
+| 2D | Sprites, shapes, text, particles, tile maps, four ways to blend, lamps with soft shadows, a part of the window for each of up to four players | Light that bounces in 2D. Shaders of a game's own for sprites |
+| 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. Models that are far away have fewer triangles by themselves. A part of the window for each player. A game adds passes with a layer | Virtual geometry in the same frame |
+| Light | Many lamps with soft shadows, light that bounces, the glow of a door on a rough floor, coloured light through glass, nothing baked | Exact light after the first bounce in small rooms. Mirror images of what is not on the screen |
 | Rays | One scene for rays in compute shaders, on any card | The card's own rays under it |
 | Sky | An hour, a day of the year and a latitude give sun, moon and stars. Clouds, haze, fog with shafts and lamps | Shadows farther than 80 m |
 | Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, the broad sheen of rough floors, film colours, focus, blur of motion | Sheen without sparkles while the camera moves |
 | Path tracing | A reference that scores the engine's pictures. In a game, while nothing moves, the picture becomes a traced one: `paths.Traced` | Fog, a filter for grain while something moves, and the card's own rays under it |
-| Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own | A place in the frame of a game, with its light and shadows. Next |
+| Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own | A place in the frame of a game, with its light and shadows |
 | Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file | Choosing clips by motion matching, faces |
-| Physics | Rigid bodies, joints, queries, characters and cars in 2D and 3D. Cloth, ropes and soft bodies | Water. Soft bodies on the graphics card |
-| Effects | 15 finished effects, a million particles on the graphics card | Effects of a game's own, seen while one changes them |
-| Sound | A mixer in 2D and 3D space, effects, adaptive music, six small sounds without a file | A test with real speakers. Walls that muffle |
+| Physics | Rigid bodies, joints, queries, characters that weigh something and cars in 2D and 3D. Cloth, ropes and soft bodies | Water. Soft bodies on the graphics card |
+| Effects | 15 finished effects, a million particles on the graphics card, rain and sparks that bounce off whatever stands there | Effects of a game's own, seen while one changes them |
+| Sound | A mixer in 2D and 3D space, effects, adaptive music, songs from a file with one line, six small sounds without a file | A test with real speakers. Walls that muffle |
 | Assets | glTF, PNG, JPEG, WebP, WAV, FLAC, OGG, loading over many frames within a budget, baking, changed files in the running game with `sack run --watch`, a loading page that waits until the picture behind it is whole | Files that are read in parts, for worlds larger than the memory |
-| Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end | Input methods for Chinese, Japanese and Korean. A screen reader |
+| Menus | Layout, widgets, themes, 12 languages, gamepad focus, finished pages for loading, title, pause, settings and the end. Larger letters, stronger contrast, less motion and mono for whoever wishes them | Input methods for Chinese, Japanese and Korean. A voice that reads the menus, and captions |
 | Cameras | Follow, orbit, first person, rails, framing, everybody in one picture, shake, cutscenes as text | Walls in 2D |
 | Ways and minds | Grids, navigation meshes that change with doors and crates, crowds, behaviour trees, senses | Ways through the air |
 | Worlds | Levels as text, tile maps, terrain, generated layouts, things that stream | Terrain and tiles that stream in pieces |
-| Tools | `sack` makes, runs, checks, measures and packs a game. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A tool that plays a level by itself. In work |
+| Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
 | Platforms | Windows | Linux, macOS, the web, consoles |
 
@@ -40,9 +40,11 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 
 The order can change. What a player or an author meets first comes first.
 
-1. **What is in work now:** soft light without spots, a shorter way from a button to the screen, and a tool that finds out whether a level can be finished.
+Since 2026-12-31, 15:00, nothing new is begun. What was under way is finished or rests. This is the order in which it could go on:
+
+1. **A shorter way from a button to the screen,** and going on when the graphics card is full. Both are built and wait for a test at a real computer.
 2. **Virtual geometry in the frame of a game,** with light, shadows, sky and smooth edges, and best without a word from the author.
-3. **Split screen,** first in 2D and then in 3D.
+3. **A voice that reads the menus, and captions.**
 4. **Four newcomers write a game each with the guide alone.** The first four stopped 92 times. The places where they stop are the list of what to repair.
 5. **The card's own rays** under shadows, mirrors and path tracing.
 6. **Linux,** once a game can be made comfortably on Windows.
