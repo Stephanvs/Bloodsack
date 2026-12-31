@@ -129,6 +129,8 @@ The packages draw what they know, when somebody asks. `sack run --show nav,phys3
 
 `sack run --record run.txt` writes down what the player does, and `sack run --replay run.txt` does it again. `sack run --keep moments` saves the last 30 seconds when the player presses F9. All of them are the same kind of file, a `sack.Recording`.
 
+`sack run --offscreen --replay walk.txt --png walk.png --png-every 60` saves a picture for each minute of the game too, as `walk-0060s.png`, `walk-0120s.png` and so on. The time is that of the game, so it stands still in a pause, and the same recording gives the same names. It works with a window and with `--frames` as well, and takes parts of a second. A recording that F9 saved gives pictures of its 30 seconds, and none of what leads up to them.
+
 ## Exit codes
 
 | Code | Meaning |

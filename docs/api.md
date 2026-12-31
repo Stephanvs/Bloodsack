@@ -1286,6 +1286,8 @@ pub struct FrameOut {
     pub marks: Vec<DebugMark> = []
     /// What each system took, in a build that measures. `sack.run_with` fills it in.
     pub costs: Vec<Cost> = []
+    /// How many fixed steps the game has run. Sixty are a second of it, and a pause has none.
+    pub tick: u64 = 0
     /// Whether fixed steps can run: the game is neither paused nor away.
     pub running: bool = true
     /// The game ends with this frame.

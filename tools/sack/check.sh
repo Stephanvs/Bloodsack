@@ -147,6 +147,19 @@ for pair in "whole dark" "dark empty"; do
 done
 if [ -n "${KEEP_PICTURES:-}" ]; then cp whole.png dark.png empty.png "$KEEP_PICTURES/"; fi
 echo "check: a new game shows a model, a lamp and a shadow"
+# A picture for each second of the game. A run that is played again gives the same names and the same pictures.
+expect 0 "$sack" run --offscreen --frames 130 --record tour.txt --png tour.png --png-every 1
+mkdir first
+mv tour-0001s.png tour-0002s.png first/
+expect 0 "$sack" run --offscreen --replay tour.txt --png tour.png --png-every 1
+for n in 0001 0002; do
+	cmp "first/tour-${n}s.png" "tour-${n}s.png" || { echo "check: the picture tour-${n}s.png is another one when the run is played again"; exit 1; }
+done
+if cmp -s tour-0001s.png tour-0002s.png; then echo "check: nothing moves between two pictures of a run"; exit 1; fi
+if [ -e tour-0003s.png ]; then echo "check: a run of two seconds has a picture for the third"; exit 1; fi
+expect 2 "$sack" run --offscreen --frames 3 --png-every 1
+grep -qF 'needs `--png FILE` beside it' "$tmp/out.txt"
+echo "check: a run saves a picture for each second, the same ones each time"
 # `sack add gui` writes the packages into the manifest, and a new game gets a button in the three places that it
 # names. The pointer on it changes the picture, and a click and Enter both press it.
 cd "$tmp"

@@ -304,6 +304,9 @@ pub struct DesktopOptions {
     pub dump: str = ""
     /// Saves the last frame as a PNG here.
     pub png: str = ""
+    /// Saves a picture every so many seconds of the game too, beside `png` and with the time in the name: `walk-0060s.png`. 0
+    /// saves none.
+    pub png_every: f32 = 0.0
     /// The file that keeps save data, in place of the one that `name` leads to.
     pub saves: str = ""
     /// Prints what the packages of the game refused, also in a packed game. Without it a packed game is
