@@ -6,14 +6,14 @@ This plan says what each part of the engine can do today, what is missing, and w
 
 ## Where the engine stands
 
-A game in 2D or 3D runs in a window on Windows, and without a window on Windows and Linux. `sack new my_game` makes one with a title, a pause, settings and an end, and `sack new my_game --3d` makes it in 3D.
+A game in 2D or 3D runs in a window on Windows, and without a window on Windows and Linux. On Linux three of the examples draw the same pictures as on Windows, in a hidden window so far, after `tools/platform/build-sdl.sh` has built SDL once. `sack new my_game` makes one with a title, a pause, settings and an end, and `sack new my_game --3d` makes it in 3D.
 
 | Area | Works | Missing |
 |---|---|---|
 | Game structure | Entities, components in stores, systems as plain functions, modules, events, states, parents and children, one world for each game | Two systems of one game side by side on several threads. A module can do heavy work of its own on them |
 | Frame loop | Steps of a sixtieth of a second, whatever the display does, and pictures between two steps, so that everything moves evenly at 50 pictures a second and at 144. The same input gives the same run on every computer | Nothing that we know of |
 | Saves | A player's progress survives a new version of the game. A whole run is kept and goes on | A run that goes on after the game has changed |
-| Window and input | Windows, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | Linux and macOS windows |
+| Window and input | Windows, and first pictures of games on Linux, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | Linux and macOS windows |
 | Graphics card | A contract of the engine's own, a simulator for tests, and a checker that explains mistakes. Direct3D 12 and Vulkan through SDL. `engine/vulkan` on its own, with rays that the card answers | `engine/vulkan` under Vulkan's validation layer. Screens with a high range |
 | 2D | Sprites, shapes, text, particles, tile maps, four ways to blend, lamps with soft shadows, a part of the window for each of up to four players | Light that bounces in 2D. Shaders of a game's own for sprites |
 | 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. Models that are far away have fewer triangles by themselves. A part of the window for each player. A game adds passes with a layer | Virtual geometry in the same frame |
