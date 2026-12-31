@@ -1346,6 +1346,7 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 | Where does my code think that something is? | `scene.line3(a, b)` in a system that draws in 3D, or `debug.arrow(t.pos, f.goal)` in any system that takes `mut debug: sack.Debug`, in 2D and in 3D. `sack run --show nav,phys3` draws what these packages know. A packed game has nothing of it |
 | Which system takes how long, and how much memory? | `sack profile` plays the game without a window, with random input, and prints a table. `sack profile --replay run.txt` plays a recording. `sack run --profile` shows the costliest systems over the game, and F8 hides them |
 | Did I forget to call a system? | `sack check` |
+| Can this level be finished, and where do players get stuck? | `sack play`. It plays by itself and keeps the run that won |
 
 A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once:
 

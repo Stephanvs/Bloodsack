@@ -132,6 +132,24 @@ The packages draw what they know, when somebody asks. `sack run --show nav,phys3
 
 `sack run --offscreen --replay walk.txt --png walk.png --png-every 60` saves a picture for each minute of the game too, as `walk-0060s.png`, `walk-0120s.png` and so on. The time is that of the game, so it stands still in a pause, and the same recording gives the same names. It works with a window and with `--frames` as well, and takes parts of a second. A recording that F9 saved gives pictures of its 30 seconds, and none of what leads up to them.
 
+## Can it be finished?
+
+`sack play` plays the game by itself until it is won. It needs no service and no window, and it works on Linux too.
+
+```
+> sack play examples/hopper
+Won after 28.8 s of the game, with seed 1. 109245 steps were played for it.
+examples/hopper/play/hopper.txt has the run.
+See it with: sack run examples/hopper --replay examples/hopper/play/hopper.txt
+```
+
+- The game says in a few lines what somebody can do and what winning is. In a game without them the command prints the lines to write.
+- The run that won is played first the next time. So after a change `sack play` says in a moment whether the level can still be finished that way, and only when it cannot the search begins again.
+- When nobody wins, it says how far they came, which things nobody ever took, where most tries ended, and from where nobody got out.
+- `--seeds N` and `--steps N` make it search longer. The same numbers give the same answer on every computer.
+
+The first lines of [`engine/play/package.blood`](../../engine/play/package.blood) say how it plays, how a test keeps a run, and what it cannot do.
+
 ## Exit codes
 
 | Code | Meaning |

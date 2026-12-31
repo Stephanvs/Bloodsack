@@ -7,6 +7,8 @@ Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer
   else in those games.
 - A game from `sack new` must pass it. With a mistake planted, the check must fail and say what to do.
 - A game from `sack new --3d` must pass it too.
+- `sack play` must print lines that work when somebody pastes them, win the new game, keep that run, and say what stopped
+  it when a star is out of reach.
 - A game that is split into packages, one of them three folders deep, in a workspace with one more package that the game
   does not use, must pass, be profiled, and have its forgotten system and its clock named in the package where they are.
 - Four more ways to name a package, one package inside of the folder of another, one pattern for all of them, and every
@@ -20,7 +22,7 @@ Checks the check. With names, such as `python3 tools/core/prove.py SACK newcomer
 - `sack run --inspect` must make a copy that compiles, and in that copy, where the engine measures, the tests of
   `engine/inspect` must find out which system changed what.
 
-The eight parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
+The nine parts run side by side, in a folder that is removed afterwards. Needs `blood` on PATH.
 """
 import os
 import re
@@ -137,6 +139,58 @@ def in_3d(program, tmp):
     if code != 0 or "stars.drop_stars in fixed_update" not in out:
         return [f"`sack profile` must measure the new game in 3D. It ended with {code}:\n{out}"]
     print("prove: a new game in 3D passes `sack check` and is measured")
+    return []
+
+
+def player(program, tmp):
+    """The game plays itself, from the lines that `sack play` prints to the run that a test can keep."""
+    os.makedirs(f"{tmp}/played")
+    _, out = sack(program, f"{tmp}/played", "new", "stars")
+    folder = f"{tmp}/played/stars"
+    code, out = sack(program, folder, "play")
+    if code != 1 or "sack add play" not in out or "game/playable.blood" not in out or "  impl play.Playable for World {" not in out:
+        return [f"`sack play` must print the lines to write in a new game. It ended with {code}:\n{out}"]
+    # Somebody does what it says: the command, and the lines without the two spaces before each.
+    lines = [line[2:] for line in out.split("\n") if line.startswith("  ")]
+    lines.remove("sack add play")
+    text = "\n".join(lines) + "\n"
+    code, out = sack(program, folder, "add", "play")
+    if code != 0:
+        return [f"`sack add play` ended with {code}:\n{out}"]
+    write(f"{folder}/game/playable.blood", text)
+    code, out = sack(program, folder, "play", "--steps", "2000", "--seeds", "1")
+    if code != 1 or "Nobody won in 2," not in out or "See it with: sack run --replay play/stars-farthest.txt" not in out:
+        return [f"the printed lines must work as they are, and nobody wins with `false`. `sack play` ended with {code}:\n{out}"]
+    if "-> bool { false }" not in text:
+        return ["`sack play` prints other lines, so this script needs another place for what winning is"]
+    write(f"{folder}/game/playable.blood", text.replace("{ false }", "{ w.score.caught >= 5 }"))
+    code, out = sack(program, folder, "play")
+    won = f"{folder}/play/stars.txt"
+    if code != 0 or "Won after " not in out or "See it with: sack run --replay play/stars.txt" not in out or not os.path.exists(won):
+        return [f"`sack play` must win the new game. It ended with {code}:\n{out}"]
+    code, out = sack(program, folder, "play")
+    if code != 0 or "The run in play/stars.txt still wins" not in out:
+        return [f"the second time `sack play` must play the run that won. It ended with {code}:\n{out}"]
+    # A test keeps the run. The game says to whoever breaks it that nobody can win any more.
+    write(f"{folder}/game/kept_tests.blood", 'namespace stars\n\nconst RUN: str = r#"' + read(won) + """"#
+
+test "five stars can still be caught" {
+    let files: Map<str, Vec<u8>> = Map.new()
+    provide { std.sys.Host } { files.insert(STAR.path.clone(), std.sys.Fs.read("assets/${STAR.path}")?) }
+    assert play.finish<World>(files: files, old: RUN, seeds: 0).text() == ""
+}
+""")
+    code, out = sack(program, folder, "check")
+    if code != 0 or "ok: 5 tests pass" not in out or "ok: all is well" not in out:
+        return [f"a game that keeps its run must be in order, and `sack check` ended with {code}:\n{out}"]
+    game = read(f"{folder}/game/game.blood")
+    if game.count("abs() < 80.0") != 1:
+        return ["the new game catches its stars in another way, so this script needs another place for its fault"]
+    write(f"{folder}/game/game.blood", game.replace("abs() < 80.0", "abs() < 0.0"))
+    code, out = sack(program, folder, "play", "--steps", "20000", "--seeds", "2")
+    if code != 1 or not out.count("The old run does not win any more.") == 1 or "Nobody won in " not in out:
+        return [f"without a star to catch `sack play` must say what stopped it. It ended with {code}:\n{out}"]
+    print("prove: `sack play` prints lines that work, wins the new game, and says when nobody can win any more")
     return []
 
 
@@ -605,8 +659,8 @@ def main():
         print(__doc__)
         sys.exit(0 if sys.argv[1:] in (["-h"], ["--help"]) else 2)
     program = os.path.abspath(sys.argv[1])
-    parts = [f for f in (planted, new_game, in_3d, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(8) as pool:
+    parts = [f for f in (planted, new_game, in_3d, player, split_game, manifests, newcomer, profiler, inspector) if not sys.argv[2:] or f.__name__ in sys.argv[2:]]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, ThreadPoolExecutor(9) as pool:
         wrong = [w for part in pool.map(lambda f: f(program, tmp), parts) for w in part]
     for w in wrong:
         print(f"prove: {w}")

@@ -1470,7 +1470,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,263 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,278 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1491,6 +1491,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | The example games depend on their input only, and hooks call all their systems | `sack check --quick examples/*` | 40 of 44 games are pure. The harbour and the three games of `asset_check` cannot be proven, because Blood's image decoder looks at the capacity of its buffer. Hooks reach all 177 systems of 25 packages |
 | The check finds what it should | `python3 tools/core/prove.py SACK` | Six games that leak and two forgotten systems are named at their marked lines, and nothing else is. A new game passes, and five mistakes in it are answered. A game that is split into packages is checked as a whole |
 | The first steps of a newcomer work | `python3 tools/core/prove.py SACK newcomer` | `sack new` in the root of the repository, `sack add`, a game that loads its assets itself, a missing file, and `sack design` and `sack run` without a window |
+| A game plays itself until it is won | `python3 tools/core/prove.py SACK player` | The lines that `sack play` prints work as they are. It wins the game of `sack new`, plays the same run first the next time, a test keeps it, and when no star can be caught any more it says so |
 | The profiler blames the right system | `python3 tools/core/prove.py SACK` | Two planted systems lead the table. Three times the work reads as 2.9 to 3.1 times, 1,001 requests for memory count as 1,001, and the state at the end is the same byte for byte |
 | The inspector blames the right system, and changes nothing | `python3 tools/core/prove.py SACK` | In a build that measures, the tests of `engine/inspect` find each change of a frame and its system. 24 sessions and 16 recordings by chance keep all rules |
 | Drawing for debugging changes nothing, and is gone from a packed game | `engine/sack/debug_tests.blood`, `marked_tests.blood`, and `prove.py` | A game that draws ends in the same dump as its twin that does not. 3,600 frames by chance have exactly the marks that they should. A program built for measuring has none of the code |

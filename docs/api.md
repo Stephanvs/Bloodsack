@@ -30,6 +30,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`phys2`](../engine/phys2/package.blood) | 2D rigid bodies for platformers, physics puzzles and games seen from above | [list](../engine/phys2/api.md) |
 | [`phys3`](../engine/phys3/package.blood) | 3D rigid bodies: piles, characters, ragdolls, cars and triangle levels | [list](../engine/phys3/api.md) |
 | [`platform`](../engine/platform/package.blood) | The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence) | [list](../engine/platform/api.md) |
+| [`play`](../engine/play/package.blood) | Plays a level by itself, and says whether it can be finished, where players get stuck, and what nobody ever reached | [list](../engine/play/api.md) |
 | [`png`](../engine/png/package.blood) | Reading PNG pictures in steps, so that a large one does not hold up a frame | [list](../engine/png/api.md) |
 | [`profile`](../engine/profile/package.blood) | Adds up what the systems of a game cost, and shows it | [list](../engine/profile/api.md) |
 | [`rays`](../engine/rays/package.blood) | One scene for all rays | [list](../engine/rays/api.md) |

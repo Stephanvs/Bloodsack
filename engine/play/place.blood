@@ -1,0 +1,177 @@
+/// What counts as somewhere new.
+namespace play
+
+/// Where the player is, and what the game has counted so far. The search keeps one state for each place, the one that was
+/// reached in the fewest steps, and tries on from there. So a place that says too little hides the way, and one that says too
+/// much, such as the time, makes every state a new one.
+///
+/// Without a `place` of the author's own the search finds one:
+///
+/// - The player is what moves most when somebody presses something, and a cell is as wide as they walk in ten steps.
+/// - The game counts whatever whole number, choice or short word is in its own resources, and which of the first things are gone.
+/// - What also changes in every run in which nobody does anything is a clock and does not count. Nor does what comes and goes,
+///   such as the steps until somebody lands, or the shots in a gun.
+pub struct Place {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    /// Any change of these is a step on the way: `[w.score.taken.to_i64()]`.
+    pub counts: Vec<i64> = []
+}
+
+/// The place of something in 2D.
+pub fn Place.flat(pos: math.Vec2, counts: Vec<i64> = []) -> Place { Place { pos: math.Vec3.new(pos.x, pos.y, 0.0), counts: counts.clone() } }
+
+/// The packages of the engine but for this one, which keeps nothing. What they keep, such as awake bodies or the button with the
+/// focus, says nothing about a game.
+const ENGINE: [str; 39] = [
+    "sack", "air", "anim", "assets", "bc", "cine", "clusters", "detail", "figure", "fx", "gpu", "gui", "headless", "inspect", "jpeg", "lens", "light", "nav", "net", "pages",
+    "paths", "phys2", "phys3", "platform", "png", "profile", "rays", "render", "replay", "scenery", "screen", "soft", "sound", "vfx", "vgeo", "vorbis", "vulkan", "worlds",
+    "std",
+]
+
+/// What the search found out about a game before it plays.
+struct Sight {
+    who: Option<sack.Id> = .None
+    /// As wide as the player walks in ten steps.
+    cell: f32 = 1.0
+    /// The fields of the world that hold resources of the game itself.
+    own: Vec<str> = []
+    /// What also changes when nobody does anything, and what goes back to where it was.
+    clocks: Set<str> = Set.new()
+    /// Those clocks that only rise or only fall, and slowly, such as the stars that were missed. They tell two states apart and
+    /// are no progress. Without them a state that is nearly lost takes the place of a good one.
+    slow: Set<str> = Set.new()
+    /// What was there when the game began, what it is made of, and where it stood.
+    first: Vec<Thing> = []
+}
+
+@derive(Copy)
+struct Thing { id: sack.Id, kind: u64, pos: math.Vec3 }
+
+/// Whether the engine has a package of this name.
+fn is_engines(name: str) -> bool {
+    for e in ENGINE { if e == name { return true } }
+    false
+}
+
+priv fn number_at(text: str, at: u64) -> Option<(f32, u64)> {
+    let end = at
+    while end < text.len() && (text.byte(end) == '-' || text.byte(end) == '+' || text.byte(end) == '.' || text.byte(end) == 'e' || text.byte(end) == 'E' || text.byte(end) >= '0' && text.byte(end) <= '9') { end += 1 }
+    if end == at { return .None }
+    let x = std.num.parse_f64(text[at..end]) ?? 0.0
+    .Some((x.to_f32(), end))
+}
+
+/// Where an entity stands. `.None` for one without a transform.
+fn stands<G: sack.World>(w: G, e: sack.Id) -> Option<math.Vec3> {
+    let text = ""
+    sack.World.dump_entity(w, e, mut text)
+    let (two, three) = (text.find("\"Transform2\":{\"pos\":[") ?? text.len(), text.find("\"Transform3\":{\"pos\":[") ?? text.len())
+    if two == text.len() && three == text.len() { return .None }
+    let flat = two < text.len()
+    let at = 21 + (if flat { two } else { three })
+    let .Some((x, i)) = number_at(text, at) else { return .None }
+    let .Some((y, j)) = number_at(text, i + 1) else { return .None }
+    if flat { return .Some(math.Vec3.new(x, y, 0.0)) }
+    let .Some((z, _)) = number_at(text, j + 1) else { return .None }
+    .Some(math.Vec3.new(x, y, z))
+}
+
+/// What a thing is made of: its components, and the choices in them. A coin and a spike may differ only by `Take` and `Hurt`.
+fn kind_of<G: sack.World>(w: G, e: sack.Id) -> str {
+    let parts: Vec<str> = []
+    sack.World.names(w, e, mut parts)
+    // Each component stands in the text as a member, with a comma before it.
+    let text = ""
+    sack.World.dump_entity(w, e, mut text)
+    let read: Vec<(str, str)> = []
+    if text.len() > 1 { let _ = values("{${text[1..text.len()]}}", 0, "", mut read) }
+    for (path, value) in read { if value.starts_with("\"") { parts.push("$path=$value") } }
+    std.text.join(parts, "+")
+}
+
+/// Every whole number, choice and short word that the game itself keeps, by its path, and how many things of each kind there
+/// are. The kind of a thing is the names of its components.
+fn counted<G: sack.World>(w: G, own: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let kinds: Map<str, u64> = Map.new()
+    for e in sack.World.live(w) {
+        let names: Vec<str> = []
+        sack.World.names(w, e, mut names)
+        let kind = "#${std.text.join(names, "+")}"
+        kinds.insert(kind.clone(), (kinds.lookup(kind) ?? 0) + 1)
+    }
+    let all = kinds.keys()
+    all.sort()
+    for k in all { out.push((k.clone(), "${kinds.lookup(k) ?? 0}")) }
+    let text = ""
+    sack.World.dump_resources(w, mut text)
+    for field in own {
+        let start = text.find("\"$field\":") ?? text.len()
+        if start < text.len() { values(text, start + field.len() + 3, field, mut out) }
+    }
+    out
+}
+
+/// Reads one JSON value from byte `at` on, and gives back where it ends.
+priv fn values(text: str, at: u64, path: str, mut out: Vec<(str, str)>) -> u64 {
+    if at >= text.len() { return at }
+    let c = text.byte(at)
+    if c == '{' || c == '[' {
+        let (i, n) = (at + 1, 0u64)
+        while i < text.len() && text.byte(i) != '}' && text.byte(i) != ']' {
+            if text.byte(i) == ',' { i += 1; continue }
+            let name = "$n"
+            if c == '{' {
+                let end = i + 1
+                while end < text.len() && text.byte(end) != '"' { end += 1 }
+                name = text[i + 1..end].clone()
+                i = end + 2
+            }
+            let next = values(text, i, "$path.$name", mut out)
+            if next <= i { return text.len() }
+            i = next
+            n += 1
+        }
+        return i + 1
+    }
+    let end = at
+    if c == '"' {
+        end += 1
+        while end < text.len() && text.byte(end) != '"' { end += if text.byte(end) == '\\' { 2 } else { 1 } }
+        end += 1
+        if end <= text.len() && end - at <= 26 { out.push((path.clone(), text[at..end].clone())) }
+        return end
+    }
+    while end < text.len() && text.byte(end) != ',' && text.byte(end) != '}' && text.byte(end) != ']' { end += 1 }
+    // A number with a point is measured and not counted.
+    if !text[at..end].contains(".") && !text[at..end].contains("e-") { out.push((path.clone(), text[at..end].clone())) }
+    end
+}
+
+/// A place as the search remembers it.
+struct Spot {
+    /// The cell, and all that tells two states apart.
+    key: str
+    /// What the game has counted: the part of the key that is progress.
+    counts: str
+    pos: math.Vec3
+}
+
+fn Sight.spot<G: sack.World + Playable>(s: Sight, w: G) -> Spot {
+    if Playable.place(w) is .Some(p) {
+        let counts = std.text.join(["$c" for c in p.counts], " ")
+        return Spot { key: "${s.cell_of(p.pos)} $counts", counts, pos: p.pos }
+    }
+    let pos = if s.who is .Some(e) { stands(w, e) ?? math.Vec3.ZERO } else { math.Vec3.ZERO }
+    let (counts, slow): (Vec<str>, Vec<str>) = ([], [])
+    for (path, value) in counted(w, s.own) {
+        if !s.clocks.contains(path) { counts.push("$path=$value") } else if s.slow.contains(path) { slow.push("$path=$value") }
+    }
+    let alive = sack.World.live(w)
+    let gone = ""
+    for t in s.first { if !alive.contains(t.id) { gone.push(" -${t.id.label()}") } }
+    let text = std.text.join(counts, " ")
+    Spot { key: "${s.cell_of(pos)} $text$gone ${std.text.join(slow, " ")}", counts: "$text$gone", pos }
+}
+
+fn Sight.cell_of(s: Sight, p: math.Vec3) -> str { "${std.f32.floor(p.x / s.cell).to_i64()},${std.f32.floor(p.y / s.cell).to_i64()},${std.f32.floor(p.z / s.cell).to_i64()}" }

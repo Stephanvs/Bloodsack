@@ -1,0 +1,338 @@
+/// One search with one seed: it goes back to a state that it has reached and tries on from there.
+namespace play
+
+/// How a move ended.
+@derive(Copy, Eq)
+enum End { GoesOn, Won, Lost }
+
+fn End.ended(e: End) -> bool { e != End.GoesOn }
+
+/// A state that was reached, and how.
+struct State<G> {
+    spot: Spot
+    world: G
+    cx: sack.Ctx
+    path: Vec<Piece>
+    way: u8
+    steps: u64
+    /// How often the game has counted something on the way.
+    far: u64
+    /// Tries from here, and how many of them ended the game before they came anywhere.
+    tried: u64 = 0
+    ended: u64 = 0
+    /// How far the tries came from here.
+    reach: f32 = 0.0
+}
+
+/// What one search found. It has no state of the game in it, so a thread can give it back.
+struct Outcome {
+    seed: u64 = 1
+    /// It never got past the first page.
+    stuck: bool = false
+    /// `won` said yes at the very beginning.
+    at_once: bool = false
+    won: bool = false
+    played: u64 = 0
+    /// The run that won, or the farthest one.
+    path: Vec<Piece> = []
+    steps: u64 = 0
+    far: u64 = 0
+    /// How far from the beginning of the level it ended.
+    away: f32 = 0.0
+    counts: str = ""
+    pos: math.Vec3 = math.Vec3.ZERO
+    /// Where tries ended, and how often.
+    ends: Vec<Mark> = []
+    /// Places that nobody gets out of.
+    traps: Vec<Trap> = []
+    /// The first things that nobody ever took, though others of their kind were.
+    never: Vec<Mark> = []
+}
+
+/// A cell, a place in it, and how often something happened there.
+struct Mark { cell: str, pos: math.Vec3, count: u64 }
+
+/// So many moves it tries from a state before it chooses another one.
+priv const TRIES: u64 = 8
+
+priv struct Search<G> { states: Vec<State<G>> = [], at: Map<str, u64> = Map.new(), won: Option<Vec<Piece>> = .None, ends: Map<str, Mark> = Map.new(), played: u64 = 0 }
+
+/// Goes back to a state. The sounds and rumbles of other tries are forgotten.
+fn go_to<G: sack.World + std.Clone>(mut t: sack.Sim<G>, world: G, cx: sack.Ctx) {
+    t.world = world.clone()
+    t.cx = cx.clone()
+    t.heard.clear()
+    t.rumbles.clear()
+}
+
+/// Runs the game for so many steps, and stops when it is won or over.
+fn go_on<G: sack.Game + sack.World + Playable>(mut t: sack.Sim<G>, steps: u64, mut played: u64) -> End {
+    for _ in 0..steps {
+        t.step(1)
+        played += 1
+        if Playable.won(t.world) { return End.Won }
+        if Playable.lost(t.world) || t.cx.time.paused || t.is_over() { return End.Lost }
+    }
+    End.GoesOn
+}
+
+fn do_move<G: sack.Game + sack.World + Playable>(mut t: sack.Sim<G>, can: Can, m: Move, mut played: u64) -> End {
+    for e in m.events(can, t.cx.input) { t.send(e) }
+    go_on(mut t, m.steps, mut played)
+}
+
+/// Every six frames somebody presses Enter, until the time of the game goes on. `.None` when it never does.
+fn begin<G: sack.Game + sack.World>(mut t: sack.Sim<G>) -> Option<Vec<Piece>> {
+    let path: Vec<Piece> = [Piece { events: [], steps: 3 }]
+    t.step(3)
+    for _ in 0..40 {
+        // A loading page may open once more after Play, so the time has to go on for a moment.
+        let before = t.cx.time.tick
+        let runs = !t.cx.time.paused
+        let tap: Vec<sack.InputEvent> = if runs { [] } else { [.Down(.Enter), .Up(.Enter)] }
+        for e in tap { t.send(e) }
+        t.step(6)
+        path.push(Piece { events: tap, steps: 6 })
+        if runs && t.cx.time.tick >= before + 6 { return .Some(path) }
+    }
+    .None
+}
+
+/// Remembers where the game is now, when that place is new or was reached in fewer steps, and says whether it was so.
+priv fn note<G: sack.World + std.Clone>(mut s: Search<G>, t: sack.Sim<G>, spot: Spot, path: Vec<Piece>, way: u8, steps: u64, far: u64) -> bool {
+    let known = s.at.lookup(spot.key)
+    if known is .Some(i) && s.states[i].steps <= steps { return false }
+    let x = State { spot: spot.clone(), world: t.world.clone(), cx: t.cx.clone(), path: path.clone(), way, steps, far }
+    if known is .Some(i) {
+        x.tried = s.states[i].tried
+        x.ended = s.states[i].ended
+        x.reach = s.states[i].reach
+        s.states[i] = x
+        return true
+    }
+    let _ = s.at.put(spot.key.clone(), s.states.len())
+    s.states.push(x)
+    true
+}
+
+/// A state from which few have tried. In two of three times it is one of the farthest, or of those a little less far, because
+/// the farthest may be a dead end.
+priv fn choose<G>(s: Search<G>, mut rng: sack.Rng) -> u64 {
+    let some: Vec<u64> = []
+    if rng.below(3) < 2 {
+        let level: u64 = 0
+        for x in s.states { level = std.num.max(level, x.far) }
+        while level > 0 && rng.below(2) == 0 { level -= 1 }
+        for i in 0..s.states.len() { if s.states[i].far == level { some.push(i) } }
+    }
+    let (pick, best) = (0u64, -1.0f32)
+    for _ in 0..24 {
+        let i = if some.is_empty() { rng.below(s.states.len()) } else { some[rng.below(some.len())] }
+        let x = rng.range(0.5, 1.0) / std.f32.sqrt(1.0 + s.states[i].tried.to_f32())
+        if x > best { best = x; pick = i }
+    }
+    pick
+}
+
+/// Searches with one seed, which is that of the game too. `old` is a run that won once, and its states are the first ones.
+fn search<G: sack.Game + sack.World + Playable + std.Clone>(files: Map<str, Vec<u8>>, seed: u64, most: u64, old: Vec<Piece>) -> Outcome {
+    let out = Outcome { seed }
+    let _ = sack.World.hold<G>(sack.Headless { seed, files: files.clone() }, { h => sack.headless(h) }) { mut t =>
+        if begin(mut t) is .Some(opening) {
+            if Playable.won(t.world) { out.at_once = true } else { out = search_from(mut t, seed, most, opening, old) }
+        } else { out.stuck = true }
+    }
+    out
+}
+
+priv fn search_from<G: sack.Game + sack.World + Playable + std.Clone>(mut t: sack.Sim<G>, seed: u64, most: u64, opening: Vec<Piece>, old: Vec<Piece>) -> Outcome {
+    let can = Playable.can<G>()
+    let rng = sack.Rng.seeded(seed)
+    let habits = Habits.new(can)
+    let s: Search<G> = Search {}
+    let sight = look(mut t, can, mut s.played)
+    let first = sight.spot(t.world)
+    let _ = note(mut s, t, first, opening, 0, 0, 0)
+    follow(mut s, mut t, sight, old, opening)
+    while s.won is .None && s.played < most {
+        let from = choose(s, mut rng)
+        s.states[from].tried += 1
+        go_to(mut t, s.states[from].world, s.states[from].cx)
+        let (path, steps, far) = (s.states[from].path.clone(), s.states[from].steps, s.states[from].far)
+        let (way, counts, home) = (s.states[from].way, s.states[from].spot.counts.clone(), s.states[from].spot.pos)
+        for _ in 0..TRIES {
+            let m = habits.choose(can, way, mut rng)
+            let events = m.events(can, t.cx.input)
+            let before = s.played
+            let end = do_move(mut t, can, m, mut s.played)
+            steps += s.played - before
+            path.push(Piece { events, steps: s.played - before })
+            way = m.way
+            let spot = sight.spot(t.world)
+            if end == End.Won { s.won = .Some(path); break }
+            if end == End.Lost {
+                s.states[from].ended += 1
+                mark(mut s.ends, sight.cell_of(spot.pos), spot.pos)
+                break
+            }
+            if spot.counts != counts { far += 1 }
+            counts = spot.counts.clone()
+            s.states[from].reach = std.f32.max(s.states[from].reach, spot.pos.distance(home))
+            habits.learn(m, note(mut s, t, spot, path, way, steps, far))
+        }
+    }
+    let traps: Vec<Trap> = if s.won is .Some(_) { [] } else { find_traps(mut s, mut t, sight, can, mut rng) }
+    let out = report(s, sight, seed)
+    out.traps = traps
+    out
+}
+
+/// Plays a run that somebody had before, from its first press after the opening, and remembers every place on its way.
+priv fn follow<G: sack.Game + sack.World + Playable + std.Clone>(mut s: Search<G>, mut t: sack.Sim<G>, sight: Sight, old: Vec<Piece>, opening: Vec<Piece>) {
+    let path = opening.clone()
+    let (steps, far) = (0u64, 0u64)
+    let counts = s.states[0].spot.counts.clone()
+    for p in old {
+        for e in p.events { t.send(e) }
+        let left = p.steps
+        let first = true
+        while left > 0 {
+            // A long wait goes through many places too.
+            let n = std.num.min(left, 10)
+            let end = go_on(mut t, n, mut s.played)
+            path.push(Piece { events: if first { p.events.clone() } else { [] }, steps: n })
+            first = false
+            left -= n
+            steps += n
+            if end == End.Won { s.won = .Some(path); return }
+            if end == End.Lost { return }
+            let spot = sight.spot(t.world)
+            if spot.counts != counts { far += 1 }
+            counts = spot.counts.clone()
+            let _ = note(mut s, t, spot, path, 0, steps, far)
+        }
+    }
+}
+
+priv fn mark(mut all: Map<str, Mark>, cell: str, pos: math.Vec3) {
+    let m = all.lookup(cell) ?? Mark { cell: cell.clone(), pos, count: 0 }
+    m.count += 1
+    all.insert(cell.clone(), m)
+}
+
+/// What the search says at its end.
+priv fn report<G: sack.World>(s: Search<G>, sight: Sight, seed: u64) -> Outcome {
+    // The farthest has counted the most, and among those it is the one that is farthest from where the game began.
+    let (home, best) = (s.states[0].spot.pos, 0u64)
+    for i in 1..s.states.len() {
+        let (a, b) = (s.states[i].far, s.states[best].far)
+        if a > b || a == b && s.states[i].spot.pos.distance(home) > s.states[best].spot.pos.distance(home) { best = i }
+    }
+    let x = s.states[best]
+    let out = Outcome { seed, played: s.played, path: x.path.clone(), steps: x.steps, far: x.far, away: x.spot.pos.distance(home), counts: x.spot.counts.clone(), pos: x.spot.pos }
+    if s.won is .Some(path) {
+        out.won = true
+        out.path = path.clone()
+        return out
+    }
+    out.ends = most_first(s.ends.values())
+    // Of each kind of which something was taken, what never was.
+    let taken: Vec<bool> = Vec.filled(sight.first.len(), false)
+    for x in s.states { for i in 0..taken.len() { if !taken[i] && !sack.World.live(x.world).contains(sight.first[i].id) { taken[i] = true } } }
+    for i in 0..taken.len() {
+        if taken[i] { continue }
+        let others: u64 = 0
+        for k in 0..taken.len() { if taken[k] && sight.first[k].kind == sight.first[i].kind { others += 1 } }
+        if others > 0 { out.never.push(Mark { cell: sight.cell_of(sight.first[i].pos), pos: sight.first[i].pos, count: others }) }
+    }
+    out
+}
+
+/// Most first, and then from left to right, so that the order does not hang on the table that they were in.
+fn most_first(all: Vec<Mark>) -> Vec<Mark> {
+    let out = all.clone()
+    out.sort_by { a, b => if comes_first(a, b) { std.Ordering.Less } else if comes_first(b, a) { std.Ordering.Greater } else { std.Ordering.Equal } }
+    out
+}
+
+priv fn comes_first(a: Mark, b: Mark) -> bool {
+    if a.count != b.count { return a.count > b.count }
+    if a.pos.x != b.pos.x { return a.pos.x < b.pos.x }
+    if a.pos.y != b.pos.y { return a.pos.y < b.pos.y }
+    a.pos.z < b.pos.z
+}
+
+/// To be sure that nobody gets out of a place, it is tried so often.
+priv const ENOUGH: u64 = 24
+/// So many places are looked at, those first from which the tries came least far.
+priv const DOUBTS: u64 = 6
+
+/// Finds the places that nobody gets out of. Where all tries stayed near and none ended the game, it goes back and tries more
+/// often. A player who is stuck is not dead, so nothing else would tell.
+priv fn find_traps<G: sack.Game + sack.World + Playable + std.Clone>(mut s: Search<G>, mut t: sack.Sim<G>, sight: Sight, can: Can, mut rng: sack.Rng) -> Vec<Trap> {
+    let out: Vec<Trap> = []
+    let level = Trap { low: s.states[0].spot.pos, high: s.states[0].spot.pos }
+    for x in s.states { level.grow(x.spot.pos, x.spot.pos) }
+    // From somewhere in the open somebody comes further than this in so many tries.
+    let near = level.low.distance(level.high) * 0.25
+    let doubts: Vec<u64> = [i for i in 0..s.states.len() if s.states[i].tried > 0 && s.states[i].ended == 0 && s.states[i].reach < near]
+    doubts.sort_by { a, b => if s.states[a].reach < s.states[b].reach { std.Ordering.Less } else if s.states[a].reach > s.states[b].reach { std.Ordering.Greater } else { a.cmp(b) } }
+    let looked: u64 = 0
+    let habits = Habits.new(can)
+    for i in doubts {
+        if looked == DOUBTS { break }
+        let home = s.states[i].spot.pos
+        if out.any({ x => x.has(home) }) { continue }
+        looked += 1
+        let room = Trap { low: home, high: home, tries: s.states[i].tried }
+        let shut = true
+        for _ in 0..ENOUGH {
+            go_to(mut t, s.states[i].world, s.states[i].cx)
+            let way = 0u8
+            for _ in 0..TRIES {
+                let m = habits.choose(can, way, mut rng)
+                way = m.way
+                if do_move(mut t, can, m, mut s.played).ended() { shut = false; break }
+                let pos = sight.spot(t.world).pos
+                if pos.distance(home) > near { shut = false; break }
+                room.grow(pos, pos)
+            }
+            if !shut { break }
+            room.tries += 1
+        }
+        if !shut { continue }
+        // A room is a cell at least, or two searches would find the same hole side by side.
+        let half = sight.cell * 0.5
+        let more = math.Vec3.new(half, if level.low.y == level.high.y { 0.0 } else { half }, if level.low.z == level.high.z { 0.0 } else { half })
+        room.grow(room.low.sub(more), room.high.add(more))
+        join_trap(mut out, room)
+    }
+    out
+}
+
+/// Room that nobody gets out of, from its lowest corner to its highest.
+@derive(Copy)
+struct Trap { low: math.Vec3, high: math.Vec3, tries: u64 = 0 }
+
+fn Trap.has(t: Trap, p: math.Vec3) -> bool { p.x >= t.low.x && p.x <= t.high.x && p.y >= t.low.y && p.y <= t.high.y && p.z >= t.low.z && p.z <= t.high.z }
+
+/// Whether the two have room in common.
+fn Trap.meets(t: Trap, x: Trap) -> bool { t.low.x <= x.high.x && t.high.x >= x.low.x && t.low.y <= x.high.y && t.high.y >= x.low.y && t.low.z <= x.high.z && t.high.z >= x.low.z }
+
+fn Trap.grow(mut t: Trap, low: math.Vec3, high: math.Vec3) {
+    t.low = math.Vec3.new(std.f32.min(t.low.x, low.x), std.f32.min(t.low.y, low.y), std.f32.min(t.low.z, low.z))
+    t.high = math.Vec3.new(std.f32.max(t.high.x, high.x), std.f32.max(t.high.y, high.y), std.f32.max(t.high.z, high.z))
+}
+
+/// Adds a trap to those that are known. Those that it meets are the same one, and all of their tries were in it.
+fn join_trap(mut all: Vec<Trap>, one: Trap) {
+    let sum = one
+    let rest: Vec<Trap> = []
+    for t in all {
+        if !t.meets(sum) { rest.push(t); continue }
+        sum.grow(t.low, t.high)
+        sum.tries += t.tries
+    }
+    rest.push(sum)
+    all = rest
+}

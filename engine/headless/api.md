@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 4
+Plays a game without a window, a sound device or a graphics card, on any system that Blood runs on. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 6
 functions of the package, in the namespace `headless`.
 
 | File | What it holds |
 |---|---|
 | `headless` | `headless` |
+| `search` | `sack play`: a program that plays a game by itself until it is won |
 
 ## `headless.blood`: `headless`
 
@@ -56,4 +57,27 @@ pub layer NoWindow(how: How): sack.Host needs { std.sys.Fs, std.sys.Stdio } fail
 /// Reads a file of the folder `root`: the baked form when there is one, else the file itself. A path or a link
 /// that leads out of the folder is refused.
 pub fn read_inside(root: str, want: sack.FileWant) -> sack.File needs { std.sys.Fs }
+```
+
+## `search.blood`: `sack play`: a program that plays a game by itself until it is won
+
+```blood
+/// How to search. Each field is a switch of the same name.
+pub struct Quest {
+    /// Each seed is a search of its own, on a thread of its own when there is one.
+    pub seeds: u64 = 8
+    /// How many steps of the game each of them may play. 60 are a second of the game.
+    pub steps: u64 = 160000
+    /// The asset folder, seen from the working folder.
+    pub assets: str = "assets"
+    /// The folder for the runs. The one that won lies there under the name of the game, and it is played first the next time.
+    pub runs: str = "play"
+}
+
+/// The switches, or nothing when they ask for help.
+pub fn read_quest(args: Vec<str>) -> Option<Quest> fails { Error }
+
+/// Plays the game until it is won, and gives the program's exit code: 0 when it was won, 1 when not, 2 when the arguments are
+/// wrong. `name` is that of the game.
+pub fn search<G: sack.Game + sack.World + play.Playable + std.Clone>(name: str) -> u8 needs { Computer }
 ```
