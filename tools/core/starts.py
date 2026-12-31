@@ -204,8 +204,8 @@ impl sack.Game for Bad {
 BROKEN = [
     ("stops", "", "assert cx.time.tick == 7\n        Bad {}", "bad.Bad was started and stopped"),
     ("function", ", pub rule: Rule", "Bad { rule: Rule { next: half } }", "field `rule`: field `next`: a closure (started.bad.Bad)"),
-    # A thread does the job while the frame waits for it. Without a sentence that frame would wait for ever.
-    ("digs", ", pub digs: sack.Jobs<Dig> = sack.Jobs.new()", "let w = Bad {}\n        w.digs.send(Dig {}, cx.time, seconds: 0.0)\n        w", "bad.sack_Job_for_Dig"),
+    # A thread does the job beside the frames. One that the first step wants already is done in the step itself: see `Sent.may_go`.
+    ("digs", ", pub digs: sack.Jobs<Dig> = sack.Jobs.new()", "let w = Bad {}\n        w.digs.send(Dig {}, cx.time, seconds: 5.0)\n        w", "bad.sack_Job_for_Dig"),
     ("typed", ", pub deck: Deck<fn(u64) -> u64>", "Bad { deck: Deck { top: half } }", "field `deck`: field `top`: a closure (started.bad.Bad)"),
 ]
 
