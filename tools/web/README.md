@@ -25,10 +25,33 @@ leaving PNGs unchanged. `node tools/web/sizes.mjs FOLDER` repeats this calculati
 painter. PNG/JPEG/WebP images load before the first frame when listed in the
 delivery, and later images load when first seen. Swarm's three PNGs are made
 from its existing procedural sprites by `examples/swarm/assets/make.py`.
+PNGs use Blood's decoder: a canvas round trip changes the RGB of transparent
+texels and therefore the filtered edge of a sprite.
 Built-in cues, file cues decoded by Web Audio, and game-mixed samples reach the
 audio context after a press. The current host draws unlit 2D; 2D lighting,
 3D and recovery after a lost GPU are not implemented. Physical gamepad
 hardware is unproven; its mapping is tested with simulated browser devices.
+
+`screen.show` menus use the native screen painter, font atlas and shaders too.
+The build reads the UI field lent by the game's main, just as `sack shot` does.
+To prove the unchanged `sack new` template, generate a project and build it for
+the web, then prepare the separate native test driver:
+
+```
+node tools/web/prepare-menu.mjs PROJECT
+cd PROJECT
+blood build menu_proof.main --dev -o menu-proof.exe
+./menu-proof.exe
+cd ..
+node tools/web/menu-prove.mjs PROJECT/build/web/NAME PROJECT/menu-proof
+```
+
+The native driver uses Direct3D12 without a window or sound. It records both
+Enter and mouse starts, pause and settings. Edge must reach the same complete
+state at all six checkpoints, and its 1280x720 screenshots must agree with the
+native pictures. `--omit-menu` deliberately drops screen draws in the test
+server and must fail the title comparison. `--canvas-png` restores canvas
+decoding and must fail on the star's transparent edge. Neither changes files.
 
 ```
 node --test tools/web/host.test.mjs

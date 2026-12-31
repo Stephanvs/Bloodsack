@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 10
+A browser host. The comment in [`package.blood`](package.blood) says how to begin. These are the 2 types and 13
 functions of the package, in the namespace `web`.
 
 | File | What it holds |
@@ -48,6 +48,9 @@ pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked
 /// Advances and presents one frame. 0 is an invalid handle, 1 continues, 2 ends the game.
 pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser, gpu.Driver }
 
+/// Advances a frame and lends the same menus that the game's main shows. The callback receives the world and an opaque painter handle.
+pub fn frame_with<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32, shown: (G, u64) -> ()) -> u32 needs { Browser, gpu.Driver }
+
 /// Sends the complete state to the page's inspector, outside the game's hooks.
 pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs { Browser }
 
@@ -58,9 +61,15 @@ pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { 
 ## `draw.blood`: The engine's 2D painter and its Slang shaders over the same gpu.Driver as a desktop
 
 ```blood
+/// Lends a menu to the painter handle supplied by `frame_with`. The game source still lends it with screen.show in main.
+pub fn menu(painter: u64, ui: gui.Ui)
+
 /// Shows a supplied scene through this session's painter, without advancing or changing the game. For host previews and picture tests.
 pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, Browser }
 
 /// Adds a decoded image to the browser painter, outside game state. Rows are tightly packed RGBA8 in sRGB.
 pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { gpu.Driver, Browser }
+
+/// Decodes PNG bytes as the native host does. Canvas decoding loses the colour of transparent edge texels.
+pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { gpu.Driver, Browser }
 ```

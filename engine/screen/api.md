@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 3 types and 4
+Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 9
 functions of the package, in the namespace `screen`.
 
 | File | What it holds |
@@ -40,6 +40,26 @@ pub service Glass {
 
 /// `Screen` for a tool. A game has its own, and the two do not know each other.
 pub layer Over: render.Passes, Glass needs { render.Passes, gpu.Driver }
+
+/// Keeps the menu's letters and quads between frames. The GPU owns its resources; close the painter before the GPU.
+pub struct Painter {
+    // private state
+}
+
+/// An empty painter. No GPU work is done until somebody lends a UI.
+pub fn Painter.new() -> Painter
+
+/// Lends one frame, including only the atlas rows that changed since the previous one.
+pub fn Painter.lend(mut p: Painter, ui: gui.Ui)
+
+/// Image paths of the lent picture, in the order that `draw` takes their textures.
+pub fn Painter.images(p: Painter) -> Vec<str>
+
+/// Draws the lent UI over a target, preserving its contents. An absent image leaves its place empty.
+pub fn Painter.draw(mut p: Painter, mut g: gpu.Gpu, mut c: gpu.Commands, target: gpu.Texture, images: Vec<Option<gpu.Texture>>) needs { gpu.Driver } fails { gpu.Error }
+
+/// Releases its staging memory. The GPU owns the buffers, textures and pipeline.
+pub fn Painter.close(move p: Painter, g: gpu.Gpu) needs { gpu.Driver }
 ```
 
 ## `shaders.blood`: `shaders`

@@ -15,6 +15,6 @@ Upload the whole `build/web/my_game` folder to any static HTTPS server.
 Game source stays the same; the build generates the browser exports.
 Files come from `assets/`; saves stay in this browser, scoped to the page.
 The first key or pointer press enables sound. Touch and gamepads also work.
-The current host draws unlit 2D sprites, shapes, world text and HUD labels.
-The separate `screen.show` menu pass and 3D are not drawn yet.
+The host draws unlit 2D sprites, shapes, text, and the same menus as `screen.show`.
+The generated game's title, pause and settings work unchanged; 3D is not drawn yet.
 See [the browser proofs and limits](../tools/web/README.md).

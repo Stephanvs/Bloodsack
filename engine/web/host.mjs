@@ -86,6 +86,11 @@ export class Host {
       try {
         const response = await fetch(assetURL(path, location.href), { signal: this.abort.signal });
         if (!response.ok) throw Error(`HTTP ${response.status}`);
+        if (path.toLowerCase().endsWith('.png') && this.exports.sack_web_picture) {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          this.withBytes([path, bytes], (p, n, data, count) => { if (!this.exports.sack_web_picture(this.id, p, n, data, count)) throw Error(`could not decode ${path}`); });
+          return;
+        }
         const image = await createImageBitmap(await response.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
         const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext('2d', { willReadFrequently: true });
         context.drawImage(image, 0, 0); const rgba = context.getImageData(0, 0, image.width, image.height).data;

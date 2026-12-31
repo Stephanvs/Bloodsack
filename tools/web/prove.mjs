@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import { resolve, join, extname, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { inflateSync } from 'node:zlib';
+import { CDP, decodePNG } from './edge.mjs';
 
 const [delivery, state, sampleArg = '3'] = process.argv.slice(2);
 assert(delivery && state, 'usage: node tools/web/prove.mjs DELIVERY NATIVE_STATE [SAMPLES=3]');
@@ -37,44 +37,6 @@ await new Promise(r => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}/`;
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
-class CDP {
-  constructor(ws) {
-    this.ws = ws; this.id = 0; this.pending = new Map(); this.errors = [];
-    ws.onmessage = event => {
-      const m = JSON.parse(event.data), call = this.pending.get(m.id);
-      if (call) { this.pending.delete(m.id); clearTimeout(call.timer); m.error ? call.reject(Error(m.error.message)) : call.resolve(m.result); }
-      if (m.method === 'Runtime.exceptionThrown') this.errors.push(JSON.stringify(m.params.exceptionDetails));
-    };
-  }
-  static async connect(url) { const ws = new WebSocket(url); await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; }); return new CDP(ws); }
-  call(method, params = {}) {
-    return new Promise((resolve, reject) => {
-      const id = ++this.id, timer = setTimeout(() => { this.pending.delete(id); reject(Error(`CDP timeout: ${method}`)); }, 15000);
-      this.pending.set(id, { resolve, reject, timer }); this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-  async evaluate(expression) {
-    let r;
-    try { r = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); }
-    catch(e) { throw Error(`${e.message}: ${expression.slice(0,180)}`); }
-    if (r.exceptionDetails) throw Error(JSON.stringify(r.exceptionDetails));
-    return r.result.value;
-  }
-}
-
-// Decode Chrome's RGB/RGBA PNG, so a clear canvas cannot pass as a first picture.
-function decodePNG(png) {
-  let at = 8, w, h, channels, parts = [];
-  while (at < png.length) { const n = png.readUInt32BE(at), type = png.toString('ascii', at + 4, at + 8), b = png.subarray(at + 8, at + 8 + n); if (type === 'IHDR') { w = b.readUInt32BE(0); h = b.readUInt32BE(4); assert.equal(b[8], 8); channels = b[9] === 6 ? 4 : b[9] === 2 ? 3 : 0; assert(channels); } if (type === 'IDAT') parts.push(b); at += n + 12; }
-  const raw = inflateSync(Buffer.concat(parts)), stride = w * channels, pixels = Buffer.alloc(w * h * 4); let prior = Buffer.alloc(stride), offset = 0;
-  const paeth = (a, b, c) => { const p = a + b - c, aa = Math.abs(p - a), bb = Math.abs(p - b), cc = Math.abs(p - c); return aa <= bb && aa <= cc ? a : bb <= cc ? b : c; };
-  for (let row = 0; row < h; row++) { const filter = raw[offset++], current = Buffer.from(raw.subarray(offset, offset + stride)); offset += stride;
-    for (let i = 0; i < stride; i++) { const a = i >= channels ? current[i - channels] : 0, b = prior[i], c = i >= channels ? prior[i - channels] : 0; const add = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >> 1 : paeth(a, b, c); current[i] = (current[i] + add) & 255; }
-    prior = current;
-    for (let x = 0; x < w; x++) { const to = (row * w + x) * 4; pixels[to] = current[x * channels]; pixels[to + 1] = current[x * channels + 1]; pixels[to + 2] = current[x * channels + 2]; pixels[to + 3] = channels === 4 ? current[x * channels + 3] : 255; }
-  }
-  return { width:w, height:h, pixels };
-}
 function pixel(png, x, y) { const image = decodePNG(png); assert(x < image.width && y < image.height); return [...image.pixels.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)]; }
 
 const results = [];
