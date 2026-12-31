@@ -53,10 +53,18 @@ float4 flat_fs(Out i) : SV_Target
 [shader("fragment")]
 float4 flat_mask_fs(Out i) : SV_Target
 {
+#ifdef SACK_WGSL
+    // Every lane computes its footprint before the kind selects a branch.
+    float2 footprint = max(abs(ddx(i.uv)) + abs(ddy(i.uv)), 1e-9);
+#endif
     float kind = i.shape.z - 4 * floor(i.shape.z / 4);
     if (kind == 3 && i.shape.w < 8) {
         // Whole texels, each larger than a pixel. Where two of them meet in this pixel, the sampler mixes them by their shares of it.
+#ifdef SACK_WGSL
+        float2 size = size_of(images.sizes, uint(i.shape.w)), at = i.uv * size, wide = footprint * size;
+#else
         float2 size = size_of(images.sizes, uint(i.shape.w)), at = i.uv * size, wide = max(abs(ddx(i.uv)) + abs(ddy(i.uv)), 1e-9) * size;
+#endif
         float2 border = floor(at + 0.5);
         i.uv = (border + clamp((at - border) / wide, -0.5, 0.5)) / size;
     }

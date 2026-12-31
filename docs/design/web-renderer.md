@@ -101,3 +101,33 @@ means vary substantially for the old host (38.69, 5.90, 3.85 ms); the shared
 path has 1.35, 1.31, 1.47 ms. These include browser scheduling, not hardware
 GPU timestamps. The starter's two first pictures are 820 and 859 ms. All runs
 end in the complete native state without host or GPU problems.
+
+## Retained 2D lamps in Edge
+
+The joined base `fa93c7ce` plus the WGSL derivative hoists uses the production
+build command for `examples/web_lamps_check`. This small game calls the existing
+`light2_check.bounce_room` scene with no browser-specific game source. Its native
+reference and browser both draw all twenty frames, sending B at frame indices
+4, 12 and 16 and D at index 8. Six checkpoints cover direct light, a later direct
+frame, bounce, quarter-pixel camera movement, direct again and bounce again.
+
+All six complete game states agree. All six 480 by 270 pictures agree exactly:
+777,600 pixels, maximum channel difference zero. There are no host, GPU or
+debugger errors before the intentional invalid PNG; that PNG returns zero and
+names `broken.png`. Skipping `bounce_sources_cs` with `--omit-bounce` lets both
+direct checkpoints pass, then fails the bounce picture with 70,520 pixels over
+six levels and maximum channel difference 80. Each run uses its own fresh,
+muted headless Edge process and profile, closed by the harness. These are
+functional checks, with no startup timing claim.
+
+The delivery has 24 reachable shader entries, 1,316,250 wasm bytes and 1,356,892
+raw startup bytes. Per-response gzip level 6 gives 517,352 bytes; Brotli quality
+6 gives 454,137. The static server must enable compression itself. All 70 native
+render shader payloads are byte-for-byte unchanged from the joined base.
+
+Dawn exposed two errors which native module validation could not find:
+`flat_lit_fs` and `flat_mask_fs` used derivatives inside a branch on the flat
+shape kind. The Slang sources hoist those derivatives only for WGSL. The browser
+still receives asynchronous shader and pipeline validation errors after its
+synchronous driver calls; those errors are logged, and preparation and recovery
+remain separate host work.

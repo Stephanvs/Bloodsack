@@ -26,6 +26,10 @@ float3 shown(float3 x)
 [shader("fragment")]
 float4 flat_lit_fs(Out i) : SV_Target
 {
+#ifdef SACK_WGSL
+    // A flat kind can differ between neighbouring primitives; derivatives must precede that choice.
+    float2 pixel_dx = ddx(i.uv), pixel_dy = ddy(i.uv);
+#endif
     float lights = floor(i.shape.z / 16), way = floor((i.shape.z - 16 * lights) / 4), kind = i.shape.z - 16 * lights - 4 * way;
     float4 color = color_of(i, kind, lit.sizes);
     float2 at = i.pos.xy;
@@ -35,7 +39,11 @@ float4 flat_lit_fs(Out i) : SV_Target
         // the world on.
         if (image) {
             float2 size = size_of(lit.sizes, uint(i.shape.w) % 8), off = ((floor(i.uv * size) + 0.5) / size - i.uv);
+#ifdef SACK_WGSL
+            float2 dx = pixel_dx, dy = pixel_dy;
+#else
             float2 dx = ddx(i.uv), dy = ddy(i.uv);
+#endif
             float det = dx.x * dy.y - dx.y * dy.x;
             if (abs(det) > 1e-12) at += float2(off.x * dy.y - off.y * dy.x, off.y * dx.x - off.x * dx.y) / det;
         } else at = (floor((at - lit.zero) / lit.block) + 0.5) * lit.block + lit.zero;

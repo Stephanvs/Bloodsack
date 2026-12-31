@@ -27,8 +27,9 @@ from its existing procedural sprites by `examples/swarm/assets/make.py`.
 PNGs use Blood's decoder: a canvas round trip changes the RGB of transparent
 texels and therefore the filtered edge of a sprite.
 Built-in cues, file cues decoded by Web Audio, and game-mixed samples reach the
-audio context after a press. The current host draws unlit 2D; 2D lighting,
-3D and recovery after a lost GPU are not implemented. Physical gamepad
+audio context after a press. Shared `light2.Lamps` now draws 2D direct lamps,
+shadows and one diffuse bounce. Other effects remain experimental, and recovery
+after a lost GPU is not implemented. Physical gamepad
 hardware is unproven; its mapping is tested with simulated browser devices.
 
 `screen.show` menus use the same `screen.Screen` pass, font atlas and shaders.
@@ -59,7 +60,25 @@ CPU definition, including patch boundaries and both 32-bit words. Its WGSL
 workgroup gather avoids the unsupported plain-integer atomic translation;
 native DXIL and SPIR-V bytes stay unchanged. `--omit-upper` deliberately loses
 the second word of each patch and must fail. This is a shader proof, not a
-claim that the browser host draws the complete lighting pass yet.
+claim about a complete game on its own.
+
+The two-room game proves the complete shared lamp path with the normal build:
+
+```
+blood build web_lamps_check.reference.main --dev -o lamp-native.exe
+./lamp-native.exe
+blood run sack_tool.main -- build examples/web_lamps_check --web
+node tools/web/lamps-prove.mjs build/web/web_lamps_check .scratch/lamp-native
+```
+
+The reference draws all twenty frames offscreen through Direct3D12. Edge receives
+the same B/D keys through its debugger and checks six full states and 480x270
+pictures: direct light, retained direct light, bounce, a quarter-pixel camera
+move, direct light again and bounce again. It also checks a broken PNG diagnostic
+names its path. `--omit-bounce` skips the bounce-source dispatch in the test server
+without changing files and must fail the bounce picture. WGSL derivatives are
+computed before the lit-sprite and shadow-mask kind branches because Dawn refuses
+them inside divergent control flow; native shader payloads are unchanged.
 
 ```
 node --test tools/web/host.test.mjs
