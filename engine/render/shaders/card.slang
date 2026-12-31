@@ -18,6 +18,7 @@ struct CardOut
     float4 pos : SV_Position;
     float4 color : TEXCOORD0;
     float4 uv : TEXCOORD1;                    // place in the image, and from -1 to 1 across the card
+    nointerpolation float4 part : TEXCOORD3;  // the part of the image, from its left upper corner to its right lower one
     nointerpolation float2 kind : TEXCOORD2;  // whether it shows an image, and 1 when it adds, 2 when it multiplies, 3 when it screens
 };
 
@@ -49,6 +50,7 @@ CardOut card_vs(CardIn q, uint id : SV_VertexID)
     o.pos = mul(vframe.to_clip, float4(q.at.xyz + x * k.x + y * k.y, 1));
     o.color = q.color;
     o.uv = float4(lerp(q.uv.x, q.uv.z, k.x * 0.5 + 0.5), lerp(q.uv.w, q.uv.y, k.y * 0.5 + 0.5), k);
+    o.part = float4(min(q.uv.xy, q.uv.zw), max(q.uv.xy, q.uv.zw));
     float filter = floor(q.facing.w / 2);
     o.kind = float2(q.facing.w - 2 * filter, q.at.w < 0 ? 1 : filter > 0 ? filter + 1 : 0);
     return o;
@@ -64,6 +66,7 @@ CardOut band_vs(BandIn q)
     o.pos = mul(vframe.to_clip, float4(q.at.xyz, 1));
     o.color = float4(q.color.rgb, abs(q.color.a));
     o.uv = float4(0, 0, frac(abs(q.at.w)) > 0.4 ? sign(q.at.w) : 0, 0);
+    o.part = 0;
     float filter = floor(abs(q.at.w));
     o.kind = float2(2, q.color.a < 0 ? 1 : filter > 0 ? filter + 1 : 0);
     return o;
@@ -72,13 +75,18 @@ CardOut band_vs(BandIn q)
 FRAGMENT_FRAME;
 FRAGMENT_SAMPLED(Sampler2D, image, 0);
 FRAGMENT_SAMPLED(Sampler3D, air, 1);
+struct Sheet { float2 size; float2 unused; };  // of the image, in its pixels
+FRAGMENT_UNIFORM(Sheet, sheet, 1);
 
 // Its colour, and how much it covers of this pixel.
 float4 seen(CardOut i)
 {
     float4 color = i.color;
-    if (i.kind.x == 1) color *= image.Sample(i.uv.xy);
-    else {
+    if (i.kind.x == 1) {
+        // Half a pixel inside of the part, where it has a neighbour: see `color_of` in `flat.slangh`.
+        float2 inset = 0.5 / sheet.size;
+        color *= image.Sample(clamp(i.uv.xy, i.part.xy + select(i.part.xy > 0, inset, 0), i.part.zw - select(i.part.zw < 1, inset, 0)));
+    } else {
         // A glow without an edge: 1 in the middle, and 0 with no slope at its rim.
         float r2 = i.kind.x == 2 ? i.uv.z * i.uv.z : dot(i.uv.zw, i.uv.zw);
         float e = saturate(1 - r2);

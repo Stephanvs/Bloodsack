@@ -33,11 +33,15 @@ Out flat_vs(Quad q, uint id : SV_VertexID)
     return o;
 }
 
+struct Sizes { float4 sizes[4]; };  // of the eight images, two in each
+FRAGMENT_FRAME;
+FRAGMENT_UNIFORM(Sizes, images, 1);
+
 [shader("fragment")]
 float4 flat_fs(Out i) : SV_Target
 {
     float way = floor(i.shape.z / 4);
-    float4 color = color_of(i, i.shape.z - 4 * way);
+    float4 color = color_of(i, i.shape.z - 4 * way, images.sizes);
     // A filter says how much it leaves of what is behind: all of it where it covers nothing.
     if (way == 2) return float4(1 - color.a + color.rgb * color.a, 1);
     // Colours are multiplied by their cover. Light that only adds covers nothing.
@@ -46,4 +50,4 @@ float4 flat_fs(Out i) : SV_Target
 
 // How much of the pixel a quad covers, whatever its colour is: for a mask of what stops light.
 [shader("fragment")]
-float4 flat_mask_fs(Out i) : SV_Target { return color_of(i, i.shape.z - 4 * floor(i.shape.z / 4)).a; }
+float4 flat_mask_fs(Out i) : SV_Target { return color_of(i, i.shape.z - 4 * floor(i.shape.z / 4), images.sizes).a; }

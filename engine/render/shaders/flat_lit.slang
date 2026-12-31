@@ -27,13 +27,12 @@ float3 shown(float3 x)
 float4 flat_lit_fs(Out i) : SV_Target
 {
     float lights = floor(i.shape.z / 16), way = floor((i.shape.z - 16 * lights) / 4), kind = i.shape.z - 16 * lights - 4 * way;
-    float4 color = color_of(i, kind);
+    float4 color = color_of(i, kind, lit.sizes);
     float2 at = i.pos.xy;
     if (lit.block > 0) {
         // One light for each pixel of the image: that in its middle. A shape has the pixels of the world.
         if (kind == 0 || kind == 3) {
-            uint image = uint(i.shape.w) % 8;
-            float2 size = image % 2 == 0 ? lit.sizes[image / 2].xy : lit.sizes[image / 2].zw, off = ((floor(i.uv * size) + 0.5) / size - i.uv);
+            float2 size = size_of(lit.sizes, uint(i.shape.w) % 8), off = ((floor(i.uv * size) + 0.5) / size - i.uv);
             float2 dx = ddx(i.uv), dy = ddy(i.uv);
             float det = dx.x * dy.y - dx.y * dy.x;
             if (abs(det) > 1e-12) at += float2(off.x * dy.y - off.y * dy.x, off.y * dx.x - off.x * dx.y) / det;
