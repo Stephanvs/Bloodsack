@@ -1,0 +1,263 @@
+/// The GPU contract over the flat host boundary, beside the driver already provided.
+namespace wgpu
+
+/// A game names this after `platform.Native`. Its default GPU then uses WebGPU.
+pub bundle Backend = { Host, Driver }
+
+/// Opens a WebGPU device without a window. `vulkan` selects Vulkan underneath wgpu-native.
+pub fn open(vulkan: bool = false) -> gpu.Gpu needs { Host } fails { gpu.Error } {
+    gpu.Gpu.adopt(open_device(vulkan)?)
+}
+
+priv fn open_device(vulkan: bool = false) -> u64 needs { Host } fails { gpu.Error } {
+    let n = Host.open(yes(vulkan))
+    if n == 0 { fail gpu.Error { what: "open WebGPU", why: "no device slot is available" } }
+    let id = TAG | n.to_u64()<<48 | n.to_u64()
+    let out: [u32; 10] = [0; 10]
+    loop {
+        let state = Host.info(n, mut out)
+        if state > 0 { return id }
+        if state < 0 { fail refused(id, "open WebGPU") }
+        if out[0] == 0 { fail gpu.Error { what: "open WebGPU", why: "the browser host must request its device before entering Blood" } }
+        Host.yield_cpu()
+    }
+}
+
+/// Records commands in CPU memory. GPU operations and mappings remain in the host.
+pub layer Driver: gpu.Driver, platform.Cards needs { Host, gpu.Driver, platform.Cards, platform.Sdl } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = new_state();
+    defer release_state(move held);
+
+    fn are_real() -> bool { true }
+    fn open(how: platform.GpuOptions) -> platform.OpenCard fails { platform.Error } {
+        if how.backend != .Any { return platform.Cards.open(how)? }
+        let device = open_device() catch { gpu.Error { what, why } => fail platform.Error { what, why } }
+        platform.OpenCard { device, proof: 0 }
+    }
+    fn answers(device: u64, proof: u64) -> bool { if ours(device) { info(device)[1] == 0 } else { platform.Cards.answers(device, proof) } }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { platform.Error } {
+        if !ours(device) { return platform.Cards.attach(device, window, vsync)? }
+        let .Some(h) = platform.window_handles(window) else { fail platform.Error { what: "attach WebGPU", why: "this native surface host currently needs a Windows window" } }
+        let id = create(device, 7, [h.program.to_u32(), (h.program>>32).to_u32(), h.window.to_u32(), (h.window>>32).to_u32(), yes(vsync)]) catch { gpu.Error { what, why } => fail platform.Error { what, why } }
+        std.sync.Shared.with_mutex(held) { mut s => s.surfaces.insert(window, (device_of(device), id.to_u32())) }
+        gpu.Surface.adopt(id, .Bgra8Srgb)
+    }
+    fn detach(device: u64, window: u64) {
+        if !ours(device) { return platform.Cards.detach(device, window) }
+        std.sync.Shared.with_mutex(held) { mut s => if s.surfaces.remove(window) is .Some(x) { Host.drop(x.0, 7, x.1) } }
+    }
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) { if !ours(device) { platform.Cards.let_go(device, proof, lists, reads) } }
+    fn mistakes() -> Vec<str> { platform.Cards.mistakes() }
+
+    fn caps(device: u64) -> gpu.Caps {
+        if !ours(device) { return gpu.Driver.caps(device) }
+        let n = info(device)
+        gpu.Caps { driver: "webgpu", card: "wgpu-native", samplers: n[2], storage_textures: n[3], storage_buffers: n[4], uniforms: n[5], color_targets: n[6], color_bytes_per_sample: n[7], may_wait: n[0] != 0 }
+    }
+    fn supports(device: u64, f: gpu.Format, u: gpu.TextureUse) -> bool {
+        if !ours(device) { return gpu.Driver.supports(device, f, u) }
+        if u.storage || u.compute_read || u.compute_write || u.compute_read_write {
+            if u.compute_read_write { return f is .R32Float | .R32Uint }
+            return f is .Rgba8 | .Rgba16Float | .R32Float | .Rg32Float | .Rgba32Float | .R32Uint | .Rg32Uint
+        }
+        !u.target || f.block() == 1
+    }
+    fn takes_samples(device: u64, format: gpu.Format, samples: u32) -> bool { if ours(device) { samples == 1 || samples == 4 && format.block() == 1 } else { gpu.Driver.takes_samples(device, format, samples) } }
+    fn now_ns() -> u64 { Host.now() }
+    fn wait(device: u64) {
+        if !ours(device) { return gpu.Driver.wait(device) }
+        if info(device)[0] == 0 { return }
+        let ticket = Host.submit(device_of(device), [], [])
+        if ticket != 0 && (try wait_ticket(device, ticket)).is_ok() { let out: Vec<u8> = []
+    let _ = Host.take(device_of(device), ticket, mut out) }
+        std.sync.Shared.with_mutex(held) { mut s => collect(mut s) }
+    }
+    fn close(device: u64) {
+        if !ours(device) { return gpu.Driver.close(device) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let lists: Vec<u64> = [x for x in s.lists.keys() if gpu.same_gpu(x, device)]
+            for x in lists { let _ = s.lists.remove(x) }
+            let staging: Vec<u64> = [x for x in s.staging.keys() if gpu.same_gpu(x, device)]
+            for x in staging { let _ = s.staging.remove(x) }
+            s.dropped.retain { x => !gpu.same_gpu(x.0, device) }
+            s.sent.retain { x => x.0 != device_of(device) }
+        }
+        Host.drop(device_of(device), 0, 0)
+    }
+    fn lost(device: u64) -> bool { if ours(device) { info(device)[1] != 0 } else { gpu.Driver.lost(device) } }
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } { if ours(device) { create(device, 1, [bytes, buffer_uses(uses)])? } else { gpu.Driver.make_buffer(device, bytes, uses)? } }
+    fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } { if ours(device) { create(device, 2, [spec.width, spec.height, format(spec.format), shape(spec.shape), spec.layers, spec.mips, spec.samples, texture_uses(spec.uses)])? } else { gpu.Driver.make_texture(device, spec)? } }
+    fn make_sampler(device: u64, spec: gpu.SamplerSpec) -> u64 fails { gpu.Error } { if ours(device) { create(device, 3, [yes(spec.smooth), yes(spec.repeat), std.num.clamp(spec.anisotropy, 1.0, 16.0).to_u32(), if spec.compare is .Some(c) { compare(c) } else { 0 }])? } else { gpu.Driver.make_sampler(device, spec)? } }
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } { if ours(device) { pipeline(device, spec)? } else { gpu.Driver.make_pipeline(device, spec)? } }
+    fn make_compute(device: u64, s: gpu.Shader) -> u64 fails { gpu.Error } { if ours(device) { create(device, 6, [shader(device, s)?])? } else { gpu.Driver.make_compute(device, s)? } }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } {
+        if !ours(device) { return gpu.Driver.make_staging(device, bytes)? }
+        std.sync.Shared.with_mutex(held) { mut s => s.next += 1
+    let id = device & gpu.OWNER | s.next
+    s.staging.insert(id, Vec.filled(bytes.to_u64(), 0))
+    id }
+    }
+    fn make_ray_shape(device: u64, spec: gpu.RayShapeSpec) -> u64 fails { gpu.Error } { if !ours(device) { return gpu.Driver.make_ray_shape(device, spec)? }
+    fail gpu.Error { what: "make hardware rays", why: "WebGPU has no portable hardware ray interface. Use engine/rays software trees" } }
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { gpu.Error } { if !ours(device) { return gpu.Driver.make_ray_scene(device, most)? }
+    fail gpu.Error { what: "make a hardware ray scene", why: "WebGPU has no portable hardware ray interface" } }
+    fn label(device: u64, kind: gpu.Kind, id: u64, name: str) { if !ours(device) { gpu.Driver.label(device, kind, id, name) } }
+    fn drop(device: u64, kind: gpu.Kind, id: u64) {
+        if !ours(device) { return gpu.Driver.drop(device, kind, id) }
+        std.sync.Shared.with_mutex(held) { mut s => if kind is .Staging { let _ = s.staging.remove(id)
+    let _ = s.mapped.remove(id) } else { s.dropped.push((device, kind_of(kind), id.to_u32()))
+    collect(mut s) } }
+    }
+    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } {
+        if !ours(device) { return gpu.Driver.map(device, staging)? }
+        let at: u64 = 0
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let count: u64 = 0
+            let _ = s.staging.modify(staging) { mut bytes => at = Host.address(mut bytes)
+                count = bytes.len() }
+            s.mapped.insert(staging, (at, count))
+        }
+        if at == 0 { fail gpu.Error { what: "map staging memory", why: gpu.CLOSED } }
+        at
+    }
+    fn put_bytes(at: u64, bytes: [u8]) { if mapped_here(held, at) { Host.put(at, bytes) } else { gpu.Driver.put_bytes(at, bytes) } }
+    fn put_f32(at: u64, data: [f32]) { if !mapped_here(held, at) { return gpu.Driver.put_f32(at, data) }
+    let b = std.bytes.Bytes.new()
+    for n in data { b.push_u32_le(n.to_bits()) }
+    Host.put(at, b.view_of()) }
+    fn put_u32(at: u64, data: [u32]) { if !mapped_here(held, at) { return gpu.Driver.put_u32(at, data) }
+    let b = std.bytes.Bytes.new()
+    for n in data { b.push_u32_le(n) }
+    Host.put(at, b.view_of()) }
+    fn unmap(device: u64, staging: u64) { if !ours(device) { gpu.Driver.unmap(device, staging) } }
+    fn read_buffer(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } { if ours(device) { read(device, 1, b.id(), [offset, bytes], bytes)? } else { gpu.Driver.read_buffer(device, b, offset, bytes)? } }
+    fn read_texture(device: u64, t: gpu.Texture, mip: u32, layer: u32) -> Vec<u8> fails { gpu.Error } { if ours(device) { read(device, 2, t.id(), [mip, layer], gpu.mip_bytes(t, mip).to_u32())? } else { gpu.Driver.read_texture(device, t, mip, layer)? } }
+    fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        if !ours(device) { return gpu.Driver.start_read(device, b, offset, bytes)? }
+        let n = Host.read(device_of(device), 1, b.id().to_u32(), [offset, bytes])
+        if n == 0 { fail refused(device, "start GPU readback") }
+        gpu.Reading { memory: tagged(device, n), fence: tagged(device, n) }
+    }
+    fn is_read(device: u64, r: gpu.Reading) -> bool { if ours(device) { gpu.same_gpu(device, r.memory) && Host.poll(device_of(device), r.memory.to_u32()) > 0 } else { gpu.Driver.is_read(device, r) } }
+    fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } { if ours(device) { take(device, r.memory.to_u32(), bytes)? } else { gpu.Driver.finish_read(device, r, bytes)? } }
+    fn begin(device: u64) -> u64 fails { gpu.Error } {
+        if !ours(device) { return gpu.Driver.begin(device)? }
+        std.sync.Shared.with_mutex(held) { mut s => collect(mut s)
+    s.next += 1
+    let id = device & gpu.OWNER | s.next
+    s.lists.insert(id, List {})
+    id }
+    }
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } {
+        if !ours(device) { return gpu.Driver.submit(device, c, wait)? }
+        let .Some(l) = std.sync.Shared.with_mutex(held) { mut s => s.lists.remove(c) } else { fail gpu.Error { what: "submit WebGPU commands", why: "the list was already submitted or its device was closed" } }
+        if wait && info(device)[0] == 0 { fail gpu.Error { what: "submit and wait", why: ASYNC } }
+        if l.failed is .Some(e) { fail e.clone() }
+        let ticket = Host.submit(device_of(device), l.words, l.bytes)
+        if ticket == 0 { fail refused(device, "submit WebGPU commands") }
+        if wait { wait_ticket(device, ticket)?
+    let out: Vec<u8> = []
+    let _ = Host.take(device_of(device), ticket, mut out) }
+        std.sync.Shared.with_mutex(held) { mut s => if !wait { s.sent.push((device_of(device), ticket)) }
+    for x in l.lent { s.dropped.push((device, 2, x)) }
+    collect(mut s) }
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } {
+        if !ours(c) { return gpu.Driver.lend_picture(c, surface)? }
+        let out: [u32; 4] = [0; 4]
+        if Host.acquire(device_of(c), surface.to_u32(), mut out) == 0 { return .None }
+        std.sync.Shared.with_mutex(held) { mut s => let _ = s.lists.modify(c) { mut l => l.lent.push(out[0]) } }
+        .Some(gpu.Lent { texture: tagged(c, out[0]), width: out[1], height: out[2] })
+    }
+    fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) {
+        if !ours(c) { return gpu.Driver.copy_in(c, staging, buffers, textures) }
+        std.sync.Shared.with_mutex(held) { mut s =>
+            let data = s.staging.lookup(staging) ?? []
+            let _ = s.lists.modify(c) { mut l =>
+                for b in buffers { let bytes = data.view_of()[b.from_.to_u64()..(b.from_+b.bytes).to_u64()]
+    let at = append_data(mut l, bytes)
+    append_record(mut l, 1, [b.to.id().to_u32(), b.offset, at, b.bytes]) }
+                for t in textures { let width = std.num.max(t.to.width>>t.mip, 1)
+    let block = t.to.format.block()
+    let bytes = ((width+block-1)/block)*((t.rows+block-1)/block)*t.to.format.bytes()
+    let at = append_data(mut l, data.view_of()[t.from_.to_u64()..(t.from_+bytes).to_u64()])
+    append_record(mut l, 2, [t.to.id().to_u32(), t.mip, t.layer, t.top, t.rows, at, bytes]) }
+            }
+        }
+    }
+    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) { if !ours(c) { return gpu.Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
+    record(held, c, 3, [from_.id().to_u32(), from_at, to.id().to_u32(), to_at, bytes]) }
+    fn build_rays(c: u64, x: gpu.RayShape, corners: gpu.Buffer, first: u32, bend: bool) { if !ours(c) { return gpu.Driver.build_rays(c, x, corners, first, bend) }
+    record(held, c, 99, []) }
+    fn place_rays(c: u64, scene: gpu.Buffer, things: [gpu.RayThing]) { if !ours(c) { return gpu.Driver.place_rays(c, scene, things) }
+    record(held, c, 99, []) }
+    fn make_mips(c: u64, t: gpu.Texture) { if !ours(c) { return gpu.Driver.make_mips(c, t) }
+    record(held, c, 23, [t.id().to_u32()]) }
+    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) { if !ours(c) { return gpu.Driver.blit(c, from_, to) }
+    record(held, c, 24, [from_.id().to_u32(), to.id().to_u32()]) }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) { if !ours(c) { return gpu.Driver.uniform_f32(c, stage, slot, data) }
+    uniforms(held, c, stage, slot, [n.to_bits() for n in data]) }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) { if !ours(c) { return gpu.Driver.uniform_u32(c, stage, slot, data) }
+    uniforms(held, c, stage, slot, data) }
+    fn time_groups(device: u64, on: bool) { if !ours(device) { gpu.Driver.time_groups(device, on) } }
+    fn group_times(device: u64) -> Vec<gpu.GroupTime> { if ours(device) { [] } else { gpu.Driver.group_times(device) } }
+    fn group(c: u64, name: str) { if !ours(c) { gpu.Driver.group(c, name) } }
+    fn end_group(c: u64) { if !ours(c) { gpu.Driver.end_group(c) } }
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        if !ours(c) { return gpu.Driver.begin_render(c, colors, depth) }
+        let w: Vec<u32> = [colors.len().to_u32(), if depth is .Some(d) { d.texture.id().to_u32() } else { 0 }, if depth is .Some(d) { yes(d.clear.is_some()) } else { 0 }, if depth is .Some(d) { (d.clear??1.0).to_bits() } else { 0 }, if depth is .Some(d) { yes(d.keep) } else { 0 }, if depth is .Some(d) { d.layer.to_u32() } else { 0 }]
+        for color in colors { let clear = color.clear??[0.0; 4]
+    for n in [color.texture.id().to_u32(), color.mip, color.layer, yes(color.clear.is_some()), clear[0].to_bits(), clear[1].to_bits(), clear[2].to_bits(), clear[3].to_bits(), if color.resolve is .Some(t) { t.id().to_u32() } else { 0 }] { w.push(n) } }
+        record(held, c, 5, w)
+        c
+    }
+    fn bind(p: u64, x: gpu.Pipeline) { if !ours(p) { return gpu.Driver.bind(p, x) }
+    record(held, p, 7, [x.id().to_u32()]) }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { if !ours(p) { return gpu.Driver.viewport(p, x, y, w, h) }
+    record(held, p, 8, [x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()]) }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { if !ours(p) { return gpu.Driver.scissor(p, x, y, w, h) }
+    record(held, p, 9, [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()]) }
+    fn bind_vertices(p: u64, xs: [gpu.Buffer]) { if !ours(p) { return gpu.Driver.bind_vertices(p, xs) }
+    let w: Vec<u32> = [xs.len().to_u32()]
+    for x in xs { w.push(x.id().to_u32()) }
+    record(held, p, 10, w) }
+    fn bind_indices(p: u64, b: gpu.Buffer, wide: bool) { if !ours(p) { return gpu.Driver.bind_indices(p, b, wide) }
+    record(held, p, 11, [b.id().to_u32(), yes(wide)]) }
+    fn bind_textures(p: u64, stage: gpu.Stage, xs: [gpu.Sampled]) { if !ours(p) { return gpu.Driver.bind_textures(p, stage, xs) }
+    let w: Vec<u32> = [stage_of(stage), xs.len().to_u32()]
+    for x in xs { w.push(x.texture.id().to_u32())
+    w.push(x.sampler.id().to_u32()) }
+    record(held, p, 12, w) }
+    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) { if !ours(p) { return gpu.Driver.bind_storage_textures(p, stage, xs) }
+    let w: Vec<u32> = [stage_of(stage), xs.len().to_u32()]
+    for x in xs { w.push(x.id().to_u32()) }
+    record(held, p, 13, w) }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) { if !ours(p) { return gpu.Driver.bind_buffers(p, stage, xs) }
+    let w: Vec<u32> = [stage_of(stage), xs.len().to_u32()]
+    for x in xs { w.push(x.id().to_u32()) }
+    record(held, p, 14, w) }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) { if !ours(p) { return gpu.Driver.draw(p, vertices, how) }
+    record(held, p, 15, [vertices, how.instances, how.first_vertex, how.first_instance]) }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) { if !ours(p) { return gpu.Driver.draw_indexed(p, indices, how) }
+    record(held, p, 16, [indices, how.instances, how.first_index, how.base_vertex.to_u32(), how.first_instance]) }
+    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) { if !ours(p) { return gpu.Driver.draw_indirect(p, args, indexed, count, offset) }
+    record(held, p, 17, [args.id().to_u32(), yes(indexed), count, offset]) }
+    fn end_render(p: u64) { if !ours(p) { return gpu.Driver.end_render(p) }
+    record(held, p, 6, []) }
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 { if !ours(c) { return gpu.Driver.begin_compute(c, textures, buffers) }
+    let w: Vec<u32> = [textures.len().to_u32(), buffers.len().to_u32()]
+    for t in textures { w.push(t.texture.id().to_u32())
+    w.push(t.mip)
+    w.push(t.layer) }
+    for b in buffers { w.push(b.id().to_u32()) }
+    record(held, c, 18, w)
+    c }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) { if !ours(p) { return gpu.Driver.bind_compute(p, x) }
+    record(held, p, 19, [x.id().to_u32()]) }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { if !ours(p) { return gpu.Driver.dispatch(p, x, y, z) }
+    record(held, p, 20, [x, y, z]) }
+    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) { if !ours(p) { return gpu.Driver.dispatch_indirect(p, args, offset) }
+    record(held, p, 21, [args.id().to_u32(), offset]) }
+    fn end_compute(p: u64) { if !ours(p) { return gpu.Driver.end_compute(p) }
+    record(held, p, 22, []) }
+}

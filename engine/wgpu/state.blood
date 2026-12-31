@@ -1,0 +1,99 @@
+/// CPU recording and staging. All bytes handed to the host are snapshots.
+namespace wgpu
+
+const TAG: u64 = 0xC000_0000_0000_0000
+const ASYNC: str = "this device cannot wait for the GPU. Start a download, return to the frame loop, ask ready or use gpu.Readback.take, and take its bytes only when they have arrived"
+
+priv fn ours(id: u64) -> bool { id & 0xC000_0000_0000_0000 == TAG }
+priv fn device_of(id: u64) -> u32 { ((id >> 48) & 0x3FFF).to_u32() }
+priv fn tagged(device: u64, id: u32) -> u64 { device & gpu.OWNER | id.to_u64() }
+priv fn stage_of(stage: gpu.Stage) -> u32 { match stage { .Vertex => 0, .Fragment => 1, .Compute => 2 } }
+priv fn yes(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+priv struct List { words: Vec<u32> = [], bytes: Vec<u8> = [], lent: Vec<u32> = [], failed: Option<gpu.Error> = .None }
+priv struct State {
+    next: u64 = 0x100_0000_0000
+    lists: Map<u64, List> = Map.new()
+    staging: Map<u64, Vec<u8>> = Map.new()
+    dropped: Vec<(u64, u32, u32)> = []
+    sent: Vec<(u32, u32)> = []
+    surfaces: Map<u64, (u32, u32)> = Map.new()
+    mapped: Map<u64, (u64, u64)> = Map.new()
+}
+priv fn release_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State {}) }
+priv fn mapped_here(held: std.sync.Shared<std.sync.Mutex<State>>, at: u64) -> bool {
+    std.sync.Shared.with_mutex(held) { mut s => s.mapped.values().any { x => at >= x.0 && at < x.0 + x.1 } }
+}
+priv fn append_record(mut l: List, op: u32, args: [u32]) { l.words.push(op)
+    l.words.push(args.len().to_u32())
+    for n in args { l.words.push(n) } }
+priv fn append_data(mut l: List, bytes: [u8]) -> u32 {
+    while l.bytes.len() % 256 != 0 { l.bytes.push(0) }
+    let at = l.bytes.len().to_u32()
+    for b in bytes { l.bytes.push(b) }
+    at
+}
+priv fn record(held: std.sync.Shared<std.sync.Mutex<State>>, id: u64, op: u32, args: [u32]) {
+    if id == 0 { return }
+    std.sync.Shared.with_mutex(held) { mut s => let _ = s.lists.modify(id) { mut l => append_record(mut l, op, args) } }
+}
+priv fn uniforms(held: std.sync.Shared<std.sync.Mutex<State>>, id: u64, stage: gpu.Stage, slot: u32, words: [u32]) {
+    let b = std.bytes.Bytes.new()
+    for n in words { b.push_u32_le(n) }
+    std.sync.Shared.with_mutex(held) { mut s => let _ = s.lists.modify(id) { mut l =>
+        let at = append_data(mut l, b.view_of())
+        append_record(mut l, 4, [stage_of(stage), slot, at, words.len().to_u32() * 4])
+    } }
+}
+priv fn info(device: u64) -> [u32; 10] needs { Host } { let out: [u32; 10] = [0; 10]
+    let _ = Host.info(device_of(device), mut out)
+    out }
+priv fn refused(device: u64, what: str) -> gpu.Error needs { Host } {
+    let out: Vec<u8> = Vec.filled(8192, 0)
+    let n = std.num.min(Host.error(device_of(device), mut out), out.len())
+    gpu.Error { what: what.clone(), why: std.text.from_utf8_slice(out.view_of()[0..n]) ?? "WebGPU returned an invalid diagnostic" }
+}
+priv fn create(device: u64, kind: u32, words: [u32], data: [u8] = []) -> u64 needs { Host } fails { gpu.Error } {
+    let n = Host.create(device_of(device), kind, words, data)
+    if n == 0 { fail refused(device, "make a WebGPU resource") }
+    tagged(device, n)
+}
+priv fn shader(device: u64, s: gpu.Shader) -> u32 needs { Host } fails { gpu.Error } {
+    if s.wgsl.is_empty() { fail gpu.Error { what: "translate ${s.name} for WebGPU", why: if s.wgsl_why.is_empty() { "this shader was built before WGSL output. Run tools/shaders" } else { s.wgsl_why.clone() } } }
+    let bytes = std.bytes.of_str("${s.name}\0${s.wgsl}")
+    create(device, 4, [stage_of(s.stage), s.samplers, s.textures, s.buffers, s.write_textures, s.write_buffers, s.uniforms, s.name.len().to_u32()], bytes)?.to_u32()
+}
+priv fn wait_ticket(device: u64, ticket: u32) needs { Host } fails { gpu.Error } {
+    loop {
+        let state = Host.poll(device_of(device), ticket)
+        if state > 0 { return }
+        if state < 0 { fail refused(device, "finish GPU work") }
+        if info(device)[0] == 0 { fail gpu.Error { what: "wait for GPU work", why: ASYNC } }
+        Host.yield_cpu()
+    }
+}
+priv fn read(device: u64, kind: u32, id: u64, words: [u32], bytes: u32) -> Vec<u8> needs { Host } fails { gpu.Error } {
+    if info(device)[0] == 0 { fail gpu.Error { what: "read GPU bytes synchronously", why: ASYNC } }
+    let ticket = Host.read(device_of(device), kind, id.to_u32(), words)
+    if ticket == 0 { fail refused(device, "start GPU readback") }
+    take(device, ticket, bytes)?
+}
+priv fn take(device: u64, ticket: u32, bytes: u32) -> Vec<u8> needs { Host } fails { gpu.Error } {
+    wait_ticket(device, ticket)?
+    let out: Vec<u8> = Vec.filled(bytes.to_u64(), 0)
+    if Host.take(device_of(device), ticket, mut out) < 0 { fail refused(device, "take GPU readback") }
+    out
+}
+priv fn kind_of(k: gpu.Kind) -> u32 { match k { .Buffer => 1, .Texture => 2, .Sampler => 3, .Pipeline => 5, .Compute => 6, _ => 0 } }
+priv fn collect(mut s: State) needs { Host } {
+    if s.lists.is_empty() {
+        for x in std.mem.take(mut s.dropped) { Host.drop(device_of(x.0), x.1, x.2) }
+    }
+    let pending: Vec<(u32, u32)> = []
+    for x in std.mem.take(mut s.sent) {
+        if Host.poll(x.0, x.1) > 0 { let out: Vec<u8> = []
+    let _ = Host.take(x.0, x.1, mut out) } else { pending.push(x) }
+    }
+    s.sent = pending
+}
