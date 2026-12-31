@@ -5,7 +5,8 @@ float flow(float old, float a, float b)
 {
     float head = a - b;
     float push = abs(head) > u.yield_height ? head - (head > 0 ? u.yield_height : -u.yield_height) : 0;
-    return (old + 9.81 * 0.5 * (a + b) * push * (u.dt / u.cell)) * u.damp;
+    float slump = max(0, abs(head) - u.repose) * (head >= 0 ? 1 : -1) * u.cell / (8 * u.dt);
+    return (old + 9.81 * 0.5 * (a + b) * push * (u.dt / u.cell)) * u.damp + slump;
 }
 [shader("compute")]
 [numthreads(64, 1, 1)]

@@ -2,10 +2,10 @@
 namespace liquid
 
 @derive(Copy)
-struct Stream { into: sack.Id, pos: math.Vec3, velocity: math.Vec3, radius: f32, age: f32 }
+struct Stream { into: sack.Id, pos: math.Vec3, velocity: math.Vec3, radius: f32, age: f32, rate: f32 }
 @derive(Copy)
-struct Still { pos: math.Vec3, size: math.Vec3 }
-struct PoolCard { entity: sack.Id, card: Card, floor: math.Vec3, size: math.Vec3, cell: f32 }
+struct Still { pos: math.Vec3, size: math.Vec3, velocity: math.Vec3 }
+struct PoolCard { entity: sack.Id, card: Card, floor: math.Vec3, size: math.Vec3, cell: f32, ceiling: f32 }
 struct Picture {
     pools: Vec<HeldPool> = []
     streams: Vec<Stream> = []
@@ -40,11 +40,11 @@ fn Picture.keep(mut s: Picture, p: Part, transform: sack.Store<sack.Transform3>)
         if pour.rate > 0.0 && pour_ok(pour) && t.pos.is_finite() && s.pools.any({ pool => pool.entity == pour.into }) && s.streams.len() < 8 {
             let age: f32 = 0.0
             for inlet in p.water.inlets { if inlet.entity == e { age = p.water.seconds - inlet.since } }
-            s.streams.push(Stream { into: pour.into, pos: t.pos, velocity: pour.velocity, radius: pour.radius, age })
+            s.streams.push(Stream { into: pour.into, pos: t.pos, velocity: pour.velocity, radius: pour.radius, age, rate: pour.rate })
         }
     }
     s.still.clear()
-    sack.read2(p.floating, transform) { _, f, t => if float_ok(f) && s.still.len() < 16 { s.still.push(Still { pos: t.pos, size: f.size.scale(t.scale) }) } }
+    sack.read2(p.floating, transform) { _, f, t => if float_ok(f) && t.pos.is_finite() && s.still.len() < 16 { s.still.push(Still { pos: t.pos, size: f.size.scale(t.scale), velocity: f.velocity }) } }
 }
 
 /// Adds liquids to the engine frame. No pools means the standard plan and no GPU resources.
@@ -112,11 +112,17 @@ fn Picture.advance(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
             let nx = std.num.clamp((p.volume.pool.size.x / p.volume.pool.cell).ceil().to_u32(), 2, 512)
             let nz = std.num.clamp((p.volume.pool.size.z / p.volume.pool.cell).ceil().to_u32(), 2, 512)
             let .Some(initial) = Surface.level(nx, nz, p.volume.pool.size.x / nx.to_f32(), p.volume.level() - p.volume.floor.y) else { continue }
-            s.cards.push(PoolCard { entity: p.entity, card: Card.open(mut g, initial)?, floor: p.volume.floor, size: p.volume.pool.size, cell: p.volume.pool.cell })
+            s.cards.push(PoolCard { entity: p.entity, card: Card.open(mut g, initial)?, floor: p.volume.floor, size: p.volume.pool.size, cell: p.volume.pool.cell, ceiling: p.volume.pool.size.y })
             // This surface already contains every arrival through this fixed tick.
             continue
         }
         let .Some(index) = existing else { continue }
+        let ceiling = s.cards[index].ceiling
+        for j in s.streams { if j.into == p.entity { ceiling = std.f32.min(ceiling, j.pos.y - p.volume.floor.y) } }
+        for tick in s.pending { for a in tick.arrivals { if a.into == p.entity { ceiling = std.f32.min(ceiling, a.mouth - p.volume.floor.y) } } }
+        // A submerged mouth cannot be a ceiling below the volume that the rules already retained.
+        ceiling = std.f32.max(ceiling, p.volume.level() - p.volume.floor.y + 0.0001)
+        s.cards[index].ceiling = ceiling
         let card = s.cards[index].card
         for tick in s.pending {
             for a in tick.arrivals {
@@ -124,7 +130,7 @@ fn Picture.advance(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
                 let uv = a.at.sub(p.volume.floor)
                 let x = std.f32.clamp((uv.x / p.volume.pool.size.x + 0.5) * card.across.to_f32(), 0.0, (card.across - 1).to_f32()).to_u32()
                 let z = std.f32.clamp((uv.z / p.volume.pool.size.z + 0.5) * card.along.to_f32(), 0.0, (card.along - 1).to_f32()).to_u32()
-                card.pour(mut c, x, z, a.amount)
+                card.receive(mut c, x, z, a.amount, a.radius, ceiling)
             }
             for a in tick.ripples {
                 if a.into != p.entity { continue }
@@ -133,7 +139,7 @@ fn Picture.advance(mut s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands) needs { 
                 let z = std.f32.clamp((uv.z / p.volume.pool.size.z + 0.5) * card.along.to_f32(), 0.0, (card.along - 1).to_f32()).to_u32()
                 card.wake(mut c, x, z, a.velocity, a.radius)
             }
-            card.step(mut c, tick.seconds, p.volume.pool.matter)
+            card.bounded_step(mut c, tick.seconds, p.volume.pool.matter, ceiling)
         }
     }
     s.pending.clear()
@@ -158,6 +164,35 @@ fn Picture.numbers(s: Picture, p: HeldPool, card: Card, stream: Option<Stream> =
             let radius = b.size.length() * 0.7
             for x in [b.pos.x, b.pos.z, radius, radius] { n.push(x) }
         } else { for _ in 0..4 { n.push(0.0) } }
+    }
+    let impacts: Vec<math.Vec4> = []
+    for j in s.streams {
+        if j.into != p.entity { continue }
+        let fall = std.f32.max(0.0, j.pos.y - v.level())
+        let seconds = (j.velocity.y + std.f32.sqrt(j.velocity.y * j.velocity.y + 19.62 * fall)) / 9.81
+        let at = j.pos.add(j.velocity.scale(seconds)).add(math.Vec3.new(0.0, -4.905 * seconds * seconds, 0.0))
+        if j.age >= seconds && v.covers(at) {
+            impacts.push(math.Vec4.new(at.x, at.z, std.f32.max(0.07, j.radius * 1.8), std.f32.min(1.0, std.f32.sqrt(j.rate * 24.0))))
+        }
+    }
+    let wakes: Vec<math.Vec4> = []
+    let motion: Vec<math.Vec4> = []
+    for b in s.still {
+        let wet = std.f32.clamp((v.level() - b.pos.y + b.size.y * 0.5) / std.f32.max(0.01, b.size.y), 0.0, 1.0)
+        if wet <= 0.0 || b.pos.y + b.size.y * 0.5 < v.level() - 0.15 || !v.covers(b.pos) { continue }
+        wakes.push(math.Vec4.new(b.pos.x, b.pos.z, b.size.x * 0.5, b.size.z * 0.5))
+        motion.push(math.Vec4.new(b.velocity.x, b.velocity.z, b.velocity.y, std.f32.min(1.0, b.velocity.length() * 0.6) * std.f32.min(1.0, wet * 8.0)))
+    }
+    for x in [1.0 / (1.0 + m.viscosity * 8.0), impacts.len().to_f32(), wakes.len().to_f32(), m.scattering] { n.push(x) }
+    for i in 0..8 {
+        let a = if i < impacts.len() { impacts[i] } else { math.Vec4.ZERO }
+        for x in [a.x, a.y, a.z, a.w] { n.push(x) }
+    }
+    for group in [wakes, motion] {
+        for i in 0..16 {
+            let a = if i < group.len() { group[i] } else { math.Vec4.ZERO }
+            for x in [a.x, a.y, a.z, a.w] { n.push(x) }
+        }
     }
     n
 }
@@ -190,7 +225,7 @@ fn Picture.paint(s: Picture, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.
         gpu.GraphicsSpec { vertex: if shadow { liquid_shadow_vs() } else { liquid_vs() }, fragment: if shadow { gpu.depth_fs() } else { liquid_fs() }, outputs: if shadow { [] } else { [gpu.Output { format: .Rgba16Float }] }, depth: .Some(gpu.DepthTest { pass: if shadow { .LessEqual } else { .GreaterEqual }, write: shadow }), cull: .None }
     }?
     let stream_pipeline = f.pipeline(mut g, if shadow { "liquid stream shadow" } else { "liquid stream" }) { =>
-        gpu.GraphicsSpec { vertex: if shadow { liquid_stream_shadow_vs() } else { liquid_stream_vs() }, fragment: if shadow { gpu.depth_fs() } else { liquid_fs() }, outputs: if shadow { [] } else { [gpu.Output { format: .Rgba16Float }] }, depth: .Some(gpu.DepthTest { pass: if shadow { .LessEqual } else { .GreaterEqual }, write: shadow }), cull: .None }
+        gpu.GraphicsSpec { vertex: if shadow { liquid_stream_shadow_vs() } else { liquid_stream_vs() }, fragment: if shadow { gpu.depth_fs() } else { liquid_fs() }, outputs: if shadow { [] } else { [gpu.Output { format: .Rgba16Float }] }, depth: .Some(gpu.DepthTest { pass: if shadow { .LessEqual } else { .GreaterEqual }, write: shadow }), cull: .Back }
     }?
     let numbers = s.numbers(pool, card)
     c.vertex_uniform(1, numbers)

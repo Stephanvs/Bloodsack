@@ -13,6 +13,7 @@ pub struct Surface {
     priv x: Vec<f32>
     priv z: Vec<f32>
     priv limits: Vec<f32>
+    priv incoming: Vec<f32>
     priv next: Vec<f32>
 }
 
@@ -21,7 +22,7 @@ pub fn Surface.level(across: u32, along: u32, cell: f32, height: f32) -> Option<
     if across < 2 || along < 2 || across > 512 || along > 512 { return .None }
     if !(cell >= 0.01 && cell <= 10.0 && height >= 0.0 && height <= 100.0 && cell.is_finite() && height.is_finite()) { return .None }
     let n = across.to_u64() * along.to_u64()
-    .Some(Surface { across, along, cell, h: Vec.filled(n, height), x: Vec.filled(n, 0.0), z: Vec.filled(n, 0.0), limits: Vec.filled(n, 1.0), next: Vec.filled(n, 0.0) })
+    .Some(Surface { across, along, cell, h: Vec.filled(n, height), x: Vec.filled(n, 0.0), z: Vec.filled(n, 0.0), limits: Vec.filled(n, 1.0), incoming: Vec.filled(n, 1.0), next: Vec.filled(n, 0.0) })
 }
 
 /// The height of every cell, row by row along X, with rows along Z.
@@ -34,13 +35,36 @@ pub fn Surface.volume(s: Surface) -> f64 {
     total * s.cell.to_f64() * s.cell.to_f64()
 }
 
-/// Adds cubic metres at one cell. Returns false without changing anything for a bad cell or amount.
-pub fn Surface.pour(mut s: Surface, x: u32, z: u32, volume: f32) -> bool {
-    if x >= s.across || z >= s.along || !(volume >= 0.0 && volume.is_finite()) { return false }
-    let i = (z * s.across + x).to_u64()
-    let h = s.h[i] + volume / (s.cell * s.cell)
-    if !h.is_finite() || h > 100.0 { return false }
-    s.h[i] = h
+/// Adds cubic metres over a round footprint, at least two cells in radius. Edges retain the full amount.
+/// Returns false without changing heights for a bad input or insufficient room below 100 metres.
+pub fn Surface.pour(mut s: Surface, x: u32, z: u32, volume: f32, radius: f32 = 0.0) -> bool {
+    s.receive(x, z, volume, radius, 100.0)
+}
+
+fn Surface.receive(mut s: Surface, x: u32, z: u32, volume: f32, radius: f32, ceiling: f32) -> bool {
+    if x >= s.across || z >= s.along || !(volume >= 0.0 && volume.is_finite() && radius >= 0.0 && radius.is_finite() && ceiling > 0.0 && ceiling.is_finite()) { return false }
+    let local: f32 = 0.0
+    let room: f32 = 0.0
+    for row in 0..s.along { for col in 0..s.across {
+        let i = (row * s.across + col).to_u64()
+        let dx = (col.to_i64() - x.to_i64()).to_f32() * s.cell
+        let dz = (row.to_i64() - z.to_i64()).to_f32() * s.cell
+        let weight = std.f32.max(0.0, 1.0 - (dx * dx + dz * dz).sqrt() / std.f32.max(radius, s.cell * 2.0))
+        let headroom = std.f32.max(0.0, ceiling - s.h[i])
+        s.next[i] = headroom * weight
+        local += s.next[i]
+        room += headroom
+    } }
+    let amount = volume / (s.cell * s.cell)
+    if amount > room { return false }
+    let near = std.f32.min(amount, local)
+    let first = if local > 0.0 { near / local } else { 0.0 }
+    let rest = if room > near { (amount - near) / (room - near) } else { 0.0 }
+    for i in 0..s.h.len() {
+        let received = s.next[i] * first
+        let farther = std.f32.max(0.0, ceiling - s.h[i] - received) * rest
+        s.h[i] = std.f32.min(ceiling, s.h[i] + received + farther)
+    }
     true
 }
 
@@ -65,20 +89,25 @@ pub fn Surface.wake(mut s: Surface, x: u32, z: u32, velocity: math.Vec3, radius:
 /// Advances by up to 1/30 second. The caller chooses fixed inputs; no clocks or threads are read.
 /// Four substeps and an outgoing limiter keep a dry cell from giving away water it does not have.
 pub fn Surface.step(mut s: Surface, seconds: f32, matter: Matter = Matter.water()) -> bool {
+    s.bounded_step(seconds, matter, 100.0)
+}
+
+fn Surface.bounded_step(mut s: Surface, seconds: f32, matter: Matter, ceiling: f32) -> bool {
     if !(seconds >= 0.0 && seconds <= 1.0 / 30.0 && seconds.is_finite()) || !matter.problems().is_empty() { return false }
     if seconds == 0.0 { return true }
-    for _ in 0..4 { s.advance(seconds * 0.25, matter) }
+    for _ in 0..4 { s.advance(seconds * 0.25, matter, ceiling) }
     true
 }
 
-fn Surface.advance(mut s: Surface, dt: f32, m: Matter) {
+fn Surface.advance(mut s: Surface, dt: f32, m: Matter, ceiling: f32) {
     let damp = 1.0 / (1.0 + 80.0 * m.viscosity * dt)
     let yield = m.yield_stress / (m.density * 9.81)
+    let repose = if m.viscosity >= 1.0 { s.cell * 0.75 } else { 1000.0 }
     for row in 0..s.along {
         for col in 0..s.across {
             let i = (row * s.across + col).to_u64()
-            s.x[i] = if col + 1 < s.across { flow(s.x[i], s.h[i], s.h[i + 1], dt / s.cell, damp, yield) } else { 0.0 }
-            s.z[i] = if row + 1 < s.along { flow(s.z[i], s.h[i], s.h[i + s.across.to_u64()], dt / s.cell, damp, yield) } else { 0.0 }
+            s.x[i] = if col + 1 < s.across { flow(s.x[i], s.h[i], s.h[i + 1], dt / s.cell, damp, yield, repose) } else { 0.0 }
+            s.z[i] = if row + 1 < s.along { flow(s.z[i], s.h[i], s.h[i + s.across.to_u64()], dt / s.cell, damp, yield, repose) } else { 0.0 }
         }
     }
     for row in 0..s.along {
@@ -88,13 +117,15 @@ fn Surface.advance(mut s: Surface, dt: f32, m: Matter) {
             let back = if row > 0 { s.z[i - s.across.to_u64()] } else { 0.0 }
             let out = std.f32.max(s.x[i], 0.0) + std.f32.max(s.z[i], 0.0) + std.f32.max(-left, 0.0) + std.f32.max(-back, 0.0)
             s.limits[i] = if out > 0.0 { std.f32.min(1.0, s.h[i] * s.cell / (dt * out)) } else { 1.0 }
+            let into = std.f32.max(-s.x[i], 0.0) + std.f32.max(-s.z[i], 0.0) + std.f32.max(left, 0.0) + std.f32.max(back, 0.0)
+            s.incoming[i] = if into > 0.0 { std.f32.min(1.0, std.f32.max(0.0, ceiling - s.h[i]) * s.cell / (dt * into)) } else { 1.0 }
         }
     }
     for row in 0..s.along {
         for col in 0..s.across {
             let i = (row * s.across + col).to_u64()
-            if col + 1 < s.across { s.x[i] *= if s.x[i] >= 0.0 { s.limits[i] } else { s.limits[i + 1] } }
-            if row + 1 < s.along { s.z[i] *= if s.z[i] >= 0.0 { s.limits[i] } else { s.limits[i + s.across.to_u64()] } }
+            if col + 1 < s.across { s.x[i] *= if s.x[i] >= 0.0 { std.f32.min(s.limits[i], s.incoming[i + 1]) } else { std.f32.min(s.limits[i + 1], s.incoming[i]) } }
+            if row + 1 < s.along { s.z[i] *= if s.z[i] >= 0.0 { std.f32.min(s.limits[i], s.incoming[i + s.across.to_u64()]) } else { std.f32.min(s.limits[i + s.across.to_u64()], s.incoming[i]) } }
         }
     }
     for row in 0..s.along {
@@ -108,10 +139,11 @@ fn Surface.advance(mut s: Surface, dt: f32, m: Matter) {
     std.mem.swap(mut s.h, mut s.next)
 }
 
-fn flow(old: f32, a: f32, b: f32, dt_cell: f32, damp: f32, yield: f32) -> f32 {
+fn flow(old: f32, a: f32, b: f32, dt_cell: f32, damp: f32, yield: f32, repose: f32) -> f32 {
     let head = a - b
     let push = if head.abs() > yield { head - if head > 0.0 { yield } else { -yield } } else { 0.0 }
-    (old + 9.81 * 0.5 * (a + b) * push * dt_cell) * damp
+    let slump = std.f32.max(0.0, head.abs() - repose) * (if head >= 0.0 { 1.0 } else { -1.0 }) / (8.0 * dt_cell)
+    (old + 9.81 * 0.5 * (a + b) * push * dt_cell) * damp + slump
 }
 
 /// A falling portion of a pour, before it meets the surface. Its volume never changes in flight.

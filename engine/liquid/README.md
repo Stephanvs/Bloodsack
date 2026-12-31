@@ -29,6 +29,8 @@ There are at most 16 pools, 8 pours, 1024 portions in flight and 512 by 512 visu
 
 The surface receives the frame's sun, shadow maps, lamps and sky. Opaque mud and lava cast shadows; clear liquids do not. Fog is composed through the frame's air volume. Glass and pools are interleaved by centre distance, with refraction copied after farther glass; intersecting transparent surfaces have the same ordering limitation as glass models. The normal lens passes smooth their edges. Large waves can leave temporal trails because the underlying opaque geometry supplies motion. Pours and waves restart from the current calm volume after a rewind, a new device or more than 600 unshown steps. This changes only the picture.
 
+Visual arrivals retain the mouth height and radius from when their portion was born. A round footprint, at least two cells in radius, spreads each arrival with a normalised weight. A workgroup sums local and total headroom: water that no longer fits locally spreads into remaining room without disappearing. The face limiter also limits incoming water, so flow cannot exceed the pool's visual ceiling. That ceiling is no higher than its box or the lowest mouth seen, unless the authoritative calm surface has already risen above it. A submerged mouth cannot hold retained water below its calm surface. Thick materials relax slopes above 0.75 metres per metre while keeping volume. Wind detail, impact rings, foam, honey's in-scattering and lava's crust affect the picture only. `Matter.scattering` controls the body's extra colour independently of viscosity; a thick clear liquid can leave it at zero. Their motion uses the frame's simulated time, so it pauses with the game. The example's lava light is a normal point lamp in its scene, not simulated heat transfer.
+
 The tests cover volume conservation through a dam break into dry cells, exact rest, free fall, viscous spreading, invalid inputs, analytic lift and snapshot continuation. Deliberately losing volume, adding flow to a flat field and removing positional gravity each fail their known-answer test. GPU command bindings are checked in `gpu.Sim`; a compiler refusal proves raw card state is private. The example's real `phys3` crate settles at its analytic half-immersion height.
 
 ```sh
@@ -39,24 +41,34 @@ blood run --release liquid_check.main -- scene honey.png honey vulkan
 blood run --release liquid_check.main -- compare pool.png pool-vulkan.png
 blood run --release liquid_check.main -- empty
 blood run --release liquid_check.main -- speed
+blood run --release liquid_check.main -- scene water.png large strip
+blood run --release liquid_check.main -- cost
 ```
 
 `vulkan` selects the engine's own backend. `compare` uses the repository tolerance: at most one pixel in 1000 differs by more than 6/255. The example's picture is [here](../../examples/liquid_check/pictures/pool.png).
 
-Measured on Windows with an RTX 3090 at code revision `9b77000dcd97b17ab2fba04008374fb49b1dda6c5be426e593f13d7a75711c9c`. Each backend checked 768 cells after 120 steps in four cases. The maximum difference from the CPU reference was 6.855e-7 metres on Direct3D 12 and 6.557e-7 metres on owned Vulkan; relative volume error was 3.266e-7 on both. Rest stayed exact, and the one-second free-fall error was 1.164e-6 metres. All four presets agreed across backends: each 960 by 640 image had zero of 614,400 pixels beyond 6/255, with a largest channel difference of 2/255. An empty liquid layer kept the same pass list and all 38,400 pixels on each backend.
+The 1080p example also has [honey](../../examples/liquid_check/pictures/honey.png), [lava](../../examples/liquid_check/pictures/lava.png) and before/after falling-crate strips for [water](../../examples/liquid_check/pictures/water-strip.png), [honey](../../examples/liquid_check/pictures/honey-strip.png) and [lava](../../examples/liquid_check/pictures/lava-strip.png). `large` selects 1920 by 1080; `strip` writes five extra frames at 0.017, 0.217, 0.417, 0.817 and 3.000 seconds. Each source frame has the full resolution; the strips fit the five views into a row for comparison. `cost` alternates the same scene with and without its pool, and `speed large` measures the CPU fixed step and a simulation step with one pour arrival as well as rendering.
 
-Costs in milliseconds, median and range of three samples, under the shared GPU scheduler. The scene has one pool, pour and crate, 40 by 40 cells, four simulation substeps and a 960 by 640 picture:
+Measured appearance update on Windows with an RTX 3090, code revision `1d061fb4697e9e2f320bb2fbb9f6419b03fece05e46b1fd9298b182b5e8b1cb0`, retained on `measurement/swarm-5-water-look`. The final handoff adds results and pictures to that code. One pool, one pour and one floating crate, 40 by 40 cells, four substeps, 1920 by 1080 pixels. Timings use the shared GPU scheduler.
 
-| Work | Direct3D 12 | Owned Vulkan |
+| Work, milliseconds | Direct3D 12 | Owned Vulkan |
 |---|---:|---:|
-| CPU fixed step, including phys3 | 0.0083 (0.0076..0.0102) | 0.0072 (0.0071..0.0077) |
-| Record one liquid step | 0.0576 (0.0559..0.0674) | 0.0442 (0.0431..0.0461) |
-| Submit and wait for one liquid step | 0.0310 (0.0299..0.0313) | 0.0263 (0.0243..0.0446) |
-| Submit and wait per rendered frame | 0.8989 (0.8928..0.9038) | 1.2667 (0.8372..1.5035) |
+| Added pool rendering, median of seven paired differences | 0.1083 | 0.1101 |
+| Full range of paired differences | 0.0765..0.1592 | -0.2095..0.3725 |
+| CPU fixed step including phys3, median of three | 0.0075 | 0.0072 |
+| Record a liquid step with one pour arrival, median of three | 0.0621 | 0.0439 |
+| Submit and wait for that liquid step, median of three | 0.0365 | 0.0316 |
+| Submit and wait per whole rendered scene, median of three | 2.1218 | 1.9734 |
 
-There are 60 warm rendered frames. Each simulation sample is the median of five empty-list/64-step pairs, with pair order alternating, after 20 warm steps. Recording and submission intervals have the matching empty-list interval subtracted, then are divided by 64. Each CPU sample warms a cloned pond for 720 further fixed steps and measures 240, including steady-state eviction of visual history. Each render sample records the whole frame eight times in one list and subtracts an empty submission. It adds no new simulation orders; the simulation cost is listed separately. Submission-and-wait intervals are wall-clock measurements, not GPU timestamps. Vulkan frame costs varied substantially in these samples; the range is retained. The renderer's recording time is outside its frame interval.
+`cost` warms 180 rendered frames, then alternates seven pairs of the same scene with and without its pool, reversing pair order each time. Every interval records 16 draws in one list and subtracts an empty submission. One full draw after each plan switch fills fresh lighting tables; the measured picture receives its own liquid loan. The delta is the median of the seven paired differences, not a difference of independent medians. One Vulkan baseline ran longer and gave a negative delta; all seven samples are retained. The upper observed added-render cost was 0.3726 ms, below the 1 ms target.
 
-The focused CPU suite passed 160 tests across `gpu`, `liquid`, `render` and the example, followed by two frame-contract tests after uniform cleanup and two snapshot/history tests after the final history change. The deliberate conservation, rest, gravity and history-allocation faults were caught. The private-card-state and world-entity compiler refusals passed. Full repository verification remains pending in CI. Native Direct3D 12 and owned Vulkan were exercised; generated WGSL is not a claim of tested liquid rendering in a browser.
+`speed large` takes three samples after 60 warm frames. Each simulation sample is the median of five alternating empty-list/64-step pairs after 20 warm steps. Every step includes an arrival of 0.025/60 cubic metres over a 0.09 metre footprint; recording and submission have their matching empty interval subtracted. CPU samples warm a cloned pond for 720 further fixed steps and measure 240, including steady-state history eviction. Each render sample repeats eight draws with no new simulation orders. Simulation and rendering are separate. All submission-and-wait values are wall-clock intervals, not GPU timestamps; renderer recording is outside the render interval. The CPU fixed ranges were 0.0068..0.0098 ms and 0.0070..0.0073 ms; simulation submission ranges were 0.0363..0.0380 ms and 0.0309..0.0321 ms, respectively.
+
+Both backends pass the four 120-step reference cases and the new 30-second mud/lava pours. The largest GPU/CPU height gap is 1.225e-5 metres. Rest is exact; one-second free fall differs by 1.164e-6 metres. Each long pour adds 0.75 cubic metres, stays at or below its 1 metre mouth, and has a largest final slope of 0.755 metres per metre. Its relative volume error is 6.757e-7 on both backends. Corner footprints and filled local footprints also retain their volume; converging face flows respect the ceiling.
+
+At 1080p, the four D3D12/owned-Vulkan image pairs have 45 water, 41 honey, 42 mud and 36 lava pixels beyond 6/255, out of 2,073,600 each. Largest channel differences are 17, 14, 13 and 14. All pass the repository limit of one in 1000 pixels. An empty liquid layer has identical pass lists and all 38,400 checked pixels on each backend, and adds no passes or GPU resources to a game that starts without pools.
+
+The changed liquid package and CPU example pass 22 tests. Deliberately restoring single-cell deposition, losing overflow, removing slope relaxation, removing the incoming limit and showing foam before contact each fail their test. Earlier conservation, rest, gravity and history-allocation mutations were also caught. Full repository verification remains pending in CI. Native Direct3D 12 and owned Vulkan were exercised; generated WGSL is not a claim of tested liquid rendering in a browser.
 
 The solver uses the virtual-pipe height-field model with a shared-face outgoing limiter. No source was copied from Bones. Its full 3D APIC solver was read as design context.
 

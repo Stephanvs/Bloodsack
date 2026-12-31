@@ -78,8 +78,8 @@ pub fn Card.open(mut g: gpu.Gpu, initial: Surface) -> Card needs { gpu.Driver } 
 /// Advances the picture by the same four substeps as `Surface.step`. A bad input records a useful error.
 pub fn Card.step(b: Card, mut c: gpu.Commands, seconds: f32, matter: Matter = Matter.water()) needs { gpu.Driver }
 
-/// Adds volume to the visual field. This does not change any calm surface or volume used by the game.
-pub fn Card.pour(b: Card, mut c: gpu.Commands, x: u32, z: u32, volume: f32) needs { gpu.Driver }
+/// Adds volume over a round footprint, at least two cells in radius. No gameplay volume changes.
+pub fn Card.pour(b: Card, mut c: gpu.Commands, x: u32, z: u32, volume: f32, radius: f32 = 0.0) needs { gpu.Driver }
 
 /// A visual splash or wake. It changes face velocities, never the field's volume or gameplay forces.
 pub fn Card.wake(b: Card, mut c: gpu.Commands, x: u32, z: u32, velocity: math.Vec3, radius: f32) needs { gpu.Driver }
@@ -98,13 +98,17 @@ pub struct Proof {
     pub volume_error: f64 = 0.0
     pub rest_exact: bool = true
     pub fall_error: f32 = 0.0
+    pub mound_height: f32 = 0.0
+    pub mound_slope: f32 = 0.0
+    pub mound_volume_error: f64 = 0.0
 }
 
 /// What exceeds the test tolerance. The volume tolerance is two parts in 100,000, heights 0.2 mm,
-/// free fall 0.02 mm, and a calm surface must stay bit-for-bit equal.
+/// free fall 0.02 mm, and a calm surface must stay bit-for-bit equal. Thirty-second thick pours
+/// must retain their volume, stay at or below their mouth and have slopes below 45 degrees.
 pub fn Proof.problems(p: Proof) -> Vec<str>
 
-/// Runs a calm column, a dam break into dry cells, a viscous mound, a wake and known free fall. It submits and
+/// Runs a calm column, a dam break, a viscous mound, a wake, known free fall and 30-second mud/lava pours. It submits and
 /// reads back, so use it in a test program, with no game world or fixed-update hook.
 pub fn quality(mut g: gpu.Gpu) -> Proof needs { gpu.Driver } fails { gpu.Error }
 ```
@@ -142,6 +146,8 @@ pub struct Matter {
     pub color: math.Vec3 = math.Vec3.new(0.025, 0.14, 0.18)
     /// Absorption per metre, for red, green and blue light.
     pub absorb: math.Vec3 = math.Vec3.new(0.8, 0.2, 0.12)
+    /// Extra body colour from light scattered inside, 0..1. Independent of viscosity; 0 keeps clear liquids clear.
+    pub scattering: f32 = 0.0
     pub roughness: f32 = 0.06
     pub ior: f32 = 1.333
     pub opaque: bool = false
@@ -307,8 +313,9 @@ pub fn Surface.heights(s: Surface) -> [f32] from
 /// Cubic metres inside the closed field. Uses a wide sum so a test measures the solver, not the sum.
 pub fn Surface.volume(s: Surface) -> f64
 
-/// Adds cubic metres at one cell. Returns false without changing anything for a bad cell or amount.
-pub fn Surface.pour(mut s: Surface, x: u32, z: u32, volume: f32) -> bool
+/// Adds cubic metres over a round footprint, at least two cells in radius. Edges retain the full amount.
+/// Returns false without changing heights for a bad input or insufficient room below 100 metres.
+pub fn Surface.pour(mut s: Surface, x: u32, z: u32, volume: f32, radius: f32 = 0.0) -> bool
 
 /// A visual wake for the CPU reference. Only face velocities change, so no water is created.
 pub fn Surface.wake(mut s: Surface, x: u32, z: u32, velocity: math.Vec3, radius: f32) -> bool

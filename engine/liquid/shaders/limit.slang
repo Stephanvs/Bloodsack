@@ -12,5 +12,7 @@ void liquid_limit_cs(uint3 id : SV_DispatchThreadID)
     float back = i >= u.nx ? state[i - u.nx].z : 0;
     float outward = max(a.y, 0) + max(a.z, 0) + max(-left, 0) + max(-back, 0);
     float scale = outward > 0 ? min(1.0, a.x * u.cell / (u.dt * outward)) : 1;
-    output[i] = float4(scale, 0, 0, 0);
+    float inward = max(-a.y, 0) + max(-a.z, 0) + max(left, 0) + max(back, 0);
+    float receive = inward > 0 ? min(1.0, max(0, u.ceiling - a.x) * u.cell / (u.dt * inward)) : 1;
+    output[i] = float4(scale, receive, 0, 0);
 }

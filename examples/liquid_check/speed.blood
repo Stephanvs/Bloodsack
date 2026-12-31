@@ -9,7 +9,10 @@ fn median(move xs: Vec<f32>) -> f32 {
 fn batch(card: liquid.Card, mut g: gpu.Gpu, steps: u64) -> (f32, f32) needs { gpu.Driver } fails { gpu.Error } {
     let c = g.commands()?
     let begin = g.now_ns()
-    for _ in 0..steps { card.step(mut c, sack.TICK) }
+    for _ in 0..steps {
+        card.pour(mut c, 20, 20, 0.025 * sack.TICK, 0.09)
+        card.step(mut c, sack.TICK)
+    }
     let recorded = g.now_ns()
     c.submit_and_wait(g)?
     let end = g.now_ns()
@@ -17,13 +20,14 @@ fn batch(card: liquid.Card, mut g: gpu.Gpu, steps: u64) -> (f32, f32) needs { gp
 }
 
 /// Three runs of the example at 960 by 640, with 60 warm frames. Each simulation sample uses five
-/// alternating pairs of an empty submission and 64 steps, after 20 warm steps. Submission-and-wait
+/// alternating pairs of an empty submission and 64 steps with one arrival each, after 20 warm steps. Submission-and-wait
 /// time minus the empty list is reported separately from recording time; it is not a GPU timestamp.
-pub fn speed(mut g: gpu.Gpu) needs { gpu.Driver, render.Passes, liquid.Shelf, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+pub fn speed(mut g: gpu.Gpu, large: bool = false) needs { gpu.Driver, render.Passes, liquid.Shelf, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
     let r = render.Renderer.open(mut g)?
     add_glass(mut r, mut g)?
     r.exact = true
-    let target = g.texture(gpu.TextureSpec { width: 960, height: 640, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let (width, height) = if large { (1920u32, 1080u32) } else { (960u32, 640u32) }
+    let target = g.texture(gpu.TextureSpec { width, height, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
     let w = pond()
     let cx = sack.Ctx {}
     cx.time.dt = sack.TICK
@@ -41,7 +45,7 @@ pub fn speed(mut g: gpu.Gpu) needs { gpu.Driver, render.Passes, liquid.Shelf, st
     let .Some(initial) = liquid.Surface.level(40, 40, 0.1, 0.8) else { return }
     let card = liquid.Card.open(mut g, initial)?
     let _ = batch(card, mut g, 20)?
-    std.sys.Stdio.write_out("card ${g.caps().card}; 960x640; 40x40 cells; 4 substeps; 1 pool, pour and crate\n")?
+    std.sys.Stdio.write_out("card ${g.caps().card}; ${width}x$height; 40x40 cells; 4 substeps; 1 pool, pour and crate\n")?
     for run in 0..3 {
         let record: Vec<f32> = []
         let submitted: Vec<f32> = []
@@ -64,6 +68,55 @@ pub fn speed(mut g: gpu.Gpu) needs { gpu.Driver, render.Passes, liquid.Shelf, st
         std.sys.Stdio.write_out("run $run: fixed $fixed ms, sim record ${median(move record)} ms, sim submit ${median(move submitted)} ms, frame $render ms\n")?
     }
     card.close(mut g)
+    r.close(g)
+    g.release_texture(target)
+}
+
+fn one_cost(mut r: render.Renderer, mut g: gpu.Gpu, w: Pond, target: gpu.Texture, active: bool) -> f32 needs { gpu.Driver, render.Passes, liquid.Shelf } fails { gpu.Error } {
+    if active { liquid.show(w.liquid, w.transform) } else { liquid.show(liquid.Part {}, w.transform) }
+    // A changed plan can make fresh lighting tables. Fill every once-only resource before timing draws.
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, scene(w), target)
+    let sent = try c.submit_and_wait(g)
+    drawn?
+    sent?
+    if active { liquid.show(w.liquid, w.transform) } else { liquid.show(liquid.Part {}, w.transform) }
+    r.measure_frame(mut g, scene(w), target, 16)?
+}
+
+/// Added rendering cost at 1080p: seven alternating pairs with and without the pool, after 180 warm frames.
+/// Each interval repeats 16 draws and subtracts an empty submission; CPU recording and new simulation are separate.
+pub fn cost(mut g: gpu.Gpu) needs { gpu.Driver, render.Passes, liquid.Shelf, std.sys.Stdio } fails { gpu.Error, std.sys.IoError } {
+    let r = render.Renderer.open(mut g)?
+    add_glass(mut r, mut g)?
+    r.exact = true
+    let target = g.texture(gpu.TextureSpec { width: 1920, height: 1080, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let w = pond()
+    let cx = sack.Ctx {}
+    cx.time.dt = sack.TICK
+    for frame in 0..180 {
+        cx.time.tick = frame
+        step_pond(mut w, mut cx)
+        liquid.show(w.liquid, w.transform)
+        r.time = frame.to_f32() * sack.TICK
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, scene(w), target)
+        let sent = try c.submit()
+        drawn?
+        sent?
+    }
+    g.wait()
+    std.sys.Stdio.write_out("card ${g.caps().card}; 1920x1080; 7 alternating pairs; 16 draws per interval\n")?
+    let differences: Vec<f32> = []
+    for pair in 0..7 {
+        let (bare, liquid) = if pair % 2 == 0 { (one_cost(mut r, mut g, w, target, false)?, one_cost(mut r, mut g, w, target, true)?) } else {
+            let liquid = one_cost(mut r, mut g, w, target, true)?
+            (one_cost(mut r, mut g, w, target, false)?, liquid)
+        }
+        differences.push(liquid - bare)
+        std.sys.Stdio.write_out("pair $pair: bare $bare ms, liquid $liquid ms, added ${liquid - bare} ms\n")?
+    }
+    std.sys.Stdio.write_out("median added ${median(move differences)} ms\n")?
     r.close(g)
     g.release_texture(target)
 }
