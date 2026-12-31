@@ -1,0 +1,54 @@
+"""The image comparison must refuse a broken render as well as accept the same picture."""
+import struct
+import tempfile
+from pathlib import Path
+import unittest
+import zlib
+
+from games import compare, png
+
+
+def write_png(path, pixels, filter_kind=0):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    # One row, two pixels. Its previous row is zero, so Paeth is the left pixel.
+    encoded = bytearray(pixels)
+    for i in range(len(pixels)):
+        left = pixels[i - 4] if i >= 4 else 0
+        predictor = left if filter_kind in (1, 4) else left // 2 if filter_kind == 3 else 0
+        encoded[i] = (pixels[i] - predictor) & 255
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(bytes([filter_kind]) + encoded)) + chunk(b"IEND", b""))
+
+
+class Pictures(unittest.TestCase):
+    def test_equal_pixels_survive_every_png_filter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            reference = Path(folder) / "reference.png"
+            write_png(reference, [15, 60, 200, 255, 100, 25, 80, 255])
+            for kind in range(5):
+                other = Path(folder) / f"filter-{kind}.png"
+                write_png(other, [15, 60, 200, 1, 100, 25, 80, 1], kind)
+                self.assertEqual(compare(other, reference), {"mean_rgb_error": 0, "pixels_over_12": 0})
+
+    def test_a_missing_red_pixel_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            reference, broken = Path(folder) / "reference.png", Path(folder) / "broken.png"
+            write_png(reference, [255, 0, 0, 255, 0, 255, 0, 255])
+            write_png(broken, [0, 0, 0, 255, 0, 255, 0, 255])
+            with self.assertRaisesRegex(ValueError, "pictures differ"):
+                compare(broken, reference)
+
+    def test_a_damaged_png_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "damaged.png"
+            write_png(path, [0] * 8)
+            data = bytearray(path.read_bytes())
+            data[29] ^= 1
+            path.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "damaged"):
+                png(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,138 @@
+"""Capture the same three games on Windows and Linux, then compare their read-back pictures.
+
+python tools/platform/games.py OUTPUT [--against WINDOWS_OUTPUT] [--window]
+Needs the pinned Blood on PATH; Linux also needs build-sdl.sh first. No image library is needed.
+Each game takes three fixed steps. --window also presents two frames of a small cube window.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import zlib
+
+ROOT = Path(__file__).resolve().parents[2]
+GAMES = (
+    ("swarm", "first_light.cli.swarm.main", []),
+    ("harbour", "harbour.main", []),
+    ("cube", "first_light.cli.main", ["--size", "320x180", "--backend", "vulkan"]),
+)
+
+
+def png(path):
+    """Read an RGB/RGBA, non-interlaced, eight-bit PNG, checking its checksums and row filters."""
+    data = Path(path).read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path}: no PNG signature")
+    at, packed, header = 8, bytearray(), None
+    while at < len(data):
+        n = struct.unpack_from(">I", data, at)[0]
+        kind, payload = data[at + 4:at + 8], data[at + 8:at + 8 + n]
+        crc = struct.unpack_from(">I", data, at + 8 + n)[0]
+        if zlib.crc32(kind + payload) != crc:
+            raise ValueError(f"{path}: damaged {kind!r} chunk")
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", payload)
+        if kind == b"IDAT":
+            packed.extend(payload)
+        at += n + 12
+        if kind == b"IEND":
+            break
+    if header is None:
+        raise ValueError(f"{path}: no PNG header")
+    w, h, depth, color, compression, filtering, interlace = header
+    if depth != 8 or color not in (2, 6) or compression or filtering or interlace or not w or not h:
+        raise ValueError(f"{path}: expected a non-interlaced RGB/RGBA eight-bit PNG")
+    channels = 3 if color == 2 else 4
+    stride = w * channels
+    raw = zlib.decompress(packed)
+    if len(raw) != h * (stride + 1):
+        raise ValueError(f"{path}: incomplete PNG rows")
+    previous, rgb = bytearray(stride), bytearray()
+    for y in range(h):
+        start = y * (stride + 1)
+        method, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        if method > 4:
+            raise ValueError(f"{path}: unknown PNG row filter {method}")
+        for i in range(stride):
+            left = row[i - channels] if i >= channels else 0
+            above = previous[i]
+            corner = previous[i - channels] if i >= channels else 0
+            predictor = 0
+            if method == 1:
+                predictor = left
+            elif method == 2:
+                predictor = above
+            elif method == 3:
+                predictor = (left + above) // 2
+            elif method == 4:
+                p = left + above - corner
+                distances = (abs(p - left), abs(p - above), abs(p - corner))
+                predictor = (left, above, corner)[distances.index(min(distances))]
+            row[i] = (row[i] + predictor) & 255
+        for x in range(w):
+            rgb.extend(row[x * channels:x * channels + 3])
+        previous = row
+    return w, h, rgb
+
+
+def compare(actual, reference):
+    a, b = png(actual), png(reference)
+    if a[:2] != b[:2]:
+        raise ValueError(f"different picture sizes: {a[:2]} and {b[:2]}")
+    differences = [abs(x - y) for x, y in zip(a[2], b[2])]
+    mean = sum(differences) / len(differences)
+    changed = sum(max(differences[i:i + 3]) > 12 for i in range(0, len(differences), 3)) / (a[0] * a[1])
+    if mean > 2.0 or changed > 0.02:
+        raise ValueError(f"pictures differ: mean RGB error {mean:.4f}, pixels over 12 {changed:.4%}")
+    return {"mean_rgb_error": mean, "pixels_over_12": changed}
+
+
+def capture(output, against=None, window=False):
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, SDL_GPU_DRIVER="vulkan", SDL_AUDIO_DRIVER="dummy")
+    if sys.platform.startswith("linux"):
+        env["SDL_VIDEODRIVER"] = "offscreen"
+    results = {}
+    for name, entry, extra in GAMES:
+        exe = output / (name + (".exe" if os.name == "nt" else ""))
+        subprocess.run(["blood", "build", entry, "-o", str(exe)], cwd=ROOT, check=True, env=env)
+        picture = output / f"{name}.png"
+        words = [str(exe), "--offscreen", "--frames", "3", "--png", str(picture), *extra]
+        subprocess.run(words, cwd=ROOT, check=True, env=env, timeout=60)
+        width, height, rgb = png(picture)
+        if max(rgb) - min(rgb) < 16 or len(set(zip(rgb[0::3], rgb[1::3], rgb[2::3]))) < 8:
+            raise ValueError(f"{name}: the picture has no scene")
+        results[name] = {"size": [width, height], "fixed_steps": 3}
+        print(f"PASS {name}: {width}x{height}, 3 fixed steps", flush=True)
+        if against:
+            results[name]["comparison"] = compare(picture, against / f"{name}.png")
+            print(f"PASS {name} compared: {json.dumps(results[name]['comparison'])}", flush=True)
+    if window:
+        # A visible run must be explicitly requested. Use the actual display driver, never force one.
+        env.pop("SDL_VIDEODRIVER", None)
+        cube = output / ("cube.exe" if os.name == "nt" else "cube")
+        subprocess.run([str(cube), "--frames", "2", "--size", "320x180", "--backend", "vulkan"],
+                       cwd=ROOT, check=True, env=env, timeout=20)
+        print("PASS Vulkan presentation: 320x180, 2 frames", flush=True)
+    (output / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--against", type=Path)
+    parser.add_argument("--window", action="store_true")
+    args = parser.parse_args()
+    capture(args.output, args.against, args.window)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f"FAIL {error}", file=sys.stderr)
+        sys.exit(1)
