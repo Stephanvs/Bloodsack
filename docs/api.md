@@ -65,7 +65,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 142 types and 378 functions, in the namespace `sack`.
+Every game has it. These are its 148 types and 403 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -77,6 +77,7 @@ Every game has it. These are its 142 types and 378 functions, in the namespace `
 | `events` | Events between systems and modules |
 | `state` | Game states and the gates that run systems by state |
 | `links` | Links between entities, and transforms that follow them |
+| `between` | What moves in steps, shown between two of them |
 | `edits` | Changing a component from outside |
 | `fields` | One field in the bytes of a component |
 | `costs` | What each system costs, in a build that measures |
@@ -152,6 +153,14 @@ pub trait Part {
     /// Draws what the package knows, for somebody who asks. The derive writes it for a part that names a function:
     /// `@sack.Part(debug: draw_debug)` under `@derive(sack.Part)`.
     fn debug(p: Self, mut d: Debug) {}
+    /// Tells a package about the pictures between two steps, when it draws from numbers of its own and not from transforms. The
+    /// derive writes it for a part that names two functions: `@sack.Part(between: show_between, keep: keep_noted)`. The first
+    /// one notes where its things are when a step `begins`, keeps a `sack.Stepped` to know what counts, and asks with `follow3`
+    /// and `carry3` where the picture shows what belongs to an entity. A game says nothing about it.
+    fn between(mut p: Self, mut x: Between) {}
+    /// Hands over what `between` has noted. A network session shows a copy of the world that the steps run in, and makes a new
+    /// one after each step: `next` is that copy, and `old` the one that heard the step begin.
+    fn keep(mut next: Self, mut old: Self) {}
 }
 
 pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused }
@@ -186,6 +195,9 @@ pub trait World {
     /// The engine calls it before each hook. It sets out the events the hook has not seen, and begins
     /// the states that systems asked for.
     fn begin(mut w: Self, stage: Stage) {}
+    /// The engine calls it around a step and around the hooks after it, to show what moves between two steps. A world that is
+    /// written by hand passes it on to the world that it holds.
+    fn between(mut w: Self, mut x: Between) {}
     /// Every living entity.
     fn live(w: Self) -> Vec<Id>
     /// The names of the components `e` has, in the order the world declares them.
@@ -677,13 +689,170 @@ pub fn turned(v: math.Vec2, radians: f32) -> math.Vec2
 
 /// Puts every child that has an `Offset2` where its parent carries it. Call it after the systems that
 /// move the parents. A child of a child follows in the same call.
-///
-/// A child with a `Velocity2` gets that of its parent, because the picture is drawn a little behind the
-/// last step along the velocity, and the two would shake against each other.
-pub fn carry2(mut transform: Store<Transform2>, mut velocity: Store<Velocity2>, offset: Store<Offset2>, links: Links)
+pub fn carry2(mut transform: Store<Transform2>, offset: Store<Offset2>, links: Links)
 
 /// `sack.carry2` in 3D, for children with an `Offset3`.
 pub fn carry3(mut transform: Store<Transform3>, offset: Store<Offset3>, links: Links)
+```
+
+## `between.blood`: What moves in steps, shown between two of them
+
+```blood
+/// A component that the picture shows between two steps. The world's derive knows the four that there are.
+pub trait Moves {
+    /// One to copy into.
+    fn blank() -> Self
+    /// Copies what moves of `x` into `into`, in the memory that is there.
+    fn note(mut into: Self, x: Self)
+    /// Whether nothing moved.
+    fn rests(a: Self, b: Self) -> bool
+    /// How far it went, for `judge`.
+    fn way(a: Self, b: Self) -> math.Vec3 { math.Vec3.ZERO }
+    /// Whether a scale changed its sign. Half way it would be a line.
+    fn flips(a: Self, b: Self) -> bool { false }
+    /// Whether it lives in the plane, where the length of a jump goes by the camera.
+    fn is_flat() -> bool { false }
+    /// Whether it is a place, on which other things hang. They jump with it.
+    fn leads() -> bool { false }
+    /// Where something is that was at `child` and hangs on this, after this has gone from `a` to `b`.
+    fn carried(a: Self, b: Self, child: math.Vec3) -> math.Vec3 { child }
+    /// Whether it turned or grew, so that what hangs on it goes round.
+    fn turns(a: Self, b: Self) -> bool { false }
+    fn place(x: Self) -> math.Vec3 { math.Vec3.ZERO }
+    fn put(mut x: Self, at: math.Vec3) {}
+    /// Adds what a tool needs to draw something else where the picture shows this.
+    fn tell(mut out: Vec<Shown>, who: Id, truth: Self, shown: Self) {}
+    /// Whether only `draw` sees it in between.
+    fn is_drawn() -> bool { false }
+    fn mix(mut out: Self, a: Self, b: Self, share: f32)
+    /// Puts `shown` where `now` is, and `back` puts `now` back to `truth`. What has much to copy swaps the two instead.
+    fn show(mut now: Self, mut shown: Self) { Moves.note(mut now, shown) }
+    fn back(mut now: Self, mut shown: Self, truth: Self) { Moves.note(mut now, truth) }
+    /// Finds the numbers in `now` that are not what was `put` there. The way of each begins and ends where it is now. The
+    /// answer has a bit for each.
+    fn take(mut a: Self, mut b: Self, put: Self, now: Self) -> u32
+    /// `take`, where `b` is what was put there.
+    fn agree(mut a: Self, mut b: Self, now: Self)
+    /// What number `n` is called, and how far it is from `a` to `b`.
+    fn name(n: u32) -> str { "" }
+    fn apart(a: Self, b: Self, n: u32) -> f32 { 0.0 }
+}
+
+/// Where something is, and where the picture shows it.
+@derive(Copy)
+pub struct Shown {
+    // private state
+}
+
+/// How something went in the last steps, to tell a jump from a way: see `judge`. Squares of lengths.
+@derive(Copy, Dump)
+pub struct Pace {
+    // private state
+}
+
+/// That of something that rests.
+pub fn Pace.new() -> Pace
+
+/// One of these rounds. The world hands it to each store of something that moves.
+pub struct Between {
+    // private state
+}
+
+/// Whether a step comes next that the pictures after it show in between. A package that draws from numbers of its own notes now
+/// where its things are.
+pub fn Between.begins(x: Between) -> bool
+
+/// Whether that step has just run.
+pub fn Between.ends(x: Between) -> bool
+
+/// How much of the last step the picture shows from now on: 0.25 is a quarter of the way through it, and 1.0 is where everything
+/// is. `None` when nothing changes about that. `sack.Stepped` keeps it for a package.
+pub fn Between.share(x: Between) -> Option<f32>
+
+/// Whether a picture comes next, and a package has to say with `follow2` or `follow3` to which entities its things belong.
+pub fn Between.asks(x: Between) -> bool
+
+/// Asks where the picture shows the `Transform2` of `e`, for `carry2`.
+pub fn Between.follow2(mut x: Between, e: Id)
+
+/// Asks where the picture shows the `Transform3` of `e`, for `carry3`. Somebody may have both, one for the rules and one for the
+/// looks, so a package says which of them it was given.
+pub fn Between.follow3(mut x: Between, e: Id)
+
+/// Where the picture shows what is at `t` and belongs to the `Transform2` of `e`: a flame at the place that its torch has given it.
+/// It is right after a jump, a turn, a respawn and a shift of the origin. For when `share` has just answered, and `e` is one that
+/// was asked for with `follow2`. `t` itself when `e` is not on its way.
+pub fn Between.carry2(x: Between, e: Id, t: Transform2) -> Transform2
+
+/// `carry2` for the `Transform3` of `e`, asked for with `follow3`.
+pub fn Between.carry3(x: Between, e: Id, t: Transform3) -> Transform3
+
+/// Whether a package's own thing has jumped when it goes by `way` in this step, by the rules for transforms: see `judge`. For
+/// what belongs to no entity. `p` is kept from one step to the next. For when the step `ends`.
+pub fn Between.is_jump(x: Between, mut p: Pace, way: math.Vec3, flat: bool) -> bool
+
+/// Whether a package has moved its things in the last step. Only then does a picture show them on their way. A game may leave
+/// the package out for a while, behind a game over or in a hit-stop, and what stands still has no way.
+///
+/// The package keeps one, calls `step` when it moves its things, and `look` in the function that `@sack.Part(between: ..)`
+/// names. After that `share` is the one that counts.
+@derive(Copy)
+pub struct Stepped {
+    // private state
+}
+
+/// One that has not moved yet.
+pub fn Stepped.new() -> Stepped
+
+/// The package moves its things in this step.
+pub fn Stepped.step(mut s: Stepped)
+
+/// Hears of the step and of the pictures after it.
+pub fn Stepped.look(mut s: Stepped, x: Between)
+
+/// Whether they moved in the step that has just run.
+pub fn Stepped.has_moved(s: Stepped) -> bool
+
+/// How much of the last step the picture shows of the package's things.
+pub fn Stepped.share(s: Stepped) -> f32
+
+/// What was noted goes over to a copy of the world: see `Part.keep`.
+pub fn Stepped.keep(mut next: Stepped, old: Stepped)
+
+/// What the context knows of the last step, for the pictures until the next one.
+@derive(Copy, Dump)
+pub struct LastStep {
+    // private state
+}
+
+/// Moves everything by `by`, and what the engine knows of the last step too. So nothing has gone anywhere, and the picture
+/// goes on evenly. For a large world whose origin moves along with the player, from any hook.
+///
+/// The camera moves along with `sack.shift_camera`, or it jumps ahead of everything for one step.
+pub fn shift2(mut s: Store<Transform2>, by: math.Vec2)
+
+/// `shift2` in 3D. What the cameras look at moves along with `sack.shift_targets`.
+pub fn shift3(mut s: Store<Transform3>, by: math.Vec3)
+
+/// `shift3` for what every `Camera3` looks at.
+pub fn shift_targets(mut s: Store<Camera3>, by: math.Vec3)
+
+/// `shift2` for `cx.camera`: where it is and where it wants to be.
+pub fn shift_camera(mut cx: Ctx, by: math.Vec2)
+
+/// Puts a copy of a run where its last picture shows it. For a tool that draws the picture again, or that draws something
+/// on it: between two frames a world has the true places, which are up to a step ahead of the picture. Do this to a copy
+/// alone, because nothing puts it back.
+pub fn as_shown<G: World>(mut world: G, mut cx: Ctx)
+
+/// Lends a run to whoever draws from it after a frame, with everything where the picture shows it. Then it is back where it is.
+/// `share` is that of the picture: see `Scene.share`. `tells` is for `sack.debug_views`: the packages then draw what they know
+/// of a thing where the picture shows the thing.
+pub fn lend_shown<G: World>(mut world: G, mut cx: Ctx, share: f32, tells: bool, each: (G, Ctx) -> ())
+
+/// The picture of a run that stands still between two frames, with everything where it is and nothing on its way. For a tool
+/// that holds a game. The 2D camera of `cine` stays where the last frame had it.
+pub fn draw_again<G: Game + World>(world: G, cx: Ctx) -> Scene
 ```
 
 ## `edits.blood`: Changing a component from outside
@@ -1091,7 +1260,7 @@ pub fn motion(mut transform: Store<Transform2>, velocity: Store<Velocity2>, time
 pub fn motion3(mut transform: Store<Transform3>, velocity: Store<Velocity3>, time: Time)
 
 /// Draws every entity that has a transform and a sprite.
-pub fn draw_sprites(transform: Store<Transform2>, velocity: Store<Velocity2>, sprite: Store<Sprite>, mut scene: Scene)
+pub fn draw_sprites(transform: Store<Transform2>, sprite: Store<Sprite>, mut scene: Scene)
 
 /// Draws every entity that has a 3D transform and a mesh.
 pub fn draw_meshes(transform: Store<Transform3>, mesh: Store<Mesh>, mut scene: Scene)
@@ -1206,7 +1375,17 @@ pub trait Game {
     /// Large things, such as a map, belong in `start`.
     fn heavy_update(mut w: Self, mut cx: Ctx, heavy: (mut Self) -> ()) {}
 
-    /// Once a frame, also while paused: menus and pause.
+    /// Once a frame, also while paused: menus and pause, and what has to answer the player at once, such as a camera that
+    /// turns with the mouse.
+    ///
+    /// From here to `draw` every transform is where the picture shows it, on its way through the last step: see
+    /// `Window.smooth`. So a camera that follows somebody here does not shake, and a name over a head stands over it. What you
+    /// write here is where things are, and the next step starts from it. What decides the game belongs in `fixed_update`,
+    /// which sees the true places.
+    ///
+    /// Two things keep their true places, up to one step ahead of the picture. The bodies in a physics space do, so ask the
+    /// space in `fixed_update` what a click hits. And whatever you write back as you have read it does. To stop a thing where
+    /// the player sees it, keep the place and write it in the next `fixed_update`.
     fn update(mut w: Self, mut cx: Ctx) {}
 
     /// Once a frame, after the engine has moved the camera.
@@ -1240,6 +1419,8 @@ pub struct Ctx {
     pub scene: Scene = Scene {}
     /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
     pub spare: Spare = Spare {}
+    /// What the engine needs for the pictures between two steps.
+    pub last: LastStep = LastStep {}
     /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
     /// behind a condition with `if cx.run.when(..)`.
     pub run: Schedule = Schedule {}
@@ -1277,8 +1458,6 @@ pub struct FrameIn {
     pub snapshot: bool = false
     /// Components that somebody changes who looks into the game.
     pub edits: Vec<Edit> = []
-    /// Shows the last fixed step as it is, instead of blending towards it. Headless runs set it.
-    pub exact: bool = false
     /// The packages that show what they know: see `sack.debug_views`. The game hears nothing of it.
     pub show: Vec<str> = []
     /// The program shows files in their new form when they change: see `Files.is_watched`.
@@ -1817,6 +1996,10 @@ pub struct Time {
     pub frame: u64 = 0
     /// Set it to stop `fixed_update`. `update` and `draw` still run.
     pub paused: bool = false
+    /// How much of the last step the picture shows: at 0.25 everything is a quarter of the way from where it was before that
+    /// step. The engine puts transforms and the 2D camera there by itself. What draws from numbers of its own takes this to
+    /// blend them. 1 in `fixed_update`, while paused, and in a test that runs whole steps.
+    pub share: f32 = 1.0
     // private state
 }
 
@@ -2232,6 +2415,9 @@ pub struct Scene {
     pub now: f64 = 0.0
     /// Multiplies all light in the 3D picture. 2 is one stop brighter.
     pub exposure: f32 = 1.0
+    /// How much of the last step the picture shows: see `Time.share`. What is drawn here is there already. A renderer that
+    /// moves something by itself, such as particles on the graphics card, needs it to go along.
+    pub share: f32 = 1.0
     /// The camera adapts to the light at the place that it looks at, as an eye does. Off, `exposure` alone counts.
     pub adapts: bool = true
     /// Three rows for each joint of every bent model.
@@ -2457,6 +2643,13 @@ pub fn Scene.line3(mut s: Scene, from_: math.Vec3, to: math.Vec3, how: LineStyle
 /// true in a system of a game, which cannot learn from it what is in the picture.
 pub fn Debug.sees<P: Placed>(d: Debug, at: P, radius: f32) -> bool
 
+/// For a package that draws what it knows of `e` from numbers of its own, such as the body of `phys3`: where the picture shows
+/// what is at `t`. The picture shows things between the last two steps, up to a step behind those numbers.
+pub fn Debug.shown3(d: Debug, e: Id, t: Transform3) -> Transform3
+
+/// `shown3` in 2D.
+pub fn Debug.shown2(d: Debug, e: Id, t: Transform2) -> Transform2
+
 /// The part of a package, and what it is called, when the package has something to show.
 ///
 /// Called by derived code.
@@ -2472,7 +2665,8 @@ pub fn debug_fronts<T: Placed + Component + std.Storable>(s: Store<T>, mut d: De
 pub fn debug_names<G: World>(world: G) -> Vec<str>
 
 /// What the engine and the packages know, drawn over `scene`, the picture of the last frame. `views` are names from
-/// `debug_names`, and `all` is all of them. It reads the game and changes nothing in it.
+/// `debug_names`, and `all` is all of them. It reads the game and changes nothing in it. Call it in `sack.lend_shown`, and it
+/// draws everything where the picture shows it.
 pub fn debug_views<G: World>(world: G, cx: Ctx, scene: Scene, views: Vec<str>) -> Vec<DebugMark>
 ```
 
@@ -2687,6 +2881,10 @@ pub struct Window {
     pub pause_unfocused: bool = false
     /// Whether the window has the focus. The engine keeps it.
     pub focused: bool = true
+    /// Shows what moves in `fixed_update` on its way between the last two steps, so that it moves evenly on every display. The
+    /// picture is up to 17 ms late for that. Turn it off when that counts for more, or for pixel art that should move in
+    /// whole steps: then every picture shows the last step as it is, and a fast display shows the same one several times.
+    pub smooth: bool = true
     /// Pixels in one point: 1 on a plain display, 2 on many laptops. The engine keeps it. Multiply
     /// sizes on screen by it, so that text is as large everywhere.
     pub scale: f32 = 1.0

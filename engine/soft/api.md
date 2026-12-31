@@ -54,8 +54,6 @@ pub struct Owners {
     // private state
 }
 
-/// Everything this module stores: `pub soft: soft.Part = soft.Part {}`.
-@derive(sack.Part)
 pub struct Part {
     pub sheet: sack.Store<Sheet> = sack.Store.new()
     pub rope: sack.Store<Rope> = sack.Store.new()
@@ -67,6 +65,8 @@ pub struct Part {
     pub space: Space = Space {}
     pub owners: Owners = Owners {}
     pub kicks: Kicks = Kicks {}
+    /// Whether the pieces moved in the last step, for the pictures after it.
+    pub stepped: sack.Stepped = sack.Stepped.new()
 }
 
 /// What the entities with a mass felt in the last step, and the others. The next step replaces it.
@@ -262,10 +262,11 @@ pub struct Piece {
 /// How many points a piece has.
 pub fn Piece.len(p: Piece) -> u64
 
-/// Where a point is.
+/// Where a point is. In `update`, `late_update` and `draw` a piece of a `soft.Part` is where the picture shows it, as
+/// transforms are. What a call on the space does, such as `Space.hold_to`, goes by where the point truly is, in every hook.
 pub fn Piece.point(p: Piece, i: u64) -> math.Vec3
 
-/// Where every point is.
+/// Where every point is: see `Piece.point`.
 pub fn Piece.points(p: Piece) -> Vec<math.Vec3>
 
 /// The triangles of the outside, as places in `points`, anticlockwise when seen from outside. They change
@@ -442,7 +443,8 @@ pub enum Where {
     /// The first and the last point of a rope.
     Start
     End
-    /// Every point within `reach` metres of a place in the world.
+    /// Every point within `reach` metres of a place in the world. It goes by where the points truly are, and `update` sees them up to a
+    /// step behind. So look for them in `fixed_update`, or name them with `Points`.
     Near { at: math.Vec3, reach: f32 }
     /// By number, as in `Space.points`.
     Points(Vec<u32>)

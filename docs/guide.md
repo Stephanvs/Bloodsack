@@ -279,6 +279,17 @@ You cannot add to a store, or remove from it, inside a join over the same store.
 
 `fixed_update` always covers 1/60 of a second, and stops during a pause. `update` runs once for each picture, also during a pause. `draw` gets the world to look at only.
 
+A display may show 144 pictures in the time of 60 steps. So the picture shows everything that has a transform on its way from one step to the next, and it moves evenly on every display. The same goes for `cx.camera` and for what the packages draw:
+
+| Hook | What it finds in a transform and in `cx.camera` | What belongs there |
+|---|---|---|
+| `fixed_update` | Where things are | All that decides the game: moving, walls, hits, falling out of the world |
+| `update`, `late_update`, `draw` | Where the picture shows them, up to one step behind | Menus, a camera that follows somebody or turns with the mouse, a name over a head. A physics space has the true places here too, so ask it in `fixed_update` |
+
+A place that your game keeps itself, in a resource or in a component of its own, stays where the step has put it. So it shakes against the camera. Put it into a transform, or draw it on its way with two lines: `w.was = w.at` in `fixed_update` before it moves, and `let at = w.was.lerp(w.at, cx.time.share)` in `draw`.
+
+What `update` writes to a place counts, exactly, and the next step starts from it. So `t.pos = SPAWN` there works. Do not move a thing a little in both hooks. What `update` writes takes the place of the rest of the step's way, and the thing goes too slowly. `sack run` prints a line when that happens. To stop a thing where the player sees it, keep the place and write it in the next `fixed_update`. A thing that jumps, such as through a portal, does not slide. Neither does a floor that scrolls by one tile and begins anew, if it goes less than half a tile in a step. A faster one looks like a thing that goes to and fro. A pixel game that should move in whole steps sets `cx.window.smooth = false` in `start`.
+
 <!-- program: input -->
 ```blood
 namespace guide.input
@@ -641,7 +652,7 @@ impl sack.Game for Crane {
     fn fixed_update(mut w: Crane, mut cx: sack.Ctx) {
         // The engine's own systems take their stores one by one. First the parents move, then the children.
         sack.Unbound_for_motion(mut cx.run, mut w.transform, w.velocity, cx.time)
-        sack.Unbound_for_carry2(mut cx.run, mut w.transform, mut w.velocity, w.offset, w.links)
+        sack.Unbound_for_carry2(mut cx.run, mut w.transform, w.offset, w.links)
     }
 }
 

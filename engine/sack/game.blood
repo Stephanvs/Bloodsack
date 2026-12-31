@@ -44,7 +44,17 @@ pub trait Game {
     /// Large things, such as a map, belong in `start`.
     fn heavy_update(mut w: Self, mut cx: Ctx, heavy: (mut Self) -> ()) {}
 
-    /// Once a frame, also while paused: menus and pause.
+    /// Once a frame, also while paused: menus and pause, and what has to answer the player at once, such as a camera that
+    /// turns with the mouse.
+    ///
+    /// From here to `draw` every transform is where the picture shows it, on its way through the last step: see
+    /// `Window.smooth`. So a camera that follows somebody here does not shake, and a name over a head stands over it. What you
+    /// write here is where things are, and the next step starts from it. What decides the game belongs in `fixed_update`,
+    /// which sees the true places.
+    ///
+    /// Two things keep their true places, up to one step ahead of the picture. The bodies in a physics space do, so ask the
+    /// space in `fixed_update` what a click hits. And whatever you write back as you have read it does. To stop a thing where
+    /// the player sees it, keep the place and write it in the next `fixed_update`.
     fn update(mut w: Self, mut cx: Ctx) {}
 
     /// Once a frame, after the engine has moved the camera.
@@ -78,6 +88,8 @@ pub struct Ctx {
     pub scene: Scene = Scene {}
     /// The memory of an earlier picture, for the next one. See `Ctx.recycle`.
     pub spare: Spare = Spare {}
+    /// What the engine needs for the pictures between two steps.
+    pub last: LastStep = LastStep {}
     /// Runs the systems a hook names. An engine system's twin takes it first. A hook puts systems
     /// behind a condition with `if cx.run.when(..)`.
     pub run: Schedule = Schedule {}
@@ -85,7 +97,11 @@ pub struct Ctx {
 
 /// Memory of a picture that is no longer shown. It has a type of its own, so that a system's `Scene` can
 /// only be `cx.scene`.
-pub struct Spare { priv scene: Scene = Scene {} }
+pub struct Spare {
+    priv scene: Scene = Scene {}
+    /// That of the last round around a step or a picture.
+    priv between: Between = Between { round: .Forget }
+}
 
 /// Hands back a picture that is no longer shown, and leaves it empty. The next frame draws into its
 /// memory, so a warm frame allocates nothing. Whoever calls `advance` may do this before the call.
@@ -93,7 +109,7 @@ pub struct Spare { priv scene: Scene = Scene {} }
 pub fn Ctx.recycle(mut cx: Ctx, mut old: Scene) { cx.spare.scene = std.mem.replace(mut old, Scene {}) }
 
 /// The scene for the next picture: empty, with the memory of the one that came back.
-priv fn fresh_scene(mut cx: Ctx, lag: f32) -> Scene {
+priv fn fresh_scene(mut cx: Ctx) -> Scene {
     let s = std.mem.replace(mut cx.spare.scene, Scene {})
     s.ui.labels.clear()
     s.draws2.clear()
@@ -103,7 +119,7 @@ priv fn fresh_scene(mut cx: Ctx, lag: f32) -> Scene {
     s.models.clear()
     s.joints.clear()
     Scene {
-        camera: cx.camera, now: cx.time.now, lag, ui: Ui { labels: std.mem.take(mut s.ui.labels) }
+        camera: cx.camera, now: cx.time.now, share: cx.time.share, ui: Ui { labels: std.mem.take(mut s.ui.labels) }
         draws2: std.mem.take(mut s.draws2), draws3: std.mem.take(mut s.draws3), lights: std.mem.take(mut s.lights)
         images: std.mem.take(mut s.images), models: std.mem.take(mut s.models), joints: std.mem.take(mut s.joints)
     }
@@ -151,8 +167,6 @@ pub struct FrameIn {
     pub snapshot: bool = false
     /// Components that somebody changes who looks into the game.
     pub edits: Vec<Edit> = []
-    /// Shows the last fixed step as it is, instead of blending towards it. Headless runs set it.
-    pub exact: bool = false
     /// The packages that show what they know: see `sack.debug_views`. The game hears nothing of it.
     pub show: Vec<str> = []
     /// The program shows files in their new form when they change: see `Files.is_watched`.
@@ -293,7 +307,13 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
         cx.time.behind_ns -= TICK_NS
         cx.window.closing = last && cx.time.behind_ns < TICK_NS
         let next = cx.time.tick + 1
+        // The picture shows the way through the last step of the frame. One that falls exactly on a step shows that step.
+        let between = cx.window.smooth && cx.time.behind_ns > 0 && cx.time.behind_ns < TICK_NS
+        if between { before_step(mut world, mut cx) }
+        // The last step of a frame is the one that counts, so an earlier one is forgotten when this one is not noted.
+        if !between && cx.time.behind_ns < TICK_NS { forget_step(mut world, mut cx) }
         fixed_step_with(mut world, mut cx, next) { mut w => heavy(mut w) }
+        if between { after_step(mut world, mut cx) }
     }
     if cx.time.paused || away { input_drop_tick(mut cx.input) }
     cx.window.closing = last
@@ -304,6 +324,10 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     let past = cx.time.behind_ns
     set_now(mut cx.time, past)
     input_begin_frame(mut cx.input)
+    // While time stands still, everything stands where it is, and goes on from there.
+    if cx.time.dt == 0.0 || !cx.window.smooth { forget_step(mut world, mut cx) }
+    let share: f32 = if cx.last.known { past.to_f32() / TICK_NS.to_f32() } else { 1.0 }
+    show_between(mut world, mut cx, share)
     let around = enter_hook(mut cx.run, .Update)
     let tick = cx.time.tick
     debug_begins(mut cx.debug, .Update, tick)
@@ -313,6 +337,7 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     hook_spent(mut cx.run, hook)
     cx.run.inside = around
     settle(mut world, mut cx)
+    after_hook(mut world, mut cx, "update")
     step_camera(mut cx.camera, cx.time.dt)
     around = enter_hook(mut cx.run, .LateUpdate)
     debug_begins(mut cx.debug, .LateUpdate, tick)
@@ -322,16 +347,16 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
     hook_spent(mut cx.run, hook)
     cx.run.inside = around
     settle(mut world, mut cx)
+    after_hook(mut world, mut cx, "late_update")
 
-    // The picture trails the simulation by up to one step, so motion is even at any display rate.
-    let lag = if input.exact { 0.0 } else { (TICK_NS - past).to_f32() / 1000000000.0 }
     if shows_anything(cx.scene) {
         cx.problems.note("sack", "something was drawn before `draw` ran, and nobody sees it: every picture starts empty. Call the system that draws it in `draw`.")
     }
     if aims_anything(cx.scene) {
         cx.problems.note("sack", "the camera, the background, the sky or the light of the picture was set before `draw` ran, and nobody sees it: every picture starts anew. Set `cx.scene.eye`, `background`, `sky`, `exposure` and `adapts` in `draw`.")
     }
-    cx.scene = fresh_scene(mut cx, lag)
+    cx.scene = fresh_scene(mut cx)
+    show_bones(mut world, cx)
     around = enter_hook(mut cx.run, .Draw)
     debug_begins(mut cx.debug, .Draw, tick)
     World.begin(mut world, .Draw)
@@ -349,6 +374,7 @@ fn advance_with<G: Game + World>(mut world: G, mut cx: Ctx, input: FrameIn, heav
         cx.problems.pass_on("sack", cx.kills.problems())
     }
     sort_layers(mut cx.scene.draws2)
+    back_to_truth(mut world, mut cx)
 
     let cues = take_cues(mut cx.audio, mut cx.problems)
     let out = FrameOut {

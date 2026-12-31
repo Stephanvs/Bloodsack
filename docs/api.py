@@ -28,6 +28,7 @@ FILES = {
         ("events", "Events between systems and modules"),
         ("state", "Game states and the gates that run systems by state"),
         ("links", "Links between entities, and transforms that follow them"),
+        ("between", "What moves in steps, shown between two of them"),
         ("edits", "Changing a component from outside"),
         ("fields", "One field in the bytes of a component"),
         ("costs", "What each system costs, in a build that measures"),

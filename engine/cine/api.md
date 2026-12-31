@@ -79,6 +79,8 @@ pub struct Live2 {
     /// The view on screen, now and one step ago.
     pub shown: View2 = View2 {}
     pub before: View2 = View2 {}
+    /// Whether that one step was the last one of the engine.
+    pub stepped: sack.Stepped = sack.Stepped.new()
     pub any: bool = false
 }
 
@@ -108,11 +110,11 @@ pub struct Live3 {
     /// The view on screen, now and one step ago.
     pub shown: View3 = View3 {}
     pub before: View3 = View3 {}
+    /// Whether that one step was the last one of the engine.
+    pub stepped: sack.Stepped = sack.Stepped.new()
     pub any: bool = false
 }
 
-/// Everything this module stores. A game puts one in its world: `pub cine: cine.Part = cine.Part {}`.
-@derive(sack.Part)
 pub struct Part {
     pub subject: sack.Store<Subject> = sack.Store.new()
     pub cam2: sack.Store<Cam2> = sack.Store.new()
@@ -148,11 +150,11 @@ pub fn film3(
 pub fn settle3(mut live3: Live3, mut sight: Sight, mut feel: Feel, time: sack.Time)
 
 /// Hands the live 2D view to the engine. Call it from `late_update`.
-pub fn show2(live2: Live2, time: sack.Time, mut camera: sack.Camera2)
+pub fn show2(live2: Live2, mut camera: sack.Camera2)
 
 /// Shows the 3D picture through the live view. Call it from `draw`. It takes the place of
 /// `sack.look_through`.
-pub fn show3(live3: Live3, time: sack.Time, mut scene: sack.Scene)
+pub fn show3(live3: Live3, mut scene: sack.Scene)
 
 /// Fades the meshes that stand between the camera and its subject, through the alpha of their colour.
 pub fn fade_meshes(mut mesh: sack.Store<sack.Mesh>, sight: Sight)

@@ -513,8 +513,8 @@ pub struct Style {
     pub lit_by: LitBy = LitBy.Particle
     /// Closer to the eye than this, particles fade away.
     pub near: f32 = 0.2
-    /// Seconds between the moment shown and the last step, as `sack.Time` counts it. The particles
-    /// are shown on their way between two steps.
+    /// Seconds between the moment shown and the last step, for a stage that you step yourself. With 0 the stage says it: that
+    /// of a `fx.Part` shows its particles on their way between two steps, as the picture shows all other things.
     pub lag: f32 = 0.0
     /// Only effects in these layers. A 2D game draws the ones behind a sprite, then the sprite, then
     /// the rest.

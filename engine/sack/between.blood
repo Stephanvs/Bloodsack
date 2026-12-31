@@ -1,0 +1,1088 @@
+/// What moves in `fixed_update` is shown on its way from one step to the next, so that it moves evenly on every display.
+///
+/// A step covers 1/60 s, and a display shows 144 pictures a second or 50. Without this a hero stands still in some pictures
+/// and goes a whole step in others, and that shakes. So the picture is up to one step late: it shows a hero who has gone from
+/// 3.0 to 3.1 in the last step at 3.025, 3.066 and so on, until the next step comes.
+///
+/// | Hook | What it finds in `Transform2`, `Transform3`, `Camera3` and `cx.camera` |
+/// |---|---|
+/// | `fixed_update` | Where things are |
+/// | `update`, `late_update`, `draw` | Where the picture shows them |
+///
+/// All three need the same places, or a camera that follows the hero in `update` runs ahead of them. Bones are in between
+/// for `draw` alone. After the frame everything is back where it is, to the bit, so a state dump, the save data and the
+/// next step know nothing of the picture.
+///
+/// **What `update` writes stands.** `t.pos = SPAWN` there puts the hero at `SPAWN`, exactly, and the next step starts from
+/// it. This goes number by number. When `update` turns a hero whom the step moves, the turn is what it wrote, and the place
+/// keeps its true value. A number that is written back as it was read counts as not written. What moves the same number in
+/// both hooks goes too slowly, and `cx.problems` names it.
+///
+/// **A jump does not slide.** Four things are jumps: a way in one step that is far longer than the ones before, a way back that
+/// is longer than they were, a scale that changes its sign, and whatever a parent does that jumps. See `judge`. A child is
+/// judged and shown by its way on its parent, so it goes round with a parent that turns: see `find_kin`.
+///
+/// **A package that draws from numbers of its own** takes part too: see `sack.Part.between`.
+///
+/// `cx.window.smooth = false` turns all of it off.
+namespace sack
+
+/// A component that the picture shows between two steps. The world's derive knows the four that there are.
+pub trait Moves {
+    /// One to copy into.
+    fn blank() -> Self
+    /// Copies what moves of `x` into `into`, in the memory that is there.
+    fn note(mut into: Self, x: Self)
+    /// Whether nothing moved.
+    fn rests(a: Self, b: Self) -> bool
+    /// How far it went, for `judge`.
+    fn way(a: Self, b: Self) -> math.Vec3 { math.Vec3.ZERO }
+    /// Whether a scale changed its sign. Half way it would be a line.
+    fn flips(a: Self, b: Self) -> bool { false }
+    /// Whether it lives in the plane, where the length of a jump goes by the camera.
+    fn is_flat() -> bool { false }
+    /// Whether it is a place, on which other things hang. They jump with it.
+    fn leads() -> bool { false }
+    /// Where something is that was at `child` and hangs on this, after this has gone from `a` to `b`.
+    fn carried(a: Self, b: Self, child: math.Vec3) -> math.Vec3 { child }
+    /// Whether it turned or grew, so that what hangs on it goes round.
+    fn turns(a: Self, b: Self) -> bool { false }
+    fn place(x: Self) -> math.Vec3 { math.Vec3.ZERO }
+    fn put(mut x: Self, at: math.Vec3) {}
+    /// Adds what a tool needs to draw something else where the picture shows this.
+    fn tell(mut out: Vec<Shown>, who: Id, truth: Self, shown: Self) {}
+    /// Whether only `draw` sees it in between.
+    fn is_drawn() -> bool { false }
+    fn mix(mut out: Self, a: Self, b: Self, share: f32)
+    /// Puts `shown` where `now` is, and `back` puts `now` back to `truth`. What has much to copy swaps the two instead.
+    fn show(mut now: Self, mut shown: Self) { Moves.note(mut now, shown) }
+    fn back(mut now: Self, mut shown: Self, truth: Self) { Moves.note(mut now, truth) }
+    /// Finds the numbers in `now` that are not what was `put` there. The way of each begins and ends where it is now. The
+    /// answer has a bit for each.
+    fn take(mut a: Self, mut b: Self, put: Self, now: Self) -> u32
+    /// `take`, where `b` is what was put there.
+    fn agree(mut a: Self, mut b: Self, now: Self)
+    /// What number `n` is called, and how far it is from `a` to `b`.
+    fn name(n: u32) -> str { "" }
+    fn apart(a: Self, b: Self, n: u32) -> f32 { 0.0 }
+}
+
+@inline
+priv fn same(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
+priv fn same3(a: math.Vec3, b: math.Vec3) -> bool { same(a.x, b.x) && same(a.y, b.y) && same(a.z, b.z) }
+priv fn same4(a: math.Quat, b: math.Quat) -> bool { same(a.x, b.x) && same(a.y, b.y) && same(a.z, b.z) && same(a.w, b.w) }
+
+/// What does not move is given back as it is, without arithmetic.
+@inline
+priv fn mid(a: f32, b: f32, share: f32) -> f32 { if a == b { b } else { a + (b - a) * share } }
+priv fn mid3(a: math.Vec3, b: math.Vec3, share: f32) -> math.Vec3 { math.Vec3 { x: mid(a.x, b.x, share), y: mid(a.y, b.y, share), z: mid(a.z, b.z, share) } }
+/// A size that changes by more than half in one step begins anew, such as a ring that grows until it starts again. Nobody is to
+/// see it shrink.
+@inline
+priv fn mid_size(a: f32, b: f32, share: f32) -> f32 { if (b - a).abs() > 0.5 * std.f32.max(a.abs(), b.abs()) { b } else { mid(a, b, share) } }
+/// The short way round.
+priv fn mid_angle(a: f32, b: f32, share: f32) -> f32 {
+    if a == b { return b }
+    a + (std.f32.rem_euclid(b - a + std.f32.PI, std.f32.TAU) - std.f32.PI) * share
+}
+priv fn mid_turn(a: math.Quat, b: math.Quat, share: f32) -> math.Quat { if same4(a, b) { b } else { a.nlerp(b, share) } }
+
+@inline
+priv fn taken(mut a: f32, mut b: f32, put: f32, now: f32, bit: u32) -> u32 {
+    if same(put, now) { return 0 }
+    a = now
+    b = now
+    bit
+}
+
+/// How far one turn is from another, in radians.
+priv fn turned_by(a: math.Quat, b: math.Quat) -> f32 { if same4(a, b) { 0.0 } else { 2.0 * std.f32.acos(std.f32.min(a.dot(b).abs(), 1.0)) } }
+
+impl Moves for Transform2 {
+    fn blank() -> Transform2 { Transform2 {} }
+    @inline
+    fn note(mut into: Transform2, x: Transform2) { into = x }
+    @inline
+    fn rests(a: Transform2, b: Transform2) -> bool { same(a.pos.x, b.pos.x) && same(a.pos.y, b.pos.y) && same(a.rotation, b.rotation) }
+    @inline
+    fn way(a: Transform2, b: Transform2) -> math.Vec3 { math.Vec3 { x: b.pos.x - a.pos.x, y: b.pos.y - a.pos.y, z: 0.0 } }
+    fn is_flat() -> bool { true }
+    fn leads() -> bool { true }
+    fn turns(a: Transform2, b: Transform2) -> bool { !same(a.rotation, b.rotation) }
+    fn carried(a: Transform2, b: Transform2, child: math.Vec3) -> math.Vec3 { b.pos.add(turned(child.truncate().sub(a.pos), b.rotation - a.rotation)).extend(0.0) }
+    fn place(x: Transform2) -> math.Vec3 { x.pos.extend(0.0) }
+    fn put(mut x: Transform2, at: math.Vec3) { x.pos = at.truncate() }
+    fn tell(mut out: Vec<Shown>, who: Id, truth: Transform2, shown: Transform2) { out.push(Shown { who, flat: true, truth: lifted(truth), shown: lifted(shown) }) }
+    @inline
+    fn mix(mut out: Transform2, a: Transform2, b: Transform2, share: f32) {
+        out.pos.x = mid(a.pos.x, b.pos.x, share)
+        out.pos.y = mid(a.pos.y, b.pos.y, share)
+        out.rotation = mid_angle(a.rotation, b.rotation, share)
+    }
+    @inline
+    fn take(mut a: Transform2, mut b: Transform2, put: Transform2, now: Transform2) -> u32 {
+        taken(mut a.pos.x, mut b.pos.x, put.pos.x, now.pos.x, 1) | taken(mut a.pos.y, mut b.pos.y, put.pos.y, now.pos.y, 2) |
+            taken(mut a.rotation, mut b.rotation, put.rotation, now.rotation, 4)
+    }
+    @inline
+    fn agree(mut a: Transform2, mut b: Transform2, now: Transform2) {
+        let put = b
+        let _ = Moves.take(mut a, mut b, put, now)
+    }
+    fn name(n: u32) -> str { match n { 0 => "Transform2.pos.x", 1 => "Transform2.pos.y", _ => "Transform2.rotation" } }
+    fn apart(a: Transform2, b: Transform2, n: u32) -> f32 { match n { 0 => b.pos.x - a.pos.x, 1 => b.pos.y - a.pos.y, _ => b.rotation - a.rotation } }
+}
+
+impl Moves for Transform3 {
+    fn blank() -> Transform3 { Transform3 {} }
+    @inline
+    fn note(mut into: Transform3, x: Transform3) { into = x }
+    @inline
+    fn rests(a: Transform3, b: Transform3) -> bool { same3(a.pos, b.pos) && same4(a.rotation, b.rotation) && same(a.scale, b.scale) }
+    @inline
+    fn way(a: Transform3, b: Transform3) -> math.Vec3 { b.pos.sub(a.pos) }
+    @inline
+    fn flips(a: Transform3, b: Transform3) -> bool { (a.scale < 0.0) != (b.scale < 0.0) }
+    fn leads() -> bool { true }
+    fn turns(a: Transform3, b: Transform3) -> bool { !same4(a.rotation, b.rotation) || !same(a.scale, b.scale) }
+    fn carried(a: Transform3, b: Transform3, child: math.Vec3) -> math.Vec3 { moved_along(a, b, child) }
+    fn place(x: Transform3) -> math.Vec3 { x.pos }
+    fn put(mut x: Transform3, at: math.Vec3) { x.pos = at }
+    fn tell(mut out: Vec<Shown>, who: Id, truth: Transform3, shown: Transform3) { out.push(Shown { who, flat: false, truth, shown }) }
+    @inline
+    fn mix(mut out: Transform3, a: Transform3, b: Transform3, share: f32) {
+        out = Transform3 { pos: mid3(a.pos, b.pos, share), rotation: mid_turn(a.rotation, b.rotation, share), scale: mid_size(a.scale, b.scale, share) }
+    }
+    @inline
+    fn take(mut a: Transform3, mut b: Transform3, put: Transform3, now: Transform3) -> u32 {
+        let bits = taken(mut a.pos.x, mut b.pos.x, put.pos.x, now.pos.x, 1) | taken(mut a.pos.y, mut b.pos.y, put.pos.y, now.pos.y, 2) |
+            taken(mut a.pos.z, mut b.pos.z, put.pos.z, now.pos.z, 4) | taken(mut a.scale, mut b.scale, put.scale, now.scale, 8)
+        if same4(put.rotation, now.rotation) { return bits }
+        a.rotation = now.rotation
+        b.rotation = now.rotation
+        bits | 16
+    }
+    @inline
+    fn agree(mut a: Transform3, mut b: Transform3, now: Transform3) {
+        let put = b
+        let _ = Moves.take(mut a, mut b, put, now)
+    }
+    fn name(n: u32) -> str {
+        match n { 0 => "Transform3.pos.x", 1 => "Transform3.pos.y", 2 => "Transform3.pos.z", 3 => "Transform3.scale", _ => "Transform3.rotation" }
+    }
+    fn apart(a: Transform3, b: Transform3, n: u32) -> f32 {
+        match n { 0 => b.pos.x - a.pos.x, 1 => b.pos.y - a.pos.y, 2 => b.pos.z - a.pos.z, 3 => b.scale - a.scale, _ => turned_by(a.rotation, b.rotation) }
+    }
+}
+
+impl Moves for Camera3 {
+    fn blank() -> Camera3 { Camera3 {} }
+    fn note(mut into: Camera3, x: Camera3) { into = x }
+    fn rests(a: Camera3, b: Camera3) -> bool { same3(a.target, b.target) && same(a.fov, b.fov) }
+    /// Who looks elsewhere turns, and stays where they are. So the length counts as a tenth, because the target is far away: one
+    /// that is 50 m ahead of a runner goes fast when the runner begins to turn.
+    fn way(a: Camera3, b: Camera3) -> math.Vec3 { b.target.sub(a.target).scale(0.1) }
+    fn mix(mut out: Camera3, a: Camera3, b: Camera3, share: f32) { out = Camera3 { target: mid3(a.target, b.target, share), fov: mid(a.fov, b.fov, share) } }
+    fn take(mut a: Camera3, mut b: Camera3, put: Camera3, now: Camera3) -> u32 {
+        taken(mut a.target.x, mut b.target.x, put.target.x, now.target.x, 1) | taken(mut a.target.y, mut b.target.y, put.target.y, now.target.y, 2) |
+            taken(mut a.target.z, mut b.target.z, put.target.z, now.target.z, 4) | taken(mut a.fov, mut b.fov, put.fov, now.fov, 8)
+    }
+    @inline
+    fn agree(mut a: Camera3, mut b: Camera3, now: Camera3) {
+        let put = b
+        let _ = Moves.take(mut a, mut b, put, now)
+    }
+    fn name(n: u32) -> str { match n { 0 => "Camera3.target.x", 1 => "Camera3.target.y", 2 => "Camera3.target.z", _ => "Camera3.fov" } }
+    fn apart(a: Camera3, b: Camera3, n: u32) -> f32 {
+        match n { 0 => b.target.x - a.target.x, 1 => b.target.y - a.target.y, 2 => b.target.z - a.target.z, _ => b.fov - a.fov }
+    }
+}
+
+/// Of a mesh only the bones move, and `draw` alone sees them in between. The rows of two bent poses are blended as they
+/// are. Within one step a joint turns so little that nobody sees the difference to a true turn.
+impl Moves for Mesh {
+    fn blank() -> Mesh { Mesh { model: Model { path: "" } } }
+    fn note(mut into: Mesh, x: Mesh) {
+        into.joints.of = x.joints.of
+        if into.joints.rows.is_empty() && x.joints.rows.is_empty() { return }
+        into.joints.rows.clear()
+        into.joints.rows.append_copy(x.joints.rows)
+    }
+    fn rests(a: Mesh, b: Mesh) -> bool {
+        let (xs, ys): ([math.Vec4], [math.Vec4]) = (a.joints.rows, b.joints.rows)
+        if xs.len() != ys.len() || a.joints.of != b.joints.of { return false }
+        // Most often the first row tells, and otherwise it is quicker to look at all without asking after each.
+        if xs.len() > 0 && xs[0] != ys[0] { return false }
+        let off: u32 = 0
+        for i in 0..xs.len() {
+            let (x, y) = (xs[i], ys[i])
+            off = off | (x.x.to_bits() ^ y.x.to_bits()) | (x.y.to_bits() ^ y.y.to_bits()) | (x.z.to_bits() ^ y.z.to_bits()) | (x.w.to_bits() ^ y.w.to_bits())
+        }
+        off == 0
+    }
+    fn is_drawn() -> bool { true }
+    // `draw` cannot change a mesh, so what was there comes back as it was.
+    fn show(mut now: Mesh, mut shown: Mesh) { std.mem.swap(mut now.joints, mut shown.joints) }
+    fn back(mut now: Mesh, mut shown: Mesh, truth: Mesh) { std.mem.swap(mut now.joints, mut shown.joints) }
+    fn mix(mut out: Mesh, a: Mesh, b: Mesh, share: f32) {
+        let (xs, ys): ([math.Vec4], [math.Vec4]) = (a.joints.rows, b.joints.rows)
+        out.joints.of = b.joints.of
+        // A model that has just got its bones, or others, such as a file that changed while the game runs.
+        let others = xs.len() != ys.len() || a.joints.of != b.joints.of
+        // As many rows, whatever is in them.
+        if out.joints.rows.len() != ys.len() || others {
+            out.joints.rows.clear()
+            out.joints.rows.append_copy(b.joints.rows)
+        }
+        if others { return }
+        let to = out.joints.rows.view_of_mut()
+        for i in 0..ys.len() {
+            let (x, y) = (xs[i], ys[i])
+            to[i] = math.Vec4 { x: x.x + (y.x - x.x) * share, y: x.y + (y.y - x.y) * share, z: x.z + (y.z - x.z) * share, w: x.w + (y.w - x.w) * share }
+        }
+    }
+    /// No hook sees the bones in between, so there is nothing to take over.
+    fn take(mut a: Mesh, mut b: Mesh, put: Mesh, now: Mesh) -> u32 { 0 }
+    fn agree(mut a: Mesh, mut b: Mesh, now: Mesh) {
+        if Moves.rests(b, now) { return }
+        Moves.note(mut a, now)
+        Moves.note(mut b, now)
+    }
+}
+
+/// Where something is, and where the picture shows it.
+@derive(Copy)
+pub struct Shown { priv who: Id, priv flat: bool, priv truth: Transform3, priv shown: Transform3 }
+
+priv fn lifted(t: Transform2) -> Transform3 { Transform3 { pos: t.pos.extend(0.0), rotation: math.Quat.from_rotation_z(t.rotation), scale: 1.0 } }
+
+/// Where a place is after something that it hangs on has gone from `a` to `b`.
+priv fn moved_along(a: Transform3, b: Transform3, at: math.Vec3) -> math.Vec3 {
+    let size = if a.scale == b.scale || a.scale == 0.0 { 1.0 } else { b.scale / a.scale }
+    b.pos.add(b.rotation.mul_vec3(a.rotation.conjugate().mul_vec3(at.sub(a.pos))).scale(size))
+}
+
+/// How something went in the last steps, to tell a jump from a way: see `judge`. Squares of lengths.
+@derive(Copy, Dump)
+pub struct Pace {
+    /// It moved in the last step, and so far. `way` has a jump too.
+    priv went: bool = false
+    priv way: math.Vec3 = math.Vec3.ZERO
+    /// How far it went in the last step that was no jump, and in the one before.
+    priv last: f32 = 0.0
+    priv prior: f32 = 0.0
+    /// That way was one on what it hangs on, and not over the ground.
+    priv on: bool = false
+}
+
+/// That of something that rests.
+pub fn Pace.new() -> Pace { Pace {} }
+
+/// One thing that moved in the last step.
+@derive(Copy)
+priv struct Move {
+    priv who: Id
+    /// Where it was in the store when that was looked up last.
+    priv place: u32
+    /// How it went. What hangs on something goes along with that, and this has the rest.
+    priv pace: Pace = Pace {}
+    priv jumped: bool = false
+    /// It goes round with what it hangs on.
+    priv rounds: bool = false
+    /// Somebody has put it somewhere else since the step.
+    priv loose: bool = false
+    /// The numbers of its place that a hook has set since the step, a bit for each.
+    priv held: u32 = 0
+    /// Its place in `strides`, and which of the `tallies` is about it. Both are counted from 1.
+    priv before: u32 = 0
+    priv tally: u32 = 0
+}
+
+/// What is asked about the step before.
+@derive(Copy)
+priv struct Stride { priv who: Id, priv pace: Pace, priv held: u32, priv tally: u32 }
+
+/// How often in a row a number was moved by the step and then written by a later hook.
+@derive(Copy)
+priv struct Loss {
+    priv number: u32
+    /// The step that it was written after.
+    priv step: u64
+    priv times: u32 = 0
+    /// How far it was written from where it was found, and from where it was before the step.
+    priv found: f32 = 0.0
+    priv start: f32 = 0.0
+    /// How much the two changed from one time to the next, all in all.
+    priv found_sum: f32 = 0.0
+    priv start_sum: f32 = 0.0
+}
+
+/// So often in a row is no accident.
+const TOO_OFTEN: u32 = 30
+
+/// What a store knows of the last step. It is empty in a run without a display, and has only what moved.
+priv struct Ways<T> {
+    /// Everything as it was before the step, and whose it was.
+    priv past: Vec<T>
+    priv past_owner: Vec<Id>
+    /// The place in `past` of each entity, counted from 1. It is made when the store has changed its order.
+    priv seats: Vec<u32>
+    priv seated: bool
+    /// What moved. In the next three the first ones are about `moves`, and the rest is memory for later.
+    priv moves: Vec<Move>
+    priv from_: Vec<T>
+    priv to: Vec<T>
+    priv shown: Vec<T>
+    /// The place in `moves` of each entity, counted from 1. One that is out of date does not have the same `who`.
+    priv entry: Vec<u32>
+    /// Who goes along with a parent, and that parent: two places in `moves`. See `find_kin`.
+    priv along: Vec<(u32, u32)>
+    priv strides: Vec<Stride>
+    priv tallies: Vec<Loss>
+    priv steps: u64
+    /// The numbers that `problems` has a line about already.
+    priv told: u32
+}
+
+fn Ways.new<T>() -> Ways<T> {
+    Ways { past: [], past_owner: [], seats: [], seated: false, moves: [], from_: [], to: [], shown: [], entry: [], along: [], strides: [], tallies: [], steps: 0, told: 0 }
+}
+
+/// What the engine asks of a world around the last step of a frame, and around the hooks after it.
+priv enum Round {
+    /// Notes where everything is.
+    Before
+    /// Finds what moved, and what jumped.
+    After
+    /// Lets what belongs to something that jumped jump too.
+    Cut
+    /// Asks the packages which entities their things belong to.
+    Ask
+    /// Puts everything in between.
+    Show
+    /// A hook has run. What it wrote stands.
+    Written
+    /// Puts the bones in between.
+    Bend
+    /// Tells a tool where the picture shows what.
+    Tell
+    /// Puts everything back where it is.
+    Back
+    Forget
+}
+
+/// One of these rounds. The world hands it to each store of something that moves.
+pub struct Between {
+    priv round: Round
+    priv share: f32 = 1.0
+    /// A shorter way than this is never a jump: in the plane, and in space.
+    priv least2: f32 = 0.0
+    priv least3: f32 = 0.0
+    /// The hook that has run.
+    priv hook: str = ""
+    /// The generation of everyone who jumped, by entity index.
+    priv jumped: Vec<u32> = []
+    /// Every child with its parent. Parents come first.
+    priv kin: Vec<(Id, Id)> = []
+    /// Whom the packages follow in the plane, and in space.
+    priv plane: Asked = Asked {}
+    priv space: Asked = Asked {}
+    /// For a tool: where the picture shows what.
+    priv told: Vec<Shown> = []
+    priv lines: Vec<str> = []
+}
+
+/// Whom packages follow, where the picture shows them, and by entity index the place in that, counted from 1.
+priv struct Asked {
+    priv wanted: Vec<Id> = []
+    priv told: Vec<Shown> = []
+    priv seats: Vec<u32> = []
+}
+
+priv fn Asked.clear(mut a: Asked) {
+    a.wanted.clear()
+    a.told.clear()
+    a.seats.clear()
+}
+
+priv fn Asked.about(a: Asked, e: Id) -> Option<Shown> {
+    let at = e.slot.to_u64()
+    if at >= a.seats.len() || a.seats[at] == 0 { return .None }
+    let s = a.told[a.seats[at].to_u64() - 1]
+    if s.who == e { .Some(s) } else { .None }
+}
+
+/// Whether a step comes next that the pictures after it show in between. A package that draws from numbers of its own notes now
+/// where its things are.
+pub fn Between.begins(x: Between) -> bool { x.round is .Before }
+/// Whether that step has just run.
+pub fn Between.ends(x: Between) -> bool { x.round is .After }
+
+/// How much of the last step the picture shows from now on: 0.25 is a quarter of the way through it, and 1.0 is where everything
+/// is. `None` when nothing changes about that. `sack.Stepped` keeps it for a package.
+pub fn Between.share(x: Between) -> Option<f32> { match x.round { .Show => .Some(x.share), .Back | .Forget => .Some(1.0), _ => .None } }
+
+/// Whether a picture comes next, and a package has to say with `follow2` or `follow3` to which entities its things belong.
+pub fn Between.asks(x: Between) -> bool { x.round is .Ask }
+/// Asks where the picture shows the `Transform2` of `e`, for `carry2`.
+pub fn Between.follow2(mut x: Between, e: Id) { if x.round is .Ask { x.plane.wanted.push(e) } }
+/// Asks where the picture shows the `Transform3` of `e`, for `carry3`. Somebody may have both, one for the rules and one for the
+/// looks, so a package says which of them it was given.
+pub fn Between.follow3(mut x: Between, e: Id) { if x.round is .Ask { x.space.wanted.push(e) } }
+
+/// Where the picture shows what is at `t` and belongs to the `Transform2` of `e`: a flame at the place that its torch has given it.
+/// It is right after a jump, a turn, a respawn and a shift of the origin. For when `share` has just answered, and `e` is one that
+/// was asked for with `follow2`. `t` itself when `e` is not on its way.
+pub fn Between.carry2(x: Between, e: Id, t: Transform2) -> Transform2 {
+    let .Some(s) = x.plane.about(e) else { return t }
+    let turn = s.shown.rotation.mul(s.truth.rotation.conjugate())
+    Transform2 { pos: moved_along(s.truth, s.shown, t.pos.extend(0.0)).truncate(), rotation: t.rotation + 2.0 * std.f32.atan2(turn.z, turn.w) }
+}
+/// `carry2` for the `Transform3` of `e`, asked for with `follow3`.
+pub fn Between.carry3(x: Between, e: Id, t: Transform3) -> Transform3 {
+    let .Some(s) = x.space.about(e) else { return t }
+    Transform3 { pos: moved_along(s.truth, s.shown, t.pos), rotation: s.shown.rotation.mul(s.truth.rotation.conjugate()).mul(t.rotation), scale: t.scale }
+}
+
+/// Whether a package's own thing has jumped when it goes by `way` in this step, by the rules for transforms: see `judge`. For
+/// what belongs to no entity. `p` is kept from one step to the next. For when the step `ends`.
+pub fn Between.is_jump(x: Between, mut p: Pace, way: math.Vec3, flat: bool) -> bool {
+    if way == math.Vec3.ZERO {
+        p = Pace {}
+        return false
+    }
+    let (next, jumped) = judge(way, p, if flat { x.least2 } else { x.least3 }, false)
+    p = next
+    jumped
+}
+
+fn Between.is_after(x: Between) -> bool { x.round is .After }
+fn Between.is_cut(x: Between) -> bool { x.round is .Cut }
+fn Between.hangs(mut x: Between, child: Id, parent: Id) { x.kin.push((child, parent)) }
+fn Between.jumps(mut x: Between, e: Id) {
+    let at = e.slot.to_u64()
+    while x.jumped.len() <= at { x.jumped.push(0) }
+    x.jumped[at] = e.gen
+}
+fn Between.has_jumped(x: Between, e: Id) -> bool { e.slot.to_u64() < x.jumped.len() && x.jumped[e.slot.to_u64()] == e.gen }
+
+/// Whether a package has moved its things in the last step. Only then does a picture show them on their way. A game may leave
+/// the package out for a while, behind a game over or in a hit-stop, and what stands still has no way.
+///
+/// The package keeps one, calls `step` when it moves its things, and `look` in the function that `@sack.Part(between: ..)`
+/// names. After that `share` is the one that counts.
+@derive(Copy)
+pub struct Stepped {
+    priv count: u64 = 0
+    priv noted: u64 = 0
+    priv moved: bool = false
+    priv share: f32 = 1.0
+}
+/// One that has not moved yet.
+pub fn Stepped.new() -> Stepped { Stepped {} }
+/// The package moves its things in this step.
+pub fn Stepped.step(mut s: Stepped) { s.count += 1 }
+/// Hears of the step and of the pictures after it.
+pub fn Stepped.look(mut s: Stepped, x: Between) {
+    if x.begins() { s.noted = s.count }
+    if x.ends() { s.moved = s.count != s.noted }
+    if x.share() is .Some(share) { s.share = if s.moved { share } else { 1.0 } }
+}
+/// Whether they moved in the step that has just run.
+pub fn Stepped.has_moved(s: Stepped) -> bool { s.moved }
+/// How much of the last step the picture shows of the package's things.
+pub fn Stepped.share(s: Stepped) -> f32 { s.share }
+/// What was noted goes over to a copy of the world: see `Part.keep`.
+pub fn Stepped.keep(mut next: Stepped, old: Stepped) { next.noted = old.noted }
+
+impl Dump for Stepped {
+    // The pictures are no part of what a run is, so a dump has the steps alone.
+    fn dump(x: Stepped, mut out: str) { out.push("${x.count}") }
+    fn save(x: Stepped, mut out: Saver) fails { BadSnapshot } {
+        out.u64(x.count)
+        out.u64(x.noted)
+        Dump.save(x.moved, mut out)?
+    }
+    fn load(mut from: Loader) -> Stepped fails { BadSnapshot } { Stepped { count: from.u64()?, noted: from.u64()?, moved: Dump.load(mut from)? } }
+    fn shape(probe: Option<Stepped>, mut out: Shapes) { out.put("sack.Stepped") }
+}
+
+/// `way` without the numbers that a hook has set. The step went on from where the hook put them, and that is no way of the thing.
+@inline
+priv fn free_of(way: math.Vec3, held: u32) -> math.Vec3 {
+    if held == 0 { return way }
+    math.Vec3 { x: if held & 1 != 0 { 0.0 } else { way.x }, y: if held & 2 != 0 { 0.0 } else { way.y }, z: if held & 4 != 0 { 0.0 } else { way.z } }
+}
+
+/// Whether a way in one step is a jump and no motion, and what the next one is to be compared with. Two ways are jumps:
+///
+/// - **One that is more than four times as long as the last two, and longer than `least`.** `least` is there for what begins to
+///   move, since everything is far longer than nothing. It is 1 in 3D. In 2D it is an 18th of the height of the picture, so it
+///   fits every size of world. A 3D game whose unit is not a metre notices it in one place: what starts from rest with more than
+///   one unit in a step is shown one step early.
+/// - **One that goes back a tenth further than the last two went, if anybody could see it.** That is a floor of tiles that
+///   scrolls by one and begins anew, up to almost half a tile in a step, or a shot that is loaded again. A ball that bounces
+///   goes back no further than it came. One that a racket sends back faster is shown a step early in the moment of the hit.
+///   Less than a fiftieth of `least` is nothing to see, and may be the last bit of a place that is far away.
+///
+/// - An orb around somebody who runs is judged by its way over the ground for a while, and then by its way on them again: see
+///   `find_kin`. In the step in which that changes nothing can be said about a way back, so there only the first rule counts.
+///
+/// Of the last two that were no jumps the longer one counts. So a ball that meets the floor in the middle of a step, and has a
+/// short way there, is not taken for a slow one. A way that goes on like the one before it is motion, however long it is, so a
+/// rocket is smooth from its second step on. What rested in the step before has no last ways, and `least` alone decides.
+/// `on` says that it is a way on a parent.
+priv fn judge(way: math.Vec3, p: Pace, least: f32, on: bool) -> (Pace, bool) {
+    let far = way.dot(way)
+    if !p.went { return if far <= least * least { (Pace { went: true, way, last: far, on }, false) } else { (Pace { went: true, way, on }, true) } }
+    let longest = std.f32.max(p.last, p.prior)
+    // What rests on something that moves trembles by the last bit, and that is no speed and no direction. After a jump from rest
+    // there is a way before, and no speed.
+    let none = least * least * 0.00000025
+    let is_back = on == p.on && longest > none && p.way.dot(p.way) > none && way.dot(p.way) < 0.0 && far > longest * 1.21 && far > least * least * 0.0004
+    let turn = way.sub(p.way)
+    if !is_back && (far <= least * least || far <= longest * 16.0) || turn.dot(turn) <= far * 0.25 { return (Pace { went: true, way, last: far, prior: p.last, on }, false) }
+    (Pace { way, on, ..p }, true)
+}
+
+/// Called by derived code, for each store of something that moves.
+pub fn Store.between<T: Moves + std.Storable>(mut s: Store<T>, mut x: Between) {
+    match x.round {
+        .Before => note_before(mut s)
+        .After => note_after(mut s, mut x)
+        .Cut => for i in 0..s.way.moves.len() {
+            let too = x.has_jumped(s.way.moves[i].who)
+            s.way.moves[i].jumped = too || !Moves.leads<T>() && s.way.moves[i].jumped
+        }
+        .Ask => {}
+        .Show => if !Moves.is_drawn<T>() {
+            show(mut s, x.share)
+            if Moves.leads<T>() { if Moves.is_flat<T>() { answer(s, mut x.plane) } else { answer(s, mut x.space) } }
+        }
+        .Bend => if Moves.is_drawn<T>() { show(mut s, x.share) }
+        .Written => if !Moves.is_drawn<T>() { note_written_by(mut s, mut x) }
+        .Tell => for i in 0..s.way.moves.len() { Moves.tell(mut x.told, s.way.moves[i].who, s.way.to[i], s.way.shown[i]) }
+        .Back => for i in 0..s.way.moves.len() {
+            let .Some(at) = place_now(mut s, i) else { continue }
+            Moves.back(mut s.dense[at], mut s.way.shown[i], s.way.to[i])
+        }
+        .Forget => {
+            s.way.moves.clear()
+            s.way.along.clear()
+        }
+    }
+}
+
+/// Tells the packages where the picture shows those whom they follow in this store.
+priv fn answer<T: Moves>(s: Store<T>, mut a: Asked) {
+    for k in 0..a.wanted.len() {
+        let e = a.wanted[k]
+        let .Some(i) = move_of(s.way, e) else { continue }
+        Moves.tell(mut a.told, e, s.way.to[i], s.way.shown[i])
+        let at = e.slot.to_u64()
+        while a.seats.len() <= at { a.seats.push(0) }
+        a.seats[at] = a.told.len().to_u32()
+    }
+}
+
+/// A child is judged by how it went against its parent, and shown on that way: the end of a barrel goes far when the turret
+/// aims, and has not moved at all on the turret. Straight from its start to its end it would leave it.
+///
+/// A link alone does not say that the child is carried. A shot may hang on whoever fired it only to die with them. When its way
+/// over the ground is shorter by a third or more, that one counts, so a shot that is far away does not swing around with the
+/// shooter.
+priv fn find_kin<T: Moves>(mut s: Store<T>, x: Between) {
+    for (child, parent) in x.kin {
+        let .Some(c) = move_of(s.way, child) else { continue }
+        let .Some(p) = move_of(s.way, parent) else {
+            // On a parent that rests, both ways are the same.
+            s.way.moves[c].pace.on = true
+            continue
+        }
+        let rest = Moves.place(s.way.to[c]).sub(Moves.carried(s.way.from_[p], s.way.to[p], Moves.place(s.way.from_[c])))
+        let way = s.way.moves[c].pace.way
+        if rest.dot(rest) >= way.dot(way) * 2.25 { continue }
+        s.way.moves[c].pace.way = rest
+        s.way.moves[c].pace.on = true
+        s.way.moves[c].rounds = s.way.moves[p].rounds || Moves.turns(s.way.from_[p], s.way.to[p])
+        s.way.along.push((c.to_u32(), p.to_u32()))
+    }
+}
+
+/// Whether the picture puts a child where its parent has it there. Along with a parent that only goes, straight is right. A child
+/// that jumps does so on its parent, which is still on its way. Whoever was put somewhere else since the step no longer goes
+/// along, and nothing goes along with it.
+@inline
+priv fn is_carried<T>(w: Ways<T>, child: u64, parent: u64) -> bool {
+    let (c, p) = (w.moves[child], w.moves[parent])
+    (c.rounds || c.jumped) && !p.jumped && !c.loose && !p.loose
+}
+
+/// The place in `moves` of an entity. `None` when it rested.
+priv fn move_of<T>(w: Ways<T>, e: Id) -> Option<u64> {
+    let at = e.slot.to_u64()
+    if at >= w.entry.len() || w.entry[at] == 0 { return .None }
+    let i = w.entry[at].to_u64() - 1
+    if i < w.moves.len() && w.moves[i].who == e { .Some(i) } else { .None }
+}
+
+/// Where the thing of a move is in the store. `None` when it is gone.
+@inline
+priv fn place_now<T>(mut s: Store<T>, i: u64) -> Option<u64> {
+    let m = s.way.moves[i]
+    let at = m.place.to_u64()
+    if at < s.owner.len() && s.owner[at] == m.who { return .Some(at) }
+    let .Some(found) = slot_of(s, m.who) else { return .None }
+    s.way.moves[i].place = found.to_u32()
+    .Some(found)
+}
+
+priv fn note_before<T: Moves + std.Storable>(mut s: Store<T>) {
+    s.way.seated = false
+    s.way.past_owner.clear()
+    s.way.past_owner.append_copy(s.owner)
+    while s.way.past.len() < s.dense.len() { s.way.past.push(Moves.blank<T>()) }
+    for i in 0..s.dense.len() { Moves.note(mut s.way.past[i], s.dense[i]) }
+}
+
+/// Where something was in the store before the step. `None` when it was not there.
+priv fn past_place<T>(mut w: Ways<T>, e: Id) -> Option<u64> {
+    if !w.seated {
+        w.seated = true
+        w.seats.clear()
+        for i in 0..w.past_owner.len() {
+            let at = w.past_owner[i].slot.to_u64()
+            while w.seats.len() <= at { w.seats.push(0) }
+            w.seats[at] = (i + 1).to_u32()
+        }
+    }
+    let at = e.slot.to_u64()
+    if at >= w.seats.len() || w.seats[at] == 0 { return .None }
+    let place = w.seats[at].to_u64() - 1
+    if w.past_owner[place] == e { .Some(place) } else { .None }
+}
+
+priv fn note_after<T: Moves + std.Storable>(mut s: Store<T>, mut x: Between) {
+    let least = if Moves.is_flat<T>() { x.least2 } else { x.least3 }
+    s.way.strides.clear()
+    for i in 0..s.way.moves.len() {
+        let m = s.way.moves[i]
+        s.way.strides.push(Stride { who: m.who, pace: Pace { way: free_of(m.pace.way, m.held), ..m.pace }, held: m.held, tally: m.tally })
+    }
+    let tallies = std.mem.take(mut s.way.tallies)
+    let last = s.way.steps
+    s.way.steps += 1
+    s.way.moves.clear()
+    s.way.along.clear()
+    for i in 0..s.owner.len() {
+        let e = s.owner[i]
+        let was = i
+        if i >= s.way.past_owner.len() || s.way.past_owner[i] != e {
+            let .Some(there) = past_place(mut s.way, e) else { continue }
+            was = there
+        }
+        if Moves.rests(s.way.past[was], s.dense[i]) { continue }
+        let m = Move { who: e, place: i.to_u32(), pace: Pace { way: Moves.way(s.way.past[was], s.dense[i]) }, before: s.way.stride(e) }
+        // One step may be missing, because a picture that falls on a step loses nothing.
+        if m.before > 0 {
+            let tally = s.way.strides[m.before.to_u64() - 1].tally
+            if tally > 0 && tallies[tally.to_u64() - 1].step + 1 >= last {
+                s.way.tallies.push(tallies[tally.to_u64() - 1])
+                m.tally = s.way.tallies.len().to_u32()
+            }
+        }
+        let n = s.way.moves.len()
+        push_move(mut s.way, m)
+        Moves.note(mut s.way.from_[n], s.way.past[was])
+        Moves.note(mut s.way.to[n], s.dense[i])
+    }
+    if Moves.leads<T>() { find_kin(mut s, x) }
+    for i in 0..s.way.moves.len() {
+        let m = s.way.moves[i]
+        let b: Stride = if m.before > 0 { s.way.strides[m.before.to_u64() - 1] } else { Stride { who: m.who, pace: Pace {}, held: 0, tally: 0 } }
+        let (pace, jumped) = judge(free_of(m.pace.way, b.held), b.pace, least, m.pace.on)
+        s.way.moves[i].pace = Pace { way: m.pace.way, ..pace }
+        s.way.moves[i].jumped = jumped || Moves.flips(s.way.from_[i], s.way.to[i])
+        if s.way.moves[i].jumped && Moves.leads<T>() { x.jumps(m.who) }
+    }
+}
+
+/// Adds a move, with room for its three places.
+priv fn push_move<T: Moves + std.Storable>(mut w: Ways<T>, m: Move) {
+    let at = m.who.slot.to_u64()
+    while w.entry.len() <= at { w.entry.push(0) }
+    w.moves.push(m)
+    w.entry[at] = w.moves.len().to_u32()
+    if w.from_.len() >= w.moves.len() { return }
+    w.from_.push(Moves.blank<T>())
+    w.to.push(Moves.blank<T>())
+    w.shown.push(Moves.blank<T>())
+}
+
+/// The place in `strides` of how something went in the step before, counted from 1. 0 when it rested.
+@inline
+priv fn Ways.stride<T>(w: Ways<T>, e: Id) -> u32 {
+    let at = e.slot.to_u64()
+    if at >= w.entry.len() || w.entry[at] == 0 { return 0 }
+    let i = w.entry[at].to_u64() - 1
+    if i < w.strides.len() && w.strides[i].who == e { w.entry[at] } else { 0 }
+}
+
+priv fn show<T: Moves + std.Storable>(mut s: Store<T>, share: f32) {
+    for i in 0..s.way.moves.len() {
+        let .Some(at) = place_now(mut s, i) else { continue }
+        // Somebody may have changed it since the step, such as a person with the inspector.
+        if !Moves.rests(s.way.to[i], s.dense[at]) {
+            Moves.agree(mut s.way.from_[i], mut s.way.to[i], s.dense[at])
+            s.way.moves[i].loose = true
+        }
+        if s.way.moves[i].jumped { Moves.note(mut s.way.shown[i], s.way.to[i]) } else { Moves.mix(mut s.way.shown[i], s.way.from_[i], s.way.to[i], share) }
+        Moves.show(mut s.dense[at], mut s.way.shown[i])
+    }
+    // Parents come before their children here, so each is where the picture shows it.
+    for k in 0..s.way.along.len() {
+        let (c, p) = (s.way.along[k].0.to_u64(), s.way.along[k].1.to_u64())
+        if !is_carried(s.way, c, p) { continue }
+        let .Some(at) = place_now(mut s, c) else { continue }
+        if place_now(mut s, p).is_none() { continue }
+        // As seen from the parent it goes straight, such as a gun that kicks back while its owner turns.
+        let end = Moves.carried(s.way.to[p], s.way.shown[p], Moves.place(s.way.to[c]))
+        let start = if s.way.moves[c].jumped { end } else { Moves.carried(s.way.from_[p], s.way.shown[p], Moves.place(s.way.from_[c])) }
+        Moves.put(mut s.way.shown[c], start.lerp(end, share))
+        Moves.show(mut s.dense[at], mut s.way.shown[c])
+    }
+}
+
+/// Takes over what a hook has written.
+priv fn note_written_by<T: Moves + std.Storable>(mut s: Store<T>, mut x: Between) {
+    for i in 0..s.way.moves.len() {
+        let .Some(at) = place_now(mut s, i) else { continue }
+        if Moves.rests(s.way.shown[i], s.dense[at]) { continue }
+        s.way.moves[i].loose = true
+        let (start, end) = (Moves.blank<T>(), Moves.blank<T>())
+        Moves.note(mut start, s.way.from_[i])
+        Moves.note(mut end, s.way.to[i])
+        let bits = Moves.take(mut s.way.from_[i], mut s.way.to[i], s.way.shown[i], s.dense[at])
+        s.way.moves[i].held = s.way.moves[i].held | bits
+        if !s.way.moves[i].jumped { for n in 0u32..5 { if bits >> n & 1 == 1 { count_loss(mut s, i, n, start, end, s.dense[at], mut x) } } }
+        Moves.note(mut s.way.shown[i], s.dense[at])
+    }
+}
+
+/// A hook has written number `n` of a thing: from `start` to `end` it went in the step, and `now` is what the hook wrote.
+/// When the step moved it too, the rest of the step's way is lost.
+///
+/// A wall that holds a thing back and a mouse that drags it lose that way as well, and they are right to. They set a place,
+/// whatever was there. Wind adds to the place that it finds. So over many steps the two are told apart by what changes less
+/// from one time to the next: how far the hook writes from the place that it found, or from the place before the step.
+priv fn count_loss<T: Moves>(mut s: Store<T>, i: u64, n: u32, start: T, end: T, now: T, mut x: Between) {
+    if Moves.apart(start, end, n) == 0.0 { return }
+    let from_start = Moves.apart(start, now, n)
+    let m = s.way.moves[i]
+    if from_start == 0.0 {
+        // It was put back to where it was.
+        if m.tally > 0 && s.way.tallies[m.tally.to_u64() - 1].number == n { s.way.moves[i].tally = 0 }
+        return
+    }
+    let found = Moves.apart(s.way.shown[i], now, n)
+    if m.tally == 0 {
+        s.way.tallies.push(Loss { number: n, step: s.way.steps, times: 1, found, start: from_start })
+        s.way.moves[i].tally = s.way.tallies.len().to_u32()
+        return
+    }
+    let t = s.way.tallies[m.tally.to_u64() - 1]
+    if t.number != n || t.step == s.way.steps { return }
+    let next = Loss {
+        number: n, step: s.way.steps, times: t.times + 1, found, start: from_start
+        found_sum: t.found_sum + (found - t.found).abs(), start_sum: t.start_sum + (from_start - t.start).abs()
+    }
+    s.way.tallies[m.tally.to_u64() - 1] = next
+    if next.times < TOO_OFTEN || next.found_sum * 2.0 >= next.start_sum || s.way.told >> n & 1 == 1 { return }
+    s.way.told = s.way.told | 1u32 << n
+    let number = Moves.name<T>(n)
+    x.lines.push("`fixed_update` and `${x.hook}` both move `$number` of ${m.who.label()}. What `${x.hook}` writes counts, and the rest of the way that the step went is lost, so in a window it goes too slowly or shakes. Move it in one of the two. A limit that moves belongs in `fixed_update` as well.")
+}
+
+/// What moves of the 2D camera.
+@derive(Copy, Eq, Dump)
+priv struct Aim { priv target: math.Vec2 = math.Vec2.ZERO, priv zoom: f32 = 1.0 }
+
+/// What the context knows of the last step, for the pictures until the next one.
+@derive(Copy, Dump)
+pub struct LastStep {
+    /// Whether the stores have noted it. They have not when a picture falls exactly on a step, or the game is paused.
+    priv known: bool = false
+    /// How much of it the last picture showed.
+    priv share: f32 = 1.0
+    /// The way of the 2D camera, if it has one.
+    priv moved: bool = false
+    priv jumped: bool = false
+    priv pace: Pace = Pace {}
+    /// The numbers of its target that a hook has set since the step, a bit for each.
+    priv held: u32 = 0
+    priv from_: Aim = Aim {}
+    priv to: Aim = Aim {}
+    priv shown: Aim = Aim {}
+}
+
+priv fn aim_of(c: Camera2) -> Aim { Aim { target: c.target, zoom: c.zoom } }
+
+priv fn round<G: World>(mut world: G, mut x: Between, move r: Round) {
+    x.round = move r
+    World.between(mut world, mut x)
+}
+
+/// For the next rounds, with the memory of the last ones.
+priv fn new_between(mut cx: Ctx, share: f32) -> Between {
+    let x = std.mem.replace(mut cx.spare.between, Between { round: .Forget })
+    x.share = share
+    x.jumped.clear()
+    x.kin.clear()
+    x.plane.clear()
+    x.space.clear()
+    x
+}
+
+/// Notes where everything is. The step comes next.
+priv fn before_step<G: World>(mut world: G, mut cx: Ctx) {
+    round(mut world, mut Between { round: .Before }, .Before)
+    // `shown` is free until the next picture.
+    cx.last.shown = aim_of(cx.camera)
+}
+
+/// Finds what the step has moved.
+priv fn after_step<G: World>(mut world: G, mut cx: Ctx) {
+    let tall = cx.camera.view.y / cx.camera.zoom.abs() / 18.0
+    let x = new_between(mut cx, 1.0)
+    x.least2 = if tall.is_finite() { tall } else { 40.0 }
+    x.least3 = 1.0
+    round(mut world, mut x, .After)
+    if !x.jumped.is_empty() { round(mut world, mut x, .Cut) }
+    let l = cx.last
+    let (start, end) = (l.shown, aim_of(cx.camera))
+    let way = end.target.sub(start.target).extend(0.0)
+    let (pace, jumped) = judge(free_of(way, l.held), if l.moved { Pace { way: free_of(l.pace.way, l.held), ..l.pace } } else { Pace {} }, x.least2, false)
+    cx.last = LastStep { known: true, moved: start != end, jumped: jumped || (start.zoom < 0.0) != (end.zoom < 0.0), pace: Pace { way, ..pace }, from_: start, to: end, shown: end }
+    cx.spare.between = move x
+}
+
+/// Forgets the last step, so that everything is shown where it is until the next one.
+priv fn forget_step<G: World>(mut world: G, mut cx: Ctx) {
+    if !cx.last.known { return }
+    round(mut world, mut Between { round: .Forget }, .Forget)
+    cx.last = LastStep {}
+}
+
+/// Puts everything where the picture shows it, `share` of the way through the last step.
+priv fn show_between<G: World>(mut world: G, mut cx: Ctx, share: f32) {
+    cx.last.share = share
+    cx.time.share = share
+    if share >= 1.0 { return }
+    let x = new_between(mut cx, share)
+    round(mut world, mut x, .Ask)
+    round(mut world, mut x, .Show)
+    cx.spare.between = move x
+    let l = cx.last
+    if !l.moved { return }
+    let now = aim_of(cx.camera)
+    let end = l.to
+    let _ = take_aim(mut l.from_, mut l.to, end, now)
+    // A camera without `smoothing` is on its target, so it goes along.
+    let on_it = cx.camera.smoothing <= 0.0 && cx.camera.pos == l.to.target
+    l.shown = if l.jumped { l.to } else {
+        Aim { target: math.Vec2.new(mid(l.from_.target.x, l.to.target.x, share), mid(l.from_.target.y, l.to.target.y, share)), zoom: mid(l.from_.zoom, l.to.zoom, share) }
+    }
+    aim_camera(mut cx.camera, l.shown, on_it)
+    cx.last = l
+}
+
+priv fn take_aim(mut a: Aim, mut b: Aim, put: Aim, now: Aim) -> u32 {
+    taken(mut a.target.x, mut b.target.x, put.target.x, now.target.x, 1) | taken(mut a.target.y, mut b.target.y, put.target.y, now.target.y, 2) |
+        taken(mut a.zoom, mut b.zoom, put.zoom, now.zoom, 8)
+}
+
+priv fn aim_camera(mut c: Camera2, a: Aim, along: bool) {
+    c.target = a.target
+    c.zoom = a.zoom
+    if along { c.pos = a.target }
+}
+
+/// `hook` has run, so what it wrote stands.
+priv fn after_hook<G: World>(mut world: G, mut cx: Ctx, hook: str) {
+    if cx.last.share >= 1.0 { return }
+    let x = Between { round: .Written, hook: hook.clone() }
+    round(mut world, mut x, .Written)
+    cx.problems.pass_on("sack", x.lines)
+    if !cx.last.moved { return }
+    let l = cx.last
+    let now = aim_of(cx.camera)
+    let put = l.shown
+    l.held = l.held | take_aim(mut l.from_, mut l.to, put, now)
+    l.shown = now
+    cx.last = l
+}
+
+/// Puts the bones in between too, for the hook `draw`.
+priv fn show_bones<G: World>(mut world: G, cx: Ctx) { if cx.last.share < 1.0 { round(mut world, mut Between { round: .Bend, share: cx.last.share }, .Bend) } }
+
+/// Puts everything back where it is.
+priv fn back_to_truth<G: World>(mut world: G, mut cx: Ctx) {
+    cx.time.share = 1.0
+    if cx.last.share >= 1.0 { return }
+    round(mut world, mut Between { round: .Back }, .Back)
+    if !cx.last.moved { return }
+    let on_it = cx.camera.smoothing <= 0.0 && cx.camera.pos == cx.last.shown.target
+    aim_camera(mut cx.camera, cx.last.to, on_it)
+}
+
+/// Moves everything by `by`, and what the engine knows of the last step too. So nothing has gone anywhere, and the picture
+/// goes on evenly. For a large world whose origin moves along with the player, from any hook.
+///
+/// The camera moves along with `sack.shift_camera`, or it jumps ahead of everything for one step.
+pub fn shift2(mut s: Store<Transform2>, by: math.Vec2) {
+    for t in mut s.dense { t.pos = t.pos.add(by) }
+    for t in mut s.way.past { t.pos = t.pos.add(by) }
+    for i in 0..s.way.moves.len() {
+        s.way.from_[i].pos = s.way.from_[i].pos.add(by)
+        s.way.to[i].pos = s.way.to[i].pos.add(by)
+        s.way.shown[i].pos = s.way.shown[i].pos.add(by)
+    }
+}
+
+/// `shift2` in 3D. What the cameras look at moves along with `sack.shift_targets`.
+pub fn shift3(mut s: Store<Transform3>, by: math.Vec3) {
+    for t in mut s.dense { t.pos = t.pos.add(by) }
+    for t in mut s.way.past { t.pos = t.pos.add(by) }
+    for i in 0..s.way.moves.len() {
+        s.way.from_[i].pos = s.way.from_[i].pos.add(by)
+        s.way.to[i].pos = s.way.to[i].pos.add(by)
+        s.way.shown[i].pos = s.way.shown[i].pos.add(by)
+    }
+}
+
+/// `shift3` for what every `Camera3` looks at.
+pub fn shift_targets(mut s: Store<Camera3>, by: math.Vec3) {
+    for c in mut s.dense { c.target = c.target.add(by) }
+    for c in mut s.way.past { c.target = c.target.add(by) }
+    for i in 0..s.way.moves.len() {
+        s.way.from_[i].target = s.way.from_[i].target.add(by)
+        s.way.to[i].target = s.way.to[i].target.add(by)
+        s.way.shown[i].target = s.way.shown[i].target.add(by)
+    }
+}
+
+/// `shift2` for `cx.camera`: where it is and where it wants to be.
+pub fn shift_camera(mut cx: Ctx, by: math.Vec2) {
+    cx.camera.target = cx.camera.target.add(by)
+    cx.camera.pos = cx.camera.pos.add(by)
+    cx.last.from_.target = cx.last.from_.target.add(by)
+    cx.last.to.target = cx.last.to.target.add(by)
+    cx.last.shown.target = cx.last.shown.target.add(by)
+}
+
+/// Puts a copy of a run where its last picture shows it. For a tool that draws the picture again, or that draws something
+/// on it: between two frames a world has the true places, which are up to a step ahead of the picture. Do this to a copy
+/// alone, because nothing puts it back.
+pub fn as_shown<G: World>(mut world: G, mut cx: Ctx) {
+    show_between(mut world, mut cx, cx.last.share)
+    show_bones(mut world, cx)
+}
+
+/// Lends a run to whoever draws from it after a frame, with everything where the picture shows it. Then it is back where it is.
+/// `share` is that of the picture: see `Scene.share`. `tells` is for `sack.debug_views`: the packages then draw what they know
+/// of a thing where the picture shows the thing.
+@inline
+pub fn lend_shown<G: World>(mut world: G, mut cx: Ctx, share: f32, tells: bool, each: (G, Ctx) -> ()) {
+    if share < 1.0 {
+        show_between(mut world, mut cx, cx.last.share)
+        show_bones(mut world, cx)
+        if DEBUGS && tells {
+            let x = Between { round: .Tell }
+            round(mut world, mut x, .Tell)
+            cx.debug.shown = std.mem.take(mut x.told)
+        }
+    }
+    each(world, cx)
+    cx.debug.shown.clear()
+    if share < 1.0 { back_to_truth(mut world, mut cx) }
+}
+
+/// The picture of a run that stands still between two frames, with everything where it is and nothing on its way. For a tool
+/// that holds a game. The 2D camera of `cine` stays where the last frame had it.
+pub fn draw_again<G: Game + World>(world: G, cx: Ctx) -> Scene {
+    let c = cx.clone()
+    c.scene = fresh_scene(mut c)
+    Game.draw(world, mut c)
+    sort_layers(mut c.scene.draws2)
+    std.mem.replace(mut c.scene, Scene {})
+}
+
+/// Called by derived code: see `Part.between`.
+@inline
+pub fn part_between<P: Part>(mut p: P, mut x: Between) { Part.between(mut p, mut x) }
+
+/// Called by derived code of a world that is replaced by a copy in every step: see `Part.keep`.
+@inline
+pub fn keep_part<P: Part>(mut next: P, mut old: P) { Part.keep(mut next, mut old) }
+
+/// Called by derived code of a world that is replaced by a copy in every step, such as the picture of a net session: what was
+/// noted before the step goes over to the copy.
+pub fn Store.keep_way<T: Moves + std.Storable>(mut next: Store<T>, mut old: Store<T>) { std.mem.swap(mut next.way, mut old.way) }
+
+/// Called by derived code: whether a component is shown between two steps.
+pub fn is_shown_between(path: str) -> bool {
+    for x in MOVING { if x == path { return true } }
+    false
+}
+
+/// Called by derived code: what a snapshot needs of the last step, so that the hooks of a restored run find the same places
+/// as those of the run that went on. A thing at rest takes nothing, and a bone neither.
+pub fn Store.save_way<T: Moves + Dump>(s: Store<T>, field: str, mut out: Saver) fails { BadSnapshot } {
+    if Moves.is_drawn<T>() { return }
+    let kept: Vec<u64> = []
+    for i in 0..s.way.moves.len() { if s.has(s.way.moves[i].who) { kept.push(i) } }
+    out.u64(kept.len())
+    for i in kept {
+        let m = s.way.moves[i]
+        out.id(m.who)
+        Dump.save(s.way.from_[i], mut out) catch { e => fail e.within(field) }
+        Dump.save(m.pace, mut out)?
+        Dump.save(m.jumped, mut out)?
+        Dump.save(m.held, mut out)?
+        // Somebody may have changed it since the step.
+        let now = s.get(m.who)
+        let changed = if now is .Some(x) { !Moves.rests(s.way.to[i], x) } else { false }
+        Dump.save(changed, mut out)?
+        if changed { Dump.save(s.way.to[i], mut out)? }
+    }
+    let pairs = [a for a in s.way.along if is_carried(s.way, a.0.to_u64(), a.1.to_u64()) && s.has(s.way.moves[a.0.to_u64()].who) && s.has(s.way.moves[a.1.to_u64()].who)]
+    out.u64(pairs.len())
+    for a in pairs {
+        out.id(s.way.moves[a.0.to_u64()].who)
+        out.id(s.way.moves[a.1.to_u64()].who)
+    }
+}
+
+/// Called by derived code.
+pub fn Store.load_way<T: Moves + Dump + std.Storable>(mut s: Store<T>, field: str, mut from: Loader) fails { BadSnapshot } {
+    if Moves.is_drawn<T>() { return }
+    for _ in 0..from.count()? {
+        let who = from.id()?
+        let .Some(at) = slot_of(s, who) else { fail BadSnapshot { at: "$field of ${who.label()}", why: "it moved, and the world has no such thing" } }
+        let start: T = Dump.load(mut from) catch { e => fail e.within(field) }
+        let pace: Pace = Dump.load(mut from)?
+        let jumped: bool = Dump.load(mut from)?
+        let held: u32 = Dump.load(mut from)?
+        let n = s.way.moves.len()
+        push_move(mut s.way, Move { who, place: at.to_u32(), pace, jumped, held })
+        s.way.from_[n] = move start
+        if Dump.load<bool>(mut from)? { s.way.to[n] = Dump.load(mut from)? } else { Moves.note(mut s.way.to[n], s.dense[at]) }
+    }
+    for _ in 0..from.count()? {
+        let (child, parent) = (from.id()?, from.id()?)
+        let .Some(c) = move_of(s.way, child) else { continue }
+        let .Some(p) = move_of(s.way, parent) else { continue }
+        s.way.moves[c].rounds = true
+        s.way.along.push((c.to_u32(), p.to_u32()))
+    }
+}

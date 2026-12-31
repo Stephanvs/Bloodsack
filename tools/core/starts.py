@@ -39,7 +39,7 @@ layer Five: sack.Host {
     fn boot() -> sack.Boot fails { sack.HostError } { sack.Boot {} }
     fn next_frame(_window: sack.Window) -> sack.FrameIn fails { sack.HostError } {
         let n = std.sync.Shared.with_mutex(shown) { mut n => { n += 1; n } }
-        sack.FrameIn { exact: true, closed: n >= 5 }
+        sack.FrameIn { closed: n >= 5 }
     }
     fn present(_out: sack.FrameOut, _audio: sack.Audio) fails { sack.HostError } {}
     fn log(_line: str) {}

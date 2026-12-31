@@ -49,7 +49,7 @@ cards.look(mut gpu, mut c, sheet, view, light)?
 | Solid particles | `cards.meshes(mut gpu, meshes)`, then `cards.draw_solids(..)` |
 | A 2D game | `vfx.View.of_2d(camera)`, and `layer` in the effect's parameters |
 | Sprites between effects | two looks and draws, with `highest: 5` and `lowest: 6` |
-| Smooth motion between steps | `lag` in the style, in seconds, as `sack` counts it |
+| Smooth motion between steps | `lag: (1.0 - scene.share) * fx.STEP` in the style |
 | Far effects give way, hidden ones sleep | `stage.watch(view.sight())` before each step |
 
 ## The same bits

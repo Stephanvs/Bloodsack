@@ -95,6 +95,8 @@ pub struct Piece {
     priv sorted: Vec<Dot> = []
     priv packs: Packs = Packs {}
     priv work: Work = Work {}
+    /// A copy of a run needs it, and nothing in a step reads it.
+    priv before: Before = Before {}
     /// The cells changed, so the packs are old.
     priv stale: bool = true
     /// The holds changed.
@@ -126,14 +128,104 @@ struct Work {
     priv side: f32 = 0.0
 }
 
+/// Where the points were before the last step, for the pictures between that step and the next.
+///
+/// What is held is seen from what holds it: a cape from its hero. So it is on the hero in each picture, and goes round with them.
+/// After a respawn or a shift of the origin it has come along, because neither moves it against the hero.
+///
+/// A rope can hang from two, or from one and a post. So each point goes with the one against which it moved least, and over the ground
+/// when that is shorter by a third or more, as `sack` does it for a child and its parent.
+@derive(sack.Saved)
+struct Before {
+    priv points: Vec<math.Vec3> = []
+    priv holders: Vec<Holder> = []
+    /// With whom each point goes: a place in `holders`, counted from 1. 0 is the ground.
+    priv on: Vec<u32> = []
+    /// How much of the way from there the picture shows. 1 is where the points are.
+    @sack.Saved(skip: "each picture sets it")
+    priv share: f32 = 1.0
+}
+
+/// A solid that holds a piece, by its row, and its way in the last step.
+@derive(Copy, sack.Saved)
+struct Holder {
+    priv solid: u32
+    priv gen: u32
+    priv from_: Pose
+    priv now: Pose
+    /// How it went, and whether that was a jump. For a solid that no entity has.
+    priv pace: sack.Pace
+    priv jumped: bool = false
+    /// Where the picture shows it.
+    @sack.Saved(skip: "each picture sets it")
+    priv shown: Pose = Pose {}
+}
+
 /// How many points a piece has.
 pub fn Piece.len(p: Piece) -> u64 { p.dots.len() }
 
-/// Where a point is.
-pub fn Piece.point(p: Piece, i: u64) -> math.Vec3 { if i < p.dots.len() { p.home.add(p.dots[i].pos()) } else { math.Vec3.ZERO } }
+/// Where a point is. In `update`, `late_update` and `draw` a piece of a `soft.Part` is where the picture shows it, as
+/// transforms are. What a call on the space does, such as `Space.hold_to`, goes by where the point truly is, in every hook.
+pub fn Piece.point(p: Piece, i: u64) -> math.Vec3 {
+    if i >= p.dots.len() { return math.Vec3.ZERO }
+    let now = p.true_point(i)
+    let b = p.before
+    if b.share >= 1.0 || i >= b.on.len() { return now }
+    if b.on[i] == 0 { return b.points[i].lerp(now, b.share) }
+    let h = b.holders[b.on[i].to_u64() - 1]
+    h.shown.to_world(h.from_.to_local(b.points[i]).lerp(h.now.to_local(now), b.share))
+}
 
-/// Where every point is.
-pub fn Piece.points(p: Piece) -> Vec<math.Vec3> { [p.home.add(d.pos()) for d in p.dots] }
+/// Where a point is, whatever a picture shows. All that a piece decides goes by this.
+fn Piece.true_point(p: Piece, i: u64) -> math.Vec3 { p.home.add(p.dots[i].pos()) }
+
+/// Where every point is: see `Piece.point`.
+pub fn Piece.points(p: Piece) -> Vec<math.Vec3> { [p.point(i) for i in 0..p.dots.len()] }
+
+fn Piece.note_before(mut p: Piece, rows: Vec<Row>) {
+    p.before.points.clear()
+    for i in 0..p.dots.len() { p.before.points.push(p.true_point(i)) }
+    p.before.on.clear()
+    let last = std.mem.take(mut p.before.holders)
+    for h in p.holds {
+        if h.solid == NONE || !rows[h.solid.to_u64()].live || p.before.holders.any({ x => x.solid == h.solid }) { continue }
+        let r = rows[h.solid.to_u64()]
+        let pace = sack.Pace.new()
+        for x in last { if x.solid == h.solid && x.gen == r.gen { pace = x.pace } }
+        p.before.holders.push(Holder { solid: h.solid, gen: r.gen, from_: r.from, now: r.from, pace })
+    }
+}
+
+/// Whether the solid is still there. In a match these notes come from an earlier picture, which may have guessed wrongly, and then this
+/// world has never had such a solid.
+fn Holder.is_in(h: Holder, rows: Vec<Row>) -> bool {
+    let i = h.solid.to_u64()
+    i < rows.len() && rows[i].live && rows[i].gen == h.gen
+}
+
+/// Finds out how each point went in the step.
+fn Piece.note_way(mut p: Piece, rows: Vec<Row>, x: sack.Between) {
+    p.before.holders.retain { h => h.is_in(rows) }
+    for h in mut p.before.holders {
+        h.now = rows[h.solid.to_u64()].from
+        h.jumped = x.is_jump(mut h.pace, h.now.pos.sub(h.from_.pos), false)
+    }
+    p.before.on.clear()
+    for i in 0..p.before.points.len() {
+        let (was, now) = (p.before.points[i], p.true_point(i))
+        let way = now.sub(was)
+        let least = way.dot(way) * 2.25
+        let on: u32 = 0
+        for k in 0..p.before.holders.len() {
+            let h = p.before.holders[k]
+            let rest = now.sub(h.now.to_world(h.from_.to_local(was)))
+            if rest.dot(rest) >= least { continue }
+            least = rest.dot(rest)
+            on = (k + 1).to_u32()
+        }
+        p.before.on.push(on)
+    }
+}
 
 /// The triangles of the outside, as places in `points`, anticlockwise when seen from outside. They change
 /// only when something tears.
@@ -152,9 +244,10 @@ pub fn Piece.mass(p: Piece) -> f32 {
 /// A direction out of the surface at every point, for light. It leans to the larger triangles.
 pub fn Piece.normals(p: Piece) -> Vec<math.Vec3> {
     let out = [math.Vec3.ZERO for _ in p.dots]
+    let at = p.points()
     for f in p.faces {
-        let a = p.dots[f[0].to_u64()].pos()
-        let n = p.dots[f[1].to_u64()].pos().sub(a).cross(p.dots[f[2].to_u64()].pos().sub(a))
+        let a = at[f[0].to_u64()]
+        let n = at[f[1].to_u64()].sub(a).cross(at[f[2].to_u64()].sub(a))
         for i in f { out[i.to_u64()] = out[i.to_u64()].add(n) }
     }
     [unit_or(n, math.Vec3.Y) for n in out]

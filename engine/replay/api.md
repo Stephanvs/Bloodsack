@@ -52,8 +52,6 @@ pub fn side_by_side<G: sack.Game + sack.World + std.Clone + Storable>(mut x: Pla
 pub struct Playback<G> {
     pub world: G
     pub cx: sack.Ctx
-    /// Shows each fixed step as it is, instead of blending towards it. For a run made without a window.
-    pub exact: bool = false
     // private state
 }
 

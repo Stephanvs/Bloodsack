@@ -312,7 +312,7 @@ The first milestone is 2D, where the two designs differ least. Every step from A
 
 - **A small platform port.** Both hand the platform backend a finished draw list, which would make every port write a renderer. Decision 6 puts the renderer in the engine, above a GPU contract.
 - **Contacts after physics.** Gameplay queries run before the solver or the integrator. Neither design defines contact events or handles fast projectiles.
-- **Interpolation.** One design rebuilds the previous position from the velocity. The other does not interpolate. Rotation and teleports are open.
+- **Interpolation.** One design rebuilds the previous position from the velocity. The other does not interpolate. Rotation and teleports are open. [The picture between two steps](#the-picture-between-two-steps) is the answer.
 - **Ids scoped to their owner.** An id from one pool or scene can silently address an object in another.
 - **State that changes shape.** A new field with a default loads. A renamed or retyped field has no migration path yet.
 
@@ -992,7 +992,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 109 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 168 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1116,6 +1116,36 @@ A run that `keep_run` saved stays strict, because half a world is worse than non
 | two lists of 4,000, the second with 2,000 misfits | 0.41 s | 0.004 s |
 
 A test counts it in bytes and not in seconds: each byte of a save is given to Blood's reader at most seven times for each level that the values lie deep.
+
+### The picture between two steps
+
+A step covers 1/60 s, and a display shows 50 pictures a second or 144. Without more, a hero stands still in some pictures and goes a whole step in others. Sprites with a `Velocity2` were drawn a little back along their speed, and `cine` blended its own views. Nothing else was smooth, so a hero whom `cine` followed in 3D wandered 5.8 pixels from one picture to the next at 144 pictures a second, 6.9 at most. A body of `phys2` in 2D wandered 2.2, and 2.6 at most. `examples/cine_check/steady.blood` measures it. Now it is less than 0.001 pixels in 3D and 0 in 2D.
+
+| Design | For | Against |
+|---|---|---|
+| A. The draw systems blend, each for itself | No cost for what is not drawn | Every system of a game that draws, every package, the UI and the camera would have to do the same, and one that forgets shakes |
+| B. Only `draw` finds the places in between | `update` sees the truth | A camera that follows the hero in `update`, and a name over a head, stand where the hero will be. They shake against the picture |
+| C. The world holds the places in between in `update`, `late_update` and `draw`, and the true ones come back after the frame. This is what the engine does | Everything that a frame does fits together, without a word from the game | What `update` reads is up to a step late, and a snapshot has to remember the step before |
+
+- **What `update` writes stands,** number by number, and what it leaves alone keeps its true value. A write that only counted by its difference would put a hero who fell out of the world 0.8 m below the place that the game wrote.
+- **What is lost is said.** A thing that both the step and `update` move goes too slowly. A wall and a mouse that drags lose the step's way as well, and rightly. They are told apart over 30 steps: wind writes the same distance from the place that it finds, and a wall or a mouse the same place whatever it finds. A limit that moves on by itself can be named too, and its place is in the step as well.
+- **A jump does not slide.** It is a way that is more than four times as long as the last ones, and longer than a metre, or than an 18th of the picture in 2D. Of the last two ways the longer one counts, so a ball that meets the floor in the middle of a step still bounces smoothly. A way back is a jump when it is more than a tenth longer than that, from 2 cm on, or from a pixel on in 2D. The first version did not have that, and a floor that scrolls by one tile and begins anew ran backwards across the tile each time. The second one asked for twice as long, and floors faster than a third of a tile in a step still did. Now it holds up to 0.47 of a tile. The price is small: who is hit back faster than they came is shown a step early in the moment of the hit, and so is one step in eight of a camera that shakes at random. The same way again is motion, so a rocket is smooth from its second step on. A scale that changes its sign is a jump, and one that changes by more than half in a step begins anew.
+- **A child is judged by how it goes on its parent,** and shown on that way. The end of a barrel goes far when the turret aims, and has not moved on the turret, so it goes round with it and not straight, also while it kicks back. A child jumps when its parent does. One that jumps alone lands on its parent where the picture shows that. A link alone does not say that a child is carried: a shot may hang on whoever fired it only to die with them. It goes less far over the ground than against a shooter who turns, and then the ground counts.
+- **A number that a hook has set has no way.** The next step starts from it, and how far that carried it says nothing about the thing. So a 2D camera that `update` holds at the edge of a level goes on evenly up and down. x and y are not judged apart, because a portal that lies almost level would then slide along y while x jumps.
+- **What draws from numbers of its own takes part,** without a word from the game. A package names two functions with `@sack.Part(between: .., keep: ..)`. The first hears before a step that it comes, and how much of it a picture shows. `soft` keeps the points of the step before. Each point goes with the one that holds the piece and against whom it moved least, or over the ground, so a rope from a post to somebody who turns is on both. What decides the game goes by the true points: a rope that `update` grips where the picture showed it would be another game on every display. `fx` draws a particle back along its speed. What belongs to an entity is carried from its true place to its shown one with `Between.follow3` and `Between.carry3`, or with those of the plane, so a flame is on its torch after a turn, a portal, a respawn in `update` and a shift of the origin. What a game does not step, behind a gate or in a hit-stop, stands still: `sack.Stepped` knows whether a package was stepped since the last step began. A net session shows a copy of the world, and `keep` hands over to the next copy what was noted. The derive refuses a part that has the first function and not the second. `sack run --show` draws an outline where the picture has the thing.
+- **What rests is given back as it is,** to the bit. The renderer collects light over many pictures while nothing moves.
+- **The true state never knows of it.** A dump, the save data and the next step find what a game without it has. A test compares the two after every frame of random lengths. Both physics packages end in the same bits, on one thread and on many.
+- **A recording ends in the same state,** because the places in between follow from the lengths of the frames. A snapshot remembers where each moving thing was one step ago, or a run that goes on from it would show `update` another place than the one that was not interrupted.
+
+| 10,000 things on one core of the server | In each picture at 144 a second |
+|---|---|
+| All of them move and turn | 0.3 to 0.5 ms |
+| 5,000 of them turn, and each carries one of the others | 0.8 ms |
+| One in ten moves | 0.04 to 0.09 ms |
+| None moves | 0.01 to 0.03 ms |
+| 200 characters with 60 bones instead | 0.06 to 0.09 ms |
+
+None of it takes memory in a warm frame. A snapshot of 10,000 moving things has 1,112 KB, and 522 KB without what the pictures need. One of things at rest is a few hundred bytes longer.
 
 ## 3. How game code reaches the engine
 
@@ -1440,7 +1470,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,066 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,154 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 74 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1470,7 +1500,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Every example game can be started | `python3 tools/core/starts.py` | 44 games in 25 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 14 programs pass with 26 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 109 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 168 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

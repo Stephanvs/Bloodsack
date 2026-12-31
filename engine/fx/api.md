@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 147
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 148
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -45,8 +45,6 @@ pub struct Playing {
 /// `fx.Playing.of(torch)`.
 pub fn Playing.of(effect: Kind) -> Playing
 
-/// Everything this module stores. A game puts one in its world.
-@derive(sack.Part)
 pub struct Part {
     pub playing: sack.Store<Playing> = sack.Store.new()
     pub stage: Stage = Stage {}
@@ -932,8 +930,14 @@ pub const LOOK_WORDS: u32 = 32
 /// | 23 | f | How far the next one is |
 /// | 24 | 3f | Which way it faces when it lies in the scene, or zero |
 /// | 27 | u | Whether it lies in a plane |
-/// | 28 | 3f | Place in the step before |
+/// | 28 | 3f | Place once more |
+///
+/// Places and ways to face are the ones that the picture shows. A shader blends 8 with 28 by how late a picture is, and that
+/// is done here for all of them, with the rotation too.
 pub fn Stage.looks(s: Stage) -> Vec<u32>
+
+/// `looks` for a picture that shows `share` of the last step, of a stage that a game steps by itself.
+pub fn Stage.looks_at(s: Stage, share: f32) -> Vec<u32>
 
 /// The looks of the emitters that play now, one bit for each `LOOK_` number, so a renderer can
 /// leave out what nobody needs.
@@ -1146,6 +1150,10 @@ pub trait Playable {
     /// See `Stage.looks` and `Stage.shows`.
     fn looks(s: Self) -> Vec<u32>
     fn shows(s: Self) -> u32
+    /// How much of the last step the picture shows. 1 is all of it.
+    fn share(s: Self) -> f32 { 1.0 }
+    /// See `Stage.looks_at`. A sheet has the looks of the moment when it was written.
+    fn looks_at(s: Self, share: f32) -> Vec<u32> { Playable.looks(s) }
 }
 
 /// What a picture needs of a stage besides its orders: where its emitters are and how they look, without particles.
@@ -1277,7 +1285,8 @@ pub fn Stage.count_of(s: Stage, e: sack.Id) -> u64
 /// need first.
 pub fn Stage.step(mut s: Stage)
 
-/// What all effects show now.
+/// What all effects show now. In `update`, `late_update` and `draw` the particles of a `fx.Part` are on their way through the
+/// last step, where the picture shows all other things too.
 pub fn Stage.picture(s: Stage) -> Picture
 
 /// `picture`, added to one that is there already.
@@ -1287,6 +1296,7 @@ pub fn Stage.draw(s: Stage, mut out: Picture)
 pub fn Stage.digest(s: Stage) -> u64
 
 /// Moves the effect that started `i`th among those that play now. An effect on an entity follows it
-/// by itself, so this is for tools and for games without entities.
+/// by itself, so this is for tools and for games without entities. Moved in `fixed_update` it is shown on its way, and in a later hook it
+/// is there at once.
 pub fn Stage.move_to(mut s: Stage, i: u64, place: sack.Transform3)
 ```
