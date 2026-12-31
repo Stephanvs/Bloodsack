@@ -15,7 +15,7 @@ blood run sack_tool.main -- run
 blood run sack_tool.main -- check
 ```
 
-That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window, on Windows. Everywhere else `shot` saves a picture of it: see [below](#see-a-game-without-a-window). On Linux `check` proves that `main` compiles, and it links on Windows only so far. `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
+That is a small game with a picture, a sound and tests, and with a copy of the engine and of this guide beside it. `new ../my_game --3d` makes one in 3D. `run` opens it in a window on Windows and Linux. On Linux, build SDL once as [the Linux guide](linux.md) describes. On a build server or without a graphics card, `shot` saves a picture: see [below](#see-a-game-without-a-window). `check` says whether it is in order: it compiles, its tests pass, no hook reads a clock, and a hook calls every system. `blood build sack_tool.main -o sack` makes a program of the tool, and then the last line is `sack check`.
 
 **Your own game goes into the first part of `game/game.blood`:** what there is into `World`, what happens into `fixed_update`, and what it looks like into `draw`. The title, the loading page, the pause, the settings and the end are there from the first minute. They are in the function `show_pages` at the bottom, and [`engine/pages/package.blood`](../engine/pages/package.blood) says how to change them.
 
@@ -27,7 +27,7 @@ That is a small game with a picture, a sound and tests, and with a copy of the e
 | Something is wrong | `sack run --inspect`, `sack profile`, `sack design` |
 | To see it without a window | `sack shot`, `sack shot --replay play.txt` |
 | To repeat a run | `sack run --record FILE`, `sack run --replay FILE` |
-| To give it away | `sack pack`, on Windows |
+| To give it away | `sack pack`, on Windows or Linux |
 | To look something up | `blood map --sig engine/phys3`, `blood show sack.Store.edit` |
 
 [`tools/sack/README.md`](../tools/sack/README.md) says more about each. The programs below need none of that. They show one thing at a time, and run as tests.
@@ -1699,7 +1699,7 @@ fn slow(mut speed: sack.Store<Speed>) { sack.each2(mut speed, speed) { _, mut a,
 
 ## See a game without a window
 
-A window opens on Windows only so far. On Linux, on a build server, and for an agent that writes a game, this saves a picture:
+Windows and Linux can open a window. On a build server without a graphics card, or for an agent that needs a picture without opening one, use:
 
 ```sh
 sack shot                                  # game.png after two seconds
