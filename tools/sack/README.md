@@ -57,7 +57,7 @@ Counted once a second, this run had at most 214 entities. `--replay FILE` measur
 
 - Somebody who tries every button plays 600 frames. On a title page they press Play first. `--frames 3000` and `--seed 7` change that, and `--replay run.txt` plays a recording instead. When they find the button that quits, the game begins again until the frames are full.
 - To measure what the bot of a test plays, such as a late wave with 500 enemies, call `t.record()` right after `sack.headless` and write `t.recording()` into a file at the end. `--replay` takes that file.
-- `sack run --profile` plays the game in a window, shows the last second over the picture, and prints the table at the end. F8 hides the numbers.
+- `sack run --profile` plays the game in a window, shows the last second over the picture, and prints the table at the end. F8 hides the numbers. Several players in one window share them: they are there once, at the lower left.
 - The table is about frames, so what `start` does is not in it.
 - What `heavy(mut w)` in `heavy_update` took has a row of its own, which says how many threads could work on it. The memory in the table is what the thread of the game asked for, and not the others.
 - `sack profile FOLDER` measures another package of the workspace that has a game. `sack run FOLDER` takes one too, with all its switches.
@@ -92,6 +92,7 @@ What the engine and the packages said about the entity stands above that. When i
 - What the panel gets, such as a click on it, is not in the recording. After going back, the recording goes on from there, and the save data in the file is as it was then.
 - `--hand FILE` plays a recording on the inspector in place of a person. With `--offscreen --png shot.png` a script can look into a game.
 - A click finds what is drawn there, in 2D and in 3D, and a second click the thing behind it. The game says nothing about whose a draw is, and need not. The inspector draws the picture again from copies in which some entities are missing, and sees with which one the thing is gone. A floor is nobody's. Something without a look or a place is in the list of all things.
+- With several players in one window, a click looks through the camera of the part that it is in, and finds only what that player sees. The frame around the thing is in every part that shows it.
 - `sack run FOLDER --inspect` looks into another package of the workspace, such as `examples/harbour`.
 - Like the profiler it runs a copy of the project, in `build/.inspect`. No other build has anything of it.
 

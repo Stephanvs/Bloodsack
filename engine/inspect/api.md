@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 37
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 38
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
@@ -240,23 +240,26 @@ pub fn changes(was: str, now: str, by: str) -> Vec<Deed>
 ## `pick.blood`: What is under a place in the picture, and where that is
 
 ```blood
-/// What is drawn at a place in the picture, by its number, and what is in front comes first. `at` is in pixels from
-/// the top left. Whose it is says `whose`.
-pub fn under(scene: sack.Scene, sizes: screen.Sizes, at: math.Vec2) -> Vec<u64>
+/// The part of the picture that a place lies in, and the pixel in it. `share` is the place as a share of the whole: `0, 0` is its top
+/// left corner and `1, 1` its bottom right one. `.None` where nobody has a part, such as the fourth quarter of three players.
+pub fn part_at(scene: sack.Scene, share: math.Vec2) -> Option<(sack.SceneView, math.Vec2)>
 
-/// The entities that have their place near `at`, the nearest one first. It finds what has no look, such as a spot
+/// What is drawn at a place in a part of the picture, by its number, and what is in front comes first. Whose it is says `whose`.
+pub fn under(scene: sack.Scene, part: sack.SceneView, sizes: screen.Sizes, at: math.Vec2) -> Vec<u64>
+
+/// The entities that have their place near `at` in this part, the nearest one first. It finds what has no look, such as a spot
 /// where enemies arrive.
-pub fn near(scene: sack.Scene, places: Vec<Place>, at: math.Vec2) -> Vec<sack.Id>
+pub fn near(scene: sack.Scene, part: sack.SceneView, places: Vec<Place>, at: math.Vec2) -> Vec<sack.Id>
 
-/// The part of the picture that these draws take, in pixels: its least and its greatest corner, with a little room. It
+/// What these draws take of a part of the picture, in pixels: its least and its greatest corner, with a little room. It
 /// is for a frame around a thing. Without a draw that shows, it goes around `place`.
 ///
-/// What is larger than the picture is a ground or a sky, and a frame around that would tell nobody anything.
-pub fn frame_of(scene: sack.Scene, sizes: screen.Sizes, draws: Vec<u64>, place: Option<Place>) -> Option<(math.Vec2, math.Vec2)>
+/// What is larger than the part is a ground or a sky, and a frame around that would tell nobody anything.
+pub fn frame_of(scene: sack.Scene, part: sack.SceneView, sizes: screen.Sizes, draws: Vec<u64>, place: Option<Place>) -> Option<(math.Vec2, math.Vec2)>
 
-/// Where a thing is in the picture, in pixels. `.None` when it is behind the eye, and for a place in the plane when the
+/// Where a thing is in a part of the picture, in pixels. `.None` when it is behind the eye, and for a place in the plane when the
 /// picture is in 3D and the game does not say with `Scene.plane` how the one lies in the other.
-pub fn on_screen(scene: sack.Scene, p: Place) -> Option<math.Vec2>
+pub fn on_screen(scene: sack.Scene, part: sack.SceneView, p: Place) -> Option<math.Vec2>
 ```
 
 ## `run.blood`: The loop of a game that somebody looks into
@@ -318,7 +321,7 @@ pub fn Inspector.look<G: sack.Game + sack.World + std.Clone + std.Storable>(mut 
 /// Builds the panel for this frame, and does what somebody asked for in it.
 pub fn Inspector.show(mut i: Inspector, view: math.Vec2, scale: f32, seconds: f32)
 
-/// Puts a frame around the chosen thing in the picture.
+/// Puts a frame around the chosen thing, in each part of the picture that shows it.
 pub fn Inspector.mark(i: Inspector, mut scene: sack.Scene)
 
 /// A run that somebody looks into. `run_with` gives it one frame of the host after the other, and a test can do the same.

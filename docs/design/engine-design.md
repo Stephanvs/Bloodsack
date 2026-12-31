@@ -992,7 +992,7 @@ These are whole frames of `phys3_check.crowd`, the medians of three runs. They w
 
 Unlike the heavy work of a module, this is not built, for three reasons. Blood calls traits "strictly pure", so a hook cannot ask for the pool, and the engine cannot hand it over in a value. Every test of every game would need a `provide`. And the compiler counts a task as not deterministic, so no game could be proved pure any more. Two systems side by side are further away. Blood refuses a task that changes what its caller holds, and one that takes it along (`worker_violation`). A step of the fixed crowd needs less than 1 ms, so nothing waits for this.
 
-**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 200 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
+**The tests notice when the engine breaks.** `python3 tools/core/mutations.py` breaks it in 216 places, one at a time, and each must fail a test. The first run found that the touch finder could mix up two cells unnoticed, which only a long thin shape shows. The script first makes sure that the tests pass without a break.
 
 ### What a larger game asked for
 
@@ -1162,6 +1162,7 @@ None of it takes memory in a warm frame. A snapshot of 10,000 moving things has 
 - **All parts have the same size.** That is fair, and the renderer keeps textures of one size. Two lie side by side in a wide window, because `fov` counts from top to bottom. `part_of_window` is a plain function, so a tool and a test can ask it too.
 - **A part stays when somebody leaves,** until the game divides anew. Another size throws away what the renderer has gathered over many pictures.
 - **Places in a scene are shares, and those of the pointer are pixels.** A picture may be saved in another size than the window has. `Camera2.corner` says where a part begins in the window, so `views.of(p).to_world(pointer)` is right in each.
+- **A tool sees no difference between one player and four.** `scene.parts()` gives the parts of a picture, and one picture is one part. `part.pixel_of(at)` says where a place is in it, `part.shows(draw)` whether its player sees a draw, and `scene.shape_over(n, ..)` draws over it alone. The inspector picks and frames with these, and the profiler puts its plate down once for the window.
 - **`Mesh.hidden_from` leaves out what a player must not see of themselves,** in their own view alone. Shadows and mirror images keep it. In one picture that several share the engine hides nothing, or everybody's head would be missing.
 - **What does not fit is said:** a camera for a player without a part, a part without a camera, several who pull at the one `cx.camera`, and more than four parts in 3D.
 - **A dump of a game for one is as it was.** Three new fields, such as `Camera3.player`, are in it only when they are not as they begin.
@@ -1489,7 +1490,7 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | Native build | `blood build hot.main -o hot.exe` | Built in 1.8 s from an empty cache. The program ran and exited 0 |
 | Hot-reload host | `blood build hot.main --export-rt -o host.exe` | Built, which does not show that it exports the runtime |
 | Hot-reload image | `blood build hot.tick --dev --emit dylib --state-type hot.State -o tick.dll` | Link failed. The linker listed 20 undefined runtime symbols, such as `__blood_rt_trap`, and stopped at its error limit |
-| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,367 tests pass |
+| The engine and the examples | `blood check` and `blood test` at the repository root | Check passes. 3,376 tests pass |
 | The design tool | `blood run design.main -- 30 0` at the repository root | Prints 8 components, 3 kinds, 1 resource, 17 systems with reads, writes, and spawns, one entity's view, and the state as JSON |
 | What the engine's shape forbids | `sh engine/refusals.sh` | All 78 cases are refused as expected |
 | The `rebuilt-scene` sketch | `blood check` and `blood test` in [`sketches/rebuilt-scene/`](sketches/rebuilt-scene/) | Check passes. 26 tests pass |
@@ -1515,12 +1516,12 @@ Everything below was run on the development machine (Windows 11) between 2026-12
 | The inspector blames the right system, and changes nothing | `python3 tools/core/prove.py SACK` | In a build that measures, the tests of `engine/inspect` find each change of a frame and its system. 24 sessions and 16 recordings by chance keep all rules |
 | Drawing for debugging changes nothing, and is gone from a packed game | `engine/sack/debug_tests.blood`, `marked_tests.blood`, and `prove.py` | A game that draws ends in the same dump as its twin that does not. 3,600 frames by chance have exactly the marks that they should. A program built for measuring has none of the code |
 | The views show what the physics answers | `debug_tests.blood` in `engine/phys2` and `engine/phys3` | In four piles by chance each body is drawn once. At each point that `Space.pushes` names stands an arrow, awake and asleep, and nowhere else |
-| Those tests notice a broken inspector | `python3 tools/core/mutations.py` | 49 planted faults, among them every one that a review found, are noticed |
+| Those tests notice a broken inspector | `python3 tools/core/mutations.py` | 60 planted faults, among them every one that a review found, are noticed |
 | A game that nobody profiles pays nothing for it | `steady.main` built for release with the engine before and after, compared with `objdump` and `tools/core/cycles.py` | The program has 0.3 % more instructions and none of them in a system. A step took 385 microseconds before and 379 after, which is noise |
 | Every example game can be started | `python3 tools/core/starts.py` | 44 games in 25 packages and 4 games of `engine/net` around one of them run with `sack.run`, and compile with `platform.play` and `replay.film` |
 | A game that cannot be started is found | `python3 tools/core/starts.py --prove` | Three broken games are named |
 | The guide's programs work | `python3 docs/guide.py` | 14 programs pass with 26 tests, and 5 mistakes are refused with the text on the page |
-| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 200 breaks fail a test, and 2 changes that a test could not notice do not compile |
+| The tests notice a broken engine | `python3 tools/core/mutations.py` | All 216 breaks fail a test, and 2 changes that a test could not notice do not compile |
 | A step of 10,000 entities | `blood build steady.main -o steady.exe`, then `python3 tools/core/cycles.py steady.exe` | 2.00 million cycles for a step, and no allocation |
 | The work of this section changes nothing the design tool prints for Swarm | `blood run design.main -- 30 0` before and after, compared with `cmp` | The two outputs are identical, 7,494 bytes |
 

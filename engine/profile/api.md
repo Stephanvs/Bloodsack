@@ -66,8 +66,8 @@ pub fn Profile.join(mut p: Profile, more: Profile)
 /// Adds the time of one pass on the graphics card in one frame.
 pub fn Profile.add_pass(mut p: Profile, name: str, ns: u64)
 
-/// Writes the last full second over the picture, the costliest system first, on a dark plate at the bottom left.
-/// Call it when the game has drawn everything.
+/// Writes the last full second over the picture, the costliest system first, on a dark plate at the bottom left. Several players
+/// share it: it is there once, whoever has that corner of the window. Call it when the game has drawn everything.
 pub fn Profile.show(p: Profile, mut scene: sack.Scene)
 
 /// The whole run as a table, the costliest system first. `place` says where a system is written, such as

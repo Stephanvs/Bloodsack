@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 161 types and 445 functions, in the namespace `sack`.
+Every game has it. These are its 161 types and 449 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -2455,6 +2455,13 @@ pub struct SceneView {
 /// a gap between them.
 pub fn SceneView.area(v: SceneView, width: u32, height: u32) -> [u32; 4]
 
+/// Whether this part has the draw in it. Whoever something is `hidden_from` does not see it.
+pub fn SceneView.shows(v: SceneView, d: Draw3) -> bool
+
+/// The parts of the picture, for a tool that works for one who looks and for several. A picture without parts is one part, and the first
+/// player looks at it. `over` is empty in all of them.
+pub fn Scene.parts(s: Scene) -> Vec<SceneView>
+
 /// Everything one frame shows. Systems write it through the methods. A renderer, a test or a
 /// screenshot tool reads the fields.
 ///
@@ -2498,6 +2505,9 @@ pub struct Scene {
 
 /// An empty picture, for a tool or a test that draws without a game.
 pub fn Scene.new() -> Scene
+
+/// Puts a shape over one of `Scene.parts`, for a tool: above all that the game draws, and seen through the camera of that part alone.
+pub fn Scene.shape_over(mut s: Scene, part: u64, shape: Shape2, color: Color)
 
 /// A filled shape: debug views, and art before there is art.
 pub fn Scene.shape(mut s: Scene, shape: Shape2, how: ShapeStyle = ShapeStyle {})
@@ -2769,8 +2779,12 @@ pub fn Plane.lay(p: Plane, at: math.Vec3) -> math.Vec2
 /// The three directions of the eye: ahead, to the right and up.
 pub fn Eye3.axes(e: Eye3) -> (math.Vec3, math.Vec3, math.Vec3)
 
-/// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye.
+/// Where a point of the 3D picture is, in pixels from the top left. `.None` when it is behind the eye. A picture of several players has
+/// a place for each of them: see `SceneView.pixel_of`.
 pub fn Scene.pixel_of(s: Scene, at: math.Vec3) -> Option<math.Vec2>
+
+/// Where a point in 3D is in this part, in pixels from the top left of the part. `.None` when it is behind the eye.
+pub fn SceneView.pixel_of(v: SceneView, at: math.Vec3) -> Option<math.Vec2>
 
 /// Draws marks over a picture, and over each part of it for the one who looks there. `platform` calls it with `FrameOut.marks`.
 pub fn draw_marks(marks: [DebugMark], mut scene: Scene)
