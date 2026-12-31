@@ -263,6 +263,8 @@ pub layer NoMore: Passes
 pub bundle Engine = { NoMore, Standard }
 
 /// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
+///
+/// It shows one view at a time. While another one is drawn, the renderer keeps what this one has.
 pub struct Frame {
     /// The pass that is drawn now.
     pub name: str = ""
@@ -735,9 +737,9 @@ pub struct Plan {
     pub frame: u32 = 1
     /// Seconds since the start, as `Renderer.time` has them.
     pub time: f32 = 0.0
-    /// `World.number` of the renderer that draws this. A layer that keeps something from frame to frame keeps it for each of them,
-    /// because several renderers may take turns, as for a split screen.
-    pub world: u64 = 0
+    /// `View.number` of the view that this is the plan of. No other view of any renderer has the same. A layer that keeps something from
+    /// frame to frame outside of the textures of its passes keeps it for each number, or two views would share one past.
+    pub view: u64 = 0
     /// Nothing of the last frame may be kept: this is the first one, or the camera has jumped. A layer that knows of a jump of its
     /// own, such as a sky from noon to midnight, sets it in `list`.
     pub cut: bool = false
@@ -1074,6 +1076,9 @@ pub struct View {
     /// `Scene.adapts`. Off, no pass may change the exposure by itself either.
     pub adapts: bool = true
     pub frame: u32 = 0
+    /// It stays the same from frame to frame, and no other view of any renderer has it. For what a layer keeps of a view. What it knows of
+    /// the models goes by `World.number`, because all views of a renderer show the same ones.
+    pub number: u64 = 0
     /// How many frames in a row have shown this place: 0 on the first one, after a cut, and after a picture that a game had faded to
     /// black. A pass that builds something up over frames gives the past no more weight than it has.
     pub seen: u32 = 0

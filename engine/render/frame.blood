@@ -31,11 +31,30 @@ priv struct Held {
     other_buffer: Option<gpu.Buffer> = .None
 }
 
+/// What each view has of its own: its passes in their order, the textures that they make with what those held a frame ago, and the
+/// picture that they draw. The models, the images and the pipelines are the same for all views.
+priv struct Own {
+    order: Order = Order { passes: [], needs: [] }
+    slots: Vec<u64> = []
+    /// One for each slot.
+    held: Vec<Held> = []
+    /// The keys with which the passes that have one ran the last time.
+    keys: Map<str, u64> = Map.new()
+    /// Samples along the edges of solid things: `Plan.samples`.
+    samples: u32 = 1
+    picture: gpu.Texture
+    /// Nothing of the last frame counts: see `Renderer.cut` and `Plan.cut`.
+    cut: bool = false
+}
+
 /// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
+///
+/// It shows one view at a time. While another one is drawn, the renderer keeps what this one has.
 pub struct Frame {
     /// The pass that is drawn now.
     pub name: str = ""
     pub view: View = View {}
+    priv own: Own
     /// Models, instances, materials and lights in GPU buffers.
     pub world: World
     /// Reads between texels and holds the edge.
@@ -59,20 +78,12 @@ pub struct Frame {
 
     /// Whether this frame shows anything in 3D.
     priv space: bool = false
-    priv order: Order = Order { passes: [], needs: [] }
-    priv slots: Vec<u64> = []
-    /// One for each slot.
-    priv held: Vec<Held> = []
-    priv picture: gpu.Texture
-    /// Samples along the edges of solid things: `Plan.samples`.
-    priv samples: u32 = 1
     priv blank: gpu.Texture
     /// Air that takes nothing and adds nothing: `World.veil` of a frame without haze.
     priv no_air: gpu.Texture
     /// One pixel that covers nothing.
     priv clear: gpu.Texture
     priv at: u64 = 0
-    priv keys: Map<str, u64> = Map.new()
     priv pipelines: Map<str, gpu.Pipeline> = Map.new()
     priv computes: Map<str, gpu.ComputePipeline> = Map.new()
     priv said: Option<gpu.Error> = .None
@@ -97,22 +108,22 @@ pub fn Frame.refuse(mut f: Frame, why: str) { if f.said is .None { f.said = .Som
 
 /// Makes the textures and buffers of a plan. Nothing happens while the plan and the size stay the same.
 fn Frame.prepare(mut f: Frame, mut g: gpu.Gpu, order: Order, resized: bool) needs { gpu.Driver } fails { gpu.Error } {
-    let same = !resized && f.order.needs == order.needs
-    f.order = order.clone()
+    let same = !resized && f.own.order.needs == order.needs
+    f.own.order = order.clone()
     if same { return }
     f.release(mut g)
-    f.keys.clear()
-    f.slots = f.order.slots()
+    f.own.keys.clear()
+    f.own.slots = f.own.order.slots()
     let count: u64 = 0
-    for s in f.slots { count = std.num.max(count, s + 1) }
-    f.held = Vec.filled(count, Held {})
+    for s in f.own.slots { count = std.num.max(count, s + 1) }
+    f.own.held = Vec.filled(count, Held {})
     for slot in 0..count {
         let make: Option<Make> = .None
         let names = ""
         let uses = gpu.TextureUse {}
-        for i in 0..f.order.needs.len() {
-            if f.slots[i] != slot { continue }
-            let n = f.order.needs[i]
+        for i in 0..f.own.order.needs.len() {
+            if f.own.slots[i] != slot { continue }
+            let n = f.own.order.needs[i]
             if make is .None { make = .Some(n.make.clone()) }
             names.push(if names.is_empty() { n.make.name } else { ", ${n.make.name}" })
             // A card cannot sample one with several samples a pixel.
@@ -123,19 +134,19 @@ fn Frame.prepare(mut f: Frame, mut g: gpu.Gpu, order: Order, resized: bool) need
         let .Some(m) = make else { continue }
         if m.bytes > 0 {
             let all = gpu.BufferUse { vertex: true, index: true, indirect: true, storage: true, compute_read: true, compute_write: true }
-            f.held[slot].buffer = .Some(named(mut g, m.bytes, all, names)?)
-            if m.keep { f.held[slot].other_buffer = .Some(named(mut g, m.bytes, all, "$names, last frame's")?) }
+            f.own.held[slot].buffer = .Some(named(mut g, m.bytes, all, names)?)
+            if m.keep { f.own.held[slot].other_buffer = .Some(named(mut g, m.bytes, all, "$names, last frame's")?) }
             continue
         }
         let (width, height) = if m.size.of_picture() { m.size.pixels(f.view.picture_width, f.view.picture_height) } else { m.size.pixels(f.view.width, f.view.height) }
         let spec = gpu.TextureSpec { width, height, format: m.format, uses, shape: m.shape, layers: m.layers, mips: m.mips, samples: m.samples }
         let t = g.texture(spec)?
         g.name_texture(t, names)
-        f.held[slot].texture = .Some(t)
+        f.own.held[slot].texture = .Some(t)
         if m.keep {
             let u = g.texture(spec)?
             g.name_texture(u, "$names, last frame's")
-            f.held[slot].other = .Some(u)
+            f.own.held[slot].other = .Some(u)
             // It is read before it was ever drawn, so it starts black.
             if uses.target && !m.format.is_depth() {
                 let c = g.commands()?
@@ -149,7 +160,7 @@ fn Frame.prepare(mut f: Frame, mut g: gpu.Gpu, order: Order, resized: bool) need
 
 /// Whether the textures that are there fit the plan and the picture, so at most the drawn size is new.
 fn Frame.fits(f: Frame, order: Order, last: View) -> bool {
-    f.order.needs == order.needs && last.picture_width == f.view.picture_width && last.picture_height == f.view.picture_height && last.frame > 0
+    f.own.order.needs == order.needs && last.picture_width == f.view.picture_width && last.picture_height == f.view.picture_height && last.frame > 0
 }
 
 /// Takes over a new `Plan.scale`. What follows the picture stays as it is, and what is kept for the next
@@ -159,10 +170,10 @@ fn Frame.fits(f: Frame, order: Order, last: View) -> bool {
 /// after a failure in the middle the old ones could not give their memory back.
 fn Frame.rescale(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, order: Order, last: View) needs { gpu.Driver } fails { gpu.Error } {
     // The textures fit, but the keys of its passes may be new.
-    f.order = order.clone()
+    f.own.order = order.clone()
     if last.width == f.view.width && last.height == f.view.height { return }
     let fresh: Vec<Fresh> = []
-    let made = try { for i in 0..f.order.needs.len() { f.make_again(mut g, i, mut fresh)? } }
+    let made = try { for i in 0..f.own.order.needs.len() { f.make_again(mut g, i, mut fresh)? } }
     if made is .Err(e) {
         for x in fresh {
             g.release_texture(x.texture)
@@ -171,17 +182,17 @@ fn Frame.rescale(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, order: Order
         fail e.clone()
     }
     for x in fresh {
-        let m = f.order.needs[x.need].make.clone()
-        let slot = f.slots[x.need]
-        let old = f.held[slot]
-        f.held[slot].texture = .Some(x.texture)
+        let m = f.own.order.needs[x.need].make.clone()
+        let slot = f.own.slots[x.need]
+        let old = f.own.held[slot]
+        f.own.held[slot].texture = .Some(x.texture)
         if old.texture is .Some(t) { g.release_texture(t) }
         if old.other is .Some(before) && x.other is .Some(next) {
-            f.held[slot].other = .Some(next)
+            f.own.held[slot].other = .Some(next)
             if x.target && !m.format.is_depth() && m.layers == 1 && m.mips == 1 { c.blit(before, next) } else { f.view.steady = false }
             g.release_texture(before)
         }
-        for p in f.order.passes { if p.key != 0 && p.makes.any({ y => y.name == m.name }) { let _ = f.keys.remove(p.name) } }
+        for p in f.own.order.passes { if p.key != 0 && p.makes.any({ y => y.name == m.name }) { let _ = f.own.keys.remove(p.name) } }
     }
 }
 
@@ -190,22 +201,22 @@ priv struct Fresh { need: u64, texture: gpu.Texture, other: Option<gpu.Texture>,
 
 /// Makes the textures of one need again, when its size follows the drawn scene.
 priv fn Frame.make_again(f: Frame, mut g: gpu.Gpu, i: u64, mut out: Vec<Fresh>) needs { gpu.Driver } fails { gpu.Error } {
-    let slot = f.slots[i]
-    let first = for k in 0..i { if f.slots[k] == slot { break false } } else { true }
-    let m = f.order.needs[i].make.clone()
+    let slot = f.own.slots[i]
+    let first = for k in 0..i { if f.own.slots[k] == slot { break false } } else { true }
+    let m = f.own.order.needs[i].make.clone()
     if !first || m.bytes > 0 || m.size.of_picture() || m.size is .Fixed { .. } { return }
     let uses = gpu.TextureUse { sampled: m.samples == 1 }
-    for k in 0..f.order.needs.len() {
-        if f.slots[k] != slot { continue }
-        uses.target = uses.target || f.order.needs[k].target
-        uses.compute_write = uses.compute_write || f.order.needs[k].written
+    for k in 0..f.own.order.needs.len() {
+        if f.own.slots[k] != slot { continue }
+        uses.target = uses.target || f.own.order.needs[k].target
+        uses.compute_write = uses.compute_write || f.own.order.needs[k].written
     }
     let (width, height) = m.size.pixels(f.view.width, f.view.height)
     let spec = gpu.TextureSpec { width, height, format: m.format, uses, shape: m.shape, layers: m.layers, mips: m.mips, samples: m.samples }
     let made = g.texture(spec)?
     g.name_texture(made, m.name)
     out.push(Fresh { need: i, texture: made, other: .None, target: uses.target })
-    if f.held[slot].other is .Some(_) {
+    if f.own.held[slot].other is .Some(_) {
         let next = g.texture(spec)?
         g.name_texture(next, "${m.name}, last frame's")
         out[out.len() - 1].other = .Some(next)
@@ -214,18 +225,18 @@ priv fn Frame.make_again(f: Frame, mut g: gpu.Gpu, i: u64, mut out: Vec<Fresh>) 
 
 /// Lets go of every texture and buffer of the passes. The next frame makes them again.
 fn Frame.release(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } {
-    for h in f.held {
+    for h in f.own.held {
         if h.texture is .Some(t) { g.release_texture(t) }
         if h.other is .Some(t) { g.release_texture(t) }
         if h.buffer is .Some(b) { g.release_buffer(b) }
         if h.other_buffer is .Some(b) { g.release_buffer(b) }
     }
-    f.held.clear()
+    f.own.held.clear()
 }
 
 /// This frame's becomes last frame's.
 fn Frame.turn(mut f: Frame) {
-    for h in mut f.held {
+    for h in mut f.own.held {
         if h.other is .Some(u) {
             h.other = h.texture
             h.texture = .Some(u)
@@ -239,21 +250,21 @@ fn Frame.turn(mut f: Frame) {
 
 /// Finds a name that the running pass has declared.
 priv fn Frame.find(mut f: Frame, name: str) -> Option<Held> {
-    let p = f.order.passes[f.at]
+    let p = f.own.order.passes[f.at]
     let said = p.reads.contains(name) || p.writes.contains(name) || p.makes.any { m => m.name == name }
     if !said {
         f.refuse("it uses `$name`, which it does not declare. Add `$name` to `reads`, `writes` or `makes` in `list`")
         return .None
     }
     let base = base_name(name)
-    for i in 0..f.order.needs.len() { if f.order.needs[i].make.name == base { return .Some(f.held[f.slots[i]]) } }
+    for i in 0..f.own.order.needs.len() { if f.own.order.needs[i].make.name == base { return .Some(f.own.held[f.own.slots[i]]) } }
     .None
 }
 
 /// A texture by its name. `NAME.last` is what it held one frame ago, which is of use when
 /// `f.view.steady`.
 pub fn Frame.texture(mut f: Frame, name: str) -> gpu.Texture {
-    if name == PICTURE { return f.picture }
+    if name == PICTURE { return f.own.picture }
     let .Some(h) = f.find(name) else { return f.blank }
     let t = if name.ends_with(".last") { h.other } else { h.texture }
     if t is .None { f.refuse("`$name` is a buffer. Ask for it with `f.buffer`") }
@@ -302,7 +313,7 @@ pub fn Frame.render(mut f: Frame, mut c: gpu.Commands, names: [str], depth: str,
     c.render(colors, .Some(target))
 }
 
-priv fn Frame.makes(f: Frame, name: str) -> bool { f.order.passes[f.at].makes.any { m => m.name == name } }
+priv fn Frame.makes(f: Frame, name: str) -> bool { f.own.order.passes[f.at].makes.any { m => m.name == name } }
 
 /// A pipeline that is built the first time and kept under `name`.
 pub fn Frame.pipeline(mut f: Frame, mut g: gpu.Gpu, name: str, build: () -> gpu.GraphicsSpec) -> gpu.Pipeline needs { gpu.Driver } fails { gpu.Error } {
@@ -338,8 +349,8 @@ pub struct CoverSpec {
 /// ```
 pub fn Frame.cover(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: CoverSpec, shader: () -> gpu.Shader) needs { gpu.Driver } fails { gpu.Error } {
     let names: Vec<str> = []
-    for m in f.order.passes[f.at].makes { if m.bytes == 0 && !m.format.is_depth() { names.push(m.name.clone()) } }
-    for w in f.order.passes[f.at].writes { if w != "depth" { names.push(w.clone()) } }
+    for m in f.own.order.passes[f.at].makes { if m.bytes == 0 && !m.format.is_depth() { names.push(m.name.clone()) } }
+    for w in f.own.order.passes[f.at].writes { if w != "depth" { names.push(w.clone()) } }
     let outputs: Vec<gpu.Output> = []
     for n in names { outputs.push(gpu.Output { format: f.texture(n).format, blend: how.blend }) }
     let key = f.name.clone()
@@ -363,7 +374,7 @@ pub fn Frame.cover(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: Cover
 priv fn Frame.inputs(mut f: Frame) -> (Vec<gpu.Sampled>, Vec<gpu.Buffer>) {
     let textures: Vec<gpu.Sampled> = []
     let buffers: Vec<gpu.Buffer> = []
-    for n in f.order.passes[f.at].reads.clone() {
+    for n in f.own.order.passes[f.at].reads.clone() {
         if f.is_buffer(n) { buffers.push(f.buffer(n)) } else { textures.push(f.sampled(n)) }
     }
     (textures, buffers)
@@ -371,7 +382,7 @@ priv fn Frame.inputs(mut f: Frame) -> (Vec<gpu.Sampled>, Vec<gpu.Buffer>) {
 
 priv fn Frame.is_buffer(f: Frame, name: str) -> bool {
     let base = base_name(name)
-    f.order.needs.any { n => n.make.name == base && n.make.bytes > 0 }
+    f.own.order.needs.any { n => n.make.name == base && n.make.bytes > 0 }
 }
 
 /// How `Frame.compute` runs.
@@ -387,8 +398,8 @@ pub struct ComputeSpec {
 pub fn Frame.compute(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, how: ComputeSpec, shader: () -> gpu.Shader) needs { gpu.Driver } fails { gpu.Error } {
     let key = f.name.clone()
     let x = f.compute_pipeline(mut g, key) { => shader() }?
-    let names: Vec<str> = [m.name.clone() for m in f.order.passes[f.at].makes]
-    for w in f.order.passes[f.at].writes { names.push(w.clone()) }
+    let names: Vec<str> = [m.name.clone() for m in f.own.order.passes[f.at].makes]
+    for w in f.own.order.passes[f.at].writes { names.push(w.clone()) }
     let textures: Vec<gpu.TextureWrite> = []
     let buffers: Vec<gpu.Buffer> = []
     for n in names { if f.is_buffer(n) { buffers.push(f.buffer(n)) } else { textures.push(gpu.TextureWrite { texture: f.texture(n) }) } }

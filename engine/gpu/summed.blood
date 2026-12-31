@@ -1,0 +1,245 @@
+/// One number for all that a program sends to the card, to prove that a change of the code changes nothing.
+///
+/// Two programs with the same sum made the same calls in the same order with the same bytes. Then a card draws the same picture, and
+/// takes the same time for it. The numbers that the simulated card gives to its things repeat from run to run, so there the
+/// sum does too, and it needs no card:
+///
+/// ```blood
+/// provide { gpu.Sim, gpu.Summed, render.Engine } {
+///     draw_something()?
+///     let s = gpu.Sums.taken()        // the same before and after the change?
+/// }
+/// ```
+///
+/// `blood run --release sum_check.main` prints it for scenes with every layer. On a real card the sum differs from run to
+/// run, because a driver gives other numbers each time.
+namespace gpu
+
+/// What went to the driver so far.
+@derive(Copy, Eq, Show)
+pub struct Sum {
+    pub calls: u64 = 0
+    /// What was written into staging memory and into uniforms.
+    pub bytes: u64 = 0
+    /// Of the name of each call and everything that it was given, in order.
+    pub hash: u64 = 0xcbf29ce484222325
+}
+
+/// What `Summed` counted.
+pub service Sums {
+    fn taken() -> Sum;
+}
+
+@overflow(wrap)
+priv fn Sum.word(mut s: Sum, x: u64) { s.hash = ((s.hash ^ x) * 0x100000001b3).rotate_left(29) }
+
+priv fn Sum.call(mut s: Sum, name: str, words: [u64]) {
+    s.calls += 1
+    for i in 0..name.len() { s.word(name.byte(i).to_u64()) }
+    for x in words { s.word(x) }
+}
+
+priv fn start_sum() -> std.sync.Shared<std.sync.Mutex<Sum>> { std.sync.Shared.new_mutex(Sum {}) }
+priv fn end_sum(move held: std.sync.Shared<std.sync.Mutex<Sum>>) { std.sync.Shared.release_mutex(move held) }
+priv fn add(held: std.sync.Shared<std.sync.Mutex<Sum>>, name: str, words: [u64]) { std.sync.Shared.with_mutex(held) { mut s => s.call(name, words) } }
+
+priv fn yes(x: bool) -> u64 { if x { 1 } else { 0 } }
+priv fn bits(x: f32) -> u64 { x.to_bits().to_u64() }
+
+priv fn words_of_shader(mut out: Vec<u64>, x: Shader) {
+    for i in 0..x.name.len() { out.push(x.name.byte(i).to_u64()) }
+    for n in [x.dxil.len(), x.spirv.len(), x.rays.len(), x.samplers.to_u64(), x.textures.to_u64(), x.buffers.to_u64(), x.write_textures.to_u64(), x.write_buffers.to_u64(), x.uniforms.to_u64()] { out.push(n) }
+}
+
+priv fn words_of_text(mut out: Vec<u64>, x: str) { for i in 0..x.len() { out.push(x.byte(i).to_u64()) } }
+
+/// Adds up every call on its way to the driver below. Name it after `gpu.Sim`.
+pub layer Summed: Driver, Sums needs { Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<Sum>> = start_sum();
+    defer end_sum(move held);
+
+    fn taken() -> Sum { std.sync.Shared.with_mutex(held) { mut s => s } }
+
+    // What only asks goes through without a word.
+    fn caps(device: u64) -> Caps { Driver.caps(device) }
+    fn supports(device: u64, format: Format, uses: TextureUse) -> bool { Driver.supports(device, format, uses) }
+    fn takes_samples(device: u64, format: Format, samples: u32) -> bool { Driver.takes_samples(device, format, samples) }
+    fn now_ns() -> u64 { Driver.now_ns() }
+    fn lost(device: u64) -> bool { Driver.lost(device) }
+    fn is_read(device: u64, r: Reading) -> bool { Driver.is_read(device, r) }
+    fn group_times(device: u64) -> Vec<GroupTime> { Driver.group_times(device) }
+
+    fn wait(device: u64) { add(held, "wait", []); Driver.wait(device) }
+    fn close(device: u64) { add(held, "close", []); Driver.close(device) }
+    fn time_groups(device: u64, on: bool) { add(held, "time_groups", [yes(on)]); Driver.time_groups(device, on) }
+
+    fn make_buffer(device: u64, bytes: u32, uses: BufferUse) -> u64 fails { Error } {
+        add(held, "make_buffer", [bytes.to_u64(), yes(uses.vertex), yes(uses.index), yes(uses.indirect), yes(uses.storage), yes(uses.compute_read), yes(uses.compute_write), yes(uses.ray_corners)])
+        Driver.make_buffer(device, bytes, uses)?
+    }
+    fn make_texture(device: u64, spec: TextureSpec) -> u64 fails { Error } {
+        let u = spec.uses
+        let words: Vec<u64> = [spec.width.to_u64(), spec.height.to_u64(), spec.layers.to_u64(), spec.mips.to_u64(), spec.samples.to_u64(), yes(u.sampled), yes(u.target), yes(u.storage), yes(u.compute_read), yes(u.compute_write), yes(u.compute_read_write)]
+        words_of_text(mut words, "${spec.format} ${spec.shape}")
+        add(held, "make_texture", words)
+        Driver.make_texture(device, spec)?
+    }
+    fn make_sampler(device: u64, spec: SamplerSpec) -> u64 fails { Error } {
+        let words: Vec<u64> = [yes(spec.smooth), yes(spec.repeat), bits(spec.anisotropy)]
+        if spec.compare is .Some(x) { words_of_text(mut words, "$x") }
+        add(held, "make_sampler", words)
+        Driver.make_sampler(device, spec)?
+    }
+    fn make_pipeline(device: u64, spec: GraphicsSpec) -> u64 fails { Error } {
+        let words: Vec<u64> = [yes(spec.mirrored), spec.samples.to_u64(), yes(spec.wireframe), bits(spec.bias), bits(spec.slope_bias)]
+        words_of_shader(mut words, spec.vertex)
+        words_of_shader(mut words, spec.fragment)
+        words_of_text(mut words, "${spec.primitive} ${spec.cull}")
+        for x in spec.slots { words.push(yes(x.per_instance)); for a in x.attributes { words_of_text(mut words, "$a") } }
+        for x in spec.outputs { words_of_text(mut words, "${x.format} ${x.blend}") }
+        if spec.depth is .Some(x) { words_of_text(mut words, "${x.format} ${x.pass} ${x.write}") }
+        add(held, "make_pipeline", words)
+        Driver.make_pipeline(device, spec)?
+    }
+    fn make_compute(device: u64, shader: Shader) -> u64 fails { Error } {
+        let words: Vec<u64> = []
+        words_of_shader(mut words, shader)
+        add(held, "make_compute", words)
+        Driver.make_compute(device, shader)?
+    }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { Error } { add(held, "make_staging", [bytes.to_u64()]); Driver.make_staging(device, bytes)? }
+    fn make_ray_shape(device: u64, spec: RayShapeSpec) -> u64 fails { Error } { add(held, "make_ray_shape", [spec.solid.to_u64(), spec.asks.to_u64(), yes(spec.bends)]); Driver.make_ray_shape(device, spec)? }
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { Error } { add(held, "make_ray_scene", [most.to_u64()]); Driver.make_ray_scene(device, most)? }
+    fn label(device: u64, kind: Kind, id: u64, name: str) {
+        let words: Vec<u64> = [id]
+        words_of_text(mut words, name)
+        add(held, "label", words)
+        Driver.label(device, kind, id, name)
+    }
+    fn drop(device: u64, kind: Kind, id: u64) { add(held, "drop", [id]); Driver.drop(device, kind, id) }
+
+    fn map(device: u64, staging: u64) -> u64 fails { Error } { add(held, "map", [staging]); Driver.map(device, staging)? }
+    fn put_bytes(at: u64, data: [u8]) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.call("put_bytes", [at, data.len()])
+            s.bytes += data.len()
+            for x in data { s.word(x.to_u64()) }
+        }
+        Driver.put_bytes(at, data)
+    }
+    fn put_f32(at: u64, data: [f32]) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.call("put_f32", [at, data.len()])
+            s.bytes += data.len() * 4
+            for x in data { s.word(bits(x)) }
+        }
+        Driver.put_f32(at, data)
+    }
+    fn put_u32(at: u64, data: [u32]) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.call("put_u32", [at, data.len()])
+            s.bytes += data.len() * 4
+            for x in data { s.word(x.to_u64()) }
+        }
+        Driver.put_u32(at, data)
+    }
+    fn unmap(device: u64, staging: u64) { add(held, "unmap", [staging]); Driver.unmap(device, staging) }
+
+    fn read_buffer(device: u64, b: Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { Error } { add(held, "read_buffer", [b.raw, offset.to_u64(), bytes.to_u64()]); Driver.read_buffer(device, b, offset, bytes)? }
+    fn read_texture(device: u64, t: Texture, mip: u32, layer: u32) -> Vec<u8> fails { Error } { add(held, "read_texture", [t.raw, mip.to_u64(), layer.to_u64()]); Driver.read_texture(device, t, mip, layer)? }
+    fn start_read(device: u64, b: Buffer, offset: u32, bytes: u32) -> Reading fails { Error } { add(held, "start_read", [b.raw, offset.to_u64(), bytes.to_u64()]); Driver.start_read(device, b, offset, bytes)? }
+    fn finish_read(device: u64, r: Reading, bytes: u32) -> Vec<u8> fails { Error } { add(held, "finish_read", [bytes.to_u64()]); Driver.finish_read(device, r, bytes)? }
+
+    fn begin(device: u64) -> u64 fails { Error } { add(held, "begin", []); Driver.begin(device)? }
+    fn submit(device: u64, c: u64, wait: bool) fails { Error } { add(held, "submit", [c, yes(wait)]); Driver.submit(device, c, wait)? }
+    fn lend_picture(c: u64, surface: u64) -> Option<Lent> fails { Error } { add(held, "lend_picture", [c, surface]); Driver.lend_picture(c, surface)? }
+    fn copy_in(c: u64, staging: u64, buffers: [BufferCopy], textures: [TextureCopy]) {
+        let words: Vec<u64> = [c, staging]
+        for x in buffers { for w in [x.from_.to_u64(), x.to.raw, x.offset.to_u64(), x.bytes.to_u64()] { words.push(w) } }
+        for x in textures { for w in [x.from_.to_u64(), x.to.raw, x.mip.to_u64(), x.layer.to_u64(), x.top.to_u64(), x.rows.to_u64()] { words.push(w) } }
+        add(held, "copy_in", words)
+        Driver.copy_in(c, staging, buffers, textures)
+    }
+    fn copy_buffer(c: u64, from_: Buffer, from_at: u32, to: Buffer, to_at: u32, bytes: u32) { add(held, "copy_buffer", [c, from_.raw, from_at.to_u64(), to.raw, to_at.to_u64(), bytes.to_u64()]); Driver.copy_buffer(c, from_, from_at, to, to_at, bytes) }
+    fn build_rays(c: u64, x: RayShape, corners: Buffer, first: u32, bend: bool) { add(held, "build_rays", [c, x.raw, corners.raw, first.to_u64(), yes(bend)]); Driver.build_rays(c, x, corners, first, bend) }
+    fn place_rays(c: u64, scene: Buffer, things: [RayThing]) {
+        let words: Vec<u64> = [c, scene.raw]
+        for x in things {
+            for w in [x.shape.raw, x.number.to_u64(), x.meets.to_u64()] { words.push(w) }
+            for r in x.rows { words.push(bits(r)) }
+        }
+        add(held, "place_rays", words)
+        Driver.place_rays(c, scene, things)
+    }
+    fn make_mips(c: u64, t: Texture) { add(held, "make_mips", [c, t.raw]); Driver.make_mips(c, t) }
+    fn blit(c: u64, from_: Texture, to: Texture) { add(held, "blit", [c, from_.raw, to.raw]); Driver.blit(c, from_, to) }
+    fn uniform_f32(c: u64, stage: Stage, slot: u32, data: [f32]) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.call("uniform_f32 $stage", [c, slot.to_u64(), data.len()])
+            s.bytes += data.len() * 4
+            for x in data { s.word(bits(x)) }
+        }
+        Driver.uniform_f32(c, stage, slot, data)
+    }
+    fn uniform_u32(c: u64, stage: Stage, slot: u32, data: [u32]) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.call("uniform_u32 $stage", [c, slot.to_u64(), data.len()])
+            s.bytes += data.len() * 4
+            for x in data { s.word(x.to_u64()) }
+        }
+        Driver.uniform_u32(c, stage, slot, data)
+    }
+    fn group(c: u64, name: str) { add(held, "group $name", [c]); Driver.group(c, name) }
+    fn end_group(c: u64) { add(held, "end_group", [c]); Driver.end_group(c) }
+
+    fn begin_render(c: u64, colors: [ColorTarget], depth: Option<DepthTarget>) -> u64 {
+        let words: Vec<u64> = [c]
+        for x in colors {
+            for w in [x.texture.raw, x.mip.to_u64(), x.layer.to_u64(), yes(x.fresh), if x.resolve is .Some(r) { r.raw } else { 0 }] { words.push(w) }
+            if x.clear is .Some(k) { for v in k { words.push(bits(v)) } }
+        }
+        if depth is .Some(x) { for w in [x.texture.raw, if x.clear is .Some(v) { bits(v) } else { 1 << 40 }, yes(x.keep), x.layer.to_u64(), yes(x.fresh)] { words.push(w) } }
+        add(held, "begin_render", words)
+        Driver.begin_render(c, colors, depth)
+    }
+    fn bind(p: u64, x: Pipeline) { add(held, "bind", [p, x.raw]); Driver.bind(p, x) }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { add(held, "viewport", [p, bits(x), bits(y), bits(w), bits(h)]); Driver.viewport(p, x, y, w, h) }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { add(held, "scissor $x $y $w $h", [p]); Driver.scissor(p, x, y, w, h) }
+    fn bind_vertices(p: u64, xs: [Buffer]) { add(held, "bind_vertices", ids(p, xs)); Driver.bind_vertices(p, xs) }
+    fn bind_indices(p: u64, b: Buffer, wide: bool) { add(held, "bind_indices", [p, b.raw, yes(wide)]); Driver.bind_indices(p, b, wide) }
+    fn bind_textures(p: u64, stage: Stage, xs: [Sampled]) {
+        let words: Vec<u64> = [p]
+        for x in xs { words.push(x.texture.raw); words.push(x.sampler.raw) }
+        add(held, "bind_textures $stage", words)
+        Driver.bind_textures(p, stage, xs)
+    }
+    fn bind_storage_textures(p: u64, stage: Stage, xs: [Texture]) {
+        let words: Vec<u64> = [p]
+        for x in xs { words.push(x.raw) }
+        add(held, "bind_storage_textures $stage", words)
+        Driver.bind_storage_textures(p, stage, xs)
+    }
+    fn bind_buffers(p: u64, stage: Stage, xs: [Buffer]) { add(held, "bind_buffers $stage", ids(p, xs)); Driver.bind_buffers(p, stage, xs) }
+    fn draw(p: u64, vertices: u32, how: Draw) { add(held, "draw", [p, vertices.to_u64(), how.instances.to_u64(), how.first_vertex.to_u64(), how.first_instance.to_u64()]); Driver.draw(p, vertices, how) }
+    fn draw_indexed(p: u64, indices: u32, how: DrawIndexed) { add(held, "draw_indexed ${how.base_vertex}", [p, indices.to_u64(), how.instances.to_u64(), how.first_index.to_u64(), how.first_instance.to_u64()]); Driver.draw_indexed(p, indices, how) }
+    fn draw_indirect(p: u64, args: Buffer, indexed: bool, count: u32, offset: u32) { add(held, "draw_indirect", [p, args.raw, yes(indexed), count.to_u64(), offset.to_u64()]); Driver.draw_indirect(p, args, indexed, count, offset) }
+    fn end_render(p: u64) { add(held, "end_render", [p]); Driver.end_render(p) }
+
+    fn begin_compute(c: u64, textures: [TextureWrite], buffers: [Buffer]) -> u64 {
+        let words = ids(c, buffers)
+        for x in textures { for w in [x.texture.raw, x.mip.to_u64(), x.layer.to_u64()] { words.push(w) } }
+        add(held, "begin_compute", words)
+        Driver.begin_compute(c, textures, buffers)
+    }
+    fn bind_compute(p: u64, x: ComputePipeline) { add(held, "bind_compute", [p, x.raw]); Driver.bind_compute(p, x) }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { add(held, "dispatch", [p, x.to_u64(), y.to_u64(), z.to_u64()]); Driver.dispatch(p, x, y, z) }
+    fn dispatch_indirect(p: u64, args: Buffer, offset: u32) { add(held, "dispatch_indirect", [p, args.raw, offset.to_u64()]); Driver.dispatch_indirect(p, args, offset) }
+    fn end_compute(p: u64) { add(held, "end_compute", [p]); Driver.end_compute(p) }
+}
+
+/// The number of a list or a pass, and those of the buffers that it gets.
+priv fn ids(of: u64, xs: [Buffer]) -> Vec<u64> {
+    let out: Vec<u64> = [of]
+    for x in xs { out.push(x.raw) }
+    out
+}

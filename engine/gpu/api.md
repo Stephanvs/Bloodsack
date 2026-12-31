@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 112
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 112
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -17,6 +17,7 @@ functions of the package, in the namespace `gpu`.
 | `readback` | Reading from the GPU in every frame, a few frames late and without waiting |
 | `shaders` | `shaders` |
 | `staging` | Moving data to the GPU |
+| `summed` | One number for all that a program sends to the card, to prove that a change of the code changes nothing |
 | `types` | What resources and pipelines are made of |
 
 ## `checked.blood`: Finding mistakes before the driver does, in words that say what to do
@@ -862,6 +863,28 @@ pub fn mip_bytes(t: Texture, mip: u32) -> u64
 /// Records the copies. Draws and dispatches recorded later see the new data. Afterwards the staging
 /// memory is empty again, also when the GPU still reads the last frame's.
 pub fn Staging.flush(mut s: Staging, g: Gpu, mut c: Commands) needs { Driver }
+```
+
+## `summed.blood`: One number for all that a program sends to the card, to prove that a change of the code changes nothing
+
+```blood
+/// What went to the driver so far.
+@derive(Copy, Eq, Show)
+pub struct Sum {
+    pub calls: u64 = 0
+    /// What was written into staging memory and into uniforms.
+    pub bytes: u64 = 0
+    /// Of the name of each call and everything that it was given, in order.
+    pub hash: u64 = 0xcbf29ce484222325
+}
+
+/// What `Summed` counted.
+pub service Sums {
+    fn taken() -> Sum;
+}
+
+/// Adds up every call on its way to the driver below. Name it after `gpu.Sim`.
+pub layer Summed: Driver, Sums needs { Driver }
 ```
 
 ## `types.blood`: What resources and pipelines are made of
