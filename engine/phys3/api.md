@@ -296,9 +296,13 @@ pub struct JointId {
 pub struct Config {
     /// How many short steps make up one step. More makes stacks and joints stiffer.
     pub substeps: u32 = 4
-    /// How stiff contacts are, in oscillations a second. Above a third of the substeps in a second
-    /// small stacks start to rock by themselves, so 0.2071 of them is the most that counts: 49.7 with
-    /// 4 substeps at 60 steps a second, 99.4 with 8.
+    /// Under a heavy load, such as a tall tower or a rock on a crate, the bodies that touch each other there take
+    /// twice or four times `substeps` by themselves, up to this many, for as long as the load is there. The same
+    /// number as `substeps` turns that off.
+    pub most_substeps: u32 = 16
+    /// How stiff contacts are at most, in oscillations a second. An ordinary one makes 0.8284 of them in a
+    /// step, which is 49.7 at 60 steps a second. Under a heavy load it gets stiffer, up to 0.2071 in a
+    /// substep: 99.4 with 8 substeps. Above that small stacks start to rock by themselves.
     pub contact_hertz: f32 = 120.0
     pub contact_damping: f32 = 10.0
     /// The same for joints, where a quarter is the most that counts.
@@ -1127,7 +1131,8 @@ pub fn Space.time_of(s: Space, id: BodyId) -> f32
 /// Wakes a body and all that it sleeps with.
 pub fn Space.wake(mut s: Space, id: BodyId)
 
-/// What pushes on a body now.
+/// What pushes on a body now, also when it sleeps or stands still, or when the other one does. Both of them name the
+/// same push.
 pub fn Space.pushes(s: Space, id: BodyId) -> Vec<Push>
 
 /// Whether something holds the body up: a push that points at most `steepest` radians away from `up`.

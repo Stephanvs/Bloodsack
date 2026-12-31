@@ -18,8 +18,9 @@ priv struct Job {
     priv dt: f32 = 0.0
     /// The length of a substep.
     priv h: f32 = 0.0
-    priv soft: Soft = RIGID
     priv push_out: f32 = 0.0
+    /// How many times as fast as an ordinary one a spring can swing with `Config.substeps`.
+    priv reach: f32 = 0.0
     priv bounce_from: f32 = 0.0
 }
 
@@ -82,6 +83,10 @@ priv struct Worker {
     priv hefts: Vec<Heft> = []
     priv bunches: Vec<Bunch> = []
     priv bunch_room: u64 = 0
+    priv springs: Springs = NO_SPRINGS
+    /// In how many parts this block takes each substep, and the contacts that need more of them.
+    priv finer: u32 = 1
+    priv strained: Vec<(u32, (u32, u32))> = []
     priv notes: Vec<BunchNotes> = []
     priv rolls: Vec<Roll> = []
     /// For each body, one bit for every open bunch that has it.
@@ -101,6 +106,8 @@ priv struct Worker {
     priv found: Vec<Looked> = []
     priv manifolds: Vec<Manifold> = []
     priv spots: Vec<Spot> = []
+    /// Those that `misses` finds further on.
+    priv ahead: Vec<Spot> = []
 }
 
 /// Memory for one step. It is kept, so that a warm step asks for none.
@@ -114,12 +121,18 @@ priv struct Work {
     /// Substeps to go, and how many there are.
     priv left: u64 = 0
     priv substeps: u64 = 0
+    /// How many times `Config.substeps` that is.
+    priv finer: u32 = 1
+    /// How many of the last bodies of `order` have a block of their own. See `set_apart`.
+    priv apart: u64 = 0
     /// How often joints and contacts went on in turns in this substep.
     priv turns: u64 = 0
     /// The shelves being filled, how many are, and the first pair to look at.
     priv fresh: Vec<Vec<Manifold>> = []
-    /// Every job that finds contacts has room for this many pairs.
+    /// Every job that finds contacts has room for this many pairs, and one that looks for neighbours for this
+    /// many of them.
     priv job_room: u64 = 0
+    priv near_room: u64 = 0
     priv used: u64 = 0
     priv start: u64 = 0
     priv workers: Vec<Worker> = []
@@ -133,6 +146,7 @@ priv struct Work {
     /// Kinematic bodies come first in every block, in this order.
     priv drivers: Vec<u32> = []
     priv order: Vec<Whereabouts> = []
+    priv aside: Vec<Whereabouts> = []
     /// For every body, where it is solved, and how it moved in the last step. `housed` and `gone` are those
     /// for whom that says something.
     priv homes: Vec<Home> = []
@@ -179,7 +193,8 @@ priv const NOWHERE: Home = Home { block: NONE, slot: 0, seam: 0 }
 /// of every pair, and a pair that hardly moved needs nothing else.
 @derive(Copy)
 priv struct Went {
-    /// How it moved in the last step, and the furthest that any point of it went because it turned.
+    /// How it moved in the last step, and the furthest that any point of it went because it turned. For a body that
+    /// the game sped up, the way that it is about to go comes on top.
     priv moved: math.Vec3
     priv sway: f32
     priv turned: math.Vec3
@@ -191,18 +206,31 @@ priv struct Went {
     /// False for a body that is not awake. Then nothing here is filled in.
     priv awake: bool
     priv jointed: bool
+    /// A plate, a plank or a rod: thinner than `THIN`, and much wider than that.
+    priv flat: bool
 }
 priv const STAYED: Went = Went {
     moved: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, sway: 0.0, turned: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, whirl: 0.0
-    velocity: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, thickness: 0.0, center: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, awake: false, jointed: false
+    velocity: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, thickness: 0.0, center: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, awake: false, jointed: false, flat: false
 }
 
 @inline
-priv fn went_of(b: BodyData, awake: bool) -> Went {
+priv fn went_of(b: BodyData, awake: bool, dt: f32) -> Went {
+    let (velocity, spin) = after_forces(b, dt)
     Went {
-        moved: b.moved, sway: size(b.turned) * b.reach, turned: b.turned, whirl: size(b.spin) * b.reach
-        velocity: b.velocity, thickness: b.thickness, center: b.center, awake, jointed: b.jointed > 0
+        moved: b.moved, sway: size(b.turned) * b.reach + if b.sped { (size(velocity) + size(spin) * b.reach) * dt } else { 0.0 }, turned: b.turned, whirl: size(spin) * b.reach
+        velocity, thickness: b.thickness, center: b.center, awake, jointed: b.jointed > 0
+        flat: b.thickness < THIN && b.reach > 3.0 * b.thickness
     }
+}
+
+/// The velocity and the spin of a body once `add_force` and `add_torque` have worked on it for this step. A force that
+/// throws a body at another one is a blow too.
+@inline
+priv fn after_forces(b: BodyData, dt: f32) -> (math.Vec3, math.Vec3) {
+    if b.force == math.Vec3.ZERO && b.torque == math.Vec3.ZERO { return (b.velocity, b.spin) }
+    let inv = b.inv_inertia.turned(turn_matrix(b.pose.rotation))
+    (plus(b.velocity, b.force, b.inv_mass * dt), b.spin.add(inv.apply(b.torque.scale(dt))))
 }
 
 /// Notes how the awake bodies moved. All others stayed.
@@ -212,7 +240,7 @@ priv fn note_trips(s: Space, mut work: Work) {
     while work.trips.len() < s.bodies.len() { work.trips.push(STAYED) }
     for i in s.awake {
         work.gone.push(i)
-        work.trips[i.to_u64()] = went_of(s.bodies[i.to_u64()], true)
+        work.trips[i.to_u64()] = went_of(s.bodies[i.to_u64()], true, work.job.dt)
     }
 }
 
@@ -255,12 +283,18 @@ priv fn split_bodies(s: Space, mut work: Work) {
             work.order.push(Whereabouts { at: s.bodies[at].center, body: i })
         }
     }
-    let count = work.order.len()
+    set_apart(s, mut work)
+    let count = work.order.len() - work.apart
     work.blocks = 1
     while work.blocks < MAX_BLOCKS && count / work.blocks > BLOCK_BODIES { work.blocks = work.blocks * 2 }
     work.starts.clear()
     split(mut work.order, 0, count, work.blocks, mut work.starts)
     work.starts.push(count)
+    if work.apart > 0 {
+        // When nobody else is awake, the first block is empty.
+        work.blocks += 1
+        work.starts.push(work.order.len())
+    }
     staff(mut work, work.blocks)
     let first = work.drivers.len() + 1
     for b in 0..work.blocks {
@@ -272,6 +306,43 @@ priv fn split_bodies(s: Space, mut work: Work) {
         }
     }
 }
+
+/// Puts the bodies that carry much at the end of `order`, with everything that they touch, directly or through others.
+///
+/// They get a block of their own. It shares no body with another one, so it can take more substeps while the others do
+/// not. A body that also touched another block would get its weight and the pushes from there for a whole substep at
+/// once, and its contacts would end up with pushes that are far off.
+priv fn set_apart(s: Space, mut work: Work) {
+    work.apart = 0
+    if s.strained.is_empty() || s.config.most_substeps <= s.config.substeps || s.joints.len() > s.free_joints.len() { return }
+    let roots = std.mem.replace(mut work.roots, [])
+    roots.clear()
+    for i in 0..s.bodies.len() { roots.push(i.to_u32()) }
+    for p in s.pairs { if p.count > 0 && !p.sensor && moves(s.bodies[p.body_a.to_u64()]) && moves(s.bodies[p.body_b.to_u64()]) { unite(mut roots, p.body_a, p.body_b) } }
+    let marked = std.mem.replace(mut work.restless, [])
+    marked.clear()
+    for _ in 0..s.bodies.len() { marked.push(false) }
+    // The level is nobody in this list.
+    for x in s.strained { for b in [x.1.0, x.1.1] { if b != NONE && moves(s.bodies[b.to_u64()]) { marked[root_of(mut roots, b).to_u64()] = true } } }
+    // Those that stay keep their order, and the others follow in theirs.
+    let kept: u64 = 0
+    work.aside.clear()
+    for k in 0..work.order.len() {
+        let x = work.order[k]
+        if marked[root_of(mut roots, x.body).to_u64()] {
+            work.aside.push(x)
+        } else {
+            work.order[kept] = x
+            kept += 1
+        }
+    }
+    for k in 0..work.aside.len() { work.order[kept + k] = work.aside[k] }
+    // One thread solves a block. What is larger than a few blocks takes the whole space along instead.
+    if work.aside.len() <= MOST_APART { work.apart = work.aside.len() }
+    work.roots = move roots
+    work.restless = move marked
+}
+priv const MOST_APART: u64 = 1024
 
 /// Splits `order[from..to]` into `parts` of equal size, always across the widest side.
 priv fn split(mut order: Vec<Whereabouts>, from: u64, to: u64, parts: u64, mut starts: Vec<u64>) {
@@ -354,6 +425,7 @@ priv fn share_pairs(mut s: Space, mut work: Work) {
         work.pair_room = roomy(work.pair_room, s.pairs.len())
         sorted = Vec.with_capacity(work.pair_room)
         s.pairs.reserve(work.pair_room - s.pairs.len())
+        work.part_of.reserve(work.pair_room - work.part_of.len())
     }
     sorted.truncate(std.num.min(sorted.len(), s.pairs.len()))
     while sorted.len() < s.pairs.len() { sorted.push(s.pairs[sorted.len()]) }
@@ -394,7 +466,7 @@ priv fn tie(mut work: Work, b: u64, first: u32) {
 /// Copies what the solver needs of the bodies of block `b`.
 priv fn load_block(s: Space, order: Vec<Whereabouts>, drivers: Vec<u32>, mut w: Worker, dt: f32) {
     load_drivers(s, drivers, mut w)
-    load_hefts(s, order, w.from, w.to, mut w, dt, s.work.job.h)
+    load_hefts(s, order, w.from, w.to, mut w, dt, s.work.job.h / w.finer.to_f32())
 }
 
 /// Place 0 stands for everything that cannot move. The kinematic bodies follow.
@@ -419,7 +491,7 @@ priv fn load_seam(s: Space, mut work: Work) {
         work.seam.hefts.push(home)
         work.seam.motions.push(Moving { owed: [0.0; 8], ..work.workers[t.0.to_u64()].motions[t.1.to_u64()] })
     }
-    make_bunches(s, work.homes, mut work.seam)
+    make_bunches(s, work.homes, mut work.seam, work.substeps)
     // What the seam's contacts owe the bodies is paid out in their blocks.
     push_back(mut work)
 }
@@ -452,7 +524,7 @@ priv fn seam_first(mut work: Work, first: bool) {
     if !first { seam_last(mut work) }
     speed_up(mut work.seam, job.h, true)
     solve_rolls(mut work.seam, true)
-    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, true)
+    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.push_out, true)
     push_all(mut work)
 }
 
@@ -460,7 +532,7 @@ priv fn seam_first(mut work: Work, first: bool) {
 priv fn seam_last(mut work: Work) {
     let job = work.job
     solve_rolls(mut work.seam, false)
-    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, false)
+    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.push_out, false)
 }
 
 /// `pull`, with what the blocks owe the bodies.
@@ -512,6 +584,28 @@ priv fn speed_up(mut w: Worker, h: f32, all: bool) {
     }
 }
 
+/// Decides how many substeps this step has. The block that `set_apart` made takes each of them in parts when one of its
+/// contacts carries much. Without such a block the whole space takes more.
+priv fn choose_substeps(s: Space, mut work: Work) {
+    let least = std.num.max(s.config.substeps, 1)
+    let times = std.num.max(s.config.most_substeps / least, 1)
+    let most: u32 = 1
+    // Not for one that sleeps by now.
+    for x in s.strained { if block_of(work, x.1.0) != NONE || block_of(work, x.1.1) != NONE { most = std.num.max(most, std.num.min(x.0, times)) } }
+    for b in 0..work.blocks { work.workers[b].finer = 1 }
+    work.finer = 1
+    if work.apart > 0 { work.workers[work.blocks - 1].finer = most } else { work.finer = most }
+    work.substeps = (least * work.finer).to_u64()
+    work.left = work.substeps
+    work.job.h = work.job.dt / work.substeps.to_f32()
+    work.job.reach = springs_for(s.config, work.job.dt, work.job.dt / least.to_f32()).most
+    work.seam.springs = springs_for(s.config, work.job.dt, work.job.h)
+    for b in 0..work.blocks { work.workers[b].springs = springs_for(s.config, work.job.dt, work.job.h / work.workers[b].finer.to_f32()) }
+}
+
+@inline
+priv fn block_of(work: Work, body: u32) -> u32 { if body.to_u64() < work.homes.len() { work.homes[body.to_u64()].block } else { NONE } }
+
 @inline(always)
 priv fn push_on(mut m: Moving, k: Heft, h: f32) {
     m.speed = tight1((wide1(m.speed) + wide1(k.pull) * all8(h)) * wide1(k.slow) + wide1(m.owed))
@@ -533,27 +627,35 @@ priv fn run_job(s: Space, mut w: Worker) {
         .Touch => find_contacts(s, mut w, job.dt)
         .Load => {
             load_block(s, s.work.order, s.work.drivers, mut w, job.dt)
-            make_bunches(s, s.work.homes, mut w)
+            make_bunches(s, s.work.homes, mut w, s.work.substeps * w.finer.to_u64())
         }
         .Whole => {
-            speed_up(mut w, job.h, false)
-            solve_rolls(mut w, true)
-            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, true)
-            go_on(mut w, job.h)
-            solve_rolls(mut w, false)
-            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, false)
+            let h = job.h / w.finer.to_f32()
+            for _ in 0..w.finer {
+                speed_up(mut w, h, false)
+                solve_rolls(mut w, true)
+                solve_bunches(mut w.bunches, mut w.motions, 1.0 / h, job.push_out, true)
+                go_on(mut w, h)
+                solve_rolls(mut w, false)
+                solve_bunches(mut w.bunches, mut w.motions, 1.0 / h, job.push_out, false)
+            }
+            // After the last substep, while the contacts are still in the cache.
+            if s.work.left == 0 { weigh_loads(mut w, h, job.reach, w.finer * s.work.finer) }
         }
         .Speed => speed_up(mut w, job.h, true)
         .Lean => {
             solve_rolls(mut w, true)
-            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, true)
+            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.push_out, true)
         }
         .Go => go_on(mut w, job.h)
         .Relax => {
             solve_rolls(mut w, false)
-            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.soft, job.push_out, false)
+            solve_bunches(mut w.bunches, mut w.motions, 1.0 / job.h, job.push_out, false)
         }
-        .Bounce => bounce(mut w, job.bounce_from)
+        .Bounce => {
+            bounce(mut w, job.bounce_from)
+            if has_limbs(s.work) { weigh_loads(mut w, job.h, job.reach, s.work.finer) }
+        }
         .Land => land_block(s, mut w, job.dt, s.work.drivers.len() + 1)
     }
 }

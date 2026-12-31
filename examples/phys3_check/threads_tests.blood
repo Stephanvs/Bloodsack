@@ -1,0 +1,102 @@
+/// Everything of `phys3` that runs on several threads, made as busy as it gets. `races.sh` runs these tests,
+/// and all others with the tag `threads`, under Blood's thread sanitizer.
+namespace phys3_check
+
+/// A bowl with every kind of shape and three ragdolls, a lift, a door with a motor, and a zone.
+priv fn bustle(seed: u64) -> (phys3.Space, phys3.BodyId, phys3.JointId) {
+    let s = mixture(phys3.Config {}, 60, seed)
+    let lift = s.put(phys3.Body.kinematic(math.Vec3.new(0.0, 0.5, 0.0)), phys3.Collider.of(phys3.Shape.box(math.Vec3.new(3.0, 0.3, 3.0))), phys3.Pose.at(math.Vec3.new(0.0, 0.5, 0.0)))
+    let post = s.add(phys3.Body.fixed(), phys3.Pose.at(math.Vec3.new(4.0, 4.0, 0.0)))
+    let door = s.put(phys3.Body {}, phys3.Collider.of(phys3.Shape.box(math.Vec3.new(2.0, 1.0, 0.2))), phys3.Pose.at(math.Vec3.new(5.0, 4.0, 0.0)))
+    let hinge = s.hinge(post, door, math.Vec3.new(4.0, 4.0, 0.0), math.Vec3.Y)
+    s.retune(hinge) { mut j => j.motor = .Some(phys3.Motor { speed: 3.0, strength: 5000.0 }) }
+    let _ = s.put(phys3.Body.fixed(), phys3.Collider.sensor(phys3.Shape.box(math.Vec3.splat(4.0))), phys3.Pose.at(math.Vec3.new(-2.0, 2.0, 0.0)))
+    (move s, lift, hinge)
+}
+
+@overflow(wrap)
+priv fn mixed(sum: u64, x: f32) -> u64 { (sum ^ x.to_bits().to_u64()) * 0x0000_0100_0000_01b3 }
+
+/// Every question that a space answers without being changed, asked from place `i`, as one number.
+priv fn ask_all(s: phys3.Space, i: u64) -> u64 {
+    let a = i.to_f32() * 0.7
+    let from = math.Vec3.new(6.0 * std.f32.cos(a), 5.0, 6.0 * std.f32.sin(a))
+    let to = math.Vec3.new(-from.x, 0.2, -from.z)
+    let low = math.Vec3.new(from.x * 0.5, 1.0, from.z * 0.5)
+    let ball = phys3.Shape.ball(0.4)
+    let sum: u64 = 17
+    if s.ray(from, to) is .Some(h) { sum = mixed(sum, h.distance) }
+    for h in s.ray_all(from, to) { sum = mixed(sum, h.fraction) }
+    if s.cast(ball, phys3.Pose.at(from), to) is .Some(h) { sum = mixed(sum, h.distance) }
+    for h in s.sweep(from, to, 0.1) { sum = mixed(sum, h.fraction) }
+    for h in s.sweep_shape(ball, phys3.Pose.at(from), to) { sum = mixed(sum, h.fraction) }
+    s.near(low, 2.0) { n => sum = mixed(sum, n.distance) }
+    let first = s.nearest(low, 5.0) { b => s.mass(b) > 0.0 }
+    if first is .Some(n) { sum = mixed(sum, n.distance) }
+    if s.closest(low, 5.0) is .Some(c) { sum = mixed(sum, c.distance) }
+    let found = s.overlap(ball, phys3.Pose.at(low)).len() + s.at_point(low).len() + s.in_box(phys3.Bounds.around(low, math.Vec3.ONE)).len()
+    let all = s.bodies()
+    let id = all[(i * 7) % all.len()]
+    sum = mixed(mixed(sum, found.to_f32()), s.pose(id).pos.y)
+    for p in s.pushes(id) { sum = mixed(sum, p.impulse) }
+    mixed(sum, (s.touches().len() + s.touching_len() + s.awake_len()).to_f32())
+}
+
+/// Bodies come, go, wake, change and are joined anew. The same `rng` does the same to every copy.
+priv fn disturb(mut s: phys3.Space, move rng: sack.Rng, round: u64, lift: phys3.BodyId, hinge: phys3.JointId) {
+    s.set_velocity(lift, math.Vec3.new(0.0, if round % 4 < 2 { -0.5 } else { 0.5 }, 0.0))
+    s.retune(hinge) { mut j => j.motor = .Some(phys3.Motor { speed: rng.range(-4.0, 4.0), strength: 5000.0 }) }
+    let above = phys3.Pose.at(math.Vec3.new(rng.range(-2.0, 2.0), 6.0, rng.range(-2.0, 2.0)))
+    let fresh = s.put(phys3.Body {}, phys3.Collider.of(phys3.Shape.capsule(height: 1.0, radius: 0.2)), above)
+    for what in 0..4 {
+        let all = s.bodies()
+        let id = all[rng.below(all.len())]
+        if s.mass(id) == 0.0 || id == fresh { continue }
+        match what {
+            0 => s.remove(id)
+            1 => s.kick(id, math.Vec3.new(0.0, 4.0 * s.mass(id), 0.0))
+            2 => s.set_enabled(id, round % 2 == 0)
+            _ => { let _ = s.join(id, fresh, phys3.Joint { kind: .Ball }) }
+        }
+    }
+}
+
+@tag("threads")
+test "steps, questions and changes on all threads end like those on one" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let (many, lift, hinge) = bustle(seed + 1)
+        let one = many.clone()
+        for round in 0..10 {
+            for _ in 0..8 {
+                many.step_on_threads(DT)
+                one.step(DT)
+            }
+            assert many.digest() == one.digest()
+            let answers: Vec<u64> = Vec.filled(48, 0)
+            std.tasks.par_for_chunks_mut(mut answers.slice_mut(0, 48), 1) { i, mut out => out[0] = ask_all(many, i) }
+            for i in 0..48 { assert answers[i] == ask_all(one, i) }
+            disturb(mut many, sack.Rng.seeded(seed * 100 + round), round, lift, hinge)
+            disturb(mut one, sack.Rng.seeded(seed * 100 + round), round, lift, hinge)
+        }
+    }
+}
+
+@tag("threads")
+test "copies of a space go on side by side, each on a thread of its own" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let (start, lift, hinge) = bustle(seed + 1)
+        for _ in 0..30 { start.step(DT) }
+        // A copy shares its lists with the first until one of the two changes them.
+        let copies: Vec<phys3.Space> = []
+        for _ in 0..8 { copies.push(start.clone()) }
+        std.tasks.par_for_chunks_mut(mut copies.slice_mut(0, 8), 1) { i, mut mine =>
+            for round in 0..3 {
+                for _ in 0..8 { mine[0].step(DT) }
+                disturb(mut mine[0], sack.Rng.seeded(i / 2 * 100 + round), round, lift, hinge)
+            }
+        }
+        // Two and two had the same done to them.
+        for i in 0..4 { assert copies[2 * i].digest() == copies[2 * i + 1].digest() }
+        assert copies[0].digest() != copies[2].digest()
+    }
+}

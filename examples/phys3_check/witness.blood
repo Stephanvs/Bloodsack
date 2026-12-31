@@ -1,0 +1,443 @@
+/// Ten minutes of a walk that anyone can watch: over hills, up a flight of stairs, across a gap on a moving
+/// platform, down a ramp, up with a lift, and through crates and people who fall.
+///
+/// `blood run --release phys3_check.witness.main` opens a window. `phys3_check.witness.headless.main` needs no window
+/// and no graphics card, and takes about half a minute. Both save a picture for every minute in `.blood/witness`, and say
+/// at the end how deep the walker ever was in anything, and for how long it ever got stuck. The exit code is 1 when
+/// that is too much.
+///
+/// Hands off, a pilot walks. The arrows take over for as long as they are held, Space jumps, and V shows or hides
+/// the contacts. By itself every other half minute shows them.
+namespace phys3_check.witness
+
+/// Where the stairs begin, and the line on which they, the decks and the ramp lie.
+priv const FOOT: math.Vec3 = math.Vec3 { x: -8.0, y: 0.0, z: -12.0 }
+priv const STEPS: u64 = 12
+priv const RISE: f32 = 0.2
+priv const TREAD: f32 = 0.3
+/// Each deck is a square of 3 metres.
+priv const DECK: f32 = 3.0
+/// From one deck to the other.
+priv const GAP: f32 = 9.0
+priv const RAMP: f32 = 7.0
+/// Half the sides of the platforms that move.
+priv const PLATFORM: math.Vec3 = math.Vec3 { x: 1.0, y: 0.1, z: 1.0 }
+/// Metres a second.
+priv const PACE: f32 = 3.0
+const MINUTES: u64 = 10
+const MINUTE: u64 = 3600
+
+/// What the walker has been through, for the verdict.
+@derive(Copy, sack.Saved, sack.Dump)
+pub struct Log {
+    pub steps: u64 = 0
+    /// Metres along the ground.
+    pub walked: f32 = 0.0
+    pub laps: u64 = 0
+    pub stairs: u64 = 0
+    pub rides: u64 = 0
+    pub lifts: u64 = 0
+    pub people: u64 = 0
+    /// How deep it ever was in the ground, and in a step, a deck or a platform, in metres. Worked out here from
+    /// the shape of the course, and not asked of the physics.
+    pub in_ground: f32 = 0.0
+    pub in_boxes: f32 = 0.0
+    /// The longest that it wanted to get on and did not, in seconds.
+    pub stuck: f32 = 0.0
+    /// How often it had to jump over someone.
+    pub hops: u64 = 0
+    /// How often it fell off the world.
+    pub lost: u64 = 0
+    /// The deepest overlap of any two bodies, in metres.
+    pub overlap: f32 = 0.0
+}
+
+/// Everything that is simulated. It has bodies of its own and no entities.
+@derive(sack.Saved)
+pub struct Course {
+    pub space: phys3.Space
+    pub mover: phys3.Mover = phys3.Mover {}
+    pub pos: math.Vec3
+    /// The boxes that stand still, with half their sides: steps, decks and the ramp.
+    pub fixed: Vec<(phys3.BodyId, math.Vec3)> = []
+    pub carrier: phys3.BodyId
+    pub lift: phys3.BodyId
+    pub crates: Vec<(phys3.BodyId, math.Vec3)> = []
+    pub people: Vec<Vec<phys3.BodyId>> = []
+    /// Where the pilot is on its round, the closest it came to its goal, and for how long that is.
+    pub leg: u64 = 0
+    pub closest: f32 = 1.0e9
+    pub since: f32 = 0.0
+    pub contacts: bool = false
+    pub log: Log = Log {}
+}
+
+impl sack.Dump for Course {
+    fn dump(s: Course, mut out: str) { out.push("{\"leg\":${s.leg},\"digest\":\"${s.space.digest()}\",\"report\":\"${report(s.log).replace("\n", "; ")}\"}") }
+    fn save(s: Course, mut out: sack.Saver) fails { sack.BadSnapshot } { sack.Saved.save(s, mut out)? }
+    fn load(mut from: sack.Loader) -> Course fails { sack.BadSnapshot } { sack.Saved.load(mut from)? }
+    fn shape(probe: Option<Course>, mut out: sack.Shapes) { sack.Saved.shape<Course>(.None, mut out) }
+}
+
+/// The game that shows the course.
+@derive(sack.World)
+pub struct Walkabout {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub course: Course
+}
+
+/// This game's systems.
+@deriver(sack.derive_wired)
+pub trait System {
+    fn run(mut w: Walkabout, mut cx: sack.Ctx)
+}
+
+/// The height of the corners of the hills.
+fn hill(x: f32, z: f32) -> f32 { 0.6 * std.f32.sin(x * 0.35) * std.f32.cos(z * 0.35) }
+
+/// How high the triangles of `phys3_check.hills(48, 1.0, 0.6)` are, and how steep: the cosine of the slope.
+pub fn ground_at(x: f32, z: f32) -> (f32, f32) {
+    let (i, j) = (std.f32.floor(x), std.f32.floor(z))
+    let (u, v) = (x - i, z - j)
+    let (h00, h10, h01, h11) = (hill(i, j), hill(i + 1.0, j), hill(i, j + 1.0), hill(i + 1.0, j + 1.0))
+    // Each cell is cut from its first corner to the one across.
+    let (along_x, along_z) = if v >= u { (h11 - h01, h01 - h00) } else { (h10 - h00, h11 - h10) }
+    (h00 + u * along_x + v * along_z, 1.0 / std.f32.sqrt(1.0 + along_x * along_x + along_z * along_z))
+}
+
+/// The height of the decks.
+fn top() -> f32 { ground_at(FOOT.x, FOOT.z).0 + STEPS.to_f32() * RISE }
+
+/// The side of the first deck that looks at the gap.
+fn edge() -> f32 { FOOT.x + STEPS.to_f32() * TREAD + DECK }
+
+/// Starts and ends gently.
+fn soft(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+/// Goes from 0 to 1 and back in `ride` seconds each, and waits for `rest` at both ends. The second number says how
+/// much longer it stays where it is, and is 0 on the way.
+fn there_and_back(t: f32, ride: f32, rest: f32) -> (f32, f32) {
+    let k = t % (2.0 * (ride + rest))
+    if k < rest { (0.0, rest - k) } else if k < rest + ride { (soft((k - rest) / ride), 0.0) }
+        else if k < 2.0 * rest + ride { (1.0, 2.0 * rest + ride - k) } else { (soft(1.0 - (k - 2.0 * rest - ride) / ride), 0.0) }
+}
+
+fn carrier_at(t: f32) -> (math.Vec3, f32, f32) {
+    let (k, stays) = there_and_back(t, 5.0, 4.0)
+    let from = edge() + 0.05 + PLATFORM.x
+    (math.Vec3.new(from + k * (GAP - 0.1 - 2.0 * PLATFORM.x), top() - PLATFORM.y, FOOT.z), k, stays)
+}
+
+fn lift_at(t: f32) -> (math.Vec3, f32, f32) {
+    let (k, stays) = there_and_back(t + 5.0, 4.0, 4.0)
+    // Beside the first deck, a low step above the grass.
+    let (x, z) = (edge() - 0.5 * DECK, FOOT.z + 0.5 * DECK + 0.05 + PLATFORM.z)
+    let low = -9.0f32
+    for a in [-1.0f32, 0.0, 1.0] { for b in [-1.0f32, 0.0, 1.0] { low = std.f32.max(low, ground_at(x + a, z + b).0) } }
+    let from = low + 0.03 + PLATFORM.y
+    (math.Vec3.new(x, from + k * (top() - PLATFORM.y - from), z), k, stays)
+}
+
+/// Builds the course.
+pub fn build() -> Course {
+    let s = phys3.Space.new()
+    if phys3_check.hills(48, 1.0, 0.6) is .Some(mesh) {
+        let id = s.add_mesh(move mesh)
+        let _ = s.put(phys3.Body.fixed(), phys3.Collider { shape: .Mesh { id } }, phys3.Pose {})
+    }
+    let fixed: Vec<(phys3.BodyId, math.Vec3)> = []
+    let (base, high) = (-1.0f32, top())
+    for i in 0..STEPS {
+        let up = ground_at(FOOT.x, FOOT.z).0 + (i + 1).to_f32() * RISE
+        let half = math.Vec3.new(TREAD * 0.5, (up - base) * 0.5, 1.0)
+        fixed.push((s.put(phys3.Body.fixed(), box_of(half), phys3.Pose.at(math.Vec3.new(FOOT.x + (i.to_f32() + 0.5) * TREAD, (up + base) * 0.5, FOOT.z))), half))
+    }
+    let half = math.Vec3.new(DECK * 0.5, (high - base) * 0.5, DECK * 0.5)
+    for x in [edge() - 0.5 * DECK, edge() + GAP + 0.5 * DECK] { fixed.push((s.put(phys3.Body.fixed(), box_of(half), phys3.Pose.at(math.Vec3.new(x, (high + base) * 0.5, FOOT.z))), half)) }
+    // The ramp ends a little under the grass.
+    let from = math.Vec3.new(edge() + GAP + DECK, high, FOOT.z)
+    let to = math.Vec3.new(from.x + RAMP, ground_at(from.x + RAMP, FOOT.z).0 - 0.05, FOOT.z)
+    let way = to.sub(from)
+    let tilt = math.Quat.from_rotation_z(std.f32.atan2(way.y, way.x))
+    let slab = math.Vec3.new(way.length() * 0.5, 0.1, 1.0)
+    let mid = from.lerp(to, 0.5).sub(phys3.turn(tilt, math.Vec3.Y).scale(0.1))
+    fixed.push((s.put(phys3.Body.fixed(), box_of(slab), phys3.Pose { pos: mid, rotation: tilt }), slab))
+    let carrier = s.put(phys3.Body { kind: .Kinematic }, box_of(PLATFORM), phys3.Pose.at(carrier_at(0.0).0))
+    let lift = s.put(phys3.Body { kind: .Kinematic }, box_of(PLATFORM), phys3.Pose.at(lift_at(0.0).0))
+    let crates: Vec<(phys3.BodyId, math.Vec3)> = []
+    for i in 0..18 {
+        // Across the way over the grass.
+        let (x, z) = (10.0 - 1.3 * i.to_f32(), 9.0 + 1.5 * std.f32.sin(i.to_f32() * 2.4))
+        let half = math.Vec3.new(0.35, 0.3, 0.35)
+        crates.push((s.put(phys3.Body {}, phys3.Collider { density: 120.0, ..box_of(half) }, phys3.Pose { pos: math.Vec3.new(x, ground_at(x, z).0 + 0.5, z), rotation: math.Quat.from_rotation_y(i.to_f32()) }), half))
+    }
+    let start = math.Vec3.new(-13.0, 0.0, -4.0)
+    Course { space: move s, pos: math.Vec3.new(start.x, ground_at(start.x, start.z).0 + 1.0, start.z), fixed, carrier, lift, crates }
+}
+
+fn box_of(half: math.Vec3) -> phys3.Collider { phys3.Collider { shape: phys3.Shape.box(half.scale(2.0)) } }
+
+/// What the pilot waits for before it goes to the next goal.
+@derive(Copy, Eq)
+enum Until {
+    /// Until it is there.
+    There
+    /// Until the platform stands at this end for a while longer.
+    CarrierHere, CarrierAcross
+    LiftDown, LiftUp
+}
+
+/// One leg of the round: where to, and until when.
+@derive(Copy)
+struct Leg { to: math.Vec3, until: Until, mark: Mark }
+
+/// What a leg counts for when it is done.
+@derive(Copy, Eq)
+enum Mark { Nothing, Stairs, Lift, Ride, Lap }
+
+fn go(x: f32, z: f32, mark: Mark = Mark.Nothing) -> Leg { Leg { to: math.Vec3.new(x, 0.0, z), until: .There, mark } }
+
+fn stay(x: f32, z: f32, until: Until) -> Leg { Leg { to: math.Vec3.new(x, 0.0, z), until, mark: .Nothing } }
+
+/// The legs of a round. In turns it takes the stairs and the lift.
+fn legs(s: Course, by_lift: bool) -> Vec<Leg> {
+    let (carrier, lift) = (s.space.pose(s.carrier).pos, s.space.pose(s.lift).pos)
+    let deck = edge() - 0.5 * DECK
+    let out: Vec<Leg> = []
+    if by_lift {
+        for l in [go(deck, FOOT.z + 7.0), stay(deck, lift.z + 1.8, .LiftDown), go(lift.x, lift.z), stay(lift.x, lift.z, .LiftUp), go(deck, FOOT.z, .Lift)] { out.push(l) }
+    } else {
+        for l in [go(FOOT.x - 1.5, FOOT.z), go(deck, FOOT.z, .Stairs)] { out.push(l) }
+    }
+    for l in [
+        stay(edge() - 0.5, FOOT.z, .CarrierHere), go(carrier.x, FOOT.z), stay(carrier.x, FOOT.z, .CarrierAcross), go(edge() + GAP + 1.0, FOOT.z, .Ride)
+        go(edge() + GAP + DECK + RAMP + 1.0, FOOT.z), go(19.0, 0.0), go(13.0, 9.0), go(-12.0, 9.5), go(-17.0, 0.0), go(-13.0, -5.0, .Lap)
+    ] { out.push(l) }
+    out
+}
+
+/// Where the pilot wants to go now, in metres a second. It looks at the course as a player would.
+fn pilot(mut s: Course, dt: f32) -> (math.Vec3, bool) {
+    let t = s.log.steps.to_f32() * dt
+    let all = legs(s, s.log.laps % 2 == 1)
+    let leg = all[s.leg % all.len()]
+    let way = math.Vec3.new(leg.to.x - s.pos.x, 0.0, leg.to.z - s.pos.z)
+    let far = way.length()
+    let ((_, across, carrier_stays), (_, up, lift_stays)) = (carrier_at(t), lift_at(t))
+    let done = match leg.until {
+        .There => far < 0.35
+        .CarrierHere => across == 0.0 && carrier_stays > 2.0
+        .CarrierAcross => across == 1.0
+        .LiftDown => up == 0.0 && lift_stays > 2.0
+        .LiftUp => up == 1.0
+    }
+    if done {
+        match leg.mark {
+            .Stairs => { s.log.stairs += 1 }
+            .Lift => { s.log.lifts += 1 }
+            .Ride => { s.log.rides += 1 }
+            .Lap => { s.log.laps += 1 }
+            .Nothing => {}
+        }
+        s.leg = if leg.mark == .Lap { 0 } else { s.leg + 1 }
+        s.closest = 1.0e9
+        s.since = 0.0
+        return (math.Vec3.ZERO, false)
+    }
+    // Stuck is who wants to get on and comes no closer.
+    if leg.until == .There {
+        if far < s.closest - 0.1 {
+            s.closest = far
+            s.since = 0.0
+        } else {
+            s.since += dt
+            s.log.stuck = std.f32.max(s.log.stuck, s.since)
+        }
+    }
+    // Someone who lies in the way is jumped over. Only among the crates and the people, or a jump would hide that
+    // it cannot climb the stairs.
+    let hop = s.since > 0.6 && s.pos.z > 5.0 && s.mover.grounded
+    if hop { s.log.hops += 1 }
+    (way.scale(1.0 / std.f32.max(far, 0.001)).scale(std.f32.min(PACE, far * 5.0)), hop)
+}
+
+/// How deep a capsule is in a box, in metres. Below zero it is that far away.
+pub fn depth_in(pos: math.Vec3, half_height: f32, radius: f32, at: phys3.Pose, half: math.Vec3) -> f32 {
+    let most = std.f32.NEG_INFINITY
+    // Along its axis, closely enough for a millimetre.
+    for k in 0..=24 {
+        let p = at.to_local(pos.add(math.Vec3.new(0.0, half_height * (k.to_f32() / 12.0 - 1.0), 0.0)))
+        let (x, y, z) = (p.x.abs() - half.x, p.y.abs() - half.y, p.z.abs() - half.z)
+        let out = math.Vec3.new(std.f32.max(x, 0.0), std.f32.max(y, 0.0), std.f32.max(z, 0.0)).length()
+        most = std.f32.max(most, radius - out - std.f32.min(std.f32.max(x, std.f32.max(y, z)), 0.0))
+    }
+    most
+}
+
+/// One step of `dt` seconds. `keys` is what the player holds, and zero leaves it to the pilot.
+pub fn advance(mut s: Course, keys: math.Vec3, jump: bool, dt: f32) {
+    let t = s.log.steps.to_f32() * dt
+    if s.log.steps % 700 == 300 {
+        // Two people at a time fall in the way, and never more than six lie about.
+        for i in 0..2 {
+            let k = (s.log.people % 5).to_f32()
+            let (x, z): (f32, f32) = (9.0 - 5.0 * k, 9.3)
+            s.people.push(phys3_check.add_ragdoll(mut s.space, math.Vec3.new(x, 3.0 + 2.0 * i.to_f32(), z), math.Quat.from_rotation_y((s.log.people * 40).to_f32())))
+            s.log.people += 1
+        }
+        while s.people.len() > 6 {
+            for id in s.people[0] { s.space.remove(id) }
+            let _ = (try s.people.remove(0)).ok()
+        }
+    }
+    let (wish, hop) = if keys == math.Vec3.ZERO { pilot(mut s, dt) } else { (keys, jump) }
+    if keys != math.Vec3.ZERO {
+        s.closest = 1.0e9
+        s.since = 0.0
+    }
+    s.space.drive_to(s.carrier, phys3.Pose.at(carrier_at(t + dt).0), dt)
+    s.space.drive_to(s.lift, phys3.Pose.at(lift_at(t + dt).0), dt)
+    s.mover.velocity.x = wish.x
+    s.mover.velocity.z = wish.z
+    if !s.mover.grounded { s.mover.velocity.y -= 9.81 * dt } else if hop { s.mover.velocity.y = 3.5 }
+    let from = s.pos
+    s.pos = s.space.walk(mut s.mover, from, dt)
+    s.space.step(dt)
+    s.log.steps += 1
+    s.log.walked += math.Vec3.new(s.pos.x - from.x, 0.0, s.pos.z - from.z).length()
+    let .Capsule { half, radius } = s.mover.shape else { return }
+    let foot = s.pos.y - half
+    let (ground, slope) = ground_at(s.pos.x, s.pos.z)
+    s.log.in_ground = std.f32.max(s.log.in_ground, radius - (foot - ground) * slope)
+    for b in s.fixed { s.log.in_boxes = std.f32.max(s.log.in_boxes, depth_in(s.pos, half, radius, s.space.pose(b.0), b.1)) }
+    for id in [s.carrier, s.lift] { s.log.in_boxes = std.f32.max(s.log.in_boxes, depth_in(s.pos, half, radius, s.space.pose(id), PLATFORM)) }
+    s.log.overlap = std.f32.max(s.log.overlap, s.space.measure().overlap)
+    if s.pos.y < -10.0 {
+        s.log.lost += 1
+        s.pos = math.Vec3.new(-13.0, 2.0, -4.0)
+        s.leg = 0
+    }
+}
+
+/// What went wrong on the walk, a line each. Empty when all is well.
+pub fn faults(g: Log) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.in_ground > 0.02 { out.push("The walker was ${mm(g.in_ground)} mm in the ground.") }
+    if g.in_boxes > 0.02 { out.push("The walker was ${mm(g.in_boxes)} mm in a step, a deck or a platform.") }
+    if g.stuck > 4.0 { out.push("The walker was stuck for ${phys3_check.show(g.stuck)} s.") }
+    if g.lost > 0 { out.push("The walker fell off the world ${g.lost} times.") }
+    if g.steps >= MINUTES * MINUTE && (g.stairs < 3 || g.lifts < 3 || g.rides < 6) { out.push("The walker came round too seldom: ${g.stairs} times up the stairs, ${g.lifts} with the lift, ${g.rides} across the gap.") }
+    out
+}
+
+fn mm(x: f32) -> str { phys3_check.show(std.f32.max(x, 0.0) * 1000.0) }
+
+/// The log as text.
+pub fn report(g: Log) -> str {
+    "${phys3_check.show(g.steps.to_f32() / 3600.0)} minutes, ${phys3_check.show(g.walked)} m walked, ${g.laps} rounds\nup the stairs ${g.stairs} times, with the lift ${g.lifts}, across the gap ${g.rides}, and ${g.people} people fell\ndeepest in the ground ${mm(g.in_ground)} mm, in steps, decks and platforms ${mm(g.in_boxes)} mm\nlongest without getting on ${phys3_check.show(g.stuck)} s, ${g.hops} jumps over people, off the world ${g.lost} times\ndeepest overlap of any two bodies ${mm(g.overlap)} mm"
+}
+
+@derive(System)
+fn play(mut course: Course, input: sack.Input, time: sack.Time, mut window: sack.Window) {
+    if input.pressed(.V) { course.contacts = !course.contacts }
+    // The camera looks along `-Z`, so the arrows go where they point.
+    let keys = math.Vec3.new(input.axis(.ArrowLeft, .ArrowRight), 0.0, input.axis(.ArrowUp, .ArrowDown)).normalize_or_zero().scale(PACE)
+    advance(mut course, keys, input.pressed(.Space), time.dt)
+    if course.log.steps % 1800 == 0 { course.contacts = course.log.steps / 1800 % 2 == 1 }
+    if course.log.steps >= MINUTES * MINUTE { window.close() }
+}
+
+impl sack.Game for Walkabout {
+    fn start(mut cx: sack.Ctx) -> Walkabout {
+        cx.window.title = "phys3: ten minutes"
+        Walkabout { course: build() }
+    }
+    fn fixed_update(mut w: Walkabout, mut cx: sack.Ctx) { System_for_play(mut w, mut cx) }
+    fn draw(w: Walkabout, mut cx: sack.Ctx) { System_for_paint(w, mut cx) }
+}
+
+@derive(System)
+fn paint(course: Course, mut scene: sack.Scene, window: sack.Window) {
+    draw_course(course, mut scene)
+    let size = 18.0 * window.scale
+    for line in report(course.log).split("\n") { scene.ui.text(line.clone(), at: .TopLeft, size: size) }
+    for line in faults(course.log) { scene.ui.text(line, at: .Bottom, size: size, color: sack.Color.RED) }
+    for line in course.space.problems() { scene.ui.text(line, at: .Bottom, size: size) }
+}
+
+/// A line that is darker the further away it is.
+fn dim_line(mut scene: sack.Scene, e: phys3_check.view.Eye, a: math.Vec3, b: math.Vec3, wide: f32, c: sack.Color, layer: i32) {
+    phys3_check.view.stroke(mut scene, e, a, b, wide, phys3_check.view.faded(c, a.distance(e.pos)), layer)
+}
+
+/// Draws the course from behind the walker.
+fn draw_course(s: Course, mut scene: sack.Scene) {
+    scene.background = sack.Color.rgb(0.03, 0.04, 0.07)
+    let back = math.Vec3.new(-3.0, 5.0, 9.0)
+    let ahead = back.neg().normalize_or_zero()
+    let side = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let e = phys3_check.view.Eye { pos: s.pos.add(back), side, up: side.cross(ahead), ahead, focus: scene.camera.view.y * 0.95 }
+    // The ground as a net, around the walker.
+    let (x0, z0) = (std.f32.floor(s.pos.x), std.f32.floor(s.pos.z))
+    for i in 0..37 { for k in 0..36 {
+        let (u, v) = (i.to_f32() - 18.0, k.to_f32() - 22.0)
+        for turned in [false, true] {
+            let (ax, az, bx, bz) = if turned { (x0 + v + 4.0, z0 + u - 4.0, x0 + v + 5.0, z0 + u - 4.0) } else { (x0 + u, z0 + v, x0 + u, z0 + v + 1.0) }
+            if ax.abs() > 24.0 || az.abs() > 24.0 || bx.abs() > 24.0 || bz.abs() > 24.0 { continue }
+            dim_line(mut scene, e, math.Vec3.new(ax, ground_at(ax, az).0, az), math.Vec3.new(bx, ground_at(bx, bz).0, bz), 0.0, sack.Color.rgb(0.16, 0.36, 0.26), 0)
+        }
+    } }
+    for b in s.fixed { phys3_check.view.box_edges(mut scene, e, s.space.pose(b.0), b.1, sack.Color.rgb(0.5, 0.55, 0.62)) }
+    for id in [s.carrier, s.lift] { phys3_check.view.box_edges(mut scene, e, s.space.pose(id), PLATFORM, sack.Color.rgb(0.35, 0.8, 1.0)) }
+    for c in s.crates { if s.space.has(c.0) { phys3_check.view.box_edges(mut scene, e, s.space.pose(c.0), c.1, if s.space.asleep(c.0) { sack.Color.rgb(0.5, 0.42, 0.3) } else { sack.Color.rgb(1.0, 0.72, 0.3) }) } }
+    for person in s.people { phys3_check.view.draw_person(mut scene, e, s.space, person) }
+    if s.mover.shape is .Capsule { half, radius } {
+        let up = math.Vec3.new(0.0, half, 0.0)
+        dim_line(mut scene, e, s.pos.sub(up), s.pos.add(up), radius, sack.Color.rgb(0.45, 0.9, 0.5), 3)
+    }
+    if s.contacts { let _ = phys3_check.view.draw_pushes(mut scene, e, s.space, sack.TICK) }
+}
+
+/// Where the walker is on the picture of each minute, as `x` and `z`: the stairs, the gap, the ramp, and then among
+/// the crates and the people.
+priv const PLACES: [(f32, f32); 10] = [(-6.0, -12.0), (3.0, -12.0), (14.0, -12.0), (8.0, 9.1), (4.0, 9.2), (0.0, 9.3), (-3.0, 9.3), (-6.0, 9.4), (-9.0, 9.4), (3.0, -12.0)]
+
+/// Keeps what the program needs of the world when it is about to end, and saves a picture for every minute.
+struct Witness { folder: str, minute: u64 = 0, log: Log = Log {} }
+
+fn Witness.see(mut w: Witness, s: Course) needs { std.sys.Fs, std.sys.Stdio } {
+    w.log = s.log
+    let minute = w.minute + 1
+    if minute > MINUTES || s.log.steps < w.minute * MINUTE + 60 { return }
+    // A round takes about a minute, so the walker comes by every place. If not, the end of the minute counts.
+    let to = PLACES[w.minute]
+    if std.f32.hypot(s.pos.x - to.0, s.pos.z - to.1) > 0.6 && s.log.steps < minute * MINUTE { return }
+    w.minute = minute
+    let scene = sack.Scene.new()
+    scene.camera.view = math.Vec2.new(960.0, 540.0)
+    draw_course(s, mut scene)
+    let name = "${w.folder}/minute_${if minute < 10 { "0" } else { "" }}$minute.png"
+    try {
+        std.sys.Fs.make_dir_all(w.folder)?
+        std.sys.Fs.write(name, phys3_check.draw_lines(scene).png()?)?
+        say("minute $minute, step ${s.log.steps}: ${phys3_check.show(s.log.walked)} m, ${s.log.laps} rounds, stuck at most ${phys3_check.show(s.log.stuck)} s, $name")
+    } catch { _ => std.sys.Stdio.eprintln("witness: could not write $name") }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") catch { _ => {} } }
+
+/// Says how it went. Returns the exit code.
+fn Witness.close(w: Witness) -> u8 needs { std.sys.Stdio } {
+    say("\n${report(w.log)}")
+    let bad = faults(w.log)
+    for line in bad { say(line) }
+    say(if bad.is_empty() { "All is well." } else { "This must not happen." })
+    if bad.is_empty() { 0 } else { 1 }
+}
+
+/// Shows it. See the text at the top.
+pub fn main() -> u8 needs { platform.Computer } {
+    let w = Witness { folder: ".blood/witness" }
+    let code = provide { platform.Native } { platform.play_with<Walkabout>("phys3_witness", platform.DesktopOptions {}) { g => w.see(g.course) } }
+    if code == 0 { w.close() } else { code }
+}

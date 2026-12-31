@@ -87,14 +87,10 @@ fn Space.begin(mut s: Space, dt: f32) {
     s.slept.clear()
     s.asked = 0
     if dt == 0.0 { return }
-    let substeps = std.num.max(s.config.substeps, 1)
-    let h = dt / substeps.to_f32()
     // No contact of this step is known yet.
     s.work.used = 0
-    s.work.left = substeps.to_u64()
-    s.work.substeps = substeps.to_u64()
     s.work.job = Job {
-        what: .Look, dt, h, soft: soften(lower(s.config.contact_hertz, 0.2071 / h), s.config.contact_damping, h)
+        what: .Look, dt
         push_out: s.config.push_out, bounce_from: s.config.bounce_above
     }
     s.work.next = .Look
@@ -111,12 +107,18 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
         jobs = match work.next {
             .Nothing => 0
             .Look => {
-                if work.used == 0 { wake_on_movers(mut s) }
+                if work.used == 0 {
+                    wake_on_movers(mut s)
+                    look_after(mut s, work.job.dt)
+                }
                 work.jobs = share_out(mut work, 0, s.moved.len(), 64)
                 hand_out(mut work, .Look, .Pair)
             }
             .Pair => {
-                for j in 0..work.jobs { for n in work.workers[j].near { s.asked += 1; consider_pair(mut s, n.0, n.1) } }
+                for j in 0..work.jobs {
+                    work.near_room = roomy(work.near_room, work.workers[j].near.len())
+                    for n in work.workers[j].near { s.asked += 1; consider_pair(mut s, n.0, n.1) }
+                }
                 s.moved.clear()
                 // The neighbours of those who woke while the contacts were found join the others.
                 if work.used == 0 {
@@ -150,6 +152,7 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
             }
             .Load => {
                 split_bodies(s, mut work)
+                choose_substeps(s, mut work)
                 share_pairs(mut s, mut work)
                 work.jobs = work.blocks
                 for b in 0..work.blocks {
@@ -162,7 +165,7 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
                 if has_seam(work) { load_seam(s, mut work) }
                 grow_trees(s, work.homes, work.joints, work.seam, mut work.trees)
                 if has_limbs(work) { mark_touched(s, mut work) }
-                ready_joints(mut s, work.joints, if s.last_dt > 0.0 { work.job.dt / s.last_dt } else { 0.0 })
+                ready_joints(mut s, work.joints, if s.last_dt > 0.0 { work.job.h * std.num.max(s.last_substeps, 1).to_f32() / s.last_dt } else { 0.0 })
                 done(.Prepare)
                 work.next = .Speed
                 0
@@ -232,8 +235,17 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
                 0
             }
             .Store => {
-                for b in 0..work.blocks { store_bunches(mut s, work.workers[b]) }
-                if has_seam(work) { store_bunches(mut s, work.seam) }
+                s.strained.clear()
+                s.strained.reserve(2 * work.pair_room)
+                for b in 0..work.blocks {
+                    store_bunches(mut s, work.workers[b], work.substeps * work.workers[b].finer.to_u64())
+                    for x in work.workers[b].strained { s.strained.push(x) }
+                }
+                if has_seam(work) {
+                    weigh_loads(mut work.seam, work.job.h, work.job.reach, work.finer)
+                    store_bunches(mut s, work.seam, work.substeps)
+                    for x in work.seam.strained { s.strained.push(x) }
+                }
                 done(.Solve)
                 report(mut s)
                 hand_out(mut work, .Land, .Rest)
@@ -255,6 +267,7 @@ fn Space.go_on(mut s: Space, done: (Stage) -> ()) -> u64 {
         for t in s.late { s.touches.push(t) }
         s.late.clear()
         s.last_dt = dt
+        s.last_substeps = s.work.substeps.to_u32()
         s.steps += 1
         done(.Rest)
     }
@@ -283,7 +296,7 @@ priv fn solve_seam(mut s: Space, mut work: Work, lean: bool, first: bool) {
     solve_joints(mut s, work.homes, work.joints, work.trees, mut work.seam, job.h, false, lean)
     if lean { solve_limbs(mut s, mut work.trees, mut work.seam, job.h, first) } else { turn_limbs(mut s, mut work.trees, mut work.seam, job.h) }
     solve_rolls(mut work.seam, lean)
-    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.soft, job.push_out, lean)
+    solve_bunches(mut work.seam.bunches, mut work.seam.motions, 1.0 / job.h, job.push_out, lean)
 }
 
 /// Makes room for the contacts of every pair. Shelf 0 stays for what wakes. The jobs fill the ones after it.
@@ -335,9 +348,8 @@ priv fn report(mut s: Space) {
         if touching && !p.touching {
             // Where it came in fastest, or else where it is deepest.
             let m = s.shelves[shelf_of(if fast < 0.0 { at } else { p.first })][place_on(if fast < 0.0 { at } else { p.first })]
-            let from = s.bodies[s.colliders[p.a.to_u64()].body.to_u64()].center
             let q = if fast < 0.0 { m.fast_point.to_u64() } else { 0 }
-            s.touches.push(Touch { point: from.add(m.points[q].ra), normal: m.normal, speed: -fast, ..touch_of(s, p, .Began) })
+            s.touches.push(Touch { point: place_of(s, p, m, q), normal: m.normal, speed: -fast, ..touch_of(s, p, .Began) })
         }
         if !touching { end_touch(mut s, p) }
         s.pairs[i].touching = touching
@@ -438,14 +450,45 @@ priv fn placing_of(s: Space, c: ColliderData, i: u32, fixed: bool, pos: math.Vec
         axes: if c.local.rotation == math.Quat.IDENTITY { axes } else { turn_matrix(rotation.mul(c.local.rotation)) }
     }
     let tight = s.lib.bounds(c.solid, frame)
+    Placing { collider: i, frame, tight, fat: new_fat(s, c.fat, tight, fixed, ahead) }
+}
+
+/// The box that the trees get for something that goes `ahead` in the next step, when the one they have is too small.
+priv fn new_fat(s: Space, fat: Bounds, tight: Bounds, fixed: bool, ahead: math.Vec3) -> Option<Bounds> {
     let next = Bounds { min: tight.min.add(ahead), max: tight.max.add(ahead) }
-    let fat: Option<Bounds> = .None
-    if !c.fat.contains(tight.join(next).grown(s.config.margin)) {
-        // Twice as long in the direction it moves, so a falling body does not enter the tree each step.
-        let far = Bounds { min: next.min.add(ahead), max: next.max.add(ahead) }
-        fat = .Some(if fixed { tight } else { tight.join(far).grown(FAT) })
+    if fat.contains(tight.join(next).grown(s.config.margin)) { return .None }
+    // Twice as long in the direction it moves, so a falling body does not enter the tree each step.
+    let far = Bounds { min: next.min.add(ahead), max: next.max.add(ahead) }
+    .Some(if fixed { tight } else { tight.join(far).grown(FAT) })
+}
+
+/// Lets the bodies that the game sped up since the last step look along their new way. After a kick, a throw or an
+/// explosion the trees still hold the box for the speed that they had before.
+priv fn look_after(mut s: Space, dt: f32) {
+    if s.sped.is_empty() { return }
+    let sped = std.mem.replace(mut s.sped, [])
+    // Always in the same order, also in a space that was saved in between.
+    sped.sort()
+    for i in sped {
+        let b = s.bodies[i.to_u64()]
+        if !b.alive || b.off || b.group != NONE || b.kind == .Fixed {
+            s.bodies[i.to_u64()].sped = false
+            continue
+        }
+        let (velocity, _) = after_forces(b, dt)
+        let c = b.first
+        while c != NONE {
+            let x = s.colliders[c.to_u64()]
+            if new_fat(s, x.fat, x.tight, false, velocity.scale(dt)) is .Some(fat) {
+                s.colliders[c.to_u64()].fat = fat
+                s.movers.move_to(x.leaf, fat)
+                s.moved.push(c)
+            }
+            c = x.next
+        }
     }
-    Placing { collider: i, frame, tight, fat }
+    sped.clear()
+    s.sped = move sped
 }
 
 /// Puts everything where the blocks found it lands.
@@ -537,6 +580,7 @@ priv fn put_body(mut s: Space, l: Landing) { put_one(mut s.bodies[l.body.to_u64(
 @inline
 priv fn put_one(mut b: BodyData, l: Landing) {
     b.fresh = false
+    b.sped = false
     b.velocity = l.velocity
     b.spin = l.spin
     b.moved = l.moved

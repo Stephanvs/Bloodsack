@@ -1,17 +1,24 @@
 /// The jobs for eight bodies at once against the same formulas for one body, written out plainly.
 namespace phys3
 
-/// How a body goes on turning when nothing touches it. Four midpoint steps keep the energy, and the
-/// momentum never changes.
-priv fn tumble_one(b: BodyData, momentum: math.Vec3, dt: f32) -> math.Quat {
-    let q = b.pose.rotation
-    let h = dt * 0.25
-    for _ in 0..4 {
+/// How a body goes on turning from the rotation `from` when nothing touches it. Midpoint steps keep the energy, and
+/// the momentum never changes.
+priv fn tumble_one(b: BodyData, from: math.Quat, momentum: math.Vec3, dt: f32, parts: u64) -> math.Quat {
+    let q = from
+    let h = dt / parts.to_f32()
+    for _ in 0..parts {
         let w = b.inv_inertia.turned(turn_matrix(q)).apply(momentum)
         let mid = b.inv_inertia.turned(turn_matrix(spin_by(q, w.scale(0.5 * h)))).apply(momentum)
         q = spin_by(q, mid.scale(h))
     }
     q
+}
+
+/// Its rotation halfway through a step, where the solver works.
+priv fn halfway_one(b: BodyData, dt: f32) -> math.Quat {
+    if !b.slender || !b.turns || b.time == 0.0 { return spin_by(b.pose.rotation, b.spin.scale(0.5 * dt)) }
+    let momentum = b.inertia.turned(turn_matrix(b.pose.rotation)).apply(b.spin).scale(1.0 / (b.time * b.time))
+    tumble_one(b, b.pose.rotation, momentum, 0.5 * dt, 2)
 }
 
 /// Bodies of many kinds with random motion: boxes, balls, some that may not turn, and some for which time
@@ -20,7 +27,7 @@ priv fn odd_crowd(mut rng: sack.Rng, count: u64) -> Space {
     let s = Space.new()
     s.config.sleeping = false
     for i in 0..count {
-        let shape = if i % 5 == 4 { Shape.ball(0.4) } else { Shape.box(math.Vec3.new(rng.range(0.2, 1.5), rng.range(0.2, 1.5), rng.range(0.2, 1.5))) }
+        let shape = if i % 5 == 4 { Shape.ball(0.4) } else if i % 5 == 3 { Shape.box(math.Vec3.new(rng.range(1.0, 2.0), 0.1, 0.1)) } else { Shape.box(math.Vec3.new(rng.range(0.2, 1.5), rng.range(0.2, 1.5), rng.range(0.2, 1.5))) }
         let body = Body {
             velocity: random_unit(mut rng).scale(rng.range(0.0, 5.0)), spin: random_unit(mut rng).scale(if i % 7 == 0 { 20.0 } else { rng.range(0.0, 3.0) })
             upright: i % 11 == 3, time: if i % 13 == 5 { 0.0 } else if i % 6 == 1 { 0.5 } else { 1.0 }, gravity: rng.range(0.0, 2.0), drag: rng.range(0.0, 1.0)
@@ -48,14 +55,16 @@ test "eight bodies at once get the mass, the forces and the spin that each gets 
         let (b, k) = (s.bodies[i], w.hefts[i])
         let (inv, spin) = (b.inv_inertia, b.spin)
         if !b.round && b.turns {
-            inv = b.inv_inertia.turned(turn_matrix(spin_by(b.pose.rotation, b.spin.scale(0.5 * dt))))
+            inv = b.inv_inertia.turned(turn_matrix(halfway_one(b, dt)))
             if b.time > 0.0 { spin = inv.apply(b.inertia.turned(turn_matrix(b.pose.rotation)).apply(b.spin)).scale(1.0 / (b.time * b.time)) }
         }
+        // Around the length of a slender body the same rounding makes a few hundred times as much.
+        let by: f32 = if b.slender { 0.002 } else { 0.00001 }
         let accel = plus(s.gravity.scale(b.gravity * b.time * b.time), b.force, b.inv_mass)
         assert k.body == i.to_u32() && k.inv_mass == b.inv_mass && k.tensor[6] == b.inv_mass && !k.held && !k.tied
-        for v in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { assert alike(tensor_of(k).apply(v), inv.apply(v), 0.00001) }
-        assert alike(front(w.motions[i].speed), b.velocity, 0.0) && alike(back(w.motions[i].speed), spin, 0.00001)
-        assert alike(front(k.pull), accel, 0.00001) && alike(back(k.pull), inv.apply(b.torque), 0.00001)
+        for v in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { assert alike(tensor_of(k).apply(v), inv.apply(v), by) }
+        assert alike(front(w.motions[i].speed), b.velocity, 0.0) && alike(back(w.motions[i].speed), spin, by)
+        assert alike(front(k.pull), accel, 0.00001) && alike(back(k.pull), inv.apply(b.torque), by)
         assert (k.slow[0] - 1.0 / (1.0 + h * b.drag * b.time)).abs() < 0.000001 && (k.slow[4] - 1.0 / (1.0 + h * b.spin_drag * b.time)).abs() < 0.000001
         assert w.motions[i].way == [0.0; 8] && w.motions[i].owed == [0.0; 8]
     }
@@ -90,10 +99,14 @@ test "eight bodies at once land where each lands alone" (seed: u64) {
             }
             let (rotation, spin) = (spin_by(b.pose.rotation, m.da), m.w)
             if !b.round && b.turns && m.w != math.Vec3.ZERO {
-                let half = turn_matrix(spin_by(b.pose.rotation, b.spin.scale(0.5 * dt)))
-                let momentum = b.inertia.turned(half).apply(m.w).scale(if b.time > 0.0 { 1.0 / (b.time * b.time) } else { 1.0 })
-                if !w.hefts[first + i].held { rotation = tumble_one(b, momentum, dt) }
+                let half = halfway_one(b, dt)
+                let momentum = b.inertia.turned(turn_matrix(half)).apply(m.w).scale(if b.time > 0.0 { 1.0 / (b.time * b.time) } else { 1.0 })
+                let slender = b.slender && b.time > 0.0
+                let there = if slender { tumble_one(b, half, momentum, 0.5 * dt, 2) } else { tumble_one(b, b.pose.rotation, momentum, dt, 4) }
+                if !w.hefts[first + i].held { rotation = there }
+                // The momentum stays. A slender body spins around its own axes as if it had tumbled there.
                 spin = b.inv_inertia.turned(turn_matrix(rotation)).apply(momentum)
+                if slender { spin = rotation.mul_vec3(there.conjugate().mul_vec3(b.inv_inertia.turned(turn_matrix(there)).apply(momentum))) }
             }
             if b.cornered { spin = capped(spin, MAX_TURN / dt) }
             assert alike(l.center, b.center.add(m.dx), 0.000001) && alike(l.velocity, m.v, 0.000001) && alike(l.spin, spin, 0.0001)
@@ -104,5 +117,38 @@ test "eight bodies at once land where each lands alone" (seed: u64) {
             assert l.rushed == (size(l.moved) + size(m.da) * b.reach > 0.5 * b.thickness)
         }
         first += n
+    }
+}
+
+@tag("eight")
+test "a slender body leaves a step with the energy that the solver gave it" (seed: u64) {
+    let rng = sack.Rng.seeded(40 + seed)
+    let s = Space.new()
+    for i in 0..64 {
+        let shape = Shape.box(math.Vec3.new(rng.range(1.0, 2.0), rng.range(0.05, 0.1), rng.range(0.05, 0.1)))
+        let _ = s.put(Body { spin: random_unit(mut rng).scale(rng.range(0.0, 20.0)) }, Collider { shape }, Pose { pos: math.Vec3.new(5.0 * i.to_f32(), 0.0, 0.0), rotation: random_turn(mut rng) })
+    }
+    let ids: Vec<Whereabouts> = []
+    for i in 0..64 { ids.push(Whereabouts { at: math.Vec3.ZERO, body: i.to_u32() }) }
+    let w = Worker {}
+    load_hefts(s, ids, 0, 64, mut w, STEP, STEP * 0.25)
+    for i in 0..64 {
+        // Something hits it, and turns it another way than it went. It also shoves the pose along.
+        let hit = random_unit(mut rng).scale(rng.range(0.0, 10.0))
+        let spin = back(w.motions[i].speed).add(tensor_of(w.hefts[i]).apply(hit))
+        w.motions[i].speed = row(math.Vec3.ZERO, capped(spin, 20.0))
+        w.motions[i].way = row(math.Vec3.ZERO, capped(spin, 20.0).scale(STEP))
+        w.hefts[i].held = i % 2 == 0
+    }
+    for k in 0..8 {
+        let out = land_eight(s, w, 8 * k, 8, STEP)
+        for i in 0..8 {
+            let (b, h) = (s.bodies[8 * k + i], w.hefts[8 * k + i])
+            let given = back(w.motions[8 * k + i].speed)
+            // Half the spin times the momentum, both times.
+            let before = given.dot(tensor_of(h).inverse().apply(given))
+            let after = out[i].spin.dot(b.inertia.turned(turn_matrix(out[i].rotation)).apply(out[i].spin))
+            assert after < 1.05 * before + 0.0001 && after > 0.95 * before - 0.0001
+        }
     }
 }

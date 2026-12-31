@@ -20,6 +20,7 @@ priv const ASIDE: f32 = 0.03
 /// Looks for neighbours of `s.moved[from..to]`.
 priv fn look_near(s: Space, mut w: Worker) {
     w.near.clear()
+    w.near.reserve(s.work.near_room)
     for i in w.from..w.to {
         let c = s.moved[i]
         if !s.colliders[c.to_u64()].alive { continue }
@@ -114,6 +115,7 @@ priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
     w.found.reserve(s.work.job_room)
     w.manifolds.reserve(2 * s.work.job_room)
     w.spots.reserve(64)
+    w.ahead.reserve(64)
     let keep = if s.last_dt > 0.0 { dt / s.last_dt } else { 0.0 }
     let sleepers = s.groups.len() > s.free_groups.len()
     let rooms: [f32; 32] = [0.0; 32]
@@ -149,7 +151,7 @@ priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
                 looked.stale = p.stale && (sleeps_now(s, a, p.body_a) || sleeps_now(s, b, p.body_b))
             }
             if sleepers && looked.count > 0 {
-                looked.closing = closing_of(s, w, p, first)
+                looked.closing = closing_of(s, w, p, first, dt)
                 // For the solver a sleeper is a wall. It would stop a car dead. So what is hit in this step wakes.
                 let closing = looked.closing.a - looked.closing.b
                 if looked.stale && closing > 0.0 && meets(s, w, first, closing, dt) {
@@ -164,19 +166,20 @@ priv fn find_contacts(s: Space, mut w: Worker, dt: f32) {
 }
 
 /// Where the two of a pair close in the fastest, at the contacts from number `first` on.
-priv fn closing_of(s: Space, w: Worker, p: Pair, first: u32) -> Closing {
+priv fn closing_of(s: Space, w: Worker, p: Pair, first: u32, dt: f32) -> Closing {
     let least = least_blow(s.config)
     let (ta, tb) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
     // Most pairs rest, and that is known without a look at the contacts.
     if size(ta.velocity.sub(tb.velocity)) + ta.whirl + tb.whirl <= least { return NO_CLOSING }
-    let (a, b) = (s.bodies[p.body_a.to_u64()], s.bodies[p.body_b.to_u64()])
+    let (_, spin_a) = after_forces(s.bodies[p.body_a.to_u64()], dt)
+    let (_, spin_b) = after_forces(s.bodies[p.body_b.to_u64()], dt)
     let out = NO_CLOSING
     let from = place_on(first)
     for k in from..w.manifolds.len() {
         let m = w.manifolds[k]
         for i in 0..m.count.to_u64() {
             let ra = m.points[i].ra
-            let (va, vb) = (m.normal.dot(a.velocity.add(a.spin.cross32(ra))), m.normal.dot(b.velocity.add(b.spin.cross32(ra.add(m.apart)))))
+            let (va, vb) = (m.normal.dot(ta.velocity.add(spin_a.cross32(ra))), m.normal.dot(tb.velocity.add(spin_b.cross32(ra.add(m.apart)))))
             if va - vb > upper(least, out.a - out.b) { out = Closing { at: first + (k - from).to_u32(), a: va, b: vb } }
         }
     }
@@ -194,8 +197,8 @@ priv fn meets(s: Space, w: Worker, first: u32, speed: f32, dt: f32) -> bool {
 priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f32) -> Looked {
     let (a, b) = (p.a.to_u64(), p.b.to_u64())
     let (ta, tb) = (s.work.trips[p.body_a.to_u64()], s.work.trips[p.body_b.to_u64()])
-    if !ta.awake { ta = went_of(s.bodies[p.body_a.to_u64()], false) }
-    if !tb.awake { tb = went_of(s.bodies[p.body_b.to_u64()], false) }
+    if !ta.awake { ta = went_of(s.bodies[p.body_a.to_u64()], false, dt) }
+    if !tb.awake { tb = went_of(s.bodies[p.body_b.to_u64()], false, dt) }
     w.spots.clear()
     let margin = if p.sensor { 0.0 } else { pair_margin(s.config.margin, ta, tb, dt) }
     // A pair without contacts is looked at a little wider, to leave it alone for a while.
@@ -220,6 +223,12 @@ priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f
         }
         w.spots.truncate(kept)
     }
+    if ta.flat || tb.flat {
+        // Thin things see further ahead than others. Out there only what they really meet counts.
+        let near = std.f32.INFINITY
+        for x in w.spots { near = lower(near, x.gap) }
+        if near > usual_margin(s.config.margin, ta, tb, dt) && misses(s, mut w, p, ta, tb, margin, dt) { return none }
+    }
     let before = w.manifolds.len()
     let near = gather(mut w.spots, !s.colliders[a].solid.kind.is_ground(), s.colliders[a].frame, ta.center, tb.center, s, p, mut w.manifolds)
     if !p.stale { for k in before..w.manifolds.len() { remember(mut w.manifolds[k], s, p, keep) } }
@@ -230,6 +239,50 @@ priv fn look_at(s: Space, mut w: Worker, p: Pair, none: Looked, dt: f32, keep: f
     let wakes = near <= TOUCH_GAP
     // A sleeper is left alone until the gap may be used up, and no longer.
     Looked { count, wakes, stale: !wakes, room: std.f32.clamp(near - TOUCH_GAP, 0.0, CARRY), ..none }
+}
+
+/// Whether two that come fast and do not touch yet fly past each other. A contact is a plane through the nearest point,
+/// and what flies past an edge would stop dead at that plane in mid air. It trusts that both go straight on, so it is
+/// only asked where nothing but `Went.flat` looks. See SOLVER.md.
+///
+/// Along a straight way the distance between two convex shapes falls until they are closest, and then it rises. So the
+/// second goes on until the gap should be closed, and looks again. When nothing is there, there is nothing to hit.
+priv fn misses(s: Space, mut w: Worker, p: Pair, ta: Went, tb: Went, margin: f32, dt: f32) -> bool {
+    let (a, b) = (p.a.to_u64(), p.b.to_u64())
+    let time = sight(s.config, dt)
+    let way = into_local(s.colliders[a].frame.axes, tb.velocity.sub(ta.velocity)).scale(time)
+    let (gap, first) = arrival(w.spots, way)
+    // An end that whirls may still come around.
+    let touch = TOUCH_GAP + (ta.whirl + tb.whirl) * time
+    // Most pairs touch, or they do not get there as far as the solver looks, and then the plane stops nobody.
+    if gap <= touch || first >= 1.0 { return false }
+    let place = s.colliders[b].frame.of_in(s.colliders[a].frame)
+    let gone = first
+    for _ in 0..8 {
+        w.ahead.clear()
+        let there = Frame { pos: place.pos.add(way.scale(gone)), ..place }
+        if s.colliders[a].solid.kind.is_ground() {
+            collide_ground(s.lib, s.colliders[a].solid, s.colliders[b].solid, there, margin, mut w.ahead)
+        } else {
+            collide_convex(s.lib, s.colliders[a].solid, s.colliders[b].solid, there, margin, mut w.ahead)
+        }
+        let (left, more) = arrival(w.ahead, way)
+        if left <= touch { return false }
+        gone += more
+        if gone >= 1.0 { return true }
+    }
+    false
+}
+
+/// The smallest gap of these spots, and after what share of `way` the first of them is closed.
+priv fn arrival(spots: Vec<Spot>, way: math.Vec3) -> (f32, f32) {
+    let (gap, first) = (std.f32.INFINITY, std.f32.INFINITY)
+    for x in spots {
+        gap = lower(gap, x.gap)
+        let closes = -x.normal.dot(way)
+        if closes > 0.0 { first = lower(first, upper(x.gap, 0.0) / closes) }
+    }
+    (gap, first)
 }
 
 @inline
@@ -290,15 +343,31 @@ priv fn carried(m: Manifold, a: Went, b: Went, round: bool, keep: f32) -> Manifo
     out
 }
 
-/// How far ahead to look for contacts: more for bodies that rush at each other, so that they meet
-/// at the surface and not inside it.
-priv fn pair_margin(least: f32, a: Went, b: Went, dt: f32) -> f32 {
-    let thin = if a.thickness == 0.0 { b.thickness } else if b.thickness == 0.0 { a.thickness } else { lower(a.thickness, b.thickness) }
+/// Half of how thick something may be that can jump right into another thing in one step, in metres.
+priv const THIN: f32 = 0.06
+
+/// The thickness of the thinner one of the two, as far as they have any.
+@inline
+priv fn thinner(a: Went, b: Went) -> f32 { if a.thickness == 0.0 { b.thickness } else if b.thickness == 0.0 { a.thickness } else { lower(a.thickness, b.thickness) } }
+
+/// How far ahead things look that are not flat: more for bodies that rush at each other, so that they meet at the
+/// surface and not inside it.
+priv fn usual_margin(least: f32, a: Went, b: Went, dt: f32) -> f32 {
     let way = (size(b.velocity.sub(a.velocity)) + a.whirl + b.whirl) * dt
     // A fast body alone may go deeper: the sweep stops it at the level. Stopping one limb of a ragdoll
     // that way would tear it off, so jointed bodies see all of their way, and the solver stops them
     // together.
-    least + if a.jointed || b.jointed { lower(way, 0.5) } else { lower(way, 0.25 * thin) }
+    least + if a.jointed || b.jointed { lower(way, 0.5) } else { lower(way, 0.25 * thinner(a, b)) }
+}
+
+/// How far ahead to look for contacts.
+priv fn pair_margin(least: f32, a: Went, b: Went, dt: f32) -> f32 {
+    if a.jointed || b.jointed || !(a.flat || b.flat) { return usual_margin(least, a, b, dt) }
+    let (line, whirl) = (size(b.velocity.sub(a.velocity)) * dt, (a.whirl + b.whirl) * dt)
+    // Plates, planks and rods would jump right into each other, and never find out again. They see the way that they
+    // go, but not the circle in which they whirl: far ahead of an end that whirls a contact means nothing. A small
+    // ball does not look that far, or a bullet would also wake what stands behind the thing that it hits.
+    least + lower(line, 0.5) + lower(whirl, 0.25 * thinner(a, b))
 }
 
 /// Sorts the spots into manifolds by their normal. Two convex shapes have only `one`. Returns the smallest
@@ -324,7 +393,7 @@ priv fn gather(mut spots: Vec<Spot>, one: bool, fa: Frame, ca: math.Vec3, cb: ma
         }
         let m = Manifold {
             normal: into_world(fa.axes, normal), apart: ca.sub(cb), count: 0, points: [NO_POINT; 4], rub: math.Vec3.ZERO, twist: 0.0, roll: math.Vec3.ZERO
-            pushed: false, fast: 0.0, fast_point: 0
+            pushed: false, load: 0.0, fast: 0.0, fast_point: 0
         }
         let picked = if end - start <= 8 { pick_of_eight(spots, start, end, normal) } else { pick_four(spots, start, end, normal) }
         // With four or fewer there is no choice. With more, last step's choice comes first.
@@ -385,6 +454,7 @@ priv fn pick_of_eight(spots: Vec<Spot>, from: u64, to: u64, n: math.Vec3) -> ([u
         out[count] = from + lane_of(-area, -less)
         count += 1
     }
+    if count == 3 && to - from > 3 { return fourth(spots, from, to, n, out) }
     (out, count)
 }
 
@@ -444,6 +514,31 @@ priv fn pick_four(spots: Vec<Spot>, from: u64, to: u64, n: math.Vec3) -> ([u64; 
     if less < -narrow {
         out[count] = right
         count += 1
+    }
+    if count == 3 && to - from > 3 { return fourth(spots, from, to, n, out) }
+    (out, count)
+}
+
+/// The spot furthest outside of the first three of `out`, when there is one. It is called for when all spots lie on one
+/// side of the line between the first two, so that this line is a side of the patch and does not go across it.
+///
+/// Two planks that cross at a small angle touch in such a patch, a narrow rhombus. On three of its corners the middle of
+/// a plank is right on the edge between two of them, and any push rolls it. The four come back in the order that
+/// `spread` counts on.
+priv fn fourth(spots: Vec<Spot>, from: u64, to: u64, n: math.Vec3, three: [u64; 4]) -> ([u64; 4], u64) {
+    let (a, b, c) = (three[0], three[1], three[2])
+    let (pa, pb, pc) = (spots[a].at, spots[b].at, spots[c].at)
+    let around = if pb.sub(pa).cross32(pc.sub(pa)).dot(n) > 0.0 { n } else { n.neg() }
+    let (out, count) = (three, 3u64)
+    // A sliver narrower than a millimetre adds nothing.
+    let most = 0.001 * size(pb.sub(pa))
+    for i in from..to {
+        let past_bc = -pc.sub(pb).cross32(spots[i].at.sub(pb)).dot(around)
+        let past_ca = -pa.sub(pc).cross32(spots[i].at.sub(pc)).dot(around)
+        if upper(past_bc, past_ca) <= most { continue }
+        most = upper(past_bc, past_ca)
+        out = if past_bc > past_ca { [b, c, a, i] } else { [a, c, b, i] }
+        count = 4
     }
     (out, count)
 }
@@ -546,5 +641,6 @@ priv fn remember(mut m: Manifold, s: Space, p: Pair, keep: f32) {
     }
     m.rub = was.rub.scale(keep)
     m.twist = was.twist * keep
+    m.load = was.load
     m.roll = was.roll.scale(keep)
 }

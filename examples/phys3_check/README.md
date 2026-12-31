@@ -21,9 +21,12 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 | F5 | A machine of all joints for a minute, and people who fall down stairs with their limits within a degree | `-k F5` |
 | F6 | Seams, stairs, walls and corners. Slopes and lifts are in `engine/phys3/mover_tests.blood` | `-k F6`, `--tag mover` |
 | F7 | The same answers on many threads, while bodies come and go. Sleep and wake are in `engine/phys3/physics_tests.blood` | `-k F7` |
+| Races | `sh examples/phys3_check/races.sh` runs every test with the tag `threads` under the thread sanitizer, after two controls that prove it would see a race. Needs Linux and Clang's sanitizer library | `races.sh`, `threads_tests.blood` |
+| Towers | Thirty crates, and ten under the weight of a hundred, stand with no setting, on one thread and on many | `--tag tower` |
 | F8 | `python examples/phys3_check/measure.py rain --threads` | `speed.blood` |
 | F9 | 100,000 steps twice, 10,000 bodies that come and go, and steps without new memory | `-k F9` |
-| F10 | `blood run --release phys3_check.view.main`, in a window | `view.blood`, `pictures/` |
+| F10 | `blood run --release phys3_check.witness.main` plays ten minutes in a window and gives a verdict. `phys3_check.witness.headless.main` does the same without a window | `witness.blood`, `--tag witness` |
+| Laws | What holds after every step, in chance scenes that try to break it | `engine/phys3/laws_tests.blood` |
 
 ## Measures
 
@@ -34,6 +37,10 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 - `blood bench examples/phys3_check` times a pile of a thousand boxes.
 
 ## On a screen
+
+`blood run --release phys3_check.witness.main` is a walk of ten minutes that needs nobody: over hills, up the stairs, across a gap on a moving platform, down a ramp, up with a lift, and through crates and people who fall. It saves a picture for every minute in `.blood/witness`. At the end it says how deep the walker ever was in the ground, a step or a platform, and for how long it got stuck. The exit code is 1 when that is too much. The arrows take over, Space jumps, and V shows the points that press. `blood run --release phys3_check.witness.headless.main` walks the same way without a window, in about half a minute.
+
+![Among the crates and the people](pictures/witness.png)
 
 `blood run --release phys3_check.view.main` shows hills, a tower, a car, falling people and a walk among them. Arrows walk, Space jumps, C crouches, S slows time. Hands off, it plays by itself.
 

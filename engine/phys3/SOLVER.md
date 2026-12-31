@@ -45,7 +45,27 @@ A contact gives way by `load / (mass * omega^2)`, where `omega` is its frequency
 
 Stiffer is better up to a limit. When the frequency of a contact goes above a third of the substep rate, stacks of four and five boxes start to rock by themselves and never stop. `Config.contact_hertz` is therefore capped at 0.2071 of the substep rate, which is 49.7 Hz with 4 substeps. The table above was measured at 48 Hz.
 
-A tower of twenty boxes is near the point where such springs let it buckle. With 4 substeps its top sways by up to 26 cm and does not come to rest within a minute. With 8 substeps it stands, overlaps by 1 mm, and is back in its place to a millimetre after a minute. Use `space.config.substeps = 8` for more than a dozen heavy things on each other. Contacts that become stiffer under load were tried as well. They made towers fall, because a contact that gives way no further also stops pushing a leaning tower back.
+A tower of twenty boxes is near the point where such springs let it buckle. With 4 substeps its top sways by up to 26 cm and does not come to rest within a minute. With 8 substeps it stands, overlaps by 1 mm, and is back in its place to a millimetre after a minute. The next section says what a space does about it by itself.
+
+## Towers and heavy loads
+
+A soft contact gives way by the force on it over the mass it holds and the square of its frequency. The lowest crate of a tower carries all the others with a spring made for one. So a tall tower sinks into itself and leans, and light crates under something heavy are pressed flat. A newcomer saw that, and had to find `substeps` to cure it.
+
+**What does not help.** Stiffer springs for loaded contacts alone, with the same substeps: every tower rocks, and most fall. More substeps with stiffer springs for all: towers stand, and heaps rock for ever, because each small change of a contact now meets a stiff spring. With 8 substeps 13 of 36 bowls of mixed shapes came to rest, and with 4 it was 35.
+
+**What does.** Each contact remembers how far its load would press it in. When that is 3 mm, the things around it take twice the substeps, and at 10 mm four times. Those are all that touch each other there, directly or through others. They get a block of their own, which shares no body with another one, and up to 1,024 of them can. When there are more, or when the space has joints, the whole space takes more. Only then can a spring be stiff without rocking, and only the contacts that carry much get such a spring, as stiff as their own load asks for. The load counts slowly, and at first only between bodies that hardly move against each other, so that a heap that lands does not ask for help.
+
+Twenty-four towers each, 20 seconds, with crates of 300 kg that stand up to a centimetre beside each other, and with no setting:
+
+| Tower | Before: fell | Now: fell | Now: sinks at most, mm |
+|---|---|---|---|
+| 20 crates | 0 of 8, sinks 4.1 mm | 0 | 1.1 |
+| 30 crates | 4 of 8 | 0 | 2.1 |
+| 20 crates under the weight of 10 | 0 of 8, sinks 6.2 mm | 0 | 2.1 |
+| 3 crates under the weight of 100 | 0 of 8, sinks 23.9 mm | 0 | 4.2 |
+| 10 crates under the weight of 100 | 8 of 8 | 0 | 8.0 |
+
+**What it costs.** Nothing for a pile of 300 boxes or for towers of five, which end in the same bits as without it. In a rain of 5,000 boxes the solver does 1.2 percent more. A tower of 20 crates takes 18 microseconds a step where it took 13. A deep heap of 1,000 boxes does carry much: its solver does a little more than twice the work on average. When a strained contact lies between two blocks, or when the space has joints, all of the space goes along.
 
 ## Joints
 
@@ -85,13 +105,13 @@ Three defects were found by asking why a pile would not fall asleep. Each looked
 
 - **Points that change their identity.** Two turned boxes meet in up to eight points, and a manifold holds four. A fresh choice in every step flips between equals and loses the stored impulses. A manifold now keeps its four points while they still exist and still cover the area.
 - **Three names for one contact.** On rolling ground the triangle's face, the box's face and a pair of edges are nearly equally good. When the box leans less than 25 degrees from the triangle, the contact is now always the triangle's face.
-- **Impulses at two places.** The solver holds contact arms still during a step while the bodies move on. Each impulse between two moving bodies now gets the arm it really has, which keeps the pair's angular momentum to about 0.01 percent in hard collisions.
+- **Impulses at two places.** The solver holds contact arms still during a step while the bodies move on. Each impulse between two moving bodies now gets the arm it really has, which keeps the pair's angular momentum to about 0.01 percent in hard collisions. A pair with a plank, a pole or a spear is left out, because they can begin to whirl within a step. Two rods of 90 cm that meet at 3 m/s lose 1.9 percent of it in the median and 8 at worst, and at 12 m/s 5.6 and 29. A rod and a box lose half a percent at 12 m/s.
 
 A fourth cause lies in no single part. Pushing out an overlap lifts a box a little, and on a bump that feeds a rocking of a few millimetres at 6 to 9 cm a second, forever. A body therefore also counts as still when it stays within 8 mm of one place and moves slower than three times `Config.sleep_below`.
 
 ## What has to hold whatever happens
 
-A space remembers much from step to step: impulses, contacts, who sleeps. All of that only saves work. So a step has to end almost the same in a space that has forgotten everything. `laws_tests.blood` holds the code to that and to four more laws, in chance scenes where things are thrown, frozen, taken apart and made heavier. Each of these faults broke one of them:
+A space remembers much from step to step: impulses, contacts, who sleeps. All of that only saves work. So a step has to end almost the same in a space that has forgotten everything. `laws_tests.blood` holds the code to that and to five more laws, in chance scenes where things are thrown, frozen, taken apart and made heavier. Each of these faults broke one of them:
 
 | Fault | What a player saw |
 |---|---|
@@ -102,9 +122,27 @@ A space remembers much from step to step: impulses, contacts, who sleeps. All of
 | A frozen body kept its number in a neighbouring block | Crates sank into frozen ones, and strangers were pushed. Only with more than 320 awake bodies |
 | When the cut of two faces left nothing, the shapes counted as 3 cm apart | Two boxes sank into each other for some steps, corner to corner. Of rocks that overlapped by a few millimetres, one pair in 120 had no contact |
 | Some rocks were not closed | One hull in 20,000 had a corner a metre outside one of its faces |
+| A body did not know what slept on it | `Space.pushes` of a plate was empty, and that of the crate on it was not |
 
 - **A blow wakes in time.** What will be hit within a step wakes before the solver starts. It then meets its neighbours in the same step, and the blow goes on, also through joints. What is hit moves on together with what hit it, with the momentum that the two had and in the same direction. So the speed falls with the mass that moves, and each gap takes its time. In a row of crates a centimetre apart, one that comes with 3 m/s wakes the first three, and one with 12 m/s the first six. A bullet, a pebble and a football that hit a stack of four in a level of 256 crates wake 4, 4 and 8 of them. A blow is followed through at most eight bodies that were awake already. Something beyond the margin of 2 cm is not seen in that step, whether it sleeps or not.
 - **The exact distance has the last word.** When the cut of two faces leaves nothing, the distance by Gilbert, Johnson and Keerthi decides. Two shapes without a contact are further apart than the margin.
+- **What is slender needs more care.** A rod of 1.8 m that is 6 cm thick turns 450 times as easily around its length as across it. A small angle between the pose that the solver works with and the one that the spin is read in then becomes a huge spin, and that is energy from nothing. Such a body is turned halfway through the step by tumbling, the solver gets its tensor and its arms there, and it tumbles on from there. And in a pair with a slender one each body keeps the arm that it has when the step begins, because a hit can make it whirl within the step. That costs the pair a little angular momentum.
+
+  | | Before | Now |
+  |---|---|---|
+  | Heaps of 120 rods that throw one faster than 20 m/s, where a fall gives 14 | 26 of 48, up to 500 m/s | 1 of 48, 38 m/s |
+  | A round rod at 28 m/s crosses one that rests: it leaves faster than it came | 25 of 1,500 | 0 |
+  | The same, more than twice as fast | 4 of 1,500 | 0 |
+  | A spear at 14 m/s hits a fixed plate with its point: more than twice as fast | 2 of 1,500 | 7 of 1,500 |
+
+  So a little energy still comes from nothing. The spear has reached the limit of spin, and gains in free flight there.
+- **Each body is pushed on its own surface.** A contact stores one point, halfway between the two surfaces. When it is seen 20 cm ahead, that point is 10 cm outside of a rod that is 6 cm thick, and friction with such an arm spins the rod ever faster. So the solver gives each body the place on its own surface, and counts the way between the two as slip.
+- **A patch keeps its four corners.** Two planks that cross at a small angle touch in a narrow rhombus. When only three of its corners counted, the middle of a plank was right on the edge between two of them, and a pile of six such planks fell over. Now its top moves 3 mm in eight seconds. A pile of twelve stands at 2 of 10 angles with the usual four substeps. With `Config.substeps` at 8 it stands at all of them, and before it stood at 4.
+- **Thin things look their whole way ahead.** A plate of 5 cm that falls with 14 m/s goes 23 cm in a step. It used to jump right into another one, and the two then pushed each other along. A spear of 5 cm still gets up to twice as fast as a fall makes it. A small ball or a bullet does not look that far, because it would see what stands behind the thing that it hits. What the game speeds up between two steps, by a kick, a force or `set_velocity`, looks along its new way at once.
+- **Known: a plate that spins fast can gain by a hit.** In free flight at 14 m/s, with both spinning at 30 radians a second, the energy grows by more than 2 percent in 11 of 600 hits of two plates, by 10 percent at worst, and in 22 of 600 of a plate and a box, by 42 percent at worst. Before, it was none, because plates jumped into each other instead. At 10 radians a second there is none.
+- **Known: a long wall that may not sleep rocks.** Two walls of 60 bricks a layer, six layers high, with half a brick hanging over at the ends, move at up to 30 centimetres a second after 20 seconds with four substeps, before and now. When they may sleep, they come to rest. With three layers they lie still.
+- **Known: a row of thin plates can change places.** Six plates 4 to 8 cm thick stand 4 to 22 mm apart, and a ball that is 33 to 67 times as heavy hits the first. In 84 of 240 rows some end behind each other when they are awake, and in 81 when they sleep. It was 56 and 47 before. With 16 substeps it is 42 and 42. So four substeps are too few for such a chain.
+- **Known: what flies past an edge can be stopped.** A contact is a plane through the nearest point, and what passes an edge within 2 to 3 cm crosses that plane without ever touching the thing. A ball at 10 m/s, 5 mm beside the edge, stops there in mid air. A repair that asked whether the two really meet let lively things pass into each other, when something else turned one of them in the same step. It comes back together with the bounce. Only for the part of the way that nothing but thin things see is it in use.
 - **Energy is no such law.** When two tons run into a light crate at 12 m/s, four substeps make up to a tenth more of it in one step. That hides every fault. With 16 substeps the sum of it is ten times smaller.
 
 ## What chance does to these numbers

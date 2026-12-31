@@ -129,11 +129,13 @@ priv struct WideBody {
     priv time: simd<f32, 8>
     /// Above 0 for a body whose inertia differs from axis to axis, and which may turn.
     priv wobbles: simd<f32, 8>
+    /// Above 0 for a slender one among those whose time goes on.
+    priv slender: simd<f32, 8>
 }
 
 priv fn wide_bodies(bodies: [BodyData], at: [u64; 8]) -> WideBody {
     let (qx, qy, qz, qw) = (NO_LANES, NO_LANES, NO_LANES, NO_LANES)
-    let (spin, inertia, inv, time, wobbles) = (NO_EIGHT3, NO_EIGHT6, NO_EIGHT6, NO_LANES, NO_LANES)
+    let (spin, inertia, inv, time, wobbles, slender) = (NO_EIGHT3, NO_EIGHT6, NO_EIGHT6, NO_LANES, NO_LANES, NO_LANES)
     for i in 0..8 {
         let b = bodies[at[i]]
         qx[i] = b.pose.rotation.x
@@ -145,10 +147,11 @@ priv fn wide_bodies(bodies: [BodyData], at: [u64; 8]) -> WideBody {
         put6(mut inv, i, b.inv_inertia)
         time[i] = b.time
         wobbles[i] = if !b.round && b.turns { 1.0 } else { 0.0 }
+        slender[i] = if b.slender && b.turns && b.time > 0.0 { 1.0 } else { 0.0 }
     }
     WideBody {
         rotation: WideQuat { x: wide1(qx), y: wide1(qy), z: wide1(qz), w: wide1(qw) }, spin: wide3(spin)
-        inertia: wide6(inertia), inv_inertia: wide6(inv), time: wide1(time), wobbles: wide1(wobbles)
+        inertia: wide6(inertia), inv_inertia: wide6(inv), time: wide1(time), wobbles: wide1(wobbles), slender: wide1(slender)
     }
 }
 
@@ -176,8 +179,7 @@ priv fn load_hefts(s: Space, ids: [Whereabouts], from: u64, to: u64, mut w: Work
         }
         // The tensor is held still for the step, as it will be halfway through. The angular momentum
         // decides the spin, so the solver starts from what the body really has.
-        let half = wide_matrix(spun(b.rotation, scale3(b.spin, all8(0.5 * dt))))
-        let turned = turned6(b.inv_inertia, half)
+        let turned = turned6(b.inv_inertia, wide_matrix(halfway(b, dt)))
         let wobbles = b.wobbles > zero
         let inv = Wide6 {
             xx: choose(wobbles, turned.xx, b.inv_inertia.xx), yy: choose(wobbles, turned.yy, b.inv_inertia.yy), zz: choose(wobbles, turned.zz, b.inv_inertia.zz)
@@ -194,7 +196,7 @@ priv fn load_hefts(s: Space, ids: [Whereabouts], from: u64, to: u64, mut w: Work
         let turn = one / (one + all8(h) * wide1(spin_drag) * b.time)
         let speeds = eight_rows(wide3(velocity), zero, spin, zero)
         let pulls = eight_rows(accel, zero, turn_accel, zero)
-        let tensors = eight_rows(Wide3 { x: inv.xx, y: inv.yy, z: inv.zz }, inv.xy, Wide3 { x: inv.xz, y: inv.yz, z: wide1(mass) }, zero)
+        let tensors = eight_rows(Wide3 { x: inv.xx, y: inv.yy, z: inv.zz }, inv.xy, Wide3 { x: inv.xz, y: inv.yz, z: wide1(mass) }, b.slender)
         let (lines, turns) = (tight1(line), tight1(turn))
         for i in 0..n {
             w.motions.push(Moving { speed: speeds[i] })
@@ -207,11 +209,24 @@ priv fn load_hefts(s: Space, ids: [Whereabouts], from: u64, to: u64, mut w: Work
     }
 }
 
-/// `tumble` for eight.
-priv fn tumbled(b: WideBody, momentum: Wide3, dt: f32) -> WideQuat {
-    let q = b.rotation
-    let h = dt * 0.25
-    for _ in 0..4 {
+/// The rotation halfway through a step, for which the solver gets the tensor. A long rod that spins does not go on
+/// around the same axis: it tumbles. Turned any other way, its momentum would mean another spin there, and along the
+/// rod that is a few hundred times as fast.
+@inline
+priv fn halfway(b: WideBody, dt: f32) -> WideQuat {
+    let turned = spun(b.rotation, scale3(b.spin, all8(0.5 * dt)))
+    let slender = b.slender > all8(0.0)
+    if !slender.any() { return turned }
+    let momentum = scale3(apply_turned3(b.inertia, wide_matrix(b.rotation), b.spin), choose(slender, all8(1.0) / (b.time * b.time), all8(1.0)))
+    choose4(slender, tumbled(b, b.rotation, momentum, 0.5 * dt, 2), turned)
+}
+
+/// How bodies go on turning from the rotation `from` when nothing touches them, in `parts` parts. The momentum stays,
+/// and so does the energy.
+priv fn tumbled(b: WideBody, from: WideQuat, momentum: Wide3, dt: f32, parts: u64) -> WideQuat {
+    let q = from
+    let h = dt / parts.to_f32()
+    for _ in 0..parts {
         let w = apply_turned3(b.inv_inertia, wide_matrix(q), momentum)
         let mid = apply_turned3(b.inv_inertia, wide_matrix(spun(q, scale3(w, all8(0.5 * h)))), momentum)
         q = spun(q, scale3(mid, all8(h)))
@@ -250,16 +265,33 @@ priv fn land_eight(s: Space, w: Worker, first: u64, n: u64, dt: f32) -> [Landing
     // Angular momentum is what lasts. The spin follows from it at the new rotation.
     let wobbles = b.wobbles * dot3(spin, spin) > zero
     if wobbles.any() {
-        let half = wide_matrix(spun(b.rotation, scale3(b.spin, all8(0.5 * dt))))
+        let half = halfway(b, dt)
         let slow = choose(b.time > zero, all8(1.0) / (b.time * b.time), all8(1.0))
-        let momentum = scale3(apply_turned3(b.inertia, half, spin), slow)
+        let momentum = scale3(apply_turned3(b.inertia, wide_matrix(half), spin), slow)
         let free = choose(wobbles, all8(1.0) - wide1(held), zero) > zero
         if free.any() {
-            let q = tumbled(b, momentum, dt)
+            let q = tumbled(b, b.rotation, momentum, dt, 4)
             rotation = choose4(free, q, rotation)
             turned = choose3(free, wide_turn(mul4(q, WideQuat { x: -b.rotation.x, y: -b.rotation.y, z: -b.rotation.z, w: b.rotation.w })), turned)
         }
-        spin = choose3(wobbles, apply_turned3(b.inv_inertia, wide_matrix(rotation), momentum), spin)
+        let slender = b.slender > zero
+        if slender.any() {
+            // From where the solver found its spin, a slender one tumbles on for the other half.
+            let q = tumbled(b, half, momentum, 0.5 * dt, 2)
+            let there = wide_matrix(q)
+            let alone = choose(slender, all8(1.0) - wide1(held), zero) > zero
+            rotation = choose4(alone, q, rotation)
+            turned = choose3(alone, wide_turn(mul4(q, WideQuat { x: -b.rotation.x, y: -b.rotation.y, z: -b.rotation.z, w: b.rotation.w })), turned)
+            // A contact may have turned it another way. It spins around its own axes all the same. If its momentum
+            // stayed instead, that would mean a far quicker spin around its length, and energy from nothing.
+            let own = apply_turned3(b.inv_inertia, there, momentum)
+            let around = Wide3 { x: dot3(there.x, own), y: dot3(there.y, own), z: dot3(there.z, own) }
+            let r = wide_matrix(rotation)
+            let kept = apply_turned3(b.inv_inertia, r, momentum)
+            spin = choose3(wobbles, choose3(slender, plus3(plus3(scale3(r.x, around.x), r.y, around.y), r.z, around.z), kept), spin)
+        } else {
+            spin = choose3(wobbles, apply_turned3(b.inv_inertia, wide_matrix(rotation), momentum), spin)
+        }
     }
     let all = center.x + center.y + center.z + rotation.x + rotation.y + rotation.z + rotation.w
         + velocity.x + velocity.y + velocity.z + spin.x + spin.y + spin.z
