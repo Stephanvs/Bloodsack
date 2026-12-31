@@ -41,7 +41,22 @@ blood run --release liquid_check.main -- empty
 blood run --release liquid_check.main -- speed
 ```
 
-`vulkan` selects the engine's own backend. `compare` uses the repository tolerance: at most one pixel in 1000 differs by more than 6/255. The example's picture is [here](../../examples/liquid_check/pictures/pool.png). Hardware agreement and the repeated costs are recorded below after the implementation commit.
+`vulkan` selects the engine's own backend. `compare` uses the repository tolerance: at most one pixel in 1000 differs by more than 6/255. The example's picture is [here](../../examples/liquid_check/pictures/pool.png).
+
+Measured on Windows with an RTX 3090 at code revision `9b77000dcd97b17ab2fba04008374fb49b1dda6c5be426e593f13d7a75711c9c`. Each backend checked 768 cells after 120 steps in four cases. The maximum difference from the CPU reference was 6.855e-7 metres on Direct3D 12 and 6.557e-7 metres on owned Vulkan; relative volume error was 3.266e-7 on both. Rest stayed exact, and the one-second free-fall error was 1.164e-6 metres. All four presets agreed across backends: each 960 by 640 image had zero of 614,400 pixels beyond 6/255, with a largest channel difference of 2/255. An empty liquid layer kept the same pass list and all 38,400 pixels on each backend.
+
+Costs in milliseconds, median and range of three samples, under the shared GPU scheduler. The scene has one pool, pour and crate, 40 by 40 cells, four simulation substeps and a 960 by 640 picture:
+
+| Work | Direct3D 12 | Owned Vulkan |
+|---|---:|---:|
+| CPU fixed step, including phys3 | 0.0083 (0.0076..0.0102) | 0.0072 (0.0071..0.0077) |
+| Record one liquid step | 0.0576 (0.0559..0.0674) | 0.0442 (0.0431..0.0461) |
+| Submit and wait for one liquid step | 0.0310 (0.0299..0.0313) | 0.0263 (0.0243..0.0446) |
+| Submit and wait per rendered frame | 0.8989 (0.8928..0.9038) | 1.2667 (0.8372..1.5035) |
+
+There are 60 warm rendered frames. Each simulation sample is the median of five empty-list/64-step pairs, with pair order alternating, after 20 warm steps. Recording and submission intervals have the matching empty-list interval subtracted, then are divided by 64. Each CPU sample warms a cloned pond for 720 further fixed steps and measures 240, including steady-state eviction of visual history. Each render sample records the whole frame eight times in one list and subtracts an empty submission. It adds no new simulation orders; the simulation cost is listed separately. Submission-and-wait intervals are wall-clock measurements, not GPU timestamps. Vulkan frame costs varied substantially in these samples; the range is retained. The renderer's recording time is outside its frame interval.
+
+The focused CPU suite passed 160 tests across `gpu`, `liquid`, `render` and the example, followed by two frame-contract tests after uniform cleanup and two snapshot/history tests after the final history change. The deliberate conservation, rest, gravity and history-allocation faults were caught. The private-card-state and world-entity compiler refusals passed. Full repository verification remains pending in CI. Native Direct3D 12 and owned Vulkan were exercised; generated WGSL is not a claim of tested liquid rendering in a browser.
 
 The solver uses the virtual-pipe height-field model with a shared-face outgoing limiter. No source was copied from Bones. Its full 3D APIC solver was read as design context.
 
