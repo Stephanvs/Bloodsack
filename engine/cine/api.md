@@ -72,6 +72,8 @@ pub struct Live2 {
     /// The camera that is live. `None` without cameras, and while a timeline runs.
     pub cam: Option<sack.Id> = .None
     pub scripted: bool = false
+    /// The last step in which the picture is that of a film: see `HOLDS`.
+    pub film: u64 = 0
     /// The view without shakes, now and one step ago.
     pub base: View2 = View2 {}
     pub was: View2 = View2 {}
@@ -92,6 +94,8 @@ pub struct Live3 {
     /// The camera that is live. `None` without cameras, and while a timeline runs.
     pub cam: Option<sack.Id> = .None
     pub scripted: bool = false
+    /// The last step in which the picture is that of a film: see `HOLDS`.
+    pub film: u64 = 0
     /// The view as if there were no walls, now and one step ago.
     pub open: View3 = View3 {}
     pub open_was: View3 = View3 {}
@@ -154,13 +158,18 @@ pub fn settle3(mut live3: Live3, mut sight: Sight, mut feel: Feel, time: sack.Ti
 
 /// Hands the live 2D view to the engine. Call it from `late_update`.
 ///
+/// **A film borrows `cx.camera` for each picture.** `draw` finds the view of the film there, and every other hook the camera of the game, which
+/// goes on. So what the game says of its camera during a film counts, and the picture after the film is where the game would be without it.
+/// `cx.seen_camera()` is the view of the film meanwhile. A `Cam2` of the game's own that is on stands in `cx.camera` for good.
+///
 /// Shakes and kicks lie on top of it as `camera.nudge`, so the pointer and the game see a camera that stands still, and somebody who
 /// wishes less motion sees it too.
-pub fn show2(live2: Live2, mut camera: sack.Camera2)
+pub fn show2(live2: Live2, mut views: sack.Views, time: sack.Time)
 
 /// Shows the 3D picture through the live view, without shakes and kicks for somebody who wishes less motion. Call it from `draw`. It
-/// takes the place of `sack.look_through`.
-pub fn show3(live3: Live3, mut scene: sack.Scene)
+/// takes the place of `sack.look_through`. In a game that looks through a `sack.Camera3` of its own, and has a camera of `cine` for films alone,
+/// call it after `sack.look_through`: it changes nothing while no film runs.
+pub fn show3(live3: Live3, mut scene: sack.Scene, time: sack.Time)
 
 /// Fades the meshes that stand between the camera and its subject, through the alpha of their colour.
 pub fn fade_meshes(mut mesh: sack.Store<sack.Mesh>, sight: Sight)

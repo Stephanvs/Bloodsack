@@ -98,6 +98,8 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/hopper/` | A platformer in metres on `engine/phys2`: lifts, one-way ledges, coins, spikes, the pages of `engine/pages`, and its level in a file. [`pictures/hopper.png`](examples/hopper/pictures/hopper.png) shows it |
 | `examples/geese/` | A small game for one to four in one picture, to copy from: `camera.hold` shows everybody, `stay_in` ends the picture where the field does, and dots point at whoever is too far away. [`geese.png`](examples/geese/pictures/geese.png) shows it |
+| `examples/moles/` | A small game for one to four with a split window, to copy from: a part, a camera and a score for each, and a beetle that whoever is near hears humming in the earth. [`moles.png`](examples/moles/pictures/moles.png) shows it |
+| `examples/skates/` | The same in 3D, for two to four: a camera for each, and a name over whoever has the lantern. [`skates.png`](examples/skates/pictures/skates.png) shows it |
 | `examples/magpies/` | A game for two to four people at one screen, to copy from: joining, a colour and a hint for each, rumble for one, a score. [`magpies.png`](examples/magpies/pictures/magpies.png) shows it |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `examples/rays_check/` | Compares rays with a search through every triangle and with what the renderer draws, and measures them |

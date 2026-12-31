@@ -1380,6 +1380,149 @@ test "Hop holds together" { assert sack.try_game<Hop>() == "" }
 
 A mistake in the file is a line in `cx.problems` with its place, and the level opens as soon as you save the file without it. The loading page of a game from `sack new` waits for the level by itself. The comment of [`engine/worlds`](../engine/worlds/package.blood) shows a whole level and how it is written, and `worlds.guide<Hop>()` lists what a level of your game can say. [`examples/hopper`](https://github.com/Stephanvs/Bloodsack/tree/main/examples/hopper) is a platformer made this way.
 
+## 13. Several players in one window
+
+Up to eight people play at one computer. The package `pages` has a page on which each presses a button to join, and `w.front.players()` says who is there. `input.of(p)` is what one of them does. `sack add pages` brings it.
+
+People who stay together share one picture: `cx.camera.hold(places, margin: 4.0)` keeps all of them in it, as in [`examples/geese`](../examples/geese/geese.blood). People who go their own ways need a part of the window each. `split: true` divides it when a game begins. `views.edit(p)` is then the camera of one player, and `v.part(p)` builds what they see over their part. Somebody who plays alone has the whole window, with the same lines.
+
+<!-- program: several -->
+```blood
+namespace guide.several
+
+/// Whose dot it is.
+@derive(Copy, sack.Component)
+pub struct Dot { pub player: sack.Player, pub steps: u64 = 0 }
+
+@derive(sack.Entity)
+pub struct DotKind { pub transform: sack.Transform2, pub dot: Dot }
+
+@derive(sack.World)
+pub struct Dots {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub dot: sack.Store<Dot> = sack.Store.new()
+    pub new_dots: sack.Spawns<DotKind> = sack.Spawns.new()
+    pub front: pages.Front
+}
+
+/// A new game, with a dot for everybody who has joined.
+fn fresh(move front: pages.Front) -> Dots {
+    let w = Dots { front }
+    for p in w.front.players() { w.new_dots.add(DotKind { transform: sack.Transform2.at(math.Vec2.new(0.0, p.number.to_f32() * 200.0)), dot: Dot { player: p } }) }
+    w
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Dots, mut cx: sack.Ctx) }
+
+/// Each dot hears only its own player.
+@derive(System)
+fn walk(mut transform: sack.Store<sack.Transform2>, mut dot: sack.Store<Dot>, input: sack.Input, time: sack.Time) {
+    sack.both2(mut transform, mut dot) { _, mut t, mut d =>
+        let way = input.of(d.player).move_dir()
+        if way == math.Vec2.ZERO { return }
+        t.pos = t.pos.add(way.scale(300.0 * time.dt))
+        d.steps += 1
+    }
+}
+
+/// Each camera follows its own dot. For somebody who plays alone it is `cx.camera`.
+@derive(System)
+fn follow(dot: sack.Store<Dot>, transform: sack.Store<sack.Transform2>, mut views: sack.Views) {
+    sack.read2(dot, transform) { _, d, t => views.edit(d.player) { mut c => c.target = t.pos } }
+}
+
+/// The world is drawn once, whoever looks at it.
+@derive(System)
+fn paint(mut scene: sack.Scene, dot: sack.Store<Dot>, transform: sack.Store<sack.Transform2>) {
+    for x in -20i64..=20 { scene.shape(sack.Shape2.circle(math.Vec2.new(x.to_f32() * 90.0, 100.0), 6.0)) }
+    sack.read2(dot, transform) { _, d, t => scene.shape(sack.Shape2.circle(t.pos, 30.0), color: sack.PLAYER_COLORS[d.player.number]) }
+}
+
+impl sack.Game for Dots {
+    fn start(mut cx: sack.Ctx) -> Dots { fresh(pages.Front.new()) }
+
+    fn fixed_update(mut w: Dots, mut cx: sack.Ctx) {
+        System_for_walk(mut w, mut cx)
+        System_for_follow(w, mut cx)
+    }
+
+    fn update(mut w: Dots, mut cx: sack.Ctx) {
+        let dots: Vec<(Dot, math.Vec2)> = []
+        sack.read2(w.dot, w.transform) { _, d, t => dots.push((d, t.pos)) }
+        // The end page has these words, and the buttons for another game and for the title.
+        for d in dots { if d.0.steps >= 1200 { w.front.end("Player ${d.0.player.number + 1} has walked the farthest") } }
+        let look = pages.Look { title: "Dots", players: 4, split: true, colors: sack.PLAYER_COLORS.to_vec() }
+        let _ = w.front.show<()>(mut cx, look) { mut v =>
+            for me in dots {
+                v.part(me.0.player) { mut v =>
+                    v.text("Steps ${me.0.steps}", at: .TopLeft)
+                    // A name over everybody else, 40 above their middle. `v.camera()` is the camera of this part.
+                    for d in dots { if d.0.player != me.0.player { v.over(gui.over2(v.camera(), d.1, 40.0)) { mut v => v.text("Player ${d.0.player.number + 1}") } } }
+                }
+            }
+        }
+        if w.front.begins() { w = fresh(w.front.take()) }
+    }
+
+    fn draw(w: Dots, mut cx: sack.Ctx) { System_for_paint(w, mut cx) }
+}
+
+/// Begins a game: the first player has the keyboard, and each other one a gamepad.
+priv fn begun(players: u64) -> sack.Sim<Dots> {
+    let t = sack.headless<Dots>()
+    t.step(2)
+    t.tap(.Enter)
+    t.step(2)
+    for n in 1..players { t.tap(.PadSouth, pad: n.to_u8()); t.step(2) }
+    t.tap(.Enter)
+    t.step(3)
+    t
+}
+
+test "two players have two cameras, and only one of them walks" {
+    let t = begun(2)
+    t.send(.Stick { side: .Left, value: math.Vec2.X }, pad: 1)
+    t.step(60)
+    let v = t.scene.views
+    assert v.len() == 2 && v[0].camera.pos.x == 0.0 && v[1].camera.pos.x > 250.0
+    // Each sees the name of the other one, and not their own.
+    assert t.shows("Steps 0") && t.shows("Steps 60") && t.shows("Player 1") && t.shows("Player 2") && t.problem_text() == ""
+}
+
+test "whoever walks long enough wins, and the next game begins anew" {
+    let t = begun(2)
+    t.send(.Stick { side: .Left, value: math.Vec2.X }, pad: 1)
+    t.step(1300)
+    assert t.world.front.page() == pages.Page.End && t.shows("Player 2 has walked the farthest")
+    t.send(.Stick { side: .Left, value: math.Vec2.ZERO }, pad: 1)
+    t.step(40)
+    t.click("Again")
+    t.step(3)
+    assert t.world.front.playing() && t.shows("Steps 0") && !t.shows("Steps 1")
+}
+
+test "one player has the whole window" {
+    let t = begun(1)
+    t.hold(.D)
+    t.step(60)
+    assert t.scene.views.is_empty() && t.scene.camera.pos.x > 250.0 && t.shows("Steps 60")
+}
+
+test "Dots holds together" { assert sack.try_game<Dots>(players: 3) == "" }
+```
+
+To try it alone, start the game with `--players 2`. F7 hands the keyboard to the next player.
+
+**In 3D** each player has a camera of their own, an entity with a `sack.Camera3 { player: p }`. `sack.look_through` finds the one of each part, and the rest of `draw` stays as it is. At most four can have a part. `sack.Mesh { model: HEAD, hidden_from: .Some(p) }` hides from a player what they would see of themselves in first person.
+
+**What more players cost in 3D.** For two, the graphics card needs a tenth to two fifths more time than for one, and for four one and a half to three times as much. Drawing takes the processor up to twice as long for two, and two to three and a half times as long for four. Your own game runs once, however many look. If four are too slow, put fewer things that throw a shadow around the players. Each player has their own shadows of the sun, and with many things those grow the most. The numbers behind it are in the comment of [`engine/render`](../engine/render/package.blood).
+
+A name over a thing in 3D takes the eye of that player too: `v.over(gui.over3(eye, v.camera(), at, 2.0))`, with an `eye` as `examples/skates` makes it.
+
+[`examples/moles`](../examples/moles/moles.blood) is a whole game with a split window in 2D, and [`examples/skates`](../examples/skates/skates.blood) one in 3D.
+
 ## What goes wrong, and what the message means
 
 Run `blood check` after every edit, and not only `blood test`. A test checks what it reaches, and `blood check` checks everything. These are the mistakes that people and agents made most. The script checks that each one is still refused with this text.

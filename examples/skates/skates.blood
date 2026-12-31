@@ -1,0 +1,270 @@
+/// Skates: two to four on a frozen lake at night. One of them has the lantern, and the others want it.
+///
+/// It is written to be copied by whoever wants a split screen in 3D. Besides `split: true` and `v.part`, which `examples/moles` shows, a 3D
+/// game needs one more thing: a `sack.Camera3` for each player, with their name in it. Here it is in `SkaterKind`, and `chase` moves it.
+/// `draw` is that of a game for one: `sack.look_through` finds the camera of each part, and the world is drawn once.
+///
+/// To try it alone: `blood run skates.main -- --players 2`. F7 hands the keyboard to the other one.
+namespace skates
+
+/// How far the lake reaches, in metres.
+pub const LAKE: f32 = 34.0
+/// How fast somebody gets who pushes all the time, and how soon.
+const FAST: f32 = 13.0
+const PUSH: f32 = 9.0
+/// Radians a second.
+const TURN: f32 = 2.6
+/// So near two of them touch.
+const REACH: f32 = 1.5
+/// Whoever has kept the lantern for so many seconds wins.
+pub const ENOUGH: f32 = 30.0
+/// For so long nobody can take it back.
+const CALM: f32 = 1.2
+/// How the colours of `sack.PLAYER_COLORS` are called.
+const NAMES: [str; 4] = ["Blue", "Gold", "Cyan", "Red"]
+
+@derive(Copy, sack.Component)
+pub struct Skater {
+    pub player: sack.Player
+    pub speed: math.Vec3 = math.Vec3.ZERO
+    /// Where they look, in radians around `+Y`. At 0 it is `+Z`.
+    pub yaw: f32 = 0.0
+    /// For how many seconds they have had the lantern.
+    pub kept: f32 = 0.0
+}
+
+/// A skater and their camera.
+@derive(sack.Entity)
+pub struct SkaterKind { pub transform: sack.Transform3, pub skater: Skater }
+
+@derive(sack.Entity)
+pub struct EyeKind { pub transform: sack.Transform3, pub camera: sack.Camera3 }
+
+@derive(sack.World)
+pub struct Skates {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub skater: sack.Store<Skater> = sack.Store.new()
+    pub camera: sack.Store<sack.Camera3> = sack.Store.new()
+    pub new_skaters: sack.Spawns<SkaterKind> = sack.Spawns.new()
+    pub new_eyes: sack.Spawns<EyeKind> = sack.Spawns.new()
+    pub lantern: Lantern = Lantern {}
+    pub front: pages.Front
+}
+
+/// Who has the lantern. In the beginning it stands in the middle of the lake.
+@derive(Copy, sack.Dump)
+pub struct Lantern {
+    pub with: Option<sack.Player> = .None
+    /// Seconds until somebody else can take it.
+    pub calm: f32 = 0.0
+}
+
+/// A new round, with a skater and a camera for everybody who has joined.
+fn fresh(move front: pages.Front) -> Skates {
+    let w = Skates { front }
+    let all = w.front.players()
+    for p in all {
+        let round = p.number.to_f32() / all.len().to_f32() * std.f32.TAU
+        // They stand in a ring and look at its middle.
+        let at = math.Vec3.new(std.f32.sin(round), 0.0, std.f32.cos(round)).scale(16.0)
+        let skater = Skater { player: p, yaw: round + std.f32.PI }
+        w.new_skaters.add(SkaterKind { transform: sack.Transform3.at(at), skater })
+        w.new_eyes.add(EyeKind { transform: sack.Transform3.at(behind(at, skater.yaw)), camera: sack.Camera3 { player: p, target: ahead_of(at, skater.yaw), fov: 55.0 } })
+    }
+    w
+}
+
+fn way(yaw: f32) -> math.Vec3 { math.Vec3.new(std.f32.sin(yaw), 0.0, std.f32.cos(yaw)) }
+/// Where the camera of somebody is who stands there, and what it looks at.
+fn behind(at: math.Vec3, yaw: f32) -> math.Vec3 { at.add(way(yaw).scale(-6.5)).add(math.Vec3.new(0.0, 3.4, 0.0)) }
+fn ahead_of(at: math.Vec3, yaw: f32) -> math.Vec3 { at.add(way(yaw).scale(3.0)).add(math.Vec3.new(0.0, 1.0, 0.0)) }
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Skates, mut cx: sack.Ctx) }
+
+/// Up pushes, down brakes, left and right turn. Skates glide along and hardly go sideways.
+@derive(System)
+fn skate(mut transform: sack.Store<sack.Transform3>, mut skater: sack.Store<Skater>, input: sack.Input, time: sack.Time) {
+    sack.both2(mut transform, mut skater) { _, mut t, mut s =>
+        let stick = input.of(s.player).move_dir()
+        s.yaw -= stick.x * TURN * time.dt
+        let ahead = way(s.yaw)
+        let along = s.speed.dot(ahead)
+        let across = s.speed.sub(ahead.scale(along))
+        along += (stick.y * PUSH - along * PUSH / FAST) * time.dt
+        s.speed = ahead.scale(std.num.max(along, -2.0)).add(across.scale(std.num.max(1.0 - 3.0 * time.dt, 0.0)))
+        t.pos = t.pos.add(s.speed.scale(time.dt))
+        t.rotation = math.Quat.from_rotation_y(s.yaw)
+        // The snow at the edge throws them back a little.
+        let far = t.pos.length()
+        if far > LAKE {
+            let out = t.pos.scale(1.0 / far)
+            t.pos = out.scale(LAKE)
+            s.speed = s.speed.sub(out.scale(1.4 * std.num.max(s.speed.dot(out), 0.0)))
+        }
+    }
+}
+
+/// Two who touch push each other away.
+@derive(System)
+fn bump(mut transform: sack.Store<sack.Transform3>, mut skater: sack.Store<Skater>, mut audio: sack.Audio) {
+    let all = skater.entities()
+    for i in 0..all.len() { for k in i + 1..all.len() {
+        let .Some(a) = transform.get(all[i]) else { continue }
+        let .Some(b) = transform.get(all[k]) else { continue }
+        let apart = b.pos.sub(a.pos)
+        let gap = apart.length()
+        if gap >= REACH * 0.8 { continue }
+        let push = if gap > 0.001 { apart.scale(1.0 / gap) } else { math.Vec3.X }
+        transform.edit(all[i]) { mut t => t.pos = t.pos.sub(push.scale((REACH * 0.8 - gap) * 0.5)) }
+        transform.edit(all[k]) { mut t => t.pos = t.pos.add(push.scale((REACH * 0.8 - gap) * 0.5)) }
+        skater.edit(all[i]) { mut s => s.speed = s.speed.sub(push.scale(3.0)) }
+        skater.edit(all[k]) { mut s => s.speed = s.speed.add(push.scale(3.0)) }
+        audio.play(sack.HIT, volume: 0.5)
+    } }
+}
+
+/// Whoever comes near enough to the lantern takes it, and whoever has it counts.
+@derive(System)
+fn carry(mut lantern: Lantern, mut skater: sack.Store<Skater>, transform: sack.Store<sack.Transform3>, mut audio: sack.Audio, time: sack.Time) {
+    lantern.calm = std.num.max(lantern.calm - time.dt, 0.0)
+    let at = lantern_place(lantern, skater, transform)
+    let next = lantern.with
+    if lantern.calm == 0.0 {
+        let near = REACH
+        sack.read2(skater, transform) { _, s, t =>
+            let gap = t.pos.distance(at)
+            if lantern.with != Option.Some(s.player) && gap < near { near = gap; next = .Some(s.player) }
+        }
+    }
+    if next != lantern.with {
+        lantern = Lantern { with: next, calm: CALM }
+        audio.play(sack.COIN)
+    }
+    sack.each(mut skater) { _, mut s => if lantern.with == Option.Some(s.player) { s.kept += time.dt } }
+}
+
+/// Where the lantern stands on the ice, or the skater who has it.
+fn lantern_place(lantern: Lantern, skater: sack.Store<Skater>, transform: sack.Store<sack.Transform3>) -> math.Vec3 {
+    let at = math.Vec3.ZERO
+    sack.read2(skater, transform) { _, s, t => if lantern.with == Option.Some(s.player) { at = t.pos } }
+    at
+}
+
+/// Each camera glides after the skater of its player.
+@derive(System)
+fn chase(mut transform: sack.Store<sack.Transform3>, mut camera: sack.Store<sack.Camera3>, skater: sack.Store<Skater>, time: sack.Time) {
+    let share = 1.0 - std.f32.exp(-6.0 * time.dt)
+    for e in camera.entities() {
+        let .Some(c) = camera.get(e) else { continue }
+        let goal: Option<(math.Vec3, f32)> = .None
+        sack.read2(skater, transform) { _, s, t => if s.player == c.player { goal = .Some((t.pos, s.yaw)) } }
+        let .Some(g) = goal else { continue }
+        transform.edit(e) { mut t => t.pos = t.pos.lerp(behind(g.0, g.1), share) }
+        camera.edit(e) { mut x => x.target = x.target.lerp(ahead_of(g.0, g.1), share) }
+    }
+}
+
+impl sack.Game for Skates {
+    fn start(mut cx: sack.Ctx) -> Skates {
+        cx.window.title = "Skates"
+        cx.window.pause_unfocused = true
+        fresh(pages.Front.new())
+    }
+
+    fn fixed_update(mut w: Skates, mut cx: sack.Ctx) {
+        System_for_skate(mut w, mut cx)
+        System_for_bump(mut w, mut cx)
+        System_for_carry(mut w, mut cx)
+        System_for_chase(mut w, mut cx)
+    }
+
+    fn update(mut w: Skates, mut cx: sack.Ctx) {
+        let all: Vec<Skater> = []
+        sack.read(w.skater) { _, s => all.push(s) }
+        for s in all { if s.kept >= ENOUGH { w.front.end("${NAMES[s.player.number]} keeps the lantern") } }
+        let look = pages.Look {
+            title: "Skates", line: "Keep the lantern for ${ENOUGH.to_u64()} seconds. Touch whoever has it to take it."
+            players: 4, least_players: 2, split: true, colors: sack.PLAYER_COLORS.to_vec()
+        }
+        let (eyes, at, with) = (eyes_of(w), lantern_place(w.lantern, w.skater, w.transform), w.lantern.with)
+        let _ = w.front.show<()>(mut cx, look) { mut v =>
+            for s in all {
+                v.part(s.player) { mut v =>
+                    v.col(at: .BottomLeft, w: .Px(200.0), surface: .Panel, pad: .Some(gui.Pad.All(10.0)), gap: 6.0) { mut v =>
+                        v.row { mut v =>
+                            v.text(NAMES[s.player.number], size: 24.0, color: .Some(sack.PLAYER_COLORS[s.player.number]))
+                            v.spacer()
+                            v.text("${s.kept.to_u64()} of ${ENOUGH.to_u64()}", size: 24.0, even: true)
+                        }
+                        v.meter("Lantern", s.kept / ENOUGH, h: 8.0)
+                    }
+                    // Over the lantern, or over whoever has it, in the picture of this player.
+                    if with == Option.Some(s.player) { return }
+                    for e in eyes {
+                        if e.0 != s.player { continue }
+                        v.over(gui.over3(e.1, v.camera(), at, 2.9)) { mut v => v.text(if with is .Some(p) { NAMES[p.number] } else { "Lantern" }, size: 18.0) }
+                    }
+                }
+            }
+        }
+        if w.front.begins() { w = fresh(w.front.take()) }
+    }
+
+    fn draw(w: Skates, mut cx: sack.Ctx) {
+        sack.Unbound_for_look_through(mut cx.run, w.transform, w.camera, mut cx.scene)
+        System_for_paint(w, mut cx)
+    }
+}
+
+/// The eye of each player, as `sack.look_through` makes it.
+fn eyes_of(w: Skates) -> Vec<(sack.Player, sack.Eye3)> {
+    let out: Vec<(sack.Player, sack.Eye3)> = []
+    sack.read2(w.camera, w.transform) { _, c, t => out.push((c.player, sack.Eye3 { pos: t.pos, target: c.target, fov: c.fov })) }
+    out
+}
+
+/// Draws everything once, for whoever looks.
+@derive(System)
+fn paint(mut scene: sack.Scene, lantern: Lantern, skater: sack.Store<Skater>, transform: sack.Store<sack.Transform3>, input: sack.Input) {
+    scene.background = sack.Color.rgb(0.07, 0.1, 0.24)
+    scene.sky = sack.Sky { top: sack.Color.rgb(0.12, 0.17, 0.42), side: sack.Color.rgb(0.3, 0.32, 0.55), ground: sack.Color.rgb(0.2, 0.25, 0.35), light: 0.9 }
+    scene.sun(math.Vec3.new(-0.4, -1.0, 0.3), sack.Light.moonlight(1.0))
+    // A night stays darker than a day.
+    scene.exposure = 0.75
+    // Snow, and the ice in it.
+    scene.model(sack.GROUND, sack.Transform3.at(math.Vec3.new(0.0, -0.05, 0.0)), color: sack.Color.rgb(0.8, 0.85, 0.95))
+    scene.model(sack.BALL, sack.Transform3 {}, stretch: math.Vec3.new(LAKE * 2.0 + 2.0, 0.04, LAKE * 2.0 + 2.0), color: sack.Color.rgb(0.35, 0.5, 0.62))
+    for i in 0..60u64 {
+        let (round, far) = (i.to_f32() / 60.0 * std.f32.TAU, LAKE + 3.0 + ((i * 37) % 11).to_f32())
+        let (at, high) = (way(round).scale(far), 3.0 + ((i * 13) % 5).to_f32() * 0.7)
+        scene.model(sack.BOX, sack.Transform3.at(at.add(math.Vec3.new(0.0, 0.5, 0.0))), stretch: math.Vec3.new(0.35, 1.0, 0.35), color: sack.Color.rgb(0.25, 0.17, 0.11))
+        for k in 0..3u64 {
+            let up = k.to_f32() / 3.0
+            scene.model(sack.BALL, sack.Transform3.at(at.add(math.Vec3.new(0.0, 1.0 + high * (0.2 + up * 0.75), 0.0))), stretch: math.Vec3.new(2.6 - up * 1.9, high * 0.55, 2.6 - up * 1.9), color: sack.Color.rgb(0.12, 0.27 + up * 0.08, 0.2))
+        }
+    }
+    sack.read2(skater, transform) { _, s, t =>
+        let color = sack.PLAYER_COLORS[s.player.number]
+        // Grey while nobody holds its gamepad.
+        let coat = if input.is_away(s.player) { sack.Color.rgb(0.4, 0.4, 0.4) } else { color }
+        scene.model(sack.BALL, on(t, 0.0, 1.0, 0.0), stretch: math.Vec3.new(0.8, 1.25, 0.6), color: coat)
+        scene.model(sack.BALL, on(t, 0.0, 1.8, 0.05), stretch: math.Vec3.splat(0.5), color: sack.Color.rgb(0.95, 0.78, 0.66))
+        scene.model(sack.BALL, on(t, 0.0, 1.98, -0.02), stretch: math.Vec3.new(0.54, 0.34, 0.54), color: coat)
+        for side in [-0.2f32, 0.2] { scene.model(sack.BOX, on(t, side, 0.12, 0.05), stretch: math.Vec3.new(0.12, 0.24, 0.62), color: sack.Color.rgb(0.15, 0.13, 0.13)) }
+    }
+    // It stands on the ice, or on the head of whoever has it.
+    let at = lantern_place(lantern, skater, transform).add(math.Vec3.new(0.0, if lantern.with is .Some(_) { 2.45 } else { 0.3 }, 0.0))
+    scene.model(sack.BALL, sack.Transform3.at(at), stretch: math.Vec3.new(0.42, 0.5, 0.42), color: sack.Color.rgb(1.0, 0.75, 0.35))
+    scene.light(sack.Light { range: 26.0, ..sack.Light.campfire() }, sack.Transform3.at(at.add(math.Vec3.new(0.0, 0.7, 0.0))))
+}
+
+/// A place on somebody: so far to the left, up and ahead.
+fn on(t: sack.Transform3, x: f32, y: f32, z: f32) -> sack.Transform3 { sack.Transform3 { pos: t.to_world(math.Vec3.new(x, y, z)), ..t } }
+
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, screen.Screen } {
+        platform.play_with<Skates>("skates", platform.DesktopOptions {}) { w => screen.show(w.front.ui) }
+    }
+}

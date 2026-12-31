@@ -2,11 +2,12 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 154
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 157
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
 |---|---|
+| `part` | The part of a split window that belongs to one player: a score, a map or a health bar for each |
 | `badge` | Buttons as pictures: a round one with a letter for a pad, and a key cap for a keyboard |
 | `breaks` | Where a line of text may end: the Unicode line breaking algorithm (UAX #14, revision for 16.0) |
 | `controls` | The page where players choose their own buttons |
@@ -30,6 +31,22 @@ functions of the package, in the namespace `gui`.
 | `ui` | A whole UI, and the one call that shows it |
 | `view` | The way a UI is written: a function that builds the screen from the game's state, every frame |
 | `widgets` | The widgets |
+
+## `part.blood`: The part of a split window that belongs to one player: a score, a map or a health bar for each
+
+```blood
+/// Builds what one player sees in their part of the window. `at: .TopLeft` is a corner of the part then, `v.size()` its size and `v.narrow()`
+/// whether it is a narrow one. A `v.over` in it ends at its edge. See the top of `part.blood`.
+pub fn View.part<Msg>(mut v: View<Msg>, p: sack.Player, body: (mut View<Msg>) -> ())
+
+/// Builds what lies in the place that nobody has, such as the score with three players. `at`, `v.size()` and `v.narrow()` go by that place. When
+/// nothing is free nothing is built.
+pub fn View.free_area<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ())
+
+/// The 2D camera of the picture behind this place: `cx.camera`, and in a `v.part` that of the player. For a label over a thing in the game:
+/// `v.over(gui.over2(v.camera(), at))`.
+pub fn View.camera<Msg>(v: View<Msg>) -> sack.Camera2
+```
 
 ## `badge.blood`: Buttons as pictures: a round one with a letter for a pad, and a key cap for a keyboard
 
@@ -451,6 +468,8 @@ pub struct Spec {
     pub span: u32 = 1
     /// In a stack: the place in pixels where the middle of the box's lower edge goes, in place of `at`.
     pub pin: Option<math.Vec2> = .None
+    /// In a stack: exactly this place in pixels, counted from the corner of the stack, in place of `at`, `w` and `h`.
+    pub spot: Option<Rect> = .None
     /// A child of the root that ignores the root's padding, such as a background behind a safe area.
     pub bleed: bool = false
     /// A number the measurer knows for a box whose content is text or a picture, or -1.
@@ -571,10 +590,11 @@ pub fn Font.outline(f: Font, glyph: u32) -> Outline
 /// The place on the screen, in pixels, of a point `lift` units of the world above `pos`.
 pub fn over2(camera: sack.Camera2, pos: math.Vec2, lift: f32 = 0.0) -> Option<math.Vec2>
 
-/// The place on the screen, in pixels, of a point `lift` units above `pos`, seen by a 3D camera.
-/// `view` is the size of the screen in pixels, `cx.camera.view`. `.None` when the point is behind the
-/// camera. `cx.scene.eye` is only set in the hook `draw`, so give it the eye from a function of your own.
-pub fn over3(eye: sack.Eye3, view: math.Vec2, pos: math.Vec3, lift: f32 = 0.0) -> Option<math.Vec2>
+/// The place on the screen, in pixels, of a point `lift` units above `pos`, seen by a 3D camera. `.None` when the point is behind it.
+///
+/// `picture` is `v.camera()`: it says where the picture of this eye lies and how large it is, also in the `v.part` of a player.
+/// `cx.scene.eye` is only set in the hook `draw`, so give it the eye from a function of your own.
+pub fn over3(eye: sack.Eye3, picture: sack.Camera2, pos: math.Vec3, lift: f32 = 0.0) -> Option<math.Vec2>
 ```
 
 ## `paint.blood`: Turns the boxes of a frame into a picture
@@ -1200,10 +1220,10 @@ pub fn View.back<Msg>(mut v: View<Msg>, move msg: Msg)
 /// widgets here take only the pointer. A dialog still takes everything.
 pub fn View.hud<Msg>(mut v: View<Msg>)
 
-/// The size of the screen in units.
+/// The size of the screen in units, and in a `v.part` that of the part.
 pub fn View.size<Msg>(v: View<Msg>) -> math.Vec2
 
-/// Whether the screen is a phone held upright, or another narrow one. Put columns below each other then.
+/// Whether the screen is a phone held upright, or another narrow one, such as a `v.part` beside another. Put columns below each other then.
 pub fn View.narrow<Msg>(v: View<Msg>) -> bool
 
 /// Whether the player uses a gamepad now.

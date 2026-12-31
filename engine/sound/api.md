@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 141
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 143
 functions of the package, in the namespace `sound`.
 
 | File | What it holds |
@@ -224,11 +224,18 @@ pub fn Mixer.set_reverb(mut m: Mixer, v: Voice, amount: f32)
 /// Moves the source of a voice that was started with a place.
 pub fn Mixer.set_place(mut m: Mixer, v: Voice, place: Place)
 
-/// Moves the listener.
+/// Moves the listener. From then on there is one.
 pub fn Mixer.set_listener(mut m: Mixer, listener: Listener)
 
-/// Where the listener is now.
+/// For several who hear, such as the players in a split window. Each sound is played once, as whoever hears it loudest gets it. `sound.step2` and
+/// `sound.step3` do this for every entity with `Ears`.
+pub fn Mixer.set_listeners(mut m: Mixer, all: [Listener])
+
+/// Where the listener is now, and with several the first one.
 pub fn Mixer.listener(m: Mixer) -> Listener
+
+/// Everybody who hears.
+pub fn Mixer.listeners(m: Mixer) -> Vec<Listener>
 
 /// Seconds of the source that a voice has played. A loop keeps counting.
 pub fn Mixer.played(m: Mixer, v: Voice) -> f32
@@ -599,7 +606,7 @@ pub const SOUND_SPEED: f32 = 343.0
 /// The radius of the head in the headphone model, in metres.
 pub const HEAD_RADIUS: f32 = 0.0875
 
-/// Who hears. A game has one.
+/// Who hears. A game has one, or one for each player in a split window: see `Mixer.set_listeners`.
 @derive(Copy, sack.Saved)
 pub struct Listener {
     pub pos: math.Vec3 = math.Vec3.ZERO
@@ -961,7 +968,10 @@ pub struct Source {
     pub on: bool = true
 }
 
-/// Marks the entity that hears. The first one counts.
+/// Marks the entity that hears. In a split window each player has one with `Ears`.
+///
+/// There is one pair of loudspeakers for all of them. So each sound is played once, as whoever hears it loudest gets it: a crash beside the second
+/// player is loud, however far away the first one is.
 @derive(Copy, sack.Component)
 pub struct Ears {
     /// How far in front of a 2D picture the listener is. About half the view's width works well.
@@ -976,11 +986,10 @@ pub struct Sounding {
     pub was: math.Vec3
 }
 
-/// Where the ears were one step ago.
+/// Where all the ears were one step ago.
 @derive(sack.Dump)
 pub struct Hearing {
-    pub was: math.Vec3 = math.Vec3.ZERO
-    pub known: bool = false
+    // private state
 }
 
 /// The samples of the last step, for the platform to play: interleaved stereo at 48000 frames a second.

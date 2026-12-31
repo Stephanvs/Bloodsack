@@ -16,7 +16,7 @@ A song has layers that play together. Each is a clip, or a file that is decoded 
 
 # A sound on a moving entity
 
-A `Source` makes its entity sound, and the entity with the `Ears` hears it. Distance, direction and speed follow the transforms.
+A `Source` makes its entity sound, and the entity with the `Ears` hears it. Distance, direction and speed follow the transforms. In a split window each player has `Ears`, and each sound is heard by whoever is best placed.
 
 {{a sound on a moving entity}}
 

@@ -1,0 +1,289 @@
+/// Moles: one to four of them dig for worms, and each goes their own way. So each has a part of the window.
+///
+/// It is written to be copied by whoever wants a split screen. These lines do it, and with them the game also serves somebody who plays
+/// alone and then has the whole window:
+///
+/// - `split: true` in the `Look` divides the window when a game begins.
+/// - `views.edit(m.player)` in `follow` moves the camera of each mole.
+/// - `v.part(p)` in `update` builds what stands in the part of each player.
+/// - `ears` in `MoleKind`: each hears what is near them. A beetle hums in the earth, and nobody sees it from far away.
+///
+/// The world is drawn once, in `paint`, and knows nothing of parts. To try it alone: `blood run moles.main -- --players 3`. F7 hands the
+/// keyboard to the next mole.
+namespace moles
+
+/// The field in cells. A cell is as wide as half a mole.
+const WIDE: i64 = 72
+const HIGH: i64 = 44
+/// Half the size of the field.
+pub const HALF: math.Vec2 = math.Vec2 { x: 36.0, y: 22.0 }
+/// What a mole sees of it.
+const CLOSE: math.Vec2 = math.Vec2 { x: 18.0, y: 13.0 }
+/// How fast a mole is where somebody has dug before, and where nobody has.
+const RUN: f32 = 7.5
+const DIG: f32 = 3.6
+const WORMS: u64 = 18
+/// How many worms a beetle is worth.
+const BEETLE: u64 = 3
+/// Seconds in a round.
+pub const ROUND: f32 = 90.0
+/// How the colours of `sack.PLAYER_COLORS` are called.
+const NAMES: [str; 4] = ["Blue", "Gold", "Cyan", "Red"]
+
+@derive(Copy, sack.Component)
+pub struct Mole {
+    pub player: sack.Player
+    pub worms: u64 = 0
+    /// Where the nose points.
+    pub ahead: math.Vec2 = math.Vec2 { x: 1.0, y: 0.0 }
+}
+
+/// Something to eat, and how many worms it counts for.
+@derive(Copy, sack.Component)
+pub struct Food { pub worth: u64, pub ahead: math.Vec2 }
+
+@derive(sack.Entity)
+pub struct MoleKind { pub transform: sack.Transform2, pub mole: Mole, pub ears: sound.Ears = sound.Ears { depth: 5.0 } }
+
+@derive(sack.Entity)
+pub struct WormKind { pub transform: sack.Transform2, pub food: Food }
+
+@derive(sack.Entity)
+pub struct BeetleKind { pub transform: sack.Transform2, pub food: Food, pub source: sound.Source }
+
+@derive(sack.World)
+pub struct Moles {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform2> = sack.Store.new()
+    pub mole: sack.Store<Mole> = sack.Store.new()
+    pub food: sack.Store<Food> = sack.Store.new()
+    pub new_moles: sack.Spawns<MoleKind> = sack.Spawns.new()
+    pub new_worms: sack.Spawns<WormKind> = sack.Spawns.new()
+    pub new_beetles: sack.Spawns<BeetleKind> = sack.Spawns.new()
+    pub earth: Earth = Earth.new()
+    pub sound: sound.Part = sound.Part {}
+    pub crunch: Option<sound.EventId> = .None
+    pub left: f32 = ROUND
+    pub front: pages.Front
+}
+
+/// Which cells somebody has dug.
+@derive(sack.Dump)
+pub struct Earth { priv dug: Vec<bool> }
+
+pub fn Earth.new() -> Earth { Earth { dug: [false for _ in 0..WIDE * HIGH] } }
+
+/// The cell of a place, or `.None` outside of the field.
+priv fn cell_of(at: math.Vec2) -> Option<u64> {
+    let (x, y) = (std.f32.floor(at.x + HALF.x).to_i64(), std.f32.floor(at.y + HALF.y).to_i64())
+    if x < 0 || y < 0 || x >= WIDE || y >= HIGH { .None } else { .Some((y * WIDE + x).to_u64()) }
+}
+
+pub fn Earth.is_dug(e: Earth, at: math.Vec2) -> bool { if cell_of(at) is .Some(i) { e.dug[i] } else { false } }
+
+/// Takes away the cells whose middle is this near.
+pub fn Earth.dig(mut e: Earth, at: math.Vec2, radius: f32) {
+    for y in -2i64..=2 { for x in -2i64..=2 {
+        let near = at.add(math.Vec2.new(x.to_f32(), y.to_f32()))
+        let middle = math.Vec2.new(std.f32.floor(near.x) + 0.5, std.f32.floor(near.y) + 0.5)
+        if middle.distance(at) <= radius && cell_of(near) is .Some(i) { e.dug[i] = true }
+    } }
+}
+
+fn inside(at: math.Vec2) -> math.Vec2 { let edge = HALF.sub(math.Vec2.splat(1.0)); at.clamp(edge.neg(), edge) }
+
+/// A place in the field, not too close to its middle, where everybody begins.
+fn somewhere(mut rng: sack.Rng) -> math.Vec2 {
+    let at = math.Vec2.ZERO
+    while at.length() < 7.0 { at = inside(math.Vec2.new(rng.range(-HALF.x, HALF.x), rng.range(-HALF.y, HALF.y))) }
+    at
+}
+
+/// A second of a low hum that trembles.
+fn hum() -> sound.Clip {
+    let out: Vec<f32> = []
+    for i in 0..48000u64 {
+        let t = i.to_f32() / 48000.0 * 2.0 * std.f32.PI
+        out.push(0.3 * std.f32.sin(t * 110.0) * (0.6 + 0.4 * std.f32.sin(t * 23.0)) + 0.12 * std.f32.sin(t * 220.0))
+    }
+    sound.Clip.mono(48000, move out)
+}
+
+/// A tenth of a second of something that is eaten.
+fn bite() -> sound.Clip {
+    let (out, rng): (Vec<f32>, sack.Rng) = ([], sack.Rng.seeded(7))
+    for i in 0..4800u64 {
+        let rest = 1.0 - i.to_f32() / 4800.0
+        out.push(rng.range(-0.5, 0.5) * rest * rest)
+    }
+    sound.Clip.mono(48000, move out)
+}
+
+/// A new round, with a mole for everybody who has joined.
+fn fresh(move front: pages.Front, mut rng: sack.Rng) -> Moles {
+    let w = Moles { front }
+    let (hums, bites) = (w.sound.mixer.add(hum()), w.sound.mixer.add(bite()))
+    let song = w.sound.events.add(sound.Event { clips: [hums], how: sound.Play { loop_at: .Some(sound.Loop {}) } })
+    w.crunch = .Some(w.sound.events.add(sound.Event { clips: [bites], pitch_spread: 2.0 }))
+    w.earth.dig(math.Vec2.ZERO, 2.4)
+    for p in w.front.players() {
+        let way = sack.from_angle(p.number.to_f32() * 0.5 * std.f32.PI)
+        w.new_moles.add(MoleKind { transform: sack.Transform2.at(way.scale(1.2)), mole: Mole { player: p, ahead: way } })
+    }
+    for _ in 0..WORMS { w.new_worms.add(WormKind { transform: sack.Transform2.at(somewhere(mut rng)), food: Food { worth: 1, ahead: rng.in_circle(1.0).normalize_or_zero() } }) }
+    w.new_beetles.add(BeetleKind { transform: sack.Transform2.at(somewhere(mut rng)), food: Food { worth: BEETLE, ahead: math.Vec2.X }, source: sound.Source { event: song, near: 3.0, far: 26.0 } })
+    w
+}
+
+@deriver(sack.derive_wired)
+pub trait System { fn run(mut w: Moles, mut cx: sack.Ctx) }
+
+@derive(System)
+fn dig(mut transform: sack.Store<sack.Transform2>, mut mole: sack.Store<Mole>, mut earth: Earth, input: sack.Input, time: sack.Time) {
+    sack.both2(mut transform, mut mole) { _, mut t, mut m =>
+        let way = input.of(m.player).move_dir()
+        if way == math.Vec2.ZERO { return }
+        m.ahead = way.normalize_or_zero()
+        let free = earth.is_dug(t.pos.add(m.ahead.scale(1.3)))
+        t.pos = inside(t.pos.add(way.scale((if free { RUN } else { DIG }) * time.dt)))
+        earth.dig(t.pos, 1.15)
+    }
+}
+
+/// The beetle digs too, and turns now and then. A worm stays where it is.
+@derive(System)
+fn crawl(mut transform: sack.Store<sack.Transform2>, mut food: sack.Store<Food>, mut earth: Earth, mut rng: sack.Rng, time: sack.Time) {
+    sack.both2(mut transform, mut food) { _, mut t, mut f =>
+        if f.worth == 1 { return }
+        let next = t.pos.add(f.ahead.scale(2.0 * time.dt))
+        if inside(next) != next || rng.chance(0.01) { f.ahead = sack.from_angle(rng.range(0.0, 2.0 * std.f32.PI)) } else { t.pos = next }
+        earth.dig(t.pos, 0.8)
+    }
+}
+
+/// Whoever is near enough eats, and the same thing is somewhere else then.
+@derive(System)
+fn eat(mut transform: sack.Store<sack.Transform2>, mut mole: sack.Store<Mole>, food: sack.Store<Food>, mut sound: sound.Part, crunch: Option<sound.EventId>, mut rng: sack.Rng) {
+    for e in food.entities() {
+        let .Some(f) = food.get(e) else { continue }
+        let .Some(place) = transform.get(e) else { continue }
+        let (at, eaten) = (place.pos, false)
+        sack.each2(mut mole, transform) { _, mut m, t =>
+            if eaten || t.pos.distance(at) > 1.1 { return }
+            m.worms += f.worth
+            eaten = true
+        }
+        if !eaten { continue }
+        transform.edit(e) { mut t => t.pos = somewhere(mut rng) }
+        // It has a place, so whoever is nearest hears it there.
+        if crunch is .Some(c) { let _ = sound.events.play(mut sound.mixer, c, place: .Some(sound.Place { pos: at.extend(0.0), near: 3.0, far: 26.0 })) }
+    }
+}
+
+/// Each camera follows the mole of its player. For somebody who plays alone it is `cx.camera`.
+@derive(System)
+fn follow(mole: sack.Store<Mole>, transform: sack.Store<sack.Transform2>, mut views: sack.Views) {
+    sack.read2(mole, transform) { _, m, t => views.edit(m.player) { mut c => c.target = t.pos } }
+}
+
+impl sack.Game for Moles {
+    fn start(mut cx: sack.Ctx) -> Moles {
+        cx.window.title = "Moles"
+        cx.window.pause_unfocused = true
+        // Each part begins with what is said here.
+        cx.camera.fit(CLOSE)
+        cx.camera.stay_in(HALF.neg(), HALF)
+        fresh(pages.Front.new(), mut cx.rng)
+    }
+
+    fn fixed_update(mut w: Moles, mut cx: sack.Ctx) {
+        w.left -= cx.time.dt
+        System_for_dig(mut w, mut cx)
+        System_for_crawl(mut w, mut cx)
+        System_for_eat(mut w, mut cx)
+        System_for_follow(w, mut cx)
+        sound.step2(mut w.sound, w.transform, mut cx)
+    }
+
+    fn update(mut w: Moles, mut cx: sack.Ctx) {
+        let all: Vec<Mole> = []
+        sack.read(w.mole) { _, m => all.push(m) }
+        if w.left <= 0.0 { w.front.end(result_of(all)) }
+        let seconds = std.f32.ceil(std.num.max(w.left, 0.0)).to_u64()
+        let look = pages.Look {
+            title: "Moles", line: "Dig for worms. A beetle counts for three, and you hear it before you see it."
+            players: 4, split: true, colors: sack.PLAYER_COLORS.to_vec()
+        }
+        let _ = w.front.show<()>(mut cx, look) { mut v =>
+            // The clock lies in the middle of the upper edge, where a corner of the second part is. So this is at the lower one.
+            for m in all {
+                v.part(m.player) { mut v =>
+                    v.col(at: .BottomLeft, surface: .Panel, pad: .Some(gui.Pad.All(8.0))) { mut v => v.text("${m.worms}", size: 40.0, even: true, color: .Some(sack.PLAYER_COLORS[m.player.number])) }
+                }
+            }
+            // With three the fourth quarter has the score.
+            v.free_area { mut v =>
+                v.col(gap: 4.0) { mut v => for m in all { v.text("${NAMES[m.player.number]} ${m.worms}", size: 30.0, color: .Some(sack.PLAYER_COLORS[m.player.number])) } }
+            }
+            v.col(at: .Top, surface: .Panel, pad: .Some(gui.Pad.All(8.0))) { mut v => v.text("$seconds", size: 26.0, even: true) }
+        }
+        if w.front.begins() { w = fresh(w.front.take(), mut cx.rng) }
+    }
+
+    fn draw(w: Moles, mut cx: sack.Ctx) { System_for_paint(w, mut cx) }
+}
+
+/// What the end page says.
+fn result_of(all: [Mole]) -> str {
+    let most: u64 = 0
+    for m in all { most = std.num.max(most, m.worms) }
+    let best: Vec<Mole> = [m for m in all if m.worms == most]
+    if all.len() < 2 { return if most == 1 { "One worm" } else { "$most worms" } }
+    if best.len() > 1 { "Nobody wins: ${best.len()} have $most" } else { "${NAMES[best[0].player.number]} wins with $most" }
+}
+
+/// Draws everything once, for whoever looks.
+@derive(System)
+fn paint(mut scene: sack.Scene, earth: Earth, mole: sack.Store<Mole>, food: sack.Store<Food>, transform: sack.Store<sack.Transform2>, input: sack.Input, time: sack.Time) {
+    scene.background = sack.Color.rgb(0.35, 0.24, 0.16)
+    for y in 0..HIGH { for x in 0..WIDE {
+        let at = math.Vec2.new(x.to_f32() + 0.5, y.to_f32() + 0.5).sub(HALF)
+        // Stones, so that one sees the picture move. The number is another one for each cell, and always the same.
+        let chance = (x * 7919 + y * 104729 + x * y * 31) % 17
+        if earth.is_dug(at) { scene.shape(sack.Shape2.circle(at, 0.74), color: sack.Color.rgb(0.13, 0.085, 0.06), layer: 1) }
+        else if chance == 0 { scene.shape(sack.Shape2.circle(at, 0.2), color: sack.Color.rgb(0.46, 0.35, 0.26)) }
+        else if chance == 5 { scene.shape(sack.Shape2.circle(at, 0.12), color: sack.Color.rgb(0.25, 0.165, 0.11)) }
+    } }
+    sack.read2(food, transform) { _, f, t =>
+        let side = math.Vec2.new(-f.ahead.y, f.ahead.x)
+        if f.worth > 1 {
+            scene.shape(sack.Shape2.circle(t.pos, 0.62), color: sack.Color.rgb(0.1, 0.42, 0.3), layer: 2)
+            scene.shape(sack.Shape2.circle(t.pos.add(f.ahead.scale(0.55)), 0.3), color: sack.Color.rgb(0.05, 0.16, 0.12), layer: 2)
+            return scene.shape(sack.Shape2.circle(t.pos.add(side.scale(0.2)), 0.16), color: sack.Color.rgb(0.6, 0.95, 0.7), layer: 2)
+        }
+        // A worm winds from its head to its tail.
+        for k in 0..6u64 {
+            let along = k.to_f32() * 0.2 - 0.5
+            let wave = std.f32.sin(time.now.to_f32() * 4.0 + k.to_f32() * 1.1) * 0.14
+            scene.shape(sack.Shape2.circle(t.pos.add(f.ahead.scale(along)).add(side.scale(wave)), 0.15), color: sack.Color.rgb(1.0, 0.62, 0.6), layer: 2)
+        }
+    }
+    sack.read2(mole, transform) { _, m, t =>
+        let side = math.Vec2.new(-m.ahead.y, m.ahead.x)
+        let color = sack.PLAYER_COLORS[m.player.number]
+        // Pale while nobody holds its gamepad.
+        let there: f32 = if input.is_away(m.player) { 0.4 } else { 1.0 }
+        let pink = sack.Color { a: there, ..sack.Color.rgb(1.0, 0.7, 0.68) }
+        for s in [-1.0f32, 1.0] { scene.shape(sack.Shape2.circle(t.pos.add(m.ahead.scale(0.35)).add(side.scale(0.72 * s)), 0.3), color: pink, layer: 3) }
+        scene.shape(sack.Shape2.circle(t.pos.sub(m.ahead.scale(0.35)), 0.78), color: sack.Color { a: there, ..sack.Color.rgb(0.36, 0.34, 0.4) }, layer: 4)
+        scene.shape(sack.Shape2.circle(t.pos.add(m.ahead.scale(0.2)), 0.66), color: sack.Color { a: there, ..sack.Color.rgb(0.42, 0.4, 0.47) }, layer: 4)
+        scene.shape(sack.Shape2.circle(t.pos.sub(m.ahead.scale(0.3)), 0.45), color: sack.Color { a: there, ..color }, layer: 5)
+        scene.shape(sack.Shape2.circle(t.pos.add(m.ahead.scale(0.9)), 0.2), color: pink, layer: 5)
+    }
+}
+
+pub fn main() -> u8 needs { platform.Computer } {
+    provide { platform.Native, screen.Screen } {
+        platform.play_with<Moles>("moles", platform.DesktopOptions {}) { w => screen.show(w.front.ui) }
+    }
+}

@@ -69,7 +69,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 170 types and 471 functions, in the namespace `sack`.
+Every game has it. These are its 170 types and 477 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -855,7 +855,7 @@ pub fn shift3(mut s: Store<Transform3>, by: math.Vec3)
 /// `shift3` for what every `Camera3` looks at.
 pub fn shift_targets(mut s: Store<Camera3>, by: math.Vec3)
 
-/// `shift2` for `cx.camera` and the cameras of `cx.views`: where each is and where it wants to be.
+/// `shift2` for `cx.camera` and the cameras of `cx.views`: where each is and where it wants to be. What a film shows moves along.
 pub fn shift_camera(mut cx: Ctx, by: math.Vec2)
 
 /// Puts a copy of a run where its last picture shows it. For a tool that draws the picture again, or that draws something
@@ -869,7 +869,7 @@ pub fn as_shown<G: World>(mut world: G, mut cx: Ctx)
 pub fn lend_shown<G: World>(mut world: G, mut cx: Ctx, share: f32, tells: bool, each: (G, Ctx) -> ())
 
 /// The picture of a run that stands still between two frames, with everything where it is and nothing on its way. For a tool
-/// that holds a game. The 2D camera of `cine` stays where the last frame had it.
+/// that holds a game. A film shows what it showed in the last frame.
 pub fn draw_again<G: Game + World>(world: G, cx: Ctx) -> Scene
 ```
 
@@ -3286,7 +3286,7 @@ pub fn Sim.hold<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
 pub fn Sim.release<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
 pub fn Sim.tap<G>(mut t: Sim<G>, b: Button, by: Hand = Hand {})
 
-/// Points at a place in the 2D world, as the camera sees it now.
+/// Points at a place in the 2D world, as one sees it now: through `cx.camera`, or through a film that shows.
 pub fn Sim.point_at<G>(mut t: Sim<G>, world: math.Vec2)
 pub fn Sim.heard<G>(t: Sim<G>, sound: Sound) -> u64
 
@@ -4116,8 +4116,8 @@ pub const MOST_VIEWS_3D: u64 = 4
 
 /// Who has which part of the window. See the top of this file.
 pub struct Views {
-    /// Shows the whole window through `cx.camera` and `scene.eye` for a while, as in a cutscene. The parts keep their cameras and are there
-    /// again afterwards.
+    /// Shows the whole window through `cx.camera` and `scene.eye` for a while, such as for a map. The parts keep their cameras and are there again
+    /// afterwards. A film of `engine/cine` does this by itself.
     pub whole: bool = false
     // private state
 }
@@ -4140,6 +4140,31 @@ pub fn Views.split(mut v: Views, players: [Player], how: SplitHow = SplitHow {})
 /// Makes one picture of the window again, through `cx.camera`.
 pub fn Views.join(mut v: Views)
 
+/// Gives the whole window to a film for so many steps, of which the running one is the first. `engine/cine` says it anew in each step, so a game
+/// does not. It runs out by itself, and never while the time stands still. So the parts are back after a film however it ended, and between two
+/// films that follow each other they do not flash up. 0 takes the window and the picture back at once, such as for a new game. What the game says
+/// itself with `whole` stays as it is.
+pub fn Views.give_to_film(mut v: Views, steps: u64)
+
+/// The next picture is that of `cx.camera` again, and `cx.seen_camera()` knows it from now on. The window stays with a film as long as it was
+/// given. `cine.show2` says it.
+pub fn Views.end_film(mut v: Views)
+
+/// Shows the next picture from here, in the whole window. `cx.camera` stays as the game has it, and it goes on meanwhile. Only `draw` finds this
+/// view there. `nudge` is a shake of the film, and one that the game says of `cx.camera` comes on top. `cine.show2` says it for each picture of a
+/// film, so a game with films of `engine/cine` does not. Call it in `update` or `late_update`.
+pub fn Views.show_film(mut v: Views, pos: math.Vec2, zoom: f32, nudge: Nudge)
+
+/// The 2D camera through which one looks: that of a film while one shows, and otherwise `cx.camera`. For a label that lies over a thing, and for
+/// what lies under the pointer.
+///
+/// Ask it in `update`, `late_update` and `draw`. Before `late_update` has shown the next picture of a film it is that of the last one. How long ago
+/// that was depends on the screen, so a step does not ask it: in a network session two computers would hear two answers.
+pub fn Ctx.seen_camera(cx: Ctx) -> Camera2
+
+/// Whether one picture has the whole window for a while although players have parts, for a film or because the game set `whole`.
+pub fn Views.is_whole(v: Views) -> bool
+
 /// Whether players have parts of their own.
 pub fn Views.is_split(v: Views) -> bool
 
@@ -4153,6 +4178,9 @@ pub fn Views.of(v: Views, p: Player) -> view Camera2 from
 /// Changes the 2D camera of a player: `views.edit(p) { mut c => c.target = t.pos }`. While nobody has a part it is `cx.camera`, and for
 /// `sack.EVERYBODY` it is that one and those of all parts.
 pub fn Views.edit(mut v: Views, p: Player, change: (mut Camera2) -> ())
+
+/// Changes `cx.camera` alone, and no part, from a system that takes `sack.Views`: `views.edit_window { mut c => c.target = t.pos }`.
+pub fn Views.edit_window(mut v: Views, change: (mut Camera2) -> ())
 
 /// Where the part of a player lies in the window, in pixels: left, top, width and height. The whole window for somebody without one.
 pub fn Views.area(v: Views, p: Player) -> [u32; 4]
