@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 47 types and 149
+3D rigid bodies: piles, characters, ragdolls, cars and triangle levels. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 151
 functions of the package, in the namespace `phys3`.
 
 | File | What it holds |
@@ -11,6 +11,7 @@ functions of the package, in the namespace `phys3`.
 | `body` | What a game says about a body and its colliders |
 | `car` | Cars: a body on wheels that are springs |
 | `cut` | Cuts a solid with hollows into convex parts, because only convex things can move |
+| `joint_break` | Joints break after a step, in id order, so its live solver rows stay valid until it ends |
 | `joints` | Joints: what ties two bodies together |
 | `keep` | A space as bytes: `space.to_bytes()` writes down all of it, and `Space.from_bytes` brings it back |
 | `linear` | The linear algebra that `math` lacks: symmetric matrices, rigid poses, and rotations that trust their quaternion to have unit length |
@@ -33,6 +34,7 @@ pub struct Colliders { pub list: Vec<Collider> = [] }
 
 /// Ties the bodies of two entities together. It can sit on either of them or on an entity of its own.
 /// The joint goes when this component or either body goes.
+/// After it breaks, changing this component or leaving it absent for a step and adding it again rearms it.
 @derive(Copy, Eq, sack.Component)
 pub struct Tie {
     pub a: sack.Id
@@ -59,10 +61,15 @@ pub struct Bump {
 /// The other entity, when `e` is one of the two.
 pub fn Bump.other(b: Bump, e: sack.Id) -> Option<sack.Id>
 
-/// What touched and what parted in the last step, for any system to read. The next step replaces it.
+/// A tie that broke in the last step, naming the entity that has its `Tie` component.
+@derive(Copy, sack.Saved)
+pub struct Break { pub tie: sack.Id, pub a: sack.Id, pub b: sack.Id, pub force: f32 }
+
+/// What touched, parted or broke in the last step. The next step replaces it.
 @derive(sack.Saved)
 pub struct Bumps {
     pub list: Vec<Bump> = []
+    pub broken: Vec<Break> = []
 }
 
 /// Which entity has which body.
@@ -416,6 +423,17 @@ pub fn cut_convex(points: [math.Vec3], triangles: [(u32, u32, u32)], rules: CutR
 pub fn Space.add_parts(mut s: Space, body: BodyId, parts: [Vec<math.Vec3>], like: Collider) -> u64
 ```
 
+## `joint_break.blood`: Joints break after a step, in id order, so its live solver rows stay valid until it ends
+
+```blood
+/// A joint that broke in the last step. Its id no longer names a live joint.
+@derive(Copy)
+pub struct Broken { pub joint: JointId, pub a: BodyId, pub b: BodyId, pub force: f32 }
+
+/// Takes the broken joints of the last step once. The next step replaces this list too.
+pub fn Space.take_broken(mut s: Space) -> Vec<Broken>
+```
+
 ## `joints.blood`: Joints: what ties two bodies together
 
 ```blood
@@ -480,6 +498,8 @@ pub struct Joint {
     pub strength: f32 = 1000.0
     /// A grab's wished rotation in the world. `None` lets the body turn freely.
     pub facing: Option<math.Quat> = Option.None
+    /// Breaks after a step whose peak point force exceeds this many newtons. `None` never breaks.
+    pub break_force: Option<f32> = Option.None
     /// How hard the joint rubs: newton metres against turning, newtons against sliding. A ragdoll needs
     /// some, or its limbs swing for ever.
     pub friction: f32 = 0.0
@@ -516,6 +536,9 @@ pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint
 
 /// Drives a hinge or slider towards `at`, using at most `strength` newton metres or newtons.
 pub fn Joint.aimed(j: Joint, at: f32, hertz: f32, damping: f32, strength: f32) -> Joint
+
+/// Lets a joint break when its point force exceeds `force` newtons. Pure torque does not count.
+pub fn Joint.breaks(j: Joint, force: f32) -> Joint
 
 /// Gives a distance joint, hinge, slider or grab a spring. The hinge and slider return towards position 0.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint
@@ -563,8 +586,7 @@ pub fn Space.joint_lean(s: Space, id: JointId) -> f32
 /// How far a joint is from where it should be, in metres.
 pub fn Space.joint_error(s: Space, id: JointId) -> f32
 
-/// How hard a joint had to hold in the last step, as a force. For joints that break: `if s.joint_load(j) >
-/// 500.0 { s.unjoin(j) }`.
+/// How hard a joint held in the last substep, as a point force. `.breaks(force)` checks peaks too.
 pub fn Space.joint_load(s: Space, id: JointId) -> f32
 
 /// How far a joint is outside its limit, in the units of `joint_position`, or a cone's axis outside its

@@ -150,8 +150,16 @@ their spring energy is intentional, and restoring lost kinetic energy there woul
 Tests cover 2 Hz periods within two percent, vertical sag within 1 mm, caps, retargeting, limits,
 sleep, switches between position and speed motors, and mixed body times on different threads.
 
-## What else keeps things still
+`.breaks(force)` records the largest point force seen while solving a substep, including a spring,
+position motor or grab. A hit in the first substep still counts when the last one is calm. Only
+joints with a breaking threshold enter the extra list. At the end of the step they are removed in
+id order, so no current tree row becomes stale while it is in use. The threshold is a force, not a
+torque. `Space.take_broken()` returns joint and body ids once; `Part.bumps.broken` names the `Tie`
+entity. The module remembers a broken tie through saves instead of remaking it on the next step.
+Changing its component, or leaving it absent for a step before readding it, rearms it. Tests check loads just above and below
+one body's weight, early impulse peaks, wake and sleep, saved events, id order and thread replay.
 
+## What else keeps things still
 
 Three defects were found by asking why a pile would not fall asleep. Each looked like a weak solver, and none was one.
 

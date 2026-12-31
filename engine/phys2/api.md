@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 39 types and 138
+2D rigid bodies for platformers, physics puzzles and games seen from above. The comment in [`package.blood`](package.blood) says how to begin. These are the 41 types and 140
 functions of the package, in the namespace `phys2`.
 
 | File | What it holds |
@@ -11,6 +11,7 @@ functions of the package, in the namespace `phys2`.
 | `body` | What a game says about a body and its colliders |
 | `bytes` | A space as bytes, and back |
 | `joint` | Joints: what ties two bodies together |
+| `joint_break` | Joints break after a step, while their solver rows are no longer in use |
 | `mover` | A character that a player steers |
 | `pose` | Rotations, poses and boxes: the small geometry that everything else in `phys2` is written with |
 | `problems` | What a space refuses, and what it says about it |
@@ -54,6 +55,7 @@ pub struct Colliders { pub list: Vec<Collider> = [] }
 
 /// Ties the bodies of two entities together. It can sit on either of them or on an entity of its own.
 /// The joint goes when this component or either body goes.
+/// After it breaks, changing this component or leaving it absent for a step and adding it again rearms it.
 @derive(Copy, Eq, sack.Component)
 pub struct Tie {
     pub a: sack.Id
@@ -80,10 +82,15 @@ pub struct Bump {
 /// The other entity, when `e` is one of the two.
 pub fn Bump.other(b: Bump, e: sack.Id) -> Option<sack.Id>
 
-/// What touched and what parted in the last step, for any system to read. The next step replaces it.
+/// A tie that broke in the last step, naming the entity that has its `Tie` component.
+@derive(Copy, sack.Saved)
+pub struct Break { pub tie: sack.Id, pub a: sack.Id, pub b: sack.Id, pub force: f32 }
+
+/// What touched, parted or broke in the last step. The next step replaces it.
 @derive(sack.Saved)
 pub struct Bumps {
     pub list: Vec<Bump> = []
+    pub broken: Vec<Break> = []
 }
 
 /// Which entity has which body.
@@ -265,7 +272,7 @@ pub struct ColliderId {
 }
 
 /// Names a joint in a space. It lasts as long as the joint.
-@derive(Copy, Eq, Show, sack.Saved)
+@derive(Copy, Eq, Show, Keep, std.Default, sack.Saved)
 pub struct JointId {
     // private state
 }
@@ -395,6 +402,8 @@ pub struct Joint {
     pub strength: f32 = 1000.0
     /// A grab's wished angle in the world. `None` lets the body turn freely.
     pub facing: Option<f32> = Option.None
+    /// Breaks after a step whose peak point force exceeds this many newtons. `None` never breaks.
+    pub break_force: Option<f32> = Option.None
     /// Whether the two bodies still collide with each other.
     pub collide: bool = false
 }
@@ -425,6 +434,9 @@ pub fn Joint.driven(j: Joint, speed: f32, strength: f32) -> Joint
 
 /// Drives a hinge or slider towards `at`, using at most `strength` newton metres or newtons.
 pub fn Joint.aimed(j: Joint, at: f32, hertz: f32, damping: f32, strength: f32) -> Joint
+
+/// Lets a joint break when its point force exceeds `force` newtons. Pure torque does not count.
+pub fn Joint.breaks(j: Joint, force: f32) -> Joint
 
 /// The same joint with some give.
 pub fn Joint.sprung(j: Joint, hertz: f32, damping: f32) -> Joint
@@ -470,12 +482,22 @@ pub fn Space.joint_position(s: Space, id: JointId) -> f32
 /// How far a joint is from where it should be, in units. 0 for a grab and for a spring.
 pub fn Space.joint_error(s: Space, id: JointId) -> f32
 
-/// How hard a joint had to hold in the last step, as a force. For joints that break: `if s.joint_load(j) >
-/// 500.0 { s.unjoin(j) }`.
+/// How hard a joint held in the last step, as a point force. `.breaks(force)` checks substep peaks too.
 pub fn Space.joint_load(s: Space, id: JointId) -> f32
 
 /// How far a joint is outside its limit, in the units of `joint_position`. 0 without a limit.
 pub fn Space.joint_beyond(s: Space, id: JointId) -> f32
+```
+
+## `joint_break.blood`: Joints break after a step, while their solver rows are no longer in use
+
+```blood
+/// A joint that broke in the last step. Its id no longer names a live joint.
+@derive(Copy, Keep, std.Default)
+pub struct Broken { pub joint: JointId, pub a: BodyId, pub b: BodyId, pub force: f32 }
+
+/// Takes the broken joints of the last step once. The next step replaces this list too.
+pub fn Space.take_broken(mut s: Space) -> Vec<Broken>
 ```
 
 ## `mover.blood`: A character that a player steers
