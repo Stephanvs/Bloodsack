@@ -6,7 +6,7 @@ COMPUTE_UNIFORM(Asking, asking, 0);
 // The place in `at.xyz`, and the lamp's radius in `at.w`. The lamp stands at zero and shines 10 metres far, and so does its map.
 struct Given { float4 at; };
 COMPUTE_SAMPLED(Sampler2DShadow, map, 0);
-COMPUTE_SAMPLED(Sampler2D, raw, 1);
+COMPUTE_SAMPLED(DEPTH_MAP, raw, 1);
 COMPUTE_READ(StructuredBuffer<Given>, places, 2);
 COMPUTE_WRITE(RWStructuredBuffer<float4>, found, 0);
 

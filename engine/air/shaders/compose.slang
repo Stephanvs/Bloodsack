@@ -1,8 +1,9 @@
+#include "depth.slangh"
 // Puts the air over a picture of solid things: sky, haze, clouds and fog, from far to near.
 #include "air.slang"
 FRAGMENT_UNIFORM(AirFrame, frame, 0);
 FRAGMENT_SAMPLED(Sampler2D, solid, 0);
-FRAGMENT_SAMPLED(Sampler2D, depths, 1);
+FRAGMENT_SAMPLED(DEPTH_MAP, depths, 1);
 FRAGMENT_SAMPLED(Sampler2D, view, 2);
 FRAGMENT_SAMPLED(Sampler2D, through, 3);
 FRAGMENT_SAMPLED(Sampler2D, again, 4);
@@ -183,7 +184,7 @@ float4 compose_fs(Out i) : SV_Target
 {
     float longer;
     float3 dir = ray_through(frame, i.uv, longer);
-    float raw = depths.SampleLevel(i.uv, 0).r;
+    float raw = DEPTH_LEVEL(depths, i.uv, 0).r;
     bool empty = raw == frame.depth.z;
     float depth = 1e7;
     float3 color;

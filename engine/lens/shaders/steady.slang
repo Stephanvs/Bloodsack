@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // Antialiasing and upscaling over time. Each frame is drawn with its samples shifted by a part of a pixel.
 // This pass moves the result of the last frames to where things are now, drops what no longer fits, and adds
@@ -18,7 +19,7 @@ struct Mine
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, hdr, 0);
 COMPUTE_SAMPLED(Sampler2D, solid, 1);       // `hdr` before anything see-through
-COMPUTE_SAMPLED(Sampler2D, depth, 2);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 2);
 COMPUTE_SAMPLED(Sampler2D, motion, 3);
 COMPUTE_SAMPLED(Sampler2D, ambient, 4);     // the key of the thing in `a`
 COMPUTE_SAMPLED(Sampler2D, last, 5);
@@ -206,7 +207,7 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         high = max(high, c);
         m1 += c;
         m2 += c * c;
-        float d = TEXEL(depth, p, frame.size.zw).r;
+        float d = DEPTH_FETCH(depth, p, frame.size.zw).r;
         depths[i] = d;
         farthest = min(farthest, d);
         if (d > nearest) { nearest = d; at_nearest = p; }

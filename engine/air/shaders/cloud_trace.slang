@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // Marches through the clouds for a quarter of the screen's pixels in each direction.
 #include "cloud_shapes.slang"
@@ -5,7 +6,7 @@ COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler3D, shape, 0);
 COMPUTE_SAMPLED(Sampler3D, detail, 1);
 COMPUTE_SAMPLED(Sampler3D, weather, 2);
-COMPUTE_SAMPLED(Sampler2D, depths, 3);
+COMPUTE_SAMPLED(DEPTH_MAP, depths, 3);
 COMPUTE_SAMPLED(Sampler2D, through, 4);
 COMPUTE_SAMPLED(Sampler2D, again, 5);
 COMPUTE_SAMPLED(Sampler3D, haze, 6);
@@ -48,7 +49,7 @@ void cloud_trace_cs(uint3 id : SV_DispatchThreadID)
     for (int k = 0; k < 5; k++)
     {
         float2 off = float2(k == 1 ? -1 : k == 2 ? 1 : 0, k == 3 ? -1 : k == 4 ? 1 : 0) * 1.5;
-        float raw = depths.SampleLevel(uv + off / frame.cloud_size.xy, 0).r;
+        float raw = DEPTH_LEVEL(depths, uv + off / frame.cloud_size.xy, 0).r;
         behind = max(behind, raw == frame.depth.z ? 1e9 : linear_depth(frame, raw) * longer);
     }
     if (behind <= range.x) range.y = 0;

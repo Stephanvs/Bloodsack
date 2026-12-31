@@ -1,3 +1,4 @@
+#include "depth.slangh"
 // Light from all around, for each pixel: what bounced, what glows, and the sky. It takes the place of the
 // engine's `ambient`, which knows the sky alone.
 #include "field.slangh"
@@ -6,7 +7,7 @@ FRAGMENT_FRAME;
 FRAGMENT_UNIFORM(Field, field, 1);
 struct Mine { float4 numbers; };  // 1 when rays gave the light; 1 to show irradiance over pi, 2 to show openness
 FRAGMENT_UNIFORM(Mine, mine, 2);
-FRAGMENT_SAMPLED(Sampler2D, depth, 0);
+FRAGMENT_SAMPLED(DEPTH_MAP, depth, 0);
 FRAGMENT_SAMPLED(Sampler2D, surface, 1);
 FRAGMENT_SAMPLED(Sampler2D, albedo, 2);
 FRAGMENT_SAMPLED(Sampler2D, energy, 3);
@@ -29,7 +30,7 @@ Out only(float4 light) { Out o = { light, 0 }; return o; }
 [shader("fragment")]
 Out around_fs(Cover i)
 {
-    float raw = depth.SampleLevel(i.uv, 0).r;
+    float raw = DEPTH_LEVEL(depth, i.uv, 0).r;
     if (raw <= 0) return only(mine.numbers.y == 2 ? 1 : float4(0, 0, 0, 1));
     float4 g = surface.SampleLevel(i.uv, 0);
     if (g.z < 0) return only(float4(0, 0, 0, 1));

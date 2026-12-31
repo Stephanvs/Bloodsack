@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // The blur of a lens that is focused on one distance. Each place gathers light from a disc around it: from every
 // place whose own circle reaches this far. The loop follows Gustafsson, "Bokeh depth of field in a single pass", 2018.
@@ -8,7 +9,7 @@ struct Mine { float4 lens; };
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, soft, 1);
-COMPUTE_SAMPLED(Sampler2D, depth, 2);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 2);
 COMPUTE_OUTPUT_2D(float4, focused, 0, "rgba16f");
 
 static const int TAPS = 48;
@@ -21,7 +22,7 @@ void focus_cs(uint3 id : SV_DispatchThreadID)
     if (any(float2(id.xy) >= size)) return;
     float2 uv = (id.xy + 0.5) / size;
     float3 sharp = TEXEL(light, id.xy, 1 / size).rgb;
-    float d = depth.SampleLevel(uv, 0).r;
+    float d = DEPTH_LEVEL(depth, uv, 0).r;
     float own = clamp(mine.lens.y * size.y * (1 - mine.lens.x * d / frame.lens.x), -mine.lens.z, mine.lens.z);
     float3 sum = 0;
     float weights = 0, reached = 0;

@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // The fastest motion in each square of 16 pixels, in places of the picture for the time the shutter is open.
 #include "pass.slangh"
@@ -6,7 +7,7 @@ COMPUTE_FRAME;
 struct Mine { float4 shutter; };    // the open share of a frame, the longest streak as a share of the height, and the size of `speed`
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, motion, 0);
-COMPUTE_SAMPLED(Sampler2D, depth, 1);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 1);
 COMPUTE_OUTPUT_2D(float4, speed, 0, "rgba16f");
 
 #include "motion.slangh"

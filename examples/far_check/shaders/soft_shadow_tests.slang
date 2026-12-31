@@ -2,7 +2,7 @@
 #include "../../../engine/light/shaders/sun_shadow.slangh"
 COMPUTE_UNIFORM(Shadows, shadows, 0);
 COMPUTE_SAMPLED(Sampler2DArrayShadow, shadow, 0);
-COMPUTE_SAMPLED(Sampler2DArray, raw, 1);
+COMPUTE_SAMPLED(DEPTH_ARRAY, raw, 1);
 COMPUTE_SAMPLED(Sampler2DArrayShadow, far_map, 2);
 struct Place { float4 at; float4 normal; float4 light; };
 COMPUTE_READ(StructuredBuffer<Place>, places, 3);

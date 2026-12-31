@@ -1,3 +1,4 @@
+#include "depth.slangh"
 // Puts the mirror images in the place of the sky's light, as far as they can be trusted. What it adds is the
 // difference of the two, so other passes may change `ambient` before or after it.
 #include "surface.slangh"
@@ -6,7 +7,7 @@ FRAGMENT_FRAME;
 struct Mine { float4 strength; };  // of the mirror images, and 1 when `mirrored` says what `ambient` has
 FRAGMENT_UNIFORM(Mine, mine, 1);
 FRAGMENT_SAMPLED(Sampler2D, mirror, 0);
-FRAGMENT_SAMPLED(Sampler2D, depth, 1);
+FRAGMENT_SAMPLED(DEPTH_MAP, depth, 1);
 FRAGMENT_SAMPLED(Sampler2D, surface, 2);
 FRAGMENT_SAMPLED(Sampler2D, albedo, 3);
 FRAGMENT_SAMPLED(Sampler2D, environment, 4);
@@ -16,7 +17,7 @@ FRAGMENT_SAMPLED(Sampler2D, mirrored, 6);
 [shader("fragment")]
 float4 reflect_fs(Cover i) : SV_Target
 {
-    float d = depth.SampleLevel(i.uv, 0).r;
+    float d = DEPTH_LEVEL(depth, i.uv, 0).r;
     float4 g = surface.SampleLevel(i.uv, 0);
     if (d <= 0 || g.z > 0.8) return 0;
     // The four rays around, each as far as it lies on the same surface.
@@ -28,7 +29,7 @@ float4 reflect_fs(Cover i) : SV_Target
     for (int k = 0; k < 4; k++) {
         float2 o = float2(k & 1, k >> 1);
         float2 q = clamp(base + o, 0, size - 1);
-        float qd = depth.SampleLevel((q * 2 + 0.5) * frame.size.zw, 0).r;
+        float qd = DEPTH_LEVEL(depth, (q * 2 + 0.5) * frame.size.zw, 0).r;
         float w = (o.x > 0 ? f.x : 1 - f.x) * (o.y > 0 ? f.y : 1 - f.y) * exp(-abs(qd - d) / d * 40) + 1e-5;
         sum += mirror.SampleLevel((q + 0.5) / size, 0) * w;
         weights += w;

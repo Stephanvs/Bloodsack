@@ -404,7 +404,7 @@ creation refuses those limits and the device's combined storage-buffer limit
 before indexing host tables. This is not a full optional-format capability or
 cross-device ownership audit.
 
-On Windows, all nine WebGPU/package picture tests pass on the final source:
+At the first shader handover, all nine WebGPU/package picture tests passed on Windows:
 Swarm and 2D gallery have zero differing pixels; solids has zero pixels over
 6/255, maximum difference 2. Hidden-window resize also passes with zero pixels
 over 6, maximum differences 0 and 1. The dedicated failed-effect desktop test
@@ -416,3 +416,67 @@ WebGPU experimental for richer effects and the browser renderer rollout. Retain
 Direct3D 12 and Vulkan for the full native feature set. Shader acceptance is
 encouraging evidence for light, air and lens, but is not a claim that every one
 of their effects has matching pixels in a browser.
+
+
+## What has a proven picture
+
+This table separates accepted shader modules from effects whose actual bindings
+and pictures have been checked. The expanded module audit alone is not a
+working-effect claim.
+
+| Effect | Modules accepted | Picture proven through WebGPU |
+|---|---|---|
+| Swarm and 2D gallery | Yes | Windows against Direct3D 12, Linux against SDL Vulkan; window resize too |
+| Solid 3D gallery, engine passes | Yes | Windows and Linux comparisons and window resize above |
+| Dynamic light at Low tier with default film, solid and evening galleries | Yes for the exercised pipelines | Windows, first exact frame at time 0 and 480x270; zero pixels over 6/255, maximum differences 1 and 2 against Direct3D 12 |
+| Other light tiers, frames with history, panes and ray-shadow cases | Yes in the module audit | Not yet |
+| Other lens choices: mirrors, focus, motion blur and streaks | Yes in the module audit | Not yet |
+| Atmosphere, fog and clouds | Yes in the module audit | Not yet |
+| 2D lamps and bounce | Yes in the module audit | Not yet |
+| Complete GPU particle simulation and drawing | 35 of 53 | No; the remaining atomic and precise arithmetic refusals block it |
+
+The first dynamic-light draw caught a binding problem that the module audit
+could not see: Slang's regular `Sampler2D` becomes `texture_2d<f32>`, while the
+resource passed for it is a depth attachment. Binding a Depth32Float view then
+fails. `depth.slangh` declares the actual depth inputs and raw shadow maps as
+WGSL depth textures and reads their nearest clamped texels with integer loads.
+The native combined samplers and SampleLevel expressions stay as before. This
+covers the annotated light, lens and air shaders; it does not imply pictures
+have been tested for all of their choices. Their 144 native byte strings remain
+identical. The dynamic-light comparison is a regression test for the original
+binding failure.
+
+The lit reference is exactly `gallery.evening()` (and `gallery.solids()` for the
+other picture), `light.Dynamic(light.Options { tier: .Low })`, default
+`lens.Film`, a fresh renderer at time 0 with `exact = true`, one 480x270 frame,
+and no additional images or models. Each capture must have no renderer
+problems. Browser comparison of these fixtures is a separate pending proof.
+
+
+After the depth fix, both validator profiles were repeated on a Vulkan hardware
+adapter: 156 accepted modules/compute layouts at native limits, and 155 at
+WebGPU defaults, with only the same six-output depth pass over the default
+limit. A seventh deliberate break replaced the depth pass with a filtered ordinary
+float-texture input; the real lit draw then failed on the actual depth binding.
+The restored source passes all ten WebGPU tests, including the lit comparison.
+
+Package-owned test files on Windows pass 103 tests for light and lens, 29 for
+air, and 25 for VFX and light2. The earlier broad Linux reaching run included
+platform-specific examples and a separate Vulkan link dependency, so it is not
+a package verdict. Later Linux test starts were refused by the worker's low-disk
+guard. No cleanup was attempted. The previous Linux Swarm/basic-solids and
+window proofs remain recorded at their earlier commits; these richer lit
+pictures have only been compared on Windows so far.
+
+A browser host must also retain the stateful lighting layer across exports for
+a multi-frame dynamic-light claim. Recreating it can allocate its field again
+and take the synchronous model-readback path used when a layer joins an existing
+renderer. The first-frame fixture does not establish that lifecycle or temporal
+history behavior.
+
+
+The shared raw-shadow helpers also have two shader-test consumers in
+`far_check` and `light_check`. Their depth declarations and generated test
+shaders were updated together. The ten native payload strings in those
+fixtures are unchanged too, for 356 unchanged strings across the six engine
+packages and these two consumers. Shader freshness passes for the workspace.

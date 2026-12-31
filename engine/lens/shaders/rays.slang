@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // Mirror images of what is on the screen: one ray for every four pixels, in a direction that the roughness of
 // the surface spreads. The picture of the last frame says what the ray sees.
@@ -7,7 +8,7 @@
 #include "surface.slangh"
 #include "color.slangh"
 COMPUTE_FRAME;
-COMPUTE_SAMPLED(Sampler2D, depth, 0);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 0);
 COMPUTE_SAMPLED(Sampler2D, surface, 1);
 COMPUTE_SAMPLED(Sampler2D, motion, 2);
 COMPUTE_SAMPLED(Sampler2D, last, 3);
@@ -53,7 +54,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     float2 size = frame.size.xy;
     int2 p = min(int2(id.xy) * 2, int2(size) - 1);
     COMPUTE_STORE(rays, id.xy, 0);
-    float d = TEXEL(depth, p, frame.size.zw).r;
+    float d = DEPTH_FETCH(depth, p, frame.size.zw).r;
     float4 s = TEXEL(surface, p, frame.size.zw);
     if (d <= 0 || s.z > ROUGHEST || frame.expose.w == 0 || frame.expose.y <= 0) return;
 
@@ -110,7 +111,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
         t = max(first * (i + 1), share * share);
         if (t > 1) break;
         float3 q = a + line_ * t;
-        float there = depth.SampleLevel(q.xy, 0).r;
+        float there = DEPTH_LEVEL(depth, q.xy, 0).r;
         if (there > q.z) {
             // Behind something. It counts when the ray has not passed far behind it.
             float ray_far = frame.lens.x / max(q.z, 1e-7), thing = frame.lens.x / there;
@@ -126,7 +127,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     for (int j = 0; j < 5 && hit; j++) {
         float mid = (before + t) * 0.5;
         float3 q = a + line_ * mid;
-        if (depth.SampleLevel(q.xy, 0).r > q.z) t = mid; else before = mid;
+        if (DEPTH_LEVEL(depth, q.xy, 0).r > q.z) t = mid; else before = mid;
     }
     float2 found = (a + line_ * t).xy;
     float3 hn = unfold(TEXEL(surface, int2(found * size), frame.size.zw).xy);

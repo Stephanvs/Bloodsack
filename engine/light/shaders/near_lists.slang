@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "atomic.slangh"
 // The lamps of each tile that may reach a surface in it. `lists.slang` keeps those that reach anything behind the
 // tile, for fog and particles. This takes out the ones that end before the surfaces or begin behind them: Harada,
@@ -7,7 +8,7 @@
 COMPUTE_FRAME;
 struct Mine { float4 numbers; float4 across; };   // as in `lists.slang`
 COMPUTE_UNIFORM(Mine, mine, 1);
-COMPUTE_SAMPLED(Sampler2D, depth, 0);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 0);
 COMPUTE_READ(StructuredBuffer<Light>, lamps, 1);
 COMPUTE_READ(StructuredBuffer<uint>, bits, 2);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, near_bits, 0);
@@ -25,7 +26,7 @@ void near_lists_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
     uint across = uint(mine.numbers.x), down = uint(mine.numbers.y), words = uint(mine.numbers.z);
     if (index == 0) { nearest = 0x7F7FFFFF; farthest = 0; filled = 0; }
     GroupMemoryBarrierWithGroupSync();
-    float raw = any(id.xy >= uint2(frame.size.xy)) ? 0 : texel(depth, id.xy, frame.size.zw).r;
+    float raw = any(id.xy >= uint2(frame.size.xy)) ? 0 : DEPTH_TEXEL(depth, id.xy, frame.size.zw).r;
     float d = raw > 0 ? view_distance(frame, raw) : 0;
     if (raw > 0) { ATOMIC_MIN(nearest, asuint(d)); ATOMIC_MAX(farthest, asuint(d)); }
     GroupMemoryBarrierWithGroupSync();

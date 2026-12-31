@@ -1,9 +1,10 @@
 #include "output.slangh"
 // The surfaces at half size, and their distances in smaller and smaller pictures.
 #include "common.slangh"
+#include "depth.slangh"
 
 COMPUTE_FRAME;
-COMPUTE_SAMPLED(Sampler2D, depth, 0);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 0);
 COMPUTE_SAMPLED(Sampler2D, surface, 1);
 COMPUTE_OUTPUT_2D(float4, half_surface, 0, "rgba16f");
 COMPUTE_OUTPUT_2D(float, half0, 1, "r32f");
@@ -22,7 +23,7 @@ void depth_cs(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID)
 {
     uint2 size = uint2(frame.size.xy);
     uint2 at = min(stands_for(id.xy, frame.size.xy), size - 1);
-    float d = texel(depth, at, frame.size.zw).r;
+    float d = DEPTH_TEXEL(depth, at, frame.size.zw).r;
     d = d > 0 ? view_distance(frame, d) : NOTHING;
     COMPUTE_STORE(half_surface, id.xy, d < NOTHING ? texel(surface, at, frame.size.zw) : float4(0, 0, -1, 1));
     COMPUTE_STORE(half0, id.xy, d);

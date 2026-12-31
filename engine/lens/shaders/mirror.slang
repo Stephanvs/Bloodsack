@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // Makes one steady picture of the rays: those of the neighbours that lie on the same surface, and those of the
 // last frames.
@@ -5,7 +6,7 @@
 #include "color.slangh"
 COMPUTE_FRAME;
 COMPUTE_SAMPLED(Sampler2D, rays, 0);
-COMPUTE_SAMPLED(Sampler2D, depth, 1);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 1);
 COMPUTE_SAMPLED(Sampler2D, surface, 2);
 COMPUTE_SAMPLED(Sampler2D, motion, 3);
 COMPUTE_SAMPLED(Sampler2D, last, 4);
@@ -30,7 +31,7 @@ void mirror_cs(uint3 id : SV_DispatchThreadID)
     mirror.GetDimensions(size.x, size.y);
     if (any(id.xy >= uint2(size))) return;
     int2 p = min(int2(id.xy) * 2, int2(frame.size.xy) - 1);
-    float d = TEXEL(depth, p, frame.size.zw).r;
+    float d = DEPTH_FETCH(depth, p, frame.size.zw).r;
     float4 s = TEXEL(surface, p, frame.size.zw);
     COMPUTE_STORE(mirror, id.xy, 0);
     if (d <= 0 || s.z > 0.8) return;
@@ -45,7 +46,7 @@ void mirror_cs(uint3 id : SV_DispatchThreadID)
         int2 full = min(q * 2, int2(frame.size.xy) - 1);
         float4 r = TEXEL(rays, q, 1 / size);
         r.rgb /= 1 + luminance(r.rgb) * squeeze;
-        float qd = TEXEL(depth, full, frame.size.zw).r;
+        float qd = DEPTH_FETCH(depth, full, frame.size.zw).r;
         float4 qs = TEXEL(surface, full, frame.size.zw);
         float w = wide * exp(-abs(qd - d) / d * 40) * pow(saturate(dot(unfold(qs.xy), n)), 32) * exp(-abs(qs.z - s.z) * 20);
         w = i == 0 ? 1 : w;

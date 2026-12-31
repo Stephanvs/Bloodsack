@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // How blurred each place is, and a half-size picture to blur.
 #include "pass.slangh"
@@ -6,7 +7,7 @@ COMPUTE_FRAME;
 struct Mine { float4 lens; };   // metres to what is sharp, the blur at infinity as a share of the picture's height, the most pixels
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
-COMPUTE_SAMPLED(Sampler2D, depth, 1);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 1);
 COMPUTE_OUTPUT_2D(float4, soft, 0, "rgba16f");    // light, and the radius in pixels of the picture: below 0 in front
 
 [shader("compute")]
@@ -20,7 +21,7 @@ void soft_cs(uint3 id : SV_DispatchThreadID)
     float radius = 0, weights = 0;
     for (int i = 0; i < 4; i++) {
         float2 at = uv + (float2(i & 1, i >> 1) - 0.5) / frame.counts.zw;
-        float d = depth.SampleLevel(at, 0).r;
+        float d = DEPTH_LEVEL(depth, at, 0).r;
         // A thin lens: the circle grows with the distance from the sharp plane, in one over metres.
         float r = clamp(mine.lens.y * frame.counts.w * (1 - mine.lens.x * d / frame.lens.x), -mine.lens.z, mine.lens.z);
         float3 c = light.SampleLevel(at, 0).rgb;

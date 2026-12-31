@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // The light that gets to points in the air before the camera, for fog: the sky as far as they see it, and what walls send back.
 #include "field.slangh"
@@ -8,7 +9,7 @@ COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, field_map, 0);
 COMPUTE_SAMPLED(Sampler2D, reach_map, 1);
 COMPUTE_SAMPLED(Sampler2D, environment, 2);
-COMPUTE_SAMPLED(Sampler2D, depth, 3);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 3);
 COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), around, 0);
 
 [shader("compute")]
@@ -20,7 +21,7 @@ void air_around_cs(uint3 id : SV_DispatchThreadID)
     if (any(id >= size)) return;
     float2 uv = (id.xy + 0.5) / size.xy;
     // A point behind a wall stands for the air before it, because a look close to the wall mixes both.
-    float distance = max(min(around_distance(id.z), view_distance(frame, depth.SampleLevel(uv, 0).r) * 0.98 - 0.15), 0.2);
+    float distance = max(min(around_distance(id.z), view_distance(frame, DEPTH_LEVEL(depth, uv, 0).r) * 0.98 - 0.15), 0.2);
     float3 at = world_at(frame, uv, frame.lens.x / distance);
     // Four directions that lie evenly around the point.
     static const float3 WAYS[4] = { float3(0.577, 0.577, 0.577), float3(-0.577, -0.577, 0.577), float3(-0.577, 0.577, -0.577), float3(0.577, -0.577, -0.577) };

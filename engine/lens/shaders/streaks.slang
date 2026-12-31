@@ -1,3 +1,4 @@
+#include "depth.slangh"
 #include "output.slangh"
 // Blur along the way things move. The squares and the test by depth are those of McGuire and others, "A
 // Reconstruction Filter for Plausible Motion Blur", 2012. The weights are those of Jimenez, "Next Generation Post
@@ -9,7 +10,7 @@ struct Mine { float4 shutter; };
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, motion, 1);
-COMPUTE_SAMPLED(Sampler2D, depth, 2);
+COMPUTE_SAMPLED(DEPTH_MAP, depth, 2);
 COMPUTE_SAMPLED(Sampler2D, speed, 3);
 COMPUTE_OUTPUT_2D(float4, streaked, 0, "rgba16f");
 #include "motion.slangh"
@@ -36,7 +37,7 @@ void streaks_cs(uint3 id : SV_DispatchThreadID)
     if (longest < 1) { COMPUTE_STORE(streaked, id.xy, float4(here, 1)); return; }
     int2 in_size = int2(frame.size.xy);
     int2 p = clamp(int2(uv * in_size), 0, in_size - 1);
-    float d = max(TEXEL(depth, p, frame.size.zw).r, 1e-7);
+    float d = max(DEPTH_FETCH(depth, p, frame.size.zw).r, 1e-7);
     float own = length(motion_at(motion, depth, p, mine.shutter) * size) * 0.5;
     float3 sum = 0;
     float weights = 0;
@@ -45,7 +46,7 @@ void streaks_cs(uint3 id : SV_DispatchThreadID)
         float2 at = uv + v * t;
         if (any(at < 0) || any(at > 1)) continue;
         int2 q = clamp(int2(at * in_size), 0, in_size - 1);
-        float qd = max(TEXEL(depth, q, frame.size.zw).r, 1e-7);
+        float qd = max(DEPTH_FETCH(depth, q, frame.size.zw).r, 1e-7);
         float reach = length(motion_at(motion, depth, q, mine.shutter) * size) * 0.5;
         float far = abs(t) * longest;
         // 1 when it lies in front of this place, by one over the distance.

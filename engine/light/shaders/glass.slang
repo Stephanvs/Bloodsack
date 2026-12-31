@@ -1,3 +1,4 @@
+#include "depth.slangh"
 // See-through models: the sun, the lamps of the tile with their shadows, and what has bounced. Glass is not in the depth
 // picture, so what is worked out for each pixel of the picture says nothing about it. The points of the light field do.
 #define MAPS 15
@@ -13,7 +14,7 @@ struct Mine
 };
 FRAGMENT_UNIFORM(Mine, mine, 3);
 FRAGMENT_SAMPLED(Sampler2DShadow, lamp_map, 9);
-FRAGMENT_SAMPLED(Sampler2D, lamp_raw, 10);
+FRAGMENT_SAMPLED(DEPTH_MAP, lamp_raw, 10);
 FRAGMENT_SAMPLED(Sampler2D, lobes, 11);
 FRAGMENT_SAMPLED(Sampler2D, field_map, 12);
 FRAGMENT_SAMPLED(Sampler2D, reach_map, 13);
