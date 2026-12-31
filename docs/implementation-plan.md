@@ -6,14 +6,14 @@ This plan says what each part of the engine can do today, what is missing, and w
 
 ## Where the engine stands
 
-A game in 2D or 3D runs in a window on Windows, and without a window on Windows and Linux. On Linux three of the examples draw the same pictures as on Windows, in a hidden window so far, after `tools/platform/build-sdl.sh` has built SDL once. `sack new my_game` makes one with a title, a pause, settings and an end, and `sack new my_game --3d` makes it in 3D.
+A game in 2D or 3D runs in a window on Windows and Linux, and without a window on both. On Linux it was tried with a software driver so far, and not yet with a real graphics card: see [`linux.md`](linux.md). `sack new my_game` makes one with a title, a pause, settings and an end, and `sack new my_game --3d` makes it in 3D.
 
 | Area | Works | Missing |
 |---|---|---|
 | Game structure | Entities, components in stores, systems as plain functions, modules, events, states, parents and children, one world for each game | Two systems of one game side by side on several threads. A module can do heavy work of its own on them |
 | Frame loop | Steps of a sixtieth of a second, whatever the display does, and pictures between two steps, so that everything moves evenly at 50 pictures a second and at 144. The same input gives the same run on every computer | Nothing that we know of |
 | Saves | A player's progress survives a new version of the game. A whole run is kept and goes on | A run that goes on after the game has changed |
-| Window and input | Windows, and first pictures of games on Linux, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | Linux and macOS windows |
+| Window and input | Windows and Linux, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | macOS windows. A Linux system older than Debian 13 or Ubuntu 24.04 |
 | Graphics card | A contract of the engine's own, a simulator for tests, and a checker that explains mistakes. Direct3D 12 and Vulkan through SDL. `engine/vulkan` on its own, with rays that the card answers | `engine/vulkan` under Vulkan's validation layer. Screens with a high range |
 | 2D | Sprites, shapes, text, particles, tile maps, four ways to blend, lamps with soft shadows, a part of the window for each of up to four players | Light that bounces in 2D. Shaders of a game's own for sprites |
 | 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. Models that are far away have fewer triangles by themselves. A part of the window for each player. A game adds passes with a layer | Virtual geometry in the same frame |
@@ -34,7 +34,7 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Worlds | Levels as text, tile maps, terrain, generated layouts, things that stream | Terrain and tiles that stream in pieces |
 | Tools | `sack` makes, runs, checks, measures and packs a game, plays a level by itself, and saves a picture of a game without a window or a graphics card. An inspector that stops, steps and goes back, drawing for debugging, recordings that play again exactly | A design view while the game runs |
 | Multiplayer over a network | Prediction, rollback and a lobby, on a simulated network | Real sockets and encryption. On hold |
-| Platforms | Windows | Linux, macOS, the web, Xbox, PlayStation, Switch |
+| Platforms | Windows and Linux. In a browser the rules, input, sound and saves of a 2D game, with a stand-in for its pictures | Real pictures in a browser, macOS, Xbox, PlayStation, Switch |
 
 ## What is built next
 
@@ -42,13 +42,13 @@ The order can change. What a player or an author meets first comes first.
 
 These are under way side by side since the evening of 2026-12-31:
 
-1. **More platforms.** The aim is Windows, Linux, macOS, the web, and later Xbox, PlayStation and Switch. A window on Linux comes first, and macOS is prepared with it. An experiment finds out whether a game can draw through WebGPU, unchanged, with the graphics layer of [Bones](https://github.com/spacemandev-git/bones-games-engine), and run in a browser. Its answer decides how the web and macOS are done. Consoles need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
-2. **Checks on GitHub** for each push.
+1. **More platforms.** The aim is Windows, Linux, macOS, the web, and later Xbox, PlayStation and Switch. Linux works, and macOS is being prepared. An experiment finds out whether a game can draw through WebGPU, unchanged, with the graphics layer of [Bones](https://github.com/spacemandev-git/bones-games-engine), and run in a browser. Its answer decides how the web and macOS are done. Consoles need the consent of their makers and tools that may not be in a public repository, so each gets a backend of its own outside of this one.
+2. **Checks on GitHub** for each push. They run on Linux and are not green yet.
 3. **Heaps, stacks and crowds of ragdolls in 3D physics** as fast as those of the quickest engine we can compare with.
 4. **Water** and other liquids, with things that float.
 5. **Virtual geometry in the frame of a game,** with light, shadows, sky and smooth edges, and without a word from the author.
 6. **Smoke with real thickness, and shadows farther than 80 m.**
-7. **Paints for sprites, and light that bounces in 2D.**
+7. **Light that bounces in 2D.** Paints for sprites are done.
 8. **A voice that reads the menus, and captions.**
 
 After them:
