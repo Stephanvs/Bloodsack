@@ -49,7 +49,8 @@ pub struct Cam2 {
     pub offset: math.Vec2 = math.Vec2.ZERO
     /// Pixels per world unit. With several subjects, the closest it goes.
     pub zoom: f32 = 1.0
-    /// How far it zooms out to show every subject.
+    /// How far it zooms out to show every subject. Whoever is too far from the others even for that is left out until they are nearer
+    /// again. Of two the first one counts.
     pub zoom_least: f32 = 0.25
     /// Room around the outermost subjects, in world units.
     pub margin: f32 = 0.0
@@ -61,7 +62,8 @@ pub struct Cam2 {
     pub lag: math.Vec2 = math.Vec2 { x: 0.18, y: 0.3 }
     /// Seconds it looks ahead of a moving subject.
     pub lead: math.Vec2 = math.Vec2 { x: 0.35, y: 0.0 }
-    /// Seconds a change of zoom trails behind. It widens three times as fast, so nobody is cut off.
+    /// Seconds a change of zoom trails behind. It widens three times as fast, so nobody is cut off. It comes closer only after nobody has
+    /// needed the room for a second, so the picture does not breathe when somebody jumps. `sack.Calm` is that rule.
     pub zoom_lag: f32 = 0.5
     /// Platform snapping: it keeps its height while the subject jumps, and moves when it lands.
     pub ground: bool = false
@@ -91,6 +93,10 @@ pub struct State2 {
     pub pos: Glide2 = Glide2 {}
     /// The logarithm of the zoom.
     pub zoom: Glide = Glide {}
+    /// How high the picture is going to be, in world units.
+    pub calm: sack.Calm = sack.Calm {}
+    /// Somebody is left out.
+    pub few: bool = false
     pub roomy: bool = false
     pub low: Glide2 = Glide2 {}
     pub high: Glide2 = Glide2 {}
@@ -109,7 +115,23 @@ pub fn Cam2.cut(mut c: Cam2) { c.state.ready = false }
 pub fn Cam2.advance(mut c: Cam2, seen: [Seen2], size: math.Vec2, dt: f32) {
     c.state.was = c.state.view
     c.state.jumped = false
-    if seen.is_empty() || size.x < 1.0 || size.y < 1.0 || dt <= 0.0 { return }
+    if !(size.x >= 1.0 && size.y >= 1.0 && dt > 0.0) { return }
+    let closest = std.f32.max(c.zoom, 0.0001)
+    let widest = std.f32.clamp(c.zoom_least, 0.0001, closest)
+    let frame = c.framing(size)
+    let limits = c.limits.max(math.Vec2.splat(0.001))
+    let all: Vec<Seen2> = []
+    for s in seen {
+        if !s.pos.is_finite() || !s.radius.is_finite() { continue }
+        // Of several, one who fell out of the room is at its edge for the picture.
+        all.push(if seen.len() > 1 && frame.has_edges() { Seen2 { pos: s.pos.clamp(frame.low, frame.high), ..s } } else { s })
+    }
+    if all.is_empty() { return }
+    c.state.few = sack.keep_together(mut all, c.state.few, { s => s.pos.extend(0.0) }) { some, share =>
+        let (low, high) = around_all(some)
+        tall_for(frame, low, high, 0.0, limits) <= size.y / widest * share
+    }
+    let seen: [Seen2] = all
     let low = seen[0].pos.sub(math.Vec2.splat(seen[0].radius))
     let high = seen[0].pos.add(math.Vec2.splat(seen[0].radius))
     let grounded = true
@@ -138,14 +160,12 @@ pub fn Cam2.advance(mut c: Cam2, seen: [Seen2], size: math.Vec2, dt: f32) {
     c.state.count = seen.len()
     c.state.middle = middle
 
-    // Zoom so that everyone fits, with their margin, inside the limits.
-    let closest = std.f32.max(c.zoom, 0.0001)
-    let widest = std.f32.clamp(c.zoom_least, 0.0001, closest)
-    let need = spread.add(math.Vec2.splat(std.f32.max(c.margin, 0.0)))
-    let fits = std.f32.min(fit(need.x, c.limits.x * size.x), fit(need.y, c.limits.y * size.y))
-    let want = std.f32.ln(std.f32.clamp(fits, widest, closest))
-    let bare = std.f32.min(fit(spread.x, c.limits.x * size.x), fit(spread.y, c.limits.y * size.y))
-    let most = std.f32.ln(std.f32.max(bare, widest))
+    // Zoom so that everyone fits, with their margin, inside the limits. The picture rests while it is a little wider than that.
+    let (least, rests) = frame.rest(tall_for(frame, low, high, std.f32.max(c.margin, 0.0), limits), size.y / closest, size.y / widest)
+    if fresh { c.state.calm = sack.Calm.rest(least) } else { c.state.calm.follow(least, rests, dt) }
+    let want = std.f32.ln(size.y / c.state.calm.goal)
+    let bare = tall_for(frame, low, high, 0.0, limits)
+    let most = std.f32.ln(std.f32.max(size.y / std.f32.max(bare, 0.0001), widest))
     if fresh { c.state.zoom = Glide.rest(want) } else {
         // The faster they part, the less it trails, so the margin is seldom used up.
         let parting = (c.state.zoom.goal - want) / dt
@@ -178,7 +198,7 @@ pub fn Cam2.advance(mut c: Cam2, seen: [Seen2], size: math.Vec2, dt: f32) {
     if c.room is .Some(r) {
         let l = math.Vec2.new(std.f32.min(r.left, r.right), std.f32.min(r.bottom, r.top))
         let h = math.Vec2.new(std.f32.max(r.left, r.right), std.f32.max(r.bottom, r.top))
-        goal = inside(goal, half, l, h)
+        goal = sack.Framing { view: size, low: l, high: h }.place(goal, size.y / zoom)
         if fresh {
             c.state.low = Glide2.rest(l)
             c.state.high = Glide2.rest(h)
@@ -209,7 +229,7 @@ pub fn Cam2.advance(mut c: Cam2, seen: [Seen2], size: math.Vec2, dt: f32) {
     let room = free.sub(spread).max(math.Vec2.ZERO)
     let at = c.state.pos.at()
     let kept = at.clamp(middle.sub(room), middle.add(room))
-    if c.room.is_some() { kept = inside(kept, half, c.state.low.at(), c.state.high.at()) }
+    if c.room.is_some() { kept = sack.Framing { view: size, low: c.state.low.at(), high: c.state.high.at() }.place(kept, size.y / zoom) }
     if kept.x != at.x { hold(mut c.state.pos.x, kept.x, if fresh { 0.0 } else { dt }) }
     if kept.y != at.y { hold(mut c.state.pos.y, kept.y, if fresh { 0.0 } else { dt }) }
     c.state.view = View2 { pos: kept, zoom }
@@ -220,8 +240,26 @@ pub fn Cam2.advance(mut c: Cam2, seen: [Seen2], size: math.Vec2, dt: f32) {
     }
 }
 
-/// The zoom at which something `need` units to each side fills `pixels`.
-priv fn fit(need: f32, pixels: f32) -> f32 { std.f32.max(pixels, 1.0) * 0.5 / std.f32.max(need, 0.0001) }
+/// The picture and the edges of its room.
+priv fn Cam2.framing(c: Cam2, size: math.Vec2) -> sack.Framing {
+    let .Some(r) = c.room else { return sack.Framing { view: size } }
+    let (a, b) = (math.Vec2.new(r.left, r.bottom), math.Vec2.new(r.right, r.top))
+    sack.Framing { view: size, low: a.min(b), high: a.max(b) }
+}
+
+/// The corners around all of them, with the room that each needs.
+priv fn around_all(seen: Vec<Seen2>) -> (math.Vec2, math.Vec2) {
+    let (low, high) = (seen[0].pos, seen[0].pos)
+    for s in seen { low = low.min(s.pos.sub(math.Vec2.splat(s.radius))); high = high.max(s.pos.add(math.Vec2.splat(s.radius))) }
+    (low, high)
+}
+
+/// How high a picture is that has this inside of its limits.
+priv fn tall_for(frame: sack.Framing, low: math.Vec2, high: math.Vec2, margin: f32, limits: math.Vec2) -> f32 {
+    let half = high.sub(low).scale(0.5).add(math.Vec2.splat(margin)).div(limits)
+    let middle = low.add(high).scale(0.5)
+    frame.tall(middle.sub(half), middle.add(half))
+}
 
 /// Puts a glide on `x`, moving as fast as that moved it.
 priv fn hold(mut g: Glide, x: f32, dt: f32) {
@@ -235,11 +273,3 @@ priv fn hurry(mut g: Glide, x: f32, sign: f32) { if (x - g.at) * sign > 0.0 { g.
 
 /// The lag that keeps something with this speed within half of the free way.
 priv fn shorter(lag: f32, speed: f32, free: f32) -> f32 { std.f32.min(lag, 0.5 * free / std.f32.max(speed.abs(), 0.0001)) }
-
-/// The place nearest to `at` from which a picture that reaches `half` shows nothing outside.
-priv fn inside(at: math.Vec2, half: math.Vec2, low: math.Vec2, high: math.Vec2) -> math.Vec2 {
-    math.Vec2.new(between(at.x, low.x + half.x, high.x - half.x), between(at.y, low.y + half.y, high.y - half.y))
-}
-
-/// `x` limited to a range, or the middle of the range when its ends have crossed.
-priv fn between(x: f32, lo: f32, hi: f32) -> f32 { if lo >= hi { (lo + hi) * 0.5 } else { std.f32.clamp(x, lo, hi) } }

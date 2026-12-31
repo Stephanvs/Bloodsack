@@ -383,7 +383,8 @@ pub struct Cam2 {
     pub offset: math.Vec2 = math.Vec2.ZERO
     /// Pixels per world unit. With several subjects, the closest it goes.
     pub zoom: f32 = 1.0
-    /// How far it zooms out to show every subject.
+    /// How far it zooms out to show every subject. Whoever is too far from the others even for that is left out until they are nearer
+    /// again. Of two the first one counts.
     pub zoom_least: f32 = 0.25
     /// Room around the outermost subjects, in world units.
     pub margin: f32 = 0.0
@@ -395,7 +396,8 @@ pub struct Cam2 {
     pub lag: math.Vec2 = math.Vec2 { x: 0.18, y: 0.3 }
     /// Seconds it looks ahead of a moving subject.
     pub lead: math.Vec2 = math.Vec2 { x: 0.35, y: 0.0 }
-    /// Seconds a change of zoom trails behind. It widens three times as fast, so nobody is cut off.
+    /// Seconds a change of zoom trails behind. It widens three times as fast, so nobody is cut off. It comes closer only after nobody has
+    /// needed the room for a second, so the picture does not breathe when somebody jumps. `sack.Calm` is that rule.
     pub zoom_lag: f32 = 0.5
     /// Platform snapping: it keeps its height while the subject jumps, and moves when it lands.
     pub ground: bool = false
@@ -425,6 +427,10 @@ pub struct State2 {
     pub pos: Glide2 = Glide2 {}
     /// The logarithm of the zoom.
     pub zoom: Glide = Glide {}
+    /// How high the picture is going to be, in world units.
+    pub calm: sack.Calm = sack.Calm {}
+    /// Somebody is left out.
+    pub few: bool = false
     pub roomy: bool = false
     pub low: Glide2 = Glide2 {}
     pub high: Glide2 = Glide2 {}
@@ -608,7 +614,8 @@ pub enum Way {
     Rail { rail: RailId, ahead: f32 }
     /// It rides on a path, `along` units from its start, and turns to the subject.
     Dolly { rail: RailId, along: f32 }
-    /// It looks along `yaw` and `pitch` and backs away until every subject is in the picture.
+    /// It looks along `yaw` and `pitch` and backs away until every subject is in the picture. Whoever is too far from the others even
+    /// at `most` is left out until they are nearer again. It comes closer only after nobody has needed the room for a second.
     Group { least: f32, most: f32 }
 }
 
@@ -705,6 +712,11 @@ pub struct State3 {
     pub pitch: Glide = Glide {}
     /// The logarithm of the distance, or the way along a rail.
     pub reach: Glide = Glide {}
+    /// How far away from a group it is going to be, and whether somebody is left out.
+    pub calm: sack.Calm = sack.Calm {}
+    pub few: bool = false
+    /// Where a group rests in the picture. It moves only when somebody would be cut off, or stands too far from its middle.
+    pub rest: math.Vec3 = math.Vec3.ZERO
     /// Where a tripod or a rail camera wants to point.
     pub aim: math.Vec2 = math.Vec2.ZERO
 }

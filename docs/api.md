@@ -65,7 +65,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 148 types and 403 functions, in the namespace `sack`.
+Every game has it. These are its 150 types and 412 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -107,6 +107,7 @@ Every game has it. These are its 148 types and 403 functions, in the namespace `
 | `heavy` | Work that several threads share |
 | `vec` | Colour and vector helpers |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
+| `framing` | The rules by which a camera shows several at once |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sky` | The sky of the 3D picture, and the time of day |
@@ -3380,6 +3381,60 @@ pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool
 ///
 /// `cx.camera.stay_in(math.Vec2.ZERO, math.Vec2.new(80.0, 20.0))`
 pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2)
+```
+
+## `framing.blood`: The rules by which a camera shows several at once
+
+```blood
+/// How high the picture is going to be, or in 3D how far away the camera. Any number will do that is larger when more shows.
+///
+/// It grows as soon as it has to. It shrinks only after nobody has needed so much for a second.
+@derive(Copy, Eq, Show, Dump)
+pub struct Calm {
+    pub goal: f32 = 0.0
+    /// For so many seconds it has been more than it has to be.
+    pub seconds: f32 = 0.0
+}
+
+/// At rest on `x`.
+pub fn Calm.rest(x: f32) -> Calm
+
+/// Moves on by `dt` seconds. The goal stays where it is while that lies between the two.
+pub fn Calm.follow(mut c: Calm, least: f32, most: f32, dt: f32)
+
+/// The range in which a picture rests. `needs` is what it has to show, and `least` the closest that it may come. Where nobody needs more than
+/// `least` it goes all the way there.
+pub fn rest_between(needs: f32, least: f32, most: f32) -> (f32, f32)
+
+/// Leaves out whoever is too far from the others for one picture, and says whether somebody was. `fits` says whether these are near enough,
+/// for a largest picture that is `share` as large as usual. `few` is the last answer, so that nobody goes in and out at the edge.
+///
+/// The one farthest from the middle of the others goes first. Of two the first one stays.
+pub fn keep_together<T>(mut all: Vec<T>, few: bool, place: T -> math.Vec3, fits: (Vec<T>, f32) -> bool) -> bool
+
+/// The shape of a picture in 2D, and the edges of the level that it shows.
+@derive(Copy)
+pub struct Framing {
+    /// The size of the picture. Only its shape counts.
+    pub view: math.Vec2
+    /// The lower left and the upper right corner of the level. The same place twice is no level.
+    pub low: math.Vec2 = math.Vec2.ZERO
+    pub high: math.Vec2 = math.Vec2.ZERO
+}
+
+pub fn Framing.has_edges(f: Framing) -> bool
+
+/// How high a picture is that has all between two corners in it. What lies outside of the level needs no room.
+pub fn Framing.tall(f: Framing, low: math.Vec2, high: math.Vec2) -> f32
+
+/// From the middle of a picture to its edges.
+pub fn Framing.half(f: Framing, tall: f32) -> math.Vec2
+
+/// `rest_between` for a picture in this level. More than it has to show is no reason to show what lies outside.
+pub fn Framing.rest(f: Framing, needs: f32, least: f32, most: f32) -> (f32, f32)
+
+/// The place nearest to `at` from which the picture shows nothing outside of the level. It is the middle of a level that is smaller.
+pub fn Framing.place(f: Framing, at: math.Vec2, tall: f32) -> math.Vec2
 ```
 
 ## `old_saves.blood`: Save data that another version of the game wrote, and save data that is damaged

@@ -55,7 +55,8 @@ pub enum Way {
     Rail { rail: RailId, ahead: f32 }
     /// It rides on a path, `along` units from its start, and turns to the subject.
     Dolly { rail: RailId, along: f32 }
-    /// It looks along `yaw` and `pitch` and backs away until every subject is in the picture.
+    /// It looks along `yaw` and `pitch` and backs away until every subject is in the picture. Whoever is too far from the others even
+    /// at `most` is left out until they are nearer again. It comes closer only after nobody has needed the room for a second.
     Group { least: f32, most: f32 }
 }
 
@@ -189,12 +190,20 @@ pub struct State3 {
     pub pitch: Glide = Glide {}
     /// The logarithm of the distance, or the way along a rail.
     pub reach: Glide = Glide {}
+    /// How far away from a group it is going to be, and whether somebody is left out.
+    pub calm: sack.Calm = sack.Calm {}
+    pub few: bool = false
+    /// Where a group rests in the picture. It moves only when somebody would be cut off, or stands too far from its middle.
+    pub rest: math.Vec3 = math.Vec3.ZERO
     /// Where a tripod or a rail camera wants to point.
     pub aim: math.Vec2 = math.Vec2.ZERO
 }
 
 /// Goes straight to its subject in the next step, without a glide. For a respawn or a teleport.
 pub fn Cam3.cut(mut c: Cam3) { c.state.ready = false }
+
+/// So far a group may be from the middle of the picture before a camera moves, as a share of the way to its edges.
+const REST: math.Vec2 = math.Vec2 { x: 0.12, y: 0.2 }
 
 /// A subject that moves further than this in one step has teleported.
 const LEAP: f32 = 8.0
@@ -207,6 +216,9 @@ pub fn Cam3.advance(mut c: Cam3, seen: [Seen3], rails: Rails, aspect: f32, dt: f
     if dt <= 0.0 || aspect <= 0.0 { return }
     let fresh = !c.state.ready
     let speed = c.state.trail.speed()
+    let all = [s for s in seen if s.pos.is_finite() && s.radius.is_finite() && s.yaw.is_finite()]
+    if c.way is .Group { least, most } { c.leave_out(mut all, std.f32.max(std.f32.max(least, 0.1), most), aspect) }
+    let seen: [Seen3] = all
     if !seen.is_empty() {
         let low = seen[0].pos
         let high = seen[0].pos
@@ -289,13 +301,18 @@ pub fn Cam3.advance(mut c: Cam3, seen: [Seen3], rails: Rails, aspect: f32, dt: f
                 let frame = reach_of(fov, aspect).mul(c.limits.max(math.Vec2.splat(0.05)))
                 let (look, far) = around(seen, c.offset, v, frame.scale(0.88))
                 let near = std.f32.max(least, 0.1)
-                let want = std.f32.ln(std.f32.clamp(far, near, std.f32.max(near, most)))
+                let (low, rests) = sack.rest_between(far, near, std.f32.max(near, most))
+                if fresh { c.state.calm = sack.Calm.rest(low) } else { c.state.calm.follow(low, rests, dt) }
+                let want = std.f32.ln(c.state.calm.goal)
+                if !fresh { look = rest_near(c.state.rest, look, v, c.state.calm.goal, far, frame.scale(0.88), reach_of(fov, aspect).mul(REST)) }
+                c.state.rest = look
                 if fresh {
                     c.state.place = Glide3.rest(look)
                     c.state.reach = Glide.rest(want)
                 } else {
                     c.state.place.follow(look, lag, dt)
-                    c.state.reach.follow(want, c.lag.x, dt)
+                    // It backs away three times as fast as it comes closer, as in 2D.
+                    c.state.reach.follow(want, if want > c.state.reach.at { c.lag.x } else { c.lag.x * 3.0 }, dt)
                 }
                 v.look = c.state.place.at()
                 // Nobody is cut off while the camera still glides.
@@ -313,6 +330,17 @@ pub fn Cam3.advance(mut c: Cam3, seen: [Seen3], rails: Rails, aspect: f32, dt: f
         c.state.jumped = c.state.ready
         c.state.ready = true
     }
+}
+
+/// Leaves out whoever is too far from the others for a picture from `most` units away.
+priv fn Cam3.leave_out(mut c: Cam3, mut all: Vec<Seen3>, most: f32, aspect: f32) {
+    if all.len() < 2 { c.state.few = false; return }
+    let (yaw, pitch) = if c.state.ready { (c.state.yaw.at, c.state.pitch.at) } else { (c.yaw, std.f32.clamp(c.pitch, 0.0 - STEEPEST, STEEPEST)) }
+    let v = View3 { yaw, pitch, distance: 1.0, look: math.Vec3.ZERO }
+    if !v.ahead().is_finite() { return }
+    let frame = reach_of(std.f32.clamp(c.fov, 1.0, 170.0), aspect).mul(c.limits.max(math.Vec2.splat(0.05)))
+    let offset = c.offset
+    c.state.few = sack.keep_together(mut all, c.state.few, { s => s.pos }) { some, share => around(some, offset, v, frame).1 <= most * share }
 }
 
 /// Turns `yaw` to the way the subject faces, faster the faster it moves. It eases out of the way when
@@ -420,6 +448,19 @@ priv fn around(seen: [Seen3], offset: math.Vec3, v: View3, frame: math.Vec2) -> 
     }
     let z = std.f32.max((r + l) * 0.5 / frame.x, (t + b) * 0.5 / frame.y)
     (right.scale((r - l) * 0.5).add(up.scale((t - b) * 0.5)).add(back.scale(front)), z - front)
+}
+
+/// The point nearest to `last` that a camera at `distance` may look at instead of `look`, with everybody still in the frame. For that one it
+/// needs `far`, and what is left of the distance is free. `most` is how far it may be from there, as a share of the distance.
+///
+/// Somebody who jumps comes nearer to a camera that looks down, so the way along the view counts too.
+priv fn rest_near(last: math.Vec3, look: math.Vec3, v: View3, distance: f32, far: f32, frame: math.Vec2, most: math.Vec2) -> math.Vec3 {
+    let (right, up, back) = (v.right(), v.up(), v.ahead().neg())
+    let free = std.f32.max(distance - far, 0.0)
+    let off = last.sub(look)
+    let deep = std.f32.clamp(off.dot(back), free * -0.5, distance * most.y)
+    let room = frame.scale(free + deep).min(most.scale(distance)).max(math.Vec2.ZERO)
+    look.add(back.scale(deep)).add(right.scale(std.f32.clamp(off.dot(right), 0.0 - room.x, room.x))).add(up.scale(std.f32.clamp(off.dot(up), 0.0 - room.y, room.y)))
 }
 
 /// The least distance from `v.look` at which every subject is inside the frame.
