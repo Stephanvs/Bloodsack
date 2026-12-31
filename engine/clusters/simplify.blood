@@ -131,7 +131,7 @@ priv fn Spoke.is_line(s: Spoke) -> bool {
     s.triangles != 2 || s.near_a != s.near_b || s.far_a != s.far_b || s.material_a != s.material_b
 }
 
-priv struct Simplifier {
+struct Simplifier {
     /// Positions relative to the middle of the patch.
     at: Vec<Point>
     values: Vec<[f64; 5]>
@@ -160,6 +160,8 @@ priv struct Simplifier {
     head: Vec<u32>
     tail: Vec<u32>
     next: Vec<u32>
+    /// How many triangles are left at each point.
+    many: Vec<u32>
     surface: Vec<Quadric>
     fit: Vec<Fit>
     /// The best collapse of each point, and what it costs.
@@ -171,15 +173,23 @@ priv struct Simplifier {
     heap: std.BinaryHeap<u64>
     /// Triangles that are left.
     live: u64 = 0
-    /// `Care.cross`. For each point its loose part, and for each part its radius, and how much may still go.
+    /// `Care.cross`. For each point its loose part, how many there are, and how much may still go.
     cross: bool = false
     part: Vec<u32> = []
-    wide: Vec<f64> = []
+    parts: u64 = 0
     members: Vec<Vec<u32>> = []
     spare: f64 = 0.0
     /// The corners and the spokes of the point under consideration.
     star: Vec<u32>
     spokes: Vec<Spoke>
+    /// For each point its place in `spokes`, when `loaded` has the number of the last load.
+    spoke_at: Vec<u32>
+    loaded: Vec<u32>
+    loads: u32
+    /// Triangles that were looked at so far, and when somebody was asked last whether to go on.
+    work: u64 = 0
+    asked: u64 = 0
+    stopped: bool = false
     tried: Vec<bool>
     other: Vec<u32>
 }
@@ -188,7 +198,7 @@ priv struct Simplifier {
 /// collapse is allowed. The patch keeps its vertex numbers and loses triangles.
 pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
     let .Some(s) = Simplifier.start(p, m, care, { => true }) else { return }
-    let _ = s.go_to(goal)
+    let _ = s.go_to(goal, { => true })
     s.write(mut p)
     for u in 0..s.gone.len() { if s.gone[u] { p.removed.push(u.to_u32()) } }
     p.became = [s.end_of(v.to_u32()) for v in 0..s.point.len()]
@@ -196,16 +206,17 @@ pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
 
 /// The same patch at several goals, the largest first. It takes no longer than the smallest goal alone, because one goes on
 /// where the other stopped. It ends early when no collapse is allowed any more, and with nothing when `go_on` says no.
+///
+/// A triangle whose three corners have to stay is not part of a goal. Otherwise a grille beside a statue would use up the goal, and
+/// the statue would be gone.
 fn simplify_in_steps(p: Patch, m: Mesh, goals: [u64], care: Care, go_on: () -> bool) -> Vec<(Vec<u32>, Vec<u32>)> {
     let out: Vec<(Vec<u32>, Vec<u32>)> = []
     let .Some(s) = Simplifier.start(p, m, care, go_on) else { return out }
-    for goal in goals {
-        // In pieces, so that whoever waits for the end of the program does not wait for this.
-        let there = true
-        while there && s.live > goal {
-            if !go_on() { return [] }
-            there = s.go_to(std.num.max(goal, s.live - std.num.min(s.live, 4096)))
-        }
+    let loose = s.live - s.stuck()
+    for share in goals {
+        let goal = s.stuck() + share * loose / std.num.max(s.dead.len(), 1)
+        let there = s.go_to(goal, go_on)
+        if s.stopped { return [] }
         let step = Patch {}
         s.write(mut step)
         out.push((step.corners, step.materials))
@@ -215,22 +226,37 @@ fn simplify_in_steps(p: Patch, m: Mesh, goals: [u64], care: Care, go_on: () -> b
 }
 
 /// Ready for the first collapse.
-priv fn Simplifier.start(p: Patch, m: Mesh, care: Care, go_on: () -> bool) -> Option<Simplifier> {
+fn Simplifier.start(p: Patch, m: Mesh, care: Care, go_on: () -> bool) -> Option<Simplifier> {
     if !go_on() { return .None }
     let s = Simplifier.new(p, m, care)
     if !go_on() { return .None }
     s.live = p.materials.len()
     if s.cross { s.find_parts() }
     for u in 0..s.role.len() {
-        if u % 8192 == 8191 && !go_on() { return .None }
+        if s.is_told_to_stop(go_on) { return .None }
         s.consider(u.to_u32())
     }
     .Some(s)
 }
 
-/// Collapses until at most `goal` triangles are left. False when nothing more is allowed before that.
-priv fn Simplifier.go_to(mut s: Simplifier, goal: u64) -> bool {
+/// How many triangles are looked at before somebody is asked whether to go on, so that whoever waits for the end of the program does
+/// not wait for this. It takes a few milliseconds. By triangles that are gone it could take minutes, at a point where thousands meet.
+const PATIENCE: u64 = 200_000
+
+/// Asks whether to go on, when it is time to.
+@inline
+priv fn Simplifier.is_told_to_stop(mut s: Simplifier, go_on: () -> bool) -> bool {
+    if s.work - s.asked >= PATIENCE {
+        s.asked = s.work
+        s.stopped = !go_on()
+    }
+    s.stopped
+}
+
+/// Collapses until at most `goal` triangles are left. False when nothing more is allowed before that, or `go_on` says no.
+fn Simplifier.go_to(mut s: Simplifier, goal: u64, go_on: () -> bool) -> bool {
     while s.live > goal {
+        if s.is_told_to_stop(go_on) { return false }
         let .Some(entry) = s.heap.pop() else { return false }
         let u = (entry & 0xFFFF_FFFF).to_u32()
         let i = u.to_u64()
@@ -252,6 +278,13 @@ priv fn Simplifier.go_to(mut s: Simplifier, goal: u64) -> bool {
     true
 }
 
+/// How many of the triangles that are left have three corners that stay.
+priv fn Simplifier.stuck(s: Simplifier) -> u64 {
+    let n: u64 = 0
+    for t in 0..s.materials.len() { if !s.dead[t] && [0u64, 1, 2].all({ k => s.role[s.point[s.corners[t * 3 + k].to_u64()].to_u64()] == Role.Fixed }) { n += 1 } }
+    n
+}
+
 /// Finds the parts that hang together, and queues each with the price of its own size.
 priv fn Simplifier.find_parts(mut s: Simplifier) {
     let up: Vec<u32> = [i.to_u32() for i in 0..s.at.len()]
@@ -265,29 +298,24 @@ priv fn Simplifier.find_parts(mut s: Simplifier) {
         all += s.area_of(t)
     }
     let number: Vec<u32> = Vec.filled(s.at.len(), NONE)
-    let boxes: Vec<(Point, Point)> = []
     for i in 0..s.at.len() {
         let r = top_of(mut up, i.to_u32()).to_u64()
         if number[r] == NONE {
-            number[r] = boxes.len().to_u32()
-            boxes.push((s.at[i], s.at[i]))
+            number[r] = s.parts.to_u32()
+            s.parts += 1
         }
-        let k = number[r].to_u64()
         s.part.push(number[r])
-        let (a, b, p) = (boxes[k].0, boxes[k].1, s.at[i])
-        boxes[k] = (Point { x: std.f64.min(a.x, p.x), y: std.f64.min(a.y, p.y), z: std.f64.min(a.z, p.z) }, Point { x: std.f64.max(b.x, p.x), y: std.f64.max(b.y, p.y), z: std.f64.max(b.z, p.z) })
     }
     s.spare = all * MAY_GO
-    if boxes.len() < 2 { return }
-    s.wide = Vec.filled(boxes.len(), 0.0)
-    for k in 0..boxes.len() {
-        let d = boxes[k].1.sub(boxes[k].0)
-        let price = (d.dot(d) * 0.25).to_f32()
+    if s.parts < 2 { return }
+    let widths = widths_of([(math.Vec3.new(s.at[i].x.to_f32(), s.at[i].y.to_f32(), s.at[i].z.to_f32()), s.part[i]) for i in 0..s.at.len()], s.parts)
+    for k in 0..s.parts {
+        let price = widths[k] * widths[k]
         s.heap.push(((std.u32.MAX - price.to_bits()).to_u64() << 32) | (s.gone.len() + k))
     }
 }
 
-priv fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
+fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
     let x = i
     while up[x.to_u64()] != x {
         up[x.to_u64()] = up[up[x.to_u64()].to_u64()]
@@ -305,7 +333,7 @@ priv fn Simplifier.area_of(s: Simplifier, t: u64) -> f64 {
 /// Takes a loose part away, unless too much has gone already.
 priv fn Simplifier.drop_part(mut s: Simplifier, part: u32) {
     if s.members.is_empty() {
-        s.members = Vec.filled(s.wide.len(), [])
+        s.members = Vec.filled(s.parts, [])
         for t in 0..s.materials.len() { s.members[s.part[s.point[s.corners[t * 3].to_u64()].to_u64()].to_u64()].push(t.to_u32()) }
     }
     let area = 0.0
@@ -371,6 +399,7 @@ priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
         head: Vec.filled(points, NONE)
         tail: Vec.filled(points, NONE)
         next: Vec.filled(p.corners.len(), NONE)
+        many: Vec.filled(points, 0u32)
         surface: Vec.filled(points, Quadric {})
         fit: Vec.filled(p.vertices.len(), Fit {})
         onto: Vec.filled(points, NONE)
@@ -380,6 +409,9 @@ priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
         heap: std.BinaryHeap.with_capacity(points * 4)
         star: []
         spokes: []
+        spoke_at: Vec.filled(points, NONE)
+        loaded: Vec.filled(points, 0u32)
+        loads: 0
         tried: []
         other: []
     }
@@ -388,6 +420,7 @@ priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
         let u = p.point[p.corners[c].to_u64()].to_u64()
         if s.head[u] == NONE { s.head[u] = c.to_u32() } else { s.next[s.tail[u].to_u64()] = c.to_u32() }
         s.tail[u] = c.to_u32()
+        s.many[u] += 1
     }
     s.cross = care.cross
     for pose in m.poses {
@@ -541,6 +574,7 @@ priv fn Simplifier.ends(s: Simplifier, c: u32) -> (u32, u32) {
 priv fn Simplifier.load(mut s: Simplifier, u: u32) {
     s.star.clear()
     s.spokes.clear()
+    s.loads += 1
     let last = NONE
     let c = s.head[u.to_u64()]
     while c != NONE {
@@ -561,12 +595,15 @@ priv fn Simplifier.load(mut s: Simplifier, u: u32) {
         }
         c = after
     }
+    s.work += s.star.len()
 }
 
 priv fn Simplifier.add_spoke(mut s: Simplifier, near: u32, far: u32, material: u32) {
     let point = s.point[far.to_u64()]
     let k = s.spoke_to(point)
     if k == NONE {
+        s.loaded[point.to_u64()] = s.loads
+        s.spoke_at[point.to_u64()] = s.spokes.len().to_u32()
         s.spokes.push(Spoke { point, triangles: 1, near_a: near, far_a: far, material_a: material, near_b: near, far_b: far, material_b: material })
         return
     }
@@ -574,24 +611,24 @@ priv fn Simplifier.add_spoke(mut s: Simplifier, near: u32, far: u32, material: u
     s.spokes[k.to_u64()] = Spoke { triangles: e.triangles + 1, near_b: near, far_b: far, material_b: material, ..e }
 }
 
-priv fn Simplifier.spoke_to(s: Simplifier, point: u32) -> u32 {
-    for i in 0..s.spokes.len() { if s.spokes[i].point == point { return i.to_u32() } }
-    NONE
-}
+/// Which spoke goes there. Some points have thousands of them, so nobody searches.
+@inline
+priv fn Simplifier.spoke_to(s: Simplifier, point: u32) -> u32 { if s.loaded[point.to_u64()] == s.loads { s.spoke_at[point.to_u64()] } else { NONE } }
 
 /// Prices the collapses of `u`, and queues the cheapest one that is allowed.
 priv fn Simplifier.consider(mut s: Simplifier, u: u32) {
     let i = u.to_u64()
     s.cost[i] = std.u32.MAX
-    if s.role[i] == Role.Fixed { return }
+    // A crowded point stays until enough of its neighbours are gone. To price it would take the square of its triangles.
+    if s.role[i] == Role.Fixed || s.many[i].to_u64() > CROWDED * 2 { return }
     s.load(u)
-    // Such a point stays until enough of its neighbours are gone. To price it would take the square of its triangles.
-    if s.star.len() > CROWDED * 2 { return }
     let prices: [f32; 32] = [std.f32.INFINITY; 32]
     let n = std.num.min(s.spokes.len(), 32)
     for k in 0..n {
         let e = s.spokes[k]
         if s.role[i] == Role.Line && !(if s.cross { e.triangles == 1 } else { e.is_line() }) { continue }
+        // Nor does a neighbour move onto it. Each one that tried would have to look at all of its triangles.
+        if s.many[e.point.to_u64()].to_u64() > CROWDED * 2 { continue }
         prices[k] = s.price(u, e)
     }
     for _ in 0..n {
@@ -674,7 +711,8 @@ priv fn Simplifier.target(s: Simplifier, vertex: u32, material: u32, e: Spoke) -
     best
 }
 
-/// Neighbours of a point above which not all of them are priced again. With twice as many triangles it does not go itself.
+/// Neighbours of a point above which not all of them are priced again. With twice as many triangles it does not go itself, and nothing
+/// moves onto it.
 const CROWDED: u64 = 64
 
 /// The point `j` takes over what `i` knows of the surface around it.
@@ -729,6 +767,7 @@ priv fn Simplifier.allows(mut s: Simplifier, u: u32, e: Spoke) -> bool {
         }
         c = s.next[c.to_u64()]
     }
+    s.work += s.other.len()
     let common: u32 = 0
     for k in s.spokes {
         if k.point == v { continue }
@@ -782,6 +821,7 @@ priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
         let (x, y) = s.ends(c)
         if x == v || y == v {
             s.dead[c.to_u64() / 3] = true
+            for w in [x, y] { s.many[w.to_u64()] -= 1 }
             removed += 1
         } else {
             s.moved[c.to_u64() / 3] = true
@@ -800,6 +840,7 @@ priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
     }
     s.next[s.tail[j].to_u64()] = s.head[i]
     s.tail[j] = s.tail[i]
+    s.many[j] += s.many[i] - removed.to_u32()
     s.gone[i] = true
     let near: Vec<u32> = if s.spokes.len() > CROWDED { [] } else { [k.point for k in s.spokes if k.point != v] }
     s.load(v)
@@ -826,6 +867,7 @@ priv fn Simplifier.collapse_across(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
         let (x, y) = s.ends(c)
         if x == v || y == v {
             s.dead[c.to_u64() / 3] = true
+            for w in [x, y] { s.many[w.to_u64()] -= 1 }
             removed += 1
         } else {
             s.moved[c.to_u64() / 3] = true
@@ -841,6 +883,7 @@ priv fn Simplifier.collapse_across(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
     s.join_surfaces(i, j)
     s.next[s.tail[j].to_u64()] = s.head[i]
     s.tail[j] = s.tail[i]
+    s.many[j] += s.many[i] - removed.to_u32()
     s.gone[i] = true
     let near: Vec<u32> = if s.spokes.len() > CROWDED { [] } else { [k.point for k in s.spokes if k.point != v] }
     s.load(v)

@@ -1259,6 +1259,16 @@ impl sack.Game for Stroll {
 
 A character in a file looks along `+Z`, and up is `+Y`. A unit is a metre.
 
+**How detailed may a character be?** As detailed as you like, for a crowd that stands farther away. The engine makes simpler versions of every model by itself and shows them where nobody can tell the difference. `sack bake` and `sack pack` make them for good. While you work, a thread makes them after the game has started. Milliseconds of an RTX 3090 for the picture and the shadows of the sun, at 2560 by 1440:
+
+| Crowd | Without them | With them |
+|---|---|---|
+| 200 characters of 4,000 triangles, 30 to 100 metres away | 0.4 | 0.4 |
+| 200 characters of 70,000 triangles, 30 to 100 metres away | 3.0 | 0.6 |
+| 1,000 characters of 70,000 triangles, up to 200 metres away | 12.8 | 1.4 |
+
+A light character gains nothing and needs nothing. Close to the camera every one is drawn whole, so a crowd in front of it costs what its triangles cost.
+
 Whatever loads stands in `update`. On a loading page `fixed_update` stands still, and a character that is loaded there would never come. With [`engine/pages`](../engine/pages/package.blood) the page waits for the characters when you write `loading: pages.progress(w.people.store)` in its `Look`.
 
 The meshes and the pictures need no line of yours. `draw` goes on behind the page, and the page stays until every model and picture that you draw there is loaded. So draw your game also while a page is open: with `if !w.front.playing() { return }` at the top of `draw` the page has nothing to wait for. It does not know what no picture has named yet, such as an enemy that comes in after a minute.

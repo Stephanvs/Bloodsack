@@ -1,0 +1,213 @@
+/// A slow walk toward each thing, once with its levels and once without them.
+namespace levels_check
+
+/// Metres that the camera goes in a frame at this distance: a walk of 1.5 metres a second at 60 pictures a second. From 50 metres on it
+/// drives, or it would take minutes until something changes.
+priv fn pace_at(distance: f32) -> f32 { std.num.max(0.025, distance * 0.0005) }
+/// Frames before and after the distance where a level changes.
+const LEAD: u32 = 12
+const AFTER: u32 = 36
+/// Frames that a picture needs to become steady before a walk begins.
+const WARM: u32 = 24
+
+/// The model with its levels in its parts.
+fn with_levels(m: render.Model) -> render.Model {
+    if m.parts.any({ p => !p.levels.is_empty() }) { return m.clone() }
+    let out = m.clone()
+    let first: Vec<u32> = [0]
+    for p in m.parts { first.push(first[first.len() - 1] + p.positions.len().to_u32()) }
+    for l in levels_of(m, mesh_of(m)) {
+        let parts: Vec<Vec<u32>> = [[] for _ in m.parts]
+        for t in 0..l.materials.len() { for c in 0..3u64 { parts[l.materials[t].to_u64()].push(l.indices[t * 3 + c] - first[l.materials[t].to_u64()]) } }
+        for k in 0..parts.len() {
+            let last = if out.parts[k].levels.is_empty() { out.parts[k].indices.clone() } else { out.parts[k].levels[out.parts[k].levels.len() - 1].indices.clone() }
+            // In an order that suits the card, as `engine/detail` does it.
+            let sorted: Vec<u32> = []
+            for t in clusters.cache_order(parts[k], m.parts[k].positions.len(), 16) { for c in 0..3u64 { sorted.push(parts[k][t.to_u64() * 3 + c]) } }
+            out.parts[k].levels.push(render.Level { indices: if parts[k].is_empty() { last } else { sorted }, error: l.error() })
+        }
+    }
+    out
+}
+
+/// The thing on the ground, seen from eye height, with a sun from the side.
+priv fn before_it(name: str, m: render.Model, distance: f32) -> sack.Scene {
+    let box = math.Aabb.EMPTY
+    for p in m.parts { for x in p.positions { box = box.expand(x) } }
+    let middle = box.center()
+    let s = sack.Scene.new()
+    s.eye = sack.Eye3 { pos: middle.add(math.Quat.from_rotation_y(0.7).mul_vec3(math.Vec3.new(0.0, 0.25, 0.97)).scale(distance)), target: middle, fov: 11.72 }
+    s.adapts = false
+    s.sky.light = 0.6
+    s.sun(math.Vec3.new(-0.5, -1.0, -0.6), sack.Light { intensity: 2.6 })
+    s.model(sack.GROUND, sack.Transform3 { pos: math.Vec3.new(0.0, box.min.y, 0.0) }, key: 1)
+    s.model(sack.Model { path: name.clone() }, sack.Transform3 {}, key: 7)
+    s
+}
+
+/// The step that a thing shows to the camera, and whether it changes just now.
+priv fn step_in(r: render.Renderer, triangles: Vec<u64>) -> (u64, bool) {
+    let w = r.frame.world
+    let (seen, changes): (u64, bool) = (0, false)
+    for d in w.drawn_by(r.frame.view.look.to_u64()) {
+        if d.model != w.models() - 1 { continue }
+        if d.changes { changes = true }
+        let n: u64 = 0
+        for k in d.first_piece..d.first_piece + d.pieces { n += w.pieces[k].indices.to_u64() / 3 }
+        if triangles.find_index({ x => x == n }) is .Some(k) { seen = std.num.max(seen, k) }
+    }
+    (seen, changes)
+}
+
+/// What a walk past one change showed: how far the two pictures were apart in each frame, how far each went on from frame to
+/// frame, and in how many frames the thing was changing.
+struct Seen { against: Vec<f64> = [], with: Vec<f64> = [], without: Vec<f64> = [], changed: u32 = 0, last: u64 = 0, distance: f32 = 0.0 }
+
+/// Two renderers that know the same model, the second one without its levels.
+priv fn open_eyes(mut g: gpu.Gpu, name: str, m: render.Model) -> Vec<Eye> needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let eyes: Vec<Eye> = []
+    for whole in [false, true] {
+        let e = Eye { r: render.Renderer.open(mut g)?, t: g.texture(gpu.TextureSpec { width: SIDE, height: SIDE, uses: gpu.TextureUse { sampled: true, target: true } })? }
+        e.r.whole = whole
+        eyes.push(move e)
+    }
+    for e in mut eyes { e.r.add_model(mut g, name, m)? }
+    eyes
+}
+
+priv fn close_eyes(mut g: gpu.Gpu, move eyes: Vec<Eye>) needs { gpu.Driver } {
+    for e in move eyes {
+        g.release_texture(e.t)
+        let Eye { r, .. } = move e
+        r.close(g)
+    }
+}
+
+/// How many triangles each step of the last model has.
+priv fn steps_in(r: render.Renderer, parts: u64) -> Vec<u64> {
+    let w = r.frame.world
+    let id = w.models() - 1
+    [sum_of([w.range_of(id, k, s).1.to_u64() / 3 for k in 0..parts]) for s in 0..w.steps_of(id) + 1]
+}
+
+/// Where a walker sees `step` give way to the next finer one: where its error is half a pixel, from the near side of the ball.
+priv fn where_it_changes(r: render.Renderer, step: u64, radius: f32) -> f32 {
+    let error = r.frame.world.error_of(r.frame.world.models() - 1, step)
+    std.num.max(error * FOCAL * 2.0, error * 2000.0) + ball_of(r, radius)
+}
+
+/// Walks past the place where `step` gives way.
+priv fn pass_by(mut g: gpu.Gpu, mut eyes: Vec<Eye>, name: str, m: render.Model, at: f32) -> Seen needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let (_, radius) = radius_of(m)
+    let triangles = steps_in(eyes[0].r, m.parts.len())
+    let (out, last): (Seen, Vec<Option<reference.Picture>>) = (Seen { distance: at }, [.None, .None])
+    for frame in 0..WARM + LEAD + AFTER {
+        let distance = at + pace_at(at) * (LEAD.to_f32() - (if frame > WARM { frame - WARM } else { 0 }).to_f32())
+        let pictures: Vec<reference.Picture> = []
+        for e in mut eyes { pictures.push(shoot(mut g, mut e, before_it(name, m, distance), 1, frame == 0)?) }
+        let (step, changes) = step_in(eyes[0].r, triangles)
+        out.last = step
+        if changes { out.changed += 1 }
+        let half = radius * FOCAL / distance
+        if frame >= WARM {
+            out.against.push(apart(pictures[0], pictures[1], half)?.0)
+            if last[0] is .Some(p) { out.with.push(apart(pictures[0], p, half)?.0) }
+            if last[1] is .Some(p) { out.without.push(apart(pictures[1], p, half)?.0) }
+        }
+        last = [.Some(p.clone()) for p in pictures]
+    }
+    out
+}
+
+/// Both walks past every change of each thing.
+fn walk(args: Vec<str>) -> str needs { platform.Native, std.sys.Fs, std.sys.Stdio } fails { gpu.Error, platform.Error, std.sys.IoError } {
+    let q = platform.start(video: true)?
+    defer platform.stop(move q)
+    let g = platform.open_gpu(q, backend: .Direct3d12)?
+    defer g.close()
+    let out = "thing | from | to | triangles | metres | pixels high | with levels against whole: mean, most | from frame to frame with levels: mean, most | whole: mean, most\n"
+    for (name, bare) in things(args, 1)? {
+        let m = with_levels(bare)
+        let eyes = open_eyes(mut g, name, m)?
+        let done = try {
+            let (_, radius) = radius_of(m)
+            let triangles = steps_in(eyes[0].r, m.parts.len())
+            for step in 1..triangles.len() {
+                let at = where_it_changes(eyes[0].r, step, radius)
+                // Neither what is nearer than the thing is large, nor what is a few pixels high.
+                if at < radius * 2.2 || radius * 2.0 * FOCAL / at < 6.0 { continue }
+                let x = pass_by(mut g, mut eyes, name, m, at)?
+                out.push("$name | $step | ${x.last} | ${triangles[step]} to ${triangles[x.last]}, ${x.changed} frames | ${short(at.to_f64())} | ${(radius * 2.0 * FOCAL / at).to_u32()} | ${both(x.against)} | ${both(x.with)} | ${both(x.without)}\n")
+            }
+        }
+        close_eyes(mut g, move eyes)
+        done?
+    }
+    out
+}
+
+/// `strip OUT.png [THING...]`: for each thing a change on the walk, right before it, in the middle and right after it. The three pictures on the
+/// left have levels, and the three on the right none. All are cut out and enlarged with hard pixels.
+fn strip(args: Vec<str>) -> str needs { platform.Native, std.sys.Fs, std.sys.Stdio } fails { gpu.Error, platform.Error, std.sys.IoError } {
+    let q = platform.start(video: true)?
+    defer platform.stop(move q)
+    let g = platform.open_gpu(q, backend: .Direct3d12)?
+    defer g.close()
+    let all = things(args, 2)?
+    // Each picture is 300 pixels, with a gap of 4, and a wider one between with and without.
+    let (part, gap): (u64, u64) = (300, 4)
+    let (wide, high) = (part * 6 + gap * 8, (part + gap) * all.len() - gap)
+    let out = reference.Picture.filled(wide, high, math.Vec3.splat(1.0))
+    let told = "thing | triangles | metres | enlarged\n"
+    for nth in 0..all.len() {
+        let (name, m) = (all[nth].0.clone(), with_levels(all[nth].1))
+        let eyes = open_eyes(mut g, name, m)?
+        let done = try {
+            let (_, radius) = radius_of(m)
+            let triangles = steps_in(eyes[0].r, m.parts.len())
+            // The change at which the thing is largest and still fits the picture.
+            let step: u64 = 1
+            while step + 1 < triangles.len() && radius * 2.0 * FOCAL / where_it_changes(eyes[0].r, step, radius) > SIDE.to_f32() * 0.9 { step += 1 }
+            let at = where_it_changes(eyes[0].r, step, radius)
+            // Enlarged by a whole number, so that all pixels stay as large as each other.
+            let times = std.num.max(part / std.num.max((radius * FOCAL / at * 2.0).to_u64(), 1), 2)
+            let half = part / times / 2
+            let (kept, before, changing): (Vec<Vec<reference.Picture>>, Vec<reference.Picture>, u32) = ([[], []], [], 0)
+            for frame in 0..WARM + LEAD + AFTER {
+                let distance = at + pace_at(at) * (LEAD.to_f32() - (if frame > WARM { frame - WARM } else { 0 }).to_f32())
+                let now: Vec<reference.Picture> = []
+                for e in mut eyes { now.push(shoot(mut g, mut e, before_it(name, m, distance), 1, frame == 0)?) }
+                let changes = step_in(eyes[0].r, triangles).1
+                if changes { changing += 1 }
+                // The last frame before it, the eighth of its fifteen, and the first one after it.
+                if changes && changing == 1 { for k in 0..2u64 { kept[k].push(before[k].clone()) } }
+                if changes && changing == 8 || !changes && changing > 0 && kept[0].len() == 2 { for k in 0..2u64 { kept[k].push(now[k].clone()) } }
+                before = move now
+            }
+            if kept[0].len() != 3 { fail gpu.Error { what: "draw the strip", why: "$name did not change on the way" } }
+            for k in 0..2u64 { for i in 0..3u64 {
+                let x = cut_out(kept[k][i], half)
+                let left = (k * 3 + i) * (part + gap) + k * gap * 3
+                for y in 0..part { for c in 0..part { out.pixels[(nth * (part + gap) + y) * wide + left + c] = x.pixels[std.num.min(y / times, half * 2 - 1) * half * 2 + std.num.min(c / times, half * 2 - 1)] } }
+            } }
+            told.push("$name | ${triangles[step]} to ${triangles[step - 1]} | ${short(at.to_f64())} | $times times\n")
+        }
+        close_eyes(mut g, move eyes)
+        done?
+    }
+    std.sys.Fs.write(if args.len() > 1 { args[1].clone() } else { "strip.png" }, out.to_png(1.0) catch { _ => fail gpu.Error { what: "save", why: "the picture is damaged" } })?
+    told
+}
+
+/// The renderer's own ball around the last model, which is larger for one that bends.
+priv fn ball_of(r: render.Renderer, radius: f32) -> f32 {
+    let w = r.frame.world
+    if w.balls.is_empty() { radius } else { std.num.max(radius, w.balls[w.balls.len() - 1].w) }
+}
+
+priv fn sum_of(all: Vec<u64>) -> u64 { let n: u64 = 0; for x in all { n += x }; n }
+priv fn both(all: Vec<f64>) -> str {
+    let (sum, most) = (0.0f64, 0.0f64)
+    for x in all { sum += x; most = std.num.max(most, x) }
+    "${std.f64.round(sum / std.num.max(all.len(), 1).to_f64() * 10000.0) / 10000.0}, ${std.f64.round(most * 10000.0) / 10000.0}"
+}

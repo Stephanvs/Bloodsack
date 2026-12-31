@@ -14,7 +14,7 @@ Out write(Seen i, Lit x)
 {
     Out o;
     o.hdr = float4(min(x.direct, 60000), 1);
-    o.ambient = float4(min(x.around, 60000), i.key);
+    o.ambient = float4(min(x.around, 60000), thing_of(i));
     o.surface = float4(fold(x.s.normal), x.s.roughness, x.open);
     o.albedo = float4(x.s.base, x.s.metallic);
     float2 now = i.now.xy / i.now.z, last = i.last.xy / i.last.z;
@@ -26,13 +26,20 @@ Out write(Seen i, Lit x)
 Out solid_fs(Seen i, bool front : SV_IsFrontFace) { return write(i, shade(i, front, false)); }
 
 [shader("fragment")]
-Out cut_fs(Seen i, bool front : SV_IsFrontFace) { return write(i, shade(i, front, true)); }
+Out cut_fs(Seen i, bool front : SV_IsFrontFace)
+{
+    // A pixel is left out at the end, because its neighbours still need its texture places.
+    Lit x = shade(i, front, true);
+    if (leaves_out(i)) discard;
+    return write(i, x);
+}
 
 // All light of a cut-out thing in one colour.
 [shader("fragment")]
 float4 whole_cut_fs(Seen i, bool front : SV_IsFrontFace) : SV_Target
 {
     Lit x = shade(i, front, true);
+    if (leaves_out(i)) discard;
     return float4(min(x.direct + x.around, 60000), 1);
 }
 

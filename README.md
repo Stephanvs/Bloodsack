@@ -93,7 +93,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/swap/` | A character whose picture, material, mesh and clip are replaced on the disk while the game shows it. `blood run --release swap.cli.main` does it and saves a picture before and after each |
 | `examples/asset_card/`, `examples/stream_check/` | Assets on a real graphics card, and a flight over 1 GB of pictures and models with 256 MB for everything: `blood run --release asset_check.stream.main` |
 | `examples/clusters_check/`, `examples/clusters_check_cli/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
-| `examples/levels_check/` | Compares the simpler versions of a rock, a crate, a fence, a jar, a mask and a character with the whole ones by pictures, and measures what they cost |
+| `examples/levels_check/` | Walks toward a rock, a crate, a fence, a character and seven other things, and checks that nobody sees their simpler versions change, however small a line, a sign or a border on them is. [`jar.png`](examples/levels_check/pictures/jar.png) shows them beside the whole one |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/hopper/` | A platformer in metres on `engine/phys2`: lifts, one-way ledges, coins, spikes, the pages of `engine/pages`, and its level in a file. [`pictures/hopper.png`](examples/hopper/pictures/hopper.png) shows it |

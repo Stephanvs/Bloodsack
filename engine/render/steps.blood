@@ -1,0 +1,153 @@
+/// Which simpler version of its model each copy shows: a step, 0 for the whole model. Everybody who looks chooses for himself.
+///
+/// - **A camera** takes the simplest one that is off by no more than half a pixel in the middle of the finished picture. In the corners
+///   of a wide one that is up to about a pixel. It is also off by no more than half a millimetre for each metre of distance, because
+///   rays start that far above a surface, and they meet the whole model. From one step to the next a copy goes over `STEP_FRAMES`
+///   frames: some pixels show the old one, and the others the new one. After a jump of the camera or of the copy it is there at once.
+/// - **A map of the sun** takes the step of the camera wherever the copy looks up its own shadow in this map. So both are the
+///   same surface, and no thing puts a shadow on itself. All other copies take the simplest one that is off by half a texel.
+namespace render
+
+/// How far a step may be off, in pixels in the middle of a picture or in texels of a map.
+const STEP_PIXELS: f32 = 0.5
+/// And in metres for each metre of distance. `leave` in `rays.slangh` steps this far off a surface.
+const STEP_FAR: f32 = 0.0005
+/// A copy gets simpler only when it is off by this share of what it may be, so that one at the limit does not go back and forth.
+const STEP_HOLD: f32 = 0.85
+/// When what a copy shows is off by this many times what it may be, the camera or the copy has jumped, and it changes at once. In a walk
+/// or a drive a change is over long before.
+const STEP_JUMP: f32 = 3.0
+/// How many frames a change takes.
+const STEP_FRAMES: u32 = 16
+/// The place of a copy in an entry of `World.visible`. The bits above say how far it has changed: see `solid.slang`.
+const COPY: u32 = 0xFF_FFFF
+/// The camera does not touch the copy.
+const UNSEEN: u32 = 0xFFFF_FFFF
+
+/// What each copy shows to the camera of one view. A copy that rests has its step. One that changes has the new step, the old
+/// one from bit 4 on, and from bit 8 on for how many frames it has been changing.
+struct Chosen { view: u64, steps: Vec<u32> }
+
+/// How large things are for somebody who looks.
+@derive(Copy)
+struct Gauge {
+    /// Metres along the view, as `to_clip` counts them, and the length of its first three numbers: 1 for a lens and 0 for the sun.
+    along: math.Vec4
+    lens: f32
+    /// How far a step may be off for each of those metres.
+    most: f32
+}
+
+/// `larger` is how many pixels of the finished picture one of the canvas makes.
+fn Look.gauge(l: Look, larger: f32) -> Gauge {
+    let m = l.to_clip
+    let x = math.Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x).length() * l.area[2].to_f32()
+    let y = math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y).length() * l.area[3].to_f32()
+    let along = math.Vec4 { x: m.x_axis.w, y: m.y_axis.w, z: m.z_axis.w, w: m.w_axis.w }
+    let lens = along.truncate().length()
+    // Clip space is two wide.
+    let most = STEP_PIXELS * 2.0 / std.num.max(std.num.max(x, y) * larger, 1.0e-30)
+    Gauge { along, lens, most: if lens > 0.0 { std.num.min(most, STEP_FAR) } else { most } }
+}
+
+/// How far a step may be off for a thing in this ball. 0 when the ball reaches the eye.
+@inline
+fn Gauge.allows(g: Gauge, ball: math.Vec4) -> f32 {
+    std.num.max(g.along.x * ball.x + g.along.y * ball.y + g.along.z * ball.z + g.along.w - g.lens * ball.w, 0.0) * g.most
+}
+
+/// The simplest step of a model that is off by no more than this, for a copy whose ball has this radius.
+@inline
+fn World.step_within(w: World, model: u64, radius: f32, most: f32) -> u32 {
+    let m = w.models[model]
+    // The copy may be larger or smaller than its model, and its error with it.
+    let error = most * m.radius / std.num.max(radius, 1.0e-30)
+    let step = m.steps
+    while step > 0 && !(w.step_errors[m.error_at + step - 1] <= error) { step -= 1 }
+    step.to_u32()
+}
+
+/// What the copy at `slot` shows to a camera now. `before` holds what each copy showed to it in the last frame.
+priv fn World.step_now(w: World, model: u64, slot: u64, most: f32, before: [u32]) -> u32 {
+    let radius = w.balls[slot].w
+    let want = w.step_within(model, radius, most)
+    let past = w.pasts[slot]
+    // Nobody has seen what it showed when it comes into the picture.
+    if past == NO_PAST || past.to_u64() >= before.len() || before[past.to_u64()] == UNSEEN || w.last_words[past.to_u64() * INSTANCE_WORDS + 28].to_u64() != model { return want }
+    let last = before[past.to_u64()]
+    let (to, frames) = (last & 15, last >> 8)
+    let shown = if frames > 0 { std.num.max(to, (last >> 4) & 15) } else { to }
+    if shown > want && w.error_of(model, shown.to_u64()) * radius > most * STEP_JUMP * w.models[model].radius { return want }
+    if frames > 0 { return if frames + 1 < STEP_FRAMES { last + 256 } else { to } }
+    if want > to { want = std.num.max(to, w.step_within(model, radius, most * STEP_HOLD)) }
+    if want == to { to } else { want | to << 4 | 1 << 8 }
+}
+
+/// Whether map `part` of the sun or a finer one shows everything in this ball, also to the widest filter. Then nothing in it
+/// asks a coarser map. It is the rule of `maps_for` in `shadow.slangh`.
+fn Shadows.holds(s: Shadows, part: u64, ball: math.Vec4) -> bool {
+    let q = s.to_clip[part].transform_point3(ball.truncate())
+    let side = s.texels[part] * s.side.to_f32()
+    let room = std.num.min(0.5 - std.num.max(q.x.abs(), q.y.abs()) * 0.5, (1.0 - q.z) * s.deep[part])
+    room - ball.w / side - WIDEST / s.side.to_f32() >= SEAM
+}
+
+/// `SEAM` of `shadow.slangh`, and the most texels that a filter reads around a place: `soft_sun` of `engine/light` does.
+const SEAM: f32 = 0.1
+const WIDEST: f32 = 20.0
+
+/// Lists the copies of model `m` that a look touches, by what they show. Those that change are listed twice, once for each of
+/// their two steps. `now` holds what the camera of this view shows, and the camera itself fills it in.
+fn World.sort_out(mut w: World, l: Look, v: View, m: u64, gauge: Gauge, before: [u32], mut now: Vec<u32>) {
+    w.sorted.clear()
+    let counts: [u32; 16] = [0; 16]
+    let camera = l.canvas is .View
+    for slot in w.starts[m]..w.starts[m + 1] {
+        let ball = w.balls[slot]
+        if !l.planes.touch(ball.truncate(), ball.w) || w.is_hidden(slot, l) { continue }
+        let most = gauge.allows(ball)
+        if !camera {
+            let own = if slot < now.len() { now[slot] } else { UNSEEN }
+            let mine = own != UNSEEN
+            for finer in 0..if mine { l.layer.to_u64() } else { 0 } { if v.shadows.holds(finer, ball) { mine = false; break } }
+            let step = if mine { own & 15 } else { w.step_within(m, ball.w, most) }
+            w.sorted.push((slot.to_u32(), step))
+            counts[step.to_u64()] += 1
+            continue
+        }
+        let x = w.step_now(m, slot, most, before)
+        now[slot] = x
+        let (to, from_, frames) = (x & 15, (x >> 4) & 15, x >> 8)
+        if frames == 0 {
+            w.sorted.push((slot.to_u32(), to))
+            counts[to.to_u64()] += 1
+        } else {
+            w.sorted.push((slot.to_u32() | frames << 24, 8 + to))
+            w.sorted.push((slot.to_u32() | (16 + frames) << 24, 8 + from_))
+            counts[8 + to.to_u64()] += 1
+            counts[8 + from_.to_u64()] += 1
+        }
+    }
+    let at = w.shown.len().to_u32()
+    for _ in 0..w.sorted.len() { w.shown.push(0) }
+    let next: [u32; 16] = [0; 16]
+    let model = w.models[m]
+    for k in 0..16u64 {
+        next[k] = at
+        at += counts[k]
+    }
+    let first = next
+    for (x, k) in w.sorted {
+        w.shown[next[k.to_u64()].to_u64()] = x
+        next[k.to_u64()] += 1
+    }
+    for k in 0..16u64 {
+        if counts[k] == 0 { continue }
+        let mirrored = if camera && w.mirrored > 0 { w.mirrored_last(first[k].to_u64(), next[k].to_u64()) } else { 0 }
+        let step = k % 8
+        w.drawn.push(Drawn {
+            model: m, first_piece: if step == 0 { model.first } else { model.step_at + (step - 1) * model.count }, pieces: model.count
+            run: Run { first: first[k], count: counts[k], mirrored }, changes: k >= 8
+        })
+    }
+}

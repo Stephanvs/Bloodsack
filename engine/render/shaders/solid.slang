@@ -79,7 +79,11 @@ float key_of(uint4 ids)
     return float((h ^ h >> 15) % 1023 + 1);
 }
 
-Seen see(Instance x, Corner c, float3 here, float3 before, float3 normal, float3 tangent)
+// An entry of `World.visible` is the place of a copy in its lower 24 bits. The bits above say how far a copy is on its way from
+// one version of its model to another: `leaves_out` in `model.slangh` knows what they mean.
+Instance copy_of(uint id) { return instances[id & 0xFFFFFF]; }
+
+Seen see(uint id, Instance x, Corner c, float3 here, float3 before, float3 normal, float3 tangent)
 {
     Seen o;
     float3 at = move(x.now, here);
@@ -94,21 +98,22 @@ Seen see(Instance x, Corner c, float3 here, float3 before, float3 normal, float3
     // What was not there a frame ago comes from far outside of the picture, where no pass takes any light from.
     if ((x.more.z & 1) != 0) o.last = float3(o.now.xy + 16 * o.now.z, o.now.z);
     o.tint = x.tint;
-    o.key = key_of(x.ids);
+    // A float holds whole numbers up to 2^24, and this is below 2^15.
+    o.key = key_of(x.ids) + 1024 * float(id >> 24);
     return o;
 }
 
 [shader("vertex")]
-Seen rigid_vs(Corner c, uint id : TEXCOORD4) { return see(instances[id], c, c.pos, c.pos, unfold(c.normal), c.tangent.xyz); }
+Seen rigid_vs(Corner c, uint id : TEXCOORD4) { return see(id, copy_of(id), c, c.pos, c.pos, unfold(c.normal), c.tangent.xyz); }
 
 [shader("vertex")]
 Seen bent_vs(Corner c, uint4 which : TEXCOORD4, float4 weights : TEXCOORD5, uint id : TEXCOORD6)
 {
-    Instance x = instances[id];
+    Instance x = copy_of(id);
     float4 now[3], last[3];
     blend_joints(x.more.x, which, weights, now);
     blend_joints(x.more.y, which, weights, last);
-    return see(x, c, move(now, c.pos), move(last, c.pos), turn(now, unfold(c.normal)), turn(now, c.tangent.xyz));
+    return see(id, x, c, move(now, c.pos), move(last, c.pos), turn(now, unfold(c.normal)), turn(now, c.tangent.xyz));
 }
 
 struct Dark { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -117,7 +122,7 @@ struct Dark { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 Dark rigid_shadow_vs(Corner c, uint id : TEXCOORD4)
 {
     Dark o;
-    o.pos = mul(map.to_clip, float4(move(instances[id].now, c.pos), 1));
+    o.pos = mul(map.to_clip, float4(move(copy_of(id).now, c.pos), 1));
     o.uv = c.uv;
     return o;
 }
@@ -125,7 +130,7 @@ Dark rigid_shadow_vs(Corner c, uint id : TEXCOORD4)
 [shader("vertex")]
 Dark bent_shadow_vs(Corner c, uint4 which : TEXCOORD4, float4 weights : TEXCOORD5, uint id : TEXCOORD6)
 {
-    Instance x = instances[id];
+    Instance x = copy_of(id);
     float4 now[3];
     blend_joints(x.more.x, which, weights, now);
     Dark o;

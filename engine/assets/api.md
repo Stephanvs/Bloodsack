@@ -326,6 +326,9 @@ pub struct Model {
     /// What the file asks for and the engine cannot show, in words. The model is of use all the same. A store has these lines among
     /// its `problems`.
     pub notes: Vec<str> = []
+    /// Whether somebody looked for simpler versions of its surfaces. `Assets.set_levels` sets it, also when there are none. A running
+    /// game looks for them itself in a model that was baked without.
+    pub refined: bool = false
 }
 
 /// One set of nodes to show together.
@@ -914,8 +917,9 @@ pub fn Assets.upload_bytes(a: Assets, u: Upload) -> Vec<u8>
 ## `bake.blood`: Baked files
 
 ```blood
-/// Rises when the format changes. A file of another version is refused and must be baked again.
-pub const BAKE_VERSION: u32 = 3
+/// Rises when the format changes, and when `engine/detail` makes other simpler versions of models than before. A file of another
+/// version is refused. When its source is there, a store reads that, and `sack bake` makes the baked file anew.
+pub const BAKE_VERSION: u32 = 4
 
 /// What kind of asset a file or a handle is.
 @derive(Copy, Eq, Show, sack.Saved)

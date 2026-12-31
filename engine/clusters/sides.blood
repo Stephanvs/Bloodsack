@@ -1,0 +1,168 @@
+/// Cloth with two sides, and other triangles that lie on each other.
+///
+/// Many models have a sail or a cape twice at the same places, the second time turned around, so that both sides are drawn. There every
+/// edge has four triangles, and a simplifier must not touch an edge with more than two. So each side gets places of its own first. The
+/// same goes for a label that is a second copy of the triangles below it.
+namespace clusters
+
+/// A mesh whose sides are apart.
+struct Sides {
+    mesh: Mesh
+    /// The place of each vertex, as `near_ids` gives it.
+    place: Vec<u32>
+    /// Which vertex of the mesh before each one is.
+    was: Vec<u32>
+}
+
+/// The mesh with places of its own for each side, or nothing when no two triangles have the same three places. A triangle that is there
+/// twice with the same vertices and the same material is left out once.
+fn Mesh.sides_apart(m: Mesh, place: Vec<u32>) -> Option<Sides> {
+    let (n, corners) = (m.triangle_count(), Vec.with_capacity<u32>(m.indices.len()))
+    for v in m.indices { corners.push(place[v.to_u64()]) }
+    // All triangles with the same places have the number of the first one of them.
+    let (group, extra) = m.groups(corners)
+    let double: Vec<bool> = Vec.filled(place.len(), false)
+    let any = false
+    for t in 0..n {
+        if extra[t] { any = true }
+        if group[t].to_u64() == t { continue }
+        any = true
+        for c in 0..3u64 { double[corners[t * 3 + c].to_u64()] = true }
+    }
+    if !any { return .None }
+    let out = Sides { mesh: m.clone(), place: place.clone(), was: [v.to_u32() for v in 0..place.len()] }
+    let around = Corners.of(corners, place.len())
+    for p in 0..place.len() {
+        if !double[p] { continue }
+        let here: Vec<u32> = [around.corners[i.to_u64()] for i in around.first[p]..around.first[p + 1] if !extra[around.corners[i.to_u64()].to_u64() / 3]]
+        out.split(p.to_u32(), here, corners, group)
+    }
+    // Without those that are there twice.
+    let (indices, materials): (Vec<u32>, Vec<u32>) = ([], [])
+    for t in 0..n {
+        if extra[t] { continue }
+        for c in 0..3u64 { indices.push(out.mesh.indices[t * 3 + c]) }
+        materials.push(m.materials[t])
+    }
+    out.mesh.indices = indices
+    out.mesh.materials = materials
+    .Some(move out)
+}
+
+/// For each triangle the first one with the same three places, and whether an earlier one is the same in everything.
+priv fn Mesh.groups(m: Mesh, corners: Vec<u32>) -> (Vec<u32>, Vec<bool>) {
+    let n = corners.len() / 3
+    let mask = table_mask(n)
+    // The last triangle of each group, and for each triangle the one before it.
+    let (table, before): (Vec<u32>, Vec<u32>) = (Vec.filled(mask + 1, NONE), Vec.filled(n, NONE))
+    let (group, extra): (Vec<u32>, Vec<bool>) = (Vec.with_capacity(n), Vec.filled(n, false))
+    for t in 0..n {
+        let k = sorted_three(corners, t)
+        // A triangle without area belongs to nobody.
+        if k[0] == k[1] || k[1] == k[2] { group.push(t.to_u32()); continue }
+        let slot = cell_hash(k[0], k[1], k[2]).to_u64() & mask
+        while table[slot] != NONE && sorted_three(corners, table[slot].to_u64()) != k { slot = (slot + 1) & mask }
+        let other = table[slot]
+        group.push(if other == NONE { t.to_u32() } else { group[other.to_u64()] })
+        while other != NONE && !extra[t] {
+            extra[t] = m.is_same(t, other.to_u64())
+            other = before[other.to_u64()]
+        }
+        before[t] = table[slot]
+        table[slot] = t.to_u32()
+    }
+    (group, extra)
+}
+
+@inline
+priv fn sorted_three(corners: Vec<u32>, t: u64) -> [u32; 3] {
+    let (a, b, c) = (corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2])
+    let (low, high) = (std.num.min(a, std.num.min(b, c)), std.num.max(a, std.num.max(b, c)))
+    [low, a ^ b ^ c ^ low ^ high, high]
+}
+
+/// Whether two triangles have the same vertices in the same direction, and the same material.
+priv fn Mesh.is_same(m: Mesh, a: u64, b: u64) -> bool {
+    if m.materials[a] != m.materials[b] { return false }
+    for turn in 0..3u64 { if m.indices[a * 3] == m.indices[b * 3 + turn] && m.indices[a * 3 + 1] == m.indices[b * 3 + (turn + 1) % 3] && m.indices[a * 3 + 2] == m.indices[b * 3 + (turn + 2) % 3] { return true } }
+    false
+}
+
+/// Gives each fan of triangles at the place `p` a place of its own. `here` are the corners there.
+priv fn Sides.split(mut s: Sides, p: u32, here: Vec<u32>, corners: Vec<u32>, group: Vec<u32>) {
+    // Every edge from here: where it goes, and which of `here` has it. The upper bit says that the triangle comes from there.
+    let ends: Vec<u64> = []
+    for i in 0..here.len() {
+        let (c, t) = (here[i].to_u64() % 3, here[i].to_u64() / 3 * 3)
+        let (to, from_) = (corners[t + (c + 1) % 3], corners[t + (c + 2) % 3])
+        if to != p { ends.push(to.to_u64() << 32 | i) }
+        if from_ != p { ends.push(from_.to_u64() << 32 | 1 << 31 | i) }
+    }
+    std.slice.sort_u64(mut ends)
+    let up: Vec<u32> = [i.to_u32() for i in 0..here.len()]
+    let first: u64 = 0
+    while first < ends.len() {
+        let last = first
+        while last < ends.len() && ends[last] >> 32 == ends[first] >> 32 { last += 1 }
+        for i in first..last {
+            // One belongs with another when each is the best for the other.
+            let k = s.beside(ends, first, last, i, here, group)
+            if k == last || s.beside(ends, first, last, k, here, group) != i { continue }
+            let (a, b) = (top_of(mut up, (ends[i] & 0x7FFF_FFFF).to_u32()), top_of(mut up, (ends[k] & 0x7FFF_FFFF).to_u32()))
+            if a != b { up[std.num.max(a, b).to_u64()] = std.num.min(a, b) }
+        }
+        first = last
+    }
+    // The first fan keeps the vertices, and each other one gets copies.
+    let copies: Vec<(u32, u32, u32)> = []
+    for i in 0..here.len() {
+        let (fan, v) = (top_of(mut up, i.to_u32()), s.mesh.indices[here[i].to_u64()])
+        if fan == 0 { continue }
+        let (own, known) = (NONE, NONE)
+        for (f, old, new) in copies {
+            if f != fan { continue }
+            if known == NONE { known = s.place[new.to_u64()] }
+            if old == v { own = new }
+        }
+        if own == NONE {
+            own = s.copy_of(v, known)
+            copies.push((fan, v, own))
+        }
+        s.mesh.indices[here[i].to_u64()] = own
+    }
+}
+
+/// Which triangle goes on beyond an edge: one that runs along it the other way and does not lie on this one, and best of the same
+/// material. `last` when there is none.
+priv fn Sides.beside(s: Sides, ends: Vec<u64>, first: u64, last: u64, i: u64, here: Vec<u32>, group: Vec<u32>) -> u64 {
+    let mine = here[ends[i] & 0x7FFF_FFFF].to_u64() / 3
+    let (best, same) = (last, false)
+    for k in first..last {
+        let other = here[ends[k] & 0x7FFF_FFFF].to_u64() / 3
+        // Of two alone at an edge one may be turned over.
+        if group[other] == group[mine] || (ends[k] ^ ends[i]) >> 31 & 1 == 0 && last - first != 2 { continue }
+        let fits = s.mesh.materials[other] == s.mesh.materials[mine]
+        if best == last || fits && !same {
+            best = k
+            same = fits
+        }
+    }
+    best
+}
+
+/// A copy of a vertex at the place `at`, or at a new one of its own.
+priv fn Sides.copy_of(mut s: Sides, v: u32, at: u32) -> u32 {
+    let (i, new) = (v.to_u64(), s.mesh.positions.len().to_u32())
+    let (p, n, uv) = (s.mesh.positions[i], s.mesh.normals[i], s.mesh.uvs[i])
+    let _ = s.mesh.vertex(p, n, uv)
+    if !s.mesh.joints.is_empty() {
+        let (joints, weights) = (s.mesh.joints[i], s.mesh.weights[i])
+        s.mesh.joints.push(joints)
+        s.mesh.weights.push(weights)
+    }
+    for pose in mut s.mesh.poses { let there = pose[i]; pose.push(there) }
+    let was = s.was[i]
+    s.was.push(was)
+    s.place.push(if at == NONE { new } else { at })
+    new
+}

@@ -1022,6 +1022,8 @@ pub struct Renderer {
     pub cut: bool = false
     /// The run has to give the same pictures every time, as one without a window does. Whoever draws sets it. See `Plan.exact`.
     pub exact: bool = false
+    /// Draws every model whole, also far away. Only for whoever wants to compare.
+    pub whole: bool = false
     /// Shows 2D images in whole pixels, for pixel art.
     pub pixel_art: bool = false
     /// Shifts the picture by a part of a pixel, for an antialiasing pass. As a share of the picture.
@@ -1465,6 +1467,9 @@ pub struct Drawn {
     pub pieces: u64
     /// Where the copies are in `World.visible`.
     pub run: Run
+    /// These copies change from one version of the model to another, and only a part of their pixels shows this one. So they need a
+    /// shader that leaves pixels out, as cut-outs do.
+    pub changes: bool = false
 }
 
 /// Where a look draws.
@@ -1529,7 +1534,8 @@ pub struct World {
     pub materials: gpu.Buffer
     /// 160 bytes an instance, those of one model side by side.
     pub instances: gpu.Buffer
-    /// The copies that each look touches, one `u32` each. `drawn_by` says where those of a model are.
+    /// The copies that each look touches, one `u32` each: the place in `instances` in the lower 24 bits. `drawn_by` says where those
+    /// of a model are.
     pub visible: gpu.Buffer
     /// Three rows a joint: the rest pose, then this frame's, then last frame's.
     pub joints: gpu.Buffer
@@ -1578,6 +1584,8 @@ pub struct World {
     // One frame's numbers. They stay between frames, so no frame allocates.
     /// What `instances` holds, `INSTANCE_WORDS` each.
     pub words: Vec<u32> = []
+    /// See `Renderer.whole`.
+    whole: bool = false
     /// What `lights` holds, 16 words each.
     pub light_words: Vec<u32> = []
     /// `Id.key` of the entity that has each of them, or 0. Their places change whenever a lamp comes or goes.
@@ -1635,7 +1643,7 @@ pub fn World.shown_in(w: World, look: u64) -> u64
 /// of its looks and its shadow maps.
 pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut views: Vec<View>, listed: bool = false) needs { gpu.Driver } fails { gpu.Error }
 
-/// Whether the instance at this place is mirrored.
+/// Whether the instance at this place is mirrored. An entry of `visible` does as well.
 pub fn World.is_mirrored(w: World, i: u32) -> bool
 
 /// Makes sure that `staging` takes `bytes` before its next `flush`. Each upload may begin with a gap of 512 bytes.

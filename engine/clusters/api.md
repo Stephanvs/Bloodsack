@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw. The comment in [`package.blood`](package.blood) says how to begin. These are the 40 types and 81
+Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw. The comment in [`package.blood`](package.blood) says how to begin. These are the 40 types and 84
 functions of the package, in the namespace `clusters`.
 
 | File | What it holds |
@@ -253,14 +253,16 @@ pub struct Level {
     pub off: Off
 }
 
-/// How far a level is from the mesh, in three ways, each as a length in the units of the mesh.
+/// How far a level is from the mesh, in three ways, each as a length in the units of the mesh. `compare.blood` says how they are measured.
 @derive(Copy, Eq, Show)
 pub struct Off {
-    /// The farthest that a point of either surface is from the other one, in all poses of the mesh.
+    /// The farthest that a point of a piece is from the same piece on the other side, in all poses of the mesh. A piece that is gone
+    /// counts with its width.
     pub moved: f32 = 0.0
-    /// How far the picture slides over the surface.
+    /// How far the picture slides over the surface, wherever somebody could see it.
     pub slid: f32 = 0.0
-    /// How much another shading counts, from normals that are not the same.
+    /// How large a place is that is shaded in another way, times how much. Or how large one is that covers less in all, or has another
+    /// colour in the mean.
     pub shaded: f32 = 0.0
 }
 
@@ -443,6 +445,17 @@ pub fn Nearest.triangle(t: Nearest, name: u32) -> (math.Vec3, math.Vec3, math.Ve
 
 /// The triangle nearest to `p`. `hint` is the `slot` of an earlier hit near `p`, or `NONE`.
 pub fn Nearest.find(t: Nearest, p: math.Vec3, hint: u32) -> Hit
+
+/// The nearest of those triangles that `fits` says yes to. `fits` gets the caller's number of a triangle, and is asked about those that
+/// are nearer than the best so far. None that is as far as `most` or farther counts.
+pub fn Nearest.find_where(t: Nearest, p: math.Vec3, hint: u32, fits: u32 -> bool, most: f32 = std.f32.INFINITY) -> Hit
+
+/// The smallest sum of the way to a triangle and what `cost` says of it, when that is below `most`, and else `most`. The way goes over
+/// the surface: `height` is how far `p` is from it, and does not count. A triangle that is too far to matter is not asked about.
+pub fn Nearest.cheapest(t: Nearest, p: math.Vec3, height: f32, most: f32, cost: u32 -> f32) -> f32
+
+/// The caller's numbers of all triangles that are no farther than `reach` from `p`, in no order.
+pub fn Nearest.within(t: Nearest, p: math.Vec3, reach: f32, mut out: Vec<u32>)
 ```
 
 ## `pack.blood`: The hierarchy as the GPU reads it: plain 32-bit words for storage buffers

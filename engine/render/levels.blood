@@ -40,45 +40,69 @@ pub fn Levels.bytes(l: Levels) -> u64 { l.indices.len() * 4 }
 /// The levels of a model alone, for one that is on the graphics card without them. It must be the same model.
 pub fn Model.pack_levels(m: Model) -> Levels {
     let out = Levels { mark: m.mark() }
-    let whole: u64 = 0
-    let errors: Vec<f32> = []
-    for p in m.parts {
-        whole += p.indices.len()
-        let scale = m.scale_of(p)
-        for l in p.levels { errors.push(l.error * scale) }
-    }
-    errors.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let scales: Vec<f32> = [m.scale_of(p) for p in m.parts]
     // Where each level of each part begins, once a step has it.
     let at: Vec<Vec<Option<u32>>> = [Vec.filled<Option<u32>>(p.levels.len(), .None) for p in m.parts]
-    let last = whole
-    for i in 0..errors.len() {
-        if out.errors.len() >= MOST_STEPS || i + 1 < errors.len() && errors[i + 1] == errors[i] { continue }
-        // The coarsest level of each part that is off by no more.
-        let count: u64 = 0
-        let picks: Vec<Option<u64>> = []
-        for p in m.parts {
-            let (scale, pick): (f32, Option<u64>) = (m.scale_of(p), .None)
-            for k in 0..p.levels.len() { if p.levels[k].error * scale <= errors[i] { pick = .Some(k) } }
-            count += if pick is .Some(k) { p.levels[k].indices.len() } else { p.indices.len() }
-            picks.push(pick)
-        }
-        // A step that saves less than a quarter of the one before is not worth a change that somebody could see.
-        if count * 4 > last * 3 { continue }
-        last = count
-        out.errors.push(errors[i])
+    for error in m.steps_worth(scales) {
+        out.errors.push(error)
         for j in 0..m.parts.len() {
-            let .Some(k) = picks[j] else {
+            let p = m.parts[j]
+            // The coarsest level of the part that is off by no more.
+            let pick: Option<u64> = .None
+            for k in 0..p.levels.len() { if p.levels[k].error * scales[j] <= error { pick = .Some(k) } }
+            let .Some(k) = pick else {
                 out.ranges.push((WHOLE, 0))
                 continue
             }
             if at[j][k] is .None {
                 at[j][k] = .Some(out.indices.len().to_u32())
-                for x in m.parts[j].levels[k].indices { out.indices.push(x) }
+                for x in p.levels[k].indices { out.indices.push(x) }
             }
-            out.ranges.push((at[j][k] ?? 0, m.parts[j].levels[k].indices.len().to_u32()))
+            out.ranges.push((at[j][k] ?? 0, p.levels[k].indices.len().to_u32()))
         }
     }
     out
+}
+
+/// The errors at which the model takes a step, at most `MOST_STEPS`. In a model of many parts each has errors of its own, so there are
+/// more to choose from. The steps are spread evenly then, as shares of the one before, and the coarsest is always one of them.
+priv fn Model.steps_worth(m: Model, scales: Vec<f32>) -> Vec<f32> {
+    let (events, whole): (Vec<(f32, u32, u32)>, u64) = ([], 0)
+    for j in 0..m.parts.len() {
+        whole += m.parts[j].indices.len()
+        for k in 0..m.parts[j].levels.len() { events.push((m.parts[j].levels[k].error * scales[j], j.to_u32(), k.to_u32())) }
+    }
+    events.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let now: Vec<u64> = [p.indices.len() for p in m.parts]
+    // Each pick saves at least a quarter of the one before. Less is not worth a change that somebody could see.
+    let (all, picks): (Vec<(f32, u64)>, Vec<f32>) = ([], [])
+    let (count, last) = (whole, whole)
+    for i in 0..events.len() {
+        let (error, part, level) = (events[i].0, events[i].1.to_u64(), events[i].2.to_u64())
+        let less = std.num.min(now[part], m.parts[part].levels[level].indices.len())
+        count -= now[part] - less
+        now[part] = less
+        if i + 1 < events.len() && events[i + 1].0 == error || count * 4 > whole * 3 { continue }
+        all.push((error, count))
+        if count * 4 > last * 3 { continue }
+        last = count
+        picks.push(error)
+    }
+    // Too many. From the coarsest on, each has so many times the triangles of the one before then.
+    let times: f32 = 1.3
+    while picks.len() > MOST_STEPS {
+        times *= 1.05
+        picks = []
+        let last: f32 = 0.0
+        for i in 0..all.len() {
+            let (error, count) = all[all.len() - 1 - i]
+            if count.to_f32() < last * times { continue }
+            last = count.to_f32()
+            picks.push(error)
+        }
+        picks.reverse()
+    }
+    picks
 }
 
 /// How much longer the joints at rest make a part. Many files have the mesh in centimetres and the joints in metres.
@@ -92,17 +116,34 @@ priv fn Model.scale_of(m: Model, p: Part) -> f32 {
     most
 }
 
-/// A number that differs between models whose levels do not fit each other.
+/// A number that differs between models whose levels do not fit each other. Everything counts that `engine/detail` looks at: a model
+/// that got another picture has other levels too.
 @overflow(wrap)
 priv fn Model.mark(m: Model) -> u64 {
     let h: u64 = 14695981039346656037
+    // How the joints stand at rest decides how large the model is, and with it how far each step is off.
+    for r in m.rest { h = (mark_of_three(h, math.Vec3.new(r.x, r.y, r.z)) ^ r.w.to_bits().to_u64()) * 1099511628211 }
     for p in m.parts {
-        h = (h ^ p.positions.len()) * 1099511628211
-        for x in p.positions { h = ((h ^ (x.x.to_bits().to_u64() | x.y.to_bits().to_u64() << 32)) * 1099511628211 ^ x.z.to_bits().to_u64()) * 1099511628211 }
+        for n in [p.positions.len(), p.normals.len(), p.uvs.len(), p.joints.len(), p.weights.len(), p.indices.len(), p.material.to_u64()] { h = (h ^ n) * 1099511628211 }
+        for x in p.positions { h = mark_of_three(h, x) }
+        for x in p.normals { h = mark_of_three(h, x) }
+        for x in p.uvs { h = (h ^ (x.x.to_bits().to_u64() | x.y.to_bits().to_u64() << 32)) * 1099511628211 }
+        for x in p.joints { h = (h ^ (x[0].to_u64() | x[1].to_u64() << 16 | x[2].to_u64() << 32 | x[3].to_u64() << 48)) * 1099511628211 }
+        for x in p.weights { h = mark_of_three(h, math.Vec3.new(x.x, x.y, x.z)) }
         for i in p.indices { h = (h ^ i.to_u64()) * 1099511628211 }
     }
+    for x in m.materials {
+        h = mark_of_three(h, math.Vec3.new(x.color.r, x.color.g, x.color.b))
+        for k in [x.color_map, x.kind_map, x.normal_map, x.occlusion_map, x.glow_map] { h = (h ^ (if k is .Some(k) { k.to_u64() + 1 } else { 0 })) * 1099511628211 }
+        h = mark_of_three(h, math.Vec3.new(x.scale.x, x.scale.y, if x.cover is .Cut { from_ } { from_ } else { 0.0 }))
+        h = mark_of_three(h, math.Vec3.new(x.offset.x, x.offset.y, 0.0))
+    }
+    for x in m.pictures { h = std.hash.xxh64(x.rgba, (h ^ (x.width.to_u64() | x.height.to_u64() << 32)) * 1099511628211) }
     h | 1
 }
+@overflow(wrap)
+@inline
+priv fn mark_of_three(h: u64, x: math.Vec3) -> u64 { ((h ^ (x.x.to_bits().to_u64() | x.y.to_bits().to_u64() << 32)) * 1099511628211 ^ x.z.to_bits().to_u64()) * 1099511628211 }
 
 /// What is wrong with the levels of a part, or nothing.
 fn Part.level_trouble(p: Part) -> Option<str> {
@@ -117,17 +158,22 @@ fn Part.level_trouble(p: Part) -> Option<str> {
     .None
 }
 
-/// Registers the steps of a model whose indices begin at `base`.
+/// Registers the steps of a model whose indices begin at `base`. Each step has pieces of its own, which differ from those of the
+/// whole model in nothing but their triangles.
 fn World.settle_steps(mut w: World, model: u64, l: Levels, base: u32) {
     let m = w.models[model]
     if l.ranges.len() != l.errors.len() * m.count { return }
-    w.models[model].step_at = w.step_ranges.len()
+    w.models[model].step_at = w.pieces.len()
     w.models[model].error_at = w.step_errors.len()
     w.models[model].steps = l.errors.len()
     for e in l.errors { w.step_errors.push(e) }
     for i in 0..l.ranges.len() {
         let x = w.pieces[m.first + i % std.num.max(m.count, 1)]
-        w.step_ranges.push(if l.ranges[i].0 == WHOLE { (x.first_index, x.indices) } else { (base + l.ranges[i].0, l.ranges[i].1) })
+        if l.ranges[i].0 != WHOLE {
+            x.first_index = base + l.ranges[i].0
+            x.indices = l.ranges[i].1
+        }
+        w.pieces.push(x)
     }
 }
 
@@ -140,7 +186,8 @@ pub fn World.error_of(w: World, model: u64, step: u64) -> f32 { if step == 0 { 0
 /// The first index of piece `nth` of a model at a step, and how many.
 pub fn World.range_of(w: World, model: u64, nth: u64, step: u64) -> (u32, u32) {
     let m = w.models[model]
-    if step == 0 { (w.pieces[m.first + nth].first_index, w.pieces[m.first + nth].indices) } else { w.step_ranges[m.step_at + (step - 1) * m.count + nth] }
+    let x = w.pieces[if step == 0 { m.first + nth } else { m.step_at + (step - 1) * m.count + nth }]
+    (x.first_index, x.indices)
 }
 
 /// Queues simpler versions for a model that is there or on its way. They change nothing when the model has become another one

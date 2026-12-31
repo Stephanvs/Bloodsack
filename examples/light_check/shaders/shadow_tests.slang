@@ -22,5 +22,5 @@ void shadow_test_cs(uint3 id : SV_DispatchThreadID)
     c.at = float4(0, 0, 0, 10);
     c.place = float4(0, 0, 64, 1.0 / 192);
     // The surface faces the lamp.
-    found[id.x] = lamp_shadow(c, l, map, raw, p.xyz, -normalize(p.xyz), 16, 0.5);
+    found[id.x] = lamp_shadow(c, l, map, raw, p.xyz, -normalize(p.xyz), 16, 0.5, 0);
 }

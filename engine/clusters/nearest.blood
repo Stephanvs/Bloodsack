@@ -112,7 +112,7 @@ pub fn Nearest.new(corner: Vec<u32>, at: Vec<math.Vec3>) -> Nearest {
     t
 }
 
-priv fn middle(corner: Vec<u32>, at: Vec<math.Vec3>, i: u64) -> math.Vec3 {
+fn middle(corner: Vec<u32>, at: Vec<math.Vec3>, i: u64) -> math.Vec3 {
     at[corner[i * 3].to_u64()].add(at[corner[i * 3 + 1].to_u64()]).add(at[corner[i * 3 + 2].to_u64()]).scale(1.0 / 3.0)
 }
 
@@ -262,3 +262,99 @@ pub fn Nearest.find(t: Nearest, p: math.Vec3, hint: u32) -> Hit {
 
 @inline
 priv fn square(x: f32) -> f32 { x * x }
+
+/// The nearest of these triangles, by the caller's numbers.
+fn Nearest.find_among(t: Nearest, p: math.Vec3, names: [u32]) -> Hit {
+    let best = Hit { triangle: NONE, distance_sq: std.f32.INFINITY, slot: NONE }
+    for x in names {
+        let d = t.distance_sq(p, x)
+        if d < best.distance_sq { best = Hit { triangle: x, distance_sq: d, slot: t.slots[x.to_u64()] } }
+    }
+    best
+}
+
+/// How far a triangle is from `p`, squared.
+@inline
+fn Nearest.distance_sq(t: Nearest, p: math.Vec3, name: u32) -> f32 {
+    let i = t.slots[name.to_u64()].to_u64() * 3
+    point_triangle_sq(p, t.corners[i], t.corners[i + 1], t.corners[i + 2])
+}
+
+/// The nearest of those triangles that `fits` says yes to. `fits` gets the caller's number of a triangle, and is asked about those that
+/// are nearer than the best so far. None that is as far as `most` or farther counts.
+pub fn Nearest.find_where(t: Nearest, p: math.Vec3, hint: u32, fits: u32 -> bool, most: f32 = std.f32.INFINITY) -> Hit {
+    let best = Hit { triangle: NONE, distance_sq: most * most, slot: NONE }
+    if t.names.len() == 0 { return best }
+    if hint != NONE && fits(t.names[hint.to_u64()]) {
+        let s = hint.to_u64()
+        let d = point_triangle_sq(p, t.corners[s * 3], t.corners[s * 3 + 1], t.corners[s * 3 + 2])
+        if d < best.distance_sq { best = Hit { triangle: t.names[s], distance_sq: d, slot: hint } }
+    }
+    let reach = best.distance_sq
+    t.walk(p, reach, { i =>
+        let d = point_triangle_sq(p, t.corners[i * 3], t.corners[i * 3 + 1], t.corners[i * 3 + 2])
+        if d < best.distance_sq && fits(t.names[i]) { best = Hit { triangle: t.names[i], distance_sq: d, slot: i.to_u32() } }
+        best.distance_sq
+    })
+    best
+}
+
+/// The smallest sum of the way to a triangle and what `cost` says of it, when that is below `most`, and else `most`. The way goes over
+/// the surface: `height` is how far `p` is from it, and does not count. A triangle that is too far to matter is not asked about.
+pub fn Nearest.cheapest(t: Nearest, p: math.Vec3, height: f32, most: f32, cost: u32 -> f32) -> f32 {
+    if t.names.len() == 0 { return most }
+    let (best, low) = (most, height * height)
+    t.walk(p, best * best + low, { i =>
+        let way = std.f32.sqrt(std.f32.max(point_triangle_sq(p, t.corners[i * 3], t.corners[i * 3 + 1], t.corners[i * 3 + 2]) - low, 0.0))
+        if way < best { best = std.f32.min(best, way + cost(t.names[i])) }
+        best * best + low
+    })
+    best
+}
+
+/// The caller's numbers of all triangles that are no farther than `reach` from `p`, in no order.
+pub fn Nearest.within(t: Nearest, p: math.Vec3, reach: f32, mut out: Vec<u32>) {
+    if t.names.len() == 0 { return }
+    let most = reach * reach
+    t.walk(p, most, { i =>
+        if point_triangle_sq(p, t.corners[i * 3], t.corners[i * 3 + 1], t.corners[i * 3 + 2]) <= most { out.push(t.names[i]) }
+        most
+    })
+}
+
+/// Goes through the boxes whose squared distance is at most `reach`, the nearest child first, and hands on each triangle that is no
+/// farther, give or take a rounding error. `each` answers with the reach from there on.
+priv fn Nearest.walk(t: Nearest, p: math.Vec3, reach: f32, each: u64 -> f32) {
+    let reach = reach
+    let here = Wide { x: std.simd.f32x8.splat(p.x), y: std.simd.f32x8.splat(p.y), z: std.simd.f32x8.splat(p.z) }
+    let stack: [u64; 96] = [0; 96]
+    stack[0] = t.levels.len() << 28
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        if !(std.f32.from_bits((stack[depth] >> 32).to_u32()) <= reach) { continue }
+        let level = (stack[depth] >> 28) & 15
+        let block = stack[depth] & 0xFFF_FFFF
+        if level == 0 {
+            let all = std.simd.f32x8.to_array(triangle_distances(t.wide.view_of()[block * CORNERS..(block + 1) * CORNERS], here))
+            for k in 0..std.num.min(t.names.len() - block * FAN, FAN) {
+                if square(std.f32.max(all[k].sqrt() - t.slack, 0.0)) <= reach { reach = each(block * FAN + k) }
+            }
+            continue
+        }
+        let first = (t.levels[level - 1].to_u64() + block) * BOXES
+        let all = std.simd.f32x8.to_array(box_distances(t.boxes.view_of()[first..first + BOXES], here.x, here.y, here.z))
+        let from = depth
+        for k in 0..FAN {
+            if !(all[k] < std.f32.INFINITY && all[k] <= reach) { continue }
+            let key = (all[k].to_bits().to_u64() << 32) | ((level - 1) << 28) | (block * FAN + k)
+            let i = depth
+            while i > from && stack[i - 1] < key {
+                stack[i] = stack[i - 1]
+                i -= 1
+            }
+            stack[i] = key
+            depth += 1
+        }
+    }
+}

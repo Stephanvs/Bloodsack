@@ -1,0 +1,441 @@
+/// How far a simpler version is from its mesh, as an eye sees it.
+///
+/// Every place of the level is held against the nearest place of the mesh that shows the same. How far that is, is how far the level
+/// is off there. Nothing is left out because it is small: a number plate has a thousandth of the surface of a car.
+///
+/// - **Pieces.** Triangles of one material that hang together are a piece. A sign before a wall is one, and so is a road in the
+///   ground beside it. Distances are measured within a piece, from the mesh to the level and back. A piece that is gone counts with its
+///   width: the radius of a ball, the thickness of a wire, the height of a sign.
+/// - **Pictures.** How far it is from a place of the level to where the mesh shows the same place of the picture, or the same colour.
+/// - **Shading.** How much the normal differs, times the size of what is shaded wrongly within a triangle of the level. And how much it
+///   differs in the mean over a whole side of the thing, times the size of that side.
+/// - **The whole.** How much less or more it covers, and how much its mean colour differs, in squares of several sizes: `cover.blood`.
+/// - **Two sides.** What a triangle of the level shows is held against triangles that look the same way. The inside of a hood is a
+///   millimetre behind its outside, and has other colours and normals.
+/// - **Seams and hard edges.** All triangles of the mesh around the place are asked, and the one that fits best counts. So neither side
+///   of a seam is held against the other.
+namespace clusters
+
+/// What a wrong normal counts as, times the angle and the size. A dent is about a quarter as deep as it is wide times its angle, and it
+/// is seen from farther away than it is deep. `examples/levels_check` says with this number the same about a rock with grooves, a
+/// jar, a fence and a crate as pictures of them do.
+const SHADES: f32 = 0.7
+/// A difference of colour that nobody overlooks, where black and white are 1.7 apart.
+const SEEN: f32 = 0.12
+/// A turn of a whole side that nobody notices. It changes the light by about two parts in a hundred.
+const FAINT: f32 = 0.02
+/// Two places of a picture that are no farther apart are the same one. It is a tenth of a pixel in a picture of 1,024.
+const SAME_PLACE: f32 = 1.0e-4
+/// Places that are looked at on each side. A larger mesh is looked at here and there.
+const LOOKS: u64 = 20000
+/// Places between two questions whether to go on.
+const ASKS: u64 = 1024
+
+/// A mesh, ready for comparisons.
+struct Original {
+    tree: Nearest
+    /// The same in each of the other poses.
+    bent: Vec<Nearest>
+    /// The place of each vertex, and the piece of each triangle.
+    place: Vec<u32>
+    piece: Vec<u32>
+    pieces: u32
+    /// The triangles of each piece.
+    members: Members
+    /// Each place in each of its materials once: a vertex there, and its piece.
+    corners: Vec<(u32, u32)>
+    pairs: Pairs
+    /// Rounding errors of places are smaller than this.
+    near: f32
+}
+
+/// Numbers for places in a material.
+priv struct Pairs { keys: Vec<u64>, numbers: Vec<u32> }
+priv const NO_KEY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn Pairs.slot(p: Pairs, key: u64) -> u64 {
+    let mask = p.keys.len() - 1
+    let slot = pair_hash(key) & mask
+    while p.keys[slot] != NO_KEY && p.keys[slot] != key { slot = (slot + 1) & mask }
+    slot
+}
+@overflow(wrap)
+fn pair_hash(key: u64) -> u64 {
+    let k = key * 0x9E37_79B9_7F4A_7C15
+    k ^ (k >> 29)
+}
+fn pair_key(place: u32, material: u32) -> u64 { place.to_u64() << 32 | material.to_u64() }
+
+fn Original.of(m: Mesh, place: Vec<u32>) -> Original {
+    let n = m.triangle_count()
+    let size: u64 = 16
+    while size < n * 3 { size *= 2 }
+    let pairs = Pairs { keys: Vec.filled(size * 2, NO_KEY), numbers: Vec.filled(size * 2, NONE) }
+    let (corners, up): (Vec<(u32, u32)>, Vec<u32>) = ([], [])
+    let first: Vec<u32> = Vec.with_capacity(n)
+    for t in 0..n {
+        let k: [u32; 3] = [0; 3]
+        for c in 0..3u64 {
+            let v = m.indices[t * 3 + c]
+            let key = pair_key(place[v.to_u64()], m.materials[t])
+            let slot = pairs.slot(key)
+            if pairs.keys[slot] == NO_KEY {
+                pairs.keys[slot] = key
+                pairs.numbers[slot] = corners.len().to_u32()
+                up.push(corners.len().to_u32())
+                corners.push((v, 0))
+            }
+            k[c] = pairs.numbers[slot]
+        }
+        for c in 1..3u64 {
+            let (a, b) = (top_of(mut up, k[0]), top_of(mut up, k[c]))
+            if a != b { up[std.num.max(a, b).to_u64()] = std.num.min(a, b) }
+        }
+        first.push(k[0])
+    }
+    let (number, pieces): (Vec<u32>, u32) = (Vec.filled(up.len(), NONE), 0)
+    for i in 0..up.len() {
+        let r = top_of(mut up, i.to_u32()).to_u64()
+        if number[r] == NONE { number[r] = pieces; pieces += 1 }
+        corners[i].1 = number[r]
+    }
+    let box = m.bounds()
+    let piece: Vec<u32> = [corners[i.to_u64()].1 for i in first]
+    let members = Members.of(piece, pieces)
+    Original {
+        tree: Nearest.new(m.indices, m.positions), bent: [Nearest.new(m.indices, pose) for pose in m.poses], place: place.clone()
+        piece, pieces, members, corners, pairs: move pairs, near: if n == 0 { 0.0 } else { box.max.distance(box.min) * 2.0e-6 }
+    }
+}
+
+/// The triangles of each piece, one piece after the other.
+struct Members { first: Vec<u32>, all: Vec<u32> }
+
+/// A piece of no more triangles than this is asked triangle by triangle. A search would read everything that lies between, and a coarse
+/// level has large triangles that stand far away from the small piece that they come from.
+priv const FEW: u64 = 256
+
+fn Members.of(piece: Vec<u32>, pieces: u32) -> Members {
+    let first: Vec<u32> = Vec.filled(pieces.to_u64() + 1, 0)
+    for k in piece { if k != NONE { first[k.to_u64() + 1] += 1 } }
+    for k in 0..pieces.to_u64() { first[k + 1] += first[k] }
+    let (next, all): (Vec<u32>, Vec<u32>) = (first.clone(), Vec.filled(first[pieces.to_u64()].to_u64(), 0))
+    for t in 0..piece.len() {
+        if piece[t] == NONE { continue }
+        let k = piece[t].to_u64()
+        all[next[k].to_u64()] = t.to_u32()
+        next[k] += 1
+    }
+    Members { first, all }
+}
+
+/// The triangles of a piece when they are few, and else nothing.
+@inline
+fn Members.few(x: Members, piece: u32) -> [u32] from { x } {
+    if piece == NONE { return x.all.view_of()[0..0] }
+    let (a, b) = (x.first[piece.to_u64()].to_u64(), x.first[piece.to_u64() + 1].to_u64())
+    x.all.view_of()[a..if b - a <= FEW { b } else { a }]
+}
+
+/// The piece that a triangle of a level belongs to, or `NONE` when its material was never at any of its corners.
+priv fn Original.piece_at(o: Original, corners: [u32; 3], material: u32) -> u32 {
+    for v in corners {
+        let slot = o.pairs.slot(pair_key(o.place[v.to_u64()], material))
+        if o.pairs.keys[slot] != NO_KEY { return o.corners[o.pairs.numbers[slot].to_u64()].1 }
+    }
+    NONE
+}
+
+/// How far a level is off.
+fn Original.off_by(o: Original, m: Mesh, simple: Vec<u32>, materials: Vec<u32>, paint: (u32, math.Vec2) -> Option<math.Vec3>, go_on: () -> bool) -> Off {
+    let piece: Vec<u32> = [o.piece_at([simple[t * 3], simple[t * 3 + 1], simple[t * 3 + 2]], materials[t]) for t in 0..materials.len()]
+    let left: Vec<bool> = Vec.filled(o.pieces.to_u64(), false)
+    for k in piece { if k != NONE { left[k.to_u64()] = true } }
+    let out = Off { moved: if left.any({ x => !x }) { o.gone(m, left) } else { 0.0 } }
+    out.moved = std.f32.max(out.moved, o.apart(m, o.tree, m.positions, simple, materials, piece, left, go_on))
+    for k in 0..o.bent.len() { out.moved = std.f32.max(out.moved, o.apart(m, o.bent[k], m.poses[k], simple, materials, piece, left, go_on)) }
+    let (slid, shaded) = o.look(m, simple, materials, piece, paint, go_on)
+    out.slid = slid
+    out.shaded = shaded
+    out
+}
+
+/// How wide the widest piece is that is gone.
+priv fn Original.gone(o: Original, m: Mesh, left: Vec<bool>) -> f32 {
+    let n = o.pieces.to_u64()
+    let most: f32 = 0.0
+    let widths = widths_of([(m.positions[v.to_u64()], k) for (v, k) in o.corners], n)
+    for k in 0..n { if !left[k] { most = std.f32.max(most, widths[k]) } }
+    most
+}
+
+/// How wide each of some groups of points is: how far a point is at most from the line that goes through the middle and the point
+/// farthest from it. That is the radius of a ball, the thickness of a wire, and the height of a long sign.
+fn widths_of(points: Vec<(math.Vec3, u32)>, groups: u64) -> Vec<f32> {
+    let (middle, count): (Vec<math.Vec3>, Vec<f32>) = (Vec.filled(groups, math.Vec3.ZERO), Vec.filled(groups, 0.0f32))
+    for (p, k) in points {
+        middle[k.to_u64()] = middle[k.to_u64()].add(p)
+        count[k.to_u64()] += 1.0
+    }
+    for k in 0..groups { middle[k] = middle[k].scale(1.0 / std.f32.max(count[k], 1.0)) }
+    let (long, way): (Vec<f32>, Vec<math.Vec3>) = (Vec.filled(groups, 0.0f32), Vec.filled(groups, math.Vec3.ZERO))
+    for (p, k) in points {
+        let d = p.sub(middle[k.to_u64()])
+        if d.length() > long[k.to_u64()] {
+            long[k.to_u64()] = d.length()
+            way[k.to_u64()] = d.scale(1.0 / d.length())
+        }
+    }
+    let out: Vec<f32> = Vec.filled(groups, 0.0f32)
+    for (p, k) in points {
+        let d = p.sub(middle[k.to_u64()])
+        out[k.to_u64()] = std.f32.max(out[k.to_u64()], d.sub(way[k.to_u64()].scale(d.dot(way[k.to_u64()]))).length())
+    }
+    out
+}
+
+/// How far the pieces that are left are from themselves on the other side, when the vertices are at `at`.
+priv fn Original.apart(o: Original, m: Mesh, tree: Nearest, at: Vec<math.Vec3>, simple: Vec<u32>, materials: Vec<u32>, piece: Vec<u32>, left: Vec<bool>, go_on: () -> bool) -> f32 {
+    let (there, one) = (Nearest.new(simple, at), o.pieces == 1)
+    let (moved, hint): (f32, u32) = (0.0, NONE)
+    // The search for a piece begins at the last place where it was found, and at first at any triangle of it. So it has an end from the start.
+    let (hints, known, mine) = (starts_of(there, piece, o.pieces), starts_of(tree, o.piece, o.pieces), if one { Members { first: [], all: [] } } else { Members.of(piece, o.pieces) })
+    // Whatever the mesh has must still be there: its corners, and the middles of its triangles.
+    for i in 0..std.num.min(o.corners.len(), LOOKS) {
+        if i % ASKS == 0 && !go_on() { return 0.0 }
+        let (v, k) = o.corners[if o.corners.len() <= LOOKS { i } else { i * o.corners.len() / LOOKS }]
+        if !left[k.to_u64()] { continue }
+        let few = mine.few(if one { NONE } else { k })
+        let hit = if one { there.find(at[v.to_u64()], hint) } else if few.len() > 0 { there.find_among(at[v.to_u64()], few) } else { there.find_where(at[v.to_u64()], hints[k.to_u64()], { t => piece[t.to_u64()] == k }) }
+        hint = hit.slot
+        hints[k.to_u64()] = hit.slot
+        moved = std.f32.max(moved, hit.distance_sq)
+    }
+    let n = m.triangle_count()
+    for i in 0..std.num.min(n, LOOKS) {
+        if i % ASKS == 0 && !go_on() { return 0.0 }
+        let t = if n <= LOOKS { i } else { i * n / LOOKS }
+        let k = o.piece[t]
+        if !left[k.to_u64()] { continue }
+        let p = middle(m.indices, at, t)
+        let few = mine.few(if one { NONE } else { k })
+        let hit = if one { there.find(p, hint) } else if few.len() > 0 { there.find_among(p, few) } else { there.find_where(p, hints[k.to_u64()], { t => piece[t.to_u64()] == k }) }
+        hint = hit.slot
+        hints[k.to_u64()] = hit.slot
+        moved = std.f32.max(moved, hit.distance_sq)
+    }
+    // And whatever the level has must have been there.
+    hint = NONE
+    let whole: f32 = 0.0
+    for t in 0..materials.len() { whole += size_of(simple, at, t) }
+    let looks: u64 = 0
+    for t in 0..materials.len() {
+        let (a, b, c) = (at[simple[t * 3].to_u64()], at[simple[t * 3 + 1].to_u64()], at[simple[t * 3 + 2].to_u64()])
+        let side = looks_at(size_of(simple, at, t), whole)
+        for i in 0..side { for j in 0..side - i {
+            if looks % ASKS == 0 && !go_on() { return 0.0 }
+            looks += 1
+            let (v, w) = cell(i, j, side)
+            let p = a.scale(1.0 - v - w).add(b.scale(v)).add(c.scale(w))
+            let k = piece[t]
+            let few = o.members.few(if one { NONE } else { k })
+            let hit = if one { tree.find(p, hint) } else if few.len() > 0 { tree.find_among(p, few) } else { tree.find_where(p, if k == NONE { hint } else { known[k.to_u64()] }, { s => o.is_of(m, s, k, materials[t]) }) }
+            hint = hit.slot
+            if !one && k != NONE { known[k.to_u64()] = hit.slot }
+            if hit.triangle != NONE { moved = std.f32.max(moved, hit.distance_sq) }
+        } }
+    }
+    std.f32.sqrt(moved)
+}
+
+/// For each piece the place in the tree of one of its triangles, or `NONE` when it has none there.
+priv fn starts_of(t: Nearest, piece: Vec<u32>, pieces: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(pieces.to_u64(), NONE)
+    for i in 0..piece.len() { if piece[i] != NONE { out[piece[i].to_u64()] = t.slots[i] } }
+    out
+}
+
+/// Whether a triangle of the mesh is of this piece. A triangle of a level may show a material where it never was. Then every triangle
+/// of the material will do.
+@inline
+priv fn Original.is_of(o: Original, m: Mesh, t: u32, piece: u32, material: u32) -> bool { if piece == NONE { m.materials[t.to_u64()] == material } else { o.piece[t.to_u64()] == piece } }
+
+/// How many cells along a side a triangle of this size is looked at with, and the middle of one of them. All triangles together have
+/// about half of `LOOKS`, so a large one has as many for its size as a small one.
+@inline
+priv fn looks_at(size: f32, whole: f32) -> u32 { std.num.max(std.f32.sqrt(size / std.f32.max(whole, 1.0e-30) * LOOKS.to_f32()).to_u32() + 1, 2) }
+@inline
+priv fn cell(i: u32, j: u32, side: u32) -> (f32, f32) { ((i.to_f32() + 1.0 / 3.0) / side.to_f32(), (j.to_f32() + 1.0 / 3.0) / side.to_f32()) }
+
+/// How far colours have slid and how much the shading is off, wherever the level shows something.
+priv fn Original.look(o: Original, m: Mesh, simple: Vec<u32>, materials: Vec<u32>, piece: Vec<u32>, paint: (u32, math.Vec2) -> Option<math.Vec3>, go_on: () -> bool) -> (f32, f32) {
+    let whole: f32 = 0.0
+    for t in 0..materials.len() { whole += area_of(m, simple, t) }
+    let looks: u64 = 0
+    // For each of the six sides of the thing how far its normals are turned, and its area.
+    let sides: [(math.Vec3, f32); 6] = [(math.Vec3.ZERO, 0.0); 6]
+    let (look, shaded): (Worst, f32) = (Worst { hint: NONE, hints: if o.pieces == 1 { [] } else { starts_of(o.tree, o.piece, o.pieces) }, around: [], slid: 0.0 }, 0.0)
+    for t in 0..materials.len() {
+        let area = area_of(m, simple, t)
+        if !(area > 0.0) { continue }
+        let shown = Shows { corners: [simple[t * 3].to_u64(), simple[t * 3 + 1].to_u64(), simple[t * 3 + 2].to_u64()], material: materials[t], piece: piece[t], size: std.f32.sqrt(area * 2.0), face: m.face(simple, t) }
+        let (side, turns, sum): (u32, f32, math.Vec3) = (looks_at(area, whole), 0.0, math.Vec3.ZERO)
+        for i in 0..side { for j in 0..side - i {
+            if looks % ASKS == 0 && !go_on() { return (0.0, 0.0) }
+            looks += 1
+            let (v, w) = cell(i, j, side)
+            let turn = o.look_at(m, shown, (1.0 - v - w, v, w), paint, mut look)
+            turns += turn.length_sq()
+            sum = sum.add(turn)
+        } }
+        // The root of the area that is shaded wrongly, each part of it by how much.
+        let part = area / (side * (side + 1) / 2).to_f32()
+        shaded = std.f32.max(shaded, std.f32.sqrt(turns * part * 2.0) * SHADES)
+        let k = side_of(shown.face)
+        sides[k] = (sides[k].0.add(sum.scale(part)), sides[k].1 + area)
+    }
+    // From far away a triangle is a pixel, and a whole side may be too dark. Turns to all sides cancel out there.
+    for (sum, area) in sides {
+        if !(area > 0.0) { continue }
+        let mean = std.f32.sqrt(std.f32.max(sum.length_sq() / (area * area) - FAINT * FAINT, 0.0))
+        shaded = std.f32.max(shaded, mean * std.f32.sqrt(area * 2.0) * SHADES)
+    }
+    (look.slid, shaded)
+}
+
+/// Which of six sides somebody sees best who sees a triangle that looks this way.
+priv fn side_of(face: math.Vec3) -> u64 {
+    let (x, y, z) = (face.x.abs(), face.y.abs(), face.z.abs())
+    if x >= y && x >= z { if face.x > 0.0 { 0 } else { 1 } } else if y >= z { if face.y > 0.0 { 2 } else { 3 } } else if face.z > 0.0 { 4 } else { 5 }
+}
+
+/// A triangle of a level. `size` is about how long its sides are, and `face` the way that it looks. Zero looks everywhere.
+@derive(Copy)
+priv struct Shows { corners: [u64; 3], material: u32, piece: u32, size: f32, face: math.Vec3 }
+/// The worst so far. The others are kept for the next place: where the last one was found, where each piece was found last, and what lay
+/// around it.
+priv struct Worst { hint: u32, hints: Vec<u32>, around: Vec<u32>, slid: f32 }
+
+/// Looks at one place of a triangle of a level. The answer is how far its normal is from the one that belongs there.
+priv fn Original.look_at(o: Original, m: Mesh, shown: Shows, share: (f32, f32, f32), paint: (u32, math.Vec2) -> Option<math.Vec3>, mut look: Worst) -> math.Vec3 {
+    let p = mixed(m.positions, shown.corners, share)
+    let (shown, size) = (shown, shown.size)
+    let start = if o.pieces == 1 || shown.piece == NONE { look.hint } else { look.hints[shown.piece.to_u64()] }
+    let few = o.members.few(if o.pieces == 1 { NONE } else { shown.piece })
+    let hit = if o.pieces == 1 { o.tree.find(p, start) } else if few.len() > 0 { o.tree.find_among(p, few) } else { o.tree.find_where(p, start, { s => o.is_of(m, s, shown.piece, shown.material) }) }
+    look.hint = hit.slot
+    if o.pieces > 1 && shown.piece != NONE { look.hints[shown.piece.to_u64()] = hit.slot }
+    if hit.triangle == NONE { return math.Vec3.ZERO }
+    if m.face(m.indices, hit.triangle.to_u64()).dot(shown.face) < 0.0 {
+        // The inside of a hood, a millimetre behind its outside. Nobody sees both from one place, so the one counts that looks this way.
+        let reach = std.f32.sqrt(hit.distance_sq) + size
+        let seen = if few.len() > 0 { o.tree.find_among(p, [s for s in few if o.is_seen(m, s, shown)]) } else { o.tree.find_where(p, NONE, { s => o.is_seen(m, s, shown) }, reach) }
+        if seen.distance_sq >= reach * reach { seen.triangle = NONE }
+        if seen.triangle != NONE { hit = seen } else { shown.face = math.Vec3.ZERO }
+    }
+    let (uv, normal) = (mixed_uv(m.uvs, shown.corners, share), mixed(m.normals, shown.corners, share).normalize_or_zero())
+    let color = paint(shown.material, uv)
+    // Everything that is about as near. The place is off by `height`, and that counts as moved. Near a hard edge the side around the
+    // corner may be the nearest by a hair, and a shade that is off by no more than the surface is adds nothing.
+    look.around.clear()
+    let height = std.f32.sqrt(hit.distance_sq)
+    let near = height * 2.0 + o.near
+    if few.len() > 0 { for s in few { if o.tree.distance_sq(p, s) <= near * near { look.around.push(s) } } } else { o.tree.within(p, near, mut look.around) }
+    let (slid, least, turn): (f32, f32, math.Vec3) = (std.f32.INFINITY, std.f32.INFINITY, math.Vec3.ZERO)
+    for s in look.around {
+        if !o.is_seen(m, s, shown) { continue }
+        let (q, mine) = m.at_place(s, p)
+        let own = mixed_uv(m.uvs, q, mine)
+        slid = std.f32.min(slid, m.slide(s, uv, own, color, paint(m.materials[s.to_u64()], own), size))
+        let here = turn_between(normal, mixed(m.normals, q, mine))
+        if here.length_sq() < least { least = here.length_sq(); turn = here }
+    }
+    if slid < std.f32.INFINITY && slid > look.slid {
+        // Perhaps the same is right beside it: behind a seam that the level cuts short, or where the colour is the same.
+        if few.len() > 0 {
+            for s in few {
+                if !o.is_seen(m, s, shown) { continue }
+                let (q, mine) = m.at_place(s, p)
+                let own = mixed_uv(m.uvs, q, mine)
+                let way = std.f32.sqrt(std.f32.max(o.tree.distance_sq(p, s) - hit.distance_sq, 0.0))
+                slid = std.f32.min(slid, way + m.slide(s, uv, own, color, paint(m.materials[s.to_u64()], own), size))
+            }
+            look.slid = std.f32.max(look.slid, slid)
+            return turn
+        }
+        look.slid = std.f32.max(look.slid, o.tree.cheapest(p, height, slid, { s =>
+            if !o.is_seen(m, s, shown) { std.f32.INFINITY } else {
+                let (q, mine) = m.at_place(s, p)
+                let own = mixed_uv(m.uvs, q, mine)
+                m.slide(s, uv, own, color, paint(m.materials[s.to_u64()], own), size)
+            }
+        }))
+    }
+    turn
+}
+
+/// Whether a triangle of the mesh may be what this triangle of a level stands for: one of the same piece that looks the same way.
+@inline
+priv fn Original.is_seen(o: Original, m: Mesh, t: u32, shown: Shows) -> bool { (o.pieces == 1 || o.is_of(m, t, shown.piece, shown.material)) && m.face(m.indices, t.to_u64()).dot(shown.face) >= 0.0 }
+
+/// Which way a triangle looks. The longer, the larger it is.
+@inline
+priv fn Mesh.face(m: Mesh, indices: [u32], t: u64) -> math.Vec3 {
+    let a = m.positions[indices[t * 3].to_u64()]
+    m.positions[indices[t * 3 + 1].to_u64()].sub(a).cross(m.positions[indices[t * 3 + 2].to_u64()].sub(a))
+}
+
+/// The corners of a triangle, and how much each counts at the place in it that is nearest to `p`.
+@inline
+priv fn Mesh.at_place(m: Mesh, t: u32, p: math.Vec3) -> ([u64; 3], (f32, f32, f32)) {
+    let h = t.to_u64() * 3
+    let q = [m.indices[h].to_u64(), m.indices[h + 1].to_u64(), m.indices[h + 2].to_u64()]
+    (q, shares(p, m.positions[q[0]], m.positions[q[1]], m.positions[q[2]]))
+}
+
+/// How far a place of the picture is from where the mesh shows it, when a level shows `uv` where triangle `t` shows `own`. With colours
+/// it counts by how much they differ, and what is wrong is no larger than the triangle that shows it.
+@inline
+priv fn Mesh.slide(m: Mesh, t: u32, uv: math.Vec2, own: math.Vec2, shown: Option<math.Vec3>, there: Option<math.Vec3>, size: f32) -> f32 {
+    let h = t.to_u64() * 3
+    let (a, b, c) = (m.uvs[m.indices[h].to_u64()], m.uvs[m.indices[h + 1].to_u64()], m.uvs[m.indices[h + 2].to_u64()])
+    let (e, f) = (b.sub(a), c.sub(a))
+    let sheet = (e.x * f.y - e.y * f.x).abs() * 0.5
+    let way = uv.sub(own).length()
+    // Triangles of a palette lie on one place of the picture, or on a line in it. Another place there is another colour, or another gloss,
+    // and it counts as large as the triangle that shows it.
+    let slid = if sheet > 1.0e-12 { way * std.f32.sqrt(area_of(m, m.indices, t.to_u64()) / sheet) } else if way > SAME_PLACE { size } else { 0.0 }
+    if shown is .Some(x) && there is .Some(y) { return if sheet > 1.0e-12 { std.f32.min(slid, size) } else { size } * std.f32.min(x.distance(y) / SEEN, 1.0) }
+    slid
+}
+
+/// The way from the direction `b` to the direction `a`. One that is none says nothing.
+@inline
+priv fn turn_between(a: math.Vec3, b: math.Vec3) -> math.Vec3 {
+    let c = b.normalize_or_zero()
+    if a == math.Vec3.ZERO || c == math.Vec3.ZERO { math.Vec3.ZERO } else { a.sub(c) }
+}
+
+@inline
+priv fn mixed(of: Vec<math.Vec3>, k: [u64; 3], share: (f32, f32, f32)) -> math.Vec3 { of[k[0]].scale(share.0).add(of[k[1]].scale(share.1)).add(of[k[2]].scale(share.2)) }
+@inline
+fn mixed_uv(of: Vec<math.Vec2>, k: [u64; 3], share: (f32, f32, f32)) -> math.Vec2 { of[k[0]].scale(share.0).add(of[k[1]].scale(share.1)).add(of[k[2]].scale(share.2)) }
+
+priv fn size_of(indices: [u32], at: Vec<math.Vec3>, t: u64) -> f32 {
+    let a = at[indices[t * 3].to_u64()]
+    at[indices[t * 3 + 1].to_u64()].sub(a).cross(at[indices[t * 3 + 2].to_u64()].sub(a)).length() * 0.5
+}
+
+fn area_of(m: Mesh, indices: [u32], t: u64) -> f32 { size_of(indices, m.positions, t) }
+
+/// How much each corner of a triangle counts at the place in it that is nearest to `p`.
+priv fn shares(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, f32, f32) {
+    let n = b.sub(a).cross(c.sub(a))
+    let square = n.dot(n)
+    if !(square > 0.0) { return (1.0, 0.0, 0.0) }
+    let v = std.f32.max(c.sub(a).cross(a.sub(p)).dot(n) / square, 0.0)
+    let w = std.f32.max(a.sub(p).cross(b.sub(a)).dot(n) / square, 0.0)
+    let u = std.f32.max(1.0 - v - w, 0.0)
+    let sum = u + v + w
+    (u / sum, v / sum, w / sum)
+}

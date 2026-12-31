@@ -1,0 +1,420 @@
+/// Which version of a model each look shows, by chance and against the slow way, and how one follows on another.
+namespace render
+
+/// A ball of about 1 metre with levels that are off by 1, 4, 16 and 64 millimetres. Their triangles are only shorter lists of its own.
+priv fn stepped(kinds: [Cover]) -> Model {
+    let m = Model.ball_of(0.5, 24)
+    m.materials = []
+    let part = m.parts[0].clone()
+    m.parts = []
+    for k in 0..kinds.len() {
+        // A pane has no levels, and few triangles, so that they do not hide what the others save.
+        let p = if kinds[k] is .Glass { .. } { Model.ball_of(0.3, 3).parts[0].clone() } else { part.clone() }
+        p.material = k.to_u32()
+        if kinds[k] is .Solid || kinds[k] is .Cut { .. } {
+            for i in 0..4u64 { p.levels.push(Level { indices: part.indices[0..part.indices.len() / 3 / (2u64 << i) * 3].to_vec(), error: 0.001 * (1u32 << (i * 2).to_u32()).to_f32() }) }
+        }
+        m.parts.push(p)
+        m.materials.push(paint_of(kinds[k]))
+    }
+    m
+}
+
+priv const PLAIN: sack.Model = sack.Model { path: "steps/plain" }
+priv const PANED: sack.Model = sack.Model { path: "steps/paned" }
+
+/// How far a step of `STEPS` is off, in metres of the model.
+priv fn off_by_step(step: u64) -> f32 { [0.0f32, 0.001, 0.004, 0.016, 0.064][step] }
+
+/// What a look lists of a copy: for each entry its step and the bits that say how far it has changed.
+priv fn entries_of(w: World, look: u64, slot: u64) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for d in w.drawn_by(look) {
+        let m = w.models[d.model]
+        let step = if d.first_piece == m.first { 0 } else { (d.first_piece - m.step_at) / m.count + 1 }
+        for j in 0..d.run.count {
+            let x = w.shown[(d.run.first + j).to_u64()]
+            if (x & COPY).to_u64() == slot { out.push((step, x >> 24)) }
+        }
+    }
+    out
+}
+
+/// Pixels of the finished picture that a metre takes at this depth.
+priv fn pixels_at(v: View, depth: f32) -> f32 { v.picture_height.to_f32() * 0.5 / std.f32.tan(v.fov * 0.5) / depth }
+
+@timeout(ms: 120000)
+test "a camera shows the simplest version that nobody can tell apart, and a map of the sun shows no thing another surface than the camera" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        r.add_model(mut g, PLAIN.path, stepped([.Solid, .Cut { from_: 0.5 }]))?
+        r.add_model(mut g, PANED.path, stepped([.Solid, .Glass { clear: 0.5 }]))?
+        let rng = sack.Rng.seeded(5)
+        let (steps, same, coarser, faults): ([u64; 5], u64, u64, u64) = ([0; 5], 0, 0, 0)
+        // Copies that the camera sees, and whose shadow a coarser map throws with fewer triangles.
+        let saved: u64 = 0
+        for round in 0..150u64 {
+            let s = sack.Scene.new()
+            for i in 0..80u64 {
+                let far = std.f32.exp(rng.range(0.0, 6.5))
+                let model = if rng.chance(0.3) { PANED } else { PLAIN }
+                s.model(model, sack.Transform3 { pos: math.Vec3.new(rng.range(-0.6, 0.6) * far, rng.range(-1.0, 4.0), -far), scale: rng.range(0.2, 4.0) }, key: i + 1, stretch: math.Vec3.new(if rng.chance(0.3) { -1.0 } else { 1.0 }, 1.0, rng.range(0.5, 1.0)))
+            }
+            s.sun(math.Vec3.new(rng.range(-1.0, 1.0), -1.0, rng.range(-1.0, 1.0)))
+            s.look(math.Vec3.new(0.0, 1.7, 3.0), math.Vec3.new(0.0, 1.0, -20.0))
+            s.eye.fov = rng.range(10.0, 90.0)
+            let views: Vec<View> = [View.of(s, 320 + rng.below(2000).to_u32(), 200 + rng.below(1200).to_u32(), View {}, time: 0.0)]
+            // Some pictures are drawn smaller and made larger afterwards.
+            if round % 3 == 0 { views[0].picture_height *= 2; views[0].picture_width *= 2 }
+            // A quarter of a picture for four has maps of half the side.
+            if round % 2 == 1 { views[0].shadows.side = MAP_SIDE / 2 }
+            let c = g.commands()?
+            let gathered = try r.frame.world.gather(mut g, mut c, s, mut views)
+            c.submit()?
+            gathered?
+            let v = views[0]
+            let w = r.frame.world
+            for d in w.drawn_by(0) { for j in 0..d.run.count { if w.is_mirrored(w.shown[(d.run.first + j).to_u64()]) != (j >= d.run.count - d.run.mirrored) { faults += 1 } } }
+            for slot in 0..w.balls.len() {
+                let b = w.balls[slot]
+                let m = w.words[slot * INSTANCE_WORDS + 28].to_u64()
+                let scale = b.w / w.models[m].radius
+                // The nearest place of its ball, along the view.
+                let depth = b.truncate().sub(v.eye).dot(w.looks[0].toward) - b.w
+                let mine = entries_of(w, 0, slot)
+                let own: Option<u64> = if mine.is_empty() { .None } else { .Some(mine[0].0) }
+                if own is .Some(step) {
+                    let most = if depth > 0.0 { std.num.min(0.5 / pixels_at(v, depth), 0.0005 * depth) } else { 0.0 }
+                    // It keeps to the rule, and a simpler one would break it.
+                    let good = mine.len() == 1 && mine[0].1 == 0 && off_by_step(step) * scale <= most * 1.001 && (step == 4 || off_by_step(step + 1) * scale > most * 0.999)
+                    if !good { faults += 1; if faults < 6 { let _ = dbg("round $round: a ball $depth metres away and ${b.w} large has $mine, and may be off by $most") } }
+                    steps[step] += 1
+                }
+                for k in 1..1 + PARTS {
+                    let there = entries_of(w, k, slot)
+                    if there.is_empty() { continue }
+                    let step = there[0].0
+                    let texel = v.shadows.texels[k - 1]
+                    // Ask some places on its ball which maps they look into.
+                    let reads = false
+                    for _ in 0..12 {
+                        let p = b.truncate().add(rng.in_ball(b.w))
+                        if first_maps(v.shadows, p).contains(k - 1) { reads = true }
+                    }
+                    if own is .Some(x) && reads {
+                        same += 1
+                        if step != x { faults += 1; if faults < 6 { let _ = dbg("round $round: the camera shows step $x of a ball, and map $k shows $step") } }
+                    } else if step > 0 && own != .Some(step) {
+                        coarser += 1
+                        if own is .Some(x) && step > x { saved += 1 }
+                        if off_by_step(step) * scale > texel * 0.501 { faults += 1; if faults < 6 { let _ = dbg("round $round: map $k has texels of $texel and a copy at step $step") } }
+                    }
+                    if there.len() != 1 || there[0].1 != 0 { faults += 1 }
+                }
+            }
+        }
+        if faults > 0 || steps.any({ n => n < 100 }) || same < 1000 || coarser < 500 || saved < 200 { let _ = dbg("$faults faults, steps ${steps.to_vec()}, $same copies in a map as in the picture, $coarser simpler ones, $saved of them in the picture") }
+        assert faults == 0 && !steps.any({ n => n < 100 }) && same >= 1000 && coarser >= 500 && saved >= 200
+        r.close(g)
+    }
+}
+
+/// In first person nobody sees their own head, also when it has levels. Those are listed by another loop than all other models.
+test "a thing with levels is hidden from the one who wears it, and still throws a shadow" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        r.add_model(mut g, PLAIN.path, stepped([.Solid]))?
+        let t = g.texture(gpu.TextureSpec { width: 640, height: 360, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for (bits, want) in [(0u8, 1u64), (1, 0), (2, 1), (3, 0)] {
+            let s = only_this(PLAIN, 3.0)
+            s.draws3[0].hidden_from = bits
+            go_on(mut r, mut g, t, s)?
+            assert r.frame.world.shown_in(0) == want && r.frame.world.shown_in(PARTS) == 1
+        }
+        r.close(g)
+    }
+}
+
+/// `maps_for` of `shadow.slangh` for the widest filter: the maps that a place looks into.
+priv fn first_maps(s: Shadows, p: math.Vec3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..PARTS {
+        let q = s.to_clip[i].transform_point3(p)
+        let room = std.num.min(0.5 - std.num.max(q.x.abs(), q.y.abs()) * 0.5, (1.0 - q.z) * s.deep[i])
+        let held = (room - 20.0 / s.side.to_f32()) / 0.1
+        if held <= 0.0 { continue }
+        out.push(i)
+        if held >= 1.0 || out.len() == 2 { break }
+    }
+    out
+}
+
+/// Draws `s` once more, as the next frame.
+priv fn go_on(mut r: Renderer, mut g: gpu.Gpu, t: gpu.Texture, s: sack.Scene) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    r.time += 1.0 / 60.0
+    draw_once(mut r, mut g, s, t)?
+}
+
+priv fn only_this(model: sack.Model, distance: f32) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.look(math.Vec3.new(0.0, 0.0, distance), math.Vec3.ZERO)
+    s.sun(math.Vec3.new(-0.5, -1.0, -0.4))
+    s.model(model, sack.Transform3 {}, key: 1)
+    s
+}
+
+/// The distance at which a step of the model of radius 0.5 begins, in a picture of so many rows at 60 degrees.
+priv fn begins(step: u64, rows: u32) -> f32 { 0.5 + off_by_step(step) / std.num.min(0.5 / (rows.to_f32() * 0.5 / std.f32.tan(std.f32.PI / 6.0)), 0.0005) }
+
+test "a change takes sixteen frames, every pixel shows one of the two, and one at the limit does not go back and forth" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        for x in [PLAIN, PANED] { r.add_model(mut g, x.path, stepped([.Solid, .Glass { clear: 0.5 }]))? }
+        let t = g.texture(gpu.TextureSpec { width: 1920, height: 1080, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let near = begins(2, 1080) - 0.5
+        // The first picture has no past, so it changes nothing.
+        go_on(mut r, mut g, t, only_this(PLAIN, near))?
+        assert entries_of(r.frame.world, 0, 0) == [(1u64, 0u32)]
+        // Farther away it is off by less than it may be, but not by enough less.
+        for _ in 0..3 { go_on(mut r, mut g, t, only_this(PLAIN, begins(2, 1080) + 0.2))? }
+        assert entries_of(r.frame.world, 0, 0) == [(1u64, 0u32)]
+        let far = begins(2, 1080) * 1.3
+        for frame in 1..STEP_FRAMES {
+            go_on(mut r, mut g, t, only_this(PLAIN, far))?
+            let e = entries_of(r.frame.world, 0, 0)
+            e.sort_by { a, b => a.1.cmp(b.1) }
+            // The new one has so many sixteenths, and the old one has the others.
+            if e != [(2u64, frame), (1, 16 + frame)] { let _ = dbg("frame $frame at $far: $e") }
+            assert e == [(2u64, frame), (1, 16 + frame)]
+            // Its panes are drawn once, and its shadow is that of the new one.
+            assert r.frame.world.glass_of(0).len() == 1
+            for k in 1..1 + PARTS { for x in entries_of(r.frame.world, k, 0) { assert x == (2u64, 0u32) || k > 2 && x.1 == 0 } }
+            for d in r.frame.world.drawn_by(0) { assert d.changes }
+        }
+        go_on(mut r, mut g, t, only_this(PLAIN, far))?
+        assert entries_of(r.frame.world, 0, 0) == [(2u64, 0u32)] && !r.frame.world.drawn_by(0)[0].changes
+        // Nearer it needs the finer one at once, whatever it was before.
+        go_on(mut r, mut g, t, only_this(PLAIN, near))?
+        assert entries_of(r.frame.world, 0, 0).len() == 2
+        // A cut shows the right one at once, and so does a thing that comes round the corner, or that becomes another model.
+        r.cut = true
+        go_on(mut r, mut g, t, only_this(PLAIN, begins(4, 1080) * 2.0))?
+        assert entries_of(r.frame.world, 0, 0) == [(4u64, 0u32)]
+        let away = only_this(PLAIN, near)
+        away.look(math.Vec3.new(0.0, 0.0, near), math.Vec3.new(0.0, 0.0, near * 2.0))
+        go_on(mut r, mut g, t, away)?
+        assert entries_of(r.frame.world, 0, 0).is_empty()
+        go_on(mut r, mut g, t, only_this(PLAIN, near))?
+        assert entries_of(r.frame.world, 0, 0) == [(1u64, 0u32)]
+        go_on(mut r, mut g, t, only_this(PANED, far))?
+        assert entries_of(r.frame.world, 0, 0) == [(2u64, 0u32)]
+        // Whoever wants to compare gets the whole model.
+        r.whole = true
+        go_on(mut r, mut g, t, only_this(PANED, far))?
+        assert entries_of(r.frame.world, 0, 0) == [(0u64, 0u32)]
+        r.close(g)
+    }
+}
+
+test "after a jump of the camera, of a thing or of the zoom nobody sees the version for far away" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        r.add_model(mut g, PLAIN.path, stepped([.Solid]))?
+        let t = g.texture(gpu.TextureSpec { width: 1920, height: 1080, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let (far, near) = (only_this(PLAIN, 200.0), only_this(PLAIN, 3.0))
+        // The thing itself comes, and the camera stays.
+        let comes = only_this(PLAIN, 200.0)
+        comes.draws3[0].pos = math.Vec3.new(0.0, 0.0, 197.0)
+        // The camera that a change is under way for when the jump comes.
+        let nearer = only_this(PLAIN, begins(4, 1080) * 0.7)
+        let ways: Vec<(Vec<sack.Scene>, sack.Scene)> = [([far.clone()], near.clone()), ([far.clone()], comes), ([far.clone(), nearer], near)]
+        for (before, after) in ways {
+            r.cut = true
+            for s in before { for _ in 0..2 { go_on(mut r, mut g, t, s)? } }
+            if before.len() == 1 { assert entries_of(r.frame.world, 0, 0) == [(4u64, 0u32)] } else { assert entries_of(r.frame.world, 0, 0).len() == 2 }
+            go_on(mut r, mut g, t, after)?
+            assert entries_of(r.frame.world, 0, 0) == [(1u64, 0u32)]
+            // Its shadow is that of the same version.
+            for x in entries_of(r.frame.world, 1, 0) { assert x == (1u64, 0u32) }
+        }
+        // A scope: the view goes from 60 to 8 degrees at 60 metres.
+        let scope = only_this(PLAIN, 60.0)
+        r.cut = true
+        for _ in 0..2 { go_on(mut r, mut g, t, scope)? }
+        let wide = entries_of(r.frame.world, 0, 0)
+        scope.eye.fov = 8.0
+        go_on(mut r, mut g, t, scope)?
+        let e = entries_of(r.frame.world, 0, 0)
+        assert wide.len() == 1 && e.len() == 1 && e[0].0 < wide[0].0 && e[0].1 == 0
+        // Away from it there is no hurry, because what shows is finer than it has to be.
+        go_on(mut r, mut g, t, far)?
+        assert entries_of(r.frame.world, 0, 0).len() == 2
+        r.close(g)
+    }
+}
+
+test "each camera has a past of its own, and one that jumps changes nothing slowly" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        r.add_model(mut g, PLAIN.path, stepped([.Solid]))?
+        let s = only_this(PLAIN, 10.0)
+        let (near, far) = (begins(2, 1080) - 0.5, begins(2, 1080) * 1.3)
+        // Where each of the two stands in each frame, and whether it has just jumped there.
+        let ways: [[(f32, bool); 2]; 5] = [[(near, true), (far, true)], [(near, false), (far, false)], [(far, false), (near, false)], [(far, false), (far, true)], [(far, false), (far, false)]]
+        let seen: Vec<Vec<Vec<(u64, u32)>>> = []
+        for way in ways {
+            let views: Vec<View> = []
+            for k in 0..2u64 {
+                s.look(math.Vec3.new(0.0, 0.0, way[k].0), math.Vec3.ZERO)
+                let v = View.of(s, 1920, 1080, View {}, time: 0.0)
+                v.number = 7 + k
+                v.steady = !way[k].1
+                views.push(v)
+            }
+            let c = g.commands()?
+            let gathered = try r.frame.world.gather(mut g, mut c, s, mut views)
+            c.submit()?
+            gathered?
+            seen.push([{
+                let e = entries_of(r.frame.world, v.look.to_u64(), 0)
+                e.sort_by { a, b => a.1.cmp(b.1) }
+                e
+            } for v in views])
+        }
+        assert seen[1] == [[(1u64, 0u32)], [(2, 0)]]
+        // They change places: one gets simpler while the other gets finer.
+        assert seen[2] == [[(2u64, 1u32), (1, 17)], [(1, 1), (2, 17)]]
+        // The second one jumps back in the middle of it, and the first one goes on.
+        assert seen[3] == [[(2u64, 2u32), (1, 18)], [(2, 0)]] && seen[4] == [[(2u64, 3u32), (1, 19)], [(2, 0)]]
+        r.close(g)
+    }
+}
+
+test "a crowd that comes, goes and changes its order keeps the steps of each" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        r.add_model(mut g, PLAIN.path, stepped([.Solid]))?
+        let t = small_picture(mut g)?
+        let rng = sack.Rng.seeded(8)
+        // What each thing showed in the last frame, by its key.
+        let last: Map<u64, Vec<(u64, u32)>> = Map.new()
+        let (went_on, begun): (u64, u64) = (0, 0)
+        let ways: Vec<f32> = [rng.range(3.0, 60.0) for _ in 0..60]
+        for frame in 0..500u64 {
+            let s = sack.Scene.new()
+            s.look(math.Vec3.ZERO, math.Vec3.NEG_Z)
+            let order: Vec<u64> = [i for i in 0..60u64]
+            for i in 0..10 { let (a, b) = (rng.below(60), rng.below(60)); let x = order[a]; order[a] = order[b]; order[b] = x }
+            for i in order {
+                ways[i] = std.num.clamp(ways[i] * rng.range(0.9, 1.112), 2.0, 90.0)
+                // Some are not there for some frames.
+                if (frame / 20 + i) % 7 == 0 { continue }
+                s.model(PLAIN, sack.Transform3 { pos: math.Vec3.new(0.0, 0.0, -ways[i]) }, key: i + 1)
+            }
+            go_on(mut r, mut g, t, s)?
+            let now: Map<u64, Vec<(u64, u32)>> = Map.new()
+            for slot in 0..r.frame.world.count {
+                let key = r.frame.world.words[slot * INSTANCE_WORDS + 30].to_u64()
+                let e = entries_of(r.frame.world, 0, slot)
+                e.sort_by { a, b => a.1.cmp(b.1) }
+                if last.lookup(key) is .Some(old) {
+                    if old.len() == 2 && old[0].1 < 15 {
+                        // It goes on by one, between the same two.
+                        assert e == [(old[0].0, old[0].1 + 1), (old[1].0, old[1].1 + 1)]
+                        went_on += 1
+                    } else if old.len() == 2 { assert e == [(old[0].0, 0u32)] } else if e.len() == 2 {
+                        assert e[0].1 == 1 && e[1].0 == old[0].0
+                        begun += 1
+                    } else { assert e == old }
+                } else { assert e.len() == 1 }
+                let _ = now.put(key, e)
+            }
+            last = move now
+        }
+        if went_on < 1000 || begun < 100 { let _ = dbg("$went_on went on and $begun began") }
+        assert went_on >= 1000 && begun >= 100
+        r.close(g)
+    }
+}
+
+test "sixty sizes of the picture and two renderers in turns leave every change on its way" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.Gpu.adopt(gpu.WEAK_CARD)
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        let other = Renderer.open(mut g)?
+        for x in [PLAIN, PANED] { r.add_model(mut g, x.path, stepped([.Solid]))?; other.add_model(mut g, x.path, stepped([.Solid]))? }
+        let small = g.texture(gpu.TextureSpec { width: 200, height: 100, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for i in 0..60u32 {
+            // As many rows as before, or others.
+            let t = g.texture(gpu.TextureSpec { width: 320 + (i * 97) % 1600, height: 1080 - (i / 4 % 3) * 180, uses: gpu.TextureUse { sampled: true, target: true } })?
+            for k in 0..3u32 {
+                go_on(mut r, mut g, t, only_this(PLAIN, if i % 2 == 0 { 40.0 } else { 6.0 }))?
+                // The other one stands still, far away, and never changes.
+                go_on(mut other, mut g, small, only_this(PLAIN, 500.0))?
+                assert entries_of(other.frame.world, 0, 0) == [(4u64, 0u32)]
+                let e = entries_of(r.frame.world, 0, 0)
+                assert (e.len() == 1 && e[0].1 == 0) || (e.len() == 2 && (e[0].1 % 16 == e[1].1 % 16) && e[0].0 != e[1].0)
+            }
+            g.release_texture(t)
+        }
+        r.close(g)
+        other.close(g)
+    }
+}
+
+test "numbers that are none, endless or far too large list every copy once and at a step that is there" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = Renderer.open(mut g)?
+        r.add_model(mut g, PLAIN.path, stepped([.Solid]))?
+        let t = small_picture(mut g)?
+        let bad: [f32; 6] = [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY, 1.0e38, -1.0e30, 0.0]
+        for k in 0..11u64 { for b in bad {
+            let s = only_this(PLAIN, 20.0)
+            let (pos, scale, stretch, turn) = (math.Vec3.new(0.0, 0.0, -5.0), 1.0f32, math.Vec3.ONE, math.Quat.IDENTITY)
+            match k {
+                0 => { pos.x = b }
+                1 => { pos.z = b }
+                2 => { scale = b }
+                3 => { stretch.y = b }
+                4 => { turn.w = b }
+                5 => { s.eye.pos.z = b }
+                6 => { s.eye.fov = b }
+                7 => { s.eye.target.x = b }
+                _ => {}
+            }
+            s.model(PLAIN, sack.Transform3 { pos, scale, rotation: turn }, key: 2, stretch: stretch)
+            // Drawn or refused, but never a panic, and no entry that is not there.
+            let drawn = try go_on(mut r, mut g, t, s)
+            if drawn is .Err(_) { continue }
+            let w = r.frame.world
+            for look in 0..w.looks.len() { for d in w.drawn_by(look) {
+                assert (d.run.first + d.run.count).to_u64() <= w.shown.len() && d.first_piece + d.pieces <= w.pieces.len()
+                for j in 0..d.run.count { assert (w.shown[(d.run.first + j).to_u64()] & COPY).to_u64() < w.count }
+            } }
+            // The good one beside it is as it was, unless the camera itself is broken.
+            if k < 5 || k > 7 { let e = entries_of(w, 0, slot_of(w, 1)); assert e.len() == 1 || e.len() == 2 && e[0].0 != e[1].0 }
+        } }
+        // And after all of it a good picture is a good one.
+        for _ in 0..20 { go_on(mut r, mut g, t, only_this(PLAIN, 500.0))? }
+        assert entries_of(r.frame.world, 0, 0) == [(4u64, 0u32)]
+        r.close(g)
+    }
+}
+
+/// Where the copy with this key stands.
+priv fn slot_of(w: World, key: u64) -> u64 { [i for i in 0..w.count if w.words[i * INSTANCE_WORDS + 30].to_u64() == key][0] }
