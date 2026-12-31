@@ -1172,6 +1172,120 @@ The package `platform` opens the window. What `main` may use stands in `package.
 
 A camera that glides, stays out of walls and rides on rails is in `engine/cine`: `cine.Cam3.follow()`. A model from a glTF file takes the place of the ball when you name it: `sack.Model { path: "models/hero.glb" }`. The host loads it when the game first draws it. To stand on it, load it with `assets` too: `let (points, corners) = model.triangles()` has the parts where the file puts them, and `space.add_triangles(points, corners)` answers the shape for a `phys3.Collider`. Ground from your own triangles takes the same call, and `platform.play_with` draws it with `models: [platform.NamedModel { path: "hill", model }]`. `sack.Light` has torches, street lamps and a noon by name.
 
+### Ground from heights
+
+`worlds.Terrain` uses coordinates from zero to `width()` on X and Z. A `phys3.Field` made from the same heights is centred on its body. With the body at zero, draw the model at `(-width / 2, 0, -width / 2)`. There are `size() + 1` heights on each side, because `size()` counts cells.
+
+<!-- program: ground_heights -->
+```blood
+namespace guide.ground_heights
+
+fn ground_shape(mut space: phys3.Space, t: worlds.Terrain) -> Option<phys3.Shape> {
+    let .Some(field) = phys3.Field.from_heights(t.heights(), t.size().to_u64() + 1, t.spacing()) else { return .None }
+    let id = space.add_field(move field)
+    .Some(phys3.Shape.Field { id })
+}
+
+fn ground_model(t: worlds.Terrain) -> render.Model {
+    let eye = math.Vec3.new(t.width() / 2.0, 8.0, t.width() / 2.0)
+    let mesh = t.mesh(t.patches(eye, worlds.Detail { near: t.width() * 2.0 }), eye)
+    render.Model { parts: [render.Part { positions: mesh.positions, normals: mesh.normals, indices: mesh.indices }] }
+}
+
+test "the drawn heights and the centred physics field meet at the same place" {
+    let ground = worlds.Terrain.new(32, 2.0)
+    ground.fill { x, _ => x * 0.05 }
+    let space = phys3.Space.new()
+    let .Some(shape) = ground_shape(mut space, ground) else { return assert false }
+    let _ = space.put(phys3.Body.fixed(), phys3.Collider.of(shape), phys3.Pose.at(math.Vec3.ZERO))
+    let .Some(hit) = space.ray(math.Vec3.new(0.0, 10.0, 0.0), math.Vec3.new(0.0, -10.0, 0.0)) else { return assert false }
+    let middle = ground.height(ground.width() / 2.0, ground.width() / 2.0) ?? 0.0
+    assert (hit.distance - (10.0 - middle)).abs() < 0.001
+    let model = ground_model(ground)
+    model.check("ground")?
+    assert !model.parts[0].indices.is_empty()
+}
+```
+
+Supply `ground_model(ground)` through `platform.NamedModel` in `DesktopOptions.models`, then draw that path with the offset above. Keep the physics `Space` in the world: its field ids belong to it. For ground that changes or has holes, rebuild the collider from the new geometry; a field does not know which cells of a `Terrain` are open.
+
+### A body that floats
+
+`sack add liquid` brings the water. A `Pool` transform is the middle of its floor; its calm surface is `depth` above that. Give a body `liquid.Float` too. Before each liquid step copy its actual mass, velocity and spin into that component. Then apply the liquid's forces to the physical bodies **before** `phys3.step`. The water supplies forces rather than moving bodies, so it also fits another physics package.
+
+<!-- program: floating_body -->
+```blood
+namespace guide.floating_body
+
+const SIZE: math.Vec3 = math.Vec3 { x: 0.8, y: 0.8, z: 0.8 }
+
+@derive(sack.Entity)
+pub struct Wood {
+    pub transform: sack.Transform3 = sack.Transform3.at(math.Vec3.new(0.0, 1.0, 0.0))
+    pub body: phys3.Body = phys3.Body { mass: .Some(100.0) }
+    pub collider: phys3.Collider = phys3.Collider.of(phys3.Shape.box(SIZE))
+    pub floating: liquid.Float = liquid.Float { size: SIZE, mass: 100.0 }
+}
+
+@derive(sack.Entity)
+pub struct Bowl {
+    pub transform: sack.Transform3 = sack.Transform3.at(math.Vec3.new(0.0, -2.0, 0.0))
+    pub pool: liquid.Pool = liquid.Pool { size: math.Vec3.new(4.0, 3.0, 4.0), depth: 2.0, cell: 0.5 }
+}
+
+@derive(sack.World)
+pub struct Water {
+    pub ids: sack.Entities = sack.Entities.new()
+    pub transform: sack.Store<sack.Transform3> = sack.Store.new()
+    pub phys: phys3.Part = phys3.Part {}
+    pub liquid: liquid.Part = liquid.Part {}
+    pub woods: sack.Spawns<Wood> = sack.Spawns.new()
+    pub bowls: sack.Spawns<Bowl> = sack.Spawns.new()
+}
+
+impl sack.Game for Water {
+    fn start(mut cx: sack.Ctx) -> Water {
+        let w = Water {}
+        w.woods.add(Wood {})
+        w.bowls.add(Bowl {})
+        w
+    }
+    fn fixed_update(mut w: Water, mut cx: sack.Ctx) {
+        for e in w.liquid.floating.entities() {
+            let .Some(body) = w.phys.owners.body_of(e) else { continue }
+            let mass = w.phys.space.mass(body)
+            let velocity = w.phys.space.velocity(body)
+            let spin = w.phys.space.spin(body)
+            w.liquid.floating.edit(e) { mut f =>
+                f.mass = mass
+                f.velocity = velocity
+                f.spin = spin
+            }
+        }
+        liquid.step(mut w.liquid, w.transform, mut cx)
+        for push in w.liquid.pushes.list {
+            if w.phys.owners.body_of(push.entity) is .Some(body) { w.phys.space.add_force_at(body, push.force, push.at) }
+        }
+        phys3.step(mut w.phys, mut w.transform, mut cx)
+    }
+}
+
+test "wood settles across the waterline without a window or a graphics card" {
+    let t = sack.headless<Water>()
+    t.step(360)
+    let .Some(e) = t.world.phys.body.first() else { return assert false }
+    let .Some(at) = t.world.transform.get(e) else { return assert false }
+    assert at.pos.y > 0.05 && at.pos.y < 0.4
+    assert t.problem_text() == ""
+}
+```
+
+For pictures, provide `liquid.Show` after `platform.Native` and call `liquid.show(w.liquid, w.transform)` in the closure of `platform.play_with`, beside `screen.show`. The fixed step never reads waves from the graphics card.
+
+A camera from `cine` needs a `cine.Subject` on the keeper and a `cine.Cam3` on another entity. Run `cine.step3` after physics, and `cine.show3` in `draw`. For walls use the two halves `cine.aim3` and `cine.System_for_settle3`, with the ray or ball answers between them as the public API shows. `Cam3.orbit()` turns only when the game calls `cam.turn`; `View3.ahead()` and `View3.right()` give movement relative to it.
+
+Smoke from `fx` needs `fx.step3` in the fixed step, `stage.move_to_card()` when the stage is made, and `stage.hand_over()` once per `update`. Provide `scenery.Scenery` and lend the stage with `scenery.show` in the same closure. Two texts at `.TopLeft` lie on top of each other: put them inside `v.col(at: .TopLeft) { ... }` to read them one below the other.
+
 Say the hour in the place of a sun, `scene.day(19.5)`, and the sun, its colour, the sky and all the light from it follow, from sunrise to a night with a moon. `sack add air` brings a real sky for it, with clouds, haze and fog. Its layer goes into `main`: see [`engine/air`](../engine/air/package.blood).
 
 ## 11. A character from a file
