@@ -16,7 +16,7 @@ The package of `main` lists `.Fs`, `.Stdio`, `.Env` and `.Scheduler` in its `cap
 Dep { name: "platform", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }
 ```
 
-A game that fetches this package from outside also lists `allow_callbacks: ["bloodsack_on_log"]`. `sack new` writes all of this, and `sack pack` puts `SDL3.dll` beside the program.
+A game that fetches this package from outside also lists `allow_callbacks: ["bloodsack_on_log"]`. `sack new` writes all of this. `sack pack` puts `SDL3.dll` beside a Windows program; on Linux, [SDL is linked statically](../../docs/linux.md).
 
 `play` gives the program switches for tests and tools. `--help` lists them. The most useful ones:
 

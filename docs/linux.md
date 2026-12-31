@@ -25,4 +25,4 @@ The first command opens a hidden SDL offscreen window and checks every pixel of 
 
 The first tested builds use Debian 13 and require glibc 2.38. They also ran on Ubuntu 24.04 under WSLg with lavapipe. To distribute to older systems, build SDL and the game against an older sysroot or on the oldest supported system. Static SDL does not make glibc static. `readelf --version-info PROGRAM` lists the versions a release needs. `BLOOD_CPU=generic` builds for older x86-64 processors.
 
-The native Vulkan backend has Linux loader, X11 and Wayland surface support prepared separately. Its on-device Linux checks are still pending. macOS preparation and its untested parts are in [macos.md](macos.md).
+The engine's native Vulkan backend is optional. Run `sh tools/platform/link-vulkan.sh` once before adding it. It links against the system Vulkan loader and supports both X11 and Wayland. `blood run platform_probe.main -- native` presents two frames in a small window with SDL fallback disabled. WSLg with lavapipe has run that check through X11 and through Wayland.

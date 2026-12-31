@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 27 types and 51
+The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 52
 functions of the package, in the namespace `platform`.
 
 | File | What it holds |
@@ -188,11 +188,19 @@ pub fn Platform.gpu_remark(_p: Platform) -> Option<str> needs { Sdl }
 /// to SDL would give a result about the wrong backend. `BLOODSACK_GPU` counts here too.
 pub fn Platform.expect_backend(p: Platform, g: gpu.Gpu, asked: Backend) needs { gpu.Driver, Sdl } fails { Error }
 
-/// A window as Windows knows it: its `HWND` and the `HINSTANCE` of the program.
-@derive(Copy)
-pub struct WindowHandles { pub window: u64, pub program: u64 }
+/// The desktop system that owns an SDL window.
+@derive(Copy, Eq, Show)
+pub enum WindowSystem { Win32, X11, Wayland }
 
-/// The handles of a window that `Cards.attach` got. Only Windows has them.
+/// The native window and its connection: HWND/HINSTANCE, XID/Display, or wl_surface/wl_display.
+@derive(Copy)
+pub struct WindowHandles { pub window: u64, pub program: u64, pub system: WindowSystem = .Win32 }
+
+/// The current drawable size of an SDL window given to `Cards.attach`. Vulkan's Wayland surface
+/// leaves the extent to the application, so a native backend asks again before each picture.
+pub fn window_pixels(window: u64) -> (u32, u32) needs { Sdl }
+
+/// The handles of a window that `Cards.attach` got. Other video drivers, including offscreen, have none.
 pub fn window_handles(window: u64) -> Option<WindowHandles> needs { Sdl }
 ```
 

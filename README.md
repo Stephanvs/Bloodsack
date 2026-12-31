@@ -22,11 +22,11 @@ blood run sack_tool.main -- run
 blood run sack_tool.main -- check
 ```
 
-The first line makes a small game that already runs, with a copy of the engine in it. The third one opens it in a window, on Windows, and the last one says whether it is in order. Then change `game/game.blood`, and read [`docs/guide.md`](docs/guide.md). [`tools/sack/README.md`](tools/sack/README.md) has every command, and says how to shorten them to `sack run`.
+The first line makes a small game that already runs, with a copy of the engine in it. The third one opens it in a window, on Windows or Linux, and the last one says whether it is in order. Then change `game/game.blood`, and read [`docs/guide.md`](docs/guide.md). [`tools/sack/README.md`](tools/sack/README.md) has every command, and says how to shorten them to `sack run`.
 
 ## Status
 
-Games in 2D and 3D run in a window on Windows, and without a window on Windows and Linux. The engine is a set of packages around a core, and a game takes the ones that it needs: physics, animation, sound, menus, effects, a sky, light that bounces, navigation, levels. A game from `sack new` has a title, a pause, settings and an end from its first minute. Two things are not there yet: virtual geometry in the same picture as everything else, and real sockets for games over a network. [`docs/implementation-plan.md`](docs/implementation-plan.md) says for every part what works, what is missing and what comes next.
+Games in 2D and 3D run with or without a window on Windows and Linux. [Linux setup](docs/linux.md) builds SDL once, without a system install. The engine is a set of packages around a core, and a game takes the ones that it needs: physics, animation, sound, menus, effects, a sky, light that bounces, navigation, levels. A game from `sack new` has a title, a pause, settings and an end from its first minute. Two things are not there yet: virtual geometry in the same picture as everything else, and real sockets for games over a network. [`docs/implementation-plan.md`](docs/implementation-plan.md) says for every part what works, what is missing and what comes next.
 
 The design, with the options weighed for each decision and what the owner decided, is in [`docs/design/engine-design.md`](docs/design/engine-design.md).
 

@@ -12,7 +12,7 @@ sack pack
 
 [The guide](../../docs/guide.md#from-nothing-to-a-running-game) says what is in a new game, in 2D and with `--3d`. `new` copies the engine into the project, so the game builds the same next year. It finds the engine in the working folder or above it, above the program, or where `BLOODSACK` says. The project notes that place in the file `.sack`, so `sack add` finds it again. Git ignores the file. On another computer, set `BLOODSACK`. `BLOOD` names the compiler when it is not on the `PATH`.
 
-`run` and `pack` work on Windows only so far, because a window does. `shot`, `check`, `test`, `profile` and `design` work on Linux too.
+The commands work on Windows and Linux. [Build SDL once on Linux](../../docs/linux.md); `run` then opens a window and `pack` makes an executable with SDL linked into it. The pack still carries SDL's licence.
 
 ## Is the game in order?
 
