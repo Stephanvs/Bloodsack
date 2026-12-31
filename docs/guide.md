@@ -828,6 +828,8 @@ Take WAV, FLAC or OGG, and a song as long as you like: one of more than ten seco
 
 Give a sound a short description beside its file: `const DOOR: sack.Sound = sack.Sound { path: "door.wav", caption: "sounds.door" }`. Add `sounds.door = a door creaks` to the menus' usual text table in each language. Playing it needs the same line as before: `cx.audio.play(DOOR, pan: -0.5)`. The mixer keeps the description too, including a sound in 3D and its direction from the listener who hears it best.
 
+`pages.languages()` lists the built-in menu language codes, including regional versions such as `pt-PT`. Use it to check that each has your sound descriptions. `front.ui.texts.languages()` instead lists the languages your game has already added.
+
 Whoever chooses **Sound captions** in settings sees `[a door creaks, left]` in a black band below the whole picture. The band stays while the choice is on, so a sound never makes the picture jump. Letters follow the player's size up to twice the least; a small display shows fewer lines. `assert t.captions() == ["[a door creaks, left]"]` reads them in a silent test. Call `DOOR.problems()` or `mixer.problems(captions: true)` to find sounds that have no description. An older game with none keeps working.
 
 ## 8. Hang one thing on another

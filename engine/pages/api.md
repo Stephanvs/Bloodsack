@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 26
+The pages around a game: loading, title, pause, settings and the end. The comment in [`package.blood`](package.blood) says how to begin. These are the 9 types and 27
 functions of the package, in the namespace `pages`.
 
 | File | What it holds |
@@ -380,6 +380,9 @@ pub fn play(s: Seen, mut v: gui.View<Ask>)
 /// The words of a language as lines for `ui.texts.add`, to translate them into another one. Empty for a language
 /// that is not here.
 pub fn words(code: str) -> str
+
+/// Codes of the built-in menu languages, in menu order, including regional versions such as `pt-PT`.
+pub fn languages() -> Vec<str>
 
 /// How the speakers of a language write its name, or the code of one that is not here.
 pub fn name_of(code: str) -> str
