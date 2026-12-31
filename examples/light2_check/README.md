@@ -145,19 +145,38 @@ The method is written from Freeman, Sannikov and Margel, [Holographic Radiance C
 ### Measured cost
 
 RTX 3090, 1920 by 1080, the six-wall room with one lamp. The final choice is a grid of 256 by 256 cells.
+Measured source: `8239de784096080742b933b0446592b405ba245c5c2dd33406de2fb759e8ca78`, on main base
+`f3a80f677dc07662f6ad38e0edde003b428e5fffe9ea2a08c43bec994d258a80`.
 
-| Backend | Direct only, GPU ms | With bounce, GPU ms | Added GPU ms | Earlier 512-cell grid, GPU ms |
+| Backend | Direct only, GPU ms | With bounce, GPU ms | Added GPU ms | CPU command recording, off / on, ms |
 |---|---|---|---|---|
-| Direct3D 12 | 0.326 | 1.084 | 0.758 | 2.884 |
-| Vulkan | 0.314 | 1.024 | 0.710 | 2.510 |
+| Direct3D 12 | 0.296 | 1.068 | 0.772 | 0.175 / 0.636 |
+| Vulkan | 0.313 | 1.024 | 0.711 | 0.176 / 0.549 |
 
-Before choosing the smaller grid, two processes of each were measured in order: pre-bounce main, 512 cells, 256 cells,
-256 cells, 512 cells, pre-bounce main, for D3D12 and then Vulkan. The baseline was
-`11d485bc5eb7efa8f3fc172d5d50743c017b156ea70c1fcdddb3ff86c07da343`, with only the same scene and timing harness added.
-Each process warmed its modes, then took five samples of each, alternating which went first. The table is the median of ten
-samples per grid and mode; the baseline's twenty direct-only samples had medians 0.322 ms on D3D12 and 0.315 ms on Vulkan.
-Each GPU sample is 16 complete frames in one command list, with an empty-list time subtracted, through `Renderer.measure_frame`.
-The timing queue held the graphics card throughout.
+There were two processes per backend, in order D3D12, Vulkan, Vulkan, D3D12. Each warmed both modes, then took five samples
+of each, alternating which went first. The table is the median of ten samples per kind. Each GPU sample is 16 complete frames
+in one command list, with an empty-list time subtracted, through `Renderer.measure_frame`. The timing queue held the graphics
+card throughout. CPU recording is the median of the two processes' `(all)` rows from `Renderer.measure`, each itself the median
+of five pairs of lists, with and without repeats. Scene gathering and graph allocation are outside that CPU column.
+
+A separate run compared a lamp game that **never enables bounce** with the same main base before this feature. Only the identical
+scene and timing harness were added to that baseline. For each backend, processes ran in order baseline, current, current, baseline;
+each produced ten warmed direct-only samples of 16 frames. No bounce kit was warmed or kept in the current run.
+
+| Backend | Before feature, GPU ms | Feature present, never enabled, GPU ms | CPU recording, before / present, ms |
+|---|---|---|---|
+| Direct3D 12 | 0.321 | 0.324 | 0.199 / 0.167 |
+| Vulkan | 0.314 | 0.314 | 0.235 / 0.237 |
+
+It adds **zero passes, zero textures and zero buffers** in this case. The GPU differences are 0.0035 ms and 0.0005 ms, within
+sample variation; there is no measurable disabled-path regression. D3D12 baseline samples ranged from 0.291 to 0.452 ms,
+and current samples from 0.321 to 0.350; Vulkan ranges were 0.301 to 0.425 and 0.308 to 0.402. No claim is made that wall-clock
+measurements are exactly equal.
+
+Before choosing the smaller grid, two processes of each candidate were measured in order: pre-bounce main, 512 cells,
+256 cells, 256 cells, 512 cells, pre-bounce main, for D3D12 and then Vulkan. That earlier baseline was
+`11d485bc5eb7efa8f3fc172d5d50743c017b156ea70c1fcdddb3ff86c07da343`. At 512 cells, total frame time was 2.884 ms on D3D12
+and 2.510 ms on Vulkan; at 256 cells, it was 1.084 and 1.024 ms. Each is a median of ten warmed, alternating samples.
 
 Almost all added GPU time is in `flat bounce`: lighting the surfaces and the four quadrants of cascade tracing, extension, merging
 and filtering. In the 512-cell candidate this pass took about 2.4 ms on D3D12 and 2.1 ms on Vulkan; reflector capture was below
@@ -179,10 +198,10 @@ changes from 0.0208 to 0.0226. The motion and sealed-door tests still hold. The 
 | `blood run light2_check.main -- bounce-costs-off-d3d` | a lamp game that never enables bounce; `-vulkan` selects Vulkan |
 
 The CPU and both backends also agree within 0.00005 for raw transport and the final cross filter, at three positive and negative
-grid origins. Deliberately breaking alpha blending fails the door test; dropping world origins fails the motion test; disabling
+grid origins. Deliberately breaking alpha blending fails the door test; dropping world origins fails the motion test at both grid sizes; hard-coding the reflected share fails its scaling test; disabling
 source visibility fails the sealed-room test. The tests of the changed packages run separately; full verification belongs to CI.
-For this implementation, all 13 bounce proof tests passed, as did 120 lighting/rendering tests and 520 scene/CPU-picture tests.
-The scene tests that require scheduler interleaving ran in the VM; all other package tests ran natively. Full CI verification is pending.
+For this implementation, all 13 bounce proof tests passed, as did 121 lighting/rendering tests and 521 scene/CPU-picture tests.
+On the final main base, the separate package counts are `light2` 19, `render` 102, `shot` 85, `sack` 436 and `light2_check` 41: 683 unique tests, all passing. Twelve scene tests require scheduler interleaving and ran in the VM; the others ran natively. Full CI verification is pending.
 
 It is **off by default**. The square has 64 to 256 cells on a side and covers at least twice the view's longer side, with a power-of-two
 world spacing. Thin walls can grow by a cell, and small doors can close. Crossing a zoom threshold changes that grid's approximation.
