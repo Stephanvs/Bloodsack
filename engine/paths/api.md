@@ -1,0 +1,75 @@
+# API of `paths`
+
+This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
+
+Path traced pictures while a game stands still. The comment in [`package.blood`](package.blood) says how to begin. These are the 4 types and 3
+functions of the package, in the namespace `paths`.
+
+| File | What it holds |
+|---|---|
+| `shaders` | `shaders` |
+| `tracer` | The layer that traces paths, and the service that a menu or a photo mode talks to |
+
+## `shaders.blood`: `shaders`
+
+```blood
+/// `over_cs` of `shaders/over.slang`.
+pub fn over_cs() -> gpu.Shader
+
+/// `paths_cs` of `shaders/paths.slang`.
+pub fn paths_cs() -> gpu.Shader
+
+/// `show_fs` of `shaders/show.slang`.
+pub fn show_fs() -> gpu.Shader
+```
+
+## `tracer.blood`: The layer that traces paths, and the service that a menu or a photo mode talks to
+
+```blood
+/// When the picture is path traced.
+@derive(Copy, Eq, Show)
+pub enum Tracing {
+    /// Never. The game has its own light, and nothing here costs anything.
+    Off
+    /// While everything stands still. The picture gets better with each frame, and the game keeps its pace.
+    Still
+    /// Always. While something moves there is grain, and a frame takes as long as it needs.
+    Always
+}
+
+/// What a player or a photo mode may choose.
+@derive(Copy)
+pub struct Player {
+    pub tracing: Tracing = Tracing.Still
+    /// How often light may bounce, from 1 to 64. Chance ends most paths long before, and that is right on average. Fewer
+    /// bounces make closed bright rooms darker than they are: with 8 by some hundredths.
+    pub bounces: u32 = 32
+    /// The most paths for each pixel. The picture is done earlier when no pixel gets visibly better.
+    pub most: u32 = 8192
+}
+
+/// How far the picture is.
+pub struct Progress {
+    /// Paths that every pixel has had.
+    pub samples: u32 = 0
+    /// The share of the pixels that have more grain than an eye sees, from 1 down to 0. At 0.01 the picture begins to show.
+    pub grain: f32 = 1.0
+    /// How much of the traced picture is shown, from 0 to 1.
+    pub shown: f32 = 0.0
+    /// Paths that every pixel gets in one frame. Below 1, a frame does a part of the picture.
+    pub pace: f32 = 0.0
+    /// All of the traced picture is shown, it is as good as it gets, and the card has nothing more to do.
+    pub done: bool = false
+    /// What keeps the picture from starting, such as "the model `hero` of the entity 12v0 bends". Empty while it is being
+    /// traced.
+    pub waits_for: str = ""
+}
+
+/// The path tracer. `Traced` answers.
+pub service Tracer {
+    fn set_player(player: Player);
+    fn progress() -> Progress;
+}
+
+pub layer Traced: render.Passes, Tracer needs { render.Passes, rays.Rays, gpu.Driver }
+```

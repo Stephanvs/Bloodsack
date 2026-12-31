@@ -1,0 +1,111 @@
+/// Programs that measure path tracing and show it. `help` lists them.
+namespace paths_check
+
+const USAGE: str = "  first [direct3d12|vulkan] [WIDTH] [HEIGHT]        one frame of a room, with the validation layer. Run this first\n  compare SCENE TRUTH OUT [direct3d12|vulkan] [FRAMES] [WIDTH]\n  hand [direct3d12|vulkan] [PATHS]                    scenes whose light can be worked out by hand\n  still SCENE [direct3d12|vulkan] [WIDTH] [HEIGHT] [HZ]   what a game pays while it stands still, frame by frame\n  ends [direct3d12|vulkan]                            how many paths a picture needs, and what the card does after that\n  waits SCENE [direct3d12|vulkan]                     what keeps a new scene from being traced, frame by frame\n  worth [direct3d12|vulkan] [WIDTH] [HEIGHT]           how soon pictures get good\n  grain [direct3d12|vulkan] [PATHS] [FOLDER]          when nobody sees the grain any more\n  fade SCENE FOLDER [direct3d12|vulkan] [WIDTH] [HEIGHT]   the finished picture while it changes over, frame by frame\n"
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { platform.Plain, rays.Tracing, paths.Traced } {
+        try {
+            let args = std.os.args()
+            let text = match word(args, 0) {
+                "first" => first(args)?
+                "compare" => compare(args)?
+                "hand" => hand(args)?
+                "worth" => worth_it(args)?
+                "fade" => provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { fade(args)? }
+                "grain" => provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { grain(args)? }
+                "still" => provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { still(args)? }
+                "ends" => provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { ends(args)? }
+                "waits" => provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { waits(args)? }
+                "" | "help" => USAGE.clone()
+                other => fail gpu.Error { what: "run `$other`", why: "the programs are:\n$USAGE" }
+            }
+            std.sys.Stdio.write_out(text) catch { _ => {} }
+            0
+        } catch {
+            gpu.Error { what, why } => complain("could not $what: $why")
+            std.sys.IoError { path, kind } => complain("$path: $kind")
+            e => complain("a picture or a scene is damaged")
+        }
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("paths_check: $what")
+    1
+}
+
+fn word(args: Vec<str>, i: u64) -> str { if i < args.len() { args[i].clone() } else { "" } }
+fn number(s: str, or: f64) -> f64 { std.num.parse_f64(s) catch { _ => or } }
+fn backend_of(name: str) -> platform.Backend { if name == "vulkan" { .Vulkan } else { .Direct3d12 } }
+
+/// One picture with one path a pixel, as small as it is asked for.
+priv fn first(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend_of(word(args, 1)), true)?
+    let (width, height) = (number(word(args, 2), 64.0).to_u32(), number(word(args, 3), 40.0).to_u32())
+    let out = ""
+    let done = try {
+        let .Some(s) = scene_named("cornell") else { fail gpu.Error { what: "find the scene", why: "there is none" } }
+        let a = adopt(s)
+        b.load(a)?
+        paths.Tracer.set_player(paths.Player { tracing: .Always })
+        let t = b.target(width, height)?
+        for i in 0..3u64 {
+            b.draw(a.scene, t)?
+            let p = paths.Tracer.progress()
+            out.push("frame $i: ${p.samples} paths, grain ${p.grain}, shown ${p.shown}, waits for `${p.waits_for}`, mean light ${mean_of(b.light(a.scene, width)?)} nits\n")
+        }
+    }
+    for x in b.close() { out.push("complaint: $x\n") }
+    for x in rays.Rays.problems() { out.push("$x\n") }
+    if done is .Err(e) { out.push("error: ${e.what}: ${e.why}\n") }
+    out
+}
+
+priv fn hand(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend_of(word(args, 1)))?
+    defer b.shut()
+    let n = number(word(args, 2), 64.0).to_u32()
+    let out = "light over the answer by hand: mean, darkest and lightest place, after $n paths\n"
+    for roughness in [0.1f32, 0.5, 1.0] {
+        let x = by_hand(mut b, vanishing(roughness), n)?
+        out.push("a white ball and box of roughness $roughness before an even sky: ${x[0]} ${x[1]} ${x[2]}\n")
+    }
+    for c in [0.2f32, 0.5, 0.8] {
+        let x = by_hand(mut b, round_room(c), n)?
+        out.push("a round room that sends back $c: ${x[0]} ${x[1]} ${x[2]}\n")
+    }
+    out
+}
+
+/// How far a scene is from its truth after 1, 4, 16 paths and so on. It saves the picture, the truth and the error.
+priv fn compare(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer, std.sys.Fs } fails { gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, image.Error } {
+    let name = word(args, 1)
+    let .Some(s) = scene_named(name) else { fail gpu.Error { what: "find the scene `$name`", why: "there is none" } }
+    let truth = truth_of(word(args, 2), name, s)?
+    let (frames, width) = (number(word(args, 5), 256.0).to_u32(), number(word(args, 6), 768.0).to_u32())
+    let b = Bench.open(backend_of(word(args, 4)))?
+    defer b.shut()
+    trace_and_score(mut b, name, s, truth, frames, width, word(args, 3))?
+}
+
+priv fn trace_and_score(mut b: Bench, name: str, s: reference.Scene, truth: Truth, frames: u32, width: u32, to: str) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer, std.sys.Fs } fails { gpu.Error, std.sys.IoError, reference.BadPicture, reference.Mismatch, image.Error } {
+    let out = "$name, two runs of the truth are ${reference.compare(truth.first, truth.second, .High)?.flip} apart\npaths | FLIP | light over the truth's\n"
+    let a = adopt(s)
+    b.load(a)?
+    paths.Tracer.set_player(paths.Player { tracing: .Always, most: frames })
+    let t = b.target(width, width * 2 / 3)?
+    for i in 1..frames + 1 {
+        b.draw(a.scene, t)?
+        if i.popcount() != 1 || (i.trailing_zeros() % 2 != 0 && i != frames) { continue }
+        let p = b.light(a.scene, 192)?
+        truth.without_lamps(mut p)
+        out.push("$i | ${reference.compare(truth.mean, p, .High)?.flip} | ${mean_of(p) / mean_of(truth.mean)}\n")
+        if i == frames {
+            let heat = scaled(reference.error_map(truth.mean, p, .High)?.heat(), (1.0 / s.exposure).to_f32())
+            std.sys.Fs.write(to, strip([p, truth.mean.clone(), move heat], 3).to_png(s.exposure)?)?
+        }
+    }
+    for x in rays.Rays.problems() { out.push("$x\n") }
+    out
+}

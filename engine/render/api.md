@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 47 types and 143
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 47 types and 149
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -282,6 +282,11 @@ pub struct Frame {
 
     /// What a 2D picture shows where nothing is.
     pub background: sack.Color = sack.Color.BLACK
+
+    /// What this picture still lacks and what helps, in words, from a pass that needs many frames: "path tracing has 212 paths of a
+    /// pixel so far. Run more `--frames`". Empty when it is as good as it gets. It starts empty in each frame. See
+    /// `Renderer.unfinished`.
+    pub unfinished: str = ""
 
     // private state
 }
@@ -749,6 +754,13 @@ pub struct Plan {
     /// Draws the edges of the engine's own models with this many samples: 1, 2, 4 or 8.
     pub samples: u32 = 1
     pub limits: Limits = Limits {}
+    /// The run has to give the same pictures every time, on every computer: `Renderer.exact`. A pass then looks at no clock, and
+    /// does in each frame what it always does.
+    pub exact: bool = false
+    /// Nothing moves, and a pass uses that for work that takes many frames, or shows what came of it. So how long the last frame
+    /// took says nothing about how heavy the picture is, and another size would throw that work away: `engine/lens` keeps the
+    /// size as it is. Whoever does that work sets it, before it hands `list` on.
+    pub unhurried: bool = false
     pub passes: Vec<Pass> = []
     /// See `note`.
     notes: Vec<str> = []
@@ -829,6 +841,8 @@ pub struct Renderer {
     pub time: f32 = 0.0
     /// The camera has jumped: this frame uses nothing of the last one. It is false again after `draw`.
     pub cut: bool = false
+    /// The run has to give the same pictures every time, as one without a window does. Whoever draws sets it. See `Plan.exact`.
+    pub exact: bool = false
     /// Shows 2D images in whole pixels, for pixel art.
     pub pixel_art: bool = false
     /// Shifts the picture by a part of a pixel, for an antialiasing pass. As a share of the picture.
@@ -878,6 +892,9 @@ pub fn Renderer.plan(r: Renderer) -> str
 
 /// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
 pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error }
+
+/// What the last picture still lacked and what helps, in words, or nothing. A tool that saves one picture says so.
+pub fn Renderer.unfinished(r: Renderer) -> str
 
 /// Draws a scene into a new picture and reads it back: rows from the top, four sRGB bytes a pixel. It
 /// waits for the GPU, so it is for tests and tools.
@@ -1306,6 +1323,20 @@ pub fn World.run_of(w: World, view: u64, model: u64) -> Run
 /// How many models are on the GPU.
 pub fn World.models(w: World) -> u64
 
+/// A model that the last scene shows and that is still on its way, from the disk or to the card, or `.None`.
+pub fn World.awaits(w: World) -> Option<str>
+
+/// A thing in words by which an author finds it: "the model `crate` of the entity 3v0". `words` are the `INSTANCE_WORDS` that
+/// `World.words` has for it, or had in a frame before.
+pub fn World.called(w: World, words: [u32]) -> str
+
+/// An entity by the key that `scene.model` or a lamp got, as `Id.label` writes it.
+pub fn entity_name(key: u64) -> str
+
+/// The first instance that is bent in another way than in the last frame, or `.None` while every pose is as it was. It takes
+/// longer the more joints there are, so ask only when it matters.
+pub fn World.bends_anew(w: World) -> Option<u64>
+
 /// The pieces of a model: the first, and how many.
 pub fn World.pieces_of(w: World, model: u64) -> (u64, u64)
 
@@ -1314,6 +1345,9 @@ pub fn World.shown_in(w: World, view: u64) -> u64
 
 /// Works out this frame's instances, lights, shadow maps and visible lists, and sends them to the GPU.
 pub fn World.gather(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, mut view: View, listed: bool = false) needs { gpu.Driver } fails { gpu.Error }
+
+/// Whether the instance at this place is mirrored.
+pub fn World.is_mirrored(w: World, i: u32) -> bool
 
 /// Makes sure that `staging` takes `bytes` before its next `flush`. Each upload may begin with a gap of 512 bytes.
 pub fn World.make_room(mut w: World, mut g: gpu.Gpu, bytes: u64) needs { gpu.Driver } fails { gpu.Error }

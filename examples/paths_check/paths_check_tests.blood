@@ -1,0 +1,460 @@
+/// Path tracing on the graphics card: light that can be worked out by hand, and a still moment from its start to its end.
+namespace paths_check
+
+/// Prints why a test could not run, because a failed test does not.
+priv fn passed(outcome: Result<(), gpu.Error>) -> bool {
+    if outcome is .Err(e) {
+        dbg("could not ${e.what}: ${e.why}")
+        return false
+    }
+    true
+}
+
+/// White things vanish before an even sky, and a round room is as bright as the sum of all its bounces.
+priv fn check_by_hand(backend: platform.Backend) needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    for roughness in [0.1f32, 0.5, 1.0] {
+        let light = by_hand(mut b, vanishing(roughness), 64)?
+        assert (light[0] - 1.0).abs() < 0.001 && light[1] > 0.98 && light[2] < 1.02
+    }
+    // The coat of the wall is not in the sum. It is worth 6 hundredths in a dark room, and less in a bright one.
+    for (c, coat) in [(0.2f32, 0.058f64), (0.5, 0.021), (0.8, 0.016)] {
+        let light = by_hand(mut b, round_room(c), 64)?
+        assert (light[0] - 1.0 - coat).abs() < 0.004
+    }
+    check_suns(mut b)?
+}
+
+/// Two suns and some lamps give what each gives alone. The brightest sun is the frame's own, and the other one is among the lamps:
+/// it has a direction and no place.
+priv fn check_suns(mut b: Bench) needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    paths.Tracer.set_player(paths.Player { tracing: .Always, most: 256 })
+    let t = b.target(192, 128)?
+    // With two lamps the first surface asks every one, and with seven it chooses.
+    for lamps in [1u64, 6] {
+        let seen: Vec<reference.Picture> = []
+        for which in 0..4u32 {
+            let s = sack.Scene.new()
+            // It sees ground alone. The lower half of the sky is lit by the brightest sun and no other.
+            s.eye = sack.Eye3 { pos: math.Vec3.new(1.0, 5.0, 4.0), target: math.Vec3.ZERO }
+            s.adapts = false
+            s.exposure = 0.002
+            s.sky.light = 0.0
+            s.model(sack.GROUND, sack.Transform3 { pos: math.Vec3.new(0.0, -0.5, 0.0) }, sack.ModelStyle { key: 1 })
+            s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, 0.6, 0.0) }, sack.ModelStyle { key: 2 })
+            if which == 0 || which == 3 { s.sun(math.Vec3.new(-0.4, -1.0, -0.2), sack.Light { intensity: 1500.0 }) }
+            if which == 1 || which == 3 { s.sun(math.Vec3.new(0.8, -0.6, 0.3), sack.Light { intensity: 1000.0 }) }
+            if which >= 2 { for i in 0..lamps { s.light(sack.Light { form: .Ball { radius: 0.1 }, intensity: 300.0, range: 30.0 }, sack.Transform3 { pos: math.Vec3.new(i.to_f32() - 2.5, 1.5, 2.0) }) } }
+            b.renderer.cut = true
+            for _ in 0..280u32 { b.draw(s, t, false)? }
+            let p = paths.Tracer.progress()
+            if p.samples < 200 && !p.done { let _ = dbg("only ${p.samples} paths, waits for `${p.waits_for}`, grain ${p.grain}") }
+            assert p.samples >= 200 || p.done
+            // Squares of 8 by 8 pixels, because single ones still vary by chance.
+            seen.push(b.light(s, 24)?)
+        }
+        let (apart, all, far): (f64, f64, u64) = (0.0, 0.0, 0)
+        for i in 0..seen[3].pixels.len() {
+            let sum = seen[0].pixels[i].add(seen[1].pixels[i]).add(seen[2].pixels[i])
+            apart += (seen[3].pixels[i].y - sum.y).to_f64()
+            all += sum.y.to_f64()
+            if (seen[3].pixels[i].y - sum.y).abs() > 0.05 * sum.y + 1.0 { far += 1 }
+        }
+        let _ = dbg("$lamps lamps and two suns: ${1.0 + apart / all} of their sum, $far of ${seen[3].pixels.len()} squares far off")
+        assert (apart / all).abs() < 0.005 && far < 4
+    }
+    b.gpu.release_texture(t)
+}
+
+/// The sun in polished metal is a thousand times brighter than the numbers of the picture can hold. It has to stay the brightest
+/// place, with nothing black around it.
+priv fn check_sunlit(backend: platform.Backend) needs { platform.Native, render.Passes, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let t = b.target(320, 180)?
+    for (name, roughness, metallic) in [("mirror", 0.0f32, 1.0f32), ("polished", 0.05, 1.0), ("brushed", 0.1, 1.0), ("glazed", 0.0, 0.0)] {
+        b.renderer.add_model(mut b.gpu, name.clone(), render.Model.ball_of(0.5, 96, render.Material { color: sack.Color.rgb(0.9, 0.9, 0.9), roughness, metallic }))?
+        let s = sack.Scene.new()
+        s.eye = sack.Eye3 { pos: math.Vec3.new(0.0, 0.8, 2.2), target: math.Vec3.new(0.0, 0.5, 0.0) }
+        s.adapts = false
+        s.exposure = 3.87 / 100000.0
+        s.sky.light = 8000.0
+        s.model(sack.GROUND, sack.Transform3 {}, sack.ModelStyle { key: 1 })
+        s.model(sack.Model { path: name.clone() }, sack.Transform3 { pos: math.Vec3.new(0.0, 0.5, 0.0) }, sack.ModelStyle { key: 2 })
+        s.sun(math.Vec3.new(-0.5, -1.0, -0.9), sack.Light.sunlight())
+        let shown: Vec<reference.Picture> = []
+        for tracing in [paths.Tracing.Off, .Always] {
+            paths.Tracer.set_player(paths.Player { tracing })
+            b.renderer.cut = true
+            for _ in 0..90u32 { b.draw(s, t)? }
+            for p in b.light(s, 320)?.pixels { assert p.x - p.x == 0.0 && p.y - p.y == 0.0 && p.z - p.z == 0.0 && p.x >= 0.0 && p.y >= 0.0 && p.z >= 0.0 }
+            shown.push(part_of(mut b, t, 320, 180)?)
+        }
+        // The brightest place of the game's own picture on the ball.
+        let (best, bx, by): (f32, u64, u64) = (0.0, 0, 0)
+        for y in 40..120u64 { for x in 120..200u64 {
+            let sum: f32 = 0.0
+            for dy in 0..3u64 { for dx in 0..3u64 { sum += shown[0].pixels[(y + dy) * 320 + x + dx].y } }
+            if sum > best {
+                best = sum
+                bx = x
+                by = y
+            }
+        } }
+        let dark = 0u32
+        for dy in 0..9u64 { for dx in 0..9u64 { if shown[1].pixels[(by + dy - 3) * 320 + bx + dx - 3].y < 0.02 { dark += 1 } } }
+        let traced: f32 = 0.0
+        for dy in 0..3u64 { for dx in 0..3u64 { traced += shown[1].pixels[(by + dy) * 320 + bx + dx].y } }
+        let _ = dbg("$name: the sun at $bx, $by shows ${best / 9.0} in the game and ${traced / 9.0} traced, $dark dark pixels around it")
+        assert best / 9.0 > 0.3 && traced / best > 0.6 && dark == 0
+    }
+}
+
+/// Numbers that are none, endless or far too large, in light and in things, for some frames. After them the picture is the one
+/// that it would have been.
+priv fn check_wild(backend: platform.Backend) needs { platform.Native, render.Passes, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let t = b.target(192, 108)?
+    let good = sack.Scene.new()
+    good.eye = sack.Eye3 { pos: math.Vec3.new(1.0, 2.0, 4.0), target: math.Vec3.ZERO }
+    good.adapts = false
+    good.model(sack.GROUND, sack.Transform3 { pos: math.Vec3.new(0.0, -0.5, 0.0) }, sack.ModelStyle { key: 1 })
+    good.model(sack.BOX, sack.Transform3 {}, sack.ModelStyle { key: 2 })
+    good.sun(math.Vec3.new(-0.4, -1.0, -0.3), sack.Light { intensity: 3.0 })
+    good.light(sack.Light { form: .Ball { radius: 0.2 }, intensity: 5.0 }, sack.Transform3 { pos: math.Vec3.new(1.5, 1.5, 1.0) })
+    paths.Tracer.set_player(paths.Player { tracing: .Always, most: 64 })
+    let clean: Option<reference.Picture> = .None
+    for bad in [0.0f32, 0.0 / 0.0, 1.0f32 / 0.0, 1e30, -1e30] {
+        for field in 0..5u32 {
+            let s = good.clone()
+            if bad != 0.0 { match field {
+                0 => { s.lights[0].light.intensity = bad }
+                1 => { s.lights[1].light.intensity = bad }
+                2 => { s.sky.light = bad }
+                3 => { s.exposure = bad }
+                _ => { s.draws3[1].color.g = bad }
+            } }
+            for _ in 0..6u32 { b.draw(s, t, false)? }
+        }
+        for _ in 0..80u32 { b.draw(good, t, false)? }
+        let now = b.light(good, 48)?
+        for p in now.pixels { assert p.x - p.x == 0.0 && p.y - p.y == 0.0 && p.z - p.z == 0.0 }
+        if clean is .Some(first) {
+            let (apart, all): (f64, f64) = (0.0, 0.0)
+            for i in 0..now.pixels.len() {
+                apart += now.pixels[i].sub(first.pixels[i]).length().to_f64()
+                all += first.pixels[i].length().to_f64()
+            }
+            if apart / all > 0.002 { let _ = dbg("after $bad the picture is ${apart / all} from the clean one") }
+            assert apart / all <= 0.002
+        } else { clean = .Some(move now) }
+    }
+}
+
+test "on Direct3D 12 numbers that are none or endless leave nothing behind" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { assert passed(try check_wild(.Direct3d12)) }
+}
+
+test "on Vulkan numbers that are none or endless leave nothing behind" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { assert passed(try check_wild(.Vulkan)) }
+}
+
+test "on Direct3D 12 the sun in polished metal stays the brightest place" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { assert passed(try check_sunlit(.Direct3d12)) }
+}
+
+test "on Vulkan the sun in polished metal stays the brightest place" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { assert passed(try check_sunlit(.Vulkan)) }
+}
+
+test "on Direct3D 12 light is what a sum by hand says" {
+    provide { platform.Native, paths.Traced } { assert passed(try check_by_hand(.Direct3d12)) }
+}
+
+test "on Vulkan light is what a sum by hand says" {
+    provide { platform.Native, paths.Traced } { assert passed(try check_by_hand(.Vulkan)) }
+}
+
+/// Draws frames until `done` says so, and gives how many it took.
+priv fn until(mut b: Bench, s: sack.Scene, t: gpu.Texture, most: u64, done: (paths.Progress) -> bool) -> u64 needs { platform.Plain, render.Passes, paths.Tracer } fails { gpu.Error } {
+    for i in 0..most {
+        if done(paths.Tracer.progress()) { return i }
+        b.draw(s, t)?
+    }
+    most
+}
+
+/// A room rests, is traced, is done, and is left alone. Then things happen to it.
+priv fn check_moment(backend: platform.Backend) needs { platform.Native, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let .Some(truth) = scene_named("cornell") else { fail gpu.Error { what: "find the scene `cornell`", why: "there is none" } }
+    let a = adopt(truth)
+    b.load(a)?
+    let t = b.target(192, 108)?
+    // A thing that bends stands among the others.
+    let soft = render.Model.box(math.Vec3.new(0.2, 0.2, 0.2))
+    soft.parts[0].joints = Vec.filled<[u16; 4]>(soft.parts[0].positions.len(), [0, 0, 0, 0])
+    soft.parts[0].weights = Vec.filled<math.Vec4>(soft.parts[0].positions.len(), math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 })
+    b.renderer.add_model(mut b.gpu, "soft", soft)?
+    a.scene.model(sack.Model { path: "soft" }, sack.Transform3 {}, sack.ModelStyle { key: 4242 })
+    a.scene.bend([math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }, math.Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 0.0 }, math.Vec4 { x: 0.0, y: 0.0, z: 1.0, w: 0.0 }])
+    let pose = a.scene.joints.len() - 3
+    paths.Tracer.set_player(paths.Player { tracing: .Still, most: 400 })
+
+    // It stands still, although it can bend, and the picture gets all its paths and then no more.
+    let _ = until(mut b, a.scene, t, 2000) { p => p.done && p.shown == 1.0 }?
+    let p = paths.Tracer.progress()
+    assert p.done && p.shown == 1.0 && p.waits_for.is_empty() && p.samples > 32 && p.samples <= 400
+    for _ in 0..30u32 { b.draw(a.scene, t)? }
+    assert paths.Tracer.progress().samples == p.samples && paths.Tracer.progress().done
+
+    // From here on time goes by frames. Another pose: the first frame says who it was, and the picture goes little by little.
+    b.renderer.exact = true
+    a.scene.joints[pose].w = 0.01
+    b.draw(a.scene, t)?
+    p = paths.Tracer.progress()
+    assert p.waits_for == "the model `soft` of the entity 4241v0 bends" && p.samples == 0 && !p.done && p.shown > 0.8
+    let last = p.shown
+    for i in 0..40u32 {
+        a.scene.joints[pose].w += 0.001
+        b.draw(a.scene, t)?
+        let now = paths.Tracer.progress().shown
+        assert now <= last && last - now < 0.1
+        last = now
+    }
+    assert last == 0.0
+
+    // Switched off while it shows, it fades as well. Later, somewhere else, nothing of it comes back.
+    let _ = until(mut b, a.scene, t, 2000) { p => p.shown == 1.0 }?
+    paths.Tracer.set_player(paths.Player { tracing: .Off })
+    b.draw(a.scene, t)?
+    p = paths.Tracer.progress()
+    assert b.renderer.frame.view.steady
+    assert p.shown > 0.8 && p.shown < 1.0 && p.waits_for == "path tracing is off"
+    b.draw(a.scene, t)?
+    // Here no more than two frames of the fade are over.
+    a.scene.eye.pos.y += 0.5
+    b.renderer.cut = true
+    b.draw(a.scene, t)?
+    assert paths.Tracer.progress().shown == 0.0
+    b.renderer.cut = false
+    assert b.renderer.problems().is_empty() && rays.Rays.problems().is_empty()
+}
+
+test "on Direct3D 12 a still room is traced to its end, and goes softly when a pose changes" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { assert passed(try check_moment(.Direct3d12)) }
+}
+
+test "on Vulkan a still room is traced to its end, and goes softly when a pose changes" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced } { assert passed(try check_moment(.Vulkan)) }
+}
+
+/// Hides from path tracing that anything moves: it always sees the list of things as it was at first. So the renderer draws
+/// something that the list does not know, as a package with a renderer of its own would.
+priv fn hold() -> std.sync.Shared<std.sync.Mutex<Vec<u32>>> { let none: Vec<u32> = []; std.sync.Shared.new_mutex(move none) }
+priv fn let_go(move held: std.sync.Shared<std.sync.Mutex<Vec<u32>>>) { std.sync.Shared.release_mutex(move held) }
+
+priv layer Blind: render.Passes needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = hold();
+    defer let_go(move held);
+
+    fn list(mut plan: render.Plan) { render.Passes.list(mut plan) }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "paths" { return render.Passes.run(mut g, mut c, mut f)? }
+        let real = f.world.words.clone()
+        f.world.words = std.sync.Shared.with_mutex(held) { mut first =>
+            if first.is_empty() { first = real.clone() }
+            first.clone()
+        }
+        let ran = try render.Passes.run(mut g, mut c, mut f)
+        f.world.words = move real
+        ran?
+    }
+}
+
+priv fn check_unseen() needs { platform.Native, render.Passes, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(.Direct3d12)?
+    defer b.shut()
+    let t = b.target(320, 180)?
+    let s = sack.Scene.new()
+    s.eye = sack.Eye3 { pos: math.Vec3.new(0.0, 1.0, 4.0), target: math.Vec3.ZERO }
+    s.adapts = false
+    s.model(sack.GROUND, sack.Transform3 { pos: math.Vec3.new(0.0, -0.5, 0.0) }, sack.ModelStyle { key: 1 })
+    s.model(sack.BOX, sack.Transform3 {}, sack.ModelStyle { key: 2 })
+    paths.Tracer.set_player(paths.Player { tracing: .Still, most: 100000 })
+    // Fast to and fro, then about a third of a pixel a frame to the side and nearer. Nothing of the traced picture ever shows.
+    for way in 0..3u32 {
+        let told: u32 = 0
+        for i in 0..300u32 {
+            match way {
+                0 => { s.draws3[1].pos.z = if i % 2 == 0 { 0.0 } else { 0.8 } }
+                1 => { s.draws3[1].pos.x += 0.004 }
+                _ => { s.draws3[1].pos.z += 0.004 }
+            }
+            b.draw(s, t)?
+            let p = paths.Tracer.progress()
+            if p.shown != 0.0 { dbg("way $way, frame $i: shown ${p.shown}, ${p.samples} paths, waits for `${p.waits_for}`") }
+            assert p.shown == 0.0
+            if p.waits_for == "something moves that a pass draws by itself" { told += 1 }
+        }
+        if told <= 200 { dbg("way $way: told $told times") }
+        assert told > 200
+    }
+    // It rests, and is traced soon after.
+    let frames = until(mut b, s, t, 2000) { p => p.samples > 16 && p.waits_for.is_empty() }?
+    assert frames < 1000
+}
+
+test "a thing that only the card knows of holds the picture up while it moves" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced, Blind } { assert passed(try check_unseen()) }
+}
+
+test "edges with several samples work while path tracing is off, and the reason is told when it is on" {
+    provide { gpu.Sim, render.Engine, lens.Film, rays.Tracing, paths.Traced } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let t = g.texture(gpu.TextureSpec { width: 160, height: 90, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let s = sack.Scene.new()
+        s.model(sack.BOX, sack.Transform3 {}, sack.ModelStyle { key: 1 })
+        lens.Camera.set_player(lens.Player { antialiasing: .Multisampled(4) })
+        for (tracing, works) in [(paths.Tracing.Off, true), (.Still, false), (.Always, false), (.Off, true)] {
+            paths.Tracer.set_player(paths.Player { tracing })
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, s, t)
+            let sent = try c.submit()
+            sent?
+            assert drawn is .Ok(_) == works
+            if drawn is .Err(e) { assert e.why.contains("the pass `paths show` changes the light") }
+        }
+        r.close(g)
+    }
+}
+
+test "Room holds together" { assert sack.try_game<paths_check.room.Room>() == "" }
+test "Photo holds together" { assert sack.try_game<paths_check.photo.Photo>() == "" }
+
+/// A model whose corners stand where `stretch` would put them. The corners of a mirrored one run the other way round again.
+priv fn baked(m: render.Model, stretch: math.Vec3) -> render.Model {
+    let out = m.clone()
+    for i in 0..out.parts.len() {
+        for k in 0..out.parts[i].positions.len() {
+            let (p, n) = (out.parts[i].positions[k], out.parts[i].normals[k])
+            out.parts[i].positions[k] = math.Vec3.new(p.x * stretch.x, p.y * stretch.y, p.z * stretch.z)
+            out.parts[i].normals[k] = math.Vec3.new(n.x / stretch.x, n.y / stretch.y, n.z / stretch.z).normalize_or_zero()
+        }
+        if stretch.x * stretch.y * stretch.z < 0.0 { for t in 0..out.parts[i].indices.len() / 3 {
+            let second = out.parts[i].indices[t * 3 + 1]
+            out.parts[i].indices[t * 3 + 1] = out.parts[i].indices[t * 3 + 2]
+            out.parts[i].indices[t * 3 + 2] = second
+        } }
+    }
+    out
+}
+
+/// The same things, once stretched in the scene and once made that way, give the same light.
+priv fn check_stretched(backend: platform.Backend) needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let shapes = [
+        ("door", render.Model.box(math.Vec3.ONE, render.Material { color: sack.Color.rgb(0.8, 0.4, 0.2) }), math.Vec3.new(0.9, 2.0, 0.1), math.Vec3.new(-1.2, 1.0, 0.0))
+        ("egg", render.Model.ball_of(0.5, 32, render.Material { color: sack.Color.rgb(0.5, 0.6, 0.9), roughness: 0.3 }), math.Vec3.new(-0.7, 1.6, 0.9), math.Vec3.new(0.3, 0.8, 0.4))
+        ("wedge", render.Model.ball_of(0.5, 2, render.Material { color: sack.Color.rgb(0.9, 0.9, 0.9), metallic: 1.0, roughness: 0.6 }), math.Vec3.new(1.4, -1.0, 0.5), math.Vec3.new(1.5, 0.5, 0.6))
+    ]
+    for x in shapes {
+        b.renderer.add_model(mut b.gpu, x.0, x.1)?
+        b.renderer.add_model(mut b.gpu, "${x.0} baked", baked(x.1, x.2))?
+    }
+    paths.Tracer.set_player(paths.Player { tracing: .Always, most: 256 })
+    let t = b.target(192, 108)?
+    let seen: Vec<reference.Picture> = []
+    for made in [false, true] {
+        let s = sack.Scene.new()
+        s.eye = sack.Eye3 { pos: math.Vec3.new(0.4, 1.8, 4.5), target: math.Vec3.new(0.0, 0.9, 0.0) }
+        s.adapts = false
+        s.sky.light = 0.3
+        s.model(sack.GROUND, sack.Transform3 {}, sack.ModelStyle { key: 1 })
+        for i in 0..3u64 {
+            let x = shapes[i]
+            let place = sack.Transform3 { pos: x.3, rotation: math.Quat.from_axis_angle(math.Vec3.new(0.1, 1.0, 0.0).normalize_or_zero(), 0.5 + i.to_f32()) }
+            s.model(sack.Model { path: if made { "${x.0} baked" } else { x.0.clone() } }, place, sack.ModelStyle { key: i + 2, stretch: if made { math.Vec3.ONE } else { x.2 } })
+        }
+        s.light(sack.Light { form: .Ball { radius: 0.2 }, intensity: 40.0, range: 30.0 }, sack.Transform3 { pos: math.Vec3.new(1.8, 3.0, 2.2) })
+        b.renderer.cut = true
+        for _ in 0..280u32 { b.draw(s, t, false)? }
+        assert paths.Tracer.progress().samples > 64
+        seen.push(b.light(s, 192)?)
+    }
+    // The smallest rounding of a normal sends a path another way, so single pixels differ by chance, and less the more paths
+    // there are. What each thing gets of light in all must be the same.
+    for (name, x0, x1, y0, y1) in [("door", 30u64, 72u64, 20u64, 90u64), ("egg", 80, 120, 36, 90), ("wedge", 124, 152, 54, 84), ("all", 0, 192, 0, 108)] {
+        let (stretched, made, apart): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for y in y0..y1 { for x in x0..x1 {
+            let (p, q) = (seen[0].pixels[y * 192 + x], seen[1].pixels[y * 192 + x])
+            stretched += p.y.to_f64()
+            made += q.y.to_f64()
+            apart += (p.y - q.y).abs().to_f64()
+        } }
+        let _ = dbg("$name: ${stretched / made} of the light, pixels ${apart / made} apart")
+        assert (stretched / made - 1.0).abs() < 0.004 && apart / made < 0.02
+    }
+    assert rays.Rays.problems().is_empty()
+}
+
+test "on Direct3D 12 a stretched thing is lit like one that was made that way" {
+    provide { platform.Native, paths.Traced } { assert passed(try check_stretched(.Direct3d12)) }
+}
+
+test "on Vulkan a stretched thing is lit like one that was made that way" {
+    provide { platform.Native, paths.Traced } { assert passed(try check_stretched(.Vulkan)) }
+}
+
+/// The light of a real sky, traced against the game's own: on a white screen in the open, on the side toward the sun and on the one
+/// away from it, at noon and when the sun has just gone. Then the sky is bright on one side alone.
+priv fn check_sky(backend: platform.Backend) needs { platform.Native, render.Passes, paths.Tracer } fails { gpu.Error } {
+    let b = Bench.open(backend)?
+    defer b.shut()
+    let t = b.target(192, 128)?
+    for hour in [12.0f32, 18.5, 20.0] {
+        let sides: Vec<[f64; 2]> = []
+        for away in [false, true] {
+            let s = sack.Scene.new()
+            s.day(hour)
+            s.sky.clouds = 0.0
+            let sun = s.lights[0].toward
+            let toward = math.Vec3.new(-sun.x, 0.0, -sun.z).normalize_or_zero()
+            let eye = toward.scale(if away { -5.0 } else { 5.0 })
+            s.eye = sack.Eye3 { pos: eye.add(math.Vec3.new(0.0, 4.5, 0.0)), target: math.Vec3.new(0.0, 0.8, 0.0) }
+            s.model(sack.GROUND, sack.Transform3 {}, key: 1)
+            s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(0.0, 1.0, 0.0), rotation: math.Quat.from_rotation_y(std.f32.atan2(toward.x, toward.z)) }, stretch: math.Vec3.new(3.0, 2.0, 0.2), key: 2)
+            let light: [f64; 2] = [0.0; 2]
+            for (k, tracing) in [(0u64, paths.Tracing.Off), (1, .Always)] {
+                paths.Tracer.set_player(paths.Player { tracing, most: 130 })
+                b.renderer.cut = true
+                for _ in 0..150u32 { b.draw(s, t)? }
+                let seen = b.light(s, 48)?
+                // The middle of the screen.
+                for y in 13..18u64 { for x in 20..28u64 { light[k] += seen.pixels[y * 48 + x].y.to_f64() / 40.0 } }
+            }
+            let _ = dbg("$hour hours, ${if away { "away from" } else { "toward" }} the sun: the game ${light[0]}, traced ${light[1]}, ${light[1] / light[0]} times")
+            assert (light[1] / light[0] - 1.0).abs() < 0.06
+            sides.push(light)
+        }
+        // The sky is no even one.
+        assert (sides[0][0] / sides[1][0] - 1.0).abs() > 0.3
+    }
+    assert b.renderer.problems().is_empty()
+}
+
+@timeout(ms: 90000)
+test "on Direct3D 12 a real sky lights the traced picture as it does the game" {
+    provide { platform.Native, light.Dynamic(light.Options {}), paths.Traced, air.Outdoors(air.Options {}) } { assert passed(try check_sky(.Direct3d12)) }
+}
+
+@timeout(ms: 90000)
+test "on Vulkan a real sky lights the traced picture as it does the game" {
+    provide { platform.Native, light.Dynamic(light.Options {}), air.Outdoors(air.Options {}), paths.Traced } { assert passed(try check_sky(.Vulkan)) }
+}

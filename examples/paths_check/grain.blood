@@ -1,0 +1,136 @@
+/// When a picture has less grain than an eye sees, and what happens to the finished picture while it changes over.
+namespace paths_check
+
+/// A part of a finished picture, linear, for comparing.
+fn part_of(mut b: Bench, t: gpu.Texture, wide: u32, high: u32) -> reference.Picture needs { platform.Plain } fails { gpu.Error } {
+    let bytes = b.gpu.read_texture(t)?
+    let (x0, y0) = ((t.width - wide) / 2, (t.height - high) / 2)
+    let out = reference.Picture.filled(wide.to_u64(), high.to_u64(), math.Vec3.ZERO)
+    let table = [reference.linear_from_srgb(i.to_f64() / 255.0).to_f32() for i in 0..256u64]
+    for y in 0..high { for x in 0..wide {
+        let at = ((y + y0).to_u64() * t.width.to_u64() + (x + x0).to_u64()) * 4
+        out.pixels[y.to_u64() * wide.to_u64() + x.to_u64()] = math.Vec3.new(table[bytes[at].to_u64()], table[bytes[at + 1].to_u64()], table[bytes[at + 2].to_u64()])
+    } }
+    out
+}
+
+/// For some scenes the grain that the tracer reports, and how far the finished picture is from the one after many paths.
+pub fn grain(args: Vec<str>) -> str needs { platform.Native, render.Passes, rays.Rays, paths.Tracer, std.sys.Fs } fails { gpu.Error, reference.Mismatch, image.Error, std.sys.IoError } {
+    let b = Bench.open(backend_of(word(args, 1)))?
+    defer b.shut()
+    let most = number(word(args, 2), 4096.0).to_u32()
+    let folder = word(args, 3)
+    let out = "paths: grain as the tracer says it, FLIP to the picture after $most\n"
+    for name in ["cornell", "doorway", "columns", "street"] {
+        let .Some(truth) = scene_named(name) else { continue }
+        let a = adopt(truth)
+        b.load(a)?
+        let t = b.target(1280, 720)?
+        b.renderer.cut = true
+        paths.Tracer.set_player(paths.Player { tracing: .Always, most })
+        let kept: Vec<(u32, f32, reference.Picture)> = []
+        for i in 1..most + 1 {
+            b.draw(a.scene, t, false)?
+            if i >= 16 && i.popcount() == 1 { kept.push((i, paths.Tracer.progress().grain, part_of(mut b, t, 384, 256)?)) }
+        }
+        let last = kept[kept.len() - 1].2.clone()
+        for k in kept { out.push("$name ${k.0}: ${k.1}, ${reference.compare(last, k.2, .Standard)?.flip}\n") }
+        if !folder.is_empty() { std.sys.Fs.write("$folder/grain-$name.png", strip([k.2.clone() for k in kept[0..5]], 1).to_png(1.0)?)? }
+        b.gpu.release_texture(t)
+    }
+    out
+}
+
+/// The finished picture of a game that comes to rest, changes over to the traced one, and moves again. It saves a row of them
+/// for each change, and says how far each frame is from the one before: a pop would stand out.
+pub fn fade(args: Vec<str>) -> str needs { platform.Native, render.Passes, rays.Rays, paths.Tracer, std.sys.Fs } fails { gpu.Error, reference.Mismatch, image.Error, std.sys.IoError } {
+    let (name, folder) = (word(args, 1), word(args, 2))
+    let .Some(truth) = scene_named(name) else { fail gpu.Error { what: "find the scene `$name`", why: "there is none" } }
+    let b = Bench.open(backend_of(word(args, 3)))?
+    defer b.shut()
+    let (width, height) = (number(word(args, 4), 1280.0).to_u32(), number(word(args, 5), 720.0).to_u32())
+    // The change goes by real time, so the frames come as on a screen of 60 pictures a second.
+    let next: u64 = 0
+    let a = adopt(truth)
+    b.load(a)?
+    let t = b.target(width, height)?
+    let (wide, high): (u32, u32) = (384, 256)
+    paths.Tracer.set_player(paths.Player { tracing: .Still })
+    let out = "$name at $width by $height\n"
+    // It walks, as a game does.
+    let before = reference.Picture.filled(wide.to_u64(), high.to_u64(), math.Vec3.ZERO)
+    let steps: Vec<f64> = []
+    for i in 0..60u64 {
+        a.scene.eye.pos.x += 0.004
+        b.draw(a.scene, t, false)?
+        wait_for_screen(b, mut next, 60.0)
+        if i >= 40 {
+            let now = part_of(mut b, t, wide, high)?
+            if i > 40 { steps.push(apart(before, now)) }
+            before = move now
+        }
+    }
+    out.push("while it walks, a frame is ${worst(steps)} from the one before at most\n")
+    let still = before.clone()
+    // It rests, until the traced picture is all that shows.
+    let (seen, rest): (Vec<reference.Picture>, Vec<f64>) = ([], [])
+    let (frame, began, whole): (u64, u64, u64) = (0, 0, 0)
+    while whole == 0 && frame < 20000 {
+        frame += 1
+        b.draw(a.scene, t, false)?
+        wait_for_screen(b, mut next, 60.0)
+        let p = paths.Tracer.progress()
+        if began == 0 && p.shown > 0.0 {
+            began = frame
+            // Reading a picture holds the frames up. From here on time goes by frames, as if they came sixty times a second.
+            b.renderer.exact = true
+        }
+        if p.shown >= 1.0 { whole = frame }
+        // Only while something changes, because reading a picture takes longer than drawing it.
+        if began == 0 && frame % 200 != 10 { continue }
+        let now = part_of(mut b, t, wide, high)?
+        // The first one is compared with a picture of long ago, and says nothing.
+        if began != 0 && frame > began { rest.push(apart(before, now)) }
+        if began != 0 && (frame - began) % 8 == 0 { seen.push(now.clone()) }
+        before = move now
+        if began == 0 { still = before.clone() }
+    }
+    let p = paths.Tracer.progress()
+    out.push("it begins to show after $began still frames and is whole after $whole, with ${p.samples} paths and a grain of ${p.grain}\nmeanwhile a frame is ${worst(rest)} from the one before at most: $rest\n")
+    out.push("the traced picture is ${apart(still, before)} from the game's own\n")
+    if seen.len() > 1 { std.sys.Fs.write("$folder/$name-comes.png", strip(seen.clone(), 1).to_png(1.0)?)? }
+    // A key is pressed.
+    seen.clear()
+    let goes: Vec<f64> = []
+    seen.push(before.clone())
+    for i in 0..40u64 {
+        a.scene.eye.pos.x += 0.004
+        b.draw(a.scene, t, false)?
+        wait_for_screen(b, mut next, 60.0)
+        let now = part_of(mut b, t, wide, high)?
+        goes.push(apart(before, now))
+        if i < 24 && i % 4 == 0 { seen.push(now.clone()) }
+        before = move now
+    }
+    out.push("when it moves again a frame is ${worst(goes)} from the one before at most: $goes\n")
+    std.sys.Fs.write("$folder/$name-goes.png", strip(seen, 1).to_png(1.0)?)?
+    for x in b.renderer.problems() { out.push("$x\n") }
+    for x in rays.Rays.problems() { out.push("$x\n") }
+    out
+}
+
+/// How far two finished pictures are apart, on average, in steps of the 255 that a screen has.
+fn apart(a: reference.Picture, b: reference.Picture) -> f64 {
+    let sum = 0.0
+    for i in 0..a.pixels.len() {
+        let (p, q) = (a.pixels[i], b.pixels[i])
+        sum += ((reference.srgb_from_linear(p.x.to_f64()) - reference.srgb_from_linear(q.x.to_f64())).abs() + (reference.srgb_from_linear(p.y.to_f64()) - reference.srgb_from_linear(q.y.to_f64())).abs() + (reference.srgb_from_linear(p.z.to_f64()) - reference.srgb_from_linear(q.z.to_f64())).abs()) / 3.0
+    }
+    (sum / a.pixels.len().to_f64() * 25500.0).round() / 100.0
+}
+
+priv fn worst(v: Vec<f64>) -> f64 {
+    let most: f64 = 0.0
+    for x in v { most = std.num.max(most, x) }
+    most
+}

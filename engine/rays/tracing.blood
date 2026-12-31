@@ -5,10 +5,20 @@ namespace rays
 pub service Rays {
     /// Says that this picture casts rays. Call it in `list`, before `render.Passes.list`. Rays are ready from `.Surface` on.
     fn join(mut plan: render.Plan);
+    /// Says that a later picture may cast rays, and this one does not. Models then get their trees bit by bit, and nothing
+    /// else is done. Call it in `list` too, in the place of `join`.
+    fn expect(mut plan: render.Plan);
+    /// How many models rays cannot meet yet, because they are on their way or have no tree.
+    fn behind() -> u64;
+    /// False when the graphics card had no room for the scene that rays need. `problems` says more, and `room` fails. Whoever
+    /// can do without rays asks this first.
+    fn works() -> bool;
     /// What to bind for `rays.slangh`. Call it in `run`.
     fn room() -> Room fails { gpu.Error };
     /// Who answers rays in this picture. A pass need not ask: the hits are the same.
     fn by() -> By;
+    /// Says how rays are answered from now on. A game that is content with `Options {}` need not call it.
+    fn set_options(how: Options);
     /// Adds a shape that the renderer does not know, and gives its number. The renderer's own models come by themselves.
     fn add_shape(move shape: Shape) -> u64;
     fn add_surface(surface: Surface) -> u32;
@@ -44,14 +54,23 @@ pub struct Options {
 
 /// Everything that the layer keeps between frames. A game saves none of it: it all comes from the scene and the models.
 priv struct State {
-    how: Options
+    how: Options = Options {}
     kit: Option<Kit> = .None
     /// The device and the renderer that `kit` and the lists below belong to.
     device: u64 = 0
     world: u64 = 0
     scene: Scene
-    /// A layer asked for rays since the last plan, and in this frame.
+    /// A layer asked for rays since the last plan, or said that it will. And whether there are rays in this frame.
     joined: bool = false
+    expected: bool = false
+    /// This picture has rays, or a later one may.
+    works: bool = false
+    /// Frames in a row of a renderer that is not the one of this scene.
+    guests: u32 = 0
+    /// Why there are none on this card, when it had no room for what they need.
+    broken: str = ""
+    /// How many lines of `Scene.problems` the picture has told.
+    told: u64 = 0
     here: bool = false
     /// Models of the renderer that are in the scene or wait for it, and those that wait.
     known: u64 = 0
@@ -75,19 +94,29 @@ priv struct State {
 
 const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-priv fn hold_state(how: Options) -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State { how, scene: Scene.new(how.budget), reading: gpu.Readback.new() }) }
+priv fn hold_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State { scene: Scene.new(), reading: gpu.Readback.new() }) }
 priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
 
 const PASS: str = "rays scene"
 
-/// Answers rays. Name it after `platform.Native` and before the layers that cast rays. It does nothing until one of them asks.
-pub layer Tracing(how: Options): render.Passes, Rays needs { render.Passes, gpu.Driver } {
-    let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state(how);
+/// Answers rays. `platform.Native` holds it. Until a layer asks, its pass does nothing: it makes no buffer, no pipeline and no
+/// tree.
+pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state();
     defer drop_state(move held);
 
     fn join(mut _plan: render.Plan) { std.sync.Shared.with_mutex(held) { mut s => s.joined = true } }
+    fn expect(mut _plan: render.Plan) { std.sync.Shared.with_mutex(held) { mut s => s.expected = true } }
+    fn behind() -> u64 { std.sync.Shared.with_mutex(held) { mut s => s.waiting.len() + s.scene.waiting() } }
+    fn works() -> bool { std.sync.Shared.with_mutex(held) { mut s => s.broken.is_empty() } }
     fn room() -> Room fails { gpu.Error } { std.sync.Shared.with_mutex(held) { mut s => s.room()? } }
     fn by() -> By { By.Trees }
+    fn set_options(how: Options) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            s.how = how
+            s.scene.budget = how.budget
+        }
+    }
     fn add_shape(move shape: Shape) -> u64 {
         let x: Option<Shape> = .Some(move shape)
         std.sync.Shared.with_mutex(held) { mut s => s.scene.add(std.mem.take(mut x) ?? Shape { corners: [] }) }
@@ -110,38 +139,57 @@ pub layer Tracing(how: Options): render.Passes, Rays needs { render.Passes, gpu.
     fn clear_problems() { std.sync.Shared.with_mutex(held) { mut s => s.scene.clear_problems() } }
 
     fn list(mut plan: render.Plan) {
-        let here = std.sync.Shared.with_mutex(held) { mut s =>
+        std.sync.Shared.with_mutex(held) { mut s =>
             s.here = std.mem.replace(mut s.joined, false) && plan.space
-            s.here
+            s.works = std.mem.replace(mut s.expected, false) && plan.space || s.here
+            // Things may be missing in shadows and mirrors, and nobody would look for the reason here.
+            let lines = s.scene.problems()
+            for i in std.num.min(s.told, lines.len())..lines.len() { plan.note(lines[i]) }
+            s.told = lines.len()
         }
-        if here { plan.pass(PASS, at: .Prepare, by: .Both) }
+        // It is there in every picture and does nothing until somebody asks for rays. A pass that comes and goes would make
+        // the renderer begin all its pictures anew, as after a cut.
+        if plan.space {
+            // It is the first one of all, also where layers around this one have listed theirs already. `engine/light` takes the
+            // models that have just arrived, and whoever comes later has to read them back from the card, one in each frame.
+            let others = std.mem.take(mut plan.passes)
+            plan.pass(PASS, at: .Prepare, by: .Both)
+            plan.passes.append_move(move others)
+        }
         render.Passes.list(mut plan)
     }
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
         if f.name != PASS { return render.Passes.run(mut g, mut c, mut f)? }
-        std.sync.Shared.with_mutex(held) { mut s => s.gather(mut g, mut c, mut f)? }
+        std.sync.Shared.with_mutex(held) { mut s => if s.works { s.gather(mut g, mut c, mut f)? } }
     }
 }
 
 priv fn State.room(s: State) -> Room fails { gpu.Error } {
+    if !s.broken.is_empty() { fail gpu.Error { what: "cast rays", why: s.broken.clone() } }
     if s.here && s.kit is .Some(k) { return k.room }
     fail gpu.Error { what: "cast rays", why: "no scene for rays was made in this frame. Call `rays.Rays.join(mut plan)` in `list`, before `render.Passes.list`, and `rays.Rays.room()` only in `run`" }
 }
 
 /// Brings the scene up to date for this frame.
 fn State.gather(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    // A second renderer that takes turns with the first, such as one for a small picture in a menu, must not make everything
+    // begin anew in each frame. While nobody casts rays in it, it has to come some times in a row before it counts.
+    let guest = !s.here && s.kit is .Some(_) && s.device == g.id() && s.world != f.world.number
+    s.guests = if guest { s.guests + 1 } else { 0 }
+    if guest && s.guests < GUEST { return }
     s.follow(mut g, f.world.number)
+    if !s.broken.is_empty() { return }
     // Nothing is in buffers that are new, so nothing of them is kept when they grow.
     let had = if s.kit is .None { [0u64, 0, 0] } else { s.scene.bytes() }
-    if s.kit is .None { s.kit = .Some(Kit.open(mut g, mut c)?) }
+    if s.kit is .None { match try Kit.open(mut g, mut c) {
+        .Ok(k) => s.kit = .Some(move k)
+        .Err(e) => return s.give_up(g, e)?
+    } }
     let .Some(k) = std.mem.take(mut s.kit) else { return }
     let done = try s.fill(mut k, mut g, mut c, mut f, had)
-    // What failed halfway is made anew: the buffers may lack what the scene thinks they have.
-    if done is .Ok(_) { s.kit = .Some(move k) } else {
-        k.close(mut g)
-        s.world = 0
-    }
-    done?
+    // What failed halfway is of no use: the buffers may lack what the scene thinks they have.
+    if done is .Ok(_) { s.kit = .Some(move k) } else { k.close(mut g) }
+    if done is .Err(e) { return s.give_up(g, e)? }
     // These passes kept numbers of their own in slot 0. The frame's go back.
     c.fragment_uniform(0, f.view.numbers())
     c.compute_floats(0, f.view.numbers())
@@ -150,21 +198,38 @@ fn State.gather(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render
 priv fn State.fill(mut s: State, mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, had: [u64; 3]) needs { gpu.Driver } fails { gpu.Error } {
     if s.reading.take(g)? is .Some(words) { s.hear_lost([words[0], words[1], words[2]]) }
     // In the frame that makes the buffer nothing has written it: the zeros are in this frame's list, and `ask` goes ahead of
-    // it.
-    if had[0] != 0 { s.reading.ask(g, k.room.lost, 0, 3)? }
+    // it. Without rays in this picture no ray is lost, and a question to the card takes most of a millisecond.
+    if had[0] != 0 && s.here { s.reading.ask(g, k.room.lost, 0, 3)? }
     if s.how.by == .Card { s.scene.say("rays: this backend cannot let the graphics card cast rays itself, so trees answer. Use `by: .Best`, which takes the card where it can") }
-    // The first picture, and the first after a cut, must not wait for a tree.
-    let at_once = !f.view.steady
+    // The first picture, and the first after a cut, must not wait for a tree. Without rays in it nothing is urgent.
+    let at_once = !f.view.steady && s.here
     s.forget_models(mut k, f.world)
     s.learn_models(mut k, g, f.world, at_once)?
     if at_once { s.scene.work_all() } else { s.scene.work() }
     let risen = std.mem.take(mut s.scene.risen)
-    s.stand(f.world, f.view.eye, !risen.is_empty())
+    if s.here { s.stand(f.world, f.view.eye, !risen.is_empty()) } else if !risen.is_empty() {
+        // The next picture with rays has to look at everything, because things of these shapes were left out.
+        s.new_others = true
+    }
     k.send(mut g, mut c, mut f.world, mut s.scene, had)?
     s.copy_surfaces(k, mut g, mut c, mut f.world)?
     k.draw_pictures(mut g, mut c, s.how.picture_bytes)?
     for id in risen { if s.shape_of.contains(id) { k.dress_model(mut c, f.world, s.scene.shells[id]) } }
-    k.bend_things(mut g, mut c, mut f.world, s.scene)?
+    if s.here { k.bend_things(mut g, mut c, mut f.world, s.scene)? }
+}
+
+/// Frames in a row after which another renderer is the one that counts.
+const GUEST: u32 = 8
+
+/// Goes on without rays. A game that only might have wanted them must not end because the card has no room, and a pass that needs
+/// them hears it from `room`. A card that is gone is the host's to deal with.
+priv fn State.give_up(mut s: State, g: gpu.Gpu, e: gpu.Error) needs { gpu.Driver } fails { gpu.Error } {
+    if g.lost() {
+        s.world = 0
+        fail e.clone()
+    }
+    s.broken = "the graphics card could not ${e.what} (${e.why}), so rays meet nothing. A game with fewer or smaller models needs less"
+    s.scene.say("rays: ${s.broken}")
 }
 
 /// Starts again when the device or the renderer is another one. New buffers have nothing of what was sent, and a new
@@ -187,6 +252,7 @@ priv fn State.follow(mut s: State, mut g: gpu.Gpu, world: u64) needs { gpu.Drive
     }
     s.device = g.id()
     s.world = world
+    s.broken = ""
 }
 
 /// Says that rays gave up, when more of them did since the last time.
@@ -296,18 +362,24 @@ priv fn State.stand(mut s: State, w: render.World, eye: math.Vec3, risen: bool) 
         let x: [u32] = w.words.view_of()[i * render.INSTANCE_WORDS..(i + 1) * render.INSTANCE_WORDS]
         let model = x[28].to_u64()
         let ball = w.balls[i]
-        if model >= s.shape_of.len() || s.shape_of[model] == NONE || !(ball.w > 0.0) { continue }
+        if model >= s.shape_of.len() || s.shape_of[model] == NONE { continue }
         let p = Placed { shape: s.shape_of[model], rows: [0.0; 12], key: x[30].to_u64() | (x[31].to_u64() << 32) }
         let last: [f32; 12] = [0.0; 12]
         for k in 0..12u64 {
             p.rows[k] = std.f32.from_bits(x[k])
             last[k] = std.f32.from_bits(x[12 + k])
         }
+        if !stands(p) {
+            s.scene.say_once(.Nowhere, "rays: ${w.called(x)} stands nowhere: its place, its turn or its size is no number or endless. It is missing in shadows and reflections")
+            continue
+        }
+        // One of no size at all is nowhere to be seen.
+        if !(ball.w > 0.0) { continue }
         p.last = .Some(last)
         for k in 0..4u64 { p.tint[k] = std.f32.from_bits(x[36 + k]) }
         let r = math.Vec3.splat(ball.w)
         // The triangles of a shape are those of the model at rest.
-        list.push(Standing { p, joints: if render.is_bent(x) { x[32] } else { 0 }, reach: Box3 { low: ball.truncate().sub(r), high: ball.truncate().add(r) } })
+        list.push(Standing { p, joints: if render.is_bent(x) { x[32] } else { 0 }, mirrored: w.is_mirrored(i.to_u32()), reach: Box3 { low: ball.truncate().sub(r), high: ball.truncate().add(r) } })
     }
     for p in s.others { list.push(Standing { p }) }
     s.scene.place_all(list, eye)

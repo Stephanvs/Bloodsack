@@ -21,7 +21,7 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Rays | One scene for rays in compute shaders, on any card | The card's own rays under it |
 | Sky | An hour, a day of the year and a latitude give sun, moon and stars. Clouds, haze, fog with shafts and lamps | Shadows farther than 80 m |
 | Camera picture | Five ways of smoothing edges for the player to choose, exposure that adapts, glow, mirror images, film colours, focus, blur of motion | The broad sheen of rough floors. In work |
-| Path tracing | A reference that scores the engine's pictures | In a game: while a picture stands still, it gets as good as traced. In work |
+| Path tracing | A reference that scores the engine's pictures. In a game, while nothing moves, the picture becomes a traced one: `paths.Traced` | Fog, a filter for grain while something moves, and the card's own rays under it |
 | Virtual geometry | Hundreds of millions of triangles, with streaming, in a picture of its own | A place in the frame of a game, with its light and shadows. Next |
 | Animation | Clips, blending, state machines, feet on the ground, 2D rigs, a character straight from a glTF file | Choosing clips by motion matching, faces |
 | Physics | Rigid bodies, joints, queries, characters and cars in 2D and 3D. Cloth, ropes and soft bodies | Water. Soft bodies on the graphics card |
@@ -40,7 +40,7 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 
 The order can change. What a player or an author meets first comes first.
 
-1. **What is in work now:** pictures between two steps, path tracing, soft light without spots, a shorter way from a button to the screen, and a tool that finds out whether a level can be finished.
+1. **What is in work now:** pictures between two steps, soft light without spots, a shorter way from a button to the screen, and a tool that finds out whether a level can be finished.
 2. **Virtual geometry in the frame of a game,** with light, shadows, sky and smooth edges, and best without a word from the author.
 3. **Split screen,** first in 2D and then in 3D.
 4. **Four newcomers write a game each with the guide alone.** The first four stopped 92 times. The places where they stop are the list of what to repair.

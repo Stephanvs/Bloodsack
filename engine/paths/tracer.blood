@@ -1,0 +1,569 @@
+/// The layer that traces paths, and the service that a menu or a photo mode talks to.
+namespace paths
+
+/// When the picture is path traced.
+@derive(Copy, Eq, Show)
+pub enum Tracing {
+    /// Never. The game has its own light, and nothing here costs anything.
+    Off
+    /// While everything stands still. The picture gets better with each frame, and the game keeps its pace.
+    Still
+    /// Always. While something moves there is grain, and a frame takes as long as it needs.
+    Always
+}
+
+/// What a player or a photo mode may choose.
+@derive(Copy)
+pub struct Player {
+    pub tracing: Tracing = Tracing.Still
+    /// How often light may bounce, from 1 to 64. Chance ends most paths long before, and that is right on average. Fewer
+    /// bounces make closed bright rooms darker than they are: with 8 by some hundredths.
+    pub bounces: u32 = 32
+    /// The most paths for each pixel. The picture is done earlier when no pixel gets visibly better.
+    pub most: u32 = 8192
+}
+
+/// How far the picture is.
+pub struct Progress {
+    /// Paths that every pixel has had.
+    pub samples: u32 = 0
+    /// The share of the pixels that have more grain than an eye sees, from 1 down to 0. At 0.01 the picture begins to show.
+    pub grain: f32 = 1.0
+    /// How much of the traced picture is shown, from 0 to 1.
+    pub shown: f32 = 0.0
+    /// Paths that every pixel gets in one frame. Below 1, a frame does a part of the picture.
+    pub pace: f32 = 0.0
+    /// All of the traced picture is shown, it is as good as it gets, and the card has nothing more to do.
+    pub done: bool = false
+    /// What keeps the picture from starting, such as "the model `hero` of the entity 12v0 bends". Empty while it is being
+    /// traced.
+    pub waits_for: str = ""
+}
+
+/// The path tracer. `Traced` answers.
+pub service Tracer {
+    fn set_player(player: Player);
+    fn progress() -> Progress;
+}
+
+/// The textures and buffers of one size of picture.
+@derive(Copy)
+priv struct Kit {
+    device: u64
+    width: u32
+    height: u32
+    sums: gpu.Buffer
+    blocks: gpu.Buffer
+    tally: gpu.Buffer
+    over: [gpu.Texture; 2]
+    /// Which way the surfaces face that the differences are of.
+    facing: [gpu.Texture; 2]
+}
+
+/// What the card has counted since the buffer was made. See `tally` in `over.slang`.
+@derive(Copy)
+priv struct Tally { left: u32 = 0, looked_at: u32 = 0, moved: u32 = 0, grainy: u32 = 0, slid: u32 = 0 }
+
+priv struct State {
+    player: Player = Player {}
+    /// The run has to give the same pictures every time, so there is no clock and no budget.
+    exact: bool = false
+    /// The scene has fog. Light that goes through it is not in the paths yet, so the game keeps its own.
+    fog: bool = false
+    kit: Option<Kit> = .None
+    /// The card had no room for a picture of this size: its device, width and height. And what to say about it, once.
+    full: Option<(u64, u32, u32)> = .None
+    note: str = ""
+    watch: Watch = Watch {}
+    pace: Pace = Pace {}
+    order: Order = Order { all: 0, step: 1, back: 1 }
+    place: Place = Place {}
+    fade: Fade = Fade {}
+    /// The picture that is being traced has been good enough to show, since it began.
+    good: bool = false
+    /// Once hardly any pixel had more grain than `DONE`. That is measured, so a frame later it may seem to be a few more.
+    finished: bool = false
+    /// Rays were asked for in this frame.
+    joined: bool = false
+    /// The frame has nothing in 3D.
+    flat: bool = false
+    /// Models that rays did not know in the last frame, and whether rays work at all.
+    behind: u64 = 0
+    rays_work: bool = true
+    /// This frame traced a part of the picture, and how many pieces it measured before.
+    busy: bool = false
+    measured: u32 = 0
+    /// The last frame traced.
+    worked_last: bool = false
+    last_ns: u64 = 0
+    shown_ns: u64 = 0
+    /// Which of the two differences is this frame's, whether it has anything in it, and the frame that made it.
+    turn: u64 = 0
+    lit: bool = false
+    lit_at: u32 = 0
+    reading: gpu.Readback
+    tally: Tally = Tally {}
+    /// Frames to wait, because something moves that only the card knows of, and how many it will be the next time. Something
+    /// that goes on and on is looked for less and less often.
+    unseen: u32 = 0
+    patience: u32 = UNSEEN
+    /// Frames that the card has looked at since then without seeing it again. Until there are enough it still is the reason.
+    calm: u32 = CALM
+    asked: bool = false
+    asked_at: u64 = 0
+    /// When the answer before that was asked for. The card only ever adds, so an answer is about the frames since then.
+    counted_from: u64 = 0
+    began_at: u64 = 0
+    frame: u64 = 0
+    grain: f32 = 1.0
+    /// What the last frame gave the paths to read, and which frame that was.
+    seen: Option<Seen> = .None
+}
+
+/// The surfaces of a frame, for a list of work of its own.
+@derive(Copy)
+priv struct Seen { frame: u32, maps: [gpu.Sampled; 5] }
+
+priv fn hold() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State { reading: gpu.Readback.new() }) }
+priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+
+const FOG: str = "Path tracing is off while the scene has fog. It does not know yet what fog does to light, so the game keeps its own. With `scene.sky.fog` at 0 it traces"
+/// So many frames after it has asked, a run that must repeat takes the answer of the card.
+const LATER: u64 = 4
+
+const PACE: str = "paths pace"
+const TRACE: str = "paths"
+const OVER: str = "paths over"
+const SHOW: str = "paths show"
+/// Frames that stand still before the first path.
+const REST: u64 = 3
+/// Frames to wait after something moved that the game did not place, at first and at most.
+const UNSEEN: u32 = 30
+const MOST_UNSEEN: u32 = 480
+/// Frames without it after which it counts as gone.
+const CALM: u32 = 60
+/// All rays of one path together may take as many steps as four rays, with the most that a ray can have. `paths.slang` has the
+/// same number. A dispatch is then 128 by 128 pixels.
+const PATH_RAYS: u32 = 4
+
+pub layer Traced: render.Passes, Tracer needs { render.Passes, rays.Rays, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = hold();
+    defer drop_state(move held);
+
+    fn set_player(player: Player) {
+        std.sync.Shared.with_mutex(held) { mut s =>
+            // Another number of bounces is another picture.
+            if player.bounces != s.player.bounces || player.tracing != s.player.tracing { s.begin() }
+            // Whoever switches it off and on may have made room on the card.
+            if player.tracing != s.player.tracing { s.full = .None }
+            s.player = player
+        }
+    }
+    fn progress() -> Progress { std.sync.Shared.with_mutex(held) { mut s => s.progress() } }
+
+    fn list(mut plan: render.Plan) {
+        let (player, wants, worked, note) = std.sync.Shared.with_mutex(held) { mut s =>
+            s.exact = plan.exact
+            s.flat = !plan.space
+            let fog = plan.space && plan.outside.sky.fog > 0.0
+            if fog && !s.fog && s.player.tracing != .Off { s.note = FOG }
+            s.fog = fog
+            s.joined = plan.space && s.wants_rays()
+            // The frame before this one cost more because nothing moved, and the traced picture has one size for as long as it shows.
+            (s.player, s.joined, s.watch.still > 0 && (s.busy || s.measured > 0 || s.lit), std.mem.take(mut s.note))
+        }
+        if !note.is_empty() { plan.note(note) }
+        if !plan.space { return render.Passes.list(mut plan) }
+        if !(player.bounces >= 1 && player.bounces <= 64) { return plan.refuse("`paths.Player.bounces` is ${player.bounces}. Give 1 to 64") }
+        if player.most == 0 { return plan.refuse("`paths.Player.most` is 0. Give the most paths for a pixel, such as 4096, or use `tracing: .Off`") }
+        if wants { rays.Rays.join(mut plan) } else if player.tracing != .Off { rays.Rays.expect(mut plan) }
+        plan.unhurried = plan.unhurried || worked
+        render.Passes.list(mut plan)
+        // Edges with several samples hold their light already. The renderer refuses them together with a pass that changes light.
+        if player.tracing == .Off && plan.samples > 1 { return }
+        // The passes are there when path tracing is off too, and do nothing. If they came and went, the renderer would make its
+        // pictures anew each time, and the light and the smooth edges of the game would begin from nothing, as after a cut.
+        plan.pass(PACE, at: .Prepare, by: .Compute)
+        plan.pass(TRACE, at: .Combine, by: .Compute, reads: ["depth", "surface", "albedo", "energy", "environment"])
+        plan.pass(OVER, at: .Combine, by: .Both, reads: ["hdr", "motion", "depth", "surface"])
+        plan.pass(SHOW, at: .Combine, writes: ["hdr"])
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        match f.name {
+            "paths pace" => {
+                let works = rays.Rays.works()
+                let now = std.sync.Shared.with_mutex(held) { mut s => s.may_measure(g, f, works) }
+                if now {
+                    let room = rays.Rays.room()?
+                    std.sync.Shared.with_mutex(held) { mut s => s.measure(mut g, mut f, room)? }
+                }
+            }
+            "paths" => {
+                let (behind, works) = (rays.Rays.behind(), rays.Rays.works())
+                let turns = std.sync.Shared.with_mutex(held) { mut s => s.look(mut g, mut c, mut f, behind, works)? }
+                if !turns.is_empty() {
+                    let room = rays.Rays.room()?
+                    std.sync.Shared.with_mutex(held) { mut s => s.trace(mut g, mut c, mut f, room, turns)? }
+                }
+            }
+            "paths over" => std.sync.Shared.with_mutex(held) { mut s =>
+                s.compare(mut g, mut c, mut f)?
+                f.unfinished = s.unfinished()
+            }
+            "paths show" => std.sync.Shared.with_mutex(held) { mut s => s.show(mut g, mut c, mut f)? }
+            _ => render.Passes.run(mut g, mut c, mut f)?
+        }
+    }
+}
+
+/// Starts the picture again.
+priv fn State.begin(mut s: State) {
+    s.place = Place {}
+    s.grain = 1.0
+    s.good = false
+    s.finished = false
+    s.began_at = s.frame
+}
+
+/// Whether the next frame casts rays. With `.Always` it does also when the picture is done, because the frame in which something
+/// moves again has to be traced too.
+priv fn State.wants_rays(s: State) -> bool {
+    if s.fog { return false }
+    match s.player.tracing {
+        .Off => false
+        .Always => s.full is .None && s.rays_work
+        .Still => s.watch.still + 1 >= REST && s.behind == 0 && s.rays_work && s.full is .None && !s.is_done()
+    }
+}
+
+/// The picture has all its paths, or no grain that anybody could see.
+priv fn State.is_done(s: State) -> bool { s.finished || s.place.index >= s.player.most }
+
+/// The traced picture is all that shows.
+priv fn State.is_whole(s: State) -> bool { s.lit && s.good && s.fade.share >= 1.0 }
+
+priv fn State.waits_for(s: State) -> str {
+    if s.player.tracing == .Off { return "path tracing is off" }
+    if s.flat { return "the picture shows nothing in 3D" }
+    if s.fog { return "the scene has fog" }
+    if s.full is .Some(_) { return "the graphics card has no room for path tracing at this size" }
+    if !s.rays_work { return "the graphics card has no room for the scene that rays need" }
+    if s.player.tracing == .Still {
+        if !s.watch.why.is_empty() { return s.watch.why.clone() }
+        if s.calm < CALM { return UNSEEN_WHY }
+    }
+    if s.behind == 1 { "rays do not know one model yet" } else if s.behind > 1 { "rays do not know ${s.behind} models yet" } else { "" }
+}
+
+priv fn State.progress(s: State) -> Progress {
+    let pace: f32 = if s.exact || s.player.tracing == .Always { 1.0 } else { s.pace.a_frame() }
+    Progress { samples: s.place.index, grain: s.grain, shown: if s.lit { smooth(s.fade.share) } else { 0.0 }, pace, done: s.is_done() && s.is_whole(), waits_for: s.waits_for() }
+}
+
+/// For whoever saves this picture: what is missing before nobody sees a difference any more, and what helps.
+priv fn State.unfinished(s: State) -> str {
+    if s.player.tracing == .Off || s.is_whole() && (s.is_done() || s.grain <= FEW) { return "" }
+    let waits = s.waits_for()
+    if s.fog || s.full is .Some(_) || !s.rays_work { return "it has the game's own light, because $waits" }
+    // With `.Always` nothing waits for what moves, but the paths begin anew in each frame.
+    let (always, why) = (s.player.tracing == .Always, s.watch.why.clone())
+    if why.is_empty() && waits.is_empty() || always && s.watch.passes { return "path tracing has ${s.place.index} paths of a pixel so far. Run more `--frames`" }
+    if why.is_empty() && s.calm >= CALM || s.watch.passes { return "path tracing waits, because $waits. Run more `--frames`" }
+    "path tracing ${if always { "begins anew in each frame" } else { "waits" }}, because ${if why.is_empty() { waits } else { why }}. The picture needs everything to stand still"
+}
+
+/// The pieces of the picture: `rays.tiles` with one limit for all rays of a path. They lie in rows.
+priv fn pieces(width: u32, height: u32) -> Vec<rays.Tile> { rays.tiles(width, height, PATH_RAYS, rays.MOST_STEPS) }
+
+/// Looks at the frame, and gives the pieces of the picture to do in it.
+priv fn State.look(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, behind: u64, works: bool) -> Vec<Place> needs { gpu.Driver } fails { gpu.Error } {
+    s.busy = false
+    if s.player.tracing == .Off {
+        // Once the last of the picture has faded, nothing of it stays on the card.
+        if !s.lit { s.drop_kit(mut g) }
+        return []
+    }
+    s.frame += 1
+    // While rays do not know every model, a path goes through what is missing. Such paths must not count.
+    let whole = behind == 0 && s.behind == 0
+    s.behind = behind
+    s.rays_work = works
+    let same = s.watch.look(f.view, f.world, s.unseen > 0)
+    if s.unseen > 0 { s.unseen -= 1 }
+    if !same || !whole || s.fog { s.begin() }
+    if !same { s.pace.forget() }
+    if !works || s.fog { return [] }
+    // The driver takes up to a second for these, once. Here the game is still loading, or a menu has just been left. In the
+    // first still moment the game would seem to hang. What is wrong with them shows when they are used.
+    if s.kit is .None {
+        let _ = try f.compute_pipeline(mut g, TRACE) { => paths_cs() }
+        let _ = try f.compute_pipeline(mut g, OVER) { => over_cs() }
+    }
+    // While something moves nothing is made. With two renderers in turns something always does.
+    if s.player.tracing == .Still && !same && !s.fits(g, f) { return [] }
+    if !s.make_kit(mut g, mut c, mut f)? { return [] }
+    let now = gpu.Driver.now_ns()
+    if s.player.tracing == .Still && !s.exact { s.pace.after(now.saturating_sub(s.last_ns).to_f32() / 1e6, s.worked_last) }
+    s.last_ns = now
+    s.worked_last = false
+    if !s.joined || s.is_done() || s.player.tracing == .Still && (!same || behind != 0) { return [] }
+    // The next frame may measure with what this one has drawn.
+    s.seen = .Some(Seen { frame: f.view.frame, maps: maps(mut f) })
+    // What was measured in this frame is a part of its budget.
+    let count = if s.exact || s.player.tracing == .Always { s.order.all } else { s.pace.now() - std.num.min(s.measured, s.pace.now()) }
+    let turns = s.place.take(count, s.order.all, s.player.most)
+    s.busy = !turns.is_empty()
+    s.worked_last = s.busy
+    move turns
+}
+
+/// Whether there is a kit for this size of picture.
+priv fn State.fits(s: State, g: gpu.Gpu, f: render.Frame) -> bool { s.kit is .Some(k) && k.device == g.id() && k.width == f.view.width && k.height == f.view.height }
+
+priv fn State.drop_kit(mut s: State, mut g: gpu.Gpu) needs { gpu.Driver } {
+    let .Some(k) = s.kit else { return }
+    if k.device == g.id() {
+        for b in [k.sums, k.blocks, k.tally] { g.release_buffer(b) }
+        for t in [k.over[0], k.over[1], k.facing[0], k.facing[1]] { g.release_texture(t) }
+    }
+    s.kit = .None
+    s.lit = false
+}
+
+/// Makes the buffers and textures for this size of picture, when there are none. False when the card has no room for them. The
+/// game never asked for more than its own picture, so it goes on with its own light then.
+priv fn State.make_kit(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    let (width, height) = (f.view.width, f.view.height)
+    if s.full is .Some(size) {
+        if size == (g.id(), width, height) { return false }
+        s.full = .None
+    }
+    if s.fits(g, f) { return true }
+    s.drop_kit(mut g)
+    s.begin()
+    s.pace.forget()
+    s.fade = Fade {}
+    s.reading = gpu.Readback.new()
+    s.tally = Tally {}
+    s.asked = false
+    let made = Making {}
+    let done = try made.all(mut g, mut c, mut f, width, height)
+    if done is .Ok(k) {
+        s.kit = .Some(k)
+        let first = pieces(width, height)[0]
+        s.order = Order.of((width + first.width - 1) / first.width, (height + first.height - 1) / first.height)
+        return true
+    }
+    for b in made.buffers { g.release_buffer(b) }
+    for t in made.textures { g.release_texture(t) }
+    if done is .Err(e) {
+        // A card that is gone is the host's to deal with.
+        if g.lost() { fail e.clone() }
+        s.full = .Some((g.id(), width, height))
+        s.note = "Path tracing is off for a picture of $width by $height: the graphics card could not ${e.what} (${e.why}). The game goes on with its own light. A smaller picture needs less"
+    }
+    false
+}
+
+/// What was made so far, so that a failure in the middle can give it back.
+priv struct Making { buffers: Vec<gpu.Buffer> = [], textures: Vec<gpu.Texture> = [] }
+
+priv fn Making.buffer(mut m: Making, mut g: gpu.Gpu, bytes: u32, name: str) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    let b = g.buffer(bytes, gpu.BufferUse { compute_read: true, compute_write: true })?
+    g.name_buffer(b, name)
+    m.buffers.push(b)
+    b
+}
+
+priv fn Making.texture(mut m: Making, mut g: gpu.Gpu, width: u32, height: u32, format: gpu.Format) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let t = g.texture(gpu.TextureSpec { width, height, format, uses: gpu.TextureUse { sampled: true, target: true, compute_write: true } })?
+    g.name_texture(t, "paths over")
+    m.textures.push(t)
+    t
+}
+
+priv fn Making.all(mut m: Making, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, width: u32, height: u32) -> Kit needs { gpu.Driver } fails { gpu.Error } {
+    let bytes = width.to_u64() * height.to_u64() * 16
+    if bytes > 0xF000_0000 { fail gpu.Error { what: "make room for path tracing", why: "that needs $bytes bytes, which is more than one buffer holds" } }
+    let sums = m.buffer(mut g, bytes.to_u32(), "paths sums")?
+    let blocks = m.buffer(mut g, (width + 7) / 8 * ((height + 7) / 8) * 8, "paths blocks")?
+    let tally = m.buffer(mut g, 32, "paths tally")?
+    let (a, b) = (m.texture(mut g, width, height, .Rgba16Float)?, m.texture(mut g, width, height, .Rgba16Float)?)
+    let (x, y) = (m.texture(mut g, width, height, .Rg16Float)?, m.texture(mut g, width, height, .Rg16Float)?)
+    let staging = g.staging(512)?
+    staging.u32s(g, tally, 0, [0u32, 0, 0, 0, 0, 0, 0, 0])
+    staging.flush(g, mut c)
+    g.release_staging(move staging)
+    // The first difference is nothing.
+    for t in [a, b, x, y] { c.render([gpu.ColorTarget { texture: t, clear: .Some([0.0, 0.0, 0.0, 0.0]) }]).end() }
+    let _ = f.compute_pipeline(mut g, TRACE) { => paths_cs() }?
+    let _ = f.compute_pipeline(mut g, OVER) { => over_cs() }?
+    Kit { device: g.id(), width, height, sums, blocks, tally, over: [a, b], facing: [x, y] }
+}
+
+/// Follows a path for each pixel of some pieces.
+priv fn State.trace(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, room: rays.Room, turns: Vec<Place>) needs { gpu.Driver } fails { gpu.Error } {
+    let seen = maps(mut f)
+    s.follow(mut g, mut c, mut f, room, seen, turns)?
+}
+
+/// What the paths read of a frame.
+priv fn maps(mut f: render.Frame) -> [gpu.Sampled; 5] { [f.whole("depth"), f.whole("surface"), f.whole("albedo"), f.sampled("energy"), f.sampled("environment")] }
+
+/// Whether this is the moment to find out what a piece costs: everything has stood still for some frames, rays are there, and
+/// the surfaces of the last frame are still in their textures, because nothing of this frame is drawn yet.
+priv fn State.may_measure(mut s: State, g: gpu.Gpu, f: render.Frame, works: bool) -> bool {
+    s.measured = 0
+    let .Some(k) = s.kit else { return false }
+    let fits = k.device == g.id() && k.width == f.view.width && k.height == f.view.height && f.view.steady
+    let fresh = s.seen is .Some(x) && x.frame + 1 == f.view.frame
+    if s.player.tracing == .Still && !s.exact && works && s.joined && fits && fresh && s.watch.still >= REST { s.measured = std.num.min(s.order.all, s.pace.asks()) }
+    s.measured > 0
+}
+
+/// Traces some pieces in a list of its own and waits for it. That happens in a few frames at the start of each still moment, and
+/// takes some milliseconds in which nobody could notice a frame that comes late.
+priv fn State.measure(mut s: State, mut g: gpu.Gpu, mut f: render.Frame, room: rays.Room) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(seen) = s.seen else { return }
+    // Some that have their turn one after another, as in a frame, so they are the same mixture.
+    let count = s.measured
+    let turns: Vec<Place> = [Place { index: DRY, piece: (s.pace.from_turn() + i) % s.order.all } for i in 0..count]
+    // Whatever the card still has to do is not our time.
+    g.commands()?.submit_and_wait(g)?
+    let begun = gpu.Driver.now_ns()
+    let c = g.commands()?
+    c.compute_floats(0, f.view.numbers())
+    let done = try s.follow(mut g, mut c, mut f, room, seen.maps, turns)
+    let sent = try c.submit_and_wait(g)
+    done?
+    sent?
+    s.pace.learn(count, (gpu.Driver.now_ns() - begun).to_f32() / 1e6, s.order.all)
+}
+
+/// The number of a path that is only there to be measured. The shader follows it and writes nothing.
+const DRY: u32 = 0xFFFF_FFFF
+
+/// Hands the pieces to the card.
+priv fn State.follow(s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, room: rays.Room, seen: [gpu.Sampled; 5], turns: Vec<Place>) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    let x = f.compute_pipeline(mut g, TRACE) { => paths_cs() }?
+    let maps = [seen[0], seen[1], seen[2], seen[3], seen[4], room.colors, room.numbers]
+    let tiles = pieces(f.view.width, f.view.height)
+    // Pieces of one round lie beside each other. The next round adds to the same pixels, so it waits for the first.
+    let at: u64 = 0
+    while at < turns.len() {
+        let p = c.compute([], [k.sums, room.lost, k.blocks])
+        p.bind(x)
+        p.textures(maps)
+        p.buffers([room.scene, room.corners, room.facts, f.world.lights])
+        let round = turns[at].index
+        while at < turns.len() && turns[at].index == round {
+            let t = tiles[s.order.piece(turns[at].piece).to_u64()]
+            let words = t.words()
+            c.compute_uniform(1, [words[0], words[1], words[2], words[3], round, f.view.width, f.world.light_count.to_u32(), s.player.bounces])
+            let (across, down) = t.groups(8)
+            p.dispatch(across, down)
+            at += 1
+        }
+        p.end()
+    }
+}
+
+/// What the card has counted. True when something moves that the game did not place.
+priv fn State.hear(mut s: State, now: Tally, k: Kit) -> bool {
+    let was = s.tally
+    s.tally = now
+    let from_ = s.counted_from
+    s.counted_from = s.asked_at
+    s.asked = false
+    // Frames of the picture before this one say nothing.
+    if from_ < s.began_at { return false }
+    let all = now.looked_at.wrapping_sub(was.looked_at).to_f32()
+    if all > 0.0 {
+        s.grain = now.grainy.wrapping_sub(was.grainy).to_f32() / all
+        if s.place.index >= 32 && now.left.wrapping_sub(was.left).to_f32() <= all * FEW { s.finished = true }
+    }
+    let frames = std.num.max(s.asked_at - from_, 1)
+    // What says itself how far it moved is right to a hair. A distance may seem to change where a leaf is smaller than a pixel.
+    let moves = now.slid.wrapping_sub(was.slid).to_u64() > frames * SLID || now.moved.wrapping_sub(was.moved).to_u64() > frames * few(k.width, k.height)
+    if !moves && s.calm < CALM {
+        s.calm = std.num.min(s.calm + frames.to_u32(), CALM)
+        if s.calm == CALM { s.patience = UNSEEN }
+    }
+    moves
+}
+
+/// Pixels that may move by themselves, for all that is not exact.
+const SLID: u64 = 4
+/// So many may seem to be nearer or farther while nothing moves.
+priv fn few(width: u32, height: u32) -> u64 { std.num.max(width.to_u64() * height.to_u64() / 8192, 16) }
+
+/// Works out the difference to the game's light, or lets the last one fade. That happens when something moves, when path tracing
+/// is switched off, and when the picture has to begin again for another reason.
+priv fn State.compare(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let now_ns = gpu.Driver.now_ns()
+    // Whoever counts frames gets the time of frames. For a player it is the real one, whatever their screen does.
+    let dt = if s.exact { f.view.dt } else { now_ns.saturating_sub(s.shown_ns).to_f32() / 1e9 }
+    s.shown_ns = now_ns
+    let .Some(k) = s.kit else { return }
+    // Nobody waits for the card in a game. In a run that must repeat the frame that hears it must not depend on the card.
+    let told: Option<Vec<u32>> = if !s.exact { s.reading.take(g)? } else if s.asked && s.frame >= s.asked_at + LATER { s.reading.wait(g)? } else { .None }
+    if told is .Some(x) && s.hear(Tally { left: x[0], looked_at: x[1], moved: x[2], grainy: x[3], slid: x[4] }, k) && s.player.tracing == .Still {
+        s.unseen = s.patience
+        s.patience = std.num.min(s.patience * 2, MOST_UNSEEN)
+        s.calm = 0
+        s.begin()
+    }
+    let always = s.player.tracing == .Always && s.full is .None && !s.fog
+    let still = always || s.player.tracing == .Still && s.watch.still > 0 && s.unseen == 0 && !s.fog
+    // What was drawn some frames ago, or before a cut, is of another picture.
+    if s.lit && (s.lit_at + 1 != f.view.frame || !f.view.steady || k.width != f.view.width || k.height != f.view.height) {
+        s.lit = false
+        s.fade = Fade {}
+    }
+    s.good = always && s.place != Place {} || still && !always && (s.good || s.place.index >= 2 && (s.grain <= FEW || s.is_done()))
+    let share = s.fade.step(dt, s.good)
+    if always && s.good {
+        s.fade.share = 1.0
+        share = 1.0
+    }
+    let goes = !s.good && s.lit && share > 0.0
+    // Of a bright day nothing may glow in the night.
+    if goes && s.player.tracing != .Off { share *= s.watch.left }
+    s.lit = s.good || goes || still && s.busy
+    if !s.lit { return }
+    // Whether the other difference is of the frame before this one, so that the two can be compared.
+    let follows = s.lit_at + 1 == f.view.frame
+    s.lit_at = f.view.frame
+    s.turn += 1
+    let x = f.compute_pipeline(mut g, OVER) { => over_cs() }?
+    let tiles = pieces(k.width, k.height)
+    let (now, last) = (s.turn % 2, (s.turn + 1) % 2)
+    let maps = [f.whole("hdr"), f.whole("motion"), f.whole("depth"), f.whole("surface"), gpu.Sampled { texture: k.over[last], sampler: f.sharp }, gpu.Sampled { texture: k.facing[last], sampler: f.sharp }]
+    c.compute_uniform(1, [k.width, k.height, tiles[0].width, tiles[0].height, s.place.index, s.place.piece, if goes { 0 } else if follows { 2 } else { 1 }, share.to_bits(), SHOWS.to_bits(), DONE.to_bits(), s.order.back, s.order.all])
+    let p = c.compute([gpu.TextureWrite { texture: k.over[now] }, gpu.TextureWrite { texture: k.facing[now] }], [k.tally])
+    p.bind(x)
+    p.textures(maps)
+    p.buffers([k.sums, k.blocks])
+    p.dispatch((k.width + 7) / 8, (k.height + 7) / 8)
+    p.end()
+    if !goes && !s.asked {
+        s.reading.ask(g, k.tally, 0, 5)?
+        s.asked = true
+        s.asked_at = s.frame
+    }
+}
+
+/// Adds the difference to the picture.
+priv fn State.show(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = s.kit else { return }
+    if !s.lit { return }
+    let format = f.texture("hdr").format
+    let x = f.pipeline(mut g, SHOW) { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: show_fs(), outputs: [gpu.Output { format, blend: .Add }] } }?
+    let p = f.render(mut c, ["hdr"], "")
+    p.bind(x)
+    p.textures([gpu.Sampled { texture: k.over[s.turn % 2], sampler: f.sharp }])
+    p.draw(3)
+    p.end()
+}

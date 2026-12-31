@@ -1,0 +1,97 @@
+/// A renderer without a window that traces one scene.
+namespace paths_check
+
+pub linear struct Bench {
+    platform: platform.Platform
+    gpu: gpu.Gpu
+    renderer: render.Renderer
+}
+
+pub fn Bench.open(backend: platform.Backend, debug: bool = false) -> Bench needs { platform.Plain } fails { gpu.Error } {
+    let p = platform.start(video: true) catch { platform.Error { what, why } => fail gpu.Error { what, why } }
+    errdefer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: debug) catch { platform.Error { what, why } => fail gpu.Error { what, why } }
+    errdefer g.close()
+    let r = render.Renderer.open(mut g)?
+    Bench { platform: move p, gpu: move g, renderer: move r }
+}
+
+/// Closes everything, and gives what the validation layer had to say.
+pub fn Bench.close(move b: Bench) -> Vec<str> needs { platform.Plain } {
+    let Bench { platform: p, gpu: g, renderer: r } = move b
+    r.close(g)
+    let said = p.complaints()
+    g.close()
+    platform.stop(move p)
+    said
+}
+
+/// Closes everything.
+pub fn Bench.shut(move b: Bench) needs { platform.Plain } { let _ = b.close() }
+
+pub fn Bench.load(mut b: Bench, a: Adopted) needs { platform.Plain } fails { gpu.Error } { for m in a.models { if !b.renderer.has_model(m.path) { b.renderer.add_model(mut b.gpu, m.path, m.model)? } } }
+
+/// Draws one frame, shifted by a part of a pixel as antialiasing does.
+pub fn Bench.draw(mut b: Bench, s: sack.Scene, to: gpu.Texture, jitter: bool = true) needs { platform.Plain, render.Passes } fails { gpu.Error } {
+    let turn = b.renderer.frame.view.frame % 64 + 1
+    b.renderer.time += 1.0 / 60.0
+    b.renderer.jitter = if jitter { math.Vec2.new((halton(turn, 2) - 0.5) / to.width.to_f32(), (halton(turn, 3) - 0.5) / to.height.to_f32()) } else { math.Vec2.ZERO }
+    let c = b.gpu.commands()?
+    let drawn = try b.renderer.draw(mut b.gpu, mut c, s, to)
+    let sent = try c.submit()
+    drawn?
+    sent?
+}
+
+/// What `hdr` holds, in nits, `small` pixels wide.
+pub fn Bench.light(mut b: Bench, s: sack.Scene, small: u32) -> reference.Picture needs { platform.Plain } fails { gpu.Error } {
+    let .Some(x) = b.renderer.texture("hdr") else { fail gpu.Error { what: "read the light", why: "the frame has no `hdr`" } }
+    scaled(shrink(b.gpu.read_texture(x)?, x.width, x.height, std.num.max(x.width / small, 1)), 1.0 / s.exposure)
+}
+
+pub fn Bench.target(mut b: Bench, width: u32, height: u32) -> gpu.Texture needs { platform.Plain } fails { gpu.Error } { b.gpu.texture(gpu.TextureSpec { width, height, uses: gpu.TextureUse { sampled: true, target: true } })? }
+
+/// One picture of the path tracer: two runs and their mean.
+/// `lamps` says which pixels show a lamp itself. The path tracer draws panels and balls of light, and the engine does not.
+pub struct Truth { pub first: reference.Picture, pub second: reference.Picture, pub mean: reference.Picture, pub lamps: Vec<bool> }
+
+/// Puts the truth in the place of the pixels that show a lamp, and of their neighbours, so that they do not count.
+pub fn Truth.without_lamps(t: Truth, mut p: reference.Picture) {
+    let (w, h) = (p.width, p.height)
+    for y in 0..h { for x in 0..w {
+        let near = false
+        for dy in 0..3u64 { for dx in 0..3u64 { if x + dx >= 1 && y + dy >= 1 && x + dx - 1 < w && y + dy - 1 < h && t.lamps[(y + dy - 1) * w + x + dx - 1] { near = true } } }
+        if near { p.pixels[y * w + x] = t.mean.pixels[y * w + x] }
+    } }
+}
+
+pub fn truth_of(folder: str, scene: str, s: reference.Scene) -> Truth needs { std.sys.Fs } fails { std.sys.IoError, reference.BadPicture } {
+    let first = reference.Picture.from_pfm(std.sys.Fs.read("$folder/a/$scene.pfm")?)?
+    let second = reference.Picture.from_pfm(std.sys.Fs.read("$folder/b/$scene.pfm")?)?
+    let mean = reference.Picture { width: first.width, height: first.height, pixels: [first.pixels[i].add(second.pixels[i]).scale(0.5) for i in 0..first.pixels.len()] }
+    let lamps: Vec<bool> = Vec.filled(mean.pixels.len(), false)
+    if s.lights.any({ l => l is .Rect(_) | .Ball(_) }) {
+        // A lamp is far brighter than what it lights, and has no grain, so both runs show the same.
+        let usual = mean_of(mean).to_f32()
+        for i in 0..lamps.len() {
+            let (a, b) = (first.pixels[i].y, second.pixels[i].y)
+            lamps[i] = a > usual * 4.0 && (a - b).abs() < a * 0.001
+        }
+    }
+    Truth { first: move first, second: move second, mean: move mean, lamps }
+}
+
+/// The mean light of a picture, and how far two are apart as a share of it.
+pub fn mean_of(p: reference.Picture) -> f64 {
+    let sum = 0.0
+    for c in p.pixels { sum += (c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722).to_f64() }
+    sum / p.pixels.len().to_f64()
+}
+
+/// Pictures of one size side by side, each pixel enlarged.
+pub fn strip(all: Vec<reference.Picture>, by: u64) -> reference.Picture {
+    let (w, h) = (all[0].width * by, all[0].height * by)
+    let out = reference.Picture.filled(w * all.len(), h, math.Vec3.ZERO)
+    for i in 0..all.len() { for y in 0..h { for x in 0..w { out.pixels[y * w * all.len() + i * w + x] = all[i].at(x / by, y / by) } } }
+    out
+}

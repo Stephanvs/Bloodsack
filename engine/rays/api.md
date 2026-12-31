@@ -61,7 +61,9 @@ pub const TOP_NODES: u64 = 16386
 pub struct Placed {
     /// What `Scene.add` gave.
     pub shape: u64
-    /// The top three rows of the matrix from the shape to the world. It may turn, move, scale and stretch.
+    /// The top three rows of the matrix from the shape to the world. It may turn, move, scale, stretch and mirror. One that
+    /// makes the shape flat gets a thickness that nobody sees, half a millimetre at most. One that leaves a line or a point has
+    /// nothing that a ray could meet.
     pub rows: [f32; 12]
     /// The same one frame ago. A thing that is new stands still.
     pub last: Option<[f32; 12]> = .None
@@ -305,10 +307,20 @@ pub fn Tile.cost(t: Tile, rays: u32 = 1) -> u64
 pub service Rays {
     /// Says that this picture casts rays. Call it in `list`, before `render.Passes.list`. Rays are ready from `.Surface` on.
     fn join(mut plan: render.Plan);
+    /// Says that a later picture may cast rays, and this one does not. Models then get their trees bit by bit, and nothing
+    /// else is done. Call it in `list` too, in the place of `join`.
+    fn expect(mut plan: render.Plan);
+    /// How many models rays cannot meet yet, because they are on their way or have no tree.
+    fn behind() -> u64;
+    /// False when the graphics card had no room for the scene that rays need. `problems` says more, and `room` fails. Whoever
+    /// can do without rays asks this first.
+    fn works() -> bool;
     /// What to bind for `rays.slangh`. Call it in `run`.
     fn room() -> Room fails { gpu.Error };
     /// Who answers rays in this picture. A pass need not ask: the hits are the same.
     fn by() -> By;
+    /// Says how rays are answered from now on. A game that is content with `Options {}` need not call it.
+    fn set_options(how: Options);
     /// Adds a shape that the renderer does not know, and gives its number. The renderer's own models come by themselves.
     fn add_shape(move shape: Shape) -> u64;
     fn add_surface(surface: Surface) -> u32;
@@ -342,8 +354,9 @@ pub struct Options {
     pub picture_bytes: u64 = 268435456
 }
 
-/// Answers rays. Name it after `platform.Native` and before the layers that cast rays. It does nothing until one of them asks.
-pub layer Tracing(how: Options): render.Passes, Rays needs { render.Passes, gpu.Driver }
+/// Answers rays. `platform.Native` holds it. Until a layer asks, its pass does nothing: it makes no buffer, no pipeline and no
+/// tree.
+pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver }
 ```
 
 ## `tree.blood`: Trees of boxes, so that a ray meets a few triangles instead of all

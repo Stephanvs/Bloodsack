@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 111
+The engine's own GPU contract. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 112
 functions of the package, in the namespace `gpu`.
 
 | File | What it holds |
@@ -792,6 +792,10 @@ pub fn Readback.ask(mut r: Readback, g: Gpu, b: Buffer, first: u32, count: u32) 
 
 /// The words, once they have arrived. `.None` while they are on their way, and when nobody asked.
 pub fn Readback.take(mut r: Readback, g: Gpu) -> Option<Vec<u32>> needs { Driver } fails { Error }
+
+/// The words of the last `ask`, and waits for them when they are not there yet. For a run that has to give the same result on
+/// every computer: it asks in some frames and takes the answer a fixed number of frames later. `.None` when nobody asked.
+pub fn Readback.wait(mut r: Readback, g: Gpu) -> Option<Vec<u32>> needs { Driver } fails { Error }
 
 /// Frees what a running download took. It waits for the GPU when there is one.
 pub fn Readback.close(move r: Readback, g: Gpu) needs { Driver }

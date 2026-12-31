@@ -1,0 +1,104 @@
+/// What the layer costs a game that casts no rays.
+namespace rays
+
+@derive(Copy, Eq)
+priv enum Says { Nothing, Later, Now }
+
+/// Says the same about rays in every frame.
+priv layer Asking(what: Says): render.Passes needs { render.Passes, Rays } {
+    fn list(mut plan: render.Plan) {
+        match what { .Nothing => {}, .Later => Rays.expect(mut plan), .Now => Rays.join(mut plan) }
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+/// Draws some frames of a small scene, in which a thing moves, and makes a buffer at the end. The simulator numbers everything
+/// that is made in one row: buffers, textures, pipelines, lists and passes. So that buffer tells how much was made before it.
+priv fn last_buffer(frames: u64) -> gpu.Buffer needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    let g = gpu.simulated()
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let to = g.texture(gpu.TextureSpec { width: 160, height: 90, uses: gpu.TextureUse { sampled: true, target: true } })?
+    for i in 0..frames {
+        let s = sack.Scene.new()
+        s.model(sack.GROUND, sack.Transform3 {}, key: 1)
+        s.model(sack.BOX, sack.Transform3 { pos: math.Vec3.new(i.to_f32(), 0.0, 0.0) }, key: 2)
+        s.light(sack.Light { form: .Sun, intensity: 3.0 }, sack.Transform3 { rotation: math.Quat.from_rotation_x(-1.0) })
+        let c = g.commands()?
+        let drawn = try r.draw(mut g, mut c, s, to)
+        let sent = try c.submit()
+        drawn?
+        sent?
+        // From the second frame on every frame follows the one before. The pass that waits for rays is no cut.
+        assert r.frame.view.steady == (i > 0)
+    }
+    let last = g.buffer(16, gpu.BufferUse { compute_read: true })?
+    r.close(g)
+    last
+}
+
+/// How many things were made before this buffer: as many as it takes to get the same one.
+priv fn count_of(b: gpu.Buffer) -> u64 fails { gpu.Error } {
+    provide { gpu.Sim } {
+        let g = gpu.simulated()
+        defer g.close()
+        for i in 0..100000u64 { if g.buffer(16, gpu.BufferUse { compute_read: true })? == b { return i } }
+        0
+    }
+}
+
+priv fn made(what: Says, frames: u64) -> u64 fails { gpu.Error } {
+    let last: gpu.Buffer = provide { gpu.Sim, render.Engine, Tracing, Asking(what) } { last_buffer(frames)? }
+    count_of(last)?
+}
+
+test "until a layer asks for rays, nothing is made and nothing is done" {
+    let alone: gpu.Buffer = provide { gpu.Sim, render.Engine } { last_buffer(20)? }
+    let without = count_of(alone)?
+    assert without > 20 && made(.Nothing, 20)? == without
+    // A layer that may ask later has the trees made, and after that a frame costs nothing.
+    let a_frame = (without - made(.Nothing, 10)?) / 10
+    let (early, late) = (made(.Later, 10)?, made(.Later, 20)?)
+    assert early > made(.Nothing, 10)? && late - early == a_frame * 10
+    // One that asks now pays in every frame.
+    assert made(.Now, 20)? - made(.Now, 10)? > a_frame * 10
+}
+
+/// Takes the models that have just arrived, as `engine/light` does, in a pass that it lists before anybody inside.
+priv layer Greedy: render.Passes needs { render.Passes, Rays } {
+    fn list(mut plan: render.Plan) {
+        if plan.space { plan.pass("greedy", at: .Prepare, by: .Compute) }
+        Rays.expect(mut plan)
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "greedy" { return render.Passes.run(mut g, mut c, mut f)? }
+        for x in move std.mem.take(mut f.world.arrived) { f.world.give_back(move x.packed) }
+    }
+}
+
+test "models that arrive are known at once, although another layer takes them too" {
+    provide { gpu.Sim, render.Engine, Tracing, Greedy } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let to = g.texture(gpu.TextureSpec { width: 160, height: 90, uses: gpu.TextureUse { sampled: true, target: true } })?
+        for turn in 0..3u32 {
+            // Eight at a time, also while the game runs.
+            for i in 0..8u32 { r.add_model(mut g, "box $turn $i", render.Model.box())? }
+            let s = sack.Scene.new()
+            s.model(sack.Model { path: "box $turn 0" }, sack.Transform3 {}, key: 1)
+            for _ in 0..2u32 {
+                let c = g.commands()?
+                let drawn = try r.draw(mut g, mut c, s, to)
+                let sent = try c.submit()
+                drawn?
+                sent?
+            }
+            // The few that the renderer itself brings came before the first frame, and are read back.
+            if turn > 0 { assert Rays.behind() == 0 }
+        }
+        r.close(g)
+    }
+}

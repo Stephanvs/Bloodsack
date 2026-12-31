@@ -51,6 +51,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/soft/`](engine/soft/package.blood) ([list](engine/soft/api.md)) | Cloth, ropes, jelly and tyres, which bend, tear and push back on what they touch. A module in the namespace `soft` |
 | [`engine/gpu/`](engine/gpu/package.blood) ([list](engine/gpu/api.md)) | The engine's own GPU contract, with a simulator for tests and a checker that explains each mistake. Namespace `gpu` |
 | [`engine/rays/`](engine/rays/package.blood) ([list](engine/rays/api.md)) | One scene for rays, in compute shaders on any card: shadows, mirrors, bounced light. Namespace `rays` |
+| [`engine/paths/`](engine/paths/package.blood) ([list](engine/paths/api.md)) | Path traced pictures while a game stands still, switched on with one line. Namespace `paths` |
 | [`engine/render/`](engine/render/package.blood) ([list](engine/render/api.md)) | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
 | [`engine/light/`](engine/light/package.blood) ([list](engine/light/api.md)) | Light that follows whatever moves: many soft lamps, and light that bounces. Namespace `light` |
 | [`engine/lens/`](engine/lens/package.blood) ([list](engine/lens/api.md)) | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
@@ -93,6 +94,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/magpies/` | A game for two to four people at one screen, to copy from: joining, a colour and a hint for each, rumble for one, a score. [`magpies.png`](examples/magpies/pictures/magpies.png) shows it |
 | `examples/nav_check/` | Guards that patrol and chase a thief, and the measures of `engine/nav` |
 | `examples/rays_check/` | Compares rays with a search through every triangle and with what the renderer draws, and measures them |
+| `examples/paths_check/` | A small game with path tracing. Compares its light with sums by hand and with the reference path tracer, and measures it |
 | `examples/phys3_check/` | A small 3D physics game, and the scenes that measure `engine/phys3` |
 | `examples/soft_check/` | A flag, a crate on a rope and a hero with a cape, and the measures of `engine/soft`. [`pictures/soft.png`](examples/soft_check/pictures/soft.png) shows them |
 | `examples/gallery/`, `examples/gallery_cli/` | Draws the renderer's test scenes, scores them against the path tracer, measures them, and adds passes of its own |

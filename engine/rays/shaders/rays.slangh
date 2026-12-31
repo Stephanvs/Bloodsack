@@ -222,7 +222,7 @@ Hit rays_nothing(Ray r)
 }
 
 #ifdef RAYS_HARDWARE
-Hit rays_walk(Ray r, bool any_)
+Hit rays_walk(Ray r, bool any_, inout uint step)
 {
     Hit h = rays_nothing(r);
     if (!rays_sound(r)) return h;
@@ -233,6 +233,8 @@ Hit rays_walk(Ray r, bool any_)
     d.TMax = r.far;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(rays_scene, any_ ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, r.meets, d);
+    // The card does not tell what a ray costs it. This is about what one in a scene of some size does.
+    step += 32;
     // Each turn is a cut-out or a pane that has to be asked. What is solid never comes here.
     uint asked = 0, asks = min(r.asks, RAYS_MOST_ASKS);
     [loop] while (q.Proceed()) {
@@ -266,7 +268,7 @@ bool rays_astray(uint kid, uint node) { return (kid & RAYS_LEAF) == 0 && kid <= 
 // Walks the tree of things and the tree of each shape with one stack. A ray turns into a shape's own space on the way in,
 // and `far` means the same there. The outer loop opens nodes, and the inner one works through what is no node. Both count the
 // same steps, so together they end at the limit, whatever a tree says.
-Hit rays_walk(Ray r, bool any_)
+Hit rays_walk(Ray r, bool any_, inout uint step)
 {
     uint stack[RAYS_STACK];
     stack[0] = RAYS_NOBODY;
@@ -276,7 +278,7 @@ Hit rays_walk(Ray r, bool any_)
     // How many things, nodes and triangles there are. Nothing outside the buffers is ever read, whatever a tree says.
     uint4 head = rays_facts[0];
     float3 o = r.from_, d = r.way, over = rays_over(r.way);
-    uint inside = RAYS_NOBODY, asks_from = 0, next = 0, asked = 0, step = 0;
+    uint inside = RAYS_NOBODY, asks_from = 0, next = 0, asked = 0;
     uint steps = min(r.steps, RAYS_MOST_STEPS), asks = min(r.asks, RAYS_MOST_ASKS);
     [loop] while (step < steps) {
         step++;
@@ -376,11 +378,24 @@ Hit rays_watched(Hit h) { if (h.lost != 0) InterlockedAdd(rays_lost[h.lost - 1],
 Hit rays_watched(Hit h) { return h; }
 #endif
 
+// The steps that all rays of this thread have taken so far. A pass that casts several rays for a pixel, one after another,
+// gives each of them what is left of one limit: `r.steps = most - min(steps_taken(), most)`.
+static uint rays_spent = 0;
+uint steps_taken() { return rays_spent; }
+
+Hit rays_cast(Ray r, bool any_)
+{
+    uint step = 0;
+    Hit h = rays_walk(r, any_, step);
+    rays_spent += step;
+    return rays_watched(h);
+}
+
 // The nearest thing on a ray.
-Hit trace_closest(Ray r) { return rays_watched(rays_walk(r, false)); }
+Hit trace_closest(Ray r) { return rays_cast(r, false); }
 
 // Whether anything is on a ray. Faster than the nearest one, for shadows.
-bool trace_any(Ray r) { return met(rays_watched(rays_walk(r, true))); }
+bool trace_any(Ray r) { return met(rays_cast(r, true)); }
 
 // The side of a triangle that the ray met, in the world.
 float3 rays_flat_normal(Ray r, Hit h)
@@ -425,8 +440,11 @@ Found surface_at(Ray r, Hit h)
     f.surface = asuint(rays_corners[h.tri * 3].w);
     f.kind = more.y;
     f.unlit = (more.z & 1) != 0;
-    float3 n = unfold(rays_half(b.z)) * share.x + unfold(rays_half(b.w)) * share.y + unfold(rays_half(c.x)) * share.z;
-    n = normalize(rays_turn_normal(thing, n)) * (h.back ? -1 : 1);
+    // Each corner turns by itself and then they mix, as in the renderer. In a stretched thing the other way round is not the same.
+    float3 n = normalize(rays_turn_normal(thing, unfold(rays_half(b.z)))) * share.x;
+    n += normalize(rays_turn_normal(thing, unfold(rays_half(b.w)))) * share.y;
+    n += normalize(rays_turn_normal(thing, unfold(rays_half(c.x)))) * share.z;
+    n = normalize(n) * (h.back ? -1 : 1);
     if (layers.w != RAYS_NOBODY) {
         float4 t0 = float4(rays_half(c.y), rays_half(c.z)), t1 = float4(rays_half(c.w), rays_half(d.x)), t2 = float4(rays_half(d.y), rays_half(d.z));
         float3 t = rays_turn(thing + 3, t0.xyz * share.x + t1.xyz * share.y + t2.xyz * share.z);
@@ -437,7 +455,9 @@ Found surface_at(Ray r, Hit h)
             f.roughness = widened(f.roughness, bump, numbers.z);
             bump.xy *= numbers.z;
             t = normalize(t);
-            n = normalize(t * bump.x + cross(n, t) * (t0.w < 0 ? -1 : 1) * (h.back ? -1 : 1) * bump.y + n * bump.z);
+            // The third way of the picture turns over with a mirrored corner, on the back, and in a mirrored thing.
+            float hand = (t0.w < 0 ? -1 : 1) * (h.back ? -1 : 1) * (rays_facts[thing + 11].w == 1 ? -1 : 1);
+            n = normalize(t * bump.x + cross(n, t) * hand * bump.y + n * bump.z);
         }
     }
     // A normal can turn away from the eye that sees it.
