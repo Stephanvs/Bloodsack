@@ -21,6 +21,8 @@ functions of the package, in the namespace `vulkan`.
 /// What the backend calls. `Loaded` hands it to the loader, and `pretend_tests.blood` has a card in memory in its place,
 /// because Blood lets no layer stand in for a C library.
 pub service Vk {
+    /// Loads the Vulkan entry points. A simulated driver supplies its own and needs no system loader.
+    fn load() -> bool;
     fn instance_version(mut out: u32) -> i32;
     fn count_layers(mut n: u32, none: u64) -> i32;
     fn list_layers(mut n: u32, mut out: [LayerProperties]) -> i32;
@@ -133,7 +135,7 @@ pub service Vk {
 }
 
 /// The real one.
-pub layer Loaded: Vk needs { Exports }
+pub layer Loaded: Vk needs { Exports, System }
 
 /// The same functions under their C names. Only `Loaded` calls them.
 pub extern service Exports {
