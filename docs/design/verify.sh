@@ -289,6 +289,8 @@ fi
 
 if selected platform && [ "$(uname -s)" = Linux ]; then
 	if [ -f engine/platform/vendor/sdl3/linux-static/lib/libSDL3.a ] && [ -n "${DISPLAY:-}" ]; then
+		export XDG_DATA_HOME="$jobs/data"
+		mkdir -p "$XDG_DATA_HOME"
 		start platform python3 docs/design/test_coverage.py linux-native
 		finish platform
 		start platform-games python3 tools/platform/games.py "$jobs/pictures" --window
