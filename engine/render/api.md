@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 182
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 183
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -270,6 +270,11 @@ pub struct Dusk {
     pub pixel: f32 = 0.0
     /// The scene's time in seconds, by which flags wave.
     pub now: f64 = 0.0
+    /// The scene asks for a diffuse bounce, and the images needed to draw its reflectors.
+    pub bounce2: bool = false
+    /// The finite share that casting surfaces reflect, from 0 to 1.
+    pub reflects2: f32 = 0.6
+    pub pictures: Vec<gpu.Texture> = []
 }
 
 /// A part of the picture with a camera of its own.
@@ -305,6 +310,9 @@ pub struct LitBy {
 /// Draws one thing that throws a shadow, as solid as it is in the picture. The middle of its picture is at `at`, in pixels, and a unit of
 /// the world is `zoom` pixels. `smooth` is that of the picture, or a shadow would have another edge than the thing.
 pub fn Flat.shadow(mut f: Flat, d: sack.Draw2, image: Option<gpu.Texture>, at: math.Vec2, zoom: f32, smooth: bool, now: f64 = 0.0)
+
+/// A casting surface in its own colour, for diffuse light transport. An outline and the ink of a flash are no new surface.
+pub fn Flat.reflector(mut f: Flat, d: sack.Draw2, image: Option<gpu.Texture>, at: math.Vec2, zoom: f32, smooth: bool, now: f64, pictures: [gpu.Texture])
 ```
 
 ## `font.blood`: A font drawn with strokes, made for this engine, covering printable ASCII
@@ -908,6 +916,8 @@ pub struct Plan {
     /// one looks at all of it, and none in 3D or in full daylight. A layer that works out their light makes `FLAT_LIGHT` then. It may go on to
     /// list its passes for a while after that, so that their textures stay. `Frame.dusk` has no part then, and they draw nothing.
     pub dusk: Vec<[u32; 4]> = []
+    /// A flat scene asks for one diffuse bounce from its casting surfaces.
+    pub bounce2: bool = false
     /// The size of the picture in pixels.
     pub width: u32 = 1280
     pub height: u32 = 720

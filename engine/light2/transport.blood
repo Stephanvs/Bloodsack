@@ -1,0 +1,245 @@
+/// Light that travels between the diffuse sources of a flat scene. The formulas follow Freeman, Sannikov and Margel,
+/// "Holographic Radiance Cascades for 2D Global Illumination", 2025, equations 14 to 21. No frame history is used.
+namespace light2
+
+/// A square of cells for diffuse light transport. Each source sends RGB light per unit distance, and `takes` is extinction per cell.
+/// `origin` is the world grid coordinate of its first cell. Keeping this coordinate makes the probes stay in the world when a camera moves.
+pub struct BounceField {
+    pub side: u32
+    pub origin: [i64; 2] = [0, 0]
+    pub sends: Vec<f32>
+    pub takes: Vec<f32>
+}
+
+/// Bounced light as RGB for each cell, by the same cascades as the card. Empty for an invalid side or array length.
+/// A tool may use up to 1024 cells on a side. This is slow and belongs to a picture, never a fixed step.
+pub fn bounce_by_hand(field: BounceField, smooth: bool = true) -> Vec<f32> {
+    let n = field.side.to_u64()
+    if n < 8 || n > 1024 || (n & (n - 1)) != 0 || field.sends.len() != n * n * 3 || field.takes.len() != n * n { return [] }
+    let out: Vec<f32> = Vec.filled(n * n * 3, 0.0)
+    for channel in 0..3u64 {
+        let f = Field { n, origin: field.origin, sends: [field.sends[i * 3 + channel] for i in 0..n * n], takes: field.takes.clone() }
+        let light = cascades(f, smooth)
+        for i in 0..n * n { out[i * 3 + channel] = light[i] }
+    }
+    out
+}
+
+
+
+/// What light meets: how much each cell sends out along one cell of way, and how much it takes away.
+struct Field { n: u64, sends: Vec<f32>, takes: Vec<f32>, origin: [i64; 2] = [0, 0] }
+
+/// Light along a way, and the share of what is behind it that comes through.
+@derive(Copy)
+struct Ray { light: f32, through: f32 }
+
+@inline
+fn Ray.then(a: Ray, b: Ray) -> Ray { Ray { light: a.light + a.through * b.light, through: a.through * b.through } }
+
+/// Follows a way cell by cell. Lengths are cells, and places are from the corner of the grid.
+fn Field.trace(f: Field, x0: f32, y0: f32, x1: f32, y1: f32) -> Ray {
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let long = std.f32.sqrt(dx * dx + dy * dy)
+    let out = Ray { light: 0.0, through: 1.0 }
+    if long <= 0.0 { return out }
+    let n = f.n.to_f32()
+    let (sx, sy) = (if dx > 0.0 { 1.0f32 } else { -1.0 }, if dy > 0.0 { 1.0f32 } else { -1.0 })
+    let (i, j) = (std.f32.floor(x0 + dx * 1e-6), std.f32.floor(y0 + dy * 1e-6))
+    let far = 1.0e9f32
+    let tx = if dx.abs() < 1e-9 { far } else { ((if sx > 0.0 { i + 1.0 } else { i }) - x0) / dx }
+    let ty = if dy.abs() < 1e-9 { far } else { ((if sy > 0.0 { j + 1.0 } else { j }) - y0) / dy }
+    let (ax, ay) = (if dx.abs() < 1e-9 { far } else { 1.0 / dx.abs() }, if dy.abs() < 1e-9 { far } else { 1.0 / dy.abs() })
+    let t = 0.0f32
+    while t < 1.0 && out.through > 0.00001 {
+        let next = std.num.min(std.num.min(tx, ty), 1.0)
+        if i >= 0.0 && j >= 0.0 && i < n && j < n && next > t {
+            let at = j.to_u64() * f.n + i.to_u64()
+            let d = (next - t) * long
+            let k = f.takes[at]
+            let left = std.f32.exp(-k * d)
+            out.light += out.through * f.sends[at] * (if k > 1e-6 { (1.0 - left) / k } else { d })
+            out.through *= left
+        }
+        t = next
+        if tx <= ty {
+            tx += ax
+            i += sx
+        } else {
+            ty += ay
+            j += sy
+        }
+    }
+    out
+}
+
+/// The mean light from all around at the middle of a cell, by many ways.
+fn Field.exact(f: Field, x: u64, y: u64, ways: u64) -> f32 {
+    let sum = 0.0f64
+    let far = f.n.to_f32() * 1.5
+    let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+    for k in 0..ways {
+        let a = (k.to_f32() + 0.5) / ways.to_f32() * 6.2831855
+        sum += f.trace(px, py, px + std.f32.cos(a) * far, py + std.f32.sin(a) * far).light.to_f64()
+    }
+    (sum / ways.to_f64()).to_f32()
+}
+
+/// The same field seen after a quarter turn: what was up is now right.
+fn Field.turned(f: Field) -> Field {
+    let (a, b): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(f.n * f.n), Vec.with_capacity(f.n * f.n))
+    for y in 0..f.n { for x in 0..f.n {
+        let at = x * f.n + (f.n - 1 - y)
+        a.push(f.sends[at])
+        b.push(f.takes[at])
+    } }
+    Field { n: f.n, sends: a, takes: b, origin: [f.origin[1], -f.origin[0] - f.n.to_i64()] }
+}
+
+/// One cascade of rays: from each probe `(x << level, y)` those to `(+ (1 << level), + 2k - (1 << level))`.
+struct Rays { level: u32, first: i64, across: u64, ways: u64, all_: Vec<Ray> }
+
+@inline
+fn Rays.at(r: Rays, f: Field, x: i64, y: i64, k: u64) -> Ray {
+    let (a, b) = (x - r.first, y - f.origin[1])
+    if a < 0 || a >= r.across.to_i64() || b < 0 || b >= f.n.to_i64() { return Ray { light: 0.0, through: 1.0 } }
+    r.all_[(b.to_u64() * r.across + a.to_u64()) * r.ways + k]
+}
+
+/// The first global probe column and how many columns cover the field, including the empty end.
+fn columns(f: Field, l: u32) -> (i64, u64) {
+    let step = 1i64 << l.to_i64()
+    let first = std.i64.div_floor(f.origin[0], step)
+    (first, (-std.i64.div_floor(-f.origin[0] - f.n.to_i64(), step) - first + 1).to_u64())
+}
+
+/// The way of ray `k` up or down.
+@inline
+fn up_of(level: u32, k: u64) -> i64 { 2 * k.to_i64() - (1i64 << level.to_i64()) }
+
+/// Half an angle more or less: where the edges of a cone go.
+fn angle_of(level: u32, twice_k: i64) -> f32 {
+    // `twice_k` is two times the number of a ray, so that the middle between two rays has one too.
+    let wide = (1i64 << level.to_i64()).to_f32()
+    std.f32.atan2(twice_k.to_f32() - wide, wide)
+}
+
+@inline
+fn from_above(above: [f32], first: i64, over: u64, f: Field, cones: u64, x: i64, y: i64, j: u64) -> f32 {
+    let (a, b) = (x - first, y - f.origin[1])
+    if above.is_empty() || a < 0 || a >= over.to_i64() || b < 0 || b >= f.n.to_i64() { 0.0 } else { above[(b.to_u64() * over + a.to_u64()) * 2 * cones + j] }
+}
+
+/// The light that comes from the right, within an eighth of a turn up and down, for each cell.
+fn quadrant(f: Field, levels: u32, traced: u32) -> Vec<f32> {
+    let n = f.n
+    let rays: Vec<Rays> = []
+    for l in 0..levels + 1 {
+        let (first, across) = columns(f, l)
+        let ways = (1u64 << l.to_u64()) + 1
+        let r = Rays { level: l, first, across, ways, all_: Vec.with_capacity(across * n * ways) }
+        let step = 1u64 << l.to_u64()
+        for y in 0..n {
+            for x in 0..across {
+                let (gx, gy) = (first + x.to_i64(), f.origin[1] + y.to_i64())
+                for k in 0..ways {
+                    if l < traced {
+                        let (px, py) = ((gx * step.to_i64() - f.origin[0]).to_f32() + 0.5, y.to_f32() + 0.5)
+                        r.all_.push(f.trace(px, py, px + step.to_f32(), py + up_of(l, k).to_f32()))
+                        continue
+                    }
+                    let last = rays[(l - 1).to_u64()]
+                    if k % 2 == 0 {
+                        let h = k / 2
+                        r.all_.push(last.at(f, 2 * gx, gy, h).then(last.at(f, 2 * gx + 1, gy + up_of(l - 1, h), h)))
+                    } else {
+                        let (a, b) = (k / 2, k / 2 + 1)
+                        let one = last.at(f, 2 * gx, gy, a).then(last.at(f, 2 * gx + 1, gy + up_of(l - 1, a), b))
+                        let two = last.at(f, 2 * gx, gy, b).then(last.at(f, 2 * gx + 1, gy + up_of(l - 1, b), a))
+                        r.all_.push(Ray { light: 0.5 * (one.light + two.light), through: 0.5 * (one.through + two.through) })
+                    }
+                }
+            }
+        }
+        rays.push(r)
+    }
+    // From the widest cascade down. Beyond it there is nothing.
+    let above: Vec<f32> = []
+    let l = levels
+    while l > 0 {
+        l -= 1
+        let (first, across) = columns(f, l)
+        let (over_first, over) = columns(f, l + 1)
+        let cones = 1u64 << l.to_u64()
+        let step = 1i64 << l.to_i64()
+        let here: Vec<f32> = Vec.with_capacity(across * n * cones)
+        let size: Vec<f32> = [angle_of(l + 1, 2 * (j.to_i64() + 1)) - angle_of(l + 1, 2 * j.to_i64()) for j in 0..2 * cones]
+        for y in 0..n {
+            for x in 0..across {
+                let (gx, gy) = (first + x.to_i64(), f.origin[1] + y.to_i64())
+                for i in 0..cones {
+                    let sum = 0.0f32
+                    for s in 0..2u64 {
+                        // The edge of the cone, and the narrower cone of the next cascade beside it.
+                        let (k, j) = (i + s, 2 * i + s)
+                        let up = 2 * k.to_i64() - step
+                        if gx % 2 != 0 {
+                            let r = rays[l.to_u64()].at(f, gx, gy, k)
+                            sum += size[j] * r.light + r.through * from_above(above, over_first, over, f, cones, (gx + 1) / 2, gy + up, j)
+                        } else {
+                            let near = from_above(above, over_first, over, f, cones, gx / 2, gy, j)
+                            let r = rays[(l + 1).to_u64()].at(f, gx / 2, gy, 2 * k)
+                            sum += 0.5 * (near + size[j] * r.light + r.through * from_above(above, over_first, over, f, cones, gx / 2 + 1, gy + 2 * up, j))
+                        }
+                    }
+                    here.push(sum)
+                }
+            }
+        }
+        above = here
+    }
+    above
+}
+
+/// The mean light from all around for each cell.
+fn cascades(f: Field, smooth: bool = true) -> Vec<f32> {
+    let n = f.n
+    let levels: u32 = 0
+    while (1u64 << levels.to_u64()) < n { levels += 1 }
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    let g = Field { n, sends: f.sends.clone(), takes: f.takes.clone(), origin: f.origin }
+    for turn in 0..4u64 {
+        let q = quadrant(g, levels, 3)
+        for y in 0..n {
+            for x in 0..n {
+                // Where this cell of the turned grid is in the first one.
+                let (a, b) = (x, y)
+                for _ in 0..turn {
+                    let (c, d) = (n - 1 - b, a)
+                    a = c
+                    b = d
+                }
+                if x + 1 < n { out[b * n + a] += q[y * (n + 1) + x + 1] / 6.2831855 }
+            }
+        }
+        g = g.turned()
+    }
+    if !smooth { return out }
+    // A cross takes away the pattern of odd and even cells. It does not mix a wall with what is before it.
+    let soft: Vec<f32> = Vec.with_capacity(n * n)
+    for y in 0..n {
+        for x in 0..n {
+            let at = y * n + x
+            let (sum, all_) = (4.0 * out[at], 4.0f32)
+            for (i, j) in [(x + 1, y + 1), (x + 1 + 1, y + 1), (x, y + 1), (x + 1, y + 1 + 1), (x + 1, y)] {
+                if i == 0 || j == 0 || i > n || j > n || (i == x + 1 && j == y + 1) { continue }
+                let b = (j - 1) * n + i - 1
+                if (f.takes[b] > 1.0) != (f.takes[at] > 1.0) { continue }
+                sum += out[b]
+                all_ += 1.0
+            }
+            soft.push(sum / all_)
+        }
+    }
+    soft
+}

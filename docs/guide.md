@@ -283,6 +283,11 @@ Set `paint = .Plain` when the flash ends. `Outline { color, wide }` marks a pick
 `Wave { high, long, speed }` makes its rows sway, and `Palette { image, row }` chooses a team's colours from a sheet.
 Widths and swings count pixels of the image. Pixel art moves by whole pixels, outlines fit beside a sheet part, and what dissolves stops throwing a shadow.
 
+For lamps in a flat game, set the darkness in `draw`: `cx.scene.ambient = sack.Color.rgb(0.1, 0.12, 0.2)`,
+and give walls `casts: true`. `cx.scene.bounce2 = true` lets their colours softly light the next room through a door.
+It adds one diffuse bounce. `cx.scene.reflects2` is the reflected share: 0.6 by default, 1.0 for more or 0.3 for less. Leave the bounce off when the direct lamps are enough. [`light2`](../engine/light2/package.blood)
+has the units, limits and measured cost; `sack shot` names this bounce among what it leaves out.
+
 ## 5. Keys, a pause and what is on the screen
 
 `fixed_update` always covers 1/60 of a second, and stops during a pause. `update` runs once for each picture, also during a pause. `draw` gets the world to look at only.

@@ -1,0 +1,146 @@
+/// An independent geometric judge for one diffuse bounce. It traces boxes as formulas, never the transport grid or its masks.
+/// Angular intervals are split at every visible corner and lamp-shadow boundary, then integrated adaptively in 64 bits.
+namespace light2_check.bounce_ref
+
+const TAU: f64 = 6.283185307179586
+const PI: f64 = 3.141592653589793
+
+@derive(Copy)
+struct Box { x0: f64, y0: f64, x1: f64, y1: f64, color: [f64; 3] }
+
+/// An axis-aligned box scene with one point lamp, for a reference that is independent of the renderer.
+pub struct Judge { boxes: Vec<Box>, lamp: [f64; 2], power: [f64; 3], range: f64, reflects: f64 }
+
+priv fn linear(x: f32) -> f64 {
+    let c = x.to_f64()
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// Takes only axis-aligned opaque rectangles and one lamp whose radius is zero. Other scenes have no judge here.
+pub fn Judge.of(s: sack.Scene) -> Option<Judge> {
+    if s.lamps2.len() != 1 { return .None }
+    if !(s.reflects2.is_finite() && s.reflects2 >= 0.0 && s.reflects2 <= 1.0) { return .None }
+    let l = s.lamps2[0]
+    if !(l.light.form is .Ball { radius } && radius == 0.0) { return .None }
+    let boxes: Vec<Box> = []
+    for d in s.draws2 {
+        if !d.casts { continue }
+        let .Shape(shape) = d.look else { return .None }
+        if shape.round || d.rotation != 0.0 || d.color.a != 1.0 { return .None }
+        let (x, y) = (d.pos.x.to_f64(), d.pos.y.to_f64())
+        let (w, h) = ((shape.half.x * d.scale.x).abs().to_f64(), (shape.half.y * d.scale.y).abs().to_f64())
+        boxes.push(Box { x0: x - w, x1: x + w, y0: y - h, y1: y + h, color: [linear(d.color.r), linear(d.color.g), linear(d.color.b)] })
+    }
+    .Some(Judge { boxes, lamp: [l.pos.x.to_f64(), l.pos.y.to_f64()], power: [linear(l.light.color.r) * l.light.intensity.to_f64() / PI, linear(l.light.color.g) * l.light.intensity.to_f64() / PI, linear(l.light.color.b) * l.light.intensity.to_f64() / PI], range: l.light.range.to_f64(), reflects: s.reflects2.to_f64() })
+}
+
+priv fn Box.hit(b: Box, x: f64, y: f64, dx: f64, dy: f64) -> Option<f64> {
+    let (near, far) = (-1.0e30f64, 1.0e30f64)
+    for (p, d, low, high) in [(x, dx, b.x0, b.x1), (y, dy, b.y0, b.y1)] {
+        if d.abs() < 1.0e-14 {
+            if p < low || p > high { return .None }
+        } else {
+            let (a, z) = ((low - p) / d, (high - p) / d)
+            near = std.num.max(near, std.num.min(a, z))
+            far = std.num.min(far, std.num.max(a, z))
+        }
+    }
+    if far < std.num.max(near, 0.0) || far < 1.0e-10 { .None } else { .Some(std.num.max(near, 0.0)) }
+}
+
+priv fn Judge.first(j: Judge, x: f64, y: f64, dx: f64, dy: f64) -> Option<(u64, f64)> {
+    let at: Option<(u64, f64)> = .None
+    for i in 0..j.boxes.len() {
+        if j.boxes[i].hit(x, y, dx, dy) is .Some(t) {
+            if at is .None || at is .Some(was) && t < was.1 { at = .Some((i, t)) }
+        }
+    }
+    at
+}
+
+/// Whether the point lies inside a casting box. Such points are left out of the reference error.
+pub fn Judge.inside(j: Judge, x: f64, y: f64) -> bool {
+    j.boxes.any { b => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1 }
+}
+
+/// The lamp's direct light at an unobstructed point, in the engine's units.
+pub fn Judge.direct(j: Judge, x: f64, y: f64) -> [f64; 3] {
+    let (dx, dy) = (x - j.lamp[0], y - j.lamp[1])
+    let d2 = dx * dx + dy * dy
+    if d2 >= j.range * j.range { return [0.0; 3] }
+    let d = std.f64.sqrt(std.num.max(d2, 1.0e-12))
+    if j.first(j.lamp[0], j.lamp[1], dx / d, dy / d) is .Some(hit) && hit.1 < d - 1.0e-7 { return [0.0; 3] }
+    let r2 = d2 / (j.range * j.range)
+    let fade = (1.0 - r2 * r2) * (1.0 - r2 * r2) / std.num.max(d2, 1.0e-8)
+    [j.power[0] * fade, j.power[1] * fade, j.power[2] * fade]
+}
+
+priv fn Judge.along(j: Judge, x: f64, y: f64, angle: f64) -> [f64; 3] {
+    let (dx, dy) = (std.f64.cos(angle), std.f64.sin(angle))
+    let .Some((i, t)) = j.first(x, y, dx, dy) else { return [0.0; 3] }
+    let d = j.direct(x + t * dx, y + t * dy)
+    let color = j.boxes[i].color
+    [j.reflects * color[0] * d[0], j.reflects * color[1] * d[1], j.reflects * color[2] * d[2]]
+}
+
+priv fn corner(b: Box, k: u64) -> [f64; 2] { [if k % 2 == 0 { b.x0 } else { b.x1 }, if k < 2 { b.y0 } else { b.y1 }] }
+priv fn angle(x: f64, y: f64) -> f64 { let a = std.f64.atan2(y, x); if a < 0.0 { a + TAU } else { a } }
+
+/// Corners determine changes in visibility. Lamp-corner lines intersected with faces determine changes in the source light.
+priv fn Judge.breaks(j: Judge, x: f64, y: f64) -> Vec<f64> {
+    let angles: Vec<f64> = [0.0, TAU]
+    for b in j.boxes { for k in 0..4u64 {
+        let p = corner(b, k)
+        angles.push(angle(p[0] - x, p[1] - y))
+        let (dx, dy) = (p[0] - j.lamp[0], p[1] - j.lamp[1])
+        for wall in j.boxes {
+            for side in 0..4u64 {
+                let vertical = side < 2
+                let fixed = match side { 0 => wall.x0, 1 => wall.x1, 2 => wall.y0, _ => wall.y1 }
+                let axis = if vertical { dx } else { dy }
+                if axis.abs() < 1.0e-14 { continue }
+                let t = (fixed - j.lamp[if vertical { 0 } else { 1 }]) / axis
+                if t < 1.0 { continue }
+                let at = [j.lamp[0] + t * dx, j.lamp[1] + t * dy]
+                let in_face = if vertical { at[1] >= wall.y0 && at[1] <= wall.y1 } else { at[0] >= wall.x0 && at[0] <= wall.x1 }
+                if in_face { angles.push(angle(at[0] - x, at[1] - y)) }
+            }
+        }
+    } }
+    angles.sort()
+    angles
+}
+
+priv fn Judge.gauss(j: Judge, x: f64, y: f64, a: f64, b: f64) -> [f64; 3] {
+    let (middle, half) = ((a + b) * 0.5, (b - a) * 0.5)
+    let out: [f64; 3] = [0.0; 3]
+    for (node, weight) in [(-0.7745966692414834f64, 0.5555555555555556f64), (0.0, 0.8888888888888888), (0.7745966692414834, 0.5555555555555556)] {
+        let v = j.along(x, y, middle + half * node)
+        for k in 0..3u64 { out[k] += v[k] * weight * half }
+    }
+    out
+}
+
+priv fn Judge.integrate(j: Judge, x: f64, y: f64, a: f64, b: f64, whole: [f64; 3], tolerance: f64, depth: u64) -> [f64; 3] {
+    let middle = (a + b) * 0.5
+    let (left, right) = (j.gauss(x, y, a, middle), j.gauss(x, y, middle, b))
+    let error = std.num.max((left[0] + right[0] - whole[0]).abs(), std.num.max((left[1] + right[1] - whole[1]).abs(), (left[2] + right[2] - whole[2]).abs()))
+    if depth == 0 || error < tolerance { return [left[0] + right[0], left[1] + right[1], left[2] + right[2]] }
+    let (l, r) = (j.integrate(x, y, a, middle, left, tolerance * 0.5, depth - 1), j.integrate(x, y, middle, b, right, tolerance * 0.5, depth - 1))
+    [l[0] + r[0], l[1] + r[1], l[2] + r[2]]
+}
+
+/// Mean incoming light after exactly one reflection, from analytic visibility and adaptive angular quadrature.
+/// `tolerance` controls numerical integration; it changes no geometry or transport approximation.
+pub fn Judge.indirect(j: Judge, x: f64, y: f64, tolerance: f64 = 1.0e-8) -> [f64; 3] {
+    if j.inside(x, y) { return [0.0; 3] }
+    let angles = j.breaks(x, y)
+    let out: [f64; 3] = [0.0; 3]
+    for i in 1..angles.len() {
+        let (a, b) = (angles[i - 1], angles[i])
+        if b - a < 1.0e-11 { continue }
+        let v = j.integrate(x, y, a, b, j.gauss(x, y, a, b), tolerance / angles.len().to_f64(), 18)
+        for k in 0..3u64 { out[k] += v[k] / TAU }
+    }
+    out
+}

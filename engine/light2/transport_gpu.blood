@@ -1,0 +1,90 @@
+/// The same light transport on the card. Inputs and outputs are separate storage buffers.
+namespace light2
+
+/// A square of diffuse light transport. It keeps no past frame. The GPU owns its pipelines; `close` frees its buffers.
+pub struct Transport {
+    pub side: u32
+    /// One float4 per cell: RGB source density and extinction. Fill it before `run`.
+    pub source: gpu.Buffer
+    /// One float4 per cell: mean incoming RGB light and an unused fourth number. `run` overwrites it.
+    pub light: gpu.Buffer
+    /// The same after the paper's cross filter. It does not blend a wall with the air before it.
+    pub filtered: gpu.Buffer
+    priv rays: Vec<gpu.Buffer>
+    priv flux: [gpu.Buffer; 2]
+    priv stages: [gpu.ComputePipeline; 5]
+}
+
+priv fn storage(mut g: gpu.Gpu, bytes: u32) -> gpu.Buffer needs { gpu.Driver } fails { gpu.Error } {
+    g.buffer(bytes, storage: true, compute_read: true, compute_write: true)?
+}
+
+/// Makes room for a power-of-two square, from 8 to 512 cells on a side. Nothing is allocated for games that do not ask for it.
+pub fn Transport.open(mut g: gpu.Gpu, side: u32) -> Transport needs { gpu.Driver } fails { gpu.Error } {
+    if side < 8 || side > 512 || (side & (side - 1)) != 0 { fail gpu.Error { what: "make bounced light", why: "its grid must be a power of two from 8 to 512 cells on a side" } }
+    let rays: Vec<gpu.Buffer> = []
+    let step = 1u32
+    while step <= side {
+        rays.push(storage(mut g, (side / step + 2) * side * (step + 1) * 16)?)
+        step *= 2
+    }
+    let flux = [storage(mut g, 2 * side * side * 16)?, storage(mut g, 2 * side * side * 16)?]
+    Transport {
+        side, source: storage(mut g, side * side * 16)?, light: storage(mut g, side * side * 16)?
+        rays, flux, filtered: flux[0]
+        stages: [g.compute(transport_trace_cs())?, g.compute(transport_extend_cs())?, g.compute(transport_merge_cs())?, g.compute(transport_sum_cs())?, g.compute(transport_smooth_cs())?]
+    }
+}
+
+/// Releases this transport's memory. Its GPU must still be open.
+pub fn Transport.close(move t: Transport, mut g: gpu.Gpu) needs { gpu.Driver } {
+    g.release_buffer(t.source)
+    g.release_buffer(t.light)
+    for r in t.rays { g.release_buffer(r) }
+    for f in t.flux { g.release_buffer(f) }
+}
+
+priv fn transport_numbers(side: u32, origin: [i32; 2], quadrant: u32, level: u32, above: bool = false) -> [u32; 8] {
+    [side, level, quadrant, if above { 1 } else { 0 }, origin[0].to_u32(), origin[1].to_u32(), 0, 0]
+}
+
+/// Records all four quadrants of transport. `origin` is the world grid coordinate of the first cell, not a camera-relative counter.
+/// A tool outside the renderer first calls `c.compute_floats(0, render.View {}.numbers())`.
+pub fn Transport.run(t: Transport, mut c: gpu.Commands, origin: [i32; 2]) needs { gpu.Driver } {
+    for quadrant in 0..4u32 {
+        for l in 0..t.rays.len() {
+            let step = 1u32 << l.to_u32()
+            c.compute_uniform(1, transport_numbers(t.side, origin, quadrant, l.to_u32()))
+            let p = c.compute([], [t.rays[l]])
+            p.bind(t.stages[if l < 3 { 0 } else { 1 }])
+            p.buffers([if l < 3 { t.source } else { t.rays[l - 1] }])
+            p.dispatch(((t.side / step + 2) * t.side * (step + 1) + 63) / 64)
+            p.end()
+        }
+        let l = t.rays.len() - 1
+        let above = false
+        while l > 0 {
+            l -= 1
+            let step = 1u32 << l.to_u32()
+            c.compute_uniform(1, transport_numbers(t.side, origin, quadrant, l.to_u32(), above))
+            let p = c.compute([], [t.flux[l % 2]])
+            p.bind(t.stages[2])
+            p.buffers([t.rays[l], t.rays[l + 1], if above { t.flux[(l + 1) % 2] } else { t.source }])
+            p.dispatch(((t.side / step + 2) * t.side * step + 63) / 64)
+            p.end()
+            above = true
+        }
+        c.compute_uniform(1, transport_numbers(t.side, origin, quadrant, 0))
+        let p = c.compute([], [t.light])
+        p.bind(t.stages[3])
+        p.buffers([t.flux[0]])
+        p.dispatch((t.side * t.side + 63) / 64)
+        p.end()
+    }
+    c.compute_uniform(1, transport_numbers(t.side, origin, 0, 0))
+    let p = c.compute([], [t.filtered])
+    p.bind(t.stages[4])
+    p.buffers([t.light, t.source])
+    p.dispatch((t.side * t.side + 63) / 64)
+    p.end()
+}

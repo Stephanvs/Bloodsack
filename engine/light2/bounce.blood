@@ -1,0 +1,138 @@
+/// One diffuse bounce, from lit casting surfaces to the rest of a flat picture. It is opt-in: `scene.bounce2 = true`.
+namespace light2
+
+const BOUNCE_LAMPS: u64 = 64
+
+/// A world-aligned square. Its centres remain the same when the camera moves by fractions of a pixel or across a cell.
+@derive(Copy)
+struct BounceGrid { side: u32, step: f32, origin: [i32; 2], camera: sack.Camera2 }
+
+struct BounceKit { transport: Transport, reflectors: render.Flat, lamps: gpu.Buffer, staging: gpu.Staging }
+
+fn bounce_side(parts: [[u32; 4]]) -> u32 {
+    let n: u32 = 64
+    let wanted: u32 = 64
+    for p in parts { wanted = std.num.max(wanted, (2 * std.num.max(p[2], p[3]) + 15) / 16) }
+    while n < wanted && n < 256 { n *= 2 }
+    n
+}
+
+fn bounce_passes(mut p: render.Plan, parts: [[u32; 4]]) {
+    if !p.bounce2 || parts.is_empty() { return }
+    let n = bounce_side(parts)
+    p.pass("flat reflectors", at: .Prepare, once: true, makes: [render.Make { name: "flat reflectors", format: .Rgba8Srgb, size: .Fixed { width: n, height: n }, shape: .Array, layers: parts.len().to_u32() }])
+    p.pass("flat bounce", at: .Prepare, once: true, by: .Both, reads: ["flat reflectors"], writes: [render.FLAT_LIGHT])
+}
+
+priv fn BounceGrid.of(p: render.DuskPart, side: u32) -> Option<BounceGrid> {
+    let zoom = p.camera.zoom.abs()
+    if !(zoom > 0.0 && zoom.is_finite()) { return .None }
+    let wide = std.num.max(p.area[2], p.area[3]).to_f32() / zoom
+    let wanted = std.num.max(2.0 * wide / side.to_f32(), 0.000001)
+    let step = 1.0f32
+    while step < wanted { step *= 2.0 }
+    while step * 0.5 >= wanted { step *= 0.5 }
+    let middle = p.camera.to_world(p.camera.view.scale(0.5))
+    let (x, y) = (std.f32.floor(middle.x / step - side.to_f32() * 0.5), std.f32.floor(-middle.y / step - side.to_f32() * 0.5))
+    if !(x >= -8000000.0 && x <= 8000000.0 && y >= -8000000.0 && y <= 8000000.0) { return .None }
+    let origin = [x.to_i32(), y.to_i32()]
+    let center = math.Vec2.new((x + side.to_f32() * 0.5) * step, -(y + side.to_f32() * 0.5) * step)
+    .Some(BounceGrid { side, step, origin, camera: sack.Camera2 { pos: center, target: center, zoom: 1.0 / step, view: math.Vec2.splat(side.to_f32()) } })
+}
+
+fn Kit.open_bounce(mut k: Kit, mut g: gpu.Gpu, flat: render.Flat, side: u32) needs { gpu.Driver } fails { gpu.Error } {
+    if k.bounce is .Some(b) && b.transport.side == side { return }
+    if std.mem.take(mut k.bounce) is .Some(old) {
+        let BounceKit { transport, reflectors, lamps, staging } = move old
+        transport.close(mut g)
+        reflectors.close(g)
+        g.release_buffer(lamps)
+        g.release_staging(move staging)
+    }
+    k.bounce = .Some(BounceKit {
+        transport: Transport.open(mut g, side)?, reflectors: flat.beside(mut g, .Rgba8Srgb)?
+        lamps: g.buffer(BOUNCE_LAMPS.to_u32() * LAMP_BYTES, storage: true, compute_read: true)?
+        staging: g.staging(BOUNCE_LAMPS.to_u32() * LAMP_BYTES + 1024)?
+    })
+}
+
+fn Held.draw_reflectors(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if f.dusk.parts.is_empty() { return }
+    h.open(mut g, f.flat)?
+    let .Some(k) = std.mem.take(mut h.kit) else { return }
+    let texture = f.texture("flat reflectors")
+    k.open_bounce(mut g, f.flat, texture.width)?
+    let .Some(b) = std.mem.take(mut k.bounce) else { h.kit = .Some(move k); return }
+    h.grids.clear()
+    for i in 0..f.dusk.parts.len() {
+        let grid = BounceGrid.of(f.dusk.parts[i], texture.width)
+        h.grids.push(grid)
+        b.reflectors.begin(texture.width.to_f32(), texture.height.to_f32())
+        if grid is .Some(q) {
+            for (d, image) in f.dusk.casters {
+                let at = q.camera.to_view(d.pos)
+                let reach = render.reach_of(d, image) / q.step + 1.0
+                if at.x + reach < 0.0 || at.y + reach < 0.0 || at.x - reach > q.side.to_f32() || at.y - reach > q.side.to_f32() { continue }
+                b.reflectors.reflector(d, image, at, 1.0 / q.step, !f.dusk.blocky, f.dusk.now, f.dusk.pictures)
+            }
+        } else { f.world.note_line("the camera has no finite place or scale for `bounce2`, so no light bounces in this part") }
+        b.reflectors.upload(mut g, mut c)?
+        let p = f.render(mut c, ["flat reflectors"], "", layer: i.to_u32())
+        b.reflectors.draw(mut c, mut p)
+        p.end()
+    }
+    k.bounce = .Some(move b)
+    h.kit = .Some(move k)
+}
+
+fn Held.bounce(mut h: Held, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(k) = std.mem.take(mut h.kit) else { return }
+    let .Some(b) = std.mem.take(mut k.bounce) else { h.kit = .Some(move k); return }
+    let source = f.compute_pipeline(mut g, "flat bounce sources") { => bounce_sources_cs() }?
+    let add = f.pipeline(mut g, "flat bounce add") { => gpu.GraphicsSpec { vertex: render.cover_vs(), fragment: bounce_add_fs(), outputs: [gpu.Output { format: .Rgba16Float, blend: .Premultiplied }] } }?
+    let material = f.whole("flat reflectors")
+    for i in 0..h.grids.len() {
+        let .Some(q) = h.grids[i] else { continue }
+        let part = f.dusk.parts[i]
+        let unit = part.metre / std.num.max(part.camera.zoom.abs(), 0.0001)
+        let metre = unit / q.step
+        let d = render.Dusk { lamps: f.dusk.lamps.clone(), parts: [render.DuskPart { area: [0, 0, q.side, q.side], camera: q.camera, metre }] }
+        let r = Region { x: 0, y: 0, width: q.side, height: q.side, rim_x: 0, rim_y: 0, top: 0, across: q.side, down: q.side }
+        let chosen = choose(d, Sheet { cell: 1, width: q.side, height: q.side, parts: [r] }, 0)
+        if chosen.lamps.len() > BOUNCE_LAMPS {
+            fade(mut chosen.lamps, BOUNCE_LAMPS)
+            chosen.lamps.truncate(BOUNCE_LAMPS)
+            f.world.note_line("bounced light takes the 64 lamps that matter most; the direct lamps still all shine. Give tiny lights shorter ranges")
+        }
+        let data: Vec<f32> = []
+        for l in chosen.lamps {
+            for x in [l.at.x, l.at.y, l.range, l.radius, l.light[0], l.light[1], l.light[2], 0.0, l.toward.x, l.toward.y, l.outer, l.inner, 0.0, 0.0, 0.0, 0.0] { data.push(x) }
+        }
+        if data.is_empty() { continue }
+        b.staging.f32s(g, b.lamps, 0, data)
+        b.staging.flush(g, mut c)
+        c.compute_uniform(1, [q.side, chosen.lamps.len().to_u32(), metre.to_bits(), f.dusk.reflects2.to_bits(), i.to_u32(), 0, 0, 0])
+        let p = c.compute([], [b.transport.source])
+        p.bind(source)
+        p.textures([material])
+        p.buffers([b.lamps])
+        p.dispatch((q.side + 7) / 8, (q.side + 7) / 8)
+        p.end()
+        b.transport.run(mut c, q.origin)
+        let s = h.sheet
+        let part_cells = s.parts[i]
+        let at = part.camera.to_view(math.Vec2.new(q.origin[0].to_f32() * q.step, -q.origin[1].to_f32() * q.step))
+        let scale = s.cell.to_f32() / (q.step * part.camera.zoom)
+        let numbers = [scale, scale, -at.x / (q.step * part.camera.zoom) - part_cells.x.to_f32() * scale, -at.y / (q.step * part.camera.zoom) - part_cells.y.to_f32() * scale, q.side.to_f32(), 0.0, 0.0, 0.0]
+        // The map is kept, so the existing ambient and direct light are preserved.
+        let p = f.render(mut c, [render.FLAT_LIGHT], "")
+        p.viewport(part_cells.x.to_f32(), part_cells.y.to_f32(), part_cells.width.to_f32(), part_cells.height.to_f32())
+        p.bind(add)
+        p.buffers([b.transport.filtered])
+        c.fragment_uniform(1, numbers)
+        p.draw(3)
+        p.end()
+    }
+    k.bounce = .Some(move b)
+    h.kit = .Some(move k)
+}

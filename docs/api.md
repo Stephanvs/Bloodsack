@@ -23,7 +23,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`jpeg`](../engine/jpeg/package.blood) | Reading JPEG pictures in steps, so that a large one does not hold up a frame | [list](../engine/jpeg/api.md) |
 | [`lens`](../engine/lens/package.blood) | The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film | [list](../engine/lens/api.md) |
 | [`light`](../engine/light/package.blood) | Light that follows whatever moves | [list](../engine/light/api.md) |
-| [`light2`](../engine/light2/package.blood) | Light in flat games: lamps with soft shadows, and the dark between them | [list](../engine/light2/api.md) |
+| [`light2`](../engine/light2/package.blood) | Light in flat games: lamps with soft shadows, one diffuse bounce, and the dark between them | [list](../engine/light2/api.md) |
 | [`liquid`](../engine/liquid/package.blood) | Pools and pours, with repeatable calm water for gameplay and waves on the graphics card | [list](../engine/liquid/api.md) |
 | [`nav`](../engine/nav/package.blood) | Navigation and game AI for 2D and 3D games | [list](../engine/nav/api.md) |
 | [`net`](../engine/net/package.blood) | Multiplayer: what is shared between machines, a server with prediction and lag compensation, rollback for two to four players, and a simulated network to test on | [list](../engine/net/api.md) |
@@ -2532,6 +2532,10 @@ pub struct Scene {
     /// that is shown larger than it is gets smooth. In the light of lamps a shape and the background have squares as large as the pixels of
     /// the art: those of the scale that most images of the scene have.
     pub pixel_art: bool = false
+    /// Lets the light of flat lamps bounce once from what casts. It costs an extra transport pass. See `light2`.
+    pub bounce2: bool = false
+    /// The share that casting surfaces reflect with `bounce2`, from 0 to 1. Its default is one diffuse reflection at 60%.
+    pub reflects2: f32 = 0.6
     pub ui: Ui = Ui {}
     pub camera: Camera2 = Camera2 {}
     pub eye: Eye3 = Eye3 {}

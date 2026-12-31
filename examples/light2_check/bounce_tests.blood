@@ -1,0 +1,204 @@
+/// A diffuse bounce is extra light from surfaces, never a second copy of a lamp.
+namespace light2_check
+
+test "a lamp in a scene without reflectors is counted once, with or without bounce" {
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        let s = sack.Scene.new()
+        s.camera.zoom = 40.0
+        s.background = sack.Color.rgb(0.7, 0.7, 0.7)
+        s.ambient = sack.Color.BLACK
+        s.light2(sack.Light.torch(), sack.Transform2 {})
+        // A coloured receiver is no standing surface and must not become a lamp itself.
+        s.shape(sack.Shape2.rect(math.Vec2.new(2.0, 0.0), 2.0, 2.0), color: sack.Color.rgb(0.8, 0.3, 0.2))
+        let with = s.clone()
+        with.bounce2 = true
+        for backend in BOTH {
+            let all = shoot([s.clone(), with.clone()], backend: backend, debug: true, width: 480, height: 270)?
+            assert all[0].pixels == all[1].pixels
+        }
+    }
+}
+
+test "one room softly lights the next through its door without an extra lamp" {
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for backend in BOTH {
+            let a = bounce_room(480, false)
+            let b = bounce_room(480, true)
+            let all = shoot([a, b], backend: backend, debug: true, width: 480, height: 270)?
+            // Four metres into the next room, low enough to be out of the direct beam through the door.
+            let i = (215u64 * 480 + 320) * 4
+            assert all[1].pixels[i] > all[0].pixels[i] + 8
+            assert all[1].pixels[i] > all[1].pixels[i + 2]
+        }
+    }
+}
+
+test "the coloured one-bounce room stays near an independent geometric reference" {
+    let s = bounce_room()
+    s.lamps2[0].light.form = .Ball { radius: 0.0 }
+    let .Some(j) = bounce_ref.Judge.of(s) else { assert false; return }
+    let probes: Vec<(math.Vec2, [f64; 3])> = []
+    for y in 0..12u64 { for x in 0..22u64 {
+        let at = math.Vec2.new(x.to_f32() - 10.5, y.to_f32() - 5.5)
+        if j.inside(at.x.to_f64(), at.y.to_f64()) || at.distance(s.lamps2[0].pos) < 1.5 { continue }
+        probes.push((at, j.indirect(at.x.to_f64(), at.y.to_f64())))
+    } }
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for backend in BOTH {
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend, debug: true)?
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let light = bounced(mut g, mut r, s)?
+            let (square, worst) = (0.0f64, 0.0f64)
+            for (at, exact) in probes {
+                let got = light.at(s.camera, at)
+                for k in 0..3u64 {
+                    let error = (got[k].to_f64() - exact[k]).abs()
+                    square += error * error
+                    worst = std.num.max(worst, error)
+                }
+            }
+            dbg((backend, probes.len(), std.f64.sqrt(square / (probes.len() * 3).to_f64()), worst))
+            // The chosen 256-cell grid trades a little surface placement accuracy for a much smaller frame cost.
+            assert std.f64.sqrt(square / (probes.len() * 3).to_f64()) < 0.005 && worst < 0.025
+            r.close(g)
+            assert p.complaints().is_empty()
+        }
+    }
+}
+
+test "a sealed wall does not relay a lamp into the next room" {
+    let s = bounce_room()
+    s.shape(sack.Shape2.rect(math.Vec2.new(0.0, 0.5), 0.7, 3.2), casts: true)
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for backend in BOTH {
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend, debug: true)?
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let b = bounced(mut g, mut r, s)?
+            let worst = 0.0f32
+            for y in 0..10u64 { for x in 0..9u64 {
+                for v in b.at(s.camera, math.Vec2.new(x.to_f32() + 1.0, y.to_f32() - 4.5)) { worst = std.num.max(worst, v.abs()) }
+            } }
+            dbg((backend, "sealed", worst))
+            assert worst < 0.0003
+            r.close(g)
+            assert p.complaints().is_empty()
+        }
+    }
+}
+
+fn bounce_motion(backend: platform.Backend) needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend, debug: true)?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let baseline = bounce_room()
+    baseline.lamps2[0].light.form = .Ball { radius: 0.0 }
+    let first = bounced(mut g, mut r, baseline)?
+    let points = [math.Vec2.new(4.0, -4.0), math.Vec2.new(6.0, -3.0), math.Vec2.new(8.0, 4.0), math.Vec2.new(-3.0, -3.0), math.Vec2.new(-8.0, 4.0)]
+    let (camera_error, moving_error) = (0.0f32, 0.0f64)
+    let previous: Vec<[f64; 3]> = []
+    let offsets: [f32; 7] = [-0.3, -0.003125, 0.0, 0.003125, 0.25, 0.3, 0.325]
+    for frame in 0..offsets.len() {
+        // Quarter-pixel steps beside zero, then across both sides of a complete .25 m grid cell.
+        let offset = offsets[frame]
+        let s = bounce_room(1920, true, math.Vec2.new(offset, -offset * 0.7))
+        s.lamps2[0].light.form = .Ball { radius: 0.0 }
+        let still = bounced(mut g, mut r, s)?
+        for at in points {
+            let (a, b) = (first.at(baseline.camera, at), still.at(s.camera, at))
+            for k in 0..3u64 { camera_error = std.num.max(camera_error, (a[k] - b[k]).abs()) }
+        }
+        s.lamps2[0].pos.x += (frame.to_f32() - 3.0) * 0.025
+        let moving = bounced(mut g, mut r, s)?
+        let .Some(j) = bounce_ref.Judge.of(s) else { assert false; return }
+        let errors: Vec<[f64; 3]> = []
+        for i in 0..points.len() {
+            let at = points[i]
+            let (got, exact) = (moving.at(s.camera, at), j.indirect(at.x.to_f64(), at.y.to_f64()))
+            let e = [got[0].to_f64() - exact[0], got[1].to_f64() - exact[1], got[2].to_f64() - exact[2]]
+            if !previous.is_empty() { for k in 0..3u64 { moving_error = std.num.max(moving_error, (e[k] - previous[i][k]).abs()) } }
+            errors.push(e)
+        }
+        previous = move errors
+    }
+    dbg((backend, "motion", camera_error, moving_error))
+    assert camera_error < 0.00025 && moving_error < 0.0007
+    r.close(g)
+    assert p.complaints().is_empty()
+}
+
+test "D3D12 bounced light is steady across world grid boundaries while the lamp moves" {
+    provide { platform.Plain, light2.Lamps, gpu.Checked } { bounce_motion(.Direct3d12)? }
+}
+test "Vulkan bounced light is steady across world grid boundaries while the lamp moves" {
+    provide { platform.Plain, light2.Lamps, gpu.Checked } { bounce_motion(.Vulkan)? }
+}
+
+test "two cameras and two successive GPU devices each get their own bounced light" {
+    let s = bounce_room(480)
+    let scenes: Vec<(sack.Scene, u32, u32)> = []
+    for (x, at) in [(0.0f32, math.Vec2.new(-2.0, 0.0)), (0.5, math.Vec2.new(4.0, 0.0))] {
+        let camera = sack.Camera2 { pos: at, target: at, zoom: 20.0 }
+        s.views.push(sack.SceneView { from_: math.Vec2.new(x, 0.0), to: math.Vec2.new(x + 0.5, 1.0), camera })
+        let single = bounce_room(480, true, at)
+        scenes.push((single, 480, 270))
+    }
+    scenes.push((s, 960, 270))
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for backend in BOTH { for _ in 0..2u64 {
+            let all = shoot_each(scenes.clone(), backend: backend, debug: true)?
+            for part in 0..2u64 { for y in 0..270u64 { for x in 0..480u64 { for k in 0..3u64 {
+                let single = all[part].pixels[(y * 480 + x) * 4 + k].to_i32()
+                let split = all[2].pixels[(y * 960 + part * 480 + x) * 4 + k].to_i32()
+                assert (single - split).abs() <= 1
+            } } } }
+        } }
+    }
+}
+
+test "the bounce uses the same metres in a pixel game and in a game measured in metres" {
+    let s = bounce_room(480)
+    let pixels = s.clone()
+    pixels.unit = 32.0
+    pixels.camera.zoom /= 32.0
+    for d in mut pixels.draws2 { d.pos = d.pos.scale(32.0); d.scale = d.scale.scale(32.0) }
+    for l in mut pixels.lamps2 { l.pos = l.pos.scale(32.0) }
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for backend in BOTH {
+            let all = shoot([s.clone(), pixels.clone()], backend: backend, debug: true, width: 480, height: 270)?
+            assert all[0].pixels == all[1].pixels
+        }
+    }
+}
+
+test "the reflected share scales the same bounce, and zero leaves the direct lamps alone" {
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for backend in BOTH {
+            let p = platform.start(video: true)?
+            defer platform.stop(move p)
+            let g = platform.open_gpu(p, backend: backend, debug: true)?
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            let s = bounce_room(480)
+            let normal = bounced(mut g, mut r, s, 480, 270)?
+            for share in [0.0f32, 0.3, 1.0] {
+                s.reflects2 = share
+                let b = bounced(mut g, mut r, s, 480, 270)?
+                for at in [math.Vec2.new(4.0, -4.0), math.Vec2.new(6.0, -3.0)] {
+                    let (a, v) = (normal.at(s.camera, at), b.at(s.camera, at))
+                    for k in 0..3u64 { assert (v[k] - a[k] * share / 0.6).abs() < 0.00002 }
+                }
+                if share == 0.0 { for v in b.rgb { assert v == 0.0 } }
+            }
+            r.close(g)
+            assert p.complaints().is_empty()
+        }
+    }
+}

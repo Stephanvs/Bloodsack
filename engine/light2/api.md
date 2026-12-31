@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Light in flat games: lamps with soft shadows, and the dark between them. The comment in [`package.blood`](package.blood) says how to begin. These are the 5 types and 11
+Light in flat games: lamps with soft shadows, one diffuse bounce, and the dark between them. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 22
 functions of the package, in the namespace `light2`.
 
 | File | What it holds |
@@ -11,6 +11,8 @@ functions of the package, in the namespace `light2`.
 | `lamps` | The layer that works out the light on flat things |
 | `pick` | Which lamps shine in a picture, and how softly their shadows end |
 | `shaders` | `shaders` |
+| `transport` | Light that travels between the diffuse sources of a flat scene |
+| `transport_gpu` | The same light transport on the card |
 
 ## `by_hand.blood`: The same light, worked out by the processor: for pictures without a graphics card, and for tests that hold the shaders to it
 
@@ -116,6 +118,12 @@ pub fn choose(d: render.Dusk, s: Sheet, part: u64) -> Chosen
 ## `shaders.blood`: `shaders`
 
 ```blood
+/// `bounce_add_fs` of `shaders/bounce_add.slang`.
+pub fn bounce_add_fs() -> gpu.Shader
+
+/// `bounce_sources_cs` of `shaders/bounce_sources.slang`.
+pub fn bounce_sources_cs() -> gpu.Shader
+
 /// `blocks_cs` of `shaders/cells.slang`.
 pub fn blocks_cs() -> gpu.Shader
 
@@ -131,6 +139,64 @@ pub fn near_cs() -> gpu.Shader
 /// `places_cs` of `shaders/places.slang`.
 pub fn places_cs() -> gpu.Shader
 
+/// `transport_extend_cs` of `shaders/transport_extend.slang`.
+pub fn transport_extend_cs() -> gpu.Shader
+
+/// `transport_merge_cs` of `shaders/transport_merge.slang`.
+pub fn transport_merge_cs() -> gpu.Shader
+
+/// `transport_smooth_cs` of `shaders/transport_smooth.slang`.
+pub fn transport_smooth_cs() -> gpu.Shader
+
+/// `transport_sum_cs` of `shaders/transport_sum.slang`.
+pub fn transport_sum_cs() -> gpu.Shader
+
+/// `transport_trace_cs` of `shaders/transport_trace.slang`.
+pub fn transport_trace_cs() -> gpu.Shader
+
 /// `ways_cs` of `shaders/ways.slang`.
 pub fn ways_cs() -> gpu.Shader
+```
+
+## `transport.blood`: Light that travels between the diffuse sources of a flat scene
+
+```blood
+/// A square of cells for diffuse light transport. Each source sends RGB light per unit distance, and `takes` is extinction per cell.
+/// `origin` is the world grid coordinate of its first cell. Keeping this coordinate makes the probes stay in the world when a camera moves.
+pub struct BounceField {
+    pub side: u32
+    pub origin: [i64; 2] = [0, 0]
+    pub sends: Vec<f32>
+    pub takes: Vec<f32>
+}
+
+/// Bounced light as RGB for each cell, by the same cascades as the card. Empty for an invalid side or array length.
+/// A tool may use up to 1024 cells on a side. This is slow and belongs to a picture, never a fixed step.
+pub fn bounce_by_hand(field: BounceField, smooth: bool = true) -> Vec<f32>
+```
+
+## `transport_gpu.blood`: The same light transport on the card
+
+```blood
+/// A square of diffuse light transport. It keeps no past frame. The GPU owns its pipelines; `close` frees its buffers.
+pub struct Transport {
+    pub side: u32
+    /// One float4 per cell: RGB source density and extinction. Fill it before `run`.
+    pub source: gpu.Buffer
+    /// One float4 per cell: mean incoming RGB light and an unused fourth number. `run` overwrites it.
+    pub light: gpu.Buffer
+    /// The same after the paper's cross filter. It does not blend a wall with the air before it.
+    pub filtered: gpu.Buffer
+    // private state
+}
+
+/// Makes room for a power-of-two square, from 8 to 512 cells on a side. Nothing is allocated for games that do not ask for it.
+pub fn Transport.open(mut g: gpu.Gpu, side: u32) -> Transport needs { gpu.Driver } fails { gpu.Error }
+
+/// Releases this transport's memory. Its GPU must still be open.
+pub fn Transport.close(move t: Transport, mut g: gpu.Gpu) needs { gpu.Driver }
+
+/// Records all four quadrants of transport. `origin` is the world grid coordinate of the first cell, not a camera-relative counter.
+/// A tool outside the renderer first calls `c.compute_floats(0, render.View {}.numbers())`.
+pub fn Transport.run(t: Transport, mut c: gpu.Commands, origin: [i32; 2]) needs { gpu.Driver }
 ```
