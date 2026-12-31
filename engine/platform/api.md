@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 50
+The desktop backend: a window, input, a GPU and a sound device through SDL3 (zlib licence). The comment in [`package.blood`](package.blood) says how to begin. These are the 28 types and 51
 functions of the package, in the namespace `platform`.
 
 | File | What it holds |
@@ -247,6 +247,10 @@ pub struct Clip {
     pub path: str
     pub samples: Vec<f32>
 }
+
+/// A sound that was made in code, under the name that the game has for it: `platform.Clip.of(SPARK, sound.slide(from: 900.0,
+/// to: 300.0).for_device())`.
+pub fn Clip.of(sound: sack.Sound, move samples: Vec<f32>) -> Clip
 
 /// An input event that arrives at a set frame, for runs that nobody watches.
 @derive(Copy)

@@ -20,9 +20,9 @@ const MOST_AHEAD: u64 = 24000
 const SIDE: u64 = 8
 const PHASES: u64 = 128
 
-/// A sound that is playing. It started as a `sack.Cue`.
-@derive(Copy)
-priv struct Voice { clip: u64, at: u64, left: f32, right: f32 }
+/// A sound that is playing. It started as a `sack.Cue`. One with a pitch of its own has its `speed`, how far it is between two frames,
+/// and the filter that makes the frames in between.
+priv struct Voice { clip: u64, at: u64, left: f32, right: f32, speed: f64 = 1.0, between: f64 = 0.0, filter: Vec<f32> = [] }
 
 /// What a run's sound was like.
 @derive(Copy)
@@ -76,18 +76,18 @@ pub fn Feeder.new(piece: u64) -> Feeder {
     let p = std.num.clamp(piece, 64, 4096).to_f64()
     Feeder {
         piece: p, goal: p + 960.0, level: p + 960.0, least: 1.0e9
-        left: Vec.filled(2 * SIDE, 0.0), right: Vec.filled(2 * SIDE, 0.0), filter: make_filter()
+        left: Vec.filled(2 * SIDE, 0.0), right: Vec.filled(2 * SIDE, 0.0), filter: make_filter(1.0)
     }
 }
 
-/// A windowed sinc, `2 * SIDE` weights for each of `PHASES + 1` places between two samples.
-priv fn make_filter() -> Vec<f32> {
+/// A windowed sinc that passes `cutoff` of the band, `2 * SIDE` weights for each of `PHASES + 1` places between two samples.
+priv fn make_filter(cutoff: f32) -> Vec<f32> {
     let out: Vec<f32> = []
     for p in 0..PHASES + 1 {
         let from = out.len()
         let sum: f32 = 0.0
         for k in 0..2 * SIDE {
-            let w = weight(k.to_f32() - (SIDE - 1).to_f32() - p.to_f32() / PHASES.to_f32(), 1.0, SIDE.to_f32())
+            let w = weight(k.to_f32() - (SIDE - 1).to_f32() - p.to_f32() / PHASES.to_f32(), cutoff, SIDE.to_f32())
             sum += w
             out.push(w)
         }
@@ -270,6 +270,10 @@ pub fn Feeder.report(f: Feeder) -> SoundReport {
 priv fn mix_voices(clips: Vec<Clip>, mut voices: Vec<Voice>, volume: f32, mut out: Vec<f32>) {
     for v in mut voices {
         let samples: [f32] = clips[v.clip].samples
+        if !v.filter.is_empty() {
+            v.bend(samples, mut out)
+            continue
+        }
         let count = std.num.min(out.len(), samples.len() - v.at)
         for i in 0..count / 2 {
             out[i * 2] += samples[v.at + i * 2] * v.left
@@ -282,11 +286,60 @@ priv fn mix_voices(clips: Vec<Clip>, mut voices: Vec<Voice>, volume: f32, mut ou
     for x in mut out { x = std.num.clamp(x * loud, -1.0, 1.0) }
 }
 
+/// Adds a voice that plays faster or slower than its sound was made.
+priv fn Voice.bend(mut v: Voice, samples: [f32], mut out: Vec<f32>) {
+    let frames = samples.len() / 2
+    for i in 0..out.len() / 2 {
+        let here = v.at / 2
+        if here >= frames { return }
+        let place = v.between * PHASES.to_f64()
+        let phase = std.num.min(place.to_u64(), PHASES - 1)
+        let part = (place - phase.to_f64()).to_f32()
+        let row = phase * 2 * SIDE
+        let (l, r): (f32, f32) = (0.0, 0.0)
+        for k in 0..2 * SIDE {
+            // Before its beginning and after its end a sound is silent.
+            if here + k < SIDE - 1 || here + k - (SIDE - 1) >= frames { continue }
+            let from = (here + k - (SIDE - 1)) * 2
+            let w = v.filter[row + k] + (v.filter[row + 2 * SIDE + k] - v.filter[row + k]) * part
+            l += samples[from] * w
+            r += samples[from + 1] * w
+        }
+        out[i * 2] += l * v.left
+        out[i * 2 + 1] += r * v.right
+        let next = v.between + v.speed
+        let whole = std.f64.floor(next)
+        v.between = next - whole
+        v.at += whole.to_u64() * 2
+    }
+}
+
+/// Makes one of the sounds that every game has, the first time that somebody plays it.
+priv fn make_small(mut clips: Vec<Clip>, sound: sack.Sound) {
+    if clips.any({ c => c.path == sound.path }) { return }
+    let Option.Some(one) = sack.make_sound(sound) else { return }
+    let samples: Vec<f32> = Vec.with_capacity(one.len() * 2)
+    for x in one { samples.push(x); samples.push(x) }
+    clips.push(Clip.of(sound, move samples))
+}
+
+/// What to say about a sound that is named like one of those and is none.
+priv fn unknown_small(sound: sack.Sound) -> Option<str> {
+    if !sound.path.starts_with("sack/") { return .None }
+    .Some("there is no sound `${sound.path}`. Every game has ${std.text.join([x.path.clone() for x in sack.SMALL_SOUNDS], ", ")}")
+}
+
 /// A cue as a voice. Turning a sound to one side makes the other side quieter.
 priv fn voice_for(clip: u64, cue: sack.Cue) -> Voice {
     let pan = std.num.clamp(clean(cue.pan), -1.0, 1.0)
     let loud = std.num.max(clean(cue.volume), 0.0)
-    Voice { clip, at: 0, left: loud * std.num.min(1.0 - pan, 1.0), right: loud * std.num.min(1.0 + pan, 1.0) }
+    // As the mixer of `engine/sound` has it. The core lets no pitch through that is 0, less or no number.
+    let speed = std.num.clamp(if cue.pitch.is_finite() { cue.pitch } else { 1.0 }, 0.001, 64.0)
+    Voice {
+        clip, at: 0, left: loud * std.num.min(1.0 - pan, 1.0), right: loud * std.num.min(1.0 + pan, 1.0), speed: speed.to_f64()
+        // A faster one loses what would be too high to hear, or it would come back as another tone.
+        filter: if speed == 1.0 { [] } else { make_filter(std.num.min(0.9 / speed, 1.0)) }
+    }
 }
 
 /// Decodes a WAV or FLAC file to interleaved stereo at `SAMPLE_RATE`.

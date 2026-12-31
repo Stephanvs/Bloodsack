@@ -63,7 +63,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 138 types and 368 functions, in the namespace `sack`.
+Every game has it. These are its 140 types and 370 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -106,6 +106,7 @@ Every game has it. These are its 138 types and 368 functions, in the namespace `
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `seats` | Several players at one computer: who sits where, and the input of each one |
 | `sky` | The sky of the 3D picture, and the time of day |
+| `small_sounds` | Six sounds that every game has, so that something is heard before there is a file |
 
 ## `marks.blood`: The derives that say what a type is
 
@@ -2513,6 +2514,7 @@ pub struct Cue {
     pub volume: f32
     /// From -1, all left, to 1, all right.
     pub pan: f32 = 0.0
+    pub pitch: f32 = 1.0
 }
 
 /// How to play a sound.
@@ -2520,6 +2522,9 @@ pub struct Cue {
 pub struct CueHow {
     pub volume: f32 = 1.0
     pub pan: f32 = 0.0
+    /// How fast it plays: 2 is an octave higher and half as long, and 0.5 an octave lower. 0, less or no number plays nothing, and
+    /// `cx.problems` says so.
+    pub pitch: f32 = 1.0
 }
 
 /// Frames per second of `Audio.push`. One fixed step is 800 of them.
@@ -2533,7 +2538,8 @@ pub struct Audio {
     // private state
 }
 
-/// Plays a WAV or FLAC file of the asset folder once: `cx.audio.play(HIT, volume: 0.5)`.
+/// Plays a WAV or FLAC file of the asset folder once: `cx.audio.play(HIT, volume: 0.5)`. Without a file there are six sounds that every
+/// game has: `cx.audio.play(sack.COIN)`, and `CLICK`, `JUMP`, `HIT`, `BOOM` and `CHIME`.
 pub fn Audio.play(mut a: Audio, sound: Sound, how: CueHow = CueHow {})
 
 /// Adds the finished sound of one fixed step: 800 frames of interleaved stereo, left first. Call it
@@ -3311,4 +3317,55 @@ pub fn Scene.day(mut s: Scene, hour: f32, how: Almanac = Almanac {})
 
 /// What the scene did to its own `day` afterwards, for a renderer to tell. `.None` when all is well.
 pub fn Scene.day_trouble(s: Scene) -> Option<str>
+```
+
+## `small_sounds.blood`: Six sounds that every game has, so that something is heard before there is a file
+
+```blood
+/// A button, or a step in a menu.
+pub const CLICK: Sound = Sound { path: "sack/click" }
+
+/// Something was picked up.
+pub const COIN: Sound = Sound { path: "sack/coin" }
+
+/// Up it goes.
+pub const JUMP: Sound = Sound { path: "sack/jump" }
+
+/// Somebody was hit, or something fell on the ground.
+pub const HIT: Sound = Sound { path: "sack/hit" }
+
+/// Something big broke.
+pub const BOOM: Sound = Sound { path: "sack/boom" }
+
+/// A round is won, or somebody is at the door.
+pub const CHIME: Sound = Sound { path: "sack/chime" }
+
+/// All six.
+pub const SMALL_SOUNDS: [Sound; 6] = [CLICK, COIN, JUMP, HIT, BOOM, CHIME]
+
+/// How a small sound is to be. 0 is what the sound has by itself.
+@derive(Copy)
+pub struct SmallHow {
+    /// In hertz. Twice as much is an octave higher.
+    pub pitch: f32 = 0.0
+    pub seconds: f32 = 0.0
+}
+
+/// One tone that slides from a pitch to another one and dies away.
+@derive(Copy)
+pub struct SlideHow {
+    /// In hertz.
+    pub from: f32
+    pub to: f32
+    pub seconds: f32 = 0.2
+    /// From 0 to 1. It makes the tone rough.
+    pub noise: f32 = 0.0
+}
+
+/// The samples of one of the six: one channel at `SAMPLE_RATE`, the same on every computer. `.None` for any other sound. For a host and
+/// for a mixer.
+pub fn make_sound(s: Sound, how: SmallHow = SmallHow {}) -> Option<Vec<f32>>
+
+/// The samples of a tone that slides: one channel at `SAMPLE_RATE`. It begins and ends in silence, and is as loud as each of the six.
+pub fn make_slide(how: SlideHow) -> Vec<f32>
 ```

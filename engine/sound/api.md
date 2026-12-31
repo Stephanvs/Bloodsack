@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 129
+Bloodsack's sound. The comment in [`package.blood`](package.blood) says how to begin. These are the 49 types and 137
 functions of the package, in the namespace `sound`.
 
 | File | What it holds |
@@ -26,6 +26,7 @@ functions of the package, in the namespace `sound`.
 | `level` | Loudness, time and fades |
 | `resample` | Changing the rate of a clip |
 | `measure` | Measuring sound |
+| `small` | Small sounds from a few numbers, as clips for a mixer |
 
 ## `clip.blood`: Sounds in memory, and reading files
 
@@ -164,7 +165,7 @@ pub fn Mixer.remove(mut m: Mixer, clip: ClipId)
 /// Lets a clip answer to an engine asset, so `play_cue` finds it.
 pub fn Mixer.name(mut m: Mixer, sound: sack.Sound, clip: ClipId)
 
-/// The clip that answers to an engine asset.
+/// The clip that answers to an engine asset. `sack.COIN` and the others like it answer once one of them was played.
 pub fn Mixer.find(m: Mixer, sound: sack.Sound) -> Option<ClipId>
 
 /// Plays what a game asked for with `cx.audio.play`. The host calls it for each cue of a frame.
@@ -1126,4 +1127,32 @@ pub fn channel(stereo: [f32], which: u64) -> Vec<f32>
 
 /// A sine that starts at zero, for tests and examples.
 pub fn sine(hz: f64, level: f32, frames: u64, rate: u32) -> Vec<f32>
+```
+
+## `small.blood`: Small sounds from a few numbers, as clips for a mixer
+
+```blood
+/// A button, or a step in a menu.
+pub fn click(how: sack.SmallHow = sack.SmallHow {}) -> Clip
+
+/// Something was picked up: two notes, and the second one is higher and rings.
+pub fn coin(how: sack.SmallHow = sack.SmallHow {}) -> Clip
+
+/// Up it goes.
+pub fn jump(how: sack.SmallHow = sack.SmallHow {}) -> Clip
+
+/// Somebody was hit, or something fell on the ground.
+pub fn hit(how: sack.SmallHow = sack.SmallHow {}) -> Clip
+
+/// Something big broke.
+pub fn boom(how: sack.SmallHow = sack.SmallHow {}) -> Clip
+
+/// A round is won, or somebody is at the door: a long note.
+pub fn chime(how: sack.SmallHow = sack.SmallHow {}) -> Clip
+
+/// A tone that slides from one pitch to another and dies away. The others are made of it.
+pub fn slide(how: sack.SlideHow) -> Clip
+
+/// Left and right in turn at 48000 frames a second, as a device wants them.
+pub fn Clip.for_device(c: Clip) -> Vec<f32>
 ```
