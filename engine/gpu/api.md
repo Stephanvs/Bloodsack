@@ -355,7 +355,7 @@ pub fn Gpu.takes_samples(g: Gpu, format: Format, samples: u32) -> bool needs { D
 /// Nanoseconds on a clock that never goes back, to measure with.
 pub fn Gpu.now_ns(_g: Gpu) -> u64 needs { Driver }
 
-/// Waits until the GPU has nothing left to do.
+/// Waits until the GPU has nothing left to do. Returns at once when `caps().waits` is false.
 pub fn Gpu.wait(g: Gpu) needs { Driver }
 
 /// Makes a buffer: `g.buffer(4096, vertex: true)`. Its contents start undefined.
@@ -468,6 +468,10 @@ pub struct Caps {
     pub storage_buffers: u32 = 8
     pub uniforms: u32 = 4
     pub color_targets: u32 = 8
+    /// The budget for colour attachments of one pass. Native backends allow eight 16-byte targets.
+    pub color_bytes_per_sample: u32 = 128
+    /// Whether a call may wait for the GPU. Browser main threads cannot; use readback tickets there.
+    pub waits: bool = true
 
     /// Times groups of commands by the card's own clock: `Gpu.time_groups`. SDL 3.4.22 cannot.
     pub timestamps: bool = false
@@ -544,6 +548,7 @@ pub service Driver {
     fn takes_samples(device: u64, format: Format, samples: u32) -> bool;
     /// Nanoseconds on a clock that never goes back.
     fn now_ns() -> u64;
+    /// Waits on a device with `Caps.waits`; otherwise returns at once.
     fn wait(device: u64);
     /// Closes the device. `Gpu.close` has dropped everything it owned.
     fn close(device: u64);
@@ -1050,6 +1055,12 @@ pub struct Shader {
     pub msl: str = ""
     /// Why Slang could not translate this shader to Metal. Other backends can still use it.
     pub msl_why: str = ""
+    /// For WebGPU. Empty when this shader has no portable translation; `wgsl_why` says why.
+    pub wgsl: str = ""
+    /// Why Slang could not translate this shader to WGSL. Other backends can still use it.
+    pub wgsl_why: str = ""
+    /// Looks up generated WGSL in `engine/wgpu`. Games that do not use that package carry only this key.
+    pub wgsl_key: str = ""
     pub samplers: u32 = 0
     /// Read-only storage textures and buffers.
     pub textures: u32 = 0

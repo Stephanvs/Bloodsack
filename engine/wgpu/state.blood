@@ -17,11 +17,54 @@ priv struct State {
     staging: Map<u64, Vec<u8>> = Map.new()
     dropped: Vec<(u64, u32, u32)> = []
     sent: Vec<(u32, u32)> = []
-    surfaces: Map<u64, (u32, u32)> = Map.new()
     mapped: Map<u64, (u64, u64)> = Map.new()
 }
 priv fn release_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
-priv fn new_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State {}) }
+priv fn new_state(kept: u64 = 0) -> std.sync.Shared<std.sync.Mutex<State>> {
+    if kept == 0 { return std.sync.Shared.new_mutex(State {}) }
+    let existing = std.hot.try_with_box_mut<std.sync.Shared<std.sync.Mutex<State>>, std.sync.Shared<std.sync.Mutex<State>>>(kept) { mut held => std.sync.Shared.share(held) }
+    match existing { .Some(held) => held, .None => std.sync.Shared.new_mutex(State {}) }
+}
+
+/// Keeps CPU staging and command state across separate browser frame calls. Pass it to `Persistent(kept)`.
+pub fn keep_driver() -> u64 fails { gpu.Error } {
+    match std.hot.try_box_new(new_state()) {
+        .Ok(id) => id
+        .Err(held) => { release_state(move held)
+            fail gpu.Error { what: "keep WebGPU state", why: "out of CPU memory" } }
+    }
+}
+
+/// Releases kept CPU state after every GPU using it has closed and no `Persistent(kept)` is active.
+pub fn drop_driver(kept: u64) {
+    if std.hot.try_box_into_inner<std.sync.Shared<std.sync.Mutex<State>>>(kept) is .Some(held) { release_state(move held) }
+}
+
+/// Selects CPU state for `Driver`. `Fresh` owns one native scope; `Persistent` borrows a browser session's.
+pub service DriverState { fn kept() -> u64; }
+
+priv fn fresh_driver() -> u64 {
+    let id = keep_driver() ?? 0
+    assert id != 0
+    id
+}
+
+/// Owns the CPU state of one native `provide` scope. Included by `Backend`.
+pub layer Fresh: DriverState {
+    let id: u64 = fresh_driver();
+    defer drop_driver(id);
+    fn kept() -> u64 { id }
+}
+
+/// Reuses a handle returned by `keep_driver` across browser exports. The session calls `drop_driver` at its end.
+pub layer Persistent(id: u64): DriverState {
+    fn kept() -> u64 { id }
+}
+
+priv fn require_driver(id: u64) fails { gpu.Error } {
+    let live = std.hot.try_with_box_mut<std.sync.Shared<std.sync.Mutex<State>>, bool>(id) { mut _held => true }
+    if live.is_none() { fail gpu.Error { what: "use WebGPU CPU state", why: "the persistent driver state was closed. Keep one state for the browser session, pass it to Persistent, and drop it after closing the GPU" } }
+}
 priv fn mapped_here(held: std.sync.Shared<std.sync.Mutex<State>>, at: u64) -> bool {
     std.sync.Shared.with_mutex(held) { mut s => s.mapped.values().any { x => at >= x.0 && at < x.0 + x.1 } }
 }
@@ -60,8 +103,10 @@ priv fn create(device: u64, kind: u32, words: [u32], data: [u8] = []) -> u64 nee
     tagged(device, n)
 }
 priv fn shader(device: u64, s: gpu.Shader) -> u32 needs { Host } fails { gpu.Error } {
-    if s.wgsl.is_empty() { fail gpu.Error { what: "translate ${s.name} for WebGPU", why: if s.wgsl_why.is_empty() { "this shader was built before WGSL output. Run tools/shaders" } else { s.wgsl_why.clone() } } }
-    let bytes = std.bytes.of_str("${s.name}\0${s.wgsl}")
+    let (generated, why) = web_code(s.wgsl_key)
+    let code = if s.wgsl.is_empty() { generated } else { s.wgsl.clone() }
+    if code.is_empty() { fail gpu.Error { what: "translate ${s.name} for WebGPU", why } }
+    let bytes = std.bytes.of_str("${s.name}\0$code")
     create(device, 4, [stage_of(s.stage), s.samplers, s.textures, s.buffers, s.write_textures, s.write_buffers, s.uniforms, s.name.len().to_u32()], bytes)?.to_u32()
 }
 priv fn wait_ticket(device: u64, ticket: u32) needs { Host } fails { gpu.Error } {

@@ -48,6 +48,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`vorbis`](../engine/vorbis/package.blood) | Decodes OGG Vorbis files in plain Blood | [list](../engine/vorbis/api.md) |
 | [`vulkan`](../engine/vulkan/package.blood) | The engine's own Vulkan backend for `engine/gpu` | [list](../engine/vulkan/api.md) |
 | [`web`](../engine/web/package.blood) | A browser host | [list](../engine/web/api.md) |
+| [`wgpu`](../engine/wgpu/package.blood) | An experimental WebGPU backend | [list](../engine/wgpu/api.md) |
 | [`worlds`](../engine/worlds/package.blood) | Worlds and levels for 2D and 3D: a text format, tile maps, terrain, generated layouts and streaming | [list](../engine/worlds/api.md) |
 
 `blood show phys3.Body` prints one type or function with its comment, and `blood map --sig engine/phys3` the

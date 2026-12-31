@@ -393,7 +393,7 @@ pub fn Platform.rumble(_p: Platform, pad: u32, low: f32, high: f32, ms: u32) -> 
 /// Which graphics interface to use. `.Any` lets SDL choose. `.Direct3d12` and `.Vulkan` go through SDL.
 /// `.NativeVulkan` is the engine's own backend from `engine/vulkan`.
 @derive(Copy, Eq, Show)
-pub enum Backend { Any, Direct3d12, Vulkan, NativeVulkan }
+pub enum Backend { Any, Direct3d12, Vulkan, NativeVulkan, WebGpu }
 
 /// How a GPU opens.
 @derive(Copy)

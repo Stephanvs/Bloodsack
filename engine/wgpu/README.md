@@ -1,0 +1,52 @@
+# WebGPU experiment
+
+The engine's GPU contract through wgpu-native, with the same flat host ABI for
+a browser. The loaded Swarm sprites and the gallery's 2D sheet, shapes, text,
+layers and four blend modes have matched Direct3D 12 byte for byte at 480x270.
+3D remains experimental: the renderer's formatless writable images need a
+write-only WGSL representation with their actual format.
+
+Run `python engine/wgpu/fetch.py` before a native build. It verifies the pinned
+release checksum and writes only this package's ignored `vendor/wgpu` folder.
+A build without a dependency on this package does not fetch or link it.
+The notices for distribution are in the root `THIRD_PARTY.md`.
+
+A game adds this dependency:
+
+```blood
+Dep { name: "wgpu", allow_ffi: true, caps: [.Fs, .Stdio, .Scheduler] }
+```
+
+Then it names the backend after the platform and selects it:
+
+```blood
+provide { platform.Native, wgpu.Backend } {
+    platform.play<MyGame>("my_game", gpu: platform.GpuOptions { backend: .WebGpu })
+}
+```
+
+`--gpu webgpu` and `BLOODSACK_GPU=webgpu` select it in a program that provides
+the bundle. Existing choices still reach the provider below. Native Windows
+surfaces are experimental; Linux offscreen uses the same C host.
+
+For browser exports, `keep_driver()` allocates CPU state once for the session.
+Each export provides `{ wgpu.Host, wgpu.Persistent(kept), wgpu.Driver }` above
+the default GPU service. Close the GPU in that scope, then call `drop_driver`.
+`canvas(g, format)` adopts the canvas chosen by the host. The JavaScript host
+must have requested its adapter/device before entering Blood. `ABI.md` defines
+every descriptor and command.
+
+GPU mapping and completion never block in the host. Native Blood polls tickets
+with CPU yields. On a browser, synchronous reads and `submit_and_wait` fail
+with an explanation of the ticket path. `Gpu.wait` returns at once there.
+`gpu.Readback.take` already checks readiness. Hardware rays and wireframe are
+unsupported; mipmaps and blits currently need flat textures. GPU timestamps
+are not implemented.
+
+Shaders are built by `tools/shaders`. The WGSL bodies and compiler diagnostics
+live in this package's generated `web_*.blood` registry. Other packages carry a
+small `Shader.wgsl_key`, so games without this package do not carry the WGSL.
+Manual `Shader.wgsl` remains supported. Native DXIL and SPIR-V bytes are unchanged.
+
+Full verification remains for CI. The experiment's evidence and open gaps are
+in `docs/design/webgpu-fit.md`.

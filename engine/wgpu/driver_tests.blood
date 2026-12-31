@@ -25,20 +25,92 @@ test "native WebGPU uploads and asynchronous readback preserve bytes" {
     }
 }
 
+priv fn across_upload(mut g: gpu.Gpu, kept: u64) -> (gpu.Buffer, gpu.Staging) needs { gpu.Driver, Host } fails { gpu.Error } {
+    provide { Persistent(kept), Driver } {
+        let b = g.buffer(16, storage: true)?
+        let s = g.staging(1024)?
+        s.u32s(g, b, 0, [17, 200, 3000, 40000])
+        let c = g.commands()?
+        s.flush(g, mut c)
+        c.submit()?
+        (b, s)
+    }
+}
+
+priv fn across_read(g: gpu.Gpu, kept: u64, b: gpu.Buffer, move s: gpu.Staging) -> Vec<u32> needs { gpu.Driver, Host } fails { gpu.Error } {
+    provide { Persistent(kept), Driver } {
+        // Re-map the same CPU allocation in another provision, as another browser export does.
+        let s = move s
+        s.u32s(g, b, 0, [41, 52, 63, 74])
+        let c = g.commands()?
+        s.flush(g, mut c)
+        c.submit()?
+        let words = g.read_u32(b, 0, 4)?
+        g.release_staging(move s)
+        words
+    }
+}
+
+priv fn across_close(move g: gpu.Gpu, kept: u64) needs { gpu.Driver, Host } { provide { Persistent(kept), Driver } { g.close() } }
+
+test "CPU staging survives separate driver provisions and closed state is refused" {
+    provide { platform.Plain, Host } {
+        let kept = keep_driver()?
+        defer drop_driver(kept)
+        let g = open()?
+        defer across_close(move g, kept)
+        let (b, s) = across_upload(mut g, kept)?
+        assert across_read(g, kept, b, move s)? == [41, 52, 63, 74]
+    }
+    let closed = keep_driver()?
+    drop_driver(closed)
+    assert (try require_driver(closed)) is .Err(e) && e.why.contains("persistent driver state was closed")
+}
+
+priv fn capture(p: platform.Platform, scene: sack.Scene, pictures: Vec<platform.Picture>, webgpu: bool) -> image.Image needs { platform.Plain, Host } fails { platform.Error, gpu.Error } {
+    let g = if webgpu { open()? } else { platform.open_gpu(p, backend: .Direct3d12)? }
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    defer r.close(g)
+    for x in pictures { r.add_image(mut g, x.path, x.image.w, x.image.h, x.image.pixels)? }
+    image.Image { w: 480, h: 270, pixels: r.snapshot(mut g, scene, 480, 270)? }
+}
+
 @timeout(ms: 120000)
-test "the unchanged Swarm scene draws through the engine renderer on WebGPU" {
+test "loaded Swarm and gallery scenes match Direct3D12 within the existing tolerance" {
     let t = sack.headless<swarm.Swarm>()
     t.hold(.D)
+    t.hold(.MouseLeft)
     t.step(30)
     provide { platform.Plain, Backend, std.sys.Host } {
-        let g = open()?
-        defer g.close()
-        let r = render.Renderer.open(mut g)?
-        defer r.close(g)
-        let bytes = r.snapshot(mut g, t.scene, 480, 270)?
-        assert bytes.len() == 480 * 270 * 4
-        assert bytes.any { x => x != 0 && x != 255 }
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let pictures = first_light.r#swarm.pictures()
+        pictures.push(platform.Picture { path: gallery.SHEET.path.clone(), image: gallery.sheet() })
+        let flat = gallery.flat()
+        let multiply = flat.draws2[0]
+        multiply.blend = .Multiply
+        multiply.pos.y -= 110.0
+        flat.draws2.push(multiply)
+        let screen = flat.draws2[1]
+        screen.blend = .Screen
+        screen.pos.y -= 110.0
+        flat.draws2.push(screen)
+        let scenes = [t.scene.clone(), flat]
+        let names = ["swarm", "flat"]
         std.sys.Fs.make_dir_all(".scratch/wgpu")?
-        std.sys.Fs.write(".scratch/wgpu/swarm.rgba", bytes)?
+        for i in 0..scenes.len() {
+            let want = capture(p, scenes[i], pictures, false)?
+            let got = capture(p, scenes[i], pictures, true)?
+            let diff = image.diff(want, got, image.DiffOptions.within(6))?
+            std.sys.Fs.write(".scratch/wgpu/${names[i]}-direct3d12.png", image.png_encode(want)?)?
+            std.sys.Fs.write(".scratch/wgpu/${names[i]}-webgpu.png", image.png_encode(got)?)?
+            std.sys.Stdio.write_out("${names[i]}: ${diff.mismatched} pixels over6, max ${diff.max_delta}\n")?
+            assert diff.mismatched * 1000 <= 480 * 270
+            if i == 0 {
+                let missing = capture(p, scenes[i], [], true)?
+                assert image.diff(got, missing, image.DiffOptions.within(6))?.mismatched > 50
+            }
+        }
     }
 }
