@@ -162,7 +162,8 @@ def main():
         try:
             return windows(policy, packages)
         finally:
-            report(names(sorted(optional & set(members()))), portable["optional_reason"])
+            if optional:
+                report(names(sorted(optional & set(members()))), portable["optional_reason"])
     if host == "linux-native":
         return filtered(policy, policy["packages"], "Linux SDL")
     excluded = set(policy["packages"])
