@@ -120,9 +120,9 @@ grep -q 'Dep { name: "replay" }' game/package.blood
 "#
 
 test "a recording of the tool opens in the package replay" {
-    // It says which files came, and what was in them.
+    // It says which file came, and what was in it.
     let files: Map<str, Vec<u8>> = Map.new()
-    provide { std.sys.Host } { for f in [STAR.path, CATCH.path] { files.insert(f.clone(), std.sys.Fs.read("assets/$f")?) } }
+    provide { std.sys.Host } { files.insert(STAR.path.clone(), std.sys.Fs.read("assets/${STAR.path}")?) }
     let p: replay.Playback<World> = replay.open(sack.Recording.parse(RUN)?, files)?
     p.seek_frame(90)
     let far = p.cx.time.tick

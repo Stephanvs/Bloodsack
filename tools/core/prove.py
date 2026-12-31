@@ -431,6 +431,8 @@ def newcomer(program, tmp):
         code, out = sack(program, folder, "add", package)
         if code != 0 or f"The first lines of engine/{package}/package.blood" not in out or f'Dep {{ name: "{package}" }}' not in read(f"{folder}/game/package.blood"):
             wrong.append(f"`sack add {package}` must name it in the manifest. It ended with {code}:\n{out}")
+    # Somebody has put a sound there. Its name in the game has another letter.
+    write(f"{folder}/assets/catch.wav", "a sound")
     write(f"{folder}/game/game.blood", POSTER)
     write(f"{folder}/game/game_tests.blood", 'namespace posters\n\ntest "World holds together" { assert sack.try_game<World>() == "" }\n')
     line = 1 + POSTER.split("\n").index('const CLICK: sack.Sound = sack.Sound { path: "Catch.wav" }')

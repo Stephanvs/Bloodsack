@@ -1351,7 +1351,7 @@ ok: everything compiles
 ok: 4 tests pass
 ok: `World` depends on the seed, the saves and the input alone. The compiler proves that, except for `image.image_try_write_out_u8`, `image.png_decode_frame_into`, `image.png.inflate_rows_into`, `image.tiff_check_chain`, which come with Blood. Somebody has read them
 ok: a hook calls every system, 4 systems in all
-ok: 2 files that the source names are in the asset folder
+ok: 1 file that the source names is in the asset folder
 ok: all is well
 ```
 
@@ -1360,7 +1360,7 @@ ok: all is well
 | `everything compiles` | `blood check` passes, also for what no test reaches |
 | `4 tests pass` | `blood test` ran them, with `sack.try_game` among them. `sack check --quick` runs only those that play the game |
 | `a hook calls every system` | No function with `@derive(System)` is forgotten. For a module that the game names in its `package.blood`, a note lists the systems that it does not call |
-| `2 files that the source names ..` | Every picture, sound and model that the game names lies in `assets`. No test finds a missing one, because a test without files has no asset folder |
+| `1 file that the source names ..` | Every picture, sound and model that the game names lies in `assets`. No test finds a missing one, because a test without files has no asset folder |
 | `note: in ..` | What the inspector cannot change in a component, and why. That is no mistake |
 | `depends on the seed, ..` | No hook can reach a clock, a counter or a thread, on any path. The compiler proves that for a test that plays the game, so the game needs one. It names what it cannot prove and a person has read, as here for a game that loads pictures itself |
 
