@@ -16,12 +16,11 @@ File requests use fetch inside `assets/` and arrive as later-frame input.
 
 The build asks Blood which generated shader factories reach the browser's
 renderer, and writes only those registry entries into its private copy. Swarm
-needs four entries: its startup is 1,408,435 bytes as served without compression.
-Per-response gzip level 6 is 503,177 bytes and Brotli quality 6 is 409,747 bytes,
-leaving PNGs unchanged. `node tools/web/sizes.mjs FOLDER` repeats this calculation.
+uses 11 entries with the shared renderer; the last uncompressed startup was
+1,522,304 bytes (1,480,551 bytes of wasm). `node tools/web/sizes.mjs FOLDER` repeats this calculation.
 
-`render.Flat` draws sprites, shapes, world text and the HUD through the shared
-`wgpu.Driver` and the engine's Slang/WGSL shaders. There is no separate browser
+`render.Renderer` and its shared `render.Flat2` passes draw sprites, shapes, world
+text and the HUD through `wgpu.Driver` and the engine's Slang/WGSL shaders. There is no separate browser
 painter. PNG/JPEG/WebP images load before the first frame when listed in the
 delivery, and later images load when first seen. Swarm's three PNGs are made
 from its existing procedural sprites by `examples/swarm/assets/make.py`.
@@ -32,7 +31,8 @@ audio context after a press. The current host draws unlit 2D; 2D lighting,
 3D and recovery after a lost GPU are not implemented. Physical gamepad
 hardware is unproven; its mapping is tested with simulated browser devices.
 
-`screen.show` menus use the native screen painter, font atlas and shaders too.
+`screen.show` menus use the same `screen.Screen` pass, font atlas and shaders.
+The generated entry retains its layer state across exported frame calls.
 The build reads the UI field lent by the game's main, just as `sack shot` does.
 To prove the unchanged `sack new` template, generate a project and build it for
 the web, then prepare the separate native test driver:

@@ -25,11 +25,11 @@ export class WebGPUHost {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw Error('No WebGPU adapter is available');
     const optional = ['shader-f16','float32-filterable','texture-compression-bc','depth32float-stencil8','indirect-first-instance','rg11b10ufloat-renderable'];
-    const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)) });
+    const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)), requiredLimits: { maxStorageTexturesPerShaderStage: Math.min(8, adapter.limits.maxStorageTexturesPerShaderStage) } });
     const host = new WebGPUHost();
     Object.assign(host, { canvas, adapter, device, memory, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
-    host.context = canvas.getContext('webgpu'); const format = navigator.gpu.getPreferredCanvasFormat(); host.format = `${format}-srgb`;
-    host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    host.context = canvas.getContext('webgpu'); const format = 'rgba8unorm'; host.format = `${format}-srgb`;
+    host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
     device.addEventListener('uncapturederror', e => host.fail(e.error.message));
     device.lost.then(info => { if (!host.closed) { host.lost = true; host.fail(`device lost: ${info.message}`); } });
     return host;
@@ -121,6 +121,8 @@ export class WebGPUHost {
     new Uint8Array(buffer.getMappedRange()).set(bytes); buffer.unmap(); return buffer;
   }
   submit(words, bytes) {
+    // Blood still returns its linear command list after a refused draw. Never present its partial work.
+    if (this.discardNext) { this.discardNext = false; return this.keep(8, { state: 1, bytes: new Uint8Array() }); }
     // Both are copied now. No pending promise retains a wasm view after this function returns.
     const stream = Uint32Array.from(words), data = Uint8Array.from(bytes), resources = [];
     const encoder = this.device.createCommandEncoder();

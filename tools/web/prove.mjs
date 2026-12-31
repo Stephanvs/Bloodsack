@@ -57,6 +57,7 @@ try {
       await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
       await cdp.call('Page.navigate', { url: `${base}?manual&mute&seed=73` });
       await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+14000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#status')?.textContent)):setTimeout(check,20);check()})`);
+      if (process.argv.includes('--frame-times')) await cdp.evaluate('window.frameTimes=[]; window.frameLatency=[]; const step=sack.step.bind(sack); sack.step=(...args)=>{const start=performance.now();const result=step(...args);const index=frameTimes.length;frameTimes.push(performance.now()-start);sack.renderer.device.queue.onSubmittedWorkDone().then(()=>frameLatency[index]=performance.now()-start);return result}');
       const key = (type, code, key) => cdp.call('Input.dispatchKeyEvent', { type, code, key, windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 27 });
       await key('keyDown', 'KeyD', 'd');
       await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 700, y: 360, button: 'left', clickCount: 1 });
@@ -90,6 +91,8 @@ try {
       assert(await cdp.evaluate("sack.files.some(x=>x.path==='proof.txt' && new TextDecoder().decode(x.bytes)==='fetch works\\n')"), 'fetch result did not arrive');
       assert(await cdp.evaluate("JSON.parse(localStorage.getItem(sack.storageKey)).some(x=>x.key==='web-proof'&&x.text==='7')"), 'save did not persist');
       const measured = await cdp.evaluate('({firstPictureMs:sack.renderer.firstPictureMs,frames:sack.frames,inputCount:sack.inputCount,problems:sack.problems,gpuErrors:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
+      assert(measured.wasmBytes <= 1700000, `Swarm wasm exceeds the 1.7 MB size guard: ${measured.wasmBytes}`);
+      if (process.argv.includes('--frame-times')) measured.frameTimes = await cdp.evaluate('(()=>{const stats=a=>{const sorted=a.slice(1).filter(Number.isFinite).sort((a,b)=>a-b);return{samples:sorted.length,meanMs:sorted.reduce((a,b)=>a+b,0)/sorted.length,medianMs:sorted[Math.floor(sorted.length/2)],p95Ms:sorted[Math.floor(sorted.length*.95)]}};return{cpu:stats(frameTimes),completion:stats(frameLatency),shaders:[...sack.renderer.objects.values()].filter(o=>o.kind===4).map(o=>o.entry)}})()');
       assert.deepEqual(measured.problems, []); assert.deepEqual(measured.gpuErrors, []); assert.deepEqual(cdp.errors, []);
       if (graphicsProof) measured.bridge = await cdp.evaluate("import('/__test/wgpu-proof.mjs').then(m=>m.prove())");
       if (expectedPictures) {

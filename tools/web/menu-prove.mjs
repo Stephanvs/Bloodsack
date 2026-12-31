@@ -12,11 +12,13 @@ const runs = JSON.parse(readFileSync(join(native, 'replay.json'), 'utf8'));
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
 const omit = process.argv.includes('--omit-menu');
 const canvasPNG = process.argv.includes('--canvas-png');
+let downloadBytes = 0;
 const server = createServer((req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost'), name = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).slice(1), path = resolve(root, name);
     if (!path.startsWith(root + sep)) { res.writeHead(403).end(); return; }
     let bytes = readFileSync(path);
+    downloadBytes += bytes.length;
     if (canvasPNG && name === 'host.mjs') {
       const source=bytes.toString(); assert(source.includes('&& this.exports.sack_web_picture'));
       bytes=Buffer.from(source.replace('&& this.exports.sack_web_picture', '&& false'));
@@ -29,12 +31,15 @@ const server = createServer((req, res) => {
   } catch { res.writeHead(404).end(); }
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
-const results = [];
+const results = [], deliveries = [];
 try {
   for (const run of runs) await withEdge(async cdp => {
+    downloadBytes = 0;
     await cdp.call('Emulation.setDeviceMetricsOverride', { width:1280, height:720, deviceScaleFactor:1, mobile:false });
     await cdp.call('Page.navigate', { url:`http://127.0.0.1:${server.address().port}/?manual&mute&seed=1` });
     await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+14000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#status')?.textContent)):setTimeout(check,20);check()})`);
+    assert(downloadBytes <= 4550000, `starter startup exceeds the 4.55 MB size guard: ${downloadBytes}`);
+    const startupBytes = downloadBytes;
     await cdp.evaluate("document.querySelector('#status').style.display='none'; window.arriving=[]; const fetchFile=sack.fetchFile.bind(sack); sack.fetchFile=want=>{const p=fetchFile(want);arriving.push(p);return p}");
     for (let frame=0; frame<run.frames.length; frame++) {
       for (const e of run.frames[frame].events) {
@@ -62,11 +67,12 @@ try {
       assert.equal(mismatched,0,`${check.name}: ${mismatched} pixels differ by more than 6, max ${maxDelta}`);
     }
     assert.deepEqual(await cdp.evaluate('sack.problems'),[]); assert.deepEqual(await cdp.evaluate('sack.renderer.errors'),[]);assert.deepEqual(cdp.errors,[]);
+    deliveries.push({ run:run.name, startupBytes, ...await cdp.evaluate('({wasmBytes:sack.wasmBytes,firstPictureMs:sack.renderer.firstPictureMs})') });
     await cdp.evaluate('sack.close()');
   });
   assert.equal(results.length,6);
-  writeFileSync(join(root,'menus.json'),JSON.stringify({status:'PASS',results},null,2));
-  console.log(JSON.stringify({status:'PASS',results},null,2));
+  writeFileSync(join(root,'menus.json'),JSON.stringify({status:'PASS',results,deliveries},null,2));
+  console.log(JSON.stringify({status:'PASS',results,deliveries},null,2));
 } finally { await new Promise(r=>server.close(r)); }
 
 function lastPointer(frames,at) { for(let i=at;i>=0;i--){const pointer=frames[i].events.findLast(e=>e.kind==='pointer');if(pointer)return pointer;}throw Error('mouse press without a pointer'); }

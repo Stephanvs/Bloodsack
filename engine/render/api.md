@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 62 types and 192
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 63 types and 199
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -15,6 +15,7 @@ functions of the package, in the namespace `render`.
 | `flat_light` | The light on flat things, between the scene that says it and the layer that works it out |
 | `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
 | `frame` | The frame while it is drawn: what a pass may use, and short ways to do what most passes do |
+| `kept` | State that a host keeps across separate provide scopes |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
 | `levels` | Simpler versions of a model |
 | `loan` | What a game lends to a pass for one picture |
@@ -401,7 +402,7 @@ pub service Passes {
 pub layer NoMore: Passes
 
 /// The engine's own passes. `platform.Native` holds it. Name your layers after it.
-pub bundle Engine = { NoMore, Standard }
+pub bundle Engine = { ScopedState, NoMore, Pictures, Standard }
 
 /// Everything a pass can use. `Passes.run` gets it with the name of the pass to draw.
 ///
@@ -519,6 +520,34 @@ pub fn Frame.far_shadow(f: Frame) -> gpu.Sampled
 
 /// The air before see-through things, to bind where a shader calls `veil_before`. It is there in every frame.
 pub fn Frame.veil(f: Frame) -> gpu.Sampled
+```
+
+## `kept.blood`: State that a host keeps across separate provide scopes
+
+```blood
+/// A host's kept handles by layer name. The default keeps every layer scoped as on the desktop.
+pub service LayerState default ScopedState { fn handle(name: str) -> u64; }
+
+/// Ordinary lexical layer state, without a host-owned handle.
+pub layer ScopedState: LayerState { fn handle(_name: str) -> u64 { 0 } }
+
+/// Supplies typed kept handles across separate exported calls. The generated host owns and drops them.
+pub layer Retained(handles: Vec<(str, u64)>): LayerState needs { LayerState }
+
+/// A layer initializer's handle, through an ordinary function call supported by Blood's layer steps.
+pub fn layer_handle(name: str) -> u64 needs { LayerState }
+
+/// Keeps typed layer state. Drop it after the GPU and all scopes that hold it have closed.
+pub fn keep<T: std.Portable + std.Storable>(move state: T) -> u64 fails { gpu.Error }
+
+/// Borrows kept state for a layer scope. Zero makes fresh lexical state. Check kept before using a nonzero handle.
+pub fn hold<T: std.Portable + std.Storable>(id: u64, fresh: () -> T from { fresh }) -> std.sync.Shared<std.sync.Mutex<T>>
+
+/// Whether a host handle still names this type of state. Zero always means ordinary lexical state.
+pub fn kept<T: std.Portable + std.Storable>(id: u64) -> bool
+
+/// Releases the host's ownership of kept state. Stale and wrong-type handles leave other state alone.
+pub fn drop<T: std.Portable + std.Storable>(id: u64)
 ```
 
 ## `lamps.blood`: Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles
@@ -794,6 +823,12 @@ pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: T
 
 /// Prepares the light pipeline for surfaces drawn by another layer, before their first use during play.
 pub fn Frame.ready_surfaces(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error }
+
+/// The flat passes shared by render.Engine and render.Flat2.
+pub layer Pictures: Passes needs { Passes, gpu.Driver }
+
+/// The engine's flat passes, with a named refusal for a scene that asks for 3D.
+pub bundle Flat2 = { ScopedState, NoMore, Pictures, OnlyFlat }
 ```
 
 ## `plan.blood`: The plan of a frame: which passes run, in which order, and what each one reads and writes
@@ -1160,7 +1195,10 @@ pub struct Viewer {
     pub player: Option<sack.Player> = .None
 }
 
-/// Builds what every frame needs. Pipelines are built by the first frame that uses them.
+/// Builds the renderer without built-in 3D models. Pair with draw_flat and render.Flat2.
+pub fn Renderer.open_flat(mut g: gpu.Gpu) -> Renderer needs { gpu.Driver } fails { gpu.Error }
+
+/// Builds the renderer for 2D and 3D, including its built-in models.
 pub fn Renderer.open(mut g: gpu.Gpu) -> Renderer needs { gpu.Driver } fails { gpu.Error }
 
 /// Releases what the GPU does not own.
@@ -1207,6 +1245,9 @@ pub fn Renderer.unfinished(r: Renderer) -> str
 /// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards. With `scene.views` it has a part
 /// for each of them.
 pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error }
+
+/// Draws a flat scene with the same renderer and passes, leaving out 3D preparation. 3D content is refused.
+pub fn Renderer.draw_flat(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error }
 
 /// Draws a scene as several see it, each into their part of `picture`, such as two players side by side. The models, their poses and the
 /// lamps are worked out once for all of them. The interface and all 2D things of the scene lie over the whole picture. A scene without

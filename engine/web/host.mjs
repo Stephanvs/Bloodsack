@@ -47,6 +47,7 @@ export class Host {
         else if (kind === 5) void this.playFile(JSON.parse(text));
         else if (kind === 6) this.snapshot = JSON.parse(text);
         else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
+        else if (kind === 9) this.renderer.discardNext = true;
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
       ...this.renderer.imports(),

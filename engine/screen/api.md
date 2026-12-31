@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 9
+Shows a game's menus: it draws what `engine/gui` built, over the engine's picture. The comment in [`package.blood`](package.blood) says how to begin. These are the 6 types and 11
 functions of the package, in the namespace `screen`.
 
 | File | What it holds |
@@ -22,7 +22,14 @@ pub fn show(ui: gui.Ui) needs { Easel }
 pub service Easel { fn lend(ui: gui.Ui) }
 
 /// Name it in `main` after `platform.Native`, and after the layers whose work the menus cover.
-pub layer Screen: render.Passes, Easel needs { render.Passes, gpu.Driver }
+/// A host may supply keep_screen through render.Retained to keep its atlas across provide scopes.
+pub layer Screen: render.Passes, Easel needs { render.Passes, gpu.Driver, render.LayerState }
+
+/// Keeps screen.Screen state for a host whose provide scope ends between pictures.
+pub fn keep_screen() -> u64 fails { gpu.Error }
+
+/// Releases kept screen.Screen state after the GPU and its provide scopes have closed.
+pub fn drop_screen(kept: u64)
 
 /// Lends the UI of a tool, which lies over the game and over its menus. In a picture for which nobody does, there
 /// is none.

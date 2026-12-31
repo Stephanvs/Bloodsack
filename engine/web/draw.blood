@@ -1,136 +1,107 @@
-/// The engine's 2D painter and its Slang shaders over the same gpu.Driver as a desktop.
+/// The shared renderer and passes over the browser gpu.Driver.
 namespace web
 
-priv linear struct Painter {
-    card: gpu.Gpu
-    flat: render.Flat
-    surface: gpu.Surface
-    images: Map<str, gpu.Texture> = Map.new()
-    missing: gpu.Texture
-    menu: screen.Painter = screen.Painter.new()
+/// Selects geometry preparation in the shared renderer. The generated entry chooses it for the game.
+pub service Drawing {
+    fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error };
+    fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error };
 }
 
-fn painter_open(format: u32) -> u64 needs { wgpu.Host, gpu.Driver } fails { gpu.Error } {
+/// Flat preparation without built-in 3D models. Pair with render.Flat2.
+pub layer FlatDrawing: Drawing needs { gpu.Driver, render.Passes } {
+    fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error } { render.Renderer.open_flat(mut g)? }
+    fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error } { r.draw_flat(mut g, mut c, scene, target)? }
+}
+
+/// Complete geometry preparation. Pair with render.Engine.
+pub layer SpatialDrawing: Drawing needs { gpu.Driver, render.Passes } {
+    fn open(mut g: gpu.Gpu) -> render.Renderer fails { gpu.Error } { render.Renderer.open(mut g)? }
+    fn draw(mut r: render.Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, target: gpu.Texture) fails { gpu.Error } { r.draw(mut g, mut c, scene, target)? }
+}
+
+priv linear struct Display {
+    card: gpu.Gpu
+    renderer: render.Renderer
+    surface: gpu.Surface
+}
+
+fn display_open(format: u32) -> u64 needs { wgpu.Host, gpu.Driver, Drawing } fails { gpu.Error } {
+    if format != 3 { fail gpu.Error { what: "open the browser renderer", why: "the shared renderer needs an rgba8unorm-srgb canvas view" } }
     let g = wgpu.open()?
-    let output: gpu.Format = if format == 5 { .Bgra8Srgb } else if format == 3 { .Rgba8Srgb } else if format == 4 { .Bgra8 } else { .Rgba8 }
     let made = try {
-        let surface = wgpu.canvas(g, output)?
-        let flat = render.Flat.open(mut g, output)?
-        let missing = g.texture(gpu.TextureSpec { width: 1, height: 1, format: .Rgba8Srgb })?
-        let staging = g.staging(1024)?
-        staging.image(g, missing, [255, 0, 255, 255])
-        let c = g.commands()?
-        staging.flush(g, mut c)
-        let sent = try c.submit()
-        g.release_staging(move staging)
-        sent?
-        (flat, surface, missing)
+        let surface = wgpu.canvas(g, .Rgba8Srgb)?
+        let renderer = Drawing.open(mut g)?
+        (renderer, surface)
     }
     match made {
-        .Err(e) => {
-            g.close()
-            fail e
-        }
-        .Ok((flat, surface, missing)) => {
-            match std.hot.try_box_new(Painter { card: move g, flat, surface, missing }) {
-                .Ok(id) => id
-                .Err(p) => {
-                    painter_release(move p)
-                    fail gpu.Error { what: "keep the browser painter", why: "out of memory" }
-                }
-            }
+        .Err(e) => { g.close()
+            fail e }
+        .Ok((renderer, surface)) => match std.hot.try_box_new(Display { card: move g, renderer, surface }) {
+            .Ok(id) => id
+            .Err(p) => { display_release(move p)
+                fail gpu.Error { what: "keep the browser renderer", why: "out of memory" } }
         }
     }
 }
 
-fn painter_release(move p: Painter) needs { gpu.Driver } {
-    let Painter { card, flat, menu, .. } = move p
-    menu.close(mut card)
-    flat.close(card)
+fn display_release(move p: Display) needs { gpu.Driver } {
+    let Display { card, renderer, .. } = move p
+    renderer.close(card)
     card.close()
 }
-
-fn painter_put(id: u64, move p: Painter) needs { gpu.Driver } {
-    match std.hot.try_box_put(id, move p) { .None => {}, .Some(left) => painter_release(move left) }
+fn display_put(id: u64, move p: Display) needs { gpu.Driver } {
+    match std.hot.try_box_put(id, move p) { .None => {}, .Some(left) => display_release(move left) }
+}
+fn display_close(id: u64) needs { gpu.Driver } {
+    match std.hot.try_box_into_inner<Display>(id) { .None => {}, .Some(p) => display_release(move p) }
 }
 
-fn painter_close(id: u64) needs { gpu.Driver } {
-    match std.hot.try_box_into_inner<Painter>(id) { .None => {}, .Some(p) => painter_release(move p) }
-}
-
-fn painter_draw(id: u64, scene: sack.Scene) needs { gpu.Driver, Browser } fails { gpu.Error } {
-    let .Some(p) = std.hot.try_box_take<Painter>(id) else { fail gpu.Error { what: "draw the browser frame", why: "the painter was closed" } }
+fn display_draw(id: u64, scene: sack.Scene) needs { gpu.Driver, Drawing, Browser } fails { gpu.Error } {
+    let .Some(p) = std.hot.try_box_take<Display>(id) else { fail gpu.Error { what: "draw the browser frame", why: "the renderer is closed" } }
     let done = try {
         let c = p.card.commands()?
         if c.next_picture(p.surface) is .Some(target) {
-            let images: Vec<gpu.Texture> = [p.images.lookup(image.path) ?? p.missing for image in scene.images]
-            p.flat.lay_out(scene, images, math.Vec2.new(target.width.to_f32(), target.height.to_f32()))
-            p.flat.upload(mut p.card, mut c) catch { e => c.refuse(e) }
-            let b = scene.background
-            let pass = c.render([gpu.ColorTarget { texture: target, clear: .Some([render.linear(b.r), render.linear(b.g), render.linear(b.b), b.a]) }])
-            p.flat.draw(mut c, mut pass)
-            pass.end()
-            let paths = p.menu.images()
-            if !paths.is_empty() { Browser.message(8, std.bytes.of_str(std.json.encode(paths))) }
-            let menus: Vec<screen.PaintedImage> = [screen.PaintedImage { texture: p.images.lookup(path) } for path in paths]
-            p.menu.draw(mut p.card, mut c, target, menus) catch { e => c.refuse(e) }
+            p.renderer.time = scene.now.to_f32()
+            Drawing.draw(mut p.renderer, mut p.card, mut c, scene, target) catch { e => {
+                // Return the linear list through submit, but never queue a partial browser picture.
+                Browser.message(9, [])
+                c.refuse(e)
+            } }
         }
         c.submit()?
+        let paths = p.renderer.take_wanted()
+        if !paths.is_empty() { Browser.message(8, std.bytes.of_str(std.json.encode(paths))) }
     }
-    painter_put(id, move p)
+    for problem in p.renderer.problems() { Browser.message(4, std.bytes.of_str(problem)) }
+    p.renderer.clear_problems()
+    display_put(id, move p)
     done?
 }
 
-/// Lends a menu to the painter handle supplied by `frame_with`. The game source still lends it with screen.show in main.
-pub fn menu(painter: u64, ui: gui.Ui) {
-    let _ = std.hot.try_with_box_mut<Painter, ()>(painter) { mut p => p.menu.lend(ui) }
-}
-
-/// Shows a supplied scene through this session's painter, without advancing or changing the game. For host previews and picture tests.
-pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, Browser } {
-    let painter = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.painter } ?? 0
-    match try painter_draw(painter, scene) {
+/// Draws a supplied fixture through the complete engine renderer.
+pub fn show<G: sack.Game + sack.World + std.Storable>(id: u64, scene: sack.Scene) -> u32 needs { gpu.Driver, Drawing, Browser } {
+    let display = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.display } ?? 0
+    match try display_draw(display, scene) {
         .Ok(_) => 1
-        .Err(e) => {
-            Browser.message(4, std.bytes.of_str(e.text()))
-            0
-        }
+        .Err(e) => { Browser.message(4, std.bytes.of_str(e.text()))
+            0 }
     }
 }
 
-/// Adds a decoded image to the browser painter, outside game state. Rows are tightly packed RGBA8 in sRGB.
+/// Adds raw RGBA to the renderer's existing image arrival path.
 pub fn image<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], width: u32, height: u32, bytes: [u8]) -> u32 needs { gpu.Driver, Browser } {
     let name = std.text.from_utf8_slice(path) ?? { return 0 }
-    let painter = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.painter } ?? 0
-    if painter == 0 || width == 0 || height == 0 || width.to_u64() * height.to_u64() * 4 != bytes.len() { return 0 }
-    let .Some(p) = std.hot.try_box_take<Painter>(painter) else { return 0 }
-    let made = try {
-        let texture = p.card.texture(gpu.TextureSpec { width, height, format: .Rgba8Srgb })?
-        let staging = p.card.staging((bytes.len() + 1024).to_u32())?
-        staging.image(p.card, texture, bytes)
-        let c = p.card.commands()?
-        staging.flush(p.card, mut c)
-        let sent = try c.submit()
-        p.card.release_staging(move staging)
-        sent?
-        if p.images.lookup(name) is .Some(old) { p.card.release_texture(old) }
-        p.images.insert(name, texture)
-    }
-    painter_put(painter, move p)
-    match made {
-        .Ok(_) => 1
-        .Err(e) => {
-            Browser.message(4, std.bytes.of_str(e.text()))
-            0
-        }
-    }
+    let display = std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.display } ?? 0
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() * 4 != bytes.len() { return 0 }
+    let .Some(p) = std.hot.try_box_take<Display>(display) else { return 0 }
+    let made = try p.renderer.add_image(mut p.card, name, width, height, bytes)
+    display_put(display, move p)
+    match made { .Ok(_) => 1, .Err(e) => { Browser.message(4, std.bytes.of_str(e.text()))
+            0 } }
 }
 
-/// Decodes PNG bytes as the native host does. Canvas decoding loses the colour of transparent edge texels.
+/// Preserves PNG texels exactly as the native host does.
 pub fn picture<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], bytes: [u8]) -> u32 needs { gpu.Driver, Browser } {
-    let decoded = image.decode(bytes, image.Caps.default()) catch { _ => {
-        Browser.message(4, std.bytes.of_str("could not decode the browser image"))
-        return 0
-    } }
+    let decoded = image.png_decode(bytes, image.Caps.default(), .Libpng) ?? { return 0 }
     image<G>(id, path, decoded.w, decoded.h, decoded.pixels)
 }
