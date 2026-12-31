@@ -30,7 +30,9 @@ Scenes, measures and proofs for `engine/phys3`. Run every command from the root 
 
 ## Measures
 
-- `blood run --release phys3_check.main` prints the quality table, with the median and the worst of 24 runs where chance has a part.
+- `blood run --release phys3_check.main` prints the quality table, with the median and the worst of 32 runs where chance has a part. It names the seeds and pile sizes.
+- `blood run --release phys3_check.main -- seeds 1 32` prints each bowl and ragdoll fall as CSV: overlap, joint gap, awake bodies and energy at 10 s, peak energy gain, and first rest through 40 s. `seeds 33 32` gives a disjoint sample for measuring the spread between starts. Compare a change on the same seeds, and compare the old version on the disjoint seeds too. A worst case alone can move by tens of percent in a chaotic pile.
+- Save those three CSVs, then run `python examples/phys3_check/compare_seeds.py old.csv new.csv other.csv`. It prints their medians, means, worst cases, and the distances between their cumulative distributions. This is a description of the spread, not a significance test or an automatic pass.
 - `blood run --release phys3_check.speed.main -- rain` times 5,000 awake boxes, on one thread and on all. `tipped` in the place of `rain` is 4,000 boxes tipped out among 400 crates that sleep, and `rolling` is 20 balls that roll over 5,000 crates that sleep.
 - `python examples/phys3_check/measure.py [fall|stand|rain|rest|tipped|rolling] [--threads]` times fixed workloads and counts CPU cycles. Windows only.
 - `blood run --release phys3_check.lab.main -- chain` compares ways to solve joints. `-- 10` compares solvers on a stack.

@@ -249,12 +249,40 @@ A straight stack is chaos too. Nothing but rounding tells it which way to lean, 
 
 Turning the normals of a carried contact with the bodies changed none of these numbers. Solving every second pass backwards made all of them worse, and no pile fell asleep any more: each substep starts from what the last one ended with, and that only fits when the order stays.
 
+The GJK separation filter below changes a hull's speculative shell near corners. Its Euclidean distance can
+exceed the margin when every face and edge plane of SAT is still within it. These are separated shapes,
+so rejecting them is valid, but the changed speculative contacts can change how a heap lands.
+
+Before accepting it, the same bowl of 100 mixed shapes and three exact ragdolls was run on seeds 1 to 32
+with and without the filter. The unchanged version was also run on seeds 33 to 64 to measure the spread
+between starts. Each sample records overlap from second 2 to 10, joint gap and energy through second 10,
+and the first rest through second 40. The old code is `2405a1418c78956b3af469208db9d9bd06fc133e0211e7c022ae047aa1ea64a1`.
+`blood run --release phys3_check.main -- seeds 1 32` prints the samples; `33 32` selects the disjoint group.
+`examples/phys3_check/compare_seeds.py` compares the three saved CSVs.
+
+| Measure | Before: median, mean, worst | GJK filter: median, mean, worst | Before, other seeds: median, mean, worst |
+|---|---|---|---|
+| Deepest overlap, mm | 22.258, 20.653, 33.166 | 22.258, 21.238, 47.496 | 23.405, 25.928, 63.829 |
+| Mean overlap at 10 s, mm | 0.254, 0.253, 0.326 | 0.247, 0.249, 0.308 | 0.243, 0.243, 0.289 |
+| Widest joint gap, mm | 2.806, 3.643, 12.103 | 2.860, 3.735, 12.821 | 2.445, 3.282, 9.603 |
+| Awake at 10 s | 0, 11.062, 126 | 0, 11.438, 126 | 0, 7.750, 125 |
+| Energy at 10 s, % of initial | 12.276, 12.257, 14.132 | 12.276, 12.279, 14.139 | 12.301, 12.370, 13.699 |
+| Peak energy above initial, % | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 |
+| First rest, s | 7.550, 8.040, 22.383 | 7.383, 7.979, 22.383 | 7.567, 8.040, 12.017 |
+
+All 96 bowls slept before 40 s. The largest distance between cumulative distributions is 0.031 for
+overlap after the change, against 0.219 between the two unchanged groups; for joint gap it is 0.062
+against 0.156. The other measures are also within the spread between the unchanged groups, and no
+energy gain was seen. This sample supports accepting the speed gain; it cannot rule out every rare
+bad pile. A worst case by itself is not a quality gate for a chaotic scene.
+
 ## Speed
 
 A step of 5,000 boxes goes through about 10 MB of data. The arithmetic is quick. The wait for memory is what costs, and all the more when other programs use the same cache. Most of the points below are about that.
 
 - **Eight at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD. So is what each body needs before the solver and after it.
 - **Eight edge arcs.** A hull keeps the directions and neighbouring normals of eight edges together. The separating axis test rejects their arcs on the unit sphere together, then measures the survivors in their original order. Contact points and their identities stay the same. The table follows from the hull and is rebuilt when a saved hull is read.
+- **A plane that proves separation.** Before hulls go through the full separating axis test, GJK looks for a support plane further away than the margin. It stops as soon as one proves that, without finishing the closest points. Other hulls still get the full test. Queries that ask for closest points still get the exact answer.
 - **Eight soft joints.** Crowd joints have colours in which no two share a body, then lanes of eight within each colour. Their geometry and inverse masses are prepared before the warm pass and again after the bodies move, and reused while only speeds change. Exact trees keep their solver and its order. Loops stay on the scalar path, as does a joint for which all 64 colours are used. The order and rounding of the crowd change, so its recorded runs can end differently.
 - **Only sweep what can stop a body.** Without a kinematic body, only a bullet has anything to hit in the tree of moving bodies. The others skip that search. Fixed ground is still swept, and joined bodies still stop together.
 - **One plane, two numbers.** All points of a contact patch lie across its normal. The arm of a point is the arm of the middle and two lengths along the tangents, for both bodies. A push then takes two multiplications where it took twelve.
@@ -272,6 +300,13 @@ A step of 5,000 boxes goes through about 10 MB of data. The arithmetic is quick.
 | All threads | 2.97, 4.01 | 2.50, 2.84 |
 
 Other programs on the same processor can double these times.
+
+With 2,000 mixed bodies, 240 steps and one thread on the same quiet Linux server, the GJK filter takes
+3.568 ms a step where the preceding version takes 4.798 ms; Bones takes 1.944 ms. These are the lower
+quintiles of five run medians, with old, new and Bones interleaved and the order reversed every other
+round. The gain is 26 percent, and the result is still 1.84 times Bones. A conservative variant that
+also required a face from the original SAT set to prove the gap kept the old trajectories, but in
+a quiet repeat took 4.923 ms against 4.810 ms, so it was discarded.
 
 ## Choices that follow
 
