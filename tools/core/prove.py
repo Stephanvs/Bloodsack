@@ -797,13 +797,13 @@ def inspector(program, tmp):
     for name in os.listdir(f"{ROOT}/engine/inspect"):
         if name.endswith("_tests.blood"):
             shutil.copy(f"{ROOT}/engine/inspect/{name}", f"{copy}/engine/inspect/{name}")
-    for args in (["check"], ["test", "engine/inspect"]):
+    for args in (["check"], ["test", "engine/inspect"], ["test", "engine/fx/editing_live_tests.blood"]):
         run = subprocess.run(["blood", *args], cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         if run.returncode != 0:
             return [f"`blood {' '.join(args)}` fails in the copy with the inspector:\n{run.stdout[:3000]}"]
     if "inspect.run_with<G>" not in read(f"{copy}/engine/platform/begin.blood") or "inspect" in read(f"{folder}/engine/platform/package.blood"):
         return ["the inspector must be in the copy, and not in the project"]
-    print(f"prove: a game with the inspector compiles, and in a build that measures {re.search(r'passed=(\d+)', run.stdout).group(1)} tests of it pass")
+    print("prove: the inspector copy compiles, and inspector and live-effect tests pass")
     return []
 
 

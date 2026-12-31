@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 22 types and 87
+Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 22 types and 88
 functions of the package, in the namespace `vfx`.
 
 | File | What it holds |
@@ -329,6 +329,9 @@ pub fn size_up_cs() -> gpu.Shader
 
 /// `dress_cs` of `shaders/dress.slang`.
 pub fn dress_cs() -> gpu.Shader
+
+/// `editor_reset_cs` of `shaders/edit.slang`.
+pub fn editor_reset_cs() -> gpu.Shader
 
 /// `open_frame_cs` of `shaders/frame.slang`.
 pub fn open_frame_cs() -> gpu.Shader

@@ -73,7 +73,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 186 types and 498 functions, in the namespace `sack`.
+Every game has it. These are its 188 types and 500 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -122,6 +122,7 @@ Every game has it. These are its 186 types and 498 functions, in the namespace `
 | `eyes` | Colours for people who do not see all of them |
 | `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
+| `inspection` | A tool can ask a resource for its editor without the engine knowing the package that owns it |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
 | `on_screen` | What a player reads and presses, for a test |
@@ -231,6 +232,8 @@ pub trait World {
     /// Reads or changes one component from outside: see `sack.Edit`. A world that is written by hand passes it on to the
     /// world that it holds, or refuses it with `x.refuse(why)`.
     fn edit(mut w: Self, mut x: EditJob)
+    /// Queries or changes a resource through the editor supplied by its package.
+    fn inspect(mut w: Self, mut q: Inspection) {}
     /// Lists the component types, the kinds, the events and the resources, with their docs and fields.
     fn layout(w: Self, mut out: Layout)
     /// Lets each part draw what it knows, when somebody asks for it: see `sack.debug_views`. A world that is written by hand
@@ -888,12 +891,17 @@ pub fn draw_again<G: Game + World>(world: G, cx: Ctx) -> Scene
 @derive(Eq, Show)
 pub struct Edit {
     pub entity: Id
+    /// A resource path instead of an entity component. Use `Edit.of_resource` for a package's inspector command.
+    pub resource: str = ""
     /// The component and its field as a dump names them: `Health.left`, or `harm.Health.left` in a world with two
     /// `Health`. A component that is a choice, and has no field, stands alone.
     pub what: str
     /// The value as somebody writes it: `3`, `[1.5,2]`, `true`, `Angry`, or a text without quotes.
     pub value: str
 }
+
+/// A recorded command for the editor of a resource such as `fx.stage`. `what` and `value` belong to its package.
+pub fn Edit.of_resource(resource: str, what: str, value: str) -> Edit
 
 /// The bytes of one component on their way through the stores of a world, and how that went.
 pub struct EditJob {
@@ -1679,6 +1687,8 @@ pub fn EntityView.text<W: World>(v: EntityView, w: W, d: Design) -> str
 @deriver(sack.derive_dump)
 pub trait Dump {
     fn dump(x: Self, mut out: str)
+    /// An optional resource editor. Ordinary game loops never call it. A package handles only its own commands.
+    fn inspect(mut x: Self, mut q: Inspection) {}
 
     /// `dump` without the fields that have their default value: see `sack.brief`. Derived with `dump`.
     fn brief(x: Self, mut out: str) { Dump.dump(x, mut out) }
@@ -3056,6 +3066,8 @@ pub enum Cursor {
 
 /// The window the game wants. Assign a field and the host follows.
 pub struct Window {
+    /// A one-shot request to copy text to the system clipboard. A tool clears it after handing it to the host.
+    pub clipboard: Option<str> = .None
     pub title: str = "Bloodsack"
     /// In points, the unit of the system's own windows. When the player resizes the window, this is
     /// the new size. `cx.camera.view` is the size in pixels.
@@ -3950,6 +3962,28 @@ pub fn Framing.rest(f: Framing, needs: f32, least: f32, most: f32) -> (f32, f32)
 
 /// The place nearest to `at` from which the picture shows nothing outside of the level. It is the middle of a level that is smaller.
 pub fn Framing.place(f: Framing, at: math.Vec2, tall: f32) -> math.Vec2
+```
+
+## `inspection.blood`: A tool can ask a resource for its editor without the engine knowing the package that owns it
+
+```blood
+/// A resource that has something to show in the inspector. `data` belongs to the package named by `kind`.
+pub struct ResourceView { pub path: str, pub kind: str, pub data: str }
+
+/// A query or a recorded change for a resource's editor. An empty `resource` asks every resource to describe itself.
+pub struct Inspection {
+    pub resource: str = ""
+    pub what: str = "show"
+    pub value: str = ""
+    pub kind: str = ""
+    pub data: str = ""
+    pub why: str = ""
+    pub handled: bool = false
+    pub found: Vec<ResourceView> = []
+}
+
+/// The resources that have an editor in this build. Queries leave their gameplay state alone.
+pub fn inspect_resources<W: World>(mut w: W) -> Vec<ResourceView>
 ```
 
 ## `jobs.blood`: Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture

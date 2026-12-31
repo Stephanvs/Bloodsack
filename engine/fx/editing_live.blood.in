@@ -1,0 +1,169 @@
+/// Only `sack run --inspect` compiles this file. Ordinary games keep no authoring descriptions or revisions.
+namespace fx
+
+@derive(sack.Saved)
+priv struct EffectLive {
+    @sack.Saved(skip: "an asset")
+    originals: Vec<Effect> = []
+    @sack.Saved(skip: "rebuilt from the saved edits")
+    now: Vec<Effect> = []
+    @sack.Saved(skip: "the original asset identity")
+    identities: Vec<u64> = []
+    changes: Vec<EffectChange> = []
+    revision: u64 = 0
+    preview: Option<EffectPreview> = .None
+    place: sack.Transform3 = sack.Transform3 {}
+    waiting: u32 = 0
+}
+
+fn Stage.editor_learn(mut s: Stage, e: Effect, f: Flat) {
+    s.editor.originals.push(e.clone())
+    s.editor.now.push(e.clone())
+    let h: u64 = 17
+    for w in f.words() { h = (h ^ w.to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    s.editor.identities.push(h)
+}
+
+fn Stage.editor_show(s: Stage) -> EffectEditor {
+    let out = EffectEditor { selected: if s.editor.preview is .Some(p) { .Some(p.effect) } else { .None }, looping: if s.editor.preview is .Some(p) { p.looping } else { true } }
+    for k in 0..s.editor.now.len() {
+        let e = s.editor.now[k]
+        let rows = effect_emitters(e, s.editor.originals[k])
+        out.effects.push(EffectEntry { number: k.to_u32(), name: e.name.clone(), emitters: rows, playing: s.acts.any { a => a.preview && a.kind.index.to_u64() == k } })
+    }
+    out
+}
+
+fn Stage.inspect_editor(mut s: Stage, mut q: sack.Inspection) {
+    q.handled = true
+    q.kind = "fx"
+    match q.what {
+        "show" => { q.data = std.json.encode(s.editor_show()) }
+        "change" => {
+            let c = std.json.decode<EffectChange>(q.value) catch { _ => { q.why = "the effect change is not valid JSON"; return } }
+            let k = c.effect.to_u64()
+            if k >= s.editor.now.len() { q.why = "there is no effect ${c.effect}"; return }
+            let next = s.editor.now[k].clone()
+            q.why = change_effect(mut next, c.emitter, c.field, c.value)
+            if !q.why.is_empty() { return }
+            q.why = s.editor_commit(k, next)
+            if !q.why.is_empty() { return }
+            s.editor.changes.retain { x => x.effect != c.effect || x.emitter != c.emitter || x.field != c.field }
+            s.editor.changes.push(c)
+        }
+        "revert_field" => {
+            let c = std.json.decode<EffectChange>(q.value) catch { _ => { q.why = "choose an effect field to revert"; return } }
+            let k = c.effect.to_u64()
+            if k >= s.editor.now.len() { q.why = "there is no effect ${c.effect}"; return }
+            let rows = effect_emitters(s.editor.originals[k], s.editor.originals[k])
+            if c.emitter.to_u64() >= rows.len() { q.why = "there is no emitter ${c.emitter}"; return }
+            let row = rows[c.emitter.to_u64()]
+            let fields = row.fields.clone()
+            for stop in row.stops { for field in stop.fields { fields.push(field.clone()) } }
+            let selected: Option<EffectField> = .None
+            for field in fields { if field.path == c.field { selected = .Some(field.clone()) } }
+            let .Some(field) = selected else { q.why = "that field is fixed in this editor"; return }
+            let changes: Vec<EffectChange> = [EffectChange { value: field.original, ..c.clone() }]
+            let next = s.editor.now[k].clone()
+            let why = change_effect(mut next, c.emitter, c.field, field.original)
+            if !why.is_empty() {
+                // A range or the times of a gradient are one authoring field. Restore its linked numbers when needed.
+                let group = c.field.split(".")[0].clone()
+                for other in fields {
+                    if other.path != c.field && (other.path.starts_with("$group.") && group != "color" || group == "color" && other.path.ends_with(".t")) {
+                        changes.push(EffectChange { field: other.path.clone(), value: other.original, ..c.clone() })
+                    }
+                }
+                q.why = restore_effect_numbers(mut next, changes)
+                if !q.why.is_empty() { return }
+            }
+            q.why = s.editor_commit(k, next)
+            if q.why.is_empty() { for change in changes { s.editor.changes.retain { x => x.effect != c.effect || x.emitter != c.emitter || x.field != change.field } } }
+        }
+        "revert" => {
+            let k = std.num.parse_u64(q.value) catch { _ => { q.why = "choose an effect to revert"; return } }
+            if k >= s.editor.originals.len() { q.why = "there is no effect $k"; return }
+            q.why = s.editor_commit(k, s.editor.originals[k])
+            if q.why.is_empty() { s.editor.changes.retain { x => x.effect.to_u64() != k } }
+        }
+        "preview" => {
+            let p = std.json.decode<EffectPreview>(q.value) catch { _ => { q.why = "the preview is not valid JSON"; return } }
+            if p.effect.to_u64() >= s.flats.len() || !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() { q.why = "choose a learned effect and a finite place"; return }
+            let same = s.editor.preview is .Some(old) && old.effect == p.effect
+            s.editor.preview = .Some(p.clone())
+            if !same { s.editor_clear_preview(); s.editor.place = sack.Transform3.at(math.Vec3.new(p.x, p.y, p.z)); s.editor.waiting = 0; s.editor_start_preview() }
+        }
+        "close" => { s.editor.preview = .None; s.editor_clear_preview() }
+        "refresh" => { if s.on_card { s.hand_over() } }
+        _ => { q.why = "that effect command is not known" }
+    }
+}
+
+/// A rebake either replaces the whole effect or changes nothing. Layout and handles stay stable.
+fn Stage.editor_commit(mut s: Stage, k: u64, next: Effect) -> str {
+    let flat = bake(next)
+    if flat.emitters() != s.flats[k].emitters() || flat.words().len() != s.flats[k].words().len() { return "this change would alter the fixed emitter layout" }
+    s.flats[k] = flat
+    s.editor.now[k] = next.clone()
+    s.reaches[k] = s.flats[k].reach()
+    s.endless[k] = s.flats[k].is_endless()
+    s.editor.revision = s.editor.revision.wrapping_add(1)
+    for i in 0..s.acts.len() {
+        if s.acts[i].kind.index.to_u64() != k { continue }
+        let old = s.acts[i].run
+        let run = Run.new(s.flats[k], old.seed, old.place)
+        run.params = old.params
+        // Even a thinned effect that ran for hours must answer the editor promptly.
+        run.seek(s.flats[k], std.num.min(old.step.to_u64(), s.flats[k].warm_up().to_u64() + memory_of(s.flats[k]).to_u64() + 60).to_u32())
+        if old.stopped { run.stop() }
+        s.acts[i].run = run
+        s.acts[i].quiet = 0
+        if s.on_card { s.send_over(i) }
+    }
+    if s.on_card { s.write_order(.Fit) }
+    ""
+}
+
+fn Stage.editor_start_preview(mut s: Stage) {
+    let .Some(p) = s.editor.preview else { return }
+    let place = s.editor.place
+    // Put the preview where this game already uses the effect, when it has an instance.
+    for a in mut s.acts { if a.kind.index == p.effect && !a.preview { s.editor.place = a.run.place; a.preview = true; return } }
+    s.start(Kind { index: p.effect }, .None, place, Params {}, 0)
+    if !s.acts.is_empty() { s.acts[s.acts.len() - 1].preview = true; s.acts[s.acts.len() - 1].preview_owned = true }
+}
+
+fn Stage.editor_clear_preview(mut s: Stage) {
+    if s.on_card {
+        for i in 0..s.acts.len() {
+            if !s.acts[i].preview || !s.acts[i].preview_owned { continue }
+            for b in mut s.acts[i].run.beds { b.let_go() }
+            s.send_over(i)
+        }
+    }
+    let keep: Vec<Act> = []
+    for a in move std.mem.take(mut s.acts) { if a.preview && a.preview_owned { s.dismiss(a.slots) } else { a.preview = false; keep.push(a) } }
+    s.acts = keep
+    if s.on_card { s.write_order(.Fit) }
+}
+
+fn Stage.editor_step(mut s: Stage) {
+    let .Some(p) = s.editor.preview else { return }
+    if s.acts.any({ a => a.preview }) { s.editor.waiting = 0; return }
+    if !p.looping { return }
+    s.editor.waiting += 1
+    if s.editor.waiting >= 30 { s.editor.waiting = 0; s.editor_start_preview() }
+}
+
+/// Restoring a run brings its saved edits, while the learned asset identity stays the original one.
+fn Stage.editor_restore(mut s: Stage) -> str {
+    s.editor.now = s.editor.originals.clone()
+    for c in s.editor.changes { if c.effect.to_u64() >= s.editor.now.len() { return "a saved edit names an unknown effect" } }
+    for k in 0..s.editor.now.len() {
+        let why = restore_effect_numbers(mut s.editor.now[k], s.editor.changes.filter { c => c.effect.to_u64() == k })
+        if !why.is_empty() { return why }
+    }
+    for k in 0..s.editor.now.len() { s.flats[k] = bake(s.editor.now[k]); s.reaches[k] = s.flats[k].reach(); s.endless[k] = s.flats[k].is_endless() }
+    s.editor.revision = s.editor.revision.wrapping_add(1)
+    ""
+}

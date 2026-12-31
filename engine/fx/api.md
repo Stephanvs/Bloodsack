@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 155
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 159
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -13,6 +13,7 @@ functions of the package, in the namespace `fx`.
 | `chance` | Chance without state |
 | `curl` | A smooth, turbulent velocity field that neither gathers nor thins out what drifts in it |
 | `curve` | Numbers and colours that change over a particle's life, which runs from 0 to 1 |
+| `editing` | The numbers an inspector can change |
 | `effect` | The description of an effect |
 | `flat` | The flat form of an effect: one list of 32-bit words that a compute shader can bind as a storage buffer |
 | `fog` | A grid of density that smoke and mist are written into, for a renderer that marches through it |
@@ -222,6 +223,58 @@ pub struct HexOptions {
 /// A colour as it is written in a design tool: `fx.hex(0xff8a20)`, `fx.hex(0xff8a20, a: 0.5)`. The
 /// digits are sRGB. The result holds linear light, which is what adds up.
 pub fn hex(rgb: u32, how: HexOptions = HexOptions {}) -> sack.Color
+```
+
+## `editing.blood`: The numbers an inspector can change
+
+```blood
+/// A numeric field of an emitter, including the value to which Revert returns.
+@derive(std.Json)
+pub struct EffectField {
+    pub path: str
+    pub name: str
+    pub value: f32
+    pub original: f32
+    pub least: f32 = 0.0
+    pub most: f32 = 1.0
+    pub step: f32 = 0.01
+}
+
+/// One colour stop and the numeric fields beside its swatch.
+@derive(std.Json)
+pub struct EffectStop { pub color: Vec<f32>, pub fields: Vec<EffectField> }
+
+/// One emitter as editable numbers and the Blood lines that differ from its original description.
+@derive(std.Json)
+pub struct EffectEmitter { pub number: u32, pub fields: Vec<EffectField>, pub stops: Vec<EffectStop>, pub lines: str }
+
+/// One learned effect in the inspector.
+@derive(std.Json)
+pub struct EffectEntry { pub number: u32, pub name: str, pub emitters: Vec<EffectEmitter>, pub playing: bool }
+
+/// The effects of one stage, as an inspector resource reply.
+@derive(std.Json)
+pub struct EffectEditor { pub effects: Vec<EffectEntry> = [], pub selected: Option<u32> = .None, pub looping: bool = true }
+
+/// A numeric edit. The inspector sends its validated form through the ordinary recorded edit queue.
+@derive(std.Json, Eq, sack.Saved)
+pub struct EffectChange { pub effect: u32, pub emitter: u32 = 0, pub field: str = "", pub value: f32 = 0.0 }
+
+/// Where a preview should play when the game has no instance of the effect yet.
+@derive(std.Json, sack.Saved)
+pub struct EffectPreview { pub effect: u32, pub looping: bool = true, pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+/// Makes one numeric change in an authoring description, or returns why it cannot be made. An invalid change leaves it alone.
+pub fn change_effect(mut effect: Effect, emitter: u32, field: str, value: f32) -> str
+
+/// Every emitter, including children, in the same order as its flat form.
+pub fn effect_emitters(now: Effect, original: Effect) -> Vec<EffectEmitter>
+
+/// The editable rows of an emitter, with its existing colour stops. Structure and curves remain fixed.
+pub fn emitter_editor(number: u32, now: Emitter, original: Emitter) -> EffectEmitter
+
+/// Only the lines whose values changed, ready to paste inside the original `fx.Emitter` literal.
+pub fn changed_emitter_lines(now: Emitter, original: Emitter) -> str
 ```
 
 ## `effect.blood`: The description of an effect

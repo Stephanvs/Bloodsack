@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 159
+The UI kit: menus, settings, inventories, score displays, and labels over things in the game. The comment in [`package.blood`](package.blood) says how to begin. These are the 66 types and 160
 functions of the package, in the namespace `gui`.
 
 | File | What it holds |
@@ -1040,6 +1040,9 @@ pub fn Ui.frame<Msg: std.Storable + std.Clone>(mut u: Ui, screen: Screen, events
 /// What the player asked for in the part of the screen that a guest built: see `gui.Guest`. Call it after `show`.
 pub fn Ui.asked<Msg: std.Storable + std.Clone>(mut u: Ui, mut cx: sack.Ctx, g: Guest<Msg>) -> Vec<Msg>
 
+/// A guest's messages after `frame`, for tools that have no game context. With `show`, use `asked` so key bindings apply too.
+pub fn Ui.asked_after<Msg: std.Storable + std.Clone>(mut u: Ui, g: Guest<Msg>) -> Vec<Msg>
+
 /// Adds something the player did, for the next frame. A platform sends typed text, input methods and
 /// touches this way, and a test sends anything.
 pub fn Ui.send(mut u: Ui, move e: Event)
@@ -1416,6 +1419,8 @@ pub struct Field {
     /// The most characters.
     pub most: u64 = 200
     pub off: bool = false
+    /// Above 0, Up and Down change a number by this much, and a horizontal drag changes it by one step per four UI units.
+    pub step: f32 = 0.0
 }
 
 /// A line of text the player types. `send` gets the whole new text:

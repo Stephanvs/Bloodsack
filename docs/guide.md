@@ -1881,6 +1881,8 @@ Both `headless.files` and `shot` read the disk, so these lines stand in `provide
 | Did I forget to call a system? | `sack check` |
 | Can this level be finished, and where do players get stuck? | `sack play`. It plays by itself and keeps the run that won |
 
+With `sack run --inspect`, the **Effects** tab lists effects learned with `stage.learn(my_effect())`. Type, use Up and Down, or drag a number sideways to change rates, life, speed, size and existing colour stops while watching. Invalid input keeps the last good value. Revert one field or the whole effect; Copy and Save give only changed Blood lines to paste into the original `fx.Emitter`. Changes follow Back and replay with `--inspect --replay`. The selected effect loops after a half-second pause, and waits with a stopped game. Emitter count, shapes, forces and looks stay fixed. A run without `--inspect` retains no authoring descriptions and checks no edit revisions.
+
 A call that makes no sense, such as a kick for a body that is gone, changes nothing and leaves a line. The terminal prints it once, with the package and the step. A test sees the lines of all packages at once, and that a file is missing when it has `files`:
 
 `assert t.problem_text() == ""`

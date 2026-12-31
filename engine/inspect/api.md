@@ -2,17 +2,39 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 17 types and 38
+Looks into a running game: why does this thing not do what I think? Namespace `inspect`. The comment in [`package.blood`](package.blood) says how to begin. These are the 19 types and 39
 functions of the package, in the namespace `inspect`.
 
 | File | What it holds |
 |---|---|
+| `effects` | The live effect tab |
 | `look` | An entity as rows of text |
 | `panel` | The panel: what it shows, and how it is laid out |
 | `past` | The last half minute of a run |
 | `pick` | What is under a place in the picture, and where that is |
 | `run` | The loop of a game that somebody looks into |
 | `whose` | Which entity something in the picture belongs to |
+
+## `effects.blood`: The live effect tab
+
+```blood
+/// A stage that retained its learned authoring descriptions in an inspect build.
+pub struct EffectStage { pub path: str, pub editor: fx.EffectEditor }
+
+/// The selected effect and the numbers being typed. A bad draft stays visible beside the last good effect.
+pub struct EffectsBoard {
+    pub stages: Vec<EffectStage> = []
+    pub stage: u64 = 0
+    pub effect: u64 = 0
+    pub emitter: u64 = 0
+    pub looping: bool = true
+    pub drafts: Map<str, str> = Map.new()
+    pub wrong: Map<str, str> = Map.new()
+}
+
+/// Only changed lines, grouped by the emitter that originally contains them.
+pub fn effect_snippet(name: str, emitters: Vec<fx.EffectEmitter>) -> str
+```
 
 ## `look.blood`: An entity as rows of text
 
@@ -63,6 +85,7 @@ pub enum Ask {
     Draft(str), Set, Leave
     /// Shows or hides what one package knows, by its place in `Board.views`, or all that was shown last.
     View(u64), Views
+    EffectStage(u64), Effect(u64), Emitter(u64), Loop(bool), RevertEffect, CopyEffect, SaveEffect
 }
 
 /// More fields than any component has.
@@ -119,6 +142,7 @@ pub struct Thing {
 
 /// Everything that the panel shows.
 pub struct Board {
+    pub effects: EffectsBoard = EffectsBoard {}
     pub held: bool = false
     /// The panel is at the left edge of the window. It covers a part of the picture, and on the other side it covers another one.
     pub left: bool = false
