@@ -15,10 +15,12 @@ struct Show
     uint4 modes;        // Bits: 1 sorted, 2 light for each pixel, 4 has a depth texture. Lowest and highest layer. Words of the keeps.
     float4 sun;         // Toward it, and 1 when it has a shadow map.
     float4 sun_color;
-    float4 sky;         // Light from above,
-    float4 ground;      // and from below.
+    float4 sky;         // Light from above, and from where on cards show smoke with real thickness, in metres.
+    float4 ground;      // Light from below, and from where on only cards do. Equal numbers are no cards.
     float4x4 to_shadow;
     float4 shadow;      // Size of a texel, bias, softness in texels, how much more or less than one picture of smoke covers.
+    float4 cloud;       // Ground-map middle x and z, half width, sunlight outside it or 0 without clouds.
+    float4 smoke_sky;   // Mean sky light for smoke, and 1 when a fog grid supplied it.
 };
 
 static const uint SORTED = 1, BY_PIXEL = 2, HAS_DEPTH = 4;
@@ -37,8 +39,13 @@ struct Quad
     uint end_b;
 };
 
-static const uint CARD = 0, STREAK = 1, LYING = 2, BAND = 3;
+// A ball of smoke is a card whose `color_a` has its density in the middle times its radius, and `parts` one over the radius.
+static const uint CARD = 0, STREAK = 1, LYING = 2, BAND = 3, BALL = 4;
 static const uint ADDS = 16, SIX = 32, LIT = 64;
+
+// The part of a chord through a ball of radius 1 up to `s` from its middle, weighed by the density there: `(1 - d * d) ^ 2`. `k` is 1 less
+// the square of how far the chord passes the middle.
+float chord(float s, float k) { return s * (k * k - s * s * (k * 2 / 3 - s * s / 5)); }
 
 uint2 half4(float4 c) { c = clamp(c, -65000.0, 65000.0); return uint2(f32tof16(c.x) | (f32tof16(c.y) << 16), f32tof16(c.z) | (f32tof16(c.w) << 16)); }
 float4 from_half4(uint2 h) { return float4(f16tof32(h.x & 0xffff), f16tof32(h.x >> 16), f16tof32(h.y & 0xffff), f16tof32(h.y >> 16)); }

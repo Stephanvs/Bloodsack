@@ -17,6 +17,9 @@ Lamp lamp_at(uint i)
     return l;
 }
 
+// What smoke has left of the sun on its way.
+static float sun_left = 1;
+
 // How much of the sun reaches a place, from eight looks into the shadow map around it.
 float sun_at(float3 p, float turned)
 {
@@ -44,7 +47,7 @@ Six light_on(float3 p, float2 uv, float distance, float3 x, float3 y, float3 z, 
         s.c[i] = lerp(show.ground.rgb, show.sky.rgb, axes[i].y * 0.5 + 0.5) / 6;
         s.c[i + 3] = lerp(show.ground.rgb, show.sky.rgb, axes[i].y * -0.5 + 0.5) / 6;
     }
-    if (any(show.sun_color.rgb > 0)) add_from(s, show.sun.xyz, show.sun_color.rgb * sun_at(p, turned), x, y, z);
+    if (any(show.sun_color.rgb > 0)) add_from(s, show.sun.xyz, show.sun_color.rgb * sun_at(p, turned) * sun_left, x, y, z);
     uint cell = cell_word(cell_at(uv, distance));
     uint n = min(lamps[cell], CELL - 1);
     for (uint k = 0; k < n; k++)

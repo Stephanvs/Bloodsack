@@ -154,6 +154,51 @@ float3 from_lamp(uint i, float3 at, float3 dir, float size, float extinction)
 
 #endif
 
+#ifdef VOLUME_SMOKE
+#ifdef LISTED
+// Light from one lamp that the fog scatters along `dir`, behind what stands in its way.
+float3 from_smoke_lamp(Light l, float3 at, float3 dir, float size, float extinction)
+{
+    float3 toward;
+    float3 light = lamp_at(l, at, toward);
+    if (all(light <= 0)) return 0;
+    if (l.shadow != 0xFFFFFFFF && !lamp_seen(cubes[l.shadow], lamp_map, at)) return 0;
+    float d2 = dot(l.at.xyz - at, l.at.xyz - at);
+    // A cell has a size, so its mean light stays finite when the lamp is inside it.
+    return light * frame.sun_light.w * d2 / (d2 + square(size * 0.5)) * exp(-extinction * sqrt(d2)) * (0.6 / PI);
+}
+#else
+// Light from one lamp that the fog scatters along `dir`, with the lamp's light thinned on its way.
+float3 from_smoke_lamp(uint i, float3 at, float3 dir, float size, float extinction)
+{
+    float4 place = lamps[i * 4], color = lamps[i * 4 + 1], spot = lamps[i * 4 + 2];
+    float3 to = place.xyz - at;
+    float d2 = dot(to, to);
+    float window = square(saturate(1 - square(d2 / (place.w * place.w))));
+    if (window == 0) return 0;
+    float d = sqrt(d2);
+    to /= max(d, 1e-4);
+    float cone = 1;
+    uint kind = asuint(lamps[i * 4 + 3].x);
+    // A panel shines ahead, and a tube across.
+    if (kind == 5) cone = saturate(dot(-to, spot.xyz));
+    if (kind == 4) cone = sqrt(saturate(1 - square(dot(to, spot.xyz))));
+    if (kind == 2)
+    {
+        // Near the lamp a cell is wider than the cone, so it gets the share that the cone fills.
+        float blur = size / max(d, size);
+        float outer = spot.w - blur * 0.5 * sqrt(1 - spot.w * spot.w), inner = max(lamps[i * 4 + 3].z, outer + 1e-3);
+        float narrow = saturate((1 - spot.w) * 2 / max(square(blur * 0.5), 1e-6));
+        cone = square(saturate((dot(-to, spot.xyz) - outer) / (inner - outer))) * narrow;
+    }
+    // A cell has a size, so its mean light stays finite when the lamp is inside it.
+    return color.rgb * frame.sun_light.w * window * cone * exp(-extinction * d) * (0.6 / PI) / (d2 + square(size * 0.5));
+}
+
+#endif
+
+#endif
+
 float luminance_of(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 float shape_size(uint i) { float3 h = bodies[i * 4 + 1].xyz; return min(h.x, min(h.y, h.z)); }
 
@@ -194,15 +239,33 @@ void light_cell(uint3 id)
         }
     }
 
+#ifdef VOLUME_SMOKE
+    float4 smoke_here = 0;
+#endif
     float3 glow = 0;
     float clear = 1;
     if (frame.cloud_low.w > 0)
     {
+#ifdef VOLUME_SMOKE
+        // The supplier already integrated the full cell. Jittering another trilinear read would blur it a second time.
+        float3 smoke_uvs = (id + 0.5) / grid;
+        float4 m = smoke.SampleLevel(smoke_uvs, 0), g = smoke_light.SampleLevel(smoke_uvs, 0);
+#else
         float4 m = smoke.SampleLevel(uvs, 0), g = smoke_light.SampleLevel(uvs, 0);
+#endif
         thick += m.a;
+#ifdef VOLUME_SMOKE
+        smoke_here = m;
+#else
         scatter += m.rgb;
+#endif
         glow = g.rgb * frame.cloud_low.w;
+#ifdef VOLUME_SMOKE
+        // Interpolate sunlight weighed by smoke mass, or empty neighbouring cells would brighten far smoke.
+        clear = m.a > 1e-8 ? saturate(g.a / m.a) : 1;
+#else
         clear = g.a;
+#endif
     }
 
     float c = dot(dir, frame.sun_way());
@@ -231,6 +294,18 @@ void light_cell(uint3 id)
     // The air itself, which the haze volume leaves out up to here.
     Medium m = medium_at(frame, altitude(frame, at));
     float3 air = beam * seen * (m.gas * gas_phase(c) + m.dust * dust_phase(c, frame.planet.z)) + around * (m.gas + m.dust);
+#ifdef VOLUME_SMOKE
+    // Smoke and mist have different phase laws. Sum the same six incoming lights as a smoke ball does;
+    // never mix the law by density averaged across a slice or by the share left during a change to cards.
+    float3 smoke_light_here = beam * seen * (0.6 / PI) + around;
+#ifdef LISTED
+    EACH_LAMP(k, uvs.xy * frame.size.xy, distance / longer, lamp_bits, lamp_steps) smoke_light_here += from_smoke_lamp(lamps[k], at, dir, size, even);
+#else
+    for (uint w = 0; w * 32 < uint(frame.fog_grid.w); w++)
+        for (uint word = bits[first + w]; word != 0; word &= word - 1) smoke_light_here += from_smoke_lamp(w * 32 + firstbitlow(word), at, dir, size, even);
+#endif
+    glow += smoke_here.rgb * smoke_light_here;
+#endif
     float4 found = float4(scatter * light * boost + glow + air, thick + dot(m.extinction, float3(0.2126, 0.7152, 0.0722)));
 
     if (frame.old_eye.w > 0)

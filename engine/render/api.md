@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 57 types and 184
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 184
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -951,6 +951,11 @@ pub struct Plan {
     /// Nothing of the last frame may be kept: this is the first one, or the camera has jumped. A layer that knows of a jump of its
     /// own, such as a sky from noon to midnight, sets it in `list`.
     pub cut: bool = false
+    /// A layer lights a grid of fog at `.Air` and takes smoke from others into it, up to so many metres from the camera: see `World.fog_grid`.
+    /// 0 when nobody does. The layer sets it before it hands `list` on.
+    pub smoke_reach: f32 = 0.0
+    /// A stage knows a volume effect. Prepare its fog-lighting pipelines before the first burst.
+    pub smoke_known: bool = false
     /// Draws the scene at this share of the picture's width and height, from 0.1 to 4. A pass that scales it to the
     /// picture sets it in `list`.
     pub scale: f32 = 1.0
@@ -1590,6 +1595,41 @@ pub struct Look {
 /// nobody bends has rows too, and they never change.
 pub fn is_bent(words: [u32]) -> bool
 
+/// The shape of a grid of fog before the camera. The part `s` of its depth, from 0 to 1, is `reach * (exp(steep * s) - 1) / (exp(steep) - 1)`
+/// metres away along the ray through a pixel.
+@derive(Copy)
+pub struct FogGrid {
+    /// Cells.
+    pub across: u32
+    pub down: u32
+    pub deep: u32
+    pub reach: f32
+    pub steep: f32
+    /// Detail in smoke, in inverse metres. Zero leaves the source densities unchanged.
+    pub detail: f32 = 2.6
+}
+
+/// Light shared by the fog grid and smoke cards. The cloud map lies on the ground around `middle`.
+@derive(Copy)
+pub struct SmokeLight {
+    pub clouds: gpu.Texture
+    pub middle: math.Vec2
+    pub reach: f32
+    /// Sunlight outside the map, or 0 when there are no clouds.
+    pub outside: f32
+    /// Mean light from all around, times the view's exposure.
+    pub ambient: math.Vec3
+}
+
+/// Smoke in the cells of a `FogGrid`, as two volumes. They may have fewer cells than it.
+@derive(Copy)
+pub struct Smoke {
+    /// The share of light that it scatters in each metre, in red, green and blue, and the share that it takes.
+    pub media: gpu.Texture
+    /// Light that it gives off in each metre, as a material's `glow` counts it, and the share of the sun that gets through it to the cell.
+    pub glow: gpu.Texture
+}
+
 /// How fog is lit that lies farther away than a layer shows it.
 @derive(Copy)
 pub struct FarFog {
@@ -1631,6 +1671,12 @@ pub struct World {
     pub veil: Option<gpu.Texture> = .None
     /// Set by a layer that draws the balls of fog near the camera itself: see `Cards.near_puffs`.
     pub far_fog: Option<FarFog> = .None
+    /// The grid of fog that a layer lights at `.Air`, when it takes smoke from others. It says so at `.Prepare`.
+    pub fog_grid: Option<FogGrid> = .None
+    /// That smoke, for the view that is drawn now. Whoever has some sets it before `.Air`.
+    pub smoke: Option<Smoke> = .None
+    /// Cloud shade and mean sky light for smoke cards, set beside `fog_grid`.
+    pub smoke_light: Option<SmokeLight> = .None
     /// The mean light at points in the air before the camera, when a layer works it out. Whoever wants it says so at `.Prepare`,
     /// and reads it at `.Air` with `around_before` of `veil.slangh`.
     pub around: Option<gpu.Texture> = .None

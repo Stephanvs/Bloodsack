@@ -151,6 +151,16 @@ blood bench engine/air                            # the CPU side
 
 Set `AIR_BACKEND=vulkan` for the other backend.
 
+## Smoke from effects
+
+With `scenery.Scenery`, `.Volume` effects join this view's fog grid before `air fog`. The grid and the far cards share cloud shade,
+mean sky light and one smoke-scattering law. Mist keeps its own phase law. A frame without volume smoke uses exactly the original shaders;
+the two extra lighting pipelines are made only when smoke first appears.
+
+A pass that supplies its own smoke can call `Passes.prepare_smoke` before recording the frame, and supply sunlight weighed by extinction
+in `Smoke.glow.a`, as `vfx.FogGrid { weighted_shade: true }` writes it. The original fog pipelines still accept unweighted sunlight.
+Smoke does not cast a shadow on the ground.
+
 ## Sources
 
 - Hillaire, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique", 2020.

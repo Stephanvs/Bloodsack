@@ -16,6 +16,7 @@ struct Grid
 {
     float4 cells;       // Cells across, down and deep, and 1 when distances run along the ray.
     float4 slices;      // The distance of the part `s` of the depth is `x * (exp(y * s) - z)`. `w` is how fine the detail is, or 0.
+    float4 ends;        // From where on cards take over from the grid, and where they have, in metres.
 };
 
 COMPUTE_UNIFORM(Show, show, 0);
@@ -30,17 +31,16 @@ COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, out_a, 0);
 COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, out_b, 1);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, puffs, 2);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 3);
+COMPUTE_WRITE(RWStructuredBuffer<uint>, args, 4);   // A dispatch over the box, and what a parallel sum asks.
 
-// `puffs`: 0 how many, 1 to 6 the box around them as whole numbers in order, 7 numbers in the lists,
-// 8 puffs or numbers that found no room, 9 to 11 a dispatch, then the puffs, the blocks of the view, those of the box, and the lists.
-static const uint MOST_PUFFS = 4096, PUFF_AT = 16, PUFF_WORDS = 8;
-static const uint3 BLOCKS = uint3(16, 9, 24);
-static const uint3 BOX = uint3(6, 6, 6);
-static const uint BLOCK_AT = PUFF_AT + MOST_PUFFS * PUFF_WORDS;
-static const uint BOX_AT = BLOCK_AT + 16 * 9 * 24 * 2;
-static const uint LIST_AT = BOX_AT + 216 * 2;
-static const uint MOST_LISTED = 1000000;
-static const uint SHADE = 48;
+// `puffs`: 1 to 6 the box around all of them as whole numbers in order, 7 to 9 its cells, 10 the side of one, 11 how many numbers found no
+// room in the lists. Then how many puffs touch each block, where the list of each begins, room for the sum, the lists, and the puffs, one
+// for each particle. The blocks of the view come first, and then those of the box.
+static const uint3 BLOCKS = uint3(32, 18, 16), BOX = uint3(8, 8, 8);
+static const uint VIEW_BLOCKS = 9216, ALL_BLOCKS = 9728;
+static const uint COUNT_AT = 16, FIRST_AT = COUNT_AT + ALL_BLOCKS, SUM_AT = FIRST_AT + ALL_BLOCKS + 1, LIST_AT = SUM_AT + 16;
+static const uint MOST_LISTED = 2000000, PUFF_AT = LIST_AT + MOST_LISTED, PUFF_WORDS = 8;
+static const uint SHADE = 96, MOST_SHADED = 160000;
 
 // Order as whole numbers is order as floats.
 uint ordered(float x) { uint u = asuint(x); return (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u; }
@@ -63,56 +63,10 @@ float4 shade_of(uint flat, uint table, float t)
     return lerp(asfloat(uint4(book[o], book[o + 1], book[o + 2], book[o + 3])), asfloat(uint4(book[o + 4], book[o + 5], book[o + 6], book[o + 7])), x - float(i));
 }
 
-[shader("compute")]
-[numthreads(1, 1, 1)]
-void clear_puffs_cs()
-{
-    puffs[0] = 0;
-    for (uint i = 0; i < 3; i++) { puffs[1 + i] = 0xffffffffu; puffs[4 + i] = 0; }
-    puffs[7] = 0;
-    puffs[8] = 0;
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void collect_puffs_cs(uint3 thread : SV_DispatchThreadID)
-{
-    if (thread.x >= work[0]) return;
-    Particle p = pool[thread.x];
-    if (p.slot == NONE || looks[p.slot * 32] == 0) return;
-    uint slot = p.slot, row = looks[slot * 32 + 1], flat = looks[slot * 32 + 2], flags = book[row + 2];
-    if (book[row] != 6 || p.age < show.eye.w * STEP) return;
-    float t = max(p.age - show.eye.w * STEP, 0.0) / p.life, scale = look_f(slot, 11);
-    float keep = max(asfloat(work[show.modes.w + slot]), 0.0001);
-    float size = lerp(book_f(row + 40), book_f(row + 41), roll(looks[slot * 32 + 3], p.id, FOR_START).z);
-    size *= number(flat, book[row + 46], t) * min(1 / sqrt(keep), 1.5) * look_f(slot, 20) * scale;
-    float4 tint_a = asfloat(uint4(book[row + 52], book[row + 53], book[row + 54], book[row + 55]));
-    float4 tint_b = asfloat(uint4(book[row + 56], book[row + 57], book[row + 58], book[row + 59]));
-    float tint_x = (flags & 16) != 0 ? unit(scramble(looks[slot * 32 + 4], p.id & 255, FOR_TINT).x) : unit(scramble(looks[slot * 32 + 3], p.id, FOR_TINT).x);
-    float4 c = shade_of(flat, book[row + 47], t) * lerp(tint_a, tint_b, tint_x) * float4(look_f(slot, 16), look_f(slot, 17), look_f(slot, 18), look_f(slot, 19));
-    float density = book_f(row + 48) * c.a;
-    if (density <= 0 || size <= 0) return;
-    c.rgb *= book_f(row + 60) * look_f(slot, 21);
-    float3 at = lerp(p.pos, p.was, show.eye.w) * scale;
-    if ((flags & 2) != 0) at = spun(float4(look_f(slot, 12), look_f(slot, 13), look_f(slot, 14), look_f(slot, 15)), at) + float3(look_f(slot, 8), look_f(slot, 9), look_f(slot, 10));
-    uint n;
-    InterlockedAdd(puffs[0], 1, n);
-    if (n >= MOST_PUFFS) { InterlockedAdd(puffs[8], 1); return; }
-    uint o = PUFF_AT + n * PUFF_WORDS;
-    float r = size * 0.5;
-    puffs[o] = asuint(at.x); puffs[o + 1] = asuint(at.y); puffs[o + 2] = asuint(at.z);
-    puffs[o + 3] = asuint(r);
-    puffs[o + 4] = asuint(c.r); puffs[o + 5] = asuint(c.g); puffs[o + 6] = asuint(c.b);
-    // A smoke that adds light glows instead of scattering what falls on it.
-    puffs[o + 7] = asuint((flags & 1) != 0 ? -density : density);
-    [unroll] for (uint i = 0; i < 3; i++)
-    {
-        InterlockedMin(puffs[1 + i], ordered(at[i] - r));
-        InterlockedMax(puffs[4 + i], ordered(at[i] + r));
-    }
-}
-
 float far_at(float s) { return grid.slices.x * (exp(grid.slices.y * s) - grid.slices.z); }
+float part_at(float distance) { return log(max(distance / grid.slices.x + grid.slices.z, 1e-6)) / grid.slices.y; }
+// The size of a cell at a distance, for spreading out what is smaller.
+float cell_size(float distance) { return distance * show.right.w * show.size.y / grid.cells.y; }
 
 struct Puff { float3 pos; float r; float3 color; float density; };
 Puff puff_at(uint i)
@@ -127,113 +81,185 @@ Puff puff_at(uint i)
 }
 float3 box_low() { return float3(disordered(puffs[1]), disordered(puffs[2]), disordered(puffs[3])); }
 float3 box_high() { return float3(disordered(puffs[4]), disordered(puffs[5]), disordered(puffs[6])); }
+uint3 box_cells() { return uint3(puffs[7], puffs[8], puffs[9]); }
+float box_cell() { return asfloat(puffs[10]); }
 
-void list_block(uint word, float3 lo, float3 hi, bool in_view, float grow)
+// The slopes to the left and to the right of all that a circle covers, for somebody at the origin who looks along the second axis.
+float2 slopes(float2 at, float r)
 {
-    uint n = min(puffs[0], MOST_PUFFS), count = 0, i;
-    for (uint round = 0; round < 2; round++)
-    {
-        uint first = 0, k = 0;
-        if (round == 1)
-        {
-            if (count == 0) { puffs[word] = 0; puffs[word + 1] = 0; return; }
-            InterlockedAdd(puffs[7], count, first);
-            if (first + count > MOST_LISTED) { InterlockedAdd(puffs[8], count); count = first < MOST_LISTED ? MOST_LISTED - first : 0; }
-            puffs[word] = first;
-            puffs[word + 1] = count;
-        }
-        for (i = 0; i < n; i++)
-        {
-            Puff p = puff_at(i);
-            float3 q = p.pos;
-            if (in_view)
-            {
-                float3 to = p.pos - show.eye.xyz;
-                q = float3(dot(to, show.right.xyz), dot(to, show.up.xyz), dot(to, show.ahead.xyz));
-            }
-            float3 off = q - clamp(q, lo, hi);
-            float r = max(p.r, grow);
-            if (dot(off, off) > r * r) continue;
-            if (round == 0) count++;
-            else if (k < count) puffs[LIST_AT + first + k++] = i;
-        }
-    }
+    float d2 = dot(at, at);
+    if (d2 <= r * r * 1.0001) return float2(-1e9, 1e9);
+    float t = sqrt(d2 - r * r);
+    float2 across = float2(at.x * t - at.y * r, at.x * t + at.y * r), deep = float2(at.y * t + at.x * r, at.y * t - at.x * r);
+    return float2(deep.x > 1e-6 ? across.x / deep.x : -1e9, deep.y > 1e-6 ? across.y / deep.y : 1e9);
 }
 
-// The size of a cell at a distance, for spreading out what is smaller.
-float cell_size(float distance) { return distance * show.right.w * show.size.y / grid.cells.y; }
-
-[shader("compute")]
-[numthreads(4, 4, 4)]
-void list_view_cs(uint3 id : SV_DispatchThreadID)
+// The blocks of the view that a puff touches. False when there is none.
+bool blocks_of(Puff p, out uint3 lo, out uint3 hi)
 {
-    if (any(id >= BLOCKS)) return;
-    uint word = BLOCK_AT + ((id.z * BLOCKS.y + id.y) * BLOCKS.x + id.x) * 2;
-    float2 lo = float2(id.xy) / float2(BLOCKS.xy) * 2 - 1, hi = float2(id.xy + 1) / float2(BLOCKS.xy) * 2 - 1;
+    lo = 0; hi = 0;
+    float3 to = p.pos - show.eye.xyz, q = float3(dot(to, show.right.xyz), dot(to, show.up.xyz), dot(to, show.ahead.xyz));
+    float far = length(to);
+    float r = max(p.r, cell_size(far + p.r) * 1.2);
+    // Without a grid, or where cards show all of it, there is nothing to do.
+    if (grid.cells.x == 0 || q.z + r <= 0 || far + p.r >= grid.ends.y) return false;
+    float along = grid.cells.w != 0 ? far : q.z;
+    float2 z = float2(part_at(max(along - r, 0)), part_at(along + r));
+    if (z.x >= 1) return false;
     float2 wide = show.right.w * show.size.xy * 0.5;
-    float near = max(far_at(float(id.z) / BLOCKS.z), 0.0), far = far_at(float(id.z + 1) / BLOCKS.z);
-    // Along a ray the same distance is less deep at the corners.
-    float ray = grid.cells.w != 0 ? rsqrt(1 + dot(wide, wide)) : 1;
-    float x0 = min(lo.x * near, lo.x * far) * wide.x, x1 = max(hi.x * near, hi.x * far) * wide.x;
-    float y0 = min(-hi.y * near, -hi.y * far) * wide.y, y1 = max(-lo.y * near, -lo.y * far) * wide.y;
-    list_block(word, float3(x0, y0, near * ray), float3(x1, y1, far), true, cell_size(far) * 1.2);
+    float2 x = slopes(q.xz, r) / wide.x * 0.5 + 0.5, y = 0.5 - slopes(q.yz, r).yx / wide.y * 0.5;
+    if (x.y <= 0 || x.x >= 1 || y.y <= 0 || y.x >= 1) return false;
+    lo = uint3(saturate(float3(x.x, y.x, z.x)) * float3(BLOCKS));
+    hi = min(uint3(saturate(float3(x.y, y.y, z.y)) * float3(BLOCKS)), BLOCKS - 1);
+    return true;
 }
 
-float3 shade_cell() { return max(box_high() - box_low(), 1e-3) / float(SHADE); }
+// The blocks of the box.
+void parts_of(Puff p, out uint3 lo, out uint3 hi)
+{
+    float r = max(p.r, box_cell() * 1.2);
+    float3 low = box_low(), side = box_cell() * float3(box_cells()) / float3(BOX);
+    lo = uint3(clamp((p.pos - r - low) / side, 0, float3(BOX) - 1));
+    hi = uint3(clamp((p.pos + r - low) / side, 0, float3(BOX) - 1));
+}
 
 [shader("compute")]
-[numthreads(6, 6, 6)]
-void list_box_cs(uint3 id : SV_DispatchThreadID)
+[numthreads(64, 1, 1)]
+void clear_puffs_cs(uint3 id : SV_DispatchThreadID)
 {
-    uint word = BOX_AT + ((id.z * BOX.y + id.y) * BOX.x + id.x) * 2;
-    if (puffs[0] == 0) { puffs[word] = 0; puffs[word + 1] = 0; return; }
-    float3 low = box_low(), side = (box_high() - low) / float3(BOX);
-    list_block(word, low + side * float3(id), low + side * float3(id + 1), false, 0);
+    if (id.x < ALL_BLOCKS) puffs[COUNT_AT + id.x] = 0;
+    if (id.x != 0) return;
+    for (uint i = 0; i < 3; i++) { puffs[1 + i] = 0xffffffffu; puffs[4 + i] = 0; }
+    puffs[11] = 0;
+    args[4] = ALL_BLOCKS;
 }
 
-// Falls off as the square of `1 - d * d / r * r`, like `Fog.add` of `engine/fx`. A ball smaller than a
-// cell is spread over one, with the same mass.
-void add_puff(Puff p, float3 at, float cell, inout float4 media, inout float3 glow)
+// Finds the particles that are smoke, and counts them in the blocks of the view.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void collect_puffs_cs(uint3 thread : SV_DispatchThreadID)
 {
-    float r = max(p.r, cell * 1.2), thin = p.r / r;
-    float3 d = at - p.pos;
-    float w = max(1 - dot(d, d) / (r * r), 0.0);
-    float density = abs(p.density) * thin * thin * thin * w * w;
-    if (p.density > 0) media += float4(p.color * density, density); else glow += p.color * density;
+    if (thread.x >= work[0]) return;
+    uint o = PUFF_AT + thread.x * PUFF_WORDS;
+    puffs[o + 7] = 0;
+    Particle p = pool[thread.x];
+    if (p.slot == NONE || looks[p.slot * 32] == 0) return;
+    uint slot = p.slot, row = looks[slot * 32 + 1], flat = looks[slot * 32 + 2], flags = book[row + 2];
+    if (book[row] != 6 || p.age < show.eye.w * STEP) return;
+    float t = max(p.age - show.eye.w * STEP, 0.0) / p.life, scale = look_f(slot, 11);
+    float keep = max(asfloat(work[show.modes.w + slot]), 0.0001);
+    float size = lerp(book_f(row + 40), book_f(row + 41), roll(looks[slot * 32 + 3], p.id, FOR_START).z);
+    size *= number(flat, book[row + 46], t) * min(1 / sqrt(keep), 1.5) * look_f(slot, 20) * scale;
+    float4 tint_a = asfloat(uint4(book[row + 52], book[row + 53], book[row + 54], book[row + 55]));
+    float4 tint_b = asfloat(uint4(book[row + 56], book[row + 57], book[row + 58], book[row + 59]));
+    float tint_x = (flags & 16) != 0 ? unit(scramble(looks[slot * 32 + 4], p.id & 255, FOR_TINT).x) : unit(scramble(looks[slot * 32 + 3], p.id, FOR_TINT).x);
+    float4 c = shade_of(flat, book[row + 47], t) * lerp(tint_a, tint_b, tint_x) * float4(look_f(slot, 16), look_f(slot, 17), look_f(slot, 18), look_f(slot, 19));
+    float density = book_f(row + 48) * c.a;
+    if (!(density > 0) || !(size > 0)) return;
+    c.rgb *= book_f(row + 60) * look_f(slot, 21);
+    float3 at = lerp(p.pos, p.was, show.eye.w) * scale;
+    if ((flags & 2) != 0) at = spun(float4(look_f(slot, 12), look_f(slot, 13), look_f(slot, 14), look_f(slot, 15)), at) + float3(look_f(slot, 8), look_f(slot, 9), look_f(slot, 10));
+    Puff q;
+    q.pos = at;
+    q.r = size * 0.5;
+    q.color = c.rgb;
+    uint3 lo, hi;
+    // A smoke that adds light glows instead of scattering what falls on it.
+    q.density = (flags & 1) != 0 ? -density : density;
+    puffs[o] = asuint(at.x); puffs[o + 1] = asuint(at.y); puffs[o + 2] = asuint(at.z);
+    puffs[o + 3] = asuint(q.r);
+    puffs[o + 4] = asuint(c.r); puffs[o + 5] = asuint(c.g); puffs[o + 6] = asuint(c.b);
+    puffs[o + 7] = asuint(q.density);
+    // What is out of the picture throws its shade into it all the same.
+    [unroll] for (uint i = 0; i < 3; i++)
+    {
+        InterlockedMin(puffs[1 + i], ordered(at[i] - q.r));
+        InterlockedMax(puffs[4 + i], ordered(at[i] + q.r));
+    }
+    if (!blocks_of(q, lo, hi)) return;
+    for (uint z = lo.z; z <= hi.z; z++) for (uint y = lo.y; y <= hi.y; y++) for (uint x = lo.x; x <= hi.x; x++) InterlockedAdd(puffs[COUNT_AT + (z * BLOCKS.y + y) * BLOCKS.x + x], 1);
 }
 
-float corner(int3 c) { return unit(scramble(uint(c.x), uint(c.y), uint(c.z)).x); }
-float noise(float3 p)
+// Divides the box into cubes, as small as their number allows.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void size_box_cs()
 {
-    float3 c = floor(p), f = p - c;
-    int3 i = int3(c);
-    f = f * f * (3 - 2 * f);
-    float4 a = float4(corner(i), corner(i + int3(0, 1, 0)), corner(i + int3(0, 0, 1)), corner(i + int3(0, 1, 1)));
-    float4 b = float4(corner(i + int3(1, 0, 0)), corner(i + int3(1, 1, 0)), corner(i + int3(1, 0, 1)), corner(i + int3(1, 1, 1)));
-    float4 x = lerp(a, b, f.x);
-    float2 y = lerp(x.xz, x.yw, f.y);
-    return lerp(y.x, y.y, f.z);
-}
-// Lumps finer than the puffs. On average it leaves the density as it is.
-float detail(float3 p)
-{
-    if (grid.slices.w <= 0) return 1;
-    p *= grid.slices.w;
-    float n = (noise(p) * 4 + noise(p * 2.03) * 2 + noise(p * 4.12)) / 7;
-    return clamp((n - 0.3) * 3.2, 0.0, 1.7) * 1.5;
+    bool none = puffs[1] == 0xffffffffu;
+    float3 size = none ? 1 : max(box_high() - box_low(), 1e-3);
+    float cell = max(pow(size.x * size.y * size.z / float(MOST_SHADED), 1.0 / 3), max(size.x, max(size.y, size.z)) / float(SHADE - 1));
+    uint3 n = none ? 0 : clamp(uint3(ceil(size / cell)), 1, SHADE - 1);
+    puffs[7] = n.x; puffs[8] = n.y; puffs[9] = n.z;
+    puffs[10] = asuint(cell);
+    // One more on each side, which stays empty, for looks past the rim.
+    args[0] = none ? 0 : (n.x + 4) / 4; args[1] = (n.y + 4) / 4; args[2] = (n.z + 4) / 4;
 }
 
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void count_box_cs(uint3 thread : SV_DispatchThreadID)
+{
+    if (thread.x >= work[0]) return;
+    Puff p = puff_at(thread.x);
+    if (p.density == 0) return;
+    uint3 lo, hi;
+    parts_of(p, lo, hi);
+    for (uint z = lo.z; z <= hi.z; z++) for (uint y = lo.y; y <= hi.y; y++) for (uint x = lo.x; x <= hi.x; x++) InterlockedAdd(puffs[COUNT_AT + VIEW_BLOCKS + (z * BOX.y + y) * BOX.x + x], 1);
+}
+
+void list(uint block, uint i)
+{
+    uint left;
+    InterlockedAdd(puffs[COUNT_AT + block], 0xffffffffu, left);
+    uint at = puffs[FIRST_AT + block] + left - 1;
+    if (at < MOST_LISTED) puffs[LIST_AT + at] = i; else InterlockedAdd(puffs[11], 1);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void list_puffs_cs(uint3 thread : SV_DispatchThreadID)
+{
+    if (thread.x >= work[0]) return;
+    Puff p = puff_at(thread.x);
+    if (p.density == 0) return;
+    uint3 lo, hi;
+    uint x, y, z;
+    if (blocks_of(p, lo, hi)) for (z = lo.z; z <= hi.z; z++) for (y = lo.y; y <= hi.y; y++) for (x = lo.x; x <= hi.x; x++) list((z * BLOCKS.y + y) * BLOCKS.x + x, thread.x);
+    parts_of(p, lo, hi);
+    for (z = lo.z; z <= hi.z; z++) for (y = lo.y; y <= hi.y; y++) for (x = lo.x; x <= hi.x; x++) list(VIEW_BLOCKS + (z * BOX.y + y) * BOX.x + x, thread.x);
+}
+
+// The order of a list is up to chance, and a sum of whole numbers is not.
+static const float STEPS = 16384;
+uint4 whole(float4 x) { return uint4(min(x * STEPS + 0.5, 60000.0 * STEPS)); }
+
+#include "detail.slangh"
+
+// Falls off as the square of `1 - d * d / r * r`, like `Fog.add` of `engine/fx`. A ball smaller than a cell is spread over one, with the
+// same mass.
 [shader("compute")]
 [numthreads(4, 4, 4)]
 void box_density_cs(uint3 id : SV_DispatchThreadID)
 {
-    float3 cell = shade_cell(), at = box_low() + cell * (float3(id) + 0.5);
-    uint3 b = min(id / (SHADE / 6), 5);
-    uint word = BOX_AT + ((b.z * BOX.y + b.y) * BOX.x + b.x) * 2;
-    float4 media = 0;
-    float3 glow = 0;
-    if (puffs[0] > 0) for (uint k = 0; k < puffs[word + 1]; k++) add_puff(puff_at(puffs[LIST_AT + puffs[word] + k]), at, 0, media, glow);
-    out_a[id] = float4(0, 0, 0, media.a);
+    uint3 n = box_cells();
+    if (any(id >= n)) { out_a[id] = 0; return; }
+    float cell = box_cell();
+    float3 at = box_low() + cell * (float3(id) + 0.5);
+    uint3 b = min(id * BOX / n, BOX - 1);
+    uint block = VIEW_BLOCKS + (b.z * BOX.y + b.y) * BOX.x + b.x;
+    uint4 sum = 0;
+    uint end = min(puffs[FIRST_AT + block + 1], MOST_LISTED);
+    for (uint k = puffs[FIRST_AT + block]; k < end; k++)
+    {
+        Puff p = puff_at(puffs[LIST_AT + k]);
+        if (p.density < 0) continue;
+        float r = max(p.r, cell * 1.2), thin = p.r / r;
+        float3 d = at - p.pos;
+        float w = max(1 - dot(d, d) / (r * r), 0.0);
+        float much = p.density * thin * thin * thin * w * w;
+        sum += whole(float4(p.color * much, much));
+    }
+    out_a[id] = float4(sum) / STEPS;
 }
 
 // Goes from each cell toward the sun and adds up the smoke on the way. Light that is scattered more
@@ -242,16 +268,44 @@ void box_density_cs(uint3 id : SV_DispatchThreadID)
 [numthreads(4, 4, 4)]
 void box_shade_cs(uint3 id : SV_DispatchThreadID)
 {
-    float3 cell = shade_cell(), size = cell * float(SHADE), uvw = (float3(id) + 0.5) / float(SHADE);
-    float3 way = show.sun.xyz / size;
-    float step = min(cell.x, min(cell.y, cell.z)) * 1.5, sum = 0;
-    for (uint i = 0; i < 48; i++)
+    float3 n = float3(box_cells());
+    float3 at = float3(id) + 0.5;
+    float cell = box_cell(), sum = 0;
+    for (uint i = 0; i < 64; i++)
     {
-        float3 q = uvw + way * step * (float(i) + 0.75);
-        if (any(q < 0) || any(q > 1)) break;
-        sum += shade_in.SampleLevel(q, 0).a * step;
+        float3 q = at + show.sun.xyz * 1.5 * (float(i) + 0.75);
+        if (any(q < 0) || any(q > n)) break;
+        sum += shade_in.SampleLevel(q / float(SHADE), 0).a * cell * 1.5;
     }
     out_a[id] = float4(0, 0, 0, 0.7 * exp(-sum) + 0.3 * exp(-sum * 0.25));
+}
+
+// Local source of overlapping puffs, independent of the order in which cards are drawn.
+[shader("compute")]
+[numthreads(4, 4, 4)]
+void box_light_cs(uint3 id : SV_DispatchThreadID)
+{
+    uint3 n = box_cells();
+    if (any(id >= n)) { out_a[id] = 0; return; }
+    float cell = box_cell();
+    float3 at = box_low() + cell * (float3(id) + 0.5);
+    uint3 b = min(id * BOX / n, BOX - 1);
+    uint block = VIEW_BLOCKS + (b.z * BOX.y + b.y) * BOX.x + b.x;
+    uint end = min(puffs[FIRST_AT + block + 1], MOST_LISTED);
+    uint4 sum = 0;
+    for (uint k = puffs[FIRST_AT + block]; k < end; k++) {
+        Puff p = puff_at(puffs[LIST_AT + k]);
+        if (p.density <= 0) continue;
+        float r = max(p.r, cell * 1.2), thin = p.r / r;
+        float3 d = at - p.pos;
+        float w = max(1 - dot(d, d) / (r * r), 0);
+        float much = p.density * thin * thin * thin * w * w;
+        float3 toward_eye = normalize(show.eye.xyz - p.pos);
+        float3 side = p.pos + (toward_eye + show.sun.xyz) * p.r * 0.5;
+        float sun = shade_in.SampleLevel((side - box_low()) / (cell * float(SHADE)), 0).a;
+        sum += whole(float4(p.color * (much * sun), much));
+    }
+    out_a[id] = float4(sum) / STEPS;
 }
 
 [shader("compute")]
@@ -261,27 +315,87 @@ void fill_fog_cs(uint3 id : SV_DispatchThreadID)
     uint3 cells = uint3(grid.cells.xyz);
     if (any(id >= cells)) return;
     float3 uvw = (float3(id) + 0.5) / float3(cells);
-    float2 s = (uvw.xy * 2 - 1) * float2(1, -1) * show.size.xy * 0.5 * show.right.w;
-    float3 ray = show.ahead.xyz + show.right.xyz * s.x + show.up.xyz * s.y;
-    if (grid.cells.w != 0) ray = normalize(ray);
-    float distance = max(far_at(uvw.z), 0.0);
-    float3 at = show.eye.xyz + ray * distance;
     float4 media = 0;
     float3 glow = 0;
-    uint3 b = min(uint3(uvw * float3(BLOCKS)), BLOCKS - 1);
-    uint word = BLOCK_AT + ((b.z * BLOCKS.y + b.y) * BLOCKS.x + b.x) * 2;
-    uint n = puffs[word + 1];
-    for (uint k = 0; k < n; k++) add_puff(puff_at(puffs[LIST_AT + puffs[word] + k]), at, cell_size(distance), media, glow);
     float lit = 1;
-    if (media.a > 0 || any(glow > 0))
+    static const uint SUN_STEPS = 16;
+    uint sun_mass[SUN_STEPS], eye_mass[SUN_STEPS];
+    [unroll] for (uint j = 0; j < SUN_STEPS; j++) { sun_mass[j] = 0; eye_mass[j] = 0; }
+    float grain = 1;
+    uint3 b = min(uint3(uvw * float3(BLOCKS)), BLOCKS - 1);
+    uint block = (b.z * BLOCKS.y + b.y) * BLOCKS.x + b.x;
+    uint k = puffs[FIRST_AT + block], end = min(puffs[FIRST_AT + block + 1], MOST_LISTED);
+    if (k < end)
     {
-        float d = detail(at);
-        media *= d;
-        glow *= d;
-        float3 q = (at - box_low()) / max(box_high() - box_low(), 1e-3);
-        lit = shade_in.SampleLevel(q, 0).a;
+        float2 s = (uvw.xy * 2 - 1) * float2(1, -1) * show.size.xy * 0.5 * show.right.w;
+        float3 ray = show.ahead.xyz + show.right.xyz * s.x + show.up.xyz * s.y;
+        float longer = length(ray);
+        ray /= longer;
+        float2 ends = float2(max(far_at(float(id.z) / cells.z), 0), far_at(float(id.z + 1) / cells.z)) * (grid.cells.w != 0 ? 1 : longer);
+        float middle = (ends.x + ends.y) * 0.5, cell = cell_size(middle), deep = max(ends.y - ends.x, 1e-6);
+        uint4 sum = 0;
+        uint3 light = 0;
+        float2 smoke = float2(ends.y, ends.x);
+        for (; k < end; k++)
+        {
+            Puff p = puff_at(puffs[LIST_AT + k]);
+            float3 to = p.pos - show.eye.xyz;
+            float along = dot(to, ray), r = max(p.r, cell * 1.2), thin = p.r / r;
+            float around = 1 - max(dot(to, to) - along * along, 0) / (r * r);
+            if (around <= 0) continue;
+            // Far away cards show the smoke, and on the way there both do.
+            thin *= pow(max(1 - smoothstep(grid.ends.x, grid.ends.y, length(to) + p.r), 0), 1.0 / 3);
+            float half = r * sqrt(around);
+            float2 t = clamp(ends - along, -half, half);
+            if (t.y <= t.x) continue;
+            // All that lies in the slice, not only in its middle. Far away a slice is deeper than a puff.
+            float much = abs(p.density) * thin * thin * thin * (chord(t.y / r, around) - chord(t.x / r, around)) * r / deep;
+            smoke = float2(min(smoke.x, along + t.x), max(smoke.y, along + t.y));
+            if (p.density > 0) {
+                sum += whole(float4(p.color * much, much));
+                // The same place on this ball as cards use. Sum sunlight with density before a deep slice or
+                // a small ball is spread out, so interpolation never replaces shade with clear empty air.
+                float3 toward_eye = normalize(show.eye.xyz - p.pos);
+                float3 side = p.pos + (toward_eye + show.sun.xyz) * p.r * 0.5;
+                float seen = shade_in.SampleLevel((side - box_low()) / (box_cell() * float(SHADE)), 0).a;
+                [unroll] for (uint j = 0; j < SUN_STEPS; j++) {
+                    float2 part = clamp(lerp(ends.x, ends.y, float2(j, j + 1) / float(SUN_STEPS)) - along, -half, half);
+                    float depth = p.density * thin * thin * thin * (chord(part.y / r, around) - chord(part.x / r, around)) * r;
+                    eye_mass[j] += whole(depth).x;
+                    sun_mass[j] += whole(depth * seen).x;
+                }
+            }
+            else light += whole(float4(p.color * much, 0)).rgb;
+        }
+        media = float4(sum) / STEPS;
+        glow = float3(light) / STEPS;
+        if (sum.w > 0 || any(light > 0))
+        {
+            // The light is that of the place where a look into the smoke ends: soon behind its front when it is thick.
+            float far = max(smoke.y - smoke.x, 1e-4);
+            float3 place = show.eye.xyz + ray * (smoke.x + min(far * 0.5, 0.7 * far / max(media.a * deep, 1e-4)));
+            // Lumps smaller than a cell would come and go.
+            // Detail belongs to the thin rim. The opaque core keeps its mass instead of opening
+            // a view through to a wall when one low noise sample covers the full cell.
+            float rim = rcp(1 + media.a * deep);
+            float d = lerp(1, puff_detail(place, grid.slices.w), rim * saturate(2 - max(cell, deep * 0.25) * grid.slices.w));
+            grain = d;
+            media *= d;
+            glow *= d;
+            lit = shade_in.SampleLevel((place - box_low()) / (box_cell() * float(SHADE)), 0).a;
+        }
     }
+    // Integrate light in depth order inside the slice. Averaging the light by mass would give a thick slice
+    // the dark smoke behind its visible front; one sample would let the whole slice borrow its sun.
+    float toward_eye = 1, sun_here = 0;
+    [unroll] for (uint j = 0; j < SUN_STEPS; j++) {
+        float depth = float(eye_mass[j]) / STEPS * grain;
+        float left = exp(-depth);
+        sun_here += toward_eye * (1 - left) * float(sun_mass[j]) / max(float(eye_mass[j]), 1);
+        toward_eye *= left;
+    }
+    float weighted_sun = sun_here / max(1 - toward_eye, 1e-8) * media.a;
     out_a[id] = min(base_media.SampleLevel(uvw, 0) + media, 60000.0);
     float4 already = base_glow.SampleLevel(uvw, 0);
-    out_b[id] = float4(min(already.rgb + glow, 60000.0), lit);
+    out_b[id] = float4(min(already.rgb + glow, 60000.0), grid.ends.z != 0 ? weighted_sun : lit);
 }

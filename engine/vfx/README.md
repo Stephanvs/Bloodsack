@@ -72,6 +72,28 @@ The card gives every particle the bits that the processor gives it: number, age,
 | Solids of one model | 4,096 | The rest is left out |
 | Emitters in an effect | 32 | `play` names the effect and says what to do |
 
+## Smoke
+
+Learn volume effects during setup. `Vfx.open` and later `play` prepare their pipelines when they first reach the card.
+`scenery` and `air` also prepare an empty grid once, before the first burst. Unplayed effects draw no smoke and start no diagnostic readback.
+
+`Style { smoke: vfx.ALL_CARDS }` shows `.Volume` as density-integrated balls when there is no fog grid. With a grid, set `Style.smoke` and
+`FogGrid.ends` to the same pair of distances. Both split optical depth over that interval, so their combined transmission stays the same.
+`FogGrid.view` keeps textures for each of the last eight cameras instead of making them again when differently sized views take turns.
+
+`scenery.Scenery` connects this to `air.Outdoors` for a game. At this boundary it sets `FogGrid.weighted_shade` and calls
+`air.Passes.prepare_smoke`, which sums sunlight weighed by smoke density before interpolation. The default `weighted_shade: false` keeps
+the original meaning of `Smoke.glow.a`: the fraction of sunlight that gets through. With `true` it holds extinction times that fraction,
+and the smoke-lighting shader divides by interpolated extinction. This stops empty cells from brightening far smoke.
+
+`Vfx.smoke_problems` polls the number of block-list entries that found no room, without waiting. Call it before recording a new frame.
+`scenery` adds those lines to `Renderer.problems`. A ball can touch many blocks, so this is a count of entries, not particles.
+Cards retain their analytic chord extinction and wall clipping. Their illumination is projected once per view from the overlapping
+smoke volume into a small 2D light map, so a bright puff does not ignore a dark neighbour. `Around.smoke` supplies the grid's mean sky
+light and cloud shade. Sprite smoke and other lit particles retain their existing lighting; they do not sample that cloud map.
+`Vfx.smoke_sources` reads original source densities and sun transmission for an independent CPU composition reference.
+Fine detail stays in game smoke; its mean density is normalized and tested on both backends. `render.FogGrid.detail = 0` is for comparisons.
+
 ## Measure it
 
 ```sh

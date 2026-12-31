@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Sky and air: a real sky with a sun, a moon, stars and clouds, haze over distance, and fog with the light of the sun and of lamps in it. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 105
+Sky and air: a real sky with a sun, a moon, stars and clouds, haze over distance, and fog with the light of the sun and of lamps in it. The comment in [`package.blood`](package.blood) says how to begin. These are the 38 types and 108
 functions of the package, in the namespace `air`.
 
 | File | What it holds |
@@ -445,6 +445,10 @@ pub struct Passes {
 /// Builds the pipelines. `format` is the picture that `compose` draws into, in linear light.
 pub fn Passes.open(mut g: gpu.Gpu, format: gpu.Format = gpu.Format.Rgba16Float) -> Passes needs { gpu.Driver } fails { gpu.Error }
 
+/// Makes the smoke-lighting pipelines only when a game first uses volume smoke. `Smoke.glow.a` must hold sunlight times extinction.
+/// Frames without smoke keep their old shader.
+pub fn Passes.prepare_smoke(mut p: Passes, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error }
+
 /// The tables of the atmosphere for one view.
 @derive(Copy)
 pub struct SkyTables {
@@ -661,6 +665,12 @@ pub fn fog_listed_cs() -> gpu.Shader
 
 /// `fog_lists_cs` of `shaders/fog_lists.slang`.
 pub fn fog_lists_cs() -> gpu.Shader
+
+/// `fog_smoke_cs` of `shaders/fog_smoke.slang`.
+pub fn fog_smoke_cs() -> gpu.Shader
+
+/// `fog_smoke_listed_cs` of `shaders/fog_smoke_listed.slang`.
+pub fn fog_smoke_listed_cs() -> gpu.Shader
 
 /// `fog_sum_cs` of `shaders/fog_sum.slang`.
 pub fn fog_sum_cs() -> gpu.Shader

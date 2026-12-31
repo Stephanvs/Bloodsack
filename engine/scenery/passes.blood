@@ -4,6 +4,7 @@
 /// |---|---|---|
 /// | `scenery effects` | `.Prepare` | moves the particles, and builds their quads for the first view |
 /// | `scenery quads` | `.Prepare` | builds them for one of the other views, when the picture has several |
+/// | `scenery smoke` | `.Shadow` | writes the look `.Volume` into the grid of fog that another layer lights, when there is one |
 /// | `scenery seen` | `.Behind` | keeps the depth that this view sees, and what is around it from above, when an effect has the force `fx.scene` |
 /// | `scenery particles` | `.Through` | draws them into `hdr`, behind what is closer |
 ///
@@ -26,12 +27,13 @@ pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
     }
 
     fn list(mut plan: render.Plan) {
-        let (lacks, meets) = std.sync.Shared.with_mutex(held) { mut s =>
+        let (lacks, meets, smokes, volumes) = std.sync.Shared.with_mutex(held) { mut s =>
             if plan.is_first() { s.views.clear() }
             s.views.push(plan.view)
-            (s.lacks.clone(), s.meets)
+            (s.lacks.clone(), s.meets, fx.Playable.shows(s.sheet) & (1 << fx.LOOK_VOLUME) != 0, s.volumes)
         }
         plan.from_above = plan.from_above || meets
+        plan.smoke_known = plan.smoke_known || volumes
         render.Passes.list(mut plan)
         // One loan is for all views of a picture.
         if plan.is_first() && !lent.open() { return plan.refuse(render.not_lent("scenery.Scenery", "scenery.show(seen(w))")) }
@@ -39,6 +41,12 @@ pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
         if !plan.space || !effects { return }
         for line in lacks { plan.note(line) }
         plan.pass(if plan.is_first() { "scenery effects" } else { "scenery quads" }, at: .Prepare, by: .Compute)
+        let reach = plan.smoke_reach
+        std.sync.Shared.with_mutex(held) { mut s => s.smoke = if !volumes { math.Vec2.ZERO } else if reach > 0.0 { math.Vec2.new(reach * 0.8, reach) } else { vfx.ALL_CARDS } }
+        // Execute the empty grid once too: resource creation and a driver's deferred shader work
+        // belong to learning the effect, rather than its first burst during play.
+        if volumes && !smokes && reach > 0.0 { plan.pass("scenery smoke ready", at: .Shadow, by: .Compute, key: 1) }
+        if smokes && reach > 0.0 { plan.pass("scenery smoke", at: .Shadow, by: .Compute) }
         if meets { plan.pass("scenery seen", at: .Behind, reads: ["depth", "above"]) }
         plan.pass("scenery particles", at: .Through, reads: ["depth"], writes: ["hdr"])
     }
@@ -51,7 +59,8 @@ pub layer Scenery: render.Passes, Shelf needs { render.Passes, gpu.Driver } {
             match f.name {
                 "scenery particles" => s.draw_effects(mut g, mut c, mut f)?
                 "scenery seen" => s.keep_seen(mut g, mut c, mut f)?
-                _ => s.build_quads(mut g, mut c, f)?
+                "scenery smoke" | "scenery smoke ready" => s.fill_grid(mut g, mut c, mut f)?
+                _ => s.build_quads(mut g, mut c, mut f)?
             }
         }
         std.sync.Shared.with_mutex(held) { mut old => { old = move s } }
@@ -96,11 +105,14 @@ priv fn State.move_effects(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, f:
     done?
 }
 
-priv fn State.build_quads(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+priv fn State.build_quads(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
     let .Some(card) = std.mem.take(mut s.card) else { return }
-    let made = try card.look(mut g, mut c, s.sheet, view_of(f.view), around(f))
+    let made = try {
+        for line in card.smoke_problems(g)? { f.world.note_line(line) }
+        card.look(mut g, mut c, s.sheet, view_of(f.view), around(f), vfx.Style { smoke: s.smoke }) catch { e => fail plain(e) }
+    }
     s.card = .Some(move card)
-    if made is .Err(e) { fail plain(e) }
+    if made is .Err(e) { fail e.clone() }
 }
 
 /// Plays what waits. One list of commands has room for some hundred steps, so after a long time without a picture the
@@ -122,6 +134,18 @@ priv fn State.draw_effects(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mu
     let made = try card.draw(mut g, mut c, f.texture("hdr"), depth: .Some(f.texture("depth")), air: f.world.veil)
     s.card = .Some(move card)
     if made is .Err(e) { fail plain(e) }
+}
+
+/// Writes the smoke of this view into the grid of the layer that lights the fog.
+priv fn State.fill_grid(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let .Some(q) = f.world.fog_grid else { return }
+    let .Some(card) = std.mem.take(mut s.card) else { return }
+    let made = try card.smoke(mut g, mut c, vfx.FogGrid { view: f.view.number, across: q.across, down: q.down, deep: q.deep, slices: vfx.Slices.from_eye(q.reach, q.steep), ends: s.smoke, weighted_shade: true, detail: q.detail })
+    s.card = .Some(move card)
+    match made {
+        .Ok(x) => { f.world.smoke = .Some(render.Smoke { media: x.media, glow: x.glow }) }
+        .Err(e) => fail plain(e)
+    }
 }
 
 /// What this view sees, for the steps before the next picture. They are the same steps for all views, so the particles ask all of them. One
@@ -156,6 +180,9 @@ priv fn around(f: render.Frame) -> vfx.Around {
     let n = f.view.numbers()
     let k = f.view.exposure
     let out = vfx.Around { sky: sack.Color { r: n[96] * k, g: n[97] * k, b: n[98] * k, a: 1.0 }, ground: sack.Color { r: n[104] * k, g: n[105] * k, b: n[106] * k, a: 1.0 } }
+    if f.world.smoke_light is .Some(l) {
+        out.smoke = .Some(vfx.SmokeLight { clouds: l.clouds, middle: l.middle, reach: l.reach, outside: l.outside, ambient: sack.Color.rgb(l.ambient.x, l.ambient.y, l.ambient.z) })
+    }
     if f.view.sun is .Some(sun) {
         // The effects have one sun for all of them, so theirs comes through all of the fog.
         let by = k / std.f32.PI * sun.fog.left(sun.fog.base)

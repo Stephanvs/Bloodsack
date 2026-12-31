@@ -264,11 +264,13 @@ pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Drive
 
     fn list(mut plan: render.Plan) {
         let on = std.sync.Shared.with_mutex(held) { mut h => h.look_up(mut plan) }
+        if on { plan.smoke_reach = FOG_REACH }
         render.Passes.list(mut plan)
         if !on { return }
         plan.drop("sky")
         plan.drop("environment")
         plan.pass("air sky", at: .Prepare, by: .Compute)
+        if plan.smoke_known { plan.pass("air smoke ready", at: .Prepare, by: .Compute, key: 1) }
         plan.pass("air around", at: .Prepare, by: .Compute, makes: [render.Make { name: "environment", size: .Fixed { width: 512, height: 64 } }])
         plan.pass("air clouds", at: .Air, by: .Compute, reads: ["depth"])
         plan.pass("air fog", at: .Air, by: .Compute, reads: ["shadow", "depth"])
@@ -279,9 +281,10 @@ pub layer Outdoors(how: Options): render.Passes needs { render.Passes, gpu.Drive
     fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
         let done = match f.name {
             "air sky" => std.sync.Shared.with_mutex(held) { mut h => try h.draw_sky(how, mut g, mut c, mut f) }
+            "air smoke ready" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].prepare_smoke(mut g) } }
             "air around" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); try h.views[i].gather(mut g, mut c, mut f) } }
             "air clouds" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].draw_clouds(mut c, mut f) } }
-            "air fog" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].fill_fog(mut c, mut f) } }
+            "air fog" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].fill_fog(mut g, mut c, mut f) } }
             "air over" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].cover(mut c, mut f) } }
             "air veil" => std.sync.Shared.with_mutex(held) { mut h => { let i = h.find(f.view.number); h.views[i].lay_veil(mut c, mut f) } }
             _ => return render.Passes.run(mut g, mut c, mut f)?
@@ -338,6 +341,7 @@ priv fn Kept.draw_sky(mut k: Kept, how: Options, passes: Passes, mut g: gpu.Gpu,
         k.air = .Some(move air)
         fail e.clone()
     }
+    f.world.fog_grid = .Some(render.FogGrid { across: air.fog.now.width, down: air.fog.now.height, deep: air.fog.now.layers, reach: FOG_REACH, steep: 3.5 })
     let maps: [math.Mat4; 4] = [math.Mat4.IDENTITY; 4]
     for i in 0..4u64 { maps[i] = to_map(f.view.shadows.to_clip[i]) }
     // The maps are drawn after this pass, and `cover` puts them in the place of this stand-in.
@@ -360,6 +364,11 @@ priv fn Kept.draw_sky(mut k: Kept, how: Options, passes: Passes, mut g: gpu.Gpu,
     }
     let frame = air.frame_under(scene, k.above, now.1)
     air.begin(g, mut c, frame)
+    let n = frame.numbers
+    f.world.smoke_light = .Some(render.SmokeLight {
+        clouds: air.clouds.shade, middle: math.Vec2.new(n[160], n[161]), reach: n[162], outside: n[163]
+        ambient: math.Vec3.new(n[92], n[93], n[94]).scale(0.282095 * frame.exposure / frame.kept * k.open)
+    })
     k.frame = .Some(move frame)
     k.air = .Some(move air)
 }
@@ -398,13 +407,29 @@ priv fn Kept.draw_clouds(mut k: Kept, mut c: gpu.Commands, mut f: render.Frame) 
     .Ok(())
 }
 
-priv fn Kept.fill_fog(mut k: Kept, mut c: gpu.Commands, mut f: render.Frame) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
+/// Keeps the cost of making pipelines in the frame that first knows the effect, before it plays.
+priv fn Kept.prepare_smoke(mut k: Kept, mut g: gpu.Gpu) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
+    let .Some(a) = std.mem.take(mut k.air) else { return .Ok(()) }
+    let made = try a.passes.prepare_smoke(mut g)
+    k.air = .Some(move a)
+    made
+}
+
+priv fn Kept.fill_fog(mut k: Kept, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> std.Result<(), gpu.Error> needs { gpu.Driver } {
     let shadow = f.texture("shadow")
     let listed: Option<Listed> = if f.world.lists is .Some(l) && f.world.lamp_maps is .Some(m) && f.world.around is .Some(a) { .Some(Listed { lamps: l, maps: m, around: a }) } else { .None }
     let depth = f.texture("depth")
     let sun_shadows = f.shadow_numbers()
     let far_shadow = f.far_shadow()
+    // What glows shines as a material does: this times the exposure is what `hdr` gets.
+    let smoke: Option<Smoke> = if f.world.smoke is .Some(s) { .Some(Smoke { media: s.media, glow: s.glow, nits: f.view.glow / std.f32.max(f.view.exposure, 1.0e-9) }) } else { .None }
+    if smoke.is_some() && std.mem.take(mut k.air) is .Some(a) {
+        let made = try a.passes.prepare_smoke(mut g)
+        k.air = .Some(move a)
+        if made is .Err(e) { return .Err(e.clone()) }
+    }
     k.with_air { mut air, mut frame =>
+        if smoke is .Some(s) { frame.take(s) }
         frame.solid = .Some(depth)
         frame.sun_shadows = sun_shadows.clone()
         frame.far_shadow = .Some(far_shadow)

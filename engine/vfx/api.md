@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 20 types and 82
+Plays and draws the effects of `engine/fx` on the graphics card. The comment in [`package.blood`](package.blood) says how to begin. These are the 22 types and 87
 functions of the package, in the namespace `vfx`.
 
 | File | What it holds |
@@ -99,7 +99,8 @@ pub struct Behind {
 pub fn Vfx.draw(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, onto: gpu.Texture, behind: Behind = Behind {}) needs { gpu.Driver } fails { Trouble }
 
 /// Writes the smoke of the last `look` into a fog grid: the effects whose look is `.Volume`. Whoever
-/// lights and draws the fog reads the result.
+/// lights and draws the fog reads the result. With a `Style.smoke` that has cards behind the grid, give the grid the same `ends`. The cards
+/// get their light here.
 pub fn Vfx.smoke(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, grid: FogGrid) -> Smoke needs { gpu.Driver } fails { Trouble }
 
 /// The lights of the last `look`, those of particles included, for whoever lights the scene. The
@@ -186,6 +187,13 @@ pub fn Vfx.quad_words(v: Vfx, g: gpu.Gpu, first: u32, count: u32) -> Vec<u32> ne
 
 /// The lights in the list of the last `look`, as place, range and the sum of their colours.
 pub fn Vfx.lights(v: Vfx, g: gpu.Gpu) -> Vec<(math.Vec3, f32, f32)> needs { gpu.Driver } fails { gpu.Error }
+
+/// One density source and the sunlight it receives, before cards combine their light. For an independent volume reference.
+@derive(Copy)
+pub struct SmokeSource { pub pos: math.Vec3, pub radius: f32, pub density: f32, pub color: sack.Color, pub sunlight: f32 }
+
+/// Reads the smoke sources and their sunlight after `look` and `smoke` have been submitted. It waits for the GPU and is for tests and tools.
+pub fn Vfx.smoke_sources(v: Vfx, g: gpu.Gpu) -> Vec<SmokeSource> needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `fog.blood`: Smoke in a fog grid: the volume particles of `engine/fx` as scattering, extinction and light for each cell of a grid in front of the camera
@@ -212,6 +220,8 @@ pub fn Slices.from_eye(far: f32, steep: f32 = 3.5) -> Slices
 /// A fog grid to write smoke into.
 @derive(Copy)
 pub struct FogGrid {
+    /// A stable number for this camera. Each of the last eight views keeps its own textures.
+    pub view: u64 = 0
     pub across: u32
     pub down: u32
     pub deep: u32 = 64
@@ -223,6 +233,10 @@ pub struct FogGrid {
     pub glow: Option<gpu.Texture> = .None
     /// Lumps finer than the particles, so many to a metre. 0 leaves them out.
     pub detail: f32 = 2.6
+    /// Weighs sunlight by density before interpolation, for `air.Passes.prepare_smoke`.
+    pub weighted_shade: bool = false
+    /// Between these distances in metres the smoke fades out of the grid. See `Style.smoke`.
+    pub ends: math.Vec2 = math.Vec2 { x: 1.0e9, y: 2.0e9 }
 }
 
 /// A grid with the smoke in it. Both are 3D textures of `Rgba16Float`.
@@ -231,9 +245,13 @@ pub struct Smoke {
     /// Scattering in red, green and blue, and extinction in the fourth, for a metre.
     pub media: gpu.Texture
     /// Light that the smoke gives off for a metre, and in the fourth how much of the sun gets through
-    /// the smoke to the cell. Multiply the sun by it.
+    /// the smoke to the cell. With `FogGrid.weighted_shade` it holds this times extinction; divide by `media.a` after sampling.
     pub glow: gpu.Texture
 }
+
+/// Counts of smoke-list entries that found no room, read a few frames late without waiting for the GPU.
+/// Call before recording this frame, so the copy reads submitted work. A scene without smoke starts no copy.
+pub fn Vfx.smoke_problems(mut v: Vfx, g: gpu.Gpu) -> Vec<str> needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `seen.blood`: What the cameras saw of the scene in the last picture, for particles that bounce off it: the force `fx.scene`
@@ -345,17 +363,23 @@ pub fn clear_puffs_cs() -> gpu.Shader
 /// `collect_puffs_cs` of `shaders/puffs.slang`.
 pub fn collect_puffs_cs() -> gpu.Shader
 
-/// `list_view_cs` of `shaders/puffs.slang`.
-pub fn list_view_cs() -> gpu.Shader
+/// `size_box_cs` of `shaders/puffs.slang`.
+pub fn size_box_cs() -> gpu.Shader
 
-/// `list_box_cs` of `shaders/puffs.slang`.
-pub fn list_box_cs() -> gpu.Shader
+/// `count_box_cs` of `shaders/puffs.slang`.
+pub fn count_box_cs() -> gpu.Shader
+
+/// `list_puffs_cs` of `shaders/puffs.slang`.
+pub fn list_puffs_cs() -> gpu.Shader
 
 /// `box_density_cs` of `shaders/puffs.slang`.
 pub fn box_density_cs() -> gpu.Shader
 
 /// `box_shade_cs` of `shaders/puffs.slang`.
 pub fn box_shade_cs() -> gpu.Shader
+
+/// `box_light_cs` of `shaders/puffs.slang`.
+pub fn box_light_cs() -> gpu.Shader
 
 /// `fill_fog_cs` of `shaders/puffs.slang`.
 pub fn fill_fog_cs() -> gpu.Shader
@@ -392,6 +416,9 @@ pub fn count_digits_cs() -> gpu.Shader
 
 /// `scatter_cs` of `shaders/sort.slang`.
 pub fn scatter_cs() -> gpu.Shader
+
+/// `smoke_source_cs` of `shaders/source.slang`.
+pub fn smoke_source_cs() -> gpu.Shader
 
 /// `sprite_vs` of `shaders/sprites.slang`.
 pub fn sprite_vs() -> gpu.Shader
@@ -492,8 +519,22 @@ pub struct Lamp {
     pub power: f32 = 1.0
 }
 
+/// The shade of clouds on smoke. The map is on the ground around `middle`, with half-width `reach`.
+@derive(Copy)
+pub struct SmokeLight {
+    pub clouds: gpu.Texture
+    pub middle: math.Vec2
+    pub reach: f32
+    /// Sunlight outside the map, or 0 without clouds.
+    pub outside: f32
+    /// Mean sky light, times exposure, as the fog grid uses it.
+    pub ambient: sack.Color
+}
+
 /// What lights the particles that cover: smoke, dust and snow. What adds light needs none.
 pub struct Around {
+    /// Light shared with a fog grid. It affects volume smoke cards; other particles keep their usual light.
+    pub smoke: Option<SmokeLight> = .None
     /// Toward the sun, of length 1.
     pub sun: math.Vec3 = math.Vec3.Y
     /// Black is no sun.
@@ -535,11 +576,17 @@ pub struct Style {
     /// Seconds between the moment shown and the last step, for a stage that you step yourself. With 0 the stage says it: that
     /// of a `fx.Part` shows its particles on their way between two steps, as the picture shows all other things.
     pub lag: f32 = 0.0
+    /// Smoke with real thickness, the look `.Volume`, as cards from here on, in metres, and wholly as cards from there on. In between a
+    /// `FogGrid` with the same `ends` shows the rest. Equal numbers are no cards at all, and `ALL_CARDS` is nothing else.
+    pub smoke: math.Vec2 = math.Vec2.ZERO
     /// Only effects in these layers. A 2D game draws the ones behind a sprite, then the sprite, then
     /// the rest.
     pub lowest: i32 = -32768
     pub highest: i32 = 32767
 }
+
+/// For `Style.smoke`, where nobody has a grid of fog.
+pub const ALL_CARDS: math.Vec2 = math.Vec2 { x: -1.0, y: 0.0 }
 
 /// What this view sees, for `fx.Stage.watch`: effects far from it give way first when the budget is
 /// full, and endless ones out of it sleep.

@@ -31,8 +31,10 @@ pub struct Vfx {
     priv painter: Painter
     /// Made when a camera first says what it sees.
     priv eyes: Option<Eyes> = .None
-    /// Made when smoke is first written into a grid.
+    /// Made when a volume effect is first learned, before any of it plays.
     priv fogger: Option<Fogger> = .None
+    priv prepared: u64 = 0
+    priv smoke_used: bool = false
     /// The game's meshes, for solid particles.
     priv heap: Vec<Heap> = []
     /// Effects that have been looked over for pictures and meshes that are missing.
@@ -56,7 +58,10 @@ pub fn Vfx.open_for<S: fx.Playable>(mut g: gpu.Gpu, stage: S, how: Options = Opt
         let sim = Sim.open(mut g, std.num.max(fx.Playable.budget(stage), 1), how.effects, how.trails)?
         let quads = if how.quads > 0 { how.quads } else { std.num.min(sim.budget + std.num.min(sim.budget / 4, how.trails) * 10, 3_000_000) }
         let painter = Painter.open(mut g, sim, how.format, quads)?
-        Vfx { sim, painter }
+        let v = Vfx { sim, painter }
+        let ready = try v.prepare_effects(mut g, stage)
+        if ready is .Err(e) { Vfx.close(mut g, move v); fail e.clone() }
+        v
     } catch { gpu.Error { what, why } => fail Trouble.Gpu { what, why } }
 }
 
@@ -65,7 +70,7 @@ pub fn Vfx.close(mut g: gpu.Gpu, move v: Vfx) needs { gpu.Driver } {
     let Vfx { sim, painter, eyes, fogger, heap, .. } = move v
     if move eyes is .Some(e) { Eyes.close(mut g, move e) }
     for h in move heap { Heap.close(mut g, move h) }
-    if fogger is .Some(f) { Fogger.close(mut g, f) }
+    if fogger is .Some(f) { Fogger.close(mut g, move f) }
     Sim.close(mut g, move sim)
     Painter.close(mut g, move painter)
 }
@@ -82,6 +87,7 @@ pub fn Vfx.play(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, mut stage: fx.S
 pub fn Vfx.play_orders<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, stage: S, move orders: fx.Orders) needs { gpu.Driver } fails { Trouble } {
     if orders.afresh {
         v.checked = 0
+        v.prepared = 0
         // What was seen belongs to what played before.
         if std.mem.take(mut v.eyes) is .Some(e) {
             let e = move e
@@ -89,10 +95,24 @@ pub fn Vfx.play_orders<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Co
             v.eyes = .Some(move e)
         }
     }
-    try { v.sim.play(mut g, mut c, stage, move orders, v.eyes)? } catch {
+    try { v.prepare_effects(mut g, stage)?; v.sim.play(mut g, mut c, stage, move orders, v.eyes)? } catch {
         gpu.Error { what, why } => fail Trouble.Gpu { what, why }
         e => fail e
     }
+}
+
+/// Learned effects reach the card before they are played. A stage without volumes makes no smoke resources.
+fn Vfx.prepare_effects<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, stage: S) needs { gpu.Driver } fails { gpu.Error } {
+    if v.fogger.is_none() {
+        for i in v.prepared..fx.Playable.learned(stage) {
+            let f = fx.Playable.flat(stage, fx.Kind { index: i.to_u32() })
+            for e in 0..f.emitters() {
+                if f.row(e).look == fx.LOOK_VOLUME { v.fogger = .Some(Fogger.open(mut g, v.sim.room)?); break }
+            }
+            if v.fogger.is_some() { break }
+        }
+    }
+    v.prepared = fx.Playable.learned(stage)
 }
 
 /// Keeps what a camera sees, for particles that bounce off the scene: the force `fx.scene`. Call it in every picture when the solid things
@@ -143,9 +163,12 @@ pub fn Vfx.look<S: fx.Playable>(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands,
     if fx.Playable.waiting(stage) > 0 { fail Trouble.Misused { what: "look before ${fx.Playable.waiting(stage)} steps of the stage were played", fix: "call `play` with the same stage first, in every frame" } }
     if !(view.pixel > 0.0) { fail Trouble.Misused { what: "look through a view without a size", fix: "`fov` is in radians, between 0 and 3.14. `View.of` takes a `sack.Eye3`, which counts degrees" } }
     v.check_assets(stage)?
+    v.smoke_used = fx.Playable.shows(stage) & (1 << fx.LOOK_VOLUME) != 0
     try { v.painter.look(mut g, mut c, v.sim, stage, view, around, style)? } catch { gpu.Error { what, why } => fail Trouble.Gpu { what, why } }
     v.order = style.order
     v.shadow = if around.shadow is .Some(s) { .Some(s.map) } else { .None }
+    // Smoke that only cards show has no grid to wait for.
+    if style.smoke.x != style.smoke.y && style.smoke.y <= 0.0 { let _ = v.smoke(mut g, mut c, FogGrid { across: 0, down: 0, deep: 0, slices: Slices.from_eye(1.0) })? }
 }
 
 /// Fails when an effect shows a picture or a model that the card does not have.
@@ -186,13 +209,13 @@ pub fn Vfx.draw(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, onto: gpu.Textu
 }
 
 /// Writes the smoke of the last `look` into a fog grid: the effects whose look is `.Volume`. Whoever
-/// lights and draws the fog reads the result.
+/// lights and draws the fog reads the result. With a `Style.smoke` that has cards behind the grid, give the grid the same `ends`. The cards
+/// get their light here.
 pub fn Vfx.smoke(mut v: Vfx, mut g: gpu.Gpu, mut c: gpu.Commands, grid: FogGrid) -> Smoke needs { gpu.Driver } fails { Trouble } {
     try {
-        if v.fogger is .None { v.fogger = .Some(Fogger.open(mut g)?) }
-        let f = std.mem.replace(mut v.fogger, .None)
-        let .Some(f) = move f else { fail gpu.Error { what: "write smoke", why: "its shaders did not load" } }
-        let made = try f.fill(mut g, mut c, v.painter, v.sim, grid)
+        let f = if std.mem.take(mut v.fogger) is .Some(f) { f } else { Fogger.open(mut g, v.sim.room)? }
+        let made = try f.fill(mut g, mut c, v.painter, v.sim, grid, v.shadow)
+        v.painter.smoke_color = f.current
         v.fogger = .Some(f)
         match made { .Ok(x) => x, .Err(e) => fail e.clone() }
     } catch { gpu.Error { what, why } => fail Trouble.Gpu { what, why } }

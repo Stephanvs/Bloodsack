@@ -35,7 +35,7 @@ Out quad_vs(uint2 key : TEXCOORD0, uint id : SV_VertexID)
     float4 color = from_half4(q.color_a);
     float2 uv = c;
     float3 to_eye = flat ? -show.ahead.xyz : normalize(show.eye.xyz - q.a);
-    if (kind == CARD)
+    if (kind == CARD || kind == BALL)
     {
         float2 r = float2(cos(asfloat(q.end_a) * 2 * PI), sin(asfloat(q.end_a) * 2 * PI));
         at += (show.right.xyz * (c.x * r.x - c.y * r.y) + show.up.xyz * (c.x * r.y + c.y * r.x)) * wide;
@@ -89,7 +89,8 @@ FRAGMENT_SAMPLED(Sampler2DArray, pictures, 3);
 FRAGMENT_SAMPLED(Sampler2D, scene_depth, 4);
 FRAGMENT_SAMPLED(Sampler2D, shadow_map, 5);
 FRAGMENT_SAMPLED(Sampler3D, air, 6);
-FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 7);
+FRAGMENT_SAMPLED(Sampler2D, smoke_source, 7);
+FRAGMENT_STORAGE(StructuredBuffer<uint>, lamps, 8);
 #define show seen
 #include "light.slang"
 
@@ -118,7 +119,17 @@ float4 shaded(Out i)
 {
     uint kind = i.what.x & 15;
     float gone = 1;
-    if (kind != LYING)
+    float through = 0;
+    if (kind == BALL)
+    {
+        // How much smoke is on the way through the ball, from the camera and up to what stands in it.
+        float k = 1 - dot(i.uv.xy, i.uv.xy);
+        if (k <= 0) return 0;
+        float half = sqrt(k), per = f16tof32(i.what.y);
+        float from = clamp((show.ahead.w * 0.5 - i.uv.w) * per, -half, half), to = clamp((distance_of(i.pos.xy) - i.uv.w) * per, -half, half);
+        through = max(chord(to, k) - chord(from, k), 0);
+    }
+    else if (kind != LYING)
     {
         float gap = (distance_of(i.pos.xy) - i.uv.w) * f16tof32(i.what.y) + 0.35;
         gone = saturate(gap);
@@ -145,13 +156,18 @@ float4 shaded(Out i)
         uint then = own == 0 ? 0 : (own & 0xfffff000u) | (((own & 4095) + 1) % frames);
         c = lerp(c, picture(next, t, dx, dy, then), i.uv.z);
     }
-    float k = c.a * i.color.a * gone;
+    float k = kind == BALL ? 1 - exp(-i.color.a * through) : c.a * i.color.a * gone;
     if (k <= 0) return 0;
     float3 light = 1;
     if ((i.what.x & LIT) != 0)
     {
+        if (kind == BALL) {
+            float4 source = smoke_source.SampleLevel(i.pos.xy * show.size.zw, 0);
+            float3 color = source.rgb / max(source.a, 1e-6);
+            return float4(color * k, k);
+        }
         Six s;
-        if ((show.modes.x & BY_PIXEL) != 0)
+        if ((show.modes.x & BY_PIXEL) != 0 && kind != BALL)
         {
             float2 r = float2(cos(asfloat(i.what.w) * 2 * PI), sin(asfloat(i.what.w) * 2 * PI));
             float3 x = show.right.xyz * r.x + show.up.xyz * r.y, y = show.up.xyz * r.x - show.right.xyz * r.y;

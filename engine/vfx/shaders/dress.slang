@@ -104,7 +104,7 @@ uint quads_of(uint i, Particle p)
     int layer = int(look_u(slot, 6));
     if (layer < int(show.modes.y) || layer > int(show.modes.z)) return 0;
     if (p.age < show.eye.w * STEP) return 0;
-    if (look == L_HIDDEN || look == L_MODEL || look == L_LIGHT || look == L_VOLUME) return 0;
+    if (look == L_HIDDEN || look == L_MODEL || look == L_LIGHT || (look == L_VOLUME && show.sky.w == show.ground.w)) return 0;
     Look1 l = look_of(p, slot, row, flat);
     if (l.color.a <= 0 || l.size <= 0) return 0;
     float3 at = in_world(slot, row, shown_at(p));
@@ -118,6 +118,8 @@ uint quads_of(uint i, Particle p)
         return outside(at, reach) ? 0 : points;
     }
     float far = l.size * 0.7072;
+    // Nearer than that a grid of fog has all of it.
+    if (look == L_VOLUME && length(at - show.eye.xyz) + l.size * 0.5 <= show.sky.w) return 0;
     if (look == L_STREAK) far += length(p.vel) * look_f(slot, 11) * book_f(row + 48);
     return outside(at, far) ? 0 : 1;
 }
@@ -264,9 +266,16 @@ void dress_cs(uint3 id : SV_DispatchThreadID)
     }
 
     float4 numbers = book_f4(row + 48);
+    if (look == L_VOLUME)
+    {
+        // The share that the grid leaves, and with it both together let through what each of them alone would.
+        float share = smoothstep(show.sky.w, show.ground.w, length(pos - show.eye.xyz) + l.size * 0.5);
+        l.color.a *= numbers.x * l.size * 0.5 * share;
+        soft = 2 / max(l.size, 1e-4);
+    }
     uint next, six;
     float part;
-    uint first = picture_of(book[row + 19], look, numbers, l.frame, next, part, six);
+    uint first = picture_of(look == L_VOLUME ? 3 : book[row + 19], look, numbers, l.frame, next, part, six);
     bool own = (first & 0x800) != 0 && look == L_FLIPBOOK;
     q.kind |= six | (first << 8) | (next << 20);
     q.parts = f32tof16(part) | (f32tof16(clamp(soft, 0, 1000)) << 16);
@@ -293,14 +302,15 @@ void dress_cs(uint3 id : SV_DispatchThreadID)
         put(at, q, pos, layer);
         return;
     }
-    q.kind |= CARD;
+    q.kind |= look == L_VOLUME ? BALL : CARD;
     q.end_a = asuint(l.angle);
     if (own) q.half_b = uint(l.frame) | (uint(numbers.x) << 12) | (uint(numbers.y) << 22);
     q.color_a = half4(l.color);
     if ((flags & 1) == 0 && show.up.w == 0)
     {
         q.kind |= LIT;
-        if ((show.modes.x & BY_PIXEL) == 0)
+        // A ball of smoke is lit when all of them have their place: see `balls.slang`.
+        if ((show.modes.x & BY_PIXEL) == 0 && look != L_VOLUME)
         {
             float2 turned = float2(cos(l.angle * 2 * PI), sin(l.angle * 2 * PI));
             float3 x = show.right.xyz * turned.x + show.up.xyz * turned.y, y = show.up.xyz * turned.x - show.right.xyz * turned.y;

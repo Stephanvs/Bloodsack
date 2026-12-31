@@ -2,8 +2,14 @@
 /// each cell of a grid in front of the camera.
 namespace vfx
 
-const PUFFS: u32 = 16 + 4096 * 8 + 3456 * 2 + 216 * 2 + 1_000_000
-const SHADE: u32 = 48
+/// Places in the buffer of `shaders/puffs.slang`, and its counts.
+const ALL_BLOCKS: u32 = 9728
+const COUNT_AT: u32 = 16
+const FIRST_AT: u32 = 9744
+const SUM_AT: u32 = 19473
+const PUFF_AT: u32 = 2_019_489
+const PUFF_WORDS: u32 = 8
+const SHADE: u32 = 96
 
 /// Where the slices of a fog grid lie. The part `s` of its depth, from 0 to 1, is at the distance
 /// `scale * (exp(steep * s) - start)`.
@@ -26,6 +32,8 @@ pub fn Slices.from_eye(far: f32, steep: f32 = 3.5) -> Slices { Slices { scale: f
 /// A fog grid to write smoke into.
 @derive(Copy)
 pub struct FogGrid {
+    /// A stable number for this camera. Each of the last eight views keeps its own textures.
+    pub view: u64 = 0
     pub across: u32
     pub down: u32
     pub deep: u32 = 64
@@ -37,6 +45,10 @@ pub struct FogGrid {
     pub glow: Option<gpu.Texture> = .None
     /// Lumps finer than the particles, so many to a metre. 0 leaves them out.
     pub detail: f32 = 2.6
+    /// Weighs sunlight by density before interpolation, for `air.Passes.prepare_smoke`.
+    pub weighted_shade: bool = false
+    /// Between these distances in metres the smoke fades out of the grid. See `Style.smoke`.
+    pub ends: math.Vec2 = math.Vec2 { x: 1.0e9, y: 2.0e9 }
 }
 
 /// A grid with the smoke in it. Both are 3D textures of `Rgba16Float`.
@@ -45,39 +57,47 @@ pub struct Smoke {
     /// Scattering in red, green and blue, and extinction in the fourth, for a metre.
     pub media: gpu.Texture
     /// Light that the smoke gives off for a metre, and in the fourth how much of the sun gets through
-    /// the smoke to the cell. Multiply the sun by it.
+    /// the smoke to the cell. With `FogGrid.weighted_shade` it holds this times extinction; divide by `media.a` after sampling.
     pub glow: gpu.Texture
 }
 
 struct Fogger {
-    collect: gpu.ComputePipeline, clear: gpu.ComputePipeline, list_view: gpu.ComputePipeline, list_box: gpu.ComputePipeline
-    density: gpu.ComputePipeline, shade: gpu.ComputePipeline, fill: gpu.ComputePipeline
+    clear: gpu.ComputePipeline, collect: gpu.ComputePipeline, size_box: gpu.ComputePipeline, count_box: gpu.ComputePipeline
+    list: gpu.ComputePipeline, density: gpu.ComputePipeline, shade: gpu.ComputePipeline, source_pass: gpu.ComputePipeline, fill: gpu.ComputePipeline, project: gpu.ComputePipeline
     puffs: gpu.Buffer
+    args: gpu.Buffer
     thick: gpu.Texture
     lit: gpu.Texture
+    source: gpu.Texture
     empty: gpu.Texture
     spare: gpu.Texture
     smooth: gpu.Sampler
-    media: Option<gpu.Texture>
-    glow: Option<gpu.Texture>
-    size: [u32; 3]
+    point: gpu.Sampler
+    targets: Vec<FogTarget>
+    used: u64
+    reading: gpu.Readback
+    projected: Vec<Projected>
+    current: Option<gpu.Texture>
+    filled: bool
 }
 
 fn volume(x: u32, y: u32, z: u32) -> gpu.TextureSpec {
     gpu.TextureSpec { width: x, height: y, layers: z, shape: .Volume, format: .Rgba16Float, uses: gpu.TextureUse { sampled: true, compute_write: true } }
 }
 
-fn Fogger.open(mut device: gpu.Gpu) -> Fogger needs { gpu.Driver } fails { gpu.Error } {
+fn Fogger.open(mut device: gpu.Gpu, room: u32) -> Fogger needs { gpu.Driver } fails { gpu.Error } {
     let f = Fogger {
-        collect: device.compute(collect_puffs_cs())?, clear: device.compute(clear_puffs_cs())?, list_view: device.compute(list_view_cs())?, list_box: device.compute(list_box_cs())?
-        density: device.compute(box_density_cs())?, shade: device.compute(box_shade_cs())?, fill: device.compute(fill_fog_cs())?
-        puffs: device.buffer(PUFFS * 4, compute_write: true)?
+        clear: device.compute(clear_puffs_cs())?, collect: device.compute(collect_puffs_cs())?, size_box: device.compute(size_box_cs())?, count_box: device.compute(count_box_cs())?
+        list: device.compute(list_puffs_cs())?, density: device.compute(box_density_cs())?, shade: device.compute(box_shade_cs())?, source_pass: device.compute(box_light_cs())?, fill: device.compute(fill_fog_cs())?, project: device.compute(smoke_source_cs())?
+        puffs: device.buffer((PUFF_AT + room * PUFF_WORDS) * 4, compute_read: true, compute_write: true)?
+        args: device.buffer(64, compute_write: true, indirect: true)?
         thick: device.texture(volume(SHADE, SHADE, SHADE))?
         lit: device.texture(volume(SHADE, SHADE, SHADE))?
+        source: device.texture(volume(SHADE, SHADE, SHADE))?
         empty: device.texture(gpu.TextureSpec { width: 1, height: 1, layers: 1, shape: .Volume, format: .Rgba16Float })?
         spare: device.texture(volume(1, 1, 1))?
-        smooth: device.sampler()?
-        media: .None, glow: .None, size: [0, 0, 0]
+        smooth: device.sampler()?, point: device.sampler(smooth: false)?
+        targets: [], used: 0, reading: gpu.Readback.new(), projected: [], current: .None, filled: false
     }
     let staging = device.staging(1024)?
     let c = device.commands()?
@@ -88,49 +108,147 @@ fn Fogger.open(mut device: gpu.Gpu) -> Fogger needs { gpu.Driver } fails { gpu.E
     f
 }
 
-fn Fogger.close(mut device: gpu.Gpu, f: Fogger) needs { gpu.Driver } {
+fn Fogger.close(mut device: gpu.Gpu, move f: Fogger) needs { gpu.Driver } {
+    f.reading.close(device)
     device.release_buffer(f.puffs)
-    for x in [f.thick, f.lit, f.empty, f.spare] { device.release_texture(x) }
-    if f.media is .Some(x) { device.release_texture(x) }
-    if f.glow is .Some(x) { device.release_texture(x) }
+    device.release_buffer(f.args)
+    for x in [f.thick, f.lit, f.source, f.empty, f.spare] { device.release_texture(x) }
+    for p in f.projected { device.release_texture(p.texture) }
+    for t in f.targets {
+        device.release_texture(t.media)
+        device.release_texture(t.glow)
+    }
 }
 
-fn Fogger.fill(mut f: Fogger, mut device: gpu.Gpu, mut c: gpu.Commands, p: Painter, sim: Sim, g: FogGrid) -> Smoke needs { gpu.Driver } fails { gpu.Error } {
-    let size: [u32; 3] = [g.across, g.down, g.deep]
-    if f.size != size {
-        if f.media is .Some(x) { device.release_texture(x) }
-        if f.glow is .Some(x) { device.release_texture(x) }
-        f.media = .Some(device.texture(volume(g.across, g.down, g.deep))?)
-        f.glow = .Some(device.texture(volume(g.across, g.down, g.deep))?)
-        f.size = size
-    }
-    let media = f.media ?? f.spare
-    let glow = f.glow ?? f.spare
+/// Works out how much sun gets to each place in the smoke, and writes the smoke into a grid. One without cells is for cards alone. The cards
+/// of the last `look` get their light here too.
+fn Fogger.fill(mut f: Fogger, mut device: gpu.Gpu, mut c: gpu.Commands, p: Painter, sim: Sim, g: FogGrid, shadow: Option<gpu.Texture>) -> Smoke needs { gpu.Driver } fails { gpu.Error } {
+    let cards = p.show[SMOKE_FROM] != p.show[SMOKE_FROM + 4]
+    let (media, glow) = f.target(mut device, g)?
     let by_ray: f32 = if g.slices.by_ray { 1.0 } else { 0.0 }
-    let numbers: [f32; 8] = [g.across.to_f32(), g.down.to_f32(), g.deep.to_f32(), by_ray, g.slices.scale, g.slices.steep, g.slices.start, g.detail]
-    let bits: [u32; 8] = [0; 8]
-    for i in 0..8 { bits[i] = numbers[i].to_bits() }
-    c.compute_uniform(0, bits_of(p.show))
+    let numbers: [f32; 12] = [g.across.to_f32(), g.down.to_f32(), g.deep.to_f32(), by_ray, g.slices.scale, g.slices.steep, g.slices.start, g.detail, g.ends.x, g.ends.y, if g.weighted_shade { 1.0 } else { 0.0 }, 0.0]
+    let bits: [u32; 12] = [0; 12]
+    for i in 0..12 { bits[i] = numbers[i].to_bits() }
+    let show = bits_of(p.show)
+    c.compute_uniform(0, show)
     c.compute_uniform(1, bits)
     let other = g.media ?? f.empty
     let other_glow = g.glow ?? f.empty
-    let shade = (SHADE + 3) / 4
-    let steps: [(gpu.ComputePipeline, gpu.Texture, gpu.Texture, gpu.Texture, [u32; 3]); 7] = [
-        (f.clear, f.spare, f.thick, f.empty, [1, 1, 1])
+    let all = fx.NONE
+    let steps: [(gpu.ComputePipeline, gpu.Texture, gpu.Texture, gpu.Texture, [u32; 3]); 9] = [
+        (f.clear, f.spare, f.thick, f.empty, [(ALL_BLOCKS + 63) / 64, 1, 1])
         (f.collect, f.spare, f.thick, f.empty, [0, 0, 0])
-        (f.list_box, f.spare, f.thick, f.empty, [1, 1, 1])
-        (f.list_view, f.spare, f.thick, f.empty, [4, 3, 6])
-        (f.density, f.thick, f.spare, f.empty, [shade, shade, shade])
-        (f.shade, f.lit, f.spare, f.thick, [shade, shade, shade])
+        (f.size_box, f.spare, f.thick, f.empty, [1, 1, 1])
+        (f.count_box, f.spare, f.thick, f.empty, [0, 0, 0])
+        (f.list, f.spare, f.thick, f.empty, [0, 0, 0])
+        (f.density, f.thick, f.spare, f.empty, [all, 0, 0])
+        (f.shade, f.lit, f.spare, f.thick, [all, 0, 0])
+        (f.source_pass, f.source, f.spare, f.lit, [all, 0, 0])
         (f.fill, media, glow, f.lit, [(g.across + 3) / 4, (g.down + 3) / 4, (g.deep + 3) / 4])
     ]
-    for (x, a, b, read, n) in steps {
-        let pass = c.compute([gpu.TextureWrite { texture: a }, gpu.TextureWrite { texture: b }], [f.puffs, p.work])
+    for i in 0..steps.len() {
+        let (x, a, b, read, n) = steps[i]
+        if n[0] == 0 && i == 8 { break }
+        if i == 4 {
+            // Where the list of each block begins is the sum of all counts before it.
+            let u: [u32; 16] = [0, 0, 0, 0, 0, SUM_AT, 0, 0, 0, COUNT_AT, FIRST_AT, 4, fx.NONE, 0, 0, 0]
+            c.compute_uniform(0, u)
+            for (y, groups) in [(p.shaders.sum_blocks, ALL_BLOCKS / 1024 + 1), (p.shaders.sum_over, 1), (p.shaders.sum_inside, ALL_BLOCKS / 1024 + 1)] {
+                let pass = c.compute([], [f.args, f.puffs])
+                pass.bind(y)
+                pass.dispatch(groups)
+                pass.end()
+            }
+            c.compute_uniform(0, show)
+        }
+        let box = n[0] == all
+        // The dispatch over the box reads what the others may write.
+        let pass = c.compute([gpu.TextureWrite { texture: a }, gpu.TextureWrite { texture: b }], [f.puffs, p.work, if box { p.tally } else { f.args }])
         pass.bind(x)
         pass.textures([gpu.Sampled { texture: other, sampler: f.smooth }, gpu.Sampled { texture: other_glow, sampler: f.smooth }, gpu.Sampled { texture: read, sampler: f.smooth }])
         pass.buffers([sim.book, p.looks, sim.pool])
-        if n[0] == 0 { pass.dispatch_indirect(p.args, 0) } else { pass.dispatch(n[0], n[1], n[2]) }
+        if box { pass.dispatch_indirect(f.args, 0) } else if n[0] == 0 { pass.dispatch_indirect(p.args, 0) } else { pass.dispatch(n[0], n[1], n[2]) }
         pass.end()
     }
+    if cards {
+        let t = f.projection(mut device, p.show[56].to_u32(), p.show[57].to_u32())?
+        let pass = c.compute([gpu.TextureWrite { texture: t }], [])
+        pass.bind(f.project)
+        pass.textures([gpu.Sampled { texture: f.thick, sampler: f.smooth }, gpu.Sampled { texture: f.source, sampler: f.smooth }, gpu.Sampled { texture: p.cloud_shadow ?? p.dark, sampler: f.smooth }, gpu.Sampled { texture: shadow ?? p.dark, sampler: f.point }])
+        pass.buffers([f.puffs, p.lamps])
+        pass.dispatch((t.width + 7) / 8, (t.height + 7) / 8)
+        pass.end()
+        f.current = .Some(t)
+    } else { f.current = .None }
+    f.filled = true
     Smoke { media, glow }
+}
+
+/// Textures are not history: a resized view starts with two empty textures which `fill` overwrites.
+@derive(Copy)
+struct FogTarget { view: u64, size: [u32; 3], media: gpu.Texture, glow: gpu.Texture, used: u64 }
+
+/// Makes the new pair before releasing the old one, so a failed allocation leaves the old view usable.
+fn Fogger.target(mut f: Fogger, mut g: gpu.Gpu, grid: FogGrid) -> (gpu.Texture, gpu.Texture) needs { gpu.Driver } fails { gpu.Error } {
+    if grid.across == 0 { return (f.spare, f.spare) }
+    let size: [u32; 3] = [grid.across, grid.down, grid.deep]
+    f.used += 1
+    let at = f.targets.len()
+    for i in 0..f.targets.len() { if f.targets[i].view == grid.view { at = i; break } }
+    if at < f.targets.len() && f.targets[at].size == size {
+        f.targets[at].used = f.used
+        return (f.targets[at].media, f.targets[at].glow)
+    }
+    let media = g.texture(volume(size[0], size[1], size[2]))?
+    errdefer g.release_texture(media)
+    let glow = g.texture(volume(size[0], size[1], size[2]))?
+    if at == f.targets.len() && f.targets.len() >= 8 {
+        at = 0
+        for i in 1..f.targets.len() { if f.targets[i].used < f.targets[at].used { at = i } }
+    }
+    let next = FogTarget { view: grid.view, size, media, glow, used: f.used }
+    if at == f.targets.len() { f.targets.push(next) } else {
+        g.release_texture(f.targets[at].media)
+        g.release_texture(f.targets[at].glow)
+        f.targets[at] = next
+    }
+    (media, glow)
+}
+
+/// Counts of smoke-list entries that found no room, read a few frames late without waiting for the GPU.
+/// Call before recording this frame, so the copy reads submitted work. A scene without smoke starts no copy.
+pub fn Vfx.smoke_problems(mut v: Vfx, g: gpu.Gpu) -> Vec<str> needs { gpu.Driver } fails { gpu.Error } {
+    if !v.smoke_used { return [] }
+    let .Some(f) = std.mem.take(mut v.fogger) else { return [] }
+    let made = try {
+        let out: Vec<str> = []
+        if f.filled && f.reading.take(g)? is .Some(words) {
+            if smoke_problem(words[0]) is .Some(line) { out.push(line) }
+        }
+        if f.filled { f.reading.ask(g, f.puffs, 11, 1)? }
+        out
+    }
+    v.fogger = .Some(move f)
+    made?
+}
+
+/// The count is of list entries, not particles: a ball can touch more than one block.
+fn smoke_problem(n: u32) -> Option<str> {
+    if n == 0 { .None } else { .Some("smoke lists are full: $n entries found no room among 2000000. Reduce the number or size of smoke particles") }
+}
+
+/// This is illumination, not history, so views of one size can reuse it after each one has drawn.
+@derive(Copy)
+struct Projected { size: [u32; 2], texture: gpu.Texture }
+
+fn Fogger.projection(mut f: Fogger, mut g: gpu.Gpu, width: u32, height: u32) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } {
+    let size: [u32; 2] = [(width + 7) / 8, (height + 7) / 8]
+    for t in f.projected { if t.size == size { return t.texture } }
+    let t = g.texture(gpu.TextureSpec { width: size[0], height: size[1], format: .Rgba16Float, uses: gpu.TextureUse { sampled: true, compute_write: true } })?
+    if f.projected.len() >= 8 {
+        g.release_texture(f.projected[0].texture)
+        f.projected = f.projected[1..].to_vec()
+    }
+    f.projected.push(Projected { size, texture: t })
+    t
 }
