@@ -1,0 +1,246 @@
+/// The soft joints of a crowd, eight independent joints at once. Exact trees keep their own solver.
+namespace phys3
+
+@derive(Copy)
+priv struct JointLanes {
+    priv colour: u32 = 0
+    priv used: u64 = 0
+    priv joints: [u32; 8] = [NONE; 8]
+    priv a: [u32; 8] = [0; 8]
+    priv b: [u32; 8] = [0; 8]
+    priv hinges: u32 = 0
+    priv cones: u32 = 0
+    priv limits: u32 = 0
+    priv ma: [f32; 8] = NO_LANES
+    priv mb: [f32; 8] = NO_LANES
+    priv ia: Eight6 = NO_EIGHT6
+    priv ib: Eight6 = NO_EIGHT6
+    priv rub_mass: Eight6 = NO_EIGHT6
+    priv point_mass: Eight6 = NO_EIGHT6
+    priv ra: Eight3 = NO_EIGHT3
+    priv rb: Eight3 = NO_EIGHT3
+    priv d: Eight3 = NO_EIGHT3
+    priv u: Eight3 = NO_EIGHT3
+    priv axis: Eight3 = NO_EIGHT3
+    priv axis_mass: [f32; 8] = NO_LANES
+    priv cone_axis: Eight3 = NO_EIGHT3
+    priv cone_mass: [f32; 8] = NO_LANES
+    priv low_room: [f32; 8] = NO_LANES
+    priv high_room: [f32; 8] = NO_LANES
+    priv cone_room: [f32; 8] = NO_LANES
+    priv t1: Eight3 = NO_EIGHT3
+    priv t2: Eight3 = NO_EIGHT3
+    priv hinge_error: Eight3 = NO_EIGHT3
+    priv k11: [f32; 8] = NO_LANES
+    priv k12: [f32; 8] = NO_LANES
+    priv k22: [f32; 8] = NO_LANES
+    priv friction: [f32; 8] = NO_LANES
+    priv line: Eight3 = NO_EIGHT3
+    priv turn: Eight3 = NO_EIGHT3
+    priv rub: Eight3 = NO_EIGHT3
+    priv low: [f32; 8] = NO_LANES
+    priv high: [f32; 8] = NO_LANES
+    priv cone: [f32; 8] = NO_LANES
+    priv drive: [f32; 8] = NO_LANES
+}
+
+/// A colour never uses a movable body twice. The choice depends on joint order alone, on every thread.
+priv fn make_soft_joints(s: Space, homes: Vec<Home>, live: Vec<u32>, mut trees: Trees, mut work: Worker) {
+    work.soft_joints.clear()
+    if !trees.soft.contains(true) { return }
+    let seen = std.mem.replace(mut work.soft_seen, [])
+    seen.clear()
+    seen.reserve(work.motions.len())
+    for _ in 0..work.motions.len() { seen.push(0) }
+    let last: [u32; 64] = [NONE; 64]
+    for q in 0..live.len() {
+        if !trees.soft[q] { continue }
+        let j = s.joints[live[q].to_u64()]
+        let (a, b) = (place_in(homes[j.a.to_u64()], true), place_in(homes[j.b.to_u64()], true))
+        let free = ~(seen[a] | seen[b])
+        if free == 0 { trees.soft[q] = false; continue }
+        let colour = free.trailing_zeros()
+        let bit = 1u64 << colour.to_u32()
+        if a != 0 { seen[a] |= bit }
+        if b != 0 { seen[b] |= bit }
+        if last[colour] == NONE || work.soft_joints[last[colour].to_u64()].used == 8 {
+            last[colour] = work.soft_joints.len().to_u32()
+            work.soft_joints.push(JointLanes { colour: colour.to_u32() })
+        }
+        let k = last[colour].to_u64()
+        let lane = work.soft_joints[k].used
+        work.soft_joints[k].joints[lane] = live[q]
+        work.soft_joints[k].a[lane] = a.to_u32()
+        work.soft_joints[k].b[lane] = b.to_u32()
+        if j.kind == .Hinge { work.soft_joints[k].hinges |= 1u32 << lane.to_u32() }
+        work.soft_joints[k].used += 1
+    }
+    work.soft_joints.sort_by { a, b => a.colour.cmp(b.colour) }
+    work.soft_seen = move seen
+}
+
+/// Geometry is held while a pass changes speeds. Rebuild after the bodies have moved, including repairs
+/// of the exact trees, before the relaxation pass.
+priv fn place_joint_lanes(s: Space, work: Worker, mut r: JointLanes) {
+    r.cones = 0
+    r.limits = 0
+    for i in 0..r.used {
+        let j = s.joints[r.joints[i].to_u64()]
+        let (a, b) = (r.a[i].to_u64(), r.b[i].to_u64())
+        let (ba, bb) = (s.bodies[j.a.to_u64()], s.bodies[j.b.to_u64()])
+        let (ma, mb) = (motion_of(work.motions[a]), motion_of(work.motions[b]))
+        let (ha, hb) = (work.hefts[a], work.hefts[b])
+        let (ia, ib) = (tensor_of(ha), tensor_of(hb))
+        let both = ia.add(ib)
+        let (qa, qb) = (spin_by(ba.pose.rotation, ma.da), spin_by(bb.pose.rotation, mb.da))
+        let (ra, rb) = (turn(qa, j.pa), turn(qb, j.pb))
+        let d = bb.center.sub(ba.center).add(mb.dx.sub(ma.dx)).add(rb.sub(ra))
+        let (fa, fb) = (qa.mul(j.qa), qb.mul(j.qb))
+        let (u, v) = (turn(fa, math.Vec3.X), turn(fb, math.Vec3.X))
+        let axis = if j.kind == .Cone { unit_or(u.add(v), u) } else { u }
+        r.ma[i] = ha.inv_mass
+        r.mb[i] = hb.inv_mass
+        put6(mut r.ia, i, ia)
+        put6(mut r.ib, i, ib)
+        put6(mut r.rub_mass, i, if j.kind != .Hinge { both.inverse() } else { Sym3.ZERO })
+        put6(mut r.point_mass, i, point_answer(ha.inv_mass + hb.inv_mass, ia, ib, ra, rb).inverse())
+        put3(mut r.ra, i, ra)
+        put3(mut r.rb, i, rb)
+        put3(mut r.d, i, d)
+        put3(mut r.u, i, u)
+        put3(mut r.axis, i, axis)
+        r.axis_mass[i] = axis.dot(both.apply(axis))
+        if j.limited {
+            r.limits |= 1u32 << i.to_u32()
+            let angle = twist_of(fa, fb)
+            r.low_room[i] = angle - j.lo
+            r.high_room[i] = j.hi - angle
+        }
+        let c = u.cross32(v)
+        if j.kind == .Cone && size(c) > 1.0e-5 {
+            r.cones |= 1u32 << i.to_u32()
+            let axis = c.scale(-1.0 / size(c))
+            put3(mut r.cone_axis, i, axis)
+            r.cone_mass[i] = axis.dot(both.apply(axis))
+            r.cone_room[i] = j.swing - std.f32.atan2(size(c), u.dot(v))
+        } else {
+            put3(mut r.cone_axis, i, math.Vec3.ZERO)
+            r.cone_mass[i] = 0.0
+            r.cone_room[i] = 0.0
+        }
+        if j.kind == .Hinge {
+            let t1 = across(u)
+            let t2 = u.cross32(t1)
+            let (k1, k2) = (both.apply(t1), both.apply(t2))
+            put3(mut r.t1, i, t1)
+            put3(mut r.t2, i, t2)
+            put3(mut r.hinge_error, i, c)
+            r.k11[i] = t1.dot(k1)
+            r.k12[i] = t1.dot(k2)
+            r.k22[i] = t2.dot(k2)
+        }
+        r.friction[i] = j.friction
+        put3(mut r.line, i, j.line)
+        put3(mut r.turn, i, j.turn)
+        put3(mut r.rub, i, j.rub)
+        r.low[i] = j.low
+        r.high[i] = j.high
+        r.cone[i] = j.cone
+        r.drive[i] = j.drive
+    }
+}
+
+priv fn wring_lanes(mut a: WideMotion, mut b: WideMotion, ia: Wide6, ib: Wide6, p: Wide3) {
+    a.w = sub3(a.w, apply3(ia, p))
+    b.w = add3(b.w, apply3(ib, p))
+}
+
+priv fn shove_lanes(mut a: WideMotion, mut b: WideMotion, r: JointLanes, p: Wide3) {
+    a.v = plus3(a.v, p, -wide1(r.ma))
+    b.v = plus3(b.v, p, wide1(r.mb))
+    a.w = sub3(a.w, apply3(wide6(r.ia), cross3(wide3(r.ra), p)))
+    b.w = add3(b.w, apply3(wide6(r.ib), cross3(wide3(r.rb), p)))
+}
+
+priv fn stop_joint_lanes(mut a: WideMotion, mut b: WideMotion, r: JointLanes, axis: Wide3, room: simd<f32, 8>, k: simd<f32, 8>, was: simd<f32, 8>, bits: u32, h: f32, soft: Soft, lean: bool) -> simd<f32, 8> {
+    let (zero, one) = (all8(0.0), all8(1.0))
+    let apart = room > zero
+    let bias = choose(apart, room * all8(1.0 / h), if lean { room * all8(soft.rate) } else { zero })
+    let mass = choose(apart, one, all8(if lean { soft.mass } else { 1.0 }))
+    let keep = choose(apart, zero, all8(if lean { soft.impulse } else { 0.0 }))
+    let speed = dot3(axis, sub3(b.w, a.w))
+    let next = choose(lanes_of(bits) & (k > zero), greater(was - mass * (speed + bias) / greater(k, all8(1.0e-30)) - keep * was, zero), zero)
+    wring_lanes(mut a, mut b, wide6(r.ia), wide6(r.ib), scale3(axis, next - was))
+    next
+}
+
+priv fn solve_joint_lanes(mut r: JointLanes, mut motions: [Moving], h: f32, soft: Soft, warm: bool, lean: bool) {
+    let (a, b) = (gathered(motions, r.a), gathered(motions, r.b))
+    let (ia, ib) = (wide6(r.ia), wide6(r.ib))
+    let (ra, rb, axis, u) = (wide3(r.ra), wide3(r.rb), wide3(r.axis), wide3(r.u))
+    let (zero, one) = (all8(0.0), all8(1.0))
+    if warm {
+        shove_lanes(mut a, mut b, r, wide3(r.line))
+        wring_lanes(mut a, mut b, ia, ib, wide3(r.rub))
+        let p = plus3(plus3(wide3(r.turn), axis, wide1(r.low) - wide1(r.high) + wide1(r.drive)), wide3(r.cone_axis), wide1(r.cone))
+        wring_lanes(mut a, mut b, ia, ib, p)
+    } else {
+        // A hinge's friction is its motor at zero speed. Other crowd joints rub in every direction.
+        let friction = wide1(r.friction) * all8(h)
+        let was = wide1(r.drive)
+        let speed = dot3(u, sub3(b.w, a.w))
+        let next = choose(lanes_of(r.hinges), smaller(greater(was - speed / greater(wide1(r.axis_mass), all8(1.0e-30)), -friction), friction), zero)
+        wring_lanes(mut a, mut b, ia, ib, scale3(u, choose(lanes_of(r.hinges), next - was, zero)))
+        r.drive = tight1(next)
+        let was_rub = wide3(r.rub)
+        let rub = sub3(was_rub, apply3(wide6(r.rub_mass), sub3(b.w, a.w)))
+        let n2 = dot3(rub, rub)
+        rub = scale3(rub, choose(n2 > friction * friction, friction / std.simd.f32x8.sqrt(greater(n2, all8(1.0e-30))), one))
+        rub = choose3(lanes_of(r.hinges), was_rub, rub)
+        wring_lanes(mut a, mut b, ia, ib, sub3(rub, was_rub))
+        r.rub = tight3(rub)
+        r.low = tight1(stop_joint_lanes(mut a, mut b, r, axis, wide1(r.low_room), wide1(r.axis_mass), wide1(r.low), r.limits, h, soft, lean))
+        r.high = tight1(stop_joint_lanes(mut a, mut b, r, scale3(axis, all8(-1.0)), wide1(r.high_room), wide1(r.axis_mass), wide1(r.high), r.limits, h, soft, lean))
+        r.cone = tight1(stop_joint_lanes(mut a, mut b, r, wide3(r.cone_axis), wide1(r.cone_room), wide1(r.cone_mass), wide1(r.cone), r.cones, h, soft, lean))
+        if r.hinges != 0 {
+            let (t1, t2) = (wide3(r.t1), wide3(r.t2))
+            let want = sub3(b.w, a.w)
+            if lean { want = plus3(want, wide3(r.hinge_error), all8(soft.rate)) }
+            let (c1, c2) = (dot3(t1, want) * all8(soft.mass), dot3(t2, want) * all8(soft.mass))
+            let (k11, k12, k22) = (wide1(r.k11), wide1(r.k12), wide1(r.k22))
+            let det = k11 * k22 - k12 * k12
+            let valid = lanes_of(r.hinges) & (det > zero)
+            let x = choose(valid, -(k22 * c1 - k12 * c2) / greater(det, all8(1.0e-30)) - dot3(wide3(r.turn), t1) * all8(soft.impulse), zero)
+            let y = choose(valid, -(k11 * c2 - k12 * c1) / greater(det, all8(1.0e-30)) - dot3(wide3(r.turn), t2) * all8(soft.impulse), zero)
+            let p = plus3(scale3(t1, x), t2, y)
+            r.turn = tight3(add3(wide3(r.turn), p))
+            wring_lanes(mut a, mut b, ia, ib, p)
+        }
+        let speed_at = sub3(add3(b.v, cross3(b.w, rb)), add3(a.v, cross3(a.w, ra)))
+        let want = if lean { scale3(plus3(speed_at, wide3(r.d), all8(soft.rate)), all8(soft.mass)) } else { speed_at }
+        let p = sub3(scale3(apply3(wide6(r.point_mass), want), all8(-1.0)), scale3(wide3(r.line), all8(soft.impulse)))
+        r.line = tight3(add3(wide3(r.line), p))
+        shove_lanes(mut a, mut b, r, p)
+    }
+    scatter(mut motions, r.a, a)
+    scatter(mut motions, r.b, b)
+}
+
+priv fn solve_soft_joints(mut s: Space, mut work: Worker, h: f32, soft: Soft, warm: bool, lean: bool) {
+    let lanes = std.mem.replace(mut work.soft_joints, [])
+    for k in 0..lanes.len() {
+        if warm || !lean { place_joint_lanes(s, work, mut lanes[k]) }
+        solve_joint_lanes(mut lanes[k], mut work.motions, h, soft, warm, lean)
+        for i in 0..lanes[k].used {
+            let j = lanes[k].joints[i].to_u64()
+            s.joints[j].line = take3(lanes[k].line, i)
+            s.joints[j].turn = take3(lanes[k].turn, i)
+            s.joints[j].rub = take3(lanes[k].rub, i)
+            s.joints[j].low = lanes[k].low[i]
+            s.joints[j].high = lanes[k].high[i]
+            s.joints[j].cone = lanes[k].cone[i]
+            s.joints[j].drive = lanes[k].drive[i]
+        }
+    }
+    work.soft_joints = move lanes
+}

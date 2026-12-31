@@ -1,0 +1,94 @@
+namespace phys3
+
+priv fn joint_lane_heft(b: BodyData, body: u32) -> Heft {
+    let m = b.inv_inertia.turned(turn_matrix(b.pose.rotation))
+    Heft { inv_mass: b.inv_mass, body, tensor: [m.xx, m.yy, m.zz, m.xy, m.xz, m.yz, b.inv_mass, 0.0] }
+}
+
+@tag("joint")
+test "eight soft joints give the scalar solver's pushes and speeds, also with unused lanes" (seed: u64) {
+    let rng = sack.Rng.seeded(753 + seed)
+    for count in [1u64, 3, 8] {
+        let s = Space.new()
+        let w = Worker {}
+        w.motions.push(AT_REST)
+        w.hefts.push(Heft {})
+        let r = JointLanes { used: count }
+        for i in 0..count {
+            let first = s.put(Body { time: if i % 2 == 0 { 0.5 } else { 1.0 } }, Collider { shape: Shape.box(math.Vec3.new(0.4, 0.8, 0.5)) }, Pose { pos: random_unit(mut rng), rotation: random_turn(mut rng) })
+            let second = s.put(Body { time: if i % 3 == 0 { 2.0 } else { 1.0 } }, Collider { shape: Shape.box(math.Vec3.new(0.6, 0.3, 0.5)) }, Pose { pos: random_unit(mut rng), rotation: random_turn(mut rng) })
+            let kind = if i % 3 == 0 { Joint.cone(math.Vec3.X, 0.7).limited(-0.4, 0.5) } else if i % 3 == 1 { Joint.hinge(math.Vec3.Y).limited(-0.6, 0.3) } else { Joint.ball() }
+            let _ = s.join_at(first, second, random_unit(mut rng), Joint { friction: 2.0, ..kind })
+            let j = s.joints.len() - 1
+            r.joints[i] = j.to_u32()
+            r.a[i] = w.motions.len().to_u32()
+            r.b[i] = r.a[i] + 1
+            if kind.kind == .Hinge { r.hinges |= 1u32 << i.to_u32() }
+            for body in [s.joints[j].a, s.joints[j].b] {
+                w.hefts.push(joint_lane_heft(s.bodies[body.to_u64()], body))
+                w.motions.push(Moving { speed: row(random_unit(mut rng), random_unit(mut rng)), way: row(random_unit(mut rng).scale(0.01), random_unit(mut rng).scale(0.02)) })
+            }
+            s.joints[j].line = random_unit(mut rng).scale(0.1)
+            s.joints[j].rub = random_unit(mut rng).scale(0.001)
+            if kind.kind == .Hinge { s.joints[j].turn = random_unit(mut rng).scale(0.001) }
+        }
+        for pass in 0..3 {
+            let (warm, lean) = (pass == 0, pass != 2)
+            let h = 1.0 / 240.0
+            let soft = if lean { soften(30.0, 1.0, h) } else { RIGID }
+            place_joint_lanes(s, w, mut r)
+            let scalar = w.clone()
+            let joints = s.joints.clone()
+            for i in 0..count {
+                let j = r.joints[i].to_u64()
+                let (a, b) = (r.a[i].to_u64(), r.b[i].to_u64())
+                let e = Ends { a: motion_of(scalar.motions[a]), b: motion_of(scalar.motions[b]), ha: scalar.hefts[a], hb: scalar.hefts[b] }
+                solve_joint(mut joints[j], mut e, s.bodies[joints[j].a.to_u64()], s.bodies[joints[j].b.to_u64()], h, soft, warm, lean, true)
+                scalar.motions[a] = packed(e.a)
+                scalar.motions[b] = packed(e.b)
+            }
+            solve_joint_lanes(mut r, mut w.motions, h, soft, warm, lean)
+            for i in 1..w.motions.len() {
+                let (actual, expected) = (w.motions[i].speed, scalar.motions[i].speed)
+                for k in 0..8 { assert near(actual[k], expected[k], 0.0003 * upper(1.0, expected[k].abs())) }
+            }
+            for i in 0..count {
+                let j = r.joints[i].to_u64()
+                assert near3(take3(r.line, i), joints[j].line, 0.0003)
+                assert near3(take3(r.turn, i), joints[j].turn, 0.0003)
+                assert near3(take3(r.rub, i), joints[j].rub, 0.0003)
+                assert near(r.low[i], joints[j].low, 0.0003) && near(r.high[i], joints[j].high, 0.0003) && near(r.cone[i], joints[j].cone, 0.0003)
+                s.joints[j] = joints[j]
+            }
+        }
+    }
+}
+
+@tag("joint")
+test "a colour uses no body twice and falls back when all colours are full" {
+    let s = Space.new()
+    let root = s.add(Body {}, Pose {})
+    for i in 0..68 {
+        let other = s.add(Body {}, Pose.at(math.Vec3.new(i.to_f32(), 1.0, 0.0)))
+        let _ = s.join_at(root, other, math.Vec3.ZERO, Joint.ball())
+    }
+    let homes: Vec<Home> = []
+    for i in 0..s.bodies.len() { homes.push(Home { block: 0, slot: (i + 1).to_u32(), seam: (i + 1).to_u32() }) }
+    let live: Vec<u32> = []
+    for i in 0..s.joints.len() { live.push(i.to_u32()) }
+    let trees = Trees { soft: Vec.filled(live.len(), true) }
+    let w = Worker { motions: Vec.filled(s.bodies.len() + 1, AT_REST) }
+    make_soft_joints(s, homes, live, mut trees, mut w)
+    let seen: Set<u64> = Set.new()
+    let placed: u64 = 0
+    for r in w.soft_joints { for i in 0..r.used {
+        for body in [r.a[i], r.b[i]] {
+            if body != 0 { assert seen.insert((r.colour.to_u64() << 32) | body.to_u64()) }
+        }
+        placed += 1
+    } }
+    assert placed == 64
+    let scalar: u64 = 0
+    for soft in trees.soft { if !soft { scalar += 1 } }
+    assert scalar == 4
+}
