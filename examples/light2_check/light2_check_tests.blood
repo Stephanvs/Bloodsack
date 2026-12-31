@@ -1,0 +1,256 @@
+/// The light of `engine/light2` against the exact one, and what must hold in every picture. Those that need no graphics card come
+/// first.
+namespace light2_check
+
+/// A yard for the processor: the scene as the renderer hands it on, and the mask, from the shapes themselves.
+priv fn by_hand(y: Yard, width: u32, height: u32, strong: f32) -> Vec<f32> {
+    let whole: [u32; 4] = [0, 0, width, height]
+    let s = light2.Sheet.of(width, height, [whole])
+    let scene = y.scene(width, strong)
+    let camera = scene.camera
+    camera.view = math.Vec2.new(width.to_f32(), height.to_f32())
+    let m = light2.Mask.of(s.parts[0])
+    let rim = math.Vec2.new(s.parts[0].rim_x.to_f32(), s.parts[0].rim_y.to_f32())
+    for p in y.posts {
+        let (at, half) = match p { .Round { at, radius } => (at, math.Vec2.splat(radius)), .Box { at, half } => (at, half) }
+        let mid = camera.to_view(at).add(rim)
+        let wide = half.scale(camera.zoom).add(math.Vec2.ONE)
+        for j in (mid.y - wide.y).to_u64()..(mid.y + wide.y).to_u64() + 1 {
+            for i in (mid.x - wide.x).to_u64()..(mid.x + wide.x).to_u64() + 1 {
+                // Sixteen looks into each cell say how much of it is covered.
+                let n: u32 = 0
+                for k in 0..16u64 {
+                    let x = camera.to_world(math.Vec2.new(i.to_f32() + ((k % 4).to_f32() + 0.5) / 4.0, j.to_f32() + ((k / 4).to_f32() + 0.5) / 4.0).sub(rim))
+                    if p.holds(x) { n += 1 }
+                }
+                let c = j * m.width + i
+                m.cover[c] = std.num.max(m.cover[c], n.to_f32() / 16.0)
+            }
+        }
+    }
+    let all = light2.light_by_hand(render.Dusk.of(scene, [(whole, scene.camera)]), s, 0, m)
+    [all[i * 3] for i in 0..all.len() / 3]
+}
+
+test "shadows of round lamps are near the exact ones, by the processor" {
+    // The cells are twice as large as in the picture that the graphics card is judged by, and so are both errors: a place counts as lit
+    // up to half a cell behind an edge.
+    for (radius, most) in [(0.1f32, 0.035f32), (0.5, 0.025)] {
+        let sum = 0.0f32
+        for seed in 1..4u64 {
+            let y = yard(seed, radius, if seed == 3 { 0.7 } else { 2.0 })
+            let off = y.judge(by_hand(y, 640, 360, 3.0), 640, 360, 1, 3.0, 37)
+            assert off.bright.abs() < 0.005 && off.places > 5000
+            sum += off.mean * off.mean / 3.0
+        }
+        assert std.f32.sqrt(sum) < most
+    }
+}
+
+// From here on a graphics card draws.
+
+const BOTH: [platform.Backend; 2] = [.Direct3d12, .Vulkan]
+
+test "shadows of round lamps are near the exact ones, by the graphics card" {
+    provide { platform.Plain, light2.Lamps } {
+        // Measured: 0.018 for a bulb, 0.009 for a large lamp, and 0.014 when things stand close to it and their shadows have wide edges.
+        for (radius, apart, most) in [(0.04f32, 2.0f32, 0.021f32), (0.5, 2.0, 0.011), (0.5, 0.7, 0.0145)] {
+            let sum = 0.0f32
+            for x in judge_yards(radius, 1280, 720, 1, .Direct3d12, apart, 149)? {
+                assert x.bright.abs() < 0.003 && x.places > 5000
+                sum += x.mean * x.mean / 6.0
+            }
+            assert std.f32.sqrt(sum) < most
+        }
+    }
+}
+
+/// A flat scene with something of everything: lamps of each form, walls, a glow, a word, light that adds, and a filter.
+priv fn bazaar() -> sack.Scene {
+    let s = posts(3, 0.3, 480)
+    s.shape(sack.Shape2.rect(math.Vec2.new(3.0, 3.0), 2.0, 1.0), color: sack.Color.rgb(0.2, 0.9, 0.5), glows: true)
+    s.shape(sack.Shape2.circle(math.Vec2.new(-3.0, 3.0), 1.0), color: sack.Color.rgb(0.5, 0.1, 0.1), blend: .Add)
+    s.shape(sack.Shape2.circle(math.Vec2.new(-5.0, -3.0), 1.0), color: sack.Color.rgb(0.5, 0.9, 0.1), blend: .Multiply)
+    s.shape(sack.Shape2.circle(math.Vec2.new(5.0, -3.0), 1.0), color: sack.Color { a: 0.5, ..sack.Color.rgb(0.1, 0.4, 0.9) })
+    s.text("open", math.Vec2.new(0.0, 6.0), size: 1.0)
+    s
+}
+
+test "the shaders and the processor work out the same light" {
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for b in BOTH {
+            // The last one has somebody right beside the lamp, and on its other side somebody behind a thin wall.
+            let close: Vec<Post> = [.Box { at: math.Vec2.new(1.0, 0.0), half: math.Vec2.new(0.6, 0.8) }, .Box { at: math.Vec2.new(-0.6, 0.0), half: math.Vec2.new(0.06, 1.0) }, .Box { at: math.Vec2.new(-1.5, 0.0), half: math.Vec2.new(0.4, 0.4) }]
+            for y in [yard(2, 0.04), yard(3, 0.5, 0.7), Yard { posts: close, radius: 0.1 }] {
+                let card = lights([y.scene(640, 3.0)], 640, 360, b)?[0].clone()
+                let mine = by_hand(y, 640, 360, 3.0)
+                let (off, within, off_within) = (0u64, 0u64, 0u64)
+                for i in 0..mine.len() {
+                    let far = (card[i] - mine[i]).abs() > 0.004 + 0.02 * mine[i]
+                    if far { off += 1 }
+                    // Light goes into things, and lights those beside the lamp from the front. These are few cells, so they count apart.
+                    let x = math.Vec2.new(((i % 640).to_f32() + 0.5) / 20.0 - 16.0, 9.0 - ((i / 640).to_f32() + 0.5) / 20.0)
+                    if mine[i] > 0.02 && y.posts.any({ p => p.holds(x) }) {
+                        within += 1
+                        if far { off_within += 1 }
+                    }
+                }
+                assert mine.len() == card.len() && off < mine.len() / 100
+                assert within > 200 && off_within < within / 12
+            }
+        }
+    }
+}
+
+test "what glows, adds, filters or is a word is as bright in the dark as by day, and all else is not" {
+    let s = sack.Scene.new()
+    s.camera = metres(480)
+    s.background = sack.Color.rgb(0.6, 0.6, 0.6)
+    let half = sack.Color.rgb(0.5, 0.5, 0.5)
+    s.shape(sack.Shape2.rect(math.Vec2.new(-10.0, 0.0), 2.0, 2.0), color: half)
+    s.shape(sack.Shape2.rect(math.Vec2.new(-5.0, 0.0), 2.0, 2.0), color: half, glows: true)
+    s.shape(sack.Shape2.rect(math.Vec2.new(0.0, 0.0), 2.0, 2.0), color: half, blend: .Add)
+    s.shape(sack.Shape2.rect(math.Vec2.new(5.0, 0.0), 2.0, 2.0), color: half, blend: .Screen)
+    s.text("HHHH", math.Vec2.new(10.0, 0.0), size: 3.0, color: sack.Color.WHITE)
+    let night = s.clone()
+    night.ambient = sack.Color.BLACK
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for b in BOTH {
+            let x = shoot([night.clone()], backend: b, debug: true, width: 480, height: 270)?[0].clone()
+            // The middle of each: 15 pixels are a metre.
+            let at = [x.pixels[(135 * 480 + 90) * 4], x.pixels[(135 * 480 + 165) * 4], x.pixels[(135 * 480 + 240) * 4], x.pixels[(135 * 480 + 315) * 4]]
+            assert at[0] == 0 && x.pixels[0] == 0
+            // Over black all three show their own colour, 128 of 255.
+            for k in 1..4u64 { assert at[k] >= 127 && at[k] <= 129 }
+            let brightest: u8 = 0
+            for i in 0..480 * 270u64 { if i % 480 > 340 { brightest = std.num.max(brightest, x.pixels[i * 4]) } }
+            assert brightest > 240
+        }
+    }
+}
+
+/// The passes of a frame, one in a line.
+priv fn plan_of(s: sack.Scene) -> str needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, .{})?
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let done = try r.snapshot(mut g, s, 480, 270)
+    let plan = r.plan()
+    r.close(g)
+    let _ = done?
+    plan
+}
+
+test "a game without lamps in full daylight has the same passes and the same bytes with the layer and without it" {
+    let s = bazaar()
+    s.lamps2.clear()
+    s.ambient = sack.Color.WHITE
+    let (with_it, plan) = provide { platform.Plain, light2.Lamps } { (shoot([s.clone()], width: 480, height: 270)?[0].clone(), plan_of(s)?) }
+    let (without, old) = provide { platform.Plain } { (shoot([s.clone()], width: 480, height: 270)?[0].clone(), plan_of(s)?) }
+    assert with_it.pixels == without.pixels && plan == old && !plan.contains(render.FLAT_LIGHT)
+}
+
+test "in pixel art each pixel of the art has one light" {
+    provide { platform.Plain, light2.Lamps } {
+        for zoom in [4u64, 6] {
+            let s = cave(zoom.to_f32())
+            // What stands between two pixels of the world has its own grid.
+            for d in mut s.draws2 { d.pos = math.Vec2.new(std.f32.floor(d.pos.x), std.f32.floor(d.pos.y)) }
+            let whole: Vec<u32> = [i.to_u32() for i in 0..s.images.len() if s.images[i] == ROCK || s.images[i] == WALL || s.images[i] == HERO]
+            s.draws2.retain { d => d.look is .Image(i) && whole.contains(i) }
+            let x = shoot([s], width: 320 * zoom.to_u32(), height: 180 * zoom.to_u32(), images: cave_art())?[0].clone()
+            let wide = 320 * zoom
+            for i in 0..320 * 180u64 {
+                let at = (i / 320 * zoom * wide + i % 320 * zoom) * 4
+                for k in 0..zoom * zoom { for c in 0..3u64 { assert x.pixels[at + (k / zoom * wide + k % zoom) * 4 + c] == x.pixels[at + c] } }
+            }
+        }
+    }
+}
+
+test "light does not go through a thin wall, and a lamp inside of something shines out of it" {
+    provide { platform.Plain, light2.Lamps } {
+        for x in shoot(thin())? {
+            for y in 0..720u64 { for i in 0..500u64 { let at = (y * 1280 + 780 + i) * 4; assert x.pixels[at] == 0 && x.pixels[at + 1] == 0 && x.pixels[at + 2] == 0 } }
+            // Between the two, on the way from the first lamp.
+            assert x.pixels[(360 * 1280 + 690) * 4] > 200
+        }
+    }
+}
+
+/// A picture for several who look: the part of each from its left and upper edge to its right and lower one, and where its camera is.
+priv fn split(s: sack.Scene, all: [(math.Vec2, math.Vec2, math.Vec2)], width: u32, height: u32) -> sack.Scene {
+    let out = s.clone()
+    for (from_, to, at) in all {
+        let camera = s.camera
+        camera.pos = at
+        camera.view = math.Vec2.new((to.x - from_.x) * width.to_f32(), (to.y - from_.y) * height.to_f32())
+        out.views.push(sack.SceneView { from_, to, camera })
+    }
+    out
+}
+
+test "each of several who look has the light that they would have alone" {
+    let (w, h) = (640u32, 360u32)
+    let half = math.Vec2.new(0.5, 0.5)
+    let two = [(math.Vec2.ZERO, math.Vec2.new(0.5, 1.0), math.Vec2.new(-2.0, 0.0)), (math.Vec2.new(0.5, 0.0), math.Vec2.ONE, math.Vec2.new(5.0, 2.0))]
+    let four = [(math.Vec2.ZERO, half, math.Vec2.new(-9.0, 4.0)), (math.Vec2.new(0.5, 0.0), math.Vec2.new(1.0, 0.5), math.Vec2.new(3.0, 1.0)), (math.Vec2.new(0.0, 0.5), math.Vec2.new(0.5, 1.0), math.Vec2.ZERO), (half, math.Vec2.ONE, math.Vec2.new(6.0, -3.0))]
+    // With each picture for several come those of each of them alone.
+    let shots: Vec<(sack.Scene, u32, u32)> = []
+    for (parts, whole) in [(two.to_vec(), false), (four.to_vec(), false), (two.to_vec(), true), (four.to_vec(), true)] {
+        let base = bazaar()
+        base.pixel_art = whole
+        let s = split(base, parts, w, h)
+        shots.push((s.clone(), w, h))
+        for v in s.views {
+            let one = base.clone()
+            one.camera = v.camera
+            shots.push((one, v.area(w, h)[2], v.area(w, h)[3]))
+        }
+    }
+    provide { platform.Plain, light2.Lamps, gpu.Checked } {
+        for b in BOTH {
+            let all = shoot_each(shots.clone(), backend: b, debug: true)?
+            let at: u64 = 0
+            while at < shots.len() {
+                let (s, together) = (shots[at].0.clone(), all[at].clone())
+                for i in 0..s.views.len() {
+                    let (area, alone) = (s.views[i].area(w, h), all[at + 1 + i].clone())
+                    let (off, lit) = (0u64, 0u64)
+                    for y in 0..area[3].to_u64() {
+                        for x in 0..area[2].to_u64() {
+                            let (p, q) = (((y + area[1].to_u64()) * w.to_u64() + x + area[0].to_u64()) * 4, (y * area[2].to_u64() + x) * 4)
+                            for c in 0..3u64 {
+                                let d = (together.pixels[p + c].to_i32() - alone.pixels[q + c].to_i32()).abs()
+                                assert d <= 24
+                                // The noise that hides bands goes by the pixel of the whole picture, and pixel art has none.
+                                if d > if s.pixel_art { 1 } else { 2 } { off += 1 }
+                            }
+                            if alone.pixels[q].to_i32() > 100 { lit += 1 }
+                        }
+                    }
+                    // A single ray that just meets the edge of a thing in one of them, and just does not in the other.
+                    assert off <= 20 && lit > 500
+                }
+                at += 1 + s.views.len()
+            }
+        }
+    }
+}
+
+test "too many lamps are named once, however their number changes" {
+    provide { platform.Plain, light2.Lamps } {
+        let p = platform.start(video: true)?
+        defer platform.stop(move p)
+        let g = platform.open_gpu(p, .{})?
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let done = try { for n in [900u64, 1100, 1200, 1300] { let _ = r.snapshot(mut g, swarm(n, 640), 640, 360)? } }
+        let said = r.problems()
+        r.close(g)
+        done?
+        assert said.len() == 1 && said[0].starts_with("More than 1024 lamps reach a flat picture at once")
+    }
+}

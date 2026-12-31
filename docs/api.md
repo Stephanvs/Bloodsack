@@ -23,6 +23,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`jpeg`](../engine/jpeg/package.blood) | Reading JPEG pictures in steps, so that a large one does not hold up a frame | [list](../engine/jpeg/api.md) |
 | [`lens`](../engine/lens/package.blood) | The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film | [list](../engine/lens/api.md) |
 | [`light`](../engine/light/package.blood) | Light that follows whatever moves | [list](../engine/light/api.md) |
+| [`light2`](../engine/light2/package.blood) | Light in flat games: lamps with soft shadows, and the dark between them | [list](../engine/light2/api.md) |
 | [`nav`](../engine/nav/package.blood) | Navigation and game AI for 2D and 3D games | [list](../engine/nav/api.md) |
 | [`net`](../engine/net/package.blood) | Multiplayer: what is shared between machines, a server with prediction and lag compensation, rollback for two to four players, and a simulated network to test on | [list](../engine/net/api.md) |
 | [`pages`](../engine/pages/package.blood) | The pages around a game: loading, title, pause, settings and the end | [list](../engine/pages/api.md) |
@@ -67,7 +68,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 164 types and 455 functions, in the namespace `sack`.
+Every game has it. These are its 165 types and 460 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -110,6 +111,7 @@ Every game has it. These are its 164 types and 455 functions, in the namespace `
 | `vec` | Colour and vector helpers |
 | `arriving` | How a loading page waits for the first picture of a game |
 | `camera_hold` | One picture for several: the camera shows everybody, and comes as close as that allows |
+| `flat_light` | Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines |
 | `framing` | The rules by which a camera shows several at once |
 | `jobs` | Work that takes longer than a frame has: digging a cave, finding a long way, unpacking a picture |
 | `old_saves` | Save data that another version of the game wrote, and save data that is damaged |
@@ -1142,6 +1144,11 @@ pub struct Sprite {
     pub scale: math.Vec2 = math.Vec2.ONE
     /// How it is laid over what is behind it: `.Add` for fire and sparks, `.Multiply` for shadows and filters.
     pub blend: Blend = Blend.Cover
+    /// It throws a shadow in the light of lamps, where its picture covers at least half. In 2D nothing has a height, so the engine
+    /// cannot know which of two things stands up and which lies on the ground: a wall casts, and a floor does not.
+    pub casts: bool = false
+    /// It shows its own colours in the dark, as a lit window or an eye does. By itself it lights nothing around it.
+    pub glows: bool = false
 }
 
 /// The `Sprite.scale` with which so many pixels are one metre. It may stand in the default of a field, where a division may
@@ -1432,6 +1439,9 @@ pub struct Ctx {
     pub camera: Camera2 = Camera2 {}
     /// Who has a part of the window of their own, and the camera of each. See `views.blood`.
     pub views: Views = Views {}
+    /// How many units of a flat world are a metre. Say it once, in `start`: `cx.unit = 32.0` in a game that counts in pixels and whose
+    /// tiles of 32 pixels are a metre. The range and the strength of lamps go by it. `phys2.Config.unit` has to be the same number.
+    pub unit: f32 = 1.0
     pub rng: Rng = Rng {}
     /// What dies when the running hook returns. A module kills through it, because the world alone
     /// has the `sack.Entities`.
@@ -2309,6 +2319,9 @@ pub struct ShapeStyle {
     pub color: Color = Color.WHITE
     pub layer: i32 = 0
     pub blend: Blend = Blend.Cover
+    /// See `Sprite.casts` and `Sprite.glows`.
+    pub casts: bool = false
+    pub glows: bool = false
 }
 
 /// What a 2D draw shows. Images and text are indices into the scene's tables.
@@ -2337,6 +2350,9 @@ pub struct Draw2 {
     pub color: Color = Color.WHITE
     /// Higher draws on top. Equal layers draw in the order they were added.
     pub layer: i32 = 0
+    /// See `Sprite.casts` and `Sprite.glows`.
+    pub casts: bool = false
+    pub glows: bool = false
 }
 
 /// One 3D draw. `model` is an index into the scene's table.
@@ -2482,6 +2498,15 @@ pub fn Scene.parts(s: Scene) -> Vec<SceneView>
 /// packed game.
 pub struct Scene {
     pub background: Color = Color.BLACK
+    /// The light on flat things where no lamp shines. White is as bright as day, and then a picture looks as if there were no lamps.
+    /// It counts for the background too, and not for text, `ui` and what adds light.
+    pub ambient: Color = Color.WHITE
+    /// How many units of a flat world are a metre, for the `range` and the `intensity` of its lamps. In `draw` it is `cx.unit` already. A
+    /// tool without a game sets it itself.
+    pub unit: f32 = 1.0
+    /// Shows sprites as pixel art: whole pixels with sharp sides, however large they are, and one light on each. Without it, a sprite
+    /// that is shown larger than it is gets smooth.
+    pub pixel_art: bool = false
     pub ui: Ui = Ui {}
     pub camera: Camera2 = Camera2 {}
     pub eye: Eye3 = Eye3 {}
@@ -2490,6 +2515,8 @@ pub struct Scene {
     pub draws2: Vec<Draw2> = []
     pub draws3: Vec<Draw3> = []
     pub lights: Vec<Lamp> = []
+    /// Lamps of a flat picture. See `light2`.
+    pub lamps2: Vec<Lamp2> = []
     pub images: Vec<Image> = []
     pub models: Vec<Model> = []
     /// Text that `Look2.Text` shows.
@@ -3564,6 +3591,36 @@ pub fn Camera2.shows(c: Camera2, place: math.Vec2) -> bool
 ///
 /// `cx.camera.stay_in(math.Vec2.ZERO, math.Vec2.new(80.0, 20.0))`
 pub fn Camera2.stay_in(mut c: Camera2, low: math.Vec2, high: math.Vec2)
+```
+
+## `flat_light.blood`: Light in flat pictures: lamps with a `Transform2`, and how dark it is where none of them shines
+
+```blood
+/// One lamp in a flat picture. `Scene.light2` and `draw_lights2` make it.
+@derive(Copy)
+pub struct Lamp2 {
+    pub pos: math.Vec2
+    /// The way a spot shines: `+X` of its transform.
+    pub toward: math.Vec2
+    pub light: Light
+    // private state
+}
+
+/// The entity that has the light, or `.None` when a system drew it by itself.
+pub fn Lamp2.entity(l: Lamp2) -> Option<Id>
+
+/// Adds a lamp to a flat picture: `scene.light2(sack.Light.torch(), t)`. A spot shines along the `+X` of the place.
+pub fn Scene.light2(mut s: Scene, light: Light, place: Transform2)
+
+/// Puts every light of a flat game in the picture. How dark it is without them says `Scene.ambient`.
+pub fn draw_lights2(transform: Store<Transform2>, light: Store<Light>, mut scene: Scene)
+
+/// Whether the flat things of the picture are lit by anything but even white light. Without that a renderer has nothing to work out.
+pub fn Scene.is_dusky(s: Scene) -> bool
+
+/// For a package that has a number of its own for `cx.unit`: `cx.expect_unit("phys2", "space.config.unit", 32.0)`. When the two differ
+/// in a flat game with lamps, `cx.problems` has a line, because one of them is wrong then.
+pub fn Ctx.expect_unit(mut cx: Ctx, package: str, name: str, unit: f32)
 ```
 
 ## `framing.blood`: The rules by which a camera shows several at once

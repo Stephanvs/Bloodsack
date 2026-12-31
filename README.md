@@ -55,6 +55,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/paths/`](engine/paths/package.blood) ([list](engine/paths/api.md)) | Path traced pictures while a game stands still, switched on with one line. Namespace `paths` |
 | [`engine/render/`](engine/render/package.blood) ([list](engine/render/api.md)) | The renderer: 2D, 3D with materials, light, shadows and sky, and a list of passes that a game can add to. Namespace `render` |
 | [`engine/light/`](engine/light/package.blood) ([list](engine/light/api.md)) | Light that follows whatever moves: many soft lamps, and light that bounces. Namespace `light` |
+| [`engine/light2/`](engine/light2/package.blood) ([list](engine/light2/api.md)) | Light in flat games: lamps with soft shadows, and the dark between them. `platform.Native` has it. Namespace `light2` |
 | [`engine/lens/`](engine/lens/package.blood) ([list](engine/lens/api.md)) | The camera of the 3D picture: smooth and steady edges, an exposure that adapts, glow, mirror images and film colours. Namespace `lens` |
 | [`engine/platform/`](engine/platform/package.blood) ([list](engine/platform/api.md)) | The desktop backend for Windows: a window, input, the GPU and sound, through SDL3. It carries SDL 3.4.22 (zlib licence) in `vendor/` |
 | [`engine/vulkan/`](engine/vulkan/README.md) ([list](engine/vulkan/api.md)) | The engine's own Vulkan backend, for a game that asks for it. It saves time on the processor, and it is not the default, because it has not run under the validation layer yet. Namespace `vulkan` |

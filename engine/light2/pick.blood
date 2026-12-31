@@ -1,0 +1,229 @@
+/// Which lamps shine in a picture, and how softly their shadows end.
+///
+/// The tables on the graphics card have room for `ROWS` places from which rays start. A lamp with a size takes `SOFT` of them, and a
+/// small one takes one. When there are more, those that matter most in the picture come first. Nothing is remembered from the last
+/// picture: a lamp near the end of the list is weaker, down to nothing for the last one, so none goes out at once when two change
+/// places.
+namespace light2
+
+/// Places from which rays start, in one picture. `MOST_ROWS` in `cells.slangh` has the same number.
+pub const ROWS: u64 = 1024
+/// The most lamps of one picture that shine. Those that matter least are left out.
+pub const LAMPS: u64 = 1024
+/// Places on the disc of a lamp that has a size.
+pub const SOFT: u64 = 8
+/// Of a lamp whose radius is less than this many cells nobody sees that its shadow is soft.
+const SHARP: f32 = 1.0
+/// The radius of a `.Point`, in metres: that of a bulb or of a flame.
+const BULB: f32 = 0.04
+/// The places are on a ring at this part of the radius. The mean of their shadows is then nearest to that of the whole disc.
+const RING: f32 = 0.72
+/// No lamp is stronger, in candela: the sum of many must stay a number.
+const STRONGEST: f32 = 1000000000.0
+/// Over which part of what the first lamp that is left out matters the ones before it fade.
+const FADE: f32 = 0.25
+
+/// How the light of a picture is laid out. A cell is one pixel, or a few on a large screen.
+pub struct Sheet {
+    /// Pixels along one side of a cell.
+    pub cell: u32
+    /// Cells of the picture.
+    pub width: u32
+    pub height: u32
+    pub parts: Vec<Region>
+}
+
+/// One part of the picture, and where it lies in the mask of what throws shadows. Parts lie below each other there, and each is whole
+/// patches of 64 cells.
+@derive(Copy, Eq, Show)
+pub struct Region {
+    /// Its first cell in the picture, and how many it has.
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+    /// Cells around it in which things still throw shadows into it.
+    pub rim_x: u32
+    pub rim_y: u32
+    /// Its first row in the mask, and its cells there, with the rim.
+    pub top: u32
+    pub across: u32
+    pub down: u32
+}
+
+/// The largest height of a picture whose light has a cell for each pixel.
+const FINE: u32 = 1200
+
+/// `parts` are in pixels: left, top, width and height.
+pub fn Sheet.of(width: u32, height: u32, parts: [[u32; 4]]) -> Sheet {
+    let cell = std.num.max((height + FINE - 1) / FINE, 1)
+    let out = Sheet { cell, width: (width + cell - 1) / cell, height: (height + cell - 1) / cell, parts: [] }
+    let top: u32 = 0
+    for p in parts {
+        // Two parts that share an edge share no cell, or it would have the light of both.
+        let (x, y) = ((p[0] + cell / 2) / cell, (p[1] + cell / 2) / cell)
+        let right = if p[0] + p[2] >= width { out.width } else { (p[0] + p[2] + cell / 2) / cell }
+        let below = if p[1] + p[3] >= height { out.height } else { (p[1] + p[3] + cell / 2) / cell }
+        let (w, h) = (std.num.max(right, x + 1) - x, std.num.max(below, y + 1) - y)
+        // Its rim is half as wide as the longer side.
+        let half = std.num.max(w, h) / 2
+        let (across, down) = ((w + 2 * half + 63) / 64 * 64, (h + 2 * half + 63) / 64 * 64)
+        out.parts.push(Region { x, y, width: w, height: h, rim_x: (across - w) / 2, rim_y: (down - h) / 2, top, across, down })
+        top += down
+    }
+    out
+}
+
+/// Cells of the whole mask.
+pub fn Sheet.mask(s: Sheet) -> (u32, u32) {
+    let (w, h) = (64u32, 0u32)
+    for p in s.parts {
+        w = std.num.max(w, p.across)
+        h += p.down
+    }
+    (w, std.num.max(h, 64))
+}
+
+/// One lamp as the shaders get it. Lengths are cells, and places are in its part of the mask.
+@derive(Copy)
+pub struct Shining {
+    pub at: math.Vec2
+    pub range: f32
+    pub radius: f32
+    /// Linear, where 1 is daylight at one metre.
+    pub light: [f32; 3]
+    /// The way a spot shines, with `y` down, and the cosines of its cone: outer and inner. A lamp that shines all around has -2.
+    pub toward: math.Vec2
+    pub outer: f32 = -2.0
+    pub inner: f32 = -1.0
+    /// How many places its rays start from.
+    pub places: u64 = 1
+    /// How much it matters in this picture.
+    matters: f32 = 0.0
+}
+
+/// The lamps of one picture.
+pub struct Chosen {
+    pub lamps: Vec<Shining> = []
+    /// Lamps that reach the picture and are left out.
+    pub dark: u64 = 0
+}
+
+/// Picks the lamps of a part of the picture. The order of `d.lamps` does not matter. The parts share the room evenly.
+pub fn choose(d: render.Dusk, s: Sheet, part: u64) -> Chosen {
+    let out = Chosen {}
+    let (most, rows) = (LAMPS / s.parts.len(), ROWS / s.parts.len())
+    for i in 0..d.lamps.len() { if shining(d, s, part, i) is .Some(x) { out.lamps.push(x) } }
+    out.lamps.sort_by { a, b => if a.matters > b.matters { .Less } else if a.matters < b.matters { .Greater } else { .Equal } }
+    if out.lamps.len() > most {
+        out.dark = out.lamps.len() - most
+        fade(mut out.lamps, most)
+        out.lamps.truncate(most)
+    }
+    // Then the first ones get their soft shadows, as far as the places go.
+    let free = rows - out.lamps.len()
+    let soft: u64 = 0
+    for x in out.lamps { if x.radius >= SHARP { soft += 1 } }
+    let room = free / (SOFT - 1)
+    let given: u64 = 0
+    let last: f32 = 0.0
+    if soft > room {
+        for x in out.lamps {
+            if x.radius < SHARP { continue }
+            if given == room {
+                last = x.matters
+                break
+            }
+            given += 1
+        }
+        given = 0
+    }
+    for x in mut out.lamps {
+        if x.radius < SHARP { continue }
+        if given < room {
+            x.places = SOFT
+            // The shadow of the next one is sharp, and that of this one gets nearly so before the two change places.
+            x.radius *= share(x.matters, last)
+        } else { x.radius = 0.0 }
+        given += 1
+    }
+    out
+}
+
+/// How much is left of something of a lamp, when `last` is how much the first one matters that has none of it.
+priv fn share(matters: f32, last: f32) -> f32 { if last <= 0.0 { 1.0 } else { std.num.clamp((matters / last - 1.0) / FADE, 0.0, 1.0) } }
+
+priv fn fade(mut lamps: Vec<Shining>, most: u64) {
+    let last = lamps[most].matters
+    for i in 0..most {
+        let k = share(lamps[i].matters, last)
+        for c in 0..3u64 { lamps[i].light[c] *= k }
+    }
+}
+
+/// One lamp in the cells of this picture. `.None` when it does not reach it, or shines in 3D alone.
+priv fn shining(d: render.Dusk, s: Sheet, part: u64, i: u64) -> Option<Shining> {
+    let l = d.lamps[i]
+    let (p, r) = (d.parts[part], s.parts[part])
+    let cell = s.cell.to_f32()
+    let metre = p.metre / cell
+    let x = l.light
+    let radius = match x.form { .Point | .Spot { .. } => BULB, .Ball { radius } => if radius.is_finite() { std.num.max(radius, 0.0) } else { return .None }, _ => return .None }
+    if !(l.pos.is_finite() && x.intensity.is_finite() && x.range.is_finite() && radius.is_finite() && l.toward.is_finite()) { return .None }
+    if !(x.intensity > 0.0 && x.range > 0.0) { return .None }
+    let at = r.cell_of(p, l.pos, cell)
+    let range = x.range * metre
+    // A camera without a place or a zoom shows no lamp either.
+    if !(at.is_finite() && range.is_finite() && (radius * metre).is_finite()) { return .None }
+    // The nearest place of the picture, in cells.
+    let (dx, dy) = (beyond(at.x, r.width.to_f32()), beyond(at.y, r.height.to_f32()))
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    if !(far < range) { return .None }
+    let power = std.num.min(x.intensity, STRONGEST) / std.f32.PI
+    let light: [f32; 3] = [light_of(x.color.r) * power, light_of(x.color.g) * power, light_of(x.color.b) * power]
+    let strong = std.num.max(light[0], std.num.max(light[1], light[2]))
+    if !(strong > 0.0) { return .None }
+    // How bright it is where it is nearest, and how much of the picture it can reach. Lamps that matter alike would all fade together when
+    // there are too many, so each gets a factor of its own, from 1 to 8, by which entity it is. A torch still matters far more than any
+    // firefly.
+    let near = std.num.max(far / metre, 1.0)
+    let wide = std.num.min((range - far) / r.height.to_f32(), 1.0)
+    let matters = std.num.min(strong / (near * near), 4.0) * wide * std.f32.pow(8.0, own_share(l, i))
+    let out = Shining { at: at.add(r.rim()), range, radius: radius * metre, light, toward: math.Vec2.new(l.toward.x, -l.toward.y), matters }
+    if x.form is .Spot { cone } {
+        if !(cone > 0.0) { return .None }
+        let half = std.num.min(cone, 179.0) * std.f32.PI / 360.0
+        out.outer = std.f32.cos(half)
+        // As in 3D, the cone starts to fade at four fifths of its width.
+        out.inner = std.f32.cos(half * 0.8)
+    }
+    .Some(out)
+}
+
+/// Where a place of the world is, in cells from the first one of this part.
+fn Region.cell_of(r: Region, p: render.DuskPart, place: math.Vec2, cell: f32) -> math.Vec2 {
+    let pixel = p.camera.to_view(place).add(math.Vec2.new(p.area[0].to_f32(), p.area[1].to_f32()))
+    pixel.scale(1.0 / cell).sub(math.Vec2.new(r.x.to_f32(), r.y.to_f32()))
+}
+
+fn Region.rim(r: Region) -> math.Vec2 { math.Vec2.new(r.rim_x.to_f32(), r.rim_y.to_f32()) }
+
+/// How far a place lies outside of 0 to `to`.
+priv fn beyond(x: f32, to: f32) -> f32 { std.num.max(std.num.max(-x, x - to), 0.0) }
+
+priv fn light_of(channel: f32) -> f32 { if !(channel > 0.0) { 0.0 } else if channel > 1.0 && channel.is_finite() { std.num.min(channel, 1000.0) } else { render.linear(channel) } }
+
+/// From 0 to 1, always the same for one entity.
+@overflow(wrap)
+priv fn own_share(l: sack.Lamp2, i: u64) -> f32 {
+    let h = if l.entity() is .Some(e) { e.key() } else { i }
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EB
+    ((h ^ (h >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+/// The way from the middle of a lamp to one of its places.
+fn place_on(n: u64) -> math.Vec2 {
+    let turn = (n.to_f32() + 0.5) / SOFT.to_f32() * 2.0 * std.f32.PI
+    math.Vec2.new(std.f32.cos(turn), std.f32.sin(turn))
+}

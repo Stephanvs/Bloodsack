@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 165
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 56 types and 170
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -11,6 +11,7 @@ functions of the package, in the namespace `render`.
 | `arrive` | Models and images on their way to the GPU |
 | `cards` | Flat pictures, bands and balls of fog in 3D space, ready for the GPU |
 | `flat` | 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added |
+| `flat_light` | The light on flat things, between the scene that says it and the layer that works it out |
 | `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
 | `frame` | The frame while it is drawn: what a pass may use, and short ways to do what most passes do |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
@@ -194,7 +195,8 @@ pub struct ImageStyle {
     pub smooth: bool = true
 }
 
-/// Builds the pipeline and bakes the font. `output` and `samples` describe the target it draws in.
+/// Builds the pipeline and bakes the font. `output` and `samples` describe the target it draws in. In an `.R8` it draws
+/// how much of each pixel is covered, whatever the colours are.
 pub fn Flat.open(mut g: gpu.Gpu, output: gpu.Format, samples: u32 = 1) -> Flat needs { gpu.Driver } fails { gpu.Error }
 
 /// Releases the staging memory. The GPU owns the rest.
@@ -202,6 +204,9 @@ pub fn Flat.close(move f: Flat, g: gpu.Gpu) needs { gpu.Driver }
 
 /// Starts a frame for a target of `width` by `height` pixels.
 pub fn Flat.begin(mut f: Flat, width: f32, height: f32)
+
+/// What is drawn from now on lies in this part, in pixels from its own top left corner, and is cut off at its edges.
+pub fn Flat.open_part(mut f: Flat, area: [u32; 4])
 
 /// Draws that the quads take.
 pub fn Flat.batches(f: Flat) -> u64
@@ -223,16 +228,61 @@ pub fn Flat.text(mut f: Flat, text: str, at: math.Vec2, size: f32, color: sack.C
 /// Sends the quads to the GPU. The buffer grows when a frame needs more than any before.
 pub fn Flat.upload(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error }
 
-/// Draws the quads into the open pass.
-pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass) needs { gpu.Driver }
+/// Draws the quads into the open pass. `light` is what lamps leave on each place of the picture, for the quads that they light.
+pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, light: Option<LitBy> = .None) needs { gpu.Driver }
 
 /// A colour channel as light, from the sRGB value a person picks.
 pub fn linear(channel: f32) -> f32
 
 /// Turns the 2D half of a scene into quads: draws in their order, then the HUD over them. `images` has a
 /// texture for each of the scene's. What lies outside the view is left out. With `scene.views` each part has the draws as its camera sees
-/// them, and the HUD lies over all of them.
-pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2)
+/// them, and the HUD lies over all of them. With `dusky`, `draw` gets the light of lamps.
+pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2, dusky: bool = false)
+```
+
+## `flat_light.blood`: The light on flat things, between the scene that says it and the layer that works it out
+
+```blood
+/// The texture that a layer makes when `Plan.dusk` has any part: `.Rgba16Float`, as large as the picture or an even part of it.
+pub const FLAT_LIGHT: str = "flat light"
+
+/// What a scene says about the light on its flat things.
+pub struct Dusk {
+    /// The light where no lamp shines, linear.
+    pub ambient: [f32; 3] = [1.0, 1.0, 1.0]
+    pub lamps: Vec<sack.Lamp2> = []
+    /// What throws shadows, and the image of what shows one. What `Flat.shadow` draws from it covers at least half where light stops.
+    pub casters: Vec<(sack.Draw2, Option<gpu.Texture>)> = []
+    /// One, or one for each who has a part of the picture.
+    pub parts: Vec<DuskPart> = []
+    /// Each pixel of an image has one light, as pixel art asks for.
+    pub blocky: bool = false
+}
+
+/// A part of the picture with a camera of its own.
+@derive(Copy)
+pub struct DuskPart {
+    /// Its pixels: left, top, width and height.
+    pub area: [u32; 4]
+    /// With the size of this part as its view.
+    pub camera: sack.Camera2
+    /// Pixels in one metre.
+    pub metre: f32
+}
+
+/// What a scene says, for these parts of a picture and their cameras. The things that throw shadows are not in it.
+pub fn Dusk.of(scene: sack.Scene, lookers: [([u32; 4], sack.Camera2)]) -> Dusk
+
+/// What `Flat.draw` needs to light its quads.
+pub struct LitBy {
+    pub map: gpu.Sampled
+    /// For each part of the picture what `DuskPart.numbers` says.
+    pub parts: Vec<Vec<f32>>
+}
+
+/// Draws one thing that throws a shadow, as solid as it is in the picture. The middle of its picture is at `at`, in pixels, and a unit of
+/// the world is `zoom` pixels. `smooth` is that of the picture, or a shadow would have another edge than the thing.
+pub fn Flat.shadow(mut f: Flat, d: sack.Draw2, image: Option<gpu.Texture>, at: math.Vec2, zoom: f32, smooth: bool)
 ```
 
 ## `font.blood`: A font drawn with strokes, made for this engine, covering printable ASCII
@@ -306,6 +356,8 @@ pub struct Frame {
     pub flat: Flat
     pub cards: Cards
 
+    /// The light on flat things, when the picture is not as bright as day: see `FLAT_LIGHT`.
+    pub dusk: Dusk = Dusk {}
     /// What a 2D picture shows where nothing is.
     pub background: sack.Color = sack.Color.BLACK
 
@@ -802,6 +854,9 @@ pub fn Outside.adapt(mut o: Outside, lux: f32)
 pub struct Plan {
     /// Whether the frame shows anything in 3D. Without it the engine only draws `picture`.
     pub space: bool = true
+    /// The parts of a flat picture in which lamps or the dark change how things look, in pixels: left, top, width and height. One when
+    /// one looks at all of it, and none in 3D or in full daylight. A layer that works out their light makes `FLAT_LIGHT` then.
+    pub dusk: Vec<[u32; 4]> = []
     /// The size of the picture in pixels.
     pub width: u32 = 1280
     pub height: u32 = 720
@@ -1092,6 +1147,12 @@ pub fn flat_vs() -> gpu.Shader
 
 /// `flat_fs` of `shaders/flat.slang`.
 pub fn flat_fs() -> gpu.Shader
+
+/// `flat_mask_fs` of `shaders/flat.slang`.
+pub fn flat_mask_fs() -> gpu.Shader
+
+/// `flat_lit_fs` of `shaders/flat_lit.slang`.
+pub fn flat_lit_fs() -> gpu.Shader
 
 /// `given_fs` of `shaders/given.slang`.
 pub fn given_fs() -> gpu.Shader

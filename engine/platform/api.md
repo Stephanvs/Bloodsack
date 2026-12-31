@@ -32,9 +32,10 @@ functions of the package, in the namespace `platform`.
 ```blood
 /// What a game's `main` provides once: everything this package calls outside Blood, the renderer, and the
 /// camera of `engine/lens`, which gives smooth edges, an exposure that adapts, mirror images and film colours. A
-/// game in 2D and a run without pictures pay nothing for it. It also holds `rays.Tracing`, so that a package which casts
+/// game in 2D and a run without pictures pay nothing for it. `light2.Lamps` lights flat games that have lamps, and the others pay
+/// nothing for that. It also holds `rays.Tracing`, so that a package which casts
 /// rays needs no second line in the game. Until one asks for rays, that layer makes nothing and does nothing.
-pub bundle Native = { Plain, lens.Film, rays.Tracing }
+pub bundle Native = { Plain, light2.Lamps, lens.Film, rays.Tracing }
 
 /// The same without the camera, for tools and tests that look at the renderer's own picture.
 pub bundle Plain = { Loader, Sdl, SdlGpu, SdlDriver, InTurn, Careful, render.Engine, std.tasks.PoolTasks }

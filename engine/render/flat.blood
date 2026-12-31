@@ -15,6 +15,11 @@ pub struct Flat {
     priv pipeline: gpu.Pipeline
     /// For quads that multiply, and for those that screen. Made when the first one comes.
     priv filters: [Option<gpu.Pipeline>; 2]
+    /// For quads that lamps light. Made for the first picture that is not as bright as day.
+    priv lit: Option<gpu.Pipeline>
+    /// Whether what is drawn now is lit, and whether anything of this picture is.
+    priv shaded: bool = false
+    priv dusky: bool = false
     priv output: gpu.Format
     priv samples: u32
     priv sampler: gpu.Sampler
@@ -75,22 +80,26 @@ const MOST_SAMPLES: f32 = 8.0
 /// Added to a kind once for `.Add`, twice for `.Multiply` and three times for `.Screen`.
 const WAYS: f32 = 4.0
 
+/// Added to the kind of a quad that lamps light. `flat_lit_fs` alone knows it.
+const LIT: f32 = 16.0
+
 /// The place of a way to blend in `sack.Blend`, as `flat.slang` counts.
 priv fn way_of(b: sack.Blend) -> f32 { match b { .Cover => 0.0, .Add => 1.0, .Multiply => 2.0, .Screen => 3.0 } }
 
 /// Which pipeline it takes: 0, or one more than its place in `Flat.filters`.
 priv fn pipe_of(b: sack.Blend) -> u64 { match b { .Cover | .Add => 0, .Multiply => 1, .Screen => 2 } }
 
-priv fn flat_spec(output: gpu.Format, samples: u32, blend: gpu.Blend) -> gpu.GraphicsSpec {
+priv fn flat_spec(output: gpu.Format, samples: u32, blend: gpu.Blend, lit: bool = false) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
-        vertex: flat_vs(), fragment: flat_fs()
+        vertex: flat_vs(), fragment: if output == .R8 { flat_mask_fs() } else if lit { flat_lit_fs() } else { flat_fs() }
         slots: [gpu.VertexSlot { attributes: [.F32x4, .F32x4, .F32x4, .F32x4], per_instance: true }]
         outputs: [gpu.Output { format: output, blend }]
         samples
     }
 }
 
-/// Builds the pipeline and bakes the font. `output` and `samples` describe the target it draws in.
+/// Builds the pipeline and bakes the font. `output` and `samples` describe the target it draws in. In an `.R8` it draws
+/// how much of each pixel is covered, whatever the colours are.
 pub fn Flat.open(mut g: gpu.Gpu, output: gpu.Format, samples: u32 = 1) -> Flat needs { gpu.Driver } fails { gpu.Error } {
     let pipeline = g.pipeline(flat_spec(output, samples, .Premultiplied))?
     let font = Font.bake()
@@ -106,7 +115,7 @@ pub fn Flat.open(mut g: gpu.Gpu, output: gpu.Format, samples: u32 = 1) -> Flat n
     staging.flush(g, mut c)
     c.submit()?
     Flat {
-        font, pipeline, filters: [.None, .None], output, samples, sampler: g.sampler()?, sharp: g.sampler(smooth: false)?, letters, blank, quads, staging
+        font, pipeline, filters: [.None, .None], lit: .None, output, samples, sampler: g.sampler()?, sharp: g.sampler(smooth: false)?, letters, blank, quads, staging
         data: [], runs: [], placed: [], tones: Tones.new(), size: math.Vec2.new(1.0, 1.0)
     }
 }
@@ -123,10 +132,12 @@ pub fn Flat.begin(mut f: Flat, width: f32, height: f32) {
     f.data.clear()
     f.runs.clear()
     f.parts.clear()
+    f.shaded = false
+    f.dusky = false
 }
 
 /// What is drawn from now on lies in this part, in pixels from its own top left corner, and is cut off at its edges.
-priv fn Flat.open_part(mut f: Flat, area: [u32; 4]) { f.parts.push(FlatPart { area, first: f.runs.len() }) }
+pub fn Flat.open_part(mut f: Flat, area: [u32; 4]) { f.parts.push(FlatPart { area, first: f.runs.len() }) }
 
 /// The first batch of the part that is open.
 priv fn Flat.opened(f: Flat) -> u64 { if f.parts.is_empty() { 0 } else { f.parts[f.parts.len() - 1].first } }
@@ -214,7 +225,7 @@ priv fn Flat.quad(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, kind: 
     f.runs[f.runs.len() - 1].count += 1
     let row: [f32; 16] = [
         at.x, at.y, half.x, half.y,
-        if turn == 0.0 { 1.0 } else { std.f32.cos(turn) }, if turn == 0.0 { 0.0 } else { std.f32.sin(turn) }, kind, extra,
+        if turn == 0.0 { 1.0 } else { std.f32.cos(turn) }, if turn == 0.0 { 0.0 } else { std.f32.sin(turn) }, if f.shaded { kind + LIT } else { kind }, extra,
         f.tones.light(color.r), f.tones.light(color.g), f.tones.light(color.b), color.a,
         uv[0], uv[1], uv[2], uv[3],
     ]
@@ -224,6 +235,7 @@ priv fn Flat.quad(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, kind: 
 /// Sends the quads to the GPU. The buffer grows when a frame needs more than any before.
 pub fn Flat.upload(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } fails { gpu.Error } {
     if f.data.is_empty() { return }
+    if f.dusky && f.lit is .None { f.lit = .Some(g.pipeline(flat_spec(f.output, f.samples, .Premultiplied, true))?) }
     for (i, blend) in [(0u64, gpu.Blend.Multiply), (1, gpu.Blend.Screen)] {
         if f.filters[i].is_none() && f.runs.any({ r => r.way == i + 1 }) { f.filters[i] = .Some(g.pipeline(flat_spec(f.output, f.samples, blend))?) }
     }
@@ -240,31 +252,39 @@ pub fn Flat.upload(mut f: Flat, mut g: gpu.Gpu, mut c: gpu.Commands) needs { gpu
     f.staging.flush(g, mut c)
 }
 
-/// Draws the quads into the open pass.
-pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass) needs { gpu.Driver } {
+/// Draws the quads into the open pass. `light` is what lamps leave on each place of the picture, for the quads that they light.
+pub fn Flat.draw(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, light: Option<LitBy> = .None) needs { gpu.Driver } {
     if f.runs.is_empty() { return }
-    if f.parts.is_empty() { return f.draw_runs(mut c, mut p, f.size, 0, f.runs.len()) }
+    if f.parts.is_empty() { return f.draw_runs(mut c, mut p, f.size, 0, f.runs.len(), light, 0) }
     for i in 0..f.parts.len() {
         let a = f.parts[i].area
         p.viewport(a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32())
-        f.draw_runs(mut c, mut p, math.Vec2.new(a[2].to_f32(), a[3].to_f32()), f.parts[i].first, if i + 1 < f.parts.len() { f.parts[i + 1].first } else { f.runs.len() })
+        f.draw_runs(mut c, mut p, math.Vec2.new(a[2].to_f32(), a[3].to_f32()), f.parts[i].first, if i + 1 < f.parts.len() { f.parts[i + 1].first } else { f.runs.len() }, light, i)
     }
 }
 
 /// Some batches, whose places are pixels of a canvas of this size.
-priv fn Flat.draw_runs(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, size: math.Vec2, from_: u64, to: u64) needs { gpu.Driver } {
+priv fn Flat.draw_runs(f: Flat, mut c: gpu.Commands, mut p: gpu.RenderPass, size: math.Vec2, from_: u64, to: u64, light: Option<LitBy>, part: u64) needs { gpu.Driver } {
     c.vertex_uniform(1, [size.x, size.y, 0.0, 0.0])
     let bound: Option<u64> = .None
     for r in f.runs[from_..to] {
         if r.count == 0 { continue }
         if bound != .Some(r.way) {
-            p.bind(if r.way == 0 { f.pipeline } else { f.filters[r.way - 1] ?? f.pipeline })
+            p.bind(if r.way == 0 { if light is .Some(_) { f.lit ?? f.pipeline } else { f.pipeline } } else { f.filters[r.way - 1] ?? f.pipeline })
             p.vertices([f.quads])
             bound = .Some(r.way)
         }
         let all: [gpu.Sampled; 9] = [gpu.Sampled { texture: f.letters, sampler: f.sampler }; 9]
         for i in 0..IMAGES { all[i] = r.images[i] }
-        p.textures(all)
+        if r.way == 0 && light is .Some(l) {
+            let more: [gpu.Sampled; 10] = [l.map; 10]
+            for i in 0..9u64 { more[i] = all[i] }
+            p.textures(more)
+            // What lies over all parts is not lit, so it does not matter which numbers it has.
+            let numbers = l.parts[std.num.min(part, l.parts.len() - 1)].clone()
+            for x in r.images { for n in [x.texture.width, x.texture.height] { numbers.push(n.to_f32()) } }
+            c.fragment_uniform(1, numbers)
+        } else { p.textures(all) }
         p.draw(6, instances: r.count, first_instance: r.first)
     }
 }
@@ -297,23 +317,35 @@ const MARGIN: f32 = 16.0
 
 /// Turns the 2D half of a scene into quads: draws in their order, then the HUD over them. `images` has a
 /// texture for each of the scene's. What lies outside the view is left out. With `scene.views` each part has the draws as its camera sees
-/// them, and the HUD lies over all of them.
-pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2) {
+/// them, and the HUD lies over all of them. With `dusky`, `draw` gets the light of lamps.
+pub fn Flat.lay_out(mut f: Flat, scene: sack.Scene, images: Vec<gpu.Texture>, view: math.Vec2, dusky: bool = false) {
     f.begin(view.x, view.y)
-    if scene.views.is_empty() { f.lay_draws(scene, scene.draws2, images, scene.camera, view) } else {
+    f.dusky = dusky
+    if scene.views.is_empty() {
+        // The background again, over the one that `clear` left: this one is lit.
+        if dusky { f.lay_wall(scene.background, view) }
+        f.lay_draws(scene, scene.draws2, images, scene.camera, view)
+    } else {
         let (width, height) = (view.x.to_u32(), view.y.to_u32())
         for v in scene.views {
             // The renderer has said already what is wrong with such a part.
             let .Some(area) = part_in(v, width, height) else { continue }
             let size = math.Vec2.new(area[2].to_f32(), area[3].to_f32())
             f.open_part(area)
-            if !scene.has_space() { f.block(size.scale(0.5), size.scale(0.5), 0.0, 0.0, scene.background) }
+            if !scene.has_space() { f.lay_wall(scene.background, size) }
             f.lay_draws(scene, scene.draws2, images, v.camera, size)
             f.lay_draws(scene, v.over, images, v.camera, size)
         }
         f.open_part([0, 0, width, height])
     }
+    f.shaded = false
     f.lay_labels(scene, view)
+}
+
+/// The background of a canvas of this size.
+priv fn Flat.lay_wall(mut f: Flat, color: sack.Color, size: math.Vec2) {
+    f.shaded = f.dusky
+    f.block(size.scale(0.5), size.scale(0.5), 0.0, 0.0, sack.Color { a: if f.dusky { 1.0 } else { color.a }, ..color })
 }
 
 /// The draws that a camera sees on a canvas of this size.
@@ -321,6 +353,8 @@ priv fn Flat.lay_draws(mut f: Flat, scene: sack.Scene, draws: [sack.Draw2], imag
     let camera = camera
     camera.view = view
     for d in draws {
+        // Light that adds or passes a filter is no surface, and a word has to be read.
+        f.shaded = f.dusky && d.blend == .Cover && !d.glows && !(d.look is .Text(_))
         let at = camera.to_view(d.pos)
         match d.look {
             .Image(i) => {

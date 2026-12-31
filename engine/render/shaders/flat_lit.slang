@@ -1,0 +1,51 @@
+// Flat things in the light of lamps.
+#include "flat.slangh"
+
+struct Lit
+{
+    float2 texel;     // one over the size of the picture
+    float block;      // with pixel art, how many pixels of the picture are a unit of the world. Else 0
+    float unused;
+    float2 zero;      // where the middle of the world is in the picture
+    float2 unused2;
+    float4 sizes[4];  // of the eight images, in their pixels, two in each
+};
+FRAGMENT_FRAME;
+FRAGMENT_UNIFORM(Lit, lit, 1);
+FRAGMENT_SAMPLED(Sampler2D, light, 9);
+
+// What light does to a colour: up to daylight it is what it is, and beyond that it grows ever more slowly, up to twice as much. The
+// strongest channel decides, so a colour keeps its hue: near a torch things are orange and not white.
+float3 shown(float3 x)
+{
+    float most = max(max(x.r, x.g), max(x.b, 1e-6));
+    return most <= 1 ? x : x * ((2 - exp(1 - most)) / most);
+}
+
+// `flat_fs` in the light of lamps. Quads without 16 in their kind are as bright as they are.
+[shader("fragment")]
+float4 flat_lit_fs(Out i) : SV_Target
+{
+    float lights = floor(i.shape.z / 16), way = floor((i.shape.z - 16 * lights) / 4), kind = i.shape.z - 16 * lights - 4 * way;
+    float4 color = color_of(i, kind);
+    float2 at = i.pos.xy;
+    if (lit.block > 0) {
+        // One light for each pixel of the image: that in its middle. A shape has the pixels of the world.
+        if (kind == 0 || kind == 3) {
+            uint image = uint(i.shape.w) % 8;
+            float2 size = image % 2 == 0 ? lit.sizes[image / 2].xy : lit.sizes[image / 2].zw, off = ((floor(i.uv * size) + 0.5) / size - i.uv);
+            float2 dx = ddx(i.uv), dy = ddy(i.uv);
+            float det = dx.x * dy.y - dx.y * dy.x;
+            if (abs(det) > 1e-12) at += float2(off.x * dy.y - off.y * dy.x, off.y * dx.x - off.x * dx.y) / det;
+        } else at = (floor((at - lit.zero) / lit.block) + 0.5) * lit.block + lit.zero;
+    }
+    if (lights > 0) {
+        color.rgb *= shown(clamp(light.SampleLevel(at * lit.texel, 0).rgb, 0, 60000));
+        if (lit.block <= 0) {
+            // Half a step of noise hides the bands that a slow change from light to dark has in 8 bits.
+            float noise = frac(52.9829189 * frac(dot(floor(i.pos.xy), float2(0.06711056, 0.00583715)))) - 0.5;
+            color.rgb = pow(max(pow(color.rgb, 1 / 2.2) + noise / 255, 0), 2.2);
+        }
+    }
+    return float4(color.rgb * color.a, way == 1 ? 0 : color.a);
+}
