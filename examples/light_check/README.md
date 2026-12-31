@@ -10,7 +10,7 @@ Measures `engine/light` against the path tracer of `tools/reference`, and shows 
 
 ```sh
 blood build --release light_check.main -o light.exe
-./light.exe truth TRUTH cornell doorway mover columns street cells hall --frames 384   # minutes, once
+./light.exe truth TRUTH cornell doorway mover columns street cells hall floor --frames 384   # minutes, once
 ./light.exe quality TRUTH            # every score, three to five minutes
 ./light.exe layers TRUTH OUT         # the same for the still pictures, and saves mine, truth and error side by side
 ./light.exe steady                   # flicker and trails
@@ -21,6 +21,7 @@ blood build --release light_check.main -o light.exe
 ./light.exe edges                    # how straight the edges of the sun's shadows are
 ./light.exe cost street              # milliseconds of each pass at 2560 by 1440
 ./light.exe cost street 1            # the same behind a pane of glass that fills the view
+./light.exe cost street walks        # the same for one who walks
 ./light.exe cost crowded             # the same with 4,096 lamps. `--rests off` keeps up the full work of a changing world
 ./light.exe arrival                  # what a model of 200,000 triangles costs when it arrives during play
 ./light.exe look SCENE TEXTURE FILE  # any texture of the frame, with every check on
@@ -46,6 +47,7 @@ Four ways were compared for an RTX 3090 at 2560 by 1440 without hardware ray tra
 - FLIP is 0 for equal pictures. Compare it with the noise beside it, because the tracer's own pictures differ by that much.
 - `clouds` looks only at flat walls where the true light is smooth. A patch counts by how much it differs from the eight around it, more than the path tracer's does, after exposure and film. One step of 255 is what an eye just finds on a wide smooth wall. `unsure` is the part that the path tracer's own noise can make.
 - `crawl` follows patches over the wall. For one who walks, each view is drawn once more from a standstill, and only what the two differ by counts.
+- The last column of `crawl`, the change in 0.1 s, holds each patch against itself a moment before, also for one who walks. Until the end of 2026 it was held against a still picture as well, and on a rough floor two still pictures of one view differ by 6.5 steps, more than any walker sees change.
 - `flicker` and `trails` compare a frame in motion with the same moment drawn from a standstill. `standing` has no motion at all, so it is the floor. Where a scene is noisy, `trails` says nothing: it reads above 0 for `standing` too.
 
 ## Baseline, 2026-12-30
@@ -253,6 +255,34 @@ What did not help, or not enough:
 - Storing at most 2,000 times the light of white paper. The ground in the sun outside is brighter than that for the exposure of a room, and the room behind the door went dark.
 
 What is left in `street` and `panel` lies beside the edges of shadows on the ground and not on walls.
+
+## Rough floors before bright doors
+
+At a flat angle even dull boards mirror what is bright: most of what one sees of a floor before a door is the door. For that the engine once asked the light field, which knows light from all around but not where it is. So the floor stayed dark. Now the samples that the rays of bounced light have found are drawn a second time, by what they bring to the highlight. It costs one more ray for a pixel that takes a neighbour's sample, and no new samples.
+
+Scene `floor`, part of the traced light (8,192 paths a pixel), before and now:
+
+| Place | Before | High | Medium |
+|---|---|---|---|
+| The glow on the near floor | 20 % | 84 % | 83 % |
+| The floor before the door | 21 % | 84 % | 88 % |
+| The floor beneath the table | 67 % | 86 % | 90 % |
+| The table top | 73 % | 99 % | 94 % |
+| Side of a box of rough metal | 252 % | 98 % | 89 % |
+| A kettle of rough metal | 105 % | 106 % | 114 % |
+
+Over all scenes the mean FLIP of the whole picture goes from 0.100 to 0.089 in `high` and from 0.101 to 0.090 in `medium`. Most of it is the wet road in `street`: 0.154 to 0.103. `low` casts no such rays and stays as it is.
+
+- **What is remembered belongs to where the eye was.** A mean over a second is right for dull light, which looks the same from everywhere. A highlight changes with each step, and in the middle of the floor a walker saw 27 % too much, in the picture even 62. So every pixel says in each frame how much brighter its sample is from here than from where the eye was a frame ago, and what is remembered is multiplied with that. Now the walker is 2 to 3 % off.
+  - Pixels that wait for their turn have to say it too. While nothing else changes only two in five cast a ray, and with those alone half of the error stayed.
+  - The neighbours are summed before the division. A ratio for each pixel speaks for the dark walls, because most samples are walls. A difference for each pixel is right on average and far too noisy.
+- **The blur is as wide as the way to the mirrored thing allows.** A rough surface blurs a door four metres away over half a metre, and the leg of a table that stands on it not at all. Eight looks over a disc of that size, four times, are calmer than six runs of sixteen looks each, and take 0.43 ms and not 0.9.
+- **While the eye stands the memory is four times as long.** Then nothing can drag behind. Two things keep it from holding on to light that is gone:
+  - Where the light field says that light changes, it is as short as that of dull light.
+  - Light that fades slowly gives no such sign. There the quick mean of the dull light all around differs from the slow one, and what is remembered of the highlight then follows the dull light down. Two frames of a lamp with 1e38 candela left 1.24 times the room's own light after ten seconds, and now 0.18. Following it everywhere brought the noise of the dull light along, and a floor in `medium` wavered by a third more.
+- **What is missing:** what a rough surface mirrors *on*. Where a ray lands, every surface counts as dull. The far side of the box gets most of its light by way of the floor, and has 38 % of it. With a dull floor it has 102.
+
+In `crowded` at 2560 by 1440 all of it takes 0.9 ms in `high` and 0.7 in `medium`, for one who stands and one who walks. It needs 22 and 24 MB there. The floor changes by 0.7 steps of 255 in 0.1 s for a walker, and by 1.4 without all this.
 
 ## What a game can do to it
 

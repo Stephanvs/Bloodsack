@@ -40,7 +40,7 @@ void bounce_smooth_cs(uint3 id : SV_DispatchThreadID)
         }
         m1 /= max(c, 1);
         m2 /= max(c, 1);
-        spread = sqrt(max(m2 - m1 * m1, 0) / max(here.a, 1));
+        spread = sqrt(max(m2 - m1 * m1, 0) / clamp(here.a, 1, 48));
         // The slow mean may not leave what the last frames say, or light that went out would linger.
         float4 q = quick.SampleLevel(at, 0);
         float now = sqrt(max(m2 - m1 * m1, 0) / 40) * 2 + 0.05 * m1;

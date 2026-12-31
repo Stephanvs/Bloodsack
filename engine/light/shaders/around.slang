@@ -17,6 +17,7 @@ FRAGMENT_SAMPLED(Sampler2D, open, 7);
 FRAGMENT_SAMPLED(Sampler2D, field_map, 8);
 FRAGMENT_SAMPLED(Sampler2D, reach_map, 9);
 FRAGMENT_SAMPLED(Sampler2D, bounce, 10);
+FRAGMENT_SAMPLED(Sampler2D, gloss, 11);
 
 struct Out
 {
@@ -45,7 +46,7 @@ Out around_fs(Cover i)
     float2 h = i.pos.xy * 0.5 - 0.5;
     int2 b = int2(floor(h));
     float2 t = h - b;
-    float3 light = 0, way = 0;
+    float3 light = 0, way = 0, shine = 0;
     float free = 0, whole = 0;
     [loop] for (uint k = 0; k < 4; k++) {
         int2 o = int2(k & 1, k >> 1);
@@ -58,6 +59,7 @@ Out around_fs(Cover i)
         w *= exp(-abs(dot(p - at, n)) / (0.004 * d + 0.001)) * pow(saturate(dot(n, unfold(half_surface.SampleLevel(there, 0).xy))), 16) + 1e-5;
         float4 v = open.SampleLevel(there, 0);
         light += bounce.SampleLevel(there, 0).rgb * w;
+        shine += gloss.SampleLevel(there, 0).rgb * w;
         way += unfold(v.xy) * w;
         free += v.z * w;
         whole += w;
@@ -109,7 +111,10 @@ Out around_fs(Cover i)
     float held = min(free, g.w);
     held = saturate(pow(s.nv + held, exp2(-16 * s.roughness - 1)) - 1 + held);
     Out o;
-    o.mirrored = float4(min(sharp * held * frame.expose.x, 60000), 1);
+    // A rough surface mirrors what the samples of its dull light have found, from where they found it. Rays have asked what stands in
+    // the way, so no shade is put on it. Single samples would flicker in a smooth one.
+    float3 mirrors = lerp(sharp * held * frame.expose.x, shine / max(whole, 1e-6), smoothstep(0.3, 0.5, s.roughness) * ours);
+    o.mirrored = float4(min(mirrors, 60000), 1);
     o.light = float4(min(reflect_around(s, even, o.mirrored.rgb), 60000), 1);
     return o;
 }
