@@ -177,6 +177,9 @@ class Judge:
     def on_raylimits(self, a): self.scratch_align = max(a[0], 1)
     def on_address(self, a): self.addresses[a[0]] = a[1]
     def on_device(self, a): self.has_rays = a[0] == 1
+    # Allocation accounting is consumed by ray_memory.py; this judge tracks resource use instead.
+    def on_memory(self, a): pass
+    def on_freememory(self, a): pass
     def on_raysizes(self, a):
         (_, sizes), (_, (type_, flags)), (_, counts) = self.groups(a)
         self.ray_sizes = dict(sizes=sizes, type=type_, flags=flags, counts=counts)

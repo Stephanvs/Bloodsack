@@ -1,0 +1,128 @@
+/// The GPU's structures over the same corners and thing numbers as the software trees.
+namespace rays
+
+struct CardScene {
+    room: gpu.Buffer
+    bodies: Map<u32, gpu.RayShape> = Map.new()
+    last: Vec<u32> = []
+    ready: bool = false
+}
+
+fn CardScene.open(mut g: gpu.Gpu) -> CardScene needs { gpu.Driver } fails { gpu.Error } {
+    CardScene { room: g.ray_scene(MOST_THINGS.to_u32())? }
+}
+
+fn CardScene.close(move s: CardScene, mut g: gpu.Gpu) needs { gpu.Driver } {
+    for key in s.bodies.keys_view() { if s.bodies.lookup(key) is .Some(x) { g.release_ray_shape(x) } }
+    g.release_buffer(s.room)
+}
+
+/// Allocate before recording builds, so an allocation failure can still use the software scene.
+fn CardScene.make_bodies(mut s: CardScene, mut g: gpu.Gpu, jobs: [Job]) -> Set<u32> needs { gpu.Driver } fails { gpu.Error } {
+    let fresh: Set<u32> = Set.new()
+    for job in jobs {
+        match job {
+            .Drop { body } => {
+                let _ = fresh.remove(body.first)
+                if s.bodies.remove(body.first) is .Some(x) { g.release_ray_shape(x) }
+            }
+            .Build { body } => {
+                s.make_body(mut g, body, false)?
+                let _ = fresh.insert(body.first)
+            }
+            .Bend { body, new } => if new {
+                s.make_body(mut g, body, true)?
+                let _ = fresh.insert(body.first)
+            }
+        }
+    }
+    fresh
+}
+
+fn CardScene.make_body(mut s: CardScene, mut g: gpu.Gpu, body: Body, bends: bool) needs { gpu.Driver } fails { gpu.Error } {
+    if s.bodies.remove(body.first) is .Some(old) { g.release_ray_shape(old) }
+    let x = g.ray_shape(solid: body.solid, asks: body.asks, bends: bends)?
+    s.bodies.insert(body.first, x)
+}
+
+/// Corners have been uploaded and bent before this. Every changed body invalidates the old placement.
+fn card_words(instances: [Instance]) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for x in instances {
+        for n in [x.place, x.body.first, x.body.solid, x.body.asks, x.mask] { words.push(n) }
+        for n in x.rows { words.push(n.to_bits()) }
+    }
+    words
+}
+
+fn CardScene.send(mut s: CardScene, mut g: gpu.Gpu, mut c: gpu.Commands, corners: gpu.Buffer, jobs: [Job], instances: [Instance]) needs { gpu.Driver } fails { gpu.Error } {
+    let words = card_words(instances)
+    if s.ready && jobs.is_empty() && words == s.last { return }
+    s.ready = false
+    let fresh = s.make_bodies(mut g, jobs)?
+    let things: Vec<gpu.RayThing> = []
+    for x in instances {
+        if x.body.solid + x.body.asks == 0 { continue }
+        let .Some(shape) = s.bodies.lookup(x.body.first) else { fail gpu.Error { what: "place rays on the card", why: "thing ${x.place} has no body at triangle ${x.body.first}" } }
+        things.push(gpu.RayThing { shape, rows: x.rows, number: x.place, meets: x.mask })
+    }
+    let recorded: Set<u32> = Set.new()
+    for job in jobs {
+        match job {
+            .Drop { .. } => {}
+            .Build { body } => {
+                if !recorded.insert(body.first) { continue }
+                let .Some(x) = s.bodies.lookup(body.first) else { continue }
+                c.build_rays(x, corners, body.first)
+            }
+            .Bend { body, new } => {
+                if !recorded.insert(body.first) { continue }
+                let .Some(x) = s.bodies.lookup(body.first) else { continue }
+                if new || fresh.contains(body.first) { c.build_rays(x, corners, body.first) } else { c.bend_rays(x, corners, body.first) }
+            }
+        }
+    }
+    c.place_rays(s.room, things)
+    s.last = words
+    s.ready = true
+}
+
+/// Software stays available for comparisons and for backends without ray queries.
+fn wants_card(how: Options, g: gpu.Gpu) -> bool needs { gpu.Driver } { how.by != .Trees && g.caps().rays }
+
+fn Kit.open_card(mut k: Kit, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
+    if !k.card { return }
+    match try CardScene.open(mut g) {
+        .Ok(room) => k.hardware = .Some(move room)
+        .Err(e) => { if g.lost() { fail e }; k.card_note = "rays: could not ${e.what} (${e.why}); software trees answer instead" }
+    }
+}
+
+fn Kit.send_card(mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    let jobs = std.mem.take(mut s.jobs)
+    if !k.card_note.is_empty() { s.say(k.card_note) }
+    let .Some(hardware) = std.mem.take(mut k.hardware) else { return false }
+    let instances = s.instances()
+    if hardware.ready && jobs.is_empty() && hardware.last == card_words(instances) { k.hardware = .Some(move hardware); return false }
+    // The uploads, pose writes and software trees must be on their way first. Hardware builds get their own list: a failed
+    // scratch allocation or submission then cannot poison the list that draws the picture with the software fallback.
+    c.hand_in()
+    if c.problem() is .Some(e) { k.hardware = .Some(move hardware); fail e }
+    let sent = try {
+        let builds = g.commands()?
+        let recorded = try hardware.send(mut g, mut builds, k.room.corners, jobs, instances)
+        let submitted = try builds.submit()
+        recorded?
+        submitted?
+    }
+    match sent {
+        .Ok(_) => k.hardware = .Some(move hardware)
+        .Err(e) => {
+            hardware.close(mut g)
+            if g.lost() { fail e }
+            k.card_note = "rays: could not ${e.what} (${e.why}); software trees answer instead"
+            s.say(k.card_note)
+        }
+    }
+    true
+}

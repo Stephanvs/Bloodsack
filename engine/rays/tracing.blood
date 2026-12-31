@@ -60,6 +60,7 @@ priv struct State {
     /// The device and the renderer that `kit` and the lists below belong to.
     device: u64 = 0
     world: u64 = 0
+    restart: bool = false
     scene: Scene
     /// A layer asked for rays since the last plan, or said that it will. And whether there are rays in this frame.
     joined: bool = false
@@ -119,9 +120,10 @@ pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver } {
     fn behind() -> u64 { std.sync.Shared.with_mutex(held) { mut s => s.waiting.len() + s.scene.waiting() } }
     fn works() -> bool { std.sync.Shared.with_mutex(held) { mut s => s.broken.is_empty() } }
     fn room() -> Room fails { gpu.Error } { std.sync.Shared.with_mutex(held) { mut s => s.room()? } }
-    fn by() -> By { By.Trees }
+    fn by() -> By { std.sync.Shared.with_mutex(held) { mut s => if s.kit is .Some(k) && k.hardware is .Some(h) && h.ready { .Card } else { .Trees } } }
     fn set_options(how: Options) {
         std.sync.Shared.with_mutex(held) { mut s =>
+            if s.how.by != how.by { s.restart = true }
             s.how = how
             s.scene.budget = how.budget
         }
@@ -182,7 +184,11 @@ pub layer Tracing: render.Passes, Rays needs { render.Passes, gpu.Driver } {
 
 priv fn State.room(s: State) -> Room fails { gpu.Error } {
     if !s.broken.is_empty() { fail gpu.Error { what: "cast rays", why: s.broken.clone() } }
-    if s.here && s.kit is .Some(k) { return k.room }
+    if s.here && s.kit is .Some(k) {
+        let room = k.room
+        if k.hardware is .Some(h) && h.ready { room.scene = h.room }
+        return room
+    }
     fail gpu.Error { what: "cast rays", why: "no scene for rays was made in this frame. Call `rays.Rays.join(mut plan)` in `list`, before `render.Passes.list`, and `rays.Rays.room()` only in `run`" }
 }
 
@@ -197,21 +203,23 @@ fn State.gather(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render
     if !s.broken.is_empty() { return }
     // Nothing is in buffers that are new, so nothing of them is kept when they grow.
     let had = if s.kit is .None { [0u64, 0, 0] } else { s.scene.bytes() }
-    if s.kit is .None { match try Kit.open(mut g, mut c) {
+    if s.kit is .None { match try Kit.open(mut g, mut c, wants_card(s.how, g)) {
         .Ok(k) => s.kit = .Some(move k)
         .Err(e) => return s.give_up(g, e)?
     } }
     let .Some(k) = std.mem.take(mut s.kit) else { return }
+    if k.card && k.hardware is .None && k.card_note.is_empty() { k.open_card(mut g)? }
     let done = try s.fill(mut k, mut g, mut c, mut f, had)
     // What failed halfway is of no use: the buffers may lack what the scene thinks they have.
     if done is .Ok(_) { s.kit = .Some(move k) } else { k.close(mut g) }
     if done is .Err(e) { return s.give_up(g, e)? }
     // These passes kept numbers of their own in slot 0. The frame's go back.
+    if done is .Ok(true) { c.vertex_uniform(0, f.view.numbers()) }
     c.fragment_uniform(0, f.view.numbers())
     c.compute_floats(0, f.view.numbers())
 }
 
-priv fn State.fill(mut s: State, mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, had: [u64; 3]) needs { gpu.Driver } fails { gpu.Error } {
+priv fn State.fill(mut s: State, mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame, had: [u64; 3]) -> bool needs { gpu.Driver } fails { gpu.Error } {
     if s.reading.take(g)? is .Some(words) { s.hear_lost([words[0], words[1], words[2]]) }
     // In the frame that makes the buffer nothing has written it: the zeros are in this frame's list, and `ask` goes ahead of
     // it. Without rays in this picture no ray is lost, and a question to the card takes most of a millisecond.
@@ -220,7 +228,7 @@ priv fn State.fill(mut s: State, mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands
         s.reading.ask(g, k.room.lost, 0, 3)?
         s.unasked = 0
     }
-    if s.how.by == .Card { s.scene.say("rays: this backend cannot let the graphics card cast rays itself, so trees answer. Use `by: .Best`, which takes the card where it can") }
+    if s.how.by == .Card && !g.caps().rays { s.scene.say("rays: this backend cannot let the graphics card cast rays itself, so trees answer. Use `by: .Best`, which takes the card where it can") }
     // The first picture, and the first after a cut, must not wait for a tree. Without rays in it nothing is urgent.
     let at_once = !f.view.steady && s.here
     s.forget_models(mut k, f.world)
@@ -236,6 +244,7 @@ priv fn State.fill(mut s: State, mut k: Kit, mut g: gpu.Gpu, mut c: gpu.Commands
     k.draw_pictures(mut g, mut c, s.how.picture_bytes)?
     for id in risen { if s.shape_of.contains(id) { k.dress_model(mut c, f.world, s.scene.shells[id]) } }
     if s.here { k.bend_things(mut g, mut c, mut f.world, s.scene)? }
+    k.send_card(mut g, mut c, mut s.scene)?
 }
 
 /// Frames in a row after which another renderer is the one that counts.
@@ -255,7 +264,14 @@ priv fn State.give_up(mut s: State, g: gpu.Gpu, e: gpu.Error) needs { gpu.Driver
 /// Starts again when the device or the renderer is another one. New buffers have nothing of what was sent, and a new
 /// renderer counts its models from the start.
 priv fn State.follow(mut s: State, mut g: gpu.Gpu, world: u64) needs { gpu.Driver } {
-    if s.device == g.id() && s.world == world { return }
+    if s.device == g.id() && s.world == world && !s.restart { return }
+    let card = wants_card(s.how, g)
+    if s.device == g.id() && s.world == world && s.kit is .Some(k) && k.card == card {
+        s.restart = false
+        return
+    }
+    s.restart = false
+    s.scene.ways.jobs = card
     if s.device == g.id() && std.mem.take(mut s.kit) is .Some(old) { old.close(mut g) }
     s.kit = .None
     if s.device != 0 {

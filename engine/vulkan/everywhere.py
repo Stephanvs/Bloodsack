@@ -34,9 +34,21 @@ def named(text, layers):
         while depth: depth += {"{": 1, "}": -1}.get(text[end], 0); end += 1
         # Code in a `provide` inside of another one is not in its list.
         if m.start() < at: continue
-        out += [text[at:m.end()], re.sub(r"\bplatform\.(Native|Plain)\b", lambda p: p.group(0) + ", " + layers, text[m.end():end])]
+        supplied = text[m.end():end]
+        if re.search(r'\bvulkan\.Backend\b', supplied):
+            supplied = re.sub(r'\bvulkan\.Backend\b', lambda _: layers, supplied)
+        else:
+            supplied = re.sub(r"\bplatform\.(Native|Plain)\b", lambda p: p.group(0) + ", " + layers, supplied)
+        out += [text[at:m.end()], supplied]
         at = end
     return "".join(out) + text[at:]
+
+
+def with_backend(package, platform):
+    """Some examples already use the native backend; keep their existing dependency grant."""
+    if re.search(r'\bDep\s*\{\s*name:\s*"vulkan"', package):
+        return package
+    return package.replace(platform, platform + DEP)
 
 
 def copy(to, layers):
@@ -55,12 +67,12 @@ def copy(to, layers):
             path = os.path.join(folder, name)
             with open(path, encoding="utf-8", newline="") as f: before = f.read()
             after = named(before, layers)
-            if after == before: continue
+            if after == before and not re.search(r'\bplatform\.(Native|Plain)\b', before): continue
             with open(path, "w", encoding="utf-8", newline="") as f: f.write(after)
             any_ = True
             if name.endswith("_tests.blood"): tested.append(os.path.relpath(folder, to).replace("\\", "/"))
         if any_:
-            with open(about, "w", encoding="utf-8", newline="") as f: f.write(package.replace(found.group(0), found.group(0) + DEP))
+            with open(about, "w", encoding="utf-8", newline="") as f: f.write(with_backend(package, found.group(0)))
             changed.append(os.path.relpath(folder, to).replace("\\", "/"))
     return changed, sorted(set(tested))
 

@@ -1,0 +1,102 @@
+/// Fixed work for the native Vulkan hardware-ray comparison. The normal executable still uses SDL.
+namespace paths_check
+
+@derive(std.Json)
+struct CardFrame {
+    paths_ms: f32 = 0.0
+    scene_ms: f32 = 0.0
+    frame_ms: f32 = 0.0
+}
+
+@derive(std.Json)
+struct CardRun {
+    mode: str
+    scene: str
+    device: str
+    driver: str
+    width: u32
+    height: u32
+    bounces: u32 = 32
+    warmup_frames: u32 = 4
+    samples: u32 = 0
+    // A split scene has earlier lists whose times this API does not retain. Missing is not zero build cost.
+    first_scene_ms: Option<f32> = .None
+    first_wall_ms: f32 = 0.0
+    shared_corner_bytes: u32 = 0
+    shared_fact_bytes: u32 = 0
+    // A ray scene has bytes=0 as a typed handle. That does not mean that its GPU allocation is empty.
+    acceleration_scene: bool = false
+    frames: Vec<CardFrame> = []
+}
+
+fn card_times(g: gpu.Gpu) -> CardFrame needs { gpu.Driver } fails { gpu.Error } {
+    let result = CardFrame {}
+    for group in g.group_times() {
+        if group.name == "paths" { result.paths_ms += group.ms }
+        if group.name == "rays scene" { result.scene_ms += group.ms }
+        if group.name == "(all)" { result.frame_ms += group.ms }
+    }
+    if result.frame_ms <= 0.0 { fail gpu.Error { what: "measure path tracing", why: "the native driver returned no GPU timestamps" } }
+    result
+}
+
+/// `card trees|card SCENE WIDTH HEIGHT FRAMES [OUT_PREFIX]`, in a copy made by the native Vulkan runner.
+fn card(args: Vec<str>) -> str needs { platform.Plain, render.Passes, rays.Rays, paths.Tracer, std.sys.Fs } fails { gpu.Error, std.sys.IoError } {
+    let mode = word(args, 1)
+    let by: rays.By = match mode { "trees" => .Trees, "card" => .Card, _ => fail gpu.Error { what: "compare rays", why: "the mode takes `trees` or `card`" } }
+    let name = word(args, 2)
+    let .Some(truth) = scene_named(name) else { fail gpu.Error { what: "compare rays", why: "there is no scene `$name`" } }
+    let width = number(word(args, 3), 1920.0).to_u32()
+    let height = number(word(args, 4), 1080.0).to_u32()
+    let frames = number(word(args, 5), 1.0).to_u32()
+    if width == 0 || height == 0 || frames == 0 { fail gpu.Error { what: "compare rays", why: "width, height and frames must be positive" } }
+    let b = Bench.open(.Vulkan)?
+    defer b.shut()
+    let caps = b.gpu.caps()
+    if caps.driver != platform.NATIVE_VULKAN || !caps.rays || !caps.timestamps {
+        fail gpu.Error { what: "compare hardware rays", why: "this run needs the native Vulkan backend, ray queries and GPU timestamps. Run it through engine/vulkan/hardware_paths.py" }
+    }
+    rays.Rays.set_options(rays.Options { by })
+    paths.Tracer.set_player(paths.Player { tracing: .Always, bounces: 32, most: std.u32.MAX })
+    b.renderer.exact = true
+    let a = adopt(truth)
+    b.load(a)?
+    b.gpu.time_groups(true)
+    let to = b.target(width, height)?
+    let result = CardRun { mode: mode.clone(), scene: name.clone(), device: caps.card, driver: caps.driver, width, height }
+    for i in 0..result.warmup_frames {
+        let began = b.gpu.now_ns()
+        b.draw(a.scene, to, false)?
+        b.gpu.wait()
+        if i == 0 {
+            result.first_wall_ms = (b.gpu.now_ns() - began).to_f32() / 1e6
+            let first = card_times(b.gpu)?
+            if first.scene_ms > 0.0 { result.first_scene_ms = .Some(first.scene_ms) }
+        }
+    }
+    for _ in 0..frames {
+        let before = paths.Tracer.progress().samples
+        b.draw(a.scene, to, false)?
+        b.gpu.wait()
+        if rays.Rays.by() != by { fail gpu.Error { what: "compare rays", why: "`$mode` fell back to ${rays.Rays.by()}" } }
+        let now = paths.Tracer.progress().samples
+        if now != before + 1 { fail gpu.Error { what: "compare rays", why: "a measured frame must trace one whole fixed sample per pixel, but samples went from $before to $now" } }
+        let times = card_times(b.gpu)?
+        if times.paths_ms <= 0.0 { fail gpu.Error { what: "compare rays", why: "the measured frame traced no paths" } }
+        result.frames.push(times)
+        result.samples = now
+    }
+    let room = rays.Rays.room()?
+    result.shared_corner_bytes = room.corners.bytes
+    result.shared_fact_bytes = room.facts.bytes
+    result.acceleration_scene = room.scene.bytes == 0
+    let prefix = word(args, 6)
+    if !prefix.is_empty() {
+        std.sys.Fs.write("$prefix.pfm", b.light(a.scene, width)?.to_pfm())?
+        let picture = image.png_encode(image.Image { w: width, h: height, pixels: b.gpu.read_texture(to)? }) catch { _ => fail gpu.Error { what: "encode the comparison", why: "the read-back picture is damaged" } }
+        std.sys.Fs.write("$prefix.png", picture)?
+    }
+    if !rays.Rays.problems().is_empty() { fail gpu.Error { what: "compare rays", why: rays.Rays.problems()[0].clone() } }
+    if !b.platform.complaints().is_empty() { fail gpu.Error { what: "compare rays", why: b.platform.complaints()[0].clone() } }
+    "${std.json.encode(result)}\n"
+}

@@ -44,6 +44,9 @@ struct Machine {
     refused: u64 = 0
     /// The next room for clock readings cannot be made.
     no_clock: bool = false
+    /// One hardware-ray scratch buffer or build submission runs out of memory.
+    no_ray_scratch: bool = false
+    no_ray_submit: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -248,7 +251,7 @@ fn World.copies_to(mut w: World, c: u64, to: u64, part: u64, from_: u64, end: u6
     w.things[c - BASE].copied.push((to, part, from_, end))
 }
 
-/// An upload or a download of a part of an image. The images of these tests have 4 bytes a pixel.
+/// An upload or a download of a part of an image, including the renderer's single-channel font atlas.
 fn World.piece(mut w: World, buffer: u64, image: u64, how: ImageCopy, what: str) {
     let i = image - BASE
     let size = w.things[i].size
@@ -256,7 +259,15 @@ fn World.piece(mut w: World, buffer: u64, image: u64, how: ImageCopy, what: str)
     let (wide, high, deep) = (std.num.max(size[0] >> how.mip, 1), std.num.max(size[1] >> how.mip, 1), std.num.max(size[2] >> how.mip, 1))
     if how.at[0].to_u32() + how.w > wide || how.at[1].to_u32() + how.h > high || how.at[2].to_u32() + how.d > deep { w.fault("$what past the edge of ${w.name(image)}") }
     if how.offset % 4 != 0 { w.fault("$what from byte ${how.offset} on") }
-    w.fits(buffer, how.offset, 4 * how.w.to_u64() * how.h.to_u64() * how.d.to_u64(), what)
+    let formats: [gpu.Format; 27] = [.R8, .Rg8, .Rgba8, .Rgba8Srgb, .Bgra8, .Bgra8Srgb, .Rgb10a2, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rg32Float, .Rgba32Float, .Rg11b10Float, .R32Uint, .Rg32Uint, .Bc1Srgb, .Bc3Srgb, .Bc4, .Bc5, .Bc6hFloat, .Bc7, .Bc7Srgb, .Depth16, .Depth32, .Depth24Stencil8, .Depth32Stencil8]
+    for f in formats {
+        if format_code(f) != w.things[i].format { continue }
+        let b = f.block().to_u64()
+        let bytes = ((how.w.to_u64() + b - 1) / b) * ((how.h.to_u64() + b - 1) / b) * how.d.to_u64() * how.layers.to_u64() * f.bytes().to_u64()
+        w.fits(buffer, how.offset, bytes, what)
+        return
+    }
+    w.fault("$what uses an unknown image format")
 }
 
 /// A target of a pass, or where its samples go.
@@ -738,6 +749,9 @@ layer Pretend(m: Machine): Vk, RayCalls, Behind needs { System } {
         }
     }
     fn create_buffer(_device: u64, info: BufferInfo, _allocator: u64, mut out: u64) -> i32 {
+        if (std.sync.Shared.with_mutex(held) { mut w =>
+            if info.usage == (0x20 | BY_ADDRESS) && w.machine.no_ray_scratch { w.machine.no_ray_scratch = false; true } else { false }
+        }) { return -2 }
         if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
         std.sync.Shared.with_mutex(held) { mut w =>
             out = w.make(.Buffer)
@@ -1062,6 +1076,14 @@ layer Pretend(m: Machine): Vk, RayCalls, Behind needs { System } {
     fn submit(_queue: u64, _n: u32, info: SubmitInfo, _fence: u64) -> i32 {
         if (std.sync.Shared.with_mutex(held) { mut w => w.refuses() }) { return -2 }
         let lists = words_at(info.commands, info.command_count.to_u64() * 4)
+        if (std.sync.Shared.with_mutex(held) { mut w =>
+            if !w.machine.no_ray_submit { return false }
+            let builds = false
+            for k in 0..info.command_count.to_u64() {
+                if w.things[lists[k * 4 + 2] - BASE].rays.any({ r => r is .Build { .. } | .Fill { .. } }) { builds = true }
+            }
+            if builds && w.machine.no_ray_submit { w.machine.no_ray_submit = false; true } else { false }
+        }) { return -2 }
         let waits = words_at(info.waits, info.wait_count.to_u64() * 6)
         let signals = words_at(info.signals, info.signal_count.to_u64() * 6)
         std.sync.Shared.with_mutex(held) { mut w => w.send(lists, waits, signals) }
