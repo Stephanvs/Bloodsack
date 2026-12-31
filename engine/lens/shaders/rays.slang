@@ -3,22 +3,34 @@
 //
 // After Stachowiak, "Stochastic Screen-Space Reflections", 2015. Facets: Heitz, "Sampling the GGX Distribution
 // of Visible Normals", 2018.
-#include "pass.slangh"
+#include "surface.slangh"
 #include "color.slangh"
 COMPUTE_FRAME;
 COMPUTE_SAMPLED(Sampler2D, depth, 0);
 COMPUTE_SAMPLED(Sampler2D, surface, 1);
 COMPUTE_SAMPLED(Sampler2D, motion, 2);
 COMPUTE_SAMPLED(Sampler2D, last, 3);
+COMPUTE_SAMPLED(Sampler2D, albedo, 4);
+COMPUTE_SAMPLED(Sampler2D, energy, 5);
 COMPUTE_WRITE(RWTexture2D<float4>, rays, 0);    // light times trust, and the trust
 
 // Past this roughness the sky's light is as good.
-static const float ROUGHEST = 0.7;
+static const float ROUGHEST = 0.8;
 static const int STEPS = 40;
 
 // Two calls with a fixed shift between them give nearly the same number twice, and rays that scatter along a few lines.
 // Independent numbers come from the axes the other way round, or from one of them mirrored.
 float noise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
+
+// How much of the light that comes back along one facet a surface mirrors, over the mean of all facets that the eye sees. At a flat
+// angle most of what a floor mirrors comes from the flattest directions, so a door behind it gives a broad sheen.
+float weight_of(float nv, float nl, float vh, float roughness, float f0, float2 mean)
+{
+    float a2 = pow(roughness, 4);
+    float on = sqrt(1 + a2 * (1 / (nv * nv) - 1)), off = sqrt(1 + a2 * (1 / (nl * nl) - 1));
+    float shadow = (1 + on) / (on + off);
+    return (f0 + (1 - f0) * pow(1 - vh, 5)) * shadow / max(f0 * mean.x + mean.y, 1e-4);
+}
 
 float3 facet(float3 v, float alpha, float2 u)
 {
@@ -42,7 +54,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     rays[id.xy] = 0;
     float d = TEXEL(depth, p, frame.size.zw).r;
     float4 s = TEXEL(surface, p, frame.size.zw);
-    if (d <= 0 || s.z > ROUGHEST || frame.expose.w == 0) return;
+    if (d <= 0 || s.z > ROUGHEST || frame.expose.w == 0 || frame.expose.y <= 0) return;
 
     float2 uv = (p + 0.5) * frame.size.zw;
     float3 at = world_at(frame, uv, d);
@@ -89,7 +101,8 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     float first = 1.5 / pixels;
     float offset = noise(float2(id.x, -float(id.y)) + frac(turn * 0.618034) * 61);
     float before = 0, t = 0;
-    bool hit = false;
+    // `lost` once the ray has been behind something. Then nobody knows what it met there.
+    bool hit = false, lost = false;
     for (int i = 0; i < STEPS && !hit; i++) {
         float share = (i + offset) / STEPS;
         before = t;
@@ -102,10 +115,14 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
             float ray_far = frame.lens.x / max(q.z, 1e-7), thing = frame.lens.x / there;
             float slab = 0.1 + thing * 0.02 + abs(frame.lens.x / max(a.z + line_.z * before, 1e-7) - ray_far);
             hit = ray_far - thing < slab;
+            lost = lost || !hit;
         }
     }
-    if (!hit) return;
-    for (int j = 0; j < 5; j++) {
+    // A ray that was in front of everything to its far end sees what is there, most often the sky through a door or a window.
+    bool open = !hit && !lost && cut >= 1;
+    if (!hit && !open) return;
+    if (open) before = t = 1;
+    for (int j = 0; j < 5 && hit; j++) {
         float mid = (before + t) * 0.5;
         float3 q = a + line_ * mid;
         if (depth.SampleLevel(q.xy, 0).r > q.z) t = mid; else before = mid;
@@ -113,11 +130,13 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     float2 found = (a + line_ * t).xy;
     float3 hn = unfold(TEXEL(surface, int2(found * size), frame.size.zw).xy);
     // The back of a thing is not on the screen.
-    if (dot(hn, way) > 0.05) return;
+    if (hit && dot(hn, way) > 0.05) return;
     float2 then = found - frame.lens.zw + motion.SampleLevel(found, 0).xy;
     float2 edge = min(min(found, 1 - found), min(then, 1 - then));
     float trust = saturate(min(edge.x, edge.y) * 12) * saturate((ROUGHEST - s.z) * 5) * forth;
     if (trust <= 0) return;
     float3 light = last.SampleLevel(then, 0).rgb * frame.expose.x / frame.expose.y;
-    rays[id.xy] = float4(min(light, 1000) * trust, trust);
+    float4 stuff = TEXEL(albedo, p, frame.size.zw);
+    float nv = v.z, much = weight_of(nv, max(dot(way, n), 1e-3), saturate(dot(v, h)), s.z, lerp(0.04, luminance(stuff.rgb), stuff.a), energy.SampleLevel(energy_place(nv, s.z), 0).rg);
+    rays[id.xy] = float4(min(light * min(much, 4), 1000) * trust, trust);
 }

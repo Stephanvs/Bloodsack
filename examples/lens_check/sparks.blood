@@ -1,0 +1,158 @@
+/// Whether rough floors sparkle: mirror images of something small and very bright, and of something large and bright, while the
+/// camera turns slowly.
+///
+/// A rough floor is drawn with one ray for every four pixels, and each finds the bright thing or misses it. One that finds a bulb
+/// brings a thousand times the light of all others, and is a spark if nobody holds it back. Whoever holds it back too well takes away the
+/// broad sheen of a door as well. So this prints both: how much the floor sparkles, and how much light it has.
+namespace lens_check
+
+/// The floor's roughness, from left to right.
+const ROUGH: [f32; 4] = [0.15, 0.3, 0.45, 0.6]
+
+/// Four strips of dark floor that lead to a dark wall. Before it hangs a bulb, or the wall has a bright door.
+priv fn hall(door: bool, turn: f32, dark: bool = false) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.eye.fov = 50.0
+    let (x, z) = std.f32.sin_cos(turn)
+    s.look(at(0.0, 1.5, 4.5), at(x * 5.0, 0.35, 4.5 - z * 5.0))
+    s.sky.light = 0.02
+    for i in 0..4u64 { s.model(sack.Model { path: "lens/strip/$i" }, sack.Transform3 { pos: at(i.to_f32() * 1.6 - 2.4, -0.05, 0.0) }) }
+    s.model(sack.BOX, sack.Transform3 { pos: at(0.0, 1.5, -5.1) }, color: sack.Color.rgb(0.3, 0.3, 0.3), stretch: at(12.0, 3.0, 0.2))
+    for i in 0..4u64 {
+        let place = at(i.to_f32() * 1.6 - 2.4, if door { 1.0 } else { 0.5 }, if door { -4.98 } else { -1.5 })
+        if !dark { s.model(sack.Model { path: if door { "lens/door" } else { "lens/bulb" } }, sack.Transform3 { pos: place }) }
+    }
+    s.adapts = false
+    s
+}
+
+/// The strip that a pixel shows, from 2 to 9 metres before the camera and not at the strip's rim.
+priv fn strip_at(x: u64, y: u64) -> Option<u64> {
+    let (u, v) = ((x.to_f32() - 319.5) / 386.0, (y.to_f32() - 179.5) / 386.0)
+    // The camera looks down by 13 degrees, from 1.5 metres above the floor.
+    let (s, c) = std.f32.sin_cos(std.f32.atan2(1.15, 5.0))
+    let falls = v * c + s
+    if falls <= 0.0 { return .None }
+    let far = 1.5 / falls
+    if far * (c - v * s) < 2.0 || far * (c - v * s) > 9.0 { return .None }
+    let place = (u * far + 3.2) / 1.6
+    if place <= 0.0 || place >= 4.0 || (place - std.f32.floor(place) - 0.5).abs() > 0.4 { .None } else { .Some(place.to_u64()) }
+}
+
+priv fn screen(p: [u8], at: u64) -> f32 { 0.2126 * p[at].to_f32() + 0.7152 * p[at + 1].to_f32() + 0.0722 * p[at + 2].to_f32() }
+
+/// The mean light of each strip.
+priv fn strips(p: [u8]) -> [f32; 4] {
+    let (sum, n): ([f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4])
+    for y in 100..360u64 { for x in 0..640u64 { if strip_at(x, y) is .Some(i) { sum[i] += render.linear(screen(p, (y * 640 + x) * 4) / 255.0); n[i] += 1.0 } } }
+    for i in 0..4u64 { sum[i] /= std.num.max(n[i], 1.0) }
+    sum
+}
+
+/// Frames until nine tenths of what the bright thing gave are gone.
+priv fn frames_left(after: Vec<[f32; 4]>, i: u64) -> u64 {
+    let rest = after[after.len() - 1][i]
+    for k in 1..after.len() { if after[k][i] - rest < (after[0][i] - rest) * 0.1 { return k } }
+    after.len()
+}
+
+/// What one strip of the floor does.
+@derive(Copy)
+struct Strip {
+    door: bool
+    roughness: f32
+    /// In steps of 255, how far one pixel in a thousand is from the mean of the frames before and after it, and how far all are on average.
+    spark: f32
+    unrest: f32
+    /// Its mean light, where white is 1, and the frames until nine tenths of what the bright thing gave are gone.
+    light: f32
+    gone: u64
+}
+
+priv fn Studio.add_hall(mut s: Studio) needs { gpu.Driver } fails { gpu.Error } {
+    for i in 0..4u64 { s.r.add_model(mut s.g, "lens/strip/$i", render.Model.box(at(1.6, 0.1, 12.0), render.Material { color: sack.Color.rgb(0.2, 0.2, 0.2), roughness: ROUGH[i] }))? }
+    s.r.add_model(mut s.g, "lens/bulb", render.Model.ball_of(0.03, 16, render.Material { color: sack.Color.BLACK, glow: brighter(sack.Color.WHITE, 2000.0) }))?
+    s.r.add_model(mut s.g, "lens/door", render.Model.box(at(0.9, 2.0, 0.1), render.Material { color: sack.Color.BLACK, glow: brighter(sack.Color.WHITE, 16.0) }))?
+}
+
+const SHINY: lens.Look = lens.Look { adapt: 0.0, glow: 0.0, sharpness: 0.0, reflections: 1.0 }
+
+/// The four strips before the bulbs and before the doors, and a picture of each.
+fn strips_of(mut s: Studio) -> (Vec<Strip>, Vec<image.Image>) needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error } {
+    s.add_hall()?
+    lens.Camera.set_look(SHINY)
+    let t = s.canvas(640, 360)?
+    let (out, shown): (Vec<Strip>, Vec<image.Image>) = ([], [])
+    for door in [false, true] {
+        let frames: Vec<Vec<u8>> = []
+        s.r.cut = true
+        for k in 0..72u64 {
+            s.r.time = k.to_f32() / 60.0
+            s.frame(hall(door, k.to_f32() * 0.0006 - 0.02), t)?
+            if k >= 40 { frames.push(s.g.read_texture(t)?) }
+        }
+        shown.push(image.Image { w: 640, h: 360, pixels: frames[frames.len() - 1].clone() })
+        // Then the bright things are gone from one frame to the next.
+        let after: Vec<[f32; 4]> = [strips(frames[frames.len() - 1])]
+        for k in 72..132u64 {
+            s.r.time = k.to_f32() / 60.0
+            s.frame(hall(door, 71.0 * 0.0006 - 0.02, true), t)?
+            after.push(strips(s.g.read_texture(t)?))
+        }
+        for i in 0..4u64 {
+            let (off, sum, light): (Vec<f32>, f32, f32) = ([], 0.0, 0.0)
+            for k in 1..frames.len() - 1 { for y in 100..360u64 { for x in 0..640u64 {
+                if strip_at(x, y) != .Some(i) { continue }
+                let p = (y * 640 + x) * 4
+                let now = screen(frames[k], p)
+                let d = (now - 0.5 * (screen(frames[k - 1], p) + screen(frames[k + 1], p))).abs()
+                off.push(d)
+                sum += d
+                light += render.linear(now / 255.0)
+            } } }
+            off.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let n = off.len()
+            out.push(Strip { door, roughness: ROUGH[i], spark: off[n * 999 / 1000], unrest: sum / n.to_f32(), light: light / n.to_f32(), gone: frames_left(after, i) })
+        }
+    }
+    s.g.release_texture(t)
+    (out, shown)
+}
+
+/// One line for each strip, and what the passes cost.
+pub fn sparks(mut s: Studio, folder: str) -> str needs { gpu.Driver, render.Passes, lens.Camera, std.sys.Fs } fails { gpu.Error, std.sys.IoError } {
+    let out = "            roughness  one in a thousand  on average  light    gone after\n"
+    let (all, shown) = strips_of(mut s)?
+    if folder != "" { for i in 0..2u64 { save("$folder/sparks_${["bulb", "door"][i]}.png", shown[i])? } }
+    for x in all { out.push("${if x.door { "door " } else { "bulb " }}       ${fixed(x.roughness, 2)}       ${fixed(x.spark, 1)}                ${fixed(x.unrest, 2)}        ${fixed(x.light, 4)}   ${x.gone} frames\n") }
+    let t = s.canvas(2560, 1440)?
+    for i in 0..8u64 { s.frame(hall(true, 0.0), t)? }
+    out.push("milliseconds at 2560 by 1440, where the floor fills most of the picture:")
+    let (names, times): ([str; 3], [Vec<f32>; 3]) = (["lens_rays", "lens_mirror", "lens_reflect"], [[], [], []])
+    for _ in 0..12 { for x in s.r.measure(mut s.g, hall(true, 0.0), t, 8)? { for i in 0..3u64 { if x.name == names[i] { times[i].push(x.gpu_ms) } } } }
+    for i in 0..3u64 {
+        times[i].sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        out.push(" ${names[i]} ${fixed(times[i][times[i].len() / 4], 3)}")
+    }
+    s.g.release_texture(t)
+    out.push("\n")
+    out
+}
+
+/// The light of each strip before the doors, from the frame before the game fades to black for `black` frames until ten after them.
+fn faded_strips(mut s: Studio, black: u64) -> Vec<[f32; 4]> needs { gpu.Driver, render.Passes, lens.Camera } fails { gpu.Error } {
+    s.add_hall()?
+    lens.Camera.set_look(SHINY)
+    let t = s.canvas(640, 360)?
+    let out: Vec<[f32; 4]> = []
+    s.r.cut = true
+    for k in 0..50 + black + 10 {
+        s.r.time = k.to_f32() / 60.0
+        let scene = hall(true, 0.0)
+        if k >= 50 && k < 50 + black { scene.exposure = 0.0 }
+        s.frame(scene, t)?
+        if k == 49 || k >= 50 + black { out.push(strips(s.g.read_texture(t)?)) }
+    }
+    s.g.release_texture(t)
+    out
+}

@@ -1048,6 +1048,9 @@ pub struct View {
     /// `Scene.adapts`. Off, no pass may change the exposure by itself either.
     pub adapts: bool = true
     pub frame: u32 = 0
+    /// How many frames in a row have shown this place: 0 on the first one, after a cut, and after a picture that a game had faded to
+    /// black. A pass that builds something up over frames gives the past no more weight than it has.
+    pub seen: u32 = 0
     /// False on the first frame and after a cut or a new size: what was kept is then of no use.
     pub steady: bool = false
     pub lights: u32 = 0

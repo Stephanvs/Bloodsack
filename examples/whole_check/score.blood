@@ -1,0 +1,136 @@
+/// How far the engine's picture is from the truth, where, and whose fault it is.
+namespace whole_check
+
+/// The layers that a game has, and the same with one of them left out.
+@derive(Copy, Eq, Show)
+enum Without { Nothing, Lens, Light, Air }
+
+const EVERY: [Without; 4] = [.Nothing, .Lens, .Light, .Air]
+
+/// The light of a picture, and what the screen shows of it.
+struct Drawn { light: reference.Picture, screen: image.Image }
+
+/// Draws every stage with the layers that stand around the call, and gives the light before the film, in candela for each square
+/// metre. Nothing of the exposure, of the glow or of the film is in it.
+fn draw_all(all: Vec<Stage>, backend: platform.Backend, texture: str) -> Vec<Drawn> needs { platform.Plain, render.Passes } fails { platform.Error, gpu.Error } {
+    let p = platform.start(video: true)?
+    defer platform.stop(move p)
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    let to = g.texture(gpu.TextureSpec { width: (WIDE * FINER).to_u32(), height: (HIGH * FINER).to_u32(), format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    let out: Vec<Drawn> = []
+    for s in all {
+        // A renderer of its own for each, so that a scene scores the same alone and after others.
+        let r = render.Renderer.open(mut g)?
+        defer r.close(g)
+        for m in s.models() { if !r.has_model(m.path) { r.add_model(mut g, m.path, m.model)? } }
+        let scene = s.shown()
+        r.cut = true
+        r.show = texture.clone()
+        for k in 0..SETTLES {
+            r.time = k.to_f32() / 60.0
+            scene.now = k.to_f64() / 60.0
+            let c = g.commands()?
+            let drawn = try r.draw(mut g, mut c, scene, to)
+            c.submit()?
+            drawn?
+        }
+        let .Some(t) = r.texture(texture) else { fail gpu.Error { what: "read `$texture`", why: "the frame has no such texture" } }
+        let light = shrunk(g.read_texture(t)?, 1.0 / r.frame.view.exposure)
+        out.push(Drawn { light: move light, screen: image.Image { w: (WIDE * FINER).to_u32(), h: (HIGH * FINER).to_u32(), pixels: g.read_texture(to)? } })
+    }
+    out
+}
+
+/// Frames until bounced light, the camera and what is gathered over time have settled.
+const SETTLES: u64 = 120
+
+/// The mean of each square of `FINER` pixels of a picture of half floats.
+priv fn shrunk(bytes: [u8], scale: f32) -> reference.Picture {
+    let table: Vec<f32> = [half_of(i.to_u32()) for i in 0..65536u64]
+    let out = reference.Picture.filled(WIDE, HIGH, math.Vec3.ZERO)
+    let part = scale / (FINER * FINER).to_f32()
+    for y in 0..HIGH * FINER { for x in 0..WIDE * FINER {
+        let i = (y * WIDE * FINER + x) * 8
+        let to = y / FINER * WIDE + x / FINER
+        let c = math.Vec3.new(table[bytes[i].to_u64() | (bytes[i + 1].to_u64() << 8)], table[bytes[i + 2].to_u64() | (bytes[i + 3].to_u64() << 8)], table[bytes[i + 4].to_u64() | (bytes[i + 5].to_u64() << 8)])
+        out.pixels[to] = out.pixels[to].add(c.scale(part))
+    } }
+    out
+}
+
+/// A 16-bit float as a 32-bit one.
+priv fn half_of(bits: u32) -> f32 {
+    let sign: f32 = if bits & 0x8000 != 0 { -1.0 } else { 1.0 }
+    let (power, rest) = (bits >> 10 & 31, (bits & 1023).to_f32())
+    if power == 0 { return sign * rest * 5.9604645e-8 }
+    if power == 31 { return 0.0 }
+    sign * (1.0 + rest / 1024.0) * std.f32.exp2(power.to_f32() - 15.0)
+}
+
+/// Pixels along one side of the squares in which the largest error is looked for.
+const SQUARE: u64 = 10
+
+/// The light of one square, as means of both pictures.
+@derive(Copy)
+struct Spot { x: u64, y: u64, truth: math.Vec3, mine: math.Vec3 }
+
+/// `white` is where light ends to count: see `WHITE`.
+fn spot_at(truth: reference.Picture, mine: reference.Picture, x: u64, y: u64, white: f32) -> Spot {
+    let (a, b, most) = (math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.splat(white))
+    for j in y * SQUARE..(y + 1) * SQUARE { for i in x * SQUARE..(x + 1) * SQUARE {
+        a = a.add(truth.at(i, j).min(most))
+        b = b.add(mine.at(i, j).min(most))
+    } }
+    let k = 1.0 / (SQUARE * SQUARE).to_f32()
+    Spot { x, y, truth: a.scale(k), mine: b.scale(k) }
+}
+
+/// How wrong a square looks, in stops: how often the light would have to be doubled or halved, or in its worst colour. Light far below
+/// what the picture shows counts as nothing: `dark` is 2 % of its mean.
+fn Spot.stops(s: Spot, dark: f32) -> f32 {
+    let worst: f32 = 0.0
+    for x in [(s.truth.x, s.mine.x), (s.truth.y, s.mine.y), (s.truth.z, s.mine.z)] { worst = std.f32.max(worst, std.f32.log2((std.f32.max(x.1, 0.0) + dark) / (std.f32.max(x.0, 0.0) + dark)).abs()) }
+    worst
+}
+
+/// The square that is farthest off.
+fn worst_of(truth: reference.Picture, mine: reference.Picture, dark: f32, white: f32) -> Spot {
+    let worst = spot_at(truth, mine, 0, 0, white)
+    for y in 0..HIGH / SQUARE { for x in 0..WIDE / SQUARE {
+        let s = spot_at(truth, mine, x, y, white)
+        if s.stops(dark) > worst.stops(dark) { worst = s }
+    } }
+    worst
+}
+
+/// What one stage scored.
+struct Line {
+    name: str
+    /// The mean difference in brightness, as a share of the light. The noise of the truth is in it.
+    off: f32
+    noise: f32
+    /// FLIP, from 0 to 1: how different both look to an eye.
+    flip: f32
+    worst: Spot
+    dark: f32
+    /// The error of that square in stops, with every layer and without each of them.
+    stops: [f32; 4]
+}
+
+/// The layer whose absence takes away at least a third of the largest error, and what is left then.
+fn Line.blame(l: Line) -> Option<(Without, f32)> {
+    let best: Option<(Without, f32)> = .None
+    for i in 1..4u64 { if l.stops[i] < l.stops[0] * 0.67 && (if best is .Some(b) { l.stops[i] < b.1 } else { true }) { best = .Some((EVERY[i], l.stops[i])) } }
+    best
+}
+
+fn line_of(s: Stage, truth: Truth, mine: [reference.Picture; 4]) -> Line {
+    let mean = brightness_of(truth.light)
+    let (dark, white) = (mean * 0.02, mean * WHITE)
+    let worst = worst_of(truth.light, mine[0], dark, white)
+    let stops: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 { stops[i] = spot_at(truth.light, mine[i], worst.x, worst.y, white).stops(dark) }
+    let flip = (try reference.compare(truth.light, mine[0], .High)).ok()
+    Line { name: s.name.clone(), off: apart(truth.light, mine[0]), noise: truth.noise, flip: if flip is .Some(f) { f.flip.to_f32() } else { 1.0 }, worst, dark, stops }
+}

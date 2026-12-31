@@ -1,0 +1,114 @@
+/// The truth pictures: made by the path tracer and kept in `truths`, so that nobody has to wait for them.
+namespace whole_check
+
+/// Pixels of a truth. The engine draws six times as many each way, and the mean of each square is compared.
+const WIDE: u64 = 160
+const HIGH: u64 = 90
+const FINER: u64 = 6
+
+const FOLDER: str = "examples/whole_check/truths"
+
+/// A truth cannot be used. `why` says what to do.
+@derive(Show)
+pub struct Stale { pub why: str }
+
+struct Truth {
+    light: reference.Picture
+    /// How far two halves of its paths are apart, as a share of the light. No score can be better than about half of it.
+    noise: f32
+}
+
+priv fn traced(s: Stage, samples: u64, seed: u64) -> reference.Picture needs { std.tasks.Tasks } fails { reference.BadScene } {
+    let w = reference.World.build(s.traced())?
+    let o = reference.Options { width: WIDE, height: HIGH, samples, seed }
+    reference.Film.assemble(o, std.tasks.for_n_bounded(o.tiles(), 8) { i => w.render_tile(o, i) }).picture(.Full)
+}
+
+/// Makes the truth of a stage from two halves and writes it down with its noise and a mark of the scene.
+fn make_truth(s: Stage, samples: u64) -> f32 needs { std.tasks.Tasks, std.sys.Fs } fails { reference.BadScene, std.sys.IoError, image.Error } {
+    let (a, b) = (traced(s, samples / 2, 1)?, traced(s, samples / 2, 2)?)
+    let mean = reference.Picture { width: WIDE, height: HIGH, pixels: [a.pixels[i].add(b.pixels[i]).scale(0.5) for i in 0..a.pixels.len()] }
+    let noise = apart(a, b)
+    std.sys.Fs.make_dir_all(FOLDER)?
+    std.sys.Fs.write("$FOLDER/${s.name}.png", image.png_encode(packed(mean))?)?
+    std.sys.Fs.write("$FOLDER/${s.name}.txt", std.bytes.of_str("${mark_of(s)} $noise $samples\n"))?
+    noise
+}
+
+/// What the light of each square of a truth is made of, in brightness: to see which part the engine lacks.
+fn parts_of(s: Stage, samples: u64) -> str needs { std.tasks.Tasks } fails { reference.BadScene } {
+    let w = reference.World.build(s.traced())?
+    let o = reference.Options { width: WIDE, height: HIGH, samples, seed: 3 }
+    let film = reference.Film.assemble(o, std.tasks.for_n_bounded(o.tiles(), 8) { i => w.render_tile(o, i) })
+    let parts: [reference.Picture; 6] = [film.picture(.Emission), film.picture(.DirectDiffuse), film.picture(.DirectSpecular), film.picture(.IndirectDiffuse), film.picture(.IndirectSpecular), film.picture(.Air)]
+    let out = "x y seen direct direct_mirrored around around_mirrored air\n"
+    for y in 0..HIGH / SQUARE { for x in 0..WIDE / SQUARE {
+        out.push("$x $y")
+        for p in parts { out.push(" ${air.brightness(spot_at(p, p, x, y, 1.0e9).truth)}") }
+        out.push("\n")
+    } }
+    out
+}
+
+/// The truth of a stage. It fails when the scene has changed since the truth was made.
+fn truth_of(s: Stage) -> Truth needs { std.sys.Fs } fails { Stale, std.sys.IoError, image.Error } {
+    let again = "Make it again with `blood run --release whole_check.main -- truth 20000 ${s.name}`, which takes about ten minutes"
+    let note: Option<str> = try std.sys.Fs.read_text("$FOLDER/${s.name}.txt")
+    let .Some(note) = note else { fail Stale { why: "there is no truth of `${s.name}`. $again" } }
+    let words = note.trim().split(" ")
+    if words.len() < 2 || words[0] != mark_of(s) { fail Stale { why: "the scene `${s.name}`, or the air that it stands in, has changed since its truth was made. $again" } }
+    let p = image.decode(std.sys.Fs.read("$FOLDER/${s.name}.png")?, image.Caps.default())?
+    Truth { light: unpacked(p), noise: std.num.parse_f32(words[1]) ?? 1.0 }
+}
+
+/// A number for everything that the path tracer gets.
+priv fn mark_of(s: Stage) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(s.traced().to_text()) { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    "$h"
+}
+
+/// Light as four bytes a pixel: three shares and one exponent for all of them (Ward, "Real Pixels", 1991).
+fn packed(p: reference.Picture) -> image.Image {
+    let bytes: Vec<u8> = Vec.with_capacity(p.pixels.len() * 4)
+    for c in p.pixels {
+        let most = std.f32.max(c.x, std.f32.max(c.y, c.z))
+        let e = if most > 1.0e-30 { std.f32.floor(std.f32.log2(most)) + 1.0 } else { -128.0 }
+        let k = 256.0 / std.f32.exp2(e)
+        for x in [c.x, c.y, c.z] { bytes.push(std.f32.clamp(x * k, 0.0, 255.0).to_u8()) }
+        // An alpha of 0 would let a program throw the colour away.
+        bytes.push(std.f32.clamp(e + 128.0, 1.0, 255.0).to_u8())
+    }
+    image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: bytes }
+}
+
+fn unpacked(x: image.Image) -> reference.Picture {
+    let out: Vec<math.Vec3> = Vec.with_capacity(x.pixels.len() / 4)
+    for i in 0..x.pixels.len() / 4 {
+        let k = std.f32.exp2(x.pixels[i * 4 + 3].to_f32() - 128.0) / 256.0
+        out.push(math.Vec3.new(x.pixels[i * 4].to_f32() + 0.5, x.pixels[i * 4 + 1].to_f32() + 0.5, x.pixels[i * 4 + 2].to_f32() + 0.5).scale(k))
+    }
+    reference.Picture { width: x.w.to_u64(), height: x.h.to_u64(), pixels: out }
+}
+
+fn brightness_of(p: reference.Picture) -> f32 {
+    let sum = 0.0f64
+    for c in p.pixels { sum += air.brightness(c).to_f64() }
+    (sum / p.pixels.len().to_f64()).to_f32()
+}
+
+/// So many times the mean light of a picture is white in it. More light than that counts as no more: the mirrored sun in a metal ball has
+/// a million candela and is white in every picture, so half of it or twice as much is no error that anybody sees.
+const WHITE: f32 = 8.0
+
+/// The mean difference of two pictures in brightness, as a share of the first.
+fn apart(a: reference.Picture, b: reference.Picture) -> f32 {
+    let (off, all) = (0.0f64, 0.0f64)
+    let white = brightness_of(a) * WHITE
+    for i in 0..a.pixels.len() {
+        let (x, y) = (std.f32.min(air.brightness(a.pixels[i]), white), std.f32.min(air.brightness(b.pixels[i]), white))
+        off += (x - y).abs().to_f64()
+        all += x.to_f64()
+    }
+    (off / std.f64.max(all, 1.0e-12)).to_f32()
+}

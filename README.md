@@ -104,6 +104,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/air_check/` | Draws and measures skies, fog and clouds. [`sheets/day.png`](examples/air_check/sheets/day.png) shows a day |
 | `examples/sky_check/` | The sky in the renderer's frame, and what it costs: [`day.png`](examples/sky_check/pictures/day.png), a [`room.png`](examples/sky_check/pictures/room.png) in the morning and a [`street.png`](examples/sky_check/pictures/street.png) in fog |
 | `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
+| `examples/whole_check/` | The picture with every layer that a game has, against the path tracer, in nine scenes. It prints where the picture is farthest off and which layer to look at. Run it before you hand over a change to a shader |
 | `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
 | `examples/harbour/` | A harbour at night in 3D: models with shadows, lamps, music, sounds, actions and a save, all loaded from files |
 | `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |

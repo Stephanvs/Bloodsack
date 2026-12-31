@@ -18,7 +18,7 @@ float4 reflect_fs(Cover i) : SV_Target
 {
     float d = depth.SampleLevel(i.uv, 0).r;
     float4 g = surface.SampleLevel(i.uv, 0);
-    if (d <= 0 || g.z > 0.7) return 0;
+    if (d <= 0 || g.z > 0.8) return 0;
     // The four rays around, each as far as it lies on the same surface.
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = i.pos.xy * 0.5 - 0.25;
