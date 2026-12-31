@@ -97,6 +97,16 @@ Three things came with it.
 - **Contacts and joints in turns.** A contact stops one limb, and the joints then pull on it. The two go on in turns, at most eight times in a substep. The joints have the last word, because a gap would otherwise be closed by pushing a limb into the ground.
 - **Factors that are kept.** The expensive part of the tree solve depends on where the bodies are and on which limits push, and not on their speeds. In the turns above no body moves, so a limb is factored again only when one of its limits starts or stops to push. The answers are the same to the last bit. For three ragdolls and 100 other bodies that fall into a bowl, the solver takes 2.0 s instead of 2.5 s for 780 steps in a release build.
 
+**In a crowd only the first few people are solved like that.** A knock goes through many of them, so joints and contacts took all eight turns in each substep, and each turn went over everybody. Some limb always lay under somebody, too, and the whole space took four times the substeps for it. Now `Config.exact_joints` joints are solved exactly, which is four people. The others get the springs that solve loops, contacts and joints take at most one turn, and what presses on a limb asks for no more substeps. Chains, cranes, motors, slides and glue are always exact. Everybody still stops at a wall and falls asleep as one.
+
+People who fall on each other in a column, one thread of a Ryzen 9 5950X that did other work too, December 2026. The last column is `phys` of Bones 0.11, another engine in Blood, with a person of the same eleven parts. The widest gap is that of any joint in the first five seconds.
+
+| | Before | Now | Bones |
+|---|---|---|---|
+| 1 person: median step, widest gap | 0.17 ms, 0.3 mm | the same | under 0.01 ms, 56 mm |
+| 10 people | 4.1 ms, 6 mm | 1.3 ms, 61 mm | 0.13 ms, 149 mm |
+| 60 people | 107 ms, 16 mm | 4.1 ms, 176 mm | 1.0 ms, 340 mm |
+
 A joint that closes a loop is solved on its own, with a spring, before the trees. In a bridge of ten planks between two banks that is the last one. With planks of 2 kg it opens by 7 mm on the empty bridge, and by 5 to 9 cm with somebody of 80 kg on it. The others stay closed to a tenth of a millimetre. A light limb under a heavy rock is still the weak spot: the contact is as soft as the limb is light, and a rock of 300 kg sinks into an arm by one or two centimetres.
 
 ## What else keeps things still

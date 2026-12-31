@@ -4,7 +4,7 @@
 /// equations of a tree can be solved exactly, from the leaves to the root and back, in a time that grows
 /// with the number of joints and no faster (Baraff, "Linear-time dynamics using Lagrange multipliers",
 /// 1996). A light link then carries a heavy load as well as a heavy link does. A joint that closes a loop
-/// is solved on its own before the tree.
+/// is solved on its own before the tree, and so are the joints of a crowd, see `loosen_trees`.
 namespace phys3
 
 /// One joint of a tree, seen from the body it carries.
@@ -12,6 +12,8 @@ namespace phys3
 priv struct Limb {
     /// `NONE` for the root of a tree that hangs on nothing.
     priv joint: u32
+    /// The place of that joint among the live ones.
+    priv live: u32
     /// Places in the seam. The parent is nearer to the root.
     priv child: u32
     priv parent: u32
@@ -102,7 +104,12 @@ priv struct LimbBody {
 
 /// Memory for the trees.
 priv struct Trees {
+    /// The limbs that are solved exactly.
     priv limbs: Vec<Limb> = []
+    /// Those and the ones in `loosen_trees` that are not. What hangs together stops and falls asleep together either way.
+    priv whole: Vec<Limb> = []
+    /// How far each limb of one tree is from its root.
+    priv depths: Vec<u32> = []
     /// Joints that close a loop.
     priv loose: Vec<u32> = []
     priv works: Vec<LimbWork> = []
@@ -128,6 +135,7 @@ priv struct Trees {
 priv fn grow_trees(s: Space, homes: Vec<Home>, live: Vec<u32>, seam: Worker, mut t: Trees) {
     t.placed = false
     t.limbs.clear()
+    t.whole.clear()
     t.loose.clear()
     t.head.clear()
     t.next.clear()
@@ -166,7 +174,7 @@ priv fn grow_trees(s: Space, homes: Vec<Home>, live: Vec<u32>, seam: Worker, mut
         t.taken[k] = true
         t.known[(if fixed_a { b } else { a }).to_u64()] = true
         let first = t.limbs.len()
-        t.limbs.push(Limb { joint: live[k], child: if fixed_a { b } else { a }, parent: if fixed_a { a } else { b }, child_is_b: fixed_a, starts: true })
+        t.limbs.push(Limb { joint: live[k], live: k.to_u32(), child: if fixed_a { b } else { a }, parent: if fixed_a { a } else { b }, child_is_b: fixed_a, starts: true })
         spread_tree(s, homes, live, mut t, first)
     }
     for k in 0..live.len() {
@@ -174,10 +182,68 @@ priv fn grow_trees(s: Space, homes: Vec<Home>, live: Vec<u32>, seam: Worker, mut
         if t.taken[k] || t.known[a.to_u64()] { continue }
         t.known[a.to_u64()] = true
         let first = t.limbs.len()
-        t.limbs.push(Limb { joint: NONE, child: a, parent: 0, child_is_b: true, starts: true })
+        t.limbs.push(Limb { joint: NONE, live: NONE, child: a, parent: 0, child_is_b: true, starts: true })
         spread_tree(s, homes, live, mut t, first)
     }
     for k in 0..live.len() { if !t.taken[k] { t.loose.push(live[k]) } }
+}
+
+/// A tree is like a person when no limb is further than this from its root, and no body has more than so many times the mass
+/// of another. Springs do such a tree justice.
+priv const PERSON_DEPTH: u32 = 6
+priv const PERSON_SPAN: f32 = 30.0
+
+/// Leaves `Config.exact_joints` of the joints of people to the exact solver, and gives the others to the springs that solve
+/// loops. In a heap of people each knock goes through many of them, so joints and contacts would take turns again and again,
+/// and all of the trees are solved in each turn.
+///
+/// With `finer` times the usual substeps the exact solver has that many times the work, and springs hold better by more than
+/// that, so fewer joints are left to it.
+///
+/// What springs do badly stays exact and is not counted: long chains, light things that carry heavy ones, what hangs on the
+/// level, motors, slides and glue.
+priv fn loosen_trees(s: Space, mut t: Trees, seam: Worker, finer: u32) {
+    for l in t.limbs { t.whole.push(l) }
+    let left = (s.config.exact_joints / std.num.max(finer, 1)).to_u64()
+    if t.taken.len() <= left { return }
+    t.limbs.clear()
+    let from: u64 = 0
+    while from < t.whole.len() {
+        let to = tree_end(t.whole, from)
+        let joints = to - from - 1
+        if !like_a_person(s, mut t, seam, from, to) {
+            for i in from..to { t.limbs.push(t.whole[i]) }
+        } else if joints <= left {
+            left -= joints
+            for i in from..to { t.limbs.push(t.whole[i]) }
+        } else {
+            // Nobody after the first one who is left out comes in for having fewer joints.
+            left = 0
+            for i in from + 1..to { t.taken[t.whole[i].live.to_u64()] = false }
+        }
+        from = to
+    }
+}
+
+/// Whether the tree in `whole[from..to]` is one that springs can hold.
+priv fn like_a_person(s: Space, mut t: Trees, seam: Worker, from: u64, to: u64) -> bool {
+    // The first limb of a tree has a joint only when it hangs on what cannot move.
+    if t.whole[from].joint != NONE { return false }
+    while t.depths.len() < seam.motions.len() { t.depths.push(0) }
+    let (least, most) = (std.f32.INFINITY, 0.0f32)
+    for i in from..to {
+        let l = t.whole[i]
+        let c = l.child.to_u64()
+        let light = seam.hefts[c].inv_mass
+        least = lower(least, light)
+        most = upper(most, light)
+        t.depths[c] = 0
+        if i == from { continue }
+        t.depths[c] = t.depths[l.parent.to_u64()] + 1
+        let j = s.joints[l.joint.to_u64()]
+        if t.depths[c] > PERSON_DEPTH || j.motor.is_some() || j.kind == .Slider || j.kind == .Weld { return false }
+    }
+    most <= least * PERSON_SPAN
 }
 
 @inline
@@ -199,7 +265,7 @@ priv fn spread_tree(s: Space, homes: Vec<Home>, live: Vec<u32>, mut t: Trees, fi
             if !t.taken[k] && !t.known[other.to_u64()] {
                 t.taken[k] = true
                 t.known[other.to_u64()] = true
-                t.limbs.push(Limb { joint: live[k], child: other, parent: body, child_is_b: link % 2 == 0, starts: false })
+                t.limbs.push(Limb { joint: live[k], live: k.to_u32(), child: other, parent: body, child_is_b: link % 2 == 0, starts: false })
             }
             link = t.next[link.to_u64()]
         }
@@ -427,7 +493,7 @@ priv fn turn_limbs(mut s: Space, mut t: Trees, mut work: Worker, h: f32) {
     solve_limbs(mut s, mut t, mut work, h, false)
     let from: u64 = 0
     while from < t.limbs.len() {
-        let to = tree_end(t, from)
+        let to = tree_end(t.limbs, from)
         let anchor = t.limbs[from].parent.to_u64()
         let free = t.limbs[from].joint != NONE && front(work.motions[anchor].speed) == math.Vec3.ZERO && back(work.motions[anchor].speed) == math.Vec3.ZERO
         let (was, is_now) = (0.0f64, 0.0f64)
@@ -479,7 +545,7 @@ priv fn mend_limbs(s: Space, mut t: Trees, mut work: Worker) {
     t.whirls.clear()
     let from: u64 = 0
     while from < t.limbs.len() {
-        let to = tree_end(t, from)
+        let to = tree_end(t.limbs, from)
         if t.limbs[from].joint == NONE { t.whirls.push(whirl_of(s, t, work, from, to)) }
         from = to
     }
@@ -501,7 +567,7 @@ priv fn mend_limbs(s: Space, mut t: Trees, mut work: Worker) {
     from = 0
     let k: u64 = 0
     while from < t.limbs.len() {
-        let to = tree_end(t, from)
+        let to = tree_end(t.limbs, from)
         if t.limbs[from].joint == NONE {
             let was = t.whirls[k]
             let now = whirl_of(s, t, work, from, to)
@@ -520,9 +586,9 @@ priv fn mend_limbs(s: Space, mut t: Trees, mut work: Worker) {
 }
 
 /// The place in `limbs` after the last limb of the tree that starts at `from`.
-priv fn tree_end(t: Trees, from: u64) -> u64 {
+priv fn tree_end(limbs: [Limb], from: u64) -> u64 {
     let to = from + 1
-    while to < t.limbs.len() && !t.limbs[to].starts { to += 1 }
+    while to < limbs.len() && !limbs[to].starts { to += 1 }
     to
 }
 
