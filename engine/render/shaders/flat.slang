@@ -8,8 +8,8 @@ VERTEX_UNIFORM(View, view, 1);
 struct Quad
 {
     float4 box : TEXCOORD0;    // centre and half size, in pixels from the top left
-    float4 how : TEXCOORD1;    // cosine and sine of the turn, kind (plus 4 when it adds light), and the corner
-                               // radius, the stroke weight, or the place of its image plus 8 times its samples
+    float4 how : TEXCOORD1;    // cosine and sine of the turn, kind (plus 4 when it adds light, 8 when it multiplies
+                               // and 12 when it screens), and the corner radius, the stroke weight, or the place of its image plus 8 times its samples
     float4 color : TEXCOORD2;  // linear, not multiplied by alpha
     float4 uv : TEXCOORD3;
 };
@@ -29,7 +29,7 @@ Out flat_vs(Quad q, uint id : SV_VertexID)
 {
     float2 corner = float2(id == 1 || id == 2 || id == 4 ? 1 : -1, id == 2 || id == 4 || id == 5 ? 1 : -1);
     // A box and an image that is turned get one more pixel on each side, so their smooth edge is not cut off.
-    float kind = q.how.z >= 4 ? q.how.z - 4 : q.how.z;
+    float kind = q.how.z - 4 * floor(q.how.z / 4);
     float2 grown = q.box.zw + (kind == 1 || kind == 3 ? 1 : 0);
     float2 local = corner * grown;
     float2 at = q.box.xy + float2(local.x * q.how.x - local.y * q.how.y, local.x * q.how.y + local.y * q.how.x);
@@ -78,7 +78,7 @@ float covered(float outside, float half_wide)
 float4 flat_fs(Out i) : SV_Target
 {
     float4 color = i.color;
-    float kind = i.shape.z >= 4 ? i.shape.z - 4 : i.shape.z;
+    float way = floor(i.shape.z / 4), kind = i.shape.z - 4 * way;
     float2 dx = ddx(i.uv), dy = ddy(i.uv);
     if (kind == 0 || kind == 3) {
         // Images have no smaller copies, because the parts of a sheet would run into each other. One that is drawn
@@ -108,6 +108,8 @@ float4 flat_fs(Out i) : SV_Target
         float pixels = i.shape.x * 2 / 34;
         color.a *= covered((1 - near) * 8 * pixels - i.shape.w * pixels, i.shape.w * pixels);
     }
+    // A filter says how much it leaves of what is behind: all of it where it covers nothing.
+    if (way == 2) return float4(1 - color.a + color.rgb * color.a, 1);
     // Colours are multiplied by their cover. Light that only adds covers nothing.
-    return float4(color.rgb * color.a, i.shape.z >= 4 ? 0 : color.a);
+    return float4(color.rgb * color.a, way == 1 ? 0 : color.a);
 }

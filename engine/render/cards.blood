@@ -5,11 +5,22 @@ const CARD_FLOATS: u64 = 20
 const BAND_FLOATS: u64 = 8
 const PUFF_FLOATS: u64 = 16
 
-/// Cards next to each other that show the same image.
+/// Cards next to each other that show the same image. A filter, which multiplies or screens, has a run of its own.
 @derive(Copy)
-priv struct CardRun { image: Option<gpu.Texture>, first: u32, count: u32 }
+priv struct CardRun { image: Option<gpu.Texture>, first: u32, count: u32, filters: bool }
 
-/// One frame of effects. What covers is drawn from far to near, and what only adds light comes last.
+/// Corners of bands that lie next to each other, and whether they multiply or screen.
+@derive(Copy)
+priv struct BandRun { first: u32, count: u32, filters: bool }
+
+/// Whether it changes what is behind it by more than its cover. That takes two draws: what it leaves, and then its own light.
+priv fn is_filter(b: sack.Blend) -> bool { b == .Multiply || b == .Screen }
+
+/// 0 for what covers or adds, 1 for what multiplies and 2 for what screens, as `card.slang` counts.
+priv fn filter_of(b: sack.Blend) -> f32 { match b { .Cover | .Add => 0.0, .Multiply => 1.0, .Screen => 2.0 } }
+
+/// One frame of effects. What covers is drawn from far to near, and what only adds light comes last. Light behind a filter is drawn
+/// before it, or the filter would not dim it.
 pub struct Cards {
     priv cards: gpu.Buffer
     priv bands: gpu.Buffer
@@ -23,6 +34,7 @@ pub struct Cards {
     /// How many of them have a number that is none. They are not drawn.
     broken: u32 = 0
     priv runs: Vec<CardRun> = []
+    priv band_runs: Vec<BandRun> = []
 }
 
 pub fn Cards.open(mut g: gpu.Gpu) -> Cards needs { gpu.Driver } fails { gpu.Error } {
@@ -69,25 +81,32 @@ fn Cards.gather(mut x: Cards, scene: sack.Scene, images: Vec<gpu.Texture>, view:
     x.band_data.clear()
     x.puff_data.clear()
     x.runs.clear()
+    x.band_runs.clear()
     x.broken = 0
     let order: Vec<(f32, u64)> = []
+    let filter = std.f32.INFINITY
+    for q in scene.cards { if is_filter(q.blend) { filter = std.num.min(filter, q.pos.distance_sq(view.eye)) } }
     for i in 0..scene.cards.len() {
         let q = scene.cards[i]
-        if q.size <= 0.0 || (q.color.a <= 0.0 && !q.adds) { continue }
+        if q.size <= 0.0 || (q.color.a <= 0.0 && q.blend != .Add) { continue }
         if !is_whole(q.pos, q.size + q.angle, q.color) { x.broken += 1; continue }
-        order.push((if q.adds { -1.0 } else { q.pos.distance_sq(view.eye) }, i))
+        let far = q.pos.distance_sq(view.eye)
+        order.push((if q.blend == .Add && !(far > filter) { -1.0 } else { far }, i))
     }
     order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
     for o in order {
         let q = scene.cards[o.1]
         let image: Option<gpu.Texture> = if q.look is .Image(k) { .Some(images[k.to_u64()]) } else { .None }
         let last = x.runs.len()
-        if last > 0 && x.runs[last - 1].image == image { x.runs[last - 1].count += 1 } else { x.runs.push(CardRun { image, first: (x.card_data.len() / CARD_FLOATS).to_u32(), count: 1 }) }
+        let filters = is_filter(q.blend)
+        if last > 0 && x.runs[last - 1].image == image && !filters && !x.runs[last - 1].filters { x.runs[last - 1].count += 1 } else {
+            x.runs.push(CardRun { image, first: (x.card_data.len() / CARD_FLOATS).to_u32(), count: 1, filters })
+        }
         let uv: [f32; 4] = if image is .Some(t) { part_of(q.area, t) } else { [0.0, 0.0, 1.0, 1.0] }
-        // The sign of the size says whether it adds.
+        // The sign of the size says whether it adds, and the number of the image also which filter it is.
         for v in [
-            q.pos.x, q.pos.y, q.pos.z, if q.adds { -q.size } else { q.size }, q.along.x, q.along.y, q.along.z, q.angle,
-            q.facing.x, q.facing.y, q.facing.z, if image is .Some(_) { 1.0 } else { 0.0 }, q.color.r, q.color.g, q.color.b, q.color.a, uv[0], uv[1], uv[2], uv[3],
+            q.pos.x, q.pos.y, q.pos.z, if q.blend == .Add { -q.size } else { q.size }, q.along.x, q.along.y, q.along.z, q.angle,
+            q.facing.x, q.facing.y, q.facing.z, (if image is .Some(_) { 1.0 } else { 0.0 }) + 2.0 * filter_of(q.blend), q.color.r, q.color.g, q.color.b, q.color.a, uv[0], uv[1], uv[2], uv[3],
         ] { x.card_data.push(v) }
     }
     let n = scene.bands.len()
@@ -103,7 +122,11 @@ fn Cards.gather(mut x: Cards, scene: sack.Scene, images: Vec<gpu.Texture>, view:
             (a.pos.sub(wa), -0.5, a.color), (a.pos.add(wa), 0.5, a.color), (b.pos.add(wb), 0.5, b.color),
             (a.pos.sub(wa), -0.5, a.color), (b.pos.add(wb), 0.5, b.color), (b.pos.sub(wb), -0.5, b.color),
         ]
-        for k in corners { for v in [k.0.x, k.0.y, k.0.z, k.1, k.2.r, k.2.g, k.2.b, if b.adds { -std.num.max(k.2.a, 1e-6) } else { std.num.max(k.2.a, 1e-6) }] { x.band_data.push(v) } }
+        let (filters, at, last) = (is_filter(b.blend), x.band_corners(), x.band_runs.len())
+        if last > 0 && x.band_runs[last - 1].filters == filters { x.band_runs[last - 1].count += 6 } else { x.band_runs.push(BandRun { first: at, count: 6, filters }) }
+        // The whole part of the place across the band says which filter it is.
+        let more = filter_of(b.blend)
+        for k in corners { for v in [k.0.x, k.0.y, k.0.z, if k.1 < 0.0 { k.1 - more } else { k.1 + more }, k.2.r, k.2.g, k.2.b, if b.blend == .Add { -std.num.max(k.2.a, 1e-6) } else { std.num.max(k.2.a, 1e-6) }] { x.band_data.push(v) } }
     }
     let balls: Vec<(f32, u64)> = []
     for i in 0..scene.puffs.len() {

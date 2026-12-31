@@ -67,7 +67,7 @@ now, and `t.right()` is their right hand, `-X`.
 
 # The package `sack`
 
-Every game has it. These are its 161 types and 445 functions, in the namespace `sack`.
+Every game has it. These are its 162 types and 445 functions, in the namespace `sack`.
 
 | File | What it holds |
 |---|---|
@@ -1133,8 +1133,8 @@ pub struct Sprite {
     /// 1 is one pixel a world unit. A negative number mirrors it. In a game in metres write how many pixels make a metre:
     /// `scale: sack.pixels(48.0)` shows a picture of 48 pixels one metre wide.
     pub scale: math.Vec2 = math.Vec2.ONE
-    /// Adds its light instead of covering what is behind it.
-    pub adds: bool = false
+    /// How it is laid over what is behind it: `.Add` for fire and sparks, `.Multiply` for shadows and filters.
+    pub blend: Blend = Blend.Cover
 }
 
 /// The `Sprite.scale` with which so many pixels are one metre. It may stand in the default of a field, where a division may
@@ -2279,10 +2279,26 @@ pub fn Input.between(i: Input, minus: Action, plus: Action) -> f32
 ## `scene.blood`: The picture and the UI
 
 ```blood
+/// How a thing is laid over what is behind it. Sprites, shapes, cards, bands and the particles of `fx` have the same four.
+///
+/// The engine mixes light, and a paint program mostly mixes the numbers of a colour. So `Screen` looks a little brighter here.
+@derive(Copy, Eq, Show, Dump)
+pub enum Blend {
+    /// Covers it, as paint does. What is see-through lets some of it show.
+    Cover
+    /// Adds its light: sparks, fire, a beam. Black shows nothing, and much of it ends in white.
+    Add
+    /// Takes light away, as a colour filter or a shadow does: what is behind is multiplied by the colour. White shows nothing.
+    Multiply
+    /// Makes brighter and never more than white, as two projectors on one wall do: haze, a soft glow. Black shows nothing.
+    Screen
+}
+
 @derive(Copy)
 pub struct ShapeStyle {
     pub color: Color = Color.WHITE
     pub layer: i32 = 0
+    pub blend: Blend = Blend.Cover
 }
 
 /// What a 2D draw shows. Images and text are indices into the scene's tables.
@@ -2307,8 +2323,7 @@ pub struct Draw2 {
     pub scale: math.Vec2 = math.Vec2.ONE
     /// The part of the image that shows.
     pub area: Area = Area {}
-    /// Adds its light instead of covering what is behind it.
-    pub adds: bool = false
+    pub blend: Blend = Blend.Cover
     pub color: Color = Color.WHITE
     /// Higher draws on top. Equal layers draw in the order they were added.
     pub layer: i32 = 0
@@ -2363,8 +2378,7 @@ pub struct Card {
     /// Its colour as linear light, and how much it covers in `a`. 1 is as bright as white paper in the same picture,
     /// by day and by night, and it may be above 1.
     pub color: Color = Color.WHITE
-    /// Adds its light instead of covering what is behind it.
-    pub adds: bool = false
+    pub blend: Blend = Blend.Cover
     /// Its angle in radians, anticlockwise.
     pub angle: f32 = 0.0
     /// Draws it out along this path, as a streak.
@@ -2382,7 +2396,7 @@ pub struct BandPoint {
     pub color: Color = Color.WHITE
     /// Whether it continues the band from the point before it.
     pub joins: bool = true
-    pub adds: bool = false
+    pub blend: Blend = Blend.Cover
 }
 
 /// Fog or smoke at a place: a soft ball, or with `stretch` and `soft` a flat layer or a room full of it.

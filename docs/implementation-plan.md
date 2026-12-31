@@ -15,7 +15,7 @@ A game in 2D or 3D runs in a window on Windows, and without a window on Windows 
 | Saves | A player's progress survives a new version of the game. A whole run is kept and goes on | A run that goes on after the game has changed |
 | Window and input | Windows, keyboard, mouse, touch, gamepads, buttons that the player chooses, up to eight people at one computer | Linux and macOS windows. A picture for each player in one window. In work |
 | Graphics card | A contract of the engine's own, a simulator for tests, and a checker that explains mistakes. Direct3D 12 and Vulkan through SDL. `engine/vulkan` on its own, with rays that the card answers | `engine/vulkan` under Vulkan's validation layer. Screens with a high range |
-| 2D | Sprites, shapes, text, particles, tile maps | Blending modes, shaders of a game's own for sprites, lamps in 2D |
+| 2D | Sprites, shapes, text, particles, tile maps, four ways to blend | Lamps in 2D. In work. Shaders of a game's own for sprites |
 | 3D | glTF materials, instances, bent models, cut-outs, glass, cards and smoke. A game adds passes with a layer | Virtual geometry in the same frame |
 | Light | Many lamps with soft shadows, light that bounces, coloured light through glass, nothing baked | Exact light after the first bounce in small rooms. Mirror images of what is not on the screen |
 | Rays | One scene for rays in compute shaders, on any card | The card's own rays under it |

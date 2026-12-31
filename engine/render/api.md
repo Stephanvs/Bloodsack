@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 162
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 164
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -137,7 +137,8 @@ pub fn Renderer.arriving(r: Renderer) -> u64
 ## `cards.blood`: Flat pictures, bands and balls of fog in 3D space, ready for the GPU
 
 ```blood
-/// One frame of effects. What covers is drawn from far to near, and what only adds light comes last.
+/// One frame of effects. What covers is drawn from far to near, and what only adds light comes last. Light behind a filter is drawn
+/// before it, or the filter would not dim it.
 pub struct Cards {
     /// How many of them have a number that is none. They are not drawn.
     broken: u32 = 0
@@ -188,8 +189,7 @@ pub struct ImageStyle {
     pub turn: f32 = 0.0
     /// The part that shows, from the left, the top, the right and the bottom, each from 0 to 1.
     pub part: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
-    /// Adds its light instead of covering what is behind it.
-    pub adds: bool = false
+    pub blend: sack.Blend = sack.Blend.Cover
     /// Blends between pixels. Pixel art turns it off.
     pub smooth: bool = true
 }
@@ -214,7 +214,7 @@ pub fn Flat.image(mut f: Flat, image: gpu.Texture, at: math.Vec2, half: math.Vec
 
 /// Draws a filled box whose corners are rounded by `radius` pixels. A square with a radius of half
 /// its side is a circle.
-pub fn Flat.block(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, radius: f32, color: sack.Color, adds: bool = false)
+pub fn Flat.block(mut f: Flat, at: math.Vec2, half: math.Vec2, turn: f32, radius: f32, color: sack.Color, blend: sack.Blend = sack.Blend.Cover)
 
 /// Draws one line of text from its top left corner, `size` pixels high. `turn` is clockwise around that
 /// corner, in radians.
@@ -1058,6 +1058,12 @@ pub fn band_vs() -> gpu.Shader
 
 /// `card_fs` of `shaders/card.slang`.
 pub fn card_fs() -> gpu.Shader
+
+/// `card_leaves_fs` of `shaders/card.slang`.
+pub fn card_leaves_fs() -> gpu.Shader
+
+/// `card_sends_fs` of `shaders/card.slang`.
+pub fn card_sends_fs() -> gpu.Shader
 
 /// `combine_fs` of `shaders/combine.slang`.
 pub fn combine_fs() -> gpu.Shader

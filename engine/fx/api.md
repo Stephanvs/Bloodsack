@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 54 types and 151
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 151
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -296,7 +296,9 @@ pub struct Emitter {
     // How it looks.
     pub look: Look = Look.Sprite
     pub sprite: Sprite = Sprite.Soft
-    pub blend: Blend = Blend.Add
+    /// `.Add` for fire and magic, `.Cover` for smoke, dust and snow. The other two of `sack.Blend` work where an effect is drawn on
+    /// the processor, as `draw_discs` does.
+    pub blend: sack.Blend = sack.Blend.Add
     /// Particles move along with the effect instead of staying behind in the world.
     pub attached: bool = false
 
@@ -418,15 +420,6 @@ pub enum Sprite {
     Flame,
     /// A picture of the game's own, by its place in the game's list.
     Image(u32),
-}
-
-/// How a particle joins what is behind it.
-@derive(Copy, Eq, Show)
-pub enum Blend {
-    /// Adds light: fire, sparks, magic.
-    Add,
-    /// Covers: smoke, dust, snow.
-    Cover,
 }
 
 /// What makes a parent particle feed a child emitter.
@@ -964,8 +957,7 @@ pub struct Batch {
     /// `LOOK_SPRITE`, `LOOK_STREAK`, `LOOK_FLIPBOOK`, `LOOK_MODEL`, `LOOK_LIGHT`, `LOOK_VOLUME`,
     /// `LOOK_RIBBON`, `LOOK_TRAIL` or `LOOK_LYING`. It says which list `first` counts in.
     pub look: u32
-    /// Adds its light instead of covering what is behind it.
-    pub adds: bool
+    pub blend: sack.Blend
     /// The sprite, numbered as in the flat form.
     pub sprite: u32
     pub first: u32

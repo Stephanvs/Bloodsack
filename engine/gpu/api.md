@@ -1007,6 +1007,8 @@ pub enum Blend {
     Add
     /// Scales what is there by the colour. Shade and vignettes use it.
     Multiply
+    /// Makes it brighter and never more than white, for colours already multiplied by their alpha.
+    Screen
 }
 
 /// One colour output of a pipeline.
