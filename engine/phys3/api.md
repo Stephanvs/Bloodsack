@@ -699,7 +699,7 @@ pub struct Mover {
     /// The most force it puts on a dynamic body in its way, in newtons. A person manages about 500, which
     /// slides a crate of 80 kg on wood.
     pub strength: f32 = 500.0
-    /// Kilograms. The body it stands on carries this weight.
+    /// Kilograms. The body it stands on carries this weight. When nothing holds that body, the two fall together.
     pub mass: f32 = 80.0
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff

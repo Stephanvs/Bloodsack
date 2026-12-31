@@ -97,7 +97,7 @@ Three things came with it.
 - **Contacts and joints in turns.** A contact stops one limb, and the joints then pull on it. The two go on in turns, at most eight times in a substep. The joints have the last word, because a gap would otherwise be closed by pushing a limb into the ground.
 - **Factors that are kept.** The expensive part of the tree solve depends on where the bodies are and on which limits push, and not on their speeds. In the turns above no body moves, so a limb is factored again only when one of its limits starts or stops to push. The answers are the same to the last bit. For three ragdolls and 100 other bodies that fall into a bowl, the solver takes 2.0 s instead of 2.5 s for 780 steps in a release build.
 
-A joint that closes a loop is solved on its own, with a spring, before the trees. A light limb under a heavy rock is still the weak spot: the contact is as soft as the limb is light, and a rock of 300 kg sinks into an arm by one or two centimetres.
+A joint that closes a loop is solved on its own, with a spring, before the trees. In a bridge of ten planks between two banks that is the last one. With planks of 2 kg it opens by 7 mm on the empty bridge, and by 5 to 9 cm with somebody of 80 kg on it. The others stay closed to a tenth of a millimetre. A light limb under a heavy rock is still the weak spot: the contact is as soft as the limb is light, and a rock of 300 kg sinks into an arm by one or two centimetres.
 
 ## What else keeps things still
 
@@ -130,6 +130,15 @@ Forty things with a bounce of 1 in a closed room, without friction or gravity, t
 The smaller boxes share so much of the energy as spin that they reach the limit of 94 radians a second, a quarter turn in a step. Two things happen there. A box that turns that far in a step has another inertia at its end than the solver counted with, and that adds energy. And the limit itself takes energy away. At 2 to 7 m/s the first is stronger, at 8 to 14 m/s the second. Before, the energy that came from nothing hid what the limit took. A higher limit is no way out: with one of 360 the fast boxes end with sixteen times their energy. A limit on the energy after each step cured the gain, and cost boxes of a normal size 6 to 10 %, so it is not in.
 
 Contacts that neither bounce nor lie between two balls go through a loop of their own, which does not know of all this.
+
+## Characters
+
+A `Mover` is no body, so the solver has to be told what it weighs. Its weight used to be one blow a step, on whatever it stood on. A cube of 0.6 kg in the air then shot away under it by 22 m/s more in each step, and on the floor it was thrown up by nearly three metres.
+
+- **It falls and presses.** To the solver a character is a mass with a speed of its own along gravity. It pushes on the body like a contact in one direction, with at most its weight. On what stands the push settles at the whole weight. On what falls it settles at nothing, because the two fall together. It is remembered from step to step.
+- **Joints are solved again** when that push changes in a substep, or it would pull them open. A bridge that is cut falls like a free thing, with somebody on it too. With planks of 2 kg it gains 0.20 m/s in the first step and 0.16 in those that follow. Free fall is 0.16.
+- **Its stand-in is no wall for what carries it.** Others see a character as a kinematic body. A lift that rises 3 cm in a step ran into it from below, and with a motor for 2 m/s it went 1.4 m where it should go 4. What lies under the feet has no contact with the stand-in now. The walk takes the character along.
+- **A pile sleeps under a character** who stands still, and wakes when the character leaves.
 
 ## What has to hold whatever happens
 
