@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Light in flat games: lamps with soft shadows, one diffuse bounce, and the dark between them. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 22
+Light in flat games: lamps with soft shadows, one diffuse bounce, and the dark between them. The comment in [`package.blood`](package.blood) says how to begin. These are the 7 types and 24
 functions of the package, in the namespace `light2`.
 
 | File | What it holds |
@@ -36,7 +36,14 @@ pub fn light_by_hand(d: render.Dusk, sheet: Sheet, part: u64, m: Mask) -> Vec<f3
 ```blood
 /// Lamps, their shadows and the dark in flat pictures. `platform.Native` holds it. A picture that is as bright as day everywhere and has
 /// no lamps costs nothing: no pass, no texture and no other shader.
-pub layer Lamps: render.Passes needs { render.Passes, gpu.Driver }
+/// A host may supply keep_lamps through render.Retained to keep its card state across provide scopes.
+pub layer Lamps: render.Passes needs { render.Passes, gpu.Driver, render.LayerState }
+
+/// Keeps light2.Lamps state for a host whose provide scope ends between pictures.
+pub fn keep_lamps() -> u64 fails { gpu.Error }
+
+/// Releases kept light2.Lamps state after the GPU and its provide scopes have closed.
+pub fn drop_lamps(kept: u64)
 ```
 
 ## `pick.blood`: Which lamps shine in a picture, and how softly their shadows end

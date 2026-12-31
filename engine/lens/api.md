@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 42
+The step from a correct picture to a beautiful one: smooth and steady edges, a camera that adapts to light, mirror images, glow, and colour like film. The comment in [`package.blood`](package.blood) says how to begin. These are the 12 types and 44
 functions of the package, in the namespace `lens`.
 
 | File | What it holds |
@@ -95,7 +95,14 @@ pub service Camera {
 }
 
 /// The camera that `Film` holds. It starts with the default look and settings.
-pub layer Held: Camera
+/// A host may supply keep_film through render.Retained to keep this memory across provide scopes.
+pub layer Held: Camera needs { render.LayerState }
+
+/// Keeps lens.Film camera memory for a host whose provide scope ends between pictures.
+pub fn keep_film() -> u64 fails { gpu.Error }
+
+/// Releases kept lens.Film memory after its provide scopes have closed.
+pub fn drop_film(kept: u64)
 
 /// What is wrong with a player's settings. `.None` when they are fine.
 pub fn Player.problem(p: Player) -> Option<str>

@@ -27,7 +27,7 @@ priv fn build_web(rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     copy_project(.Some(game), whose, folders, .Web)?
     let place = Copied.Web.folder(whose.name)
     for layer in layers {
-        if layer != "platform.Native" && layer != "screen.Screen" && !layer.starts_with("std.") { say("browser left out layer `$layer`: this host has no retained implementation for it yet\n") }
+        if layer != "platform.Native" && !text_of("$place/tools/probe/probe.blood")?.contains(layer) && !layer.starts_with("std.") { say("browser left out layer `$layer`: this host has no retained implementation for it yet\n") }
     }
     let shaders = web_shaders(place, folders, text_of("$place/tools/probe/probe.blood")?.contains("web.SpatialDrawing"))?
     say("browser shader registry: $shaders reachable entries\n")
@@ -114,9 +114,12 @@ priv fn web_shaders(place: str, folders: Vec<str>, spatial: bool) -> u64 needs {
         for key in own { if !keys.contains(key) { keys.push(key.clone()) } }
     }
     let calls = Calls {}
-    let menus = text_of("$place/tools/probe/probe.blood")?.contains("screen.Screen")
-    calls.climb<Stop>(keys, { c => !is_test_file(c.file) && (spatial || !c.name.starts_with("render.Standard.") && !c.name.starts_with("web.SpatialDrawing.")) && (c.file.starts_with("engine/render/") || c.file.starts_with("engine/screen/") || c.file.starts_with("engine/web/")) }) { names => callers(names)? }?
-    let needed: Vec<str> = keys.filter { key => calls.reach(key).any { c => c.file == "engine/web/draw.blood" || spatial && c.name == "render.Standard" || menus && c.name == "screen.Screen" } }
+    let entry = text_of("$place/tools/probe/probe.blood")?
+    let menus = entry.contains("screen.Screen")
+    let lamps = entry.contains("light2.Lamps")
+    let film = entry.contains("lens.Film")
+    calls.climb<Stop>(keys, { c => !is_test_file(c.file) && (spatial || !c.name.starts_with("render.Standard.") && !c.name.starts_with("web.SpatialDrawing.")) && (c.file.starts_with("engine/render/") || c.file.starts_with("engine/screen/") || c.file.starts_with("engine/web/") || lamps && c.file.starts_with("engine/light2/") || film && c.file.starts_with("engine/lens/")) }) { names => callers(names)? }?
+    let needed: Vec<str> = keys.filter { key => calls.reach(key).any { c => c.file == "engine/web/draw.blood" || spatial && c.name == "render.Standard" || menus && c.name == "screen.Screen" || lamps && c.name == "light2.Lamps" || film && c.name == "lens.Lens" } }
     if needed.is_empty() { fail Stop { code: MISSING, why: "the compiler found no shader that reaches engine/web/draw.blood. The browser host and this tool must come from the same version" } }
     let packages: Set<str> = Set.new()
     for key in needed {
@@ -128,21 +131,24 @@ priv fn web_shaders(place: str, folders: Vec<str>, spatial: bool) -> u64 needs {
 }
 
 /// The browser wrapper. The template is shared with the example so a game author writes no exports.
-pub fn web_probe(game: GameAt, whose: Package, caps: str, spatial: bool = false) -> (str, str) needs { std.sys.Fs } fails { Stop } {
+pub fn web_probe(game: GameAt, whose: Package, caps: str, spatial: bool = false, dark: bool = false) -> (str, str) needs { std.sys.Fs } fails { Stop } {
     let shown = shown_by(game.folder, whose.entry)?
     if !shown.starts(game) { shown = Shown {} }
-    let menu = web_entry_layers(game.folder, whose.entry)?.contains("screen.Screen")
+    let constructors = web_entry_calls(game.folder, whose.entry)?
+    let provided = [name.clone() for (name, _) in constructors]
+    let menu = provided.contains("screen.Screen")
     if menu && shown.ui.is_empty() { fail Stop { code: MISSING, why: "screen.Screen is provided but this tool cannot find screen.show(w.front.ui) in the game's main" } }
+    let recipe = web_recipe(provided, menu, spatial, dark, constructors)
     let layers = if spatial { "render.Engine, web.SpatialDrawing" } else { "render.Flat2, web.FlatDrawing" }
-    if menu { layers.push(", render.Retained([(\"screen.Screen\", kept_screen)]), screen.Screen") }
+    layers.push(recipe.layers)
     let source = text_of("engine/web/entry.blood.in")?
-        .replace("GAME_WORLD", "${game.space}.${game.name}")
         .replace("MENU_LEND", if menu { "w, _ => screen.show(w.${shown.ui})" } else { "_, _ => {}" })
         .replace("RENDER_LAYERS", layers)
-        .replace("LAYER_KEEP", if menu { "let kept_screen = screen.keep_screen() ?? { wgpu.drop_driver(kept)\n        return 0 }" } else { "" })
-        .replace("LAYER_READ", if menu { "let kept_screen = web.layer<${game.space}.${game.name}>(id, \"screen.Screen\")" } else { "" })
-        .replace("LAYER_DROP", if menu { "screen.drop_screen(kept_screen)" } else { "" })
-        .replace("LAYER_SAVE", if menu { "let _ = web.keep_layer<${game.space}.${game.name}>(id, \"screen.Screen\", kept_screen)" } else { "" })
+        .replace("LAYER_KEEP", recipe.keeps)
+        .replace("LAYER_READ", recipe.reads)
+        .replace("LAYER_DROP", recipe.drops)
+        .replace("LAYER_SAVE", recipe.saves)
+        .replace("GAME_WORLD", "${game.space}.${game.name}")
     let manifest = r#"Package {
     name: "sack_probe"
     entry: "sack_probe.main"
@@ -151,21 +157,23 @@ pub fn web_probe(game: GameAt, whose: Package, caps: str, spatial: bool = false)
     ffi: Ffi { symbols: ["sack_web_*", "sack_wgpu_*"], common: Link { ld_flags: ["--allow-undefined"] } }
 }
 
-"#.replace("CAPS", caps).replace("GAME_DEP", whose.dep()).replace("MENU_DEP", if menu { "Dep { name: \"screen\" }," } else { "" })
+"#.replace("CAPS", caps).replace("GAME_DEP", whose.dep()).replace("MENU_DEP", recipe.deps)
     (manifest, source)
 }
 
 /// A conservative reading of 3D scene construction, including direct writes to the public scene fields.
 pub fn web_space(source: str) -> bool {
     let text = bones(source).replace(" ", "").replace("\t", "").replace("\n", "").replace("\r", "")
-    [".model(", ".day(", "draw_meshes(", ".draws3", ".cards", ".bands", ".puffs", ".sky", "Scene{"].any { word => text.contains(word) }
+    [".model(", ".day(", "draw_meshes(", ".draws3", ".cards", ".bands", ".puffs", ".sky", "draws3:", "cards:", "bands:", "puffs:", "sky:"].any { word => text.contains(word) }
 }
 
 /// Layers whose provide scope contains this entry's platform.play call. Constructor arguments stay with the native entry.
-pub fn web_layers(source: str, main: str = "main") -> Vec<str> {
+pub fn web_layers(source: str, main: str = "main") -> Vec<str> { [name.clone() for (name, _) in web_calls(source, main)] }
+
+fn web_calls(source: str, main: str) -> Vec<(str, str)> {
     let b = bones(source)
     let .Some((call, close, _, _)) = call_in(b, b.find("fn $main(") ?? 0) else { return [] }
-    let out: Vec<str> = []
+    let out: Vec<(str, str)> = []
     let at: u64 = 0
     while at < call {
         let word = b.find_from("provide", at) ?? call
@@ -183,7 +191,9 @@ pub fn web_layers(source: str, main: str = "main") -> Vec<str> {
             while last < end && (in_name(b.byte(last)) || b.byte(last) == '.') { last += 1 }
             if last > first {
                 let name = b[first..last].clone()
-                if !out.contains(name) { out.push(name) }
+                let next = past_room(b, last)
+                let arguments = if next < end && b.byte(next) == '(' { source[next + 1..closed_at(b, next) ?? next + 1].trim() } else { "" }
+                if !out.any({ x => x.0 == name }) { out.push((name, arguments)) }
             }
             first = last
             while first < end && b.byte(first) != ',' {
@@ -196,14 +206,16 @@ pub fn web_layers(source: str, main: str = "main") -> Vec<str> {
     out
 }
 
-priv fn web_entry_layers(folder: str, entry: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+fn web_entry_calls(folder: str, entry: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Stop } {
     for path in package_files(folder)? {
         if !path.ends_with(".blood") || !is_source(path) { continue }
         let text = text_of("$folder/$path")?
-        if text.lines().any({ l => l.trim().replace(";", "") == "namespace ${space(entry)}" }) && bones(text).contains("fn ${short(entry)}(") { return web_layers(text, short(entry)) }
+        if text.lines().any({ l => l.trim().replace(";", "") == "namespace ${space(entry)}" }) && bones(text).contains("fn ${short(entry)}(") { return web_calls(text, short(entry)) }
     }
     []
 }
+
+fn web_entry_layers(folder: str, entry: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } { [name.clone() for (name, _) in web_entry_calls(folder, entry)?] }
 
 priv fn web_spatial(folders: Vec<str>) -> bool needs { std.sys.Fs } fails { Stop } {
     for folder in folders {
