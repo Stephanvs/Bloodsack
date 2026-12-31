@@ -25,6 +25,23 @@ def write_png(path, pixels, filter_kind=0):
 
 
 class Pictures(unittest.TestCase):
+    def test_flat_colour_may_round_one_byte_differently(self):
+        with tempfile.TemporaryDirectory() as folder:
+            reference, other = Path(folder) / 'reference.png', Path(folder) / 'other.png'
+            write_png(reference, [26, 26, 36, 255] * 2)
+            write_png(other, [25, 25, 36, 255] * 2)
+            result = compare(other, reference)
+            self.assertEqual(result['flat_interiors'], {'pixels': 2, 'max_channel_error': 1})
+            self.assertEqual(result['interior']['mean_rgb_error_beyond_flat_rounding'], 0)
+
+    def test_two_bytes_on_one_flat_pixel_fail_even_when_the_average_is_small(self):
+        with tempfile.TemporaryDirectory() as folder:
+            reference, other = Path(folder) / 'reference.png', Path(folder) / 'other.png'
+            write_png(reference, [26, 26, 36, 255] * 2)
+            write_png(other, [24, 26, 36, 255, 26, 26, 36, 255])
+            with self.assertRaisesRegex(ValueError, 'flat interior differs.*2, limit 1'):
+                compare(other, reference)
+
     def test_captures_leave_video_driver_selection_to_the_host_and_the_caller(self):
         for choices in ({}, {'SDL_VIDEO_DRIVER': 'wayland', 'SDL_VIDEODRIVER': 'x11'}):
             with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, choices, clear=True):

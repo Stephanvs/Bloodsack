@@ -21,7 +21,7 @@ Put shaders that only tests use in a file named `*_tests.slang`. They go to `sha
 
 ## Metal preparation
 
-`python3 tools/shaders/metal.py PACKAGE...` optionally emits Slang Metal source into `.scratch/metal`. `--write` updates the generated Blood files before a Mac build, preserving their DXIL, SPIR-V and WGSL. It uses SDL's Metal resource order and keeps each translation refusal in `msl_why`. Normal generation removes these additions, so rerun the step afterwards. No generated Metal data is committed. This path has never run on a Mac; [the preparation page](../../docs/macos.md) lists its limits.
+`python3 tools/shaders/metal.py PACKAGE...` optionally emits Slang Metal source into `.scratch/metal`. `--write` updates the generated Blood files before a Mac build, preserving their DXIL, SPIR-V and WGSL. It uses SDL's Metal resource order and keeps each translation refusal in `msl_why`. Normal generation removes these additions, so rerun the step afterwards. No generated Metal data is committed. The Mac CI runner has compiled and drawn through this path on an Apple Paravirtual device; [the macOS page](../../docs/macos.md) names what has and has not run.
 ## WebGPU
 
 The tool also asks Slang for WGSL and writes it into `engine/wgpu/web_*.blood`.

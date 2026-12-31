@@ -98,9 +98,14 @@ def compare(actual, reference):
     # Take neighbours of a strong colour change too, because rasterisers place coverage differently.
     width, height, rgb = b
     edges = bytearray(width * height)
+    flat = bytearray(width * height)
     for y in range(height):
         for x in range(width):
             i = y * width + x
+            colour = rgb[i * 3:i * 3 + 3]
+            flat[i] = all(rgb[(yy * width + xx) * 3:(yy * width + xx) * 3 + 3] == colour
+                          for yy in range(max(0, y - 1), min(height, y + 2))
+                          for xx in range(max(0, x - 1), min(width, x + 2)))
             for dx, dy in ((1, 0), (0, 1)):
                 nx, ny = x + dx, y + dy
                 if nx >= width or ny >= height:
@@ -113,6 +118,15 @@ def compare(actual, reference):
                             for xx in range(max(0, px - 1), min(width, px + 2)):
                                 edges[yy * width + xx] = 1
     result = {"mean_rgb_error": mean, "pixels_over_12": changed}
+    flat_indices = [i for i in range(width * height) if flat[i] and not edges[i]]
+    flat_error = max((max(differences[i * 3:i * 3 + 3]) for i in flat_indices), default=0)
+    result['flat_interiors'] = {'pixels': len(flat_indices), 'max_channel_error': flat_error}
+    # 0.1 * 255 is the rounding boundary 25.5: Swarm's flat background is (26,26,36) on
+    # Vulkan and (25,25,36) on Metal. Permit one byte only on a uniform 3x3 reference area,
+    # outside the edge band. A two-byte change there still fails, even on one pixel.
+    if flat_error > 1:
+        raise ValueError(f'flat interior differs: largest channel error {flat_error}, limit 1')
+    flat_rounding = sum(sum(differences[i * 3:i * 3 + 3]) for i in flat_indices)
     for region, selected in (("interior", 0), ("edges", 1)):
         indices = [i for i in range(width * height) if edges[i] == selected]
         if not indices:
@@ -120,9 +134,13 @@ def compare(actual, reference):
         error = sum(sum(differences[i * 3:i * 3 + 3]) for i in indices) / (3 * len(indices))
         over = sum(max(differences[i * 3:i * 3 + 3]) > 12 for i in indices) / len(indices)
         result[region] = {"pixels": len(indices), "mean_rgb_error": error, "pixels_over_12": over}
+        checked_error = error
+        if region == 'interior':
+            checked_error -= flat_rounding / (3 * len(indices))
+            result[region]['mean_rgb_error_beyond_flat_rounding'] = checked_error
         mean_limit, fraction_limit = (0.5, 0.001) if region == "interior" else (8.0, 0.10)
-        if error > mean_limit or over > fraction_limit:
-            raise ValueError(f"{region} differs: mean RGB error {error:.4f}, pixels over 12 {over:.4%}")
+        if checked_error > mean_limit or over > fraction_limit:
+            raise ValueError(f"{region} differs: mean RGB error beyond flat rounding {checked_error:.4f}, pixels over 12 {over:.4%}")
     return result
 
 
