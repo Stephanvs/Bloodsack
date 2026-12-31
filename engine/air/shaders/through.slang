@@ -1,7 +1,8 @@
+#include "output.slangh"
 // The share of light that gets through the air from outside, for every height and direction.
 #include "air.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, image, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), image, 0);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -31,5 +32,5 @@ void through_cs(uint3 id : SV_DispatchThreadID)
         soft += m.soft * step;
         dust += m.dust.g * step;
     }
-    image[id.xy] = float4(exp(-soft), exp(-dust * onward(frame)));
+    COMPUTE_STORE(image, id.xy, float4(exp(-soft), exp(-dust * onward(frame))));
 }

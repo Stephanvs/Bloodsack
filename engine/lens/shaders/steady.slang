@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Antialiasing and upscaling over time. Each frame is drawn with its samples shifted by a part of a pixel.
 // This pass moves the result of the last frames to where things are now, drops what no longer fits, and adds
 // the new samples.
@@ -23,8 +24,8 @@ COMPUTE_SAMPLED(Sampler2D, ambient, 4);     // the key of the thing in `a`
 COMPUTE_SAMPLED(Sampler2D, last, 5);
 COMPUTE_SAMPLED(Sampler2D, past, 6);
 COMPUTE_READ(StructuredBuffer<float4>, meter, 7);
-COMPUTE_WRITE(RWTexture2D<float4>, steady, 0);      // light, and how many samples are in it
-COMPUTE_WRITE(RWTexture2D<float4>, past_now, 1);    // depth, key, lock and zone, and the depth of the thin thing they are for
+COMPUTE_OUTPUT_2D(float4, steady, 0, "rgba16f");      // light, and how many samples are in it
+COMPUTE_OUTPUT_2D(float4, past_now, 1, "rgba16f");    // depth, key, lock and zone, and the depth of the thin thing they are for
 
 // The weights of six points for a place `f` after the third of them: the polynomial through all six (Lagrange). A frame
 // that moves reads the past between its pixels, and each such read loses some detail. Halfway between two pixels a ripple
@@ -156,14 +157,14 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
         float3 c = TEXEL(hdr, mine.how.z > 0 ? int2(id.xy) : near, frame.size.zw).rgb;
         float n = mine.how.y;
         if (n > 0) c = lerp(TEXEL(last, id.xy, 1 / out_size).rgb, c, 1 / (n + 1));
-        steady[id.xy] = float4(c, n + 1);
-        past_now[id.xy] = 0;
+        COMPUTE_STORE(steady, id.xy, float4(c, n + 1));
+        COMPUTE_STORE(past_now, id.xy, 0);
         return;
     }
 
     if (mine.how.x == 2) {
-        steady[id.xy] = float4(TEXEL(hdr, near, frame.size.zw).rgb, 1);
-        past_now[id.xy] = 0;
+        COMPUTE_STORE(steady, id.xy, float4(TEXEL(hdr, near, frame.size.zw).rgb, 1));
+        COMPUTE_STORE(past_now, id.xy, 0);
         return;
     }
 
@@ -178,8 +179,8 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
             sum += squeeze(TEXEL(hdr, clamp(int2(x, y), 0, in_size - 1), frame.size.zw).rgb, k) * w.x * w.y;
             count += w.x * w.y;
         }
-        steady[id.xy] = float4(min(unsqueeze(sum / count, k), 60000), 1);
-        past_now[id.xy] = 0;
+        COMPUTE_STORE(steady, id.xy, float4(min(unsqueeze(sum / count, k), 60000), 1));
+        COMPUTE_STORE(past_now, id.xy, 0);
         return;
     }
 
@@ -341,6 +342,6 @@ void steady_cs(uint3 id : SV_DispatchThreadID)
     if (!boxed_in_rgb) result = from_ycc(result);
     result = unsqueeze(max(result, 0), k);
     if (any(isnan(result)) || any(isinf(result))) result = 0;
-    steady[id.xy] = float4(min(result, 60000), n + closest);
-    past_now[id.xy] = float4(max(nearest, 0), key, packed(lock, zone, side), thin);
+    COMPUTE_STORE(steady, id.xy, float4(min(result, 60000), n + closest));
+    COMPUTE_STORE(past_now, id.xy, float4(max(nearest, 0), key, packed(lock, zone, side), thin));
 }

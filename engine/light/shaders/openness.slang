@@ -1,3 +1,4 @@
+#include "output.slangh"
 // How open each surface is, and which way its open side looks: the share of the cosine-weighted half sphere
 // in which nothing stands within a radius. Jimenez, Wu, Pesce and Jarabo, "Practical Realtime Strategies for
 // Accurate Indirect Occlusion", 2016: in a few slices through the view direction the highest horizon to each
@@ -9,7 +10,7 @@ struct Mine { float4 numbers; float4 across; };  // radius, slices, steps, seed;
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, near, 0);
 COMPUTE_SAMPLED(Sampler2D, half_surface, 1);
-COMPUTE_WRITE(RWTexture2D<float4>, open, 0);
+COMPUTE_OUTPUT_2D(float4, open, 0, "rgba16f");
 
 float3 view_place(float2 uv, float d) { return float3((uv.x * 2 - 1) * mine.across.x, (1 - uv.y * 2) * mine.across.y, -1) * d; }
 
@@ -23,9 +24,9 @@ void openness_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     float d = near.SampleLevel((id.xy + 0.5) / size, 0).r;
     float4 g = half_surface.SampleLevel((id.xy + 0.5) / size, 0);
-    if (d > 50000) { open[id.xy] = float4(0, 0, 1, 1); return; }
+    if (d > 50000) { COMPUTE_STORE(open, id.xy, float4(0, 0, 1, 1)); return; }
     // While the camera and the scene stand still, blocks of pixels take turns. An alpha of 0 says that there is nothing new.
-    if (mine.across.z > 0 && ((id.x / 8 + id.y / 8 + uint(mine.numbers.w)) & 1) != 0) { open[id.xy] = 0; return; }
+    if (mine.across.z > 0 && ((id.x / 8 + id.y / 8 + uint(mine.numbers.w)) & 1) != 0) { COMPUTE_STORE(open, id.xy, 0); return; }
     float2 uv = (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw - frame.lens.zw;
     float3 world_n = unfold(g.xy);
     float3 n = mul(frame.to_view, float4(world_n, 0)).xyz;
@@ -81,5 +82,5 @@ void openness_cs(uint3 id : SV_DispatchThreadID)
         way += (v * cos(middle) + side * sin(middle)) * length_n * max(h1 - h0, 0);
     }
     float3 bent = dot(way, way) > 1e-6 ? normalize(mul(transpose((float3x3)frame.to_view), normalize(way))) : world_n;
-    open[id.xy] = float4(fold(bent), saturate(sum / slices), 1);
+    COMPUTE_STORE(open, id.xy, float4(fold(bent), saturate(sum / slices), 1));
 }

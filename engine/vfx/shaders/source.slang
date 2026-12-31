@@ -1,3 +1,4 @@
+#include "output.slangh"
 // The light of the column along a ray. Cards keep their own extinction and sample this projected source.
 #include "sdl.slangh"
 #include "show.slang"
@@ -8,7 +9,7 @@ COMPUTE_SAMPLED(Sampler2D, cloud_map, 2);
 COMPUTE_SAMPLED(Sampler2D, shadow_map, 3);
 COMPUTE_READ(StructuredBuffer<uint>, puffs, 4);
 COMPUTE_READ(StructuredBuffer<uint>, lamps, 5);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, projected, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), projected, 0);
 #include "light.slang"
 float unsorted(uint u) { return asfloat((u & 0x80000000u) != 0 ? u & 0x7fffffffu : ~u); }
 
@@ -29,7 +30,7 @@ void smoke_source_cs(uint3 id : SV_DispatchThreadID)
     float3 enter = min(a, b), leave = max(a, b);
     float start = max(max(enter.x, max(enter.y, enter.z)), 0);
     float end = min(leave.x, min(leave.y, leave.z));
-    if (end <= start || any(uint3(puffs[7], puffs[8], puffs[9]) == 0)) { projected[id.xy] = 0; return; }
+    if (end <= start || any(uint3(puffs[7], puffs[8], puffs[9]) == 0)) { COMPUTE_STORE(projected, id.xy, 0); return; }
     float3 around = show.smoke_sky.w > 0 ? show.smoke_sky.rgb : (show.sky.rgb + show.ground.rgb) * 0.5;
     float3 light = 0;
     float left = 1;
@@ -57,5 +58,5 @@ void smoke_source_cs(uint3 id : SV_DispatchThreadID)
         left *= kept;
         if (left < 1e-5) break;
     }
-    projected[id.xy] = float4(light, 1 - left);
+    COMPUTE_STORE(projected, id.xy, float4(light, 1 - left));
 }

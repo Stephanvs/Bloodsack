@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Marches through the clouds for a quarter of the screen's pixels in each direction.
 #include "cloud_shapes.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
@@ -10,8 +11,8 @@ COMPUTE_SAMPLED(Sampler2D, again, 5);
 COMPUTE_SAMPLED(Sampler3D, haze, 6);
 COMPUTE_SAMPLED(Sampler3D, haze_through, 7);
 COMPUTE_SAMPLED(Sampler2D, shade, 8);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, light, 0);
-COMPUTE_WRITE([vk::image_format("r32f")] RWTexture2D<float>, far, 1);
+COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), light, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float, "r32f"), far, 1);
 
 // So many short steps make a long one.
 static const uint SHORT = 5;
@@ -52,8 +53,8 @@ void cloud_trace_cs(uint3 id : SV_DispatchThreadID)
     }
     if (behind <= range.x) range.y = 0;
     else range.y = min(range.y, behind);
-    light[id.xy] = float4(0, 0, 0, 1);
-    far[id.xy] = 1000;
+    COMPUTE_STORE(light, id.xy, float4(0, 0, 0, 1));
+    COMPUTE_STORE(far, id.xy, 1000);
     if (range.y <= range.x) return;
 
     float3 way = frame.sun_way();
@@ -141,6 +142,6 @@ void cloud_trace_cs(uint3 id : SV_DispatchThreadID)
     Seen h;
     if (frame.sun.w > 0) h = march_air(frame, through, again, shade, eye, dir, 0, reach, 16);
     else h = haze_to(frame, haze, haze_through, uv, reach);
-    light[id.xy] = float4(min(h.light * (1 - left) + h.through * sum, 60000), left);
-    far[id.xy] = reach / 1000;
+    COMPUTE_STORE(light, id.xy, float4(min(h.light * (1 - left) + h.through * sum, 60000), left));
+    COMPUTE_STORE(far, id.xy, reach / 1000);
 }

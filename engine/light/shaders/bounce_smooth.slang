@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Blurs light over a surface, wider with each run and less where much is known: Dammertz and others,
 // "Edge-Avoiding A-Trous Wavelet Transform for fast Global Illumination Filtering", 2010, with the brightness
 // limits of Schied and others, "Spatiotemporal Variance-Guided Filtering", 2017.
@@ -10,7 +11,7 @@ COMPUTE_SAMPLED(Sampler2D, near, 0);
 COMPUTE_SAMPLED(Sampler2D, half_surface, 1);
 COMPUTE_SAMPLED(Sampler2D, source, 2);     // light, and how many frames are in it or, later, its spread
 COMPUTE_SAMPLED(Sampler2D, quick, 3);
-COMPUTE_WRITE(RWTexture2D<float4>, smoother, 0);
+COMPUTE_OUTPUT_2D(float4, smoother, 0, "rgba16f");
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -19,7 +20,7 @@ void bounce_smooth_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = (id.xy + 0.5) / size;
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000) { smoother[id.xy] = 0; return; }
+    if (d > 50000) { COMPUTE_STORE(smoother, id.xy, 0); return; }
     int step_ = int(mine.numbers.x);
     bool first = mine.numbers.y > 0;
     float4 here = source.SampleLevel(at, 0);
@@ -71,5 +72,5 @@ void bounce_smooth_cs(uint3 id : SV_DispatchThreadID)
             whole += w;
         }
     }
-    smoother[id.xy] = float4(sum / whole, sqrt(spreads) / whole);
+    COMPUTE_STORE(smoother, id.xy, float4(sum / whole, sqrt(spreads) / whole));
 }

@@ -1,11 +1,12 @@
+#include "output.slangh"
 // Builds clouds with four times the pixels that were marched, from this frame and the ones before.
 #include "air.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, far, 1);
 COMPUTE_SAMPLED(Sampler2D, before, 2);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, kept, 0);
-COMPUTE_WRITE([vk::image_format("r32f")] RWTexture2D<float>, kept_far, 1);
+COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), kept, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float, "r32f"), kept_far, 1);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -29,7 +30,7 @@ void cloud_keep_cs(uint3 id : SV_DispatchThreadID)
         // The nearest cloud around decides how the pixel moves, so edges move with their cloud.
         distance = min(distance, far.SampleLevel(texel(q, small), 0).r);
     }
-    kept_far[id.xy] = distance;
+    COMPUTE_STORE(kept_far, id.xy, distance);
     if (frame.old_eye.w > 0)
     {
         float2 uv = (id.xy + 0.5) / size;
@@ -49,5 +50,5 @@ void cloud_keep_cs(uint3 id : SV_DispatchThreadID)
             if (all(isfinite(was))) found = lerp(found, was, fresh ? frame.cloud_more.w * 0.92 : frame.cloud_more.w);
         }
     }
-    kept[id.xy] = max(found, 0);
+    COMPUTE_STORE(kept, id.xy, max(found, 0));
 }

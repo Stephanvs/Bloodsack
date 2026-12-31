@@ -1,0 +1,67 @@
+namespace wgpu_check
+
+priv fn keep_anchor() -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex(0) }
+priv fn drop_anchor(move held: std.sync.Shared<std.sync.Mutex<u64>>) { std.sync.Shared.release_mutex(move held) }
+
+/// A pair of half-floats written by compute and kept across resizes and scale changes.
+priv layer PairTexture(wide: bool): render.Passes needs { render.Passes, gpu.Driver } {
+    let anchor: std.sync.Shared<std.sync.Mutex<u64>> = keep_anchor();
+    defer drop_anchor(move anchor);
+    fn list(mut plan: render.Plan) {
+        plan.scale = if plan.time > 0.5 { 0.5 } else { 1.0 }
+        render.Passes.list(mut plan)
+        plan.pass("half-float pair", at: .Lens, by: .Compute, reads: ["pair.last"], makes: [render.Make { name: "pair", format: .Rg16Float, keep: true }, render.Make { name: "anchor", bytes: 16 }])
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if f.name != "half-float pair" { return render.Passes.run(mut g, mut c, mut f)? }
+        let id = f.buffer("anchor").id()
+        std.sync.Shared.with_mutex(anchor) { mut previous =>
+            // Scaling keeps fixed-size resources. A failed rescale that rebuilt the whole plan would replace this buffer.
+            if f.view.time == 1.0 { assert previous == id }
+            previous = id
+        }
+        let t = f.texture("pair")
+        let last = f.texture("pair.last")
+        let format: gpu.Format = if wide { .Rgba16Float } else { .Rg16Float }
+        assert t.format == format && last.format == format
+        assert t.width == f.view.width && t.height == f.view.height && last.width == t.width && last.height == t.height
+        if wide {
+            f.compute(mut g, mut c, .{}) { gpu.Shader {
+                name: "pair_cs", stage: .Compute, dxil: [], spirv: [], write_textures: 1, threads: [1, 1, 1]
+                wgsl: "@group(1) @binding(0) var out: texture_storage_2d<rgba16float, write>; @compute @workgroup_size(1) fn pair_cs(@builtin(global_invocation_id) p: vec3<u32>) { textureStore(out, p.xy, vec4<f32>(0.25, 0.5, 0.0, 1.0)); }"
+            } }?
+        }
+    }
+}
+
+test "RG16 compute textures widen physically when required and keep their format after rescale" {
+    provide { platform.Plain, wgpu.Backend, PairTexture(true) } {
+        let g = wgpu.open()?
+        defer g.close()
+        assert !g.supports(.Rg16Float, gpu.TextureUse { sampled: true, compute_write: true })
+        let r = render.Renderer.open(mut g)?
+        defer r.close(g)
+        for (width, height, time) in [(48u32, 32u32, 0.0f32), (48, 32, 1.0), (64, 40, 0.0)] {
+            r.time = time
+            let _ = r.snapshot(mut g, sack.Scene.new(), width, height)?
+            let .Some(t) = r.texture("pair") else { assert false; return }
+            assert t.format == .Rgba16Float
+            let bytes = g.read_texture(t)?
+            assert bytes.len() == t.width.to_u64() * t.height.to_u64() * 8
+            for at in 0..t.width.to_u64() * t.height.to_u64() { assert bytes[at * 8..at * 8 + 4].to_vec() == [0, 52, 0, 56] }
+            assert r.problems().is_empty()
+        }
+    }
+    provide { gpu.Sim, render.Engine, PairTexture(false) } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        defer r.close(g)
+        for time in [0.0f32, 1.0, 0.0] {
+            r.time = time
+            let _ = r.snapshot(mut g, sack.Scene.new(), 48, 32)?
+            let .Some(t) = r.texture("pair") else { assert false; return }
+            assert t.format == .Rg16Float && r.problems().is_empty()
+        }
+    }
+}

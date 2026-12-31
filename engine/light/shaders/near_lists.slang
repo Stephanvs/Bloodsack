@@ -1,3 +1,4 @@
+#include "atomic.slangh"
 // The lamps of each tile that may reach a surface in it. `lists.slang` keeps those that reach anything behind the
 // tile, for fog and particles. This takes out the ones that end before the surfaces or begin behind them: Harada,
 // "A 2.5D Culling for Forward+", 2012.
@@ -11,9 +12,9 @@ COMPUTE_READ(StructuredBuffer<Light>, lamps, 1);
 COMPUTE_READ(StructuredBuffer<uint>, bits, 2);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, near_bits, 0);
 
-groupshared uint nearest;    // distances as bits, which sort as the numbers do
-groupshared uint farthest;
-groupshared uint filled;     // which of 32 steps between them hold a surface
+groupshared ATOMIC_UINT nearest;    // distances as bits, which sort as the numbers do
+groupshared ATOMIC_UINT farthest;
+groupshared ATOMIC_UINT filled;     // which of 32 steps between them hold a surface
 
 uint step_in(float d, float low, float high) { return min(uint((d - low) / max(high - low, 1e-6) * 32), 31); }
 
@@ -26,10 +27,10 @@ void near_lists_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
     GroupMemoryBarrierWithGroupSync();
     float raw = any(id.xy >= uint2(frame.size.xy)) ? 0 : texel(depth, id.xy, frame.size.zw).r;
     float d = raw > 0 ? view_distance(frame, raw) : 0;
-    if (raw > 0) { InterlockedMin(nearest, asuint(d)); InterlockedMax(farthest, asuint(d)); }
+    if (raw > 0) { ATOMIC_MIN(nearest, asuint(d)); ATOMIC_MAX(farthest, asuint(d)); }
     GroupMemoryBarrierWithGroupSync();
-    float low = asfloat(nearest), high = asfloat(farthest);
-    if (raw > 0) InterlockedOr(filled, 1u << step_in(d, low, high));
+    float low = asfloat(ATOMIC_LOAD(nearest)), high = asfloat(ATOMIC_LOAD(farthest));
+    if (raw > 0) ATOMIC_OR(filled, 1u << step_in(d, low, high));
     GroupMemoryBarrierWithGroupSync();
 
     float4 slope = tile_slope(frame, mine.across.xy, group.xy);
@@ -52,7 +53,7 @@ void near_lists_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uin
                 reaches = dot(off, off) < r * r;
                 if (reaches) {
                     uint from_ = step_in(max(c.z - r, low), low, high), to = step_in(clamp(c.z + r, low, high), low, high);
-                    reaches = (filled & ((0xFFFFFFFFu >> (31 - to)) & (0xFFFFFFFFu << from_))) != 0;
+                    reaches = (ATOMIC_LOAD(filled) & ((0xFFFFFFFFu >> (31 - to)) & (0xFFFFFFFFu << from_))) != 0;
                 }
             }
             if (reaches) found |= 1u << k;

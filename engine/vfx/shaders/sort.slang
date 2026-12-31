@@ -1,6 +1,7 @@
 // Sorts pairs of a key and a number, four bits of the key at a time, the lowest first. Equal keys keep
 // their order. Counting and scattering work on blocks of 512 pairs.
 #include "sdl.slangh"
+#include "atomic.slangh"
 
 struct Sorting { uint shift; uint counts_at; uint sums_at; uint unused; };
 COMPUTE_UNIFORM(Sorting, s, 0);
@@ -11,7 +12,7 @@ COMPUTE_WRITE(RWStructuredBuffer<uint2>, to, 3);
 
 uint digit(uint key) { return (key >> s.shift) & 15; }
 
-groupshared uint bins[16];
+groupshared ATOMIC_UINT bins[16];
 
 [shader("compute")]
 [numthreads(128, 1, 1)]
@@ -23,10 +24,10 @@ void count_digits_cs(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     [unroll] for (uint i = 0; i < 4; i++)
     {
         uint at = group.x * 512 + t * 4 + i;
-        if (at < n) InterlockedAdd(bins[digit(from[at].x)], 1);
+        if (at < n) ATOMIC_ADD(bins[digit(from[at].x)], 1);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (t < 16) work[s.counts_at + t * tally[2] + group.x] = bins[t];
+    if (t < 16) work[s.counts_at + t * tally[2] + group.x] = ATOMIC_LOAD(bins[t]);
 }
 
 // For each thread, how many of each digit its four pairs hold, two counts in a word.

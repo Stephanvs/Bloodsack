@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Works out the film once for every colour. The picture then takes one read of this table a pixel, however
 // much a look changes.
 #include "pass.slangh"
@@ -6,7 +7,7 @@ COMPUTE_FRAME;
 struct Mine { Grade grade; float4 table; };     // the share of the game's own table, and its side
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler3D, own, 0);
-COMPUTE_WRITE(RWTexture3D<float4>, film, 0);
+COMPUTE_OUTPUT_3D(float4, film, 0, "rgba16f");
 
 [shader("compute")]
 [numthreads(4, 4, 4)]
@@ -23,5 +24,5 @@ void grade_cs(uint3 id : SV_DispatchThreadID)
         c = lerp(c, from_srgb(saturate(graded)) * peak, mine.table.x);
     }
     // Coded as the screen codes it, so that what lies between two steps is right in the dark as well.
-    film[id] = float4(to_srgb(c), 1);
+    COMPUTE_STORE(film, id, float4(to_srgb(c), 1));
 }

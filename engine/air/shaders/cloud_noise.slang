@@ -1,8 +1,9 @@
+#include "output.slangh"
 // The shapes of clouds, made once: noise that repeats without a seam.
 #include "air.slang"
 struct What { uint size; uint unused0; uint unused1; uint unused2; };
 COMPUTE_UNIFORM(What, what, 0);
-COMPUTE_WRITE([vk::image_format("rgba8")] RWTexture3D<float4>, volume, 0);
+COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba8"), volume, 0);
 
 uint mix_bits(uint3 p)
 {
@@ -65,7 +66,7 @@ void cloud_shape_cs(uint3 id : SV_DispatchThreadID)
     soft = saturate(soft * 1.1 + 0.5);
     float round = puffs(p, 4);
     float both = round + soft * (1 - round);
-    volume[id] = float4(stretch(both, (1 - puffs(p, 8)) * 0.55 + 0.05, 1), soft, round, 1);
+    COMPUTE_STORE(volume, id, float4(stretch(both, (1 - puffs(p, 8)) * 0.55 + 0.05, 1), soft, round, 1));
 }
 
 // r: the small billows that eat into the edges.
@@ -74,7 +75,7 @@ void cloud_shape_cs(uint3 id : SV_DispatchThreadID)
 void cloud_detail_cs(uint3 id : SV_DispatchThreadID)
 {
     float3 p = (id + 0.5) / what.size;
-    volume[id] = float4(puffs(p, 4), 0, 0, 1);
+    COMPUTE_STORE(volume, id, float4(puffs(p, 4), 0, 0, 1));
 }
 
 // One slice. r: where clouds gather, spread evenly from 0 to 1. g: how tall they grow.
@@ -92,5 +93,5 @@ void cloud_weather_cs(uint3 id : SV_DispatchThreadID)
     // The sum is bell-shaped, and this S-curve makes every value about as common as any other.
     float even = 1 / (1 + exp(-sum * 13));
     float tall = saturate(gradient(p + 0.37, 9) * 1.2 + 0.5);
-    volume[uint3(id.xy, 0)] = float4(even, tall, 0, 1);
+    COMPUTE_STORE(volume, uint3(id.xy, 0), float4(even, tall, 0, 1));
 }

@@ -1,10 +1,11 @@
+#include "output.slangh"
 // How far light gets from each place of a lamp, along 2048 ways, and how far the first thing there reaches.
 #include "cells.slangh"
 #include "row.slangh"
 COMPUTE_SAMPLED(Sampler2D, casters, 0);
 COMPUTE_READ(StructuredBuffer<uint>, bits, 1);
 COMPUTE_READ(StructuredBuffer<Row>, rows, 2);
-COMPUTE_WRITE(RWTexture2D<float2>, ways, 0);
+COMPUTE_OUTPUT_2D(float2, ways, 0, "rg32f");
 COMPUTE_FRAME;
 COMPUTE_UNIFORM(Space, space, 1);
 #include "march.slangh"
@@ -32,5 +33,5 @@ void ways_cs(uint3 id : SV_DispatchThreadID)
         if (x >= r.front || x - leave > r.gap) break;
         if (solid_at(r, r.at + toward * x) >= 0.5) leave = x;
     }
-    ways[id.xy] = float2(enter, leave);
+    COMPUTE_STORE(ways, id.xy, float2(enter, leave));
 }

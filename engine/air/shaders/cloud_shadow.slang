@@ -1,10 +1,11 @@
+#include "output.slangh"
 // The share of the sun's light that gets through the clouds, for places on the plane y = 0.
 #include "cloud_shapes.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler3D, shape, 0);
 COMPUTE_SAMPLED(Sampler3D, detail, 1);
 COMPUTE_SAMPLED(Sampler3D, weather, 2);
-COMPUTE_WRITE([vk::image_format("r32f")] RWTexture2D<float>, map, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float, "r32f"), map, 0);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -21,5 +22,5 @@ void cloud_shadow_cs(uint3 id : SV_DispatchThreadID)
         float unused = 0;
         depth += cloud_at(frame, shape, detail, weather, at + way * (from + (i + 0.5) * step), false, 47, unused) * step;
     }
-    map[id.xy] = exp(-depth);
+    COMPUTE_STORE(map, id.xy, exp(-depth));
 }

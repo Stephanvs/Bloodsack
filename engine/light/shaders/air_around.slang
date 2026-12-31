@@ -1,3 +1,4 @@
+#include "output.slangh"
 // The light that gets to points in the air before the camera, for fog: the sky as far as they see it, and what walls send back.
 #include "field.slangh"
 #include "veil.slangh"
@@ -8,7 +9,7 @@ COMPUTE_SAMPLED(Sampler2D, field_map, 0);
 COMPUTE_SAMPLED(Sampler2D, reach_map, 1);
 COMPUTE_SAMPLED(Sampler2D, environment, 2);
 COMPUTE_SAMPLED(Sampler2D, depth, 3);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, around, 0);
+COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), around, 0);
 
 [shader("compute")]
 [numthreads(4, 4, 4)]
@@ -27,5 +28,5 @@ void air_around_cs(uint3 id : SV_DispatchThreadID)
     // There is no surface here whose front could be asked for, so the points of the field are asked almost from the place itself. A
     // step to one side could be a step through the wall.
     [loop] for (uint k = 0; k < 4; k++) sum += field_light(mine.field, field_map, reach_map, environment, at, WAYS[k] * 0.1, WAYS[k], 0);
-    around[id] = float4(min(sum * 0.25 * frame.expose.x, 60000), 1);
+    COMPUTE_STORE(around, id, float4(min(sum * 0.25 * frame.expose.x, 60000), 1));
 }

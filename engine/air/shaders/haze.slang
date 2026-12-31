@@ -1,11 +1,12 @@
+#include "output.slangh"
 // The haze from the reach of the fog grid to every place in view, up to `forward.w` metres further.
 #include "air.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, through, 0);
 COMPUTE_SAMPLED(Sampler2D, again, 1);
 COMPUTE_SAMPLED(Sampler2D, shade, 2);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, light, 0);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, left, 1);
+COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), light, 0);
+COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), left, 1);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -31,7 +32,7 @@ void haze_cs(uint3 id : SV_DispatchThreadID)
             add_step(s, air_source(frame, through, again, at, dir, h, m, below_clouds(frame, shade, at, h)), m, b - a);
         }
         from = to;
-        light[uint3(id.xy, z)] = float4(s.light, 1);
-        left[uint3(id.xy, z)] = float4(s.through, 1);
+        COMPUTE_STORE(light, uint3(id.xy, z), float4(s.light, 1));
+        COMPUTE_STORE(left, uint3(id.xy, z), float4(s.through, 1));
     }
 }

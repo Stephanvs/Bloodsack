@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Each pixel that has cast a ray looks at the samples of some neighbours, takes one by its worth here, and asks with a ray
 // whether it can see it. If not, it stays with its own.
 #include "trace.slangh"
@@ -15,10 +16,10 @@ COMPUTE_READ(StructuredBuffer<Thing>, things, 6);
 COMPUTE_READ(StructuredBuffer<Held>, held, 7);
 struct Mine { float4 numbers; };  // half-size pixels that share a ray, across
 COMPUTE_UNIFORM(Mine, mine, 1);
-COMPUTE_WRITE(RWTexture2D<float4>, bounce, 0);
-COMPUTE_WRITE(RWTexture2D<float4>, gloss, 1);   // what a rough surface mirrors of the same light, and how far off that is, or -1 for nothing new
+COMPUTE_OUTPUT_2D(float4, bounce, 0, "rgba16f");
+COMPUTE_OUTPUT_2D(float4, gloss, 1, "rgba16f");   // what a rough surface mirrors of the same light, and how far off that is, or -1 for nothing new
 // How much brighter the highlight of the pixel's sample is, seen from here, than from where the eye was a frame ago, and how bright it is.
-COMPUTE_WRITE(RWTexture2D<float2>, turns, 2);
+COMPUTE_OUTPUT_2D(float2, turns, 2, "rgba16f");
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -28,9 +29,9 @@ void bounce_share_cs(uint3 id : SV_DispatchThreadID)
     uint2 size = uint2(ceil(frame.size.xy * 0.5)), squares = (size + every - 1) / every;
     uint2 pixel = min(shares_with(id.xy, every, frame_no), size - 1);
     float2 at = (pixel + 0.5) / size;
-    turns[id.xy] = 0;
+    COMPUTE_STORE(turns, id.xy, 0);
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000 || any(id.xy >= squares)) { bounce[id.xy] = float4(0, 0, 0, -1); gloss[id.xy] = float4(0, 0, 0, -1); return; }
+    if (d > 50000 || any(id.xy >= squares)) { COMPUTE_STORE(bounce, id.xy, float4(0, 0, 0, -1)); COMPUTE_STORE(gloss, id.xy, float4(0, 0, 0, -1)); return; }
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
     float3 p = world_from(frame, (float2(stands_for(pixel, frame.size.xy)) + 0.5) * frame.size.zw, d);
     uint seed = scramble(id.x + id.y * 4099 + frame_no * 7919 + 77);
@@ -47,9 +48,9 @@ void bounce_share_cs(uint3 id : SV_DispatchThreadID)
     // in each frame, also where the work is done in turns.
     float3 own_way = normalize(own.at - p);
     float own_light = luminance(light_of(own)), own_shine = own_light * gloss_toward(g, own_way);
-    if (own.weight < 1e9) turns[id.xy] = clamp(float2(own_shine - own_light * gloss_toward(last, own_way), own_shine) * own.weight, -60000, 60000);
+    if (own.weight < 1e9) COMPUTE_STORE(turns, id.xy, clamp(float2(own_shine - own_light * gloss_toward(last, own_way), own_shine) * own.weight, -60000, 60000));
     // No new ray, so nothing new to add to the mean.
-    if ((own.marks & OLD) != 0) { bounce[id.xy] = float4(0, 0, 0, -1); gloss[id.xy] = float4(0, 0, 0, -1); return; }
+    if ((own.marks & OLD) != 0) { COMPUTE_STORE(bounce, id.xy, float4(0, 0, 0, -1)); COMPUTE_STORE(gloss, id.xy, float4(0, 0, 0, -1)); return; }
     Held best = own;
     float own_worth = worth(own, p, n);
     float rays = rays_of(own);
@@ -104,7 +105,7 @@ void bounce_share_cs(uint3 id : SV_DispatchThreadID)
     float3 to = best.at - p;
     float far = length(to);
     float3 light = light_of(best) * saturate(dot(n, to / max(far, 1e-6))) / PI * weight;
-    bounce[id.xy] = float4(min(light, 1000), far);
+    COMPUTE_STORE(bounce, id.xy, float4(min(light, 1000), far));
     // All samples together say how bright it is, and the drawn one its colour and whether anything stands before it.
     float bright = shines / max(rays, 1);
     if (foreign) {
@@ -118,5 +119,5 @@ void bounce_share_cs(uint3 id : SV_DispatchThreadID)
     }
     far = length(shine.at - p);
     float3 color = light_of(shine) / max(luminance(light_of(shine)), 1e-9);
-    gloss[id.xy] = float4(min(color * bright, 1000), min(far, 50));
+    COMPUTE_STORE(gloss, id.xy, float4(min(color * bright, 1000), min(far, 50)));
 }

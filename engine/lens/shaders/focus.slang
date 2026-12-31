@@ -1,3 +1,4 @@
+#include "output.slangh"
 // The blur of a lens that is focused on one distance. Each place gathers light from a disc around it: from every
 // place whose own circle reaches this far. The loop follows Gustafsson, "Bokeh depth of field in a single pass", 2018.
 #include "pass.slangh"
@@ -8,7 +9,7 @@ COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, soft, 1);
 COMPUTE_SAMPLED(Sampler2D, depth, 2);
-COMPUTE_WRITE(RWTexture2D<float4>, focused, 0);
+COMPUTE_OUTPUT_2D(float4, focused, 0, "rgba16f");
 
 static const int TAPS = 48;
 
@@ -42,5 +43,5 @@ void focus_cs(uint3 id : SV_DispatchThreadID)
     }
     float blur = max(smoothstep(0.7, 2, abs(own)), saturate(reached));
     float3 c = weights > 0 ? lerp(sharp, sum / weights, blur) : sharp;
-    focused[id.xy] = float4(c, 1);
+    COMPUTE_STORE(focused, id.xy, float4(c, 1));
 }

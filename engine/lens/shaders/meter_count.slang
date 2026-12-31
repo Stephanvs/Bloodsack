@@ -1,9 +1,10 @@
+#include "atomic.slangh"
 // Counts how much of the picture has which brightness, in 128 steps from 2^-14 to 2^18.
 #include "pass.slangh"
 #include "color.slangh"
 COMPUTE_FRAME;
 COMPUTE_SAMPLED(Sampler2D, hdr, 0);
-COMPUTE_WRITE(RWStructuredBuffer<uint>, counts, 0);
+COMPUTE_WRITE(RWStructuredBuffer<ATOMIC_UINT>, counts, 0);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -18,5 +19,5 @@ void meter_count_cs(uint3 id : SV_DispatchThreadID)
     float2 d = (p + 0.5) * frame.size.zw * 2 - 1;
     uint share = uint(4.5 - 3 * saturate(dot(d, d) * 0.5));
     uint at = uint(clamp((log2(max(l, 1e-6)) + 14) * 4, 0, 127));
-    InterlockedAdd(counts[at], share);
+    ATOMIC_ADD(counts[at], share);
 }

@@ -1,3 +1,4 @@
+#include "output.slangh"
 // The light of the sky from every direction and for every roughness, in the layout that `sky.slangh` of `engine/render`
 // reads: eight squares of 64 texels, seven of rising roughness and one of even light. It has no sun and no moon in it, because
 // those light things as lamps do.
@@ -11,7 +12,7 @@ struct Mine
 };
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, view, 0);
-COMPUTE_WRITE(RWTexture2D<float4>, environment, 0);
+COMPUTE_OUTPUT_2D(float4, environment, 0, "rgba16f");
 
 static const uint TILES = 8;
 static const float SIDE = 64;
@@ -74,5 +75,5 @@ void around_cs(uint3 id : SV_DispatchThreadID)
         weight += nl;
     }
     // The renderer multiplies it by the exposure, and this frame's numbers have that already.
-    environment[id.xy] = float4(sum / max(weight, 0.0001) * mine.night.w / frame.sun_light.w, 1);
+    COMPUTE_STORE(environment, id.xy, float4(sum / max(weight, 0.0001) * mine.night.w / frame.sun_light.w, 1));
 }

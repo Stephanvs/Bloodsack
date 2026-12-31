@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Makes one steady picture of the rays: those of the neighbours that lie on the same surface, and those of the
 // last frames.
 #include "pass.slangh"
@@ -9,7 +10,7 @@ COMPUTE_SAMPLED(Sampler2D, surface, 2);
 COMPUTE_SAMPLED(Sampler2D, motion, 3);
 COMPUTE_SAMPLED(Sampler2D, last, 4);
 COMPUTE_SAMPLED(Sampler2D, past, 5);        // the depth of the last frame in its first number: `steady.slang`
-COMPUTE_WRITE(RWTexture2D<float4>, mirror, 0);
+COMPUTE_OUTPUT_2D(float4, mirror, 0, "rgba16f");
 struct Mine { float4 seen; };                // the frames in a row that have shown this place
 COMPUTE_UNIFORM(Mine, mine, 1);
 
@@ -31,7 +32,7 @@ void mirror_cs(uint3 id : SV_DispatchThreadID)
     int2 p = min(int2(id.xy) * 2, int2(frame.size.xy) - 1);
     float d = TEXEL(depth, p, frame.size.zw).r;
     float4 s = TEXEL(surface, p, frame.size.zw);
-    mirror[id.xy] = 0;
+    COMPUTE_STORE(mirror, id.xy, 0);
     if (d <= 0 || s.z > 0.8) return;
     float3 n = unfold(s.xy);
     // A smooth mirror needs no neighbours, and would only lose its edges to them.
@@ -88,5 +89,5 @@ void mirror_cs(uint3 id : SV_DispatchThreadID)
         }
     }
     now.rgb /= max(1 - luminance(now.rgb) * squeeze, 0.001);
-    mirror[id.xy] = now;
+    COMPUTE_STORE(mirror, id.xy, now);
 }

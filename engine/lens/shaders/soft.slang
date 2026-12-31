@@ -1,3 +1,4 @@
+#include "output.slangh"
 // How blurred each place is, and a half-size picture to blur.
 #include "pass.slangh"
 #include "color.slangh"
@@ -6,7 +7,7 @@ struct Mine { float4 lens; };   // metres to what is sharp, the blur at infinity
 COMPUTE_UNIFORM(Mine, mine, 1);
 COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, depth, 1);
-COMPUTE_WRITE(RWTexture2D<float4>, soft, 0);    // light, and the radius in pixels of the picture: below 0 in front
+COMPUTE_OUTPUT_2D(float4, soft, 0, "rgba16f");    // light, and the radius in pixels of the picture: below 0 in front
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -27,5 +28,5 @@ void soft_cs(uint3 id : SV_DispatchThreadID)
         sum += float4(c * w, w);
         if (abs(r) > abs(radius) || i == 0) radius = r;
     }
-    soft[id.xy] = float4(sum.rgb / sum.w, radius);
+    COMPUTE_STORE(soft, id.xy, float4(sum.rgb / sum.w, radius));
 }

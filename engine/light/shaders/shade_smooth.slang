@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Blurs the share of light that arrives over a surface, as far as the rays leave it uncertain. An edge that they agree on stays
 // sharp. The method is that of `bounce_smooth.slang`.
 #include "common.slangh"
@@ -10,8 +11,8 @@ COMPUTE_SAMPLED(Sampler2D, half_surface, 1);
 COMPUTE_SAMPLED(Sampler2D, source, 2);     // the share, and how many frames are in it or, later, how uncertain it is
 COMPUTE_SAMPLED(Sampler2D, lamps, 3);
 COMPUTE_SAMPLED(Sampler2D, shine, 4);      // the share of the highlights, and its mean square or, later, how uncertain it is
-COMPUTE_WRITE(RWTexture2D<float4>, smoother, 0);   // the last run ends with the share of the highlights in place of the uncertainty
-COMPUTE_WRITE(RWTexture2D<float2>, smoother_shine, 1);
+COMPUTE_OUTPUT_2D(float4, smoother, 0, "rgba16f");   // the last run ends with the share of the highlights in place of the uncertainty
+COMPUTE_OUTPUT_2D(float2, smoother_shine, 1, "rgba16f");
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -20,7 +21,7 @@ void shade_smooth_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = (id.xy + 0.5) / size;
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000) { smoother[id.xy] = float4(1, 1, 1, 0); smoother_shine[id.xy] = float2(1, 0); return; }
+    if (d > 50000) { COMPUTE_STORE(smoother, id.xy, float4(1, 1, 1, 0)); COMPUTE_STORE(smoother_shine, id.xy, float2(1, 0)); return; }
     bool first = mine.numbers.y > 0;
     int step_ = int(mine.numbers.x);
     float4 here = source.SampleLevel(at, 0);
@@ -79,6 +80,6 @@ void shade_smooth_cs(uint3 id : SV_DispatchThreadID)
             whole += w;
         }
     }
-    smoother_shine[id.xy] = float2(shine_sum, sqrt(shine_spreads)) / shine_whole;
-    smoother[id.xy] = float4(sum / whole, mine.numbers.z > 0 ? shine_sum / shine_whole : sqrt(spreads) / whole);
+    COMPUTE_STORE(smoother_shine, id.xy, float2(shine_sum, sqrt(shine_spreads)) / shine_whole);
+    COMPUTE_STORE(smoother, id.xy, float4(sum / whole, mine.numbers.z > 0 ? shine_sum / shine_whole : sqrt(spreads) / whole));
 }

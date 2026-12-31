@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Blurs what rough surfaces mirror, as `bounce_smooth.slang` does the dull light.
 #include "common.slangh"
 
@@ -8,7 +9,7 @@ COMPUTE_SAMPLED(Sampler2D, near, 0);
 COMPUTE_SAMPLED(Sampler2D, half_surface, 1);
 COMPUTE_SAMPLED(Sampler2D, source, 2);     // light, and how many frames are in it or, later, its spread
 COMPUTE_SAMPLED(Sampler2D, held, 3);       // its alpha says how far off the mirrored things are
-COMPUTE_WRITE(RWTexture2D<float4>, smoother, 0);
+COMPUTE_OUTPUT_2D(float4, smoother, 0, "rgba16f");
 
 // The part of the way to a mirrored thing over which its light may be smoothed, for a roughness of 1.
 static const float WIDE = 0.22;
@@ -21,7 +22,7 @@ void gloss_smooth_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = (id.xy + 0.5) / size;
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000) { smoother[id.xy] = 0; return; }
+    if (d > 50000) { COMPUTE_STORE(smoother, id.xy, 0); return; }
     float4 here = source.SampleLevel(at, 0), own = half_surface.SampleLevel(at, 0);
     float3 n = unfold(own.xy);
     float3 p = world_from(frame, (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw, d);
@@ -65,5 +66,5 @@ void gloss_smooth_cs(uint3 id : SV_DispatchThreadID)
         spreads += (mine.numbers.y > 0 ? spread * spread : v.a * v.a) * w * w;
         whole += w;
     }
-    smoother[id.xy] = float4(sum / whole, sqrt(spreads) / whole);
+    COMPUTE_STORE(smoother, id.xy, float4(sum / whole, sqrt(spreads) / whole));
 }

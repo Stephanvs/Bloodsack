@@ -136,7 +136,17 @@ static void submissions(uint32_t id) {
     sack_wgpu_drop(id, BUFFER, buffer);
 }
 
+static void binding_order(void) {
+    Object s = {0};
+    bindings(&s, "@binding(2) @group(0) var a: texture_2d<f32>;\n"
+                 "@group(1) @binding(0) var b: texture_storage_2d<rgba16float, write>;\n"
+                 "@group(2)\n @binding(3) var<uniform> c: vec4<f32>;");
+    assert(s.bindings[0] == 4 && s.bindings[1] == 1 && s.bindings[2] == 8 && s.bindings[3] == 0);
+    puts("PASS shader resource attributes in either order");
+}
+
 int main(int argc, char **argv) {
+    binding_order();
     uint32_t id = ready_card();
     slots(id);
     pixels(id);

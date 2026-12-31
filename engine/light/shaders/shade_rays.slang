@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Shadows of the lamps that have no map. Each ray belongs to a group of half-size pixels, which take turns. The pixel draws one
 // of its lamps, the brighter the more often, and asks for a place on it. What it writes is the share of the light of all
 // these lamps that arrives: Heitz, Hill and McGuire, "Combining Analytic Direct Illumination and Stochastic Shadows", 2018.
@@ -23,10 +24,10 @@ COMPUTE_READ(StructuredBuffer<uint>, bits, 11);
 COMPUTE_READ(StructuredBuffer<uint>, steps, 12);
 // The share for each colour, and how bright the lamps are together. 0 is a place that none of them reaches, and -1 a group whose
 // pixel is outside of the picture.
-COMPUTE_WRITE(RWTexture2D<float4>, shade, 0);
+COMPUTE_OUTPUT_2D(float4, shade, 0, "rgba16f");
 // Of the light of all these lamps the part of those that rays are known to reach, how many these are, and which part of theirs is
 // from lamps that move. And the share of their highlights that arrives: a lamp behind a wall may be the only one that a smooth floor mirrors.
-COMPUTE_WRITE(RWTexture2D<float4>, reach, 1);
+COMPUTE_OUTPUT_2D(float4, reach, 1, "rgba16f");
 
 // Lamps that rays have reached from a small cell of the world, eight for each. Strong lamps behind walls would else take all rays
 // from the few that shine into a room. Cells share their places by chance, and nobody minds: it is only a hint.
@@ -111,10 +112,10 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     uint2 pixel = ray * every + turn_in(every, turn);
     float2 at = (pixel + 0.5) / size;
-    reach[ray] = 0;
-    if (any(at > 1)) { shade[ray] = float4(1, 1, 1, -1); return; }
+    COMPUTE_STORE(reach, ray, 0);
+    if (any(at > 1)) { COMPUTE_STORE(shade, ray, float4(1, 1, 1, -1)); return; }
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000) { shade[ray] = float4(1, 1, 1, 0); return; }
+    if (d > 50000) { COMPUTE_STORE(shade, ray, float4(1, 1, 1, 0)); return; }
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
     float2 whole_pixel = float2(stands_for(pixel, frame.size.xy)) + 0.5;
     float3 p = world_from(frame, whole_pixel * frame.size.zw, d);
@@ -134,7 +135,7 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
         if (l.shadow != 0xFFFFFFFF) continue;
         if (seen_of(s, l, p, falls, h, w)) take(t, k, l, falls, h, w);
     }
-    if (t.weight <= 0) { shade[ray] = float4(1, 1, 1, 0); return; }
+    if (t.weight <= 0) { COMPUTE_STORE(shade, ray, float4(1, 1, 1, 0)); return; }
     seed = t.seed;
     // Where most of the light arrives, the brightness alone draws best. Where little does, bright lamps are hidden, and the rays
     // should go where some have got through. With other lamps than a frame ago nobody knows.
@@ -162,7 +163,7 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
     if (any(share > 0)) { if (!was_known && (reached[slot] == 0 || chance(seed) < 0.02)) reached[slot] = name; }
     else if (was_known && chance(seed) < 0.05) reached[slot] = 0;
     float3 ratio = share * select(t.all > 0, light / max(t.all * likely, 1e-20), 1);
-    shade[ray] = float4(min(ratio, 32), clamp(bright, 1e-4, 60000));
+    COMPUTE_STORE(shade, ray, float4(min(ratio, 32), clamp(bright, 1e-4, 60000)));
     float mirrored = t.shine > 1e-6 * t.weight ? min(luminance(share) * own_shine / max(t.shine * likely, 1e-20), 32) : luminance(ratio);
-    reach[ray] = float4(t.lit_known / t.lit, t.count_known, t.lit_moved / max(t.lit_known, 1e-20), mirrored);
+    COMPUTE_STORE(reach, ray, float4(t.lit_known / t.lit, t.count_known, t.lit_moved / max(t.lit_known, 1e-20), mirrored));
 }

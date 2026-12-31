@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Adds up what the rays to the lamps without a map have found, for each surface that was already there.
 #include "common.slangh"
 
@@ -18,9 +19,9 @@ COMPUTE_SAMPLED(Sampler2D, held_last, 6);
 COMPUTE_SAMPLED(Sampler2D, lamps_last, 7);
 COMPUTE_SAMPLED(Sampler2D, reach, 8);
 COMPUTE_SAMPLED(Sampler2D, shine_last, 9);
-COMPUTE_WRITE(RWTexture2D<float4>, held, 0);    // the mean share, and how many frames are in it
-COMPUTE_WRITE(RWTexture2D<float2>, shine, 2);   // the share of the highlights that arrives, and its mean square
-COMPUTE_WRITE(RWTexture2D<float4>, lamps, 1);   // how bright the lamps are, the mean square of the share, and the first two of `reach`
+COMPUTE_OUTPUT_2D(float4, held, 0, "rgba16f");    // the mean share, and how many frames are in it
+COMPUTE_OUTPUT_2D(float2, shine, 2, "rgba16f");   // the share of the highlights that arrives, and its mean square
+COMPUTE_OUTPUT_2D(float4, lamps, 1, "rgba16f");   // how bright the lamps are, the mean square of the share, and the first two of `reach`
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -35,9 +36,9 @@ void shade_steady_cs(uint3 id : SV_DispatchThreadID)
     bool was_sky = stands && near_last.SampleLevel(at, 0).r > 50000;
     float4 same = stands ? held_last.SampleLevel(at, 0) : 0;
     if (d > 50000) {
-        held[id.xy] = stands ? same : float4(1, 1, 1, 0);
-        lamps[id.xy] = stands ? lamps_last.SampleLevel(at, 0) * float4(frame.expose.x / max(frame.expose.y, 1e-9), 1, 1, 1) : 0;
-        shine[id.xy] = stands ? shine_last.SampleLevel(at, 0).rg : 1;
+        COMPUTE_STORE(held, id.xy, stands ? same : float4(1, 1, 1, 0));
+        COMPUTE_STORE(lamps, id.xy, stands ? lamps_last.SampleLevel(at, 0) * float4(frame.expose.x / max(frame.expose.y, 1e-9), 1, 1, 1) : 0);
+        COMPUTE_STORE(shine, id.xy, stands ? shine_last.SampleLevel(at, 0).rg : 1);
         return;
     }
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
@@ -48,9 +49,9 @@ void shade_steady_cs(uint3 id : SV_DispatchThreadID)
         // This very texel holds the mean so far, if it showed the same surface. Antialiasing shifts each frame a little, and along an edge a
         // texel is the sky in one frame and the wall in the next.
         if (same.a >= 0.5 && (was_sky || abs(near_last.SampleLevel(at, 0).r - d) <= 0.03 * d + 0.01 && dot(unfold(surface_last.SampleLevel(at, 0).xy), n) >= 0.85)) {
-            held[id.xy] = same;
-            lamps[id.xy] = lamps_last.SampleLevel(at, 0);
-            shine[id.xy] = shine_last.SampleLevel(at, 0).rg;
+            COMPUTE_STORE(held, id.xy, same);
+            COMPUTE_STORE(lamps, id.xy, lamps_last.SampleLevel(at, 0));
+            COMPUTE_STORE(shine, id.xy, shine_last.SampleLevel(at, 0).rg);
             return;
         }
     }
@@ -197,7 +198,7 @@ void shade_steady_cs(uint3 id : SV_DispatchThreadID)
             second = lerp(old_lamps.y, second, 1 / count);
         } else { mean = old.rgb; count = old.a; second = old_lamps.y; bright = old_lamps.x; known.xy = old_lamps.zw; now_shine = old_shine; }
     }
-    held[id.xy] = float4(mean, count);
-    shine[id.xy] = now_shine;
-    lamps[id.xy] = float4(bright, second, known.xy);
+    COMPUTE_STORE(held, id.xy, float4(mean, count));
+    COMPUTE_STORE(shine, id.xy, now_shine);
+    COMPUTE_STORE(lamps, id.xy, float4(bright, second, known.xy));
 }

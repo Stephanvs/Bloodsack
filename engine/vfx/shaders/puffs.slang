@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Writes the particles that are balls of smoke into a fog grid, and works out how much sun reaches
 // into them.
 #include "sdl.slangh"
@@ -27,8 +28,8 @@ COMPUTE_SAMPLED(Sampler3D, shade_in, 2);
 COMPUTE_READ(StructuredBuffer<uint>, book, 3);
 COMPUTE_READ(StructuredBuffer<uint>, looks, 4);
 COMPUTE_READ(StructuredBuffer<Particle>, pool, 5);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, out_a, 0);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture3D<float4>, out_b, 1);
+COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), out_a, 0);
+COMPUTE_WRITE(WRITE_ONLY_3D(float4, "rgba16f"), out_b, 1);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, puffs, 2);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 3);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, args, 4);   // A dispatch over the box, and what a parallel sum asks.
@@ -242,7 +243,7 @@ uint4 whole(float4 x) { return uint4(min(x * STEPS + 0.5, 60000.0 * STEPS)); }
 void box_density_cs(uint3 id : SV_DispatchThreadID)
 {
     uint3 n = box_cells();
-    if (any(id >= n)) { out_a[id] = 0; return; }
+    if (any(id >= n)) { COMPUTE_STORE(out_a, id, 0); return; }
     float cell = box_cell();
     float3 at = box_low() + cell * (float3(id) + 0.5);
     uint3 b = min(id * BOX / n, BOX - 1);
@@ -259,7 +260,7 @@ void box_density_cs(uint3 id : SV_DispatchThreadID)
         float much = p.density * thin * thin * thin * w * w;
         sum += whole(float4(p.color * much, much));
     }
-    out_a[id] = float4(sum) / STEPS;
+    COMPUTE_STORE(out_a, id, float4(sum) / STEPS);
 }
 
 // Goes from each cell toward the sun and adds up the smoke on the way. Light that is scattered more
@@ -277,7 +278,7 @@ void box_shade_cs(uint3 id : SV_DispatchThreadID)
         if (any(q < 0) || any(q > n)) break;
         sum += shade_in.SampleLevel(q / float(SHADE), 0).a * cell * 1.5;
     }
-    out_a[id] = float4(0, 0, 0, 0.7 * exp(-sum) + 0.3 * exp(-sum * 0.25));
+    COMPUTE_STORE(out_a, id, float4(0, 0, 0, 0.7 * exp(-sum) + 0.3 * exp(-sum * 0.25)));
 }
 
 // Local source of overlapping puffs, independent of the order in which cards are drawn.
@@ -286,7 +287,7 @@ void box_shade_cs(uint3 id : SV_DispatchThreadID)
 void box_light_cs(uint3 id : SV_DispatchThreadID)
 {
     uint3 n = box_cells();
-    if (any(id >= n)) { out_a[id] = 0; return; }
+    if (any(id >= n)) { COMPUTE_STORE(out_a, id, 0); return; }
     float cell = box_cell();
     float3 at = box_low() + cell * (float3(id) + 0.5);
     uint3 b = min(id * BOX / n, BOX - 1);
@@ -305,7 +306,7 @@ void box_light_cs(uint3 id : SV_DispatchThreadID)
         float sun = shade_in.SampleLevel((side - box_low()) / (cell * float(SHADE)), 0).a;
         sum += whole(float4(p.color * (much * sun), much));
     }
-    out_a[id] = float4(sum) / STEPS;
+    COMPUTE_STORE(out_a, id, float4(sum) / STEPS);
 }
 
 [shader("compute")]
@@ -395,7 +396,7 @@ void fill_fog_cs(uint3 id : SV_DispatchThreadID)
         toward_eye *= left;
     }
     float weighted_sun = sun_here / max(1 - toward_eye, 1e-8) * media.a;
-    out_a[id] = min(base_media.SampleLevel(uvw, 0) + media, 60000.0);
+    COMPUTE_STORE(out_a, id, min(base_media.SampleLevel(uvw, 0) + media, 60000.0));
     float4 already = base_glow.SampleLevel(uvw, 0);
-    out_b[id] = float4(min(already.rgb + glow, 60000.0), grid.ends.z != 0 ? weighted_sun : lit);
+    COMPUTE_STORE(out_b, id, float4(min(already.rgb + glow, 60000.0), grid.ends.z != 0 ? weighted_sun : lit));
 }

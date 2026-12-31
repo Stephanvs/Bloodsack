@@ -1,8 +1,9 @@
+#include "output.slangh"
 // Light scattered twice or more, after Hillaire (2020), for a sun of 1 lux.
 #include "air.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, through, 0);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, image, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), image, 0);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -47,5 +48,5 @@ void again_cs(uint3 id : SV_DispatchThreadID)
         first += here * weigh[tile];
     }
     // The first square begins with a series for all later bounces, which `gather.slang` makes better.
-    image[id.xy] = float4(first / 64 / (tile == 0 ? 1 - passed_on / 64 : 1), 1);
+    COMPUTE_STORE(image, id.xy, float4(first / 64 / (tile == 0 ? 1 - passed_on / 64 : 1), 1));
 }

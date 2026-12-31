@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Blur along the way things move. The squares and the test by depth are those of McGuire and others, "A
 // Reconstruction Filter for Plausible Motion Blur", 2012. The weights are those of Jimenez, "Next Generation Post
 // Processing in Call of Duty: Advanced Warfare", 2014: every moment that the shutter is open counts the same.
@@ -10,7 +11,7 @@ COMPUTE_SAMPLED(Sampler2D, light, 0);
 COMPUTE_SAMPLED(Sampler2D, motion, 1);
 COMPUTE_SAMPLED(Sampler2D, depth, 2);
 COMPUTE_SAMPLED(Sampler2D, speed, 3);
-COMPUTE_WRITE(RWTexture2D<float4>, streaked, 0);
+COMPUTE_OUTPUT_2D(float4, streaked, 0, "rgba16f");
 #include "motion.slangh"
 
 static const int TAPS = 14;
@@ -32,7 +33,7 @@ void streaks_cs(uint3 id : SV_DispatchThreadID)
         if (dot(s * size, s * size) > dot(v * size, v * size)) v = s;
     }
     float longest = length(v * size);
-    if (longest < 1) { streaked[id.xy] = float4(here, 1); return; }
+    if (longest < 1) { COMPUTE_STORE(streaked, id.xy, float4(here, 1)); return; }
     int2 in_size = int2(frame.size.xy);
     int2 p = clamp(int2(uv * in_size), 0, in_size - 1);
     float d = max(TEXEL(depth, p, frame.size.zw).r, 1e-7);
@@ -56,5 +57,5 @@ void streaks_cs(uint3 id : SV_DispatchThreadID)
         weights += w;
     }
     // Where nothing passed, the place shows itself.
-    streaked[id.xy] = float4((sum + here * (TAPS - weights)) / TAPS, 1);
+    COMPUTE_STORE(streaked, id.xy, float4((sum + here * (TAPS - weights)) / TAPS, 1));
 }

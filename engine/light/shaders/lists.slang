@@ -1,3 +1,4 @@
+#include "atomic.slangh"
 // One bit for each lamp and tile: whether the lamp's ball touches the part of the view behind the tile, from
 // the eye to the end of the world. Fog and particles read these lists, so they do not stop at the surfaces. The
 // steps of distance take out what is too near or too far. `near_lists.slang` makes shorter ones for surfaces.
@@ -21,7 +22,7 @@ bool between_sides(float3 c, float d, float r, float4 slope)
 }
 
 // The lamps of one word that reach any of the group's 64 tiles. Without it every tile would ask every lamp.
-groupshared uint reaching;
+groupshared ATOMIC_UINT reaching;
 
 // A group stands for 8 by 8 tiles and one word, which is 32 lamps.
 [shader("compute")]
@@ -39,7 +40,7 @@ void lists_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint ind
         float4 slope = float4(one.x, other.y, other.z, one.w);
         float3 c = mul(frame.to_view, float4(l.at.xyz, 1)).xyz;
         // A little wider than the tiles' own test, so that rounding leaves no lamp out.
-        if (any(l.light.rgb > 0) && (endless(l) || between_sides(c, -c.z, l.at.w * 1.0001 + 1e-4, slope))) InterlockedOr(reaching, 1u << index);
+        if (any(l.light.rgb > 0) && (endless(l) || between_sides(c, -c.z, l.at.w * 1.0001 + 1e-4, slope))) ATOMIC_OR(reaching, 1u << index);
     }
     GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= uint2(across, down))) return;
@@ -48,7 +49,7 @@ void lists_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint ind
     float3 corner = normalize(float3(slope.zw, 1));
     float cs = dot(middle, corner), sn = sqrt(max(1 - cs * cs, 0));
     uint found = 0;
-    [loop] for (uint left = reaching, k; next_lamp(left, 0, k);) {
+    [loop] for (uint left = ATOMIC_LOAD(reaching), k; next_lamp(left, 0, k);) {
         Light l = lamps[word * 32 + k];
         bool touches = true;
         if (!endless(l)) {

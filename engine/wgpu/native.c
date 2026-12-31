@@ -313,9 +313,10 @@ static WGPUTextureView view(Object *t, uint32_t mip, uint32_t layer, int single)
 }
 static void bindings(Object *s, const char *code) {
     const char *p = code;
-    while ((p = strstr(p, "@binding("))) {
+    while ((p = strchr(p, '@'))) {
         unsigned b, g;
-        if (sscanf(p, "@binding(%u) @group(%u)", &b, &g) == 2 && b < 64 && g < 4)
+        if ((sscanf(p, "@binding(%u) @group(%u)", &b, &g) == 2 ||
+             sscanf(p, "@group(%u) @binding(%u)", &g, &b) == 2) && b < 64 && g < 4)
             s->bindings[g] |= UINT64_C(1) << b;
         p++;
     }

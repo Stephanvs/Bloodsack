@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Mixes what the rays found into the light around each point.
 //
 // Few rays find a bright doorway or the spot beside a candle, so the mean of a few frames wavers, and each point in its
@@ -10,8 +11,8 @@ COMPUTE_SAMPLED(Sampler2D, last, 0);
 COMPUTE_SAMPLED(Sampler2D, quick_last, 1);
 COMPUTE_SAMPLED(Sampler2D, reach, 2);         // what `field_reach.slang` has just written
 COMPUTE_READ(StructuredBuffer<uint4>, found, 3);
-COMPUTE_WRITE(RWTexture2D<float4>, now, 0);   // the slow mean, and 0 or 2 and the trend
-COMPUTE_WRITE(RWTexture2D<float4>, quick, 1); // the quick mean, and 0 or 1 and how far a frame strays from it, as a share of its light
+COMPUTE_OUTPUT_2D(float4, now, 0, "rgba16f");   // the slow mean, and 0 or 2 and the trend
+COMPUTE_OUTPUT_2D(float4, quick, 1, "rgba16f"); // the quick mean, and 0 or 1 and how far a frame strays from it, as a share of its light
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -28,8 +29,8 @@ void field_light_cs(uint3 at : SV_DispatchThreadID, uint index : SV_GroupIndex)
     fast.rgb = min(fast.rgb * field.more3.z, MOST_STORED);
     if (found_reach(found[m.first]) == -1) {
         if (m.moved || field.more.z > 0.5) { slow = 0; fast = 0; }
-        now[id] = slow;
-        quick[id] = fast;
+        COMPUTE_STORE(now, id, slow);
+        COMPUTE_STORE(quick, id, fast);
         return;
     }
     uint rays = uint(field.more.x);
@@ -94,6 +95,6 @@ void field_light_cs(uint3 at : SV_DispatchThreadID, uint index : SV_GroupIndex)
     // A step of a mean over 64 frames is smaller than what a 16-bit float can tell apart. Cut off each time, it would make closed
     // rooms darker, so it is rounded up as often as it is cut.
     uint seed = scramble(id.x + id.y * 4099 + uint(field.more.y) * 6271);
-    now[id] = float4(fair_half(slow.rgb, chance(seed)), point_.a);
-    quick[id] = float4(fair_half(fast.rgb, chance(seed)), point_.a > 0.75 ? 1 + noise : 0);
+    COMPUTE_STORE(now, id, float4(fair_half(slow.rgb, chance(seed)), point_.a));
+    COMPUTE_STORE(quick, id, float4(fair_half(fast.rgb, chance(seed)), point_.a > 0.75 ? 1 + noise : 0));
 }

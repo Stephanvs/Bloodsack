@@ -1,7 +1,8 @@
-# WebGPU fit and 2D experiment
+# WebGPU fit and native experiment
 
 Base: ef1ed50cd1a7b4887757f1ad8031dcdeaac70bffb2dff39d791804300e699cc1.
-2D has now been drawn and compared. The mapping below distinguishes the implemented portable path from remaining work.
+Swarm and the solid 3D gallery have been drawn and compared on Windows and Linux.
+The latest shader audit below uses base a367b344b6096978ae5a87689588d476b09e769afcc39cb03a4bcd094ec388d0; earlier tables record the earlier experiment stages.
 The contract currently has 60 calls (counted from gpu.Driver), not 75.
 
 ## Choice of boundary
@@ -290,3 +291,128 @@ borrowed texture size, and passed with zero bad pixels and maximum differences
 1 and 0. No window exceeded 512x288 points and no audio device was opened. These
 are correctness checks, not timing measurements. Other compositors, fractional
 scaling, window minimization and GPU recovery have not been tested here.
+
+
+## Expanded shader audit
+
+The pinned Slang 2026.24.2 generator now translates 156 of 174 requested entries.
+This includes the new smoke and 2D bounce shaders on the audit base above.
+`python engine/wgpu/shader_test.py --profile native` validates every translated
+module with the pinned wgpu-native release. Compute shaders also get real
+implicit-layout pipelines; graphics stages get module validation, not a proof of
+every graphics pipeline or effect's picture. The separate `baseline` profile
+uses WebGPU's default limits and the same available optional features. It runs
+on a native software Vulkan adapter and is not a browser test.
+
+| Package | Entries | Slang WGSL | Native module / compute layout | Default-limit module / compute layout |
+|---|---:|---:|---:|---:|
+| render | 35 | 35 | 35 | 35 |
+| lens | 19 | 19 | 19 | 19 |
+| light | 32 | 32 | 32 | 31 |
+| air | 21 | 21 | 21 | 21 |
+| vfx | 53 | 35 | 35 | 35 |
+| light2 | 13 | 13 | 13 | 13 |
+| gpu (2D) | 1 | 1 | 1 | 1 |
+| Total | 174 | 156 | 156 | 155 |
+
+One run of each profile produced these counts. There were no dispatches or
+performance measurements in this audit. The software adapter allowed 48
+storage textures and 48 storage buffers per stage. The default profile allowed
+4 and 8. `light.depth_cs` writes six depth levels, so its implicit compute layout
+fails at the default storage-texture limit. Request at least six where the
+adapter allows it, or split the depth pyramid into more dispatches and pass
+boundaries. It must fail by name on an adapter that cannot fit it.
+
+The source changes preserve all 346 native DXIL and SPIR-V byte strings across
+the six changed packages, compared with the audit base. They add WGSL-specific
+access declarations and stores, not different native arithmetic. The source
+audit found 58 remaining writable image declarations, with 110 indexed stores
+and no texel reads from their own output. These now use write-only WGSL images
+with explicit storage formats. Including the two renderer outputs already
+ported, the set has 60 write-only image declarations and 112 store sites.
+
+Slang could emit uniform-address-space pointer parameters that Naga refused in
+`lens.grade_fs` and `light2.places_cs` / `ways_cs`. WGSL-only inlining of the two
+helpers removes those parameters. The other targets keep the original helper
+forms and identical native bytes.
+
+Three light outputs hold two half-floats: `bounce_share.turns`,
+`shade_steady.shine`, and `shade_smooth.smoother_shine`. WebGPU has no RG16Float
+storage format. Their WGSL declarations now write RGBA16Float, and the renderer
+allocates actual RGBA16Float textures when RG16Float with the planned uses is
+unsupported and RGBA16Float is supported. This applies to initial allocation,
+kept history, resizing and scene scaling. Metadata, readback size and renderer
+memory counts describe the actual wider texture. It costs eight rather than
+four bytes per texel, including history, and retains the original half-float
+precision. Other backends keep RG16Float. The driver does not secretly change a
+public texture's physical format.
+
+`atomic.slangh` uses Slang `Atomic<uint>` for WGSL and preserves native
+Interlocked operations. Histogram addition in lens, tile masks and near-light
+bounds in light, and the VFX block sum and radix-sort histogram now compile.
+These are 32-bit integer buffers or workgroup words with the same sizes and
+existing barriers. Their reads use explicit atomic loads. They add no passes or
+floating-point reduction. The already-ported light2 block gather stays intact.
+
+### Effects still refused
+
+There are 18 first compiler refusals, all in VFX: 11 mention Interlocked and 7
+mention unsupported `precise`. These are first errors, not independent defect
+counts. In particular `move_cs` and `bear_cs` also use precise arithmetic, so
+fixing their atomics alone will not make them usable.
+
+| Effect and refused entries | What a port requires and costs |
+|---|---|
+| Particle events and trails: `move_cs`, `drop_cs`, `bear_cs`, `keep_cs`, `join_cs`, `arrive_cs` | Make the packed state counters atomic u32 and replace their reads throughout sibling kernels with explicit loads. Preserve the old value returned by append/pop operations, event capacity and trail ownership. The 32-bit buffer ABI can stay; many shared helper accesses change. `move` and `bear` also need the exact-arithmetic work below. A gather alternative needs event/trail marks, prefix sums and more dispatches and scratch memory. |
+| Particle lights: `merge_lamps_cs` | Atomic u32 merged cells and counters, including compare-exchange, min/max and integer accumulation. Clear/list/grid helpers must read the atomic representation explicitly. Preserve compare-exchange retry behavior and the bounded probe sequence. A gather instead visits particles per cell or sorts them first, adding work or passes. Particle light merging is unavailable until this is done. |
+| Particle models: `solids_cs` | Atomic indirect instance counters with old-value return and the matching decrement when a model's room is full. Update the clear/read helpers for the same word buffer. Model instances remain unavailable; the 32-bit indirect argument layout can stay. |
+| Volume smoke: `collect_puffs_cs`, `count_box_cs`, `list_puffs_cs` | Atomic ordered-float bounds and block/list counters in the shared puffs buffer. Convert the many non-atomic reads in puff/box helpers and sibling density, shade and fill shaders. The prefix-sum and radix histogram primitives now translate. A gather needs a bounded per-block particle scan or extra sorted lists. GPU volume smoke remains unavailable, including its sun-shade lists. |
+| Particle budgets: `want_cs`, `share_cs`, `thin_cs`, `count_cs`, `size_up_cs`, `dress_cs`; particle vertex placement: `quad_vs` | WGSL does not preserve the precise floating-point contract used to match the CPU's particle counts, births and placement. Removing the qualifier would accept a different computation. Preserve it through integer/explicit exact arithmetic with extra operations and tests against the CPU, or deliberately change that contract in a separate design. This port does neither. |
+
+VFX constructs its simulator and painter with these pipelines, so some accepted
+VFX modules do not by themselves make a complete particle effect usable. The
+ordinary renderer, lighting, atmosphere, lens and 2D shader translation counts
+are separate from that unresolved VFX path. Hardware ray queries remain
+unsupported; a shader's software-tree form is the portable one.
+
+### Refusal and verification
+
+A pass that cannot create its pipeline fails drawing and adds its actual pass
+name, shader operation and original driver reason to `Renderer.problems()`.
+Repeated failed frames keep one line, and `clear_problems()` clears it. Failures
+before recording a pass are retained too. The native desktop acquires and blits
+a window picture only after drawing succeeds, so a failed effect leaves the
+last complete window picture. Recorded offscreen work is still returned through
+normal submit, as the current GPU contract requires. A browser that draws into
+an already acquired canvas must discard that submission in its host; it cannot
+rely on `Commands.refuse` to cancel driver work.
+
+The physical-format test executes real compute writes, reads every half-float
+pair back, and checks initial allocation, history, a scale change and resize.
+Scaling must retain its fixed-size buffer. The simulator checks that a backend
+with RG16 storage keeps that format. Six intentional breaks were caught by
+executed tests: initial widening, rescale widening, the named diagnostic,
+failed-frame presentation, the read binding mask limit and reversed WGSL
+attribute order. Sources were restored after each break.
+
+The native resource-attribute scanner now accepts either adjacent annotation
+order, including a newline between them. The generator's canonical attributes
+remain its input convention; this is not a general WGSL reflection library.
+The driver also limits advertised bindings to its own host tables: 16 resources
+per class, eight uniform slots, and 32 combined read-resource slots. Shader
+creation refuses those limits and the device's combined storage-buffer limit
+before indexing host tables. This is not a full optional-format capability or
+cross-device ownership audit.
+
+On Windows, all nine WebGPU/package picture tests pass on the final source:
+Swarm and 2D gallery have zero differing pixels; solids has zero pixels over
+6/255, maximum difference 2. Hidden-window resize also passes with zero pixels
+over 6, maximum differences 0 and 1. The dedicated failed-effect desktop test
+passes. The final package test status on Linux is recorded at handover; full
+repository verification remains pending CI.
+
+Adopt for some platforms: portable 2D and basic 3D are proven natively; keep
+WebGPU experimental for richer effects and the browser renderer rollout. Retain
+Direct3D 12 and Vulkan for the full native feature set. Shader acceptance is
+encouraging evidence for light, air and lens, but is not a claim that every one
+of their effects has matching pixels in a browser.

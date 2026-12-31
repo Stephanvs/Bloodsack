@@ -1,15 +1,16 @@
+#include "output.slangh"
 // The surfaces at half size, and their distances in smaller and smaller pictures.
 #include "common.slangh"
 
 COMPUTE_FRAME;
 COMPUTE_SAMPLED(Sampler2D, depth, 0);
 COMPUTE_SAMPLED(Sampler2D, surface, 1);
-COMPUTE_WRITE(RWTexture2D<float4>, half_surface, 0);
-COMPUTE_WRITE(RWTexture2D<float>, half0, 1);
-COMPUTE_WRITE(RWTexture2D<float>, half1, 2);
-COMPUTE_WRITE(RWTexture2D<float>, half2, 3);
-COMPUTE_WRITE(RWTexture2D<float>, half3, 4);
-COMPUTE_WRITE(RWTexture2D<float>, kept, 5);    // the same as `half0`, for the next frame
+COMPUTE_OUTPUT_2D(float4, half_surface, 0, "rgba16f");
+COMPUTE_OUTPUT_2D(float, half0, 1, "r32f");
+COMPUTE_OUTPUT_2D(float, half1, 2, "r32f");
+COMPUTE_OUTPUT_2D(float, half2, 3, "r32f");
+COMPUTE_OUTPUT_2D(float, half3, 4, "r32f");
+COMPUTE_OUTPUT_2D(float, kept, 5, "r32f");    // the same as `half0`, for the next frame
 
 groupshared float held[8][8];
 
@@ -23,9 +24,9 @@ void depth_cs(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID)
     uint2 at = min(stands_for(id.xy, frame.size.xy), size - 1);
     float d = texel(depth, at, frame.size.zw).r;
     d = d > 0 ? view_distance(frame, d) : NOTHING;
-    half_surface[id.xy] = d < NOTHING ? texel(surface, at, frame.size.zw) : float4(0, 0, -1, 1);
-    half0[id.xy] = d;
-    kept[id.xy] = d;
+    COMPUTE_STORE(half_surface, id.xy, d < NOTHING ? texel(surface, at, frame.size.zw) : float4(0, 0, -1, 1));
+    COMPUTE_STORE(half0, id.xy, d);
+    COMPUTE_STORE(kept, id.xy, d);
     held[local.y][local.x] = d;
     // The mean of each four, without those far behind the nearest, so that a slope stays a slope and thin
     // things do not vanish.
@@ -39,9 +40,9 @@ void depth_cs(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID)
             float mean = dot(of, counts) / dot(counts, 1);
             held[local.y][local.x] = mean;
             uint2 to = id.xy >> level;
-            if (level == 1) half1[to] = mean;
-            if (level == 2) half2[to] = mean;
-            if (level == 3) half3[to] = mean;
+            if (level == 1) COMPUTE_STORE(half1, to, mean);
+            if (level == 2) COMPUTE_STORE(half2, to, mean);
+            if (level == 3) COMPUTE_STORE(half3, to, mean);
         }
     }
 }

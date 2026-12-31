@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Mixes what the rays found into how far each point sees. It also notes what holds for a point as a whole: in how many
 // frames it has learnt, and how the light around it is changing. `field_light.slang` comes next and reads that.
 #include "field_learn.slangh"
@@ -5,7 +6,7 @@
 COMPUTE_SAMPLED(Sampler2D, last, 0);
 COMPUTE_READ(StructuredBuffer<uint4>, found, 1);
 COMPUTE_READ(StructuredBuffer<uint4>, found_last, 2);
-COMPUTE_WRITE(RWTexture2D<float4>, now, 0);   // the mean distance and its mean square, the frames or which share of the light is left, and 0 or 2 and the trend
+COMPUTE_OUTPUT_2D(float4, now, 0, "rgba16f");   // the mean distance and its mean square, the frames or which share of the light is left, and 0 or 2 and the trend
 
 groupshared float change;
 groupshared float heard;
@@ -58,7 +59,7 @@ void field_reach_cs(uint3 at : SV_DispatchThreadID, uint index : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     float4 old = last.SampleLevel((id + 0.5) / REACH_SIZE, 0);
     bool fresh = m.moved || field.more.z > 0.5;
-    if (found_reach(found[m.first]) == -1) { now[id] = fresh ? 0 : old; return; }
+    if (found_reach(found[m.first]) == -1) { COMPUTE_STORE(now, id, fresh ? 0 : old); return; }
     uint rays = uint(field.more.x);
     float3 way = texel_way(id % uint(REACH_SIDE), REACH_SIDE);
     float2 sum = 0;
@@ -83,5 +84,5 @@ void field_reach_cs(uint3 at : SV_DispatchThreadID, uint index : SV_GroupIndex)
     float frames = fresh ? 1 : left < 1 ? max(left, 1e-6) : min(max(old.b, 1) + 0.33, lerp(MEMORY, 1 / share_of_change(m.level), smoothstep(0.03, 0.2, abs(trend))));
     // How far a point sees changes less often than its light. A direction that few rays came near learns less.
     float share = fresh ? 1 : field.more.w * 0.5 * saturate(whole / (rays * 0.006));
-    now[id] = float4(lerp(old.rg, mean, share), frames, lives ? 2 + trend : 0);
+    COMPUTE_STORE(now, id, float4(lerp(old.rg, mean, share), frames, lives ? 2 + trend : 0));
 }

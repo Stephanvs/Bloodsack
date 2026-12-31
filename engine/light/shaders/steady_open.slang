@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Takes the noise out of `openness`: the mean over neighbours on the same surface, then over time.
 #include "common.slangh"
 
@@ -8,7 +9,7 @@ COMPUTE_SAMPLED(Sampler2D, motion, 2);
 COMPUTE_SAMPLED(Sampler2D, open, 3);
 COMPUTE_SAMPLED(Sampler2D, open_last, 4);
 COMPUTE_SAMPLED(Sampler2D, near_last, 5);
-COMPUTE_WRITE(RWTexture2D<float4>, open_steady, 0);   // the way, the share, and how many frames are in the mean
+COMPUTE_OUTPUT_2D(float4, open_steady, 0, "rgba16f");   // the way, the share, and how many frames are in the mean
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -17,14 +18,14 @@ void steady_open_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = (id.xy + 0.5) / size;
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000) { open_steady[id.xy] = float4(0, 0, 1, 0); return; }
+    if (d > 50000) { COMPUTE_STORE(open_steady, id.xy, float4(0, 0, 1, 0)); return; }
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
     float2 uv = (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw;
     float3 p = world_from(frame, uv, d);
     if (open.SampleLevel(at, 0).a == 0) {
         // Nothing moves, so this very texel holds the mean so far.
         float4 old = open_last.SampleLevel(at, 0);
-        if (old.w > 0 && sound(old)) { open_steady[id.xy] = old; return; }
+        if (old.w > 0 && sound(old)) { COMPUTE_STORE(open_steady, id.xy, old); return; }
     }
     float3 way = 0;
     float sum = 0, weight = 0, low = 1, high = 0;
@@ -61,5 +62,5 @@ void steady_open_cs(uint3 id : SV_DispatchThreadID)
             bent = normalize(lerp(unfold(old.xy), bent, 1 / count) + 1e-5);
         }
     }
-    open_steady[id.xy] = float4(fold(bent), now, count);
+    COMPUTE_STORE(open_steady, id.xy, float4(fold(bent), now, count));
 }

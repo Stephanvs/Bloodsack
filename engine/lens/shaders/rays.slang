@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Mirror images of what is on the screen: one ray for every four pixels, in a direction that the roughness of
 // the surface spreads. The picture of the last frame says what the ray sees.
 //
@@ -12,7 +13,7 @@ COMPUTE_SAMPLED(Sampler2D, motion, 2);
 COMPUTE_SAMPLED(Sampler2D, last, 3);
 COMPUTE_SAMPLED(Sampler2D, albedo, 4);
 COMPUTE_SAMPLED(Sampler2D, energy, 5);
-COMPUTE_WRITE(RWTexture2D<float4>, rays, 0);    // light times trust, and the trust
+COMPUTE_OUTPUT_2D(float4, rays, 0, "rgba16f");    // light times trust, and the trust
 
 // Past this roughness the sky's light is as good.
 static const float ROUGHEST = 0.8;
@@ -51,7 +52,7 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
 {
     float2 size = frame.size.xy;
     int2 p = min(int2(id.xy) * 2, int2(size) - 1);
-    rays[id.xy] = 0;
+    COMPUTE_STORE(rays, id.xy, 0);
     float d = TEXEL(depth, p, frame.size.zw).r;
     float4 s = TEXEL(surface, p, frame.size.zw);
     if (d <= 0 || s.z > ROUGHEST || frame.expose.w == 0 || frame.expose.y <= 0) return;
@@ -138,5 +139,5 @@ void rays_cs(uint3 id : SV_DispatchThreadID)
     float3 light = last.SampleLevel(then, 0).rgb * frame.expose.x / frame.expose.y;
     float4 stuff = TEXEL(albedo, p, frame.size.zw);
     float nv = v.z, much = weight_of(nv, max(dot(way, n), 1e-3), saturate(dot(v, h)), s.z, lerp(0.04, luminance(stuff.rgb), stuff.a), energy.SampleLevel(energy_place(nv, s.z), 0).rg);
-    rays[id.xy] = float4(min(light * min(much, 4), 1000) * trust, trust);
+    COMPUTE_STORE(rays, id.xy, float4(min(light * min(much, 4), 1000) * trust, trust));
 }

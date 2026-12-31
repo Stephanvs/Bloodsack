@@ -1,8 +1,9 @@
+#include "output.slangh"
 // Gathers all light after the second bounce from the table of the round before, and hands on the rest of that table.
 #include "air.slang"
 COMPUTE_UNIFORM(AirFrame, frame, 0);
 COMPUTE_SAMPLED(Sampler2D, before, 0);
-COMPUTE_WRITE([vk::image_format("rgba16f")] RWTexture2D<float4>, image, 0);
+COMPUTE_WRITE(WRITE_ONLY_2D(float4, "rgba16f"), image, 0);
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -10,7 +11,7 @@ void gather_cs(uint3 id : SV_DispatchThreadID)
 {
     float2 size = float2(32 * BOUNCED, 32);
     float4 old = before.SampleLevel(texel(id.xy, size), 0);
-    if (id.x >= 32) { image[id.xy] = old; return; }
+    if (id.x >= 32) { COMPUTE_STORE(image, id.xy, old); return; }
     float u = id.x / 31.0 * 2 - 1;
     u *= abs(u);
     float3 at = float3(0, max(square(id.y / 31.0) * frame.planet.y, 10), 0);
@@ -39,5 +40,5 @@ void gather_cs(uint3 id : SV_DispatchThreadID)
         if (g > 0) sum += left * frame.ground.rgb * scattered_again(frame, before, 0, dot(up_at(frame, at + dir * g, 0), sun));
     }
     // The last square has the second bounce alone.
-    image[id.xy] = float4(before.SampleLevel(texel(id.xy + int2(32 * 6, 0), size), 0).rgb + sum / 64, 1);
+    COMPUTE_STORE(image, id.xy, float4(before.SampleLevel(texel(id.xy + int2(32 * 6, 0), size), 0).rgb + sum / 64, 1));
 }

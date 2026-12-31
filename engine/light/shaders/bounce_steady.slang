@@ -1,3 +1,4 @@
+#include "output.slangh"
 // Adds up the light of the rays over time, for each surface that was already there.
 #include "field.slangh"
 
@@ -17,9 +18,9 @@ COMPUTE_SAMPLED(Sampler2D, field_map, 8);
 COMPUTE_SAMPLED(Sampler2D, gloss, 9);
 COMPUTE_SAMPLED(Sampler2D, gloss_last, 10);
 COMPUTE_SAMPLED(Sampler2D, turns, 11);
-COMPUTE_WRITE(RWTexture2D<float4>, held, 0);    // the mean, and how many frames are in it
-COMPUTE_WRITE(RWTexture2D<float4>, gloss_held, 2);   // what rough surfaces mirror, added up like `held`
-COMPUTE_WRITE(RWTexture2D<float4>, quick, 1);   // the mean of the last few frames, and the mean square of its brightness
+COMPUTE_OUTPUT_2D(float4, held, 0, "rgba16f");    // the mean, and how many frames are in it
+COMPUTE_OUTPUT_2D(float4, gloss_held, 2, "rgba16f");   // what rough surfaces mirror, added up like `held`
+COMPUTE_OUTPUT_2D(float4, quick, 1, "rgba16f");   // the mean of the last few frames, and the mean square of its brightness
 
 // The quick mean is no brighter than this, so its square fits into a 16-bit float. White paper is 1.
 static const float BRIGHTEST = 250;
@@ -35,7 +36,7 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
     float2 size = ceil(frame.size.xy * 0.5);
     float2 at = (id.xy + 0.5) / size;
     float d = near.SampleLevel(at, 0).r;
-    if (d > 50000) { held[id.xy] = 0; quick[id.xy] = 0; gloss_held[id.xy] = 0; return; }
+    if (d > 50000) { COMPUTE_STORE(held, id.xy, 0); COMPUTE_STORE(quick, id.xy, 0); COMPUTE_STORE(gloss_held, id.xy, 0); return; }
     float3 n = unfold(half_surface.SampleLevel(at, 0).xy);
     float2 uv = (float2(stands_for(id.xy, frame.size.xy)) + 0.5) * frame.size.zw;
     float3 p = world_from(frame, uv, d);
@@ -75,9 +76,9 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
         whole = 0;
         float4 same = held_last.SampleLevel(at, 0);
         if (all(moved == 0) && frame.expose.w > 0 && frame.expose.x == frame.expose.y && same.a > 0) {
-            held[id.xy] = same;
-            quick[id.xy] = quick_last.SampleLevel(at, 0);
-            gloss_held[id.xy] = gloss_last.SampleLevel(at, 0);
+            COMPUTE_STORE(held, id.xy, same);
+            COMPUTE_STORE(quick, id.xy, quick_last.SampleLevel(at, 0));
+            COMPUTE_STORE(gloss_held, id.xy, gloss_last.SampleLevel(at, 0));
             return;
         }
     }
@@ -160,7 +161,7 @@ void bounce_steady_cs(uint3 id : SV_DispatchThreadID)
         mean = fair_half(mean, chance(seed));
         fast = float4(fair_half(fast.rgb, chance(seed)), fair_half(fast.aaa, chance(seed)).x);
     }
-    held[id.xy] = float4(mean, kept);
-    gloss_held[id.xy] = shine;
-    quick[id.xy] = fast;
+    COMPUTE_STORE(held, id.xy, float4(mean, kept));
+    COMPUTE_STORE(gloss_held, id.xy, shine);
+    COMPUTE_STORE(quick, id.xy, fast);
 }

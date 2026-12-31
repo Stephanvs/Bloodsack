@@ -2,13 +2,14 @@
 // gets the total. Three passes: the sum of each block of 1024, the sums before each block, and the
 // sums inside. Up to 4096 blocks.
 #include "layout.slang"
+#include "atomic.slangh"
 
 COMPUTE_WRITE(RWStructuredBuffer<uint>, state, 0);
 COMPUTE_WRITE(RWStructuredBuffer<uint>, work, 1);
 
 uint value(uint i, uint n) { return i < n ? work[u.from + i] & u.mask : 0; }
 
-groupshared uint sum;
+groupshared ATOMIC_UINT sum;
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -18,9 +19,9 @@ void sum_blocks_cs(uint3 group : SV_GroupID, uint t : SV_GroupIndex)
     if (t == 0) sum = 0;
     GroupMemoryBarrierWithGroupSync();
     uint at = group.x * 1024 + t * 4;
-    InterlockedAdd(sum, value(at, n) + value(at + 1, n) + value(at + 2, n) + value(at + 3, n));
+    ATOMIC_ADD(sum, value(at, n) + value(at + 1, n) + value(at + 2, n) + value(at + 3, n));
     GroupMemoryBarrierWithGroupSync();
-    if (t == 0) work[u.blocks + group.x] = sum;
+    if (t == 0) work[u.blocks + group.x] = ATOMIC_LOAD(sum);
 }
 
 groupshared uint before[2][256];

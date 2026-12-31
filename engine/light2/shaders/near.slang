@@ -1,10 +1,11 @@
+#include "output.slangh"
 // How near and how far the nearest thing is around each way. Where all of it is farther than a place, that place is in full light, and
 // where all of it is nearer, in full shadow. Only between them has a shader to look closer.
 #include "cells.slangh"
 #include "row.slangh"
 COMPUTE_SAMPLED(Sampler2D, ways, 0);
 COMPUTE_READ(StructuredBuffer<Row>, rows, 1);
-COMPUTE_WRITE(RWTexture2D<float4>, around, 0);
+COMPUTE_OUTPUT_2D(float4, around, 0, "rgba16f");
 COMPUTE_FRAME;
 COMPUTE_UNIFORM(Space, space, 1);
 
@@ -38,5 +39,5 @@ void near_cs(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane
     }
     // As parts of the range, which 16 bits hold well enough for this. Rounded so that neither ever says too much.
     float far = max(rows[row].far, 1e-3);
-    around[id.xy] = float4(all_, slit) / far * float4(0.999, 1.001, 0.999, 1.001);
+    COMPUTE_STORE(around, id.xy, float4(all_, slit) / far * float4(0.999, 1.001, 0.999, 1.001));
 }
