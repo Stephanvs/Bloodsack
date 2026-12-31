@@ -1,0 +1,158 @@
+namespace first_use
+
+const CORE: Vec<str> = ["glass", "bent", "cut-out", "fade", "far-caster", "shadow-lamp", "dynamic-on", "resize", "window-resize"]
+const OTHER: Vec<str> = ["water", "flat-lamp", "flat-bounce", "menu", "captions", "paths"]
+const VFX: Vec<str> = ["vfx-sprite", "vfx-lying", "vfx-streak", "vfx-flipbook", "vfx-model", "vfx-light", "vfx-ribbon", "vfx-trail", "vfx-hidden", "vfx-pixel", "vfx-scene"]
+const LENS: Vec<str> = ["lens-on", "lens-adapt", "lens-glow", "lens-reflections", "lens-focus", "lens-motion", "lens-grade", "lens-grain", "lens-fringe", "lens-vignette", "lens-sharp", "lens-table", "lens-filter", "lens-temporal", "lens-balanced", "lens-super", "lens-multisample"]
+
+@derive(std.Json)
+struct FrameTime { frame: u64, total: f64, cpu: f64, made: Made }
+
+@derive(std.Json)
+struct Row {
+    backend: str
+    name: str
+    startup_ms: f64
+    baseline_ms: f64
+    baseline_cpu_ms: f64
+    first: FrameTime
+    warm_ms: f64
+    warm_cpu_ms: f64
+    largest_ms: f64
+    largest_frame: u64
+    events: Vec<FrameTime>
+    later_pipelines: u32
+    startup_pipelines: u32
+}
+
+/// Each invocation has fresh devices and renderers. `dx|vk|native core|lens|CASE [rounds]`.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads } {
+    let args = std.os.args()
+    let backend: platform.Backend = if args.len() > 0 && args[0] == "vk" { .Vulkan } else if args.len() > 0 && args[0] == "native" { .NativeVulkan } else { .Direct3d12 }
+    let names = if args.len() < 2 || args[1] == "core" { CORE.clone() } else if args[1] == "lens" { LENS.clone() } else if args[1] == "other" { OTHER.clone() } else if args[1] == "vfx" { VFX.clone() } else { [args[1].clone()].to_vec() }
+    let rounds = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 1 } else { 1 }
+    provide { platform.Plain, vulkan.Backend, lens.Held, EmptyLoans } {
+        try {
+            let p = platform.start(video: true, silent: true)?
+            defer platform.stop(move p)
+            for _ in 0..rounds { for name in names {
+                let row = provide { Count, render.Engine } { run(p, backend, name)? }
+                std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
+            } }
+            0
+        } catch {
+            gpu.Error { what, why } | platform.Error { what, why } => { std.sys.Stdio.eprintln("first_use: $what: $why"); 1 }
+            _ => { std.sys.Stdio.eprintln("first_use: could not write the report"); 1 }
+        }
+    }
+}
+
+fn run(p: platform.Platform, backend: platform.Backend, name: str) -> Row needs { platform.Plain, Creation, lens.Camera, liquid.Shelf, screen.Easel, paths.Tracer } fails { gpu.Error, platform.Error } {
+    let g = platform.open_gpu(p, backend: backend)?
+    defer g.close()
+    p.expect_backend(g, backend)?
+    if name == "window-resize" { return measure_window(p, mut g, backend)? }
+    if name == "water" { return provide { liquid.Show } { measure(mut g, backend, name)? } }
+    if name == "menu" { return provide { screen.Screen } { measure(mut g, backend, name)? } }
+    if name.starts_with("flat-") { return provide { light2.Lamps } { measure(mut g, backend, name)? } }
+    if name == "paths" { return provide { rays.Tracing, paths.Traced } { measure(mut g, backend, name)? } }
+    if name == "shadow-lamp" {
+        provide { light.Dynamic(light.Options { rests: false }) } { measure(mut g, backend, name)? }
+    } else if name.starts_with("lens-") && name != "lens-on" {
+        provide { lens.Film } { measure(mut g, backend, name)? }
+    } else { measure(mut g, backend, name)? }
+}
+
+fn measure(mut g: gpu.Gpu, backend: platform.Backend, name: str) -> Row needs { gpu.Driver, render.Passes, Creation, lens.Camera, liquid.Shelf, screen.Easel, paths.Tracer } fails { gpu.Error } {
+    let start = g.now_ns()
+    let r = render.Renderer.open(mut g)?
+    r.exact = true
+    let fixture = Fixture.new(name)
+    let target = g.texture(gpu.TextureSpec { width: 640, height: 360, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    if name.starts_with("vfx-") { fixture.effects_target = .Some(g.texture(gpu.TextureSpec { width: 640, height: 360, format: .Rgba16Float, uses: gpu.TextureUse { sampled: true, target: true } })?) }
+    let assets = try add_models(mut r, mut g)
+    let result = try {
+        assets?
+        let open_ms = ms(g.now_ns() - start)
+        let init = Creation.take()
+        let before: Vec<f64> = []
+        let before_cpu: Vec<f64> = []
+        let startup = 0.0f64
+        let startup_pipelines = init.graphics + init.computes
+        for i in 0..60u64 {
+            let x = draw(mut g, mut r, target, name, i, false, mut fixture)?
+            startup_pipelines += x.made.graphics + x.made.computes
+            if i == 0 { startup = open_ms + x.total }
+            if i >= 30 { before.push(x.total); before_cpu.push(x.cpu) }
+        }
+        let after = if name == "resize" { g.texture(gpu.TextureSpec { width: 960, height: 540, format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })? } else { target }
+        let row = try {
+            if name == "dynamic-on" {
+                provide { light.Dynamic(light.Options { rests: false }) } { finish_run(mut g, mut r, after, backend, name, startup, startup_pipelines, before, before_cpu, mut fixture)? }
+            } else if name == "lens-on" {
+                provide { lens.Film } { finish_run(mut g, mut r, after, backend, name, startup, startup_pipelines, before, before_cpu, mut fixture)? }
+            } else { finish_run(mut g, mut r, after, backend, name, startup, startup_pipelines, before, before_cpu, mut fixture)? }
+        }
+        if name == "resize" { g.release_texture(after) }
+        row?
+    }
+    fixture.close(mut g)
+    r.close(g)
+    g.release_texture(target)
+    result?
+}
+
+fn finish_run(mut g: gpu.Gpu, mut r: render.Renderer, target: gpu.Texture, backend: platform.Backend, name: str, startup: f64, startup_pipelines: u32, before: Vec<f64>, before_cpu: Vec<f64>, mut fixture: Fixture) -> Row needs { gpu.Driver, render.Passes, Creation, lens.Camera, liquid.Shelf, screen.Easel, paths.Tracer } fails { gpu.Error } {
+    let first = draw(mut g, mut r, target, name, 60, true, mut fixture)?
+    let later: Vec<f64> = []
+    let cpu: Vec<f64> = []
+    let largest = first.total
+    let largest_frame = first.frame
+    let events: Vec<FrameTime> = []
+    let pipelines = 0u32
+    for i in 61..91u64 {
+        let x = draw(mut g, mut r, target, name, i, true, mut fixture)?
+        if x.total > largest { largest = x.total; largest_frame = x.frame }
+        later.push(x.total)
+        cpu.push(x.cpu)
+        pipelines += x.made.graphics + x.made.computes
+        if x.made.graphics + x.made.computes > 0 { events.push(move x) }
+    }
+    Row { backend: "$backend", name: name.clone(), startup_ms: startup, baseline_ms: median(before), baseline_cpu_ms: median(before_cpu), first: move first, warm_ms: median(later), warm_cpu_ms: median(cpu), largest_ms: largest, largest_frame, events: move events, later_pipelines: pipelines, startup_pipelines }
+}
+
+fn draw(mut g: gpu.Gpu, mut r: render.Renderer, target: gpu.Texture, name: str, i: u64, active: bool, mut fixture: Fixture) -> FrameTime needs { gpu.Driver, render.Passes, Creation, lens.Camera, liquid.Shelf, screen.Easel, paths.Tracer } fails { gpu.Error } {
+    g.wait()
+    let _ = Creation.take()
+    r.time = i.to_f32() / 60.0
+    let s = scene(name, active)
+    let begun = g.now_ns()
+    if name.starts_with("lens-") { configure_lens(name, active, i)? }
+    fixture.before(name, active, i)
+    if name == "captions" && active && fixture.game is .None { fixture.game = .Some(g.texture(gpu.TextureSpec { width: target.width, height: target.height, format: target.format, uses: gpu.TextureUse { sampled: true, target: true } })?) }
+    let onto = if name == "captions" && active { fixture.game ?? target } else { target }
+    let c = g.commands()?
+    let drawn = try {
+        r.draw(mut g, mut c, s, onto)?
+        if name.starts_with("vfx-") {
+            let effects = fixture.effects_target ?? target
+            c.blit(target, effects)
+            if active { fixture.effects(mut g, mut c, r, effects, name, s, i)? }
+            c.blit(effects, target)
+        }
+        if name == "captions" && active { fixture.captions(mut g, mut c, target, onto)? }
+    }
+    let cpu = ms(g.now_ns() - begun)
+    let sent = try c.submit_and_wait(g)
+    let total = ms(g.now_ns() - begun)
+    drawn?
+    sent?
+    FrameTime { frame: i, total, cpu, made: Creation.take() }
+}
+
+fn ms(ns: u64) -> f64 { ns.to_f64() / 1000000.0 }
+fn median(xs: Vec<f64>) -> f64 {
+    let out = xs.clone()
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if out.is_empty() { 0.0 } else { out[out.len() / 2] }
+}
