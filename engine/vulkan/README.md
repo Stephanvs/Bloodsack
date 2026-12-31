@@ -1,6 +1,8 @@
 # vulkan
 
-A second way to the graphics card for `engine/gpu`: the engine's own Vulkan backend, without SDL between. It needs Windows and a driver with Vulkan 1.3, 16-bit numbers in shaders, and shaders that read and write textures without naming their format.
+A second way to the graphics card for `engine/gpu`: the engine's own Vulkan backend, without SDL between. It needs Windows or Linux and a driver with Vulkan 1.3, 16-bit numbers in shaders, and shaders that read and write textures without naming their format.
+
+On Linux, build SDL as [the Linux guide](../../docs/linux.md) says, then run `sh tools/platform/link-vulkan.sh` once. It copies a regular file of the system loader for the linker; a shipped game uses its player's `libvulkan.so.1`. Both X11 and Wayland window handles are supported. The message buffer uses SDL's four-byte spinlock there, in the same reserved space as the Windows lock. Linux runtime validation is reported separately from the Windows tests.
 
 It is a choice and never the default. It has not run under Vulkan's validation layer yet, and its windows have only been tried hidden. Direct3D 12 through SDL stays what a game gets when it names nothing.
 
