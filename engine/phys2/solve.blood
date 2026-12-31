@@ -105,10 +105,25 @@ pub fn Space.step(mut s: Space, dt: f32) {
     find_pairs(mut s)
     // Here no collider waits in `moved`, so nothing else names a row.
     if s.made * 2 > s.awake_contacts.len() { tidy(mut s) }
+    s.standing = false
+    if !s.standers.is_empty() {
+        if !s.holds.is_empty() { feel_holds(mut s) }
+        see_standers(mut s)
+    }
+    if !s.standing { keep_holds(mut s) }
     touch_all(mut s, dt)
+    // What hangs on something that moves is awake. The list grows while it wakes others.
+    let j: u64 = 0
+    while j < s.awake_joints.len() {
+        let one = s.joints[s.awake_joints[j].to_u64()]
+        keep_awake(mut s, one.a, one.b, dt)
+        keep_awake(mut s, one.b, one.a, dt)
+        j += 1
+    }
     if s.awake.is_empty() { return }
     solve(mut s, dt)
     finish(mut s, dt)
+    if !s.standers.is_empty() { carry_standers(mut s) }
     if s.config.sleeping { rest(mut s, dt) }
 }
 
@@ -345,7 +360,6 @@ priv fn first_mover(s: Space, k: u64) -> u32 {
 priv fn touch_all(mut s: Space, dt: f32) {
     let slop = slop_of(s.config)
     let skin = skin_of(s.config)
-    let moving_at = s.config.sleep_below * s.config.unit
     let above = s.config.bounce_above * s.config.unit
     let packs = std.mem.replace(mut s.work.packs, Packs {})
     clear_packs(mut packs)
@@ -358,6 +372,8 @@ priv fn touch_all(mut s: Space, dt: f32) {
         let bb = s.contacts[k].bb
         let had = s.contacts[k].touching
         let sensor = s.contacts[k].sensor
+        // Who stands on something that gives way has contacts of its own.
+        let loose = s.standing && (s.more[ba.to_u64()].loose || s.more[bb.to_u64()].loose)
         let xa = s.bodies[ba.to_u64()].center
         let xb = s.bodies[bb.to_u64()].center
         let d = xb.sub(xa)
@@ -371,9 +387,9 @@ priv fn touch_all(mut s: Space, dt: f32) {
             let arm = s.bodies[ba.to_u64()].reach + 0.5 * gap
             s.contacts[k].normal = n
             s.contacts[k].gap = gap
-            keep_awake(mut s, ba, bb, moving_at)
-            keep_awake(mut s, bb, ba, moving_at)
-            if !s.contacts[k].passing {
+            keep_awake(mut s, ba, bb, dt)
+            keep_awake(mut s, bb, ba, dt)
+            if !s.contacts[k].passing && !loose {
                 enlist(mut s, mut packs, k, one_point_at(n, n.scale(arm), n.scale(arm - apart), gap, s.contacts[k].push[0], s.contacts[k].drag[0]), above)
             }
             i += 1
@@ -424,9 +440,9 @@ priv fn touch_all(mut s: Space, dt: f32) {
         }
         if !has { s.contacts[k].passing = false }
         if has != had { report(mut s, k, m, has) }
-        if has && !sensor && !s.contacts[k].passing {
-            keep_awake(mut s, ba, bb, moving_at)
-            keep_awake(mut s, bb, ba, moving_at)
+        if has && !sensor && !s.contacts[k].passing && !loose {
+            keep_awake(mut s, ba, bb, dt)
+            keep_awake(mut s, bb, ba, dt)
             enlist(mut s, mut packs, k, m, above)
         }
     }
@@ -558,6 +574,7 @@ priv fn part_missed(mut s: Space, mut moves: Vec<Motion>) {
         let (deep, normal) = sunk_by(s, moves, one.contact.to_u64())
         if deep <= slop { continue }
         let c = s.contacts[one.contact.to_u64()]
+        if s.standing && (s.more[c.ba.to_u64()].loose || s.more[c.bb.to_u64()].loose) { continue }
         let (a, b) = (s.bodies[c.ba.to_u64()], s.bodies[c.bb.to_u64()])
         let free_a = if a.awake_at != NONE && s.more[c.ba.to_u64()].joints == NONE { a.inv_mass } else { 0.0 }
         let free_b = if b.awake_at != NONE && s.more[c.bb.to_u64()].joints == NONE { b.inv_mass } else { 0.0 }
@@ -623,15 +640,22 @@ priv fn enlist(mut s: Space, mut packs: Packs, k: u64, m: Manifold, above: f32) 
 @inline
 priv fn closing(a: BodyRow, b: BodyRow, p: Point, n: math.Vec2) -> f32 { b.v.add(spun(b.w, p.rb)).scale(b.time).sub(a.v.add(spun(a.w, p.ra)).scale(a.time)).dot(n) }
 
+/// Whether a body that moves by itself changes its place in a step. A lift that eases to its goal ends with a speed that
+/// is lost in rounding, and what lies on it may sleep then.
+priv fn gets_on(b: BodyRow, dt: f32) -> bool {
+    if b.time == 0.0 || (b.v == math.Vec2.ZERO && b.w == 0.0) { return false }
+    along(b.center, b.v, b.time * dt) != b.center || b.pose.rotation.and_then(Rot.of(b.w * b.time * dt)) != b.pose.rotation
+}
+
 /// Wakes `a` when `b` is awake and is dynamic, or moves by itself.
 @inline
-priv fn keep_awake(mut s: Space, a: u32, b: u32, moving_at: f32) {
+priv fn keep_awake(mut s: Space, a: u32, b: u32, dt: f32) {
     let ka = s.bodies[a.to_u64()].kind
     if !(ka is .Dynamic) { return }
     let kb = s.bodies[b.to_u64()].kind
     if kb is .Fixed || s.bodies[b.to_u64()].awake_at == NONE { return }
     if kb is .Kinematic {
-        if norm(s.bodies[b.to_u64()].v) + fabs(s.bodies[b.to_u64()].w) * s.bodies[b.to_u64()].reach <= moving_at { return }
+        if !gets_on(s.bodies[b.to_u64()], dt) { return }
         s.more[a.to_u64()].rest = 0.0
     }
     if s.bodies[a.to_u64()].awake_at == NONE { wake(mut s, a) }
@@ -702,6 +726,11 @@ priv fn solve(mut s: Space, dt: f32) {
         })
     }
     let packs = std.mem.replace(mut s.work.packs, Packs {})
+    let above = s.config.bounce_above * s.config.unit
+    if s.standing {
+        list_standers(s, mut moves, mut weights, mut drive, h)
+        enlist_standers(mut s, mut packs, above)
+    }
     let push_out = s.config.push_out * s.config.unit
     let loose = Pass { soft: soften(fmin(s.config.contact_hertz, 0.25 / h), s.config.contact_damping, h), inv_h, push_out, pull: true }
     let firm = Pass { soft: soften(fmin(s.config.ground_hertz, 0.5 / h), s.config.contact_damping, h), ..loose }
@@ -719,35 +748,46 @@ priv fn solve(mut s: Space, dt: f32) {
     let knots = std.mem.take(mut s.work.knots)
     let on_chain = std.mem.take(mut s.work.on_chain)
     string_up(mut s, mut knots, mut on_chain)
-    free_chains(mut s, mut knots)
+    let taut = std.mem.take(mut s.work.taut)
+    part_chains(s, mut knots, mut taut)
+    tune_taut(s, mut taut, h)
     for k in knots { s.joints[k.joint.to_u64()].push = math.Vec2.ZERO }
     factor_chains(mut knots, s.joints, weights, moves)
+    factor_chains(mut taut, s.joints, weights, moves)
     // An eighth of a turn in a substep. Past that the arm of a joint points nowhere useful, and pulling
     // on it feeds the spin.
     let top = Top { speed: 400.0 * s.config.unit, spin: 0.25 * PI * inv_h }
     for _ in 0..substeps {
         pull_down(mut moves, drive)
         for k in s.awake_joints { with_bodies(mut s.joints[k.to_u64()], weights, mut moves, top) { mut j, mut a, mut b => warm_joint(j, mut a, mut b) } }
+        warm_taut(taut, mut s.joints, weights, mut moves, top)
         warm_packs(packs, weights, mut moves)
         solve_joints(mut s, weights, mut moves, h, inv_h, top, true)
+        solve_taut(mut taut, mut s.joints, weights, mut moves, true)
         still_chains(mut knots, mut s.joints, weights, mut moves)
         solve_packs(mut packs, weights, mut moves, loose, firm)
+        // Once more, because what lands on a bridge has just pushed its planks apart.
+        solve_taut(mut taut, mut s.joints, weights, mut moves, true)
         move_on(mut moves, top, h)
         close_chains(mut knots, s.joints, weights, mut moves, 0.02 * s.config.unit, inv_h)
         factor_chains(mut knots, s.joints, weights, moves)
+        factor_chains(mut taut, s.joints, weights, moves)
         // What the bent way left over is taken out where the joints stand now, without speed.
         close_chains(mut knots, s.joints, weights, mut moves, 0.02 * s.config.unit, 0.0)
         solve_joints(mut s, weights, mut moves, h, inv_h, top, false)
+        solve_taut(mut taut, mut s.joints, weights, mut moves, false)
         still_chains(mut knots, mut s.joints, weights, mut moves)
         solve_packs(mut packs, weights, mut moves, loose_after, firm_after)
+        solve_taut(mut taut, mut s.joints, weights, mut moves, false)
     }
     // A joint keeps the pull of one substep, as the soft solver does, which may take over in the next step.
     for k in knots { s.joints[k.joint.to_u64()].push = s.joints[k.joint.to_u64()].push.scale(1.0 / substeps.to_f32()) }
     unpack(packs, mut s.contacts)
-    let above = s.config.bounce_above * s.config.unit
     bounce_all(mut packs, weights, mut moves, mut s.contacts, above)
+    if s.standing { read_standers(mut s, moves, packs, h) }
     s.work.packs = move packs
     s.work.knots = move knots
+    s.work.taut = move taut
     s.work.on_chain = move on_chain
     s.work.moves = move moves
     s.work.weights = move weights
@@ -988,6 +1028,7 @@ priv fn bounce_all(mut p: Packs, weights: [Weight], mut m: [Motion], mut contact
         }
     }
     for l in p.lively {
+        if l.row.contact == NONE { continue }
         contacts[l.row.contact.to_u64()].push[0] = l.row.one.push
         contacts[l.row.contact.to_u64()].push[1] = l.row.two.push
     }
@@ -1024,7 +1065,9 @@ priv fn finish(mut s: Space, dt: f32) {
         let center = b.center.add(l.dp)
         let speed = fmax(norm(l.v) + fabs(l.w) * b.reach, 0.5 * (norm(l.dp) + fabs(l.dq.s) * b.reach) / dt)
         // Slow time is not rest, and a body whose time stands still keeps its speed for later.
-        let resting = more.may_sleep && b.time > 0.0 && speed <= s.config.sleep_below * s.config.unit * fmin(b.time, 1.0)
+        // What moves by itself goes as slowly as the game says, so only standing still is rest for it.
+        let still = if b.kind is .Dynamic { speed <= s.config.sleep_below * s.config.unit * fmin(b.time, 1.0) } else { !gets_on(b, dt) }
+        let resting = more.may_sleep && b.time > 0.0 && still
         if b.time == 1.0 {
             s.bodies[i].v = l.v
             s.bodies[i].w = l.w

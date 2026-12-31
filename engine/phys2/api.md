@@ -159,7 +159,8 @@ pub fn walk(mut space: Space, mut owners: Owners, mut mover: sack.Store<Mover>, 
 pub enum Kind {
     /// Gravity, contacts, joints and its own velocity.
     Dynamic
-    /// Its own velocity only. It pushes dynamic bodies and nothing pushes it: a lift, a door.
+    /// Its own velocity only. It pushes dynamic bodies and nothing pushes it: a lift, a door. It turns about its
+    /// own place, wherever its colliders sit, so a door with its hinge there has a collider beside it.
     Kinematic
     /// Nothing: the level.
     Fixed
@@ -169,7 +170,7 @@ pub enum Kind {
 @derive(Copy, Eq, sack.Component)
 pub struct Body {
     pub kind: Kind = Kind.Dynamic
-    /// Units a second. The step writes it back, and a game may set it at any time.
+    /// Units a second, of the centre of mass. The step writes it back, and a game may set it at any time.
     pub velocity: math.Vec2 = math.Vec2.ZERO
     /// Radians a second, anticlockwise. The step writes it back.
     pub spin: f32 = 0.0
@@ -288,7 +289,9 @@ pub struct Config {
     pub contact_damping: f32 = 2.0
     /// The fastest that overlap is pushed out, in metres a second.
     pub push_out: f32 = 3.0
-    /// How stiff joints are, in cycles a second. It is held to half the substep rate.
+    /// How stiff joints are, in cycles a second. It is held to half the substep rate. A chain of hinges between two
+    /// things that do not move, such as a bridge, is four times as stiff, while its gaps add up to less than half a
+    /// hundredth of its length. A bridge that is too short for its banks gets softer, and keeps the gap that is missing.
     pub joint_hertz: f32 = 120.0
     pub joint_damping: f32 = 5.0
     /// How often a substep goes over the joints. More holds long chains and heavy loads better.
@@ -472,7 +475,14 @@ pub fn Space.joint_beyond(s: Space, id: JointId) -> f32
 /// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
 ///
 /// It stands upright and does not turn. What falls on it lands on it, sensors notice it, and other movers
-/// walk into it. It pushes bodies with at most `strength`, and nothing pushes it.
+/// walk into it. It pushes bodies with at most `strength`, and those who stand on them go along. Nothing pushes it while
+/// it stands on solid ground. On something that gives way it is a body, and can be pushed off.
+///
+/// A game that puts it somewhere else, at a door or a checkpoint, also sets `grounded` to false and `stands_on` to
+/// `None`. Else it arrives with the speed of the cart that it stood on.
+///
+/// Known limits: when somebody pushes a crate again and again with pauses, whoever stands on it slips back by up to
+/// 20 centimetres.
 @derive(Copy, sack.Component)
 pub struct Mover {
     pub shape: Shape = Shape.capsule(height: 1.8, radius: 0.3)
@@ -489,12 +499,16 @@ pub struct Mover {
     pub follow_down: f32 = 0.3
     /// The most force it puts on a dynamic body in its way.
     pub strength: f32 = 20.0
+    /// Its mass. On what gives way it is what a box of this mass would be in its place: it bends a bridge, lands on a
+    /// seesaw with this force, and a cart with a driver is slower to start and rolls further. `None` takes it from its
+    /// outline, as if it had a density of 1. With 0 it weighs nothing. More than 100 times what is below it counts as that.
+    pub mass: Option<f32> = Option.None
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
     /// It falls through one-way platforms. Set it while the player holds down. A short press is enough, because
     /// it goes on through a platform that it is in.
     pub drop: bool = false
-    /// Bodies, sensors and other movers see it. Off, it is a ghost that still walks on the ground.
+    /// Bodies, sensors and other movers see it. Off, it is a ghost that walks on the ground and weighs nothing.
     pub solid: bool = true
     /// Written by the walk: it stands on something it can walk on.
     pub grounded: bool = false
@@ -837,6 +851,7 @@ pub struct Push {
 }
 
 /// Bodies, their colliders and joints, and all that the solver remembers about them.
+@derive(Keep)
 pub struct Space {
     /// Units a second, each second.
     pub gravity: math.Vec2 = math.Vec2 { x: 0.0, y: -10.0 }
@@ -954,7 +969,7 @@ pub fn Space.change(mut s: Space, id: BodyId, body: Body)
 /// says why.
 pub fn Space.pose(s: Space, id: BodyId) -> Pose
 
-/// Where a body's centre of mass is.
+/// Where a body's centre of mass is. A kinematic or fixed body has its own place for it.
 pub fn Space.center(s: Space, id: BodyId) -> math.Vec2
 
 /// How fast a body's centre of mass moves, in its own time.

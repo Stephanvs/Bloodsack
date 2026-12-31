@@ -12,7 +12,7 @@ functions of the package, in the namespace `worlds`.
 | `bake` | The baked form of a level: one block of bytes that loads without reading text or comparing names |
 | `build` | Tile maps and ground as components, described in a level as plain values and built when they arrive |
 | `collapse` | Wave function collapse: fills a map so that every two neighbours fit, after rules or after an example |
-| `collision` | The solid cells of a layer as few shapes: boxes for square grids, and outlines for every grid |
+| `collision` | What is solid in a layer as few shapes: boxes for square grids, and outlines for every grid |
 | `erosion` | Rain and landslides that wear ground down |
 | `grid` | The three grids a tile map can have, and the way between cells and places in the world |
 | `level` | A level as data: named placements, prefabs, groups and settings, read from text or built by code |
@@ -322,7 +322,7 @@ pub fn fill(f: Fits, how: Filling) -> Filled fails { NoFill }
 pub fn Filled.draw(r: Filled, mut m: TileMap, layer: u64, x: i32, y: i32)
 ```
 
-## `collision.blood`: The solid cells of a layer as few shapes: boxes for square grids, and outlines for every grid
+## `collision.blood`: What is solid in a layer as few shapes: boxes for square grids, and outlines for every grid
 
 ```blood
 /// A box along the axes, in the world.
@@ -340,11 +340,15 @@ pub fn TileMap.chunk_boxes(m: TileMap, layer: u64, chunk_x: i32, chunk_y: i32) -
 /// `boxes` for the cells from `(x0, y0)` to `(x1, y1)`, both included.
 pub fn TileMap.boxes_in(m: TileMap, layer: u64, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<Box2>
 
-/// The solid shapes of the tiles that have one of their own, each anticlockwise.
+/// The solid shapes of the tiles that have one of their own, each anticlockwise. They go with `boxes`, for who wants
+/// solid pieces and not lines. `outlines` has them already.
 pub fn TileMap.shapes(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>>
 
-/// The lines around the full cells, on any grid. Each is closed: its last point joins the first. Cells that
-/// touch only at a corner get lines of their own. Tiles with a shape of their own are in `TileMap.shapes`.
+/// The lines around everything solid in a layer: full tiles and tiles with a shape of their own, on any grid. Each
+/// is closed: its last point joins the first. Cells that touch only at a corner get lines of their own.
+///
+/// On square and isometric grids tiles that touch become one piece. So the ground goes in one line from a flat
+/// floor over a slope and back, and nothing that rolls or runs over it meets a seam.
 ///
 /// The open side is on the left of each line and the solid one on its right, so the top of a floor goes from
 /// left to right. That is what a physics engine wants of ground, such as `phys2.Chain.around(map.outlines(0))`.

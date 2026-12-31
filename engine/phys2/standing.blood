@@ -1,0 +1,376 @@
+/// What a mover is to the solver: while it stands on something that gives way it is an ordinary body of its mass that
+/// never turns, with friction under its feet.
+namespace phys2
+
+/// A mover that stands on the ground. On solid ground its stand-in is a wall, as in the air. On something that gives way
+/// it is what a box of its mass would be in its place: it touches everything at its outline, so two planks share its
+/// weight, a ball has to take it along, and between a lift and a ceiling it stops the lift. What it does by itself, its
+/// steps and jumps, `Space.walk` adds after the step.
+@derive(Copy, Keep, std.Default)
+priv struct Stander {
+    /// Its stand-in, and what the walk says that it stands on.
+    priv body: BodyId
+    priv on: BodyId
+    priv mass: f32 = 0.0
+    /// The friction under its feet, which holds it on the steepest ground that it can stand on.
+    priv grip: f32 = 1.0
+    priv drops: bool = false
+    /// It came down on what it stands on since the last step, with more than a metre a second.
+    priv lands: bool = false
+    /// The walk said since the last step that it still stands.
+    priv here: bool = false
+    /// It stands on something that gives way.
+    priv loose: bool = false
+    /// Something strong holds it against what does not give way, such as a lift against a ceiling. It is a wall then.
+    priv squeezed: bool = false
+    /// Its velocity without its own steps, how far the last step took it, and which step that was.
+    priv v: math.Vec2 = math.Vec2.ZERO
+    priv went: math.Vec2 = math.Vec2.ZERO
+    priv went_at: u64 = 0
+    /// What it pressed on, in `holds`.
+    priv first: u32 = 0
+    priv last: u32 = 0
+}
+
+/// What a stander pressed on something with, for the next step to begin with.
+@derive(Copy, Keep, std.Default)
+priv struct Hold {
+    priv on: ColliderId
+    priv id: u32 = 0
+    priv push: f32 = 0.0
+    priv drag: f32 = 0.0
+}
+
+/// A stander and one collider that it touches.
+@derive(Copy)
+priv struct Meets {
+    priv stander: u32
+    priv collider: u32
+    /// The normal points out of the collider.
+    priv m: Manifold
+    priv under: bool
+    /// Something above it that does not give way.
+    priv ceiling: bool = false
+    /// Its place in `Packs.left`, if it has one.
+    priv at: Option<u64> = Option.None
+}
+
+/// Who is heavier than this many times what it stands on counts for that much. Heavier things press what is below them
+/// flat, a box as well as a mover.
+const MOST: f32 = 100.0
+/// The same for the step in which it lands. Knees bend, so not all of it arrives at once. A stiff box of twenty times a
+/// crate throws the crate up when it falls on it, and a hero who jumped on one twice would be on the floor.
+const MOST_LANDING: f32 = 1.0
+/// Pressed against a ceiling with this many times its weight a stander is a wall. A light body between two strong ones is
+/// soft to the solver, and a lift would get through it.
+const SQUEEZE: f32 = 20.0
+/// Who weighs nothing still needs a mass to be moved.
+const LIGHTEST: f32 = 0.000001
+
+/// Looks what every stander touches, and which of them stand on something that gives way.
+priv fn see_standers(mut s: Space) {
+    let up = unit_or(s.gravity.neg(), math.Vec2.Y)
+    let slop = slop_of(s.config)
+    let meets = std.mem.take(mut s.work.meets)
+    let walk = std.mem.take(mut s.work.walk)
+    let found = std.mem.take(mut s.work.found)
+    meets.clear()
+    // Without a pull nobody stands on anything. Seen from above a crate would carry off whom it touches from below.
+    if s.gravity == math.Vec2.ZERO { for n in 0..s.standers.len() { s.standers[n].here = false } }
+    for w in s.standers {
+        let row = find_row(s, w.body)
+        if row != NONE {
+            s.more[row.to_u64()].loose = false
+            s.more[row.to_u64()].stander = NONE
+        }
+    }
+    s.standers.retain { w => w.here }
+    for n in 0..s.standers.len() {
+        let row = find_row(s, s.standers[n].body)
+        if row != NONE { s.more[row.to_u64()].stander = n.to_u32() }
+    }
+    for n in 0..s.standers.len() {
+        s.standers[n].loose = false
+        let w = s.standers[n]
+        let row = find_row(s, w.body)
+        if row == NONE || !w.here { continue }
+        let own = s.more[row.to_u64()].colliders
+        if own == NONE || s.bodies[row.to_u64()].off || !may_be_loose(s, w, row) { continue }
+        let mine = s.colliders[own.to_u64()]
+        let pose = s.bodies[row.to_u64()].pose
+        let bounds = s.shapes[own.to_u64()].bounds(pose).grown(3.0 * slop)
+        found.clear()
+        tree_query(s.moving, bounds, mut walk, mut found)
+        tree_query(s.still, bounds, mut walk, mut found)
+        // In the order of their numbers, so that the shape of the tree never shows in what happens.
+        found.sort()
+        for k in found {
+            let c = s.colliders[k.to_u64()]
+            if !c.live || c.sensor || c.body == row || (c.mask & mine.layer) == 0 || (mine.mask & c.layer) == 0 || (c.one_way && w.drops) { continue }
+            let other = s.bodies[c.body.to_u64()]
+            let m = look(s, k.to_u64(), own.to_u64(), seen_from(other.pose, pose), 3.0 * slop, slop)
+            if m.count == 0 { continue }
+            if c.one_way && !pressed_on(s, w.body, k) && (m.normal.y < 0.7 || least_gap(m) < -2.0 * slop) { continue }
+            m = in_world(m, other, s.bodies[row.to_u64()])
+            let under = m.normal.dot(up) > 0.5
+            if under && other.kind is .Dynamic && (other.awake_at != NONE || norm(w.v) > s.config.sleep_below * s.config.unit) { s.standers[n].loose = true }
+            meets.push(Meets { stander: n.to_u32(), collider: k, m, under, ceiling: !(other.kind is .Dynamic) && stander_of(s, c.body).is_none() && m.normal.dot(up) < -0.5 })
+        }
+    }
+    // Who stands on somebody who stands on a raft stands on the raft.
+    for _ in 0..s.standers.len() {
+        let more = false
+        for x in meets {
+            if !x.under || s.standers[x.stander.to_u64()].loose { continue }
+            if stander_of(s, s.colliders[x.collider.to_u64()].body) is .Some(n) && s.standers[n].loose {
+                s.standers[x.stander.to_u64()].loose = true
+                more = true
+            }
+        }
+        if !more { break }
+    }
+    // `meets` has them one stander after the other.
+    let i: u64 = 0
+    for n in 0..s.standers.len() {
+        let below: f32 = 0.0
+        while i < meets.len() && meets[i].stander.to_u64() == n {
+            let x = meets[i]
+            i += 1
+            if !x.under { continue }
+            let body = s.colliders[x.collider.to_u64()].body
+            if stander_of(s, body) is .Some(other) { if s.standers[other].loose { below += s.standers[other].mass } } else if s.bodies[body.to_u64()].kind is .Dynamic { below += s.more[body.to_u64()].mass }
+        }
+        if !s.standers[n].loose { continue }
+        s.standers[n].mass = fclamp(s.standers[n].mass, LIGHTEST, fmax((if s.standers[n].lands { MOST_LANDING } else { MOST }) * below, LIGHTEST))
+        let w = s.standers[n]
+        s.more[find_row(s, w.body).to_u64()].loose = true
+        s.standing = true
+    }
+    // Who does not walk again before the next step is a wall in it.
+    for n in 0..s.standers.len() { s.standers[n].here = false }
+    s.work.meets = move meets
+    s.work.walk = move walk
+    s.work.found = move found
+}
+
+/// Whether something at this stander may give way. Most stand on a floor or on what sleeps, and nothing more has to be
+/// looked at for them.
+priv fn may_be_loose(s: Space, w: Stander, row: u32) -> bool {
+    if norm(w.v) > s.config.sleep_below * s.config.unit { return true }
+    // On somebody's head, who may stand on something loose.
+    let on = find_row(s, w.on)
+    if on != NONE && stander_of(s, on).is_some() { return true }
+    let edge = s.more[row.to_u64()].contacts
+    while edge != NONE {
+        let c = s.contacts[(edge / 2).to_u64()]
+        let other = s.bodies[(if c.ba == row { c.bb } else { c.ba }).to_u64()]
+        if other.kind is .Dynamic && other.awake_at != NONE { return true }
+        edge = s.links[(edge / 2).to_u64()].next[(edge % 2).to_u64()]
+    }
+    false
+}
+
+/// Takes every stand-in along with what its mover stands on, right in the step. The walks come after it, one after the
+/// other, and whoever walks first would find the others where they were before.
+priv fn carry_standers(mut s: Space) {
+    for n in 0..s.standers.len() {
+        let row = find_row(s, s.standers[n].body)
+        if row == NONE || s.bodies[row.to_u64()].off { continue }
+        let way = way_of_stander(s, n, 8)
+        if way == math.Vec2.ZERO { continue }
+        set_down(mut s, row, Pose { pos: s.bodies[row.to_u64()].pose.pos.add(way) })
+        s.more[row.to_u64()].came = way
+        s.more[row.to_u64()].came_at = s.steps
+        // A sweep looks for what is fast in this list.
+        if norm(way) > RACE * s.config.unit { s.racers.push(row) }
+        // Its own velocity is zero, so it would fall asleep on the way, and what sleeps touches no coin.
+        if stirs(s, way) {
+            s.more[row.to_u64()].rest = 0.0
+            wake_one(mut s, row)
+        }
+    }
+}
+
+/// How far the last step took a stander: as far as the solver moved it, or as far as the ground went under its feet. On
+/// the head of another one that is what took that one.
+priv fn way_of_stander(s: Space, n: u64, deep: u64) -> math.Vec2 {
+    let w = s.standers[n]
+    if w.loose && w.went_at == s.steps { return w.went }
+    let on = find_row(s, w.on)
+    if on == NONE || deep == 0 { return math.Vec2.ZERO }
+    if stander_of(s, on) is .Some(below) { return way_of_stander(s, below, deep - 1) }
+    if s.bodies[on.to_u64()].kind is .Fixed || s.more[on.to_u64()].came_at != s.steps { return math.Vec2.ZERO }
+    let own = s.more[find_row(s, w.body).to_u64()].colliders
+    if own == NONE { return math.Vec2.ZERO }
+    let up = unit_or(s.gravity.neg(), math.Vec2.Y)
+    carried(s, w.on, along(s.bodies[find_row(s, w.body).to_u64()].pose.pos, up, -foot_of(s.shapes[own.to_u64()], up)))
+}
+
+/// Whether the ground of a stander gives way, but sleeps.
+priv fn on_sleeper(s: Space, w: Stander) -> bool {
+    for i in w.first..w.last {
+        let k = find_collider(s, s.holds[i.to_u64()].on)
+        if k != NONE && s.bodies[s.colliders[k.to_u64()].body.to_u64()].kind is .Dynamic && s.bodies[s.colliders[k.to_u64()].body.to_u64()].awake_at == NONE { return true }
+    }
+    false
+}
+
+/// Wakes what sleeps below a stander when something that held it is gone or goes away, such as a hatch above its head. A
+/// box would feel that.
+priv fn feel_holds(mut s: Space) {
+    for n in 0..s.standers.len() {
+        let w = s.standers[n]
+        if w.loose || w.first == w.last || !on_sleeper(s, w) { continue }
+        for i in w.first..w.last {
+            let k = find_collider(s, s.holds[i.to_u64()].on)
+            if k != NONE && holds_still(s.bodies[s.colliders[k.to_u64()].body.to_u64()]) { continue }
+            let on = find_row(s, w.on)
+            if on != NONE { wake(mut s, on) }
+            break
+        }
+    }
+}
+
+/// Whether a body stays where it is in this step.
+@inline
+priv fn holds_still(b: BodyRow) -> bool { !b.off && (b.awake_at == NONE || b.kind is .Kinematic && b.v == math.Vec2.ZERO && b.w == 0.0) }
+
+/// Forgets who pressed on what, but for those who stand on what fell asleep under them. It still holds them.
+priv fn keep_holds(mut s: Space) {
+    if s.holds.is_empty() { return }
+    // The two lists change places, so that a step takes no new memory.
+    let kept = std.mem.take(mut s.work.kept)
+    kept.clear()
+    for n in 0..s.standers.len() {
+        let w = s.standers[n]
+        s.standers[n].first = kept.len().to_u32()
+        if !w.loose && on_sleeper(s, w) { for i in w.first..w.last { kept.push(s.holds[i.to_u64()]) } }
+        s.standers[n].last = kept.len().to_u32()
+    }
+    s.work.kept = std.mem.replace(mut s.holds, move kept)
+}
+
+/// Whether a stander pressed on this collider in the last step. Then a one-way platform goes on holding it.
+priv fn pressed_on(s: Space, id: BodyId, k: u32) -> bool {
+    let .Some(n) = stander_at(s, id) else { return false }
+    for i in s.standers[n].first..s.standers[n].last {
+        let h = s.holds[i.to_u64()]
+        if h.push > 0.0 && h.on == collider_id(s, k) { return true }
+    }
+    false
+}
+
+@inline
+priv fn least_gap(m: Manifold) -> f32 { if m.count > 1 { fmin(m.points[0].gap, m.points[1].gap) } else { m.points[0].gap } }
+
+/// The place in `standers` of the mover whose stand-in this is.
+priv fn stander_of(s: Space, slot: u32) -> Option<u64> {
+    let n = s.more[slot.to_u64()].stander
+    if n == NONE { .None } else { .Some(n.to_u64()) }
+}
+
+/// The place in `standers` of the mover with this stand-in.
+priv fn stander_at(s: Space, id: BodyId) -> Option<u64> {
+    let row = find_row(s, id)
+    if row == NONE { .None } else { stander_of(s, row) }
+}
+
+/// The row of a stander in the solver's list: after all bodies.
+@inline
+priv fn stander_row(s: Space, n: u64) -> u64 { s.awake.len() + 1 + n }
+
+/// Hands the contacts of all loose standers to the solver.
+priv fn enlist_standers(mut s: Space, mut packs: Packs, above: f32) {
+    let slop = slop_of(s.config)
+    let meets = std.mem.take(mut s.work.meets)
+    for i in 0..meets.len() {
+        let x = meets[i]
+        let n = x.stander.to_u64()
+        let w = s.standers[n]
+        if !w.loose { continue }
+        let c = s.colliders[x.collider.to_u64()]
+        let o = s.bodies[c.body.to_u64()]
+        // What sleeps is a rock, until the walk moves it on and wakes it.
+        let a = if o.awake_at == NONE { Weight { inv_mass: 0.0, inv_inertia: 0.0 } } else { Weight { inv_mass: o.inv_mass, inv_inertia: o.inv_inertia } }
+        let row = live_at(o.awake_at)
+        let friction = if x.under { w.grip } else { 0.0 }
+        let gives = o.kind is .Dynamic
+        if stander_of(s, c.body) is .Some(other) {
+            if s.standers[other].loose {
+                a.inv_mass = 1.0 / s.standers[other].mass
+                row = stander_row(s, other)
+                gives = true
+            }
+        }
+        let own = s.colliders[s.more[find_row(s, w.body).to_u64()].colliders.to_u64()]
+        if !x.under && gives { friction = std.f32.sqrt(c.friction * own.friction) }
+        let m = x.m
+        for q in 0..m.count.to_u64() {
+            // A mover stands a slop above its ground.
+            m.points[q].gap -= slop
+            for i in w.first..w.last {
+                let h = s.holds[i.to_u64()]
+                if h.on == collider_id(s, x.collider) && h.id == m.points[q].id { m.points[q].push = h.push; m.points[q].drag = h.drag }
+            }
+        }
+        let b = Weight { inv_mass: if w.squeezed { 0.0 } else { 1.0 / w.mass }, inv_inertia: 0.0 }
+        if a.inv_mass + b.inv_mass == 0.0 { continue }
+        let r = Row { a: row.to_u32(), b: stander_row(s, n).to_u32(), contact: NONE, count: m.count, normal: m.normal, friction, one: ready_point(m.points[0], m.normal, a, b) }
+        if m.count > 1 { r.two = ready_point(m.points[1], m.normal, a, b) }
+        meets[i].at = .Some(packs.left.len())
+        packs.left.push(r)
+        let bounce = fmax(c.bounce, own.bounce)
+        if bounce > 0.0 && gives && !x.under {
+            let speed = w.v.sub(o.v.add(spun(o.w, r.one.ra)).scale(o.time)).dot(m.normal)
+            if speed < -above { packs.lively.push(Lively { row: r, share: bounce, one: speed, two: 0.0, place: Place { color: NONE, at: packs.left.len() - 1 } }) }
+        }
+    }
+    s.work.meets = move meets
+}
+
+/// Gives the solver a body for every stander.
+priv fn list_standers(s: Space, mut moves: Vec<Motion>, mut weights: Vec<Weight>, mut drive: Vec<Drive>, h: f32) {
+    for w in s.standers {
+        let free = w.loose && !w.squeezed
+        moves.push(Motion { v: if free { w.v } else { math.Vec2.ZERO } })
+        weights.push(Weight { inv_mass: if free { 1.0 / w.mass } else { 0.0 }, inv_inertia: 0.0 })
+        drive.push(Drive { dv: if free { s.gravity.scale(h) } else { math.Vec2.ZERO }, dw: 0.0, keep: 1.0, spin_keep: 1.0 })
+    }
+}
+
+/// Reads what the solver did with the standers.
+priv fn read_standers(mut s: Space, moves: [Motion], packs: Packs, h: f32) {
+    keep_holds(mut s)
+    let held = std.mem.take(mut s.work.held)
+    held.clear()
+    for _ in s.standers { held.push((0.0, 0.0, false)) }
+    for x in s.work.meets {
+        let w = s.standers[x.stander.to_u64()]
+        if !w.loose { continue }
+        if x.ceiling { held[x.stander.to_u64()].2 = true }
+        let on = collider_id(s, x.collider)
+        if w.last == w.first { s.standers[x.stander.to_u64()].first = s.holds.len().to_u32() }
+        let .Some(at) = x.at else {
+            s.holds.push(Hold { on, id: x.m.points[0].id })
+            s.standers[x.stander.to_u64()].last = s.holds.len().to_u32()
+            continue
+        }
+        let r = packs.left[at]
+        let push = r.one.push + r.two.push
+        if x.under { held[x.stander.to_u64()].0 += push } else if x.ceiling { held[x.stander.to_u64()].1 += push }
+        s.holds.push(Hold { on, id: x.m.points[0].id, push: r.one.push, drag: r.one.drag })
+        if x.m.count > 1 { s.holds.push(Hold { on, id: x.m.points[1].id, push: r.two.push, drag: r.two.drag }) }
+        s.standers[x.stander.to_u64()].last = s.holds.len().to_u32()
+    }
+    for n in 0..s.standers.len() {
+        if !s.standers[n].loose { continue }
+        let l = moves[stander_row(s, n)]
+        s.standers[n].v = l.v
+        s.standers[n].went = l.dp
+        s.standers[n].went_at = s.steps
+        // Between a ceiling and something that lifts many times its weight.
+        let (below, above, ceiling) = held[n]
+        s.standers[n].squeezed = ceiling && (if s.standers[n].squeezed { below } else { above }) > SQUEEZE * s.standers[n].mass * norm(s.gravity) * h
+    }
+    s.work.held = move held
+}

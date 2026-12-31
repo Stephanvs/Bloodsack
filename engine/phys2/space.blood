@@ -72,10 +72,14 @@ priv struct BodyMore {
     priv mass: f32 = 0.0
     priv inertia: f32 = 0.0
     priv user: u64 = 0
-    /// How far it moved and turned in the step `came_at`, for sweeps against it.
+    /// How far it moved and turned in the step `came_at`, for sweeps against it. 0 for one that has not been in
+    /// a step yet.
     priv came: math.Vec2 = math.Vec2.ZERO
     priv came_round: Rot = Rot.IDENTITY
     priv came_at: u64 = 0
+    /// For the stand-in of a mover that stands: its place in `standers`, and whether the solver has a body for it.
+    priv stander: u32 = NONE
+    priv loose: bool = false
 }
 
 @derive(Copy, Keep, std.Default)
@@ -177,6 +181,7 @@ pub struct Push {
 }
 
 /// Bodies, their colliders and joints, and all that the solver remembers about them.
+@derive(Keep)
 pub struct Space {
     /// Units a second, each second.
     pub gravity: math.Vec2 = math.Vec2 { x: 0.0, y: -10.0 }
@@ -215,6 +220,11 @@ pub struct Space {
     priv moved: Vec<u32> = []
     /// The bodies that fell asleep in the last step.
     priv slept: Vec<u32> = []
+    /// The movers that stand on the ground, and what they pressed on.
+    priv standers: Vec<Stander> = []
+    priv holds: Vec<Hold> = []
+    /// One of them stands on something that gives way in this step.
+    priv standing: bool = false
     /// The rows of bodies that went far in the last step.
     priv racers: Vec<u32> = []
     priv touches: Vec<Touch> = []
@@ -253,7 +263,12 @@ priv struct Work {
     /// The contacts that this step left out, because the two fly past each other.
     priv missed: Vec<u32> = []
     priv sunk: Vec<Sunk> = []
+    priv meets: Vec<Meets> = []
+    priv kept: Vec<Hold> = []
+    /// For each stander what holds it from below, what a ceiling holds it with, and whether there is one.
+    priv held: Vec<(f32, f32, bool)> = []
     priv knots: Vec<Knot> = []
+    priv taut: Vec<Knot> = []
     priv on_chain: Vec<u32> = []
     /// How many colliders were looked at to weigh bodies. A test asks for it.
     priv weighed: u64 = 0
@@ -833,8 +848,9 @@ priv fn weigh(mut s: Space, slot: u32) {
         first = along(first, m.center, m.mass)
         inertia += m.inertia + m.mass * m.center.dot(m.center)
     }
-    let local = if mass > 0.0 { first.scale(1.0 / mass) } else { math.Vec2.ZERO }
     let dynamic = b.kind is .Dynamic
+    // What nothing pushes turns about its own place, so a door hangs on the edge that the game puts there.
+    let local = if mass > 0.0 && dynamic { first.scale(1.0 / mass) } else { math.Vec2.ZERO }
     // A dynamic body without an outline still has to move.
     let whole = if mass > 0.0 { mass } else { 1.0 }
     let about = if mass > 0.0 { inertia - mass * local.dot(local) } else { 0.0 }
@@ -856,7 +872,9 @@ priv fn weigh(mut s: Space, slot: u32) {
     let center = b.pose.to_world(local)
     s.more[i].local = local
     s.bodies[i].center = center
-    s.bodies[i].v = b.v.add(spun(b.w, center.sub(was)))
+    // Its points go on as they were, so another centre has another velocity. A body that is still being built has
+    // the one that the game gave it.
+    if s.more[i].came_at != 0 { s.bodies[i].v = b.v.add(spun(b.w, center.sub(was))) }
     s.more[i].mass = if dynamic { whole } else { 0.0 }
     s.more[i].inertia = if dynamic { about } else { 0.0 }
     feel(mut s, slot)
@@ -894,7 +912,7 @@ pub fn Space.pose(s: Space, id: BodyId) -> Pose {
     if row == NONE { Pose {} } else { s.bodies[row.to_u64()].pose }
 }
 
-/// Where a body's centre of mass is.
+/// Where a body's centre of mass is. A kinematic or fixed body has its own place for it.
 pub fn Space.center(s: Space, id: BodyId) -> math.Vec2 {
     let row = find_row(s, id)
     if row == NONE { math.Vec2.ZERO } else { s.bodies[row.to_u64()].center }
@@ -982,12 +1000,18 @@ pub fn Space.set_spin(mut s: Space, id: BodyId, w: f32) {
 pub fn Space.teleport(mut s: Space, id: BodyId, to: Pose) {
     let slot = row_for_change(mut s, id, "teleport")
     if slot == NONE || !sane(mut s, to.pos.is_finite() && to.rotation.c.is_finite() && to.rotation.s.is_finite(), id, "teleport", "place") { return }
-    let i = slot.to_u64()
     wake(mut s, slot)
     wake_neighbours(mut s, slot)
+    set_down(mut s, slot, to)
+}
+
+/// Puts a body somewhere and wakes nobody.
+priv fn set_down(mut s: Space, slot: u32, to: Pose) {
+    let i = slot.to_u64()
     s.bodies[i].pose = to
     s.bodies[i].center = to.to_world(s.more[i].local)
-    s.more[i].came_at = 0
+    s.more[i].came = math.Vec2.ZERO
+    s.more[i].came_round = Rot.IDENTITY
     if s.bodies[i].off { return }
     let at = s.more[i].colliders
     while at != NONE {
@@ -1376,5 +1400,11 @@ pub fn Space.digest(s: Space) -> u64 {
         }
         h = (h ^ (if b.awake_at == NONE { 1u64 } else { 2u64 })) * 0x0000_0100_0000_01b3
     }
+    // What the movers bring into the next step.
+    for w in s.standers {
+        for x in [w.v.x, w.v.y, w.went.x, w.went.y, w.mass] { h = (h ^ x.to_bits().to_u64()) * 0x0000_0100_0000_01b3 }
+        h = (h ^ (if w.loose { 1u64 } else { 2u64 })) * 0x0000_0100_0000_01b3
+    }
+    for x in s.holds { for y in [x.push, x.drag] { h = (h ^ y.to_bits().to_u64()) * 0x0000_0100_0000_01b3 } }
     h
 }

@@ -2330,6 +2330,8 @@ pub struct ShapeStyle {
     /// See `Sprite.casts` and `Sprite.glows`.
     pub casts: bool = false
     pub glows: bool = false
+    /// In radians, anticlockwise, about the middle of the shape.
+    pub rotation: f32 = 0.0
 }
 
 /// What a 2D draw shows. Images and text are indices into the scene's tables.

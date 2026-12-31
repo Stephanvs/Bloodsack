@@ -6,7 +6,14 @@ namespace phys2
 /// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
 ///
 /// It stands upright and does not turn. What falls on it lands on it, sensors notice it, and other movers
-/// walk into it. It pushes bodies with at most `strength`, and nothing pushes it.
+/// walk into it. It pushes bodies with at most `strength`, and those who stand on them go along. Nothing pushes it while
+/// it stands on solid ground. On something that gives way it is a body, and can be pushed off.
+///
+/// A game that puts it somewhere else, at a door or a checkpoint, also sets `grounded` to false and `stands_on` to
+/// `None`. Else it arrives with the speed of the cart that it stood on.
+///
+/// Known limits: when somebody pushes a crate again and again with pauses, whoever stands on it slips back by up to
+/// 20 centimetres.
 @derive(Copy, sack.Component)
 pub struct Mover {
     pub shape: Shape = Shape.capsule(height: 1.8, radius: 0.3)
@@ -23,12 +30,16 @@ pub struct Mover {
     pub follow_down: f32 = 0.3
     /// The most force it puts on a dynamic body in its way.
     pub strength: f32 = 20.0
+    /// Its mass. On what gives way it is what a box of this mass would be in its place: it bends a bridge, lands on a
+    /// seesaw with this force, and a cart with a driver is slower to start and rolls further. `None` takes it from its
+    /// outline, as if it had a density of 1. With 0 it weighs nothing. More than 100 times what is below it counts as that.
+    pub mass: Option<f32> = Option.None
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
     /// It falls through one-way platforms. Set it while the player holds down. A short press is enough, because
     /// it goes on through a platform that it is in.
     pub drop: bool = false
-    /// Bodies, sensors and other movers see it. Off, it is a ghost that still walks on the ground.
+    /// Bodies, sensors and other movers see it. Off, it is a ghost that walks on the ground and weighs nothing.
     pub solid: bool = true
     /// Written by the walk: it stands on something it can walk on.
     pub grounded: bool = false
@@ -56,7 +67,7 @@ pub fn Mover.of(shape: Shape) -> Mover { Mover { shape } }
 ///
 /// While it is `solid`, a kinematic body of the space stands where it stands, so that others see it.
 pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.Vec2 {
-    let why = if !pos.is_finite() || !m.velocity.is_finite() { "its place or velocity is not a number" } else if !(dt >= 0.0) || !dt.is_finite() { "the seconds are not 0 or more" } else { collider_problem(Collider { shape: m.shape }) }
+    let why = if !pos.is_finite() || !m.velocity.is_finite() { "its place or velocity is not a number" } else if !(dt >= 0.0) || !dt.is_finite() { "the seconds are not 0 or more" } else if m.mass is .Some(w) && !(w >= 0.0 && w.is_finite()) { "its mass is not a number of 0 or more" } else { collider_problem(Collider { shape: m.shape }) }
     if !why.is_empty() {
         note(mut s, "`walk` left the mover where it was: $why.")
         return pos
@@ -64,10 +75,45 @@ pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     // It must not run into its own stand-in.
     let mask = hide(mut s, m.stand_in, 0)
     // No time goes by while the game holds the picture, and nothing carries it.
+    let (falling, stood) = (m.velocity, m.stands_on)
     let end = if dt > 0.0 { walk_free(mut s, mut m, pos, dt) } else { pos }
     let _ = hide(mut s, m.stand_in, mask)
     show(mut s, mut m, end)
+    if dt > 0.0 { weigh_in(mut s, m, pos, end, falling, stood) }
     end
+}
+
+/// Says to the next step how a mover stands there, so that what gives way below it feels its mass. `falling` is the
+/// velocity with which it came, and `stood` what it stood on before.
+priv fn weigh_in(mut s: Space, m: Mover, from: math.Vec2, pos: math.Vec2, falling: math.Vec2, stood: Option<BodyId>) {
+    if stood is .Some(id) && stood != m.stands_on && s.has(id) { wake(mut s, find_row(s, id)) }
+    let .Some(id) = m.stand_in else { return }
+    let at = stander_at(s, id)
+    let .Some(on) = m.stands_on else {
+        if at is .Some(n) { s.standers[n].here = false }
+        return
+    }
+    let row = find_row(s, on)
+    // What sleeps below it fell asleep under this weight.
+    if row != NONE && s.bodies[row.to_u64()].kind is .Dynamic && s.bodies[row.to_u64()].awake_at == NONE && (stood != m.stands_on || stirs(s, pos.sub(from))) { wake(mut s, row) }
+    let up = unit_or(s.gravity.neg(), math.Vec2.Y)
+    let foot = along(along(pos, up, m.shape.radius - foot_of(m.shape, up)), m.ground, -m.shape.radius)
+    let ground = s.velocity_at(on, foot)
+    let w = if at is .Some(n) { s.standers[n] } else { Stander { body: id, on } }
+    if stood.is_none() {
+        // It lands. Along the ground it takes its own steps, and into the ground it is a blow.
+        w.v = along(ground, m.ground, fmin(falling.sub(ground).dot(m.ground), 0.0))
+    } else if !w.loose || w.went_at != s.steps { w.v = if stood is .Some(x) { s.velocity_at(x, foot) } else { ground } }
+    w.mass = m.mass ?? m.shape.mass(1.0).mass
+    w.grip = fmax(1.0, std.f32.tan(fclamp(m.steepest, 0.0, 1.5)))
+    w.drops = m.drop
+    w.lands = stood.is_none() && falling.sub(ground).dot(m.ground) < -s.config.unit
+    w.here = true
+    w.on = on
+    if at is .Some(n) { s.standers[n] = w } else {
+        s.more[find_row(s, id).to_u64()].stander = s.standers.len().to_u32()
+        s.standers.push(w)
+    }
 }
 
 /// Makes a mover lower or taller, with its feet where they are: 1.1 to crouch, 1.8 to stand up. Answers
@@ -86,7 +132,7 @@ pub fn Space.set_height(s: Space, mut m: Mover, pos: math.Vec2, height: f32) -> 
         // The top rises from where it is to where it will be.
         let from = along(pos, up, 0.5 * old - radius)
         let filter = Filter { layer: m.layer, mask: m.mask, except: m.stand_in }
-        if cast_with(s, Shape.circle(radius), Pose { pos: from }, up.scale(tall - old), filter, false).is_some() { return pos }
+        if cast_with(s, Shape.circle(radius), Pose { pos: from }, up.scale(tall - old), filter, .Open).is_some() { return pos }
     }
     m.shape = shape
     end
@@ -118,7 +164,30 @@ priv fn show(mut s: Space, mut m: Mover, pos: math.Vec2) {
     }
     let list = s.colliders_of(id)
     if list.len() == 1 && !(s.collider(list[0]) is .Some(c) && c == outline) { s.change_collider(list[0], outline) }
-    if s.pose(id).pos != pos { s.teleport(id, Pose { pos }) }
+    // How far the step took it stays true, for whoever stands on its head and walks later.
+    let row = find_row(s, id).to_u64()
+    let (came, came_at) = (s.more[row].came, s.more[row].came_at)
+    if stirs(s, pos.sub(s.pose(id).pos)) { s.teleport(id, Pose { pos }) } else if s.pose(id).pos != pos { set_down(mut s, row.to_u32(), Pose { pos }) }
+    s.more[row].came = came
+    s.more[row].came_at = came_at
+    if m.drop { let_through(mut s, id) }
+}
+
+/// Whether a mover that went this way in a step wakes what it touches. Rounding alone does not, or nothing below somebody
+/// who stands still would ever sleep.
+@inline
+priv fn stirs(s: Space, way: math.Vec2) -> bool { norm(way) > 0.00001 * s.config.unit }
+
+/// Lets the one-way platforms that a stand-in touches through, until the two part. Else it would push a board that gives
+/// way down in front of whoever drops.
+priv fn let_through(mut s: Space, id: BodyId) {
+    let edge = s.more[find_row(s, id).to_u64()].contacts
+    while edge != NONE {
+        let k = (edge / 2).to_u64()
+        let c = s.contacts[k]
+        if c.touching && (s.colliders[c.ca.to_u64()].one_way || s.colliders[c.cb.to_u64()].one_way) { s.contacts[k].passing = true }
+        edge = s.links[k].next[(edge % 2).to_u64()]
+    }
 }
 
 priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.Vec2 {
@@ -134,7 +203,7 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     let ride = math.Vec2.ZERO
     if was_grounded && m.stands_on is .Some(id) && s.has(id) {
         // It cannot push the mover through a wall.
-        ride = carried(s, id, along(here, up, -foot_of(m.shape, up)))
+        ride = if took(s, m) is .Some(way) { way } else { carried(s, id, along(here, up, -foot_of(m.shape, up))) }
         here = free_way(s, m, here, ride, filter)
     }
     if !m.drop { here = lifted(s, m, pos, here, up, filter) }
@@ -146,7 +215,7 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     if m.drop && walks {
         // Straight down. Along a slope it would creep down the hill.
         let down = up.scale(-2.5 * slop_of(s.config))
-        let sunk = if cast_with(s, m.shape, Pose { pos: here }, down, filter, false) is .Some(h) { along(here, down, h.fraction) } else { here.add(down) }
+        let sunk = if cast_with(s, m.shape, Pose { pos: here }, down, filter, .Open) is .Some(h) { along(here, down, h.fraction) } else { here.add(down) }
         if here.sub(sunk).dot(up) > slop_of(s.config) {
             // It falls from here on, with the speed that the platform had when that sinks.
             here = sunk
@@ -172,16 +241,17 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     let count: u64 = 0
     for _ in 0..4 {
         if left_over.length_sq() < 0.0000000001 { break }
-        let hit = cast_with(s, m.shape, Pose { pos: here }, left_over, filter, !m.drop)
+        let hit = cast_with(s, m.shape, Pose { pos: here }, left_over, filter, holds(m))
         let .Some(h) = hit else {
             here = here.add(left_over)
             break
         }
         here = along(here, left_over, h.fraction)
         left_over = left_over.scale(1.0 - h.fraction)
-        push_body(mut s, m, h, dt)
         let n = h.normal
         let level = n.dot(up)
+        // What carries it feels its weight instead.
+        if level < flat { push_body(mut s, m, h, dt) }
         if level < flat && walks {
             if climb(s, m, here, left_over, up, flat, filter) is .Some(top) {
                 here = top
@@ -226,7 +296,7 @@ priv fn walk_free(mut s: Space, mut m: Mover, pos: math.Vec2, dt: f32) -> math.V
     if !rising {
         let slop = slop_of(s.config)
         let reach = if follows { fmax(m.follow_down, 2.0 * slop) + slop } else { 3.0 * slop }
-        if cast_with(s, m.shape, Pose { pos: here }, up.scale(-reach), filter, !m.drop) is .Some(h) && carries(s, m, h, here, reach * h.fraction, up, flat, follows, filter) is .Some(ground) && (reach * h.fraction <= 3.0 * slop || on_face(s, h) || !flies_off(s, m, h, here, up, flat, filter)) {
+        if cast_with(s, m.shape, Pose { pos: here }, up.scale(-reach), filter, holds(m)) is .Some(h) && carries(s, m, h, here, reach * h.fraction, up, flat, follows, filter) is .Some(ground) && (reach * h.fraction <= 3.0 * slop || on_face(s, h) || !flies_off(s, m, h, here, up, flat, filter)) {
             here = along(here, up, -reach * h.fraction)
             m.grounded = true
             m.ground = ground
@@ -261,7 +331,7 @@ priv fn carries(s: Space, m: Mover, h: Hit, here: math.Vec2, far: f32, up: math.
     if follows && floor_below(s, m, here, up, flat, filter) is .Some(n) { return .Some(n) }
     let slide = up.scale(-4.0 * slop)
     slide = along(slide, h.normal, -slide.dot(h.normal))
-    let .Some(next) = cast_with(s, m.shape, Pose { pos: along(here, up, -far) }, slide, filter, !m.drop) else { return .None }
+    let .Some(next) = cast_with(s, m.shape, Pose { pos: along(here, up, -far) }, slide, filter, holds(m)) else { return .None }
     if next.normal.dot(up) >= flat { return .Some(next.normal) }
     if next.normal.dot(up) > -0.001 && next.normal.dot(side) * h.normal.dot(side) < 0.0 { .Some(up) } else { .None }
 }
@@ -280,6 +350,26 @@ priv fn foot_of(shape: Shape, up: math.Vec2) -> f32 {
     let low: f32 = shape.corners[0].dot(up)
     for i in 1..shape.count.to_u64() { low = fmin(low, shape.corners[i].dot(up)) }
     shape.radius - low
+}
+
+/// How deep a mover may be in what it touches before the walk takes it out. Where the solver has a body for it, that sinks
+/// in as far as its weight does, and comes out by itself. A walk that helped would push it along any slope. What fell
+/// asleep below it did so with it that deep, and would wake if it came out.
+@inline
+priv fn give_of(s: Space, m: Mover) -> f32 {
+    let slop = slop_of(s.config)
+    if m.stand_in is .Some(id) && stander_at(s, id) is .Some(n) && s.standers[n].last > s.standers[n].first { 4.0 * slop } else { 0.2 * slop }
+}
+
+@inline
+priv fn holds(m: Mover) -> Boards { if m.drop { .Open } else if m.stand_in is .Some(id) { .HoldFor(id) } else { .Hold } }
+
+/// How far the last step took a mover that stood on something that gives way.
+priv fn took(s: Space, m: Mover) -> Option<math.Vec2> {
+    let .Some(id) = m.stand_in else { return .None }
+    let .Some(n) = stander_at(s, id) else { return .None }
+    let w = s.standers[n]
+    if w.loose && w.went_at == s.steps { .Some(w.went) } else { .None }
 }
 
 /// How far the last step took the point `p` that lies on a body.
@@ -303,7 +393,7 @@ priv fn lifted(s: Space, m: Mover, from: math.Vec2, pos: math.Vec2, up: math.Vec
     let slop = slop_of(s.config)
     for k in in_bounds(s, m.shape.bounds(Pose { pos })) {
         let c = s.colliders[k.to_u64()]
-        if !c.one_way || !sees(s, filter, c) { continue }
+        if !c.one_way || !sees(s, filter, c) || (m.stand_in is .Some(id) && pressed_on(s, id, k)) { continue }
         let outline = s.shapes[k.to_u64()]
         let pose = s.bodies[c.body.to_u64()].pose
         // Both seen from the platform, which is where above and below are.
@@ -327,11 +417,11 @@ priv fn lifted(s: Space, m: Mover, from: math.Vec2, pos: math.Vec2, up: math.Vec
         let low: f32 = b.to_world(m.shape.corners[0]).sub(point).dot(normal)
         for i in 1..m.shape.count.to_u64() { low = fmin(low, b.to_world(m.shape.corners[i]).sub(point).dot(normal)) }
         let deep = slop - (low - m.shape.radius)
-        if deep <= 0.0 { continue }
+        if deep <= 0.1 * slop { continue }
         // Straight up, so that a board that swings does not carry it to the side.
         let out = pose.rotation.turn(normal)
         let rise = out.dot(up)
-        here = free_way(s, m, here, if rise > 0.5 { up.scale(deep / rise) } else { out.scale(deep) }, filter)
+        here = shoved(s, m, here, if rise > 0.5 { up.scale(deep / rise) } else { out.scale(deep) }, .Some(id_of(s, c.body)), filter)
     }
     here
 }
@@ -374,11 +464,12 @@ priv fn clipped(v: math.Vec2, met: [math.Vec2; 4], count: u64) -> math.Vec2 {
     out
 }
 
-/// How far `here` gets along `way`.
+/// How far `here` gets along `way`, on which the last step took it.
 priv fn free_way(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, filter: Filter) -> math.Vec2 {
     if way.length_sq() == 0.0 { return here }
     let but = Filter { except: m.stands_on, ..filter }
-    if cast_with(s, m.shape, Pose { pos: here }, way, but, false) is .Some(h) { along(here, way, h.fraction) } else { here.add(way) }
+    let past: Boards = if took(s, m).is_some() && m.stand_in is .Some(id) { .Taken(id) } else { .Open }
+    if cast_with(s, m.shape, Pose { pos: here }, way, but, past) is .Some(h) { along(here, way, h.fraction) } else { here.add(way) }
 }
 
 /// Moves a mover by `way`, along whatever is in the way, but for the body `but`. That holds for a push too: what
@@ -389,7 +480,7 @@ priv fn shoved(s: Space, m: Mover, pos: math.Vec2, way: math.Vec2, but: Option<B
     let others = Filter { except: but, ..filter }
     for _ in 0..3 {
         if rest.length_sq() < 0.0000000001 { break }
-        let .Some(h) = cast_with(s, m.shape, Pose { pos: here }, rest, others, !m.drop) else { return here.add(rest) }
+        let .Some(h) = cast_with(s, m.shape, Pose { pos: here }, rest, others, holds(m)) else { return here.add(rest) }
         here = along(here, rest, h.fraction)
         rest = rest.scale(1.0 - h.fraction)
         rest = along(rest, h.normal, -fmin(rest.dot(h.normal), 0.0))
@@ -416,7 +507,7 @@ priv fn push_free(s: Space, m: Mover, pos: math.Vec2, filter: Filter) -> math.Ve
                 who = .Some(id_of(s, c.body))
             }
         }
-        if worst > -0.2 * slop { break }
+        if worst > -give_of(s, m) { break }
         here = shoved(s, m, here, out.scale(slop - worst), who, filter)
     }
     here
@@ -447,10 +538,10 @@ priv fn climb(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, up: math.Vec2
     let least = m.shape.radius * (1.0 - std.f32.sqrt(1.0 - flat * flat)) + 3.0 * slop
     let forward = side.scale(if ahead >= 0.0 { fmax(ahead, least) } else { fmin(ahead, -least) })
     let rise = up.scale(m.step_up)
-    let high = if cast_with(s, m.shape, Pose { pos: here }, rise, filter, false) is .Some(h) { along(here, rise, h.fraction) } else { here.add(rise) }
-    if cast_with(s, m.shape, Pose { pos: high }, forward, filter, false).is_some() { return .None }
+    let high = if cast_with(s, m.shape, Pose { pos: here }, rise, filter, .Open) is .Some(h) { along(here, rise, h.fraction) } else { here.add(rise) }
+    if cast_with(s, m.shape, Pose { pos: high }, forward, filter, .Open).is_some() { return .None }
     let over = high.add(forward)
-    let .Some(h) = cast_with(s, m.shape, Pose { pos: over }, rise.neg(), filter, false) else { return .None }
+    let .Some(h) = cast_with(s, m.shape, Pose { pos: over }, rise.neg(), filter, .Open) else { return .None }
     let top = along(over, rise, -h.fraction)
     // The corner of a step leans back, so look at the floor right behind it.
     if h.normal.dot(up) < flat {
@@ -462,12 +553,80 @@ priv fn climb(s: Space, m: Mover, here: math.Vec2, way: math.Vec2, up: math.Vec2
     .Some(top)
 }
 
-/// Leans on a dynamic body.
+/// Leans on a dynamic body, or on somebody who stands on something that gives way and so is one.
 priv fn push_body(mut s: Space, m: Mover, h: Hit, dt: f32) {
     let row = find_row(s, h.body).to_u64()
     let b = s.bodies[row]
+    if stander_of(s, row.to_u32()) is .Some(n) {
+        let w = s.standers[n]
+        // On what sleeps nobody gives way. So that wakes first.
+        if !w.loose {
+            if on_sleeper(s, w) { wake(mut s, find_row(s, w.on)) }
+            return
+        }
+        let closing = w.v.sub(m.velocity).dot(h.normal)
+        if closing > 0.0 && m.strength > 0.0 { s.standers[n].v = along(w.v, h.normal, -fmin(m.strength * dt / w.mass, closing)) }
+        return
+    }
     if !(b.kind is .Dynamic) || m.strength <= 0.0 { return }
     let closing = b.v.sub(m.velocity).dot(h.normal)
     if closing <= 0.0 { return }
-    s.kick_at(h.body, h.normal.scale(-fmin(m.strength * dt, closing * s.more[row].mass)), h.point)
+    // Who stands on it is as much more to push, and has to be taken along by the friction under the feet. A blow would
+    // kick the thing out from under them. So it is a force through the next step, and no faster than their feet can hold.
+    let (riders, hold): (f32, f32) = (0.0, closing)
+    for n in 0..s.standers.len() {
+        if !rides_on(s, n, h.body) { continue }
+        let w = s.standers[n]
+        riders += w.mass
+        // Half of what the feet can hold. With all of it they slip back in each push, and a high crate tips over.
+        hold = fmin(hold, fmax(b.v.sub(w.v).dot(h.normal) + 0.5 * w.grip * norm(s.gravity) * dt, 0.0))
+    }
+    if riders == 0.0 {
+        s.kick_at(h.body, h.normal.scale(-fmin(m.strength * dt, closing * s.more[row].mass)), h.point)
+        return
+    }
+    // Nobody pushes a light thing with much more on it than this. It would shoot out from below.
+    riders = fmin(riders, 20.0 * s.more[row].mass)
+    // The floor and what lies in front of it take a part of the force, and the feet do not feel that part.
+    let all = s.more[row].mass + riders
+    let force = fmin(closing * all / dt, hold * all / dt + held_back(s, row, h.normal, all * norm(s.gravity) * dt) / dt)
+    s.add_force_at(h.body, h.normal.scale(-fmin(m.strength, force)), h.point)
+}
+
+/// How much the contacts of a body pushed it along `n` in the last step, as an impulse, or 0 when they pushed it the other
+/// way. Whoever stands on it or pushes it is left out. What it lies on holds it no more than `weight` lets it, or the knock
+/// with which a corner lands would count as a floor that holds it fast.
+priv fn held_back(s: Space, row: u64, n: math.Vec2, weight: f32) -> f32 {
+    let sum: f32 = 0.0
+    let passes = std.num.max(s.config.substeps, 1).to_f32()
+    let up = unit_or(s.gravity.neg(), math.Vec2.Y)
+    let edge = s.more[row].contacts
+    while edge != NONE {
+        let k = (edge / 2).to_u64()
+        let c = s.contacts[k]
+        edge = s.links[k].next[(edge % 2).to_u64()]
+        let first = c.ba == row.to_u32()
+        if !c.touching || c.sensor || c.passing || stander_of(s, if first { c.bb } else { c.ba }).is_some() { continue }
+        let own: f32 = 0.0
+        for p in 0..c.count.to_u64() {
+            let on_second = c.normal.scale(c.push[p]).add(math.Vec2 { x: c.normal.y, y: -c.normal.x }.scale(c.drag[p]))
+            own += passes * if first { -on_second.dot(n) } else { on_second.dot(n) }
+        }
+        sum += if fabs(c.normal.dot(up)) > 0.7 { fmin(own, (c.friction + fabs(c.normal.dot(n))) * weight) } else { own }
+    }
+    fmax(sum, 0.0)
+}
+
+/// Whether a mover stands on this body, or on the head of one that does, and the solver has a body for it.
+priv fn rides_on(s: Space, n: u64, body: BodyId) -> bool {
+    let w = s.standers[n]
+    if !w.loose { return false }
+    for _ in 0..8 {
+        if w.on == body { return true }
+        let row = find_row(s, w.on)
+        if row == NONE { return false }
+        let .Some(below) = stander_of(s, row) else { return false }
+        w = s.standers[below]
+    }
+    false
 }

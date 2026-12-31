@@ -35,6 +35,13 @@ priv struct Knot {
     priv p22: f64 = 0.0
     priv x: f64 = 0.0
     priv y: f64 = 0.0
+    /// How softly a taut chain holds: how much it gives, and the share of its gaps that it closes a second.
+    priv give: f64 = 0.0
+    priv rate: f32 = 0.0
+    /// How far a pull at the joint moves it, times that give.
+    priv g11: f64 = 0.0
+    priv g12: f64 = 0.0
+    priv g22: f64 = 0.0
 }
 
 /// Strings the awake hinges on chains, so that neighbours in a chain share a body. A body with
@@ -118,6 +125,12 @@ priv fn factor_chains(mut knots: [Knot], joints: [JointRow], weights: [Weight], 
         let k11 = both + ia * ay * ay + ib * by * by
         let k12 = -ia * ax * ay - ib * bx * by
         let k22 = both + ia * ax * ax + ib * bx * bx
+        knot.g11 = knot.give * k11
+        knot.g12 = knot.give * k12
+        knot.g22 = knot.give * k22
+        k11 += knot.g11
+        k12 += knot.g12
+        k22 += knot.g22
         if !knot.first {
             let last = knots[k - 1]
             // The body that this joint shares with the one before, and the arms of both to it.
@@ -239,10 +252,11 @@ priv fn tug(mut m: Motion, w: Weight, arm: math.Vec2, pull: math.Vec2, inv_h: f3
     m.w += turn * inv_h
 }
 
-/// Leaves the chains to the soft solver that are held at both ends. Such a chain can be pulled tight
-/// without end, and with a load on it the exact answer and the contacts take turns undoing each other: a
-/// loaded bridge would shiver for ever.
-priv fn free_chains(mut s: Space, mut knots: Vec<Knot>) {
+/// Moves the chains to `taut` that are held at both ends. Such a chain can be pulled tight without end, and
+/// with a load on it the exact answer and the contacts take turns undoing each other: a loaded bridge would
+/// shiver for ever. So it gives a little, like every other joint, and is still solved all at once.
+priv fn part_chains(s: Space, mut knots: Vec<Knot>, mut taut: Vec<Knot>) {
+    taut.clear()
     let kept: u64 = 0
     let from: u64 = 0
     while from < knots.len() {
@@ -254,7 +268,7 @@ priv fn free_chains(mut s: Space, mut knots: Vec<Knot>) {
         let end = if knots[to - 1].back { two.a } else { two.b }
         let held = !(s.bodies[start.to_u64()].kind is .Dynamic) && !(s.bodies[end.to_u64()].kind is .Dynamic)
         for k in from..to {
-            if held { s.joints[knots[k].joint.to_u64()].strung = false } else {
+            if held { taut.push(knots[k]) } else {
                 knots[kept] = knots[k]
                 kept += 1
             }
@@ -262,4 +276,129 @@ priv fn free_chains(mut s: Space, mut knots: Vec<Knot>) {
         from = to
     }
     knots.truncate(kept)
+}
+
+/// Up to this share of its length the gaps of a taut chain may add up before it gets softer.
+const CALM_GAPS: f32 = 0.005
+
+/// Says how softly every taut chain holds. Solved all at once it can be stiffer than the substeps are quick, four times
+/// as stiff as joint by joint, and then a load opens a bridge an eighth as much. But a chain between banks that are too
+/// far apart has gaps that nothing can close, and it pulls at them like a string. The tension grows with the gaps and
+/// with the square of the stiffness, and a string that is too tight swings faster than the substeps can follow. Between
+/// banks that are too near it is a spring that jumps out to the side. So the stiffness falls with the root of the gaps,
+/// and the tension stays what it is.
+priv fn tune_taut(s: Space, mut taut: Vec<Knot>, h: f32) {
+    let from: u64 = 0
+    while from < taut.len() {
+        let (long, open): (f32, f32) = (0.0, 0.0)
+        let to = from
+        while to < taut.len() && (to == from || !taut[to].first) {
+            let j = s.joints[taut[to].joint.to_u64()]
+            open += norm(j.apart.add(j.rb).sub(j.ra))
+            if to > from {
+                let last = s.joints[taut[to - 1].joint.to_u64()]
+                long += norm((if taut[to].back { j.rb } else { j.ra }).sub(if taut[to - 1].back { last.ra } else { last.rb }))
+            }
+            to += 1
+        }
+        // What the banks force on it nothing can close. What a load has opened it can, and there it never gets softer than
+        // joint by joint.
+        let last = taut[to - 1]
+        // The first one shares a body with the second, and its other body is the bank.
+        let begin = if to - from > 1 { anchor_of(s, taut[from], !shares_b(s, taut[from], taut[from + 1])) } else { anchor_of(s, last, false) }
+        let forced = norm(anchor_of(s, last, !last.back).sub(begin)) - long
+        let share = fmin(softer_for(forced, long), fmax(softer_for(open, long), 0.25))
+        let soft = soften(4.0 * s.config.joint_hertz * share, s.config.joint_damping, h)
+        for k in from..to {
+            taut[k].give = if soft.mass > 0.0 { soft.push.to_f64() / soft.mass.to_f64() } else { 0.0 }
+            taut[k].rate = soft.rate
+        }
+        from = to
+    }
+}
+
+/// The share of its full stiffness that a chain of this length keeps when its gaps add up to `open`.
+@inline
+priv fn softer_for(open: f32, long: f32) -> f32 { if long > 0.0 && open > CALM_GAPS * long { std.f32.sqrt(CALM_GAPS * long / open) } else { 1.0 } }
+
+/// Where the joint of a knot is on its body `b`, or on its body `a`.
+@inline
+priv fn anchor_of(s: Space, k: Knot, on_b: bool) -> math.Vec2 {
+    let j = s.joints[k.joint.to_u64()]
+    if on_b { s.bodies[j.b.to_u64()].center.add(j.rb) } else { s.bodies[j.a.to_u64()].center.add(j.ra) }
+}
+
+/// Whether the body `b` of a knot is the one that the next knot in the chain is on too.
+@inline
+priv fn shares_b(s: Space, k: Knot, next: Knot) -> bool {
+    let (j, n) = (s.joints[k.joint.to_u64()], s.joints[next.joint.to_u64()])
+    j.b == if next.back { n.b } else { n.a }
+}
+
+/// Gives the bodies of taut chains again what the joints pulled before. When what holds a chain is torn apart, its pull
+/// grows without end, because no body may go faster than `top`. Such a chain begins anew.
+priv fn warm_taut(knots: [Knot], mut joints: [JointRow], weights: [Weight], mut m: [Motion], top: Top) {
+    let from: u64 = 0
+    while from < knots.len() {
+        let wild = false
+        let to = from
+        while to < knots.len() && (to == from || !knots[to].first) {
+            let j = joints[knots[to].joint.to_u64()]
+            if too_much(j.push, knots[to].ra, weights[j.la], top) || too_much(j.push, knots[to].rb, weights[j.lb], top) { wild = true }
+            to += 1
+        }
+        for k in from..to {
+            let i = knots[k].joint.to_u64()
+            if wild { joints[i].push = math.Vec2.ZERO } else { heave(knots[k], joints[i], weights, mut m, joints[i].push) }
+        }
+        from = to
+    }
+}
+
+/// Whether a pull alone would move or turn a body faster than anything may go.
+@inline
+priv fn too_much(pull: math.Vec2, arm: math.Vec2, w: Weight, top: Top) -> bool {
+    !(norm(pull) * w.inv_mass <= top.speed && fabs(cross(arm, pull)) * w.inv_inertia <= top.spin)
+}
+
+/// Pulls the two bodies of a joint together by `pull`.
+@inline
+priv fn heave(knot: Knot, j: JointRow, weights: [Weight], mut m: [Motion], pull: math.Vec2) {
+    if j.la != 0 {
+        m[j.la].v = along(m[j.la].v, pull, -weights[j.la].inv_mass)
+        m[j.la].w -= weights[j.la].inv_inertia * cross(knot.ra, pull)
+    }
+    if j.lb != 0 {
+        m[j.lb].v = along(m[j.lb].v, pull, weights[j.lb].inv_mass)
+        m[j.lb].w += weights[j.lb].inv_inertia * cross(knot.rb, pull)
+    }
+}
+
+/// One pass over all taut chains. With `close` it closes the gaps too, softly, and without it
+/// takes away the speed that closing them added.
+priv fn solve_taut(mut knots: [Knot], mut joints: [JointRow], weights: [Weight], mut m: [Motion], close: bool) {
+    if knots.is_empty() { return }
+    for knot in mut knots {
+        let j = joints[knot.joint.to_u64()]
+        let a = m[j.la]
+        let b = m[j.lb]
+        let v = b.v.add(spun(b.w, knot.rb)).sub(a.v).sub(spun(a.w, knot.ra))
+        if close {
+            let apart = b.dp.sub(a.dp).add(j.apart).add(b.dq.turn(j.rb)).sub(a.dq.turn(j.ra))
+            v = along(v, apart, knot.rate)
+            let (px, py) = (j.push.x.to_f64(), j.push.y.to_f64())
+            knot.x = -v.x.to_f64() - knot.g11 * px - knot.g12 * py
+            knot.y = -v.y.to_f64() - knot.g12 * px - knot.g22 * py
+        } else {
+            knot.x = -v.x.to_f64()
+            knot.y = -v.y.to_f64()
+        }
+    }
+    solve_knots(mut knots)
+    for knot in knots {
+        let i = knot.joint.to_u64()
+        let pull = math.Vec2 { x: knot.x.to_f32(), y: knot.y.to_f32() }
+        joints[i].push = joints[i].push.add(pull)
+        heave(knot, joints[i], weights, mut m, pull)
+    }
 }

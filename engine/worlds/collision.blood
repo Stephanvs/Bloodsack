@@ -1,4 +1,4 @@
-/// The solid cells of a layer as few shapes: boxes for square grids, and outlines for every grid.
+/// What is solid in a layer as few shapes: boxes for square grids, and outlines for every grid.
 namespace worlds
 
 /// A box along the axes, in the world.
@@ -53,7 +53,8 @@ priv fn cell_box(g: Grid, x0: i32, y0: i32, x1: i32, y1: i32) -> Box2 {
     Box2 { min: corner_place(g, (x0, y0)), max: corner_place(g, (x1, y1)) }
 }
 
-/// The solid shapes of the tiles that have one of their own, each anticlockwise.
+/// The solid shapes of the tiles that have one of their own, each anticlockwise. They go with `boxes`, for who wants
+/// solid pieces and not lines. `outlines` has them already.
 pub fn TileMap.shapes(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>> {
     let out: Vec<Vec<math.Vec2>> = []
     each_cell(m, layer) { x, y, c =>
@@ -62,54 +63,151 @@ pub fn TileMap.shapes(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>> {
     out
 }
 
-/// The lines around the full cells, on any grid. Each is closed: its last point joins the first. Cells that
-/// touch only at a corner get lines of their own. Tiles with a shape of their own are in `TileMap.shapes`.
+/// The lines around everything solid in a layer: full tiles and tiles with a shape of their own, on any grid. Each
+/// is closed: its last point joins the first. Cells that touch only at a corner get lines of their own.
+///
+/// On square and isometric grids tiles that touch become one piece. So the ground goes in one line from a flat
+/// floor over a slope and back, and nothing that rolls or runs over it meets a seam.
 ///
 /// The open side is on the left of each line and the solid one on its right, so the top of a floor goes from
 /// left to right. That is what a physics engine wants of ground, such as `phys2.Chain.around(map.outlines(0))`.
 /// So a line runs clockwise around the outside, and anticlockwise around a hole.
 pub fn TileMap.outlines(m: TileMap, layer: u64) -> Vec<Vec<math.Vec2>> {
-    // Every full cell brings its edges, anticlockwise. An edge between two full cells comes twice, once in each
-    // direction, and drops out.
-    let ends: Map<(i32, i32), Vec<(i32, i32)>> = Map.new()
-    let starts: Vec<(i32, i32)> = []
-    let full: Vec<(i32, i32)> = []
-    each_cell(m, layer) { x, y, c => if is_full(m.set, c) { full.push((x, y)) } }
-    for f in full {
-        let ring = corners(m.grid, f.0, f.1)
-        let near = edge_neighbours(m.grid, f.0, f.1)
-        for i in 0..ring.len() {
-            if is_full(m.set, m.get(layer, near[i].0, near[i].1)) { continue }
-            let a = ring[i]
-            let b = ring[(i + 1) % ring.len()]
-            let list = ends.lookup(a) ?? []
-            list.push(b)
-            ends.insert(a, list)
-            starts.push(a)
+    // Every solid cell brings its edges, anticlockwise. Where two cells touch, only what one of them has alone is
+    // left of the side between them.
+    let rims = Rims { ends: Map.new() }
+    let apart: Vec<Vec<math.Vec2>> = []
+    let square = m.grid.kind == GridKind.Square || m.grid.kind == GridKind.Isometric
+    let solid: Vec<(i32, i32, Cell)> = []
+    each_cell(m, layer) { x, y, c => if is_solid_tile(m.set, c) { solid.push((x, y, c)) } }
+    for s in solid {
+        let (x, y, c) = s
+        if square {
+            let ring = fine_ring(m.set, x, y, c)
+            for i in 0..ring.len() { add_open(mut rims, m, layer, x, y, ring[i], ring[(i + 1) % ring.len()]) }
+        } else if is_full(m.set, c) {
+            let ring = corners(m.grid, x, y)
+            let near = edge_neighbours(m.grid, x, y)
+            for i in 0..ring.len() { if !is_full(m.set, m.get(layer, near[i].0, near[i].1)) { add_edge(mut rims, ring[i], ring[(i + 1) % ring.len()]) } }
+        } else if m.set.tiles[(c.tile() ?? 0).to_u64()].solid is .Shape(points) {
+            let ring = shape_in(m.grid, x, y, c, points)
+            ring.reverse()
+            apart.push(ring)
         }
     }
     let out: Vec<Vec<math.Vec2>> = []
-    for s in starts {
-        while !(ends.get_view(s) ?? { continue }).is_empty() {
+    for s in rims.starts {
+        while !(rims.ends.get_view(s) ?? { continue }).is_empty() {
             let loop_points: Vec<(i32, i32)> = [s]
             let at = s
             let came = (0i32, 0i32)
             while true {
-                let list = ends.lookup(at) ?? []
+                let list = rims.ends.lookup(at) ?? []
                 if list.is_empty() { break }
                 let pick = if list.len() == 1 { 0 } else { leftmost(at, came, list) }
                 let next = list[pick]
                 let _ = list.remove(pick) ?? next
-                ends.insert(at, list)
+                rims.ends.insert(at, list)
                 came = (next.0 - at.0, next.1 - at.1)
                 at = next
                 if at == s { break }
                 loop_points.push(at)
             }
-            out.push(outline_of(m.grid, loop_points))
+            out.push(outline_of(m.grid, loop_points, square))
         }
     }
+    out.append_move(move apart)
     out
+}
+
+/// Edges on their way to become lines: where each of them ends, by where it starts.
+priv struct Rims {
+    priv ends: Map<(i32, i32), Vec<(i32, i32)>>
+    priv starts: Vec<(i32, i32)> = []
+}
+
+priv fn add_edge(mut r: Rims, a: (i32, i32), b: (i32, i32)) {
+    let list = r.ends.lookup(a) ?? []
+    list.push(b)
+    r.ends.insert(a, list)
+    r.starts.push(a)
+}
+
+/// Into how many parts the side of a cell is counted, so that the corners of shapes are whole numbers too.
+priv const FINE: i32 = 1 << 12
+
+priv fn is_solid_tile(set: TileSet, c: Cell) -> bool {
+    let .Some(t) = c.tile() else { return false }
+    t.to_u64() < set.tiles.len() && set.tiles[t.to_u64()].solid != Solid.No
+}
+
+/// The corners of what is solid in a cell of a square or isometric grid, in parts of a cell, anticlockwise.
+priv fn fine_ring(set: TileSet, x: i32, y: i32, c: Cell) -> Vec<(i32, i32)> {
+    if !is_solid_tile(set, c) { return [] }
+    let (x0, y0) = (x * FINE, y * FINE)
+    let .Shape(points) = set.tiles[(c.tile() ?? 0).to_u64()].solid else { return [(x0, y0), (x0 + FINE, y0), (x0 + FINE, y0 + FINE), (x0, y0 + FINE)] }
+    let ring: Vec<(i32, i32)> = []
+    for p in points {
+        let q = c.carry(p)
+        let k = (x0 + fine_part(q.x), y0 + fine_part(q.y))
+        if ring.is_empty() || ring[ring.len() - 1] != k { ring.push(k) }
+    }
+    if ring.len() > 1 && ring[0] == ring[ring.len() - 1] { ring.truncate(ring.len() - 1) }
+    // A mirror turns a shape inside out, and an author may.
+    let twice: i64 = 0
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+        twice += (a.0 - x0).to_i64() * (b.1 - y0).to_i64() - (b.0 - x0).to_i64() * (a.1 - y0).to_i64()
+    }
+    if twice == 0 { return [] }
+    if twice < 0 { ring.reverse() }
+    ring
+}
+
+priv fn fine_part(v: f32) -> i32 { std.f32.round(std.num.clamp(v, 0.0, 1.0) * FINE.to_f32()).to_i32() }
+
+/// Which side of its cell an edge lies on: 0 below, 1 right, 2 above, 3 left, and 4 for an edge inside of it.
+priv fn side_of(x: i32, y: i32, a: (i32, i32), b: (i32, i32)) -> u64 {
+    if a.1 == b.1 && a.1 == y * FINE { return 0 }
+    if a.0 == b.0 && a.0 == (x + 1) * FINE { return 1 }
+    if a.1 == b.1 && a.1 == (y + 1) * FINE { return 2 }
+    if a.0 == b.0 && a.0 == x * FINE { return 3 }
+    4
+}
+
+/// Adds what the neighbour does not cover of an edge from `a` to `b` of the cell `(x, y)`.
+priv fn add_open(mut r: Rims, m: TileMap, layer: u64, x: i32, y: i32, a: (i32, i32), b: (i32, i32)) {
+    let side = side_of(x, y, a, b)
+    if side == 4 { return add_edge(mut r, a, b) }
+    let (nx, ny) = match side {
+        0 => (x, y - 1)
+        1 => (x + 1, y)
+        2 => (x, y + 1)
+        _ => (x - 1, y)
+    }
+    let c = m.get(layer, nx, ny)
+    if is_full(m.set, c) { return }
+    // What the neighbour has of this side, from low to high.
+    let flat = side == 0 || side == 2
+    let (low, high) = (0i32, 0i32)
+    let has = false
+    let ring = fine_ring(m.set, nx, ny, c)
+    for i in 0..ring.len() {
+        let (p, q) = (ring[i], ring[(i + 1) % ring.len()])
+        if side_of(nx, ny, p, q) != (side + 2) % 4 { continue }
+        let (s, t) = if flat { (p.0, q.0) } else { (p.1, q.1) }
+        low = std.num.min(s, t)
+        high = std.num.max(s, t)
+        has = true
+    }
+    if !has { return add_edge(mut r, a, b) }
+    let (from, to) = if flat { (a.0, b.0) } else { (a.1, b.1) }
+    let (first, last) = (std.num.min(from, to), std.num.max(from, to))
+    for piece in [(first, std.num.min(last, low)), (std.num.max(first, high), last)] {
+        if piece.1 <= piece.0 { continue }
+        let (s, t) = if from < to { piece } else { (piece.1, piece.0) }
+        if flat { add_edge(mut r, (s, a.1), (t, a.1)) } else { add_edge(mut r, (a.0, s), (a.0, t)) }
+    }
 }
 
 /// The cell behind each edge of `corners`, in the same order.
@@ -140,8 +238,8 @@ priv fn leftmost(at: (i32, i32), came: (i32, i32), list: [(i32, i32)]) -> u64 {
     best
 }
 
-/// The places of the corners of a ring, the other way round.
-priv fn outline_of(g: Grid, ring: Vec<(i32, i32)>) -> Vec<math.Vec2> {
+/// The places of the corners of a ring, the other way round. With `fine` they are counted in parts of a cell.
+priv fn outline_of(g: Grid, ring: Vec<(i32, i32)>, fine: bool) -> Vec<math.Vec2> {
     let points: Vec<math.Vec2> = []
     let n = ring.len()
     for back in 0..n {
@@ -150,8 +248,22 @@ priv fn outline_of(g: Grid, ring: Vec<(i32, i32)>) -> Vec<math.Vec2> {
         let b = ring[i]
         let c = ring[(i + 1) % n]
         // A corner in the middle of a straight line says nothing.
-        if (b.0 - a.0).to_i64() * (c.1 - b.1).to_i64() == (b.1 - a.1).to_i64() * (c.0 - b.0).to_i64() { continue }
-        points.push(corner_place(g, b))
+        let (in_x, in_y) = ((b.0 - a.0).to_i64(), (b.1 - a.1).to_i64())
+        let (out_x, out_y) = ((c.0 - b.0).to_i64(), (c.1 - b.1).to_i64())
+        // A slope of a third of a cell is no whole number of parts, and is still straight from tile to tile.
+        let round_off = if fine { std.num.max(in_x.abs() + in_y.abs(), out_x.abs() + out_y.abs()) } else { 0 }
+        if (in_x * out_y - in_y * out_x).abs() <= round_off && in_x * out_x + in_y * out_y > 0 { continue }
+        points.push(if fine { fine_place(g, b) } else { corner_place(g, b) })
     }
     points
+}
+
+/// The place of a corner that is counted in parts of a cell.
+priv fn fine_place(g: Grid, k: (i32, i32)) -> math.Vec2 {
+    // Down to the cell below, also left of the middle of the map.
+    let (x, y) = (k.0 >> 12, k.1 >> 12)
+    let share = 1.0 / FINE.to_f32()
+    let (px, py) = ((k.0 - x * FINE).to_f32() * share, (k.1 - y * FINE).to_f32() * share)
+    let (o, along_x, along_y) = (corner_place(g, (x, y)), corner_place(g, (x + 1, y)), corner_place(g, (x, y + 1)))
+    o.add(along_x.sub(o).scale(px)).add(along_y.sub(o).scale(py))
 }
