@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 151
+Particle effects: described as plain data, baked to a flat binary form, and simulated from it. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 153
 functions of the package, in the namespace `fx`.
 
 | File | What it holds |
@@ -1185,6 +1185,9 @@ pub struct Sight {
 /// typical speed.
 pub fn Flat.reach(f: Flat) -> f32
 
+/// Whether a particle of it bounces off what a camera saw: the force `scene`. Whoever plays it without knowing that can say so.
+pub fn Flat.meets_scene(f: Flat) -> bool
+
 /// Whether it lies in the plane of a 2D game: `Effect.space` is `.Two`.
 pub fn Flat.is_flat(f: Flat) -> bool
 
@@ -1196,7 +1199,13 @@ pub fn Flat.is_endless(f: Flat) -> bool
 /// are until they come into view. An explosion goes on out of view, so it is over when somebody looks.
 ///
 /// What effects do then depends on the camera. Leave it out where two runs must be the same.
+///
+/// With several cameras, as in a split screen, call `watch_all`. Two calls of `watch` leave only the second one.
 pub fn Stage.watch(mut s: Stage, sight: Sight)
+
+/// `watch` for several who see the same effects: an effect sleeps when nobody sees it, and the one who is closest says how much it counts.
+/// Without anybody it is as if `watch` had never been called, and nothing sleeps.
+pub fn Stage.watch_all(mut s: Stage, sights: [Sight])
 
 /// How many effects sleep because they are out of view.
 pub fn Stage.sleeping(s: Stage) -> u64

@@ -115,7 +115,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/views_check/` | Several cameras in one picture, such as the parts of two or four players: [`yard.png`](examples/views_check/pictures/yard.png). It holds that each sees what it would see alone, and measures what they cost |
 | `examples/lens_check/` | Compares the camera of `engine/lens` with supersampled pictures, and measures each of its passes |
 | `examples/whole_check/` | The picture with every layer that a game has, against the path tracer, in nine scenes. It prints where the picture is farthest off and which layer to look at. Run it before you hand over a change to a shader |
-| `examples/sum_check/` | One number for all that the renderer sends to the card, for ten scenes with every layer. The same numbers before and after a change prove that it changes no picture. It needs no card |
+| `examples/sum_check/` | One number for all that the renderer sends to the card, for eleven scenes with every layer. The same numbers before and after a change prove that it changes no picture. It needs no card |
 | `examples/vfx_check/` | Compares GPU effects with the CPU and measures a million particles. [`sheets/library.png`](examples/vfx_check/sheets/library.png) shows every effect |
 | `examples/harbour/` | A harbour at night in 3D: models with shadows, lamps, music, sounds, actions and a save, all loaded from files |
 | `examples/saltglass/` | The largest example, an action game with 59 component types, a boss, a shop and saves. It shows how a big game is split into modules |
