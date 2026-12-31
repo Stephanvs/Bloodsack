@@ -92,6 +92,10 @@ pub struct Pass {
     /// For work that rarely changes, such as a table. The pass runs again only when this number
     /// differs from the last time, and what it makes stays until then. 0 runs it every frame.
     pub key: u64 = 0
+    /// For work that is the same for every view of a picture, such as the steps of particles or a table. It runs for the first view alone,
+    /// and what it makes is there for all of them. So it may read nothing that each view has of its own. At `.Overlay` it runs in the
+    /// end, and `picture` is then the whole one, with all views in it: so an interface lies over all of them.
+    pub once: bool = false
 }
 
 /// How to add a pass: everything about it but the name.
@@ -102,6 +106,7 @@ pub struct PassSpec {
     pub makes: Vec<Make> = []
     pub by: By = .Draw
     pub key: u64 = 0
+    pub once: bool = false
 }
 
 /// What can be drawn here. A layer that would like more takes what fits, and says so with `Plan.note`.
@@ -137,10 +142,10 @@ pub struct Outside {
 }
 
 /// What a scene says about it.
-pub fn Outside.of(scene: sack.Scene) -> Outside {
+pub fn Outside.of(scene: sack.Scene, eye: Option<sack.Eye3> = .None) -> Outside {
     Outside {
-        sun: sun_of(scene), sky: sack.Sky { light: scene.sky_light(), ..scene.sky }, exposure: scene.exposed()
-        lamps: scene.lamps_there(), gain: scene.exposure, adapts: scene.adapts, eye: scene.eye, now: scene.now
+        sun: sun_of(scene), sky: sack.Sky { light: scene.sky_light(), ..scene.sky }, exposure: scene.exposed(eye)
+        lamps: scene.lamps_there(eye), gain: scene.exposure, adapts: scene.adapts, eye: eye ?? scene.eye, now: scene.now
     }
 }
 
@@ -167,6 +172,14 @@ pub struct Plan {
     /// `View.number` of the view that this is the plan of. No other view of any renderer has the same. A layer that keeps something from
     /// frame to frame outside of the textures of its passes keeps it for each number, or two views would share one past.
     pub view: u64 = 0
+    /// Where this view is seen from.
+    pub eye: sack.Eye3 = sack.Eye3 {}
+    /// The picture has several views, such as a split screen. Each has a plan of its own. A layer that cannot do that yet says so with
+    /// `one_view`.
+    pub several: bool = false
+    /// It is not the plan of the first view, so the passes with `once` have run. These are the names of what they made.
+    follows: bool = false
+    shared: Vec<str> = []
     /// Nothing of the last frame may be kept: this is the first one, or the camera has jumped. A layer that knows of a jump of its
     /// own, such as a sky from noon to midnight, sets it in `list`.
     pub cut: bool = false
@@ -202,6 +215,14 @@ pub struct Plan {
 
 /// Stops the frame with a reason, for a layer that lacks what it needs. `draw` fails with the first one.
 pub fn Plan.refuse(mut p: Plan, why: str) { if p.refused is .None { p.refused = .Some(why.clone()) } }
+
+/// Whether this is the plan of the first view. Whoever has something for the whole picture does it with that one: opens a `Loan`, or lists
+/// a pass with `once`.
+pub fn Plan.is_first(p: Plan) -> bool { !p.follows }
+
+/// For a layer that keeps something about its picture and has only one place for it: `plan.one_view("light.Dynamic")`. A picture with one
+/// view goes on, and one with several stops and names the layer. Drawn all the same, each view would show what is left of the others.
+pub fn Plan.one_view(mut p: Plan, layer: str) { if p.several { p.refuse("the picture has several views, and `$layer` can draw one so far. Leave `$layer` out of `main`, or give everybody the whole window") } }
 
 /// Says something once that a person should know, while the frame is drawn all the same: that a setting does not fit
 /// here, and what is drawn instead. `Renderer.problems` has the line, and a game's window prints it.
@@ -241,8 +262,8 @@ fn Plan.size_buffers(mut p: Plan, width: u32, height: u32) {
 
 /// Adds a pass: `plan.pass("vignette", at: .Lens, writes: ["hdr"])`.
 pub fn Plan.pass(mut p: Plan, name: str, move how: PassSpec = PassSpec {}) {
-    let PassSpec { at, reads, writes, makes, by, key } = move how
-    p.passes.push(Pass { name: name.clone(), at, reads, writes, makes, by, key })
+    let PassSpec { at, reads, writes, makes, by, key, once } = move how
+    p.passes.push(Pass { name: name.clone(), at, reads, writes, makes, by, key, once })
 }
 
 /// Takes a pass out, for a layer that does its work another way.
@@ -281,10 +302,16 @@ priv fn base_name(name: str) -> view str { if name.ends_with(".last") { name[0..
 const PLANNING: str = "plan the frame"
 priv fn wrong(why: str) -> gpu.Error { gpu.Error { what: PLANNING.clone(), why: why.clone() } }
 
+/// Whether it lies over the whole picture and not over one view.
+fn Pass.lies_over(x: Pass) -> bool { x.once && x.at == .Overlay }
+
 /// Puts the passes in order and checks that each one finds what it reads. The message names the pass
 /// that asks and, where there is one, the pass that could help.
 pub fn Plan.order(p: Plan) -> Order fails { gpu.Error } {
     let passes = p.passes.clone()
+    only_shared(passes)?
+    // The first view has done them already.
+    if p.follows { passes.retain { x => !x.once } }
     passes.sort_by { a, b => a.at.rank().cmp(b.at.rank()) }
     settle(mut passes)
     let needs: Vec<Need> = []
@@ -297,7 +324,7 @@ pub fn Plan.order(p: Plan) -> Order fails { gpu.Error } {
                 if n.make.name == m.name && m.name == "depth" && passes[n.maker].at == .Surface { fail wrong("pass `${passes[n.maker].name}` makes `depth` at `.Surface`, and `${x.name}` makes it again. Add `${passes[n.maker].name}` before `render.Passes.list(mut plan)`, and the engine draws over it") }
                 if n.make.name == m.name { fail wrong("passes `${passes[n.maker].name}` and `${x.name}` both make `${m.name}`. Let `${x.name}` list it under `writes`, or give it another name") }
             }
-            needs.push(Need { make: m.clone(), maker: i, last: i, target: x.by != .Compute && m.bytes == 0, written: x.by != .Draw, stays: m.keep || x.key != 0 })
+            needs.push(Need { make: m.clone(), maker: i, last: i, target: x.by != .Compute && m.bytes == 0, written: x.by != .Draw, stays: m.keep || x.key != 0 || (x.once && p.several) })
         }
         for name in x.reads {
             // Last frame's may come from a pass that runs later, so it waits until every maker is known.
@@ -358,10 +385,27 @@ priv fn settle(mut passes: Vec<Pass>) {
 /// Whether `x` reads or writes something that `maker` makes this frame.
 priv fn uses(x: Pass, maker: Pass) -> bool { maker.makes.any { m => x.reads.contains(m.name) || x.writes.contains(m.name) } }
 
+/// A pass with `once` can use only what another such pass has made, and nobody else may change that.
+priv fn only_shared(passes: Vec<Pass>) fails { gpu.Error } {
+    for x in passes {
+        for name in if x.once { x.reads.clone() } else { [] } { apart(passes, x, name)? }
+        for name in x.writes { apart(passes, x, name)? }
+    }
+}
+
+priv fn apart(passes: Vec<Pass>, x: Pass, name: str) fails { gpu.Error } {
+    let base = base_name(name)
+    let maker: Option<Pass> = .None
+    for m in passes { if m.makes.any({ k => k.name == base }) { maker = .Some(m.clone()) } }
+    if x.once && ((name == PICTURE && x.at != .Overlay) || (if maker is .Some(m) { !m.once } else { false })) { fail wrong("pass `${x.name}` runs once for all views and uses `$name`, which each view has of its own. Take `once` away from `${x.name}`") }
+    if !x.once && maker is .Some(m) && m.once { fail wrong("pass `${x.name}` runs for each view and writes `$name`, which `${m.name}` makes once for all of them. Give `${x.name}` a texture of its own, or make both `once`") }
+}
+
 /// The earlier maker of `name`, or the reason why there is none. `.None` is the picture.
 priv fn find(p: Plan, passes: Vec<Pass>, needs: Vec<Need>, i: u64, name: str, does: str) -> Option<u64> fails { gpu.Error } {
     if name == PICTURE { return .None }
     let base = base_name(name)
+    if p.shared.contains(base) { return .None }
     for k in 0..needs.len() { if needs[k].make.name == base { return .Some(k) } }
     let me = "pass `${passes[i].name}` $does `$name`"
     for later in passes {

@@ -31,6 +31,10 @@ pub struct Shot {
     /// Counts the frames that `set_truth` adds up.
     pub index: u32 = 0
     pub truth: Truth = Truth.Off
+    /// This is the picture's first view, whose light meter `Camera.reading` tells of. And somebody wants to know, so this frame asks the
+    /// card for it.
+    first: bool = true
+    asks: bool = false
 }
 
 /// How a still scene is gathered into the picture that antialiasing is measured against.
@@ -71,12 +75,15 @@ pub service Camera {
     /// give the picture that antialiasing is measured against. It starts over with each call, and when the frame
     /// before is gone: after a cut, with another size, or on another card.
     fn set_truth(truth: Truth);
+    /// What the light meter read a few frames ago. The first call only wakes it: asking the card takes the processor half a millisecond in
+    /// each frame, so that happens only while somebody calls this at least once in a second. With several views it is the first one's.
     fn reading() -> Reading;
 
-    fn begin(frame: u32, now_ns: u64) -> Shot;
-    fn shot() -> Shot;
+    // `view` is `render.Plan.view`. Each has a shift, a pace and a sum of its own.
+    fn begin(view: u64, first: bool, frame: u32, now_ns: u64) -> Shot;
+    fn shot(view: u64) -> Shot;
     /// Makes this frame the first one that `set_truth` adds up.
-    fn start_over() -> Shot;
+    fn start_over(view: u64) -> Shot;
     /// What is wrong with the look or the settings of this frame.
     fn problem() -> Option<str>;
     /// The table, or the neutral one, and its key.
@@ -84,7 +91,7 @@ pub service Camera {
     /// The reading that is on its way, and the GPU it is on.
     fn waiting() -> Option<(u64, gpu.Reading)>;
     fn wait_for(r: Option<(u64, gpu.Reading)>);
-    fn heard(numbers: Vec<f32>);
+    fn heard(view: u64, numbers: Vec<f32>);
 }
 
 /// The camera that `Film` holds. It starts with the default look and settings.

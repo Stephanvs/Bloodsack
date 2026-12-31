@@ -2549,16 +2549,16 @@ pub fn Light.spot(lumens: f32 = 1000.0, cone: f32 = 40.0, color: Color = Color.W
 pub fn Scene.sky_light(s: Scene) -> f32
 
 /// The light around the place that the camera looks at, in lux: the suns and the sky as far as `Sky.open` lets them in, and the
-/// lamps that reach it.
-pub fn Scene.light_there(s: Scene) -> f32
+/// lamps that reach it. `eye` is another camera than the scene's, for a picture with several.
+pub fn Scene.light_there(s: Scene, eye: Option<Eye3> = .None) -> f32
 
 /// The part of `light_there` that comes from lamps. It is taken over what the camera sees there, half as wide as the
 /// camera is away, so a lamp beside a table fills the eye from a chair and is one spot among others from across the yard.
 /// What stands in the way does not count.
-pub fn Scene.lamps_there(s: Scene) -> f32
+pub fn Scene.lamps_there(s: Scene, eye: Option<Eye3> = .None) -> f32
 
 /// What all light in the 3D picture is multiplied by. A white wall in the light of `light_there` then looks almost white.
-pub fn Scene.exposed(s: Scene) -> f32
+pub fn Scene.exposed(s: Scene, eye: Option<Eye3> = .None) -> f32
 
 /// The same for a renderer that knows better how much light there is, in lux. `exposure` and `adapts` are the scene's.
 pub fn exposure_for(lux: f32, exposure: f32 = 1.0, adapts: bool = true) -> f32

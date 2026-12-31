@@ -37,9 +37,19 @@ pub struct Renderer {
     /// What the views have that `frame` does not show now, each at its place. The place of the one that it shows is `at`, and what is there
     /// is of no meaning.
     priv resting: Vec<Resting> = []
+    /// The textures of the scene's images, in its order.
+    priv images: Vec<gpu.Texture> = []
     priv at: u64 = 0
     /// The most pixels that the scene may have. It gets smaller when the card has no memory for more.
     priv room: u64 = 0xFFFF_FFFF_FFFF
+}
+
+/// Somebody who looks at the scene, and the part of the picture that is theirs.
+@derive(Copy)
+pub struct Viewer {
+    pub eye: sack.Eye3
+    /// In pixels: from the left, from the top, width and height.
+    pub area: [u32; 4]
 }
 
 /// A view that is not drawn now.
@@ -127,14 +137,21 @@ pub fn Renderer.problems(r: Renderer) -> Vec<str> { r.frame.world.problems.clone
 /// Forgets the problems, for a tool that has shown them.
 pub fn Renderer.clear_problems(mut r: Renderer) { r.frame.world.problems.clear() }
 
-/// Bytes on the card for the textures and buffers of the frame's passes. Models, images and shadow maps of layers are not
-/// among them.
+/// Bytes on the card for the textures and buffers of the frame's passes, for all views together. Models, images and shadow maps of
+/// layers are not among them.
 pub fn Renderer.memory(r: Renderer) -> u64 {
-    let sum: u64 = 0
-    for slot in 0..r.frame.own.held.len() {
-        let h = r.frame.own.held[slot]
+    let sum = memory_of(r.frame.own)
+    for i in 0..r.resting.len() { if i != r.at { sum += memory_of(r.resting[i].own) } }
+    sum
+}
+
+/// The same of one view.
+fn memory_of(o: Own) -> u64 {
+    let sum: u64 = if o.part is .Some(t) { t.width.to_u64() * t.height.to_u64() * 4 } else { 0 }
+    for slot in 0..o.held.len() {
+        let h = o.held[slot]
         let samples: u32 = 1
-        for i in 0..r.frame.own.order.needs.len() { if r.frame.own.slots[i] == slot { samples = r.frame.own.order.needs[i].make.samples } }
+        for i in 0..o.order.needs.len() { if o.slots[i] == slot { samples = o.order.needs[i].make.samples } }
         for t in [h.texture, h.other] {
             let .Some(x) = t else { continue }
             sum += x.width.to_u64() * x.height.to_u64() * x.format.bytes().to_u64() * x.layers.to_u64() * samples.to_u64()
@@ -147,28 +164,32 @@ pub fn Renderer.memory(r: Renderer) -> u64 {
 /// The passes of the last frame in their order, as text.
 pub fn Renderer.plan(r: Renderer) -> str { r.frame.own.order.text() }
 
-/// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
-pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } { r.draw_into(mut g, mut c, scene, [picture])? }
+/// What the last picture still lacked and what helps, in words, or nothing. A tool that saves one picture says so.
+pub fn Renderer.unfinished(r: Renderer) -> str { r.frame.unfinished.clone() }
 
-/// Draws one view into each picture. So far all of them look through the camera of the scene.
-fn Renderer.draw_into(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, pictures: [gpu.Texture]) needs { gpu.Driver, Passes } fails { gpu.Error } {
+/// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
+pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } { r.draw_views(mut g, mut c, scene, picture, [alone(scene, picture)])? }
+
+/// Draws a scene as several see it, each into their part of `picture`, such as two players side by side. The models, their poses and the
+/// lamps are worked out once for all of them. The interface and all 2D things of the scene lie over the whole picture. A scene without
+/// anything in 3D has one view, whoever looks.
+///
+/// Keep the order of the viewers from frame to frame: each place in the list has a past of its own.
+pub fn Renderer.draw_views(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture, viewers: [Viewer]) needs { gpu.Driver, Passes } fails { gpu.Error } {
     r.frame.lacks.clear()
     let done = try {
-        r.begin(mut g, mut c, scene, pictures)?
+        r.begin(mut g, mut c, scene, picture, viewers)?
+        let several = r.resting.len() > 1
         for v in 0..r.resting.len() {
-            r.enter(v)
-            r.frame.start(mut c)
+            r.start(mut g, mut c, scene, v)?
             for i in 0..r.frame.own.order.passes.len() {
-                if !r.frame.due(i) { continue }
+                if (several && r.frame.own.order.passes[i].lies_over()) || !r.frame.due(i) { continue }
                 r.frame.record(mut g, mut c, i)?
             }
             // A texture to look at, in the place of the finished picture.
             if !r.show.is_empty() { r.frame.show(mut g, mut c, r.show)? }
-            r.frame.turn()
         }
-        // What reads `frame` afterwards sees the first view.
-        r.enter(0)
-        r.finish()
+        r.finish(mut g, mut c, picture)?
     }
     if done is .Err(e) {
         r.start_over()
@@ -176,8 +197,8 @@ fn Renderer.draw_into(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scen
     }
 }
 
-/// What the last picture still lacked and what helps, in words, or nothing. A tool that saves one picture says so.
-pub fn Renderer.unfinished(r: Renderer) -> str { r.frame.unfinished.clone() }
+/// The one who looks when nobody else is named: the scene's own camera, at all of the picture.
+priv fn alone(scene: sack.Scene, picture: gpu.Texture) -> Viewer { Viewer { eye: scene.eye, area: [0, 0, picture.width, picture.height] } }
 
 /// Makes `frame` show the view at this place.
 fn Renderer.enter(mut r: Renderer, i: u64) {
@@ -194,6 +215,7 @@ priv fn Renderer.see(mut r: Renderer, mut g: gpu.Gpu, views: u64) needs { gpu.Dr
     while r.resting.len() > views {
         r.enter(r.resting.len() - 1)
         r.frame.release(mut g)
+        if r.frame.own.part is .Some(t) { g.release_texture(t) }
         r.enter(0)
         r.resting.truncate(r.resting.len() - 1)
     }
@@ -224,27 +246,43 @@ priv fn Frame.forget(mut f: Frame) {
 }
 
 /// What comes before the passes: the plan and the textures of each view, and this frame's numbers.
-priv fn Renderer.begin(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, pictures: [gpu.Texture]) needs { gpu.Driver, Passes } fails { gpu.Error } {
-    for t in pictures { if t.format != .Rgba8Srgb { fail gpu.Error { what: "draw a scene", why: "the picture is ${t.format}. Make it `.Rgba8Srgb` with `sampled` and `target`, and copy it to a window with `c.blit`" } } }
-    r.see(mut g, pictures.len())
+priv fn Renderer.begin(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture, viewers: [Viewer]) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    if picture.format != .Rgba8Srgb { fail gpu.Error { what: "draw a scene", why: "the picture is ${picture.format}. Make it `.Rgba8Srgb` with `sampled` and `target`, and copy it to a window with `c.blit`" } }
     r.frame.background = scene.background
-    r.frame.unfinished = ""
     r.frame.space = scene.has_space()
+    // One frame lacks what any of its views lacks.
+    r.frame.unfinished = ""
+    let all: Vec<Viewer> = if r.frame.space { viewers.to_vec() } else { [alone(scene, picture)] }
+    for x in all {
+        if x.area[2] == 0 || x.area[3] == 0 || x.area[0] + x.area[2] > picture.width || x.area[1] + x.area[3] > picture.height { fail gpu.Error { what: "draw a scene for several", why: "a part of ${x.area[2]} by ${x.area[3]} pixels at ${x.area[0]}, ${x.area[1]} does not lie in the picture of ${picture.width} by ${picture.height}" } }
+    }
+    if all.is_empty() { fail gpu.Error { what: "draw a scene", why: "nobody looks at it. Give `draw_views` a viewer for each part of the picture" } }
+    r.see(mut g, all.len())
     // Every layer says what it needs for every view before anything is made or sent.
     let plans: Vec<Plan> = []
-    for i in 0..pictures.len() {
+    r.frame.shared.clear()
+    let shared: Vec<str> = []
+    for i in 0..all.len() {
         r.enter(i)
-        plans.push(r.list(scene, pictures[i])?)
+        r.take_place(mut g, picture, all[i])?
+        let plan = r.list(scene, i, all.len())?
+        plan.shared = shared.clone()
+        if i == 0 && all.len() > 1 { for x in plan.passes { if x.once { for m in x.makes { shared.push(m.name.clone()) } } } }
+        plans.push(move plan)
     }
     for i in 0..plans.len() {
         r.enter(i)
         r.fit(mut g, mut c, mut plans[i], scene)?
     }
+    if plans.len() > 1 {
+        r.enter(0)
+        for n in shared { if r.frame.kept_as(n) is .Some(h) { r.frame.shared.push((n.clone(), h)) } }
+    }
     r.cut = false
 
     r.take_in(mut g, mut c)?
-    let images: Vec<gpu.Texture> = []
-    for x in scene.images { images.push(if r.frame.images.get_view(x.path) is .Some(t) { t.to_owned() } else { r.frame.blank }) }
+    r.images.clear()
+    for x in scene.images { r.images.push(if r.frame.images.get_view(x.path) is .Some(t) { t.to_owned() } else { r.frame.blank }) }
     if r.frame.space {
         // The world is worked out once, for all views together.
         let views: Vec<View> = []
@@ -257,23 +295,60 @@ priv fn Renderer.begin(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, sce
             r.enter(i)
             r.frame.view = views[i]
         }
-        r.frame.cards.gather(scene, images, r.frame.view)
-        if r.frame.cards.broken > 0 { r.frame.world.note_line("a card, a band or a puff of smoke has a place, a size or a colour that is no number, and is not drawn. Look for a division by zero where the game fills `scene.cards`, `scene.bands` or `scene.puffs`") }
-        r.frame.cards.send(mut g, mut c)?
+        r.enter(0)
+        r.deal(mut g, mut c, scene)?
     }
     r.frame.flat.blocky = r.pixel_art
-    r.frame.flat.lay_out(scene, images, math.Vec2.new(pictures[0].width.to_f32(), pictures[0].height.to_f32()))
+    r.frame.flat.lay_out(scene, r.images, math.Vec2.new(picture.width.to_f32(), picture.height.to_f32()))
     r.frame.flat.upload(mut g, mut c)?
 }
 
-/// Asks the layers what they draw for the view that `frame` shows.
-priv fn Renderer.list(mut r: Renderer, scene: sack.Scene, picture: gpu.Texture) -> Plan needs { Passes } fails { gpu.Error } {
-    let last = r.frame.view
+/// Gives the view its camera and its picture: the whole one, or a texture of its own that is laid into the whole in the end.
+priv fn Renderer.take_place(mut r: Renderer, mut g: gpu.Gpu, picture: gpu.Texture, x: Viewer) needs { gpu.Driver } fails { gpu.Error } {
+    r.frame.own.eye = x.eye
+    r.frame.own.area = x.area
+    let all = x.area == [0, 0, picture.width, picture.height]
+    if r.frame.own.part is .Some(t) {
+        if !all && t.width == x.area[2] && t.height == x.area[3] {
+            r.frame.own.picture = t
+            return
+        }
+        g.release_texture(t)
+        r.frame.own.part = .None
+    }
     r.frame.own.picture = picture
-    let outside = Outside.of(scene)
-    let sky_key = View.of(scene, picture.width, picture.height, last, outside: .Some(outside)).sky_key()
+    if all { return }
+    let t = g.texture(gpu.TextureSpec { width: x.area[2], height: x.area[3], format: .Rgba8Srgb, uses: gpu.TextureUse { sampled: true, target: true } })?
+    g.name_texture(t, "one view's picture")
+    r.frame.own.part = .Some(t)
+    r.frame.own.picture = t
+}
+
+/// Sorts what is drawn from far to near for the view that `frame` shows, and sends it.
+priv fn Renderer.deal(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene) needs { gpu.Driver } fails { gpu.Error } {
+    r.frame.cards.gather(scene, r.images, r.frame.view)
+    if r.frame.cards.broken > 0 { r.frame.world.note_line("a card, a band or a puff of smoke has a place, a size or a colour that is no number, and is not drawn. Look for a division by zero where the game fills `scene.cards`, `scene.bands` or `scene.puffs`") }
+    r.frame.cards.send(mut g, mut c)?
+}
+
+/// Makes the view at this place the one that the passes after this draw.
+priv fn Renderer.start(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, i: u64) needs { gpu.Driver } fails { gpu.Error } {
+    r.enter(i)
+    if i > 0 {
+        // What a layer lent to the passes of the view before is about that one.
+        r.frame.world.nothing_lent()
+        r.deal(mut g, mut c, scene)?
+    }
+    r.frame.tell_numbers(mut c)
+}
+
+/// Asks the layers what they draw for the view that `frame` shows.
+priv fn Renderer.list(mut r: Renderer, scene: sack.Scene, place: u64, views: u64) -> Plan needs { Passes } fails { gpu.Error } {
+    let (last, picture, eye) = (r.frame.view, r.frame.own.picture, r.frame.own.eye)
+    let outside = Outside.of(scene, .Some(eye))
+    let sky_key = View.of(scene, picture.width, picture.height, last, outside: .Some(outside), eye: .Some(eye)).sky_key()
     let cut = r.cut || last.frame == 0 || last.picture_width != picture.width || last.picture_height != picture.height
-    let plan = Plan { space: r.frame.space, width: picture.width, height: picture.height, sky_key, outside, frame: last.frame + 1, time: r.time, view: last.number, cut, limits: r.limits(picture), exact: r.exact }
+    let plan = Plan { space: r.frame.space, width: picture.width, height: picture.height, sky_key, outside, frame: last.frame + 1, time: r.time, view: last.number, eye, several: views > 1, follows: place > 0, cut, limits: r.limits(picture), exact: r.exact }
     Passes.list(mut plan)
     r.frame.own.cut = r.cut || (plan.cut && !cut)
     if plan.samples > 1 && plan.space { plan.multisample() }
@@ -313,20 +388,12 @@ priv fn Renderer.fit(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, mut p
     }
 }
 
-/// Gives the numbers of the view to the shaders of the passes that follow.
-priv fn Frame.start(f: Frame, mut c: gpu.Commands) needs { gpu.Driver } {
-    let numbers = f.view.numbers()
-    c.vertex_uniform(0, numbers)
-    c.fragment_uniform(0, numbers)
-    c.compute_floats(0, numbers)
-}
-
 /// The view and the textures of a frame, once the passes have said how large the scene is drawn and how far it is shifted.
 priv fn Renderer.make_room(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, mut plan: Plan, scene: sack.Scene, picture: gpu.Texture, last: View) needs { gpu.Driver } fails { gpu.Error } {
     let (width, height) = drawn_size(plan)
     plan.size_buffers(width, height)
     let jitter = r.jitter.add(math.Vec2.new(plan.jitter.x / width.to_f32(), plan.jitter.y / height.to_f32()))
-    r.frame.view = View.of(scene, width, height, last, time: r.time, cut: r.frame.own.cut, jitter: jitter, picture_width: picture.width, picture_height: picture.height, mip_bias: plan.mip_bias, gathers: plan.gathers, outside: .Some(plan.outside))
+    r.frame.view = View.of(scene, width, height, last, time: r.time, cut: r.frame.own.cut, jitter: jitter, picture_width: picture.width, picture_height: picture.height, mip_bias: plan.mip_bias, gathers: plan.gathers, outside: .Some(plan.outside), eye: .Some(r.frame.own.eye))
     let order = plan.order()?
     if !r.show.is_empty() {
         let found = false
@@ -358,13 +425,66 @@ priv fn Renderer.limits(r: Renderer, picture: gpu.Texture) -> Limits {
 }
 
 /// What comes after the passes of all views.
-priv fn Renderer.finish(mut r: Renderer) {
+priv fn Renderer.finish(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    r.lay_together(mut g, mut c, picture)?
+    for i in 0..r.resting.len() {
+        r.enter(i)
+        r.frame.turn()
+    }
+    // What reads `frame` afterwards sees the first view.
+    r.enter(0)
     // What no pass has taken is of no more use. A menu in 2D runs no pass that could, so there it waits. The host gets
     // back what it brought, and what was added at once ends here.
     if r.frame.space { for x in move std.mem.take(mut r.frame.world.arrived) { if !x.at_once { r.spent.push(move x.packed) } } }
     for p in move std.mem.take(mut r.frame.world.returned) { r.spent.push(p) }
     r.frame.world.filling = false
     r.frame.world.refining = false
+}
+
+/// Lays the pictures of several views into the whole one, and draws over it what lies over all of them: the interface and the 2D things. A
+/// view that has the whole picture has drawn into it already, and the others lie upon it, such as a small map.
+priv fn Renderer.lay_together(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    if r.resting.len() < 2 { return }
+    let one: Vec<gpu.Output> = [gpu.Output { format: .Rgba8Srgb }]
+    let x = r.frame.pipeline(mut g, "show") { => gpu.GraphicsSpec { vertex: cover_vs(), fragment: show_fs(), outputs: one.clone() } }?
+    let parts: Vec<([u32; 4], gpu.Texture)> = []
+    for i in 0..r.resting.len() {
+        r.enter(i)
+        if r.frame.own.part is .Some(t) { parts.push((r.frame.own.area, t)) }
+    }
+    if !parts.is_empty() {
+        let all = parts.len() == r.resting.len()
+        c.fragment_uniform(1, [4.0, 0.0, 0.0, 0.0])
+        let p = c.render([gpu.ColorTarget { texture: picture, clear: if all { .Some([0.0, 0.0, 0.0, 1.0]) } else { .None }, fresh: all }])
+        p.bind(x)
+        for (a, t) in parts {
+            p.viewport(a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32())
+            p.textures([gpu.Sampled { texture: t, sampler: r.frame.sharp }])
+            p.draw(3)
+        }
+        p.end()
+    }
+    // The passes over all of them see a view as large as the whole picture.
+    r.enter(0)
+    let (view, mine) = (r.frame.view, r.frame.own.picture)
+    r.frame.own.picture = picture
+    r.frame.view.picture_width = picture.width
+    r.frame.view.picture_height = picture.height
+    r.frame.tell_numbers(mut c)
+    let done = try {
+        for i in 0..r.frame.own.order.passes.len() { if r.frame.own.order.passes[i].lies_over() { r.frame.record(mut g, mut c, i)? } }
+    }
+    r.frame.view = view
+    r.frame.own.picture = mine
+    done?
+}
+
+/// Gives the numbers of the view to the shaders of the passes that follow.
+priv fn Frame.tell_numbers(f: Frame, mut c: gpu.Commands) needs { gpu.Driver } {
+    let numbers = f.view.numbers()
+    c.vertex_uniform(0, numbers)
+    c.fragment_uniform(0, numbers)
+    c.compute_floats(0, numbers)
 }
 
 /// The size the scene is drawn at: `Plan.scale` of the picture, and at least 16 pixels.
@@ -451,86 +571,157 @@ pub struct PassTime {
 /// Three rows are not passes. `(gather)` is the CPU's work before them. `(all)` is every pass of one frame
 /// after another, measured the same way, so it should be near the sum of the others. `(empty)` is how long
 /// the program waits for a list with nothing in it, which is what the subtraction takes out.
-pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 8) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error } {
-    let done = try r.measure_passes(mut g, scene, picture, repeats)
+///
+/// With `viewers` it measures a picture with several views. The passes of the second one are called `opaque (2)` and so on. A row
+/// `(together)` is laying their pictures into one, with what lies over all of them, and `(all)` holds it too.
+pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 8, viewers: Vec<Viewer> = []) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let done = try r.measure_passes(mut g, scene, picture, repeats, if viewers.is_empty() { [alone(scene, picture)] } else { viewers.clone() })
     if done is .Err(_) { r.start_over() }
     move done?
 }
 
-priv fn Renderer.measure_passes(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error } {
+priv fn Renderer.measure_passes(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32, viewers: Vec<Viewer>) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error } {
     let out: Vec<PassTime> = []
     let c = g.commands()?
     let start = g.now_ns()
-    let ready = try r.begin(mut g, mut c, scene, [picture])
+    let ready = try r.begin(mut g, mut c, scene, picture, viewers)
     let gathered = g.now_ns() - start
     let sent = try c.submit_and_wait(g)
     ready?
     sent?
     out.push(PassTime { name: "(gather)", cpu_ms: ms(gathered), gpu_ms: 0.0 })
-    let count = r.frame.own.order.passes.len()
-    for i in 0..count { out.push(r.frame.measured(mut g, i, i + 1, r.frame.own.order.passes[i].name.clone(), repeats)?) }
-    // The tables with a key are not part of every frame.
-    let first: u64 = 0
-    while first < count && r.frame.own.order.passes[first].key != 0 { first += 1 }
-    out.push(r.frame.measured(mut g, first, count, "(all)", std.num.max(repeats / 4, 2))?)
+    let all = PassTime { name: "(all)", cpu_ms: 0.0, gpu_ms: 0.0 }
+    let several = r.resting.len() > 1
+    for v in 0..r.resting.len() {
+        if v > 0 {
+            let c = g.commands()?
+            let ready = try r.start(mut g, mut c, scene, v)
+            let sent = try c.submit_and_wait(g)
+            ready?
+            sent?
+        }
+        let count = r.frame.own.order.passes.len()
+        let which = if v == 0 { "" } else { " (${v + 1})" }
+        for i in 0..count { if !several || !r.frame.own.order.passes[i].lies_over() { out.push(r.frame.measured(mut g, [i], "${r.frame.own.order.passes[i].name}$which", repeats)?) } }
+        let x = r.frame.measured(mut g, r.frame.every_time(several), "(all)", std.num.max(repeats / 4, 2))?
+        all.cpu_ms += x.cpu_ms
+        all.gpu_ms += x.gpu_ms
+    }
+    if several {
+        let runs: Vec<[(u64, u64); 2]> = []
+        for _ in 0..5 { runs.push([r.timed_together(mut g, picture, 1)?, r.timed_together(mut g, picture, 1 + repeats)?]) }
+        let x = middle(runs, "(together)", repeats)
+        all.cpu_ms += x.cpu_ms
+        all.gpu_ms += x.gpu_ms
+        out.push(move x)
+    }
+    out.push(move all)
+    r.enter(0)
     let empty: Vec<u64> = []
-    for _ in 0..9 { empty.push(r.frame.timed(mut g, 0, 0, 0)?.1) }
+    for _ in 0..9 { empty.push(r.frame.timed(mut g, [], 0)?.1) }
     empty.sort()
     out.push(PassTime { name: "(empty)", cpu_ms: 0.0, gpu_ms: ms(empty[4]) })
-    r.frame.turn()
+    for i in 0..r.resting.len() {
+        r.enter(i)
+        r.frame.turn()
+    }
+    r.enter(0)
     out
 }
 
 /// GPU milliseconds of one whole frame, without the tables that are made once. One frame is recorded `repeats` times in
 /// one list, so handing it over hardly counts. It is a single run: take several, and the lower quartile of them when
-/// other programs use the card, because they can only make a run longer.
-pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 4) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error } {
-    let done = try r.measure_whole(mut g, scene, picture, repeats)
+/// other programs use the card, because they can only make a run longer. With `viewers` it is a frame with several views.
+pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 4, viewers: Vec<Viewer> = []) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let done = try r.measure_whole(mut g, scene, picture, std.num.max(repeats, 1), if viewers.is_empty() { [alone(scene, picture)] } else { viewers.clone() })
     if done is .Err(_) { r.start_over() }
     done?
 }
 
-priv fn Renderer.measure_whole(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error } {
+priv fn Renderer.measure_whole(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32, viewers: Vec<Viewer>) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error } {
     let c = g.commands()?
-    let ready = try r.begin(mut g, mut c, scene, [picture])
+    let ready = try r.begin(mut g, mut c, scene, picture, viewers)
     let sent = try c.submit_and_wait(g)
     ready?
     sent?
-    let count = r.frame.own.order.passes.len()
-    let first: u64 = 0
-    while first < count && r.frame.own.order.passes[first].key != 0 { first += 1 }
-    let empty = r.frame.timed(mut g, 0, 0, 0)?.1
-    let whole = r.frame.timed(mut g, first, count, std.num.max(repeats, 1))?.1
-    r.frame.turn()
-    ms((whole - std.num.min(empty, whole)) / std.num.max(repeats, 1).to_u64())
+    let several = r.resting.len() > 1
+    let empty = r.frame.timed(mut g, [], 0)?.1
+    let sum: u64 = 0
+    for v in 0..r.resting.len() {
+        if v > 0 {
+            let c = g.commands()?
+            let ready = try r.start(mut g, mut c, scene, v)
+            let sent = try c.submit_and_wait(g)
+            ready?
+            sent?
+        }
+        let whole = r.frame.timed(mut g, r.frame.every_time(several), repeats)?.1
+        sum += whole - std.num.min(empty, whole)
+    }
+    if several {
+        let whole = r.timed_together(mut g, picture, repeats)?.1
+        sum += whole - std.num.min(empty, whole)
+    }
+    for i in 0..r.resting.len() {
+        r.enter(i)
+        r.frame.turn()
+    }
+    r.enter(0)
+    ms(sum / repeats.to_u64())
+}
+
+/// `Frame.timed` for laying the pictures of the views together.
+priv fn Renderer.timed_together(mut r: Renderer, mut g: gpu.Gpu, picture: gpu.Texture, times: u32) -> (u64, u64) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let c = r.frame.fresh_list(mut g)?
+    let start = g.now_ns()
+    let done = try { for _ in 0..times { r.lay_together(mut g, mut c, picture)? } }
+    let recorded = g.now_ns()
+    let sent = try c.submit_and_wait(g)
+    let finished = g.now_ns()
+    done?
+    sent?
+    (recorded - start, finished - recorded)
 }
 
 priv fn ms(ns: u64) -> f32 { (ns.to_f64() / 1000000.0).to_f32() }
 
-/// The passes from `from_` up to `to`, measured as `Renderer.measure` describes.
-priv fn Frame.measured(mut f: Frame, mut g: gpu.Gpu, from_: u64, to: u64, name: str, repeats: u32) -> PassTime needs { gpu.Driver, Passes } fails { gpu.Error } {
-    let gpu_ns: Vec<u64> = []
-    let cpu_ns: Vec<u64> = []
-    for _ in 0..5 {
-        let one = f.timed(mut g, from_, to, 1)?
-        let many = f.timed(mut g, from_, to, 1 + repeats)?
-        cpu_ns.push(one.0)
-        gpu_ns.push((many.1 - std.num.min(one.1, many.1)) / repeats.to_u64())
-    }
+/// The passes that run in every frame, by their places. Tables with a key do not, wherever they stand, and what lies over `several`
+/// views is not part of any of them.
+priv fn Frame.every_time(f: Frame, several: bool) -> Vec<u64> {
+    let all = f.own.order.passes.view_of()
+    [i for i in 0..all.len() if all[i].key == 0 && !(several && all[i].lies_over())]
+}
+
+/// Some passes, by their places, measured as `Renderer.measure` describes.
+priv fn Frame.measured(mut f: Frame, mut g: gpu.Gpu, which: Vec<u64>, name: str, repeats: u32) -> PassTime needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let runs: Vec<[(u64, u64); 2]> = []
+    for _ in 0..5 { runs.push([f.timed(mut g, which, 1)?, f.timed(mut g, which, 1 + repeats)?]) }
+    middle(runs, name, repeats)
+}
+
+/// The median of runs that did something once and `1 + repeats` times.
+priv fn middle(runs: Vec<[(u64, u64); 2]>, name: str, repeats: u32) -> PassTime {
+    let cpu_ns: Vec<u64> = [x[0].0 for x in runs]
+    let gpu_ns: Vec<u64> = [(x[1].1 - std.num.min(x[0].1, x[1].1)) / repeats.to_u64() for x in runs]
     cpu_ns.sort()
     gpu_ns.sort()
-    PassTime { name: name.clone(), cpu_ms: ms(cpu_ns[2]), gpu_ms: ms(gpu_ns[2]) }
+    PassTime { name: name.clone(), cpu_ms: ms(cpu_ns[runs.len() / 2]), gpu_ms: ms(gpu_ns[runs.len() / 2]) }
+}
+
+/// A list for passes that are measured without those that come before them in a frame. The frame's numbers are in it, and something in the
+/// slot that solid things have for a shadow map and do not read.
+priv fn Frame.fresh_list(f: Frame, mut g: gpu.Gpu) -> gpu.Commands needs { gpu.Driver } fails { gpu.Error } {
+    let c = g.commands()?
+    f.tell_numbers(mut c)
+    c.vertex_uniform(1, gpu.matrix(math.Mat4.IDENTITY))
+    c
 }
 
 /// Nanoseconds to record some passes `times` times, and from handing the work over until it is done.
-priv fn Frame.timed(mut f: Frame, mut g: gpu.Gpu, from_: u64, to: u64, times: u32) -> (u64, u64) needs { gpu.Driver, Passes } fails { gpu.Error } {
-    let c = g.commands()?
-    let numbers = f.view.numbers()
-    c.vertex_uniform(0, numbers)
-    c.fragment_uniform(0, numbers)
-    c.compute_floats(0, numbers)
+priv fn Frame.timed(mut f: Frame, mut g: gpu.Gpu, which: [u64], times: u32) -> (u64, u64) needs { gpu.Driver, Passes } fails { gpu.Error } {
+    let c = f.fresh_list(mut g)?
     let start = g.now_ns()
-    let done = try { for _ in 0..times { for i in from_..to { f.record(mut g, mut c, i)? } } }
+    let done = try { for _ in 0..times { for i in which { f.record(mut g, mut c, i)? } } }
     let recorded = g.now_ns()
     let sent = try c.submit_and_wait(g)
     let finished = g.now_ns()

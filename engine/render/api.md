@@ -2,11 +2,12 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 158
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 53 types and 162
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
 |---|---|
+| `agree` | A test for layers: does each view keep its own past? |
 | `arrive` | Models and images on their way to the GPU |
 | `cards` | Flat pictures, bands and balls of fog in 3D space, ready for the GPU |
 | `flat` | 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added |
@@ -23,6 +24,23 @@ functions of the package, in the namespace `render`.
 | `thin` | How a cut-out picture keeps its thickness in its smaller copies |
 | `view` | Where the picture is seen from, and the parts of the view that the sun's shadow maps cover |
 | `world` | The models, materials and lights of a frame in GPU buffers, and which of them each view shows |
+
+## `agree.blood`: A test for layers: does each view keep its own past?
+
+```blood
+/// Whether all layers around the call are right for a picture with several views. The same camera looks twice, side by side, and both must
+/// see what it sees alone. A layer that keeps something and forgets for whom gets it from the other view, and the pictures are not
+/// the same. `.None` when they are.
+///
+/// ```blood
+/// test "my fog is right for several views" {
+/// provide { platform.Plain, MyFog } { assert render.views_agree(mut g, my_scene())? == .None }
+/// }
+/// ```
+///
+/// It needs a real card, because the simulated one draws nothing. `models` are those of the scene that the engine does not have.
+pub fn views_agree(mut g: gpu.Gpu, scene: sack.Scene, models: [(str, Model)] = []) -> Option<str> needs { gpu.Driver, Passes } fails { gpu.Error }
+```
 
 ## `arrive.blood`: Models and images on their way to the GPU
 
@@ -720,6 +738,10 @@ pub struct Pass {
     /// For work that rarely changes, such as a table. The pass runs again only when this number
     /// differs from the last time, and what it makes stays until then. 0 runs it every frame.
     pub key: u64 = 0
+    /// For work that is the same for every view of a picture, such as the steps of particles or a table. It runs for the first view alone,
+    /// and what it makes is there for all of them. So it may read nothing that each view has of its own. At `.Overlay` it runs in the
+    /// end, and `picture` is then the whole one, with all views in it: so an interface lies over all of them.
+    pub once: bool = false
 }
 
 /// How to add a pass: everything about it but the name.
@@ -730,6 +752,7 @@ pub struct PassSpec {
     pub makes: Vec<Make> = []
     pub by: By = .Draw
     pub key: u64 = 0
+    pub once: bool = false
 }
 
 /// What can be drawn here. A layer that would like more takes what fits, and says so with `Plan.note`.
@@ -765,7 +788,7 @@ pub struct Outside {
 }
 
 /// What a scene says about it.
-pub fn Outside.of(scene: sack.Scene) -> Outside
+pub fn Outside.of(scene: sack.Scene, eye: Option<sack.Eye3> = .None) -> Outside
 
 /// Lets the camera adapt to this much light from the sun and the sky together, in lux, besides that of the lamps.
 pub fn Outside.adapt(mut o: Outside, lux: f32)
@@ -790,6 +813,14 @@ pub struct Plan {
     /// `View.number` of the view that this is the plan of. No other view of any renderer has the same. A layer that keeps something from
     /// frame to frame outside of the textures of its passes keeps it for each number, or two views would share one past.
     pub view: u64 = 0
+    /// Where this view is seen from.
+    pub eye: sack.Eye3 = sack.Eye3 {}
+    /// The picture has several views, such as a split screen. Each has a plan of its own. A layer that cannot do that yet says so with
+    /// `one_view`.
+    pub several: bool = false
+    /// It is not the plan of the first view, so the passes with `once` have run. These are the names of what they made.
+    follows: bool = false
+    shared: Vec<str> = []
     /// Nothing of the last frame may be kept: this is the first one, or the camera has jumped. A layer that knows of a jump of its
     /// own, such as a sky from noon to midnight, sets it in `list`.
     pub cut: bool = false
@@ -824,6 +855,14 @@ pub struct Plan {
 
 /// Stops the frame with a reason, for a layer that lacks what it needs. `draw` fails with the first one.
 pub fn Plan.refuse(mut p: Plan, why: str)
+
+/// Whether this is the plan of the first view. Whoever has something for the whole picture does it with that one: opens a `Loan`, or lists
+/// a pass with `once`.
+pub fn Plan.is_first(p: Plan) -> bool
+
+/// For a layer that keeps something about its picture and has only one place for it: `plan.one_view("light.Dynamic")`. A picture with one
+/// view goes on, and one with several stops and names the layer. Drawn all the same, each view would show what is left of the others.
+pub fn Plan.one_view(mut p: Plan, layer: str)
 
 /// Says something once that a person should know, while the frame is drawn all the same: that a setting does not fit
 /// here, and what is drawn instead. `Renderer.problems` has the line, and a game's window prints it.
@@ -908,6 +947,14 @@ pub struct Renderer {
     // private state
 }
 
+/// Somebody who looks at the scene, and the part of the picture that is theirs.
+@derive(Copy)
+pub struct Viewer {
+    pub eye: sack.Eye3
+    /// In pixels: from the left, from the top, width and height.
+    pub area: [u32; 4]
+}
+
 /// Builds what every frame needs. Pipelines are built by the first frame that uses them.
 pub fn Renderer.open(mut g: gpu.Gpu) -> Renderer needs { gpu.Driver } fails { gpu.Error }
 
@@ -942,18 +989,25 @@ pub fn Renderer.problems(r: Renderer) -> Vec<str>
 /// Forgets the problems, for a tool that has shown them.
 pub fn Renderer.clear_problems(mut r: Renderer)
 
-/// Bytes on the card for the textures and buffers of the frame's passes. Models, images and shadow maps of layers are not
-/// among them.
+/// Bytes on the card for the textures and buffers of the frame's passes, for all views together. Models, images and shadow maps of
+/// layers are not among them.
 pub fn Renderer.memory(r: Renderer) -> u64
 
 /// The passes of the last frame in their order, as text.
 pub fn Renderer.plan(r: Renderer) -> str
 
+/// What the last picture still lacked and what helps, in words, or nothing. A tool that saves one picture says so.
+pub fn Renderer.unfinished(r: Renderer) -> str
+
 /// Draws a scene into `picture`, which is `.Rgba8Srgb` and has `target`. The work is in `c` afterwards.
 pub fn Renderer.draw(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture) needs { gpu.Driver, Passes } fails { gpu.Error }
 
-/// What the last picture still lacked and what helps, in words, or nothing. A tool that saves one picture says so.
-pub fn Renderer.unfinished(r: Renderer) -> str
+/// Draws a scene as several see it, each into their part of `picture`, such as two players side by side. The models, their poses and the
+/// lamps are worked out once for all of them. The interface and all 2D things of the scene lie over the whole picture. A scene without
+/// anything in 3D has one view, whoever looks.
+///
+/// Keep the order of the viewers from frame to frame: each place in the list has a past of its own.
+pub fn Renderer.draw_views(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands, scene: sack.Scene, picture: gpu.Texture, viewers: [Viewer]) needs { gpu.Driver, Passes } fails { gpu.Error }
 
 /// Draws a scene into a new picture and reads it back: rows from the top, four sRGB bytes a pixel. It
 /// waits for the GPU, so it is for tests and tools.
@@ -976,12 +1030,15 @@ pub struct PassTime {
 /// Three rows are not passes. `(gather)` is the CPU's work before them. `(all)` is every pass of one frame
 /// after another, measured the same way, so it should be near the sum of the others. `(empty)` is how long
 /// the program waits for a list with nothing in it, which is what the subtraction takes out.
-pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 8) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error }
+///
+/// With `viewers` it measures a picture with several views. The passes of the second one are called `opaque (2)` and so on. A row
+/// `(together)` is laying their pictures into one, with what lies over all of them, and `(all)` holds it too.
+pub fn Renderer.measure(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 8, viewers: Vec<Viewer> = []) -> Vec<PassTime> needs { gpu.Driver, Passes } fails { gpu.Error }
 
 /// GPU milliseconds of one whole frame, without the tables that are made once. One frame is recorded `repeats` times in
 /// one list, so handing it over hardly counts. It is a single run: take several, and the lower quartile of them when
-/// other programs use the card, because they can only make a run longer.
-pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 4) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error }
+/// other programs use the card, because they can only make a run longer. With `viewers` it is a frame with several views.
+pub fn Renderer.measure_frame(mut r: Renderer, mut g: gpu.Gpu, scene: sack.Scene, picture: gpu.Texture, repeats: u32 = 4, viewers: Vec<Viewer> = []) -> f32 needs { gpu.Driver, Passes } fails { gpu.Error }
 ```
 
 ## `shaders.blood`: `shaders`
@@ -1191,6 +1248,8 @@ pub struct Moment {
     pub gathers: bool = false
     /// What the layers made of the light from far away. Without it the scene says.
     pub outside: Option<Outside> = .None
+    /// Another camera than the scene's, for a picture with several.
+    pub eye: Option<sack.Eye3> = .None
 }
 
 /// The numbers of `Frame` in `pass.slangh`, in its order.
