@@ -30,6 +30,9 @@ pub struct Packed {
     priv middle: math.Vec3
     priv radius: f32
     priv box: math.Aabb
+    /// `indices` holds theirs too, behind those of the model. `level_base` is where they begin.
+    priv levels: Levels
+    priv level_base: u32
 }
 
 /// A part of a packed model, counted from the model's own first vertex, index and material.
@@ -41,6 +44,7 @@ priv struct Arrival {
     name: str
     model: Option<Packed> = .None
     image: Option<Picture> = .None
+    levels: Option<Levels> = .None
     at: Progress = Progress {}
 }
 
@@ -70,7 +74,7 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
     m.check(name)?
     let (box, radius) = m.ball()
     let middle = box.center()
-    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: 0, middle, radius, box }
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: m.materials.clone(), pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: 0, middle, radius, box, levels: m.pack_levels(), level_base: 0 }
     for i in 0..m.rest.len() { if m.rest[i].distance([math.Vec4.X, math.Vec4.Y, math.Vec4.Z][i % 3]) > 1.0e-5 { out.rest = m.rest.clone(); break } }
     if out.materials.is_empty() { out.materials.push(Material {}) }
     for p in m.parts {
@@ -85,6 +89,9 @@ pub fn Model.pack(m: Model, name: str) -> Packed fails { gpu.Error } {
         p.pack_joints(mut out.bends)
         for i in p.indices { out.indices.push(i) }
     }
+    out.level_base = out.indices.len().to_u32()
+    for i in out.levels.indices { out.indices.push(i) }
+    out.levels.indices = []
     for x in out.materials {
         let thin = Thin {}
         if x.color_map is .Some(k) {
@@ -113,6 +120,7 @@ priv fn Arrival.bytes(a: Arrival) -> u64 {
         for u in p.uses { n += p.pictures[u.0.to_u64()].rgba.len() + 1024 }
     }
     if a.image is .Some(x) { n += x.rgba.len() }
+    if a.levels is .Some(x) { n += x.bytes() }
     n
 }
 
@@ -126,7 +134,7 @@ priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut stag
             queue.push(next)
             continue
         }
-        let Arrival { name, model, image: picture, at } = move next
+        let Arrival { name, model, image: picture, levels, at } = move next
         let there = false
         if model is .Some(p) { there = f.world.move_model(mut g, mut c, mut staging, p, mut at, mut left, mut whole, name)? }
         if picture is .Some(x) {
@@ -137,8 +145,9 @@ priv fn Frame.unload(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, mut stag
                 f.made.push(name.clone())
             }
         }
+        if levels is .Some(x) { there = f.world.move_levels(mut g, mut c, mut staging, x, mut at, mut left, name)? }
         if !there {
-            queue.push(Arrival { name, model, image: picture, at })
+            queue.push(Arrival { name, model, image: picture, levels, at })
             left = 0
         } else if model is .Some(p) {
             f.world.arrived.push(Whole { model: f.world.models() - 1, packed: move p, at_once })
@@ -207,6 +216,34 @@ priv fn World.move_model(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut 
         if !move_picture(mut g, mut staging, p.pictures[u.0.to_u64()], if u.1 { .Colors } else { .Numbers }, at.part - 3, mut at, mut left, mut whole, name)? { return false }
     }
     w.settle(mut g, p, at, name)
+    true
+}
+
+/// Moves levels that came later than their model. True once all have moved, or when nobody can use them.
+priv fn World.move_levels(mut w: World, mut g: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, l: Levels, mut at: Progress, mut left: u64, name: str) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    // A file that has changed meanwhile has another mark, and its own levels are on their way.
+    let model = w.names.lookup(name) ?? MISSING
+    if w.models[model].mark != l.mark || w.models[model].steps > 0 || w.models[model].count == 0 {
+        if at.part > 0 { w.free_room(at.room) }
+        return true
+    }
+    if at.part == 0 {
+        if w.take_room(0, l.indices.len()) is .Some(room) { at.room = room } else {
+            let (need, before) = (w.used_indices.to_u64() + l.indices.len(), w.indices)
+            w.indices = grow_after(mut g, mut c, mut staging, before, w.used_indices * 4, need * 4, gpu.BufferUse { index: true, storage: true, compute_read: true }, "indices")?
+            at.room = Room { first_vertex: w.used_vertices, vertices: 0, first_index: w.used_indices, indices: l.indices.len() }
+            w.used_indices = need.to_u32()
+            // Making a large buffer is enough for one frame.
+            if left < MOST_COPY && w.indices != before && w.indices.bytes.to_u64() > LARGE {
+                at.part = 1
+                return false
+            }
+        }
+        at.part = 1
+    }
+    if !move_words(g, mut staging, l.indices, w.indices, at.room.first_index.to_u64(), mut at, mut left) { return false }
+    w.models[model].step_room = at.room
+    w.settle_steps(model, l, at.room.first_index)
     true
 }
 
@@ -300,7 +337,7 @@ pub fn Packed.corner(p: Packed, part: u64, i: u64) -> math.Vec3 {
 pub fn World.read_back(w: World, g: gpu.Gpu, model: u64) -> Packed needs { gpu.Driver } fails { gpu.Error } {
     let (first, count) = w.pieces_of(model)
     let m = w.models[model]
-    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: [], pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: m.joint_rows, middle: m.middle, radius: m.radius, box: m.box }
+    let out = Packed { vertices: [], bends: [], indices: [], cuts: [], materials: [], pictures: [], uses: [], thin: [], means: [], rest: [], skeleton: m.skeleton, joint_rows: m.joint_rows, middle: m.middle, radius: m.radius, box: m.box, levels: Levels {}, level_base: 0 }
     for k in 0..m.rest_rows { out.rest.push(math.Vec4.new(w.rests[(m.rest + k) * 4], w.rests[(m.rest + k) * 4 + 1], w.rests[(m.rest + k) * 4 + 2], w.rests[(m.rest + k) * 4 + 3])) }
     for k in first..first + count {
         let x = w.pieces[k]
@@ -383,7 +420,8 @@ priv fn World.settle(mut w: World, mut g: gpu.Gpu, p: Packed, at: Progress, name
     }
     let rest = w.rests.len() / 4
     for r in p.rest { for v in [r.x, r.y, r.z, r.w] { w.rests.push(v) } }
-    w.models.push(Loaded { first, count: p.cuts.len(), middle: p.middle, radius: p.radius, bends: bent, box: p.box, room: at.room, skeleton: p.skeleton, joint_rows: p.joint_rows, rest, rest_rows: p.rest.len(), older })
+    w.models.push(Loaded { first, count: p.cuts.len(), middle: p.middle, radius: p.radius, bends: bent, box: p.box, room: at.room, skeleton: p.skeleton, joint_rows: p.joint_rows, rest, rest_rows: p.rest.len(), older, mark: p.levels.mark })
+    w.settle_steps(new, p.levels, at.room.first_index + p.level_base)
     let _ = w.names.put(name.clone(), new)
     w.coming.retain { x => x != name }
 }
@@ -397,7 +435,9 @@ fn World.clear_out(mut w: World, model: u64, by: u64) {
     w.replaced.push(Replaced { model, by, first: old.first, count: old.count })
     w.models[model].count = 0
     w.models[model].older = .None
+    w.models[model].steps = 0
     w.free_room(old.room)
+    w.free_room(old.step_room)
 }
 
 /// Releases the pictures of what is gone. They may have become whole in this very frame, so what is queued for them has to be
@@ -504,7 +544,8 @@ pub fn Renderer.awaits(r: Renderer, path: str) -> bool { r.awaited.contains(path
 /// will not come, and while a new version of something takes the place of the one that shows.
 pub fn Renderer.is_coming(r: Renderer, path: str) -> bool {
     if r.frame.world.has(path) || r.frame.images.get_view(path) is .Some(t) && t.to_owned() != r.frame.clear { return false }
-    r.awaits(path) || r.queue.any { a => a.name == path }
+    // Simpler versions have the name of their model, and it can go while they are on their way.
+    r.awaits(path) || r.queue.any { a => a.name == path && a.levels.is_none() }
 }
 
 /// Takes in a model that was made ready elsewhere. The next frames copy it, `copy_per_frame` bytes in
@@ -552,6 +593,7 @@ fn Renderer.take_in(mut r: Renderer, mut g: gpu.Gpu, mut c: gpu.Commands) needs 
         .None => g.staging((share + gaps).to_u32())?
     }
     r.frame.world.filling = true
+    r.frame.world.refining = !r.queue.any({ a => a.levels.is_none() })
     let done = try r.frame.unload(mut g, mut c, mut dock, mut r.queue, false, if share == total { MOST_COPY } else { share })
     r.dock = .Some(move dock)
     done?

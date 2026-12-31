@@ -1,0 +1,148 @@
+/// Simpler versions of a model. They are lists of triangles over the vertices of the model, so they take little memory, bend with
+/// the same joints, and can come later than the model itself.
+///
+/// The parts of a model may have levels of their own. The renderer goes by the whole model: each step says how far the model is
+/// off then, and which level every part has.
+namespace render
+
+/// A simpler version of a part.
+pub struct Level {
+    /// Three vertices of the part for each triangle.
+    pub indices: Vec<u32>
+    /// How far it is from the whole part, in metres of the model, counted as an eye does. `engine/detail` works it out.
+    pub error: f32
+}
+
+/// The most steps of a model.
+pub const MOST_STEPS: u64 = 6
+
+/// All levels of a model, ready for the GPU. `Model.pack` holds them already, and `Renderer.bring_levels` takes them for a
+/// model that is there.
+pub struct Levels {
+    priv indices: Vec<u32> = []
+    /// The error of each step.
+    priv errors: Vec<f32> = []
+    /// For each step and each part the first index and how many. `WHOLE` stands for the part as it is.
+    priv ranges: Vec<(u32, u32)> = []
+    /// Which model they are for.
+    priv mark: u64 = 0
+}
+
+/// Stands for a part that has no simpler version yet.
+priv const WHOLE: u32 = 0xFFFF_FFFF
+
+/// Whether there are none.
+pub fn Levels.is_empty(l: Levels) -> bool { l.errors.is_empty() }
+
+/// Bytes that they take on the graphics card.
+pub fn Levels.bytes(l: Levels) -> u64 { l.indices.len() * 4 }
+
+/// The levels of a model alone, for one that is on the graphics card without them. It must be the same model.
+pub fn Model.pack_levels(m: Model) -> Levels {
+    let out = Levels { mark: m.mark() }
+    let whole: u64 = 0
+    let errors: Vec<f32> = []
+    for p in m.parts {
+        whole += p.indices.len()
+        let scale = m.scale_of(p)
+        for l in p.levels { errors.push(l.error * scale) }
+    }
+    errors.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    // Where each level of each part begins, once a step has it.
+    let at: Vec<Vec<Option<u32>>> = [Vec.filled<Option<u32>>(p.levels.len(), .None) for p in m.parts]
+    let last = whole
+    for i in 0..errors.len() {
+        if out.errors.len() >= MOST_STEPS || i + 1 < errors.len() && errors[i + 1] == errors[i] { continue }
+        // The coarsest level of each part that is off by no more.
+        let count: u64 = 0
+        let picks: Vec<Option<u64>> = []
+        for p in m.parts {
+            let (scale, pick): (f32, Option<u64>) = (m.scale_of(p), .None)
+            for k in 0..p.levels.len() { if p.levels[k].error * scale <= errors[i] { pick = .Some(k) } }
+            count += if pick is .Some(k) { p.levels[k].indices.len() } else { p.indices.len() }
+            picks.push(pick)
+        }
+        // A step that saves less than a quarter of the one before is not worth a change that somebody could see.
+        if count * 4 > last * 3 { continue }
+        last = count
+        out.errors.push(errors[i])
+        for j in 0..m.parts.len() {
+            let .Some(k) = picks[j] else {
+                out.ranges.push((WHOLE, 0))
+                continue
+            }
+            if at[j][k] is .None {
+                at[j][k] = .Some(out.indices.len().to_u32())
+                for x in m.parts[j].levels[k].indices { out.indices.push(x) }
+            }
+            out.ranges.push((at[j][k] ?? 0, m.parts[j].levels[k].indices.len().to_u32()))
+        }
+    }
+    out
+}
+
+/// How much longer the joints at rest make a part. Many files have the mesh in centimetres and the joints in metres.
+priv fn Model.scale_of(m: Model, p: Part) -> f32 {
+    if p.joints.is_empty() || m.rest.is_empty() { return 1.0 }
+    let most: f32 = 0.0
+    for k in 0..m.rest.len() / 3 {
+        let (a, b, c) = (m.rest[k * 3], m.rest[k * 3 + 1], m.rest[k * 3 + 2])
+        for x in [math.Vec3.new(a.x, b.x, c.x), math.Vec3.new(a.y, b.y, c.y), math.Vec3.new(a.z, b.z, c.z)] { most = std.num.max(most, x.length()) }
+    }
+    most
+}
+
+/// A number that differs between models whose levels do not fit each other.
+@overflow(wrap)
+priv fn Model.mark(m: Model) -> u64 {
+    let h: u64 = 14695981039346656037
+    for p in m.parts {
+        h = (h ^ p.positions.len()) * 1099511628211
+        for x in p.positions { h = ((h ^ (x.x.to_bits().to_u64() | x.y.to_bits().to_u64() << 32)) * 1099511628211 ^ x.z.to_bits().to_u64()) * 1099511628211 }
+        for i in p.indices { h = (h ^ i.to_u64()) * 1099511628211 }
+    }
+    h | 1
+}
+
+/// What is wrong with the levels of a part, or nothing.
+fn Part.level_trouble(p: Part) -> Option<str> {
+    let last: f32 = 0.0
+    for k in 0..p.levels.len() {
+        let l = p.levels[k]
+        if l.indices.is_empty() || l.indices.len() % 3 != 0 { return .Some("level $k has ${l.indices.len()} indices. It needs three for each triangle") }
+        if !(l.error >= last && l.error < 1.0e30) { return .Some("level $k is off by ${l.error}. Give each a number that is not below the one before") }
+        for x in l.indices { if x.to_u64() >= p.positions.len() { return .Some("level $k has the index $x, and only ${p.positions.len()} vertices") } }
+        last = l.error
+    }
+    .None
+}
+
+/// Registers the steps of a model whose indices begin at `base`.
+fn World.settle_steps(mut w: World, model: u64, l: Levels, base: u32) {
+    let m = w.models[model]
+    if l.ranges.len() != l.errors.len() * m.count { return }
+    w.models[model].step_at = w.step_ranges.len()
+    w.models[model].error_at = w.step_errors.len()
+    w.models[model].steps = l.errors.len()
+    for e in l.errors { w.step_errors.push(e) }
+    for i in 0..l.ranges.len() {
+        let x = w.pieces[m.first + i % std.num.max(m.count, 1)]
+        w.step_ranges.push(if l.ranges[i].0 == WHOLE { (x.first_index, x.indices) } else { (base + l.ranges[i].0, l.ranges[i].1) })
+    }
+}
+
+/// How many simpler steps a model has. 0 is one that is always drawn whole.
+pub fn World.steps_of(w: World, model: u64) -> u64 { w.models[model].steps }
+
+/// How far a step is from the whole model, in metres of the model. Step 0 is the whole one.
+pub fn World.error_of(w: World, model: u64, step: u64) -> f32 { if step == 0 { 0.0 } else { w.step_errors[w.models[model].error_at + step - 1] } }
+
+/// The first index of piece `nth` of a model at a step, and how many.
+pub fn World.range_of(w: World, model: u64, nth: u64, step: u64) -> (u32, u32) {
+    let m = w.models[model]
+    if step == 0 { (w.pieces[m.first + nth].first_index, w.pieces[m.first + nth].indices) } else { w.step_ranges[m.step_at + (step - 1) * m.count + nth] }
+}
+
+/// Queues simpler versions for a model that is there or on its way. They change nothing when the model has become another one
+/// meanwhile, or has levels already.
+pub fn Renderer.bring_levels(mut r: Renderer, path: str, move levels: Levels) { if !levels.is_empty() { r.queue.push(Arrival { name: path.clone(), levels: .Some(move levels) }) } }

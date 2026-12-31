@@ -15,6 +15,8 @@ priv enum Errand {
     Picture(str)
     /// A model with the pictures it needs, ready to be copied to the graphics card.
     Model(str)
+    /// Simpler versions of a model that is not baked. It takes seconds for a large one, so a thread of its own does it.
+    Levels(str)
     /// Models that are on the graphics card now. The thread only has to free them, which takes long for
     /// large ones.
     Drop(Vec<render.Packed>)
@@ -32,7 +34,9 @@ priv enum Delivery {
     /// `files` are those that were read for it. `watch.blood` looks at them.
     Clip { path: str, samples: Vec<f32>, why: str, files: Vec<Stamp> }
     Picture { path: str, image: Option<image.Image>, why: str, files: Vec<Stamp> }
-    Model { path: str, model: Option<render.Packed>, why: str, files: Vec<Stamp> }
+    /// `bare` says that it is not baked, so nobody has made simpler versions of it.
+    Model { path: str, model: Option<render.Packed>, why: str, files: Vec<Stamp>, bare: bool }
+    Levels { path: str, levels: Option<render.Levels> }
     Stored { why: str }
     Changed(Vec<(Sort, str)>)
 }
@@ -81,9 +85,22 @@ priv fn drop_work(move w: Work) {
 
 /// The thread's whole life: one errand after another until the game's side closes.
 priv fn run_errands(move w: Work) needs { std.sys.Fs } {
+    // What came while a long one was at work. All of it is still done after the game's side closed, because a save may be in it.
+    let next: Vec<Errand> = []
+    let closed = false
     while true {
-        let .Some(e) = (try w.errands.recv()).ok() else { break }
-        match w.done.send(run_errand(w.root, e)) { .Ok(_) => {}, .Err(_) => {} }
+        let .Some(e) = (if next.is_empty() { (try w.errands.recv()).ok() } else { (try next.remove(0)).ok() }) else { break }
+        let made = run_errand(w.root, e) { =>
+            if !closed {
+                match w.errands.try_recv() {
+                    .Ok(x) => next.push(x.clone())
+                    .Err(std.sync.TryRecvError.Closed) => { closed = true }
+                    .Err(_) => {}
+                }
+            }
+            !closed
+        }
+        match w.done.send(move made) { .Ok(_) => {}, .Err(_) => {} }
     }
     drop_work(move w)
 }
@@ -91,7 +108,7 @@ priv fn run_errands(move w: Work) needs { std.sys.Fs } {
 /// Hands over an errand. Answers come in the order of the errands.
 priv fn send_errand(mut r: Reader, move e: Errand) needs { std.sys.Fs } {
     if r.thread is .None {
-        r.ready.push(run_errand(r.root, e))
+        r.ready.push(run_errand(r.root, e, { => true }))
         return
     }
     match r.errands.send(move e) { .Ok(_) => {}, .Err(_) => {} }
@@ -118,7 +135,7 @@ priv fn close_reader(move r: Reader) {
     std.sync.Channel.release(move done)
 }
 
-priv fn run_errand(root: str, e: Errand) -> Delivery needs { std.sys.Fs } {
+priv fn run_errand(root: str, e: Errand, go_on: () -> bool) -> Delivery needs { std.sys.Fs } {
     match e {
         .Bytes(want) => .Bytes(sack.answer_to(want, read_inside(root, want)))
         .Clip(path) => {
@@ -143,10 +160,11 @@ priv fn run_errand(root: str, e: Errand) -> Delivery needs { std.sys.Fs } {
         .Model(path) => {
             let files: Vec<Stamp> = []
             match try load_model(root, path, mut files) {
-                .Ok((ready, notes)) => .Model { path: path.clone(), model: .Some(move ready), why: notes, files }
-                .Err(bad) => .Model { path: path.clone(), model: .None, why: bad.why, files }
+                .Ok((ready, notes, bare)) => .Model { path: path.clone(), model: .Some(move ready), why: notes, files, bare }
+                .Err(bad) => .Model { path: path.clone(), model: .None, why: bad.why, files, bare: false }
             }
         }
+        .Levels(path) => .Levels { path: path.clone(), levels: make_levels(root, path, go_on) }
         .Drop(_) => .Stored { why: "" }
         .Look(all) => .Changed(changed_ones(root, all))
         .Append { path, text } => {

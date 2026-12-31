@@ -44,6 +44,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | [`engine/assets/`](engine/assets/package.blood) ([list](engine/assets/api.md)) | Loads glTF models, images, sounds and sprite sheets over many frames, and bakes them. Namespace `assets` |
 | [`engine/bc/`](engine/bc/package.blood) ([list](engine/bc/api.md)), [`engine/png/`](engine/png/package.blood) ([list](engine/png/api.md)), [`engine/jpeg/`](engine/jpeg/package.blood) ([list](engine/jpeg/api.md)) | What `assets` stands on: pictures packed for the graphics card, and two readers that stop between rows, so that a large picture does not hold up a frame |
 | [`engine/clusters/`](engine/clusters/package.blood) ([list](engine/clusters/api.md)) | Virtual geometry on the CPU: cuts a mesh into a hierarchy of clusters and picks the ones a view needs. Namespace `clusters` |
+| [`engine/detail/`](engine/detail/package.blood) ([list](engine/detail/api.md)) | Makes simpler versions of a loaded model, for wherever it is far away. The bake and the window do it by themselves. Namespace `detail` |
 | [`engine/fx/`](engine/fx/package.blood) ([list](engine/fx/api.md)) | Particle effects described as data, with a simulator and a library of 15 effects. A module in the namespace `fx` |
 | [`engine/phys2/`](engine/phys2/package.blood) ([list](engine/phys2/api.md)) | 2D rigid bodies: a solver, joints, queries, and a character mover. A module in the namespace `phys2` |
 | [`engine/nav/`](engine/nav/package.blood) ([list](engine/nav/api.md)) | Pathfinding on grids and meshes, crowds, steering, behaviour trees and senses. A module in the namespace `nav` |
@@ -88,6 +89,7 @@ This repository is one Blood workspace that also holds the documentation and the
 | `examples/swap/` | A character whose picture, material, mesh and clip are replaced on the disk while the game shows it. `blood run --release swap.cli.main` does it and saves a picture before and after each |
 | `examples/asset_card/`, `examples/stream_check/` | Assets on a real graphics card, and a flight over 1 GB of pictures and models with 256 MB for everything: `blood run --release asset_check.stream.main` |
 | `examples/clusters_check/`, `examples/clusters_check_cli/` | Builds test meshes and prints the quality and speed of `engine/clusters` |
+| `examples/levels_check/` | Compares the simpler versions of a rock, a crate, a fence, a jar, a mask and a character with the whole ones by pictures, and measures what they cost |
 | `examples/fx_check/` | Draws every effect of the library into pictures. [`sheets/library.png`](examples/fx_check/sheets/library.png) shows them all |
 | `examples/phys2_check/` | A small physics game, and the scenes that measure `engine/phys2` |
 | `examples/hopper/` | A platformer in metres on `engine/phys2`: lifts, one-way ledges, coins, spikes, the pages of `engine/pages`, and its level in a file. [`pictures/hopper.png`](examples/hopper/pictures/hopper.png) shows it |

@@ -1,0 +1,112 @@
+/// Simpler versions of models that are not baked: made on a thread, while the model is on the screen already.
+namespace platform
+
+/// A round hill in `n` by `n` squares, 2 metres wide. Its node makes it `scale` times as large.
+priv fn hill(n: u32, scale: f32) -> Vec<u8> {
+    let w = assets.GltfWriter.new()
+    let (p, normals, i): (Vec<f32>, Vec<f32>, Vec<u32>) = ([], [], [])
+    for y in 0..n + 1 { for x in 0..n + 1 {
+        let (a, b) = (x.to_f32() / n.to_f32() * 2.0 - 1.0, y.to_f32() / n.to_f32() * 2.0 - 1.0)
+        let up = math.Vec3.new(a * 0.6, b * 0.6, 1.0).normalize_or_zero()
+        for v in [a, b, 0.5 - (a * a + b * b) * 0.3] { p.push(v) }
+        for v in [up.x, up.y, up.z] { normals.push(v) }
+    } }
+    for y in 0..n { for x in 0..n {
+        let a = y * (n + 1) + x
+        for v in [a, a + 1, a + n + 2, a, a + n + 2, a + n + 1] { i.push(v) }
+    } }
+    let (at, up, ids) = (w.floats("VEC3", p), w.floats("VEC3", normals), w.words("SCALAR", i))
+    w.add("\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":$at,\"NORMAL\":$up},\"indices\":$ids}]}],\"nodes\":[{\"mesh\":0,\"scale\":[1,$scale,1]}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0")
+    w.glb()
+}
+
+test "levels fit the model that is shown without them, and their error grows with the node" {
+    provide { std.sys.MemFs, gpu.Sim, render.Engine } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("assets/hill.glb", hill(40, 1.0))?
+        std.sys.Fs.write("assets/large.glb", hill(40, 3.0))?
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        let picture = g.texture(gpu.TextureSpec { width: 64, height: 36, uses: gpu.TextureUse { sampled: true, target: true } })?
+        let errors: Vec<f32> = []
+        for path in ["hill.glb", "large.glb"] {
+            match run_errand("assets", .Model(path.clone()), { => true }) {
+                .Model { model, bare, .. } => {
+                    let .Some(ready) = move model else { assert false; return }
+                    assert bare
+                    r.bring_model(path, move ready)
+                }
+                _ => { assert false }
+            }
+            match run_errand("assets", .Levels(path.clone()), { => true }) {
+                .Levels { levels, .. } => {
+                    let .Some(ready) = move levels else { assert false; return }
+                    assert !ready.is_empty()
+                    r.bring_levels(path, move ready)
+                }
+                _ => { assert false }
+            }
+            while r.arriving() > 0 {
+                let c = g.commands()?
+                let drawn = try r.draw(mut g, mut c, sack.Scene.new(), picture)
+                c.submit()?
+                drawn?
+            }
+            let id = r.frame.world.models() - 1
+            assert r.frame.world.steps_of(id) >= 2
+            errors.push(r.frame.world.error_of(id, 1))
+        }
+        assert (errors[1] / errors[0] - 3.0).abs() < 0.01
+        r.close(g)
+    }
+}
+
+test "a model with nothing to lose, a missing one and a maker that is told to stop bring no levels" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets/models")?
+        std.sys.Fs.write("assets/models/tile.glb", triangle())?
+        std.sys.Fs.write("assets/models/wood.png", wood())?
+        std.sys.Fs.write("assets/hill.glb", hill(40, 1.0))?
+        for (path, go_on) in [("models/tile.glb", true), ("none.glb", true), ("hill.glb", false)] {
+            assert run_errand("assets", .Levels(path.clone()), { => go_on }) is .Levels { levels, .. } && (if levels is .Some(l) { l.is_empty() } else { true })
+        }
+    }
+}
+
+test "a baked model says that it is baked, and one with levels brings them along" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("assets")?
+        std.sys.Fs.write("assets/hill.glb", hill(40, 1.0))?
+        let store = assets.Assets.new()
+        let h = load_whole(mut store, "assets", "hill.glb", mut [])
+        assert store.set_levels(h, detail.levels(store, h, { => true }))
+        for f in store.baked_files() { std.sys.Fs.write("assets/${f.path}", f.bytes)? }
+        std.sys.Fs.remove("assets/hill.glb")?
+        assert run_errand("assets", .Model("hill.glb"), { => true }) is .Model { model: .Some(_), bare: false, .. }
+        let again = assets.Assets.new()
+        let h = load_whole(mut again, "assets", "hill.glb", mut [])
+        assert model_from(again, h)?.parts[0].levels.len() >= 2
+    }
+}
+
+@timeout(ms: 60000)
+test "whoever closes the window does not wait for levels, and what was asked before is still answered" {
+    provide { std.sys.SystemFs, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("sack-levels")?
+        defer dir.close()?
+        // 500,000 triangles take some seconds in a tested program.
+        std.sys.Fs.write(dir.join("hill.glb")?, hill(500, 1.0))?
+        std.sys.write_text(dir.join("a.txt")?, "a")?
+        let saves = dir.join("saves.json")?
+        let r = open_reader(dir.path(), "sack levels", false)
+        send_errand(mut r, .Levels("hill.glb"))
+        send_errand(mut r, .Store { path: saves.clone(), bytes: b"kept" })
+        let begun = std.perf.now_ns()
+        close_reader(move r)
+        let took = (std.perf.now_ns() - begun) / 1_000_000
+        if took > 4000 { let _ = dbg("closing took $took ms") }
+        assert took < 4000
+        assert std.sys.Fs.read(saves)? == b"kept"
+    }
+}

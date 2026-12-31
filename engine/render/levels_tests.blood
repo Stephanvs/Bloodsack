@@ -1,0 +1,146 @@
+/// Simpler versions of models: how the steps of a whole model come out of the levels of its parts, and how late ones arrive.
+namespace render
+
+/// Squares in a row with a level for every count in `counts`, each off by twice as much as the one before.
+priv fn row_of(squares: u64, counts: [u64]) -> Part {
+    let p = quilt(squares, 4).parts[0].clone()
+    let error: f32 = 0.125
+    for n in counts {
+        p.levels.push(Level { indices: p.indices[0..n * 6].to_vec(), error })
+        error *= 2.0
+    }
+    p
+}
+priv fn model_with(move parts: Vec<Part>) -> Model { Model { parts, materials: [Material {}] } }
+priv fn counts_of(l: Levels, parts: u64) -> Vec<Vec<u32>> { [[l.ranges[k * parts + i].1 / 6 for i in 0..parts] for k in 0..l.errors.len()] }
+
+test "the steps of a model are those of its parts by their error, and one that hardly saves is left out" {
+    let one = model_with([row_of(100, [40, 16, 4])]).pack_levels()
+    assert one.errors == [0.125f32, 0.25, 0.5] && counts_of(one, 1) == [[40u32], [16], [4]] && one.indices.len() == 60 * 6
+    // A part without levels stays whole beside one that has some.
+    let two = model_with([row_of(100, [40, 16]), row_of(30, [])])
+    let l = two.pack_levels()
+    assert counts_of(l, 2) == [[40u32, 0], [16, 0]] && l.ranges[1] == (WHOLE, 0)
+    // The large part hides that the small one could lose a few.
+    let three = model_with([row_of(1000, []), row_of(10, [4, 1])]).pack_levels()
+    assert three.is_empty() && three.indices.is_empty()
+    // Of equal errors both parts take their level at once.
+    let four = model_with([row_of(100, [40]), row_of(100, [30])]).pack_levels()
+    assert four.errors == [0.125f32] && counts_of(four, 2) == [[40u32, 30]]
+    assert model_with([row_of(5, [])]).pack_levels().is_empty()
+}
+
+test "a mesh in centimetres under joints that make it smaller has errors in metres" {
+    let m = model_with([row_of(100, [40])])
+    for _ in m.parts[0].positions { m.parts[0].joints.push([0, 0, 0, 0]); m.parts[0].weights.push(math.Vec4.X) }
+    m.skeleton = 5
+    m.rest = [math.Vec4.X.scale(0.01), math.Vec4.Y.scale(0.01), math.Vec4.Z.scale(0.01)]
+    let l = m.pack_levels()
+    assert (l.errors[0] - 0.00125).abs() < 1.0e-6
+}
+
+priv fn why_not(m: Model) -> str { if (try m.pack("x.glb")) is .Err(e) { e.why.clone() } else { "" } }
+
+test "levels that cannot be drawn are refused with the reason" {
+    let good = model_with([row_of(10, [5, 2])])
+    assert why_not(good) == ""
+    let m = good.clone()
+    m.parts[0].levels[1].indices[3] = 40
+    assert why_not(m).contains("level 1 has the index 40, and only 40 vertices")
+    let m = good.clone()
+    let _ = m.parts[0].levels[0].indices.try_pop()
+    assert why_not(m).contains("level 0 has 29 indices. It needs three for each triangle")
+    for bad in [0.0625f32, -1.0, std.f32.NAN, std.f32.INFINITY] {
+        let m = good.clone()
+        m.parts[0].levels[1].error = bad
+        assert why_not(m).contains("level 1 is off by")
+    }
+}
+
+test "levels that come later are the same on the card as levels that came with the model" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let t = small_picture(mut g)?
+        let (r, other) = (Renderer.open(mut g)?, Renderer.open(mut g)?)
+        let m = model_with([row_of(60_000, [24_000, 9_000]), row_of(500, [200])])
+        let bare = m.clone()
+        for p in mut bare.parts { p.levels = [] }
+        other.add_model(mut g, QUILT.path, m)?
+        r.copy_per_frame = 1 << 20
+        r.add_model(mut g, QUILT.path, bare)?
+        let (id, twin) = (r.frame.world.names.lookup(QUILT.path) ?? 0, other.frame.world.names.lookup(QUILT.path) ?? 0)
+        assert r.frame.world.steps_of(id) == 0 && other.frame.world.steps_of(twin) == 2
+        r.bring_levels(QUILT.path, m.pack_levels())
+        let frames: u64 = 0
+        while r.arriving() > 0 {
+            // It is drawn meanwhile.
+            assert r.has_model(QUILT.path) && r.frame.world.steps_of(id) == 0 && r.missing().is_empty()
+            draw_once(mut r, mut g, hall(), t)?
+            frames += 1
+        }
+        assert frames >= 1 && r.frame.world.steps_of(id) == 2
+        for step in 0..3u64 { for k in 0..2u64 {
+            let (x, y) = (r.frame.world.range_of(id, k, step), other.frame.world.range_of(twin, k, step))
+            assert x.1 == y.1 && r.frame.world.error_of(id, step) == other.frame.world.error_of(twin, step)
+            assert g.read_u32(r.frame.world.indices, x.0, x.1)? == g.read_u32(other.frame.world.indices, y.0, y.1)?
+        } }
+        // The same once more, those of another file, and those of nobody change nothing and take no room.
+        let used = r.frame.world.used_indices
+        r.bring_levels(QUILT.path, m.pack_levels())
+        r.bring_levels(QUILT.path, model_with([row_of(70, [30])]).pack_levels())
+        r.bring_levels("nobody.glb", m.pack_levels())
+        // Whoever waits for a model does not wait for its simpler versions.
+        assert r.arriving() == 3 && !r.is_coming(QUILT.path) && !r.is_coming("nobody.glb")
+        while r.arriving() > 0 { draw_once(mut r, mut g, hall(), t)? }
+        assert r.frame.world.used_indices == used && r.frame.world.rooms.is_empty() && r.frame.world.steps_of(id) == 2
+        // A file that changes while its levels are on their way gives their room back.
+        let late = model_with([row_of(60_000, [42_000, 28_000, 18_000])])
+        let plain = late.clone()
+        plain.parts[0].levels = []
+        r.add_model(mut g, QUILT.path, plain)?
+        r.bring_levels(QUILT.path, late.pack_levels())
+        draw_once(mut r, mut g, hall(), t)?
+        draw_once(mut r, mut g, hall(), t)?
+        assert r.arriving() == 1 && r.queue[0].at.done > 0
+        r.add_model(mut g, QUILT.path, bare)?
+        while r.arriving() > 0 { draw_once(mut r, mut g, hall(), t)? }
+        for _ in 0..4 { draw_once(mut r, mut g, hall(), t)? }
+        let held: u64 = 0
+        for x in r.frame.world.models { if x.count > 0 { held += x.room.indices + x.step_room.indices } }
+        for x in r.frame.world.rooms { held += x.indices }
+        assert held == r.frame.world.used_indices.to_u64()
+        r.bring_levels(QUILT.path, m.pack_levels())
+        while r.arriving() > 0 { draw_once(mut r, mut g, hall(), t)? }
+        // Another version of the file takes them along when it goes.
+        r.add_model(mut g, QUILT.path, model_with([row_of(8, [])]))?
+        for _ in 0..4 { draw_once(mut r, mut g, hall(), t)? }
+        let new = r.frame.world.names.lookup(QUILT.path) ?? 0
+        assert r.frame.world.steps_of(new) == 0 && r.frame.world.used_indices < 1000 + used - 34_000 * 6 || r.frame.world.rooms.any({ x => x.indices >= 33_000 * 6 })
+        r.close(g)
+        other.close(g)
+    }
+}
+
+test "a frame that makes a larger buffer for late levels copies nothing" {
+    provide { gpu.Sim, Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let t = small_picture(mut g)?
+        let r = Renderer.open(mut g)?
+        r.copy_per_frame = 1 << 20
+        let m = model_with([row_of(60_000, [42_000, 28_000, 18_000])])
+        let plain = m.clone()
+        plain.parts[0].levels = []
+        r.add_model(mut g, QUILT.path, plain)?
+        let buffer = r.frame.world.indices
+        r.bring_levels(QUILT.path, m.pack_levels())
+        draw_once(mut r, mut g, hall(), t)?
+        assert r.frame.world.indices != buffer && r.frame.world.indices.bytes > 4 << 20 && r.queue[0].at.done == 0
+        draw_once(mut r, mut g, hall(), t)?
+        assert r.queue[0].at.done > 0
+        while r.arriving() > 0 { draw_once(mut r, mut g, hall(), t)? }
+        assert r.frame.world.steps_of(r.frame.world.names.lookup(QUILT.path) ?? 0) == 3
+        r.close(g)
+    }
+}

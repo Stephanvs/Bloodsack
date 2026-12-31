@@ -13,6 +13,7 @@ Each package has a list of its public types and functions, and a comment that sa
 | [`bc`](../engine/bc/package.blood) | Block compression: pictures that a graphics card reads while they are packed | [list](../engine/bc/api.md) |
 | [`cine`](../engine/cine/package.blood) | Cameras and cutscenes for 2D and 3D | [list](../engine/cine/api.md) |
 | [`clusters`](../engine/clusters/package.blood) | Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw | [list](../engine/clusters/api.md) |
+| [`detail`](../engine/detail/package.blood) | Simpler versions of a model, for wherever it is far away | [list](../engine/detail/api.md) |
 | [`figure`](../engine/figure/package.blood) | Characters from glTF files, in a game | [list](../engine/figure/api.md) |
 | [`fx`](../engine/fx/package.blood) | Particle effects: described as plain data, baked to a flat binary form, and simulated from it | [list](../engine/fx/api.md) |
 | [`gpu`](../engine/gpu/package.blood) | The engine's own GPU contract | [list](../engine/gpu/api.md) |

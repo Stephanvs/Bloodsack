@@ -1,0 +1,230 @@
+/// Simpler versions of a whole mesh, for a renderer that draws one of a few for each thing. They use the vertices of the mesh,
+/// so a level is a list of triangles and nothing else.
+///
+/// ```
+/// for l in mesh.levels(clusters.LevelOptions {}, { _, _ => .None }, { => true }) { store(l.indices, l.error()) }
+/// ```
+///
+/// Draw a level when `error` looks smaller than a pixel: `error * scale * pixels / (2 * tan(fov / 2) * distance) < 1`.
+namespace clusters
+
+/// How to make levels.
+@derive(Copy)
+pub struct LevelOptions {
+    /// Each level has this share of the triangles of the one before.
+    pub share: f32 = 0.4
+    /// No level has fewer triangles than this.
+    pub least: u64 = 48
+    pub most: u32 = 6
+    pub care: Care = Care { normal: 1.0, cross: true }
+}
+
+/// A simpler version of a mesh.
+pub struct Level {
+    /// Three vertices of the mesh for each triangle.
+    pub indices: Vec<u32>
+    /// One for each triangle.
+    pub materials: Vec<u32>
+    pub off: Off
+}
+
+/// How far a level is from the mesh, in three ways, each as a length in the units of the mesh.
+@derive(Copy, Eq, Show)
+pub struct Off {
+    /// The farthest that a point of either surface is from the other one, in all poses of the mesh.
+    pub moved: f32 = 0.0
+    /// How far the picture slides over the surface.
+    pub slid: f32 = 0.0
+    /// How much another shading counts, from normals that are not the same.
+    pub shaded: f32 = 0.0
+}
+
+/// The largest of the three.
+pub fn Level.error(l: Level) -> f32 { std.f32.max(l.off.moved, std.f32.max(l.off.slid, l.off.shaded)) }
+
+/// The levels of the mesh, the finest first. Empty when hardly any triangle can go, as in a crate of twelve or in a model
+/// whose every triangle is shaded by itself. Vertices that are equal must be one: `assets.Surface.welded` joins them.
+///
+/// `paint` gives the colour of a material at a place of its picture, from 0 to 1 and as the eye sees it. Then a picture may slide
+/// where that changes no colour, as in a palette of flat ones. `.None` stands for a material whose picture may not slide at all,
+/// such as one with bumps.
+///
+/// `go_on` is asked every few milliseconds. When it says no, there are no levels. A million triangles take some seconds.
+pub fn Mesh.levels(m: Mesh, how: LevelOptions, paint: (u32, math.Vec2) -> Option<math.Vec3>, go_on: () -> bool) -> Vec<Level> {
+    let out: Vec<Level> = []
+    let n = m.triangle_count()
+    let goals: Vec<u64> = []
+    let goal = n.to_f32()
+    while goals.len() < how.most.to_u64() {
+        goal *= std.f32.clamp(how.share, 0.05, 0.9)
+        if goal.to_u64() < std.num.max(how.least, 4) { break }
+        goals.push(goal.to_u64())
+    }
+    if goals.is_empty() { return out }
+    let place = near_ids(m)
+    // A triangle with two corners at one place shows nothing.
+    let (corners, materials): (Vec<u32>, Vec<u32>) = ([], [])
+    for t in 0..n {
+        let k = [m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2]]
+        let (a, b, c) = (place[k[0].to_u64()], place[k[1].to_u64()], place[k[2].to_u64()])
+        if a == b || b == c || c == a { continue }
+        for x in k { corners.push(x) }
+        materials.push(m.materials[t])
+    }
+    if corners.is_empty() { return out }
+    let p = Patch.new(corners, materials, place, Vec.filled(m.positions.len(), 0u32), 0)
+    // Every place where a corner is, once.
+    let (seen, places): (Vec<bool>, Vec<u32>) = (Vec.filled(m.positions.len(), false), [])
+    for i in m.indices {
+        let at = place[i.to_u64()]
+        if !seen[at.to_u64()] { seen[at.to_u64()] = true; places.push(at) }
+    }
+    if !go_on() { return [] }
+    let source = Nearest.new(m.indices, m.positions)
+    if !go_on() { return [] }
+    let bent: Vec<Nearest> = [Nearest.new(m.indices, pose) for pose in m.poses]
+    let (last, off) = (n, Off {})
+    for (corners, materials) in simplify_in_steps(p, m, goals, how.care, go_on) {
+        if !go_on() { return [] }
+        let count = materials.len()
+        // One that saves less than a quarter is not worth its memory, nor the step from one to the next.
+        if count == 0 || count * 4 > last * 3 { continue }
+        let indices: Vec<u32> = [p.vertices[c.to_u64()] for c in corners]
+        let x = m.off_by(places, source, indices, materials, paint, go_on)
+        for k in 0..bent.len() { x.moved = std.f32.max(x.moved, apart(m.indices, bent[k], places, indices, m.poses[k], go_on)) }
+        if !go_on() { return [] }
+        // A coarser one is never called better than a finer one.
+        off = Off { moved: std.f32.max(off.moved, x.moved), slid: std.f32.max(off.slid, x.slid), shaded: std.f32.max(off.shaded, x.shaded) }
+        last = count
+        out.push(Level { indices, materials: materials.clone(), off })
+    }
+    out
+}
+
+/// What a wrong normal counts as, times the angle and the size of the triangle that has it. A dent with such sides is about a
+/// quarter of both deep, and it is seen from farther away than it is deep. This number made `examples/levels_check` say the same
+/// about a rock with grooves, a jar, a fence and a crate as pictures of them do.
+const SHADES: f32 = 0.7
+/// A difference of colour that nobody overlooks, where black and white are 1.7 apart.
+const SEEN: f32 = 0.12
+/// Corners and triangles that are looked at on each side. A larger mesh is looked at here and there.
+const LOOKS: u64 = 20000
+/// The share of the surface that may slide or be shaded worse than `Off` says. At a seam the nearest point can lie on the other
+/// side, where the picture is another one.
+const ASIDE: f32 = 0.03
+
+/// How far the surface of `simple` is from the mesh.
+priv fn Mesh.off_by(m: Mesh, corners: Vec<u32>, source: Nearest, simple: Vec<u32>, materials: Vec<u32>, paint: (u32, math.Vec2) -> Option<math.Vec3>, go_on: () -> bool) -> Off {
+    let moved = lost(m.indices, corners, simple, m.positions, go_on)
+    // Whatever the level shows must have been there, and look like it. Its large triangles get more looks.
+    let (all, count): (f32, u64) = (0.0, simple.len() / 3)
+    let (slides, shades): (Vec<(f32, f32)>, Vec<(f32, f32)>) = ([], [])
+    let whole: f32 = 0.0
+    for t in 0..count { whole += area_of(m, simple, t) }
+    let hint = NONE
+    for t in 0..count {
+        if t % 2048 == 0 && !go_on() { return Off {} }
+        let k = [simple[t * 3].to_u64(), simple[t * 3 + 1].to_u64(), simple[t * 3 + 2].to_u64()]
+        let area = area_of(m, simple, t)
+        if !(area > 0.0) { continue }
+        let size = std.f32.sqrt(area * 2.0)
+        let side = std.num.clamp(std.f32.sqrt(area / whole * LOOKS.to_f32()).to_u32() + 1, 2, 24)
+        for i in 0..side { for j in 0..side - i {
+            // The middles of the cells of a grid in the triangle.
+            let (v, w) = ((i.to_f32() + 1.0 / 3.0) / side.to_f32(), (j.to_f32() + 1.0 / 3.0) / side.to_f32())
+            let u = 1.0 - v - w
+            let p = m.positions[k[0]].scale(u).add(m.positions[k[1]].scale(v)).add(m.positions[k[2]].scale(w))
+            let hit = source.find(p, hint)
+            hint = hit.slot
+            if hit.triangle == NONE { continue }
+            moved = std.f32.max(moved, hit.distance_sq)
+            let h = hit.triangle.to_u64() * 3
+            let q = [m.indices[h].to_u64(), m.indices[h + 1].to_u64(), m.indices[h + 2].to_u64()]
+            let (x, y, z) = shares(p, m.positions[q[0]], m.positions[q[1]], m.positions[q[2]])
+            let part = area / (side * (side + 1) / 2).to_f32()
+            all += part
+            let uv = m.uvs[q[0]].scale(x).add(m.uvs[q[1]].scale(y)).add(m.uvs[q[2]].scale(z))
+            let shown = m.uvs[k[0]].scale(u).add(m.uvs[k[1]].scale(v)).add(m.uvs[k[2]].scale(w))
+            let (e, f) = (m.uvs[q[1]].sub(m.uvs[q[0]]), m.uvs[q[2]].sub(m.uvs[q[0]]))
+            let sheet = (e.x * f.y - e.y * f.x).abs() * 0.5
+            let slid = if sheet > 1.0e-12 { shown.sub(uv).length() * std.f32.sqrt(area_of(m, m.indices, hit.triangle.to_u64()) / sheet) } else { 0.0 }
+            // Another colour is seen, however small the slide is on a picture as flat as a palette. What is wrong is no larger than
+            // the triangle that shows it.
+            let there_ = paint(materials[t], shown)
+            if there_ is .Some(a) && paint(m.materials[hit.triangle.to_u64()], uv) is .Some(b) { slid = if sheet > 1.0e-12 { std.f32.min(slid, size) } else { size } * std.f32.min(a.distance(b) / SEEN, 1.0) }
+            slides.push((slid, part))
+            let one = m.normals[q[0]].scale(x).add(m.normals[q[1]].scale(y)).add(m.normals[q[2]].scale(z)).normalize_or_zero()
+            let two = m.normals[k[0]].scale(u).add(m.normals[k[1]].scale(v)).add(m.normals[k[2]].scale(w)).normalize_or_zero()
+            shades.push((one.distance(two) * size * SHADES, part))
+        } }
+    }
+    Off { moved: std.f32.sqrt(moved), slid: nearly_worst(slides, all), shaded: nearly_worst(shades, all) }
+}
+
+/// The square of how far the mesh is from `simple` at its corners and at the middles of its triangles: what is lost.
+priv fn lost(indices: Vec<u32>, corners: Vec<u32>, simple: Vec<u32>, at: Vec<math.Vec3>, go_on: () -> bool) -> f32 {
+    let there = Nearest.new(simple, at)
+    let (n, hint, moved): (u64, u32, f32) = (indices.len() / 3, NONE, 0.0)
+    for i in 0..std.num.min(corners.len(), LOOKS) {
+        if i % 4096 == 0 && !go_on() { return 0.0 }
+        let hit = there.find(at[corners[if corners.len() <= LOOKS { i } else { i * corners.len() / LOOKS }].to_u64()], hint)
+        hint = hit.slot
+        moved = std.f32.max(moved, hit.distance_sq)
+    }
+    for i in 0..std.num.min(n, LOOKS) {
+        if i % 4096 == 0 && !go_on() { return 0.0 }
+        let hit = there.find(middle(indices, at, if n <= LOOKS { i } else { i * n / LOOKS }), hint)
+        hint = hit.slot
+        moved = std.f32.max(moved, hit.distance_sq)
+    }
+    moved
+}
+
+/// How far two surfaces are from each other when their vertices are at `at`.
+priv fn apart(indices: Vec<u32>, source: Nearest, corners: Vec<u32>, simple: Vec<u32>, at: Vec<math.Vec3>, go_on: () -> bool) -> f32 {
+    let (moved, whole, hint): (f32, f32, u32) = (lost(indices, corners, simple, at, go_on), 0.0, NONE)
+    for t in 0..simple.len() / 3 { whole += size_of(simple, at, t) }
+    for t in 0..simple.len() / 3 {
+        if t % 2048 == 0 && !go_on() { return 0.0 }
+        let (a, b, c) = (at[simple[t * 3].to_u64()], at[simple[t * 3 + 1].to_u64()], at[simple[t * 3 + 2].to_u64()])
+        let side = std.num.clamp(std.f32.sqrt(size_of(simple, at, t) / std.f32.max(whole, 1.0e-30) * LOOKS.to_f32()).to_u32() + 1, 2, 24)
+        for i in 0..side { for j in 0..side - i {
+            let (v, w) = ((i.to_f32() + 1.0 / 3.0) / side.to_f32(), (j.to_f32() + 1.0 / 3.0) / side.to_f32())
+            let hit = source.find(a.scale(1.0 - v - w).add(b.scale(v)).add(c.scale(w)), hint)
+            hint = hit.slot
+            moved = std.f32.max(moved, hit.distance_sq)
+        } }
+    }
+    std.f32.sqrt(moved)
+}
+
+priv fn size_of(indices: [u32], at: Vec<math.Vec3>, t: u64) -> f32 {
+    let a = at[indices[t * 3].to_u64()]
+    at[indices[t * 3 + 1].to_u64()].sub(a).cross(at[indices[t * 3 + 2].to_u64()].sub(a)).length() * 0.5
+}
+
+priv fn area_of(m: Mesh, indices: [u32], t: u64) -> f32 { size_of(indices, m.positions, t) }
+
+/// What all but the share `ASIDE` of the area stays below.
+priv fn nearly_worst(all: Vec<(f32, f32)>, area: f32) -> f32 {
+    let x = all.clone()
+    x.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let sum: f32 = 0.0
+    for (value, part) in x {
+        sum += part
+        if sum > area * ASIDE { return value }
+    }
+    0.0
+}
+
+/// How much each corner of a triangle counts at the place in it that is nearest to `p`.
+priv fn shares(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> (f32, f32, f32) {
+    let n = b.sub(a).cross(c.sub(a))
+    let square = n.dot(n)
+    if !(square > 0.0) { return (1.0, 0.0, 0.0) }
+    let v = std.f32.max(c.sub(a).cross(a.sub(p)).dot(n) / square, 0.0)
+    let w = std.f32.max(a.sub(p).cross(b.sub(a)).dot(n) / square, 0.0)
+    let u = std.f32.max(1.0 - v - w, 0.0)
+    let sum = u + v + w
+    (u / sum, v / sum, w / sum)
+}

@@ -24,7 +24,15 @@ pub struct Care {
     /// The price of a vertex that moves onto one with other joints, as a share of the patch's mean
     /// edge. Such a collapse looks right at rest and tears when the mesh bends.
     pub joint: f32 = 0.5
+    /// Lets a vertex cross a hard edge or a seam of the texture, and pays for what then looks different. Without it whatever
+    /// lies on more than one such line stays, and that is every corner of a crate. Small parts that hang on nothing, such as
+    /// nails, may go as a whole. Not for patches of one surface: their neighbours could not do the same.
+    pub cross: bool = false
 }
+
+/// The share of the surface that may go with small loose parts. Leaves are loose parts too, and a tree without half of them is
+/// another tree.
+const MAY_GO: f64 = 0.02
 
 /// A piece of surface with its own vertex numbers.
 pub struct Patch {
@@ -131,6 +139,10 @@ priv struct Simplifier {
     /// The joints and weights of each vertex, or nothing.
     joints: Vec<(u32, u32)>
     joint_scale: f64
+    /// For each of the other poses the places of all points, and their surfaces there. This is Mohr and Gleicher's "Deformation
+    /// sensitive decimation" (2003).
+    bent: Vec<Vec<Point>> = []
+    folds: Vec<Vec<Quadric>> = []
     point: Vec<u32>
     corners: Vec<u32>
     materials: Vec<u32>
@@ -157,6 +169,14 @@ priv struct Simplifier {
     mark: Vec<u32>
     clock: u32
     heap: std.BinaryHeap<u64>
+    /// Triangles that are left.
+    live: u64 = 0
+    /// `Care.cross`. For each point its loose part, and for each part its radius, and how much may still go.
+    cross: bool = false
+    part: Vec<u32> = []
+    wide: Vec<f64> = []
+    members: Vec<Vec<u32>> = []
+    spare: f64 = 0.0
     /// The corners and the spokes of the point under consideration.
     star: Vec<u32>
     spokes: Vec<Spoke>
@@ -167,12 +187,57 @@ priv struct Simplifier {
 /// Collapses edges of the patch, cheapest first, until at most `goal` triangles are left or no
 /// collapse is allowed. The patch keeps its vertex numbers and loses triangles.
 pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
+    let .Some(s) = Simplifier.start(p, m, care, { => true }) else { return }
+    let _ = s.go_to(goal)
+    s.write(mut p)
+    for u in 0..s.gone.len() { if s.gone[u] { p.removed.push(u.to_u32()) } }
+    p.became = [s.end_of(v.to_u32()) for v in 0..s.point.len()]
+}
+
+/// The same patch at several goals, the largest first. It takes no longer than the smallest goal alone, because one goes on
+/// where the other stopped. It ends early when no collapse is allowed any more, and with nothing when `go_on` says no.
+fn simplify_in_steps(p: Patch, m: Mesh, goals: [u64], care: Care, go_on: () -> bool) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let out: Vec<(Vec<u32>, Vec<u32>)> = []
+    let .Some(s) = Simplifier.start(p, m, care, go_on) else { return out }
+    for goal in goals {
+        // In pieces, so that whoever waits for the end of the program does not wait for this.
+        let there = true
+        while there && s.live > goal {
+            if !go_on() { return [] }
+            there = s.go_to(std.num.max(goal, s.live - std.num.min(s.live, 4096)))
+        }
+        let step = Patch {}
+        s.write(mut step)
+        out.push((step.corners, step.materials))
+        if !there { break }
+    }
+    out
+}
+
+/// Ready for the first collapse.
+priv fn Simplifier.start(p: Patch, m: Mesh, care: Care, go_on: () -> bool) -> Option<Simplifier> {
+    if !go_on() { return .None }
     let s = Simplifier.new(p, m, care)
-    let live = p.materials.len()
-    for u in 0..s.role.len() { s.consider(u.to_u32()) }
-    while live > goal && s.heap.pop() is .Some(entry) {
+    if !go_on() { return .None }
+    s.live = p.materials.len()
+    if s.cross { s.find_parts() }
+    for u in 0..s.role.len() {
+        if u % 8192 == 8191 && !go_on() { return .None }
+        s.consider(u.to_u32())
+    }
+    .Some(s)
+}
+
+/// Collapses until at most `goal` triangles are left. False when nothing more is allowed before that.
+priv fn Simplifier.go_to(mut s: Simplifier, goal: u64) -> bool {
+    while s.live > goal {
+        let .Some(entry) = s.heap.pop() else { return false }
         let u = (entry & 0xFFFF_FFFF).to_u32()
         let i = u.to_u64()
+        if i >= s.gone.len() {
+            s.drop_part((i - s.gone.len()).to_u32())
+            continue
+        }
         // An entry is out of date when the point is gone or has been priced again since.
         if s.gone[i] || (entry >> 32) != (std.u32.MAX - s.cost[i]).to_u64() { continue }
         s.load(u)
@@ -181,8 +246,81 @@ pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
             s.consider(u)
             continue
         }
-        live -= s.collapse(u, s.spokes[k.to_u64()])
+        s.live -= s.collapse(u, s.spokes[k.to_u64()])
     }
+    true
+}
+
+/// Finds the parts that hang together, and queues each with the price of its own size.
+priv fn Simplifier.find_parts(mut s: Simplifier) {
+    let up: Vec<u32> = [i.to_u32() for i in 0..s.at.len()]
+    let all = 0.0
+    for t in 0..s.materials.len() {
+        let q = [s.point[s.corners[t * 3].to_u64()], s.point[s.corners[t * 3 + 1].to_u64()], s.point[s.corners[t * 3 + 2].to_u64()]]
+        for k in 1..3u64 {
+            let (a, b) = (top_of(mut up, q[0]), top_of(mut up, q[k]))
+            if a != b { up[std.num.max(a, b).to_u64()] = std.num.min(a, b) }
+        }
+        all += s.area_of(t)
+    }
+    let number: Vec<u32> = Vec.filled(s.at.len(), NONE)
+    let boxes: Vec<(Point, Point)> = []
+    for i in 0..s.at.len() {
+        let r = top_of(mut up, i.to_u32()).to_u64()
+        if number[r] == NONE {
+            number[r] = boxes.len().to_u32()
+            boxes.push((s.at[i], s.at[i]))
+        }
+        let k = number[r].to_u64()
+        s.part.push(number[r])
+        let (a, b, p) = (boxes[k].0, boxes[k].1, s.at[i])
+        boxes[k] = (Point { x: std.f64.min(a.x, p.x), y: std.f64.min(a.y, p.y), z: std.f64.min(a.z, p.z) }, Point { x: std.f64.max(b.x, p.x), y: std.f64.max(b.y, p.y), z: std.f64.max(b.z, p.z) })
+    }
+    s.spare = all * MAY_GO
+    if boxes.len() < 2 { return }
+    s.wide = Vec.filled(boxes.len(), 0.0)
+    for k in 0..boxes.len() {
+        let d = boxes[k].1.sub(boxes[k].0)
+        let price = (d.dot(d) * 0.25).to_f32()
+        s.heap.push(((std.u32.MAX - price.to_bits()).to_u64() << 32) | (s.gone.len() + k))
+    }
+}
+
+priv fn top_of(mut up: Vec<u32>, i: u32) -> u32 {
+    let x = i
+    while up[x.to_u64()] != x {
+        up[x.to_u64()] = up[up[x.to_u64()].to_u64()]
+        x = up[x.to_u64()]
+    }
+    x
+}
+
+priv fn Simplifier.area_of(s: Simplifier, t: u64) -> f64 {
+    let a = s.at[s.point[s.corners[t * 3].to_u64()].to_u64()]
+    let n = s.at[s.point[s.corners[t * 3 + 1].to_u64()].to_u64()].sub(a).cross(s.at[s.point[s.corners[t * 3 + 2].to_u64()].to_u64()].sub(a))
+    n.dot(n).sqrt() * 0.5
+}
+
+/// Takes a loose part away, unless too much has gone already.
+priv fn Simplifier.drop_part(mut s: Simplifier, part: u32) {
+    if s.members.is_empty() {
+        s.members = Vec.filled(s.wide.len(), [])
+        for t in 0..s.materials.len() { s.members[s.part[s.point[s.corners[t * 3].to_u64()].to_u64()].to_u64()].push(t.to_u32()) }
+    }
+    let area = 0.0
+    for t in s.members[part.to_u64()] { if !s.dead[t.to_u64()] { area += s.area_of(t.to_u64()) } }
+    if area > s.spare { return }
+    s.spare -= area
+    for t in s.members[part.to_u64()].clone() {
+        if s.dead[t.to_u64()] { continue }
+        s.dead[t.to_u64()] = true
+        s.live -= 1
+        for k in 0..3u64 { s.gone[s.point[s.corners[t.to_u64() * 3 + k].to_u64()].to_u64()] = true }
+    }
+}
+
+/// The triangles that are left.
+priv fn Simplifier.write(s: Simplifier, mut p: Patch) {
     let corners: Vec<u32> = []
     let materials: Vec<u32> = []
     p.moved.clear()
@@ -194,8 +332,6 @@ pub fn simplify(mut p: Patch, m: Mesh, goal: u64, care: Care) {
     }
     p.corners = corners
     p.materials = materials
-    for u in 0..s.gone.len() { if s.gone[u] { p.removed.push(u.to_u32()) } }
-    p.became = [s.end_of(v.to_u32()) for v in 0..s.point.len()]
 }
 
 /// Follows a vertex through every collapse.
@@ -252,6 +388,13 @@ priv fn Simplifier.new(p: Patch, m: Mesh, care: Care) -> Simplifier {
         if s.head[u] == NONE { s.head[u] = c.to_u32() } else { s.next[s.tail[u].to_u64()] = c.to_u32() }
         s.tail[u] = c.to_u32()
     }
+    s.cross = care.cross
+    for pose in m.poses {
+        let at = Vec.filled(points, Point { x: 0.0, y: 0.0, z: 0.0 })
+        for i in 0..p.vertices.len() { at[p.point[i].to_u64()] = Point.of(pose[p.vertices[i].to_u64()]).sub(middle) }
+        s.bent.push(at)
+        s.folds.push(Vec.filled(points, Quadric {}))
+    }
     s.weigh(p, m, care)
     s
 }
@@ -306,18 +449,32 @@ priv fn Simplifier.weigh(mut s: Simplifier, p: Patch, m: Mesh, care: Care) {
         }
         for k in 0..3 { s.fit[v[k]].add(f) }
     }
+    for k in 0..s.bent.len() {
+        for t in 0..p.materials.len() {
+            let q = [s.point[p.corners[t * 3].to_u64()].to_u64(), s.point[p.corners[t * 3 + 1].to_u64()].to_u64(), s.point[p.corners[t * 3 + 2].to_u64()].to_u64()]
+            let a = s.bent[k][q[0]]
+            let n = s.bent[k][q[1]].sub(a).cross(s.bent[k][q[2]].sub(a))
+            let size = n.dot(n).sqrt()
+            if !(size > 0.0) { continue }
+            let unit = n.scale(1.0 / size)
+            let plane = Quadric { area: size * 0.5 }
+            plane.add_plane(unit, -unit.dot(a), size * 0.5)
+            for i in q { s.folds[k][i].add(plane) }
+        }
+    }
     for u in 0..s.role.len() { s.role[u] = s.role_of(u.to_u32(), care) }
 }
 
 /// Finds out whether a point lies on a line or has to stay, and makes a line's sides stiff.
 priv fn Simplifier.role_of(mut s: Simplifier, u: u32, care: Care) -> Role {
     s.load(u)
-    let lines: u32 = 0
+    let (lines, borders): (u32, u32) = (0, 0)
     let fixed = s.shared[u.to_u64()] || (s.held.len() > 0 && s.held[u.to_u64()])
     for k in s.spokes {
         if k.triangles > 2 { fixed = true }
         if !k.is_line() { continue }
         lines += 1
+        if k.triangles == 1 { borders += 1 }
         // A plane through the edge, upright on each triangle beside it, resists a sideways move.
         for c in s.star {
             let t = (c - c % 3).to_u64()
@@ -334,8 +491,9 @@ priv fn Simplifier.role_of(mut s: Simplifier, u: u32, care: Care) -> Role {
             s.surface[u.to_u64()].add_plane(unit, -unit.dot(a), edge.dot(edge) * care.line.to_f64())
         }
     }
-    if fixed || !(lines == 0 || lines == 2) || !s.is_fan() { return Role.Fixed }
-    if lines == 0 { Role.Free } else { Role.Line }
+    let count = if s.cross { borders } else { lines }
+    if fixed || !(count == 0 || count == 2) || !s.is_fan() { return Role.Fixed }
+    if count == 0 { Role.Free } else { Role.Line }
 }
 
 /// Whether the triangles of the loaded star hang together by their edges. Two cones that meet in
@@ -426,11 +584,13 @@ priv fn Simplifier.consider(mut s: Simplifier, u: u32) {
     s.cost[i] = std.u32.MAX
     if s.role[i] == Role.Fixed { return }
     s.load(u)
+    // Such a point stays until enough of its neighbours are gone. To price it would take the square of its triangles.
+    if s.star.len() > CROWDED * 2 { return }
     let prices: [f32; 32] = [std.f32.INFINITY; 32]
     let n = std.num.min(s.spokes.len(), 32)
     for k in 0..n {
         let e = s.spokes[k]
-        if s.role[i] == Role.Line && !e.is_line() { continue }
+        if s.role[i] == Role.Line && !(if s.cross { e.triangles == 1 } else { e.is_line() }) { continue }
         prices[k] = s.price(u, e)
     }
     for _ in 0..n {
@@ -455,9 +615,24 @@ priv fn Simplifier.price(s: Simplifier, u: u32, e: Spoke) -> f32 {
     let p = s.at[e.point.to_u64()]
     let a = s.surface[u.to_u64()]
     let b = s.surface[e.point.to_u64()]
-    let fit = s.fit[e.near_a.to_u64()].at(p, s.values[e.far_a.to_u64()])
-    if e.near_b != e.near_a { fit += s.fit[e.near_b.to_u64()].at(p, s.values[e.far_b.to_u64()]) }
+    let fit = 0.0
+    if s.cross {
+        for i in 0..s.star.len() {
+            let w = s.corners[s.star[i].to_u64()]
+            if s.seen_before(i, w) { continue }
+            let to = s.target(w, s.materials[s.star[i].to_u64() / 3], e)
+            if to == NONE { return std.f32.INFINITY }
+            fit += s.fit[w.to_u64()].at(p, s.values[to.to_u64()])
+        }
+    } else {
+        fit = s.fit[e.near_a.to_u64()].at(p, s.values[e.far_a.to_u64()])
+        if e.near_b != e.near_a { fit += s.fit[e.near_b.to_u64()].at(p, s.values[e.far_b.to_u64()]) }
+    }
     let cost = (a.at(p) + b.at(p) + fit) / (a.area + b.area) + s.sag(e)
+    for k in 0..s.bent.len() {
+        let (one, two, there) = (s.folds[k][u.to_u64()], s.folds[k][e.point.to_u64()], s.bent[k][e.point.to_u64()])
+        cost += (one.at(there) + two.at(there)) / std.num.max(one.area + two.area, 1.0e-30)
+    }
     if s.joints.len() > 0 {
         let from_ = s.joints[e.near_a.to_u64()]
         let to = s.joints[e.far_a.to_u64()]
@@ -465,6 +640,51 @@ priv fn Simplifier.price(s: Simplifier, u: u32, e: Spoke) -> f32 {
         cost += change * change
     }
     std.f64.max(cost, 0.0).to_f32()
+}
+
+/// Whether an earlier corner of the star has the same vertex.
+@inline
+priv fn Simplifier.seen_before(s: Simplifier, i: u64, vertex: u32) -> bool {
+    for k in 0..i { if s.corners[s.star[k].to_u64()] == vertex { return true } }
+    false
+}
+
+/// The vertex at the far end that a vertex at the near end becomes: the one across the same side of the edge, or else the one
+/// of the same material that looks most like it. `NONE` when that material is not there.
+priv fn Simplifier.target(s: Simplifier, vertex: u32, material: u32, e: Spoke) -> u32 {
+    if vertex == e.near_a && material == e.material_a && !(vertex == e.near_b && e.far_a != e.far_b) { return e.far_a }
+    if vertex == e.near_b && material == e.material_b && !(vertex == e.near_a && e.far_a != e.far_b) { return e.far_b }
+    let (best, least) = (NONE, std.f64.INFINITY)
+    let here = s.values[vertex.to_u64()]
+    let c = s.head[e.point.to_u64()]
+    while c != NONE {
+        let i = c.to_u64()
+        if !s.dead[i / 3] && s.materials[i / 3] == material {
+            let there = s.values[s.corners[i].to_u64()]
+            let off = 0.0
+            for k in 0..VALUES { off += (there[k] - here[k]) * (there[k] - here[k]) }
+            if off < least {
+                least = off
+                best = s.corners[i]
+            }
+        }
+        c = s.next[i]
+    }
+    best
+}
+
+/// Neighbours of a point above which not all of them are priced again. With twice as many triangles it does not go itself.
+const CROWDED: u64 = 64
+
+/// The point `j` takes over what `i` knows of the surface around it.
+@inline
+priv fn Simplifier.join_surfaces(mut s: Simplifier, i: u64, j: u64) {
+    let moved = s.surface[i]
+    s.surface[j].add(moved)
+    for k in 0..s.folds.len() {
+        let there = s.folds[k][i]
+        s.folds[k][j].add(there)
+    }
 }
 
 /// The square of how far the new edges would hang below a smooth surface with the vertices'
@@ -488,10 +708,12 @@ priv fn Simplifier.sag(s: Simplifier, e: Spoke) -> f64 {
 priv fn Simplifier.allows(mut s: Simplifier, u: u32, e: Spoke) -> bool {
     let v = e.point
     // Each vertex at `u` needs one vertex at `v` to become.
-    if e.near_a == e.near_b && e.far_a != e.far_b { return false }
-    for c in s.star {
-        let w = s.corners[c.to_u64()]
-        if w != e.near_a && w != e.near_b { return false }
+    if !s.cross {
+        if e.near_a == e.near_b && e.far_a != e.far_b { return false }
+        for c in s.star {
+            let w = s.corners[c.to_u64()]
+            if w != e.near_a && w != e.near_b { return false }
+        }
     }
     // The points around `v` get a mark.
     s.clock += 1
@@ -554,6 +776,7 @@ priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
     let i = u.to_u64()
     let j = v.to_u64()
     let removed: u64 = 0
+    if s.cross { return s.collapse_across(u, e) }
     for c in s.star {
         let (x, y) = s.ends(c)
         if x == v || y == v {
@@ -567,8 +790,7 @@ priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
     s.became[e.near_a.to_u64()] = e.far_a
     if e.near_b != e.near_a { s.became[e.near_b.to_u64()] = e.far_b }
     s.left_for[i] = e.far_a
-    let moved = s.surface[i]
-    s.surface[j].add(moved)
+    s.join_surfaces(i, j)
     let fit = s.fit[e.near_a.to_u64()]
     s.fit[e.far_a.to_u64()].add(fit)
     if e.near_b != e.near_a {
@@ -578,9 +800,54 @@ priv fn Simplifier.collapse(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
     s.next[s.tail[j].to_u64()] = s.head[i]
     s.tail[j] = s.tail[i]
     s.gone[i] = true
+    let near: Vec<u32> = if s.spokes.len() > CROWDED { [] } else { [k.point for k in s.spokes if k.point != v] }
     s.load(v)
     let around: Vec<u32> = [k.point for k in s.spokes]
     s.consider(v)
+    // Where very many triangles meet, as at the pole of a ball, one more changes the price of its neighbours by little. Those of the
+    // others stay as they are. A collapse is checked again before it is made, so this costs no more than a little of the order.
+    if around.len() > CROWDED { around = near }
+    for w in around { s.consider(w) }
+    removed
+}
+
+/// `collapse` where any number of vertices may lie at the point.
+priv fn Simplifier.collapse_across(mut s: Simplifier, u: u32, e: Spoke) -> u64 {
+    let (v, i, j) = (e.point, u.to_u64(), e.point.to_u64())
+    let to: Vec<(u32, u32)> = []
+    for k in 0..s.star.len() {
+        let w = s.corners[s.star[k].to_u64()]
+        if s.seen_before(k, w) { continue }
+        to.push((w, s.target(w, s.materials[s.star[k].to_u64() / 3], e)))
+    }
+    let removed: u64 = 0
+    for c in s.star {
+        let (x, y) = s.ends(c)
+        if x == v || y == v {
+            s.dead[c.to_u64() / 3] = true
+            removed += 1
+        } else {
+            s.moved[c.to_u64() / 3] = true
+            for x in to { if x.0 == s.corners[c.to_u64()] { s.corners[c.to_u64()] = x.1; break } }
+        }
+    }
+    for x in to {
+        s.became[x.0.to_u64()] = x.1
+        let fit = s.fit[x.0.to_u64()]
+        s.fit[x.1.to_u64()].add(fit)
+        s.left_for[i] = x.1
+    }
+    s.join_surfaces(i, j)
+    s.next[s.tail[j].to_u64()] = s.head[i]
+    s.tail[j] = s.tail[i]
+    s.gone[i] = true
+    let near: Vec<u32> = if s.spokes.len() > CROWDED { [] } else { [k.point for k in s.spokes if k.point != v] }
+    s.load(v)
+    let around: Vec<u32> = [k.point for k in s.spokes]
+    s.consider(v)
+    // Where very many triangles meet, as at the pole of a ball, one more changes the price of its neighbours by little. Those of the
+    // others stay as they are. A collapse is checked again before it is made, so this costs no more than a little of the order.
+    if around.len() > CROWDED { around = near }
     for w in around { s.consider(w) }
     removed
 }

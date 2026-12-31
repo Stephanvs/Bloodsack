@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 120
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 121
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -171,6 +171,10 @@ pub fn Assets.load_by_name(mut a: Assets, path: str)
 /// The asset, once it and everything it needs are loaded. Until then it finds nothing, also when the file of a
 /// model is there and one of its pictures is not.
 pub fn Assets.get<T: Asset>(a: Assets, h: Handle<T>) -> Option<view T> from
+
+/// Gives a loaded model simpler versions, by mesh and then by surface, as `engine/detail` makes them. A program that bakes calls
+/// it before `baked_files`. It says false, and changes nothing, when the model is not there or the lists do not fit it.
+pub fn Assets.set_levels(mut a: Assets, h: Handle<Model>, levels: Vec<Vec<Vec<Level>>>) -> bool
 
 /// How far the asset is.
 pub fn Assets.state<T: Asset>(a: Assets, h: Handle<T>) -> State

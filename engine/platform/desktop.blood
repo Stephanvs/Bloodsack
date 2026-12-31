@@ -147,6 +147,11 @@ priv linear struct Session {
     reader: Reader
     /// Models take long to decode, so they have a thread of their own and nothing waits behind them.
     model_reader: Reader
+    /// Makes simpler versions of models that are not baked. They are on the screen meanwhile.
+    level_reader: Reader
+    /// Those that still have none, and whether the thread works on one.
+    bare: Vec<str>
+    refining: bool
     how: DesktopOptions
     surface: Option<gpu.Surface>
     canvas: gpu.Texture
@@ -290,9 +295,10 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
     let last_ns = p.now_ns()
     let reader = open_reader(assets, "sack files", is_exact(how))
     let model_reader = open_reader(assets, "sack models", is_exact(how))
+    let level_reader = open_reader(assets, "sack levels", is_exact(how))
     let pretend: Option<Pretend> = if speaker is .None && how.real_time { .Some(Pretend { began: last_ns }) } else { .None }
     std.sync.Shared.new_mutex(Session {
-        platform: move p, window: move window, gpu: move g, speaker: move speaker, pretend, reader: move reader, model_reader: move model_reader, how: how.clone()
+        platform: move p, window: move window, gpu: move g, speaker: move speaker, pretend, reader: move reader, model_reader: move model_reader, level_reader: move level_reader, bare: [], refining: false, how: how.clone()
         surface, canvas, renderer: move renderer, devices: Devices.new()
         images: [], models: [], clips: how.clips.clone(), asked: [], waiting: [], watch: Lookout { on: how.watch }, voices: [], feeder, files: [], pads: [], turn: Turn {}, saves, saves_path
         script, unseen: false, writer, unsaved: "", kept, moments, window_now: sack.Window.new()
@@ -303,10 +309,11 @@ priv fn open_devices(how: DesktopOptions) -> std.sync.Shared<std.sync.Mutex<Sess
 
 priv fn close_session(move held: std.sync.Shared<std.sync.Mutex<Session>>) needs { Plain } {
     std.sync.Shared.release_mutex_with(move held) { move s =>
-        let Session { platform, window, gpu, surface, speaker, reader, model_reader, renderer, .. } = move s
+        let Session { platform, window, gpu, surface, speaker, reader, model_reader, level_reader, renderer, .. } = move s
         // The thread finishes what it has to write before it stops.
         close_reader(move reader)
         close_reader(move model_reader)
+        close_reader(move level_reader)
         renderer.close(gpu)
         match move speaker {
             .Some(open) => open.close()
@@ -499,6 +506,7 @@ priv fn in_pixels(events: Vec<sack.InputEvent>, scale: f32, view: math.Vec2) -> 
 priv fn unpack(mut s: Session) needs { Plain, std.sys.Fs } fails { gpu.Error } {
     let all = collect_done(mut s.reader)
     all.append_move(collect_done(mut s.model_reader))
+    all.append_move(collect_done(mut s.level_reader))
     for d in move all {
         match move d {
             .Bytes(file) => {
@@ -519,10 +527,18 @@ priv fn unpack(mut s: Session) needs { Plain, std.sys.Fs } fails { gpu.Error } {
                 let picture = made ?? missing_picture()
                 s.renderer.bring_image(path, picture.w, picture.h, picture.pixels)?
             }
-            .Model { path, model, why, files } => {
+            .Levels { path, levels } => {
+                s.refining = false
+                if levels is .Some(ready) { s.renderer.bring_levels(path, move ready) }
+            }
+            .Model { path, model, why, files, bare } => {
                 let again = s.watch.arrived(.Model, path, files, model.is_some(), why, mut s.said)
                 match move model {
-                    .Some(ready) => s.renderer.bring_model(path, move ready)
+                    .Some(ready) => {
+                        s.renderer.bring_model(path, move ready)
+                        // Not in a run that must repeat exactly: there they would hold up every test, for a picture that looks the same.
+                        if bare && !is_exact(s.how) && !s.bare.contains(path) { s.bare.push(path.clone()) }
+                    }
                     // From now on a pink box says that the model cannot be shown.
                     .None => { if !again { s.renderer.give_up_model(path) } }
                 }
@@ -531,7 +547,17 @@ priv fn unpack(mut s: Session) needs { Plain, std.sys.Fs } fails { gpu.Error } {
             .Changed(all) => s.watch.read_again(all, mut s.reader, mut s.model_reader)
         }
     }
+    // One at a time, and only while no model is on its way and nobody looks at a loading page. A page that loads two hundred of them
+    // has the computer for itself.
+    if !s.refining && s.awaits == .Nobody && s.renderer.arriving() == 0 && !is_model_coming(s) && !s.bare.is_empty() {
+        s.refining = true
+        send_errand(mut s.level_reader, .Levels(s.bare[0].clone()))
+        let _ = try s.bare.remove(0)
+    }
 }
+
+/// Whether a reader still has a model that the game has named.
+priv fn is_model_coming(s: Session) -> bool { !s.bare.is_empty() && s.models.any({ x => s.renderer.awaits(x) }) }
 
 /// Pink and black squares, large enough to see. They say that an image cannot be shown.
 priv fn missing_picture() -> image.Image {

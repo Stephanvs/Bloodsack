@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw. The comment in [`package.blood`](package.blood) says how to begin. These are the 37 types and 78
+Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw. The comment in [`package.blood`](package.blood) says how to begin. These are the 40 types and 81
 functions of the package, in the namespace `clusters`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `clusters`.
 | `part` | Clustered models in a world |
 | `bake` | A packed model as bytes, for a file |
 | `build` | The offline builder |
+| `levels` | Simpler versions of a whole mesh, for a renderer that draws one of a few for each thing |
 | `limits` | The sizes every other file agrees on |
 | `loose` | Leaves, grass and rubble: parts that hang on nothing |
 | `mesh` | The input: an indexed triangle mesh, and the preparation it needs before it can be clustered |
@@ -229,6 +230,54 @@ pub fn Hierarchy.corners(h: Hierarchy, cluster: u32, mut out: Vec<u32>)
 pub fn Hierarchy.error_of(h: Hierarchy, cluster: u32) -> f32
 ```
 
+## `levels.blood`: Simpler versions of a whole mesh, for a renderer that draws one of a few for each thing
+
+```blood
+/// How to make levels.
+@derive(Copy)
+pub struct LevelOptions {
+    /// Each level has this share of the triangles of the one before.
+    pub share: f32 = 0.4
+    /// No level has fewer triangles than this.
+    pub least: u64 = 48
+    pub most: u32 = 6
+    pub care: Care = Care { normal: 1.0, cross: true }
+}
+
+/// A simpler version of a mesh.
+pub struct Level {
+    /// Three vertices of the mesh for each triangle.
+    pub indices: Vec<u32>
+    /// One for each triangle.
+    pub materials: Vec<u32>
+    pub off: Off
+}
+
+/// How far a level is from the mesh, in three ways, each as a length in the units of the mesh.
+@derive(Copy, Eq, Show)
+pub struct Off {
+    /// The farthest that a point of either surface is from the other one, in all poses of the mesh.
+    pub moved: f32 = 0.0
+    /// How far the picture slides over the surface.
+    pub slid: f32 = 0.0
+    /// How much another shading counts, from normals that are not the same.
+    pub shaded: f32 = 0.0
+}
+
+/// The largest of the three.
+pub fn Level.error(l: Level) -> f32
+
+/// The levels of the mesh, the finest first. Empty when hardly any triangle can go, as in a crate of twelve or in a model
+/// whose every triangle is shaded by itself. Vertices that are equal must be one: `assets.Surface.welded` joins them.
+///
+/// `paint` gives the colour of a material at a place of its picture, from 0 to 1 and as the eye sees it. Then a picture may slide
+/// where that changes no colour, as in a palette of flat ones. `.None` stands for a material whose picture may not slide at all,
+/// such as one with bumps.
+///
+/// `go_on` is asked every few milliseconds. When it says no, there are no levels. A million triangles take some seconds.
+pub fn Mesh.levels(m: Mesh, how: LevelOptions, paint: (u32, math.Vec2) -> Option<math.Vec3>, go_on: () -> bool) -> Vec<Level>
+```
+
 ## `limits.blood`: The sizes every other file agrees on
 
 ```blood
@@ -288,6 +337,9 @@ pub struct Mesh {
     pub joints: Vec<u32> = []
     /// What each of the four joints counts, in parts of 255 that add up to 255.
     pub weights: Vec<u32> = []
+    /// For `levels`: where the vertices of a mesh that bends are in some other poses. A level must fit there too, or an elbow
+    /// that looks right while it is straight has a dent when it bends.
+    pub poses: Vec<Vec<math.Vec3>> = []
 }
 
 /// How many triangles the mesh has.
@@ -326,6 +378,11 @@ pub fn Mesh.check(m: Mesh) fails { MeshError }
 /// For each vertex, the first vertex at the same position. Two vertices that differ only in normal
 /// or texture coordinate share a position id, so an edge along a seam is still one edge.
 pub fn position_ids(positions: Vec<math.Vec3>) -> Vec<u32>
+
+/// The same, and places on a rim count as one when they are closer than a millionth of the mesh's size. The pole of a ball is often a
+/// ring of vertices a few rounding errors wide. To a simplifier that is a hole, and it would open it. Closed things that touch
+/// have no rim there, so they stay apart.
+pub fn near_ids(m: Mesh) -> Vec<u32>
 
 /// Merges vertices that are equal in every attribute, and drops triangles without area in the
 /// index list, which are those with two corners at one position.
@@ -651,6 +708,10 @@ pub struct Care {
     /// The price of a vertex that moves onto one with other joints, as a share of the patch's mean
     /// edge. Such a collapse looks right at rest and tears when the mesh bends.
     pub joint: f32 = 0.5
+    /// Lets a vertex cross a hard edge or a seam of the texture, and pays for what then looks different. Without it whatever
+    /// lies on more than one such line stays, and that is every corner of a crate. Small parts that hang on nothing, such as
+    /// nails, may go as a whole. Not for patches of one surface: their neighbours could not do the same.
+    pub cross: bool = false
 }
 
 /// A piece of surface with its own vertex numbers.

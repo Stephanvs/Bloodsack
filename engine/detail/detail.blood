@@ -1,0 +1,175 @@
+/// Levels for the meshes of a loaded model.
+namespace detail
+
+/// The levels of every surface: by mesh, then by surface, as `Assets.set_levels` takes them. All surfaces of a mesh have the
+/// same number of levels with the same errors, because they were made simpler together. So no gap opens where two of them meet.
+/// The model must be ready in the store, and its pictures with it.
+///
+/// A model of a million triangles takes some seconds. `go_on` is asked meanwhile, and when it says no there are no levels.
+pub fn levels(store: assets.Assets, model: assets.Handle<assets.Model>, go_on: () -> bool) -> Vec<Vec<Vec<assets.Level>>> {
+    let out: Vec<Vec<Vec<assets.Level>>> = []
+    let .Some(m) = store.get(model) else { return out }
+    let paints: Vec<Paint> = [paint_of(store, model, x) for x in m.materials]
+    for k in 0..m.meshes.len() {
+        // The joints of a mesh are said by the node that shows it.
+        let skin: Option<assets.Skin> = .None
+        for x in m.nodes { if x.mesh == .Some(k.to_u32()) && x.skin is .Some(j) { skin = .Some(m.skins[j.to_u64()].clone()) } }
+        out.push(levels_of(m, m.meshes[k], if skin is .Some(x) { some_poses(x) } else { [] }, paints, go_on))
+    }
+    out
+}
+
+/// What a material looks like, as far as a level could spoil it.
+priv struct Paint {
+    color: math.Vec3
+    slot: Option<assets.Slot<assets.ColorTexture>> = .None
+    side: [u32; 2] = [0; 2]
+    rgba: Vec<u8> = []
+    /// Below this alpha there is a hole.
+    hole: f32 = 0.0
+    /// It has a picture whose colours do not tell what it does, such as bumps.
+    more: bool = false
+    /// Light passes through it.
+    glass: bool = false
+}
+
+priv fn paint_of(store: assets.Assets, model: assets.Handle<assets.Model>, x: assets.Material) -> Paint {
+    let out = Paint {
+        color: math.Vec3.new(eye(x.base_color.x), eye(x.base_color.y), eye(x.base_color.z)), slot: x.base_color_map
+        hole: if x.alpha is .Mask { cutoff } { cutoff } else { 0.0 }, glass: x.clear > 0.0 || x.alpha == .Blend
+        more: x.normal_map.is_some() || x.metallic_roughness_map.is_some() || x.emissive_map.is_some()
+    }
+    if x.base_color_map is .Some(s) && store.texture(model, s) is .Some(h) && store.get(h) is .Some(t) && t.format == .Rgba8 {
+        out.side = [t.mips[0].w, t.mips[0].h]
+        out.rgba = t.mips[0].rgba.clone()
+    }
+    // A picture that is packed cannot be looked at here, so it may not slide.
+    out.more = out.more || x.base_color_map.is_some() && out.rgba.is_empty()
+    out
+}
+
+/// Linear light as the eye sees it, both from 0 to 1.
+priv fn eye(x: f32) -> f32 { std.f32.pow(std.f32.clamp(x, 0.0, 1.0), 1.0 / 2.2) }
+
+/// The colour at a place of the picture. A hole has one that no picture has.
+priv fn Paint.at(p: Paint, uv: math.Vec2) -> Option<math.Vec3> {
+    if p.more { return .None }
+    let .Some(s) = p.slot else { return .Some(p.color) }
+    if s.uv_set != 0 { return .None }
+    let at = s.place(uv)
+    if !at.is_finite() { return .None }
+    let (i, j) = (pixel(at.x, p.side[0]), pixel(at.y, p.side[1]))
+    let k = (j * p.side[0].to_u64() + i) * 4
+    if p.rgba[k + 3].to_f32() < p.hole * 255.0 { return .Some(math.Vec3.splat(2.0)) }
+    .Some(p.color.mul(math.Vec3.new(p.rgba[k].to_f32(), p.rgba[k + 1].to_f32(), p.rgba[k + 2].to_f32()).scale(1.0 / 255.0)))
+}
+
+priv fn pixel(x: f32, side: u32) -> u64 { std.num.min(((x - std.f32.floor(x)) * side.to_f32()).to_u64(), side.to_u64() - 1) }
+
+priv fn takes_part(s: assets.Surface, paints: [Paint]) -> bool {
+    if s.topology != .Triangles || !s.morphs.is_empty() || !s.levels.is_empty() { return false }
+    if s.material is .Some(k) { !paints[k.to_u64()].glass } else { true }
+}
+
+priv fn levels_of(m: assets.Model, mesh: assets.Mesh, poses: Vec<Vec<math.Mat4>>, paints: [Paint], go_on: () -> bool) -> Vec<Vec<assets.Level>> {
+    let out: Vec<Vec<assets.Level>> = [[] for _ in mesh.surfaces]
+    let all = clusters.Mesh {}
+    // Where the vertices of each surface begin.
+    let first: Vec<u32> = []
+    let bends = mesh.surfaces.any({ s => !s.joints.is_empty() })
+    if bends { for _ in poses { all.poses.push([]) } }
+    for k in 0..mesh.surfaces.len() {
+        let s = mesh.surfaces[k]
+        first.push(all.positions.len().to_u32())
+        if !takes_part(s, paints) { continue }
+        let same = s.same_vertices()
+        for i in 0..s.positions.len() {
+            all.positions.push(s.positions[i])
+            all.normals.push(s.normals[i])
+            all.uvs.push(if s.uv0.is_empty() { math.Vec2.ZERO } else { s.uv0[i] })
+            if bends {
+                let (j, w) = if s.joints.is_empty() { ([0u16; 4], math.Vec4.X) } else { (s.joints[i], s.weights[i]) }
+                all.bind((all.positions.len() - 1).to_u32(), [j[0].to_u32(), j[1].to_u32(), j[2].to_u32(), j[3].to_u32()], [w.x, w.y, w.z, w.w])
+                for k in 0..poses.len() { all.poses[k].push(if s.joints.is_empty() { s.positions[i] } else { bent(poses[k], j, w, s.positions[i]) }) }
+            }
+        }
+        for i in s.indices { all.indices.push(first[k] + same[i.to_u64()]) }
+        for _ in 0..s.indices.len() / 3 { all.materials.push(k.to_u32()) }
+    }
+    // A file with numbers that are none is refused before this.
+    if all.indices.is_empty() || (try all.check()) is .Err(_) { return out }
+    let made = all.levels(clusters.LevelOptions {}, { k, uv => if mesh.surfaces[k.to_u64()].material is .Some(x) { paints[x.to_u64()].at(uv) } else { .Some(math.Vec3.ONE) } }, go_on)
+    for l in made {
+        let error = l.error()
+        let parts: Vec<Vec<u32>> = [[] for _ in mesh.surfaces]
+        for t in 0..l.materials.len() {
+            let k = l.materials[t].to_u64()
+            for c in 0..3u64 { parts[k].push(l.indices[t * 3 + c] - first[k]) }
+        }
+        for k in 0..parts.len() {
+            let s = mesh.surfaces[k]
+            if !takes_part(s, paints) { continue }
+            // A surface that has no triangle left, such as one of nails, keeps the last ones.
+            let kept: Vec<u32> = if !parts[k].is_empty() { in_order(parts[k], s.positions.len()) } else if out[k].is_empty() { s.indices.clone() } else { out[k][out[k].len() - 1].indices.clone() }
+            out[k].push(assets.Level { indices: kept, error })
+        }
+    }
+    out
+}
+
+/// Two poses in which every joint turns by 60 degrees, to one side and to another one, so that a level is made for a body that moves.
+/// For each pose and each joint: where it takes the mesh.
+priv fn some_poses(s: assets.Skin) -> Vec<Vec<math.Mat4>> {
+    let n = s.joints.len()
+    if s.inverse_bind.len() != n || s.parents.len() != n { return [] }
+    let pivots: Vec<math.Vec3> = [pivot(x) for x in s.inverse_bind]
+    // Along the bone: to the first joint that hangs on it, or from the one that it hangs on.
+    let ways: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    for j in 0..n { if s.parents[j] >= 0 { let up = s.parents[j].to_u64(); if ways[up] == math.Vec3.ZERO { ways[up] = pivots[j].sub(pivots[up]) } } }
+    for j in 0..n { if ways[j] == math.Vec3.ZERO && s.parents[j] >= 0 { ways[j] = pivots[j].sub(pivots[s.parents[j].to_u64()]) } }
+    let out: Vec<Vec<math.Mat4>> = []
+    for pose in 0..2u64 {
+        let there: Vec<Option<math.Mat4>> = Vec.filled(n, .None)
+        // A parent may stand behind its child. A round that sets nothing ends it, also for joints in a circle.
+        let more = true
+        while more {
+            more = false
+            for j in 0..n {
+                if there[j].is_some() { continue }
+                let above = if s.parents[j] < 0 { math.Mat4.IDENTITY } else if there[s.parents[j].to_u64()] is .Some(x) { x } else { continue }
+                let way = ways[j].normalize_or_zero()
+                let one = way.cross(if way.y.abs() < 0.8 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero()
+                if one == math.Vec3.ZERO { one = math.Vec3.X }
+                let axis = if pose == 0 { one } else { way.cross(one).normalize_or_zero() }
+                if axis == math.Vec3.ZERO { axis = math.Vec3.Y }
+                let turn = math.Mat4.from_axis_angle(axis, if j % 2 == 0 { 1.0471976 } else { -1.0471976 })
+                there[j] = .Some(above.mul(math.Mat4.from_translation(pivots[j])).mul(turn).mul(math.Mat4.from_translation(pivots[j].scale(-1.0))))
+                more = true
+            }
+        }
+        out.push([x ?? math.Mat4.IDENTITY for x in there])
+    }
+    out
+}
+
+/// Where a joint is in the mesh: the point that its inverse bind matrix takes to zero.
+priv fn pivot(m: math.Mat4) -> math.Vec3 {
+    let (a, b, c, t) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate(), m.w_axis.truncate())
+    let size = a.dot(b.cross(c))
+    if size == 0.0 { return math.Vec3.ZERO }
+    math.Vec3.new(b.cross(c).dot(t), c.cross(a).dot(t), a.cross(b).dot(t)).scale(-1.0 / size)
+}
+
+priv fn bent(pose: Vec<math.Mat4>, j: [u16; 4], w: math.Vec4, p: math.Vec3) -> math.Vec3 {
+    let out = math.Vec3.ZERO
+    let weights = [w.x, w.y, w.z, w.w]
+    for k in 0..4u64 { if weights[k] > 0.0 && j[k].to_u64() < pose.len() { out = out.add(pose[j[k].to_u64()].transform_point3(p).scale(weights[k])) } }
+    out
+}
+
+/// The same triangles in an order that suits the card.
+priv fn in_order(indices: Vec<u32>, vertices: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(indices.len())
+    for t in clusters.cache_order(indices, vertices, 16) { for k in 0..3u64 { out.push(indices[t.to_u64() * 3 + k]) } }
+    out
+}

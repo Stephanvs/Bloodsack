@@ -3,7 +3,47 @@
 namespace render
 
 /// What a file holds: a number that its first vertex carries, squares of each part, its skeleton (0 is a rigid model), and its picture.
-priv struct Saved { mark: u32, squares: Vec<u64>, skeleton: u64 = 0, joints: u16 = 0, side: u32 = 0, rest: bool = false }
+/// `levels` says how many simpler versions a part has. `late` stands for levels that came behind their model.
+priv struct Saved { mark: u32, squares: Vec<u64>, skeleton: u64 = 0, joints: u16 = 0, side: u32 = 0, rest: bool = false, levels: u64 = 0, late: bool = false }
+
+/// The squares that a part of `n` shows at a level: every second one, every fourth and so on.
+priv fn squares_at(n: u64, level: u64) -> Vec<u64> { [q for q in 0..n if q % (1u64 << level) == 0] }
+
+/// A part of one square has nothing to lose.
+priv fn levels_in(f: Saved, k: u64) -> u64 { if f.squares[k] < 2 { 0 } else { f.levels } }
+
+priv fn with_levels(f: Saved) -> Model {
+    let m = model_of(f)
+    for k in 0..m.parts.len() {
+        for l in 1..levels_in(f, k) + 1 {
+            let x = Level { indices: [], error: l.to_f32() * 0.1 }
+            for q in squares_at(f.squares[k], l) { for c in [0u32, 1, 2, 0, 2, 3] { x.indices.push((q * 4).to_u32() + c) } }
+            m.parts[k].levels.push(x)
+        }
+    }
+    m
+}
+
+/// Says which step of model `id` does not show what its file has.
+priv fn step_fault(r: Renderer, g: gpu.Gpu, id: u64, f: Saved) -> str needs { gpu.Driver } fails { gpu.Error } {
+    let w = r.frame.world
+    for step in 1..w.steps_of(id) + 1 {
+        for k in 0..f.squares.len() {
+            // The coarsest level that is off by no more than the step.
+            let level: u64 = 0
+            for l in 1..levels_in(f, k) + 1 { if l.to_f32() * 0.1 <= w.error_of(id, step) { level = l } }
+            let want = squares_at(f.squares[k], level)
+            let (first, count) = w.range_of(id, k, step)
+            if count.to_u64() != want.len() * 6 { return "step $step of piece $k has $count indices and not ${want.len() * 6}" }
+            for i in [0u64, want.len() / 2, want.len() - 1] {
+                let b = (want[i] * 4).to_u32()
+                let ids = g.read_u32(w.indices, first + (i * 6).to_u32(), 6)?
+                if ids != [b, b + 1, b + 2, b, b + 2, b + 3] { return "step $step of piece $k has the indices $ids for square ${want[i]}" }
+            }
+        }
+    }
+    ""
+}
 
 priv fn model_of(f: Saved) -> Model {
     let m = Model { parts: [] }
@@ -55,6 +95,7 @@ const PATHS: [str; 5] = ["a.glb", "b.glb", "c.glb", "d.glb", "a again.glb"]
 @timeout(ms: 300000)
 test "whatever is saved, each thing shows a version that fits its pose, or stands as it stood, and no two models overlap" {
     let (shown_new, held_old, faults, most_rooms, saves, waits): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    let (stepped, late, lost): (u64, u64, u64) = (0, 0, 0)
     provide { gpu.Sim, Engine } {
         for seed in 0..16u64 {
             let rng = sack.Rng.seeded(seed)
@@ -68,6 +109,8 @@ test "whatever is saved, each thing shows a version that fits its pose, or stand
             // The skeleton that the poses of each path are for, and how many joints it has.
             let pose: Vec<(u64, u16)> = Vec.filled(PATHS.len(), (0u64, 0u16))
             let lag: Vec<u64> = Vec.filled(PATHS.len(), 0)
+            // Levels that a thread still works on, and in how many frames each is done.
+            let making: Vec<(u64, u64, Saved)> = []
             let latest: Vec<(u64, u16)> = Vec.filled(PATHS.len(), (0u64, 0u16))
             let mark: u32 = 0
             // What each thing showed in the last picture, and how far its first joint was moved.
@@ -85,19 +128,35 @@ test "whatever is saved, each thing shows a version that fits its pose, or stand
                         f.rest = rng.chance(0.5)
                     }
                     if rng.chance(0.5) { f.side = [4u32, 8, 64, 1024][rng.below(4)] }
+                    if rng.chance(0.4) { f.levels = 1 + rng.below(3) }
+                    if f.levels == 0 && rng.chance(0.5) {
+                        let l = f.clone()
+                        l.levels = 1 + rng.below(3)
+                        l.late = true
+                        making.push((which, rng.below(20), l))
+                    }
                     saves += 1
                     if rng.below(8) == 0 {
-                        r.add_model(mut g, PATHS[which], model_of(f))?
+                        r.add_model(mut g, PATHS[which], with_levels(f))?
                         let list = there.remove(which) ?? []
                         list.push(f.clone())
                         there.insert(which, move list)
                     } else {
-                        r.bring_model(PATHS[which], model_of(f).pack(PATHS[which])?)
+                        r.bring_model(PATHS[which], with_levels(f).pack(PATHS[which])?)
                         queue.push((which, f.clone()))
                     }
                     latest[which] = (f.skeleton, f.joints)
                     lag[which] = rng.below(12)
                 }
+                let still: Vec<(u64, u64, Saved)> = []
+                for (which, wait, l) in making {
+                    if wait > 0 { still.push((which, wait - 1, l.clone())); continue }
+                    let ready = with_levels(l).pack_levels()
+                    if ready.is_empty() { continue }
+                    r.bring_levels(PATHS[which], move ready)
+                    queue.push((which, l.clone()))
+                }
+                making = move still
                 // The store has the file some frames earlier or later than the card.
                 for i in 0..PATHS.len() { if lag[i] > 0 { lag[i] -= 1 } else { pose[i] = latest[i] } }
                 let s = sack.Scene.new()
@@ -116,7 +175,10 @@ test "whatever is saved, each thing shows a version that fits its pose, or stand
                 for _ in 0..done {
                     let (which, f) = queue.try_remove(0) ?? continue
                     let list = there.remove(which) ?? []
-                    list.push(f)
+                    if f.late {
+                        // They are for the version that is there now, or for nobody.
+                        if !list.is_empty() && list[list.len() - 1].mark == f.mark { list[list.len() - 1].levels = f.levels; late += 1 } else { lost += 1 }
+                    } else { list.push(f) }
                     there.insert(which, move list)
                 }
                 let w = r.frame.world
@@ -136,6 +198,15 @@ test "whatever is saved, each thing shows a version that fits its pose, or stand
                     }
                     let newest = list[list.len() - 1].clone()
                     let bad = fault_in(r, g, id, newest) catch { e => "could not ${e.what}: ${e.why}" }
+                    if bad.is_empty() {
+                        bad = step_fault(r, g, id, newest) catch { e => "could not ${e.what}: ${e.why}" }
+                        let whole: u64 = 0
+                        for n in newest.squares { whole += n }
+                        // Half of the squares are gone at the first level, unless most parts are single ones.
+                        if w.steps_of(id) == 0 && newest.levels > 0 && whole > newest.squares.len() * 4 { bad = "it has no steps, and its file has ${newest.levels} levels" }
+                        if w.steps_of(id) > 0 && newest.levels == 0 { bad = "it has steps that nobody made" }
+                        if w.steps_of(id) > 0 { stepped += 1 }
+                    }
                     let p = pose[which]
                     if newest.skeleton == 0 || p.0 == newest.skeleton || p.0 == 0 {
                         if !bad.is_empty() { faults += 1; if faults < 12 { let _ = dbg("seed $seed step $step: ${PATHS[which]} (pose ${p.0}, file ${newest.skeleton}): $bad") } }
@@ -165,6 +236,7 @@ test "whatever is saved, each thing shows a version that fits its pose, or stand
                 // Every vertex below the end belongs to one model, to one that arrives, or to one free room.
                 let spans: Vec<(u64, u64, u64, u64)> = []
                 for m in w.models { if m.count > 0 && m.room.vertices > 0 { spans.push((m.room.first_vertex.to_u64(), m.room.vertices, m.room.first_index.to_u64(), m.room.indices)) } }
+                for m in w.models { if m.count > 0 && m.step_room.indices > 0 { spans.push((m.step_room.first_vertex.to_u64(), m.step_room.vertices, m.step_room.first_index.to_u64(), m.step_room.indices)) } }
                 for m in w.rooms { spans.push((m.first_vertex.to_u64(), m.vertices, m.first_index.to_u64(), m.indices)) }
                 for a in r.queue { if a.at.part > 0 { spans.push((a.at.room.first_vertex.to_u64(), a.at.room.vertices, a.at.room.first_index.to_u64(), a.at.room.indices)) } }
                 spans.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.2 != b.2 { a.2.cmp(b.2) } else { (a.1 + a.3).cmp(b.1 + b.3) } }
@@ -181,7 +253,7 @@ test "whatever is saved, each thing shows a version that fits its pose, or stand
         }
     }
     // Each kind of picture came up often.
-    let often = saves > 500 && shown_new > 10_000 && held_old > 500 && waits > 10 && most_rooms < 40
-    if faults > 0 || !often { let _ = dbg("$faults faults, $saves saves, $shown_new newest shown, $held_old older held, $waits as they stood, at most $most_rooms free rooms") }
+    let often = saves > 500 && shown_new > 10_000 && held_old > 500 && waits > 10 && most_rooms < 60 && stepped > 5000 && late > 50 && lost > 10
+    if faults > 0 || !often { let _ = dbg("$faults faults, $saves saves, $shown_new newest shown, $held_old older held, $waits as they stood, at most $most_rooms free rooms, $stepped with steps, $late late ones used and $lost not") }
     assert faults == 0 && often
 }

@@ -148,6 +148,8 @@ The program built for release, `SDL3.dll` with its licence, and the assets with 
 
 It also writes `sack-pack.txt`, a list of the files that it has put there. The next pack replaces the files on that list and nothing else, so what you add to the folder stays. `pack` refuses a folder that has something in it and no such list, a folder that holds the project, and one that holds or lies in `game`, `assets`, `engine`, `tools` or `build/assets`. A pack from before this list has none, so delete that folder yourself before you pack again.
 
+`sack bake` and `sack pack` also make simpler versions of every model, for wherever it is far away. A model of 20,000 triangles takes about half a second.
+
 `sack bake` writes `build/assets`, and does the same with the list `sack-bake.txt` in it. A folder `build/assets` from before that has no list, so delete it once. Both name the game, so two games never share a folder. No file at the top of the asset folder may be called `manifest.json` or `sack-bake.txt`, because `bake` writes these two.
 
 In the asset folder, a name counts as it is written, capitals too, because a game asks for the same. A baked file that you put beside its source stays as it is while the source is the same. When it is older, it is left out and made anew. One without a source goes into the pack as it is. Links, and names that start with a point, are not packed.

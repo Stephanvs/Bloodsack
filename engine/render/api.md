@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 50 types and 151
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 52 types and 158
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -13,6 +13,7 @@ functions of the package, in the namespace `render`.
 | `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
 | `frame` | The frame while it is drawn: what a pass may use, and short ways to do what most passes do |
 | `lamps` | Which lamps reach which place of the view, for any pass that lights something: surfaces, fog, particles |
+| `levels` | Simpler versions of a model |
 | `loan` | What a game lends to a pass for one picture |
 | `model` | Models as plain data |
 | `passes` | The engine's own passes |
@@ -419,6 +420,49 @@ pub const ADDED_LAMPS: str = "added lamps"
 pub const MOST_ADDED: u32 = 512
 ```
 
+## `levels.blood`: Simpler versions of a model
+
+```blood
+/// A simpler version of a part.
+pub struct Level {
+    /// Three vertices of the part for each triangle.
+    pub indices: Vec<u32>
+    /// How far it is from the whole part, in metres of the model, counted as an eye does. `engine/detail` works it out.
+    pub error: f32
+}
+
+/// The most steps of a model.
+pub const MOST_STEPS: u64 = 6
+
+/// All levels of a model, ready for the GPU. `Model.pack` holds them already, and `Renderer.bring_levels` takes them for a
+/// model that is there.
+pub struct Levels {
+    // private state
+}
+
+/// Whether there are none.
+pub fn Levels.is_empty(l: Levels) -> bool
+
+/// Bytes that they take on the graphics card.
+pub fn Levels.bytes(l: Levels) -> u64
+
+/// The levels of a model alone, for one that is on the graphics card without them. It must be the same model.
+pub fn Model.pack_levels(m: Model) -> Levels
+
+/// How many simpler steps a model has. 0 is one that is always drawn whole.
+pub fn World.steps_of(w: World, model: u64) -> u64
+
+/// How far a step is from the whole model, in metres of the model. Step 0 is the whole one.
+pub fn World.error_of(w: World, model: u64, step: u64) -> f32
+
+/// The first index of piece `nth` of a model at a step, and how many.
+pub fn World.range_of(w: World, model: u64, nth: u64, step: u64) -> (u32, u32)
+
+/// Queues simpler versions for a model that is there or on its way. They change nothing when the model has become another one
+/// meanwhile, or has levels already.
+pub fn Renderer.bring_levels(mut r: Renderer, path: str, move levels: Levels)
+```
+
 ## `loan.blood`: What a game lends to a pass for one picture
 
 ```blood
@@ -494,6 +538,8 @@ pub struct Part {
     /// Three for each triangle.
     pub indices: Vec<u32>
     pub material: u32 = 0
+    /// Simpler versions, the finest first, for where the model looks small. `engine/detail` makes them.
+    pub levels: Vec<Level> = []
 }
 
 /// Pixels of four bytes, the top row first.
@@ -1334,6 +1380,8 @@ pub struct World {
     pub number: u64
     /// Models are on their way into the buffers in this frame, so nothing can be read back before the next one.
     pub filling: bool = false
+    /// All that is on its way are simpler versions of models that are there. No picture changes by that so far that anybody sees it.
+    pub refining: bool = false
     pub pieces: Vec<Piece> = []
     /// Everybody who looks at the scene in this frame. `View.look` says where those of a view begin.
     pub looks: Vec<Look> = []
