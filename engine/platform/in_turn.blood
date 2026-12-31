@@ -1,0 +1,299 @@
+/// One open list of work at a time, for SDL's Vulkan without a window.
+///
+/// The rule of SDL's that is followed here: no list may be open while another one ends and memory is tidied up. When memory of the card
+/// has holes, SDL's Vulkan backend tidies it up at the end of a list: it copies buffers and textures to other places, and from then on
+/// their numbers mean the copies. It leaves alone what an open list still copies to. What an open list has *drawn* or *computed* it does
+/// not know of (SDL 3.4.22, `VULKAN_Submit` and `VULKAN_INTERNAL_DefragmentMemory`), so the copy is made without it. The engine sent lists
+/// in the middle of a frame, wherever it asked the card for a number. A few times in some hundred runs a traced picture was black.
+///
+/// With a window SDL tidies up only at the list that shows the picture, and then nothing else is open. So a game with a window never had
+/// this, and here nothing is kept for it. SDL's Direct3D 12 never moves memory, and neither does `engine/vulkan`: there a buffer keeps
+/// its place for as long as it lives, and lists may lie beside each other in any order.
+///
+/// So here at most one open list has work that was not sent. Before another one draws or computes, and before anything is sent, that list
+/// is sent and goes on as a new one with the same number. Whoever records it notices nothing: the numbers for shaders and the open groups
+/// are set again. Work reaches the card in the order in which it was recorded. Only a list with an open pass cannot be sent, so nobody
+/// should send another one meanwhile.
+namespace platform
+
+/// A list that somebody records.
+priv struct OpenList {
+    /// What the engine calls it, and what SDL does.
+    number: u64
+    raw: u64
+    device: u64
+    /// The pass that is open in it, or 0. A list cannot be sent then.
+    pass: u64 = 0
+    /// Whether it has drawn or computed something since it was sent last.
+    worked: bool = false
+    numbers: Vec<Pushed> = []
+    groups: Vec<str> = []
+}
+
+/// The numbers for the shaders of one stage, in one slot.
+priv struct Pushed { stage: gpu.Stage, slot: u32, floats: Vec<f32> = [], words: Vec<u32> = [] }
+
+priv struct OpenLists {
+    /// Devices whose lists have to take turns, and how many windows each one has.
+    devices: Vec<(u64, i32)> = []
+    open: Vec<OpenList> = []
+    next: u64 = 1
+}
+
+priv linear struct Order {
+    /// 1 while there is a device for which this matters, and else 0. Then nothing is looked up, and nothing is kept: a game with a window
+    /// pays one look at this number for each call.
+    cares: std.sync.Shared<std.sync.Atomic<u64>>
+    turns: std.sync.Shared<std.sync.Mutex<OpenLists>>
+}
+
+priv fn open_order() -> Order { Order { cares: std.sync.Shared.new_atomic<u64>(0), turns: std.sync.Shared.new_mutex(OpenLists {}) } }
+priv fn close_order(move o: Order) {
+    let Order { cares, turns } = move o
+    std.sync.Shared.release_atomic(move cares)
+    std.sync.Shared.release_mutex(move turns)
+}
+
+priv fn is_free(o: Order) -> bool { o.cares.with({ n => n.load(std.sync.Ordering.Acquire) }) == 0 }
+
+/// What SDL calls a list.
+priv fn raw_of(o: Order, c: u64) -> u64 {
+    if is_free(o) { return c }
+    std.sync.Shared.with_mutex(o.turns) { mut t => if t.open.find_index({ x => x.number == c }) is .Some(i) { t.open[i].raw } else { c } }
+}
+
+/// Sends every list of the device that has drawn or computed something, but for the list `mine`, and lets it go on as a new one. One with
+/// an open pass stays.
+priv fn make_way(o: Order, device: u64, mine: u64 = 0) needs { gpu.Driver } {
+    if is_free(o) { return }
+    let waiting: Vec<(u64, u64)> = std.sync.Shared.with_mutex(o.turns) { mut t =>
+        if !t.devices.any({ d => low(d.0) == low(device) && d.1 == 0 }) { [] } else { [(x.number, x.raw) for x in t.open if low(x.device) == low(device) && x.number != mine && x.worked && x.pass == 0] }
+    }
+    for (number, raw) in waiting {
+        // First the new list. When there is none, all goes on in the old one.
+        let .Ok(next) = (try gpu.Driver.begin(device)) else { continue }
+        for _ in 0..groups_of(o, number).len() { gpu.Driver.end_group(raw) }
+        let sent = try gpu.Driver.submit(device, raw, false)
+        for name in groups_of(o, number) { gpu.Driver.group(next, name) }
+        let numbers: Vec<Pushed> = std.sync.Shared.with_mutex(o.turns) { mut t =>
+            let .Some(i) = t.open.find_index({ x => x.number == number }) else { return [] }
+            t.open[i].raw = next
+            t.open[i].worked = false
+            [Pushed { stage: x.stage, slot: x.slot, floats: x.floats.clone(), words: x.words.clone() } for x in t.open[i].numbers]
+        }
+        // Then the card is lost, and the next call says so. SDL would crash on numbers that go to a lost card.
+        if sent is .Err(_) { continue }
+        for x in numbers { if x.words.is_empty() { gpu.Driver.uniform_f32(next, x.stage, x.slot, x.floats) } else { gpu.Driver.uniform_u32(next, x.stage, x.slot, x.words) } }
+    }
+}
+
+/// The device of a list, or 0 when nobody cares.
+priv fn device_of(o: Order, c: u64) -> u64 {
+    if is_free(o) { return 0 }
+    std.sync.Shared.with_mutex(o.turns) { mut t => if t.open.find_index({ x => x.number == c }) is .Some(i) { t.open[i].device } else { 0 } }
+}
+
+priv fn groups_of(o: Order, number: u64) -> Vec<str> {
+    std.sync.Shared.with_mutex(o.turns) { mut t => if t.open.find_index({ x => x.number == number }) is .Some(i) { t.open[i].groups.clone() } else { [] } }
+}
+
+/// Changes what is known of a list, when its device cares.
+priv fn note_list(o: Order, c: u64, change: (mut OpenList) -> ()) {
+    if is_free(o) { return }
+    std.sync.Shared.with_mutex(o.turns) { mut t => if t.open.find_index({ x => x.number == c }) is .Some(i) { change(mut t.open[i]) } }
+}
+
+/// Lies between SDL's driver and `Careful`.
+pub layer InTurn: gpu.Driver, Cards needs { gpu.Driver, Cards } {
+    let order: Order = open_order();
+    defer close_order(move order);
+
+    fn open(how: GpuOptions) -> OpenCard fails { Error } {
+        let o = Cards.open(how)?
+        if gpu.Driver.caps(o.device).driver == "vulkan" {
+            std.sync.Shared.with_mutex(order.turns) { mut t => t.devices.push((o.device, 0)) }
+            settle(order)
+        }
+        o
+    }
+    fn answers(device: u64, proof: u64) -> bool { Cards.answers(device, proof) }
+    fn attach(device: u64, window: u64, vsync: bool) -> gpu.Surface fails { Error } {
+        let s = Cards.attach(device, window, vsync)?
+        windows(order, device, 1)
+        s
+    }
+    fn detach(device: u64, window: u64) {
+        Cards.detach(device, window)
+        windows(order, device, -1)
+    }
+    fn let_go(device: u64, proof: u64, lists: [u64], reads: [gpu.Reading]) {
+        let raw: Vec<u64> = [raw_of(order, c) for c in lists]
+        for c in lists { forget(order, c) }
+        Cards.let_go(device, proof, raw, reads)
+    }
+    fn mistakes() -> Vec<str> { Cards.mistakes() }
+
+    fn close(device: u64) {
+        std.sync.Shared.with_mutex(order.turns) { mut t =>
+            t.devices.retain { d => low(d.0) != low(device) }
+            t.open.retain { x => low(x.device) != low(device) }
+        }
+        settle(order)
+        gpu.Driver.close(device)
+    }
+
+    // These send a list of their own.
+    fn read_buffer(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> Vec<u8> fails { gpu.Error } {
+        make_way(order, device)
+        gpu.Driver.read_buffer(device, b, offset, bytes)?
+    }
+    fn read_texture(device: u64, t: gpu.Texture, mip: u32, layer: u32) -> Vec<u8> fails { gpu.Error } {
+        make_way(order, device)
+        gpu.Driver.read_texture(device, t, mip, layer)?
+    }
+    fn start_read(device: u64, b: gpu.Buffer, offset: u32, bytes: u32) -> gpu.Reading fails { gpu.Error } {
+        make_way(order, device)
+        gpu.Driver.start_read(device, b, offset, bytes)?
+    }
+    fn begin(device: u64) -> u64 fails { gpu.Error } {
+        let raw = gpu.Driver.begin(device)?
+        if is_free(order) { return raw }
+        std.sync.Shared.with_mutex(order.turns) { mut t =>
+            if !t.devices.any({ d => low(d.0) == low(device) }) { return raw }
+            // SDL uses its lists again. When another one still goes by this number, the new one gets an odd one. SDL has only even ones.
+            let number = raw
+            if t.open.any({ x => x.number == raw }) {
+                number = raw & gpu.OWNER | t.next * 2 + 1
+                t.next += 1
+            }
+            t.open.push(OpenList { number, raw, device })
+            number
+        }
+    }
+    fn submit(device: u64, c: u64, wait: bool) fails { gpu.Error } {
+        make_way(order, device, c)
+        let raw = raw_of(order, c)
+        forget(order, c)
+        gpu.Driver.submit(device, raw, wait)?
+    }
+    fn lend_picture(c: u64, surface: u64) -> Option<gpu.Lent> fails { gpu.Error } { gpu.Driver.lend_picture(raw_of(order, c), surface)? }
+    fn copy_in(c: u64, staging: u64, buffers: [gpu.BufferCopy], textures: [gpu.TextureCopy]) { gpu.Driver.copy_in(raw_of(order, c), staging, buffers, textures) }
+    fn copy_buffer(c: u64, from_: gpu.Buffer, from_at: u32, to: gpu.Buffer, to_at: u32, bytes: u32) { gpu.Driver.copy_buffer(raw_of(order, c), from_, from_at, to, to_at, bytes) }
+    fn build_rays(c: u64, x: gpu.RayShape, corners: gpu.Buffer, first: u32, bend: bool) { gpu.Driver.build_rays(raw_of(order, c), x, corners, first, bend) }
+    fn place_rays(c: u64, scene: gpu.Buffer, things: [gpu.RayThing]) { gpu.Driver.place_rays(raw_of(order, c), scene, things) }
+    fn make_mips(c: u64, t: gpu.Texture) { gpu.Driver.make_mips(raw_of(order, c), t) }
+    fn blit(c: u64, from_: gpu.Texture, to: gpu.Texture) {
+        make_way(order, device_of(order, c), c)
+        note_list(order, c) { mut x => x.worked = true }
+        gpu.Driver.blit(raw_of(order, c), from_, to)
+    }
+    fn uniform_f32(c: u64, stage: gpu.Stage, slot: u32, data: [f32]) {
+        note_list(order, c) { mut x => x.keep(Pushed { stage, slot, floats: data.to_vec() }) }
+        gpu.Driver.uniform_f32(raw_of(order, c), stage, slot, data)
+    }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) {
+        note_list(order, c) { mut x => x.keep(Pushed { stage, slot, words: data.to_vec() }) }
+        gpu.Driver.uniform_u32(raw_of(order, c), stage, slot, data)
+    }
+    fn group(c: u64, name: str) {
+        note_list(order, c) { mut x => x.groups.push(name.clone()) }
+        gpu.Driver.group(raw_of(order, c), name)
+    }
+    fn end_group(c: u64) {
+        note_list(order, c) { mut x => { let _ = x.groups.try_pop() } }
+        gpu.Driver.end_group(raw_of(order, c))
+    }
+
+    fn begin_render(c: u64, colors: [gpu.ColorTarget], depth: Option<gpu.DepthTarget>) -> u64 {
+        make_way(order, device_of(order, c), c)
+        let p = gpu.Driver.begin_render(raw_of(order, c), colors, depth)
+        note_list(order, c) { mut x => { x.worked = true; x.pass = p } }
+        p
+    }
+    fn end_render(p: u64) {
+        gpu.Driver.end_render(p)
+        end_pass(order, p)
+    }
+    fn begin_compute(c: u64, textures: [gpu.TextureWrite], buffers: [gpu.Buffer]) -> u64 {
+        make_way(order, device_of(order, c), c)
+        let p = gpu.Driver.begin_compute(raw_of(order, c), textures, buffers)
+        note_list(order, c) { mut x => { x.worked = true; x.pass = p } }
+        p
+    }
+    fn end_compute(p: u64) {
+        gpu.Driver.end_compute(p)
+        end_pass(order, p)
+    }
+
+    // All the rest has nothing to do with the order of lists.
+    fn caps(device: u64) -> gpu.Caps { gpu.Driver.caps(device) }
+    fn supports(device: u64, format: gpu.Format, uses: gpu.TextureUse) -> bool { gpu.Driver.supports(device, format, uses) }
+    fn takes_samples(device: u64, format: gpu.Format, samples: u32) -> bool { gpu.Driver.takes_samples(device, format, samples) }
+    fn now_ns() -> u64 { gpu.Driver.now_ns() }
+    fn wait(device: u64) { gpu.Driver.wait(device) }
+    fn lost(device: u64) -> bool { gpu.Driver.lost(device) }
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } { gpu.Driver.make_buffer(device, bytes, uses)? }
+    fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } { gpu.Driver.make_texture(device, spec)? }
+    fn make_sampler(device: u64, spec: gpu.SamplerSpec) -> u64 fails { gpu.Error } { gpu.Driver.make_sampler(device, spec)? }
+    fn make_pipeline(device: u64, spec: gpu.GraphicsSpec) -> u64 fails { gpu.Error } { gpu.Driver.make_pipeline(device, spec)? }
+    fn make_compute(device: u64, shader: gpu.Shader) -> u64 fails { gpu.Error } { gpu.Driver.make_compute(device, shader)? }
+    fn make_staging(device: u64, bytes: u32) -> u64 fails { gpu.Error } { gpu.Driver.make_staging(device, bytes)? }
+    fn make_ray_shape(device: u64, spec: gpu.RayShapeSpec) -> u64 fails { gpu.Error } { gpu.Driver.make_ray_shape(device, spec)? }
+    fn make_ray_scene(device: u64, most: u32) -> u64 fails { gpu.Error } { gpu.Driver.make_ray_scene(device, most)? }
+    fn label(device: u64, kind: gpu.Kind, id: u64, name: str) { gpu.Driver.label(device, kind, id, name) }
+    fn drop(device: u64, kind: gpu.Kind, id: u64) { gpu.Driver.drop(device, kind, id) }
+    fn map(device: u64, staging: u64) -> u64 fails { gpu.Error } { gpu.Driver.map(device, staging)? }
+    fn put_bytes(at: u64, data: [u8]) { gpu.Driver.put_bytes(at, data) }
+    fn put_f32(at: u64, data: [f32]) { gpu.Driver.put_f32(at, data) }
+    fn put_u32(at: u64, data: [u32]) { gpu.Driver.put_u32(at, data) }
+    fn unmap(device: u64, staging: u64) { gpu.Driver.unmap(device, staging) }
+    fn is_read(device: u64, r: gpu.Reading) -> bool { gpu.Driver.is_read(device, r) }
+    fn finish_read(device: u64, r: gpu.Reading, bytes: u32) -> Vec<u8> fails { gpu.Error } { gpu.Driver.finish_read(device, r, bytes)? }
+    fn time_groups(device: u64, on: bool) { gpu.Driver.time_groups(device, on) }
+    fn group_times(device: u64) -> Vec<gpu.GroupTime> { gpu.Driver.group_times(device) }
+    fn bind(p: u64, x: gpu.Pipeline) { gpu.Driver.bind(p, x) }
+    fn viewport(p: u64, x: f32, y: f32, w: f32, h: f32) { gpu.Driver.viewport(p, x, y, w, h) }
+    fn scissor(p: u64, x: i32, y: i32, w: i32, h: i32) { gpu.Driver.scissor(p, x, y, w, h) }
+    fn bind_vertices(p: u64, xs: [gpu.Buffer]) { gpu.Driver.bind_vertices(p, xs) }
+    fn bind_indices(p: u64, b: gpu.Buffer, wide: bool) { gpu.Driver.bind_indices(p, b, wide) }
+    fn bind_textures(p: u64, stage: gpu.Stage, xs: [gpu.Sampled]) { gpu.Driver.bind_textures(p, stage, xs) }
+    fn bind_storage_textures(p: u64, stage: gpu.Stage, xs: [gpu.Texture]) { gpu.Driver.bind_storage_textures(p, stage, xs) }
+    fn bind_buffers(p: u64, stage: gpu.Stage, xs: [gpu.Buffer]) { gpu.Driver.bind_buffers(p, stage, xs) }
+    fn draw(p: u64, vertices: u32, how: gpu.Draw) { gpu.Driver.draw(p, vertices, how) }
+    fn draw_indexed(p: u64, indices: u32, how: gpu.DrawIndexed) { gpu.Driver.draw_indexed(p, indices, how) }
+    fn draw_indirect(p: u64, args: gpu.Buffer, indexed: bool, count: u32, offset: u32) { gpu.Driver.draw_indirect(p, args, indexed, count, offset) }
+    fn bind_compute(p: u64, x: gpu.ComputePipeline) { gpu.Driver.bind_compute(p, x) }
+    fn dispatch(p: u64, x: u32, y: u32, z: u32) { gpu.Driver.dispatch(p, x, y, z) }
+    fn dispatch_indirect(p: u64, args: gpu.Buffer, offset: u32) { gpu.Driver.dispatch_indirect(p, args, offset) }
+}
+
+priv fn windows(o: Order, device: u64, more: i32) {
+    std.sync.Shared.with_mutex(o.turns) { mut t => for d in mut t.devices { if low(d.0) == low(device) { d.1 = std.num.max(d.1 + more, 0) } } }
+    settle(o)
+}
+
+/// Finds out whether anybody needs this layer: a device without a window, or an open list that goes by another number than SDL's.
+priv fn settle(o: Order) {
+    let cares = std.sync.Shared.with_mutex(o.turns) { mut t =>
+        let cares = t.devices.any({ d => d.1 == 0 }) || t.open.any({ x => x.number != x.raw })
+        if !cares { t.open.clear() }
+        cares
+    }
+    o.cares.with({ n => n.store(if cares { 1 } else { 0 }, std.sync.Ordering.Release) })
+}
+
+priv fn forget(o: Order, c: u64) {
+    if is_free(o) { return }
+    std.sync.Shared.with_mutex(o.turns) { mut t => t.open.retain { x => x.number != c } }
+}
+
+priv fn end_pass(o: Order, p: u64) {
+    if is_free(o) || p == 0 { return }
+    std.sync.Shared.with_mutex(o.turns) { mut t => for x in mut t.open { if x.pass == p { x.pass = 0 } } }
+}
+
+/// The newest numbers of a slot are all that a shader can see.
+priv fn OpenList.keep(mut x: OpenList, move p: Pushed) {
+    x.numbers.retain { o => o.stage != p.stage || o.slot != p.slot }
+    x.numbers.push(move p)
+}

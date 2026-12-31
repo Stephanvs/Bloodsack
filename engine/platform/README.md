@@ -102,6 +102,8 @@ Windows starts the graphics driver again when a shader runs for about two second
 
 SDL 3.4.22 crashes when uniform data goes to a lost device, and `make_mips` and `blit` send some of their own. The layer `Careful` asks the card before each such call and keeps the call away. `careful.blood` says what is left of the gap. One more is SDL's own: a device that is lost while `SDL_CreateGPUDevice` still runs ends the program, because SDL then reads memory that it has just freed.
 
+**No list of work may be open while another one ends and memory is tidied up.** SDL 3.4.22 tidies up the memory of the card on Vulkan at the end of a list, and then it copies buffers and textures without what another open list has drawn or computed. With a window it does so only at the list that shows the picture. Without one, as in tests and in tools that save pictures, any list will do, so a pass that asked the card for a number in the middle of a frame lost what the frame had done so far. The layer `InTurn` sends the open list first and lets it go on under the same number. No pass has to know of it. `engine/vulkan` cannot do the same: there a buffer keeps its place for as long as it lives. Neither can SDL's Direct3D 12, which never moves memory.
+
 ## Shaders
 
 `tools/shaders` compiles Slang and writes a function per entry point into `shaders.blood`. That function carries the code for both backends and the resource counts, so nobody counts bindings.

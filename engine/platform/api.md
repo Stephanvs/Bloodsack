@@ -15,6 +15,7 @@ functions of the package, in the namespace `platform`.
 | `desktop` | `sack.Host` on a desktop: a game that calls `sack.run` gets a window, input, files, pictures, sound and saves |
 | `events` | Turns SDL's events into the engine's input events |
 | `gpu_codes` | How a GPU opens, and SDL's numbers for the contract's enums |
+| `in_turn` | One open list of work at a time, for SDL's Vulkan without a window |
 | `log` | What SDL and the GPU's validation layer complained about |
 | `models` | Models from the asset folder, for `cx.scene.model(..)` and the component `sack.Mesh` |
 | `pace` | Frame times: what the game is told, and how even they were |
@@ -36,7 +37,7 @@ functions of the package, in the namespace `platform`.
 pub bundle Native = { Plain, lens.Film, rays.Tracing }
 
 /// The same without the camera, for tools and tests that look at the renderer's own picture.
-pub bundle Plain = { Loader, Sdl, SdlGpu, SdlDriver, Careful, render.Engine, std.tasks.PoolTasks }
+pub bundle Plain = { Loader, Sdl, SdlGpu, SdlDriver, InTurn, Careful, render.Engine, std.tasks.PoolTasks }
 
 /// A platform call that failed: what the engine tried, and what SDL said.
 @derive(Eq, Show)
@@ -396,6 +397,13 @@ pub struct GpuOptions {
     /// Where `.NativeVulkan` cannot run, SDL draws, and `Platform.gpu_note` says why. Without this, opening fails.
     pub or_sdl: bool = true
 }
+```
+
+## `in_turn.blood`: One open list of work at a time, for SDL's Vulkan without a window
+
+```blood
+/// Lies between SDL's driver and `Careful`.
+pub layer InTurn: gpu.Driver, Cards needs { gpu.Driver, Cards }
 ```
 
 ## `log.blood`: What SDL and the GPU's validation layer complained about

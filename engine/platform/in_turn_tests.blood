@@ -1,0 +1,196 @@
+/// Lists that take turns, over a pretended SDL that tells whenever work of an open list could be lost.
+namespace platform
+
+/// What the pretended SDL has seen.
+service Judge {
+    fn begin(owner: u64) -> u64;
+    fn close(c: u64);
+    fn work(c: u64) -> u64;
+    fn end(p: u64);
+    fn push(c: u64, slot: u32, word: u32);
+    fn group(c: u64, more: bool);
+    /// The word in each slot that the newest pass could see.
+    fn seen() -> Vec<u32>;
+    /// Passes in lists that were sent.
+    fn sent() -> u64;
+    fn faults() -> Vec<str>;
+}
+
+priv struct Paper { raw: u64, passes: u64 = 0, inside: bool = false, slots: Vec<u32> = [0, 0, 0, 0], groups: i32 = 0 }
+priv struct Desk { papers: Vec<Paper> = [], seen: Vec<u32> = [], sent: u64 = 0, faults: Vec<str> = [] }
+priv fn drop_desk(move d: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.release_mutex(move d) }
+
+priv layer Judging: Judge {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {});
+    defer drop_desk(move desk);
+
+    /// SDL uses its lists again, so an address comes back.
+    fn begin(owner: u64) -> u64 {
+        std.sync.Shared.with_mutex(desk) { mut d =>
+            let raw: u64 = 16
+            while d.papers.any({ x => x.raw == owner | raw }) { raw += 16 }
+            d.papers.push(Paper { raw: owner | raw })
+            owner | raw
+        }
+    }
+    fn close(c: u64) {
+        std.sync.Shared.with_mutex(desk) { mut d =>
+            let .Some(i) = d.papers.find_index({ x => x.raw == c }) else {
+                d.faults.push("list ${low(c)} was sent and is not open")
+                return
+            }
+            let x = d.papers[i]
+            let (inside, groups, passes) = (x.inside, x.groups, x.passes)
+            d.papers.retain { o => o.raw != c }
+            if inside { d.faults.push("list ${low(c)} was sent with an open pass") }
+            if groups != 0 { d.faults.push("list ${low(c)} was sent with $groups open groups") }
+            d.sent += passes
+            for o in d.papers { if o.passes > 0 && !o.inside { d.faults.push("list ${low(c)} was sent while list ${low(o.raw)} had ${o.passes} passes") } }
+        }
+    }
+    fn work(c: u64) -> u64 {
+        std.sync.Shared.with_mutex(desk) { mut d =>
+            let .Some(i) = d.papers.find_index({ x => x.raw == c }) else {
+                d.faults.push("list ${low(c)} has a pass and is not open")
+                return 0
+            }
+            d.papers[i].passes += 1
+            d.papers[i].inside = true
+            d.seen = d.papers[i].slots.clone()
+            c | 1
+        }
+    }
+    fn end(p: u64) { std.sync.Shared.with_mutex(desk) { mut d => for x in mut d.papers { if x.raw | 1 == p { x.inside = false } } } }
+    fn push(c: u64, slot: u32, word: u32) { std.sync.Shared.with_mutex(desk) { mut d => for x in mut d.papers { if x.raw == c { x.slots[slot.to_u64()] = word } } } }
+    fn group(c: u64, more: bool) { std.sync.Shared.with_mutex(desk) { mut d => for x in mut d.papers { if x.raw == c { x.groups += if more { 1 } else { -1 } } } } }
+    fn seen() -> Vec<u32> { std.sync.Shared.with_mutex(desk) { mut d => d.seen.clone() } }
+    fn sent() -> u64 { std.sync.Shared.with_mutex(desk) { mut d => d.sent } }
+    fn faults() -> Vec<str> { std.sync.Shared.with_mutex(desk) { mut d => d.faults.clone() } }
+}
+
+/// SDL's Vulkan as far as its lists go.
+priv layer LikeSdl: gpu.Driver needs { gpu.Driver, Judge } {
+    fn caps(_device: u64) -> gpu.Caps { gpu.Caps { driver: "vulkan", card: "pretended" } }
+    fn begin(device: u64) -> u64 { Judge.begin(device & gpu.OWNER) }
+    fn submit(_device: u64, c: u64, _wait: bool) { Judge.close(c) }
+    fn start_read(device: u64, _b: gpu.Buffer, _offset: u32, _bytes: u32) -> gpu.Reading {
+        Judge.close(Judge.begin(device & gpu.OWNER))
+        gpu.Reading { memory: 0, fence: 0 }
+    }
+    fn uniform_u32(c: u64, stage: gpu.Stage, slot: u32, data: [u32]) { if stage == .Compute { Judge.push(c, slot, data[0]) } }
+    fn group(c: u64, _name: str) { Judge.group(c, true) }
+    fn end_group(c: u64) { Judge.group(c, false) }
+    fn begin_compute(c: u64, _textures: [gpu.TextureWrite], _buffers: [gpu.Buffer]) -> u64 { Judge.work(c) }
+    fn end_compute(p: u64) { Judge.end(p) }
+    ..
+}
+
+/// Every slot of a list holds the word that was put there last, wherever the list has been sent in between.
+test "a list that is sent loses nothing of the open ones, and those go on as if nothing had happened" (seed: u64) {
+    provide { gpu.Memory, Judging, LikeSdl, OneAddress, InTurn } {
+        let rng = sack.Rng.seeded(seed + 1)
+        let g = gpu.Gpu.adopt(Cards.open(GpuOptions {})?.device)
+        defer g.close()
+        let (device, asked) = (g.id(), g.buffer(64, vertex: true)?)
+        // The lists as whoever records them knows them: the number, what each slot holds, and how many groups are open.
+        let mine: Vec<(u64, Vec<u32>, u32)> = []
+        let passes: u64 = 0
+        for _ in 0..400u32 {
+            if mine.is_empty() || mine.len() < 4 && rng.below(6) == 0 {
+                let c = gpu.Driver.begin(device)?
+                assert !mine.any({ x => x.0 == c })
+                mine.push((c, [0, 0, 0, 0], 0))
+                continue
+            }
+            let i = rng.below(mine.len())
+            let c = mine[i].0
+            match rng.below(9) {
+                0 => {
+                    for _ in 0..mine[i].2 { gpu.Driver.end_group(c) }
+                    gpu.Driver.submit(device, c, false)?
+                    let _ = try mine.swap_remove(i)
+                }
+                1 => { let _ = gpu.Driver.start_read(device, asked, 0, 4)? }
+                2 => { gpu.Driver.group(c, "some"); mine[i].2 += 1 }
+                3 => if mine[i].2 > 0 { gpu.Driver.end_group(c); mine[i].2 -= 1 }
+                4 | 5 => {
+                    let (slot, word) = (rng.below(4).to_u32(), rng.below(1000).to_u32() + 1)
+                    gpu.Driver.uniform_u32(c, .Compute, slot, [word, 0, 0, 0])
+                    mine[i].1[slot.to_u64()] = word
+                }
+                _ => {
+                    let p = gpu.Driver.begin_compute(c, [], [])
+                    passes += 1
+                    if Judge.seen() != mine[i].1 { let _ = dbg("the pass sees ${Judge.seen()} and should see ${mine[i].1}") }
+                    assert p != 0 && Judge.seen() == mine[i].1
+                    // Whoever asks in the middle of a pass gets an answer, and the pass goes on.
+                    if rng.below(4) == 0 { let _ = gpu.Driver.start_read(device, asked, 0, 4)? }
+                    gpu.Driver.end_compute(p)
+                }
+            }
+        }
+        for x in mine {
+            for _ in 0..x.2 { gpu.Driver.end_group(x.0) }
+            gpu.Driver.submit(device, x.0, false)?
+        }
+        if !Judge.faults().is_empty() { let _ = dbg(std.text.join(Judge.faults(), "\n")) }
+        assert Judge.faults().is_empty() && Judge.sent() == passes && passes > 50
+    }
+}
+
+/// Work in one list, and then another list that is sent. The answer is how many passes were sent by then.
+priv fn sent_early(device: u64) -> u64 needs { gpu.Driver, Judge } fails { gpu.Error } {
+    let before = Judge.sent()
+    let c = gpu.Driver.begin(device)?
+    gpu.Driver.end_compute(gpu.Driver.begin_compute(c, [], []))
+    let other = gpu.Driver.begin(device)?
+    gpu.Driver.submit(device, other, false)?
+    let early = Judge.sent() - before
+    gpu.Driver.submit(device, c, false)?
+    assert Judge.sent() == before + 1
+    early
+}
+
+/// Two cards with addresses of their own.
+priv layer TwoCards: Cards {
+    fn open(how: GpuOptions) -> OpenCard { OpenCard { device: if how.debug { 32 } else { 16 }, proof: 0 } }
+    fn answers(_device: u64, _proof: u64) -> bool { true }
+    fn attach(_device: u64, window: u64, _vsync: bool) -> gpu.Surface { gpu.Surface.adopt(window, .Bgra8) }
+    fn detach(_device: u64, _window: u64) {}
+    fn let_go(_device: u64, _proof: u64, _lists: [u64], _reads: [gpu.Reading]) {}
+    fn mistakes() -> Vec<str> { [] }
+}
+
+test "a card with a window and one without do not mind each other" {
+    provide { gpu.Memory, Judging, LikeSdl, TwoCards, InTurn } {
+        let (shown, hidden) = (Cards.open(GpuOptions {})?.device, Cards.open(GpuOptions { debug: true })?.device)
+        let _ = Cards.attach(shown, 3, true)?
+        assert sent_early(shown)? == 0 && sent_early(hidden)? == 1
+        gpu.Driver.close(hidden)
+        assert sent_early(shown)? == 0
+        gpu.Driver.close(shown)
+    }
+}
+
+test "with a window nothing is sent early, because SDL waits for the picture there" {
+    provide { gpu.Memory, Judging, LikeSdl, OneAddress, InTurn } {
+        let device = Cards.open(GpuOptions {})?.device
+        assert sent_early(device)? == 1
+        let _ = Cards.attach(device, 3, true)?
+        assert sent_early(device)? == 0
+        // A list that was open when the window came is still found, although it goes by another number by now.
+        Cards.detach(device, 3)
+        let c = gpu.Driver.begin(device)?
+        gpu.Driver.end_compute(gpu.Driver.begin_compute(c, [], []))
+        let other = gpu.Driver.begin(device)?
+        gpu.Driver.submit(device, other, false)?
+        let _ = Cards.attach(device, 3, true)?
+        gpu.Driver.uniform_u32(c, .Compute, 1, [7, 0, 0, 0])
+        gpu.Driver.end_compute(gpu.Driver.begin_compute(c, [], []))
+        assert Judge.seen() == [0, 7, 0, 0]
+        gpu.Driver.submit(device, c, false)?
+        Cards.detach(device, 3)
+        assert sent_early(device)? == 1
+        gpu.Driver.close(device)
+    }
+}
