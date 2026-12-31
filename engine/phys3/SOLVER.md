@@ -254,6 +254,9 @@ Turning the normals of a carried contact with the bodies changed none of these n
 A step of 5,000 boxes goes through about 10 MB of data. The arithmetic is quick. The wait for memory is what costs, and all the more when other programs use the same cache. Most of the points below are about that.
 
 - **Eight at once.** Contacts whose bodies differ are solved together in lanes of eight, with SIMD. So is what each body needs before the solver and after it.
+- **Eight edge arcs.** A hull keeps the directions and neighbouring normals of eight edges together. The separating axis test rejects their arcs on the unit sphere together, then measures the survivors in their original order. Contact points and their identities stay the same. The table follows from the hull and is rebuilt when a saved hull is read.
+- **Eight soft joints.** Crowd joints have colours in which no two share a body, then lanes of eight within each colour. Their geometry and inverse masses are prepared before the warm pass and again after the bodies move, and reused while only speeds change. Exact trees keep their solver and its order. Loops stay on the scalar path, as does a joint for which all 64 colours are used. The order and rounding of the crowd change, so its recorded runs can end differently.
+- **Only sweep what can stop a body.** Without a kinematic body, only a bullet has anything to hit in the tree of moving bodies. The others skip that search. Fixed ground is still swept, and joined bodies still stop together.
 - **One plane, two numbers.** All points of a contact patch lie across its normal. The arm of a point is the arm of the middle and two lengths along the tangents, for both bodies. A push then takes two multiplications where it took twelve.
 - **Blocks.** Bodies are split by place into blocks of at most 320, which can be solved on different threads. Contacts between blocks and all joints wait for a sequential part, the seam. The split depends only on the bodies, so one thread and many give the same bits.
 - **A substep in one visit.** Without joints a block does both passes of a substep at once. The second pass finds the contacts in the cache of its core, and threads meet once in a substep and not three times.
@@ -291,4 +294,4 @@ Other programs on the same processor can double these times.
 - Christer Ericson, "Real-Time Collision Detection", 2005, for closest points on segments and triangles.
 - Andrew Kensler, "Tree Rotations for Improving Bounding Volume Hierarchies", 2008.
 
-Apart from the Solver2D page, which was read for this comparison, these are cited from memory. No library's source code was read or ported.
+Apart from the Solver2D page, which was read for this comparison, these are cited from memory. The physics sources of Bones were read for the later speed comparison. The lane solvers here follow this package's scalar formulas; no Bones code was copied.
