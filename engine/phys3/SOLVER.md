@@ -133,12 +133,24 @@ Contacts that neither bounce nor lie between two balls go through a loop of thei
 
 ## Characters
 
-A `Mover` is no body, so the solver has to be told what it weighs. Its weight used to be one blow a step, on whatever it stood on. A cube of 0.6 kg in the air then shot away under it by 22 m/s more in each step, and on the floor it was thrown up by nearly three metres.
+**A character on something loose is like a box of its mass, except that it does not tip over.** Everywhere else its stand-in is a wall, as it always was. Three other ways were tried before. All of the weight as one blow a step threw a light crate away at 22 m/s a step. A mass that falls and presses at one point, up and down only, had no momentum along the ground: a sled with somebody on it stopped in half the way, a small ball carried them off at 29 m/s, and a lift went through them at a ceiling.
 
-- **It falls and presses.** To the solver a character is a mass with a speed of its own along gravity. It pushes on the body like a contact in one direction, with at most its weight. On what stands the push settles at the whole weight. On what falls it settles at nothing, because the two fall together. It is remembered from step to step.
-- **Joints are solved again** when that push changes in a substep, or it would pull them open. A bridge that is cut falls like a free thing, with somebody on it too. With planks of 2 kg it gains 0.20 m/s in the first step and 0.16 in those that follow. Free fall is 0.16.
-- **Its stand-in is no wall for what carries it.** Others see a character as a kinematic body. A lift that rises 3 cm in a step ran into it from below, and with a motor for 2 m/s it went 1.4 m where it should go 4. What lies under the feet has no contact with the stand-in now. The walk takes the character along.
-- **A pile sleeps under a character** who stands still, and wakes when the character leaves.
+- **To the solver it is a body.** While a `Mover` stands on something dynamic, its stand-in is a dynamic body with its mass, which does not turn. It touches everything at its outline: both crates at an edge, the floor beside a button, the ceiling. So the weight is shared by itself, and what falls away under it falls freely.
+- **Its feet hold and its sides do not.** The friction under the feet is that of the steepest slope that it can stand on. At its sides there is none, or it would hang on walls.
+- **Its speed is that of what carries it.** It is kept from step to step, and that is its momentum. Its own steps are not in it. The walk adds them afterwards. When it lands, the speed of the fall is in it, so a landing is a blow. In that one step it counts for no more than what it lands on, as if it bent its knees. As a stiff box it makes a crate of 6 kg hop by 10 cm.
+- **It counts for at most a hundred times the mass under its feet.** A cube of 0.1 kg is pressed 10 cm flat otherwise, and 1.3 cm with that. With a mass of 0 it presses on nothing, and is still carried.
+- **In the air it is a wall again, but not for what rises to its feet.** Otherwise somebody of 80 kg who hops on a ship of 20 tons that rises stops it dead. The walk lands on it.
+- **Only the walk moves it.** `kick`, `add_force` and `set_velocity` do nothing to a stand-in, on loose ground as on the floor. If they did, a blast would throw somebody off a crate and leave the one beside it standing. Two characters stop each other and do not push. A push would go through the feet of the other one into the sled that carries both, and drive it on for ever.
+- **Whoever the game puts on other ground starts there afresh.** The speed of the old ground stays behind.
+
+| 80 kg | Before | Now | A box |
+|---|---|---|---|
+| Sled of 80 kg that starts with 6 m/s, way | 9.2 m | 18.3 m | 18.3 m |
+| Stand on a ball of 10 cm radius for 5 s | carried 12.7 m | 1.2 m | |
+| Lift of 50,000 N under a ceiling | goes through them | stops | stops |
+| Stand on the edge between two crates | changes ground 88 times in 5 s | never | |
+
+A pile sleeps under a character who stands still, and wakes when the character leaves.
 
 ## What has to hold whatever happens
 

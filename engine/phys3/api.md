@@ -683,7 +683,8 @@ pub fn Field.from_heights(heights: [f32], across: u64, cell: f32) -> Option<Fiel
 /// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
 ///
 /// It stands upright and does not turn. What falls on it lands on it, sensors and rays notice it, and other
-/// movers walk into it. It pushes bodies with at most `strength`, and nothing pushes it.
+/// movers walk into it. It pushes bodies with at most `strength`. What carries it takes it along, and nothing else moves it:
+/// `kick`, `add_force` and `set_velocity` do nothing to its `stand_in`. To throw somebody, as a blast does, set `velocity`.
 @derive(Copy, sack.Component)
 pub struct Mover {
     /// A capsule or a ball.
@@ -699,7 +700,9 @@ pub struct Mover {
     /// The most force it puts on a dynamic body in its way, in newtons. A person manages about 500, which
     /// slides a crate of 80 kg on wood.
     pub strength: f32 = 500.0
-    /// Kilograms. The body it stands on carries this weight. When nothing holds that body, the two fall together.
+    /// Kilograms. On something loose, such as a crate, a boat or a bridge, it is like a box of this mass that does not tip
+    /// over. It counts for at most a hundred times the mass of what is under its feet. With 0 it presses on nothing and is still
+    /// carried. Only a `solid` one weighs anything.
     pub mass: f32 = 80.0
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
@@ -715,8 +718,8 @@ pub struct Mover {
     pub ceiling: bool = false
     /// Written by the walk: the body it stands on, which carries it along.
     pub stands_on: Option<BodyId> = Option.None
-    /// Written by the walk: the kinematic body that others see in its place, while it is `solid`. Remove it
-    /// from the space together with the mover. In a world that happens by itself.
+    /// Written by the walk: the body that others see in its place, while it is `solid`. It is kinematic, and dynamic while
+    /// the mover stands on something loose. Remove it from the space together with the mover. In a world that happens by itself.
     pub stand_in: Option<BodyId> = Option.None
 }
 
@@ -725,6 +728,7 @@ pub fn Mover.of(shape: Shape) -> Mover
 
 /// How far the ground is below the place of a mover that stands on it. That place is the middle of its body, and the place of a
 /// character from a file is between its feet: `f.feet = m.feet()` puts a `figure.Figure` on the ground, also when it crouches.
+/// Something light that is loose carries it up to 8 mm deeper.
 pub fn Mover.feet(m: Mover) -> f32
 
 /// Moves a character that stands at `pos` by one step and answers where it is then. `pos` is the middle of
@@ -733,7 +737,7 @@ pub fn Mover.feet(m: Mover) -> f32
 /// It rides on what it stands on, slides along walls, climbs steps up to `step_up`, and pushes dynamic
 /// bodies out of its way. A mover that rises, because the game made it jump, leaves the ground.
 ///
-/// While it is `solid`, a kinematic body of the space stands where it stands, so that others see it.
+/// While it is `solid`, a body of the space stands where it stands, so that others see it. See `Mover.stand_in`.
 pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec3, dt: f32) -> math.Vec3
 
 /// Makes a mover lower or taller, with its feet where they are: 1.1 to crouch, 1.8 to stand up. Answers

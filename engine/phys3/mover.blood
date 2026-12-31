@@ -6,7 +6,8 @@ namespace phys3
 /// gravity to `velocity` while the mover is not `grounded`, so it decides how a jump feels.
 ///
 /// It stands upright and does not turn. What falls on it lands on it, sensors and rays notice it, and other
-/// movers walk into it. It pushes bodies with at most `strength`, and nothing pushes it.
+/// movers walk into it. It pushes bodies with at most `strength`. What carries it takes it along, and nothing else moves it:
+/// `kick`, `add_force` and `set_velocity` do nothing to its `stand_in`. To throw somebody, as a blast does, set `velocity`.
 @derive(Copy, sack.Component)
 pub struct Mover {
     /// A capsule or a ball.
@@ -22,7 +23,9 @@ pub struct Mover {
     /// The most force it puts on a dynamic body in its way, in newtons. A person manages about 500, which
     /// slides a crate of 80 kg on wood.
     pub strength: f32 = 500.0
-    /// Kilograms. The body it stands on carries this weight. When nothing holds that body, the two fall together.
+    /// Kilograms. On something loose, such as a crate, a boat or a bridge, it is like a box of this mass that does not tip
+    /// over. It counts for at most a hundred times the mass of what is under its feet. With 0 it presses on nothing and is still
+    /// carried. Only a `solid` one weighs anything.
     pub mass: f32 = 80.0
     pub layer: u32 = 1
     pub mask: u32 = 0xffff_ffff
@@ -38,8 +41,8 @@ pub struct Mover {
     pub ceiling: bool = false
     /// Written by the walk: the body it stands on, which carries it along.
     pub stands_on: Option<BodyId> = Option.None
-    /// Written by the walk: the kinematic body that others see in its place, while it is `solid`. Remove it
-    /// from the space together with the mover. In a world that happens by itself.
+    /// Written by the walk: the body that others see in its place, while it is `solid`. It is kinematic, and dynamic while
+    /// the mover stands on something loose. Remove it from the space together with the mover. In a world that happens by itself.
     pub stand_in: Option<BodyId> = Option.None
 }
 
@@ -51,6 +54,7 @@ priv const SKIN: f32 = 0.01
 
 /// How far the ground is below the place of a mover that stands on it. That place is the middle of its body, and the place of a
 /// character from a file is between its feet: `f.feet = m.feet()` puts a `figure.Figure` on the ground, also when it crouches.
+/// Something light that is loose carries it up to 8 mm deeper.
 pub fn Mover.feet(m: Mover) -> f32 { if rod_of(m.shape) is .Some((half, radius)) { half + radius + SKIN } else { 0.0 } }
 
 /// The half length and the radius of a mover's capsule.
@@ -68,7 +72,7 @@ priv fn rod_of(shape: Shape) -> Option<(f32, f32)> {
 /// It rides on what it stands on, slides along walls, climbs steps up to `step_up`, and pushes dynamic
 /// bodies out of its way. A mover that rises, because the game made it jump, leaves the ground.
 ///
-/// While it is `solid`, a kinematic body of the space stands where it stands, so that others see it.
+/// While it is `solid`, a body of the space stands where it stands, so that others see it. See `Mover.stand_in`.
 pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec3, dt: f32) -> math.Vec3 {
     let why = if !pos.is_finite() || !m.velocity.is_finite() { "its place or velocity is not a number" }
         else if !(dt >= 0.0) || !dt.is_finite() { "the seconds are not 0 or more" }
@@ -80,10 +84,95 @@ pub fn Space.walk(mut s: Space, mut m: Mover, pos: math.Vec3, dt: f32) -> math.V
     }
     // It must not run into its own stand-in.
     let mask = hide(mut s, m.stand_in, 0)
-    let end = if dt > 0.0 { walk_free(mut s, mut m, pos, dt) } else { pos }
+    let (falling, stood, put) = (m.velocity, m.stands_on, put_by_hand(s, m, pos))
+    let end = if dt > 0.0 { walk_free(mut s, mut m, pos, dt, put) } else { pos }
+    // Where it stands still on something loose the solver has the last word, or it would never come to rest.
+    if m.stand_in is .Some(id) && find_body(s, id) is .Some(i) && s.bodies[i].grip > 0.0 && size(s.pose(id).pos.sub(end)) < STILL { end = s.pose(id).pos }
     let _ = hide(mut s, m.stand_in, mask)
     show(mut s, mut m, end)
+    if dt > 0.0 { weigh_in(mut s, m, falling, stood, put) }
     end
+}
+
+/// A mover that ends this close to where the solver put it stands still, in metres.
+priv const STILL: f32 = 0.00002
+/// From which slope on its feet carry a character, as the cosine.
+priv const FEET: f32 = 0.5
+/// A character counts for at most this many times the mass of what is under its feet.
+priv const MOST_WEIGHT: f32 = 100.0
+/// And for at least this many kilograms, because the solver cannot carry nothing.
+priv const LEAST_WEIGHT: f32 = 0.001
+/// `BodyData.grip` of a character in the air.
+priv const AIRY: f32 = -1.0
+
+/// Tells the solver how a mover stands now. On something loose its stand-in is a body like any other, with its mass and
+/// without turning. So its weight is shared by all that it touches, it keeps its momentum, a lift stops when its head is at
+/// the ceiling, and what falls away under it falls freely. Elsewhere the stand-in is a wall. See `SOLVER.md`.
+///
+/// The velocity of that body is only what carries the mover. Its own steps are not in it. `falling` is the velocity with
+/// which it came, `stood` what it stood on before, and `put` says that the game has put it where it is.
+priv fn weigh_in(mut s: Space, m: Mover, falling: math.Vec3, stood: Option<BodyId>, put: bool) {
+    let .Some(id) = m.stand_in else { return }
+    let .Some(i) = find_body(s, id) else { return }
+    let loose = s.bodies[i].kind == .Dynamic
+    let below: Option<u64> = if m.stands_on is .Some(on) && find_body(s, on) is .Some(b) && s.bodies[b].kind == .Dynamic { .Some(b) } else { .None }
+    let .Some(b) = below else {
+        if loose { stand(mut s, i, 0.0, math.Vec3.ZERO, 0.0) }
+        s.bodies[i].grip = if m.grounded { 0.0 } else { AIRY }
+        return
+    }
+    // It lands with bent knees. As a stiff box it would throw a light crate up.
+    let mass = upper(lower(m.mass, if stood.is_none() { s.bodies[b].mass } else { MOST_WEIGHT * s.bodies[b].mass }), LEAST_WEIGHT)
+    let foot = s.pose(id).pos.sub(math.Vec3.new(0.0, reach_of(m.shape), 0.0))
+    let velocity = s.velocity(id)
+    // On other ground, to which the game has put it, the speed of the old one means nothing.
+    let fresh = !loose || stood.is_none() || (put && stood != m.stands_on)
+    if fresh {
+        velocity = s.velocity_at(body_id(s, b.to_u32()), foot)
+        // It lands, and into the ground that is a blow.
+        if stood.is_none() { velocity = plus(velocity, m.ground, lower(falling.sub(velocity).dot(m.ground), 0.0)) }
+    }
+    if fresh || s.bodies[i].mass != mass { stand(mut s, i, mass, velocity, upper(std.f32.tan(std.f32.clamp(m.steepest, 0.0, 1.5)), 1.0)) }
+}
+
+/// Makes a stand-in a body with this mass and speed, or a wall when `mass` is 0. It does not leave the space for that, as with
+/// `Space.change`, or every zone that it is in would report that it left and came back.
+priv fn stand(mut s: Space, i: u64, mass: f32, velocity: math.Vec3, grip: f32) {
+    wake_touching(mut s, i.to_u32())
+    wake_body(mut s, i.to_u32())
+    let weighs = mass > 0.0
+    s.bodies[i].kind = if weighs { .Dynamic } else { .Kinematic }
+    s.bodies[i].given_mass = if weighs { .Some(mass) } else { .None }
+    s.bodies[i].grip = grip
+    s.bodies[i].drag = 0.0
+    s.bodies[i].velocity = velocity
+    s.bodies[i].held_velocity = velocity
+    weigh_again(mut s, i.to_u32())
+    // A wall has no contacts with the level, and a body needs them.
+    let c = s.bodies[i].first
+    while c != NONE {
+        s.moved.push(c)
+        c = s.colliders[c.to_u64()].next
+    }
+}
+
+/// How far the feet of this outline are below its middle.
+priv fn reach_of(shape: Shape) -> f32 { if rod_of(shape) is .Some(r) { r.0 + r.1 } else { 0.0 } }
+
+/// Whether the game has put a mover to `pos` since its last walk: a respawn, a portal. It is not where that walk left it, and not where the
+/// step took it from there either. After a second walk in the same step it is where the first one left it.
+priv fn put_by_hand(s: Space, m: Mover, pos: math.Vec3) -> bool {
+    let .Some(id) = m.stand_in else { return false }
+    s.has(id) && size(s.pose(id).pos.sub(pos)) > 0.001 && took(s, m, pos).is_none()
+}
+
+/// How far the last step took a mover that stands on something loose, from `pos` on.
+priv fn took(s: Space, m: Mover, pos: math.Vec3) -> Option<math.Vec3> {
+    let .Some(id) = m.stand_in else { return .None }
+    let .Some(i) = find_body(s, id) else { return .None }
+    let b = s.bodies[i]
+    // Not when the game put it somewhere else, or walks twice after one step.
+    if b.grip > 0.0 && size(b.center.sub(b.moved).sub(pos)) < 0.001 { .Some(b.center.sub(pos)) } else { .None }
 }
 
 /// Makes a mover lower or taller, with its feet where they are: 1.1 to crouch, 1.8 to stand up. Answers
@@ -127,20 +216,14 @@ priv fn show(mut s: Space, mut m: Mover, pos: math.Vec3) {
     }
     let outline = Collider { shape: m.shape, layer: m.layer, mask: m.mask }
     let .Some(id) = there else {
-        m.stand_in = .Some(s.put(Body { kind: .Kinematic, upright: true }, outline, Pose { pos }))
-        ride_on(mut s, m)
+        let made = s.put(Body { kind: .Kinematic, upright: true }, outline, Pose { pos })
+        if find_body(s, made) is .Some(i) { s.bodies[i].walked = true }
+        m.stand_in = .Some(made)
         return
     }
     let list = s.colliders_of(id)
     if list.len() == 1 && !(s.collider(list[0]) is .Some(c) && c == outline) { s.change_collider(list[0], outline) }
     if s.pose(id).pos != pos { s.teleport(id, Pose { pos }) }
-    ride_on(mut s, m)
-}
-
-/// Tells the stand-in what carries it, see `underfoot`.
-priv fn ride_on(mut s: Space, m: Mover) {
-    let ground = if m.stands_on is .Some(on) && find_body(s, on) is .Some(b) { b.to_u32() } else { NO_GROUND }
-    if m.stand_in is .Some(id) && find_body(s, id) is .Some(i) { s.bodies[i].rides = ground }
 }
 
 /// One move of a character, while it works out where it ends.
@@ -156,7 +239,12 @@ priv struct Stroll {
     priv touched: Vec<Hit>
 }
 
-priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32) -> math.Vec3 {
+/// Whether body `b` is what a mover at `from` can stand on. Where the game puts it, only that takes it along.
+priv fn is_over(s: Space, w: Stroll, from: math.Vec3, b: BodyId) -> bool {
+    cast_probe(s, w.p, Pose.at(from), math.Vec3.new(0.0, -(w.follow + SKIN), 0.0), w.filter) is .Some(hit) && hit.body == b
+}
+
+priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32, put: bool) -> math.Vec3 {
     let (half, radius) = rod_of(m.shape) ?? (0.0, 0.0)
     let w = Stroll {
         p: Probe { core: [math.Vec3.new(0.0, -half, 0.0), math.Vec3.new(0.0, half, 0.0)], solid: Solid { kind: .Capsule, half: math.Vec3.new(0.0, half, 0.0), radius } }
@@ -164,12 +252,18 @@ priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32) -> math.
     }
     let wish = m.velocity
     let here = from
+    let rides = false
     // The ground moved in the step before this walk, so catch up with it.
-    if m.grounded && m.stands_on is .Some(b) && s.has(b) {
-        let carried = s.velocity_at(b, here.sub(math.Vec3.new(0.0, w.low + SKIN, 0.0))).scale(dt)
-        if carried != math.Vec3.ZERO { here = here.add(free_way(s, w.p, here, carried, w.filter)) }
+    if m.grounded && m.stands_on is .Some(b) && s.has(b) && (!put || is_over(s, w, from, b)) {
+        let taken = took(s, m, from)
+        rides = taken.is_some()
+        let carried = if taken is .Some(way) { way } else { s.velocity_at(b, here.sub(math.Vec3.new(0.0, w.low + SKIN, 0.0))).scale(dt) }
+        // Where the solver took it, it looked for all that is in the way already.
+        if carried != math.Vec3.ZERO { here = here.add(if rides { carried } else { free_way(s, w.p, here, carried, w.filter) }) }
     }
-    here = pushed_out(s, w.p, here, w.filter)
+    // The solver holds it a little deeper than the air under its feet, where something light carries it. Lifted out of that
+    // it would fall again, and tremble for ever.
+    here = pushed_out(s, w.p, here, w.filter, if rides { -SKIN } else { 0.0 })
     let start = here
     let jumps = wish.y > 0.0
     let walking = m.grounded && !jumps
@@ -202,7 +296,6 @@ priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32) -> math.
         here = slide(s, mut w, start, wish.scale(dt), false)
     }
     // Look for ground below. A walker follows it down a step, a faller has to reach it.
-    let stood_on = m.stands_on
     m.grounded = false
     m.stands_on = .None
     m.ground = math.Vec3.ZERO
@@ -211,7 +304,8 @@ priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32) -> math.
         let below = if walking { w.follow + SKIN } else { SKIN * 2.0 }
         if cast_probe(s, w.p, Pose.at(here), math.Vec3.new(0.0, -below, 0.0), w.filter) is .Some(hit) {
             if footing(s, w, here, hit) is .Some(normal) {
-                here = plus(here, math.Vec3.Y, SKIN - hit.distance)
+                // Where the solver holds it on something loose, it stands already.
+                if !rides || hit.distance > 1.5 * SKIN { here = plus(here, math.Vec3.Y, SKIN - hit.distance) }
                 m.grounded = true
                 m.stands_on = .Some(hit.body)
                 m.ground = normal
@@ -224,17 +318,6 @@ priv fn walk_free(mut s: Space, mut m: Mover, from: math.Vec3, dt: f32) -> math.
     for hit in w.touched {
         if hit.normal.y <= -w.flat { m.ceiling = true } else if hit.normal.y < w.flat { m.wall = hit.normal }
         lean(mut s, m, hit, wish, dt)
-    }
-    // Without the weight it stands otherwise, so it has to look again.
-    if stood_on is .Some(was) && m.stands_on != stood_on && find_body(s, was) is .Some(b) && s.bodies[b].kind == .Dynamic { wake_body(mut s, b.to_u32()) }
-    if m.stands_on is .Some(on) && find_body(s, on) is .Some(b) {
-        // A body that fell asleep under the character has found its rest. It wakes when somebody new comes.
-        let new = if stood_on is .Some(x) { x != on } else { true }
-        let weight = m.mass * size(s.gravity)
-        if s.bodies[b].kind == .Dynamic && (new || s.bodies[b].group == NONE) && weight > 0.0 && weight.is_finite() {
-            if s.bodies[b].group != NONE { wake_body(mut s, b.to_u32()) }
-            board(mut s, on, weight, here.sub(math.Vec3.new(0.0, w.low + SKIN, 0.0)).sub(s.bodies[b].center))
-        }
     }
     here
 }
@@ -334,8 +417,8 @@ priv fn along_walls(v: math.Vec3, walls: [math.Vec3], count: u64) -> math.Vec3 {
     math.Vec3.ZERO
 }
 
-/// Moves a capsule out of whatever moved into it.
-priv fn pushed_out(s: Space, p: Probe, from: math.Vec3, filter: Filter) -> math.Vec3 {
+/// Moves a capsule out of whatever moved into it, until the gap is `SKIN` and `more`.
+priv fn pushed_out(s: Space, p: Probe, from: math.Vec3, filter: Filter, more: f32) -> math.Vec3 {
     let at = from
     let spots: Vec<Spot> = []
     for _ in 0..4 {
@@ -350,13 +433,13 @@ priv fn pushed_out(s: Space, p: Probe, from: math.Vec3, filter: Filter) -> math.
                     rod_touches(s.lib, c, p, f, mut spots)
                     for x in spots {
                         let deeper = if worst is .Some(w) { x.gap < w.0 } else { true }
-                        if deeper && x.gap < SKIN * 0.5 { worst = .Some((x.gap, into_world(c.frame.axes, x.normal))) }
+                        if deeper && x.gap < SKIN * 0.5 + more { worst = .Some((x.gap, into_world(c.frame.axes, x.normal))) }
                     }
                 }
             }
         }
         let .Some(w) = worst else { break }
-        at = plus(at, w.1, SKIN - w.0)
+        at = plus(at, w.1, SKIN + more - w.0)
     }
     at
 }
