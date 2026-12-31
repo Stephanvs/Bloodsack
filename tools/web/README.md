@@ -14,13 +14,15 @@ to the page and game. Web Audio starts on the first key or pointer press and
 drops samples until then, so it cannot build a backlog before a gesture.
 File requests use fetch inside `assets/` and arrive as later-frame input.
 
-This is an experimental host milestone. `engine/web/simple2d.mjs` is a temporary
-WebGPU painter for shapes and colored placeholder sprites. Its HUD uses a
-separate transparent canvas. It does not implement `gpu.Driver`, load image
-art, render world text, lights or 3D, or play file-backed sound cues. Replacing
-this one boundary with the shared WebGPU driver is pending. Built-in sound
-cues and game-mixed samples already pass through Web Audio. Gamepad mapping
-is tested with simulated browser devices; physical gamepad hardware is unproven.
+`render.Flat` draws sprites, shapes, world text and the HUD through the shared
+`wgpu.Driver` and the engine's Slang/WGSL shaders. There is no separate browser
+painter. PNG/JPEG/WebP images load before the first frame when listed in the
+delivery, and later images load when first seen. Swarm's three PNGs are made
+from its existing procedural sprites by `examples/swarm/assets/make.py`.
+Built-in cues, file cues decoded by Web Audio, and game-mixed samples reach the
+audio context after a press. The current host draws unlit 2D; 2D lighting,
+3D and recovery after a lost GPU are not implemented. Physical gamepad
+hardware is unproven; its mapping is tested with simulated browser devices.
 
 ```
 node --test tools/web/host.test.mjs
@@ -36,7 +38,15 @@ the 180-frame recording, compares the complete state with the native fixture,
 and checks touch delivery, a fetched file, a stored save and audio activation.
 All test sound is muted. It writes `proof.png` and `proof.json` into the
 delivery. Startup measurements require the shared card turn when workers
-share a card; a functional proof alone is not a timing measurement.
+share a card; a functional proof alone is not a timing measurement. Set `EDGE`
+to the absolute path of Microsoft Edge or Chrome when it is elsewhere.
+`--gpu` also checks ordered uploads, distinct uniform snapshots and asynchronous
+packed readbacks. For the matching native picture fixtures, build
+`examples/web_picture_check` and pass `--pictures NATIVE_PNG_FOLDER`; the proof
+compares the loaded Swarm and full flat gallery against `swarm-direct3d12.png`
+and `flat-direct3d12.png`, allowing at most one pixel in a thousand over six
+levels per channel. The initial result was exact agreement on both 480x270
+pictures. Reusing the first uniform offset deliberately makes the GPU proof fail.
 
 Blood stays pinned to 0.0.27. The first fixture uses the unchanged `swarm.Swarm`,
 records 180 frames with movement, aiming, firing and pause, serializes and parses

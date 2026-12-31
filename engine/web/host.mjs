@@ -1,6 +1,6 @@
 // From Bones, Copyright (c) 2026 spacemandev, MIT
 // Browser event, gamepad and gesture-started audio patterns adapted behind sack's frame seam.
-import { Simple2D } from './simple2d.mjs';
+import { WebGPUHost } from './wgpu.mjs';
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 const mouse = ['MouseLeft', 'MouseMiddle', 'MouseRight'];
@@ -27,6 +27,8 @@ export class Host {
     this.canvas = canvas; this.name = name; this.renderer = renderer; this.muted = muted; this.storage = storage;
     this.queue = []; this.files = []; this.pads = new Map(); this.keys = new Set(); this.touches = new Map();
     this.problems = []; this.frames = 0; this.inputCount = 0; this.stopped = false; this.failed = false;
+    this.images = new Map();
+    this.sounds = new Map();
     this.storageKey = `bloodsack:${location.pathname}:${name}`; this.saved = new Map(); this.abort = new AbortController();
     try { this.storage = storage === undefined ? globalThis.localStorage : storage; for (const e of JSON.parse(this.storage?.getItem(this.storageKey) || '[]')) if (typeof e.key === 'string' && typeof e.text === 'string') this.saved.set(e.key, e.text); }
     catch (e) { this.problem(`could not read saves: ${e.message}`); }
@@ -38,13 +40,16 @@ export class Host {
     return { env: {
       sack_web_message: (kind, p, n) => {
         const text = this.text(p, n);
-        if (kind === 1) { this.renderer.draw(JSON.parse(text)); this.frames++; }
+        if (kind === 1) this.frames++;
         else if (kind === 2) this.save(JSON.parse(text));
         else if (kind === 3) void this.fetchFile(JSON.parse(text));
         else if (kind === 4) this.problem(text);
+        else if (kind === 5) void this.playFile(JSON.parse(text));
         else if (kind === 6) this.snapshot = JSON.parse(text);
+        else if (kind === 8) for (const path of JSON.parse(text)) void this.loadImage(path);
       },
       sack_web_samples: (p, n, channels, volume, pan, pitch) => this.samples(new Float32Array(this.exports.memory.buffer, p >>> 0, n >>> 0), channels, volume, pan, pitch),
+      ...this.renderer.imports(),
     } };
   }
   withBytes(values, fn) {
@@ -59,18 +64,36 @@ export class Host {
         return [p, bytes.length];
       });
       return fn(...ranges.flat());
-    } finally { if (!this.failed) for (const [p, n] of allocated) this.exports.blood_free(p, n); }
+    } catch (e) { this.failed = true; throw e; }
+    finally { if (!this.failed) for (const [p, n] of allocated) this.exports.blood_free(p, n); }
   }
   async load(url = './game.wasm', seed = 1n) {
-    this.renderer ||= await Simple2D.open(this.canvas);
+    this.renderer ||= await WebGPUHost.open(this.canvas, () => this.exports.memory);
     const response = await fetch(url, { signal: this.abort.signal });
     if (!response.ok) throw Error(`could not load ${url}: HTTP ${response.status}`);
     const bytes = await response.arrayBuffer(); this.wasmBytes = bytes.byteLength;
     const { instance } = await WebAssembly.instantiate(bytes, this.imports());
     this.exports = instance.exports; this.exports.__wasm_call_ctors?.();
-    this.id = this.withBytes([JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))], (p, n) => this.exports.sack_web_open(seed, p, n));
+    this.id = this.withBytes([JSON.stringify([...this.saved].map(([key, text]) => ({ key, text })))], (p, n) => this.exports.sack_web_open(seed, p, n, this.renderer.format === 'bgra8unorm-srgb' ? 5 : 3));
     if (!this.id) throw Error('could not start the game');
-    this.listen(); return this;
+    const list = await fetch('./images.json', { signal: this.abort.signal });
+    if (list.ok) await Promise.all((await list.json()).map(path => this.loadImage(path)));
+    this.listen(); this.ready = true; return this;
+  }
+  loadImage(path) {
+    if (this.images.has(path)) return this.images.get(path);
+    const loading = (async () => {
+      try {
+        const response = await fetch(assetURL(path, location.href), { signal: this.abort.signal });
+        if (!response.ok) throw Error(`HTTP ${response.status}`);
+        const image = await createImageBitmap(await response.blob(), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+        const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext('2d', { willReadFrequently: true });
+        context.drawImage(image, 0, 0); const rgba = context.getImageData(0, 0, image.width, image.height).data;
+        this.withBytes([path, rgba], (p, n, bytes, count) => { if (!this.exports.sack_web_image(this.id, p, n, image.width, image.height, bytes, count)) throw Error(`could not upload ${path}`); });
+        image.close();
+      } catch (e) { if (!this.stopped) this.problem(`could not load image ${path}: ${e.message}`); }
+    })();
+    this.images.set(path, loading); return loading;
   }
   save(entries) {
     for (const { key, text } of entries) this.saved.set(key, text);
@@ -153,16 +176,31 @@ export class Host {
     if (!this.gain) { this.gain = this.audio.createGain(); this.gain.gain.value = this.muted ? 0 : 1; this.gain.connect(this.audio.destination); }
     if (this.audio.state === 'suspended') await this.audio.resume();
   }
+  async playFile(cue) {
+    if (this.audio?.state !== 'running') return;
+    try {
+      if (!this.sounds.has(cue.path)) this.sounds.set(cue.path, (async () => {
+        const response = await fetch(assetURL(cue.path, location.href), { signal: this.abort.signal });
+        if (!response.ok) throw Error(`HTTP ${response.status}`);
+        return this.audio.decodeAudioData(await response.arrayBuffer());
+      })());
+      const buffer = await this.sounds.get(cue.path);
+      if (!this.stopped && this.audio.state === 'running') this.playBuffer(buffer, cue.volume, cue.pan, cue.pitch);
+    } catch (e) { if (!this.stopped) this.problem(`could not play ${cue.path}: ${e.message}`); }
+  }
   samples(values, channels, volume, pan, pitch) {
     if (this.audio?.state !== 'running' || !values.length) return;
     if (this.nextAudio > this.audio.currentTime + .25) return;
     const frames = Math.floor(values.length / channels), buffer = this.audio.createBuffer(channels, frames, 48000);
     for (let c = 0; c < channels; c++) { const to = buffer.getChannelData(c); for (let i = 0; i < frames; i++) to[i] = values[i * channels + c]; }
+    this.playBuffer(buffer, volume, pan, pitch, channels === 2);
+  }
+  playBuffer(buffer, volume, pan, pitch, stream = false) {
     const source = this.audio.createBufferSource(), gain = this.audio.createGain(), balance = this.audio.createStereoPanner();
     source.buffer = buffer; source.playbackRate.value = pitch; gain.gain.value = volume; balance.pan.value = pan;
     source.connect(gain); gain.connect(balance); balance.connect(this.gain);
-    const when = channels === 2 ? Math.max(this.audio.currentTime, this.nextAudio || 0) : this.audio.currentTime;
-    source.start(when); if (channels === 2) this.nextAudio = when + frames / 48000 / pitch;
+    const when = stream ? Math.max(this.audio.currentTime, this.nextAudio || 0) : this.audio.currentTime;
+    source.start(when); if (stream) this.nextAudio = when + buffer.duration / pitch;
     source.onended = () => { source.disconnect(); gain.disconnect(); balance.disconnect(); };
   }
   step(ns = 16666667n) {

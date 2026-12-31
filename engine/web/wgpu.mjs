@@ -28,8 +28,8 @@ export class WebGPUHost {
     const device = await adapter.requestDevice({ requiredFeatures: optional.filter(f => adapter.features.has(f)) });
     const host = new WebGPUHost();
     Object.assign(host, { canvas, adapter, device, memory, objects: new Map(), next: 0, errors: [], lost: false, opened: false, closed: false, stretchPipelines: new Map() });
-    host.context = canvas.getContext('webgpu'); host.format = navigator.gpu.getPreferredCanvasFormat();
-    host.context.configure({ device, format: host.format, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    host.context = canvas.getContext('webgpu'); const format = navigator.gpu.getPreferredCanvasFormat(); host.format = `${format}-srgb`;
+    host.context.configure({ device, format, viewFormats: [host.format], alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
     device.addEventListener('uncapturederror', e => host.fail(e.error.message));
     device.lost.then(info => { if (!host.closed) { host.lost = true; host.fail(`device lost: ${info.message}`); } });
     return host;
@@ -59,7 +59,7 @@ export class WebGPUHost {
     };
   }
   view(t, mip = 0, layer = 0, single = false) {
-    return t.texture.createView({ dimension: t.words[3] === 2 ? '3d' : single || t.words[3] === 0 ? '2d' : t.words[3] === 3 ? 'cube' : '2d-array', baseMipLevel: mip, mipLevelCount: single ? 1 : t.words[5] - mip, ...(t.words[3] === 2 ? {} : { baseArrayLayer: layer, arrayLayerCount: single ? 1 : t.words[4] }) });
+    return t.texture.createView({ format: formats[t.words[2]], dimension: t.words[3] === 2 ? '3d' : single || t.words[3] === 0 ? '2d' : t.words[3] === 3 ? 'cube' : '2d-array', baseMipLevel: mip, mipLevelCount: single ? 1 : t.words[5] - mip, ...(t.words[3] === 2 ? {} : { baseArrayLayer: layer, arrayLayerCount: single ? 1 : t.words[4] }) });
   }
   create(kind, words, data) {
     const w = Array.from(words), d = this.device;
@@ -112,9 +112,8 @@ export class WebGPUHost {
   acquire(id) {
     const surface = this.object(id, 7), { width, height } = this.canvas;
     if (!width || !height) return null;
-    if (surface.current) this.objects.delete(surface.current);
     const texture = this.context.getCurrentTexture(), format = formats.indexOf(this.format);
-    surface.current = this.keep(2, { texture, view: texture.createView(), words: [width,height,format,0,1,1,1,2], borrowed: true });
+    surface.current = this.keep(2, { texture, view: texture.createView({ format: this.format }), words: [width,height,format,0,1,1,1,2], borrowed: true });
     return [surface.current, width, height, format];
   }
   upload(bytes, usage) {

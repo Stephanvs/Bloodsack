@@ -15,7 +15,7 @@ sack build --web
 
 The commands work on Windows and Linux. [Build SDL once on Linux](../../docs/linux.md); `run` then opens a window and `pack` makes an executable with SDL linked into it. The pack still carries SDL's licence.
 
-`sack build --web` makes `build/web/NAME`, a folder for any static HTTP server. It discovers the game's world and writes the browser exports in a copied workspace. Game source stays unchanged. `sack build examples/swarm --web --out build/site` selects an example and another output folder. Browser support is copied from the engine when needed. The current experimental painter uses shapes and placeholder sprites; see [browser support and its proof](../web/README.md).
+`sack build --web` makes `build/web/NAME`, a folder for any static HTTP server. It discovers the game's world and writes the browser exports in a copied workspace. Game source stays unchanged. `sack build examples/swarm --web --out build/site` selects an example and another output folder. Browser support is copied from the engine when needed. The engine's 2D painter and shaders run through the shared WebGPU driver; see [browser support and its proof](../web/README.md).
 
 ## Is the game in order?
 

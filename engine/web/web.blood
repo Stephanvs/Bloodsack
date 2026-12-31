@@ -12,6 +12,8 @@ priv struct Session<G> {
     events: Vec<sack.InputEvent> = []
     files: Vec<sack.File> = []
     heard: sack.HeardAs = sack.HeardAs.new()
+    driver: u64 = 0
+    painter: u64 = 0
 }
 
 /// An event from the page. Coordinates are canvas pixels, and pad numbers count from one.
@@ -54,10 +56,25 @@ pub fn input(events: Vec<Event>) -> Vec<sack.InputEvent> fails { std.Malformed }
 }
 
 /// Starts a game with the page's saved entries. The opaque handle belongs to this wasm instance.
-pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8]) -> u64 {
+pub fn open<G: sack.Game + sack.World + std.Storable>(seed: u64, saves: [u8], driver: u64, format: u32) -> u64 needs { Browser, gpu.Driver, wgpu.Host } {
     let entries = std.json.decode<Vec<sack.SaveEntry>>(std.text.from_utf8_slice(saves) ?? "[]") ?? []
     let game = sack.headless<G>(seed: seed, saves: entries)
-    match std.hot.try_box_new(Session { game }) { .Ok(id) => id, .Err(_) => 0 }
+    let painter = painter_open(format) catch { e => {
+        Browser.message(4, std.bytes.of_str(e.text()))
+        return 0
+    } }
+    match std.hot.try_box_new(Session { game, driver, painter }) {
+        .Ok(id) => id
+        .Err(_) => {
+            painter_close(painter)
+            0
+        }
+    }
+}
+
+/// The kept driver state for an export to provide before it calls this host.
+pub fn driver<G: sack.Game + sack.World + std.Storable>(id: u64) -> u64 {
+    std.hot.try_with_box_mut<Session<G>, u64>(id) { mut s => s.driver } ?? 0
 }
 
 /// Queues a batch of input for the next frame. 0 refuses the entire batch, 1 accepts it.
@@ -81,11 +98,12 @@ pub fn file<G: sack.Game + sack.World + std.Storable>(id: u64, path: [u8], baked
 }
 
 /// Advances and presents one frame. 0 is an invalid handle, 1 continues, 2 ends the game.
-pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser } {
+pub fn frame<G: sack.Game + sack.World + std.Storable>(id: u64, ns: u64, width: f32, height: f32) -> u32 needs { Browser, gpu.Driver } {
     let .Some(s) = std.hot.try_box_take<Session<G>>(id) else { return 0 }
     s.game.cx.recycle(mut s.game.scene)
     let incoming = sack.FrameIn { elapsed_ns: ns, view: math.Vec2.new(width, height), events: std.mem.take(mut s.events), files: std.mem.take(mut s.files) }
     let out = sack.advance(mut s.game.world, mut s.game.cx, incoming)
+    painter_draw(s.painter, out.scene) catch { e => Browser.message(4, std.bytes.of_str(e.text())) }
     present(mut s.heard, out)
     s.game.scene = out.scene
     let code: u32 = if out.last { 2 } else { 1 }
@@ -102,13 +120,21 @@ pub fn inspect<G: sack.Game + sack.World + std.Storable>(id: u64) -> u32 needs {
 }
 
 /// Releases this game's world. Call before discarding an instance that has not trapped.
-pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool { std.hot.try_box_drop<Session<G>>(id) }
+pub fn close<G: sack.Game + sack.World + std.Storable>(id: u64) -> bool needs { gpu.Driver } {
+    let .Some(s) = std.hot.try_box_into_inner<Session<G>>(id) else { return false }
+    painter_close(s.painter)
+    true
+}
 
 @derive(std.Json)
 priv struct Want { path: str, baked: str, look: bool }
+@derive(std.Json)
+priv struct Sound { path: str, volume: f32, pan: f32, pitch: f32 }
 
 fn present(mut heard: sack.HeardAs, out: sack.FrameOut) needs { Browser } {
-    Browser.message(1, std.bytes.of_str(picture(out.scene)))
+    Browser.message(1, [])
+    let images: Vec<str> = [image.path.clone() for image in out.scene.images]
+    Browser.message(8, std.bytes.of_str(std.json.encode(images)))
     if !out.saves.is_empty() { Browser.message(2, std.bytes.of_str(std.json.encode(out.saves))) }
     for w in out.wants { Browser.message(3, std.bytes.of_str(std.json.encode(Want { path: w.path.clone(), baked: w.baked.clone(), look: w.look }))) }
     for p in out.problems { Browser.message(4, std.bytes.of_str("$p")) }
@@ -119,32 +145,7 @@ fn present(mut heard: sack.HeardAs, out: sack.FrameOut) needs { Browser } {
         if sack.make_sound(cue.sound) is .Some(samples) {
             Browser.samples(samples, 1, cue.volume * heard.effects_at(1.0), cue.pan, cue.pitch)
         } else {
-            Browser.message(4, std.bytes.of_str("web: sound `${cue.sound.path}` is not loaded"))
+            Browser.message(5, std.bytes.of_str(std.json.encode(Sound { path: cue.sound.path.clone(), volume: cue.volume * heard.effects_at(1.0), pan: cue.pan, pitch: cue.pitch })))
         }
     }
-}
-
-// The temporary 2D painter has one JSON boundary. Replacing it leaves input, files and game state alone.
-@derive(std.Json)
-priv struct Paint { kind: str, image: str = "", x: f32, y: f32, w: f32, h: f32, angle: f32, color: Vec<f32> }
-@derive(std.Json)
-priv struct Label { text: str, anchor: str, size: f32, color: Vec<f32> }
-@derive(std.Json)
-priv struct Picture { background: Vec<f32>, draws: Vec<Paint>, labels: Vec<Label> }
-
-fn rgba(c: sack.Color) -> Vec<f32> { [c.r, c.g, c.b, c.a] }
-fn picture(scene: sack.Scene) -> str {
-    let draws: Vec<Paint> = []
-    for d in scene.draws2 {
-        let p = scene.camera.to_view(d.pos)
-        let (kind, image, half): (str, str, math.Vec2) = match d.look {
-            .Image(i) => ("image", scene.images[i.to_u64()].path.clone(), math.Vec2.new(16.0, 16.0))
-            .Shape(s) => (if s.round { "circle" } else { "rect" }, "", s.half)
-            .Text(_) => { continue }
-        }
-        draws.push(Paint { kind, image, x: p.x, y: p.y, w: half.x * 2.0 * d.scale.x * scene.camera.zoom, h: half.y * 2.0 * d.scale.y * scene.camera.zoom, angle: 0.0 - d.rotation, color: rgba(d.color) })
-    }
-    let labels: Vec<Label> = []
-    for l in scene.ui.labels { labels.push(Label { text: l.text.clone(), anchor: "${l.how.at}", size: l.how.size, color: rgba(l.how.color) }) }
-    std.json.encode(Picture { background: rgba(scene.background), draws, labels })
 }

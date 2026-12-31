@@ -13,6 +13,8 @@ assert(delivery && state, 'usage: node tools/web/prove.mjs DELIVERY NATIVE_STATE
 const root = resolve(delivery), expected = JSON.parse(readFileSync(state, 'utf8').split('\n')[0]);
 const samples = Number(sampleArg); assert(Number.isInteger(samples) && samples > 0 && samples <= 10);
 const graphicsProof = process.argv.includes('--gpu');
+const picturesAt = process.argv.indexOf('--pictures');
+const expectedPictures = picturesAt < 0 ? null : process.argv[picturesAt + 1];
 const executable = process.env.EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 if (!existsSync(executable)) throw Error('Headless browser not found. Set EDGE to the absolute path of Microsoft Edge or Chrome.');
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json' };
@@ -20,6 +22,10 @@ let download = 0;
 const server = createServer((req, res) => {
   try {
     if (new URL(req.url, 'http://localhost').pathname === '/assets/proof.txt') { res.writeHead(200).end('fetch works\n'); return; }
+    if (new URL(req.url, 'http://localhost').pathname === '/assets/proof.wav') {
+      const wav=Buffer.alloc(76);wav.write('RIFF');wav.writeUInt32LE(68,4);wav.write('WAVEfmt ',8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(48000,24);wav.writeUInt32LE(96000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write('data',36);wav.writeUInt32LE(32,40);
+      res.writeHead(200,{'Content-Type':'audio/wav'}).end(wav);return;
+    }
     if (new URL(req.url, 'http://localhost').pathname === '/__test/wgpu-proof.mjs') { res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(readFileSync(new URL('./wgpu-proof.mjs', import.meta.url))); return; }
     const url = new URL(req.url, 'http://localhost'), name = decodeURIComponent(url.pathname) === '/' ? 'index.html' : decodeURIComponent(url.pathname).slice(1), path = resolve(root, name);
     if (!path.startsWith(root + sep)) { res.writeHead(403).end(); return; }
@@ -48,24 +54,28 @@ class CDP {
     });
   }
   async evaluate(expression) {
-    const r = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    let r;
+    try { r = await this.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); }
+    catch(e) { throw Error(`${e.message}: ${expression.slice(0,180)}`); }
     if (r.exceptionDetails) throw Error(JSON.stringify(r.exceptionDetails));
     return r.result.value;
   }
 }
 
 // Decode Chrome's RGB/RGBA PNG, so a clear canvas cannot pass as a first picture.
-function pixel(png, x, y) {
+function decodePNG(png) {
   let at = 8, w, h, channels, parts = [];
   while (at < png.length) { const n = png.readUInt32BE(at), type = png.toString('ascii', at + 4, at + 8), b = png.subarray(at + 8, at + 8 + n); if (type === 'IHDR') { w = b.readUInt32BE(0); h = b.readUInt32BE(4); assert.equal(b[8], 8); channels = b[9] === 6 ? 4 : b[9] === 2 ? 3 : 0; assert(channels); } if (type === 'IDAT') parts.push(b); at += n + 12; }
-  assert(x < w && y < h); const raw = inflateSync(Buffer.concat(parts)), stride = w * channels; let prior = Buffer.alloc(stride), offset = 0;
+  const raw = inflateSync(Buffer.concat(parts)), stride = w * channels, pixels = Buffer.alloc(w * h * 4); let prior = Buffer.alloc(stride), offset = 0;
   const paeth = (a, b, c) => { const p = a + b - c, aa = Math.abs(p - a), bb = Math.abs(p - b), cc = Math.abs(p - c); return aa <= bb && aa <= cc ? a : bb <= cc ? b : c; };
-  for (let row = 0; row <= y; row++) { const filter = raw[offset++], current = Buffer.from(raw.subarray(offset, offset + stride)); offset += stride;
+  for (let row = 0; row < h; row++) { const filter = raw[offset++], current = Buffer.from(raw.subarray(offset, offset + stride)); offset += stride;
     for (let i = 0; i < stride; i++) { const a = i >= channels ? current[i - channels] : 0, b = prior[i], c = i >= channels ? prior[i - channels] : 0; const add = filter === 0 ? 0 : filter === 1 ? a : filter === 2 ? b : filter === 3 ? (a + b) >> 1 : paeth(a, b, c); current[i] = (current[i] + add) & 255; }
     prior = current;
+    for (let x = 0; x < w; x++) { const to = (row * w + x) * 4; pixels[to] = current[x * channels]; pixels[to + 1] = current[x * channels + 1]; pixels[to + 2] = current[x * channels + 2]; pixels[to + 3] = channels === 4 ? current[x * channels + 3] : 255; }
   }
-  return [...prior.subarray(x * channels, x * channels + 3)];
+  return { width:w, height:h, pixels };
 }
+function pixel(png, x, y) { const image = decodePNG(png); assert(x < image.width && y < image.height); return [...image.pixels.subarray((y * image.width + x) * 4, (y * image.width + x) * 4 + 3)]; }
 
 const results = [];
 try {
@@ -84,7 +94,7 @@ try {
       await cdp.call('Runtime.enable'); await cdp.call('Page.enable');
       await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
       await cdp.call('Page.navigate', { url: `${base}?manual&mute&seed=73` });
-      await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+15000;const check=()=>window.sack?.id?resolve(true):Date.now()>end?reject(Error(document.querySelector('#status')?.textContent)):setTimeout(check,20);check()})`);
+      await cdp.evaluate(`new Promise((resolve,reject)=>{const end=Date.now()+14000;const check=()=>window.sack?.ready?resolve(true):Date.now()>end?reject(Error(document.querySelector('#status')?.textContent)):setTimeout(check,20);check()})`);
       const key = (type, code, key) => cdp.call('Input.dispatchKeyEvent', { type, code, key, windowsVirtualKeyCode: key.length === 1 ? key.toUpperCase().charCodeAt(0) : 27 });
       await key('keyDown', 'KeyD', 'd');
       await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 700, y: 360, button: 'left', clickCount: 1 });
@@ -92,7 +102,12 @@ try {
       await cdp.evaluate('sack.renderer.firstPicture');
       await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
       const png = Buffer.from((await cdp.call('Page.captureScreenshot', { format: 'png' })).data, 'base64');
-      const color = pixel(png, 640, 360); assert(color[0] > 100 && color[1] > 100, `no sprite in first picture: ${color}`);
+      const color = pixel(png, 640, 360);
+      if (!(color[0] > 100 && color[1] > 100)) {
+        writeFileSync(join(root, 'failed.png'), png);
+        const diagnostics = await cdp.evaluate('({problems:sack.problems,gpu:sack.renderer.errors,images:[...sack.images.keys()]})');
+        assert.fail(`no sprite in first picture: ${color}; ${JSON.stringify(diagnostics)}`);
+      }
       if (!sample) writeFileSync(join(root, 'proof.png'), png);
       const pictureDownload = download - beforeBytes;
       for (let i = 1; i < 180; i++) {
@@ -103,6 +118,8 @@ try {
       }
       const snapshot = await cdp.evaluate('sack.inspect()'); assert.deepEqual(snapshot, expected, 'browser replay differs from native state');
       assert.equal(await cdp.evaluate('sack.audio.state'), 'running', 'first key did not start Web Audio');
+      await cdp.evaluate("sack.playFile({path:'proof.wav',volume:1,pan:0,pitch:1})");
+      assert(await cdp.evaluate("sack.sounds.get('proof.wav').then(b=>b.length>0)"),'file sound did not decode');
       await cdp.call('Emulation.setTouchEmulationEnabled', { enabled: true });
       await cdp.call('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 100, y: 200, id: 7 }] });
       assert(await cdp.evaluate("sack.queue.some(x=>x.kind==='touchstart')"), 'touch did not arrive');
@@ -113,6 +130,25 @@ try {
       const measured = await cdp.evaluate('({firstPictureMs:sack.renderer.firstPictureMs,frames:sack.frames,inputCount:sack.inputCount,problems:sack.problems,gpuErrors:sack.renderer.errors,wasmBytes:sack.wasmBytes})');
       assert.deepEqual(measured.problems, []); assert.deepEqual(measured.gpuErrors, []); assert.deepEqual(cdp.errors, []);
       if (graphicsProof) measured.bridge = await cdp.evaluate("import('/__test/wgpu-proof.mjs').then(m=>m.prove())");
+      if (expectedPictures) {
+        measured.pictures = [];
+        await cdp.call('Emulation.setDeviceMetricsOverride', { width:480, height:270, deviceScaleFactor:1, mobile:false });
+        await cdp.evaluate("sack.canvas.width=480; sack.canvas.height=270; document.querySelector('#status').style.display='none'");
+        for (const [which, name] of [[0,'swarm'],[1,'flat']]) {
+          assert.equal(await cdp.evaluate(`sack.exports.sack_web_fixture(sack.id,${which})`), 1);
+          await cdp.evaluate('sack.renderer.device.queue.onSubmittedWorkDone()');
+          await cdp.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+          const bytes = Buffer.from((await cdp.call('Page.captureScreenshot',{format:'png'})).data,'base64');
+          const got = decodePNG(bytes), want = decodePNG(readFileSync(join(expectedPictures,`${name}-direct3d12.png`)));
+          assert.equal(got.width,want.width); assert.equal(got.height,want.height);
+          let mismatched=0,maxDelta=0;
+          for(let pixel=0;pixel<want.width*want.height;pixel++){let delta=0;for(let channel=0;channel<4;channel++)delta=Math.max(delta,Math.abs(want.pixels[pixel*4+channel]-got.pixels[pixel*4+channel]));maxDelta=Math.max(maxDelta,delta);if(delta>6)mismatched++;}
+          writeFileSync(join(root,`${name}-edge.png`),bytes);
+          measured.pictures.push({name,mismatched,maxDelta,pixels:want.width*want.height});
+          assert(mismatched*1000<=want.width*want.height,`${name}: ${mismatched} pixels differ by more than 6, max ${maxDelta}`);
+        }
+        assert.deepEqual(await cdp.evaluate('sack.renderer.errors'),[]);
+      }
       results.push({ ...measured, downloadBytes: pictureDownload, sample: sample + 1 });
       await cdp.evaluate('sack.close()');
     } finally {
