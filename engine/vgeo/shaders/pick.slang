@@ -54,14 +54,14 @@ bool consider(uint instance, uint cluster, bool can_bend)
     made_by = stretched(inside, instance, made_by);
     coarser = stretched(inside, instance, coarser);
     bounds = stretched(inside, instance, bounds);
-    bool wants_finer = finer != NO_PAGE && !fits(v, reach, parallel, made_by, error);
+    bool wants_finer = finer != NO_PAGE && !enough(inside, frame, instance, v, reach, made_by, error, 0);
     // A cluster that is not loaded is only asked for, when it is the one that everything loaded would
     // show. The coarser clusters it would replace stand in meanwhile.
     if (wants_finer && (slot == NONE || paging[finer] != NONE)) return false;
-    if (above < INFINITE && fits(v, reach, parallel, coarser, above)) return false;
+    if (above < INFINITE && enough(inside, frame, instance, v, reach, coarser, above, 0)) return false;
 
     // `Packed.is_visible`.
-    if (!frames(v, frame.choice, bounds)) { note(2); return false; }
+    if (!looked_at(inside, frame, instance, v, bounds)) { note(2); return false; }
     // `View.is_blending`. A cluster that does not blend yet has a narrower cone.
     uint code = records[at + 14] >> 29;
     float start = min(BLEND_STARTS[code], frame.choice.reach.z);
@@ -69,8 +69,8 @@ bool consider(uint instance, uint cluster, bool can_bend)
     precise float early = above * share;
     bool blends = above < INFINITE && share < 1 && fits(v, reach, parallel, coarser, early);
     uint cone = blends ? records[at + 14] : paging[frame.count.z + frame.more.x + cluster];
-    // A cut-out surface shows both sides, and joints turn normals out of the cone.
-    if (!cut && !bends && behind(v, parallel, rest, cone, inside[instance * INSIDE_ROWS + 19].xyz)) { note(3); return false; }
+    // A cut-out surface shows both sides, and joints turn normals out of the cone. A map of the sun has both sides too.
+    if (!cut && !bends && !has(frame, IS_MAP) && behind(v, parallel, rest, cone, inside[instance * INSIDE_ROWS + 19].xyz)) { note(3); return false; }
     if (step.late != 0) {
         if (hides(pyramid, frame, v, frame.choice, bounds)) { note(4); return false; }
     } else if (has(frame, HAS_HISTORY)) {

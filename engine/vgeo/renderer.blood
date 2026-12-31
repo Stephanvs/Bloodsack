@@ -23,6 +23,8 @@ pub linear struct Renderer {
     /// What there is to draw. Change it at any time between two frames.
     pub scene: Scene
     pub geometry: Geometry
+    /// Memory for this frame's uploads.
+    pub staging: gpu.Staging
     pub kernels: Kernels
     pub lists: Lists
     /// The visibility buffer. A pixel holds `(entry + 1) * 128 + triangle`, and 0 where nothing is.
@@ -62,7 +64,7 @@ pub fn Renderer.open(mut device: gpu.Gpu, how: Options = Options {}) -> Renderer
     let ids = gpu.TextureUse { target: true, compute_read_write: true }
     let uses = gpu.TextureUse { sampled: true, target: true }
     Renderer {
-        scene: Scene {}, geometry: Geometry.open(mut device, how.pool_bytes, how.page_bytes_per_frame)?, kernels: Kernels.open(mut device)?, lists: move lists
+        scene: Scene {}, geometry: Geometry.open(mut device, how.pool_bytes, how.page_bytes_per_frame)?, staging: device.staging(STAGING_BYTES)?, kernels: Kernels.open(mut device)?, lists: move lists
         ids: device.texture(gpu.TextureSpec { width: how.width, height: how.height, format: .R32Uint, uses: ids })?
         depth: device.texture(gpu.TextureSpec { width: how.width, height: how.height, format: .Depth32, uses })?
         surface: Surface.open(mut device, how.width, how.height)?
@@ -75,11 +77,11 @@ pub fn Renderer.open(mut device: gpu.Gpu, how: Options = Options {}) -> Renderer
 /// Frees what `Gpu.close` does not. A game that kept this while the graphics card was lost closes it with the GPU that
 /// it has now, and opens another one there.
 pub fn Renderer.close(move r: Renderer, device: gpu.Gpu) needs { gpu.Driver } {
-    let Renderer { geometry, reading, ahead, .. } = move r
+    let Renderer { staging, reading, ahead, .. } = move r
     let Ahead { reading: other, .. } = move ahead
     forget(device, move reading)
     forget(device, move other)
-    geometry.close(device)
+    device.release_staging(move staging)
 }
 
 /// Adds the textures for some materials and returns their number for `MaterialSpec.set`.
@@ -94,11 +96,11 @@ pub fn Renderer.draw(mut r: Renderer, mut device: gpu.Gpu, mut c: gpu.Commands, 
     if camera.depth is .Forward { .. } { fail cannot("draw the scene", "its camera has the depth of a shadow map. Use Camera.looking here, and draw_shadow for Camera.sun") }
     if !r.by_hand { r.listen(device)? }
     let requests = std.mem.replace(mut r.requests, [])
-    r.geometry.update(mut device, mut c, mut r.scene, requests)?
+    r.geometry.update(mut device, mut c, mut r.staging, mut r.scene, requests)?
     let open = r.draw_hidden || r.choose_for is .Some(_)
     if r.geometry.sets.to_u64() > r.sets.len() { fail cannot("draw the scene", "a material names texture set ${r.geometry.sets - 1}, and the renderer has ${r.sets.len()}. Call Renderer.add_textures first") }
     let history = r.pyramid_holds_last && !open
-    let f = r.lists.frame(mut device, mut c, mut r.geometry, r.scene, camera, before: r.before, history: history, choose_for: r.choose_for, clear_requests: r.clear, count_work: r.count_work)?
+    let f = r.lists.frame(mut device, mut c, mut r.staging, r.geometry, r.scene, camera, before: r.before, history: history, choose_for: r.choose_for, clear_requests: r.clear, count_work: r.count_work)?
     begin(r.kernels, r.lists, r.geometry, f, mut c)
     select(r.kernels, r.lists, r.geometry, f, mut c, .Early)
     let pass = c.render([gpu.ColorTarget { texture: r.ids, clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .Some(gpu.DepthTarget { texture: r.depth, clear: .Some(0.0), keep: true }))
@@ -146,8 +148,8 @@ pub fn ShadowMap.open(mut device: gpu.Gpu, size: u32, capacity: Capacity = Capac
 /// camera with a forward depth, such as `Camera.sun`. Call it after `draw`, which loads the scene.
 pub fn Renderer.draw_shadow(mut r: Renderer, mut device: gpu.Gpu, mut c: gpu.Commands, mut map: ShadowMap, sun: Camera) needs { gpu.Driver } fails { gpu.Error } {
     if sun.depth is .Reversed { fail cannot("draw a shadow map", "its camera has reversed depth. Use Camera.sun, or set Camera.depth to .Forward with a near and a far side") }
-    if r.geometry.is_behind(r.scene) { r.geometry.update(mut device, mut c, mut r.scene, [])? }
-    let f = map.lists.frame(mut device, mut c, mut r.geometry, r.scene, sun)?
+    if r.geometry.is_behind(r.scene) { r.geometry.update(mut device, mut c, mut r.staging, mut r.scene, [])? }
+    let f = map.lists.frame(mut device, mut c, mut r.staging, r.geometry, r.scene, sun)?
     begin(r.kernels, map.lists, r.geometry, f, mut c)
     select(r.kernels, map.lists, r.geometry, f, mut c, .Early)
     let pass = c.render([], .Some(gpu.DepthTarget { texture: map.depth, clear: .Some(1.0), keep: true }))
@@ -219,7 +221,7 @@ priv fn Renderer.look(mut r: Renderer, mut device: gpu.Gpu, mut c: gpu.Commands,
     let next = after(r.pace, camera, (r.look_ahead * (r.ahead.count % 2 + 1)).to_f32() * 0.5)
     r.ahead.count += 1
     r.ahead.rest = ASK_EVERY
-    let f = r.ahead.lists.frame(mut device, mut c, mut r.geometry, r.scene, next, clear_requests: true)?
+    let f = r.ahead.lists.frame(mut device, mut c, mut r.staging, r.geometry, r.scene, next, clear_requests: true)?
     begin(r.kernels, r.ahead.lists, r.geometry, f, mut c)
     select(r.kernels, r.ahead.lists, r.geometry, f, mut c, .Early)
     r.ahead.state = .Asked
@@ -234,7 +236,7 @@ pub fn Renderer.page_bytes_per_frame(r: Renderer) -> u64 { r.geometry.page_bytes
 /// Loads every page that fits, at once. Tools and tests use it.
 pub fn Renderer.load_everything(mut r: Renderer, mut device: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error } {
     let c = device.commands()?
-    let done = try r.geometry.load_everything(mut device, mut c, mut r.scene)
+    let done = try r.geometry.load_everything(mut device, mut c, mut r.staging, mut r.scene)
     c.submit()?
     if done is .Err(e) { fail e.clone() }
 }

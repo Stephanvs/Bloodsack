@@ -3,6 +3,7 @@
 // of its lamps, the brighter the more often, and asks for a place on it. What it writes is the share of the light of all
 // these lamps that arrives: Heitz, Hill and McGuire, "Combining Analytic Direct Illumination and Stochastic Shadows", 2018.
 #include "shade_cast.slangh"
+#include "geometry.slangh"
 
 COMPUTE_FRAME;
 struct Mine
@@ -154,7 +155,7 @@ void shade_rays_cs(uint3 id : SV_DispatchThreadID)
     // How likely this lamp was, in all three ways together. One lamp stands for all, as much more as it is drawn less often.
     float likely = ways.y * own / t.weight + ways.z / t.drawn + (is_fresh(steps, pick) || was_known ? ways.x * own / max(t.weight_known, 1e-20) : 0);
     float2 r = even_two(pixel, turn);
-    float3 from_ = leave(p, n, d);
+    float3 from_ = leave(p, n, max(d, geometry_error(frame, half_surface.SampleLevel(at, 0)) / 0.0005));
     Ray q = ray_to(from_, place_on(l, from_, s.normal, r));
     // It ends as near to the lamp as the near side of a shadow map.
     q.far = min(q.far, 1 - 0.02 / max(length(q.way), 0.021));

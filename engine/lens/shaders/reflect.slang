@@ -42,8 +42,8 @@ float4 reflect_fs(Cover i) : SV_Target
     float3 toward = normalize(lerp(reflect(-view, n), n, s.roughness * s.roughness * 0.5));
     // What smooth things mirror in `ambient` now: the sky, or in a room what a layer found there. To take out the whole sky in a
     // room would leave less than no light.
-    float3 there = mine.strength.y > 0 ? mirrored.SampleLevel(i.uv, 0).rgb : sharp_light(environment, toward, s.roughness) * frame.expose.x * g.w;
-    float3 change = reflect_around(s, 0, 1) * (seen.rgb * g.w - there * seen.a) * mine.strength.x;
+    float3 there = mine.strength.y > 0 ? mirrored.SampleLevel(i.uv, 0).rgb : sharp_light(environment, toward, s.roughness) * frame.expose.x * surface_occlusion(g);
+    float3 change = reflect_around(s, 0, 1) * (seen.rgb * surface_occlusion(g) - there * seen.a) * mine.strength.x;
     // Adding multiplies by the alpha here, and leaves the key of the thing in `ambient.a` alone.
     return float4(clamp(change, -60000, 60000), 1);
 }

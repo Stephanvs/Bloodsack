@@ -18,7 +18,10 @@ Out corner(uint4 entry, uint index, bool bends)
     Source s = open_cluster(pages, entry.z, blend_in(entry.x), bends);
     if (tri >= ((s.head >> 8) & 255)) return o; // the rest of the 128 have no area
     uint at = instance_in(entry.x) * INSIDE_ROWS + 8;
-    float4 p = float4(steps_of(pages, joints, s, corners_of(pages, entry.z, tri)[index % 3], asuint(inside[at + 10].w), inside[at + 8].y), 1);
+    // A mirrored copy takes the corners the other way around, so its front stays its front.
+    uint which = index % 3;
+    if ((asuint(inside[at + 8].z) & MIRRORED) != 0) which = (3 - which) % 3;
+    float4 p = float4(steps_of(pages, joints, s, corners_of(pages, entry.z, tri)[which], asuint(inside[at + 10].w), inside[at + 8].y), 1);
     o.pos = float4(dot(inside[at], p), dot(inside[at + 1], p), dot(inside[at + 2], p), dot(inside[at + 3], p));
     o.id = ((entry.w + 1) << 7) | tri;
     return o;

@@ -2,6 +2,7 @@
 // Each pixel that has cast a ray looks at the samples of some neighbours, takes one by its worth here, and asks with a ray
 // whether it can see it. If not, it stays with its own.
 #include "trace.slangh"
+#include "geometry.slangh"
 #include "sample.slangh"
 #include "gloss.slangh"
 
@@ -94,7 +95,7 @@ void bounce_share_cs(uint3 id : SV_DispatchThreadID)
     float value = worth(best, p, n);
     float weight = value > 1e-9 ? sum / (rays * value) : 0;
     if (other) {
-        float3 from_ = p + n * (0.002 + 0.0005 * d);
+        float3 from_ = p + n * (0.002 + max(0.0005 * d, geometry_error(frame, half_surface.SampleLevel(at, 0))));
         float3 to = best.at - from_;
         float far = length(to);
         if (trace(nodes, tris, things, from_, to / far, far * 0.998 - 0.004, true).tri != NOBODY) {
@@ -109,7 +110,7 @@ void bounce_share_cs(uint3 id : SV_DispatchThreadID)
     // All samples together say how bright it is, and the drawn one its colour and whether anything stands before it.
     float bright = shines / max(rays, 1);
     if (foreign) {
-        float3 from_ = p + n * (0.002 + 0.0005 * d);
+        float3 from_ = p + n * (0.002 + max(0.0005 * d, geometry_error(frame, half_surface.SampleLevel(at, 0))));
         to = shine.at - from_;
         far = length(to);
         if (trace(nodes, tris, things, from_, to / far, far * 0.998 - 0.004, true).tri != NOBODY) {

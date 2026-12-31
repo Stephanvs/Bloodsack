@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw. The comment in [`package.blood`](package.blood) says how to begin. These are the 40 types and 84
+Virtualized geometry: a mesh as a hierarchy of small clusters, and the choice of which ones to draw. The comment in [`package.blood`](package.blood) says how to begin. These are the 40 types and 85
 functions of the package, in the namespace `clusters`.
 
 | File | What it holds |
@@ -218,6 +218,10 @@ pub struct Options {
 
 /// Builds the hierarchy of a mesh. Call `prepare` on the mesh first.
 pub fn build(move mesh: Mesh, options: Options = Options {}) -> Hierarchy fails { MeshError }
+
+/// Builds as `build` does, asking before each chunk and simplification job whether it should go on. Returns `.None` when stopped.
+/// A loading thread uses it so closing a game need not wait for the remaining levels of a large model.
+pub fn build_while(move mesh: Mesh, go_on: () -> bool, options: Options = Options {}) -> Option<Hierarchy> fails { MeshError }
 
 /// Does what `build` does on every thread that `std.tasks.Tasks` gives. The result is the same to
 /// the last bit, because the groups of a round do not depend on each other.

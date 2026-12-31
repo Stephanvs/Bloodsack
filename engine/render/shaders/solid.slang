@@ -2,6 +2,7 @@
 #include "surface.slangh"
 #include "shadow.slangh"
 #include "sky.slangh"
+#include "key.slangh"
 
 struct Instance
 {
@@ -70,14 +71,6 @@ struct Seen
     float4 tint : TEXCOORD6;
     nointerpolation float key : TEXCOORD7;
 };
-
-// A number from 1 to 1023 for the thing a pixel shows, the same each frame, so a pass with a history can
-// tell one thing from another. Two things share one now and then.
-float key_of(uint4 ids)
-{
-    uint h = ids.z * 0x9E3779B1u ^ ids.w * 0x85EBCA77u ^ ids.x * 0xC2B2AE3Du;
-    return float((h ^ h >> 15) % 1023 + 1);
-}
 
 // An entry of `World.visible` is the place of a copy in its lower 24 bits. The bits above say how far a copy is on its way from
 // one version of its model to another: `leaves_out` in `model.slangh` knows what they mean.

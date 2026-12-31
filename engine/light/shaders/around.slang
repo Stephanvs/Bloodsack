@@ -87,7 +87,7 @@ Out around_fs(Cover i)
             there = lerp(float4(nearer.one, nearer.sure), there, smoothstep(0.05, 0.3, there.a));
         }
         // The points know the walls near them already. What they miss is small, so only a part of the shade counts.
-        even = lerp(even, there.rgb * sqrt(min(free, g.w)) * frame.expose.x, rays ? (1 - ours) * smoothstep(0.25, 0.6, there.a) : 1);
+        even = lerp(even, there.rgb * sqrt(min(free, surface_occlusion(g))) * frame.expose.x, rays ? (1 - ours) * smoothstep(0.25, 0.6, there.a) : 1);
     }
     if (mine.numbers.y == 1) return only(float4(even, 1));
     if (mine.numbers.y == 2) return only(float4(free, free, free, 1));
@@ -103,12 +103,12 @@ Out around_fs(Cover i)
     float trust = smoothstep(0.02, 0.2, answer.sure);
     float3 sky = even_light(environment, mirror);
     float sees = saturate(luminance(soft) / max(luminance(sky), 1e-6));
-    float3 own = even / max(frame.expose.x * min(free, g.w), 1e-9);
+    float3 own = even / max(frame.expose.x * min(free, surface_occlusion(g)), 1e-9);
     float even_share = saturate(luminance(own) / max(luminance(facing), 1e-9));
     float3 sharp = soft * min(even_share * 1.5, 1);
     sharp += max(sharp_light(environment, mirror, s.roughness) - sky, -sharp) * sees * min(even_share * 1.5, 1);
     sharp = lerp(even / max(frame.expose.x, 1e-9), sharp, trust);
-    float held = min(free, g.w);
+    float held = min(free, surface_occlusion(g));
     held = saturate(pow(s.nv + held, exp2(-16 * s.roughness - 1)) - 1 + held);
     Out o;
     // A rough surface mirrors what the samples of its dull light have found, from where they found it. Rays have asked what stands in

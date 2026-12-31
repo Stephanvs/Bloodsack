@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 72 types and 122
+Loading files into typed assets. The comment in [`package.blood`](package.blood) says how to begin. These are the 73 types and 124
 functions of the package, in the namespace `assets`.
 
 | File | What it holds |
@@ -173,6 +173,10 @@ pub fn Assets.load_by_name(mut a: Assets, path: str)
 /// model is there and one of its pictures is not.
 pub fn Assets.get<T: Asset>(a: Assets, h: Handle<T>) -> Option<view T> from
 
+/// Gives a loaded model one shape for all its solid surfaces, as `detail.dense` makes it. A program that bakes calls it before
+/// `baked_files`. False when the model is not there.
+pub fn Assets.set_dense(mut a: Assets, h: Handle<Model>, move dense: Vec<u8>) -> bool
+
 /// Gives a loaded model simpler versions, by mesh and then by surface, as `engine/detail` makes them. A program that bakes calls
 /// it before `baked_files`. It says false, and changes nothing, when the model is not there or the lists do not fit it.
 pub fn Assets.set_levels(mut a: Assets, h: Handle<Model>, levels: Vec<Vec<Vec<Level>>>) -> bool
@@ -329,7 +333,18 @@ pub struct Model {
     /// Whether somebody looked for simpler versions of its surfaces. `Assets.set_levels` sets it, also when there are none. A running
     /// game looks for them itself in a model that was baked without.
     pub refined: bool = false
+    /// All that `solid_places` names in one shape of its own, for a model of very many triangles, and empty for others. `engine/detail`
+    /// makes it, `engine/platform` hands it to the renderer, and this package only keeps the bytes. `Assets.set_dense` sets it.
+    pub dense: Vec<u8> = []
 }
+
+/// A surface where a node shows it.
+@derive(Copy, Eq, Show)
+pub struct Shown { pub node: u32, pub mesh: u32, pub surface: u32 }
+
+/// The surfaces that never bend, change their shape or let anything through: one entry for each node that shows one, in the order of the
+/// nodes.
+pub fn Model.solid_places(m: Model) -> Vec<Shown>
 
 /// One set of nodes to show together.
 @derive(Eq)
@@ -789,6 +804,8 @@ pub struct Level {
     pub indices: Vec<u32> = []
     /// How far the simpler shape is from the full one, in the units of the mesh.
     pub error: f32 = 0.0
+    /// The distance that points moved, without counting changed shading or texture places. Unknown uses `error` as a safe bound.
+    pub distance: Option<f32> = .None
 }
 
 /// The simplest level whose error is at most `most`: 0 for the full surface, 1 for `levels[0]` and so on.
@@ -919,7 +936,7 @@ pub fn Assets.upload_bytes(a: Assets, u: Upload) -> Vec<u8>
 ```blood
 /// Rises when the format changes, and when `engine/detail` makes other simpler versions of models than before. A file of another
 /// version is refused. When its source is there, a store reads that, and `sack bake` makes the baked file anew.
-pub const BAKE_VERSION: u32 = 4
+pub const BAKE_VERSION: u32 = 6
 
 /// What kind of asset a file or a handle is.
 @derive(Copy, Eq, Show, sack.Saved)

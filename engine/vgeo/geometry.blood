@@ -3,6 +3,7 @@ namespace vgeo
 
 /// The buffers that hold a scene.
 pub struct Geometry {
+    priv empty: gpu.Buffer
     pub records: gpu.Buffer
     pub nodes: gpu.Buffer
     pub models: gpu.Buffer
@@ -20,8 +21,6 @@ pub struct Geometry {
     /// The pool of pages.
     pub pages: gpu.Buffer
     pub residency: Residency
-    priv staging: gpu.Staging
-    priv queued: u64
     priv version: u64
     /// Copies that moved in the last frame. They stand still in this one unless they move again.
     priv settling: Vec<u32>
@@ -37,40 +36,43 @@ pub struct Geometry {
 priv const INSTANCE_WORDS: u64 = 48
 priv const MATERIAL_WORDS: u64 = 24
 priv const PAGE_SIZE: u64 = 131072
-priv const STAGING_BYTES: u64 = 8 << 20
+/// Room for the uploads of a frame.
+const STAGING_BYTES: u32 = 8 << 20
 
 /// Makes the pool. The other buffers follow when there is a scene.
 pub fn Geometry.open(mut device: gpu.Gpu, pool_bytes: u32, page_bytes_per_frame: u32) -> Geometry needs { gpu.Driver } fails { gpu.Error } {
     if pool_bytes.to_u64() < PAGE_SIZE { fail cannot("open the geometry pool", "it has $pool_bytes bytes. One page takes 131072, and 268435456 is a good start") }
-    let none = device.buffer(16, compute_read: true, storage: true)?
+    let residency = Residency.new(0, pool_bytes.to_u64() / PAGE_SIZE, [])?
+    let made = buffers(mut device, [(16, gpu.BufferUse { compute_read: true, storage: true }), (pool_bytes / 131072 * 131072, gpu.BufferUse { compute_read: true, storage: true })])?
+    let none = made[0]
+    device.name_buffer(none, "empty cluster tables")
     Geometry {
-        records: none, nodes: none, models: none, paging: none, instances: none, materials: none, joints: none, joints_now: 0, joints_before: 0
-        pages: device.buffer(pool_bytes / 131072 * 131072, compute_read: true, storage: true)?
-        residency: Residency.new(0, pool_bytes.to_u64() / PAGE_SIZE, [])?
-        staging: device.staging(STAGING_BYTES.to_u32())?
-        queued: 0, version: 0, settling: [], sets: 1, cut_sets: [], bends: false, page_bytes_per_frame: page_bytes_per_frame.to_u64()
+        empty: none, records: none, nodes: none, models: none, paging: none, instances: none, materials: none, joints: none, joints_now: 0, joints_before: 0
+        pages: made[1]
+        residency
+        version: 0, settling: [], sets: 1, cut_sets: [], bends: false, page_bytes_per_frame: page_bytes_per_frame.to_u64()
     }
 }
 
-/// Frees what `Gpu.close` does not.
-pub fn Geometry.close(move g: Geometry, device: gpu.Gpu) needs { gpu.Driver } {
-    let Geometry { staging, .. } = move g
-    device.release_staging(move staging)
+/// Gives its memory back.
+fn Geometry.release(g: Geometry, mut device: gpu.Gpu) needs { gpu.Driver } {
+    for b in [g.records, g.nodes, g.models, g.paging, g.instances, g.materials, g.joints] { if b != g.empty { device.release_buffer(b) } }
+    device.release_buffer(g.empty)
+    device.release_buffer(g.pages)
 }
 
 /// Copies words into a buffer, in as many parts as the staging memory needs.
-priv fn send(mut g: Geometry, device: gpu.Gpu, mut c: gpu.Commands, to: gpu.Buffer, first: u64, words: [u32]) needs { gpu.Driver } {
+fn send(mut staging: gpu.Staging, device: gpu.Gpu, mut c: gpu.Commands, to: gpu.Buffer, first: u64, words: [u32]) needs { gpu.Driver } {
     let done: u64 = 0
     while done < words.len() {
         // The staging memory starts each upload at a multiple of 512 bytes.
-        let room = (STAGING_BYTES - std.num.min(g.queued, STAGING_BYTES)) / 4
+        let room = staging.free() / 4
         if room < std.num.min(words.len() - done, 4096) {
-            flush(mut g, device, mut c)
+            staging.flush(device, mut c)
             continue
         }
         let count = std.num.min(words.len() - done, room)
-        g.staging.u32s(device, to, ((first + done) * 4).to_u32(), words[done..done + count])
-        g.queued += (count * 4 + 511) / 512 * 512
+        staging.u32s(device, to, ((first + done) * 4).to_u32(), words[done..done + count])
         done += count
     }
 }
@@ -79,9 +81,19 @@ priv fn send(mut g: Geometry, device: gpu.Gpu, mut c: gpu.Commands, to: gpu.Buff
 /// pages that `requests` asks for. Call it once per frame, before the passes. `requests` has one
 /// word per page, as `Renderer.read_requests` reads them, or none when nothing was read. A scene that
 /// fits in the pool needs no requests. It loads by itself over the first frames.
-pub fn Geometry.update(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene, requests: [u32]) needs { gpu.Driver } fails { gpu.Error } {
-    let table_changed = g.version != s.version
-    if table_changed { g.rebuild(mut device, mut c, s)? }
+pub fn Geometry.update(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut s: Scene, requests: [u32]) needs { gpu.Driver } fails { gpu.Error } {
+    let new = g.version != s.version
+    let loads = g.plan_loads(mut device, mut c, mut staging, s, requests)?
+    for l in loads { send(mut staging, device, mut c, g.pages, l.slot.to_u64() * PAGE, s.pages.view_of()[l.page.to_u64() * PAGE..(l.page.to_u64() + 1) * PAGE]) }
+    if new || loads.len() > 0 { send(mut staging, device, mut c, g.paging, 0, g.residency.slot_of) }
+    g.send_copies(mut device, mut c, mut staging, mut s)?
+    g.send_joints(mut device, mut c, mut staging, mut s)?
+    staging.flush(device, mut c)
+}
+
+/// The tables of a scene that has changed, and which pages to load now.
+fn Geometry.plan_loads(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, s: Scene, requests: [u32]) -> Vec<Load> needs { gpu.Driver } fails { gpu.Error } {
+    if g.version != s.version { g.rebuild(mut device, mut c, mut staging, s)? }
     let most = std.num.max(g.page_bytes_per_frame / PAGE_SIZE, 1)
     let asked: Vec<u32> = if g.holds_all(s) && !g.residency.is_full_of(s.needs.len()) { Vec.filled(s.needs.len(), 1) } else { requests.to_vec() }
     let loads = g.residency.plan(s.needs, asked, most)
@@ -89,22 +101,7 @@ pub fn Geometry.update(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands
     while s.pinned.any({ p => g.residency.slot_of[p.to_u64()] == clusters.NONE }) {
         for l in g.residency.plan(s.needs, [], 1 << 19) { loads.push(l) }
     }
-    for l in loads {
-        send(mut g, device, mut c, g.pages, l.slot.to_u64() * PAGE, s.pages.view_of()[l.page.to_u64() * PAGE..(l.page.to_u64() + 1) * PAGE])
-    }
-    if table_changed || loads.len() > 0 {
-        let table = g.residency.slot_of.clone()
-        send(mut g, device, mut c, g.paging, 0, table)
-    }
-    g.send_copies(mut device, mut c, mut s)?
-    g.send_joints(mut device, mut c, mut s)?
-    flush(mut g, device, mut c)
-}
-
-/// Records the copies that are still queued.
-priv fn flush(mut g: Geometry, device: gpu.Gpu, mut c: gpu.Commands) needs { gpu.Driver } {
-    g.staging.flush(device, mut c)
-    g.queued = 0
+    loads
 }
 
 /// Whether the pool has room for every page of the scene.
@@ -114,17 +111,16 @@ pub fn Geometry.holds_all(g: Geometry, s: Scene) -> bool { s.needs.len() * PAGE_
 pub fn Geometry.is_behind(g: Geometry, s: Scene) -> bool { g.version != s.version || s.changed.len() > 0 || s.posed }
 
 /// Copies every page that fits into the pool now, whatever is asked for. Tools and tests use it.
-pub fn Geometry.load_everything(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
+pub fn Geometry.load_everything(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
     let most = g.page_bytes_per_frame
     g.page_bytes_per_frame = s.needs.len() * PAGE_SIZE
     let all: Vec<u32> = Vec.filled(s.needs.len(), 1)
-    let done = try g.update(mut device, mut c, mut s, all)
+    let done = try g.update(mut device, mut c, mut staging, mut s, all)
     g.page_bytes_per_frame = most
     if done is .Err(e) { fail e.clone() }
 }
 
-priv fn Geometry.rebuild(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, s: Scene) needs { gpu.Driver } fails { gpu.Error } {
-    g.version = s.version
+priv fn Geometry.rebuild(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, s: Scene) needs { gpu.Driver } fails { gpu.Error } {
     g.residency.grow(s.needs.len(), s.pinned)?
     let models: Vec<u32> = []
     for i in 0..s.models.len() {
@@ -134,18 +130,25 @@ priv fn Geometry.rebuild(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Comman
     for x in s.spheres { for w in [x.center.x, x.center.y, x.center.z, x.radius] { models.push(w.to_bits()) } }
     let materials: Vec<u32> = []
     for m in s.materials { m.words(mut materials) }
-    for old in [g.records, g.nodes, g.models, g.paging, g.materials] { if old.bytes > 16 { device.release_buffer(old) } }
-    g.records = device.buffer(bytes_of(s.records.len())?, compute_read: true)?
-    g.nodes = device.buffer(bytes_of(s.nodes.len())?, compute_read: true)?
-    g.models = device.buffer(bytes_of(models.len())?, compute_read: true, storage: true)?
-    g.materials = device.buffer(bytes_of(materials.len())?, compute_read: true, storage: true)?
-    g.paging = device.buffer(bytes_of(s.needs.len() + s.finer.len() * 4)?, compute_read: true)?
-    send(mut g, device, mut c, g.records, 0, s.records)
-    send(mut g, device, mut c, g.nodes, 0, s.nodes)
-    send(mut g, device, mut c, g.models, 0, models)
-    send(mut g, device, mut c, g.materials, 0, materials)
+    let made = buffers(mut device, [
+        (bytes_of(s.records.len())?, gpu.BufferUse { compute_read: true }), (bytes_of(s.nodes.len())?, gpu.BufferUse { compute_read: true })
+        (bytes_of(models.len())?, gpu.BufferUse { compute_read: true, storage: true }), (bytes_of(materials.len())?, gpu.BufferUse { compute_read: true, storage: true })
+        (bytes_of(s.needs.len() + s.finer.len() * 4)?, gpu.BufferUse { compute_read: true })
+    ])?
+    for old in [g.records, g.nodes, g.models, g.paging, g.materials] { if old != g.empty { device.release_buffer(old) } }
+    g.records = made[0]
+    g.nodes = made[1]
+    g.models = made[2]
+    g.materials = made[3]
+    g.paging = made[4]
+    for (buffer, name) in [(g.records, "cluster records"), (g.nodes, "cluster nodes"), (g.models, "cluster models"), (g.materials, "cluster materials"), (g.paging, "cluster paging")] { device.name_buffer(buffer, name) }
+    if g.joints.bytes == 16 { send(mut staging, device, mut c, g.joints, 0, [0, 0, 0, 0]) }
+    send(mut staging, device, mut c, g.records, 0, s.records)
+    send(mut staging, device, mut c, g.nodes, 0, s.nodes)
+    send(mut staging, device, mut c, g.models, 0, models)
+    send(mut staging, device, mut c, g.materials, 0, materials)
     let finer: Vec<u32> = [(s.finer[i] & 0x7FFFF) | (if s.cut[i] { 1u32 << 19 } else { 0 }) for i in 0..s.finer.len()]
-    send(mut g, device, mut c, g.paging, s.needs.len(), finer)
+    send(mut staging, device, mut c, g.paging, s.needs.len(), finer)
     g.sets = 1
     g.cut_sets = []
     g.bends = s.spheres.len() > 0
@@ -153,8 +156,9 @@ priv fn Geometry.rebuild(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Comman
         g.sets = std.num.max(g.sets, m.set + 1)
         if m.cutoff is .Some(_) && !g.cut_sets.contains(m.set) { g.cut_sets.push(m.set) }
     }
-    send(mut g, device, mut c, g.paging, s.needs.len() + s.finer.len(), s.still)
-    send(mut g, device, mut c, g.paging, s.needs.len() + s.finer.len() * 2, s.limbs)
+    send(mut staging, device, mut c, g.paging, s.needs.len() + s.finer.len(), s.still)
+    send(mut staging, device, mut c, g.paging, s.needs.len() + s.finer.len() * 2, s.limbs)
+    g.version = s.version
 }
 
 /// The size of a buffer of `words`, which may not pass 2 GB.
@@ -163,13 +167,14 @@ priv fn bytes_of(words: u64) -> u32 fails { gpu.Error } {
     (std.num.max(words, 4) * 4).to_u32()
 }
 
-priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
+priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
     let want = bytes_of(s.copies.len() * INSTANCE_WORDS)?
     let dirty = std.mem.replace(mut s.changed, [])
     for i in g.settling { dirty.push(i) }
     if g.instances.bytes < want {
-        if g.instances.bytes > 16 { device.release_buffer(g.instances) }
-        g.instances = device.buffer(want + want / 2 / 192 * 192, compute_read: true, storage: true)?
+        let buffer = device.buffer(want + want / 2 / 192 * 192, compute_read: true, storage: true)?
+        if g.instances != g.empty { device.release_buffer(g.instances) }
+        g.instances = buffer
         dirty = [i.to_u32() for i in 0..s.copies.len()]
     }
     dirty.sort()
@@ -182,7 +187,7 @@ priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Co
         let i = dirty[k].to_u64()
         // Neighbours go in one copy.
         if words.len() > 0 && i != last + 1 {
-            send(mut g, device, mut c, g.instances, first * INSTANCE_WORDS, words)
+            send(mut staging, device, mut c, g.instances, first * INSTANCE_WORDS, words)
             words.clear()
         }
         if words.is_empty() { first = i }
@@ -192,11 +197,11 @@ priv fn Geometry.send_copies(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Co
         s.copies[i].before = s.copies[i].now
         s.copies[i].moving = false
     }
-    if words.len() > 0 { send(mut g, device, mut c, g.instances, first * INSTANCE_WORDS, words) }
+    if words.len() > 0 { send(mut staging, device, mut c, g.instances, first * INSTANCE_WORDS, words) }
 }
 
 /// Copies the poses when one has changed. The last ones stay where they are, for motion.
-priv fn Geometry.send_joints(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
+priv fn Geometry.send_joints(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut s: Scene) needs { gpu.Driver } fails { gpu.Error } {
     if !s.posed {
         g.joints_before = g.joints_now
         return
@@ -204,17 +209,18 @@ priv fn Geometry.send_joints(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Co
     s.posed = false
     let want = bytes_of(s.rows.len() * 2)?
     if g.joints.bytes < want {
-        if g.joints.bytes > 16 { device.release_buffer(g.joints) }
-        g.joints = device.buffer(want, compute_read: true, storage: true)?
+        let buffer = device.buffer(want, compute_read: true, storage: true)?
+        if g.joints != g.empty { device.release_buffer(g.joints) }
+        g.joints = buffer
         // Nothing is known of the last frame, so nothing has moved.
-        send(mut g, device, mut c, g.joints, 0, s.rows)
+        send(mut staging, device, mut c, g.joints, 0, s.rows)
         g.joints_now = 0
     }
     // Two halves take turns. A row has 16 bytes.
     let half = g.joints.bytes / 32
     g.joints_before = g.joints_now
     g.joints_now = if g.joints_now == 0 { half } else { 0 }
-    send(mut g, device, mut c, g.joints, g.joints_now.to_u64() * 4, s.rows)
+    send(mut staging, device, mut c, g.joints, g.joints_now.to_u64() * 4, s.rows)
 }
 
 /// One instance, `INSTANCE_WORDS` (48 words, 192 bytes).

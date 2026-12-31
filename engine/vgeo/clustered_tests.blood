@@ -1,0 +1,336 @@
+/// The layer in the renderer's frame, on the simulated card. What the pictures show is in `examples/levels_check`.
+namespace vgeo
+
+/// A ball of about `rows * rows * 4` triangles in two halves of different looks and a pane of glass, with clusters for the halves.
+priv fn thing(rows: u32, pictures: u32 = 0) -> render.Model {
+    let m = render.Model.ball_of(0.5, rows)
+    let all = m.parts[0].clone()
+    let mesh = clusters.Mesh { positions: all.positions.clone(), normals: all.normals.clone(), uvs: all.uvs.clone(), indices: all.indices.clone() }
+    let halves: [Vec<u32>; 2] = [[], []]
+    for t in 0..all.indices.len() / 3 {
+        let half: u64 = if all.positions[all.indices[t * 3].to_u64()].x < 0.0 { 0 } else { 1 }
+        mesh.materials.push(half.to_u32())
+        for k in 0..3u64 { halves[half].push(all.indices[t * 3 + k]) }
+    }
+    m.parts.clear()
+    for k in 0..2u64 { m.parts.push(render.Part { positions: all.positions.clone(), normals: all.normals.clone(), uvs: all.uvs.clone(), indices: halves[k].clone(), material: k.to_u32() }) }
+    m.materials = [render.Material {}, render.Material { roughness: 0.2 }, render.Material { cover: .Glass { clear: 0.9 } }]
+    for k in 0..pictures {
+        m.pictures.push(render.Picture { width: 4, height: 4, rgba: Vec.filled(64, (k * 7 + 1).to_u8()) })
+        m.materials[(k % 2).to_u64()].color_map = .Some(k)
+    }
+    let pane = render.Model.box(math.Vec3.new(1.0, 1.0, 0.01)).parts[0].clone()
+    pane.material = 2
+    m.parts.push(move pane)
+    let cut = clusters.build(clusters.prepare(mesh)) catch { _ => { assert false; return m } }
+    let packed = clusters.pack(cut) catch { _ => { assert false; return m } }
+    m.dense = .Some(to_dense(packed, 2, 0.01))
+    m
+}
+
+/// Something at this distance from the eye.
+priv fn before_eye(name: str, distance: f32) -> sack.Scene {
+    let s = sack.Scene.new()
+    s.eye = sack.Eye3 { pos: math.Vec3.new(0.0, 0.0, distance), target: math.Vec3.ZERO }
+    s.sun(math.Vec3.new(-0.4, -1.0, -0.3))
+    s.model(sack.Model { path: name.clone() }, sack.Transform3 {}, key: 5)
+    s
+}
+
+/// The names of the passes of the last frame that belong to this layer.
+priv fn mine(r: render.Renderer) -> Vec<str> { [x.clone() for x in ["clusters take", "clusters", "clusters show", "clusters shadow"] if r.plan().contains(": $x:")] }
+
+priv fn draw_once(mut g: gpu.Gpu, mut r: render.Renderer, s: sack.Scene, t: gpu.Texture) needs { gpu.Driver, render.Passes } fails { gpu.Error } {
+    r.time += 1.0 / 60.0
+    let c = g.commands()?
+    let drawn = try r.draw(mut g, mut c, s, t)
+    let sent = try c.submit()
+    if drawn is .Err(e) { let _ = dbg("${e.what}: ${e.why}") }
+    if sent is .Err(e) { let _ = dbg("sent: ${e.what}: ${e.why}") }
+    drawn?
+    sent?
+}
+
+priv fn screen(mut g: gpu.Gpu, width: u32, height: u32) -> gpu.Texture needs { gpu.Driver } fails { gpu.Error } { g.texture(gpu.TextureSpec { width, height, uses: gpu.TextureUse { sampled: true, target: true } })? }
+
+/// Refuses the large work lists, or a visibility texture after a resize. Everything the ordinary renderer needs still fits.
+priv layer ShortOfRoom(early: bool): gpu.Driver needs { gpu.Driver } {
+    fn make_buffer(device: u64, bytes: u32, uses: gpu.BufferUse) -> u64 fails { gpu.Error } {
+        if early && bytes > 1 << 20 && uses.compute_write { fail gpu.Error { what: "make cluster lists", why: "out of memory" } }
+        gpu.Driver.make_buffer(device, bytes, uses)?
+    }
+    fn make_texture(device: u64, spec: gpu.TextureSpec) -> u64 fails { gpu.Error } {
+        if !early && spec.format == .R32Uint && spec.width > 320 { fail gpu.Error { what: "make cluster visibility", why: "out of memory" } }
+        gpu.Driver.make_texture(device, spec)?
+    }
+    ..
+}
+
+test "a card without room keeps every coarse part in the frame that fails and those after it" {
+    for early in [true, false] {
+        provide { gpu.Sim, ShortOfRoom(early), render.Engine, Clustered } {
+            let g = gpu.simulated()
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            r.always_dense = true
+            r.add_model(mut g, "thing", thing(8))?
+            let s = before_eye("thing", 4.0)
+            for width in [160u32, 160, 640, 640, 320] {
+                let t = screen(mut g, width, width / 2)?
+                draw_once(mut g, mut r, s, t)?
+                if early || width >= 640 || width == 320 {
+                    assert [d.pieces for d in r.frame.world.drawn_by(0)] == [3]
+                }
+                g.release_texture(t)
+            }
+            assert r.problems() == ["The card has no memory for clustered models. Their simpler meshes are drawn instead"]
+            r.close(g)
+        }
+    }
+}
+
+priv fn nothing_heavy(views: u32) -> (gpu.Sum, str, u64) needs { gpu.Driver, render.Passes, gpu.Sums } fails { gpu.Error } {
+    let g = gpu.simulated()
+    defer g.close()
+    let r = render.Renderer.open(mut g)?
+    let t = screen(mut g, 160, 90)?
+    let s = before_eye("sack/box", 4.0)
+    s.models.clear()
+    s.draws3.clear()
+    s.model(sack.BOX, sack.Transform3 {})
+    for _ in 0..6 {
+        let c = g.commands()?
+        let drawn = try r.draw_views(mut g, mut c, s, t, [render.Viewer { eye: s.eye, area: [i * (160 / views), 0, 160 / views, 90] } for i in 0..views])
+        c.submit()?
+        drawn?
+    }
+    let out = (gpu.Sums.taken(), r.plan(), r.memory())
+    r.close(g)
+    out
+}
+
+test "a game without heavy models has the same passes, memory and GPU calls with the layer" {
+    for views in [1u32, 4] {
+        let plain = provide { gpu.Sim, gpu.Summed, render.Engine } { nothing_heavy(views)? }
+        let dense = provide { gpu.Sim, gpu.Summed, render.Engine, Clustered } { nothing_heavy(views)? }
+        assert plain == dense
+    }
+}
+
+test "exact runs keep cheap ordinary parts near and far, whatever the finer form's error" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let two = [render.Renderer.open(mut g)?, render.Renderer.open(mut g)?]
+        for r in mut two { r.exact = true; r.add_model(mut g, "thing", thing(8))? }
+        let t = screen(mut g, 640, 360)?
+        let distances: Vec<f32> = [40.0, 40.0, 4.0, 4.0, 4.0]
+        for i in 0..60 { distances.push(if i % 2 == 0 { 19.9 } else { 20.1 }) }
+        for _ in 0..34 { distances.push(40.0) }
+        let choices: [Vec<bool>; 2] = [[], []]
+        for d in distances {
+            for i in 0..2u64 {
+                draw_once(mut g, mut two[i], before_eye("thing", d), t)?
+                let clusters = mine(two[i]).len() == 4
+                let pieces = [x.pieces for x in two[i].frame.world.drawn_by(0)]
+                assert pieces == [3] || (clusters && pieces == [1])
+                choices[i].push(clusters)
+            }
+        }
+        assert choices[0] == choices[1]
+        assert choices[0].all({ x => !x })
+        for r in move two { r.close(g) }
+    }
+}
+
+test "forced clusters leave glass to the renderer, and a scene without them lists no pass" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        r.add_model(mut g, "thing", thing(12))?
+        let t = screen(mut g, 640, 360)?
+        for _ in 0..4 { draw_once(mut g, mut r, before_eye("thing", 40.0), t)? }
+        assert mine(r).len() == 4
+        for _ in 0..3 { draw_once(mut g, mut r, before_eye("thing", 4.0), t)? }
+        assert mine(r).len() == 4
+        // The camera and its four maps have the pane alone.
+        for l in 0..5u64 { assert [(d.pieces, d.first_piece) for d in r.frame.world.drawn_by(l)] == [(1, r.frame.world.pieces_of(r.frame.world.models() - 1).0 + 2)] }
+        // The explicit choice stays in effect at either distance.
+        draw_once(mut g, mut r, before_eye("thing", 40.0), t)?
+        assert mine(r).len() == 4
+        for _ in 0..32 { draw_once(mut g, mut r, before_eye("thing", 40.0), t)? }
+        assert mine(r).len() == 4
+        // A scene without it does not even get ready.
+        draw_once(mut g, mut r, before_eye("nothing", 4.0), t)?
+        assert mine(r).is_empty()
+        r.close(g)
+    }
+}
+
+test "rays leave only the distance that the coarse mesh moved, without its shading error" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        let m = thing(8)
+        if m.dense is .Some(before) { let d = before.clone(); d.distance = .Some(0.001); m.dense = .Some(move d) }
+        r.add_model(mut g, "thing", m)?
+        let t = screen(mut g, 640, 360)?
+        for _ in 0..4 { draw_once(mut g, mut r, before_eye("thing", 4.0), t)? }
+        assert mine(r).len() == 4
+        assert r.frame.world.rough_by(r.frame.world.models() - 1) == 0.001
+        assert r.frame.view.shape_error > 0.0 && r.frame.view.shape_error < 0.002
+        r.close(g)
+    }
+}
+
+test "without the layer, and with several samples along the edges, the simpler version is drawn" {
+    provide { gpu.Sim, render.Engine } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        r.add_model(mut g, "thing", thing(12))?
+        let t = screen(mut g, 640, 360)?
+        for _ in 0..4 { draw_once(mut g, mut r, before_eye("thing", 4.0), t)? }
+        assert [d.pieces for d in r.frame.world.drawn_by(0)] == [3]
+        r.close(g)
+    }
+    provide { gpu.Sim, render.Engine, Clustered, FourSamples } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        r.add_model(mut g, "thing", thing(12))?
+        let t = screen(mut g, 640, 360)?
+        for _ in 0..4 { draw_once(mut g, mut r, before_eye("thing", 4.0), t)? }
+        assert mine(r) == ["clusters take"] && [d.pieces for d in r.frame.world.drawn_by(0)] == [3]
+        assert r.problems().is_empty()
+        r.close(g)
+    }
+}
+
+priv layer FourSamples: render.Passes needs { render.Passes } {
+    fn list(mut plan: render.Plan) {
+        plan.samples = 4
+        render.Passes.list(mut plan)
+    }
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } { render.Passes.run(mut g, mut c, mut f)? }
+}
+
+test "sixty sizes and two renderers in turns fit on a weak card" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.Gpu.adopt(gpu.WEAK_CARD)
+        defer g.close()
+        let two = [render.Renderer.open(mut g)?, render.Renderer.open(mut g)?]
+        for r in mut two {
+            r.always_dense = true
+            r.add_model(mut g, "thing", thing(12))?
+        }
+        for i in 0..60u32 {
+            let t = screen(mut g, 1 + i * 41, 1 + i * 23)?
+            for r in mut two { for _ in 0..2 { draw_once(mut g, mut r, before_eye("thing", 4.0), t)? } }
+            g.release_texture(t)
+            if i > 0 { for r in two { assert mine(r).len() == 4 } }
+        }
+        for r in move two { r.close(g) }
+    }
+}
+
+test "a model that is replaced while it shows, and one that comes later, are taken in" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        let t = screen(mut g, 640, 360)?
+        for (nth, name) in [(0u64, "a"), (1, "b"), (2, "a"), (3, "c"), (4, "b"), (5, "a")] {
+            r.add_model(mut g, name, thing(8 + nth.to_u32() * 2, nth.to_u32()))?
+            let s = before_eye("a", 3.0)
+            for (k, other) in [(1.0f32, "b"), (2.0, "c")] { if r.has_model(other) { s.model(sack.Model { path: other.clone() }, sack.Transform3 { pos: math.Vec3.new(k, 0.0, 0.0) }) } }
+            for _ in 0..4 { draw_once(mut g, mut r, s, t)? }
+            assert mine(r).len() == 4
+            // Of each there is the pane alone.
+            for d in r.frame.world.drawn_by(0) { assert d.pieces == 1 }
+            assert r.frame.world.dense_forms().len() == [1u64, 2, 2, 3, 3, 3][nth]
+        }
+        assert r.problems().is_empty()
+        r.close(g)
+    }
+}
+
+test "when the pictures of all models are too many, the last ones stay simple and a line says so" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        let t = screen(mut g, 640, 360)?
+        let s = before_eye("0", 4.0)
+        // Two sets for each, so the sixteenth fills all places. The next one has pictures too, and the last one has none.
+        for i in 0..18u32 {
+            r.add_model(mut g, "$i", thing(4, if i == 17 { 0 } else { 2 }))?
+            if i > 0 { s.model(sack.Model { path: "$i" }, sack.Transform3 { pos: math.Vec3.new(i.to_f32() * 0.1, 0.0, 0.0) }) }
+        }
+        for _ in 0..4 { draw_once(mut g, mut r, s, t)? }
+        assert [d.pieces for d in r.frame.world.drawn_by(0)] == [if i < 16 { 1u64 } else { 3 } for i in 0..18]
+        assert r.problems() == [TOO_MUCH.clone()]
+        r.close(g)
+    }
+}
+
+/// Fields of a scene that a game may fill with numbers that are none.
+priv fn spoil(mut s: sack.Scene, field: u64, x: f32) {
+    match field {
+        0 => { s.eye.pos.x = x }
+        1 => { s.eye.target.y = x }
+        2 => { s.eye.fov = x }
+        3 => { s.exposure = x }
+        4 => { s.lights.clear(); s.sun(math.Vec3.new(x, -1.0, 0.0)) }
+        5 => { s.draws3[0].pos.z = x }
+        6 => { s.draws3[0].scale = x }
+        7 => { s.draws3[0].stretch.x = x }
+        _ => { s.draws3[0].rotation.w = x }
+    }
+}
+
+test "numbers that are none, far too large or zero stop no frame" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        let g = gpu.simulated()
+        defer g.close()
+        let r = render.Renderer.open(mut g)?
+        r.always_dense = true
+        r.add_model(mut g, "thing", thing(12))?
+        let t = screen(mut g, 320, 180)?
+        for x in [0.0f32 / 0.0, std.f32.INFINITY, -std.f32.INFINITY, 1.0e30, -1.0e30, 0.0] { for field in 0..9u64 {
+            let bad = before_eye("thing", 4.0)
+            spoil(mut bad, field, x)
+            for s in [bad, before_eye("thing", 4.0)] { draw_once(mut g, mut r, s, t)? }
+            assert mine(r).len() == 4
+        } }
+        r.close(g)
+    }
+}
+
+test "a reopened device draws the same dense forms with fresh buffers" {
+    provide { gpu.Sim, render.Engine, Clustered } {
+        for _ in 0..3 {
+            let g = gpu.simulated()
+            defer g.close()
+            let r = render.Renderer.open(mut g)?
+            r.always_dense = true
+            r.exact = true
+            r.add_model(mut g, "thing", thing(8))?
+            let t = screen(mut g, 160, 90)?
+            for _ in 0..4 { draw_once(mut g, mut r, before_eye("thing", 4.0), t)? }
+            assert mine(r).len() == 4
+            assert [d.pieces for d in r.frame.world.drawn_by(0)] == [1]
+            assert r.problems().is_empty()
+            r.close(g)
+        }
+    }
+}
+

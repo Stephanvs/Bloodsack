@@ -2,12 +2,13 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-Virtualized geometry on the GPU: scenes of hundreds of millions of triangles, drawn with as much detail as the screen can show. The comment in [`package.blood`](package.blood) says how to begin. These are the 29 types and 83
+Virtualized geometry on the GPU: scenes of hundreds of millions of triangles, drawn with as much detail as the screen can show. The comment in [`package.blood`](package.blood) says how to begin. These are the 30 types and 85
 functions of the package, in the namespace `vgeo`.
 
 | File | What it holds |
 |---|---|
 | `camera` | Cameras: what a pass draws for, and how the GPU reads it |
+| `clustered` | Clusters in the frame of `engine/render`: models of very many triangles, drawn with as much detail as the picture can show, under all the light that other models have |
 | `geometry` | The scene in GPU memory |
 | `mips` | Smaller copies of a texture |
 | `passes` | The passes as plain functions |
@@ -68,6 +69,15 @@ pub fn Camera.sun(toward: math.Vec3, lit: Sunlit = Sunlit {}) -> Camera
 pub fn Camera.to_clip(c: Camera) -> math.Mat4
 ```
 
+## `clustered.blood`: Clusters in the frame of `engine/render`: models of very many triangles, drawn with as much detail as the picture can show, under all the light that other models have
+
+```blood
+/// The finer form of a model out of a packed mesh. Material `i` of the mesh has to be part `i` of the model, and all these parts come
+/// first. `error` says how far the parts are off from the mesh, in metres. `normal_maps` says which parts have tangents; absent means all do.
+pub fn to_dense(move p: clusters.Packed, parts: u64, error: f32, distance: Option<f32> = .None, normal_maps: [bool] = []) -> render.Dense
+pub layer Clustered: render.Passes needs { render.Passes, gpu.Driver }
+```
+
 ## `geometry.blood`: The scene in GPU memory
 
 ```blood
@@ -98,14 +108,11 @@ pub struct Geometry {
 /// Makes the pool. The other buffers follow when there is a scene.
 pub fn Geometry.open(mut device: gpu.Gpu, pool_bytes: u32, page_bytes_per_frame: u32) -> Geometry needs { gpu.Driver } fails { gpu.Error }
 
-/// Frees what `Gpu.close` does not.
-pub fn Geometry.close(move g: Geometry, device: gpu.Gpu) needs { gpu.Driver }
-
 /// Brings the GPU up to date with the scene: new models and materials, copies that moved, and the
 /// pages that `requests` asks for. Call it once per frame, before the passes. `requests` has one
 /// word per page, as `Renderer.read_requests` reads them, or none when nothing was read. A scene that
 /// fits in the pool needs no requests. It loads by itself over the first frames.
-pub fn Geometry.update(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene, requests: [u32]) needs { gpu.Driver } fails { gpu.Error }
+pub fn Geometry.update(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut s: Scene, requests: [u32]) needs { gpu.Driver } fails { gpu.Error }
 
 /// Whether the pool has room for every page of the scene.
 pub fn Geometry.holds_all(g: Geometry, s: Scene) -> bool
@@ -114,7 +121,7 @@ pub fn Geometry.holds_all(g: Geometry, s: Scene) -> bool
 pub fn Geometry.is_behind(g: Geometry, s: Scene) -> bool
 
 /// Copies every page that fits into the pool now, whatever is asked for. Tools and tests use it.
-pub fn Geometry.load_everything(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut s: Scene) needs { gpu.Driver } fails { gpu.Error }
+pub fn Geometry.load_everything(mut g: Geometry, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, mut s: Scene) needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `mips.blood`: Smaller copies of a texture
@@ -221,10 +228,23 @@ pub struct FrameOptions {
     pub clear_requests: bool = false
     /// Counts the nodes and clusters that are tested. It costs a little time.
     pub count_work: bool = false
+    /// One bit for each player who looks. A copy that is hidden from one of them is not drawn.
+    pub who: u32 = 0
+    /// The view is one of several maps of the sun for the camera `choose_for`, and these are the finer ones among them.
+    pub finer: Option<FinerMaps> = .None
+}
+
+/// What the finer maps of a sun show, as this map sees it. All of them look the same way.
+@derive(Copy)
+pub struct FinerMaps {
+    pub count: u32 = 0
+    /// The middle of each to the right and up, half its side without the rim that a filter reads, and how far it goes along the light,
+    /// in metres.
+    pub maps: [[f32; 4]; 3] = [[0.0; 4]; 3]
 }
 
 /// Gets the lists ready for a frame of `camera`.
-pub fn Lists.frame(mut l: Lists, mut device: gpu.Gpu, mut c: gpu.Commands, mut g: Geometry, s: Scene, camera: Camera, how: FrameOptions = FrameOptions {}) -> Frame needs { gpu.Driver } fails { gpu.Error }
+pub fn Lists.frame(mut l: Lists, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, g: Geometry, s: Scene, camera: Camera, how: FrameOptions = FrameOptions {}) -> Frame needs { gpu.Driver } fails { gpu.Error }
 
 /// Empties the counters and puts the camera into the space of every instance.
 pub fn begin(k: Kernels, l: Lists, g: Geometry, f: Frame, mut c: gpu.Commands) needs { gpu.Driver }
@@ -306,6 +326,8 @@ pub linear struct Renderer {
     /// What there is to draw. Change it at any time between two frames.
     pub scene: Scene
     pub geometry: Geometry
+    /// Memory for this frame's uploads.
+    pub staging: gpu.Staging
     pub kernels: Kernels
     pub lists: Lists
     /// The visibility buffer. A pixel holds `(entry + 1) * 128 + triangle`, and 0 where nothing is.
@@ -559,6 +581,9 @@ pub fn Scene.materials_by_model(s: Scene) -> Vec<u32>
 ## `shaders.blood`: `shaders`
 
 ```blood
+/// `adopt_cs` of `shaders/adopt.slang`.
+pub fn adopt_cs() -> gpu.Shader
+
 /// `clear_cs` of `shaders/clear.slang`.
 pub fn clear_cs() -> gpu.Shader
 
@@ -609,6 +634,9 @@ pub fn roots_cs() -> gpu.Shader
 
 /// `settle_cs` of `shaders/settle.slang`.
 pub fn settle_cs() -> gpu.Shader
+
+/// `shown_cs` of `shaders/shown.slang`.
+pub fn shown_cs() -> gpu.Shader
 
 /// `sort_cs` of `shaders/sort.slang`.
 pub fn sort_cs() -> gpu.Shader

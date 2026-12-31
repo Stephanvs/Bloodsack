@@ -65,9 +65,9 @@ bool visit(uint instance, uint node)
         error = error * pose_stretch(joints, inside, instance);
     }
     // When even the largest error below is small enough, coarser clusters elsewhere do the job.
-    if (fits(v, reach, frame.choice.reach.y != 0, stretched(inside, instance, far), error)) return false;
+    if (enough(inside, frame, instance, v, reach, stretched(inside, instance, far), error, 0.0001)) return false;
     bounds = stretched(inside, instance, bounds);
-    if (!frames(v, frame.choice, bounds)) return false;
+    if (!looked_at(inside, frame, instance, v, bounds)) return false;
     if (step.late != 0) {
         if (hides(pyramid, frame, v, frame.choice, bounds)) return false;
     } else if (has(frame, HAS_HISTORY)) {

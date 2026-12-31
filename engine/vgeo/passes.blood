@@ -82,6 +82,19 @@ pub fn Kernels.open(mut device: gpu.Gpu) -> Kernels needs { gpu.Driver } fails {
     }
 }
 
+/// Those that a game needs, where nothing bends and nothing has holes. The others stand in for each other.
+fn Kernels.rigid(mut device: gpu.Gpu) -> Kernels needs { gpu.Driver } fails { gpu.Error } {
+    let entry = gpu.VertexSlot { attributes: [.U32x4], per_instance: true }
+    let (pick, sort, drawn) = (device.compute(pick_cs())?, device.compute(sort_cs())?, device.pipeline(seen(entry, cluster_vs()))?)
+    Kernels {
+        clear: device.compute(clear_cs())?, reset: device.compute(reset_cs())?, views: device.compute(views_cs())?, walk: device.compute(walk_cs())?
+        pick, pick_bent: pick, settle: device.compute(settle_cs())?, roots: device.compute(roots_cs())?
+        pyramid_first: device.compute(pyramid_first_cs())?, pyramid_next: device.compute(pyramid_next_cs())?
+        sort, sort_clear: device.compute(sort_clear_cs())?, resolve: sort, resolve_bent: sort, colors: sort
+        visibility: drawn, visibility_bent: drawn, shadow: drawn, shadow_bent: drawn, cut: drawn, cut_shadow: drawn, point: device.sampler(smooth: false)?
+    }
+}
+
 priv fn seen(entry: gpu.VertexSlot, vertex: gpu.Shader) -> gpu.GraphicsSpec {
     gpu.GraphicsSpec {
         vertex: vertex.clone(), fragment: cluster_fs(), slots: [entry.clone()], outputs: [gpu.Output { format: .R32Uint }]
@@ -98,6 +111,7 @@ priv fn cast(entry: gpu.VertexSlot, vertex: gpu.Shader) -> gpu.GraphicsSpec {
 
 /// The lists of one view. A camera has one, and each shadow map has one of its own.
 pub struct Lists {
+    priv empty: gpu.Buffer
     /// The camera in the space of each instance, and the matrices.
     pub inside: gpu.Buffer
     pub work: gpu.Buffer
@@ -116,7 +130,7 @@ pub struct Lists {
     priv width: u32
     priv height: u32
     priv levels: Vec<u32>
-    /// New counters are not zero yet.
+    /// New buffers have nothing in them yet, and counters have to begin at zero.
     priv raw: bool
 }
 
@@ -131,7 +145,10 @@ priv const DRAWS: u32 = 36
 priv const CUT_DRAWS: u32 = 48
 
 /// Makes the lists for pictures of up to `width` by `height`.
-pub fn Lists.open(mut device: gpu.Gpu, width: u32, height: u32, capacity: Capacity = Capacity {}) -> Lists needs { gpu.Driver } fails { gpu.Error } {
+pub fn Lists.open(mut device: gpu.Gpu, width: u32, height: u32, capacity: Capacity = Capacity {}) -> Lists needs { gpu.Driver } fails { gpu.Error } { open_lists(mut device, width, height, capacity, true)? }
+
+/// Without a `pyramid` nothing is ever hidden behind something else, as in a map of the sun.
+fn open_lists(mut device: gpu.Gpu, width: u32, height: u32, capacity: Capacity, pyramid: bool) -> Lists needs { gpu.Driver } fails { gpu.Error } {
     let what = "open the lists of a view"
     if width == 0 || height == 0 || width > 16384 || height > 16384 { fail cannot(what, "its picture is $width by $height pixels, and each side must be from 1 to 16384") }
     if capacity.clusters == 0 || capacity.clusters > 1 << 24 { fail cannot(what, "Capacity.clusters is ${capacity.clusters}, and it must be from 1 to 16777216") }
@@ -139,40 +156,60 @@ pub fn Lists.open(mut device: gpu.Gpu, width: u32, height: u32, capacity: Capaci
     if capacity.chunks == 0 || capacity.chunks > 2097120 { fail cannot(what, "Capacity.chunks is ${capacity.chunks}, and it must be from 1 to 2097120") }
     if capacity.ranges == 0 || capacity.ranges > 8388480 { fail cannot(what, "Capacity.ranges is ${capacity.ranges}, and it must be from 1 to 8388480") }
     let (levels, texels) = pyramid_levels(width, height)
-    let none = device.buffer(16, compute_read: true)?
+    let made = buffers(mut device, [
+        (16, gpu.BufferUse { compute_read: true }), (512, gpu.BufferUse { indirect: true })
+        ((capacity.ranges * 6 + capacity.chunks * 6) * 4, gpu.BufferUse { compute_write: true }), (ARGS_BYTES, gpu.BufferUse { indirect: true })
+        (if pyramid { std.num.max(texels * 4, 16) } else { 16 }, gpu.BufferUse { compute_read: true, compute_write: true })
+    ])?
+    let none = made[0]
     Lists {
-        inside: none, tally: none, visible: none, tiles: none, tile_args: device.buffer(512, indirect: true)?
-        work: device.buffer((capacity.ranges * 6 + capacity.chunks * 6) * 4, compute_write: true)?
-        args: device.buffer(ARGS_BYTES, indirect: true)?
-        pyramid: device.buffer(texels * 4, compute_read: true, compute_write: true)?
+        empty: none, inside: none, tally: none, visible: none, tiles: none, tile_args: made[1]
+        work: made[2], args: made[3], pyramid: made[4]
         capacity, width, height, levels, raw: true
     }
 }
 
+/// Gives their memory back.
+fn Lists.release(l: Lists, mut device: gpu.Gpu) needs { gpu.Driver } {
+    let freed: Vec<gpu.Buffer> = []
+    for b in [l.empty, l.inside, l.work, l.tally, l.args, l.visible, l.pyramid, l.tiles, l.tile_args] {
+        if !freed.contains(b) { device.release_buffer(b); freed.push(b) }
+    }
+}
+
 /// Makes the lists long enough for a scene that has grown.
-priv fn Lists.fit(mut l: Lists, mut device: gpu.Gpu, s: Scene, sets: u32) needs { gpu.Driver } fails { gpu.Error } {
-    let copies = std.num.max(s.copies.len(), 1)
+fn Lists.fit(mut l: Lists, mut device: gpu.Gpu, s: Scene, sets: u32) needs { gpu.Driver } fails { gpu.Error } {
+    let copies = std.num.max(s.count().0.to_u64(), 1)
     if copies > l.capacity.ranges.to_u64() { fail cannot("draw the scene", "it has $copies copies, and Capacity.ranges is ${l.capacity.ranges}. Raise it to at least $copies") }
     let inside = bytes_of(copies * 20 * 4)?
     if l.inside.bytes < inside {
-        if l.inside.bytes > 16 { device.release_buffer(l.inside) }
-        l.inside = device.buffer(inside + inside / 2 / 320 * 320, compute_read: true, compute_write: true, storage: true)?
+        let buffer = device.buffer(inside + inside / 2 / 320 * 320, compute_read: true, compute_write: true, storage: true)?
+        if l.inside != l.empty { device.release_buffer(l.inside) }
+        l.inside = buffer
+        device.name_buffer(l.inside, "cluster views")
     }
     let tally = bytes_of(REQUESTS.to_u64() + s.needs.len())?
     if l.tally.bytes < tally {
-        if l.tally.bytes > 16 { device.release_buffer(l.tally) }
-        l.tally = device.buffer(tally, compute_read: true, compute_write: true)?
+        let buffer = device.buffer(tally, compute_read: true, compute_write: true)?
+        if l.tally != l.empty { device.release_buffer(l.tally) }
+        l.tally = buffer
+        device.name_buffer(l.tally, "cluster counters")
         l.raw = true
     }
     let tiles = bytes_of(if sets > 1 { 128 + sets.to_u64() * ((l.width + 7) / 8 * ((l.height + 7) / 8)).to_u64() } else { 4 })?
     if l.tiles.bytes < tiles {
-        if l.tiles.bytes > 16 { device.release_buffer(l.tiles) }
-        l.tiles = device.buffer(tiles, compute_read: true, compute_write: true)?
+        let buffer = device.buffer(tiles, compute_read: true, compute_write: true)?
+        if l.tiles != l.empty { device.release_buffer(l.tiles) }
+        l.tiles = buffer
+        device.name_buffer(l.tiles, "cluster tiles")
+        l.raw = true
     }
-    let visible = bytes_of((l.capacity.clusters + l.capacity.cutouts + s.roots * 2).to_u64() * 4)?
+    let visible = bytes_of((l.capacity.clusters + l.capacity.cutouts + s.count().1 * 2).to_u64() * 4)?
     if l.visible.bytes < visible {
-        if l.visible.bytes > 16 { device.release_buffer(l.visible) }
-        l.visible = device.buffer(visible, vertex: true, compute_read: true, compute_write: true)?
+        let buffer = device.buffer(visible, vertex: true, compute_read: true, compute_write: true)?
+        if l.visible != l.empty { device.release_buffer(l.visible) }
+        l.visible = buffer
+        device.name_buffer(l.visible, "visible clusters")
     }
 }
 
@@ -199,28 +236,44 @@ pub struct FrameOptions {
     pub clear_requests: bool = false
     /// Counts the nodes and clusters that are tested. It costs a little time.
     pub count_work: bool = false
+    /// One bit for each player who looks. A copy that is hidden from one of them is not drawn.
+    pub who: u32 = 0
+    /// The view is one of several maps of the sun for the camera `choose_for`, and these are the finer ones among them.
+    pub finer: Option<FinerMaps> = .None
+}
+
+/// What the finer maps of a sun show, as this map sees it. All of them look the same way.
+@derive(Copy)
+pub struct FinerMaps {
+    pub count: u32 = 0
+    /// The middle of each to the right and up, half its side without the rim that a filter reads, and how far it goes along the light,
+    /// in metres.
+    pub maps: [[f32; 4]; 3] = [[0.0; 4]; 3]
 }
 
 /// Gets the lists ready for a frame of `camera`.
-pub fn Lists.frame(mut l: Lists, mut device: gpu.Gpu, mut c: gpu.Commands, mut g: Geometry, s: Scene, camera: Camera, how: FrameOptions = FrameOptions {}) -> Frame needs { gpu.Driver } fails { gpu.Error } {
+pub fn Lists.frame(mut l: Lists, mut device: gpu.Gpu, mut c: gpu.Commands, mut staging: gpu.Staging, g: Geometry, s: Scene, camera: Camera, how: FrameOptions = FrameOptions {}) -> Frame needs { gpu.Driver } fails { gpu.Error } {
     check_camera(camera)?
     if camera.width != l.width || camera.height != l.height {
         fail cannot("draw for the camera", "its picture is ${camera.width} by ${camera.height}, and the lists were opened for ${l.width} by ${l.height}. Open new ones after a resize")
     }
-    if s.copies.len() >= 1 << 24 { fail cannot("draw the scene", "it has ${s.copies.len()} copies, and 16777215 is the most") }
+    let (copies, roots) = s.count()
+    if copies >= 1 << 24 { fail cannot("draw the scene", "it has $copies copies, and 16777215 is the most") }
     if g.version != s.version { fail cannot("draw the scene", "it changed after Geometry.update. Update first, then make the frame") }
     l.fit(mut device, s, g.sets)?
     if l.raw {
         let zeros: Vec<u32> = Vec.filled(l.tally.bytes.to_u64() / 4, 0)
-        send(mut g, device, mut c, l.tally, 0, zeros)
-        flush(mut g, device, mut c)
+        send(mut staging, device, mut c, l.tally, 0, zeros)
+        // Every buffer that a shader may read has something in it from the start.
+        for b in [l.pyramid, l.tiles] { send(mut staging, device, mut c, b, 0, [0, 0, 0, 0]) }
+        staging.flush(device, mut c)
         l.raw = false
     }
     if how.choose_for is .Some(other) {
         check_camera(other)?
         if how.history { fail cannot("choose clusters for another camera", "the depth pyramid belongs to the camera that draws. Set FrameOptions.history to false") }
     }
-    let words: Vec<u32> = Vec.with_capacity(124)
+    let words: Vec<u32> = Vec.with_capacity(140)
     eye_words(camera, mut words)
     eye_words(how.before ?? camera, mut words)
     eye_words(how.choose_for ?? camera, mut words)
@@ -228,11 +281,15 @@ pub fn Lists.frame(mut l: Lists, mut device: gpu.Gpu, mut c: gpu.Commands, mut g
     if how.history { flags |= 1 }
     if how.clear_requests { flags |= 4 }
     if how.count_work { flags |= 8 }
-    for w in [s.copies.len().to_u32(), flags, s.needs.len().to_u32(), s.roots] { words.push(w) }
+    if how.finer is .Some(_) { flags |= 16 }
+    for w in [copies, flags, s.needs.len().to_u32(), roots] { words.push(w) }
     for w in [l.capacity.clusters, l.capacity.chunks, l.capacity.ranges, l.levels.len().to_u32()] { words.push(w) }
     for i in 0..16 { words.push(if i < l.levels.len() { l.levels[i] } else { 0 }) }
     for w in [s.finer.len().to_u32(), l.capacity.cutouts, g.joints_now, g.joints_before] { words.push(w) }
-    Frame { words, copies: s.copies.len().to_u32(), depth: s.depth, pages: s.needs.len().to_u32() }
+    let finer = how.finer ?? FinerMaps {}
+    for w in [finer.count, how.who, 0, 0] { words.push(w) }
+    for m in finer.maps { for x in m { words.push(x.to_bits()) } }
+    Frame { words, copies, depth: s.depth, pages: s.needs.len().to_u32() }
 }
 
 /// Empties the counters and puts the camera into the space of every instance.

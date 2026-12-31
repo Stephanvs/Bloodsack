@@ -1,6 +1,7 @@
 // One new ray from each half-size pixel or from each square of them, and the choice between what it found and what the
 // square already holds.
 #include "found.slangh"
+#include "geometry.slangh"
 #include "sample.slangh"
 
 COMPUTE_SAMPLED(Sampler2D, near, 2);
@@ -65,7 +66,7 @@ void bounce_draw_cs(uint3 id : SV_DispatchThreadID)
     float distance;
     bool back;
     float3 facing;
-    float3 light = light_along(p + n * (0.002 + 0.0005 * d), way, false, seed, distance, back, facing);
+    float3 light = light_along(p + n * (0.002 + max(0.0005 * d, geometry_error(frame, half_surface.SampleLevel(at, 0)))), way, false, seed, distance, back, facing);
     Held now;
     now.at = p + way * (distance >= 1000 ? 100000 : distance);
     now.normal = fold_bits(-way);

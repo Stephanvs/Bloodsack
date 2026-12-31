@@ -2,7 +2,7 @@
 
 This file is generated. Do not edit it. Run `python3 docs/api.py` to write it again.
 
-The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 60 types and 184
+The engine's renderer. The comment in [`package.blood`](package.blood) says how to begin. These are the 62 types and 192
 functions of the package, in the namespace `render`.
 
 | File | What it holds |
@@ -10,6 +10,7 @@ functions of the package, in the namespace `render`.
 | `agree` | A test for layers: does each view keep its own past? |
 | `arrive` | Models and images on their way to the GPU |
 | `cards` | Flat pictures, bands and balls of fog in 3D space, ready for the GPU |
+| `dense` | Models of so many triangles that a layer draws them in a way of its own: `engine/vgeo`, as clusters |
 | `flat` | 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added |
 | `flat_light` | The light on flat things, between the scene that says it and the layer that works it out |
 | `font` | A font drawn with strokes, made for this engine, covering printable ASCII |
@@ -22,6 +23,7 @@ functions of the package, in the namespace `render`.
 | `plan` | The plan of a frame: which passes run, in which order, and what each one reads and writes |
 | `renderer` | The renderer: it turns a `sack.Scene` into a picture |
 | `shaders` | `shaders` |
+| `steps` | Which simpler version of its model each copy shows: a step, 0 for the whole model |
 | `thin` | How a cut-out picture keeps its thickness in its smaller copies |
 | `view` | Where the picture is seen from, and the parts of the view that the sun's shadow maps cover |
 | `world` | The models, materials and lights of a frame in GPU buffers, and which of them each view shows |
@@ -162,6 +164,41 @@ pub fn Cards.puff_buffer(x: Cards) -> gpu.Buffer
 /// reach. Sixteen numbers each, as in `puff_buffer`. Over the last fifth of the way they get thinner, and the pass `through` draws
 /// what is missing there and all of those that are farther.
 pub fn Cards.near_puffs(mut x: Cards, eye: math.Vec3, reach: f32) -> Vec<f32>
+```
+
+## `dense.blood`: Models of so many triangles that a layer draws them in a way of its own: `engine/vgeo`, as clusters
+
+```blood
+/// The finer form of the first parts of a model. The renderer carries it and does not look inside.
+pub struct Dense {
+    pub lists: Vec<Vec<u32>>
+    /// For how many parts of the model it stands. The others, such as panes of glass, stay with the renderer.
+    pub parts: u64
+    /// How far those parts are off from it, in metres of the model.
+    pub error: f32 = 0.0
+    /// The distance that points moved, without counting changed shading or texture places. Unknown uses `error` as a safe bound.
+    pub distance: Option<f32> = .None
+}
+
+/// The finer forms that are here, each with the number of its model, in the order in which they came. One stays until its model goes.
+pub fn World.dense_forms(w: World) -> [(u64, Dense)] from
+
+/// Says that a layer has the finer form of this model and draws it from now on, in every frame in which it sets `Plan.draws_dense`.
+pub fn World.takes_over(mut w: World, model: u64)
+
+/// Gives every dense part back to ordinary drawing in the frame that is already gathered. A layer calls it when its memory does not fit.
+/// Runs and their instances stay ready even while a layer draws their parts, so this needs no upload or allocation.
+pub fn World.return_dense(mut w: World)
+
+/// How far the parts of a model are off from its finer form, in metres of the model. 0 for a model without one.
+pub fn World.rough_by(w: World, model: u64) -> f32
+
+/// Where the copies of a model stand in `instances` and in `words`: the first, and how many.
+pub fn World.copies_of(w: World, model: u64) -> (u64, u64)
+
+/// Sends `count` words of a list of form `nth`, from word `first` on, to word `at` of a buffer. It goes with the next `flush` of `staging`,
+/// and when that is full it flushes by itself.
+pub fn World.send_dense(mut w: World, g: gpu.Gpu, mut c: gpu.Commands, nth: u64, list: u64, first: u64, count: u64, to: gpu.Buffer, at: u64) needs { gpu.Driver }
 ```
 
 ## `flat.blood`: 2D drawing: images and parts of images, boxes with round corners, circles and text, in exactly the order they were added
@@ -629,6 +666,8 @@ pub struct Model {
     /// For which joints it is made: any number that differs between skeletons. A pose that says the same number in
     /// `sack.Joints.of` fits, and one with another number is for another version of the file. 0 for a model that does not say.
     pub skeleton: u64 = 0
+    /// What a layer draws in the place of the first parts, for a model of very many triangles.
+    pub dense: Option<Dense> = .None
 }
 
 /// Triangles with one material. Every array but `indices` has one entry for each vertex, or is empty.
@@ -752,6 +791,9 @@ pub fn ThroughRange.contains(r: ThroughRange, distance: f32) -> bool
 /// interleave surfaces of its own by drawing disjoint ranges from far to near. The default is the
 /// engine's complete see-through pass. This does not start or change any other pass.
 pub fn Frame.through(mut f: Frame, mut g: gpu.Gpu, mut c: gpu.Commands, range: ThroughRange = ThroughRange {}) needs { gpu.Driver } fails { gpu.Error }
+
+/// Prepares the light pipeline for surfaces drawn by another layer, before their first use during play.
+pub fn Frame.ready_surfaces(mut f: Frame, mut g: gpu.Gpu) needs { gpu.Driver } fails { gpu.Error }
 ```
 
 ## `plan.blood`: The plan of a frame: which passes run, in which order, and what each one reads and writes
@@ -974,6 +1016,14 @@ pub struct Plan {
     pub lit: bool = false
     /// Draws the edges of the engine's own models with this many samples: 1, 2, 4 or 8.
     pub samples: u32 = 1
+    /// The scene shows a model with a finer form than the renderer draws: `Model.dense`. A layer gets ready for those only then.
+    pub shows_dense: bool = false
+    /// And somebody needs the finer form, because the simpler one is too rough or has too many triangles. Then the layer lists its passes
+    /// and sets `draws_dense`, so that the renderer leaves the others out.
+    pub wants_dense: bool = false
+    pub draws_dense: bool = false
+    /// The world shared by every view of this frame, for a layer whose state belongs to a renderer.
+    pub world: u64 = 0
     pub limits: Limits = Limits {}
     /// The run has to give the same pictures every time, on every computer: `Renderer.exact`. A pass then looks at no clock, and
     /// does in each frame what it always does.
@@ -1088,6 +1138,8 @@ pub struct Renderer {
     pub exact: bool = false
     /// Draws every model whole, also far away. Only for whoever wants to compare.
     pub whole: bool = false
+    /// Draws the finer form of a model wherever there is one, also where the simpler one would do. Only for whoever wants to compare.
+    pub always_dense: bool = false
     /// Shows 2D images in whole pixels, for pixel art.
     pub pixel_art: bool = false
     /// Shifts the picture by a part of a pixel, for an antialiasing pass. As a share of the picture.
@@ -1310,6 +1362,28 @@ pub fn whole_fs() -> gpu.Shader
 pub fn tone_fs() -> gpu.Shader
 ```
 
+## `steps.blood`: Which simpler version of its model each copy shows: a step, 0 for the whole model
+
+```blood
+/// The box of a map of the sun in the world, for a layer that draws into the maps by itself.
+@derive(Copy)
+pub struct SunBox {
+    /// The middle of its near side, which is where depth 0 is. `toward` is the way the light goes.
+    pub middle: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub toward: math.Vec3
+    /// Half its width, and how deep it is.
+    pub half: f32
+    pub deep: f32
+    /// Nothing in a ball asks a coarser map when the ball stays this far away from the sides and from the far end.
+    pub rim: f32
+}
+
+/// The box of map `part`.
+pub fn Shadows.box_of(s: Shadows, part: u64) -> SunBox
+```
+
 ## `thin.blood`: How a cut-out picture keeps its thickness in its smaller copies
 
 ```blood
@@ -1384,6 +1458,10 @@ pub struct View {
     pub shadows: Shadows = Shadows {}
     /// One bit for each player who looks. What is `hidden_from` one of them its camera leaves out.
     pub hides: u32 = 0
+    /// `Plan.draws_dense`.
+    pub draws_dense: bool = false
+    /// The largest distance between a dense surface in this scene and its coarse mesh, in metres in the world. Light leaves that much room.
+    pub shape_error: f32 = 0.0
     /// The place of its camera in `World.looks`. The maps of its sun follow, one for each of `PARTS`, and then `above`.
     pub look: u32 = 0
     /// World to the clip space of the texture `above`, when a layer has asked for it with `Plan.from_above`. Depth is ordinary: 0 at the top.
@@ -1552,6 +1630,7 @@ pub struct Drawn {
     /// These copies change from one version of the model to another, and only a part of their pixels shows this one. So they need a
     /// shader that leaves pixels out, as cut-outs do.
     pub changes: bool = false
+    // private state
 }
 
 /// Where a look draws.

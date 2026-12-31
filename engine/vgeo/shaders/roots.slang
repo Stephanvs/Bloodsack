@@ -23,7 +23,7 @@ void roots_cs(uint3 id : SV_DispatchThreadID)
         uint words = paging[place >> 13] * PAGE_WORDS + (place & 0x1FFF) * 4;
         bool cut = is_cut(paging[frame.count.z + first + k], more.y);
         // A hidden instance has no matrices, so its clusters point at an empty one.
-        bool shown = (more.y & SHOWN) != 0;
+        bool shown = is_shown(frame, more.y);
         uint solid_at = frame.capacity.x + more.w + k;
         uint cut_at = solid_at + frame.count.w + frame.more.y;
         visible[solid_at] = uint4(shown && !cut ? id.x : NONE, first + k, words, solid_at);

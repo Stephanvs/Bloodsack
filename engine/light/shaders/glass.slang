@@ -47,7 +47,7 @@ float3 from_lamps(Seen i, Lit x)
         // Clear glass shows little more than highlights. What cannot be seen in it needs no look for its shadow.
         if (max(lit.r, max(lit.g, lit.b)) * frame.expose.x < 0.0002) continue;
         shone++;
-        if (l.shadow != 0xFFFFFFFF) lit *= lamp_shadow(cubes[l.shadow], l, lamp_map, lamp_raw, at, x.flat_n, uint(mine.taps.x), 0.5, i.at.w);
+        if (l.shadow != 0xFFFFFFFF) lit *= lamp_shadow(cubes[l.shadow], l, lamp_map, lamp_raw, at, x.flat_n, uint(mine.taps.x), 0.5, i.at.w, 0);
         sum += lit;
     }
     return sum;

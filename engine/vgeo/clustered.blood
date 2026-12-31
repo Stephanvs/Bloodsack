@@ -1,0 +1,619 @@
+/// Clusters in the frame of `engine/render`: models of very many triangles, drawn with as much detail as the picture can show, under all
+/// the light that other models have.
+///
+/// A model says so with `render.Model.dense`, which `to_dense` makes. Its ordinary parts keep every level, for whoever does not draw
+/// clusters. This layer draws the finer form in the picture and in the maps of the sun, and the renderer leaves those parts out there.
+/// It is in `platform.Native`. In a scene without such a model it lists no pass and costs nothing, and while ordinary levels cost fewer triangles
+/// than the measured threshold, those are drawn.
+///
+/// | Pass | Where | Does |
+/// |---|---|---|
+/// | `clusters take` | `.Prepare`, once for all views | sends what is new, a few megabytes in each frame, and takes over the renderer's copies |
+/// | `clusters` | `.Surface` | chooses clusters for the camera and draws `depth`, and which triangle each pixel shows |
+/// | `clusters show` | `.Surface` | fills `surface`, `albedo`, `glow` and `motion` with the renderer's materials |
+/// | `clusters shadow` | `.Shadow` | draws into the four maps of the sun, after the renderer |
+namespace vgeo
+
+/// Bytes on the card for pages of geometry. One page has 128 KB, and a million triangles take about 16 MB.
+const GAME_POOL: u32 = 256 << 20
+/// How far a cluster may be off, in pixels of the finished picture.
+const GAME_PIXELS: f32 = 0.125
+/// And in a map of the sun, in texels. Its cut is independent of the picture's finer shading.
+const GAME_TEXELS: f32 = 0.5
+/// Frames between two questions to the card about missing pages.
+const GAME_REST: u32 = 4
+/// Worlds of which something is kept. A tool may draw with several renderers in turns.
+const WORLDS: u64 = 4
+
+/// The finer form of a model out of a packed mesh. Material `i` of the mesh has to be part `i` of the model, and all these parts come
+/// first. `error` says how far the parts are off from the mesh, in metres. `normal_maps` says which parts have tangents; absent means all do.
+pub fn to_dense(move p: clusters.Packed, parts: u64, error: f32, distance: Option<f32> = .None, normal_maps: [bool] = []) -> render.Dense {
+    let clusters.Packed { records, nodes, pages, position_step, finer, still, needs, .. } = move p
+    let flat: Vec<u32> = []
+    for n in needs {
+        flat.push(n.len().to_u32())
+        for x in n { flat.push(x) }
+    }
+    render.Dense { lists: [move records, move nodes, move pages, move finer, move still, move flat, [position_step.to_bits()], [if yes { 1u32 } else { 0u32 } for yes in normal_maps]], parts, error, distance }
+}
+
+/// Which list of a form has the pages.
+const PAGES_AT: u64 = 2
+
+/// The tables of such a form, without the pages.
+priv fn tables_of(d: render.Dense) -> clusters.Packed {
+    let (needs, at): (Vec<Vec<u32>>, u64) = ([], 0)
+    while at < d.lists[5].len() {
+        let n = d.lists[5][at].to_u64()
+        needs.push(d.lists[5].view_of()[at + 1..at + 1 + n].to_vec())
+        at += n + 1
+    }
+    clusters.Packed {
+        records: d.lists[0].clone(), nodes: d.lists[1].clone(), pages: [], position_step: std.f32.from_bits(d.lists[6][0])
+        finer: d.lists[3].clone(), still: d.lists[4].clone(), limbs: [], joints: [], needs
+    }
+}
+
+/// What the layer has for one renderer.
+priv struct Room {
+    world: u64
+    scene: Scene = Scene {}
+    geometry: Geometry
+    /// The renderer's number of each model of `scene`, and the place of its form in `World.dense_forms`.
+    models: Vec<u64> = []
+    forms: Vec<u64> = []
+    /// The models of all forms that were looked at. Some were too much for one scene.
+    looked_at: Vec<u64> = []
+    /// The pictures of each set of materials.
+    sets: Vec<[gpu.Texture; 5]> = []
+    views: Vec<Seen> = []
+    maps: Option<Lists> = .None
+    /// What the card asked for last, and the answer on its way.
+    requests: Vec<u32> = []
+    ask: gpu.Readback
+    rest: u32 = 0
+    /// Whose lists the last question was about: the number of a view, or 0 for the maps of the sun.
+    asker: u64 = 0
+    /// The copies of this frame, and whether there is something to draw.
+    copies: u32 = 0
+    /// The frame in which somebody drew with it last.
+    used: u64 = 0
+    exact: bool = false
+}
+
+/// What it has for one camera.
+priv struct Seen {
+    number: u64
+    lists: Lists
+    ids: gpu.Texture
+    before: Option<Camera> = .None
+    /// The pyramid holds the picture of the last frame.
+    holds_last: bool = false
+    /// Something of the scene is in the picture.
+    any: bool = false
+    frame: Option<Frame> = .None
+    used: u64 = 0
+}
+
+/// Pipelines that only a game needs.
+@derive(Copy)
+priv struct Extra { adopt: gpu.ComputePipeline, shown: gpu.ComputePipeline, map: gpu.Pipeline }
+
+priv struct State {
+    device: u64 = 0
+    kernels: Option<Kernels> = .None
+    extra: Option<Extra> = .None
+    rooms: Vec<Room> = []
+    ticks: u64 = 0
+    /// Something did not fit since the last frame.
+    left_out: bool = false
+    /// Worlds that use their ordinary meshes after an allocation failed, until their device is replaced.
+    low_room: Vec<u64> = []
+    exact: Vec<u64> = []
+}
+
+const TOO_MUCH: str = "The models of very many triangles use more than 32 different sets of pictures together, or have more than 64 GB. Those that came last are drawn in their simpler version. Let several materials share their pictures"
+
+priv fn hold_state() -> std.sync.Shared<std.sync.Mutex<State>> { std.sync.Shared.new_mutex(State {}) }
+priv fn drop_state(move held: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex(move held) }
+
+pub layer Clustered: render.Passes needs { render.Passes, gpu.Driver } {
+    let held: std.sync.Shared<std.sync.Mutex<State>> = hold_state();
+    defer drop_state(move held);
+
+    fn list(mut plan: render.Plan) {
+        let low = if plan.space && plan.shows_dense { std.sync.Shared.with_mutex(held) { mut s =>
+            if plan.exact && !s.exact.contains(plan.world) { s.exact.push(plan.world) }
+            if !plan.exact { s.exact.retain { x => x != plan.world } }
+            s.low_room.contains(plan.world)
+        } } else { false }
+        if plan.space && plan.shows_dense && !low {
+            plan.pass("clusters take", at: .Prepare, by: .Compute, once: true)
+            if plan.samples <= 1 { plan.pass("clusters ready", at: .Prepare, by: .Compute) }
+            let left_out = std.sync.Shared.with_mutex(held) { mut s => std.mem.take(mut s.left_out) }
+            if left_out { plan.note(TOO_MUCH) }
+            // Several samples along the edges are for the renderer's own models, so the simpler versions stand in there.
+            if plan.samples <= 1 && plan.wants_dense {
+                plan.draws_dense = true
+                plan.pass("clusters", at: .Surface, makes: [render.Make { name: "depth", format: .Depth32 }])
+                plan.pass("clusters show", at: .Surface, by: .Both, reads: ["depth"], makes: [
+                    render.Make { name: "surface" }, render.Make { name: "albedo", format: .Rgba8 }, render.Make { name: "motion", format: .Rg16Float }, render.Make { name: "glow" }
+                ])
+            }
+        }
+        render.Passes.list(mut plan)
+        // Behind the renderer's own maps, which it clears.
+        if plan.draws_dense { plan.pass("clusters shadow", at: .Shadow, writes: ["shadow"]) }
+    }
+
+    fn run(mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) fails { gpu.Error } {
+        if !f.name.starts_with("clusters") { return render.Passes.run(mut g, mut c, mut f)? }
+        let done = std.sync.Shared.with_mutex(held) { mut s =>
+            try {
+                if s.low_room.contains(f.world.number) { empty(mut c, mut f) }
+                else {
+                    match f.name {
+                        "clusters take" => take(mut s, mut g, mut c, mut f)?
+                        "clusters ready" => ready(mut s, mut g, mut f)?
+                        "clusters" => see(mut s, mut g, mut c, mut f)?
+                        "clusters show" => show(mut s, mut g, mut c, mut f)?
+                        _ => shade(mut s, mut g, mut c, mut f)?
+                    }
+                }
+            }
+        }
+        // The shaders of the renderer find the frame's numbers in this place.
+        c.compute_floats(0, f.view.numbers())
+        if done is .Err(e) && !g.lost() && e.why.contains("memory") {
+            std.sync.Shared.with_mutex(held) { mut s =>
+                if !s.low_room.contains(f.world.number) { s.low_room.push(f.world.number) }
+                if s.room(f.world.number) is .Some(i) {
+                    let room = s.rooms.swap_remove(i) catch { _ => return }
+                    room.release(mut g)
+                }
+            }
+            f.world.return_dense()
+            f.world.note_line("The card has no memory for clustered models. Their simpler meshes are drawn instead")
+            empty(mut c, mut f)
+            if f.name == "clusters shadow" {
+                for i in 0..render.PARTS { c.render([], .Some(gpu.DepthTarget { texture: f.texture("shadow"), clear: .Some(1.0), layer: i.to_u8() })).end() }
+                let name = std.mem.replace(mut f.name, "shadow")
+                let drawn = try render.Passes.run(mut g, mut c, mut f)
+                f.name = name
+                drawn?
+            }
+            return
+        }
+        done?
+    }
+}
+
+/// Leaves the usual renderer clean targets in a frame that falls back to its ordinary meshes.
+priv fn empty(mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } {
+    if f.name == "clusters" { f.render(mut c, [], "depth").end() }
+    if f.name == "clusters show" { c.render([gpu.ColorTarget { texture: f.texture(name), clear: .Some([0.0, 0.0, 0.0, 0.0]) } for name in MADE]).end() }
+}
+
+/// The room of this renderer, or nothing when `clusters take` has not run for it.
+priv fn State.room(s: State, world: u64) -> Option<u64> { s.rooms.find_index({ r => r.world == world }) }
+
+/// Makes what is missing, and forgets what belongs to a card that is gone.
+priv fn State.open(mut s: State, mut g: gpu.Gpu, world: u64) -> u64 needs { gpu.Driver } fails { gpu.Error } {
+    if s.device != g.id() {
+        s.rooms.clear()
+        s.kernels = .None
+        s.extra = .None
+        s.low_room.clear()
+        s.device = g.id()
+    }
+    if s.kernels is .None { s.kernels = .Some(Kernels.rigid(mut g)?) }
+    if s.extra is .None {
+        s.extra = .Some(Extra {
+            adopt: g.compute(adopt_cs())?, shown: g.compute(shown_cs())?
+            // Both sides, as the renderer draws them there. `shadow.slangh` knows the plane of what it shades, so nothing is added to the depth.
+            map: g.pipeline(gpu.GraphicsSpec {
+                vertex: cluster_vs(), fragment: gpu.depth_fs(), slots: [gpu.VertexSlot { attributes: [.U32x4], per_instance: true }]
+                depth: .Some(gpu.DepthTest { pass: .LessEqual })
+            })?
+        })
+    }
+    s.ticks += 1
+    if s.room(world) is .Some(i) {
+        s.rooms[i].used = s.ticks
+        return i
+    }
+    if s.rooms.len() >= WORLDS {
+        let oldest: u64 = 0
+        for i in 0..s.rooms.len() { if s.rooms[i].used < s.rooms[oldest].used { oldest = i } }
+        s.rooms[oldest].release(mut g)
+        let _ = try s.rooms.swap_remove(oldest)
+    }
+    s.rooms.push(Room { world, geometry: Geometry.open(mut g, PAGE_SIZE.to_u32(), 8 << 20)?, ask: gpu.Readback.new(), used: s.ticks })
+    s.rooms.len() - 1
+}
+
+priv fn Room.release(mut r: Room, mut g: gpu.Gpu) needs { gpu.Driver } {
+    std.mem.replace(mut r.ask, gpu.Readback.new()).close(g)
+    r.geometry.release(mut g)
+    for x in r.views {
+        x.lists.release(mut g)
+        g.release_texture(x.ids)
+    }
+    if r.maps is .Some(l) { l.release(mut g) }
+}
+
+/// Takes in models that came and forgets those that went. Then it sends pages, and the card reads where the copies stand.
+priv fn take(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let at = s.open(mut g, f.world.number)?
+    let .Some(extra) = s.extra else { return }
+    let ticks = s.ticks
+    s.rooms[at].exact = s.exact.contains(f.world.number)
+    if s.rooms[at].take(extra, ticks, mut g, mut c, mut f)? { s.left_out = true }
+}
+
+/// True when a model that came does not fit.
+priv fn Room.take(mut r: Room, extra: Extra, ticks: u64, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    // A view that nobody draws any more, such as that of a player who left.
+    for i in 0..r.views.len() {
+        let k = r.views.len() - 1 - i
+        if r.views[k].used + 240 >= ticks { continue }
+        r.views[k].lists.release(mut g)
+        g.release_texture(r.views[k].ids)
+        let _ = try r.views.swap_remove(k)
+    }
+    let left_out = r.follow(mut g, f.world)?
+    if r.models.is_empty() { return left_out }
+    // What the card has asked for since the last time.
+    let answer = if r.exact { r.ask.wait(g)? } else { r.ask.take(g)? }
+    if answer is .Some(words) { r.requests = words }
+    let requests = std.mem.take(mut r.requests)
+    let new = r.geometry.version != r.scene.version
+    let loads = r.geometry.plan_loads(mut g, mut c, mut f.world.staging, r.scene, requests)?
+    if !loads.is_empty() {
+        // Planning may have queued the new tables. Growing staging gives the old memory back, so send those first.
+        f.world.staging.flush(g, mut c)
+        f.world.make_room(mut g, std.num.min(loads.len() * (PAGE_SIZE + 512), STAGING_BYTES.to_u64()))?
+    }
+    for l in loads {
+        let (form, page) = r.page_of(l.page)
+        f.world.send_dense(g, mut c, form, PAGES_AT, page * PAGE, PAGE, r.geometry.pages, l.slot.to_u64() * PAGE)
+    }
+    if new || !loads.is_empty() { send(mut f.world.staging, g, mut c, r.geometry.paging, 0, r.geometry.residency.slot_of) }
+    f.world.staging.flush(g, mut c)
+    // A model shows once all of it is there, or as much as there is room for. Until then its simpler version does.
+    let all = r.geometry.holds_all(r.scene)
+    for i in 0..r.models.len() {
+        let m = r.scene.models[i]
+        if !all || r.geometry.residency.slot_of.view_of()[m.first_page.to_u64()..(m.first_page + m.pages).to_u64()].all({ x => x != clusters.NONE }) { f.world.takes_over(r.models[i]) }
+    }
+    r.adopt(extra, mut g, mut c, f.world)?
+    left_out
+}
+
+/// Which form of the world a page of the scene comes from, and its number there.
+priv fn Room.page_of(r: Room, page: u32) -> (u64, u64) {
+    let i = r.scene.models.len() - 1
+    while i > 0 && r.scene.models[i].first_page > page { i -= 1 }
+    (r.forms[i], (page - r.scene.models[i].first_page).to_u64())
+}
+
+/// Brings the models of the scene in line with those of the renderer. They stand in the same order. When one is gone, all are taken in
+/// anew, which happens when a file changes while the game runs. True when one that came does not fit.
+priv fn Room.follow(mut r: Room, mut g: gpu.Gpu, w: render.World) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    let forms: Vec<u64> = [x.0 for x in w.dense_forms()]
+    let same = r.looked_at.len() <= forms.len() && forms.view_of()[0..std.num.min(r.looked_at.len(), forms.len())] == r.looked_at.view_of()
+    if !same {
+        r.looked_at.clear()
+        r.models.clear()
+        r.forms.clear()
+        r.sets.clear()
+        r.scene = Scene {}
+        let geometry = Geometry.open(mut g, PAGE_SIZE.to_u32(), 8 << 20)?
+        r.geometry.release(mut g)
+        r.geometry = move geometry
+        for x in mut r.views { x.holds_last = false }
+    }
+    if r.looked_at.len() == forms.len() { return false }
+    let left_out = r.add_models(w)
+    // As much memory as they need, up to the most.
+    let want = std.num.min(r.scene.needs.len() * PAGE_SIZE, GAME_POOL.to_u64()).to_u32()
+    if r.geometry.pages.bytes >= want { return left_out }
+    let geometry = Geometry.open(mut g, want, 8 << 20)?
+    r.geometry.release(mut g)
+    r.geometry = move geometry
+    left_out
+}
+
+priv fn Room.add_models(mut r: Room, w: render.World) -> bool {
+    let forms = w.dense_forms()
+    let left_out = false
+    for i in r.looked_at.len()..forms.len() {
+        let model = forms[i].0
+        let form = forms[i].1
+        r.looked_at.push(model)
+        let (first, _) = w.pieces_of(model)
+        let sets = r.sets.clone()
+        let looks: Vec<MaterialSpec> = []
+        for k in first..first + form.parts {
+            let maps = w.pieces[k].maps
+            let set = sets.find_index({ x => x == maps }) ?? sets.len()
+            if set == sets.len() { sets.push(maps) }
+            // `shown.slang` finds the renderer's material by its row.
+            let local = k - first
+            let bumps = form.lists.len() <= 7 || local >= form.lists[7].len() || form.lists[7][local] != 0
+            looks.push(MaterialSpec { color_layer: .Some(w.pieces[k].material), normal_layer: .Some(if bumps { 1 } else { 0 }), set: set.to_u32() })
+        }
+        let p = tables_of(form)
+        let count = p.records.len() / RECORD
+        let depth = depth_of(p)
+        if sets.len() > MAX_SETS.to_u64() || depth > MOST_LEVELS || count == 0 || r.scene.needs.len() + p.needs.len() >= 1 << 19 || (r.scene.nodes.len() + p.nodes.len()) / NODE >= 1 << 24 {
+            left_out = true
+            continue
+        }
+        r.sets = move sets
+        let first_material = r.scene.materials.len().to_u32()
+        for x in looks { r.scene.materials.push(x) }
+        for _ in 0..count { r.scene.cut.push(false) }
+        r.scene.add_tables(p, count, first_material)
+        r.scene.depth = std.num.max(r.scene.depth, depth)
+        r.models.push(model)
+        r.forms.push(i)
+    }
+    r.scene.version += 1
+    left_out
+}
+
+/// Lets the card make instances out of the renderer's copies.
+priv fn Room.adopt(mut r: Room, k: Extra, mut g: gpu.Gpu, mut c: gpu.Commands, w: render.World) needs { gpu.Driver } fails { gpu.Error } {
+    let (copies, roots): (u32, u32) = (0, 0)
+    let jobs: Vec<[u32; 8]> = []
+    for i in 0..r.models.len() {
+        let (first, count) = w.copies_of(r.models[i])
+        let m = r.scene.models[i]
+        if count == 0 { continue }
+        jobs.push([first.to_u32(), count.to_u32(), copies, i.to_u32(), roots, m.roots, m.step.to_bits(), 0])
+        copies += count.to_u32()
+        roots += count.to_u32() * m.roots
+    }
+    r.copies = copies
+    r.scene.adopted = .Some((copies, roots))
+    if copies == 0 { return }
+    let want = bytes_of(copies.to_u64() * INSTANCE_WORDS)?
+    if r.geometry.instances.bytes < want {
+        let buffer = g.buffer(want + want / 2 / 192 * 192, compute_read: true, compute_write: true, storage: true)?
+        if r.geometry.instances.bytes > 16 { g.release_buffer(r.geometry.instances) }
+        r.geometry.instances = buffer
+        g.name_buffer(r.geometry.instances, "clustered instances")
+    }
+    let pass = c.compute([], [r.geometry.instances])
+    pass.bind(k.adopt)
+    pass.buffers([w.instances])
+    for x in jobs {
+        c.compute_uniform(0, x)
+        pass.dispatch((x[1] + 63) / 64)
+    }
+    pass.end()
+}
+
+/// The camera of a view.
+priv fn camera_of(v: render.View) -> Camera {
+    let m = v.to_view
+    let up = std.f32.tan(v.fov * 0.5)
+    // The numbers that the renderer's matrix has: its first two axes are longer by one over the slopes.
+    let across = up * v.picture_width.to_f32() / v.picture_height.to_f32()
+    Camera {
+        view: clusters.View {
+            eye: v.eye, right: math.Vec3.new(m.x_axis.x, m.y_axis.x, m.z_axis.x), up: math.Vec3.new(m.x_axis.y, m.y_axis.y, m.z_axis.y)
+            forward: math.Vec3.new(-m.x_axis.z, -m.y_axis.z, -m.z_axis.z), slope_x: across, slope_y: up
+            near: render.NEAR, floor: render.NEAR, scale: v.height.to_f32() * 0.5 / up
+            threshold: GAME_PIXELS * v.height.to_f32() / std.num.max(v.picture_height, 1).to_f32()
+        }
+        width: v.width, height: v.height, jitter: math.Vec2.new(v.jitter.x * v.width.to_f32(), v.jitter.y * v.height.to_f32())
+    }
+}
+
+/// Whether these numbers can be drawn for. A division by zero in a game takes the picture of one frame, and must not stop the game.
+priv fn is_sane(c: Camera) -> bool {
+    let v = c.view
+    v.eye.is_finite() && v.right.is_finite() && v.up.is_finite() && v.forward.is_finite() && v.slope_x.is_finite() && v.slope_y.is_finite() && v.scale.is_finite() && v.scale > 0.0 && v.threshold > 0.0 && c.jitter.is_finite()
+}
+
+/// Room for this many copies, and for the clusters that a view of any scene shows.
+priv fn room_for(copies: u32, clusters: u32) -> Capacity { Capacity { clusters, cutouts: 1, chunks: clusters, ranges: std.num.clamp(copies * 2, 65536, 8388480) } }
+
+/// Prepares each view while ordinary levels are still drawing, before a move or a crowd makes clusters worthwhile.
+priv fn ready(mut s: State, mut g: gpu.Gpu, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let ticks = s.ticks
+    if s.room(f.world.number) is .Some(at) {
+        let i = s.rooms[at].view_at(mut g, f.view, ticks)?
+        let scene = s.rooms[at].scene
+        let sets = s.rooms[at].geometry.sets
+        s.rooms[at].views[i].lists.fit(mut g, scene, sets)?
+        if f.view.sun.is_some() { s.rooms[at].ready_maps(mut g, f.view.shadows.side)? }
+        f.ready_surfaces(mut g)?
+    }
+}
+
+/// Draws depth, and which triangle each pixel shows.
+priv fn see(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let ticks = s.ticks
+    if s.room(f.world.number) is .Some(at) && s.kernels is .Some(k) {
+        let i = s.rooms[at].view_at(mut g, f.view, ticks)?
+        let x = s.rooms[at].views.swap_remove(i) catch { _ => return }
+        let done = try s.rooms[at].see(k, mut x, mut g, mut c, mut f)
+        s.rooms[at].views.push(move x)
+        done?
+    } else { f.render(mut c, [], "depth").end() }
+}
+
+priv fn Room.see(mut r: Room, k: Kernels, mut x: Seen, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let v = f.view
+    let camera = camera_of(v)
+    x.any = r.copies > 0 && is_sane(camera) && r.touches(f.world, v)
+    if !x.any {
+        x.before = .None
+        x.holds_last = false
+        return f.render(mut c, [], "depth").end()
+    }
+    let depth = f.texture("depth")
+    let history = x.holds_last && v.steady && x.before.is_some()
+    let clear = r.ask_now(x.number, x.lists, g)?
+    let e = x.lists.frame(mut g, mut c, mut f.world.staging, r.geometry, r.scene, camera, before: x.before, history: history, clear_requests: clear, who: v.hides)?
+    begin(k, x.lists, r.geometry, e, mut c)
+    select(k, x.lists, r.geometry, e, mut c, .Early)
+    let pass = c.render([gpu.ColorTarget { texture: x.ids, clear: .Some([0.0, 0.0, 0.0, 0.0]) }], .Some(gpu.DepthTarget { texture: depth, clear: .Some(0.0), keep: true }))
+    draw(k, x.lists, r.geometry, mut c, mut pass, [], .Early)
+    pass.end()
+    build_pyramid(k, x.lists, e, mut c, depth)
+    if history {
+        select(k, x.lists, r.geometry, e, mut c, .Late)
+        let pass = c.render([gpu.ColorTarget { texture: x.ids }], .Some(gpu.DepthTarget { texture: depth, clear: .None, keep: true }))
+        draw(k, x.lists, r.geometry, mut c, mut pass, [], .Late)
+        pass.end()
+        build_pyramid(k, x.lists, e, mut c, depth)
+    }
+    x.before = .Some(camera)
+    x.holds_last = true
+    x.frame = .Some(move e)
+}
+
+/// The place of what is kept for this view, as large as the view is now.
+priv fn Room.view_at(mut r: Room, mut g: gpu.Gpu, v: render.View, ticks: u64) -> u64 needs { gpu.Driver } fails { gpu.Error } {
+    let there = r.views.find_index({ x => x.number == v.number })
+    if there is .Some(i) {
+        r.views[i].used = ticks
+        let l = r.views[i].lists
+        if l.width == v.width && l.height == v.height && l.capacity.ranges >= r.copies { return i }
+    }
+    // First the new ones. When there is no memory for them, the old ones stay.
+    let lists = Lists.open(mut g, v.width, v.height, room_for(r.copies, 262144))?
+    let ids = match try g.texture(gpu.TextureSpec { width: v.width, height: v.height, format: .R32Uint, uses: gpu.TextureUse { target: true, compute_read_write: true } }) {
+        .Ok(t) => t
+        .Err(e) => { lists.release(mut g); fail e }
+    }
+    let new = Seen { number: v.number, lists: move lists, ids, used: ticks }
+    if there is .Some(i) {
+        new.before = r.views[i].before
+        let old = std.mem.replace(mut r.views[i], move new)
+        old.lists.release(mut g)
+        g.release_texture(old.ids)
+        return i
+    }
+    r.views.push(move new)
+    r.views.len() - 1
+}
+
+/// Whether any copy may be in the picture.
+priv fn Room.touches(r: Room, w: render.World, v: render.View) -> bool {
+    let planes = render.Planes.of(v.to_clip_now)
+    for m in r.models {
+        let (first, count) = w.copies_of(m)
+        for b in w.balls.view_of()[first..first + count] { if planes.touch(b.truncate(), b.w) { return true } }
+    }
+    false
+}
+
+/// Asks the card which pages these lists lack, when all of the scene does not fit. The views and the maps of the sun take turns. True when
+/// the lists should forget what they have noted, because the question holds it.
+priv fn Room.ask_now(mut r: Room, who: u64, l: Lists, g: gpu.Gpu) -> bool needs { gpu.Driver } fails { gpu.Error } {
+    if r.geometry.holds_all(r.scene) || l.tally.bytes <= REQUESTS * 4 { return false }
+    r.rest += 1
+    // Whoever asked last waits longer, so that the others come first.
+    if r.rest < if who == r.asker { GAME_REST * 2 } else { GAME_REST } { return false }
+    r.ask.ask(g, l.tally, REQUESTS, l.tally.bytes / 4 - REQUESTS)?
+    r.rest = 0
+    r.asker = who
+    true
+}
+
+/// Fills the renderer's buffers.
+priv fn show(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if s.room(f.world.number) is .Some(at) && s.kernels is .Some(k) && s.extra is .Some(extra) && s.rooms[at].show(k, extra, mut c, mut f) { return }
+    // Nothing is in the picture, and the renderer draws over it.
+    c.render([gpu.ColorTarget { texture: f.texture(name), clear: .Some([0.0, 0.0, 0.0, 0.0]) } for name in MADE]).end()
+}
+
+const MADE: [str; 4] = ["surface", "albedo", "glow", "motion"]
+
+/// False when there is nothing to show.
+priv fn Room.show(r: Room, k: Kernels, extra: Extra, mut c: gpu.Commands, mut f: render.Frame) -> bool needs { gpu.Driver } {
+    let .Some(i) = r.views.find_index({ x => x.number == f.view.number }) else { return false }
+    let x = r.views[i]
+    if !x.any { return false }
+    let .Some(e) = x.frame else { return false }
+    let (across, down) = ((x.lists.width + 7) / 8, (x.lists.height + 7) / 8)
+    let sets = r.geometry.sets
+    if sets > 1 { sort_tiles(k, x.lists, r.geometry, e, mut c, x.ids) }
+    c.compute_uniform(0, e.words)
+    c.compute_floats(2, f.view.numbers())
+    let to: Vec<gpu.TextureWrite> = [gpu.TextureWrite { texture: x.ids }]
+    for name in MADE { to.push(gpu.TextureWrite { texture: f.texture(name) }) }
+    let pass = c.compute(to, [])
+    pass.bind(extra.shown)
+    pass.buffers([x.lists.visible, x.lists.inside, f.world.instances, r.geometry.pages, r.geometry.materials, f.world.materials, x.lists.tiles])
+    for n in 0..sets {
+        let maps = r.sets[n.to_u64()]
+        pass.textures([gpu.Sampled { texture: t, sampler: f.tiled } for t in maps])
+        c.compute_uniform(1, [n, if sets > 1 { 1 } else { 0 }, across * down, across])
+        if sets > 1 { pass.dispatch_indirect(x.lists.tile_args, n * 16) } else { pass.dispatch(across, down) }
+    }
+    pass.end()
+    true
+}
+
+/// The maps of the sun. Each chooses by its own texels, with the half-texel normal offset of the shadow filter covering that error.
+priv fn shade(mut s: State, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    if s.room(f.world.number) is .Some(at) && s.kernels is .Some(k) && s.extra is .Some(extra) { s.rooms[at].shade(k, extra, mut g, mut c, mut f)? }
+}
+
+priv fn Room.shade(mut r: Room, k: Kernels, extra: Extra, mut g: gpu.Gpu, mut c: gpu.Commands, mut f: render.Frame) needs { gpu.Driver } fails { gpu.Error } {
+    let v = f.view
+    if r.copies == 0 || v.sun is .None || !is_sane(camera_of(v)) { return }
+    let side = v.shadows.side
+    r.ready_maps(mut g, side)?
+    let .Some(l) = std.mem.take(mut r.maps) else { return }
+    let done = try {
+        let boxes: Vec<render.SunBox> = [v.shadows.box_of(i) for i in 0..render.PARTS]
+        let clear = r.ask_now(0, l, g)?
+        for i in 0..render.PARTS {
+            let b = boxes[i]
+            let finer = FinerMaps { count: i.to_u32() }
+            for n in 0..i {
+                let (x, away) = (boxes[n], boxes[n].middle.sub(b.middle))
+                finer.maps[n] = [away.dot(b.right), away.dot(b.up), x.half - x.rim, away.dot(b.toward) + x.deep - x.rim]
+            }
+            if !(b.middle.is_finite() && b.half.is_finite() && b.half > 0.0 && b.deep > 0.0) { continue }
+            let sun = Camera {
+                view: clusters.View {
+                    eye: b.middle, right: b.right, up: b.up, forward: b.toward, slope_x: 0.0, slope_y: 0.0, near: 0.0, floor: 1.0, parallel: true
+                    extent_x: b.half, extent_y: b.half, scale: side.to_f32() * 0.5 / b.half, threshold: GAME_TEXELS
+                }
+                width: side, height: side, depth: .Forward { near: 0.0, far: b.deep }
+            }
+            let e = l.frame(mut g, mut c, mut f.world.staging, r.geometry, r.scene, sun, clear_requests: clear && i == 0, who: v.hides, finer: .Some(finer))?
+            begin(k, l, r.geometry, e, mut c)
+            select(k, l, r.geometry, e, mut c, .Early)
+            let pass = f.render(mut c, [], "shadow", layer: i.to_u32())
+            pass.bind(extra.map)
+            draw_bound(l, r.geometry, mut pass, .Early)
+            pass.end()
+        }
+    }
+    r.maps = .Some(move l)
+    done?
+}
+
+/// Makes sun work lists before the first frame that needs them.
+priv fn Room.ready_maps(mut r: Room, mut g: gpu.Gpu, side: u32) needs { gpu.Driver } fails { gpu.Error } {
+    let fits = if r.maps is .Some(l) { l.width == side && l.capacity.ranges >= r.copies } else { false }
+    if !fits {
+        let new = open_lists(mut g, side, side, room_for(r.copies, 262144), false)?
+        if std.mem.take(mut r.maps) is .Some(old) { old.release(mut g) }
+        r.maps = .Some(move new)
+    }
+    if std.mem.take(mut r.maps) is .Some(l) {
+        let done = try l.fit(mut g, r.scene, r.geometry.sets)
+        r.maps = .Some(move l)
+        done?
+    }
+}

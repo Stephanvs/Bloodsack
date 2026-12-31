@@ -1,6 +1,6 @@
 // Rebuilds the surface under every pixel from the visibility buffer: the triangle, where the pixel is
 // in it, its attributes and how they change from pixel to pixel, its material and its motion.
-#include "common.slang"
+#include "rebuild.slang"
 struct Bin { uint set; uint sorted; uint tiles; uint across; };
 COMPUTE_UNIFORM(Frame, frame, 0);
 COMPUTE_UNIFORM(Bin, bin, 1);
@@ -75,67 +75,16 @@ void rebuild(uint3 pixel, uint3 group, uint3 lane, bool bends)
     uint4 last = asuint(materials[m + 5]); // cutoff, 1 when it has one, 1 to turn the normals of backs, texture set
     if (bin.sorted != 0 && last.w != bin.set) return;
     Source source = open_cluster(pages, at, blend_in(entry.x), bends);
-    uint3 corner = corners_of(pages, at, tri);
     uint seen = instance * INSIDE_ROWS;
     float step = inside[seen + 16].y;
-    uint pose = asuint(inside[seen + 18].w);
-    float3x3 place = float3x3(steps_of(pages, joints, source, corner.x, pose, step), steps_of(pages, joints, source, corner.y, pose, step), steps_of(pages, joints, source, corner.z, pose, step));
-
-    // Barycentric coordinates in homogeneous space, seen from the middle of the pixel. They hold for
-    // triangles that reach behind the eye too.
-    uint rows = instance * INSIDE_ROWS + 8;
-    float3 x, y, w;
-    for (uint i = 0; i < 3; i++) {
-        float4 p = float4(place[i], 1);
-        x[i] = dot(inside[rows], p);
-        y[i] = dot(inside[rows + 1], p);
-        w[i] = dot(inside[rows + 3], p);
-    }
-    float2 ndc = float2(uv_here.x * 2 - 1, 1 - uv_here.y * 2);
-    x -= ndc.x * w;
-    y -= ndc.y * w;
-    float3 b = x.yzx * y.zxy - x.zxy * y.yzx;
-    float3 b_right = (w.zxy * y.yzx - w.yzx * y.zxy) * (2 / size.x);
-    float3 b_down = (x.yzx * w.zxy - x.zxy * w.yzx) * (2 / size.y);
-    float sum = b.x + b.y + b.z;
-    float3 share = float3(1, 1, 1) / 3;
-    float3 share_right = 0;
-    float3 share_down = 0;
-    // A triangle seen exactly from its edge has no answer. It takes its middle and the sharpest mip.
-    if (abs(sum) > 1e-30) {
-        share = b / sum;
-        share_right = (b_right - share * (b_right.x + b_right.y + b_right.z)) / sum;
-        share_down = (b_down - share * (b_down.x + b_down.y + b_down.z)) / sum;
-    }
-
-    uint uv_word = pages[at + 7];
-    float uv_step = asfloat((((uv_word >> 16) & 255) - 1) << 23);
-    int2 uv_origin = int2(pages[at + 4], pages[at + 5]);
-    float3 n = 0;
-    float3x2 uvs;
-    for (uint k = 0; k < 3; k++) {
-        uint word = source.attributes + corner[k] * source.stride;
-        float3 direction = normal_at(pages, joints, source, corner[k], pose);
-        uint packed = pages[word + 1];
-        float2 steps = float2(packed & 0xFFFF, packed >> 16);
-        if (source.blend > 0) {
-            uint end = end_of(pages, source, corner[k]);
-            uint to = source.attributes + end * source.stride;
-            uint far = pages[to + 1];
-            direction = lerp(direction, normal_at(pages, joints, source, end, pose), source.blend);
-            steps = lerp(steps, float2(far & 0xFFFF, far >> 16), source.blend);
-        }
-        n += direction * share[k];
-        uvs[k] = (float2(uv_origin) + steps) * uv_step;
-    }
-
+    Found f = found_at(pages, joints, inside, source, instance, tri, uv_here, size);
     uint row = instance * INSTANCE_ROWS;
     float3 axis_x = instances[row].xyz, axis_y = instances[row + 1].xyz, axis_z = instances[row + 2].xyz;
     // A stretched surface turns its normal the other way.
-    n *= inside[seen + 19].xyz;
+    float3 n = f.n * inside[seen + 19].xyz;
     n = normalize(axis_x * n.x + axis_y * n.y + axis_z * n.z);
     // The back of a cut-out surface is lit like a front.
-    if (last.y != 0 && last.z != 0 && sum < 0) n = -n;
+    if (last.y != 0 && last.z != 0 && f.sum < 0) n = -n;
     uint4 who = asuint(instances[row + 7]);
     uint4 more = asuint(instances[row + 8]);
     float4 color = materials[m] * instances[row + 9];
@@ -143,9 +92,9 @@ void rebuild(uint3 pixel, uint3 group, uint3 lane, bool bends)
     float4 rough = materials[m + 2]; // metallic, roughness, normal scale, occlusion strength
     uint4 layers = asuint(materials[m + 3]);
     float4 turn = materials[m + 4];
-    float2 uv = mul(share, uvs) * turn.xy + turn.zw;
-    float2 uv_right = mul(share_right, uvs) * turn.xy;
-    float2 uv_down = mul(share_down, uvs) * turn.xy;
+    float2 uv = mul(f.share, f.uvs) * turn.xy + turn.zw;
+    float2 uv_right = mul(f.share_right, f.uvs) * turn.xy;
+    float2 uv_down = mul(f.share_down, f.uvs) * turn.xy;
     float occlusion = 1;
     if (layers.x != NONE) color *= colors.SampleGrad(float3(uv, layers.x), uv_right, uv_down);
     if (layers.z != NONE) {
@@ -159,7 +108,7 @@ void rebuild(uint3 pixel, uint3 group, uint3 lane, bool bends)
     if (layers.y != NONE) {
         // The directions in which u and v grow, from how the position and the texture coordinate change.
         float3 longer = inside[seen + 18].xyz;
-        float3 go_right = mul(share_right, place) * longer, go_down = mul(share_down, place) * longer;
+        float3 go_right = mul(f.share_right, f.place) * longer, go_down = mul(f.share_down, f.place) * longer;
         go_right = axis_x * go_right.x + axis_y * go_right.y + axis_z * go_right.z;
         go_down = axis_x * go_down.x + axis_y * go_down.y + axis_z * go_down.z;
         float3 across = cross(go_down, n), along = cross(n, go_right);
@@ -174,11 +123,11 @@ void rebuild(uint3 pixel, uint3 group, uint3 lane, bool bends)
         }
     }
 
-    float4 p = float4(mul(share, place), 1);
+    float4 p = float4(mul(f.share, f.place), 1);
     if (source.stride == 4) {
         // Where the joints of the last frame had this point.
         uint then = asuint(inside[seen + 19].w);
-        p.xyz = steps_of(pages, joints, source, corner.x, then, step) * share.x + steps_of(pages, joints, source, corner.y, then, step) * share.y + steps_of(pages, joints, source, corner.z, then, step) * share.z;
+        p.xyz = steps_of(pages, joints, source, f.corner.x, then, step) * f.share.x + steps_of(pages, joints, source, f.corner.y, then, step) * f.share.y + steps_of(pages, joints, source, f.corner.z, then, step) * f.share.z;
     }
     uint old = instance * INSIDE_ROWS + 12;
     float before_w = dot(inside[old + 3], p);

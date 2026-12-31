@@ -64,7 +64,7 @@ void views_cs(uint3 id : SV_DispatchThreadID)
     float4 scale = instances[row + 6];
     uint model = asuint(instances[row + 7].x) * MODEL_WORDS;
     float4 more = instances[row + 8];
-    if ((asuint(more.y) & SHOWN) == 0) return; // hidden or removed
+    if (!is_shown(frame, asuint(more.y))) return; // hidden or removed
     float step = more.x;
 
     uint at = i * INSIDE_ROWS;
@@ -78,15 +78,17 @@ void views_cs(uint3 id : SV_DispatchThreadID)
     inside[at + 2] = v.up;
     inside[at + 3] = v.forward;
     project(at + 8, frame.now, enter(frame.now, now, scale.z), now, scale.x * step * stretch.xyz, true);
-    Pose then = pose_at(row + 3);
-    Inside b = enter(frame.before, then, scale.w);
+    // The sun looks at a thing where it is now.
+    bool map = has(frame, IS_MAP);
+    Pose then = map ? now : pose_at(row + 3);
+    Inside b = enter(frame.before, then, map ? scale.z : scale.w);
     inside[at + 4] = b.eye;
     inside[at + 5] = b.right;
     inside[at + 6] = b.up;
     inside[at + 7] = b.forward;
     project(at + 12, frame.before, b, then, scale.y * step * stretch.xyz, false);
     precise float reach = frame.choice.reach.x * (1 / asfloat(tally[PRESSURE]));
-    inside[at + 16] = float4(reach, step, more.y, 0);
+    inside[at + 16] = float4(reach, step, more.y, scale.x);
     inside[at + 18] = float4(stretch.xyz, asfloat(joints_now));
     inside[at + 19] = float4(unstretch.xyz, asfloat(frame.more.w + asuint(stretch.w)));
     if ((asuint(more.y) & SKINNED) != 0) {
@@ -104,6 +106,9 @@ void views_cs(uint3 id : SV_DispatchThreadID)
         }
         Ball whole = ball_of(h);
         inside[at + 17] = float4(whole.center, whole.radius);
+    } else {
+        // For `shown.slang`: the number of the renderer's own copy, and the first material of the mesh.
+        inside[at + 17] = asfloat(uint4(asuint(more.z), models[model + 3], 0, 0));
     }
 
     // There are never more instances than ranges, so this list cannot overflow.

@@ -26,13 +26,21 @@ priv fn load_model(root: str, path: str, mut files: Vec<Stamp>) -> (render.Packe
 
 /// Simpler versions of a model that has none. None when it gains nothing by them, when the file cannot be read any more, or
 /// when `go_on` says no.
-priv fn make_levels(root: str, path: str, go_on: () -> bool) -> Option<render.Levels> needs { std.sys.Fs } {
-    if !go_on() { return .None }
+priv fn make_levels(root: str, path: str, go_on: () -> bool, dense_from: u64 = detail.DENSE_FROM) -> (Option<render.Levels>, Option<render.Packed>) needs { std.sys.Fs } {
+    if !go_on() { return (.None, .None) }
     let store = assets.Assets.new()
     let handle = load_whole(mut store, root, path, mut [])
     let made = detail.levels(store, handle, go_on)
-    if !store.set_levels(handle, made) { return .None }
-    match try model_from(store, handle) { .Ok(m) => .Some(m.pack_levels()), .Err(_) => .None }
+    if !store.set_levels(handle, made) || !go_on() { return (.None, .None) }
+    let bytes = detail.dense(store, handle, go_on, dense_from)
+    if !go_on() { return (.None, .None) }
+    if !bytes.is_empty() {
+        let _ = store.set_dense(handle, move bytes)
+        // The model keeps its ordinary geometry beside clusters. Replace both through the usual arrival queue, so no frame sees half of it.
+        let ready: Option<render.Packed> = try { model_from(store, handle)?.pack(path)? }
+        return (.None, move ready)
+    }
+    match try model_from(store, handle) { .Ok(m) => (.Some(m.pack_levels()), .None), .Err(_) => (.None, .None) }
 }
 
 /// Reads a model and all that it needs. `files` gets each file that was read or looked for.
@@ -82,14 +90,18 @@ pub fn model_from(store: assets.Assets, handle: assets.Handle<assets.Model>) -> 
         out.rest = bones.at_rest(m)
         out.skeleton = bones.mark
     }
+    // A model of very many triangles brings its solid parts in two forms. They come first then, as `Dense` wants it.
+    let solid: Vec<assets.Shown> = if m.dense.is_empty() { [] } else { m.solid_places() }
+    if !solid.is_empty() { out.add_dense(m, solid, places) }
     for i in 0..m.nodes.len() {
         let .Some(mesh) = m.nodes[i].mesh else { continue }
         // A cape or a sword has no weights and follows its bone.
         let follows = bones.of_mesh(i.to_u32())
         // A mesh that bends is placed by its joints alone.
         let place = if m.nodes[i].skin.is_some() { math.Mat4.IDENTITY } else if follows is .Some(f) { f.1 } else { places[i] }
-        for s in m.meshes[mesh.to_u64()].surfaces {
-            if s.topology != .Triangles || s.indices.is_empty() { continue }
+        for k in 0..m.meshes[mesh.to_u64()].surfaces.len() {
+            let s = m.meshes[mesh.to_u64()].surfaces[k]
+            if s.topology != .Triangles || s.indices.is_empty() || solid.contains(assets.Shown { node: i.to_u32(), mesh, surface: k.to_u32() }) { continue }
             let joints: Vec<[u16; 4]> = []
             if m.nodes[i].skin is .Some(k) {
                 for x in s.joints { joints.push([bones.of_joint(k, x[0]).to_u16(), bones.of_joint(k, x[1]).to_u16(), bones.of_joint(k, x[2]).to_u16(), bones.of_joint(k, x[3]).to_u16()]) }
@@ -128,6 +140,24 @@ pub fn model_from(store: assets.Assets, handle: assets.Handle<assets.Model>) -> 
     out.materials.push(render.Material { color: sack.Color { r: 0.6, g: 0.6, b: 0.6, a: 1.0 } })
     out.pictures = move pictures.made
     out
+}
+
+/// Keeps the ordinary geometry and every level alongside clusters. The renderer can then choose the cheaper path for small or far copies,
+/// and rays, lamp maps and a card that cannot use clusters all see the same full model.
+priv fn render.Model.add_dense(mut out: render.Model, m: assets.Model, solid: Vec<assets.Shown>, places: Vec<math.Mat4>) {
+    for x in solid {
+        let place = places[x.node.to_u64()]
+        let scale = longest(place)
+        let s = m.meshes[x.mesh.to_u64()].surfaces[x.surface.to_u64()]
+        out.parts.push(render.Part {
+            levels: [render.Level { indices: l.indices.clone(), error: l.error * scale } for l in s.levels]
+            positions: [place.transform_point3(p) for p in s.positions]
+            normals: [place.transform_vector3(n).normalize_or_zero() for n in s.normals]
+            tangents: [place.transform_vector3(t.truncate()).normalize_or_zero().extend(t.w) for t in s.tangents]
+            uvs: s.uv0.clone(), indices: s.indices.clone(), material: s.material ?? m.materials.len().to_u32()
+        })
+    }
+    if (try clusters.unbake(m.dense)) is .Ok(p) { out.dense = .Some(vgeo.to_dense(p, solid.len(), 0.0, .Some(0.0), [!m.meshes[x.mesh.to_u64()].surfaces[x.surface.to_u64()].tangents.is_empty() for x in solid])) }
 }
 
 /// How much longer a matrix makes the longest axis.

@@ -5,7 +5,9 @@
 
 // A plain gather counts as an extended feature for slangc. The code it writes does not use one.
 #pragma warning (disable: 41012)
+#ifndef VERTEX_SAMPLED
 #include "sdl.slangh"
+#endif
 
 static const uint NONE = 0xFFFFFFFF;
 static const uint PAGE_WORDS = 32768;
@@ -41,12 +43,15 @@ struct Frame
     uint4 levels[4]; // where each level of the pyramid starts
     uint4 more;      // clusters in the scene, visible cut-out clusters that have room, then the first row
                      // of the joints of this frame and of the last one
+    uint4 who;       // finer maps of the sun than this one, one bit for each player who looks, 0, 0
+    float4 finer[3]; // of each: its middle to the right and up, half its side without a rim, and how far it goes along the light
 };
 
 static const uint HAS_HISTORY = 1;    // the pyramid holds the last frame
 static const uint OCCLUSION = 2;      // later passes will test what the last frame hid
 static const uint CLEAR_REQUESTS = 4; // the CPU has read the requests
 static const uint COUNT_WORK = 8;     // count what is tested, which costs time
+static const uint IS_MAP = 16;        // a map of the sun for the camera `choice`. `now` and `before` are both the sun's own eye
 
 bool has(Frame frame, uint flag) { return (frame.count.y & flag) != 0; }
 
@@ -79,6 +84,11 @@ static const uint SHOWN = 1;
 static const uint ALL_SOLID = 2;
 static const uint ALL_CUT = 4;
 static const uint SKINNED = 8;
+static const uint NEW_HERE = 16;  // it was not there in the last frame
+static const uint MIRRORED = 32;  // its triangles run the other way around
+static const uint HIDDEN_AT = 8;  // from this bit on, one bit for each player who does not see it
+
+bool is_shown(Frame frame, uint flags) { return (flags & SHOWN) != 0 && ((flags >> HIDDEN_AT) & frame.who.y) == 0; }
 
 bool is_cut(uint finer_word, uint flags) { return (flags & ALL_CUT) != 0 || ((flags & ALL_SOLID) == 0 && (finer_word & IS_CUT) != 0); }
 
@@ -185,6 +195,56 @@ bool behind(Inside v, bool parallel, Ball s, uint cone, float3 unstretch)
     return along >= 0 && square >= least;
 }
 
+Inside inside_of(StructuredBuffer<float4> rows, uint instance, uint which)
+{
+    uint at = instance * INSIDE_ROWS + which * 4;
+    Inside v;
+    v.eye = rows[at];
+    v.right = rows[at + 1];
+    v.up = rows[at + 2];
+    v.forward = rows[at + 3];
+    return v;
+}
+
+// Whether one of the finer maps shows all of this ball, also to its widest filter. Then nothing in the ball asks this map for its own
+// shadow. `slack` makes the answer stricter, for those who decide about many balls at once.
+bool in_finer_map(StructuredBuffer<float4> rows, Frame frame, uint instance, Ball s, float slack)
+{
+    Inside sun = inside_of(rows, instance, 1);
+    float scale = rows[instance * INSIDE_ROWS + 16].w;
+    precise float3 d = s.center - sun.eye.xyz;
+    precise float3 at = float3(sum3(d, sun.right.xyz), sum3(d, sun.up.xyz), sum3(d, sun.forward.xyz)) * scale;
+    precise float radius = s.radius * scale;
+    for (uint k = 0; k < frame.who.x; k++) {
+        float4 map = frame.finer[k];
+        precise float wide = max(abs(at.x - map.x), abs(at.y - map.y)) + radius;
+        precise float deep = at.z + radius;
+        if (wide <= map.z * (1 - slack) && deep <= map.w - map.z * slack) return true;
+    }
+    return false;
+}
+
+// Whether an error is small enough for this view. In a map of the sun the camera decides, because a surface that reads its own shadow
+// there has to be the same as in the picture. Elsewhere half a texel of the map is enough: where a finer map has the shadow, and where the
+// camera does not look. All of these hold for a coarser group only when they hold for all finer ones in it.
+bool enough(StructuredBuffer<float4> rows, Frame frame, uint instance, Inside v, float reach, Ball s, float error, float slack)
+{
+    if (fits(v, reach, frame.choice.reach.y != 0, s, error)) return true;
+    if (!has(frame, IS_MAP)) return false;
+    precise float texels = error * (frame.now.reach.x * (reach / frame.choice.reach.x));
+    if (texels > rows[instance * INSIDE_ROWS + 4].w) return false;
+    Ball larger = s;
+    larger.radius = s.radius * (1 + slack);
+    return !frames(v, frame.choice, larger) || in_finer_map(rows, frame, instance, s, slack);
+}
+
+// Whether a ball lies in the picture or in the map.
+bool looked_at(StructuredBuffer<float4> rows, Frame frame, uint instance, Inside v, Ball s)
+{
+    if (has(frame, IS_MAP)) return frames(inside_of(rows, instance, 1), frame.before, s);
+    return frames(v, frame.choice, s);
+}
+
 uint side_at(uint side, uint level) { return max((side + (1u << level) - 1) >> level, 1); }
 
 float2 outline(float x, float z, float r)
@@ -217,18 +277,7 @@ bool hides(StructuredBuffer<float> pyramid, Frame frame, Inside v, Eye eye, Ball
     return v.right.w / (z - s.radius) * 1.000002 < far;
 }
 
-Inside inside_of(StructuredBuffer<float4> rows, uint instance, uint which)
-{
-    uint at = instance * INSIDE_ROWS + which * 4;
-    Inside v;
-    v.eye = rows[at];
-    v.right = rows[at + 1];
-    v.up = rows[at + 2];
-    v.forward = rows[at + 3];
-    return v;
-}
-
-// Row 16 of an instance: its reach, the distance between two values of a position, its flags. Row 17 is
+// Row 16 of an instance: its reach, the distance between two values of a position, its flags, its scale. Row 17 is
 // the ball around it when joints bend it. Row 18 has what each axis is stretched by and the first row
 // of its joints, and row 19 one over the stretch and the joints of the last frame.
 uint flags_of(StructuredBuffer<float4> rows, uint instance) { return asuint(rows[instance * INSIDE_ROWS + 16].z); }
